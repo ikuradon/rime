@@ -51,11 +51,21 @@ pub(crate) fn encode_point(point: &ProjectivePoint) -> Result<[u8; 33]> {
     .map_err(|_| Error::InvalidPublicKey)
 }
 
+/// Strict compressed SEC1: tag `0x02`/`0x03` only (k256 would also accept
+/// the "compact" tag `0x05` for 33 bytes), a valid non-identity point, and
+/// the bytes must be the point's canonical encoding.
 pub(crate) fn decode_point(bytes: &[u8]) -> Result<ProjectivePoint> {
   let array: [u8; 33] = bytes.try_into().map_err(|_| Error::InvalidPublicKey)?;
-  Option::<ProjectivePoint>::from(ProjectivePoint::from_bytes(&array.into()))
+  if !matches!(array[0], 0x02 | 0x03) {
+    return Err(Error::InvalidPublicKey);
+  }
+  let point = Option::<ProjectivePoint>::from(ProjectivePoint::from_bytes(&array.into()))
     .filter(|p| !bool::from(k256::elliptic_curve::Group::is_identity(p)))
-    .ok_or(Error::InvalidPublicKey)
+    .ok_or(Error::InvalidPublicKey)?;
+  if encode_point(&point)? != array {
+    return Err(Error::InvalidPublicKey);
+  }
+  Ok(point)
 }
 
 pub(crate) fn verifying_share_point(

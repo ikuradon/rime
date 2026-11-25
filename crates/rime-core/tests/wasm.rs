@@ -44,6 +44,21 @@ fn bip340_ok(signed: &SignedEvent) -> bool {
   key.verify_raw(&signed.id, &sig).is_ok()
 }
 
+/// A registry with nothing cancelled or revoked.
+struct NoRecords;
+
+impl reshare::EnrollmentRegistry for NoRecords {
+  fn is_enrollment_cancelled(
+    &self,
+    _: &reshare::EnrollmentInfo,
+  ) -> Result<bool, reshare::LookupError> {
+    Ok(false)
+  }
+  fn is_pair_revoked(&self, _: rime_core::PairId) -> Result<bool, reshare::LookupError> {
+    Ok(false)
+  }
+}
+
 fn note(pubkey: PublicKey) -> UnsignedEvent {
   UnsignedEvent {
     pubkey,
@@ -78,10 +93,13 @@ fn generate_sign_reshare_revoke() {
   let (mut enrollment, to_new_from_srv) = reshare::server_respond(&s1, state, to_srv).unwrap();
   let d2 = reshare::new_device_finish(&ctx, to_new, to_new_from_srv).unwrap();
   let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
-  let reshare::Activation::Created(s2) = enrollment.activate(&confirmation, |_| false).unwrap()
+  let reshare::Activation::Prepared(prepared) =
+    enrollment.activate(&confirmation, &NoRecords).unwrap()
   else {
-    panic!("expected a new pair");
+    panic!("expected a pending record");
   };
+  let s2 = prepared.share().clone();
+  enrollment.mark_stored(&prepared).unwrap();
   assert_eq!(d2.public_key(), d1.public_key());
   assert!(bip340_ok(
     &sign_with(&d2, &s2, &note(d1.public_key())).unwrap()

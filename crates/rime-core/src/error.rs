@@ -30,6 +30,9 @@ pub enum Error {
   /// The new pair from a reshare does not add up to the group key.
   #[error("reshare check failed: {0}")]
   Reshare(&'static str),
+  /// The server's registry could not answer; nothing was released. Retry.
+  #[error("registry lookup failed")]
+  Lookup,
   /// NIP-44 encryption or decryption failed.
   #[error("NIP-44: {0}")]
   Nip44(&'static str),

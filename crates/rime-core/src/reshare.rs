@@ -45,11 +45,13 @@
 //!    stores `d'`.
 //! 6. D2 → server, after storing: `D'` and a proof of knowledge of `d'` bound
 //!    to `ctx` ([`enrollment_confirmation`]). Can be regenerated and resent.
-//! 7. server ([`ServerEnrollment::activate`]): checks `D' = D + Δ + ε·G`,
-//!    the sum and the proof, and the revocation record. The record moves
-//!    one way, pending → active → revoked; a retry after activation returns
-//!    the existing pair instead of making a new one. Nothing about the old
-//!    pair is deleted here.
+//! 7. server ([`ServerEnrollment::activate`]): checks `D' = D + Δ + ε·G`
+//!    and the proof (in every state), then asks the registry whether the
+//!    enrollment id is cancelled or the source or result pair revoked. A
+//!    pending record returns the share to store and stays pending until
+//!    [`ServerEnrollment::mark_stored`]; the record moves one way, pending →
+//!    active → revoked. A retry after activation returns only the existing
+//!    pair's id, never the share. Nothing about the old pair is deleted here.
 //!
 //! What each side learns (secrets delivered confidentially, no collusion):
 //! D1 knows `d, δ` but not `ε`; the server knows `s, δ, ε` but not `d`; D2
@@ -58,9 +60,10 @@
 //! collude; a reused share is caught by the shared list either way. A
 //! malicious D1 is *not* trusted: it cannot cancel the server's committed,
 //! still-unknown `ε`, so it cannot choose `d'`. But each contribution is
-//! only as secret as its author makes it: a party that picks a predictable
-//! `δ` or `ε`, or reveals it, gives the new share away, and no check here can
-//! detect that. The checks detect an inconsistent update; they do not say
+//! only as secret as its author makes it, and no check here can detect a
+//! bad one: a predictable or leaked `ε` lets D1 compute the **new** device
+//! share `d' = u + ε`; a predictable or leaked `δ` lets D2 compute the
+//! **old** device share `d = u − δ` (on top of its own new one). The checks detect an inconsistent update; they do not say
 //! who cheated.
 //!
 //! The list of known device shares is bound into the context by its digest,
@@ -102,13 +105,22 @@ pub struct EnrollmentContext {
   pub known_shares: [u8; 32],
 }
 
+/// Most entries a list of known device shares may have (one per pair ever
+/// made for the key, active or revoked). Bounds the work done on untrusted
+/// input before any check.
+pub const MAX_KNOWN_SHARES: usize = 1024;
+
 /// Digest of a set of device verifying shares (order and duplicates do not
 /// matter).
 ///
 /// # Errors
 ///
-/// Fails if an entry is not a valid point.
+/// Fails if there are more than [`MAX_KNOWN_SHARES`] entries, or an entry is
+/// not a valid compressed point (the identity included).
 pub fn known_shares_digest(shares: &[[u8; 33]]) -> Result<[u8; 32]> {
+  if shares.len() > MAX_KNOWN_SHARES {
+    return Err(Error::Reshare("too many known shares"));
+  }
   let mut sorted = shares.to_vec();
   for s in &sorted {
     point::decode_point(s)?;
@@ -372,9 +384,7 @@ pub fn server_respond(
     expected_device_share,
   };
   Ok((
-    ServerEnrollment {
-      state: EnrollmentState::Pending(Box::new(pending)),
-    },
+    ServerEnrollment::new_pending(pending)?,
     ServerToNewDevice {
       ctx_digest: own_digest,
       epsilon,
@@ -509,41 +519,118 @@ pub fn enrollment_confirmation<R: RngCore + CryptoRng>(
   })
 }
 
+/// Checks a confirmation against an enrollment: context, expected point and
+/// the proof of knowledge (same transcript in every state).
+fn verify_confirmation(
+  ctx_digest: &[u8; 32],
+  expected_device_share: &ProjectivePoint,
+  confirmation: &NewDeviceConfirmation,
+) -> Result<()> {
+  check_digest(ctx_digest, &confirmation.ctx_digest)?;
+  if confirmation.device_share != *expected_device_share {
+    return Err(Error::Reshare(
+      "not the device share this enrollment produced",
+    ));
+  }
+  confirmation
+    .proof
+    .verify(
+      &mut pok_transcript(ctx_digest, &confirmation.device_share)?,
+      &[ProjectivePoint::GENERATOR],
+      &[confirmation.device_share],
+    )
+    .map_err(|_| Error::InvalidProof)
+}
+
 impl PendingServerShare {
-  fn activate(&self, confirmation: &NewDeviceConfirmation) -> Result<PairShare> {
-    let digest = self.ctx.digest();
-    check_digest(&digest, &confirmation.ctx_digest)?;
-    let device_share = confirmation.device_share;
-    if device_share != self.expected_device_share {
-      return Err(Error::Reshare(
-        "not the device share this enrollment produced",
-      ));
-    }
-    confirmation
-      .proof
-      .verify(
-        &mut pok_transcript(&digest, &device_share)?,
-        &[ProjectivePoint::GENERATOR],
-        &[device_share],
-      )
-      .map_err(|_| Error::InvalidProof)?;
-    let server_share = ProjectivePoint::GENERATOR * *self.secret;
-    check_sum(&device_share, &server_share, &self.group_key)?;
+  fn server_share(&self) -> ProjectivePoint {
+    ProjectivePoint::GENERATOR * *self.secret
+  }
+
+  fn result_pair(&self) -> Result<PairId> {
+    PairId::derive(
+      self.ctx.purpose,
+      self.ctx.group_key,
+      &self.expected_device_share,
+      &self.server_share(),
+    )
+  }
+
+  fn build_share(&self) -> Result<PairShare> {
+    let server_share = self.server_share();
+    check_sum(&self.expected_device_share, &server_share, &self.group_key)?;
     PairShare::from_parts(
       self.ctx.purpose,
       Role::Server,
       &self.secret,
-      &device_share,
+      &self.expected_device_share,
       &server_share,
       &self.group_key,
     )
   }
 }
 
+/// Public facts about one enrollment, kept in every state (also after
+/// revocation), so the store can be queried by enrollment id and by pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnrollmentInfo {
+  /// The one-time enrollment id.
+  pub enrollment_id: [u8; 32],
+  /// The account.
+  pub account: [u8; 32],
+  /// A or B.
+  pub purpose: KeyPurpose,
+  /// The group key.
+  pub group_key: PublicKey,
+  /// The pair this enrollment was derived from.
+  pub source_pair: PairId,
+  /// The pair this enrollment produces (computable from public data before
+  /// activation).
+  pub result_pair: PairId,
+}
+
+/// The registry lookup failed (store unavailable, timeout, ...). Nothing is
+/// released; the caller may retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LookupError;
+
+/// The server's authoritative records, queried right before anything is
+/// released. It must be the same store (and, in production, the same
+/// transaction) that holds the enrollment state and the shares.
+pub trait EnrollmentRegistry {
+  /// Was this enrollment id cancelled (e.g. aborted, or superseded)?
+  ///
+  /// # Errors
+  ///
+  /// [`LookupError`] if the store cannot answer.
+  fn is_enrollment_cancelled(
+    &self,
+    info: &EnrollmentInfo,
+  ) -> core::result::Result<bool, LookupError>;
+
+  /// Is this pair revoked? Asked for the source pair and the result pair.
+  ///
+  /// # Errors
+  ///
+  /// [`LookupError`] if the store cannot answer.
+  fn is_pair_revoked(&self, pair: PairId) -> core::result::Result<bool, LookupError>;
+}
+
 /// Server-side lifecycle of one enrollment id. It only moves forward:
 /// pending → active → revoked (or pending → revoked). The server persists it
-/// (encrypted) and must never restore an older state over a newer one.
+/// (encrypted) and must never restore an older state over a newer one; the
+/// registry checks in [`ServerEnrollment::activate`] are the safety net when
+/// that fails.
+///
+/// Storage contract: [`ServerEnrollment::activate`] on a pending record
+/// returns the new share **without** leaving pending. The caller stores the
+/// share and the new state together (one transaction), and only then calls
+/// [`ServerEnrollment::mark_stored`]. If storing fails, the record is still
+/// pending and the next attempt produces the same share again. Once active,
+/// a retry (e.g. the device lost the answer) only reports the existing pair
+/// id and never returns the secret again.
 pub struct ServerEnrollment {
+  info: EnrollmentInfo,
   state: EnrollmentState,
 }
 
@@ -552,20 +639,39 @@ enum EnrollmentState {
   Active {
     ctx_digest: [u8; 32],
     device_share: ProjectivePoint,
-    pair: PairId,
   },
-  Revoked {
-    pair: Option<PairId>,
-  },
+  Revoked,
+}
+
+/// A verified activation whose share has not been stored yet.
+pub struct PreparedActivation {
+  share: PairShare,
+}
+
+impl PreparedActivation {
+  /// The server's new share: store it, then call
+  /// [`ServerEnrollment::mark_stored`].
+  pub const fn share(&self) -> &PairShare {
+    &self.share
+  }
+}
+
+impl std::fmt::Debug for PreparedActivation {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("PreparedActivation")
+      .field("pair", &self.share.pair_id())
+      .finish_non_exhaustive()
+  }
 }
 
 /// Result of [`ServerEnrollment::activate`].
 #[derive(Debug)]
 pub enum Activation {
-  /// First activation: the server's new share. Persist it before answering.
-  Created(Box<PairShare>),
-  /// A retry of an activation that already happened. No share is produced
-  /// again; the pair is the one created the first time.
+  /// The record is pending: here is the share to store (it stays pending
+  /// until [`ServerEnrollment::mark_stored`]).
+  Prepared(Box<PreparedActivation>),
+  /// The record is already active: the confirmation was verified again, and
+  /// this is the pair id. No secret is returned.
   AlreadyActive(PairId),
 }
 
@@ -574,98 +680,136 @@ impl std::fmt::Debug for ServerEnrollment {
     let state = match &self.state {
       EnrollmentState::Pending(_) => "pending",
       EnrollmentState::Active { .. } => "active",
-      EnrollmentState::Revoked { .. } => "revoked",
+      EnrollmentState::Revoked => "revoked",
     };
     f.debug_struct("ServerEnrollment")
+      .field("info", &self.info)
       .field("state", &state)
       .finish_non_exhaustive()
   }
 }
 
 impl ServerEnrollment {
-  /// The enrollment id this record belongs to.
-  pub fn enrollment_id(&self) -> Option<[u8; 32]> {
-    match &self.state {
-      EnrollmentState::Pending(p) => Some(p.ctx.enrollment_id),
-      _ => None,
-    }
+  fn new_pending(pending: PendingServerShare) -> Result<Self> {
+    let info = EnrollmentInfo {
+      enrollment_id: pending.ctx.enrollment_id,
+      account: pending.ctx.account,
+      purpose: pending.ctx.purpose,
+      group_key: pending.ctx.group_key,
+      source_pair: pending.ctx.source_pair,
+      result_pair: pending.result_pair()?,
+    };
+    Ok(Self {
+      info,
+      state: EnrollmentState::Pending(Box::new(pending)),
+    })
   }
 
-  /// The pair this enrollment created, once active (or revoked after that).
-  pub const fn pair_id(&self) -> Option<PairId> {
-    match &self.state {
-      EnrollmentState::Pending(_) => None,
-      EnrollmentState::Active { pair, .. } => Some(*pair),
-      EnrollmentState::Revoked { pair } => *pair,
-    }
+  /// The public facts of this enrollment (in every state).
+  pub const fn info(&self) -> &EnrollmentInfo {
+    &self.info
   }
 
-  /// Whether the enrollment was revoked.
+  /// Whether the record is active.
+  pub const fn is_active(&self) -> bool {
+    matches!(self.state, EnrollmentState::Active { .. })
+  }
+
+  /// Whether the record is revoked.
   pub const fn is_revoked(&self) -> bool {
-    matches!(self.state, EnrollmentState::Revoked { .. })
+    matches!(self.state, EnrollmentState::Revoked)
   }
 
-  /// Step 7, on the server: checks D2's confirmation and moves pending →
-  /// active. `is_revoked` is the server's revocation record; it is consulted
-  /// before any share is released, so a pending record restored from an old
-  /// backup cannot bring a revoked pair back. A retry with a valid
-  /// confirmation after activation returns [`Activation::AlreadyActive`]
-  /// without creating anything.
+  /// Asks the registry about this enrollment; moves to revoked if any answer
+  /// says so.
+  fn check_registry(&mut self, registry: &impl EnrollmentRegistry) -> Result<()> {
+    let cancelled = registry
+      .is_enrollment_cancelled(&self.info)
+      .map_err(|_| Error::Lookup)?;
+    let source = registry
+      .is_pair_revoked(self.info.source_pair)
+      .map_err(|_| Error::Lookup)?;
+    let result = registry
+      .is_pair_revoked(self.info.result_pair)
+      .map_err(|_| Error::Lookup)?;
+    if cancelled || source || result {
+      self.revoke();
+      return Err(Error::Reshare("enrollment cancelled or pair revoked"));
+    }
+    Ok(())
+  }
+
+  /// Step 7, on the server: verifies D2's confirmation (context, expected
+  /// share, proof of knowledge — in every state), then asks the registry
+  /// whether the enrollment id was cancelled or the source or result pair
+  /// revoked. Only then does a pending record return the share to store.
   ///
   /// # Errors
   ///
-  /// Fails if the confirmation is for another enrollment, is not the
-  /// expected share, its proof of knowledge does not verify, or the pair is
-  /// revoked (which also moves this record to revoked).
+  /// - [`Error::Lookup`] if the registry cannot answer: nothing is released,
+  ///   the state is unchanged, retry later.
+  /// - [`Error::Reshare`] if cancelled/revoked (the record moves to revoked)
+  ///   or the record is already revoked.
+  /// - [`Error::Reshare`] / [`Error::InvalidProof`] for a confirmation that
+  ///   does not belong to this enrollment (the state is unchanged).
   pub fn activate(
     &mut self,
     confirmation: &NewDeviceConfirmation,
-    is_revoked: impl Fn(PairId) -> bool,
+    registry: &impl EnrollmentRegistry,
   ) -> Result<Activation> {
     match &self.state {
-      EnrollmentState::Revoked { .. } => Err(Error::Reshare("enrollment is revoked")),
+      EnrollmentState::Revoked => return Err(Error::Reshare("enrollment is revoked")),
       EnrollmentState::Active {
         ctx_digest,
         device_share,
-        pair,
       } => {
-        let pair = *pair;
-        check_digest(ctx_digest, &confirmation.ctx_digest)?;
-        if confirmation.device_share != *device_share {
-          return Err(Error::Reshare(
-            "not the device share this enrollment produced",
-          ));
-        }
-        if is_revoked(pair) {
-          self.state = EnrollmentState::Revoked { pair: Some(pair) };
-          return Err(Error::Reshare("pair is revoked"));
-        }
-        Ok(Activation::AlreadyActive(pair))
+        verify_confirmation(ctx_digest, device_share, confirmation)?;
       }
       EnrollmentState::Pending(pending) => {
-        let share = pending.activate(confirmation)?;
-        let pair = share.pair_id();
-        if is_revoked(pair) {
-          self.state = EnrollmentState::Revoked { pair: Some(pair) };
-          return Err(Error::Reshare("pair is revoked"));
-        }
-        // Dropping the pending record zeroizes the pending secret.
-        self.state = EnrollmentState::Active {
-          ctx_digest: confirmation.ctx_digest,
-          device_share: confirmation.device_share,
-          pair,
-        };
-        Ok(Activation::Created(Box::new(share)))
+        verify_confirmation(
+          &pending.ctx.digest(),
+          &pending.expected_device_share,
+          confirmation,
+        )?;
       }
+    }
+    self.check_registry(registry)?;
+    match &self.state {
+      EnrollmentState::Pending(pending) => {
+        let share = pending.build_share()?;
+        Ok(Activation::Prepared(Box::new(PreparedActivation { share })))
+      }
+      _ => Ok(Activation::AlreadyActive(self.info.result_pair)),
     }
   }
 
-  /// Moves this record to revoked (from any state). The server must also
-  /// delete the pair's share and everything listed under revocation in
-  /// `docs/crypto-spike.md`.
+  /// Call after the prepared share and the active state are stored. Moves
+  /// pending → active and drops (zeroizes) the pending secret.
+  ///
+  /// # Errors
+  ///
+  /// Fails if `prepared` is not this enrollment's, or the record is not
+  /// pending.
+  pub fn mark_stored(&mut self, prepared: &PreparedActivation) -> Result<()> {
+    if prepared.share.pair_id() != self.info.result_pair {
+      return Err(Error::Reshare("prepared share is for another enrollment"));
+    }
+    let EnrollmentState::Pending(pending) = &self.state else {
+      return Err(Error::Reshare("enrollment is not pending"));
+    };
+    let next = EnrollmentState::Active {
+      ctx_digest: pending.ctx.digest(),
+      device_share: pending.expected_device_share,
+    };
+    self.state = next;
+    Ok(())
+  }
+
+  /// Moves this record to revoked (from any state); the public facts stay.
+  /// The server must also record the revocation in the registry and delete
+  /// everything listed under revocation in `docs/crypto-spike.md`.
   pub fn revoke(&mut self) {
-    let pair = self.pair_id();
-    self.state = EnrollmentState::Revoked { pair };
+    self.state = EnrollmentState::Revoked;
   }
 }
 

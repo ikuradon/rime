@@ -7,7 +7,14 @@ use rand_core::{OsRng, RngCore};
 
 use super::{dkg_pair, nip46, nostr_verify, note, sign_with};
 use crate::point;
-use crate::reshare::{self, Activation, EnrollmentContext, ServerEnrollment};
+use std::cell::Cell;
+use std::collections::HashSet;
+
+use crate::PairId;
+use crate::reshare::{
+  self, Activation, EnrollmentContext, EnrollmentInfo, EnrollmentRegistry, LookupError,
+  ServerEnrollment,
+};
 use crate::share::{KeyPurpose, PairShare, PublicKey, Role};
 use crate::{Error, Result, sign};
 
@@ -39,14 +46,51 @@ fn ctx_for(old: &PairShare, known: &[[u8; 33]]) -> EnrollmentContext {
   }
 }
 
-fn created(activation: Activation) -> PairShare {
-  match activation {
-    Activation::Created(share) => *share,
-    Activation::AlreadyActive(_) => panic!("expected a new pair"),
+/// In-memory stand-in for the server's authoritative store.
+#[derive(Default)]
+struct Registry {
+  cancelled: HashSet<[u8; 32]>,
+  revoked: HashSet<PairId>,
+  down: Cell<bool>,
+}
+
+impl EnrollmentRegistry for Registry {
+  fn is_enrollment_cancelled(
+    &self,
+    info: &EnrollmentInfo,
+  ) -> core::result::Result<bool, LookupError> {
+    if self.down.get() {
+      return Err(LookupError);
+    }
+    Ok(self.cancelled.contains(&info.enrollment_id))
+  }
+  fn is_pair_revoked(&self, pair: PairId) -> core::result::Result<bool, LookupError> {
+    if self.down.get() {
+      return Err(LookupError);
+    }
+    Ok(self.revoked.contains(&pair))
   }
 }
 
-const NOT_REVOKED: fn(crate::PairId) -> bool = |_| false;
+fn registry() -> Registry {
+  Registry::default()
+}
+
+/// Activates a pending record and "stores" the share.
+fn activate_and_store(
+  enrollment: &mut ServerEnrollment,
+  confirmation: &reshare::NewDeviceConfirmation,
+  registry: &Registry,
+) -> Result<PairShare> {
+  match enrollment.activate(confirmation, registry)? {
+    Activation::Prepared(prepared) => {
+      let share = prepared.share().clone();
+      enrollment.mark_stored(&prepared)?;
+      Ok(share)
+    }
+    Activation::AlreadyActive(_) => panic!("expected a pending record"),
+  }
+}
 
 /// Everything up to D2 holding its share; returns D2's share, the server's
 /// enrollment record and the context.
@@ -72,7 +116,7 @@ fn enroll(
   let known = known_for(old_dev, extra);
   let (d2, mut enrollment, ctx) = run_to_d2(old_dev, old_srv, &known)?;
   let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng)?;
-  let s2 = created(enrollment.activate(&confirmation, NOT_REVOKED)?);
+  let s2 = activate_and_store(&mut enrollment, &confirmation, &registry())?;
   Ok((d2, s2))
 }
 
@@ -128,7 +172,7 @@ fn new_share_is_none_of_the_others_values() {
   let (mut enrollment, srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
   let d2 = reshare::new_device_finish(&ctx, to_new, srv_to_new).unwrap();
   let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
-  let s2 = created(enrollment.activate(&confirmation, NOT_REVOKED).unwrap());
+  let s2 = activate_and_store(&mut enrollment, &confirmation, &registry()).unwrap();
   let d2_secret = *d2.secret_scalar().unwrap();
   assert!(!d1_view.contains(&d2_secret));
   assert!(![*s1.secret_scalar().unwrap(), *s2.secret_scalar().unwrap()].contains(&d2_secret));
@@ -316,74 +360,187 @@ fn messages_are_bound_to_the_enrollment() {
 }
 
 /// Review 1, finding 2: activation needs D2's proof of knowledge for this
-/// enrollment. Review 2, finding 3: retries do not create a second pair.
+/// enrollment. Review 2, finding 3 and review 3, finding 3: retries do not
+/// create a second pair, and the proof is verified again when active.
 #[test]
 fn activation_needs_a_bound_proof_and_retries_do_not_create_pairs() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
   let known = known_for(&d1, &[]);
   let (d2, mut enrollment, ctx) = run_to_d2(&d1, &s1, &known).unwrap();
+  let reg = registry();
 
   let other = ctx_for(&d1, &known);
   let wrong = reshare::enrollment_confirmation(&d2, &other, &mut OsRng).unwrap();
-  assert!(enrollment.activate(&wrong, NOT_REVOKED).is_err());
+  assert!(enrollment.activate(&wrong, &reg).is_err());
   let right = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
+  let swapped = right.with_proof_of(&wrong);
   assert!(matches!(
-    enrollment.activate(&right.with_proof_of(&wrong), NOT_REVOKED),
+    enrollment.activate(&swapped, &reg),
     Err(Error::InvalidProof)
   ));
   let by_d1 = reshare::enrollment_confirmation(&d1, &ctx, &mut OsRng).unwrap();
-  assert!(enrollment.activate(&by_d1, NOT_REVOKED).is_err());
-  // Failed attempts leave the record pending.
-  assert_eq!(enrollment.pair_id(), None);
+  assert!(enrollment.activate(&by_d1, &reg).is_err());
+  assert!(!enrollment.is_active() && !enrollment.is_revoked());
 
-  let s2 = created(enrollment.activate(&right, NOT_REVOKED).unwrap());
-  assert_eq!(enrollment.pair_id(), Some(s2.pair_id()));
-  // Retries (same or regenerated confirmation) return the existing pair and
-  // no share.
+  let s2 = activate_and_store(&mut enrollment, &right, &reg).unwrap();
+  assert_eq!(enrollment.info().result_pair, s2.pair_id());
+  // Retries return only the pair id.
   let again = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
   for c in [&right, &again] {
     assert!(matches!(
-      enrollment.activate(c, NOT_REVOKED),
+      enrollment.activate(c, &reg),
       Ok(Activation::AlreadyActive(id)) if id == s2.pair_id()
     ));
   }
-  // A confirmation for another enrollment is still refused once active.
-  assert!(enrollment.activate(&wrong, NOT_REVOKED).is_err());
+  // Once active, the proof is still checked with the same transcript.
+  assert!(matches!(
+    enrollment.activate(&swapped, &reg),
+    Err(Error::InvalidProof)
+  ));
+  assert!(enrollment.activate(&wrong, &reg).is_err());
   assert!(nostr_verify(
     &sign_with(&d2, &s2, &note(d1.public_key(), "x")).unwrap()
   ));
 }
 
-/// Review 2, finding 3: the record moves one way. After revocation, neither
-/// the record itself nor a pending copy restored from an old backup gives
-/// the pair back, because activation checks the revocation record.
+/// Review 3, finding 2: the record stays pending until the share is stored;
+/// a failed store can be retried and yields the same share, and after
+/// `mark_stored` no secret is returned again.
 #[test]
-fn revoked_enrollments_cannot_be_reactivated() {
+fn pending_is_kept_until_the_share_is_stored() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
   let known = known_for(&d1, &[]);
   let (d2, mut enrollment, ctx) = run_to_d2(&d1, &s1, &known).unwrap();
-  let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
-  let pair = created(enrollment.activate(&confirmation, NOT_REVOKED).unwrap()).pair_id();
+  let reg = registry();
+  let c = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
 
-  let revoked = [pair];
-  let is_revoked = |id| revoked.contains(&id);
-  // Active record, revocation recorded elsewhere: refused and moved to revoked.
-  assert!(enrollment.activate(&confirmation, is_revoked).is_err());
+  // First attempt: the store fails, so mark_stored is never called.
+  let Activation::Prepared(first) = enrollment.activate(&c, &reg).unwrap() else {
+    panic!()
+  };
+  assert!(!enrollment.is_active());
+  // Retry produces the same share.
+  let Activation::Prepared(second) = enrollment.activate(&c, &reg).unwrap() else {
+    panic!()
+  };
+  assert_eq!(first.share().pair_id(), second.share().pair_id());
+  assert_eq!(
+    *first.share().secret_scalar().unwrap(),
+    *second.share().secret_scalar().unwrap()
+  );
+
+  // A prepared share from another enrollment is refused by mark_stored.
+  let (d3, mut other, ctx3) = run_to_d2(&d1, &s1, &known).unwrap();
+  let c3 = reshare::enrollment_confirmation(&d3, &ctx3, &mut OsRng).unwrap();
+  let Activation::Prepared(foreign) = other.activate(&c3, &reg).unwrap() else {
+    panic!()
+  };
+  assert!(enrollment.mark_stored(&foreign).is_err());
+
+  enrollment.mark_stored(&second).unwrap();
+  assert!(enrollment.is_active());
+  assert!(matches!(
+    enrollment.activate(&c, &reg),
+    Ok(Activation::AlreadyActive(_))
+  ));
+  assert!(enrollment.mark_stored(&second).is_err());
+}
+
+/// Review 2, finding 3 and review 3, finding 1: the record moves one way, and
+/// before anything is released the registry is asked about the enrollment
+/// id and both pairs; a pending record restored from an old backup cannot
+/// be activated once its enrollment id was cancelled or a pair revoked.
+#[test]
+fn revoked_or_cancelled_enrollments_cannot_be_activated() {
+  let (d1, s1) = dkg_pair(KeyPurpose::User);
+  let known = known_for(&d1, &[]);
+
+  // Active record whose result pair is revoked in the registry.
+  let (d2, mut enrollment, ctx) = run_to_d2(&d1, &s1, &known).unwrap();
+  let c = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
+  let pair = activate_and_store(&mut enrollment, &c, &registry())
+    .unwrap()
+    .pair_id();
+  let mut reg = registry();
+  reg.revoked.insert(pair);
+  assert!(enrollment.activate(&c, &reg).is_err());
   assert!(enrollment.is_revoked());
-  assert!(enrollment.activate(&confirmation, NOT_REVOKED).is_err());
+  assert!(enrollment.activate(&c, &registry()).is_err());
+  // The public facts survive revocation.
+  assert_eq!(enrollment.info().result_pair, pair);
+  assert_eq!(enrollment.info().enrollment_id, ctx.enrollment_id);
 
-  // Explicit revoke, then retry.
+  // Explicit revoke of a pending record, then retry.
   let (d3, mut e3, ctx3) = run_to_d2(&d1, &s1, &known).unwrap();
   e3.revoke();
   let c3 = reshare::enrollment_confirmation(&d3, &ctx3, &mut OsRng).unwrap();
-  assert!(e3.activate(&c3, NOT_REVOKED).is_err());
+  assert!(e3.activate(&c3, &registry()).is_err());
+  assert_eq!(e3.info().enrollment_id, ctx3.enrollment_id);
 
-  // Restored pending record of the revoked pair: refused before any share
-  // is released. (Modelled by a pending record whose result is revoked.)
-  let (d4, mut stale_pending, ctx4) = run_to_d2(&d1, &s1, &known).unwrap();
+  // A pending copy (restored from a backup) whose enrollment id was
+  // cancelled — the result pair never existed, so only the id can match.
+  let (d4, mut restored, ctx4) = run_to_d2(&d1, &s1, &known).unwrap();
   let c4 = reshare::enrollment_confirmation(&d4, &ctx4, &mut OsRng).unwrap();
-  assert!(stale_pending.activate(&c4, |_| true).is_err());
-  assert!(stale_pending.is_revoked());
+  let mut reg = registry();
+  reg.cancelled.insert(ctx4.enrollment_id);
+  assert!(restored.activate(&c4, &reg).is_err());
+  assert!(restored.is_revoked());
+
+  // A pending record whose source pair has been revoked meanwhile.
+  let (d5, mut e5, ctx5) = run_to_d2(&d1, &s1, &known).unwrap();
+  let c5 = reshare::enrollment_confirmation(&d5, &ctx5, &mut OsRng).unwrap();
+  let mut reg = registry();
+  reg.revoked.insert(d1.pair_id());
+  assert!(e5.activate(&c5, &reg).is_err());
+  assert!(e5.is_revoked());
+}
+
+/// Review 3, finding 1: when the registry cannot answer, nothing is released
+/// and the record stays pending for a later retry.
+#[test]
+fn registry_errors_release_nothing() {
+  let (d1, s1) = dkg_pair(KeyPurpose::User);
+  let known = known_for(&d1, &[]);
+  let (d2, mut enrollment, ctx) = run_to_d2(&d1, &s1, &known).unwrap();
+  let c = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
+  let reg = registry();
+  reg.down.set(true);
+  assert!(matches!(enrollment.activate(&c, &reg), Err(Error::Lookup)));
+  assert!(!enrollment.is_active() && !enrollment.is_revoked());
+  reg.down.set(false);
+  assert!(activate_and_store(&mut enrollment, &c, &reg).is_ok());
+}
+
+/// Review 3 (minor): the list digest ignores order and duplicates, refuses
+/// invalid points and the identity, and caps the number of entries.
+#[test]
+fn known_share_list_edge_cases() {
+  let a = point::encode_point(&(ProjectivePoint::GENERATOR * Scalar::from(3u64))).unwrap();
+  let b = point::encode_point(&(ProjectivePoint::GENERATOR * Scalar::from(4u64))).unwrap();
+  let digest = reshare::known_shares_digest(&[a, b]).unwrap();
+  assert_eq!(reshare::known_shares_digest(&[b, a]).unwrap(), digest);
+  assert_eq!(reshare::known_shares_digest(&[a, b, a, b]).unwrap(), digest);
+  assert_ne!(reshare::known_shares_digest(&[a]).unwrap(), digest);
+
+  let identity = [0u8; 33];
+  assert!(reshare::known_shares_digest(&[a, identity]).is_err());
+  // Only the 0x02/0x03 tags: k256 alone would accept the SEC1 "compact" tag
+  // 0x05 for the same x, and 0x04 is the uncompressed tag.
+  for tag in [0x00, 0x04, 0x05] {
+    let mut other_tag = a;
+    other_tag[0] = tag;
+    assert!(
+      reshare::known_shares_digest(&[other_tag]).is_err(),
+      "tag {tag}"
+    );
+  }
+  let mut bad_x = [0xffu8; 33];
+  bad_x[0] = 0x02;
+  assert!(reshare::known_shares_digest(&[bad_x]).is_err());
+
+  let many = vec![a; reshare::MAX_KNOWN_SHARES + 1];
+  assert!(reshare::known_shares_digest(&many).is_err());
+  assert!(reshare::known_shares_digest(&many[1..]).is_ok());
 }
 
 #[test]
