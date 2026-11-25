@@ -1,0 +1,20 @@
+# Rust
+/target/
+crates/rime-wasm/pkg/
+
+# Node
+node_modules/
+.pnpm-store/
+.svelte-kit/
+build/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Env / editor / OS
+.env
+.env.*
+!.env.example
+.DS_Store
+.idea/
+*.swp
