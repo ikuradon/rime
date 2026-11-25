@@ -9,6 +9,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 mod ecdh;
+mod interop;
 mod keygen_sign;
 mod nip04;
 mod nip44_vectors;

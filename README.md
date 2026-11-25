@@ -18,6 +18,7 @@ apps/                   pnpm workspace（Vite+）
   lp/                   ランディングページ: SvelteKit（全ページ prerender）
 packages/
   api-types/            WebApp とサーバ間の型（TypeScript）
+  crypto-interop/       rime-core の署名・暗号文を nostr-tools で検証するテスト
 docs/                   設計メモ
 ```
 
