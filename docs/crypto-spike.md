@@ -71,7 +71,7 @@ round1 の放送の一貫性は自明。
 - 独立検証: Rust の `nostr` crate（libsecp256k1）でイベント JSON をパースして `verify`／`verify_id`。JS の nostr-tools
   （@noble/curves）で `verifyEvent` と `getEventHash`（`packages/crypto-interop`）。wasm32 上では k256 の BIP-340 検証器。
 
-## 4. 再共有（端末追加）— 自作（v2、3 回のレビューを反映）
+## 4. 再共有（端末追加）— 自作（v2、4 回のレビューを反映）
 
 `crates/rime-core/src/reshare.rs` の冒頭に構成を書いた。要約:
 
@@ -92,12 +92,15 @@ round1 の放送の一貫性は自明。
    違う（更新が実際に起きた）ことを確かめて保存（`new_device_finish`。期待する `ctx` は D2 自身が持つもの）
 6. D2 → サーバ（保存の後）: `D'` と、`ctx` に結び付いた `d'` の知識証明（`enrollment_confirmation`。serai `dleq` の
    単一生成元の証明 = Schnorr 証明。何度でも作り直せる）
-7. サーバ（`ServerEnrollment::activate`）: どの状態でも `D' = D + Δ + ε·G` と知識証明を同じ transcript で検証し、
-   次に権威あるストア（`EnrollmentRegistry`）に「登録 ID の取り消し」「ソース組の失効」「結果組の失効」を照会する。照会が
-   失敗したら何も出さずに状態はそのまま（`Error::Lookup`）。pending なら保存すべき持ち分を返すが状態は pending のまま
-   （`Activation::Prepared`）。呼び出し側が持ち分と新しい状態を保存してから `mark_stored` で active にする。active での
-   再試行は `PairId` だけを返し、秘密は返さない（`Activation::AlreadyActive`）。登録 ID・アカウント・用途・グループ鍵・
-   ソース組・結果組（`EnrollmentInfo`）は revoked を含む全状態で保持する。ここで旧組には触らない
+7. サーバ（`ServerEnrollment::activate`）: revoked なら即座に拒否する。pending と active では `D' = D + Δ + ε·G` と知識証明を
+   同じ transcript で検証し、次に権威あるストア（`EnrollmentRegistry::status`）に一回だけ照会する（登録 ID の取り消し・
+   ソース組の失効・結果組の失効を一貫した一つの時点で読む）。照会が失敗したら何も出さず状態はそのまま（`Error::Lookup`）。
+   pending は取り消し・ソース失効・結果失効のどれでも拒否する。active は結果組の失効だけで拒否する（下記）。pending なら
+   `Activation::Prepared` を返すが状態は pending のまま。`PreparedActivation` は署名・ECDH に使える `PairShare` を出さず、
+   保存用のバイト列（`storage_bytes`）だけを出す。呼び出し側が保存を確定してから `mark_stored(prepared)` を呼ぶと、登録 ID・
+   文脈ダイジェスト・結果組を照合して active にし、そこで初めて `PairShare` を返す。active での再試行は `PairId` だけを返し、
+   秘密は返さない（`Activation::AlreadyActive`）。登録 ID・アカウント・用途・グループ鍵・ソース組・結果組
+   （`EnrollmentInfo`）は revoked を含む全状態で保持する。ここで旧組には触らない
 
 - 指摘 1（サーバが `δ` を見てから `ε` を決め、更新をゼロにしたり別の組に合わせたりできる）: 5 のコミットメント照合で
   拒否する（`server_cannot_choose_its_contribution_after_seeing_delta`）。サーバの台帳に頼らず、D1 由来の一覧との比較でも
@@ -130,6 +133,17 @@ round1 の放送の一貫性は自明。
 
 サーバが D1 の組の自分側（`s`）を捨てると、D1 の `d` と D2 の組の `s'` は `2d − s' = x − 2r ≠ x` なので署名にならない
 （`revocation`）。署名の nonce も組に結び付く（`nonce_from_another_pair_is_refused`）。
+
+**端末ごとに独立した失効（4 回目の指摘 1）**
+
+- 確定した組（active）は、作られたもとの組（ソース）から独立している。ソースの失効（例: 復旧キットから新端末を登録した後に
+  キットを失効させる）は、確定済みの子の組を失効させない。組の失効はその組自身の失効記録だけで決まる。
+- ソースの現役性は、未確定（pending）の登録を承認する条件にだけ使う。ソースが失効したら、そこから始まった未完了の登録は
+  有効化できない。
+- 保存を確定した直後にソースが失効し、応答が失われた場合も、端末の再送には `AlreadyActive` を返す
+  （`established_pairs_do_not_follow_their_source`）。古い登録 ID の取り消し記録も、確定済みの組は失効させない。
+- 旧組の失効を子の組に連鎖させたい運用（例: 侵害された端末から登録された組をまとめて止める）は、子の組を個別に失効させる
+  （端末ごとの失効の繰り返し）として行い、コアでは暗黙に連鎖させない。
 
 **失効の要件（レビュー指摘 3、設計メモ）**
 
@@ -235,7 +249,18 @@ round1 の放送の一貫性は自明。
   確定後に応答を失ったときは、秘密を返さず既存の結果（`PairId`）だけを返す。`activate` と `mark_stored` はこの順序を
   型で表す（`Prepared` は状態を変えず、`mark_stored` だけが active にする）。
 - `&mut self` による逐次性は一つのプロセス内に限られる。複数インスタンスでは、行ロックや条件付き更新で同じ登録 ID への
-  並行な有効化と失効を直列化する。
+  並行な有効化と失効を直列化する。確定操作は登録 ID・文脈・結果組・状態のバージョンに拘束し、失効の照会と、新しい状態・
+  暗号化済み持ち分の書き込みを、同じ行ロックか競合を検知できる条件付きトランザクションの中で行う。古いスナップショットから
+  失効を読むだけでは足りない。
+- コアは永続用の active 表現をまだ持たない（`ServerEnrollment` は直列化できない）。実ストアの実装で、pending・active・
+  revoked の永続表現と確定の境界を定義する。
+- 確定に失敗したら `PreparedActivation` を捨てて永続化された pending から再開する。確定まで署名・ECDH に使わず、
+  `PreparedActivation` や `storage_bytes` をログや外部への応答に出さない。複数ワーカーが同じ pending を準備した場合は、
+  条件付き更新に勝った一つだけが確定する。
+- 一覧の上限（`MAX_KNOWN_SHARES` = 1024、重複排除の前の件数）: 一つの A/B 鍵で、現役と失効済みの組の累計がこれを超えると
+  登録と復旧が止まる。送信側で重複を除いた正規の集合を送る。上限に近づいたら警告し、到達したら鍵の作り直し（新しい A/B
+  への移行）か、履歴の証明（署名付きの追記型台帳のチェックポイント）で一覧を短くする方式を選ぶ。通信時の確保量にも上限を
+  設ける。
 - サービス層のテストに、クラッシュ、DB 書き込み失敗、有効化と失効の同時実行、スナップショットの復元を含める。
 - メッセージ長・一覧件数（`MAX_KNOWN_SHARES`）・重複の扱いの上限は、通信層でもデコード前に適用する。
 
@@ -325,6 +350,16 @@ round1 の放送の一貫性は自明。
 | 軽微: 再試行の返り値・照会失敗    | 返すのは `PairId` と明記、`Error::Lookup`                                                                                                                                                | —                                                                                         |
 | 軽微: 一覧の上限と境界            | `MAX_KNOWN_SHARES`、順序・重複・不正点・単位元・タグの直接テスト。テストで見つかった `0x05` タグの受理を修正                                                                             | `known_share_list_edge_cases`                                                             |
 | 軽微: δ/ε で漏れる対象            | `reshare.rs` と本番要件で区別（ε → 新端末持ち分、δ → 旧端末持ち分）                                                                                                                      | —                                                                                         |
+
+4 回目のレビュー（`5f240fe` に対して）:
+
+| 指摘                                                | 対応                                                                                                                                                                                           | テスト                                                                                                 |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| 重要 1: 確定済みの組がソースの失効で revoked になる | ソースの現役性は pending の承認条件だけ。active は結果組自身の失効でのみ拒否。端末ごとの独立した失効を明記                                                                                     | `established_pairs_do_not_follow_their_source`、`revoked_or_cancelled_enrollments_cannot_be_activated` |
+| 重要 2: Prepared が独立して使える                   | `PreparedActivation` は `PairShare` を出さず保存用バイト列だけ。`mark_stored` が登録 ID・文脈・結果組を照合して初めて `PairShare` を返す。トランザクション・行ロック・複数ワーカーは本番要件に | `pending_is_kept_until_the_share_is_stored`                                                            |
+| 軽微: 照会の一貫性                                  | `EnrollmentRegistry::status` の一回の照会で判定                                                                                                                                                | `registry_errors_release_nothing`                                                                      |
+| 軽微: 一覧の上限到達時                              | 本番要件に運用を記載                                                                                                                                                                           | —                                                                                                      |
+| 軽微: 「全状態で検証」                              | revoked は即拒否、pending と active で同じ transcript と明記                                                                                                                                   | —                                                                                                      |
 
 ## 開発メモ
 
