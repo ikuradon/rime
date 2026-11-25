@@ -1,0 +1,26 @@
+{
+  "name": "rime",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "vp check && eslint && prettier --check \"apps/**/*.svelte\" && vp run --filter './apps/*' --filter './packages/*' check && vp run --filter './apps/*' --filter './packages/*' test",
+    "fix": "vp check --fix && eslint --fix && prettier --write \"apps/**/*.svelte\"",
+    "build": "vp run --filter './apps/*' build"
+  },
+  "devDependencies": {
+    "eslint": "catalog:",
+    "eslint-plugin-svelte": "catalog:",
+    "globals": "catalog:",
+    "prettier": "catalog:",
+    "prettier-plugin-svelte": "catalog:",
+    "svelte": "catalog:",
+    "svelte-eslint-parser": "catalog:",
+    "typescript": "catalog:",
+    "typescript-eslint": "catalog:",
+    "vite-plus": "catalog:"
+  },
+  "engines": {
+    "node": ">=26.13.1"
+  },
+  "packageManager": "pnpm@12.23.0"
+}

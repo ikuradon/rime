@@ -1,0 +1,16 @@
+{
+  "name": "@rime/api-types",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Types shared between the Rime WebApp and rime-server.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "check": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "catalog:"
+  }
+}

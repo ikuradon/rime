@@ -1,0 +1,41 @@
+// ESLint runs only on `.svelte` files.
+//
+// Oxlint (via `vp check`) lints every .ts/.js file and the <script> blocks of
+// .svelte files, but it cannot see Svelte templates. eslint-plugin-svelte
+// fills that gap (e.g. `{@html}` XSS, invalid bindings, unused
+// svelte-ignore comments). JS/TS rules stay with Oxlint so the two linters do
+// not report the same problem twice.
+import svelte from "eslint-plugin-svelte";
+import { defineConfig } from "eslint/config";
+import globals from "globals";
+import ts from "typescript-eslint";
+
+export default defineConfig(
+  {
+    ignores: ["**/node_modules/**", "**/build/**", "**/.svelte-kit/**", "target/**", "crates/**"],
+  },
+  {
+    files: ["**/*.svelte"],
+    extends: [svelte.configs.recommended],
+    languageOptions: {
+      globals: { ...globals.browser },
+      parserOptions: {
+        parser: ts.parser,
+        extraFileExtensions: [".svelte"],
+        projectService: true,
+      },
+    },
+    linterOptions: { reportUnusedDisableDirectives: "error" },
+    rules: {
+      "svelte/block-lang": ["error", { script: "ts", style: [null] }],
+      "svelte/button-has-type": "error",
+      "svelte/no-at-html-tags": "error",
+      "svelte/no-target-blank": "error",
+      "svelte/no-unused-class-name": "error",
+      "svelte/no-useless-mustaches": "error",
+      "svelte/prefer-const": "error",
+      "svelte/require-each-key": "error",
+      "svelte/valid-each-key": "error",
+    },
+  },
+);
