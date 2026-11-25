@@ -387,6 +387,24 @@ impl PairShare {
     expected_purpose: KeyPurpose,
     expected_key: PublicKey,
   ) -> Result<Self> {
+    let share = Self::decode_export(bytes)?;
+    if share.purpose != expected_purpose {
+      return Err(Error::PurposeMismatch);
+    }
+    if share.public_key != expected_key {
+      return Err(Error::InvalidShare("not the expected group key"));
+    }
+    Ok(share)
+  }
+
+  /// The pair id of an exported share, with every consistency check but no
+  /// expectations about purpose or key. Crate-private: used to see what a
+  /// storage slot already holds, never to load a share for use.
+  pub(crate) fn exported_pair_id(bytes: &[u8]) -> Result<PairId> {
+    Self::decode_export(bytes).map(|share| share.pair_id)
+  }
+
+  fn decode_export(bytes: &[u8]) -> Result<Self> {
     let rest = bytes
       .strip_prefix(EXPORT_MAGIC)
       .ok_or(Error::Encoding("bad magic"))?;
@@ -406,19 +424,12 @@ impl PairShare {
     if !rest.is_empty() {
       return Err(Error::Encoding("trailing bytes"));
     }
-    let share = Self::new(
+    Self::new(
       purpose,
       role,
       frost::keys::KeyPackage::deserialize(kp)?,
       frost::keys::PublicKeyPackage::deserialize(public)?,
-    )?;
-    if share.purpose != expected_purpose {
-      return Err(Error::PurposeMismatch);
-    }
-    if share.public_key != expected_key {
-      return Err(Error::InvalidShare("not the expected group key"));
-    }
-    Ok(share)
+    )
   }
 }
 

@@ -12,8 +12,8 @@ use k256::elliptic_curve::Field;
 use k256::elliptic_curve::point::AffineCoordinates;
 use k256::{ProjectivePoint, Scalar};
 use rime_core::{
-  KeyPurpose, OsRng, PairShare, PublicKey, Role, SignedEvent, UnsignedEvent, dkg, ecdh, nip04,
-  nip44, reshare, sign,
+  KeyPurpose, OsRng, PairShare, PublicKey, Role, SignedEvent, UnsignedEvent, dkg, ecdh, import,
+  nip04, nip44, reshare, sign, storage_check,
 };
 use wasm_bindgen_test::wasm_bindgen_test;
 
@@ -56,6 +56,57 @@ impl reshare::EnrollmentRegistry for NoRecords {
   }
 }
 
+/// In-memory share slots keyed by pair id (`IndexedDB` in the WebApp).
+struct Slots(Vec<(rime_core::PairId, rime_core::Zeroizing<Vec<u8>>)>);
+
+impl storage_check::ShareStore for Slots {
+  fn write(
+    &mut self,
+    pair: rime_core::PairId,
+    bytes: &[u8],
+  ) -> Result<(), storage_check::StoreError> {
+    self.0.retain(|(p, _)| *p != pair);
+    self
+      .0
+      .push((pair, rime_core::Zeroizing::new(bytes.to_vec())));
+    Ok(())
+  }
+  fn read(
+    &self,
+    pair: rime_core::PairId,
+  ) -> Result<Option<rime_core::Zeroizing<Vec<u8>>>, storage_check::StoreError> {
+    Ok(
+      self
+        .0
+        .iter()
+        .find(|(p, _)| *p == pair)
+        .map(|(_, b)| b.clone()),
+    )
+  }
+}
+
+/// Store, read back, answer the storage challenge, activate and commit.
+fn check_and_activate(
+  enrollment: &mut reshare::ServerEnrollment,
+  device: &PairShare,
+  binding: &storage_check::EnrollmentBinding,
+) -> PairShare {
+  let reshare::Challenge::Check(challenge) = enrollment
+    .storage_challenge(&NoRecords, &mut OsRng)
+    .unwrap()
+  else {
+    panic!("expected a pending record");
+  };
+  let mut store = Slots(Vec::new());
+  let check =
+    storage_check::store_and_respond(device, &mut store, binding, &challenge, &mut OsRng).unwrap();
+  let reshare::Activation::Prepared(prepared) = enrollment.activate(&check, &NoRecords).unwrap()
+  else {
+    panic!("expected a pending record");
+  };
+  enrollment.mark_stored(*prepared).unwrap()
+}
+
 fn note(pubkey: PublicKey) -> UnsignedEvent {
   UnsignedEvent {
     pubkey,
@@ -89,13 +140,7 @@ fn generate_sign_reshare_revoke() {
   let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
   let (mut enrollment, to_new_from_srv) = reshare::server_respond(&s1, state, to_srv).unwrap();
   let d2 = reshare::new_device_finish(&ctx, to_new, to_new_from_srv).unwrap();
-  let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
-  let reshare::Activation::Prepared(prepared) =
-    enrollment.activate(&confirmation, &NoRecords).unwrap()
-  else {
-    panic!("expected a pending record");
-  };
-  let s2 = enrollment.mark_stored(*prepared).unwrap();
+  let s2 = check_and_activate(&mut enrollment, &d2, &ctx.binding());
   assert_eq!(d2.public_key(), d1.public_key());
   assert!(bip340_ok(
     &sign_with(&d2, &s2, &note(d1.public_key())).unwrap()
@@ -143,4 +188,59 @@ fn cooperative_ecdh_and_encryption() {
   assert_eq!(nip44::decrypt_rpc(&key, &ct).unwrap(), "こんにちは");
   let ct = nip04::encrypt(&shared, "hi", &mut OsRng).unwrap();
   assert_eq!(nip04::decrypt(&shared, &ct).unwrap(), "hi");
+}
+
+#[wasm_bindgen_test]
+fn import_an_nsec_and_add_a_device() {
+  // A throwaway key, odd or even y.
+  let secret = Scalar::random(&mut OsRng);
+  let original = ProjectivePoint::GENERATOR * secret;
+  let npub: [u8; 32] = original.to_affine().x().into();
+  let mut nsec = String::new();
+  bech32::encode_lower_to_fmt::<bech32::Bech32, _>(
+    &mut nsec,
+    bech32::Hrp::parse("nsec").unwrap(),
+    &secret.to_bytes(),
+  )
+  .unwrap();
+
+  let imported = import::import_nsec(
+    rime_core::Zeroizing::new(nsec),
+    [1; 32],
+    [3; 32],
+    &mut OsRng,
+  )
+  .unwrap();
+  assert_eq!(imported.device.public_key().to_bytes(), npub);
+  let mut enrollment =
+    import::server_accept_import(&[1; 32], &[3; 32], imported.for_server).unwrap();
+  let s1 = check_and_activate(
+    &mut enrollment,
+    &imported.device,
+    &imported.context.binding(),
+  );
+  let d1 = imported.device;
+  assert!(bip340_ok(
+    &sign_with(&d1, &s1, &note(d1.public_key())).unwrap()
+  ));
+
+  // The imported pair adds a device like any other.
+  let known = [d1.verifying_share(Role::Device).unwrap()];
+  let ctx = reshare::EnrollmentContext {
+    account: [1; 32],
+    purpose: KeyPurpose::User,
+    group_key: d1.public_key(),
+    source_pair: d1.pair_id(),
+    enrollment_id: [4; 32],
+    new_device_key: d1.public_key(),
+    known_shares: reshare::known_shares_digest(&known).unwrap(),
+  };
+  let (state, commitment) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
+  let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
+  let (mut enrollment, from_srv) = reshare::server_respond(&s1, state, to_srv).unwrap();
+  let d2 = reshare::new_device_finish(&ctx, to_new, from_srv).unwrap();
+  let s2 = check_and_activate(&mut enrollment, &d2, &ctx.binding());
+  assert!(bip340_ok(
+    &sign_with(&d2, &s2, &note(d1.public_key())).unwrap()
+  ));
 }

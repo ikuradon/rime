@@ -2,18 +2,24 @@
 //!
 //! [`dealer_pair`] splits a known key (official test vectors) with FROST's
 //! trusted dealer: that only happens here, to compare against single-key
-//! reference results. Library code never sees a full key.
+//! reference results. Library code never assembles a full key; the one
+//! place that sees one is `import`, which splits the key the user brought.
 //!
 //! Native only (the nostr crate links libsecp256k1); `tests/wasm.rs` covers
 //! wasm32.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod check;
 mod ecdh;
+mod import;
 mod interop;
 mod keygen_sign;
 mod nip04;
 mod nip44_vectors;
 mod reshare;
+
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 use frost::keys::EvenY;
 use frost_secp256k1_tr as frost;
@@ -21,8 +27,162 @@ use rand_core::OsRng;
 
 use crate::ecdh::SharedSecret;
 use crate::event::{SignedEvent, UnsignedEvent};
-use crate::share::{KeyPurpose, PairShare, PublicKey, Role};
+use crate::reshare::{
+  Activation, Challenge, EnrollmentInfo, EnrollmentRegistry, LookupError, RegistryStatus,
+  ServerEnrollment,
+};
+use crate::share::{KeyPurpose, PairId, PairShare, PublicKey, Role};
+use crate::storage_check::{
+  self, EnrollmentBinding, ShareStore, StorageChallenge, StorageCheck, StoreError,
+};
 use crate::{Result, dkg, sign};
+use zeroize::Zeroizing;
+
+/// In-memory stand-in for the server's authoritative store.
+#[derive(Default)]
+pub(crate) struct Registry {
+  pub(crate) cancelled: HashSet<[u8; 32]>,
+  pub(crate) revoked: HashSet<PairId>,
+  pub(crate) down: Cell<bool>,
+}
+
+impl EnrollmentRegistry for Registry {
+  fn status(&self, info: &EnrollmentInfo) -> core::result::Result<RegistryStatus, LookupError> {
+    if self.down.get() {
+      return Err(LookupError);
+    }
+    Ok(RegistryStatus {
+      enrollment_cancelled: self.cancelled.contains(&info.enrollment_id),
+      source_revoked: info
+        .source_pair
+        .is_some_and(|pair| self.revoked.contains(&pair)),
+      result_revoked: self.revoked.contains(&info.result_pair),
+    })
+  }
+}
+
+pub(crate) fn registry() -> Registry {
+  Registry::default()
+}
+
+/// Test share store: in-memory slots keyed by pair id, with injectable
+/// failures and a broken key mapping.
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools, reason = "independent failure knobs")]
+pub(crate) struct MemoryStore {
+  pub(crate) slots: HashMap<PairId, Zeroizing<Vec<u8>>>,
+  /// `write` fails.
+  pub(crate) fail_write: bool,
+  /// `write` reports success but keeps nothing.
+  pub(crate) drop_writes: bool,
+  /// Reads fail before anything was written (the check before the write).
+  pub(crate) fail_read_before_write: bool,
+  /// Reads fail once something was written (the read-back).
+  pub(crate) fail_read: bool,
+  /// Once something was written, `read` returns these bytes instead.
+  pub(crate) read_instead: Option<Vec<u8>>,
+  /// Ignores the pair id: every pair lands in one slot (a broken mapping).
+  pub(crate) misroute: bool,
+  written: bool,
+}
+
+impl MemoryStore {
+  /// A store whose read-back returns `bytes`, whatever was written.
+  pub(crate) fn reading(bytes: &[u8]) -> Self {
+    Self {
+      read_instead: Some(bytes.to_vec()),
+      ..Self::default()
+    }
+  }
+
+  fn key(&self, pair: PairId) -> PairId {
+    if self.misroute {
+      PairId::from_bytes([0; 32])
+    } else {
+      pair
+    }
+  }
+
+  /// Puts `bytes` in `pair`'s slot (what an earlier session left there).
+  pub(crate) fn preload(&mut self, pair: PairId, bytes: &[u8]) {
+    let key = self.key(pair);
+    self.slots.insert(key, Zeroizing::new(bytes.to_vec()));
+  }
+
+  /// What the slot of `pair` holds.
+  pub(crate) fn held(&self, pair: PairId) -> Option<&[u8]> {
+    self.slots.get(&self.key(pair)).map(|b| b.as_slice())
+  }
+}
+
+impl ShareStore for MemoryStore {
+  fn write(&mut self, pair: PairId, bytes: &[u8]) -> core::result::Result<(), StoreError> {
+    if self.fail_write {
+      return Err(StoreError);
+    }
+    self.written = true;
+    if !self.drop_writes {
+      let key = self.key(pair);
+      self.slots.insert(key, Zeroizing::new(bytes.to_vec()));
+    }
+    Ok(())
+  }
+
+  fn read(&self, pair: PairId) -> core::result::Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+    if self.written {
+      if self.fail_read {
+        return Err(StoreError);
+      }
+      if let Some(bytes) = &self.read_instead {
+        return Ok(Some(Zeroizing::new(bytes.clone())));
+      }
+    } else if self.fail_read_before_write {
+      return Err(StoreError);
+    }
+    Ok(self.slots.get(&self.key(pair)).cloned())
+  }
+}
+
+/// A fresh storage challenge from a pending record.
+pub(crate) fn challenge_of(enrollment: &mut ServerEnrollment) -> StorageChallenge {
+  match enrollment
+    .storage_challenge(&registry(), &mut OsRng)
+    .unwrap()
+  {
+    Challenge::Check(challenge) => *challenge,
+    Challenge::AlreadyActive(_) => panic!("expected a pending record"),
+  }
+}
+
+/// The device side of the storage check: store the share in a working
+/// store, read it back, and answer a fresh challenge with what was read back.
+pub(crate) fn answer_check(
+  enrollment: &mut ServerEnrollment,
+  device: &PairShare,
+  binding: &EnrollmentBinding,
+) -> StorageCheck {
+  let challenge = challenge_of(enrollment);
+  let mut store = MemoryStore::default();
+  storage_check::store_and_respond(device, &mut store, binding, &challenge, &mut OsRng).unwrap()
+}
+
+/// Storage check, activation and the server's store, honest parties.
+pub(crate) fn activate_and_store(
+  enrollment: &mut ServerEnrollment,
+  device: &PairShare,
+  binding: &EnrollmentBinding,
+  registry: &Registry,
+) -> Result<PairShare> {
+  let check = answer_check(enrollment, device, binding);
+  match enrollment.activate(&check, registry)? {
+    Activation::Prepared(prepared) => {
+      // "Store" the bytes, then commit.
+      let _stored = prepared.storage_bytes()?;
+      enrollment.mark_stored(*prepared)
+    }
+    Activation::AlreadyActive(_) => panic!("expected a pending record"),
+  }
+}
 
 /// Runs the two-party DKG; returns (device, server).
 pub(crate) fn dkg_pair(purpose: KeyPurpose) -> (PairShare, PairShare) {

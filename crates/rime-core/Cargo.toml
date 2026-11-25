@@ -18,6 +18,8 @@ k256 = { version = "0.13.4", default-features = false, features = ["arithmetic",
 dleq = { version = "=0.4.1", default-features = false, features = ["secure_capacity_difference", "serialize"] }
 flexible-transcript = { version = "=0.3.4", default-features = false, features = ["std", "recommended"] }
 # NIP-44 v2 / NIP-04 building blocks (RustCrypto).
+# NIP-19 `nsec` decoding for importing an existing key (`import.rs`).
+bech32 = { version = "0.12.0", default-features = false }
 aes = { version = "0.8.4", features = ["zeroize"] }
 base64 = "0.22.1"
 cbc = { version = "0.1.2", features = ["std", "zeroize"] }
