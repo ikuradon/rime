@@ -22,15 +22,25 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::point;
-use crate::share::{PairShare, PublicKey, Role};
+use crate::share::{KeyPurpose, PairShare, PublicKey, Role};
 
-/// The x coordinate of the ECDH point (NIP-04 key / NIP-44 HKDF input).
-pub struct SharedSecret(Zeroizing<[u8; 32]>);
+/// The x coordinate of the ECDH point (NIP-04 key / NIP-44 HKDF input),
+/// tagged with the key it came from so that A's and B's results cannot be
+/// used for each other's encryption paths.
+pub struct SharedSecret {
+  purpose: KeyPurpose,
+  x: Zeroizing<[u8; 32]>,
+}
 
 impl SharedSecret {
   /// The raw x coordinate. Handle with care.
   pub fn x_coordinate(&self) -> &[u8; 32] {
-    &self.0
+    &self.x
+  }
+
+  /// The key (A or B) this secret was computed with.
+  pub const fn purpose(&self) -> KeyPurpose {
+    self.purpose
   }
 }
 
@@ -112,14 +122,24 @@ pub fn server_partial<R: RngCore + CryptoRng>(
   Ok(Partial { peer, point, proof })
 }
 
-/// Device side: checks the server's partial and completes the ECDH.
+/// Device side: checks the server's partial and completes the ECDH with
+/// `expected_peer`, the peer the caller asked for (not the one the response
+/// claims).
 ///
 /// # Errors
 ///
-/// Fails on a server share, an invalid proof ([`Error::InvalidProof`]) or a degenerate result.
-pub fn device_complete(share: &PairShare, server: &Partial) -> Result<SharedSecret> {
+/// Fails on a server share, a partial for another peer, an invalid proof
+/// ([`Error::InvalidProof`]) or a degenerate result.
+pub fn device_complete(
+  share: &PairShare,
+  expected_peer: PublicKey,
+  server: &Partial,
+) -> Result<SharedSecret> {
   if share.role() != Role::Device {
     return Err(Error::WrongRole("only the device completes the ECDH"));
+  }
+  if server.peer != expected_peer {
+    return Err(Error::Policy("partial is for another peer"));
   }
   let p = server.peer.point()?;
   let server_public = share.verifying_point(Role::Server)? * point::lagrange(Role::Server);
@@ -136,5 +156,8 @@ pub fn device_complete(share: &PairShare, server: &Partial) -> Result<SharedSecr
   if bool::from(shared.is_identity()) {
     return Err(Error::InvalidPublicKey);
   }
-  Ok(SharedSecret(Zeroizing::new(point::x_only(&shared))))
+  Ok(SharedSecret {
+    purpose: share.purpose(),
+    x: Zeroizing::new(point::x_only(&shared)),
+  })
 }

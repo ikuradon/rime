@@ -36,7 +36,7 @@ mod tests;
 pub use error::{Error, Result};
 pub use event::{KIND_NIP46, SignedEvent, UnsignedEvent};
 pub use rand_core::{CryptoRng, OsRng, RngCore};
-pub use share::{KeyPurpose, PairShare, PublicKey, Role};
+pub use share::{KeyPurpose, PairId, PairShare, PublicKey, Role};
 
 /// Version of this crate, as recorded in `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

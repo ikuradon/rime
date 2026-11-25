@@ -152,7 +152,7 @@ fn no_taproot_tweak_at_signing() {
 fn export_import_round_trip() {
   let (dev, srv) = dkg_pair(KeyPurpose::Signer);
   let bytes = dev.export_secret().unwrap();
-  let back = PairShare::import_secret(&bytes).unwrap();
+  let back = PairShare::import_secret(&bytes, KeyPurpose::Signer, dev.public_key()).unwrap();
   assert_eq!(back.public_key(), dev.public_key());
   assert!(nostr_verify(
     &sign_with(&back, &srv, &nip46(dev.public_key())).unwrap()
@@ -161,7 +161,9 @@ fn export_import_round_trip() {
   let mut bad = bytes.to_vec();
   let last = bad.len() - 40;
   bad[last] ^= 1;
-  assert!(PairShare::import_secret(&bad).is_err());
+  assert!(PairShare::import_secret(&bad, KeyPurpose::Signer, dev.public_key()).is_err());
+  // The purpose tag in the bytes is only a claim.
+  assert!(PairShare::import_secret(&bytes, KeyPurpose::User, dev.public_key()).is_err());
 }
 
 #[test]
@@ -169,4 +171,19 @@ fn debug_output_does_not_contain_the_secret() {
   let (dev, _) = dkg_pair(KeyPurpose::User);
   let secret = hex::encode(dev.secret_scalar().unwrap().to_bytes());
   assert!(!format!("{dev:?}").contains(&secret));
+}
+
+/// Review (minor): a nonce is bound to the pair that made it.
+#[test]
+fn nonce_from_another_pair_is_refused() {
+  let (dev, srv) = dkg_pair(KeyPurpose::User);
+  let (other_dev, _) = dkg_pair(KeyPurpose::User);
+  let event = note(dev.public_key(), "x");
+  let (foreign, _) = sign::commit(&other_dev, &mut OsRng);
+  let (_, dc) = sign::commit(&dev, &mut OsRng);
+  let (_, sc) = sign::commit(&srv, &mut OsRng);
+  assert!(matches!(
+    sign::sign_event(&dev, foreign, &event, &dc, &sc),
+    Err(Error::WrongRole(_))
+  ));
 }

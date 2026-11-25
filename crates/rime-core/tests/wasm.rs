@@ -61,10 +61,21 @@ fn generate_sign_reshare_revoke() {
     &sign_with(&d1, &s1, &note(d1.public_key())).unwrap()
   ));
 
-  let (to_new, to_srv) = reshare::device_start(&d1, &mut OsRng).unwrap();
-  let (pending, to_new_from_srv) = reshare::server_step(&s1, to_srv, &mut OsRng).unwrap();
-  let (d2, conf) = reshare::new_device_finish(to_new, to_new_from_srv).unwrap();
-  let s2 = reshare::server_activate(pending, conf).unwrap();
+  let ctx = reshare::EnrollmentContext {
+    account: [1; 32],
+    purpose: KeyPurpose::User,
+    group_key: d1.public_key(),
+    source_pair: d1.pair_id(),
+    enrollment_id: [2; 32],
+    new_device_key: d1.public_key(),
+  };
+  let (state, commitment) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
+  let known = [d1.verifying_share(Role::Device).unwrap()];
+  let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
+  let (pending, to_new_from_srv) = reshare::server_respond(&s1, state, to_srv).unwrap();
+  let d2 = reshare::new_device_finish(&ctx, to_new, to_new_from_srv).unwrap();
+  let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
+  let s2 = pending.activate(&confirmation).unwrap();
   assert_eq!(d2.public_key(), d1.public_key());
   assert!(bip340_ok(
     &sign_with(&d2, &s2, &note(d1.public_key())).unwrap()
@@ -74,7 +85,7 @@ fn generate_sign_reshare_revoke() {
   assert!(sign_with(&d1, &s2, &note(d1.public_key())).is_err());
 
   let kit = d2.export_secret().unwrap();
-  let restored = PairShare::import_secret(&kit).unwrap();
+  let restored = PairShare::import_secret(&kit, KeyPurpose::User, d1.public_key()).unwrap();
   assert!(bip340_ok(
     &sign_with(&restored, &s2, &note(d1.public_key())).unwrap()
   ));
@@ -98,7 +109,7 @@ fn cooperative_ecdh_and_encryption() {
 
   let partial = ecdh::server_partial(&srv, peer, &mut OsRng).unwrap();
   let partial = ecdh::Partial::from_bytes(peer, &partial.to_bytes().unwrap()).unwrap();
-  let shared = ecdh::device_complete(&dev, &partial).unwrap();
+  let shared = ecdh::device_complete(&dev, peer, &partial).unwrap();
 
   // The peer's single-key ECDH against A.
   let a = k256::PublicKey::from_sec1_bytes(&[&[2u8][..], &dev.public_key().to_bytes()].concat())
@@ -108,8 +119,8 @@ fn cooperative_ecdh_and_encryption() {
   assert_eq!(shared.x_coordinate(), &expected);
 
   let key = nip44::ConversationKey::derive(&shared);
-  let ct = nip44::encrypt(&key, "こんにちは", &mut OsRng).unwrap();
-  assert_eq!(nip44::decrypt(&key, &ct).unwrap(), "こんにちは");
+  let ct = nip44::encrypt_rpc(&key, "こんにちは", &mut OsRng).unwrap();
+  assert_eq!(nip44::decrypt_rpc(&key, &ct).unwrap(), "こんにちは");
   let ct = nip04::encrypt(&shared, "hi", &mut OsRng).unwrap();
   assert_eq!(nip04::decrypt(&shared, &ct).unwrap(), "hi");
 }

@@ -18,10 +18,10 @@ k256 = { version = "0.13.4", default-features = false, features = ["arithmetic",
 dleq = { version = "=0.4.1", default-features = false, features = ["secure_capacity_difference", "serialize"] }
 flexible-transcript = { version = "=0.3.4", default-features = false, features = ["std", "recommended"] }
 # NIP-44 v2 / NIP-04 building blocks (RustCrypto).
-aes = "0.8.4"
+aes = { version = "0.8.4", features = ["zeroize"] }
 base64 = "0.22.1"
-cbc = { version = "0.1.2", features = ["std"] }
-chacha20 = "0.9.1"
+cbc = { version = "0.1.2", features = ["std", "zeroize"] }
+chacha20 = { version = "0.9.1", features = ["zeroize"] }
 hex = "0.4.3"
 hkdf = "0.12.4"
 hmac = "0.12.1"

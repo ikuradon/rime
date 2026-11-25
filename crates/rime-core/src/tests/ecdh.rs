@@ -85,22 +85,31 @@ fn bad_partials_are_rejected() {
   tampered.extend_from_slice(&bytes[33..]);
   let tampered = ecdh::Partial::from_bytes(peer, &tampered).unwrap();
   assert!(matches!(
-    ecdh::device_complete(&dev, &tampered),
+    ecdh::device_complete(&dev, peer, &tampered),
     Err(Error::InvalidProof)
   ));
 
   // Replayed for another peer.
   let replayed = ecdh::Partial::from_bytes(other, &bytes).unwrap();
   assert!(matches!(
-    ecdh::device_complete(&dev, &replayed),
+    ecdh::device_complete(&dev, other, &replayed),
     Err(Error::InvalidProof)
   ));
+
+  // Review finding 4: a genuine partial for another peer is refused when the
+  // caller asked for `other`.
+  let genuine = ecdh::Partial::from_bytes(peer, &bytes).unwrap();
+  assert!(matches!(
+    ecdh::device_complete(&dev, other, &genuine),
+    Err(Error::Policy(_))
+  ));
+  assert!(ecdh::device_complete(&dev, peer, &genuine).is_ok());
 
   // Made with the server half of a different pair (e.g. after revocation).
   let (_, other_srv) = dkg_pair(KeyPurpose::User);
   let foreign = ecdh::server_partial(&other_srv, peer, &mut OsRng).unwrap();
   assert!(matches!(
-    ecdh::device_complete(&dev, &foreign),
+    ecdh::device_complete(&dev, peer, &foreign),
     Err(Error::InvalidProof)
   ));
 
@@ -110,7 +119,7 @@ fn bad_partials_are_rejected() {
     Err(Error::WrongRole(_))
   ));
   assert!(matches!(
-    ecdh::device_complete(&srv, &good),
+    ecdh::device_complete(&srv, peer, &good),
     Err(Error::WrongRole(_))
   ));
 }

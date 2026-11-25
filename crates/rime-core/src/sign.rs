@@ -22,10 +22,11 @@ use rand_core::{CryptoRng, RngCore};
 
 use crate::error::{Error, Result};
 use crate::event::{KIND_NIP46, SignedEvent, UnsignedEvent};
-use crate::share::{KeyPurpose, PairShare, Role};
+use crate::share::{KeyPurpose, PairId, PairShare, Role};
 
 /// One-time signing nonce. Consumed by [`sign_event`].
 pub struct Nonce {
+  pair: PairId,
   purpose: KeyPurpose,
   role: Role,
   nonces: frost::round1::SigningNonces,
@@ -34,6 +35,7 @@ pub struct Nonce {
 impl std::fmt::Debug for Nonce {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("Nonce")
+      .field("pair", &self.pair)
       .field("purpose", &self.purpose)
       .field("role", &self.role)
       .finish_non_exhaustive()
@@ -66,6 +68,7 @@ pub fn commit<R: RngCore + CryptoRng>(share: &PairShare, rng: &mut R) -> (Nonce,
   let (nonces, commitments) = frost::round1::commit(share.key_package().signing_share(), rng);
   (
     Nonce {
+      pair: share.pair_id(),
       purpose: share.purpose(),
       role: share.role(),
       nonces,
@@ -123,6 +126,9 @@ pub fn sign_event(
   }
   if nonce.purpose != share.purpose() {
     return Err(Error::PurposeMismatch);
+  }
+  if nonce.pair != share.pair_id() {
+    return Err(Error::WrongRole("nonce belongs to another pair"));
   }
   check_policy(share, event)?;
   let package = signing_package(event, device, server)?;

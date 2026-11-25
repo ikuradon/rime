@@ -85,7 +85,7 @@ fn write_interop_fixture() {
       .iter()
       .map(|t| Message {
         plaintext: (*t).into(),
-        ciphertext: nip44::encrypt(&key, t, &mut OsRng).unwrap(),
+        ciphertext: nip44::encrypt_rpc(&key, t, &mut OsRng).unwrap(),
       })
       .collect(),
     nip04: texts

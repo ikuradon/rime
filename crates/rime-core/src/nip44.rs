@@ -14,10 +14,11 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand_core::{CryptoRng, RngCore};
 use sha2::Sha256;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::ecdh::SharedSecret;
 use crate::error::{Error, Result};
+use crate::share::KeyPurpose;
 
 const VERSION: u8 = 2;
 const MIN_PLAINTEXT: usize = 1;
@@ -30,7 +31,14 @@ pub const MAX_PLAINTEXT: usize = 4 * 1024 * 1024;
 const MAX_PAYLOAD: usize = (1 + 32 + 6 + MAX_PLAINTEXT + 32).div_ceil(3) * 4;
 
 /// The NIP-44 v2 conversation key: `HKDF-extract(salt = "nip44-v2", ikm = x)`.
-pub struct ConversationKey(Zeroizing<[u8; 32]>);
+///
+/// It remembers which key (A or B) it came from: A's keys only work with the
+/// `*_rpc` functions (NIP-44 RPCs for the user), B's only with the `*_nip46`
+/// functions (content of kind 24133 events).
+pub struct ConversationKey {
+  purpose: KeyPurpose,
+  key: Zeroizing<[u8; 32]>,
+}
 
 impl std::fmt::Debug for ConversationKey {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -41,20 +49,35 @@ impl std::fmt::Debug for ConversationKey {
 impl ConversationKey {
   /// Derives the conversation key from a cooperative ECDH result.
   pub fn derive(shared: &SharedSecret) -> Self {
-    let (prk, _) = Hkdf::<Sha256>::extract(Some(b"nip44-v2"), shared.x_coordinate());
+    let (mut prk, _) = Hkdf::<Sha256>::extract(Some(b"nip44-v2"), shared.x_coordinate());
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&prk);
-    Self(key)
+    prk.as_mut_slice().zeroize();
+    Self {
+      purpose: shared.purpose(),
+      key,
+    }
   }
 
   #[cfg(all(test, not(target_arch = "wasm32")))]
-  pub(crate) fn from_bytes_for_tests(bytes: [u8; 32]) -> Self {
-    Self(Zeroizing::new(bytes))
+  pub(crate) fn from_bytes_for_tests(purpose: KeyPurpose, bytes: [u8; 32]) -> Self {
+    Self {
+      purpose,
+      key: Zeroizing::new(bytes),
+    }
   }
 
   #[cfg(all(test, not(target_arch = "wasm32")))]
   pub(crate) fn as_bytes(&self) -> &[u8; 32] {
-    &self.0
+    &self.key
+  }
+
+  fn require(&self, purpose: KeyPurpose) -> Result<()> {
+    if self.purpose == purpose {
+      Ok(())
+    } else {
+      Err(Error::Policy("conversation key is for the other key's use"))
+    }
   }
 }
 
@@ -66,7 +89,7 @@ pub(crate) struct MessageKeys {
 }
 
 pub(crate) fn message_keys(key: &ConversationKey, nonce: &[u8; 32]) -> Result<MessageKeys> {
-  let hk = Hkdf::<Sha256>::from_prk(key.0.as_slice()).map_err(|_| Error::Nip44("prk length"))?;
+  let hk = Hkdf::<Sha256>::from_prk(key.key.as_slice()).map_err(|_| Error::Nip44("prk length"))?;
   let mut okm = Zeroizing::new([0u8; 76]);
   hk.expand(nonce, okm.as_mut_slice())
     .map_err(|_| Error::Nip44("hkdf expand"))?;
@@ -158,7 +181,7 @@ fn mac(hmac_key: &[u8; 32], nonce: &[u8; 32], ciphertext: &[u8]) -> Result<Hmac<
 /// # Errors
 ///
 /// Fails if the plaintext is empty or longer than [`MAX_PLAINTEXT`].
-pub fn encrypt<R: RngCore + CryptoRng>(
+pub(crate) fn encrypt<R: RngCore + CryptoRng>(
   key: &ConversationKey,
   plaintext: &str,
   rng: &mut R,
@@ -196,7 +219,7 @@ pub(crate) fn encrypt_with_nonce(
 /// # Errors
 ///
 /// Fails on an unknown version, a bad size, bad base64, a bad MAC, bad padding or non-UTF-8 plaintext.
-pub fn decrypt(key: &ConversationKey, payload: &str) -> Result<String> {
+pub(crate) fn decrypt(key: &ConversationKey, payload: &str) -> Result<String> {
   if payload.is_empty() || payload.starts_with('#') {
     return Err(Error::Nip44("unknown version"));
   }
@@ -225,5 +248,70 @@ pub fn decrypt(key: &ConversationKey, payload: &str) -> Result<String> {
   )
   .apply_keystream(&mut buffer);
   let plaintext = unpad(&buffer)?;
-  String::from_utf8(plaintext.to_vec()).map_err(|_| Error::Nip44("plaintext is not UTF-8"))
+  // Check before copying, so a rejected plaintext is only in `buffer`.
+  let text = std::str::from_utf8(plaintext).map_err(|_| Error::Nip44("plaintext is not UTF-8"))?;
+  Ok(text.to_owned())
+}
+
+/// Encrypts a NIP-44 message for one of the user's RPCs (key A only).
+///
+/// # Errors
+///
+/// Fails for a key B conversation key, or on an invalid plaintext length.
+pub fn encrypt_rpc<R: RngCore + CryptoRng>(
+  key: &ConversationKey,
+  plaintext: &str,
+  rng: &mut R,
+) -> Result<String> {
+  key.require(KeyPurpose::User)?;
+  encrypt(key, plaintext, rng)
+}
+
+/// Decrypts a NIP-44 message for one of the user's RPCs (key A only).
+///
+/// # Errors
+///
+/// Fails for a key B conversation key, or if decryption fails.
+pub fn decrypt_rpc(key: &ConversationKey, payload: &str) -> Result<String> {
+  key.require(KeyPurpose::User)?;
+  decrypt(key, payload)
+}
+
+/// A NIP-46 message is a JSON object with a string `id` (request or response).
+fn check_nip46_message(text: &str) -> Result<()> {
+  let value: serde_json::Value =
+    serde_json::from_str(text).map_err(|_| Error::Policy("not a NIP-46 message"))?;
+  match value.get("id") {
+    Some(serde_json::Value::String(_)) => Ok(()),
+    _ => Err(Error::Policy("not a NIP-46 message")),
+  }
+}
+
+/// Encrypts the content of a kind 24133 (NIP-46) event (key B only).
+///
+/// # Errors
+///
+/// Fails for a key A conversation key, or if `message` is not a NIP-46
+/// request/response object.
+pub fn encrypt_nip46<R: RngCore + CryptoRng>(
+  key: &ConversationKey,
+  message: &str,
+  rng: &mut R,
+) -> Result<String> {
+  key.require(KeyPurpose::Signer)?;
+  check_nip46_message(message)?;
+  encrypt(key, message, rng)
+}
+
+/// Decrypts the content of a kind 24133 (NIP-46) event (key B only).
+///
+/// # Errors
+///
+/// Fails for a key A conversation key, if decryption fails, or if the
+/// plaintext is not a NIP-46 request/response object.
+pub fn decrypt_nip46(key: &ConversationKey, payload: &str) -> Result<String> {
+  key.require(KeyPurpose::Signer)?;
+  let text = Zeroizing::new(decrypt(key, payload)?);
+  check_nip46_message(&text)?;
+  Ok(text.to_string())
 }

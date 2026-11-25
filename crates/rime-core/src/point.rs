@@ -11,6 +11,7 @@ use k256::elliptic_curve::group::GroupEncoding;
 use k256::elliptic_curve::point::AffineCoordinates;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use k256::{ProjectivePoint, PublicKey, Scalar};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
@@ -75,6 +76,22 @@ pub(crate) fn verifying_key_point(key: &frost::VerifyingKey) -> Result<Projectiv
 
 pub(crate) fn verifying_key(point: &ProjectivePoint) -> Result<frost::VerifyingKey> {
   Ok(frost::VerifyingKey::deserialize(&encode_point(point)?)?)
+}
+
+/// BIP-340 style tagged hash with length-prefixed parts:
+/// `SHA256(SHA256(tag) || SHA256(tag) || (len32 || part)*)`.
+pub(crate) fn tagged_hash(tag: &str, parts: &[&[u8]]) -> [u8; 32] {
+  let tag_hash = Sha256::digest(tag.as_bytes());
+  let mut h = Sha256::new();
+  h.update(tag_hash);
+  h.update(tag_hash);
+  for part in parts {
+    // Parts are at most a few hundred bytes.
+    let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+    h.update(len.to_be_bytes());
+    h.update(part);
+  }
+  h.finalize().into()
 }
 
 /// BIP-340 `lift_x`: the point with this x coordinate and an even y.

@@ -117,6 +117,24 @@ impl PublicKey {
   }
 }
 
+/// Identifies one pair (device + server) of one key: a tagged hash of the
+/// purpose, the group key and both verifying shares. Public.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PairId([u8; 32]);
+
+impl PairId {
+  /// The 32 bytes.
+  pub const fn to_bytes(self) -> [u8; 32] {
+    self.0
+  }
+}
+
+impl fmt::Debug for PairId {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "PairId({})", hex::encode(self.0))
+  }
+}
+
 impl fmt::Debug for PublicKey {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "PublicKey({})", self.to_hex())
@@ -132,6 +150,7 @@ pub struct PairShare {
   key_package: frost::keys::KeyPackage,
   public: frost::keys::PublicKeyPackage,
   public_key: PublicKey,
+  pair_id: PairId,
 }
 
 impl fmt::Debug for PairShare {
@@ -157,14 +176,24 @@ impl PairShare {
   ) -> Result<Self> {
     let public = public.into_even_y(None);
     let group = point::verifying_key_point(public.verifying_key())?;
-    let share = Self {
+    let mut share = Self {
       purpose,
       role,
       key_package: key_package.into_even_y(None),
       public,
       public_key: PublicKey(point::x_only(&group)),
+      pair_id: PairId([0; 32]),
     };
     share.validate()?;
+    share.pair_id = PairId(point::tagged_hash(
+      "rime/pair-id/v1",
+      &[
+        purpose.label(),
+        &share.public_key.0,
+        &point::encode_point(&share.verifying_point(Role::Device)?)?,
+        &point::encode_point(&share.verifying_point(Role::Server)?)?,
+      ],
+    ));
     Ok(share)
   }
 
@@ -261,6 +290,11 @@ impl PairShare {
     self.public_key
   }
 
+  /// Which pair this is.
+  pub const fn pair_id(&self) -> PairId {
+    self.pair_id
+  }
+
   /// The public verification point of either party in this pair.
   ///
   /// # Errors
@@ -296,7 +330,9 @@ impl PairShare {
   }
 
   /// Serialises this share including the secret, e.g. for a recovery kit or
-  /// for local storage (which must encrypt it). Format (spike only):
+  /// for local storage. The output is plaintext: whoever can read it can sign
+  /// with this pair (see docs/crypto-spike.md for where it may live). Format
+  /// (spike only):
   /// `"rimeshr0" | purpose | role | len32 | KeyPackage | len32 | PublicKeyPackage`.
   ///
   /// # Errors
@@ -317,12 +353,19 @@ impl PairShare {
     Ok(out)
   }
 
-  /// Inverse of [`PairShare::export_secret`]; re-runs every consistency check.
+  /// Inverse of [`PairShare::export_secret`]; re-runs every consistency check
+  /// and checks the result against what the caller trusts: the purpose tag in
+  /// the bytes is only a claim.
   ///
   /// # Errors
   ///
-  /// Fails on malformed bytes or inconsistent packages.
-  pub fn import_secret(bytes: &[u8]) -> Result<Self> {
+  /// Fails on malformed bytes, inconsistent packages, or a purpose or group
+  /// key other than the expected ones.
+  pub fn import_secret(
+    bytes: &[u8],
+    expected_purpose: KeyPurpose,
+    expected_key: PublicKey,
+  ) -> Result<Self> {
     let rest = bytes
       .strip_prefix(EXPORT_MAGIC)
       .ok_or(Error::Encoding("bad magic"))?;
@@ -342,12 +385,19 @@ impl PairShare {
     if !rest.is_empty() {
       return Err(Error::Encoding("trailing bytes"));
     }
-    Self::new(
+    let share = Self::new(
       purpose,
       role,
       frost::keys::KeyPackage::deserialize(kp)?,
       frost::keys::PublicKeyPackage::deserialize(public)?,
-    )
+    )?;
+    if share.purpose != expected_purpose {
+      return Err(Error::PurposeMismatch);
+    }
+    if share.public_key != expected_key {
+      return Err(Error::InvalidShare("not the expected group key"));
+    }
+    Ok(share)
   }
 }
 

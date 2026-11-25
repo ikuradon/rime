@@ -80,7 +80,7 @@ pub(crate) fn coop_ecdh(device: &PairShare, server: &PairShare, peer: PublicKey)
   let partial = crate::ecdh::server_partial(server, peer, &mut OsRng).unwrap();
   // Round-trip through bytes like a network hop.
   let partial = crate::ecdh::Partial::from_bytes(peer, &partial.to_bytes().unwrap()).unwrap();
-  crate::ecdh::device_complete(device, &partial).unwrap()
+  crate::ecdh::device_complete(device, peer, &partial).unwrap()
 }
 
 /// TEST ONLY: splits a known secret key into a (device, server) pair with

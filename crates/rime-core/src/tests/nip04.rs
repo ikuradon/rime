@@ -31,3 +31,25 @@ fn round_trip_with_the_nostr_crate() {
   assert!(nip04::decrypt(&shared, "bm9wZQ==").is_err());
   assert!(nip04::decrypt(&shared, "bm9wZQ==?iv=AAAA").is_err());
 }
+
+/// Review finding 5: B's shared secrets are refused by NIP-04.
+#[test]
+fn signer_key_is_refused() {
+  let (dev, srv) = dkg_pair(KeyPurpose::Signer);
+  let peer = nostr_keys(
+    &<k256::Scalar as k256::elliptic_curve::Field>::random(&mut OsRng)
+      .to_bytes()
+      .into(),
+  );
+  let shared = coop_ecdh(&dev, &srv, rime_pk(&peer.public_key()));
+  assert!(matches!(
+    nip04::encrypt(&shared, "hi", &mut OsRng),
+    Err(crate::Error::Policy(_))
+  ));
+  let ct =
+    nostr::nips::nip04::encrypt(peer.secret_key(), &nostr_pk(dev.public_key()), "hi").unwrap();
+  assert!(matches!(
+    nip04::decrypt(&shared, &ct),
+    Err(crate::Error::Policy(_))
+  ));
+}

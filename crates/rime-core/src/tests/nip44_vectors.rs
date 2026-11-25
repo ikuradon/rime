@@ -94,7 +94,7 @@ fn b32(s: &str) -> [u8; 32] {
 }
 
 fn ck(s: &str) -> ConversationKey {
-  ConversationKey::from_bytes_for_tests(b32(s))
+  ConversationKey::from_bytes_for_tests(KeyPurpose::User, b32(s))
 }
 
 fn public_of(secret: &str) -> PublicKey {
@@ -264,9 +264,80 @@ fn round_trip_with_the_nostr_crate() {
   let key = ConversationKey::derive(&coop_ecdh(&dev, &srv, rime_pk(&peer.public_key())));
   let a = nostr_pk(dev.public_key());
   for msg in ["hi", "日本語と🦄", &"x".repeat(5000)] {
-    let ct = nip44::encrypt(&key, msg, &mut OsRng).unwrap();
+    let ct = nip44::encrypt_rpc(&key, msg, &mut OsRng).unwrap();
     assert_eq!(theirs::decrypt(peer.secret_key(), &a, &ct).unwrap(), msg);
     let ct = theirs::encrypt(peer.secret_key(), &a, msg, theirs::Version::V2).unwrap();
-    assert_eq!(nip44::decrypt(&key, &ct).unwrap(), msg);
+    assert_eq!(nip44::decrypt_rpc(&key, &ct).unwrap(), msg);
   }
+}
+
+/// Review finding 5: B encrypts and decrypts the content of kind 24133
+/// events with a NIP-46 client (the nostr crate), and nothing else.
+#[test]
+fn signer_key_round_trips_nip46_content() {
+  use nostr::nips::nip44 as theirs;
+  let (b_dev, b_srv) = dkg_pair(KeyPurpose::Signer);
+  let client = nostr_keys(
+    &<k256::Scalar as k256::elliptic_curve::Field>::random(&mut OsRng)
+      .to_bytes()
+      .into(),
+  );
+  let client_pk = rime_pk(&client.public_key());
+  let b = nostr_pk(b_dev.public_key());
+  let key = ConversationKey::derive(&coop_ecdh(&b_dev, &b_srv, client_pk));
+
+  // Client -> signer: a request in a kind 24133 event.
+  let request = r#"{"id":"1","method":"sign_event","params":["{}"]}"#;
+  let ct = theirs::encrypt(client.secret_key(), &b, request, theirs::Version::V2).unwrap();
+  assert_eq!(nip44::decrypt_nip46(&key, &ct).unwrap(), request);
+
+  // Signer -> client: the response, in a kind 24133 event signed by B.
+  let response = r#"{"id":"1","result":"ok"}"#;
+  let content = nip44::encrypt_nip46(&key, response, &mut OsRng).unwrap();
+  let mut event = super::nip46(b_dev.public_key());
+  event.tags = vec![vec!["p".into(), client_pk.to_hex()]];
+  event.content = content.clone();
+  let signed = super::sign_with(&b_dev, &b_srv, &event).unwrap();
+  assert!(super::nostr_verify(&signed));
+  assert_eq!(
+    theirs::decrypt(client.secret_key(), &b, &content).unwrap(),
+    response
+  );
+
+  // B's key refuses the user's RPC paths and non-NIP-46 plaintexts.
+  assert!(matches!(
+    nip44::encrypt_rpc(&key, "hi", &mut OsRng),
+    Err(crate::Error::Policy(_))
+  ));
+  assert!(matches!(
+    nip44::decrypt_rpc(&key, &ct),
+    Err(crate::Error::Policy(_))
+  ));
+  assert!(nip44::encrypt_nip46(&key, "not json", &mut OsRng).is_err());
+  let plain = theirs::encrypt(client.secret_key(), &b, "hello", theirs::Version::V2).unwrap();
+  assert!(nip44::decrypt_nip46(&key, &plain).is_err());
+}
+
+/// Review finding 5: A's conversation keys do not do NIP-46 content.
+#[test]
+fn user_key_refuses_nip46_content() {
+  let (dev, srv) = dkg_pair(KeyPurpose::User);
+  let peer = rime_pk(
+    &nostr_keys(
+      &<k256::Scalar as k256::elliptic_curve::Field>::random(&mut OsRng)
+        .to_bytes()
+        .into(),
+    )
+    .public_key(),
+  );
+  let key = ConversationKey::derive(&coop_ecdh(&dev, &srv, peer));
+  assert!(matches!(
+    nip44::encrypt_nip46(&key, r#"{"id":"1"}"#, &mut OsRng),
+    Err(crate::Error::Policy(_))
+  ));
+  let ct = nip44::encrypt_rpc(&key, r#"{"id":"1"}"#, &mut OsRng).unwrap();
+  assert!(matches!(
+    nip44::decrypt_nip46(&key, &ct),
+    Err(crate::Error::Policy(_))
+  ));
 }
