@@ -25,6 +25,13 @@ jobs:
         with:
           cache: true
 
+      # mise installs the toolchain with RUSTUP_TOOLCHAIN set, which bypasses
+      # rust-toolchain.toml, so its components and target are added here.
+      - name: Add Rust components and wasm32 target
+        run: |
+          rustup component add --toolchain 1.100.0 rustfmt clippy
+          rustup target add --toolchain 1.100.0 wasm32-unknown-unknown
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install JS dependencies
