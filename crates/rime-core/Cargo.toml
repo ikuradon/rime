@@ -38,9 +38,18 @@ zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 getrandom = { version = "0.2.16", features = ["js"] }
 
 [dev-dependencies]
+# Independent BIP-340 verifier (k256's own Schnorr code, not FROST's) for the
+# wasm32 tests.
+k256 = { version = "0.13.4", default-features = false, features = ["schnorr"] }
+
+# Native-only: the nostr crate links libsecp256k1 (C).
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Independent implementation used only to check our signatures and ciphertexts.
 nostr = { version = "0.45.7", default-features = false, features = ["std", "os-rng", "nip04", "nip44"] }
 serde = { version = "1.0.228", features = ["derive"] }
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3.80"
 
 [lints]
 workspace = true

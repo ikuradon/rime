@@ -4,7 +4,8 @@
 //! trusted dealer: that only happens here, to compare against single-key
 //! reference results. Library code never sees a full key.
 //!
-//! Native only: the nostr crate links libsecp256k1.
+//! Native only (the nostr crate links libsecp256k1); `tests/wasm.rs` covers
+//! wasm32.
 #![cfg(not(target_arch = "wasm32"))]
 
 mod ecdh;

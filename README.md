@@ -34,16 +34,16 @@ just install        # pnpm install --frozen-lockfile
 
 ## 開発コマンド
 
-| コマンド          | 内容                                                                 |
-| ----------------- | -------------------------------------------------------------------- |
-| `just check`      | CI と同じ検査を全部（Rust と TS の fmt・lint・型チェック・テスト）   |
-| `just check-rust` | rustfmt・clippy（native と wasm32、`-D warnings`）・cargo test       |
-| `just check-ts`   | `pnpm check`: vp check・ESLint・Prettier・svelte-check・tsc・vp test |
-| `just fix`        | 整形と自動修正を全部適用                                             |
-| `just build`      | cargo build・wasm-pack build・apps/web と apps/lp のビルド           |
-| `just serve`      | rime-server を起動（`RIME_ADDR`、既定 `127.0.0.1:8080`、`/healthz`） |
-| `just dev-web`    | WebApp の開発サーバ                                                  |
-| `just dev-lp`     | LP の開発サーバ                                                      |
+| コマンド          | 内容                                                                                  |
+| ----------------- | ------------------------------------------------------------------------------------- |
+| `just check`      | CI と同じ検査を全部（Rust と TS の fmt・lint・型チェック・テスト）                    |
+| `just check-rust` | rustfmt・clippy（native と wasm32、`-D warnings`）・cargo test・wasm32 テスト（Node） |
+| `just check-ts`   | `pnpm check`: vp check・ESLint・Prettier・svelte-check・tsc・vp test                  |
+| `just fix`        | 整形と自動修正を全部適用                                                              |
+| `just build`      | cargo build・wasm-pack build・apps/web と apps/lp のビルド                            |
+| `just serve`      | rime-server を起動（`RIME_ADDR`、既定 `127.0.0.1:8080`、`/healthz`）                  |
+| `just dev-web`    | WebApp の開発サーバ                                                                   |
+| `just dev-lp`     | LP の開発サーバ                                                                       |
 
 ## lint と整形
 

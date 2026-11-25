@@ -28,6 +28,8 @@ mod share;
 pub mod sign;
 pub mod types;
 
+// Unit tests use the nostr crate (libsecp256k1, C) and run natively;
+// `tests/wasm.rs` covers wasm32.
 #[cfg(test)]
 mod tests;
 
