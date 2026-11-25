@@ -48,14 +48,11 @@ fn bip340_ok(signed: &SignedEvent) -> bool {
 struct NoRecords;
 
 impl reshare::EnrollmentRegistry for NoRecords {
-  fn is_enrollment_cancelled(
+  fn status(
     &self,
     _: &reshare::EnrollmentInfo,
-  ) -> Result<bool, reshare::LookupError> {
-    Ok(false)
-  }
-  fn is_pair_revoked(&self, _: rime_core::PairId) -> Result<bool, reshare::LookupError> {
-    Ok(false)
+  ) -> Result<reshare::RegistryStatus, reshare::LookupError> {
+    Ok(reshare::RegistryStatus::default())
   }
 }
 
@@ -98,8 +95,7 @@ fn generate_sign_reshare_revoke() {
   else {
     panic!("expected a pending record");
   };
-  let s2 = prepared.share().clone();
-  enrollment.mark_stored(&prepared).unwrap();
+  let s2 = enrollment.mark_stored(*prepared).unwrap();
   assert_eq!(d2.public_key(), d1.public_key());
   assert!(bip340_ok(
     &sign_with(&d2, &s2, &note(d1.public_key())).unwrap()

@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use crate::PairId;
 use crate::reshare::{
   self, Activation, EnrollmentContext, EnrollmentInfo, EnrollmentRegistry, LookupError,
-  ServerEnrollment,
+  RegistryStatus, ServerEnrollment,
 };
 use crate::share::{KeyPurpose, PairShare, PublicKey, Role};
 use crate::{Error, Result, sign};
@@ -55,20 +55,15 @@ struct Registry {
 }
 
 impl EnrollmentRegistry for Registry {
-  fn is_enrollment_cancelled(
-    &self,
-    info: &EnrollmentInfo,
-  ) -> core::result::Result<bool, LookupError> {
+  fn status(&self, info: &EnrollmentInfo) -> core::result::Result<RegistryStatus, LookupError> {
     if self.down.get() {
       return Err(LookupError);
     }
-    Ok(self.cancelled.contains(&info.enrollment_id))
-  }
-  fn is_pair_revoked(&self, pair: PairId) -> core::result::Result<bool, LookupError> {
-    if self.down.get() {
-      return Err(LookupError);
-    }
-    Ok(self.revoked.contains(&pair))
+    Ok(RegistryStatus {
+      enrollment_cancelled: self.cancelled.contains(&info.enrollment_id),
+      source_revoked: self.revoked.contains(&info.source_pair),
+      result_revoked: self.revoked.contains(&info.result_pair),
+    })
   }
 }
 
@@ -84,9 +79,9 @@ fn activate_and_store(
 ) -> Result<PairShare> {
   match enrollment.activate(confirmation, registry)? {
     Activation::Prepared(prepared) => {
-      let share = prepared.share().clone();
-      enrollment.mark_stored(&prepared)?;
-      Ok(share)
+      // "Store" the bytes, then commit.
+      let _stored = prepared.storage_bytes()?;
+      enrollment.mark_stored(*prepared)
     }
     Activation::AlreadyActive(_) => panic!("expected a pending record"),
   }
@@ -403,9 +398,11 @@ fn activation_needs_a_bound_proof_and_retries_do_not_create_pairs() {
   ));
 }
 
-/// Review 3, finding 2: the record stays pending until the share is stored;
-/// a failed store can be retried and yields the same share, and after
-/// `mark_stored` no secret is returned again.
+/// Review 3, finding 2 and review 4, finding 2: the record stays pending
+/// until the share is stored; a failed store can be retried and yields the
+/// same share; the prepared activation holds no usable share until
+/// `mark_stored` checks it against this enrollment; afterwards no secret is
+/// returned again.
 #[test]
 fn pending_is_kept_until_the_share_is_stored() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
@@ -414,36 +411,78 @@ fn pending_is_kept_until_the_share_is_stored() {
   let reg = registry();
   let c = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
 
-  // First attempt: the store fails, so mark_stored is never called.
+  // First attempt: the store fails, so the prepared activation is dropped.
   let Activation::Prepared(first) = enrollment.activate(&c, &reg).unwrap() else {
     panic!()
   };
+  let first_bytes = first.storage_bytes().unwrap();
+  drop(first);
   assert!(!enrollment.is_active());
-  // Retry produces the same share.
+  // Retry prepares the same share.
   let Activation::Prepared(second) = enrollment.activate(&c, &reg).unwrap() else {
     panic!()
   };
-  assert_eq!(first.share().pair_id(), second.share().pair_id());
-  assert_eq!(
-    *first.share().secret_scalar().unwrap(),
-    *second.share().secret_scalar().unwrap()
-  );
+  assert_eq!(*second.storage_bytes().unwrap(), *first_bytes);
 
-  // A prepared share from another enrollment is refused by mark_stored.
+  // A prepared activation from another enrollment is refused by mark_stored.
   let (d3, mut other, ctx3) = run_to_d2(&d1, &s1, &known).unwrap();
   let c3 = reshare::enrollment_confirmation(&d3, &ctx3, &mut OsRng).unwrap();
   let Activation::Prepared(foreign) = other.activate(&c3, &reg).unwrap() else {
     panic!()
   };
-  assert!(enrollment.mark_stored(&foreign).is_err());
+  assert!(enrollment.mark_stored(*foreign).is_err());
+  assert!(!enrollment.is_active());
 
-  enrollment.mark_stored(&second).unwrap();
+  let s2 = enrollment.mark_stored(*second).unwrap();
   assert!(enrollment.is_active());
+  assert!(nostr_verify(
+    &sign_with(&d2, &s2, &note(d1.public_key(), "x")).unwrap()
+  ));
   assert!(matches!(
     enrollment.activate(&c, &reg),
     Ok(Activation::AlreadyActive(_))
   ));
-  assert!(enrollment.mark_stored(&second).is_err());
+
+  // A prepared activation cannot be committed once the record was revoked.
+  let (d4, mut e4, ctx4) = run_to_d2(&d1, &s1, &known).unwrap();
+  let c4 = reshare::enrollment_confirmation(&d4, &ctx4, &mut OsRng).unwrap();
+  let Activation::Prepared(late) = e4.activate(&c4, &reg).unwrap() else {
+    panic!()
+  };
+  e4.revoke();
+  assert!(e4.mark_stored(*late).is_err());
+}
+
+/// Review 4, finding 1: once a pair is established it is independent of
+/// its source. The server committed the new pair, the reply was lost, then
+/// the source pair (e.g. the recovery kit) was revoked: the device's retry
+/// still gets `AlreadyActive`. Only revoking the result pair itself, or
+/// revoking the source while the enrollment is pending, stops it.
+#[test]
+fn established_pairs_do_not_follow_their_source() {
+  let (d1, s1) = dkg_pair(KeyPurpose::User);
+  let known = known_for(&d1, &[]);
+  let (d2, mut enrollment, ctx) = run_to_d2(&d1, &s1, &known).unwrap();
+  let c = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
+  let s2 = activate_and_store(&mut enrollment, &c, &registry()).unwrap();
+  // Reply lost; meanwhile the source pair is revoked.
+  let mut reg = registry();
+  reg.revoked.insert(d1.pair_id());
+  // An (old) cancellation of the enrollment id does not undo an established pair either.
+  reg.cancelled.insert(ctx.enrollment_id);
+  assert!(matches!(
+    enrollment.activate(&c, &reg),
+    Ok(Activation::AlreadyActive(id)) if id == s2.pair_id()
+  ));
+  assert!(enrollment.is_active());
+  assert!(nostr_verify(
+    &sign_with(&d2, &s2, &note(d1.public_key(), "D2 still works")).unwrap()
+  ));
+
+  // Revoking the result pair itself does revoke it.
+  reg.revoked.insert(s2.pair_id());
+  assert!(enrollment.activate(&c, &reg).is_err());
+  assert!(enrollment.is_revoked());
 }
 
 /// Review 2, finding 3 and review 3, finding 1: the record moves one way, and
