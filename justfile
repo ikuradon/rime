@@ -1,0 +1,57 @@
+# Rime development commands. Run `just` to list them.
+
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+# List recipes.
+default:
+  @just --list
+
+# Install JS dependencies (Rust deps are fetched by cargo on demand).
+install:
+  pnpm install --frozen-lockfile
+
+# Every check CI runs: fmt, lint, type check and tests for Rust and TS.
+check: check-rust check-ts
+
+# Rust: rustfmt, clippy (native and wasm32) with -D warnings, tests.
+check-rust:
+  cargo fmt --all --check
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+  cargo clippy -p rime-core -p rime-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+  cargo test --workspace --locked
+
+# TS/Svelte: Oxfmt + Oxlint + type check (vp check), ESLint and Prettier for
+# .svelte, svelte-check, tests.
+check-ts:
+  pnpm run check
+
+# Apply every available formatter and autofix.
+fix:
+  cargo fmt --all
+  cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
+  pnpm run fix
+
+# Build everything: Rust workspace, wasm package, apps/web and apps/lp.
+build: build-rust build-wasm build-ts
+
+build-rust:
+  cargo build --workspace --locked
+
+# Builds crates/rime-wasm/pkg (ES module for the browser).
+build-wasm:
+  wasm-pack build crates/rime-wasm --target web --release
+
+build-ts:
+  pnpm run build
+
+# Run rime-server locally (RIME_ADDR defaults to 127.0.0.1:8080).
+serve:
+  cargo run -p rime-server
+
+# Dev server for the WebApp.
+dev-web:
+  pnpm --filter @rime/web dev
+
+# Dev server for the landing page.
+dev-lp:
+  pnpm --filter @rime/lp dev
