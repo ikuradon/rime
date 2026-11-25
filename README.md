@@ -19,7 +19,7 @@ apps/                   pnpm workspace（Vite+）
 packages/
   api-types/            WebApp とサーバ間の型（TypeScript）
   crypto-interop/       rime-core の署名・暗号文を nostr-tools で検証するテスト
-docs/                   設計メモ
+docs/                   設計メモ（暗号の技術検証の報告: crypto-spike.md）
 ```
 
 ## 必要なもの
