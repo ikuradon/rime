@@ -1,5 +1,5 @@
 //! Items 4 (adding a device), 5 (revocation) and 8 (recovery kit), plus the
-//! negative cases from the review of PR #1 (findings 1 and 2).
+//! negative cases from both reviews of PR #1.
 
 use k256::elliptic_curve::Field;
 use k256::{ProjectivePoint, Scalar};
@@ -7,7 +7,7 @@ use rand_core::{OsRng, RngCore};
 
 use super::{dkg_pair, nip46, nostr_verify, note, sign_with};
 use crate::point;
-use crate::reshare::{self, EnrollmentContext};
+use crate::reshare::{self, Activation, EnrollmentContext, ServerEnrollment};
 use crate::share::{KeyPurpose, PairShare, PublicKey, Role};
 use crate::{Error, Result, sign};
 
@@ -18,7 +18,14 @@ fn random_key() -> PublicKey {
   .unwrap()
 }
 
-fn ctx_for(old: &PairShare) -> EnrollmentContext {
+/// The list of known device shares: the source pair's plus `extra`.
+fn known_for(old: &PairShare, extra: &[[u8; 33]]) -> Vec<[u8; 33]> {
+  let mut list = vec![old.verifying_share(Role::Device).unwrap()];
+  list.extend_from_slice(extra);
+  list
+}
+
+fn ctx_for(old: &PairShare, known: &[[u8; 33]]) -> EnrollmentContext {
   let mut enrollment_id = [0u8; 32];
   OsRng.fill_bytes(&mut enrollment_id);
   EnrollmentContext {
@@ -28,22 +35,44 @@ fn ctx_for(old: &PairShare) -> EnrollmentContext {
     source_pair: old.pair_id(),
     enrollment_id,
     new_device_key: random_key(),
+    known_shares: reshare::known_shares_digest(known).unwrap(),
   }
 }
 
-/// The whole protocol, honest parties. `known` is D1's trusted list.
-fn enroll(
+fn created(activation: Activation) -> PairShare {
+  match activation {
+    Activation::Created(share) => *share,
+    Activation::AlreadyActive(_) => panic!("expected a new pair"),
+  }
+}
+
+const NOT_REVOKED: fn(crate::PairId) -> bool = |_| false;
+
+/// Everything up to D2 holding its share; returns D2's share, the server's
+/// enrollment record and the context.
+fn run_to_d2(
   old_dev: &PairShare,
   old_srv: &PairShare,
   known: &[[u8; 33]],
-) -> Result<(PairShare, PairShare)> {
-  let ctx = ctx_for(old_dev);
-  let (state, commitment) = reshare::server_commit(old_srv, &ctx, &mut OsRng)?;
+) -> Result<(PairShare, ServerEnrollment, EnrollmentContext)> {
+  let ctx = ctx_for(old_dev, known);
+  let (state, commitment) = reshare::server_commit(old_srv, &ctx, known, &mut OsRng)?;
   let (to_new, to_srv) = reshare::device_start(old_dev, &ctx, commitment, known, &mut OsRng)?;
-  let (pending, srv_to_new) = reshare::server_respond(old_srv, state, to_srv)?;
+  let (enrollment, srv_to_new) = reshare::server_respond(old_srv, state, to_srv)?;
   let d2 = reshare::new_device_finish(&ctx, to_new, srv_to_new)?;
+  Ok((d2, enrollment, ctx))
+}
+
+/// The whole protocol, honest parties.
+fn enroll(
+  old_dev: &PairShare,
+  old_srv: &PairShare,
+  extra: &[[u8; 33]],
+) -> Result<(PairShare, PairShare)> {
+  let known = known_for(old_dev, extra);
+  let (d2, mut enrollment, ctx) = run_to_d2(old_dev, old_srv, &known)?;
   let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng)?;
-  let s2 = pending.activate(&confirmation)?;
+  let s2 = created(enrollment.activate(&confirmation, NOT_REVOKED)?);
   Ok((d2, s2))
 }
 
@@ -76,37 +105,38 @@ fn new_pair_signs_under_the_same_key() {
 fn chained_reshares_keep_the_key() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
   let (d2, s2) = add_device(&d1, &s1);
-  let known = [d1.verifying_share(Role::Device).unwrap()];
-  let (d3, s3) = enroll(&d2, &s2, &known).unwrap();
+  let (d3, s3) = enroll(&d2, &s2, &[d1.verifying_share(Role::Device).unwrap()]).unwrap();
   assert!(nostr_verify(
     &sign_with(&d3, &s3, &note(d1.public_key(), "D3")).unwrap()
   ));
 }
 
-/// D1's view (d, δ, u) does not fix d': the server's ε moves it.
+/// Sanity check only, not a secrecy proof: the new share is none of the
+/// values D1 or the server hold.
 #[test]
-fn old_device_does_not_know_the_new_share() {
+fn new_share_is_none_of_the_others_values() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
-  let ctx = ctx_for(&d1);
-  let (state, commitment) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
-  let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &[], &mut OsRng).unwrap();
+  let known = known_for(&d1, &[]);
+  let ctx = ctx_for(&d1, &known);
+  let (state, commitment) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
+  let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
   let d1_view = [
     *d1.secret_scalar().unwrap(),
     to_srv.delta_for_tests(),
     to_new.blinded_for_tests(),
   ];
-  let (pending, srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
+  let (mut enrollment, srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
   let d2 = reshare::new_device_finish(&ctx, to_new, srv_to_new).unwrap();
-  let s2 = pending
-    .activate(&reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap())
-    .unwrap();
+  let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
+  let s2 = created(enrollment.activate(&confirmation, NOT_REVOKED).unwrap());
   let d2_secret = *d2.secret_scalar().unwrap();
   assert!(!d1_view.contains(&d2_secret));
   assert!(![*s1.secret_scalar().unwrap(), *s2.secret_scalar().unwrap()].contains(&d2_secret));
 }
 
-/// Finding 1: a server that picks ε after seeing δ (to make the update zero,
-/// or to land on another pair's shares) no longer matches its commitment.
+/// Review 1, finding 1: a server that picks ε after seeing δ (to make the
+/// update zero, or to land on another pair's shares) no longer matches its
+/// commitment.
 #[test]
 fn server_cannot_choose_its_contribution_after_seeing_delta() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
@@ -117,47 +147,104 @@ fn server_cannot_choose_its_contribution_after_seeing_delta() {
   let inv_k = Option::<Scalar>::from(k.invert()).unwrap();
 
   for target in ["zero update", "other pair"] {
-    let ctx = ctx_for(&d1);
-    let (state, commitment) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
-    let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &[], &mut OsRng).unwrap();
+    let known = known_for(&d1, &[]);
+    let ctx = ctx_for(&d1, &known);
+    let (state, commitment) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
+    let (to_new, to_srv) =
+      reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
     let delta = to_srv.delta_for_tests();
-    let (_pending, mut srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
-    // r = δ + ε' chosen by the server.
+    let (_enrollment, mut srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
     let r = match target {
       "zero update" => Scalar::ZERO,
       _ => (s_other - s) * inv_k,
     };
-    let eps = r - delta;
-    srv_to_new.replace_epsilon_for_tests(eps, ProjectivePoint::GENERATOR * (s + k * r));
+    srv_to_new.replace_epsilon_for_tests(r - delta, ProjectivePoint::GENERATOR * (s + k * r));
     let result = reshare::new_device_finish(&ctx, to_new, srv_to_new);
     assert!(matches!(result, Err(Error::Reshare(_))), "{target}");
   }
 }
 
-/// Finding 1: whatever the server does, D2 refuses a share that equals one of
-/// the device shares D1 knows for this key (active or revoked).
+/// Review 1, finding 1: D2 refuses a share that is already in the context's
+/// list of known device shares (the duplicate branch itself).
 #[test]
 fn a_known_share_is_refused() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
-  let ctx = ctx_for(&d1);
-  let (state, commitment) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
-  let (mut to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &[], &mut OsRng).unwrap();
-  let (_pending, srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
-  to_new.add_known_share_for_tests(to_new.would_be_share(&srv_to_new));
+  let known = known_for(&d1, &[]);
+  let ctx = ctx_for(&d1, &known);
+  let (state, commitment) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
+  let (mut to_new, to_srv) =
+    reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
+  let (_enrollment, mut srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
+  let expected = to_new.list_would_be_share_for_tests(&mut srv_to_new);
+  let result = reshare::new_device_finish(&expected, to_new, srv_to_new);
+  assert!(
+    matches!(result, Err(Error::Reshare(m)) if m.contains("known share")),
+    "{result:?}"
+  );
+}
+
+/// Review 2, finding 2: D2 re-derives the source pair from the two verifying
+/// shares D1 sends. Shifting them (with a compensating Δ, so every update
+/// equation and the old interpolation still hold) is refused.
+#[test]
+fn substituted_source_shares_are_refused() {
+  let (d1, s1) = dkg_pair(KeyPurpose::User);
+  let known = known_for(&d1, &[]);
+  let ctx = ctx_for(&d1, &known);
+  let (state, commitment) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
+  let (mut to_new, to_srv) =
+    reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
+  let (_enrollment, srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
+  to_new.shift_source_for_tests(ProjectivePoint::GENERATOR * Scalar::from(5u64));
+  let result = reshare::new_device_finish(&ctx, to_new, srv_to_new);
+  assert!(
+    matches!(result, Err(Error::Reshare(m)) if m.contains("source pair")),
+    "{result:?}"
+  );
+}
+
+/// Review 2, finding 2: a stale list of known shares (missing a pair added
+/// since) is refused, on the server and on D2, because the context binds the
+/// list's digest.
+#[test]
+fn a_stale_list_is_refused() {
+  let (d1, s1) = dkg_pair(KeyPurpose::User);
+  let (d2, _s2) = add_device(&d1, &s1);
+  let current = known_for(&d1, &[d2.verifying_share(Role::Device).unwrap()]);
+  let outdated = known_for(&d1, &[]);
+
+  // D1 has a stale list, the server the current one.
+  let ctx = ctx_for(&d1, &outdated);
+  assert!(reshare::server_commit(&s1, &ctx, &current, &mut OsRng).is_err());
+
+  // Both agree on the current list, but D2 receives a stale one.
+  let ctx = ctx_for(&d1, &current);
+  let (state, commitment) = reshare::server_commit(&s1, &ctx, &current, &mut OsRng).unwrap();
+  assert!(reshare::device_start(&d1, &ctx, commitment, &outdated, &mut OsRng).is_err());
+  let (mut to_new, to_srv) =
+    reshare::device_start(&d1, &ctx, commitment, &current, &mut OsRng).unwrap();
+  let (_e, srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
+  to_new.replace_list_for_tests(outdated);
   assert!(matches!(
     reshare::new_device_finish(&ctx, to_new, srv_to_new),
     Err(Error::Reshare(_))
   ));
+
+  // A list without the source pair's own share is refused.
+  let without_source = vec![d2.verifying_share(Role::Device).unwrap()];
+  let ctx = ctx_for(&d1, &without_source);
+  assert!(reshare::server_commit(&s1, &ctx, &without_source, &mut OsRng).is_err());
 }
 
 #[test]
 fn tampered_contributions_are_caught_before_activation() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
+  let known = known_for(&d1, &[]);
   // ε changed after the commitment.
-  let ctx = ctx_for(&d1);
-  let (state, commitment) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
-  let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &[], &mut OsRng).unwrap();
-  let (_p, mut srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
+  let ctx = ctx_for(&d1, &known);
+  let (state, commitment) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
+  let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
+  let (_e, mut srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
   srv_to_new.tamper_epsilon_for_tests();
   assert!(matches!(
     reshare::new_device_finish(&ctx, to_new, srv_to_new),
@@ -165,39 +252,41 @@ fn tampered_contributions_are_caught_before_activation() {
   ));
 
   // D1 gives the server a δ from another run: the server's S' no longer fits.
-  let ctx = ctx_for(&d1);
-  let (state, commitment) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
-  let (to_new, _honest) = reshare::device_start(&d1, &ctx, commitment, &[], &mut OsRng).unwrap();
-  let (_, other_to_srv) = reshare::device_start(&d1, &ctx, commitment, &[], &mut OsRng).unwrap();
-  let (_p, srv_to_new) = reshare::server_respond(&s1, state, other_to_srv).unwrap();
+  let ctx = ctx_for(&d1, &known);
+  let (state, commitment) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
+  let (to_new, _honest) = reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
+  let (_, other_to_srv) = reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
+  let (_e, srv_to_new) = reshare::server_respond(&s1, state, other_to_srv).unwrap();
   assert!(matches!(
     reshare::new_device_finish(&ctx, to_new, srv_to_new),
     Err(Error::Reshare(_))
   ));
 }
 
-/// Finding 2: every message is bound to one enrollment context.
+/// Review 1, finding 2: every message is bound to one enrollment context.
 #[test]
 fn messages_are_bound_to_the_enrollment() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
-  let ctx = ctx_for(&d1);
-  let other = ctx_for(&d1);
+  let known = known_for(&d1, &[]);
+  let ctx = ctx_for(&d1, &known);
+  let other = ctx_for(&d1, &known);
 
   // Commitment from another enrollment.
-  let (_, other_commitment) = reshare::server_commit(&s1, &other, &mut OsRng).unwrap();
-  assert!(reshare::device_start(&d1, &ctx, other_commitment, &[], &mut OsRng).is_err());
+  let (_, other_commitment) = reshare::server_commit(&s1, &other, &known, &mut OsRng).unwrap();
+  assert!(reshare::device_start(&d1, &ctx, other_commitment, &known, &mut OsRng).is_err());
 
   // δ from another enrollment.
-  let (state, _) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
+  let (state, _) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
   let (_, other_to_srv) =
-    reshare::device_start(&d1, &other, other_commitment, &[], &mut OsRng).unwrap();
+    reshare::device_start(&d1, &other, other_commitment, &known, &mut OsRng).unwrap();
   assert!(reshare::server_respond(&s1, state, other_to_srv).is_err());
 
   // D2 expects its own device key / enrollment id: a substituted context fails.
   for change in ["device key", "enrollment id", "account"] {
-    let (state, commitment) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
-    let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &[], &mut OsRng).unwrap();
-    let (_p, srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
+    let (state, commitment) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
+    let (to_new, to_srv) =
+      reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
+    let (_e, srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
     let mut expected = ctx.clone();
     match change {
       "device key" => expected.new_device_key = random_key(),
@@ -214,66 +303,101 @@ fn messages_are_bound_to_the_enrollment() {
   let (d2, s2) = add_device(&d1, &s1);
   let mut wrong_pair = ctx.clone();
   wrong_pair.source_pair = d2.pair_id();
-  assert!(reshare::server_commit(&s1, &wrong_pair, &mut OsRng).is_err());
-  let (_, c) = reshare::server_commit(&s2, &wrong_pair, &mut OsRng).unwrap();
-  assert!(reshare::device_start(&d1, &wrong_pair, c, &[], &mut OsRng).is_err());
+  assert!(reshare::server_commit(&s1, &wrong_pair, &known, &mut OsRng).is_err());
+  let known2 = known_for(&d2, &known);
+  wrong_pair.known_shares = reshare::known_shares_digest(&known2).unwrap();
+  let (_, c) = reshare::server_commit(&s2, &wrong_pair, &known2, &mut OsRng).unwrap();
+  assert!(reshare::device_start(&d1, &wrong_pair, c, &known2, &mut OsRng).is_err());
 
   // A context for the other key purpose.
   let (b_dev, _) = dkg_pair(KeyPurpose::Signer);
-  assert!(reshare::server_commit(&s1, &ctx_for(&b_dev), &mut OsRng).is_err());
+  let b_known = known_for(&b_dev, &[]);
+  assert!(reshare::server_commit(&s1, &ctx_for(&b_dev, &b_known), &b_known, &mut OsRng).is_err());
 }
 
-/// Finding 2: activation needs D2's proof of knowledge for this enrollment,
-/// and can be retried.
+/// Review 1, finding 2: activation needs D2's proof of knowledge for this
+/// enrollment. Review 2, finding 3: retries do not create a second pair.
 #[test]
-fn activation_needs_a_bound_proof_and_is_retriable() {
+fn activation_needs_a_bound_proof_and_retries_do_not_create_pairs() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
-  let ctx = ctx_for(&d1);
-  let (state, commitment) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
-  let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &[], &mut OsRng).unwrap();
-  let (pending, srv_to_new) = reshare::server_respond(&s1, state, to_srv).unwrap();
-  let d2 = reshare::new_device_finish(&ctx, to_new, srv_to_new).unwrap();
+  let known = known_for(&d1, &[]);
+  let (d2, mut enrollment, ctx) = run_to_d2(&d1, &s1, &known).unwrap();
 
-  // A proof for another enrollment context is refused.
-  let other = ctx_for(&d1);
+  let other = ctx_for(&d1, &known);
   let wrong = reshare::enrollment_confirmation(&d2, &other, &mut OsRng).unwrap();
-  assert!(pending.activate(&wrong).is_err());
-  // The right share with a proof made for another context is refused.
+  assert!(enrollment.activate(&wrong, NOT_REVOKED).is_err());
   let right = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
   assert!(matches!(
-    pending.activate(&right.with_proof_of(&wrong)),
+    enrollment.activate(&right.with_proof_of(&wrong), NOT_REVOKED),
     Err(Error::InvalidProof)
   ));
-  // Another device (D1) cannot confirm in D2's place.
-  assert!(
-    pending
-      .activate(&reshare::enrollment_confirmation(&d1, &ctx, &mut OsRng).unwrap())
-      .is_err()
-  );
+  let by_d1 = reshare::enrollment_confirmation(&d1, &ctx, &mut OsRng).unwrap();
+  assert!(enrollment.activate(&by_d1, NOT_REVOKED).is_err());
+  // Failed attempts leave the record pending.
+  assert_eq!(enrollment.pair_id(), None);
 
-  // Retries: same pending record, fresh or repeated confirmations.
-  let s2a = pending.activate(&right).unwrap();
-  let s2b = pending.activate(&right).unwrap();
+  let s2 = created(enrollment.activate(&right, NOT_REVOKED).unwrap());
+  assert_eq!(enrollment.pair_id(), Some(s2.pair_id()));
+  // Retries (same or regenerated confirmation) return the existing pair and
+  // no share.
   let again = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
-  let s2c = pending.activate(&again).unwrap();
-  assert_eq!(s2a.pair_id(), s2b.pair_id());
-  assert_eq!(s2a.pair_id(), s2c.pair_id());
+  for c in [&right, &again] {
+    assert!(matches!(
+      enrollment.activate(c, NOT_REVOKED),
+      Ok(Activation::AlreadyActive(id)) if id == s2.pair_id()
+    ));
+  }
+  // A confirmation for another enrollment is still refused once active.
+  assert!(enrollment.activate(&wrong, NOT_REVOKED).is_err());
   assert!(nostr_verify(
-    &sign_with(&d2, &s2a, &note(d1.public_key(), "x")).unwrap()
+    &sign_with(&d2, &s2, &note(d1.public_key(), "x")).unwrap()
   ));
+}
+
+/// Review 2, finding 3: the record moves one way. After revocation, neither
+/// the record itself nor a pending copy restored from an old backup gives
+/// the pair back, because activation checks the revocation record.
+#[test]
+fn revoked_enrollments_cannot_be_reactivated() {
+  let (d1, s1) = dkg_pair(KeyPurpose::User);
+  let known = known_for(&d1, &[]);
+  let (d2, mut enrollment, ctx) = run_to_d2(&d1, &s1, &known).unwrap();
+  let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
+  let pair = created(enrollment.activate(&confirmation, NOT_REVOKED).unwrap()).pair_id();
+
+  let revoked = [pair];
+  let is_revoked = |id| revoked.contains(&id);
+  // Active record, revocation recorded elsewhere: refused and moved to revoked.
+  assert!(enrollment.activate(&confirmation, is_revoked).is_err());
+  assert!(enrollment.is_revoked());
+  assert!(enrollment.activate(&confirmation, NOT_REVOKED).is_err());
+
+  // Explicit revoke, then retry.
+  let (d3, mut e3, ctx3) = run_to_d2(&d1, &s1, &known).unwrap();
+  e3.revoke();
+  let c3 = reshare::enrollment_confirmation(&d3, &ctx3, &mut OsRng).unwrap();
+  assert!(e3.activate(&c3, NOT_REVOKED).is_err());
+
+  // Restored pending record of the revoked pair: refused before any share
+  // is released. (Modelled by a pending record whose result is revoked.)
+  let (d4, mut stale_pending, ctx4) = run_to_d2(&d1, &s1, &known).unwrap();
+  let c4 = reshare::enrollment_confirmation(&d4, &ctx4, &mut OsRng).unwrap();
+  assert!(stale_pending.activate(&c4, |_| true).is_err());
+  assert!(stale_pending.is_revoked());
 }
 
 #[test]
 fn reshare_roles_are_checked() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
-  let ctx = ctx_for(&d1);
+  let known = known_for(&d1, &[]);
+  let ctx = ctx_for(&d1, &known);
   assert!(matches!(
-    reshare::server_commit(&d1, &ctx, &mut OsRng),
+    reshare::server_commit(&d1, &ctx, &known, &mut OsRng),
     Err(Error::WrongRole(_))
   ));
-  let (_, c) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
+  let (_, c) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
   assert!(matches!(
-    reshare::device_start(&s1, &ctx, c, &[], &mut OsRng),
+    reshare::device_start(&s1, &ctx, c, &known, &mut OsRng),
     Err(Error::WrongRole(_))
   ));
 }
@@ -291,8 +415,11 @@ fn revocation() {
   let s2 = server_store[1].1.as_ref().unwrap();
 
   assert!(sign_with(&d1, s2, &event).is_err());
+  // Each side signs with a nonce from its own pair; the two signature shares
+  // come from different pairs, so aggregation fails under either pair's
+  // public package. (Using a nonce with the wrong pair is refused earlier:
+  // see `keygen_sign::nonce_from_another_pair_is_refused`.)
   let mut rng = OsRng;
-  // A nonce bound to D1's pair cannot be used with D2's pair's server share.
   let (dn, dc) = sign::commit(&d1, &mut rng);
   let (sn, sc) = sign::commit(s2, &mut rng);
   let ss = sign::sign_event(s2, sn, &event, &dc, &sc).unwrap();
@@ -314,13 +441,14 @@ fn recovery_kit() {
   let kit = kit_share.export_secret().unwrap();
   let key = kit_share.public_key();
   drop(kit_share);
+  let d1_share = d1.verifying_share(Role::Device).unwrap();
   drop((d1, s1));
 
   let restored = PairShare::import_secret(&kit, KeyPurpose::User, key).unwrap();
   assert!(nostr_verify(
     &sign_with(&restored, &s_kit, &note(key, "restored")).unwrap()
   ));
-  let (d3, s3) = add_device(&restored, &s_kit);
+  let (d3, s3) = enroll(&restored, &s_kit, &[d1_share]).unwrap();
   assert!(nostr_verify(
     &sign_with(&d3, &s3, &note(key, "D3")).unwrap()
   ));

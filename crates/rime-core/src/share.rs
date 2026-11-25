@@ -123,6 +123,24 @@ impl PublicKey {
 pub struct PairId([u8; 32]);
 
 impl PairId {
+  /// The id of the pair with these public parts.
+  pub(crate) fn derive(
+    purpose: KeyPurpose,
+    group_key: PublicKey,
+    device_share: &ProjectivePoint,
+    server_share: &ProjectivePoint,
+  ) -> Result<Self> {
+    Ok(Self(point::tagged_hash(
+      "rime/pair-id/v1",
+      &[
+        purpose.label(),
+        &group_key.0,
+        &point::encode_point(device_share)?,
+        &point::encode_point(server_share)?,
+      ],
+    )))
+  }
+
   /// The 32 bytes.
   pub const fn to_bytes(self) -> [u8; 32] {
     self.0
@@ -185,15 +203,12 @@ impl PairShare {
       pair_id: PairId([0; 32]),
     };
     share.validate()?;
-    share.pair_id = PairId(point::tagged_hash(
-      "rime/pair-id/v1",
-      &[
-        purpose.label(),
-        &share.public_key.0,
-        &point::encode_point(&share.verifying_point(Role::Device)?)?,
-        &point::encode_point(&share.verifying_point(Role::Server)?)?,
-      ],
-    ));
+    share.pair_id = PairId::derive(
+      purpose,
+      share.public_key,
+      &share.verifying_point(Role::Device)?,
+      &share.verifying_point(Role::Server)?,
+    )?;
     Ok(share)
   }
 
@@ -330,9 +345,11 @@ impl PairShare {
   }
 
   /// Serialises this share including the secret, e.g. for a recovery kit or
-  /// for local storage. The output is plaintext: whoever can read it can sign
-  /// with this pair (see docs/crypto-spike.md for where it may live). Format
-  /// (spike only):
+  /// for local storage. The output is plaintext and holds this side's secret
+  /// share: whoever reads it can act as this side of the pair, and can sign
+  /// (or run ECDH) whenever the other side of the pair cooperates. On its own
+  /// it is not the full key. See docs/crypto-spike.md for where it may live.
+  /// Format (spike only):
   /// `"rimeshr0" | purpose | role | len32 | KeyPackage | len32 | PublicKeyPackage`.
   ///
   /// # Errors

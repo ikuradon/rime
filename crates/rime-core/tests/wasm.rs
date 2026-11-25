@@ -61,21 +61,27 @@ fn generate_sign_reshare_revoke() {
     &sign_with(&d1, &s1, &note(d1.public_key())).unwrap()
   ));
 
-  let ctx = reshare::EnrollmentContext {
+  let known = [d1.verifying_share(Role::Device).unwrap()];
+  let mut ctx = reshare::EnrollmentContext {
     account: [1; 32],
     purpose: KeyPurpose::User,
     group_key: d1.public_key(),
     source_pair: d1.pair_id(),
     enrollment_id: [2; 32],
     new_device_key: d1.public_key(),
+    known_shares: [0; 32],
   };
-  let (state, commitment) = reshare::server_commit(&s1, &ctx, &mut OsRng).unwrap();
-  let known = [d1.verifying_share(Role::Device).unwrap()];
+  ctx.known_shares = reshare::known_shares_digest(&known).unwrap();
+  let (state, commitment) = reshare::server_commit(&s1, &ctx, &known, &mut OsRng).unwrap();
+
   let (to_new, to_srv) = reshare::device_start(&d1, &ctx, commitment, &known, &mut OsRng).unwrap();
-  let (pending, to_new_from_srv) = reshare::server_respond(&s1, state, to_srv).unwrap();
+  let (mut enrollment, to_new_from_srv) = reshare::server_respond(&s1, state, to_srv).unwrap();
   let d2 = reshare::new_device_finish(&ctx, to_new, to_new_from_srv).unwrap();
   let confirmation = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
-  let s2 = pending.activate(&confirmation).unwrap();
+  let reshare::Activation::Created(s2) = enrollment.activate(&confirmation, |_| false).unwrap()
+  else {
+    panic!("expected a new pair");
+  };
   assert_eq!(d2.public_key(), d1.public_key());
   assert!(bip340_ok(
     &sign_with(&d2, &s2, &note(d1.public_key())).unwrap()

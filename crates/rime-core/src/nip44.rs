@@ -277,7 +277,12 @@ pub fn decrypt_rpc(key: &ConversationKey, payload: &str) -> Result<String> {
   decrypt(key, payload)
 }
 
-/// A NIP-46 message is a JSON object with a string `id` (request or response).
+/// Coarse shape check only: a JSON object with a string `id`. It does not
+/// check that this is a valid NIP-46 request or response (method, params,
+/// result, error) or that it fits the event it came in; the NIP-46 service
+/// must check the event's kind, signature, `p` tag and author, the method,
+/// the request id and the parameters. Parsing allocates copies of the
+/// plaintext's strings that are not zeroized.
 fn check_nip46_message(text: &str) -> Result<()> {
   let value: serde_json::Value =
     serde_json::from_str(text).map_err(|_| Error::Policy("not a NIP-46 message"))?;
@@ -288,6 +293,9 @@ fn check_nip46_message(text: &str) -> Result<()> {
 }
 
 /// Encrypts the content of a kind 24133 (NIP-46) event (key B only).
+///
+/// A primitive with a purpose check, not a NIP-46 implementation: the caller
+/// builds and validates the message and the event.
 ///
 /// # Errors
 ///
@@ -304,6 +312,10 @@ pub fn encrypt_nip46<R: RngCore + CryptoRng>(
 }
 
 /// Decrypts the content of a kind 24133 (NIP-46) event (key B only).
+///
+/// A primitive with a purpose check, not a NIP-46 implementation: the caller
+/// must first verify the event (kind 24133, signature, `p` tag = B, sender
+/// = the expected client) and afterwards validate the request itself.
 ///
 /// # Errors
 ///
