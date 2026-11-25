@@ -9,11 +9,11 @@ use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
 use super::reshare::{known_for, run_to_d2};
-use super::{activate_and_store, answer_check, challenge_of, dkg_pair, registry};
+use super::{MemoryStore, activate_and_store, answer_check, challenge_of, dkg_pair, registry};
 use crate::import;
-use crate::reshare::{Activation, ServerEnrollment};
+use crate::reshare::{Activation, Challenge, ServerEnrollment};
 use crate::share::{KeyPurpose, PairShare};
-use crate::storage_check::{self, EnrollmentBinding};
+use crate::storage_check::{self, EnrollmentBinding, StorageChallenge, StorageCheck};
 use crate::{Error, Result};
 
 /// A pending reshare enrollment: (old device, new device, record, binding).
@@ -24,14 +24,23 @@ fn pending() -> (PairShare, PairShare, ServerEnrollment, EnrollmentBinding) {
   (d1, d2, enrollment, ctx.binding())
 }
 
+/// Answers through the public entry with a store that reads back `bytes`
+/// whatever was written (a store that returns the wrong thing).
+fn respond_reading(
+  share: &PairShare,
+  bytes: &[u8],
+  binding: &EnrollmentBinding,
+  challenge: &StorageChallenge,
+) -> Result<StorageCheck> {
+  let mut store = MemoryStore::reading(bytes);
+  storage_check::store_and_respond(share, &mut store, binding, challenge, &mut OsRng)
+}
+
 fn assert_pending(enrollment: &ServerEnrollment) {
   assert!(!enrollment.is_active() && !enrollment.is_revoked());
 }
 
-fn activate(
-  enrollment: &mut ServerEnrollment,
-  check: &storage_check::StorageCheck,
-) -> Result<Activation> {
+fn activate(enrollment: &mut ServerEnrollment, check: &StorageCheck) -> Result<Activation> {
   enrollment.activate(check, &registry())
 }
 
@@ -48,40 +57,86 @@ fn the_device_answers_only_with_its_stored_share() {
     let mut corrupted = stored.to_vec();
     corrupted[i] ^= 1;
     assert!(
-      storage_check::respond(&corrupted, &binding, &challenge, &mut OsRng).is_err(),
+      respond_reading(&d2, &corrupted, &binding, &challenge).is_err(),
       "byte {i}"
     );
   }
-  assert!(
-    storage_check::respond(
-      &stored[..stored.len() - 1],
-      &binding,
-      &challenge,
-      &mut OsRng
-    )
-    .is_err()
-  );
-  assert!(storage_check::respond(&[], &binding, &challenge, &mut OsRng).is_err());
+  assert!(respond_reading(&d2, &stored[..stored.len() - 1], &binding, &challenge).is_err());
+  assert!(respond_reading(&d2, &[], &binding, &challenge).is_err());
   // Storage returned the old device's share (same key, other pair).
   let other_pair = d1.export_secret().unwrap();
   assert!(matches!(
-    storage_check::respond(&other_pair, &binding, &challenge, &mut OsRng),
+    respond_reading(&d2, &other_pair, &binding, &challenge),
     Err(Error::Check(_))
   ));
   // A B share stored under the A enrollment.
   let (b_dev, _) = dkg_pair(KeyPurpose::Signer);
-  assert!(
-    storage_check::respond(
-      &b_dev.export_secret().unwrap(),
-      &binding,
-      &challenge,
-      &mut OsRng
-    )
-    .is_err()
-  );
+  assert!(respond_reading(&d2, &b_dev.export_secret().unwrap(), &binding, &challenge).is_err());
 
   // The stored copy itself passes.
-  let check = storage_check::respond(&stored, &binding, &challenge, &mut OsRng).unwrap();
+  let check = respond_reading(&d2, &stored, &binding, &challenge).unwrap();
+  assert!(matches!(
+    activate(&mut enrollment, &check),
+    Ok(Activation::Prepared(_))
+  ));
+}
+
+/// Review of PR #2, finding 1: the answer is made only from what the store
+/// reads back after a successful write. A failed write, a failed read, a
+/// write that silently did not persist, or a store that returns another
+/// value: no answer, nothing to send.
+#[test]
+fn the_answer_needs_a_successful_write_and_read_back() {
+  let (d1, d2, mut enrollment, binding) = pending();
+  let challenge = challenge_of(&mut enrollment);
+  let answer = |store: &mut MemoryStore| {
+    storage_check::store_and_respond(&d2, store, &binding, &challenge, &mut OsRng)
+  };
+
+  let mut failing_write = MemoryStore {
+    fail_write: true,
+    ..MemoryStore::default()
+  };
+  assert!(matches!(answer(&mut failing_write), Err(Error::Storage(_))));
+  assert!(failing_write.slot.is_none());
+
+  let mut failing_read = MemoryStore {
+    fail_read: true,
+    ..MemoryStore::default()
+  };
+  assert!(matches!(answer(&mut failing_read), Err(Error::Storage(_))));
+
+  let mut lost_write = MemoryStore {
+    drop_writes: true,
+    ..MemoryStore::default()
+  };
+  assert!(matches!(answer(&mut lost_write), Err(Error::Storage(_))));
+
+  let other = d1.export_secret().unwrap();
+  assert!(matches!(
+    answer(&mut MemoryStore::reading(&other)),
+    Err(Error::Check(_))
+  ));
+  let mut corrupted = d2.export_secret().unwrap().to_vec();
+  corrupted[20] ^= 1;
+  assert!(answer(&mut MemoryStore::reading(&corrupted)).is_err());
+
+  // The device refuses to store and answer with a share that is not the
+  // pair being enrolled.
+  let mut store = MemoryStore::default();
+  assert!(matches!(
+    storage_check::store_and_respond(&d1, &mut store, &binding, &challenge, &mut OsRng),
+    Err(Error::Check(_))
+  ));
+  assert!(store.slot.is_none());
+
+  // A working store: the share is written, read back and the answer passes.
+  let mut store = MemoryStore::default();
+  let check = answer(&mut store).unwrap();
+  assert_eq!(
+    store.slot.as_deref().map(Vec::as_slice),
+    Some(d2.export_secret().unwrap().as_slice())
+  );
   assert!(matches!(
     activate(&mut enrollment, &check),
     Ok(Activation::Prepared(_))
@@ -145,7 +200,7 @@ fn challenges_are_single_use() {
 
   // The old challenge is replaced by a new one.
   let old = challenge_of(&mut enrollment);
-  let stale = storage_check::respond(&stored, &binding, &old, &mut OsRng).unwrap();
+  let stale = respond_reading(&d2, &stored, &binding, &old).unwrap();
   let current = challenge_of(&mut enrollment);
   assert_ne!(old, current);
   assert!(matches!(
@@ -153,7 +208,7 @@ fn challenges_are_single_use() {
     Err(Error::Check(_))
   ));
   // The failed attempt spent the current challenge too.
-  let late = storage_check::respond(&stored, &binding, &current, &mut OsRng).unwrap();
+  let late = respond_reading(&d2, &stored, &binding, &current).unwrap();
   assert!(matches!(
     activate(&mut enrollment, &late),
     Err(Error::Check(_))
@@ -182,11 +237,11 @@ fn checks_are_bound_to_the_enrollment() {
   let stored = d2.export_secret().unwrap();
   let foreign_challenge = challenge_of(&mut other);
   assert!(matches!(
-    storage_check::respond(&stored, &binding, &foreign_challenge, &mut OsRng),
+    respond_reading(&d2, &stored, &binding, &foreign_challenge),
     Err(Error::Check(_))
   ));
   let challenge = challenge_of(&mut enrollment);
-  assert!(storage_check::respond(&stored, &other_binding, &challenge, &mut OsRng).is_err());
+  assert!(respond_reading(&d2, &stored, &other_binding, &challenge).is_err());
   assert_eq!(challenge.pair_id(), enrollment.info().result_pair);
 }
 
@@ -210,11 +265,11 @@ fn imported_pairs_use_the_same_check() {
   let again = import::import_nsec(Zeroizing::new(nsec), [1; 32], id, &mut OsRng).unwrap();
   let challenge = challenge_of(&mut enrollment);
   assert!(matches!(
-    storage_check::respond(
+    respond_reading(
+      &imported.device,
       &again.device.export_secret().unwrap(),
       &binding,
-      &challenge,
-      &mut OsRng
+      &challenge
     ),
     Err(Error::Check(_))
   ));
@@ -223,4 +278,43 @@ fn imported_pairs_use_the_same_check() {
   let server =
     activate_and_store(&mut enrollment, &imported.device, &binding, &registry()).unwrap();
   assert_eq!(server.pair_id(), imported.device.pair_id());
+}
+
+/// Review of PR #2, finding 2: asking for a challenge again asks the
+/// registry first. An active record whose pair only the registry knows to
+/// be revoked is not reported as active (it moves to revoked); a pending
+/// record whose enrollment id was cancelled gets no challenge; a failed
+/// lookup changes nothing.
+#[test]
+fn a_new_challenge_asks_the_registry() {
+  let (_d1, d2, mut enrollment, binding) = pending();
+  let server = activate_and_store(&mut enrollment, &d2, &binding, &registry()).unwrap();
+  assert!(matches!(
+    enrollment.storage_challenge(&registry(), &mut OsRng),
+    Ok(Challenge::AlreadyActive(id)) if id == server.pair_id()
+  ));
+
+  let down = registry();
+  down.down.set(true);
+  assert!(matches!(
+    enrollment.storage_challenge(&down, &mut OsRng),
+    Err(Error::Lookup)
+  ));
+  assert!(enrollment.is_active());
+
+  let mut revoked = registry();
+  revoked.revoked.insert(server.pair_id());
+  assert!(enrollment.storage_challenge(&revoked, &mut OsRng).is_err());
+  assert!(enrollment.is_revoked());
+  assert!(
+    enrollment
+      .storage_challenge(&registry(), &mut OsRng)
+      .is_err()
+  );
+
+  let (_d1, _d2, mut cancelled, _) = pending();
+  let mut reg = registry();
+  reg.cancelled.insert(cancelled.info().enrollment_id);
+  assert!(cancelled.storage_challenge(&reg, &mut OsRng).is_err());
+  assert!(cancelled.is_revoked());
 }

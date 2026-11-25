@@ -8,20 +8,22 @@
 //! [`crate::reshare`], or the first pair of an imported key,
 //! [`crate::import`]):
 //!
-//! 1. The device stores its share (`PairShare::export_secret`) and reads it
-//!    back.
-//! 2. server → device: [`StorageChallenge`] from
+//! 1. server → device: [`StorageChallenge`] from
 //!    [`ServerEnrollment::storage_challenge`]: the server's FROST nonce
 //!    commitment for a test signature, bound to the enrollment. The server
 //!    keeps the nonce in the pending record (one outstanding challenge; a new
 //!    challenge replaces the old one).
-//! 3. device: [`respond`] with the **stored bytes**. It decodes them with the
-//!    normal import (every consistency check, the expected purpose and group
-//!    key), checks that they are the pair being enrolled, and returns a
-//!    [`StorageCheck`]: a proof of knowledge of the device share bound to the
-//!    enrollment, and the device's FROST signature share over the check
-//!    message.
-//! 4. server: [`ServerEnrollment::activate`] verifies the proof, signs the
+//! 2. device: [`store_and_respond`] with its share and its [`ShareStore`].
+//!    It writes the share (`PairShare::export_secret`) through the store,
+//!    fails unless the write succeeded, drops the exported bytes, reads the
+//!    share back from the same store and answers **only with the read-back
+//!    copy**: it decodes it with the normal import (every consistency check,
+//!    the expected purpose and group key), checks that it is the pair being
+//!    enrolled, and returns a [`StorageCheck`]: a proof of knowledge of the
+//!    device share bound to the enrollment, and the device's FROST signature
+//!    share over the check message. There is no public way to answer from
+//!    raw bytes.
+//! 3. server: [`ServerEnrollment::activate`] verifies the proof, signs the
 //!    check message with its pending share, aggregates and verifies the
 //!    BIP-340 signature under the group key. Only then does it ask the
 //!    registry and prepare the activation (see [`ServerEnrollment`]).
@@ -53,6 +55,7 @@ use flexible_transcript::{RecommendedTranscript, Transcript};
 use k256::ProjectivePoint;
 use rand_core::{CryptoRng, RngCore};
 use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::point;
@@ -236,21 +239,74 @@ pub(crate) fn verify_confirmation(
     .map_err(|_| Error::InvalidProof)
 }
 
-/// Step 3, on the new device, with the bytes **read back from storage** (what
-/// `PairShare::export_secret` wrote). `binding` is what the device itself
-/// agreed to (its enrollment context), not something from the server.
+/// The device's storage for its share (`IndexedDB` in the WebApp; one store
+/// per share slot). [`store_and_respond`] writes through it and answers the
+/// check only with what it reads back.
+///
+/// Implementations must report a write as successful only once it is
+/// committed, and read from the same place the write went to (no in-memory
+/// cache of the written bytes). Errors carry no detail on purpose.
+pub trait ShareStore {
+  /// Writes `bytes` (the output of `PairShare::export_secret`), replacing
+  /// what the slot held.
+  ///
+  /// # Errors
+  ///
+  /// [`StoreError`] if the write was not committed.
+  fn write(&mut self, bytes: &[u8]) -> core::result::Result<(), StoreError>;
+
+  /// Reads the slot back.
+  ///
+  /// # Errors
+  ///
+  /// [`StoreError`] if nothing can be read.
+  fn read(&self) -> core::result::Result<Zeroizing<Vec<u8>>, StoreError>;
+}
+
+/// A [`ShareStore`] write or read failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreError;
+
+/// Step 2, on the new device: stores `share` through `store`, reads it
+/// back from the same store, and answers `challenge` with the read-back
+/// copy only. The exported bytes are dropped (zeroized) before the read, and
+/// the read-back bytes when this returns; copies the store itself makes
+/// (browser storage, caches) are the store's concern.
+/// `binding` is what the device itself agreed to (its enrollment context),
+/// not something from the server. This is the only public way to answer a
+/// storage check. Safe to call again with a new challenge (it rewrites the
+/// same share).
 ///
 /// # Errors
 ///
-/// Fails if the bytes do not decode to a device share of the expected
-/// purpose and group key, if they are another pair's, or if the challenge is
-/// for another enrollment.
-pub fn respond<R: RngCore + CryptoRng>(
-  stored: &[u8],
+/// - [`Error::Storage`] if the write or the read fails.
+/// - [`Error::Check`] if the challenge is for another enrollment, `share` is
+///   not the pair being enrolled, or the store returned another pair's
+///   share.
+/// - Any decoding error if the store returned bytes that are not a valid
+///   device share of the expected purpose and group key.
+pub fn store_and_respond<S: ShareStore, R: RngCore + CryptoRng>(
+  share: &PairShare,
+  store: &mut S,
   binding: &EnrollmentBinding,
   challenge: &StorageChallenge,
   rng: &mut R,
 ) -> Result<StorageCheck> {
+  check_challenge(binding, challenge)?;
+  if share.role() != Role::Device || share.pair_id() != challenge.result_pair {
+    return Err(Error::Check("not the device share being enrolled"));
+  }
+  {
+    let exported = share.export_secret()?;
+    store
+      .write(&exported)
+      .map_err(|_| Error::Storage("write failed"))?;
+  }
+  let stored = store.read().map_err(|_| Error::Storage("read failed"))?;
+  respond(&stored, binding, challenge, rng)
+}
+
+fn check_challenge(binding: &EnrollmentBinding, challenge: &StorageChallenge) -> Result<()> {
   if !binding.same_enrollment(&challenge.ctx_digest) {
     return Err(Error::Check("challenge belongs to another enrollment"));
   }
@@ -259,6 +315,18 @@ pub fn respond<R: RngCore + CryptoRng>(
       "challenge must carry the server's commitment",
     ));
   }
+  Ok(())
+}
+
+/// Answers a challenge from stored bytes. Private: only
+/// [`store_and_respond`] calls it, with what the store read back.
+fn respond<R: RngCore + CryptoRng>(
+  stored: &[u8],
+  binding: &EnrollmentBinding,
+  challenge: &StorageChallenge,
+  rng: &mut R,
+) -> Result<StorageCheck> {
+  check_challenge(binding, challenge)?;
   let loaded = PairShare::import_secret(stored, binding.purpose, binding.group_key)?;
   if loaded.role() != Role::Device {
     return Err(Error::WrongRole(
@@ -335,7 +403,7 @@ pub(crate) mod testing {
   use crate::share::PairShare;
   use crate::sign;
 
-  /// Like [`super::respond`], but with an in-memory share and none of the
+  /// Like [`super::store_and_respond`], but with an in-memory share and none of the
   /// device-side checks (a device that answers with whatever it likes).
   pub(crate) fn respond_with_share(
     share: &PairShare,

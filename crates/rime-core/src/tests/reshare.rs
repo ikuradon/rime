@@ -350,7 +350,7 @@ fn activation_needs_a_bound_proof_and_retries_do_not_create_pairs() {
     Ok(Activation::AlreadyActive(id)) if id == s2.pair_id()
   ));
   assert!(matches!(
-    enrollment.storage_challenge(&mut OsRng),
+    enrollment.storage_challenge(&registry(), &mut OsRng),
     Ok(Challenge::AlreadyActive(id)) if id == s2.pair_id()
   ));
   // Once active, the proof is still checked with the same transcript.
@@ -548,7 +548,11 @@ fn revoked_or_cancelled_enrollments_cannot_be_activated() {
   assert!(enrollment.activate(&c, &reg).is_err());
   assert!(enrollment.is_revoked());
   assert!(enrollment.activate(&c, &registry()).is_err());
-  assert!(enrollment.storage_challenge(&mut OsRng).is_err());
+  assert!(
+    enrollment
+      .storage_challenge(&registry(), &mut OsRng)
+      .is_err()
+  );
   // The public facts survive revocation.
   assert_eq!(enrollment.info().result_pair, pair);
   assert_eq!(enrollment.info().enrollment_id, ctx.enrollment_id);
@@ -559,7 +563,7 @@ fn revoked_or_cancelled_enrollments_cannot_be_activated() {
   let c3 = answer_check(&mut e3, &d3, &ctx3.binding());
   e3.revoke();
   assert!(e3.activate(&c3, &registry()).is_err());
-  assert!(e3.storage_challenge(&mut OsRng).is_err());
+  assert!(e3.storage_challenge(&registry(), &mut OsRng).is_err());
   assert_eq!(e3.info().enrollment_id, ctx3.enrollment_id);
 
   // A pending copy (restored from a backup) whose enrollment id was

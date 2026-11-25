@@ -92,8 +92,8 @@ round1 の放送の一貫性は自明。
 5. D2: `D`・`S` が単位元でなく、そこから再計算した `PairId` が `ctx.source_pair` と一致し、`2D − S = A`（旧補間式）、
    一覧が文脈のダイジェストと一致、`H(ctx, ε) = h`、`u·G = D + Δ`、`S' = S + 2(Δ + ε·G)`、`2·D' − S' = A`、更新が非零、`D'` が一覧のどれとも
    違う（更新が実際に起きた）ことを確かめて保存（`new_device_finish`。期待する `ctx` は D2 自身が持つもの）
-6. D2 は `d'` を保存して読み戻す。サーバ → D2: 保存確認のチャレンジ（`ServerEnrollment::storage_challenge`）。D2 は
-   **読み戻したバイト列**で答える（`storage_check::respond`）: `ctx` に結び付いた `d'` の知識証明（serai `dleq` の
+6. サーバ → D2: 保存確認のチャレンジ（`ServerEnrollment::storage_challenge`）。D2 は `d'` を保存先のアダプター
+   （`ShareStore`）に書き、同じ保存先から**読み戻した値だけ**で答える（`storage_check::store_and_respond`）: `ctx` に結び付いた `d'` の知識証明（serai `dleq` の
    単一生成元の証明 = Schnorr 証明）と、ドメイン分離した確認用メッセージへのテスト署名の持ち分（詳しくは
    [`nsec-import.md`](nsec-import.md) の「保存確認」）
 7. サーバ（`ServerEnrollment::activate`）: revoked なら即座に拒否する。pending と active では `D' = D + Δ + ε·G` と知識証明を

@@ -43,9 +43,10 @@
 //!    `S' = S + 2(Δ + ε·G)`, `λ_D·D' + λ_S·S' = A`, that `D' = d'·G` differs
 //!    from every share in the trusted list (the update really happened), then
 //!    stores `d'`.
-//! 6. D2 stores `d'` and reads it back. Server → D2: a storage challenge
-//!    ([`ServerEnrollment::storage_challenge`]); D2 answers it with the
-//!    **read-back** share ([`crate::storage_check::respond`]): a proof of
+//! 6. Server → D2: a storage challenge
+//!    ([`ServerEnrollment::storage_challenge`]); D2 stores `d'` through its
+//!    share store and answers with the **read-back** share
+//!    ([`crate::storage_check::store_and_respond`]): a proof of
 //!    knowledge of `d'` bound to `ctx`, and a test signature share over a
 //!    domain-separated check message (not a Nostr event).
 //! 7. server ([`ServerEnrollment::activate`]): checks `D' = D + Δ + ε·G`
@@ -910,9 +911,13 @@ impl ServerEnrollment {
     Ok(())
   }
 
-  /// Step 6, on the server: a storage challenge for the new device. A
-  /// pending record makes a fresh nonce (replacing any earlier, unanswered
-  /// one) and keeps it; an active record answers with its pair id only.
+  /// Step 6, on the server: a storage challenge for the new device. The
+  /// registry is asked first, with the same rule as
+  /// [`ServerEnrollment::activate`] (so a pair the registry knows to be
+  /// revoked is never reported as active, and the record moves to revoked).
+  /// Then a pending record makes a fresh nonce (replacing any earlier,
+  /// unanswered one) and keeps it; an active record answers with its pair
+  /// id only.
   ///
   /// The nonce lives in this record. A server that answers the challenge in
   /// another request must persist it with the record (encrypted) and delete
@@ -921,8 +926,18 @@ impl ServerEnrollment {
   ///
   /// # Errors
   ///
-  /// Fails if the record is revoked.
-  pub fn storage_challenge<R: RngCore + CryptoRng>(&mut self, rng: &mut R) -> Result<Challenge> {
+  /// - [`Error::Lookup`] if the registry cannot answer (nothing changes).
+  /// - [`Error::Reshare`] if the record is revoked, or the registry says it
+  ///   is cancelled or revoked.
+  pub fn storage_challenge<R: RngCore + CryptoRng>(
+    &mut self,
+    registry: &impl EnrollmentRegistry,
+    rng: &mut R,
+  ) -> Result<Challenge> {
+    if self.is_revoked() {
+      return Err(Error::Reshare("enrollment is revoked"));
+    }
+    self.check_registry(registry)?;
     match &mut self.state {
       EnrollmentState::Revoked => Err(Error::Reshare("enrollment is revoked")),
       EnrollmentState::Active { .. } => Ok(Challenge::AlreadyActive(self.info.result_pair)),

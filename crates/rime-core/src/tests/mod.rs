@@ -32,8 +32,11 @@ use crate::reshare::{
   ServerEnrollment,
 };
 use crate::share::{KeyPurpose, PairId, PairShare, PublicKey, Role};
-use crate::storage_check::{self, EnrollmentBinding, StorageChallenge, StorageCheck};
+use crate::storage_check::{
+  self, EnrollmentBinding, ShareStore, StorageChallenge, StorageCheck, StoreError,
+};
 use crate::{Result, dkg, sign};
+use zeroize::Zeroizing;
 
 /// In-memory stand-in for the server's authoritative store.
 #[derive(Default)]
@@ -62,24 +65,73 @@ pub(crate) fn registry() -> Registry {
   Registry::default()
 }
 
+/// Test share store: one in-memory slot, with injectable failures.
+#[derive(Default)]
+pub(crate) struct MemoryStore {
+  pub(crate) slot: Option<Zeroizing<Vec<u8>>>,
+  /// `write` fails.
+  pub(crate) fail_write: bool,
+  /// `write` reports success but keeps nothing.
+  pub(crate) drop_writes: bool,
+  /// `read` fails.
+  pub(crate) fail_read: bool,
+  /// `read` returns these bytes instead of the slot.
+  pub(crate) read_instead: Option<Vec<u8>>,
+}
+
+impl MemoryStore {
+  /// A store whose reads return `bytes`, whatever was written.
+  pub(crate) fn reading(bytes: &[u8]) -> Self {
+    Self {
+      read_instead: Some(bytes.to_vec()),
+      ..Self::default()
+    }
+  }
+}
+
+impl ShareStore for MemoryStore {
+  fn write(&mut self, bytes: &[u8]) -> core::result::Result<(), StoreError> {
+    if self.fail_write {
+      return Err(StoreError);
+    }
+    if !self.drop_writes {
+      self.slot = Some(Zeroizing::new(bytes.to_vec()));
+    }
+    Ok(())
+  }
+
+  fn read(&self) -> core::result::Result<Zeroizing<Vec<u8>>, StoreError> {
+    if self.fail_read {
+      return Err(StoreError);
+    }
+    if let Some(bytes) = &self.read_instead {
+      return Ok(Zeroizing::new(bytes.clone()));
+    }
+    self.slot.clone().ok_or(StoreError)
+  }
+}
+
 /// A fresh storage challenge from a pending record.
 pub(crate) fn challenge_of(enrollment: &mut ServerEnrollment) -> StorageChallenge {
-  match enrollment.storage_challenge(&mut OsRng).unwrap() {
+  match enrollment
+    .storage_challenge(&registry(), &mut OsRng)
+    .unwrap()
+  {
     Challenge::Check(challenge) => *challenge,
     Challenge::AlreadyActive(_) => panic!("expected a pending record"),
   }
 }
 
-/// The device side of the storage check: "store" the share, read the bytes
-/// back, and answer a fresh challenge with what was read back.
+/// The device side of the storage check: store the share in a working
+/// store, read it back, and answer a fresh challenge with what was read back.
 pub(crate) fn answer_check(
   enrollment: &mut ServerEnrollment,
   device: &PairShare,
   binding: &EnrollmentBinding,
 ) -> StorageCheck {
-  let stored = device.export_secret().unwrap();
   let challenge = challenge_of(enrollment);
-  storage_check::respond(&stored, binding, &challenge, &mut OsRng).unwrap()
+  let mut store = MemoryStore::default();
+  storage_check::store_and_respond(device, &mut store, binding, &challenge, &mut OsRng).unwrap()
 }
 
 /// Storage check, activation and the server's store, honest parties.

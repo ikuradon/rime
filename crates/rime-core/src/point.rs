@@ -29,12 +29,15 @@ pub(crate) fn signing_share(scalar: &Scalar) -> Result<frost::keys::SigningShare
   Ok(frost::keys::SigningShare::deserialize(bytes.as_slice())?)
 }
 
+/// Big-endian bytes as a scalar, rejecting values `>= n`. The input is
+/// borrowed (no named copy); `from_repr` takes its field bytes by value, and
+/// that temporary is not wiped (best effort).
 pub(crate) fn scalar_from_be(bytes: &[u8]) -> Result<Zeroizing<Scalar>> {
-  let array: [u8; 32] = bytes
-    .try_into()
-    .map_err(|_| Error::Encoding("scalar length"))?;
-  let array = Zeroizing::new(array);
-  Option::<Scalar>::from(Scalar::from_repr((*array).into()))
+  if bytes.len() != 32 {
+    return Err(Error::Encoding("scalar length"));
+  }
+  let repr = k256::FieldBytes::from_slice(bytes);
+  Option::<Scalar>::from(Scalar::from_repr(*repr))
     .map(Zeroizing::new)
     .ok_or(Error::Encoding("scalar out of range"))
 }

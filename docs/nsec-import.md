@@ -107,17 +107,24 @@ UI の要件:
 
 再共有の D2 でも、取り込みの最初の端末でも同じ。
 
-1. 端末: 持ち分を保存し（`PairShare::export_secret`。IndexedDB は次の段階）、**保存先から読み戻す**。
-2. サーバ → 端末: `ServerEnrollment::storage_challenge(rng)` が返す `StorageChallenge`（サーバの FROST nonce の
-   commitment、文脈ダイジェスト、結果組の `PairId`）。nonce は pending の記録の中に一つだけ置く（新しいチャレンジは古い
-   ものを置き換える）。
-3. 端末: `storage_check::respond(stored_bytes, binding, challenge, rng)`。`binding` は端末自身が同意した文脈
-   （`EnrollmentContext::binding()` または `ImportContext::binding()`）。読み戻したバイト列を通常の `import_secret`
-   （全整合性検査、期待する用途と A）でデコードし、チャレンジの結果組と同じ組かを確かめ、`StorageCheck` を返す:
-   - 文脈に結び付いた端末持ち分の知識証明（再共有で使っていた DLEQ の単一生成元の証明。transcript のラベルは
-     `rime/storage-check/v1/pok` にした）
-   - 端末の nonce commitment と、確認用メッセージへの端末の署名の持ち分
-4. サーバ: `ServerEnrollment::activate(check, registry)`。pending では次の順で調べる:
+1. サーバ → 端末: `ServerEnrollment::storage_challenge(registry, rng)` が返す `StorageChallenge`（サーバの FROST
+   nonce の commitment、文脈ダイジェスト、結果組の `PairId`）。先に Registry を `activate` と同じ規則で照会する。nonce は
+   pending の記録の中に一つだけ置く（新しいチャレンジは古いものを置き換える）。
+2. 端末: `storage_check::store_and_respond(share, store, binding, challenge, rng)`。`store` は端末の保存先のアダプター
+   （trait `ShareStore`。WebApp では IndexedDB、次の段階）。`binding` は端末自身が同意した文脈
+   （`EnrollmentContext::binding()` または `ImportContext::binding()`）。中で次を行う:
+   1. チャレンジが自分の登録のもので、`share` がその結果組の端末持ち分であることを確かめる（違えば何も書かない）。
+   2. `export_secret` の出力を `store.write` で書く。書き込みが成功しなければ `Error::Storage`。書いたバイト列はここで消去。
+   3. **同じ `store` から `read` で読み戻す**。失敗すれば `Error::Storage`。
+   4. 読み戻したバイト列だけを通常の `import_secret`（全整合性検査、期待する用途と A）でデコードし、チャレンジの結果組と
+      同じ組かを確かめ、`StorageCheck` を返す:
+      - 文脈に結び付いた端末持ち分の知識証明（再共有で使っていた DLEQ の単一生成元の証明。transcript のラベルは
+        `rime/storage-check/v1/pok` にした）
+      - 端末の nonce commitment と、確認用メッセージへの端末の署名の持ち分
+
+   生のバイト列から回答を作る関数は非公開（`store_and_respond` の中からだけ呼ぶ）。回答を作る公開の入口はこれ一つ。
+
+3. サーバ: `ServerEnrollment::activate(check, registry)`。pending では次の順で調べる:
    1. 未回答のチャレンジの nonce を**先に取り出す**（成否によらず一回限り）。なければ拒否。
    2. チャレンジの照合（文脈ダイジェスト・結果組・サーバの commitment が取り出した nonce のもの）。
    3. 知識証明（期待する端末検証点、同じ transcript）。
@@ -136,32 +143,36 @@ UI の要件:
 
 ### 状態機械との関係
 
-| 状態    | `storage_challenge`                             | `activate(check)`                                                                               | `mark_stored`                | `open_stored` |
-| ------- | ----------------------------------------------- | ----------------------------------------------------------------------------------------------- | ---------------------------- | ------------- |
-| pending | nonce を作って記録に置き（前のは破棄）、`Check` | nonce を取り出す → チャレンジ照合 → 知識証明 → テスト署名 → 照会 → `Prepared`（pending のまま） | `Prepared` を照合して active | 拒否          |
-| active  | `AlreadyActive(PairId)`（秘密なし）             | 知識証明 → 照会 → `AlreadyActive(PairId)`（テスト署名は見ない。nonce はもうない）               | 拒否                         | 開く          |
-| revoked | 拒否                                            | 拒否                                                                                            | 拒否                         | 拒否          |
+| 状態    | `storage_challenge`                                    | `activate(check)`                                                                               | `mark_stored`                | `open_stored` |
+| ------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------- | ---------------------------- | ------------- |
+| pending | 照会 → nonce を作って記録に置き（前のは破棄）、`Check` | nonce を取り出す → チャレンジ照合 → 知識証明 → テスト署名 → 照会 → `Prepared`（pending のまま） | `Prepared` を照合して active | 拒否          |
+| active  | 照会 → `AlreadyActive(PairId)`（秘密なし）             | 知識証明 → 照会 → `AlreadyActive(PairId)`（テスト署名は見ない。nonce はもうない）               | 拒否                         | 開く          |
+| revoked | 拒否                                                   | 拒否                                                                                            | 拒否                         | 拒否          |
 
 - 照会の規則（pending は取り消し・ソース失効・結果失効で拒否、active は結果失効だけ）と一方向の遷移は変えていない。
+  `storage_challenge` も同じ規則で照会するので、記録が active のままでも Registry が結果組の失効を知っていれば
+  `AlreadyActive` は返らず、記録は revoked になる（PR #2 のレビュー、軽微 2）。照会の失敗は `Error::Lookup` で何も変えない。
 - `mark_stored` が受け取れるのは `activate` の戻り値だけ、という型の上の制約もそのまま。保存確認はその前段に入る。
 - `activate` の引数は `NewDeviceConfirmation` から `StorageCheck` に変わった。知識証明だけで pending を確定する道は
   なくなった（`enrollment_confirmation` は公開 API から外した）。
 
 ### 再試行と失敗
 
-| 場面                                                   | 起きること                                                                     | 端末がすること                                     |
-| ------------------------------------------------------ | ------------------------------------------------------------------------------ | -------------------------------------------------- |
-| 保存・読み戻しが失敗、読み戻した値が壊れている・別の組 | `respond` がエラー。何も送らない                                               | 保存し直し、新しいチャレンジで再試行               |
-| 検査の失敗（別の文脈・別の持ち分・古いチャレンジ）     | `Error::Check` / `Error::InvalidProof`。pending のまま、チャレンジは使用済み   | 新しいチャレンジで再試行                           |
-| 照会の失敗                                             | `Error::Lookup`。何も出さず pending のまま、チャレンジは使用済み               | 新しいチャレンジで再試行                           |
-| サーバ側の保存（トランザクション）の失敗               | `Prepared` を捨てる。pending のまま                                            | 新しいチャレンジで再試行（同じ持ち分が準備される） |
-| 確定後に応答を失った                                   | 同じ `StorageCheck` の再送に `AlreadyActive(PairId)`。チャレンジの要求にも同じ | 自分の組の `PairId` と比べる                       |
+| 場面                                                       | 起きること                                                                                                                 | 端末がすること                                     |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| 書き込み・読み戻しが失敗、読み戻した値が壊れている・別の組 | `store_and_respond` がエラー（`Error::Storage` など）。何も送らない                                                        | 保存し直し、新しいチャレンジで再試行               |
+| 検査の失敗（別の文脈・別の持ち分・古いチャレンジ）         | `Error::Check` / `Error::InvalidProof`。pending のまま、チャレンジは使用済み                                               | 新しいチャレンジで再試行                           |
+| 照会の失敗                                                 | `Error::Lookup`。何も出さず pending のまま、チャレンジは使用済み                                                           | 新しいチャレンジで再試行                           |
+| サーバ側の保存（トランザクション）の失敗                   | `Prepared` を捨てる。pending のまま                                                                                        | 新しいチャレンジで再試行（同じ持ち分が準備される） |
+| 確定後に応答を失った                                       | 同じ `StorageCheck` の再送に `AlreadyActive(PairId)`。チャレンジの要求にも同じ（どちらも Registry の照会を通ったときだけ） | 自分の組の `PairId` と比べる                       |
 
 どの場面でもサーバが出すのは nonce commitment（公開）と `PairId` だけ。サーバの署名の持ち分は一度も出ない。端末が出すのは
 知識証明と自分の署名の持ち分で、どちらも公開してよい値（新しい nonce に対する FROST の持ち分）。チャレンジは回答を一つしか
 受け付けないので、同じ nonce が二つの署名に使われることはない（そもそもサーバの持ち分は外に出ない）。
 
-テスト: `the_device_answers_only_with_its_stored_share`（壊れた・短い・空・別の組・B の読み戻しを端末側で拒否）、
+テスト: `the_answer_needs_a_successful_write_and_read_back`（テスト用アダプターで書き込み失敗・読み戻し失敗・成功を報告して
+保存しない書き込み・別の組や壊れた値の読み戻し・結果組でない持ち分を拒否）、`a_new_challenge_asks_the_registry`（Registry
+だけが失効・取り消しを知る場合と照会の失敗）、`the_device_answers_only_with_its_stored_share`（壊れた・短い・空・別の組・B の読み戻しを端末側で拒否）、
 `a_device_without_the_share_cannot_pass`（D1 の持ち分による回答、別のチャレンジの署名、D2 の証明と D1 の署名の組み合わせ）、
 `challenges_are_single_use`（チャレンジなし、置き換えられたチャレンジ、使用済み、成功した回答の再送）、
 `checks_are_bound_to_the_enrollment`、`imported_pairs_use_the_same_check`、`tests::reshare::*` の有効化系（保存確認つきに
@@ -171,9 +182,14 @@ UI の要件:
 
 - 示す: 確認の時点で、端末が渡したバイト列が、その登録の組の端末持ち分として正しくデコードでき、サーバの pending の持ち分と
   合わせて A の署名になる（と、その持ち分の所持）。
-- 示さない: そのバイト列が本当に永続的な保存先から来たこと。コアは「保存して読み戻した値を渡す」API にしただけで、正直な
-  端末の実装ミス（保存の失敗・別の値の保存・直列化の誤り）を捕まえるためのもの。悪意ある端末は手元の値を渡せる（それで
-  困るのはその端末自身）。後で消えないこと（ブラウザのストレージ追い出し）も示さない。
+- 示す（型と API で）: 回答は、アダプターが書き込みの成功を報告し、同じアダプターから読み戻した値からしか作れない。書き込みの
+  失敗を取りこぼして手元の値で答える、という正直な端末の誤りは公開 API では起こせない。
+- 示さない: アダプターが正直であること（成功を偽る、書いた値をメモリにだけ持って返す実装は防げない）。アダプターの要件
+  （確定してから成功を返す、同じ場所から読む、書いた値をキャッシュしない）は `ShareStore` の rustdoc に書いた。悪意ある
+  端末は自前のアダプターで手元の値を返せる（それで困るのはその端末自身）。後で消えないこと（ブラウザのストレージ追い出し）も
+  示さない。
+- `ShareStore` は同期の trait。IndexedDB は非同期なので、wasm の束縛では同じ構造（書く → 成功を確認 → 同じ保存先から読む →
+  内部で回答を作る）の非同期版を用意する（次の段階）。JS 側で読んだバイト列を渡す形にはしない。
 
 ## 4. 自作した暗号処理（レビューの重点）
 
@@ -200,9 +216,16 @@ UI の要件:
 
 - **取り込みの限界**（2 章）。技術的には解決できない。
 - **端末上の完全な鍵**: 取り込みの間、WebApp は完全な鍵を持つ。同じオリジンのスクリプト・拡張機能・入力の記録・
-  クリップボードは防げない。JS の文字列（入力欄の値、wasm に渡す前の文字列）はコアから消去できない。`Zeroizing` で消せるのは
-  Rust 側の確保領域だけで、呼び出し側が `Zeroizing<String>` に移す前の `String` の再確保で残った領域、`k256::Scalar` の
-  `Copy`、bech32 の反復子がスタックに置く 5 ビット値、`Scalar::from_repr` に値渡しする配列も消えない（best effort）。
+  クリップボードは防げない。
+- **消去の範囲**（`import_nsec` の rustdoc の「Zeroization」に同じ内容）: 消すのは、渡された `Zeroizing<String>` の
+  バッファ、デコードした 32 バイト、秘密のスカラー（奇数 Y の反転もその場で行う）、両方の持ち分（`PairShare` は FROST の
+  `KeyPackage`、`ForServerImport` は `Zeroizing`）、保存確認で書き出したバイト列と読み戻したバイト列。消さない（best
+  effort）のは、呼び出し側が包む前に作ったコピー（`String` の再確保、JS の文字列、入力欄、クリップボード）、コンパイラが置く
+  一時値（`Scalar::from_repr` に値渡しするバイト列、反転・倍算の結果を格納する前の値、bech32 の反復子の中の値、`k256`・
+  FROST の内部のコピー。`Scalar` と `SigningShare` は `Copy`）、保存先のアダプターが作るコピー。PR #2 のレビュー（軽微 3）を
+  受けて、名前の付いた複製を減らした: スカラーの乗算は参照渡し、`s = 2d − x` は `Zeroizing` の中でその場で計算、
+  `scalar_from_be` はバイト列を借用して余分な配列を作らない。Debug とエラーの検査は「出力に秘密が混ざらないこと」を
+  確かめるテストで、メモリの消去を確かめるものではない。
 - **サーバ持ち分の送信**: `ForServerImport` には `s` が平文で入る。端末とサーバの間の暗号化・認証された経路（未実装）が
   要る。`s` が漏れても、取り込みの時点では端末が `x` を持っているので新しい危険ではないが、取り込み後に端末の持ち分と
   合わせられると完全な鍵になる（再共有のサーバ持ち分と同じ扱い）。
@@ -220,7 +243,15 @@ UI の要件:
 ## 6. 次にやること
 
 1. `rime-wasm` に取り込みと保存確認の束縛を足す（nsec を受け取る入口は一つのまま）。
-2. 端末側の保存（IndexedDB、`navigator.storage.persist()`）と、読み戻しから `respond` までの実装。
+2. 端末側の保存（IndexedDB の `ShareStore`、その非同期版、`navigator.storage.persist()`）。
 3. 通信形式: `ForServerImport`・`StorageChallenge`・`StorageCheck` のシリアライズ、サーバへの暗号化経路。
 4. サーバのチャレンジ nonce の永続化、失敗回数の制限、取り込みの方針（重複・アカウントごとの A）。
 5. UI: 2 章の注意書きと入力欄の要件。
+
+## PR #2 のレビュー（Codex）への対応
+
+| 指摘                                                       | 対応                                                                                                                                                   | テスト                                                   |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| 重要 1: 保存前の値で有効化できる                           | 端末側の入口を `store_and_respond`（`ShareStore` に書き、成功を確認し、同じ保存先から読み戻した値だけで回答）に。生バイト列からの `respond` は非公開に | `the_answer_needs_a_successful_write_and_read_back`      |
+| 軽微 2: チャレンジの再要求が失効済みの組を有効と報告し得る | `storage_challenge` が全状態で `activate` と同じ規則で Registry を照会してから答える                                                                   | `a_new_challenge_asks_the_registry`                      |
+| 軽微 3: 消去の保証の範囲                                   | `import_nsec` の rustdoc に「Zeroization」節（消すもの・消さないもの）。参照渡しとその場の演算で名前の付いた複製を減らした                             | `errors_and_debug_show_no_secrets`（出力への混入の検査） |

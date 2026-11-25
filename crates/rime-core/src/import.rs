@@ -28,6 +28,10 @@
 //!   it. After that the pair is an ordinary pair: devices are added, revoked
 //!   and recovery kits made with [`crate::reshare`].
 //!
+//! Zeroization: see [`import_nsec`]. What is wiped is the input buffer and
+//! every secret value this module names; compiler temporaries and copies
+//! inside `k256`, FROST and bech32 are not (best effort).
+//!
 //! **Limit:** whoever knew the `nsec` before the import still knows it. They
 //! can sign as A and decrypt A's messages without Rime, forever. The import
 //! does not make a leaked key safe; the UI must say so (see
@@ -165,37 +169,64 @@ fn decode_nsec(nsec: &str) -> Result<Zeroizing<Scalar>> {
 /// The input must be the `nsec` alone (no surrounding whitespace); upper
 /// case is accepted as Bech32 allows, mixed case is not.
 ///
+/// # Zeroization
+///
+/// Wiped when this call returns (or, for the shares, when the returned
+/// values are dropped): the `nsec` string's buffer as passed in, the decoded
+/// 32 bytes, the secret scalar (negated in place for an odd y), and both
+/// shares (`PairShare` through FROST's `KeyPackage`, `ForServerImport`
+/// through `Zeroizing`).
+///
+/// **Not** covered, best effort only:
+/// - copies the caller made before wrapping the string (an earlier
+///   `String` reallocation, the JS string in the WebApp, the input field,
+///   the clipboard);
+/// - temporaries the compiler places on the stack or in registers: the
+///   by-value field bytes `Scalar::from_repr` takes, the result of
+///   negation and doubling before it is stored, the 5-bit groups and bytes
+///   inside the bech32 iterators, and the copies FROST and `k256` make
+///   internally (`Scalar` and `SigningShare` are `Copy`);
+/// - anything the caller copies out of the returned values.
+///
+/// No error and no `Debug` output contains the input or a secret (tested by
+/// formatting them and looking for the secret in the output).
+///
 /// # Errors
 ///
 /// [`Error::Nsec`] if the string is not a valid `nsec` (wrong prefix,
 /// checksum, length or padding; a zero scalar or one not below the curve
 /// order).
+#[allow(
+  clippy::op_ref,
+  reason = "secret scalars are multiplied by reference so no by-value copy is passed"
+)]
 pub fn import_nsec<R: RngCore + CryptoRng>(
   nsec: Zeroizing<String>,
   account: [u8; 32],
   enrollment_id: [u8; 32],
   rng: &mut R,
 ) -> Result<NsecImport> {
-  let secret = decode_nsec(&nsec)?;
+  let mut x = decode_nsec(&nsec)?;
   drop(nsec);
   let g = ProjectivePoint::GENERATOR;
-  let original = g * *secret;
+  // Scalars are passed by reference and updated in place, so every value
+  // this function names lives in a `Zeroizing` (see "Zeroization").
+  let original = g * &*x;
   // The npub is the x coordinate of x·G, whatever its y.
   let npub = PublicKey::from_bytes(point::x_only(&original))?;
-  let x = if point::has_even_y(&original) {
-    secret
-  } else {
-    Zeroizing::new(-*secret)
-  };
-  let group = g * *x;
+  if !point::has_even_y(&original) {
+    *x = x.negate();
+  }
+  let group = g * &*x;
   let device_secret = Zeroizing::new(Scalar::random(&mut *rng));
-  let server_secret = Zeroizing::new(device_secret.double() - *x);
+  let mut server_secret = Zeroizing::new(device_secret.double());
+  *server_secret -= &*x;
   drop(x);
   if bool::from(device_secret.is_zero()) || bool::from(server_secret.is_zero()) {
     return Err(Error::InvalidShare("zero share"));
   }
-  let device_share = g * *device_secret;
-  let server_share = g * *server_secret;
+  let device_share = g * &*device_secret;
+  let server_share = g * &*server_secret;
   let device = PairShare::from_parts(
     KeyPurpose::User,
     Role::Device,

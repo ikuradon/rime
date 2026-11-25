@@ -33,6 +33,9 @@ pub enum Error {
   /// A storage check (test signature with the stored share) failed.
   #[error("storage check failed: {0}")]
   Check(&'static str),
+  /// The device's share store failed to write or read the share.
+  #[error("share store: {0}")]
+  Storage(&'static str),
   /// An `nsec` could not be imported. Never says more than what was wrong
   /// with its form; the input is not echoed.
   #[error("invalid nsec: {0}")]

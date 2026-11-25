@@ -56,18 +56,34 @@ impl reshare::EnrollmentRegistry for NoRecords {
   }
 }
 
+/// An in-memory share slot (`IndexedDB` in the WebApp).
+struct Slot(Option<rime_core::Zeroizing<Vec<u8>>>);
+
+impl storage_check::ShareStore for Slot {
+  fn write(&mut self, bytes: &[u8]) -> Result<(), storage_check::StoreError> {
+    self.0 = Some(rime_core::Zeroizing::new(bytes.to_vec()));
+    Ok(())
+  }
+  fn read(&self) -> Result<rime_core::Zeroizing<Vec<u8>>, storage_check::StoreError> {
+    self.0.clone().ok_or(storage_check::StoreError)
+  }
+}
+
 /// Store, read back, answer the storage challenge, activate and commit.
 fn check_and_activate(
   enrollment: &mut reshare::ServerEnrollment,
   device: &PairShare,
   binding: &storage_check::EnrollmentBinding,
 ) -> PairShare {
-  let stored = device.export_secret().unwrap();
-  let reshare::Challenge::Check(challenge) = enrollment.storage_challenge(&mut OsRng).unwrap()
+  let reshare::Challenge::Check(challenge) = enrollment
+    .storage_challenge(&NoRecords, &mut OsRng)
+    .unwrap()
   else {
     panic!("expected a pending record");
   };
-  let check = storage_check::respond(&stored, binding, &challenge, &mut OsRng).unwrap();
+  let mut store = Slot(None);
+  let check =
+    storage_check::store_and_respond(device, &mut store, binding, &challenge, &mut OsRng).unwrap();
   let reshare::Activation::Prepared(prepared) = enrollment.activate(&check, &NoRecords).unwrap()
   else {
     panic!("expected a pending record");
