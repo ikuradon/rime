@@ -453,10 +453,13 @@ fn pending_is_kept_until_the_share_is_stored() {
   assert!(e4.mark_stored(*late).is_err());
 }
 
-/// Review 5, finding 1: the prepared storage form is not a share. The
-/// public import rejects it, it opens only through the same enrollment
-/// (pending → `mark_stored`, active → `open_stored`), and tampering or the
-/// normal export format are refused by the prepared parser.
+/// Review 5 and 6, finding 1: the prepared storage form is not a share.
+/// The public import rejects it; stored bytes are decoded only by
+/// `open_stored` on an active record, so they can never complete a pending
+/// enrollment (there is no public way to turn bytes into the value
+/// `mark_stored` takes — that value comes only from `activate`, after the
+/// proof and the registry check). Tampering and the normal export format
+/// are refused.
 #[test]
 fn prepared_storage_bytes_are_not_a_usable_share() {
   let (d1, s1) = dkg_pair(KeyPurpose::User);
@@ -471,58 +474,49 @@ fn prepared_storage_bytes_are_not_a_usable_share() {
   let bytes = prepared.storage_bytes().unwrap();
   drop(prepared);
 
-  // Read back before the commit: the normal import refuses it.
+  // Read back before the commit: the normal import refuses it ...
   for purpose in [KeyPurpose::User, KeyPurpose::Signer] {
     assert!(PairShare::import_secret(&bytes, purpose, key).is_err());
   }
-  // The prepared parser refuses the normal export format and tampering.
-  assert!(reshare::PreparedActivation::from_storage_bytes(&s1.export_secret().unwrap()).is_err());
-  // Secret, shares, result pair: refused by the parser's consistency checks.
-  for i in [9 + 64, 9 + 96, 9 + 128, bytes.len() - 1] {
-    let mut bad = bytes.to_vec();
-    bad[i] ^= 1;
-    assert!(
-      reshare::PreparedActivation::from_storage_bytes(&bad).is_err(),
-      "byte {i}"
-    );
-  }
-  // Enrollment id, context digest: parse, but do not match the enrollment.
-  for i in [9, 9 + 32] {
-    let mut bad = bytes.to_vec();
-    bad[i] ^= 1;
-    let parsed = reshare::PreparedActivation::from_storage_bytes(&bad).unwrap();
-    assert!(enrollment.mark_stored(parsed).is_err(), "byte {i}");
-    assert!(!enrollment.is_active());
-  }
-  assert!(reshare::PreparedActivation::from_storage_bytes(&bytes[..bytes.len() - 1]).is_err());
+  // ... and so does the pending record: stored bytes open only when active.
+  assert!(enrollment.open_stored(&bytes).is_err());
+  assert!(!enrollment.is_active());
 
-  // Not openable while pending.
-  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
-  assert!(enrollment.open_stored(parsed).is_err());
-  // Not openable through another enrollment, pending or active.
-  let (d3, mut other, ctx3) = run_to_d2(&d1, &s1, &known).unwrap();
-  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
-  assert!(other.mark_stored(parsed).is_err());
-  let c3 = reshare::enrollment_confirmation(&d3, &ctx3, &mut OsRng).unwrap();
-  activate_and_store(&mut other, &c3, &reg).unwrap();
-  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
-  assert!(other.open_stored(parsed).is_err());
+  // Commit with the value `activate` returns (proof + registry again).
+  let Activation::Prepared(prepared) = enrollment.activate(&c, &reg).unwrap() else {
+    panic!()
+  };
+  let s2 = enrollment.mark_stored(*prepared).unwrap();
 
-  // Commit from the stored bytes, then load them again as an active record.
-  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
-  let s2 = enrollment.mark_stored(parsed).unwrap();
-  let loaded = enrollment
-    .open_stored(reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap())
-    .unwrap();
+  // Active: the stored bytes open, and the share signs.
+  let loaded = enrollment.open_stored(&bytes).unwrap();
   assert_eq!(loaded.pair_id(), s2.pair_id());
   assert!(nostr_verify(
     &sign_with(&d2, &loaded, &note(key, "loaded")).unwrap()
   ));
 
+  // Tampered bytes, truncated bytes and the normal export format: refused.
+  for i in [9, 9 + 32, 9 + 64, 9 + 96, 9 + 128, bytes.len() - 1] {
+    let mut bad = bytes.to_vec();
+    bad[i] ^= 1;
+    assert!(enrollment.open_stored(&bad).is_err(), "byte {i}");
+  }
+  assert!(enrollment.open_stored(&bytes[..bytes.len() - 1]).is_err());
+  assert!(
+    enrollment
+      .open_stored(&s2.export_secret().unwrap())
+      .is_err()
+  );
+
+  // Another enrollment, even when active, does not open these bytes.
+  let (d3, mut other, ctx3) = run_to_d2(&d1, &s1, &known).unwrap();
+  let c3 = reshare::enrollment_confirmation(&d3, &ctx3, &mut OsRng).unwrap();
+  activate_and_store(&mut other, &c3, &reg).unwrap();
+  assert!(other.open_stored(&bytes).is_err());
+
   // Revoked: no longer openable.
   enrollment.revoke();
-  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
-  assert!(enrollment.open_stored(parsed).is_err());
+  assert!(enrollment.open_stored(&bytes).is_err());
 }
 
 /// Review 4, finding 1: once a pair is established it is independent of

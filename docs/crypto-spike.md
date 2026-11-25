@@ -71,7 +71,7 @@ round1 の放送の一貫性は自明。
 - 独立検証: Rust の `nostr` crate（libsecp256k1）でイベント JSON をパースして `verify`／`verify_id`。JS の nostr-tools
   （@noble/curves）で `verifyEvent` と `getEventHash`（`packages/crypto-interop`）。wasm32 上では k256 の BIP-340 検証器。
 
-## 4. 再共有（端末追加）— 自作（v2、5 回のレビューを反映）
+## 4. 再共有（端末追加）— 自作（v2、6 回のレビューを反映）
 
 `crates/rime-core/src/reshare.rs` の冒頭に構成を書いた。要約:
 
@@ -100,8 +100,7 @@ round1 の放送の一貫性は自明。
    （`storage_bytes`）も `PairShare::export_secret` とは別の形式（ドメインタグ `rimeprp1`、登録 ID・文脈ダイジェスト・結果組
    を含む）なので、公開の `PairShare::import_secret` は受け付けない。使える `PairShare` になるのは同じ登録を通したときだけ:
    呼び出し側が保存を確定してから `mark_stored(prepared)` を呼ぶと、登録 ID・文脈ダイジェスト・結果組を照合して active に
-   し、そこで初めて `PairShare` を返す。後で保存済みのバイト列を読み込むときは `PreparedActivation::from_storage_bytes` の
-   結果を active の記録の `open_stored` に渡す（pending・revoked・別の登録では開けない）。active での再試行は `PairId` だけを返し、
+   し、そこで初めて `PairShare` を返す。後で保存済みのバイト列を読み込むときは、そのバイト列を active の記録の `open_stored(bytes)` に渡す。デコードはその中でだけ行い（`from_storage_bytes` は非公開）、pending・revoked・別の登録では開けない。読み戻した値で pending を確定することは型の上でできない（`mark_stored` が受け取るのは知識証明と照会を経た `activate` の戻り値だけ）。active での再試行は `PairId` だけを返し、
    秘密は返さない（`Activation::AlreadyActive`）。登録 ID・アカウント・用途・グループ鍵・ソース組・結果組
    （`EnrollmentInfo`）は revoked を含む全状態で保持する。ここで旧組には触らない
 
@@ -369,6 +368,12 @@ round1 の放送の一貫性は自明。
 | 指摘                                                       | 対応                                                                                                                                                                                                                                   | テスト                                          |
 | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
 | 重要 1: 保存用バイト列が通常の import で使える持ち分に戻る | 準備用の別形式（`rimeprp1`、登録 ID・文脈ダイジェスト・結果組を含む固定長）にし、`PairShare::import_secret` は拒否。使える `PairShare` への変換は `mark_stored`（pending）と `open_stored`（active）だけで、どちらも同じ登録と照合する | `prepared_storage_bytes_are_not_a_usable_share` |
+
+6 回目のレビュー（`b028e2a` に対して）:
+
+| 指摘                                                                 | 対応                                                                                                                                              | テスト                                                                                                   |
+| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| 重要 1: 保存データから読み戻した値で pending の `mark_stored` が通る | `from_storage_bytes` を非公開にし、デコードは active 専用の `open_stored(bytes)` の中だけ。`mark_stored` が受け取れるのは `activate` の戻り値だけ | `prepared_storage_bytes_are_not_a_usable_share`、`reshare::PreparedActivation` の `compile_fail` doctest |
 
 この分離は、保存用データを誤って早く読み戻すことを型で防ぐもの。秘密のスカラーはバイト列の中にあるので、意図的に解析して
 自前で鍵を組み立てるコードは防げない（ストアの暗号化と、秘密を扱うコードの範囲の限定は本番要件のとおり）。

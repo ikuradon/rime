@@ -642,7 +642,9 @@ pub trait EnrollmentRegistry {
 /// transaction, and only then calls [`ServerEnrollment::mark_stored`], which
 /// checks that the prepared activation belongs to this enrollment and
 /// returns the share. Later loads go through
-/// [`ServerEnrollment::open_stored`] on the active record. If storing fails, drop the prepared activation; the
+/// [`ServerEnrollment::open_stored`] on the active record; stored bytes can
+/// never complete a pending record (that needs the proof and the registry
+/// check of `activate`). If storing fails, drop the prepared activation; the
 /// record is still pending and the next attempt prepares the same share.
 /// Once active, a retry (e.g. the device lost the answer) only reports the
 /// existing pair id and never returns the secret again.
@@ -667,8 +669,15 @@ enum EnrollmentState {
 /// own domain tag and version, carries the enrollment id, context digest and
 /// result pair, and is rejected by [`PairShare::import_secret`]. A usable
 /// share comes out only through the enrollment it belongs to:
-/// [`ServerEnrollment::mark_stored`] (pending → active) or, when loading a
-/// committed record later, [`ServerEnrollment::open_stored`] (active only).
+/// [`ServerEnrollment::mark_stored`] (pending → active, only with the value
+/// `activate` returned) or, when loading a committed record later,
+/// [`ServerEnrollment::open_stored`] with the stored bytes (active only).
+/// There is no public way to build one from bytes:
+///
+/// ```compile_fail
+/// // Private: stored bytes cannot become a value for `mark_stored`.
+/// let _ = rime_core::reshare::PreparedActivation::from_storage_bytes(&[]);
+/// ```
 /// Do not log it or send it anywhere but the store.
 ///
 /// [`storage_bytes`]: PreparedActivation::storage_bytes
@@ -714,15 +723,12 @@ impl PreparedActivation {
     Ok(out)
   }
 
-  /// Parses [`PreparedActivation::storage_bytes`] (e.g. when the server loads
-  /// a committed record). The result is still not usable on its own.
-  ///
-  /// # Errors
-  ///
-  /// Fails on another format (for example [`PairShare::export_secret`]
-  /// bytes), a wrong length, invalid points, or parts that do not fit
-  /// together.
-  pub fn from_storage_bytes(bytes: &[u8]) -> Result<Self> {
+  /// Parses [`PreparedActivation::storage_bytes`]. Private on purpose: only
+  /// [`ServerEnrollment::open_stored`] (active records) decodes stored data,
+  /// so a value read back from storage can never be passed to
+  /// [`ServerEnrollment::mark_stored`], which accepts only what `activate`
+  /// returned after verifying the proof and asking the registry.
+  fn from_storage_bytes(bytes: &[u8]) -> Result<Self> {
     if bytes.len() != PREPARED_LEN {
       return Err(Error::Encoding("prepared activation length"));
     }
@@ -967,15 +973,16 @@ impl ServerEnrollment {
     Ok(share)
   }
 
-  /// Opens a committed share loaded from storage (the
+  /// Opens a committed share from its stored bytes (the
   /// [`PreparedActivation::storage_bytes`] written with the active state).
-  /// Works only while this record is active and only for its own
-  /// activation; a pending or revoked record refuses.
+  /// Decoding happens only here, and only while this record is active and
+  /// for its own activation; a pending or revoked record refuses.
   ///
   /// # Errors
   ///
-  /// Fails unless the record is active and `prepared` is this enrollment's.
-  pub fn open_stored(&self, prepared: PreparedActivation) -> Result<PairShare> {
+  /// Fails unless the record is active and the bytes are a valid stored
+  /// activation of this enrollment.
+  pub fn open_stored(&self, stored: &[u8]) -> Result<PairShare> {
     let EnrollmentState::Active {
       ctx_digest,
       device_share,
@@ -983,6 +990,7 @@ impl ServerEnrollment {
     else {
       return Err(Error::Reshare("enrollment is not active"));
     };
+    let prepared = PreparedActivation::from_storage_bytes(stored)?;
     if !prepared.matches(&self.info, ctx_digest) || prepared.device_share != *device_share {
       return Err(Error::Reshare(
         "stored activation is for another enrollment",
