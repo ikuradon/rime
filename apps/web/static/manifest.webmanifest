@@ -1,0 +1,17 @@
+{
+  "name": "Rime",
+  "short_name": "Rime",
+  "description": "NIP-46 remote signer",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

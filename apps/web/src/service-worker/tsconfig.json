@@ -1,0 +1,4 @@
+{
+  "extends": ["$app/tsconfig/service-worker", "../../../../tsconfig.base.json"],
+  "include": ["."]
+}
