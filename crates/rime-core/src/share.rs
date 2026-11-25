@@ -123,6 +123,10 @@ impl PublicKey {
 pub struct PairId([u8; 32]);
 
 impl PairId {
+  pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+    Self(bytes)
+  }
+
   /// The id of the pair with these public parts.
   pub(crate) fn derive(
     purpose: KeyPurpose,

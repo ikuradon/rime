@@ -453,6 +453,78 @@ fn pending_is_kept_until_the_share_is_stored() {
   assert!(e4.mark_stored(*late).is_err());
 }
 
+/// Review 5, finding 1: the prepared storage form is not a share. The
+/// public import rejects it, it opens only through the same enrollment
+/// (pending → `mark_stored`, active → `open_stored`), and tampering or the
+/// normal export format are refused by the prepared parser.
+#[test]
+fn prepared_storage_bytes_are_not_a_usable_share() {
+  let (d1, s1) = dkg_pair(KeyPurpose::User);
+  let key = d1.public_key();
+  let known = known_for(&d1, &[]);
+  let (d2, mut enrollment, ctx) = run_to_d2(&d1, &s1, &known).unwrap();
+  let reg = registry();
+  let c = reshare::enrollment_confirmation(&d2, &ctx, &mut OsRng).unwrap();
+  let Activation::Prepared(prepared) = enrollment.activate(&c, &reg).unwrap() else {
+    panic!()
+  };
+  let bytes = prepared.storage_bytes().unwrap();
+  drop(prepared);
+
+  // Read back before the commit: the normal import refuses it.
+  for purpose in [KeyPurpose::User, KeyPurpose::Signer] {
+    assert!(PairShare::import_secret(&bytes, purpose, key).is_err());
+  }
+  // The prepared parser refuses the normal export format and tampering.
+  assert!(reshare::PreparedActivation::from_storage_bytes(&s1.export_secret().unwrap()).is_err());
+  // Secret, shares, result pair: refused by the parser's consistency checks.
+  for i in [9 + 64, 9 + 96, 9 + 128, bytes.len() - 1] {
+    let mut bad = bytes.to_vec();
+    bad[i] ^= 1;
+    assert!(
+      reshare::PreparedActivation::from_storage_bytes(&bad).is_err(),
+      "byte {i}"
+    );
+  }
+  // Enrollment id, context digest: parse, but do not match the enrollment.
+  for i in [9, 9 + 32] {
+    let mut bad = bytes.to_vec();
+    bad[i] ^= 1;
+    let parsed = reshare::PreparedActivation::from_storage_bytes(&bad).unwrap();
+    assert!(enrollment.mark_stored(parsed).is_err(), "byte {i}");
+    assert!(!enrollment.is_active());
+  }
+  assert!(reshare::PreparedActivation::from_storage_bytes(&bytes[..bytes.len() - 1]).is_err());
+
+  // Not openable while pending.
+  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
+  assert!(enrollment.open_stored(parsed).is_err());
+  // Not openable through another enrollment, pending or active.
+  let (d3, mut other, ctx3) = run_to_d2(&d1, &s1, &known).unwrap();
+  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
+  assert!(other.mark_stored(parsed).is_err());
+  let c3 = reshare::enrollment_confirmation(&d3, &ctx3, &mut OsRng).unwrap();
+  activate_and_store(&mut other, &c3, &reg).unwrap();
+  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
+  assert!(other.open_stored(parsed).is_err());
+
+  // Commit from the stored bytes, then load them again as an active record.
+  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
+  let s2 = enrollment.mark_stored(parsed).unwrap();
+  let loaded = enrollment
+    .open_stored(reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap())
+    .unwrap();
+  assert_eq!(loaded.pair_id(), s2.pair_id());
+  assert!(nostr_verify(
+    &sign_with(&d2, &loaded, &note(key, "loaded")).unwrap()
+  ));
+
+  // Revoked: no longer openable.
+  enrollment.revoke();
+  let parsed = reshare::PreparedActivation::from_storage_bytes(&bytes).unwrap();
+  assert!(enrollment.open_stored(parsed).is_err());
+}
+
 /// Review 4, finding 1: once a pair is established it is independent of
 /// its source. The server committed the new pair, the reply was lost, then
 /// the source pair (e.g. the recovery kit) was revoked: the device's retry

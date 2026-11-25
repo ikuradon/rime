@@ -556,17 +556,19 @@ impl PendingServerShare {
     )
   }
 
-  fn build_share(&self) -> Result<PairShare> {
-    let server_share = self.server_share();
-    check_sum(&self.expected_device_share, &server_share, &self.group_key)?;
-    PairShare::from_parts(
-      self.ctx.purpose,
-      Role::Server,
-      &self.secret,
-      &self.expected_device_share,
-      &server_share,
-      &self.group_key,
-    )
+  fn prepare(&self, info: &EnrollmentInfo) -> Result<PreparedActivation> {
+    let prepared = PreparedActivation {
+      purpose: self.ctx.purpose,
+      enrollment_id: info.enrollment_id,
+      ctx_digest: self.ctx.digest(),
+      result_pair: info.result_pair,
+      secret: self.secret.clone(),
+      device_share: self.expected_device_share,
+      server_share: self.server_share(),
+      group_key: self.group_key,
+    };
+    prepared.check()?;
+    Ok(prepared)
   }
 }
 
@@ -633,12 +635,14 @@ pub trait EnrollmentRegistry {
 /// not touch it — each device can be revoked on its own.
 ///
 /// Storage contract: [`ServerEnrollment::activate`] on a pending record
-/// returns a [`PreparedActivation`] **without** leaving pending. It holds no
-/// usable [`PairShare`]: the caller gets only the bytes to store
-/// ([`PreparedActivation::storage_bytes`]), writes them and the active state
-/// in one transaction, and only then calls [`ServerEnrollment::mark_stored`],
-/// which checks that the prepared activation belongs to this enrollment and
-/// returns the share. If storing fails, drop the prepared activation; the
+/// returns a [`PreparedActivation`] **without** leaving pending. It is not a
+/// usable [`PairShare`], and its storage form is not one either (separate
+/// domain tag; [`PairShare::import_secret`] rejects it): the caller writes
+/// [`PreparedActivation::storage_bytes`] and the active state in one
+/// transaction, and only then calls [`ServerEnrollment::mark_stored`], which
+/// checks that the prepared activation belongs to this enrollment and
+/// returns the share. Later loads go through
+/// [`ServerEnrollment::open_stored`] on the active record. If storing fails, drop the prepared activation; the
 /// record is still pending and the next attempt prepares the same share.
 /// Once active, a retry (e.g. the device lost the answer) only reports the
 /// existing pair id and never returns the secret again.
@@ -656,32 +660,153 @@ enum EnrollmentState {
   Revoked,
 }
 
-/// A verified activation whose share has not been stored yet. It cannot
-/// sign or run ECDH: the share comes out only through
-/// [`ServerEnrollment::mark_stored`] on the same enrollment. Do not log it
-/// or send it anywhere but the store.
+/// A verified activation whose share has not been committed yet.
+///
+/// It holds the server's new secret share but cannot sign or run ECDH: it
+/// is not a [`PairShare`], and its storage form ([`storage_bytes`]) has its
+/// own domain tag and version, carries the enrollment id, context digest and
+/// result pair, and is rejected by [`PairShare::import_secret`]. A usable
+/// share comes out only through the enrollment it belongs to:
+/// [`ServerEnrollment::mark_stored`] (pending → active) or, when loading a
+/// committed record later, [`ServerEnrollment::open_stored`] (active only).
+/// Do not log it or send it anywhere but the store.
+///
+/// [`storage_bytes`]: PreparedActivation::storage_bytes
 pub struct PreparedActivation {
+  purpose: KeyPurpose,
   enrollment_id: [u8; 32],
   ctx_digest: [u8; 32],
   result_pair: PairId,
-  share: PairShare,
+  secret: Zeroizing<Scalar>,
+  device_share: ProjectivePoint,
+  server_share: ProjectivePoint,
+  group_key: ProjectivePoint,
 }
 
+/// Domain tag and version of [`PreparedActivation::storage_bytes`]. Distinct
+/// from [`PairShare::export_secret`]'s.
+const PREPARED_MAGIC: &[u8; 8] = b"rimeprp1";
+const PREPARED_LEN: usize = 8 + 1 + 32 + 32 + 32 + 32 + 33 + 33 + 33;
+
 impl PreparedActivation {
-  /// The share as [`PairShare::export_secret`] bytes, to be written (by the
-  /// store, encrypted) in the same transaction as the active state. The
-  /// bytes are valid only once that transaction commits.
+  /// The storage form, to be written (by the store, encrypted) in the same
+  /// transaction as the active state:
+  /// `"rimeprp1" | purpose | enrollment_id | ctx_digest | result_pair |
+  /// secret | D' | S' | A` (fixed length; points compressed SEC1).
   ///
   /// # Errors
   ///
-  /// Fails if FROST cannot serialise the share.
+  /// Fails only for an identity point, which a verified activation never has.
   pub fn storage_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-    self.share.export_secret()
+    let mut out = Zeroizing::new(Vec::with_capacity(PREPARED_LEN));
+    out.extend_from_slice(PREPARED_MAGIC);
+    out.push(match self.purpose {
+      KeyPurpose::User => 1,
+      KeyPurpose::Signer => 2,
+    });
+    out.extend_from_slice(&self.enrollment_id);
+    out.extend_from_slice(&self.ctx_digest);
+    out.extend_from_slice(&self.result_pair.to_bytes());
+    out.extend_from_slice(Zeroizing::new(self.secret.to_bytes()).as_slice());
+    for p in [&self.device_share, &self.server_share, &self.group_key] {
+      out.extend_from_slice(&point::encode_point(p)?);
+    }
+    Ok(out)
+  }
+
+  /// Parses [`PreparedActivation::storage_bytes`] (e.g. when the server loads
+  /// a committed record). The result is still not usable on its own.
+  ///
+  /// # Errors
+  ///
+  /// Fails on another format (for example [`PairShare::export_secret`]
+  /// bytes), a wrong length, invalid points, or parts that do not fit
+  /// together.
+  pub fn from_storage_bytes(bytes: &[u8]) -> Result<Self> {
+    if bytes.len() != PREPARED_LEN {
+      return Err(Error::Encoding("prepared activation length"));
+    }
+    let rest = bytes
+      .strip_prefix(PREPARED_MAGIC)
+      .ok_or(Error::Encoding("not a prepared activation"))?;
+    let (purpose, rest) = rest.split_at(1);
+    let purpose = match purpose[0] {
+      1 => KeyPurpose::User,
+      2 => KeyPurpose::Signer,
+      _ => return Err(Error::Encoding("bad purpose")),
+    };
+    let take32 = |b: &[u8]| -> [u8; 32] { b[..32].try_into().unwrap_or([0; 32]) };
+    let (enrollment_id, rest) = (take32(rest), &rest[32..]);
+    let (ctx_digest, rest) = (take32(rest), &rest[32..]);
+    let (result_pair, rest) = (take32(rest), &rest[32..]);
+    let secret = point::scalar_from_be(&rest[..32])?;
+    let rest = &rest[32..];
+    let device_share = point::decode_point(&rest[..33])?;
+    let server_share = point::decode_point(&rest[33..66])?;
+    let group_key = point::decode_point(&rest[66..99])?;
+    let prepared = Self {
+      purpose,
+      enrollment_id,
+      ctx_digest,
+      result_pair: PairId::from_bytes(result_pair),
+      secret,
+      device_share,
+      server_share,
+      group_key,
+    };
+    prepared.check()?;
+    Ok(prepared)
   }
 
   /// The pair this activation produces.
   pub const fn pair_id(&self) -> PairId {
     self.result_pair
+  }
+
+  /// Internal consistency: the secret matches `S'`, the shares add up to
+  /// `A`, `A` has even y, and the parts re-derive `result_pair`.
+  fn check(&self) -> Result<()> {
+    if ProjectivePoint::GENERATOR * *self.secret != self.server_share {
+      return Err(Error::Reshare("prepared secret does not match its share"));
+    }
+    check_sum(&self.device_share, &self.server_share, &self.group_key)?;
+    if !point::has_even_y(&self.group_key) {
+      return Err(Error::Reshare("group key must have even y"));
+    }
+    let key = PublicKey::from_bytes(point::x_only(&self.group_key))?;
+    if PairId::derive(self.purpose, key, &self.device_share, &self.server_share)?
+      != self.result_pair
+    {
+      return Err(Error::Reshare(
+        "prepared parts do not match the result pair",
+      ));
+    }
+    Ok(())
+  }
+
+  /// Checks that this activation is the given enrollment's.
+  fn matches(&self, info: &EnrollmentInfo, ctx_digest: &[u8; 32]) -> bool {
+    self.enrollment_id == info.enrollment_id
+      && bool::from(self.ctx_digest.ct_eq(ctx_digest))
+      && self.result_pair == info.result_pair
+      && self.purpose == info.purpose
+  }
+
+  fn into_share(self) -> Result<PairShare> {
+    let share = PairShare::from_parts(
+      self.purpose,
+      Role::Server,
+      &self.secret,
+      &self.device_share,
+      &self.server_share,
+      &self.group_key,
+    )?;
+    if share.pair_id() != self.result_pair {
+      return Err(Error::Reshare(
+        "prepared parts do not match the result pair",
+      ));
+    }
+    Ok(share)
   }
 }
 
@@ -807,13 +932,7 @@ impl ServerEnrollment {
     self.check_registry(registry)?;
     match &self.state {
       EnrollmentState::Pending(pending) => {
-        let share = pending.build_share()?;
-        Ok(Activation::Prepared(Box::new(PreparedActivation {
-          enrollment_id: self.info.enrollment_id,
-          ctx_digest: pending.ctx.digest(),
-          result_pair: self.info.result_pair,
-          share,
-        })))
+        Ok(Activation::Prepared(Box::new(pending.prepare(&self.info)?)))
       }
       _ => Ok(Activation::AlreadyActive(self.info.result_pair)),
     }
@@ -834,20 +953,42 @@ impl ServerEnrollment {
       return Err(Error::Reshare("enrollment is not pending"));
     };
     let ctx_digest = pending.ctx.digest();
-    if prepared.enrollment_id != self.info.enrollment_id
-      || !bool::from(prepared.ctx_digest.ct_eq(&ctx_digest))
-      || prepared.result_pair != self.info.result_pair
-      || prepared.share.pair_id() != self.info.result_pair
-    {
+    if !prepared.matches(&self.info, &ctx_digest) {
       return Err(Error::Reshare(
         "prepared activation is for another enrollment",
       ));
     }
+    let device_share = pending.expected_device_share;
+    let share = prepared.into_share()?;
     self.state = EnrollmentState::Active {
       ctx_digest,
-      device_share: pending.expected_device_share,
+      device_share,
     };
-    Ok(prepared.share)
+    Ok(share)
+  }
+
+  /// Opens a committed share loaded from storage (the
+  /// [`PreparedActivation::storage_bytes`] written with the active state).
+  /// Works only while this record is active and only for its own
+  /// activation; a pending or revoked record refuses.
+  ///
+  /// # Errors
+  ///
+  /// Fails unless the record is active and `prepared` is this enrollment's.
+  pub fn open_stored(&self, prepared: PreparedActivation) -> Result<PairShare> {
+    let EnrollmentState::Active {
+      ctx_digest,
+      device_share,
+    } = &self.state
+    else {
+      return Err(Error::Reshare("enrollment is not active"));
+    };
+    if !prepared.matches(&self.info, ctx_digest) || prepared.device_share != *device_share {
+      return Err(Error::Reshare(
+        "stored activation is for another enrollment",
+      ));
+    }
+    prepared.into_share()
   }
 
   /// Moves this record to revoked (from any state); the public facts stay.
