@@ -250,7 +250,9 @@ pub(crate) fn verify_confirmation(
 /// and writes only into an empty slot or over this pair's own valid share,
 /// so a store that maps ids wrongly fails instead of overwriting anything
 /// (another pair's share, or damaged bytes someone might still recover).
-/// Leftovers are cleared only by an explicit [`discard_unusable_slot`].
+/// The core never deletes anything: clearing leftovers (an interrupted
+/// write, damaged bytes) is the storage layer's job, with an atomic
+/// compare-and-delete (see `docs/nsec-import.md`).
 ///
 /// Implementations must report a write as successful only once it is
 /// committed, and read from the same place the write went to (no in-memory
@@ -270,14 +272,6 @@ pub trait ShareStore {
   ///
   /// [`StoreError`] if the slot cannot be read.
   fn read(&self, pair: PairId) -> core::result::Result<Option<Zeroizing<Vec<u8>>>, StoreError>;
-
-  /// Empties `pair`'s slot. Called only by [`discard_unusable_slot`], when
-  /// the caller has decided to drop what the slot holds.
-  ///
-  /// # Errors
-  ///
-  /// [`StoreError`] if the slot could not be emptied.
-  fn remove(&mut self, pair: PairId) -> core::result::Result<(), StoreError>;
 }
 
 /// A [`ShareStore`] write or read failed.
@@ -303,7 +297,7 @@ pub struct StoreError;
 ///   the slot — another pair's share, bytes that do not decode (a damaged
 ///   share that might still be recovered, or an interrupted write), or a
 ///   slot that cannot be read — is left as it is. Clearing it is the
-///   caller's explicit decision ([`discard_unusable_slot`]).
+///   storage layer's decision, outside the core.
 /// - [`Error::Check`] if the challenge is for another enrollment, `share` is
 ///   not the pair being enrolled, or the store returned another pair's
 ///   share.
@@ -343,36 +337,6 @@ pub fn store_and_respond<S: ShareStore, R: RngCore + CryptoRng>(
     .map_err(|_| Error::Storage("read failed"))?
     .ok_or(Error::Storage("nothing was stored"))?;
   respond(&stored, binding, challenge, rng)
-}
-
-/// Clears `pair`'s slot when it holds something that is **not** a valid share
-/// (the rest of an interrupted write, damaged bytes the caller has given up
-/// on), so that [`store_and_respond`] can write there again. This is the
-/// explicit decision [`store_and_respond`] leaves to the caller: it deletes
-/// data that might still be recoverable, so call it only after deciding the
-/// bytes are not worth keeping (for example after copying them aside).
-///
-/// A slot that holds a valid share — of `pair` or of any other pair — is
-/// never cleared here: removing a working share belongs to revocation, not to
-/// cleanup. An empty slot is left as it is.
-///
-/// # Errors
-///
-/// - [`Error::Storage`] if the slot cannot be read or emptied, or if it holds
-///   a valid share (nothing is removed then).
-pub fn discard_unusable_slot<S: ShareStore>(store: &mut S, pair: PairId) -> Result<()> {
-  let existing = store
-    .read(pair)
-    .map_err(|_| Error::Storage("read failed"))?;
-  match existing {
-    None => Ok(()),
-    Some(bytes) if PairShare::exported_pair_id(&bytes).is_ok() => {
-      Err(Error::Storage("slot holds a valid share"))
-    }
-    Some(_) => store
-      .remove(pair)
-      .map_err(|_| Error::Storage("remove failed")),
-  }
 }
 
 fn check_challenge(binding: &EnrollmentBinding, challenge: &StorageChallenge) -> Result<()> {

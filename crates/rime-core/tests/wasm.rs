@@ -83,10 +83,6 @@ impl storage_check::ShareStore for Slots {
         .map(|(_, b)| b.clone()),
     )
   }
-  fn remove(&mut self, pair: rime_core::PairId) -> Result<(), storage_check::StoreError> {
-    self.0.retain(|(p, _)| *p != pair);
-    Ok(())
-  }
 }
 
 /// Store, read back, answer the storage challenge, activate and commit.
