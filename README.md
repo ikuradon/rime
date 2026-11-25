@@ -1,3 +1,58 @@
 # Rime
 
 NIP-46 remote signer with per-device 2-of-2 FROST shares and Web Push.
+
+各端末とサーバが FROST 2-of-2 の持ち分を持つ NIP-46 リモート署名器。サーバは Web Push で
+WebApp（PWA）を起こし、WebApp の Service Worker が自動で署名する。
+
+## 構成
+
+```
+crates/                 Cargo workspace
+  rime-core/            暗号の中核（FROST・NIP-46 の型）
+  rime-wasm/            rime-core を wasm-bindgen でブラウザ向けに包む
+  rime-server/          API・NIP-46・Web Push・kind 24133 専用 Relay（tokio + axum）
+apps/                   pnpm workspace（Vite+）
+  web/                  WebApp: SvelteKit + adapter-static の PWA（SPA）
+                        Service Worker は src/service-worker/
+  lp/                   ランディングページ: SvelteKit（全ページ prerender）
+packages/
+  api-types/            WebApp とサーバ間の型（TypeScript）
+docs/                   設計メモ
+```
+
+## 必要なもの
+
+[mise](https://mise.jdx.dev/) で Node.js・pnpm・just・Rust・wasm-pack を揃える（版は
+`mise.toml`、Rust のコンポーネントと wasm32 ターゲットは `rust-toolchain.toml`）。Rust の
+ビルドには C コンパイラ（`cc`）も要る。
+
+```sh
+mise install
+just install        # pnpm install --frozen-lockfile
+```
+
+## 開発コマンド
+
+| コマンド          | 内容                                                                 |
+| ----------------- | -------------------------------------------------------------------- |
+| `just check`      | CI と同じ検査を全部（Rust と TS の fmt・lint・型チェック・テスト）   |
+| `just check-rust` | rustfmt・clippy（native と wasm32、`-D warnings`）・cargo test       |
+| `just check-ts`   | `pnpm check`: vp check・ESLint・Prettier・svelte-check・tsc・vp test |
+| `just fix`        | 整形と自動修正を全部適用                                             |
+| `just build`      | cargo build・wasm-pack build・apps/web と apps/lp のビルド           |
+| `just serve`      | rime-server を起動（`RIME_ADDR`、既定 `127.0.0.1:8080`、`/healthz`） |
+| `just dev-web`    | WebApp の開発サーバ                                                  |
+| `just dev-lp`     | LP の開発サーバ                                                      |
+
+## lint と整形
+
+インデントは全言語・全ファイルでスペース 2 つ（`.editorconfig`）。
+
+- Rust: rustfmt（`rustfmt.toml`, `tab_spaces = 2`）、clippy は `[workspace.lints]` で
+  pedantic を有効にし `-D warnings` で実行。`unsafe_code = "forbid"`。
+- TypeScript: Vite+ の Oxfmt と Oxlint（型情報付き lint と型チェックも、設定はルートの
+  `vite.config.ts`）。tsconfig の strict 系は `tsconfig.base.json` に集約。
+- Svelte: Oxfmt と Oxlint は `.svelte` のテンプレートを扱わないため、`.svelte` に限って
+  Prettier（prettier-plugin-svelte）と ESLint（eslint-plugin-svelte）を使う。型は
+  svelte-check で検査する。
