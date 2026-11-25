@@ -8,6 +8,39 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Threshold signing: ZF FROST, BIP-340 ciphersuite (see docs/crypto-spike.md).
+frost-secp256k1-tr = "=3.0.0"
+# Same k256 as frost-secp256k1-tr 3.0.0 uses, for point arithmetic in ECDH and
+# resharing.
+k256 = { version = "0.13.4", default-features = false, features = ["arithmetic", "std"] }
+# Chaum-Pedersen DLEQ proofs for the server's ECDH partial point (serai,
+# audited by Cypher Stack at 669d2dbf; see docs/crypto-spike.md).
+dleq = { version = "=0.4.1", default-features = false, features = ["secure_capacity_difference", "serialize"] }
+flexible-transcript = { version = "=0.3.4", default-features = false, features = ["std", "recommended"] }
+# NIP-44 v2 / NIP-04 building blocks (RustCrypto).
+aes = "0.8.4"
+base64 = "0.22.1"
+cbc = { version = "0.1.2", features = ["std"] }
+chacha20 = "0.9.1"
+hex = "0.4.3"
+hkdf = "0.12.4"
+hmac = "0.12.1"
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+serde_json = "1.0.145"
+sha2 = "0.10.9"
+subtle = "2.6.1"
+thiserror = "2.0.17"
+zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
+
+# wasm32-unknown-unknown has no OS RNG; getrandom 0.2 uses crypto.getRandomValues
+# through the "js" feature.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { version = "0.2.16", features = ["js"] }
+
+[dev-dependencies]
+# Independent implementation used only to check our signatures and ciphertexts.
+nostr = { version = "0.45.7", default-features = false, features = ["std", "os-rng", "nip04", "nip44"] }
+serde = { version = "1.0.228", features = ["derive"] }
 
 [lints]
 workspace = true
