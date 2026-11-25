@@ -1,0 +1,13 @@
+[package]
+name = "rime-core"
+description = "Cryptographic core of Rime (FROST 2-of-2 shares, NIP-46 signing)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

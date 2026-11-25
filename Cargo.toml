@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/rime-core", "crates/rime-wasm", "crates/rime-server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+repository = "https://github.com/ikuradon/rime"
+
+[workspace.dependencies]
+rime-core = { path = "crates/rime-core" }
+
+anyhow = "1.0.105"
+axum = "0.8.9"
+http-body-util = "0.1.5"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+wasm-bindgen = "0.2.130"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Too noisy: nearly every getter/constructor would need #[must_use]; we add it
+# by hand where ignoring the return value is actually a bug.
+must_use_candidate = "allow"
+# A small set of restriction lints that catch real mistakes.
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.release.package.rime-wasm]
+opt-level = "s"

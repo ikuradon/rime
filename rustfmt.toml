@@ -1,0 +1,8 @@
+# The owner wants 2-space indentation everywhere, Rust included.
+edition = "2024"
+style_edition = "2024"
+tab_spaces = 2
+max_width = 100
+newline_style = "Unix"
+use_field_init_shorthand = true
+use_try_shorthand = true

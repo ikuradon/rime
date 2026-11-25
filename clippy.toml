@@ -1,0 +1,5 @@
+# Allow unwrap/expect inside #[test] code; production code is still checked.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+# Project vocabulary that `doc_markdown` would otherwise want in backticks.
+doc-valid-idents = ["WebApp", "WebPush", ".."]
