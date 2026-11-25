@@ -56,16 +56,32 @@ impl reshare::EnrollmentRegistry for NoRecords {
   }
 }
 
-/// An in-memory share slot (`IndexedDB` in the WebApp).
-struct Slot(Option<rime_core::Zeroizing<Vec<u8>>>);
+/// In-memory share slots keyed by pair id (`IndexedDB` in the WebApp).
+struct Slots(Vec<(rime_core::PairId, rime_core::Zeroizing<Vec<u8>>)>);
 
-impl storage_check::ShareStore for Slot {
-  fn write(&mut self, bytes: &[u8]) -> Result<(), storage_check::StoreError> {
-    self.0 = Some(rime_core::Zeroizing::new(bytes.to_vec()));
+impl storage_check::ShareStore for Slots {
+  fn write(
+    &mut self,
+    pair: rime_core::PairId,
+    bytes: &[u8],
+  ) -> Result<(), storage_check::StoreError> {
+    self.0.retain(|(p, _)| *p != pair);
+    self
+      .0
+      .push((pair, rime_core::Zeroizing::new(bytes.to_vec())));
     Ok(())
   }
-  fn read(&self) -> Result<rime_core::Zeroizing<Vec<u8>>, storage_check::StoreError> {
-    self.0.clone().ok_or(storage_check::StoreError)
+  fn read(
+    &self,
+    pair: rime_core::PairId,
+  ) -> Result<Option<rime_core::Zeroizing<Vec<u8>>>, storage_check::StoreError> {
+    Ok(
+      self
+        .0
+        .iter()
+        .find(|(p, _)| *p == pair)
+        .map(|(_, b)| b.clone()),
+    )
   }
 }
 
@@ -81,7 +97,7 @@ fn check_and_activate(
   else {
     panic!("expected a pending record");
   };
-  let mut store = Slot(None);
+  let mut store = Slots(Vec::new());
   let check =
     storage_check::store_and_respond(device, &mut store, binding, &challenge, &mut OsRng).unwrap();
   let reshare::Activation::Prepared(prepared) = enrollment.activate(&check, &NoRecords).unwrap()

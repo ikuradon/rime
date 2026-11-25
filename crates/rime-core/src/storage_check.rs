@@ -239,28 +239,35 @@ pub(crate) fn verify_confirmation(
     .map_err(|_| Error::InvalidProof)
 }
 
-/// The device's storage for its share (`IndexedDB` in the WebApp; one store
-/// per share slot). [`store_and_respond`] writes through it and answers the
-/// check only with what it reads back.
+/// The device's storage for its shares (`IndexedDB` in the WebApp).
+/// [`store_and_respond`] writes through it and answers the check only with
+/// what it reads back.
+///
+/// Slots are keyed by the pair: every call names the [`PairId`] of the share
+/// it is about, and an implementation must map each pair id to its own slot
+/// (e.g. use the id's bytes as the key) and never let one pair's write land
+/// in another pair's slot. The core also checks before every write that the
+/// slot does not already hold a valid share of another pair, so a store that
+/// maps ids wrongly fails instead of overwriting a working pair.
 ///
 /// Implementations must report a write as successful only once it is
 /// committed, and read from the same place the write went to (no in-memory
 /// cache of the written bytes). Errors carry no detail on purpose.
 pub trait ShareStore {
-  /// Writes `bytes` (the output of `PairShare::export_secret`), replacing
-  /// what the slot held.
+  /// Writes `bytes` (the output of `PairShare::export_secret` for `pair`)
+  /// into `pair`'s slot, replacing what that slot held.
   ///
   /// # Errors
   ///
   /// [`StoreError`] if the write was not committed.
-  fn write(&mut self, bytes: &[u8]) -> core::result::Result<(), StoreError>;
+  fn write(&mut self, pair: PairId, bytes: &[u8]) -> core::result::Result<(), StoreError>;
 
-  /// Reads the slot back.
+  /// Reads `pair`'s slot: `None` if it is empty.
   ///
   /// # Errors
   ///
-  /// [`StoreError`] if nothing can be read.
-  fn read(&self) -> core::result::Result<Zeroizing<Vec<u8>>, StoreError>;
+  /// [`StoreError`] if the slot cannot be read.
+  fn read(&self, pair: PairId) -> core::result::Result<Option<Zeroizing<Vec<u8>>>, StoreError>;
 }
 
 /// A [`ShareStore`] write or read failed.
@@ -279,7 +286,11 @@ pub struct StoreError;
 ///
 /// # Errors
 ///
-/// - [`Error::Storage`] if the write or the read fails.
+/// - [`Error::Storage`] if the write or the read fails, the slot reads back
+///   empty, or the slot already holds a valid share of **another** pair
+///   (nothing is written then). A slot with the same pair's share, or with
+///   bytes that are not a share at all (an interrupted write), is
+///   overwritten.
 /// - [`Error::Check`] if the challenge is for another enrollment, `share` is
 ///   not the pair being enrolled, or the store returned another pair's
 ///   share.
@@ -296,13 +307,25 @@ pub fn store_and_respond<S: ShareStore, R: RngCore + CryptoRng>(
   if share.role() != Role::Device || share.pair_id() != challenge.result_pair {
     return Err(Error::Check("not the device share being enrolled"));
   }
+  let pair = share.pair_id();
+  let existing = store
+    .read(pair)
+    .map_err(|_| Error::Storage("read before write failed"))?;
+  if let Some(existing) = existing
+    && PairShare::exported_pair_id(&existing).is_ok_and(|held| held != pair)
+  {
+    return Err(Error::Storage("slot holds another pair's share"));
+  }
   {
     let exported = share.export_secret()?;
     store
-      .write(&exported)
+      .write(pair, &exported)
       .map_err(|_| Error::Storage("write failed"))?;
   }
-  let stored = store.read().map_err(|_| Error::Storage("read failed"))?;
+  let stored = store
+    .read(pair)
+    .map_err(|_| Error::Storage("read failed"))?
+    .ok_or(Error::Storage("nothing was stored"))?;
   respond(&stored, binding, challenge, rng)
 }
 

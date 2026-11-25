@@ -19,7 +19,7 @@ mod nip44_vectors;
 mod reshare;
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use frost::keys::EvenY;
 use frost_secp256k1_tr as frost;
@@ -65,49 +65,81 @@ pub(crate) fn registry() -> Registry {
   Registry::default()
 }
 
-/// Test share store: one in-memory slot, with injectable failures.
+/// Test share store: in-memory slots keyed by pair id, with injectable
+/// failures and a broken key mapping.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools, reason = "independent failure knobs")]
 pub(crate) struct MemoryStore {
-  pub(crate) slot: Option<Zeroizing<Vec<u8>>>,
+  pub(crate) slots: HashMap<PairId, Zeroizing<Vec<u8>>>,
   /// `write` fails.
   pub(crate) fail_write: bool,
   /// `write` reports success but keeps nothing.
   pub(crate) drop_writes: bool,
-  /// `read` fails.
+  /// Reads fail before anything was written (the check before the write).
+  pub(crate) fail_read_before_write: bool,
+  /// Reads fail once something was written (the read-back).
   pub(crate) fail_read: bool,
-  /// `read` returns these bytes instead of the slot.
+  /// Once something was written, `read` returns these bytes instead.
   pub(crate) read_instead: Option<Vec<u8>>,
+  /// Ignores the pair id: every pair lands in one slot (a broken mapping).
+  pub(crate) misroute: bool,
+  written: bool,
 }
 
 impl MemoryStore {
-  /// A store whose reads return `bytes`, whatever was written.
+  /// A store whose read-back returns `bytes`, whatever was written.
   pub(crate) fn reading(bytes: &[u8]) -> Self {
     Self {
       read_instead: Some(bytes.to_vec()),
       ..Self::default()
     }
   }
+
+  fn key(&self, pair: PairId) -> PairId {
+    if self.misroute {
+      PairId::from_bytes([0; 32])
+    } else {
+      pair
+    }
+  }
+
+  /// Puts `bytes` in `pair`'s slot (what an earlier session left there).
+  pub(crate) fn preload(&mut self, pair: PairId, bytes: &[u8]) {
+    let key = self.key(pair);
+    self.slots.insert(key, Zeroizing::new(bytes.to_vec()));
+  }
+
+  /// What the slot of `pair` holds.
+  pub(crate) fn held(&self, pair: PairId) -> Option<&[u8]> {
+    self.slots.get(&self.key(pair)).map(|b| b.as_slice())
+  }
 }
 
 impl ShareStore for MemoryStore {
-  fn write(&mut self, bytes: &[u8]) -> core::result::Result<(), StoreError> {
+  fn write(&mut self, pair: PairId, bytes: &[u8]) -> core::result::Result<(), StoreError> {
     if self.fail_write {
       return Err(StoreError);
     }
+    self.written = true;
     if !self.drop_writes {
-      self.slot = Some(Zeroizing::new(bytes.to_vec()));
+      let key = self.key(pair);
+      self.slots.insert(key, Zeroizing::new(bytes.to_vec()));
     }
     Ok(())
   }
 
-  fn read(&self) -> core::result::Result<Zeroizing<Vec<u8>>, StoreError> {
-    if self.fail_read {
+  fn read(&self, pair: PairId) -> core::result::Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+    if self.written {
+      if self.fail_read {
+        return Err(StoreError);
+      }
+      if let Some(bytes) = &self.read_instead {
+        return Ok(Some(Zeroizing::new(bytes.clone())));
+      }
+    } else if self.fail_read_before_write {
       return Err(StoreError);
     }
-    if let Some(bytes) = &self.read_instead {
-      return Ok(Zeroizing::new(bytes.clone()));
-    }
-    self.slot.clone().ok_or(StoreError)
+    Ok(self.slots.get(&self.key(pair)).cloned())
   }
 }
 

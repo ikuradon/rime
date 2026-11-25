@@ -98,13 +98,21 @@ fn the_answer_needs_a_successful_write_and_read_back() {
     ..MemoryStore::default()
   };
   assert!(matches!(answer(&mut failing_write), Err(Error::Storage(_))));
-  assert!(failing_write.slot.is_none());
+  assert!(failing_write.held(d2.pair_id()).is_none());
 
   let mut failing_read = MemoryStore {
     fail_read: true,
     ..MemoryStore::default()
   };
   assert!(matches!(answer(&mut failing_read), Err(Error::Storage(_))));
+
+  // The slot cannot be inspected before the write: nothing is written.
+  let mut unreadable = MemoryStore {
+    fail_read_before_write: true,
+    ..MemoryStore::default()
+  };
+  assert!(matches!(answer(&mut unreadable), Err(Error::Storage(_))));
+  assert!(unreadable.held(d2.pair_id()).is_none());
 
   let mut lost_write = MemoryStore {
     drop_writes: true,
@@ -128,13 +136,13 @@ fn the_answer_needs_a_successful_write_and_read_back() {
     storage_check::store_and_respond(&d1, &mut store, &binding, &challenge, &mut OsRng),
     Err(Error::Check(_))
   ));
-  assert!(store.slot.is_none());
+  assert!(store.held(d1.pair_id()).is_none() && store.held(d2.pair_id()).is_none());
 
   // A working store: the share is written, read back and the answer passes.
   let mut store = MemoryStore::default();
   let check = answer(&mut store).unwrap();
   assert_eq!(
-    store.slot.as_deref().map(Vec::as_slice),
+    store.held(d2.pair_id()),
     Some(d2.export_secret().unwrap().as_slice())
   );
   assert!(matches!(
@@ -317,4 +325,59 @@ fn a_new_challenge_asks_the_registry() {
   reg.cancelled.insert(cancelled.info().enrollment_id);
   assert!(cancelled.storage_challenge(&reg, &mut OsRng).is_err());
   assert!(cancelled.is_revoked());
+}
+
+/// Re-review of PR #2: a slot is tied to its pair. If the store maps a new
+/// pair onto the slot of another, working pair, the write is refused and the
+/// working share stays as it was. The same pair's slot (a retry) and a slot
+/// with bytes that are not a share (an interrupted write) are overwritten.
+#[test]
+fn another_pairs_slot_is_never_overwritten() {
+  let (d1, d2, mut enrollment, binding) = pending();
+  let d1_bytes = d1.export_secret().unwrap();
+
+  // A store whose key mapping is broken: every pair shares one slot, which
+  // holds D1's working share.
+  let mut misrouted = MemoryStore {
+    misroute: true,
+    ..MemoryStore::default()
+  };
+  misrouted.preload(d1.pair_id(), &d1_bytes);
+  let challenge = challenge_of(&mut enrollment);
+  assert!(matches!(
+    storage_check::store_and_respond(&d2, &mut misrouted, &binding, &challenge, &mut OsRng),
+    Err(Error::Storage(_))
+  ));
+  assert_eq!(misrouted.held(d1.pair_id()), Some(d1_bytes.as_slice()));
+  // Another key's share in the slot is refused too (a B share, say).
+  let (b_dev, _) = dkg_pair(KeyPurpose::Signer);
+  let mut holds_b = MemoryStore::default();
+  holds_b.preload(d2.pair_id(), &b_dev.export_secret().unwrap());
+  assert!(matches!(
+    storage_check::store_and_respond(&d2, &mut holds_b, &binding, &challenge, &mut OsRng),
+    Err(Error::Storage(_))
+  ));
+
+  // A correct store keeps both pairs apart.
+  let mut store = MemoryStore::default();
+  store.preload(d1.pair_id(), &d1_bytes);
+  let challenge = challenge_of(&mut enrollment);
+  let first = storage_check::store_and_respond(&d2, &mut store, &binding, &challenge, &mut OsRng);
+  assert!(first.is_ok());
+  assert_eq!(store.held(d1.pair_id()), Some(d1_bytes.as_slice()));
+  // Retry into the same pair's slot, and over an interrupted write.
+  let challenge = challenge_of(&mut enrollment);
+  assert!(
+    storage_check::store_and_respond(&d2, &mut store, &binding, &challenge, &mut OsRng).is_ok()
+  );
+  let mut interrupted = MemoryStore::default();
+  interrupted.preload(d2.pair_id(), b"rimeshr0 partial");
+  let challenge = challenge_of(&mut enrollment);
+  let check =
+    storage_check::store_and_respond(&d2, &mut interrupted, &binding, &challenge, &mut OsRng)
+      .unwrap();
+  assert!(matches!(
+    activate(&mut enrollment, &check),
+    Ok(Activation::Prepared(_))
+  ));
 }
