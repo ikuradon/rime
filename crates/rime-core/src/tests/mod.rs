@@ -141,6 +141,12 @@ impl ShareStore for MemoryStore {
     }
     Ok(self.slots.get(&self.key(pair)).cloned())
   }
+
+  fn remove(&mut self, pair: PairId) -> core::result::Result<(), StoreError> {
+    let key = self.key(pair);
+    self.slots.remove(&key);
+    Ok(())
+  }
 }
 
 /// A fresh storage challenge from a pending record.

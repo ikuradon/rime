@@ -327,10 +327,13 @@ fn a_new_challenge_asks_the_registry() {
   assert!(cancelled.is_revoked());
 }
 
-/// Re-review of PR #2: a slot is tied to its pair. If the store maps a new
-/// pair onto the slot of another, working pair, the write is refused and the
-/// working share stays as it was. The same pair's slot (a retry) and a slot
-/// with bytes that are not a share (an interrupted write) are overwritten.
+/// Re-reviews of PR #2: a slot is tied to its pair, and only an empty slot
+/// or the same pair's valid share (a retry) is overwritten. If the store maps
+/// a new pair onto another slot, nothing in it is touched: another pair's
+/// working share, another key's share, a damaged but recoverable share, an
+/// interrupted write or any other bytes stay as they were. Clearing
+/// unusable bytes is an explicit call (`discard_unusable_slot`), which
+/// never removes a valid share.
 #[test]
 fn another_pairs_slot_is_never_overwritten() {
   let (d1, d2, mut enrollment, binding) = pending();
@@ -365,14 +368,46 @@ fn another_pairs_slot_is_never_overwritten() {
   let first = storage_check::store_and_respond(&d2, &mut store, &binding, &challenge, &mut OsRng);
   assert!(first.is_ok());
   assert_eq!(store.held(d1.pair_id()), Some(d1_bytes.as_slice()));
-  // Retry into the same pair's slot, and over an interrupted write.
+  // Retry into the same pair's slot.
   let challenge = challenge_of(&mut enrollment);
   assert!(
     storage_check::store_and_respond(&d2, &mut store, &binding, &challenge, &mut OsRng).is_ok()
   );
+
+  // Misrouted onto a slot with another pair's export plus one stray byte
+  // (recoverable by dropping it), or with bytes that are not a share at
+  // all: refused, the bytes are kept.
+  let mut damaged = d1_bytes.to_vec();
+  damaged.push(0);
+  for leftover in [damaged.as_slice(), b"rimeshr0 partial".as_slice(), b"\x00"] {
+    let mut store = MemoryStore {
+      misroute: true,
+      ..MemoryStore::default()
+    };
+    store.preload(d1.pair_id(), leftover);
+    let challenge = challenge_of(&mut enrollment);
+    assert!(matches!(
+      storage_check::store_and_respond(&d2, &mut store, &binding, &challenge, &mut OsRng),
+      Err(Error::Storage(_))
+    ));
+    assert_eq!(store.held(d2.pair_id()), Some(leftover));
+  }
+
+  // The rest of an interrupted write in the pair's own slot: also refused
+  // until the caller clears it explicitly; then the check goes through.
   let mut interrupted = MemoryStore::default();
   interrupted.preload(d2.pair_id(), b"rimeshr0 partial");
   let challenge = challenge_of(&mut enrollment);
+  assert!(matches!(
+    storage_check::store_and_respond(&d2, &mut interrupted, &binding, &challenge, &mut OsRng),
+    Err(Error::Storage(_))
+  ));
+  assert_eq!(
+    interrupted.held(d2.pair_id()),
+    Some(b"rimeshr0 partial".as_slice())
+  );
+  storage_check::discard_unusable_slot(&mut interrupted, d2.pair_id()).unwrap();
+  assert!(interrupted.held(d2.pair_id()).is_none());
   let check =
     storage_check::store_and_respond(&d2, &mut interrupted, &binding, &challenge, &mut OsRng)
       .unwrap();
@@ -380,4 +415,43 @@ fn another_pairs_slot_is_never_overwritten() {
     activate(&mut enrollment, &check),
     Ok(Activation::Prepared(_))
   ));
+}
+
+/// The explicit cleanup removes only bytes that are not a valid share: a
+/// working share (of this or another pair, even in a misrouted slot) stays.
+#[test]
+fn discarding_never_removes_a_valid_share() {
+  let (d1, d2, _enrollment, _binding) = pending();
+  let d1_bytes = d1.export_secret().unwrap();
+  let d2_bytes = d2.export_secret().unwrap();
+
+  let mut store = MemoryStore::default();
+  store.preload(d2.pair_id(), &d2_bytes);
+  assert!(matches!(
+    storage_check::discard_unusable_slot(&mut store, d2.pair_id()),
+    Err(Error::Storage(_))
+  ));
+  assert_eq!(store.held(d2.pair_id()), Some(d2_bytes.as_slice()));
+
+  let mut misrouted = MemoryStore {
+    misroute: true,
+    ..MemoryStore::default()
+  };
+  misrouted.preload(d1.pair_id(), &d1_bytes);
+  assert!(storage_check::discard_unusable_slot(&mut misrouted, d2.pair_id()).is_err());
+  assert_eq!(misrouted.held(d1.pair_id()), Some(d1_bytes.as_slice()));
+
+  // An empty slot is fine; an unreadable one is an error and keeps its data.
+  let mut empty = MemoryStore::default();
+  assert!(storage_check::discard_unusable_slot(&mut empty, d2.pair_id()).is_ok());
+  let mut unreadable = MemoryStore {
+    fail_read_before_write: true,
+    ..MemoryStore::default()
+  };
+  unreadable.preload(d2.pair_id(), b"junk");
+  assert!(matches!(
+    storage_check::discard_unusable_slot(&mut unreadable, d2.pair_id()),
+    Err(Error::Storage(_))
+  ));
+  assert_eq!(unreadable.held(d2.pair_id()), Some(b"junk".as_slice()));
 }

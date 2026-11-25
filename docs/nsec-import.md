@@ -115,9 +115,15 @@ UI の要件:
    （`EnrollmentContext::binding()` または `ImportContext::binding()`）。中で次を行う:
    1. チャレンジが自分の登録のもので、`share` がその結果組の端末持ち分であることを確かめる（違えば何も書かない）。
    2. 保存先のスロットは結果組の `PairId` で決まる（`write(pair, bytes)`・`read(pair)`。アダプターは PairId ごとに別の
-      スロットを割り当てる）。書く前に `read(pair)` でスロットを確かめ、**別の組の有効な持ち分が入っていれば書かずに**
-      `Error::Storage`（アダプターのキーの割り当てが壊れていても、動いている組の持ち分を上書きしない）。読めなければ書かない。
-      同じ組の持ち分（再試行）と、持ち分として読めないバイト列（途中で切れた書き込み）は上書きする。
+      スロットを割り当てる）。書く前に `read(pair)` でスロットを確かめる。上書きしてよいのは**空のスロット**と**同じ組の
+      有効な持ち分**（再試行）だけ。それ以外（別の組の持ち分、デコードできない・壊れたデータ、持ち分でないバイト列、
+      読めないスロット）は**何も書かずに** `Error::Storage` で止める。アダプターのキーの割り当てが壊れていても、動いている組の
+      持ち分や、まだ復元できるかもしれない壊れたデータを上書きしない。
+      消すかどうかは呼び出し側が明示的に決める: `storage_check::discard_unusable_slot(store, pair)` は、スロットの中身が
+      有効な持ち分でない（中断した書き込みの残り・あきらめた壊れたデータ）ときだけ `ShareStore::remove` で空にする。有効な
+      持ち分は（どの組のものでも）消さない（動いている持ち分を消すのは失効の手順）。手順: `store_and_respond` が
+      `Error::Storage` を返したら、必要ならスロットの中身を退避してから `discard_unusable_slot` を呼び、新しいチャレンジで
+      やり直す。
    3. `export_secret` の出力を `store.write(pair, …)` で書く。書き込みが成功しなければ `Error::Storage`。書いたバイト列は
       ここで消去。
    4. **同じ `store` の同じスロットから `read(pair)` で読み戻す**。失敗した、または空なら `Error::Storage`。
@@ -177,8 +183,10 @@ UI の要件:
 
 テスト: `the_answer_needs_a_successful_write_and_read_back`（テスト用アダプターで書き込み失敗・書く前の確認の失敗・読み戻し
 失敗・成功を報告して保存しない書き込み・別の組や壊れた値の読み戻し・結果組でない持ち分を拒否）、
-`another_pairs_slot_is_never_overwritten`（キーの割り当てが壊れたアダプターで、動いている D1 の持ち分のスロットや別の鍵の
-持ち分が入ったスロットへの書き込みを拒否し、D1 の持ち分が残ること。同じ組への再試行と途中で切れた書き込みは上書きできること）、`a_new_challenge_asks_the_registry`（Registry
+`another_pairs_slot_is_never_overwritten`（キーの割り当てが壊れたアダプターで、D1 の持ち分・別の鍵の持ち分・末尾に 1 バイト
+付いた復元できる D1 の持ち分・持ち分でないバイト列が入ったスロットへの書き込みを拒否し、元のバイト列が残ること。同じ組への
+再試行は通り、中断した書き込みの残りは `discard_unusable_slot` で消してから通ること）、
+`discarding_never_removes_a_valid_share`（掃除は有効な持ち分を消さず、読めないスロットの中身も残す）、`a_new_challenge_asks_the_registry`（Registry
 だけが失効・取り消しを知る場合と照会の失敗）、`the_device_answers_only_with_its_stored_share`（壊れた・短い・空・別の組・B の読み戻しを端末側で拒否）、
 `a_device_without_the_share_cannot_pass`（D1 の持ち分による回答、別のチャレンジの署名、D2 の証明と D1 の署名の組み合わせ）、
 `challenges_are_single_use`（チャレンジなし、置き換えられたチャレンジ、使用済み、成功した回答の再送）、
@@ -257,9 +265,10 @@ UI の要件:
 
 ## PR #2 のレビュー（Codex）への対応
 
-| 指摘                                                       | 対応                                                                                                                                                   | テスト                                                   |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
-| 重要 1: 保存前の値で有効化できる                           | 端末側の入口を `store_and_respond`（`ShareStore` に書き、成功を確認し、同じ保存先から読み戻した値だけで回答）に。生バイト列からの `respond` は非公開に | `the_answer_needs_a_successful_write_and_read_back`      |
-| 軽微 2: チャレンジの再要求が失効済みの組を有効と報告し得る | `storage_challenge` が全状態で `activate` と同じ規則で Registry を照会してから答える                                                                   | `a_new_challenge_asks_the_registry`                      |
-| 再レビュー 軽微: 別の組のスロットを上書きし得る            | `ShareStore` のスロットを結果組の `PairId` で決める（`write(pair, …)`・`read(pair)`）。書く前にスロットを読み、別の組の有効な持ち分なら書かずに拒否    | `another_pairs_slot_is_never_overwritten`                |
-| 軽微 3: 消去の保証の範囲                                   | `import_nsec` の rustdoc に「Zeroization」節（消すもの・消さないもの）。参照渡しとその場の演算で名前の付いた複製を減らした                             | `errors_and_debug_show_no_secrets`（出力への混入の検査） |
+| 指摘                                                       | 対応                                                                                                                                                   | テスト                                                                              |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| 重要 1: 保存前の値で有効化できる                           | 端末側の入口を `store_and_respond`（`ShareStore` に書き、成功を確認し、同じ保存先から読み戻した値だけで回答）に。生バイト列からの `respond` は非公開に | `the_answer_needs_a_successful_write_and_read_back`                                 |
+| 軽微 2: チャレンジの再要求が失効済みの組を有効と報告し得る | `storage_challenge` が全状態で `activate` と同じ規則で Registry を照会してから答える                                                                   | `a_new_challenge_asks_the_registry`                                                 |
+| 再レビュー 軽微: 別の組のスロットを上書きし得る            | `ShareStore` のスロットを結果組の `PairId` で決める（`write(pair, …)`・`read(pair)`）。書く前にスロットを読み、別の組の有効な持ち分なら書かずに拒否    | `another_pairs_slot_is_never_overwritten`                                           |
+| 3 回目 軽微: 復元できる壊れたデータを上書きし得る          | 上書きは空のスロットと同じ組の有効な持ち分だけ。それ以外は書かずに `Error::Storage`。掃除は明示的な `discard_unusable_slot`（有効な持ち分は消さない）  | `another_pairs_slot_is_never_overwritten`、`discarding_never_removes_a_valid_share` |
+| 軽微 3: 消去の保証の範囲                                   | `import_nsec` の rustdoc に「Zeroization」節（消すもの・消さないもの）。参照渡しとその場の演算で名前の付いた複製を減らした                             | `errors_and_debug_show_no_secrets`（出力への混入の検査）                            |

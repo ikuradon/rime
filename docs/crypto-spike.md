@@ -93,7 +93,7 @@ round1 の放送の一貫性は自明。
    一覧が文脈のダイジェストと一致、`H(ctx, ε) = h`、`u·G = D + Δ`、`S' = S + 2(Δ + ε·G)`、`2·D' − S' = A`、更新が非零、`D'` が一覧のどれとも
    違う（更新が実際に起きた）ことを確かめて保存（`new_device_finish`。期待する `ctx` は D2 自身が持つもの）
 6. サーバ → D2: 保存確認のチャレンジ（`ServerEnrollment::storage_challenge`）。D2 は `d'` を保存先のアダプター
-   （`ShareStore`。スロットは結果組の `PairId` で決まり、別の組の持ち分は上書きしない）に書き、同じ保存先から**読み戻した値だけ**で答える（`storage_check::store_and_respond`）: `ctx` に結び付いた `d'` の知識証明（serai `dleq` の
+   （`ShareStore`。スロットは結果組の `PairId` で決まり、上書きするのは空のスロットと同じ組の持ち分だけ）に書き、同じ保存先から**読み戻した値だけ**で答える（`storage_check::store_and_respond`）: `ctx` に結び付いた `d'` の知識証明（serai `dleq` の
    単一生成元の証明 = Schnorr 証明）と、ドメイン分離した確認用メッセージへのテスト署名の持ち分（詳しくは
    [`nsec-import.md`](nsec-import.md) の「保存確認」）
 7. サーバ（`ServerEnrollment::activate`）: revoked なら即座に拒否する。pending と active では `D' = D + Δ + ε·G` と知識証明を
