@@ -7,7 +7,11 @@
 //! 3. Whoever collects both [`SignatureShare`]s calls [`aggregate`], which also
 //!    verifies the final signature against the group key.
 //!
-//! There is deliberately no "sign this 32-byte hash" entry point.
+//! There is deliberately no "sign this 32-byte hash" entry point. The only
+//! other message ever signed is the storage check's (`storage_check`), which
+//! is a domain-separated hash of an enrollment that only that module can
+//! build, through crate-private functions; the server never sends its
+//! signature share or the signature.
 //!
 //! Nonces: [`Nonce`] is neither `Clone` nor serialisable, and [`sign_event`]
 //! takes it by value, so a nonce cannot be used for two signatures by
@@ -23,6 +27,7 @@ use rand_core::{CryptoRng, RngCore};
 use crate::error::{Error, Result};
 use crate::event::{KIND_NIP46, SignedEvent, UnsignedEvent};
 use crate::share::{KeyPurpose, PairId, PairShare, Role};
+use crate::storage_check::CheckMessage;
 
 /// One-time signing nonce. Consumed by [`sign_event`].
 pub struct Nonce {
@@ -93,7 +98,7 @@ fn check_policy(share: &PairShare, event: &UnsignedEvent) -> Result<()> {
 }
 
 fn signing_package(
-  event: &UnsignedEvent,
+  message: &[u8; 32],
   device: &Commitment,
   server: &Commitment,
 ) -> Result<frost::SigningPackage> {
@@ -104,7 +109,103 @@ fn signing_package(
     (Role::Device.identifier(), device.commitments),
     (Role::Server.identifier(), server.commitments),
   ]);
-  Ok(frost::SigningPackage::new(commitments, &event.id()))
+  Ok(frost::SigningPackage::new(commitments, message))
+}
+
+/// The nonce must be this share's, for this purpose and this pair.
+fn check_nonce(share: &PairShare, nonce: &Nonce) -> Result<()> {
+  if nonce.role != share.role() {
+    return Err(Error::WrongRole("nonce belongs to the other side"));
+  }
+  if nonce.purpose != share.purpose() {
+    return Err(Error::PurposeMismatch);
+  }
+  if nonce.pair != share.pair_id() {
+    return Err(Error::WrongRole("nonce belongs to another pair"));
+  }
+  Ok(())
+}
+
+/// Round 2 on a message that has passed its policy. Consumes the nonce.
+fn sign_message(
+  share: &PairShare,
+  nonce: Nonce,
+  message: &[u8; 32],
+  device: &Commitment,
+  server: &Commitment,
+) -> Result<SignatureShare> {
+  check_nonce(share, &nonce)?;
+  let package = signing_package(message, device, server)?;
+  // `round2::sign` checks that our commitment in the package matches `nonce`.
+  // Plain `sign`, never `sign_with_tweak`: Nostr keys are not Taproot outputs.
+  let result = frost::round2::sign(&package, &nonce.nonces, share.key_package());
+  drop(nonce);
+  Ok(SignatureShare {
+    role: share.role(),
+    share: result?,
+  })
+}
+
+/// Combines both shares and verifies the result under the group key.
+fn aggregate_message(
+  share: &PairShare,
+  message: &[u8; 32],
+  device: &Commitment,
+  server: &Commitment,
+  device_share: &SignatureShare,
+  server_share: &SignatureShare,
+) -> Result<frost::Signature> {
+  if device_share.role != Role::Device || server_share.role != Role::Server {
+    return Err(Error::WrongRole(
+      "signature shares must be (device, server)",
+    ));
+  }
+  let package = signing_package(message, device, server)?;
+  let shares = BTreeMap::from([
+    (Role::Device.identifier(), device_share.share),
+    (Role::Server.identifier(), server_share.share),
+  ]);
+  // FROST checks each share against its verifying share when the sum fails
+  // (cheater detection).
+  let signature = frost::aggregate(&package, &shares, share.public_package())?;
+  share
+    .public_package()
+    .verifying_key()
+    .verify(message, &signature)?;
+  Ok(signature)
+}
+
+/// Storage check, round 2: this side's share over the check message only
+/// ([`CheckMessage`] can be built only by `storage_check`). Not public.
+pub(crate) fn sign_check(
+  share: &PairShare,
+  nonce: Nonce,
+  message: &CheckMessage,
+  device: &Commitment,
+  server: &Commitment,
+) -> Result<SignatureShare> {
+  sign_message(share, nonce, message.as_bytes(), device, server)
+}
+
+/// Storage check, on the server: aggregates both shares and verifies the
+/// signature. The signature itself is dropped here and never leaves.
+pub(crate) fn verify_check(
+  share: &PairShare,
+  message: &CheckMessage,
+  device: &Commitment,
+  server: &Commitment,
+  device_share: &SignatureShare,
+  server_share: &SignatureShare,
+) -> Result<()> {
+  aggregate_message(
+    share,
+    message.as_bytes(),
+    device,
+    server,
+    device_share,
+    server_share,
+  )
+  .map(drop)
 }
 
 /// Round 2: this side's signature share for `event`. Consumes the nonce.
@@ -121,25 +222,9 @@ pub fn sign_event(
   device: &Commitment,
   server: &Commitment,
 ) -> Result<SignatureShare> {
-  if nonce.role != share.role() {
-    return Err(Error::WrongRole("nonce belongs to the other side"));
-  }
-  if nonce.purpose != share.purpose() {
-    return Err(Error::PurposeMismatch);
-  }
-  if nonce.pair != share.pair_id() {
-    return Err(Error::WrongRole("nonce belongs to another pair"));
-  }
+  check_nonce(share, &nonce)?;
   check_policy(share, event)?;
-  let package = signing_package(event, device, server)?;
-  // `round2::sign` checks that our commitment in the package matches `nonce`.
-  // Plain `sign`, never `sign_with_tweak`: Nostr keys are not Taproot outputs.
-  let result = frost::round2::sign(&package, &nonce.nonces, share.key_package());
-  drop(nonce);
-  Ok(SignatureShare {
-    role: share.role(),
-    share: result?,
-  })
+  sign_message(share, nonce, &event.id(), device, server)
 }
 
 /// Combines both shares and verifies the BIP-340 signature against the group
@@ -158,22 +243,8 @@ pub fn aggregate(
   server_share: &SignatureShare,
 ) -> Result<SignedEvent> {
   check_policy(share, event)?;
-  if device_share.role != Role::Device || server_share.role != Role::Server {
-    return Err(Error::WrongRole(
-      "signature shares must be (device, server)",
-    ));
-  }
-  let package = signing_package(event, device, server)?;
-  let shares = BTreeMap::from([
-    (Role::Device.identifier(), device_share.share),
-    (Role::Server.identifier(), server_share.share),
-  ]);
-  let signature = frost::aggregate(&package, &shares, share.public_package())?;
   let id = event.id();
-  share
-    .public_package()
-    .verifying_key()
-    .verify(&id, &signature)?;
+  let signature = aggregate_message(share, &id, device, server, device_share, server_share)?;
   let sig: [u8; 64] = signature
     .serialize()?
     .as_slice()

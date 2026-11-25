@@ -1,0 +1,226 @@
+//! The storage check: a pending pair activates only after the new device
+//! signs the check message with the share read back from its storage.
+//! Everything else (a corrupted or other stored share, a device without the
+//! share, a stale or replayed answer, another enrollment) is refused, and
+//! the record stays pending without releasing anything.
+
+use nostr::prelude::{Keys, ToBech32};
+use rand_core::{OsRng, RngCore};
+use zeroize::Zeroizing;
+
+use super::reshare::{known_for, run_to_d2};
+use super::{activate_and_store, answer_check, challenge_of, dkg_pair, registry};
+use crate::import;
+use crate::reshare::{Activation, ServerEnrollment};
+use crate::share::{KeyPurpose, PairShare};
+use crate::storage_check::{self, EnrollmentBinding};
+use crate::{Error, Result};
+
+/// A pending reshare enrollment: (old device, new device, record, binding).
+fn pending() -> (PairShare, PairShare, ServerEnrollment, EnrollmentBinding) {
+  let (d1, s1) = dkg_pair(KeyPurpose::User);
+  let known = known_for(&d1, &[]);
+  let (d2, enrollment, ctx) = run_to_d2(&d1, &s1, &known).unwrap();
+  (d1, d2, enrollment, ctx.binding())
+}
+
+fn assert_pending(enrollment: &ServerEnrollment) {
+  assert!(!enrollment.is_active() && !enrollment.is_revoked());
+}
+
+fn activate(
+  enrollment: &mut ServerEnrollment,
+  check: &storage_check::StorageCheck,
+) -> Result<Activation> {
+  enrollment.activate(check, &registry())
+}
+
+/// What the device reads back must decode to the pair being enrolled:
+/// corrupted bytes, another pair's bytes and the server's prepared bytes are
+/// refused on the device, before anything is signed.
+#[test]
+fn the_device_answers_only_with_its_stored_share() {
+  let (d1, d2, mut enrollment, binding) = pending();
+  let stored = d2.export_secret().unwrap();
+  let challenge = challenge_of(&mut enrollment);
+
+  for i in [0, 9, stored.len() / 2, stored.len() - 1] {
+    let mut corrupted = stored.to_vec();
+    corrupted[i] ^= 1;
+    assert!(
+      storage_check::respond(&corrupted, &binding, &challenge, &mut OsRng).is_err(),
+      "byte {i}"
+    );
+  }
+  assert!(
+    storage_check::respond(
+      &stored[..stored.len() - 1],
+      &binding,
+      &challenge,
+      &mut OsRng
+    )
+    .is_err()
+  );
+  assert!(storage_check::respond(&[], &binding, &challenge, &mut OsRng).is_err());
+  // Storage returned the old device's share (same key, other pair).
+  let other_pair = d1.export_secret().unwrap();
+  assert!(matches!(
+    storage_check::respond(&other_pair, &binding, &challenge, &mut OsRng),
+    Err(Error::Check(_))
+  ));
+  // A B share stored under the A enrollment.
+  let (b_dev, _) = dkg_pair(KeyPurpose::Signer);
+  assert!(
+    storage_check::respond(
+      &b_dev.export_secret().unwrap(),
+      &binding,
+      &challenge,
+      &mut OsRng
+    )
+    .is_err()
+  );
+
+  // The stored copy itself passes.
+  let check = storage_check::respond(&stored, &binding, &challenge, &mut OsRng).unwrap();
+  assert!(matches!(
+    activate(&mut enrollment, &check),
+    Ok(Activation::Prepared(_))
+  ));
+}
+
+/// A device that does not hold the new share cannot pass: neither the old
+/// device's share nor a signature share from another answer goes through,
+/// and the record stays pending.
+#[test]
+fn a_device_without_the_share_cannot_pass() {
+  let (d1, d2, mut enrollment, binding) = pending();
+
+  // The old device signs and proves with its own share.
+  let challenge = challenge_of(&mut enrollment);
+  let by_d1 = storage_check::testing::respond_with_share(&d1, &binding, &challenge);
+  assert!(activate(&mut enrollment, &by_d1).is_err());
+  assert_pending(&enrollment);
+
+  // A valid proof of knowledge with a signature share for another challenge.
+  let first = challenge_of(&mut enrollment);
+  let old_answer = storage_check::testing::respond_with_share(&d2, &binding, &first);
+  let second = challenge_of(&mut enrollment);
+  let new_answer = storage_check::testing::respond_with_share(&d2, &binding, &second);
+  let mixed = new_answer.with_signature_of(&old_answer);
+  assert!(matches!(
+    activate(&mut enrollment, &mixed),
+    Err(Error::Check(_))
+  ));
+  assert_pending(&enrollment);
+
+  // The signature share of D1 with D2's proof: the proof is fine, the test
+  // signature is not.
+  let challenge = challenge_of(&mut enrollment);
+  let proof = storage_check::testing::respond_with_share(&d2, &binding, &challenge);
+  let signature = storage_check::testing::respond_with_share(&d1, &binding, &challenge);
+  assert!(matches!(
+    activate(&mut enrollment, &proof.with_signature_of(&signature)),
+    Err(Error::Check(_))
+  ));
+  assert_pending(&enrollment);
+
+  assert!(activate_and_store(&mut enrollment, &d2, &binding, &registry()).is_ok());
+}
+
+/// One answer per challenge: a new challenge replaces the old one, an
+/// answer is not accepted twice, and nothing is accepted without an
+/// outstanding challenge.
+#[test]
+fn challenges_are_single_use() {
+  let (_d1, d2, mut enrollment, binding) = pending();
+  let stored = d2.export_secret().unwrap();
+
+  // Before any challenge: a check answering some other record's challenge.
+  let (_x, d_other, mut other, other_binding) = pending();
+  let foreign = answer_check(&mut other, &d_other, &other_binding);
+  assert!(matches!(
+    activate(&mut enrollment, &foreign),
+    Err(Error::Check(_))
+  ));
+
+  // The old challenge is replaced by a new one.
+  let old = challenge_of(&mut enrollment);
+  let stale = storage_check::respond(&stored, &binding, &old, &mut OsRng).unwrap();
+  let current = challenge_of(&mut enrollment);
+  assert_ne!(old, current);
+  assert!(matches!(
+    activate(&mut enrollment, &stale),
+    Err(Error::Check(_))
+  ));
+  // The failed attempt spent the current challenge too.
+  let late = storage_check::respond(&stored, &binding, &current, &mut OsRng).unwrap();
+  assert!(matches!(
+    activate(&mut enrollment, &late),
+    Err(Error::Check(_))
+  ));
+  assert_pending(&enrollment);
+
+  // A good answer is accepted once; replaying it on the pending record
+  // (the store failed) is refused.
+  let check = answer_check(&mut enrollment, &d2, &binding);
+  assert!(matches!(
+    activate(&mut enrollment, &check),
+    Ok(Activation::Prepared(_))
+  ));
+  assert!(matches!(
+    activate(&mut enrollment, &check),
+    Err(Error::Check(_))
+  ));
+  assert_pending(&enrollment);
+}
+
+/// A challenge or binding of another enrollment is refused on the device.
+#[test]
+fn checks_are_bound_to_the_enrollment() {
+  let (_d1, d2, mut enrollment, binding) = pending();
+  let (_x, _y, mut other, other_binding) = pending();
+  let stored = d2.export_secret().unwrap();
+  let foreign_challenge = challenge_of(&mut other);
+  assert!(matches!(
+    storage_check::respond(&stored, &binding, &foreign_challenge, &mut OsRng),
+    Err(Error::Check(_))
+  ));
+  let challenge = challenge_of(&mut enrollment);
+  assert!(storage_check::respond(&stored, &other_binding, &challenge, &mut OsRng).is_err());
+  assert_eq!(challenge.pair_id(), enrollment.info().result_pair);
+}
+
+/// The first pair of an imported key uses the same check: the stored copy
+/// passes, the in-memory share is never asked for, and a wrong stored share
+/// is refused.
+#[test]
+fn imported_pairs_use_the_same_check() {
+  let nsec = Keys::generate().secret_key().to_bech32().unwrap();
+  let mut id = [0u8; 32];
+  OsRng.fill_bytes(&mut id);
+  let imported =
+    import::import_nsec(Zeroizing::new(nsec.clone()), [1; 32], id, &mut OsRng).unwrap();
+  let mut enrollment = import::server_accept_import(&[1; 32], &id, imported.for_server).unwrap();
+  let binding = imported.context.binding();
+  assert_eq!(binding.purpose(), KeyPurpose::User);
+  assert_eq!(binding.group_key(), imported.device.public_key());
+  assert_eq!(binding.enrollment_id(), id);
+
+  // Storage returned the share of another import of the same key.
+  let again = import::import_nsec(Zeroizing::new(nsec), [1; 32], id, &mut OsRng).unwrap();
+  let challenge = challenge_of(&mut enrollment);
+  assert!(matches!(
+    storage_check::respond(
+      &again.device.export_secret().unwrap(),
+      &binding,
+      &challenge,
+      &mut OsRng
+    ),
+    Err(Error::Check(_))
+  ));
+  // Without a check the record does not activate; with it, it does.
+  assert_pending(&enrollment);
+  let server =
+    activate_and_store(&mut enrollment, &imported.device, &binding, &registry()).unwrap();
+  assert_eq!(server.pair_id(), imported.device.pair_id());
+}

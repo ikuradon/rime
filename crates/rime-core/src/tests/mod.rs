@@ -2,18 +2,24 @@
 //!
 //! [`dealer_pair`] splits a known key (official test vectors) with FROST's
 //! trusted dealer: that only happens here, to compare against single-key
-//! reference results. Library code never sees a full key.
+//! reference results. Library code never assembles a full key; the one
+//! place that sees one is `import`, which splits the key the user brought.
 //!
 //! Native only (the nostr crate links libsecp256k1); `tests/wasm.rs` covers
 //! wasm32.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod check;
 mod ecdh;
+mod import;
 mod interop;
 mod keygen_sign;
 mod nip04;
 mod nip44_vectors;
 mod reshare;
+
+use std::cell::Cell;
+use std::collections::HashSet;
 
 use frost::keys::EvenY;
 use frost_secp256k1_tr as frost;
@@ -21,8 +27,78 @@ use rand_core::OsRng;
 
 use crate::ecdh::SharedSecret;
 use crate::event::{SignedEvent, UnsignedEvent};
-use crate::share::{KeyPurpose, PairShare, PublicKey, Role};
+use crate::reshare::{
+  Activation, Challenge, EnrollmentInfo, EnrollmentRegistry, LookupError, RegistryStatus,
+  ServerEnrollment,
+};
+use crate::share::{KeyPurpose, PairId, PairShare, PublicKey, Role};
+use crate::storage_check::{self, EnrollmentBinding, StorageChallenge, StorageCheck};
 use crate::{Result, dkg, sign};
+
+/// In-memory stand-in for the server's authoritative store.
+#[derive(Default)]
+pub(crate) struct Registry {
+  pub(crate) cancelled: HashSet<[u8; 32]>,
+  pub(crate) revoked: HashSet<PairId>,
+  pub(crate) down: Cell<bool>,
+}
+
+impl EnrollmentRegistry for Registry {
+  fn status(&self, info: &EnrollmentInfo) -> core::result::Result<RegistryStatus, LookupError> {
+    if self.down.get() {
+      return Err(LookupError);
+    }
+    Ok(RegistryStatus {
+      enrollment_cancelled: self.cancelled.contains(&info.enrollment_id),
+      source_revoked: info
+        .source_pair
+        .is_some_and(|pair| self.revoked.contains(&pair)),
+      result_revoked: self.revoked.contains(&info.result_pair),
+    })
+  }
+}
+
+pub(crate) fn registry() -> Registry {
+  Registry::default()
+}
+
+/// A fresh storage challenge from a pending record.
+pub(crate) fn challenge_of(enrollment: &mut ServerEnrollment) -> StorageChallenge {
+  match enrollment.storage_challenge(&mut OsRng).unwrap() {
+    Challenge::Check(challenge) => *challenge,
+    Challenge::AlreadyActive(_) => panic!("expected a pending record"),
+  }
+}
+
+/// The device side of the storage check: "store" the share, read the bytes
+/// back, and answer a fresh challenge with what was read back.
+pub(crate) fn answer_check(
+  enrollment: &mut ServerEnrollment,
+  device: &PairShare,
+  binding: &EnrollmentBinding,
+) -> StorageCheck {
+  let stored = device.export_secret().unwrap();
+  let challenge = challenge_of(enrollment);
+  storage_check::respond(&stored, binding, &challenge, &mut OsRng).unwrap()
+}
+
+/// Storage check, activation and the server's store, honest parties.
+pub(crate) fn activate_and_store(
+  enrollment: &mut ServerEnrollment,
+  device: &PairShare,
+  binding: &EnrollmentBinding,
+  registry: &Registry,
+) -> Result<PairShare> {
+  let check = answer_check(enrollment, device, binding);
+  match enrollment.activate(&check, registry)? {
+    Activation::Prepared(prepared) => {
+      // "Store" the bytes, then commit.
+      let _stored = prepared.storage_bytes()?;
+      enrollment.mark_stored(*prepared)
+    }
+    Activation::AlreadyActive(_) => panic!("expected a pending record"),
+  }
+}
 
 /// Runs the two-party DKG; returns (device, server).
 pub(crate) fn dkg_pair(purpose: KeyPurpose) -> (PairShare, PairShare) {

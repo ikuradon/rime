@@ -1393,6 +1393,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "base64",
+ "bech32",
  "cbc",
  "chacha20",
  "dleq",

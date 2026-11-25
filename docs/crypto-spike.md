@@ -14,6 +14,8 @@
   **ここが最優先のレビュー対象**。
 - 1〜8 はすべてテストで示せた（下表）。危険が残るのは 4（自作の構成）と、`frost-secp256k1-tr` が未監査であること。
 - PR #1 の Codex レビューを受けて再共有を v2 にし、ECDH・NIP-44/04 を用途で縛った（末尾の「レビューへの対応」）。
+- その後、既存 nsec の取り込み（A を元の npub のまま 2-of-2 にする）と、新規端末の保存確認（読み戻した持ち分での
+  テスト署名）を足した。設計・自作範囲・残る危険は [`nsec-import.md`](nsec-import.md)。
 
 | #   | 項目                   | 結果                                                       | 主なテスト                                                                                     |
 | --- | ---------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -90,10 +92,13 @@ round1 の放送の一貫性は自明。
 5. D2: `D`・`S` が単位元でなく、そこから再計算した `PairId` が `ctx.source_pair` と一致し、`2D − S = A`（旧補間式）、
    一覧が文脈のダイジェストと一致、`H(ctx, ε) = h`、`u·G = D + Δ`、`S' = S + 2(Δ + ε·G)`、`2·D' − S' = A`、更新が非零、`D'` が一覧のどれとも
    違う（更新が実際に起きた）ことを確かめて保存（`new_device_finish`。期待する `ctx` は D2 自身が持つもの）
-6. D2 → サーバ（保存の後）: `D'` と、`ctx` に結び付いた `d'` の知識証明（`enrollment_confirmation`。serai `dleq` の
-   単一生成元の証明 = Schnorr 証明。何度でも作り直せる）
+6. D2 は `d'` を保存して読み戻す。サーバ → D2: 保存確認のチャレンジ（`ServerEnrollment::storage_challenge`）。D2 は
+   **読み戻したバイト列**で答える（`storage_check::respond`）: `ctx` に結び付いた `d'` の知識証明（serai `dleq` の
+   単一生成元の証明 = Schnorr 証明）と、ドメイン分離した確認用メッセージへのテスト署名の持ち分（詳しくは
+   [`nsec-import.md`](nsec-import.md) の「保存確認」）
 7. サーバ（`ServerEnrollment::activate`）: revoked なら即座に拒否する。pending と active では `D' = D + Δ + ε·G` と知識証明を
-   同じ transcript で検証し、次に権威あるストア（`EnrollmentRegistry::status`）に一回だけ照会する（登録 ID の取り消し・
+   同じ transcript で検証し、pending ではさらにチャレンジの nonce を取り出して（成否によらず一回限り）pending の `s'` と
+   合わせたテスト署名を A で検証し、次に権威あるストア（`EnrollmentRegistry::status`）に一回だけ照会する（登録 ID の取り消し・
    ソース組の失効・結果組の失効を一貫した一つの時点で読む）。照会が失敗したら何も出さず状態はそのまま（`Error::Lookup`）。
    pending は取り消し・ソース失効・結果失効のどれでも拒否する。active は結果組の失効だけで拒否する（下記）。pending なら
    `Activation::Prepared` を返すが状態は pending のまま。`PreparedActivation` は `PairShare` ではなく、保存用のバイト列
@@ -219,6 +224,7 @@ round1 の放送の一貫性は自明。
    NIP-46 メッセージの検査。
 6. **`nip04.rs`**、**`event.rs`**（NIP-01 のシリアライズを `serde_json` に任せている。`JSON.stringify` と同じエスケープ）。
 7. **`sign.rs` / `dkg.rs`**: FROST の薄い包み。方針（kind）検査と nonce の一回性を型で保証している部分。
+8. **`import.rs`**・**`storage_check.rs`**（nsec の取り込みと保存確認）: 一覧と重点は [`nsec-import.md`](nsec-import.md)。
 
 テスト専用でレビュー不要なもの: `src/tests/mod.rs` の `dealer_pair`（公式ベクトルを通すためのディーラー分割）。本番コードには
 テスト用の既知鍵は入っていない。`tests/fixtures/interop.json` の相手鍵は使い捨て。

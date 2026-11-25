@@ -30,6 +30,13 @@ pub enum Error {
   /// The new pair from a reshare does not add up to the group key.
   #[error("reshare check failed: {0}")]
   Reshare(&'static str),
+  /// A storage check (test signature with the stored share) failed.
+  #[error("storage check failed: {0}")]
+  Check(&'static str),
+  /// An `nsec` could not be imported. Never says more than what was wrong
+  /// with its form; the input is not echoed.
+  #[error("invalid nsec: {0}")]
+  Nsec(&'static str),
   /// The server's registry could not answer; nothing was released. Retry.
   #[error("registry lookup failed")]
   Lookup,
