@@ -184,6 +184,22 @@ pub struct StorageCheck {
   pub(crate) share: SignatureShare,
 }
 
+impl StorageCheck {
+  /// The challenge id this check answers.
+  pub const fn challenge_id(&self) -> [u8; 32] {
+    self.challenge.challenge_id
+  }
+
+  /// Whether this check answers exactly `challenge` (id, enrollment, pair
+  /// and the server's commitment). The server compares the decoded answer
+  /// with its **current** challenge before it takes the nonce out (T1 of
+  /// `docs/architecture.md` 4.1), so an answer that names the current id but
+  /// carries an older challenge never consumes the current nonce.
+  pub fn answers(&self, challenge: &StorageChallenge) -> bool {
+    self.challenge == *challenge
+  }
+}
+
 /// The server's one-time nonce for an outstanding challenge. Not `Clone`.
 pub(crate) struct ServerCheckNonce {
   pub(crate) nonce: Nonce,

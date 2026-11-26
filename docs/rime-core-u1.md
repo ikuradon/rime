@@ -20,10 +20,14 @@ zeroize）は変えていない。
 - 意味の検査（どの登録のものか、組が合うか）は従来どおりその手順の関数が行う（デコードは形だけ）。
 - kind はメッセージの型ごと、保存形式ごとに別の値で、あるメッセージのバイト列が別の型として読めることはない。
 - 秘密のメッセージ（`Round2Package`、`ForServerImport`、`ForNewDevice`、`ForServer`、`ServerToNewDevice`）を含め、
-  `to_bytes` はすべて `Zeroizing<Vec<u8>>` を返す。
+  `to_bytes` はすべて `Zeroizing<Vec<u8>>` を返す。書き込み先（`Writer`）は型の `MAX_LEN` を最初に確保し、それでも足りない
+  ときは新しい領域に移して古い領域を消してから解放する（`Vec` の自動拡張で書きかけの秘密が解放済みの領域に残らない）。
+  永続形式（`persist`）も同じ書き込み先を使う。
 - `ForNewDevice::context()`: D2 が封筒を開いた後、終える前に照合する D1 由来の `EnrollmentContext`。
 - `StorageChallenge` に `challenge_id`（サーバが選ぶ）を足した。回答（`StorageCheck`）はチャレンジを含むので、
-  回答にも入る。永続化した nonce の照合に使う（2 章）。
+  回答にも入る。永続化した nonce の照合に使う（2 章）。サーバは T1 の**前に**、デコードした回答が今のチャレンジ
+  そのもの（ID・登録・組・サーバの commitment）に答えているかを `StorageCheck::answers(&current)` で確かめる
+  （API の `challenge_id` だけが今のもので、中身が古いチャレンジの回答なら、今の nonce を取り出さずに拒否できる）。
 - `ecdh::Partial` は見出しつきの形に変えた（相手の鍵は従来どおり呼び出し側が渡す）。
 
 ## 2. サーバの永続形式（U1-b、`persist.rs`）
@@ -41,6 +45,11 @@ zeroize）は変えていない。
     `challenge_id` が記録と回答のチャレンジに一致しなければ使わずに拒否（記録は pending のまま）。
   - 試験: nonce を持たない永続 pending からでも、表から取り出した nonce で正規の回答が有効化される。T1 の直後に止まると
     nonce はどこにもなく、新しいチャレンジからしか再開できない（`tests/persist.rs`）。
+  - **T2 の記録**: `ServerEnrollment::active_record_bytes(&prepared)` が、`prepared` を確定した後の（active の）記録の
+    保存形式を、状態を変えずに・持ち分を出さずに返す。保存層は `prepared.storage_bytes()` とこれを一つのトランザクションで
+    書き、コミットの後に `mark_stored` する。コミット直後に止まっても、読み直した active の記録の `open_stored` で組が開く。
+    コミットしなければ記録は pending のまま。`open_stored`（と `mark_stored`）は記録の A と保存した持ち分の A の一致も
+    確かめる（別の有効な鍵に書き換わった記録では開かない）。
 - **ジョブの署名 nonce**: `commit_for_job(share, account, job_id, fence, rng)` → `(PersistedSignNonce, Commitment)`。
   nonce はアカウント・組・用途・ジョブ ID・fence（`SignNonceBinding`）に結び付いた保存形式でしか外に出ない。
   `PersistedSignNonce::open(bytes, &expected)` → `ConsumedSignNonce`（公開のコンストラクタなし、`Clone` なし。
@@ -76,7 +85,8 @@ zeroize）は変えていない。
   from_server)` で、封筒を開く → `ForNewDevice` から D1 由来の文脈を取り出す → 文脈の新端末の鍵 = 自分、登録 ID =
   一覧 API で知った ID、用途 = 求めた用途、セッションの全束で送り主とアカウントが同じ、用途ごとに登録と A が一つ、を
   確かめてから `reshare_new_device_finish` を呼ぶ。結果は持ち分・文脈・保存確認の binding・送り主（画面に出す）。
-  同じ束の再試行は同じ結果、同じ用途の別の登録は拒否。
+  受理した用途ごとに文脈と結果の組を覚え、再試行は同じ文脈・同じ組でなければ拒否（同じ登録 ID でも、寄与を作り直した
+  別の整合した束は拒否）。同じ用途の別の登録も拒否。
 
 ## 6. イベント署名の検証（U1-f）と A の ID への署名（U1-g）
 

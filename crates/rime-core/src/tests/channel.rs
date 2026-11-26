@@ -128,6 +128,18 @@ fn bundle(
     new_device_key: d2_key,
     known_shares: reshare::known_shares_digest(&known).unwrap(),
   };
+  bundle_for(ctx, d1_key, (d1, s1), secret)
+}
+
+/// A bundle for a given context (a fresh run: new contributions).
+fn bundle_for(
+  ctx: EnrollmentContext,
+  d1_key: &DeviceKey,
+  (d1, s1): (&PairShare, &PairShare),
+  secret: &PairingSecret,
+) -> Bundle {
+  let known = known_for(d1, &[]);
+  let d2_key = ctx.new_device_key;
   let (state, commitment) = reshare::server_commit(s1, &ctx, &known, &mut OsRng).unwrap();
   let (for_new, for_server) =
     reshare::device_start(d1, &ctx, commitment, &known, &mut OsRng).unwrap();
@@ -356,4 +368,34 @@ fn the_session_checks_d1s_context_before_finishing() {
   // Debug never shows the secret.
   let shown = format!("{session:?} {:?}", session.pairing_secret());
   assert!(!shown.contains(&hex::encode(*session.pairing_secret().to_bytes())));
+}
+
+/// Review of PR #9, (A) 3: a retry of an accepted enrollment must give the
+/// same pair. A second, consistent bundle for the same enrollment (D1 and
+/// the server ran it again with new contributions) is refused.
+#[test]
+fn a_retry_must_give_the_same_pair() {
+  let account = rand32();
+  let (a_dev, a_srv) = dkg_pair(KeyPurpose::User);
+  let k1 = DeviceKey::generate(&mut OsRng);
+  let k2 = DeviceKey::generate(&mut OsRng);
+  let mut session = PairingSession::new(&k2, &mut OsRng);
+  let secret = PairingSecret::from_bytes(session.pairing_secret().to_bytes());
+  let first = bundle(account, &k1, (&a_dev, &a_srv), k2.public_key(), &secret);
+  let rerun = bundle_for(first.ctx.clone(), &k1, (&a_dev, &a_srv), &secret);
+  let id = first.ctx.enrollment_id;
+  let opened = session
+    .open_bundle(&k2, id, KeyPurpose::User, &first.sealed, &first.from_server)
+    .unwrap();
+  assert!(matches!(
+    session.open_bundle(&k2, id, KeyPurpose::User, &rerun.sealed, &rerun.from_server),
+    Err(Error::Channel(
+      "another result for an enrollment already accepted"
+    ))
+  ));
+  // The accepted bundle itself still opens to the same pair.
+  let again = session
+    .open_bundle(&k2, id, KeyPurpose::User, &first.sealed, &first.from_server)
+    .unwrap();
+  assert_eq!(again.share.pair_id(), opened.share.pair_id());
 }

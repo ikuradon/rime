@@ -89,7 +89,7 @@ use crate::share::{KeyPurpose, PairId, PairShare, PublicKey, Role};
 use crate::storage_check::{
   self, EnrollmentBinding, ServerCheckNonce, StorageChallenge, StorageCheck,
 };
-use crate::wire::{Reader, Writer};
+use crate::wire::{Reader, Wire, Writer};
 
 /// Everything one enrollment is bound to. All fields are public; the
 /// `enrollment_id` must be fresh (random) for every attempt.
@@ -782,6 +782,7 @@ impl PreparedActivation {
       && bool::from(self.ctx_digest.ct_eq(ctx_digest))
       && self.result_pair == info.result_pair
       && self.purpose == info.purpose
+      && point::x_only(&self.group_key) == info.group_key.to_bytes()
   }
 
   fn into_share(self) -> Result<PairShare> {
@@ -1126,6 +1127,41 @@ impl ServerEnrollment {
       }
       _ => Ok(Activation::AlreadyActive(self.info.result_pair)),
     }
+  }
+
+  /// T2's record (`docs/architecture.md` 4.1): the storage form of this
+  /// record **as it will be** once `prepared` is committed (active), so the
+  /// store can write it together with [`PreparedActivation::storage_bytes`]
+  /// in one transaction, before [`ServerEnrollment::mark_stored`] makes the
+  /// share usable in memory. Nothing changes here and no share is
+  /// returned. After a restart the committed pair loads with
+  /// [`ServerEnrollment::open_stored`] on this record; if T2 does not
+  /// commit, the stored record is still the pending one.
+  ///
+  /// # Errors
+  ///
+  /// Fails unless the record is pending and `prepared` is this
+  /// enrollment's activation.
+  pub fn active_record_bytes(&self, prepared: &PreparedActivation) -> Result<Zeroizing<Vec<u8>>> {
+    let EnrollmentState::Pending(pending) = &self.state else {
+      return Err(Error::Reshare("enrollment is not pending"));
+    };
+    let ctx_digest = *pending.binding.ctx_digest();
+    if !prepared.matches(&self.info, &ctx_digest)
+      || prepared.device_share != pending.expected_device_share
+    {
+      return Err(Error::Reshare(
+        "prepared activation is for another enrollment",
+      ));
+    }
+    Self {
+      info: self.info.clone(),
+      state: EnrollmentState::Active {
+        ctx_digest,
+        device_share: pending.expected_device_share,
+      },
+    }
+    .to_bytes()
   }
 
   /// Call after the storage bytes and the active state are committed. Checks

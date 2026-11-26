@@ -81,7 +81,7 @@ impl DeviceKey {
   /// recovery kit file): `"rime" ‖ kind ‖ version ‖ secret` (the secret
   /// normalised to the even-y key, as BIP-340 uses it).
   pub fn export_secret(&self) -> Zeroizing<Vec<u8>> {
-    let mut w = Writer::new(Kind::DeviceKeySecret);
+    let mut w = Writer::new(Kind::DeviceKeySecret, EXPORT_LEN);
     let bytes = Zeroizing::new(<[u8; 32]>::from(self.key.to_bytes()));
     w.bytes(bytes.as_slice());
     w.finish()

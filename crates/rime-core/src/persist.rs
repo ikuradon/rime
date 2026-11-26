@@ -109,7 +109,7 @@ impl PersistedCheckNonce {
     challenge_id: [u8; 32],
     nonce: &ServerCheckNonce,
   ) -> Result<Self> {
-    let mut w = Writer::new(Kind::CheckNonce);
+    let mut w = Writer::new(Kind::CheckNonce, CHECK_NONCE_LEN);
     w.bytes(&enrollment_id);
     w.bytes(&challenge_id);
     write_nonce(&mut w, &nonce.nonce)?;
@@ -248,7 +248,7 @@ pub fn commit_for_job<R: RngCore + CryptoRng>(
     job_id,
     fence,
   };
-  let mut w = Writer::new(Kind::SignNonce);
+  let mut w = Writer::new(Kind::SignNonce, SIGN_NONCE_LEN);
   binding.write(&mut w);
   write_nonce(&mut w, &nonce)?;
   drop(nonce);

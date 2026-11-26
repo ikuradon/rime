@@ -38,7 +38,7 @@ use crate::device_key::DeviceKey;
 use crate::error::{Error, Result};
 use crate::nip44;
 use crate::reshare::{EnrollmentContext, ForNewDevice, ServerToNewDevice, new_device_finish};
-use crate::share::{KeyPurpose, PairShare, PublicKey};
+use crate::share::{KeyPurpose, PairId, PairShare, PublicKey};
 use crate::storage_check::EnrollmentBinding;
 use crate::wire::{HEADER_LEN, Kind, Reader, Wire, Writer};
 
@@ -176,7 +176,7 @@ pub fn seal<R: RngCore + CryptoRng>(
   rng.fill_bytes(&mut nonce);
   let sealed =
     nip44::seal_raw(&key.0, plaintext, &nonce).map_err(|_| Error::Channel("encryption"))?;
-  let mut w = Writer::new(Kind::Sealed);
+  let mut w = Writer::new(Kind::Sealed, HEADER_LEN + sealed.len());
   w.bytes(&sealed);
   Ok(SealedBox {
     sender,
@@ -228,13 +228,12 @@ pub struct OpenedBundle {
   pub sender: PublicKey,
 }
 
-/// What a session has accepted so far, per purpose.
-#[derive(Clone, Copy, Debug)]
+/// What a session has accepted so far, per purpose: the context and the
+/// resulting pair, so a retry must give exactly the same result.
+#[derive(Clone, Debug)]
 struct Accepted {
-  purpose: KeyPurpose,
-  enrollment_id: [u8; 32],
-  account: [u8; 32],
-  group_key: PublicKey,
+  ctx: EnrollmentContext,
+  pair: PairId,
   sender: PublicKey,
 }
 
@@ -284,8 +283,10 @@ impl PairingSession {
   /// `enrollment_id` and `purpose` are what this device learned from its own
   /// authenticated listing (`GET /v1/devices/self/enrollments`).
   ///
-  /// Opening the same enrollment again (a retry) gives the same result;
-  /// another enrollment for a purpose already accepted is refused.
+  /// Opening the same enrollment again (a retry) must give the same result:
+  /// the same context and the same pair. Another enrollment for a purpose
+  /// already accepted, or another (even consistent) bundle for the same
+  /// enrollment, is refused.
   ///
   /// # Errors
   ///
@@ -319,27 +320,29 @@ impl PairingSession {
     }
     let sender = sealed.sender();
     for seen in &self.accepted {
-      if seen.sender != sender || !bool::from(seen.account.ct_eq(&ctx.account)) {
+      if seen.sender != sender || !bool::from(seen.ctx.account.ct_eq(&ctx.account)) {
         return Err(Error::Channel(
           "bundles of one pairing come from one device and one account",
         ));
       }
-      if seen.purpose == purpose
-        && (seen.enrollment_id != ctx.enrollment_id || seen.group_key != ctx.group_key)
-      {
+      if seen.ctx.purpose == purpose && seen.ctx != ctx {
         return Err(Error::Channel("one enrollment per key in a pairing"));
       }
     }
     let from_server = ServerToNewDevice::from_bytes(from_server)?;
     let share = new_device_finish(&ctx, from_old, from_server)?;
-    if !self.accepted.iter().any(|a| a.purpose == purpose) {
-      self.accepted.push(Accepted {
-        purpose,
-        enrollment_id: ctx.enrollment_id,
-        account: ctx.account,
-        group_key: ctx.group_key,
+    match self.accepted.iter().find(|a| a.ctx.purpose == purpose) {
+      Some(seen) if seen.pair != share.pair_id() => {
+        return Err(Error::Channel(
+          "another result for an enrollment already accepted",
+        ));
+      }
+      Some(_) => {}
+      None => self.accepted.push(Accepted {
+        ctx: ctx.clone(),
+        pair: share.pair_id(),
         sender,
-      });
+      }),
     }
     Ok(OpenedBundle {
       binding: ctx.binding(),

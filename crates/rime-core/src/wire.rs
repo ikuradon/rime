@@ -116,7 +116,7 @@ pub trait Wire: Sized {
   /// Fails only for values that cannot exist after the checks that built
   /// them (an identity point, a FROST serialisation error).
   fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-    let mut w = Writer::new(Self::KIND);
+    let mut w = Writer::new(Self::KIND, Self::MAX_LEN);
     self.write(&mut w)?;
     Ok(w.finish())
   }
@@ -140,14 +140,20 @@ pub trait Wire: Sized {
   fn read(r: &mut Reader<'_>) -> Result<Self>;
 }
 
-/// Builds an encoding into a wiped buffer.
+/// Builds an encoding into a wiped buffer. The buffer never reallocates
+/// in place: it starts at the encoding's maximum length, and if a write
+/// would still exceed it, the bytes move into a larger new buffer and the
+/// old one is wiped before it is freed (a plain `Vec` would leave the
+/// secret part of a half-written encoding in freed memory).
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct Writer(Zeroizing<Vec<u8>>);
 
 impl Writer {
-  pub(crate) fn new(kind: Kind) -> Self {
-    let mut buf = Zeroizing::new(Vec::with_capacity(256));
+  /// A writer for an encoding of at most `max_len` bytes (header
+  /// included).
+  pub(crate) fn new(kind: Kind, max_len: usize) -> Self {
+    let mut buf = Zeroizing::new(Vec::with_capacity(max_len.max(HEADER_LEN)));
     buf.extend_from_slice(MAGIC);
     buf.push(kind as u8);
     buf.push(VERSION);
@@ -158,12 +164,30 @@ impl Writer {
     self.0
   }
 
+  /// Room for `extra` more bytes without a reallocation of the buffer
+  /// that holds what was written so far.
+  fn reserve(&mut self, extra: usize) {
+    let needed = self.0.len().saturating_add(extra);
+    if needed > self.0.capacity() {
+      let mut larger = Zeroizing::new(Vec::with_capacity(needed.max(2 * self.0.capacity())));
+      larger.extend_from_slice(&self.0);
+      // The old buffer is wiped (its whole capacity) when it is dropped here.
+      self.0 = larger;
+    }
+  }
+
   pub(crate) fn bytes(&mut self, b: &[u8]) {
+    self.reserve(b.len());
     self.0.extend_from_slice(b);
   }
 
   pub(crate) fn u8(&mut self, v: u8) {
-    self.0.push(v);
+    self.bytes(&[v]);
+  }
+
+  #[cfg(all(test, not(target_arch = "wasm32")))]
+  pub(crate) fn capacity(&self) -> usize {
+    self.0.capacity()
   }
 
   pub(crate) fn u16(&mut self, v: u16) {
@@ -439,7 +463,7 @@ impl Partial {
   ///
   /// Fails only for the identity point, which a valid partial never is.
   pub fn to_bytes(&self) -> Result<Vec<u8>> {
-    let mut w = Writer::new(Kind::EcdhPartial);
+    let mut w = Writer::new(Kind::EcdhPartial, Self::MAX_LEN);
     w.point(&self.point)?;
     w.bytes(&self.proof.serialize());
     Ok(w.finish().to_vec())

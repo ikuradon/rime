@@ -251,6 +251,9 @@ fn the_known_share_list_is_bounded_and_counted() {
   max.known_device_shares = full;
   let encoded = max.to_bytes().unwrap();
   assert_eq!(encoded.len(), ForNewDevice::MAX_LEN);
+  // Review of PR #9, (A) 4: written into a buffer sized for the largest
+  // encoding, so it never grew (no copy of the secret left behind).
+  assert_eq!(encoded.capacity(), ForNewDevice::MAX_LEN);
   ForNewDevice::from_bytes(&encoded).unwrap();
 }
 
@@ -286,4 +289,16 @@ fn commitments_refuse_bad_roles_and_points() {
   let mut point = bytes.to_vec();
   point[HEADER_LEN + 1] = 0x04;
   assert!(Commitment::from_bytes(&point).is_err());
+}
+
+/// A writer that must grow moves into a new buffer (the old one is a
+/// wiped `Zeroizing`), and the bytes are unchanged.
+#[test]
+fn a_writer_grows_into_a_new_buffer() {
+  let mut w = crate::wire::Writer::new(crate::wire::Kind::ForServer, 8);
+  let before = w.capacity();
+  w.bytes(&[7; 100]);
+  assert!(w.capacity() > before);
+  let bytes = w.finish();
+  assert_eq!(&bytes[HEADER_LEN..], &[7; 100][..]);
 }
