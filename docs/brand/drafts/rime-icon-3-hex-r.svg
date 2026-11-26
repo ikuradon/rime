@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-<title>Rime icon draft 3: R in hexagon</title>
-<rect width="512" height="512" fill="#0B1530"/>
-<path d="M425.7 354.0 L256.0 452.0 L86.3 354.0 L86.3 158.0 L256.0 60.0 L425.7 158.0Z" fill="#6CC4F0" stroke="#6CC4F0" stroke-width="16" stroke-linejoin="round"/>
-<path d="M214 338V174H278a50 50 0 0 1 0 100H214M282 274L338 338" transform="translate(-19 0)" fill="none" stroke="#0B1530" stroke-width="40" stroke-linejoin="miter" stroke-miterlimit="4"/>
-</svg>

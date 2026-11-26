@@ -60,3 +60,8 @@ dev-web:
 # Dev server for the landing page.
 dev-lp:
   pnpm --filter @rime/lp dev
+
+# Re-render the PNG icons and previews from docs/brand/*.svg (see docs/brand/README.md).
+# Installs sharp into a temp dir; it is not a repo dependency.
+brand-icons:
+  d=$(mktemp -d) && (cd "$d" && npm init -y >/dev/null && npm i sharp >/dev/null) && SHARP_DIR="$d" node scripts/brand-icons.mjs && rm -rf "$d"

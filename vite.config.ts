@@ -27,7 +27,8 @@ export default defineConfig({
       pedantic: "error",
     },
     options: { typeAware: true, typeCheck: true },
-    ignorePatterns: ["**/build/**", "**/.svelte-kit/**", "crates/**", "target/**"],
+    // scripts/ holds tooling that needs packages outside the workspace (sharp).
+    ignorePatterns: ["**/build/**", "**/.svelte-kit/**", "crates/**", "target/**", "scripts/**"],
     rules: {
       "vite-plus/prefer-vite-plus-imports": "error",
       "eslint/eqeqeq": "error",
