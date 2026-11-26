@@ -451,7 +451,7 @@ impl Database {
         pair: Some(row.get(1)?),
         at: now,
       };
-      revocations.push((random()?, self.prepare_revocation(mark)?));
+      revocations.push((random()?, self.prepare_revocation(mark, None)?));
     }
     Ok(revocations)
   }

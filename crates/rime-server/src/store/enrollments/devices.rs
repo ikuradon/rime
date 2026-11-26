@@ -303,7 +303,7 @@ impl Database {
     operation: &Id,
     mark: Tombstone,
   ) -> Result<()> {
-    let revocation = self.prepare_revocation(mark)?;
+    let revocation = self.prepare_revocation(mark, None)?;
     let tx = self.main.transaction()?;
     tx.execute(
       "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -333,8 +333,12 @@ impl Database {
     self.finish_revocation(&revocation)
   }
 
-  pub(super) fn prepare_revocation(&self, mark: Tombstone) -> Result<Revocation> {
-    let rows = self.affected_enrollments(&mark)?;
+  pub(super) fn prepare_revocation(
+    &self,
+    mark: Tombstone,
+    replacement: Option<&Id>,
+  ) -> Result<Revocation> {
+    let rows = self.affected_enrollments(&mark, replacement)?;
     let mut affected = Vec::with_capacity(rows.len());
     for row in rows {
       let public_share = if row.phase == Phase::Active {
@@ -367,15 +371,22 @@ impl Database {
     self.prune_nonces()
   }
 
-  fn affected_enrollments(&self, mark: &Tombstone) -> Result<Vec<Enrollment>> {
-    let query = format!("{LOAD} WHERE account_id = ?1 AND phase <> 'closed' AND (
+  fn affected_enrollments(
+    &self,
+    mark: &Tombstone,
+    replacement: Option<&Id>,
+  ) -> Result<Vec<Enrollment>> {
+    let query = format!(
+      "{LOAD} WHERE account_id = ?1 AND phase <> 'closed' AND (
       (recipient = ?2 AND (?3 IS NULL OR pair_id = ?3)) OR
-      (initiator = ?2 AND phase IN ('protocol', 'pending') AND source_pair IS NOT NULL AND (?3 IS NULL OR source_pair = ?3)))");
+      (initiator = ?2 AND phase IN ('protocol', 'pending') AND source_pair IS NOT NULL
+        AND (?3 IS NULL OR source_pair = ?3) AND (?4 IS NULL OR recipient <> ?4)))"
+    );
     let mut stmt = self.main.prepare(&query)?;
     Ok(
       stmt
         .query_map(
-          params![mark.account, mark.device, mark.pair],
+          params![mark.account, mark.device, mark.pair, replacement],
           Enrollment::row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?,

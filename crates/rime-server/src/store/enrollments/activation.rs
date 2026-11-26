@@ -317,7 +317,11 @@ impl Database {
         pair: None,
         at: now,
       };
-      Some((random()?, self.prepare_revocation(mark)?))
+      // The enrollment being activated still looks pending while preparing revocation.
+      Some((
+        random()?,
+        self.prepare_revocation(mark, Some(&row.recipient))?,
+      ))
     } else {
       None
     };

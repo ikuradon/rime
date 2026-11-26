@@ -4,7 +4,7 @@ use rime_core::{
   persist::{PersistedSignNonce, SignNonceBinding, commit_for_job},
   server::{
     Activation, Challenge, EnrollmentInfo, EnrollmentRegistry, LookupError, RegistryStatus,
-    accept_import,
+    TakeoverProof, accept_import,
   },
   sign::{aggregate, commit, sign_event, sign_event_id},
 };
@@ -36,7 +36,6 @@ struct Attempt {
 impl Attempt {
   async fn prepare(app: &Router, old_is_active: bool) -> Self {
     let old = DeviceKey::generate(&mut OsRng);
-    let new = DeviceKey::generate(&mut OsRng);
     let nsec = Zeroizing::new(
       nostr::prelude::Keys::generate()
         .secret_key()
@@ -50,6 +49,16 @@ impl Attempt {
       let (ticket, pair) = dkg(app, &old, KeyPurpose::Signer).await;
       activate(app, &old, &ticket, &pair).await;
     }
+    Self::prepare_import(app, old, old_a, nsec).await
+  }
+
+  async fn prepare_import(
+    app: &Router,
+    old: DeviceKey,
+    old_a: EnrollmentTicket,
+    nsec: Zeroizing<String>,
+  ) -> Self {
+    let new = DeviceKey::generate(&mut OsRng);
     create(app, &new).await;
     let new_a = start(app, &new, EnrollmentSpec::Import {}).await;
     let imported = import_nsec(
@@ -217,11 +226,13 @@ async fn takeover_checks_proof_bounds_and_old_side_cancels_during_grace() {
   let mut request = attempt.takeover.clone();
   let mut framed = URL_SAFE_NO_PAD.decode(request.proof.as_str()).unwrap();
   framed[6..].copy_from_slice(&attempt.signature);
+  TakeoverProof::from_bytes(&framed).expect("framed signature must reach the proof verifier");
   request.proof = B64::try_from(URL_SAFE_NO_PAD.encode(framed)).unwrap();
-  assert!(matches!(
-    attempt.submit(&app, &request).await.0,
-    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
-  ));
+  failure(
+    &attempt.submit(&app, &request).await,
+    StatusCode::UNPROCESSABLE_ENTITY,
+    ErrorCode::CheckFailed,
+  );
   request = attempt.takeover.clone();
   request.expires_at += 1;
   failure(
@@ -257,6 +268,74 @@ async fn takeover_checks_proof_bounds_and_old_side_cancels_during_grace() {
     ),
     0
   );
+}
+
+#[tokio::test]
+async fn active_kit_as_sole_old_device_gets_transfer_grace_and_can_cancel() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let browser = DeviceKey::generate(&mut OsRng);
+  let kit = DeviceKey::generate(&mut OsRng);
+  let nsec = Zeroizing::new(
+    nostr::prelude::Keys::generate()
+      .secret_key()
+      .to_bech32()
+      .unwrap(),
+  );
+  create(&app, &browser).await;
+  let (user, a) = imported(&app, &browser, &nsec).await;
+  activate(&app, &browser, &user, &a).await;
+  let (signer, b) = dkg(&app, &browser, KeyPurpose::Signer).await;
+  activate(&app, &browser, &signer, &b).await;
+  kits::add(
+    &app,
+    &browser,
+    &kit,
+    &(a, b),
+    DeviceKind::RecoveryKit,
+    Some(1),
+  )
+  .await;
+  let _: RevokeDeviceResponse = ok(
+    &signed(
+      &app,
+      &browser,
+      "POST",
+      &revoke_path(&browser),
+      b"{}".to_vec(),
+    )
+    .await,
+  );
+  let roster: DeviceList = ok(&signed(&app, &kit, "GET", DEVICES, vec![]).await);
+  assert_eq!(
+    roster
+      .devices
+      .iter()
+      .filter(|device| device.state == DeviceState::Active)
+      .map(|device| (device.device_key.clone(), device.kind))
+      .collect::<Vec<_>>(),
+    [(key_id(&kit), DeviceKind::RecoveryKit)]
+  );
+  let attempt = Attempt::prepare_import(&app, browser, user, nsec).await;
+  attempt.ready(&app).await;
+  let ticket: TakeoverTicket = ok(&attempt.submit(&app, &attempt.takeover).await);
+  assert_eq!(ticket.transfer.effective_at, NOW + GRACE);
+  assert_eq!(
+    attempt.complete(&app, NOW).await.state,
+    TransferState::Pending
+  );
+  let list: TransferList = ok(&signed(&app, &kit, "GET", "/v1/transfers", vec![]).await);
+  assert_eq!(
+    list.outgoing.as_slice(),
+    std::slice::from_ref(&ticket.transfer)
+  );
+  let cancel = format!(
+    "/v1/transfers/{}/cancel",
+    ticket.transfer.transfer_id.as_str()
+  );
+  let cancelled: TransferInfo = ok(&signed(&app, &kit, "POST", &cancel, vec![]).await);
+  assert_eq!(cancelled.state, TransferState::Cancelled);
+  assert_eq!(attempt.status(&app, NOW).await, cancelled);
 }
 
 #[tokio::test]

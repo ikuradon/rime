@@ -43,7 +43,7 @@ fn ledger(list: &DeviceList, purpose: KeyPurpose) -> Vec<[u8; 33]> {
     .collect()
 }
 
-async fn add(
+pub(super) async fn add(
   app: &Router,
   source: &DeviceKey,
   new: &DeviceKey,
@@ -163,7 +163,8 @@ async fn kit_generations_preserve_existing_grace_and_allow_pending_and_cancelled
   let recovered = DeviceKey::generate(&mut OsRng);
   add(&app, &k1, &recovered, &first, DeviceKind::Browser, None).await;
   files.clock.set(NOW + 5);
-  add(&app, &k2, &k3, &second, DeviceKind::RecoveryKit, Some(3)).await;
+  let third = add(&app, &k2, &k3, &second, DeviceKind::RecoveryKit, Some(3)).await;
+  assert_replacement_can_recover(&app, &k3, &third).await;
   let roster = list(&app, &recovered, NOW).await;
   assert_eq!(roster.current_kit_generation, Some(3));
   assert_eq!(member(&roster, &k1).revocation_at, Some(NOW + GRACE));
@@ -196,6 +197,30 @@ async fn kit_generations_preserve_existing_grace_and_allow_pending_and_cancelled
     &k1,
     &DeviceKey::generate(&mut OsRng),
     &first,
+    DeviceKind::Browser,
+    None,
+  )
+  .await;
+}
+
+async fn assert_replacement_can_recover(
+  app: &Router,
+  kit: &DeviceKey,
+  pairs: &(DeviceDkg, DeviceDkg),
+) {
+  let roster = list(app, kit, NOW).await;
+  let entry = member(&roster, kit);
+  assert_eq!(entry.pairs.len(), 2);
+  for (purpose, pair) in [(KeyPurpose::User, &pairs.0), (KeyPurpose::Signer, &pairs.1)] {
+    assert!(entry.pairs.iter().any(|entry| entry.purpose == purpose
+      && entry.state == PairState::Active
+      && entry.pair_id.to_bytes() == pair.share.pair_id().to_bytes()));
+  }
+  add(
+    app,
+    kit,
+    &DeviceKey::generate(&mut OsRng),
+    pairs,
     DeviceKind::Browser,
     None,
   )
