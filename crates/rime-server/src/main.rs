@@ -1,10 +1,17 @@
 //! Entry point of the Rime server binary.
 
-use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+  collections::BTreeSet, ffi::OsString, io::Write as _, net::SocketAddr, path::PathBuf, sync::Arc,
+};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, bail};
 use nostr::prelude::PublicKey;
-use rime_server::relay::{RelayConfig, RelayPolicy};
+use rime_server::{
+  api::Api,
+  config::{REGISTRATION_ENV, registration},
+  relay::{RelayConfig, RelayPolicy},
+  store::{Clock as _, Store, SystemClock},
+};
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 
@@ -20,9 +27,19 @@ struct FileConfig {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
   tracing_subscriber::fmt()
+    .with_writer(std::io::stderr)
     .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
     .init();
 
+  let command: Vec<_> = std::env::args_os().skip(1).collect();
+  if !command.is_empty() {
+    return administer(&command).await;
+  }
+  let registration = match std::env::var(REGISTRATION_ENV) {
+    Ok(value) => registration(Some(&value))?,
+    Err(std::env::VarError::NotPresent) => registration(None)?,
+    Err(std::env::VarError::NotUnicode(_)) => bail!("invalid REGISTRATION"),
+  };
   let addr: SocketAddr = std::env::var("RIME_ADDR")
     .unwrap_or_else(|_| DEFAULT_ADDR.to_owned())
     .parse()
@@ -32,6 +49,15 @@ async fn main() -> anyhow::Result<()> {
     tracing::warn!("signers_only relay has an empty signer_keys list");
   }
   let router = rime_server::router_with_relay(config.relay, Arc::new(config.signer_keys), None)?;
+  let api = Api::new(
+    open_store()?,
+    Arc::new(SystemClock),
+    required("RIME_PUBLIC_ORIGIN")?,
+    registration,
+    required("RIME_VAPID_PUBLIC_KEY")?,
+    required("RIME_RELAY_URL")?,
+  )?;
+  let router = api.attach(router);
 
   let listener = tokio::net::TcpListener::bind(addr)
     .await
@@ -48,6 +74,57 @@ async fn main() -> anyhow::Result<()> {
   .with_graceful_shutdown(shutdown_signal())
   .await
   .context("server error")
+}
+
+fn required(name: &str) -> anyhow::Result<String> {
+  std::env::var(name)
+    .ok()
+    .filter(|s| !s.is_empty())
+    .with_context(|| format!("{name} is required"))
+}
+
+fn open_store() -> anyhow::Result<Store> {
+  let directory =
+    std::env::var_os("RIME_DATA_DIR").map_or_else(|| PathBuf::from("rime-data"), PathBuf::from);
+  let key = std::env::var_os("RIME_MASTER_KEY_FILE").context("RIME_MASTER_KEY_FILE is required")?;
+  Store::open(&directory, &PathBuf::from(key))
+}
+
+async fn administer(command: &[OsString]) -> anyhow::Result<()> {
+  let clock = SystemClock;
+  let message = match command {
+    [verb, action] if verb == "invite" && action == "create" => {
+      open_store()?
+        .create_invite(clock.now() + 24 * 60 * 60)
+        .await?
+    }
+    [verb, path] if verb == "backup" => {
+      open_store()?
+        .backup(PathBuf::from(path), clock.now())
+        .await?;
+      "Backup saved. Retain for 30 days.".into()
+    }
+    [verb, action] if verb == "restore" && action == "confirm" => {
+      if open_store()?.confirm_restore().await? {
+        "Restore confirmed. Any unresolved operations and isolated scopes remain closed.".into()
+      } else {
+        "No restore to confirm.".into()
+      }
+    }
+    [verb, action] if verb == "keys" && action == "rotate" => {
+      open_store()?.rotate_keys(Arc::new(clock)).await?;
+      "Key rotation complete. Older keys overlap for 30 days.".into()
+    }
+    [verb, action] if verb == "keys" && action == "retire" => {
+      let retired = open_store()?.retire_keys(clock.now()).await?;
+      format!("Retired {retired} key version(s).")
+    }
+    _ => bail!(
+      "usage: rime-server [invite create | backup PATH | restore confirm | keys rotate | keys retire]"
+    ),
+  };
+  writeln!(std::io::stdout().lock(), "{message}")?;
+  Ok(())
 }
 
 fn load_config() -> anyhow::Result<FileConfig> {

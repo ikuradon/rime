@@ -1,0 +1,331 @@
+//! Dedicated SQLite writer and administrative commands.
+
+mod accounts;
+mod recovery;
+mod secrets;
+
+use std::{
+  fs::{File, OpenOptions},
+  os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+  path::{Path, PathBuf},
+  sync::{Arc, mpsc},
+  thread::{self, JoinHandle},
+};
+
+use anyhow::{Context as _, Result, ensure};
+use rusqlite::{Connection, OptionalExtension as _, params};
+use tokio::sync::{mpsc as async_mpsc, oneshot};
+
+use crate::kms::{FileKeys, random};
+
+pub(crate) use accounts::{AccountInput, CreateLimits, Device, Operation, hash};
+pub use recovery::{CounterKind, CounterUpdate, Scope, Tombstone};
+pub use secrets::NonceGuard;
+
+/// Stable random IDs used by the SQL store.
+pub type Id = [u8; 32];
+
+/// Clock shared by authentication, registration and administrative commands.
+pub trait Clock: Send + Sync {
+  /// The current Unix time in seconds.
+  fn now(&self) -> u64;
+}
+
+/// The system wall clock.
+#[derive(Debug)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+  fn now(&self) -> u64 {
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .unwrap_or_default()
+      .as_secs()
+  }
+}
+
+type Job = Box<dyn FnOnce(&mut Database) + Send>;
+
+struct Worker {
+  sender: Option<async_mpsc::Sender<Job>>,
+  thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+  fn drop(&mut self) {
+    drop(self.sender.take());
+    if let Some(thread) = self.thread.take() {
+      let _ = thread.join();
+    }
+  }
+}
+
+/// Client for the serialized SQLite writer. Clones share one queue and lock.
+#[derive(Clone)]
+pub struct Store(Arc<Worker>);
+
+impl std::fmt::Debug for Store {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Store").finish_non_exhaustive()
+  }
+}
+
+impl Store {
+  /// Acquires the process lock and reconciles the data directory before returning.
+  /// # Errors
+  /// Returns an error if exclusive access, migrations, or startup reconciliation fail.
+  pub fn open(directory: &Path, master_key: &Path) -> Result<Self> {
+    let directory = directory.to_owned();
+    let master_key = master_key.to_owned();
+    let (sender, mut queue) = async_mpsc::channel::<Job>(128);
+    let (ready, started) = mpsc::sync_channel(0);
+    let thread = thread::Builder::new()
+      .name("rime-sqlite".into())
+      .spawn(move || match Database::open(&directory, &master_key) {
+        Ok(mut db) => {
+          if ready.send(Ok(())).is_ok() {
+            while let Some(job) = queue.blocking_recv() {
+              job(&mut db);
+            }
+          }
+        }
+        Err(error) => {
+          let _ = ready.send(Err(error));
+        }
+      })?;
+    started
+      .recv()
+      .context("SQLite writer failed during startup")??;
+    Ok(Self(Arc::new(Worker {
+      sender: Some(sender),
+      thread: Some(thread),
+    })))
+  }
+
+  pub(crate) async fn run<T: Send + 'static>(
+    &self,
+    work: impl FnOnce(&mut Database) -> Result<T> + Send + 'static,
+  ) -> Result<T> {
+    let (reply, response) = oneshot::channel();
+    self
+      .0
+      .sender
+      .as_ref()
+      .context("SQLite writer is closed")?
+      .send(Box::new(move |db| {
+        let _ = reply.send(work(db));
+      }))
+      .await
+      .map_err(|_| anyhow::anyhow!("SQLite writer is closed"))?;
+    response
+      .await
+      .context("SQLite writer stopped before replying")?
+  }
+
+  /// Writes a consistent main database snapshot.
+  /// # Errors
+  /// Returns an error if the destination exists or creation fails.
+  pub async fn backup(&self, path: PathBuf, now: u64) -> Result<()> {
+    self.run(move |db| db.backup(&path, now)).await
+  }
+
+  /// Completes the current restore, preserving uncertain scopes and isolation.
+  /// # Errors
+  /// Returns an error if recovery fails or storage cannot be verified.
+  pub async fn confirm_restore(&self) -> Result<bool> {
+    self.run(Database::confirm_restore).await
+  }
+
+  /// Generates a single-use invite with the given inclusive expiry time.
+  /// # Errors
+  /// Returns an error if the store is restoring or the invite cannot be written.
+  pub async fn create_invite(&self, expires_at: u64) -> Result<String> {
+    self.run(move |db| db.create_invite(expires_at)).await
+  }
+
+  /// Starts or resumes key rotation.
+  /// # Errors
+  /// Returns an error if rotation is interrupted or a record cannot be rewrapped.
+  pub async fn rotate_keys(&self, clock: Arc<dyn Clock>) -> Result<()> {
+    self.run(move |db| db.rotate_keys(clock.as_ref())).await
+  }
+
+  /// Removes unused expired key versions.
+  /// # Errors
+  /// Returns an error if rotation is pending or an old key is still referenced.
+  pub async fn retire_keys(&self, now: u64) -> Result<usize> {
+    self.run(move |db| db.retire_keys(now)).await
+  }
+}
+
+/// State accessible exclusively on the writer thread.
+pub(crate) struct Database {
+  main: Connection,
+  local: Connection,
+  keys: FileKeys,
+  id: Id,
+  safe_mode: bool,
+  needs_tombstone_retry: bool,
+  creation_rate: accounts::CreationRate,
+  #[cfg(test)]
+  checkpoint: fn(&str),
+  _lock: File,
+}
+
+const MAIN_MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("migrations/0001-main.sql"))];
+const LOCAL_MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("migrations/0001-local.sql"))];
+
+impl Database {
+  fn open(directory: &Path, master_key: &Path) -> Result<Self> {
+    std::fs::DirBuilder::new()
+      .recursive(true)
+      .mode(0o700)
+      .create(directory)?;
+    let lock = OpenOptions::new()
+      .write(true)
+      .create(true)
+      .truncate(false)
+      .mode(0o600)
+      .open(directory.join("rime.lock"))
+      .context("open data directory lock")?;
+    lock
+      .try_lock()
+      .context("data directory is already locked")?;
+    let main_path = directory.join("main.db");
+    let local_path = directory.join("local.db");
+    let main_exists = main_path.try_exists()?;
+    let local_exists = local_path.try_exists()?;
+    ensure!(
+      !main_exists || local_exists,
+      "local.db is missing; ratchet recovery requires operator intervention"
+    );
+    let keys = FileKeys::load(master_key)?;
+    // Create local first so a first-boot interruption cannot simulate ratchet loss.
+    let mut local = open_sqlite(&local_path)?;
+    migrate(&mut local, LOCAL_MIGRATIONS).context("local migration failed")?;
+    let mut main = open_sqlite(&main_path)?;
+    migrate(&mut main, MAIN_MIGRATIONS).context("main migration failed")?;
+    let id = initialize_identity(&main, &local, directory)?;
+    let mut db = Self {
+      main,
+      local,
+      keys,
+      id,
+      safe_mode: false,
+      needs_tombstone_retry: false,
+      creation_rate: accounts::CreationRate::default(),
+      _lock: lock,
+      #[cfg(test)]
+      checkpoint: |_| {},
+    };
+    db.reconcile()?;
+    Ok(db)
+  }
+
+  pub(crate) fn in_safe_mode(&self) -> bool {
+    self.safe_mode
+  }
+
+  #[cfg(test)]
+  fn at(&self, stage: &str) {
+    (self.checkpoint)(stage);
+  }
+}
+
+fn open_sqlite(path: &Path) -> Result<Connection> {
+  OpenOptions::new()
+    .write(true)
+    .create(true)
+    .truncate(false)
+    .mode(0o600)
+    .open(path)?;
+  let connection = Connection::open(path)?;
+  connection.pragma_update(None, "journal_mode", "WAL")?;
+  let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+  ensure!(mode == "wal", "SQLite WAL mode is required");
+  connection.pragma_update(None, "synchronous", "FULL")?;
+  connection.pragma_update(None, "foreign_keys", "ON")?;
+  connection.pragma_update(None, "secure_delete", "ON")?;
+  Ok(connection)
+}
+
+fn migrate(connection: &mut Connection, migrations: &[(u32, &str)]) -> Result<()> {
+  connection.execute_batch(
+    "CREATE TABLE IF NOT EXISTS schema_migrations (number INTEGER PRIMARY KEY) STRICT",
+  )?;
+  for &(number, sql) in migrations {
+    let tx = connection.transaction()?;
+    let exists = tx.query_row(
+      "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE number = ?1)",
+      [number],
+      |r| r.get::<_, bool>(0),
+    )?;
+    if !exists {
+      tx.execute_batch(sql)?;
+      tx.execute("INSERT INTO schema_migrations VALUES (?1)", [number])?;
+    }
+    tx.commit()?;
+  }
+  Ok(())
+}
+
+fn initialize_identity(main: &Connection, local: &Connection, directory: &Path) -> Result<Id> {
+  let main_id: Option<Id> = main
+    .query_row("SELECT id FROM store_identity", [], |r| r.get(0))
+    .optional()?;
+  let local_id: Option<(Id, bool)> = local
+    .query_row("SELECT id, initialized FROM store_identity", [], |r| {
+      Ok((r.get(0)?, r.get(1)?))
+    })
+    .optional()?;
+  let id = match (main_id, local_id) {
+    (Some(a), Some((b, _))) if a == b => a,
+    (None, Some((id, false))) => {
+      main.execute("INSERT INTO store_identity VALUES (1, ?1)", params![id])?;
+      id
+    }
+    (None, None) => {
+      // The schema may exist following an interrupted migration. No initialized peers exist.
+      let id: Id = random()?;
+      local.execute("INSERT INTO store_identity VALUES (1, ?1, 0)", params![id])?;
+      main.execute("INSERT INTO store_identity VALUES (1, ?1)", params![id])?;
+      id
+    }
+    _ => {
+      anyhow::bail!("database identities disagree; ratchet recovery requires operator intervention")
+    }
+  };
+  if !local_id.is_some_and(|(_, initialized)| initialized) {
+    local.execute(
+      "UPDATE store_identity SET initialized = 1 WHERE singleton = 1",
+      [],
+    )?;
+    File::open(directory)?.sync_all()?;
+  }
+  Ok(id)
+}
+
+fn sequence(connection: &Connection) -> Result<i64> {
+  Ok(connection.query_row(
+    "SELECT commit_seq FROM store_state WHERE singleton = 1",
+    [],
+    |r| r.get(0),
+  )?)
+}
+
+fn record_commit(tx: &Connection, operation: &Id) -> Result<i64> {
+  let seq: i64 = tx.query_row(
+    "UPDATE store_state SET commit_seq = commit_seq + 1 WHERE singleton = 1 RETURNING commit_seq",
+    [],
+    |r| r.get(0),
+  )?;
+  tx.execute(
+    "INSERT INTO applied_ops VALUES (?1, ?2)",
+    params![operation, seq],
+  )?;
+  Ok(seq)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;

@@ -5,9 +5,13 @@
 //! kind 24133 events. The interfaces between its parts are in [`ports`], the
 //! registration switch in [`config`] (see `docs/architecture.md`).
 
+pub mod api;
+mod auth;
 pub mod config;
+pub mod kms;
 pub mod ports;
 pub mod relay;
+pub mod store;
 
 use std::{collections::BTreeSet, sync::Arc};
 

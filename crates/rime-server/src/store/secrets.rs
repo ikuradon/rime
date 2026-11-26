@@ -1,0 +1,347 @@
+use anyhow::{Context as _, Result, ensure};
+use rime_core::Zeroizing;
+use rusqlite::{Connection, OptionalExtension as _, params};
+
+use super::{Clock, Database, Id, Scope, Store};
+use crate::kms::{Binding, FileKeys, KeyProvider, envelope_version, random};
+
+const RECORDS: &str = "sealed_records";
+const NONCES: &str = "secret_nonces";
+
+/// State to recheck on the writer immediately before consuming a one-use nonce.
+#[derive(Clone, Debug)]
+pub struct NonceGuard {
+  /// Recovery epoch observed when the attempt was created.
+  pub epoch: Option<Id>,
+  /// Scopes required by the attempt, including all affected accounts.
+  pub scopes: Vec<Scope>,
+  /// Account, device and source pair whose tombstones would close the attempt.
+  pub source: Option<(Id, Id, Id)>,
+}
+
+impl Store {
+  /// Returns the epoch to bind new leases or challenges to. A restore changes it.
+  /// # Errors
+  /// The store is restoring or SQLite is unavailable.
+  pub async fn nonce_epoch(&self) -> Result<Option<Id>> {
+    self.run(|db| db.nonce_epoch()).await
+  }
+
+  /// Publishes a new ID and encrypted one-use nonce for the target and purpose.
+  /// # Errors
+  /// Returns an error if the guard fails or either durable write fails.
+  pub async fn issue_nonce(
+    &self,
+    target: Id,
+    purpose: String,
+    guard: NonceGuard,
+    value: Zeroizing<Vec<u8>>,
+  ) -> Result<Id> {
+    self
+      .run(move |db| db.issue_nonce(&target, &purpose, &guard, &value))
+      .await
+  }
+
+  /// Durably consumes a matching nonce before yielding its plaintext once.
+  /// # Errors
+  /// Returns an error if the attempt is closed, stale, already used or unavailable.
+  pub async fn consume_nonce(
+    &self,
+    target: Id,
+    purpose: String,
+    id: Id,
+    guard: NonceGuard,
+  ) -> Result<Zeroizing<Vec<u8>>> {
+    self
+      .run(move |db| db.consume_nonce(&target, &purpose, &id, &guard))
+      .await
+  }
+
+  /// Stores an encrypted value bound to this record ID and purpose.
+  /// # Errors
+  /// The store is restoring, or wrapping or committing the record fails.
+  pub async fn write_secret(
+    &self,
+    id: Id,
+    purpose: String,
+    value: Zeroizing<Vec<u8>>,
+  ) -> Result<()> {
+    self
+      .run(move |db| {
+        ensure!(
+          !db.in_safe_mode(),
+          "secret writes unavailable during restore"
+        );
+        let envelope = db.keys.seal(
+          Binding {
+            table: RECORDS,
+            id: &id,
+            purpose: &purpose,
+          },
+          &value,
+        )?;
+        db.main.execute(
+          "INSERT INTO sealed_records VALUES (?1, ?2, ?3)
+         ON CONFLICT (id, purpose) DO UPDATE SET envelope = excluded.envelope",
+          params![id, purpose, envelope],
+        )?;
+        Ok(())
+      })
+      .await
+  }
+
+  /// Opens a stored secret with the supplied record ID and purpose.
+  /// # Errors
+  /// The store is restoring or the row cannot be read and authenticated.
+  pub async fn read_secret(&self, id: Id, purpose: String) -> Result<Zeroizing<Vec<u8>>> {
+    self
+      .run(move |db| {
+        ensure!(
+          !db.in_safe_mode(),
+          "secret reads unavailable during restore"
+        );
+        let envelope: Vec<u8> = db.main.query_row(
+          "SELECT envelope FROM sealed_records WHERE id = ?1 AND purpose = ?2",
+          params![id, purpose],
+          |r| r.get(0),
+        )?;
+        db.keys.open(
+          Binding {
+            table: RECORDS,
+            id: &id,
+            purpose: &purpose,
+          },
+          &envelope,
+        )
+      })
+      .await
+  }
+}
+
+impl Database {
+  pub(super) fn nonce_epoch(&self) -> Result<Option<Id>> {
+    ensure!(
+      !self.in_safe_mode(),
+      "nonce operations unavailable during restore"
+    );
+    Ok(
+      self
+        .main
+        .query_row("SELECT nonce_epoch FROM store_state", [], |r| r.get(0))?,
+    )
+  }
+
+  fn check_nonce_guard(&self, guard: &NonceGuard) -> Result<()> {
+    ensure!(
+      self.nonce_epoch()? == guard.epoch && !self.scopes_closed(&guard.scopes)?,
+      "nonce attempt is closed"
+    );
+    if let Some((account, device, pair)) = guard.source {
+      ensure!(
+        !self.pair_revoked(&account, &device, &pair)?,
+        "nonce source is revoked"
+      );
+    }
+    Ok(())
+  }
+
+  pub(super) fn issue_nonce(
+    &mut self,
+    target: &Id,
+    purpose: &str,
+    guard: &NonceGuard,
+    value: &[u8],
+  ) -> Result<Id> {
+    self.check_nonce_guard(guard)?;
+    let id: Id = random()?;
+    let envelope = self.keys.seal(
+      Binding {
+        table: NONCES,
+        id: &id,
+        purpose,
+      },
+      value,
+    )?;
+    let previous: Option<Id> = self
+      .main
+      .query_row(
+        "SELECT nonce_id FROM nonce_refs WHERE target = ?1 AND purpose = ?2",
+        params![target, purpose],
+        |r| r.get(0),
+      )
+      .optional()?;
+    self.local.execute(
+      "INSERT INTO secret_nonces (id, purpose, envelope) VALUES (?1, ?2, ?3)",
+      params![id, purpose, envelope],
+    )?;
+    self.main.execute(
+      "INSERT INTO nonce_refs VALUES (?1, ?2, ?3, 0)
+       ON CONFLICT (target, purpose) DO UPDATE SET nonce_id = excluded.nonce_id, consumed = 0",
+      params![target, purpose, id],
+    )?;
+    if let Some(previous) = previous {
+      self
+        .local
+        .execute("DELETE FROM secret_nonces WHERE id = ?1", [previous])?;
+    }
+    Ok(id)
+  }
+
+  pub(super) fn consume_nonce(
+    &mut self,
+    target: &Id,
+    purpose: &str,
+    id: &Id,
+    guard: &NonceGuard,
+  ) -> Result<Zeroizing<Vec<u8>>> {
+    self.check_nonce_guard(guard)?;
+    let matches = self.main.query_row(
+      "SELECT EXISTS (SELECT 1 FROM nonce_refs
+       WHERE target = ?1 AND purpose = ?2 AND nonce_id = ?3 AND consumed = 0)",
+      params![target, purpose, id],
+      |r| r.get::<_, bool>(0),
+    )?;
+    ensure!(matches, "nonce attempt is closed");
+
+    let deleted = self.delete_nonce(id, purpose);
+
+    #[cfg(test)]
+    self.at("nonce_local_committed");
+
+    let changed = self.main.execute(
+      "UPDATE nonce_refs SET consumed = 1 WHERE target = ?1 AND purpose = ?2 AND nonce_id = ?3 AND consumed = 0",
+      params![target, purpose, id],
+    )?;
+    #[cfg(test)]
+    self.at("nonce_main_committed");
+    ensure!(changed == 1, "nonce attempt is closed");
+    let envelope = deleted?.context("nonce attempt is closed")?;
+    self.keys.open(
+      Binding {
+        table: NONCES,
+        id,
+        purpose,
+      },
+      &envelope,
+    )
+  }
+
+  fn delete_nonce(&mut self, id: &Id, purpose: &str) -> Result<Option<Vec<u8>>> {
+    // The durable burning mark prevents fallback to a usable row if deletion fails.
+    let claim = self.local.transaction()?;
+    let claimed = claim.execute(
+      "UPDATE secret_nonces SET burning = 1 WHERE id = ?1 AND purpose = ?2 AND burning = 0",
+      params![id, purpose],
+    )?;
+    #[cfg(test)]
+    (self.checkpoint)("before_nonce_commit");
+    claim.commit()?;
+    if claimed != 1 {
+      return Ok(None);
+    }
+    #[cfg(test)]
+    self.at("nonce_burning");
+
+    let tx = self.local.transaction()?;
+    let envelope = tx.query_row(
+      "DELETE FROM secret_nonces WHERE id = ?1 AND purpose = ?2 AND burning = 1 RETURNING envelope",
+      params![id, purpose], |r| r.get(0),
+    ).optional()?;
+    tx.commit()?;
+    Ok(envelope)
+  }
+
+  pub(super) fn prune_nonces(&mut self) -> Result<()> {
+    self
+      .local
+      .execute("DELETE FROM secret_nonces WHERE burning = 1", [])?;
+    let rows = {
+      let mut stmt = self
+        .local
+        .prepare("SELECT id, purpose FROM secret_nonces")?;
+      stmt
+        .query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let tx = self.local.transaction()?;
+    for (id, purpose) in rows {
+      let referenced = self.main.query_row(
+        "SELECT EXISTS (SELECT 1 FROM nonce_refs WHERE nonce_id = ?1 AND purpose = ?2 AND consumed = 0)",
+        params![id, purpose], |r| r.get::<_, bool>(0),
+      )?;
+      if !referenced {
+        tx.execute("DELETE FROM secret_nonces WHERE id = ?1", [id])?;
+      }
+    }
+    tx.commit()?;
+    Ok(())
+  }
+
+  pub(super) fn rotate_keys(&mut self, clock: &dyn Clock) -> Result<()> {
+    self.keys.begin_rotation()?;
+    #[cfg(test)]
+    self.at("key_ring_saved");
+    self.rewrap_envelopes()?;
+    self.keys.finish_rotation(clock.now())
+  }
+
+  pub(super) fn rewrap_envelopes(&mut self) -> Result<()> {
+    rewrap(&mut self.main, &self.keys, RECORDS)?;
+    #[cfg(test)]
+    self.at("key_main_rewrapped");
+    rewrap(&mut self.local, &self.keys, NONCES)
+  }
+
+  pub(super) fn retire_keys(&mut self, now: u64) -> Result<usize> {
+    require_current(&self.main, &self.keys, RECORDS)?;
+    require_current(&self.local, &self.keys, NONCES)?;
+    self.keys.retire(now)
+  }
+}
+
+type Envelope = (Id, String, Vec<u8>);
+
+fn envelopes(db: &Connection, table: &str) -> Result<Vec<Envelope>> {
+  let mut stmt = db.prepare(&format!("SELECT id, purpose, envelope FROM {table}"))?;
+  Ok(
+    stmt
+      .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+      .collect::<rusqlite::Result<_>>()?,
+  )
+}
+
+fn require_current(db: &Connection, keys: &FileKeys, table: &str) -> Result<()> {
+  for (id, purpose, envelope) in envelopes(db, table)? {
+    keys.open(
+      Binding {
+        table,
+        id: &id,
+        purpose: &purpose,
+      },
+      &envelope,
+    )?;
+    ensure!(
+      envelope_version(&envelope)? == keys.current(),
+      "old key is still in use; rotate first"
+    );
+  }
+  Ok(())
+}
+
+fn rewrap(db: &mut Connection, keys: &FileKeys, table: &str) -> Result<()> {
+  let tx = db.transaction()?;
+  let sql = format!("UPDATE {table} SET envelope = ?3 WHERE id = ?1 AND purpose = ?2");
+  for (id, purpose, envelope) in envelopes(&tx, table)? {
+    let binding = Binding {
+      table,
+      id: &id,
+      purpose: &purpose,
+    };
+    let plaintext = keys.open(binding, &envelope)?;
+    if envelope_version(&envelope)? != keys.current() {
+      tx.execute(&sql, params![id, purpose, keys.seal(binding, &plaintext)?])?;
+    }
+  }
+  tx.commit()?;
+  Ok(())
+}
