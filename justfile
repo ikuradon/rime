@@ -49,6 +49,11 @@ build-wasm:
 build-ts:
   pnpm run build
 
+# apps/web tests that need the built wasm package (run after `just build-wasm`).
+# RIME_REQUIRE_WASM=1 turns a missing package into a failure instead of a skip.
+test-web-wasm:
+  RIME_REQUIRE_WASM=1 pnpm --filter @rime/web test --reporter=verbose
+
 # Run rime-server locally (RIME_ADDR defaults to 127.0.0.1:8080).
 serve:
   cargo run -p rime-server

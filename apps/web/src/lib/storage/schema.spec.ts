@@ -1,0 +1,63 @@
+import { describe, expect, it } from "vite-plus/test";
+
+import { Connection } from "./connection.ts";
+import { SchemaOutdatedError } from "./schema-errors.ts";
+import { saveDeviceKey, loadCurrentDeviceKey } from "./device-keys.ts";
+import { loadEnrollment, saveEnrollmentContribution } from "./enrollments.ts";
+import { SCHEMA_VERSION, STORES } from "./schema.ts";
+import { readShare, writeShare } from "./share-store.ts";
+import { bytes, freshFactory, hex, openIgnoringVersionChange, tab } from "./test-support.ts";
+
+describe("schema", () => {
+  it("creates every store on first open", async () => {
+    const db = await tab(freshFactory()).db();
+    expect([...db.objectStoreNames].toSorted()).toEqual(Object.values(STORES).toSorted());
+  });
+
+  it("keeps shares, device keys and enrollments across a later schema version", async () => {
+    const factory = freshFactory();
+    const v1 = tab(factory);
+    await writeShare(v1, hex(1), bytes(1, 2));
+    await saveDeviceKey(v1, hex(2), bytes(3));
+    await saveEnrollmentContribution(v1, hex(3), { forServer: bytes(4), forNewDevice: bytes(5) });
+    v1.close();
+    const next = tab(factory, SCHEMA_VERSION + 1);
+    expect(await readShare(next, hex(1))).toEqual(bytes(1, 2));
+    expect((await loadCurrentDeviceKey(next))?.bytes).toEqual(bytes(3));
+    expect((await loadEnrollment(next, hex(3)))?.forServer).toEqual(bytes(4));
+  });
+
+  it("does not block another tab's upgrade: an open connection lets go", async () => {
+    const factory = freshFactory();
+    const old = tab(factory);
+    await writeShare(old, hex(1), bytes(1));
+    const upgraded = await tab(factory, SCHEMA_VERSION + 1).db();
+    expect(upgraded.version).toBe(SCHEMA_VERSION + 1);
+  });
+});
+
+describe("schema upgrades across old and new code", () => {
+  it("tells old code that the data is newer, instead of failing obscurely", async () => {
+    const factory = freshFactory();
+    await tab(factory, SCHEMA_VERSION + 1).db();
+    await expect(tab(factory).db()).rejects.toBeInstanceOf(SchemaOutdatedError);
+  });
+
+  it("reports a blocked upgrade while another connection stays open", async () => {
+    const factory = freshFactory();
+    // A connection that ignores `versionchange` (an old bundle).
+    const stubborn = await openIgnoringVersionChange(factory, SCHEMA_VERSION);
+    let blocked = 0;
+    const next = new Connection({
+      factory,
+      version: SCHEMA_VERSION + 1,
+      onBlocked: () => {
+        blocked += 1;
+        stubborn.close();
+      },
+    });
+    const db = await next.db();
+    expect(blocked).toBe(1);
+    expect(db.version).toBe(SCHEMA_VERSION + 1);
+  });
+});
