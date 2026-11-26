@@ -96,6 +96,7 @@ export const unions = {
     appended: { result: "appended", seq: 18 },
     behind: { result: "behind", head: 19 },
     tag_taken: { result: "tag_taken", seq: 12 },
+    rotation_required: { result: "rotation_required", member_version: 7 },
   } satisfies Variants<api.AppendSyncReply, "result">,
   PushMessage: {
     job: { type: "job", job_id: id, account_id: id, deadline: 1_790_000_120 },
@@ -135,5 +136,12 @@ export const enums = {
     revoked: true,
   } satisfies All<api.DeviceState>,
   SessionEnd: { logout: true, block: true } satisfies All<api.SessionEnd>,
+  TransferState: {
+    pending: true,
+    completed: true,
+    cancelled: true,
+    expired: true,
+  } satisfies All<api.TransferState>,
+  JobOutcomeState: { open: true, completed: true, closed: true } satisfies All<api.JobOutcomeState>,
   ClientState: { known: true, logged_out: true, blocked: true } satisfies All<api.ClientState>,
 };

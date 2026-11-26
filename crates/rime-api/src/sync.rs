@@ -85,6 +85,14 @@ pub enum AppendSyncReply {
     /// The record holding the tag.
     seq: u64,
   },
+  /// The member set changed (a device was revoked or added) and the
+  /// current epoch no longer matches it: no record is appended until a
+  /// device publishes the next epoch for `member_version`
+  /// ([`PublishEpoch`]) with its checkpoint.
+  RotationRequired {
+    /// The member set the next epoch must be sealed to.
+    member_version: u64,
+  },
 }
 
 /// `GET /v1/sync/records/after/{seq}`: the records after `seq`.
@@ -122,9 +130,28 @@ pub struct SyncKeyWrap {
   pub sealed: B64,
 }
 
-/// `POST /v1/sync/keys`: publish a new epoch, sealed to every active
-/// device (all at once, or `conflict`). `GET /v1/sync/keys/self` returns
-/// this device's wraps as [`SyncKeyWraps`].
+/// `POST /v1/sync/epochs`: publish the next epoch, sealed to every active
+/// device of `member_version` (exactly that set, or `conflict`), together
+/// with the checkpoint record that opens it (`docs/architecture.md`
+/// 4.4.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishEpoch {
+  /// Operation id.
+  pub op_id: Hex32,
+  /// The new epoch (current + 1).
+  pub epoch: u64,
+  /// The member set it is sealed to.
+  pub member_version: u64,
+  /// One wrap per active device of `member_version`.
+  pub wraps: Vec<SyncKeyWrap>,
+  /// The checkpoint: the first record of the new epoch (full state and
+  /// the live one-time tags re-made with the new tag key).
+  pub checkpoint: SyncRecord,
+}
+
+/// `GET /v1/sync/keys/self`: this device's wraps of every epoch it is a
+/// member of.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncKeyWraps {

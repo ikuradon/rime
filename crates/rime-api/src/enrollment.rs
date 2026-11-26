@@ -238,30 +238,79 @@ pub struct PendingEnrollments {
 
 /// `POST /v1/enrollments/{enrollment_id}/takeover`: the import's A is
 /// active in another account (`key_in_use`), and the importer proves that
-/// it holds the full key. The proof is a BIP-340 signature with the `nsec`
-/// over `tagged_hash("rime/import/v1/takeover", server origin, this
-/// account, enrollment id, A)` (`rime_core::import`, U1), made on the device
-/// during the import. The other account's A pairs are revoked after a
-/// delay unless an active device of that account cancels
-/// (`docs/architecture.md` 4.2).
+/// it knows the full secret key. The proof is **not** a BIP-340 signature
+/// (an A signature can also come out of the cooperative signing of a pair,
+/// `sign_event_id`): it is a `rime-core` proof of knowledge of the discrete
+/// log of A with its own transcript (`rime/import/v1/takeover`, bound to
+/// the server origin, this account, this enrollment, the import context
+/// digest and `expires_at`), made by `import_nsec` while the key is on the
+/// device (U1). See `docs/architecture.md` 4.2.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TakeoverRequest {
   /// Operation id.
   pub op_id: Hex32,
-  /// The proof.
-  pub proof: crate::Hex64,
+  /// The proof (`rime_core::import::TakeoverProof`).
+  pub proof: B64,
+  /// Until when the proof is valid (bound into the proof).
+  pub expires_at: u64,
 }
 
-/// Answer to [`TakeoverRequest`]: the import stays pending until
-/// `effective_at`, then the storage check can activate it.
+/// State of a transfer of A between accounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferState {
+  /// Waiting for `effective_at`; the old owner can cancel.
+  Pending,
+  /// Ownership moved, the new pair is active and the old A pairs are
+  /// revoked (one transaction).
+  Completed,
+  /// The old owner cancelled.
+  Cancelled,
+  /// Not completed in time (the new side's storage check was not ready, or
+  /// the owner of A changed meanwhile); nothing changed.
+  Expired,
+}
+
+/// A transfer, as both sides see it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferInfo {
+  /// The transfer.
+  pub transfer_id: Hex32,
+  /// A.
+  pub user_key: Hex32,
+  /// State.
+  pub state: TransferState,
+  /// When it was asked for.
+  pub requested_at: u64,
+  /// When it may complete (72 hours after the request, or at once if the
+  /// old account has no active device).
+  pub effective_at: u64,
+  /// When it expires if not completed (`effective_at` + 24 hours).
+  pub expires_at: u64,
+}
+
+/// Answer to [`TakeoverRequest`]: the import enrollment waits for the
+/// transfer (its own expiry is extended to the transfer's `expires_at`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TakeoverTicket {
   /// The import enrollment.
   pub enrollment_id: Hex32,
-  /// When the other account's A pairs are revoked and this import may
-  /// activate (72 hours, or at once if the other account has no active
-  /// device).
-  pub effective_at: u64,
+  /// The transfer.
+  pub transfer: TransferInfo,
+}
+
+/// `GET /v1/transfers`, by an active device: transfers of this account's A
+/// (outgoing, to cancel) and of imports into this account (incoming).
+/// `POST /v1/transfers/{transfer_id}/cancel` (old owner's active device)
+/// answers with the [`TransferInfo`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransferList {
+  /// Someone asks to take this account's A.
+  pub outgoing: Vec<TransferInfo>,
+  /// This account asks to take an A from another account.
+  pub incoming: Vec<TransferInfo>,
 }

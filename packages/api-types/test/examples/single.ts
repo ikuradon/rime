@@ -16,6 +16,15 @@ import {
   unsigned,
 } from "./common.ts";
 
+const transfer: api.TransferInfo = {
+  transfer_id: id,
+  user_key: k1,
+  state: "pending",
+  requested_at: 1_790_000_000,
+  effective_at: 1_790_259_200,
+  expires_at: 1_790_345_600,
+};
+
 const syncRecord: api.SyncRecord = {
   header: {
     account_id: id,
@@ -181,8 +190,31 @@ export const single = {
     client_generation: 0,
     sync_head: 17,
   } satisfies api.OutboundJob,
-  TakeoverRequest: { op_id: id, proof: sig } satisfies api.TakeoverRequest,
-  TakeoverTicket: { enrollment_id: id, effective_at: 1_790_259_200 } satisfies api.TakeoverTicket,
+  TakeoverRequest: {
+    op_id: id,
+    proof: blob,
+    expires_at: 1_790_003_600,
+  } satisfies api.TakeoverRequest,
+  TakeoverTicket: { enrollment_id: id, transfer } satisfies api.TakeoverTicket,
+  TransferList: {
+    outgoing: [{ ...transfer, state: "cancelled" }],
+    incoming: [transfer],
+  } satisfies api.TransferList,
+  PublishEpoch: {
+    op_id: id,
+    epoch: 3,
+    member_version: 7,
+    wraps: [{ epoch: 3, recipient_key: k3, sender_key: k1, sealed: blob }],
+    checkpoint: syncRecord,
+  } satisfies api.PublishEpoch,
+  JobOutcome: {
+    job_id: id,
+    state: "open",
+    lease_expires_at: 1_790_000_030,
+    user_signature: { event_id: id, sig },
+    response_event_id: id,
+    session_applied: false,
+  } satisfies api.JobOutcome,
   AppendSyncRecord: { op_id: id, record: syncRecord } satisfies api.AppendSyncRecord,
   SyncRecords: {
     records: [syncRecord],
@@ -236,6 +268,7 @@ export const minimal = {
     sync_head: 0,
   } satisfies api.JobClaim,
   JobCompletion: { ...single.JobCompletion, session: {} } satisfies api.JobCompletion,
+  JobOutcome: { job_id: id, state: "closed", session_applied: false } satisfies api.JobOutcome,
 };
 
 /** Further positive forms of a type, as `<Type>.<case>.json`. */

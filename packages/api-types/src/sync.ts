@@ -34,7 +34,9 @@ export type AppendSyncReply =
   /** Someone appended first: fetch, decide again, retry. */
   | { result: "behind"; head: number }
   /** A tag is already in record `seq`: what this record claims happened there. */
-  | { result: "tag_taken"; seq: number };
+  | { result: "tag_taken"; seq: number }
+  /** The member set changed: no appends until the next epoch is published. */
+  | { result: "rotation_required"; member_version: number };
 
 export interface SyncHead {
   seq: number;
@@ -55,7 +57,17 @@ export interface SyncKeyWrap {
   sealed: B64;
 }
 
-/** `POST /v1/sync/keys` (all active devices at once); `GET /v1/sync/keys/self`. */
+/** `POST /v1/sync/epochs`: the next epoch for exactly `member_version`, with its checkpoint. */
+export interface PublishEpoch {
+  op_id: Hex32;
+  epoch: number;
+  member_version: number;
+  wraps: SyncKeyWrap[];
+  /** First record of the epoch: full state and live one-time tags under the new tag key. */
+  checkpoint: SyncRecord;
+}
+
+/** `GET /v1/sync/keys/self`: this device's wraps. */
 export interface SyncKeyWraps {
   wraps: SyncKeyWrap[];
 }

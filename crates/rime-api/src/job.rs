@@ -192,13 +192,16 @@ pub enum JobStep {
     relays: Vec<String>,
   },
   /// The request was already answered by another job (the permission log
-  /// holds its dedup tag, `docs/architecture.md` 4.4.5): publish that
-  /// stored response again on this job's relays and close this job.
+  /// holds its dedup tag and the device checked that the record names the
+  /// same client, request id and request digest, `docs/architecture.md`
+  /// 4.4.5): publish that stored response again on this job's relays and
+  /// close this job. The server checks that the stored response is signed
+  /// by this job's B and `p`-tagged to this job's client (else
+  /// `bad_request`).
   Republish {
     /// Current lease.
     lease: LeaseRef,
-    /// The earlier response, by id (it must be a response of the same
-    /// account stored by the server).
+    /// The earlier response, by id.
     response_event_id: Hex32,
   },
   /// `sign_event` with A: the device's commitment and signature share
@@ -322,8 +325,10 @@ impl SessionUpdate {
 pub struct SessionBegin {
   /// [`JobClaim::client_generation`] (or [`OutboundJob::client_generation`])
   /// of the job. The server makes the client known only if the row still
-  /// has this generation and is not `blocked`; otherwise the job completes
-  /// and the row is left as it is.
+  /// has this generation and is not `blocked`; otherwise the completion is
+  /// refused with `conflict` and **nothing is published** (no success ack
+  /// for a connection that was blocked or changed meanwhile): the device
+  /// records the abort in the permission log and answers with an error.
   pub client_generation: u64,
 }
 
@@ -417,4 +422,54 @@ pub struct JobCompleted {
 pub struct JobRelease {
   /// Current lease.
   pub lease: LeaseRef,
+}
+
+/// What became of a job, whichever device ran it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutcomeState {
+  /// Not closed; `lease_expires_at` says whether someone holds it.
+  Open,
+  /// Completed: `response_event_id` is the answer.
+  Completed,
+  /// Closed without an answer (deadline, released by everyone).
+  Closed,
+}
+
+/// `GET /v1/jobs/{job_id}/outcome`, by an active device of the job's
+/// account: the server's record of a job, so that a device that finds a
+/// decision of another job in the permission log can continue, reuse its
+/// result or wait (`docs/architecture.md` 4.4.5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobOutcome {
+  /// The job.
+  pub job_id: Hex32,
+  /// Its state.
+  pub state: JobOutcomeState,
+  /// The current lease's expiry, while `open` and leased.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub lease_expires_at: Option<u64>,
+  /// The A signature fixed for it, if any (a successor job may use it
+  /// after checking the id against its own request).
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub user_signature: Option<UserSignature>,
+  /// Its response, once `completed`.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub response_event_id: Option<Hex32>,
+  /// Whether its `session` change was applied to the client row
+  /// (`begin` with a matching generation, or `end`).
+  pub session_applied: bool,
 }

@@ -46,14 +46,14 @@ pub use encoding::{B64, EncodingError, Hex, Hex32, Hex33, Hex64, no_null};
 pub use enrollment::{
   EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart, EnrollmentTicket,
   NewDeviceBundle, PendingEnrollment, PendingEnrollments, StartEnrollmentRequest, TakeoverRequest,
-  TakeoverTicket,
+  TakeoverTicket, TransferInfo, TransferList, TransferState,
 };
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use event::{NostrEvent, UnsignedNostrEvent};
 pub use job::{
-  JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobProgress, JobRelease, JobStep,
-  JobStepReply, Lease, LeaseRef, MAX_PREPARE_RELAYS, Nip46Request, OutboundJob, SessionBegin,
-  SessionEnd, SessionUpdate, StartOutboundRequest, UserSignature,
+  JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobOutcome, JobOutcomeState, JobProgress,
+  JobRelease, JobStep, JobStepReply, Lease, LeaseRef, MAX_PREPARE_RELAYS, Nip46Request,
+  OutboundJob, SessionBegin, SessionEnd, SessionUpdate, StartOutboundRequest, UserSignature,
 };
 pub use pairing::{PAIRING_URI_PREFIX, PairingInvite, SealedBox};
 pub use push::{PushKeys, PushMessage, PutPushSubscription, WebPushSubscription};
@@ -62,7 +62,7 @@ pub use session::{
   ClientSession, ClientSessionList, ClientState, EndSessionRequest, StartSessionRequest,
 };
 pub use sync::{
-  AppendSyncRecord, AppendSyncReply, SyncHead, SyncKeyWrap, SyncKeyWraps, SyncRecord,
+  AppendSyncRecord, AppendSyncReply, PublishEpoch, SyncHead, SyncKeyWrap, SyncKeyWraps, SyncRecord,
   SyncRecordHeader, SyncRecords,
 };
 

@@ -4,7 +4,7 @@
 - 目的: NIP-46 の処理、Web Push、WebApp の画面、Service Worker の自動署名、内蔵 Relay を別々のワーカーが並行して作れる
   よう、部品の境目を文書と型で決める。**後続のワーカーはこの文書だけ読めば作業を始められる**ことを目標にした（暗号の
   詳細は [`crypto-spike.md`](crypto-spike.md) と [`nsec-import.md`](nsec-import.md)）。
-- PR #5 の Codex レビュー（重要 1〜12・軽微）と再レビュー（重要 1〜7・軽微）、再々レビュー（重要 1〜3・軽微）、4 回目のレビュー（重要 1〜3）、main 取り込み後のレビュー（重要 1・軽微）、セッション管理のレビュー（重要 1〜3・軽微）を反映した。オーナーの判断（9.2）は確定し、本文に反映した。
+- PR #5 の Codex レビュー（重要 1〜12・軽微）と再レビュー（重要 1〜7・軽微）、再々レビュー（重要 1〜3・軽微）、4 回目のレビュー（重要 1〜3）、main 取り込み後のレビュー（重要 1・軽微）、セッション管理のレビュー（重要 1〜3・軽微）、オーナーの判断の反映後のレビュー（重要 1〜6）を反映した。オーナーの判断（9.2）は確定し、本文に反映した。
 - この PR で入れたコード（中身の実装は最小限）:
   - `crates/rime-api`: WebApp とサーバ間の JSON の型（Rust、serde）と、要求の署名の正規形（`auth.rs`）。
   - `packages/api-types`: 同じ型の TypeScript 版と、ずれを検出するフィクスチャ（`fixtures/` の正例・負例）、要求の
@@ -293,9 +293,15 @@ function open(
 - **U1-g A のイベント ID への署名**（サーバ側だけ）: `server::sign_event_id` と `ConsumedSignNonce`（2.2 の整理）。
   端末側の `sign_event`（イベント全体から ID と方針の検査）はそのまま。端末に ID だけへの署名の入口は足さない。
 - **U1-h 権限ログの暗号**（`sync`）: 世代の鍵（暗号化・タグ）の生成、端末鍵への封（`SyncKeyWrap`）、記録の暗号化と
-  ヘッダの署名・検証（`rime/sync/v1/header`）、一意タグの鍵付きハッシュ。JS/WASM だけで動き、WebCrypto を使わない（4.4.5）。
-- **U1 取り込みの移管の証明**: `import` で nsec を扱う間に `rime/import/v1/takeover` への BIP-340 署名を作る入口（nsec の
-  入口は増やさない、`import_nsec` の結果に含める）。
+  ヘッダの署名・検証（`rime/sync/v1/header`）、一意タグの鍵付きハッシュ、世代交代のチェックポイント（タグの作り直しと
+  状態の引き継ぎ）。JS/WASM だけで動き、WebCrypto を使わない（4.4.5）。
+- **U1 取り込みの移管の証明**（`import::TakeoverProof`）: `import_nsec` が nsec を扱う間に作る、A の秘密鍵の**知識の証明**
+  （serai `dleq` の単一生成元の証明。transcript のラベルは `rime/import/v1/takeover`、サーバの origin・移管先のアカウント・
+  登録 ID・取り込みの文脈ダイジェスト・`expires_at` を入れる）。**BIP-340 署名ではない**: A の組の協調署名（`sign_event_id`、
+  2.2）が作れるのは BIP-340 の署名（challenge = `BIP0340/challenge` のタグ付きハッシュ）だけで、この証明の challenge
+  （Blake2b の transcript）にはならない。検証器は BIP-340 の署名を受け付けない形式（別の符号化・別の challenge）にする。
+  したがって、現役の端末の持ち分を操れる相手でも、組の署名からこの証明は作れない。nsec の入口は増やさない（`import_nsec`
+  の結果に含める）。
 - `rime_core::nip46`（要求の解釈と応答の組み立て）は U5 が単独で持つ（8 章）。
 
 ## 3. 端末の保存（IndexedDB）
@@ -415,32 +421,36 @@ function open(
 
 API の一覧:
 
-| メソッドとパス                                 | 誰が                                           | 本文 → 応答                                      |
-| ---------------------------------------------- | ---------------------------------------------- | ------------------------------------------------ |
-| `GET /v1/server`                               | 誰でも（認証なし）                             | → `ServerInfo`                                   |
-| `POST /v1/accounts`                            | 新しい端末（鍵は未登録）                       | `CreateAccountRequest` → `CreateAccountResponse` |
-| `GET /v1/devices`                              | 端末                                           | → `DeviceList`                                   |
-| `POST /v1/devices/{device_key}/revoke`         | 端末                                           | `{}` → `RevokeDeviceResponse`                    |
-| `POST /v1/devices/{device_key}/revoke/cancel`  | 端末・キット                                   | `{}` → 204（遅延中のキットの失効を取り消す）     |
-| `GET /v1/devices/self/revocation`              | 失効した端末                                   | → `RevocationNotice`                             |
-| `PUT` / `DELETE /v1/devices/self/push`         | 端末                                           | `PutPushSubscription` → 204                      |
-| `GET /v1/devices/self/enrollments`             | 新しい端末（D2）                               | → `PendingEnrollments`                           |
-| `POST /v1/enrollments`                         | 端末（D1・最初の端末）                         | `StartEnrollmentRequest` → `EnrollmentTicket`    |
-| `POST /v1/enrollments/{id}/messages`           | 端末                                           | `EnrollmentMessage` → `EnrollmentReply`          |
-| `GET /v1/enrollments/{id}/new-device`          | 新しい端末（D2）                               | → `NewDeviceBundle`                              |
-| `POST /v1/jobs/{job_id}/claim`                 | 端末                                           | `JobClaimRequest` → `JobClaim`                   |
-| `POST /v1/jobs/{job_id}/steps`                 | リースを持つ端末                               | `JobStep` → `JobStepReply`                       |
-| `POST /v1/jobs/{job_id}/complete`              | リースを持つ端末                               | `JobCompletion` → `JobCompleted`                 |
-| `POST /v1/jobs/{job_id}/release`               | リースを持つ端末                               | `JobRelease` → 204                               |
-| `POST /v1/sessions`                            | 現役の端末                                     | `StartSessionRequest` → `ClientSession`          |
-| `POST /v1/sessions/end`                        | 現役の端末                                     | `EndSessionRequest` → `ClientSession`            |
-| `GET /v1/sessions`                             | 現役の端末                                     | → `ClientSessionList`                            |
-| `POST /v1/outbound`                            | 現役の端末                                     | `StartOutboundRequest` → `OutboundJob`           |
-| `POST /v1/sync/records`                        | 現役の端末                                     | `AppendSyncRecord` → `AppendSyncReply`           |
-| `GET /v1/sync/records/after/{seq}`             | 現役の端末                                     | → `SyncRecords`                                  |
-| `POST /v1/sync/keys`・`GET /v1/sync/keys/self` | 現役の端末（登録中の端末は自分の分の取得だけ） | `SyncKeyWraps`                                   |
-| `POST /v1/enrollments/{id}/takeover`           | 取り込み中の作成者                             | `TakeoverRequest` → `TakeoverTicket`             |
-| `GET /relay`（WebSocket）                      | Nostr クライアント                             | NIP-01（kind 24133 のみ）                        |
+| メソッドとパス                                | 誰が                                           | 本文 → 応答                                      |
+| --------------------------------------------- | ---------------------------------------------- | ------------------------------------------------ |
+| `GET /v1/server`                              | 誰でも（認証なし）                             | → `ServerInfo`                                   |
+| `POST /v1/accounts`                           | 新しい端末（鍵は未登録）                       | `CreateAccountRequest` → `CreateAccountResponse` |
+| `GET /v1/devices`                             | 端末                                           | → `DeviceList`                                   |
+| `POST /v1/devices/{device_key}/revoke`        | 端末                                           | `{}` → `RevokeDeviceResponse`                    |
+| `POST /v1/devices/{device_key}/revoke/cancel` | 端末・キット                                   | `{}` → 204（遅延中のキットの失効を取り消す）     |
+| `GET /v1/devices/self/revocation`             | 失効した端末                                   | → `RevocationNotice`                             |
+| `PUT` / `DELETE /v1/devices/self/push`        | 端末                                           | `PutPushSubscription` → 204                      |
+| `GET /v1/devices/self/enrollments`            | 新しい端末（D2）                               | → `PendingEnrollments`                           |
+| `POST /v1/enrollments`                        | 端末（D1・最初の端末）                         | `StartEnrollmentRequest` → `EnrollmentTicket`    |
+| `POST /v1/enrollments/{id}/messages`          | 端末                                           | `EnrollmentMessage` → `EnrollmentReply`          |
+| `GET /v1/enrollments/{id}/new-device`         | 新しい端末（D2）                               | → `NewDeviceBundle`                              |
+| `POST /v1/jobs/{job_id}/claim`                | 端末                                           | `JobClaimRequest` → `JobClaim`                   |
+| `POST /v1/jobs/{job_id}/steps`                | リースを持つ端末                               | `JobStep` → `JobStepReply`                       |
+| `POST /v1/jobs/{job_id}/complete`             | リースを持つ端末                               | `JobCompletion` → `JobCompleted`                 |
+| `POST /v1/jobs/{job_id}/release`              | リースを持つ端末                               | `JobRelease` → 204                               |
+| `POST /v1/sessions`                           | 現役の端末                                     | `StartSessionRequest` → `ClientSession`          |
+| `POST /v1/sessions/end`                       | 現役の端末                                     | `EndSessionRequest` → `ClientSession`            |
+| `GET /v1/sessions`                            | 現役の端末                                     | → `ClientSessionList`                            |
+| `POST /v1/outbound`                           | 現役の端末                                     | `StartOutboundRequest` → `OutboundJob`           |
+| `POST /v1/sync/records`                       | 現役の端末                                     | `AppendSyncRecord` → `AppendSyncReply`           |
+| `GET /v1/sync/records/after/{seq}`            | 現役の端末                                     | → `SyncRecords`                                  |
+| `POST /v1/sync/epochs`                        | 現役の端末                                     | `PublishEpoch` → `SyncHead`                      |
+| `GET /v1/sync/keys/self`                      | 現役の端末（登録中の端末は自分の分の取得だけ） | → `SyncKeyWraps`                                 |
+| `POST /v1/enrollments/{id}/takeover`          | 取り込み中の作成者                             | `TakeoverRequest` → `TakeoverTicket`             |
+| `GET /v1/transfers`                           | 現役の端末                                     | → `TransferList`                                 |
+| `POST /v1/transfers/{id}/cancel`              | 旧アカウントの現役の端末                       | `{}` → `TransferInfo`                            |
+| `GET /v1/jobs/{job_id}/outcome`               | ジョブのアカウントの現役の端末                 | → `JobOutcome`                                   |
+| `GET /relay`（WebSocket）                     | Nostr クライアント                             | NIP-01（kind 24133 のみ）                        |
 
 ### 4.2 アカウント作成と最初の鍵
 
@@ -481,15 +491,32 @@ nsec の取り込みは A の DKG の代わりに `spec: import` → `import_nse
   ない）。確定は有効化のトランザクション（4.1 の保存確認の T2）の中の一意制約で行い、先に active になった方が勝つ。
   pending の取り込みは制約に数えないので、未完了の取り込みが他人の A を占有することはない。
 - 負けた取り込みは T2 で `key_in_use` になり、pending のまま（取り消すか、下の移管を求める）。
-- **全端末を失った所有者の再登録・移管**: 所有者は元の nsec を持っている。新しいアカウントで取り込みを始め、`key_in_use`
-  になったら `POST /v1/enrollments/{id}/takeover`（`TakeoverRequest`）で、取り込みの最中に端末が nsec で作った証明
-  （`rime/import/v1/takeover` のタグ付きハッシュへの BIP-340 署名、U1）を送る。サーバは A で検証し、
-  `TakeoverTicket.effective_at`（72 時間後。旧アカウントに現役の端末がなければすぐ）を返す。その間、旧アカウントの全端末に
-  `devices_changed` を送り、旧アカウントの現役の端末は取り消せる（取り消されたら移管は失敗し、取り込みは取り消し）。期限に
-  なったら旧アカウントの A の組をすべて失効させ（旧アカウントの B とほかのデータは残る）、取り込みの保存確認を通せる。
-- 旧アカウントの最後の A の組が失効した後は、その A は空いているので、普通の取り込みでそのまま active にできる。
+- **全端末を失った所有者の再登録・移管**（重要 1・2）: 所有者は元の nsec を持っている。
+  1. 新しいアカウントで取り込みを始め、保存確認まで進める。T2 の一意制約で `key_in_use` になったら、その取り込みは
+     **移管待ち**になる（pending のまま。登録の期限は移管の `expires_at` まで延びる）。保存確認の検証を通った `Prepared` は
+     暗号化して「移管待ちの持ち分」として保存し、まだ active にしない。
+  2. 端末は `POST /v1/enrollments/{id}/takeover`（`TakeoverRequest`）で、`import_nsec` が作った**知識の証明**
+     （`TakeoverProof`、2.4。BIP-340 署名ではない）を送る。サーバは証明を A と、自分の origin・この登録・この取り込みの文脈
+     ダイジェスト・`expires_at` に対して検証し、**移管の記録**（`TransferInfo`: `pending`、`effective_at` = 72 時間後（旧
+     アカウントに現役の端末がなければすぐ）、`expires_at` = `effective_at` + 24 時間）を作る。記録には、その時点の A の
+     **所有の版**（A がどのアカウントに属するかの行の版。所有が変わるたびに +1）と、移管待ちの持ち分の登録 ID を結び付ける。
+  3. 旧アカウントには `devices_changed` を送る。旧アカウントの現役の端末は `GET /v1/transfers` で `outgoing` の移管を見て、
+     `POST /v1/transfers/{id}/cancel` で取り消せる（取り消されたら移管は `cancelled`、取り込みは取り消し）。
+  4. **確定は一つのトランザクション**（`effective_at` 以降、`expires_at` まで、新側の端末の要求か期限のタイマーで）: 条件
+     「移管が `pending`、A の所有の版が記録のまま（途中で A が解放されたり別のアカウントに移ったりしていない）、移管待ちの持ち分の
+     登録がまだ pending で取り消されていない」を確かめ、(1) A の所有を新しいアカウントに移し、(2) 移管待ちの持ち分を保存して新しい
+     組を active にし（`mark_stored`）、(3) 旧アカウントの A の組をすべて失効させ（4.6 の削除を含む）、(4) 移管を `completed` に
+     する。条件が崩れていたら何も変えず `expired`。新側が期限までに確定できなければ（保存確認がまだ・失敗）`expired` で、
+     旧アカウントは何も失わない。
+  5. 旧アカウントの B とほかのデータは残る。
+- 旧アカウントの最後の A の組が失効した後は、その A は空いているので、普通の取り込みでそのまま active にできる（古い移管の
+  記録は所有の版が違うので、その後の所有者には効かない）。
 - nsec を知る人は誰でも移管を求められる（取り込みの限界、`nsec-import.md` 2 章）。旧アカウントの利用者が取り消せる 72 時間が
   唯一の防御で、両者が nsec を持つなら鍵は漏れている（新しい鍵への移行を勧める）。
+- 受け入れ試験（U3・U1）: 組の協調署名（`sign_event_id`）で作った署名が移管の証明として拒否されること。移管待ちの間に旧側が
+  取り消せること。新側の保存確認が間に合わないとき旧側が何も失わないこと。A が途中で解放され別のアカウントに移ったとき、
+  古い移管が新しい所有者に効かないこと。確定のトランザクションの途中で止めても、所有・新しい組・旧い組の失効が揃って
+  起きるか、どれも起きないこと。
 
 ### 4.3 Web Push の購読
 
@@ -614,32 +641,79 @@ sequenceDiagram
   封をして（端末鍵同士の ECDH、`SyncKeyWrap`）サーバに置く。新しい端末にはペアリングの封筒（4.5）で渡す。端末を失効させたら
   新しい世代を作り、残る端末に封をし直す（失効した端末は以後の記録を読めない）。記録の暗号化は NIP-44 v2 と同じ形
   （ChaCha20 + HMAC-SHA256）で、**JS/WASM（rime-core）の暗号だけ**を使う。iOS はロック中に WebCrypto の暗号化データを
-  復号できないので、WebCrypto の非エクスポート鍵は使わない。受け取った権限は端末内の IndexedDB に**平文で**持ち（秘密を扱う
-  オリジンの中、3 章）、ロック中の Service Worker でも読める。
+  復号できないので、WebCrypto の非エクスポート鍵は使わない。受け取った権限は端末内の IndexedDB に**平文で**持つ（秘密を扱う
+  オリジンの中、3 章）。
+- **ロック中の iPhone（実機の結果待ち）**: ロック中に Service Worker が起き、IndexedDB を読み、鍵の封を開け、最新のログを
+  取り寄せて検証し、リースの期限内に完了できるかは、それぞれ別の条件で、まだ実機で確かめていない（`apps/ios-probe`、
+  `docs/ios-probe.md` の別作業）。この節の「ロック中でも読める」は**その実機試験の合格条件**として扱う。どこかで失敗したら
+  （起きない・読めない・最新を取れない・時間が足りない）、端末は**古い権限で署名しない**: リースを `release` するか、通知で
+  利用者に確認を求める（開いたアプリで最新にしてから判断する）。
 - **追記の条件**（サーバが保証する一回性）: `POST /v1/sync/records` は、`seq` = 今の head + 1 かつ `prev_hash` = head の
-  ハッシュで、一意タグがどれもまだログにないときだけ追記する（一つの条件付き更新）。結果は `appended`・`behind`（誰かが先に
-  追記した。取り直して判断し直す）・`tag_taken`（その一回性はもう使われた。その記録を読む）。サーバはヘッダの署名を書いた
+  ハッシュで、記録の `epoch` が今の世代で、一意タグがどれもまだログにない（**どの世代の**タグとも重ならない）ときだけ追記する
+  （一つの条件付き更新）。結果は `appended`・`behind`（誰かが先に追記した。取り直して判断し直す）・`tag_taken`（その一回性は
+  もう使われた。その記録を読む）・`rotation_required`（次の世代が要る。下）。サーバはヘッダの署名を書いた
   端末の鍵で検証し、書いた端末がそのアカウントの現役の端末であることを確かめる。追記のたびに全端末に `PushMessage::Sync`。
+- **世代交代**（重要 3）: 一回性のタグは世代のタグの鍵で作るので、世代が変わると同じ要求 ID・同じ secret でも別のタグに
+  なる。サーバのタグの一意制約だけでは世代をまたいで重複を止められない。そこで:
+  - サーバはアカウントの**メンバーの版**（現役の端末の集合。追加・失効のたびに +1）を持ち、今の世代がどの版に封をされたかを
+    覚える。版が変わったら、次の世代が公開されるまで**今の世代での追記を止める**（`rotation_required { member_version }`）。
+  - 現役の端末のどれかが `POST /v1/sync/epochs`（`PublishEpoch`）で次の世代を公開する: その版の現役の端末**ちょうど全部**への
+    封と、新しい世代の最初の記録である**チェックポイント**。チェックポイントの中身は、その時点の完全な状態（クライアントごとの
+    権限、`logout`・`block`、消費済みの bunker secret の集合、保持期間内の処理済みの要求 ID と応答の ID、引き継ぎの途中の
+    ジョブ）で、ヘッダの一意タグには**生きている一回性のタグを新しいタグの鍵で作り直したもの**（消費済みの secret はすべて、
+    処理済みの要求 ID は保持期間の 24 時間分）を入れる。サーバは公開を一つのトランザクションで受け付け（版が今のものか、
+    封がその版の集合と一致するか、チェックポイントのタグが既存のどのタグとも重ならないか）、追記を再開する。並行した公開は
+    一つだけが通る。
+  - 以後のタグは新しい鍵で作られ、作り直したタグと衝突するので、世代をまたいでも同じ要求・同じ secret は二度通らない。
+  - 新しい端末・復旧した端末は、最新のチェックポイントとそれ以後の記録だけで状態を作れる（それより前の世代の鍵は要らない）。
+    チェックポイントも普通の記録なので、書いた端末の署名とハッシュの鎖で認証される。
+  - 試験: 端末を失効させた直後に、同じ要求を再送されても二度処理しないこと。再起動した新しい端末が、消費済みの secret を
+    拒否すること。版が変わった後の古い世代での追記が拒否されること。
 - **ジョブでの使い方**（どの端末が先着しても同じになる手順）:
   1. claim の応答の `sync_head` より手元のログが古ければ、`GET /v1/sync/records/after/{seq}` で取り寄せて手元の権限を
      最新にする（ヘッダの署名・ハッシュの鎖・暗号文のハッシュを確かめてから適用）。
   2. 要求を復号・解釈し、手元の権限で判断する。
-  3. **行動の前に**（A の署名・ECDH・応答の前に）、判断の記録を追記する: 一意タグ = `H_tag(クライアント ‖ 要求 ID)`、
-     bunker secret を消費するなら `H_tag("secret" ‖ secret)` も。中身は判断と要求の中身のハッシュ、このジョブの ID。
-     - `appended` → 進める。`complete` の後に応答のイベント ID を記録に足す（別の記録、同じタグは付けない）。
+  3. **行動の前に**（A の署名・ECDH・応答の前に）、判断の記録を追記する: 一意タグ = `H_tag("req" ‖ クライアント ‖ 要求 ID)`、
+     bunker secret を消費するなら `H_tag("secret" ‖ secret)` も。中身は判断・クライアント・要求 ID・要求の中身のハッシュ・
+     **このジョブの ID**。判断の記録は「このジョブでこの要求をこう扱う」という一つの論理操作の開始で、その結果（A の署名、
+     応答、セッションの変更）は**サーバのジョブの記録**（`JobOutcome`）に確定する。ログに応答の ID を書き足す必要はない。
+     - `appended` → 進める。
      - `behind` → 取り寄せて 2 からやり直す（その間に権限が取り消されていれば、新しい判断になる）。
-     - `tag_taken` → その要求は別のジョブで判断済み。その記録の応答のイベント ID があれば `steps republish` でそれを再公開
-       してこのジョブを閉じる。中身のハッシュが違えばエラー応答（同じ ID で違う中身）。まだ応答がなく、その記録のジョブが
-       応答なしに閉じていれば、「引き継ぎ」の記録（同じジョブではないことを書いた別のタグ `H_tag("retry" ‖ 古いジョブ ID)`）を
-       追記してから進める。
-  4. `logout` は ack を応答した後に記録する。`connect` の承認は応答の前に記録する（`session.begin`、4.4.7）。
+     - `tag_taken` → 衝突した記録を**復号して照合する**（重要 5）:
+       - `req` のタグで衝突し、記録の**クライアント・要求 ID・要求の中身のハッシュがすべて一致** → 同じ要求。記録のジョブ J1 を
+         `GET /v1/jobs/{J1}/outcome` で見て（重要 4）:
+         - J1 = このジョブ（同じジョブのリースが移った）→ そのまま続ける（記録の判断に従う。A の署名は `progress` にある）。
+         - J1 が `completed` → `steps republish`（J1 の応答）でこのジョブを閉じる。サーバは応答の B と宛先の C がこのジョブのものと
+           一致するか確かめる。
+         - J1 が `open` でリースが生きている → 待つ（このジョブを `release`、締め切りまでに再配信を受けたら 1 から）。
+         - J1 が `closed`（応答なし）→ 「引き継ぎ」の記録（タグ `H_tag("retry" ‖ J1)`）を追記してから続ける。J1 に A の署名が
+           あれば（`outcome.user_signature`）、4.4.3 と同じ照合（自分で計算した ID と一致、A で検証）を通したうえでそれを使い、
+           A で署名し直さない。
+       - 中身のハッシュが違う（同じ要求 ID で別の中身）→ エラー応答。
+       - `secret` のタグだけが衝突（別の要求 ID）→ その secret はもう使われた。**再公開しない**。`connect` をエラー応答で拒否する。
+  4. **権限を広げる変更と狭める変更**（重要 6）: 権限ログの記録とセッションの行・応答は別々のトランザクションなので、
+     確定の順序を次のように決める:
+     - **狭める変更**（`logout`、`block`、権限の取り消し）は**記録した時点で効く**（未確定でも、どの端末もその記録を見たら許可を
+       使わない）。`logout` は先に「logout（ジョブ J）」を記録し、それから ack を応答する（`session.end = logout`）。応答の前に
+       止まっても、許可は既に使われない。クライアントが `logout` を再送すれば同じように答える。
+     - **広げる変更**（`connect` の承認、権限の付与）は**仮の記録**で始め、確定するまで使わない: 「connect 仮（ジョブ J）」を記録 →
+       `complete`（`session.begin`）→ サーバがセッションの行の世代を照合して `known` にし、ジョブを完了する（照合に失敗したら
+       `conflict` で、何も公開しない）→ 「connect 確定（J）」を記録。仮の記録しかない許可は、`GET /v1/jobs/{J}/outcome` が
+       `completed` かつ `session_applied` を返したときだけ確定として扱い、見た端末が確定の記録を書き足す。`closed`・
+       `session_applied = false` なら「connect 取り消し（J）」を書き足す。
+     - `nostrconnect://`（4.4.7）で候補の Relay が全部つながらなかったら、応答を公開せず、`known` にも確定の記録にもしない
+       （「connect 取り消し」を書く）。
 - **規則**: `connect` の済んでいないクライアントからの `sign_event`・`nip04_*`・`nip44_*` は既定で拒否（エラー応答）。同じ
   要求 ID で中身が違えば拒否。
 - サーバが知ること: 誰（どの端末）がいつ何件書いたか、一意タグの重複、記録の大きさ。権限の中身・クライアント・要求 ID は
   知らない（クライアントの公開鍵は `KnownClients` のために別に知る、4.4.7）。
 - 受け入れ試験（U5・U8、U1-h）: 二台が同じ要求を同時に処理しても、A の署名・応答・bunker secret の消費がそれぞれ一回に
-  なること。一台で権限を取り消した直後に別の端末が受けた要求が、取り消し後の権限で判断されること。ロック中の iPhone の
-  Service Worker が権限を読めて、新しい記録を復号できること。失効した端末が新しい世代の記録を読めないこと。ヘッダや暗号文を
+  なること。**三つの停止点**: 判断を記録した直後に勝者が止まり、同じジョブを別の端末が引き継ぐ。`complete` を確定した直後に
+  止まる（別のジョブの再送が `republish` で終わる）。A の署名だけ確定して旧ジョブが期限切れになる（新しいジョブが署名し直さない）。
+  別の要求 ID で secret だけが衝突したとき再公開しないこと。別のクライアント宛ての応答の `republish` をサーバが拒否すること。
+  `logout` の ack の前に止まっても許可が使われないこと。仮の `connect` が確定前に使われないこと。一台で権限を取り消した直後に
+  別の端末が受けた要求が、取り消し後の権限で判断されること。ロック中の iPhone の Service Worker が権限を読めて、新しい記録を
+  復号できること（実機の結果待ち。失敗したら古い権限で署名せず `release` か確認へ）。失効した端末が新しい世代の記録を読めないこと。ヘッダや暗号文を
   改ざんした記録を端末が拒否すること。
 
 #### 4.4.6 セッションの Relay と終了（重要 5）
@@ -691,8 +765,9 @@ sequenceDiagram
   **世代が大きいときだけ**置き換える（遅れて届いた古い更新で新しい状態を戻さない）。起動時は確定済みの行から作り直す。
 - **状態の順序**（block を古い更新で取り消させない）:
   - ジョブの中の `begin`（承認した `connect`）は `client_generation`（claim の時点の世代、`JobClaim`・`OutboundJob`）を持つ。
-    サーバは完了のトランザクションで、行の世代がそれと同じで、かつ `blocked` でないときだけ `known` にする。違えば行は
-    そのまま（ジョブは完了する。承認待ちの間に別の端末が block していたら、その block が残る）。
+    サーバは完了のトランザクションで、行の世代がそれと同じで、かつ `blocked` でないときだけ `known` にする。違えば
+    **完了を `conflict` で拒否し、何も公開しない**（承認待ちの間に別の端末が block していたら、その block が残り、古い接続に
+    成功の ack は出ない）。端末は「connect 取り消し」を記録し、エラー応答で完了する（4.4.5 の 4）。
   - `blocked` から出るのは `StartSessionRequest`（設定画面での明示的な承認、`expected_generation` が今の世代と一致）だけ。
     ジョブの `begin` では出ない。
   - `logout`（応答の `session.end` か `EndSessionRequest`）は、`blocked` の行を変えない（`logged_out` に戻さない）。
@@ -707,7 +782,8 @@ sequenceDiagram
   → `connect` の応答を作って B で署名 → `complete`（`session.begin` と `session.relays` = `ready` の Relay）。サーバは応答を
   `session.relays` に公開し（要求の来た Relay がないので）、未送信記録・再送は 4.4.4 と同じ。push はしない（ほかの端末は
   起こさない）。ジョブが期限までに完了しなければ何も公開されず、C は待ち続けてタイムアウトする（端末は利用者に知らせて
-  やり直せる）。
+  やり直せる）。`prepare_relays` の `ready` が空なら、端末は応答を作らずジョブを `release` し、接続の失敗として利用者に
+  知らせる（`known` にも権限の確定にもしない）。
 - **ジョブの外の設定**: `POST /v1/sessions`（承認のし直し・block の解除）、`POST /v1/sessions/end`（`logout`・`block`）、
   `GET /v1/sessions`（`ClientSessionList`: アカウントの全行。ほかの端末や失効した端末が変えた行も、最後に変えた端末つきで
   見直して整理できる）。どれも端末鍵で署名した要求（4.1）で、作成・変更は `op_id` の規則に従う。同じ状態への変更は何も
@@ -889,7 +965,12 @@ sequenceDiagram
   署名・ECDH の要求は拒否。`connect` の `secret` は端末が bunker URI を作るときに生成し、権限ログで端末間に共有し、一回だけ
   消費する（一意タグ、4.4.5）。**A で kind 24133 を署名しない・権限の範囲だけを署名するのは端末の責務**（サーバは ID しか
   見ない、2.2）。端末側の `rime_core::device::sign_event` がイベント全体から ID を作り、方針を検査する。
-- NIP-04 の復号の失敗は種類を区別せず一つのエラー応答にする（パディングオラクル対策）。
+- NIP-04 の復号の失敗は種類を区別せず一つのエラー応答にする（パディングオラクル対策）。これは利用者間の DM の
+  `nip04_encrypt`/`nip04_decrypt`（A）の話で、引き続き対応する。
+- **NIP-46 のやりとりそのもの**（kind 24133 の `content`）が NIP-04 の形式で届いたら、**仕様違反として無視する**（エラー応答も
+  返さない。9.2）。サーバのジョブ経路（U5）は、`content` が NIP-04 の形（`<base64>?iv=<base64>`）の要求をジョブにせず数えて
+  捨てる（push しない）。端末も、復号できない・NIP-44 v2 でない `content` には何も応答しない。`rime_core` の B 用の API は
+  NIP-44 だけ（今のまま）。
 - 10 メソッド（[NIP-46](https://github.com/nostr-protocol/nips/blob/master/46.md)）:
 
 | メソッド                          | サーバへの追加の手順           | 備考                                                                                     |
@@ -1056,6 +1137,7 @@ sequenceDiagram
 | (a) A の署名でサーバに見せるもの | **イベント ID だけ**。ID への署名の入口は、有効な組・ジョブ・リース・fence・端末鍵の認証に縛る。A で kind 24133 を署名しない等の検査は端末の責務                                                                                          | 0 章、2.2（コアの方針との整理）、2.4 の U1-g、`JobStep::SignUserEvent`（`event_id`）、`UserSignature`、5 章 |
 | (b) どの端末が処理するか         | **全端末に push、先着 1 台**。どの端末が先着しても同じ判断と一回性になるよう、権限・処理済みの要求・`logout`・bunker secret の消費を端末間で同期する                                                                                      | 4.4.1、4.4.5（権限ログ）、`/v1/sync/*` の型                                                                 |
 | (c) 取り込んだ A の一意性        | **サーバ全体で一つのアカウント**。active の確定時に DB の一意制約で決め、pending は占有しない。全端末を失った所有者は nsec の証明で移管できる                                                                                             | 4.2、`key_in_use`、`TakeoverRequest`・`TakeoverTicket`                                                      |
+| NIP-46 の暗号                    | NIP-46 のやりとり（kind 24133 の中身）は **NIP-44 だけ**。NIP-04 で届いたものは仕様違反として無視し、エラー応答も返さない。利用者間の DM の `nip04_encrypt`/`nip04_decrypt` は引き続き対応                                                | 5 章、U5 のジョブ経路                                                                                       |
 | 権限の同期（追加の要件）         | 署名してよいかは端末が判断し、許可は端末間で同期する。サーバにはヘッダと暗号文へのコミットメントだけを見せ、端末間は端末鍵で認証・暗号化する。iOS のロック中にも開けるよう、端末内は平文で持ち、端末間の暗号は JS/WASM（rime-core）で行う | 4.4.5、2.4 の U1-h、3 章                                                                                    |
 
 ## 10. 「本番に向けた要件」「次の段階の要件」の対応表

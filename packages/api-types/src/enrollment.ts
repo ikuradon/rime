@@ -1,7 +1,7 @@
 // Enrollments (see `crates/rime-api/src/enrollment.rs`).
 
 import type { DeviceKind, KeyPurpose } from "./account.ts";
-import type { B64, Hex32, Hex33, Hex64 } from "./encoding.ts";
+import type { B64, Hex32, Hex33 } from "./encoding.ts";
 import type { SealedBox } from "./pairing.ts";
 /** `POST /v1/enrollments`. */
 export interface StartEnrollmentRequest {
@@ -93,14 +93,36 @@ export interface PendingEnrollments {
   enrollments: PendingEnrollment[];
 }
 
-/** `POST /v1/enrollments/{id}/takeover`: the import's A is active elsewhere; prove the nsec. */
+/**
+ * `POST /v1/enrollments/{id}/takeover`: the import's A is active elsewhere. The proof is a
+ * rime-core proof of knowledge of A's secret (not a BIP-340 signature), bound to the
+ * origin, this account, the enrollment, the import context and `expires_at`.
+ */
 export interface TakeoverRequest {
   op_id: Hex32;
-  proof: Hex64;
+  proof: B64;
+  expires_at: number;
+}
+
+export type TransferState = "pending" | "completed" | "cancelled" | "expired";
+
+export interface TransferInfo {
+  transfer_id: Hex32;
+  user_key: Hex32;
+  state: TransferState;
+  requested_at: number;
+  effective_at: number;
+  /** `effective_at` + 24 h; nothing changes if not completed by then. */
+  expires_at: number;
 }
 
 export interface TakeoverTicket {
   enrollment_id: Hex32;
-  /** Then the other account's A pairs are revoked and this import may activate. */
-  effective_at: number;
+  transfer: TransferInfo;
+}
+
+/** `GET /v1/transfers`; `POST /v1/transfers/{id}/cancel` answers with the `TransferInfo`. */
+export interface TransferList {
+  outgoing: TransferInfo[];
+  incoming: TransferInfo[];
 }

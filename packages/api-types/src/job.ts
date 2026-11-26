@@ -70,7 +70,10 @@ export type JobStep =
   | { step: "ecdh_partial"; lease: LeaseRef; peer: Hex32 }
   /** `switch_relays`: subscribe first (at most `MAX_PREPARE_RELAYS`); announce only `ready`. */
   | { step: "prepare_relays"; lease: LeaseRef; relays: string[] }
-  /** Already answered by another job: publish that response again, close this job. */
+  /**
+   * Already answered by another job (same client, request id and digest, checked by the
+   * device): publish that response again, close this job. The server checks its B and C.
+   */
   | { step: "republish"; lease: LeaseRef; response_event_id: Hex32 }
   /** The server sees only the id; the A policy is the device's job. */
   | {
@@ -105,7 +108,10 @@ export interface SessionUpdate {
   end?: SessionEnd;
 }
 
-/** `SessionUpdate.begin`: known only if the row still has this generation and is not blocked. */
+/**
+ * `SessionUpdate.begin`: known only if the row still has this generation and is not blocked;
+ * otherwise the completion is refused (`conflict`) and nothing is published.
+ */
 export interface SessionBegin {
   client_generation: number;
 }
@@ -149,4 +155,16 @@ export interface JobCompleted {
 /** `POST /v1/jobs/{job_id}/release`. */
 export interface JobRelease {
   lease: LeaseRef;
+}
+
+export type JobOutcomeState = "open" | "completed" | "closed";
+
+/** `GET /v1/jobs/{job_id}/outcome`: what became of a job, for a successor. */
+export interface JobOutcome {
+  job_id: Hex32;
+  state: JobOutcomeState;
+  lease_expires_at?: number;
+  user_signature?: UserSignature;
+  response_event_id?: Hex32;
+  session_applied: boolean;
 }

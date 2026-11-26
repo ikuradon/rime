@@ -23,11 +23,12 @@ use rime_api::{
   ApiError, AppendSyncRecord, AppendSyncReply, ClientSession, ClientSessionList, ClientState,
   CreateAccountRequest, CreateAccountResponse, DeviceKind, DeviceList, DeviceState,
   EndSessionRequest, EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart,
-  EnrollmentTicket, ErrorCode, JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobRelease,
-  JobStep, JobStepReply, KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingInvite,
-  PendingEnrollments, PushMessage, PutPushSubscription, Registration, RevocationNotice,
-  RevokeDeviceResponse, ServerInfo, SessionEnd, StartEnrollmentRequest, StartOutboundRequest,
-  StartSessionRequest, SyncKeyWraps, SyncRecords, TakeoverRequest, TakeoverTicket,
+  EnrollmentTicket, ErrorCode, JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobOutcome,
+  JobOutcomeState, JobRelease, JobStep, JobStepReply, KeyPurpose, NewDeviceBundle, OutboundJob,
+  PairState, PairingInvite, PendingEnrollments, PublishEpoch, PushMessage, PutPushSubscription,
+  Registration, RevocationNotice, RevokeDeviceResponse, ServerInfo, SessionEnd,
+  StartEnrollmentRequest, StartOutboundRequest, StartSessionRequest, SyncKeyWraps, SyncRecords,
+  TakeoverRequest, TakeoverTicket, TransferList, TransferState,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -175,6 +176,9 @@ fn singles(c: &mut Checker) {
   c.single::<OutboundJob>("OutboundJob");
   c.single::<TakeoverRequest>("TakeoverRequest");
   c.single::<TakeoverTicket>("TakeoverTicket");
+  c.single::<TransferList>("TransferList");
+  c.single::<PublishEpoch>("PublishEpoch");
+  c.both::<JobOutcome>("JobOutcome");
   c.single::<AppendSyncRecord>("AppendSyncRecord");
   c.single::<SyncRecords>("SyncRecords");
   c.single::<SyncKeyWraps>("SyncKeyWraps");
@@ -236,6 +240,7 @@ fn unions(c: &mut Checker) {
     Appended => "appended",
     Behind => "behind",
     TagTaken => "tag_taken",
+    RotationRequired => "rotation_required",
   });
   c.union("AppendSyncReply", tags, tag_of);
   let (tags, tag_of) = variants!(PushMessage {
@@ -259,6 +264,23 @@ fn enums(c: &mut Checker) {
     }),
   );
   c.all("SessionEnd", &every!(SessionEnd { Logout, Block }));
+  c.all(
+    "TransferState",
+    &every!(TransferState {
+      Pending,
+      Completed,
+      Cancelled,
+      Expired
+    }),
+  );
+  c.all(
+    "JobOutcomeState",
+    &every!(JobOutcomeState {
+      Open,
+      Completed,
+      Closed
+    }),
+  );
   c.all(
     "ClientState",
     &every!(ClientState {
