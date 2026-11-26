@@ -155,6 +155,16 @@ pub enum JobStep {
     /// The third party's public key, from the decrypted request.
     peer: Hex32,
   },
+  /// `switch_relays`, before the device answers: subscribe on these
+  /// relays and report which are ready. The device then announces only
+  /// ready relays in [`SessionUpdate::relays`] (or `null`, keeping the
+  /// current relays, if none is ready).
+  PrepareRelays {
+    /// Current lease.
+    lease: LeaseRef,
+    /// The relays the device would switch to.
+    relays: Vec<String>,
+  },
   /// `sign_event` with A: the device's commitment and signature share
   /// against [`JobClaim::user_commitment`]. At most once per job.
   SignUserEvent {
@@ -179,6 +189,14 @@ pub enum JobStepReply {
     /// The lease.
     lease: Lease,
   },
+  /// Subscriptions in place (`EOSE` received) and not, after at most 10
+  /// seconds.
+  PrepareRelays {
+    /// Subscribed; the only relays the answer may announce.
+    ready: Vec<String>,
+    /// Not subscribed in time; dropped from the watch again.
+    failed: Vec<String>,
+  },
   /// The partial.
   EcdhPartial {
     /// `rime_core::ecdh::Partial` (with its DLEQ proof).
@@ -198,10 +216,11 @@ pub enum JobStepReply {
 #[serde(deny_unknown_fields)]
 pub struct SessionUpdate {
   /// The new relay list this response announces (`switch_relays`
-  /// answered with a list). The server subscribes on the new relays
-  /// **before** publishing, publishes this response on the relays the
-  /// request came through (where the client is waiting), and uses the new
-  /// list from then on.
+  /// answered with a list). Every entry must be in the `ready` list of
+  /// this job's [`JobStep::PrepareRelays`] (else `bad_request`), so the
+  /// subscriptions are already in place. The server publishes this
+  /// response on the relays the request came through (where the client is
+  /// waiting) and uses the new list from then on.
   #[serde(
     default,
     skip_serializing_if = "Option::is_none",

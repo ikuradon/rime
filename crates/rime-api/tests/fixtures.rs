@@ -205,12 +205,14 @@ fn unions(c: &mut Checker) {
   let (tags, tag_of) = variants!(JobStep {
     RenewLease => "renew_lease",
     EcdhPartial => "ecdh_partial",
+    PrepareRelays => "prepare_relays",
     SignUserEvent => "sign_user_event",
   });
   c.union("JobStep", tags, tag_of);
   let (tags, tag_of) = variants!(JobStepReply {
     RenewLease => "renew_lease",
     EcdhPartial => "ecdh_partial",
+    PrepareRelays => "prepare_relays",
     SignUserEvent => "sign_user_event",
   });
   c.union("JobStepReply", tags, tag_of);

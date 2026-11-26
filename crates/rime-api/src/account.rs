@@ -168,10 +168,13 @@ pub struct DeviceList {
   pub user_key: Hex32,
   /// B (`signer`) public key.
   pub signer_key: Hex32,
-  /// Generation of the newest kit whose A and B pairs are both active;
-  /// absent if there is none. When a new kit becomes current, older kits
-  /// move to `revocation_pending` (made from a browser: 72 hours of grace)
-  /// or `revoked` (the rotation was signed by the current kit itself).
+  /// Generation of the newest kit that is `active`; absent if there is
+  /// none. Informative: every kit that is `active`, or `revocation_pending`
+  /// before its `revocation_at`, can recover the account. When a new kit
+  /// becomes active, the other active kits move to `revocation_pending`
+  /// (72 hours); only a kit that signed the rotation itself is revoked at
+  /// once. A kit already pending keeps its `revocation_at` (a rotation never
+  /// shortens it), and a cancelled pending kit is `active` again.
   #[serde(
     default,
     skip_serializing_if = "Option::is_none",

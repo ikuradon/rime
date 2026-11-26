@@ -55,6 +55,8 @@ export interface JobProgress {
 export type JobStep =
   | { step: "renew_lease"; lease: LeaseRef }
   | { step: "ecdh_partial"; lease: LeaseRef; peer: Hex32 }
+  /** `switch_relays`: subscribe first; announce only the `ready` relays. */
+  | { step: "prepare_relays"; lease: LeaseRef; relays: string[] }
   | {
       step: "sign_user_event";
       lease: LeaseRef;
@@ -67,13 +69,14 @@ export type JobStep =
 export type JobStepReply =
   | { step: "renew_lease"; lease: Lease }
   | { step: "ecdh_partial"; partial: B64 }
+  | { step: "prepare_relays"; ready: string[]; failed: string[] }
   | { step: "sign_user_event"; event: NostrEvent };
 
 /** Session changes only the device can know (the server cannot read requests). */
 export interface SessionUpdate {
   /**
-   * New relay list (`switch_relays`): subscribed before publishing, this
-   * response still goes to the request's relays.
+   * New relay list (`switch_relays`): only relays from this job's `prepare_relays` `ready`
+   * list; this response still goes to the request's relays.
    */
   relays?: string[];
   end?: SessionEnd;

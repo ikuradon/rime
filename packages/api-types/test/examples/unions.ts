@@ -63,6 +63,11 @@ export const unions = {
   JobStep: {
     renew_lease: { step: "renew_lease", lease },
     ecdh_partial: { step: "ecdh_partial", lease, peer: k3 },
+    prepare_relays: {
+      step: "prepare_relays",
+      lease,
+      relays: ["wss://relay.example", "wss://down.example"],
+    },
     sign_user_event: {
       step: "sign_user_event",
       lease,
@@ -77,6 +82,11 @@ export const unions = {
       lease: { lease_id: id, fence: 2, expires_at: 1_790_000_060 },
     },
     ecdh_partial: { step: "ecdh_partial", partial: blob },
+    prepare_relays: {
+      step: "prepare_relays",
+      ready: ["wss://relay.example"],
+      failed: ["wss://down.example"],
+    },
     sign_user_event: { step: "sign_user_event", event: signed },
   } satisfies Variants<api.JobStepReply, "step">,
   PushMessage: {

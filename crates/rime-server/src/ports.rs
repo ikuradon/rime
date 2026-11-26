@@ -89,8 +89,9 @@ pub trait RelayHub: Send + Sync + 'static {
   /// subscription is in place on every relay of the set (the built-in relay
   /// at once; an external relay when it has answered the `REQ` with `EOSE`),
   /// or a relay gave up (connection failed, `CLOSED`, timeout), with one
-  /// outcome per relay. The `switch_relays` answer is published only after
-  /// it resolves (`docs/architecture.md` 4.4.6).
+  /// outcome per relay. `prepare_relays` waits for it (at most 10 s) so the
+  /// device announces only relays that are ready (`docs/architecture.md`
+  /// 4.4.6).
   fn watch(&self, watch: Watch) -> oneshot::Receiver<Vec<WatchOutcome>>;
 
   /// Stops delivering events for `signer_key` (account deleted, B
