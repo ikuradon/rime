@@ -163,15 +163,19 @@ impl Store {
   pub async fn maintain_enrollments(&self, clock: Arc<dyn Clock>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_warning: Option<tokio::time::Instant> = None;
     loop {
       interval.tick().await;
       let clock = clock.clone();
       if self
         .run(move |db| db.expire_enrollments(clock.now()))
         .await
-        .is_err()
+        .is_ok()
       {
+        last_warning = None;
+      } else if last_warning.is_none_or(|last| last.elapsed().as_secs() >= 60) {
         tracing::warn!("enrollment cleanup could not complete");
+        last_warning = Some(tokio::time::Instant::now());
       }
     }
   }

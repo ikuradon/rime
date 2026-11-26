@@ -87,10 +87,42 @@ impl Database {
       };
     }
     if row.phase != Phase::Protocol || row.step_hash.is_some() {
-      return reject(ErrorCode::EnrollmentClosed);
+      return self.close_missing_dkg(row);
     }
     self.enrollment_rounds.require_capacity()?;
     let package = input(package)?;
+    // Commit the reservation before sampling. A failed reservation has
+    // generated nothing, and a successful one can never be sampled again.
+    let reserved = self.main.execute(
+      "UPDATE enrollments SET step_hash = ?2
+       WHERE id = ?1 AND phase = 'protocol' AND step_hash IS NULL",
+      params![row.id, hash],
+    )?;
+    ensure!(reserved == 1, "DKG round one reservation is unavailable");
+    #[cfg(test)]
+    self.at("dkg_round_one_generate");
+    let generated = Self::generate_dkg_round(row, &package, hash);
+    match generated {
+      Ok(round) => {
+        let reply = round.first_reply.clone();
+        self
+          .enrollment_rounds
+          .0
+          .insert(row.id, (row.expires, Round::Dkg(Box::new(round))));
+        Ok(reply)
+      }
+      Err(error) => {
+        self.close_enrollment(&row.id)?;
+        Err(error)
+      }
+    }
+  }
+
+  fn generate_dkg_round(
+    row: &Enrollment,
+    package: &rime_core::server::Round1Package,
+    hash: Id,
+  ) -> Result<DkgRound> {
     let ctx = DkgContext {
       account: row.account,
       enrollment_id: row.id,
@@ -98,27 +130,16 @@ impl Database {
     };
     let (part1, first) = dkg_part1(&ctx, Role::Server, &mut OsRng)?;
     let (part2, second) =
-      dkg_part2(part1, &package).map_err(|_| Rejection(ErrorCode::CheckFailed, None))?;
+      dkg_part2(part1, package).map_err(|_| Rejection(ErrorCode::CheckFailed, None))?;
     let first_reply = EnrollmentReply::DkgRound1 {
       server_package: output(&first)?,
     };
-    // The marker prevents another round from starting if the writer loses
-    // the in-memory state after exposing the package.
-    self.main.execute(
-      "UPDATE enrollments SET step_hash = ?2 WHERE id = ?1",
-      params![row.id, hash],
-    )?;
-    let round = DkgRound {
+    Ok(DkgRound {
       first_hash: hash,
-      first_reply: first_reply.clone(),
+      first_reply,
       second_package: second.to_bytes()?,
       state: DkgState::Awaiting(Box::new(part2)),
-    };
-    self
-      .enrollment_rounds
-      .0
-      .insert(row.id, (row.expires, Round::Dkg(Box::new(round))));
-    Ok(first_reply)
+    })
   }
 
   pub(super) fn dkg_round2(
@@ -131,11 +152,10 @@ impl Database {
       return reject(ErrorCode::Conflict);
     }
     let Some((_, Round::Dkg(round))) = self.enrollment_rounds.0.get(&row.id) else {
-      return reject(if row.phase == Phase::Protocol && row.step_hash.is_none() {
-        ErrorCode::Conflict
-      } else {
-        ErrorCode::EnrollmentClosed
-      });
+      if row.phase == Phase::Protocol && row.step_hash.is_none() {
+        return reject(ErrorCode::Conflict);
+      }
+      return self.close_missing_dkg(row);
     };
     if matches!(round.state, DkgState::Complete(previous) if previous != hash) {
       return reject(ErrorCode::Conflict);
@@ -168,6 +188,13 @@ impl Database {
       .0
       .insert(row.id, (expires, Round::Dkg(round)));
     Ok(reply)
+  }
+
+  fn close_missing_dkg(&mut self, row: &Enrollment) -> Result<EnrollmentReply> {
+    if matches!(row.phase, Phase::Protocol | Phase::Pending) {
+      self.close_enrollment(&row.id)?;
+    }
+    reject(ErrorCode::EnrollmentClosed)
   }
 
   pub(super) fn import_shares(

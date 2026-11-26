@@ -1186,6 +1186,8 @@ async fn dkg_and_reshare_restart_close_protocol_ids_without_regenerating() {
   drop(app);
 
   let app = files.app(files.store(), ORIGIN, Registration::Open);
+  assert_eq!(phase(&files, &old.ticket), "closed");
+  assert_eq!(phase(&files, &dkg), "closed");
   for reply in [
     signed(&app, &creator, "POST", START, body).await,
     message(&app, &creator, &old.ticket, &old.contribution).await,
@@ -1204,6 +1206,194 @@ async fn dkg_and_reshare_restart_close_protocol_ids_without_regenerating() {
   .await;
   assert_ne!(new.enrollment_id, old.ticket.enrollment_id);
   assert_ne!(new.start, old.ticket.start);
+}
+
+#[tokio::test]
+async fn lost_dkg_round_two_reply_releases_the_purpose_on_retry_after_restart() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let key = DeviceKey::generate(&mut OsRng);
+  create(&app, &key).await;
+  let spec = EnrollmentSpec::Dkg {
+    purpose: KeyPurpose::User,
+  };
+  let ticket = start(&app, &key, spec.clone()).await;
+  let (part1, package) = dkg_part1(&dkg_context(&ticket), Role::Device, &mut OsRng).unwrap();
+  let first = Message::DkgRound1 {
+    device_package: wire(&package),
+  };
+  let Reply::DkgRound1 { server_package } = ok(&message(&app, &key, &ticket, &first).await) else {
+    panic!("expected DKG round 1");
+  };
+  let (_, package) = dkg_part2(part1, &decoded(&server_package)).unwrap();
+  let second = Message::DkgRound2 {
+    device_package: wire(&package),
+  };
+  assert_eq!(
+    message(&app, &key, &ticket, &second).await.0,
+    StatusCode::OK
+  );
+  drop(app);
+
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  assert_eq!(phase(&files, &ticket), "pending");
+  failure(
+    &message(&app, &key, &ticket, &second).await,
+    StatusCode::GONE,
+    ErrorCode::EnrollmentClosed,
+  );
+  assert_eq!(phase(&files, &ticket), "closed");
+  let next = start(&app, &key, spec).await;
+  assert_ne!(next.enrollment_id, ticket.enrollment_id);
+}
+
+#[tokio::test]
+async fn earlier_b_deadline_revokes_partial_a_and_retries_an_interrupted_sweep() {
+  let files = Files::new();
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
+  let creator = DeviceKey::generate(&mut OsRng);
+  let added = DeviceKey::generate(&mut OsRng);
+  let (a, b) = activate_account(&app, &creator).await;
+  let pending_b = start(
+    &app,
+    &creator,
+    reshare_spec(&added, &b, KeyPurpose::Signer, &known(&b)),
+  )
+  .await;
+  files.clock.set(NOW + 5);
+  let ticket = start(
+    &app,
+    &creator,
+    reshare_spec(&added, &a, KeyPurpose::User, &known(&a)),
+  )
+  .await;
+  assert_eq!(ticket.expires_at, pending_b.expires_at + 5);
+  let added_a = reshare(ticket, &creator, &added, &a);
+  let pair = contribute(&app, &creator, &added, &added_a).await;
+  activate(&app, &added, &added_a.ticket, &pair).await;
+
+  let deadline = pending_b.expires_at;
+  files.clock.set(deadline - 1);
+  assert_eq!(
+    signed_at(&app, &creator, "GET", DEVICES, vec![], deadline - 1)
+      .await
+      .0,
+    StatusCode::OK
+  );
+  assert_eq!(phase(&files, &added_a.ticket), "active");
+  assert_eq!(phase(&files, &pending_b), "protocol");
+
+  let main = sql(&files);
+  main
+    .execute_batch(
+      "CREATE TRIGGER fail_expiry_revocation BEFORE INSERT ON tombstones
+     BEGIN SELECT RAISE(ABORT, 'test expiry replay'); END;",
+    )
+    .unwrap();
+  files.clock.set(deadline);
+  failure(
+    &signed_at(&app, &creator, "GET", DEVICES, vec![], deadline).await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+  assert_eq!(phase(&files, &added_a.ticket), "active");
+  assert_eq!(phase(&files, &pending_b), "protocol");
+  assert!(
+    store
+      .pair_revoked(
+        pending_b.account_id.to_bytes(),
+        key_id(&added).to_bytes(),
+        pair.share.pair_id().to_bytes()
+      )
+      .await
+      .unwrap()
+  );
+
+  main
+    .execute_batch("DROP TRIGGER fail_expiry_revocation")
+    .unwrap();
+  let list: DeviceList = ok(&signed_at(&app, &creator, "GET", DEVICES, vec![], deadline).await);
+  let added_device = list
+    .devices
+    .iter()
+    .find(|device| device.device_key == key_id(&added))
+    .unwrap();
+  assert_eq!(added_device.state, DeviceState::Enrolling);
+  assert_eq!(added_device.pairs[0].state, PairState::Revoked);
+  assert_eq!(phase(&files, &added_a.ticket), "closed");
+  assert_eq!(phase(&files, &pending_b), "closed");
+  assert_eq!(row_count(&main, "SELECT count(*) FROM tombstones"), 1);
+  assert_eq!(
+    row_count(
+      &main,
+      "SELECT count(*) FROM sealed_records WHERE purpose = 'enrollment-share'"
+    ),
+    2
+  );
+}
+
+#[tokio::test]
+async fn revoking_the_last_user_pair_releases_ownership_before_another_import() {
+  use rime_server::store::CounterKind;
+
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let owner = DeviceKey::generate(&mut OsRng);
+  let other = DeviceKey::generate(&mut OsRng);
+  let first_account = create(&app, &owner).await;
+  let second_account = create(&app, &other).await;
+  let nsec = Zeroizing::new(
+    nostr::prelude::Keys::generate()
+      .secret_key()
+      .to_bech32()
+      .unwrap(),
+  );
+  let (ticket, a) = imported(&app, &owner, &nsec).await;
+  activate(&app, &owner, &ticket, &a).await;
+  let (ticket, b) = dkg(&app, &owner, KeyPurpose::Signer).await;
+  activate(&app, &owner, &ticket, &b).await;
+  let (candidate, candidate_a) = imported(&app, &other, &nsec).await;
+  let proof = answer(&app, &other, &candidate, &candidate_a).await;
+  failure(
+    &message(&app, &other, &candidate, &proof).await,
+    StatusCode::CONFLICT,
+    ErrorCode::KeyInUse,
+  );
+
+  let main = sql(&files);
+  let local = Connection::open(files.data().join("local.db")).unwrap();
+  let ownership_version = |db: &Connection| {
+    db.query_row(
+      "SELECT version FROM counters WHERE subject = ?1 AND kind = ?2",
+      rusqlite::params![first_account.to_bytes(), CounterKind::Ownership as i64],
+      |row| row.get::<_, i64>(0),
+    )
+    .unwrap()
+  };
+  let previous_version = ownership_version(&main);
+  let _: RevokeDeviceResponse =
+    ok(&signed(&app, &owner, "POST", &revoke_path(&owner), b"{}".to_vec()).await);
+  assert_eq!(
+    row_count(
+      &main,
+      "SELECT count(*) FROM account_keys WHERE purpose = 'user'"
+    ),
+    0
+  );
+  assert_eq!(ownership_version(&main), previous_version + 1);
+  assert_eq!(ownership_version(&local), previous_version + 1);
+  activate(&app, &other, &candidate, &candidate_a).await;
+  assert_eq!(
+    main
+      .query_row(
+        "SELECT account_id FROM account_keys WHERE purpose = 'user'",
+        [],
+        |row| row.get::<_, [u8; 32]>(0),
+      )
+      .unwrap(),
+    second_account.to_bytes()
+  );
 }
 
 #[tokio::test]

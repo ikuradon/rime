@@ -21,10 +21,10 @@ const MASTER: &[u8; 32] = b"rime synthetic master key marker";
 const PURPOSE: &str = "test-purpose";
 const NOW: u64 = 1_790_000_000;
 
-struct Files(PathBuf);
+pub(super) struct Files(PathBuf);
 
 impl Files {
-  fn new() -> Self {
+  pub(super) fn new() -> Self {
     let id = Hex32::from_bytes(&random().unwrap());
     let path = std::env::temp_dir().join(format!("rime-store-{}", id.as_str()));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -48,7 +48,7 @@ impl Files {
   fn backup(&self) -> PathBuf {
     self.0.join("backup.db")
   }
-  fn open(&self) -> Database {
+  pub(super) fn open(&self) -> Database {
     Database::open(&self.directory(), &self.key()).unwrap()
   }
 

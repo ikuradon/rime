@@ -2,6 +2,10 @@ mod activation;
 mod devices;
 mod rounds;
 
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;
+
 use anyhow::{Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rime_api::{
@@ -342,8 +346,8 @@ impl Database {
         .query_map([now], |r| r.get::<_, Id>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    self.close_enrollments(&expired)?;
     self.expire_partial_devices(now)?;
+    self.close_enrollments(&expired)?;
     Ok(())
   }
 
@@ -401,9 +405,10 @@ impl Database {
     let op = request.op_id.to_bytes();
     if let Some(id) = retry(&self.main, &key, &op, operation)? {
       let previous = self.find_enrollment(&id)?;
-      if previous.kind == Kind::Reshare
-        && matches!(previous.phase, Phase::Protocol | Phase::Pending)
-        && !self.enrollment_rounds.contains(&id)
+      if self.abandoned_dkg_round_one(&previous)
+        || (previous.kind == Kind::Reshare
+          && matches!(previous.phase, Phase::Protocol | Phase::Pending)
+          && !self.enrollment_rounds.contains(&id))
       {
         self.close_enrollment(&id)?;
         return reject(ErrorCode::EnrollmentClosed);
@@ -507,14 +512,30 @@ impl Database {
     Ok(())
   }
 
-  fn check_purpose_available(&self, row: &Enrollment) -> Result<()> {
-    let exists: bool = self.main.query_row(
-      "SELECT EXISTS (SELECT 1 FROM enrollments WHERE recipient = ?1 AND purpose = ?2 AND phase <> 'closed')",
-      params![row.recipient, purpose_name(row.purpose)], |r| r.get(0),
-    )?;
-    if exists
-      || (row.kind != Kind::Reshare && key_for(&self.main, &row.account, row.purpose)?.is_some())
-    {
+  fn abandoned_dkg_round_one(&self, row: &Enrollment) -> bool {
+    row.kind == Kind::Dkg
+      && row.phase == Phase::Protocol
+      && row.step_hash.is_some()
+      && !self.enrollment_rounds.contains(&row.id)
+  }
+
+  fn check_purpose_available(&mut self, row: &Enrollment) -> Result<()> {
+    let existing = self
+      .main
+      .query_row(
+        &format!("{LOAD} WHERE recipient = ?1 AND purpose = ?2 AND phase <> 'closed'"),
+        params![row.recipient, purpose_name(row.purpose)],
+        Enrollment::row,
+      )
+      .optional()?;
+    if let Some(existing) = existing {
+      if !self.abandoned_dkg_round_one(&existing) {
+        return reject(ErrorCode::Conflict);
+      }
+      // The reservation survived a failure to close the unusable round.
+      self.close_enrollment(&existing.id)?;
+    }
+    if row.kind != Kind::Reshare && key_for(&self.main, &row.account, row.purpose)?.is_some() {
       return reject(ErrorCode::Conflict);
     }
     Ok(())

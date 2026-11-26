@@ -30,9 +30,14 @@ impl Database {
       let mut stmt = self.main.prepare(
         "SELECT e.account_id, e.recipient, e.pair_id FROM enrollments e
          JOIN devices d ON d.device_key = e.recipient
-         WHERE e.kind = 'reshare' AND e.phase = 'active' AND d.state = 'enrolling' AND e.expires_at <= ?1
-         AND NOT EXISTS (SELECT 1 FROM enrollments other WHERE other.recipient = e.recipient
-           AND other.phase <> 'closed' AND other.expires_at > ?1)",
+         WHERE e.kind = 'reshare' AND e.phase = 'active' AND d.state = 'enrolling'
+         AND (
+           EXISTS (SELECT 1 FROM enrollments other WHERE other.recipient = e.recipient
+             AND other.purpose <> e.purpose AND other.phase IN ('protocol', 'pending')
+             AND other.expires_at <= ?1)
+           OR (e.expires_at <= ?1 AND NOT EXISTS (SELECT 1 FROM enrollments other
+             WHERE other.recipient = e.recipient AND other.phase <> 'closed' AND other.expires_at > ?1))
+         )",
       )?;
       stmt
         .query_map([now], |row| {
@@ -46,6 +51,8 @@ impl Database {
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for mark in marks {
+      // Keep the expired counterpart open until the pair's revocation has
+      // been recorded, so an interrupted sweep can derive this mark again.
       self.revoke(mark)?;
     }
     Ok(())
@@ -321,6 +328,9 @@ impl Database {
         )?;
       }
     }
+    if changed[0] {
+      release_user_key(&tx, &mark.account)?;
+    }
     if mark.pair.is_none() {
       save_snapshot(&tx, &self.keys, snapshot)?;
       tx.execute(
@@ -389,6 +399,27 @@ impl Database {
       subscription,
     }))
   }
+}
+
+fn release_user_key(db: &Connection, account: &Id) -> Result<()> {
+  let released: Option<Id> = db
+    .query_row(
+      "DELETE FROM account_keys WHERE account_id = ?1 AND purpose = 'user'
+     AND NOT EXISTS (
+       SELECT 1 FROM enrollments WHERE account_id = ?1 AND purpose = 'user' AND phase = 'active'
+     ) RETURNING public_key",
+      [account],
+      |row| row.get(0),
+    )
+    .optional()?;
+  if let Some(group) = released {
+    db.execute(
+      "INSERT INTO counters (subject, kind, version, value) VALUES (?1, ?2, 1, ?3)
+       ON CONFLICT (subject, kind) DO UPDATE SET version = version + 1, value = excluded.value",
+      params![account, CounterKind::Ownership as i64, group],
+    )?;
+  }
+  Ok(())
 }
 
 fn save_snapshot(
