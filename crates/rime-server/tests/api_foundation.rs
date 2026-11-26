@@ -222,37 +222,7 @@ async fn kit_cors_is_exact_and_only_on_v1() {
       );
     }
   }
-  for (method, duplicate_origin) in [("PATCH", false), ("POST", true)] {
-    let mut request = Request::builder()
-      .method("OPTIONS")
-      .uri("/v1/server")
-      .header(ORIGIN_HEADER, KIT)
-      .header(ACCESS_CONTROL_REQUEST_METHOD, method);
-    if duplicate_origin {
-      request = request.header(ORIGIN_HEADER, KIT);
-    }
-    let response = on
-      .clone()
-      .oneshot(request.body(Body::empty()).unwrap())
-      .await
-      .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert!(!response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
-    assert!(!response.headers().contains_key(ACCESS_CONTROL_MAX_AGE));
-  }
-  let response = on
-    .clone()
-    .oneshot(
-      Request::builder()
-        .uri("/healthz")
-        .header(ORIGIN_HEADER, KIT)
-        .body(Body::empty())
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-  assert_eq!(response.status(), StatusCode::OK);
-  assert!(!response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+  rejects_outside_preflight(&on, KIT).await;
   for (app, origin, allowed) in [
     (&on, KIT, true),
     (&on, "https://other.test", false),
@@ -273,6 +243,45 @@ async fn kit_cors_is_exact_and_only_on_v1() {
       allowed
     );
   }
+}
+
+async fn rejects_outside_preflight(app: &Router, origin: &str) {
+  use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_METHOD,
+    ORIGIN as ORIGIN_HEADER,
+  };
+
+  for (method, duplicate_origin) in [("PATCH", false), ("POST", true)] {
+    let mut request = Request::builder()
+      .method("OPTIONS")
+      .uri("/v1/server")
+      .header(ORIGIN_HEADER, origin)
+      .header(ACCESS_CONTROL_REQUEST_METHOD, method);
+    if duplicate_origin {
+      request = request.header(ORIGIN_HEADER, origin);
+    }
+    let response = app
+      .clone()
+      .oneshot(request.body(Body::empty()).unwrap())
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+    assert!(!response.headers().contains_key(ACCESS_CONTROL_MAX_AGE));
+  }
+  let response = app
+    .clone()
+    .oneshot(
+      Request::builder()
+        .uri("/healthz")
+        .header(ORIGIN_HEADER, origin)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+  assert_eq!(response.status(), StatusCode::OK);
+  assert!(!response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
 }
 
 fn account_body(key: &DeviceKey, invite_code: Option<String>) -> Vec<u8> {
