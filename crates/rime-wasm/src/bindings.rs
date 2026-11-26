@@ -13,6 +13,7 @@
 
 mod enrollment;
 mod jobs;
+mod nip46;
 mod pairing;
 mod sync;
 
