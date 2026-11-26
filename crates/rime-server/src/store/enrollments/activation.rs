@@ -308,6 +308,9 @@ impl Database {
     let share = secrets::seal(&self.keys, &row.id, SHARE, &prepared.storage_bytes()?)?;
     let committed = self.tracked_with_local(&updates, |tx, local| {
       ensure_current(tx, local, &row.id, id, clock.now())?;
+      if row.purpose == KeyPurpose::User && ownership_frozen(local, &row.account, &group)? {
+        return reject(ErrorCode::Unavailable);
+      }
       // Unique A ownership is acquired by the same commit that makes the pair usable.
       let inserted = tx.execute(
         "INSERT INTO account_keys (account_id, purpose, public_key) VALUES (?1, ?2, ?3)
@@ -396,6 +399,22 @@ fn decide(db: &Connection, id: &Id, hash: &Id, decision: &str) -> Result<()> {
     params![id, hash, decision],
   )? == 1, "storage attempt was already decided");
   Ok(())
+}
+
+fn ownership_frozen(local: &Connection, account: &Id, group: &Id) -> Result<bool> {
+  // A restored main database can lack the previous owner's row. A key
+  // mentioned by an isolated owner or any unresolved ownership intent still
+  // cannot be claimed by another account.
+  Ok(local.query_row(
+    "SELECT EXISTS (
+       SELECT 1 FROM isolation i CROSS JOIN counters c
+        WHERE i.kind = ?1 AND c.subject = i.account_id AND c.kind = i.kind AND c.value = ?2
+       UNION ALL SELECT 1 FROM intent_targets
+        WHERE kind = ?1 AND subject <> ?3 AND (old_value = ?2 OR new_value = ?2)
+     )",
+    params![CounterKind::Ownership as i64, group, account],
+    |r| r.get(0),
+  )?)
 }
 
 fn decided(row: &Enrollment, decision: &str) -> Result<EnrollmentReply> {

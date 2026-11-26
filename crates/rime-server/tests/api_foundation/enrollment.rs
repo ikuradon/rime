@@ -1382,6 +1382,59 @@ async fn t2_competing_imports_leave_exactly_one_owner() {
 }
 
 #[tokio::test]
+async fn lost_owner_row_does_not_reopen_the_key_to_another_account_after_restore() {
+  let files = Files::new();
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
+  let owner = DeviceKey::generate(&mut OsRng);
+  let other = DeviceKey::generate(&mut OsRng);
+  create(&app, &owner).await;
+  create(&app, &other).await;
+  let nsec = Zeroizing::new(
+    nostr::prelude::Keys::generate()
+      .secret_key()
+      .to_bech32()
+      .unwrap(),
+  );
+  let (ticket, pair) = imported(&app, &owner, &nsec).await;
+  let backup = files.root.join("before-ownership.db");
+  store.backup(backup.clone(), NOW).await.unwrap();
+  activate(&app, &owner, &ticket, &pair).await;
+  drop((app, store));
+
+  fs::copy(&backup, files.data().join("main.db")).unwrap();
+  let store = files.store();
+  assert!(store.confirm_restore().await.unwrap());
+  let app = files.app(store, ORIGIN, Registration::Open);
+  failure(
+    &message(
+      &app,
+      &owner,
+      &ticket,
+      &Message::StorageChallenge { op_id: op() },
+    )
+    .await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+  let (candidate, candidate_pair) = imported(&app, &other, &nsec).await;
+  let proof = answer(&app, &other, &candidate, &candidate_pair).await;
+  failure(
+    &message(&app, &other, &candidate, &proof).await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+  assert_eq!(phase(&files, &candidate), "pending");
+  assert_eq!(
+    row_count(
+      &sql(&files),
+      "SELECT count(*) FROM account_keys WHERE purpose = 'user'"
+    ),
+    0
+  );
+}
+
+#[tokio::test]
 async fn same_share_list_version_cannot_activate_two_new_pairs() {
   let files = Files::new();
   let app = files.app(files.store(), ORIGIN, Registration::Open);
