@@ -4,7 +4,7 @@ use rime_core::server::{
   StorageChallenge, StorageCheck,
 };
 
-use super::super::{CounterUpdate, NonceGuard, secrets};
+use super::super::{NonceGuard, Tombstone, secrets};
 use super::*;
 
 const FAILURE_LIMIT: u32 = 5;
@@ -78,6 +78,9 @@ impl Database {
     if row.phase != Phase::Pending {
       return reject(ErrorCode::Conflict);
     }
+    if self.transfer_pending(&row.id)? {
+      return reject(ErrorCode::KeyInUse);
+    }
     if let Some(id) = previous {
       let Some(attempt) = Attempt::load(&self.main, &row.id, &id)? else {
         return reject(ErrorCode::Conflict);
@@ -137,10 +140,11 @@ impl Database {
     if self.in_safe_mode() {
       return reject(ErrorCode::Unavailable);
     }
+    self.expire_kit_revocations(now)?;
     self.expire_enrollments(now)?;
     match self.device(&key, now)? {
       Device::Unknown => return reject(ErrorCode::Unauthorized),
-      Device::Revoked => return reject(ErrorCode::Forbidden),
+      Device::Revoked | Device::RevocationPending => return reject(ErrorCode::Forbidden),
       _ => {}
     }
     let row = self.find_enrollment(&enrollment)?;
@@ -161,6 +165,9 @@ impl Database {
       return decided(&row, decision).map(CheckWork::Decided);
     }
     self.enrollment_open(&row, now)?;
+    if self.transfer_pending(&row.id)? {
+      return reject(ErrorCode::KeyInUse);
+    }
     if row.phase != Phase::Pending
       || row.challenge != Some(id)
       || self.nonce_epoch()? != attempt.epoch
@@ -193,6 +200,7 @@ impl Database {
     clock: &dyn crate::store::Clock,
   ) -> Result<EnrollmentReply> {
     let now = clock.now();
+    self.expire_kit_revocations(now)?;
     let CheckProof {
       enrollment,
       attempt: id,
@@ -209,6 +217,10 @@ impl Database {
     {
       decide(&self.main, &id, &hash, "check_failed")?;
       return reject(ErrorCode::CheckFailed);
+    }
+    if self.transfer_pending(&current.id)? {
+      decide(&self.main, &id, &hash, "key_in_use")?;
+      return reject(ErrorCode::KeyInUse);
     }
     let mut record = self.load_record(&current.id, PENDING_RECORD)?;
     let result = record.activate_with(
@@ -267,37 +279,55 @@ impl Database {
   ) -> Result<EnrollmentReply> {
     let group = record.info().group_key.to_bytes();
     let pair = prepared.pair_id().to_bytes();
-    let purpose = purpose_name(row.purpose);
-    let list = Scope {
-      subject: row.account,
-      kind: CounterKind::DeviceList,
-    };
-    let old_version = counter(&self.main, list)?;
-    let new_version = old_version
-      .checked_add(1)
-      .context("device list version exhausted")?;
     let owns_key = key_for(&self.main, &row.account, row.purpose)?;
     if owns_key.is_some_and(|owned| owned != group) {
       return reject(ErrorCode::Conflict);
     }
-    let mut updates = vec![CounterUpdate {
-      scope: list,
-      version: new_version,
-      value: Vec::new(),
-    }];
+    if row.kind == Kind::Import
+      && transfers::owner_of(&self.main, &group)?.is_some_and(|owner| owner != row.account)
+    {
+      let now = clock.now();
+      ensure_current(&self.main, &self.local, &row.id, id, now)?;
+      return self.save_transfer_ready(row, id, hash, &record, &prepared);
+    }
+    let mut updates = vec![bump(
+      &self.main,
+      row.account,
+      CounterKind::DeviceList,
+      Vec::new(),
+    )?];
     if row.purpose == KeyPurpose::User && owns_key.is_none() {
-      let scope = Scope {
-        subject: row.account,
-        kind: CounterKind::Ownership,
+      updates.push(bump(
+        &self.main,
+        row.account,
+        CounterKind::Ownership,
+        group.to_vec(),
+      )?);
+    }
+    let activates_device = kits::forms_member(&self.main, row)?;
+    let kind = kits::kind(&self.main, &row.recipient)?;
+    let now = clock.now();
+    let old_kit = if activates_device
+      && kind == DeviceKind::RecoveryKit
+      && kits::kind(&self.main, &row.initiator)? == DeviceKind::RecoveryKit
+    {
+      let mark = Tombstone {
+        account: row.account,
+        device: row.initiator,
+        pair: None,
+        at: now,
       };
-      let version = counter(&self.main, scope)?
-        .checked_add(1)
-        .context("ownership version exhausted")?;
-      updates.push(CounterUpdate {
-        scope,
-        version,
-        value: group.to_vec(),
-      });
+      Some((random()?, self.prepare_revocation(mark)?))
+    } else {
+      None
+    };
+    if activates_device {
+      updates.push(bump(
+        &self.main,
+        row.account,
+        CounterKind::Membership,
+        Vec::new(),
+      )?);
     }
     let active = secrets::seal(
       &self.keys,
@@ -306,66 +336,103 @@ impl Database {
       &record.active_record_bytes(&prepared)?,
     )?;
     let share = secrets::seal(&self.keys, &row.id, SHARE, &prepared.storage_bytes()?)?;
-    let committed = self.tracked_with_local(&updates, |tx, local| {
-      ensure_current(tx, local, &row.id, id, clock.now())?;
+    let marks: Vec<_> = old_kit
+      .iter()
+      .map(|(id, revocation)| (*id, revocation.mark))
+      .collect();
+    let committed = self.tracked_with_tombstones(&updates, &marks, |tx, local| {
+      let now = clock.now();
+      ensure_current(tx, local, &row.id, id, now)?;
+      kits::admit(tx, row, kind, now)?;
+      let recovered = kits::check_source(tx, local, row, now)? && kind == DeviceKind::Browser;
       if row.purpose == KeyPurpose::User && ownership_frozen(local, &row.account, &group)? {
         return reject(ErrorCode::Unavailable);
       }
-      // Unique A ownership is acquired by the same commit that makes the pair usable.
-      let inserted = tx.execute(
-        "INSERT INTO account_keys (account_id, purpose, public_key) VALUES (?1, ?2, ?3)
-         ON CONFLICT (public_key) WHERE purpose = 'user' DO NOTHING
-         ON CONFLICT (account_id, purpose) DO NOTHING",
-        params![row.account, purpose, group],
-      )?;
-      if inserted == 0 && key_for(tx, &row.account, row.purpose)? != Some(group) {
-        return reject(ErrorCode::KeyInUse);
-      }
-      tx.execute(
-        "UPDATE account_keys SET list_version = list_version + 1 WHERE account_id = ?1 AND purpose = ?2",
-        params![row.account, purpose],
-      )?;
-      secrets::put_envelope(tx, &row.id, ACTIVE_RECORD, &active)?;
-      secrets::put_envelope(tx, &row.id, SHARE, &share)?;
-      tx.execute("DELETE FROM sealed_records WHERE id = ?1 AND purpose = ?2", params![row.id, PENDING_RECORD])?;
-      ensure!(tx.execute(
-        "UPDATE enrollments SET phase = 'active' WHERE id = ?1 AND phase = 'pending' AND challenge_id = ?2",
-        params![row.id, id],
-      )? == 1, "activation was superseded");
+      activate_pair(tx, row, id, group, &active, &share, recovered)?;
       decide(tx, &id, &hash, "active")?;
-      tx.execute(
-        "UPDATE devices SET state = 'active' WHERE device_key = ?1 AND state = 'enrolling'
-         AND (SELECT count(DISTINCT purpose) FROM enrollments WHERE recipient = ?1 AND phase = 'active') = 2",
-        [row.recipient],
-      )?;
+      if activates_device {
+        kits::activate_member(tx, row, now)?;
+        if let Some((_, revocation)) = &old_kit {
+          revocation.apply(tx, false)?;
+        }
+      }
       Ok(())
     });
-    if let Err(error) = &committed {
-      match error
-        .downcast_ref::<Rejection>()
-        .map(|rejection| rejection.0)
-      {
-        Some(ErrorCode::KeyInUse) => decide(&self.main, &id, &hash, "key_in_use")?,
-        Some(ErrorCode::Conflict) => {
-          let tx = self.main.transaction()?;
-          decide(&tx, &id, &hash, "conflict")?;
-          close(&tx, &row.id)?;
-          tx.commit()?;
-          self.enrollment_rounds.remove(&row.id);
-        }
-        _ => {}
-      }
+    if let Err(error) = &committed
+      && let Some(rejection) = error.downcast_ref::<Rejection>()
+    {
+      self.close_failed_activation(row, id, hash, rejection.0)?;
     }
     committed?;
+    if let Some((_, revocation)) = old_kit {
+      self.finish_revocation(&revocation)?;
+    }
     if row.kind == Kind::Reshare {
       self.enrollment_rounds.remove(&row.id);
     }
     let _share = record.mark_stored(prepared)?;
     Ok(EnrollmentReply::Active { pair_id: hex(pair) })
   }
+  fn close_failed_activation(
+    &mut self,
+    row: &Enrollment,
+    id: Id,
+    hash: Id,
+    code: ErrorCode,
+  ) -> Result<()> {
+    let decision = match code {
+      ErrorCode::Conflict => "conflict",
+      ErrorCode::RateLimited => "rate_limited",
+      _ => return Ok(()),
+    };
+    let tx = self.main.transaction()?;
+    decide(&tx, &id, &hash, decision)?;
+    close(&tx, &row.id)?;
+    tx.commit()?;
+    self.enrollment_rounds.remove(&row.id);
+    Ok(())
+  }
 }
 
-fn ensure_current(
+fn activate_pair(
+  tx: &Connection,
+  row: &Enrollment,
+  attempt: Id,
+  group: Id,
+  active: &[u8],
+  share: &[u8],
+  recovered: bool,
+) -> Result<()> {
+  let purpose = purpose_name(row.purpose);
+  // Unique A ownership is acquired by the same commit that makes the pair usable.
+  let inserted = tx.execute(
+    "INSERT INTO account_keys (account_id, purpose, public_key) VALUES (?1, ?2, ?3)
+         ON CONFLICT (public_key) WHERE purpose = 'user' DO NOTHING
+         ON CONFLICT (account_id, purpose) DO NOTHING",
+    params![row.account, purpose, group],
+  )?;
+  if inserted == 0 && key_for(tx, &row.account, row.purpose)? != Some(group) {
+    return reject(ErrorCode::KeyInUse);
+  }
+  tx.execute(
+        "UPDATE account_keys SET list_version = list_version + 1 WHERE account_id = ?1 AND purpose = ?2",
+        params![row.account, purpose],
+      )?;
+  secrets::put_envelope(tx, &row.id, ACTIVE_RECORD, active)?;
+  secrets::put_envelope(tx, &row.id, SHARE, share)?;
+  delete_pending_records(tx, &row.id)?;
+  ensure!(
+    tx.execute(
+      "UPDATE enrollments SET phase = 'active', recovery_source = ?3
+         WHERE id = ?1 AND phase = 'pending' AND challenge_id = ?2",
+      params![row.id, attempt, recovered],
+    )? == 1,
+    "activation was superseded"
+  );
+  Ok(())
+}
+
+pub(super) fn ensure_current(
   main: &Connection,
   local: &Connection,
   enrollment: &Id,
@@ -393,7 +460,7 @@ fn ensure_current(
   Ok(())
 }
 
-fn decide(db: &Connection, id: &Id, hash: &Id, decision: &str) -> Result<()> {
+pub(super) fn decide(db: &Connection, id: &Id, hash: &Id, decision: &str) -> Result<()> {
   ensure!(db.execute(
     "UPDATE storage_attempts SET answer_hash = ?2, decision = ?3 WHERE id = ?1 AND decision IS NULL",
     params![id, hash, decision],
@@ -401,7 +468,7 @@ fn decide(db: &Connection, id: &Id, hash: &Id, decision: &str) -> Result<()> {
   Ok(())
 }
 
-fn ownership_frozen(local: &Connection, account: &Id, group: &Id) -> Result<bool> {
+pub(super) fn ownership_frozen(local: &Connection, account: &Id, group: &Id) -> Result<bool> {
   // A restored main database can lack the previous owner's row. A key
   // mentioned by an isolated owner or any unresolved ownership intent still
   // cannot be claimed by another account.

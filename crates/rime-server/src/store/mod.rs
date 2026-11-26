@@ -168,7 +168,7 @@ impl Store {
       interval.tick().await;
       let clock = clock.clone();
       if self
-        .run(move |db| db.expire_enrollments(clock.now()))
+        .run(move |db| db.maintain_enrollment_state(clock.now()))
         .await
         .is_ok()
       {
@@ -201,6 +201,7 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-main.sql")),
   (100, include_str!("migrations/0100-main.sql")),
   (101, include_str!("migrations/0101-main.sql")),
+  (200, include_str!("migrations/0200-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),

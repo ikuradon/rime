@@ -202,7 +202,7 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
       .map(|response| Json(response).into_response())
       .map_err(Failure::from);
   }
-  if let Some(route) = enrollment::route(&parts.method, target, &body)? {
+  if let Some(route) = enrollment::route(&parts.method, target, &body, &api.origin)? {
     return enrollment::handle(&api, key, route).await;
   }
   let device = api

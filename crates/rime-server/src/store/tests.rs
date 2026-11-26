@@ -45,14 +45,14 @@ impl Files {
   fn key(&self) -> PathBuf {
     self.0.join("master.key")
   }
-  fn backup(&self) -> PathBuf {
+  pub(super) fn backup(&self) -> PathBuf {
     self.0.join("backup.db")
   }
   pub(super) fn open(&self) -> Database {
     Database::open(&self.directory(), &self.key()).unwrap()
   }
 
-  fn restore(&self) {
+  pub(super) fn restore(&self) {
     let directory = self.directory();
     for suffix in ["main.db-wal", "main.db-shm"] {
       let path = directory.join(suffix);
@@ -63,7 +63,7 @@ impl Files {
     fs::copy(self.backup(), directory.join("main.db")).unwrap();
   }
 
-  fn crash(&self, stage: &str, arg: Option<&str>) {
+  pub(super) fn crash(&self, stage: &str, arg: Option<&str>) {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
       .args(["--exact", "store::tests::crash_worker", "--nocapture"])
@@ -185,6 +185,8 @@ fn crash_worker() {
       at: NOW,
     })
     .unwrap();
+  } else if argument.as_deref() == Some("transfer") {
+    db.maintain_enrollment_state(NOW).unwrap();
   } else if let Some(argument) = argument {
     db.create_account(&account(Some(argument)), LIMITS)
       .unwrap()
@@ -217,7 +219,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
   let files = Files::new();
   {
     let db = files.open();
-    for (connection, migrations) in [(&db.main, 3), (&db.local, 2)] {
+    for (connection, migrations) in [(&db.main, 4), (&db.local, 2)] {
       let journal: String = connection
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .unwrap();
@@ -236,7 +238,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     )
     .is_err()
   );
-  assert_eq!(count(&db.main, "schema_migrations"), 3);
+  assert_eq!(count(&db.main, "schema_migrations"), 4);
   migrate(&mut db.main, &[(3, "CREATE TABLE partial (foo INTEGER);")]).unwrap();
   migrate(
     &mut db.main,
@@ -246,7 +248,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     ],
   )
   .unwrap();
-  assert_eq!(count(&db.main, "schema_migrations"), 5);
+  assert_eq!(count(&db.main, "schema_migrations"), 6);
   let id = db.id;
   drop(db);
   assert_eq!(files.open().id, id);

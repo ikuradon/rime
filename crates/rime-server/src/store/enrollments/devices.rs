@@ -7,7 +7,6 @@ use rime_core::Zeroizing;
 
 use super::super::{Tombstone, secrets};
 use super::*;
-use crate::ports::PushTarget;
 
 const PUSH: &str = "device-push";
 const REVOKE_PUSH: &str = "device-revoke-push";
@@ -128,12 +127,19 @@ impl Database {
     if self.scopes_closed(&scopes)? {
       return reject(ErrorCode::Unavailable);
     }
-    let user =
-      key_for(&self.main, &account, KeyPurpose::User)?.context("active account has no A")?;
+    let user = match key_for(&self.main, &account, KeyPurpose::User)? {
+      Some(key) => key,
+      None => self.main.query_row(
+        "SELECT value FROM counters WHERE subject = ?1 AND kind = ?2",
+        params![account, CounterKind::Ownership as i64],
+        |r| r.get(0),
+      )?,
+    };
     let signer =
       key_for(&self.main, &account, KeyPurpose::Signer)?.context("active account has no B")?;
     let mut stmt = self.main.prepare(
-      "SELECT device_key, name, created_at, state, revocation_at FROM devices WHERE account_id = ?1 ORDER BY device_key",
+      "SELECT device_key, name, created_at, state, revocation_at, kit_generation
+       FROM devices WHERE account_id = ?1 ORDER BY device_key",
     )?;
     let mut devices = Vec::new();
     let mut rows = stmt.query([account])?;
@@ -156,22 +162,32 @@ impl Database {
           _ => DeviceState::Enrolling,
         }
       };
+      let kit_generation = row.get::<_, Option<u64>>(5)?;
       devices.push(DeviceInfo {
         device_key: hex(id),
         name: row.get(1)?,
         created_at: row.get(2)?,
-        kind: DeviceKind::Browser,
+        kind: if kit_generation.is_some() {
+          DeviceKind::RecoveryKit
+        } else {
+          DeviceKind::Browser
+        },
         state,
-        kit_generation: None,
+        kit_generation,
         revocation_at: revoked_at.or(row.get(4)?),
         pairs,
       });
     }
+    let current_kit_generation = devices
+      .iter()
+      .filter(|d| d.state == DeviceState::Active)
+      .filter_map(|d| d.kit_generation)
+      .max();
     Ok(DeviceList {
       account_id: hex(account),
       user_key: hex(user),
       signer_key: hex(signer),
-      current_kit_generation: None,
+      current_kit_generation,
       devices,
     })
   }
@@ -195,6 +211,15 @@ impl Database {
       Some(other) if other == account => {}
       Some(_) => return reject(ErrorCode::Forbidden),
       None => return reject(ErrorCode::NotFound),
+    }
+    if key != target
+      && kits::kind(&self.main, &target)? == DeviceKind::RecoveryKit
+      && matches!(
+        self.device(&target, now)?,
+        Device::Active | Device::RevocationPending
+      )
+    {
+      return self.schedule_kit_revocation(account, target, now);
     }
     self.revoke(Tombstone {
       account,
@@ -278,6 +303,37 @@ impl Database {
     operation: &Id,
     mark: Tombstone,
   ) -> Result<()> {
+    let revocation = self.prepare_revocation(mark)?;
+    let tx = self.main.transaction()?;
+    tx.execute(
+      "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)",
+      params![
+        operation,
+        mark.account,
+        mark.device,
+        mark.pair.as_ref().map_or(&[] as &[u8], |id| id.as_slice()),
+        mark.at
+      ],
+    )?;
+    revocation.apply(&tx, true)?;
+    let has_account: bool = tx.query_row(
+      "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = ?1)",
+      [mark.account],
+      |r| r.get(0),
+    )?;
+    if has_account {
+      tx.execute(
+        "INSERT INTO counters (subject, kind, version) VALUES (?1, ?2, 1)
+         ON CONFLICT (subject, kind) DO UPDATE SET version = version + 1",
+        params![mark.account, CounterKind::DeviceList as i64],
+      )?;
+    }
+    super::super::record_commit(&tx, operation)?;
+    tx.commit()?;
+    self.finish_revocation(&revocation)
+  }
+
+  pub(super) fn prepare_revocation(&self, mark: Tombstone) -> Result<Revocation> {
     let rows = self.affected_enrollments(&mark)?;
     let mut affected = Vec::with_capacity(rows.len());
     for row in rows {
@@ -297,70 +353,16 @@ impl Database {
     } else {
       None
     };
-    let tx = self.main.transaction()?;
-    tx.execute(
-      "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)",
-      params![
-        operation,
-        mark.account,
-        mark.device,
-        mark.pair.as_ref().map_or(&[] as &[u8], |id| id.as_slice()),
-        mark.at
-      ],
-    )?;
-    let mut changed = [false; 2];
-    for (id, purpose, point) in &affected {
-      if let Some(point) = point {
-        tx.execute(
-          "UPDATE enrollments SET revoked_share = ?2 WHERE id = ?1",
-          params![id, point.as_slice()],
-        )?;
-        changed[usize::from(*purpose == KeyPurpose::Signer)] = true;
-      }
-      close(&tx, id)?;
-    }
-    for (changed, purpose) in changed
-      .into_iter()
-      .zip([KeyPurpose::User, KeyPurpose::Signer])
-    {
-      if changed {
-        tx.execute(
-          "UPDATE account_keys SET list_version = list_version + 1 WHERE account_id = ?1 AND purpose = ?2",
-          params![mark.account, purpose_name(purpose)],
-        )?;
-      }
-    }
-    if changed[0] {
-      release_user_key(&tx, &mark.account)?;
-    }
-    if mark.pair.is_none() {
-      save_snapshot(&tx, &self.keys, snapshot)?;
-      tx.execute(
-        "DELETE FROM sealed_records WHERE id = ?1 AND purpose = ?2",
-        params![mark.device, PUSH],
-      )?;
-      tx.execute(
-        "UPDATE devices SET state = 'revoked', revocation_at = ?3
-         WHERE account_id = ?1 AND device_key = ?2 AND state <> 'revoked'",
-        params![mark.account, mark.device, mark.at],
-      )?;
-    }
-    let has_account: bool = tx.query_row(
-      "SELECT EXISTS (SELECT 1 FROM accounts WHERE id = ?1)",
-      [mark.account],
-      |r| r.get(0),
-    )?;
-    if has_account {
-      tx.execute(
-        "INSERT INTO counters (subject, kind, version) VALUES (?1, ?2, 1)
-         ON CONFLICT (subject, kind) DO UPDATE SET version = version + 1",
-        params![mark.account, CounterKind::DeviceList as i64],
-      )?;
-    }
-    super::super::record_commit(&tx, operation)?;
-    tx.commit()?;
-    for (id, _, _) in affected {
-      self.enrollment_rounds.remove(&id);
+    Ok(Revocation {
+      mark,
+      affected,
+      snapshot,
+    })
+  }
+
+  pub(super) fn finish_revocation(&mut self, revocation: &Revocation) -> Result<()> {
+    for (id, _, _) in &revocation.affected {
+      self.enrollment_rounds.remove(id);
     }
     self.prune_nonces()
   }
@@ -380,7 +382,7 @@ impl Database {
     )
   }
 
-  fn push_snapshot(&self, key: &Id) -> Result<Option<PushTarget>> {
+  fn push_snapshot(&self, key: &Id) -> Result<Option<(u64, Vec<u8>)>> {
     let version: Option<u64> = self
       .main
       .query_row(
@@ -394,12 +396,76 @@ impl Database {
       return Ok(None);
     };
     let bytes = secrets::get(&self.main, &self.keys, key, PUSH)?;
-    let subscription = serde_json::from_slice(&bytes)?;
-    Ok(Some(PushTarget::Snapshot {
-      device_key: hex(*key),
-      subscription_version,
-      subscription,
-    }))
+    let envelope = secrets::seal(&self.keys, key, REVOKE_PUSH, &bytes)?;
+    Ok(Some((subscription_version, envelope)))
+  }
+}
+
+pub(super) struct Revocation {
+  pub(super) mark: Tombstone,
+  affected: Vec<(Id, KeyPurpose, Option<[u8; 33]>)>,
+  snapshot: Option<(u64, Vec<u8>)>,
+}
+
+impl Revocation {
+  pub(super) fn apply(&self, tx: &Connection, release: bool) -> Result<()> {
+    let mark = self.mark;
+    let mut changed = [false; 2];
+    for (id, purpose, point) in &self.affected {
+      if let Some(point) = point {
+        tx.execute(
+          "UPDATE enrollments SET revoked_share = ?2 WHERE id = ?1",
+          params![id, point.as_slice()],
+        )?;
+        changed[usize::from(*purpose == KeyPurpose::Signer)] = true;
+      }
+      close(tx, id)?;
+    }
+    for (changed, purpose) in changed
+      .into_iter()
+      .zip([KeyPurpose::User, KeyPurpose::Signer])
+    {
+      if changed {
+        tx.execute(
+          "UPDATE account_keys SET list_version = list_version + 1 WHERE account_id = ?1 AND purpose = ?2",
+          params![mark.account, purpose_name(purpose)],
+        )?;
+      }
+    }
+    if release && changed[0] {
+      release_user_key(tx, &mark.account)?;
+    }
+    if mark.pair.is_none() {
+      if let Some((version, envelope)) = &self.snapshot {
+        secrets::put_envelope(tx, &mark.device, REVOKE_PUSH, envelope)?;
+        tx.execute(
+          "INSERT INTO revocation_push VALUES (?1, ?2) ON CONFLICT (device_key) DO NOTHING",
+          params![mark.device, version],
+        )?;
+      }
+      tx.execute(
+        "DELETE FROM sealed_records WHERE id = ?1 AND purpose = ?2",
+        params![mark.device, PUSH],
+      )?;
+      let was_member: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM devices WHERE device_key = ?1 AND state IN ('active', 'revocation_pending'))",
+        [mark.device], |r| r.get(0),
+      )?;
+      tx.execute(
+        "UPDATE devices SET state = 'revoked', revocation_at = ?3
+         WHERE account_id = ?1 AND device_key = ?2 AND state <> 'revoked'",
+        params![mark.account, mark.device, mark.at],
+      )?;
+      if release && was_member {
+        tx.execute(
+          "INSERT INTO counters (subject, kind, version) VALUES (?1, ?2, 1)
+           ON CONFLICT (subject, kind) DO UPDATE SET version = version + 1",
+          params![mark.account, CounterKind::Membership as i64],
+        )?;
+        kits::devices_changed(tx, &mark.account, mark.at)?;
+      }
+    }
+    Ok(())
   }
 }
 
@@ -419,28 +485,6 @@ fn release_user_key(db: &Connection, account: &Id) -> Result<()> {
       "INSERT INTO counters (subject, kind, version, value) VALUES (?1, ?2, 1, ?3)
        ON CONFLICT (subject, kind) DO UPDATE SET version = version + 1, value = excluded.value",
       params![account, CounterKind::Ownership as i64, group],
-    )?;
-  }
-  Ok(())
-}
-
-fn save_snapshot(
-  db: &Connection,
-  keys: &crate::kms::FileKeys,
-  target: Option<PushTarget>,
-) -> Result<()> {
-  if let Some(PushTarget::Snapshot {
-    device_key,
-    subscription_version,
-    subscription,
-  }) = target
-  {
-    let key = device_key.to_bytes();
-    let bytes = Zeroizing::new(serde_json::to_vec(&subscription)?);
-    secrets::put(db, keys, &key, REVOKE_PUSH, &bytes)?;
-    db.execute(
-      "INSERT INTO revocation_push VALUES (?1, ?2) ON CONFLICT (device_key) DO NOTHING",
-      params![key, subscription_version],
     )?;
   }
   Ok(())
