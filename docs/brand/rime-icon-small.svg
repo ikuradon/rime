@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<title>Rime icon, small sizes: split frost crystal</title>
+<rect width="512" height="512" fill="#0B1530"/>
+<defs>
+<clipPath id="l"><rect x="0" y="0" width="236" height="512"/></clipPath>
+<clipPath id="r"><rect x="276" y="0" width="236" height="512"/></clipPath>
+<path id="f" d="M256 256L441 256M391 256L416 213M391 256L416 299M256 256L348 416M324 373L374 373M324 373L298 416M256 256L164 416M189 373L214 416M189 373L139 373M256 256L71 256M121 256L96 299M121 256L96 213M256 256L163 96M188 139L138 139M188 139L213 96M256 256L348 96M324 139L298 96M324 139L374 139" fill="none" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/>
+</defs>
+<g clip-path="url(#l)" transform="translate(-14 0)"><use href="#f" stroke="#BFEAFF"/></g>
+<g clip-path="url(#r)" transform="translate(14 0)"><use href="#f" stroke="#7C8CFF"/></g>
+</svg>
