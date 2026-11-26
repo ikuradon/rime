@@ -1,5 +1,5 @@
 use std::{
-  collections::{BTreeSet, HashMap},
+  collections::{BTreeMap, HashMap, hash_map::Entry},
   net::IpAddr,
   sync::{Arc, Mutex, PoisonError, Weak, atomic::AtomicU64},
   time::Duration,
@@ -33,7 +33,8 @@ pub(super) struct Inbox {
 
 struct RequestState {
   clock: u64,
-  expirations: BTreeSet<(u64, EventId)>,
+  expirations: BTreeMap<(u64, EventId), IpAddr>,
+  replay_counts: HashMap<IpAddr, usize>,
   outstanding: Vec<Outstanding>,
   next_window: Instant,
   author_counts: HashMap<PublicKey, u32>,
@@ -52,7 +53,8 @@ impl Inbox {
       sender,
       state: Mutex::new(RequestState {
         clock: 0,
-        expirations: BTreeSet::new(),
+        expirations: BTreeMap::new(),
+        replay_counts: HashMap::new(),
         outstanding: Vec::new(),
         next_window: Instant::now(),
         author_counts: HashMap::new(),
@@ -93,17 +95,27 @@ impl Inbox {
     let now = state.clock.max(Timestamp::now().as_secs());
     state.clock = now;
     let created_at = event.created_at.as_secs();
-    let skew = u64::from(config.signer_request_clock_skew_seconds);
-    if now.abs_diff(created_at) > skew {
+    let past = u64::from(config.signer_request_clock_skew_seconds);
+    let future = u64::from(config.signer_request_future_skew_seconds);
+    if created_at < now.saturating_sub(past) || created_at > now.saturating_add(future) {
       return Err("invalid: signer request timestamp outside the allowed window");
     }
     state.expire(now);
-    let expiration = (created_at.saturating_add(skew), event.id);
-    if state.expirations.contains(&expiration) {
+    let expiration = (created_at.saturating_add(past), event.id);
+    if state.expirations.contains_key(&expiration) {
       return Err("duplicate: signer request already accepted");
     }
     if state.expirations.len() >= config.signer_replay_capacity {
       return Err("rate-limited: signer replay cache is full");
+    }
+    if state
+      .replay_counts
+      .get(&source)
+      .copied()
+      .unwrap_or_default()
+      >= config.signer_replay_capacity_per_source
+    {
+      return Err("rate-limited: signer replay cache is full for this source");
     }
 
     let permit = self.sender.try_reserve().map_err(|error| match error {
@@ -120,7 +132,8 @@ impl Inbox {
     });
     *state.author_counts.entry(event.pubkey).or_default() += 1;
     *state.source_counts.entry(source).or_default() += 1;
-    state.expirations.insert(expiration);
+    state.expirations.insert(expiration, source);
+    *state.replay_counts.entry(source).or_default() += 1;
     permit.send(RelayRequest {
       signer,
       event: Arc::clone(event),
@@ -132,11 +145,17 @@ impl Inbox {
 
 impl RequestState {
   fn expire(&mut self, now: u64) {
-    while let Some(&(expiry, _)) = self.expirations.first() {
+    while let Some((&(expiry, _), &source)) = self.expirations.first_key_value() {
       if expiry >= now {
         break;
       }
       self.expirations.pop_first();
+      if let Entry::Occupied(mut count) = self.replay_counts.entry(source) {
+        *count.get_mut() -= 1;
+        if *count.get() == 0 {
+          count.remove();
+        }
+      }
     }
   }
 
@@ -257,7 +276,7 @@ mod tests {
     let author = Keys::generate();
     let now = Timestamp::now();
     let old = Timestamp::from_secs(now.as_secs() - 700);
-    let future = Timestamp::from_secs(now.as_secs() + 700);
+    let future = Timestamp::from_secs(now.as_secs() + 100);
     let first_ip = IpAddr::from([192, 0, 2, 1]);
     let other_ip = IpAddr::from([192, 0, 2, 2]);
     let first = request(&author, signer, now, "accepted once");
@@ -293,6 +312,62 @@ mod tests {
       receiver.try_recv(),
       Err(mpsc::error::TryRecvError::Empty)
     ));
+  }
+
+  #[test]
+  fn replay_record_limit_is_separate_for_each_source_and_expires() {
+    let config = RelayConfig {
+      signer_replay_capacity_per_source: 1,
+      ..RelayConfig::default()
+    };
+    let (sender, mut receiver) = mpsc::channel(4);
+    let inbox = Inbox::new(sender);
+    let signer = Keys::generate().public_key();
+    let author = Keys::generate();
+    let now = Timestamp::now();
+    let first_source = IpAddr::from([192, 0, 2, 1]);
+    let second_source = IpAddr::from([192, 0, 2, 2]);
+
+    let first = request(&author, signer, now, "first source");
+    inbox
+      .enqueue(&config, first_source, signer, &first)
+      .unwrap();
+    drop(receiver.try_recv().unwrap());
+    let second = request(&author, signer, now, "different ID");
+    assert_eq!(
+      inbox.enqueue(&config, first_source, signer, &second),
+      Err("rate-limited: signer replay cache is full for this source")
+    );
+    inbox
+      .enqueue(&config, second_source, signer, &second)
+      .unwrap();
+    drop(receiver.try_recv().unwrap());
+
+    let expiry = now.as_secs() + u64::from(config.signer_request_clock_skew_seconds);
+    {
+      let mut state = inbox.state.lock().unwrap();
+      state.expire(expiry);
+      assert_eq!(state.replay_counts.len(), 2);
+      state.clock = expiry + 1;
+    }
+    let fresh = request(
+      &author,
+      signer,
+      Timestamp::from_secs(expiry + 1),
+      "after expiry",
+    );
+    inbox
+      .enqueue(&config, first_source, signer, &fresh)
+      .unwrap();
+    assert!(
+      inbox
+        .enqueue(&config, second_source, signer, &first)
+        .unwrap_err()
+        .starts_with("invalid:")
+    );
+    let state = inbox.state.lock().unwrap();
+    assert_eq!(state.replay_counts.len(), 1);
+    assert_eq!(state.expirations.len(), 1);
   }
 
   #[test]

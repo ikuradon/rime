@@ -50,7 +50,7 @@ impl Session {
     let parts: Vec<&RawValue> = serde_json::from_str(text).unwrap_or_default();
     match (protocol::command(&parts), allowed) {
       (Some(Command::Event(raw)), true) => {
-        let reply = relay.publish(connection.ip, raw);
+        let reply = relay.publish(connection.source, raw);
         self.has_command |= reply[2].as_bool() == Some(true);
         Some(reply)
       }

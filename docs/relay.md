@@ -23,6 +23,9 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/relay
     "max_message_bytes": 65536,
     "max_connections": 128,
     "max_connections_per_ip": 16,
+    "trusted_proxies": [],
+    "forwarded_header": "x_forwarded_for",
+    "ipv6_prefix_length": 64,
     "messages_per_second": 20,
     "max_pending_events": 256,
     "max_subscriptions": 16,
@@ -32,7 +35,9 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/relay
     "write_timeout_seconds": 5,
     "signer_requests_per_second": 4,
     "signer_request_clock_skew_seconds": 600,
-    "signer_replay_capacity": 65536
+    "signer_request_future_skew_seconds": 60,
+    "signer_replay_capacity": 65536,
+    "signer_replay_capacity_per_source": 4096
   },
   "signer_keys": []
 }
@@ -43,9 +48,9 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/relay
   単一の `p` タグ付き応答を中継する。`signer_keys` に B の 64 桁の hex 公開鍵を列挙する。
   一覧が空なら起動時に警告を記録する。購読は公開で、通信内容の機密性は NIP-46 の暗号化で保護する。
 - サイズ上限は WebSocket フレームと、断片化された場合を含むメッセージ全体に適用する。
-  同時接続数には Relay 全体と TCP の送信元 IP ごとの上限を適用する。リバースプロキシ経由の
-  接続はプロキシの IP で数える。プロキシ側でも利用者ごとの上限を適用し、Relay 側では
-  プロキシの IP が使う枠を調整できる。Relay は転送元を示す HTTP ヘッダーを使わない。
+  同時接続数には Relay 全体と送信元ごとの上限を適用する。IPv4 はアドレス単位、IPv6 は
+  `ipv6_prefix_length`（0〜128、既定は 64）で指定したプレフィックス単位で数える。
+  IPv4-mapped IPv6 アドレスは IPv4 として扱う。
 - メッセージ頻度と購読数は接続ごと、filter 数は `REQ` ごとに数える。頻度の上限には 1 秒分の
   バーストを許容する。最初の超過メッセージは拒否し、連続して超過すると接続を閉じる。
 - 有効な `REQ` または `EVENT` を最初のタイムアウト以内に送る。サーバは 30 秒またはアイドル
@@ -54,6 +59,20 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/relay
 - 購読に一致したイベントだけを接続ごとのキューに積む。キューが満杯になった接続には可能なら
   `CLOSED` を送って閉じる。書き込みがタイムアウトした接続も閉じる。同じイベントが複数の
   購読 ID に一致した場合は、購読 ID ごとに 1 件を配信する。
+
+## リバースプロキシ
+
+`trusted_proxies` に、管理下のプロキシの IPv4 または IPv6 CIDR を指定する。TCP の接続元が
+この一覧に含まれる場合だけ、`forwarded_header` で選んだ `X-Forwarded-For`
+（`x_forwarded_for`）または `Forwarded`（`forwarded`）を右からたどり、最初の信頼外の
+アドレスを採用する。既定では一覧が空のため、TCP の接続元を使う。選んだヘッダーがない場合、
+信頼済みの区間から有効なアドレスを判定できない場合も TCP の接続元を使う。
+
+各プロキシでは選んだヘッダーに実際の接続元を設定する。外部と接する最初のプロキシは
+利用者から届いた同名ヘッダーを置き換え、後段のプロキシは接続元を末尾に追加する。
+直接クライアントが接続に使うアドレス範囲は `trusted_proxies` から除く。
+判定した送信元と IPv6 プレフィックスは WebSocket の接続枠と内部キューの受付枠で共用する。
+[RFC 7239](https://www.rfc-editor.org/rfc/rfc7239.html)
 
 ## NIP-46 処理との接続
 
@@ -65,13 +84,15 @@ B 宛ての検証済みイベントを暗号文のまま渡す。ローカルの
 扱い、宛先が別のローカル B でも内部キューに戻さない。現在のバイナリは設定ファイルから
 B の固定一覧を読み込む。NIP-46 の受信処理は未接続。
 
-内部キューへの投入には、署名済みの `created_at` の許容幅と、受け付けたイベント ID の
-重複検査を適用する。イベント ID は `created_at` に許容幅を足した時刻までメモリに保持し、
-記録枠が埋まった場合は期限前の ID を消さずに新着を拒否する。再起動をまたぐ要求 ID の再送対策、
-復号とクライアントの認可は NIP-46 処理側が担う。
+内部キューへの投入には、署名済みの `created_at` の許容幅（既定で過去 600 秒、未来 60 秒）と
+イベント ID の重複検査を適用する。ID は `created_at` に過去側の許容幅を足した時刻まで
+メモリに保持する。記録枠には Relay 全体と送信元ごとの上限があり、いずれかが埋まると
+期限前の ID を消さずに新着を拒否する。B の応答や内部キューを経由しないイベントは、
+同一 ID の再送もライブ配信する。再起動をまたぐ要求 ID の再送対策、復号とクライアントの
+認可は NIP-46 処理側が担う。
 
-内部キューへの投入頻度は作者ごとに設定値、TCP 送信元 IP ごとにその 2 倍を上限とする。
-処理中を含む同時要求数は作者ごとにキュー容量の 4 分の 1、IP ごとに 2 分の 1 を上限とする
+内部キューへの投入頻度は作者ごとに設定値、送信元ごとにその 2 倍を上限とする。
+処理中を含む同時要求数は作者ごとにキュー容量の 4 分の 1、送信元ごとに 2 分の 1 を上限とする
 （切り捨て、最低 1 件）。応答処理が終わったら `RelayRequest` を破棄して枠を返す。
 受信キューが満杯または終了している場合は要求を拒否する。過負荷の累計は初回と 2 のべき乗に
 達した時点で警告に記録する。

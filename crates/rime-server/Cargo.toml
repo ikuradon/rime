@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum = { workspace = true, features = ["ws"] }
+ipnet = { version = "2.11.0", features = ["serde"] }
 nostr = { version = "0.45.7", default-features = false, features = ["std"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["raw_value"] }

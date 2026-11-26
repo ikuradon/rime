@@ -5,6 +5,7 @@ mod connections;
 mod inbox;
 mod protocol;
 mod socket;
+mod source;
 
 use std::{
   collections::BTreeSet,
@@ -31,6 +32,7 @@ use tokio::sync::mpsc;
 
 pub use self::config::{RelayConfig, RelayPolicy};
 pub use self::inbox::RelayRequest;
+pub use self::source::ForwardedHeader;
 use self::{connections::Connections, inbox::Inbox};
 
 const NIP11_CONTENT_TYPE: &str = "application/nostr+json";
@@ -84,10 +86,8 @@ async fn upgrade_or_info(
         tracing::error!("relay requires TCP peer connection metadata");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
       };
-      let (connection, queues) = match relay
-        .connections
-        .connect(addr.ip().to_canonical(), &relay.config)
-      {
+      let source = source::group(addr.ip(), &headers, &relay.config);
+      let (connection, queues) = match relay.connections.connect(source, &relay.config) {
         Ok(connection) => connection,
         Err(reason) => return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response(),
       };

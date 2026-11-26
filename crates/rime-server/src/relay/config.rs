@@ -1,8 +1,11 @@
 use std::time::Duration;
 
 use anyhow::ensure;
+use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
+
+use super::ForwardedHeader;
 
 /// Policy for verified kind 24133 events.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
@@ -23,6 +26,9 @@ pub struct RelayConfig {
   pub max_message_bytes: usize,
   pub max_connections: usize,
   pub max_connections_per_ip: usize,
+  pub trusted_proxies: Vec<IpNet>,
+  pub forwarded_header: ForwardedHeader,
+  pub ipv6_prefix_length: u8,
   pub messages_per_second: u32,
   pub max_pending_events: usize,
   pub max_subscriptions: usize,
@@ -32,7 +38,9 @@ pub struct RelayConfig {
   pub write_timeout_seconds: u32,
   pub signer_requests_per_second: u32,
   pub signer_request_clock_skew_seconds: u32,
+  pub signer_request_future_skew_seconds: u32,
   pub signer_replay_capacity: usize,
+  pub signer_replay_capacity_per_source: usize,
 }
 
 impl Default for RelayConfig {
@@ -42,6 +50,9 @@ impl Default for RelayConfig {
       max_message_bytes: 64 * 1024,
       max_connections: 128,
       max_connections_per_ip: 16,
+      trusted_proxies: Vec::new(),
+      forwarded_header: ForwardedHeader::default(),
+      ipv6_prefix_length: 64,
       messages_per_second: 20,
       max_pending_events: 256,
       max_subscriptions: 16,
@@ -51,7 +62,9 @@ impl Default for RelayConfig {
       write_timeout_seconds: 5,
       signer_requests_per_second: 4,
       signer_request_clock_skew_seconds: 600,
+      signer_request_future_skew_seconds: 60,
       signer_replay_capacity: 65_536,
+      signer_replay_capacity_per_source: 4_096,
     }
   }
 }
@@ -66,6 +79,10 @@ impl RelayConfig {
     ensure!(
       self.max_connections_per_ip > 0,
       "max_connections_per_ip must be positive"
+    );
+    ensure!(
+      self.ipv6_prefix_length <= 128,
+      "ipv6_prefix_length must be in 0..=128"
     );
     ensure!(
       (1..=Semaphore::MAX_PERMITS).contains(&self.max_pending_events),
@@ -107,6 +124,10 @@ impl RelayConfig {
       self.signer_replay_capacity > 0,
       "signer_replay_capacity must be positive"
     );
+    ensure!(
+      self.signer_replay_capacity_per_source > 0,
+      "signer_replay_capacity_per_source must be positive"
+    );
     Ok(())
   }
 
@@ -141,10 +162,17 @@ mod tests {
       "signer_requests_per_second",
       "signer_request_clock_skew_seconds",
       "signer_replay_capacity",
+      "signer_replay_capacity_per_source",
     ] {
       let config: RelayConfig = serde_json::from_str(&format!(r#"{{"{field}":0}}"#)).unwrap();
       assert!(config.validate().unwrap_err().to_string().contains(field));
     }
     assert!(RelayConfig::default().validate().is_ok());
+    let config: RelayConfig = serde_json::from_str(r#"{"ipv6_prefix_length":129}"#).unwrap();
+    assert!(config.validate().is_err());
+    assert!(
+      serde_json::from_str::<RelayConfig>(r#"{"trusted_proxies":["192.0.2.0/33"]}"#).is_err()
+    );
+    assert!(serde_json::from_str::<RelayConfig>(r#"{"trusted_proxies":["192.0.2.0/24", "2001:db8::/64"],"forwarded_header":"x_forwarded_for"}"#).is_ok());
   }
 }

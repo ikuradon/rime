@@ -28,7 +28,7 @@ struct Registry {
 }
 
 struct Session {
-  ip: IpAddr,
+  source: IpAddr,
   subscriptions: HashMap<String, Subscription>,
   outgoing: mpsc::Sender<Delivery>,
   overload: Option<oneshot::Sender<()>>,
@@ -36,7 +36,7 @@ struct Session {
 
 struct Subscription {
   id: Arc<str>,
-  filters: Vec<Filter>,
+  filters: Arc<[Filter]>,
 }
 
 pub(super) struct Delivery {
@@ -48,7 +48,7 @@ pub(super) struct Delivery {
 pub(super) struct Connection {
   registry: Arc<Connections>,
   id: u64,
-  pub ip: IpAddr,
+  pub source: IpAddr,
 }
 
 pub(super) struct SocketQueues {
@@ -63,7 +63,7 @@ impl Connections {
 
   pub(super) fn connect(
     self: &Arc<Self>,
-    ip: IpAddr,
+    source: IpAddr,
     config: &RelayConfig,
   ) -> Result<(Connection, SocketQueues), &'static str> {
     let mut registry = self.lock();
@@ -75,7 +75,7 @@ impl Connections {
     if registry
       .sessions
       .values()
-      .filter(|session| session.ip == ip)
+      .filter(|session| session.source == source)
       .count()
       >= config.max_connections_per_ip
     {
@@ -91,7 +91,7 @@ impl Connections {
     registry.sessions.insert(
       id,
       Session {
-        ip,
+        source,
         subscriptions: HashMap::new(),
         outgoing,
         overload: Some(overload),
@@ -101,7 +101,7 @@ impl Connections {
       Connection {
         registry: Arc::clone(self),
         id,
-        ip,
+        source,
       },
       SocketQueues { events, overloaded },
     ))
@@ -109,24 +109,56 @@ impl Connections {
 
   pub(super) fn forward(&self, event: &Arc<Event>) {
     let indexed_tags = protocol::index_tags(event);
-    // The registry lock orders publication with REQ and CLOSE. Only matching events
-    // consume queue space, and a writer never holds the lock across socket I/O.
+    // Take a snapshot of the subscriptions that existed when publication began.
+    // Retain filters for matching but keep only weak references to subscription IDs.
+    let snapshot: Vec<_> = self
+      .lock()
+      .sessions
+      .iter()
+      .filter(|(_, session)| session.overload.is_some() && !session.subscriptions.is_empty())
+      .map(|(&id, session)| {
+        let subscriptions: Vec<_> = session
+          .subscriptions
+          .values()
+          .map(|sub| (Arc::downgrade(&sub.id), Arc::clone(&sub.filters)))
+          .collect();
+        (id, subscriptions)
+      })
+      .collect();
+
+    let matched: Vec<_> = snapshot
+      .into_iter()
+      .filter_map(|(id, subs)| {
+        let subscriptions: Vec<_> = subs
+          .into_iter()
+          .filter(|(_, filters)| {
+            filters
+              .iter()
+              .any(|filter| filter.matches(event, &indexed_tags))
+          })
+          .map(|(id, _)| id)
+          .collect();
+        (!subscriptions.is_empty()).then_some((id, subscriptions))
+      })
+      .collect();
+    if matched.is_empty() {
+      return;
+    }
+    self.enqueue(event, matched);
+  }
+
+  fn enqueue(&self, event: &Arc<Event>, matched: Vec<(u64, Vec<Weak<str>>)>) {
     let mut overloaded = 0;
-    for session in self.lock().sessions.values_mut() {
+    let mut registry = self.lock();
+    for (id, mut subscriptions) in matched {
+      let Some(session) = registry.sessions.get_mut(&id) else {
+        continue;
+      };
       if session.overload.is_none() {
         continue;
       }
-      let subscriptions: Vec<_> = session
-        .subscriptions
-        .values()
-        .filter(|sub| {
-          sub
-            .filters
-            .iter()
-            .any(|filter| filter.matches(event, &indexed_tags))
-        })
-        .map(|sub| Arc::downgrade(&sub.id))
-        .collect();
+      // REQ or CLOSE may have invalidated a match since the snapshot.
+      subscriptions.retain(|id| id.strong_count() > 0);
       if !subscriptions.is_empty()
         && matches!(
           session.outgoing.try_send(Delivery {
@@ -141,6 +173,7 @@ impl Connections {
         let _ = overload.send(());
       }
     }
+    drop(registry);
     for _ in 0..overloaded {
       warn_overload(&self.slow_readers, "relay subscriber fell behind");
     }
@@ -170,7 +203,7 @@ impl Connection {
       raw
         .iter()
         .map(|raw| Filter::parse(raw))
-        .collect::<Result<_, _>>()
+        .collect::<Result<Arc<[Filter]>, _>>()
     };
     let mut registry = self.registry.lock();
     let Some(session) = registry.sessions.get_mut(&self.id) else {
@@ -256,6 +289,11 @@ mod tests {
       json!(["EOSE", "s"])
     );
     assert!(first.subscriptions[0].upgrade().is_none());
+    registry.enqueue(&signed, vec![(active.id, first.subscriptions)]);
+    assert!(matches!(
+      active_queues.events.try_recv(),
+      Err(mpsc::error::TryRecvError::Empty)
+    ));
 
     registry.forward(&signed);
     assert!(slow_queues.overloaded.try_recv().is_ok());

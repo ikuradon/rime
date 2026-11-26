@@ -2,16 +2,17 @@
 
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 
-use axum::http::StatusCode;
+use axum::{Router, http::StatusCode};
 use futures_util::{SinkExt as _, StreamExt as _};
 use nostr_sdk::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind, PublicKey, Tag};
 use rime_server::{
-  relay::{RelayConfig, RelayPolicy},
+  relay::{ForwardedHeader, RelayConfig, RelayPolicy},
   router_with_relay,
 };
 use serde_json::{Value, json};
 use tokio::{
   net::{TcpListener, TcpStream},
+  sync::mpsc,
   task::JoinHandle,
   time::{sleep, timeout},
 };
@@ -24,9 +25,12 @@ const DEADLINE: Duration = Duration::from_secs(5);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 async fn start(config: RelayConfig, signers: BTreeSet<PublicKey>) -> (String, JoinHandle<()>) {
+  start_router(router_with_relay(config, Arc::new(signers), None).unwrap()).await
+}
+
+async fn start_router(router: Router) -> (String, JoinHandle<()>) {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let address = listener.local_addr().unwrap();
-  let router = router_with_relay(config, Arc::new(signers), None).unwrap();
   let task = tokio::spawn(async move {
     axum::serve(
       listener,
@@ -36,6 +40,15 @@ async fn start(config: RelayConfig, signers: BTreeSet<PublicKey>) -> (String, Jo
     .unwrap();
   });
   (format!("ws://{address}/relay"), task)
+}
+
+async fn connect_with_header(url: &str, name: &'static str, value: &str) -> Result<Socket, Error> {
+  let mut request = url.into_client_request().unwrap();
+  request.headers_mut().insert(name, value.parse().unwrap());
+  timeout(DEADLINE, connect_async(request))
+    .await
+    .unwrap()
+    .map(|(socket, _)| socket)
 }
 
 async fn connect(url: &str) -> Socket {
@@ -220,13 +233,8 @@ async fn source_connection_limit_ignores_forwarded_headers() {
   };
   let (url, server) = start(config, BTreeSet::new()).await;
   let mut existing = connect(&url).await;
-  let mut request = url.as_str().into_client_request().unwrap();
-  request
-    .headers_mut()
-    .insert("x-forwarded-for", "203.0.113.1".parse().unwrap());
-  let err = timeout(DEADLINE, connect_async(request))
+  let err = connect_with_header(&url, "x-forwarded-for", "203.0.113.1")
     .await
-    .unwrap()
     .unwrap_err();
   let Error::Http(response) = err else {
     panic!("expected an HTTP refusal: {err}")
@@ -234,6 +242,105 @@ async fn source_connection_limit_ignores_forwarded_headers() {
   assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
   send(&mut existing, &json!(["REQ", "s", {}])).await;
   assert_eq!(reply(&mut existing).await, json!(["EOSE", "s"]));
+  server.abort();
+}
+
+#[tokio::test]
+async fn trusted_x_forwarded_for_uses_separate_client_prefixes_for_connection_limits() {
+  let config = RelayConfig {
+    max_connections_per_ip: 1,
+    trusted_proxies: vec![
+      "127.0.0.0/8".parse().unwrap(),
+      "192.0.2.0/28".parse().unwrap(),
+    ],
+    ..RelayConfig::default()
+  };
+  let (url, server) = start(config, BTreeSet::new()).await;
+  let mut first = connect_with_header(&url, "x-forwarded-for", "2001:db8:1::1, 192.0.2.3")
+    .await
+    .unwrap();
+  let error = connect_with_header(
+    &url,
+    "x-forwarded-for",
+    "198.51.100.19, 2001:db8:1::2, 192.0.2.3",
+  )
+  .await
+  .unwrap_err();
+  let Error::Http(response) = error else {
+    panic!("expected an HTTP refusal: {error}")
+  };
+  assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+  let mut other = connect_with_header(&url, "x-forwarded-for", "2001:db8:2::1, 192.0.2.3")
+    .await
+    .unwrap();
+  for socket in [&mut first, &mut other] {
+    send(socket, &json!(["REQ", "s", {}])).await;
+    assert_eq!(reply(socket).await, json!(["EOSE", "s"]));
+  }
+  server.abort();
+}
+
+#[tokio::test]
+async fn trusted_forwarded_uses_client_prefixes_for_the_signer_inbox() {
+  let config = RelayConfig {
+    trusted_proxies: vec![
+      "127.0.0.0/8".parse().unwrap(),
+      "192.0.2.0/28".parse().unwrap(),
+    ],
+    forwarded_header: ForwardedHeader::Forwarded,
+    ..RelayConfig::default()
+  };
+  let signer = Keys::generate().public_key();
+  let (tx, mut rx) = mpsc::channel(2);
+  let router = router_with_relay(config, Arc::new(BTreeSet::from([signer])), Some(tx)).unwrap();
+  let (url, server) = start_router(router).await;
+  let mut first = connect_with_header(
+    &url,
+    "forwarded",
+    r#"for="[2001:db8:1::1]:1234", for=192.0.2.3"#,
+  )
+  .await
+  .unwrap();
+  let mut same = connect_with_header(
+    &url,
+    "forwarded",
+    r#"for=203.0.113.7, for="[2001:db8:1::2]", for=192.0.2.3"#,
+  )
+  .await
+  .unwrap();
+  let mut other = connect_with_header(&url, "forwarded", r#"for="[2001:db8:2::1]", for=192.0.2.3"#)
+    .await
+    .unwrap();
+  let first_request = event(&Keys::generate(), vec![Tag::public_key(signer)], "first");
+  let same_request = event(
+    &Keys::generate(),
+    vec![Tag::public_key(signer)],
+    "same group",
+  );
+  let other_request = event(
+    &Keys::generate(),
+    vec![Tag::public_key(signer)],
+    "other group",
+  );
+  assert_eq!(
+    publish(&mut first, &first_request).await,
+    json!(["OK", first_request.id, true, ""])
+  );
+  assert_eq!(
+    publish(&mut same, &same_request).await,
+    json!([
+      "OK",
+      same_request.id,
+      false,
+      "rate-limited: too many outstanding requests from sender"
+    ])
+  );
+  assert_eq!(
+    publish(&mut other, &other_request).await,
+    json!(["OK", other_request.id, true, ""])
+  );
+  assert_eq!(rx.try_recv().unwrap().event.id, first_request.id);
+  assert_eq!(rx.try_recv().unwrap().event.id, other_request.id);
   server.abort();
 }
 
