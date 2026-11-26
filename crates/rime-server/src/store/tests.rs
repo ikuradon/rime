@@ -332,6 +332,85 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
 }
 
 #[test]
+fn job_and_push_migrations_coexist_on_fresh_and_existing_databases() {
+  for previous in [None, Some(401), Some(500)] {
+    let files = Files::new();
+    let path = files.0.join("migration.db");
+    if let Some(previous) = previous {
+      let mut db = Connection::open(&path).unwrap();
+      db.pragma_update(None, "foreign_keys", true).unwrap();
+      let applied = MAIN_MIGRATIONS
+        .iter()
+        .copied()
+        .filter(|(number, _)| *number < 401 || *number == previous)
+        .collect::<Vec<_>>();
+      migrate(&mut db, &applied).unwrap();
+      db.execute("INSERT INTO accounts (id) VALUES (?1)", [TARGET])
+        .unwrap();
+      db.execute(
+        "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+         VALUES (?1, ?2, 'active device', ?3, 0, 'active')",
+        params![DEVICE, TARGET, NOW],
+      )
+      .unwrap();
+      if previous == 401 {
+        db.execute(
+          "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline,
+           state, fence, lease_id, device_key, signer_pair, lease_expires_at, client_generation, sync_head)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'leased', 1, ?7, ?5, ?8, ?6, 0, 0)",
+          params![[21u8; 32], TARGET, [22u8; 32], [23u8; 32], DEVICE, NOW + 30, [24u8; 32], [25u8; 32]],
+        ).unwrap();
+        db.execute(
+          "INSERT INTO job_ecdh_replies VALUES (?1, 'response', X'CAFE')",
+          [[24u8; 32]],
+        )
+        .unwrap();
+      } else {
+        db.execute(
+          "INSERT INTO push_deliveries VALUES ('devices', ?1, 1, ?2, ?3, ?3)",
+          params![TARGET, DEVICE, NOW],
+        )
+        .unwrap();
+      }
+    }
+
+    let mut db = Connection::open(&path).unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    migrate(&mut db, MAIN_MIGRATIONS).unwrap();
+    migrate(&mut db, MAIN_MIGRATIONS).unwrap();
+    let tables = db
+      .prepare(
+        "SELECT name FROM sqlite_schema
+       WHERE name IN ('job_ecdh_replies', 'push_deliveries') ORDER BY rowid",
+      )
+      .unwrap()
+      .query_map([], |row| row.get::<_, String>(0))
+      .unwrap()
+      .collect::<rusqlite::Result<Vec<_>>>()
+      .unwrap();
+    let expected = if previous == Some(500) {
+      ["push_deliveries", "job_ecdh_replies"]
+    } else {
+      ["job_ecdh_replies", "push_deliveries"]
+    };
+    assert_eq!(tables, expected);
+    assert_eq!(
+      count(&db, "job_ecdh_replies"),
+      u64::from(previous == Some(401))
+    );
+    assert_eq!(
+      count(&db, "push_deliveries"),
+      u64::from(previous == Some(500))
+    );
+    assert_eq!(count(&db, "push_sources"), 0);
+    assert_eq!(
+      count(&db, "schema_migrations"),
+      u64::try_from(MAIN_MIGRATIONS.len()).unwrap()
+    );
+  }
+}
+
+#[test]
 fn reconcile_intent_at_each_commit_boundary() {
   for (stage, committed) in [
     ("intent_committed", false),
