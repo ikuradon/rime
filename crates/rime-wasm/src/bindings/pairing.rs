@@ -384,7 +384,9 @@ impl ReshareResult {
 }
 
 #[wasm_bindgen(js_name = knownSharesDigest)]
-pub fn known_shares_digest(known_shares: &Array<JsString>) -> JsResult<String> {
+pub fn known_shares_digest(
+  #[wasm_bindgen(unchecked_param_type = "string[]")] known_shares: &Array<JsString>,
+) -> JsResult<String> {
   let shares = parse_shares(known_shares)?;
   device::known_shares_digest(&shares)
     .map(|digest| Hex32::from_bytes(&digest).into())
@@ -418,7 +420,7 @@ pub fn reshare_start(
   old: &DeviceShare,
   context: &Uint8Array,
   server_commitment: &Uint8Array,
-  known_shares: &Array<JsString>,
+  #[wasm_bindgen(unchecked_param_type = "string[]")] known_shares: &Array<JsString>,
 ) -> JsResult<ReshareResult> {
   let (from_old, for_server) = device::reshare_device_start(
     &old.0,
@@ -440,7 +442,7 @@ pub fn reshare_context(
   account_hex: &str,
   enrollment_id_hex: &str,
   new_device_hex: &str,
-  known_shares: &Array<JsString>,
+  #[wasm_bindgen(unchecked_param_type = "string[]")] known_shares: &Array<JsString>,
 ) -> JsResult<Uint8Array> {
   let known = parse_shares(known_shares)?;
   encode(&device::EnrollmentContext {

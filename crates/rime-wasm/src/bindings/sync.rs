@@ -132,7 +132,11 @@ impl EpochKeys {
   }
 
   #[wasm_bindgen(js_name = uniqueTag)]
-  pub fn unique_tag(&self, label: &str, parts: &Array<Uint8Array>) -> JsResult<String> {
+  pub fn unique_tag(
+    &self,
+    label: &str,
+    #[wasm_bindgen(unchecked_param_type = "Uint8Array[]")] parts: &Array<Uint8Array>,
+  ) -> JsResult<String> {
     let count = parts.length();
     if count > MAX_UNIQUE_TAG_PARTS {
       return Err(JsError::new("too many tag parts"));

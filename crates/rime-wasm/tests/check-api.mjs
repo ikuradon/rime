@@ -85,3 +85,12 @@ test("the storage call owns the read-back and the exported function surface is b
     "wrapKeys",
   ]);
 });
+
+test("array inputs retain their element types in the generated declarations", () => {
+  assert.match(declarations, /write\(pairIdHex: string, bytes: Uint8Array\): Promise<void>;/);
+  assert.match(declarations, /body: Uint8Array;/);
+  assert.match(declarations, /uniqueTag\(label: string, parts: Uint8Array\[\]\): string;/);
+  assert.match(declarations, /knownSharesDigest\(known_shares: string\[\]\): string;/);
+  assert.match(declarations, /reshareContext\([^\n]+known_shares: string\[\]\)/);
+  assert.match(declarations, /reshareStart\([^\n]+known_shares: string\[\]\)/);
+});
