@@ -281,8 +281,24 @@ impl TransferFixture {
         .to_bech32()
         .unwrap(),
     );
-    let (old, group) = create_transfer_import(&mut db, ACCOUNT, 10, &nsec);
-    let (new, _) = create_transfer_import(&mut db, NEW_ACCOUNT, 20, &nsec);
+    let (old, group, _) = create_transfer_import(&mut db, ACCOUNT, 10, &nsec);
+    let (new, _, key) = create_transfer_import(&mut db, NEW_ACCOUNT, 20, &nsec);
+    let path = format!("/v1/enrollments/{}/transfer/complete", hex(new.id).as_str());
+    let auth = key
+      .sign_request(
+        &rime_api::auth::RequestToSign {
+          origin: "https://rime.example",
+          method: "POST",
+          target: &path,
+          body: &[],
+          ts: AT,
+          key: &hex(new.recipient),
+          nonce: &rime_api::Hex::from_bytes(&random().unwrap()),
+        },
+        &mut OsRng,
+      )
+      .unwrap();
+    files.save_transfer_request(&path, &auth.to_header());
     db.backup(&files.backup(), AT).unwrap();
     drop(db);
     let old_pair = old.pair.unwrap();
@@ -296,9 +312,15 @@ impl TransferFixture {
   }
 }
 
-fn create_transfer_import(db: &mut Database, account: Id, tag: u8, nsec: &str) -> (Enrollment, Id) {
+fn create_transfer_import(
+  db: &mut Database,
+  account: Id,
+  tag: u8,
+  nsec: &str,
+) -> (Enrollment, Id, DeviceKey) {
   const ORIGIN: &str = "https://rime.example";
-  let device = DeviceKey::generate(&mut OsRng).public_key().to_bytes();
+  let key = DeviceKey::generate(&mut OsRng);
+  let device = key.public_key().to_bytes();
   db.main
     .execute("INSERT INTO accounts VALUES (?1)", [account])
     .unwrap();
@@ -387,7 +409,7 @@ fn create_transfer_import(db: &mut Database, account: Id, tag: u8, nsec: &str) -
     assert_eq!(ticket.transfer.state, TransferState::Pending);
     assert_eq!(ticket.transfer.effective_at, AT);
   }
-  (row, imported.device.public_key().to_bytes())
+  (row, imported.device.public_key().to_bytes(), key)
 }
 
 #[test]
@@ -498,14 +520,18 @@ fn publish_registry_keeps_completed_recovery_after_kit_revocation() {
   let initial = bump(&db.main, ACCOUNT, CounterKind::Membership, Vec::new()).unwrap();
   db.tracked(&[initial], |_| Ok(())).unwrap();
   {
-    let registry = db.publish_registry(AT - 1);
+    let registry = publish::SqlPublishRegistry::new(&db.main, &db.local, AT - 1);
     let roles = registry.roles(&ACCOUNT, 1).unwrap();
     assert_eq!(roles.browsers, [browser]);
     assert_eq!(roles.kits, [kit]);
   }
-  assert!(db.publish_registry(AT).roles(&ACCOUNT, 1).is_err());
+  assert!(
+    publish::SqlPublishRegistry::new(&db.main, &db.local, AT)
+      .roles(&ACCOUNT, 1)
+      .is_err()
+  );
   db.maintain_enrollment_state(AT).unwrap();
-  let registry = db.publish_registry(AT);
+  let registry = publish::SqlPublishRegistry::new(&db.main, &db.local, AT);
   assert!(registry.roles(&ACCOUNT, 1).is_err());
   assert_eq!(registry.roles(&ACCOUNT, 2).unwrap().kits.len(), 0);
   let facts = registry.recovery(&enrollment).unwrap().unwrap();

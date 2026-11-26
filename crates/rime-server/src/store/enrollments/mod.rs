@@ -1,7 +1,8 @@
 mod activation;
 mod devices;
 mod kits;
-mod publish;
+#[allow(dead_code, reason = "the publish transaction is implemented in P4b")]
+pub(in crate::store) mod publish;
 mod rounds;
 mod transfers;
 

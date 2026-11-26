@@ -344,7 +344,7 @@ impl Database {
       let now = clock.now();
       ensure_current(tx, local, &row.id, id, now)?;
       kits::admit(tx, row, kind, now)?;
-      let recovered = kits::check_source(tx, local, row, now)? && kind == DeviceKind::Browser;
+      let recovered = kits::check_source(tx, local, row, now)?;
       if row.purpose == KeyPurpose::User && ownership_frozen(local, &row.account, &group)? {
         return reject(ErrorCode::Unavailable);
       }

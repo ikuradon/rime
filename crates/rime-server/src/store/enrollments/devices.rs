@@ -396,6 +396,7 @@ impl Database {
       return Ok(None);
     };
     let bytes = secrets::get(&self.main, &self.keys, key, PUSH)?;
+    let _: WebPushSubscription = serde_json::from_slice(&bytes)?;
     let envelope = secrets::seal(&self.keys, key, REVOKE_PUSH, &bytes)?;
     Ok(Some((subscription_version, envelope)))
   }

@@ -192,9 +192,13 @@ impl Database {
     if self.safe_mode {
       return Ok(true);
     }
+    Self::scopes_closed_in(&self.local, scopes)
+  }
+
+  pub(super) fn scopes_closed_in(local: &Connection, scopes: &[Scope]) -> Result<bool> {
     for scope in scopes {
       // An account-wide mark applies to every operation in that account.
-      let closed = self.local.query_row(
+      let closed = local.query_row(
         "SELECT EXISTS (
           SELECT 1 FROM intent_targets WHERE subject = ?1 AND kind IN (?2, ?3)
           UNION ALL SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2

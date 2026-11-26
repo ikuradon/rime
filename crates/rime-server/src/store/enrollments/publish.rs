@@ -1,38 +1,42 @@
-use rime_core::sync::{MemberRoles, PublishRegistry, RecoveryFacts};
-
 use anyhow::{Result, ensure};
 use rime_api::DeviceKind;
-use rime_core::{PairId, PublicKey, server::LookupError};
+use rime_core::{
+  PairId, PublicKey,
+  server::LookupError,
+  sync::{MemberRoles, PublishRegistry, RecoveryFacts},
+};
+use rusqlite::Connection;
 
 use super::{
   CounterKind, Database, Device, Enrollment, Id, Phase, Scope, core_purpose, counter, kits,
 };
 
-struct RegistryAt<'a> {
-  db: &'a Database,
+/// Reads the account registry on the writer's publish transaction after its restore gate.
+pub(in crate::store) struct SqlPublishRegistry<'a> {
+  main: &'a Connection,
+  local: &'a Connection,
   now: u64,
 }
 
-impl Database {
-  // P4b will borrow the writer for the check and commit without yielding.
-  #[allow(dead_code, reason = "publish endpoints are implemented in P4b")]
-  pub(crate) fn publish_registry(&self, now: u64) -> impl PublishRegistry + '_ {
-    RegistryAt { db: self, now }
+impl<'a> SqlPublishRegistry<'a> {
+  pub(in crate::store) fn new(main: &'a Connection, local: &'a Connection, now: u64) -> Self {
+    Self { main, local, now }
   }
-}
 
-impl RegistryAt<'_> {
   fn read_roles(&self, account: &Id, member_version: u64) -> Result<MemberRoles> {
     let scope = Scope {
       subject: *account,
       kind: CounterKind::Membership,
     };
-    ensure!(!self.db.scopes_closed(&[scope])?, "membership unavailable");
     ensure!(
-      u64::try_from(counter(&self.db.main, scope)?)? == member_version,
+      !Database::scopes_closed_in(self.local, &[scope])?,
+      "membership unavailable"
+    );
+    ensure!(
+      u64::try_from(counter(self.main, scope)?)? == member_version,
       "membership version is stale"
     );
-    let mut stmt = self.db.main.prepare(
+    let mut stmt = self.main.prepare(
       "SELECT device_key, kit_generation FROM devices
       WHERE account_id = ?1 AND state IN ('active', 'revocation_pending') ORDER BY device_key",
     )?;
@@ -41,7 +45,10 @@ impl RegistryAt<'_> {
     while let Some(row) = rows.next()? {
       let key = row.get(0)?;
       let generation: Option<u64> = row.get(1)?;
-      match (generation, self.db.device(&key, self.now)?) {
+      match (
+        generation,
+        Database::device_in(self.main, self.local, &key, self.now)?,
+      ) {
         (None, Device::Active) => roles.browsers.push(PublicKey::from_bytes(key)?),
         (Some(_), Device::Active | Device::RevocationPending) => {
           roles.kits.push(PublicKey::from_bytes(key)?);
@@ -53,13 +60,13 @@ impl RegistryAt<'_> {
   }
 
   fn read_recovery(&self, id: &Id) -> Result<Option<RecoveryFacts>> {
-    let Some(row) = Enrollment::load(&self.db.main, id)? else {
+    let Some(row) = Enrollment::load(self.main, id)? else {
       return Ok(None);
     };
     let (Some(source), Some(result)) = (row.source, row.pair) else {
       return Ok(None);
     };
-    let (recovered, completed): (bool, bool) = self.db.main.query_row(
+    let (recovered, completed): (bool, bool) = self.main.query_row(
       "SELECT recovery_source, phase = 'active' OR revoked_share IS NOT NULL FROM enrollments WHERE id = ?1",
       [id], |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -67,11 +74,9 @@ impl RegistryAt<'_> {
       return Ok(None);
     }
     let result_active = row.phase == Phase::Active
-      && self.db.device(&row.recipient, self.now)? != Device::Revoked
-      && !self
-        .db
-        .pair_revoked(&row.account, &row.recipient, &result)?
-      && !self.db.scopes_closed(&row.scopes())?;
+      && Database::device_in(self.main, self.local, &row.recipient, self.now)? != Device::Revoked
+      && !Database::pair_revoked_in(self.local, &row.account, &row.recipient, &result)?
+      && !Database::scopes_closed_in(self.local, &row.scopes())?;
     Ok(Some(RecoveryFacts {
       account: row.account,
       purpose: core_purpose(row.purpose),
@@ -81,12 +86,12 @@ impl RegistryAt<'_> {
       result_pair: PairId::from_bytes(result),
       result_active,
       source_could_recover_at_activation: recovered,
-      new_device_is_browser: kits::kind(&self.db.main, &row.recipient)? == DeviceKind::Browser,
+      new_device_is_browser: kits::kind(self.main, &row.recipient)? == DeviceKind::Browser,
     }))
   }
 }
 
-impl PublishRegistry for RegistryAt<'_> {
+impl PublishRegistry for SqlPublishRegistry<'_> {
   fn roles(&self, account: &Id, member_version: u64) -> Result<MemberRoles, LookupError> {
     self
       .read_roles(account, member_version)
