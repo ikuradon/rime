@@ -171,19 +171,41 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
     世代・タグ数の上限・作者の署名、メンバーが分かれば作者がその中）。次のチェックポイントの base は、進めた head と
     **完全に一致**しなければならない（同じ作者・同じ世代・大きい seq でも、別の履歴の上に作られたものは拒否）。試験
     `a_checkpoint_on_another_history_is_refused`。
-  - **キットからの復旧と公開権の引き継ぎ**（再々レビューの重要 1）: チェックポイントの公開部には publishers のほかに
-    **recoverers**（メンバーのうち復旧キット。publishers とは重ならない、上限 16）を置く。全ブラウザを失ったとき、キットは
-    最新まで進めた起点から `sync::grant_recovery(kit, &anchor, N, 復旧の登録 ID)` で、復旧した新しいブラウザ N に**次の一世代
-    だけ**の公開権を与える（`RecoveryGrant`: アカウント・次の世代・base（起点の head）・キット・N・登録 ID にキットの端末鍵で
-    署名、タグ `rime/sync/v1/recovery-grant`）。N は `CheckpointDraft::grant` に付けて公開し、読む側は「作者が起点の
-    publishers の中」か「起点の recoverers の誰かが、この世代・この base・この作者に与えた有効な grant がある」を求める。
-    キット自身は publishers に入らず、自分や他の recoverer には与えられない（通常の公開権はない）。試験
-    `a_device_recovered_by_a_kit_publishes_and_old_anchors_accept_it`（旧ブラウザが全て不在 → キットから N を復旧 → N が
-    次世代を公開 → 古い起点を持つ別のキットが受理、さらに N の次の世代も受理。grant なし・別の base の grant・別の鍵・
-    recoverer への付与を拒否）。盗まれたキットはもともとアカウントを復旧できる（4.6 の 72 時間の猶予が防御）ので、grant は
-    その範囲を超えない。
-  - ペアリングで保存する起点は、同じペアリングの中で後退しない（世代と head が進んだものだけで置き換え、同じ位置の別の
-    起点は拒否。`PairingSession::anchor`）。試験 `the_pairing_anchor_never_moves_back`。
+  - **キットからの復旧と公開権の引き継ぎ**: チェックポイントの公開部には publishers のほかに **recoverers**（メンバーのうち
+    復旧に使えるキット = `active` と期限前の `revocation_pending` の**全部**。publishers とは重ならない）を置く。
+    - **件数の契約**: 復旧に使えるキットはアカウントあたり `sync::MAX_RECOVERERS`（16）まで。U3 はキットの登録の開始時に、
+      復旧に使えるキット（猶予中を含む）がすでに 16 個なら新しいキットを受け付けない（`rate_limited`、`retry_after_ms` は
+      最も早い `revocation_at` まで）。こうすると、どの時点でも復旧に使えるキットを全部 recoverers に載せられ、上限に
+      達しても既存のキットはどれも復旧に使える（猶予は縮めない、4.5）。書く側は 17 個目を拒否する（試験
+      `every_kit_that_can_recover_fits`: 16 個は載り、チェックポイントと起点を通って残る、17 個は作れない）。
+      `docs/architecture.md` 4.5 にも同じ上限を書いた。
+    - **grant**: 全ブラウザを失ったとき、キット K は復旧（4.7。K の A・B の組をソースとし、新しいブラウザ N を
+      `new_device_key` とする二つの再共有）で N の A と B が active になってから、最新まで進めた起点から
+      `sync::grant_recovery(kit, &anchor, 自分の組, &RecoveryEvidence)` で、N に**次の一世代だけ**の公開権を与える。
+      `RecoveryEvidence` は K が D1 として作った二つの `EnrollmentContext` と、N の二つの結果の組（`Accepted` の
+      `pair_id`）。`RecoveryGrant` はアカウント・次の世代・base（起点の head）・K・証拠に K の端末鍵で署名したもの
+      （タグ `rime/sync/v1/recovery-grant`）。K は自分の組がソースでない証拠、別アカウント、A/B の取り違え、別の新端末、
+      同じ登録の重複、自分や他の recoverer への付与を拒否する。
+    - **公開の確定（サーバ、U3）**: grant 付きの候補を公開する前に、`sync::checkpoint_grant(header, info, parts)` で断片から
+      grant を取り出し、`sync::verify_recovery_grant(&grant, registry)` で登録台帳と照合する（`RecoveryRegistry`、
+      公開のトランザクションの中で読む）: 二つの登録が存在し、このアカウントで、用途が合い、ソースが K とその組、新端末が
+      N、結果の組が証拠どおりで active、そして**有効化（T2）の時点で K が復旧に使えた**。有効化の後に K が自分を失効させる
+      （4.7 の後始末）のは正常で、照合は通る。失効が効いた後の K からの新しい復旧は、サーバが再共有を受け付けないので
+      登録が完了せず、grant も通らない。試験 `a_grant_rests_on_a_completed_recovery`（登録なし・別の登録の事実・片方だけ
+      active・有効化時に K が復旧できなかった・改ざんを拒否、自己失効は通る）。
+    - **読む側**: 「作者が起点の publishers の中」か、「grant が: この世代・この base・作者 = 証拠の新端末、証拠がこの
+      アカウントの A と B の別々の登録、K が起点の recoverers で作者は recoverer でない、K を新しい世代の publishers・
+      recoverers・メンバーに残していない（K は復旧の後に失効している）、K の署名が正しい」を求める。登録が実際に完了した
+      ことは読む側にはサーバの台帳なしに分からないので、サーバが公開の条件として上の照合を行うことに依る（4.4.5 の他の
+      公開条件と同じ前提）。盗まれた有効なキットはもともと復旧できる（4.6 の 72 時間の猶予が防御）ので、grant はその範囲を
+      超えない。
+    - 試験 `a_device_recovered_by_a_kit_publishes_and_old_anchors_accept_it`（旧ブラウザが全て不在 → キットから N を実際に
+      再共有と保存確認で復旧 → K を外して N が公開 → サーバの照合 → 古い起点を持つ別のキットが受理、N の次の世代も受理。
+      grant なし・K を残した世代・別の base・別の鍵を拒否）。
+  - ペアリングで保存する起点は、同じペアリングの中で後退しない。世代と head の seq の**両方**が前以上のときだけ置き換え、
+    両方が前以下なら今のものを保つ。世代と seq の向きが食い違う起点（世代が大きいのに seq が小さい等）や、同じ位置の
+    別の起点は一本の履歴にないので拒否（`PairingSession::anchor`）。試験 `the_pairing_anchor_never_moves_back`、
+    `pairing_anchors_must_agree_on_epoch_and_head`。
   - たどり方: 起点の次の世代から順に一つずつ。メンバーの世代は `TrustAnchor::open`、メンバーでない世代（加わる前に
     公開された世代）は `TrustAnchor::follow`（公開のデータと署名だけ）。どちらも、世代 = 起点 + 1、base が（間の記録で進めた）起点の
     head にちょうど一致、作者が起点の publishers の中（または上の grant）、を求め、次の起点を返す。読むだけの鍵（キット）や publishers から

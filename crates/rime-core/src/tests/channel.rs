@@ -501,7 +501,94 @@ fn the_pairing_anchor_never_moves_back() {
       &b2.from_server
     ),
     Err(Error::Channel(
-      "two different anchors at the same place in one pairing"
+      "the anchors of one pairing are not of one history"
     ))
   ));
+}
+
+/// Re-review of PR #10 (19e56ef), minor: an anchor of a later epoch with
+/// an earlier head is not of the same history as the kept one; refused.
+#[test]
+fn pairing_anchors_must_agree_on_epoch_and_head() {
+  let account = rand32();
+  let (a_dev, a_srv) = dkg_pair(KeyPurpose::User);
+  let (b_dev, b_srv) = dkg_pair(KeyPurpose::Signer);
+  let k1 = DeviceKey::generate(&mut OsRng);
+  let k2 = DeviceKey::generate(&mut OsRng);
+  let start = TrustAnchor::first(account, k1.public_key());
+  // Epoch 0 moved over two records (seq 2).
+  let keys0 = crate::sync::EpochKeys::generate(account, 0, &mut OsRng);
+  let seal = |after: &rime_api::SyncHead| {
+    crate::sync::seal_record(
+      &k1,
+      &keys0,
+      &crate::sync::RecordDraft {
+        after,
+        created_at: 0,
+        unique_tags: vec![],
+        plaintext: b"r",
+      },
+      &mut OsRng,
+    )
+    .unwrap()
+  };
+  let r1 = seal(start.head());
+  let r2 = seal(&crate::sync::head_of(&r1.header));
+  let further = start.extend(&[r1.header, r2.header], None).unwrap();
+  // Epoch 1 at seq 1, taken before those records (another history).
+  let elsewhere = crate::sync::seal_checkpoint(
+    &k1,
+    crate::sync::EpochKeys::generate(account, 1, &mut OsRng),
+    &crate::sync::CheckpointDraft {
+      member_version: 1,
+      members: &[k1.public_key(), k2.public_key()],
+      publishers: &[k1.public_key()],
+      recoverers: &[],
+      grant: None,
+      base: start.head(),
+      candidate: [1; 32],
+      created_at: 0,
+      provisional: &[],
+      state: b"s",
+      carried_tags: &[],
+    },
+    &mut OsRng,
+  )
+  .unwrap()
+  .anchor();
+  let ctx_of = |d: &PairShare| EnrollmentContext {
+    account,
+    purpose: d.purpose(),
+    group_key: d.public_key(),
+    source_pair: d.pair_id(),
+    enrollment_id: rand32(),
+    new_device_key: k2.public_key(),
+    known_shares: reshare::known_shares_digest(&known_for(d, &[])).unwrap(),
+  };
+  let mut session = PairingSession::new(&k2, &mut OsRng);
+  let secret = PairingSecret::from_bytes(session.pairing_secret().to_bytes());
+  let a = bundle_anchored(ctx_of(&a_dev), &k1, (&a_dev, &a_srv), &secret, &further);
+  let b = bundle_anchored(ctx_of(&b_dev), &k1, (&b_dev, &b_srv), &secret, &elsewhere);
+  session
+    .open_bundle(
+      &k2,
+      a.ctx.enrollment_id,
+      KeyPurpose::User,
+      &a.sealed,
+      &a.from_server,
+    )
+    .unwrap();
+  assert!(matches!(
+    session.open_bundle(
+      &k2,
+      b.ctx.enrollment_id,
+      KeyPurpose::Signer,
+      &b.sealed,
+      &b.from_server
+    ),
+    Err(Error::Channel(
+      "the anchors of one pairing are not of one history"
+    ))
+  ));
+  assert_eq!(session.anchor(), Some(&further));
 }

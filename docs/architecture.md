@@ -942,6 +942,9 @@ sequenceDiagram
   - `current_kit_generation` = `active` なキットのうち最も新しい世代。復旧に使えるのは `active` なキットと、期限前の
     `revocation_pending` のキット（世代の新旧によらない）。
   - 全端末に `devices_changed` を送る。
+  - **件数の上限**: 復旧に使えるキット（`active` と期限前の `revocation_pending`）はアカウントあたり 16 個まで
+    （`rime_core::sync::MAX_RECOVERERS`。権限ログのチェックポイントが復旧に使えるキットを全部 recoverers に載せるため）。
+    16 個あるときの新しいキットの登録は `rate_limited`（最も早い `revocation_at` まで待つ）。既存のキットはどれも復旧に使える。
 - **取り消し**: 猶予中のキット K1 の失効を（K1 自身か現役の端末が）取り消すと、K1 は `active` に戻る。ほかのキットの状態は
   変えず、`current_kit_generation` は同じトランザクションで上の規則で決め直す（K1 より新しい `active` なキットがあれば、
   そちらのまま）。K1 は以後も復旧に使える。

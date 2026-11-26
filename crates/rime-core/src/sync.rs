@@ -64,8 +64,9 @@ use crate::device_key::{self, DeviceKey, DeviceKeyMessage};
 use crate::error::{Error, Result};
 use crate::nip44;
 use crate::point;
-use crate::share::PublicKey;
-use crate::wire::{HEADER_LEN, Kind, Reader, Writer};
+use crate::reshare::EnrollmentContext;
+use crate::share::{KeyPurpose, PairId, PublicKey};
+use crate::wire::{ENROLLMENT_CONTEXT_LEN, HEADER_LEN, Kind, Reader, Wire as _, Writer};
 
 /// Most plaintext bytes of one record. Its base64 stays well under the
 /// API's body limit.
@@ -99,13 +100,16 @@ pub fn max_checkpoint_ciphertext() -> usize {
 }
 
 /// Most recovery kits that may hand the publishing right to a recovered
-/// device ([`RecoveryGrant`]).
+/// device ([`RecoveryGrant`]) — and the account-wide limit on kits that
+/// can recover (`active` and `revocation_pending` before `revocation_at`):
+/// the server refuses a new kit while this many can recover, so every
+/// checkpoint can list them all as recoverers (`docs/architecture.md` 4.5).
 pub const MAX_RECOVERERS: usize = 16;
 
 /// The public lists at the start of a checkpoint's data.
 const PUBLISHERS_MAX_LEN: usize = 2 + 32 * MAX_PUBLISHERS;
 const RECOVERERS_MAX_LEN: usize = 2 + 32 * MAX_RECOVERERS;
-const GRANT_BODY_LEN: usize = 32 + 32 + 32 + 64;
+const GRANT_BODY_LEN: usize = 32 + EVIDENCE_LEN + 64;
 const PUBLIC_MAX_LEN: usize = PUBLISHERS_MAX_LEN + RECOVERERS_MAX_LEN + 1 + GRANT_BODY_LEN;
 
 /// Sorted, unique, between `min` and `max` keys.
@@ -149,21 +153,91 @@ struct Authority {
   recoverers: Vec<PublicKey>,
 }
 
+/// What a recovery produced, as the kit (D1 of the recovery, 4.7) knows
+/// it: the two enrollment contexts it built for the new device N (A and B,
+/// each with one of the kit's own pairs as source) and the pairs they
+/// produce (`EnrollmentReply::Accepted::pair_id`). The kit grants only once
+/// both pairs are active (`DeviceList`, the kit's authenticated reading of
+/// the server's registry); the server checks the same facts against its
+/// records when the granted checkpoint is published
+/// ([`verify_recovery_grant`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryEvidence {
+  /// The context of N's pair of A.
+  pub user: EnrollmentContext,
+  /// The context of N's pair of B.
+  pub signer: EnrollmentContext,
+  /// N's pair of A.
+  pub user_pair: PairId,
+  /// N's pair of B.
+  pub signer_pair: PairId,
+}
+
+impl RecoveryEvidence {
+  /// The recovered device (the contexts' `new_device_key`).
+  pub const fn new_device(&self) -> PublicKey {
+    self.user.new_device_key
+  }
+
+  /// One A and one B context of `account`, for one new device, from two
+  /// different enrollments.
+  fn check_shape(&self, account: &[u8; 32]) -> Result<()> {
+    let (u, s) = (&self.user, &self.signer);
+    if u.purpose != KeyPurpose::User
+      || s.purpose != KeyPurpose::Signer
+      || !bool::from(u.account.ct_eq(account))
+      || !bool::from(s.account.ct_eq(account))
+      || u.new_device_key != s.new_device_key
+      || u.enrollment_id == s.enrollment_id
+    {
+      return Err(Error::Sync("not the evidence of one recovery"));
+    }
+    Ok(())
+  }
+
+  fn write(&self, w: &mut Writer) -> Result<()> {
+    self.user.write(w)?;
+    self.signer.write(w)?;
+    w.bytes(&self.user_pair.to_bytes());
+    w.bytes(&self.signer_pair.to_bytes());
+    Ok(())
+  }
+
+  fn read(r: &mut Reader<'_>) -> Result<Self> {
+    Ok(Self {
+      user: EnrollmentContext::read(r)?,
+      signer: EnrollmentContext::read(r)?,
+      user_pair: r.pair_id()?,
+      signer_pair: r.pair_id()?,
+    })
+  }
+}
+
+const EVIDENCE_LEN: usize = 2 * ENROLLMENT_CONTEXT_LEN + 2 * 32;
+
 /// A recovery kit's grant of the publishing right to the device it
 /// recovered (`docs/architecture.md` 4.7), for exactly one checkpoint: the
-/// next epoch of `account`, taken at `base`, authored by `grantee`. Signed
-/// by the kit's device key over `rime/sync/v1/recovery-grant` (account,
-/// epoch, base seq and hash, kit, grantee, recovery enrollment id). The
-/// kit itself never becomes a publisher: a grant names another key, and
-/// only a checkpoint by that key carries it.
+/// next epoch of `account`, taken at `base`, authored by the recovered
+/// device, which must not keep the kit as a member (the kit is revoked
+/// once the recovery is done). It carries the [`RecoveryEvidence`] and is
+/// signed by the kit's device key over `rime/sync/v1/recovery-grant`
+/// (account, epoch, base seq and hash, kit, evidence).
+///
+/// What a reader can check from the log alone ([`TrustAnchor::open`]):
+/// the kit was a recoverer of the previous checkpoint, the evidence names
+/// this account, A and B and the author as the new device, and the kit
+/// signed it. That the recovery really completed (both pairs active, from
+/// the kit's pairs, while the kit could still recover) is checked by the
+/// server before it publishes the checkpoint ([`verify_recovery_grant`]
+/// against its registry, U3); the reader relies on that check as it relies
+/// on the server's other publish conditions (4.4.5).
 #[derive(Clone, PartialEq, Eq)]
 pub struct RecoveryGrant {
   account: [u8; 32],
   epoch: u64,
   base: SyncHead,
   grantor: PublicKey,
-  grantee: PublicKey,
-  enrollment_id: [u8; 32],
+  evidence: RecoveryEvidence,
   sig: [u8; 64],
 }
 
@@ -172,7 +246,7 @@ impl std::fmt::Debug for RecoveryGrant {
     f.debug_struct("RecoveryGrant")
       .field("epoch", &self.epoch)
       .field("grantor", &self.grantor)
-      .field("grantee", &self.grantee)
+      .field("grantee", &self.evidence.new_device())
       .finish_non_exhaustive()
   }
 }
@@ -182,10 +256,12 @@ fn grant_digest(
   epoch: u64,
   base: &SyncHead,
   grantor: PublicKey,
-  grantee: PublicKey,
-  enrollment_id: &[u8; 32],
-) -> [u8; 32] {
-  point::tagged_hash(
+  evidence: &RecoveryEvidence,
+) -> Result<[u8; 32]> {
+  let mut w = Writer::new(Kind::RecoveryGrant, HEADER_LEN + EVIDENCE_LEN);
+  evidence.write(&mut w)?;
+  let evidence_bytes = w.finish();
+  Ok(point::tagged_hash(
     "rime/sync/v1/recovery-grant",
     &[
       account,
@@ -193,102 +269,216 @@ fn grant_digest(
       &base.seq.to_be_bytes(),
       &base.hash.to_bytes(),
       &grantor.to_bytes(),
-      &grantee.to_bytes(),
-      enrollment_id,
+      &evidence_bytes,
     ],
-  )
+  ))
 }
 
-/// On the recovery kit, once the recovered device `grantee` is active
-/// (its pairs passed the storage check of the recovery enrollment
-/// `enrollment_id`): the grant that lets `grantee` publish the epoch after
-/// `anchor` (the kit's verified anchor, at the current head). The kit must
-/// be one of the anchor's recoverers.
+/// On the recovery kit, once both pairs of the recovered device are active:
+/// the grant that lets it publish the epoch after `anchor` (the kit's
+/// verified anchor, at the current head). `own_pairs` are the kit's pairs
+/// of A and B: the evidence's contexts must have them as sources. The kit
+/// must be one of the anchor's recoverers, and the new device neither the
+/// kit nor another recoverer.
 ///
 /// # Errors
 ///
-/// [`Error::Sync`] if the kit is not a recoverer of `anchor`, or the grantee
-/// is the kit or another recoverer.
+/// [`Error::Sync`] for anything else.
 pub fn grant_recovery<R: RngCore + CryptoRng>(
   kit: &DeviceKey,
   anchor: &TrustAnchor,
-  grantee: PublicKey,
-  enrollment_id: [u8; 32],
+  own_pairs: (PairId, PairId),
+  evidence: &RecoveryEvidence,
   rng: &mut R,
 ) -> Result<RecoveryGrant> {
   let grantor = kit.public_key();
   if !anchor.authority.recoverers.contains(&grantor) {
     return Err(Error::Sync("only a recoverer of the anchor grants"));
   }
-  if anchor.authority.recoverers.contains(&grantee) {
+  evidence.check_shape(&anchor.account)?;
+  if evidence.user.source_pair != own_pairs.0 || evidence.signer.source_pair != own_pairs.1 {
+    return Err(Error::Sync("the recovery is not from this kit's pairs"));
+  }
+  let grantee = evidence.new_device();
+  if grantee == grantor || anchor.authority.recoverers.contains(&grantee) {
     return Err(Error::Sync("a recoverer cannot be granted the right"));
   }
   let epoch = anchor
     .epoch
     .checked_add(1)
     .ok_or(Error::Sync("epoch overflow"))?;
-  let digest = grant_digest(
-    &anchor.account,
-    epoch,
-    &anchor.head,
-    grantor,
-    grantee,
-    &enrollment_id,
-  );
+  let digest = grant_digest(&anchor.account, epoch, &anchor.head, grantor, evidence)?;
   let sig = kit.sign_digest(&DeviceKeyMessage::recovery_grant(digest), rng)?;
   Ok(RecoveryGrant {
     account: anchor.account,
     epoch,
     base: anchor.head.clone(),
     grantor,
-    grantee,
-    enrollment_id,
+    evidence: evidence.clone(),
     sig,
   })
+}
+
+/// What the server's registry says about one recovery enrollment (U3 reads
+/// it in the publish transaction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryFacts {
+  /// The account.
+  pub account: [u8; 32],
+  /// A or B.
+  pub purpose: KeyPurpose,
+  /// The kit's device key (the enrollment's source device).
+  pub source_device: PublicKey,
+  /// The kit's pair the enrollment was derived from.
+  pub source_pair: PairId,
+  /// The new device's key.
+  pub new_device: PublicKey,
+  /// The pair it produced.
+  pub result_pair: PairId,
+  /// The result pair is active now.
+  pub result_active: bool,
+  /// The kit could recover (`active`, or `revocation_pending` before
+  /// `revocation_at`) when the result pair was activated (T2). A kit that
+  /// revoked itself **after** that, as 4.7 does, still counts.
+  pub source_could_recover_at_activation: bool,
+}
+
+/// The server's records about recovery enrollments.
+pub trait RecoveryRegistry {
+  /// The facts of one enrollment, `None` if there is no such enrollment
+  /// (or it never completed).
+  ///
+  /// # Errors
+  ///
+  /// [`LookupError`](crate::reshare::LookupError) if the store cannot
+  /// answer.
+  fn recovery(
+    &self,
+    enrollment_id: &[u8; 32],
+  ) -> core::result::Result<Option<RecoveryFacts>, crate::reshare::LookupError>;
+}
+
+/// On the server, before it publishes a checkpoint that carries a grant
+/// ([`checkpoint_grant`]): the grant's signature by its kit, and both of its
+/// enrollments in the registry: they exist, are of this account and the
+/// right key, come from the grantor's pair named in the evidence, produced
+/// the evidence's pairs for the grantee, those pairs are active, and the
+/// kit could recover when they were activated.
+///
+/// # Errors
+///
+/// [`Error::Lookup`] if the registry cannot answer; [`Error::Sync`] if the
+/// grant is not backed by a completed recovery.
+pub fn verify_recovery_grant(
+  grant: &RecoveryGrant,
+  registry: &impl RecoveryRegistry,
+) -> Result<()> {
+  grant.check_signature()?;
+  let e = &grant.evidence;
+  for (ctx, pair) in [(&e.user, e.user_pair), (&e.signer, e.signer_pair)] {
+    let facts = registry
+      .recovery(&ctx.enrollment_id)
+      .map_err(|_| Error::Lookup)?
+      .ok_or(Error::Sync("no such recovery enrollment"))?;
+    let matches = bool::from(facts.account.ct_eq(&grant.account))
+      && facts.purpose == ctx.purpose
+      && facts.source_device == grant.grantor
+      && facts.source_pair == ctx.source_pair
+      && facts.new_device == ctx.new_device_key
+      && facts.result_pair == pair;
+    if !matches {
+      return Err(Error::Sync("the grant does not match the recovery"));
+    }
+    if !facts.result_active {
+      return Err(Error::Sync("the recovered pair is not active"));
+    }
+    if !facts.source_could_recover_at_activation {
+      return Err(Error::Sync("the kit could not recover at activation"));
+    }
+  }
+  Ok(())
+}
+
+/// The grant a staged or published checkpoint carries, if any, read from
+/// its public data (for the server's [`verify_recovery_grant`]; nothing is
+/// authenticated here but the shape).
+///
+/// # Errors
+///
+/// [`Error::Sync`] / [`Error::Encoding`] for malformed parts.
+pub fn checkpoint_grant(
+  header: &SyncRecordHeader,
+  info: &CheckpointInfo,
+  parts: &[EpochPart],
+) -> Result<Option<RecoveryGrant>> {
+  let (data, _) = join_parts(info, parts)?;
+  let mut r = Reader::open(&data, Kind::CheckpointData, max_checkpoint_ciphertext())?;
+  let account = header.account_id.to_bytes();
+  let public = read_public(&mut r, &account, info)?;
+  Ok(public.2)
 }
 
 impl RecoveryGrant {
   /// The device it lets publish.
   pub const fn grantee(&self) -> PublicKey {
-    self.grantee
+    self.evidence.new_device()
   }
 
-  fn write_body(&self, w: &mut Writer) {
+  /// The kit that signed it.
+  pub const fn grantor(&self) -> PublicKey {
+    self.grantor
+  }
+
+  /// The recovery it rests on.
+  pub const fn evidence(&self) -> &RecoveryEvidence {
+    &self.evidence
+  }
+
+  fn write_body(&self, w: &mut Writer) -> Result<()> {
     w.bytes(&self.grantor.to_bytes());
-    w.bytes(&self.grantee.to_bytes());
-    w.bytes(&self.enrollment_id);
+    self.evidence.write(w)?;
     w.bytes(&self.sig);
+    Ok(())
   }
 
-  /// The reader's check: this grant is for the checkpoint's account, epoch
-  /// and base, names its author, and is signed by a recoverer of the
-  /// previous checkpoint who grants to a key that is not a recoverer.
-  fn check(
-    &self,
-    account: &[u8; 32],
-    info: &CheckpointInfo,
-    author: PublicKey,
-    recoverers: &[PublicKey],
-  ) -> Result<()> {
-    const BAD: Error = Error::Sync("recovery grant does not authorize this author");
-    if !bool::from(self.account.ct_eq(account))
-      || self.epoch != info.epoch
-      || self.base != info.base
-      || self.grantee != author
-      || !recoverers.contains(&self.grantor)
-      || recoverers.contains(&self.grantee)
-    {
-      return Err(BAD);
-    }
+  fn check_signature(&self) -> Result<()> {
     let digest = grant_digest(
       &self.account,
       self.epoch,
       &self.base,
       self.grantor,
-      self.grantee,
-      &self.enrollment_id,
-    );
-    device_key::verify_digest(self.grantor, &digest, &self.sig).map_err(|_| BAD)
+      &self.evidence,
+    )?;
+    device_key::verify_digest(self.grantor, &digest, &self.sig)
+      .map_err(|_| Error::Sync("recovery grant signature"))
+  }
+
+  /// The reader's check: for the checkpoint's account, epoch and base, the
+  /// evidence names this author as the new device of an A and a B
+  /// enrollment of this account, the kit is a recoverer of the previous
+  /// checkpoint and not kept on as a publisher or recoverer, and it signed.
+  fn check(
+    &self,
+    account: &[u8; 32],
+    info: &CheckpointInfo,
+    author: PublicKey,
+    previous_recoverers: &[PublicKey],
+    next: &Authority,
+  ) -> Result<()> {
+    const BAD: Error = Error::Sync("recovery grant does not authorize this author");
+    if !bool::from(self.account.ct_eq(account))
+      || self.epoch != info.epoch
+      || self.base != info.base
+      || self.grantee() != author
+      || !previous_recoverers.contains(&self.grantor)
+      || previous_recoverers.contains(&author)
+      || next.publishers.contains(&self.grantor)
+      || next.recoverers.contains(&self.grantor)
+    {
+      return Err(BAD);
+    }
+    self.evidence.check_shape(account).map_err(|_| BAD)?;
+    self.check_signature().map_err(|_| BAD)
   }
 }
 
@@ -301,8 +491,7 @@ impl crate::wire::Wire for RecoveryGrant {
     w.u64(self.epoch);
     w.u64(self.base.seq);
     w.bytes(&self.base.hash.to_bytes());
-    self.write_body(w);
-    Ok(())
+    self.write_body(w)
   }
 
   fn read(r: &mut Reader<'_>) -> Result<Self> {
@@ -318,8 +507,7 @@ impl crate::wire::Wire for RecoveryGrant {
         hash: Hex32::from_bytes(&hash),
       },
       grantor: r.public_key()?,
-      grantee: r.public_key()?,
-      enrollment_id: r.array()?,
+      evidence: RecoveryEvidence::read(r)?,
       sig: r.array()?,
     })
   }
@@ -1090,7 +1278,8 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     && (!bool::from(g.account.ct_eq(&account))
       || g.epoch != epoch
       || g.base != *draft.base
-      || g.grantee != author.public_key())
+      || g.grantee() != author.public_key()
+      || members.contains(&g.grantor))
   {
     return Err(Error::Sync("the grant is not for this checkpoint"));
   }
@@ -1160,7 +1349,7 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     match draft.grant {
       Some(g) => {
         w.u8(1);
-        g.write_body(&mut w);
+        g.write_body(&mut w)?;
       }
       None => w.u8(0),
     }
@@ -1340,6 +1529,57 @@ struct PublicCheckpoint {
   sealed_at: usize,
 }
 
+/// The parts' data joined (after the size checks of [`check_public`]).
+fn join_parts(info: &CheckpointInfo, parts: &[EpochPart]) -> Result<(Zeroizing<Vec<u8>>, usize)> {
+  if u32::try_from(parts.len()).ok() != Some(info.part_count) {
+    return Err(Error::Sync("counts differ from the checkpoint info"));
+  }
+  let mut total = 0usize;
+  for part in parts {
+    let chars = part.data.as_str().len();
+    if part.unique_tags.len() > MAX_EPOCH_PART_TAGS || chars > b64_len(MAX_EPOCH_PART_BYTES) {
+      return Err(Error::Sync("part exceeds the limits"));
+    }
+    total = total.saturating_add(decoded_len(chars));
+  }
+  if total > max_checkpoint_ciphertext() {
+    return Err(Error::Sync("checkpoint exceeds the limits"));
+  }
+  let mut data = Zeroizing::new(Vec::with_capacity(total));
+  for part in parts {
+    data.extend_from_slice(&from_b64(&part.data, MAX_EPOCH_PART_BYTES)?);
+  }
+  Ok((data, total))
+}
+
+type PublicLists = (Vec<PublicKey>, Vec<PublicKey>, Option<RecoveryGrant>);
+
+/// The public lists and the grant at the start of a checkpoint's data.
+fn read_public(
+  r: &mut Reader<'_>,
+  account: &[u8; 32],
+  info: &CheckpointInfo,
+) -> Result<PublicLists> {
+  let publishers = read_keys(r, 1, MAX_PUBLISHERS)?;
+  let recoverers = read_keys(r, 0, MAX_RECOVERERS)?;
+  if publishers.iter().any(|p| recoverers.contains(p)) {
+    return Err(Error::Sync("a recoverer cannot publish"));
+  }
+  let grant = if r.bool()? {
+    Some(RecoveryGrant {
+      account: *account,
+      epoch: info.epoch,
+      base: info.base.clone(),
+      grantor: r.public_key()?,
+      evidence: RecoveryEvidence::read(r)?,
+      sig: r.array()?,
+    })
+  } else {
+    None
+  };
+  Ok((publishers, recoverers, grant))
+}
+
 /// Sizes, the parts against the signed header, the account, the author
 /// among `authors`, the signature, and the public publisher list.
 fn check_public(
@@ -1373,36 +1613,21 @@ fn check_public(
     return Err(Error::Sync("checkpoint is for another account"));
   }
   let author = public_key(&header.author_key)?;
-  let mut data = Zeroizing::new(Vec::with_capacity(total));
-  for part in parts {
-    data.extend_from_slice(&from_b64(&part.data, MAX_EPOCH_PART_BYTES)?);
-  }
+  let (data, _) = join_parts(info, parts)?;
   let mut r = Reader::open(&data, Kind::CheckpointData, max_checkpoint_ciphertext())?;
-  let publishers = read_keys(&mut r, 1, MAX_PUBLISHERS)?;
-  let recoverers = read_keys(&mut r, 0, MAX_RECOVERERS)?;
-  if publishers.iter().any(|p| recoverers.contains(p)) {
-    return Err(Error::Sync("a recoverer cannot publish"));
-  }
-  let grant = if r.bool()? {
-    Some(RecoveryGrant {
-      account: *account,
-      epoch: info.epoch,
-      base: info.base.clone(),
-      grantor: r.public_key()?,
-      grantee: r.public_key()?,
-      enrollment_id: r.array()?,
-      sig: r.array()?,
-    })
-  } else {
-    None
-  };
+  let (publishers, recoverers, grant) = read_public(&mut r, account, info)?;
   let sealed_at = data.len() - r.remaining();
   // Who may author it: a previous publisher, or the device a previous
   // recoverer granted it to.
   let authorized = previous.publishers.contains(&author)
-    || grant
-      .as_ref()
-      .is_some_and(|g| g.check(account, info, author, &previous.recoverers).is_ok());
+    || grant.as_ref().is_some_and(|g| {
+      let next = Authority {
+        publishers: publishers.clone(),
+        recoverers: recoverers.clone(),
+      };
+      g.check(account, info, author, &previous.recoverers, &next)
+        .is_ok()
+    });
   if !authorized {
     return Err(Error::Sync(
       "checkpoint author is not trusted by this device",

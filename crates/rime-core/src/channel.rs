@@ -411,19 +411,25 @@ impl PairingSession {
   }
 
   /// The anchor this pairing keeps: the box's if it is further along
-  /// (epoch, then head) than the one kept so far, else the kept one. Two
-  /// different anchors at the same place are refused.
+  /// than the one kept so far, else the kept one. "Further along" needs
+  /// both the epoch and the head's seq to be at least the kept one's (a
+  /// later epoch always has a later head on one history, and one epoch's
+  /// head moves forward over its records); anchors whose
+  /// epoch and seq disagree, or two different anchors at the same place,
+  /// are not of one history and are refused.
   fn next_anchor(&self, offered: TrustAnchor) -> Result<TrustAnchor> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
     let Some(kept) = &self.anchor else {
       return Ok(offered);
     };
-    let place = |a: &TrustAnchor| (a.epoch(), a.head().seq);
-    match place(&offered).cmp(&place(kept)) {
-      std::cmp::Ordering::Greater => Ok(offered),
-      std::cmp::Ordering::Less => Ok(kept.clone()),
-      std::cmp::Ordering::Equal if offered == *kept => Ok(offered),
-      std::cmp::Ordering::Equal => Err(Error::Channel(
-        "two different anchors at the same place in one pairing",
+    let by_epoch = offered.epoch().cmp(&kept.epoch());
+    let by_seq = offered.head().seq.cmp(&kept.head().seq);
+    match (by_epoch, by_seq) {
+      (Equal, Equal) if offered == *kept => Ok(offered),
+      (Greater | Equal, Greater) => Ok(offered),
+      (Less | Equal, Less) => Ok(kept.clone()),
+      _ => Err(Error::Channel(
+        "the anchors of one pairing are not of one history",
       )),
     }
   }
