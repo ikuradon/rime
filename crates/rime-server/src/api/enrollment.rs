@@ -3,7 +3,7 @@ use axum::{
   http::{Method, StatusCode},
   response::{IntoResponse as _, Response},
 };
-use rime_api::{EnrollmentMessage, EnrollmentReply, ErrorCode, Hex32, PushMessage};
+use rime_api::{ErrorCode, Hex32, PushMessage};
 use serde::Deserialize;
 
 use super::{Api, Failure};
@@ -107,39 +107,19 @@ pub(super) async fn handle(
   {
     return Err(ErrorCode::BadRequest.into());
   }
-  let notify = match &route {
-    EnrollmentRoute::Message(
-      id,
-      EnrollmentMessage::ReshareContribution { .. } | EnrollmentMessage::Cancel {},
-      _,
-    ) => Some(*id),
-    _ => None,
-  };
-  let clock = api.clock.clone();
-  let reply = api
+  let (reply, wake) = api
     .store
-    .enroll(key, route, clock)
+    .enroll(key, route, api.clock.clone())
     .await
     .map_err(Failure::store)?;
-  if let (
-    Some(sender),
-    Some(id),
-    Reply::Message(EnrollmentReply::Accepted { .. } | EnrollmentReply::Cancelled {}),
-  ) = (&api.push_sender, notify, &reply)
-  {
-    match api.store.enrollment_push_recipient(key, id).await {
-      Ok(Some(device)) => {
-        // The transaction already committed. Polling covers missed wake-ups.
-        drop(sender.send(
-          PushTarget::Device(Hex32::from_bytes(&device)),
-          PushMessage::Enrollment {
-            enrollment_id: Hex32::from_bytes(&id),
-          },
-        ));
-      }
-      Ok(None) => (),
-      Err(_) => tracing::debug!("Web Push enrollment recipient unavailable"),
-    }
+  if let (Some(sender), Some((device, enrollment))) = (&api.push_sender, wake) {
+    // The transaction already committed. Polling covers missed wake-ups.
+    drop(sender.send(
+      PushTarget::Device(Hex32::from_bytes(&device)),
+      PushMessage::Enrollment {
+        enrollment_id: Hex32::from_bytes(&enrollment),
+      },
+    ));
   }
   Ok(match reply {
     Reply::Empty => StatusCode::NO_CONTENT.into_response(),

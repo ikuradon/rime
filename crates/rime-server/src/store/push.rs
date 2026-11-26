@@ -133,30 +133,6 @@ impl Store {
       .await
   }
 
-  pub(crate) async fn enrollment_push_recipient(
-    &self,
-    actor: Id,
-    enrollment: Id,
-  ) -> Result<Option<Id>> {
-    self
-      .run(move |db| {
-        // Only used after a successful contribution/cancellation. Tell the
-        // other participant, which will fetch the current state in its own session.
-        Ok(
-          db.main
-            .query_row(
-              "SELECT CASE WHEN initiator = ?1 THEN recipient ELSE initiator END
-         FROM enrollments WHERE id = ?2 AND kind = 'reshare'
-           AND (initiator = ?1 OR recipient = ?1) AND initiator <> recipient",
-              params![actor, enrollment],
-              |row| row.get(0),
-            )
-            .optional()?,
-        )
-      })
-      .await
-  }
-
   pub(crate) async fn due_push(&self, now: u64) -> Result<Vec<PushDelivery>> {
     self.run(move |db| db.due_push(now)).await
   }
@@ -245,6 +221,27 @@ pub(super) fn subscription_version(main: &Connection, key: &Id) -> Result<Option
 }
 
 impl Database {
+  pub(super) fn enrollment_push_recipient(
+    &self,
+    actor: Id,
+    enrollment: Id,
+    cancel: bool,
+  ) -> Result<Option<Id>> {
+    Ok(
+      self
+        .main
+        .query_row(
+          "SELECT CASE WHEN initiator = ?1 THEN recipient ELSE initiator END
+       FROM enrollments WHERE id = ?2 AND kind = reshare
+         AND (initiator = ?1 OR recipient = ?1) AND initiator <> recipient
+         AND (phase = protocol OR (?3 AND phase = pending))",
+          params![actor, enrollment, cancel],
+          |row| row.get(0),
+        )
+        .optional()?,
+    )
+  }
+
   fn due_push(&mut self, now: u64) -> Result<Vec<PushDelivery>> {
     if self.in_safe_mode() {
       return Ok(Vec::new());

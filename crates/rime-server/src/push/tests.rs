@@ -265,7 +265,7 @@ async fn put(store: &Store, clock: &Arc<MockClock>, device: Id, subscription: We
     )
     .await
     .unwrap();
-  assert!(matches!(result, Reply::Empty));
+  assert!(matches!(result, (Reply::Empty, None)));
 }
 
 fn job(id: Id, deadline: u64) -> PushMessage {
