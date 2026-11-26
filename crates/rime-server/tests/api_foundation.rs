@@ -850,6 +850,14 @@ fn binary_validates_before_bind_and_excludes_other_server_and_admin_processes() 
     String::from_utf8_lossy(&bad.stderr).contains("REGISTRATION must be invite, open or closed")
   );
   assert!(!files.data().exists());
+  let partial = files
+    .cli(None, address)
+    .env_remove("RIME_MASTER_KEY_FILE")
+    .output()
+    .unwrap();
+  assert!(!partial.status.success());
+  assert!(String::from_utf8_lossy(&partial.stderr).contains("RIME_MASTER_KEY_FILE is required"));
+  assert!(!files.data().exists());
 
   let invite = files
     .cli(None, address)

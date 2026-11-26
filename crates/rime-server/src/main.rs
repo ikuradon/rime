@@ -26,15 +26,14 @@ struct FileConfig {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-  tracing_subscriber::fmt()
-    .with_writer(std::io::stderr)
-    .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
-    .init();
-
   let command: Vec<_> = std::env::args_os().skip(1).collect();
+  let logging = tracing_subscriber::fmt()
+    .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")));
   if !command.is_empty() {
+    logging.with_writer(std::io::stderr).init();
     return administer(&command).await;
   }
+  logging.init();
   let registration = match std::env::var(REGISTRATION_ENV) {
     Ok(value) => registration(Some(&value))?,
     Err(std::env::VarError::NotPresent) => registration(None)?,
@@ -49,15 +48,22 @@ async fn main() -> anyhow::Result<()> {
     tracing::warn!("signers_only relay has an empty signer_keys list");
   }
   let router = rime_server::router_with_relay(config.relay, Arc::new(config.signer_keys), None)?;
-  let api = Api::new(
-    open_store()?,
-    Arc::new(SystemClock),
-    required("RIME_PUBLIC_ORIGIN")?,
-    registration,
-    required("RIME_VAPID_PUBLIC_KEY")?,
-    required("RIME_RELAY_URL")?,
-  )?;
-  let router = api.attach(router);
+  let router = if api_configured() {
+    let origin = required("RIME_PUBLIC_ORIGIN")?;
+    let vapid = required("RIME_VAPID_PUBLIC_KEY")?;
+    let relay_url = required("RIME_RELAY_URL")?;
+    Api::new(
+      open_store()?,
+      Arc::new(SystemClock),
+      origin,
+      registration,
+      vapid,
+      relay_url,
+    )?
+    .attach(router)
+  } else {
+    router
+  };
 
   let listener = tokio::net::TcpListener::bind(addr)
     .await
@@ -74,6 +80,19 @@ async fn main() -> anyhow::Result<()> {
   .with_graceful_shutdown(shutdown_signal())
   .await
   .context("server error")
+}
+
+fn api_configured() -> bool {
+  [
+    "RIME_MASTER_KEY_FILE",
+    "RIME_DATA_DIR",
+    "RIME_PUBLIC_ORIGIN",
+    "RIME_VAPID_PUBLIC_KEY",
+    "RIME_RELAY_URL",
+    REGISTRATION_ENV,
+  ]
+  .into_iter()
+  .any(|name| std::env::var_os(name).is_some())
 }
 
 fn required(name: &str) -> anyhow::Result<String> {
