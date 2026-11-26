@@ -1,0 +1,9 @@
+{
+  "subscription": {
+    "endpoint": "https://push.example/abc",
+    "keys": {
+      "p256dh": "AQID",
+      "auth": "AQID"
+    }
+  }
+}

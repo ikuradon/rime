@@ -201,6 +201,7 @@ UI の要件:
   示さない。
 - `ShareStore` は同期の trait。IndexedDB は非同期なので、wasm の束縛では同じ構造（書く → 成功を確認 → 同じ保存先から読む →
   内部で回答を作る）の非同期版を用意する（次の段階）。JS 側で読んだバイト列を渡す形にはしない。
+  → 非同期版は `AsyncShareStore` と `store_and_respond_async` として入れた（[`architecture.md`](architecture.md) 2.3・3 章）。
 
 ## 4. 自作した暗号処理（レビューの重点）
 

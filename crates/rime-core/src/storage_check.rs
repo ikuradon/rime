@@ -310,22 +310,11 @@ pub fn store_and_respond<S: ShareStore, R: RngCore + CryptoRng>(
   challenge: &StorageChallenge,
   rng: &mut R,
 ) -> Result<StorageCheck> {
-  check_challenge(binding, challenge)?;
-  if share.role() != Role::Device || share.pair_id() != challenge.result_pair {
-    return Err(Error::Check("not the device share being enrolled"));
-  }
-  let pair = share.pair_id();
+  let pair = check_target(share, binding, challenge)?;
   let existing = store
     .read(pair)
     .map_err(|_| Error::Storage("read before write failed"))?;
-  // Overwrite only an empty slot or this pair's own valid share.
-  if let Some(existing) = existing
-    && !PairShare::exported_pair_id(&existing).is_ok_and(|held| held == pair)
-  {
-    return Err(Error::Storage(
-      "slot is not empty and not this pair's share",
-    ));
-  }
+  check_slot(pair, existing.as_deref().map(Vec::as_slice))?;
   {
     let exported = share.export_secret()?;
     store
@@ -337,6 +326,90 @@ pub fn store_and_respond<S: ShareStore, R: RngCore + CryptoRng>(
     .map_err(|_| Error::Storage("read failed"))?
     .ok_or(Error::Storage("nothing was stored"))?;
   respond(&stored, binding, challenge, rng)
+}
+
+/// The asynchronous form of [`ShareStore`], for storage that only has an
+/// asynchronous API (`IndexedDB` behind `rime-wasm`). Same contract as
+/// [`ShareStore`]: slots keyed by [`PairId`], a write reported as successful
+/// only once committed, reads from the same place, no cache of the written
+/// bytes, no deletion. The futures need not be `Send` (browser storage is
+/// single-threaded).
+pub trait AsyncShareStore {
+  /// Writes `bytes` into `pair`'s slot. See [`ShareStore::write`].
+  fn write(
+    &mut self,
+    pair: PairId,
+    bytes: &[u8],
+  ) -> impl Future<Output = core::result::Result<(), StoreError>>;
+
+  /// Reads `pair`'s slot: `None` if it is empty. See [`ShareStore::read`].
+  fn read(
+    &self,
+    pair: PairId,
+  ) -> impl Future<Output = core::result::Result<Option<Zeroizing<Vec<u8>>>, StoreError>>;
+}
+
+/// [`store_and_respond`] over an [`AsyncShareStore`]: the same steps in the
+/// same order (check the target, read the slot, refuse anything but an empty
+/// slot or this pair's own share, write, read back, answer only from the
+/// read-back copy) and the same errors. The bytes read back never leave the
+/// core; there is no entry point that takes them from the caller.
+///
+/// # Errors
+///
+/// As [`store_and_respond`].
+pub async fn store_and_respond_async<S: AsyncShareStore, R: RngCore + CryptoRng>(
+  share: &PairShare,
+  store: &mut S,
+  binding: &EnrollmentBinding,
+  challenge: &StorageChallenge,
+  rng: &mut R,
+) -> Result<StorageCheck> {
+  let pair = check_target(share, binding, challenge)?;
+  let existing = store
+    .read(pair)
+    .await
+    .map_err(|_| Error::Storage("read before write failed"))?;
+  check_slot(pair, existing.as_deref().map(Vec::as_slice))?;
+  {
+    let exported = share.export_secret()?;
+    store
+      .write(pair, &exported)
+      .await
+      .map_err(|_| Error::Storage("write failed"))?;
+  }
+  let stored = store
+    .read(pair)
+    .await
+    .map_err(|_| Error::Storage("read failed"))?
+    .ok_or(Error::Storage("nothing was stored"))?;
+  respond(&stored, binding, challenge, rng)
+}
+
+/// The challenge must be for `binding`, and `share` the device share of the
+/// pair being enrolled. Returns that pair (the slot to use).
+fn check_target(
+  share: &PairShare,
+  binding: &EnrollmentBinding,
+  challenge: &StorageChallenge,
+) -> Result<PairId> {
+  check_challenge(binding, challenge)?;
+  if share.role() != Role::Device || share.pair_id() != challenge.result_pair {
+    return Err(Error::Check("not the device share being enrolled"));
+  }
+  Ok(share.pair_id())
+}
+
+/// Overwrite only an empty slot or this pair's own valid share.
+fn check_slot(pair: PairId, existing: Option<&[u8]>) -> Result<()> {
+  if let Some(existing) = existing
+    && !PairShare::exported_pair_id(existing).is_ok_and(|held| held == pair)
+  {
+    return Err(Error::Storage(
+      "slot is not empty and not this pair's share",
+    ));
+  }
+  Ok(())
 }
 
 fn check_challenge(binding: &EnrollmentBinding, challenge: &StorageChallenge) -> Result<()> {

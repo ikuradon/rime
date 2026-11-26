@@ -1,0 +1,364 @@
+{
+  "freshness": [
+    {
+      "fresh": true,
+      "now": 1790000000,
+      "ts": 1790000000
+    },
+    {
+      "fresh": true,
+      "now": 1790000000,
+      "ts": 1789999940
+    },
+    {
+      "fresh": false,
+      "now": 1790000000,
+      "ts": 1789999939
+    },
+    {
+      "fresh": true,
+      "now": 1790000000,
+      "ts": 1790000060
+    },
+    {
+      "fresh": false,
+      "now": 1790000000,
+      "ts": 1790000061
+    },
+    {
+      "fresh": false,
+      "now": 1790000000,
+      "ts": 0
+    },
+    {
+      "fresh": false,
+      "now": 1790000000,
+      "ts": 18446744073709551615
+    }
+  ],
+  "invalid_header": [
+    {
+      "header": "rime-v1 key=1111111111111111111111111111111111111111111111111111111111111111, ts=1790000000, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "lowercase scheme"
+    },
+    {
+      "header": "Rime-v1  key=1111111111111111111111111111111111111111111111111111111111111111, ts=1790000000, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "two spaces after the scheme"
+    },
+    {
+      "header": "Rime-v1 key=1111111111111111111111111111111111111111111111111111111111111111,ts=1790000000, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "no space after a comma"
+    },
+    {
+      "header": "Rime-v1 ts=1790000000, key=1111111111111111111111111111111111111111111111111111111111111111, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "fields out of order"
+    },
+    {
+      "header": "Rime-v1 key=1111111111111111111111111111111111111111111111111111111111111111, ts=01790000000, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "leading zero in ts"
+    },
+    {
+      "header": "Rime-v1 key=1111111111111111111111111111111111111111111111111111111111111111, ts=+1790000000, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "signed ts"
+    },
+    {
+      "header": "Rime-v1 key=1111111111111111111111111111111111111111111111111111111111111111, ts=18446744073709551616, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "ts over u64"
+    },
+    {
+      "header": "Rime-v1 key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, ts=1790000000, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "uppercase hex"
+    },
+    {
+      "header": "Rime-v1 key=1111111111111111111111111111111111111111111111111111111111111111, ts=1790000000, nonce=222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333",
+      "name": "short nonce"
+    },
+    {
+      "header": "Rime-v1 key=1111111111111111111111111111111111111111111111111111111111111111, ts=1790000000, nonce=22222222222222222222222222222222",
+      "name": "missing sig"
+    },
+    {
+      "header": "Rime-v1 key=1111111111111111111111111111111111111111111111111111111111111111, ts=1790000000, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333, x=1",
+      "name": "extra field"
+    },
+    {
+      "header": "Rime-v1 key=1111111111111111111111111111111111111111111111111111111111111111, ts=1790000000, nonce=22222222222222222222222222222222, sig=33333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333,",
+      "name": "trailing comma"
+    },
+    {
+      "header": "Bearer abc",
+      "name": "Bearer token"
+    }
+  ],
+  "invalid_request": [
+    {
+      "body": "",
+      "error": "origin",
+      "method": "GET",
+      "origin": "https://rime.example/",
+      "target": "/v1/devices"
+    },
+    {
+      "body": "",
+      "error": "origin",
+      "method": "GET",
+      "origin": "https://Rime.example",
+      "target": "/v1/devices"
+    },
+    {
+      "body": "",
+      "error": "origin",
+      "method": "GET",
+      "origin": "https://rime.example:443",
+      "target": "/v1/devices"
+    },
+    {
+      "body": "",
+      "error": "origin",
+      "method": "GET",
+      "origin": "https://rime.example:08443",
+      "target": "/v1/devices"
+    },
+    {
+      "body": "",
+      "error": "origin",
+      "method": "GET",
+      "origin": "http://rime.example",
+      "target": "/v1/devices"
+    },
+    {
+      "body": "",
+      "error": "origin",
+      "method": "GET",
+      "origin": "https://user@rime.example",
+      "target": "/v1/devices"
+    },
+    {
+      "body": "",
+      "error": "method",
+      "method": "get",
+      "origin": "https://rime.example",
+      "target": "/v1/devices"
+    },
+    {
+      "body": "",
+      "error": "method",
+      "method": "PATCH",
+      "origin": "https://rime.example",
+      "target": "/v1/devices"
+    },
+    {
+      "body": "{}",
+      "error": "body",
+      "method": "GET",
+      "origin": "https://rime.example",
+      "target": "/v1/devices"
+    },
+    {
+      "body": "",
+      "error": "target",
+      "method": "GET",
+      "origin": "https://rime.example",
+      "target": "/v1/devices/"
+    },
+    {
+      "body": "",
+      "error": "target",
+      "method": "GET",
+      "origin": "https://rime.example",
+      "target": "/v1//devices"
+    },
+    {
+      "body": "",
+      "error": "target",
+      "method": "GET",
+      "origin": "https://rime.example",
+      "target": "/v1/devices?x=1"
+    },
+    {
+      "body": "",
+      "error": "target",
+      "method": "GET",
+      "origin": "https://rime.example",
+      "target": "/v1/./devices"
+    },
+    {
+      "body": "",
+      "error": "target",
+      "method": "GET",
+      "origin": "https://rime.example",
+      "target": "/v1/%64evices"
+    },
+    {
+      "body": "",
+      "error": "target",
+      "method": "GET",
+      "origin": "https://rime.example",
+      "target": "/v1/Devices"
+    },
+    {
+      "body": "",
+      "error": "target",
+      "method": "GET",
+      "origin": "https://rime.example",
+      "target": "/v2/devices"
+    },
+    {
+      "body": "",
+      "error": "target",
+      "method": "GET",
+      "origin": "https://rime.example",
+      "target": "https://rime.example/v1/devices"
+    }
+  ],
+  "max_skew_secs": 60,
+  "replay": [
+    {
+      "accept": true,
+      "key": "k1",
+      "name": "first use",
+      "nonce": "n1",
+      "now": 1790000000,
+      "ts": 1790000000
+    },
+    {
+      "accept": false,
+      "key": "k1",
+      "name": "same key and nonce again",
+      "nonce": "n1",
+      "now": 1790000001,
+      "ts": 1790000000
+    },
+    {
+      "accept": true,
+      "key": "k2",
+      "name": "same nonce, other key",
+      "nonce": "n1",
+      "now": 1790000001,
+      "ts": 1790000000
+    },
+    {
+      "accept": true,
+      "key": "k1",
+      "name": "same key, new nonce",
+      "nonce": "n2",
+      "now": 1790000001,
+      "ts": 1790000000
+    },
+    {
+      "accept": false,
+      "key": "k1",
+      "name": "replay at the end of the window",
+      "nonce": "n1",
+      "now": 1790000060,
+      "ts": 1790000000
+    },
+    {
+      "accept": false,
+      "key": "k1",
+      "name": "replay after the window (stale)",
+      "nonce": "n1",
+      "now": 1790000061,
+      "ts": 1790000000
+    },
+    {
+      "accept": true,
+      "key": "k1",
+      "name": "reused nonce with a new ts after purge",
+      "nonce": "n1",
+      "now": 1790000200,
+      "ts": 1790000200
+    }
+  ],
+  "tag": "rime/api/v1/request",
+  "valid": [
+    {
+      "body": "{\"op_id\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"device_key\":\"1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"device_name\":\"iPhone\"}",
+      "digest": "3f520ba0aa29786ad1b0fc28c69a9bda3d814030a59729ebb1203846598e6a17",
+      "header": "Rime-v1 key=1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f, ts=1790000000, nonce=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1, sig=d7e1d8d600151d2153f4afaa2ca2c6261225af12069a39c6cc9ed923d43b0dac86cfc3182a21f6b386c69c543ceff3e096a770c9b7a30a4060845de38d2a8ca4",
+      "key": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "method": "POST",
+      "name": "create account (key not yet known)",
+      "nonce": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "origin": "https://rime.example",
+      "parts": [
+        "68747470733a2f2f72696d652e6578616d706c65",
+        "504f5354",
+        "2f76312f6163636f756e7473",
+        "7d107b208271cea88f3e3e42df2482762899d6c7c49186aca46cb7c5fea86b1a",
+        "000000006ab13b80",
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+      ],
+      "secret_key": "0101010101010101010101010101010101010101010101010101010101010101",
+      "target": "/v1/accounts",
+      "ts": 1790000000
+    },
+    {
+      "body": "",
+      "digest": "d8a3153755dcec20da87bdf0c972ef4159c42777f6f15ec7c2c428caa768a3d8",
+      "header": "Rime-v1 key=4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766, ts=1790000001, nonce=b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2, sig=7fcebbf2aa43c1e2f237f85892ab898f27d967a92208e19505b40b3049a9ff490c5115749ccc20167886d0d946a687f37c8db2a7e986cb06ee80bc5d42e14a04",
+      "key": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "method": "GET",
+      "name": "GET with an empty body",
+      "nonce": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "origin": "https://rime.example",
+      "parts": [
+        "68747470733a2f2f72696d652e6578616d706c65",
+        "474554",
+        "2f76312f64657669636573",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "000000006ab13b81",
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+      ],
+      "secret_key": "0202020202020202020202020202020202020202020202020202020202020202",
+      "target": "/v1/devices",
+      "ts": 1790000001
+    },
+    {
+      "body": "{\"note\":\"こんにちは\"}",
+      "digest": "a6996099d712566a7d1a37e97fa89ea38f67af094eeef823363c7df6534f5c0f",
+      "header": "Rime-v1 key=531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337, ts=1790000002, nonce=c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3, sig=90cc0003f23be71d787e7a4fb4b3771cbaa6f5f1312ebd1a41571a58ad74fbcf30e6f83cdab817d5723f496403c538a28e2d48afd63e4521892830e93818401f",
+      "key": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+      "method": "POST",
+      "name": "non-ASCII body, nested path, explicit port",
+      "nonce": "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "origin": "https://rime.example:8443",
+      "parts": [
+        "68747470733a2f2f72696d652e6578616d706c653a38343433",
+        "504f5354",
+        "2f76312f6a6f62732f343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434343434342f636f6d706c657465",
+        "1d565687a284776da62c87ab40c42a87bb890cd2dafacc1e73aa99548c7eb9f3",
+        "000000006ab13b82",
+        "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+        "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337"
+      ],
+      "secret_key": "0303030303030303030303030303030303030303030303030303030303030303",
+      "target": "/v1/jobs/4444444444444444444444444444444444444444444444444444444444444444/complete",
+      "ts": 1790000002
+    },
+    {
+      "body": "",
+      "digest": "a1e4d363ae7296277fc358226e68897ee6bb6726131e6f192b4738a701dc0964",
+      "header": "Rime-v1 key=462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b, ts=0, nonce=00000000000000000000000000000000, sig=673fdff435a455206e17d2aae26fd1a86277e2301928f77617284490df24a93d73577f35e87076c910e2dcbadcae2889edf3cbc774fae592dea84944a95d6183",
+      "key": "462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b",
+      "method": "DELETE",
+      "name": "development origin",
+      "nonce": "00000000000000000000000000000000",
+      "origin": "http://localhost:8080",
+      "parts": [
+        "687474703a2f2f6c6f63616c686f73743a38303830",
+        "44454c455445",
+        "2f76312f646576696365732f73656c662f70757368",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "0000000000000000",
+        "00000000000000000000000000000000",
+        "462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b"
+      ],
+      "secret_key": "0404040404040404040404040404040404040404040404040404040404040404",
+      "target": "/v1/devices/self/push",
+      "ts": 0
+    }
+  ]
+}

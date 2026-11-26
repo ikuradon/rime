@@ -1,0 +1,8 @@
+{
+  "step": "prepare_relays",
+  "lease": {
+    "lease_id": "4444444444444444444444444444444444444444444444444444444444444444",
+    "fence": 2
+  },
+  "relays": ["wss://relay.example", "wss://down.example"]
+}

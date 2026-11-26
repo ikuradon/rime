@@ -2,8 +2,11 @@
 //!
 //! One binary will serve the HTTP API for the WebApp, handle NIP-46 requests,
 //! send Web Push notifications and run a built-in relay that only accepts
-//! kind 24133 events.
+//! kind 24133 events. The interfaces between its parts are in [`ports`], the
+//! registration switch in [`config`] (see `docs/architecture.md`).
 
+pub mod config;
+pub mod ports;
 pub mod relay;
 
 use std::{collections::BTreeSet, sync::Arc};

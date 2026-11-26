@@ -1,0 +1,7 @@
+{
+  "error": {
+    "code": "rate_limited",
+    "message": "slow down",
+    "retry_after_ms": 1000
+  }
+}
