@@ -79,9 +79,32 @@ pub const MAX_PROVISIONAL: usize = 4096;
 /// Most bytes of one provisional record's content.
 pub const MAX_PROVISIONAL_BYTES: usize = 4096;
 
+/// A record's plaintext is below NIP-44's extended-prefix threshold, so its
+/// ciphertext is header, nonce, 2-byte prefix, padded plaintext (its
+/// largest padding is itself: 32 KiB) and MAC.
 const MAX_RECORD_CIPHERTEXT: usize = HEADER_LEN + 32 + 2 + MAX_RECORD_PLAINTEXT + 32;
+/// Inner plaintext of a wrap (104 bytes: account, epoch, two keys).
 const WRAP_PLAINTEXT: usize = 32 + 8 + 32 + 32;
+/// A wrap on the wire: header, nonce, 2-byte prefix, 104 bytes padded to
+/// 128, MAC = 200 bytes (the API allows 256).
 const WRAP_LEN: usize = HEADER_LEN + 32 + 2 + 128 + 32;
+
+/// Longest checkpoint ciphertext: header and the NIP-44 construction over
+/// the largest body, extended length prefix included. The writer refuses
+/// a larger body, the reader a longer ciphertext, from the same number.
+pub fn max_checkpoint_ciphertext() -> usize {
+  HEADER_LEN + nip44::sealed_len(MAX_CHECKPOINT_PLAINTEXT)
+}
+
+/// Unpadded base64url characters of `bytes` bytes.
+const fn b64_len(bytes: usize) -> usize {
+  (bytes * 4).div_ceil(3)
+}
+
+/// Bytes an unpadded base64url string of `chars` characters decodes to.
+const fn decoded_len(chars: usize) -> usize {
+  chars * 3 / 4
+}
 
 /// Unpadded base64url, the API's canonical form.
 fn to_b64(bytes: &[u8]) -> Result<B64> {
@@ -90,7 +113,7 @@ fn to_b64(bytes: &[u8]) -> Result<B64> {
 
 /// Decodes a `B64` (canonical by construction) after a length bound.
 fn from_b64(b64: &B64, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>> {
-  if b64.as_str().len() > max_bytes.div_ceil(3) * 4 {
+  if b64.as_str().len() > b64_len(max_bytes) {
     return Err(Error::Sync("too long"));
   }
   URL_SAFE_NO_PAD
@@ -340,6 +363,10 @@ pub fn ciphertext_hash(ciphertext: &B64) -> Result<[u8; 32]> {
 ///
 /// [`Error::InvalidSignature`] (or a key error).
 pub fn verify_header(h: &SyncRecordHeader) -> Result<()> {
+  // The writer's bound, before the digest copies the tags.
+  if h.unique_tags.len() > MAX_RECORD_TAGS {
+    return Err(Error::Sync("too many tags"));
+  }
   device_key::verify_digest(
     public_key(&h.author_key)?,
     &header_digest(h),
@@ -367,7 +394,6 @@ pub fn head_of(h: &SyncRecordHeader) -> SyncHead {
 }
 
 /// What a device appends.
-#[derive(Debug)]
 pub struct RecordDraft<'a> {
   /// The head it decided on (the record goes at `after.seq + 1`).
   pub after: &'a SyncHead,
@@ -377,6 +403,15 @@ pub struct RecordDraft<'a> {
   pub unique_tags: Vec<[u8; 32]>,
   /// The content (the WebApp's encoding, opaque here).
   pub plaintext: &'a [u8],
+}
+
+impl std::fmt::Debug for RecordDraft<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("RecordDraft")
+      .field("after", self.after)
+      .field("tags", &self.unique_tags.len())
+      .finish_non_exhaustive()
+  }
 }
 
 fn record_place(author: PublicKey, seq: u64) -> Vec<u8> {
@@ -438,7 +473,6 @@ pub fn seal_record<R: RngCore + CryptoRng>(
 }
 
 /// A record checked and decrypted.
-#[derive(Debug)]
 pub struct OpenedRecord {
   /// Its position.
   pub seq: u64,
@@ -452,6 +486,15 @@ pub struct OpenedRecord {
   pub plaintext: Zeroizing<Vec<u8>>,
   /// The head after it.
   pub head: SyncHead,
+}
+
+impl std::fmt::Debug for OpenedRecord {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("OpenedRecord")
+      .field("seq", &self.seq)
+      .field("author", &self.author)
+      .finish_non_exhaustive()
+  }
 }
 
 fn check_chain(after: &SyncHead, h: &SyncRecordHeader) -> Result<()> {
@@ -485,6 +528,12 @@ pub fn open_record(
   record: &SyncRecord,
 ) -> Result<OpenedRecord> {
   let h = &record.header;
+  // Bounds first: the writer's limits, before anything is decoded or hashed.
+  if h.unique_tags.len() > MAX_RECORD_TAGS
+    || record.ciphertext.as_str().len() > b64_len(MAX_RECORD_CIPHERTEXT)
+  {
+    return Err(Error::Sync("record exceeds the limits"));
+  }
   if !bool::from(h.account_id.to_bytes().ct_eq(&keys.account)) {
     return Err(Error::Sync("record is for another account"));
   }
@@ -515,8 +564,9 @@ pub fn open_record(
 }
 
 /// A provisional record a checkpoint carries over unresolved, at its
-/// original position.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// original position. Its content is wiped on drop and not shown by
+/// `Debug`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Provisional {
   /// Where the provisional record is in the log (possibly in an earlier
   /// epoch): a confirmation takes effect here, so a narrowing change after
@@ -525,11 +575,18 @@ pub struct Provisional {
   /// The job it belongs to (the confirmation names it).
   pub job_id: [u8; 32],
   /// The provisional record's content (the WebApp's encoding).
-  pub content: Vec<u8>,
+  pub content: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Provisional {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Provisional")
+      .field("origin_seq", &self.origin_seq)
+      .finish_non_exhaustive()
+  }
 }
 
 /// What a checkpoint's author puts in besides the header block.
-#[derive(Debug)]
 pub struct CheckpointDraft<'a> {
   /// The member set it is for (`rotation_required`'s `member_version`).
   pub member_version: u64,
@@ -545,8 +602,22 @@ pub struct CheckpointDraft<'a> {
   pub provisional: &'a [Provisional],
   /// The complete state (the WebApp's encoding, opaque here).
   pub state: &'a [u8],
-  /// The window's one-time tags, re-made with the new epoch's tag key.
+  /// The window's one-time tags, re-made with **the new epoch's** keys
+  /// (the [`EpochKeys`] passed to [`seal_checkpoint`]: make them with its
+  /// `request_tag`, `secret_tag`, `retry_tag` before sealing).
   pub carried_tags: &'a [[u8; 32]],
+}
+
+impl std::fmt::Debug for CheckpointDraft<'_> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("CheckpointDraft")
+      .field("member_version", &self.member_version)
+      .field("members", &self.members.len())
+      .field("base", self.base)
+      .field("provisional", &self.provisional.len())
+      .field("carried_tags", &self.carried_tags.len())
+      .finish_non_exhaustive()
+  }
 }
 
 /// A random candidate id.
@@ -556,8 +627,8 @@ pub fn new_candidate<R: RngCore + CryptoRng>(rng: &mut R) -> [u8; 32] {
   c
 }
 
-/// The decrypted checkpoint.
-#[derive(Debug)]
+/// The decrypted checkpoint. `Debug` shows neither the state nor the
+/// provisional records' content.
 pub struct CheckpointBody {
   /// The author's `wraps_root` of the epoch's wraps.
   pub wraps_root: [u8; 32],
@@ -569,6 +640,35 @@ pub struct CheckpointBody {
   pub provisional: Vec<Provisional>,
   /// The state.
   pub state: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for CheckpointBody {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("CheckpointBody")
+      .field("member_version", &self.member_version)
+      .field("members", &self.members)
+      .field("provisional", &self.provisional)
+      .finish_non_exhaustive()
+  }
+}
+
+/// The exact length of a body (header included), with checked sums: the
+/// writer refuses a body over [`MAX_CHECKPOINT_PLAINTEXT`] before it
+/// allocates anything.
+fn body_len(members: usize, provisional: &[Provisional], state: usize, pad: u32) -> Result<usize> {
+  const TOO_LARGE: Error = Error::Sync("checkpoint too large");
+  let mut len = HEADER_LEN + 32 + 8 + 2 + 2 + 8 + 8;
+  let add = |len: usize, n: usize| len.checked_add(n).ok_or(TOO_LARGE);
+  len = add(len, members.checked_mul(32).ok_or(TOO_LARGE)?)?;
+  for p in provisional {
+    len = add(len, 8 + 32 + 2 + p.content.len())?;
+  }
+  len = add(len, state)?;
+  len = add(len, usize::try_from(pad).map_err(|_| TOO_LARGE)?)?;
+  if len > MAX_CHECKPOINT_PLAINTEXT {
+    return Err(TOO_LARGE);
+  }
+  Ok(len)
 }
 
 fn write_body(
@@ -629,7 +729,7 @@ fn read_body(bytes: &[u8]) -> Result<CheckpointBody> {
     provisional.push(Provisional {
       origin_seq: r.u64()?,
       job_id: r.array()?,
-      content: r.blob(MAX_PROVISIONAL_BYTES)?.to_vec(),
+      content: Zeroizing::new(r.blob(MAX_PROVISIONAL_BYTES)?.to_vec()),
     });
   }
   let state_len = usize::try_from(r.u64()?).map_err(|_| Error::Sync("state length"))?;
@@ -693,8 +793,11 @@ fn checkpoint_place(author: PublicKey, seq: u64, candidate: &[u8; 32]) -> Vec<u8
   v
 }
 
-/// Makes the next epoch (`epoch`, fresh keys) and its checkpoint, sealed to
-/// exactly `draft.members`, by `author` (a member).
+/// Makes the checkpoint of the next epoch, whose fresh keys are `keys`
+/// (`EpochKeys::generate(account, epoch, rng)`), sealed to exactly
+/// `draft.members`, by `author` (a member). Two steps on purpose: the
+/// carried-over tags must be made with `keys` (`draft.carried_tags`), so
+/// that the same request arriving in the new epoch collides with them.
 ///
 /// # Errors
 ///
@@ -703,11 +806,11 @@ fn checkpoint_place(author: PublicKey, seq: u64, candidate: &[u8; 32]) -> Vec<u8
 #[allow(clippy::too_many_lines, reason = "one construction, step by step")]
 pub fn seal_checkpoint<R: RngCore + CryptoRng>(
   author: &DeviceKey,
-  account: [u8; 32],
-  epoch: u64,
+  keys: EpochKeys,
   draft: &CheckpointDraft<'_>,
   rng: &mut R,
 ) -> Result<SealedCheckpoint> {
+  let (account, epoch) = (keys.account, keys.epoch);
   let mut members = draft.members.to_vec();
   members.sort_unstable_by_key(|k| k.to_bytes());
   members.dedup();
@@ -728,7 +831,11 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     .seq
     .checked_add(1)
     .ok_or(Error::Sync("log is full"))?;
-  let keys = EpochKeys::generate(account, epoch, rng);
+  if draft.carried_tags.len() > MAX_EPOCH_PARTS as usize * MAX_EPOCH_PART_TAGS {
+    return Err(Error::Sync("too many carried tags"));
+  }
+  // Fails early, before anything is encrypted, if the body cannot fit.
+  body_len(members.len(), draft.provisional, draft.state.len(), 0)?;
   let wraps = members
     .iter()
     .map(|m| wrap_keys(author, *m, &keys, rng))
@@ -737,21 +844,7 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
 
   let tag_parts = draft.carried_tags.len().div_ceil(MAX_EPOCH_PART_TAGS);
   let encrypt = |pad: u32, rng: &mut R| -> Result<Zeroizing<Vec<u8>>> {
-    let body_len = HEADER_LEN
-      + 32
-      + 8
-      + 2
-      + 32 * members.len()
-      + 2
-      + draft
-        .provisional
-        .iter()
-        .map(|p| 8 + 32 + 2 + p.content.len())
-        .sum::<usize>()
-      + 8
-      + draft.state.len()
-      + 8
-      + usize::try_from(pad).map_err(|_| Error::Sync("pad"))?;
+    let body_len = body_len(members.len(), draft.provisional, draft.state.len(), pad)?;
     let mut w = Writer::new(Kind::CheckpointBody, body_len);
     write_body(
       &mut w,
@@ -763,9 +856,8 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
       pad,
     )?;
     let body = w.finish();
-    debug_assert_eq!(body.len(), body_len, "the body was written without growing");
-    if body.len() > MAX_CHECKPOINT_PLAINTEXT {
-      return Err(Error::Sync("checkpoint too large"));
+    if body.len() != body_len {
+      return Err(Error::Sync("checkpoint body length"));
     }
     let key = keys.derived(
       b"rime/sync/v1/checkpoint",
@@ -780,7 +872,12 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     let sealed = nip44::seal_raw(&key, &body, &nonce).map_err(|_| Error::Sync("encryption"))?;
     let mut w = Writer::new(Kind::SyncRecord, HEADER_LEN + sealed.len());
     w.bytes(&sealed);
-    Ok(w.finish())
+    let ciphertext = w.finish();
+    // The reader's bound is the same number.
+    if ciphertext.len() > max_checkpoint_ciphertext() {
+      return Err(Error::Sync("checkpoint too large"));
+    }
+    Ok(ciphertext)
   };
   // Every part needs data: when the tags need more parts than the
   // ciphertext has bytes, pad the body (NIP-44's own padding may absorb
@@ -889,6 +986,28 @@ pub struct OpenedCheckpoint {
   pub head: SyncHead,
 }
 
+/// What a reader trusts **outside** the checkpoint, to decide whether the
+/// checkpoint's author may set the state and whether it continues this
+/// device's own log. Without it, a checkpoint only proves that its author
+/// signed it consistently; the author and its member list come from the
+/// same candidate.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckpointTrust<'a> {
+  /// Device keys whose checkpoint this device accepts: the members of the
+  /// previous epoch from this device's own verified log. A reader without
+  /// that history uses what it learned outside the server's answer: a new
+  /// device the sender of its pairing boxes (`channel::OpenedBundle::sender`,
+  /// authenticated by the QR code's secret), a recovery kit the key of the
+  /// device that made it (written in the kit file), the first device its
+  /// own key.
+  pub authors: &'a [PublicKey],
+  /// The head this device has verified up to, if it has a log: the
+  /// checkpoint must be taken exactly there (a stale or replayed
+  /// candidate is refused). `None` for a reader starting from this
+  /// checkpoint.
+  pub known_head: Option<&'a SyncHead>,
+}
+
 /// Checks and opens a checkpoint read back from the log, with only what
 /// the read API returns (4.4.5 "読み取りと検証"): (1)
 /// `rime_api::verify_checkpoint` on the parts; (2) the header's account and
@@ -897,11 +1016,17 @@ pub struct OpenedCheckpoint {
 /// the body's `wraps_root`, member version and member keys equal to those
 /// of the fetched wraps (exactly one per member, all by the author, this
 /// epoch) and to the server's `CheckpointInfo`, and this device among the
-/// members. Nothing is returned unless every step holds.
+/// members; and (6) the author among `trust.authors` and the base equal to
+/// `trust.known_head` when there is one. Sizes are checked before any
+/// digest, signature or decoding: the counts against `info`, each part's
+/// tags and data and each wrap against the writer's limits, and the
+/// parts' total decoded length against [`max_checkpoint_ciphertext`].
+/// Nothing is returned unless every step holds.
 ///
 /// # Errors
 ///
 /// [`Error::Sync`], [`Error::InvalidSignature`] on the first mismatch.
+#[allow(clippy::too_many_lines, reason = "the reader's steps, in order")]
 pub fn open_checkpoint(
   own: &DeviceKey,
   account: &[u8; 32],
@@ -909,18 +1034,52 @@ pub fn open_checkpoint(
   info: &CheckpointInfo,
   parts: &[EpochPart],
   wraps: &[SyncKeyWrap],
+  trust: &CheckpointTrust<'_>,
 ) -> Result<OpenedCheckpoint> {
+  // Sizes first.
   check_checkpoint_info(info)?;
+  if u32::try_from(parts.len()).ok() != Some(info.part_count)
+    || u32::try_from(wraps.len()).ok() != Some(info.wrap_count)
+  {
+    return Err(Error::Sync("counts differ from the checkpoint info"));
+  }
+  let mut total = 0usize;
+  for part in parts {
+    let chars = part.data.as_str().len();
+    if part.unique_tags.len() > MAX_EPOCH_PART_TAGS || chars > b64_len(MAX_EPOCH_PART_BYTES) {
+      return Err(Error::Sync("part exceeds the limits"));
+    }
+    total = total.saturating_add(decoded_len(chars));
+  }
+  if total > max_checkpoint_ciphertext() {
+    return Err(Error::Sync("checkpoint exceeds the limits"));
+  }
+  if wraps
+    .iter()
+    .any(|w| w.sealed.as_str().len() > b64_len(MAX_WRAP_SEALED_BYTES))
+  {
+    return Err(Error::Sync("wrap exceeds the limits"));
+  }
+  // Where it continues this device's log, and who may author it.
+  if let Some(known) = trust.known_head
+    && info.base != *known
+  {
+    return Err(Error::Sync(
+      "checkpoint does not continue this device's log",
+    ));
+  }
   verify_checkpoint(header, info, parts).map_err(|_| Error::Sync("parts do not match"))?;
   if !bool::from(header.account_id.to_bytes().ct_eq(account)) {
     return Err(Error::Sync("checkpoint is for another account"));
   }
-  verify_header(header)?;
   let author = public_key(&header.author_key)?;
-  // The wraps: one per recipient, this epoch, all sealed by the author.
-  if u32::try_from(wraps.len()).ok() != Some(info.wrap_count) {
-    return Err(Error::Sync("wrap count"));
+  if !trust.authors.contains(&author) {
+    return Err(Error::Sync(
+      "checkpoint author is not trusted by this device",
+    ));
   }
+  verify_header(header)?;
+  // The wraps: one per recipient, this epoch, all sealed by the author.
   let mut recipients = Vec::with_capacity(wraps.len());
   for wrap in wraps {
     if wrap.epoch != info.epoch || public_key(&wrap.sender_key)? != author {
@@ -942,15 +1101,11 @@ pub fn open_checkpoint(
     .ok_or(Error::Sync("no wrap for this device"))?;
   let keys = open_wrap(own, account, own_wrap)?;
   // The ciphertext, from the parts in order.
-  let mut ciphertext = Zeroizing::new(Vec::new());
+  let mut ciphertext = Zeroizing::new(Vec::with_capacity(total));
   for part in parts {
     ciphertext.extend_from_slice(&from_b64(&part.data, MAX_EPOCH_PART_BYTES)?);
   }
-  let mut r = Reader::open(
-    &ciphertext,
-    Kind::SyncRecord,
-    HEADER_LEN + 32 + 2 + MAX_CHECKPOINT_PLAINTEXT + 32,
-  )?;
+  let mut r = Reader::open(&ciphertext, Kind::SyncRecord, max_checkpoint_ciphertext())?;
   let sealed = r.take(r.remaining())?;
   let key = keys.derived(
     b"rime/sync/v1/checkpoint",

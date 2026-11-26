@@ -14,10 +14,12 @@ use rime_api::{
 
 use super::rand32;
 use crate::Error;
+use crate::Zeroizing;
 use crate::device_key::{self, DeviceKey};
 use crate::share::PublicKey;
 use crate::sync::{
-  self, CheckpointDraft, EpochKeys, OpenedCheckpoint, Provisional, RecordDraft, SealedCheckpoint,
+  self, CheckpointDraft, CheckpointTrust, EpochKeys, OpenedCheckpoint, Provisional, RecordDraft,
+  SealedCheckpoint,
 };
 
 fn genesis() -> SyncHead {
@@ -241,8 +243,7 @@ fn rotate(
   };
   let sealed = sync::seal_checkpoint(
     &author,
-    account,
-    7,
+    EpochKeys::generate(account, 7, &mut OsRng),
     &CheckpointDraft {
       member_version: 12,
       members: &keys,
@@ -271,7 +272,23 @@ fn open(
   wraps: &[SyncKeyWrap],
   info: &CheckpointInfo,
 ) -> crate::Result<OpenedCheckpoint> {
-  sync::open_checkpoint(reader, &r.account, &r.sealed.header, info, parts, wraps)
+  let authors = [r.author.public_key()];
+  sync::open_checkpoint(
+    reader,
+    &r.account,
+    &r.sealed.header,
+    info,
+    parts,
+    wraps,
+    &trusting(&authors),
+  )
+}
+
+fn trusting(authors: &[PublicKey]) -> CheckpointTrust<'_> {
+  CheckpointTrust {
+    authors,
+    known_head: None,
+  }
 }
 
 #[test]
@@ -281,7 +298,7 @@ fn every_member_opens_the_checkpoint_from_the_read_api() {
   let provisional = [Provisional {
     origin_seq: 40,
     job_id: [9; 32],
-    content: b"connect provisional".to_vec(),
+    content: Zeroizing::new(b"connect provisional".to_vec()),
   }];
   let r = rotate(2, &state, &tags, &provisional);
   let s = &r.sealed;
@@ -406,12 +423,25 @@ fn changed_or_missing_parts_are_refused() {
       &record.header,
       &info,
       &s.parts,
-      &s.wraps
+      &s.wraps,
+      &trusting(&[r.author.public_key(), reader.public_key()]),
     )
     .is_err()
   );
   // Another account.
-  assert!(sync::open_checkpoint(reader, &rand32(), &s.header, &info, &s.parts, &s.wraps).is_err());
+  let authors = [r.author.public_key()];
+  assert!(
+    sync::open_checkpoint(
+      reader,
+      &rand32(),
+      &s.header,
+      &info,
+      &s.parts,
+      &s.wraps,
+      &trusting(&authors)
+    )
+    .is_err()
+  );
 }
 
 /// More tags than the ciphertext has bytes: the body is padded so every
@@ -438,8 +468,7 @@ fn the_author_must_be_a_member() {
   let other = DeviceKey::generate(&mut OsRng).public_key();
   let result = sync::seal_checkpoint(
     &author,
-    rand32(),
-    2,
+    EpochKeys::generate(rand32(), 2, &mut OsRng),
     &CheckpointDraft {
       member_version: 1,
       members: &[other],
@@ -519,7 +548,7 @@ impl Model {
         Provisional {
           origin_seq: *at,
           job_id,
-          content: client.as_bytes().to_vec(),
+          content: Zeroizing::new(client.as_bytes().to_vec()),
         }
       })
       .collect();
@@ -541,7 +570,7 @@ impl Model {
         .unwrap()
         .trim_end_matches('\0')
         .to_owned();
-      let client = String::from_utf8(p.content.clone()).unwrap();
+      let client = String::from_utf8(p.content.to_vec()).unwrap();
       model.provisional.insert(job, (client, p.origin_seq));
     }
     model
@@ -571,8 +600,7 @@ fn a_late_confirmation_does_not_undo_a_logout_across_a_checkpoint() {
   assert_eq!(provisional[0].origin_seq, 1);
   let sealed = sync::seal_checkpoint(
     &d1,
-    account,
-    2,
+    EpochKeys::generate(account, 2, &mut OsRng),
     &CheckpointDraft {
       member_version: 2,
       members: &[d1.public_key(), d3.public_key()],
@@ -593,6 +621,7 @@ fn a_late_confirmation_does_not_undo_a_logout_across_a_checkpoint() {
 
   // D3 reads only epoch 2: the checkpoint, then the late record.
   let info = info_of(&sealed);
+  // D3 trusts D1: the sender of its pairing boxes.
   let opened = sync::open_checkpoint(
     &d3,
     &account,
@@ -600,6 +629,7 @@ fn a_late_confirmation_does_not_undo_a_logout_across_a_checkpoint() {
     &info,
     &sealed.parts,
     &sealed.wraps,
+    &trusting(&[d1.public_key()]),
   )
   .unwrap();
   assert!(sync::open_record(&opened.keys, &head, &opened.body.members, &late).is_err());
@@ -620,4 +650,279 @@ fn a_late_confirmation_does_not_undo_a_logout_across_a_checkpoint() {
     .for_each(|v| v.1 = record.seq);
   naive.apply(record.seq, "confirm J");
   assert!(naive.allows("C"));
+}
+
+/// Review of PR #10, (A) 1: the carried-over tags are made with the new
+/// epoch's keys, so the same request arriving in the new epoch makes the
+/// same tag a reader computes, and not the old epoch's.
+#[test]
+fn a_repeated_request_collides_with_the_carried_tag() {
+  let account = rand32();
+  let author = DeviceKey::generate(&mut OsRng);
+  let reader = DeviceKey::generate(&mut OsRng);
+  let client = DeviceKey::generate(&mut OsRng).public_key();
+  let old = EpochKeys::generate(account, 1, &mut OsRng);
+  let old_tag = old.request_tag(client, "req-7");
+  let new = EpochKeys::generate(account, 2, &mut OsRng);
+  let carried = [new.request_tag(client, "req-7"), new.secret_tag(b"bunker")];
+  let sealed = sync::seal_checkpoint(
+    &author,
+    new,
+    &CheckpointDraft {
+      member_version: 2,
+      members: &[author.public_key(), reader.public_key()],
+      base: &genesis(),
+      candidate: sync::new_candidate(&mut OsRng),
+      created_at: 0,
+      provisional: &[],
+      state: b"s",
+      carried_tags: &carried,
+    },
+    &mut OsRng,
+  )
+  .unwrap();
+  let opened = sync::open_checkpoint(
+    &reader,
+    &account,
+    &sealed.header,
+    &info_of(&sealed),
+    &sealed.parts,
+    &sealed.wraps,
+    &trusting(&[author.public_key()]),
+  )
+  .unwrap();
+  // The reader, receiving the same request in epoch 2, makes the tag the
+  // server already holds.
+  let again = opened.keys.request_tag(client, "req-7");
+  assert!(opened.carried_tags.contains(&again));
+  assert!(
+    opened
+      .carried_tags
+      .contains(&opened.keys.secret_tag(b"bunker"))
+  );
+  assert!(!opened.carried_tags.contains(&old_tag));
+  assert_ne!(again, old_tag);
+}
+
+fn rotate_body(state_len: usize) -> Rotation {
+  rotate(1, &vec![0x42; state_len], &[], &[])
+}
+
+/// The body's overhead for two members and nothing else (see `body_len`).
+const OVERHEAD_TWO_MEMBERS: usize = crate::wire::HEADER_LEN + 32 + 8 + 2 + 2 + 8 + 8 + 2 * 32;
+
+/// Review of PR #10, (A) 2: the largest body, and bodies on both sides of
+/// NIP-44's extended length prefix, publish and read back.
+#[test]
+fn the_largest_checkpoint_and_the_prefix_boundary_read_back() {
+  for body in [
+    65_535,
+    65_536,
+    65_537,
+    sync::MAX_CHECKPOINT_PLAINTEXT - 1,
+    sync::MAX_CHECKPOINT_PLAINTEXT,
+  ] {
+    let r = rotate_body(body - OVERHEAD_TWO_MEMBERS);
+    let total: usize = r
+      .sealed
+      .parts
+      .iter()
+      .map(|p| p.data.as_str().len() * 3 / 4)
+      .sum();
+    assert!(total <= sync::max_checkpoint_ciphertext(), "{body}");
+    let opened = open(
+      &r,
+      &r.members[0],
+      &r.sealed.parts,
+      &r.sealed.wraps,
+      &info_of(&r.sealed),
+    )
+    .unwrap_or_else(|e| panic!("body {body}: {e}"));
+    assert_eq!(opened.body.state.len(), body - OVERHEAD_TWO_MEMBERS);
+  }
+  // One byte more is refused by the writer, before anything is encrypted.
+  let author = DeviceKey::generate(&mut OsRng);
+  let state = vec![0; sync::MAX_CHECKPOINT_PLAINTEXT - OVERHEAD_TWO_MEMBERS + 1];
+  let too_big = sync::seal_checkpoint(
+    &author,
+    EpochKeys::generate(rand32(), 2, &mut OsRng),
+    &CheckpointDraft {
+      member_version: 1,
+      members: &[
+        author.public_key(),
+        DeviceKey::generate(&mut OsRng).public_key(),
+      ],
+      base: &genesis(),
+      candidate: [1; 32],
+      created_at: 0,
+      provisional: &[],
+      state: &state,
+      carried_tags: &[],
+    },
+    &mut OsRng,
+  );
+  assert!(matches!(too_big, Err(Error::Sync("checkpoint too large"))));
+}
+
+/// Review of PR #10, (A) 3: the author must be one this device trusts from
+/// outside the candidate, and the checkpoint must continue the log this
+/// device has.
+#[test]
+fn the_author_and_the_base_come_from_the_reader() {
+  let r = rotate(1, b"state", &[], &[]);
+  let s = &r.sealed;
+  let info = info_of(s);
+  let reader = &r.members[0];
+  let open_with = |trust: &CheckpointTrust<'_>| {
+    sync::open_checkpoint(
+      reader, &r.account, &s.header, &info, &s.parts, &s.wraps, trust,
+    )
+  };
+  // A consistent candidate by an author this device does not know.
+  let stranger = DeviceKey::generate(&mut OsRng).public_key();
+  assert!(matches!(
+    open_with(&trusting(&[stranger])),
+    Err(Error::Sync(
+      "checkpoint author is not trusted by this device"
+    ))
+  ));
+  // A device whose log is at another head (a stale or replayed candidate).
+  let elsewhere = SyncHead {
+    seq: info.base.seq,
+    hash: Hex32::from_bytes(&rand32()),
+  };
+  let later = SyncHead {
+    seq: info.base.seq + 5,
+    hash: info.base.hash.clone(),
+  };
+  for known in [&elsewhere, &later] {
+    assert!(matches!(
+      open_with(&CheckpointTrust {
+        authors: &[r.author.public_key()],
+        known_head: Some(known),
+      }),
+      Err(Error::Sync(
+        "checkpoint does not continue this device's log"
+      ))
+    ));
+  }
+  // The device at exactly the base, trusting the author.
+  open_with(&CheckpointTrust {
+    authors: &[r.author.public_key()],
+    known_head: Some(&info.base),
+  })
+  .unwrap();
+}
+
+/// Review of PR #10, (A) 4: inputs over the writer's limits are refused
+/// before any digest, signature check or decoding.
+#[test]
+fn oversized_inputs_are_refused_first() {
+  let r = rotate(1, b"state", &[[3; 32]], &[]);
+  let s = &r.sealed;
+  let info = info_of(s);
+  let reader = &r.members[0];
+  let refused = |parts: &[EpochPart], wraps: &[SyncKeyWrap], info: &CheckpointInfo| {
+    let e = open(&r, reader, parts, wraps, info).unwrap_err();
+    assert!(
+      matches!(
+        e,
+        Error::Sync(
+          "part exceeds the limits"
+            | "wrap exceeds the limits"
+            | "counts differ from the checkpoint info"
+            | "checkpoint exceeds the limits"
+        )
+      ),
+      "{e}"
+    );
+  };
+  let mut many_tags = s.parts.clone();
+  many_tags[0].unique_tags = vec![Hex32::from_bytes(&[1; 32]); rime_api::MAX_EPOCH_PART_TAGS + 1];
+  refused(&many_tags, &s.wraps, &info);
+  let mut long_data = s.parts.clone();
+  long_data[0].data =
+    rime_api::B64::try_from("A".repeat((MAX_EPOCH_PART_BYTES * 4).div_ceil(3) + 4)).unwrap();
+  refused(&long_data, &s.wraps, &info);
+  let mut long_wrap = s.wraps.clone();
+  long_wrap[1].sealed =
+    rime_api::B64::try_from("A".repeat((MAX_WRAP_SEALED_BYTES * 4).div_ceil(3) + 4)).unwrap();
+  refused(&s.parts, &long_wrap, &info);
+  let mut extra = s.parts.clone();
+  extra.push(s.parts[0].clone());
+  refused(&extra, &s.wraps, &info);
+  // More parts than the largest checkpoint needs, each at the part limit:
+  // the total is over the bound before anything is decoded.
+  let full =
+    rime_api::B64::try_from("A".repeat((MAX_EPOCH_PART_BYTES * 4).div_ceil(3) - 1)).unwrap();
+  let count = sync::max_checkpoint_ciphertext() / MAX_EPOCH_PART_BYTES + 2;
+  let huge: Vec<EpochPart> = (0..count)
+    .map(|i| EpochPart {
+      index: u32::try_from(i).unwrap(),
+      data: full.clone(),
+      ..s.parts[0].clone()
+    })
+    .collect();
+  let mut huge_info = info.clone();
+  huge_info.part_count = u32::try_from(count).unwrap();
+  refused(&huge, &s.wraps, &huge_info);
+
+  // A record header with more tags than a writer may put.
+  let keys = EpochKeys::generate(r.account, 1, &mut OsRng);
+  let mut record = append(&r.author, &keys, &genesis(), vec![], b"x");
+  record.header.unique_tags = vec![Hex32::from_bytes(&[2; 32]); sync::MAX_RECORD_TAGS + 1];
+  resign(&r.author, &mut record);
+  assert!(matches!(
+    sync::verify_header(&record.header),
+    Err(Error::Sync("too many tags"))
+  ));
+  assert!(matches!(
+    sync::open_record(&keys, &genesis(), &[r.author.public_key()], &record),
+    Err(Error::Sync("record exceeds the limits"))
+  ));
+}
+
+/// Review of PR #10, (A) 5: plaintext never shows in `Debug`.
+#[test]
+fn debug_shows_no_plaintext() {
+  let secret = "bunker-secret-0123456789";
+  let provisional = [Provisional {
+    origin_seq: 3,
+    job_id: [1; 32],
+    content: Zeroizing::new(secret.as_bytes().to_vec()),
+  }];
+  let author = DeviceKey::generate(&mut OsRng);
+  let draft = CheckpointDraft {
+    member_version: 1,
+    members: &[author.public_key()],
+    base: &genesis(),
+    candidate: [1; 32],
+    created_at: 0,
+    provisional: &provisional,
+    state: secret.as_bytes(),
+    carried_tags: &[],
+  };
+  let record = RecordDraft {
+    after: &genesis(),
+    created_at: 0,
+    unique_tags: vec![],
+    plaintext: secret.as_bytes(),
+  };
+  let r = rotate(1, secret.as_bytes(), &[], &provisional);
+  let opened = open(
+    &r,
+    &r.members[0],
+    &r.sealed.parts,
+    &r.sealed.wraps,
+    &info_of(&r.sealed),
+  )
+  .unwrap();
+  let keys = EpochKeys::generate(r.account, 1, &mut OsRng);
+  let rec = append(&r.author, &keys, &genesis(), vec![], secret.as_bytes());
+  let read = sync::open_record(&keys, &genesis(), &[r.author.public_key()], &rec).unwrap();
+  let shown = format!("{draft:?} {record:?} {provisional:?} {opened:?} {read:?}");
+  for needle in [secret.to_owned(), format!("{:?}", secret.as_bytes())] {
+    assert!(!shown.contains(&needle), "{shown}");
+  }
+  assert!(!shown.contains("98, 117, 110"), "{shown}");
 }

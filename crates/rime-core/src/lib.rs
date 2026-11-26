@@ -101,9 +101,9 @@ pub mod device {
     store_and_respond, store_and_respond_async,
   };
   pub use crate::sync::{
-    CheckpointBody, CheckpointDraft, EpochKeys, OpenedCheckpoint, OpenedRecord, Provisional,
-    RecordDraft, SealedCheckpoint, check_checkpoint_info, new_candidate, open_checkpoint,
-    open_record, open_wrap, seal_checkpoint, seal_record, wrap_keys,
+    CheckpointBody, CheckpointDraft, CheckpointTrust, EpochKeys, OpenedCheckpoint, OpenedRecord,
+    Provisional, RecordDraft, SealedCheckpoint, check_checkpoint_info, new_candidate,
+    open_checkpoint, open_record, open_wrap, seal_checkpoint, seal_record, wrap_keys,
   };
   pub use crate::wire::Wire;
 }

@@ -361,6 +361,7 @@ fn device_keys_boxes_and_persisted_nonces() {
 }
 
 #[wasm_bindgen_test]
+#[allow(clippy::too_many_lines, reason = "one flow, step by step")]
 fn permission_log_and_takeover_proof() {
   use rime_core::wire::Wire;
   use rime_core::{device_key::DeviceKey, sync};
@@ -372,11 +373,15 @@ fn permission_log_and_takeover_proof() {
     seq: 0,
     hash: rime_api::Hex32::from_bytes(&[0; 32]),
   };
-  let tags = [[1u8; 32], [2; 32]];
+  let keys = sync::EpochKeys::generate(account, 1, &mut OsRng);
+  // The window's tags, made with the new epoch's keys.
+  let tags = [
+    keys.request_tag(d1.public_key(), "r1"),
+    keys.secret_tag(b"s"),
+  ];
   let sealed = sync::seal_checkpoint(
     &d1,
-    account,
-    1,
+    keys,
     &sync::CheckpointDraft {
       member_version: 1,
       members: &[d1.public_key(), d2.public_key()],
@@ -407,10 +412,21 @@ fn permission_log_and_takeover_proof() {
     &info,
     &sealed.parts,
     &sealed.wraps,
+    &sync::CheckpointTrust {
+      authors: &[d1.public_key()],
+      known_head: Some(&base),
+    },
   )
   .unwrap();
   assert_eq!(opened.body.state.as_slice(), b"state");
-  assert_eq!(opened.carried_tags, tags);
+  // The reader makes the same tags from the same inputs with its keys.
+  assert_eq!(
+    opened.carried_tags,
+    [
+      opened.keys.request_tag(d1.public_key(), "r1"),
+      opened.keys.secret_tag(b"s")
+    ]
+  );
   let record = sync::seal_record(
     &d2,
     &opened.keys,

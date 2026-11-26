@@ -108,7 +108,8 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
 - **世代の鍵**（`EpochKeys`）: アカウントと世代ごとに乱数の 32 バイトを二つ（暗号化の鍵とタグの鍵）。zeroize、`Clone` なし。
 - **封**（`wrap_keys` / `open_wrap`、`rime_api::SyncKeyWrap`）: 作者の端末鍵からメンバーの端末鍵へ。鍵は
   `HKDF-SHA256(salt = "rime/sync/v1/wrap", ikm = x(k_作者·K_メンバー), info = アカウント ‖ 世代 ‖ 作者 ‖ メンバー)`、
-  中身（アカウント ‖ 世代 ‖ 二つの鍵）を NIP-44 v2 の構成で封をする。封の中身は 136 バイト（上限 256）。別の受け手・
+  中身（アカウント ‖ 世代 ‖ 二つの鍵）を NIP-44 v2 の構成で封をする。内側の平文は 104 バイト、パディング後 128 バイト、見出しと nonce・長さ前置・MAC を含めた
+  封の wire は 200 バイト（API の上限 256）。別の受け手・
   アカウント・世代・送り主のラベルでは開かない。
 - **記録**（`seal_record` / `open_record`）: 暗号化の鍵は世代の鍵から記録の位置で導く
   （`HKDF-expand(enc, "rime/sync/v1/record" ‖ アカウント ‖ 世代 ‖ seq ‖ 作者)`）。同じ暗号文を別の位置に置き直すと
@@ -120,15 +121,25 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
 - **一意タグ**（`EpochKeys::unique_tag`）: `HMAC-SHA256(タグの鍵, "rime/sync/v1/tag" ‖ ラベル ‖ 部分…)`（各部分に
   4 バイトの長さ前置）。`request_tag`（`req` ‖ クライアント ‖ 要求 ID）、`secret_tag`、`retry_tag`（ジョブ ID）。
 - **チェックポイント**（`seal_checkpoint` / `open_checkpoint`）:
-  - 作る側は新しい世代の鍵を作り、メンバーちょうど全部（作者を含む）に封をし、本文を暗号化して `EpochPart` に分け
+  - **二段**: 作る側はまず新しい世代の鍵を作り（`EpochKeys::generate(account, epoch, rng)`）、その鍵の `request_tag` 等で
+    持ち越すタグを作ってから `seal_checkpoint(author, keys, draft, rng)` に鍵ごと渡す。こうしないと、新しい世代で同じ要求が
+    来たときのタグが持ち越したタグと衝突しない（サーバの一回性の索引が効かない）。試験
+    `a_repeated_request_collides_with_the_carried_tag`（読む端末が同じ入力から作ったタグが断片にあり、旧世代のタグとは違う）。
+  - 作る側はメンバーちょうど全部（作者を含む）に封をし、本文を暗号化して `EpochPart` に分け
     （各断片の暗号文 32 KiB まで、タグ 128 個まで。タグが暗号文より多いときは本文に 0 の詰め物を足して全断片に
     暗号文を持たせる）、`ciphertext_hash` = `parts_root` のヘッダに署名する。`SealedCheckpoint::publish(op_id)` が
-    `PublishEpoch` を作る。
+    `PublishEpoch` を作る。本文の長さは確保の前に積算（桁あふれ検査つき）して 4 MiB
+    （`MAX_CHECKPOINT_PLAINTEXT`）以下を確かめる。暗号文の上限 `max_checkpoint_ciphertext()` は NIP-44 のパディングと
+    拡張長前置（平文 65536 バイト以上は 6 バイト）を数えた値で、書く側も読む側もこの一つの値を使う（試験
+    `the_largest_checkpoint_and_the_prefix_boundary_read_back`: 65535・65536・65537 バイトと最大の本文）。
   - 本文（`CheckpointBody`、暗号文の中なので `parts_root` を通じて署名に覆われる）の先頭は**作者の `wraps_root`・
     メンバーの版・メンバーの鍵の一覧**（並べて重複なし）。続いて未解決の仮記録（`Provisional`: 元の位置
     `origin_seq`・ジョブ ID・中身）、状態（WebApp の形式、ここでは不透明）、詰め物。
   - 暗号化の鍵は `rime/sync/v1/checkpoint` ‖ アカウント ‖ 世代 ‖ seq ‖ 作者 ‖ 候補 で導く。
-  - 読む側（`open_checkpoint`。断片を取る前に `check_checkpoint_info` で件数の範囲を確かめる）: (1)
+  - 読む側（`open_checkpoint`。断片を取る前に `check_checkpoint_info` で件数の範囲を確かめる）: (0) **大きさを先に**:
+    断片と封の数が `CheckpointInfo` どおり、各断片のタグ 128 個以下・データが 32 KiB 以下、断片のデータの復号後の合計が
+    `max_checkpoint_ciphertext()` 以下、各封が 256 バイト以下（ダイジェスト・署名・復号の前）。続いて信頼の起点
+    （`CheckpointTrust`）: `known_head` があれば `CheckpointInfo.base` がそれに一致、作者が `authors` の中 → (1)
     `rime_api::verify_checkpoint` → (2) ヘッダのアカウントと作者の署名 → (3) 封がちょうど `wrap_count` 個・受け手が
     重複なし・すべてこの世代で作者が送り主・取った封の `wraps_root` がサーバの申告と一致、自分の封を開く → (4) 断片を
     つないで復号 → (5) 本文の `wraps_root`・メンバーの版・メンバーの一覧が、取った封と `CheckpointInfo` に一致し、
@@ -145,8 +156,18 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
   - 読み取りの件数の上限（`1 ≤ part_count ≤ MAX_EPOCH_PARTS`、`1 ≤ wrap_count ≤ MAX_EPOCH_WRAPS`）は
     `check_checkpoint_info`。
 - 端末の失効で新しい世代を作り、残るメンバーにだけ封をするので、失効した端末は以後の記録を読めない（封がない）。
-- 限界: チェックポイントの作者がメンバーであることは、本文の中の作者自身の一覧とサーバの「現役の端末」の検査に依る。
-  前の世代のメンバーを知っている端末は、作者がその中にいたことも確かめる（U8）。
+- **信頼の起点**（`CheckpointTrust`）: チェックポイントの署名と本文の一覧は同じ候補から来るので、それだけでは「正規の
+  作者が認めた状態」にならない。呼ぶ側が候補の外で知っている根拠を渡す:
+  - `authors`: 自分で検証した前の世代のメンバー。履歴のない端末は、新しい端末ならペアリングの封筒の送り主
+    （`OpenedBundle::sender`、QR の秘密で認証済み）、キットならそれを作った端末の鍵（キットのファイルに記録する、U10）、
+    最初の端末なら自分の鍵。最初の世代のメンバーは封の送り主欄ではなく、登録の時に知ったこの鍵で照合する。
+  - `known_head`: 自分が検証済みの head。あればチェックポイントはちょうどそこから取られていなければならない（古い候補の
+    再提示を拒否）。履歴のない端末は `None`。
+  - 試験 `the_author_and_the_base_come_from_the_reader`。
+- 記録の検証も書き手の上限（タグ 16 個、暗号文の長さ）を先に確かめる（`verify_header` はタグの数を digest の前に）。試験
+  `oversized_inputs_are_refused_first`。
+- `RecordDraft`・`CheckpointDraft`・`Provisional`・`CheckpointBody`・`OpenedRecord` の `Debug` は平文・状態・仮記録の中身を
+  出さない。仮記録の中身は `Zeroizing`（試験 `debug_shows_no_plaintext`）。
 
 ## 8. 取り込みの移管の証明（`import::TakeoverProof`）
 
