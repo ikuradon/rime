@@ -195,7 +195,20 @@ pub(crate) struct Database {
   enrollment_rounds: enrollments::Rounds,
   #[cfg(test)]
   checkpoint: fn(&str),
-  _lock: File,
+  _lock: DirectoryLock,
+}
+
+// Keep the guard after both connections in Database's drop order.
+struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+  fn drop(&mut self) {
+    // A concurrent fork can briefly inherit the open file description.
+    // Unlock explicitly so that descriptor cannot delay the next open.
+    if let Err(error) = self.0.unlock() {
+      tracing::warn!(kind = ?error.kind(), "could not release the data directory lock");
+    }
+  }
 }
 
 const MAIN_MIGRATIONS: &[(u32, &str)] = &[
@@ -227,6 +240,7 @@ impl Database {
     lock
       .try_lock()
       .context("data directory is already locked")?;
+    let lock = DirectoryLock(lock);
     let main_path = directory.join("main.db");
     let local_path = directory.join("local.db");
     let main_exists = main_path.try_exists()?;

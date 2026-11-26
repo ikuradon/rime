@@ -273,6 +273,19 @@ fn stop_at_checkpoint(stage: &str) {
 }
 
 #[test]
+fn closing_database_releases_lock_even_if_another_file_descriptor_is_alive() {
+  let files = Files::new();
+  let db = files.open();
+  // A duplicated descriptor shares the open file description, as it would
+  // if another test's child had forked and had yet to exec.
+  let inherited = db._lock.0.try_clone().unwrap();
+  assert!(Database::open(&files.directory(), &files.key()).is_err());
+  drop(db);
+  drop(files.open());
+  drop(inherited);
+}
+
+#[test]
 fn sqlite_migrations_restart_and_retry_transactionally() {
   let files = Files::new();
   {
