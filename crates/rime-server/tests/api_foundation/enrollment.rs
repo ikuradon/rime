@@ -536,6 +536,14 @@ async fn dkg(app: &Router, key: &DeviceKey, purpose: KeyPurpose) -> (EnrollmentT
   };
   let second_response = message(app, key, &ticket, &second).await;
   assert_eq!(second_response, message(app, key, &ticket, &second).await);
+  let changed = Message::DkgRound2 {
+    device_package: B64::try_from("AQ".to_owned()).unwrap(),
+  };
+  failure(
+    &message(app, key, &ticket, &changed).await,
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
   let Reply::DkgRound2 { server_package } = ok(&second_response) else {
     panic!("expected round 2")
   };

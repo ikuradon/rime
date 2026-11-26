@@ -130,54 +130,43 @@ impl Database {
     if row.kind != Kind::Dkg {
       return reject(ErrorCode::Conflict);
     }
-    let package = input(package)?;
-    let Some((expires, Round::Dkg(round))) = self.enrollment_rounds.0.remove(&row.id) else {
+    let Some((_, Round::Dkg(round))) = self.enrollment_rounds.0.get(&row.id) else {
       return reject(if row.phase == Phase::Protocol && row.step_hash.is_none() {
         ErrorCode::Conflict
       } else {
         ErrorCode::EnrollmentClosed
       });
     };
-    let DkgRound {
-      first_hash,
-      first_reply,
-      second_package,
-      state,
-    } = *round;
-    let result = match state {
-      DkgState::Awaiting(part2) => {
-        let stored = (|| {
-          let record =
-            dkg_part3(*part2, &package).map_err(|_| Rejection(ErrorCode::CheckFailed, None))?;
-          self.persist_pending(row, &record, hash)
-        })();
-        if let Err(error) = stored {
-          self.close_enrollment(&row.id)?;
-          return Err(error);
-        }
-        Ok(())
-      }
-      DkgState::Complete(previous) if previous == hash => Ok(()),
-      DkgState::Complete(_) => reject(ErrorCode::Conflict),
-    };
+    if matches!(round.state, DkgState::Complete(previous) if previous != hash) {
+      return reject(ErrorCode::Conflict);
+    }
     let reply = EnrollmentReply::DkgRound2 {
-      server_package: B64::try_from(URL_SAFE_NO_PAD.encode(&*second_package))?,
+      server_package: B64::try_from(URL_SAFE_NO_PAD.encode(round.second_package.as_slice()))?,
     };
-    let round = DkgRound {
-      first_hash,
-      first_reply,
-      second_package,
-      state: DkgState::Complete(if row.phase == Phase::Protocol {
-        hash
-      } else {
-        row.step_hash.unwrap_or(hash)
-      }),
+    if matches!(round.state, DkgState::Complete(_)) {
+      return Ok(reply);
+    }
+    let package = input(package)?;
+    let Some((expires, Round::Dkg(mut round))) = self.enrollment_rounds.0.remove(&row.id) else {
+      anyhow::bail!("DKG round is absent");
     };
+    let DkgState::Awaiting(part2) = round.state else {
+      anyhow::bail!("DKG round is complete");
+    };
+    let stored = (|| {
+      let record =
+        dkg_part3(*part2, &package).map_err(|_| Rejection(ErrorCode::CheckFailed, None))?;
+      self.persist_pending(row, &record, hash)
+    })();
+    if let Err(error) = stored {
+      self.close_enrollment(&row.id)?;
+      return Err(error);
+    }
+    round.state = DkgState::Complete(hash);
     self
       .enrollment_rounds
       .0
-      .insert(row.id, (expires, Round::Dkg(Box::new(round))));
-    result?;
+      .insert(row.id, (expires, Round::Dkg(round)));
     Ok(reply)
   }
 
