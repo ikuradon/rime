@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, reason = "test setup and assertions")]
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use js_sys::{Function, Reflect, Uint8Array};
+use js_sys::{Array, Function, JsString, Reflect, Uint8Array};
 use rand_core::OsRng;
 use rime_api::{Hex32, NewDeviceBundle, auth};
 use rime_core::{PairShare, Role, UnsignedEvent, device, server, wire::Wire};
@@ -92,7 +92,7 @@ async fn activate(
   pending.mark_stored(*prepared).unwrap()
 }
 
-async fn dkg(purpose: Purpose) -> (DeviceShare, PairShare) {
+fn pending_dkg(purpose: Purpose) -> (DeviceShare, Binding, server::ServerEnrollment) {
   let context = device::DkgContext {
     account: [1; 32],
     enrollment_id: [2; 32],
@@ -118,8 +118,82 @@ async fn dkg(purpose: Purpose) -> (DeviceShare, PairShare) {
       .pair_id(),
     share.pair_id(),
   );
-  let server = activate(srv, &share, &dev.binding()).await;
+  (share, dev.binding(), srv)
+}
+
+async fn dkg(purpose: Purpose) -> (DeviceShare, PairShare) {
+  let (share, binding, pending) = pending_dkg(purpose);
+  let server = activate(pending, &share, &binding).await;
   (share, server)
+}
+
+#[wasm_bindgen_test]
+async fn malformed_share_stores_reject() {
+  let (share, binding, mut pending) = pending_dkg(Purpose::User);
+  let server::Challenge::Check(challenge) = pending
+    .storage_challenge(&EmptyRegistry, &mut OsRng)
+    .unwrap()
+  else {
+    panic!("challenge unavailable");
+  };
+  let challenge = encode(&*challenge).unwrap();
+  let outcome = Function::new_with_args(
+    "answer",
+    r"return new Promise(resolve => {
+      const timer = setTimeout(() => resolve('timed out'), 1000);
+      answer.then(
+        () => { clearTimeout(timer); resolve('fulfilled'); },
+        () => { clearTimeout(timer); resolve('rejected'); },
+      );
+    });",
+  );
+
+  for (phase, cases) in [
+    (
+      "read",
+      &[
+        "return null;",
+        "throw new Error();",
+        "return Promise.reject(new Error());",
+        "return Promise.resolve(undefined);",
+        "return Promise.resolve('bytes');",
+        "return Promise.resolve(new Uint8Array(4097));",
+        "return { get then() { throw new Error(); } };",
+      ][..],
+    ),
+    (
+      "write",
+      &[
+        "",
+        "return 1;",
+        "throw new Error();",
+        "return Promise.reject(new Error());",
+        "return Promise.resolve(1);",
+        "const p = Promise.resolve(); Object.defineProperty(p, 'constructor', { get() { throw new Error(); } }); return p;",
+      ][..],
+    ),
+  ] {
+    for code in cases {
+      let store = Function::new_with_args(
+        "phase, method",
+        r"return { read: async () => null, write: async () => {}, [phase]: method };",
+      )
+      .call2(
+        &JsValue::UNDEFINED,
+        &JsValue::from_str(phase),
+        &Function::new_no_args(code),
+      )
+      .unwrap();
+      let answer = store_and_respond(&share, store.unchecked_into(), &binding, &challenge);
+      let result = outcome.call1(&JsValue::UNDEFINED, &answer).unwrap();
+      let result = JsFuture::from(result.unchecked_into::<js_sys::Promise>())
+        .await
+        .unwrap()
+        .as_string()
+        .unwrap();
+      assert_eq!(result, "rejected", "{phase}: {code}");
+    }
+  }
 }
 
 #[wasm_bindgen_test]
@@ -207,9 +281,8 @@ fn make_bundle(
   enrollment: &str,
 ) -> (pairing::JsBundle, server::ServerEnrollment) {
   let known = share.verifying_share().unwrap();
-  let list = vec![known.clone()].into_boxed_slice();
-  let ctx =
-    pairing::reshare_context(share, account, enrollment, &to.public_key(), list.clone()).unwrap();
+  let list = Array::of1(&JsString::from(known.as_str())).unchecked_into();
+  let ctx = pairing::reshare_context(share, account, enrollment, &to.public_key(), &list).unwrap();
   let (state, commitment) = server::reshare_commit(
     server,
     &decode(&ctx).unwrap(),
@@ -217,7 +290,7 @@ fn make_bundle(
     &mut OsRng,
   )
   .unwrap();
-  let reshare = pairing::reshare_start(share, &ctx, &encode(&commitment).unwrap(), list).unwrap();
+  let reshare = pairing::reshare_start(share, &ctx, &encode(&commitment).unwrap(), &list).unwrap();
   let for_server = reshare.for_server().unwrap();
   assert_eq!(for_server.to_vec(), reshare.for_server().unwrap().to_vec());
   let (pending, from_server) =
@@ -602,4 +675,35 @@ fn epoch_digest_vectors() {
     hex(&rime_api::wraps_root(&wraps)),
     vectors["wraps_root"].as_str().unwrap()
   );
+}
+
+#[wasm_bindgen_test]
+fn oversized_js_inputs_are_rejected() {
+  let limit = u32::try_from(rime_api::MAX_BODY_BYTES).unwrap();
+  let oversized = Uint8Array::new_with_length(limit + 1);
+  let keys = sync::EpochKeys::generate(&hex(&[41; 32]), 1).unwrap();
+  assert!(keys.secret_tag(&Uint8Array::new_with_length(limit)).is_ok());
+  assert!(keys.secret_tag(&oversized).is_err());
+  let parts = Array::of1(&Uint8Array::new_with_length(limit)).unchecked_into();
+  assert!(keys.unique_tag("", &parts).is_ok());
+  assert!(keys.unique_tag("label", &parts).is_err());
+  let sparse = Array::new_with_length(129).unchecked_into();
+  assert!(keys.unique_tag("", &sparse).is_err());
+
+  let count = u32::try_from(rime_core::reshare::MAX_KNOWN_SHARES).unwrap() + 1;
+  let sparse = Array::new_with_length(count).unchecked_into();
+  assert!(pairing::known_shares_digest(&sparse).is_err());
+
+  let request = Function::new_with_args(
+    "body",
+    r"return {
+      body, origin: 'https://rime.example', method: 'GET', target: '/v1/info',
+      key: '01'.repeat(32), ts: 1n, nonce: '02'.repeat(16),
+    };",
+  )
+  .call1(&JsValue::UNDEFINED, &oversized)
+  .unwrap()
+  .unchecked_into();
+  let result = DeviceKey::with_request(&request, |_| Ok(()));
+  assert!(result.is_err());
 }

@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use js_sys::{JsString, Uint8Array};
+use js_sys::{Array, JsString, Uint8Array};
 use rand_core::{CryptoRng, OsRng, RngCore};
 use rime_api::{
   Hex32, SealedBox as ApiBox,
@@ -9,7 +9,7 @@ use rime_api::{
 };
 use rime_core::{channel, device, reshare};
 use serde::Serialize;
-use wasm_bindgen::{JsError, prelude::wasm_bindgen};
+use wasm_bindgen::{JsCast, JsError, prelude::wasm_bindgen};
 use zeroize::Zeroizing;
 
 use super::enrollment::{Binding, DeviceShare, EnrollmentResult};
@@ -21,7 +21,7 @@ export interface RequestToSign {
   origin: string;
   method: string;
   target: string;
-  body: &Uint8Array;
+  body: Uint8Array;
   key: string;
   ts: bigint;
   nonce: string;
@@ -84,7 +84,10 @@ impl DeviceKey {
     request: &JsRequest,
     operation: impl FnOnce(&RequestToSign<'_>) -> JsResult<T>,
   ) -> JsResult<T> {
-    let body = Zeroizing::new(request.body().map_err(property_error)?.to_vec());
+    let body = bytes(
+      &request.body().map_err(property_error)?,
+      rime_api::MAX_BODY_BYTES,
+    )?;
     let req = RequestToSign {
       origin: &request.origin().map_err(property_error)?,
       method: &request.method().map_err(property_error)?,
@@ -381,18 +384,33 @@ impl ReshareResult {
 }
 
 #[wasm_bindgen(js_name = knownSharesDigest)]
-pub fn known_shares_digest(known_shares: Box<[String]>) -> JsResult<String> {
-  let shares = parse_shares(&known_shares)?;
+pub fn known_shares_digest(known_shares: &Array<JsString>) -> JsResult<String> {
+  let shares = parse_shares(known_shares)?;
   device::known_shares_digest(&shares)
     .map(|digest| Hex32::from_bytes(&digest).into())
     .map_err(error)
 }
 
-fn parse_shares(known_shares: &[String]) -> JsResult<Vec<[u8; 33]>> {
-  if known_shares.len() > reshare::MAX_KNOWN_SHARES {
+fn parse_shares(known_shares: &Array<JsString>) -> JsResult<Vec<[u8; 33]>> {
+  let count = known_shares.length();
+  if usize::try_from(count).map_err(error)? > reshare::MAX_KNOWN_SHARES {
     return Err(JsError::new("too many known shares"));
   }
-  known_shares.iter().map(|hex| parse_hex(hex)).collect()
+  (0..count)
+    .map(|index| {
+      let share = known_shares
+        .get(index)
+        .dyn_into::<JsString>()
+        .map_err(|_| JsError::new("expected a verifying share string"))?;
+      if share.length() != 66 {
+        return Err(JsError::new("invalid verifying share length"));
+      }
+      let hex = share
+        .as_string()
+        .ok_or_else(|| JsError::new("expected a verifying share string"))?;
+      parse_hex(&hex)
+    })
+    .collect()
 }
 
 #[wasm_bindgen(js_name = reshareStart)]
@@ -400,13 +418,13 @@ pub fn reshare_start(
   old: &DeviceShare,
   context: &Uint8Array,
   server_commitment: &Uint8Array,
-  known_shares: Box<[String]>,
+  known_shares: &Array<JsString>,
 ) -> JsResult<ReshareResult> {
   let (from_old, for_server) = device::reshare_device_start(
     &old.0,
     &decode(context)?,
     decode(server_commitment)?,
-    &parse_shares(&known_shares)?,
+    &parse_shares(known_shares)?,
     &mut OsRng,
   )
   .map_err(error)?;
@@ -422,9 +440,9 @@ pub fn reshare_context(
   account_hex: &str,
   enrollment_id_hex: &str,
   new_device_hex: &str,
-  known_shares: Box<[String]>,
+  known_shares: &Array<JsString>,
 ) -> JsResult<Uint8Array> {
-  let known = parse_shares(&known_shares)?;
+  let known = parse_shares(known_shares)?;
   encode(&device::EnrollmentContext {
     account: parse_hex(account_hex)?,
     purpose: old.0.purpose(),

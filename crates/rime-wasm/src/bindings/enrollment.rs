@@ -210,7 +210,7 @@ pub fn import_nsec(
 const STORE_TS: &str = r#"
 export interface JsShareStore {
   /** Resolves after the write commits. */
-  write(pairIdHex: string, bytes: &Uint8Array): Promise<void>;
+  write(pairIdHex: string, bytes: Uint8Array): Promise<void>;
   /** Reads the committed slot. Returns null for a missing slot. */
   read(pairIdHex: string): Promise<Uint8Array | null>;
 }
@@ -226,31 +226,43 @@ extern "C" {
     this: &JsShareStore,
     pair_id_hex: &str,
     bytes: Uint8Array,
-  ) -> Result<Promise, JsValue>;
+  ) -> Result<JsValue, JsValue>;
   #[wasm_bindgen(method, catch, js_name = read)]
-  fn read_slot(this: &JsShareStore, pair_id_hex: &str) -> Result<Promise, JsValue>;
+  fn read_slot(this: &JsShareStore, pair_id_hex: &str) -> Result<JsValue, JsValue>;
+}
+
+// Use an async boundary so inspection and normalization exceptions reject too.
+#[wasm_bindgen(inline_js = "
+export async function normalizeStorePromise(value) {
+  // Calling the native method checks for a real Promise across realms.
+  return await Promise.resolve(Promise.prototype.then.call(value));
+}
+")]
+extern "C" {
+  #[wasm_bindgen(js_name = normalizeStorePromise)]
+  fn normalize_store_promise(value: JsValue) -> Promise;
+}
+
+async fn store_result(value: Result<JsValue, JsValue>) -> Result<JsValue, device::StoreError> {
+  let value = value.map_err(|_| device::StoreError)?;
+  JsFuture::from(normalize_store_promise(value))
+    .await
+    .map_err(|_| device::StoreError)
 }
 
 impl device::AsyncShareStore for JsShareStore {
   async fn write(&mut self, pair: PairId, bytes: &[u8]) -> Result<(), device::StoreError> {
     let pair = Hex32::from_bytes(&pair.to_bytes());
-    let promise = self
-      .write_slot(pair.as_str(), Uint8Array::from(bytes))
-      .map_err(|_| device::StoreError)?;
-    JsFuture::from(promise)
-      .await
-      .map_err(|_| device::StoreError)?;
+    let result = store_result(self.write_slot(pair.as_str(), Uint8Array::from(bytes))).await?;
+    if !result.is_undefined() {
+      return Err(device::StoreError);
+    }
     Ok(())
   }
 
   async fn read(&self, pair: PairId) -> Result<Option<Zeroizing<Vec<u8>>>, device::StoreError> {
     let pair = Hex32::from_bytes(&pair.to_bytes());
-    let promise = self
-      .read_slot(pair.as_str())
-      .map_err(|_| device::StoreError)?;
-    let value = JsFuture::from(promise)
-      .await
-      .map_err(|_| device::StoreError)?;
+    let value = store_result(self.read_slot(pair.as_str())).await?;
     if value.is_null() {
       return Ok(None);
     }

@@ -41,7 +41,7 @@ build: build-rust build-wasm build-ts
 build-rust:
   cargo build --workspace --locked
 
-# Builds crates/rime-wasm/pkg (ES module for the browser).
+# Builds the browser Wasm package and checks the generated TypeScript API.
 build-wasm:
   wasm-pack build crates/rime-wasm --target web --release --locked
   node --test crates/rime-wasm/tests/check-api.mjs

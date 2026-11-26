@@ -1,14 +1,19 @@
-use js_sys::Uint8Array;
+use js_sys::{Array, Uint8Array};
 use rand_core::OsRng;
 use rime_api::{CheckpointInfo, EpochPart, Hex32, SyncHead, SyncKeyWrap, SyncRecordHeader};
 use rime_core::{PairId, PublicKey, sync as core};
 use serde::Deserialize;
-use wasm_bindgen::{JsError, prelude::wasm_bindgen};
+use wasm_bindgen::{JsCast, JsError, prelude::wasm_bindgen};
 use zeroize::Zeroizing;
 
 use super::enrollment::DeviceShare;
 use super::pairing::DeviceKey;
 use super::{JsResult, bytes, decode, encode, error, json_in, json_out, key, parse_hex};
+
+// Bound the total tag input to one request body and cap the number of parts
+// independently, including empty parts.
+const MAX_TAG_INPUT_BYTES: usize = rime_api::MAX_BODY_BYTES;
+const MAX_UNIQUE_TAG_PARTS: u32 = 128;
 
 #[wasm_bindgen(typescript_custom_section)]
 const SYNC_TS: &str = r#"
@@ -116,9 +121,9 @@ impl EpochKeys {
   }
 
   #[wasm_bindgen(js_name = secretTag)]
-  pub fn secret_tag(&self, input: &Uint8Array) -> String {
-    let secret = Zeroizing::new(input.to_vec());
-    hex(&self.0.secret_tag(&secret))
+  pub fn secret_tag(&self, input: &Uint8Array) -> JsResult<String> {
+    let secret = bytes(input, MAX_TAG_INPUT_BYTES)?;
+    Ok(hex(&self.0.secret_tag(&secret)))
   }
 
   #[wasm_bindgen(js_name = retryTag)]
@@ -127,13 +132,26 @@ impl EpochKeys {
   }
 
   #[wasm_bindgen(js_name = uniqueTag)]
-  pub fn unique_tag(&self, label: &str, parts: Vec<Uint8Array>) -> String {
-    let owned: Vec<_> = parts
-      .iter()
-      .map(|part| Zeroizing::new(part.to_vec()))
-      .collect();
+  pub fn unique_tag(&self, label: &str, parts: &Array<Uint8Array>) -> JsResult<String> {
+    let count = parts.length();
+    if count > MAX_UNIQUE_TAG_PARTS {
+      return Err(JsError::new("too many tag parts"));
+    }
+    let mut remaining = MAX_TAG_INPUT_BYTES
+      .checked_sub(label.len())
+      .ok_or_else(|| JsError::new("tag label exceeds the length limit"))?;
+    let mut owned = Vec::new();
+    for index in 0..count {
+      let part = parts
+        .get(index)
+        .dyn_into::<Uint8Array>()
+        .map_err(|_| JsError::new("expected a tag byte array"))?;
+      let part = bytes(&part, remaining)?;
+      remaining -= part.len();
+      owned.push(part);
+    }
     let slices: Vec<_> = owned.iter().map(|part| part.as_slice()).collect();
-    hex(&self.0.unique_tag(label, &slices))
+    Ok(hex(&self.0.unique_tag(label, &slices)))
   }
 }
 

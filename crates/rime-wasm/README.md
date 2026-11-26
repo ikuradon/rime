@@ -22,8 +22,10 @@ supplies the HTTP and IndexedDB adapters.
   resolve only after the write commits. Its `read` must consult the committed
   store and return bytes or `null` for a missing slot. The core performs a read
   before writing, then independently reads the committed slot to answer the
-  challenge. For concurrent enrollments, use the corresponding storage
-  transaction and retry rules in the application.
+  challenge. Both methods must return a Promise. Synchronous exceptions and
+  invalid return or fulfillment values reject the operation. For concurrent
+  enrollments, follow the storage transaction and retry rules in the
+  application.
 - `DeviceShare.open(stored, purpose, groupKeyHex)` loads an existing device
   share. `DeviceShare.export()` and `DeviceKey.export()` are for persistence.
 
@@ -55,7 +57,8 @@ Create a `SigningRound` for each job attempt. `signEvent` consumes the nonce.
 `aggregateEvent` combines the two encoded shares and returns a Nostr event.
 `verifySignature` checks a prior signature against the whole expected event and
 the expected author. `DeviceKey.signRequest` takes the actual request bytes and
-returns the HTTP Authorization header.
+returns the HTTP Authorization header. Request bodies are limited to the HTTP
+API maximum of 64 KiB.
 
 Use the `purpose` field on the result of `ecdhComplete` to select the encryption API.
 The signer handle has `nip44EncryptNip46` and `nip44DecryptNip46`.
@@ -67,7 +70,9 @@ pairing-channel plaintext and ciphertext.
 
 Epoch key material stays in `EpochKeys`. Generate an epoch, seal wraps with
 `wrapKeys`, and unwrap a recipient's wrap with `openWrap`. Use the epoch's tag
-methods before sealing a record or checkpoint. `sealRecord` encrypts the body
+methods before sealing a record or checkpoint. A secret tag accepts up to
+64 KiB. A unique tag accepts at most 128 byte-array parts, with the label and
+parts together limited to 64 KiB. `sealRecord` encrypts the body
 and signs the header. `openRecord` checks the chain, membership and signature
 before returning the plaintext. `TrustAnchor.extend` verifies headers as it
 advances the trusted head.
