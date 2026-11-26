@@ -14,6 +14,7 @@ use super::{
   Clock, CounterKind, Database, Id, JobAccess, JobError, JobResult, JobRow, LeaseRow, Scope, Store,
   http::encode, recipient,
 };
+use crate::store::secrets::JOB_NONCE_PREFIX;
 
 const ECDH_MAX_USES: u32 = 120;
 const ECDH_WINDOW: u64 = 60;
@@ -55,16 +56,35 @@ impl SignPurpose {
     })
   }
 
-  fn binding(self, job: &JobRow, lease: LeaseRow) -> JobResult<String> {
-    Ok(format!(
-      "{}{}:{}:{}:{}:{}",
-      lease_prefix(lease.id),
-      Hex32::from_bytes(&job.account).as_str(),
-      Hex32::from_bytes(&self.pair(lease)?).as_str(),
-      Hex32::from_bytes(&job.id).as_str(),
-      job.fence,
-      self.name()
-    ))
+  fn binding(self, job: &JobRow, lease: LeaseRow) -> JobResult<JobNonceBinding> {
+    Ok(JobNonceBinding {
+      lease: lease.id,
+      purpose: format!(
+        "{}{}:{}:{}:{}:{}",
+        lease_prefix(lease.id),
+        Hex32::from_bytes(&job.account).as_str(),
+        Hex32::from_bytes(&self.pair(lease)?).as_str(),
+        Hex32::from_bytes(&job.id).as_str(),
+        job.fence,
+        self.name()
+      ),
+    })
+  }
+}
+
+// Only the signing module can bind database-checked job and lease state.
+pub(in crate::store) struct JobNonceBinding {
+  lease: Id,
+  purpose: String,
+}
+
+impl JobNonceBinding {
+  pub(in crate::store) fn target(&self) -> &Id {
+    &self.lease
+  }
+
+  pub(in crate::store) fn purpose(&self) -> &str {
+    &self.purpose
   }
 }
 
@@ -203,6 +223,13 @@ pub struct SigningRound {
   commitment: Commitment,
 }
 
+/// An A signature verified by aggregation and bound to its T1 ticket.
+#[derive(Debug)]
+pub struct VerifiedUserSignature {
+  ticket: SigningTicket,
+  signature: UserSignature,
+}
+
 impl std::fmt::Debug for SigningRound {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("SigningRound").finish_non_exhaustive()
@@ -217,7 +244,7 @@ impl SigningRound {
     self,
     device: &Commitment,
     contribution: &SignatureShare,
-  ) -> JobResult<(SigningTicket, UserSignature)> {
+  ) -> JobResult<VerifiedUserSignature> {
     if self.ticket.intent.purpose != SignPurpose::User {
       return Err(JobError::Invalid);
     }
@@ -233,13 +260,13 @@ impl SigningRound {
       &own,
     )
     .map_err(|_| JobError::Invalid)?;
-    Ok((
-      self.ticket,
-      UserSignature {
+    Ok(VerifiedUserSignature {
+      ticket: self.ticket,
+      signature: UserSignature {
         event_id: Hex32::from_bytes(&event),
         sig: Hex64::from_bytes(&sig),
       },
-    ))
+    })
   }
 
   /// Signs and verifies the same B response checked in T1.
@@ -360,13 +387,12 @@ impl Store {
   /// Rejects stale authority, a nonmatching result, or a failed write.
   pub async fn finish_user_signature(
     &self,
-    ticket: SigningTicket,
-    signature: UserSignature,
+    verified: VerifiedUserSignature,
     clock: Arc<dyn Clock>,
   ) -> JobResult<UserSignature> {
     self
       .job_work(clock, move |db, now| {
-        db.finish_user_signature(&ticket, signature, now)
+        db.finish_user_signature(verified, now)
       })
       .await
   }
@@ -401,14 +427,14 @@ impl Database {
     }
     let binding = purpose.binding(&job, lease)?;
     if let Some(offer) = self.load_nonce_offer(lease.id, purpose)? {
-      if !self.nonce_available(&lease.id, &binding, &offer.nonce_id)? {
+      if !self.nonce_available(binding.target(), binding.purpose(), &offer.nonce_id)? {
         self.end_job_lease(&job, "queued", now)?;
         return Err(JobError::LeaseLost);
       }
       return Ok(offer);
     }
     let guard = self.job_nonce_guard(&job, lease, purpose)?;
-    let nonce_id = self.issue_nonce_with(&lease.id, &binding, &guard, nonce, |tx, id| {
+    let nonce_id = self.issue_job_nonce(&binding, &guard, nonce, |tx, id| {
       tx.execute(
         "INSERT INTO job_signing_rounds (lease_id, purpose, nonce_id, commitment) VALUES (?1, ?2, ?3, ?4)",
         params![lease.id, purpose.name(), id, commitment],
@@ -533,12 +559,12 @@ impl Database {
       return Err(JobError::LeaseLost);
     }
     let binding = intent.purpose.binding(&job, lease)?;
-    if !self.nonce_available(&lease.id, &binding, &intent.round)? {
+    if !self.nonce_available(binding.target(), binding.purpose(), &intent.round)? {
       self.end_job_lease(&job, "queued", now)?;
       return Err(JobError::LeaseLost);
     }
     let guard = self.job_nonce_guard(&job, lease, intent.purpose)?;
-    let consumed = self.consume_nonce_with(&lease.id, &binding, &intent.round, &guard, |tx| {
+    let consumed = self.consume_job_nonce(&binding, &intent.round, &guard, |tx| {
       let changed = tx.execute(
         "UPDATE job_signing_rounds SET message_id = ?1, request_hash = ?2
          WHERE lease_id = ?3 AND purpose = ?4 AND nonce_id = ?5 AND message_id IS NULL",
@@ -568,10 +594,10 @@ impl Database {
 
   fn finish_user_signature(
     &mut self,
-    ticket: &SigningTicket,
-    signature: UserSignature,
+    verified: VerifiedUserSignature,
     now: u64,
   ) -> JobResult<UserSignature> {
+    let VerifiedUserSignature { ticket, signature } = verified;
     let (job, _) = ticket.check(self, now)?;
     if ticket.intent.purpose != SignPurpose::User
       || ticket.intent.event != signature.event_id.to_bytes()
@@ -590,7 +616,7 @@ impl Database {
 
   pub(super) fn prune_job_nonces(&self, lease: Id) -> rusqlite::Result<()> {
     self.local.execute(
-      "DELETE FROM secret_nonces WHERE purpose GLOB 'job-sign:*' AND purpose GLOB ?1",
+      "DELETE FROM secret_nonces WHERE purpose GLOB ?1",
       [format!("{}*", lease_prefix(lease))],
     )?;
     Ok(())
@@ -721,5 +747,5 @@ fn check_ecdh_peer(job: &JobRow, purpose: SignPurpose, peer: Id) -> JobResult<Op
 }
 
 fn lease_prefix(lease: Id) -> String {
-  format!("job-sign:{}:", Hex32::from_bytes(&lease).as_str())
+  format!("{JOB_NONCE_PREFIX}{}:", Hex32::from_bytes(&lease).as_str())
 }

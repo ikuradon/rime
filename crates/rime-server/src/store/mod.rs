@@ -28,7 +28,7 @@ use crate::kms::{FileKeys, random};
 pub(crate) use accounts::{AccountInput, CreateLimits, Device, Operation, hash};
 pub(crate) use enrollments::{EnrollmentRoute, Rejection, Reply};
 pub use recovery::{CounterKind, CounterUpdate, Scope, Tombstone};
-pub use secrets::NonceGuard;
+use secrets::NonceGuard;
 
 /// Stable random IDs used by the SQL store.
 pub type Id = [u8; 32];

@@ -502,14 +502,12 @@ async fn fixed_user_signature_and_audited_ecdh_survive_a_new_lease() {
     &server_commitment,
   )
   .unwrap();
-  let (ticket, signature) = round.sign_user(&dev_commitment, &a_dev).unwrap();
-  assert_eq!(
-    f.store
-      .finish_user_signature(ticket, signature.clone(), clock.clone())
-      .await
-      .unwrap(),
-    signature
-  );
+  let verified = round.sign_user(&dev_commitment, &a_dev).unwrap();
+  let signature = f
+    .store
+    .finish_user_signature(verified, clock.clone())
+    .await
+    .unwrap();
   assert!(
     matches!(f.store.begin_job_signature(access.clone(), intent, clock.clone()).await.unwrap(), SigningStart::Signed(s) if s == signature)
   );

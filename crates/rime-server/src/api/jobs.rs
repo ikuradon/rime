@@ -224,11 +224,8 @@ async fn sign_user(
     JobSigningStart::Ready(round) => *round,
     JobSigningStart::Completed(_) => return Err(JobError::Invalid),
   };
-  let (ticket, signature) = round.sign_user(&device.commitment, &device.share)?;
-  api
-    .store
-    .finish_user_signature(ticket, signature, clock)
-    .await
+  let signature = round.sign_user(&device.commitment, &device.share)?;
+  api.store.finish_user_signature(signature, clock).await
 }
 
 async fn complete(

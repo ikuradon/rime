@@ -14,9 +14,10 @@ use super::{Clock, CounterKind, Database, Device, Id, Scope, Store, Tombstone, r
 
 pub use completion::{Completion, OutboxEntry};
 pub(crate) use http::LEASE_SECONDS;
+pub(super) use signing::JobNonceBinding;
 pub use signing::{
   JobSignTarget, JobSigningStart, NonceOffer, SignIntent, SignPurpose, SigningRound, SigningStart,
-  SigningTicket,
+  SigningTicket, VerifiedUserSignature,
 };
 
 const RETENTION: u64 = 48 * 60 * 60;

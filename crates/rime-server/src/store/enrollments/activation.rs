@@ -1,7 +1,7 @@
 use anyhow::Context as _;
 use rime_core::server::{
-  Activation, ConsumedCheckNonce, IssuedChallenge, PersistedCheckNonce, PreparedActivation,
-  StorageChallenge, StorageCheck,
+  Activation, ConsumedCheckNonce, IssuedChallenge, PreparedActivation, StorageChallenge,
+  StorageCheck,
 };
 
 use super::super::{NonceGuard, Tombstone, secrets};
@@ -87,7 +87,7 @@ impl Database {
       };
       if row.challenge != Some(id)
         || self.nonce_epoch()? != attempt.epoch
-        || !self.nonce_available(&row.id, NONCE, &attempt.nonce)?
+        || !self.nonce_available(&row.id, STORAGE_CHECK_NONCE, &attempt.nonce)?
       {
         return reject(ErrorCode::Conflict);
       }
@@ -114,7 +114,7 @@ impl Database {
       scopes: row.scopes(),
       source: row.source.map(|pair| (row.account, row.initiator, pair)),
     };
-    self.issue_nonce_with(&row.id, NONCE, &guard, nonce.as_bytes(), |tx, nonce_id| {
+    self.issue_storage_check_nonce(&row.id, &guard, &nonce, |tx, nonce_id| {
       tx.execute(
         "INSERT INTO storage_attempts (id, enrollment_id, nonce_id, epoch, challenge) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![id, row.id, nonce_id, guard.epoch, &*encoded],
@@ -171,7 +171,7 @@ impl Database {
     if row.phase != Phase::Pending
       || row.challenge != Some(id)
       || self.nonce_epoch()? != attempt.epoch
-      || !self.nonce_available(&row.id, NONCE, &attempt.nonce)?
+      || !self.nonce_available(&row.id, STORAGE_CHECK_NONCE, &attempt.nonce)?
     {
       return reject(ErrorCode::CheckFailed);
     }
@@ -180,10 +180,8 @@ impl Database {
     if !check.answers(&challenge) {
       return reject(ErrorCode::CheckFailed);
     }
-    let nonce = self.consume_nonce(&row.id, NONCE, &attempt.nonce, &attempt.guard(&row))?;
-    #[cfg(test)]
-    self.at("enrollment_t1");
-    let nonce = PersistedCheckNonce::open(&nonce, &row.id, &id)?;
+    let nonce =
+      self.consume_storage_check_nonce(&row.id, &id, &attempt.nonce, &attempt.guard(&row))?;
     Ok(CheckWork::Verify(Box::new(CheckProof {
       enrollment,
       attempt: id,

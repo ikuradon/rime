@@ -1,12 +1,19 @@
 use anyhow::{Context as _, Result, ensure};
-use rime_core::Zeroizing;
+use rime_core::{
+  Zeroizing,
+  server::{ConsumedCheckNonce, PersistedCheckNonce},
+};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
-use super::{Clock, Database, Id, Scope, Store};
+#[cfg(test)]
+use super::Store;
+use super::{Clock, Database, Id, Scope, jobs::JobNonceBinding};
 use crate::kms::{Binding, FileKeys, KeyProvider, envelope_version, random};
 
 const RECORDS: &str = "sealed_records";
 const NONCES: &str = "secret_nonces";
+pub(super) const STORAGE_CHECK_NONCE: &str = "enrollment-check";
+pub(super) const JOB_NONCE_PREFIX: &str = "job-sign:";
 
 pub(super) fn put(
   db: &Connection,
@@ -68,28 +75,21 @@ pub(super) enum NonceWriter {
 
 /// State to recheck on the writer immediately before consuming a one-use nonce.
 #[derive(Clone, Debug)]
-pub struct NonceGuard {
+pub(super) struct NonceGuard {
   /// Nonce epoch observed when the attempt was created.
-  pub epoch: Option<Id>,
+  pub(super) epoch: Option<Id>,
   /// Scopes required by the attempt, including all affected accounts.
-  pub scopes: Vec<Scope>,
+  pub(super) scopes: Vec<Scope>,
   /// Account, device and source pair whose tombstones would close the attempt.
-  pub source: Option<(Id, Id, Id)>,
+  pub(super) source: Option<(Id, Id, Id)>,
 }
 
+#[cfg(test)]
 impl Store {
-  /// Returns the epoch to bind new leases or challenges to.
-  /// A restore, an interrupted writer, or an uncertain nonce write may invalidate the epoch.
-  /// # Errors
-  /// The store is restoring or SQLite is unavailable.
-  pub async fn nonce_epoch(&self) -> Result<Option<Id>> {
-    self.run(Database::nonce_epoch).await
-  }
-
   /// Publishes a new ID and encrypted one-use nonce for the target and purpose.
   /// # Errors
   /// Returns an error if the guard fails or either durable write fails.
-  pub async fn issue_nonce(
+  pub(super) async fn issue_nonce(
     &self,
     target: Id,
     purpose: String,
@@ -104,7 +104,7 @@ impl Store {
   /// Durably consumes a matching nonce before yielding its plaintext once.
   /// # Errors
   /// Returns an error if the attempt is closed, stale, already used or unavailable.
-  pub async fn consume_nonce(
+  pub(super) async fn consume_nonce(
     &self,
     target: Id,
     purpose: String,
@@ -119,7 +119,7 @@ impl Store {
   /// Stores an encrypted value bound to this record ID and purpose.
   /// # Errors
   /// The store is restoring, or wrapping or committing the record fails.
-  pub async fn write_secret(
+  pub(super) async fn write_secret(
     &self,
     id: Id,
     purpose: String,
@@ -139,7 +139,7 @@ impl Store {
   /// Opens a stored secret with the supplied record ID and purpose.
   /// # Errors
   /// The store is restoring or the row cannot be read and authenticated.
-  pub async fn read_secret(&self, id: Id, purpose: String) -> Result<Zeroizing<Vec<u8>>> {
+  pub(super) async fn read_secret(&self, id: Id, purpose: String) -> Result<Zeroizing<Vec<u8>>> {
     self
       .run(move |db| {
         ensure!(
@@ -238,6 +238,7 @@ impl Database {
     Ok(())
   }
 
+  #[cfg(test)]
   pub(super) fn issue_nonce(
     &mut self,
     target: &Id,
@@ -245,10 +246,37 @@ impl Database {
     guard: &NonceGuard,
     value: &[u8],
   ) -> Result<Id> {
+    check_test_nonce_purpose(purpose)?;
     self.issue_nonce_with(target, purpose, guard, value, |_, id| Ok(*id))
   }
 
-  pub(super) fn issue_nonce_with<T>(
+  pub(super) fn issue_storage_check_nonce<T>(
+    &mut self,
+    enrollment: &Id,
+    guard: &NonceGuard,
+    nonce: &PersistedCheckNonce,
+    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+  ) -> Result<T> {
+    self.issue_nonce_with(
+      enrollment,
+      STORAGE_CHECK_NONCE,
+      guard,
+      nonce.as_bytes(),
+      publish,
+    )
+  }
+
+  pub(super) fn issue_job_nonce<T>(
+    &mut self,
+    binding: &JobNonceBinding,
+    guard: &NonceGuard,
+    value: &[u8],
+    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+  ) -> Result<T> {
+    self.issue_nonce_with(binding.target(), binding.purpose(), guard, value, publish)
+  }
+
+  fn issue_nonce_with<T>(
     &mut self,
     target: &Id,
     purpose: &str,
@@ -305,6 +333,7 @@ impl Database {
     )?)
   }
 
+  #[cfg(test)]
   pub(super) fn consume_nonce(
     &mut self,
     target: &Id,
@@ -312,10 +341,35 @@ impl Database {
     id: &Id,
     guard: &NonceGuard,
   ) -> Result<Zeroizing<Vec<u8>>> {
+    check_test_nonce_purpose(purpose)?;
     self.consume_nonce_with(target, purpose, id, guard, |_| Ok(()))
   }
 
-  pub(super) fn consume_nonce_with(
+  pub(super) fn consume_storage_check_nonce(
+    &mut self,
+    enrollment: &Id,
+    challenge: &Id,
+    nonce_id: &Id,
+    guard: &NonceGuard,
+  ) -> Result<ConsumedCheckNonce> {
+    let nonce =
+      self.consume_nonce_with(enrollment, STORAGE_CHECK_NONCE, nonce_id, guard, |_| Ok(()))?;
+    #[cfg(test)]
+    self.at("enrollment_t1");
+    Ok(PersistedCheckNonce::open(&nonce, enrollment, challenge)?)
+  }
+
+  pub(super) fn consume_job_nonce(
+    &mut self,
+    binding: &JobNonceBinding,
+    id: &Id,
+    guard: &NonceGuard,
+    record: impl FnOnce(&Transaction<'_>) -> Result<()>,
+  ) -> Result<Zeroizing<Vec<u8>>> {
+    self.consume_nonce_with(binding.target(), binding.purpose(), id, guard, record)
+  }
+
+  fn consume_nonce_with(
     &mut self,
     target: &Id,
     purpose: &str,
@@ -436,6 +490,15 @@ impl Database {
     require_current(&self.local, &self.keys, NONCES)?;
     self.keys.retire(now)
   }
+}
+
+#[cfg(test)]
+fn check_test_nonce_purpose(purpose: &str) -> Result<()> {
+  ensure!(
+    purpose != STORAGE_CHECK_NONCE && !purpose.starts_with(JOB_NONCE_PREFIX),
+    "protocol nonces require their typed operation"
+  );
+  Ok(())
 }
 
 type Envelope = (Id, String, Vec<u8>);

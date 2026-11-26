@@ -28,7 +28,10 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{CounterKind, CounterUpdate, Database, Device, Id, Operation, Scope, Store};
+use super::{
+  CounterKind, CounterUpdate, Database, Device, Id, Operation, Scope, Store,
+  secrets::STORAGE_CHECK_NONCE,
+};
 use crate::kms::random;
 
 pub(super) use rounds::Rounds;
@@ -41,7 +44,6 @@ const ACTIVE_RECORD: &str = "enrollment-active";
 const SHARE: &str = "enrollment-share";
 const TRANSFER_RECORD: &str = "transfer-active";
 const TRANSFER_SHARE: &str = "transfer-share";
-const NONCE: &str = "enrollment-check";
 const LOAD: &str = "SELECT id, account_id, initiator, recipient, purpose, kind, phase,
   expires_at, source_pair, list_version, pair_id, challenge_id, step_hash, failures FROM enrollments";
 
@@ -1004,7 +1006,7 @@ fn close(db: &Connection, id: &Id) -> Result<()> {
   )?;
   db.execute(
     "DELETE FROM nonce_refs WHERE target = ?1 AND purpose = ?2",
-    params![id, NONCE],
+    params![id, STORAGE_CHECK_NONCE],
   )?;
   Ok(())
 }
