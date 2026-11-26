@@ -567,11 +567,16 @@ sequenceDiagram
   HUB->>EX: EVENT
 ```
 
-- 内蔵 Relay は kind 24133 だけを受け付け、短い期間だけ保持する（NIP-46 の応答を取りに来るクライアントのため）。
-  `relay_url` は `ServerInfo` に出し、bunker URI の既定の Relay にする。
+- 内蔵 Relay は kind 24133 だけを受け付け、保存せずライブ配信だけをする（PR #3、`docs/relay.md`）。クライアントは
+  要求を送る前に応答を購読するので足りる。`relay_url` は `ServerInfo` に出し、bunker URI の既定の Relay にする。
 - 外部 Relay にもつなぐ: bunker URI に外部 Relay を含めた場合や、クライアントが `connect` で別の Relay を指定した場合。
   外部 Relay の一覧は端末が決めて（`SessionUpdate`）、ジョブ経路が `watch` に反映する。
 - 内蔵 Relay・外部 Relay どちらから来たかで処理は変えない（応答の宛先の既定にだけ使う）。
+- PR #3（内蔵 Relay）との関係: #3 の `relay::SignerKeys`（B の検索）と `mpsc::Sender<RelayRequest>`（B 宛ての検証済み
+  イベント）は、`RelayHub` の内蔵 Relay の半分にあたる。U6 は `RelayHub` の実装の中で、`watch`/`unwatch` を
+  `SignerKeys` の登録に、`RelayRequest` を `Inbound`（`rime_api::NostrEvent` に変換、`RelayRef::BuiltIn`）に、
+  `publish` の `BuiltIn` を内蔵 Relay の配信につなぎ、外部 Relay のプールを足す。NIP-46 のジョブ経路（U5）は
+  `ports.rs` の型だけを見る。
 
 ## 7. 登録の有効・無効（`REGISTRATION`）
 
