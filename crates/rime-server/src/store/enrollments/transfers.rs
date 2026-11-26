@@ -225,6 +225,9 @@ impl Database {
 
   pub(super) fn transfers(&self, key: &Id) -> Result<TransferList> {
     let account = account(&self.main, key)?;
+    if self.scopes_closed(&[ownership(account)])? {
+      return reject(ErrorCode::Unavailable);
+    }
     let mut stmt = self.main.prepare(&format!(
       "{TRANSFERS} WHERE old_account = ?1 OR new_account = ?1 ORDER BY requested_at, id",
     ))?;
@@ -234,6 +237,7 @@ impl Database {
     };
     for row in stmt.query_map([account], Transfer::read)? {
       let transfer = row?;
+      self.check_transfer_ownership(&transfer)?;
       if transfer.old == account {
         list.outgoing.push(transfer.info);
       } else {
@@ -248,6 +252,7 @@ impl Database {
     if account(&self.main, key)? != transfer.old {
       return reject(ErrorCode::Forbidden);
     }
+    self.check_transfer_ownership(&transfer)?;
     if transfer.info.state == TransferState::Cancelled {
       return Ok(transfer.info);
     }
@@ -272,6 +277,7 @@ impl Database {
     if complete {
       self.complete_transfer(transfer, now)
     } else {
+      self.check_transfer_ownership(&transfer)?;
       Ok(transfer.info)
     }
   }
@@ -330,6 +336,7 @@ impl Database {
   }
 
   fn complete_transfer(&mut self, mut transfer: Transfer, now: u64) -> Result<TransferInfo> {
+    self.check_transfer_ownership(&transfer)?;
     if transfer.info.state != TransferState::Pending || now < transfer.info.effective_at {
       return Ok(transfer.info);
     }
@@ -345,7 +352,6 @@ impl Database {
       return self.close_transfer(transfer, TransferState::Expired);
     }
     if self.scopes_closed(&row.scopes())?
-      || self.scopes_closed(&[ownership(transfer.old)])?
       || activation::ownership_frozen(&self.local, &transfer.new, &group)?
     {
       return reject(ErrorCode::Unavailable);
@@ -356,6 +362,13 @@ impl Database {
     self.commit_transfer(&transfer, &row, now)?;
     transfer.info.state = TransferState::Completed;
     Ok(transfer.info)
+  }
+
+  fn check_transfer_ownership(&self, transfer: &Transfer) -> Result<()> {
+    if self.scopes_closed(&[ownership(transfer.old), ownership(transfer.new)])? {
+      return reject(ErrorCode::Unavailable);
+    }
+    Ok(())
   }
 
   fn commit_transfer(&mut self, transfer: &Transfer, row: &Enrollment, now: u64) -> Result<()> {

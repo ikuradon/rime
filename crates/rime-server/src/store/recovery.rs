@@ -111,7 +111,7 @@ impl Store {
 
 type Point = (i64, Vec<u8>);
 
-fn point(db: &Connection, scope: Scope) -> Result<Option<Point>> {
+pub(super) fn point(db: &Connection, scope: Scope) -> Result<Option<Point>> {
   Ok(
     db.query_row(
       "SELECT version, value FROM counters WHERE subject = ?1 AND kind = ?2",
@@ -720,11 +720,22 @@ fn advance_ratchet(main: &Connection, local: &Connection) -> Result<()> {
     main.prepare("SELECT subject, kind, version, value FROM counters ORDER BY subject, kind")?;
   let mut rows = stmt.query([])?;
   while let Some(row) = rows.next()? {
+    let subject: Id = row.get(0)?;
+    let kind: i64 = row.get(1)?;
+    if kind == CounterKind::LogHead as i64
+      && local.query_row(
+        "SELECT EXISTS (SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2)",
+        params![subject, kind],
+        |r| r.get::<_, bool>(0),
+      )?
+    {
+      continue;
+    }
     local.execute(
       UPSERT_COUNTER,
       params![
-        row.get::<_, Id>(0)?,
-        row.get::<_, i64>(1)?,
+        subject,
+        kind,
         row.get::<_, i64>(2)?,
         row.get::<_, Vec<u8>>(3)?,
       ],

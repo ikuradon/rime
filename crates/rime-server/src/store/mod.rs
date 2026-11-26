@@ -5,6 +5,9 @@ mod enrollments;
 pub mod jobs;
 mod recovery;
 mod secrets;
+mod sync;
+
+pub(crate) use sync::SyncRequest;
 
 use std::{
   fs::{File, OpenOptions},
@@ -169,7 +172,11 @@ impl Store {
       interval.tick().await;
       let clock = clock.clone();
       if self
-        .run(move |db| db.maintain_enrollment_state(clock.now()))
+        .run(move |db| {
+          let now = clock.now();
+          db.prune_sync_candidates(now)?;
+          db.maintain_enrollment_state(now)
+        })
         .await
         .is_ok()
       {
@@ -217,6 +224,7 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (101, include_str!("migrations/0101-main.sql")),
   (200, include_str!("migrations/0200-main.sql")),
   (300, include_str!("migrations/0300-main.sql")),
+  (400, include_str!("migrations/0400-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),

@@ -264,6 +264,15 @@ pub(super) struct LeaseProbe {
 }
 
 impl LeaseProbe {
+  pub(super) fn response_intent(&self) -> SignIntent {
+    SignIntent {
+      purpose: SignPurpose::Response,
+      round: self.nonce_id,
+      event: BODY,
+      body_hash: BODY,
+    }
+  }
+
   pub(super) async fn start(
     files: &Files,
     store: &Store,
