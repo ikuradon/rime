@@ -23,7 +23,7 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, test } from "vite-plus/test";
 
 import { invalid } from "./examples/invalid.ts";
-import { minimal, single } from "./examples/single.ts";
+import { extra, minimal, single } from "./examples/single.ts";
 import { enums, unions } from "./examples/unions.ts";
 
 const dir = new URL("../fixtures/", import.meta.url);
@@ -37,6 +37,9 @@ function expected(): Map<string, unknown> {
   }
   for (const [name, value] of Object.entries(minimal)) {
     out.set(`${name}.minimal.json`, value);
+  }
+  for (const [name, value] of Object.entries(extra)) {
+    out.set(`${name}.json`, value);
   }
   for (const [name, variants] of Object.entries(unions)) {
     for (const [tag, value] of Object.entries(variants)) {

@@ -49,14 +49,14 @@ export const unions = {
       sealed_for_new_device: sealed,
     },
     storage_challenge: { step: "storage_challenge", op_id: id },
-    storage_check: { step: "storage_check", check: blob },
+    storage_check: { step: "storage_check", challenge_id: id, check: blob },
     cancel: { step: "cancel" },
   } satisfies Variants<api.EnrollmentMessage, "step">,
   EnrollmentReply: {
     dkg_round1: { step: "dkg_round1", server_package: blob },
     dkg_round2: { step: "dkg_round2", server_package: blob },
     accepted: { step: "accepted", pair_id: pair },
-    storage_challenge: { step: "storage_challenge", challenge: blob },
+    storage_challenge: { step: "storage_challenge", challenge_id: id, challenge: blob },
     active: { step: "active", pair_id: pair },
     cancelled: { step: "cancelled" },
   } satisfies Variants<api.EnrollmentReply, "step">,
@@ -82,6 +82,7 @@ export const unions = {
   PushMessage: {
     job: { type: "job", job_id: id, account_id: id, deadline: 1_790_000_120 },
     enrollment: { type: "enrollment", enrollment_id: id },
+    devices_changed: { type: "devices_changed", account_id: id },
     revoked: { type: "revoked", account_id: id, device_key: k3 },
   } satisfies Variants<api.PushMessage, "type">,
 };

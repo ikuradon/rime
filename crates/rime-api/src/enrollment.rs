@@ -133,8 +133,14 @@ pub enum EnrollmentMessage {
     /// Operation id chosen by the device.
     op_id: Hex32,
   },
-  /// From the device that will hold the new pair: the answer.
+  /// From the device that will hold the new pair: the answer to the
+  /// challenge `challenge_id`. Only the outstanding challenge is passed to
+  /// the core; an answer to an older one is refused without touching the
+  /// outstanding one, and a repeated answer to an already decided
+  /// challenge gets the stored decision.
   StorageCheck {
+    /// [`EnrollmentReply::StorageChallenge::challenge_id`] it answers.
+    challenge_id: Hex32,
     /// `rime_core::storage_check::StorageCheck`.
     check: B64,
   },
@@ -166,6 +172,8 @@ pub enum EnrollmentReply {
   },
   /// A storage challenge for the new pair.
   StorageChallenge {
+    /// Server-chosen id of this challenge (a new one per new `op_id`).
+    challenge_id: Hex32,
     /// `rime_core::storage_check::StorageChallenge`.
     challenge: B64,
   },
@@ -206,6 +214,16 @@ pub struct PendingEnrollment {
   pub bundle_ready: bool,
   /// After this the server cancels it.
   pub expires_at: u64,
+  /// Recovery kits only: the generation reserved for this kit when its
+  /// enrollment started. Same for the A and B enrollments of one kit key,
+  /// and the same on every read (a lost answer does not change it). The kit
+  /// page writes it into the kit file before the storage check.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub kit_generation: Option<u64>,
 }
 
 /// `GET /v1/devices/self/enrollments`, by a new device (D2): the

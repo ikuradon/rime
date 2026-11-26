@@ -91,6 +91,24 @@ pub struct JobClaim {
   pub progress: JobProgress,
 }
 
+impl JobClaim {
+  /// The A-signature state is exactly one of: not signed yet (a
+  /// `user_commitment` to sign with) or signed (`progress.user_event`, no
+  /// commitment). The server checks this before sending a claim; a device
+  /// refuses a claim that fails it.
+  ///
+  /// # Errors
+  ///
+  /// A static description of the inconsistency.
+  pub fn check_consistent(&self) -> Result<(), &'static str> {
+    match (&self.user_commitment, &self.progress.user_event) {
+      (Some(_), None) | (None, Some(_)) => Ok(()),
+      (Some(_), Some(_)) => Err("a commitment for an event that is already signed"),
+      (None, None) => Err("neither a commitment nor a signed event"),
+    }
+  }
+}
+
 /// What a job has already fixed, whichever lease did it. Fixed results
 /// belong to the job, not to a lease: they are kept across leases, and the
 /// server refuses a different result for the same step.
@@ -98,8 +116,10 @@ pub struct JobClaim {
 #[serde(deny_unknown_fields)]
 pub struct JobProgress {
   /// The A-signed event of this job's `sign_event` (at most one per job).
-  /// A new owner that decides to answer `sign_event` must answer with this
-  /// event; if it decides otherwise (deny), it answers with an error.
+  /// A new owner uses it only after checking it against its own decrypted
+  /// request: the event id recomputed from the request's event equals
+  /// `id`, `pubkey` is A, and the BIP-340 signature verifies under A. If
+  /// any check fails it does not use it (and answers with an error).
   #[serde(
     default,
     skip_serializing_if = "Option::is_none",

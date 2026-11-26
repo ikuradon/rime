@@ -21,5 +21,7 @@ export interface PutPushSubscription {
 export type PushMessage =
   | { type: "job"; job_id: Hex32; account_id: Hex32; deadline: number }
   | { type: "enrollment"; enrollment_id: Hex32 }
+  /** Every active device fetches `GET /v1/devices` again. */
+  | { type: "devices_changed"; account_id: Hex32 }
   /** Not a delete order: the named device asks `GET /v1/devices/self/revocation`. */
   | { type: "revoked"; account_id: Hex32; device_key: Hex32 };

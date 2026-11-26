@@ -163,6 +163,7 @@ fn singles(c: &mut Checker) {
   c.single::<PendingEnrollments>("PendingEnrollments");
   c.single::<JobClaimRequest>("JobClaimRequest");
   c.both::<JobClaim>("JobClaim");
+  c.parse::<JobClaim>("JobClaim.after_sign.json");
   c.both::<JobCompletion>("JobCompletion");
   c.single::<JobCompleted>("JobCompleted");
   c.single::<JobRelease>("JobRelease");
@@ -216,6 +217,7 @@ fn unions(c: &mut Checker) {
   let (tags, tag_of) = variants!(PushMessage {
     Job => "job",
     Enrollment => "enrollment",
+    DevicesChanged => "devices_changed",
     Revoked => "revoked",
   });
   c.union("PushMessage", tags, tag_of);
@@ -310,6 +312,32 @@ fn every_invalid_fixture_is_refused() {
     count += 1;
   }
   assert!(count >= 10, "negative fixtures missing");
+}
+
+/// The positive `JobClaim` files are in one of the two allowed A-signature
+/// states, and the two contradictory states are refused by the check the
+/// server runs before sending a claim.
+#[test]
+fn job_claims_are_consistent() {
+  let read = |name: &str| -> JobClaim {
+    serde_json::from_str(&fs::read_to_string(dir().join(name)).unwrap()).unwrap()
+  };
+  for name in [
+    "JobClaim.json",
+    "JobClaim.minimal.json",
+    "JobClaim.after_sign.json",
+  ] {
+    assert_eq!(read(name).check_consistent(), Ok(()), "{name}");
+  }
+  let unsigned = read("JobClaim.json");
+  let signed = read("JobClaim.after_sign.json");
+  let mut both = unsigned.clone();
+  both.progress.user_event = signed.progress.user_event.clone();
+  assert!(both.check_consistent().is_err());
+  let mut neither = signed;
+  neither.user_commitment = None;
+  neither.progress.user_event = None;
+  assert!(neither.check_consistent().is_err());
 }
 
 /// The shape rules the fixtures rely on: unknown fields, unknown tags,

@@ -10,7 +10,7 @@
 //! Methods are synchronous and return channels, so the traits stay object
 //! safe (`Arc<dyn RelayHub>`) without boxing futures.
 
-use rime_api::{Hex32, NostrEvent, PushMessage};
+use rime_api::{Hex32, NostrEvent, PushMessage, WebPushSubscription};
 use tokio::sync::{mpsc, oneshot};
 
 /// Where an event came from or goes to.
@@ -85,8 +85,13 @@ pub struct PublishOutcome {
 /// The relays, as the NIP-46 side sees them.
 pub trait RelayHub: Send + Sync + 'static {
   /// Starts delivering events for `watch.signer_key`, or replaces the
-  /// relay set of an existing watch.
-  fn watch(&self, watch: Watch);
+  /// relay set of an existing watch. The receiver resolves once the
+  /// subscription is in place on every relay of the set (the built-in relay
+  /// at once; an external relay when it has answered the `REQ` with `EOSE`),
+  /// or a relay gave up (connection failed, `CLOSED`, timeout), with one
+  /// outcome per relay. The `switch_relays` answer is published only after
+  /// it resolves (`docs/architecture.md` 4.4.6).
+  fn watch(&self, watch: Watch) -> oneshot::Receiver<Vec<WatchOutcome>>;
 
   /// Stops delivering events for `signer_key` (account deleted, B
   /// revoked everywhere).
@@ -100,6 +105,35 @@ pub trait RelayHub: Send + Sync + 'static {
     event: NostrEvent,
     targets: Vec<RelayRef>,
   ) -> oneshot::Receiver<Vec<PublishOutcome>>;
+}
+
+/// Whether a watch is in place on one relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchOutcome {
+  /// The relay.
+  pub relay: RelayRef,
+  /// `EOSE` received (subscribed); `false` if the relay could not be
+  /// subscribed in time.
+  pub ready: bool,
+}
+
+/// Where a push goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushTarget {
+  /// The device's stored subscription, looked up when sending.
+  Device(Hex32),
+  /// A subscription recorded earlier, for the last message to a device
+  /// being revoked: the revocation transaction writes the subscription and
+  /// its version into the send queue before it invalidates the device, and
+  /// the sender uses this copy.
+  Snapshot {
+    /// The device.
+    device_key: Hex32,
+    /// Version of the stored subscription at the time of the snapshot.
+    subscription_version: u64,
+    /// The subscription.
+    subscription: WebPushSubscription,
+  },
 }
 
 /// Result of one Web Push delivery.
@@ -121,14 +155,12 @@ pub enum PushOutcome {
 
 /// Web Push, as the job router and the enrollment API see it. The
 /// implementation owns VAPID, RFC 8291 encryption, TTL and urgency, and
-/// looks up the device's stored subscription (with its version). For the
-/// last message to a device being revoked, the caller reads the
-/// subscription before invalidating the device and the implementation
-/// sends to that recorded address.
+/// looks up the device's stored subscription (with its version) for
+/// [`PushTarget::Device`].
 pub trait PushSender: Send + Sync + 'static {
-  /// Sends `message` to the device with key `device_key`, if it has a
-  /// subscription (`Failed` if it has none).
-  fn send(&self, device_key: &Hex32, message: PushMessage) -> oneshot::Receiver<PushOutcome>;
+  /// Sends `message` to `target` (`Failed` if a device has no
+  /// subscription).
+  fn send(&self, target: PushTarget, message: PushMessage) -> oneshot::Receiver<PushOutcome>;
 }
 
 #[cfg(test)]
@@ -138,7 +170,7 @@ mod tests {
   use rime_api::{Hex32, NostrEvent};
   use tokio::sync::oneshot;
 
-  use super::{Inbound, PublishOutcome, RelayHub, RelayRef, Watch, inbox};
+  use super::{Inbound, PublishOutcome, RelayHub, RelayRef, Watch, WatchOutcome, inbox};
 
   /// A hub that "publishes" by delivering the event back to its own inbox,
   /// enough to show the traits work behind `Arc<dyn …>`.
@@ -148,8 +180,19 @@ mod tests {
   }
 
   impl RelayHub for Loopback {
-    fn watch(&self, watch: Watch) {
+    fn watch(&self, watch: Watch) -> oneshot::Receiver<Vec<WatchOutcome>> {
       self.watched.lock().unwrap().push(watch.signer_key);
+      let (done, rx) = oneshot::channel();
+      let mut outcomes = vec![WatchOutcome {
+        relay: RelayRef::BuiltIn,
+        ready: true,
+      }];
+      outcomes.extend(watch.external_relays.into_iter().map(|url| WatchOutcome {
+        relay: RelayRef::External(url),
+        ready: true,
+      }));
+      done.send(outcomes).unwrap();
+      rx
     }
 
     fn unwatch(&self, signer_key: &Hex32) {
@@ -192,11 +235,12 @@ mod tests {
       tx,
     });
     let key = Hex32::from_bytes(&[2; 32]);
-    hub.watch(Watch {
+    let ready = hub.watch(Watch {
       signer_key: key.clone(),
       external_relays: vec!["wss://relay.example".to_owned()],
       since: 0,
     });
+    assert!(ready.await.unwrap().iter().all(|o| o.ready));
     let event = NostrEvent {
       id: Hex32::from_bytes(&[1; 32]),
       pubkey: key.clone(),

@@ -22,5 +22,6 @@
   "signer_ecdh": "AQID",
   "signer_commitment": "AQID",
   "user_pair": "5555555555555555555555555555555555555555555555555555555555555555",
+  "user_commitment": "AQID",
   "progress": {}
 }

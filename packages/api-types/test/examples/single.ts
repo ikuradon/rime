@@ -84,7 +84,13 @@ export const single = {
   } satisfies api.NewDeviceBundle,
   PendingEnrollments: {
     enrollments: [
-      { enrollment_id: id, purpose: "user", bundle_ready: true, expires_at: 1_790_000_600 },
+      {
+        enrollment_id: id,
+        purpose: "user",
+        bundle_ready: true,
+        expires_at: 1_790_000_600,
+        kit_generation: 3,
+      },
     ],
   } satisfies api.PendingEnrollments,
   JobClaimRequest: {} satisfies api.JobClaimRequest,
@@ -97,8 +103,9 @@ export const single = {
     signer_ecdh: blob,
     signer_commitment: blob,
     user_pair: pair,
+    // Not signed yet: a commitment, no event (`check_consistent`).
     user_commitment: blob,
-    progress: { user_event: signed, ecdh_peer: k3 },
+    progress: { ecdh_peer: k3 },
   } satisfies api.JobClaim,
   JobCompletion: {
     lease,
@@ -148,7 +155,24 @@ export const minimal = {
     signer_ecdh: blob,
     signer_commitment: blob,
     user_pair: pair,
+    user_commitment: blob,
     progress: {},
   } satisfies api.JobClaim,
   JobCompletion: { ...single.JobCompletion, session: {} } satisfies api.JobCompletion,
+};
+
+/** Further positive forms of a type, as `<Type>.<case>.json`. */
+export const extra = {
+  // Already signed by an earlier lease: the event, no commitment.
+  "JobClaim.after_sign": {
+    job_id: id,
+    lease: single.JobClaim.lease,
+    deadline: 1_790_000_120,
+    request: single.JobClaim.request,
+    signer_pair: pair,
+    signer_ecdh: blob,
+    signer_commitment: blob,
+    user_pair: pair,
+    progress: { user_event: signed, ecdh_peer: k3 },
+  } satisfies api.JobClaim,
 };

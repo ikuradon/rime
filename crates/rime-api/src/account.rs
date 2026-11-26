@@ -81,12 +81,16 @@ pub enum DeviceKind {
 pub enum DeviceState {
   /// Being enrolled: only its enrollments' requests are allowed. One pair
   /// may already be active; the device resumes the other until the
-  /// enrollment expires, after which the partial pair is revoked.
+  /// enrollment expires, after which the partial pair is revoked. The
+  /// account's creator additionally holds the initial-enrollment right
+  /// (`docs/architecture.md` 4.1) until both its pairs are active.
   Enrolling,
   /// Both pairs active.
   Active,
-  /// Revocation requested and delayed (recovery kits only); cancellable
-  /// until `effective_at`.
+  /// Revocation requested and delayed (recovery kits only: revoked from a
+  /// browser, or replaced by a new kit made from a browser). Until
+  /// `revocation_at` (exclusive) the kit can still recover the account
+  /// and cancel its own revocation; any active device can cancel it too.
   RevocationPending,
   /// Revoked; its server shares are deleted.
   Revoked,
@@ -133,9 +137,10 @@ pub struct DeviceInfo {
   pub state: DeviceState,
   /// When it was registered.
   pub created_at: u64,
-  /// Recovery kits only: the kit's generation (the account's counter when
-  /// the kit was made). Only the kit with
-  /// [`DeviceList::current_kit_generation`] is valid for recovery.
+  /// Recovery kits only: the kit's generation, reserved when its
+  /// enrollment started ([`crate::PendingEnrollment::kit_generation`]) and
+  /// written into the kit file. A kit is valid for recovery while it is
+  /// `active`, or `revocation_pending` before `revocation_at`.
   #[serde(
     default,
     skip_serializing_if = "Option::is_none",
@@ -163,9 +168,10 @@ pub struct DeviceList {
   pub user_key: Hex32,
   /// B (`signer`) public key.
   pub signer_key: Hex32,
-  /// Generation of the current recovery kit (the newest kit whose A and B
-  /// pairs are both active); absent if there is none. Making a new kit
-  /// revokes the older ones once both of its pairs are active.
+  /// Generation of the newest kit whose A and B pairs are both active;
+  /// absent if there is none. When a new kit becomes current, older kits
+  /// move to `revocation_pending` (made from a browser: 72 hours of grace)
+  /// or `revoked` (the rotation was signed by the current kit itself).
   #[serde(
     default,
     skip_serializing_if = "Option::is_none",

@@ -57,6 +57,15 @@ pub enum PushMessage {
     /// The enrollment.
     enrollment_id: Hex32,
   },
+  /// The account's device list changed in a way other devices must see: a
+  /// delayed kit revocation started or was cancelled, a kit was replaced,
+  /// a device was added or revoked. Every active device fetches
+  /// `GET /v1/devices` again (and shows a pending kit revocation to the
+  /// user).
+  DevicesChanged {
+    /// The account.
+    account_id: Hex32,
+  },
   /// A device was revoked. Not an instruction to delete anything: the
   /// device whose key is `device_key` asks `GET /v1/devices/self/revocation`
   /// and deletes only the pairs named there. Any other device ignores it.

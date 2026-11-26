@@ -34,7 +34,7 @@ export interface JobClaim {
   /** Server's nonce commitment for the response (B). */
   signer_commitment: B64;
   user_pair: Hex32;
-  /** Server's nonce commitment for one A signature; absent once `progress.user_event` exists. */
+  /** Exactly one of this and `progress.user_event` is present. */
   user_commitment?: B64;
   /** Results earlier leases fixed; the new owner reuses them. */
   progress: JobProgress;
@@ -42,7 +42,10 @@ export interface JobClaim {
 
 /** What a job has fixed, whichever lease did it. */
 export interface JobProgress {
-  /** The A-signed event of this job's `sign_event`. */
+  /**
+   * The A-signed event of this job's `sign_event`. Use it only if its id equals the id
+   * recomputed from the decrypted request, its pubkey is A and its signature verifies.
+   */
   user_event?: NostrEvent;
   /** The peer of this job's `ecdh_partial`. */
   ecdh_peer?: Hex32;

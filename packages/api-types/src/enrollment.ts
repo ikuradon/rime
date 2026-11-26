@@ -56,7 +56,8 @@ export type EnrollmentMessage =
   | { step: "reshare_contribution"; for_server: B64; sealed_for_new_device: SealedBox }
   /** A new `op_id` asks for a new challenge; the same one re-fetches it. */
   | { step: "storage_challenge"; op_id: Hex32 }
-  | { step: "storage_check"; check: B64 }
+  /** Answers the challenge `challenge_id`; only the outstanding one is processed. */
+  | { step: "storage_check"; challenge_id: Hex32; check: B64 }
   | { step: "cancel" };
 
 /** Answer to an `EnrollmentMessage`. */
@@ -65,7 +66,7 @@ export type EnrollmentReply =
   /** `server_package` is secret (to the device). */
   | { step: "dkg_round2"; server_package: B64 }
   | { step: "accepted"; pair_id: Hex32 }
-  | { step: "storage_challenge"; challenge: B64 }
+  | { step: "storage_challenge"; challenge_id: Hex32; challenge: B64 }
   | { step: "active"; pair_id: Hex32 }
   | { step: "cancelled" };
 
@@ -83,6 +84,8 @@ export interface PendingEnrollment {
   /** Whether `NewDeviceBundle` is ready. */
   bundle_ready: boolean;
   expires_at: number;
+  /** Recovery kits only: the generation reserved for this kit (same on every read). */
+  kit_generation?: number;
 }
 
 /** `GET /v1/devices/self/enrollments`, by a new device: enrollments naming its key. */
