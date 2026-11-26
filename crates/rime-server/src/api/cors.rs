@@ -1,0 +1,73 @@
+use axum::{
+  extract::{Request, State},
+  http::{HeaderValue, Method, StatusCode, header},
+  middleware::Next,
+  response::{IntoResponse as _, Response},
+};
+
+pub(super) async fn kit(
+  State(origin): State<HeaderValue>,
+  request: Request,
+  next: Next,
+) -> Response {
+  let path = request.uri().path();
+  if path != "/v1" && !path.starts_with("/v1/") {
+    return next.run(request).await;
+  }
+  let headers = request.headers();
+  let allowed_origin = headers.get(header::ORIGIN) == Some(&origin)
+    && headers.get_all(header::ORIGIN).iter().count() == 1;
+  if request.method() == Method::OPTIONS {
+    let method = headers
+      .get(header::ACCESS_CONTROL_REQUEST_METHOD)
+      .and_then(|value| value.to_str().ok());
+    let allowed_headers = headers
+      .get_all(header::ACCESS_CONTROL_REQUEST_HEADERS)
+      .iter()
+      .all(|value| {
+        value.to_str().is_ok_and(|names| {
+          names.split(',').all(|name| {
+            let name = name.trim();
+            name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("content-type")
+          })
+        })
+      });
+    let mut response = if allowed_origin
+      && matches!(method, Some("GET" | "POST" | "PUT" | "DELETE"))
+      && allowed_headers
+    {
+      let mut response = StatusCode::NO_CONTENT.into_response();
+      let headers = response.headers_mut();
+      headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+      headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, DELETE"),
+      );
+      headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("authorization, content-type"),
+      );
+      headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+      );
+      response
+    } else {
+      StatusCode::FORBIDDEN.into_response()
+    };
+    response.headers_mut().append(
+      header::VARY,
+      HeaderValue::from_static(
+        "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+      ),
+    );
+    return response;
+  }
+  let mut response = next.run(request).await;
+  let headers = response.headers_mut();
+  headers.append(header::VARY, HeaderValue::from_static("Origin"));
+  if allowed_origin {
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+  }
+  response
+}

@@ -1,0 +1,187 @@
+import { API_VERSION, MAX_BODY_BYTES, type ServerInfo } from "@rime/api-types";
+import { ApiFailure, isRecord, responseFailure } from "./error.ts";
+
+type Method = "GET" | "POST" | "PUT" | "DELETE";
+export interface RequestSigner {
+  readonly publicKey: string;
+  signRequest(request: {
+    origin: string;
+    method: Method;
+    target: string;
+    body: Uint8Array;
+    key: string;
+    ts: bigint;
+    nonce: string;
+  }): string;
+}
+
+export function opId(): string {
+  return randomHex(32);
+}
+
+function randomHex(size: number): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(size)), (n) =>
+    n.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+export function jsonBytes(value: object): Uint8Array<ArrayBuffer> {
+  let bytes: Uint8Array<ArrayBuffer>;
+  try {
+    bytes = new TextEncoder().encode(JSON.stringify(value));
+  } catch {
+    throw new ApiFailure("invalid_request");
+  }
+  if (bytes.length > MAX_BODY_BYTES) throw new ApiFailure("body_too_large");
+  return bytes;
+}
+
+function canonicalOrigin(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      url.origin === value &&
+      /^[a-z0-9.-]+$/u.test(url.hostname) &&
+      (url.protocol === "https:" ||
+        (url.protocol === "http:" && ["localhost", "127.0.0.1"].includes(url.hostname)))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Device clients use the public origin. A Vite proxy can pass the same target through. */
+export class ApiClient {
+  private offsetMs = 0;
+
+  constructor(
+    readonly origin: string,
+    readonly signer?: RequestSigner,
+    private readonly transport: typeof fetch = globalThis.fetch.bind(globalThis),
+    private readonly requestOrigin = origin,
+  ) {
+    if (
+      !canonicalOrigin(origin) ||
+      !canonicalOrigin(requestOrigin) ||
+      (requestOrigin !== origin &&
+        !/^http:\/\/(?:localhost|127\.0\.0\.1)(?::[0-9]+)?$/u.test(requestOrigin))
+    ) {
+      throw new ApiFailure("invalid_request");
+    }
+  }
+
+  now(): number {
+    return Math.floor((Date.now() + this.offsetMs) / 1000);
+  }
+
+  async server(): Promise<ServerInfo> {
+    const before = Date.now();
+    const info = await this.send<ServerInfo>("GET", "/v1/server", new Uint8Array(), false);
+    if (
+      !isRecord(info) ||
+      info.api_version !== API_VERSION ||
+      !Number.isSafeInteger(info.server_time) ||
+      info.server_time < 0 ||
+      typeof info.server_version !== "string" ||
+      typeof info.vapid_public_key !== "string" ||
+      typeof info.relay_url !== "string" ||
+      !["open", "invite", "closed"].includes(info.registration)
+    ) {
+      throw new ApiFailure("invalid_response");
+    }
+    this.offsetMs = info.server_time * 1000 - (before + Date.now()) / 2;
+    return info;
+  }
+
+  request<T>(method: Method, target: string, body?: object): Promise<T> {
+    try {
+      const bytes = body === undefined ? new Uint8Array() : jsonBytes(body);
+      return this.sendBytes<T>(method, target, bytes).finally(() => {
+        bytes.fill(0);
+      });
+    } catch (error) {
+      return Promise.reject(
+        error instanceof ApiFailure ? error : new ApiFailure("invalid_request"),
+      );
+    }
+  }
+
+  async sendBytes<T>(method: Method, target: string, body: Uint8Array): Promise<T> {
+    if (body.length > MAX_BODY_BYTES) throw new ApiFailure("body_too_large");
+    const bytes = new Uint8Array(body);
+    try {
+      return await this.send<T>(method, target, bytes, true);
+    } catch (error) {
+      if (!(error instanceof ApiFailure) || error.code !== "unauthorized") throw error;
+      await this.server();
+      return await this.send<T>(method, target, bytes, true);
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
+  private async send<T>(
+    method: Method,
+    target: string,
+    bytes: Uint8Array<ArrayBuffer>,
+    signed: boolean,
+  ): Promise<T> {
+    if (bytes.length > MAX_BODY_BYTES) throw new ApiFailure("body_too_large");
+    if (
+      target.length > 256 ||
+      !/^\/v1\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/u.test(target) ||
+      ((method === "GET" || method === "DELETE") && bytes.length > 0)
+    ) {
+      throw new ApiFailure("invalid_request");
+    }
+    const headers = this.headers(method, target, bytes, signed);
+    let response: Response;
+    try {
+      response = await this.transport(this.requestOrigin + target, {
+        method,
+        headers,
+        ...(bytes.length > 0 && { body: bytes }),
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store",
+      });
+    } catch {
+      throw new ApiFailure("network");
+    }
+    let json: unknown;
+    try {
+      if (response.status !== 204) json = await response.json();
+    } catch {
+      throw new ApiFailure("invalid_response", response.status);
+    }
+    if (!response.ok) throw responseFailure(response.status, json);
+    // Endpoints own their success type. The transport owns HTTP/error validation.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    return json as T;
+  }
+
+  private headers(method: Method, target: string, bytes: Uint8Array, signed: boolean): Headers {
+    const headers = new Headers();
+    if (bytes.length > 0) headers.set("content-type", "application/json");
+    if (signed) {
+      try {
+        if (!this.signer) throw new ApiFailure("signing_failed");
+        headers.set(
+          "authorization",
+          this.signer.signRequest({
+            origin: this.origin,
+            method,
+            target,
+            body: bytes,
+            key: this.signer.publicKey,
+            ts: BigInt(this.now()),
+            nonce: randomHex(16),
+          }),
+        );
+      } catch {
+        throw new ApiFailure("signing_failed");
+      }
+    }
+    return headers;
+  }
+}

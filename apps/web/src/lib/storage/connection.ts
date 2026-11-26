@@ -57,7 +57,7 @@ export class Connection implements DbSource {
     const opened = new Promise<IDBDatabase>((resolve, reject) => {
       const request = this.#factory.open(this.#name, this.#version);
       request.addEventListener("upgradeneeded", (event) => {
-        upgrade(request.result, event.oldVersion);
+        if (request.transaction) upgrade(request.result, request.transaction, event.oldVersion);
       });
       request.addEventListener("success", () => {
         const db = request.result;
