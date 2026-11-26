@@ -1,0 +1,218 @@
+//! HTTP endpoints for server discovery and account creation.
+
+mod error;
+
+use std::{net::SocketAddr, sync::Arc};
+
+use anyhow::{Context as _, Result, ensure};
+use axum::{
+  Json, Router,
+  body::{HttpBody as _, to_bytes},
+  extract::{ConnectInfo, Request, State},
+  http::Method,
+  middleware::{self, Next},
+  response::{IntoResponse as _, Response},
+  routing::any,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rime_api::{
+  B64, CreateAccountRequest, ErrorCode, Registration, ServerInfo, auth::check_origin,
+};
+use url::Url;
+
+use crate::{
+  auth,
+  store::{AccountInput, Clock, CreateLimits, Device, Operation, Store, hash},
+};
+
+use self::error::Failure;
+
+const MAX_BODY: usize = 64 * 1024;
+
+/// Configuration and state shared by the v1 API routes.
+#[derive(Clone)]
+pub struct Api {
+  store: Store,
+  clock: Arc<dyn Clock>,
+  origin: String,
+  info: ServerInfo,
+  limits: CreateLimits,
+}
+
+impl std::fmt::Debug for Api {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Api").finish_non_exhaustive()
+  }
+}
+
+impl Api {
+  /// Validates the configured public origin and discovery values.
+  /// # Errors
+  /// The origin, VAPID key or relay URL is invalid.
+  pub fn new(
+    store: Store,
+    clock: Arc<dyn Clock>,
+    origin: String,
+    registration: Registration,
+    vapid_public_key: String,
+    relay_url: String,
+  ) -> Result<Self> {
+    check_origin(&origin).map_err(|_| anyhow::anyhow!("invalid RIME_PUBLIC_ORIGIN"))?;
+    let vapid = B64::try_from(vapid_public_key).context("invalid RIME_VAPID_PUBLIC_KEY")?;
+    let bytes = URL_SAFE_NO_PAD
+      .decode(vapid.as_str())
+      .context("invalid RIME_VAPID_PUBLIC_KEY")?;
+    ensure!(
+      bytes.len() == 65 && bytes[0] == 4 && p256::PublicKey::from_sec1_bytes(&bytes).is_ok(),
+      "RIME_VAPID_PUBLIC_KEY must encode an uncompressed P-256 public key"
+    );
+    let url = Url::parse(&relay_url).context("invalid RIME_RELAY_URL")?;
+    ensure!(
+      url.scheme() == "wss"
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none(),
+      "RIME_RELAY_URL must be a wss URL"
+    );
+    Ok(Self {
+      store,
+      clock,
+      origin,
+      info: ServerInfo {
+        api_version: rime_api::API_VERSION,
+        server_version: env!("CARGO_PKG_VERSION").into(),
+        registration,
+        vapid_public_key: vapid,
+        relay_url,
+        server_time: 0,
+      },
+      limits: CreateLimits {
+        total: 60,
+        per_ip: 5,
+      },
+    })
+  }
+
+  /// Adds v1 routes and the restore gate to the server router.
+  pub fn attach(self, router: Router) -> Router {
+    router
+      .merge(
+        Router::new()
+          .route("/v1", any(handle))
+          .route("/v1/{*target}", any(handle))
+          .route("/v1/", any(handle))
+          .fallback(fallback)
+          .with_state(self.clone()),
+      )
+      .layer(middleware::from_fn_with_state(self.store, restore_gate))
+  }
+}
+
+async fn fallback(State(api): State<Api>, request: Request) -> Failure {
+  let has_rime_auth = request
+    .headers()
+    .get(axum::http::header::AUTHORIZATION)
+    .is_some_and(|header| {
+      header
+        .as_bytes()
+        .starts_with(rime_api::auth::AUTH_SCHEME.as_bytes())
+    });
+  if has_rime_auth && auth::target(&api.origin, request.method(), request.uri()).is_err() {
+    return ErrorCode::BadRequest.into();
+  }
+  ErrorCode::NotFound.into()
+}
+
+async fn restore_gate(
+  State(store): State<Store>,
+  request: Request,
+  next: Next,
+) -> Result<Response, Failure> {
+  let public =
+    request.method() == Method::GET && matches!(request.uri().path(), "/healthz" | "/v1/server");
+  if !public
+    && store
+      .run(|db| Ok(db.in_safe_mode()))
+      .await
+      .map_err(Failure::store)?
+  {
+    return Err(ErrorCode::Unavailable.into());
+  }
+  Ok(next.run(request).await)
+}
+
+async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Failure> {
+  let (parts, body) = request.into_parts();
+  let public = parts.method == Method::GET && parts.uri.path() == "/v1/server";
+  let header = (!public).then(|| auth::parse(&parts.headers));
+  let target = auth::target(&api.origin, &parts.method, &parts.uri)?;
+  if body.size_hint().lower() > MAX_BODY as u64 {
+    return Err(ErrorCode::BadRequest.into());
+  }
+  let body = to_bytes(body, MAX_BODY)
+    .await
+    .map_err(|_| ErrorCode::BadRequest)?;
+  if matches!(parts.method, Method::GET | Method::DELETE) && !body.is_empty() {
+    return Err(ErrorCode::BadRequest.into());
+  }
+  let now = api.clock.now();
+  let Some(header) = header else {
+    let mut info = api.info;
+    info.server_time = now;
+    return Ok(Json(info).into_response());
+  };
+  let key = auth::authenticate(
+    &api.store,
+    &header?,
+    &api.origin,
+    parts.method.as_str(),
+    target,
+    &body,
+    now,
+  )
+  .await?;
+
+  if parts.method == Method::POST && target == "/v1/accounts" {
+    let request: CreateAccountRequest =
+      serde_json::from_slice(&body).map_err(|_| ErrorCode::BadRequest)?;
+    let ip = parts
+      .extensions
+      .get::<ConnectInfo<SocketAddr>>()
+      .map(|peer| peer.0.ip().to_canonical());
+    let input = AccountInput {
+      key,
+      now,
+      ip,
+      request,
+      registration: api.info.registration,
+      operation: Operation {
+        method: parts.method.as_str().to_owned(),
+        target: target.to_owned(),
+        body_hash: hash(&body),
+      },
+    };
+    let result = api
+      .store
+      .run(move |db| db.create_account(&input, api.limits))
+      .await
+      .map_err(Failure::store)?;
+    return result
+      .map(|response| Json(response).into_response())
+      .map_err(Failure::from);
+  }
+  let device = api
+    .store
+    .run(move |db| db.device(&key, now))
+    .await
+    .map_err(Failure::store)?;
+  // Later routes must also check ownership, role, and operation-specific scopes on the writer.
+  Err(
+    match device {
+      Device::Unknown => ErrorCode::Unauthorized,
+      Device::Active => ErrorCode::NotFound,
+      _ => ErrorCode::Forbidden,
+    }
+    .into(),
+  )
+}

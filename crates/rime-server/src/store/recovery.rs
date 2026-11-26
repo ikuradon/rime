@@ -1,0 +1,729 @@
+use std::{
+  fs::{File, OpenOptions},
+  os::unix::fs::OpenOptionsExt as _,
+  path::Path,
+  time::Duration,
+};
+
+use anyhow::{Context as _, Result, ensure};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, backup::Backup, params};
+use sha2::{Digest as _, Sha256};
+
+use super::{Database, Id, Store, record_commit, sequence};
+use crate::kms::random;
+
+/// Counter families tracked independently across backup restores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i64)]
+pub enum CounterKind {
+  /// Version of the device list.
+  DeviceList = 1,
+  /// Version of membership.
+  Membership = 2,
+  /// Most recently reserved kit generation.
+  KitGeneration = 3,
+  /// Version and identity of A's ownership.
+  Ownership = 4,
+  /// Sequence and hash of the permission log head.
+  LogHead = 5,
+  /// Consumed invite, keyed by its SHA-256 hash.
+  Invite = 6,
+  /// Account-level closure.
+  Account = 7,
+  /// Creating device closure.
+  Creator = 8,
+}
+
+/// A function that may be closed independently during recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scope {
+  /// Account, invite digest or creator key, depending on the counter family.
+  pub subject: Id,
+  /// Counter family to check.
+  pub kind: CounterKind,
+}
+
+/// One postcondition of a tracked write.
+#[derive(Clone, Debug)]
+pub struct CounterUpdate {
+  /// Function this write affects.
+  pub scope: Scope,
+  /// Monotonically increasing version.
+  pub version: i64,
+  /// Identity or hash at this version, if any.
+  pub value: Vec<u8>,
+}
+
+/// Durable revocation. A missing pair ID revokes the entire device.
+#[derive(Clone, Copy, Debug)]
+pub struct Tombstone {
+  /// Owning account.
+  pub account: Id,
+  /// Device whose authority was revoked.
+  pub device: Id,
+  /// Pair to revoke, or the entire device if absent.
+  pub pair: Option<Id>,
+  /// Effective Unix timestamp.
+  pub at: u64,
+}
+
+impl Store {
+  /// Writes the given counter changes and advances the ratchet.
+  /// # Errors
+  /// An affected scope is closed, the store is restoring, or the write failed.
+  pub async fn update_counters(&self, updates: Vec<CounterUpdate>) -> Result<()> {
+    self
+      .run(move |db| {
+        ensure!(
+          updates
+            .iter()
+            .all(|entry| (1..=5).contains(&(entry.scope.kind as i64))),
+          "expected account counters"
+        );
+        db.tracked(&updates, |_| Ok(()))
+      })
+      .await
+  }
+
+  /// Checks whether any affected scope is closed by recovery or isolation.
+  /// # Errors
+  /// Returns an error if SQLite is unavailable.
+  pub async fn scopes_closed(&self, scopes: Vec<Scope>) -> Result<bool> {
+    self.run(move |db| db.scopes_closed(&scopes)).await
+  }
+
+  /// Commits a revocation locally, then applies it to the main database.
+  /// # Errors
+  /// The store is restoring, or a write failed. A committed tombstone stays effective.
+  pub async fn revoke(&self, tombstone: Tombstone) -> Result<()> {
+    self.run(move |db| db.revoke(tombstone)).await
+  }
+
+  /// Checks the durable tombstones before authorizing a pair operation.
+  /// # Errors
+  /// Returns an error if SQLite is unavailable.
+  pub async fn pair_revoked(&self, account: Id, device: Id, pair: Id) -> Result<bool> {
+    self
+      .run(move |db| db.pair_revoked(&account, &device, &pair))
+      .await
+  }
+}
+
+type Point = (i64, Vec<u8>);
+
+fn point(db: &Connection, scope: Scope) -> Result<Option<Point>> {
+  Ok(
+    db.query_row(
+      "SELECT version, value FROM counters WHERE subject = ?1 AND kind = ?2",
+      params![scope.subject, scope.kind as i64],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?,
+  )
+}
+
+const UPSERT_COUNTER: &str = "
+  INSERT INTO counters VALUES (?1, ?2, ?3, ?4)
+  ON CONFLICT (subject, kind) DO UPDATE SET version = excluded.version, value = excluded.value
+  WHERE excluded.version > counters.version";
+
+const ADVANCE: &str = "UPDATE ratchet SET commit_seq = max(commit_seq, ?1) WHERE singleton = 1";
+
+fn ratchet_seq(db: &Connection) -> Result<i64> {
+  Ok(db.query_row(
+    "SELECT commit_seq FROM ratchet WHERE singleton = 1",
+    [],
+    |r| r.get(0),
+  )?)
+}
+
+fn counter_divergence(
+  main: &Connection,
+  local: &Connection,
+  include_isolated: bool,
+) -> Result<Option<Id>> {
+  let mut stmt = local.prepare(
+    "SELECT subject, kind, version, value FROM counters AS c
+     WHERE ?1 OR NOT EXISTS (SELECT 1 FROM isolation WHERE account_id = c.subject AND kind = c.kind)
+     ORDER BY subject, kind",
+  )?;
+  let mut rows = stmt.query([include_isolated])?;
+  let mut digest = None;
+  while let Some(row) = rows.next()? {
+    let subject: Id = row.get(0)?;
+    let kind: i64 = row.get(1)?;
+    let version: i64 = row.get(2)?;
+    let value: Vec<u8> = row.get(3)?;
+    let main_value: Option<Point> = main
+      .query_row(
+        "SELECT version, value FROM counters WHERE subject = ?1 AND kind = ?2",
+        params![subject, kind],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+      )
+      .optional()?;
+    let invite_unused = kind == CounterKind::Invite as i64
+      && !main.query_row(
+        "SELECT EXISTS (SELECT 1 FROM invites WHERE code_hash = ?1 AND consumed = 1)",
+        params![subject],
+        |r| r.get::<_, bool>(0),
+      )?;
+    if invite_unused || behind(main_value.as_ref(), version, &value) {
+      let digest = digest.get_or_insert_with(Sha256::new);
+      digest.update(subject);
+      digest.update(kind.to_be_bytes());
+      digest.update(version.to_be_bytes());
+      digest.update(Sha256::digest(value));
+      digest.update([u8::from(invite_unused), u8::from(main_value.is_some())]);
+      if let Some((version, value)) = main_value {
+        digest.update(version.to_be_bytes());
+        digest.update(Sha256::digest(value));
+      }
+    }
+  }
+  Ok(digest.map(|digest| digest.finalize().into()))
+}
+
+fn behind(main: Option<&Point>, version: i64, value: &[u8]) -> bool {
+  main.is_none_or(|(v, data)| *v < version || (*v == version && data != value))
+}
+
+impl Database {
+  pub(super) fn scopes_closed(&self, scopes: &[Scope]) -> Result<bool> {
+    if self.safe_mode {
+      return Ok(true);
+    }
+    for scope in scopes {
+      // An account-wide mark applies to every operation in that account.
+      let closed = self.local.query_row(
+        "SELECT EXISTS (
+          SELECT 1 FROM intent_targets WHERE subject = ?1 AND kind IN (?2, ?3)
+          UNION ALL SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2
+        )",
+        params![
+          scope.subject,
+          scope.kind as i64,
+          CounterKind::Account as i64
+        ],
+        |r| r.get::<_, bool>(0),
+      )?;
+      if closed {
+        return Ok(true);
+      }
+    }
+    Ok(false)
+  }
+
+  pub(super) fn tracked<T>(
+    &mut self,
+    updates: &[CounterUpdate],
+    write: impl FnOnce(&Transaction<'_>) -> Result<T>,
+  ) -> Result<T> {
+    ensure!(
+      !self.safe_mode && !updates.is_empty(),
+      "tracked writes unavailable"
+    );
+    let scopes: Vec<_> = updates.iter().map(|u| u.scope).collect();
+    ensure!(!self.scopes_closed(&scopes)?, "affected scope is closed");
+    let operation: Id = random()?;
+    let base_seq = sequence(&self.main)?;
+    let intent = self.local.transaction()?;
+    intent.execute(
+      "INSERT INTO intent VALUES (?1, ?2)",
+      params![operation, base_seq],
+    )?;
+    for update in updates {
+      let old = point(&self.main, update.scope)?;
+      ensure!(
+        old.as_ref().is_none_or(|(v, _)| *v < update.version),
+        "counter must increase"
+      );
+      intent.execute(
+        "INSERT INTO intent_targets VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+          operation,
+          update.scope.subject,
+          update.scope.kind as i64,
+          old.as_ref().map(|(v, _)| *v),
+          old.as_ref().map(|(_, v)| v),
+          update.version,
+          update.value
+        ],
+      )?;
+    }
+    intent.commit()?;
+    #[cfg(test)]
+    self.at("intent_committed");
+
+    let tx = self.main.transaction()?;
+    let written = (|| {
+      let result = write(&tx)?;
+      for update in updates {
+        // Closure scopes don't represent values in the main database.
+        if (update.scope.kind as i64) <= CounterKind::Invite as i64 {
+          tx.execute(
+            UPSERT_COUNTER,
+            params![
+              update.scope.subject,
+              update.scope.kind as i64,
+              update.version,
+              update.value,
+            ],
+          )?;
+        }
+      }
+      let seq = record_commit(&tx, &operation)?;
+      Ok((result, seq))
+    })();
+    let (result, seq) = match written {
+      Ok(value) => value,
+      Err(error) => {
+        // Only a confirmed rollback is evidence that nothing committed.
+        tx.rollback()?;
+        self
+          .local
+          .execute("DELETE FROM intent WHERE op_uuid = ?1", params![operation])?;
+        return Err(error);
+      }
+    };
+    #[cfg(test)]
+    (self.checkpoint)("before_main_commit");
+    tx.commit()?;
+    #[cfg(test)]
+    self.at("main_committed");
+    self.advance_intent(&operation, seq)?;
+    Ok(result)
+  }
+
+  fn advance_intent(&mut self, operation: &Id, seq: i64) -> Result<()> {
+    let local = self.local.transaction()?;
+    local.execute(
+      "INSERT INTO counters
+       SELECT subject, kind, new_version, new_value FROM intent_targets
+       WHERE op_uuid = ?1 AND kind <= ?2
+       ON CONFLICT (subject, kind) DO UPDATE SET version = excluded.version, value = excluded.value
+       WHERE excluded.version > counters.version",
+      params![operation, CounterKind::Invite as i64],
+    )?;
+    local.execute(ADVANCE, [seq])?;
+    local.execute("DELETE FROM intent WHERE op_uuid = ?1", params![operation])?;
+    local.commit()?;
+    Ok(())
+  }
+
+  fn reconcile_intents(&mut self) -> Result<()> {
+    let intents = {
+      let mut stmt = self.local.prepare("SELECT op_uuid, base_seq FROM intent")?;
+      stmt
+        .query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (uuid, base) in intents {
+      let applied: Option<i64> = self
+        .main
+        .query_row(
+          "SELECT seq FROM applied_ops WHERE op_uuid = ?1",
+          params![uuid],
+          |r| r.get(0),
+        )
+        .optional()?;
+      if let Some(seq) = applied {
+        ensure!(
+          base.checked_add(1) == Some(seq),
+          "invalid applied operation sequence"
+        );
+        self.advance_intent(&uuid, seq)?;
+      }
+    }
+    Ok(())
+  }
+
+  pub(super) fn reconcile(&mut self) -> Result<()> {
+    let missing_tombstones = self.pending_tombstones()?;
+    let snapshot = self
+      .main
+      .query_row(
+        "SELECT store_id, snapshot_id, commit_seq FROM snapshot",
+        [],
+        |r| Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?, r.get::<_, i64>(2)?)),
+      )
+      .optional()?;
+    if let Some((store, _, _)) = snapshot {
+      ensure!(store == self.id, "snapshot store identity mismatch");
+    }
+    let main_seq = sequence(&self.main)?;
+    let local_seq = ratchet_seq(&self.local)?;
+    let completed: (Option<Id>, Option<Id>) = self.main.query_row(
+      "SELECT restored_run, restored_evidence FROM store_state WHERE singleton = 1",
+      [],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let receipt: Option<(Id, Id, i64)> = self
+      .local
+      .query_row(
+        "SELECT run_id, evidence, commit_seq FROM restore_receipt WHERE singleton = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+      )
+      .optional()?;
+    let confirmed = receipt.map_or(completed == (None, None), |(run, evidence, seq)| {
+      completed == (Some(run), Some(evidence)) && main_seq >= seq
+    });
+    let divergence = counter_divergence(&self.main, &self.local, !confirmed)?;
+    let progress: bool =
+      self
+        .main
+        .query_row("SELECT EXISTS (SELECT 1 FROM restore_progress)", [], |r| {
+          r.get(0)
+        })?;
+    if progress
+      || snapshot.is_some()
+      || main_seq < local_seq
+      || divergence.is_some()
+      || !confirmed
+      || !missing_tombstones.is_empty()
+    {
+      self.safe_mode = true;
+      if !progress {
+        let evidence: Id = snapshot.map_or_else(
+          || {
+            let mut hash = Sha256::new();
+            hash.update(self.id);
+            hash.update(main_seq.to_be_bytes());
+            hash.update(local_seq.to_be_bytes());
+            hash.update([u8::from(!confirmed)]);
+            hash.update([u8::from(divergence.is_some())]);
+            if let Some(divergence) = divergence {
+              hash.update(divergence);
+            }
+            for (id, _) in &missing_tombstones {
+              hash.update(id);
+            }
+            hash.finalize().into()
+          },
+          |(_, id, _)| id,
+        );
+        self.begin_restore(evidence)?;
+      }
+      self.local.execute("DELETE FROM secret_nonces", [])?;
+    } else {
+      self.prune_nonces()?;
+    }
+    if self.safe_mode {
+      if self.retry_tombstones().is_err() {
+        tracing::warn!("pending revocation could not be applied during restore");
+      }
+    } else {
+      self.retry_tombstones()?;
+    }
+    self.reconcile_intents()?;
+    if !self.safe_mode {
+      self.advance_ratchet()?;
+    }
+    Ok(())
+  }
+
+  fn begin_restore(&mut self, evidence: Id) -> Result<()> {
+    let run: Id = random()?;
+    let main = self.main.transaction()?;
+    main.execute(
+      "INSERT INTO restore_progress VALUES (1, ?1, ?2, 0)",
+      params![run, evidence],
+    )?;
+    main.execute(
+      "UPDATE store_state SET nonce_epoch = ?1 WHERE singleton = 1",
+      [run],
+    )?;
+    main.execute("DELETE FROM nonce_refs", [])?;
+    main.commit()?;
+    Ok(())
+  }
+
+  fn advance_ratchet(&mut self) -> Result<()> {
+    let local = self.local.transaction()?;
+    advance_ratchet(&self.main, &local)?;
+    local.commit()?;
+    Ok(())
+  }
+
+  fn pending_tombstones(&self) -> Result<Vec<(Id, Tombstone)>> {
+    let mut stmt = self.local.prepare(
+      "SELECT op_uuid, account_id, device_key, pair_id, revoked_at FROM tombstones ORDER BY op_uuid",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut pending = Vec::new();
+    while let Some(row) = rows.next()? {
+      let operation: Id = row.get(0)?;
+      let present = self.main.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tombstones WHERE op_uuid = ?1)",
+        params![operation],
+        |r| r.get::<_, bool>(0),
+      )?;
+      if !present {
+        let pair: Vec<u8> = row.get(3)?;
+        pending.push((
+          operation,
+          Tombstone {
+            account: row.get(1)?,
+            device: row.get(2)?,
+            at: row.get(4)?,
+            pair: if pair.is_empty() {
+              None
+            } else {
+              Some(pair.as_slice().try_into()?)
+            },
+          },
+        ));
+      }
+    }
+    Ok(pending)
+  }
+
+  pub(super) fn retry_tombstones(&mut self) -> Result<()> {
+    let result = self.apply_tombstones();
+    self.needs_tombstone_retry = result.is_err();
+    result
+  }
+
+  fn apply_tombstones(&mut self) -> Result<()> {
+    for (operation, mark) in self.pending_tombstones()? {
+      let tx = self.main.transaction()?;
+      tx.execute(
+        "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+          operation,
+          mark.account,
+          mark.device,
+          pair_bytes(&mark),
+          mark.at
+        ],
+      )?;
+      if mark.pair.is_none() {
+        tx.execute(
+          "UPDATE devices SET state = 'revoked', revocation_at = ?3
+           WHERE account_id = ?1 AND device_key = ?2 AND state <> 'revoked'",
+          params![mark.account, mark.device, mark.at],
+        )?;
+      }
+      let seq = record_commit(&tx, &operation)?;
+      tx.commit()?;
+      if !self.safe_mode {
+        self.local.execute(ADVANCE, [seq])?;
+      }
+    }
+    Ok(())
+  }
+
+  pub(super) fn revoke(&mut self, mark: Tombstone) -> Result<()> {
+    ensure!(!self.safe_mode, "revocation unavailable during restore");
+    let operation: Id = random()?;
+    self.local.execute(
+      "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT (account_id, device_key, pair_id) DO NOTHING",
+      params![
+        operation,
+        mark.account,
+        mark.device,
+        pair_bytes(&mark),
+        mark.at
+      ],
+    )?;
+    #[cfg(test)]
+    self.at("tombstone_committed");
+    self.retry_tombstones()
+  }
+
+  pub(crate) fn device_revoked(&self, device: &Id) -> Result<bool> {
+    Ok(self.local.query_row(
+      "SELECT EXISTS (SELECT 1 FROM tombstones WHERE device_key = ?1 AND pair_id = X'')",
+      params![device],
+      |r| r.get(0),
+    )?)
+  }
+
+  pub(crate) fn pair_revoked(&self, account: &Id, device: &Id, pair: &Id) -> Result<bool> {
+    Ok(self.local.query_row(
+      "SELECT EXISTS (SELECT 1 FROM tombstones
+        WHERE (account_id = ?1 AND device_key = ?2 AND pair_id = X'') OR pair_id = ?3)",
+      params![account, device, pair],
+      |r| r.get(0),
+    )?)
+  }
+
+  pub(super) fn backup(&self, path: &Path, now: u64) -> Result<()> {
+    ensure!(!self.safe_mode, "finish restore before creating a backup");
+    ensure!(
+      !self.keys.rotation_pending(),
+      "finish pending key rotation before creating a backup"
+    );
+    let parent = path
+      .parent()
+      .filter(|p| !p.as_os_str().is_empty())
+      .unwrap_or_else(|| Path::new("."));
+    let snapshot: Id = random()?;
+    let name = rime_api::Hex32::from_bytes(&snapshot);
+    let temporary = parent.join(format!(".rime-backup-{}", name.as_str()));
+    OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .mode(0o600)
+      .open(&temporary)?;
+    let result = (|| {
+      let mut copy = Connection::open(&temporary)?;
+      {
+        let backup = Backup::new(&self.main, &mut copy)?;
+        backup.run_to_completion(128, Duration::from_millis(5), None)?;
+      }
+      copy.pragma_update(None, "journal_mode", "DELETE")?;
+      copy.pragma_update(None, "synchronous", "FULL")?;
+      copy.execute(
+        "INSERT INTO snapshot VALUES (1, ?1, ?2, ?3, ?4)",
+        params![self.id, snapshot, sequence(&copy)?, now],
+      )?;
+      drop(copy);
+      File::open(&temporary)?.sync_all()?;
+      std::fs::hard_link(&temporary, path).context("publish backup to a new path")?;
+      File::open(parent)?.sync_all()?;
+      Ok(())
+    })();
+    let removed = std::fs::remove_file(temporary);
+    result.and_then(|()| Ok(removed?))
+  }
+
+  pub(super) fn confirm_restore(&mut self) -> Result<bool> {
+    if !self.safe_mode {
+      return Ok(false);
+    }
+    self.retry_tombstones()?;
+    self.reconcile_intents()?;
+    self.rewrap_envelopes()?;
+    let (run, evidence, repaired): (Id, Id, bool) = self.main.query_row(
+      "SELECT run_id, evidence, repaired FROM restore_progress",
+      [],
+      |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if !repaired {
+      self.repair_main(&run)?;
+    }
+    #[cfg(test)]
+    self.at("restore_main_repaired");
+    let seq = sequence(&self.main)?;
+    let local = self.local.transaction()?;
+    advance_ratchet(&self.main, &local)?;
+    local.execute(
+      "INSERT INTO restore_receipt VALUES (1, ?1, ?2, ?3)
+       ON CONFLICT (singleton) DO UPDATE SET
+       run_id = excluded.run_id, evidence = excluded.evidence, commit_seq = excluded.commit_seq",
+      params![run, evidence, seq],
+    )?;
+    local.commit()?;
+    #[cfg(test)]
+    self.at("restore_local_confirmed");
+    let main = self.main.transaction()?;
+    main.execute(
+      "UPDATE store_state SET restored_run = ?1, restored_evidence = ?2 WHERE singleton = 1",
+      params![run, evidence],
+    )?;
+    main.execute("DELETE FROM snapshot", [])?;
+    main.execute("DELETE FROM restore_progress", [])?;
+    main.commit()?;
+    self.safe_mode = false;
+    Ok(true)
+  }
+
+  fn repair_main(&mut self, run: &Id) -> Result<()> {
+    let tx = self.main.transaction()?;
+    let local = self.local.transaction()?;
+    let ratchet_seq = ratchet_seq(&local)?;
+    {
+      let mut stmt = local
+        .prepare("SELECT subject, kind, version, value FROM counters ORDER BY subject, kind")?;
+      let mut rows = stmt.query([])?;
+      while let Some(row) = rows.next()? {
+        repair_counter(&tx, &local, row)?;
+      }
+    }
+    tx.execute(
+      "INSERT INTO counters (subject, kind, version)
+       SELECT id, kind, 1 FROM accounts CROSS JOIN (SELECT 1 AS kind UNION ALL SELECT 2 UNION ALL SELECT 3)
+       WHERE true
+       ON CONFLICT (subject, kind) DO UPDATE SET version = excluded.version
+       WHERE counters.version < excluded.version",
+      [],
+    )?;
+    // Persist functional isolation before the repaired main can be exposed.
+    local.commit()?;
+    tx.execute(
+      "UPDATE store_state SET commit_seq = max(commit_seq, ?1) WHERE singleton = 1",
+      [ratchet_seq],
+    )?;
+    record_commit(&tx, run)?;
+    tx.execute(
+      "UPDATE restore_progress SET repaired = 1 WHERE singleton = 1",
+      [],
+    )?;
+    tx.commit()?;
+    Ok(())
+  }
+}
+
+fn pair_bytes(mark: &Tombstone) -> &[u8] {
+  mark.pair.as_ref().map_or(&[], |id| id.as_slice())
+}
+
+fn advance_ratchet(main: &Connection, local: &Connection) -> Result<()> {
+  let mut stmt =
+    main.prepare("SELECT subject, kind, version, value FROM counters ORDER BY subject, kind")?;
+  let mut rows = stmt.query([])?;
+  while let Some(row) = rows.next()? {
+    local.execute(
+      UPSERT_COUNTER,
+      params![
+        row.get::<_, Id>(0)?,
+        row.get::<_, i64>(1)?,
+        row.get::<_, i64>(2)?,
+        row.get::<_, Vec<u8>>(3)?,
+      ],
+    )?;
+  }
+  local.execute(ADVANCE, [sequence(main)?])?;
+  Ok(())
+}
+
+fn repair_counter(main: &Connection, local: &Connection, row: &rusqlite::Row<'_>) -> Result<()> {
+  let subject: Id = row.get(0)?;
+  let kind: i64 = row.get(1)?;
+  let version: i64 = row.get(2)?;
+  match kind {
+    1..=3 => {
+      let next = version.checked_add(1).context("counter exhausted")?;
+      main.execute(UPSERT_COUNTER, params![subject, kind, next, &[] as &[u8]])?;
+    }
+    4 | 5 => {
+      let current: Option<Point> = main
+        .query_row(
+          "SELECT version, value FROM counters WHERE subject = ?1 AND kind = ?2",
+          params![subject, kind],
+          |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+      if behind(current.as_ref(), version, &row.get::<_, Vec<u8>>(3)?) {
+        local.execute(
+          "INSERT OR IGNORE INTO isolation VALUES (?1, ?2)",
+          params![subject, kind],
+        )?;
+      }
+    }
+    6 => {
+      main.execute(
+        "INSERT INTO invites VALUES (?1, 0, 1) ON CONFLICT (code_hash) DO UPDATE SET consumed = 1",
+        params![subject],
+      )?;
+      main.execute(
+        UPSERT_COUNTER,
+        params![subject, kind, version, row.get::<_, Vec<u8>>(3)?],
+      )?;
+    }
+    _ => anyhow::bail!("unknown ratchet counter family"),
+  }
+  Ok(())
+}
