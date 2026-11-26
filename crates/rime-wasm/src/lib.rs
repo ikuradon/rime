@@ -17,3 +17,6 @@ mod tests {
     assert_eq!(version(), rime_core::VERSION);
   }
 }
+
+#[cfg(target_arch = "wasm32")]
+mod bindings;

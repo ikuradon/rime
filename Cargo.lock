@@ -1887,8 +1887,19 @@ dependencies = [
 name = "rime-wasm"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "bech32",
+ "js-sys",
+ "k256",
+ "rand_core 0.6.4",
+ "rime-api",
  "rime-core",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasm-bindgen-test",
+ "zeroize",
 ]
 
 [[package]]
