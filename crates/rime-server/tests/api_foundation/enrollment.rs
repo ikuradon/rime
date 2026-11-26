@@ -1,3 +1,6 @@
+#[path = "jobs.rs"]
+mod jobs;
+
 use std::collections::HashMap;
 
 use nostr::nips::nip19::ToBech32 as _;

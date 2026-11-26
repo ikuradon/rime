@@ -483,6 +483,7 @@ impl Database {
       "UPDATE store_state SET nonce_epoch = ?1 WHERE singleton = 1",
       [run],
     )?;
+    super::jobs::invalidate_leases(&main)?;
     main.execute("DELETE FROM nonce_refs", [])?;
     main.commit()?;
     Ok(())

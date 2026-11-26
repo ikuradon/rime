@@ -112,6 +112,7 @@ pub(super) fn activate_member(db: &Connection, row: &Enrollment, now: u64) -> Re
        WHERE account_id = ?1 AND device_key <> ?2 AND kit_generation IS NOT NULL AND state = 'active'",
       params![row.account, row.recipient, now.saturating_add(GRACE)],
     )?;
+    super::super::jobs::close_pending_kit_leases(db, row.account, now)?;
     devices_changed(db, &row.account, now)?;
   }
   Ok(())
@@ -242,8 +243,15 @@ impl Database {
       {
         return reject(ErrorCode::Conflict);
       }
+      if at.is_some() {
+        super::super::jobs::close_pending_kit_leases(tx, owner, now)?;
+      }
       devices_changed(tx, &owner, now)
-    })
+    })?;
+    if at.is_some() {
+      self.prune_nonces()?;
+    }
+    Ok(())
   }
 }
 

@@ -2,6 +2,7 @@
 
 mod accounts;
 mod enrollments;
+pub mod jobs;
 mod recovery;
 mod secrets;
 
@@ -194,7 +195,20 @@ pub(crate) struct Database {
   enrollment_rounds: enrollments::Rounds,
   #[cfg(test)]
   checkpoint: fn(&str),
-  _lock: File,
+  _lock: DirectoryLock,
+}
+
+// Keep the guard after both connections in Database's drop order.
+struct DirectoryLock(File);
+
+impl Drop for DirectoryLock {
+  fn drop(&mut self) {
+    // A concurrent fork can briefly inherit the open file description.
+    // Unlock explicitly so that descriptor cannot delay the next open.
+    if let Err(error) = self.0.unlock() {
+      tracing::warn!(kind = ?error.kind(), "could not release the data directory lock");
+    }
+  }
 }
 
 const MAIN_MIGRATIONS: &[(u32, &str)] = &[
@@ -202,10 +216,12 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (100, include_str!("migrations/0100-main.sql")),
   (101, include_str!("migrations/0101-main.sql")),
   (200, include_str!("migrations/0200-main.sql")),
+  (300, include_str!("migrations/0300-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),
   (2, include_str!("migrations/0002-local.sql")),
+  (300, include_str!("migrations/0300-local.sql")),
 ];
 
 impl Database {
@@ -224,6 +240,7 @@ impl Database {
     lock
       .try_lock()
       .context("data directory is already locked")?;
+    let lock = DirectoryLock(lock);
     let main_path = directory.join("main.db");
     let local_path = directory.join("local.db");
     let main_exists = main_path.try_exists()?;
@@ -256,6 +273,7 @@ impl Database {
     db.reconcile()?;
     db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;
+    db.close_interrupted_job_leases()?;
     Ok(db)
   }
 

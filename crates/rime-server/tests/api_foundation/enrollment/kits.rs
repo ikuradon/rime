@@ -1,6 +1,6 @@
 use rime_core::sync::{MAX_BROWSERS, MAX_RECOVERERS};
 
-use super::*;
+use super::{jobs::LeaseProbe, *};
 
 const GRACE: u64 = 72 * 3600;
 
@@ -105,7 +105,8 @@ pub(super) async fn add(
 #[tokio::test]
 async fn kit_generations_preserve_existing_grace_and_allow_pending_and_cancelled_recovery() {
   let files = Files::new();
-  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
   let browser = DeviceKey::generate(&mut OsRng);
   let k1 = DeviceKey::generate(&mut OsRng);
   let k2 = DeviceKey::generate(&mut OsRng);
@@ -124,6 +125,7 @@ async fn kit_generations_preserve_existing_grace_and_allow_pending_and_cancelled
   assert_eq!(roster.current_kit_generation, Some(1));
   assert_eq!(member(&roster, &k1).kind, DeviceKind::RecoveryKit);
 
+  let oldest_lease = LeaseProbe::start(&files, &store, &app, &k1, true).await;
   let second = add(
     &app,
     &browser,
@@ -133,6 +135,7 @@ async fn kit_generations_preserve_existing_grace_and_allow_pending_and_cancelled
     Some(2),
   )
   .await;
+  oldest_lease.assert_requeued(&files, NOW);
   let roster = list(&app, &k1, NOW).await;
   assert_eq!(roster.current_kit_generation, Some(2));
   assert_eq!(member(&roster, &k1).state, DeviceState::RevocationPending);
@@ -163,7 +166,9 @@ async fn kit_generations_preserve_existing_grace_and_allow_pending_and_cancelled
   let recovered = DeviceKey::generate(&mut OsRng);
   add(&app, &k1, &recovered, &first, DeviceKind::Browser, None).await;
   files.clock.set(NOW + 5);
+  let rotating_lease = LeaseProbe::start(&files, &store, &app, &k2, true).await;
   let third = add(&app, &k2, &k3, &second, DeviceKind::RecoveryKit, Some(3)).await;
+  rotating_lease.assert_requeued(&files, NOW + 5);
   assert_replacement_can_recover(&app, &k3, &third).await;
   let roster = list(&app, &recovered, NOW).await;
   assert_eq!(roster.current_kit_generation, Some(3));
@@ -230,7 +235,8 @@ async fn assert_replacement_can_recover(
 #[tokio::test]
 async fn grace_boundary_revokes_and_prevents_a_pending_recovery_at_t2() {
   let files = Files::new();
-  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
   let browser = DeviceKey::generate(&mut OsRng);
   let kit = DeviceKey::generate(&mut OsRng);
   let pairs = activate_account(&app, &browser).await;
@@ -243,12 +249,14 @@ async fn grace_boundary_revokes_and_prevents_a_pending_recovery_at_t2() {
     Some(1),
   )
   .await;
+  let lease = LeaseProbe::start(&files, &store, &app, &kit, true).await;
   let path = revoke_path(&kit);
   let response: RevokeDeviceResponse =
     ok(&signed(&app, &browser, "POST", &path, b"{}".to_vec()).await);
   assert_eq!(response.state, DeviceState::RevocationPending);
   assert_eq!(response.effective_at, NOW + GRACE);
   assert_eq!(response.revoked_pairs.len(), 0);
+  lease.assert_requeued(&files, NOW);
   let before = response.effective_at - 1;
   files.clock.set(before);
   let roster = list(&app, &kit, before).await;
@@ -317,7 +325,8 @@ async fn grace_boundary_revokes_and_prevents_a_pending_recovery_at_t2() {
 #[tokio::test]
 async fn timer_revokes_at_grace_deadline_after_restart_and_self_revoke_is_immediate() {
   let files = Files::new();
-  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
   let browser = DeviceKey::generate(&mut OsRng);
   let k1 = DeviceKey::generate(&mut OsRng);
   let k2 = DeviceKey::generate(&mut OsRng);
@@ -331,6 +340,13 @@ async fn timer_revokes_at_grace_deadline_after_restart_and_self_revoke_is_immedi
     Some(1),
   )
   .await;
+  let immediate = LeaseProbe::start(&files, &store, &app, &k1, true).await;
+  let revoked: RevokeDeviceResponse =
+    ok(&signed(&app, &k1, "POST", &revoke_path(&k1), b"{}".to_vec()).await);
+  assert_eq!(revoked.state, DeviceState::Revoked);
+  assert_eq!(revoked.effective_at, NOW);
+  immediate.assert_requeued(&files, NOW);
+
   add(
     &app,
     &browser,
@@ -340,15 +356,22 @@ async fn timer_revokes_at_grace_deadline_after_restart_and_self_revoke_is_immedi
     Some(2),
   )
   .await;
-  let revoked: RevokeDeviceResponse =
-    ok(&signed(&app, &k2, "POST", &revoke_path(&k2), b"{}".to_vec()).await);
-  assert_eq!(revoked.state, DeviceState::Revoked);
-  assert_eq!(revoked.effective_at, NOW);
+  let deadline = LeaseProbe::start(&files, &store, &app, &k2, true).await;
+  // Seed a pending kit with a live lease, as could exist before lease
+  // closure at the start of grace. This isolates the deadline path.
+  sql(&files)
+    .execute(
+      "UPDATE devices SET state = 'revocation_pending', revocation_at = ?1 WHERE device_key = ?2",
+      rusqlite::params![NOW + GRACE, key_id(&k2).to_bytes()],
+    )
+    .unwrap();
   drop(app);
+  drop(store);
   files.clock.set(NOW + GRACE);
   let store = files.store();
   let clock = files.clock.clone();
-  let timer = tokio::spawn(async move { store.maintain_enrollments(clock).await });
+  let timer_store = store.clone();
+  let timer = tokio::spawn(async move { timer_store.maintain_enrollments(clock).await });
   tokio::time::timeout(Duration::from_secs(5), async {
     while row_count(
       &sql(&files),
@@ -360,6 +383,13 @@ async fn timer_revokes_at_grace_deadline_after_restart_and_self_revoke_is_immedi
   })
   .await
   .unwrap();
+  assert!(
+    store
+      .pair_revoked(deadline.access.account, deadline.access.device, [0; 32])
+      .await
+      .unwrap()
+  );
+  deadline.assert_requeued(&files, NOW + GRACE);
   timer.abort();
 }
 

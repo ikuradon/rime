@@ -892,6 +892,15 @@ impl Database {
     self.load_active_share(&source)
   }
 
+  pub(super) fn load_job_share(&self, pair: Id) -> Result<PairShare> {
+    let id = self.main.query_row(
+      "SELECT id FROM enrollments WHERE pair_id = ?1 AND phase = 'active'",
+      [pair],
+      |r| r.get(0),
+    )?;
+    self.load_active_share(&self.find_enrollment(&id)?)
+  }
+
   fn load_active_share(&self, row: &Enrollment) -> Result<PairShare> {
     ensure!(row.phase == Phase::Active, "pair is not active");
     let record = self.load_record(&row.id, ACTIVE_RECORD)?;
