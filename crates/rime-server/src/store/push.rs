@@ -232,9 +232,9 @@ impl Database {
         .main
         .query_row(
           "SELECT CASE WHEN initiator = ?1 THEN recipient ELSE initiator END
-       FROM enrollments WHERE id = ?2 AND kind = reshare
+       FROM enrollments WHERE id = ?2 AND kind = 'reshare'
          AND (initiator = ?1 OR recipient = ?1) AND initiator <> recipient
-         AND (phase = protocol OR (?3 AND phase = pending))",
+         AND (phase = 'protocol' OR (?3 AND phase = 'pending'))",
           params![actor, enrollment, cancel],
           |row| row.get(0),
         )
