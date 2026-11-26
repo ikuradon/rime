@@ -12,7 +12,8 @@ import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { sendNotification, setVapidDetails, WebPushError } from "web-push";
-import type { LogEntry, PushPayload } from "../src/shared/types.ts";
+import { STAGE_NAMES } from "../src/shared/types.ts";
+import type { LogEntry, PushPayload, StageName } from "../src/shared/types.ts";
 import { isAllowedEndpoint } from "./endpoint.ts";
 import { err, out } from "./out.ts";
 import { appendLog, loadSubscriptions, loadVapid, readLog } from "./store.ts";
@@ -161,12 +162,22 @@ async function confirmLocked(pushId: string, target: string, intent: Intent): Pr
   out(`manual check: ${message}`);
 }
 
+/** The furthest stage reported. Start beacons are separate requests and can arrive out of order. */
+function furthestStage(entries: readonly LogEntry[]): StageName | null {
+  const seen = entries.flatMap((e) => (e.stage === undefined ? [] : [e.stage]));
+  return seen.toSorted((a, b) => STAGE_NAMES.indexOf(b) - STAGE_NAMES.indexOf(a))[0] ?? null;
+}
+
 function timeoutMessage(pushId: string): string {
   const entries = forPush(pushId);
-  const stages = entries.filter((e) => e.kind === "sw-stage");
-  if (entries.some((e) => e.kind === "sw-received")) {
-    const last = stages.at(-1)?.message ?? "no stage had started";
-    return `the Service Worker got the push but no result arrived within 60 s; last: ${last}`;
+  const stage = furthestStage(entries);
+  // Any report from the Service Worker proves the push arrived; `received` alone may be lost.
+  if (stage !== null || entries.some((e) => e.kind === "sw-received")) {
+    const last =
+      stage === null
+        ? "no stage start was observed"
+        : `last stage start observed by the server: ${stage} (it may have finished since; a start report can also be lost)`;
+    return `the Service Worker got the push but no result arrived within 60 s; ${last}`;
   }
   return "no sw-received within 60 s: either the push was not delivered (still queued, subscription expired, notifications off) or the Service Worker could not reach the server (tunnel down, wrong token)";
 }

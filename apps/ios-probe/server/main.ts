@@ -1,22 +1,23 @@
 // Probe server: serves the built page (dist/) and takes subscriptions and reports.
 // Start it with `pnpm --filter @rime/ios-probe serve`.
 //
-// Everything that matters needs the access token (.data/token.txt, printed at start):
-// the page, the manifest, sw.js and all of /api. It is passed as `?t=` in the URL or as
+// Everything except icons and the bundled JS needs the access token (.data/token.txt,
+// printed at start): the page, the manifest, sw.js and all of /api. It is passed as `?t=` in the URL or as
 // the `x-probe-token` header. Icons and the bundled JS are public and hold nothing.
 
 import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { extname, join, normalize } from "node:path";
+import { extname, join } from "node:path";
 import { api, json } from "./api.ts";
 import { err, out } from "./out.ts";
+import { isPublicPath, parseTarget } from "./paths.ts";
+import type { Target } from "./paths.ts";
 import { APP_DIR, loadToken } from "./store.ts";
 
 const DIST = join(APP_DIR, "dist");
 const TOKEN = loadToken();
-const PROTECTED = new Set(["/", "/index.html", "/sw.js", "/manifest.webmanifest"]);
 
 const TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -27,9 +28,9 @@ const TYPES: Readonly<Record<string, string>> = {
   ".json": "application/json",
 };
 
-function authorized(req: IncomingMessage, url: URL): boolean {
+function authorized(req: IncomingMessage, target: Target): boolean {
   const header = req.headers["x-probe-token"];
-  const given = url.searchParams.get("t") ?? (typeof header === "string" ? header : "");
+  const given = target.query.get("t") ?? (typeof header === "string" ? header : "");
   const a = Buffer.from(given);
   const b = Buffer.from(TOKEN);
   return a.length === b.length && timingSafeEqual(a, b);
@@ -49,12 +50,7 @@ function withToken(path: string, data: Buffer): Buffer {
   return data;
 }
 
-async function serveStatic(res: ServerResponse, rawPath: string): Promise<void> {
-  const path = rawPath === "/" ? "/index.html" : normalize(rawPath);
-  if (path.includes("..")) {
-    res.writeHead(400).end();
-    return;
-  }
+async function serveStatic(res: ServerResponse, path: string): Promise<void> {
   try {
     const data = withToken(path, await readFile(join(DIST, path)));
     const headers: Record<string, string> = {
@@ -72,16 +68,23 @@ async function serveStatic(res: ServerResponse, rawPath: string): Promise<void> 
   }
 }
 
-const server = createServer((req, res) => {
-  const url = new URL(req.url ?? "/", "http://localhost");
-  const { pathname } = url;
-  const isApi = pathname.startsWith("/api/");
-  if ((isApi || PROTECTED.has(pathname)) && !authorized(req, url)) {
-    json(res, 403, { error: "missing or wrong token (open the URL printed by the server)" });
-    return;
+function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const target = parseTarget(req.url ?? "");
+  if (target === null) {
+    json(res, 400, { error: "bad request target" });
+    return Promise.resolve();
   }
-  const run = isApi ? api(req, res, pathname) : serveStatic(res, pathname);
-  run.catch((error: unknown) => {
+  const { path } = target;
+  // Default deny: only icons and the bundled JS are served without the token.
+  if (!isPublicPath(path) && !authorized(req, target)) {
+    json(res, 403, { error: "missing or wrong token (open the URL printed by the server)" });
+    return Promise.resolve();
+  }
+  return path.startsWith("/api/") ? api(req, res, path) : serveStatic(res, path);
+}
+
+const server = createServer((req, res) => {
+  handle(req, res).catch((error: unknown) => {
     err(String(error));
     if (!res.headersSent) {
       json(res, 500, { error: "server error" });

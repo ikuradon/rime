@@ -6,7 +6,7 @@ import { out } from "./out.ts";
 import {
   appendLog,
   loadVapid,
-  logIsFull,
+  LogFullError,
   readLog,
   saveSubscription,
   subscriptionId,
@@ -102,6 +102,7 @@ function entryFor(body: ReportBody, target: string | null): Omit<LogEntry, "at">
       kind: "sw-stage",
       pushId: body.pushId,
       target,
+      stage: body.stage,
       message: `started ${body.stage}`,
       result: null,
     };
@@ -135,9 +136,18 @@ async function report(req: IncomingMessage, res: ServerResponse): Promise<void> 
 }
 
 export async function api(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
-  if (req.method === "POST" && logIsFull()) {
-    json(res, 507, { error: "log is full; delete .data/log.jsonl" });
-  } else if (req.method === "GET" && path === "/api/config") {
+  try {
+    await route(req, res, path);
+  } catch (error: unknown) {
+    if (!(error instanceof LogFullError)) {
+      throw error;
+    }
+    json(res, 507, { error: error.message });
+  }
+}
+
+async function route(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+  if (req.method === "GET" && path === "/api/config") {
     json(res, 200, { vapidPublicKey: loadVapid().publicKey });
   } else if (req.method === "GET" && path === "/api/log") {
     json(res, 200, readLog().slice(-200));

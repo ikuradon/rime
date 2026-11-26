@@ -86,6 +86,16 @@ async function saveAndTellPage(
   }
 }
 
+/** Focuses an open page, or opens the launch URL with the token (a bare "/" would be 403). */
+async function openOrFocus(): Promise<void> {
+  const [open] = await self.clients.matchAll({ type: "window" });
+  if (open === undefined) {
+    await self.clients.openWindow(`/?t=${encodeURIComponent(TOKEN)}`);
+  } else {
+    await open.focus();
+  }
+}
+
 async function handlePush(event: PushEvent): Promise<void> {
   const payload = parsePayload(event);
   // Both start before anything that could stall: the notification is what keeps the
@@ -140,5 +150,5 @@ self.addEventListener("push", (event) => {
 
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  event.waitUntil(self.clients.openWindow("/"));
+  event.waitUntil(openOrFocus());
 });

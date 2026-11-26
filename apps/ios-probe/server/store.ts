@@ -55,15 +55,22 @@ export function subscriptionId(endpoint: string): string {
 export function loadToken(): string {
   ensureDir();
   if (existsSync(TOKEN_FILE)) {
-    return readFileSync(TOKEN_FILE, "utf8").trim();
+    const token = readFileSync(TOKEN_FILE, "utf8").trim();
+    if (!/^[A-Za-z0-9_-]{32,}$/u.test(token)) {
+      throw new Error(`${TOKEN_FILE} is empty or malformed; delete it to generate a new token`);
+    }
+    return token;
   }
   const token = randomBytes(24).toString("base64url");
   writeFileSync(TOKEN_FILE, token, { mode: 0o600 });
   return token;
 }
 
-export function logIsFull(): boolean {
-  return existsSync(LOG_FILE) && statSync(LOG_FILE).size >= MAX_LOG_BYTES;
+export class LogFullError extends Error {
+  constructor() {
+    super(`the log is full (${String(MAX_LOG_BYTES)} bytes); delete ${LOG_FILE} to continue`);
+    this.name = "LogFullError";
+  }
 }
 
 /** Generates the VAPID keys on first use. Test keys; the file stays in .data/. */
@@ -84,7 +91,6 @@ export function loadVapid(): VapidKeys {
 function isSubscription(v: unknown): v is StoredSubscription {
   return (
     isRecord(v) &&
-    typeof v["id"] === "string" &&
     typeof v["endpoint"] === "string" &&
     isRecord(v["keys"]) &&
     typeof v["keys"]["p256dh"] === "string" &&
@@ -101,7 +107,18 @@ export function loadSubscriptions(): StoredSubscription[] {
     throw new TypeError(`${SUBS_FILE} is malformed`);
   }
   const items: unknown[] = v;
-  return items.filter((item): item is StoredSubscription => isSubscription(item));
+  return (
+    items
+      .filter((item): item is StoredSubscription => isSubscription(item))
+      // Subscriptions saved by the first version have no id: derive it from the endpoint.
+      .map((s) => ({
+        id: subscriptionId(s.endpoint),
+        endpoint: s.endpoint,
+        keys: s.keys,
+        userAgent: s.userAgent,
+        subscribedAt: s.subscribedAt,
+      }))
+  );
 }
 
 /** Replaces an existing subscription with the same endpoint. */
@@ -115,7 +132,12 @@ export function saveSubscription(sub: StoredSubscription): void {
 export function appendLog(entry: Omit<LogEntry, "at">, at: number = Date.now()): LogEntry {
   ensureDir();
   const full: LogEntry = { at, ...entry };
-  appendFileSync(LOG_FILE, `${JSON.stringify(full)}\n`);
+  const line = `${JSON.stringify(full)}\n`;
+  const size = existsSync(LOG_FILE) ? statSync(LOG_FILE).size : 0;
+  if (size + Buffer.byteLength(line) > MAX_LOG_BYTES) {
+    throw new LogFullError();
+  }
+  appendFileSync(LOG_FILE, line);
   return full;
 }
 

@@ -85,6 +85,8 @@ export interface LogEntry {
   /** Subscription id the push went to, when the entry belongs to a push. */
   readonly target: string | null;
   readonly message: string;
+  /** On `sw-stage`: the stage that started. */
+  readonly stage?: StageName;
   /** Present on `result` and `result-late`. */
   readonly result: ProbeResult | null;
 }
