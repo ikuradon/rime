@@ -17,6 +17,7 @@ pub(super) fn route(
   method: &Method,
   target: &str,
   body: &[u8],
+  origin: &str,
 ) -> Result<Option<EnrollmentRoute>, Failure> {
   let from_json = |error| {
     let _: serde_json::Error = error;
@@ -26,6 +27,12 @@ pub(super) fn route(
     method: method.to_string(),
     target: target.to_owned(),
     body_hash: hash(body),
+  };
+  let trigger = || {
+    if !body.is_empty() {
+      let RevokeRequest {} = serde_json::from_slice(body).map_err(from_json)?;
+    }
+    Ok::<(), Failure>(())
   };
   let parts: Vec<_> = target.split('/').collect();
   let route = match (method, parts.as_slice()) {
@@ -46,6 +53,28 @@ pub(super) fn route(
     (&Method::POST, ["", "v1", "devices", id, "revoke"]) => {
       let RevokeRequest {} = serde_json::from_slice(body).map_err(from_json)?;
       EnrollmentRoute::Revoke(parse_id(id)?)
+    }
+    (&Method::POST, ["", "v1", "devices", id, "revoke", "cancel"]) => {
+      trigger()?;
+      EnrollmentRoute::CancelRevoke(parse_id(id)?)
+    }
+    (&Method::POST, ["", "v1", "enrollments", id, "takeover"]) => EnrollmentRoute::Takeover(
+      parse_id(id)?,
+      serde_json::from_slice(body).map_err(from_json)?,
+      operation(),
+      origin.to_owned(),
+    ),
+    (&Method::GET, ["", "v1", "transfers"]) => EnrollmentRoute::Transfers,
+    (&Method::POST, ["", "v1", "transfers", id, "cancel"]) => {
+      trigger()?;
+      EnrollmentRoute::CancelTransfer(parse_id(id)?)
+    }
+    (&Method::GET, ["", "v1", "enrollments", id, "transfer"]) => {
+      EnrollmentRoute::Transfer(parse_id(id)?)
+    }
+    (&Method::POST, ["", "v1", "enrollments", id, "transfer", "complete"]) => {
+      trigger()?;
+      EnrollmentRoute::CompleteTransfer(parse_id(id)?)
     }
     (&Method::GET, ["", "v1", "devices", "self", "revocation"]) => EnrollmentRoute::Revocation,
     (&Method::PUT, ["", "v1", "devices", "self", "push"]) => {

@@ -192,9 +192,13 @@ impl Database {
     if self.safe_mode {
       return Ok(true);
     }
+    Self::scopes_closed_in(&self.local, scopes)
+  }
+
+  pub(super) fn scopes_closed_in(local: &Connection, scopes: &[Scope]) -> Result<bool> {
     for scope in scopes {
       // An account-wide mark applies to every operation in that account.
-      let closed = self.local.query_row(
+      let closed = local.query_row(
         "SELECT EXISTS (
           SELECT 1 FROM intent_targets WHERE subject = ?1 AND kind IN (?2, ?3)
           UNION ALL SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2
@@ -224,6 +228,15 @@ impl Database {
   pub(super) fn tracked_with_local<T>(
     &mut self,
     updates: &[CounterUpdate],
+    write: impl FnOnce(&Transaction<'_>, &Connection) -> Result<T>,
+  ) -> Result<T> {
+    self.tracked_with_tombstones(updates, &[], write)
+  }
+
+  pub(super) fn tracked_with_tombstones<T>(
+    &mut self,
+    updates: &[CounterUpdate],
+    marks: &[(Id, Tombstone)],
     write: impl FnOnce(&Transaction<'_>, &Connection) -> Result<T>,
   ) -> Result<T> {
     ensure!(
@@ -265,6 +278,16 @@ impl Database {
     let tx = self.main.transaction()?;
     let written = (|| {
       let result = write(&tx, &self.local)?;
+      for (id, mark) in marks {
+        tx.execute(
+          "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)",
+          params![id, mark.account, mark.device, pair_bytes(mark), mark.at],
+        )?;
+        tx.execute(
+          "INSERT INTO batched_tombstones VALUES (?1, ?2)",
+          params![operation, id],
+        )?;
+      }
       for update in updates {
         // Closure scopes don't represent values in the main database.
         if (update.scope.kind as i64) <= CounterKind::Invite as i64 {
@@ -304,6 +327,25 @@ impl Database {
 
   fn advance_intent(&mut self, operation: &Id, seq: i64) -> Result<()> {
     let local = self.local.transaction()?;
+    let mut marks = self.main.prepare(
+      "SELECT t.op_uuid, t.account_id, t.device_key, t.pair_id, t.revoked_at
+       FROM batched_tombstones b JOIN tombstones t ON t.op_uuid = b.tombstone_id
+       WHERE b.intent_id = ?1",
+    )?;
+    let mut rows = marks.query([operation])?;
+    while let Some(row) = rows.next()? {
+      local.execute(
+        "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (account_id, device_key, pair_id) DO NOTHING",
+        params![
+          row.get::<_, Id>(0)?,
+          row.get::<_, Id>(1)?,
+          row.get::<_, Id>(2)?,
+          row.get_ref(3)?.as_blob()?,
+          row.get::<_, u64>(4)?
+        ],
+      )?;
+    }
     local.execute(
       "INSERT INTO counters
        SELECT subject, kind, new_version, new_value FROM intent_targets
@@ -318,7 +360,7 @@ impl Database {
     Ok(())
   }
 
-  fn reconcile_intents(&mut self) -> Result<()> {
+  pub(super) fn reconcile_intents(&mut self) -> Result<()> {
     let intents = {
       let mut stmt = self.local.prepare("SELECT op_uuid, base_seq FROM intent")?;
       stmt
@@ -416,6 +458,7 @@ impl Database {
     } else {
       self.prune_nonces()?;
     }
+    self.reconcile_intents()?;
     if self.safe_mode {
       if self.retry_tombstones().is_err() {
         tracing::warn!("pending revocation could not be applied during restore");
@@ -423,7 +466,6 @@ impl Database {
     } else {
       self.retry_tombstones()?;
     }
-    self.reconcile_intents()?;
     if !self.safe_mode {
       self.advance_ratchet()?;
     }

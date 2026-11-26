@@ -102,11 +102,19 @@ impl Database {
   }
 
   pub(crate) fn device(&self, key: &Id, now: u64) -> Result<Device> {
-    if self.device_revoked(key)? {
+    Self::device_in(&self.main, &self.local, key, now)
+  }
+
+  pub(super) fn device_in(
+    main: &Connection,
+    local: &Connection,
+    key: &Id,
+    now: u64,
+  ) -> Result<Device> {
+    if Self::device_revoked_in(local, key)? {
       return Ok(Device::Revoked);
     }
-    let row: Option<(String, bool, Option<u64>)> = self
-      .main
+    let row: Option<(String, bool, Option<u64>)> = main
       .query_row(
         "SELECT state, initial_creator, revocation_at FROM devices WHERE device_key = ?1",
         params![key],

@@ -45,14 +45,14 @@ impl Files {
   fn key(&self) -> PathBuf {
     self.0.join("master.key")
   }
-  fn backup(&self) -> PathBuf {
+  pub(super) fn backup(&self) -> PathBuf {
     self.0.join("backup.db")
   }
   pub(super) fn open(&self) -> Database {
     Database::open(&self.directory(), &self.key()).unwrap()
   }
 
-  fn restore(&self) {
+  pub(super) fn restore(&self) {
     let directory = self.directory();
     for suffix in ["main.db-wal", "main.db-shm"] {
       let path = directory.join(suffix);
@@ -63,7 +63,15 @@ impl Files {
     fs::copy(self.backup(), directory.join("main.db")).unwrap();
   }
 
-  fn crash(&self, stage: &str, arg: Option<&str>) {
+  pub(super) fn save_transfer_request(&self, path: &str, auth: &str) {
+    fs::write(
+      self.0.join("complete-request.json"),
+      serde_json::to_vec(&(path, auth)).unwrap(),
+    )
+    .unwrap();
+  }
+
+  pub(super) fn crash(&self, stage: &str, arg: Option<&str>) {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
       .args(["--exact", "store::tests::crash_worker", "--nocapture"])
@@ -158,10 +166,18 @@ fn crash_worker() {
     return;
   };
   let root = Path::new(&root);
-  let mut db = Database::open(&root.join("data"), &root.join("master.key")).unwrap();
-  db.checkpoint = stop_at_checkpoint;
   let stage = std::env::var("RIME_TEST_STAGE").unwrap();
   let argument = std::env::var("RIME_TEST_ARGUMENT").ok();
+  if argument.as_deref() == Some("transfer") {
+    tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap()
+      .block_on(crash_transfer_via_http(root));
+    panic!("transfer returned before reaching checkpoint {stage}");
+  }
+  let mut db = Database::open(&root.join("data"), &root.join("master.key")).unwrap();
+  db.checkpoint = stop_at_checkpoint;
   if stage.starts_with("key_") {
     with_key_checkpoint(
       |stage| {
@@ -199,6 +215,45 @@ fn crash_worker() {
   panic!("child terminated before reaching checkpoint {stage}");
 }
 
+async fn crash_transfer_via_http(root: &Path) {
+  use axum::{body::Body, http::Request};
+  use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+  use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+  use tower::ServiceExt as _;
+
+  let store = Store::open(&root.join("data"), &root.join("master.key")).unwrap();
+  store
+    .run(|db| {
+      db.checkpoint = stop_at_checkpoint;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let key = p256::SecretKey::from_slice(&[1; 32]).unwrap();
+  let vapid = URL_SAFE_NO_PAD.encode(key.public_key().to_encoded_point(false).as_bytes());
+  let app = crate::api::Api::new(
+    store,
+    Arc::new(FixedClock),
+    "https://rime.example".into(),
+    Registration::Open,
+    vapid,
+    "wss://rime.example/relay".into(),
+  )
+  .unwrap()
+  .attach(crate::router());
+  let (path, auth): (String, String) =
+    serde_json::from_slice(&fs::read(root.join("complete-request.json")).unwrap()).unwrap();
+  let request = Request::post(path)
+    .header("authorization", auth)
+    .body(Body::empty())
+    .unwrap();
+  let response = app.oneshot(request).await.unwrap();
+  panic!(
+    "transfer did not block at checkpoint, response status {}",
+    response.status()
+  );
+}
+
 fn stop_at_checkpoint(stage: &str) {
   if std::env::var("RIME_TEST_STAGE").unwrap() == stage {
     {
@@ -217,7 +272,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
   let files = Files::new();
   {
     let db = files.open();
-    for (connection, migrations) in [(&db.main, 3), (&db.local, 2)] {
+    for (connection, migrations) in [(&db.main, 4), (&db.local, 2)] {
       let journal: String = connection
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .unwrap();
@@ -236,7 +291,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     )
     .is_err()
   );
-  assert_eq!(count(&db.main, "schema_migrations"), 3);
+  assert_eq!(count(&db.main, "schema_migrations"), 4);
   migrate(&mut db.main, &[(3, "CREATE TABLE partial (foo INTEGER);")]).unwrap();
   migrate(
     &mut db.main,
@@ -246,7 +301,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     ],
   )
   .unwrap();
-  assert_eq!(count(&db.main, "schema_migrations"), 5);
+  assert_eq!(count(&db.main, "schema_migrations"), 6);
   let id = db.id;
   drop(db);
   assert_eq!(files.open().id, id);

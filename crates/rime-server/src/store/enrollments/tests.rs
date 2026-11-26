@@ -8,10 +8,14 @@ use rime_core::device::{
 
 use super::*;
 use crate::store::{Tombstone, tests::Files};
+use rime_api::{TakeoverRequest, TransferState};
+use rime_core::device::DeviceKey;
+use rime_core::sync::PublishRegistry as _;
 
 const AT: u64 = 1_790_000_000;
 const ACCOUNT: Id = [21; 32];
 const DEVICE: Id = [22; 32];
+const NEW_ACCOUNT: Id = [23; 32];
 
 struct FixedClock;
 
@@ -257,4 +261,284 @@ fn revocation_between_t1_and_t2_rejects_the_consumed_proof() {
     )
     .unwrap();
   assert_eq!(stored, 0);
+}
+
+struct TransferFixture {
+  files: Files,
+  old: Enrollment,
+  new: Enrollment,
+  group: Id,
+  old_pair: Id,
+}
+
+impl TransferFixture {
+  fn new() -> Self {
+    let files = Files::new();
+    let mut db = files.open();
+    let nsec = rime_core::Zeroizing::new(
+      nostr::prelude::Keys::generate()
+        .secret_key()
+        .to_bech32()
+        .unwrap(),
+    );
+    let (old, group, _) = create_transfer_import(&mut db, ACCOUNT, 10, &nsec);
+    let (new, _, key) = create_transfer_import(&mut db, NEW_ACCOUNT, 20, &nsec);
+    let path = format!("/v1/enrollments/{}/transfer/complete", hex(new.id).as_str());
+    let auth = key
+      .sign_request(
+        &rime_api::auth::RequestToSign {
+          origin: "https://rime.example",
+          method: "POST",
+          target: &path,
+          body: &[],
+          ts: AT,
+          key: &hex(new.recipient),
+          nonce: &rime_api::Hex::from_bytes(&random().unwrap()),
+        },
+        &mut OsRng,
+      )
+      .unwrap();
+    files.save_transfer_request(&path, &auth.to_header());
+    db.backup(&files.backup(), AT).unwrap();
+    drop(db);
+    let old_pair = old.pair.unwrap();
+    Self {
+      files,
+      old,
+      new,
+      group,
+      old_pair,
+    }
+  }
+}
+
+fn create_transfer_import(
+  db: &mut Database,
+  account: Id,
+  tag: u8,
+  nsec: &str,
+) -> (Enrollment, Id, DeviceKey) {
+  const ORIGIN: &str = "https://rime.example";
+  let key = DeviceKey::generate(&mut OsRng);
+  let device = key.public_key().to_bytes();
+  db.main
+    .execute("INSERT INTO accounts VALUES (?1)", [account])
+    .unwrap();
+  db.main
+    .execute(
+      "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+         VALUES (?1, ?2, 'creator', ?3, 1, 'enrolling')",
+      params![device, account, AT],
+    )
+    .unwrap();
+  let operation = Operation {
+    method: "POST".into(),
+    target: "/v1/enrollments".into(),
+    body_hash: [tag; 32],
+  };
+  let ticket = db
+    .start_enrollment(
+      device,
+      Device::Creator,
+      StartEnrollmentRequest {
+        op_id: hex([tag; 32]),
+        spec: EnrollmentSpec::Import {},
+      },
+      &operation,
+      AT,
+    )
+    .unwrap();
+  let id = ticket.enrollment_id.to_bytes();
+  let row = db.find_enrollment(&id).unwrap();
+  let imported = import_nsec(
+    rime_core::Zeroizing::new(nsec.to_owned()),
+    account,
+    id,
+    ORIGIN,
+    AT + LIFETIME,
+    &mut OsRng,
+  )
+  .unwrap();
+  db.import_shares(&row, &output(&imported.for_server).unwrap(), [tag + 1; 32])
+    .unwrap();
+  let row = db.find_enrollment(&id).unwrap();
+  let reply = db
+    .storage_challenge(&row, [tag + 2; 32], &operation, AT)
+    .unwrap();
+  let EnrollmentReply::StorageChallenge {
+    challenge_id,
+    challenge,
+  } = reply
+  else {
+    panic!("expected challenge")
+  };
+  let answer = store_and_respond(
+    &imported.device,
+    &mut Slot::default(),
+    &imported.context.binding(),
+    &input::<StorageChallenge>(&challenge).unwrap(),
+    &mut OsRng,
+  )
+  .unwrap();
+  let activation::CheckWork::Verify(proof) = db
+    .begin_storage_check(
+      device,
+      id,
+      challenge_id.to_bytes(),
+      &output(&answer).unwrap(),
+      [tag + 3; 32],
+      AT,
+    )
+    .unwrap()
+  else {
+    panic!("expected a newly consumed proof")
+  };
+  let result = db.verify_storage_check(*proof, &FixedClock);
+  if account == ACCOUNT {
+    assert!(matches!(result.unwrap(), EnrollmentReply::Active { .. }));
+  } else {
+    failure(result, ErrorCode::KeyInUse);
+    let request = TakeoverRequest {
+      op_id: hex([tag + 4; 32]),
+      proof: output(&imported.takeover).unwrap(),
+      expires_at: AT + LIFETIME,
+    };
+    let ticket = db
+      .takeover(device, id, &request, &operation, ORIGIN, AT)
+      .unwrap();
+    assert_eq!(ticket.transfer.state, TransferState::Pending);
+    assert_eq!(ticket.transfer.effective_at, AT);
+  }
+  (row, imported.device.public_key().to_bytes(), key)
+}
+
+#[test]
+fn transfer_crash_keeps_main_atomic_and_replays_committed_tombstones() {
+  for (stage, committed) in [("before_main_commit", false), ("main_committed", true)] {
+    let scenario = TransferFixture::new();
+    scenario.files.crash(stage, Some("transfer"));
+    let mut db = scenario.files.open();
+    let owner = if committed { NEW_ACCOUNT } else { ACCOUNT };
+    assert_eq!(
+      transfers::owner_of(&db.main, &scenario.group).unwrap(),
+      Some(owner)
+    );
+    let old = db.find_enrollment(&scenario.old.id).unwrap();
+    let new = db.find_enrollment(&scenario.new.id).unwrap();
+    assert_eq!(old.phase == Phase::Closed, committed);
+    assert_eq!(new.phase == Phase::Active, committed);
+    assert_eq!(
+      db.pair_revoked(&old.account, &old.recipient, &scenario.old_pair)
+        .unwrap(),
+      committed
+    );
+    let state = db
+      .main
+      .query_row("SELECT state FROM transfers", [], |row| {
+        row.get::<_, String>(0)
+      })
+      .unwrap();
+    assert_eq!(state, if committed { "completed" } else { "pending" });
+    assert_eq!(
+      db.scopes_closed(&[Scope {
+        subject: ACCOUNT,
+        kind: CounterKind::Account
+      }])
+      .unwrap(),
+      !committed
+    );
+    assert_eq!(
+      db.scopes_closed(&[Scope {
+        subject: NEW_ACCOUNT,
+        kind: CounterKind::Account
+      }])
+      .unwrap(),
+      !committed
+    );
+    if committed {
+      assert_eq!(
+        db.load_active_share(&new).unwrap().public_key().to_bytes(),
+        scenario.group
+      );
+      db.maintain_enrollment_state(AT).unwrap();
+    }
+  }
+}
+
+#[test]
+fn restoring_older_main_without_transfer_receipt_keeps_both_sides_closed() {
+  for stage in ["before_main_commit", "main_committed"] {
+    let scenario = TransferFixture::new();
+    scenario.files.crash(stage, Some("transfer"));
+    scenario.files.restore();
+    let mut db = scenario.files.open();
+    assert!(db.in_safe_mode());
+    assert!(db.confirm_restore().unwrap());
+    for subject in [ACCOUNT, NEW_ACCOUNT] {
+      assert!(
+        db.scopes_closed(&[Scope {
+          subject,
+          kind: CounterKind::Account
+        }])
+        .unwrap()
+      );
+    }
+    assert_eq!(
+      db.local
+        .query_row("SELECT count(*) FROM intent", [], |r| r.get::<_, u32>(0))
+        .unwrap(),
+      1
+    );
+    assert!(db.maintain_enrollment_state(AT).is_err());
+    assert_eq!(
+      transfers::owner_of(&db.main, &scenario.group).unwrap(),
+      Some(ACCOUNT)
+    );
+  }
+}
+
+#[test]
+fn publish_registry_keeps_completed_recovery_after_kit_revocation() {
+  let (_files, mut db) = fixture();
+  let kit = DeviceKey::generate(&mut OsRng).public_key();
+  let browser = DeviceKey::generate(&mut OsRng).public_key();
+  let enrollment = [42; 32];
+  let old_pair = [43; 32];
+  let new_pair = [44; 32];
+  db.main.execute(
+    "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state, kit_generation, revocation_at)
+     VALUES (?1, ?3, 'kit', ?4, 0, 'revocation_pending', 1, ?4),
+            (?2, ?3, 'browser', ?4, 0, 'active', NULL, NULL)",
+    params![kit.to_bytes(), browser.to_bytes(), ACCOUNT, AT],
+  ).unwrap();
+  db.main.execute(
+    "INSERT INTO enrollments (id, account_id, initiator, recipient, purpose, kind, phase, expires_at,
+      source_pair, list_version, pair_id, ticket, recovery_source)
+     VALUES (?1, ?2, ?3, ?4, 'user', 'reshare', 'active', ?5, ?6, 1, ?7, X'', 1)",
+    params![enrollment, ACCOUNT, kit.to_bytes(), browser.to_bytes(), AT, old_pair, new_pair],
+  ).unwrap();
+  let initial = bump(&db.main, ACCOUNT, CounterKind::Membership, Vec::new()).unwrap();
+  db.tracked(&[initial], |_| Ok(())).unwrap();
+  {
+    let registry = publish::SqlPublishRegistry::new(&db.main, &db.local, AT - 1);
+    let roles = registry.roles(&ACCOUNT, 1).unwrap();
+    assert_eq!(roles.browsers, [browser]);
+    assert_eq!(roles.kits, [kit]);
+  }
+  assert!(
+    publish::SqlPublishRegistry::new(&db.main, &db.local, AT)
+      .roles(&ACCOUNT, 1)
+      .is_err()
+  );
+  db.maintain_enrollment_state(AT).unwrap();
+  let registry = publish::SqlPublishRegistry::new(&db.main, &db.local, AT);
+  assert!(registry.roles(&ACCOUNT, 1).is_err());
+  assert_eq!(registry.roles(&ACCOUNT, 2).unwrap().kits.len(), 0);
+  let facts = registry.recovery(&enrollment).unwrap().unwrap();
+  assert_eq!(facts.source_device, kit);
+  assert_eq!(facts.source_pair, PairId::from_bytes(old_pair));
+  assert_eq!(facts.result_pair, PairId::from_bytes(new_pair));
+  assert!(
+    facts.source_could_recover_at_activation && facts.result_active && facts.new_device_is_browser
+  );
 }

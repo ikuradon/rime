@@ -20,6 +20,11 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::*;
 
+#[path = "enrollment/kits.rs"]
+mod kits;
+#[path = "enrollment/transfers.rs"]
+mod transfers;
+
 fn revoke_path(key: &DeviceKey) -> String {
   format!("{DEVICES}/{}/revoke", key_id(key).as_str())
 }
@@ -581,10 +586,30 @@ async fn challenge(
   ticket: &EnrollmentTicket,
   op_id: Hex32,
 ) -> (Hex32, StorageChallenge) {
+  challenge_at(app, key, ticket, op_id, NOW).await
+}
+
+async fn challenge_at(
+  app: &Router,
+  key: &DeviceKey,
+  ticket: &EnrollmentTicket,
+  op_id: Hex32,
+  now: u64,
+) -> (Hex32, StorageChallenge) {
   let Reply::StorageChallenge {
     challenge_id,
     challenge,
-  } = ok(&message(app, key, ticket, &Message::StorageChallenge { op_id }).await)
+  } = ok(
+    &signed_at(
+      app,
+      key,
+      "POST",
+      &message_path(ticket),
+      json(&Message::StorageChallenge { op_id }),
+      now,
+    )
+    .await,
+  )
   else {
     panic!("expected challenge")
   };
@@ -617,7 +642,17 @@ async fn answer(
   ticket: &EnrollmentTicket,
   pair: &DeviceDkg,
 ) -> Message {
-  let (id, challenge) = challenge(app, key, ticket, op()).await;
+  answer_at(app, key, ticket, pair, NOW).await
+}
+
+async fn answer_at(
+  app: &Router,
+  key: &DeviceKey,
+  ticket: &EnrollmentTicket,
+  pair: &DeviceDkg,
+  now: u64,
+) -> Message {
+  let (id, challenge) = challenge_at(app, key, ticket, op(), now).await;
   check(id, &challenge, &pair.share, &pair.binding)
 }
 
@@ -724,16 +759,43 @@ async fn contribute(
   recipient: &DeviceKey,
   reshare: &Reshare,
 ) -> DeviceDkg {
-  let accepted = message(app, initiator, &reshare.ticket, &reshare.contribution).await;
+  contribute_at(app, initiator, recipient, reshare, NOW).await
+}
+
+async fn contribute_at(
+  app: &Router,
+  initiator: &DeviceKey,
+  recipient: &DeviceKey,
+  reshare: &Reshare,
+  now: u64,
+) -> DeviceDkg {
+  let path = message_path(&reshare.ticket);
+  let accepted = signed_at(
+    app,
+    initiator,
+    "POST",
+    &path,
+    json(&reshare.contribution),
+    now,
+  )
+  .await;
   let Reply::Accepted { pair_id } = ok(&accepted) else {
     panic!("expected accepted")
   };
   assert_eq!(
     accepted,
-    message(app, initiator, &reshare.ticket, &reshare.contribution).await
+    signed_at(
+      app,
+      initiator,
+      "POST",
+      &path,
+      json(&reshare.contribution),
+      now
+    )
+    .await
   );
   let bundle: NewDeviceBundle = ok(
-    &signed(
+    &signed_at(
       app,
       recipient,
       "GET",
@@ -742,6 +804,7 @@ async fn contribute(
         reshare.ticket.enrollment_id.as_str(),
       ),
       Vec::new(),
+      now,
     )
     .await,
   );

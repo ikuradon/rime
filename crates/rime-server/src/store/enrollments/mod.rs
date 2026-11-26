@@ -1,6 +1,10 @@
 mod activation;
 mod devices;
+mod kits;
+#[allow(dead_code, reason = "the publish transaction is implemented in P4b")]
+pub(in crate::store) mod publish;
 mod rounds;
+mod transfers;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -24,7 +28,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{CounterKind, Database, Device, Id, Operation, Scope, Store};
+use super::{CounterKind, CounterUpdate, Database, Device, Id, Operation, Scope, Store};
 use crate::kms::random;
 
 pub(super) use rounds::Rounds;
@@ -35,6 +39,8 @@ const GLOBAL_LIMIT: u32 = 256;
 const PENDING_RECORD: &str = "enrollment-pending";
 const ACTIVE_RECORD: &str = "enrollment-active";
 const SHARE: &str = "enrollment-share";
+const TRANSFER_RECORD: &str = "transfer-active";
+const TRANSFER_SHARE: &str = "transfer-share";
 const NONCE: &str = "enrollment-check";
 const LOAD: &str = "SELECT id, account_id, initiator, recipient, purpose, kind, phase,
   expires_at, source_pair, list_version, pair_id, challenge_id, step_hash, failures FROM enrollments";
@@ -54,9 +60,15 @@ pub(crate) enum EnrollmentRoute {
   Pending,
   Devices,
   Revoke(Id),
+  CancelRevoke(Id),
   Revocation,
   SetPush(PutPushSubscription),
   DeletePush,
+  Takeover(Id, rime_api::TakeoverRequest, Operation, String),
+  Transfers,
+  CancelTransfer(Id),
+  Transfer(Id),
+  CompleteTransfer(Id),
 }
 
 #[derive(Serialize)]
@@ -69,6 +81,9 @@ pub(crate) enum Reply {
   Devices(rime_api::DeviceList),
   Revoked(rime_api::RevokeDeviceResponse),
   Notice(rime_api::RevocationNotice),
+  Takeover(rime_api::TakeoverTicket),
+  Transfers(rime_api::TransferList),
+  Transfer(rime_api::TransferInfo),
   Empty,
 }
 
@@ -267,6 +282,18 @@ fn counter(db: &Connection, scope: Scope) -> Result<i64> {
   )
 }
 
+fn bump(db: &Connection, subject: Id, kind: CounterKind, value: Vec<u8>) -> Result<CounterUpdate> {
+  let scope = Scope { subject, kind };
+  let version = counter(db, scope)?
+    .checked_add(1)
+    .ok_or_else(|| anyhow::anyhow!("counter exhausted"))?;
+  Ok(CounterUpdate {
+    scope,
+    version,
+    value,
+  })
+}
+
 fn retry<T: DeserializeOwned>(
   db: &Connection,
   key: &Id,
@@ -296,6 +323,7 @@ impl Database {
     if self.in_safe_mode() {
       return reject(ErrorCode::Unavailable);
     }
+    self.expire_kit_revocations(now)?;
     if !matches!(
       route,
       EnrollmentRoute::Revoke(_) | EnrollmentRoute::Revocation
@@ -309,6 +337,17 @@ impl Database {
     if device == Device::Revoked && !matches!(route, EnrollmentRoute::Revocation) {
       return reject(ErrorCode::Forbidden);
     }
+    if !matches!(route, EnrollmentRoute::Revocation)
+      && self.scopes_closed(&[Scope {
+        subject: account(&self.main, &key)?,
+        kind: CounterKind::Account,
+      }])?
+    {
+      return reject(ErrorCode::Unavailable);
+    }
+    if device == Device::RevocationPending && !self.pending_kit_route(key, &route)? {
+      return reject(ErrorCode::Forbidden);
+    }
     match route {
       EnrollmentRoute::Start(request, operation) => self
         .start_enrollment(key, device, request, &operation, now)
@@ -318,19 +357,52 @@ impl Database {
         .map(Reply::Message),
       EnrollmentRoute::Bundle(id) => self.new_device_bundle(key, id, now).map(Reply::Bundle),
       EnrollmentRoute::Pending => self.pending_enrollments(&key, now).map(Reply::Pending),
-      EnrollmentRoute::Devices if device == Device::Active => {
+      EnrollmentRoute::Devices if matches!(device, Device::Active | Device::RevocationPending) => {
         self.list_devices(&key).map(Reply::Devices)
       }
-      EnrollmentRoute::Revoke(target) if device == Device::Active => {
+      EnrollmentRoute::Revoke(target)
+        if device == Device::Active || target == key && device == Device::RevocationPending =>
+      {
         self.revoke_device(key, target, now).map(Reply::Revoked)
+      }
+      EnrollmentRoute::CancelRevoke(target)
+        if device == Device::Active || target == key && device == Device::RevocationPending =>
+      {
+        self.cancel_kit_revocation(key, target, now)?;
+        Ok(Reply::Empty)
       }
       EnrollmentRoute::Revocation if device == Device::Revoked => {
         self.revocation_notice(&key).map(Reply::Notice)
       }
       EnrollmentRoute::SetPush(push) => self.update_push(&key, Some(push.subscription)),
       EnrollmentRoute::DeletePush => self.update_push(&key, None),
+      EnrollmentRoute::Takeover(id, request, operation, origin) => self
+        .takeover(key, id, &request, &operation, &origin, now)
+        .map(Reply::Takeover),
+      EnrollmentRoute::Transfers if device == Device::Active => {
+        self.transfers(&key).map(Reply::Transfers)
+      }
+      EnrollmentRoute::CancelTransfer(id) if device == Device::Active => {
+        self.cancel_transfer(&key, &id, now).map(Reply::Transfer)
+      }
+      EnrollmentRoute::Transfer(id) => self
+        .enrollment_transfer(&key, &id, now, false)
+        .map(Reply::Transfer),
+      EnrollmentRoute::CompleteTransfer(id) => self
+        .enrollment_transfer(&key, &id, now, true)
+        .map(Reply::Transfer),
       _ => reject(ErrorCode::Forbidden),
     }
+  }
+
+  pub(in crate::store) fn maintain_enrollment_state(&mut self, now: u64) -> Result<()> {
+    if self.in_safe_mode() {
+      return Ok(());
+    }
+    self.reconcile_intents()?;
+    self.expire_kit_revocations(now)?;
+    self.expire_enrollments(now)?;
+    self.maintain_transfers(now)
   }
 
   pub(in crate::store) fn expire_enrollments(&mut self, now: u64) -> Result<()> {
@@ -409,7 +481,10 @@ impl Database {
     operation: &Operation,
     now: u64,
   ) -> Result<EnrollmentTicket> {
-    if !matches!(device, Device::Creator | Device::Active) {
+    if !matches!(
+      device,
+      Device::Creator | Device::Active | Device::RevocationPending
+    ) {
       return reject(ErrorCode::Forbidden);
     }
     let account = account(&self.main, &key)?;
@@ -465,17 +540,17 @@ impl Database {
         new_device_name,
         new_device_kind,
         known_shares_digest,
-      } if device == Device::Active && new_device_kind == DeviceKind::Browser => {
+      } if matches!(device, Device::Active | Device::RevocationPending) => {
         self.enrollment_rounds.require_capacity()?;
         row.kind = Kind::Reshare;
         row.purpose = purpose;
         row.recipient = new_device_key.to_bytes();
         row.source = Some(source_pair.to_bytes());
         row.version = devices::purpose_version(&self.main, &account, purpose)?;
-        self.validate_recipient(&row, &new_device_name, now)?;
+        self.validate_recipient(&row, &new_device_name, new_device_kind, now)?;
         let (start, state) =
           self.begin_reshare(&row, source_pair.to_bytes(), known_shares_digest.to_bytes())?;
-        (start, Some(state), Some(new_device_name))
+        (start, Some(state), Some((new_device_name, new_device_kind)))
       }
       _ => return reject(ErrorCode::Forbidden),
     };
@@ -490,7 +565,16 @@ impl Database {
       expires_at: row.expires,
       start,
     };
-    self.insert_enrollment(&row, &ticket, &op, operation, new_device.as_deref(), now)?;
+    self.insert_enrollment(
+      &row,
+      &ticket,
+      &op,
+      operation,
+      new_device
+        .as_ref()
+        .map(|(name, kind)| (name.as_str(), *kind)),
+      now,
+    )?;
     if let Some(state) = memory {
       self
         .enrollment_rounds
@@ -499,13 +583,34 @@ impl Database {
     Ok(ticket)
   }
 
-  fn validate_recipient(&self, row: &Enrollment, name: &str, now: u64) -> Result<()> {
+  fn validate_recipient(
+    &self,
+    row: &Enrollment,
+    name: &str,
+    kind: DeviceKind,
+    now: u64,
+  ) -> Result<()> {
     if name.is_empty() || name.len() > 256 {
       return reject(ErrorCode::BadRequest);
     }
+    if kind == DeviceKind::RecoveryKit {
+      self.check_kit_generation_scope(row.account)?;
+    }
+    kits::admit(&self.main, row, kind, now)?;
     match self.device(&row.recipient, now)? {
       Device::Unknown => Ok(()),
-      Device::Enrolling if account(&self.main, &row.recipient)? == row.account => Ok(()),
+      Device::Enrolling
+        if account(&self.main, &row.recipient)? == row.account
+          && kits::kind(&self.main, &row.recipient)? == kind =>
+      {
+        if kind == DeviceKind::RecoveryKit && self.main.query_row(
+          "SELECT EXISTS (SELECT 1 FROM enrollments WHERE recipient = ?1 AND phase <> 'closed' AND initiator <> ?2)",
+          params![row.recipient, row.initiator], |r| r.get::<_, bool>(0),
+        )? {
+          return reject(ErrorCode::Conflict);
+        }
+        Ok(())
+      }
       _ => reject(ErrorCode::Forbidden),
     }
   }
@@ -558,38 +663,57 @@ impl Database {
     ticket: &EnrollmentTicket,
     op: &Id,
     operation: &Operation,
-    new_device: Option<&str>,
+    new_device: Option<(&str, DeviceKind)>,
     now: u64,
   ) -> Result<()> {
-    let tx = self.main.transaction()?;
-    if let Some(name) = new_device {
-      tx.execute(
-        "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
-         VALUES (?1, ?2, ?3, ?4, 0, 'enrolling') ON CONFLICT (device_key) DO NOTHING",
-        params![row.recipient, row.account, name, now],
+    let generation = if matches!(new_device, Some((_, DeviceKind::RecoveryKit)))
+      && kits::generation(&self.main, &row.recipient)?.is_none()
+    {
+      Some(bump(
+        &self.main,
+        row.account,
+        CounterKind::KitGeneration,
+        Vec::new(),
+      )?)
+    } else {
+      None
+    };
+    let write = |tx: &Connection| {
+      if let Some((name, _)) = new_device {
+        tx.execute(
+        "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state, kit_generation)
+         VALUES (?1, ?2, ?3, ?4, 0, 'enrolling', ?5) ON CONFLICT (device_key) DO NOTHING",
+        params![row.recipient, row.account, name, now, generation.as_ref().map(|update| update.version)],
       )?;
-      // A fresh counterpart started before the deadline replaces the
-      // interrupted attempt. Expiration already ran before this start.
-      tx.execute(
-        "UPDATE enrollments SET interrupted_counterpart_expires_at = NULL
+        // A fresh counterpart started before the deadline replaces the
+        // interrupted attempt. Expiration already ran before this start.
+        tx.execute(
+          "UPDATE enrollments SET interrupted_counterpart_expires_at = NULL
          WHERE recipient = ?1 AND purpose <> ?2 AND phase = 'active'
          AND interrupted_counterpart_expires_at IS NOT NULL",
-        params![row.recipient, purpose_name(row.purpose)],
-      )?;
-    }
-    let kind = match row.kind {
-      Kind::Dkg => "dkg",
-      Kind::Import => "import",
-      Kind::Reshare => "reshare",
-    };
-    tx.execute(
+          params![row.recipient, purpose_name(row.purpose)],
+        )?;
+      }
+      let kind = match row.kind {
+        Kind::Dkg => "dkg",
+        Kind::Import => "import",
+        Kind::Reshare => "reshare",
+      };
+      tx.execute(
       "INSERT INTO enrollments (id, account_id, initiator, recipient, purpose, kind, phase, expires_at,
        source_pair, list_version, ticket) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'protocol', ?7, ?8, ?9, ?10)",
       params![row.id, row.account, row.initiator, row.recipient, purpose_name(row.purpose),
         kind, row.expires, row.source, row.version, serde_json::to_vec(ticket)?],
     )?;
-    remember(&tx, &row.initiator, op, operation, &row.id)?;
-    tx.commit()?;
+      remember(tx, &row.initiator, op, operation, &row.id)
+    };
+    if let Some(update) = generation.as_ref() {
+      self.tracked(std::slice::from_ref(update), |tx| write(tx))?;
+    } else {
+      let tx = self.main.transaction()?;
+      write(&tx)?;
+      tx.commit()?;
+    }
     Ok(())
   }
 
@@ -638,6 +762,9 @@ impl Database {
     if self.scopes_closed(&row.scopes())? {
       return reject(ErrorCode::Unavailable);
     }
+    if row.kind == Kind::Reshare && kits::generation(&self.main, &row.recipient)?.is_some() {
+      self.check_kit_generation_scope(row.account)?;
+    }
     let status = Registry {
       local: &self.local,
       row,
@@ -648,6 +775,9 @@ impl Database {
       || (row.phase != Phase::Active && (status.enrollment_cancelled || status.source_revoked))
     {
       return reject(ErrorCode::EnrollmentClosed);
+    }
+    if row.phase != Phase::Active {
+      kits::check_source(&self.main, &self.local, row, now)?;
     }
     Ok(())
   }
@@ -725,7 +855,7 @@ impl Database {
           purpose: row.purpose,
           bundle_ready: row.phase == Phase::Pending,
           expires_at: row.expires,
-          kit_generation: None,
+          kit_generation: kits::generation(&self.main, key)?,
         });
       }
     }
@@ -824,12 +954,31 @@ fn close(db: &Connection, id: &Id) -> Result<()> {
     [id],
   )?;
   db.execute(
-    "DELETE FROM sealed_records WHERE id = ?1 AND purpose IN (?2, ?3, ?4)",
-    params![id, PENDING_RECORD, ACTIVE_RECORD, SHARE],
+    "UPDATE transfers SET state = 'expired' WHERE enrollment_id = ?1 AND state = 'pending'",
+    [id],
+  )?;
+  db.execute(
+    "DELETE FROM sealed_records WHERE id = ?1 AND purpose IN (?2, ?3, ?4, ?5, ?6)",
+    params![
+      id,
+      PENDING_RECORD,
+      ACTIVE_RECORD,
+      SHARE,
+      TRANSFER_RECORD,
+      TRANSFER_SHARE
+    ],
   )?;
   db.execute(
     "DELETE FROM nonce_refs WHERE target = ?1 AND purpose = ?2",
     params![id, NONCE],
+  )?;
+  Ok(())
+}
+
+fn delete_pending_records(db: &Connection, id: &Id) -> Result<()> {
+  db.execute(
+    "DELETE FROM sealed_records WHERE id = ?1 AND purpose IN (?2, ?3, ?4)",
+    params![id, PENDING_RECORD, TRANSFER_RECORD, TRANSFER_SHARE],
   )?;
   Ok(())
 }
