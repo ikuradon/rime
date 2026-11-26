@@ -23,7 +23,7 @@ use crate::sync::{
   self, CheckpointDraft, CheckpointTrust, EpochKeys, OpenedCheckpoint, Provisional, RecordDraft,
   SealedCheckpoint, TrustAnchor,
 };
-use crate::sync::{RecoveryEvidence, RecoveryFacts, RecoveryGrant, RecoveryRegistry};
+use crate::sync::{MemberRoles, PublishRegistry, RecoveryEvidence, RecoveryFacts, RecoveryGrant};
 use crate::wire::Wire;
 
 fn genesis() -> SyncHead {
@@ -364,6 +364,7 @@ fn the_author_s_member_list_decides() {
     Err(Error::Sync(
       "the author's members differ from the fetched wraps"
         | "a publisher or recoverer is not a member"
+        | "wraps differ from the author's"
     ))
   ));
   // An extra wrap for a stranger, sealed by someone else and relabelled as
@@ -1298,16 +1299,35 @@ fn record(author: &DeviceKey, keys: &EpochKeys, after: &SyncHead, text: &[u8]) -
   append(author, keys, after, vec![], text)
 }
 
-/// The server's registry of recovery enrollments, in memory.
-#[derive(Default)]
-struct Recoveries(HashMap<[u8; 32], RecoveryFacts>);
+/// The server's registry (recovery enrollments, member roles), in memory.
+#[derive(Clone, Default)]
+struct Recoveries(HashMap<[u8; 32], RecoveryFacts>, MemberRoles);
 
-impl RecoveryRegistry for Recoveries {
+impl Recoveries {
+  /// The roles of the current member version.
+  fn with_roles(mut self, browsers: &[PublicKey], kits: &[PublicKey]) -> Self {
+    self.1 = MemberRoles {
+      browsers: browsers.to_vec(),
+      kits: kits.to_vec(),
+    };
+    self
+  }
+}
+
+impl PublishRegistry for Recoveries {
   fn recovery(
     &self,
     enrollment_id: &[u8; 32],
   ) -> Result<Option<RecoveryFacts>, crate::reshare::LookupError> {
     Ok(self.0.get(enrollment_id).copied())
+  }
+
+  fn roles(
+    &self,
+    _account: &[u8; 32],
+    _member_version: u64,
+  ) -> Result<MemberRoles, crate::reshare::LookupError> {
+    Ok(self.1.clone())
   }
 }
 
@@ -1436,6 +1456,7 @@ fn a_device_recovered_by_a_kit_publishes_and_old_anchors_accept_it() {
   // The recovery onto N, then the grant (the kit then revokes itself).
   let mut registry = Recoveries::default();
   let evidence = recover(&kit_shares, kk, account, kn, &mut registry);
+  let registry = registry.with_roles(&[kn], &[ko]);
   let grant = sync::grant_recovery(
     &kit,
     &kit_anchor,
@@ -1607,6 +1628,7 @@ fn a_grant_rests_on_a_completed_recovery() {
   let shares = kit_pairs();
   let mut registry = Recoveries::default();
   let evidence = recover(&shares, kk, account, kn, &mut registry);
+  let registry = registry.with_roles(&[kn], &[]);
   let grant =
     sync::grant_recovery(&kit, &anchor, own_pairs(&shares), &evidence, &mut OsRng).unwrap();
   let candidate = publish_with(
@@ -1676,7 +1698,7 @@ fn a_grant_rests_on_a_completed_recovery() {
 
   // The server refuses what its registry does not back.
   let refuse = |change: &dyn Fn(&mut Recoveries)| {
-    let mut r = Recoveries(registry.0.clone());
+    let mut r = registry.clone();
     change(&mut r);
     server(&r).unwrap_err()
   };
@@ -1981,6 +2003,7 @@ fn server_and_readers_refuse_the_same_grants() {
   let shares = kit_pairs();
   let mut registry = Recoveries::default();
   let evidence = recover(&shares, kk, account, kn, &mut registry);
+  let registry = registry.with_roles(&[kn], &[kr]);
   let grant =
     sync::grant_recovery(&kit, &anchor, own_pairs(&shares), &evidence, &mut OsRng).unwrap();
   let refused_everywhere = |c: &SealedCheckpoint, why: &str| {
@@ -2105,4 +2128,219 @@ fn server_and_readers_refuse_the_same_grants() {
       .is_err()
     );
   }
+}
+
+/// Re-review of PR #10 (8077e15), (A) 2: a reader that cannot open the
+/// epoch checks the wraps it fetched against the root the author signed,
+/// not only against the server's `CheckpointInfo`: a wrap set with the
+/// grantor's wrap removed, with the count and the claimed root changed to
+/// match, does not follow.
+#[test]
+fn follow_checks_the_wraps_against_the_signed_root() {
+  let account = rand32();
+  let d1 = DeviceKey::generate(&mut OsRng);
+  let d2 = DeviceKey::generate(&mut OsRng);
+  let outsider = DeviceKey::generate(&mut OsRng).public_key();
+  let (k1, k2) = (d1.public_key(), d2.public_key());
+  let anchor = TrustAnchor::first(account, k1);
+  let e1 = publish(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    &[k1, k2, outsider],
+    &[k1, k2],
+    b"e1",
+  );
+  let info = info_of(&e1);
+  anchor
+    .follow(&e1.header, &info, &e1.parts, &e1.wraps)
+    .unwrap();
+  // Drop one recipient's wrap; the server's claimed root and count follow.
+  let fewer: Vec<SyncKeyWrap> = e1
+    .wraps
+    .iter()
+    .filter(|w| w.recipient_key.to_bytes() != outsider.to_bytes())
+    .cloned()
+    .collect();
+  let mut claimed = info.clone();
+  claimed.wrap_count = 2;
+  claimed.wraps_root = Hex32::from_bytes(&rime_api::wraps_root(&fewer));
+  assert!(matches!(
+    anchor.follow(&e1.header, &claimed, &e1.parts, &fewer),
+    Err(Error::Sync("wraps differ from the author's"))
+  ));
+}
+
+/// Re-review of PR #10 (8077e15), (A) 1: the server checks the new epoch's
+/// role lists against its registry (M1–M3): a candidate whose recipients
+/// are right but whose roles are swapped (a kit as a publisher, a browser
+/// as a recoverer), one that drops a kit that can recover, and one with an
+/// extra recipient are refused; the right lists pass.
+#[test]
+fn the_server_checks_the_roles_against_its_registry() {
+  let account = rand32();
+  let d1 = DeviceKey::generate(&mut OsRng);
+  let d2 = DeviceKey::generate(&mut OsRng);
+  let kit = DeviceKey::generate(&mut OsRng);
+  let kit2 = DeviceKey::generate(&mut OsRng);
+  let (k1, k2, kk, kk2) = (
+    d1.public_key(),
+    d2.public_key(),
+    kit.public_key(),
+    kit2.public_key(),
+  );
+  let anchor = TrustAnchor::first(account, k1);
+  let registry = Recoveries::default().with_roles(&[k1, k2], &[kk, kk2]);
+  let check = |c: &SealedCheckpoint| {
+    anchor.check_publish(
+      &genesis(),
+      &c.header,
+      &info_of(c),
+      &c.parts,
+      &c.wraps,
+      &registry,
+    )
+  };
+  let members = [k1, k2, kk, kk2];
+  let right = publish_with(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    (&members, &[k1, k2], &[kk, kk2]),
+    None,
+    b"ok",
+  );
+  check(&right).unwrap();
+  // A kit listed as a publisher (P1 would let it author the next epoch).
+  let kit_publishes = publish_with(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    (&members, &[k1, k2, kk], &[kk2]),
+    None,
+    b"x",
+  );
+  assert!(matches!(
+    check(&kit_publishes),
+    Err(Error::Sync("the publishers are not the active browsers"))
+  ));
+  // A browser listed as a recoverer instead of a publisher.
+  let browser_recovers = publish_with(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    (&members, &[k1], &[k2, kk, kk2]),
+    None,
+    b"x",
+  );
+  assert!(check(&browser_recovers).is_err());
+  // A kit that can recover is left out of the recoverers.
+  let kit_dropped = publish_with(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    (&members, &[k1, k2], &[kk]),
+    None,
+    b"x",
+  );
+  assert!(matches!(
+    check(&kit_dropped),
+    Err(Error::Sync(
+      "the recoverers are not the kits that can recover"
+    ))
+  ));
+  // A recipient the registry does not know, or one it knows left out.
+  let stranger = DeviceKey::generate(&mut OsRng).public_key();
+  let extra = publish_with(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    (&[k1, k2, kk, kk2, stranger], &[k1, k2], &[kk, kk2]),
+    None,
+    b"x",
+  );
+  assert!(matches!(
+    check(&extra),
+    Err(Error::Sync("the recipients are not the members"))
+  ));
+  let missing = publish_with(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    (&[k1, k2, kk], &[k1, k2], &[kk]),
+    None,
+    b"x",
+  );
+  assert!(check(&missing).is_err());
+}
+
+/// A grant is never ignored: a previous publisher that attaches a grant
+/// it does not satisfy is refused, by the server and by readers.
+#[test]
+fn an_extra_grant_is_not_ignored() {
+  let account = rand32();
+  let d1 = DeviceKey::generate(&mut OsRng);
+  let kit = DeviceKey::generate(&mut OsRng);
+  let n = DeviceKey::generate(&mut OsRng);
+  let (k1, kk, kn) = (d1.public_key(), kit.public_key(), n.public_key());
+  let e1 = publish_with(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    (&[k1, kk], &[k1], &[kk]),
+    None,
+    b"e1",
+  );
+  let anchor = e1.anchor();
+  let shares = kit_pairs();
+  let mut registry = Recoveries::default();
+  let evidence = recover(&shares, kk, account, kn, &mut registry);
+  let grant =
+    sync::grant_recovery(&kit, &anchor, own_pairs(&shares), &evidence, &mut OsRng).unwrap();
+  // D1 (a previous publisher) publishes with N's grant attached.
+  let with_grant = unchecked(&d1, account, 2, anchor.head(), (&[k1], &[k1], &[]), &grant);
+  let info = info_of(&with_grant);
+  let registry = registry.with_roles(&[k1], &[]);
+  assert!(
+    anchor
+      .check_publish(
+        anchor.head(),
+        &with_grant.header,
+        &info,
+        &with_grant.parts,
+        &with_grant.wraps,
+        &registry
+      )
+      .is_err()
+  );
+  assert!(
+    anchor
+      .follow(
+        &with_grant.header,
+        &info,
+        &with_grant.parts,
+        &with_grant.wraps
+      )
+      .is_err()
+  );
+  // Without the grant, the same author is an ordinary publisher.
+  let plain = publish(&d1, account, 2, anchor.head(), &[k1], &[k1], b"e2");
+  anchor
+    .check_publish(
+      anchor.head(),
+      &plain.header,
+      &info_of(&plain),
+      &plain.parts,
+      &plain.wraps,
+      &registry,
+    )
+    .unwrap();
 }
