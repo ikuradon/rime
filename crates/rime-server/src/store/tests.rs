@@ -13,6 +13,8 @@ use rime_api::{CreateAccountRequest, ErrorCode, Hex32, Registration};
 use super::{accounts::operation_result, *};
 use crate::kms::{Binding, KeyProvider, RETENTION_SECONDS, envelope_version, with_key_checkpoint};
 
+mod jobs;
+
 const TARGET: Id = [11; 32];
 const DEVICE: Id = [12; 32];
 const SECRET: &[u8] = b"synthetic unwrapped server share kept out of SQLite";
@@ -189,6 +191,9 @@ fn crash_worker() {
     .unwrap();
   } else if stage.starts_with("restore_") {
     assert!(db.confirm_restore().unwrap());
+  } else if stage == "job_t1" {
+    let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
+    jobs::crash_after_job_t1(&mut db, id);
   } else if stage.contains("nonce") {
     let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
     db.consume_nonce(&TARGET, PURPOSE, &id, &guard(None))
@@ -272,7 +277,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
   let files = Files::new();
   {
     let db = files.open();
-    for (connection, migrations) in [(&db.main, 4), (&db.local, 2)] {
+    for (connection, migrations) in [(&db.main, 5), (&db.local, 3)] {
       let journal: String = connection
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .unwrap();
@@ -291,7 +296,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     )
     .is_err()
   );
-  assert_eq!(count(&db.main, "schema_migrations"), 4);
+  assert_eq!(count(&db.main, "schema_migrations"), 5);
   migrate(&mut db.main, &[(3, "CREATE TABLE partial (foo INTEGER);")]).unwrap();
   migrate(
     &mut db.main,
@@ -301,7 +306,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     ],
   )
   .unwrap();
-  assert_eq!(count(&db.main, "schema_migrations"), 6);
+  assert_eq!(count(&db.main, "schema_migrations"), 7);
   let id = db.id;
   drop(db);
   assert_eq!(files.open().id, id);
@@ -753,7 +758,7 @@ fn nonce_writer_migration_closes_attempts_without_a_shutdown_record() {
   let current = guard(db.nonce_epoch().unwrap());
   assert!(current.epoch.is_some());
   assert!(db.consume_nonce(&TARGET, PURPOSE, &id, &current).is_err());
-  assert_eq!(count(&db.local, "schema_migrations"), 2);
+  assert_eq!(count(&db.local, "schema_migrations"), 3);
 }
 
 #[test]

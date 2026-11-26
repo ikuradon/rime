@@ -2,6 +2,7 @@
 
 mod accounts;
 mod enrollments;
+pub mod jobs;
 mod recovery;
 mod secrets;
 
@@ -202,10 +203,12 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (100, include_str!("migrations/0100-main.sql")),
   (101, include_str!("migrations/0101-main.sql")),
   (200, include_str!("migrations/0200-main.sql")),
+  (300, include_str!("migrations/0300-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),
   (2, include_str!("migrations/0002-local.sql")),
+  (300, include_str!("migrations/0300-local.sql")),
 ];
 
 impl Database {
@@ -256,6 +259,7 @@ impl Database {
     db.reconcile()?;
     db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;
+    db.close_interrupted_job_leases()?;
     Ok(db)
   }
 

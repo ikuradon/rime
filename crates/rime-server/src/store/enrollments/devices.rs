@@ -447,6 +447,7 @@ impl Revocation {
     if release && changed[0] {
       release_user_key(tx, &mark.account)?;
     }
+    super::super::jobs::revoke_leases(tx, mark)?;
     if mark.pair.is_none() {
       if let Some((version, envelope)) = &self.snapshot {
         secrets::put_envelope(tx, &mark.device, REVOKE_PUSH, envelope)?;

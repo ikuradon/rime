@@ -201,6 +201,7 @@ impl Database {
       "UPDATE store_state SET nonce_epoch = ?1 WHERE singleton = 1",
       [epoch],
     )?;
+    super::jobs::invalidate_leases(&tx)?;
     tx.execute("DELETE FROM nonce_refs", [])?;
     tx.commit()?;
     self.local.execute("DELETE FROM secret_nonces", [])?;
@@ -311,6 +312,17 @@ impl Database {
     id: &Id,
     guard: &NonceGuard,
   ) -> Result<Zeroizing<Vec<u8>>> {
+    self.consume_nonce_with(target, purpose, id, guard, |_| Ok(()))
+  }
+
+  pub(super) fn consume_nonce_with(
+    &mut self,
+    target: &Id,
+    purpose: &str,
+    id: &Id,
+    guard: &NonceGuard,
+    record: impl FnOnce(&Transaction<'_>) -> Result<()>,
+  ) -> Result<Zeroizing<Vec<u8>>> {
     self.check_nonce_guard(guard)?;
     let matches = self.main.query_row(
       "SELECT EXISTS (SELECT 1 FROM nonce_refs
@@ -325,17 +337,23 @@ impl Database {
     #[cfg(test)]
     self.at("nonce_local_committed");
 
-    let changed = self.main.execute(
-      "UPDATE nonce_refs SET consumed = 1 WHERE target = ?1 AND purpose = ?2 AND nonce_id = ?3 AND consumed = 0",
-      params![target, purpose, id],
-    );
-    if !matches!(deleted, Ok(Some(_))) && !matches!(changed, Ok(1)) {
+    let recorded = (|| -> Result<()> {
+      let tx = self.main.transaction()?;
+      let changed = tx.execute(
+        "UPDATE nonce_refs SET consumed = 1 WHERE target = ?1 AND purpose = ?2 AND nonce_id = ?3 AND consumed = 0",
+        params![target, purpose, id],
+      )?;
+      ensure!(changed == 1, "nonce attempt is closed");
+      record(&tx)?;
+      tx.commit()?;
+      Ok(())
+    })();
+    if !matches!(deleted, Ok(Some(_))) && recorded.is_err() {
       self.nonce_writer = NonceWriter::ResetRequired;
     }
-    let changed = changed?;
+    recorded?;
     #[cfg(test)]
     self.at("nonce_main_committed");
-    ensure!(changed == 1, "nonce attempt is closed");
     let envelope = deleted?.context("nonce attempt is closed")?;
     self.keys.open(
       Binding {
