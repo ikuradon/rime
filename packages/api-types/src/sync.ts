@@ -57,14 +57,44 @@ export interface SyncKeyWrap {
   sealed: B64;
 }
 
-/** `POST /v1/sync/epochs`: the next epoch for exactly `member_version`, with its checkpoint. */
+/** Most decoded bytes of one `EpochPart.data`. */
+export const MAX_EPOCH_PART_BYTES = 40 * 1024;
+/** Most tags in one `EpochPart`. */
+export const MAX_EPOCH_PART_TAGS = 256;
+/** Most parts of one checkpoint. */
+export const MAX_EPOCH_PARTS = 4096;
+
+/** `POST /v1/sync/epochs/{epoch}/parts`: one staged part of the next checkpoint. */
+export interface EpochPart {
+  epoch: number;
+  member_version: number;
+  base: SyncHead;
+  index: number;
+  total: number;
+  data: B64;
+  /** One-time tags carried over, re-made with the new tag key. */
+  unique_tags: Hex32[];
+}
+
+export interface EpochPartAccepted {
+  received: number;
+  missing: number[];
+}
+
+/**
+ * `POST /v1/sync/epochs`: publish once every part is staged; checked and switched in one
+ * transaction (head still `base`, member set, wraps, part hashes, tags).
+ */
 export interface PublishEpoch {
   op_id: Hex32;
   epoch: number;
   member_version: number;
+  base: SyncHead;
+  /** Active browsers and kits that can still recover the account. */
   wraps: SyncKeyWrap[];
-  /** First record of the epoch: full state and live one-time tags under the new tag key. */
-  checkpoint: SyncRecord;
+  part_hashes: Hex32[];
+  /** Header of the checkpoint record (`ciphertext_hash` over the parts in order). */
+  checkpoint: SyncRecordHeader;
 }
 
 /** `GET /v1/sync/keys/self`: this device's wraps. */

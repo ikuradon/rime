@@ -130,10 +130,56 @@ pub struct SyncKeyWrap {
   pub sealed: B64,
 }
 
-/// `POST /v1/sync/epochs`: publish the next epoch, sealed to every active
-/// device of `member_version` (exactly that set, or `conflict`), together
-/// with the checkpoint record that opens it (`docs/architecture.md`
-/// 4.4.5).
+/// Most bytes of one [`EpochPart::data`] (decoded), so that a part fits the
+/// 64 KiB request body.
+pub const MAX_EPOCH_PART_BYTES: usize = 40 * 1024;
+/// Most tags in one [`EpochPart`].
+pub const MAX_EPOCH_PART_TAGS: usize = 256;
+/// Most parts of one checkpoint.
+pub const MAX_EPOCH_PARTS: u32 = 4096;
+
+/// `POST /v1/sync/epochs/{epoch}/parts`: one part of the next epoch's
+/// checkpoint, staged on the server and not yet visible. Parts may come in
+/// any order and be sent again (same index and same data is a no-op). They
+/// are dropped if the epoch is not published within an hour.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpochPart {
+  /// The new epoch.
+  pub epoch: u64,
+  /// The member set it is for.
+  pub member_version: u64,
+  /// The log head the checkpoint is taken at.
+  pub base: SyncHead,
+  /// Position, from 0.
+  pub index: u32,
+  /// Number of parts.
+  pub total: u32,
+  /// A slice of the encrypted checkpoint (at most
+  /// [`MAX_EPOCH_PART_BYTES`]).
+  pub data: B64,
+  /// One-time tags carried over into the new epoch, re-made with its tag
+  /// key (at most [`MAX_EPOCH_PART_TAGS`]).
+  pub unique_tags: Vec<Hex32>,
+}
+
+/// Answer to [`EpochPart`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpochPartAccepted {
+  /// Parts of this epoch staged so far.
+  pub received: u32,
+  /// Indexes still missing.
+  pub missing: Vec<u32>,
+}
+
+/// `POST /v1/sync/epochs`: publish the next epoch once every part of its
+/// checkpoint is staged. The server checks, in one transaction, that the
+/// epoch is current + 1, `member_version` is the current member set and the
+/// wraps cover exactly it, the log head is still `base`, every part is
+/// there with the listed hash, and no carried-over tag collides; then the
+/// checkpoint becomes record `base.seq + 1` of the new epoch and appends
+/// resume. Until then nothing is appended (`docs/architecture.md` 4.4.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishEpoch {
@@ -143,11 +189,18 @@ pub struct PublishEpoch {
   pub epoch: u64,
   /// The member set it is sealed to.
   pub member_version: u64,
-  /// One wrap per active device of `member_version`.
+  /// The head the checkpoint was taken at.
+  pub base: SyncHead,
+  /// One wrap per member of `member_version` (active browsers and
+  /// recovery kits that can still recover the account).
   pub wraps: Vec<SyncKeyWrap>,
-  /// The checkpoint: the first record of the new epoch (full state and
-  /// the live one-time tags re-made with the new tag key).
-  pub checkpoint: SyncRecord,
+  /// SHA-256 of each staged part's data, in order.
+  pub part_hashes: Vec<Hex32>,
+  /// The checkpoint's header: `seq` = `base.seq + 1`, `prev_hash` =
+  /// `base.hash`, `ciphertext_hash` = SHA-256 over the parts' data in
+  /// order, `unique_tags` empty (the parts carry them), signed by the
+  /// author.
+  pub checkpoint: SyncRecordHeader,
 }
 
 /// `GET /v1/sync/keys/self`: this device's wraps of every epoch it is a

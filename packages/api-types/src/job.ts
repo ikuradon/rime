@@ -135,7 +135,7 @@ export interface OutboundJob {
   sync_head: number;
 }
 
-/** `logout`: permissions dropped, events still delivered. `block`: events dropped. */
+/** `logout`: permissions dropped before the ack, events still delivered. `block`: events dropped. */
 export type SessionEnd = "logout" | "block";
 
 /** `POST /v1/jobs/{job_id}/complete`. */

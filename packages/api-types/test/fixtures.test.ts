@@ -23,7 +23,8 @@ import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, test } from "vite-plus/test";
 
 import { invalid } from "./examples/invalid.ts";
-import { extra, minimal, single } from "./examples/single.ts";
+import { extra } from "./examples/extra.ts";
+import { minimal, single } from "./examples/single.ts";
 import { enums, unions } from "./examples/unions.ts";
 
 const dir = new URL("../fixtures/", import.meta.url);

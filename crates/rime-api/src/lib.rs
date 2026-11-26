@@ -62,8 +62,9 @@ pub use session::{
   ClientSession, ClientSessionList, ClientState, EndSessionRequest, StartSessionRequest,
 };
 pub use sync::{
-  AppendSyncRecord, AppendSyncReply, PublishEpoch, SyncHead, SyncKeyWrap, SyncKeyWraps, SyncRecord,
-  SyncRecordHeader, SyncRecords,
+  AppendSyncRecord, AppendSyncReply, EpochPart, EpochPartAccepted, MAX_EPOCH_PART_BYTES,
+  MAX_EPOCH_PART_TAGS, MAX_EPOCH_PARTS, PublishEpoch, SyncHead, SyncKeyWrap, SyncKeyWraps,
+  SyncRecord, SyncRecordHeader, SyncRecords,
 };
 
 /// Version of the HTTP API; every path starts with `/v{API_VERSION}`.

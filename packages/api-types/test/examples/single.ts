@@ -204,9 +204,21 @@ export const single = {
     op_id: id,
     epoch: 3,
     member_version: 7,
+    base: { seq: 18, hash: id },
     wraps: [{ epoch: 3, recipient_key: k3, sender_key: k1, sealed: blob }],
-    checkpoint: syncRecord,
+    part_hashes: [pair, pair],
+    checkpoint: { ...syncRecord.header, seq: 19, epoch: 3, unique_tags: [] },
   } satisfies api.PublishEpoch,
+  EpochPart: {
+    epoch: 3,
+    member_version: 7,
+    base: { seq: 18, hash: id },
+    index: 0,
+    total: 2,
+    data: blob,
+    unique_tags: [pair],
+  } satisfies api.EpochPart,
+  EpochPartAccepted: { received: 1, missing: [1] } satisfies api.EpochPartAccepted,
   JobOutcome: {
     job_id: id,
     state: "open",
@@ -269,30 +281,4 @@ export const minimal = {
   } satisfies api.JobClaim,
   JobCompletion: { ...single.JobCompletion, session: {} } satisfies api.JobCompletion,
   JobOutcome: { job_id: id, state: "closed", session_applied: false } satisfies api.JobOutcome,
-};
-
-/** Further positive forms of a type, as `<Type>.<case>.json`. */
-export const extra = {
-  // Already signed by an earlier lease: the event, no commitment.
-  "JobClaim.after_sign": {
-    job_id: id,
-    lease: single.JobClaim.lease,
-    deadline: 1_790_000_120,
-    request: single.JobClaim.request,
-    signer_pair: pair,
-    signer_ecdh: blob,
-    signer_commitment: blob,
-    user_pair: pair,
-    progress: { user_signature: { event_id: id, sig }, ecdh_peer: k3 },
-    client_generation: 3,
-    sync_head: 17,
-  } satisfies api.JobClaim,
-  // An approved `connect`: `begin`, and never `end` with it.
-  "JobCompletion.begin": {
-    lease,
-    response: { ...unsigned, pubkey: k2, kind: 24_133, tags: [["p", k3]] },
-    device_commitment: blob,
-    signature_share: blob,
-    session: { begin: { client_generation: 3 } },
-  } satisfies api.JobCompletion,
 };

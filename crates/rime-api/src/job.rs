@@ -375,9 +375,10 @@ pub struct OutboundJob {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionEnd {
-  /// `logout`: the client's permissions are dropped after this answer. The
-  /// server keeps delivering the client's events (a later `connect` must
-  /// still reach a device) and forgets its relay list.
+  /// `logout`: the client's permissions were dropped **before** this
+  /// answer (the device records the logout in the permission log first,
+  /// then acks). The server keeps delivering the client's events (a later
+  /// `connect` must still reach a device) and forgets its relay list.
   Logout,
   /// The user blocked the client: the server drops its events from now on,
   /// until a device lifts the block.
