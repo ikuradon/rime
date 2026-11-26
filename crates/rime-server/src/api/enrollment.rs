@@ -3,11 +3,14 @@ use axum::{
   http::{Method, StatusCode},
   response::{IntoResponse as _, Response},
 };
-use rime_api::{ErrorCode, Hex32};
+use rime_api::{ErrorCode, Hex32, PushMessage};
 use serde::Deserialize;
 
 use super::{Api, Failure};
-use crate::store::{EnrollmentRoute, Id, Operation, Reply, hash};
+use crate::{
+  ports::PushTarget,
+  store::{EnrollmentRoute, Id, Operation, Reply, hash},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,12 +99,26 @@ pub(super) async fn handle(
   key: Id,
   route: EnrollmentRoute,
 ) -> Result<Response, Failure> {
-  let clock = api.clock.clone();
-  let reply = api
+  if let EnrollmentRoute::SetPush(push) = &route {
+    api
+      .push_destinations
+      .validate_registration(&push.subscription.endpoint)
+      .await?;
+  }
+  let (reply, wake) = api
     .store
-    .enroll(key, route, clock)
+    .enroll(key, route, api.clock.clone())
     .await
     .map_err(Failure::store)?;
+  if let (Some(sender), Some((device, enrollment))) = (&api.push_sender, wake) {
+    // The transaction already committed. Polling covers missed wake-ups.
+    drop(sender.send(
+      PushTarget::Device(Hex32::from_bytes(&device)),
+      PushMessage::Enrollment {
+        enrollment_id: Hex32::from_bytes(&enrollment),
+      },
+    ));
+  }
   Ok(match reply {
     Reply::Empty => StatusCode::NO_CONTENT.into_response(),
     _ => Json(reply).into_response(),

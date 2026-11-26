@@ -27,6 +27,8 @@ use super::*;
 
 #[path = "enrollment/kits.rs"]
 mod kits;
+#[path = "enrollment/push.rs"]
+mod push;
 #[path = "enrollment/transfers.rs"]
 mod transfers;
 
@@ -37,7 +39,7 @@ fn revoke_path(key: &DeviceKey) -> String {
 fn subscription() -> PutPushSubscription {
   PutPushSubscription {
     subscription: WebPushSubscription {
-      endpoint: "https://push.example/v1/device".into(),
+      endpoint: "https://127.0.0.1:9443/v1/device".into(),
       keys: PushKeys {
         p256dh: B64::try_from(vapid()).unwrap(),
         auth: B64::try_from(URL_SAFE_NO_PAD.encode([9; 16])).unwrap(),

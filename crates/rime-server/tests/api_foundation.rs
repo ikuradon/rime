@@ -33,6 +33,7 @@ use rime_api::{
 use rime_core::{OsRng, RngCore as _, device::DeviceKey};
 use rime_server::{
   api::Api,
+  push::PushDestinations,
   router,
   store::{Clock, Store, Tombstone},
 };
@@ -83,6 +84,18 @@ impl Files {
       .unwrap()
       .write_all(KEY_BYTES)
       .unwrap();
+    OpenOptions::new()
+      .write(true)
+      .mode(0o600)
+      .create_new(true)
+      .open(files.vapid_key())
+      .unwrap()
+      .write_all(&[1; 32])
+      .unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()])
+      .unwrap()
+      .cert;
+    fs::write(files.push_ca(), cert.der()).unwrap();
     files.clock.set(NOW);
     files
   }
@@ -90,6 +103,14 @@ impl Files {
   fn key(&self) -> PathBuf {
     self.root.join("master.key")
   }
+  fn vapid_key(&self) -> PathBuf {
+    self.root.join("vapid.key")
+  }
+
+  fn push_ca(&self) -> PathBuf {
+    self.root.join("push-ca.der")
+  }
+
   fn data(&self) -> PathBuf {
     self.root.join("data")
   }
@@ -107,6 +128,12 @@ impl Files {
       RELAY.into(),
     )
     .unwrap()
+    .with_push(
+      PushDestinations::default()
+        .with_dev_loopback_ca(&self.push_ca())
+        .unwrap(),
+      None,
+    )
     .attach(router())
   }
 
@@ -125,6 +152,9 @@ impl Files {
       .env("RIME_ADDR", address.to_string())
       .env("RIME_PUBLIC_ORIGIN", ORIGIN)
       .env("RIME_VAPID_PUBLIC_KEY", vapid())
+      .env("RIME_VAPID_PRIVATE_KEY_FILE", self.vapid_key())
+      .env_remove("RIME_PUSH_ALLOW")
+      .env_remove("RIME_PUSH_DEV_LOOPBACK_CA_FILE")
       .env("RIME_RELAY_URL", RELAY)
       .env_remove("RIME_RELAY_CONFIG")
       .env_remove("REGISTRATION");

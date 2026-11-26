@@ -25,6 +25,8 @@ use url::Url;
 
 use crate::{
   auth,
+  ports::PushSender,
+  push::PushDestinations,
   store::{AccountInput, Clock, CreateLimits, Device, Operation, Store, hash},
 };
 
@@ -41,6 +43,8 @@ pub struct Api {
   info: ServerInfo,
   limits: CreateLimits,
   kit_origin: Option<axum::http::HeaderValue>,
+  push_destinations: PushDestinations,
+  push_sender: Option<Arc<dyn PushSender>>,
 }
 
 impl std::fmt::Debug for Api {
@@ -92,11 +96,25 @@ impl Api {
         server_time: 0,
       },
       kit_origin: None,
+      push_destinations: PushDestinations::default(),
+      push_sender: None,
       limits: CreateLimits {
         total: 60,
         per_ip: 5,
       },
     })
+  }
+
+  /// Configures subscription validation and outgoing best-effort enrollment pushes.
+  #[must_use]
+  pub fn with_push(
+    mut self,
+    destinations: PushDestinations,
+    sender: Option<Arc<dyn PushSender>>,
+  ) -> Self {
+    self.push_destinations = destinations;
+    self.push_sender = sender;
+    self
   }
 
   /// Allows API requests from the configured recovery-kit origin.

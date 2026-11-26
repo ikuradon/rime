@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { createECDH, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,7 +12,7 @@ import { InitialEnrollment, type AccountWasm, type DeviceKey } from "./index.ts"
 const root = fileURLToPath(new URL("../../../../../", import.meta.url));
 const pkg = new URL("../../../../../crates/rime-wasm/pkg/", import.meta.url);
 const binary = resolve(root, process.env["CARGO_TARGET_DIR"] ?? "target", "debug/rime-server");
-const publicOrigin = "http://127.0.0.1";
+const publicOrigin = "https://rime.example";
 
 export const available = existsSync(new URL("rime_wasm.js", pkg)) && existsSync(binary);
 if (!available && process.env["RIME_REQUIRE_WASM"] === "1") {
@@ -107,13 +107,18 @@ export async function launchDeviceServer(inviteCount = 2): Promise<ReturnType<ty
       RIME_ADDR: "127.0.0.1:0",
       RIME_PUBLIC_ORIGIN: publicOrigin,
       RIME_RELAY_URL: "wss://rime.example/relay",
-      RIME_VAPID_PUBLIC_KEY: createECDH("prime256v1").generateKeys().toString("base64url"),
+      RIME_VAPID_PRIVATE_KEY_FILE: join(directory, "vapid.key"),
       REGISTRATION: "invite",
       RUST_LOG: "info",
       NO_COLOR: "1",
     };
-    const invites = Array.from({ length: inviteCount }, () => invite(env));
-    server = spawn(binary, { env, stdio: ["ignore", "pipe", "ignore"] });
+    const vapidPublicKey = execFileSync(binary, ["vapid", "generate"], {
+      env,
+      encoding: "utf8",
+    }).trim();
+    const serverEnv = { ...env, RIME_VAPID_PUBLIC_KEY: vapidPublicKey };
+    const invites = Array.from({ length: inviteCount }, () => invite(serverEnv));
+    server = spawn(binary, { env: serverEnv, stdio: ["ignore", "pipe", "ignore"] });
     return fixture(wasm, directory, await listening(server), server, invites);
   } catch (error) {
     if (server) await stop(server);

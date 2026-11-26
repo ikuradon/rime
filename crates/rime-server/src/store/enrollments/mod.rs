@@ -87,13 +87,16 @@ pub(crate) enum Reply {
   Empty,
 }
 
+// (recipient, enrollment ID). This wake-up is best effort and kept off disk.
+type EnrollmentWake = (Id, Id);
+
 impl Store {
   pub(crate) async fn enroll(
     &self,
     key: Id,
     route: EnrollmentRoute,
     clock: std::sync::Arc<dyn super::Clock>,
-  ) -> Result<Reply> {
+  ) -> Result<(Reply, Option<EnrollmentWake>)> {
     if let EnrollmentRoute::Message(
       enrollment,
       EnrollmentMessage::StorageCheck {
@@ -117,15 +120,19 @@ impl Store {
         })
         .await?;
       return match work {
-        activation::CheckWork::Decided(reply) => Ok(Reply::Message(reply)),
+        activation::CheckWork::Decided(reply) => Ok((Reply::Message(reply), None)),
         activation::CheckWork::Verify(proof) => self
           .run(move |db| db.verify_storage_check(*proof, clock.as_ref()))
           .await
-          .map(Reply::Message),
+          .map(|reply| (Reply::Message(reply), None)),
       };
     }
     self
-      .run(move |db| db.enrollment_route(key, route, clock.now()))
+      .run(move |db| {
+        let wake = db.enrollment_wake(key, &route);
+        let reply = db.enrollment_route(key, route, clock.now())?;
+        Ok((reply, wake))
+      })
       .await
   }
 }
@@ -319,6 +326,24 @@ fn remember(
 }
 
 impl Database {
+  fn enrollment_wake(&self, key: Id, route: &EnrollmentRoute) -> Option<EnrollmentWake> {
+    let EnrollmentRoute::Message(id, message, _) = route else {
+      return None;
+    };
+    let cancel = match message {
+      EnrollmentMessage::ReshareContribution { .. } => false,
+      EnrollmentMessage::Cancel {} => true,
+      _ => return None,
+    };
+    // Read the phase in the same writer job as the operation. A replayed
+    // contribution or cancellation can return success after the phase changed.
+    let Ok(recipient) = self.enrollment_push_recipient(key, *id, cancel) else {
+      tracing::debug!("Web Push enrollment recipient unavailable");
+      return None;
+    };
+    recipient.map(|recipient| (recipient, *id))
+  }
+
   fn enrollment_route(&mut self, key: Id, route: EnrollmentRoute, now: u64) -> Result<Reply> {
     if self.in_safe_mode() {
       return reject(ErrorCode::Unavailable);

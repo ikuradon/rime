@@ -9,6 +9,7 @@ use nostr::prelude::PublicKey;
 use rime_server::{
   api::Api,
   config::{REGISTRATION_ENV, registration},
+  push::{self, PushDestinations, WebPush},
   relay::{RelayConfig, RelayPolicy},
   store::{Clock as _, Store, SystemClock},
 };
@@ -49,12 +50,22 @@ async fn main() -> anyhow::Result<()> {
     tracing::warn!("signers_only relay has an empty signer_keys list");
   }
   let router = rime_server::router_with_relay(config.relay, Arc::new(config.signer_keys), None)?;
-  let (router, maintenance) = if api_configured() {
+  let (router, maintenance, delivery) = if api_configured() {
     let origin = required("RIME_PUBLIC_ORIGIN")?;
     let vapid = required("RIME_VAPID_PUBLIC_KEY")?;
     let relay_url = required("RIME_RELAY_URL")?;
     let store = open_store()?;
     let clock = Arc::new(SystemClock);
+    let destinations = PushDestinations::from_env()?;
+    let vapid_path = vapid_key_path()?;
+    let push = WebPush::new(
+      store.clone(),
+      clock.clone(),
+      &vapid_path,
+      &vapid,
+      &origin,
+      destinations.clone(),
+    )?;
     let api = Api::new(
       store.clone(),
       clock.clone(),
@@ -62,7 +73,8 @@ async fn main() -> anyhow::Result<()> {
       registration,
       vapid,
       relay_url,
-    )?;
+    )?
+    .with_push(destinations, Some(Arc::new(push.clone())));
     let api = match std::env::var(KIT_ORIGIN_ENV) {
       Ok(value) => api.with_kit_origin(&value)?,
       Err(std::env::VarError::NotPresent) => api,
@@ -70,9 +82,10 @@ async fn main() -> anyhow::Result<()> {
     };
     let router = api.attach(router);
     let maintenance = tokio::spawn(async move { store.maintain_enrollments(clock).await });
-    (router, Some(maintenance))
+    let delivery = tokio::spawn(async move { push.maintain().await });
+    (router, Some(maintenance), Some(delivery))
   } else {
-    (router, None)
+    (router, None, None)
   };
 
   let listener = tokio::net::TcpListener::bind(addr)
@@ -93,6 +106,9 @@ async fn main() -> anyhow::Result<()> {
   if let Some(maintenance) = maintenance {
     maintenance.abort();
   }
+  if let Some(delivery) = delivery {
+    delivery.abort();
+  }
   result
 }
 
@@ -103,6 +119,7 @@ fn api_configured() -> bool {
     "RIME_PUBLIC_ORIGIN",
     KIT_ORIGIN_ENV,
     "RIME_VAPID_PUBLIC_KEY",
+    "RIME_VAPID_PRIVATE_KEY_FILE",
     "RIME_RELAY_URL",
     REGISTRATION_ENV,
   ]
@@ -115,6 +132,13 @@ fn required(name: &str) -> anyhow::Result<String> {
     .ok()
     .filter(|s| !s.is_empty())
     .with_context(|| format!("{name} is required"))
+}
+
+fn vapid_key_path() -> anyhow::Result<PathBuf> {
+  std::env::var_os("RIME_VAPID_PRIVATE_KEY_FILE")
+    .filter(|value| !value.is_empty())
+    .map(PathBuf::from)
+    .context("RIME_VAPID_PRIVATE_KEY_FILE is required")
 }
 
 fn open_store() -> anyhow::Result<Store> {
@@ -154,6 +178,9 @@ async fn administer(command: &[OsString]) -> anyhow::Result<()> {
         "Permission log has no isolation to release.".into()
       }
     }
+    [verb, action] if verb == "vapid" && action == "generate" => {
+      push::generate(&vapid_key_path()?)?
+    }
     [verb, action] if verb == "keys" && action == "rotate" => {
       open_store()?.rotate_keys(Arc::new(clock)).await?;
       "Key rotation complete. Older keys overlap for 30 days.".into()
@@ -163,7 +190,7 @@ async fn administer(command: &[OsString]) -> anyhow::Result<()> {
       format!("Retired {retired} key version(s).")
     }
     _ => bail!(
-      "usage: rime-server [invite create | backup PATH | restore confirm | restore sync ACCOUNT | keys rotate | keys retire]"
+      "usage: rime-server [invite create | backup PATH | restore confirm | restore sync ACCOUNT | keys rotate | keys retire | vapid generate]"
     ),
   };
   writeln!(std::io::stdout().lock(), "{message}")?;

@@ -185,7 +185,7 @@ impl Database {
           &entry,
           &tags,
         )?;
-        finish_entry(tx, account, &next, &tags)?;
+        finish_entry(tx, account, &next, &tags, session.now)?;
         remember(tx, key, op_id, op, &reply)
       })?;
       return Ok(reply);
@@ -295,7 +295,7 @@ impl Database {
         ],
       )?;
       candidate.promote(tx, next.seq)?;
-      finish_entry(tx, account, &next, &tags)?;
+      finish_entry(tx, account, &next, &tags, session.now)?;
       remember(tx, key, op_id, op, &next)
     })?;
     Ok(next)
@@ -391,7 +391,13 @@ fn insert_record(
   Ok(())
 }
 
-fn finish_entry(tx: &Connection, account: Id, next: &SyncHead, tags: &[Hex32]) -> Result<()> {
+fn finish_entry(
+  tx: &Connection,
+  account: Id,
+  next: &SyncHead,
+  tags: &[Hex32],
+  now: u64,
+) -> Result<()> {
   tx.execute(
     "INSERT INTO sync_tags SELECT ?1, value, ?2 FROM json_each(?3)",
     params![account, next.seq, serde_json::to_string(tags)?],
@@ -401,8 +407,8 @@ fn finish_entry(tx: &Connection, account: Id, next: &SyncHead, tags: &[Hex32]) -
     head: next.seq,
   };
   tx.execute(
-    "INSERT INTO sync_push_outbox VALUES (?1, ?2, ?3)",
-    params![account, next.seq, serde_json::to_vec(&message)?],
+    "INSERT INTO sync_push_outbox (account_id, seq, message, created_at) VALUES (?1, ?2, ?3, ?4)",
+    params![account, next.seq, serde_json::to_vec(&message)?, now],
   )?;
   tx.execute(
     "DELETE FROM sync_candidates WHERE account_id = ?1",

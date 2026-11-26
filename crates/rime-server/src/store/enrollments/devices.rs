@@ -8,8 +8,7 @@ use rime_core::Zeroizing;
 use super::super::{Tombstone, secrets};
 use super::*;
 
-const PUSH: &str = "device-push";
-const REVOKE_PUSH: &str = "device-revoke-push";
+use super::super::push::{PUSH, REVOKE_PUSH};
 
 pub(super) fn purpose_version(db: &Connection, account: &Id, purpose: KeyPurpose) -> Result<i64> {
   Ok(
@@ -394,16 +393,8 @@ impl Database {
   }
 
   fn push_snapshot(&self, key: &Id) -> Result<Option<(u64, Vec<u8>)>> {
-    let version: Option<u64> = self
-      .main
-      .query_row(
-        "SELECT version FROM push_subscriptions WHERE device_key = ?1
-       AND EXISTS (SELECT 1 FROM sealed_records WHERE id = ?1 AND purpose = ?2)",
-        params![key, PUSH],
-        |r| r.get(0),
-      )
-      .optional()?;
-    let Some(subscription_version) = version else {
+    let Some(subscription_version) = super::super::push::subscription_version(&self.main, key)?
+    else {
       return Ok(None);
     };
     let bytes = secrets::get(&self.main, &self.keys, key, PUSH)?;
