@@ -2,12 +2,41 @@
 //!
 //! One binary will serve the HTTP API for the WebApp, handle NIP-46 requests,
 //! send Web Push notifications and run a built-in relay that only accepts
-//! kind 24133 events. For now it only exposes `/healthz`.
+//! kind 24133 events.
+
+pub mod relay;
+
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::{Router, routing::get};
+use tokio::sync::mpsc;
 
-/// Builds the HTTP router.
+use crate::relay::{RelayConfig, RelayRequest, SignerKeys};
+
+/// Builds the HTTP router with the default relay settings.
 pub fn router() -> Router {
+  health_routes().merge(relay::routes(
+    RelayConfig::default(),
+    Arc::new(BTreeSet::new()),
+    None,
+  ))
+}
+
+/// Builds the HTTP router with a local signer registry and optional NIP-46 inbox.
+///
+/// # Errors
+///
+/// Returns an error if the relay settings contain invalid limits.
+pub fn router_with_relay(
+  config: RelayConfig,
+  signers: Arc<dyn SignerKeys>,
+  requests: Option<mpsc::Sender<RelayRequest>>,
+) -> anyhow::Result<Router> {
+  config.validate()?;
+  Ok(health_routes().merge(relay::routes(config, signers, requests)))
+}
+
+fn health_routes() -> Router {
   Router::new().route("/healthz", get(healthz))
 }
 
@@ -16,6 +45,7 @@ async fn healthz() -> &'static str {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
   use axum::{
     body::Body,
