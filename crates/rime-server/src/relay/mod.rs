@@ -1,0 +1,209 @@
+//! In-process, ephemeral Nostr relay for kind 24133.
+
+mod config;
+mod connections;
+mod inbox;
+mod protocol;
+mod rate;
+mod socket;
+mod source;
+
+use std::{
+  collections::BTreeSet,
+  net::{IpAddr, SocketAddr},
+  sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+  },
+};
+
+use axum::{
+  Json, Router,
+  extract::{
+    ConnectInfo, State, WebSocketUpgrade, rejection::ExtensionRejection,
+    ws::rejection::WebSocketUpgradeRejection,
+  },
+  http::{HeaderMap, StatusCode, header},
+  response::{IntoResponse, Response},
+  routing::get,
+};
+use nostr::prelude::{Event, PublicKey};
+use serde_json::{Value, json, value::RawValue};
+use tokio::sync::mpsc;
+
+pub use self::config::{RelayConfig, RelayPolicy};
+pub use self::inbox::RelayRequest;
+pub use self::source::ForwardedHeader;
+use self::{connections::Connections, inbox::Inbox};
+
+const NIP11_CONTENT_TYPE: &str = "application/nostr+json";
+
+/// Supplies the public keys B controlled by this server.
+/// Lookups run synchronously on the WebSocket task. Serve them from an in-memory
+/// snapshot and refresh that snapshot separately from database or network I/O.
+pub trait SignerKeys: Send + Sync {
+  fn contains(&self, key: &PublicKey) -> bool;
+}
+
+impl SignerKeys for BTreeSet<PublicKey> {
+  fn contains(&self, key: &PublicKey) -> bool {
+    self.contains(key)
+  }
+}
+
+struct Relay {
+  config: RelayConfig,
+  connections: Arc<Connections>,
+  signers: Arc<dyn SignerKeys>,
+  inbox: Option<Inbox>,
+  rate_disconnects: AtomicU64,
+}
+
+fn warn_overload(counter: &AtomicU64, reason: &str) {
+  let total = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+  // Log the first occurrence and exponentially spaced totals during sustained overload.
+  if total.is_power_of_two() {
+    tracing::warn!(reason, total, "relay overload");
+  }
+}
+
+pub(crate) fn routes(
+  config: RelayConfig,
+  signers: Arc<dyn SignerKeys>,
+  requests: Option<mpsc::Sender<RelayRequest>>,
+) -> Router {
+  Arc::new(Relay::new(config, signers, requests)).router()
+}
+
+async fn upgrade_or_info(
+  State(relay): State<Arc<Relay>>,
+  headers: HeaderMap,
+  peer: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
+  upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Response {
+  match upgrade {
+    Ok(upgrade) => {
+      let Ok(ConnectInfo(addr)) = peer else {
+        tracing::error!("relay requires TCP peer connection metadata");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+      };
+      let source = source::group(addr.ip(), &headers, &relay.config);
+      let (connection, queues) = match relay.connections.connect(source, &relay.config) {
+        Ok(connection) => connection,
+        Err(reason) => return (StatusCode::SERVICE_UNAVAILABLE, reason).into_response(),
+      };
+      upgrade
+        .max_frame_size(relay.config.max_message_bytes)
+        .max_message_size(relay.config.max_message_bytes)
+        .on_upgrade(move |socket| async move {
+          socket::serve(socket, &relay, connection, queues).await;
+        })
+    }
+    Err(_) if accepts_info(&headers) => relay.info(),
+    Err(rejection) => rejection.into_response(),
+  }
+}
+
+fn accepts_info(headers: &HeaderMap) -> bool {
+  headers.get_all(header::ACCEPT).iter().any(|header| {
+    header.to_str().is_ok_and(|value| {
+      value.split(',').any(|media| {
+        media
+          .split(';')
+          .next()
+          .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(NIP11_CONTENT_TYPE))
+      })
+    })
+  })
+}
+
+const CORS_HEADERS: [(header::HeaderName, &str); 3] = [
+  (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+  (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
+  (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, OPTIONS"),
+];
+
+async fn cors_preflight() -> impl IntoResponse {
+  (StatusCode::NO_CONTENT, CORS_HEADERS)
+}
+
+impl Relay {
+  fn new(
+    mut config: RelayConfig,
+    signers: Arc<dyn SignerKeys>,
+    requests: Option<mpsc::Sender<RelayRequest>>,
+  ) -> Self {
+    source::prepare_trusted_proxies(&mut config.trusted_proxies);
+    let inbox = requests.map(|sender| Inbox::new(sender, &config));
+    Self {
+      connections: Arc::new(Connections::default()),
+      config,
+      signers,
+      inbox,
+      rate_disconnects: AtomicU64::new(0),
+    }
+  }
+
+  fn router(self: Arc<Self>) -> Router {
+    Router::new()
+      .route("/relay", get(upgrade_or_info).options(cors_preflight))
+      .with_state(self)
+  }
+
+  fn info(&self) -> Response {
+    (
+      CORS_HEADERS,
+      [
+        (header::CONTENT_TYPE, NIP11_CONTENT_TYPE),
+        (header::VARY, "Accept"),
+      ],
+      Json(json!({
+        "name": "Rime Relay",
+        "description": "Ephemeral relay for NIP-46 kind 24133",
+        "supported_nips": [1, 11, 46],
+        "software": env!("CARGO_PKG_REPOSITORY"),
+        "version": env!("CARGO_PKG_VERSION"),
+        "limitation": {
+          "max_message_length": self.config.max_message_bytes,
+          "max_subscriptions": self.config.max_subscriptions,
+          "max_filters": self.config.max_filters_per_request,
+          "max_subid_length": 64,
+          // Both policies restrict incoming writes to kind 24133.
+          "restricted_writes": true
+        }
+      })),
+    )
+      .into_response()
+  }
+
+  fn publish(&self, source: IpAddr, raw: &RawValue) -> Value {
+    let Some(id) = protocol::event_id(raw) else {
+      return protocol::notice("invalid: expected an event with a valid ID");
+    };
+    match protocol::verified_event(raw).and_then(|event| self.forward(source, event)) {
+      Ok(()) => json!(["OK", id, true, ""]),
+      Err(reason) => json!(["OK", id, false, reason]),
+    }
+  }
+
+  fn forward(&self, source: IpAddr, event: Event) -> Result<(), &'static str> {
+    let response = self.signers.contains(&event.pubkey);
+    let recipient = protocol::recipient(&event);
+    let local_recipient = recipient.filter(|key| self.signers.contains(key));
+    if matches!(self.config.policy, RelayPolicy::SignersOnly)
+      && !(local_recipient.is_some() || response && recipient.is_some())
+    {
+      return Err("restricted: only local signer traffic is accepted");
+    }
+
+    let event = Arc::new(event);
+    // Local B authors are treated as signer responses, even if another local B is
+    // tagged. The relay cannot classify encrypted payloads and must avoid feeding
+    // locally authored traffic back into the request inbox.
+    if !response && let (Some(signer), Some(inbox)) = (local_recipient, &self.inbox) {
+      inbox.enqueue(&self.config, source, signer, &event)?;
+    }
+    self.connections.forward(&event);
+    Ok(())
+  }
+}

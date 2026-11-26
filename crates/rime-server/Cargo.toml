@@ -9,13 +9,21 @@ repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-axum.workspace = true
-tokio.workspace = true
+axum = { workspace = true, features = ["ws"] }
+ipnet = { version = "2.11.0", features = ["serde"] }
+nostr = { version = "0.45.7", default-features = false, features = ["std"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.145", features = ["raw_value"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+futures-util = { version = "0.3.34", features = ["sink"] }
 http-body-util.workspace = true
+nostr-sdk = { version = "0.45.6", default-features = false }
+tokio-tungstenite = "0.29.0"
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 
 [lints]
