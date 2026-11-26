@@ -12,7 +12,10 @@ repository.workspace = true
 frost-secp256k1-tr = "=3.0.0"
 # Same k256 as frost-secp256k1-tr 3.0.0 uses, for point arithmetic in ECDH and
 # resharing.
-k256 = { version = "0.13.4", default-features = false, features = ["arithmetic", "std"] }
+k256 = { version = "0.13.4", default-features = false, features = ["arithmetic", "schnorr", "std"] }
+# The canonical request digest the device key signs (`device_key`) and the
+# permission log's public parts (`sync`).
+rime-api.workspace = true
 # Chaum-Pedersen DLEQ proofs for the server's ECDH partial point (serai,
 # audited by Cypher Stack at 669d2dbf; see docs/crypto-spike.md).
 dleq = { version = "=0.4.1", default-features = false, features = ["secure_capacity_difference", "serialize"] }

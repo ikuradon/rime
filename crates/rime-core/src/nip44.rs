@@ -88,8 +88,17 @@ pub(crate) struct MessageKeys {
   pub(crate) hmac_key: Zeroizing<[u8; 32]>,
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn message_keys(key: &ConversationKey, nonce: &[u8; 32]) -> Result<MessageKeys> {
-  let hk = Hkdf::<Sha256>::from_prk(key.key.as_slice()).map_err(|_| Error::Nip44("prk length"))?;
+  message_keys_from_prk(&key.key, nonce)
+}
+
+/// NIP-44 v2 `get_message_keys` from a 32-byte pseudorandom key (a NIP-44
+/// conversation key, or one of Rime's own keys of the same shape: the
+/// device channel and the permission log reuse the construction with keys
+/// derived under their own labels).
+pub(crate) fn message_keys_from_prk(prk: &[u8; 32], nonce: &[u8; 32]) -> Result<MessageKeys> {
+  let hk = Hkdf::<Sha256>::from_prk(prk.as_slice()).map_err(|_| Error::Nip44("prk length"))?;
   let mut okm = Zeroizing::new([0u8; 76]);
   hk.expand(nonce, okm.as_mut_slice())
     .map_err(|_| Error::Nip44("hkdf expand"))?;
@@ -198,20 +207,60 @@ pub(crate) fn encrypt_with_nonce(
   plaintext: &str,
   nonce: &[u8; 32],
 ) -> Result<String> {
-  let keys = message_keys(key, nonce)?;
-  let mut buffer = pad(plaintext.as_bytes())?;
+  let sealed = seal_raw(&key.key, plaintext.as_bytes(), nonce)?;
+  let mut payload = Zeroizing::new(Vec::with_capacity(1 + sealed.len()));
+  payload.push(VERSION);
+  payload.extend_from_slice(&sealed);
+  Ok(BASE64.encode(payload.as_slice()))
+}
+
+/// The NIP-44 v2 construction on bytes, without the version byte and the
+/// base64: `nonce ‖ ChaCha20(pad(plaintext)) ‖ HMAC-SHA256(nonce ‖
+/// ciphertext)` with the message keys of `prk` and `nonce`. Shared by
+/// NIP-44 and by Rime's own channels (`channel`, `sync`), which use their
+/// own keys, framing and limits.
+pub(crate) fn seal_raw(
+  prk: &[u8; 32],
+  plaintext: &[u8],
+  nonce: &[u8; 32],
+) -> Result<Zeroizing<Vec<u8>>> {
+  let keys = message_keys_from_prk(prk, nonce)?;
+  let mut buffer = pad(plaintext)?;
   ChaCha20::new(
     keys.chacha_key.as_ref().into(),
     keys.chacha_nonce.as_ref().into(),
   )
   .apply_keystream(&mut buffer);
   let tag = mac(&keys.hmac_key, nonce, &buffer)?.finalize().into_bytes();
-  let mut payload = Zeroizing::new(Vec::with_capacity(1 + 32 + buffer.len() + 32));
-  payload.push(VERSION);
-  payload.extend_from_slice(nonce);
-  payload.extend_from_slice(&buffer);
-  payload.extend_from_slice(&tag);
-  Ok(BASE64.encode(payload.as_slice()))
+  let mut out = Zeroizing::new(Vec::with_capacity(32 + buffer.len() + 32));
+  out.extend_from_slice(nonce);
+  out.extend_from_slice(&buffer);
+  out.extend_from_slice(&tag);
+  Ok(out)
+}
+
+/// Inverse of [`seal_raw`]: checks the MAC (constant time) before
+/// decrypting, then the padding. The plaintext is returned in a wiped
+/// buffer.
+pub(crate) fn open_raw(prk: &[u8; 32], data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+  // nonce, at least 32 bytes of padded plaintext (2-byte prefix included), MAC.
+  if data.len() < 32 + 2 + 32 + 32 {
+    return Err(Error::Nip44("invalid data size"));
+  }
+  let nonce: &[u8; 32] = data[..32].try_into().map_err(|_| Error::Nip44("nonce"))?;
+  let (ciphertext, tag) = data[32..].split_at(data.len() - 32 - 32);
+  let keys = message_keys_from_prk(prk, nonce)?;
+  mac(&keys.hmac_key, nonce, ciphertext)?
+    .verify_slice(tag)
+    .map_err(|_| Error::Nip44("invalid MAC"))?;
+  let mut buffer = Zeroizing::new(ciphertext.to_vec());
+  ChaCha20::new(
+    keys.chacha_key.as_ref().into(),
+    keys.chacha_nonce.as_ref().into(),
+  )
+  .apply_keystream(&mut buffer);
+  let plaintext = unpad(&buffer)?;
+  Ok(Zeroizing::new(plaintext.to_vec()))
 }
 
 /// Decrypts a NIP-44 v2 payload.
@@ -235,21 +284,9 @@ pub(crate) fn decrypt(key: &ConversationKey, payload: &str) -> Result<String> {
   if data[0] != VERSION {
     return Err(Error::Nip44("unknown version"));
   }
-  let nonce: &[u8; 32] = data[1..33].try_into().map_err(|_| Error::Nip44("nonce"))?;
-  let (ciphertext, tag) = data[33..].split_at(data.len() - 33 - 32);
-  let keys = message_keys(key, nonce)?;
-  mac(&keys.hmac_key, nonce, ciphertext)?
-    .verify_slice(tag)
-    .map_err(|_| Error::Nip44("invalid MAC"))?;
-  let mut buffer = Zeroizing::new(ciphertext.to_vec());
-  ChaCha20::new(
-    keys.chacha_key.as_ref().into(),
-    keys.chacha_nonce.as_ref().into(),
-  )
-  .apply_keystream(&mut buffer);
-  let plaintext = unpad(&buffer)?;
-  // Check before copying, so a rejected plaintext is only in `buffer`.
-  let text = std::str::from_utf8(plaintext).map_err(|_| Error::Nip44("plaintext is not UTF-8"))?;
+  let plaintext = open_raw(&key.key, &data[1..])?;
+  // Check before copying, so a rejected plaintext is only in the wiped buffer.
+  let text = std::str::from_utf8(&plaintext).map_err(|_| Error::Nip44("plaintext is not UTF-8"))?;
   Ok(text.to_owned())
 }
 

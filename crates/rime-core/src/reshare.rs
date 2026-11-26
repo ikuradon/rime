@@ -83,11 +83,13 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::persist::{ConsumedCheckNonce, PersistedCheckNonce};
 use crate::point;
 use crate::share::{KeyPurpose, PairId, PairShare, PublicKey, Role};
 use crate::storage_check::{
   self, EnrollmentBinding, ServerCheckNonce, StorageChallenge, StorageCheck,
 };
+use crate::wire::{Reader, Wire, Writer};
 
 /// Everything one enrollment is bound to. All fields are public; the
 /// `enrollment_id` must be fresh (random) for every attempt.
@@ -218,8 +220,8 @@ fn check_digest(expected: &[u8; 32], got: &[u8; 32]) -> Result<()> {
 /// Step 1, server → D1 (public): commitment to the server's contribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServerCommitment {
-  ctx_digest: [u8; 32],
-  hash: [u8; 32],
+  pub(crate) ctx_digest: [u8; 32],
+  pub(crate) hash: [u8; 32],
 }
 
 /// Server state between steps 1 and 4. Not `Clone`: one `ε` per enrollment.
@@ -230,26 +232,37 @@ pub struct ServerCommitState {
 
 /// D1 → D2 (secret, end-to-end encrypted to `ctx.new_device_key`).
 pub struct ForNewDevice {
-  ctx: EnrollmentContext,
-  blinded: Zeroizing<Scalar>,
-  delta_point: ProjectivePoint,
-  source_device: ProjectivePoint,
-  source_server: ProjectivePoint,
-  server_commitment: ServerCommitment,
-  known_device_shares: Vec<[u8; 33]>,
+  pub(crate) ctx: EnrollmentContext,
+  pub(crate) blinded: Zeroizing<Scalar>,
+  pub(crate) delta_point: ProjectivePoint,
+  pub(crate) source_device: ProjectivePoint,
+  pub(crate) source_server: ProjectivePoint,
+  pub(crate) server_commitment: ServerCommitment,
+  pub(crate) known_device_shares: Vec<[u8; 33]>,
+}
+
+impl ForNewDevice {
+  /// The context D1 built this message for. D2 compares it with what it
+  /// expects (its own key, the enrollment id it learned, the purpose; see
+  /// [`crate::channel::PairingSession`]) **before** finishing; the account
+  /// and group key it names are what D2 shows the user. Only a claim of D1
+  /// until [`new_device_finish`] has checked the message against it.
+  pub const fn context(&self) -> &EnrollmentContext {
+    &self.ctx
+  }
 }
 
 /// D1 → server (secret, encrypted to the server; D2 must not see it).
 pub struct ForServer {
-  ctx_digest: [u8; 32],
-  delta: Zeroizing<Scalar>,
+  pub(crate) ctx_digest: [u8; 32],
+  pub(crate) delta: Zeroizing<Scalar>,
 }
 
 /// Server → D2 (secret, end-to-end encrypted to D2; D1 must not see it).
 pub struct ServerToNewDevice {
-  ctx_digest: [u8; 32],
-  epsilon: Zeroizing<Scalar>,
-  server_share: ProjectivePoint,
+  pub(crate) ctx_digest: [u8; 32],
+  pub(crate) epsilon: Zeroizing<Scalar>,
+  pub(crate) server_share: ProjectivePoint,
 }
 
 /// The server's new share before activation (inside [`ServerEnrollment`]),
@@ -769,6 +782,7 @@ impl PreparedActivation {
       && bool::from(self.ctx_digest.ct_eq(ctx_digest))
       && self.result_pair == info.result_pair
       && self.purpose == info.purpose
+      && point::x_only(&self.group_key) == info.group_key.to_bytes()
   }
 
   fn into_share(self) -> Result<PairShare> {
@@ -806,6 +820,22 @@ pub enum Activation {
   /// The record is already active: the proof of knowledge was verified
   /// again (the test signature is not, its nonce is gone), and this is the
   /// pair id. No secret is returned.
+  AlreadyActive(PairId),
+}
+
+/// Result of [`ServerEnrollment::issue_storage_challenge`].
+#[derive(Debug)]
+pub enum IssuedChallenge {
+  /// The record is pending: send `challenge` to the new device and put
+  /// `nonce` in the nonce table (keyed by enrollment and challenge id),
+  /// never in the record.
+  Check {
+    /// For the device.
+    challenge: Box<StorageChallenge>,
+    /// For the nonce table only.
+    nonce: PersistedCheckNonce,
+  },
+  /// The record is already active: this is the pair id.
   AlreadyActive(PairId),
 }
 
@@ -853,9 +883,10 @@ impl ServerEnrollment {
     })
   }
 
-  /// A pending record for the first pair of an imported key (no source pair).
-  /// The caller ([`crate::import`]) has checked the parts.
-  pub(crate) fn pending_import(
+  /// A pending record for the first pair of a key (an import or a DKG: no
+  /// source pair). The caller ([`crate::import`], [`crate::dkg`]) has checked
+  /// the parts.
+  pub(crate) fn pending_first(
     account: [u8; 32],
     binding: EnrollmentBinding,
     group_key: ProjectivePoint,
@@ -943,9 +974,51 @@ impl ServerEnrollment {
       EnrollmentState::Active { .. } => Ok(Challenge::AlreadyActive(self.info.result_pair)),
       EnrollmentState::Pending(pending) => {
         let share = pending.check_share()?;
-        let (nonce, challenge) = storage_check::server_challenge(&share, &pending.binding, rng);
+        let mut challenge_id = [0u8; 32];
+        rng.fill_bytes(&mut challenge_id);
+        let (nonce, challenge) =
+          storage_check::server_challenge(&share, &pending.binding, challenge_id, rng);
         pending.check = Some(nonce);
         Ok(Challenge::Check(Box::new(challenge)))
+      }
+    }
+  }
+
+  /// Step 6 for a server that keeps the record and the nonce apart (U1-b,
+  /// `docs/architecture.md` 2.4): the same registry rule as
+  /// [`ServerEnrollment::storage_challenge`], but the nonce is returned in
+  /// its storage form, bound to this enrollment and `challenge_id` (chosen
+  /// by the server, sent with the challenge), and nothing is kept in the
+  /// record. Any nonce an earlier in-memory challenge left in the record is
+  /// dropped. The answer is verified with
+  /// [`ServerEnrollment::activate_with`].
+  ///
+  /// # Errors
+  ///
+  /// As [`ServerEnrollment::storage_challenge`].
+  pub fn issue_storage_challenge<R: RngCore + CryptoRng>(
+    &mut self,
+    registry: &impl EnrollmentRegistry,
+    challenge_id: [u8; 32],
+    rng: &mut R,
+  ) -> Result<IssuedChallenge> {
+    if self.is_revoked() {
+      return Err(Error::Reshare("enrollment is revoked"));
+    }
+    self.check_registry(registry)?;
+    match &mut self.state {
+      EnrollmentState::Revoked => Err(Error::Reshare("enrollment is revoked")),
+      EnrollmentState::Active { .. } => Ok(IssuedChallenge::AlreadyActive(self.info.result_pair)),
+      EnrollmentState::Pending(pending) => {
+        pending.check = None;
+        let share = pending.check_share()?;
+        let (nonce, challenge) =
+          storage_check::server_challenge(&share, &pending.binding, challenge_id, rng);
+        let nonce = PersistedCheckNonce::new(self.info.enrollment_id, challenge_id, &nonce)?;
+        Ok(IssuedChallenge::Check {
+          challenge: Box::new(challenge),
+          nonce,
+        })
       }
     }
   }
@@ -978,19 +1051,66 @@ impl ServerEnrollment {
     check: &StorageCheck,
     registry: &impl EnrollmentRegistry,
   ) -> Result<Activation> {
+    let nonce = match &mut self.state {
+      EnrollmentState::Pending(pending) => Some(
+        pending
+          .check
+          .take()
+          .ok_or(Error::Check("no outstanding storage challenge"))?,
+      ),
+      _ => None,
+    };
+    self.activate_inner(check, nonce, registry)
+  }
+
+  /// Step 7 with the challenge's nonce from the nonce table (U1-b): the
+  /// same as [`ServerEnrollment::activate`], except that the nonce is the
+  /// one passed in, used once, and the record (as persisted) holds none.
+  /// The nonce must be this enrollment's and answer the challenge the check
+  /// answers (`challenge_id`); otherwise it is dropped unused and the check
+  /// refused. An active record ignores the nonce (it is dropped).
+  ///
+  /// # Errors
+  ///
+  /// As [`ServerEnrollment::activate`]; [`Error::Check`] for a nonce of
+  /// another enrollment or challenge.
+  pub fn activate_with(
+    &mut self,
+    check: &StorageCheck,
+    nonce: ConsumedCheckNonce,
+    registry: &impl EnrollmentRegistry,
+  ) -> Result<Activation> {
+    let nonce = match &self.state {
+      EnrollmentState::Pending(_) => {
+        if !bool::from(nonce.enrollment_id.ct_eq(&self.info.enrollment_id))
+          || !bool::from(nonce.challenge_id.ct_eq(&check.challenge.challenge_id))
+        {
+          return Err(Error::Check("nonce is for another challenge"));
+        }
+        Some(nonce.nonce)
+      }
+      _ => None,
+    };
+    self.activate_inner(check, nonce, registry)
+  }
+
+  fn activate_inner(
+    &mut self,
+    check: &StorageCheck,
+    nonce: Option<ServerCheckNonce>,
+    registry: &impl EnrollmentRegistry,
+  ) -> Result<Activation> {
     match &mut self.state {
       EnrollmentState::Revoked => return Err(Error::Reshare("enrollment is revoked")),
       EnrollmentState::Active {
         ctx_digest,
         device_share,
       } => {
+        drop(nonce);
         storage_check::verify_confirmation(ctx_digest, device_share, &check.confirmation)?;
       }
       EnrollmentState::Pending(pending) => {
-        let nonce = pending
-          .check
-          .take()
-          .ok_or(Error::Check("no outstanding storage challenge"))?;
+        let nonce = nonce.ok_or(Error::Check("no outstanding storage challenge"))?;
         storage_check::verify_confirmation(
           pending.binding.ctx_digest(),
           &pending.expected_device_share,
@@ -1007,6 +1127,41 @@ impl ServerEnrollment {
       }
       _ => Ok(Activation::AlreadyActive(self.info.result_pair)),
     }
+  }
+
+  /// T2's record (`docs/architecture.md` 4.1): the storage form of this
+  /// record **as it will be** once `prepared` is committed (active), so the
+  /// store can write it together with [`PreparedActivation::storage_bytes`]
+  /// in one transaction, before [`ServerEnrollment::mark_stored`] makes the
+  /// share usable in memory. Nothing changes here and no share is
+  /// returned. After a restart the committed pair loads with
+  /// [`ServerEnrollment::open_stored`] on this record; if T2 does not
+  /// commit, the stored record is still the pending one.
+  ///
+  /// # Errors
+  ///
+  /// Fails unless the record is pending and `prepared` is this
+  /// enrollment's activation.
+  pub fn active_record_bytes(&self, prepared: &PreparedActivation) -> Result<Zeroizing<Vec<u8>>> {
+    let EnrollmentState::Pending(pending) = &self.state else {
+      return Err(Error::Reshare("enrollment is not pending"));
+    };
+    let ctx_digest = *pending.binding.ctx_digest();
+    if !prepared.matches(&self.info, &ctx_digest)
+      || prepared.device_share != pending.expected_device_share
+    {
+      return Err(Error::Reshare(
+        "prepared activation is for another enrollment",
+      ));
+    }
+    Self {
+      info: self.info.clone(),
+      state: EnrollmentState::Active {
+        ctx_digest,
+        device_share: pending.expected_device_share,
+      },
+    }
+    .to_bytes()
   }
 
   /// Call after the storage bytes and the active state are committed. Checks
@@ -1069,6 +1224,94 @@ impl ServerEnrollment {
   /// everything listed under revocation in `docs/crypto-spike.md`.
   pub fn revoke(&mut self) {
     self.state = EnrollmentState::Revoked;
+  }
+}
+
+const STATE_PENDING: u8 = 1;
+const STATE_ACTIVE: u8 = 2;
+const STATE_REVOKED: u8 = 3;
+
+impl ServerEnrollment {
+  /// `info ‖ state ‖ state data` (see [`crate::persist`]). A pending
+  /// record writes its pending secret, never a check nonce.
+  pub(crate) fn write_record(&self, w: &mut Writer) -> Result<()> {
+    let info = &self.info;
+    w.bytes(&info.enrollment_id);
+    w.bytes(&info.account);
+    w.purpose(info.purpose);
+    w.bytes(&info.group_key.to_bytes());
+    match info.source_pair {
+      Some(pair) => {
+        w.u8(1);
+        w.bytes(&pair.to_bytes());
+      }
+      None => w.u8(0),
+    }
+    w.bytes(&info.result_pair.to_bytes());
+    match &self.state {
+      EnrollmentState::Pending(pending) => {
+        w.u8(STATE_PENDING);
+        w.bytes(pending.binding.ctx_digest());
+        w.scalar(&pending.secret);
+        w.point(&pending.expected_device_share)?;
+      }
+      EnrollmentState::Active {
+        ctx_digest,
+        device_share,
+      } => {
+        w.u8(STATE_ACTIVE);
+        w.bytes(ctx_digest);
+        w.point(device_share)?;
+      }
+      EnrollmentState::Revoked => w.u8(STATE_REVOKED),
+    }
+    Ok(())
+  }
+
+  /// Inverse of [`ServerEnrollment::write_record`], with the record's
+  /// checks: a pending share rebuilds into a valid server share (secret,
+  /// sum, even y) whose pair id is the record's result pair.
+  pub(crate) fn read_record(r: &mut Reader<'_>) -> Result<Self> {
+    let enrollment_id: [u8; 32] = r.array()?;
+    let account: [u8; 32] = r.array()?;
+    let purpose = r.purpose()?;
+    let group_key = r.public_key()?;
+    let source_pair = if r.bool()? { Some(r.pair_id()?) } else { None };
+    let result_pair = r.pair_id()?;
+    let info = EnrollmentInfo {
+      enrollment_id,
+      account,
+      purpose,
+      group_key,
+      source_pair,
+      result_pair,
+    };
+    let state = match r.u8()? {
+      STATE_PENDING => {
+        let ctx_digest: [u8; 32] = r.array()?;
+        let secret = r.scalar()?;
+        let expected_device_share = r.point()?;
+        let pending = PendingServerShare {
+          binding: EnrollmentBinding::new(ctx_digest, purpose, group_key, enrollment_id),
+          group_key: group_key.point()?,
+          secret,
+          expected_device_share,
+          check: None,
+        };
+        pending.check_share()?;
+        if pending.result_pair()? != result_pair {
+          return Err(Error::Persist("pending share is not the record's pair"));
+        }
+        EnrollmentState::Pending(Box::new(pending))
+      }
+      STATE_ACTIVE => EnrollmentState::Active {
+        ctx_digest: r.array()?,
+        device_share: r.point()?,
+      },
+      STATE_REVOKED => EnrollmentState::Revoked,
+      _ => return Err(Error::Encoding("bad enrollment state")),
+    };
+    Ok(Self { info, state })
   }
 }
 

@@ -12,7 +12,10 @@
 //!    [`ServerEnrollment::storage_challenge`]: the server's FROST nonce
 //!    commitment for a test signature, bound to the enrollment. The server
 //!    keeps the nonce in the pending record (one outstanding challenge; a new
-//!    challenge replaces the old one).
+//!    challenge replaces the old one), or, when records and nonces live in
+//!    separate tables, gets it in its storage form instead
+//!    ([`ServerEnrollment::issue_storage_challenge`], answered with
+//!    [`ServerEnrollment::activate_with`]; see [`crate::persist`]).
 //! 2. device: [`store_and_respond`] with its share and its [`ShareStore`].
 //!    It writes the share (`PairShare::export_secret`) through the store,
 //!    fails unless the write succeeded, drops the exported bytes, reads the
@@ -49,6 +52,8 @@
 //! [`ServerEnrollment`]: crate::reshare::ServerEnrollment
 //! [`ServerEnrollment::storage_challenge`]: crate::reshare::ServerEnrollment::storage_challenge
 //! [`ServerEnrollment::activate`]: crate::reshare::ServerEnrollment::activate
+//! [`ServerEnrollment::issue_storage_challenge`]: crate::reshare::ServerEnrollment::issue_storage_challenge
+//! [`ServerEnrollment::activate_with`]: crate::reshare::ServerEnrollment::activate_with
 
 use dleq::DLEqProof;
 use flexible_transcript::{RecommendedTranscript, Transcript};
@@ -140,12 +145,19 @@ impl CheckMessage {
 /// signature of one enrollment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageChallenge {
-  ctx_digest: [u8; 32],
-  result_pair: PairId,
-  server: Commitment,
+  pub(crate) challenge_id: [u8; 32],
+  pub(crate) ctx_digest: [u8; 32],
+  pub(crate) result_pair: PairId,
+  pub(crate) server: Commitment,
 }
 
 impl StorageChallenge {
+  /// Which challenge this is (chosen by the server; the answer carries it
+  /// back, and a persisted nonce is bound to it).
+  pub const fn challenge_id(&self) -> [u8; 32] {
+    self.challenge_id
+  }
+
   /// The pair being enrolled (the device's stored share must be this pair's).
   pub const fn pair_id(&self) -> PairId {
     self.result_pair
@@ -168,14 +180,30 @@ pub(crate) struct Confirmation {
 pub struct StorageCheck {
   pub(crate) challenge: StorageChallenge,
   pub(crate) confirmation: Confirmation,
-  device: Commitment,
-  share: SignatureShare,
+  pub(crate) device: Commitment,
+  pub(crate) share: SignatureShare,
+}
+
+impl StorageCheck {
+  /// The challenge id this check answers.
+  pub const fn challenge_id(&self) -> [u8; 32] {
+    self.challenge.challenge_id
+  }
+
+  /// Whether this check answers exactly `challenge` (id, enrollment, pair
+  /// and the server's commitment). The server compares the decoded answer
+  /// with its **current** challenge before it takes the nonce out (T1 of
+  /// `docs/architecture.md` 4.1), so an answer that names the current id but
+  /// carries an older challenge never consumes the current nonce.
+  pub fn answers(&self, challenge: &StorageChallenge) -> bool {
+    self.challenge == *challenge
+  }
 }
 
 /// The server's one-time nonce for an outstanding challenge. Not `Clone`.
 pub(crate) struct ServerCheckNonce {
-  nonce: Nonce,
-  commitment: Commitment,
+  pub(crate) nonce: Nonce,
+  pub(crate) commitment: Commitment,
 }
 
 impl std::fmt::Debug for ServerCheckNonce {
@@ -459,10 +487,12 @@ fn respond<R: RngCore + CryptoRng>(
 pub(crate) fn server_challenge<R: RngCore + CryptoRng>(
   pending: &PairShare,
   binding: &EnrollmentBinding,
+  challenge_id: [u8; 32],
   rng: &mut R,
 ) -> (ServerCheckNonce, StorageChallenge) {
   let (nonce, commitment) = sign::commit(pending, rng);
   let challenge = StorageChallenge {
+    challenge_id,
     ctx_digest: binding.ctx_digest,
     result_pair: pending.pair_id(),
     server: commitment.clone(),

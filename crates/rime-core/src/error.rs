@@ -52,6 +52,26 @@ pub enum Error {
   /// Malformed bytes.
   #[error("encoding: {0}")]
   Encoding(&'static str),
+  /// A request signature (device key) could not be made or did not verify.
+  #[error("request authentication: {0}")]
+  Auth(&'static str),
+  /// A BIP-340 signature did not verify (an event, a log header).
+  #[error("invalid signature")]
+  InvalidSignature,
+  /// A sealed box between devices could not be sealed or opened, or its
+  /// content is not what the receiver expected.
+  #[error("sealed box: {0}")]
+  Channel(&'static str),
+  /// The permission log's cryptography refused a record, a checkpoint or
+  /// a key wrap.
+  #[error("permission log: {0}")]
+  Sync(&'static str),
+  /// A persisted record or nonce does not belong where it was opened.
+  #[error("persisted value: {0}")]
+  Persist(&'static str),
+  /// A takeover proof did not verify.
+  #[error("takeover proof: {0}")]
+  Takeover(&'static str),
 }
 
 /// Result type of `rime-core`.

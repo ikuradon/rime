@@ -225,6 +225,8 @@ round1 の放送の一貫性は自明。
 6. **`nip04.rs`**、**`event.rs`**（NIP-01 のシリアライズを `serde_json` に任せている。`JSON.stringify` と同じエスケープ）。
 7. **`sign.rs` / `dkg.rs`**: FROST の薄い包み。方針（kind）検査と nonce の一回性を型で保証している部分。
 8. **`import.rs`**・**`storage_check.rs`**（nsec の取り込みと保存確認）: 一覧と重点は [`nsec-import.md`](nsec-import.md)。
+9. U1 で足したもの（通信形式・永続形式・端末鍵・端末間の封筒・A のイベント ID への署名・権限ログ・移管の証明）:
+   一覧と重点は [`rime-core-u1.md`](rime-core-u1.md)。
 
 テスト専用でレビュー不要なもの: `src/tests/mod.rs` の `dealer_pair`（公式ベクトルを通すためのディーラー分割）。本番コードには
 テスト用の既知鍵は入っていない。`tests/fixtures/interop.json` の相手鍵は使い捨て。

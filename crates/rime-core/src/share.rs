@@ -123,7 +123,9 @@ impl PublicKey {
 pub struct PairId([u8; 32]);
 
 impl PairId {
-  pub(crate) const fn from_bytes(bytes: [u8; 32]) -> Self {
+  /// A pair id from its 32 bytes (e.g. read back from the API or a store).
+  /// Only an identifier: it names a pair, it proves nothing about it.
+  pub const fn from_bytes(bytes: [u8; 32]) -> Self {
     Self(bytes)
   }
 

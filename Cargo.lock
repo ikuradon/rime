@@ -1644,6 +1644,7 @@ dependencies = [
  "k256",
  "nostr",
  "rand_core 0.6.4",
+ "rime-api",
  "serde",
  "serde_json",
  "sha2",

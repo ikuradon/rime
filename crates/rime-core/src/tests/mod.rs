@@ -9,14 +9,19 @@
 //! wasm32.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod channel;
 mod check;
+mod device_key;
 mod ecdh;
 mod import;
 mod interop;
 mod keygen_sign;
 mod nip04;
 mod nip44_vectors;
+mod persist;
 mod reshare;
+mod sign_id;
+mod wire;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -230,16 +235,41 @@ pub(crate) fn activate_and_store(
   }
 }
 
-/// Runs the two-party DKG; returns (device, server).
-pub(crate) fn dkg_pair(purpose: KeyPurpose) -> (PairShare, PairShare) {
+/// A DKG context with fresh random ids.
+pub(crate) fn dkg_context(purpose: KeyPurpose) -> dkg::DkgContext {
+  dkg::DkgContext {
+    account: rand32(),
+    enrollment_id: rand32(),
+    purpose,
+  }
+}
+
+pub(crate) fn rand32() -> [u8; 32] {
+  let mut b = [0u8; 32];
+  rand_core::RngCore::fill_bytes(&mut OsRng, &mut b);
+  b
+}
+
+/// Runs the two-party DKG up to the pending record: (device result, the
+/// server's pending enrollment).
+pub(crate) fn dkg_pending(ctx: &dkg::DkgContext) -> (dkg::DeviceDkg, ServerEnrollment) {
   let mut rng = OsRng;
-  let (dev1, dev_r1) = dkg::part1(purpose, Role::Device, &mut rng).unwrap();
-  let (srv1, srv_r1) = dkg::part1(purpose, Role::Server, &mut rng).unwrap();
+  let (dev1, dev_r1) = dkg::part1(ctx, Role::Device, &mut rng).unwrap();
+  let (srv1, srv_r1) = dkg::part1(ctx, Role::Server, &mut rng).unwrap();
   let (dev2, dev_r2) = dkg::part2(dev1, &srv_r1).unwrap();
   let (srv2, srv_r2) = dkg::part2(srv1, &dev_r1).unwrap();
   let device = dkg::part3(dev2, &srv_r2).unwrap();
-  let server = dkg::part3(srv2, &dev_r2).unwrap();
+  let server = dkg::server_part3(srv2, &dev_r2).unwrap();
   (device, server)
+}
+
+/// Runs the two-party DKG and the storage check; returns (device, server).
+pub(crate) fn dkg_pair(purpose: KeyPurpose) -> (PairShare, PairShare) {
+  let ctx = dkg_context(purpose);
+  let (device, mut enrollment) = dkg_pending(&ctx);
+  let server =
+    activate_and_store(&mut enrollment, &device.share, &device.binding, &registry()).unwrap();
+  (device.share, server)
 }
 
 /// Full signing round between two shares.

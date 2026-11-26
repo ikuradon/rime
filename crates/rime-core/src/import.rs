@@ -93,10 +93,10 @@ impl ImportContext {
 /// the imported key's first pair, and the public parts it needs to check
 /// it. The device drops it once sent.
 pub struct ForServerImport {
-  ctx: ImportContext,
-  secret: Zeroizing<Scalar>,
-  device_share: ProjectivePoint,
-  server_share: ProjectivePoint,
+  pub(crate) ctx: ImportContext,
+  pub(crate) secret: Zeroizing<Scalar>,
+  pub(crate) device_share: ProjectivePoint,
+  pub(crate) server_share: ProjectivePoint,
 }
 
 impl std::fmt::Debug for ForServerImport {
@@ -294,7 +294,7 @@ pub fn server_accept_import(
   let group = ctx.group_key.point()?;
   // `PairShare::from_parts` (through the pending record's check) rejects the
   // identity, a sum other than A, and an odd y.
-  ServerEnrollment::pending_import(*account, ctx.binding(), group, secret, device_share)
+  ServerEnrollment::pending_first(*account, ctx.binding(), group, secret, device_share)
 }
 
 /// Test hooks that model a misbehaving device.
