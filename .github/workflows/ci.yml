@@ -19,7 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Installs node, pnpm, just, rust and wasm-pack from mise.toml
+      # Installs the tools from mise.toml. The sccache wrapper is disabled
+      # in GitHub Actions because rust-cache restores Cargo artifacts below.
       # (Rust components and the wasm32 target come from rust-toolchain.toml).
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
