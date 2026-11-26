@@ -79,8 +79,55 @@ pub const MAX_CHECKPOINT_PLAINTEXT: usize = nip44::MAX_PLAINTEXT;
 pub const MAX_PROVISIONAL: usize = 4096;
 /// Most bytes of one provisional record's content.
 pub const MAX_PROVISIONAL_BYTES: usize = 4096;
-/// Most publishers of one epoch (the account's active browser devices).
+/// Most publishers of one epoch — and the account-wide limit on active
+/// browser devices: every checkpoint lists them all as publishers (M2), so
+/// the server admits no browser beyond this ([`admit_browser`],
+/// `docs/architecture.md` 4.5).
 pub const MAX_PUBLISHERS: usize = 128;
+/// The account-wide limit on active browsers (= [`MAX_PUBLISHERS`]).
+pub const MAX_BROWSERS: usize = MAX_PUBLISHERS;
+/// Most members of one epoch: every active browser and every kit that can
+/// recover (M1). Well within the API's [`MAX_EPOCH_WRAPS`].
+pub const MAX_MEMBERS: usize = MAX_BROWSERS + MAX_RECOVERERS;
+const _: () = assert!(MAX_MEMBERS <= MAX_EPOCH_WRAPS as usize);
+
+/// The server's admission rule for a new browser (an added device, or a
+/// browser recovered from a kit), when its enrollment starts and again,
+/// atomically, when its pairs are activated (T2, before the member version
+/// changes): `browsers` counts the active browsers **and** the browser
+/// enrollments already admitted and not yet finished or cancelled. At the
+/// limit the new one is refused; the user revokes a browser first (a lost
+/// one, also from a kit, which may revoke as an active device).
+///
+/// # Errors
+///
+/// [`Error::Sync`] when `browsers` is already [`MAX_BROWSERS`].
+pub fn admit_browser(browsers: usize) -> Result<()> {
+  if browsers < MAX_BROWSERS {
+    Ok(())
+  } else {
+    Err(Error::Sync(
+      "the account has as many browsers as a checkpoint lists",
+    ))
+  }
+}
+
+/// The same rule for a new recovery kit: `kits` counts the kits that can
+/// recover (`active` and `revocation_pending` before `revocation_at`) and
+/// the kit enrollments admitted and not yet finished.
+///
+/// # Errors
+///
+/// [`Error::Sync`] when `kits` is already [`MAX_RECOVERERS`].
+pub fn admit_kit(kits: usize) -> Result<()> {
+  if kits < MAX_RECOVERERS {
+    Ok(())
+  } else {
+    Err(Error::Sync(
+      "the account has as many kits as a checkpoint lists",
+    ))
+  }
+}
 
 /// A record's plaintext is below NIP-44's extended-prefix threshold, so its
 /// ciphertext is header, nonce, 2-byte prefix, padded plaintext (its
@@ -496,6 +543,9 @@ fn check_roles(
   };
   let browsers = sorted(&roles.browsers);
   let kits = sorted(&roles.kits);
+  if browsers.len() > MAX_BROWSERS || kits.len() > MAX_RECOVERERS {
+    return Err(Error::Sync("the registry exceeds the account limits"));
+  }
   let mut members = browsers.clone();
   members.extend_from_slice(&kits);
   let members = sorted(&members);
@@ -1265,7 +1315,7 @@ fn read_body(bytes: &[u8]) -> Result<CheckpointBody> {
   let wraps_root: [u8; 32] = r.array()?;
   let member_version = r.u64()?;
   let count = usize::from(r.u16()?);
-  if count == 0 || count > MAX_EPOCH_WRAPS as usize || r.remaining() < count * 32 {
+  if count == 0 || count > MAX_MEMBERS || r.remaining() < count * 32 {
     return Err(Error::Sync("member list"));
   }
   let mut members = Vec::with_capacity(count);
@@ -1406,7 +1456,7 @@ fn seal_inner<R: RngCore + CryptoRng>(
   let mut members = draft.members.to_vec();
   members.sort_unstable_by_key(|k| k.to_bytes());
   members.dedup();
-  if members.is_empty() || members.len() > MAX_EPOCH_WRAPS as usize {
+  if members.is_empty() || members.len() > MAX_MEMBERS {
     return Err(Error::Sync("member count"));
   }
   check_member(&members, author.public_key())?;
@@ -1883,6 +1933,9 @@ fn check_wraps(
   check_checkpoint_info(info)?;
   if u32::try_from(wraps.len()).ok() != Some(info.wrap_count) {
     return Err(Error::Sync("counts differ from the checkpoint info"));
+  }
+  if wraps.len() > MAX_MEMBERS {
+    return Err(Error::Sync("more wraps than an epoch has members"));
   }
   if wraps
     .iter()

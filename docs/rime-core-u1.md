@@ -179,6 +179,12 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
       達しても既存のキットはどれも復旧に使える（猶予は縮めない、4.5）。書く側は 17 個目を拒否する（試験
       `every_kit_that_can_recover_fits`: 16 個は載り、チェックポイントと起点を通って残る、17 個は作れない）。
       `docs/architecture.md` 4.5 にも同じ上限を書いた。
+    - **現役のブラウザも同じやり方**: publishers は現役のブラウザちょうど全部（M2）なので、現役のブラウザはアカウントあたり
+      `MAX_BROWSERS`（= `MAX_PUBLISHERS` = 128）まで。メンバーは最大 `MAX_MEMBERS` = 144（封の上限 1024 以下、書く側・読む側
+      とも 144 を超える一覧を拒否）。U3 は登録の開始時と有効化（T2）で `sync::admit_browser` / `sync::admit_kit` を使い、
+      上限ちょうどで新しい登録を拒否する（メンバーの版が変わる前）。`check_publish` も上限を超える台帳を拒否する。試験
+      `the_account_limits_fit_one_checkpoint`（128 台＋16 個で公開・サーバの役割照合・起点の往復・`follow` が通る、
+      129 台目は書く側・台帳とも拒否、`admit_*` は上限ちょうどで拒否）。
     - **grant**: 全ブラウザを失ったとき、キット K は復旧（4.7。K の A・B の組をソースとし、新しいブラウザ N を
       `new_device_key` とする二つの再共有）で N の A と B が active になってから、最新まで進めた起点から
       `sync::grant_recovery(kit, &anchor, 自分の組, &RecoveryEvidence)` で、N に**次の一世代だけ**の公開権を与える。

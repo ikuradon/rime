@@ -2344,3 +2344,89 @@ fn an_extra_grant_is_not_ignored() {
     )
     .unwrap();
 }
+
+/// Re-review of PR #10 (8c0fffe): the account limits fit one checkpoint.
+/// 128 active browsers and 16 kits publish, pass the server's role check
+/// and survive the anchor; the 129th browser (and the 17th kit) is refused
+/// by the admission rule, so the member version never reaches a set that
+/// no checkpoint can list; a registry beyond the limits is refused too.
+#[test]
+fn the_account_limits_fit_one_checkpoint() {
+  assert_eq!(sync::MAX_BROWSERS, sync::MAX_PUBLISHERS);
+  assert_eq!(sync::MAX_MEMBERS, sync::MAX_BROWSERS + sync::MAX_RECOVERERS);
+  // Admission: up to the limit, not one more.
+  sync::admit_browser(sync::MAX_BROWSERS - 1).unwrap();
+  assert!(sync::admit_browser(sync::MAX_BROWSERS).is_err());
+  sync::admit_kit(sync::MAX_RECOVERERS - 1).unwrap();
+  assert!(sync::admit_kit(sync::MAX_RECOVERERS).is_err());
+
+  let account = rand32();
+  let author = DeviceKey::generate(&mut OsRng);
+  let mut browsers = vec![author.public_key()];
+  browsers.extend((1..sync::MAX_BROWSERS).map(|_| DeviceKey::generate(&mut OsRng).public_key()));
+  let kits: Vec<PublicKey> = (0..sync::MAX_RECOVERERS)
+    .map(|_| DeviceKey::generate(&mut OsRng).public_key())
+    .collect();
+  let mut members = browsers.clone();
+  members.extend_from_slice(&kits);
+  let registry = Recoveries::default().with_roles(&browsers, &kits);
+  let anchor = TrustAnchor::first(account, author.public_key());
+  let full = publish_with(
+    &author,
+    account,
+    1,
+    &genesis(),
+    (&members, &browsers, &kits),
+    None,
+    b"full",
+  );
+  let next = anchor
+    .check_publish(
+      &genesis(),
+      &full.header,
+      &info_of(&full),
+      &full.parts,
+      &full.wraps,
+      &registry,
+    )
+    .unwrap();
+  assert_eq!(next.publishers().len(), sync::MAX_BROWSERS);
+  let back = TrustAnchor::from_bytes(&next.to_bytes().unwrap()).unwrap();
+  assert_eq!(back, next);
+  anchor
+    .follow(&full.header, &info_of(&full), &full.parts, &full.wraps)
+    .unwrap();
+
+  // One browser more cannot be listed (the writer refuses) ...
+  let extra = DeviceKey::generate(&mut OsRng).public_key();
+  let mut too_many = browsers.clone();
+  too_many.push(extra);
+  let mut too_many_members = too_many.clone();
+  too_many_members.extend_from_slice(&kits);
+  assert!(
+    try_publish(
+      &author,
+      account,
+      1,
+      &genesis(),
+      (&too_many_members, &too_many, &kits),
+      None,
+      b"x"
+    )
+    .is_err()
+  );
+  // ... and leaving it out does not pass the server (M2), nor does a
+  // registry beyond the limit: hence the admission rule above.
+  let over = Recoveries::default().with_roles(&too_many, &kits);
+  assert!(matches!(
+    anchor.check_publish(
+      &genesis(),
+      &full.header,
+      &info_of(&full),
+      &full.parts,
+      &full.wraps,
+      &over
+    ),
+    Err(Error::Sync("the registry exceeds the account limits"))
+  ));
+}
