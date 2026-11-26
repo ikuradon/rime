@@ -44,6 +44,14 @@ impl Fixture {
     ok(&self.job_http(&self.device, id, "outcome", vec![]).await)
   }
 
+  async fn republish_http(&self, id: Id, response_event_id: Hex32) -> JobStepReply {
+    let request = JobStep::Republish {
+      lease: lease(&self.claim_http(id).await),
+      response_event_id,
+    };
+    ok(&self.job_post(id, "steps", &request).await)
+  }
+
   fn completion(&self, claim: &JobClaim) -> JobCompletion {
     let event = UnsignedEvent {
       pubkey: self.b.share.public_key(),
@@ -309,15 +317,11 @@ async fn http_completion_replays_and_next_day_republish_checks_client() {
   assert_eq!(f.outcome_http(other).await.state, JobOutcomeState::Open);
 
   let successor = f.enqueue("successor").await;
-  let step = JobStep::Republish {
-    lease: lease(&f.claim_http(successor).await),
-    response_event_id: done.event_id.clone(),
-  };
   let republished = JobStepReply::Republished {
-    event_id: done.event_id,
+    event_id: done.event_id.clone(),
   };
   assert_eq!(
-    ok::<JobStepReply>(&f.job_post(successor, "steps", &step).await),
+    f.republish_http(successor, done.event_id.clone()).await,
     republished
   );
   let deliveries = f.store.job_outbox(10, f.files.clock.clone()).await.unwrap();
@@ -326,6 +330,26 @@ async fn http_completion_replays_and_next_day_republish_checks_client() {
   assert_eq!(
     f.outcome_http(successor).await.state,
     JobOutcomeState::Completed
+  );
+
+  // J2 was delivered a day after J1. Another day later J1 has aged out,
+  // but looking up J2 still leads to the same signed answer.
+  let clock = f.files.clock.clone();
+  f.store
+    .ack_job_delivery(deliveries[0].clone(), clock.clone())
+    .await
+    .unwrap();
+  clock.set(NOW + 48 * 3600);
+  f.store.maintain_jobs(clock.clone()).await.unwrap();
+  let j2 = f.outcome_http(successor).await;
+  let j3 = f.enqueue("duplicate after delivery of successor").await;
+  assert_eq!(
+    f.republish_http(j3, j2.response_event_id.unwrap()).await,
+    republished
+  );
+  assert_eq!(
+    f.store.job_outbox(10, clock).await.unwrap()[0].event,
+    original.event
   );
 }
 
@@ -475,6 +499,36 @@ async fn http_ecdh_denial_never_fixes_a_peer_or_returns_a_partial() {
   let detail: ApiError = serde_json::from_slice(&response.1).unwrap();
   assert_eq!(detail.error.retry_after_ms, Some(60_000));
   assert_eq!(f.claim_http(id).await, claim);
+}
+
+#[tokio::test]
+async fn http_parallel_signature_retries_return_the_fixed_result() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("parallel signature retries").await;
+  let claim = f.claim_http(id).await;
+  let user = f.user_step(&claim);
+  let (first, second) = tokio::join!(
+    f.job_post(id, "steps", &user),
+    f.job_post(id, "steps", &user),
+  );
+  assert_eq!(ok::<JobStepReply>(&first), ok::<JobStepReply>(&second));
+  assert_eq!(nonce_count(&f), 1);
+
+  let completion = f.completion(&claim);
+  let (first, second) = tokio::join!(
+    f.job_post(id, "complete", &completion),
+    f.job_post(id, "complete", &completion),
+  );
+  assert_eq!(ok::<JobCompleted>(&first), ok::<JobCompleted>(&second));
+  assert_eq!(nonce_count(&f), 0);
+  assert_eq!(
+    f.store
+      .job_outbox(10, f.files.clock.clone())
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
 }
 
 #[tokio::test]

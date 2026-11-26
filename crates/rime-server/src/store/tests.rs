@@ -292,9 +292,11 @@ fn dropping_directory_lock_releases_it_even_if_another_descriptor_is_alive() {
 #[test]
 fn sqlite_migrations_restart_and_retry_transactionally() {
   let files = Files::new();
+  let main_migrations = u64::try_from(MAIN_MIGRATIONS.len()).unwrap();
+  let local_migrations = u64::try_from(LOCAL_MIGRATIONS.len()).unwrap();
   {
     let db = files.open();
-    for (connection, migrations) in [(&db.main, 7), (&db.local, 3)] {
+    for (connection, migrations) in [(&db.main, main_migrations), (&db.local, local_migrations)] {
       let journal: String = connection
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .unwrap();
@@ -313,7 +315,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     )
     .is_err()
   );
-  assert_eq!(count(&db.main, "schema_migrations"), 7);
+  assert_eq!(count(&db.main, "schema_migrations"), main_migrations);
   migrate(&mut db.main, &[(3, "CREATE TABLE partial (foo INTEGER);")]).unwrap();
   migrate(
     &mut db.main,
@@ -323,7 +325,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     ],
   )
   .unwrap();
-  assert_eq!(count(&db.main, "schema_migrations"), 9);
+  assert_eq!(count(&db.main, "schema_migrations"), main_migrations + 2);
   let id = db.id;
   drop(db);
   assert_eq!(files.open().id, id);

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::{
   Json,
   http::{Method, StatusCode},
@@ -13,6 +15,7 @@ use rime_core::{
   server::{Commitment, SignatureShare, Wire, aggregate, aggregate_id, sign_event, sign_event_id},
 };
 use serde::de::DeserializeOwned;
+use tokio::sync::{Mutex, MutexGuard};
 
 use crate::store::{
   Id, hash,
@@ -20,6 +23,23 @@ use crate::store::{
 };
 
 use super::{Api, Failure};
+
+// Claim and step retries must not mistake a live T1–T2 operation for an
+// interrupted round. The stripe includes claim, release and republish.
+#[derive(Clone)]
+pub(super) struct JobOperations(Arc<[Mutex<()>; 64]>);
+
+impl Default for JobOperations {
+  fn default() -> Self {
+    Self(Arc::new(std::array::from_fn(|_| Mutex::new(()))))
+  }
+}
+
+impl JobOperations {
+  async fn lock(&self, job: Id) -> MutexGuard<'_, ()> {
+    self.0[usize::from(job[0]) % self.0.len()].lock().await
+  }
+}
 
 pub(super) struct Request {
   job: Id,
@@ -85,6 +105,7 @@ async fn dispatch(api: &Api, key: Id, request: Request) -> Result<Response, JobE
   } = request;
   let clock = api.clock.clone();
   let account = api.store.job_account(key, clock.clone()).await?;
+  let _operation = api.job_operations.lock(job).await;
   let access = |lease: LeaseRef| JobAccess {
     job,
     account,
