@@ -248,8 +248,8 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   if let Some(request) = sync::route(&parts.method, target, &body)? {
     return sync::handle(&api, key, request).await;
   }
-  if let Some(request) = jobs::route(&parts.method, target, &body)? {
-    return jobs::handle(&api, key, request).await;
+  if let Some(request) = jobs::route(&parts.method, target)? {
+    return jobs::handle(&api, key, request, &body).await;
   }
   let device = api
     .store

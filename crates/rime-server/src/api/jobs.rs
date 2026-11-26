@@ -43,23 +43,18 @@ impl JobOperations {
 
 pub(super) struct Request {
   job: Id,
-  body_hash: Id,
   action: Action,
 }
 
 enum Action {
   Claim,
-  Step(JobStep),
-  Complete(JobCompletion),
-  Release(JobRelease),
+  Step,
+  Complete,
+  Release,
   Outcome,
 }
 
-pub(super) fn route(
-  method: &Method,
-  target: &str,
-  body: &[u8],
-) -> Result<Option<Request>, Failure> {
+pub(super) fn route(method: &Method, target: &str) -> Result<Option<Request>, Failure> {
   let Some((job, action)) = target
     .strip_prefix("/v1/jobs/")
     .and_then(|path| path.split_once('/'))
@@ -67,42 +62,36 @@ pub(super) fn route(
     return Ok(None);
   };
   let action = match (method, action) {
-    (&Method::POST, "claim") => {
-      let JobClaimRequest {} = parse(body)?;
-      Action::Claim
-    }
-    (&Method::POST, "steps") => Action::Step(parse(body)?),
-    (&Method::POST, "complete") => Action::Complete(parse(body)?),
-    (&Method::POST, "release") => Action::Release(parse(body)?),
+    (&Method::POST, "claim") => Action::Claim,
+    (&Method::POST, "steps") => Action::Step,
+    (&Method::POST, "complete") => Action::Complete,
+    (&Method::POST, "release") => Action::Release,
     (&Method::GET, "outcome") => Action::Outcome,
     _ => return Ok(None),
   };
   let job = Hex32::try_from(job.to_owned())
     .map_err(|_| ErrorCode::BadRequest)?
     .to_bytes();
-  Ok(Some(Request {
-    job,
-    body_hash: hash(body),
-    action,
-  }))
+  Ok(Some(Request { job, action }))
 }
 
-fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
-  serde_json::from_slice(body).map_err(|_| ErrorCode::BadRequest.into())
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, JobError> {
+  serde_json::from_slice(body).map_err(|_| JobError::Invalid)
 }
 
-pub(super) async fn handle(api: &Api, key: Id, request: Request) -> Result<Response, Failure> {
-  dispatch(api, key, request)
+pub(super) async fn handle(
+  api: &Api,
+  key: Id,
+  request: Request,
+  body: &[u8],
+) -> Result<Response, Failure> {
+  dispatch(api, key, request, body)
     .await
     .map_err(|error| job_failure(error, api.clock.now()))
 }
 
-async fn dispatch(api: &Api, key: Id, request: Request) -> Result<Response, JobError> {
-  let Request {
-    job,
-    body_hash,
-    action,
-  } = request;
+async fn dispatch(api: &Api, key: Id, request: Request, body: &[u8]) -> Result<Response, JobError> {
+  let Request { job, action } = request;
   let clock = api.clock.clone();
   let account = api.store.job_account(key, clock.clone()).await?;
   let _operation = api.job_operations.lock(job).await;
@@ -113,26 +102,32 @@ async fn dispatch(api: &Api, key: Id, request: Request) -> Result<Response, JobE
     lease,
   };
   match action {
-    Action::Claim => Ok(
-      Json(
-        api
-          .store
-          .claim_incoming_job(job, account, key, clock)
-          .await?,
+    Action::Claim => {
+      let JobClaimRequest {} = parse(body)?;
+      Ok(
+        Json(
+          api
+            .store
+            .claim_incoming_job(job, account, key, clock)
+            .await?,
+        )
+        .into_response(),
       )
-      .into_response(),
-    ),
+    }
     Action::Outcome => {
       Ok(Json(api.store.job_outcome(job, account, key, clock).await?).into_response())
     }
-    Action::Release(request) => {
-      api.store.release_job(access(request.lease), clock).await?;
+    Action::Release => {
+      let JobRelease { lease } = parse(body)?;
+      api.store.release_job(access(lease), clock).await?;
       Ok(StatusCode::NO_CONTENT.into_response())
     }
-    Action::Complete(request) => {
-      complete(api, access(request.lease.clone()), body_hash, request).await
+    Action::Complete => {
+      let request: JobCompletion = parse(body)?;
+      complete(api, access(request.lease.clone()), hash(body), request).await
     }
-    Action::Step(step) => {
+    Action::Step => {
+      let step = parse(body)?;
       let reply = match step {
         JobStep::RenewLease { lease } => JobStepReply::RenewLease {
           lease: api
@@ -158,7 +153,7 @@ async fn dispatch(api: &Api, key: Id, request: Request) -> Result<Response, JobE
               api,
               access(lease),
               event_id.to_bytes(),
-              body_hash,
+              hash(body),
               submission,
             )
             .await?,
@@ -172,7 +167,7 @@ async fn dispatch(api: &Api, key: Id, request: Request) -> Result<Response, JobE
             .store
             .republish_job(
               access(lease),
-              body_hash,
+              hash(body),
               response_event_id.to_bytes(),
               Vec::new(),
               clock,
