@@ -1,0 +1,83 @@
+// Enrollments (see `crates/rime-api/src/enrollment.rs`).
+
+import type { DeviceKind, KeyPurpose } from "./account.ts";
+import type { B64, Hex32, Hex33 } from "./encoding.ts";
+import type { SealedBox } from "./pairing.ts";
+/** `POST /v1/enrollments`. */
+export type StartEnrollmentRequest =
+  | { kind: "dkg"; purpose: KeyPurpose }
+  | { kind: "import" }
+  | {
+      kind: "reshare";
+      purpose: KeyPurpose;
+      source_pair: Hex32;
+      /** From the new device's QR code, never from the server. */
+      new_device_key: Hex32;
+      new_device_name: string;
+      new_device_kind: DeviceKind;
+      known_shares_digest: Hex32;
+    };
+
+/** Per-kind data for the first step. */
+export type EnrollmentStart =
+  | { kind: "dkg" }
+  | { kind: "import" }
+  | {
+      kind: "reshare";
+      group_key: Hex32;
+      server_commitment: B64;
+      known_device_shares: Hex33[];
+    };
+
+/** Answer to `StartEnrollmentRequest`. */
+export interface EnrollmentTicket {
+  enrollment_id: Hex32;
+  account_id: Hex32;
+  purpose: KeyPurpose;
+  expires_at: number;
+  start: EnrollmentStart;
+}
+
+/** `POST /v1/enrollments/{enrollment_id}/messages`. */
+export type EnrollmentMessage =
+  | { step: "dkg_round1"; device_package: B64 }
+  /** `device_package` is secret (to the server). */
+  | { step: "dkg_round2"; device_package: B64 }
+  /** `for_server` is secret (to the server). */
+  | { step: "import_shares"; for_server: B64 }
+  /** `for_server` is secret (to the server). */
+  | { step: "reshare_contribution"; for_server: B64; sealed_for_new_device: SealedBox }
+  | { step: "storage_challenge" }
+  | { step: "storage_check"; check: B64 }
+  | { step: "cancel" };
+
+/** Answer to an `EnrollmentMessage`. */
+export type EnrollmentReply =
+  | { step: "dkg_round1"; server_package: B64 }
+  /** `server_package` is secret (to the device). */
+  | { step: "dkg_round2"; server_package: B64 }
+  | { step: "accepted"; pair_id: Hex32 }
+  | { step: "storage_challenge"; challenge: B64 }
+  | { step: "active"; pair_id: Hex32 }
+  | { step: "cancelled" };
+
+/** `GET /v1/enrollments/{enrollment_id}/new-device`, by the new device. */
+export interface NewDeviceBundle {
+  enrollment_id: Hex32;
+  sealed_from_source: SealedBox;
+  /** Secret (to the new device). */
+  from_server: B64;
+}
+
+export interface PendingEnrollment {
+  enrollment_id: Hex32;
+  purpose: KeyPurpose;
+  /** Whether `NewDeviceBundle` is ready. */
+  bundle_ready: boolean;
+  expires_at: number;
+}
+
+/** `GET /v1/devices/self/enrollments`, by a new device: enrollments naming its key. */
+export interface PendingEnrollments {
+  enrollments: PendingEnrollment[];
+}

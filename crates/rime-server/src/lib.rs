@@ -2,7 +2,12 @@
 //!
 //! One binary will serve the HTTP API for the WebApp, handle NIP-46 requests,
 //! send Web Push notifications and run a built-in relay that only accepts
-//! kind 24133 events. For now it only exposes `/healthz`.
+//! kind 24133 events. For now it only exposes `/healthz`; the interfaces
+//! between its parts are in [`ports`], the registration switch in
+//! [`config`] (see `docs/architecture.md`).
+
+pub mod config;
+pub mod ports;
 
 use axum::{Router, routing::get};
 

@@ -1,0 +1,58 @@
+//! Wire types between the Rime WebApp and `rime-server`.
+//!
+//! Everything a device and the server exchange as JSON over HTTP, as a Web
+//! Push payload, or in a pairing QR code. The TypeScript side is
+//! `packages/api-types`, written by hand to the same shape; the fixtures in
+//! `packages/api-types/fixtures` are checked by both (`tests/fixtures.rs`
+//! here, `packages/api-types/test` there), so the two cannot drift apart
+//! silently. `docs/architecture.md` describes the protocol (which request
+//! carries which type, authentication, leases and fences, errors).
+//!
+//! Conventions:
+//!
+//! - Field names are `snake_case`; tagged unions carry their tag in one
+//!   field (`kind`, `step` or `type`) with `snake_case` values.
+//! - Unknown fields are refused (`deny_unknown_fields`); optional fields are
+//!   left out rather than sent as `null`.
+//! - Keys, ids and signatures are lowercase hex ([`Hex32`], [`Hex33`],
+//!   [`Hex64`]), as in Nostr. Messages of `rime-core` (DKG packages,
+//!   storage checks, signature shares, ...) are opaque to this crate: their
+//!   versioned binary encoding comes from `rime-core` and travels as
+//!   unpadded base64url ([`B64`]).
+//! - Times are Unix seconds (`u64`, safe as a JS number).
+//!
+//! This crate holds no cryptography and no secrets of its own; some fields
+//! carry secret material encoded by `rime-core` (say so in their docs) and
+//! must never be logged.
+
+mod account;
+mod encoding;
+mod enrollment;
+mod error;
+mod event;
+mod job;
+mod pairing;
+mod push;
+mod server;
+
+pub use account::{
+  CreateAccountRequest, CreateAccountResponse, DeviceInfo, DeviceKind, DeviceList, KeyPurpose,
+  PairInfo, PairState, RevokeDeviceResponse,
+};
+pub use encoding::{B64, EncodingError, Hex, Hex32, Hex33, Hex64};
+pub use enrollment::{
+  EnrollmentMessage, EnrollmentReply, EnrollmentStart, EnrollmentTicket, NewDeviceBundle,
+  PendingEnrollment, PendingEnrollments, StartEnrollmentRequest,
+};
+pub use error::{ApiError, ErrorBody, ErrorCode};
+pub use event::{NostrEvent, UnsignedNostrEvent};
+pub use job::{
+  JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobRelease, JobStep, JobStepReply, Lease,
+  LeaseRef, Nip46Request, SessionUpdate,
+};
+pub use pairing::{PAIRING_URI_PREFIX, PairingInvite, SealedBox};
+pub use push::{PushKeys, PushMessage, PutPushSubscription, WebPushSubscription};
+pub use server::{Registration, ServerInfo};
+
+/// Version of the HTTP API; every path starts with `/v{API_VERSION}`.
+pub const API_VERSION: u32 = 1;

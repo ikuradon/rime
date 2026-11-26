@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rime-core", "crates/rime-wasm", "crates/rime-server"]
+members = ["crates/rime-api", "crates/rime-core", "crates/rime-wasm", "crates/rime-server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,12 +10,16 @@ publish = false
 repository = "https://github.com/ikuradon/rime"
 
 [workspace.dependencies]
+rime-api = { path = "crates/rime-api" }
 rime-core = { path = "crates/rime-core" }
 
 anyhow = "1.0.105"
 axum = "0.8.9"
 http-body-util = "0.1.5"
-tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.17"
+tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

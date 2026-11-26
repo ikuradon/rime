@@ -1,0 +1,16 @@
+[
+  "bad_request",
+  "check_failed",
+  "conflict",
+  "enrollment_closed",
+  "forbidden",
+  "internal",
+  "invite_invalid",
+  "job_closed",
+  "lease_lost",
+  "not_found",
+  "rate_limited",
+  "registration_closed",
+  "unauthorized",
+  "unavailable"
+]

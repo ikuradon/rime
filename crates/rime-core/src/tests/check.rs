@@ -9,10 +9,13 @@ use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
 use super::reshare::{known_for, run_to_d2};
-use super::{MemoryStore, activate_and_store, answer_check, challenge_of, dkg_pair, registry};
+use super::{
+  AsyncMemoryStore, MemoryStore, activate_and_store, answer_check, block_on, challenge_of,
+  dkg_pair, registry,
+};
 use crate::import;
 use crate::reshare::{Activation, Challenge, ServerEnrollment};
-use crate::share::{KeyPurpose, PairShare};
+use crate::share::{KeyPurpose, PairId, PairShare};
 use crate::storage_check::{self, EnrollmentBinding, StorageChallenge, StorageCheck};
 use crate::{Error, Result};
 
@@ -143,6 +146,92 @@ fn the_answer_needs_a_successful_write_and_read_back() {
   let check = answer(&mut store).unwrap();
   assert_eq!(
     store.held(d2.pair_id()),
+    Some(d2.export_secret().unwrap().as_slice())
+  );
+  assert!(matches!(
+    activate(&mut enrollment, &check),
+    Ok(Activation::Prepared(_))
+  ));
+}
+
+/// The asynchronous entry point (for `IndexedDB` behind `rime-wasm`) follows
+/// the same rules as the synchronous one: every store failure, a lost write,
+/// a wrong read-back and an occupied slot give the same error, nothing is
+/// written where the synchronous path writes nothing, and a working store
+/// gives an answer the server accepts.
+#[test]
+fn the_async_store_follows_the_same_rules() {
+  let (d1, d2, mut enrollment, binding) = pending();
+  let challenge = challenge_of(&mut enrollment);
+  let other = d1.export_secret().unwrap();
+  let stores: Vec<fn(&[u8]) -> MemoryStore> = vec![
+    |_| MemoryStore {
+      fail_write: true,
+      ..MemoryStore::default()
+    },
+    |_| MemoryStore {
+      fail_read: true,
+      ..MemoryStore::default()
+    },
+    |_| MemoryStore {
+      fail_read_before_write: true,
+      ..MemoryStore::default()
+    },
+    |_| MemoryStore {
+      drop_writes: true,
+      ..MemoryStore::default()
+    },
+    MemoryStore::reading,
+    |other| {
+      let mut store = MemoryStore {
+        misroute: true,
+        ..MemoryStore::default()
+      };
+      store.preload(PairId::from_bytes([1; 32]), other);
+      store
+    },
+  ];
+  for (i, make) in stores.iter().enumerate() {
+    let mut sync_store = make(&other);
+    let mut async_store = AsyncMemoryStore(make(&other));
+    let sync =
+      storage_check::store_and_respond(&d2, &mut sync_store, &binding, &challenge, &mut OsRng);
+    let not_sync = block_on(storage_check::store_and_respond_async(
+      &d2,
+      &mut async_store,
+      &binding,
+      &challenge,
+      &mut OsRng,
+    ));
+    assert_eq!(
+      sync.map(drop).map_err(|e| e.to_string()),
+      not_sync.map(drop).map_err(|e| e.to_string()),
+      "store {i}"
+    );
+    assert_eq!(
+      sync_store.slots.len(),
+      async_store.0.slots.len(),
+      "store {i}"
+    );
+  }
+
+  // Not the pair being enrolled: refused before the store is touched.
+  let mut store = AsyncMemoryStore(MemoryStore::default());
+  assert!(matches!(
+    block_on(storage_check::store_and_respond_async(
+      &d1, &mut store, &binding, &challenge, &mut OsRng
+    )),
+    Err(Error::Check(_))
+  ));
+  assert!(store.0.slots.is_empty());
+
+  let mut store = AsyncMemoryStore(MemoryStore::default());
+  let check = block_on(storage_check::store_and_respond_async(
+    &d2, &mut store, &binding, &challenge, &mut OsRng,
+  ))
+  .unwrap();
+  assert_eq!(
+    store.0.held(d2.pair_id()),
     Some(d2.export_secret().unwrap().as_slice())
   );
   assert!(matches!(

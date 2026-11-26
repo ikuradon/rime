@@ -9,6 +9,7 @@ WebApp（PWA）を起こし、WebApp の Service Worker が自動で署名する
 
 ```
 crates/                 Cargo workspace
+  rime-api/             WebApp とサーバ間の JSON の型（serde。TS 版は packages/api-types）
   rime-core/            暗号の中核（FROST・NIP-46 の型）
   rime-wasm/            rime-core を wasm-bindgen でブラウザ向けに包む
   rime-server/          API・NIP-46・Web Push・kind 24133 専用 Relay（tokio + axum）
@@ -17,9 +18,9 @@ apps/                   pnpm workspace（Vite+）
                         Service Worker は src/service-worker/
   lp/                   ランディングページ: SvelteKit（全ページ prerender）
 packages/
-  api-types/            WebApp とサーバ間の型（TypeScript）
+  api-types/            WebApp とサーバ間の型（TypeScript）と、Rust との共有フィクスチャ
   crypto-interop/       rime-core の署名・暗号文を nostr-tools で検証するテスト
-docs/                   設計メモ（暗号の技術検証の報告: crypto-spike.md）
+docs/                   設計メモ（部品の境目: architecture.md、暗号の技術検証: crypto-spike.md）
 ```
 
 ## 必要なもの

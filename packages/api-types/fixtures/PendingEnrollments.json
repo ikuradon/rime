@@ -1,0 +1,10 @@
+{
+  "enrollments": [
+    {
+      "enrollment_id": "4444444444444444444444444444444444444444444444444444444444444444",
+      "purpose": "user",
+      "bundle_ready": true,
+      "expires_at": 1790000600
+    }
+  ]
+}

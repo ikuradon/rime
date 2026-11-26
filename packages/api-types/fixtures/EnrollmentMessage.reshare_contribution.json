@@ -1,0 +1,9 @@
+{
+  "step": "reshare_contribution",
+  "for_server": "AQID",
+  "sealed_for_new_device": {
+    "v": 1,
+    "sender_key": "1111111111111111111111111111111111111111111111111111111111111111",
+    "ciphertext": "AQID"
+  }
+}

@@ -1,0 +1,24 @@
+// Web Push (see `crates/rime-api/src/push.rs`).
+
+import type { B64, Hex32 } from "./encoding.ts";
+export interface PushKeys {
+  p256dh: B64;
+  auth: B64;
+}
+
+/** `PushSubscription.toJSON()` minus `expirationTime`. */
+export interface WebPushSubscription {
+  endpoint: string;
+  keys: PushKeys;
+}
+
+/** `PUT /v1/devices/self/push`. */
+export interface PutPushSubscription {
+  subscription: WebPushSubscription;
+}
+
+/** Web Push payload. Wakes the device; carries no secrets. */
+export type PushMessage =
+  | { type: "job"; job_id: Hex32; account_id: Hex32; deadline: number }
+  | { type: "enrollment"; enrollment_id: Hex32 }
+  | { type: "revoked"; account_id: Hex32 };

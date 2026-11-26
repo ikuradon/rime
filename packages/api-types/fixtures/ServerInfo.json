@@ -1,0 +1,8 @@
+{
+  "api_version": 1,
+  "server_version": "0.1.0",
+  "registration": "invite",
+  "vapid_public_key": "AQID",
+  "relay_url": "wss://rime.example/relay",
+  "server_time": 1790000000
+}

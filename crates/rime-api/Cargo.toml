@@ -1,0 +1,17 @@
+[package]
+name = "rime-api"
+description = "Wire types between the Rime WebApp and rime-server (JSON over HTTP, Web Push payloads, pairing QR)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

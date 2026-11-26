@@ -33,7 +33,7 @@ use crate::reshare::{
 };
 use crate::share::{KeyPurpose, PairId, PairShare, PublicKey, Role};
 use crate::storage_check::{
-  self, EnrollmentBinding, ShareStore, StorageChallenge, StorageCheck, StoreError,
+  self, AsyncShareStore, EnrollmentBinding, ShareStore, StorageChallenge, StorageCheck, StoreError,
 };
 use crate::{Result, dkg, sign};
 use zeroize::Zeroizing;
@@ -140,6 +140,52 @@ impl ShareStore for MemoryStore {
       return Err(StoreError);
     }
     Ok(self.slots.get(&self.key(pair)).cloned())
+  }
+}
+
+/// The same store behind the asynchronous trait, so the async entry point
+/// runs through every failure knob. Each call yields once before it
+/// completes, like a real asynchronous store.
+pub(crate) struct AsyncMemoryStore(pub(crate) MemoryStore);
+
+impl AsyncShareStore for AsyncMemoryStore {
+  async fn write(&mut self, pair: PairId, bytes: &[u8]) -> core::result::Result<(), StoreError> {
+    yield_once().await;
+    ShareStore::write(&mut self.0, pair, bytes)
+  }
+
+  async fn read(
+    &self,
+    pair: PairId,
+  ) -> core::result::Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
+    yield_once().await;
+    ShareStore::read(&self.0, pair)
+  }
+}
+
+/// A future that is pending once, then ready.
+async fn yield_once() {
+  let mut yielded = false;
+  std::future::poll_fn(|cx| {
+    if yielded {
+      std::task::Poll::Ready(())
+    } else {
+      yielded = true;
+      cx.waker().wake_by_ref();
+      std::task::Poll::Pending
+    }
+  })
+  .await;
+}
+
+/// Drives a future that never waits on anything external to completion.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+  let mut future = std::pin::pin!(future);
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  loop {
+    if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+      return out;
+    }
   }
 }
 
