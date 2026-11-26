@@ -181,10 +181,13 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
       `docs/architecture.md` 4.5 にも同じ上限を書いた。
     - **現役のブラウザも同じやり方**: publishers は現役のブラウザちょうど全部（M2）なので、現役のブラウザはアカウントあたり
       `MAX_BROWSERS`（= `MAX_PUBLISHERS` = 128）まで。メンバーは最大 `MAX_MEMBERS` = 144（封の上限 1024 以下、書く側・読む側
-      とも 144 を超える一覧を拒否）。U3 は登録の開始時と有効化（T2）で `sync::admit_browser` / `sync::admit_kit` を使い、
+      とも 144 を超える一覧を拒否）。U3 は登録の開始時と有効化（T2）で `sync::admit(SlotKind, 占有, 端末鍵)` を使い（枠は端末鍵ごとに一つ、A と B と T2 は同じ
+      枠）、
       上限ちょうどで新しい登録を拒否する（メンバーの版が変わる前）。`check_publish` も上限を超える台帳を拒否する。試験
       `the_account_limits_fit_one_checkpoint`（128 台＋16 個で公開・サーバの役割照合・起点の往復・`follow` が通る、
-      129 台目は書く側・台帳とも拒否、`admit_*` は上限ちょうどで拒否）。
+      129 台目は書く側・台帳とも拒否）、`the_last_slot_is_one_device_s`（127 台 → 端末 N の A → B → 再送 → T2 で 128 台、
+      その間の別の端末 M は拒否、一台失効すれば M が入れる。キットの 15 → 16 も同じ）、`the_wrap_count_is_bounded_by_the_members`
+      （取得前の件数検査は 144 で通り 145 で拒否）。
     - **grant**: 全ブラウザを失ったとき、キット K は復旧（4.7。K の A・B の組をソースとし、新しいブラウザ N を
       `new_device_key` とする二つの再共有）で N の A と B が active になってから、最新まで進めた起点から
       `sync::grant_recovery(kit, &anchor, 自分の組, &RecoveryEvidence)` で、N に**次の一世代だけ**の公開権を与える。

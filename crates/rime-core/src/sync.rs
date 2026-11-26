@@ -81,7 +81,7 @@ pub const MAX_PROVISIONAL: usize = 4096;
 pub const MAX_PROVISIONAL_BYTES: usize = 4096;
 /// Most publishers of one epoch — and the account-wide limit on active
 /// browser devices: every checkpoint lists them all as publishers (M2), so
-/// the server admits no browser beyond this ([`admit_browser`],
+/// the server admits no browser beyond this ([`admit`],
 /// `docs/architecture.md` 4.5).
 pub const MAX_PUBLISHERS: usize = 128;
 /// The account-wide limit on active browsers (= [`MAX_PUBLISHERS`]).
@@ -91,41 +91,60 @@ pub const MAX_BROWSERS: usize = MAX_PUBLISHERS;
 pub const MAX_MEMBERS: usize = MAX_BROWSERS + MAX_RECOVERERS;
 const _: () = assert!(MAX_MEMBERS <= MAX_EPOCH_WRAPS as usize);
 
-/// The server's admission rule for a new browser (an added device, or a
-/// browser recovered from a kit), when its enrollment starts and again,
-/// atomically, when its pairs are activated (T2, before the member version
-/// changes): `browsers` counts the active browsers **and** the browser
-/// enrollments already admitted and not yet finished or cancelled. At the
-/// limit the new one is refused; the user revokes a browser first (a lost
-/// one, also from a kit, which may revoke as an active device).
-///
-/// # Errors
-///
-/// [`Error::Sync`] when `browsers` is already [`MAX_BROWSERS`].
-pub fn admit_browser(browsers: usize) -> Result<()> {
-  if browsers < MAX_BROWSERS {
-    Ok(())
-  } else {
-    Err(Error::Sync(
-      "the account has as many browsers as a checkpoint lists",
-    ))
+/// What a slot of the account's limits is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotKind {
+  /// An active browser ([`MAX_BROWSERS`]).
+  Browser,
+  /// A recovery kit that can recover ([`MAX_RECOVERERS`]).
+  Kit,
+}
+
+impl SlotKind {
+  /// The limit of this kind.
+  pub const fn limit(self) -> usize {
+    match self {
+      Self::Browser => MAX_BROWSERS,
+      Self::Kit => MAX_RECOVERERS,
+    }
   }
 }
 
-/// The same rule for a new recovery kit: `kits` counts the kits that can
-/// recover (`active` and `revocation_pending` before `revocation_at`) and
-/// the kit enrollments admitted and not yet finished.
+/// The server's admission rule for the account limits, counted in **device
+/// keys**: one slot per device key of the kind, whether the device is
+/// active or only reserved (an admitted enrollment not yet finished,
+/// cancelled or expired). `occupied` is every such key of the account
+/// (active and reserved, `key` itself included once it is reserved). A
+/// device's A and B enrollments, their retries and the activation (T2)
+/// all use the device's one slot.
+///
+/// - Start of an enrollment (A, or B): admitted if `key` already holds a
+///   slot, else if a slot is free; then `key` is reserved.
+/// - Activation (T2), atomically with it: admitted if `key` holds a slot
+///   and the occupied slots are within the limit; then the reservation
+///   becomes the active device. A failed or expired enrollment releases
+///   the slot (when no other enrollment of that key holds it).
+///
+/// So the device that takes the last free slot activates, and another key
+/// asking for it meanwhile is refused; the member version never reaches a
+/// set that no checkpoint can list.
 ///
 /// # Errors
 ///
-/// [`Error::Sync`] when `kits` is already [`MAX_RECOVERERS`].
-pub fn admit_kit(kits: usize) -> Result<()> {
-  if kits < MAX_RECOVERERS {
+/// [`Error::Sync`] when the limit has no slot for `key`.
+pub fn admit(kind: SlotKind, occupied: &[PublicKey], key: PublicKey) -> Result<()> {
+  let mut keys = occupied.to_vec();
+  keys.sort_unstable_by_key(|k| k.to_bytes());
+  keys.dedup();
+  let fits = if keys.contains(&key) {
+    keys.len() <= kind.limit()
+  } else {
+    keys.len() < kind.limit()
+  };
+  if fits {
     Ok(())
   } else {
-    Err(Error::Sync(
-      "the account has as many kits as a checkpoint lists",
-    ))
+    Err(Error::Sync("no free slot under the account limit"))
   }
 }
 
@@ -1658,10 +1677,11 @@ fn seal_inner<R: RngCore + CryptoRng>(
 /// # Errors
 ///
 /// [`Error::Sync`] for a part count outside `1..=MAX_EPOCH_PARTS` or a wrap
-/// count outside `1..=MAX_EPOCH_WRAPS`.
+/// count outside `1..=MAX_MEMBERS` (an epoch's members, below the API's
+/// `MAX_EPOCH_WRAPS`).
 pub fn check_checkpoint_info(info: &CheckpointInfo) -> Result<()> {
   if !(1..=MAX_EPOCH_PARTS).contains(&info.part_count)
-    || !(1..=MAX_EPOCH_WRAPS).contains(&info.wrap_count)
+    || !(1..=MAX_MEMBERS).contains(&usize::try_from(info.wrap_count).unwrap_or(usize::MAX))
   {
     return Err(Error::Sync("checkpoint counts out of range"));
   }

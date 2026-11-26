@@ -2354,11 +2354,12 @@ fn an_extra_grant_is_not_ignored() {
 fn the_account_limits_fit_one_checkpoint() {
   assert_eq!(sync::MAX_BROWSERS, sync::MAX_PUBLISHERS);
   assert_eq!(sync::MAX_MEMBERS, sync::MAX_BROWSERS + sync::MAX_RECOVERERS);
-  // Admission: up to the limit, not one more.
-  sync::admit_browser(sync::MAX_BROWSERS - 1).unwrap();
-  assert!(sync::admit_browser(sync::MAX_BROWSERS).is_err());
-  sync::admit_kit(sync::MAX_RECOVERERS - 1).unwrap();
-  assert!(sync::admit_kit(sync::MAX_RECOVERERS).is_err());
+  // Admission (the transitions are in `the_last_slot_is_one_device_s`).
+  let full_set: Vec<PublicKey> = (0..sync::MAX_BROWSERS)
+    .map(|_| DeviceKey::generate(&mut OsRng).public_key())
+    .collect();
+  let newcomer = DeviceKey::generate(&mut OsRng).public_key();
+  assert!(sync::admit(sync::SlotKind::Browser, &full_set, newcomer).is_err());
 
   let account = rand32();
   let author = DeviceKey::generate(&mut OsRng);
@@ -2429,4 +2430,98 @@ fn the_account_limits_fit_one_checkpoint() {
     ),
     Err(Error::Sync("the registry exceeds the account limits"))
   ));
+}
+
+/// A small model of the server's slots (U3 keeps them in its database):
+/// active and reserved device keys of one kind, with the admission rule of
+/// `sync::admit` at each step.
+struct Slots {
+  kind: sync::SlotKind,
+  active: Vec<PublicKey>,
+  reserved: Vec<PublicKey>,
+}
+
+impl Slots {
+  fn occupied(&self) -> Vec<PublicKey> {
+    let mut v = self.active.clone();
+    v.extend_from_slice(&self.reserved);
+    v
+  }
+
+  /// The start of one enrollment (A or B) of `key`.
+  fn start(&mut self, key: PublicKey) -> crate::Result<()> {
+    sync::admit(self.kind, &self.occupied(), key)?;
+    if !self.reserved.contains(&key) && !self.active.contains(&key) {
+      self.reserved.push(key);
+    }
+    Ok(())
+  }
+
+  /// T2 of `key` (after both A and B passed their storage checks).
+  fn activate(&mut self, key: PublicKey) -> crate::Result<()> {
+    if !self.reserved.contains(&key) {
+      return Err(Error::Sync("no reservation"));
+    }
+    sync::admit(self.kind, &self.occupied(), key)?;
+    self.reserved.retain(|k| *k != key);
+    self.active.push(key);
+    Ok(())
+  }
+}
+
+fn keys(n: usize) -> Vec<PublicKey> {
+  (0..n)
+    .map(|_| DeviceKey::generate(&mut OsRng).public_key())
+    .collect()
+}
+
+/// Re-review of PR #10 (44b01d2): the last slot belongs to the device that
+/// reserved it, through its A and B enrollments, their retries and T2; a
+/// second device asking for it meanwhile is refused. For browsers 127 → 128
+/// and kits 15 → 16; one more is refused.
+#[test]
+fn the_last_slot_is_one_device_s() {
+  for kind in [sync::SlotKind::Browser, sync::SlotKind::Kit] {
+    let limit = kind.limit();
+    let mut slots = Slots {
+      kind,
+      active: keys(limit - 1),
+      reserved: Vec::new(),
+    };
+    let (n, m) = (keys(1)[0], keys(1)[0]);
+    // N's A enrollment takes the last slot.
+    slots.start(n).unwrap();
+    // M asks for it meanwhile: refused (A or B alike).
+    assert!(slots.start(m).is_err());
+    // N's B enrollment, and a retry of A, use N's own slot.
+    slots.start(n).unwrap();
+    slots.start(n).unwrap();
+    // T2: N becomes active; the account is at the limit.
+    slots.activate(n).unwrap();
+    assert_eq!(slots.active.len(), limit);
+    // A retry of T2 (lost answer) does not move anything; M is still refused.
+    assert!(slots.activate(n).is_err());
+    assert!(slots.start(m).is_err());
+    assert!(slots.activate(m).is_err());
+    // One device fewer (a revocation) frees a slot for M.
+    slots.active.retain(|k| *k != n);
+    slots.start(m).unwrap();
+    slots.activate(m).unwrap();
+    assert_eq!(slots.active.len(), limit);
+  }
+  // A set already over the limit admits nobody, not even its own members.
+  let over = keys(sync::MAX_RECOVERERS + 1);
+  assert!(sync::admit(sync::SlotKind::Kit, &over, over[0]).is_err());
+}
+
+/// The count check before fetching uses an epoch's real limit: 144 wraps
+/// pass, 145 are refused (the API's format limit is 1024).
+#[test]
+fn the_wrap_count_is_bounded_by_the_members() {
+  let r = rotate(1, b"s", &[], &[]);
+  let mut info = info_of(&r.sealed);
+  info.wrap_count = u32::try_from(sync::MAX_MEMBERS).unwrap();
+  sync::check_checkpoint_info(&info).unwrap();
+  info.wrap_count += 1;
+  assert!(sync::check_checkpoint_info(&info).is_err());
 }
