@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{B64, Hex32, NostrEvent, UnsignedNostrEvent};
 
+/// Most relays one [`JobStep::PrepareRelays`] may name.
+pub const MAX_PREPARE_RELAYS: usize = 8;
+
 /// `POST /v1/jobs/{job_id}/claim`. No fields: the server knows the device's
 /// pairs from its key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,7 +165,11 @@ pub enum JobStep {
   PrepareRelays {
     /// Current lease.
     lease: LeaseRef,
-    /// The relays the device would switch to.
+    /// The relays the device would switch to: at most
+    /// [`MAX_PREPARE_RELAYS`] after normalization and deduplication (more
+    /// is `bad_request`, before any connection is started). Each must pass
+    /// the server's relay policy (`docs/architecture.md` 4.4.6); the rest
+    /// come back in `rejected` without being contacted.
     relays: Vec<String>,
   },
   /// `sign_event` with A: the device's commitment and signature share
@@ -192,10 +199,16 @@ pub enum JobStepReply {
   /// Subscriptions in place (`EOSE` received) and not, after at most 10
   /// seconds.
   PrepareRelays {
-    /// Subscribed; the only relays the answer may announce.
+    /// Subscribed (normalized URLs); the only relays the answer may
+    /// announce. Only this step's candidates are reported: relays the key
+    /// already watches for other sessions stay subscribed either way.
     ready: Vec<String>,
-    /// Not subscribed in time; dropped from the watch again.
+    /// Allowed but not subscribed in time; this step's tentative watch on
+    /// them is dropped.
     failed: Vec<String>,
+    /// Refused by the relay policy (not `wss`, not on the allow list,
+    /// resolves to a non-public address, ...); never contacted.
+    rejected: Vec<String>,
   },
   /// The partial.
   EcdhPartial {

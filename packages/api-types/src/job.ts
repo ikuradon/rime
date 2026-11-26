@@ -2,6 +2,9 @@
 
 import type { B64, Hex32 } from "./encoding.ts";
 import type { NostrEvent, UnsignedNostrEvent } from "./event.ts";
+/** Most relays one `prepare_relays` step may name (after normalization). */
+export const MAX_PREPARE_RELAYS = 8;
+
 /** `POST /v1/jobs/{job_id}/claim`. */
 export type JobClaimRequest = Record<string, never>;
 
@@ -55,7 +58,7 @@ export interface JobProgress {
 export type JobStep =
   | { step: "renew_lease"; lease: LeaseRef }
   | { step: "ecdh_partial"; lease: LeaseRef; peer: Hex32 }
-  /** `switch_relays`: subscribe first; announce only the `ready` relays. */
+  /** `switch_relays`: subscribe first (at most `MAX_PREPARE_RELAYS`); announce only `ready`. */
   | { step: "prepare_relays"; lease: LeaseRef; relays: string[] }
   | {
       step: "sign_user_event";
@@ -69,7 +72,8 @@ export type JobStep =
 export type JobStepReply =
   | { step: "renew_lease"; lease: Lease }
   | { step: "ecdh_partial"; partial: B64 }
-  | { step: "prepare_relays"; ready: string[]; failed: string[] }
+  /** Only this step's candidates; `rejected` were refused by policy and never contacted. */
+  | { step: "prepare_relays"; ready: string[]; failed: string[]; rejected: string[] }
   | { step: "sign_user_event"; event: NostrEvent };
 
 /** Session changes only the device can know (the server cannot read requests). */

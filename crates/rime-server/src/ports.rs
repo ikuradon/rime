@@ -56,14 +56,20 @@ pub fn inbox(capacity: usize) -> (InboxSender, Inbox) {
   mpsc::channel(capacity)
 }
 
-/// What to watch for one B key.
+/// One watch on a B key: a set of relays held for one purpose (a client
+/// session's confirmed relays, or one `prepare_relays` step's candidates).
+/// Watches are **additive**: the hub subscribes on the union of all live
+/// watches of a key, and dropping one watch ends only the relays no other
+/// watch of that key still uses. The NIP-46 side holds one watch per
+/// client session and one tentative watch per `prepare_relays` step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Watch {
   /// B's public key (events `p`-tagged to it are delivered).
   pub signer_key: Hex32,
-  /// External relays to subscribe on for this key (from the bunker URI and
-  /// the devices' [`rime_api::SessionUpdate`]s). The built-in relay is
-  /// always watched.
+  /// External relays of this watch, already normalized and checked
+  /// against the relay policy by the caller (`docs/architecture.md` 4.4.6);
+  /// the hub applies the address checks again when it connects. The
+  /// built-in relay is always watched.
   pub external_relays: Vec<String>,
   /// Deliver only events created at or after this time (Unix seconds), so
   /// a reconnect does not replay old requests.
@@ -82,21 +88,30 @@ pub struct PublishOutcome {
   pub message: String,
 }
 
+/// Handle of one [`Watch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WatchId(pub u64);
+
 /// The relays, as the NIP-46 side sees them.
 pub trait RelayHub: Send + Sync + 'static {
-  /// Starts delivering events for `watch.signer_key`, or replaces the
-  /// relay set of an existing watch. The receiver resolves once the
-  /// subscription is in place on every relay of the set (the built-in relay
-  /// at once; an external relay when it has answered the `REQ` with `EOSE`),
-  /// or a relay gave up (connection failed, `CLOSED`, timeout), with one
-  /// outcome per relay. `prepare_relays` waits for it (at most 10 s) so the
-  /// device announces only relays that are ready (`docs/architecture.md`
-  /// 4.4.6).
-  fn watch(&self, watch: Watch) -> oneshot::Receiver<Vec<WatchOutcome>>;
+  /// Adds a watch (never replaces another: subscriptions of other watches
+  /// on the same key stay as they are). The receiver resolves once the
+  /// subscription is in place on every relay **of this watch** (the
+  /// built-in relay at once; an external relay when it has answered the
+  /// `REQ` with `EOSE`, or at once if another watch already holds it), or a
+  /// relay gave up (connection failed, `CLOSED`, refused by the address
+  /// checks, timeout), with one outcome per relay of this watch.
+  /// `prepare_relays` waits for it (at most 10 s) so the device announces
+  /// only relays that are ready (`docs/architecture.md` 4.4.6).
+  fn watch(&self, watch: Watch) -> (WatchId, oneshot::Receiver<Vec<WatchOutcome>>);
 
-  /// Stops delivering events for `signer_key` (account deleted, B
-  /// revoked everywhere).
-  fn unwatch(&self, signer_key: &Hex32);
+  /// Drops one watch. Relays still used by another watch of the same key
+  /// stay subscribed.
+  fn unwatch(&self, id: WatchId);
+
+  /// Drops every watch of `signer_key` (account deleted, B revoked
+  /// everywhere).
+  fn unwatch_key(&self, signer_key: &Hex32);
 
   /// Publishes a signed event (a NIP-46 response by B) to `targets`. The
   /// receiver gets one outcome per target once all have answered or timed
@@ -166,38 +181,81 @@ pub trait PushSender: Send + Sync + 'static {
 
 #[cfg(test)]
 mod tests {
+  use std::collections::{BTreeMap, BTreeSet};
   use std::sync::{Arc, Mutex};
 
   use rime_api::{Hex32, NostrEvent};
   use tokio::sync::oneshot;
 
-  use super::{Inbound, PublishOutcome, RelayHub, RelayRef, Watch, WatchOutcome, inbox};
+  use super::{Inbound, PublishOutcome, RelayHub, RelayRef, Watch, WatchId, WatchOutcome, inbox};
 
-  /// A hub that "publishes" by delivering the event back to its own inbox,
-  /// enough to show the traits work behind `Arc<dyn …>`.
+  /// A reference hub: watches are additive (the subscribed relays of a key
+  /// are the union of its live watches), `down` relays never get ready, and
+  /// publishing delivers the event back to its own inbox. Enough to pin
+  /// the contract and to show the trait works behind `Arc<dyn …>`.
   struct Loopback {
-    watched: Mutex<Vec<Hex32>>,
+    watches: Mutex<BTreeMap<WatchId, Watch>>,
+    next: Mutex<u64>,
+    down: BTreeSet<String>,
     tx: super::InboxSender,
   }
 
+  impl Loopback {
+    fn new(tx: super::InboxSender, down: &[&str]) -> Self {
+      Self {
+        watches: Mutex::new(BTreeMap::new()),
+        next: Mutex::new(0),
+        down: down.iter().map(|s| (*s).to_owned()).collect(),
+        tx,
+      }
+    }
+
+    /// External relays subscribed for `key` (union of live watches, minus
+    /// relays that are down).
+    fn subscribed(&self, key: &Hex32) -> BTreeSet<String> {
+      self
+        .watches
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|w| &w.signer_key == key)
+        .flat_map(|w| w.external_relays.iter().cloned())
+        .filter(|r| !self.down.contains(r))
+        .collect()
+    }
+  }
+
   impl RelayHub for Loopback {
-    fn watch(&self, watch: Watch) -> oneshot::Receiver<Vec<WatchOutcome>> {
-      self.watched.lock().unwrap().push(watch.signer_key);
+    fn watch(&self, watch: Watch) -> (WatchId, oneshot::Receiver<Vec<WatchOutcome>>) {
+      let id = {
+        let mut next = self.next.lock().unwrap();
+        *next += 1;
+        WatchId(*next)
+      };
       let (done, rx) = oneshot::channel();
       let mut outcomes = vec![WatchOutcome {
         relay: RelayRef::BuiltIn,
         ready: true,
       }];
-      outcomes.extend(watch.external_relays.into_iter().map(|url| WatchOutcome {
-        relay: RelayRef::External(url),
-        ready: true,
+      outcomes.extend(watch.external_relays.iter().map(|url| WatchOutcome {
+        relay: RelayRef::External(url.clone()),
+        ready: !self.down.contains(url),
       }));
+      self.watches.lock().unwrap().insert(id, watch);
       done.send(outcomes).unwrap();
-      rx
+      (id, rx)
     }
 
-    fn unwatch(&self, signer_key: &Hex32) {
-      self.watched.lock().unwrap().retain(|k| k != signer_key);
+    fn unwatch(&self, id: WatchId) {
+      self.watches.lock().unwrap().remove(&id);
+    }
+
+    fn unwatch_key(&self, signer_key: &Hex32) {
+      self
+        .watches
+        .lock()
+        .unwrap()
+        .retain(|_, w| &w.signer_key != signer_key);
     }
 
     fn publish(
@@ -206,7 +264,7 @@ mod tests {
       targets: Vec<RelayRef>,
     ) -> oneshot::Receiver<Vec<PublishOutcome>> {
       let (done, rx) = oneshot::channel();
-      let signer_key = self.watched.lock().unwrap()[0].clone();
+      let signer_key = event.pubkey.clone();
       self
         .tx
         .try_send(Inbound {
@@ -228,19 +286,20 @@ mod tests {
     }
   }
 
+  fn watch_of(key: &Hex32, relays: &[&str]) -> Watch {
+    Watch {
+      signer_key: key.clone(),
+      external_relays: relays.iter().map(|s| (*s).to_owned()).collect(),
+      since: 0,
+    }
+  }
+
   #[tokio::test]
   async fn a_hub_works_behind_a_trait_object() {
     let (tx, mut rx) = inbox(4);
-    let hub: Arc<dyn RelayHub> = Arc::new(Loopback {
-      watched: Mutex::new(Vec::new()),
-      tx,
-    });
+    let hub: Arc<dyn RelayHub> = Arc::new(Loopback::new(tx, &[]));
     let key = Hex32::from_bytes(&[2; 32]);
-    let ready = hub.watch(Watch {
-      signer_key: key.clone(),
-      external_relays: vec!["wss://relay.example".to_owned()],
-      since: 0,
-    });
+    let (_, ready) = hub.watch(watch_of(&key, &["wss://relay.example"]));
     assert!(ready.await.unwrap().iter().all(|o| o.ready));
     let event = NostrEvent {
       id: Hex32::from_bytes(&[1; 32]),
@@ -259,5 +318,46 @@ mod tests {
     let got = rx.recv().await.unwrap();
     assert_eq!(got.event, event);
     assert_eq!(got.signer_key, key);
+  }
+
+  /// The `prepare_relays` contract: a tentative watch reports only its own
+  /// candidates, and dropping it after every candidate failed leaves the
+  /// session's existing external relay (and another session's relay on the
+  /// same key) subscribed.
+  #[tokio::test]
+  async fn a_failed_preparation_keeps_existing_subscriptions() {
+    let (tx, _rx) = inbox(4);
+    let hub = Loopback::new(tx, &["wss://new-down.example"]);
+    let key = Hex32::from_bytes(&[2; 32]);
+    let (_session_a, _) = hub.watch(watch_of(&key, &["wss://old.example"]));
+    let (_session_b, _) = hub.watch(watch_of(&key, &["wss://other.example"]));
+
+    let (tentative, ready) = hub.watch(watch_of(&key, &["wss://new-down.example"]));
+    let outcomes = ready.await.unwrap();
+    let external: Vec<_> = outcomes
+      .iter()
+      .filter(|o| o.relay != RelayRef::BuiltIn)
+      .collect();
+    assert_eq!(
+      external.len(),
+      1,
+      "only this watch's candidates are reported"
+    );
+    assert!(!external[0].ready);
+    hub.unwatch(tentative);
+
+    let expected: BTreeSet<String> = ["wss://old.example", "wss://other.example"]
+      .into_iter()
+      .map(str::to_owned)
+      .collect();
+    assert_eq!(hub.subscribed(&key), expected);
+
+    // A shared relay stays while another watch still uses it.
+    let (shared, _) = hub.watch(watch_of(&key, &["wss://old.example"]));
+    hub.unwatch(shared);
+    assert!(hub.subscribed(&key).contains("wss://old.example"));
+
+    hub.unwatch_key(&key);
+    assert!(hub.subscribed(&key).is_empty());
   }
 }

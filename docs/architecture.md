@@ -4,7 +4,7 @@
 - 目的: NIP-46 の処理、Web Push、WebApp の画面、Service Worker の自動署名、内蔵 Relay を別々のワーカーが並行して作れる
   よう、部品の境目を文書と型で決める。**後続のワーカーはこの文書だけ読めば作業を始められる**ことを目標にした（暗号の
   詳細は [`crypto-spike.md`](crypto-spike.md) と [`nsec-import.md`](nsec-import.md)）。
-- PR #5 の Codex レビュー（重要 1〜12・軽微）と再レビュー（重要 1〜7・軽微）、再々レビュー（重要 1〜3・軽微）を反映した。オーナーの判断待ちの 3 点（9.2）は両案を書き、確定していない。
+- PR #5 の Codex レビュー（重要 1〜12・軽微）と再レビュー（重要 1〜7・軽微）、再々レビュー（重要 1〜3・軽微）、4 回目のレビュー（重要 1〜3）を反映した。オーナーの判断待ちの 3 点（9.2）は両案を書き、確定していない。
 - この PR で入れたコード（中身の実装は最小限）:
   - `crates/rime-api`: WebApp とサーバ間の JSON の型（Rust、serde）と、要求の署名の正規形（`auth.rs`）。
   - `packages/api-types`: 同じ型の TypeScript 版と、ずれを検出するフィクスチャ（`fixtures/` の正例・負例）、要求の
@@ -251,6 +251,17 @@ function open(
 - **U1-b サーバの永続形式**: `ServerEnrollment`（pending・active・revoked）、サーバの `PairShare`、**署名の nonce**
   （`Nonce` を「アカウント・組・用途・ジョブ ID・fence」に結び付けた暗号化前提の形式。読み込みは一回限りで、保存層は
   署名の前に消す）、保存確認の nonce。nonce の表はバックアップに入れない（4.4.3）。
+  - **保存確認の nonce の受け渡し**（U1-b と U3）: 永続化する pending の `ServerEnrollment` には nonce を入れない（入れると
+    バックアップに残る）。nonce は登録 ID と `challenge_id` に結び付けた永続形式（`PersistedCheckNonce`）で nonce の表にだけ
+    置く。コアに次の入口を足す:
+    - `ServerEnrollment::storage_challenge` は nonce を記録の中に置く代わりに `(Challenge, PersistedCheckNonce)` を返す形を
+      持つ（保存層が nonce の表に書く）。
+    - `PersistedCheckNonce::open(bytes, enrollment_id, challenge_id) -> ConsumedCheckNonce`（結び付けの照合つき。
+      `ConsumedCheckNonce` は `Clone` もシリアライズもできない）。
+    - `ServerEnrollment::activate_with(check, nonce: ConsumedCheckNonce, registry)`: 渡された nonce を（記録の中ではなく）
+      一回だけ使う。nonce の `enrollment_id`・`challenge_id` が記録と回答のチャレンジに一致しなければ使わずに拒否。
+    - 受け入れ条件: nonce を持たない永続 pending からでも、T1 で取り出した nonce を渡せば正規の回答が有効化される。T1 の
+      直後に再起動すると nonce はどこにもなく、新しいチャレンジからしか再開できない。
 - **U1-c DKG の保存確認**: DKG の結果も pending の `ServerEnrollment` にし、取り込み・再共有と同じ保存確認を通す
   （今は DKG だけ保存確認なしで使える）。
 - **U1-d 端末間の封筒**（`channel`）: 端末鍵同士の ECDH の x 座標を IKM、`pairing_secret` を salt、
@@ -348,8 +359,11 @@ function open(
        初回の DKG・取り込みなら作成者）、登録が pending、`challenge_id` と commitment が**現在の**チャレンジ」で、その
        チャレンジの nonce だけを表から消し、**試行**（`attempt = challenge_id`）を「消費済み」として登録に記録して
        コミットする。
-    2. **検証**: 永続化した pending から読み直した `ServerEnrollment` に回答を渡し（`activate`。コアはここで nonce を取り出し、
-       証明・テスト署名・Registry の照会を行う）、`Prepared` を得る（メモリの中だけ）。
+       T1 は nonce を表から**読み出してメモリに保持したまま**削除し、コミットが成功したときだけ次に進む（コミットに失敗したら
+       読み出した nonce を捨てる）。
+    2. **検証**: 永続化した pending（nonce を持たない）から読み直した `ServerEnrollment` に、回答と T1 で読み出した nonce
+       （`ConsumedCheckNonce`、2.4 の U1-b）を渡す（`activate_with`。nonce はこの試行で一回だけ使われる）。コアは証明・
+       テスト署名・Registry の照会を行い、`Prepared` を得る（メモリの中だけ）。
     3. **T2（確定）**: 条件「登録の現在の試行がこの `attempt` のまま（T1 の後に新しいチャレンジが発行されていない）、登録が
        pending、期限内、取り消されていない、ソース組が失効していない、一覧の版が登録時のまま（4.5）」を確かめ、
        `storage_bytes` の保存と active への遷移を一つのトランザクションで行い、`mark_stored` する。崩れていたら `Prepared`
@@ -564,14 +578,35 @@ sequenceDiagram
 
 - `connect` は Relay の一覧を引数に持たない。Relay の変更は `switch_relays`（引数なし）で、署名器が新しい一覧か `null`
   を返す。**一覧を返すのは、その Relay で購読ができてから**:
-  1. 端末は応答に B で署名する**前に** `steps prepare_relays`（切り替えたい一覧）を送る。サーバは `RelayHub::watch` を呼び、
-     各 Relay の `EOSE`（または失敗）を最大 10 秒待って `ready`・`failed` を返す。`failed` の Relay は watch から外す。
+  1. 端末は応答に B で署名する**前に** `steps prepare_relays`（切り替えたい一覧）を送る。サーバ（U5）は**接続を始める前に**
+     宛先を検査し（下の「接続先の制限」）、通った候補だけで**仮の watch を追加**する（`RelayHub::watch` は追加で、B の既存の
+     watch を置き換えない）。各候補の `EOSE`（または失敗）を最大 10 秒待ち、**この手順の候補についてだけ** `ready`・
+     `failed`・`rejected` を返す。
+     - watch の持ち方: U5 はクライアントのセッションごとに確定済みの watch を一つ、`prepare_relays` ごとに仮の watch を一つ
+       持つ。ハブは同じ B の全 watch の和で購読し、一つの watch を外しても、ほかの watch が使う Relay の購読は残す
+       （`ports.rs` の試験 `a_failed_preparation_keeps_existing_subscriptions`）。
+     - `complete` で新しい一覧が確定したら、仮の watch をそのセッションの確定済みの watch にし、旧い確定済みの watch を外す
+       （この応答の公開が終わってから。旧 Relay は他のセッションが使っていれば残る）。`null` の応答・`complete` しない
+       `release`・リース切れ・締め切りでは、仮の watch だけを外す。
   2. 端末は `ready` の Relay だけを応答の一覧と `SessionUpdate.relays` に入れる。`ready` が空なら `null` を返し（今の Relay を
      そのまま使う）、`SessionUpdate.relays` を付けない。サーバは `SessionUpdate.relays` に `ready` にない Relay があれば
      `bad_request` で拒否する。
   3. サーバは**この応答を要求が来た（旧）Relay に公開し**、以後の応答に新しい一覧を使う。
-  - 試験（U5・U6 の結合）: 新しい Relay が全部つながらないとき、応答が `null` になり、次の要求が旧経路で処理されること。
-    一部だけつながるとき、つながった Relay だけが告知され、そこで次の要求を受けられること。
+  - **接続先の制限**（U5 が接続の前に、U6 が接続のときにも）:
+    - 正規化（`wss` だけ。スキームとホストは小文字、既定ポート 443 は書かない、ユーザー情報・フラグメントなし、末尾の `/`
+      を除く）と重複排除の**後に** `MAX_PREPARE_RELAYS`（8）件を超えたら `bad_request`（接続は一つも始めない）。
+    - 許可: 管理者の許可リスト（`RIME_RELAY_ALLOW`、ホスト名かホスト名のパターン）にあるもの。設定で公開の宛先を許す
+      （`RIME_RELAY_PUBLIC=1`）ときは、ホスト名が解決した**すべての**アドレスが公開のユニキャスト（ループバック・プライベート・
+      リンクローカル・CGNAT・ULA・マルチキャスト・未指定・メタデータのアドレスでない）であるもの。IP リテラルは許可リストに
+      あるときだけ。外れたものは `rejected`（接続しない）。
+    - U6 は接続のときに名前を解決し直し、同じ規則で検査した**そのアドレスに**接続する（DNS の差し替え対策）。リダイレクトは
+      追わない。
+    - 上限: アカウントあたりの外部 Relay の同時接続 16、`prepare_relays` の同時実行はジョブに 1・アカウントに 2、
+      候補ごとの接続の試行は 10 秒の中で 2 回まで。超えたら `rate_limited`。
+  - 試験（U5・U6 の結合）: 新しい Relay が全部つながらないとき、応答が `null` になり、次の要求が旧経路で処理されること
+    （**旧経路が外部 Relay の場合**も、その購読が外れていないこと）。一部だけつながるとき、つながった Relay だけが告知され、
+    そこで次の要求を受けられること。**同じ B の別のクライアント**が切り替えの間も自分の Relay で受信できること。許可されない
+    宛先（プライベートアドレス、`ws://`、上限を超える件数）に接続が始まらないこと。
 - `logout`: 端末は ack を返した後に、そのクライアントの権限を消す（`SessionUpdate.end = logout`）。サーバはそのクライアントの
   Relay の一覧を忘れるが、**配送は止めない**（後の `connect` が端末に届くように）。
 - 恒久的な拒否は別（`SessionUpdate.end = block`）: 利用者がクライアントを拒否したとき。サーバはそのクライアントのイベントを
@@ -755,7 +790,7 @@ sequenceDiagram
 `crates/rime-server/src/ports.rs` に置いた:
 
 - `RelayHub`（内蔵 Relay と外部 Relay のプールの両方を後ろに持つ。U6 が実装）
-  - `watch(Watch { signer_key, external_relays, since })` / `unwatch(signer_key)`
+  - `watch(Watch { signer_key, external_relays, since }) -> (WatchId, 準備の結果)`（追加）/ `unwatch(WatchId)` / `unwatch_key(signer_key)`
   - `publish(event, targets) -> oneshot::Receiver<Vec<PublishOutcome>>`
 - `Inbox`（`mpsc::Receiver<Inbound>`、有界）: ハブが kind 24133・`id` と署名の検証済み・監視中の B 宛て・イベント
   ID で重複排除済みのイベントを、届いた Relay（`RelayRef::BuiltIn` / `External(url)`）付きで渡す。
@@ -765,8 +800,9 @@ sequenceDiagram
 - `PushSender`（U4 が実装）: `send(PushTarget, PushMessage) -> oneshot::Receiver<PushOutcome>`。宛先は
   `PushTarget::Device`（その時点の購読を引く）か `PushTarget::Snapshot`（失効のトランザクションが、端末を無効にする前に
   購読とその版を送信待ちの行に控えたもの。失効した端末への最後の通知に使う）。`Gone` は送った購読の版を持つ（4.3）。
-- `RelayHub::watch` は `oneshot::Receiver<Vec<WatchOutcome>>` を返し、各 Relay で購読ができた（`EOSE`）か諦めたかを
-  知らせる（4.4.6）。
+- `RelayHub::watch` は watch を**追加**し（`WatchId` と `oneshot::Receiver<Vec<WatchOutcome>>`）、その watch の各 Relay で
+  購読ができた（`EOSE`）か諦めたかを知らせる。`unwatch(WatchId)` はその watch だけを外し、ほかの watch が使う Relay は
+  残す。`unwatch_key` はその B の全部を外す（4.4.6）。
 - どれも同期のメソッドが channel を返す形で、`Arc<dyn …>` で持てる（future の box が要らない）。
 
 ```mermaid
@@ -845,7 +881,7 @@ sequenceDiagram
 - U3 の受け入れ条件（抜粋）: DKG の組は pending の間と保存の失敗の後に署名・ECDH に使えない（U1-c と合わせて）、
   `REGISTRATION` の配線（7 章）、nonce 表がバックアップに入らない、復元で失効と nonce の消費が巻き戻らない、
   4.1 の認証が試験ベクトルを通る、4.1 の初期登録の権限の試験、nonce の二段の確定（T1 の後・T2 の前に止めて同じ nonce が
-  二度と出ないこと、4.4.3）、保存確認の再試行（古い回答が現在のチャレンジを消費しないこと、判定済みの再送）、キットの
+  二度と出ないこと、4.4.3）、保存確認の再試行（古い回答が現在のチャレンジを消費しないこと、判定済みの再送）、保存確認の nonce が永続 pending に入らず T1 から検証に一回だけ渡ること（2.4 の U1-b）、キットの
   世代の予約と交代（4.5）、猶予の期限の端（4.6）。
 
 ## 9. 決めたことと、オーナーの判断待ち

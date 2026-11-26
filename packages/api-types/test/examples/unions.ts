@@ -86,6 +86,7 @@ export const unions = {
       step: "prepare_relays",
       ready: ["wss://relay.example"],
       failed: ["wss://down.example"],
+      rejected: ["wss://10.0.0.1"],
     },
     sign_user_event: { step: "sign_user_event", event: signed },
   } satisfies Variants<api.JobStepReply, "step">,

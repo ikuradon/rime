@@ -49,7 +49,7 @@ pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use event::{NostrEvent, UnsignedNostrEvent};
 pub use job::{
   JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobProgress, JobRelease, JobStep,
-  JobStepReply, Lease, LeaseRef, Nip46Request, SessionEnd, SessionUpdate,
+  JobStepReply, Lease, LeaseRef, MAX_PREPARE_RELAYS, Nip46Request, SessionEnd, SessionUpdate,
 };
 pub use pairing::{PAIRING_URI_PREFIX, PairingInvite, SealedBox};
 pub use push::{PushKeys, PushMessage, PutPushSubscription, WebPushSubscription};
