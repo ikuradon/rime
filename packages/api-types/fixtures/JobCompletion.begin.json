@@ -13,6 +13,8 @@
   "device_commitment": "AQID",
   "signature_share": "AQID",
   "session": {
-    "begin": {}
+    "begin": {
+      "client_generation": 3
+    }
   }
 }

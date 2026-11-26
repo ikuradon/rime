@@ -1,7 +1,7 @@
 // Positive examples: every union variant and every string enum value.
 import type * as api from "../../src/index.ts";
 
-import { blob, id, k1, k3, lease, pair, point, sealed, signed, unsigned } from "./common.ts";
+import { blob, id, k1, k3, lease, pair, point, sealed, sig } from "./common.ts";
 
 /** One example per variant of a union tagged by `K`. */
 type Variants<U, K extends keyof U> = {
@@ -63,6 +63,7 @@ export const unions = {
   JobStep: {
     renew_lease: { step: "renew_lease", lease },
     ecdh_partial: { step: "ecdh_partial", lease, peer: k3 },
+    republish: { step: "republish", lease, response_event_id: id },
     prepare_relays: {
       step: "prepare_relays",
       lease,
@@ -71,7 +72,7 @@ export const unions = {
     sign_user_event: {
       step: "sign_user_event",
       lease,
-      event: unsigned,
+      event_id: id,
       device_commitment: blob,
       signature_share: blob,
     },
@@ -88,12 +89,19 @@ export const unions = {
       failed: ["wss://down.example"],
       rejected: ["wss://10.0.0.1"],
     },
-    sign_user_event: { step: "sign_user_event", event: signed },
+    sign_user_event: { step: "sign_user_event", signature: { event_id: id, sig } },
+    republished: { step: "republished", event_id: id },
   } satisfies Variants<api.JobStepReply, "step">,
+  AppendSyncReply: {
+    appended: { result: "appended", seq: 18 },
+    behind: { result: "behind", head: 19 },
+    tag_taken: { result: "tag_taken", seq: 12 },
+  } satisfies Variants<api.AppendSyncReply, "result">,
   PushMessage: {
     job: { type: "job", job_id: id, account_id: id, deadline: 1_790_000_120 },
     enrollment: { type: "enrollment", enrollment_id: id },
     devices_changed: { type: "devices_changed", account_id: id },
+    sync: { type: "sync", account_id: id, head: 18 },
     revoked: { type: "revoked", account_id: id, device_key: k3 },
   } satisfies Variants<api.PushMessage, "type">,
 };
@@ -108,6 +116,7 @@ export const enums = {
     registration_closed: true,
     invite_invalid: true,
     enrollment_closed: true,
+    key_in_use: true,
     check_failed: true,
     lease_lost: true,
     job_closed: true,

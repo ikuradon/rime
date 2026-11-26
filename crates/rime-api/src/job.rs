@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{B64, Hex32, NostrEvent, UnsignedNostrEvent};
+use crate::{B64, Hex32, Hex64, NostrEvent, UnsignedNostrEvent};
 
 /// Most relays one [`JobStep::PrepareRelays`] may name.
 pub const MAX_PREPARE_RELAYS: usize = 8;
@@ -82,7 +82,7 @@ pub struct JobClaim {
   pub user_pair: Hex32,
   /// `rime_core::sign::Commitment` of the server for one A signature
   /// (`sign_event`); unused otherwise. Absent when the job already has an A
-  /// signature ([`JobProgress::user_event`]).
+  /// signature ([`JobProgress::user_signature`]).
   #[serde(
     default,
     skip_serializing_if = "Option::is_none",
@@ -92,19 +92,38 @@ pub struct JobClaim {
   /// Results an earlier lease on this job already fixed. The new owner
   /// reuses them instead of producing them again.
   pub progress: JobProgress,
+  /// Generation of the `(B, C)` client row at claim time (C = the request
+  /// event's `pubkey`; 0 if there is no row). An approved `connect` answer
+  /// echoes it in [`SessionBegin::client_generation`].
+  pub client_generation: u64,
+  /// Head of the account's permission log at claim time
+  /// (`crate::SyncHead::seq`). A device whose local copy is behind fetches
+  /// the missing records before deciding.
+  pub sync_head: u64,
+}
+
+/// An A signature fixed for a job: the server saw only the event id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserSignature {
+  /// The event id the device asked to sign.
+  pub event_id: Hex32,
+  /// The BIP-340 signature under A (aggregated and verified by the
+  /// server).
+  pub sig: Hex64,
 }
 
 impl JobClaim {
   /// The A-signature state is exactly one of: not signed yet (a
-  /// `user_commitment` to sign with) or signed (`progress.user_event`, no
-  /// commitment). The server checks this before sending a claim; a device
+  /// `user_commitment` to sign with) or signed (`progress.user_signature`,
+  /// no commitment). The server checks this before sending a claim; a device
   /// refuses a claim that fails it.
   ///
   /// # Errors
   ///
   /// A static description of the inconsistency.
   pub fn check_consistent(&self) -> Result<(), &'static str> {
-    match (&self.user_commitment, &self.progress.user_event) {
+    match (&self.user_commitment, &self.progress.user_signature) {
       (Some(_), None) | (None, Some(_)) => Ok(()),
       (Some(_), Some(_)) => Err("a commitment for an event that is already signed"),
       (None, None) => Err("neither a commitment nor a signed event"),
@@ -118,17 +137,17 @@ impl JobClaim {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobProgress {
-  /// The A-signed event of this job's `sign_event` (at most one per job).
-  /// A new owner uses it only after checking it against its own decrypted
-  /// request: the event id recomputed from the request's event equals
-  /// `id`, `pubkey` is A, and the BIP-340 signature verifies under A. If
-  /// any check fails it does not use it (and answers with an error).
+  /// The A signature of this job's `sign_event` (at most one per job). A
+  /// new owner uses it only after checking it against its own decrypted
+  /// request: the event id it computes from the request's event (with A as
+  /// `pubkey`) equals `event_id`, and `sig` verifies under A for that id.
+  /// If either check fails it does not use it (and answers with an error).
   #[serde(
     default,
     skip_serializing_if = "Option::is_none",
     deserialize_with = "crate::encoding::no_null"
   )]
-  pub user_event: Option<NostrEvent>,
+  pub user_signature: Option<UserSignature>,
   /// The third party fixed by an earlier `ecdh_partial` (at most one per
   /// job); a new owner gets a fresh partial only for this peer.
   #[serde(
@@ -172,14 +191,27 @@ pub enum JobStep {
     /// come back in `rejected` without being contacted.
     relays: Vec<String>,
   },
+  /// The request was already answered by another job (the permission log
+  /// holds its dedup tag, `docs/architecture.md` 4.4.5): publish that
+  /// stored response again on this job's relays and close this job.
+  Republish {
+    /// Current lease.
+    lease: LeaseRef,
+    /// The earlier response, by id (it must be a response of the same
+    /// account stored by the server).
+    response_event_id: Hex32,
+  },
   /// `sign_event` with A: the device's commitment and signature share
-  /// against [`JobClaim::user_commitment`]. At most once per job.
+  /// against [`JobClaim::user_commitment`]. At most once per job. The
+  /// server sees **only the event id**: it cannot recompute it or check the
+  /// event, so the A policy (no kind 24133, the user's permissions) is the
+  /// device's job. The server signs the id only under this job's lease
+  /// (`docs/architecture.md` 2.2).
   SignUserEvent {
     /// Current lease.
     lease: LeaseRef,
-    /// The event (pubkey A). The server recomputes the id and applies the
-    /// A policy (no kind 24133).
-    event: UnsignedNostrEvent,
+    /// The id of the event to sign (pubkey A), computed by the device.
+    event_id: Hex32,
     /// `rime_core::sign::Commitment` of the device.
     device_commitment: B64,
     /// `rime_core::sign::SignatureShare` of the device.
@@ -215,10 +247,16 @@ pub enum JobStepReply {
     /// `rime_core::ecdh::Partial` (with its DLEQ proof).
     partial: B64,
   },
-  /// The signed event (the server aggregated and verified it).
+  /// The signature (the server aggregated and verified it under A for the
+  /// id).
   SignUserEvent {
-    /// The event signed by A.
-    event: NostrEvent,
+    /// The id and the signature.
+    signature: UserSignature,
+  },
+  /// The earlier response was published again; the job is closed.
+  Republished {
+    /// The response's id.
+    event_id: Hex32,
   },
 }
 
@@ -277,11 +315,56 @@ impl SessionUpdate {
   }
 }
 
-/// Marker for [`SessionUpdate::begin`] (`{}`): the client is the job's, so
-/// there is nothing to name.
+/// [`SessionUpdate::begin`]: the client is the job's, so there is nothing to
+/// name; the generation guards against a stale approval.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SessionBegin {}
+pub struct SessionBegin {
+  /// [`JobClaim::client_generation`] (or [`OutboundJob::client_generation`])
+  /// of the job. The server makes the client known only if the row still
+  /// has this generation and is not `blocked`; otherwise the job completes
+  /// and the row is left as it is.
+  pub client_generation: u64,
+}
+
+/// `POST /v1/outbound`: start a connection from the device's side
+/// (`nostrconnect://`): there is no request yet, so the device asks for a
+/// job of its own to send the first, B-signed `connect` answer to C. Then
+/// it runs `prepare_relays` (the URI's relays) and `complete` (with
+/// `session.begin` and `session.relays`) on that job as usual.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartOutboundRequest {
+  /// Operation id (same rules as [`crate::CreateAccountRequest::op_id`]).
+  pub op_id: Hex32,
+  /// The device's account; anything else is `forbidden`.
+  pub account_id: Hex32,
+  /// The client's public key (C) from the `nostrconnect://` URI.
+  pub client_key: Hex32,
+}
+
+/// Answer to [`StartOutboundRequest`]: a job leased to this device, with
+/// what it needs to encrypt to C and sign as B.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundJob {
+  /// The job.
+  pub job_id: Hex32,
+  /// The lease (only this device; nobody else is pushed).
+  pub lease: Lease,
+  /// After this the job is closed.
+  pub deadline: u64,
+  /// This device's B pair.
+  pub signer_pair: Hex32,
+  /// `rime_core::ecdh::Partial` for C with the server's B share.
+  pub signer_ecdh: B64,
+  /// `rime_core::sign::Commitment` of the server for the answer (B).
+  pub signer_commitment: B64,
+  /// Generation of the `(B, C)` row (0 if none).
+  pub client_generation: u64,
+  /// Head of the account's permission log.
+  pub sync_head: u64,
+}
 
 /// How a session ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

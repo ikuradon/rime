@@ -235,3 +235,33 @@ pub struct PendingEnrollments {
   /// Usually two: A and B.
   pub enrollments: Vec<PendingEnrollment>,
 }
+
+/// `POST /v1/enrollments/{enrollment_id}/takeover`: the import's A is
+/// active in another account (`key_in_use`), and the importer proves that
+/// it holds the full key. The proof is a BIP-340 signature with the `nsec`
+/// over `tagged_hash("rime/import/v1/takeover", server origin, this
+/// account, enrollment id, A)` (`rime_core::import`, U1), made on the device
+/// during the import. The other account's A pairs are revoked after a
+/// delay unless an active device of that account cancels
+/// (`docs/architecture.md` 4.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeoverRequest {
+  /// Operation id.
+  pub op_id: Hex32,
+  /// The proof.
+  pub proof: crate::Hex64,
+}
+
+/// Answer to [`TakeoverRequest`]: the import stays pending until
+/// `effective_at`, then the storage check can activate it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeoverTicket {
+  /// The import enrollment.
+  pub enrollment_id: Hex32,
+  /// When the other account's A pairs are revoked and this import may
+  /// activate (72 hours, or at once if the other account has no active
+  /// device).
+  pub effective_at: u64,
+}

@@ -28,3 +28,4 @@ export * from "./event.ts";
 export * from "./job.ts";
 export * from "./push.ts";
 export * from "./session.ts";
+export * from "./sync.ts";

@@ -1,7 +1,7 @@
 // Enrollments (see `crates/rime-api/src/enrollment.rs`).
 
 import type { DeviceKind, KeyPurpose } from "./account.ts";
-import type { B64, Hex32, Hex33 } from "./encoding.ts";
+import type { B64, Hex32, Hex33, Hex64 } from "./encoding.ts";
 import type { SealedBox } from "./pairing.ts";
 /** `POST /v1/enrollments`. */
 export interface StartEnrollmentRequest {
@@ -91,4 +91,16 @@ export interface PendingEnrollment {
 /** `GET /v1/devices/self/enrollments`, by a new device: enrollments naming its key. */
 export interface PendingEnrollments {
   enrollments: PendingEnrollment[];
+}
+
+/** `POST /v1/enrollments/{id}/takeover`: the import's A is active elsewhere; prove the nsec. */
+export interface TakeoverRequest {
+  op_id: Hex32;
+  proof: Hex64;
+}
+
+export interface TakeoverTicket {
+  enrollment_id: Hex32;
+  /** Then the other account's A pairs are revoked and this import may activate. */
+  effective_at: number;
 }

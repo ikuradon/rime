@@ -20,13 +20,14 @@ use std::fs;
 use std::path::PathBuf;
 
 use rime_api::{
-  ApiError, ClientSession, ClientState, CreateAccountRequest, CreateAccountResponse, DeviceKind,
-  DeviceList, DeviceState, EndSessionRequest, EnrollmentMessage, EnrollmentReply, EnrollmentSpec,
-  EnrollmentStart, EnrollmentTicket, ErrorCode, JobClaim, JobClaimRequest, JobCompleted,
-  JobCompletion, JobRelease, JobStep, JobStepReply, KeyPurpose, NewDeviceBundle, PairState,
-  PairingInvite, PendingEnrollments, PushMessage, PutPushSubscription, Registration,
-  RevocationNotice, RevokeDeviceResponse, ServerInfo, SessionEnd, StartEnrollmentRequest,
-  StartSessionRequest,
+  ApiError, AppendSyncRecord, AppendSyncReply, ClientSession, ClientSessionList, ClientState,
+  CreateAccountRequest, CreateAccountResponse, DeviceKind, DeviceList, DeviceState,
+  EndSessionRequest, EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart,
+  EnrollmentTicket, ErrorCode, JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobRelease,
+  JobStep, JobStepReply, KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingInvite,
+  PendingEnrollments, PushMessage, PutPushSubscription, Registration, RevocationNotice,
+  RevokeDeviceResponse, ServerInfo, SessionEnd, StartEnrollmentRequest, StartOutboundRequest,
+  StartSessionRequest, SyncKeyWraps, SyncRecords, TakeoverRequest, TakeoverTicket,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -169,6 +170,14 @@ fn singles(c: &mut Checker) {
   c.single::<StartSessionRequest>("StartSessionRequest");
   c.single::<EndSessionRequest>("EndSessionRequest");
   c.single::<ClientSession>("ClientSession");
+  c.single::<ClientSessionList>("ClientSessionList");
+  c.single::<StartOutboundRequest>("StartOutboundRequest");
+  c.single::<OutboundJob>("OutboundJob");
+  c.single::<TakeoverRequest>("TakeoverRequest");
+  c.single::<TakeoverTicket>("TakeoverTicket");
+  c.single::<AppendSyncRecord>("AppendSyncRecord");
+  c.single::<SyncRecords>("SyncRecords");
+  c.single::<SyncKeyWraps>("SyncKeyWraps");
   c.both::<JobCompletion>("JobCompletion");
   c.single::<JobCompleted>("JobCompleted");
   c.single::<JobRelease>("JobRelease");
@@ -211,6 +220,7 @@ fn unions(c: &mut Checker) {
     RenewLease => "renew_lease",
     EcdhPartial => "ecdh_partial",
     PrepareRelays => "prepare_relays",
+    Republish => "republish",
     SignUserEvent => "sign_user_event",
   });
   c.union("JobStep", tags, tag_of);
@@ -219,12 +229,20 @@ fn unions(c: &mut Checker) {
     EcdhPartial => "ecdh_partial",
     PrepareRelays => "prepare_relays",
     SignUserEvent => "sign_user_event",
+    Republished => "republished",
   });
   c.union("JobStepReply", tags, tag_of);
+  let (tags, tag_of) = variants!(AppendSyncReply {
+    Appended => "appended",
+    Behind => "behind",
+    TagTaken => "tag_taken",
+  });
+  c.union("AppendSyncReply", tags, tag_of);
   let (tags, tag_of) = variants!(PushMessage {
     Job => "job",
     Enrollment => "enrollment",
     DevicesChanged => "devices_changed",
+    Sync => "sync",
     Revoked => "revoked",
   });
   c.union("PushMessage", tags, tag_of);
@@ -260,6 +278,7 @@ fn enums(c: &mut Checker) {
       RegistrationClosed,
       InviteInvalid,
       EnrollmentClosed,
+      KeyInUse,
       CheckFailed,
       LeaseLost,
       JobClosed,
@@ -347,11 +366,11 @@ fn job_claims_are_consistent() {
   let unsigned = read("JobClaim.json");
   let signed = read("JobClaim.after_sign.json");
   let mut both = unsigned.clone();
-  both.progress.user_event = signed.progress.user_event.clone();
+  both.progress.user_signature = signed.progress.user_signature.clone();
   assert!(both.check_consistent().is_err());
   let mut neither = signed;
   neither.user_commitment = None;
-  neither.progress.user_event = None;
+  neither.progress.user_signature = None;
   assert!(neither.check_consistent().is_err());
 }
 

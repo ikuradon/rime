@@ -25,5 +25,7 @@
   "user_commitment": "AQID",
   "progress": {
     "ecdh_peer": "3333333333333333333333333333333333333333333333333333333333333333"
-  }
+  },
+  "client_generation": 3,
+  "sync_head": 17
 }

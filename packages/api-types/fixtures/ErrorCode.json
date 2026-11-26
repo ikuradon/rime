@@ -7,6 +7,7 @@
   "internal",
   "invite_invalid",
   "job_closed",
+  "key_in_use",
   "lease_lost",
   "not_found",
   "rate_limited",

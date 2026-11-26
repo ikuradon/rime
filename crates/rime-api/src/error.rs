@@ -52,6 +52,9 @@ pub enum ErrorCode {
   InviteInvalid,
   /// The enrollment was cancelled, expired, or its source pair revoked.
   EnrollmentClosed,
+  /// The imported key A is already active in another account (A is unique
+  /// on the server). The importer may ask for a takeover.
+  KeyInUse,
   /// A `rime-core` check failed (proof, storage check, reshare check). The
   /// enrollment stays as it was; ask for a new challenge.
   CheckFailed,

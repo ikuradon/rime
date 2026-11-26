@@ -66,6 +66,14 @@ pub enum PushMessage {
     /// The account.
     account_id: Hex32,
   },
+  /// The account's permission log grew: fetch the records after the local
+  /// head.
+  Sync {
+    /// The account.
+    account_id: Hex32,
+    /// The new head.
+    head: u64,
+  },
   /// A device was revoked. Not an instruction to delete anything: the
   /// device whose key is `device_key` asks `GET /v1/devices/self/revocation`
   /// and deletes only the pairs named there. Any other device ignores it.

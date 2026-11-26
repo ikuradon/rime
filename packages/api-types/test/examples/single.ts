@@ -12,9 +12,24 @@ import {
   point,
   request,
   sealed,
-  signed,
+  sig,
   unsigned,
 } from "./common.ts";
+
+const syncRecord: api.SyncRecord = {
+  header: {
+    account_id: id,
+    seq: 18,
+    prev_hash: id,
+    author_key: k1,
+    created_at: 1_790_000_000,
+    epoch: 2,
+    unique_tags: [pair],
+    ciphertext_hash: id,
+    sig,
+  },
+  ciphertext: blob,
+};
 
 export const single = {
   ApiError: {
@@ -106,6 +121,8 @@ export const single = {
     // Not signed yet: a commitment, no event (`check_consistent`).
     user_commitment: blob,
     progress: { ecdh_peer: k3 },
+    client_generation: 3,
+    sync_head: 17,
   } satisfies api.JobClaim,
   JobCompletion: {
     lease,
@@ -119,21 +136,61 @@ export const single = {
     op_id: id,
     account_id: id,
     client_key: k3,
+    expected_generation: 3,
   } satisfies api.StartSessionRequest,
   EndSessionRequest: {
     op_id: id,
     account_id: id,
     client_key: k3,
     end: "block",
+    expected_generation: 3,
   } satisfies api.EndSessionRequest,
   ClientSession: {
     client_key: k3,
     signer_key: k2,
     state: "known",
+    generation: 4,
     updated_at: 1_790_000_000,
     updated_by: k1,
   } satisfies api.ClientSession,
   JobRelease: { lease } satisfies api.JobRelease,
+  ClientSessionList: {
+    sessions: [
+      {
+        client_key: k3,
+        signer_key: k2,
+        state: "blocked",
+        generation: 5,
+        updated_at: 1_790_000_100,
+        updated_by: k1,
+      },
+    ],
+  } satisfies api.ClientSessionList,
+  StartOutboundRequest: {
+    op_id: id,
+    account_id: id,
+    client_key: k3,
+  } satisfies api.StartOutboundRequest,
+  OutboundJob: {
+    job_id: id,
+    lease: { lease_id: id, fence: 1, expires_at: 1_790_000_030 },
+    deadline: 1_790_000_120,
+    signer_pair: pair,
+    signer_ecdh: blob,
+    signer_commitment: blob,
+    client_generation: 0,
+    sync_head: 17,
+  } satisfies api.OutboundJob,
+  TakeoverRequest: { op_id: id, proof: sig } satisfies api.TakeoverRequest,
+  TakeoverTicket: { enrollment_id: id, effective_at: 1_790_259_200 } satisfies api.TakeoverTicket,
+  AppendSyncRecord: { op_id: id, record: syncRecord } satisfies api.AppendSyncRecord,
+  SyncRecords: {
+    records: [syncRecord],
+    head: { seq: 18, hash: id },
+  } satisfies api.SyncRecords,
+  SyncKeyWraps: {
+    wraps: [{ epoch: 2, recipient_key: k3, sender_key: k1, sealed: blob }],
+  } satisfies api.SyncKeyWraps,
   PutPushSubscription: {
     subscription: {
       endpoint: "https://push.example/abc",
@@ -175,6 +232,8 @@ export const minimal = {
     user_pair: pair,
     user_commitment: blob,
     progress: {},
+    client_generation: 0,
+    sync_head: 0,
   } satisfies api.JobClaim,
   JobCompletion: { ...single.JobCompletion, session: {} } satisfies api.JobCompletion,
 };
@@ -191,7 +250,9 @@ export const extra = {
     signer_ecdh: blob,
     signer_commitment: blob,
     user_pair: pair,
-    progress: { user_event: signed, ecdh_peer: k3 },
+    progress: { user_signature: { event_id: id, sig }, ecdh_peer: k3 },
+    client_generation: 3,
+    sync_head: 17,
   } satisfies api.JobClaim,
   // An approved `connect`: `begin`, and never `end` with it.
   "JobCompletion.begin": {
@@ -199,6 +260,6 @@ export const extra = {
     response: { ...unsigned, pubkey: k2, kind: 24_133, tags: [["p", k3]] },
     device_commitment: blob,
     signature_share: blob,
-    session: { begin: {} },
+    session: { begin: { client_generation: 3 } },
   } satisfies api.JobCompletion,
 };

@@ -9,6 +9,7 @@ export type ErrorCode =
   | "registration_closed"
   | "invite_invalid"
   | "enrollment_closed"
+  | "key_in_use"
   | "check_failed"
   | "lease_lost"
   | "job_closed"

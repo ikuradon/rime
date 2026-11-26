@@ -36,6 +36,7 @@ mod pairing;
 mod push;
 mod server;
 mod session;
+mod sync;
 
 pub use account::{
   CreateAccountRequest, CreateAccountResponse, DeviceInfo, DeviceKind, DeviceList, DeviceState,
@@ -44,19 +45,26 @@ pub use account::{
 pub use encoding::{B64, EncodingError, Hex, Hex32, Hex33, Hex64, no_null};
 pub use enrollment::{
   EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart, EnrollmentTicket,
-  NewDeviceBundle, PendingEnrollment, PendingEnrollments, StartEnrollmentRequest,
+  NewDeviceBundle, PendingEnrollment, PendingEnrollments, StartEnrollmentRequest, TakeoverRequest,
+  TakeoverTicket,
 };
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use event::{NostrEvent, UnsignedNostrEvent};
 pub use job::{
   JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobProgress, JobRelease, JobStep,
-  JobStepReply, Lease, LeaseRef, MAX_PREPARE_RELAYS, Nip46Request, SessionBegin, SessionEnd,
-  SessionUpdate,
+  JobStepReply, Lease, LeaseRef, MAX_PREPARE_RELAYS, Nip46Request, OutboundJob, SessionBegin,
+  SessionEnd, SessionUpdate, StartOutboundRequest, UserSignature,
 };
 pub use pairing::{PAIRING_URI_PREFIX, PairingInvite, SealedBox};
 pub use push::{PushKeys, PushMessage, PutPushSubscription, WebPushSubscription};
 pub use server::{Registration, ServerInfo};
-pub use session::{ClientSession, ClientState, EndSessionRequest, StartSessionRequest};
+pub use session::{
+  ClientSession, ClientSessionList, ClientState, EndSessionRequest, StartSessionRequest,
+};
+pub use sync::{
+  AppendSyncRecord, AppendSyncReply, SyncHead, SyncKeyWrap, SyncKeyWraps, SyncRecord,
+  SyncRecordHeader, SyncRecords,
+};
 
 /// Version of the HTTP API; every path starts with `/v{API_VERSION}`.
 pub const API_VERSION: u32 = 1;

@@ -2,7 +2,7 @@
 // accepts the value.
 import type * as api from "../../src/index.ts";
 
-import { id, k1, lease } from "./common.ts";
+import { id, k1, lease, unsigned } from "./common.ts";
 import { minimal, single } from "./single.ts";
 
 // @ts-expect-error -- `null` for an optional field (senders omit it)
@@ -21,8 +21,21 @@ const nullSession: api.JobCompletion = { ...single.JobCompletion, session: null 
 const revokedNoKey: api.PushMessage = { type: "revoked", account_id: id };
 // @ts-expect-error -- old shape: kind at the top level instead of `spec`
 const flatSpec: api.StartEnrollmentRequest = { op_id: id, kind: "dkg", purpose: "user" };
+const oldSignStep = {
+  step: "sign_user_event",
+  lease,
+  event: unsigned,
+  device_commitment: "AQID",
+  signature_share: "AQID",
+} as const;
+// @ts-expect-error -- old shape: the server no longer receives the A event, only its id
+const fullUserEvent: api.JobStep = oldSignStep;
+// @ts-expect-error -- `begin` must name the row generation
+const bareBegin: api.JobCompletion = { ...single.JobCompletion, session: { begin: {} } };
 
 export const invalid = {
+  "JobStep.sign_user_event_with_event": fullUserEvent,
+  "JobCompletion.begin_without_generation": bareBegin,
   "CreateAccountRequest.null_invite": nullInvite,
   "CreateAccountRequest.missing_op_id": noOpId,
   "ServerInfo.extra_field": extraField,

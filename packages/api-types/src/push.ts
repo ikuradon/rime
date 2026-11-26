@@ -23,5 +23,7 @@ export type PushMessage =
   | { type: "enrollment"; enrollment_id: Hex32 }
   /** Every active device fetches `GET /v1/devices` again. */
   | { type: "devices_changed"; account_id: Hex32 }
+  /** The permission log grew: fetch records after the local head. */
+  | { type: "sync"; account_id: Hex32; head: number }
   /** Not a delete order: the named device asks `GET /v1/devices/self/revocation`. */
   | { type: "revoked"; account_id: Hex32; device_key: Hex32 };
