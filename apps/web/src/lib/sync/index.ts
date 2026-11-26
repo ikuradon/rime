@@ -5,6 +5,7 @@ export type {
   CurrentRequest,
   IssueSecretResult,
   LogDecision,
+  LogRecord,
   Narrowing,
   PermissionLog,
   PermissionSnapshot,
@@ -13,3 +14,6 @@ export type {
   SyncUnavailable,
   Widening,
 } from "./types.ts";
+
+export { openPermissionLog, type PermissionLogOptions } from "./log.ts";
+export type { SyncWasm } from "./wasm.ts";

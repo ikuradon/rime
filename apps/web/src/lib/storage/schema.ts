@@ -14,7 +14,7 @@ export const DB_NAME = "rime";
  * layout. An upgrade step may create stores and indexes; it must never delete
  * or re-create `shares`, `device_keys`, `enrollments` or `quarantine`.
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const STORES = {
   /** key = `PairId` hex, value = `ShareRecord`. */
@@ -33,6 +33,8 @@ export const STORES = {
   quarantine: "quarantine",
   /** key = a fixed name, value = whatever that row says (see `META_KEYS`). */
   meta: "meta",
+  /** key = [server, account, device, row kind]; verified plaintext and rotation drafts. */
+  permissionLog: "permission_log",
 } as const;
 
 export type StoreName = (typeof STORES)[keyof typeof STORES];
@@ -119,6 +121,7 @@ export function upgrade(db: IDBDatabase, transaction: IDBTransaction, oldVersion
   }
   if (oldVersion === 1 && db.version >= 2)
     discardPrivateRequests(transaction.objectStore(STORES.ops));
+  if (oldVersion < 3 && db.version >= 3) ensure(STORES.permissionLog);
 }
 
 function discardPrivateRequests(store: IDBObjectStore): void {

@@ -36,6 +36,8 @@ export interface CurrentRequest {
 
 export interface PermissionSnapshot {
   readonly head: SyncHead;
+  /** Verified starting point to pass to pairing or kit creation. */
+  readonly anchor: Uint8Array;
   readonly clients: ReadonlyMap<string, ClientRecord>;
   readonly pending: ReadonlyMap<
     string,

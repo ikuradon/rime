@@ -1,0 +1,219 @@
+import {
+  MAX_EPOCH_WRAPS_PER_REQUEST,
+  type EpochStaged,
+  type EpochWraps,
+  type SyncHead,
+} from "@rime/api-types";
+import { devices } from "../account/devices.ts";
+import { ApiFailure } from "../api/error.ts";
+import { sameHead, type Reader } from "./read.ts";
+import { carriedIndex, carriedRequests, checkpointState, withoutSecret } from "./state.ts";
+import type { Candidate, CandidateLog, LocalLog, LogStore } from "./store.ts";
+import type { RotateResult } from "./types.ts";
+import type { Provisional, SyncWasm } from "./wasm.ts";
+import { encode, invariant, u64 } from "./wire.ts";
+
+export async function rotate(
+  reader: Reader,
+  store: LogStore,
+  row: LocalLog,
+  version: number,
+  grant?: Uint8Array,
+): Promise<RotateResult> {
+  invariant(u64(version) && row.epoch >= 0 && row.state !== undefined);
+  const previous = await store.readCandidate();
+  const saved = previous?.candidate;
+  if (
+    version === row.memberVersion &&
+    saved !== undefined &&
+    saved.publish.candidate === row.checkpoint?.candidate
+  )
+    return { result: "published", head: row.checkpoint.head };
+  if (row.memberVersion !== undefined && version <= row.memberVersion)
+    return { result: "conflict" };
+  let candidate = saved;
+  let log: CandidateLog | undefined = previous;
+  if (
+    candidate === undefined ||
+    !sameHead(candidate.publish.base, row.head) ||
+    candidate.publish.member_version !== version
+  ) {
+    const invalidated =
+      saved === undefined
+        ? previous?.invalidated
+        : { candidate: saved.publish.candidate, reason: "conflict" as const };
+    candidate = await buildCandidate(reader, row, version, grant);
+    log = { candidate, ...(invalidated === undefined ? {} : { invalidated }) };
+    if (!(await store.saveCandidate(previous, log))) return { result: "conflict" };
+  }
+
+  try {
+    const head = await upload(reader, candidate);
+    return { result: "published", head };
+  } catch (error) {
+    if (!(error instanceof ApiFailure) || error.code !== "conflict") throw error;
+    await store.saveCandidate(log, {
+      invalidated: { candidate: candidate.publish.candidate, reason: "conflict" },
+    });
+    return { result: "conflict" };
+  }
+}
+
+async function buildCandidate(
+  reader: Reader,
+  row: LocalLog,
+  version: number,
+  grant?: Uint8Array,
+): Promise<Candidate> {
+  const { api, wasm, key, accountId } = reader;
+  invariant(row.state !== undefined);
+  const list = await devices(api);
+  invariant(list.account_id === accountId);
+  const now = api.now();
+  const publishers = list.devices
+    .filter((device) => device.kind === "browser" && device.state === "active")
+    .map((device) => device.device_key);
+  const recoverers = list.devices
+    .filter(
+      (device) =>
+        device.kind === "recovery_kit" &&
+        (device.state === "active" ||
+          (device.state === "revocation_pending" && (device.revocation_at ?? 0) > now)),
+    )
+    .map((device) => device.device_key);
+  invariant(publishers.includes(key.publicKey));
+  const draft = {
+    member_version: version,
+    members: [...publishers, ...recoverers],
+    publishers,
+    recoverers,
+    base: row.head,
+    candidate: wasm.newCandidate(),
+    created_at: now,
+  };
+  return sealCandidate(reader, row.epoch + 1, row.state, draft, grant);
+}
+
+function sealCandidate(
+  { wasm, accountId, key }: Reader,
+  epoch: number,
+  state: NonNullable<LocalLog["state"]>,
+  draft: Omit<Parameters<SyncWasm["sealCheckpoint"]>[2], "carried_tags">,
+  grant: Uint8Array | undefined,
+): Candidate {
+  const keys = wasm.EpochKeys.generate(accountId, BigInt(epoch));
+  const provisional: Provisional[] = [];
+  let recovery: ReturnType<SyncWasmGrant> | undefined;
+  let passed = false;
+  try {
+    const requests = carriedRequests(state, draft.created_at);
+    const carriedTags = [...carriedIndex(keys, requests).keys()];
+    for (const { originSeq, record } of state.pending.values()) {
+      const bytes = encode(withoutSecret(record));
+      try {
+        provisional.push(wasm.Provisional.create(BigInt(originSeq), record.jobId, bytes));
+      } finally {
+        bytes.fill(0);
+      }
+    }
+    recovery = grant === undefined ? undefined : wasm.RecoveryGrant.fromBytes(grant);
+    const bytes = checkpointState(state, requests);
+    try {
+      passed = true;
+      const sealed = wasm.sealCheckpoint(
+        key,
+        keys,
+        { ...draft, carried_tags: carriedTags },
+        bytes,
+        provisional,
+        recovery,
+      );
+      try {
+        return serializedCandidate(sealed, wasm.newCandidate());
+      } finally {
+        sealed.free();
+      }
+    } finally {
+      bytes.fill(0);
+    }
+  } finally {
+    if (!passed) {
+      keys.free();
+      recovery?.free();
+      for (const piece of provisional) piece.free();
+    }
+  }
+}
+
+function serializedCandidate(
+  sealed: ReturnType<SyncWasm["sealCheckpoint"]>,
+  opId: string,
+): Candidate {
+  const publish = sealed.publish(opId);
+  const wraps = sealed.wraps;
+  const batches: string[] = [];
+  for (let i = 0; i < wraps.length; i += MAX_EPOCH_WRAPS_PER_REQUEST) {
+    const batch: EpochWraps = {
+      epoch: publish.epoch,
+      member_version: publish.member_version,
+      base: publish.base,
+      candidate: publish.candidate,
+      wraps: wraps.slice(i, i + MAX_EPOCH_WRAPS_PER_REQUEST),
+    };
+    batches.push(JSON.stringify(batch));
+  }
+  return { publish, parts: sealed.parts.map((part) => JSON.stringify(part)), wraps: batches };
+}
+
+type SyncWasmGrant = Reader["wasm"]["RecoveryGrant"]["fromBytes"];
+
+async function upload(reader: Reader, candidate: Candidate): Promise<SyncHead> {
+  const { api } = reader;
+  const { publish, parts, wraps } = candidate;
+  const endpoint = `/v1/sync/epochs/${publish.epoch}`;
+  const send = async (
+    kind: "parts" | "wraps",
+    payload: string | undefined,
+  ): Promise<EpochStaged> => {
+    invariant(payload !== undefined);
+    const reply = await api.sendBytes<EpochStaged>(
+      "POST",
+      `${endpoint}/${kind}`,
+      new TextEncoder().encode(payload),
+    );
+    invariant(
+      reply.candidate === publish.candidate &&
+        u64(reply.parts_received) &&
+        reply.parts_received <= parts.length &&
+        u64(reply.wraps_received) &&
+        reply.wraps_received <= publish.wrap_count &&
+        Array.isArray(reply.parts_missing) &&
+        reply.parts_missing.length === Math.min(256, parts.length - reply.parts_received) &&
+        reply.parts_missing.every((i: unknown) => u64(i) && i < parts.length),
+    );
+    return reply;
+  };
+
+  // There is no status GET. Persisted bytes at index 0 are also the idempotent status probe.
+  let reply = await send("parts", parts[0]);
+  /* oxlint-disable eslint/no-await-in-loop */
+  while (reply.parts_received < parts.length) {
+    const index = reply.parts_missing[0];
+    invariant(index !== undefined);
+    const next = await send("parts", parts[index]);
+    if (next.parts_received <= reply.parts_received) throw new ApiFailure("conflict");
+    reply = next;
+  }
+
+  while (reply.wraps_received < publish.wrap_count) {
+    invariant(reply.wraps_received % MAX_EPOCH_WRAPS_PER_REQUEST === 0);
+    const next = await send("wraps", wraps[reply.wraps_received / MAX_EPOCH_WRAPS_PER_REQUEST]);
+    if (next.wraps_received <= reply.wraps_received || next.parts_received !== parts.length)
+      throw new ApiFailure("conflict");
+    reply = next;
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  const head = await api.request<SyncHead>("POST", "/v1/sync/epochs", publish);
+  invariant(head.seq === publish.checkpoint.seq);
+  return head;
+}
