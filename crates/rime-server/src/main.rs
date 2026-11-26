@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::Context as _;
 use nostr::prelude::PublicKey;
-use rime_server::relay::RelayConfig;
+use rime_server::relay::{RelayConfig, RelayPolicy};
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 
@@ -28,6 +28,9 @@ async fn main() -> anyhow::Result<()> {
     .parse()
     .context("RIME_ADDR must be a socket address such as 127.0.0.1:8080")?;
   let config = load_config()?;
+  if matches!(config.relay.policy, RelayPolicy::SignersOnly) && config.signer_keys.is_empty() {
+    tracing::warn!("signers_only relay has an empty signer_keys list");
+  }
   let router = rime_server::router_with_relay(config.relay, Arc::new(config.signer_keys), None)?;
 
   let listener = tokio::net::TcpListener::bind(addr)
@@ -38,10 +41,13 @@ async fn main() -> anyhow::Result<()> {
     .context("failed to read bound address")?;
   tracing::info!(%addr, "rime-server listening");
 
-  axum::serve(listener, router)
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("server error")
+  axum::serve(
+    listener,
+    router.into_make_service_with_connect_info::<SocketAddr>(),
+  )
+  .with_graceful_shutdown(shutdown_signal())
+  .await
+  .context("server error")
 }
 
 fn load_config() -> anyhow::Result<FileConfig> {

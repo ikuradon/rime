@@ -22,11 +22,17 @@ pub struct RelayConfig {
   pub policy: RelayPolicy,
   pub max_message_bytes: usize,
   pub max_connections: usize,
+  pub max_connections_per_ip: usize,
   pub messages_per_second: u32,
+  pub max_pending_events: usize,
   pub max_subscriptions: usize,
   pub max_filters_per_request: usize,
   pub idle_timeout_seconds: u32,
+  pub initial_command_timeout_seconds: u32,
   pub write_timeout_seconds: u32,
+  pub signer_requests_per_second: u32,
+  pub signer_request_clock_skew_seconds: u32,
+  pub signer_replay_capacity: usize,
 }
 
 impl Default for RelayConfig {
@@ -35,11 +41,17 @@ impl Default for RelayConfig {
       policy: RelayPolicy::Open,
       max_message_bytes: 64 * 1024,
       max_connections: 128,
+      max_connections_per_ip: 16,
       messages_per_second: 20,
+      max_pending_events: 256,
       max_subscriptions: 16,
       max_filters_per_request: 8,
       idle_timeout_seconds: 300,
+      initial_command_timeout_seconds: 10,
       write_timeout_seconds: 5,
+      signer_requests_per_second: 4,
+      signer_request_clock_skew_seconds: 600,
+      signer_replay_capacity: 65_536,
     }
   }
 }
@@ -50,9 +62,14 @@ impl RelayConfig {
       self.max_message_bytes > 0,
       "max_message_bytes must be positive"
     );
+    ensure!(self.max_connections > 0, "max_connections must be positive");
     ensure!(
-      (1..=Semaphore::MAX_PERMITS).contains(&self.max_connections),
-      "max_connections must be positive and within the semaphore capacity"
+      self.max_connections_per_ip > 0,
+      "max_connections_per_ip must be positive"
+    );
+    ensure!(
+      (1..=Semaphore::MAX_PERMITS).contains(&self.max_pending_events),
+      "max_pending_events must be positive and within the channel capacity"
     );
     ensure!(
       self.messages_per_second > 0,
@@ -71,8 +88,24 @@ impl RelayConfig {
       "idle_timeout_seconds must be positive"
     );
     ensure!(
+      self.initial_command_timeout_seconds > 0,
+      "initial_command_timeout_seconds must be positive"
+    );
+    ensure!(
       self.write_timeout_seconds > 0,
       "write_timeout_seconds must be positive"
+    );
+    ensure!(
+      self.signer_requests_per_second > 0,
+      "signer_requests_per_second must be positive"
+    );
+    ensure!(
+      self.signer_request_clock_skew_seconds > 0,
+      "signer_request_clock_skew_seconds must be positive"
+    );
+    ensure!(
+      self.signer_replay_capacity > 0,
+      "signer_replay_capacity must be positive"
     );
     Ok(())
   }
@@ -83,5 +116,35 @@ impl RelayConfig {
 
   pub(super) fn write_timeout(&self) -> Duration {
     Duration::from_secs(u64::from(self.write_timeout_seconds))
+  }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+  use super::RelayConfig;
+
+  #[test]
+  fn relay_configuration_rejects_unknown_fields_and_invalid_limits() {
+    assert!(serde_json::from_str::<RelayConfig>(r#"{"max_pending_event":1}"#).is_err());
+    for field in [
+      "max_message_bytes",
+      "max_connections",
+      "max_connections_per_ip",
+      "messages_per_second",
+      "max_pending_events",
+      "max_subscriptions",
+      "max_filters_per_request",
+      "idle_timeout_seconds",
+      "initial_command_timeout_seconds",
+      "write_timeout_seconds",
+      "signer_requests_per_second",
+      "signer_request_clock_skew_seconds",
+      "signer_replay_capacity",
+    ] {
+      let config: RelayConfig = serde_json::from_str(&format!(r#"{{"{field}":0}}"#)).unwrap();
+      assert!(config.validate().unwrap_err().to_string().contains(field));
+    }
+    assert!(RelayConfig::default().validate().is_ok());
   }
 }

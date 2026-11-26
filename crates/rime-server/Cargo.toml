@@ -18,8 +18,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+futures-util = { version = "0.3.34", features = ["sink"] }
 http-body-util.workspace = true
 nostr-sdk = { version = "0.45.6", default-features = false }
+tokio-tungstenite = "0.29.0"
 tower.workspace = true
 
 [lints]

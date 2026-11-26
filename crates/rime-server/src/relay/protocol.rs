@@ -1,10 +1,24 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use nostr::prelude::{Event, EventId, Kind, PublicKey, Timestamp};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
 pub(super) const KIND: Kind = Kind::NostrConnect;
+
+pub(super) type IndexedTags<'a> = HashMap<&'a str, HashSet<&'a str>>;
+
+pub(super) fn index_tags(event: &Event) -> IndexedTags<'_> {
+  let mut index = IndexedTags::new();
+  for tag in event.tags.iter() {
+    if let [name, value, ..] = tag.as_slice()
+      && matches!(name.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z'])
+    {
+      index.entry(name).or_default().insert(value);
+    }
+  }
+  index
+}
 
 #[derive(Debug)]
 pub(super) enum Command<'a> {
@@ -20,15 +34,19 @@ pub(super) fn command<'a>(parts: &'a [&'a RawValue]) -> Option<Command<'a>> {
     args,
   ) {
     ("EVENT", [event]) => Some(Command::Event(event)),
-    ("REQ", [id, filters @ ..]) => Some(Command::Req(subscription_id(id)?, filters)),
-    ("CLOSE", [id]) => Some(Command::Close(subscription_id(id)?)),
+    ("REQ", [id, filters @ ..]) => {
+      Some(Command::Req(serde_json::from_str(id.get()).ok()?, filters))
+    }
+    ("CLOSE", [id]) => {
+      let id: String = serde_json::from_str(id.get()).ok()?;
+      valid_subscription_id(&id).then_some(Command::Close(id))
+    }
     _ => None,
   }
 }
 
-fn subscription_id(raw: &RawValue) -> Option<String> {
-  let id: String = serde_json::from_str(raw.get()).ok()?;
-  (!id.is_empty() && id.chars().count() <= 64).then_some(id)
+pub(super) fn valid_subscription_id(id: &str) -> bool {
+  !id.is_empty() && id.chars().count() <= 64
 }
 
 #[derive(Deserialize)]
@@ -123,7 +141,7 @@ impl Filter {
     serde_json::from_str(raw.get()).map_err(|_| invalid)
   }
 
-  pub(super) fn matches(&self, event: &Event) -> bool {
+  pub(super) fn matches(&self, event: &Event, indexed_tags: &IndexedTags<'_>) -> bool {
     self.ids.as_ref().is_none_or(|ids| ids.contains(&event.id))
       && self
         .authors
@@ -136,8 +154,12 @@ impl Filter {
       && self.since.is_none_or(|since| since <= event.created_at)
       && self.until.is_none_or(|until| event.created_at <= until)
       && self.tags.iter().all(|(name, values)| {
-        event.tags.iter().any(|tag| {
-          matches!(tag.as_slice(), [key, value, ..] if *key == name[1..] && values.contains(value))
+        indexed_tags.get(&name[1..]).is_some_and(|actual| {
+          if values.len() <= actual.len() {
+            values.iter().any(|value| actual.contains(value.as_str()))
+          } else {
+            actual.iter().any(|value| values.contains(*value))
+          }
         })
       })
   }

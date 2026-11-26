@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::Router;
 use nostr_sdk::prelude::{
@@ -18,7 +18,14 @@ const DEADLINE: Duration = Duration::from_secs(5);
 async fn start(router: Router) -> (RelayUrl, JoinHandle<()>) {
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let address = listener.local_addr().unwrap();
-  let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+  let task = tokio::spawn(async move {
+    axum::serve(
+      listener,
+      router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
+  });
   (
     RelayUrl::parse(&format!("ws://{address}/relay")).unwrap(),
     task,
@@ -203,6 +210,12 @@ async fn restricted_relay_hands_local_requests_to_the_signer_and_relays_both_dir
     .ok_timeout(DEADLINE)
     .await
     .unwrap();
+  let duplicate = publisher
+    .send_event(&to_signer)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap_err();
+  assert!(duplicate.to_string().contains("duplicate:"), "{duplicate}");
   let backpressured = request(&peer, &signer, now, "request while queue is full");
   let error = publisher
     .send_event(&backpressured)
@@ -216,6 +229,18 @@ async fn restricted_relay_hands_local_requests_to_the_signer_and_relays_both_dir
   assert_eq!(
     next_message(&mut messages).await,
     RelayMessage::event(id.clone(), to_signer)
+  );
+  drop(received);
+  publisher
+    .send_event(&backpressured)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap();
+  let retried = timeout(DEADLINE, inbox.recv()).await.unwrap().unwrap();
+  assert_eq!(*retried.event, backpressured);
+  assert_eq!(
+    next_message(&mut messages).await,
+    RelayMessage::event(id.clone(), backpressured)
   );
 
   let response = request(&signer, &peer, now, "response");

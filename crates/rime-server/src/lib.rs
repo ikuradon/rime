@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 use crate::relay::{RelayConfig, RelayRequest, SignerKeys};
 
 /// Builds the HTTP router with the default relay settings.
+///
+/// Serve the router with TCP peer connection metadata for WebSocket upgrades.
 pub fn router() -> Router {
   health_routes().merge(relay::routes(
     RelayConfig::default(),
@@ -23,6 +25,9 @@ pub fn router() -> Router {
 }
 
 /// Builds the HTTP router with a local signer registry and optional NIP-46 inbox.
+///
+/// Serve it with `Router::into_make_service_with_connect_info::<SocketAddr>()`
+/// so the relay can enforce the per-IP limits against the real TCP peer.
 ///
 /// # Errors
 ///
