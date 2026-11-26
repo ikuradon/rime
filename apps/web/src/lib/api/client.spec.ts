@@ -63,7 +63,8 @@ afterEach(() => {
 test("corrects the timestamp and signs the same bytes with a fresh nonce after unauthorized", async () => {
   vi.spyOn(Date, "now").mockReturnValue((serverTime - 80) * 1000);
   const { api, signed, transport } = correction(() => Response.json({ saved: true }));
-  await expect(api.request("POST", "/v1/enrollments", { label: "端末" })).resolves.toEqual({
+  const original = new TextEncoder().encode('{"label":"端末"}');
+  await expect(api.sendBytes("POST", "/v1/enrollments", original)).resolves.toEqual({
     saved: true,
   });
   expect(transport.mock.calls.map(([url]) => url)).toEqual([
@@ -73,6 +74,13 @@ test("corrects the timestamp and signs the same bytes with a fresh nonce after u
   ]);
   expect(signed.map(({ ts }) => ts)).toEqual([BigInt(serverTime - 80), BigInt(serverTime)]);
   expect(signed[0]?.body).toEqual(signed[1]?.body);
+  expect(signed[0]?.body).toEqual(original);
+  expect(original.some((byte) => byte !== 0)).toBe(true);
+  const sent = transport.mock.calls
+    .map(([, options]) => options?.body)
+    .filter((body) => body instanceof Uint8Array);
+  expect(sent).toHaveLength(2);
+  expect(sent.every((body) => body.every((byte) => byte === 0))).toBe(true);
   const nonce = signed[0]?.nonce;
   expect(nonce).toMatch(/^[a-f0-9]{32}$/u);
   expect(signed[1]?.nonce).not.toBe(nonce);

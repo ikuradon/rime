@@ -96,7 +96,9 @@ export class ApiClient {
   request<T>(method: Method, target: string, body?: object): Promise<T> {
     try {
       const bytes = body === undefined ? new Uint8Array() : jsonBytes(body);
-      return this.sendBytes(method, target, bytes);
+      return this.sendBytes<T>(method, target, bytes).finally(() => {
+        bytes.fill(0);
+      });
     } catch (error) {
       return Promise.reject(
         error instanceof ApiFailure ? error : new ApiFailure("invalid_request"),
@@ -112,7 +114,9 @@ export class ApiClient {
     } catch (error) {
       if (!(error instanceof ApiFailure) || error.code !== "unauthorized") throw error;
       await this.server();
-      return this.send<T>(method, target, bytes, true);
+      return await this.send<T>(method, target, bytes, true);
+    } finally {
+      bytes.fill(0);
     }
   }
 

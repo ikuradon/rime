@@ -190,7 +190,7 @@ export function loseFirstAccountReply(
     if (requestUrl(input).endsWith("/v1/accounts")) {
       sent.push({
         authorization: new Headers(options?.headers).get("authorization"),
-        body: options?.body,
+        body: options?.body instanceof Uint8Array ? options.body.slice() : options?.body,
       });
       if (sent.length === 1) {
         await response.body?.cancel();

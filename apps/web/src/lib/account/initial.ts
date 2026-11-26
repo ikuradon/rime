@@ -38,6 +38,7 @@ export class InitialEnrollment {
   private importBytes: Uint8Array | undefined;
   private takeover: TakeoverProof | undefined;
   private running = false;
+  private abandoned = false;
 
   constructor(
     private readonly wasm: AccountWasm,
@@ -58,6 +59,7 @@ export class InitialEnrollment {
 
   async activate(nsec?: string): Promise<ActivePair> {
     if (this.running) throw new ApiFailure("conflict");
+    if (this.abandoned) throw new ApiFailure("enrollment_closed");
     this.running = true;
     try {
       const { enrollment_id: id } = await this.getTicket();
@@ -167,6 +169,17 @@ export class InitialEnrollment {
 
   /** Call after key_in_use and after the owner has approved a takeover. */
   async requestTakeover(nsec?: string): Promise<TakeoverTicket> {
+    if (this.running) throw new ApiFailure("conflict");
+    if (this.abandoned) throw new ApiFailure("enrollment_closed");
+    this.running = true;
+    try {
+      return await this.requestTransfer(nsec);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async requestTransfer(nsec: string | undefined): Promise<TakeoverTicket> {
     const id = this.enrollmentId;
     const saved = this.takeover;
     if (id === undefined || !saved) throw new ApiFailure("invalid_request");
@@ -212,7 +225,10 @@ export class InitialEnrollment {
   async abandon(): Promise<void> {
     if (this.running) throw new ApiFailure("conflict");
     this.running = true;
+    this.abandoned = true;
     try {
+      // Cancellation can be retried with the public ticket even if the RPC fails.
+      this.free();
       const ticket = await this.resume().catch(ignoreClosed);
       if (ticket) {
         const target = messages(ticket.enrollment_id);
@@ -221,7 +237,6 @@ export class InitialEnrollment {
         await this.requests.forgetTarget(`/v1/enrollments/${ticket.enrollment_id}/takeover`);
       }
       await this.clearRequests();
-      this.free();
     } finally {
       this.running = false;
     }
@@ -239,15 +254,15 @@ export class InitialEnrollment {
   }
 
   free(): void {
+    this.importBytes?.fill(0);
+    this.importBytes = undefined;
+    this.secondPackage = undefined;
+    this.takeover = undefined;
     this.dkg?.free();
     this.dkg = undefined;
     this.material?.share.free();
     this.material?.binding.free();
     this.material = undefined;
-    this.importBytes?.fill(0);
-    this.importBytes = undefined;
-    this.secondPackage = undefined;
-    this.takeover = undefined;
   }
 }
 

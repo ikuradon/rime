@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { listOps, STORES, transact, type DbSource } from "../storage/index.ts";
 import { onSuccess } from "../storage/db.ts";
@@ -25,7 +25,7 @@ import {
 
 let fixture: DeviceServer;
 beforeAll(async () => {
-  if (available) fixture = await launchDeviceServer(7);
+  if (available) fixture = await launchDeviceServer(8);
 }, 15_000);
 afterAll(async () => {
   if (available) await fixture?.close();
@@ -156,6 +156,58 @@ function enrollment(attempt: InitialEnrollment): string {
   if (attempt.enrollmentId === undefined) throw new Error("No enrollment ticket");
   return attempt.enrollmentId;
 }
+
+function loseImportAndFirstCancel(copies: Uint8Array[]): typeof fetch {
+  const importTransport = observePost("import_shares", async ({ bytes, send }) => {
+    copies.push(bytes);
+    const response = await send();
+    await response.body?.cancel();
+    throw new Error("import response lost");
+  });
+  let cancels = 0;
+  return observePost(
+    "cancel",
+    ({ send }) => {
+      cancels += 1;
+      return cancels === 1 ? Promise.reject(new Error("cancel unavailable")) : send();
+    },
+    importTransport,
+  );
+}
+
+test.skipIf(!available)(
+  "explicit cancellation wipes an unacknowledged import even when its RPC fails",
+  async () => {
+    const copies: Uint8Array[] = [];
+    const owner = await importer(7, () => loseImportAndFirstCancel(copies));
+    const calls = vi.spyOn(owner.api, "sendBytes");
+    try {
+      await expect(owner.attempt.activate(nsec(11))).rejects.toMatchObject({ code: "network" });
+      const original = calls.mock.calls.find(([, target]) => target.endsWith("/messages"))?.[2];
+      expect(original?.some((byte) => byte !== 0)).toBe(true);
+      expect(copies).toHaveLength(2);
+      expect(copies.every((copy) => copy.every((byte) => byte === 0))).toBe(true);
+
+      const cancellation = owner.attempt.cancel();
+      expect(original?.every((byte) => byte === 0)).toBe(true);
+      await expect(cancellation).rejects.toMatchObject({ code: "network" });
+      await assertNoPrivateImport(owner.db);
+      await expect(owner.attempt.activate(nsec(11))).rejects.toMatchObject({
+        code: "enrollment_closed",
+      });
+      await expect(owner.attempt.requestTakeover(nsec(11))).rejects.toMatchObject({
+        code: "enrollment_closed",
+      });
+
+      await owner.attempt.abandon();
+      expect(await listOps(owner.db)).toHaveLength(0);
+      expect(copies).toHaveLength(2);
+    } finally {
+      calls.mockRestore();
+      owner.close();
+    }
+  },
+);
 
 test.skipIf(!available)(
   "an existing owner can see and cancel a takeover while an unrelated key cannot",
