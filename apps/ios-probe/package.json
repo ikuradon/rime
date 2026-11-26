@@ -1,0 +1,25 @@
+{
+  "name": "@rime/ios-probe",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Throwaway PWA that checks, on a real iPhone, what a Service Worker can do on a Web Push while the screen is locked. Test-only: never ship or reuse any of it.",
+  "type": "module",
+  "scripts": {
+    "build": "vp build && vp build --config vite.sw.config.ts",
+    "serve": "node server/main.ts",
+    "push": "node server/push.ts",
+    "check": "tsc -p tsconfig.json && tsc -p src/sw/tsconfig.json && tsc -p server/tsconfig.json",
+    "test": "vp test"
+  },
+  "dependencies": {
+    "@noble/curves": "2.4.0",
+    "web-push": "4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "@types/web-push": "3.6.4",
+    "typescript": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
+  }
+}
