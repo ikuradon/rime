@@ -216,6 +216,8 @@ fn import_an_nsec_and_add_a_device() {
     rime_core::Zeroizing::new(nsec),
     [1; 32],
     [3; 32],
+    "https://rime.example",
+    1_790_000_000,
     &mut OsRng,
   )
   .unwrap();
@@ -356,4 +358,100 @@ fn device_keys_boxes_and_persisted_nonces() {
   let signed =
     rime_core::verify_signature(&event, device.share.public_key(), event.id(), sig).unwrap();
   assert!(bip340_ok(&signed));
+}
+
+#[wasm_bindgen_test]
+fn permission_log_and_takeover_proof() {
+  use rime_core::wire::Wire;
+  use rime_core::{device_key::DeviceKey, sync};
+
+  let account = [4; 32];
+  let d1 = DeviceKey::generate(&mut OsRng);
+  let d2 = DeviceKey::generate(&mut OsRng);
+  let base = rime_api::SyncHead {
+    seq: 0,
+    hash: rime_api::Hex32::from_bytes(&[0; 32]),
+  };
+  let tags = [[1u8; 32], [2; 32]];
+  let sealed = sync::seal_checkpoint(
+    &d1,
+    account,
+    1,
+    &sync::CheckpointDraft {
+      member_version: 1,
+      members: &[d1.public_key(), d2.public_key()],
+      base: &base,
+      candidate: sync::new_candidate(&mut OsRng),
+      created_at: 0,
+      provisional: &[],
+      state: b"state",
+      carried_tags: &tags,
+    },
+    &mut OsRng,
+  )
+  .unwrap();
+  let publish = sealed.publish([5; 32]);
+  let info = rime_api::CheckpointInfo {
+    epoch: publish.epoch,
+    member_version: publish.member_version,
+    base: publish.base,
+    candidate: publish.candidate,
+    part_count: publish.part_count,
+    wrap_count: publish.wrap_count,
+    wraps_root: publish.wraps_root,
+  };
+  let opened = sync::open_checkpoint(
+    &d2,
+    &account,
+    &sealed.header,
+    &info,
+    &sealed.parts,
+    &sealed.wraps,
+  )
+  .unwrap();
+  assert_eq!(opened.body.state.as_slice(), b"state");
+  assert_eq!(opened.carried_tags, tags);
+  let record = sync::seal_record(
+    &d2,
+    &opened.keys,
+    &sync::RecordDraft {
+      after: &opened.head,
+      created_at: 1,
+      unique_tags: vec![opened.keys.request_tag(d1.public_key(), "r")],
+      plaintext: b"logout C",
+    },
+    &mut OsRng,
+  )
+  .unwrap();
+  sync::verify_header(&record.header).unwrap();
+  let read = sync::open_record(&sealed.keys, &opened.head, &opened.body.members, &record).unwrap();
+  assert_eq!(read.plaintext.as_slice(), b"logout C");
+
+  // The takeover proof.
+  let secret = Scalar::random(&mut OsRng);
+  let mut nsec = String::new();
+  bech32::encode_lower_to_fmt::<bech32::Bech32, _>(
+    &mut nsec,
+    bech32::Hrp::parse("nsec").unwrap(),
+    &secret.to_bytes(),
+  )
+  .unwrap();
+  let imported = import::import_nsec(
+    rime_core::Zeroizing::new(nsec),
+    [1; 32],
+    [3; 32],
+    "https://rime.example",
+    100,
+    &mut OsRng,
+  )
+  .unwrap();
+  let proof = import::TakeoverProof::from_bytes(&imported.takeover.to_bytes().unwrap()).unwrap();
+  proof
+    .verify("https://rime.example", &imported.context, 100, 99)
+    .unwrap();
+  assert!(
+    proof
+      .verify("https://rime.example", &imported.context, 100, 101)
+      .is_err()
+  );
 }

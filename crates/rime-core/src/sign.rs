@@ -341,3 +341,23 @@ pub fn aggregate_id(
     .try_into()
     .map_err(|_| Error::Encoding("signature length"))
 }
+
+/// Test hooks that model a compromised device.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod testing {
+  #![allow(clippy::unwrap_used, reason = "test hooks")]
+  use super::{Commitment, Nonce, SignatureShare, sign_message};
+  use crate::share::PairShare;
+
+  /// A device that signs any 32 bytes it is asked to (no such entry exists
+  /// for a real device).
+  pub(crate) fn sign_bytes(
+    share: &PairShare,
+    nonce: Nonce,
+    message: &[u8; 32],
+    device: &Commitment,
+    server: &Commitment,
+  ) -> SignatureShare {
+    sign_message(share, nonce, message, device, server).unwrap()
+  }
+}

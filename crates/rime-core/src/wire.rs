@@ -99,6 +99,8 @@ pub enum Kind {
   SyncKeyWrap = 64,
   /// `sync`: a record's or checkpoint's ciphertext (opaque).
   SyncRecord = 65,
+  /// `sync`: a decrypted checkpoint (inside the ciphertext).
+  CheckpointBody = 66,
 }
 
 /// A message with a fixed binary encoding.
@@ -251,6 +253,11 @@ impl<'a> Reader<'a> {
       return Err(Error::Encoding("unknown version"));
     }
     Ok(Self { rest })
+  }
+
+  /// A reader over bytes without a header (an inner, fixed layout).
+  pub(crate) const fn raw(bytes: &'a [u8]) -> Self {
+    Self { rest: bytes }
   }
 
   pub(crate) fn finish(self) -> Result<()> {

@@ -21,6 +21,8 @@ mod nip44_vectors;
 mod persist;
 mod reshare;
 mod sign_id;
+mod sync;
+mod takeover;
 mod wire;
 
 use std::cell::Cell;
@@ -42,6 +44,10 @@ use crate::storage_check::{
 };
 use crate::{Result, dkg, sign};
 use zeroize::Zeroizing;
+
+/// The server origin and takeover expiry used by the import tests.
+pub(crate) const ORIGIN: &str = "https://rime.example";
+pub(crate) const EXPIRES: u64 = 1_790_000_000;
 
 /// In-memory stand-in for the server's authoritative store.
 #[derive(Default)]

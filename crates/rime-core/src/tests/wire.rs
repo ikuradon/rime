@@ -140,8 +140,15 @@ fn an_import_and_an_ecdh_partial_run_over_the_wire() {
   let keys = nostr::prelude::Keys::generate();
   let nsec = nostr::prelude::ToBech32::to_bech32(keys.secret_key()).unwrap();
   let (account, enrollment_id) = (rand32(), rand32());
-  let imported =
-    import::import_nsec(Zeroizing::new(nsec), account, enrollment_id, &mut OsRng).unwrap();
+  let imported = import::import_nsec(
+    Zeroizing::new(nsec),
+    account,
+    enrollment_id,
+    super::ORIGIN,
+    super::EXPIRES,
+    &mut OsRng,
+  )
+  .unwrap();
   let context: ImportContext = round_trip(&imported.context);
   assert_eq!(context, imported.context);
   let for_server: ForServerImport = round_trip(&imported.for_server);

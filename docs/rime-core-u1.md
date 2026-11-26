@@ -4,9 +4,9 @@
 既存の方針（用途 A/B の分離、`PairId` と登録文脈への拘束、状態機械、`Prepared` と `mark_stored`、保存確認、SEC1 正規形、
 zeroize）は変えていない。
 
-- PR 1（この文書の 1〜6 章）: U1-a 通信形式、U1-b サーバの永続形式、U1-c DKG の保存確認、U1-d 端末間の封筒と
+- PR #9（この文書の 1〜6 章）: U1-a 通信形式、U1-b サーバの永続形式、U1-c DKG の保存確認、U1-d 端末間の封筒と
   ペアリング、U1-e 端末鍵、U1-f イベント署名の検証、U1-g A のイベント ID への署名。
-- PR 2（7〜8 章、別 PR）: U1-h 権限ログの暗号、取り込みの移管の証明（`TakeoverProof`）。
+- PR 2（7〜8 章）: U1-h 権限ログの暗号（Issue #7 の U1-h 分を含む）、取り込みの移管の証明（`TakeoverProof`）。
 
 ## 1. 通信形式（U1-a、`wire.rs`）
 
@@ -100,9 +100,69 @@ zeroize）は変えていない。
   検査する。端末に ID だけへの署名の入口はない。
 - 限界（2.2 のとおり）: 侵害された端末は任意の ID への署名をサーバに頼める（端末はもともと持ち分を持つ）。
 
+## 7. 権限ログの暗号（U1-h、`sync.rs`）
+
+JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4.5）。
+
+- **世代の鍵**（`EpochKeys`）: アカウントと世代ごとに乱数の 32 バイトを二つ（暗号化の鍵とタグの鍵）。zeroize、`Clone` なし。
+- **封**（`wrap_keys` / `open_wrap`、`rime_api::SyncKeyWrap`）: 作者の端末鍵からメンバーの端末鍵へ。鍵は
+  `HKDF-SHA256(salt = "rime/sync/v1/wrap", ikm = x(k_作者·K_メンバー), info = アカウント ‖ 世代 ‖ 作者 ‖ メンバー)`、
+  中身（アカウント ‖ 世代 ‖ 二つの鍵）を NIP-44 v2 の構成で封をする。封の中身は 136 バイト（上限 256）。別の受け手・
+  アカウント・世代・送り主のラベルでは開かない。
+- **記録**（`seal_record` / `open_record`）: 暗号化の鍵は世代の鍵から記録の位置で導く
+  （`HKDF-expand(enc, "rime/sync/v1/record" ‖ アカウント ‖ 世代 ‖ seq ‖ 作者)`）。同じ暗号文を別の位置に置き直すと
+  開かない。ヘッダの署名は端末鍵で `header_digest`（`rime/sync/v1/header`、署名以外の全欄）に BIP-340。鎖は
+  `header_hash`（`rime/sync/v1/header-hash`、digest と署名）で、`prev_hash` と `SyncHead::hash` はこの値。
+  `ciphertext_hash` は暗号文のバイト列の SHA-256（`server::ciphertext_hash`）。サーバは `server::verify_header` と
+  `server::header_hash` を使う（同じ定義を端末とサーバが共有する）。
+  `open_record` は アカウント・世代・鎖・作者がその世代のメンバー・暗号文のハッシュ・署名・復号の順に確かめる。
+- **一意タグ**（`EpochKeys::unique_tag`）: `HMAC-SHA256(タグの鍵, "rime/sync/v1/tag" ‖ ラベル ‖ 部分…)`（各部分に
+  4 バイトの長さ前置）。`request_tag`（`req` ‖ クライアント ‖ 要求 ID）、`secret_tag`、`retry_tag`（ジョブ ID）。
+- **チェックポイント**（`seal_checkpoint` / `open_checkpoint`）:
+  - 作る側は新しい世代の鍵を作り、メンバーちょうど全部（作者を含む）に封をし、本文を暗号化して `EpochPart` に分け
+    （各断片の暗号文 32 KiB まで、タグ 128 個まで。タグが暗号文より多いときは本文に 0 の詰め物を足して全断片に
+    暗号文を持たせる）、`ciphertext_hash` = `parts_root` のヘッダに署名する。`SealedCheckpoint::publish(op_id)` が
+    `PublishEpoch` を作る。
+  - 本文（`CheckpointBody`、暗号文の中なので `parts_root` を通じて署名に覆われる）の先頭は**作者の `wraps_root`・
+    メンバーの版・メンバーの鍵の一覧**（並べて重複なし）。続いて未解決の仮記録（`Provisional`: 元の位置
+    `origin_seq`・ジョブ ID・中身）、状態（WebApp の形式、ここでは不透明）、詰め物。
+  - 暗号化の鍵は `rime/sync/v1/checkpoint` ‖ アカウント ‖ 世代 ‖ seq ‖ 作者 ‖ 候補 で導く。
+  - 読む側（`open_checkpoint`。断片を取る前に `check_checkpoint_info` で件数の範囲を確かめる）: (1)
+    `rime_api::verify_checkpoint` → (2) ヘッダのアカウントと作者の署名 → (3) 封がちょうど `wrap_count` 個・受け手が
+    重複なし・すべてこの世代で作者が送り主・取った封の `wraps_root` がサーバの申告と一致、自分の封を開く → (4) 断片を
+    つないで復号 → (5) 本文の `wraps_root`・メンバーの版・メンバーの一覧が、取った封と `CheckpointInfo` に一致し、
+    自分と作者がメンバー。どこかで合わなければ何も返さない（古い権限で署名しない）。
+- **Issue #7（U1-h 分）**:
+  - 取った封とサーバ申告の根が互いに一致しても、復号した作者の根・メンバー一覧と違えば拒否する
+    （`tests/sync.rs` の `the_author_s_member_list_decides`。封の削除と根の付け替え、送り主の付け替えを含む）。実際の署名と
+    復号を通す。
+  - **チェックポイント前後の遅延確定でも logout が勝つ**: 未解決の仮記録を元の位置（`origin_seq`）つきでチェックポイントに
+    残す形にした。確定は仮の記録の位置で効くので、その後の logout（状態にその位置ごと入る）が勝つ。試験
+    `a_late_confirmation_does_not_undo_a_logout_across_a_checkpoint`: 仮の connect（seq 1）→ logout（seq 2）→ 世代交代
+    （seq 3、新しい端末 D3 を含む）→ 遅れた確定（seq 4）。旧世代を読めない D3 が、次の署名の要求を拒否する（畳み込みは
+    試験の中の模型。本物の畳み込みは U8）。位置を持たずに確定を末尾で効かせると logout が負けることも同じ試験で示した。
+  - 読み取りの件数の上限（`1 ≤ part_count ≤ MAX_EPOCH_PARTS`、`1 ≤ wrap_count ≤ MAX_EPOCH_WRAPS`）は
+    `check_checkpoint_info`。
+- 端末の失効で新しい世代を作り、残るメンバーにだけ封をするので、失効した端末は以後の記録を読めない（封がない）。
+- 限界: チェックポイントの作者がメンバーであることは、本文の中の作者自身の一覧とサーバの「現役の端末」の検査に依る。
+  前の世代のメンバーを知っている端末は、作者がその中にいたことも確かめる（U8）。
+
+## 8. 取り込みの移管の証明（`import::TakeoverProof`）
+
+- `import_nsec(nsec, account, enrollment_id, origin, expires_at, rng)` が、nsec を扱っている間に作る（nsec の入口は
+  増やしていない。結果の `NsecImport::takeover`）。`origin` はサーバの公開 origin（正規形でなければ拒否）。
+- 証明: serai `dleq` の単一生成元（G）の知識の証明。transcript のラベル `rime/import/v1/takeover`、中身は origin・
+  アカウント・登録 ID・取り込みの文脈ダイジェスト・`expires_at`・A（偶数 Y の点）。符号化は見出し ‖ c ‖ s（70 バイト）。
+- 検証（サーバ）: `TakeoverProof::from_bytes` → `verify(origin, &ImportContext, expires_at, now)`（`now > expires_at`
+  なら拒否。どこまで先の `expires_at` を受け付けるかはサーバの方針）。
+- **BIP-340 署名ではない**: challenge は transcript（Blake2b）で `BIP0340/challenge` ではなく、符号化も別。組の協調署名
+  （`sign_event_id`）で任意の 32 バイトに署名できる相手でも、この証明は作れない。試験
+  `a_cooperative_bip340_signature_is_not_a_takeover_proof`: 組で作った BIP-340 署名は、そのままではデコードできず、見出しを
+  付けても検証を通らない。
+
 ## 自作した暗号処理（レビューの重点）
 
-優先度順。ソースでは module doc に `REVIEW` と書いてある。
+PR #9 の分（1〜8）と PR 2 の分（9・10）。それぞれ優先度順。ソースでは module doc に `REVIEW` と書いてある。
 
 1. **`persist.rs` と `reshare.rs` の追加分**: 記録の保存形式と読み込み時の検査（pending の持ち分の組み直しと
    `PairId` の照合）、nonce を記録に入れないこと、`issue_storage_challenge` / `activate_with` の照合の順（nonce の
@@ -117,6 +177,9 @@ zeroize）は変えていない。
 6. **`device_key.rs`**: `k256` の BIP-340 の薄い包み、ECDH（`d·lift_x(P)` の x）、保存形式の正規化。
 7. **`event.rs` の検証**: ID の再計算と BIP-340（`k256`）。
 8. **`nip44.rs`**: `seal_raw` / `open_raw` への切り出し（NIP-44 の公式ベクトルは引き続き通る）。
+9. **`sync.rs`**: 封の鍵の導出と中身、記録とチェックポイントの位置で導く鍵、ヘッダの digest と鎖のハッシュの欄、
+   タグの HMAC の入力、チェックポイントの分割（詰め物）と、読む側の検査の順（特に作者の一覧と取った封の照合）。
+10. **`import.rs` の `TakeoverProof`**: transcript の中身と、BIP-340 と混ざらないこと。
 
 ## 残り・決めたこと
 
@@ -124,3 +187,7 @@ zeroize）は変えていない。
   ラウンドの間はメモリに持つか、登録をやり直す（U3 が決める）。必要なら U1 で足す。
 - `EnrollmentContext` は JSON ではなく二進の形にした（D2 は `PairingSession` の中で照合するので JS は解釈しない）。
 - `PairId::from_bytes` を公開した（API や保存層から読んだ ID を `SignNonceBinding` 等に渡すため。識別子にすぎない）。
+- `import_nsec` に `origin` と `expires_at` を足した（2.3 の `importNsec` の引数が増える。U2 が合わせる）。
+- 最初の世代（チェックポイントがない世代）のメンバーは、その世代の封の作者（最初の端末）だけとして扱う前提。端末が増えると
+  メンバーの版が変わって次の世代が要る（4.4.5）。
+- 権限の畳み込み（仮記録・確定・狭める変更の規則）は U8 の持ち物。rime-core は位置を運ぶ形式と、それで足りることの試験だけ。
