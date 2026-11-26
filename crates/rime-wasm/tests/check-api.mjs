@@ -134,3 +134,25 @@ test("NIP-46 wasm uses the same event ID as nostr-tools", async () => {
   assert.equal(isNip04Content("eA==?iv=eA=="), true);
   assert.equal(isNip04Content("YWJj"), false);
 });
+
+test("NIP-46 wasm parse errors preserve only a validated outer request ID", async () => {
+  const { initSync, parseNip46Request } = await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  const pubkey = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+  const draft = JSON.stringify({
+    kind: 24133, created_at: 1, tags: [], content: "private-event-marker",
+  });
+  for (const [input, expectedId] of [
+    [{ id: "request-id", method: "sign_event", params: [draft] }, "request-id"],
+    [{ id: "connect-id", method: "connect", params: [pubkey, "private-secret-marker", "", 0] }, "connect-id"],
+    [{ id: "", method: "sign_event", params: [draft] }, undefined],
+    [{ method: "sign_event", params: [draft] }, undefined],
+  ]) {
+    assert.throws(() => parseNip46Request(JSON.stringify(input), pubkey), (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.id, expectedId);
+      assert.doesNotMatch(error.message, /private-(event|secret)-marker/);
+      return true;
+    });
+  }
+});

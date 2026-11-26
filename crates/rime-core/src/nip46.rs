@@ -11,6 +11,7 @@ use crate::share::PublicKey;
 const MAX_ID_BYTES: usize = 256;
 const MAX_METHOD_BYTES: usize = 64;
 const MAX_CONNECT_FIELD_BYTES: usize = 4096;
+const MAX_EVENT_DRAFT_BYTES: usize = 256 * 1024;
 const MAX_TAGS: usize = 2048;
 const MAX_TAG_FIELDS: usize = 256;
 const MAX_SAFE_TIMESTAMP: u64 = (1 << 53) - 1;
@@ -108,6 +109,31 @@ fn take_string(fields: &mut Map<String, Value>, field: &str) -> Result<Option<St
   }
 }
 
+/// A rejected request. The validated ID is available for an error response
+/// when the envelope was readable.
+#[derive(thiserror::Error)]
+#[error("{reason}")]
+pub struct RequestError {
+  id: Option<String>,
+  reason: Error,
+}
+
+impl RequestError {
+  /// The validated outer request ID, if available.
+  pub fn id(&self) -> Option<&str> {
+    self.id.as_deref()
+  }
+}
+
+impl std::fmt::Debug for RequestError {
+  fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    formatter
+      .debug_struct("RequestError")
+      .field("reason", &self.reason)
+      .finish_non_exhaustive()
+  }
+}
+
 /// Interprets a decrypted request. `user` is the trusted A key.
 /// Unknown methods have a validated request ID and map to `Unsupported`.
 ///
@@ -115,11 +141,23 @@ fn take_string(fields: &mut Map<String, Value>, field: &str) -> Result<Option<St
 ///
 /// Fails on invalid types, arity, size, public keys or an event that A
 /// cannot sign.
-pub fn parse_request(text: &str, user: PublicKey) -> Result<Request> {
-  let mut fields = object(text, MAX_PLAINTEXT)?;
-  let invalid = Error::Policy("invalid NIP-46 request");
-  let id = take_string(&mut fields, "id")?.ok_or(invalid)?;
-  validate_id(&id)?;
+pub fn parse_request(text: &str, user: PublicKey) -> std::result::Result<Request, RequestError> {
+  let without_id = |reason| RequestError { id: None, reason };
+  let mut fields = object(text, MAX_PLAINTEXT).map_err(without_id)?;
+  let id = take_string(&mut fields, "id")
+    .map_err(without_id)?
+    .ok_or_else(|| without_id(Error::Policy("missing NIP-46 request id")))?;
+  validate_id(&id).map_err(without_id)?;
+  match parse_method_fields(fields, user) {
+    Ok(method) => Ok(Request { id, method }),
+    Err(reason) => Err(RequestError {
+      id: Some(id),
+      reason,
+    }),
+  }
+}
+
+fn parse_method_fields(mut fields: Map<String, Value>, user: PublicKey) -> Result<Method> {
   let method = take_string(&mut fields, "method")?
     .filter(|name| !name.is_empty() && name.len() <= MAX_METHOD_BYTES)
     .ok_or(Error::Policy("invalid NIP-46 method name"))?;
@@ -130,8 +168,7 @@ pub fn parse_request(text: &str, user: PublicKey) -> Result<Request> {
     return Err(Error::Policy("invalid NIP-46 parameters"));
   }
   let strings: Vec<_> = params.iter().filter_map(Value::as_str).collect();
-  let method = parse_method(&method, &strings, user)?;
-  Ok(Request { id, method })
+  parse_method(&method, &strings, user)
 }
 
 fn parse_method(name: &str, params: &[&str], user: PublicKey) -> Result<Method> {
@@ -230,7 +267,7 @@ fn parse_connect(params: &[&str]) -> Result<Method> {
 ///
 /// Fails for an invalid draft, an author other than A, or kind 24133.
 pub fn user_event(text: &str, user: PublicKey) -> Result<UnsignedEvent> {
-  let mut fields = object(text, MAX_PLAINTEXT)?;
+  let mut fields = object(text, MAX_EVENT_DRAFT_BYTES)?;
   let invalid = || Error::Policy("invalid NIP-46 event draft");
   if let Some(author) = take_string(&mut fields, "pubkey")?
     && PublicKey::from_hex(&author)? != user

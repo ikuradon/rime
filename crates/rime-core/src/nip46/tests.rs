@@ -6,7 +6,7 @@ const A: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179
 const PEER: &str = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
 const DRAFT: &str = r#"{"created_at":1,"kind":1,"tags":[["t","note"]],"content":"hello"}"#;
 
-fn parse(name: &str, params: &Value) -> Result<Request> {
+fn parse(name: &str, params: &Value) -> std::result::Result<Request, RequestError> {
   parse_request(
     &json!({"id":"request-1","method":name,"params":params}).to_string(),
     PublicKey::from_hex(A).unwrap(),
@@ -111,7 +111,11 @@ fn rejects_invalid_parameters_for_all_ten_methods() {
     ("switch_relays", json!(["wss://example.org"])),
     ("logout", json!({})),
   ] {
-    assert!(parse(name, &params).is_err(), "{name}");
+    assert_eq!(
+      parse(name, &params).unwrap_err().id(),
+      Some("request-1"),
+      "{name}"
+    );
   }
 }
 
@@ -131,9 +135,20 @@ fn validates_envelope_ids_and_preserves_unknown_request_id() {
     json!("a".repeat(MAX_ID_BYTES + 1)),
   ] {
     let text = json!({"id": id,"method": "ping","params":[]}).to_string();
-    assert!(parse_request(&text, user).is_err());
+    assert_eq!(parse_request(&text, user).unwrap_err().id(), None);
   }
-  assert!(parse_request(r#"{"id":"some","method":"ping"}"#, user).is_err());
+  for text in [
+    r#"{"id":"some","method":"ping"}"#,
+    r#"{"id":"some","method":42,"params":[]}"#,
+  ] {
+    assert_eq!(parse_request(text, user).unwrap_err().id(), Some("some"));
+  }
+  assert_eq!(
+    parse_request(r#"{"id":"some","method":"#, user)
+      .unwrap_err()
+      .id(),
+    None
+  );
 }
 
 #[test]
@@ -188,7 +203,25 @@ fn draft_id_matches_nostr_tools_and_never_uses_client_id_or_signature() {
   }
   draft["pubkey"] = json!(A);
   draft["kind"] = json!(KIND_NIP46);
-  assert!(parse("sign_event", &json!([draft.to_string()])).is_err());
+  assert_eq!(
+    parse("sign_event", &json!([draft.to_string()]))
+      .unwrap_err()
+      .id(),
+    Some("request-1")
+  );
+}
+
+#[test]
+fn signing_draft_size_limit_preserves_request_id() {
+  let mut draft: Value = serde_json::from_str(DRAFT).unwrap();
+  draft["content"] = json!("");
+  let overhead = draft.to_string().len();
+  draft["content"] = json!("x".repeat(MAX_EVENT_DRAFT_BYTES - overhead));
+  assert!(parse("sign_event", &json!([draft.to_string()])).is_ok());
+  draft["content"] = json!("x".repeat(MAX_EVENT_DRAFT_BYTES - overhead + 1));
+  let rejection = parse("sign_event", &json!([draft.to_string()])).unwrap_err();
+  assert_eq!(rejection.id(), Some("request-1"));
+  assert!(rejection.to_string().contains("length limit"));
 }
 
 #[test]
@@ -228,4 +261,18 @@ fn recognizes_only_nip04_wire_shape() {
   ] {
     assert!(!is_nip04_content(content));
   }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nip44_v2_envelope_is_not_nip04_content() {
+  let key =
+    crate::nip44::ConversationKey::from_bytes_for_tests(crate::share::KeyPurpose::Signer, [1; 32]);
+  let ciphertext = crate::nip44::encrypt_nip46(
+    &key,
+    r#"{"id":"xyz","method":"ping","params":[]}"#,
+    &mut rand_core::OsRng,
+  )
+  .unwrap();
+  assert!(!is_nip04_content(&ciphertext));
 }

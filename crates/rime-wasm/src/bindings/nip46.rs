@@ -1,7 +1,7 @@
 use rime_api::{Hex32, UnsignedNostrEvent};
 use rime_core::{event::UnsignedEvent, nip46};
 use serde_json::json;
-use wasm_bindgen::{JsError, prelude::wasm_bindgen};
+use wasm_bindgen::{JsError, JsValue, prelude::wasm_bindgen};
 
 use super::jobs::JsUnsignedEvent;
 use super::{JsResult, error, json_in, json_out, key};
@@ -28,10 +28,20 @@ extern "C" {
   pub type JsNip46Request;
 }
 
+/// Throws an Error with an `id` property when the outer request ID is valid.
 #[wasm_bindgen(js_name = parseNip46Request)]
-pub fn parse_nip46_request(text: &str, user_pubkey: &str) -> JsResult<JsNip46Request> {
+pub fn parse_nip46_request(text: &str, user_pubkey: &str) -> Result<JsNip46Request, JsValue> {
   use nip46::Method;
-  let request = nip46::parse_request(text, key(user_pubkey)?).map_err(error)?;
+  let request = match nip46::parse_request(text, key(user_pubkey)?) {
+    Ok(request) => request,
+    Err(rejection) => {
+      let error = js_sys::Error::new(&rejection.to_string());
+      if let Some(id) = rejection.id() {
+        js_sys::Reflect::set(&error, &JsValue::from_str("id"), &JsValue::from_str(id))?;
+      }
+      return Err(error.into());
+    }
+  };
   let id = request.id;
   let output = match request.method {
     Method::Connect {
@@ -78,7 +88,7 @@ pub fn parse_nip46_request(text: &str, user_pubkey: &str) -> JsResult<JsNip46Req
     Method::Logout => json!({ "id": id, "method": "logout" }),
     Method::Unsupported => json!({ "id": id, "method": "unsupported" }),
   };
-  json_out(&output)
+  Ok(json_out(&output)?)
 }
 
 /// Computes the NIP-01 ID of an unsigned event.
