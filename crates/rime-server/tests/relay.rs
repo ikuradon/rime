@@ -4,8 +4,8 @@ use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::Router;
 use nostr_sdk::prelude::{
-  Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind, Relay, RelayMessage, RelayNotification,
-  RelayUrl, StreamExt, Tag, Timestamp,
+  Event, EventBuilder, EventSendStatus, Filter, FinalizeEvent, Keys, Kind, Relay, RelayMessage,
+  RelayNotification, RelayUrl, StreamExt, Tag, Timestamp,
 };
 use rime_server::{
   relay::{RelayConfig, RelayPolicy},
@@ -214,8 +214,11 @@ async fn restricted_relay_hands_local_requests_to_the_signer_and_relays_both_dir
     .send_event(&to_signer)
     .ok_timeout(DEADLINE)
     .await
-    .unwrap_err();
-  assert!(duplicate.to_string().contains("duplicate:"), "{duplicate}");
+    .unwrap();
+  assert!(matches!(
+    duplicate.status(),
+    EventSendStatus::Ack(ack) if ack.message() == Some("duplicate: signer request already accepted")
+  ));
   let backpressured = request(&peer, &signer, now, "request while queue is full");
   let error = publisher
     .send_event(&backpressured)

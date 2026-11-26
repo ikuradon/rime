@@ -34,6 +34,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const PUBLISH_SLOTS: usize = 64;
 const RETRY_SLOTS: usize = 65_536;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
+const MIN_RECEIVE_LIMIT: usize = 1024 * 1024;
 
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
 type Desired = HashMap<PublicKey, Demand>;
@@ -252,7 +253,9 @@ impl Transport {
     // Connect to the checked address, but validate the certificate against the URL host.
     let tcp = TcpStream::connect(addr).await?;
     let tls = self.tls.connect(name, tcp).await?;
-    let limit = self.relay.config.max_message_bytes;
+    // An external Relay adds its own EVENT envelope. Leave room for it
+    // and for discarding larger events without losing the shared socket.
+    let limit = MIN_RECEIVE_LIMIT.max(self.relay.config.max_message_bytes.saturating_add(128));
     let config = WebSocketConfig::default()
       .max_frame_size(Some(limit))
       .max_message_size(Some(limit));
@@ -527,6 +530,13 @@ impl Connection {
         let Some(live) = self.live.get(&signer) else {
           return;
         };
+        if event.get().len() > relay.config.max_message_bytes {
+          super::warn_overload(
+            &relay.oversized_external_events,
+            "external relay event exceeds the configured size limit",
+          );
+          return;
+        }
         let desired = desired.borrow();
         if !matches!(live.status, SubscriptionStatus::Retry(_))
           && let Some(demand) = desired.get(&signer)

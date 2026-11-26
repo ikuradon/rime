@@ -149,6 +149,61 @@ async fn a_publish_can_open_its_own_connection_and_outlives_its_result_receiver(
 }
 
 #[tokio::test]
+async fn large_forwarded_events_do_not_interrupt_other_signers_on_the_same_socket() {
+  let mut fixture = Fixture::new(8);
+  let (url, socket) = fixture.external().await;
+  let a = Keys::generate().public_key();
+  let b = Keys::generate().public_key();
+  let since = Timestamp::now().as_secs();
+  let (_, watch_a) = fixture.hub.watch(watch(a, vec![url.clone()], since));
+  let (_, watch_b) = fixture.hub.watch(watch(b, vec![url.clone()], since));
+  let mut remote = deadline(socket).await.unwrap();
+  let first = recv(&mut remote).await;
+  let second = recv(&mut remote).await;
+  let (sub_a, sub_b) = if first[2]["#p"] == json!([a]) {
+    (first[1].clone(), second[1].clone())
+  } else {
+    (second[1].clone(), first[1].clone())
+  };
+  send(&mut remote, json!(["EOSE", sub_a])).await;
+  send(&mut remote, json!(["EOSE", sub_b])).await;
+  for ready_rx in [watch_a, watch_b] {
+    assert_eq!(deadline(ready_rx).await.unwrap()[1], ready(&url, true));
+  }
+
+  let author = Keys::generate();
+  let base = serde_json::to_string(&*event(&author, a, ""))
+    .unwrap()
+    .len();
+  let limit = fixture.hub.relay.config.max_message_bytes;
+  let fits = event(&author, a, &"x".repeat(limit - base - 1));
+  let forwarded = json!(["EVENT", sub_a, &*fits]);
+  assert!(forwarded.to_string().len() > limit);
+  send(&mut remote, forwarded).await;
+  assert_eq!(
+    deadline(fixture.requests.recv()).await.unwrap().event.id,
+    fits.id
+  );
+
+  let exceeds = event(&author, a, &"y".repeat(limit - base + 1));
+  send(&mut remote, json!(["EVENT", sub_a, &*exceeds])).await;
+  let follows = event(&Keys::generate(), b, "same external socket");
+  send(&mut remote, json!(["EVENT", sub_b, &*follows])).await;
+  assert_eq!(
+    deadline(fixture.requests.recv()).await.unwrap().event.id,
+    follows.id
+  );
+  assert_eq!(
+    fixture
+      .hub
+      .relay
+      .oversized_external_events
+      .load(std::sync::atomic::Ordering::Relaxed),
+    1
+  );
+}
+
+#[tokio::test]
 async fn both_relay_routes_share_one_inbox_and_publish_on_their_wire_connections() {
   let mut fixture = Fixture::new(1);
   let signer = Keys::generate();
@@ -181,7 +236,7 @@ async fn both_relay_routes_share_one_inbox_and_publish_on_their_wire_connections
     json!([
       "OK",
       first.id,
-      false,
+      true,
       "duplicate: signer request already accepted"
     ])
   );

@@ -12,11 +12,12 @@ use crate::ports::{KnownClients, RelayRef};
 
 use super::{
   RelayConfig,
-  rate::{FairRate, Shares, TokenBucket},
+  rate::{FairRate, Share, Shares, TokenBucket},
   warn_overload,
 };
 
 const QUEUE_FULL: &str = "rate-limited: signer request queue is full";
+pub(super) const DUPLICATE: &str = "duplicate: signer request already accepted";
 const GLOBAL_RATE: &str = "rate-limited: relay signer request rate exceeded";
 
 /// A verified kind 24133 request addressed to a local signer.
@@ -93,29 +94,26 @@ impl SourceBudget {
     self.total.available(now, rate, burst)
       && self.known_clients.as_mut().is_none_or(|clients| {
         clients.prune(now);
-        let (rate, burst) = source_share(clients, author, rate, burst);
-        clients.allows(author, rate, burst, now)
+        clients.allows(
+          author,
+          clients.share(author, Share::new(rate)),
+          burst / rate,
+          now,
+        )
       })
   }
 
   fn charge(&mut self, author: PublicKey, rate: u32, burst: u32, now: Instant) {
     self.total.take_with_burst(now, rate, burst);
     if let Some(clients) = &mut self.known_clients {
-      let (rate, burst) = source_share(clients, &author, rate, burst);
-      clients.charge(author, rate, burst, now);
+      clients.charge(
+        author,
+        clients.share(&author, Share::new(rate)),
+        burst / rate,
+        now,
+      );
     }
   }
-}
-
-fn source_share(
-  clients: &Shares<PublicKey>,
-  author: &PublicKey,
-  rate: u32,
-  burst: u32,
-) -> (u32, u32) {
-  let share = clients.share(author, rate);
-  let share_burst = u64::from(share) * u64::from(burst) / u64::from(rate);
-  (share, u32::try_from(share_burst).unwrap_or(burst))
 }
 
 impl Inbox {
@@ -200,7 +198,7 @@ impl Inbox {
     state.expire(now);
     let expiration = (created_at.saturating_add(past), event.id);
     if state.expirations.contains_key(&expiration) {
-      return Err("duplicate: signer request already accepted");
+      return Err(DUPLICATE);
     }
     state.check_replay_room(config, origin)?;
 
@@ -390,12 +388,12 @@ impl RequestState {
     let client_budget = if let Some(clients) = demand {
       clients.prune(now);
       let budget = clients.share(&author, account_budget);
-      if !clients.allows(&author, budget, budget, now) {
+      if !clients.allows(&author, budget, 1, now) {
         return false;
       }
       budget
     } else {
-      account_budget.div_ceil(2)
+      account_budget.split(1)
     };
     if !self.known_rate.take(signer, now) {
       return false;
@@ -404,7 +402,7 @@ impl RequestState {
       .known_demand
       .entry(signer)
       .or_insert_with(|| Shares::new(now))
-      .charge(author, client_budget, client_budget, now);
+      .charge(author, client_budget, 1, now);
     true
   }
 }
@@ -843,7 +841,7 @@ mod tests {
       let event = request(author, signer, timestamp, content);
       inbox.try_enqueue(&config, ip, signer, &event, RelayRef::BuiltIn)
     };
-    for index in 0..4 {
+    for index in 0..3 {
       submit(&clients[0], a, &index.to_string()).unwrap();
       drop(receiver.try_recv().unwrap());
     }
@@ -851,12 +849,14 @@ mod tests {
       submit(&clients[0], a, "beyond the client share"),
       Err(GLOBAL_RATE)
     );
-    for index in 0..4 {
+    for index in 0..3 {
       submit(&clients[1], a, &index.to_string()).unwrap();
       drop(receiver.try_recv().unwrap());
     }
+    submit(&clients[2], a, "last in the account share").unwrap();
+    drop(receiver.try_recv().unwrap());
     assert_eq!(
-      submit(&clients[2], a, "beyond the account share"),
+      submit(&clients[3], a, "beyond the account share"),
       Err(GLOBAL_RATE)
     );
     submit(&clients[7], b, "independent account").unwrap();
@@ -864,7 +864,7 @@ mod tests {
 
     // Revoking the session immediately removes its access to known credit.
     known.0.write().unwrap().remove(&account_b);
-    for index in 0..8 {
+    for index in 0..7 {
       submit(&clients[7], b, &format!("now unknown {index}")).unwrap();
       drop(receiver.try_recv().unwrap());
     }
@@ -872,6 +872,66 @@ mod tests {
       submit(&clients[7], b, "beyond the unknown source share"),
       Err(GLOBAL_RATE)
     );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn established_signer_keeps_its_share_with_sixteen_other_busy_signers() {
+    let config = RelayConfig::default();
+    let others: Vec<_> = (0..16_u8)
+      .map(|_| {
+        let signer = Keys::generate().public_key();
+        let clients: Vec<_> = (0..32_u8).map(|_| Keys::generate()).collect();
+        (signer, clients)
+      })
+      .collect();
+    let signer = Keys::generate().public_key();
+    let client = Keys::generate();
+    let known = others
+      .iter()
+      .flat_map(|(signer, clients)| {
+        clients
+          .iter()
+          .map(move |client| (*signer, client.public_key()))
+      })
+      .chain([(signer, client.public_key())]);
+    let (sender, mut receiver) = mpsc::channel(32);
+    let inbox = Inbox::new(sender, &config, Some(Arc::new(Known::new(known))));
+    let timestamp = Timestamp::now();
+    let mut submit = |author: &Keys, target, ip, label: &str| {
+      let event = request(author, target, timestamp, label);
+      let result = inbox.try_enqueue(&config, ip, target, &event, RelayRef::BuiltIn);
+      if result.is_ok() {
+        assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+      }
+      result
+    };
+    let client_ip = IpAddr::from([192, 0, 2, 1]);
+    submit(&client, signer, client_ip, "established").unwrap();
+    for (signer, clients) in &others {
+      submit(
+        &clients[0],
+        *signer,
+        IpAddr::from([198, 51, 100, 1]),
+        "warmup",
+      )
+      .unwrap();
+    }
+    let mut busy_admitted = 0;
+    for tick in 0..10 {
+      for (other, clients) in &others {
+        for (index, author) in (1..=32_u8).zip(clients) {
+          let ip = IpAddr::from([198, 51, 100, index]);
+          match submit(author, *other, ip, &tick.to_string()) {
+            Ok(()) => busy_admitted += 1,
+            Err(GLOBAL_RATE | "rate-limited: too many signer requests from sender") => {}
+            Err(reason) => panic!("{reason}"),
+          }
+        }
+      }
+      submit(&client, signer, client_ip, &tick.to_string()).unwrap();
+      tokio::time::advance(Duration::from_millis(500)).await;
+    }
+    assert!(busy_admitted > 1_700);
   }
 
   #[tokio::test(start_paused = true)]

@@ -16,19 +16,20 @@ impl TokenBucket {
   }
 
   pub(super) fn with_burst(now: Instant, burst: u32) -> Self {
+    Self::with_credit(now, u128::from(burst) * TOKEN)
+  }
+
+  fn with_credit(now: Instant, credit: u128) -> Self {
     Self {
       updated: now,
-      credit: u128::from(burst) * TOKEN,
+      credit,
     }
   }
 
-  fn credit_at(&self, now: Instant, per_second: u32, burst: u32) -> u128 {
+  fn credit_at(&self, now: Instant, per_second: u128, burst: u128) -> u128 {
     let elapsed = now.saturating_duration_since(self.updated);
-    let replenished = elapsed.as_nanos().saturating_mul(u128::from(per_second));
-    self
-      .credit
-      .saturating_add(replenished)
-      .min(u128::from(burst) * TOKEN)
+    let replenished = elapsed.as_nanos().saturating_mul(per_second) / TOKEN;
+    self.credit.saturating_add(replenished).min(burst)
   }
 
   pub(super) fn is_full(&self, now: Instant, per_second: u32) -> bool {
@@ -40,14 +41,19 @@ impl TokenBucket {
   }
 
   pub(super) fn full_with_burst(&self, now: Instant, rate: u32, burst: u32) -> bool {
-    self.credit_at(now, rate, burst) == u128::from(burst) * TOKEN
+    let capacity = u128::from(burst) * TOKEN;
+    self.credit_at(now, u128::from(rate) * TOKEN, capacity) == capacity
   }
 
   pub(super) fn available(&self, now: Instant, rate: u32, burst: u32) -> bool {
-    self.credit_at(now, rate, burst) >= TOKEN
+    self.credit_at(now, u128::from(rate) * TOKEN, u128::from(burst) * TOKEN) >= TOKEN
   }
 
   pub(super) fn take_with_burst(&mut self, now: Instant, rate: u32, burst: u32) -> bool {
+    self.take_credit(now, u128::from(rate) * TOKEN, u128::from(burst) * TOKEN)
+  }
+
+  fn take_credit(&mut self, now: Instant, rate: u128, burst: u128) -> bool {
     self.credit = self.credit_at(now, rate, burst);
     self.updated = now;
     if self.credit < TOKEN {
@@ -58,12 +64,31 @@ impl TokenBucket {
   }
 }
 
+/// A rate in token-nanoseconds per second. Dividing at this precision keeps
+/// the sum within the budget and supports shares below one request per second.
+#[derive(Clone, Copy)]
+pub(super) struct Share(u128);
+
+impl Share {
+  pub(super) fn new(rate: u32) -> Self {
+    Self(u128::from(rate) * TOKEN)
+  }
+
+  pub(super) fn split(self, groups: usize) -> Self {
+    Self(self.0 / groups.max(2) as u128)
+  }
+
+  fn capacity(self, factor: u32) -> u128 {
+    (self.0 * u128::from(factor)).max(TOKEN)
+  }
+}
+
 /// A budget shared by competing groups. Newly active groups can draw on
 /// protected credit when established groups have spent the shared credit.
 pub(super) struct FairRate<K> {
   shared: TokenBucket,
   protected: TokenBucket,
-  rate: u32,
+  shared_rate: u32,
   protected_rate: u32,
   groups: Shares<K>,
 }
@@ -100,28 +125,28 @@ impl<K: Eq + Hash> Shares<K> {
       .is_none_or(|bucket| !active(bucket, now))
   }
 
-  pub(super) fn share(&self, key: &K, rate: u32) -> u32 {
+  pub(super) fn share(&self, key: &K, budget: Share) -> Share {
     let extra = usize::from(!self.buckets.contains_key(key));
-    let groups = u32::try_from(self.buckets.len() + extra).unwrap_or(u32::MAX);
     // Even a lone group cannot borrow the entire budget. A second group
     // can start during the initial burst without waiting for refills.
-    rate.div_ceil(groups.max(2))
+    budget.split(self.buckets.len() + extra)
   }
 
-  pub(super) fn allows(&self, key: &K, rate: u32, burst: u32, now: Instant) -> bool {
-    rate > 0
+  pub(super) fn allows(&self, key: &K, share: Share, factor: u32, now: Instant) -> bool {
+    share.0 > 0
       && self
         .buckets
         .get(key)
-        .is_none_or(|bucket| bucket.available(now, rate, burst))
+        .is_none_or(|bucket| bucket.credit_at(now, share.0, share.capacity(factor)) >= TOKEN)
   }
 
-  pub(super) fn charge(&mut self, key: K, rate: u32, burst: u32, now: Instant) {
+  pub(super) fn charge(&mut self, key: K, share: Share, factor: u32, now: Instant) {
+    let capacity = share.capacity(factor);
     self
       .buckets
       .entry(key)
-      .or_insert_with(|| TokenBucket::with_burst(now, burst))
-      .take_with_burst(now, rate, burst);
+      .or_insert_with(|| TokenBucket::with_credit(now, capacity))
+      .take_credit(now, share.0, capacity);
   }
 }
 
@@ -132,31 +157,53 @@ fn active(bucket: &TokenBucket, now: Instant) -> bool {
 impl<K: Eq + Hash> FairRate<K> {
   pub(super) fn new(now: Instant, rate: u32) -> Self {
     let protected_rate = (rate / 8).max(u32::from(rate >= 2));
+    let shared_rate = rate - protected_rate;
     Self {
-      rate,
+      shared_rate,
       protected_rate,
-      shared: TokenBucket::new(now, rate - protected_rate),
+      shared: TokenBucket::new(now, shared_rate),
       protected: TokenBucket::new(now, protected_rate),
       groups: Shares::new(now),
     }
   }
 
-  pub(super) fn share(&mut self, key: &K, now: Instant) -> u32 {
+  pub(super) fn share(&mut self, key: &K, now: Instant) -> Share {
     self.groups.prune(now);
-    self.groups.share(key, self.rate)
+    self.groups.share(key, Share::new(self.shared_rate))
   }
 
   pub(super) fn take(&mut self, key: K, now: Instant) -> bool {
     let rate = self.share(&key, now);
-    if !self.groups.allows(&key, rate, rate, now) {
+    if !self.groups.allows(&key, rate, 1, now) {
       return false;
     }
-    if self.shared.take(now, self.rate - self.protected_rate)
-      || (self.groups.is_new(&key, now) && self.protected.take(now, self.protected_rate))
+    // Prefer the reserve for the first request so new groups do not spend
+    // credit already apportioned to active groups while reserve is available.
+    if (self.groups.is_new(&key, now) && self.protected.take(now, self.protected_rate))
+      || self.shared.take(now, self.shared_rate)
     {
-      self.groups.charge(key, rate, rate, now);
+      self.groups.charge(key, rate, 1, now);
       return true;
     }
     false
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn group_refills_add_up_to_at_most_the_shared_budget() {
+    let now = Instant::now();
+    for groups in [1_usize, 2, 17, 33, 65, 513] {
+      let mut rate = FairRate::new(now, 512);
+      for key in 0..groups {
+        rate.groups.charge(key, Share::new(1), 1, now);
+      }
+      let share = rate.share(&0, now);
+      assert_eq!(share.0, 448 * TOKEN / groups.max(2) as u128);
+      assert!(share.0 * groups as u128 <= 448 * TOKEN);
+    }
   }
 }

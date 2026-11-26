@@ -65,6 +65,7 @@ struct Relay {
   watched: Option<Arc<hub::SignerSnapshot>>,
   inbox: Option<Inbox>,
   rate_disconnects: AtomicU64,
+  oversized_external_events: AtomicU64,
 }
 
 fn warn_overload(counter: &AtomicU64, reason: &str) {
@@ -150,6 +151,7 @@ impl Relay {
       watched: None,
       inbox,
       rate_disconnects: AtomicU64::new(0),
+      oversized_external_events: AtomicU64::new(0),
     }
   }
 
@@ -203,6 +205,7 @@ impl Relay {
     };
     match protocol::verified_event(raw).and_then(|event| self.forward(source, event)) {
       Ok(()) => json!(["OK", id, true, ""]),
+      Err(inbox::DUPLICATE) => json!(["OK", id, true, inbox::DUPLICATE]),
       Err(reason) => json!(["OK", id, false, reason]),
     }
   }
