@@ -363,6 +363,7 @@ fn the_author_s_member_list_decides() {
     open(&r, reader, &s.parts, &fewer, &info_fewer),
     Err(Error::Sync(
       "the author's members differ from the fetched wraps"
+        | "a publisher or recoverer is not a member"
     ))
   ));
   // An extra wrap for a stranger, sealed by someone else and relabelled as
@@ -1118,7 +1119,9 @@ fn an_epoch_before_joining_is_followed_publicly() {
       .open(&kit, &e1.header, &info_of(&e1), &e1.parts, &e1.wraps)
       .is_err()
   );
-  let after1 = anchor.follow(&e1.header, &info_of(&e1), &e1.parts).unwrap();
+  let after1 = anchor
+    .follow(&e1.header, &info_of(&e1), &e1.parts, &e1.wraps)
+    .unwrap();
   assert_eq!(after1, e1.anchor());
   let e2 = publish(
     &d2,
@@ -1146,7 +1149,11 @@ fn an_epoch_before_joining_is_followed_publicly() {
     &data,
   ))
   .unwrap();
-  assert!(anchor.follow(&e1.header, &info_of(&e1), &parts).is_err());
+  assert!(
+    anchor
+      .follow(&e1.header, &info_of(&e1), &parts, &e1.wraps)
+      .is_err()
+  );
 }
 
 /// A key that only reads (the kit), a device removed from the publishers,
@@ -1179,8 +1186,13 @@ fn only_a_publisher_of_the_previous_epoch_authors_the_next() {
     ))
   ));
   assert!(
-    a1.follow(&by_kit.header, &info_of(&by_kit), &by_kit.parts)
-      .is_err()
+    a1.follow(
+      &by_kit.header,
+      &info_of(&by_kit),
+      &by_kit.parts,
+      &by_kit.wraps
+    )
+    .is_err()
   );
   // D2 publishes epoch 2 without D1 among the publishers; D1 then
   // publishes epoch 3: refused.
@@ -1361,6 +1373,7 @@ fn recover(
         result_pair: pair,
         result_active: true,
         source_could_recover_at_activation: true,
+        new_device_is_browser: true,
       },
     );
   }
@@ -1442,13 +1455,19 @@ fn a_device_recovered_by_a_kit_publishes_and_old_anchors_accept_it() {
     Some(&grant),
     b"after recovery",
   );
-  // The server, before publishing: the grant in the parts, against its
-  // registry.
-  let staged = sync::checkpoint_grant(&e2.header, &info_of(&e2), &e2.parts)
-    .unwrap()
+  // The server, before publishing: the same author rule plus its
+  // registry, from the anchor it keeps for the account.
+  let server_next = e1
+    .anchor()
+    .check_publish(
+      kit_anchor.head(),
+      &e2.header,
+      &info_of(&e2),
+      &e2.parts,
+      &e2.wraps,
+      &registry,
+    )
     .unwrap();
-  assert_eq!(staged, grant);
-  sync::verify_recovery_grant(&staged, &registry).unwrap();
   // The other kit, from its old anchor.
   let opened = old_anchor
     .extend(&between, None)
@@ -1458,6 +1477,8 @@ fn a_device_recovered_by_a_kit_publishes_and_old_anchors_accept_it() {
   assert_eq!(opened.author, kn);
   assert_eq!(opened.body.state.as_slice(), b"after recovery");
   assert_eq!(opened.anchor.publishers(), &[kn]);
+  // Server and reader end at the same anchor.
+  assert_eq!(server_next, opened.anchor);
   // N publishes epoch 3 as an ordinary publisher.
   let e3 = publish(
     &n,
@@ -1588,7 +1609,26 @@ fn a_grant_rests_on_a_completed_recovery() {
   let evidence = recover(&shares, kk, account, kn, &mut registry);
   let grant =
     sync::grant_recovery(&kit, &anchor, own_pairs(&shares), &evidence, &mut OsRng).unwrap();
-  sync::verify_recovery_grant(&grant, &registry).unwrap();
+  let candidate = publish_with(
+    &n,
+    account,
+    2,
+    anchor.head(),
+    (&[kn], &[kn], &[]),
+    Some(&grant),
+    b"e2",
+  );
+  let server = |registry: &Recoveries| {
+    anchor.check_publish(
+      anchor.head(),
+      &candidate.header,
+      &info_of(&candidate),
+      &candidate.parts,
+      &candidate.wraps,
+      registry,
+    )
+  };
+  server(&registry).unwrap();
 
   // The kit refuses: another kit's pairs as sources, another account, A and
   // B swapped or for two devices, one enrollment twice.
@@ -1638,7 +1678,7 @@ fn a_grant_rests_on_a_completed_recovery() {
   let refuse = |change: &dyn Fn(&mut Recoveries)| {
     let mut r = Recoveries(registry.0.clone());
     change(&mut r);
-    sync::verify_recovery_grant(&grant, &r).unwrap_err()
+    server(&r).unwrap_err()
   };
   let user_id = evidence.user.enrollment_id;
   let signer_id = evidence.signer.enrollment_id;
@@ -1686,15 +1726,51 @@ fn a_grant_rests_on_a_completed_recovery() {
     }),
     Error::Sync("the kit could not recover at activation")
   ));
-  // A changed grant does not verify.
+  // A kit replacing a kit is a reshare from a kit too: not a browser.
+  assert!(matches!(
+    refuse(&|r| {
+      r.0.get_mut(&signer_id).unwrap().new_device_is_browser = false;
+    }),
+    Error::Sync("the recovered device is not a browser")
+  ));
+  // A changed grant does not verify (server and reader).
   let mut tampered = grant.to_bytes().unwrap().to_vec();
   let last = tampered.len() - 1;
   tampered[last] ^= 1;
   let tampered = RecoveryGrant::from_bytes(&tampered).unwrap();
-  assert!(sync::verify_recovery_grant(&tampered, &registry).is_err());
+  let forged = unchecked(
+    &n,
+    account,
+    2,
+    anchor.head(),
+    (&[kn], &[kn], &[]),
+    &tampered,
+  );
+  assert!(
+    anchor
+      .check_publish(
+        anchor.head(),
+        &forged.header,
+        &info_of(&forged),
+        &forged.parts,
+        &forged.wraps,
+        &registry
+      )
+      .is_err()
+  );
+  assert!(
+    anchor
+      .follow(
+        &forged.header,
+        &info_of(&forged),
+        &forged.parts,
+        &forged.wraps
+      )
+      .is_err()
+  );
   // The kit revoked itself after the activation (4.7): the facts are as
   // recorded at activation, and the grant still goes through.
-  sync::verify_recovery_grant(&grant, &registry).unwrap();
+  server(&registry).unwrap();
 }
 
 /// The recoverer list holds every kit that can recover, up to
@@ -1723,7 +1799,9 @@ fn every_kit_that_can_recover_fits() {
   assert_eq!(anchor.recoverers().len(), sync::MAX_RECOVERERS);
   // A reader that is one of the kits opens it with the full list.
   let reader = TrustAnchor::first(account, d1.public_key());
-  reader.follow(&e1.header, &info_of(&e1), &e1.parts).unwrap();
+  reader
+    .follow(&e1.header, &info_of(&e1), &e1.parts, &e1.wraps)
+    .unwrap();
   // One kit more than the limit: the writer refuses.
   assert!(
     try_publish(
@@ -1789,7 +1867,7 @@ fn a_checkpoint_on_another_history_is_refused() {
   ));
   assert!(
     reader_a
-      .follow(&on_b.header, &info_of(&on_b), &on_b.parts)
+      .follow(&on_b.header, &info_of(&on_b), &on_b.parts, &on_b.wraps)
       .is_err()
   );
   // History B's records do not continue history A.
@@ -1835,4 +1913,196 @@ fn a_checkpoint_on_another_history_is_refused() {
     )
     .unwrap();
   assert_eq!(opened.body.state.as_slice(), b"state of B");
+}
+
+/// A candidate written without the writer's grant checks (a misbehaving
+/// author), to show that readers and the server refuse it.
+fn unchecked(
+  author: &DeviceKey,
+  account: [u8; 32],
+  epoch: u64,
+  after: &SyncHead,
+  (members, publishers, recoverers): (&[PublicKey], &[PublicKey], &[PublicKey]),
+  grant: &RecoveryGrant,
+) -> SealedCheckpoint {
+  sync::seal_checkpoint_unchecked_for_tests(
+    author,
+    EpochKeys::generate(account, epoch, &mut OsRng),
+    &CheckpointDraft {
+      member_version: epoch,
+      members,
+      publishers,
+      recoverers,
+      grant: Some(grant),
+      base: after,
+      candidate: sync::new_candidate(&mut OsRng),
+      created_at: 0,
+      provisional: &[],
+      state: b"x",
+      carried_tags: &[],
+    },
+    &mut OsRng,
+  )
+  .unwrap()
+}
+
+/// Re-review of PR #10 (9c888ab): the author rule is one function, and
+/// the server's publish check and every reader refuse the same candidates:
+/// a real grant on another author's candidate, a grant whose evidence names
+/// one enrollment twice, an author that lists itself as a kit, and a
+/// grantor kept as a recipient of the new epoch's keys (but off both
+/// public lists).
+#[test]
+#[allow(clippy::too_many_lines, reason = "one case per condition")]
+fn server_and_readers_refuse_the_same_grants() {
+  let account = rand32();
+  let d1 = DeviceKey::generate(&mut OsRng);
+  let kit = DeviceKey::generate(&mut OsRng);
+  let reader = DeviceKey::generate(&mut OsRng);
+  let n = DeviceKey::generate(&mut OsRng);
+  let m = DeviceKey::generate(&mut OsRng);
+  let (kk, kr, kn, km) = (
+    kit.public_key(),
+    reader.public_key(),
+    n.public_key(),
+    m.public_key(),
+  );
+  // The reader is a second kit (a recoverer that only reads).
+  let e1 = publish_with(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    (&[d1.public_key(), kk, kr], &[d1.public_key()], &[kk, kr]),
+    None,
+    b"e1",
+  );
+  let anchor = e1.anchor();
+  let shares = kit_pairs();
+  let mut registry = Recoveries::default();
+  let evidence = recover(&shares, kk, account, kn, &mut registry);
+  let grant =
+    sync::grant_recovery(&kit, &anchor, own_pairs(&shares), &evidence, &mut OsRng).unwrap();
+  let refused_everywhere = |c: &SealedCheckpoint, why: &str| {
+    let info = info_of(c);
+    let server = anchor.check_publish(
+      anchor.head(),
+      &c.header,
+      &info,
+      &c.parts,
+      &c.wraps,
+      &registry,
+    );
+    let follow = anchor.follow(&c.header, &info, &c.parts, &c.wraps);
+    let open = anchor.open(&reader, &c.header, &info, &c.parts, &c.wraps);
+    assert!(server.is_err(), "server accepted: {why}");
+    assert!(follow.is_err(), "follow accepted: {why}");
+    assert!(open.is_err(), "open accepted: {why}");
+  };
+  // The genuine candidate passes everywhere.
+  let genuine = publish_with(
+    &n,
+    account,
+    2,
+    anchor.head(),
+    (&[kn, kr], &[kn], &[kr]),
+    Some(&grant),
+    b"ok",
+  );
+  let info = info_of(&genuine);
+  anchor
+    .check_publish(
+      anchor.head(),
+      &genuine.header,
+      &info,
+      &genuine.parts,
+      &genuine.wraps,
+      &registry,
+    )
+    .unwrap();
+  anchor
+    .follow(&genuine.header, &info, &genuine.parts, &genuine.wraps)
+    .unwrap();
+  anchor
+    .open(
+      &reader,
+      &genuine.header,
+      &info,
+      &genuine.parts,
+      &genuine.wraps,
+    )
+    .unwrap();
+
+  // N's real grant on M's candidate (G3).
+  let wrong_author = unchecked(
+    &m,
+    account,
+    2,
+    anchor.head(),
+    (&[km, kr], &[km], &[kr]),
+    &grant,
+  );
+  refused_everywhere(&wrong_author, "another author");
+  // Evidence that names the same A enrollment twice (G2), signed by the kit.
+  let mut twice = evidence.clone();
+  twice.signer = twice.user.clone();
+  twice.signer_pair = twice.user_pair;
+  let twice = sync::grant_unchecked_for_tests(&kit, &anchor, &twice, &mut OsRng);
+  let twice_c = unchecked(
+    &n,
+    account,
+    2,
+    anchor.head(),
+    (&[kn, kr], &[kn], &[kr]),
+    &twice,
+  );
+  refused_everywhere(&twice_c, "one enrollment twice");
+  // The author lists itself as a kit (a recoverer), not a publisher (G6).
+  let as_kit = unchecked(
+    &n,
+    account,
+    2,
+    anchor.head(),
+    (&[kn, kr], &[kr], &[kn]),
+    &grant,
+  );
+  refused_everywhere(&as_kit, "author as a kit");
+  // The grantor is off both public lists but still gets a wrap (G8).
+  let kept = unchecked(
+    &n,
+    account,
+    2,
+    anchor.head(),
+    (&[kn, kr, kk], &[kn], &[kr]),
+    &grant,
+  );
+  refused_everywhere(&kept, "grantor still a recipient");
+  // The grantor kept as a recoverer or publisher (G7).
+  let kept_listed = unchecked(
+    &n,
+    account,
+    2,
+    anchor.head(),
+    (&[kn, kr, kk], &[kn], &[kr, kk]),
+    &grant,
+  );
+  refused_everywhere(&kept_listed, "grantor still a recoverer");
+  // The writer refuses all of these itself.
+  for (members, publishers, recoverers) in [
+    (&[kn, kr, kk][..], &[kn][..], &[kr][..]),
+    (&[kn, kr][..], &[kr][..], &[kn][..]),
+  ] {
+    assert!(
+      try_publish(
+        &n,
+        account,
+        2,
+        anchor.head(),
+        (members, publishers, recoverers),
+        Some(&grant),
+        b"x"
+      )
+      .is_err()
+    );
+  }
 }
