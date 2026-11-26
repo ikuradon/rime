@@ -14,5 +14,20 @@ crate-type = ["cdylib", "rlib"]
 rime-core.workspace = true
 wasm-bindgen.workspace = true
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+base64 = "0.22.1"
+js-sys.workspace = true
+rand_core = { version = "0.6.4", features = ["getrandom"] }
+rime-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen-futures.workspace = true
+zeroize = "1.8.2"
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+bech32 = { version = "0.12.0", default-features = false }
+k256 = { version = "0.13.4", default-features = false, features = ["schnorr"] }
+wasm-bindgen-test = "0.3.80"
+
 [lints]
 workspace = true
