@@ -52,6 +52,8 @@ async fn healthz() -> &'static str {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+  use std::{collections::BTreeSet, sync::Arc};
+
   use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -59,7 +61,14 @@ mod tests {
   use http_body_util::BodyExt;
   use tower::ServiceExt;
 
-  use super::router;
+  use super::{RelayConfig, router, router_with_relay};
+
+  #[test]
+  fn router_rejects_undersized_replay_capacity_at_startup_without_an_inbox() {
+    let config: RelayConfig = serde_json::from_str(r#"{"max_connections":1024}"#).unwrap();
+    let error = router_with_relay(config, Arc::new(BTreeSet::new()), None).unwrap_err();
+    assert!(error.to_string().contains("must be at least 5406720"));
+  }
 
   #[tokio::test]
   async fn healthz_returns_ok() {

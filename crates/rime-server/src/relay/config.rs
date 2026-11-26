@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::ensure;
+use anyhow::{Context as _, ensure};
 use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -128,6 +128,17 @@ impl RelayConfig {
       self.signer_replay_capacity_per_source > 0,
       "signer_replay_capacity_per_source must be positive"
     );
+    let requests_per_source = 2 * u128::from(self.signer_requests_per_second);
+    let retention_seconds = u128::from(self.signer_request_clock_skew_seconds)
+      + u128::from(self.signer_request_future_skew_seconds);
+    let required = (self.max_connections as u128)
+      .checked_mul(requests_per_source * retention_seconds)
+      .context("required signer_replay_capacity exceeds the supported range")?;
+    ensure!(
+      self.signer_replay_capacity as u128 >= required,
+      "signer_replay_capacity is {} but must be at least {required} for the configured connection, request rate, and timestamp limits",
+      self.signer_replay_capacity
+    );
     Ok(())
   }
 
@@ -174,5 +185,47 @@ mod tests {
       serde_json::from_str::<RelayConfig>(r#"{"trusted_proxies":["192.0.2.0/33"]}"#).is_err()
     );
     assert!(serde_json::from_str::<RelayConfig>(r#"{"trusted_proxies":["192.0.2.0/24", "2001:db8::/64"],"forwarded_header":"x_forwarded_for"}"#).is_ok());
+  }
+
+  #[test]
+  fn replay_capacity_must_cover_the_configured_connections_rate_and_retention() {
+    for (settings, required) in [
+      ("{}", 675_840),
+      (r#"{"max_connections":1024}"#, 5_406_720),
+      (r#"{"signer_requests_per_second":8}"#, 1_351_680),
+      (r#"{"signer_request_clock_skew_seconds":1200}"#, 1_290_240),
+      (r#"{"signer_request_future_skew_seconds":600}"#, 1_228_800),
+      (r#"{"signer_request_future_skew_seconds":0}"#, 614_400),
+    ] {
+      let mut config: RelayConfig = serde_json::from_str(settings).unwrap();
+      config.signer_replay_capacity = required - 1;
+      let error = config.validate().unwrap_err().to_string();
+      assert!(
+        error.contains(&format!("must be at least {required}")),
+        "{error}"
+      );
+
+      config.signer_replay_capacity = required;
+      assert!(config.validate().is_ok(), "{settings}");
+    }
+  }
+
+  #[test]
+  fn replay_capacity_validation_rejects_extreme_settings_without_overflowing() {
+    let config = RelayConfig {
+      max_connections: usize::MAX,
+      signer_requests_per_second: u32::MAX,
+      signer_request_clock_skew_seconds: u32::MAX,
+      signer_request_future_skew_seconds: u32::MAX,
+      signer_replay_capacity: usize::MAX,
+      ..RelayConfig::default()
+    };
+    assert!(
+      config
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("signer_replay_capacity")
+    );
   }
 }
