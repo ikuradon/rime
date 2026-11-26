@@ -153,7 +153,7 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
     `a_late_confirmation_does_not_undo_a_logout_across_a_checkpoint`: 仮の connect（seq 1）→ logout（seq 2）→ 世代交代
     （seq 3、新しい端末 D3 を含む）→ 遅れた確定（seq 4）。旧世代を読めない D3 が、次の署名の要求を拒否する（畳み込みは
     試験の中の模型。本物の畳み込みは U8）。位置を持たずに確定を末尾で効かせると logout が負けることも同じ試験で示した。
-  - 読み取りの件数の上限（`1 ≤ part_count ≤ MAX_EPOCH_PARTS`、`1 ≤ wrap_count ≤ MAX_EPOCH_WRAPS`）は
+  - 読み取りの件数の上限（`1 ≤ part_count ≤ MAX_EPOCH_PARTS`、`1 ≤ wrap_count ≤ MAX_MEMBERS`（= 144。API の `MAX_EPOCH_WRAPS` = 1024 より小さい。`crates/rime-core/src/sync.rs:1679-1689`））は
     `check_checkpoint_info`。
 - 端末の失効で新しい世代を作り、残るメンバーにだけ封をするので、失効した端末は以後の記録を読めない（封がない）。
 - **信頼の起点**（`TrustAnchor`、再レビューの重要 1）: チェックポイントの署名と本文の一覧は同じ候補から来るので、それだけでは
