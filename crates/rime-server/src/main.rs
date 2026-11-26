@@ -15,6 +15,7 @@ use rime_server::{
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 
+const KIT_ORIGIN_ENV: &str = "RIME_KIT_ORIGIN";
 const DEFAULT_ADDR: &str = "127.0.0.1:8080";
 
 #[derive(Default, Deserialize)]
@@ -54,15 +55,20 @@ async fn main() -> anyhow::Result<()> {
     let relay_url = required("RIME_RELAY_URL")?;
     let store = open_store()?;
     let clock = Arc::new(SystemClock);
-    let router = Api::new(
+    let api = Api::new(
       store.clone(),
       clock.clone(),
       origin,
       registration,
       vapid,
       relay_url,
-    )?
-    .attach(router);
+    )?;
+    let api = match std::env::var(KIT_ORIGIN_ENV) {
+      Ok(value) => api.with_kit_origin(&value)?,
+      Err(std::env::VarError::NotPresent) => api,
+      Err(std::env::VarError::NotUnicode(_)) => bail!("invalid RIME_KIT_ORIGIN"),
+    };
+    let router = api.attach(router);
     let maintenance = tokio::spawn(async move { store.maintain_enrollments(clock).await });
     (router, Some(maintenance))
   } else {
@@ -95,6 +101,7 @@ fn api_configured() -> bool {
     "RIME_MASTER_KEY_FILE",
     "RIME_DATA_DIR",
     "RIME_PUBLIC_ORIGIN",
+    KIT_ORIGIN_ENV,
     "RIME_VAPID_PUBLIC_KEY",
     "RIME_RELAY_URL",
     REGISTRATION_ENV,

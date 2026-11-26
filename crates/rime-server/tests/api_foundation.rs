@@ -153,6 +153,93 @@ fn vapid() -> String {
   URL_SAFE_NO_PAD.encode(key.public_key().to_encoded_point(false).as_bytes())
 }
 
+#[tokio::test]
+async fn kit_cors_is_exact_and_only_on_v1() {
+  use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS,
+    ACCESS_CONTROL_REQUEST_METHOD, ORIGIN as ORIGIN_HEADER,
+  };
+
+  const KIT: &str = "https://kit.rime.example";
+  let files = Files::new();
+  let api = Api::new(
+    files.store(),
+    files.clock.clone(),
+    ORIGIN.into(),
+    Registration::Open,
+    vapid(),
+    RELAY.into(),
+  )
+  .unwrap();
+  assert!(api.clone().with_kit_origin("*").is_err());
+  let off = api.clone().attach(router());
+  let on = api.with_kit_origin(KIT).unwrap().attach(router());
+  for (app, origin, path, requested_headers, allowed) in [
+    (
+      &on,
+      KIT,
+      "/v1/accounts",
+      "authorization, content-type",
+      true,
+    ),
+    (
+      &on,
+      "https://kit.rime.example.attacker.test",
+      "/v1/accounts",
+      "authorization",
+      false,
+    ),
+    (&on, KIT, "/v1/accounts", "x-other", false),
+    (&on, KIT, "/healthz", "authorization", false),
+    (&off, KIT, "/v1/accounts", "authorization", false),
+  ] {
+    let request = Request::builder()
+      .method("OPTIONS")
+      .uri(path)
+      .header(ORIGIN_HEADER, origin)
+      .header(ACCESS_CONTROL_REQUEST_METHOD, "POST")
+      .header(ACCESS_CONTROL_REQUEST_HEADERS, requested_headers)
+      .body(Body::empty())
+      .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    if allowed {
+      assert_eq!(response.status(), StatusCode::NO_CONTENT);
+      assert_eq!(response.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], KIT);
+      assert_eq!(
+        response.headers()[ACCESS_CONTROL_ALLOW_HEADERS],
+        "authorization, content-type"
+      );
+    } else {
+      assert!(!response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+      assert!(
+        !response
+          .headers()
+          .contains_key(ACCESS_CONTROL_ALLOW_HEADERS)
+      );
+    }
+  }
+  for (app, origin, allowed) in [
+    (&on, KIT, true),
+    (&on, "https://other.test", false),
+    (&off, KIT, false),
+  ] {
+    let request = Request::builder()
+      .uri("/v1/devices")
+      .header(ORIGIN_HEADER, origin)
+      .body(Body::empty())
+      .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+      response
+        .headers()
+        .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_some(),
+      allowed
+    );
+  }
+}
+
 fn account_body(key: &DeviceKey, invite_code: Option<String>) -> Vec<u8> {
   serde_json::to_vec(&CreateAccountRequest {
     op_id: Hex32::from_bytes(&random()),
