@@ -14,14 +14,15 @@ install:
 check: check-rust check-ts
 
 # Rust: rustfmt, clippy (native and wasm32) with -D warnings, tests (native,
-# and rime-core's wasm32 tests under Node).
+# and wasm32 tests under Node).
 check-rust:
   cargo fmt --all --check
   cargo clippy --workspace --all-targets --locked -- -D warnings
   cargo clippy -p rime-core -p rime-wasm --target wasm32-unknown-unknown --locked -- -D warnings
-  cargo clippy -p rime-core --tests --target wasm32-unknown-unknown --locked -- -D warnings
+  cargo clippy -p rime-core -p rime-wasm --tests --target wasm32-unknown-unknown --locked -- -D warnings
   cargo test --workspace --locked
   wasm-pack test --node crates/rime-core --locked
+  wasm-pack test --node crates/rime-wasm --locked
 
 # TS/Svelte: Oxfmt + Oxlint + type check (vp check), ESLint and Prettier for
 # .svelte, svelte-check, tests.
@@ -40,9 +41,10 @@ build: build-rust build-wasm build-ts
 build-rust:
   cargo build --workspace --locked
 
-# Builds crates/rime-wasm/pkg (ES module for the browser).
+# Builds the browser Wasm package and checks the generated TypeScript API.
 build-wasm:
-  wasm-pack build crates/rime-wasm --target web --release
+  wasm-pack build crates/rime-wasm --target web --release --locked
+  node --test crates/rime-wasm/tests/check-api.mjs
 
 build-ts:
   pnpm run build
