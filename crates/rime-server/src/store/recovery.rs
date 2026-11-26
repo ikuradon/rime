@@ -653,6 +653,8 @@ impl Database {
     self.at("restore_main_repaired");
     let seq = sequence(&self.main)?;
     let local = self.local.transaction()?;
+    // A matching counter is insufficient if the snapshot lost entries or indexes.
+    super::sync::isolate_unverified_logs(&self.main, &local)?;
     advance_ratchet(&self.main, &local)?;
     local.execute(
       "INSERT INTO restore_receipt VALUES (1, ?1, ?2, ?3)

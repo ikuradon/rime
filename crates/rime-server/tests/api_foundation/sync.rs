@@ -9,6 +9,7 @@ use rime_core::{
   },
   server::head_of,
 };
+use rime_server::store::CounterKind;
 use rusqlite::params;
 
 use super::*;
@@ -17,6 +18,183 @@ const RECORDS: &str = "/v1/sync/records";
 const EPOCHS: &str = "/v1/sync/epochs";
 const AFTER: &str = "/v1/sync/records/after/0";
 const SELF_KEYS: &str = "/v1/sync/keys/self";
+
+struct RestoreLog {
+  files: Files,
+  author: DeviceKey,
+  account: Hex32,
+  head: SyncHead,
+  backup: PathBuf,
+}
+
+impl RestoreLog {
+  async fn new() -> Self {
+    let files = Files::new();
+    let store = files.store();
+    let app = files.app(store.clone(), ORIGIN, Registration::Open);
+    let author = DeviceKey::generate(&mut OsRng);
+    activate_account(&app, &author).await;
+    let roster: DeviceList = ok(&signed(&app, &author, "GET", DEVICES, vec![]).await);
+    let account = roster.account_id;
+    let anchor = genesis(&account, &author);
+    let epoch = checkpoint(
+      &author,
+      &anchor,
+      version(&files, &account, 2),
+      &[author.public_key()],
+      &[],
+      &[],
+    );
+    let base = stage_publish(&app, &author, &epoch, NOW).await;
+    let write = record(&author, &epoch.keys, &base, &[random()]);
+    let head = head_of(&write.record.header);
+    assert_eq!(
+      ok::<AppendSyncReply>(&append(&app, &author, &write, NOW).await),
+      AppendSyncReply::Appended { seq: head.seq },
+    );
+    let backup = files.root.join("matching-head.db");
+    store.backup(backup.clone(), NOW).await.unwrap();
+    drop((app, store));
+    Self {
+      files,
+      author,
+      account,
+      head,
+      backup,
+    }
+  }
+
+  fn restore(&self) {
+    fs::copy(&self.backup, self.files.data().join("main.db")).unwrap();
+    for db in [sql(&self.files), self.local()] {
+      let stored: (u64, [u8; 32]) = db
+        .query_row(
+          "SELECT version, value FROM counters WHERE subject = ?1 AND kind = ?2",
+          params![self.account.to_bytes(), CounterKind::LogHead as i64],
+          |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+      assert_eq!(stored, (self.head.seq, self.head.hash.to_bytes()));
+    }
+  }
+
+  fn local(&self) -> Connection {
+    Connection::open(self.files.data().join("local.db")).unwrap()
+  }
+
+  fn isolated(&self) -> bool {
+    self
+      .local()
+      .query_row(
+        "SELECT EXISTS (SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2)",
+        params![self.account.to_bytes(), CounterKind::LogHead as i64],
+        |r| r.get(0),
+      )
+      .unwrap()
+  }
+}
+
+#[tokio::test]
+async fn first_restore_isolates_matching_head_with_missing_history_or_tag_index() {
+  for delete in [
+    "DELETE FROM sync_parts",
+    "DELETE FROM sync_tags",
+    "DELETE FROM sync_push_outbox WHERE seq = 2;
+     DELETE FROM sync_tags WHERE seq = 2;
+     DELETE FROM sync_entries WHERE seq = 2;",
+  ] {
+    let log = RestoreLog::new().await;
+    log.restore();
+    sql(&log.files).execute_batch(delete).unwrap();
+    assert!(!log.isolated());
+    let store = log.files.store();
+    assert!(store.confirm_restore().await.unwrap());
+    assert!(log.isolated(), "history must be verified after {delete}");
+    assert!(
+      store
+        .recover_sync_log(log.account.to_bytes())
+        .await
+        .is_err()
+    );
+    drop(store);
+
+    let store = log.files.store();
+    assert!(!store.confirm_restore().await.unwrap());
+    let app = log.files.app(store, ORIGIN, Registration::Open);
+    failure(
+      &signed(&app, &log.author, "GET", AFTER, vec![]).await,
+      StatusCode::SERVICE_UNAVAILABLE,
+      ErrorCode::Unavailable,
+    );
+    assert_eq!(
+      signed(&app, &log.author, "GET", DEVICES, vec![]).await.0,
+      StatusCode::OK
+    );
+  }
+}
+
+#[tokio::test]
+async fn first_restore_keeps_complete_matching_head_readable() {
+  let log = RestoreLog::new().await;
+  log.restore();
+  assert!(!log.isolated());
+  let store = log.files.store();
+  assert!(store.confirm_restore().await.unwrap());
+  assert!(!log.isolated());
+  let app = log.files.app(store, ORIGIN, Registration::Open);
+  let entries: SyncRecords = ok(&signed(&app, &log.author, "GET", AFTER, vec![]).await);
+  assert_eq!(entries.head, log.head);
+  assert_eq!(entries.records.len(), 2);
+}
+
+#[tokio::test]
+async fn recover_sync_log_keeps_isolation_when_commit_is_unresolved() {
+  let log = RestoreLog::new().await;
+  log.restore();
+  let mut local = log.local();
+  let tx = local.transaction().unwrap();
+  let sequence: i64 = tx
+    .query_row("SELECT commit_seq FROM ratchet", [], |r| r.get(0))
+    .unwrap();
+  let operation: [u8; 32] = random();
+  let account = log.account.to_bytes();
+  let kind = CounterKind::LogHead as i64;
+  // The surviving intent has no matching applied operation in the backup.
+  tx.execute(
+    "INSERT INTO intent VALUES (?1, ?2)",
+    params![operation, sequence],
+  )
+  .unwrap();
+  tx.execute(
+    "INSERT INTO intent_targets VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    params![
+      operation,
+      account,
+      kind,
+      log.head.seq,
+      log.head.hash.to_bytes(),
+      log.head.seq + 1,
+      random::<32>()
+    ],
+  )
+  .unwrap();
+  tx.execute(
+    "INSERT INTO isolation VALUES (?1, ?2)",
+    params![account, kind],
+  )
+  .unwrap();
+  tx.commit().unwrap();
+  drop(local);
+
+  let store = log.files.store();
+  assert!(store.confirm_restore().await.unwrap());
+  let error = store.recover_sync_log(account).await.unwrap_err();
+  assert_eq!(
+    error.to_string(),
+    "an unverified write still affects this log"
+  );
+  assert!(log.isolated());
+}
 
 #[tokio::test]
 async fn failed_append_rolls_back_and_concurrent_appends_share_one_head() {
@@ -147,19 +325,32 @@ async fn stage(app: &Router, author: &DeviceKey, candidate: &SealedCheckpoint, n
 }
 
 async fn stage_wraps(app: &Router, author: &DeviceKey, wraps: &EpochWraps, now: u64) {
-  let result: EpochStaged = ok(
-    &signed_at(
-      app,
-      author,
-      "POST",
-      &format!("{EPOCHS}/{}/wraps", wraps.epoch),
-      json(wraps),
-      now,
-    )
-    .await,
-  );
+  let result: EpochStaged = ok(&send_wraps(app, author, wraps, now).await);
   assert_eq!(result.parts_missing, [] as [u32; 0]);
   assert_eq!(result.wraps_received as usize, wraps.wraps.len());
+}
+
+async fn send_wraps(
+  app: &Router,
+  author: &DeviceKey,
+  wraps: &EpochWraps,
+  now: u64,
+) -> (StatusCode, Vec<u8>) {
+  signed_at(
+    app,
+    author,
+    "POST",
+    &format!("{EPOCHS}/{}/wraps", wraps.epoch),
+    json(wraps),
+    now,
+  )
+  .await
+}
+
+async fn stage_missing_part(app: &Router, author: &DeviceKey, missing: &EpochPart) {
+  let receipt: EpochStaged = ok(&part(app, author, missing, NOW).await);
+  assert_eq!(receipt.parts_received, missing.total);
+  assert_eq!(receipt.parts_missing, [] as [u32; 0]);
 }
 
 async fn publish(
@@ -288,21 +479,16 @@ async fn candidate_staging_isolated_across_devices_and_restart() {
   let app = files.app(files.store(), ORIGIN, Registration::Open);
   let (resumed_left, left_parts, left_wraps): (PublishEpoch, Vec<EpochPart>, EpochWraps) =
     serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
-  assert_eq!(
-    ok::<EpochStaged>(&part(&app, &first, &left_parts[0], NOW).await),
-    a
-  );
-  assert_eq!(
-    ok::<EpochStaged>(&part(&app, &second, &right.parts[1], NOW).await),
-    b
-  );
-  assert_eq!(
-    ok::<EpochStaged>(&part(&app, &first, &left_parts[1], NOW).await).parts_missing,
-    [] as [u32; 0]
-  );
+  let right_wraps = wraps(&right);
+  for (author, wraps, previous) in [(&first, &left_wraps, a), (&second, &right_wraps, b)] {
+    let receipt: EpochStaged = ok(&send_wraps(&app, author, wraps, NOW).await);
+    assert_eq!(receipt.candidate, previous.candidate);
+    assert_eq!(receipt.parts_received, previous.parts_received);
+    assert_eq!(receipt.parts_missing, previous.parts_missing);
+  }
   let ((), ()) = tokio::join!(
-    stage_wraps(&app, &first, &left_wraps, NOW),
-    stage(&app, &second, &right, NOW)
+    stage_missing_part(&app, &first, &left_parts[1]),
+    stage_missing_part(&app, &second, &right.parts[0])
   );
   let (a, b) = tokio::join!(
     publish(&app, &first, &resumed_left, NOW),

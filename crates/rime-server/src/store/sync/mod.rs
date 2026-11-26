@@ -1,6 +1,8 @@
 mod recovery;
 mod staging;
 
+pub(super) use recovery::isolate_unverified_logs;
+
 use anyhow::{Context as _, Result, ensure};
 use rime_api::{
   AppendSyncRecord, AppendSyncReply, CheckpointInfo, EpochPart, EpochWraps, ErrorCode, Hex32,
@@ -260,7 +262,12 @@ impl Database {
           &wraps,
           &SqlPublishRegistry::new(tx, local, now),
         )
-        .map_err(|_| rejection(ErrorCode::Conflict))?;
+        .map_err(|error| {
+          rejection(match error {
+            rime_core::Error::Lookup => ErrorCode::Unavailable,
+            _ => ErrorCode::Conflict,
+          })
+        })?;
       let tags: Vec<_> = parts
         .iter()
         .flat_map(|part| part.unique_tags.iter().cloned())

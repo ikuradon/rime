@@ -23,12 +23,7 @@ impl Database {
   fn recover_sync_log(&mut self, account: Id) -> Result<bool> {
     ensure!(!self.safe_mode, "confirm the store restore first");
     let log = scope(account, CounterKind::LogHead);
-    let isolated: bool = self.local.query_row(
-      "SELECT EXISTS (SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2)",
-      params![account, log.kind as i64],
-      |r| r.get(0),
-    )?;
-    if !isolated {
+    if !is_log_isolated(&self.local, account)? {
       return Ok(false);
     }
     let unresolved: bool = self.local.query_row(
@@ -49,6 +44,33 @@ impl Database {
     )?;
     Ok(true)
   }
+}
+
+fn is_log_isolated(local: &Connection, account: Id) -> Result<bool> {
+  Ok(local.query_row(
+    "SELECT EXISTS (SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2)",
+    params![account, CounterKind::LogHead as i64],
+    |r| r.get(0),
+  )?)
+}
+
+pub(in crate::store) fn isolate_unverified_logs(
+  main: &Connection,
+  local: &Connection,
+) -> Result<()> {
+  let kind = CounterKind::LogHead as i64;
+  let mut stmt = main.prepare("SELECT subject FROM counters WHERE kind = ?1 ORDER BY subject")?;
+  for account in stmt.query_map([kind], |r| r.get::<_, Id>(0))? {
+    let account = account?;
+    if !is_log_isolated(local, account)? && verify_history(main, account).is_err() {
+      local.execute(
+        "INSERT INTO isolation VALUES (?1, ?2)",
+        params![account, kind],
+      )?;
+      tracing::warn!("restored permission log failed history verification");
+    }
+  }
+  Ok(())
 }
 
 fn verify_history(db: &Connection, account: Id) -> Result<()> {
