@@ -1,13 +1,11 @@
-use std::{
-  collections::HashSet,
-  net::{IpAddr, SocketAddr},
-  time::Duration,
-};
+use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 use futures_util::future::join_all;
 use rime_api::MAX_PREPARE_RELAYS;
-use tokio::{net::lookup_host, time::timeout};
+use tokio::time::timeout;
 use url::{Host, Position, Url};
+
+use crate::net::{is_public, resolve_host};
 
 /// Address rules shared by job preparation and the external relay pool.
 #[derive(Clone, Debug, Default)]
@@ -113,11 +111,7 @@ impl RelayDestinationPolicy {
       .ok_or_else(|| anyhow::anyhow!("missing relay host"))?;
     anyhow::ensure!(self.allows_host(&host), "relay host is disallowed");
     let port = url.port_or_known_default().unwrap_or(443);
-    let addresses: Vec<_> = match host {
-      Host::Domain(name) => lookup_host((name, port)).await?.collect(),
-      Host::Ipv4(ip) => vec![SocketAddr::new(ip.into(), port)],
-      Host::Ipv6(ip) => vec![SocketAddr::new(ip.into(), port)],
-    };
+    let addresses = resolve_host(host.clone(), port).await?;
     anyhow::ensure!(!addresses.is_empty(), "relay host did not resolve");
     anyhow::ensure!(
       self.explicitly_allowed(&host) || addresses.iter().all(|addr| is_public(addr.ip())),
@@ -176,32 +170,6 @@ pub(super) fn normalize_url(input: &str) -> Option<String> {
     normalized.push_str(query);
   }
   Some(normalized)
-}
-
-fn is_public(ip: IpAddr) -> bool {
-  match ip.to_canonical() {
-    IpAddr::V4(ip) => !matches!(
-      ip.octets(),
-      [0 | 10 | 127 | 224..=255, ..]
-        | [100, 64..=127, ..]
-        | [169, 254, ..]
-        | [172, 16..=31, ..]
-        | [192, 0, 0 | 2, _]
-        | [192, 88, 99, _]
-        | [192, 168, ..]
-        | [198, 18 | 19, ..]
-        | [198, 51, 100, _]
-        | [203, 0, 113, _]
-        | [168, 63, 129, 16]
-    ),
-    IpAddr::V6(ip) => {
-      matches!(ip.segments(), [0x2000..=0x3fff, ..])
-        && !matches!(
-          ip.segments(),
-          [0x2001, 0..=0x01ff | 0x0db8, ..] | [0x2002, ..] | [0x3fff, 0..=0x0fff, ..]
-        )
-    }
-  }
 }
 
 #[cfg(test)]

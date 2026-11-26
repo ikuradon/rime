@@ -1,0 +1,605 @@
+#![allow(clippy::unwrap_used)]
+
+use std::{
+  fs::{self, OpenOptions},
+  io::Write as _,
+  os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+  path::PathBuf,
+  sync::atomic::{AtomicU64, Ordering},
+};
+
+use aes_gcm::{Aes128Gcm, KeyInit as _, Nonce, aead::Aead as _};
+use axum::http::Response;
+use hkdf::Hkdf;
+use http_body_util::BodyExt as _;
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use p256::{PublicKey, SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToEncodedPoint as _};
+use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rime_api::{B64, Hex32, PushKeys, PutPushSubscription};
+use rusqlite::{Connection, params};
+use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
+use tokio_rustls::TlsAcceptor;
+
+use crate::{
+  kms::random,
+  store::{EnrollmentRoute, Id, Reply},
+};
+
+use super::*;
+
+const ACCOUNT: Id = [6; 32];
+const FIRST: Id = [1; 32];
+const SECOND: Id = [2; 32];
+const REVOKED: Id = [3; 32];
+const NOW: u64 = 1_790_000_000;
+
+struct MockClock(AtomicU64);
+
+impl Clock for MockClock {
+  fn now(&self) -> u64 {
+    self.0.load(Ordering::Relaxed)
+  }
+}
+
+struct Files {
+  root: PathBuf,
+  public: String,
+}
+
+impl Files {
+  fn new() -> Self {
+    let id = Hex32::from_bytes(&random().unwrap());
+    let root = std::env::temp_dir().join(format!("rime-push-{}", id.as_str()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    OpenOptions::new()
+      .create_new(true)
+      .write(true)
+      .mode(0o600)
+      .open(root.join("master.key"))
+      .unwrap()
+      .write_all(&[7; 32])
+      .unwrap();
+    let public = generate(&root.join("vapid.key")).unwrap();
+    Self { root, public }
+  }
+
+  fn store(&self) -> Store {
+    Store::open(&self.root.join("data"), &self.root.join("master.key")).unwrap()
+  }
+
+  fn sql(&self) -> Connection {
+    let db = Connection::open(self.root.join("data/main.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(3)).unwrap();
+    db
+  }
+
+  fn seed_devices(&self, devices: &[Id]) {
+    let db = self.sql();
+    db.execute("INSERT INTO accounts VALUES (?1)", [ACCOUNT])
+      .unwrap();
+    for device in devices {
+      db.execute(
+        "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+         VALUES (?1, ?2, 'Browser', ?3, 0, 'active')",
+        params![device, ACCOUNT, NOW],
+      )
+      .unwrap();
+    }
+  }
+
+  fn count(&self, table: &str) -> u64 {
+    self
+      .sql()
+      .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+        row.get(0)
+      })
+      .unwrap()
+  }
+
+  fn sender(&self, store: &Store, clock: Arc<MockClock>) -> WebPush {
+    let policy = PushDestinations::default()
+      .with_dev_loopback_ca(&self.root.join("ca.der"))
+      .unwrap();
+    WebPush::new(
+      store.clone(),
+      clock,
+      &self.root.join("vapid.key"),
+      &self.public,
+      "https://rime.example",
+      policy,
+    )
+    .unwrap()
+  }
+}
+
+impl Drop for Files {
+  fn drop(&mut self) {
+    fs::remove_dir_all(&self.root).unwrap();
+  }
+}
+
+type PendingRequest = (Request<Vec<u8>>, oneshot::Sender<StatusCode>);
+
+struct MockPush {
+  origin: String,
+  requests: mpsc::UnboundedReceiver<PendingRequest>,
+  task: JoinHandle<()>,
+}
+
+impl MockPush {
+  async fn start(files: &Files) -> Self {
+    let CertifiedKey { cert, signing_key } =
+      generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    fs::write(files.root.join("ca.der"), cert.der()).unwrap();
+    let config =
+      ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+          vec![cert.der().clone()],
+          PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let tls = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://{}", listener.local_addr().unwrap());
+    let location = format!("{origin}/redirect-target");
+    let (tx, requests) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+      while let Ok((socket, _)) = listener.accept().await {
+        let tls = tls.clone();
+        let tx = tx.clone();
+        let location = location.clone();
+        tokio::spawn(async move {
+          let Ok(stream) = tls.accept(socket).await else {
+            return;
+          };
+          let service = service_fn(move |request: Request<Incoming>| {
+            let tx = tx.clone();
+            let location = location.clone();
+            async move {
+              let (parts, body) = request.into_parts();
+              let request =
+                Request::from_parts(parts, body.collect().await.unwrap().to_bytes().to_vec());
+              let (status, wait) = oneshot::channel();
+              tx.send((request, status)).unwrap();
+              let status = wait.await.unwrap();
+              let mut response = Response::builder().status(status);
+              if status == StatusCode::TEMPORARY_REDIRECT {
+                response = response.header(header::LOCATION, location);
+              }
+              Ok::<_, std::convert::Infallible>(response.body(Body::empty()).unwrap())
+            }
+          });
+          let _ = http1::Builder::new()
+            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+            .await;
+        });
+      }
+    });
+    Self {
+      origin,
+      requests,
+      task,
+    }
+  }
+
+  async fn next(&mut self) -> PendingRequest {
+    tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+      .await
+      .unwrap()
+      .unwrap()
+  }
+
+  fn subscription(&self, path: &str) -> WebPushSubscription {
+    let encode = |bytes: &[u8]| B64::try_from(URL_SAFE_NO_PAD.encode(bytes)).unwrap();
+    WebPushSubscription {
+      endpoint: format!("{}{path}", self.origin),
+      keys: PushKeys {
+        auth: encode(&[9; 16]),
+        p256dh: encode(
+          receiver_key()
+            .public_key()
+            .to_encoded_point(false)
+            .as_bytes(),
+        ),
+      },
+    }
+  }
+}
+
+impl Drop for MockPush {
+  fn drop(&mut self) {
+    self.task.abort();
+  }
+}
+
+fn receiver_key() -> SecretKey {
+  SecretKey::from_slice(&[8; 32]).unwrap()
+}
+
+// The receiving side derives keys from the wire header and its own ECDH key.
+fn decrypt(body: &[u8]) -> PushMessage {
+  assert_eq!(&body[16..21], &[0, 0, 16, 0, 65]);
+  let private = receiver_key();
+  let public = private.public_key().to_encoded_point(false);
+  let peer = PublicKey::from_sec1_bytes(&body[21..86]).unwrap();
+  let shared = diffie_hellman(private.to_nonzero_scalar(), peer.as_affine());
+  let mut ikm = [0; 32];
+  Hkdf::<Sha256>::new(Some(&[9; 16]), shared.raw_secret_bytes())
+    .expand(
+      &[
+        b"WebPush: info\0".as_slice(),
+        public.as_bytes(),
+        &body[21..86],
+      ]
+      .concat(),
+      &mut ikm,
+    )
+    .unwrap();
+  let content = Hkdf::<Sha256>::new(Some(&body[..16]), &ikm);
+  let mut key = [0; 16];
+  let mut nonce = [0; 12];
+  content
+    .expand(b"Content-Encoding: aes128gcm\0", &mut key)
+    .unwrap();
+  content
+    .expand(b"Content-Encoding: nonce\0", &mut nonce)
+    .unwrap();
+  let mut decoded = Aes128Gcm::new_from_slice(&key)
+    .unwrap()
+    .decrypt(Nonce::from_slice(&nonce), &body[86..])
+    .unwrap();
+  assert_eq!(decoded.pop(), Some(2));
+  serde_json::from_slice(&decoded).unwrap()
+}
+
+async fn put(store: &Store, clock: &Arc<MockClock>, device: Id, subscription: WebPushSubscription) {
+  let result = store
+    .enroll(
+      device,
+      EnrollmentRoute::SetPush(PutPushSubscription { subscription }),
+      clock.clone(),
+    )
+    .await
+    .unwrap();
+  assert!(matches!(result, Reply::Empty));
+}
+
+fn job(id: Id, deadline: u64) -> PushMessage {
+  PushMessage::Job {
+    job_id: Hex32::from_bytes(&id),
+    account_id: Hex32::from_bytes(&ACCOUNT),
+    deadline,
+  }
+}
+
+#[test]
+fn job_headers_follow_deadline_and_use_a_distinct_base64url_topic() {
+  let headers = DeliveryHeaders::for_message(&job(FIRST, NOW + 15), NOW, None).unwrap();
+  assert_eq!(headers.ttl, 15);
+  assert_eq!(headers.urgency, "high");
+  let topic = headers.topic.unwrap();
+  assert_eq!(topic.len(), 32);
+  assert_eq!(URL_SAFE_NO_PAD.decode(&topic).unwrap().len(), 24);
+  assert_eq!(
+    Some(topic.clone()),
+    DeliveryHeaders::for_message(&job(FIRST, NOW + 40), NOW, None)
+      .unwrap()
+      .topic
+  );
+  assert_ne!(
+    Some(topic),
+    DeliveryHeaders::for_message(&job(SECOND, NOW + 15), NOW, None)
+      .unwrap()
+      .topic
+  );
+  assert!(DeliveryHeaders::for_message(&job(FIRST, NOW), NOW, None).is_none());
+}
+
+#[test]
+fn http_statuses_classify_without_request_or_response_data() {
+  for (code, expected) in [
+    (201, Delivery::Accepted),
+    (404, Delivery::Gone(17)),
+    (410, Delivery::Gone(17)),
+    (429, Delivery::Retry),
+    (500, Delivery::Retry),
+    (503, Delivery::Retry),
+    (200, Delivery::Failed),
+    (302, Delivery::Failed),
+    (401, Delivery::Failed),
+  ] {
+    assert_eq!(classify(StatusCode::from_u16(code).unwrap(), 17), expected);
+  }
+}
+
+#[tokio::test]
+async fn tls_delivery_decrypts_and_does_not_follow_redirects() {
+  let files = Files::new();
+  let mut mock = MockPush::start(&files).await;
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  files.seed_devices(&[FIRST]);
+  put(&store, &clock, FIRST, mock.subscription("/job?opaque=x")).await;
+  let sender = files.sender(&store, clock);
+  let target = PushTarget::Device(Hex32::from_bytes(&FIRST));
+  let message = job(FIRST, NOW + 30);
+
+  let response = sender.send(target.clone(), message.clone());
+  let (request, status) = mock.next().await;
+  assert_eq!(request.uri(), "/job?opaque=x");
+  assert_eq!(request.method(), "POST");
+  assert_eq!(request.headers()["ttl"], "30");
+  assert_eq!(request.headers()["urgency"], "high");
+  assert_eq!(request.headers()["topic"].len(), 32);
+  assert_eq!(request.headers()[header::CONTENT_ENCODING], "aes128gcm");
+  assert!(
+    request.headers()[header::AUTHORIZATION]
+      .to_str()
+      .unwrap()
+      .starts_with("vapid t=")
+  );
+  assert_eq!(decrypt(request.body()), message);
+  status.send(StatusCode::CREATED).unwrap();
+  assert_eq!(response.await.unwrap(), PushOutcome::Accepted);
+
+  let response = sender.send(target, message);
+  let (_, status) = mock.next().await;
+  status.send(StatusCode::TEMPORARY_REDIRECT).unwrap();
+  assert_eq!(response.await.unwrap(), PushOutcome::Failed);
+  assert!(mock.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn gone_keeps_subscription_replaced_while_post_is_in_flight() {
+  let files = Files::new();
+  let mut mock = MockPush::start(&files).await;
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  files.seed_devices(&[FIRST]);
+  put(&store, &clock, FIRST, mock.subscription("/old")).await;
+  let sender = files.sender(&store, clock.clone());
+  let target = PushTarget::Device(Hex32::from_bytes(&FIRST));
+  let response = sender.send(target.clone(), job(FIRST, NOW + 30));
+  let (request, status) = mock.next().await;
+  assert_eq!(request.uri(), "/old");
+  let fresh = mock.subscription("/new");
+  put(&store, &clock, FIRST, fresh.clone()).await;
+  status.send(StatusCode::GONE).unwrap();
+  assert_eq!(
+    response.await.unwrap(),
+    PushOutcome::Gone {
+      subscription_version: 1
+    }
+  );
+  assert_eq!(
+    store.push_subscription(FIRST, NOW, true).await.unwrap(),
+    Some((2, fresh))
+  );
+  let response = sender.send(target, job(FIRST, NOW + 30));
+  let (request, status) = mock.next().await;
+  assert_eq!(request.uri(), "/new");
+  status.send(StatusCode::NOT_FOUND).unwrap();
+  assert_eq!(
+    response.await.unwrap(),
+    PushOutcome::Gone {
+      subscription_version: 2
+    }
+  );
+  assert_eq!(
+    store.push_subscription(FIRST, NOW, true).await.unwrap(),
+    None
+  );
+}
+
+#[tokio::test]
+async fn three_outboxes_resume_only_unfinished_device_deliveries_after_restart() {
+  let files = Files::new();
+  let mut mock = MockPush::start(&files).await;
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  files.seed_devices(&[FIRST, SECOND, REVOKED]);
+  for (device, path) in [
+    (FIRST, "/first"),
+    (SECOND, "/second"),
+    (REVOKED, "/revoked"),
+  ] {
+    put(&store, &clock, device, mock.subscription(path)).await;
+  }
+  store
+    .enroll(FIRST, EnrollmentRoute::Revoke(REVOKED), clock.clone())
+    .await
+    .unwrap();
+  assert!(
+    store
+      .push_subscription(REVOKED, NOW, false)
+      .await
+      .unwrap()
+      .is_none()
+  );
+  let sync = PushMessage::Sync {
+    account_id: Hex32::from_bytes(&ACCOUNT),
+    head: 1,
+  };
+  files
+    .sql()
+    .execute("INSERT INTO sync_entries VALUES (?1, 1, X'00')", [ACCOUNT])
+    .unwrap();
+  files
+    .sql()
+    .execute(
+      "INSERT INTO sync_push_outbox (account_id, seq, message, created_at) VALUES (?1, 1, ?2, ?3)",
+      params![ACCOUNT, serde_json::to_vec(&sync).unwrap(), NOW],
+    )
+    .unwrap();
+
+  let sender = files.sender(&store, clock.clone());
+  let drain = tokio::spawn(async move { sender.drain_once().await.unwrap() });
+  let mut accepted = 0;
+  for _ in 0..5 {
+    let (request, status) = mock.next().await;
+    let message = decrypt(request.body());
+    assert!(
+      matches!(
+        (request.uri().path(), &message),
+        ("/revoked", PushMessage::Revoked { device_key, .. }) if device_key.to_bytes() == REVOKED
+      ) || matches!(
+        (request.uri().path(), &message),
+        (
+          "/first" | "/second",
+          PushMessage::DevicesChanged { .. } | PushMessage::Sync { .. }
+        )
+      )
+    );
+    let code = if request.uri() == "/second" && message == sync {
+      StatusCode::TOO_MANY_REQUESTS
+    } else {
+      accepted += 1;
+      StatusCode::CREATED
+    };
+    status.send(code).unwrap();
+  }
+  drain.await.unwrap();
+  assert_eq!(accepted, 4);
+  assert_eq!(files.count("revocation_push"), 0);
+  assert_eq!(files.count("devices_changed"), 0);
+  assert_eq!(files.count("sync_push_outbox"), 1);
+  assert_eq!(files.count("push_deliveries"), 1);
+  assert_eq!(
+    files
+      .sql()
+      .query_row(
+        "SELECT count(*) FROM sealed_records WHERE purpose = 'device-revoke-push'",
+        [],
+        |row| row.get::<_, u64>(0),
+      )
+      .unwrap(),
+    0
+  );
+  drop(store);
+
+  let store = files.store();
+  let sender = files.sender(&store, clock.clone());
+  sender.drain_once().await.unwrap();
+  assert!(mock.requests.try_recv().is_err());
+  clock.0.store(NOW + 30, Ordering::Relaxed);
+  let drain = tokio::spawn(async move { sender.drain_once().await.unwrap() });
+  let (request, status) = mock.next().await;
+  assert_eq!(request.uri(), "/second");
+  assert_eq!(decrypt(request.body()), sync);
+  status.send(StatusCode::CREATED).unwrap();
+  drain.await.unwrap();
+  assert_eq!(files.count("sync_push_outbox"), 0);
+  assert_eq!(files.count("push_deliveries"), 0);
+}
+
+#[tokio::test]
+async fn expired_outbox_entries_are_discarded_without_sending() {
+  let files = Files::new();
+  let mut mock = MockPush::start(&files).await;
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  files.seed_devices(&[FIRST]);
+  put(&store, &clock, FIRST, mock.subscription("/stale")).await;
+  files
+    .sql()
+    .execute(
+      "INSERT INTO devices_changed (account_id, created_at) VALUES (?1, ?2)",
+      params![ACCOUNT, NOW - 24 * 3600],
+    )
+    .unwrap();
+  files.sender(&store, clock).drain_once().await.unwrap();
+  assert!(mock.requests.try_recv().is_err());
+  assert_eq!(files.count("devices_changed"), 0);
+}
+
+#[tokio::test]
+async fn signed_put_enforces_production_and_development_destination_policies() {
+  use rime_api::{Hex, Registration, auth::RequestToSign};
+  use rime_core::{OsRng, device::DeviceKey};
+  use tower::ServiceExt as _;
+
+  const ORIGIN: &str = "https://rime.example";
+  const PATH: &str = "/v1/devices/self/push";
+  let files = Files::new();
+  let mock = MockPush::start(&files).await;
+  let store = files.store();
+  let key = DeviceKey::generate(&mut OsRng);
+  let device = key.public_key().to_bytes();
+  files.seed_devices(&[device]);
+  let api = crate::api::Api::new(
+    store.clone(),
+    Arc::new(MockClock(AtomicU64::new(NOW))),
+    ORIGIN.into(),
+    Registration::Open,
+    files.public.clone(),
+    "wss://rime.example/relay".into(),
+  )
+  .unwrap();
+  let policy = PushDestinations::default()
+    .with_dev_loopback_ca(&files.root.join("ca.der"))
+    .unwrap();
+  let production = api.clone().attach(crate::router());
+  let development = api.with_push(policy, None).attach(crate::router());
+  let mock_sub = mock.subscription("/capability");
+  for (app, endpoint, expected) in [
+    (
+      production.clone(),
+      mock_sub.endpoint.clone(),
+      StatusCode::BAD_REQUEST,
+    ),
+    (
+      production,
+      "https://fcm.googleapis.com:8443/capability".into(),
+      StatusCode::BAD_REQUEST,
+    ),
+    (
+      development.clone(),
+      mock_sub.endpoint.replacen("https", "http", 1),
+      StatusCode::BAD_REQUEST,
+    ),
+    (
+      development,
+      mock_sub.endpoint.clone(),
+      StatusCode::NO_CONTENT,
+    ),
+  ] {
+    let body = serde_json::to_vec(&PutPushSubscription {
+      subscription: WebPushSubscription {
+        endpoint,
+        ..mock_sub.clone()
+      },
+    })
+    .unwrap();
+    let auth = key
+      .sign_request(
+        &RequestToSign {
+          origin: ORIGIN,
+          method: "PUT",
+          target: PATH,
+          body: &body,
+          ts: NOW,
+          key: &Hex32::from_bytes(&device),
+          nonce: &Hex::<16>::from_bytes(&random().unwrap()),
+        },
+        &mut OsRng,
+      )
+      .unwrap();
+    let request = Request::put(PATH)
+      .header(header::AUTHORIZATION, auth.to_header())
+      .body(Body::from(body))
+      .unwrap();
+    assert_eq!(app.oneshot(request).await.unwrap().status(), expected);
+    assert_eq!(
+      store
+        .push_subscription(device, NOW, true)
+        .await
+        .unwrap()
+        .map(|(version, _)| version),
+      (expected == StatusCode::NO_CONTENT).then_some(1)
+    );
+  }
+}

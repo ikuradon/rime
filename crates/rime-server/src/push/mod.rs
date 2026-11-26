@@ -1,0 +1,315 @@
+//! Web Push delivery over pinned HTTPS connections.
+
+mod crypto;
+mod destination;
+mod http;
+mod vapid;
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use anyhow::Result;
+use axum::{
+  body::Body,
+  http::{Request, StatusCode, header},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::future::join_all;
+use rime_api::{PushMessage, WebPushSubscription};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::{Semaphore, oneshot};
+
+use crate::{
+  ports::{PushOutcome, PushSender, PushTarget},
+  store::{Clock, PushDelivery, Store},
+};
+
+use self::{destination::DestinationError, http::Http, vapid::Vapid};
+
+pub use destination::PushDestinations;
+pub use vapid::generate;
+
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+const QUEUE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Sends Web Push and drains the server's three persistent notification queues.
+#[derive(Clone)]
+pub struct WebPush(Arc<Inner>);
+
+struct Inner {
+  store: Store,
+  clock: Arc<dyn Clock>,
+  vapid: Vapid,
+  destinations: PushDestinations,
+  http: Http,
+  connections: Semaphore,
+}
+
+impl std::fmt::Debug for WebPush {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("WebPush").finish_non_exhaustive()
+  }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Delivery {
+  Accepted,
+  Gone(u64),
+  Retry,
+  Failed,
+}
+
+impl From<Delivery> for PushOutcome {
+  fn from(delivery: Delivery) -> Self {
+    match delivery {
+      Delivery::Accepted => Self::Accepted,
+      Delivery::Gone(subscription_version) => Self::Gone {
+        subscription_version,
+      },
+      Delivery::Retry | Delivery::Failed => Self::Failed,
+    }
+  }
+}
+
+impl WebPush {
+  /// Loads the signing key and builds the HTTP client.
+  ///
+  /// # Errors
+  /// The origin, key file, public key, or TLS configuration is invalid.
+  pub fn new(
+    store: Store,
+    clock: Arc<dyn Clock>,
+    path: &Path,
+    public_key: &str,
+    origin: &str,
+    destinations: PushDestinations,
+  ) -> Result<Self> {
+    let vapid = Vapid::load(path, public_key, origin)?;
+    let http = Http::new(&destinations)?;
+    Ok(Self(Arc::new(Inner {
+      store,
+      clock,
+      vapid,
+      destinations,
+      http,
+      connections: Semaphore::new(32),
+    })))
+  }
+
+  /// Starts delivery immediately and checks for work at regular intervals.
+  pub async fn maintain(&self) {
+    let mut interval = tokio::time::interval(QUEUE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_warning: Option<tokio::time::Instant> = None;
+    loop {
+      interval.tick().await;
+      if self.drain_once().await.is_err()
+        && last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+      {
+        tracing::warn!("Web Push queue could not complete");
+        last_warning = Some(tokio::time::Instant::now());
+      }
+    }
+  }
+
+  async fn drain_once(&self) -> Result<()> {
+    let due = self.0.store.due_push(self.0.clock.now()).await?;
+    let results = join_all(
+      due
+        .into_iter()
+        .map(|delivery| self.deliver_queued(delivery)),
+    )
+    .await;
+    for result in results {
+      result?;
+    }
+    Ok(())
+  }
+
+  async fn deliver_queued(&self, work: PushDelivery) -> Result<()> {
+    let (target, message) = self.0.store.push_payload(work.clone()).await?;
+    if self.attempt(target, &message, Some(work.expires())).await != Delivery::Retry {
+      self.0.store.finish_push(work).await?;
+    }
+    Ok(())
+  }
+
+  async fn attempt(
+    &self,
+    target: PushTarget,
+    message: &PushMessage,
+    expires: Option<u64>,
+  ) -> Delivery {
+    let (device, version, subscription) = match target {
+      PushTarget::Device(key) => {
+        let key = key.to_bytes();
+        let active_only = !matches!(message, PushMessage::Enrollment { .. });
+        match self
+          .0
+          .store
+          .push_subscription(key, self.0.clock.now(), active_only)
+          .await
+        {
+          Ok(Some((version, subscription))) => (key, version, subscription),
+          Ok(None) => return Delivery::Failed,
+          Err(_) => return Delivery::Retry,
+        }
+      }
+      PushTarget::Snapshot {
+        device_key,
+        subscription_version,
+        subscription,
+      } => (device_key.to_bytes(), subscription_version, subscription),
+    };
+
+    let outcome = tokio::time::timeout(
+      ATTEMPT_TIMEOUT,
+      self.deliver(&subscription, version, message, expires),
+    )
+    .await
+    .unwrap_or(Delivery::Retry);
+    if let Delivery::Gone(version) = outcome
+      && self.0.store.clear_gone_push(device, version).await.is_err()
+    {
+      tracing::warn!("Web Push subscription cleanup could not complete");
+      return Delivery::Retry;
+    }
+    outcome
+  }
+
+  async fn deliver(
+    &self,
+    subscription: &WebPushSubscription,
+    version: u64,
+    message: &PushMessage,
+    expires: Option<u64>,
+  ) -> Delivery {
+    let now = self.0.clock.now();
+    if expires.is_some_and(|until| until <= now)
+      || matches!(message, PushMessage::Job { deadline, .. } if *deadline <= now)
+    {
+      return Delivery::Failed;
+    }
+    let Ok(_permit) = self.0.connections.acquire().await else {
+      return Delivery::Retry;
+    };
+    let destination = match self.0.destinations.resolve(&subscription.endpoint).await {
+      Ok(destination) => destination,
+      Err(DestinationError::Rejected) => {
+        tracing::debug!("Web Push destination rejected");
+        return Delivery::Failed;
+      }
+      Err(DestinationError::Resolution) => {
+        tracing::debug!("Web Push destination could not be resolved");
+        return Delivery::Retry;
+      }
+    };
+    let make_request = |endpoint: &url::Url| {
+      let now = self.0.clock.now();
+      let headers = DeliveryHeaders::for_message(message, now, expires)?;
+      let request = self
+        .0
+        .request(endpoint, headers, &subscription.keys, message, now);
+      if request.is_err() {
+        tracing::debug!("Web Push request could not be built");
+      }
+      request.ok()
+    };
+    match self.0.http.post(destination, make_request).await {
+      Ok(Some(status)) => {
+        tracing::debug!(status = status.as_u16(), "Web Push response");
+        classify(status, version)
+      }
+      Ok(None) => Delivery::Failed,
+      Err(_) => {
+        tracing::debug!("Web Push HTTPS request failed");
+        Delivery::Retry
+      }
+    }
+  }
+}
+
+impl PushSender for WebPush {
+  fn send(&self, target: PushTarget, message: PushMessage) -> oneshot::Receiver<PushOutcome> {
+    let (result, receiver) = oneshot::channel();
+    let push = self.clone();
+    tokio::spawn(async move {
+      let _ = result.send(push.attempt(target, &message, None).await.into());
+    });
+    receiver
+  }
+}
+
+impl Inner {
+  fn request(
+    &self,
+    endpoint: &url::Url,
+    headers: DeliveryHeaders,
+    keys: &rime_api::PushKeys,
+    message: &PushMessage,
+    now: u64,
+  ) -> Result<Request<Body>> {
+    let auth = self.vapid.authorization(endpoint, now)?;
+    let mut auth = header::HeaderValue::from_str(&auth)?;
+    auth.set_sensitive(true);
+    let mut request = Request::post("/")
+      .header(header::AUTHORIZATION, auth)
+      .header(header::CONTENT_ENCODING, "aes128gcm")
+      .header(header::CONTENT_TYPE, "application/octet-stream")
+      .header("ttl", headers.ttl)
+      .header("urgency", headers.urgency);
+    if let Some(topic) = headers.topic {
+      request = request.header("topic", topic);
+    }
+    Ok(request.body(Body::from(crypto::encrypt(
+      keys,
+      &serde_json::to_vec(message)?,
+    )?))?)
+  }
+}
+
+fn classify(status: StatusCode, version: u64) -> Delivery {
+  match status {
+    StatusCode::CREATED => Delivery::Accepted,
+    StatusCode::NOT_FOUND | StatusCode::GONE => Delivery::Gone(version),
+    StatusCode::TOO_MANY_REQUESTS => Delivery::Retry,
+    _ if status.is_server_error() => Delivery::Retry,
+    _ => Delivery::Failed,
+  }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DeliveryHeaders {
+  ttl: u64,
+  urgency: &'static str,
+  topic: Option<String>,
+}
+
+impl DeliveryHeaders {
+  fn for_message(message: &PushMessage, now: u64, expires: Option<u64>) -> Option<Self> {
+    let (ttl, urgency, topic) = match message {
+      PushMessage::Job {
+        job_id, deadline, ..
+      } => {
+        let hash = Sha256::digest(job_id.to_bytes());
+        // 24 bytes are exactly 32 Base64URL characters (RFC 8030).
+        (
+          deadline.saturating_sub(now),
+          "high",
+          Some(URL_SAFE_NO_PAD.encode(&hash[..24])),
+        )
+      }
+      PushMessage::Enrollment { .. } => (300, "normal", None),
+      PushMessage::DevicesChanged { .. } | PushMessage::Sync { .. } => (3600, "normal", None),
+      PushMessage::Revoked { .. } => (24 * 3600, "high", None),
+    };
+    let ttl = expires.map_or(ttl, |until| ttl.min(until.saturating_sub(now)));
+    (ttl > 0).then_some(Self {
+      ttl,
+      urgency,
+      topic,
+    })
+  }
+}
+
+#[cfg(test)]
+mod tests;

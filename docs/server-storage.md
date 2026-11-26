@@ -34,6 +34,8 @@ HTTP の接続先は `RIME_ADDR`（既定は `127.0.0.1:8080`）。公開 HTTPS 
 
 `rime-server backup PATH` は [SQLite Online Backup API](https://www.sqlite.org/backup.html) で `main.db` の整合したコピーを作り、コピーにだけ store ID、snapshot ID、commit sequence、取得時刻を記録する。出力先は新規パスを指定する。バックアップには `local.db`、その WAL、主鍵ファイルを含めない。保持期間は **30 日** とし、期限後の削除は運用者が行う。
 
+Web Push の `push_deliveries` は主 DB のバックアップに含む配信進捗で、ratchet の対象外とし、セーフモード中は配信・更新を停止する。購読の秘密は既存の封筒にのみ保持する。
+
 1. 対象サーバーと管理コマンドを停止する。運用中の `local.db` とその WAL はその場に保持する。
 2. 既存の `main.db` と、存在する場合は対応する `main.db-wal`、`main.db-shm` を退避し、バックアップのコピーだけをデータディレクトリの `main.db` に配置する。元のバックアップは保持する。
 3. 復元後の初回起動はセーフモードになる。公開の `GET /healthz` と `GET /v1/server` を除く要求は `unavailable` となる。起動時に墓標の再適用を試み、秘密 nonce を破棄して復元 epoch を切り替える。古いリースや保存確認が後続実装により epoch に結び付けられた場合は、その新しい epoch では使えない。
