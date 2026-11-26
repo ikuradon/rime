@@ -337,13 +337,11 @@ impl Database {
     };
     // Read the phase in the same writer job as the operation. A replayed
     // contribution or cancellation can return success after the phase changed.
-    match self.enrollment_push_recipient(key, *id, cancel) {
-      Ok(recipient) => recipient.map(|recipient| (recipient, *id)),
-      Err(_) => {
-        tracing::debug!("Web Push enrollment recipient unavailable");
-        None
-      }
-    }
+    let Ok(recipient) = self.enrollment_push_recipient(key, *id, cancel) else {
+      tracing::debug!("Web Push enrollment recipient unavailable");
+      return None;
+    };
+    recipient.map(|recipient| (recipient, *id))
   }
 
   fn enrollment_route(&mut self, key: Id, route: EnrollmentRoute, now: u64) -> Result<Reply> {
