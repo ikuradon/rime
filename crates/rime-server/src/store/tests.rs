@@ -273,15 +273,19 @@ fn stop_at_checkpoint(stage: &str) {
 }
 
 #[test]
-fn closing_database_releases_lock_even_if_another_file_descriptor_is_alive() {
+fn dropping_directory_lock_releases_it_even_if_another_descriptor_is_alive() {
   let files = Files::new();
-  let db = files.open();
+  let path = files.0.join("rime.lock");
+  let lock = File::create_new(&path).unwrap();
+  lock.try_lock().unwrap();
   // A duplicated descriptor shares the open file description, as it would
   // if another test's child had forked and had yet to exec.
-  let inherited = db._lock.0.try_clone().unwrap();
-  assert!(Database::open(&files.directory(), &files.key()).is_err());
-  drop(db);
-  drop(files.open());
+  let inherited = lock.try_clone().unwrap();
+  let guard = DirectoryLock(lock);
+  let next = OpenOptions::new().write(true).open(path).unwrap();
+  assert!(next.try_lock().is_err());
+  drop(guard);
+  next.try_lock().unwrap();
   drop(inherited);
 }
 
