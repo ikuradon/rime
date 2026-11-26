@@ -1,5 +1,6 @@
 //! HTTP endpoints for discovery, accounts, enrollment, and devices.
 
+mod cors;
 mod enrollment;
 mod error;
 mod sync;
@@ -41,6 +42,7 @@ pub struct Api {
   origin: String,
   info: ServerInfo,
   limits: CreateLimits,
+  kit_origin: Option<axum::http::HeaderValue>,
   push_destinations: PushDestinations,
   push_sender: Option<Arc<dyn PushSender>>,
 }
@@ -93,6 +95,7 @@ impl Api {
         relay_url,
         server_time: 0,
       },
+      kit_origin: None,
       push_destinations: PushDestinations::default(),
       push_sender: None,
       limits: CreateLimits {
@@ -114,9 +117,20 @@ impl Api {
     self
   }
 
+  /// Allows API requests from the configured recovery-kit origin.
+  ///
+  /// # Errors
+  /// The origin is not a canonical Rime origin.
+  pub fn with_kit_origin(mut self, origin: &str) -> Result<Self> {
+    check_origin(origin).map_err(|_| anyhow::anyhow!("invalid RIME_KIT_ORIGIN"))?;
+    self.kit_origin = Some(origin.parse().context("invalid RIME_KIT_ORIGIN")?);
+    Ok(self)
+  }
+
   /// Adds v1 routes and the restore gate to the server router.
   pub fn attach(self, router: Router) -> Router {
-    router
+    let kit_origin = self.kit_origin.clone();
+    let router = router
       .merge(
         Router::new()
           .route("/v1", any(handle))
@@ -125,7 +139,11 @@ impl Api {
           .fallback(fallback)
           .with_state(self.clone()),
       )
-      .layer(middleware::from_fn_with_state(self.store, restore_gate))
+      .layer(middleware::from_fn_with_state(self.store, restore_gate));
+    match kit_origin {
+      Some(origin) => router.layer(middleware::from_fn_with_state(origin, cors::kit)),
+      None => router,
+    }
   }
 }
 

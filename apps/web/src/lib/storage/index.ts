@@ -18,6 +18,12 @@ export {
 } from "./enrollments.ts";
 export { appendKnownShare, listKnownShares } from "./known-shares.ts";
 export { completeOp, listOps, loadOp, saveOp } from "./ops.ts";
+export {
+  clearPairingIdentity,
+  loadPairingIdentity,
+  savePairingIdentity,
+  type PairingIdentity,
+} from "./pairing.ts";
 export { requestPersistentStorage, type PersistentStorage } from "./persist.ts";
 export { applyRevocationNotice, type RevocationOutcome, type VerifySlot } from "./revocation.ts";
 export { DB_NAME, SCHEMA_VERSION, STORES } from "./schema.ts";

@@ -1,0 +1,235 @@
+import type { KeyPurpose, PendingEnrollment } from "@rime/api-types";
+import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
+import {
+  appendKnownShare,
+  bindDeviceKeyToAccount,
+  createShareStore,
+  clearPairingIdentity,
+  savePairingIdentity,
+  type PairingIdentity,
+  type DbSource,
+  type JsShareStore,
+  type PersistentStorage,
+} from "../storage/index.ts";
+import { accountReady } from "./devices.ts";
+import { rememberDevice } from "./registration.ts";
+import { invalidReply, purposes, StorageCheck } from "./protocol.ts";
+import { pendingEnrollments, restartPairingState } from "./pairing-state.ts";
+import { checked, isBundle } from "./responses.ts";
+export type { PairingIdentity } from "../storage/index.ts";
+import {
+  wasmCall,
+  type AccountWasm,
+  type DeviceKey,
+  type PairingResult,
+  type PairingSession,
+} from "./wasm.ts";
+
+interface Opened {
+  pending: PendingEnrollment;
+  result: PairingResult;
+  check: StorageCheck;
+}
+
+function pairOf({ pending, result }: Opened): PairingIdentity["user"] {
+  const share = result.share;
+  try {
+    return { enrollmentId: pending.enrollment_id, pairId: share.pairId, groupKey: share.publicKey };
+  } finally {
+    share.free();
+  }
+}
+
+/** Recipient-side pairing. Keep this instance alive to retry either storage confirmation. */
+export class RecipientEnrollment {
+  readonly inviteUntil = Date.now() + 10 * 60 * 1000;
+  private session: PairingSession | undefined;
+  private readonly opened = new Map<KeyPurpose, Opened>();
+  private readonly requests: DurableRequests;
+  private readonly activating = new Set<KeyPurpose>();
+  private preparing = false;
+  private pin: PairingIdentity | undefined;
+
+  constructor(
+    private readonly wasm: AccountWasm,
+    private readonly db: DbSource,
+    readonly api: ApiClient,
+    readonly key: DeviceKey,
+    private readonly kind: "browser" | "recovery_kit",
+  ) {
+    if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
+    this.session = wasmCall(() => wasm.PairingSession.create(key));
+    this.requests = new DurableRequests(db, api);
+  }
+
+  invite(): string {
+    if (!this.session || Date.now() >= this.inviteUntil) throw new ApiFailure("enrollment_closed");
+    const session = this.session;
+    return wasmCall(() => session.invite(this.api.origin));
+  }
+
+  /** Recovers a partial pairing, starts a fresh pairing, or reports an already active browser. */
+  static async restartSigner(
+    wasm: AccountWasm,
+    db: DbSource,
+    api: ApiClient,
+    key: DeviceKey,
+  ): Promise<{ status: "active" } | { status: "pairing"; attempt: RecipientEnrollment }> {
+    if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
+    const state = await restartPairingState(wasm, db, api, key);
+    if (state.status === "active") return state;
+    const attempt = new RecipientEnrollment(wasm, db, api, key, "browser");
+    attempt.pin = state.pin;
+    return { status: "pairing", attempt };
+  }
+
+  async prepare(): Promise<PairingIdentity> {
+    if (this.preparing) throw new ApiFailure("conflict");
+    this.preparing = true;
+    try {
+      return await this.openBundles();
+    } finally {
+      this.preparing = false;
+    }
+  }
+
+  private async openBundles(): Promise<PairingIdentity> {
+    const tasks: readonly KeyPurpose[] = this.pin ? ["signer"] : purposes;
+    if (!tasks.every((purpose) => this.opened.has(purpose))) {
+      if (!this.session || Date.now() >= this.inviteUntil)
+        throw new ApiFailure("enrollment_closed");
+      if (this.kind === "browser") await rememberDevice(this.db, this.key);
+      const { enrollments } = await pendingEnrollments(this.api);
+      // Open in purpose order. One wasm session pins both boxes and the latest anchor.
+      for (const purpose of tasks) {
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await this.openBundle(this.session, purpose, enrollments);
+      }
+    }
+    const signer = this.required("signer");
+    const user = this.opened.get("user");
+    const userPair = user ? pairOf(user) : this.pin?.user;
+    if (!userPair) invalidReply();
+    if (
+      this.kind === "recovery_kit" &&
+      signer.pending.kit_generation !== user?.pending.kit_generation
+    ) {
+      invalidReply();
+    }
+    this.dropInvite();
+    return {
+      accountId: signer.result.accountId,
+      senderKey: signer.result.senderKey,
+      anchor: this.pin?.anchor ?? signer.result.anchor,
+      user: userPair,
+      signer: pairOf(signer),
+    };
+  }
+
+  private async openBundle(
+    session: PairingSession,
+    purpose: KeyPurpose,
+    enrollments: PendingEnrollment[],
+  ): Promise<void> {
+    if (this.opened.has(purpose)) return;
+    const matching = enrollments.filter((entry) => entry.purpose === purpose);
+    const pending = matching[0];
+    if (matching.length !== 1 || pending?.bundle_ready !== true) throw new ApiFailure("not_found");
+    const generation = pending.kit_generation;
+    if (
+      this.kind === "browser"
+        ? generation !== undefined
+        : generation === undefined || !Number.isSafeInteger(generation) || generation < 1
+    ) {
+      invalidReply();
+    }
+    const id = pending.enrollment_id;
+    const bundle = checked(
+      await this.api.request("GET", `/v1/enrollments/${id}/new-device`),
+      isBundle,
+    );
+    const result = wasmCall(() => session.openBundle(id, purpose, bundle), "invalid_response");
+    if (
+      this.pin &&
+      (this.pin.accountId !== result.accountId ||
+        this.pin.senderKey !== result.senderKey ||
+        this.pin.signer.groupKey !== result.groupKey)
+    ) {
+      result.free();
+      invalidReply();
+    }
+    this.opened.set(purpose, { pending, result, check: new StorageCheck() });
+  }
+
+  kitGeneration(): number {
+    const generation = this.required("signer").pending.kit_generation;
+    if (this.kind !== "recovery_kit" || generation === undefined)
+      throw new ApiFailure("invalid_request");
+    return generation;
+  }
+
+  async confirmBrowser(purpose: KeyPurpose): Promise<string> {
+    if (this.kind !== "browser") throw new ApiFailure("invalid_request");
+    const identity = await this.prepare();
+    await bindDeviceKeyToAccount(this.db, this.key.publicKey, identity.accountId);
+    await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
+    const opened = this.required(purpose);
+    const pairId = await this.confirm(purpose, createShareStore(this.db));
+    const share = opened.result.share;
+    try {
+      await appendKnownShare(this.db, identity.accountId, share.verifyingShare());
+    } finally {
+      share.free();
+    }
+    return pairId;
+  }
+
+  async finishBrowser(
+    storage?: PersistentStorage,
+  ): Promise<PairingIdentity & { persistent: boolean }> {
+    const identity = await this.prepare();
+    if (!this.pin) await this.confirmBrowser("user");
+    await this.confirmBrowser("signer");
+    const persistent = await accountReady(this.api, identity.accountId, storage);
+    await clearPairingIdentity(this.db, this.api.origin, this.key.publicKey);
+    return { ...identity, persistent };
+  }
+
+  async confirm(purpose: KeyPurpose, store: JsShareStore): Promise<string> {
+    const opened = this.required(purpose);
+    if (this.activating.has(purpose)) throw new ApiFailure("conflict");
+    this.activating.add(purpose);
+    const share = opened.result.share;
+    const binding = opened.result.binding;
+    try {
+      return await opened.check.activate(
+        this.wasm,
+        this.requests,
+        opened.pending.enrollment_id,
+        { share, binding },
+        store,
+      );
+    } finally {
+      binding.free();
+      share.free();
+      this.activating.delete(purpose);
+    }
+  }
+
+  private required(purpose: KeyPurpose): Opened {
+    const opened = this.opened.get(purpose);
+    if (!opened) throw new ApiFailure("invalid_request");
+    return opened;
+  }
+
+  private dropInvite(): void {
+    this.session?.free();
+    this.session = undefined;
+  }
+
+  free(): void {
+    this.dropInvite();
+    for (const { result } of this.opened.values()) result.free();
+    this.opened.clear();
+  }
+}

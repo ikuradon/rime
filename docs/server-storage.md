@@ -4,21 +4,22 @@
 
 サーバーと管理コマンドには共通のデータディレクトリと主鍵ファイルを指定する。ディレクトリと主鍵ファイルはインスタンス専用にし、実行ユーザーが読み書きできるローカルファイルシステムに置く。主鍵ファイルの初回形式は乱数 32 バイト。例えば、新規インスタンスの鍵は `umask 077` の環境で `openssl rand -out /path/to/master.key 32` により作成できる。
 
-| 環境変数 | 設定 |
-| --- | --- |
-| `RIME_DATA_DIR` | データディレクトリ。既定は `rime-data` |
-| `RIME_MASTER_KEY_FILE` | モードが `0600` の主鍵ファイル。鍵更新用に親ディレクトリも書き込み可とする |
-| `RIME_PUBLIC_ORIGIN` | 端末の署名と VAPID の `sub` に使う公開 HTTPS origin。プロキシは request-target を変更しない |
-| `RIME_VAPID_PRIVATE_KEY_FILE` | P-256 秘密鍵の生 32 バイトを保持する、モードが `0600` の通常ファイル |
-| `RIME_VAPID_PUBLIC_KEY` | 非圧縮 P-256 公開鍵のパディングなし base64url。起動時に秘密鍵との一致を検査する |
-| `RIME_RELAY_URL` | 端末に公開する relay の `wss://` URL |
-| `REGISTRATION` | `invite`（既定）、`open`、`closed` のいずれか |
+| 環境変数                      | 設定                                                                                        |
+| ----------------------------- | ------------------------------------------------------------------------------------------- |
+| `RIME_DATA_DIR`               | データディレクトリ。既定は `rime-data`                                                      |
+| `RIME_MASTER_KEY_FILE`        | モードが `0600` の主鍵ファイル。鍵更新用に親ディレクトリも書き込み可とする                  |
+| `RIME_PUBLIC_ORIGIN`          | 端末の署名と VAPID の `sub` に使う公開 HTTPS origin。プロキシは request-target を変更しない |
+| `RIME_KIT_ORIGIN`             | 復旧キットの cross-origin API リクエストを許可する場合の origin                             |
+| `RIME_VAPID_PRIVATE_KEY_FILE` | P-256 秘密鍵の生 32 バイトを保持する、モードが `0600` の通常ファイル                        |
+| `RIME_VAPID_PUBLIC_KEY`       | 非圧縮 P-256 公開鍵のパディングなし base64url。起動時に秘密鍵との一致を検査する             |
+| `RIME_RELAY_URL`              | 端末に公開する relay の `wss://` URL                                                        |
+| `REGISTRATION`                | `invite`（既定）、`open`、`closed` のいずれか                                               |
 
 上表の設定がすべて未指定なら `/healthz` と `/relay` を提供する。いずれかを指定すると API も有効になり、主鍵・公開 HTTPS origin・VAPID の秘密鍵ファイルと公開鍵・relay URL が必要になる。API を有効にした場合は次の設定も利用できる。
 
-| 環境変数 | 設定 |
-| --- | --- |
-| `RIME_PUSH_ALLOW` | 既定の push 宛先に追加する正確な DNS ホスト名のカンマ区切り。HTTPS/443 を使い、解決した全 IP を検査する |
+| 環境変数                         | 設定                                                                                                                               |
+| -------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `RIME_PUSH_ALLOW`                | 既定の push 宛先に追加する正確な DNS ホスト名のカンマ区切り。HTTPS/443 を使い、解決した全 IP を検査する                            |
 | `RIME_PUSH_DEV_LOOPBACK_CA_FILE` | 開発用の DER 証明書。指定すると起動時に警告し、`localhost` とループバック IP の HTTPS を、指定した信頼根でのみ許可する。既定は無効 |
 
 `rime-server vapid generate` は `RIME_VAPID_PRIVATE_KEY_FILE` のパスに新規ファイルを作り、`RIME_VAPID_PUBLIC_KEY` に設定する値を標準出力に返す。既存ファイルがある場合はエラーになる。
