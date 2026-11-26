@@ -65,7 +65,19 @@ pub(crate) struct FileKeys {
   path: PathBuf,
   current: u32,
   entries: BTreeMap<u32, Key>,
-  _lock: File,
+  _lock: KeyFileLock,
+}
+
+struct KeyFileLock(File);
+
+impl Drop for KeyFileLock {
+  fn drop(&mut self) {
+    // A concurrent fork can briefly inherit the open file description.
+    // Unlock explicitly so that descriptor cannot delay the next load.
+    if let Err(error) = self.0.unlock() {
+      tracing::warn!(kind = ?error.kind(), "could not release the master key lock");
+    }
+  }
 }
 
 impl FileKeys {
@@ -81,6 +93,7 @@ impl FileKeys {
       .open(sidecar(&path, ".rime-key.lock"))
       .context("open master key lock")?;
     lock.try_lock().context("master key is already in use")?;
+    let lock = KeyFileLock(lock);
     let mut file = File::open(&path).context("open master key file")?;
     let stat = file.metadata()?;
     ensure!(
@@ -272,6 +285,43 @@ impl FileKeys {
       .get(&version)
       .context("envelope key version is unavailable")?;
     Ok(XChaCha20Poly1305::new((&*key.bytes).into()))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::os::unix::fs::DirBuilderExt as _;
+
+  use super::*;
+
+  #[test]
+  fn dropping_file_keys_unlocks_even_if_another_descriptor_is_alive() -> Result<()> {
+    let suffix = rime_api::Hex32::from_bytes(&random()?);
+    let directory = std::env::temp_dir().join(format!("rime-key-lock-{}", suffix.as_str()));
+    std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+    let result = (|| {
+      let path = directory.join("master.key");
+      OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?
+        .write_all(&[7; 32])?;
+      let keys = FileKeys::load(&path)?;
+      let FileKeys { _lock: lock, .. } = &keys;
+      // Model a child that has forked and still holds its inherited descriptor.
+      let inherited = lock.0.try_clone()?;
+      ensure!(
+        FileKeys::load(&path).is_err(),
+        "live key provider lost exclusivity"
+      );
+      drop(keys);
+      drop(FileKeys::load(&path)?);
+      drop(inherited);
+      Ok(())
+    })();
+    std::fs::remove_dir_all(directory)?;
+    result
   }
 }
 
