@@ -275,7 +275,10 @@ fn dkg_packages_are_canonical() {
   let mut bad_len = bytes.to_vec();
   bad_len[HEADER_LEN + 1] ^= 1;
   assert!(Round1Package::from_bytes(&bad_len).is_err());
-  // A 3-of-3 participant's package (three coefficients) is refused.
+  // Exact lengths: FROST's encodings of a 2-of-2 package.
+  assert_eq!(r1.serialize().unwrap().len(), crate::wire::ROUND1_BLOB_LEN);
+  // A 3-of-3 participant's package (three coefficients) is refused before
+  // FROST decodes it (its length is not a 2-of-2 package's).
   let (_, wide) =
     frost_secp256k1_tr::keys::dkg::part1(Role::Device.identifier(), 3, 3, OsRng).unwrap();
   let wide = wide.to_bytes().unwrap();

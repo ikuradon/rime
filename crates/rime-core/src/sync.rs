@@ -241,7 +241,7 @@ pub fn wrap_keys<R: RngCore + CryptoRng>(
   let mut nonce = [0u8; 32];
   rng.fill_bytes(&mut nonce);
   let sealed = nip44::seal_raw(&key, &plaintext, &nonce).map_err(|_| Error::Sync("encryption"))?;
-  let mut w = Writer::new(Kind::SyncKeyWrap);
+  let mut w = Writer::new(Kind::SyncKeyWrap, WRAP_LEN);
   w.bytes(&sealed);
   let bytes = w.finish();
   debug_assert!(bytes.len() <= MAX_WRAP_SEALED_BYTES);
@@ -416,7 +416,7 @@ pub fn seal_record<R: RngCore + CryptoRng>(
   rng.fill_bytes(&mut nonce);
   let sealed =
     nip44::seal_raw(&key, draft.plaintext, &nonce).map_err(|_| Error::Sync("encryption"))?;
-  let mut w = Writer::new(Kind::SyncRecord);
+  let mut w = Writer::new(Kind::SyncRecord, HEADER_LEN + sealed.len());
   w.bytes(&sealed);
   let ciphertext = w.finish();
   let mut header = SyncRecordHeader {
@@ -737,7 +737,22 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
 
   let tag_parts = draft.carried_tags.len().div_ceil(MAX_EPOCH_PART_TAGS);
   let encrypt = |pad: u32, rng: &mut R| -> Result<Zeroizing<Vec<u8>>> {
-    let mut w = Writer::new(Kind::CheckpointBody);
+    let body_len = HEADER_LEN
+      + 32
+      + 8
+      + 2
+      + 32 * members.len()
+      + 2
+      + draft
+        .provisional
+        .iter()
+        .map(|p| 8 + 32 + 2 + p.content.len())
+        .sum::<usize>()
+      + 8
+      + draft.state.len()
+      + 8
+      + usize::try_from(pad).map_err(|_| Error::Sync("pad"))?;
+    let mut w = Writer::new(Kind::CheckpointBody, body_len);
     write_body(
       &mut w,
       &root,
@@ -748,6 +763,7 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
       pad,
     )?;
     let body = w.finish();
+    debug_assert_eq!(body.len(), body_len, "the body was written without growing");
     if body.len() > MAX_CHECKPOINT_PLAINTEXT {
       return Err(Error::Sync("checkpoint too large"));
     }
@@ -762,7 +778,7 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     let mut nonce = [0u8; 32];
     rng.fill_bytes(&mut nonce);
     let sealed = nip44::seal_raw(&key, &body, &nonce).map_err(|_| Error::Sync("encryption"))?;
-    let mut w = Writer::new(Kind::SyncRecord);
+    let mut w = Writer::new(Kind::SyncRecord, HEADER_LEN + sealed.len());
     w.bytes(&sealed);
     Ok(w.finish())
   };
