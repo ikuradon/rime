@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Rime iOS probe</title>
+    <link rel="icon" href="/icon-192.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icon-180.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="theme-color" content="#111827" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        font-family: system-ui, sans-serif;
+      }
+      body {
+        margin: 0;
+        padding: 1rem;
+        max-width: 42rem;
+        margin-inline: auto;
+      }
+      h1 {
+        font-size: 1.25rem;
+      }
+      h2 {
+        font-size: 1rem;
+        margin-top: 1.5rem;
+      }
+      button {
+        font: inherit;
+        padding: 0.6rem 0.9rem;
+        margin: 0.25rem 0.25rem 0.25rem 0;
+      }
+      pre {
+        white-space: pre-wrap;
+        word-break: break-all;
+        font-size: 0.75rem;
+        background: rgb(127 127 127 / 0.15);
+        padding: 0.5rem;
+        border-radius: 0.4rem;
+      }
+      .ok {
+        color: #15803d;
+      }
+      .fail {
+        color: #b91c1c;
+      }
+      .skip {
+        color: #a16207;
+      }
+      ul {
+        padding-left: 1.1rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Rime iOS probe</h1>
+    <p>
+      Throwaway check page. Test-only keys; nothing here is used by the real app. Steps are in
+      docs/ios-probe.md.
+    </p>
+
+    <h2>Environment</h2>
+    <pre id="env"></pre>
+
+    <h2>Steps</h2>
+    <div>
+      <button id="btn-setup" type="button">1. Write test values to IndexedDB</button>
+      <button id="btn-subscribe" type="button">2. Allow notifications &amp; subscribe</button>
+      <button id="btn-run" type="button">Run probe here (unlocked baseline)</button>
+      <button id="btn-flush" type="button">Resend unsent results</button>
+      <button id="btn-refresh" type="button">Refresh</button>
+    </div>
+    <pre id="status"></pre>
+
+    <h2>Server log (newest first)</h2>
+    <div id="log"></div>
+
+    <h2>Results stored on this device</h2>
+    <div id="local"></div>
+
+    <script type="module" src="/src/page/main.ts"></script>
+  </body>
+</html>
