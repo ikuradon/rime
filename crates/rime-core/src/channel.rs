@@ -1,0 +1,351 @@
+//! Sealed boxes between devices, and the new device's side of pairing
+//! (`docs/architecture.md` 4.5, U1-d).
+//!
+//! D2 shows a QR code with its device key `K2` and a fresh 32-byte
+//! [`PairingSecret`]; D1 scans it. For each enrollment (A and B) D1 seals
+//! its `ForNewDevice` to `K2` with [`seal`], the server relays the box, and
+//! D2 opens it in a [`PairingSession`], which checks what D1 sent against
+//! what D2 itself knows before it finishes the reshare.
+//!
+//! **REVIEW: own construction (small), from standard parts.**
+//!
+//! - Key: `HKDF-SHA256(salt = pairing_secret, ikm = x(k1·K2), info =
+//!   "rime/pair/v1" ‖ enrollment_id ‖ sender key ‖ recipient key)`, 32
+//!   bytes. Only whoever holds `k1` or `k2` **and** the pairing secret (the
+//!   QR code, never sent to the server) gets the key; the enrollment id and
+//!   both keys in `info` bind it to one enrollment and one direction.
+//! - Encryption: the NIP-44 v2 construction on bytes (`ChaCha20`, HMAC-SHA256
+//!   over nonce and ciphertext, NIP-44 padding, random 32-byte nonce) with
+//!   that key as the conversation key (`nip44::seal_raw`). The key type is
+//!   private to this module, so it cannot be used with A's or B's NIP-44
+//!   functions, nor theirs here.
+//! - Framing: `"rime" ‖ kind ‖ version ‖ nonce ‖ ciphertext ‖ mac`. The
+//!   sender key travels next to it ([`SealedBox::sender`]) and is in the key
+//!   derivation: a box re-labelled with another sender does not open.
+//!
+//! What the box proves to D2: whoever sealed it knew the pairing secret and
+//! the secret of the sender key it names. It does not say which device that
+//! is; [`PairingSession`] requires both of D2's boxes (A and B) to name the
+//! same sender and account, and the WebApp shows them to the user.
+
+use hkdf::Hkdf;
+use rand_core::{CryptoRng, RngCore};
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use zeroize::Zeroizing;
+
+use crate::device_key::DeviceKey;
+use crate::error::{Error, Result};
+use crate::nip44;
+use crate::reshare::{EnrollmentContext, ForNewDevice, ServerToNewDevice, new_device_finish};
+use crate::share::{KeyPurpose, PairShare, PublicKey};
+use crate::storage_check::EnrollmentBinding;
+use crate::wire::{HEADER_LEN, Kind, Reader, Wire, Writer};
+
+/// Most plaintext bytes in one box (a `ForNewDevice` with the full list of
+/// known shares is about 34 KiB). Keeps the base64 of a box well under the
+/// API's body limit.
+pub const MAX_SEALED_PLAINTEXT: usize = 40 * 1024;
+
+/// Longest box ciphertext: header, nonce, padded plaintext (NIP-44 pads
+/// 40 KiB to itself plus the 2-byte prefix), MAC.
+pub const MAX_SEALED_LEN: usize = HEADER_LEN + 32 + 2 + MAX_SEALED_PLAINTEXT + 32;
+
+/// Version of [`SealedBox`] (as `rime_api::SealedBox::v`).
+pub const SEALED_BOX_VERSION: u8 = 1;
+
+/// The pairing secret from D2's QR code: 32 random bytes, only for D1.
+/// Zeroized on drop; not `Clone`.
+pub struct PairingSecret(Zeroizing<[u8; 32]>);
+
+impl std::fmt::Debug for PairingSecret {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("PairingSecret(<redacted>)")
+  }
+}
+
+impl PairingSecret {
+  /// A fresh secret (D2, when it shows the QR code).
+  pub fn generate<R: RngCore + CryptoRng>(rng: &mut R) -> Self {
+    let mut secret = Zeroizing::new([0u8; 32]);
+    rng.fill_bytes(secret.as_mut_slice());
+    Self(secret)
+  }
+
+  /// The secret read from a QR code (D1).
+  pub fn from_bytes(bytes: Zeroizing<[u8; 32]>) -> Self {
+    Self(bytes)
+  }
+
+  /// The bytes, for the QR code only.
+  pub fn to_bytes(&self) -> Zeroizing<[u8; 32]> {
+    self.0.clone()
+  }
+}
+
+/// A box sealed from one device key to another. The server relays it and
+/// cannot read or change it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedBox {
+  sender: PublicKey,
+  ciphertext: Vec<u8>,
+}
+
+impl SealedBox {
+  /// A box as received (`rime_api::SealedBox`: its `v` must be
+  /// [`SEALED_BOX_VERSION`]).
+  ///
+  /// # Errors
+  ///
+  /// [`Error::Channel`] for another version or a ciphertext longer than
+  /// [`MAX_SEALED_LEN`]; [`Error::InvalidPublicKey`] for a sender that is not
+  /// a key.
+  pub fn from_parts(version: u8, sender: [u8; 32], ciphertext: Vec<u8>) -> Result<Self> {
+    if version != SEALED_BOX_VERSION {
+      return Err(Error::Channel("unknown sealed box version"));
+    }
+    if ciphertext.len() > MAX_SEALED_LEN {
+      return Err(Error::Channel("sealed box too long"));
+    }
+    Ok(Self {
+      sender: PublicKey::from_bytes(sender)?,
+      ciphertext,
+    })
+  }
+
+  /// The device key that sealed it (as claimed; [`open`] fails unless it
+  /// is the real sender).
+  pub const fn sender(&self) -> PublicKey {
+    self.sender
+  }
+
+  /// The sealed bytes.
+  pub fn ciphertext(&self) -> &[u8] {
+    &self.ciphertext
+  }
+}
+
+/// The key of one box direction. Private to this module.
+struct ChannelKey(Zeroizing<[u8; 32]>);
+
+fn channel_key(
+  own: &DeviceKey,
+  peer: PublicKey,
+  sender: PublicKey,
+  recipient: PublicKey,
+  pairing_secret: &PairingSecret,
+  enrollment_id: &[u8; 32],
+) -> Result<ChannelKey> {
+  if sender == recipient {
+    return Err(Error::Channel("a box is between two device keys"));
+  }
+  let shared = own.ecdh_x(peer)?;
+  let hk = Hkdf::<Sha256>::new(Some(pairing_secret.0.as_slice()), shared.as_slice());
+  let mut info = Vec::with_capacity(12 + 32 * 3);
+  info.extend_from_slice(b"rime/pair/v1");
+  info.extend_from_slice(enrollment_id);
+  info.extend_from_slice(&sender.to_bytes());
+  info.extend_from_slice(&recipient.to_bytes());
+  let mut key = Zeroizing::new([0u8; 32]);
+  hk.expand(&info, key.as_mut_slice())
+    .map_err(|_| Error::Channel("key derivation"))?;
+  Ok(ChannelKey(key))
+}
+
+/// Seals `plaintext` from `from` to the device key `to`, for one
+/// enrollment, with the pairing secret both sides hold.
+///
+/// # Errors
+///
+/// [`Error::Channel`] for an empty or too long plaintext, or `to` equal to
+/// `from`'s own key.
+pub fn seal<R: RngCore + CryptoRng>(
+  from: &DeviceKey,
+  to: PublicKey,
+  pairing_secret: &PairingSecret,
+  enrollment_id: &[u8; 32],
+  plaintext: &[u8],
+  rng: &mut R,
+) -> Result<SealedBox> {
+  if plaintext.is_empty() || plaintext.len() > MAX_SEALED_PLAINTEXT {
+    return Err(Error::Channel("plaintext length"));
+  }
+  let sender = from.public_key();
+  let key = channel_key(from, to, sender, to, pairing_secret, enrollment_id)?;
+  let mut nonce = [0u8; 32];
+  rng.fill_bytes(&mut nonce);
+  let sealed =
+    nip44::seal_raw(&key.0, plaintext, &nonce).map_err(|_| Error::Channel("encryption"))?;
+  let mut w = Writer::new(Kind::Sealed);
+  w.bytes(&sealed);
+  Ok(SealedBox {
+    sender,
+    ciphertext: w.finish().to_vec(),
+  })
+}
+
+/// Opens a box sealed to `to` for `enrollment_id` with the pairing secret.
+/// The plaintext is returned in a wiped buffer.
+///
+/// # Errors
+///
+/// [`Error::Channel`] if the box does not open: another recipient, sender,
+/// pairing secret or enrollment, or changed bytes (one error for all).
+pub fn open(
+  to: &DeviceKey,
+  sealed: &SealedBox,
+  pairing_secret: &PairingSecret,
+  enrollment_id: &[u8; 32],
+) -> Result<Zeroizing<Vec<u8>>> {
+  const FAIL: Error = Error::Channel("box does not open");
+  let mut r = Reader::open(&sealed.ciphertext, Kind::Sealed, MAX_SEALED_LEN).map_err(|_| FAIL)?;
+  let body = r.take(r.remaining()).map_err(|_| FAIL)?;
+  r.finish().map_err(|_| FAIL)?;
+  let recipient = to.public_key();
+  let key = channel_key(
+    to,
+    sealed.sender,
+    sealed.sender,
+    recipient,
+    pairing_secret,
+    enrollment_id,
+  )?;
+  nip44::open_raw(&key.0, body).map_err(|_| FAIL)
+}
+
+/// One reshare bundle opened and finished by the new device.
+#[derive(Debug)]
+pub struct OpenedBundle {
+  /// The new device's share of the new pair: store it and answer the
+  /// storage check with it (`storage_check::store_and_respond_async`).
+  pub share: PairShare,
+  /// The context D1 sealed (checked against the share and the server's
+  /// message).
+  pub context: EnrollmentContext,
+  /// What the storage check is bound to.
+  pub binding: EnrollmentBinding,
+  /// The device key that sealed the box (D1).
+  pub sender: PublicKey,
+}
+
+/// What a session has accepted so far, per purpose.
+#[derive(Clone, Copy, Debug)]
+struct Accepted {
+  purpose: KeyPurpose,
+  enrollment_id: [u8; 32],
+  account: [u8; 32],
+  group_key: PublicKey,
+  sender: PublicKey,
+}
+
+/// The new device's side of one pairing: holds the pairing secret from its
+/// QR code and opens the bundles of that pairing (usually A and B). Drop it
+/// when the QR code expires or pairing is done; the secret is wiped.
+///
+/// [`PairingSession::open_bundle`] opens the sealed box, reads D1's
+/// context out of it and checks it **before** finishing: the context's new
+/// device key is this device's key, its enrollment id the one the server
+/// listed for this device, its purpose the one asked for; and every bundle
+/// of the session comes from the same sender key and names the same
+/// account, with one group key per purpose. Only then does it run
+/// `reshare::new_device_finish`, which checks the shares themselves.
+pub struct PairingSession {
+  device_key: PublicKey,
+  secret: PairingSecret,
+  accepted: Vec<Accepted>,
+}
+
+impl std::fmt::Debug for PairingSession {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("PairingSession")
+      .field("device_key", &self.device_key)
+      .field("accepted", &self.accepted.len())
+      .finish_non_exhaustive()
+  }
+}
+
+impl PairingSession {
+  /// A session for `device_key` with a fresh pairing secret.
+  pub fn new<R: RngCore + CryptoRng>(device_key: &DeviceKey, rng: &mut R) -> Self {
+    Self {
+      device_key: device_key.public_key(),
+      secret: PairingSecret::generate(rng),
+      accepted: Vec::new(),
+    }
+  }
+
+  /// The secret for the QR code (`rime_api::PairingInvite::pairing_secret`).
+  pub const fn pairing_secret(&self) -> &PairingSecret {
+    &self.secret
+  }
+
+  /// Opens one bundle (`rime_api::NewDeviceBundle`): `sealed` is
+  /// `sealed_from_source`, `from_server` the decoded `from_server`.
+  /// `enrollment_id` and `purpose` are what this device learned from its own
+  /// authenticated listing (`GET /v1/devices/self/enrollments`).
+  ///
+  /// Opening the same enrollment again (a retry) gives the same result;
+  /// another enrollment for a purpose already accepted is refused.
+  ///
+  /// # Errors
+  ///
+  /// - [`Error::Channel`] if the box does not open, or what it holds is not
+  ///   for this device, this enrollment or this purpose, or it comes from
+  ///   another sender or account than the session's earlier bundles.
+  /// - Any decoding or reshare error from the messages themselves.
+  pub fn open_bundle(
+    &mut self,
+    device_key: &DeviceKey,
+    enrollment_id: [u8; 32],
+    purpose: KeyPurpose,
+    sealed: &SealedBox,
+    from_server: &[u8],
+  ) -> Result<OpenedBundle> {
+    if device_key.public_key() != self.device_key {
+      return Err(Error::Channel("not this session's device key"));
+    }
+    let plaintext = open(device_key, sealed, &self.secret, &enrollment_id)?;
+    let from_old = ForNewDevice::from_bytes(&plaintext)?;
+    drop(plaintext);
+    let ctx = from_old.context().clone();
+    if ctx.new_device_key != self.device_key {
+      return Err(Error::Channel("bundle is for another device"));
+    }
+    if !bool::from(ctx.enrollment_id.ct_eq(&enrollment_id)) {
+      return Err(Error::Channel("bundle is for another enrollment"));
+    }
+    if ctx.purpose != purpose {
+      return Err(Error::Channel("bundle is for the other key"));
+    }
+    let sender = sealed.sender();
+    for seen in &self.accepted {
+      if seen.sender != sender || !bool::from(seen.account.ct_eq(&ctx.account)) {
+        return Err(Error::Channel(
+          "bundles of one pairing come from one device and one account",
+        ));
+      }
+      if seen.purpose == purpose
+        && (seen.enrollment_id != ctx.enrollment_id || seen.group_key != ctx.group_key)
+      {
+        return Err(Error::Channel("one enrollment per key in a pairing"));
+      }
+    }
+    let from_server = ServerToNewDevice::from_bytes(from_server)?;
+    let share = new_device_finish(&ctx, from_old, from_server)?;
+    if !self.accepted.iter().any(|a| a.purpose == purpose) {
+      self.accepted.push(Accepted {
+        purpose,
+        enrollment_id: ctx.enrollment_id,
+        account: ctx.account,
+        group_key: ctx.group_key,
+        sender,
+      });
+    }
+    Ok(OpenedBundle {
+      binding: ctx.binding(),
+      share,
+      context: ctx,
+      sender,
+    })
+  }
+}

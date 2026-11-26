@@ -53,40 +53,9 @@ impl std::fmt::Debug for SharedSecret {
 /// The server's partial ECDH point with its proof.
 #[derive(Clone, Debug)]
 pub struct Partial {
-  peer: PublicKey,
-  point: ProjectivePoint,
-  proof: DLEqProof<ProjectivePoint>,
-}
-
-impl Partial {
-  /// Encoded partial point (33 bytes) and proof (64 bytes) for transport.
-  ///
-  /// # Errors
-  ///
-  /// Fails only for the identity point, which a valid partial never is.
-  pub fn to_bytes(&self) -> Result<Vec<u8>> {
-    let mut out = point::encode_point(&self.point)?.to_vec();
-    out.extend_from_slice(&self.proof.serialize());
-    Ok(out)
-  }
-
-  /// Parses [`Partial::to_bytes`] for the given peer.
-  ///
-  /// # Errors
-  ///
-  /// Fails on a wrong length, an invalid point or an invalid proof encoding.
-  pub fn from_bytes(peer: PublicKey, bytes: &[u8]) -> Result<Self> {
-    if bytes.len() != 33 + 64 {
-      return Err(Error::Encoding("partial length"));
-    }
-    let (p, mut rest) = bytes.split_at(33);
-    let proof = DLEqProof::read(&mut rest).map_err(|_| Error::Encoding("proof"))?;
-    Ok(Self {
-      peer,
-      point: point::decode_point(p)?,
-      proof,
-    })
-  }
+  pub(crate) peer: PublicKey,
+  pub(crate) point: ProjectivePoint,
+  pub(crate) proof: DLEqProof<ProjectivePoint>,
 }
 
 fn transcript(share: &PairShare, peer: PublicKey) -> RecommendedTranscript {

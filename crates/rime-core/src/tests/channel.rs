@@ -1,0 +1,359 @@
+//! U1-d and the pairing path (4.5): boxes between device keys open only for
+//! the right recipient, sender, pairing secret and enrollment; the new
+//! device's session opens a bundle only after checking D1's context against
+//! what it knows, and both bundles of one pairing must come from one sender
+//! and one account.
+
+use rand_core::OsRng;
+
+use super::reshare::known_for;
+use super::{dkg_pair, nip46, nostr_verify, note, rand32, registry, sign_with};
+use crate::Error;
+use crate::Zeroizing;
+use crate::channel::{self, PairingSecret, PairingSession, SEALED_BOX_VERSION, SealedBox};
+use crate::device_key::DeviceKey;
+use crate::reshare::{self, EnrollmentContext, ServerEnrollment};
+use crate::share::{KeyPurpose, PairShare, PublicKey};
+use crate::wire::Wire;
+
+#[test]
+fn a_box_opens_only_for_its_recipient_secret_and_enrollment() {
+  let d1 = DeviceKey::generate(&mut OsRng);
+  let d2 = DeviceKey::generate(&mut OsRng);
+  let secret = PairingSecret::generate(&mut OsRng);
+  let enrollment = rand32();
+  let sealed = channel::seal(
+    &d1,
+    d2.public_key(),
+    &secret,
+    &enrollment,
+    b"for d2",
+    &mut OsRng,
+  )
+  .unwrap();
+  assert_eq!(sealed.sender(), d1.public_key());
+  assert_eq!(
+    channel::open(&d2, &sealed, &secret, &enrollment)
+      .unwrap()
+      .as_slice(),
+    b"for d2"
+  );
+
+  let fails = |r: crate::Result<Zeroizing<Vec<u8>>>| matches!(r, Err(Error::Channel(_)));
+  // Another pairing secret, enrollment, recipient.
+  let other_secret = PairingSecret::generate(&mut OsRng);
+  assert!(fails(channel::open(
+    &d2,
+    &sealed,
+    &other_secret,
+    &enrollment
+  )));
+  assert!(fails(channel::open(&d2, &sealed, &secret, &rand32())));
+  let d3 = DeviceKey::generate(&mut OsRng);
+  assert!(fails(channel::open(&d3, &sealed, &secret, &enrollment)));
+  // The sender cannot open its own box either (the direction is in the key).
+  assert!(channel::open(&d1, &sealed, &secret, &enrollment).is_err());
+  // Re-labelled with another sender (the server swaps the field).
+  let relabelled = SealedBox::from_parts(
+    SEALED_BOX_VERSION,
+    d3.public_key().to_bytes(),
+    sealed.ciphertext().to_vec(),
+  )
+  .unwrap();
+  assert!(fails(channel::open(&d2, &relabelled, &secret, &enrollment)));
+  // Any changed byte.
+  for i in [0, 4, 5, 6, 40, sealed.ciphertext().len() - 1] {
+    let mut bytes = sealed.ciphertext().to_vec();
+    bytes[i] ^= 1;
+    let tampered =
+      SealedBox::from_parts(SEALED_BOX_VERSION, d1.public_key().to_bytes(), bytes).unwrap();
+    assert!(
+      fails(channel::open(&d2, &tampered, &secret, &enrollment)),
+      "{i}"
+    );
+  }
+  // Version, size, empty plaintext, a box to oneself.
+  assert!(SealedBox::from_parts(2, d1.public_key().to_bytes(), vec![1]).is_err());
+  assert!(
+    SealedBox::from_parts(
+      SEALED_BOX_VERSION,
+      d1.public_key().to_bytes(),
+      vec![0; channel::MAX_SEALED_LEN + 1]
+    )
+    .is_err()
+  );
+  assert!(channel::seal(&d1, d2.public_key(), &secret, &enrollment, b"", &mut OsRng).is_err());
+  assert!(channel::seal(&d1, d1.public_key(), &secret, &enrollment, b"x", &mut OsRng).is_err());
+  let max = vec![7; channel::MAX_SEALED_PLAINTEXT];
+  let big = channel::seal(&d1, d2.public_key(), &secret, &enrollment, &max, &mut OsRng).unwrap();
+  assert!(big.ciphertext().len() <= channel::MAX_SEALED_LEN);
+  let too_big = vec![7; channel::MAX_SEALED_PLAINTEXT + 1];
+  assert!(
+    channel::seal(
+      &d1,
+      d2.public_key(),
+      &secret,
+      &enrollment,
+      &too_big,
+      &mut OsRng
+    )
+    .is_err()
+  );
+}
+
+/// D1's side of one reshare for D2, up to the bundle the server stores:
+/// returns (sealed `ForNewDevice`, `ServerToNewDevice` bytes, the server's
+/// pending record, the context).
+struct Bundle {
+  sealed: SealedBox,
+  from_server: Zeroizing<Vec<u8>>,
+  enrollment: ServerEnrollment,
+  ctx: EnrollmentContext,
+}
+
+fn bundle(
+  account: [u8; 32],
+  d1_key: &DeviceKey,
+  (d1, s1): (&PairShare, &PairShare),
+  d2_key: PublicKey,
+  secret: &PairingSecret,
+) -> Bundle {
+  let known = known_for(d1, &[]);
+  let ctx = EnrollmentContext {
+    account,
+    purpose: d1.purpose(),
+    group_key: d1.public_key(),
+    source_pair: d1.pair_id(),
+    enrollment_id: rand32(),
+    new_device_key: d2_key,
+    known_shares: reshare::known_shares_digest(&known).unwrap(),
+  };
+  let (state, commitment) = reshare::server_commit(s1, &ctx, &known, &mut OsRng).unwrap();
+  let (for_new, for_server) =
+    reshare::device_start(d1, &ctx, commitment, &known, &mut OsRng).unwrap();
+  let sealed = channel::seal(
+    d1_key,
+    d2_key,
+    secret,
+    &ctx.enrollment_id,
+    &for_new.to_bytes().unwrap(),
+    &mut OsRng,
+  )
+  .unwrap();
+  let (enrollment, to_new) = reshare::server_respond(s1, state, for_server).unwrap();
+  Bundle {
+    sealed,
+    from_server: to_new.to_bytes().unwrap(),
+    enrollment,
+    ctx,
+  }
+}
+
+/// The whole pairing: D2 shows its key and secret, D1 seals A and B, D2's
+/// session opens both, stores them, and the pairs activate and sign.
+#[test]
+fn a_new_device_pairs_for_both_keys() {
+  let account = rand32();
+  let (a_dev, a_srv) = dkg_pair(KeyPurpose::User);
+  let (b_dev, b_srv) = dkg_pair(KeyPurpose::Signer);
+  let k1 = DeviceKey::generate(&mut OsRng);
+  let k2 = DeviceKey::generate(&mut OsRng);
+  let mut session = PairingSession::new(&k2, &mut OsRng);
+  // The QR code carries the secret to D1.
+  let scanned = PairingSecret::from_bytes(session.pairing_secret().to_bytes());
+
+  let mut a = bundle(account, &k1, (&a_dev, &a_srv), k2.public_key(), &scanned);
+  let mut b = bundle(account, &k1, (&b_dev, &b_srv), k2.public_key(), &scanned);
+
+  let opened_a = session
+    .open_bundle(
+      &k2,
+      a.ctx.enrollment_id,
+      KeyPurpose::User,
+      &a.sealed,
+      &a.from_server,
+    )
+    .unwrap();
+  // A retry of the same bundle gives the same pair.
+  let again = session
+    .open_bundle(
+      &k2,
+      a.ctx.enrollment_id,
+      KeyPurpose::User,
+      &a.sealed,
+      &a.from_server,
+    )
+    .unwrap();
+  assert_eq!(again.share.pair_id(), opened_a.share.pair_id());
+  let opened_b = session
+    .open_bundle(
+      &k2,
+      b.ctx.enrollment_id,
+      KeyPurpose::Signer,
+      &b.sealed,
+      &b.from_server,
+    )
+    .unwrap();
+  assert_eq!(opened_a.sender, k1.public_key());
+  assert_eq!(opened_b.sender, k1.public_key());
+  assert_eq!(opened_a.context.account, account);
+  assert_eq!(opened_a.share.public_key(), a_dev.public_key());
+
+  let a_new = super::activate_and_store(
+    &mut a.enrollment,
+    &opened_a.share,
+    &opened_a.binding,
+    &registry(),
+  )
+  .unwrap();
+  let b_new = super::activate_and_store(
+    &mut b.enrollment,
+    &opened_b.share,
+    &opened_b.binding,
+    &registry(),
+  )
+  .unwrap();
+  assert!(nostr_verify(
+    &sign_with(&opened_a.share, &a_new, &note(a_dev.public_key(), "paired")).unwrap()
+  ));
+  assert!(nostr_verify(
+    &sign_with(&opened_b.share, &b_new, &nip46(b_dev.public_key())).unwrap()
+  ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn the_session_checks_d1s_context_before_finishing() {
+  let account = rand32();
+  let (a_dev, a_srv) = dkg_pair(KeyPurpose::User);
+  let (b_dev, b_srv) = dkg_pair(KeyPurpose::Signer);
+  let k1 = DeviceKey::generate(&mut OsRng);
+  let k2 = DeviceKey::generate(&mut OsRng);
+  let mut session = PairingSession::new(&k2, &mut OsRng);
+  let secret = PairingSecret::from_bytes(session.pairing_secret().to_bytes());
+  let a = bundle(account, &k1, (&a_dev, &a_srv), k2.public_key(), &secret);
+
+  let open = |s: &mut PairingSession, key: &DeviceKey, id: [u8; 32], purpose, b: &Bundle| {
+    s.open_bundle(key, id, purpose, &b.sealed, &b.from_server)
+  };
+  // Another enrollment id than the listing gave, or the other purpose.
+  assert!(open(&mut session, &k2, rand32(), KeyPurpose::User, &a).is_err());
+  assert!(matches!(
+    open(
+      &mut session,
+      &k2,
+      a.ctx.enrollment_id,
+      KeyPurpose::Signer,
+      &a
+    ),
+    Err(Error::Channel("bundle is for the other key"))
+  ));
+  // Another device key than the session's.
+  let k3 = DeviceKey::generate(&mut OsRng);
+  assert!(matches!(
+    open(&mut session, &k3, a.ctx.enrollment_id, KeyPurpose::User, &a),
+    Err(Error::Channel("not this session's device key"))
+  ));
+  // A box sealed with another pairing secret (someone who did not scan the
+  // code), even for this device key.
+  let stranger = bundle(
+    account,
+    &k1,
+    (&a_dev, &a_srv),
+    k2.public_key(),
+    &PairingSecret::generate(&mut OsRng),
+  );
+  assert!(
+    open(
+      &mut session,
+      &k2,
+      stranger.ctx.enrollment_id,
+      KeyPurpose::User,
+      &stranger
+    )
+    .is_err()
+  );
+  // A bundle D1 built for another device, sealed to this one.
+  let k4 = DeviceKey::generate(&mut OsRng);
+  let misdirected = {
+    let mut b = bundle(account, &k1, (&a_dev, &a_srv), k4.public_key(), &secret);
+    // D1 seals the (k4) context to k2 instead.
+    let known = known_for(&a_dev, &[]);
+    let (state, commitment) = reshare::server_commit(&a_srv, &b.ctx, &known, &mut OsRng).unwrap();
+    let (for_new, _for_server) =
+      reshare::device_start(&a_dev, &b.ctx, commitment, &known, &mut OsRng).unwrap();
+    drop(state);
+    b.sealed = channel::seal(
+      &k1,
+      k2.public_key(),
+      &secret,
+      &b.ctx.enrollment_id,
+      &for_new.to_bytes().unwrap(),
+      &mut OsRng,
+    )
+    .unwrap();
+    b
+  };
+  assert!(matches!(
+    open(
+      &mut session,
+      &k2,
+      misdirected.ctx.enrollment_id,
+      KeyPurpose::User,
+      &misdirected
+    ),
+    Err(Error::Channel("bundle is for another device"))
+  ));
+  // Nothing was accepted so far: the genuine A opens.
+  open(&mut session, &k2, a.ctx.enrollment_id, KeyPurpose::User, &a).unwrap();
+  // B from another sender (someone else who learned the secret), or for
+  // another account, is refused after A.
+  let k5 = DeviceKey::generate(&mut OsRng);
+  let other_sender = bundle(account, &k5, (&b_dev, &b_srv), k2.public_key(), &secret);
+  assert!(matches!(
+    open(
+      &mut session,
+      &k2,
+      other_sender.ctx.enrollment_id,
+      KeyPurpose::Signer,
+      &other_sender
+    ),
+    Err(Error::Channel(_))
+  ));
+  let other_account = bundle(rand32(), &k1, (&b_dev, &b_srv), k2.public_key(), &secret);
+  assert!(matches!(
+    open(
+      &mut session,
+      &k2,
+      other_account.ctx.enrollment_id,
+      KeyPurpose::Signer,
+      &other_account
+    ),
+    Err(Error::Channel(_))
+  ));
+  // A second, different enrollment for A is refused.
+  let second_a = bundle(account, &k1, (&a_dev, &a_srv), k2.public_key(), &secret);
+  assert!(matches!(
+    open(
+      &mut session,
+      &k2,
+      second_a.ctx.enrollment_id,
+      KeyPurpose::User,
+      &second_a
+    ),
+    Err(Error::Channel("one enrollment per key in a pairing"))
+  ));
+  // The genuine B still opens.
+  let b = bundle(account, &k1, (&b_dev, &b_srv), k2.public_key(), &secret);
+  open(
+    &mut session,
+    &k2,
+    b.ctx.enrollment_id,
+    KeyPurpose::Signer,
+    &b,
+  )
+  .unwrap();
+  // Debug never shows the secret.
+  let shown = format!("{session:?} {:?}", session.pairing_secret());
+  assert!(!shown.contains(&hex::encode(*session.pairing_secret().to_bytes())));
+}

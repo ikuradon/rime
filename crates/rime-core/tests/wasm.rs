@@ -19,11 +19,19 @@ use wasm_bindgen_test::wasm_bindgen_test;
 
 fn dkg_pair(purpose: KeyPurpose) -> (PairShare, PairShare) {
   let mut rng = OsRng;
-  let (d1, dr1) = dkg::part1(purpose, Role::Device, &mut rng).unwrap();
-  let (s1, sr1) = dkg::part1(purpose, Role::Server, &mut rng).unwrap();
+  let ctx = dkg::DkgContext {
+    account: [1; 32],
+    enrollment_id: [2; 32],
+    purpose,
+  };
+  let (d1, dr1) = dkg::part1(&ctx, Role::Device, &mut rng).unwrap();
+  let (s1, sr1) = dkg::part1(&ctx, Role::Server, &mut rng).unwrap();
   let (d2, dr2) = dkg::part2(d1, &sr1).unwrap();
   let (s2, sr2) = dkg::part2(s1, &dr1).unwrap();
-  (dkg::part3(d2, &sr2).unwrap(), dkg::part3(s2, &dr2).unwrap())
+  let device = dkg::part3(d2, &sr2).unwrap();
+  let mut enrollment = dkg::server_part3(s2, &dr2).unwrap();
+  let server = check_and_activate(&mut enrollment, &device.share, &device.binding);
+  (device.share, server)
 }
 
 fn sign_with(
@@ -243,4 +251,109 @@ fn import_an_nsec_and_add_a_device() {
   assert!(bip340_ok(
     &sign_with(&d2, &s2, &note(d1.public_key())).unwrap()
   ));
+}
+
+#[wasm_bindgen_test]
+fn device_keys_boxes_and_persisted_nonces() {
+  use rime_core::wire::Wire;
+  use rime_core::{channel, device_key, persist};
+
+  // Request signature and its check.
+  let key = device_key::DeviceKey::generate(&mut OsRng);
+  let hex_key = device_key::key_hex(key.public_key());
+  let nonce = device_key::request_nonce(&mut OsRng);
+  let req = rime_api::auth::RequestToSign {
+    origin: "https://rime.example",
+    method: "GET",
+    target: "/v1/devices",
+    body: b"",
+    key: &hex_key,
+    ts: 1_790_000_000,
+    nonce: &nonce,
+  };
+  let auth = key.sign_request(&req, &mut OsRng).unwrap();
+  let who =
+    device_key::verify_request(&auth, "https://rime.example", "GET", "/v1/devices", b"").unwrap();
+  assert_eq!(who, key.public_key());
+  let stored = key.export_secret();
+  let back = device_key::DeviceKey::import_secret(&stored).unwrap();
+  assert_eq!(back.public_key(), key.public_key());
+
+  // A box between two device keys.
+  let other = device_key::DeviceKey::generate(&mut OsRng);
+  let secret = channel::PairingSecret::generate(&mut OsRng);
+  let sealed = channel::seal(
+    &key,
+    other.public_key(),
+    &secret,
+    &[9; 32],
+    b"hi",
+    &mut OsRng,
+  )
+  .unwrap();
+  assert_eq!(
+    channel::open(&other, &sealed, &secret, &[9; 32])
+      .unwrap()
+      .as_slice(),
+    b"hi"
+  );
+
+  // A DKG whose server record is persisted without its nonce.
+  let ctx = dkg::DkgContext {
+    account: [5; 32],
+    enrollment_id: [6; 32],
+    purpose: KeyPurpose::User,
+  };
+  let (d1, dr1) = dkg::part1(&ctx, Role::Device, &mut OsRng).unwrap();
+  let (s1, sr1) = dkg::part1(&ctx, Role::Server, &mut OsRng).unwrap();
+  let (d2, dr2) = dkg::part2(
+    d1,
+    &dkg::Round1Package::from_bytes(&sr1.to_bytes().unwrap()).unwrap(),
+  )
+  .unwrap();
+  let (s2, sr2) = dkg::part2(s1, &dr1).unwrap();
+  let device = dkg::part3(d2, &sr2).unwrap();
+  let mut record = dkg::server_part3(s2, &dr2).unwrap();
+  let reshare::IssuedChallenge::Check { challenge, nonce } = record
+    .issue_storage_challenge(&NoRecords, [7; 32], &mut OsRng)
+    .unwrap()
+  else {
+    panic!("pending");
+  };
+  let mut record = reshare::ServerEnrollment::from_bytes(&record.to_bytes().unwrap()).unwrap();
+  let mut store = Slots(Vec::new());
+  let check = storage_check::store_and_respond(
+    &device.share,
+    &mut store,
+    &device.binding,
+    &challenge,
+    &mut OsRng,
+  )
+  .unwrap();
+  let consumed = persist::PersistedCheckNonce::open(nonce.as_bytes(), &[6; 32], &[7; 32]).unwrap();
+  let reshare::Activation::Prepared(prepared) =
+    record.activate_with(&check, consumed, &NoRecords).unwrap()
+  else {
+    panic!("pending");
+  };
+  let server = record.mark_stored(*prepared).unwrap();
+
+  // A's signature from the id only, checked by the device.
+  let event = note(device.share.public_key());
+  let (stored, sc) = persist::commit_for_job(&server, [5; 32], [8; 32], 1, &mut OsRng).unwrap();
+  let (dn, dc) = sign::commit(&device.share, &mut OsRng);
+  let ds = sign::sign_event(&device.share, dn, &event, &dc, &sc).unwrap();
+  let binding = persist::SignNonceBinding {
+    account: [5; 32],
+    pair: server.pair_id(),
+    purpose: KeyPurpose::User,
+    job_id: [8; 32],
+    fence: 1,
+  };
+  let opened = persist::PersistedSignNonce::open(stored.as_bytes(), &binding).unwrap();
+  let ss = sign::sign_event_id(&server, opened, &event.id(), &dc, &sc).unwrap();
+  let sig = sign::aggregate_id(&server, &event.id(), &dc, &sc, &ds, &ss).unwrap();
+  let signed =
+    rime_core::verify_signature(&event, device.share.public_key(), event.id(), sig).unwrap();
+  assert!(bip340_ok(&signed));
 }

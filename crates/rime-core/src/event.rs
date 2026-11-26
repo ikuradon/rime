@@ -1,7 +1,10 @@
 //! Nostr events (NIP-01): the only thing Rime signs.
 
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
+use crate::device_key;
+use crate::error::{Error, Result};
 use crate::share::PublicKey;
 
 /// NIP-46 request/response kind; the only kind key B may sign.
@@ -71,4 +74,51 @@ impl SignedEvent {
     })
     .to_string()
   }
+}
+
+impl SignedEvent {
+  /// Checks this event as signed by `expected` (U1-f): the author is
+  /// `expected`, the id is the NIP-01 id of the content (recomputed here,
+  /// not taken from the event), and `sig` is a valid BIP-340 signature over
+  /// that id by `expected`.
+  ///
+  /// # Errors
+  ///
+  /// [`Error::Policy`] for another author, [`Error::InvalidSignature`] for an
+  /// id that does not match or a signature that does not verify.
+  pub fn verify(&self, expected: PublicKey) -> Result<()> {
+    if self.event.pubkey != expected {
+      return Err(Error::Policy("event is not by the expected key"));
+    }
+    if !bool::from(self.event.id().ct_eq(&self.id)) {
+      return Err(Error::InvalidSignature);
+    }
+    device_key::verify_digest(expected, &self.id, &self.sig)
+  }
+}
+
+/// A signature fixed by an earlier lease of a job (`JobProgress`'s
+/// `user_signature`, `docs/architecture.md` 4.4.3), checked against the
+/// event the device itself decrypted from the request: the id the server
+/// reports must be **this** event's id, and the signature must verify
+/// under `expected` (A). Returns the signed event to answer with.
+///
+/// # Errors
+///
+/// As [`SignedEvent::verify`]; an id that is not this event's is
+/// [`Error::InvalidSignature`] (a signature A made over some other id is
+/// never used).
+pub fn verify_signature(
+  event: &UnsignedEvent,
+  expected: PublicKey,
+  event_id: [u8; 32],
+  sig: [u8; 64],
+) -> Result<SignedEvent> {
+  let signed = SignedEvent {
+    event: event.clone(),
+    id: event_id,
+    sig,
+  };
+  signed.verify(expected)?;
+  Ok(signed)
 }

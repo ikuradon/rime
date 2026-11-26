@@ -80,9 +80,10 @@ fn bad_partials_are_rejected() {
   let bytes = good.to_bytes().unwrap();
 
   // Partial point shifted by G.
-  let shifted = point::decode_point(&bytes[..33]).unwrap() + ProjectivePoint::GENERATOR;
-  let mut tampered = point::encode_point(&shifted).unwrap().to_vec();
-  tampered.extend_from_slice(&bytes[33..]);
+  let shifted = point::decode_point(&bytes[6..39]).unwrap() + ProjectivePoint::GENERATOR;
+  let mut tampered = bytes[..6].to_vec();
+  tampered.extend_from_slice(&point::encode_point(&shifted).unwrap());
+  tampered.extend_from_slice(&bytes[39..]);
   let tampered = ecdh::Partial::from_bytes(peer, &tampered).unwrap();
   assert!(matches!(
     ecdh::device_complete(&dev, peer, &tampered),
