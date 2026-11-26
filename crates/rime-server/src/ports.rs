@@ -60,7 +60,11 @@ pub fn inbox(capacity: usize) -> (InboxSender, Inbox) {
 /// side's knowledge, for the relay's reserved intake for known clients
 /// (Issue #6). Like [`SignerKeys`], lookups run synchronously on the relay's
 /// tasks, so serve them from an in-memory snapshot that the NIP-46 side
-/// refreshes when sessions start or end.
+/// refreshes when sessions start or end. Sessions start and end only on
+/// the device's word (the server cannot read `connect`): an approved
+/// `connect` answer carrying `SessionUpdate::begin`, or `POST /v1/sessions`
+/// and `/v1/sessions/end` (`docs/architecture.md` 4.4.7). The snapshot is
+/// updated after those commit and rebuilt from the stored rows at startup.
 pub trait KnownClients: Send + Sync {
   /// Whether `client` has an established session with `signer`.
   fn is_known(&self, signer: &PublicKey, client: &PublicKey) -> bool;

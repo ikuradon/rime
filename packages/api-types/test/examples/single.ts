@@ -115,6 +115,24 @@ export const single = {
     session: { relays: ["wss://relay.example"], end: "logout" },
   } satisfies api.JobCompletion,
   JobCompleted: { event_id: id } satisfies api.JobCompleted,
+  StartSessionRequest: {
+    op_id: id,
+    account_id: id,
+    client_key: k3,
+  } satisfies api.StartSessionRequest,
+  EndSessionRequest: {
+    op_id: id,
+    account_id: id,
+    client_key: k3,
+    end: "block",
+  } satisfies api.EndSessionRequest,
+  ClientSession: {
+    client_key: k3,
+    signer_key: k2,
+    state: "known",
+    updated_at: 1_790_000_000,
+    updated_by: k1,
+  } satisfies api.ClientSession,
   JobRelease: { lease } satisfies api.JobRelease,
   PutPushSubscription: {
     subscription: {
@@ -175,4 +193,12 @@ export const extra = {
     user_pair: pair,
     progress: { user_event: signed, ecdh_peer: k3 },
   } satisfies api.JobClaim,
+  // An approved `connect`: `begin`, and never `end` with it.
+  "JobCompletion.begin": {
+    lease,
+    response: { ...unsigned, pubkey: k2, kind: 24_133, tags: [["p", k3]] },
+    device_commitment: blob,
+    signature_share: blob,
+    session: { begin: {} },
+  } satisfies api.JobCompletion,
 };

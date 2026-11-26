@@ -20,12 +20,13 @@ use std::fs;
 use std::path::PathBuf;
 
 use rime_api::{
-  ApiError, CreateAccountRequest, CreateAccountResponse, DeviceKind, DeviceList, DeviceState,
-  EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart, EnrollmentTicket, ErrorCode,
-  JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobRelease, JobStep, JobStepReply,
-  KeyPurpose, NewDeviceBundle, PairState, PairingInvite, PendingEnrollments, PushMessage,
-  PutPushSubscription, Registration, RevocationNotice, RevokeDeviceResponse, ServerInfo,
-  SessionEnd, StartEnrollmentRequest,
+  ApiError, ClientSession, ClientState, CreateAccountRequest, CreateAccountResponse, DeviceKind,
+  DeviceList, DeviceState, EndSessionRequest, EnrollmentMessage, EnrollmentReply, EnrollmentSpec,
+  EnrollmentStart, EnrollmentTicket, ErrorCode, JobClaim, JobClaimRequest, JobCompleted,
+  JobCompletion, JobRelease, JobStep, JobStepReply, KeyPurpose, NewDeviceBundle, PairState,
+  PairingInvite, PendingEnrollments, PushMessage, PutPushSubscription, Registration,
+  RevocationNotice, RevokeDeviceResponse, ServerInfo, SessionEnd, StartEnrollmentRequest,
+  StartSessionRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -164,6 +165,10 @@ fn singles(c: &mut Checker) {
   c.single::<JobClaimRequest>("JobClaimRequest");
   c.both::<JobClaim>("JobClaim");
   c.parse::<JobClaim>("JobClaim.after_sign.json");
+  c.parse::<JobCompletion>("JobCompletion.begin.json");
+  c.single::<StartSessionRequest>("StartSessionRequest");
+  c.single::<EndSessionRequest>("EndSessionRequest");
+  c.single::<ClientSession>("ClientSession");
   c.both::<JobCompletion>("JobCompletion");
   c.single::<JobCompleted>("JobCompleted");
   c.single::<JobRelease>("JobRelease");
@@ -236,6 +241,14 @@ fn enums(c: &mut Checker) {
     }),
   );
   c.all("SessionEnd", &every!(SessionEnd { Logout, Block }));
+  c.all(
+    "ClientState",
+    &every!(ClientState {
+      Known,
+      LoggedOut,
+      Blocked
+    }),
+  );
   c.all(
     "ErrorCode",
     &every!(ErrorCode {
@@ -340,6 +353,28 @@ fn job_claims_are_consistent() {
   neither.user_commitment = None;
   neither.progress.user_event = None;
   assert!(neither.check_consistent().is_err());
+}
+
+/// The positive `JobCompletion` files never begin and end a session at once,
+/// and the check refuses that combination.
+#[test]
+fn session_updates_are_consistent() {
+  let read = |name: &str| -> JobCompletion {
+    serde_json::from_str(&fs::read_to_string(dir().join(name)).unwrap()).unwrap()
+  };
+  for name in [
+    "JobCompletion.json",
+    "JobCompletion.minimal.json",
+    "JobCompletion.begin.json",
+  ] {
+    if let Some(session) = &read(name).session {
+      assert_eq!(session.check_consistent(), Ok(()), "{name}");
+    }
+  }
+  let mut both = read("JobCompletion.begin.json").session.unwrap();
+  both.end = read("JobCompletion.json").session.unwrap().end;
+  assert!(both.end.is_some());
+  assert!(both.check_consistent().is_err());
 }
 
 /// The shape rules the fixtures rely on: unknown fields, unknown tags,

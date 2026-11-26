@@ -240,6 +240,18 @@ pub struct SessionUpdate {
     deserialize_with = "crate::encoding::no_null"
   )]
   pub relays: Option<Vec<String>>,
+  /// This response approves the request's `connect`: the server records the
+  /// job's client (the request event's `pubkey`) as known for the job's B,
+  /// in the same transaction that completes the job. Sent only when the
+  /// user (or the device's policy) approved the connection; an error
+  /// answer, or an answer to any other method, never carries it. With
+  /// `end` in the same update, `bad_request`.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub begin: Option<SessionBegin>,
   /// The session ends with this response.
   #[serde(
     default,
@@ -248,6 +260,28 @@ pub struct SessionUpdate {
   )]
   pub end: Option<SessionEnd>,
 }
+
+impl SessionUpdate {
+  /// `begin` and `end` exclude each other (the server refuses both with
+  /// `bad_request`).
+  ///
+  /// # Errors
+  ///
+  /// A static description of the inconsistency.
+  pub fn check_consistent(&self) -> Result<(), &'static str> {
+    if self.begin.is_some() && self.end.is_some() {
+      Err("a session cannot begin and end in one answer")
+    } else {
+      Ok(())
+    }
+  }
+}
+
+/// Marker for [`SessionUpdate::begin`] (`{}`): the client is the job's, so
+/// there is nothing to name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionBegin {}
 
 /// How a session ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

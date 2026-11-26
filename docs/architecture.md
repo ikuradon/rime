@@ -4,7 +4,7 @@
 - 目的: NIP-46 の処理、Web Push、WebApp の画面、Service Worker の自動署名、内蔵 Relay を別々のワーカーが並行して作れる
   よう、部品の境目を文書と型で決める。**後続のワーカーはこの文書だけ読めば作業を始められる**ことを目標にした（暗号の
   詳細は [`crypto-spike.md`](crypto-spike.md) と [`nsec-import.md`](nsec-import.md)）。
-- PR #5 の Codex レビュー（重要 1〜12・軽微）と再レビュー（重要 1〜7・軽微）、再々レビュー（重要 1〜3・軽微）、4 回目のレビュー（重要 1〜3）を反映した。オーナーの判断待ちの 3 点（9.2）は両案を書き、確定していない。
+- PR #5 の Codex レビュー（重要 1〜12・軽微）と再レビュー（重要 1〜7・軽微）、再々レビュー（重要 1〜3・軽微）、4 回目のレビュー（重要 1〜3）、main 取り込み後のレビュー（重要 1・軽微）を反映した。オーナーの判断待ちの 3 点（9.2）は両案を書き、確定していない。
 - この PR で入れたコード（中身の実装は最小限）:
   - `crates/rime-api`: WebApp とサーバ間の JSON の型（Rust、serde）と、要求の署名の正規形（`auth.rs`）。
   - `packages/api-types`: 同じ型の TypeScript 版と、ずれを検出するフィクスチャ（`fixtures/` の正例・負例）、要求の
@@ -408,6 +408,8 @@ API の一覧:
 | `POST /v1/jobs/{job_id}/steps`                | リースを持つ端末         | `JobStep` → `JobStepReply`                       |
 | `POST /v1/jobs/{job_id}/complete`             | リースを持つ端末         | `JobCompletion` → `JobCompleted`                 |
 | `POST /v1/jobs/{job_id}/release`              | リースを持つ端末         | `JobRelease` → 204                               |
+| `POST /v1/sessions`                           | 現役の端末               | `StartSessionRequest` → `ClientSession`          |
+| `POST /v1/sessions/end`                       | 現役の端末               | `EndSessionRequest` → `ClientSession`            |
 | `GET /relay`（WebSocket）                     | Nostr クライアント       | NIP-01（kind 24133 のみ）                        |
 
 ### 4.2 アカウント作成と最初の鍵
@@ -612,6 +614,42 @@ sequenceDiagram
 - 恒久的な拒否は別（`SessionUpdate.end = block`）: 利用者がクライアントを拒否したとき。サーバはそのクライアントのイベントを
   ジョブにせず捨てる。解除は端末の設定から（U3 の API、型は U7 と決める）。
 
+#### 4.4.7 既知のクライアント（`KnownClients` の更新）
+
+サーバは `connect` を読めない（B も分割）ので、どのクライアント（C）を利用者が承認したかは**端末が知らせる**。サーバが
+知るのは C の公開鍵だけで、要求の中身は知らないまま。既知かどうかは内蔵 Relay の予約枠（Issue #6）にだけ使い、権限には
+使わない（どの要求も端末が判断する）。
+
+- **記録**: サーバはアカウント（B）とクライアント（C）の組ごとに一行を持つ（`ClientSession`: 状態 `known`・
+  `logged_out`・`blocked`、最後に変えた時刻と端末）。`KnownClients::is_known(B, C)` は `known` の行だけを真にする。
+  スナップショットは行の確定（コミット）の後に更新し、起動時は確定済みの行から作り直す。
+- **ジョブの中で**（承認した `connect` の応答）: 端末は `JobCompletion.session.begin = {}` を付ける。サーバは C を**そのジョブの
+  要求イベントの `pubkey`**、B をジョブの B から決め（端末が任意の C を名指しできない）、ジョブの完了と**同じトランザクション**で
+  `known` にする。`connect` を拒否した応答・未接続のクライアントへのエラー応答・ほかのメソッドの応答には `begin` を付けない
+  ので、応答が完了しただけでは既知にならない。`begin` と `end` を同時に付けたら `bad_request`
+  （`SessionUpdate::check_consistent`）。
+- **ジョブの外で**:
+  - `POST /v1/sessions`（`StartSessionRequest`）: 端末から始めた `nostrconnect://` の接続（クライアントの要求なしに端末が
+    `connect` の応答を送る）や、設定画面での承認のし直し。
+  - `POST /v1/sessions/end`（`EndSessionRequest`）: 設定画面での `logout`・`block`。
+  - どちらも端末鍵で署名した要求（4.1）で、`op_id` の規則（同じ `op_id`・同じ本文は保存した結果、違う本文は `conflict`）に
+    従う。同じ状態への変更（既知のものを始める、終わったものを終える）は何も変えず、今の状態を返す（冪等）。
+- **終了**: `logout`（応答の `session.end` か `EndSessionRequest`）は `logged_out` に、`block` は `blocked` にし、どちらも既知
+  から外す（予約枠を使えなくなる）。`logged_out` のクライアントのイベントは配送を続け、後の `connect` の承認で `known` に
+  戻る。`blocked` は配送もしない（4.4.6）。
+- **認可**:
+  - 送れるのはそのアカウントの**現役の端末だけ**。登録中の端末・失効猶予中のキット・失効した端末（4.1 の表）は `forbidden`。
+    失効した端末が失効の前に送った通知はそのまま残る（既知かどうかは予約枠にしか効かないので、利用者が設定画面で
+    見直せればよい。行には最後に変えた端末を残す）。
+  - `account_id` は認証した端末のアカウントと一致しなければ `forbidden`。ジョブの中の `begin` は、そのジョブの B の
+    アカウントの端末でなければ使えない（リースの持ち主の照合で決まる）。
+  - **他のアカウントの C**: 行は `(B, C)` ごとなので、同じ公開鍵の C がアカウント X で既知でも、アカウント Y では既知に
+    ならない。ある端末の通知はほかのアカウントの行に触れない。
+- **上限**: アカウントあたりの `known` の行は 256 まで（超えたら `rate_limited`。古い `logged_out` の行は期限で消す）。
+- 受け入れ試験（U5・U6）: 承認した `connect` の C だけが既知になり、拒否・エラー応答・ほかのメソッドの完了では既知に
+  ならないこと。`logout`・`block` の後は予約枠を使えないこと。再起動の後も既知の集合が同じこと。同じ C がほかの
+  アカウントで既知にならないこと。登録中・失効した端末の通知が拒否されること。同じ `op_id` の再送で状態が変わらないこと。
+
 ### 4.5 端末の追加（ペアリング、端末間の E2E 経路）
 
 ```mermaid
@@ -773,17 +811,17 @@ sequenceDiagram
 - NIP-04 の復号の失敗は種類を区別せず一つのエラー応答にする（パディングオラクル対策）。
 - 10 メソッド（[NIP-46](https://github.com/nostr-protocol/nips/blob/master/46.md)）:
 
-| メソッド                          | サーバへの追加の手順           | 備考                                                                                |
-| --------------------------------- | ------------------------------ | ----------------------------------------------------------------------------------- |
-| `connect`                         | なし                           | secret の照合（一回だけ消費）と承認                                                 |
-| `get_public_key`                  | なし                           | A を返す                                                                            |
-| `ping`                            | なし                           |                                                                                     |
-| `sign_event`                      | `sign_user_event`              | 署名済みイベントを結果に（ジョブに固定、4.4.3）                                     |
-| `nip44_encrypt` / `nip44_decrypt` | `ecdh_partial`（相手）         | A の `_rpc` API                                                                     |
-| `nip04_encrypt` / `nip04_decrypt` | `ecdh_partial`（相手）         | A の NIP-04                                                                         |
-| `switch_relays`                   | `prepare_relays`（候補の一覧） | `ready` の一覧か `null` を返す。一覧なら `session.relays`（旧 Relay に応答、4.4.6） |
-| `logout`                          | なし                           | ack の後に権限を消す（`session.end = logout`。配送は止めない）                      |
-| その他・将来のメソッド            | —                              | `error` 応答（unsupported）                                                         |
+| メソッド                          | サーバへの追加の手順           | 備考                                                                                     |
+| --------------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------- |
+| `connect`                         | なし                           | secret の照合（一回だけ消費）と承認。承認したら `session.begin`（C が既知になる、4.4.7） |
+| `get_public_key`                  | なし                           | A を返す                                                                                 |
+| `ping`                            | なし                           |                                                                                          |
+| `sign_event`                      | `sign_user_event`              | 署名済みイベントを結果に（ジョブに固定、4.4.3）                                          |
+| `nip44_encrypt` / `nip44_decrypt` | `ecdh_partial`（相手）         | A の `_rpc` API                                                                          |
+| `nip04_encrypt` / `nip04_decrypt` | `ecdh_partial`（相手）         | A の NIP-04                                                                              |
+| `switch_relays`                   | `prepare_relays`（候補の一覧） | `ready` の一覧か `null` を返す。一覧なら `session.relays`（旧 Relay に応答、4.4.6）      |
+| `logout`                          | なし                           | ack の後に権限を消す（`session.end = logout`。配送は止めない）                           |
+| その他・将来のメソッド            | —                              | `error` 応答（unsupported）                                                              |
 
 ## 6. サーバ内部の境目（内蔵 Relay・外部 Relay と NIP-46 ジョブ経路）
 
@@ -806,7 +844,8 @@ sequenceDiagram
   上限）を通して入れ、満杯なら捨てて数える（返す `OK` がない）。`RelayRequest` はまだ届いた Relay を持たないので、U6 が
   外部 Relay のプールと一緒に `RelayRef` を足す（それまではすべて `BuiltIn`）。
 - `KnownClients`（U5 が実装、U6 が使う）: `is_known(signer, client)`。B と接続済みのセッションを持つクライアントかを、
-  `SignerKeys` と同じく同期のスナップショットで答える。内蔵 Relay の既知クライアント用の予約枠（Issue #6、8 章の U6 の
+  `SignerKeys` と同じく同期のスナップショットで答える。更新の契機は端末の通知だけ（`SessionUpdate.begin`・`end`、
+  `POST /v1/sessions`・`/end`、4.4.7）。内蔵 Relay の既知クライアント用の予約枠（Issue #6、8 章の U6 の
   受け入れ条件）に使う。
 - `PushSender`（U4 が実装）: `send(PushTarget, PushMessage) -> oneshot::Receiver<PushOutcome>`。宛先は
   `PushTarget::Device`（その時点の購読を引く）か `PushTarget::Snapshot`（失効のトランザクションが、端末を無効にする前に
@@ -850,7 +889,10 @@ sequenceDiagram
   - キューは今のまま一本（`ports::inbox` の送り側を `router_with_relay` に渡す。変換のための二段目のキューを作らない）、
   - `publish` の `BuiltIn` を、#3 の `routes` と**共有した内部の配信ハンドル**（今の `Connections::forward`）につなぐ（今の
     `routes` は配信器を外に返さないので、返すように変える）、
-  - 外部 Relay のプールを足す（同じ検査を通し、`RelayRequest` に届いた Relay を足す）。
+  - 外部 Relay のプールを足す（同じ検査を通し、`RelayRequest` に届いた Relay を足す）。リプレイの記録・全体の受付の
+    上限・処理中の枠は `relay::Inbox` の**一つのインスタンス**が持つので、外部のプールは同じ送り側から別の `Inbox` を作らず、
+    内蔵 Relay と**同じ受付の状態を呼び出す**（今はそのインスタンスが内蔵 Relay の中で作られるので、外から渡せるように
+    する）。試験: 内蔵と外部の両方から届いた同じイベントが、ジョブの側に一件だけ渡ること。
     結合試験: Inbox が満杯のときクライアントが `OK false` を受けること、公開した応答を内蔵 Relay の購読者が受けること。
     NIP-46 のジョブ経路（U5）は `ports.rs` の型だけを見る。
 
@@ -899,7 +941,7 @@ sequenceDiagram
   - **既知クライアントの予約枠**（R2・重要）: 全体の受付のトークンバケットとは別に、`KnownClients` が既知と答える
     クライアント（B と接続済みのセッションを持つ C）用に予約した受付枠を設ける。未知の送信元には、送信元（IP のまとまり）
     ごとに公平に配分する（一つの送信元が全体の枠を使い切れない）。既知の判定は U5 のセッションの情報から作る
-    （`KnownClients` のスナップショット）。
+    （`KnownClients` のスナップショット、更新は 4.4.7 の端末の通知だけ）。
   - **滑らかな送り主ごとの上限**（M1・軽微）: 送り主・送信元ごとの 1 秒の固定窓をトークンバケットなどにし、毎秒 5 件以上を
     まとめて送る送り主の取りこぼしをなくす。
   - **回帰試験**: レビューの再現手順（攻撃者の接続 8 本・64 本のそれぞれで、既知の正当なクライアントの要求が全部受け付け

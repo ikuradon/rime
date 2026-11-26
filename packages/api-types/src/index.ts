@@ -27,3 +27,4 @@ export * from "./enrollment.ts";
 export * from "./event.ts";
 export * from "./job.ts";
 export * from "./push.ts";
+export * from "./session.ts";

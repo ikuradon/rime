@@ -126,4 +126,5 @@ export const enums = {
     revoked: true,
   } satisfies All<api.DeviceState>,
   SessionEnd: { logout: true, block: true } satisfies All<api.SessionEnd>,
+  ClientState: { known: true, logged_out: true, blocked: true } satisfies All<api.ClientState>,
 };

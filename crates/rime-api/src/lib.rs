@@ -35,6 +35,7 @@ mod job;
 mod pairing;
 mod push;
 mod server;
+mod session;
 
 pub use account::{
   CreateAccountRequest, CreateAccountResponse, DeviceInfo, DeviceKind, DeviceList, DeviceState,
@@ -49,11 +50,13 @@ pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use event::{NostrEvent, UnsignedNostrEvent};
 pub use job::{
   JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobProgress, JobRelease, JobStep,
-  JobStepReply, Lease, LeaseRef, MAX_PREPARE_RELAYS, Nip46Request, SessionEnd, SessionUpdate,
+  JobStepReply, Lease, LeaseRef, MAX_PREPARE_RELAYS, Nip46Request, SessionBegin, SessionEnd,
+  SessionUpdate,
 };
 pub use pairing::{PAIRING_URI_PREFIX, PairingInvite, SealedBox};
 pub use push::{PushKeys, PushMessage, PutPushSubscription, WebPushSubscription};
 pub use server::{Registration, ServerInfo};
+pub use session::{ClientSession, ClientState, EndSessionRequest, StartSessionRequest};
 
 /// Version of the HTTP API; every path starts with `/v{API_VERSION}`.
 pub const API_VERSION: u32 = 1;

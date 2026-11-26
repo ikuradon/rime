@@ -83,8 +83,16 @@ export interface SessionUpdate {
    * list; this response still goes to the request's relays.
    */
   relays?: string[];
+  /**
+   * Only on an approved `connect` answer: the job's client becomes known (in the same
+   * transaction as the completion). Never together with `end`.
+   */
+  begin?: SessionBegin;
   end?: SessionEnd;
 }
+
+/** Marker for `SessionUpdate.begin`: the client is the job's. */
+export type SessionBegin = Record<string, never>;
 
 /** `logout`: permissions dropped, events still delivered. `block`: events dropped. */
 export type SessionEnd = "logout" | "block";
