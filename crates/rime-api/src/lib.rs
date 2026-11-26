@@ -26,6 +26,7 @@
 //! must never be logged.
 
 mod account;
+pub mod auth;
 mod encoding;
 mod enrollment;
 mod error;
@@ -36,19 +37,19 @@ mod push;
 mod server;
 
 pub use account::{
-  CreateAccountRequest, CreateAccountResponse, DeviceInfo, DeviceKind, DeviceList, KeyPurpose,
-  PairInfo, PairState, RevokeDeviceResponse,
+  CreateAccountRequest, CreateAccountResponse, DeviceInfo, DeviceKind, DeviceList, DeviceState,
+  KeyPurpose, PairInfo, PairState, RevocationNotice, RevokeDeviceResponse,
 };
-pub use encoding::{B64, EncodingError, Hex, Hex32, Hex33, Hex64};
+pub use encoding::{B64, EncodingError, Hex, Hex32, Hex33, Hex64, no_null};
 pub use enrollment::{
-  EnrollmentMessage, EnrollmentReply, EnrollmentStart, EnrollmentTicket, NewDeviceBundle,
-  PendingEnrollment, PendingEnrollments, StartEnrollmentRequest,
+  EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart, EnrollmentTicket,
+  NewDeviceBundle, PendingEnrollment, PendingEnrollments, StartEnrollmentRequest,
 };
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use event::{NostrEvent, UnsignedNostrEvent};
 pub use job::{
-  JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobRelease, JobStep, JobStepReply, Lease,
-  LeaseRef, Nip46Request, SessionUpdate,
+  JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobProgress, JobRelease, JobStep,
+  JobStepReply, Lease, LeaseRef, Nip46Request, SessionEnd, SessionUpdate,
 };
 pub use pairing::{PAIRING_URI_PREFIX, PairingInvite, SealedBox};
 pub use push::{PushKeys, PushMessage, PutPushSubscription, WebPushSubscription};

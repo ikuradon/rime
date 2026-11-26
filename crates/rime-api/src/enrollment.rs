@@ -13,8 +13,21 @@ use crate::{B64, DeviceKind, Hex32, Hex33, KeyPurpose, SealedBox};
 /// `POST /v1/enrollments`: start an enrollment for the signing device's
 /// account.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartEnrollmentRequest {
+  /// Operation id chosen at random by the device (see
+  /// [`crate::CreateAccountRequest::op_id`]): a retry after a lost answer
+  /// gets the same ticket, a deliberate new enrollment with the same
+  /// content uses a new id and gets a new enrollment id.
+  pub op_id: Hex32,
+  /// What to enroll.
+  pub spec: EnrollmentSpec,
+}
+
+/// What an enrollment produces.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum StartEnrollmentRequest {
+pub enum EnrollmentSpec {
   /// New key A or B by DKG, on the first device (no pair of this purpose
   /// exists yet).
   Dkg {
@@ -112,9 +125,14 @@ pub enum EnrollmentMessage {
     /// `rime_core::reshare::ForNewDevice`, sealed to the new device.
     sealed_for_new_device: SealedBox,
   },
-  /// From the device that will hold the new pair: ask for a (new) storage
-  /// challenge. Also the retry after any failed check.
-  StorageChallenge {},
+  /// From the device that will hold the new pair: ask for a storage
+  /// challenge. A new `op_id` asks for a new challenge (also after a failed
+  /// check; it replaces the outstanding one); the same `op_id` gets the
+  /// same challenge again while it is outstanding (a lost answer).
+  StorageChallenge {
+    /// Operation id chosen by the device.
+    op_id: Hex32,
+  },
   /// From the device that will hold the new pair: the answer.
   StorageCheck {
     /// `rime_core::storage_check::StorageCheck`.

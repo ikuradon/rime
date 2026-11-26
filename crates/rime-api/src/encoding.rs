@@ -93,9 +93,12 @@ impl<const N: usize> fmt::Debug for Hex<N> {
   }
 }
 
-/// Opaque bytes as unpadded base64url (RFC 4648 §5). Used for `rime-core`
-/// messages; some of them are secret (see the field docs), so the `Debug`
-/// output only shows the length.
+/// Opaque bytes as unpadded, canonical base64url (RFC 4648 §5): no `=`,
+/// and the unused low bits of the last character are zero, so every byte
+/// string has exactly one accepted form (a lenient and a strict decoder
+/// accept the same strings). Used for `rime-core` messages; some of them are
+/// secret (see the field docs), so the `Debug` output only shows the length.
+/// Length limits per message are applied by the `rime-core` decoders (U1).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct B64(String);
@@ -117,14 +120,49 @@ impl TryFrom<String> for B64 {
     if s.len() % 4 == 1 {
       return Err(EncodingError("base64url has an impossible length"));
     }
-    if !s
-      .bytes()
-      .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    {
-      return Err(EncodingError("not unpadded base64url"));
+    let mut last = 0;
+    for c in s.bytes() {
+      last = sextet(c).ok_or(EncodingError("not unpadded base64url"))?;
+    }
+    // 2 characters carry 8 bits (4 unused), 3 carry 16 (2 unused).
+    let unused_mask = match s.len() % 4 {
+      2 => 0b1111,
+      3 => 0b11,
+      _ => 0,
+    };
+    if last & unused_mask != 0 {
+      return Err(EncodingError("base64url is not canonical"));
     }
     Ok(Self(s))
   }
+}
+
+/// Value of a base64url character.
+fn sextet(c: u8) -> Option<u8> {
+  match c {
+    b'A'..=b'Z' => Some(c - b'A'),
+    b'a'..=b'z' => Some(c - b'a' + 26),
+    b'0'..=b'9' => Some(c - b'0' + 52),
+    b'-' => Some(62),
+    b'_' => Some(63),
+    _ => None,
+  }
+}
+
+/// For optional fields: absent means `None`, but an explicit `null` is
+/// refused (use with `#[serde(default, deserialize_with = "...")]`). Senders
+/// leave optional fields out; accepting `null` too would let the two sides
+/// disagree on what a valid message is.
+///
+/// # Errors
+///
+/// Whatever `T` reports, including for `null`.
+pub fn no_null<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+  T: Deserialize<'de>,
+{
+  T::deserialize(de).map(Some)
 }
 
 impl From<B64> for String {
@@ -159,6 +197,12 @@ mod tests {
   fn base64url_refuses_padding_and_other_alphabets() {
     assert!(B64::try_from("AQID".to_owned()).is_ok());
     assert!(B64::try_from("-_8".to_owned()).is_ok());
+    assert!(B64::try_from("AA".to_owned()).is_ok());
+    // Non-zero unused bits: "AB" and "AAB" decode to the same bytes as "AA"
+    // and "AAA" in a lenient decoder.
+    assert!(B64::try_from("AB".to_owned()).is_err());
+    assert!(B64::try_from("AAB".to_owned()).is_err());
+    assert!(B64::try_from("AAE".to_owned()).is_ok());
     assert!(B64::try_from("AQ==".to_owned()).is_err());
     assert!(B64::try_from("+/8".to_owned()).is_err());
     assert!(B64::try_from("A".to_owned()).is_err());

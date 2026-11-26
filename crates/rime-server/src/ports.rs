@@ -41,8 +41,17 @@ pub type InboxSender = mpsc::Sender<Inbound>;
 /// Receiving half, held by the NIP-46 side.
 pub type Inbox = mpsc::Receiver<Inbound>;
 
-/// A bounded channel from the hub to the NIP-46 side. When it is full the
-/// hub drops new events (and counts them) rather than block relays.
+/// A bounded channel from the hub to the NIP-46 side. There is **one**
+/// queue between accepting an event and the job side:
+///
+/// - Built-in relay: it hands the event to this sender itself (`try_send`)
+///   and reports the result as the NIP-01 `OK` for that `EVENT`: queued →
+///   `OK true`; full or closed → `OK false "error: busy"`, so the client
+///   retries instead of believing a request was taken that never reaches
+///   a job. No second queue may sit between that `OK` and this inbox.
+/// - External relays: there is no `OK` to give back. When the inbox is full
+///   the hub drops the event and counts it (the client times out and
+///   retries).
 pub fn inbox(capacity: usize) -> (InboxSender, Inbox) {
   mpsc::channel(capacity)
 }
@@ -98,8 +107,13 @@ pub trait RelayHub: Send + Sync + 'static {
 pub enum PushOutcome {
   /// The push service accepted the message (201).
   Accepted,
-  /// The subscription is gone (404/410): the caller deletes it.
-  Gone,
+  /// The subscription that was sent to is gone (404/410). The caller
+  /// deletes it **only if** the stored subscription still has this version
+  /// (a device may have replaced it with `PUT` meanwhile).
+  Gone {
+    /// Version of the stored subscription the message went to.
+    subscription_version: u64,
+  },
   /// Anything else (rate limited, network, 5xx); the caller may retry
   /// with backoff.
   Failed,
@@ -107,10 +121,13 @@ pub enum PushOutcome {
 
 /// Web Push, as the job router and the enrollment API see it. The
 /// implementation owns VAPID, RFC 8291 encryption, TTL and urgency, and
-/// looks up the device's stored subscription.
+/// looks up the device's stored subscription (with its version). For the
+/// last message to a device being revoked, the caller reads the
+/// subscription before invalidating the device and the implementation
+/// sends to that recorded address.
 pub trait PushSender: Send + Sync + 'static {
   /// Sends `message` to the device with key `device_key`, if it has a
-  /// subscription (`Gone` if it has none).
+  /// subscription (`Failed` if it has none).
   fn send(&self, device_key: &Hex32, message: PushMessage) -> oneshot::Receiver<PushOutcome>;
 }
 

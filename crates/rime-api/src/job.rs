@@ -78,8 +78,42 @@ pub struct JobClaim {
   /// This device's A pair.
   pub user_pair: Hex32,
   /// `rime_core::sign::Commitment` of the server for one A signature
-  /// (`sign_event`); unused otherwise.
-  pub user_commitment: B64,
+  /// (`sign_event`); unused otherwise. Absent when the job already has an A
+  /// signature ([`JobProgress::user_event`]).
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub user_commitment: Option<B64>,
+  /// Results an earlier lease on this job already fixed. The new owner
+  /// reuses them instead of producing them again.
+  pub progress: JobProgress,
+}
+
+/// What a job has already fixed, whichever lease did it. Fixed results
+/// belong to the job, not to a lease: they are kept across leases, and the
+/// server refuses a different result for the same step.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobProgress {
+  /// The A-signed event of this job's `sign_event` (at most one per job).
+  /// A new owner that decides to answer `sign_event` must answer with this
+  /// event; if it decides otherwise (deny), it answers with an error.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub user_event: Option<NostrEvent>,
+  /// The third party fixed by an earlier `ecdh_partial` (at most one per
+  /// job); a new owner gets a fresh partial only for this peer.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub ecdh_peer: Option<Hex32>,
 }
 
 /// `POST /v1/jobs/{job_id}/steps`: work the device needs from the server
@@ -138,18 +172,42 @@ pub enum JobStepReply {
 }
 
 /// Changes to the client session the device decided on (the server cannot
-/// read requests, so it learns them only from here).
+/// read requests, so it learns them only from here). They apply to the
+/// client that sent this job's request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionUpdate {
-  /// Relays to use for this client from now on (`connect`,
-  /// `switch_relays`).
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  /// The new relay list this response announces (`switch_relays`
+  /// answered with a list). The server subscribes on the new relays
+  /// **before** publishing, publishes this response on the relays the
+  /// request came through (where the client is waiting), and uses the new
+  /// list from then on.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
   pub relays: Option<Vec<String>>,
-  /// The client disconnected or was refused for good (stop routing its
-  /// requests to devices).
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub ended: Option<bool>,
+  /// The session ends with this response.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub end: Option<SessionEnd>,
+}
+
+/// How a session ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEnd {
+  /// `logout`: the client's permissions are dropped after this answer. The
+  /// server keeps delivering the client's events (a later `connect` must
+  /// still reach a device) and forgets its relay list.
+  Logout,
+  /// The user blocked the client: the server drops its events from now on,
+  /// until a device lifts the block.
+  Block,
 }
 
 /// `POST /v1/jobs/{job_id}/complete`: the response event (content already
@@ -167,7 +225,11 @@ pub struct JobCompletion {
   /// `rime_core::sign::SignatureShare` of the device (B).
   pub signature_share: B64,
   /// Session changes, if any.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
   pub session: Option<SessionUpdate>,
 }
 

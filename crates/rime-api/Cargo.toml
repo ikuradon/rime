@@ -9,8 +9,13 @@ repository.workspace = true
 
 [dependencies]
 serde.workspace = true
+# The request digest (`auth.rs`); same crate and version as rime-core.
+sha2 = "0.10.9"
 
 [dev-dependencies]
+# BIP-340 signatures in the request-auth test vectors (rime-core's own
+# single-key signing comes with U1-e).
+k256 = { version = "0.13.4", default-features = false, features = ["schnorr"] }
 serde_json.workspace = true
 
 [lints]

@@ -20,7 +20,11 @@ pub struct ErrorBody {
   /// Human-readable detail. Never contains secrets or echoes the request.
   pub message: String,
   /// When to retry, for `rate_limited` and `unavailable`.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
   pub retry_after_ms: Option<u64>,
 }
 

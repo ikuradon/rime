@@ -4,7 +4,14 @@ import type { DeviceKind, KeyPurpose } from "./account.ts";
 import type { B64, Hex32, Hex33 } from "./encoding.ts";
 import type { SealedBox } from "./pairing.ts";
 /** `POST /v1/enrollments`. */
-export type StartEnrollmentRequest =
+export interface StartEnrollmentRequest {
+  /** Random: a retry gets the same ticket, a new id a new enrollment. */
+  op_id: Hex32;
+  spec: EnrollmentSpec;
+}
+
+/** What an enrollment produces. */
+export type EnrollmentSpec =
   | { kind: "dkg"; purpose: KeyPurpose }
   | { kind: "import" }
   | {
@@ -47,7 +54,8 @@ export type EnrollmentMessage =
   | { step: "import_shares"; for_server: B64 }
   /** `for_server` is secret (to the server). */
   | { step: "reshare_contribution"; for_server: B64; sealed_for_new_device: SealedBox }
-  | { step: "storage_challenge" }
+  /** A new `op_id` asks for a new challenge; the same one re-fetches it. */
+  | { step: "storage_challenge"; op_id: Hex32 }
   | { step: "storage_check"; check: B64 }
   | { step: "cancel" };
 

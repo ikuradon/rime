@@ -34,8 +34,18 @@ export interface JobClaim {
   /** Server's nonce commitment for the response (B). */
   signer_commitment: B64;
   user_pair: Hex32;
-  /** Server's nonce commitment for one A signature (`sign_event`). */
-  user_commitment: B64;
+  /** Server's nonce commitment for one A signature; absent once `progress.user_event` exists. */
+  user_commitment?: B64;
+  /** Results earlier leases fixed; the new owner reuses them. */
+  progress: JobProgress;
+}
+
+/** What a job has fixed, whichever lease did it. */
+export interface JobProgress {
+  /** The A-signed event of this job's `sign_event`. */
+  user_event?: NostrEvent;
+  /** The peer of this job's `ecdh_partial`. */
+  ecdh_peer?: Hex32;
 }
 
 /** `POST /v1/jobs/{job_id}/steps`. */
@@ -58,9 +68,16 @@ export type JobStepReply =
 
 /** Session changes only the device can know (the server cannot read requests). */
 export interface SessionUpdate {
+  /**
+   * New relay list (`switch_relays`): subscribed before publishing, this
+   * response still goes to the request's relays.
+   */
   relays?: string[];
-  ended?: boolean;
+  end?: SessionEnd;
 }
+
+/** `logout`: permissions dropped, events still delivered. `block`: events dropped. */
+export type SessionEnd = "logout" | "block";
 
 /** `POST /v1/jobs/{job_id}/complete`. */
 export interface JobCompletion {

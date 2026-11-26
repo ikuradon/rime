@@ -1,0 +1,41 @@
+// Negative examples. Each `@ts-expect-error` fails the build if TypeScript
+// accepts the value.
+import type * as api from "../../src/index.ts";
+
+import { id, k1, lease } from "./common.ts";
+import { minimal, single } from "./single.ts";
+
+// @ts-expect-error -- `null` for an optional field (senders omit it)
+const nullInvite: api.CreateAccountRequest = { ...minimal.CreateAccountRequest, invite_code: null };
+// @ts-expect-error -- a required field is missing
+const noOpId: api.CreateAccountRequest = { device_key: k1, device_name: "iPhone" };
+// @ts-expect-error -- unknown field
+const extraField: api.ServerInfo = { ...single.ServerInfo, extra: true };
+// @ts-expect-error -- unknown tag
+const unknownStep: api.JobStep = { step: "sign_anything", lease };
+// @ts-expect-error -- storage_challenge needs its op_id
+const noChallengeOp: api.EnrollmentMessage = { step: "storage_challenge" };
+// @ts-expect-error -- `null` for an optional object
+const nullSession: api.JobCompletion = { ...single.JobCompletion, session: null };
+// @ts-expect-error -- revoked names the device
+const revokedNoKey: api.PushMessage = { type: "revoked", account_id: id };
+// @ts-expect-error -- old shape: kind at the top level instead of `spec`
+const flatSpec: api.StartEnrollmentRequest = { op_id: id, kind: "dkg", purpose: "user" };
+
+export const invalid = {
+  "CreateAccountRequest.null_invite": nullInvite,
+  "CreateAccountRequest.missing_op_id": noOpId,
+  "ServerInfo.extra_field": extraField,
+  "JobStep.unknown_step": unknownStep,
+  "EnrollmentMessage.storage_challenge_without_op_id": noChallengeOp,
+  "JobCompletion.null_session": nullSession,
+  "PushMessage.revoked_without_device_key": revokedNoKey,
+  "StartEnrollmentRequest.flat_spec": flatSpec,
+  // Rust only: TypeScript keeps these as plain strings; the device checks
+  // them at runtime where it builds them.
+  "CreateAccountResponse.uppercase_hex": { account_id: "AB".repeat(32) },
+  "CreateAccountResponse.short_hex": { account_id: id.slice(2) },
+  "NewDeviceBundle.padded_base64": { ...single.NewDeviceBundle, from_server: "AQ==" },
+  "NewDeviceBundle.noncanonical_base64": { ...single.NewDeviceBundle, from_server: "AB" },
+  "NewDeviceBundle.standard_alphabet": { ...single.NewDeviceBundle, from_server: "+/8" },
+};

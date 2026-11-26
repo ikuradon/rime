@@ -1,0 +1,117 @@
+// Positive examples: every union variant and every string enum value.
+import type * as api from "../../src/index.ts";
+
+import { blob, id, k1, k3, lease, pair, point, sealed, signed, unsigned } from "./common.ts";
+
+/** One example per variant of a union tagged by `K`. */
+type Variants<U, K extends keyof U> = {
+  [T in U[K] & string]: Extract<U, Record<K, T>>;
+};
+
+/** Every value of a string enum, as a set. */
+type All<E extends string> = Record<E, true>;
+
+export const unions = {
+  StartEnrollmentRequest: {
+    // The spec is carried as `spec`; one file is enough for the wrapper.
+    with_op_id: { op_id: id, spec: { kind: "dkg", purpose: "user" } },
+  } satisfies Record<string, api.StartEnrollmentRequest>,
+  EnrollmentSpec: {
+    dkg: { kind: "dkg", purpose: "user" },
+    import: { kind: "import" },
+    reshare: {
+      kind: "reshare",
+      purpose: "user",
+      source_pair: pair,
+      new_device_key: k3,
+      new_device_name: "Laptop",
+      new_device_kind: "browser",
+      known_shares_digest: id,
+    },
+  } satisfies Variants<api.EnrollmentSpec, "kind">,
+  EnrollmentStart: {
+    dkg: { kind: "dkg" },
+    import: { kind: "import" },
+    reshare: {
+      kind: "reshare",
+      group_key: k1,
+      server_commitment: blob,
+      known_device_shares: [point],
+    },
+  } satisfies Variants<api.EnrollmentStart, "kind">,
+  EnrollmentMessage: {
+    dkg_round1: { step: "dkg_round1", device_package: blob },
+    dkg_round2: { step: "dkg_round2", device_package: blob },
+    import_shares: { step: "import_shares", for_server: blob },
+    reshare_contribution: {
+      step: "reshare_contribution",
+      for_server: blob,
+      sealed_for_new_device: sealed,
+    },
+    storage_challenge: { step: "storage_challenge", op_id: id },
+    storage_check: { step: "storage_check", check: blob },
+    cancel: { step: "cancel" },
+  } satisfies Variants<api.EnrollmentMessage, "step">,
+  EnrollmentReply: {
+    dkg_round1: { step: "dkg_round1", server_package: blob },
+    dkg_round2: { step: "dkg_round2", server_package: blob },
+    accepted: { step: "accepted", pair_id: pair },
+    storage_challenge: { step: "storage_challenge", challenge: blob },
+    active: { step: "active", pair_id: pair },
+    cancelled: { step: "cancelled" },
+  } satisfies Variants<api.EnrollmentReply, "step">,
+  JobStep: {
+    renew_lease: { step: "renew_lease", lease },
+    ecdh_partial: { step: "ecdh_partial", lease, peer: k3 },
+    sign_user_event: {
+      step: "sign_user_event",
+      lease,
+      event: unsigned,
+      device_commitment: blob,
+      signature_share: blob,
+    },
+  } satisfies Variants<api.JobStep, "step">,
+  JobStepReply: {
+    renew_lease: {
+      step: "renew_lease",
+      lease: { lease_id: id, fence: 2, expires_at: 1_790_000_060 },
+    },
+    ecdh_partial: { step: "ecdh_partial", partial: blob },
+    sign_user_event: { step: "sign_user_event", event: signed },
+  } satisfies Variants<api.JobStepReply, "step">,
+  PushMessage: {
+    job: { type: "job", job_id: id, account_id: id, deadline: 1_790_000_120 },
+    enrollment: { type: "enrollment", enrollment_id: id },
+    revoked: { type: "revoked", account_id: id, device_key: k3 },
+  } satisfies Variants<api.PushMessage, "type">,
+};
+
+export const enums = {
+  ErrorCode: {
+    bad_request: true,
+    unauthorized: true,
+    forbidden: true,
+    not_found: true,
+    conflict: true,
+    registration_closed: true,
+    invite_invalid: true,
+    enrollment_closed: true,
+    check_failed: true,
+    lease_lost: true,
+    job_closed: true,
+    rate_limited: true,
+    unavailable: true,
+    internal: true,
+  } satisfies All<api.ErrorCode>,
+  Registration: { invite: true, open: true, closed: true } satisfies All<api.Registration>,
+  KeyPurpose: { user: true, signer: true } satisfies All<api.KeyPurpose>,
+  DeviceKind: { browser: true, recovery_kit: true } satisfies All<api.DeviceKind>,
+  PairState: { pending: true, active: true, revoked: true } satisfies All<api.PairState>,
+  DeviceState: {
+    enrolling: true,
+    active: true,
+    revocation_pending: true,
+    revoked: true,
+  } satisfies All<api.DeviceState>,
+  SessionEnd: { logout: true, block: true } satisfies All<api.SessionEnd>,
+};

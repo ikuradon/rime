@@ -28,7 +28,9 @@ pub struct PushKeys {
 }
 
 /// `PUT /v1/devices/self/push`: register or replace this device's
-/// subscription (`DELETE` removes it).
+/// subscription (`DELETE` removes it). The server gives each stored
+/// subscription a version; a `Gone` from the push service deletes only the
+/// version that was sent to (a newer `PUT` survives).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PutPushSubscription {
@@ -55,9 +57,13 @@ pub enum PushMessage {
     /// The enrollment.
     enrollment_id: Hex32,
   },
-  /// This device was revoked; delete its shares.
+  /// A device was revoked. Not an instruction to delete anything: the
+  /// device whose key is `device_key` asks `GET /v1/devices/self/revocation`
+  /// and deletes only the pairs named there. Any other device ignores it.
   Revoked {
     /// The account.
     account_id: Hex32,
+    /// The revoked device's key.
+    device_key: Hex32,
   },
 }

@@ -1,5 +1,9 @@
 //! Drift check between these types and `packages/api-types` (TypeScript).
 //!
+//! Positive files: maximal (`<Type>.json`, every optional field filled),
+//! minimal (`<Type>.minimal.json`), one per union variant, one per enum.
+//! Negative files (`invalid/<Type>.<case>.json`) must be refused by `<Type>`.
+//!
 //! The fixtures in `packages/api-types/fixtures` are checked against the
 //! TypeScript types there (`test/fixtures.test.ts`: a typed example of every
 //! type, union variant and enum value equals its file). Here every file
@@ -16,11 +20,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use rime_api::{
-  ApiError, CreateAccountRequest, CreateAccountResponse, DeviceKind, DeviceList, EnrollmentMessage,
-  EnrollmentReply, EnrollmentStart, EnrollmentTicket, ErrorCode, JobClaim, JobClaimRequest,
-  JobCompleted, JobCompletion, JobRelease, JobStep, JobStepReply, KeyPurpose, NewDeviceBundle,
-  PairState, PairingInvite, PendingEnrollments, PushMessage, PutPushSubscription, Registration,
-  RevokeDeviceResponse, ServerInfo, StartEnrollmentRequest,
+  ApiError, CreateAccountRequest, CreateAccountResponse, DeviceKind, DeviceList, DeviceState,
+  EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart, EnrollmentTicket, ErrorCode,
+  JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobRelease, JobStep, JobStepReply,
+  KeyPurpose, NewDeviceBundle, PairState, PairingInvite, PendingEnrollments, PushMessage,
+  PutPushSubscription, Registration, RevocationNotice, RevokeDeviceResponse, ServerInfo,
+  SessionEnd, StartEnrollmentRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -51,6 +56,12 @@ impl Checker {
 
   fn single<T: DeserializeOwned + Serialize>(&mut self, name: &str) {
     self.parse::<T>(&format!("{name}.json"));
+  }
+
+  /// The maximal and the minimal form.
+  fn both<T: DeserializeOwned + Serialize>(&mut self, name: &str) {
+    self.parse::<T>(&format!("{name}.json"));
+    self.parse::<T>(&format!("{name}.minimal.json"));
   }
 
   /// One file per variant: `{name}.{tag}.json`, and the value parsed from it
@@ -138,31 +149,33 @@ fn every_fixture_matches_the_rust_types() {
 }
 
 fn singles(c: &mut Checker) {
-  c.single::<ApiError>("ApiError");
+  c.both::<ApiError>("ApiError");
   c.single::<ServerInfo>("ServerInfo");
-  c.single::<CreateAccountRequest>("CreateAccountRequest");
+  c.both::<CreateAccountRequest>("CreateAccountRequest");
   c.single::<CreateAccountResponse>("CreateAccountResponse");
-  c.single::<DeviceList>("DeviceList");
+  c.both::<DeviceList>("DeviceList");
   c.single::<RevokeDeviceResponse>("RevokeDeviceResponse");
+  c.single::<RevocationNotice>("RevocationNotice");
+  c.single::<StartEnrollmentRequest>("StartEnrollmentRequest.with_op_id");
   c.single::<PairingInvite>("PairingInvite");
   c.single::<EnrollmentTicket>("EnrollmentTicket");
   c.single::<NewDeviceBundle>("NewDeviceBundle");
   c.single::<PendingEnrollments>("PendingEnrollments");
   c.single::<JobClaimRequest>("JobClaimRequest");
-  c.single::<JobClaim>("JobClaim");
-  c.single::<JobCompletion>("JobCompletion");
+  c.both::<JobClaim>("JobClaim");
+  c.both::<JobCompletion>("JobCompletion");
   c.single::<JobCompleted>("JobCompleted");
   c.single::<JobRelease>("JobRelease");
   c.single::<PutPushSubscription>("PutPushSubscription");
 }
 
 fn unions(c: &mut Checker) {
-  let (tags, tag_of) = variants!(StartEnrollmentRequest {
+  let (tags, tag_of) = variants!(EnrollmentSpec {
     Dkg => "dkg",
     Import => "import",
     Reshare => "reshare",
   });
-  c.union("StartEnrollmentRequest", tags, tag_of);
+  c.union("EnrollmentSpec", tags, tag_of);
   let (tags, tag_of) = variants!(EnrollmentStart {
     Dkg => "dkg",
     Import => "import",
@@ -210,6 +223,16 @@ fn unions(c: &mut Checker) {
 
 fn enums(c: &mut Checker) {
   c.all(
+    "DeviceState",
+    &every!(DeviceState {
+      Enrolling,
+      Active,
+      RevocationPending,
+      Revoked,
+    }),
+  );
+  c.all("SessionEnd", &every!(SessionEnd { Logout, Block }));
+  c.all(
     "ErrorCode",
     &every!(ErrorCode {
       BadRequest,
@@ -254,6 +277,41 @@ fn enums(c: &mut Checker) {
   );
 }
 
+/// Every negative fixture is refused by the type its name starts with, and
+/// every type named there is known here.
+#[test]
+fn every_invalid_fixture_is_refused() {
+  fn refused<T: DeserializeOwned>(text: &str) -> bool {
+    serde_json::from_str::<T>(text).is_err()
+  }
+  let dir = dir().join("invalid");
+  let mut count = 0;
+  for entry in fs::read_dir(&dir).unwrap() {
+    let path = entry.unwrap().path();
+    if path.extension().is_none_or(|x| x != "json") {
+      continue;
+    }
+    let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+    let text = fs::read_to_string(&path).unwrap();
+    let ty = name.split('.').next().unwrap();
+    let ok = match ty {
+      "CreateAccountRequest" => refused::<CreateAccountRequest>(&text),
+      "CreateAccountResponse" => refused::<CreateAccountResponse>(&text),
+      "ServerInfo" => refused::<ServerInfo>(&text),
+      "JobStep" => refused::<JobStep>(&text),
+      "EnrollmentMessage" => refused::<EnrollmentMessage>(&text),
+      "JobCompletion" => refused::<JobCompletion>(&text),
+      "PushMessage" => refused::<PushMessage>(&text),
+      "StartEnrollmentRequest" => refused::<StartEnrollmentRequest>(&text),
+      "NewDeviceBundle" => refused::<NewDeviceBundle>(&text),
+      other => panic!("{name}: no Rust check for {other}"),
+    };
+    assert!(ok, "{name} was accepted");
+    count += 1;
+  }
+  assert!(count >= 10, "negative fixtures missing");
+}
+
 /// The shape rules the fixtures rely on: unknown fields, unknown tags,
 /// `null` for an absent optional field and malformed encodings are refused.
 #[test]
@@ -269,9 +327,17 @@ fn strict_parsing() {
   let upper = format!(r#"{{"account_id":"{}"}}"#, "AB".repeat(32));
   assert!(serde_json::from_str::<CreateAccountResponse>(&upper).is_err());
 
-  // `null` parses as absent (serde's `Option`) but never round-trips, so
-  // a fixture with `null` fails the round trip above; senders omit it.
-  let with_null = r#"{"device_key":"1111111111111111111111111111111111111111111111111111111111111111","device_name":"x","invite_code":null}"#;
-  let parsed: CreateAccountRequest = serde_json::from_str(with_null).unwrap();
-  assert!(!serde_json::to_string(&parsed).unwrap().contains("null"));
+  // `null` for an optional field is refused (senders omit it).
+  let base = fs::read_to_string(dir().join("CreateAccountRequest.minimal.json")).unwrap();
+  let mut json: Value = serde_json::from_str(&base).unwrap();
+  assert!(serde_json::from_value::<CreateAccountRequest>(json.clone()).is_ok());
+  json["invite_code"] = Value::Null;
+  assert!(serde_json::from_value::<CreateAccountRequest>(json).is_err());
+
+  // The invite code never shows in `Debug`.
+  let full: CreateAccountRequest =
+    serde_json::from_str(&fs::read_to_string(dir().join("CreateAccountRequest.json")).unwrap())
+      .unwrap();
+  let shown = format!("{full:?}");
+  assert!(!shown.contains(full.invite_code.as_deref().unwrap()));
 }

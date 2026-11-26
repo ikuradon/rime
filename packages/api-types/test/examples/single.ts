@@ -1,0 +1,154 @@
+// Positive examples: maximal (every optional field) and minimal forms.
+import type * as api from "../../src/index.ts";
+
+import {
+  blob,
+  id,
+  k1,
+  k2,
+  k3,
+  lease,
+  pair,
+  point,
+  request,
+  sealed,
+  signed,
+  unsigned,
+} from "./common.ts";
+
+export const single = {
+  ApiError: {
+    error: { code: "rate_limited", message: "slow down", retry_after_ms: 1000 },
+  } satisfies api.ApiError,
+  ServerInfo: {
+    api_version: 1,
+    server_version: "0.1.0",
+    registration: "invite",
+    vapid_public_key: blob,
+    relay_url: "wss://rime.example/relay",
+    server_time: 1_790_000_000,
+  } satisfies api.ServerInfo,
+  CreateAccountRequest: {
+    op_id: id,
+    device_key: k1,
+    device_name: "iPhone",
+    invite_code: "WELCOME-1",
+  } satisfies api.CreateAccountRequest,
+  CreateAccountResponse: { account_id: id } satisfies api.CreateAccountResponse,
+  DeviceList: {
+    account_id: id,
+    user_key: k1,
+    signer_key: k2,
+    current_kit_generation: 2,
+    devices: [
+      {
+        device_key: k3,
+        name: "Recovery kit",
+        kind: "recovery_kit",
+        state: "revocation_pending",
+        created_at: 1_790_000_000,
+        kit_generation: 2,
+        revocation_at: 1_790_259_200,
+        pairs: [{ pair_id: pair, purpose: "user", state: "active", device_share: point }],
+      },
+    ],
+  } satisfies api.DeviceList,
+  RevokeDeviceResponse: {
+    state: "revoked",
+    effective_at: 1_790_000_000,
+    revoked_pairs: [pair],
+  } satisfies api.RevokeDeviceResponse,
+  RevocationNotice: {
+    account_id: id,
+    device_key: k3,
+    revoked_pairs: [pair],
+    revoked_at: 1_790_000_000,
+  } satisfies api.RevocationNotice,
+  PairingInvite: {
+    v: 1,
+    server: "https://rime.example",
+    device_key: k3,
+    pairing_secret: blob,
+  } satisfies api.PairingInvite,
+  EnrollmentTicket: {
+    enrollment_id: id,
+    account_id: id,
+    purpose: "signer",
+    expires_at: 1_790_000_600,
+    start: { kind: "dkg" },
+  } satisfies api.EnrollmentTicket,
+  NewDeviceBundle: {
+    enrollment_id: id,
+    sealed_from_source: sealed,
+    from_server: blob,
+  } satisfies api.NewDeviceBundle,
+  PendingEnrollments: {
+    enrollments: [
+      { enrollment_id: id, purpose: "user", bundle_ready: true, expires_at: 1_790_000_600 },
+    ],
+  } satisfies api.PendingEnrollments,
+  JobClaimRequest: {} satisfies api.JobClaimRequest,
+  JobClaim: {
+    job_id: id,
+    lease: { lease_id: id, fence: 2, expires_at: 1_790_000_030 },
+    deadline: 1_790_000_120,
+    request: { event: request, relays: ["wss://rime.example/relay", "wss://relay.example"] },
+    signer_pair: pair,
+    signer_ecdh: blob,
+    signer_commitment: blob,
+    user_pair: pair,
+    user_commitment: blob,
+    progress: { user_event: signed, ecdh_peer: k3 },
+  } satisfies api.JobClaim,
+  JobCompletion: {
+    lease,
+    response: { ...unsigned, pubkey: k2, kind: 24_133, tags: [["p", k3]] },
+    device_commitment: blob,
+    signature_share: blob,
+    session: { relays: ["wss://relay.example"], end: "logout" },
+  } satisfies api.JobCompletion,
+  JobCompleted: { event_id: id } satisfies api.JobCompleted,
+  JobRelease: { lease } satisfies api.JobRelease,
+  PutPushSubscription: {
+    subscription: {
+      endpoint: "https://push.example/abc",
+      keys: { p256dh: blob, auth: blob },
+    },
+  } satisfies api.PutPushSubscription,
+};
+
+export const minimal = {
+  ApiError: { error: { code: "internal", message: "" } } satisfies api.ApiError,
+  CreateAccountRequest: {
+    op_id: id,
+    device_key: k1,
+    device_name: "iPhone",
+  } satisfies api.CreateAccountRequest,
+  DeviceList: {
+    account_id: id,
+    user_key: k1,
+    signer_key: k2,
+    devices: [
+      {
+        device_key: k3,
+        name: "iPhone",
+        kind: "browser",
+        state: "active",
+        created_at: 0,
+        pairs: [],
+      },
+    ],
+  } satisfies api.DeviceList,
+  JobClaim: {
+    job_id: id,
+    lease: single.JobClaim.lease,
+    deadline: 1_790_000_120,
+    request: single.JobClaim.request,
+    signer_pair: pair,
+    signer_ecdh: blob,
+    signer_commitment: blob,
+    user_pair: pair,
+    progress: {},
+  } satisfies api.JobClaim,
+  JobCompletion: { ...single.JobCompletion, session: {} } satisfies api.JobCompletion,
+};

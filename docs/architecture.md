@@ -4,9 +4,11 @@
 - 目的: NIP-46 の処理、Web Push、WebApp の画面、Service Worker の自動署名、内蔵 Relay を別々のワーカーが並行して作れる
   よう、部品の境目を文書と型で決める。**後続のワーカーはこの文書だけ読めば作業を始められる**ことを目標にした（暗号の
   詳細は [`crypto-spike.md`](crypto-spike.md) と [`nsec-import.md`](nsec-import.md)）。
+- PR #5 の Codex レビュー（重要 1〜12・軽微）を反映した。オーナーの判断待ちの 3 点（9.2）は両案を書き、確定していない。
 - この PR で入れたコード（中身の実装は最小限）:
-  - `crates/rime-api`: WebApp とサーバ間の JSON の型（Rust、serde）。
-  - `packages/api-types`: 同じ型の TypeScript 版と、ずれを検出するフィクスチャ（`packages/api-types/fixtures`）。
+  - `crates/rime-api`: WebApp とサーバ間の JSON の型（Rust、serde）と、要求の署名の正規形（`auth.rs`）。
+  - `packages/api-types`: 同じ型の TypeScript 版と、ずれを検出するフィクスチャ（`fixtures/` の正例・負例）、要求の
+    署名の試験ベクトル（`vectors/request-auth.json`）。
   - `crates/rime-core`: 端末側・サーバ側の入口（`rime_core::device`、`rime_core::server`）と、非同期の保存アダプター
     （`AsyncShareStore`、`store_and_respond_async`）。
   - `crates/rime-server/src/ports.rs`: 内蔵 Relay・外部 Relay と NIP-46 処理、Web Push の間のインターフェース。
@@ -23,8 +25,9 @@ B（NIP-46 の通信用の鍵）も 2-of-2 の組でしか存在しない。Nost
   要求の受け付け・振り分け・応答の公開（ジョブの経路）である。
 - 端末が一台も応答しなければ、サーバはクライアントにエラーすら返せない（エラー応答にも B の署名が要る）。クライアントは
   タイムアウトで知る。
-- サーバは「どのクライアント（公開鍵）がいつ要求したか」と、`sign_event` で署名したイベントの中身（A の署名の持ち分を
-  作るのに要る）と、NIP-04/44 の相手の公開鍵（協調 ECDH に要る）を知る。要求・応答の平文と、NIP-04/44 の平文は知らない。
+- サーバは「どのクライアント（公開鍵）がいつ要求したか」と、NIP-04/44 の相手の公開鍵（協調 ECDH に要る）を知る。
+  要求・応答の平文と、NIP-04/44 の平文は知らない。`sign_event` で署名するイベントの中身を見せるかは**オーナーの判断待ち**
+  （9.2 の (a)。今の型は全体を見せる）。
 - 悪意あるサーバは、自分で作った「新しいクライアント」になりすまして要求を送れる（そのクライアントの鍵を自分で持てば
   B との会話鍵が分かる）。既知のクライアントにはなりすませない（その秘密鍵が要る）。端末の権限判断は「未知の
   クライアントの `connect` は利用者の承認が要る」を必須にする（5 章）。
@@ -84,6 +87,11 @@ flowchart LR
   （a）自分で決めた内容にしか署名せず、（b）協調 ECDH の部分点を DLEQ で検証し、（c）再共有と保存確認の検査を自分で行う。
   サーバに対する TLS（オリジン）以外の認証はしない。
 - 端末間（ペアリング）: サーバは中継するだけで、封筒（`SealedBox`）を読めない・書き換えられない。
+- **保証の前提と例外**（レビューの「致命的」の確認結果）: 正規の DKG・再共有から、サーバ単独で A・B の完全な鍵や端末の
+  持ち分を得る経路はない。ただしこれは**端末に配られるコード（WebApp・Service Worker・rime-wasm）が信頼できる**ことが
+  前提で、配布元が侵害されれば IndexedDB の秘密はすべて漏れる（配布元を API サーバと同じ管理にすれば、サーバの侵害が
+  そのまま及ぶ）。また既存 nsec の取り込みの間だけは端末に完全な A があり（`nsec-import.md` 2 章）、サーバは自分の持ち分と
+  署名するイベント（9.2 (a) の決定による）を見る。運用者と利用者に示す保証の説明には、この二つを例外として書く。
 
 ## 2. rime-core の公開 API
 
@@ -164,18 +172,35 @@ function storeAndRespond(
   challenge: Uint8Array,
 ): Promise<Uint8Array>; // StorageCheck
 
-// 端末追加
+// 端末追加（D1）
 function reshareStart(
   old: DeviceShare,
   ctx: EnrollmentContextJson,
   serverCommitment: Uint8Array,
   knownShares: string[],
 ): { forNewDevice: Uint8Array; forServer: Uint8Array };
-function reshareFinish(
-  expected: EnrollmentContextJson,
-  fromOld: Uint8Array,
-  fromServer: Uint8Array,
-): DeviceShare;
+
+// 端末追加（D2）: 文脈の中身を JS に解釈させない入口（4.5）
+class PairingSession {
+  static create(deviceKey: DeviceKey): PairingSession; // pairing_secret を作り、wasm の中に持つ
+  invite(serverOrigin: string): string; // QR に出す rime-pair: URI
+  /**
+   * 封筒を開き（送り主の認証）、D1 由来の EnrollmentContext を取り出し、自分の鍵・登録 ID・用途・
+   * 同じペアリングの同じ送り主とアカウント（A と B で一致）を確かめてから finish する。
+   */
+  openBundle(
+    enrollmentIdHex: string,
+    purpose: "user" | "signer",
+    bundle: NewDeviceBundle,
+  ): {
+    share: DeviceShare;
+    accountId: string;
+    groupKey: string;
+    senderKey: string;
+    binding: Binding;
+  };
+  free(): void; // pairing_secret を消す（QR の期限切れ・完了時）
+}
 
 // 署名・ECDH（ジョブ 1 件分の状態を持つ）
 class SigningRound {
@@ -195,7 +220,7 @@ class DeviceKey {
   static generate(): DeviceKey;
   static open(stored: Uint8Array): DeviceKey;
   readonly publicKey: string;
-  signRequest(r: RequestToSign): string;
+  signRequest(r: RequestToSign): string; // 4.1 の Authorization ヘッダー（rime-api::auth の形）
   export(): Uint8Array;
 }
 function seal(
@@ -221,25 +246,27 @@ function open(
 - **U1-a 通信形式**: 各メッセージの `to_bytes` / `from_bytes`（版付き、固定長か長さ前置。デコード前に長さと件数の上限、
   `MAX_KNOWN_SHARES`）。対象: `Round1Package`・`Round2Package`・`ForServerImport`・`ServerCommitment`・`ForNewDevice`・
   `ForServer`・`ServerToNewDevice`・`StorageChallenge`・`StorageCheck`・`Commitment`・`SignatureShare`・`Partial`（既存）・
-  `EnrollmentContext`（JSON でもよい。D1 と D2 の照合に使う）。
+  `EnrollmentContext`（JSON でもよい。D1 と D2 の照合に使う）。`ForNewDevice` からは D1 由来の `EnrollmentContext` を
+  取り出すアクセサを足す（D2 の `PairingSession` が照合に使う、4.5）。
 - **U1-b サーバの永続形式**: `ServerEnrollment`（pending・active・revoked）、サーバの `PairShare`、**署名の nonce**
   （`Nonce` を「アカウント・組・用途・ジョブ ID・fence」に結び付けた暗号化前提の形式。読み込みは一回限りで、保存層は
-  署名の前に消す）、保存確認の nonce。
+  署名の前に消す）、保存確認の nonce。nonce の表はバックアップに入れない（4.4.3）。
 - **U1-c DKG の保存確認**: DKG の結果も pending の `ServerEnrollment` にし、取り込み・再共有と同じ保存確認を通す
   （今は DKG だけ保存確認なしで使える）。
 - **U1-d 端末間の封筒**（`channel`）: 端末鍵同士の ECDH の x 座標を IKM、`pairing_secret` を salt、
   `"rime/pair/v1" ‖ enrollment_id ‖ 送信者鍵 ‖ 受信者鍵` を info にした HKDF で会話鍵を作り、NIP-44 v2 と同じ形
   （ChaCha20 + HMAC-SHA256）で封をする。nip44 モジュールの用途別 API とは型で分ける（A・B の会話鍵と混ぜない）。
-- **U1-e 端末鍵**（`device_key`）: 生成、書き出し・読み込み、要求の署名（4.1 の形式、BIP-340、タグ付きハッシュ）と
-  検証。端末鍵は Nostr のイベントに署名する入口を持たない。
-- **U1-f**（U5 と分担）`nip46` モジュール: 復号済みの要求 JSON の解釈（10 メソッドの型）と応答 JSON の組み立て。
-  I/O なしの純粋な関数。
+- **U1-e 端末鍵**（`device_key`）: 生成、書き出し・読み込み、要求の署名と検証。署名する digest は
+  `rime_api::auth::signing_digest`（試験ベクトル `packages/api-types/vectors/request-auth.json` の署名と一致させる）。
+  端末鍵は Nostr のイベントに署名する入口を持たない。
+- `rime_core::nip46`（要求の解釈と応答の組み立て）は U5 が単独で持つ（8 章）。
 
 ## 3. 端末の保存（IndexedDB）
 
 - ストア: `shares`（キー = `PairId` の hex、値 = `export_secret` の出力）、`device_keys`（キー = アカウント ID）、
   `enrollments`（D1 の `δ` 等、登録 ID ごとに固定した寄与。終わったら消す）、`known_shares`（D1 が見たことのある端末
-  検証点の追記型の控え）。
+  検証点の追記型の控え）、`ops`（応答を受け取るまでの `op_id`、4.1）。
+- 失効による削除は `RevocationNotice` に挙がった組のスロットだけ（4.6）。
 - `AsyncShareStore` の契約は `ShareStore` と同じ（`PairId` ごとのスロット、確定してから成功、同じ場所から読む、書いた値を
   キャッシュしない、削除しない）。残骸の掃除は一つの `readwrite` トランザクションの中の compare-and-delete（読んだ値が
   検査した値と同じときだけ消す）。復元できるかもしれない壊れた値は消さず退避する。有効な持ち分を消すのは失効の手順だけ。
@@ -250,61 +277,93 @@ function open(
 ### 4.1 共通
 
 - **経路**: HTTPS（TLS）だけ。パスは `/v1/…`、本文は JSON（`rime-api` / `@rime/api-types` の型）、上限 64 KiB
-  （`rime-core` のメッセージのデコード前にも長さを検査）。
-- **端末の認証**（端末の通常の鍵）: すべての要求（`GET /v1/server` と `GET /healthz` を除く）に
+  （`rime-core` のメッセージのデコード前にも長さを検査）。クエリ文字列は使わない。
+- **端末の認証**（端末の通常の鍵、要求ごとの BIP-340 署名）。署名するバイト列とヘッダーの形は
+  `crates/rime-api/src/auth.rs` に定義し、試験ベクトル `packages/api-types/vectors/request-auth.json` で固定した
+  （Rust: `crates/rime-api/tests/auth_vectors.rs` が digest・署名・ヘッダー・拒否する形・時刻の幅・リプレイの規則を検査。
+  TS: `packages/api-types/test/auth.test.ts` が digest を独立に計算し直す）。
 
   ```
-  Authorization: Rime v1 key=<端末鍵 hex32>, ts=<Unix 秒>, nonce=<hex16>, sig=<hex64 バイト>
+  Authorization: Rime-v1 key=<64 hex>, ts=<10 進>, nonce=<32 hex>, sig=<128 hex>
   ```
 
-  `sig` は端末鍵による BIP-340 署名で、対象は
-  `tagged_hash("rime/api/v1/request", origin, method, path_and_query, sha256(body), ts, nonce)`。サーバは
-  `|now − ts| ≤ 60 秒`、`(key, nonce)` の再利用なし（120 秒保持）、鍵の状態（登録済み・未失効、または登録中の新端末で
-  その登録の範囲の要求）を確かめる。NIP-98 にしなかったのは、端末鍵に Nostr のイベントを署名させないため（ドメイン分離）。
-  セッショントークンは持たない（Service Worker が起きるたびに署名するだけで済む）。
+  - 署名対象: タグ `rime/api/v1/request` のタグ付きハッシュ（`rime-core` と同じ、各部分に 4 バイトの長さ前置）に、
+    (1) **設定上の公開 origin**（`RIME_PUBLIC_ORIGIN`。`Host` ヘッダーは使わない）、(2) メソッド、(3) 送ったままの
+    request-target、(4) 実際に送受信した本文バイトの SHA-256（再直列化しない）、(5) ts（8 バイト BE）、(6) nonce
+    （16 バイト）、(7) 端末鍵（32 バイト）。
+  - 正規化はしない。代わりに受け付ける形を狭くした: origin は小文字の `https://host[:port]`（既定ポートは書かない、
+    `http` は `localhost`・`127.0.0.1` だけ）、target は `/v1/` 以下の `[a-z0-9_-]` のセグメントを `/` 一つでつないだもの
+    （クエリ・`.`・`//`・末尾 `/`・パーセント符号化なし、256 バイトまで）。それ以外は認証の前に `bad_request`。
+    リバースプロキシはパスを書き換えずに渡す。`GET`・`DELETE` の本文は空。
+  - ヘッダーは厳密に上の形だけ（スキーム名・区切り・順序・`ts` の先頭 0 なし）。
+  - サーバの順序: ヘッダーの解析 → origin・メソッド・target の検査 → 時刻（`|now − ts| ≤ 60` 秒、**両端を含む**）→
+    署名の検証 → `(key, nonce)` を永続的な nonce 表に**一意制約つきで一回の挿入**（衝突はリプレイ。複数プロセスでも
+    同じ表）→ ここまでが**認証**。この後に**認可**（鍵の状態・役割・アカウント）と処理。処理が失敗しても nonce は
+    使用済みのまま（再送は新しい nonce で署名し直し、冪等性は操作 ID で得る）。行は `now > ts + 60` になったら消してよい
+    （もう時刻の検査を通らない）。再起動後も残す。
+  - 認可（鍵の状態ごとに許す要求）:
+
+    | 鍵の状態              | 許す要求                                                                                                       |
+    | --------------------- | -------------------------------------------------------------------------------------------------------------- |
+    | サーバが知らない鍵    | `POST /v1/accounts` だけ、かつ本文の `device_key` が署名した鍵と同じとき                                       |
+    | 登録中（`enrolling`） | その鍵を `new_device_key` とする登録の `GET /v1/devices/self/enrollments`・`new-device`・保存確認、push の購読 |
+    | 現役（`active`）      | すべて（アカウントの範囲で）                                                                                   |
+    | 失効（`revoked`）     | `GET /v1/devices/self/revocation` だけ                                                                         |
+
+  - NIP-98 にしなかったのは、端末鍵に Nostr のイベントを署名させないため（ドメイン分離）。セッショントークンは
+    持たない（Service Worker が起きるたびに署名するだけで済む）。
 
 - **サーバの認証**: TLS のオリジンだけ。端末はペアリング時の `PairingInvite.server` と同じオリジンにしか話さない。
+- **操作 ID と再送**（作成する操作の冪等性）: 新しい物を作る要求（`CreateAccountRequest`、`StartEnrollmentRequest`、
+  `storage_challenge`）は端末が乱数で選んだ `op_id` を持つ。サーバは `(認証した鍵, op_id)` を一意のキーに、本文の
+  ハッシュと結果を、作成と**同じトランザクション**で保存する。
+  - 同じ `op_id`・同じ本文 → 保存した結果を返す（応答を失った後の再送。招待コードの消費も一回だけ）。
+  - 同じ `op_id`・違う本文 → `conflict`。
+  - 新しい `op_id` → 新しい操作（取り消した後に同じ内容で始め直すと、新しい登録 ID になる）。
+  - `storage_challenge`: 同じ `op_id` は未回答の同じチャレンジを返し、新しい `op_id` は新しいチャレンジ（前のものは
+    無効）。
+  - 端末は `op_id` を、応答を受け取って保存するまで IndexedDB に置く。
+  - 作成以外の手順（DKG の各ラウンド、`import_shares`、`reshare_contribution`、`storage_check`）は登録 ID と手順で
+    一意なので、同じ本文の再送には保存した結果を返し、違う本文は `conflict`。ジョブの再送は 4.4。
 - **エラー**: 2xx 以外は `ApiError { error: { code, message, retry_after_ms? } }`。端末は `code` だけで分岐する。
 
-| `code`                | HTTP | 意味・端末の動き                                                                    |
-| --------------------- | ---- | ----------------------------------------------------------------------------------- |
-| `bad_request`         | 400  | 形式の誤り。直して送り直す（同じものは再送しない）                                  |
-| `unauthorized`        | 401  | 署名・鍵・時刻のずれ・nonce の再利用。時刻を `GET /v1/server` で合わせて新しく署名  |
-| `forbidden`           | 403  | 権限がない（別アカウント、失効した端末、登録範囲の外）                              |
-| `not_found`           | 404  | ない（新端末の `NewDeviceBundle` がまだ、など）                                     |
-| `conflict`            | 409  | 状態と合わない（手順の順番違い、他の端末がリース中）。`retry_after_ms` があれば待つ |
-| `registration_closed` | 403  | `REGISTRATION=closed`、または `invite` で招待コードなし                             |
-| `invite_invalid`      | 403  | 招待コードが無効・使用済み・期限切れ                                                |
-| `enrollment_closed`   | 410  | 登録が取り消し・期限切れ・ソース組の失効                                            |
-| `check_failed`        | 422  | コアの検査の失敗（証明、保存確認）。新しいチャレンジで再試行                        |
-| `lease_lost`          | 409  | リースが切れた・他の端末に移った（古い fence）。そのジョブの結果は捨てる            |
-| `job_closed`          | 410  | ジョブは応答済み・期限切れ                                                          |
-| `rate_limited`        | 429  | `retry_after_ms` 待つ                                                               |
-| `unavailable`         | 503  | 一時的。同じ要求を `retry_after_ms` 後に再送してよい                                |
-| `internal`            | 500  | それ以外                                                                            |
-
-- **再送**: 端末は通信の失敗・`unavailable` で**同じ本文**を新しい認証ヘッダーで再送してよい。サーバの各手順は冪等にする
-  （同じ登録の同じ手順・同じリースの同じ完了には、保存済みの結果を返す）。条件を変えるときは新しい登録 ID・新しいリースで
-  始める（`δ`・`ε` の固定、`crypto-spike.md` の本番要件）。
+| `code`                | HTTP | 意味・端末の動き                                                                                             |
+| --------------------- | ---- | ------------------------------------------------------------------------------------------------------------ |
+| `bad_request`         | 400  | 形式の誤り（request-target の形を含む）。直して送り直す                                                      |
+| `unauthorized`        | 401  | 署名・時刻のずれ・nonce の再利用・知らない鍵。時刻を `GET /v1/server` で合わせて署名し直す                   |
+| `forbidden`           | 403  | 認可されない（別アカウント、失効した端末、登録範囲の外）                                                     |
+| `not_found`           | 404  | ない（新端末の `NewDeviceBundle` がまだ、など）                                                              |
+| `conflict`            | 409  | 状態と合わない（手順の順番違い、同じ `op_id` で違う本文、他の端末がリース中）。`retry_after_ms` があれば待つ |
+| `registration_closed` | 403  | `REGISTRATION=closed`、または `invite` で招待コードなし                                                      |
+| `invite_invalid`      | 403  | 招待コードが無効・使用済み・期限切れ                                                                         |
+| `enrollment_closed`   | 410  | 登録が取り消し・期限切れ・ソース組の失効                                                                     |
+| `check_failed`        | 422  | コアの検査の失敗（証明、保存確認）。新しい `op_id` でチャレンジを取り直す                                    |
+| `lease_lost`          | 409  | リースが切れた・他の端末に移った・ラウンドがやり直しになった。claim し直す（4.4）                            |
+| `job_closed`          | 410  | ジョブは応答済み・期限切れ                                                                                   |
+| `rate_limited`        | 429  | `retry_after_ms` 待つ                                                                                        |
+| `unavailable`         | 503  | 一時的。同じ本文を新しい認証ヘッダーで `retry_after_ms` 後に再送してよい                                     |
+| `internal`            | 500  | それ以外                                                                                                     |
 
 API の一覧:
 
-| メソッドとパス                         | 誰が                     | 本文 → 応答                                      |
-| -------------------------------------- | ------------------------ | ------------------------------------------------ |
-| `GET /v1/server`                       | 誰でも（認証なし）       | → `ServerInfo`                                   |
-| `POST /v1/accounts`                    | 新しい端末（鍵は未登録） | `CreateAccountRequest` → `CreateAccountResponse` |
-| `GET /v1/devices`                      | 端末                     | → `DeviceList`                                   |
-| `POST /v1/devices/{device_key}/revoke` | 端末                     | `{}` → `RevokeDeviceResponse`                    |
-| `PUT` / `DELETE /v1/devices/self/push` | 端末                     | `PutPushSubscription` → 204                      |
-| `GET /v1/devices/self/enrollments`     | 新しい端末（D2）         | → `PendingEnrollments`                           |
-| `POST /v1/enrollments`                 | 端末（D1・最初の端末）   | `StartEnrollmentRequest` → `EnrollmentTicket`    |
-| `POST /v1/enrollments/{id}/messages`   | 端末                     | `EnrollmentMessage` → `EnrollmentReply`          |
-| `GET /v1/enrollments/{id}/new-device`  | 新しい端末（D2）         | → `NewDeviceBundle`                              |
-| `POST /v1/jobs/{job_id}/claim`         | 端末                     | `JobClaimRequest` → `JobClaim`                   |
-| `POST /v1/jobs/{job_id}/steps`         | リースを持つ端末         | `JobStep` → `JobStepReply`                       |
-| `POST /v1/jobs/{job_id}/complete`      | リースを持つ端末         | `JobCompletion` → `JobCompleted`                 |
-| `POST /v1/jobs/{job_id}/release`       | リースを持つ端末         | `JobRelease` → 204                               |
-| `GET /relay`（WebSocket）              | Nostr クライアント       | NIP-01（kind 24133 のみ）                        |
+| メソッドとパス                                | 誰が                     | 本文 → 応答                                      |
+| --------------------------------------------- | ------------------------ | ------------------------------------------------ |
+| `GET /v1/server`                              | 誰でも（認証なし）       | → `ServerInfo`                                   |
+| `POST /v1/accounts`                           | 新しい端末（鍵は未登録） | `CreateAccountRequest` → `CreateAccountResponse` |
+| `GET /v1/devices`                             | 端末                     | → `DeviceList`                                   |
+| `POST /v1/devices/{device_key}/revoke`        | 端末                     | `{}` → `RevokeDeviceResponse`                    |
+| `POST /v1/devices/{device_key}/revoke/cancel` | 端末・キット             | `{}` → 204（遅延中のキットの失効を取り消す）     |
+| `GET /v1/devices/self/revocation`             | 失効した端末             | → `RevocationNotice`                             |
+| `PUT` / `DELETE /v1/devices/self/push`        | 端末                     | `PutPushSubscription` → 204                      |
+| `GET /v1/devices/self/enrollments`            | 新しい端末（D2）         | → `PendingEnrollments`                           |
+| `POST /v1/enrollments`                        | 端末（D1・最初の端末）   | `StartEnrollmentRequest` → `EnrollmentTicket`    |
+| `POST /v1/enrollments/{id}/messages`          | 端末                     | `EnrollmentMessage` → `EnrollmentReply`          |
+| `GET /v1/enrollments/{id}/new-device`         | 新しい端末（D2）         | → `NewDeviceBundle`                              |
+| `POST /v1/jobs/{job_id}/claim`                | 端末                     | `JobClaimRequest` → `JobClaim`                   |
+| `POST /v1/jobs/{job_id}/steps`                | リースを持つ端末         | `JobStep` → `JobStepReply`                       |
+| `POST /v1/jobs/{job_id}/complete`             | リースを持つ端末         | `JobCompletion` → `JobCompleted`                 |
+| `POST /v1/jobs/{job_id}/release`              | リースを持つ端末         | `JobRelease` → 204                               |
+| `GET /relay`（WebSocket）                     | Nostr クライアント       | NIP-01（kind 24133 のみ）                        |
 
 ### 4.2 アカウント作成と最初の鍵
 
@@ -315,43 +374,55 @@ sequenceDiagram
   participant S as rime-server
   D->>S: GET /v1/server
   S-->>D: ServerInfo（registration、vapid_public_key、relay_url、server_time）
-  Note over D: 端末鍵を生成して IndexedDB へ
-  D->>S: POST /v1/accounts（端末鍵で署名、invite_code）
-  S-->>D: account_id（REGISTRATION の判定と招待コードの消費は同じトランザクション）
+  Note over D: 端末鍵と op_id を生成して IndexedDB へ
+  D->>S: POST /v1/accounts（端末鍵で署名、op_id、invite_code）
+  S-->>D: account_id（REGISTRATION の判定・招待コードの消費・op_id の記録は同じトランザクション）
   loop A（user）と B（signer）
-    D->>S: POST /v1/enrollments {kind: dkg, purpose}
+    D->>S: POST /v1/enrollments（op_id、spec: dkg）
     S-->>D: EnrollmentTicket（enrollment_id）
-    D->>S: messages {dkg_round1}
-    S-->>D: {dkg_round1: server_package}
-    D->>S: messages {dkg_round2}（秘密）
-    S-->>D: {dkg_round2: server_package}（秘密）
+    D->>S: messages dkg_round1
+    S-->>D: dkg_round1（server_package）
+    D->>S: messages dkg_round2（秘密）
+    S-->>D: dkg_round2（server_package、秘密）
     Note over D,S: 双方 part3。サーバは pending（U1-c）
-    D->>S: messages {storage_challenge}
-    S-->>D: {storage_challenge}
+    D->>S: messages storage_challenge（op_id）
+    S-->>D: storage_challenge
     Note over D: store_and_respond_async（IndexedDB に書き、読み戻した値だけで回答）
-    D->>S: messages {storage_check}
+    D->>S: messages storage_check
     Note over S: activate → 保存のトランザクション → mark_stored
-    S-->>D: {active: pair_id}
+    S-->>D: active（pair_id）
   end
-  Note over D: navigator.storage.persist()、復旧キットの作成を促す
+  Note over D: A と B の両方が active で端末が active。navigator.storage.persist()、復旧キットの作成を促す
 ```
 
-nsec の取り込みは A の DKG の代わりに `{kind: import}` → `import_nsec` → `import_shares` → 保存確認。B は常に DKG。
-取り込みの前に `nsec-import.md` 2 章の注意書きを出す。サーバは同じ A の二重登録を拒否する（A はサーバ全体で一意。
-迷って決めたこと、9 章）。
+nsec の取り込みは A の DKG の代わりに `spec: import` → `import_nsec` → `import_shares` → 保存確認。B は常に DKG。
+取り込みの前に `nsec-import.md` 2 章の注意書きを出す。取り込んだ A の一意性の範囲は**オーナーの判断待ち**（9.2 の (c)）。
 
 ### 4.3 Web Push の購読
 
 - 端末は有効化の後に `PushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapid_public_key })` し、
-  `PUT /v1/devices/self/push`。サーバは端末鍵ごとに購読を一つ持つ（置き換え）。購読が 404/410 になったら消す
-  （`PushOutcome::Gone`）。端末は起動のたびに購読を確かめ、変わっていれば送り直す。
+  `PUT /v1/devices/self/push`。サーバは端末鍵ごとに購読を一つ持ち、保存のたびに版を 1 増やす。push サービスが
+  404/410 を返したら `PushOutcome::Gone { subscription_version }` で、**その版のままなら**消す（条件付きの削除。
+  送信中に `PUT` で新しくなった購読は消さない）。端末は起動のたびに購読を確かめ、変わっていれば送り直す。
 - 送る中身（`PushMessage`）は起こすための目印だけ（`job`・`enrollment`・`revoked`）。秘密も、端末がそのまま実行する
-  内容も入れない。端末は必ず認証付きの API で取りに行く。
+  内容も入れない。端末は必ず認証付きの API で取りに行く（`revoked` も同じ、4.6）。
 - `job` は TTL = 締め切りまで、Urgency `high`、Topic はジョブごと。iOS の Safari は push ごとに通知の表示を求める
-  （表示しない push が続くと購読が止まる）ので、Service Worker は毎回通知を出す（自動署名でも「署名しました」等）。
-  iOS での細部は iPhone 確認ページのワーカーの結果に従う。
+  （表示しない push が続くと購読が止まる）ので、Service Worker は毎回通知を出す。iOS での細部は iPhone 確認ページ
+  （PR #4、`docs/ios-probe.md`）の結果に従う。
 
-### 4.4 NIP-46 の要求の処理（ジョブ、リースと fence）
+### 4.4 NIP-46 の要求の処理（ジョブ）
+
+#### 4.4.1 どの端末が処理するか（オーナーの判断待ち: 9.2 の (b)）
+
+| 方式                              | 内容                                                                                                                                                     | 要るもの                                                                                                                                         |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| X: 全端末に push、先着 1 台       | ジョブごとにアカウントの全ブラウザ端末を起こし、先に claim した端末がリースを得る                                                                        | 処理済みの要求 ID・権限・bunker secret の消費を**端末間で共有**する仕組み（4.4.5）を同じリリースで                                               |
+| Y: セッションごとに担当端末を固定 | クライアント（の公開鍵）ごとに担当の端末を一台決め（最初に `connect` を承認した端末）、push はその端末だけ。担当が応答しない・失効したら明示的に引き継ぐ | 引き継ぎの手順（旧担当から新担当へ、端末鍵で封をしたセッション状態の移送。旧担当が失われた場合は権限を空にして始め直す）、担当の表示と変更の画面 |
+
+レビュー（Codex）は初版に Y を推奨。以下のリース・fence・ジョブの結果・再配信・公開の契約は**どちらの方式でも共通**で、
+違うのは「push する相手」と「4.4.5 の重複排除をどこで保証するか」だけ。
+
+#### 4.4.2 流れ
 
 ```mermaid
 sequenceDiagram
@@ -363,59 +434,99 @@ sequenceDiagram
   participant D1 as 端末 1（Service Worker）
   participant D2 as 端末 2
   C->>R: kind 24133（B 宛て、NIP-44）
-  R->>S: RelayHub → Inbox（署名検証・重複排除済み）
+  R->>S: RelayHub → Inbox（署名検証・重複排除済み。内蔵 Relay の OK はキューに入ったときだけ true）
   Note over S: ジョブを作る（job_id = H(account, event.id)）、締め切り = 今 + 120 秒
-  S->>P: PushMessage{job}（アカウントの全ブラウザ端末へ）
+  S->>P: PushMessage job（方式 X: 全端末、方式 Y: 担当端末）
   P-->>D1: push
-  P-->>D2: push
   D1->>S: POST /jobs/{id}/claim
-  Note over S: リース（fence = 1、30 秒）。D1 の組で<br/>B の ECDH 部分点、B と A の nonce を作り永続化
+  Note over S: リース（fence を +1、30 秒）。D1 の組で B の ECDH 部分点と<br/>nonce（B 用、A 用は未署名なら）を作り永続化。progress に確定済みの結果
   S-->>D1: JobClaim
-  D2->>S: POST /jobs/{id}/claim
-  S-->>D2: 409 conflict（retry_after_ms = リースの残り）
-  Note over D1: 要求イベントの検証 → 協調 ECDH（DLEQ 検証）→ 復号<br/>→ メソッドの解釈 → 権限判断（自動 / 利用者に確認）
+  Note over D1: 要求イベントの検証 → 協調 ECDH（DLEQ 検証）→ 復号<br/>→ メソッドの解釈 → 重複排除（4.4.5）→ 権限判断（自動 / 利用者に確認）
   opt 利用者の確認待ち
-    D1->>S: steps {renew_lease}
-    S-->>D1: 延長したリース
+    D1->>S: steps renew_lease
   end
   opt nip04_* / nip44_*（A で相手 Q と）
-    D1->>S: steps {ecdh_partial, peer: Q}
-    S-->>D1: A の部分点（DLEQ 付き、ジョブにつき相手は一つ）
+    D1->>S: steps ecdh_partial（Q）
+    S-->>D1: A の部分点（DLEQ 付き。ジョブの相手は Q に固定）
   end
-  opt sign_event
-    D1->>S: steps {sign_user_event, event, 端末の commitment と持ち分}
-    Note over S: A の nonce を消してから自分の持ち分を作り、集約・検証
+  opt sign_event（progress.user_event がなければ）
+    D1->>S: steps sign_user_event（イベント、端末の commitment と持ち分）
+    Note over S: 条件付き更新で A の nonce を消費 → 署名・集約・検証 → 署名済みイベントをジョブに確定
     S-->>D1: 署名済みイベント
   end
-  Note over D1: 応答 JSON を作り NIP-44（B）で暗号化、B の持ち分で署名
+  Note over D1: 応答 JSON を NIP-44（B）で暗号化、B の持ち分で署名
   D1->>S: POST /jobs/{id}/complete
-  Note over S: fence を照合、B の nonce を消して署名・集約・検証、ジョブを完了に
-  S-->>D1: JobCompleted{event_id}
-  S->>R: RelayHub.publish（内蔵 + そのクライアントの Relay）
+  Note over S: 条件付き更新で B の nonce を消費 → 署名・集約・検証 →<br/>一つのトランザクションで: 署名済み応答・宛先ごとの未送信記録・セッション更新・ジョブ完了
+  S-->>D1: JobCompleted（event_id）
+  S->>R: 公開（未送信記録から。再起動後も同じイベント ID で再送）
   R->>C: 応答
 ```
 
-リースと fence:
+#### 4.4.3 リース・fence・ジョブに固定する結果（重要 1）
 
 - ジョブの状態: `queued` → `leased(fence n)` → `completed` | `expired` | `cancelled`。永続化する（複数の HTTP 要求、
   再起動をまたぐ）。
-- `claim`: `queued` か、リースが切れていれば新しいリース（`fence` を 1 増やす、既定 30 秒）。そのとき前のリースの nonce を
-  消し、要求した端末の組で新しい B の ECDH 部分点と nonce（B 用と A 用を一つずつ）を作る。他の端末の有効なリースが
-  あれば `conflict`（`retry_after_ms` = 残り）。締め切り（既定 120 秒）を過ぎたら `job_closed`。
-- `steps`・`complete`・`release` は `(lease_id, fence)` が現在のもので、期限内のときだけ受け付ける。違えば
-  `lease_lost`（端末はそのジョブの結果を捨てる。署名済みの A のイベントを持っていても送らない）。
-- `renew_lease` は締め切りまで延長できる（利用者の確認待ち）。
-- nonce: 署名の持ち分を作る**前に**、保存層から条件付きで取り出して消す（`fence` と状態を条件にした一つの
-  トランザクション）。`sign_user_event` と `complete` はジョブにつき一回で、同じリースからの再送には保存した結果
-  （署名済みイベント、`event_id`）を返す。
-- `ecdh_partial` はジョブにつき相手一つ、端末の A の現役の組に対してだけ。レート制限と記録（オラクル対策）。
-- 複数端末: 先に claim した端末が勝つ。リースが切れたら（端末が落ちた、通信が切れた）他の端末が claim でき、古い端末の
-  後からの送信は fence で拒否される。端末が処理できないとき（権限の設定がない等）は `release` で返す。
-- 端末側の重複排除: NIP-46 の要求 `id` をクライアントごとに覚え、同じ `id` の再送には同じ応答を作る（クライアントの再送で
-  別のジョブになるため）。
-- 応答の宛先: サーバは要求を読めないので、クライアントの Relay の一覧（`connect` の時の指定、`switch_relays`）は端末が
-  `JobCompletion.session` で知らせる。サーバは一覧を（B の鍵とクライアントの公開鍵ごとに）保存し、`RelayHub::watch` に
-  反映する。知らせが一度もないクライアントには、要求が届いた Relay に返す。
+- `claim`: `queued`、リース切れ、または**同じ端末が自分の有効なリースを持っている**とき（応答を失った claim の再送。
+  同じリースと同じ commitment を返す）に受け付ける。新しいリースでは `fence` を 1 増やし、前のリースの未使用の nonce を
+  消し、要求した端末の組で新しい B の ECDH 部分点と nonce を作る。他の端末の有効なリースがあれば `conflict`
+  （`retry_after_ms` = 残り）。締め切り（既定 120 秒）を過ぎたら `job_closed`。
+- **結果はリースではなくジョブに属する**（`JobProgress`）:
+  - `sign_user_event`: A の署名済みイベントはジョブに一つ。確定したら以後のリースの `JobClaim.progress.user_event` に入り、
+    `user_commitment` は出さない。新しい担当が `sign_event` を許可するなら**このイベントで**応答する（別の内容には署名
+    しない。拒否するならエラー応答）。
+  - `ecdh_partial`: ジョブの相手はジョブに一つ（`progress.ecdh_peer`）。新しい担当は同じ相手の部分点だけを新しく
+    受け取れる（部分点は秘密ではない）。
+- **一つの条件付き更新**: 各手順の確定（nonce の取り出しと消去、結果の保存、完了）は、「署名した端末鍵 = リースの持ち主、
+  その端末の組が現役、リースが期限内、`fence` が現在のもの、ジョブが閉じていない」を条件にした一つの更新で行う。
+- **消費済みで結果のない nonce**: nonce を消した後、結果を保存する前に止まった（クラッシュ・DB の失敗）場合、その nonce は
+  二度と使わない。ジョブはそのラウンドをやり直しにし（リースを終わらせる）、端末は `lease_lost` を受けて claim し直し、
+  新しい nonce で始める。確定済みの結果（`progress`）は残る。
+- 同じリースからの同じ手順の再送: 確定済みならその結果を返す（`sign_user_event` は署名済みイベント、`complete` は
+  `JobCompleted`）。`complete` の応答を失った場合、**その完了を確定したリースの持ち主が同じ本文で**再送したときに限り、
+  ジョブが閉じた後でも保存した `JobCompleted` を返す（判定の順: 完了したリースと本文が一致 → 保存結果、ジョブが閉じて
+  いる → `job_closed`、それ以外 → fence の照合）。
+- **バックアップからの復元**: nonce（署名用・保存確認用）は**バックアップやスナップショットに入れない別の表**に置く。復元した
+  DB は nonce 表が空で始まり、途中のラウンドはすべて無効（リースは切れ、保存確認は新しいチャレンジから）。発行済みの
+  nonce が復元で再び使えるようにはならない。失効と nonce の消費を復元で巻き戻さない試験を U3 に入れる。
+
+#### 4.4.4 再配信と公開（重要 2・3）
+
+- **再配信**（担当: U5 のジョブ経路、永続タイマー）: ジョブの行に `next_push_at` を持ち、`release`・リース切れ・
+  リースを持つ端末の失効で、まだ処理できる端末へ push し直す。同じジョブを `release` した端末と、push 後に claim せず
+  `conflict` を受けた端末（方式 X）は、そのジョブでは間隔を空ける（同じ端末へは 1 ジョブ 15 秒に 1 回まで）。締め切りで
+  止める。方式 Y では担当端末にだけ再配信し、締め切りまでに応答がなければ利用者に引き継ぎを促す通知を他の端末へ出す。
+- **公開**（担当: U5、未送信記録を読む公開器）: `complete` の確定と**同じトランザクション**で、B の署名済み応答、宛先
+  Relay ごとの未送信記録、セッション更新を保存する。公開器は起動時と一定間隔で未送信記録を読み、`RelayHub::publish` に
+  **同じイベント**（同じ ID）を渡し、OK を受けた宛先の記録を消す。保持期限（締め切り + 10 分）までに届かなければ諦めて
+  記録する。HTTP の成功を返した直後の再起動でも、応答は Relay に届く。
+- 宛先: その要求が届いた Relay（クライアントが待っている所）。セッションに Relay の一覧があればそれも（4.4.6）。
+
+#### 4.4.5 同じ要求の二重実行とセッション状態（重要 4。方式に依存）
+
+クライアントは同じ要求 ID を暗号化し直して再送できる（別のイベント ID → 別のジョブ）。`sign_event` を二度承認・署名
+したり、bunker secret を二度消費したり、取り消した権限で処理したりしないための一回性:
+
+- 共通: キーは `(アカウント, クライアントの公開鍵, 要求 ID)`、値は要求の中身のハッシュ。同じキーで中身が同じなら前の
+  応答と同じ結果、中身が違えば拒否（エラー応答）。**`connect` の済んでいないクライアントからの `sign_event`・
+  `nip04_*`・`nip44_*` は既定で拒否**（エラー応答）。
+- 方式 X: 端末は要求を解釈した直後、行動する前に、キーと中身のハッシュ（サーバは要求を読めないので端末が計算した
+  `H(account ‖ client ‖ request_id)` と `H(method ‖ params)`）をサーバの共有表に**条件付きで登録**し、既に別のジョブで
+  登録済みなら、そのジョブの応答イベントを再公開して終える。権限・bunker secret の消費・`logout` の状態は、端末間で
+  認証・暗号化した形（アカウントの端末鍵で封をした記録）でサーバに置き、更新は版を条件にする。型（`JobStep` の新しい手順と
+  共有記録）は方式が決まってから足す。
+- 方式 Y: 担当端末だけが要求を処理するので、要求 ID の記録・権限・bunker secret の消費は担当端末の IndexedDB で一回性を
+  保てる。引き継ぎでは旧担当が状態を新担当の端末鍵に封をして渡し（旧担当が失われていれば、新担当は権限を空にして
+  `connect` からやり直す）、サーバは担当の切り替えを `(クライアント, 担当の版)` の条件付き更新で一回だけ行う。
+
+#### 4.4.6 セッションの Relay と終了（重要 5）
+
+- `connect` は Relay の一覧を引数に持たない。Relay の変更は `switch_relays`（引数なし）で、署名器が新しい一覧か `null`
+  を返す。端末は一覧を返すとき `SessionUpdate.relays` に入れる。サーバは**新しい Relay の購読を先に始め**
+  （`RelayHub::watch`）、**この応答は要求が来た（旧）Relay に公開し**、以後の応答に新しい一覧を使う。
+- `logout`: 端末は ack を返した後に、そのクライアントの権限を消す（`SessionUpdate.end = logout`）。サーバはそのクライアントの
+  Relay の一覧を忘れるが、**配送は止めない**（後の `connect` が端末に届くように）。
+- 恒久的な拒否は別（`SessionUpdate.end = block`）: 利用者がクライアントを拒否したとき。サーバはそのクライアントのイベントを
+  ジョブにせず捨てる。解除は端末の設定から（U3 の API、型は U7 と決める）。
 
 ### 4.5 端末の追加（ペアリング、端末間の E2E 経路）
 
@@ -426,42 +537,51 @@ sequenceDiagram
   participant D1 as 既存の端末 D1
   participant S as rime-server
   Note over D2: 端末鍵 k2 と pairing_secret p（32 バイト）を生成
-  D2-->>D1: QR: rime-pair: + PairingInvite{server, device_key: K2, pairing_secret: p}（サーバを通らない）
+  D2-->>D1: QR: rime-pair: + PairingInvite（server、device_key K2、pairing_secret p）。サーバを通らない
   Note over D1: server が自分と同じか確認、利用者が追加を承認
   loop A と B
-    D1->>S: POST /v1/enrollments {reshare, purpose, source_pair, new_device_key: K2, known_shares_digest}
-    Note over S: 一覧をダイジェストと照合、reshare_commit（ε を先に拘束）
-    S-->>D1: EnrollmentTicket{start: reshare{group_key, server_commitment, known_device_shares}}
+    D1->>S: POST /v1/enrollments（op_id、spec: reshare、source_pair、new_device_key K2、known_shares_digest）
+    Note over S: 一覧をダイジェストと照合、一覧の版を登録に記録、reshare_commit（ε を先に拘束）
+    S-->>D1: EnrollmentTicket（start: reshare、group_key、server_commitment、known_device_shares）
     Note over D1: 一覧を自分の控えと照合（欠けていれば中止）、ctx を組み立て reshare_device_start
-    D1->>S: messages {reshare_contribution: for_server（δ、秘密）, sealed_for_new_device}
+    D1->>S: messages reshare_contribution（for_server = δ、秘密。sealed_for_new_device）
     Note over D1: SealedBox = seal(k1 → K2, p, enrollment_id, ForNewDevice)
     Note over S: reshare_respond → pending、ServerToNewDevice
-    S-->>D1: {accepted: pair_id}
+    S-->>D1: accepted（pair_id）
   end
   D2->>S: GET /v1/devices/self/enrollments（k2 で署名）
   S-->>D2: PendingEnrollments
   loop A と B
     D2->>S: GET /v1/enrollments/{id}/new-device
-    S-->>D2: NewDeviceBundle{sealed_from_source, from_server（ε・S'、秘密）}
-    Note over D2: open（p で送り主を認証）→ ctx を確認（new_device_key = K2、enrollment_id）<br/>→ reshare_new_device_finish → 保存確認（4.2 と同じ）
+    S-->>D2: NewDeviceBundle（sealed_from_source、from_server = ε と S'、秘密）
+    Note over D2: PairingSession.openBundle（封を開く → D1 由来の文脈を取り出す → 照合 → finish）→ 保存確認
   end
-  Note over D2: 画面に「npub… のアカウントに追加されました」、push 購読
+  Note over D2: 両方 active で端末が active。画面に「npub… のアカウントに追加されました」、push 購読
 ```
 
 - `pairing_secret` は QR だけで渡るので、それで封をした箱を作れるのは QR を読んだ端末（D1）だけ。サーバは箱を読めず、
-  別の箱にすり替えられない。D2 の鍵と登録 ID は D1 に QR で、`δ` はサーバに、`ε` は D2 にだけ渡る（`crypto-spike.md`
-  4 章の前提 (a)(b)）。
+  すり替えられない。D2 の鍵は D1 に QR で、`δ` はサーバに、`ε` は D2 にだけ渡る（`crypto-spike.md` 4 章の前提 (a)(b)）。
+- **D2 の照合（重要 12）**: D2 は文脈の中身を JS で解釈しない。`rime-wasm` の `PairingSession`（2.3）が、封筒を認証して
+  開き、`ForNewDevice` から D1 由来の `EnrollmentContext` を取り出し（U1-a のアクセサ）、次を確かめてから
+  `reshare_new_device_finish` を呼ぶ: `new_device_key` = 自分の K2、`enrollment_id` = 一覧 API で知った ID、用途 = その
+  登録の用途、**A と B の二つの封筒の送り主（`sender_key`）とアカウントが同じ**（同じペアリングの同じ相手）、
+  `group_key` が用途ごとに一つ。照合の結果（アカウント・A の公開鍵・送り主）を画面に出す。
+- **一覧の版（重要 10）**: サーバは鍵ごとに一覧の版（端末の組を追加・失効するたびに +1）を持ち、登録の開始時の版を登録に
+  記録する。有効化の確定（`mark_stored` のトランザクション）は「版が変わっていない」を条件にし、変わっていたら登録を
+  取り消す（同じ古い一覧に基づく並行登録の二つ目が通らない）。これは同じサーバの中の食い違いを止めるだけで、悪意ある
+  サーバに対する一覧の完全性には認証付きの履歴（端末が署名する追記型の台帳）が要る。**本番の前提で未達**（10 章）。
+- 一覧（既知の端末検証点）: D1 は `DeviceList` から作り、自分がこれまでに見た検証点の控え（IndexedDB の
+  `known_shares`、追記だけ）を欠かさず含むことを確かめる。新しく入った D1 は控えが空なので、過去の失効組を知らない
+  （これも台帳が要る理由）。
 - QR の有効期限は 10 分（D2 が `pairing_secret` を捨てる）。登録の期限は 15 分（`EnrollmentTicket.expires_at`）。
-- サーバは K2 を「この登録の範囲だけ」の未登録端末として受け付ける（`GET /v1/devices/self/enrollments`、その登録 ID の
-  `new-device` と `messages` の保存確認、push の購読）。両方の組が active になったら通常の端末にする。
-- 一覧（既知の端末検証点）: D1 は `DeviceList` から作り、**自分がこれまでに見た検証点の控え（IndexedDB の
-  `known_shares`、追記だけ）を欠かさず含む**ことを確かめる。サーバの台帳だけに頼らないための当面の策で、端末が署名する
-  台帳は後の段階。
+  A だけ確定して B が期限切れになったら、サーバは登録を取り消し、確定した A の組も失効させる（端末は `enrolling` のまま
+  通常の端末にならない）。期限内なら D2 は残りを再開できる。
 - 復旧キットの作成も同じ流れで、D2 の役を**別オリジンの専用ページ**（`kit.` のオリジン）で行う（`crypto-spike.md` 8 章）。
   保存確認の `AsyncShareStore` は「キットのファイルを書き出す → 利用者に読み込み直してもらう」で実装すると、実際の
-  保存媒体からの読み戻しになる。
+  保存媒体からの読み戻しになる。キットは A と B の両方が active になって初めて有効で、そのとき世代
+  （`DeviceInfo.kit_generation`）が `DeviceList.current_kit_generation` になり、古い世代のキットは失効させる（4.7）。
 
-### 4.6 失効
+### 4.6 失効（重要 8）
 
 ```mermaid
 sequenceDiagram
@@ -470,17 +590,26 @@ sequenceDiagram
   participant S as rime-server
   participant X as 失効させる端末
   D->>S: POST /v1/devices/{X の鍵}/revoke
-  Note over S: 一つのトランザクションで: X の組を revoked（Registry）、ServerEnrollment::revoke、<br/>サーバ持ち分・その組の登録の δ・ε・pending を削除、X をソースとする未完了の登録を取り消し、<br/>X のリースを閉じる、X の端末鍵と push 購読を無効に
-  S-->>D: RevokeDeviceResponse{revoked_pairs}
-  S-->>X: PushMessage{revoked}（届けば X は持ち分を消す。届かなくても署名はもうできない）
+  Note over S: 一つのトランザクションで: X の組を revoked（Registry）、ServerEnrollment::revoke、<br/>サーバ持ち分・その組の登録の δ・ε・pending を削除、X をソースとする未完了の登録を取り消し、<br/>X のリースを閉じる（再配信の契機）、一覧の版 +1、X の鍵を revoked に、push の宛先を控えてから購読を無効に
+  S-->>D: RevokeDeviceResponse（state、effective_at、revoked_pairs）
+  S-->>X: PushMessage revoked（account_id、device_key = X）
+  X->>S: GET /v1/devices/self/revocation（X の鍵で署名。失効した鍵に許す唯一の要求）
+  S-->>X: RevocationNotice（revoked_pairs）
+  Note over X: revoked_pairs に挙がった PairId のスロットだけを compare-and-delete
 ```
 
+- push の通知は**削除の指示ではない**。`device_key` が自分の現在の鍵と違えば無視し、同じなら認証付きの照会で失効を
+  確かめ、`RevocationNotice` に挙がった組のスロットだけを消す。同じブラウザで再登録した後に古い通知が届いても、新しい
+  端末鍵・新しい組（別の `PairId`）は消えない。
 - 子の組には連鎖しない（`crypto-spike.md` 5 章）。まとめて止めるときは端末ごとに失効させる。
-- 失効は現役の端末ならどれからでもできる（自分自身も）。盗まれた端末が他の端末を失効させると使えなくなる（鍵は
-  盗まれない）。復旧キットで戻せる。
-- ログ・再試行キュー・バックアップに残る値の期限は保存層の文書で決める（`crypto-spike.md` の「削除」）。
+- ブラウザ端末の失効は現役の端末ならどれからでもすぐにできる（自分自身も）。
+- **復旧キットの失効は遅らせる**: ブラウザ端末からのキットの失効は `revocation_pending` になり、72 時間後に効く
+  （`effective_at`）。その間、全端末に通知し、キット自身か現役の端末が `revoke/cancel` で取り消せる。キット自身の鍵による
+  失効（復旧の後始末）と、新しいキットが active になったときの古い世代の失効はすぐに効く。これで「盗まれた端末がキットまで
+  失効させて復旧を塞ぐ」には 72 時間かかり、気付ける。**「キットで戻せる」は、キットが失効していないときに限る**。
+- ログ・再試行キュー・バックアップに残る値の期限は U3 の保存層の文書で決める（10 章）。
 
-### 4.7 復旧（全端末を失ったとき）
+### 4.7 復旧（全端末を失ったとき、重要 9）
 
 ```mermaid
 sequenceDiagram
@@ -488,22 +617,29 @@ sequenceDiagram
   participant N as 新しいブラウザ
   participant K as キットのページ（別オリジン）
   participant S as rime-server
-  N->>K: キットのファイルを読み込む（端末鍵 kk、A と B のキット持ち分）
-  Note over K,N: K が D1（キットの組がソース、kk で認証）、N が D2（4.5 と同じ。QR の代わりに<br/>同じ端末の中で PairingInvite を渡す）
+  N->>K: キットのファイルを読み込む（アカウント、キットの端末鍵、A と B の組 ID と持ち分、世代）
+  K->>S: GET /v1/devices（キットの鍵で署名）
+  Note over K: アカウント・キットの鍵・A と B の両方の組 ID が現役で、世代 = current_kit_generation か確認
+  Note over K,N: K が D1（キットの組がソース）、N が D2（4.5 と同じ。QR の代わりに同じ端末の中で PairingInvite を渡す）
   K->>S: reshare（A と B）
-  N->>S: 保存確認 → active
-  N->>S: POST /v1/devices/{kk}/revoke（推奨: 使ったキットの組を失効）
+  N->>S: 保存確認 → 両方 active
+  N->>S: POST /v1/devices/{キットの鍵}/revoke（キット自身の鍵で、すぐに効く）
   Note over N: 新しい復旧キットを作る（4.5 の最後）
 ```
 
-キットも失っていれば復旧できない（サーバは半分しか持たない）。キットの読み込みは用途・公開鍵に加えて、サーバの
-`DeviceList` でキットの組が現役か、どのアカウントのものかを照合する（古い世代・失効済みのキットを拒否する）。
+- キットの記録（サーバ）: アカウント、キットの端末鍵、A と B の組 ID、世代、状態。キットのファイルにも同じものを入れ、
+  読み込み時に `DeviceList` と照合する。A だけ・B だけ・古い世代・別アカウント・失効済みのキットは拒否。
+- 途中で止まった復旧（A だけ確定）は登録の期限内なら再開でき、期限が切れたら 4.5 と同じく取り消す。
+- キットも失っていれば復旧できない（サーバは半分しか持たない）。
+- 結合試験（U3・U9・U10）: 部分成功の再開と期限切れ、B の通信往復を含む復旧（復旧後に NIP-46 の要求を一件処理する）、
+  古い世代・失効済み・別アカウント・用途違いのキットの拒否、復旧後の旧組の拒否（`crypto-spike.md` 8 章の未実装の試験要件）。
 
 ## 5. 端末側の NIP-46 処理（U5 と U8 の境目）
 
 - 流れ（Service Worker でも画面でも同じ部品、`apps/web/src/lib/signer/`）: push → `claim` → 要求イベントの検証
   （`id`・署名・`p` タグ = B・`pubkey` = クライアント）→ `ecdh_complete`（B）→ `nip44::decrypt_nip46` →
-  `rime_core::nip46` で解釈 → **権限判断**（`apps/web/src/lib/policy/`）→ 必要な `steps` → 応答を作って `complete`。
+  `rime_core::nip46` で解釈 → 重複排除（4.4.5）→ **権限判断**（`apps/web/src/lib/policy/`）→ 必要な `steps` → 応答を
+  作って `complete`。`progress.user_event` があれば署名し直さない。
 - 権限判断の入口（U8 が実装、U7 が設定画面）:
 
   ```ts
@@ -511,26 +647,26 @@ sequenceDiagram
   decide(client: ClientRecord, request: Nip46Method): Decision;
   ```
 
-  `ask` のとき Service Worker は通知を出してリースを延長し、利用者が通知から開いた確認ページ（iPhone 確認ページ）で
-  決める。締め切りを過ぎたら何も送らない（`release`）。
+  `ask` のとき Service Worker は通知を出してリースを延長し、利用者が通知から開いた確認ページで決める。締め切りを過ぎたら
+  何も送らない（`release`）。
 
-- 必須の規則: 未知のクライアントの `connect` は `ask`（0 章のなりすまし対策）。`connect` の `secret` は端末が bunker URI
-  を作るときに生成して覚える（サーバは知らない）。A で kind 24133 は署名しない（コアが拒否）。
+- 必須の規則: 未知のクライアントの `connect` は `ask`（0 章のなりすまし対策）。`connect` の済んでいないクライアントの
+  署名・ECDH の要求は拒否。`connect` の `secret` は端末が bunker URI を作るときに生成し、一回だけ消費する（方式による
+  保証は 4.4.5）。A で kind 24133 は署名しない（コアが拒否）。
 - NIP-04 の復号の失敗は種類を区別せず一つのエラー応答にする（パディングオラクル対策）。
-- 10 メソッドの一覧と各メソッドで使う手順:
+- 10 メソッド（[NIP-46](https://github.com/nostr-protocol/nips/blob/master/46.md)）:
 
-| メソッド                          | サーバへの追加の手順   | 備考                                  |
-| --------------------------------- | ---------------------- | ------------------------------------- |
-| `connect`                         | なし                   | secret の照合と承認、`session.relays` |
-| `get_public_key`                  | なし                   | A を返す                              |
-| `ping`                            | なし                   |                                       |
-| `sign_event`                      | `sign_user_event`      | 署名済みイベントを結果に              |
-| `nip44_encrypt` / `nip44_decrypt` | `ecdh_partial`（相手） | A の `_rpc` API                       |
-| `nip04_encrypt` / `nip04_decrypt` | `ecdh_partial`（相手） | A の NIP-04                           |
-| `switch_relays`                   | なし                   | `session.relays`                      |
-| その他・将来のメソッド            | —                      | `error` 応答（unsupported）           |
-
-（NIP-46 の版によるメソッドの増減は U5 が確定させ、この表を更新する。）
+| メソッド                          | サーバへの追加の手順   | 備考                                                                            |
+| --------------------------------- | ---------------------- | ------------------------------------------------------------------------------- |
+| `connect`                         | なし                   | secret の照合（一回だけ消費）と承認                                             |
+| `get_public_key`                  | なし                   | A を返す                                                                        |
+| `ping`                            | なし                   |                                                                                 |
+| `sign_event`                      | `sign_user_event`      | 署名済みイベントを結果に（ジョブに固定、4.4.3）                                 |
+| `nip44_encrypt` / `nip44_decrypt` | `ecdh_partial`（相手） | A の `_rpc` API                                                                 |
+| `nip04_encrypt` / `nip04_decrypt` | `ecdh_partial`（相手） | A の NIP-04                                                                     |
+| `switch_relays`                   | なし                   | 新しい一覧か `null` を返す。一覧なら `session.relays`（旧 Relay に応答、4.4.6） |
+| `logout`                          | なし                   | ack の後に権限を消す（`session.end = logout`。配送は止めない）                  |
+| その他・将来のメソッド            | —                      | `error` 応答（unsupported）                                                     |
 
 ## 6. サーバ内部の境目（内蔵 Relay・外部 Relay と NIP-46 ジョブ経路）
 
@@ -540,9 +676,12 @@ sequenceDiagram
   - `watch(Watch { signer_key, external_relays, since })` / `unwatch(signer_key)`
   - `publish(event, targets) -> oneshot::Receiver<Vec<PublishOutcome>>`
 - `Inbox`（`mpsc::Receiver<Inbound>`、有界）: ハブが kind 24133・`id` と署名の検証済み・監視中の B 宛て・イベント
-  ID で重複排除済みのイベントを、届いた Relay（`RelayRef::BuiltIn` / `External(url)`）付きで渡す。満杯なら新しいものを
-  捨てて数える（Relay を止めない）。
-- `PushSender`（U4 が実装）: `send(device_key, PushMessage) -> oneshot::Receiver<PushOutcome>`。
+  ID で重複排除済みのイベントを、届いた Relay（`RelayRef::BuiltIn` / `External(url)`）付きで渡す。
+- **キューは一本（重要 11）**: 内蔵 Relay は受け付けの判断にこの `InboxSender` を直接使い、`try_send` の結果をその
+  `EVENT` の NIP-01 `OK` にする（入った → `OK true`、満杯・終了 → `OK false "error: busy"`）。`OK true` の後ろに別の
+  キューを挟まない。外部 Relay には返す `OK` がないので、満杯なら捨てて数える。
+- `PushSender`（U4 が実装）: `send(device_key, PushMessage) -> oneshot::Receiver<PushOutcome>`。`Gone` は送った購読の版を
+  持つ（4.3）。
 - どれも同期のメソッドが channel を返す形で、`Arc<dyn …>` で持てる（future の box が要らない）。
 
 ```mermaid
@@ -557,126 +696,168 @@ sequenceDiagram
   J->>HUB: watch(B, external_relays, since)
   HUB->>EX: REQ（kind 24133、p タグ = B、since）
   WS->>HUB: EVENT（クライアントが内蔵 Relay に出した）
+  Note over WS,HUB: InboxSender.try_send の結果で OK を返す
   EX->>HUB: EVENT
   HUB->>J: Inbound（検証・重複排除済み）
   J->>J: ジョブを保存
-  J->>PS: send(各端末, PushMessage::Job)
+  J->>PS: send(端末, PushMessage::Job)
   API->>J: claim / steps / complete（保存層経由）
-  J->>HUB: publish(応答, [BuiltIn, External…])
-  HUB->>WS: 購読者へ配る
+  J->>HUB: publish(応答, [BuiltIn, External…])（未送信記録から）
+  HUB->>WS: 購読者へ配る（routes と共有した配信ハンドル）
   HUB->>EX: EVENT
 ```
 
 - 内蔵 Relay は kind 24133 だけを受け付け、保存せずライブ配信だけをする（PR #3、`docs/relay.md`）。クライアントは
   要求を送る前に応答を購読するので足りる。`relay_url` は `ServerInfo` に出し、bunker URI の既定の Relay にする。
-- 外部 Relay にもつなぐ: bunker URI に外部 Relay を含めた場合や、クライアントが `connect` で別の Relay を指定した場合。
-  外部 Relay の一覧は端末が決めて（`SessionUpdate`）、ジョブ経路が `watch` に反映する。
+- 外部 Relay にもつなぐ: bunker URI に外部 Relay を含めた場合や、`switch_relays` で端末が一覧を返した場合。一覧は端末が
+  決めて（`SessionUpdate`）、ジョブ経路が `watch` に反映する。
 - 内蔵 Relay・外部 Relay どちらから来たかで処理は変えない（応答の宛先の既定にだけ使う）。
 - PR #3（内蔵 Relay）との関係: #3 の `relay::SignerKeys`（B の検索）と `mpsc::Sender<RelayRequest>`（B 宛ての検証済み
-  イベント）は、`RelayHub` の内蔵 Relay の半分にあたる。U6 は `RelayHub` の実装の中で、`watch`/`unwatch` を
-  `SignerKeys` の登録に、`RelayRequest` を `Inbound`（`rime_api::NostrEvent` に変換、`RelayRef::BuiltIn`）に、
-  `publish` の `BuiltIn` を内蔵 Relay の配信につなぎ、外部 Relay のプールを足す。NIP-46 のジョブ経路（U5）は
-  `ports.rs` の型だけを見る。
+  イベント）は、`RelayHub` の内蔵 Relay の半分にあたる。U6 は `RelayHub` の実装の中で、
+  - `watch`/`unwatch` を共有の可変な `SignerKeys` の実装に、
+  - #3 の `RelayRequest` のキューを `Inbox` そのものに一本化し（変換のための二段目のキューを作らない。変換は送る側で
+    行い、`try_send` の結果を `OK` に反映する）、
+  - `publish` の `BuiltIn` を、#3 の `routes` と**共有した内部の配信ハンドル**につなぐ（今の `routes` は配信器を外に
+    返さないので、返すように変える）、
+  - 外部 Relay のプールを足す。
+    結合試験: Inbox が満杯のときクライアントが `OK false` を受けること、公開した応答を内蔵 Relay の購読者が受けること。
+    NIP-46 のジョブ経路（U5）は `ports.rs` の型だけを見る。
 
 ## 7. 登録の有効・無効（`REGISTRATION`）
 
 - `REGISTRATION=invite|open|closed`（`crates/rime-server/src/config.rs` の `registration`、未設定は `invite`。
-  大文字や空白を含む値は起動エラー）。`ServerInfo.registration` で端末に知らせる。
+  大文字や空白を含む値はエラー）。`ServerInfo.registration` で端末に知らせる。
 - `config::admits(mode, invite_ok)` が `POST /v1/accounts` の可否を決める。招待コードの消費はアカウント作成と同じ
-  トランザクション（U3）。招待コードの発行は管理者用のコマンド（`rime-server invite create`、U3）で、WebApp には
-  出さない。
+  トランザクション（U3）。招待コードの発行は管理者用のコマンド（`rime-server invite create`、U3）で、WebApp には出さない。
+  `CreateAccountRequest` の `Debug` は招待コードを伏せる。
 - 既存アカウントへの端末の追加・復旧はこの設定の対象外（`closed` でも使える）。
+- **今の実装の範囲**: 解析と判定の関数だけ。`main.rs` はまだ `REGISTRATION` を読まない（不正な値でも起動する）。配線は
+  U3 で、受け入れ条件は「不正な値で起動しない」「`invite` の並行要求で招待コードが一回しか消費されない」「`closed` でも
+  既存アカウントに端末を追加できる」。
 
 ## 8. 作業単位（誰がどのファイルを触るか）
 
-| 単位 | 内容                                                                                        | 触るファイル・モジュール                                                                                          | 依存                |
-| ---- | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------- |
-| U0   | 境目（この PR）。型を変えるときは Rust・TS・フィクスチャを一つの PR で                      | `docs/architecture.md`、`crates/rime-api/**`、`packages/api-types/**`、`crates/rime-server/src/{ports,config}.rs` | —                   |
-| U1   | rime-core の次段（2.4 の a〜f）                                                             | `crates/rime-core/src/**`（新規 `wire.rs`・`channel.rs`・`device_key.rs`・`persist.rs`・`nip46.rs`）              | —                   |
-| U2   | rime-wasm の束縛（2.3）                                                                     | `crates/rime-wasm/**`                                                                                             | U1                  |
-| U3   | サーバの API・認証・保存層・状態機械（登録・ジョブ・リース）・招待コード                    | `crates/rime-server/src/{api,auth,store,jobs}/**`、`main.rs`、`lib.rs` の router                                  | U1、U0              |
-| U4   | Web Push（VAPID、RFC 8291、`PushSender` の実装、購読の保存）と端末側の購読                  | `crates/rime-server/src/push/**`、`apps/web/src/lib/push/**`                                                      | U0（U3 の保存層）   |
-| U5   | NIP-46: サーバのジョブ経路（`Inbox` → ジョブ → push → 応答の公開）と端末の 10 メソッド      | `crates/rime-server/src/nip46/**`、`crates/rime-core/src/nip46.rs`、`apps/web/src/lib/signer/**`                  | U1、U2、U6 の trait |
-| U6   | 内蔵 Relay（NIP-01 の WebSocket、kind 24133 のみ）と外部 Relay のプール = `RelayHub` の実装 | `crates/rime-server/src/relay/**`                                                                                 | U0（ports.rs）      |
-| U7   | WebApp の画面（登録、取り込み、端末一覧・追加・失効、権限の設定、確認ページ）               | `apps/web/src/routes/**`、`apps/web/src/lib/ui/**`                                                                | U2、U3 の API       |
-| U8   | Service Worker（push → 通知 → 自動署名）と権限判断                                          | `apps/web/src/service-worker/**`、`apps/web/src/lib/policy/**`                                                    | U5 の `signer`      |
-| U9   | 端末の保存（IndexedDB の `JsShareStore`、端末鍵、compare-and-delete、`persist()`）          | `apps/web/src/lib/storage/**`                                                                                     | U2                  |
-| U10  | 復旧キットのページ（別オリジン）                                                            | `apps/kit/**`（新規）                                                                                             | U2、U9              |
+| 単位 | 内容                                                                                                                                                                                                         | 触るファイル・モジュール                                                                                          | 依存                        |
+| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| U0   | 境目（この PR）。型を変えるときは Rust・TS・フィクスチャ（正例・負例）を一つの PR で                                                                                                                         | `docs/architecture.md`、`crates/rime-api/**`、`packages/api-types/**`、`crates/rime-server/src/{ports,config}.rs` | —                           |
+| U1   | rime-core の暗号と通信形式だけ（2.4 の a〜e）                                                                                                                                                                | `crates/rime-core/src/**`（`nip46.rs` を除く。新規 `wire.rs`・`channel.rs`・`device_key.rs`・`persist.rs`）       | —                           |
+| U2   | rime-wasm の束縛（2.3、`PairingSession` を含む）                                                                                                                                                             | `crates/rime-wasm/**`                                                                                             | U1                          |
+| U3   | サーバの API・認証（4.1）・保存層の表と条件付き更新の部品・登録の状態機械・失効・招待コード・KMS・バックアップの方針                                                                                         | `crates/rime-server/src/{api,auth,store}/**`、`main.rs`、`lib.rs` の router                                       | U1、U0                      |
+| U4   | Web Push（VAPID、RFC 8291、`PushSender` の実装、購読の版つき保存）と端末側の購読                                                                                                                             | `crates/rime-server/src/push/**`、`apps/web/src/lib/push/**`                                                      | U0、U3 の保存層             |
+| U5   | NIP-46 の**単独の持ち主**: `rime_core::nip46`（要求の解釈・応答の組み立て）、サーバのジョブ経路（claim・steps・complete の状態機械、再配信の永続タイマー、未送信記録の公開器）、端末の 10 メソッドと重複排除 | `crates/rime-core/src/nip46.rs`、`crates/rime-server/src/nip46/**`、`apps/web/src/lib/signer/**`                  | U1、U2、U3、U4、U6 の trait |
+| U6   | 内蔵 Relay（NIP-01 の WebSocket、kind 24133 のみ）と外部 Relay のプール = `RelayHub` の実装（6 章のキューの一本化を含む）                                                                                    | `crates/rime-server/src/relay/**`                                                                                 | U0（ports.rs）              |
+| U7   | WebApp の画面（登録、取り込み、端末一覧・追加・失効と取り消し、権限の設定、確認ページ、担当端末の表示（方式 Y））                                                                                            | `apps/web/src/routes/**`、`apps/web/src/lib/ui/**`                                                                | U2、U3 の API               |
+| U8   | Service Worker（push → 通知 → 自動署名）と権限判断。端末間の権限の同期（方式 X）または引き継ぎ（方式 Y）は U5 と分担                                                                                         | `apps/web/src/service-worker/**`、`apps/web/src/lib/policy/**`                                                    | U5 の `signer`              |
+| U9   | 端末の保存（IndexedDB の `JsShareStore`、端末鍵、`op_id`、compare-and-delete、`persist()`、失効通知による削除）                                                                                              | `apps/web/src/lib/storage/**`                                                                                     | U2                          |
+| U10  | 復旧キットのページ（別オリジン）                                                                                                                                                                             | `apps/kit/**`（新規）                                                                                             | U2、U9                      |
 
 - `crates/rime-server/src/lib.rs` は U3・U4・U5・U6 が `mod` 行を足すので衝突しやすい。各自 1 行の追加に留める。
+- 保存層の表（ジョブ、リース、nonce、未送信記録、操作 ID、nonce 表）は U3 が定義し、ジョブの状態遷移の論理は U5 が書く。
+  nonce 表をバックアップから外すのは U3。
 - `ports.rs` の trait を変えたいときは U0 の範囲として、使う側と実装する側の両方に知らせる。
 - `apps/web` の中の分担は `lib/` の下のディレクトリで分ける。画面（U7）は `lib/signer`・`lib/storage`・`lib/push` を
   呼ぶだけにする。
+- U3 の受け入れ条件（抜粋）: DKG の組は pending の間と保存の失敗の後に署名・ECDH に使えない（U1-c と合わせて）、
+  `REGISTRATION` の配線（7 章）、nonce 表がバックアップに入らない、復元で失効と nonce の消費が巻き戻らない、
+  4.1 の認証が試験ベクトルを通る。
 
-## 9. 迷って決めたこと
+## 9. 決めたことと、オーナーの判断待ち
 
-| 論点                     | 決めたこと                                                                                   | 理由                                                                                        |
-| ------------------------ | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| api-types の作り方       | **手で揃える**（Rust と TS を手書き）＋共有フィクスチャで双方向に検査                        | 生成器（ts-rs 等）の依存と、生成物を Oxfmt/Oxlint pedantic に通す手間を避ける。型は小さい   |
-| `rime-core` のメッセージ | API では不透明な base64url。符号化は `rime-core` が持つ（U1-a）                              | 暗号の形式を変えても JSON の型が変わらない。JS が中身を解釈しない                           |
-| 端末の認証               | 要求ごとに端末鍵で BIP-340 署名（タグ付きハッシュ）。トークンなし                            | Service Worker が状態なしで動ける。NIP-98 は端末鍵に Nostr のイベントを署名させるので避けた |
-| 端末鍵の種類             | secp256k1（WebCrypto の非エクスポート鍵ではない）                                            | 再共有の文脈 `new_device_key` と封筒の ECDH が secp256k1 前提。保存は持ち分と同じ扱い       |
-| NIP-46 の解釈            | 端末側（rime-core `nip46` + `apps/web/src/lib/signer`）                                      | サーバは要求を復号できない（0 章）                                                          |
-| 1 往復で済ませる範囲     | claim の応答に B の ECDH 部分点と B・A の nonce commitment を入れる                          | `ping` 等は claim → complete の 1 往復。`sign_event` と NIP-04/44 は +1 往復                |
-| 複数端末                 | 全端末に push、先に claim した端末にリース（30 秒、締め切り 120 秒）、fence で古い送信を拒否 | 端末の優先順位は持たない（後で足せる）                                                      |
-| `REGISTRATION` の既定    | `invite`                                                                                     | セルフホストのサーバが知らないうちに公開されないように                                      |
-| A の一意性               | 同じ A（取り込み）はサーバ全体で一つのアカウントだけ                                         | `nsec-import.md` 5 章の未決事項。重複は混乱しか生まない                                     |
-| 新端末の登録 ID の知り方 | `GET /v1/devices/self/enrollments`（QR には入れない）                                        | QR は D2 が先に作るので、まだ ID がない                                                     |
-| 保存層                   | U3 が決める。推奨は SQLite（WAL、単一プロセス）で、リース・nonce・状態遷移を一つの DB に     | セルフホストが主。複数インスタンスは行ロックのある DB に替える                              |
-| ネイティブの非同期 trait | `AsyncShareStore` は `impl Future` を返す trait（`Send` を要求しない）                       | ブラウザの保存は単一スレッド。wasm-bindgen の future は `Send` でない                       |
+### 9.1 決めたこと
+
+| 論点                     | 決めたこと                                                                                          | 理由                                                                                            |
+| ------------------------ | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| api-types の作り方       | **手で揃える**（Rust と TS を手書き）＋共有フィクスチャ（正例の最大形・最小形、負例）で双方向に検査 | 生成器の依存と、生成物を Oxfmt/Oxlint pedantic に通す手間を避ける。型は小さい（レビューも同意） |
+| `rime-core` のメッセージ | API では不透明な正規の base64url。符号化と長さの上限は `rime-core` が持つ（U1-a）                   | 暗号の形式を変えても JSON の型が変わらない。JS が中身を解釈しない                               |
+| 端末の認証               | 要求ごとに端末鍵で BIP-340 署名。署名するバイト列・ヘッダー・時刻の幅・リプレイを試験ベクトルで固定 | Service Worker が状態なしで動ける（レビューも維持を推奨）                                       |
+| 端末鍵の種類             | secp256k1（WebCrypto の非エクスポート鍵ではない）                                                   | 再共有の文脈 `new_device_key` と封筒の ECDH が secp256k1 前提                                   |
+| NIP-46 の解釈            | 端末側（`rime_core::nip46` + `apps/web/src/lib/signer`）                                            | サーバは要求を復号できない（0 章）                                                              |
+| 作成の冪等性             | 端末が選ぶ `op_id`                                                                                  | 本文だけでは再送と意図的な再作成を区別できない                                                  |
+| ジョブの結果             | リースではなくジョブに固定（`JobProgress`）、消費済みで結果のない nonce は捨ててやり直し            | 担当が替わっても同じ要求に二つの A の署名を作らない                                             |
+| 失効の通知               | push は目印だけ。削除は失効した鍵で照会した `RevocationNotice` の組だけ                             | 遅れた通知や再登録で新しい持ち分を消さない                                                      |
+| キットの失効             | ブラウザからは 72 時間の遅延つき、取り消し可                                                        | 盗まれた端末に復旧手段を塞がれない                                                              |
+| `REGISTRATION` の既定    | `invite`                                                                                            | セルフホストのサーバが知らないうちに公開されないように                                          |
+| 保存層                   | U3 が決める。推奨は SQLite（WAL、単一プロセス）。複数インスタンスは行ロックのある DB に替える       | セルフホストが主                                                                                |
+| 非同期の保存アダプター   | `AsyncShareStore` は `impl Future` を返す trait（`Send` を要求しない）                              | ブラウザの保存は単一スレッド                                                                    |
+
+### 9.2 オーナーの判断待ち（答えが来るまで確定しない）
+
+- **(a) `sign_event` でサーバにイベント全体を見せるか、ID だけか。**
+  - 全体（今の型）: サーバは自分で ID を計算し直し、A の方針（kind 24133 を署名しない）をコアで検査できる。サーバは署名
+    する内容（下書き・DM の宛先なども）を見る。利用者への説明に「署名した投稿の内容はサーバに見えます」と明記する。
+  - ID だけ: サーバは 32 バイトのハッシュに署名の持ち分を出すことになり、コアの「任意のハッシュに署名する入口はない」と
+    A の方針の検査がサーバ側で崩れる（端末の判断だけに頼る）。ID の原像（`[0,pubkey,…]`）であることもサーバは確かめ
+    られない。採るなら、署名ポリシーの検証を端末側に移す別設計と、コアの API の追加（ID への署名、用途の縛り）が要る。
+  - どちらでも: 端末アプリの配布元を API サーバと同じ管理にすると、配布元の侵害は IndexedDB の全秘密に及ぶ（0 章）。
+- **(b) 全端末に push して先着 1 台か、セッションごとに担当端末を固定して引き継ぐか。** 4.4.1 と 4.4.5。レビューは
+  初版に Y を推奨。X なら共有の重複排除・権限・再配信を同じリリースの要件にする。
+- **(c) 取り込んだ A の一意性: サーバ全体か、アカウント内か。**
+  - サーバ全体: 所有の証明が済む active の確定時に DB の一意制約で競合を解決し、未完了の取り込みが他人の A を占有しない
+    ようにする（pending は一意制約に数えない）。全端末を失った所有者が元の nsec を持つ場合の再登録・移管と、最後の
+    組が失効した後の扱いを決める。
+  - アカウント内: 一つの A を用途の違う複数のアカウントで使える。サーバ全体の制約は要らない。
 
 ## 10. 「本番に向けた要件」「次の段階の要件」の対応表
 
 `crypto-spike.md` の「本番に向けた要件」「残る危険」と、`nsec-import.md` の「次にやること」「次の段階の要件（保存層）」
-「残る危険」を、どの部品で満たすか。
+「残る危険」を、どの部品で満たすか。**状態**: 設計済み = この文書と型で契約を決めた、要実装 = 担当の単位で実装と試験、
+**本番前提（未達）** = 今の設計では満たせず、本番の前に別の設計と担当の完了が要る。
 
-| 要件（出典）                                                                        | 満たす部品                                                                                                               |
-| ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| 登録 ID ごとに `ε`・`δ` を永続的に固定、再送は同じメッセージだけ（spike）           | U3（登録の行に `ServerCommitState` を保存、手順の冪等化）、U9（D1 の `enrollments` ストアに `δ` を固定）、4.1 の再送規則 |
-| タイムアウト・並行・再送・クラッシュの負例テスト（spike）                           | U3                                                                                                                       |
-| 寄与の秘匿は各当事者の一様な乱数（spike）                                           | U1（`OsRng`、wasm は `crypto.getRandomValues`）。コードで証明はできない                                                  |
-| 一覧の完全性（認証済みの履歴）（spike）                                             | 当面: D1 の `known_shares` 控え（U9）とサーバの一覧の照合（4.5）。署名付き台帳は後の段階                                 |
-| D1・D2 の E2E 認証、サーバによる端末鍵の認証、役割ごとの認可（spike）               | U1-d（封筒）、U1-e と U3（要求の署名、登録範囲だけの新端末）、4.5                                                        |
-| 有効化・失効照会・サーバ持ち分の保存を一つのトランザクション（spike）               | U3（`EnrollmentRegistry` の照会をそのトランザクション内で）                                                              |
-| 確定失敗時は pending から再開、確定後の応答喪失は `PairId` だけ（spike）            | U3、`EnrollmentReply::Active`                                                                                            |
-| 複数インスタンスでの直列化（行ロック・条件付き更新）（spike）                       | U3（SQLite の単一書き込み。複数インスタンスにするとき行ロック）                                                          |
-| `ServerEnrollment` の永続表現（spike）                                              | U1-b、U3                                                                                                                 |
-| `PreparedActivation`・`storage_bytes` をログや応答に出さない（spike）               | U3（`rime-api` の秘密フィールドの doc、`B64` の `Debug` は長さだけ）                                                     |
-| `MAX_KNOWN_SHARES` の上限と警告（spike）                                            | U3（上限に近づいたら `DeviceList` 取得時に警告）、U7（表示）                                                             |
-| サービス層のテスト（クラッシュ、DB 失敗、有効化と失効の同時実行、復元）（spike）    | U3                                                                                                                       |
-| 長さ・件数の上限をデコード前に（spike）                                             | U3（本文 64 KiB）、U1-a（各デコーダー）                                                                                  |
-| 削除（サーバ持ち分・`δ`・`ε`・`r`・pending・ログ・バックアップ）（spike）           | U3（4.6 の失効トランザクション、保持期間の文書）                                                                         |
-| 復旧キットの照合（組 ID・世代・失効）（spike）                                      | U10、U3（`DeviceList`）、4.7                                                                                             |
-| サーバの署名 nonce の永続化と一回性（spike 危険）                                   | U1-b（結び付けた永続形式）、U3（署名の前に条件付きで取り出して消す、4.4）                                                |
-| 協調 ECDH のオラクル（認証・レート制限・記録）（spike 危険）                        | U3（ジョブとリースに結び付け、相手は一つ、レート制限、記録）、4.4                                                        |
-| NIP-04 のパディングオラクル（spike 危険）                                           | U5（端末側の復号失敗を一つの応答に）、5 章                                                                               |
-| 端末側の持ち分は専用オリジン・CSP（spike 危険）                                     | U7・U8（WebApp のオリジンを秘密用に、LP は別オリジン、CSP）                                                              |
-| 復旧キットの信頼境界（別オリジン）（spike 8 章）                                    | U10（`apps/kit`、別オリジン）                                                                                            |
-| 通信形式・E2E 経路・要求 ID の照合（spike 次 3）                                    | この PR（JSON の型、4 章）、U1-a・U1-d、U5（NIP-46 の要求 `id`）                                                         |
-| rime-wasm に取り込みと保存確認の束縛（nsec 次 1）                                   | U2（2.3、nsec の入口は `importNsec` 一つ）                                                                               |
-| IndexedDB の `ShareStore`、非同期版、`persist()`（nsec 次 2）                       | この PR（`AsyncShareStore`・`store_and_respond_async`）、U9                                                              |
-| `ForServerImport`・`StorageChallenge`・`StorageCheck` のシリアライズ（nsec 次 3）   | U1-a（バイト列）、この PR（`import_shares`・`storage_challenge`・`storage_check` の運び方）                              |
-| チャレンジ nonce の永続化、失敗回数の制限、取り込みの方針（nsec 次 4）              | U1-b、U3（登録 ID ごとのレート制限と上限での取り消し、A の一意性、9 章）                                                 |
-| 取り込みの注意書きと入力欄の要件（nsec 次 5）                                       | U7                                                                                                                       |
-| 中断した書き込みの掃除、compare-and-delete、壊れた値を自動で消さない（nsec 保存層） | U9（3 章）                                                                                                               |
-| 有効な持ち分を消すのは失効の手順だけ（nsec 保存層）                                 | U9、U7（失効の画面）、`PushMessage::Revoked`                                                                             |
-| `ForServerImport` の `s` の送信経路（nsec 危険）                                    | TLS ＋ 要求の署名（4.1）。サーバは当事者なので E2E は不要                                                                |
-| 保存の永続性（ITP の追い出し）（nsec 危険）                                         | U9（`persist()`）、U7（有効化直後の復旧キット作成）                                                                      |
-| DKG の組も保存確認（この PR で見つけた抜け）                                        | U1-c                                                                                                                     |
+| 要件（出典）                                                                        | 満たす部品                                                                                                                           | 状態・完了条件                                                                                         |
+| ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| 一覧の完全性（認証済みの履歴）（spike）                                             | U1（端末が署名する追記型の台帳の形式）、U3（保存と配布）、U9（検証と控え）                                                           | **本番前提（未達）**。完了: 新しい D1 が台帳から過去の失効組を含む一覧を検証でき、サーバの改ざんを検出 |
+| 並行登録の検知（同じ古い一覧）（spike）                                             | U3（一覧の版を登録に記録し、確定を版で条件付け、4.5）                                                                                | 設計済み・要実装。完了: 同じ版の二つの登録の二つ目が確定しない試験                                     |
+| 登録 ID ごとに `ε`・`δ` を永続的に固定、再送は同じメッセージだけ（spike）           | U3（登録の行に `ServerCommitState`、手順の冪等化）、U9（D1 の `enrollments` に `δ`）、4.1 の操作 ID                                  | 設計済み・要実装                                                                                       |
+| タイムアウト・並行・再送・クラッシュの負例テスト（spike）                           | U3、U5                                                                                                                               | 要実装                                                                                                 |
+| 寄与の秘匿は各当事者の一様な乱数（spike）                                           | U1（`OsRng`、wasm は `crypto.getRandomValues`）                                                                                      | コードでは証明できない                                                                                 |
+| D1・D2 の E2E 認証、サーバによる端末鍵の認証、役割ごとの認可（spike）               | U1-d（封筒）、U2（`PairingSession`）、U1-e と U3（4.1 の認証と認可）                                                                 | 設計済み・要実装（認証は試験ベクトルで固定済み）                                                       |
+| 有効化・失効照会・サーバ持ち分の保存を一つのトランザクション（spike）               | U3                                                                                                                                   | 設計済み・要実装                                                                                       |
+| 確定失敗時は pending から再開、確定後の応答喪失は `PairId` だけ（spike）            | U3、`EnrollmentReply::Active`                                                                                                        | 設計済み・要実装                                                                                       |
+| 複数インスタンスでの直列化（spike）                                                 | U3                                                                                                                                   | 単一プロセスの SQLite なら設計済み。複数インスタンスは**本番前提（未達）**                             |
+| `ServerEnrollment` の永続表現（spike）                                              | U1-b、U3                                                                                                                             | 要実装                                                                                                 |
+| サーバ持ち分を守る KMS の境界（spike 危険）                                         | U3（持ち分・pending・nonce を KMS で包む鍵の管理、鍵の更新と古いラップ鍵の廃棄）                                                     | **本番前提（未達）**。完了: 平文の持ち分が DB・ログ・バックアップに出ない試験と、鍵の更新手順          |
+| 消費前の保存確認 nonce・署名 nonce の暗号化（spike・nsec 危険）                     | U1-b（結び付けた永続形式）、U3（KMS で包み、バックアップから外した nonce 表、4.4.3）                                                 | 設計済み・要実装                                                                                       |
+| `PreparedActivation`・`storage_bytes` をログや応答に出さない（spike）               | U3（`rime-api` の秘密フィールドの doc、`B64` の `Debug` は長さだけ）                                                                 | 要実装                                                                                                 |
+| `MAX_KNOWN_SHARES` の上限と警告（spike）                                            | U3、U7                                                                                                                               | 要実装                                                                                                 |
+| サービス層のテスト（クラッシュ、DB 失敗、有効化と失効の同時実行、復元）（spike）    | U3（**復元で失効状態や nonce の消費が巻き戻らない**試験を含む）                                                                      | 要実装                                                                                                 |
+| 長さ・件数の上限をデコード前に（spike）                                             | U3（本文 64 KiB）、U1-a（各デコーダー）                                                                                              | 要実装                                                                                                 |
+| 削除（サーバ持ち分・`δ`・`ε`・`r`・pending・ログ・バックアップ）（spike）           | U3（4.6 のトランザクション。**親の組から作った登録と、その組を作った登録の両方向**の中間値、過去のラップ鍵、バックアップの保持期限） | 設計済み・要実装。保持期限は U3 の文書で決める                                                         |
+| 復旧キットの照合（組 ID・世代・失効）（spike）                                      | U3（キットの記録と `current_kit_generation`）、U10、4.7                                                                              | 設計済み・要実装（結合試験は 4.7）                                                                     |
+| サーバの署名 nonce の永続化と一回性（spike 危険）                                   | U1-b、U3・U5（4.4.3 の条件付き更新、結果のない nonce は捨てる）                                                                      | 設計済み・要実装                                                                                       |
+| 協調 ECDH のオラクル（認証・レート制限・記録）（spike 危険）                        | U5（ジョブに相手を固定）、U3（レート制限と記録）                                                                                     | 設計済み・要実装                                                                                       |
+| NIP-04 のパディングオラクル（spike 危険）                                           | U5（端末側の復号失敗を一つの応答に）                                                                                                 | 要実装                                                                                                 |
+| 端末側の持ち分は専用オリジン・CSP（spike 危険）                                     | U7・U8                                                                                                                               | 要実装。配布元の信頼は 9.2 (a) の注記                                                                  |
+| 復旧キットの信頼境界（別オリジン）（spike 8 章）                                    | U10                                                                                                                                  | 要実装                                                                                                 |
+| 通信形式・E2E 経路・要求 ID の照合（spike 次 3）                                    | この PR（JSON の型、4 章）、U1-a・U1-d、U5（要求 ID は 4.4.5、方式待ち）                                                             | 型は設計済み。要求 ID の一回性は 9.2 (b) 待ち                                                          |
+| rime-wasm に取り込みと保存確認の束縛（nsec 次 1）                                   | U2                                                                                                                                   | 要実装                                                                                                 |
+| IndexedDB の `ShareStore`、非同期版、`persist()`（nsec 次 2）                       | この PR（`AsyncShareStore`・`store_and_respond_async`）、U9                                                                          | 非同期版は済み。IndexedDB は要実装                                                                     |
+| `ForServerImport`・`StorageChallenge`・`StorageCheck` のシリアライズ（nsec 次 3）   | U1-a、この PR（運び方）                                                                                                              | 要実装                                                                                                 |
+| チャレンジ nonce の永続化、失敗回数の制限、取り込みの方針（nsec 次 4）              | U1-b、U3（登録 ID ごとのレート制限と上限での取り消し）                                                                               | 要実装。A の一意性は 9.2 (c) 待ち                                                                      |
+| 取り込みの注意書きと入力欄の要件（nsec 次 5）                                       | U7                                                                                                                                   | 要実装                                                                                                 |
+| 中断した書き込みの掃除、compare-and-delete、壊れた値を自動で消さない（nsec 保存層） | U9（3 章）                                                                                                                           | 要実装                                                                                                 |
+| 有効な持ち分を消すのは失効の手順だけ（nsec 保存層）                                 | U9（`RevocationNotice` の組だけ、4.6）                                                                                               | 設計済み・要実装                                                                                       |
+| `ForServerImport` の `s` の送信経路（nsec 危険）                                    | TLS ＋ 要求の署名（4.1）                                                                                                             | 設計済み                                                                                               |
+| 保存の永続性（ITP の追い出し）（nsec 危険）                                         | U9（`persist()`）、U7                                                                                                                | 要実装                                                                                                 |
+| DKG の組も保存確認（この PR で見つけた抜け）                                        | U1-c、U3 の受け入れ条件（8 章）                                                                                                      | 要実装                                                                                                 |
 
 ## 11. 型のずれの検出（api-types）
 
-- Rust: `crates/rime-api`（`deny_unknown_fields`、省略可能なフィールドは `null` でなく省略）。サーバはこれを使う。
-- TS: `packages/api-types/src/*.ts`（同じ名前・同じ形）。WebApp と Service Worker はこれを使う。
-- フィクスチャ: `packages/api-types/fixtures/*.json`。`<型>.json`、共用体は `<型>.<タグ>.json`、文字列の列挙は
-  `<型>.json` に全値の配列。
-  - TS（`packages/api-types/test/fixtures.test.ts`）: 型付きの例（`satisfies`。共用体は全バリアント、列挙は全値が
-    型で強制される）がフィクスチャと一致し、例のないフィクスチャがないこと。
-  - Rust（`crates/rime-api/tests/fixtures.rs`）: 全フィクスチャが名前の型でパースでき（未知のフィールドは拒否）、同じ
-    JSON に戻ること。全バリアント・全値にフィクスチャがあること（網羅的な `match` なので、バリアントを足すと一覧を
-    直すまでコンパイルが通らない）。チェックしていないフィクスチャがないこと。
-- 検出できること: 片側だけのフィールド（必須・省略可能とも、フィクスチャに入っていれば）、片側だけのバリアント・値、
-  名前・タグの違い。**規則: フィクスチャは省略可能なフィールドもすべて埋める**（埋めないと、片側だけにある省略可能な
-  フィールドは見逃す）。
+- Rust: `crates/rime-api`（`deny_unknown_fields`、省略可能なフィールドは省略だけを許し **`null` は拒否**
+  （`no_null`）、16 進は小文字で長さ固定、base64url は正規形だけ（`=` なし、最後の文字の使わないビットが 0））。
+- TS: `packages/api-types/src/*.ts`（同じ名前・同じ形、`exactOptionalPropertyTypes` で `undefined`・`null` は不可）。
+- フィクスチャ: `packages/api-types/fixtures/`。
+  - 正例: `<型>.json`（**省略可能なフィールドもすべて埋めた最大形**）、省略可能なフィールドを持つ型は
+    `<型>.minimal.json`（省略可能なものを全部省いた最小形）、共用体は `<型>.<タグ>.json`、文字列の列挙は `<型>.json` に
+    全値の配列。
+  - 負例: `invalid/<型>.<場合>.json`。`null`、必須の欠落、未知のフィールド、未知のタグ、古い形。TS では各負例が
+    `@ts-expect-error` つきの例なので、TS が受け付けるようになるとコンパイルが通らない。16 進の大文字・長さ、base64url の
+    パディング・非正規形・別の字母は TS の `string` では表せないので Rust 側だけで拒否する（端末は自分で作る値を正規の
+    形で作る）。
+  - TS（`test/fixtures.test.ts`）: 例とファイルが一致し、例のないファイルがない。Rust（`tests/fixtures.rs`）: 正例が名前の
+    型でパースでき同じ JSON に戻る、全バリアント・全値にファイルがある（網羅的な `match`）、負例はすべて拒否される。
+- 検出できること: 片側だけのフィールド・バリアント・値、名前・タグの違い（最大形）、片側だけ必須にしたフィールド
+  （最小形）、`null` の扱いの違い（負例）。
+- 要求の認証の試験ベクトル: `packages/api-types/vectors/request-auth.json`（4.1）。
 - 更新: `RIME_UPDATE_FIXTURES=1 pnpm --filter @rime/api-types test` で TS の例から書き直し、`just fix` で整形、
-  `cargo test -p rime-api` で Rust 側を確認。
+  `cargo test -p rime-api` で Rust 側を確認。認証のベクトルは
+  `cargo test -p rime-api --test auth_vectors -- --ignored write_auth_vectors`。
