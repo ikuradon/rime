@@ -1,4 +1,5 @@
 export { Connection, type ConnectionOptions } from "./connection.ts";
+export { SchemaOutdatedError } from "./schema-errors.ts";
 export { transact, type DbSource } from "./db.ts";
 export {
   accountOfDeviceKey,

@@ -69,3 +69,22 @@ export function must<T>(value: T | null | undefined): T {
   }
   return value;
 }
+
+/** A raw connection that never lets go on `versionchange` (an old bundle). */
+export function openIgnoringVersionChange(
+  factory: IDBFactory,
+  version: number,
+): Promise<IDBDatabase> {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = factory.open("rime", version);
+    request.addEventListener("upgradeneeded", () => {
+      request.result.createObjectStore("x");
+    });
+    request.addEventListener("success", () => {
+      resolve(request.result);
+    });
+    request.addEventListener("error", () => {
+      reject(request.error ?? new Error("open failed"));
+    });
+  });
+}

@@ -1,10 +1,16 @@
 import type { DbSource } from "./db.ts";
+import { SchemaOutdatedError } from "./schema-errors.ts";
 import { DB_NAME, SCHEMA_VERSION, upgrade } from "./schema.ts";
 
 export interface ConnectionOptions {
   name?: string;
   version?: number;
   factory?: IDBFactory;
+  /**
+   * Called when opening is waiting on another connection that has not closed
+   * (an upgrade is blocked, or ours is). Show "close other Rime tabs" or retry.
+   */
+  onBlocked?: () => void;
 }
 
 async function closeWhenOpen(opened: Promise<IDBDatabase>): Promise<void> {
@@ -24,12 +30,14 @@ export class Connection implements DbSource {
   readonly #name: string;
   readonly #version: number;
   readonly #factory: IDBFactory;
+  readonly #onBlocked: (() => void) | undefined;
   #opened: Promise<IDBDatabase> | null = null;
 
   constructor(options: ConnectionOptions = {}) {
     this.#name = options.name ?? DB_NAME;
     this.#version = options.version ?? SCHEMA_VERSION;
     this.#factory = options.factory ?? indexedDB;
+    this.#onBlocked = options.onBlocked;
   }
 
   db(): Promise<IDBDatabase> {
@@ -65,8 +73,18 @@ export class Connection implements DbSource {
         db.addEventListener("close", drop);
         resolve(db);
       });
+      request.addEventListener("blocked", () => {
+        this.#onBlocked?.();
+      });
       request.addEventListener("error", () => {
-        reject(request.error ?? new Error("could not open the database"));
+        const { error } = request;
+        // The database is already newer than this code: the page or Service
+        // Worker running this bundle is out of date and must be reloaded.
+        reject(
+          error?.name === "VersionError"
+            ? new SchemaOutdatedError()
+            : (error ?? new Error("could not open the database")),
+        );
       });
     });
     opened.catch(() => {

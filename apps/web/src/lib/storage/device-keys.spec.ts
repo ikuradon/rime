@@ -55,3 +55,18 @@ describe("device keys", () => {
     expect(await currentDevicePublicKey(connection)).toBe(hex(0x44));
   });
 });
+
+describe("device key pointer", () => {
+  const key = hex(0x11);
+
+  it("a stale retry of an old key does not move the current key back (A → B → A from two tabs)", async () => {
+    const factory = freshFactory();
+    const tabA = tab(factory);
+    const tabB = tab(factory);
+    await saveDeviceKey(tabA, key, bytes(1));
+    await saveDeviceKey(tabB, hex(0x44), bytes(2));
+    await saveDeviceKey(tabA, key, bytes(1));
+    expect(await currentDevicePublicKey(tabA)).toBe(hex(0x44));
+    expect(await currentDevicePublicKey(tabB)).toBe(hex(0x44));
+  });
+});

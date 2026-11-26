@@ -2,14 +2,57 @@ import type { RevocationNotice } from "@rime/api-types";
 
 import { assertHex32 } from "./bytes.ts";
 import { onSuccess, transact, type DbSource } from "./db.ts";
-import { isDeviceAccountRecord, row } from "./records.ts";
+import { isDeviceAccountRecord, isShareRecord, row } from "./records.ts";
 import { META_KEYS, STORES } from "./schema.ts";
 
 export type RevocationOutcome =
   | { applied: false; reason: "not-current-device-key" | "notice-mismatch" }
-  | { applied: true; deleted: string[] };
+  /** `kept`: listed slots whose row was not that pair's share (left untouched). */
+  | { applied: true; deleted: string[]; kept: string[] };
 
 const NOT_CURRENT: RevocationOutcome = { applied: false, reason: "not-current-device-key" };
+
+/**
+ * Compare-and-delete for each listed slot, inside the caller's transaction:
+ * read the slot and delete it only if the row really is that pair's share.
+ * Anything else (another pair's row, a malformed row) is kept.
+ */
+function deleteMatchingSlots(
+  shares: IDBObjectStore,
+  pairs: readonly string[],
+  finish: (deleted: string[], kept: string[]) => void,
+): void {
+  const deleted: string[] = [];
+  const kept: string[] = [];
+  let remaining = pairs.length;
+  const settle = (): void => {
+    remaining -= 1;
+    if (remaining === 0) {
+      finish(deleted, kept);
+    }
+  };
+  if (pairs.length === 0) {
+    finish(deleted, kept);
+  }
+  for (const pair of pairs) {
+    onSuccess(shares.get(pair), (slot) => {
+      let mine: boolean | undefined;
+      try {
+        const found = row(slot, isShareRecord, "share");
+        mine = found === undefined ? undefined : found.pairId === pair;
+      } catch {
+        mine = false;
+      }
+      if (mine === true) {
+        shares.delete(pair);
+        deleted.push(pair);
+      } else if (mine === false) {
+        kept.push(pair);
+      }
+      settle();
+    });
+  }
+}
 
 /**
  * Applies an authenticated `RevocationNotice` (architecture 4.6). The caller
@@ -53,11 +96,9 @@ export async function applyRevocationNotice(
               done({ applied: false, reason: "notice-mismatch" });
               return;
             }
-            const shares = tx.objectStore(STORES.shares);
-            for (const pair of pairs) {
-              shares.delete(pair);
-            }
-            done({ applied: true, deleted: pairs });
+            deleteMatchingSlots(tx.objectStore(STORES.shares), pairs, (deleted, kept) => {
+              done({ applied: true, deleted, kept });
+            });
           } catch (error) {
             fail(error);
           }

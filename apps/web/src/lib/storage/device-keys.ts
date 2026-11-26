@@ -18,7 +18,8 @@ export interface StoredDeviceKey {
 
 /**
  * Stores a device key before any account exists, and makes it this browser's
- * current key. The row is keyed by the **public key**; the account comes later
+ * current key (only when it is new: saving a key that is already stored again
+ * never moves the current pointer). The row is keyed by the **public key**; the account comes later
  * as a separate row (`bindDeviceKeyToAccount`). Saving the same key again is a
  * no-op; a different secret under the same public key is rejected.
  * Resolves after the commit.
@@ -36,6 +37,7 @@ export async function saveDeviceKey(
     onSuccess(keys.get(publicKeyHex), (value) => {
       try {
         const existing = row(value, isDeviceKeyRecord, "device key");
+        const meta = tx.objectStore(STORES.meta);
         if (existing === undefined) {
           const record: DeviceKeyRecord = {
             publicKey: publicKeyHex,
@@ -43,11 +45,20 @@ export async function saveDeviceKey(
             createdAt: Date.now(),
           };
           keys.put(record, publicKeyHex);
-        } else if (!sameBytes(existing.bytes, own)) {
+          // A new key becomes the current one.
+          meta.put(publicKeyHex, META_KEYS.currentDeviceKey);
+        } else if (sameBytes(existing.bytes, own)) {
+          // A retry of a key that is already stored must not move the pointer
+          // (another tab may have saved a newer key meanwhile). It only
+          // restores a missing pointer.
+          onSuccess(meta.count(META_KEYS.currentDeviceKey), (count) => {
+            if (count === 0) {
+              meta.put(publicKeyHex, META_KEYS.currentDeviceKey);
+            }
+          });
+        } else {
           fail(new DeviceKeyConflictError());
-          return;
         }
-        tx.objectStore(STORES.meta).put(publicKeyHex, META_KEYS.currentDeviceKey);
       } catch (error) {
         fail(error);
       }
