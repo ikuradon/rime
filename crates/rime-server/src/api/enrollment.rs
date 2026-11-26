@@ -99,13 +99,11 @@ pub(super) async fn handle(
   key: Id,
   route: EnrollmentRoute,
 ) -> Result<Response, Failure> {
-  if let EnrollmentRoute::SetPush(push) = &route
-    && !api
+  if let EnrollmentRoute::SetPush(push) = &route {
+    api
       .push_destinations
-      .accepts(&push.subscription.endpoint)
-      .await
-  {
-    return Err(ErrorCode::BadRequest.into());
+      .validate_registration(&push.subscription.endpoint)
+      .await?;
   }
   let (reply, wake) = api
     .store

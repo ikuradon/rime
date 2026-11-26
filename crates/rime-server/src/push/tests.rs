@@ -316,6 +316,64 @@ fn http_statuses_classify_without_request_or_response_data() {
   }
 }
 
+#[tokio::test(start_paused = true)]
+async fn terminal_client_errors_warn_at_most_once_per_status_per_minute() {
+  #[derive(Default, Clone)]
+  struct Capture(Arc<Mutex<Vec<u8>>>);
+
+  impl std::io::Write for Capture {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  let capture = Capture::default();
+  let writer = capture.clone();
+  let subscriber = tracing_subscriber::fmt()
+    .without_time()
+    .with_target(false)
+    .with_ansi(false)
+    .with_max_level(tracing::Level::INFO)
+    .with_writer(move || writer.clone())
+    .finish();
+  let _guard = tracing::subscriber::set_default(subscriber);
+  let warnings = ResponseWarnings::default();
+  let record = |status| warnings.record(status, classify(status, 1));
+  for status in [
+    StatusCode::BAD_REQUEST,
+    StatusCode::UNAUTHORIZED,
+    StatusCode::FORBIDDEN,
+    StatusCode::PAYLOAD_TOO_LARGE,
+    StatusCode::GONE,
+    StatusCode::TOO_MANY_REQUESTS,
+    StatusCode::SERVICE_UNAVAILABLE,
+    StatusCode::CREATED,
+  ] {
+    record(status);
+    record(status);
+  }
+  tokio::time::advance(Duration::from_secs(59)).await;
+  record(StatusCode::UNAUTHORIZED);
+  tokio::time::advance(Duration::from_secs(1)).await;
+  record(StatusCode::UNAUTHORIZED);
+  let captured = capture.0.lock().unwrap();
+  let logs: Vec<_> = std::str::from_utf8(&captured)
+    .unwrap()
+    .lines()
+    .map(str::trim)
+    .collect();
+  let prefix = "WARN Web Push service rejected the request status=";
+  let statuses: Vec<_> = logs
+    .iter()
+    .map(|line| line.strip_prefix(prefix).unwrap())
+    .collect();
+  assert_eq!(statuses, ["400", "401", "403", "413", "401"]);
+}
+
 #[tokio::test]
 async fn tls_delivery_decrypts_and_does_not_follow_redirects() {
   let files = Files::new();
@@ -514,6 +572,48 @@ async fn expired_outbox_entries_are_discarded_without_sending() {
   files.sender(&store, clock).drain_once().await.unwrap();
   assert!(mock.requests.try_recv().is_err());
   assert_eq!(files.count("devices_changed"), 0);
+}
+
+#[tokio::test]
+async fn restored_safe_mode_does_not_seed_consume_or_reschedule_pushes() {
+  let files = Files::new();
+  let mut mock = MockPush::start(&files).await;
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  files.seed_devices(&[FIRST]);
+  put(&store, &clock, FIRST, mock.subscription("/restore")).await;
+  let enqueue = || {
+    files
+      .sql()
+      .execute(
+        "INSERT INTO devices_changed (account_id, created_at) VALUES (?1, ?2)",
+        params![ACCOUNT, NOW],
+      )
+      .unwrap();
+  };
+  enqueue();
+  assert_eq!(store.due_push(NOW).await.unwrap().len(), 1);
+  enqueue();
+  let backup = files.root.join("backup.db");
+  store.backup(backup.clone(), NOW).await.unwrap();
+  drop(store);
+  fs::copy(backup, files.root.join("data/main.db")).unwrap();
+
+  let store = files.store();
+  assert!(store.run(|db| Ok(db.in_safe_mode())).await.unwrap());
+  clock.0.store(NOW + 30, Ordering::Relaxed);
+  files.sender(&store, clock).drain_once().await.unwrap();
+
+  assert!(mock.requests.try_recv().is_err());
+  assert_eq!(files.count("devices_changed"), 2);
+  assert_eq!(files.count("push_deliveries"), 1);
+  let next: u64 = files
+    .sql()
+    .query_row("SELECT next_attempt_at FROM push_deliveries", [], |row| {
+      row.get(0)
+    })
+    .unwrap();
+  assert_eq!(next, NOW + 30);
 }
 
 #[tokio::test]

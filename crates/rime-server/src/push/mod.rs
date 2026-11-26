@@ -5,7 +5,12 @@ mod destination;
 mod http;
 mod vapid;
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+  collections::BTreeMap,
+  path::Path,
+  sync::{Arc, Mutex, PoisonError},
+  time::Duration,
+};
 
 use anyhow::Result;
 use axum::{
@@ -17,6 +22,7 @@ use futures_util::future::join_all;
 use rime_api::{PushMessage, WebPushSubscription};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Semaphore, oneshot};
+use tokio::time::Instant;
 
 use crate::{
   ports::{PushOutcome, PushSender, PushTarget},
@@ -30,6 +36,7 @@ pub use vapid::generate;
 
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const QUEUE_INTERVAL: Duration = Duration::from_secs(1);
+const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Sends Web Push and drains the server's three persistent notification queues.
 #[derive(Clone)]
@@ -42,6 +49,7 @@ struct Inner {
   destinations: PushDestinations,
   http: Http,
   connections: Semaphore,
+  response_warnings: ResponseWarnings,
 }
 
 impl std::fmt::Debug for WebPush {
@@ -56,6 +64,35 @@ enum Delivery {
   Gone(u64),
   Retry,
   Failed,
+}
+
+#[derive(Default)]
+struct ResponseWarnings(Mutex<BTreeMap<StatusCode, Instant>>);
+
+impl ResponseWarnings {
+  fn record(&self, status: StatusCode, delivery: Delivery) {
+    if status.is_client_error() && delivery == Delivery::Failed && self.should_warn(status) {
+      tracing::warn!(
+        status = status.as_u16(),
+        "Web Push service rejected the request"
+      );
+    } else {
+      tracing::debug!(status = status.as_u16(), "Web Push response");
+    }
+  }
+
+  fn should_warn(&self, status: StatusCode) -> bool {
+    let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    if last
+      .get(&status)
+      .is_some_and(|at| now.duration_since(*at) < WARNING_INTERVAL)
+    {
+      return false;
+    }
+    last.insert(status, now);
+    true
+  }
 }
 
 impl From<Delivery> for PushOutcome {
@@ -92,6 +129,7 @@ impl WebPush {
       destinations,
       http,
       connections: Semaphore::new(32),
+      response_warnings: ResponseWarnings::default(),
     })))
   }
 
@@ -99,14 +137,14 @@ impl WebPush {
   pub async fn maintain(&self) {
     let mut interval = tokio::time::interval(QUEUE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_warning: Option<tokio::time::Instant> = None;
+    let mut last_warning: Option<Instant> = None;
     loop {
       interval.tick().await;
       if self.drain_once().await.is_err()
-        && last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+        && last_warning.is_none_or(|last| last.elapsed() >= WARNING_INTERVAL)
       {
         tracing::warn!("Web Push queue could not complete");
-        last_warning = Some(tokio::time::Instant::now());
+        last_warning = Some(Instant::now());
       }
     }
   }
@@ -216,8 +254,9 @@ impl WebPush {
     };
     match self.0.http.post(destination, make_request).await {
       Ok(Some(status)) => {
-        tracing::debug!(status = status.as_u16(), "Web Push response");
-        classify(status, version)
+        let delivery = classify(status, version);
+        self.0.response_warnings.record(status, delivery);
+        delivery
       }
       Ok(None) => Delivery::Failed,
       Err(_) => {

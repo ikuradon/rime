@@ -1,6 +1,7 @@
-use std::{collections::HashSet, net::SocketAddr, path::Path, time::Duration};
+use std::{collections::HashSet, io, net::SocketAddr, path::Path, time::Duration};
 
 use anyhow::{Context as _, Result};
+use rime_api::ErrorCode;
 use rustls::{RootCertStore, pki_types::CertificateDer};
 use url::{Host, Url};
 
@@ -16,6 +17,15 @@ pub struct PushDestinations {
 pub(super) enum DestinationError {
   Rejected,
   Resolution,
+}
+
+impl From<DestinationError> for ErrorCode {
+  fn from(error: DestinationError) -> Self {
+    match error {
+      DestinationError::Rejected => Self::BadRequest,
+      DestinationError::Resolution => Self::Unavailable,
+    }
+  }
 }
 
 pub(super) struct Destination {
@@ -71,15 +81,23 @@ impl PushDestinations {
   }
 
   /// Validates an endpoint for subscription registration, including DNS results.
-  pub(crate) async fn accepts(&self, input: &str) -> bool {
-    self.resolve(input).await.is_ok()
+  pub(crate) async fn validate_registration(&self, input: &str) -> Result<(), ErrorCode> {
+    self.resolve(input).await.map(drop).map_err(ErrorCode::from)
   }
 
   pub(super) async fn resolve(&self, input: &str) -> Result<Destination, DestinationError> {
+    self.resolve_with(input, resolve_host).await
+  }
+
+  async fn resolve_with(
+    &self,
+    input: &str,
+    lookup: impl AsyncFnOnce(Host<&str>, u16) -> io::Result<Vec<SocketAddr>>,
+  ) -> Result<Destination, DestinationError> {
     let (url, loopback) = self.parse(input).ok_or(DestinationError::Rejected)?;
     let host = url.host().ok_or(DestinationError::Rejected)?;
     let port = url.port().unwrap_or(443);
-    let addresses = tokio::time::timeout(Duration::from_secs(3), resolve_host(host, port))
+    let addresses = tokio::time::timeout(Duration::from_secs(3), lookup(host, port))
       .await
       .map_err(|_| DestinationError::Resolution)?
       .map_err(|_| DestinationError::Resolution)?;
@@ -142,17 +160,17 @@ fn all_allowed(addresses: &[SocketAddr], loopback: bool) -> bool {
 }
 
 fn builtin(host: &str) -> bool {
-  const EXACT: &[&str] = &[
-    "fcm.googleapis.com",
-    "jmt17.google.com",
-    "push.services.mozilla.com",
-  ];
+  const EXACT: &[&str] = &["fcm.googleapis.com", "push.services.mozilla.com"];
   const SUFFIXES: &[&str] = &[
     ".push.apple.com",
     ".push.services.mozilla.com",
     ".notify.windows.com",
   ];
   EXACT.contains(&host)
+    || host
+      .strip_prefix("jmt")
+      .and_then(|host| host.strip_suffix(".google.com"))
+      .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
     || SUFFIXES.iter().any(|suffix| {
       host.strip_suffix(suffix).is_some_and(|label| {
         !label.is_empty()
@@ -174,6 +192,8 @@ mod tests {
     for host in [
       "fcm.googleapis.com",
       "jmt17.google.com",
+      "jmt8.google.com",
+      "jmt00240.google.com",
       "updates.push.services.mozilla.com",
       "push.services.mozilla.com",
       "web.push.apple.com",
@@ -189,6 +209,10 @@ mod tests {
       "http://fcm.googleapis.com/x",
       "https://fcm.googleapis.com:8443/x",
       "https://unknown.example",
+      "https://jmt.google.com",
+      "https://jmt17a.google.com",
+      "https://jmt17.stage.google.com",
+      "https://jmt17.google.com.example",
       "https://web.push.apple.com.example",
       "https://@fcm.googleapis.com",
       "https://fcm.googleapis.com/#",
@@ -200,6 +224,38 @@ mod tests {
     ] {
       assert!(policy.parse(endpoint).is_none(), "{endpoint}");
     }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn allowed_endpoint_dns_failure_is_retryable() {
+    let policy = PushDestinations::default();
+    let endpoint = "https://fcm.googleapis.com/capability";
+    let unavailable = policy
+      .resolve_with(endpoint, async |host, port| {
+        assert_eq!(host, Host::Domain("fcm.googleapis.com"));
+        assert_eq!(port, 443);
+        Err(io::ErrorKind::TimedOut.into())
+      })
+      .await
+      .err()
+      .map(ErrorCode::from);
+    assert_eq!(unavailable, Some(ErrorCode::Unavailable));
+
+    let timeout = policy
+      .resolve_with(endpoint, async |_, _| std::future::pending().await)
+      .await
+      .err()
+      .map(ErrorCode::from);
+    assert_eq!(timeout, Some(ErrorCode::Unavailable));
+
+    let rejected = policy
+      .resolve_with("https://unknown.example/capability", async |_, _| {
+        panic!("must reject a disallowed host before DNS lookup");
+      })
+      .await
+      .err()
+      .map(ErrorCode::from);
+    assert_eq!(rejected, Some(ErrorCode::BadRequest));
   }
 
   #[tokio::test]
