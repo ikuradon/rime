@@ -78,6 +78,8 @@ pub const MAX_CHECKPOINT_PLAINTEXT: usize = nip44::MAX_PLAINTEXT;
 pub const MAX_PROVISIONAL: usize = 4096;
 /// Most bytes of one provisional record's content.
 pub const MAX_PROVISIONAL_BYTES: usize = 4096;
+/// Most publishers of one epoch (the account's active browser devices).
+pub const MAX_PUBLISHERS: usize = 128;
 
 /// A record's plaintext is below NIP-44's extended-prefix threshold, so its
 /// ciphertext is header, nonce, 2-byte prefix, padded plaintext (its
@@ -93,7 +95,36 @@ const WRAP_LEN: usize = HEADER_LEN + 32 + 2 + 128 + 32;
 /// the largest body, extended length prefix included. The writer refuses
 /// a larger body, the reader a longer ciphertext, from the same number.
 pub fn max_checkpoint_ciphertext() -> usize {
-  HEADER_LEN + nip44::sealed_len(MAX_CHECKPOINT_PLAINTEXT)
+  HEADER_LEN + PUBLISHERS_MAX_LEN + nip44::sealed_len(MAX_CHECKPOINT_PLAINTEXT)
+}
+
+/// The public publisher list at the start of a checkpoint's data.
+const PUBLISHERS_MAX_LEN: usize = 2 + 32 * MAX_PUBLISHERS;
+
+/// Sorted, unique, non-empty, at most [`MAX_PUBLISHERS`].
+fn normalized_publishers(publishers: &[PublicKey]) -> Result<Vec<PublicKey>> {
+  if publishers.is_empty() || publishers.len() > MAX_PUBLISHERS {
+    return Err(Error::Sync("publisher count"));
+  }
+  let mut out = publishers.to_vec();
+  out.sort_unstable_by_key(|k| k.to_bytes());
+  out.dedup();
+  Ok(out)
+}
+
+fn read_publishers(r: &mut Reader<'_>) -> Result<Vec<PublicKey>> {
+  let count = usize::from(r.u16()?);
+  if count == 0 || count > MAX_PUBLISHERS || r.remaining() < count * 32 {
+    return Err(Error::Sync("publisher list"));
+  }
+  let mut out = Vec::with_capacity(count);
+  for _ in 0..count {
+    out.push(r.public_key()?);
+  }
+  if !out.windows(2).all(|w| w[0].to_bytes() < w[1].to_bytes()) {
+    return Err(Error::Sync("publisher list is not sorted and unique"));
+  }
+  Ok(out)
 }
 
 /// Unpadded base64url characters of `bytes` bytes.
@@ -592,6 +623,12 @@ pub struct CheckpointDraft<'a> {
   pub member_version: u64,
   /// Every member's device key (the author included).
   pub members: &'a [PublicKey],
+  /// The members that may publish the **next** epoch: the account's
+  /// active browser devices (not recovery kits, which only read). Public
+  /// in the checkpoint's data and signed with it, so that a reader that
+  /// cannot open this epoch can still follow who may author the next
+  /// ([`TrustAnchor::follow`]).
+  pub publishers: &'a [PublicKey],
   /// The head it is taken at.
   pub base: &'a SyncHead,
   /// The publishing attempt (random, [`new_candidate`]).
@@ -613,6 +650,7 @@ impl std::fmt::Debug for CheckpointDraft<'_> {
     f.debug_struct("CheckpointDraft")
       .field("member_version", &self.member_version)
       .field("members", &self.members.len())
+      .field("publishers", &self.publishers.len())
       .field("base", self.base)
       .field("provisional", &self.provisional.len())
       .field("carried_tags", &self.carried_tags.len())
@@ -767,9 +805,20 @@ pub struct SealedCheckpoint {
   member_version: u64,
   base: SyncHead,
   candidate: CandidateId,
+  publishers: Vec<PublicKey>,
 }
 
 impl SealedCheckpoint {
+  /// The author's trust anchor after publishing this checkpoint.
+  pub fn anchor(&self) -> TrustAnchor {
+    TrustAnchor {
+      account: self.keys.account,
+      epoch: self.keys.epoch,
+      head: head_of(&self.header),
+      publishers: self.publishers.clone(),
+    }
+  }
+
   /// The fixed-size publish request.
   pub fn publish(&self, op_id: [u8; 32]) -> PublishEpoch {
     PublishEpoch {
@@ -818,6 +867,10 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     return Err(Error::Sync("member count"));
   }
   check_member(&members, author.public_key())?;
+  let publishers = normalized_publishers(draft.publishers)?;
+  if publishers.iter().any(|p| !members.contains(p)) {
+    return Err(Error::Sync("a publisher is not a member"));
+  }
   if draft.provisional.len() > MAX_PROVISIONAL
     || draft
       .provisional
@@ -870,7 +923,14 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     let mut nonce = [0u8; 32];
     rng.fill_bytes(&mut nonce);
     let sealed = nip44::seal_raw(&key, &body, &nonce).map_err(|_| Error::Sync("encryption"))?;
-    let mut w = Writer::new(Kind::SyncRecord, HEADER_LEN + sealed.len());
+    let mut w = Writer::new(
+      Kind::CheckpointData,
+      HEADER_LEN + 2 + 32 * publishers.len() + sealed.len(),
+    );
+    w.u16(u16::try_from(publishers.len()).map_err(|_| Error::Sync("publisher count"))?);
+    for p in &publishers {
+      w.bytes(&p.to_bytes());
+    }
     w.bytes(&sealed);
     let ciphertext = w.finish();
     // The reader's bound is the same number.
@@ -951,6 +1011,7 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     member_version: draft.member_version,
     base: draft.base.clone(),
     candidate,
+    publishers,
   })
 }
 
@@ -984,6 +1045,10 @@ pub struct OpenedCheckpoint {
   pub carried_tags: Vec<[u8; 32]>,
   /// The head after the checkpoint.
   pub head: SyncHead,
+  /// Who may publish the next epoch, as this checkpoint's author set it.
+  pub publishers: Vec<PublicKey>,
+  /// The trust anchor after this checkpoint (keep it, for the next one).
+  pub anchor: TrustAnchor,
 }
 
 /// What a reader trusts **outside** the checkpoint, to decide whether the
@@ -1008,39 +1073,54 @@ pub struct CheckpointTrust<'a> {
   pub known_head: Option<&'a SyncHead>,
 }
 
-/// Checks and opens a checkpoint read back from the log, with only what
-/// the read API returns (4.4.5 "読み取りと検証"): (1)
-/// `rime_api::verify_checkpoint` on the parts; (2) the header's account and
-/// signature; (3) this device's wrap, sealed by the author for this epoch,
-/// opened; (4) the parts' data decrypted under the checkpoint's place; (5)
-/// the body's `wraps_root`, member version and member keys equal to those
-/// of the fetched wraps (exactly one per member, all by the author, this
-/// epoch) and to the server's `CheckpointInfo`, and this device among the
-/// members; and (6) the author among `trust.authors` and the base equal to
-/// `trust.known_head` when there is one. Sizes are checked before any
-/// digest, signature or decoding: the counts against `info`, each part's
-/// tags and data and each wrap against the writer's limits, and the
-/// parts' total decoded length against [`max_checkpoint_ciphertext`].
-/// Nothing is returned unless every step holds.
-///
-/// # Errors
-///
-/// [`Error::Sync`], [`Error::InvalidSignature`] on the first mismatch.
-#[allow(clippy::too_many_lines, reason = "the reader's steps, in order")]
-pub fn open_checkpoint(
-  own: &DeviceKey,
+/// How the checkpoint's base must relate to what the reader knows.
+#[derive(Clone, Copy)]
+enum BaseRule<'a> {
+  Any,
+  Exactly(&'a SyncHead),
+  AtOrAfter(&'a SyncHead),
+}
+
+fn check_base(rule: BaseRule<'_>, base: &SyncHead) -> Result<()> {
+  let ok = match rule {
+    BaseRule::Any => true,
+    BaseRule::Exactly(known) => base == known,
+    BaseRule::AtOrAfter(known) => {
+      base.seq > known.seq || (base.seq == known.seq && base.hash == known.hash)
+    }
+  };
+  if ok {
+    Ok(())
+  } else {
+    Err(Error::Sync(
+      "checkpoint does not continue this device's log",
+    ))
+  }
+}
+
+/// A checkpoint's public facts, checked without the epoch's keys.
+struct PublicCheckpoint {
+  author: PublicKey,
+  publishers: Vec<PublicKey>,
+  /// The parts' data, joined (the publisher list, then the ciphertext).
+  data: Zeroizing<Vec<u8>>,
+  /// Where the sealed body starts in `data`.
+  sealed_at: usize,
+}
+
+/// Sizes, the parts against the signed header, the account, the author
+/// among `authors`, the signature, and the public publisher list.
+fn check_public(
   account: &[u8; 32],
   header: &SyncRecordHeader,
   info: &CheckpointInfo,
   parts: &[EpochPart],
-  wraps: &[SyncKeyWrap],
-  trust: &CheckpointTrust<'_>,
-) -> Result<OpenedCheckpoint> {
+  authors: &[PublicKey],
+  base: BaseRule<'_>,
+) -> Result<PublicCheckpoint> {
   // Sizes first.
   check_checkpoint_info(info)?;
-  if u32::try_from(parts.len()).ok() != Some(info.part_count)
-    || u32::try_from(wraps.len()).ok() != Some(info.wrap_count)
-  {
+  if u32::try_from(parts.len()).ok() != Some(info.part_count) {
     return Err(Error::Sync("counts differ from the checkpoint info"));
   }
   let mut total = 0usize;
@@ -1054,31 +1134,97 @@ pub fn open_checkpoint(
   if total > max_checkpoint_ciphertext() {
     return Err(Error::Sync("checkpoint exceeds the limits"));
   }
+  // Where it continues this device's log, and who may author it.
+  check_base(base, &info.base)?;
+  verify_checkpoint(header, info, parts).map_err(|_| Error::Sync("parts do not match"))?;
+  if !bool::from(header.account_id.to_bytes().ct_eq(account)) {
+    return Err(Error::Sync("checkpoint is for another account"));
+  }
+  let author = public_key(&header.author_key)?;
+  if !authors.contains(&author) {
+    return Err(Error::Sync(
+      "checkpoint author is not trusted by this device",
+    ));
+  }
+  verify_header(header)?;
+  let mut data = Zeroizing::new(Vec::with_capacity(total));
+  for part in parts {
+    data.extend_from_slice(&from_b64(&part.data, MAX_EPOCH_PART_BYTES)?);
+  }
+  let mut r = Reader::open(&data, Kind::CheckpointData, max_checkpoint_ciphertext())?;
+  let publishers = read_publishers(&mut r)?;
+  let sealed_at = data.len() - r.remaining();
+  Ok(PublicCheckpoint {
+    author,
+    publishers,
+    data,
+    sealed_at,
+  })
+}
+
+/// Checks and opens a checkpoint read back from the log, with only what
+/// the read API returns (4.4.5 "読み取りと検証"): (1)
+/// `rime_api::verify_checkpoint` on the parts; (2) the header's account and
+/// signature; (3) this device's wrap, sealed by the author for this epoch,
+/// opened; (4) the parts' data decrypted under the checkpoint's place; (5)
+/// the body's `wraps_root`, member version and member keys equal to those
+/// of the fetched wraps (exactly one per member, all by the author, this
+/// epoch) and to the server's `CheckpointInfo`, this device among the
+/// members, the public publishers among them; and (6) the author among
+/// `trust.authors` and the base equal to `trust.known_head` when there is
+/// one. Sizes are checked before any digest, signature or decoding.
+///
+/// Most readers should not build `trust` themselves but keep a
+/// [`TrustAnchor`] and call [`TrustAnchor::open`]: it says who may author
+/// the next checkpoint, whichever active device that is.
+///
+/// # Errors
+///
+/// [`Error::Sync`], [`Error::InvalidSignature`] on the first mismatch.
+pub fn open_checkpoint(
+  own: &DeviceKey,
+  account: &[u8; 32],
+  header: &SyncRecordHeader,
+  info: &CheckpointInfo,
+  parts: &[EpochPart],
+  wraps: &[SyncKeyWrap],
+  trust: &CheckpointTrust<'_>,
+) -> Result<OpenedCheckpoint> {
+  let base = trust.known_head.map_or(BaseRule::Any, BaseRule::Exactly);
+  open_with(
+    own,
+    account,
+    header,
+    info,
+    parts,
+    wraps,
+    trust.authors,
+    base,
+  )
+}
+
+#[allow(clippy::too_many_arguments, reason = "the reader's inputs, all needed")]
+fn open_with(
+  own: &DeviceKey,
+  account: &[u8; 32],
+  header: &SyncRecordHeader,
+  info: &CheckpointInfo,
+  parts: &[EpochPart],
+  wraps: &[SyncKeyWrap],
+  authors: &[PublicKey],
+  base: BaseRule<'_>,
+) -> Result<OpenedCheckpoint> {
+  if u32::try_from(wraps.len()).ok() != Some(info.wrap_count) {
+    return Err(Error::Sync("counts differ from the checkpoint info"));
+  }
   if wraps
     .iter()
     .any(|w| w.sealed.as_str().len() > b64_len(MAX_WRAP_SEALED_BYTES))
   {
     return Err(Error::Sync("wrap exceeds the limits"));
   }
-  // Where it continues this device's log, and who may author it.
-  if let Some(known) = trust.known_head
-    && info.base != *known
-  {
-    return Err(Error::Sync(
-      "checkpoint does not continue this device's log",
-    ));
-  }
-  verify_checkpoint(header, info, parts).map_err(|_| Error::Sync("parts do not match"))?;
-  if !bool::from(header.account_id.to_bytes().ct_eq(account)) {
-    return Err(Error::Sync("checkpoint is for another account"));
-  }
-  let author = public_key(&header.author_key)?;
-  if !trust.authors.contains(&author) {
-    return Err(Error::Sync(
-      "checkpoint author is not trusted by this device",
-    ));
-  }
-  verify_header(header)?;
+  let public = check_public(account, header, info, parts, authors, base)?;
+  let author = public.author;
   // The wraps: one per recipient, this epoch, all sealed by the author.
   let mut recipients = Vec::with_capacity(wraps.len());
   for wrap in wraps {
@@ -1100,13 +1246,6 @@ pub fn open_checkpoint(
     .find(|w| w.recipient_key.to_bytes() == own.public_key().to_bytes())
     .ok_or(Error::Sync("no wrap for this device"))?;
   let keys = open_wrap(own, account, own_wrap)?;
-  // The ciphertext, from the parts in order.
-  let mut ciphertext = Zeroizing::new(Vec::with_capacity(total));
-  for part in parts {
-    ciphertext.extend_from_slice(&from_b64(&part.data, MAX_EPOCH_PART_BYTES)?);
-  }
-  let mut r = Reader::open(&ciphertext, Kind::SyncRecord, max_checkpoint_ciphertext())?;
-  let sealed = r.take(r.remaining())?;
   let key = keys.derived(
     b"rime/sync/v1/checkpoint",
     &[&checkpoint_place(
@@ -1115,8 +1254,8 @@ pub fn open_checkpoint(
       &info.candidate.to_bytes(),
     )],
   )?;
-  let plaintext =
-    nip44::open_raw(&key, sealed).map_err(|_| Error::Sync("checkpoint does not open"))?;
+  let plaintext = nip44::open_raw(&key, &public.data[public.sealed_at..])
+    .map_err(|_| Error::Sync("checkpoint does not open"))?;
   let body = read_body(&plaintext)?;
   if !bool::from(body.wraps_root.ct_eq(&fetched_root))
     || body.member_version != info.member_version
@@ -1128,15 +1267,198 @@ pub fn open_checkpoint(
   }
   check_member(&body.members, own.public_key())?;
   check_member(&body.members, author)?;
+  if public.publishers.iter().any(|p| !body.members.contains(p)) {
+    return Err(Error::Sync("a publisher is not a member"));
+  }
   let carried_tags = parts
     .iter()
     .flat_map(|p| p.unique_tags.iter().map(Hex32::to_bytes))
     .collect();
+  let head = head_of(header);
   Ok(OpenedCheckpoint {
+    anchor: TrustAnchor {
+      account: *account,
+      epoch: info.epoch,
+      head: head.clone(),
+      publishers: public.publishers.clone(),
+    },
     keys,
     author,
     body,
     carried_tags,
-    head: head_of(header),
+    head,
+    publishers: public.publishers,
   })
+}
+
+/// Where a device's trust in the permission log stands: the last
+/// checkpoint it verified (epoch and head) and the devices that may author
+/// the next one. It is how a reader authenticates a checkpoint's author
+/// without trusting the server's answer, whichever active device published
+/// it (`docs/rime-core-u1.md` 7).
+///
+/// Where an anchor comes from, never from the server:
+///
+/// - the first device: [`TrustAnchor::first`] with its own key (it publishes
+///   the first epoch);
+/// - a device that publishes: [`SealedCheckpoint::anchor`];
+/// - a device that reads: [`OpenedCheckpoint::anchor`] or
+///   [`TrustAnchor::follow`];
+/// - a new device or a recovery kit: the old device's anchor, sealed with
+///   its `ForNewDevice` in the pairing box ([`crate::channel::seal_bundle`],
+///   authenticated by the QR code's secret; [`crate::channel::OpenedBundle::anchor`]).
+///   A kit keeps it in its file.
+///
+/// From an anchor, the reader walks every checkpoint after it in order
+/// (epoch + 1 each time): [`TrustAnchor::open`] for an epoch it is a member
+/// of, [`TrustAnchor::follow`] (public data only) for one it is not (an
+/// epoch published before it joined). Each checkpoint must be authored by
+/// a publisher of the previous one, so a key that only reads (a kit) or a
+/// device removed from the publishers is never accepted as an author, and
+/// a skipped checkpoint is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustAnchor {
+  account: [u8; 32],
+  epoch: u64,
+  head: SyncHead,
+  publishers: Vec<PublicKey>,
+}
+
+const ANCHOR_MAX_LEN: usize = HEADER_LEN + 32 + 8 + 8 + 32 + PUBLISHERS_MAX_LEN;
+
+impl TrustAnchor {
+  /// The first device's anchor, before the first epoch: the empty log, and
+  /// itself as the only publisher.
+  pub fn first(account: [u8; 32], device: PublicKey) -> Self {
+    Self {
+      account,
+      epoch: 0,
+      head: SyncHead {
+        seq: 0,
+        hash: Hex32::from_bytes(&[0; 32]),
+      },
+      publishers: vec![device],
+    }
+  }
+
+  /// The account.
+  pub const fn account(&self) -> [u8; 32] {
+    self.account
+  }
+
+  /// The epoch of the last verified checkpoint (0 before the first).
+  pub const fn epoch(&self) -> u64 {
+    self.epoch
+  }
+
+  /// The head after the last verified checkpoint.
+  pub const fn head(&self) -> &SyncHead {
+    &self.head
+  }
+
+  /// Who may author the next checkpoint.
+  pub fn publishers(&self) -> &[PublicKey] {
+    &self.publishers
+  }
+
+  fn check_next(&self, info: &CheckpointInfo) -> Result<()> {
+    if Some(info.epoch) != self.epoch.checked_add(1) {
+      return Err(Error::Sync("checkpoint is not the next epoch"));
+    }
+    Ok(())
+  }
+
+  /// Follows a checkpoint this device cannot open (it is not a member of
+  /// that epoch) from its public data only: the next epoch, taken at or
+  /// after this anchor's head, by one of its publishers, with a valid
+  /// signature over all parts. Returns the next anchor.
+  ///
+  /// # Errors
+  ///
+  /// [`Error::Sync`], [`Error::InvalidSignature`] on the first mismatch.
+  pub fn follow(
+    &self,
+    header: &SyncRecordHeader,
+    info: &CheckpointInfo,
+    parts: &[EpochPart],
+  ) -> Result<Self> {
+    self.check_next(info)?;
+    let public = check_public(
+      &self.account,
+      header,
+      info,
+      parts,
+      &self.publishers,
+      BaseRule::AtOrAfter(&self.head),
+    )?;
+    Ok(Self {
+      account: self.account,
+      epoch: info.epoch,
+      head: head_of(header),
+      publishers: public.publishers,
+    })
+  }
+
+  /// Opens the next checkpoint (an epoch this device is a member of) as
+  /// [`open_checkpoint`] does, with the author among this anchor's
+  /// publishers and the base at or after its head. The result carries the
+  /// next anchor ([`OpenedCheckpoint::anchor`]).
+  ///
+  /// # Errors
+  ///
+  /// As [`open_checkpoint`]; [`Error::Sync`] for a checkpoint that is not
+  /// the next epoch.
+  pub fn open(
+    &self,
+    own: &DeviceKey,
+    header: &SyncRecordHeader,
+    info: &CheckpointInfo,
+    parts: &[EpochPart],
+    wraps: &[SyncKeyWrap],
+  ) -> Result<OpenedCheckpoint> {
+    self.check_next(info)?;
+    open_with(
+      own,
+      &self.account,
+      header,
+      info,
+      parts,
+      wraps,
+      &self.publishers,
+      BaseRule::AtOrAfter(&self.head),
+    )
+  }
+}
+
+impl crate::wire::Wire for TrustAnchor {
+  const KIND: Kind = Kind::TrustAnchor;
+  const MAX_LEN: usize = ANCHOR_MAX_LEN;
+
+  fn write(&self, w: &mut Writer) -> Result<()> {
+    w.bytes(&self.account);
+    w.u64(self.epoch);
+    w.u64(self.head.seq);
+    w.bytes(&self.head.hash.to_bytes());
+    w.u16(u16::try_from(self.publishers.len()).map_err(|_| Error::Sync("publisher count"))?);
+    for p in &self.publishers {
+      w.bytes(&p.to_bytes());
+    }
+    Ok(())
+  }
+
+  fn read(r: &mut Reader<'_>) -> Result<Self> {
+    let account: [u8; 32] = r.array()?;
+    let epoch = r.u64()?;
+    let seq = r.u64()?;
+    let hash: [u8; 32] = r.array()?;
+    Ok(Self {
+      account,
+      epoch,
+      head: SyncHead {
+        seq,
+        hash: Hex32::from_bytes(&hash),
+      },
+      publishers: read_publishers(r)?,
+    })
+  }
 }

@@ -156,14 +156,28 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
   - 読み取りの件数の上限（`1 ≤ part_count ≤ MAX_EPOCH_PARTS`、`1 ≤ wrap_count ≤ MAX_EPOCH_WRAPS`）は
     `check_checkpoint_info`。
 - 端末の失効で新しい世代を作り、残るメンバーにだけ封をするので、失効した端末は以後の記録を読めない（封がない）。
-- **信頼の起点**（`CheckpointTrust`）: チェックポイントの署名と本文の一覧は同じ候補から来るので、それだけでは「正規の
-  作者が認めた状態」にならない。呼ぶ側が候補の外で知っている根拠を渡す:
-  - `authors`: 自分で検証した前の世代のメンバー。履歴のない端末は、新しい端末ならペアリングの封筒の送り主
-    （`OpenedBundle::sender`、QR の秘密で認証済み）、キットならそれを作った端末の鍵（キットのファイルに記録する、U10）、
-    最初の端末なら自分の鍵。最初の世代のメンバーは封の送り主欄ではなく、登録の時に知ったこの鍵で照合する。
-  - `known_head`: 自分が検証済みの head。あればチェックポイントはちょうどそこから取られていなければならない（古い候補の
-    再提示を拒否）。履歴のない端末は `None`。
-  - 試験 `the_author_and_the_base_come_from_the_reader`。
+- **信頼の起点**（`TrustAnchor`、再レビューの重要 1）: チェックポイントの署名と本文の一覧は同じ候補から来るので、それだけでは
+  「正規の作者が認めた状態」にならない。作者の根拠はサーバの応答からは取らず、端末が持つ**信頼の起点**から順にたどる。
+  - `TrustAnchor` = アカウント・最後に検証したチェックポイントの世代と head・**次の世代を公開してよい端末**（publishers）。
+    publishers は各チェックポイントの作者が決める（現役のブラウザ端末。キットは読むだけなので入れない）。チェックポイントの
+    データの先頭に**公開の一覧**として置き、`parts_root` を通じて作者の署名に覆われる（メンバーでない世代でも読める）。
+    一覧はメンバーの部分集合で、書く側と読む側の両方が確かめる（上限 128）。
+  - 起点の出どころ（どれもサーバではない）: 最初の端末は `TrustAnchor::first(account, 自分の鍵)`、公開した端末は
+    `SealedCheckpoint::anchor()`、読んだ端末は `OpenedCheckpoint::anchor`。**新しい端末とキット**は、D1 の起点を
+    `ForNewDevice` と一緒にペアリングの封筒で受け取る（`channel::seal_bundle`、QR の秘密で認証、
+    `OpenedBundle::anchor`）。キットはこれをファイルに書く。`TrustAnchor` は `Wire` で保存する（IndexedDB・キットのファイル）。
+  - たどり方: 起点の次の世代から順に一つずつ。メンバーの世代は `TrustAnchor::open`、メンバーでない世代（加わる前に
+    公開された世代）は `TrustAnchor::follow`（公開のデータと署名だけ）。どちらも、世代 = 起点 + 1、base が起点の head 以後
+    （同じ seq なら同じ hash）、作者が起点の publishers の中、を求め、次の起点を返す。読むだけの鍵（キット）や publishers から
+    外れた端末が作者のもの、世代を飛ばしたもの、起点より前の base のものは拒否する。
+  - これで、キットを作った端末と最新の世代を公開した端末が違っても復旧できる。試験
+    `a_kit_recovers_from_epochs_another_device_published`（D1 がキットを作り、D2 が世代 2・3 を公開し、D1 を失効、キットだけで
+    最新まで開く。作った端末だけを信頼すると開けないことも示す）、`an_epoch_before_joining_is_followed_publicly`、
+    `only_a_publisher_of_the_previous_epoch_authors_the_next`、`a_new_device_starts_from_the_anchor_in_its_pairing_box`。
+  - `open_checkpoint` と `CheckpointTrust`（作者と既知の head を呼ぶ側が直接渡す形）は下位の入口として残す。
+  - 前提（U3・U8・U10、API の型は変えない）: サーバは起点以後の**すべてのチェックポイント**（ヘッダ・断片・封）を読み出せる
+    ように保つ（`/v1/sync/records/after/{seq}` の `checkpoint` 項目と断片・封の GET）。起点が古いキットはそれを順にたどる。
+    起点からの鮮度（最新の head まで来たか）は保証しない（Issue #7 の (B)）。
 - 記録の検証も書き手の上限（タグ 16 個、暗号文の長さ）を先に確かめる（`verify_header` はタグの数を digest の前に）。試験
   `oversized_inputs_are_refused_first`。
 - `RecordDraft`・`CheckpointDraft`・`Provisional`・`CheckpointBody`・`OpenedRecord` の `Debug` は平文・状態・仮記録の中身を

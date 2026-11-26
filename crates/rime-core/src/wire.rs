@@ -101,6 +101,13 @@ pub enum Kind {
   SyncRecord = 65,
   /// `sync`: a decrypted checkpoint (inside the ciphertext).
   CheckpointBody = 66,
+  /// `sync`: a checkpoint's data (public publishers, then the ciphertext).
+  CheckpointData = 67,
+  /// `sync::TrustAnchor` (public; kept by a device, sent in pairing).
+  TrustAnchor = 68,
+  /// `channel`: the plaintext of a pairing box (`ForNewDevice` and the
+  /// sender's trust anchor).
+  PairingBundle = 17,
 }
 
 /// A message with a fixed binary encoding.

@@ -14,6 +14,7 @@ use crate::channel::{self, PairingSecret, PairingSession, SEALED_BOX_VERSION, Se
 use crate::device_key::DeviceKey;
 use crate::reshare::{self, EnrollmentContext, ServerEnrollment};
 use crate::share::{KeyPurpose, PairShare, PublicKey};
+use crate::sync::TrustAnchor;
 use crate::wire::Wire;
 
 #[test]
@@ -143,12 +144,12 @@ fn bundle_for(
   let (state, commitment) = reshare::server_commit(s1, &ctx, &known, &mut OsRng).unwrap();
   let (for_new, for_server) =
     reshare::device_start(d1, &ctx, commitment, &known, &mut OsRng).unwrap();
-  let sealed = channel::seal(
+  let sealed = channel::seal_bundle(
     d1_key,
     d2_key,
     secret,
-    &ctx.enrollment_id,
-    &for_new.to_bytes().unwrap(),
+    &for_new,
+    &TrustAnchor::first(ctx.account, d1_key.public_key()),
     &mut OsRng,
   )
   .unwrap();
@@ -209,6 +210,12 @@ fn a_new_device_pairs_for_both_keys() {
   assert_eq!(opened_a.sender, k1.public_key());
   assert_eq!(opened_b.sender, k1.public_key());
   assert_eq!(opened_a.context.account, account);
+  // D1's trust anchor for the permission log came in the same box.
+  assert_eq!(
+    opened_a.anchor,
+    TrustAnchor::first(account, k1.public_key())
+  );
+  assert_eq!(opened_b.anchor, opened_a.anchor);
   assert_eq!(opened_a.share.public_key(), a_dev.public_key());
 
   let a_new = super::activate_and_store(
@@ -295,12 +302,12 @@ fn the_session_checks_d1s_context_before_finishing() {
     let (for_new, _for_server) =
       reshare::device_start(&a_dev, &b.ctx, commitment, &known, &mut OsRng).unwrap();
     drop(state);
-    b.sealed = channel::seal(
+    b.sealed = channel::seal_bundle(
       &k1,
       k2.public_key(),
       &secret,
-      &b.ctx.enrollment_id,
-      &for_new.to_bytes().unwrap(),
+      &for_new,
+      &TrustAnchor::first(account, k1.public_key()),
       &mut OsRng,
     )
     .unwrap();

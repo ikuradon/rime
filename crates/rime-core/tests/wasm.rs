@@ -385,6 +385,7 @@ fn permission_log_and_takeover_proof() {
     &sync::CheckpointDraft {
       member_version: 1,
       members: &[d1.public_key(), d2.public_key()],
+      publishers: &[d1.public_key(), d2.public_key()],
       base: &base,
       candidate: sync::new_candidate(&mut OsRng),
       created_at: 0,

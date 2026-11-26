@@ -80,7 +80,7 @@ pub mod device {
   //! - Loading a stored share: [`PairShare::import_secret`](crate::PairShare::import_secret).
 
   pub use crate::channel::{
-    OpenedBundle, PairingSecret, PairingSession, SealedBox, open as open_box, seal,
+    OpenedBundle, PairingSecret, PairingSession, SealedBox, open as open_box, seal, seal_bundle,
   };
   pub use crate::device_key::DeviceKey;
   pub use crate::dkg::{
@@ -102,7 +102,7 @@ pub mod device {
   };
   pub use crate::sync::{
     CheckpointBody, CheckpointDraft, CheckpointTrust, EpochKeys, OpenedCheckpoint, OpenedRecord,
-    Provisional, RecordDraft, SealedCheckpoint, check_checkpoint_info, new_candidate,
+    Provisional, RecordDraft, SealedCheckpoint, TrustAnchor, check_checkpoint_info, new_candidate,
     open_checkpoint, open_record, open_wrap, seal_checkpoint, seal_record, wrap_keys,
   };
   pub use crate::wire::Wire;

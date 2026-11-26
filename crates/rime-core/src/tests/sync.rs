@@ -19,8 +19,9 @@ use crate::device_key::{self, DeviceKey};
 use crate::share::PublicKey;
 use crate::sync::{
   self, CheckpointDraft, CheckpointTrust, EpochKeys, OpenedCheckpoint, Provisional, RecordDraft,
-  SealedCheckpoint,
+  SealedCheckpoint, TrustAnchor,
 };
+use crate::wire::Wire;
 
 fn genesis() -> SyncHead {
   SyncHead {
@@ -247,6 +248,7 @@ fn rotate(
     &CheckpointDraft {
       member_version: 12,
       members: &keys,
+      publishers: &keys,
       base: &base,
       candidate: sync::new_candidate(&mut OsRng),
       created_at: 1_790_000_000,
@@ -472,6 +474,7 @@ fn the_author_must_be_a_member() {
     &CheckpointDraft {
       member_version: 1,
       members: &[other],
+      publishers: &[other],
       base: &genesis(),
       candidate: [1; 32],
       created_at: 0,
@@ -604,6 +607,7 @@ fn a_late_confirmation_does_not_undo_a_logout_across_a_checkpoint() {
     &CheckpointDraft {
       member_version: 2,
       members: &[d1.public_key(), d3.public_key()],
+      publishers: &[d1.public_key(), d3.public_key()],
       base: &head,
       candidate: sync::new_candidate(&mut OsRng),
       created_at: 0,
@@ -671,6 +675,7 @@ fn a_repeated_request_collides_with_the_carried_tag() {
     &CheckpointDraft {
       member_version: 2,
       members: &[author.public_key(), reader.public_key()],
+      publishers: &[author.public_key(), reader.public_key()],
       base: &genesis(),
       candidate: sync::new_candidate(&mut OsRng),
       created_at: 0,
@@ -752,6 +757,7 @@ fn the_largest_checkpoint_and_the_prefix_boundary_read_back() {
         author.public_key(),
         DeviceKey::generate(&mut OsRng).public_key(),
       ],
+      publishers: &[author.public_key()],
       base: &genesis(),
       candidate: [1; 32],
       created_at: 0,
@@ -895,6 +901,7 @@ fn debug_shows_no_plaintext() {
   let draft = CheckpointDraft {
     member_version: 1,
     members: &[author.public_key()],
+    publishers: &[author.public_key()],
     base: &genesis(),
     candidate: [1; 32],
     created_at: 0,
@@ -925,4 +932,288 @@ fn debug_shows_no_plaintext() {
     assert!(!shown.contains(&needle), "{shown}");
   }
   assert!(!shown.contains("98, 117, 110"), "{shown}");
+}
+
+/// One epoch published by `author`, at the head after `after`.
+fn publish(
+  author: &DeviceKey,
+  account: [u8; 32],
+  epoch: u64,
+  after: &SyncHead,
+  members: &[PublicKey],
+  publishers: &[PublicKey],
+  state: &[u8],
+) -> SealedCheckpoint {
+  sync::seal_checkpoint(
+    author,
+    EpochKeys::generate(account, epoch, &mut OsRng),
+    &CheckpointDraft {
+      member_version: epoch,
+      members,
+      publishers,
+      base: after,
+      candidate: sync::new_candidate(&mut OsRng),
+      created_at: 0,
+      provisional: &[],
+      state,
+      carried_tags: &[],
+    },
+    &mut OsRng,
+  )
+  .unwrap()
+}
+
+struct Devices {
+  account: [u8; 32],
+  d1: DeviceKey,
+  d2: DeviceKey,
+  kit: DeviceKey,
+}
+
+fn devices() -> Devices {
+  Devices {
+    account: rand32(),
+    d1: DeviceKey::generate(&mut OsRng),
+    d2: DeviceKey::generate(&mut OsRng),
+    kit: DeviceKey::generate(&mut OsRng),
+  }
+}
+
+/// Re-review of PR #10: D1 makes the kit and hands it its anchor (sealed
+/// in the pairing box), another active device D2 publishes the next
+/// epochs, D1 is revoked, and later the kit alone recovers from the latest
+/// checkpoint: every author is authenticated from the kit's own anchor,
+/// none from the server.
+#[test]
+fn a_kit_recovers_from_epochs_another_device_published() {
+  let Devices {
+    account,
+    d1,
+    d2,
+    kit,
+  } = devices();
+  let (k1, k2, kk) = (d1.public_key(), d2.public_key(), kit.public_key());
+  // Epoch 1 by the first device D1 (D2 already paired).
+  let e1 = publish(&d1, account, 1, &genesis(), &[k1, k2], &[k1, k2], b"e1");
+  let d1_anchor = TrustAnchor::first(account, k1)
+    .open(&d1, &e1.header, &info_of(&e1), &e1.parts, &e1.wraps)
+    .unwrap()
+    .anchor;
+  assert_eq!(d1_anchor, e1.anchor());
+  // D1 makes the kit: the anchor goes into the pairing box and the file.
+  let kit_file = d1_anchor.to_bytes().unwrap();
+  // D2 publishes epoch 2 (the kit joins), then epoch 3 (D1 revoked).
+  let e1_head = sync::head_of(&e1.header);
+  let e2 = publish(&d2, account, 2, &e1_head, &[k1, k2, kk], &[k1, k2], b"e2");
+  let e2_head = sync::head_of(&e2.header);
+  let e3 = publish(&d2, account, 3, &e2_head, &[k2, kk], &[k2], b"latest");
+
+  // The kit alone, much later.
+  let anchor = TrustAnchor::from_bytes(&kit_file).unwrap();
+  // Trusting only the kit's maker (D1) cannot open D2's checkpoint.
+  assert!(
+    sync::open_checkpoint(
+      &kit,
+      &account,
+      &e2.header,
+      &info_of(&e2),
+      &e2.parts,
+      &e2.wraps,
+      &trusting(&[k1]),
+    )
+    .is_err()
+  );
+  let opened2 = anchor
+    .open(&kit, &e2.header, &info_of(&e2), &e2.parts, &e2.wraps)
+    .unwrap();
+  assert_eq!(opened2.author, k2);
+  let opened3 = opened2
+    .anchor
+    .open(&kit, &e3.header, &info_of(&e3), &e3.parts, &e3.wraps)
+    .unwrap();
+  assert_eq!(opened3.body.state.as_slice(), b"latest");
+  assert_eq!(opened3.anchor.publishers(), &[k2]);
+  // The new device the kit recovers onto receives this anchor in its
+  // pairing box (`seal_bundle`), like any new device.
+  assert_eq!(opened3.anchor.epoch(), 3);
+}
+
+/// An epoch the reader is not a member of (published before it joined) is
+/// followed from its public data only.
+#[test]
+fn an_epoch_before_joining_is_followed_publicly() {
+  let Devices {
+    account,
+    d1,
+    d2,
+    kit,
+  } = devices();
+  let (k1, k2, kk) = (d1.public_key(), d2.public_key(), kit.public_key());
+  let anchor = TrustAnchor::first(account, k1);
+  let e1 = publish(&d1, account, 1, &genesis(), &[k1, k2], &[k1, k2], b"e1");
+  // The kit is not a member of epoch 1: it cannot open it, but follows it.
+  assert!(
+    anchor
+      .open(&kit, &e1.header, &info_of(&e1), &e1.parts, &e1.wraps)
+      .is_err()
+  );
+  let after1 = anchor.follow(&e1.header, &info_of(&e1), &e1.parts).unwrap();
+  assert_eq!(after1, e1.anchor());
+  let e2 = publish(
+    &d2,
+    account,
+    2,
+    &sync::head_of(&e1.header),
+    &[k1, k2, kk],
+    &[k1, k2],
+    b"e2",
+  );
+  after1
+    .open(&kit, &e2.header, &info_of(&e2), &e2.parts, &e2.wraps)
+    .unwrap();
+  // Public data changed (the publisher list in the first part) does not
+  // follow: the parts are signed.
+  let mut parts = e1.parts.clone();
+  let mut data = base64::Engine::decode(
+    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    parts[0].data.as_str(),
+  )
+  .unwrap();
+  data[8] ^= 1;
+  parts[0].data = rime_api::B64::try_from(base64::Engine::encode(
+    &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    &data,
+  ))
+  .unwrap();
+  assert!(anchor.follow(&e1.header, &info_of(&e1), &parts).is_err());
+}
+
+/// A key that only reads (the kit), a device removed from the publishers,
+/// a skipped epoch and a checkpoint before the anchor are all refused as
+/// the next checkpoint.
+#[test]
+fn only_a_publisher_of_the_previous_epoch_authors_the_next() {
+  let Devices {
+    account,
+    d1,
+    d2,
+    kit,
+  } = devices();
+  let (k1, k2, kk) = (d1.public_key(), d2.public_key(), kit.public_key());
+  let e1 = publish(&d1, account, 1, &genesis(), &[k1, k2, kk], &[k1, k2], b"e1");
+  let a1 = e1.anchor();
+  let h1 = sync::head_of(&e1.header);
+  // The kit publishes epoch 2 (it is a member, not a publisher).
+  let by_kit = publish(&kit, account, 2, &h1, &[k1, k2, kk], &[kk], b"forged");
+  assert!(matches!(
+    a1.open(
+      &d2,
+      &by_kit.header,
+      &info_of(&by_kit),
+      &by_kit.parts,
+      &by_kit.wraps
+    ),
+    Err(Error::Sync(
+      "checkpoint author is not trusted by this device"
+    ))
+  ));
+  assert!(
+    a1.follow(&by_kit.header, &info_of(&by_kit), &by_kit.parts)
+      .is_err()
+  );
+  // D2 publishes epoch 2 without D1 among the publishers; D1 then
+  // publishes epoch 3: refused.
+  let e2 = publish(&d2, account, 2, &h1, &[k1, k2, kk], &[k2], b"e2");
+  let a2 = a1
+    .open(&kit, &e2.header, &info_of(&e2), &e2.parts, &e2.wraps)
+    .unwrap()
+    .anchor;
+  let h2 = sync::head_of(&e2.header);
+  let by_d1 = publish(&d1, account, 3, &h2, &[k1, k2, kk], &[k1], b"stale");
+  assert!(
+    a2.open(
+      &kit,
+      &by_d1.header,
+      &info_of(&by_d1),
+      &by_d1.parts,
+      &by_d1.wraps
+    )
+    .is_err()
+  );
+  // A skipped epoch: from epoch 1's anchor straight to epoch 3.
+  let e3 = publish(&d2, account, 3, &h2, &[k2, kk], &[k2], b"e3");
+  assert!(matches!(
+    a1.open(&kit, &e3.header, &info_of(&e3), &e3.parts, &e3.wraps),
+    Err(Error::Sync("checkpoint is not the next epoch"))
+  ));
+  // Epoch 3 taken at a head before the anchor's.
+  let early = publish(&d2, account, 3, &genesis(), &[k2, kk], &[k2], b"early");
+  assert!(
+    a2.open(
+      &kit,
+      &early.header,
+      &info_of(&early),
+      &early.parts,
+      &early.wraps
+    )
+    .is_err()
+  );
+  // The genuine epoch 3.
+  a2.open(&kit, &e3.header, &info_of(&e3), &e3.parts, &e3.wraps)
+    .unwrap();
+  // A publisher that is not a member is refused by the writer.
+  let other = DeviceKey::generate(&mut OsRng).public_key();
+  assert!(
+    sync::seal_checkpoint(
+      &d2,
+      EpochKeys::generate(account, 4, &mut OsRng),
+      &CheckpointDraft {
+        member_version: 4,
+        members: &[k2, kk],
+        publishers: &[other],
+        base: &genesis(),
+        candidate: [1; 32],
+        created_at: 0,
+        provisional: &[],
+        state: b"x",
+        carried_tags: &[],
+      },
+      &mut OsRng,
+    )
+    .is_err()
+  );
+}
+
+/// The anchor travels in the pairing box: a new device paired by D1 opens
+/// a checkpoint D2 published afterwards.
+#[test]
+fn a_new_device_starts_from_the_anchor_in_its_pairing_box() {
+  let Devices {
+    account,
+    d1,
+    d2,
+    kit: d3,
+  } = devices();
+  let (k1, k2, k3) = (d1.public_key(), d2.public_key(), d3.public_key());
+  let e1 = publish(&d1, account, 1, &genesis(), &[k1, k2], &[k1, k2], b"e1");
+  let anchor = e1.anchor();
+  // Through a real box (what `PairingSession::open_bundle` reads).
+  let encoded = anchor.to_bytes().unwrap();
+  let back = TrustAnchor::from_bytes(&encoded).unwrap();
+  assert_eq!(back, anchor);
+  let mut other_kind = encoded.to_vec();
+  other_kind[4] = crate::wire::Kind::SyncKeyWrap as u8;
+  assert!(TrustAnchor::from_bytes(&other_kind).is_err());
+  let e2 = publish(
+    &d2,
+    account,
+    2,
+    &sync::head_of(&e1.header),
+    &[k1, k2, k3],
+    &[k1, k2, k3],
+    b"e2",
+  );
+  back
+    .open(&d3, &e2.header, &info_of(&e2), &e2.parts, &e2.wraps)
+    .unwrap();
 }
