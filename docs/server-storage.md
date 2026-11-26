@@ -4,14 +4,14 @@
 
 サーバーと管理コマンドには共通のデータディレクトリと主鍵ファイルを指定する。ディレクトリと主鍵ファイルはインスタンス専用にし、実行ユーザーが読み書きできるローカルファイルシステムに置く。主鍵ファイルの初回形式は乱数 32 バイト。例えば、新規インスタンスの鍵は `umask 077` の環境で `openssl rand -out /path/to/master.key 32` により作成できる。
 
-| 環境変数 | 設定 |
-| --- | --- |
-| `RIME_DATA_DIR` | データディレクトリ。既定は `rime-data` |
-| `RIME_MASTER_KEY_FILE` | モードが `0600` の主鍵ファイル。鍵更新用に親ディレクトリも書き込み可とする |
-| `RIME_PUBLIC_ORIGIN` | 端末が署名に使う公開 origin。プロキシは request-target を変更しない |
-| `RIME_VAPID_PUBLIC_KEY` | 非圧縮 P-256 公開鍵をパディングなしの base64url で表した値 |
-| `RIME_RELAY_URL` | 端末に公開する relay の `wss://` URL |
-| `REGISTRATION` | `invite`（既定）、`open`、`closed` のいずれか |
+| 環境変数                | 設定                                                                       |
+| ----------------------- | -------------------------------------------------------------------------- |
+| `RIME_DATA_DIR`         | データディレクトリ。既定は `rime-data`                                     |
+| `RIME_MASTER_KEY_FILE`  | モードが `0600` の主鍵ファイル。鍵更新用に親ディレクトリも書き込み可とする |
+| `RIME_PUBLIC_ORIGIN`    | 端末が署名に使う公開 origin。プロキシは request-target を変更しない        |
+| `RIME_VAPID_PUBLIC_KEY` | 非圧縮 P-256 公開鍵をパディングなしの base64url で表した値                 |
+| `RIME_RELAY_URL`        | 端末に公開する relay の `wss://` URL                                       |
+| `REGISTRATION`          | `invite`（既定）、`open`、`closed` のいずれか                              |
 
 HTTP の接続先は `RIME_ADDR`（既定は `127.0.0.1:8080`）。公開 HTTPS は TLS を終端するリバースプロキシで提供する。アカウント作成の `open` モードは、Clock が刻む 60 秒ごとにプロセス全体で 60 件、TCP 接続元 IP ごとに 5 件まで。プロキシ越しの要求ではそのプロキシの IP が枠を共有する。作成者の確定済み操作の再取得にこの枠は使わない。
 
