@@ -19,6 +19,22 @@ function byId(id: string): HTMLElement {
   return el;
 }
 
+const TOKEN_STORE = "rime-probe-token";
+// The server hands out a URL with ?t=<token>; keep it for later loads without it.
+const TOKEN = ((): string => {
+  const fromUrl = new URLSearchParams(location.search).get("t");
+  if (fromUrl !== null) {
+    localStorage.setItem(TOKEN_STORE, fromUrl);
+  }
+  return fromUrl ?? localStorage.getItem(TOKEN_STORE) ?? "";
+})();
+
+function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set("x-probe-token", TOKEN);
+  return fetch(path, { ...init, headers });
+}
+
 const envEl = byId("env");
 const statusEl = byId("status");
 const logEl = byId("log");
@@ -62,7 +78,7 @@ function describeEnvironment(): string {
 }
 
 async function registration(): Promise<ServiceWorkerRegistration> {
-  await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+  await navigator.serviceWorker.register(`/sw.js?t=${encodeURIComponent(TOKEN)}`, { scope: "/" });
   return navigator.serviceWorker.ready;
 }
 
@@ -78,7 +94,7 @@ async function refreshEnv(): Promise<void> {
 
 async function refreshLog(): Promise<void> {
   try {
-    const res = await fetch("/api/log");
+    const res = await apiFetch("/api/log");
     const v: unknown = await res.json();
     const items: unknown[] = Array.isArray(v) ? v : [];
     renderLog(
@@ -108,7 +124,7 @@ async function refreshLocal(): Promise<void> {
 }
 
 async function postResult(result: ProbeResult, late: boolean): Promise<boolean> {
-  const res = await fetch("/api/report", {
+  const res = await apiFetch("/api/report", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ event: "result", result, late }),
@@ -132,7 +148,7 @@ async function subscribe(): Promise<void> {
     return;
   }
   const reg = await registration();
-  const config: unknown = await (await fetch("/api/config")).json();
+  const config: unknown = await (await apiFetch("/api/config")).json();
   if (
     typeof config !== "object" ||
     config === null ||
@@ -157,7 +173,7 @@ async function subscribe(): Promise<void> {
   const sub =
     existing ??
     (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: serverKey }));
-  const res = await fetch("/api/subscribe", {
+  const res = await apiFetch("/api/subscribe", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ subscription: sub.toJSON(), userAgent: navigator.userAgent }),

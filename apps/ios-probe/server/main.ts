@@ -1,17 +1,22 @@
 // Probe server: serves the built page (dist/) and takes subscriptions and reports.
 // Start it with `pnpm --filter @rime/ios-probe serve`.
+//
+// Everything that matters needs the access token (.data/token.txt, printed at start):
+// the page, the manifest, sw.js and all of /api. It is passed as `?t=` in the URL or as
+// the `x-probe-token` header. Icons and the bundled JS are public and hold nothing.
 
+import { timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, join, normalize } from "node:path";
-import { out, err } from "./out.ts";
-import { APP_DIR, appendLog, loadVapid, readLog, saveSubscription } from "./store.ts";
-import type { LogEntry } from "../src/shared/types.ts";
-import { parseReport, parseSubscribe } from "./validate.ts";
+import { api, json } from "./api.ts";
+import { err, out } from "./out.ts";
+import { APP_DIR, loadToken } from "./store.ts";
 
 const DIST = join(APP_DIR, "dist");
-const MAX_BODY = 256 * 1024;
+const TOKEN = loadToken();
+const PROTECTED = new Set(["/", "/index.html", "/sw.js", "/manifest.webmanifest"]);
 
 const TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -22,109 +27,43 @@ const TYPES: Readonly<Record<string, string>> = {
   ".json": "application/json",
 };
 
-function json(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
-  res.end(JSON.stringify(body));
+function authorized(req: IncomingMessage, url: URL): boolean {
+  const header = req.headers["x-probe-token"];
+  const given = url.searchParams.get("t") ?? (typeof header === "string" ? header : "");
+  const a = Buffer.from(given);
+  const b = Buffer.from(TOKEN);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    if (!Buffer.isBuffer(chunk)) {
-      throw new TypeError("unexpected body chunk");
-    }
-    size += chunk.length;
-    if (size > MAX_BODY) {
-      throw new Error("body too large");
-    }
-    chunks.push(chunk);
+/** The manifest and index.html carry the token so the Home Screen icon keeps it. */
+function withToken(path: string, data: Buffer): Buffer {
+  const text = data.toString("utf8");
+  if (path === "/manifest.webmanifest") {
+    return Buffer.from(text.replace('"start_url": "/"', `"start_url": "/?t=${TOKEN}"`));
   }
-  const v: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  return v;
-}
-
-function record(entry: Omit<LogEntry, "at">): void {
-  const full = appendLog(entry);
-  out(describe(full.kind, full.message));
-}
-
-async function subscribe(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const body = parseSubscribe(await readJson(req));
-  if (body === null) {
-    json(res, 400, { error: "bad subscription" });
-    return;
+  if (path === "/index.html") {
+    return Buffer.from(
+      text.replace('href="/manifest.webmanifest"', `href="/manifest.webmanifest?t=${TOKEN}"`),
+    );
   }
-  saveSubscription({ ...body.subscription, userAgent: body.userAgent, subscribedAt: Date.now() });
-  record({
-    kind: "subscribed",
-    pushId: null,
-    message: `push service ${new URL(body.subscription.endpoint).host}; ${body.userAgent}`,
-    result: null,
-  });
-  json(res, 200, { ok: true });
+  return data;
 }
 
-async function report(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const body = parseReport(await readJson(req));
-  if (body === null) {
-    json(res, 400, { error: "bad report" });
-    return;
-  }
-  if (body.event === "received") {
-    record({
-      kind: "sw-received",
-      pushId: body.pushId,
-      message: `Service Worker got push ${body.pushId}`,
-      result: null,
-    });
-  } else {
-    const { result } = body;
-    record({
-      kind: body.late ? "result-late" : "result",
-      pushId: result.pushId,
-      message:
-        result.failedStage === null
-          ? `${result.source}: all stages ok in ${result.totalMs.toFixed(1)} ms`
-          : `${result.source}: failed at ${result.failedStage}`,
-      result,
-    });
-  }
-  json(res, 200, { ok: true });
-}
-
-async function api(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
-  if (req.method === "GET" && path === "/api/config") {
-    json(res, 200, { vapidPublicKey: loadVapid().publicKey });
-  } else if (req.method === "GET" && path === "/api/log") {
-    json(res, 200, readLog().slice(-200));
-  } else if (req.method === "POST" && path === "/api/subscribe") {
-    await subscribe(req, res);
-  } else if (req.method === "POST" && path === "/api/report") {
-    await report(req, res);
-  } else {
-    json(res, 404, { error: "not found" });
-  }
-}
-
-function describe(kind: string, message: string): string {
-  return `${new Date().toISOString()} ${kind}: ${message}`;
-}
-
-async function serveStatic(res: ServerResponse, path: string): Promise<void> {
-  const rel = normalize(path === "/" ? "/index.html" : path);
-  if (rel.includes("..")) {
+async function serveStatic(res: ServerResponse, rawPath: string): Promise<void> {
+  const path = rawPath === "/" ? "/index.html" : normalize(rawPath);
+  if (path.includes("..")) {
     res.writeHead(400).end();
     return;
   }
   try {
-    const data = await readFile(join(DIST, rel));
+    const data = withToken(path, await readFile(join(DIST, path)));
     const headers: Record<string, string> = {
-      "content-type": TYPES[extname(rel)] ?? "application/octet-stream",
+      "content-type": TYPES[extname(path)] ?? "application/octet-stream",
       // Always fetch fresh: this is a test page that changes while debugging.
-      "cache-control": "no-cache",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
     };
-    if (rel === "/sw.js") {
+    if (path === "/sw.js") {
       headers["service-worker-allowed"] = "/";
     }
     res.writeHead(200, headers).end(data);
@@ -134,8 +73,14 @@ async function serveStatic(res: ServerResponse, path: string): Promise<void> {
 }
 
 const server = createServer((req, res) => {
-  const path = new URL(req.url ?? "/", "http://localhost").pathname;
-  const run = path.startsWith("/api/") ? api(req, res, path) : serveStatic(res, path);
+  const url = new URL(req.url ?? "/", "http://localhost");
+  const { pathname } = url;
+  const isApi = pathname.startsWith("/api/");
+  if ((isApi || PROTECTED.has(pathname)) && !authorized(req, url)) {
+    json(res, 403, { error: "missing or wrong token (open the URL printed by the server)" });
+    return;
+  }
+  const run = isApi ? api(req, res, pathname) : serveStatic(res, pathname);
   run.catch((error: unknown) => {
     err(String(error));
     if (!res.headersSent) {
@@ -148,4 +93,6 @@ const host = process.env["RIME_PROBE_HOST"] ?? "127.0.0.1";
 const port = Number(process.env["RIME_PROBE_PORT"] ?? "8787");
 server.listen(port, host, () => {
   out(`rime ios-probe listening on http://${host}:${String(port)}`);
+  out(`open (add the tunnel's https origin in front for the iPhone):`);
+  out(`  http://${host}:${String(port)}/?t=${TOKEN}`);
 });

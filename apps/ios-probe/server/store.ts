@@ -2,7 +2,15 @@
 // Shared by the server and the push CLI (both are separate processes), so everything
 // is re-read from disk on use and the log is append-only JSON lines.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { generateVAPIDKeys } from "web-push";
 import { isLogEntry, isRecord } from "../src/shared/guards.ts";
@@ -14,6 +22,9 @@ export const DATA_DIR = process.env["RIME_PROBE_DATA"] ?? join(APP_DIR, ".data")
 const VAPID_FILE = join(DATA_DIR, "vapid.json");
 const SUBS_FILE = join(DATA_DIR, "subscriptions.json");
 const LOG_FILE = join(DATA_DIR, "log.jsonl");
+const TOKEN_FILE = join(DATA_DIR, "token.txt");
+/** The log stops growing here (the server answers 507), so a flood cannot fill the disk. */
+export const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
 export interface VapidKeys {
   readonly publicKey: string;
@@ -21,6 +32,8 @@ export interface VapidKeys {
 }
 
 export interface StoredSubscription {
+  /** Short stable id (hash of the endpoint) used to pick a push target. */
+  readonly id: string;
   readonly endpoint: string;
   readonly keys: { readonly p256dh: string; readonly auth: string };
   readonly userAgent: string;
@@ -29,6 +42,28 @@ export interface StoredSubscription {
 
 function ensureDir(): void {
   mkdirSync(DATA_DIR, { recursive: true });
+}
+
+export function subscriptionId(endpoint: string): string {
+  return createHash("sha256").update(endpoint).digest("hex").slice(0, 8);
+}
+
+/**
+ * The access token for every /api call. Random, kept in .data/token.txt so that a
+ * server restart does not invalidate the URL already added to the Home Screen.
+ */
+export function loadToken(): string {
+  ensureDir();
+  if (existsSync(TOKEN_FILE)) {
+    return readFileSync(TOKEN_FILE, "utf8").trim();
+  }
+  const token = randomBytes(24).toString("base64url");
+  writeFileSync(TOKEN_FILE, token, { mode: 0o600 });
+  return token;
+}
+
+export function logIsFull(): boolean {
+  return existsSync(LOG_FILE) && statSync(LOG_FILE).size >= MAX_LOG_BYTES;
 }
 
 /** Generates the VAPID keys on first use. Test keys; the file stays in .data/. */
@@ -49,6 +84,7 @@ export function loadVapid(): VapidKeys {
 function isSubscription(v: unknown): v is StoredSubscription {
   return (
     isRecord(v) &&
+    typeof v["id"] === "string" &&
     typeof v["endpoint"] === "string" &&
     isRecord(v["keys"]) &&
     typeof v["keys"]["p256dh"] === "string" &&

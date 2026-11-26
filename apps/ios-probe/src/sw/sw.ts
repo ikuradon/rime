@@ -17,7 +17,9 @@ function isPushPayload(v: unknown): v is PushPayload {
     "pushId" in v &&
     "sentAt" in v &&
     typeof v.pushId === "string" &&
-    typeof v.sentAt === "number"
+    typeof v.sentAt === "number" &&
+    "target" in v &&
+    typeof v.target === "string"
   );
 }
 
@@ -30,14 +32,18 @@ function parsePayload(event: PushEvent): PushPayload {
   } catch {
     // Fall through: the payload was missing or not JSON.
   }
-  return { pushId: `unknown-${String(Date.now())}`, sentAt: Date.now() };
+  return { pushId: `unknown-${String(Date.now())}`, sentAt: Date.now(), target: "" };
 }
+
+const TOKEN = new URL(self.location.href).searchParams.get("t") ?? "";
+const POST_TIMEOUT_MS = 10_000;
 
 async function report(body: ReportBody): Promise<boolean> {
   try {
     const res = await fetch("/api/report", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-probe-token": TOKEN },
+      signal: AbortSignal.timeout(POST_TIMEOUT_MS),
       body: JSON.stringify(body),
       keepalive: true,
     });
@@ -59,39 +65,16 @@ function summary(result: ProbeResult, posted: boolean): string {
   return `${head} (${String(ok)}/${String(result.stages.length)}), ${String(Math.round(result.totalMs))} ms, ${posted ? "reported" : "NOT reported"}`;
 }
 
-async function handlePush(event: PushEvent): Promise<void> {
-  const payload = parsePayload(event);
-  const visibility = await visibleClients();
-  // Tell the server straight away that the push arrived, in case the rest dies.
-  const received = report({ event: "received", pushId: payload.pushId, sentAt: payload.sentAt });
-
-  let result: ProbeResult | null = null;
-  let posted = false;
-  let body = "probe crashed before it produced a result";
-  try {
-    result = await runProbe({
-      pushId: payload.pushId,
-      sentAt: payload.sentAt,
-      source: "sw",
-      visibility,
-      store: idbStore(),
-    });
-    await received;
-    posted = await report({ event: "result", result, late: false });
-    body = summary(result, posted);
-  } finally {
-    // Show the notification first: it is what keeps the subscription alive.
-    await self.registration.showNotification("Rime probe", {
-      body,
-      tag: payload.pushId,
-    });
-  }
-
-  // Keep a local copy for the page (also the retry source when the post failed).
+/** Keeps a local copy for the page (and the retry source when the post failed). */
+async function saveAndTellPage(
+  pushId: string,
+  result: ProbeResult | null,
+  posted: boolean,
+): Promise<void> {
   if (result !== null) {
     try {
       const db = await openProbeDb();
-      await resultPut(db, { key: `${payload.pushId}:sw`, result, sent: posted });
+      await resultPut(db, { key: `${pushId}:sw`, result, sent: posted });
       db.close();
     } catch {
       // IndexedDB may be unreadable while locked; the server log still has the result.
@@ -99,8 +82,48 @@ async function handlePush(event: PushEvent): Promise<void> {
   }
   for (const client of await self.clients.matchAll({ type: "window" })) {
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Client.postMessage has no targetOrigin
-    client.postMessage({ type: "probe-result", pushId: payload.pushId });
+    client.postMessage({ type: "probe-result", pushId });
   }
+}
+
+async function handlePush(event: PushEvent): Promise<void> {
+  const payload = parsePayload(event);
+  // Both start before anything that could stall: the notification is what keeps the
+  // subscription alive on iOS, and the beacon is what tells the server the push arrived.
+  const shown = self.registration.showNotification("Rime probe", {
+    body: "probe running…",
+    tag: payload.pushId,
+  });
+  const received = report({ event: "received", pushId: payload.pushId, sentAt: payload.sentAt });
+  const visibility = await visibleClients();
+
+  let result: ProbeResult | null = null;
+  let posted = false;
+  let body = "probe did not finish (see the server log for the last stage it started)";
+  try {
+    result = await runProbe({
+      pushId: payload.pushId,
+      sentAt: payload.sentAt,
+      source: "sw",
+      visibility,
+      store: idbStore(),
+      onStage: (stage) => {
+        void report({ event: "stage", pushId: payload.pushId, stage });
+      },
+    });
+    await received;
+    posted = await report({ event: "result", result, late: false });
+    body = summary(result, posted);
+  } finally {
+    await shown;
+    // Same tag: replaces the "running" notification with the outcome.
+    await self.registration.showNotification("Rime probe", {
+      body,
+      tag: payload.pushId,
+    });
+  }
+
+  await saveAndTellPage(payload.pushId, result, posted);
 }
 
 self.addEventListener("install", () => {

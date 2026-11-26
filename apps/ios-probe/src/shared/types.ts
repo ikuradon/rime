@@ -58,11 +58,14 @@ export interface EncryptedRecord {
 export interface PushPayload {
   readonly pushId: string;
   readonly sentAt: number;
+  /** Id of the subscription this push was sent to (see StoredSubscription.id). */
+  readonly target: string;
 }
 
 /** Body of POST /api/report. */
 export type ReportBody =
   | { readonly event: "received"; readonly pushId: string; readonly sentAt: number | null }
+  | { readonly event: "stage"; readonly pushId: string; readonly stage: StageName }
   | { readonly event: "result"; readonly result: ProbeResult; readonly late: boolean };
 
 /** One line of the server log. `at` is the server clock. */
@@ -71,11 +74,16 @@ export interface LogEntry {
   readonly kind:
     | "subscribed"
     | "push-sent"
+    | "push-accepted"
     | "push-failed"
     | "sw-received"
+    | "sw-stage"
+    | "manual-check"
     | "result"
     | "result-late";
   readonly pushId: string | null;
+  /** Subscription id the push went to, when the entry belongs to a push. */
+  readonly target: string | null;
   readonly message: string;
   /** Present on `result` and `result-late`. */
   readonly result: ProbeResult | null;

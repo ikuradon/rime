@@ -91,17 +91,37 @@ async function signAndVerify(secretHex: string, pushId: string): Promise<string>
   return `pubkey ${toHex(publicKey).slice(0, 16)}…, sig ${toHex(signature).slice(0, 16)}…`;
 }
 
+/** A stage that has not finished after this long is recorded as a failure. */
+export const STAGE_TIMEOUT_MS = 8000;
+
 interface Run {
   readonly stages: StageResult[];
+  readonly onStage: ((name: StageName) => void) | undefined;
+}
+
+/** Rejects after `ms`; the timer is cleared when `work` settles first. */
+async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`timed out after ${String(ms)} ms`));
+    }, ms);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 type StageBody = () => Promise<string | null>;
 
 /** Runs one stage, timing it and turning a throw into a `fail`. */
 async function stage(run: Run, name: StageName, body: StageBody): Promise<boolean> {
+  run.onStage?.(name);
   const t0 = performance.now();
   try {
-    const detail = await body();
+    const detail = await withTimeout(body(), STAGE_TIMEOUT_MS);
     run.stages.push({ name, status: "ok", ms: performance.now() - t0, error: null, detail });
     return true;
   } catch (error: unknown) {
@@ -126,6 +146,8 @@ export interface ProbeInput {
   readonly source: ProbeSource;
   readonly visibility: string;
   readonly store: ProbeStore;
+  /** Called as each stage starts, so a stall can be pinned to its stage. */
+  readonly onStage?: (name: StageName) => void;
 }
 
 interface Loaded {
@@ -217,7 +239,7 @@ async function signStage(
 export async function runProbe(input: ProbeInput): Promise<ProbeResult> {
   const startedAt = Date.now();
   const t0 = performance.now();
-  const run: Run = { stages: [] };
+  const run: Run = { stages: [], onStage: input.onStage };
 
   const loaded = await readValues(run, input.store);
   const decrypted = await decryptSecret(run, loaded);

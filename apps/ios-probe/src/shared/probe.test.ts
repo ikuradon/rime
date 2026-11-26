@@ -1,5 +1,13 @@
-import { describe, expect, test } from "vite-plus/test";
-import { AES_KEY, CANARY, ENCRYPTED_KEY, PLAIN_KEY, runProbe, toHex } from "./probe.ts";
+import { describe, expect, test, vi } from "vite-plus/test";
+import {
+  AES_KEY,
+  CANARY,
+  ENCRYPTED_KEY,
+  PLAIN_KEY,
+  STAGE_TIMEOUT_MS,
+  runProbe,
+  toHex,
+} from "./probe.ts";
 import type { ProbeStore } from "./probe.ts";
 import type { EncryptedRecord } from "./types.ts";
 
@@ -75,5 +83,31 @@ describe("runProbe", () => {
     const result = await runProbe({ ...input, store: memoryStore(values) });
     expect(result.failedStage).toBe("read-plain");
     expect(result.stages.find((s) => s.name === "sign-plain")?.status).toBe("skip");
+  });
+});
+
+describe("runProbe timeouts", () => {
+  test("a stage that never settles times out, and each started stage is reported", async () => {
+    vi.useFakeTimers();
+    try {
+      const never = new Promise<never>(() => {});
+      const hanging: ProbeStore = { open: () => Promise.resolve(), get: () => never };
+      const started: string[] = [];
+      const pending = runProbe({
+        ...input,
+        store: hanging,
+        onStage: (n) => {
+          started.push(n);
+        },
+      });
+      await vi.advanceTimersByTimeAsync(STAGE_TIMEOUT_MS * 5);
+      const result = await pending;
+      const plain = result.stages.find((s) => s.name === "read-plain");
+      expect(plain?.status).toBe("fail");
+      expect(plain?.error).toContain("timed out");
+      expect(started.slice(0, 2)).toEqual(["idb-open", "read-plain"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
