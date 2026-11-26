@@ -1,0 +1,105 @@
+import { describe, expect, it } from "vite-plus/test";
+import type { RevocationNotice } from "@rime/api-types";
+
+import { bindDeviceKeyToAccount, saveDeviceKey } from "./device-keys.ts";
+import { applyRevocationNotice } from "./revocation.ts";
+import { readShare, writeShare } from "./share-store.ts";
+import { bytes, freshFactory, hex, tab } from "./test-support.ts";
+
+const key = hex(0x11);
+const account = hex(0x22);
+const pairA = hex(0xa1);
+const pairB = hex(0xa2);
+const survivor = hex(0xa3);
+
+async function enrolled(): Promise<ReturnType<typeof tab>> {
+  const connection = tab(freshFactory());
+  await saveDeviceKey(connection, key, bytes(1));
+  await bindDeviceKeyToAccount(connection, key, account);
+  await writeShare(connection, pairA, bytes(1));
+  await writeShare(connection, pairB, bytes(2));
+  await writeShare(connection, survivor, bytes(3));
+  return connection;
+}
+
+const notice = (overrides: Partial<RevocationNotice> = {}): RevocationNotice => ({
+  account_id: account,
+  device_key: key,
+  revoked_pairs: [pairA, pairB],
+  revoked_at: 1,
+  ...overrides,
+});
+
+describe("revocation notice: applied", () => {
+  it("deletes exactly the listed pairs when the push and notice name this device's key", async () => {
+    const connection = await enrolled();
+    const outcome = await applyRevocationNotice(connection, key, notice());
+    expect(outcome).toEqual({ applied: true, deleted: [pairA, pairB] });
+    expect(await readShare(connection, pairA)).toBeNull();
+    expect(await readShare(connection, pairB)).toBeNull();
+    expect(await readShare(connection, survivor)).toEqual(bytes(3));
+  });
+});
+
+describe("revocation notice: ignored", () => {
+  it("ignores a push for another key", async () => {
+    const connection = await enrolled();
+    const stranger = hex(0x99);
+    const outcome = await applyRevocationNotice(
+      connection,
+      stranger,
+      notice({ device_key: stranger }),
+    );
+    expect(outcome).toEqual({ applied: false, reason: "not-current-device-key" });
+    expect(await readShare(connection, pairA)).toEqual(bytes(1));
+  });
+
+  it("ignores an old notice after the browser enrolled again with a new key", async () => {
+    const connection = await enrolled();
+    await saveDeviceKey(connection, hex(0x12), bytes(2));
+    const fresh = hex(0xb1);
+    await writeShare(connection, fresh, bytes(4));
+    const outcome = await applyRevocationNotice(
+      connection,
+      key,
+      notice({ revoked_pairs: [pairA, fresh] }),
+    );
+    expect(outcome).toEqual({ applied: false, reason: "not-current-device-key" });
+    expect(await readShare(connection, pairA)).toEqual(bytes(1));
+    expect(await readShare(connection, fresh)).toEqual(bytes(4));
+  });
+
+  it("ignores a notice whose key or account differs from the push or this device", async () => {
+    const connection = await enrolled();
+    expect(await applyRevocationNotice(connection, key, notice({ device_key: hex(0x99) }))).toEqual(
+      {
+        applied: false,
+        reason: "not-current-device-key",
+      },
+    );
+    expect(await applyRevocationNotice(connection, key, notice({ account_id: hex(0x98) }))).toEqual(
+      {
+        applied: false,
+        reason: "notice-mismatch",
+      },
+    );
+    expect(await readShare(connection, pairA)).toEqual(bytes(1));
+  });
+});
+
+describe("revocation notice: repeats and empty state", () => {
+  it("applies the same notice twice without error", async () => {
+    const connection = await enrolled();
+    await applyRevocationNotice(connection, key, notice());
+    expect((await applyRevocationNotice(connection, key, notice())).applied).toBe(true);
+    expect(await readShare(connection, survivor)).toEqual(bytes(3));
+  });
+
+  it("does nothing before this browser has a device key", async () => {
+    const connection = tab(freshFactory());
+    expect(await applyRevocationNotice(connection, key, notice())).toEqual({
+      applied: false,
+      reason: "not-current-device-key",
+    });
+  });
+});

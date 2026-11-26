@@ -1,0 +1,120 @@
+/**
+ * The IndexedDB layout of the device (docs/architecture.md, chapter 3).
+ *
+ * Secrets (shares, device keys) are stored in the clear on purpose: on iOS the
+ * WebCrypto keys are unusable while the phone is locked, and a push must be
+ * able to sign then. Every `Uint8Array` below is the output of a wasm
+ * `export()`; the web app never looks inside.
+ */
+
+export const DB_NAME = "rime";
+
+/**
+ * Bump this and add a `if (oldVersion < N)` step in `upgrade` to change the
+ * layout. An upgrade step may create stores and indexes; it must never delete
+ * or re-create `shares`, `device_keys`, `enrollments` or `quarantine`.
+ */
+export const SCHEMA_VERSION = 1;
+
+export const STORES = {
+  /** key = `PairId` hex, value = `ShareRecord`. */
+  shares: "shares",
+  /** key = the device key's public key hex, value = `DeviceKeyRecord`. */
+  deviceKeys: "device_keys",
+  /** key = the device key's public key hex, value = `DeviceAccountRecord` (written after the account exists). */
+  deviceAccounts: "device_accounts",
+  /** key = enrollment id hex, value = `EnrollmentRecord`. */
+  enrollments: "enrollments",
+  /** key = `[accountId, verifyingShare]`, value = `KnownShareRecord`. Append only. */
+  knownShares: "known_shares",
+  /** key = `op_id` hex, value = `OpRecord`. */
+  ops: "ops",
+  /** key = auto increment, value = `QuarantineRecord`. Never deleted by the app. */
+  quarantine: "quarantine",
+  /** key = a fixed name, value = whatever that row says (see `META_KEYS`). */
+  meta: "meta",
+} as const;
+
+export type StoreName = (typeof STORES)[keyof typeof STORES];
+
+export const META_KEYS = {
+  /** The public key hex of the device key this browser currently acts as. */
+  currentDeviceKey: "current_device_key",
+} as const;
+
+export interface ShareRecord {
+  pairId: string;
+  /** `PairShare::export_secret`. */
+  bytes: Uint8Array;
+  writtenAt: number;
+}
+
+export interface DeviceKeyRecord {
+  publicKey: string;
+  /** `DeviceKey.export()`. */
+  bytes: Uint8Array;
+  createdAt: number;
+}
+
+export interface DeviceAccountRecord {
+  publicKey: string;
+  accountId: string;
+  boundAt: number;
+}
+
+export interface EnrollmentRecord {
+  enrollmentId: string;
+  /** D1's contribution for the server, fixed before it is first sent. */
+  forServer: Uint8Array;
+  /** D1's contribution for the new device. */
+  forNewDevice: Uint8Array;
+  /** The sealed bundle for the new device, once it exists. Fixed once set. */
+  envelope: Uint8Array | null;
+  createdAt: number;
+}
+
+export interface KnownShareRecord {
+  accountId: string;
+  /** A device verifying share (Hex33). */
+  verifyingShare: string;
+  recordedAt: number;
+}
+
+export interface OpRecord {
+  opId: string;
+  /** What the operation is (free text for the caller, e.g. "create_account"). */
+  kind: string;
+  /** Anything the caller needs to re-send the same request (e.g. a body hash). */
+  detail: Uint8Array | null;
+  createdAt: number;
+}
+
+export type QuarantineReason = "unreadable" | "mismatch" | "other";
+
+export interface QuarantineRecord {
+  id?: number;
+  pairId: string;
+  /** The exact bytes that were in the slot. A later fix may still open them. */
+  bytes: Uint8Array;
+  reason: QuarantineReason;
+  quarantinedAt: number;
+}
+
+/** Creates what is missing. Existing stores (and their rows) are never touched. */
+export function upgrade(db: IDBDatabase, oldVersion: number): void {
+  const ensure = (name: StoreName, options?: IDBObjectStoreParameters): void => {
+    if (!db.objectStoreNames.contains(name)) {
+      db.createObjectStore(name, options);
+    }
+  };
+  if (oldVersion < 1) {
+    ensure(STORES.shares);
+    ensure(STORES.deviceKeys);
+    ensure(STORES.deviceAccounts);
+    ensure(STORES.enrollments);
+    ensure(STORES.knownShares, { keyPath: ["accountId", "verifyingShare"] });
+    ensure(STORES.ops);
+    ensure(STORES.quarantine, { keyPath: "id", autoIncrement: true });
+    ensure(STORES.meta);
+  }
+}

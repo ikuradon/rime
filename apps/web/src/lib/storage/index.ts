@@ -1,0 +1,42 @@
+export { Connection, type ConnectionOptions } from "./connection.ts";
+export { transact, type DbSource } from "./db.ts";
+export {
+  accountOfDeviceKey,
+  bindDeviceKeyToAccount,
+  currentDevicePublicKey,
+  DeviceKeyConflictError,
+  loadCurrentDeviceKey,
+  saveDeviceKey,
+  type StoredDeviceKey,
+} from "./device-keys.ts";
+export {
+  deleteEnrollment,
+  loadEnrollment,
+  saveEnrollmentContribution,
+  saveEnrollmentEnvelope,
+} from "./enrollments.ts";
+export { appendKnownShare, listKnownShares } from "./known-shares.ts";
+export { completeOp, listOps, loadOp, saveOp } from "./ops.ts";
+export { requestPersistentStorage, type PersistentStorage } from "./persist.ts";
+export { applyRevocationNotice, type RevocationOutcome } from "./revocation.ts";
+export { DB_NAME, SCHEMA_VERSION, STORES } from "./schema.ts";
+export type {
+  DeviceAccountRecord,
+  DeviceKeyRecord,
+  EnrollmentRecord,
+  KnownShareRecord,
+  OpRecord,
+  QuarantineReason,
+  QuarantineRecord,
+  ShareRecord,
+} from "./schema.ts";
+export {
+  createShareStore,
+  deleteRemnantIfUnchanged,
+  listQuarantine,
+  quarantineShare,
+  readShare,
+  ShareSlotOccupiedError,
+  writeShare,
+  type JsShareStore,
+} from "./share-store.ts";
