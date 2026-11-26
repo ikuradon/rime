@@ -1,5 +1,6 @@
-//! HTTP endpoints for server discovery and account creation.
+//! HTTP endpoints for discovery, accounts, enrollment, and devices.
 
+mod enrollment;
 mod error;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -200,6 +201,9 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
     return result
       .map(|response| Json(response).into_response())
       .map_err(Failure::from);
+  }
+  if let Some(route) = enrollment::route(&parts.method, target, &body)? {
+    return enrollment::handle(&api, key, route).await;
   }
   let device = api
     .store

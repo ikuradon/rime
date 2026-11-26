@@ -48,21 +48,25 @@ async fn main() -> anyhow::Result<()> {
     tracing::warn!("signers_only relay has an empty signer_keys list");
   }
   let router = rime_server::router_with_relay(config.relay, Arc::new(config.signer_keys), None)?;
-  let router = if api_configured() {
+  let (router, maintenance) = if api_configured() {
     let origin = required("RIME_PUBLIC_ORIGIN")?;
     let vapid = required("RIME_VAPID_PUBLIC_KEY")?;
     let relay_url = required("RIME_RELAY_URL")?;
-    Api::new(
-      open_store()?,
-      Arc::new(SystemClock),
+    let store = open_store()?;
+    let clock = Arc::new(SystemClock);
+    let router = Api::new(
+      store.clone(),
+      clock.clone(),
       origin,
       registration,
       vapid,
       relay_url,
     )?
-    .attach(router)
+    .attach(router);
+    let maintenance = tokio::spawn(async move { store.maintain_enrollments(clock).await });
+    (router, Some(maintenance))
   } else {
-    router
+    (router, None)
   };
 
   let listener = tokio::net::TcpListener::bind(addr)
@@ -73,13 +77,17 @@ async fn main() -> anyhow::Result<()> {
     .context("failed to read bound address")?;
   tracing::info!(%addr, "rime-server listening");
 
-  axum::serve(
+  let result = axum::serve(
     listener,
     router.into_make_service_with_connect_info::<SocketAddr>(),
   )
   .with_graceful_shutdown(shutdown_signal())
   .await
-  .context("server error")
+  .context("server error");
+  if let Some(maintenance) = maintenance {
+    maintenance.abort();
+  }
+  result
 }
 
 fn api_configured() -> bool {

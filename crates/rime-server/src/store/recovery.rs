@@ -218,6 +218,14 @@ impl Database {
     updates: &[CounterUpdate],
     write: impl FnOnce(&Transaction<'_>) -> Result<T>,
   ) -> Result<T> {
+    self.tracked_with_local(updates, |main, _| write(main))
+  }
+
+  pub(super) fn tracked_with_local<T>(
+    &mut self,
+    updates: &[CounterUpdate],
+    write: impl FnOnce(&Transaction<'_>, &Connection) -> Result<T>,
+  ) -> Result<T> {
     ensure!(
       !self.safe_mode && !updates.is_empty(),
       "tracked writes unavailable"
@@ -256,7 +264,7 @@ impl Database {
 
     let tx = self.main.transaction()?;
     let written = (|| {
-      let result = write(&tx)?;
+      let result = write(&tx, &self.local)?;
       for update in updates {
         // Closure scopes don't represent values in the main database.
         if (update.scope.kind as i64) <= CounterKind::Invite as i64 {
@@ -486,29 +494,10 @@ impl Database {
 
   fn apply_tombstones(&mut self) -> Result<()> {
     for (operation, mark) in self.pending_tombstones()? {
-      let tx = self.main.transaction()?;
-      tx.execute(
-        "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![
-          operation,
-          mark.account,
-          mark.device,
-          pair_bytes(&mark),
-          mark.at
-        ],
-      )?;
-      if mark.pair.is_none() {
-        tx.execute(
-          "UPDATE devices SET state = 'revoked', revocation_at = ?3
-           WHERE account_id = ?1 AND device_key = ?2 AND state <> 'revoked'",
-          params![mark.account, mark.device, mark.at],
-        )?;
-      }
-      let seq = record_commit(&tx, &operation)?;
-      tx.commit()?;
-      if !self.safe_mode {
-        self.local.execute(ADVANCE, [seq])?;
-      }
+      self.apply_enrollment_tombstone(&operation, mark)?;
+    }
+    if !self.safe_mode {
+      self.advance_ratchet()?;
     }
     Ok(())
   }
@@ -533,7 +522,11 @@ impl Database {
   }
 
   pub(crate) fn device_revoked(&self, device: &Id) -> Result<bool> {
-    Ok(self.local.query_row(
+    Self::device_revoked_in(&self.local, device)
+  }
+
+  pub(super) fn device_revoked_in(local: &Connection, device: &Id) -> Result<bool> {
+    Ok(local.query_row(
       "SELECT EXISTS (SELECT 1 FROM tombstones WHERE device_key = ?1 AND pair_id = X'')",
       params![device],
       |r| r.get(0),
@@ -541,7 +534,16 @@ impl Database {
   }
 
   pub(crate) fn pair_revoked(&self, account: &Id, device: &Id, pair: &Id) -> Result<bool> {
-    Ok(self.local.query_row(
+    Self::pair_revoked_in(&self.local, account, device, pair)
+  }
+
+  pub(super) fn pair_revoked_in(
+    local: &Connection,
+    account: &Id,
+    device: &Id,
+    pair: &Id,
+  ) -> Result<bool> {
+    Ok(local.query_row(
       "SELECT EXISTS (SELECT 1 FROM tombstones
         WHERE (account_id = ?1 AND device_key = ?2 AND pair_id = X'') OR pair_id = ?3)",
       params![account, device, pair],

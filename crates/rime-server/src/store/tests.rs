@@ -21,10 +21,10 @@ const MASTER: &[u8; 32] = b"rime synthetic master key marker";
 const PURPOSE: &str = "test-purpose";
 const NOW: u64 = 1_790_000_000;
 
-struct Files(PathBuf);
+pub(super) struct Files(PathBuf);
 
 impl Files {
-  fn new() -> Self {
+  pub(super) fn new() -> Self {
     let id = Hex32::from_bytes(&random().unwrap());
     let path = std::env::temp_dir().join(format!("rime-store-{}", id.as_str()));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
@@ -48,7 +48,7 @@ impl Files {
   fn backup(&self) -> PathBuf {
     self.0.join("backup.db")
   }
-  fn open(&self) -> Database {
+  pub(super) fn open(&self) -> Database {
     Database::open(&self.directory(), &self.key()).unwrap()
   }
 
@@ -217,7 +217,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
   let files = Files::new();
   {
     let db = files.open();
-    for (connection, migrations) in [(&db.main, 1), (&db.local, 2)] {
+    for (connection, migrations) in [(&db.main, 3), (&db.local, 2)] {
       let journal: String = connection
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .unwrap();
@@ -236,7 +236,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     )
     .is_err()
   );
-  assert_eq!(count(&db.main, "schema_migrations"), 1);
+  assert_eq!(count(&db.main, "schema_migrations"), 3);
   migrate(&mut db.main, &[(3, "CREATE TABLE partial (foo INTEGER);")]).unwrap();
   migrate(
     &mut db.main,
@@ -246,7 +246,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
     ],
   )
   .unwrap();
-  assert_eq!(count(&db.main, "schema_migrations"), 3);
+  assert_eq!(count(&db.main, "schema_migrations"), 5);
   let id = db.id;
   drop(db);
   assert_eq!(files.open().id, id);

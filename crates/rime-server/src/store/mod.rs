@@ -1,6 +1,7 @@
 //! Dedicated SQLite writer and administrative commands.
 
 mod accounts;
+mod enrollments;
 mod recovery;
 mod secrets;
 
@@ -19,6 +20,7 @@ use tokio::sync::{mpsc as async_mpsc, oneshot};
 use crate::kms::{FileKeys, random};
 
 pub(crate) use accounts::{AccountInput, CreateLimits, Device, Operation, hash};
+pub(crate) use enrollments::{EnrollmentRoute, Rejection, Reply};
 pub use recovery::{CounterKind, CounterUpdate, Scope, Tombstone};
 pub use secrets::NonceGuard;
 
@@ -156,6 +158,27 @@ impl Store {
   pub async fn retire_keys(&self, now: u64) -> Result<usize> {
     self.run(move |db| db.retire_keys(now)).await
   }
+
+  /// Discards expired enrollment state while the HTTP server is idle.
+  pub async fn maintain_enrollments(&self, clock: Arc<dyn Clock>) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_warning: Option<tokio::time::Instant> = None;
+    loop {
+      interval.tick().await;
+      let clock = clock.clone();
+      if self
+        .run(move |db| db.expire_enrollments(clock.now()))
+        .await
+        .is_ok()
+      {
+        last_warning = None;
+      } else if last_warning.is_none_or(|last| last.elapsed().as_secs() >= 60) {
+        tracing::warn!("enrollment cleanup could not complete");
+        last_warning = Some(tokio::time::Instant::now());
+      }
+    }
+  }
 }
 
 /// State accessible exclusively on the writer thread.
@@ -168,12 +191,17 @@ pub(crate) struct Database {
   nonce_writer: secrets::NonceWriter,
   needs_tombstone_retry: bool,
   creation_rate: accounts::CreationRate,
+  enrollment_rounds: enrollments::Rounds,
   #[cfg(test)]
   checkpoint: fn(&str),
   _lock: File,
 }
 
-const MAIN_MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("migrations/0001-main.sql"))];
+const MAIN_MIGRATIONS: &[(u32, &str)] = &[
+  (1, include_str!("migrations/0001-main.sql")),
+  (100, include_str!("migrations/0100-main.sql")),
+  (101, include_str!("migrations/0101-main.sql")),
+];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),
   (2, include_str!("migrations/0002-local.sql")),
@@ -219,11 +247,13 @@ impl Database {
       nonce_writer: secrets::NonceWriter::Starting,
       needs_tombstone_retry: false,
       creation_rate: accounts::CreationRate::default(),
+      enrollment_rounds: enrollments::Rounds::default(),
       _lock: lock,
       #[cfg(test)]
       checkpoint: |_| {},
     };
     db.reconcile()?;
+    db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;
     Ok(db)
   }

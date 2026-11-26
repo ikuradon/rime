@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
+#[path = "api_foundation/enrollment.rs"]
+mod enrollment;
+
 use std::{
   fs::{self, OpenOptions},
   io::{Read as _, Write},
