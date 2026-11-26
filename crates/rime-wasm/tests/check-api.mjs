@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { test } from "node:test";
 
 const declarations = readFileSync(new URL("../pkg/rime_wasm.d.ts", import.meta.url), "utf8");
@@ -58,9 +59,11 @@ test("the storage call owns the read-back and the exported function surface is b
   assert.deepEqual(functions.sort(), [
     "checkCheckpointInfo",
     "ecdhComplete",
+    "eventId",
     "grantRecovery",
     "importNsec",
     "initSync",
+    "isNip04Content",
     "knownSharesDigest",
     "newCandidate",
     "nip04Decrypt",
@@ -69,10 +72,12 @@ test("the storage call owns the read-back and the exported function surface is b
     "nip44DecryptRpc",
     "nip44EncryptNip46",
     "nip44EncryptRpc",
+    "nip46Response",
     "open",
     "openCheckpoint",
     "openRecord",
     "openWrap",
+    "parseNip46Request",
     "reshareContext",
     "reshareStart",
     "seal",
@@ -93,4 +98,61 @@ test("array inputs retain their element types in the generated declarations", ()
   assert.match(declarations, /knownSharesDigest\(known_shares: string\[\]\): string;/);
   assert.match(declarations, /reshareContext\([^\n]+known_shares: string\[\]\)/);
   assert.match(declarations, /reshareStart\([^\n]+known_shares: string\[\]\)/);
+});
+
+test("NIP-46 wasm uses the same event ID as nostr-tools", async () => {
+  const vector = JSON.parse(readFileSync(
+    new URL("../../rime-core/src/nip46/event-vector.json", import.meta.url),
+    "utf8",
+  ));
+  const { initSync, eventId, isNip04Content, nip46Response, parseNip46Request } =
+    await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  const { getEventHash } = createRequire(
+    new URL("../../../packages/crypto-interop/package.json", import.meta.url),
+  )("nostr-tools/pure");
+
+  const request = parseNip46Request(
+    JSON.stringify({ id: "test", method: "sign_event", params: [JSON.stringify(vector.draft)] }),
+    vector.pubkey,
+  );
+  assert.deepEqual(request.event, { ...vector.draft, pubkey: vector.pubkey });
+  assert.equal(eventId(request.event), vector.id);
+  assert.equal(getEventHash(request.event), vector.id);
+  const unknown = parseNip46Request(
+    JSON.stringify({ id: "other", method: "future", params: [] }),
+    vector.pubkey,
+  );
+  assert.deepEqual(unknown, { id: "other", method: "unsupported" });
+  assert.deepEqual(JSON.parse(nip46Response(unknown.id, undefined, "unsupported")), {
+    id: "other",
+    error: "unsupported",
+  });
+  assert.deepEqual(JSON.parse(nip46Response(request.id, "ok")), { id: "test", result: "ok" });
+  assert.throws(() => nip46Response("test", "ok", "unsupported"));
+  assert.throws(() => nip46Response("test"));
+  assert.equal(isNip04Content("eA==?iv=eA=="), true);
+  assert.equal(isNip04Content("YWJj"), false);
+});
+
+test("NIP-46 wasm parse errors preserve only a validated outer request ID", async () => {
+  const { initSync, parseNip46Request } = await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  const pubkey = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+  const draft = JSON.stringify({
+    kind: 24133, created_at: 1, tags: [], content: "private-event-marker",
+  });
+  for (const [input, expectedId] of [
+    [{ id: "request-id", method: "sign_event", params: [draft] }, "request-id"],
+    [{ id: "connect-id", method: "connect", params: [pubkey, "private-secret-marker", "", 0] }, "connect-id"],
+    [{ id: "", method: "sign_event", params: [draft] }, undefined],
+    [{ method: "sign_event", params: [draft] }, undefined],
+  ]) {
+    assert.throws(() => parseNip46Request(JSON.stringify(input), pubkey), (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.id, expectedId);
+      assert.doesNotMatch(error.message, /private-(event|secret)-marker/);
+      return true;
+    });
+  }
 });

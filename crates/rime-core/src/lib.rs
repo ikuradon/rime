@@ -38,6 +38,7 @@ pub mod event;
 pub mod import;
 pub mod nip04;
 pub mod nip44;
+pub mod nip46;
 pub mod persist;
 mod point;
 pub mod reshare;
