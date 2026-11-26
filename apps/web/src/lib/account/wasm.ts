@@ -1,5 +1,6 @@
 import type { KeyPurpose, NewDeviceBundle, SealedBox } from "@rime/api-types";
 import type { RequestSigner } from "../api/index.ts";
+import { ApiFailure } from "../api/error.ts";
 import type { JsShareStore } from "../storage/index.ts";
 
 interface Handle {
@@ -18,9 +19,23 @@ export interface DeviceShare extends Handle {
   export(): Uint8Array;
 }
 
-export interface EnrollmentResult extends Handle {
+export interface EnrollmentMaterial {
   readonly share: DeviceShare;
   readonly binding: Handle;
+}
+
+export interface EnrollmentResult extends Handle, EnrollmentMaterial {}
+
+/** Drop wasm diagnostics at the account boundary. */
+export function wasmCall<T>(
+  call: () => T,
+  code: "invalid_request" | "invalid_response" | "storage_failed" = "invalid_request",
+): T {
+  try {
+    return call();
+  } catch {
+    throw new ApiFailure(code);
+  }
 }
 
 export interface PairingResult extends EnrollmentResult {

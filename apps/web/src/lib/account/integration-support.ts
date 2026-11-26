@@ -90,7 +90,7 @@ function fixture(
   };
 }
 
-export async function launchDeviceServer(): Promise<ReturnType<typeof fixture>> {
+export async function launchDeviceServer(inviteCount = 2): Promise<ReturnType<typeof fixture>> {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- generated wasm package
   const wasm = (await import(new URL("rime_wasm.js", pkg).href)) as AccountWasm & {
     initSync(input: { module: Uint8Array }): unknown;
@@ -112,7 +112,7 @@ export async function launchDeviceServer(): Promise<ReturnType<typeof fixture>> 
       RUST_LOG: "info",
       NO_COLOR: "1",
     };
-    const invites = [invite(env), invite(env)];
+    const invites = Array.from({ length: inviteCount }, () => invite(env));
     server = spawn(binary, { env, stdio: ["ignore", "pipe", "ignore"] });
     return fixture(wasm, directory, await listening(server), server, invites);
   } catch (error) {
@@ -120,6 +120,39 @@ export async function launchDeviceServer(): Promise<ReturnType<typeof fixture>> 
     await rm(directory, { recursive: true, force: true });
     throw error;
   }
+}
+
+export type DeviceServer = Awaited<ReturnType<typeof launchDeviceServer>>;
+
+interface ObservedPost {
+  url: string;
+  body: { step: string; op_id?: unknown };
+  bytes: Uint8Array;
+  send(this: void): Promise<Response>;
+}
+
+export function observePost(
+  step: string,
+  action: (post: ObservedPost) => Promise<Response>,
+  transport: typeof fetch = fetch,
+): typeof fetch {
+  return (input, options) => {
+    const bytes = options?.body;
+    if (!(bytes instanceof Uint8Array)) return transport(input, options);
+    const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (body === null || typeof body !== "object" || !("step" in body) || body.step !== step)
+      return transport(input, options);
+    return action({
+      body: { step, ...("op_id" in body && { op_id: body.op_id }) },
+      bytes,
+      url: requestUrl(input),
+      send: () => transport(input, options),
+    });
+  };
+}
+
+export function replyError(code: "check_failed" | "conflict", status: number): Response {
+  return Response.json({ error: { code } }, { status });
 }
 
 export async function initial(
@@ -165,5 +198,48 @@ export function loseFirstAccountReply(
       }
     }
     return response;
+  };
+}
+
+export function dropReplies(
+  step: string,
+  sent: Uint8Array[],
+  count: number,
+  next: typeof fetch = fetch,
+): typeof fetch {
+  return observePost(
+    step,
+    async ({ bytes, send }) => {
+      sent.push(bytes.slice());
+      const reply = await send();
+      if (sent.length <= count) {
+        await reply.body?.cancel();
+        throw new Error("reply lost after commit");
+      }
+      return reply;
+    },
+    next,
+  );
+}
+
+export function expectSameBytes(sent: Uint8Array[]): boolean {
+  const first = sent[0];
+  return (
+    first !== undefined &&
+    first.length > 0 &&
+    sent.every((bytes) => Buffer.compare(first, bytes) === 0)
+  );
+}
+
+export function rejectOnce(
+  code: "check_failed" | "conflict",
+  status: number,
+  applies: (post: ObservedPost) => boolean = () => true,
+): (post: ObservedPost) => Promise<Response> {
+  let rejected = false;
+  return (post) => {
+    if (rejected || !applies(post)) return post.send();
+    rejected = true;
+    return Promise.resolve(replyError(code, status));
   };
 }

@@ -5,6 +5,7 @@ import { SchemaOutdatedError } from "./schema-errors.ts";
 import { saveDeviceKey, loadCurrentDeviceKey } from "./device-keys.ts";
 import { loadEnrollment, saveEnrollmentContribution } from "./enrollments.ts";
 import { SCHEMA_VERSION, STORES } from "./schema.ts";
+import { listOps, saveOp } from "./ops.ts";
 import { readShare, writeShare } from "./share-store.ts";
 import { bytes, freshFactory, hex, openIgnoringVersionChange, tab } from "./test-support.ts";
 
@@ -60,4 +61,32 @@ describe("schema upgrades across old and new code", () => {
     expect(blocked).toBe(1);
     expect(db.version).toBe(SCHEMA_VERSION + 1);
   });
+});
+
+const encodeDraft = (message: object) => new TextEncoder().encode(JSON.stringify(message));
+it("scrubs only private draft request bodies from v1 operation storage", async () => {
+  const factory = freshFactory();
+  const old = tab(factory, 1);
+  const prefix = `https://rime.example ${hex(1)} POST`;
+  const target = `${prefix} /v1/enrollments/${hex(2)}/messages`;
+  await saveOp(old, hex(3), {
+    kind: target,
+    detail: encodeDraft({ step: "import_shares", for_server: "marker" }),
+  });
+  await saveOp(old, hex(4), {
+    kind: target,
+    detail: encodeDraft({ step: "dkg_round2", device_package: "marker" }),
+  });
+  await saveOp(old, hex(5), {
+    kind: `${prefix} /v1/accounts`,
+    detail: encodeDraft({ invite_code: "marker" }),
+  });
+  await saveOp(old, hex(6), {
+    kind: target,
+    detail: encodeDraft({ step: "storage_challenge", op_id: hex(6) }),
+  });
+  await saveOp(old, hex(7), { kind: "other", detail: bytes(7) });
+  old.close();
+  const next = tab(factory);
+  expect((await listOps(next)).map((op) => op.opId).toSorted()).toEqual([hex(6), hex(7)]);
 });

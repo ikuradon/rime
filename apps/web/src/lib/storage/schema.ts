@@ -14,7 +14,7 @@ export const DB_NAME = "rime";
  * layout. An upgrade step may create stores and indexes; it must never delete
  * or re-create `shares`, `device_keys`, `enrollments` or `quarantine`.
  */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const STORES = {
   /** key = `PairId` hex, value = `ShareRecord`. */
@@ -100,8 +100,8 @@ export interface QuarantineRecord {
   quarantinedAt: number;
 }
 
-/** Creates what is missing. Existing stores (and their rows) are never touched. */
-export function upgrade(db: IDBDatabase, oldVersion: number): void {
+/** Creates missing stores and removes request bodies written by the draft v1 client. */
+export function upgrade(db: IDBDatabase, transaction: IDBTransaction, oldVersion: number): void {
   const ensure = (name: StoreName, options?: IDBObjectStoreParameters): void => {
     if (!db.objectStoreNames.contains(name)) {
       db.createObjectStore(name, options);
@@ -117,4 +117,36 @@ export function upgrade(db: IDBDatabase, oldVersion: number): void {
     ensure(STORES.quarantine, { keyPath: "id", autoIncrement: true });
     ensure(STORES.meta);
   }
+  if (oldVersion === 1 && db.version >= 2)
+    discardPrivateRequests(transaction.objectStore(STORES.ops));
+}
+
+function discardPrivateRequests(store: IDBObjectStore): void {
+  const cursor = store.openCursor();
+  const decoder = new TextDecoder();
+  cursor.addEventListener("success", () => {
+    const row = cursor.result;
+    if (!row) return;
+    const value: unknown = row.value;
+    if (
+      value !== null &&
+      typeof value === "object" &&
+      "detail" in value &&
+      value.detail instanceof Uint8Array &&
+      "kind" in value &&
+      typeof value.kind === "string" &&
+      wasPrivateRequest(value.kind, decoder.decode(value.detail))
+    ) {
+      row.delete();
+    }
+    row.continue();
+  });
+}
+
+function wasPrivateRequest(kind: string, detail: string): boolean {
+  if (/ POST (?:\/v1\/accounts|\/v1\/enrollments\/[0-9a-f]{64}\/takeover)$/u.test(kind))
+    return true;
+  if (!/ POST \/v1\/enrollments\/[0-9a-f]{64}\/messages$/u.test(kind)) return false;
+  // The draft client serialized these tags first. No protocol data leaves the upgrade.
+  return /^\{"step":"(?:dkg_round2|import_shares|reshare_contribution)"/u.test(detail);
 }

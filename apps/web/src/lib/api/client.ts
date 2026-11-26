@@ -82,6 +82,9 @@ export class ApiClient {
       info.api_version !== API_VERSION ||
       !Number.isSafeInteger(info.server_time) ||
       info.server_time < 0 ||
+      typeof info.server_version !== "string" ||
+      typeof info.vapid_public_key !== "string" ||
+      typeof info.relay_url !== "string" ||
       !["open", "invite", "closed"].includes(info.registration)
     ) {
       throw new ApiFailure("invalid_response");

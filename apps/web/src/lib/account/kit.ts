@@ -3,11 +3,11 @@ import { ApiClient, ApiFailure } from "../api/index.ts";
 import { isRecord } from "../api/error.ts";
 import { sameBytes } from "../storage/bytes.ts";
 import type { JsShareStore } from "../storage/index.ts";
-import { devices } from "./initial.ts";
+import { devices } from "./devices.ts";
 import { decode, encode, invalidReply, text, utf8 } from "./protocol.ts";
 import type { PairingIdentity, RecipientEnrollment } from "./recipient.ts";
 import type { ReshareSource } from "./reshare.ts";
-import type { AccountWasm, DeviceShare } from "./wasm.ts";
+import { wasmCall, type AccountWasm, type DeviceShare } from "./wasm.ts";
 
 interface KitPair {
   pair_id: string;
@@ -33,11 +33,13 @@ export type SaveAndReadKit = (file: Uint8Array) => Promise<Uint8Array>;
 export class KitEnrollment {
   private saved: Uint8Array | null = null;
   private running = false;
+  private disposed = false;
 
   constructor(private readonly recipient: RecipientEnrollment) {}
 
   async activate(saveAndRead: SaveAndReadKit): Promise<Uint8Array> {
     if (this.running) throw new ApiFailure("conflict");
+    if (this.disposed) throw new ApiFailure("invalid_request");
     this.running = true;
     try {
       return await this.activateBoth(saveAndRead);
@@ -95,6 +97,9 @@ export class KitEnrollment {
     const confirm = async (purpose: KeyPurpose): Promise<void> => {
       try {
         await this.recipient.confirm(purpose, store);
+        // A server-side active response can arrive without a write. Without
+        // a verified file it cannot satisfy the other half's pending write.
+        if (!this.saved) throw new ApiFailure("storage_failed");
       } catch (error) {
         abort(new ApiFailure("storage_failed"));
         throw error;
@@ -116,7 +121,7 @@ export class KitEnrollment {
       if (!share) throw new ApiFailure("storage_failed");
       return { pair_id: pairId, group_key: groupKey, share: encode(share) };
     };
-    const secret = this.recipient.key.export();
+    const secret = wasmCall(() => this.recipient.key.export(), "storage_failed");
     try {
       const file = utf8.encode(
         JSON.stringify({
@@ -145,6 +150,8 @@ export class KitEnrollment {
   }
 
   free(): void {
+    if (this.running) throw new ApiFailure("conflict");
+    this.disposed = true;
     this.saved?.fill(0);
     this.saved = null;
   }
@@ -226,7 +233,7 @@ function openKitShare(
   }
   const stored = decode(pair.share);
   try {
-    const share = wasm.DeviceShare.open(stored, purpose, pair.group_key);
+    const share = wasmCall(() => wasm.DeviceShare.open(stored, purpose, pair.group_key));
     if (share.pairId === pair.pair_id && share.verifyingShare() === actual.device_share)
       return share;
     share.free();
@@ -248,7 +255,7 @@ export async function recoverySource(
   const secret = decode(file.device_secret);
   let key;
   try {
-    key = wasm.DeviceKey.open(secret);
+    key = wasmCall(() => wasm.DeviceKey.open(secret));
   } finally {
     secret.fill(0);
   }

@@ -1,44 +1,34 @@
-import type {
-  EnrollmentReply,
-  KeyPurpose,
-  NewDeviceBundle,
-  PendingEnrollment,
-  PendingEnrollments,
-} from "@rime/api-types";
-import { ApiFailure, DurableRequests, opId, type ApiClient } from "../api/index.ts";
+import type { KeyPurpose, PendingEnrollment } from "@rime/api-types";
+import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
 import {
   appendKnownShare,
   bindDeviceKeyToAccount,
   createShareStore,
-  STORES,
-  transact,
+  clearPairingIdentity,
+  savePairingIdentity,
+  type PairingIdentity,
   type DbSource,
   type JsShareStore,
   type PersistentStorage,
 } from "../storage/index.ts";
-import { isRecord } from "../api/error.ts";
-import { onSuccess } from "../storage/db.ts";
-import { accountReady, cancelEnrollment, rememberDevice, type ActivePair } from "./initial.ts";
-import { invalidReply, messages, purposes, StorageCheck } from "./protocol.ts";
-import { verifyStoredUser } from "./pairing-state.ts";
-import type { AccountWasm, DeviceKey, PairingResult, PairingSession } from "./wasm.ts";
-
-export interface PairingIdentity {
-  accountId: string;
-  senderKey: string;
-  anchor: Uint8Array;
-  user: ActivePair & { enrollmentId: string };
-  signer: ActivePair & { enrollmentId: string };
-}
+import { accountReady } from "./devices.ts";
+import { rememberDevice } from "./registration.ts";
+import { invalidReply, purposes, StorageCheck } from "./protocol.ts";
+import { pendingEnrollments, restartPairingState } from "./pairing-state.ts";
+import { checked, isBundle } from "./responses.ts";
+export type { PairingIdentity } from "../storage/index.ts";
+import {
+  wasmCall,
+  type AccountWasm,
+  type DeviceKey,
+  type PairingResult,
+  type PairingSession,
+} from "./wasm.ts";
 
 interface Opened {
   pending: PendingEnrollment;
   result: PairingResult;
   check: StorageCheck;
-}
-
-export function pendingEnrollments(api: ApiClient): Promise<PendingEnrollments> {
-  return api.request("GET", "/v1/devices/self/enrollments");
 }
 
 function pairOf({ pending, result }: Opened): PairingIdentity["user"] {
@@ -48,30 +38,6 @@ function pairOf({ pending, result }: Opened): PairingIdentity["user"] {
   } finally {
     share.free();
   }
-}
-
-function isPair(value: unknown): value is PairingIdentity["user"] {
-  return (
-    isRecord(value) &&
-    typeof value["enrollmentId"] === "string" &&
-    typeof value["pairId"] === "string" &&
-    typeof value["groupKey"] === "string"
-  );
-}
-
-function isIdentity(value: unknown): value is PairingIdentity {
-  return (
-    isRecord(value) &&
-    typeof value["accountId"] === "string" &&
-    typeof value["senderKey"] === "string" &&
-    value["anchor"] instanceof Uint8Array &&
-    isPair(value["user"]) &&
-    isPair(value["signer"])
-  );
-}
-
-function identityKey(api: ApiClient, key: DeviceKey): string {
-  return `pairing:${api.origin}:${key.publicKey}`;
 }
 
 /** Recipient-side pairing. Keep this instance alive to retry either storage confirmation. */
@@ -92,53 +58,29 @@ export class RecipientEnrollment {
     private readonly kind: "browser" | "recovery_kit",
   ) {
     if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
-    this.session = wasm.PairingSession.create(key);
+    this.session = wasmCall(() => wasm.PairingSession.create(key));
     this.requests = new DurableRequests(db, api);
   }
 
   invite(): string {
     if (!this.session || Date.now() >= this.inviteUntil) throw new ApiFailure("enrollment_closed");
-    return this.session.invite(this.api.origin);
+    const session = this.session;
+    return wasmCall(() => session.invite(this.api.origin));
   }
 
-  /** Called with a freshly opened key handle and a client signing with that key. */
+  /** Recovers a partial pairing, starts a fresh pairing, or reports an already active browser. */
   static async restartSigner(
     wasm: AccountWasm,
     db: DbSource,
     api: ApiClient,
     key: DeviceKey,
-  ): Promise<RecipientEnrollment> {
+  ): Promise<{ status: "active" } | { status: "pairing"; attempt: RecipientEnrollment }> {
     if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
-    const pin = await transact<PairingIdentity | undefined>(
-      db,
-      [STORES.meta],
-      "readonly",
-      undefined,
-      (tx, done) => {
-        const record: IDBRequest<unknown> = tx.objectStore(STORES.meta).get(identityKey(api, key));
-        onSuccess(record, (value) => {
-          if (isIdentity(value)) done(value);
-        });
-      },
-    );
-    if (!pin) throw new ApiFailure("storage_failed");
-    await verifyStoredUser(wasm, db, pin.user);
-    const reply = await api.request<EnrollmentReply>("POST", messages(pin.user.enrollmentId), {
-      step: "storage_challenge",
-      op_id: opId(),
-    });
-    if (reply?.step !== "active" || reply.pair_id !== pin.user.pairId)
-      throw new ApiFailure("conflict");
-    const { enrollments } = await pendingEnrollments(api);
-    const old = enrollments.filter((enrollment) => enrollment.purpose === "signer");
-    if (old.length > 1) throw new ApiFailure("conflict");
-    if (old[0]) {
-      await cancelEnrollment(api, old[0].enrollment_id);
-      await new DurableRequests(db, api).forgetTarget(messages(old[0].enrollment_id));
-    }
+    const state = await restartPairingState(wasm, db, api, key);
+    if (state.status === "active") return state;
     const attempt = new RecipientEnrollment(wasm, db, api, key, "browser");
-    attempt.pin = pin;
-    return attempt;
+    attempt.pin = state.pin;
+    return { status: "pairing", attempt };
   }
 
   async prepare(): Promise<PairingIdentity> {
@@ -202,11 +144,11 @@ export class RecipientEnrollment {
       invalidReply();
     }
     const id = pending.enrollment_id;
-    const bundle = await this.api.request<NewDeviceBundle>(
-      "GET",
-      `/v1/enrollments/${id}/new-device`,
+    const bundle = checked(
+      await this.api.request("GET", `/v1/enrollments/${id}/new-device`),
+      isBundle,
     );
-    const result = session.openBundle(id, purpose, bundle);
+    const result = wasmCall(() => session.openBundle(id, purpose, bundle), "invalid_response");
     if (
       this.pin &&
       (this.pin.accountId !== result.accountId ||
@@ -230,9 +172,7 @@ export class RecipientEnrollment {
     if (this.kind !== "browser") throw new ApiFailure("invalid_request");
     const identity = await this.prepare();
     await bindDeviceKeyToAccount(this.db, this.key.publicKey, identity.accountId);
-    await transact(this.db, [STORES.meta], "readwrite", undefined, (tx) => {
-      tx.objectStore(STORES.meta).put(identity, identityKey(this.api, this.key));
-    });
+    await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
     const opened = this.required(purpose);
     const pairId = await this.confirm(purpose, createShareStore(this.db));
     const share = opened.result.share;
@@ -251,6 +191,7 @@ export class RecipientEnrollment {
     if (!this.pin) await this.confirmBrowser("user");
     await this.confirmBrowser("signer");
     const persistent = await accountReady(this.api, identity.accountId, storage);
+    await clearPairingIdentity(this.db, this.api.origin, this.key.publicKey);
     return { ...identity, persistent };
   }
 
@@ -258,15 +199,19 @@ export class RecipientEnrollment {
     const opened = this.required(purpose);
     if (this.activating.has(purpose)) throw new ApiFailure("conflict");
     this.activating.add(purpose);
+    const share = opened.result.share;
+    const binding = opened.result.binding;
     try {
       return await opened.check.activate(
         this.wasm,
         this.requests,
         opened.pending.enrollment_id,
-        opened.result,
+        { share, binding },
         store,
       );
     } finally {
+      binding.free();
+      share.free();
       this.activating.delete(purpose);
     }
   }

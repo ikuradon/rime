@@ -1,12 +1,9 @@
-import type {
-  EnrollmentMessage,
-  EnrollmentReply,
-  EnrollmentSpec,
-  EnrollmentTicket,
-} from "@rime/api-types";
+import type { EnrollmentReply, EnrollmentSpec, EnrollmentTicket } from "@rime/api-types";
 import { ApiFailure, opId, type DurableRequests } from "../api/index.ts";
+import type { PublicOperation } from "../api/durable.ts";
 import type { JsShareStore } from "../storage/index.ts";
-import type { AccountWasm, EnrollmentResult } from "./wasm.ts";
+import { checked, expectStep, isReply, isTicket } from "./responses.ts";
+import type { AccountWasm, EnrollmentMaterial } from "./wasm.ts";
 
 export const purposes = ["user", "signer"] as const;
 export const utf8 = new TextEncoder();
@@ -37,36 +34,26 @@ export function invalidReply(): never {
   throw new ApiFailure("invalid_response");
 }
 
-function hasStep<Step extends EnrollmentReply["step"]>(
-  reply: EnrollmentReply,
-  step: Step,
-): reply is Extract<EnrollmentReply, { step: Step }> {
-  return reply?.step === step;
-}
-
 export function messages(id: string): string {
   return `/v1/enrollments/${id}/messages`;
 }
 
-export function start(
+export async function start(
   requests: DurableRequests,
   id: string,
   spec: EnrollmentSpec,
 ): Promise<EnrollmentTicket> {
-  return requests.post(id, "/v1/enrollments", () => ({ op_id: id, spec }));
+  return checked(await requests.post(id, "/v1/enrollments", () => ({ op_id: id, spec })), isTicket);
 }
 
 export function message<Step extends EnrollmentReply["step"]>(
   requests: DurableRequests,
   enrollment: string,
   id: string,
-  body: () => EnrollmentMessage | Promise<EnrollmentMessage>,
+  body: () => PublicOperation | Promise<PublicOperation>,
   step: Step,
 ): Promise<Extract<EnrollmentReply, { step: Step }>> {
-  return requests.post<EnrollmentReply>(id, messages(enrollment), body).then((reply) => {
-    if (!hasStep(reply, step)) invalidReply();
-    return reply;
-  });
+  return requests.post(id, messages(enrollment), body).then((reply) => expectStep(reply, step));
 }
 
 export class StorageCheck {
@@ -77,11 +64,9 @@ export class StorageCheck {
     wasm: AccountWasm,
     requests: DurableRequests,
     enrollment: string,
-    result: EnrollmentResult,
+    { share, binding }: EnrollmentMaterial,
     store: JsShareStore,
   ): Promise<string> {
-    const share = result.share;
-    const binding = result.binding;
     try {
       const active = await this.answerChallenge(wasm, requests, enrollment, share, binding, store);
       if (active.pair_id !== share.pairId) invalidReply();
@@ -94,9 +79,6 @@ export class StorageCheck {
         this.answer = opId();
       }
       throw error;
-    } finally {
-      binding.free();
-      share.free();
     }
   }
 
@@ -104,24 +86,27 @@ export class StorageCheck {
     wasm: AccountWasm,
     requests: DurableRequests,
     enrollment: string,
-    share: EnrollmentResult["share"],
-    binding: EnrollmentResult["binding"],
+    share: EnrollmentMaterial["share"],
+    binding: EnrollmentMaterial["binding"],
     store: JsShareStore,
   ): Promise<Extract<EnrollmentReply, { step: "active" }>> {
     if (await requests.has(this.answer)) {
       return message(requests, enrollment, this.answer, invalidReply, "active");
     }
-    const challenge = await requests.post<EnrollmentReply>(
-      this.challenge,
-      messages(enrollment),
-      () =>
-        ({
-          step: "storage_challenge",
-          op_id: this.challenge,
-        }) satisfies EnrollmentMessage,
+    const challenge = checked(
+      await requests.post(
+        this.challenge,
+        messages(enrollment),
+        () =>
+          ({
+            step: "storage_challenge",
+            op_id: this.challenge,
+          }) satisfies PublicOperation,
+      ),
+      isReply,
     );
-    if (challenge?.step === "active") return challenge;
-    if (challenge?.step !== "storage_challenge") invalidReply();
+    if (challenge.step === "active") return challenge;
+    if (challenge.step !== "storage_challenge") invalidReply();
     return message(
       requests,
       enrollment,
@@ -143,9 +128,9 @@ export class StorageCheck {
 
 async function respond(
   wasm: AccountWasm,
-  share: EnrollmentResult["share"],
+  share: EnrollmentMaterial["share"],
   store: JsShareStore,
-  binding: EnrollmentResult["binding"],
+  binding: EnrollmentMaterial["binding"],
   challenge: Uint8Array,
 ): Promise<string> {
   try {

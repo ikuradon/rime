@@ -1,4 +1,4 @@
-import { expect, test } from "vite-plus/test";
+import { afterEach, expect, test, vi } from "vite-plus/test";
 import { ApiClient, type RequestSigner } from "./index.ts";
 
 const limited: typeof fetch = () =>
@@ -20,5 +20,119 @@ test("returns server error codes and retry delays with a fixed error message", a
     retry_after_ms: 250,
     status: 429,
     message: "rate_limited",
+  });
+});
+
+const origin = "https://api.rime.example";
+const serverTime = 1_800_000_000;
+const unauthorized = () => Response.json({ error: { code: "unauthorized" } }, { status: 401 });
+
+function correction(final: () => Response) {
+  const signed: Parameters<RequestSigner["signRequest"]>[0][] = [];
+  const signer: RequestSigner = {
+    publicKey: "00".repeat(32),
+    signRequest(request) {
+      signed.push({ ...request, body: request.body.slice() });
+      return `request nonce=${request.nonce}`;
+    },
+  };
+  let post = 0;
+  const transport = vi.fn<typeof fetch>((url) => {
+    if (url === `${origin}/v1/server`) {
+      return Promise.resolve(
+        Response.json({
+          api_version: 1,
+          server_version: "test",
+          relay_url: "wss://api.rime.example/relay",
+          vapid_public_key: "test",
+          registration: "invite",
+          server_time: serverTime,
+        }),
+      );
+    }
+    post += 1;
+    return Promise.resolve(post === 1 ? unauthorized() : final());
+  });
+  return { api: new ApiClient(origin, signer, transport), signed, transport };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+test("corrects the timestamp and signs the same bytes with a fresh nonce after unauthorized", async () => {
+  vi.spyOn(Date, "now").mockReturnValue((serverTime - 80) * 1000);
+  const { api, signed, transport } = correction(() => Response.json({ saved: true }));
+  await expect(api.request("POST", "/v1/enrollments", { label: "端末" })).resolves.toEqual({
+    saved: true,
+  });
+  expect(transport.mock.calls.map(([url]) => url)).toEqual([
+    `${origin}/v1/enrollments`,
+    `${origin}/v1/server`,
+    `${origin}/v1/enrollments`,
+  ]);
+  expect(signed.map(({ ts }) => ts)).toEqual([BigInt(serverTime - 80), BigInt(serverTime)]);
+  expect(signed[0]?.body).toEqual(signed[1]?.body);
+  const nonce = signed[0]?.nonce;
+  expect(nonce).toMatch(/^[a-f0-9]{32}$/u);
+  expect(signed[1]?.nonce).not.toBe(nonce);
+  expect(new Headers(transport.mock.calls[0]?.[1]?.headers).get("authorization")).not.toBe(
+    new Headers(transport.mock.calls[2]?.[1]?.headers).get("authorization"),
+  );
+  expect(new Headers(transport.mock.calls[1]?.[1]?.headers).has("authorization")).toBe(false);
+});
+
+test("returns the second unauthorized without another retry", async () => {
+  const { api, transport } = correction(unauthorized);
+  await expect(api.request("GET", "/v1/devices")).rejects.toMatchObject({ code: "unauthorized" });
+  expect(transport).toHaveBeenCalledTimes(3);
+});
+
+const headerSigner: RequestSigner = {
+  publicKey: "00".repeat(32),
+  signRequest: () => "test signature",
+};
+const noContent = () => Promise.resolve(new Response(null, { status: 204 }));
+
+test("sends exactly 64 KiB, accepts 204, and rejects one byte over the limit", async () => {
+  const transport = vi.fn<typeof fetch>(noContent);
+  const api = new ApiClient(origin, headerSigner, transport);
+  await expect(
+    api.sendBytes("POST", "/v1/enrollments", new Uint8Array(65_536)),
+  ).resolves.toBeUndefined();
+  await expect(
+    api.sendBytes("POST", "/v1/enrollments", new Uint8Array(65_537)),
+  ).rejects.toMatchObject({
+    code: "body_too_large",
+  });
+  expect(transport).toHaveBeenCalledTimes(1);
+});
+
+test("rejects redirect and network failures without exposing request or signature material", async () => {
+  const transport = vi
+    .fn<typeof fetch>()
+    .mockRejectedValueOnce(new TypeError("redirect with test signature and body"))
+    .mockRejectedValueOnce(new Error("network with test signature and body"));
+  const api = new ApiClient(origin, headerSigner, transport);
+  const request = () => api.request("POST", "/v1/enrollments", { label: "private body" });
+  await expect(request()).rejects.toMatchObject({ code: "network", message: "network" });
+  await expect(request()).rejects.toMatchObject({ code: "network", message: "network" });
+  expect(transport.mock.calls[0]?.[1]?.redirect).toBe("error");
+  expect(transport).toHaveBeenCalledTimes(2);
+});
+
+test("uses a fixed message when signing throws with private data", async () => {
+  const signer: RequestSigner = {
+    ...headerSigner,
+    signRequest() {
+      throw new Error("private signing text");
+    },
+  };
+  const api = new ApiClient(origin, signer, noContent);
+  await expect(
+    api.request("POST", "/v1/enrollments", { label: "private body" }),
+  ).rejects.toMatchObject({
+    code: "signing_failed",
+    message: "signing_failed",
   });
 });

@@ -156,8 +156,8 @@ fn vapid() -> String {
 #[tokio::test]
 async fn kit_cors_is_exact_and_only_on_v1() {
   use axum::http::header::{
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS,
-    ACCESS_CONTROL_REQUEST_METHOD, ORIGIN as ORIGIN_HEADER,
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE,
+    ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD, ORIGIN as ORIGIN_HEADER,
   };
 
   const KIT: &str = "https://kit.rime.example";
@@ -190,6 +190,9 @@ async fn kit_cors_is_exact_and_only_on_v1() {
       false,
     ),
     (&on, KIT, "/v1/accounts", "x-other", false),
+    (&on, KIT, "/v1", "authorization", true),
+    (&on, KIT, "/v1/", "authorization", true),
+    (&on, KIT, "/v1x", "authorization", false),
     (&on, KIT, "/healthz", "authorization", false),
     (&off, KIT, "/v1/accounts", "authorization", false),
   ] {
@@ -205,6 +208,7 @@ async fn kit_cors_is_exact_and_only_on_v1() {
     if allowed {
       assert_eq!(response.status(), StatusCode::NO_CONTENT);
       assert_eq!(response.headers()[ACCESS_CONTROL_ALLOW_ORIGIN], KIT);
+      assert_eq!(response.headers()[ACCESS_CONTROL_MAX_AGE], "600");
       assert_eq!(
         response.headers()[ACCESS_CONTROL_ALLOW_HEADERS],
         "authorization, content-type"
@@ -218,6 +222,37 @@ async fn kit_cors_is_exact_and_only_on_v1() {
       );
     }
   }
+  for (method, duplicate_origin) in [("PATCH", false), ("POST", true)] {
+    let mut request = Request::builder()
+      .method("OPTIONS")
+      .uri("/v1/server")
+      .header(ORIGIN_HEADER, KIT)
+      .header(ACCESS_CONTROL_REQUEST_METHOD, method);
+    if duplicate_origin {
+      request = request.header(ORIGIN_HEADER, KIT);
+    }
+    let response = on
+      .clone()
+      .oneshot(request.body(Body::empty()).unwrap())
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(!response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+    assert!(!response.headers().contains_key(ACCESS_CONTROL_MAX_AGE));
+  }
+  let response = on
+    .clone()
+    .oneshot(
+      Request::builder()
+        .uri("/healthz")
+        .header(ORIGIN_HEADER, KIT)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+  assert_eq!(response.status(), StatusCode::OK);
+  assert!(!response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
   for (app, origin, allowed) in [
     (&on, KIT, true),
     (&on, "https://other.test", false),

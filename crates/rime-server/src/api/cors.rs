@@ -47,6 +47,10 @@ pub(super) async fn kit(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static("authorization, content-type"),
       );
+      headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+      );
       response
     } else {
       StatusCode::FORBIDDEN.into_response()

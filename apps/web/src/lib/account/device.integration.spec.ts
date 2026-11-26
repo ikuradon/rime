@@ -212,12 +212,9 @@ async function recoverAfterReload(kit: Awaited<ReturnType<typeof recoverySource>
   const { factory, recoveryDb, original, originalOps } = await startRecovery(kit);
   const reopened = tab(factory);
   const sameKey = await openCurrentDevice(wasm, reopened);
-  const restarted = await RecipientEnrollment.restartSigner(
-    wasm,
-    reopened,
-    signed(sameKey),
-    sameKey,
-  );
+  const restart = await RecipientEnrollment.restartSigner(wasm, reopened, signed(sameKey), sameKey);
+  if (restart.status !== "pairing") throw new Error("Expected partial pairing");
+  const restarted = restart.attempt;
   const newOp = reshareOperation();
   const replacement = await offerReshare(
     wasm,

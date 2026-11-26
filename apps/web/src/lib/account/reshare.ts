@@ -12,18 +12,17 @@ import {
 import { ApiFailure, DurableRequests, opId, type ApiClient } from "../api/index.ts";
 import { isRecord } from "../api/error.ts";
 import {
-  appendKnownShare,
   deleteEnrollment,
-  listKnownShares,
   loadEnrollment,
   readShare,
   saveEnrollmentContribution,
   saveEnrollmentEnvelope,
   type DbSource,
 } from "../storage/index.ts";
-import { devices } from "./initial.ts";
-import { decode, encode, invalidReply, message, purposes, start, text, utf8 } from "./protocol.ts";
-import type { AccountWasm, DeviceKey, DeviceShare } from "./wasm.ts";
+import { devices, knownSharesForReshare } from "./devices.ts";
+import { decode, encode, invalidReply, messages, start, text, utf8 } from "./protocol.ts";
+import { expectStep } from "./responses.ts";
+import { wasmCall, type AccountWasm, type DeviceKey, type DeviceShare } from "./wasm.ts";
 
 export function pairingInvite(uri: string, origin: string): PairingInvite {
   try {
@@ -75,10 +74,14 @@ export function storedSource(
       const bytes = await readShare(source, pair.pair_id);
       if (!bytes) throw new ApiFailure("storage_failed");
       try {
-        const share = wasm.DeviceShare.open(
-          bytes,
-          purpose,
-          purpose === "user" ? list.user_key : list.signer_key,
+        const share = wasmCall(
+          () =>
+            wasm.DeviceShare.open(
+              bytes,
+              purpose,
+              purpose === "user" ? list.user_key : list.signer_key,
+            ),
+          "storage_failed",
         );
         if (share.pairId === pair.pair_id && share.verifyingShare() === pair.device_share)
           return share;
@@ -107,27 +110,13 @@ export interface ResharedPair {
   context: Uint8Array;
 }
 
-async function knownShares(
-  db: DbSource,
-  list: DeviceList,
-  accountId: string,
-  purpose: KeyPurpose,
-): Promise<string[]> {
-  if (list.account_id !== accountId) invalidReply();
-  const pairs = list.devices.flatMap((device) =>
-    device.pairs.filter((pair) => pair.state !== "pending"),
-  );
-  const observed = new Set(pairs.map((pair) => pair.device_share));
-  const seen = await listKnownShares(db, accountId);
-  if (seen.some((point) => !observed.has(point))) invalidReply();
-  const previous = new Set(seen);
-  const unseen = [...observed].filter((point) => !previous.has(point));
-  await Promise.all(unseen.map((point) => appendKnownShare(db, accountId, point)));
-  return pairs.filter((pair) => pair.purpose === purpose).map((pair) => pair.device_share);
-}
-
 function envelopeOf(bytes: Uint8Array): SealedBox {
-  const value: unknown = JSON.parse(text.decode(bytes));
+  let value: unknown;
+  try {
+    value = JSON.parse(text.decode(bytes));
+  } catch {
+    throw new ApiFailure("storage_failed");
+  }
   if (
     !isRecord(value) ||
     value["v"] !== 1 ||
@@ -151,7 +140,11 @@ async function contribution(
   const id = ticket.enrollment_id;
   let saved = await loadEnrollment(db, id);
   if (!saved) {
-    const result = wasm.reshareStart(share, context, decode(ticket.start.server_commitment), known);
+    const commitment = decode(ticket.start.server_commitment);
+    const result = wasmCall(
+      () => wasm.reshareStart(share, context, commitment, known),
+      "invalid_response",
+    );
     try {
       saved = await saveEnrollmentContribution(db, id, result);
     } finally {
@@ -162,12 +155,8 @@ async function contribution(
   if (!envelope) {
     const secret = decode(invite.pairing_secret);
     try {
-      const box = wasm.sealBundle(
-        offer.key,
-        invite.device_key,
-        secret,
-        saved.forNewDevice,
-        offer.anchor,
+      const box = wasmCall(() =>
+        wasm.sealBundle(offer.key, invite.device_key, secret, saved.forNewDevice, offer.anchor),
       );
       envelope = await saveEnrollmentEnvelope(db, id, utf8.encode(JSON.stringify(box)));
     } finally {
@@ -200,16 +189,20 @@ async function startReshare(
     new_device_kind: to.kind,
     known_shares_digest: digest,
   });
-  // The server binds this digest to its purpose-specific list version.
   const details = ticket.start;
   if (
     ticket.account_id !== source.accountId ||
     ticket.purpose !== to.purpose ||
     details.kind !== "reshare" ||
-    details.group_key !== share.publicKey ||
-    wasm.knownSharesDigest(details.known_device_shares) !== digest
+    details.group_key !== share.publicKey
   )
     invalidReply();
+  if (
+    wasmCall(() => wasm.knownSharesDigest(details.known_device_shares), "invalid_response") !==
+    digest
+  ) {
+    throw new ApiFailure("conflict");
+  }
   return { ...ticket, start: details };
 }
 
@@ -228,8 +221,8 @@ export async function offerReshare(
   if (api.signer?.publicKey !== source.key.publicKey) throw new ApiFailure("invalid_request");
   const invite = pairingInvite(inviteUri, api.origin);
   const list = await devices(api);
-  const known = await knownShares(db, list, source.accountId, purpose);
-  const digest = wasm.knownSharesDigest(known);
+  const known = await knownSharesForReshare(db, list, source.accountId, purpose);
+  const digest = wasmCall(() => wasm.knownSharesDigest(known));
   const requests = new DurableRequests(db, api);
   const share = await source.share(purpose, list);
   try {
@@ -244,12 +237,12 @@ export async function offerReshare(
       digest,
     );
     const id = ticket.enrollment_id;
-    const context = wasm.reshareContext(share, source.accountId, id, invite.device_key, known);
-    const accepted = await message(
-      requests,
-      id,
-      operation.contributionId,
-      () => contribution(wasm, db, source, invite, share, ticket, context, known),
+    const context = wasmCall(() =>
+      wasm.reshareContext(share, source.accountId, id, invite.device_key, known),
+    );
+    const body = await contribution(wasm, db, source, invite, share, ticket, context, known);
+    const accepted = expectStep(
+      await requests.postPrivate(operation.contributionId, messages(id), body),
       "accepted",
     );
     return { enrollmentId: id, pairId: accepted.pair_id, expiresAt: ticket.expires_at, context };
@@ -283,7 +276,6 @@ export async function offerDevice(
 ): Promise<Record<KeyPurpose, ResharedPair>> {
   const offer = (purpose: KeyPurpose) =>
     offerReshare(wasm, db, api, source, inviteUri, name, kind, purpose, operations[purpose]);
-  const [user, signer] = await Promise.all(purposes.map((purpose) => offer(purpose)));
-  if (!user || !signer) invalidReply();
+  const [user, signer] = await Promise.all([offer("user"), offer("signer")]);
   return { user, signer };
 }
