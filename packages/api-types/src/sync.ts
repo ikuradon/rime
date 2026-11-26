@@ -57,43 +57,71 @@ export interface SyncKeyWrap {
   sealed: B64;
 }
 
-/** Most decoded bytes of one `EpochPart.data`. */
-export const MAX_EPOCH_PART_BYTES = 40 * 1024;
+/** Largest request body. */
+export const MAX_BODY_BYTES = 64 * 1024;
+/** Most decoded bytes of one `EpochPart.data` (with the most tags, still under the body limit). */
+export const MAX_EPOCH_PART_BYTES = 32 * 1024;
 /** Most tags in one `EpochPart`. */
-export const MAX_EPOCH_PART_TAGS = 256;
+export const MAX_EPOCH_PART_TAGS = 128;
 /** Most parts of one checkpoint. */
 export const MAX_EPOCH_PARTS = 4096;
+/** Most wraps in one `EpochWraps` request. */
+export const MAX_EPOCH_WRAPS_PER_REQUEST = 48;
+/** Most decoded bytes of one `SyncKeyWrap.sealed`. */
+export const MAX_WRAP_SEALED_BYTES = 256;
+/** Most wraps of one epoch. */
+export const MAX_EPOCH_WRAPS = 1024;
 
-/** `POST /v1/sync/epochs/{epoch}/parts`: one staged part of the next checkpoint. */
+/** A publishing attempt, chosen at random by the publishing device. */
+export type CandidateId = Hex32;
+
+/**
+ * `POST /v1/sync/epochs/{epoch}/parts`: one staged part. The carried-over tags live only
+ * here; another part at the same index (other data or tags) is `conflict`.
+ */
 export interface EpochPart {
   epoch: number;
   member_version: number;
   base: SyncHead;
+  candidate: CandidateId;
   index: number;
   total: number;
   data: B64;
-  /** One-time tags carried over, re-made with the new tag key. */
   unique_tags: Hex32[];
 }
 
-export interface EpochPartAccepted {
-  received: number;
-  missing: number[];
+/** `POST /v1/sync/epochs/{epoch}/wraps`: some staged wraps of the candidate. */
+export interface EpochWraps {
+  epoch: number;
+  member_version: number;
+  base: SyncHead;
+  candidate: CandidateId;
+  wraps: SyncKeyWrap[];
+}
+
+/** Answer to `EpochPart` and `EpochWraps`. */
+export interface EpochStaged {
+  candidate: CandidateId;
+  parts_received: number;
+  /** First missing indexes (at most 256). */
+  parts_missing: number[];
+  wraps_received: number;
 }
 
 /**
- * `POST /v1/sync/epochs`: publish once every part is staged; checked and switched in one
- * transaction (head still `base`, member set, wraps, part hashes, tags).
+ * `POST /v1/sync/epochs`: fixed size. The staged pieces are named by counts and two roots
+ * (`vectors/epoch-digests.json`); the checkpoint's `ciphertext_hash` is `parts_root`.
  */
 export interface PublishEpoch {
   op_id: Hex32;
   epoch: number;
   member_version: number;
   base: SyncHead;
-  /** Active browsers and kits that can still recover the account. */
-  wraps: SyncKeyWrap[];
-  part_hashes: Hex32[];
-  /** Header of the checkpoint record (`ciphertext_hash` over the parts in order). */
+  candidate: CandidateId;
+  part_count: number;
+  parts_root: Hex32;
+  wrap_count: number;
+  wraps_root: Hex32;
   checkpoint: SyncRecordHeader;
 }
 

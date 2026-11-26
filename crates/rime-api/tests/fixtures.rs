@@ -23,7 +23,7 @@ use rime_api::{
   ApiError, AppendSyncRecord, AppendSyncReply, ClientSession, ClientSessionList, ClientState,
   CreateAccountRequest, CreateAccountResponse, DeviceKind, DeviceList, DeviceState,
   EndSessionRequest, EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart,
-  EnrollmentTicket, EpochPart, EpochPartAccepted, ErrorCode, JobClaim, JobClaimRequest,
+  EnrollmentTicket, EpochPart, EpochStaged, EpochWraps, ErrorCode, JobClaim, JobClaimRequest,
   JobCompleted, JobCompletion, JobOutcome, JobOutcomeState, JobRelease, JobStep, JobStepReply,
   KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingInvite, PendingEnrollments,
   PublishEpoch, PushMessage, PutPushSubscription, Registration, RevocationNotice,
@@ -180,7 +180,8 @@ fn singles(c: &mut Checker) {
   c.single::<TransferList>("TransferList");
   c.single::<PublishEpoch>("PublishEpoch");
   c.single::<EpochPart>("EpochPart");
-  c.single::<EpochPartAccepted>("EpochPartAccepted");
+  c.single::<EpochWraps>("EpochWraps");
+  c.single::<EpochStaged>("EpochStaged");
   c.both::<JobOutcome>("JobOutcome");
   c.single::<AppendSyncRecord>("AppendSyncRecord");
   c.single::<SyncRecords>("SyncRecords");

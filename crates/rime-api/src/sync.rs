@@ -14,7 +14,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{B64, Hex32, Hex64};
+use sha2::{Digest as _, Sha256};
+
+use crate::{B64, Hex, Hex32, Hex64};
 
 /// The visible part of a record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,18 +132,35 @@ pub struct SyncKeyWrap {
   pub sealed: B64,
 }
 
-/// Most bytes of one [`EpochPart::data`] (decoded), so that a part fits the
-/// 64 KiB request body.
-pub const MAX_EPOCH_PART_BYTES: usize = 40 * 1024;
+/// Largest request body the API accepts (`docs/architecture.md` 4.1).
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Most bytes of one [`EpochPart::data`] (decoded). With
+/// [`MAX_EPOCH_PART_TAGS`] tags, the JSON of a part stays under
+/// [`MAX_BODY_BYTES`] (checked by `tests/epoch.rs`).
+pub const MAX_EPOCH_PART_BYTES: usize = 32 * 1024;
 /// Most tags in one [`EpochPart`].
-pub const MAX_EPOCH_PART_TAGS: usize = 256;
+pub const MAX_EPOCH_PART_TAGS: usize = 128;
 /// Most parts of one checkpoint.
 pub const MAX_EPOCH_PARTS: u32 = 4096;
+/// Most wraps in one [`EpochWraps`] request.
+pub const MAX_EPOCH_WRAPS_PER_REQUEST: usize = 48;
+/// Most bytes of one [`SyncKeyWrap::sealed`] (decoded).
+pub const MAX_WRAP_SEALED_BYTES: usize = 256;
+/// Most wraps of one epoch (members of an account).
+pub const MAX_EPOCH_WRAPS: u32 = 1024;
+
+/// Which publishing attempt staged pieces belong to: chosen at random by
+/// the publishing device for one attempt, so that two devices publishing
+/// the same epoch at the same head stage separate candidates.
+pub type CandidateId = Hex32;
 
 /// `POST /v1/sync/epochs/{epoch}/parts`: one part of the next epoch's
-/// checkpoint, staged on the server and not yet visible. Parts may come in
-/// any order and be sent again (same index and same data is a no-op). They
-/// are dropped if the epoch is not published within an hour.
+/// checkpoint, staged on the server under its candidate and not yet
+/// visible. The one-time tags carried over into the new epoch live **only
+/// here** (the checkpoint header's `unique_tags` stays empty). Sending the
+/// same part again ([`part_digest`] equal) is a no-op; another part at the
+/// same index of the same candidate (different data **or** tags) is
+/// `conflict`. Staged pieces are dropped if not published within an hour.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EpochPart {
@@ -151,35 +170,65 @@ pub struct EpochPart {
   pub member_version: u64,
   /// The log head the checkpoint is taken at.
   pub base: SyncHead,
+  /// The publishing attempt.
+  pub candidate: CandidateId,
   /// Position, from 0.
   pub index: u32,
   /// Number of parts.
   pub total: u32,
   /// A slice of the encrypted checkpoint (at most
-  /// [`MAX_EPOCH_PART_BYTES`]).
+  /// [`MAX_EPOCH_PART_BYTES`] decoded).
   pub data: B64,
   /// One-time tags carried over into the new epoch, re-made with its tag
   /// key (at most [`MAX_EPOCH_PART_TAGS`]).
   pub unique_tags: Vec<Hex32>,
 }
 
-/// Answer to [`EpochPart`].
+/// `POST /v1/sync/epochs/{epoch}/wraps`: some of the next epoch's wraps,
+/// staged under the candidate like the parts (at most
+/// [`MAX_EPOCH_WRAPS_PER_REQUEST`] per request; the same wrap again is a
+/// no-op, another wrap for the same recipient is `conflict`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct EpochPartAccepted {
-  /// Parts of this epoch staged so far.
-  pub received: u32,
-  /// Indexes still missing.
-  pub missing: Vec<u32>,
+pub struct EpochWraps {
+  /// The new epoch.
+  pub epoch: u64,
+  /// The member set it is for.
+  pub member_version: u64,
+  /// The log head the checkpoint is taken at.
+  pub base: SyncHead,
+  /// The publishing attempt.
+  pub candidate: CandidateId,
+  /// The wraps (each `epoch` equal to the new epoch).
+  pub wraps: Vec<SyncKeyWrap>,
 }
 
-/// `POST /v1/sync/epochs`: publish the next epoch once every part of its
-/// checkpoint is staged. The server checks, in one transaction, that the
-/// epoch is current + 1, `member_version` is the current member set and the
-/// wraps cover exactly it, the log head is still `base`, every part is
-/// there with the listed hash, and no carried-over tag collides; then the
-/// checkpoint becomes record `base.seq + 1` of the new epoch and appends
-/// resume. Until then nothing is appended (`docs/architecture.md` 4.4.5).
+/// Answer to [`EpochPart`] and [`EpochWraps`]: what this candidate has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpochStaged {
+  /// The candidate.
+  pub candidate: CandidateId,
+  /// Parts staged (out of the `total` they name).
+  pub parts_received: u32,
+  /// The first missing part indexes (at most 256; empty when complete).
+  pub parts_missing: Vec<u32>,
+  /// Wraps staged.
+  pub wraps_received: u32,
+}
+
+/// `POST /v1/sync/epochs`: publish the next epoch once every piece of the
+/// candidate is staged. Fixed size: the staged pieces are named by counts
+/// and two digests ([`parts_root`], [`wraps_root`]). The server checks, in
+/// one transaction, that the epoch is current + 1, `member_version` is the
+/// current member set, the log head is still `base`, the candidate has
+/// exactly `part_count` parts whose root is `parts_root` and exactly the
+/// wraps of that member set whose root is `wraps_root`, the checkpoint
+/// header's `ciphertext_hash` is `parts_root` (so the author's signature
+/// covers every part's data **and** tags), and no carried-over tag
+/// collides; then the checkpoint becomes record `base.seq + 1` of the new
+/// epoch and appends resume. Until then nothing is appended
+/// (`docs/architecture.md` 4.4.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishEpoch {
@@ -191,16 +240,96 @@ pub struct PublishEpoch {
   pub member_version: u64,
   /// The head the checkpoint was taken at.
   pub base: SyncHead,
-  /// One wrap per member of `member_version` (active browsers and
-  /// recovery kits that can still recover the account).
-  pub wraps: Vec<SyncKeyWrap>,
-  /// SHA-256 of each staged part's data, in order.
-  pub part_hashes: Vec<Hex32>,
+  /// The candidate to publish.
+  pub candidate: CandidateId,
+  /// Number of parts.
+  pub part_count: u32,
+  /// [`parts_root`] of the candidate's parts.
+  pub parts_root: Hex32,
+  /// Number of wraps (= members of `member_version`).
+  pub wrap_count: u32,
+  /// [`wraps_root`] of the candidate's wraps.
+  pub wraps_root: Hex32,
   /// The checkpoint's header: `seq` = `base.seq + 1`, `prev_hash` =
-  /// `base.hash`, `ciphertext_hash` = SHA-256 over the parts' data in
-  /// order, `unique_tags` empty (the parts carry them), signed by the
-  /// author.
+  /// `base.hash`, `ciphertext_hash` = `parts_root`, `unique_tags` empty,
+  /// signed by the author.
   pub checkpoint: SyncRecordHeader,
+}
+
+/// The tagged hash used across the API (`rime-core`'s convention: tag hashed
+/// twice, then each part with a 4-byte big-endian length).
+fn tagged(tag: &str, parts: &[&[u8]]) -> [u8; 32] {
+  let tag = Sha256::digest(tag.as_bytes());
+  let mut h = Sha256::new();
+  h.update(tag);
+  h.update(tag);
+  for part in parts {
+    let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+    h.update(len.to_be_bytes());
+    h.update(part);
+  }
+  h.finalize().into()
+}
+
+/// Canonical digest of one part: `rime/sync/v1/epoch-part` over epoch,
+/// member version, base seq and hash, candidate, index, total, SHA-256 of
+/// the `data` string (canonical base64url, so one string per byte string),
+/// the tag count and every tag in order. Two parts with the same data but
+/// other tags have different digests.
+pub fn part_digest(part: &EpochPart) -> [u8; 32] {
+  let data_hash = Sha256::digest(part.data.as_str().as_bytes());
+  let tag_count = u32::try_from(part.unique_tags.len()).unwrap_or(u32::MAX);
+  let tags: Vec<u8> = part.unique_tags.iter().flat_map(Hex::to_bytes).collect();
+  tagged(
+    "rime/sync/v1/epoch-part",
+    &[
+      &part.epoch.to_be_bytes(),
+      &part.member_version.to_be_bytes(),
+      &part.base.seq.to_be_bytes(),
+      &part.base.hash.to_bytes(),
+      &part.candidate.to_bytes(),
+      &part.index.to_be_bytes(),
+      &part.total.to_be_bytes(),
+      &data_hash,
+      &tag_count.to_be_bytes(),
+      &tags,
+    ],
+  )
+}
+
+/// Root of a candidate's parts: `rime/sync/v1/epoch-parts` over the count
+/// and the [`part_digest`]s in index order (the caller passes them in
+/// order; a gap or a repeat makes another root).
+pub fn parts_root(digests: &[[u8; 32]]) -> [u8; 32] {
+  let count = u32::try_from(digests.len()).unwrap_or(u32::MAX);
+  let joined: Vec<u8> = digests.iter().flatten().copied().collect();
+  tagged("rime/sync/v1/epoch-parts", &[&count.to_be_bytes(), &joined])
+}
+
+/// Digest of one wrap: `rime/sync/v1/epoch-wrap` over epoch, recipient,
+/// sender and SHA-256 of the `sealed` string.
+pub fn wrap_digest(wrap: &SyncKeyWrap) -> [u8; 32] {
+  let sealed_hash = Sha256::digest(wrap.sealed.as_str().as_bytes());
+  tagged(
+    "rime/sync/v1/epoch-wrap",
+    &[
+      &wrap.epoch.to_be_bytes(),
+      &wrap.recipient_key.to_bytes(),
+      &wrap.sender_key.to_bytes(),
+      &sealed_hash,
+    ],
+  )
+}
+
+/// Root of a candidate's wraps: `rime/sync/v1/epoch-wraps` over the count
+/// and the [`wrap_digest`]s sorted by recipient key (one wrap per
+/// recipient).
+pub fn wraps_root(wraps: &[SyncKeyWrap]) -> [u8; 32] {
+  let mut sorted: Vec<&SyncKeyWrap> = wraps.iter().collect();
+  sorted.sort_by(|a, b| a.recipient_key.cmp(&b.recipient_key));
+  let count = u32::try_from(sorted.len()).unwrap_or(u32::MAX);
+  let joined: Vec<u8> = sorted.into_iter().flat_map(wrap_digest).collect();
+  tagged("rime/sync/v1/epoch-wraps", &[&count.to_be_bytes(), &joined])
 }
 
 /// `GET /v1/sync/keys/self`: this device's wraps of every epoch it is a
