@@ -6,7 +6,7 @@ const A: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179
 const PEER: &str = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
 const DRAFT: &str = r#"{"created_at":1,"kind":1,"tags":[["t","note"]],"content":"hello"}"#;
 
-fn parse(name: &str, params: Value) -> Result<Request> {
+fn parse(name: &str, params: &Value) -> Result<Request> {
   parse_request(
     &json!({"id":"request-1","method":name,"params":params}).to_string(),
     PublicKey::from_hex(A).unwrap(),
@@ -18,7 +18,7 @@ fn interprets_all_ten_methods() {
   let peer = PublicKey::from_hex(PEER).unwrap();
   let connect = parse(
     "connect",
-    json!([PEER, "token", "sign_event:1", r#"{"name":"Client"}"#]),
+    &json!([PEER, "token", "sign_event:1", r#"{"name":"Client"}"#]),
   )
   .unwrap();
   assert_eq!(
@@ -35,7 +35,7 @@ fn interprets_all_ten_methods() {
     }
   );
   assert_eq!(
-    parse("connect", json!([PEER])).unwrap().method,
+    parse("connect", &json!([PEER])).unwrap().method,
     Method::Connect {
       signer: peer,
       secret: None,
@@ -49,11 +49,11 @@ fn interprets_all_ten_methods() {
     ("switch_relays", Method::SwitchRelays),
     ("logout", Method::Logout),
   ] {
-    assert_eq!(parse(name, json!([])).unwrap().method, method);
+    assert_eq!(parse(name, &json!([])).unwrap().method, method);
   }
   let user = PublicKey::from_hex(A).unwrap();
   assert_eq!(
-    parse("sign_event", json!([DRAFT])).unwrap().method,
+    parse("sign_event", &json!([DRAFT])).unwrap().method,
     Method::SignEvent(user_event(DRAFT, user).unwrap())
   );
   for (name, body, method) in [
@@ -90,7 +90,7 @@ fn interprets_all_ten_methods() {
       },
     ),
   ] {
-    assert_eq!(parse(name, json!([PEER, body])).unwrap().method, method);
+    assert_eq!(parse(name, &json!([PEER, body])).unwrap().method, method);
   }
 }
 
@@ -111,13 +111,13 @@ fn rejects_invalid_parameters_for_all_ten_methods() {
     ("switch_relays", json!(["wss://example.org"])),
     ("logout", json!({})),
   ] {
-    assert!(parse(name, params).is_err(), "{name}");
+    assert!(parse(name, &params).is_err(), "{name}");
   }
 }
 
 #[test]
 fn validates_envelope_ids_and_preserves_unknown_request_id() {
-  let request = parse("future_method", json!(["arg"])).unwrap();
+  let request = parse("future_method", &json!(["arg"])).unwrap();
   assert_eq!(request.id, "request-1");
   assert_eq!(request.method, Method::Unsupported);
   let user = PublicKey::from_hex(A).unwrap();
@@ -140,19 +140,19 @@ fn validates_envelope_ids_and_preserves_unknown_request_id() {
 fn checks_message_parameter_and_tag_limits() {
   let user = PublicKey::from_hex(A).unwrap();
   assert!(parse_request(&" ".repeat(MAX_PLAINTEXT + 1), user).is_err());
-  assert!(parse("future_method", json!(["", "", "", "", ""])).is_err());
-  assert!(parse(&"m".repeat(MAX_METHOD_BYTES + 1), json!([])).is_err());
+  assert!(parse("future_method", &json!(["", "", "", "", ""])).is_err());
+  assert!(parse(&"m".repeat(MAX_METHOD_BYTES + 1), &json!([])).is_err());
   assert!(
     parse(
       "connect",
-      json!([PEER, "s".repeat(MAX_CONNECT_FIELD_BYTES + 1)])
+      &json!([PEER, "s".repeat(MAX_CONNECT_FIELD_BYTES + 1)])
     )
     .is_err()
   );
   assert!(
     parse(
       "connect",
-      json!([PEER, "", "", " ".repeat(MAX_CONNECT_FIELD_BYTES + 1)])
+      &json!([PEER, "", "", " ".repeat(MAX_CONNECT_FIELD_BYTES + 1)])
     )
     .is_err()
   );
@@ -188,7 +188,7 @@ fn draft_id_matches_nostr_tools_and_never_uses_client_id_or_signature() {
   }
   draft["pubkey"] = json!(A);
   draft["kind"] = json!(KIND_NIP46);
-  assert!(parse("sign_event", json!([draft.to_string()])).is_err());
+  assert!(parse("sign_event", &json!([draft.to_string()])).is_err());
 }
 
 #[test]
