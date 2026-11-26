@@ -533,6 +533,7 @@ impl Database {
 
   fn current_lease(&mut self, access: &JobAccess, now: u64) -> JobResult<(JobRow, LeaseRow)> {
     self.check_job_device(access.account, access.device, now)?;
+    self.check_job_scope(access.account, CounterKind::LogHead)?;
     // Complete a required epoch reset before any lease can be used.
     self.nonce_epoch()?;
     let job = JobRow::load(&self.main, access.job, access.account)?;
@@ -675,6 +676,7 @@ impl Database {
     now: u64,
   ) -> JobResult<ClaimedJob> {
     self.check_job_device(account, device, now)?;
+    self.check_job_scope(account, CounterKind::LogHead)?;
     self.nonce_epoch()?;
     let job = JobRow::load(&self.main, id, account)?;
     job.check_audience(device)?;

@@ -473,6 +473,309 @@ async fn restarted_timer_completes_at_effective_time_and_leaves_old_b() {
 
 struct FrozenClock(u64);
 
+#[tokio::test]
+#[allow(
+  clippy::too_many_lines,
+  reason = "restores one SQLite file after real cross-feature operations"
+)]
+async fn old_main_cannot_rewind_revocation_nonce_log_ownership_transfer_or_list() {
+  use super::sync;
+  use rime_api::{AppendSyncReply, SyncRecords};
+  use rime_core::server::head_of;
+  use rime_server::store::jobs::{ClaimPairs, JobAccess, JobError, SigningStart};
+
+  let files = Files::new();
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
+  let attempt = Attempt::prepare(&app, true).await;
+  attempt.ready(&app).await;
+  let (b, pair) = dkg(&app, &attempt.new, KeyPurpose::Signer).await;
+  activate(&app, &attempt.new, &b, &pair).await;
+  let ticket: TakeoverTicket = ok(&attempt.submit(&app, &attempt.takeover).await);
+
+  let author = DeviceKey::generate(&mut OsRng);
+  let revoked = DeviceKey::generate(&mut OsRng);
+  let pairs = activate_account(&app, &author).await;
+  kits::add(&app, &author, &revoked, &pairs, DeviceKind::Browser, None).await;
+  let roster: DeviceList = ok(&signed(&app, &author, "GET", DEVICES, vec![]).await);
+  let account = roster.account_id;
+  let anchor = sync::genesis(&account, &author);
+  let browsers = [author.public_key(), revoked.public_key()];
+  let epoch = sync::checkpoint(
+    &author,
+    &anchor,
+    sync::version(&files, &account, 2),
+    &browsers,
+    &[],
+    &[],
+  );
+  let first = sync::stage_publish(&app, &author, &epoch, NOW).await;
+  let probe = LeaseProbe::start(&files, &store, &app, &author, true).await;
+  let intent = probe.response_intent();
+  let local_path = files.data().join("local.db");
+  let has_secret_nonce = || {
+    Connection::open(&local_path)
+      .unwrap()
+      .query_row(
+        "SELECT EXISTS (SELECT 1 FROM secret_nonces WHERE id = ?1)",
+        [intent.round],
+        |row| row.get::<_, bool>(0),
+      )
+      .unwrap()
+  };
+  assert!(has_secret_nonce());
+  let backup = files.root.join("before-security-writes.db");
+  store.backup(backup.clone(), NOW).await.unwrap();
+  assert!(matches!(
+    store
+      .begin_job_signature(probe.access.clone(), intent, files.clock.clone())
+      .await,
+    Ok(SigningStart::Ready(..))
+  ));
+  assert!(!has_secret_nonce());
+  let tag = random();
+  let record = sync::record(&author, &epoch.keys, &first, &[tag]);
+  assert_eq!(
+    ok::<AppendSyncReply>(&sync::append(&app, &author, &record, NOW).await),
+    AppendSyncReply::Appended { seq: 2 }
+  );
+
+  let now = ticket.transfer.effective_at;
+  files.clock.set(now);
+  let revoke: RevokeDeviceResponse = ok(
+    &signed_at(
+      &app,
+      &author,
+      "POST",
+      &revoke_path(&revoked),
+      b"{}".to_vec(),
+      now,
+    )
+    .await,
+  );
+  assert_eq!(revoke.state, DeviceState::Revoked);
+  assert_eq!(
+    attempt.complete(&app, now).await.state,
+    TransferState::Completed
+  );
+  let list_version = sync::version(&files, &account, 1);
+  let owner_version = sync::version(&files, &attempt.new_a.account_id, 4);
+  let after = files.root.join("after-security-writes.db");
+  store.backup(after.clone(), now).await.unwrap();
+  let auth = sign(&author, "GET", DEVICES, &[], now).to_header();
+  assert_eq!(
+    send(&app, request("GET", DEVICES, Some(&auth), vec![], 1))
+      .await
+      .0,
+    StatusCode::OK
+  );
+  drop((app, store));
+
+  let db_file = files.data().join("main.db");
+  fs::copy(backup, &db_file).unwrap();
+  let backed_up_reference: bool = sql(&files)
+    .query_row(
+      "SELECT EXISTS (SELECT 1 FROM nonce_refs WHERE nonce_id = ?1 AND consumed = 0)",
+      [intent.round],
+      |row| row.get(0),
+    )
+    .unwrap();
+  assert!(backed_up_reference);
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
+  let fetch = "/v1/sync/records/after/0";
+  failure(
+    &signed_at(&app, &author, "GET", fetch, vec![], now).await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+  assert!(store.confirm_restore().await.unwrap());
+  failure(
+    &send(&app, request("GET", DEVICES, Some(&auth), vec![], 1)).await,
+    StatusCode::UNAUTHORIZED,
+    ErrorCode::Unauthorized,
+  );
+  failure(
+    &signed_at(&app, &revoked, "GET", fetch, vec![], now).await,
+    StatusCode::FORBIDDEN,
+    ErrorCode::Forbidden,
+  );
+  let roster: DeviceList = ok(&signed_at(&app, &author, "GET", DEVICES, vec![], now).await);
+  assert!(
+    roster
+      .devices
+      .iter()
+      .any(|d| d.device_key == key_id(&revoked) && d.state == DeviceState::Revoked)
+  );
+  assert!(sync::version(&files, &account, 1) > list_version);
+  failure(
+    &signed_at(&app, &author, "GET", fetch, vec![], now).await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+  assert!(matches!(
+    ok::<AppendSyncReply>(&sync::append(&app, &author, &record, now).await),
+    AppendSyncReply::RotationRequired { .. }
+  ));
+  assert!(store.recover_sync_log(account.to_bytes()).await.is_err());
+  assert!(matches!(
+    store
+      .begin_job_signature(probe.access.clone(), intent, files.clock.clone())
+      .await,
+    Err(JobError::Unavailable)
+  ));
+  let local = Connection::open(&local_path).unwrap();
+  let ratchet: (u64, Vec<u8>) = local
+    .query_row(
+      "SELECT version, value FROM counters WHERE subject = ?1 AND kind = 5",
+      [account.to_bytes()],
+      |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap();
+  let committed = head_of(&record.record.header);
+  assert_eq!(ratchet, (committed.seq, committed.hash.to_bytes().to_vec()));
+  assert!(!has_secret_nonce());
+  assert_eq!(row_count(&local, "SELECT count(*) FROM secret_nonces"), 0);
+  assert_eq!(
+    row_count(&sql(&files), "SELECT count(*) FROM nonce_refs"),
+    0
+  );
+  assert_eq!(
+    row_count(&sql(&files), "SELECT count(*) FROM job_signing_rounds"),
+    0
+  );
+  let retained_owner: u64 = local
+    .query_row(
+      "SELECT version FROM counters WHERE subject = ?1 AND kind = 4",
+      [attempt.new_a.account_id.to_bytes()],
+      |r| r.get(0),
+    )
+    .unwrap();
+  assert_eq!(retained_owner, owner_version);
+  drop(local);
+  for (method, suffix, body) in [
+    ("GET", "/transfer", vec![]),
+    ("POST", "/transfer/complete", b"{}".to_vec()),
+  ] {
+    failure(
+      &signed_at(
+        &app,
+        &attempt.new,
+        method,
+        &attempt.endpoint(suffix),
+        body,
+        now,
+      )
+      .await,
+      StatusCode::SERVICE_UNAVAILABLE,
+      ErrorCode::Unavailable,
+    );
+  }
+  failure(
+    &signed_at(&app, &attempt.old, "GET", "/v1/transfers", vec![], now).await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+  let old_roster: DeviceList =
+    ok(&signed_at(&app, &attempt.old, "GET", DEVICES, vec![], now).await);
+  assert!(
+    old_roster
+      .devices
+      .iter()
+      .flat_map(|device| &device.pairs)
+      .all(|pair| pair.purpose != KeyPurpose::User || pair.state == PairState::Revoked)
+  );
+  assert_eq!(phase(&files, &attempt.old_a), "closed");
+  drop((app, store));
+
+  // Matching head alone is insufficient when the tag index is missing.
+  fs::copy(&after, &db_file).unwrap();
+  sql(&files)
+    .execute(
+      "DELETE FROM sync_tags WHERE account_id = ?1",
+      [account.to_bytes()],
+    )
+    .unwrap();
+  let store = files.store();
+  assert!(store.confirm_restore().await.unwrap());
+  assert!(store.recover_sync_log(account.to_bytes()).await.is_err());
+  drop(store);
+
+  fs::copy(&after, db_file).unwrap();
+  let store = files.store();
+  assert!(store.confirm_restore().await.unwrap());
+  assert!(store.recover_sync_log(account.to_bytes()).await.unwrap());
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
+  let restored: SyncRecords = ok(&signed_at(&app, &author, "GET", fetch, vec![], now).await);
+  assert_eq!(restored.head, committed);
+  assert_eq!(restored.records.len(), 2);
+  let anchor = epoch
+    .anchor()
+    .extend(&[record.record.header], Some(&browsers))
+    .unwrap();
+  let next = sync::checkpoint(
+    &author,
+    &anchor,
+    sync::version(&files, &account, 2),
+    &browsers[..1],
+    &[],
+    &[],
+  );
+  let head = sync::stage_publish(&app, &author, &next, now).await;
+  assert_eq!(head.seq, committed.seq + 1);
+  let duplicate = sync::record(&author, &next.keys, &head, &[tag]);
+  assert_eq!(
+    ok::<AppendSyncReply>(&sync::append(&app, &author, &duplicate, now).await),
+    AppendSyncReply::TagTaken { seq: committed.seq }
+  );
+  let claim = store
+    .claim_job(
+      probe.access.job,
+      account.to_bytes(),
+      key_id(&author).to_bytes(),
+      ClaimPairs {
+        signer: pairs.1.share.pair_id().to_bytes(),
+        user: Some(pairs.0.share.pair_id().to_bytes()),
+        seconds: 30,
+      },
+      files.clock.clone(),
+    )
+    .await
+    .unwrap();
+  assert_eq!(claim.sync_head, head.seq);
+  assert_ne!(claim.lease.lease_id, probe.access.lease.lease_id);
+  let access = JobAccess {
+    lease: rime_api::LeaseRef {
+      lease_id: claim.lease.lease_id,
+      fence: claim.lease.fence,
+    },
+    ..probe.access
+  };
+  assert!(matches!(
+    store
+      .begin_job_signature(access, intent, files.clock.clone())
+      .await,
+    Err(JobError::LeaseLost)
+  ));
+  let db = sql(&files);
+  let owner: [u8; 32] = db
+    .query_row(
+      "SELECT account_id FROM account_keys WHERE purpose = 'user' AND public_key = ?1",
+      [ticket.transfer.user_key.to_bytes()],
+      |r| r.get(0),
+    )
+    .unwrap();
+  assert_eq!(owner, attempt.new_a.account_id.to_bytes());
+  let transfer: String = db
+    .query_row(
+      "SELECT state FROM transfers WHERE id = ?1",
+      [ticket.transfer.transfer_id.to_bytes()],
+      |r| r.get(0),
+    )
+    .unwrap();
+  assert_eq!(transfer, "completed");
+}
+
 impl Clock for FrozenClock {
   fn now(&self) -> u64 {
     self.0

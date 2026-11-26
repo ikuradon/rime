@@ -1,5 +1,7 @@
 #[path = "jobs.rs"]
 mod jobs;
+#[path = "sync.rs"]
+mod sync;
 
 use std::collections::HashMap;
 

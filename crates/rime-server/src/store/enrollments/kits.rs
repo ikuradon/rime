@@ -162,7 +162,7 @@ impl Database {
     })
   }
 
-  pub(super) fn expire_kit_revocations(&mut self, now: u64) -> Result<()> {
+  pub(in crate::store) fn expire_kit_revocations(&mut self, now: u64) -> Result<()> {
     let due = {
       let mut stmt = self.main.prepare(
         "SELECT account_id, device_key, revocation_at FROM devices

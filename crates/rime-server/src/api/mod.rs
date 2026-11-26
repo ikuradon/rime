@@ -2,6 +2,7 @@
 
 mod enrollment;
 mod error;
+mod sync;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -204,6 +205,9 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   }
   if let Some(route) = enrollment::route(&parts.method, target, &body, &api.origin)? {
     return enrollment::handle(&api, key, route).await;
+  }
+  if let Some(request) = sync::route(&parts.method, target, &body)? {
+    return sync::handle(&api, key, request).await;
   }
   let device = api
     .store

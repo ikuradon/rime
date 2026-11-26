@@ -138,6 +138,15 @@ async fn administer(command: &[OsString]) -> anyhow::Result<()> {
         "No restore to confirm.".into()
       }
     }
+    [verb, action, account] if verb == "restore" && action == "sync" => {
+      let account = account.to_str().context("account ID must be hex")?;
+      let account = rime_api::Hex32::try_from(account.to_owned())?;
+      if open_store()?.recover_sync_log(account.to_bytes()).await? {
+        "Permission log verified and reopened.".into()
+      } else {
+        "Permission log has no isolation to release.".into()
+      }
+    }
     [verb, action] if verb == "keys" && action == "rotate" => {
       open_store()?.rotate_keys(Arc::new(clock)).await?;
       "Key rotation complete. Older keys overlap for 30 days.".into()
@@ -147,7 +156,7 @@ async fn administer(command: &[OsString]) -> anyhow::Result<()> {
       format!("Retired {retired} key version(s).")
     }
     _ => bail!(
-      "usage: rime-server [invite create | backup PATH | restore confirm | keys rotate | keys retire]"
+      "usage: rime-server [invite create | backup PATH | restore confirm | restore sync ACCOUNT | keys rotate | keys retire]"
     ),
   };
   writeln!(std::io::stdout().lock(), "{message}")?;

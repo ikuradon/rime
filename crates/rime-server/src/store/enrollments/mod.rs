@@ -251,7 +251,7 @@ fn output(value: &impl Wire) -> Result<B64> {
   Ok(B64::try_from(URL_SAFE_NO_PAD.encode(value.to_bytes()?))?)
 }
 
-fn account(db: &Connection, key: &Id) -> Result<Id> {
+pub(super) fn account(db: &Connection, key: &Id) -> Result<Id> {
   Ok(db.query_row(
     "SELECT account_id FROM devices WHERE device_key = ?1",
     [key],
@@ -270,7 +270,7 @@ fn key_for(db: &Connection, account: &Id, purpose: KeyPurpose) -> Result<Option<
   )
 }
 
-fn counter(db: &Connection, scope: Scope) -> Result<i64> {
+pub(super) fn counter(db: &Connection, scope: Scope) -> Result<i64> {
   Ok(
     db.query_row(
       "SELECT version FROM counters WHERE subject = ?1 AND kind = ?2",
