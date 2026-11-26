@@ -386,6 +386,8 @@ fn permission_log_and_takeover_proof() {
       member_version: 1,
       members: &[d1.public_key(), d2.public_key()],
       publishers: &[d1.public_key(), d2.public_key()],
+      recoverers: &[],
+      grant: None,
       base: &base,
       candidate: sync::new_candidate(&mut OsRng),
       created_at: 0,
@@ -415,6 +417,7 @@ fn permission_log_and_takeover_proof() {
     &sealed.wraps,
     &sync::CheckpointTrust {
       authors: &[d1.public_key()],
+      recoverers: &[],
       known_head: Some(&base),
     },
   )

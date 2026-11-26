@@ -17,6 +17,7 @@ use crate::Error;
 use crate::Zeroizing;
 use crate::device_key::{self, DeviceKey};
 use crate::share::PublicKey;
+use crate::sync::RecoveryGrant;
 use crate::sync::{
   self, CheckpointDraft, CheckpointTrust, EpochKeys, OpenedCheckpoint, Provisional, RecordDraft,
   SealedCheckpoint, TrustAnchor,
@@ -249,6 +250,8 @@ fn rotate(
       member_version: 12,
       members: &keys,
       publishers: &keys,
+      recoverers: &[],
+      grant: None,
       base: &base,
       candidate: sync::new_candidate(&mut OsRng),
       created_at: 1_790_000_000,
@@ -289,6 +292,7 @@ fn open(
 fn trusting(authors: &[PublicKey]) -> CheckpointTrust<'_> {
   CheckpointTrust {
     authors,
+    recoverers: &[],
     known_head: None,
   }
 }
@@ -475,6 +479,8 @@ fn the_author_must_be_a_member() {
       member_version: 1,
       members: &[other],
       publishers: &[other],
+      recoverers: &[],
+      grant: None,
       base: &genesis(),
       candidate: [1; 32],
       created_at: 0,
@@ -608,6 +614,8 @@ fn a_late_confirmation_does_not_undo_a_logout_across_a_checkpoint() {
       member_version: 2,
       members: &[d1.public_key(), d3.public_key()],
       publishers: &[d1.public_key(), d3.public_key()],
+      recoverers: &[],
+      grant: None,
       base: &head,
       candidate: sync::new_candidate(&mut OsRng),
       created_at: 0,
@@ -676,6 +684,8 @@ fn a_repeated_request_collides_with_the_carried_tag() {
       member_version: 2,
       members: &[author.public_key(), reader.public_key()],
       publishers: &[author.public_key(), reader.public_key()],
+      recoverers: &[],
+      grant: None,
       base: &genesis(),
       candidate: sync::new_candidate(&mut OsRng),
       created_at: 0,
@@ -758,6 +768,8 @@ fn the_largest_checkpoint_and_the_prefix_boundary_read_back() {
         DeviceKey::generate(&mut OsRng).public_key(),
       ],
       publishers: &[author.public_key()],
+      recoverers: &[],
+      grant: None,
       base: &genesis(),
       candidate: [1; 32],
       created_at: 0,
@@ -805,6 +817,7 @@ fn the_author_and_the_base_come_from_the_reader() {
     assert!(matches!(
       open_with(&CheckpointTrust {
         authors: &[r.author.public_key()],
+        recoverers: &[],
         known_head: Some(known),
       }),
       Err(Error::Sync(
@@ -815,6 +828,7 @@ fn the_author_and_the_base_come_from_the_reader() {
   // The device at exactly the base, trusting the author.
   open_with(&CheckpointTrust {
     authors: &[r.author.public_key()],
+    recoverers: &[],
     known_head: Some(&info.base),
   })
   .unwrap();
@@ -902,6 +916,8 @@ fn debug_shows_no_plaintext() {
     member_version: 1,
     members: &[author.public_key()],
     publishers: &[author.public_key()],
+    recoverers: &[],
+    grant: None,
     base: &genesis(),
     candidate: [1; 32],
     created_at: 0,
@@ -944,6 +960,48 @@ fn publish(
   publishers: &[PublicKey],
   state: &[u8],
 ) -> SealedCheckpoint {
+  publish_with(
+    author,
+    account,
+    epoch,
+    after,
+    (members, publishers, &[]),
+    None,
+    state,
+  )
+}
+
+/// [`publish`] with recoverers and a grant.
+fn publish_with(
+  author: &DeviceKey,
+  account: [u8; 32],
+  epoch: u64,
+  after: &SyncHead,
+  (members, publishers, recoverers): (&[PublicKey], &[PublicKey], &[PublicKey]),
+  grant: Option<&RecoveryGrant>,
+  state: &[u8],
+) -> SealedCheckpoint {
+  try_publish(
+    author,
+    account,
+    epoch,
+    after,
+    (members, publishers, recoverers),
+    grant,
+    state,
+  )
+  .unwrap()
+}
+
+fn try_publish(
+  author: &DeviceKey,
+  account: [u8; 32],
+  epoch: u64,
+  after: &SyncHead,
+  (members, publishers, recoverers): (&[PublicKey], &[PublicKey], &[PublicKey]),
+  grant: Option<&RecoveryGrant>,
+  state: &[u8],
+) -> crate::Result<SealedCheckpoint> {
   sync::seal_checkpoint(
     author,
     EpochKeys::generate(account, epoch, &mut OsRng),
@@ -951,6 +1009,8 @@ fn publish(
       member_version: epoch,
       members,
       publishers,
+      recoverers,
+      grant,
       base: after,
       candidate: sync::new_candidate(&mut OsRng),
       created_at: 0,
@@ -960,7 +1020,6 @@ fn publish(
     },
     &mut OsRng,
   )
-  .unwrap()
 }
 
 struct Devices {
@@ -1171,6 +1230,8 @@ fn only_a_publisher_of_the_previous_epoch_authors_the_next() {
         member_version: 4,
         members: &[k2, kk],
         publishers: &[other],
+        recoverers: &[],
+        grant: None,
         base: &genesis(),
         candidate: [1; 32],
         created_at: 0,
@@ -1216,4 +1277,282 @@ fn a_new_device_starts_from_the_anchor_in_its_pairing_box() {
   back
     .open(&d3, &e2.header, &info_of(&e2), &e2.parts, &e2.wraps)
     .unwrap();
+}
+
+/// A normal record by `author` in `keys`' epoch after `after`.
+fn record(author: &DeviceKey, keys: &EpochKeys, after: &SyncHead, text: &[u8]) -> SyncRecord {
+  append(author, keys, after, vec![], text)
+}
+
+/// Re-review of PR #10, (A) 1: every browser is gone; the kit recovers a
+/// new browser N and grants it the publishing right; N publishes the next
+/// epoch, and a device holding the old anchor (another kit) accepts it.
+/// The kit itself never publishes.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one recovery, step by step")]
+fn a_device_recovered_by_a_kit_publishes_and_old_anchors_accept_it() {
+  let account = rand32();
+  let d1 = DeviceKey::generate(&mut OsRng);
+  let kit = DeviceKey::generate(&mut OsRng);
+  let other_kit = DeviceKey::generate(&mut OsRng);
+  let n = DeviceKey::generate(&mut OsRng);
+  let (k1, kk, ko, kn) = (
+    d1.public_key(),
+    kit.public_key(),
+    other_kit.public_key(),
+    n.public_key(),
+  );
+  // Epoch 1 by D1: the two kits are recoverers, not publishers.
+  let e1 = publish_with(
+    &d1,
+    account,
+    1,
+    &genesis(),
+    (&[k1, kk, ko], &[k1], &[kk, ko]),
+    None,
+    b"e1",
+  );
+  let old_anchor = TrustAnchor::first(account, k1)
+    .open(&other_kit, &e1.header, &info_of(&e1), &e1.parts, &e1.wraps)
+    .unwrap()
+    .anchor;
+  // D1 appends two records, then every browser is lost.
+  let after1 = sync::head_of(&e1.header);
+  let r2 = record(&d1, &e1.keys, &after1, b"r2");
+  let r3 = record(&d1, &e1.keys, &sync::head_of(&r2.header), b"r3");
+  let between = [r2.header.clone(), r3.header.clone()];
+  // The kit, alone: its anchor, over the records, at the current head.
+  let kit_anchor = TrustAnchor::from_bytes(&e1.anchor().to_bytes().unwrap())
+    .unwrap()
+    .extend(&between, Some(&[k1, kk, ko]))
+    .unwrap();
+  // The kit recovers N (its pairs active) and grants it the right.
+  let enrollment = rand32();
+  let grant = sync::grant_recovery(&kit, &kit_anchor, kn, enrollment, &mut OsRng).unwrap();
+  let grant = RecoveryGrant::from_bytes(&grant.to_bytes().unwrap()).unwrap();
+  // N publishes epoch 2 (the kit is still a member until it is revoked).
+  let e2 = publish_with(
+    &n,
+    account,
+    2,
+    kit_anchor.head(),
+    (&[kn, kk, ko], &[kn], &[kk, ko]),
+    Some(&grant),
+    b"after recovery",
+  );
+  // The other kit, from its old anchor: over the records, then epoch 2.
+  let opened = old_anchor
+    .extend(&between, None)
+    .unwrap()
+    .open(&other_kit, &e2.header, &info_of(&e2), &e2.parts, &e2.wraps)
+    .unwrap();
+  assert_eq!(opened.author, kn);
+  assert_eq!(opened.body.state.as_slice(), b"after recovery");
+  assert_eq!(opened.anchor.publishers(), &[kn]);
+  // N publishes epoch 3 as an ordinary publisher; the other kit follows.
+  let e3 = publish(
+    &n,
+    account,
+    3,
+    &sync::head_of(&e2.header),
+    &[kn, ko],
+    &[kn],
+    b"e3",
+  );
+  opened
+    .anchor
+    .open(&other_kit, &e3.header, &info_of(&e3), &e3.parts, &e3.wraps)
+    .unwrap();
+
+  // Without a grant, N is not an author.
+  let reader = old_anchor.extend(&between, None).unwrap();
+  let ungranted = publish(
+    &n,
+    account,
+    2,
+    kit_anchor.head(),
+    &[kn, kk, ko],
+    &[kn],
+    b"x",
+  );
+  assert!(matches!(
+    reader.open(
+      &other_kit,
+      &ungranted.header,
+      &info_of(&ungranted),
+      &ungranted.parts,
+      &ungranted.wraps
+    ),
+    Err(Error::Sync(
+      "checkpoint author is not trusted by this device"
+    ))
+  ));
+  // A grant at another head is refused by the writer, and by a reader
+  // whose anchor is elsewhere.
+  let early_grant = sync::grant_recovery(&kit, &e1.anchor(), kn, enrollment, &mut OsRng).unwrap();
+  assert!(
+    try_publish(
+      &n,
+      account,
+      2,
+      kit_anchor.head(),
+      (&[kn, kk, ko], &[kn], &[kk, ko]),
+      Some(&early_grant),
+      b"x"
+    )
+    .is_err()
+  );
+  let at_e1 = publish_with(
+    &n,
+    account,
+    2,
+    &after1,
+    (&[kn, kk, ko], &[kn], &[kk, ko]),
+    Some(&early_grant),
+    b"x",
+  );
+  assert!(
+    reader
+      .open(
+        &other_kit,
+        &at_e1.header,
+        &info_of(&at_e1),
+        &at_e1.parts,
+        &at_e1.wraps
+      )
+      .is_err()
+  );
+  // An anchor that names no recoverers lets no kit grant.
+  let strict = publish(&d1, account, 1, &genesis(), &[k1, kk, ko], &[k1], b"e1").anchor();
+  assert_eq!(strict.recoverers().len(), 0);
+  // The kit cannot grant itself, another recoverer, or from an anchor where
+  // it is not a recoverer; a grant for N does not make another key an
+  // author.
+  assert!(sync::grant_recovery(&kit, &kit_anchor, kk, enrollment, &mut OsRng).is_err());
+  assert!(sync::grant_recovery(&kit, &kit_anchor, ko, enrollment, &mut OsRng).is_err());
+  assert!(sync::grant_recovery(&kit, &strict, kn, enrollment, &mut OsRng).is_err());
+  let m = DeviceKey::generate(&mut OsRng);
+  assert!(
+    try_publish(
+      &m,
+      account,
+      2,
+      kit_anchor.head(),
+      (&[m.public_key(), kk, ko], &[m.public_key()], &[kk, ko]),
+      Some(&grant),
+      b"x"
+    )
+    .is_err()
+  );
+  // A recoverer cannot also be a publisher.
+  assert!(
+    try_publish(
+      &n,
+      account,
+      2,
+      kit_anchor.head(),
+      (&[kn, kk, ko], &[kn, kk], &[kk, ko]),
+      Some(&grant),
+      b"x"
+    )
+    .is_err()
+  );
+}
+
+/// Re-review of PR #10, (A) 2: with records between two checkpoints, the
+/// next checkpoint must be taken at the head the reader verified over
+/// those records. A checkpoint on another history (same author, same
+/// epoch, a later seq) is refused.
+#[test]
+fn a_checkpoint_on_another_history_is_refused() {
+  let Devices {
+    account,
+    d1,
+    d2,
+    kit,
+  } = devices();
+  let (k1, k2, kk) = (d1.public_key(), d2.public_key(), kit.public_key());
+  let members = [k1, k2, kk];
+  let e1 = publish(&d1, account, 1, &genesis(), &members, &[k1, k2], b"e1");
+  let a1 = e1.anchor();
+  let h1 = sync::head_of(&e1.header);
+  // History A: D1 revokes something at seq 2. History B: D1 writes another
+  // record at seq 2 and one more at seq 3.
+  let x2 = record(&d1, &e1.keys, &h1, b"revoke C");
+  let y2 = record(&d1, &e1.keys, &h1, b"grant C");
+  let y3 = record(&d1, &e1.keys, &sync::head_of(&y2.header), b"more");
+  // D2 publishes epoch 2 on history B.
+  let on_b = publish(
+    &d2,
+    account,
+    2,
+    &sync::head_of(&y3.header),
+    &members,
+    &[k1, k2],
+    b"state of B",
+  );
+  // A reader that verified history A refuses it.
+  let reader_a = a1
+    .extend(std::slice::from_ref(&x2.header), Some(&members))
+    .unwrap();
+  assert!(matches!(
+    reader_a.open(
+      &kit,
+      &on_b.header,
+      &info_of(&on_b),
+      &on_b.parts,
+      &on_b.wraps
+    ),
+    Err(Error::Sync(
+      "checkpoint does not continue this device's log"
+    ))
+  ));
+  assert!(
+    reader_a
+      .follow(&on_b.header, &info_of(&on_b), &on_b.parts)
+      .is_err()
+  );
+  // History B's records do not continue history A.
+  assert!(
+    reader_a
+      .extend(std::slice::from_ref(&y3.header), None)
+      .is_err()
+  );
+  // Without the records in between, the checkpoint is not accepted either.
+  assert!(
+    a1.open(
+      &kit,
+      &on_b.header,
+      &info_of(&on_b),
+      &on_b.parts,
+      &on_b.wraps
+    )
+    .is_err()
+  );
+  // Records of another epoch, account or a broken signature do not extend.
+  let mut forged = y2.header.clone();
+  forged.created_at += 1;
+  assert!(a1.extend(&[forged], None).is_err());
+  let e1_header = e1.header.clone();
+  assert!(a1.extend(&[e1_header], None).is_err());
+  let stranger = DeviceKey::generate(&mut OsRng);
+  let by_stranger = record(&stranger, &e1.keys, &h1, b"x");
+  assert!(
+    a1.extend(std::slice::from_ref(&by_stranger.header), Some(&members))
+      .is_err()
+  );
+  // The reader that verified history B opens it.
+  let reader_b = a1
+    .extend(&[y2.header.clone(), y3.header.clone()], Some(&members))
+    .unwrap();
+  let opened = reader_b
+    .open(
+      &kit,
+      &on_b.header,
+      &info_of(&on_b),
+      &on_b.parts,
+      &on_b.wraps,
+    )
+    .unwrap();
+  assert_eq!(opened.body.state.as_slice(), b"state of B");
 }

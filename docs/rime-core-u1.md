@@ -166,9 +166,27 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
     `SealedCheckpoint::anchor()`、読んだ端末は `OpenedCheckpoint::anchor`。**新しい端末とキット**は、D1 の起点を
     `ForNewDevice` と一緒にペアリングの封筒で受け取る（`channel::seal_bundle`、QR の秘密で認証、
     `OpenedBundle::anchor`）。キットはこれをファイルに書く。`TrustAnchor` は `Wire` で保存する（IndexedDB・キットのファイル）。
+  - **間の記録と履歴**（再々レビューの重要 2）: 起点の head は最後に検証した位置で、チェックポイントの後の通常の記録を
+    `TrustAnchor::extend(headers, members)` でたどって進める（ヘッダだけ。seq の連続・`prev_hash` の鎖・同じアカウントと
+    世代・タグ数の上限・作者の署名、メンバーが分かれば作者がその中）。次のチェックポイントの base は、進めた head と
+    **完全に一致**しなければならない（同じ作者・同じ世代・大きい seq でも、別の履歴の上に作られたものは拒否）。試験
+    `a_checkpoint_on_another_history_is_refused`。
+  - **キットからの復旧と公開権の引き継ぎ**（再々レビューの重要 1）: チェックポイントの公開部には publishers のほかに
+    **recoverers**（メンバーのうち復旧キット。publishers とは重ならない、上限 16）を置く。全ブラウザを失ったとき、キットは
+    最新まで進めた起点から `sync::grant_recovery(kit, &anchor, N, 復旧の登録 ID)` で、復旧した新しいブラウザ N に**次の一世代
+    だけ**の公開権を与える（`RecoveryGrant`: アカウント・次の世代・base（起点の head）・キット・N・登録 ID にキットの端末鍵で
+    署名、タグ `rime/sync/v1/recovery-grant`）。N は `CheckpointDraft::grant` に付けて公開し、読む側は「作者が起点の
+    publishers の中」か「起点の recoverers の誰かが、この世代・この base・この作者に与えた有効な grant がある」を求める。
+    キット自身は publishers に入らず、自分や他の recoverer には与えられない（通常の公開権はない）。試験
+    `a_device_recovered_by_a_kit_publishes_and_old_anchors_accept_it`（旧ブラウザが全て不在 → キットから N を復旧 → N が
+    次世代を公開 → 古い起点を持つ別のキットが受理、さらに N の次の世代も受理。grant なし・別の base の grant・別の鍵・
+    recoverer への付与を拒否）。盗まれたキットはもともとアカウントを復旧できる（4.6 の 72 時間の猶予が防御）ので、grant は
+    その範囲を超えない。
+  - ペアリングで保存する起点は、同じペアリングの中で後退しない（世代と head が進んだものだけで置き換え、同じ位置の別の
+    起点は拒否。`PairingSession::anchor`）。試験 `the_pairing_anchor_never_moves_back`。
   - たどり方: 起点の次の世代から順に一つずつ。メンバーの世代は `TrustAnchor::open`、メンバーでない世代（加わる前に
-    公開された世代）は `TrustAnchor::follow`（公開のデータと署名だけ）。どちらも、世代 = 起点 + 1、base が起点の head 以後
-    （同じ seq なら同じ hash）、作者が起点の publishers の中、を求め、次の起点を返す。読むだけの鍵（キット）や publishers から
+    公開された世代）は `TrustAnchor::follow`（公開のデータと署名だけ）。どちらも、世代 = 起点 + 1、base が（間の記録で進めた）起点の
+    head にちょうど一致、作者が起点の publishers の中（または上の grant）、を求め、次の起点を返す。読むだけの鍵（キット）や publishers から
     外れた端末が作者のもの、世代を飛ばしたもの、起点より前の base のものは拒否する。
   - これで、キットを作った端末と最新の世代を公開した端末が違っても復旧できる。試験
     `a_kit_recovers_from_epochs_another_device_published`（D1 がキットを作り、D2 が世代 2・3 を公開し、D1 を失効、キットだけで

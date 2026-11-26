@@ -62,6 +62,11 @@ impl DeviceKeyMessage {
   pub(crate) const fn sync_header(digest: [u8; 32]) -> Self {
     Self(digest)
   }
+
+  /// A recovery kit's grant of the publishing right (`sync` only).
+  pub(crate) const fn recovery_grant(digest: [u8; 32]) -> Self {
+    Self(digest)
+  }
 }
 
 const EXPORT_LEN: usize = HEADER_LEN + 32;

@@ -105,6 +105,8 @@ pub enum Kind {
   CheckpointData = 67,
   /// `sync::TrustAnchor` (public; kept by a device, sent in pairing).
   TrustAnchor = 68,
+  /// `sync::RecoveryGrant` (public).
+  RecoveryGrant = 69,
   /// `channel`: the plaintext of a pairing box (`ForNewDevice` and the
   /// sender's trust anchor).
   PairingBundle = 17,

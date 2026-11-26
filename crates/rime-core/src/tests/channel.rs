@@ -136,23 +136,27 @@ fn bundle(
 fn bundle_for(
   ctx: EnrollmentContext,
   d1_key: &DeviceKey,
+  pair: (&PairShare, &PairShare),
+  secret: &PairingSecret,
+) -> Bundle {
+  let anchor = TrustAnchor::first(ctx.account, d1_key.public_key());
+  bundle_anchored(ctx, d1_key, pair, secret, &anchor)
+}
+
+/// [`bundle_for`] with a given trust anchor in the box.
+fn bundle_anchored(
+  ctx: EnrollmentContext,
+  d1_key: &DeviceKey,
   (d1, s1): (&PairShare, &PairShare),
   secret: &PairingSecret,
+  anchor: &TrustAnchor,
 ) -> Bundle {
   let known = known_for(d1, &[]);
   let d2_key = ctx.new_device_key;
   let (state, commitment) = reshare::server_commit(s1, &ctx, &known, &mut OsRng).unwrap();
   let (for_new, for_server) =
     reshare::device_start(d1, &ctx, commitment, &known, &mut OsRng).unwrap();
-  let sealed = channel::seal_bundle(
-    d1_key,
-    d2_key,
-    secret,
-    &for_new,
-    &TrustAnchor::first(ctx.account, d1_key.public_key()),
-    &mut OsRng,
-  )
-  .unwrap();
+  let sealed = channel::seal_bundle(d1_key, d2_key, secret, &for_new, anchor, &mut OsRng).unwrap();
   let (enrollment, to_new) = reshare::server_respond(s1, state, for_server).unwrap();
   Bundle {
     sealed,
@@ -405,4 +409,99 @@ fn a_retry_must_give_the_same_pair() {
     .open_bundle(&k2, id, KeyPurpose::User, &first.sealed, &first.from_server)
     .unwrap();
   assert_eq!(again.share.pair_id(), opened.share.pair_id());
+}
+
+/// Re-review of PR #10, (A) 3: the anchor a pairing keeps never moves back
+/// (a late box with an older anchor does not replace a newer one), and two
+/// different anchors at the same place are refused.
+#[test]
+fn the_pairing_anchor_never_moves_back() {
+  let account = rand32();
+  let (a_dev, a_srv) = dkg_pair(KeyPurpose::User);
+  let (b_dev, b_srv) = dkg_pair(KeyPurpose::Signer);
+  let k1 = DeviceKey::generate(&mut OsRng);
+  let k2 = DeviceKey::generate(&mut OsRng);
+  let old = TrustAnchor::first(account, k1.public_key());
+  let newer = crate::sync::seal_checkpoint(
+    &k1,
+    crate::sync::EpochKeys::generate(account, 1, &mut OsRng),
+    &crate::sync::CheckpointDraft {
+      member_version: 1,
+      members: &[k1.public_key(), k2.public_key()],
+      publishers: &[k1.public_key(), k2.public_key()],
+      recoverers: &[],
+      grant: None,
+      base: old.head(),
+      candidate: [1; 32],
+      created_at: 0,
+      provisional: &[],
+      state: b"s",
+      carried_tags: &[],
+    },
+    &mut OsRng,
+  )
+  .unwrap()
+  .anchor();
+  let ctx_of = |d: &PairShare| EnrollmentContext {
+    account,
+    purpose: d.purpose(),
+    group_key: d.public_key(),
+    source_pair: d.pair_id(),
+    enrollment_id: rand32(),
+    new_device_key: k2.public_key(),
+    known_shares: reshare::known_shares_digest(&known_for(d, &[])).unwrap(),
+  };
+  let mut session = PairingSession::new(&k2, &mut OsRng);
+  let secret = PairingSecret::from_bytes(session.pairing_secret().to_bytes());
+  let a = bundle_anchored(ctx_of(&a_dev), &k1, (&a_dev, &a_srv), &secret, &newer);
+  let b = bundle_anchored(ctx_of(&b_dev), &k1, (&b_dev, &b_srv), &secret, &old);
+  let opened_a = session
+    .open_bundle(
+      &k2,
+      a.ctx.enrollment_id,
+      KeyPurpose::User,
+      &a.sealed,
+      &a.from_server,
+    )
+    .unwrap();
+  assert_eq!(opened_a.anchor, newer);
+  // B arrives with the older anchor: the newer one stays.
+  let opened_b = session
+    .open_bundle(
+      &k2,
+      b.ctx.enrollment_id,
+      KeyPurpose::Signer,
+      &b.sealed,
+      &b.from_server,
+    )
+    .unwrap();
+  assert_eq!(opened_b.anchor, newer);
+  assert_eq!(session.anchor(), Some(&newer));
+  // Another anchor at the same place as the kept one is refused.
+  let mut other = PairingSession::new(&k2, &mut OsRng);
+  let secret2 = PairingSecret::from_bytes(other.pairing_secret().to_bytes());
+  let elsewhere = TrustAnchor::first(account, DeviceKey::generate(&mut OsRng).public_key());
+  let a2 = bundle_anchored(ctx_of(&a_dev), &k1, (&a_dev, &a_srv), &secret2, &old);
+  let b2 = bundle_anchored(ctx_of(&b_dev), &k1, (&b_dev, &b_srv), &secret2, &elsewhere);
+  other
+    .open_bundle(
+      &k2,
+      a2.ctx.enrollment_id,
+      KeyPurpose::User,
+      &a2.sealed,
+      &a2.from_server,
+    )
+    .unwrap();
+  assert!(matches!(
+    other.open_bundle(
+      &k2,
+      b2.ctx.enrollment_id,
+      KeyPurpose::Signer,
+      &b2.sealed,
+      &b2.from_server
+    ),
+    Err(Error::Channel(
+      "two different anchors at the same place in one pairing"
+    ))
+  ));
 }

@@ -890,7 +890,7 @@ sequenceDiagram
     S-->>D1: EnrollmentTicket（start: reshare、group_key、server_commitment、known_device_shares）
     Note over D1: 一覧を自分の控えと照合（欠けていれば中止）、ctx を組み立て reshare_device_start
     D1->>S: messages reshare_contribution（for_server = δ、秘密。sealed_for_new_device）
-    Note over D1: SealedBox = seal(k1 → K2, p, enrollment_id, ForNewDevice)
+    Note over D1: SealedBox = seal_bundle(k1 → K2, p, ForNewDevice ＋ 権限ログの起点 TrustAnchor)
     Note over S: reshare_respond → pending、ServerToNewDevice
     S-->>D1: accepted（pair_id）
   end

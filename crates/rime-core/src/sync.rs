@@ -95,36 +95,234 @@ const WRAP_LEN: usize = HEADER_LEN + 32 + 2 + 128 + 32;
 /// the largest body, extended length prefix included. The writer refuses
 /// a larger body, the reader a longer ciphertext, from the same number.
 pub fn max_checkpoint_ciphertext() -> usize {
-  HEADER_LEN + PUBLISHERS_MAX_LEN + nip44::sealed_len(MAX_CHECKPOINT_PLAINTEXT)
+  HEADER_LEN + PUBLIC_MAX_LEN + nip44::sealed_len(MAX_CHECKPOINT_PLAINTEXT)
 }
 
-/// The public publisher list at the start of a checkpoint's data.
-const PUBLISHERS_MAX_LEN: usize = 2 + 32 * MAX_PUBLISHERS;
+/// Most recovery kits that may hand the publishing right to a recovered
+/// device ([`RecoveryGrant`]).
+pub const MAX_RECOVERERS: usize = 16;
 
-/// Sorted, unique, non-empty, at most [`MAX_PUBLISHERS`].
-fn normalized_publishers(publishers: &[PublicKey]) -> Result<Vec<PublicKey>> {
-  if publishers.is_empty() || publishers.len() > MAX_PUBLISHERS {
-    return Err(Error::Sync("publisher count"));
-  }
-  let mut out = publishers.to_vec();
+/// The public lists at the start of a checkpoint's data.
+const PUBLISHERS_MAX_LEN: usize = 2 + 32 * MAX_PUBLISHERS;
+const RECOVERERS_MAX_LEN: usize = 2 + 32 * MAX_RECOVERERS;
+const GRANT_BODY_LEN: usize = 32 + 32 + 32 + 64;
+const PUBLIC_MAX_LEN: usize = PUBLISHERS_MAX_LEN + RECOVERERS_MAX_LEN + 1 + GRANT_BODY_LEN;
+
+/// Sorted, unique, between `min` and `max` keys.
+fn normalized_keys(keys: &[PublicKey], min: usize, max: usize) -> Result<Vec<PublicKey>> {
+  let mut out = keys.to_vec();
   out.sort_unstable_by_key(|k| k.to_bytes());
   out.dedup();
+  if out.len() < min || out.len() > max {
+    return Err(Error::Sync("key list count"));
+  }
   Ok(out)
 }
 
-fn read_publishers(r: &mut Reader<'_>) -> Result<Vec<PublicKey>> {
+fn write_keys(w: &mut Writer, keys: &[PublicKey]) -> Result<()> {
+  w.u16(u16::try_from(keys.len()).map_err(|_| Error::Sync("key list count"))?);
+  for k in keys {
+    w.bytes(&k.to_bytes());
+  }
+  Ok(())
+}
+
+fn read_keys(r: &mut Reader<'_>, min: usize, max: usize) -> Result<Vec<PublicKey>> {
   let count = usize::from(r.u16()?);
-  if count == 0 || count > MAX_PUBLISHERS || r.remaining() < count * 32 {
-    return Err(Error::Sync("publisher list"));
+  if count < min || count > max || r.remaining() < count * 32 {
+    return Err(Error::Sync("key list"));
   }
   let mut out = Vec::with_capacity(count);
   for _ in 0..count {
     out.push(r.public_key()?);
   }
   if !out.windows(2).all(|w| w[0].to_bytes() < w[1].to_bytes()) {
-    return Err(Error::Sync("publisher list is not sorted and unique"));
+    return Err(Error::Sync("key list is not sorted and unique"));
   }
   Ok(out)
+}
+
+/// Who may author the next checkpoint, as the last verified one set it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Authority {
+  publishers: Vec<PublicKey>,
+  recoverers: Vec<PublicKey>,
+}
+
+/// A recovery kit's grant of the publishing right to the device it
+/// recovered (`docs/architecture.md` 4.7), for exactly one checkpoint: the
+/// next epoch of `account`, taken at `base`, authored by `grantee`. Signed
+/// by the kit's device key over `rime/sync/v1/recovery-grant` (account,
+/// epoch, base seq and hash, kit, grantee, recovery enrollment id). The
+/// kit itself never becomes a publisher: a grant names another key, and
+/// only a checkpoint by that key carries it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RecoveryGrant {
+  account: [u8; 32],
+  epoch: u64,
+  base: SyncHead,
+  grantor: PublicKey,
+  grantee: PublicKey,
+  enrollment_id: [u8; 32],
+  sig: [u8; 64],
+}
+
+impl std::fmt::Debug for RecoveryGrant {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("RecoveryGrant")
+      .field("epoch", &self.epoch)
+      .field("grantor", &self.grantor)
+      .field("grantee", &self.grantee)
+      .finish_non_exhaustive()
+  }
+}
+
+fn grant_digest(
+  account: &[u8; 32],
+  epoch: u64,
+  base: &SyncHead,
+  grantor: PublicKey,
+  grantee: PublicKey,
+  enrollment_id: &[u8; 32],
+) -> [u8; 32] {
+  point::tagged_hash(
+    "rime/sync/v1/recovery-grant",
+    &[
+      account,
+      &epoch.to_be_bytes(),
+      &base.seq.to_be_bytes(),
+      &base.hash.to_bytes(),
+      &grantor.to_bytes(),
+      &grantee.to_bytes(),
+      enrollment_id,
+    ],
+  )
+}
+
+/// On the recovery kit, once the recovered device `grantee` is active
+/// (its pairs passed the storage check of the recovery enrollment
+/// `enrollment_id`): the grant that lets `grantee` publish the epoch after
+/// `anchor` (the kit's verified anchor, at the current head). The kit must
+/// be one of the anchor's recoverers.
+///
+/// # Errors
+///
+/// [`Error::Sync`] if the kit is not a recoverer of `anchor`, or the grantee
+/// is the kit or another recoverer.
+pub fn grant_recovery<R: RngCore + CryptoRng>(
+  kit: &DeviceKey,
+  anchor: &TrustAnchor,
+  grantee: PublicKey,
+  enrollment_id: [u8; 32],
+  rng: &mut R,
+) -> Result<RecoveryGrant> {
+  let grantor = kit.public_key();
+  if !anchor.authority.recoverers.contains(&grantor) {
+    return Err(Error::Sync("only a recoverer of the anchor grants"));
+  }
+  if anchor.authority.recoverers.contains(&grantee) {
+    return Err(Error::Sync("a recoverer cannot be granted the right"));
+  }
+  let epoch = anchor
+    .epoch
+    .checked_add(1)
+    .ok_or(Error::Sync("epoch overflow"))?;
+  let digest = grant_digest(
+    &anchor.account,
+    epoch,
+    &anchor.head,
+    grantor,
+    grantee,
+    &enrollment_id,
+  );
+  let sig = kit.sign_digest(&DeviceKeyMessage::recovery_grant(digest), rng)?;
+  Ok(RecoveryGrant {
+    account: anchor.account,
+    epoch,
+    base: anchor.head.clone(),
+    grantor,
+    grantee,
+    enrollment_id,
+    sig,
+  })
+}
+
+impl RecoveryGrant {
+  /// The device it lets publish.
+  pub const fn grantee(&self) -> PublicKey {
+    self.grantee
+  }
+
+  fn write_body(&self, w: &mut Writer) {
+    w.bytes(&self.grantor.to_bytes());
+    w.bytes(&self.grantee.to_bytes());
+    w.bytes(&self.enrollment_id);
+    w.bytes(&self.sig);
+  }
+
+  /// The reader's check: this grant is for the checkpoint's account, epoch
+  /// and base, names its author, and is signed by a recoverer of the
+  /// previous checkpoint who grants to a key that is not a recoverer.
+  fn check(
+    &self,
+    account: &[u8; 32],
+    info: &CheckpointInfo,
+    author: PublicKey,
+    recoverers: &[PublicKey],
+  ) -> Result<()> {
+    const BAD: Error = Error::Sync("recovery grant does not authorize this author");
+    if !bool::from(self.account.ct_eq(account))
+      || self.epoch != info.epoch
+      || self.base != info.base
+      || self.grantee != author
+      || !recoverers.contains(&self.grantor)
+      || recoverers.contains(&self.grantee)
+    {
+      return Err(BAD);
+    }
+    let digest = grant_digest(
+      &self.account,
+      self.epoch,
+      &self.base,
+      self.grantor,
+      self.grantee,
+      &self.enrollment_id,
+    );
+    device_key::verify_digest(self.grantor, &digest, &self.sig).map_err(|_| BAD)
+  }
+}
+
+impl crate::wire::Wire for RecoveryGrant {
+  const KIND: Kind = Kind::RecoveryGrant;
+  const MAX_LEN: usize = HEADER_LEN + 32 + 8 + 8 + 32 + GRANT_BODY_LEN;
+
+  fn write(&self, w: &mut Writer) -> Result<()> {
+    w.bytes(&self.account);
+    w.u64(self.epoch);
+    w.u64(self.base.seq);
+    w.bytes(&self.base.hash.to_bytes());
+    self.write_body(w);
+    Ok(())
+  }
+
+  fn read(r: &mut Reader<'_>) -> Result<Self> {
+    let account: [u8; 32] = r.array()?;
+    let epoch = r.u64()?;
+    let seq = r.u64()?;
+    let hash: [u8; 32] = r.array()?;
+    Ok(Self {
+      account,
+      epoch,
+      base: SyncHead {
+        seq,
+        hash: Hex32::from_bytes(&hash),
+      },
+      grantor: r.public_key()?,
+      grantee: r.public_key()?,
+      enrollment_id: r.array()?,
+      sig: r.array()?,
+    })
+  }
 }
 
 /// Unpadded base64url characters of `bytes` bytes.
@@ -629,6 +827,13 @@ pub struct CheckpointDraft<'a> {
   /// cannot open this epoch can still follow who may author the next
   /// ([`TrustAnchor::follow`]).
   pub publishers: &'a [PublicKey],
+  /// The members that are recovery kits allowed to grant the publishing
+  /// right to a device they recover ([`grant_recovery`]); may be empty.
+  /// Public like `publishers`, disjoint from them.
+  pub recoverers: &'a [PublicKey],
+  /// The grant this checkpoint is published under, when its author is a
+  /// device recovered by a kit and not one of the previous publishers.
+  pub grant: Option<&'a RecoveryGrant>,
   /// The head it is taken at.
   pub base: &'a SyncHead,
   /// The publishing attempt (random, [`new_candidate`]).
@@ -651,6 +856,8 @@ impl std::fmt::Debug for CheckpointDraft<'_> {
       .field("member_version", &self.member_version)
       .field("members", &self.members.len())
       .field("publishers", &self.publishers.len())
+      .field("recoverers", &self.recoverers.len())
+      .field("grant", &self.grant.is_some())
       .field("base", self.base)
       .field("provisional", &self.provisional.len())
       .field("carried_tags", &self.carried_tags.len())
@@ -805,7 +1012,7 @@ pub struct SealedCheckpoint {
   member_version: u64,
   base: SyncHead,
   candidate: CandidateId,
-  publishers: Vec<PublicKey>,
+  authority: Authority,
 }
 
 impl SealedCheckpoint {
@@ -815,7 +1022,7 @@ impl SealedCheckpoint {
       account: self.keys.account,
       epoch: self.keys.epoch,
       head: head_of(&self.header),
-      publishers: self.publishers.clone(),
+      authority: self.authority.clone(),
     }
   }
 
@@ -867,9 +1074,25 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     return Err(Error::Sync("member count"));
   }
   check_member(&members, author.public_key())?;
-  let publishers = normalized_publishers(draft.publishers)?;
-  if publishers.iter().any(|p| !members.contains(p)) {
-    return Err(Error::Sync("a publisher is not a member"));
+  let publishers = normalized_keys(draft.publishers, 1, MAX_PUBLISHERS)?;
+  let recoverers = normalized_keys(draft.recoverers, 0, MAX_RECOVERERS)?;
+  if publishers
+    .iter()
+    .chain(&recoverers)
+    .any(|p| !members.contains(p))
+  {
+    return Err(Error::Sync("a publisher or recoverer is not a member"));
+  }
+  if publishers.iter().any(|p| recoverers.contains(p)) {
+    return Err(Error::Sync("a recoverer cannot publish"));
+  }
+  if let Some(g) = draft.grant
+    && (!bool::from(g.account.ct_eq(&account))
+      || g.epoch != epoch
+      || g.base != *draft.base
+      || g.grantee != author.public_key())
+  {
+    return Err(Error::Sync("the grant is not for this checkpoint"));
   }
   if draft.provisional.len() > MAX_PROVISIONAL
     || draft
@@ -925,11 +1148,21 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     let sealed = nip44::seal_raw(&key, &body, &nonce).map_err(|_| Error::Sync("encryption"))?;
     let mut w = Writer::new(
       Kind::CheckpointData,
-      HEADER_LEN + 2 + 32 * publishers.len() + sealed.len(),
+      HEADER_LEN
+        + 4
+        + 32 * (publishers.len() + recoverers.len())
+        + 1
+        + GRANT_BODY_LEN
+        + sealed.len(),
     );
-    w.u16(u16::try_from(publishers.len()).map_err(|_| Error::Sync("publisher count"))?);
-    for p in &publishers {
-      w.bytes(&p.to_bytes());
+    write_keys(&mut w, &publishers)?;
+    write_keys(&mut w, &recoverers)?;
+    match draft.grant {
+      Some(g) => {
+        w.u8(1);
+        g.write_body(&mut w);
+      }
+      None => w.u8(0),
     }
     w.bytes(&sealed);
     let ciphertext = w.finish();
@@ -1011,7 +1244,10 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
     member_version: draft.member_version,
     base: draft.base.clone(),
     candidate,
-    publishers,
+    authority: Authority {
+      publishers,
+      recoverers,
+    },
   })
 }
 
@@ -1058,14 +1294,14 @@ pub struct OpenedCheckpoint {
 /// same candidate.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckpointTrust<'a> {
-  /// Device keys whose checkpoint this device accepts: the members of the
-  /// previous epoch from this device's own verified log. A reader without
-  /// that history uses what it learned outside the server's answer: a new
-  /// device the sender of its pairing boxes (`channel::OpenedBundle::sender`,
-  /// authenticated by the QR code's secret), a recovery kit the key of the
-  /// device that made it (written in the kit file), the first device its
-  /// own key.
+  /// Device keys whose checkpoint this device accepts as authors (the
+  /// previous checkpoint's publishers). Readers should not assemble this
+  /// themselves: a [`TrustAnchor`] carries it from the last verified
+  /// checkpoint, and [`TrustAnchor::open`] uses it.
   pub authors: &'a [PublicKey],
+  /// Recovery kits whose [`RecoveryGrant`] makes another key an author
+  /// (the previous checkpoint's recoverers).
+  pub recoverers: &'a [PublicKey],
   /// The head this device has verified up to, if it has a log: the
   /// checkpoint must be taken exactly there (a stale or replayed
   /// candidate is refused). `None` for a reader starting from this
@@ -1078,16 +1314,12 @@ pub struct CheckpointTrust<'a> {
 enum BaseRule<'a> {
   Any,
   Exactly(&'a SyncHead),
-  AtOrAfter(&'a SyncHead),
 }
 
 fn check_base(rule: BaseRule<'_>, base: &SyncHead) -> Result<()> {
   let ok = match rule {
     BaseRule::Any => true,
     BaseRule::Exactly(known) => base == known,
-    BaseRule::AtOrAfter(known) => {
-      base.seq > known.seq || (base.seq == known.seq && base.hash == known.hash)
-    }
   };
   if ok {
     Ok(())
@@ -1101,7 +1333,7 @@ fn check_base(rule: BaseRule<'_>, base: &SyncHead) -> Result<()> {
 /// A checkpoint's public facts, checked without the epoch's keys.
 struct PublicCheckpoint {
   author: PublicKey,
-  publishers: Vec<PublicKey>,
+  authority: Authority,
   /// The parts' data, joined (the publisher list, then the ciphertext).
   data: Zeroizing<Vec<u8>>,
   /// Where the sealed body starts in `data`.
@@ -1115,7 +1347,7 @@ fn check_public(
   header: &SyncRecordHeader,
   info: &CheckpointInfo,
   parts: &[EpochPart],
-  authors: &[PublicKey],
+  previous: &Authority,
   base: BaseRule<'_>,
 ) -> Result<PublicCheckpoint> {
   // Sizes first.
@@ -1141,22 +1373,48 @@ fn check_public(
     return Err(Error::Sync("checkpoint is for another account"));
   }
   let author = public_key(&header.author_key)?;
-  if !authors.contains(&author) {
-    return Err(Error::Sync(
-      "checkpoint author is not trusted by this device",
-    ));
-  }
-  verify_header(header)?;
   let mut data = Zeroizing::new(Vec::with_capacity(total));
   for part in parts {
     data.extend_from_slice(&from_b64(&part.data, MAX_EPOCH_PART_BYTES)?);
   }
   let mut r = Reader::open(&data, Kind::CheckpointData, max_checkpoint_ciphertext())?;
-  let publishers = read_publishers(&mut r)?;
+  let publishers = read_keys(&mut r, 1, MAX_PUBLISHERS)?;
+  let recoverers = read_keys(&mut r, 0, MAX_RECOVERERS)?;
+  if publishers.iter().any(|p| recoverers.contains(p)) {
+    return Err(Error::Sync("a recoverer cannot publish"));
+  }
+  let grant = if r.bool()? {
+    Some(RecoveryGrant {
+      account: *account,
+      epoch: info.epoch,
+      base: info.base.clone(),
+      grantor: r.public_key()?,
+      grantee: r.public_key()?,
+      enrollment_id: r.array()?,
+      sig: r.array()?,
+    })
+  } else {
+    None
+  };
   let sealed_at = data.len() - r.remaining();
+  // Who may author it: a previous publisher, or the device a previous
+  // recoverer granted it to.
+  let authorized = previous.publishers.contains(&author)
+    || grant
+      .as_ref()
+      .is_some_and(|g| g.check(account, info, author, &previous.recoverers).is_ok());
+  if !authorized {
+    return Err(Error::Sync(
+      "checkpoint author is not trusted by this device",
+    ));
+  }
+  verify_header(header)?;
   Ok(PublicCheckpoint {
     author,
-    publishers,
+    authority: Authority {
+      publishers,
+      recoverers,
+    },
     data,
     sealed_at,
   })
@@ -1198,7 +1456,10 @@ pub fn open_checkpoint(
     info,
     parts,
     wraps,
-    trust.authors,
+    &Authority {
+      publishers: trust.authors.to_vec(),
+      recoverers: trust.recoverers.to_vec(),
+    },
     base,
   )
 }
@@ -1211,7 +1472,7 @@ fn open_with(
   info: &CheckpointInfo,
   parts: &[EpochPart],
   wraps: &[SyncKeyWrap],
-  authors: &[PublicKey],
+  previous: &Authority,
   base: BaseRule<'_>,
 ) -> Result<OpenedCheckpoint> {
   if u32::try_from(wraps.len()).ok() != Some(info.wrap_count) {
@@ -1223,7 +1484,7 @@ fn open_with(
   {
     return Err(Error::Sync("wrap exceeds the limits"));
   }
-  let public = check_public(account, header, info, parts, authors, base)?;
+  let public = check_public(account, header, info, parts, previous, base)?;
   let author = public.author;
   // The wraps: one per recipient, this epoch, all sealed by the author.
   let mut recipients = Vec::with_capacity(wraps.len());
@@ -1267,8 +1528,14 @@ fn open_with(
   }
   check_member(&body.members, own.public_key())?;
   check_member(&body.members, author)?;
-  if public.publishers.iter().any(|p| !body.members.contains(p)) {
-    return Err(Error::Sync("a publisher is not a member"));
+  if public
+    .authority
+    .publishers
+    .iter()
+    .chain(&public.authority.recoverers)
+    .any(|p| !body.members.contains(p))
+  {
+    return Err(Error::Sync("a publisher or recoverer is not a member"));
   }
   let carried_tags = parts
     .iter()
@@ -1280,14 +1547,14 @@ fn open_with(
       account: *account,
       epoch: info.epoch,
       head: head.clone(),
-      publishers: public.publishers.clone(),
+      authority: public.authority.clone(),
     },
     keys,
     author,
     body,
     carried_tags,
     head,
-    publishers: public.publishers,
+    publishers: public.authority.publishers,
   })
 }
 
@@ -1309,22 +1576,28 @@ fn open_with(
 ///   authenticated by the QR code's secret; [`crate::channel::OpenedBundle::anchor`]).
 ///   A kit keeps it in its file.
 ///
-/// From an anchor, the reader walks every checkpoint after it in order
-/// (epoch + 1 each time): [`TrustAnchor::open`] for an epoch it is a member
-/// of, [`TrustAnchor::follow`] (public data only) for one it is not (an
+/// From an anchor, the reader walks the log in order: the ordinary records
+/// of the epoch with [`TrustAnchor::extend`] (headers only: chain and
+/// signatures), then the next checkpoint (epoch + 1, taken at exactly the
+/// extended head) with [`TrustAnchor::open`] for an epoch it is a member of
+/// or [`TrustAnchor::follow`] (public data only) for one it is not (an
 /// epoch published before it joined). Each checkpoint must be authored by
-/// a publisher of the previous one, so a key that only reads (a kit) or a
-/// device removed from the publishers is never accepted as an author, and
-/// a skipped checkpoint is refused.
+/// a publisher of the previous one, or by the device a recoverer of the
+/// previous one recovered and granted ([`RecoveryGrant`], after every
+/// browser was lost). A key that only reads (a kit) or a device removed
+/// from the publishers is never accepted as an author, a skipped
+/// checkpoint is refused, and a checkpoint on another history than the
+/// one the reader verified is refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustAnchor {
   account: [u8; 32],
   epoch: u64,
   head: SyncHead,
-  publishers: Vec<PublicKey>,
+  authority: Authority,
 }
 
-const ANCHOR_MAX_LEN: usize = HEADER_LEN + 32 + 8 + 8 + 32 + PUBLISHERS_MAX_LEN;
+const ANCHOR_MAX_LEN: usize =
+  HEADER_LEN + 32 + 8 + 8 + 32 + PUBLISHERS_MAX_LEN + RECOVERERS_MAX_LEN;
 
 impl TrustAnchor {
   /// The first device's anchor, before the first epoch: the empty log, and
@@ -1337,7 +1610,10 @@ impl TrustAnchor {
         seq: 0,
         hash: Hex32::from_bytes(&[0; 32]),
       },
-      publishers: vec![device],
+      authority: Authority {
+        publishers: vec![device],
+        recoverers: Vec::new(),
+      },
     }
   }
 
@@ -1351,14 +1627,54 @@ impl TrustAnchor {
     self.epoch
   }
 
-  /// The head after the last verified checkpoint.
+  /// The last verified head: after the last checkpoint, or after the
+  /// records [`TrustAnchor::extend`] verified since.
   pub const fn head(&self) -> &SyncHead {
     &self.head
   }
 
   /// Who may author the next checkpoint.
   pub fn publishers(&self) -> &[PublicKey] {
-    &self.publishers
+    &self.authority.publishers
+  }
+
+  /// Which recovery kits may grant the right to author it.
+  pub fn recoverers(&self) -> &[PublicKey] {
+    &self.authority.recoverers
+  }
+
+  /// Moves the anchor's head over ordinary records of its epoch, in order,
+  /// from the read API's headers (no keys needed): each one the next
+  /// `seq`, chained by `prev_hash` to the head before it, of this account
+  /// and epoch, within the writer's tag limit, and signed by its author
+  /// (one of `members` when the reader knows them, e.g. from the
+  /// checkpoint it opened). The next checkpoint must then be taken at
+  /// exactly the new head, so a checkpoint on another history is refused.
+  ///
+  /// # Errors
+  ///
+  /// [`Error::Sync`], [`Error::InvalidSignature`] on the first mismatch.
+  pub fn extend(
+    &self,
+    headers: &[SyncRecordHeader],
+    members: Option<&[PublicKey]>,
+  ) -> Result<Self> {
+    let mut head = self.head.clone();
+    for h in headers {
+      if !bool::from(h.account_id.to_bytes().ct_eq(&self.account)) || h.epoch != self.epoch {
+        return Err(Error::Sync("record is not of this anchor's epoch"));
+      }
+      check_chain(&head, h)?;
+      if let Some(members) = members {
+        check_member(members, public_key(&h.author_key)?)?;
+      }
+      verify_header(h)?;
+      head = head_of(h);
+    }
+    Ok(Self {
+      head,
+      ..self.clone()
+    })
   }
 
   fn check_next(&self, info: &CheckpointInfo) -> Result<()> {
@@ -1369,9 +1685,10 @@ impl TrustAnchor {
   }
 
   /// Follows a checkpoint this device cannot open (it is not a member of
-  /// that epoch) from its public data only: the next epoch, taken at or
-  /// after this anchor's head, by one of its publishers, with a valid
-  /// signature over all parts. Returns the next anchor.
+  /// that epoch) from its public data only: the next epoch, taken at
+  /// exactly this anchor's head (extend it over the records in between
+  /// first), by one of its publishers or under a recoverer's grant, with a
+  /// valid signature over all parts. Returns the next anchor.
   ///
   /// # Errors
   ///
@@ -1388,21 +1705,22 @@ impl TrustAnchor {
       header,
       info,
       parts,
-      &self.publishers,
-      BaseRule::AtOrAfter(&self.head),
+      &self.authority,
+      BaseRule::Exactly(&self.head),
     )?;
     Ok(Self {
       account: self.account,
       epoch: info.epoch,
       head: head_of(header),
-      publishers: public.publishers,
+      authority: public.authority,
     })
   }
 
   /// Opens the next checkpoint (an epoch this device is a member of) as
   /// [`open_checkpoint`] does, with the author among this anchor's
-  /// publishers and the base at or after its head. The result carries the
-  /// next anchor ([`OpenedCheckpoint::anchor`]).
+  /// publishers (or granted by one of its recoverers) and the base exactly
+  /// its head. The result carries the next anchor
+  /// ([`OpenedCheckpoint::anchor`]).
   ///
   /// # Errors
   ///
@@ -1424,8 +1742,8 @@ impl TrustAnchor {
       info,
       parts,
       wraps,
-      &self.publishers,
-      BaseRule::AtOrAfter(&self.head),
+      &self.authority,
+      BaseRule::Exactly(&self.head),
     )
   }
 }
@@ -1439,11 +1757,8 @@ impl crate::wire::Wire for TrustAnchor {
     w.u64(self.epoch);
     w.u64(self.head.seq);
     w.bytes(&self.head.hash.to_bytes());
-    w.u16(u16::try_from(self.publishers.len()).map_err(|_| Error::Sync("publisher count"))?);
-    for p in &self.publishers {
-      w.bytes(&p.to_bytes());
-    }
-    Ok(())
+    write_keys(w, &self.authority.publishers)?;
+    write_keys(w, &self.authority.recoverers)
   }
 
   fn read(r: &mut Reader<'_>) -> Result<Self> {
@@ -1458,7 +1773,10 @@ impl crate::wire::Wire for TrustAnchor {
         seq,
         hash: Hex32::from_bytes(&hash),
       },
-      publishers: read_publishers(r)?,
+      authority: Authority {
+        publishers: read_keys(r, 1, MAX_PUBLISHERS)?,
+        recoverers: read_keys(r, 0, MAX_RECOVERERS)?,
+      },
     })
   }
 }

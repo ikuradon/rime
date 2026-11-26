@@ -301,6 +301,9 @@ pub struct PairingSession {
   device_key: PublicKey,
   secret: PairingSecret,
   accepted: Vec<Accepted>,
+  /// The anchor kept for this pairing: the most advanced one seen, so a
+  /// late or resent box never moves it back.
+  anchor: Option<TrustAnchor>,
 }
 
 impl std::fmt::Debug for PairingSession {
@@ -319,6 +322,7 @@ impl PairingSession {
       device_key: device_key.public_key(),
       secret: PairingSecret::generate(rng),
       accepted: Vec::new(),
+      anchor: None,
     }
   }
 
@@ -381,6 +385,7 @@ impl PairingSession {
         return Err(Error::Channel("one enrollment per key in a pairing"));
       }
     }
+    let kept = self.next_anchor(anchor)?;
     let from_server = ServerToNewDevice::from_bytes(from_server)?;
     let share = new_device_finish(&ctx, from_old, from_server)?;
     match self.accepted.iter().find(|a| a.ctx.purpose == purpose) {
@@ -401,7 +406,31 @@ impl PairingSession {
       share,
       context: ctx,
       sender,
-      anchor,
+      anchor: self.anchor.insert(kept).clone(),
     })
+  }
+
+  /// The anchor this pairing keeps: the box's if it is further along
+  /// (epoch, then head) than the one kept so far, else the kept one. Two
+  /// different anchors at the same place are refused.
+  fn next_anchor(&self, offered: TrustAnchor) -> Result<TrustAnchor> {
+    let Some(kept) = &self.anchor else {
+      return Ok(offered);
+    };
+    let place = |a: &TrustAnchor| (a.epoch(), a.head().seq);
+    match place(&offered).cmp(&place(kept)) {
+      std::cmp::Ordering::Greater => Ok(offered),
+      std::cmp::Ordering::Less => Ok(kept.clone()),
+      std::cmp::Ordering::Equal if offered == *kept => Ok(offered),
+      std::cmp::Ordering::Equal => Err(Error::Channel(
+        "two different anchors at the same place in one pairing",
+      )),
+    }
+  }
+
+  /// The anchor kept for this pairing so far (store it with the shares; a
+  /// kit writes it into its file).
+  pub const fn anchor(&self) -> Option<&TrustAnchor> {
+    self.anchor.as_ref()
   }
 }
