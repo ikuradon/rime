@@ -512,6 +512,18 @@ async fn old_main_cannot_rewind_revocation_nonce_log_ownership_transfer_or_list(
   let first = sync::stage_publish(&app, &author, &epoch, NOW).await;
   let probe = LeaseProbe::start(&files, &store, &app, &author, true).await;
   let intent = probe.response_intent();
+  let local_path = files.data().join("local.db");
+  let has_secret_nonce = || {
+    Connection::open(&local_path)
+      .unwrap()
+      .query_row(
+        "SELECT EXISTS (SELECT 1 FROM secret_nonces WHERE id = ?1)",
+        [intent.round],
+        |row| row.get::<_, bool>(0),
+      )
+      .unwrap()
+  };
+  assert!(has_secret_nonce());
   let backup = files.root.join("before-security-writes.db");
   store.backup(backup.clone(), NOW).await.unwrap();
   assert!(matches!(
@@ -520,6 +532,7 @@ async fn old_main_cannot_rewind_revocation_nonce_log_ownership_transfer_or_list(
       .await,
     Ok(SigningStart::Ready(..))
   ));
+  assert!(!has_secret_nonce());
   let tag = random();
   let record = sync::record(&author, &epoch.keys, &first, &[tag]);
   assert_eq!(
@@ -560,6 +573,14 @@ async fn old_main_cannot_rewind_revocation_nonce_log_ownership_transfer_or_list(
 
   let db_file = files.data().join("main.db");
   fs::copy(backup, &db_file).unwrap();
+  let backed_up_reference: bool = sql(&files)
+    .query_row(
+      "SELECT EXISTS (SELECT 1 FROM nonce_refs WHERE nonce_id = ?1 AND consumed = 0)",
+      [intent.round],
+      |row| row.get(0),
+    )
+    .unwrap();
+  assert!(backed_up_reference);
   let store = files.store();
   let app = files.app(store.clone(), ORIGIN, Registration::Open);
   let fetch = "/v1/sync/records/after/0";
@@ -603,7 +624,7 @@ async fn old_main_cannot_rewind_revocation_nonce_log_ownership_transfer_or_list(
       .await,
     Err(JobError::Unavailable)
   ));
-  let local = Connection::open(files.data().join("local.db")).unwrap();
+  let local = Connection::open(&local_path).unwrap();
   let ratchet: (u64, Vec<u8>) = local
     .query_row(
       "SELECT version, value FROM counters WHERE subject = ?1 AND kind = 5",
@@ -613,6 +634,7 @@ async fn old_main_cannot_rewind_revocation_nonce_log_ownership_transfer_or_list(
     .unwrap();
   let committed = head_of(&record.record.header);
   assert_eq!(ratchet, (committed.seq, committed.hash.to_bytes().to_vec()));
+  assert!(!has_secret_nonce());
   assert_eq!(row_count(&local, "SELECT count(*) FROM secret_nonces"), 0);
   assert_eq!(
     row_count(&sql(&files), "SELECT count(*) FROM nonce_refs"),
