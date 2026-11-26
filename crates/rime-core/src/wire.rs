@@ -99,6 +99,17 @@ pub enum Kind {
   SyncKeyWrap = 64,
   /// `sync`: a record's or checkpoint's ciphertext (opaque).
   SyncRecord = 65,
+  /// `sync`: a decrypted checkpoint (inside the ciphertext).
+  CheckpointBody = 66,
+  /// `sync`: a checkpoint's data (public publishers, then the ciphertext).
+  CheckpointData = 67,
+  /// `sync::TrustAnchor` (public; kept by a device, sent in pairing).
+  TrustAnchor = 68,
+  /// `sync::RecoveryGrant` (public).
+  RecoveryGrant = 69,
+  /// `channel`: the plaintext of a pairing box (`ForNewDevice` and the
+  /// sender's trust anchor).
+  PairingBundle = 17,
 }
 
 /// A message with a fixed binary encoding.
@@ -253,6 +264,11 @@ impl<'a> Reader<'a> {
     Ok(Self { rest })
   }
 
+  /// A reader over bytes without a header (an inner, fixed layout).
+  pub(crate) const fn raw(bytes: &'a [u8]) -> Self {
+    Self { rest: bytes }
+  }
+
   pub(crate) fn finish(self) -> Result<()> {
     if self.rest.is_empty() {
       Ok(())
@@ -363,21 +379,34 @@ fn canonical(got: &[u8], again: &[u8]) -> Result<()> {
   }
 }
 
-/// The largest FROST blob we accept for a DKG package of a 2-of-2 pair
-/// (round 1: two coefficient commitments and a proof of knowledge; round 2:
-/// one scalar), with room for FROST's own header.
-const MAX_FROST_BLOB: usize = 512;
+/// Exact length of FROST's encoding of a 2-of-2 round-1 package: FROST's
+/// header (5), the coefficient count (1, = 2), two commitments (2 × 33) and
+/// the proof of knowledge (33 + 32). Checked before FROST decodes it, so
+/// the number of coefficients is bounded before anything is allocated.
+pub(crate) const ROUND1_BLOB_LEN: usize = 5 + 1 + 2 * 33 + 33 + 32;
+/// Exact length of FROST's encoding of a round-2 package: header and one
+/// scalar.
+pub(crate) const ROUND2_BLOB_LEN: usize = 5 + 32;
+
+fn exact_blob<'a>(r: &mut Reader<'a>, len: usize) -> Result<&'a [u8]> {
+  let blob = r.blob(len)?;
+  if blob.len() == len {
+    Ok(blob)
+  } else {
+    Err(Error::Encoding("not a 2-of-2 DKG package"))
+  }
+}
 
 impl Wire for Round1Package {
   const KIND: Kind = Kind::DkgRound1;
-  const MAX_LEN: usize = HEADER_LEN + 2 + MAX_FROST_BLOB;
+  const MAX_LEN: usize = HEADER_LEN + 2 + ROUND1_BLOB_LEN;
 
   fn write(&self, w: &mut Writer) -> Result<()> {
     w.blob(&self.serialize()?)
   }
 
   fn read(r: &mut Reader<'_>) -> Result<Self> {
-    let blob = r.blob(MAX_FROST_BLOB)?;
+    let blob = exact_blob(r, ROUND1_BLOB_LEN)?;
     let package = Self::deserialize(blob)?;
     if package.commitment().coefficients().len() != 2 {
       return Err(Error::Encoding("a 2-of-2 commitment has two coefficients"));
@@ -389,7 +418,7 @@ impl Wire for Round1Package {
 
 impl Wire for Round2Package {
   const KIND: Kind = Kind::DkgRound2;
-  const MAX_LEN: usize = HEADER_LEN + 2 + MAX_FROST_BLOB;
+  const MAX_LEN: usize = HEADER_LEN + 2 + ROUND2_BLOB_LEN;
 
   fn write(&self, w: &mut Writer) -> Result<()> {
     let blob = Zeroizing::new(self.serialize()?);
@@ -397,7 +426,7 @@ impl Wire for Round2Package {
   }
 
   fn read(r: &mut Reader<'_>) -> Result<Self> {
-    let blob = r.blob(MAX_FROST_BLOB)?;
+    let blob = exact_blob(r, ROUND2_BLOB_LEN)?;
     let package = Self::deserialize(blob)?;
     canonical(blob, &Zeroizing::new(package.serialize()?))?;
     Ok(package)

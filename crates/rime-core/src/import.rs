@@ -32,11 +32,26 @@
 //! every secret value this module names; compiler temporaries and copies
 //! inside `k256`, FROST and bech32 are not (best effort).
 //!
+//! **Takeover proof** ([`TakeoverProof`], `docs/architecture.md` 4.2): while
+//! the key is on the device, [`import_nsec`] also makes a proof of
+//! knowledge of A's secret (serai `dleq` with the one generator `G`, i.e. a
+//! Schnorr proof with a Blake2b transcript, label `rime/import/v1/takeover`)
+//! bound to the server's origin, the account, the enrollment id, the import
+//! context's digest and an expiry. If A turns out to be active in another
+//! account, the device sends it to ask for a transfer. **It is not a BIP-340
+//! signature**: its challenge is the transcript's, not
+//! `BIP0340/challenge`, and its encoding has its own header and length. The
+//! cooperative signing of A's pairs (`sign_event_id`, `sign_event`) only
+//! makes BIP-340 signatures, so whoever can steer an existing pair of A
+//! still cannot make this proof: it needs the whole secret.
+//!
 //! **Limit:** whoever knew the `nsec` before the import still knows it. They
 //! can sign as A and decrypt A's messages without Rime, forever. The import
 //! does not make a leaked key safe; the UI must say so (see
 //! `docs/crypto-spike.md`).
 
+use dleq::DLEqProof;
+use flexible_transcript::{RecommendedTranscript, Transcript};
 use k256::elliptic_curve::Field;
 use k256::{ProjectivePoint, Scalar};
 use rand_core::{CryptoRng, RngCore};
@@ -48,6 +63,7 @@ use crate::point;
 use crate::reshare::ServerEnrollment;
 use crate::share::{KeyPurpose, PairShare, PublicKey, Role};
 use crate::storage_check::EnrollmentBinding;
+use crate::wire::{self, HEADER_LEN, Kind, Reader, Wire, Writer};
 
 /// NIP-19 prefix of a secret key.
 const NSEC_HRP: &str = "nsec";
@@ -119,6 +135,81 @@ pub struct NsecImport {
   pub device: PairShare,
   /// The server's share, for the server only.
   pub for_server: ForServerImport,
+  /// Proof that this device knew A's secret, for a transfer if A is active
+  /// in another account (`TakeoverRequest`). Public; keep it until the
+  /// import is active or `expires_at` passes.
+  pub takeover: TakeoverProof,
+}
+
+/// Proof of knowledge of A's secret key for a transfer of A to this
+/// import's account (see the module docs: not a BIP-340 signature).
+#[derive(Clone, Debug)]
+pub struct TakeoverProof {
+  proof: DLEqProof<ProjectivePoint>,
+}
+
+fn takeover_transcript(
+  origin: &str,
+  ctx: &ImportContext,
+  expires_at: u64,
+) -> Result<RecommendedTranscript> {
+  let a = ctx.group_key.point()?;
+  let mut t = RecommendedTranscript::new(b"rime/import/v1/takeover");
+  t.append_message(b"origin", origin.as_bytes());
+  t.append_message(b"account", ctx.account);
+  t.append_message(b"enrollment_id", ctx.enrollment_id);
+  t.append_message(b"context", ctx.digest());
+  t.append_message(b"expires_at", expires_at.to_be_bytes());
+  t.append_message(b"user_key", point::encode_point(&a)?);
+  Ok(t)
+}
+
+fn check_origin(origin: &str) -> Result<()> {
+  rime_api::auth::check_origin(origin).map_err(|_| Error::Takeover("not a canonical origin"))
+}
+
+impl TakeoverProof {
+  /// Checks the proof for a transfer of `ctx.group_key` (A) into
+  /// `ctx.account` through enrollment `ctx.enrollment_id`, asked at the
+  /// server whose configured public origin is `origin`, valid until
+  /// `expires_at` (inclusive) and checked at `now`. The server also bounds
+  /// `expires_at` (how far ahead it accepts) by its own policy.
+  ///
+  /// # Errors
+  ///
+  /// [`Error::Takeover`] if the proof has expired, the origin is not
+  /// canonical, or the proof does not verify for exactly these values.
+  pub fn verify(&self, origin: &str, ctx: &ImportContext, expires_at: u64, now: u64) -> Result<()> {
+    check_origin(origin)?;
+    if now > expires_at {
+      return Err(Error::Takeover("expired"));
+    }
+    let a = ctx.group_key.point()?;
+    self
+      .proof
+      .verify(
+        &mut takeover_transcript(origin, ctx, expires_at)?,
+        &[ProjectivePoint::GENERATOR],
+        &[a],
+      )
+      .map_err(|_| Error::Takeover("proof does not verify"))
+  }
+}
+
+impl Wire for TakeoverProof {
+  const KIND: Kind = Kind::TakeoverProof;
+  const MAX_LEN: usize = HEADER_LEN + 64;
+
+  fn write(&self, w: &mut Writer) -> Result<()> {
+    w.bytes(&self.proof.serialize());
+    Ok(())
+  }
+
+  fn read(r: &mut Reader<'_>) -> Result<Self> {
+    Ok(Self {
+      proof: wire::read_proof(r)?,
+    })
+  }
 }
 
 /// Decodes a NIP-19 `nsec` into the secret scalar. Rejects anything but a
@@ -164,7 +255,9 @@ fn decode_nsec(nsec: &str) -> Result<Zeroizing<Scalar>> {
 /// or `Debug` output.
 ///
 /// `account` and `enrollment_id` are the ones the server issued for this
-/// import.
+/// import; `origin` is the server's public origin (as in
+/// `rime_api::PairingInvite::server`) and `expires_at` the end of the
+/// takeover proof's validity (see [`TakeoverProof`]).
 ///
 /// The input must be the `nsec` alone (no surrounding whitespace); upper
 /// case is accepted as Bech32 allows, mixed case is not.
@@ -195,7 +288,7 @@ fn decode_nsec(nsec: &str) -> Result<Zeroizing<Scalar>> {
 ///
 /// [`Error::Nsec`] if the string is not a valid `nsec` (wrong prefix,
 /// checksum, length or padding; a zero scalar or one not below the curve
-/// order).
+/// order); [`Error::Takeover`] if `origin` is not a canonical origin.
 #[allow(
   clippy::op_ref,
   reason = "secret scalars are multiplied by reference so no by-value copy is passed"
@@ -204,8 +297,11 @@ pub fn import_nsec<R: RngCore + CryptoRng>(
   nsec: Zeroizing<String>,
   account: [u8; 32],
   enrollment_id: [u8; 32],
+  origin: &str,
+  expires_at: u64,
   rng: &mut R,
 ) -> Result<NsecImport> {
+  check_origin(origin)?;
   let mut x = decode_nsec(&nsec)?;
   drop(nsec);
   let g = ProjectivePoint::GENERATOR;
@@ -218,6 +314,21 @@ pub fn import_nsec<R: RngCore + CryptoRng>(
     *x = x.negate();
   }
   let group = g * &*x;
+  // The takeover proof, while the whole secret is here (it is A's: `x` is
+  // already the even-y secret).
+  let ctx_for_proof = ImportContext {
+    account,
+    enrollment_id,
+    group_key: npub,
+  };
+  let takeover = TakeoverProof {
+    proof: DLEqProof::prove(
+      rng,
+      &mut takeover_transcript(origin, &ctx_for_proof, expires_at)?,
+      &[g],
+      &x,
+    ),
+  };
   let device_secret = Zeroizing::new(Scalar::random(&mut *rng));
   let mut server_secret = Zeroizing::new(device_secret.double());
   *server_secret -= &*x;
@@ -246,6 +357,7 @@ pub fn import_nsec<R: RngCore + CryptoRng>(
     group_key: npub,
   };
   Ok(NsecImport {
+    takeover,
     for_server: ForServerImport {
       ctx: context.clone(),
       secret: server_secret,

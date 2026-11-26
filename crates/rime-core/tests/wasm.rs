@@ -216,6 +216,8 @@ fn import_an_nsec_and_add_a_device() {
     rime_core::Zeroizing::new(nsec),
     [1; 32],
     [3; 32],
+    "https://rime.example",
+    1_790_000_000,
     &mut OsRng,
   )
   .unwrap();
@@ -356,4 +358,120 @@ fn device_keys_boxes_and_persisted_nonces() {
   let signed =
     rime_core::verify_signature(&event, device.share.public_key(), event.id(), sig).unwrap();
   assert!(bip340_ok(&signed));
+}
+
+#[wasm_bindgen_test]
+#[allow(clippy::too_many_lines, reason = "one flow, step by step")]
+fn permission_log_and_takeover_proof() {
+  use rime_core::wire::Wire;
+  use rime_core::{device_key::DeviceKey, sync};
+
+  let account = [4; 32];
+  let d1 = DeviceKey::generate(&mut OsRng);
+  let d2 = DeviceKey::generate(&mut OsRng);
+  let base = rime_api::SyncHead {
+    seq: 0,
+    hash: rime_api::Hex32::from_bytes(&[0; 32]),
+  };
+  let keys = sync::EpochKeys::generate(account, 1, &mut OsRng);
+  // The window's tags, made with the new epoch's keys.
+  let tags = [
+    keys.request_tag(d1.public_key(), "r1"),
+    keys.secret_tag(b"s"),
+  ];
+  let sealed = sync::seal_checkpoint(
+    &d1,
+    keys,
+    &sync::CheckpointDraft {
+      member_version: 1,
+      members: &[d1.public_key(), d2.public_key()],
+      publishers: &[d1.public_key(), d2.public_key()],
+      recoverers: &[],
+      grant: None,
+      base: &base,
+      candidate: sync::new_candidate(&mut OsRng),
+      created_at: 0,
+      provisional: &[],
+      state: b"state",
+      carried_tags: &tags,
+    },
+    &mut OsRng,
+  )
+  .unwrap();
+  let publish = sealed.publish([5; 32]);
+  let info = rime_api::CheckpointInfo {
+    epoch: publish.epoch,
+    member_version: publish.member_version,
+    base: publish.base,
+    candidate: publish.candidate,
+    part_count: publish.part_count,
+    wrap_count: publish.wrap_count,
+    wraps_root: publish.wraps_root,
+  };
+  let opened = sync::open_checkpoint(
+    &d2,
+    &account,
+    &sealed.header,
+    &info,
+    &sealed.parts,
+    &sealed.wraps,
+    &sync::CheckpointTrust {
+      authors: &[d1.public_key()],
+      recoverers: &[],
+      known_head: Some(&base),
+    },
+  )
+  .unwrap();
+  assert_eq!(opened.body.state.as_slice(), b"state");
+  // The reader makes the same tags from the same inputs with its keys.
+  assert_eq!(
+    opened.carried_tags,
+    [
+      opened.keys.request_tag(d1.public_key(), "r1"),
+      opened.keys.secret_tag(b"s")
+    ]
+  );
+  let record = sync::seal_record(
+    &d2,
+    &opened.keys,
+    &sync::RecordDraft {
+      after: &opened.head,
+      created_at: 1,
+      unique_tags: vec![opened.keys.request_tag(d1.public_key(), "r")],
+      plaintext: b"logout C",
+    },
+    &mut OsRng,
+  )
+  .unwrap();
+  sync::verify_header(&record.header).unwrap();
+  let read = sync::open_record(&sealed.keys, &opened.head, &opened.body.members, &record).unwrap();
+  assert_eq!(read.plaintext.as_slice(), b"logout C");
+
+  // The takeover proof.
+  let secret = Scalar::random(&mut OsRng);
+  let mut nsec = String::new();
+  bech32::encode_lower_to_fmt::<bech32::Bech32, _>(
+    &mut nsec,
+    bech32::Hrp::parse("nsec").unwrap(),
+    &secret.to_bytes(),
+  )
+  .unwrap();
+  let imported = import::import_nsec(
+    rime_core::Zeroizing::new(nsec),
+    [1; 32],
+    [3; 32],
+    "https://rime.example",
+    100,
+    &mut OsRng,
+  )
+  .unwrap();
+  let proof = import::TakeoverProof::from_bytes(&imported.takeover.to_bytes().unwrap()).unwrap();
+  proof
+    .verify("https://rime.example", &imported.context, 100, 99)
+    .unwrap();
+  assert!(
+    proof
+      .verify("https://rime.example", &imported.context, 100, 101)
+      .is_err()
+  );
 }

@@ -10,7 +10,7 @@
 //! - [`wire`]: the versioned binary form of every message; [`persist`]: the
 //!   server's storage forms and one-time nonces.
 //! - [`device_key`]: each device's own key (API requests); [`channel`]: boxes
-//!   sealed between device keys (pairing).
+//!   sealed between device keys (pairing); [`sync`]: the permission log.
 //! - [`sign`]: sign Nostr events with a pair (FROST, BIP-340).
 //! - [`import`]: import an existing `nsec` as the first pair of A (split on
 //!   the device, untweaked).
@@ -44,6 +44,7 @@ pub mod reshare;
 mod share;
 pub mod sign;
 pub mod storage_check;
+pub mod sync;
 pub mod types;
 pub mod wire;
 
@@ -73,10 +74,13 @@ pub mod device {
   //!   by an earlier lease is checked with [`verify_signature`].
   //! - Cooperative ECDH: [`ecdh_complete`], then [`nip44`](crate::nip44)
   //!   or [`nip04`](crate::nip04).
+  //! - The permission log (`crate::sync`): [`EpochKeys`], [`wrap_keys`] /
+  //!   [`open_wrap`], [`seal_record`] / [`open_record`], [`seal_checkpoint`] /
+  //!   [`open_checkpoint`] (after [`check_checkpoint_info`]).
   //! - Loading a stored share: [`PairShare::import_secret`](crate::PairShare::import_secret).
 
   pub use crate::channel::{
-    OpenedBundle, PairingSecret, PairingSession, SealedBox, open as open_box, seal,
+    OpenedBundle, PairingSecret, PairingSession, SealedBox, open as open_box, seal, seal_bundle,
   };
   pub use crate::device_key::DeviceKey;
   pub use crate::dkg::{
@@ -85,7 +89,7 @@ pub mod device {
   };
   pub use crate::ecdh::{Partial as EcdhPartial, SharedSecret, device_complete as ecdh_complete};
   pub use crate::event::verify_signature;
-  pub use crate::import::{ForServerImport, ImportContext, NsecImport, import_nsec};
+  pub use crate::import::{ForServerImport, ImportContext, NsecImport, TakeoverProof, import_nsec};
   pub use crate::reshare::{
     EnrollmentContext, ForNewDevice, ForServer, ServerCommitment, ServerToNewDevice,
     device_start as reshare_device_start, known_shares_digest,
@@ -95,6 +99,11 @@ pub mod device {
   pub use crate::storage_check::{
     AsyncShareStore, EnrollmentBinding, ShareStore, StorageChallenge, StorageCheck, StoreError,
     store_and_respond, store_and_respond_async,
+  };
+  pub use crate::sync::{
+    CheckpointBody, CheckpointDraft, CheckpointTrust, EpochKeys, OpenedCheckpoint, OpenedRecord,
+    Provisional, RecordDraft, SealedCheckpoint, TrustAnchor, check_checkpoint_info, new_candidate,
+    open_checkpoint, open_record, open_wrap, seal_checkpoint, seal_record, wrap_keys,
   };
   pub use crate::wire::Wire;
 }
@@ -110,7 +119,10 @@ pub mod server {
   //! - Request authentication: [`verify_request`].
   //! - Key generation (DKG, as the server): [`dkg_part1`], [`dkg_part2`],
   //!   [`dkg_part3`] (a **pending** [`ServerEnrollment`], U1-c).
-  //! - Import of an existing `nsec`: [`accept_import`].
+  //! - Import of an existing `nsec`: [`accept_import`]; a transfer of A
+  //!   from another account: [`TakeoverProof::verify`].
+  //! - The permission log's headers: [`verify_header`], [`header_hash`]
+  //!   (the chain), [`ciphertext_hash`].
   //! - Adding a device: [`reshare_commit`], then [`reshare_respond`].
   //! - Storage check and activation, on the [`ServerEnrollment`]:
   //!   `issue_storage_challenge` (nonce for the nonce table) and
@@ -130,7 +142,9 @@ pub mod server {
     part2 as dkg_part2, server_part3 as dkg_part3,
   };
   pub use crate::ecdh::{Partial as EcdhPartial, server_partial as ecdh_partial};
-  pub use crate::import::{ForServerImport, server_accept_import as accept_import};
+  pub use crate::import::{
+    ForServerImport, ImportContext, TakeoverProof, server_accept_import as accept_import,
+  };
   pub use crate::persist::{
     ConsumedCheckNonce, ConsumedSignNonce, PersistedCheckNonce, PersistedSignNonce,
     SignNonceBinding, commit_for_job,
@@ -145,6 +159,7 @@ pub mod server {
     Commitment, Nonce, SignatureShare, aggregate, aggregate_id, sign_event, sign_event_id,
   };
   pub use crate::storage_check::{StorageChallenge, StorageCheck};
+  pub use crate::sync::{ciphertext_hash, head_of, header_digest, header_hash, verify_header};
   pub use crate::wire::Wire;
 }
 

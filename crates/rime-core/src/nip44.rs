@@ -116,6 +116,23 @@ pub(crate) fn message_keys_from_prk(prk: &[u8; 32], nonce: &[u8; 32]) -> Result<
 /// Padded length for an unpadded plaintext length (NIP-44 `calc_padded_len`).
 /// Uses 64-bit arithmetic: the result can exceed `u32::MAX` (and wasm32's
 /// `usize`).
+/// Length of [`seal_raw`]'s output for a plaintext of `len` bytes (nonce,
+/// length prefix of 2 or 6 bytes, padded plaintext, MAC). Writers and
+/// readers size their bounds with this, so the extended prefix of large
+/// plaintexts is counted on both sides.
+pub(crate) fn sealed_len(len: usize) -> usize {
+  let prefix = if len >= EXTENDED_PREFIX_THRESHOLD {
+    6
+  } else {
+    2
+  };
+  let padded = usize::try_from(padded_len(len_u64(len))).unwrap_or(usize::MAX);
+  32usize
+    .saturating_add(prefix)
+    .saturating_add(padded)
+    .saturating_add(32)
+}
+
 pub(crate) fn padded_len(unpadded: u64) -> u64 {
   if unpadded <= 32 {
     return 32;

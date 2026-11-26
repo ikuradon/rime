@@ -350,8 +350,15 @@ fn imported_pairs_use_the_same_check() {
   let nsec = Keys::generate().secret_key().to_bech32().unwrap();
   let mut id = [0u8; 32];
   OsRng.fill_bytes(&mut id);
-  let imported =
-    import::import_nsec(Zeroizing::new(nsec.clone()), [1; 32], id, &mut OsRng).unwrap();
+  let imported = import::import_nsec(
+    Zeroizing::new(nsec.clone()),
+    [1; 32],
+    id,
+    super::ORIGIN,
+    super::EXPIRES,
+    &mut OsRng,
+  )
+  .unwrap();
   let mut enrollment = import::server_accept_import(&[1; 32], &id, imported.for_server).unwrap();
   let binding = imported.context.binding();
   assert_eq!(binding.purpose(), KeyPurpose::User);
@@ -359,7 +366,15 @@ fn imported_pairs_use_the_same_check() {
   assert_eq!(binding.enrollment_id(), id);
 
   // Storage returned the share of another import of the same key.
-  let again = import::import_nsec(Zeroizing::new(nsec), [1; 32], id, &mut OsRng).unwrap();
+  let again = import::import_nsec(
+    Zeroizing::new(nsec),
+    [1; 32],
+    id,
+    super::ORIGIN,
+    super::EXPIRES,
+    &mut OsRng,
+  )
+  .unwrap();
   let challenge = challenge_of(&mut enrollment);
   assert!(matches!(
     respond_reading(

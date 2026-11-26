@@ -40,6 +40,7 @@ use crate::nip44;
 use crate::reshare::{EnrollmentContext, ForNewDevice, ServerToNewDevice, new_device_finish};
 use crate::share::{KeyPurpose, PairId, PairShare, PublicKey};
 use crate::storage_check::EnrollmentBinding;
+use crate::sync::TrustAnchor;
 use crate::wire::{HEADER_LEN, Kind, Reader, Wire, Writer};
 
 /// Most plaintext bytes in one box (a `ForNewDevice` with the full list of
@@ -226,6 +227,54 @@ pub struct OpenedBundle {
   pub binding: EnrollmentBinding,
   /// The device key that sealed the box (D1).
   pub sender: PublicKey,
+  /// D1's trust anchor for the permission log: where this device starts
+  /// authenticating checkpoint authors (`sync::TrustAnchor`). A recovery
+  /// kit writes it into its file.
+  pub anchor: TrustAnchor,
+}
+
+const BUNDLE_MAX_LEN: usize = HEADER_LEN + 2 + ForNewDevice::MAX_LEN + TrustAnchor::MAX_LEN;
+const _: () = assert!(BUNDLE_MAX_LEN <= MAX_SEALED_PLAINTEXT);
+
+/// Seals what D1 sends the new device for one enrollment: its
+/// `ForNewDevice` and its trust anchor for the permission log (the anchor
+/// must be for the same account).
+///
+/// # Errors
+///
+/// [`Error::Channel`] for an anchor of another account; as [`seal`].
+pub fn seal_bundle<R: RngCore + CryptoRng>(
+  from: &DeviceKey,
+  to: PublicKey,
+  pairing_secret: &PairingSecret,
+  for_new_device: &ForNewDevice,
+  anchor: &TrustAnchor,
+  rng: &mut R,
+) -> Result<SealedBox> {
+  let ctx = for_new_device.context();
+  if !bool::from(anchor.account().ct_eq(&ctx.account)) {
+    return Err(Error::Channel("anchor is for another account"));
+  }
+  let mut w = Writer::new(Kind::PairingBundle, BUNDLE_MAX_LEN);
+  w.blob(&for_new_device.to_bytes()?)?;
+  w.bytes(&anchor.to_bytes()?);
+  let plaintext = w.finish();
+  seal(
+    from,
+    to,
+    pairing_secret,
+    &ctx.enrollment_id,
+    &plaintext,
+    rng,
+  )
+}
+
+fn open_bundle_bytes(plaintext: &[u8]) -> Result<(ForNewDevice, TrustAnchor)> {
+  let mut r = Reader::open(plaintext, Kind::PairingBundle, BUNDLE_MAX_LEN)?;
+  let from_old = ForNewDevice::from_bytes(r.blob(ForNewDevice::MAX_LEN)?)?;
+  let anchor = TrustAnchor::from_bytes(r.take(r.remaining())?)?;
+  r.finish()?;
+  Ok((from_old, anchor))
 }
 
 /// What a session has accepted so far, per purpose: the context and the
@@ -252,6 +301,9 @@ pub struct PairingSession {
   device_key: PublicKey,
   secret: PairingSecret,
   accepted: Vec<Accepted>,
+  /// The anchor kept for this pairing: the most advanced one seen, so a
+  /// late or resent box never moves it back.
+  anchor: Option<TrustAnchor>,
 }
 
 impl std::fmt::Debug for PairingSession {
@@ -270,6 +322,7 @@ impl PairingSession {
       device_key: device_key.public_key(),
       secret: PairingSecret::generate(rng),
       accepted: Vec::new(),
+      anchor: None,
     }
   }
 
@@ -306,9 +359,12 @@ impl PairingSession {
       return Err(Error::Channel("not this session's device key"));
     }
     let plaintext = open(device_key, sealed, &self.secret, &enrollment_id)?;
-    let from_old = ForNewDevice::from_bytes(&plaintext)?;
+    let (from_old, anchor) = open_bundle_bytes(&plaintext)?;
     drop(plaintext);
     let ctx = from_old.context().clone();
+    if !bool::from(anchor.account().ct_eq(&ctx.account)) {
+      return Err(Error::Channel("anchor is for another account"));
+    }
     if ctx.new_device_key != self.device_key {
       return Err(Error::Channel("bundle is for another device"));
     }
@@ -329,6 +385,7 @@ impl PairingSession {
         return Err(Error::Channel("one enrollment per key in a pairing"));
       }
     }
+    let kept = self.next_anchor(anchor)?;
     let from_server = ServerToNewDevice::from_bytes(from_server)?;
     let share = new_device_finish(&ctx, from_old, from_server)?;
     match self.accepted.iter().find(|a| a.ctx.purpose == purpose) {
@@ -349,6 +406,37 @@ impl PairingSession {
       share,
       context: ctx,
       sender,
+      anchor: self.anchor.insert(kept).clone(),
     })
+  }
+
+  /// The anchor this pairing keeps: the box's if it is further along
+  /// than the one kept so far, else the kept one. "Further along" needs
+  /// both the epoch and the head's seq to be at least the kept one's (a
+  /// later epoch always has a later head on one history, and one epoch's
+  /// head moves forward over its records); anchors whose
+  /// epoch and seq disagree, or two different anchors at the same place,
+  /// are not of one history and are refused.
+  fn next_anchor(&self, offered: TrustAnchor) -> Result<TrustAnchor> {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let Some(kept) = &self.anchor else {
+      return Ok(offered);
+    };
+    let by_epoch = offered.epoch().cmp(&kept.epoch());
+    let by_seq = offered.head().seq.cmp(&kept.head().seq);
+    match (by_epoch, by_seq) {
+      (Equal, Equal) if offered == *kept => Ok(offered),
+      (Greater | Equal, Greater) => Ok(offered),
+      (Less | Equal, Less) => Ok(kept.clone()),
+      _ => Err(Error::Channel(
+        "the anchors of one pairing are not of one history",
+      )),
+    }
+  }
+
+  /// The anchor kept for this pairing so far (store it with the shares; a
+  /// kit writes it into its file).
+  pub const fn anchor(&self) -> Option<&TrustAnchor> {
+    self.anchor.as_ref()
   }
 }

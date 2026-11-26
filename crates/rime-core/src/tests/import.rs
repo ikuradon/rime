@@ -32,6 +32,8 @@ fn import(nsec: &str, enrollment_id: [u8; 32]) -> Result<NsecImport> {
     Zeroizing::new(nsec.to_owned()),
     ACCOUNT,
     enrollment_id,
+    super::ORIGIN,
+    super::EXPIRES,
     &mut OsRng,
   )
 }
@@ -44,6 +46,7 @@ pub(super) fn import_and_activate(nsec: &str) -> (PairShare, PairShare, ServerEn
     context,
     device,
     for_server,
+    ..
   } = import(nsec, id).unwrap();
   let mut enrollment = import::server_accept_import(&ACCOUNT, &id, for_server).unwrap();
   assert!(!enrollment.is_active());

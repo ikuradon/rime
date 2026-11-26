@@ -890,7 +890,7 @@ sequenceDiagram
     S-->>D1: EnrollmentTicket（start: reshare、group_key、server_commitment、known_device_shares）
     Note over D1: 一覧を自分の控えと照合（欠けていれば中止）、ctx を組み立て reshare_device_start
     D1->>S: messages reshare_contribution（for_server = δ、秘密。sealed_for_new_device）
-    Note over D1: SealedBox = seal(k1 → K2, p, enrollment_id, ForNewDevice)
+    Note over D1: SealedBox = seal_bundle(k1 → K2, p, ForNewDevice ＋ 権限ログの起点 TrustAnchor)
     Note over S: reshare_respond → pending、ServerToNewDevice
     S-->>D1: accepted（pair_id）
   end
@@ -942,6 +942,18 @@ sequenceDiagram
   - `current_kit_generation` = `active` なキットのうち最も新しい世代。復旧に使えるのは `active` なキットと、期限前の
     `revocation_pending` のキット（世代の新旧によらない）。
   - 全端末に `devices_changed` を送る。
+  - **件数の上限**: 復旧に使えるキット（`active` と期限前の `revocation_pending`）はアカウントあたり 16 個まで
+    （`rime_core::sync::MAX_RECOVERERS`。権限ログのチェックポイントが復旧に使えるキットを全部 recoverers に載せるため）。
+    16 個あるときの新しいキットの登録は `rate_limited`（最も早い `revocation_at` まで待つ）。既存のキットはどれも復旧に使える。
+  - **現役のブラウザの上限**: 現役のブラウザ端末はアカウントあたり 128 台まで（`rime_core::sync::MAX_BROWSERS` =
+    `MAX_PUBLISHERS`。チェックポイントが現役のブラウザを全部 publishers に載せるため。キットの 16 個と合わせてメンバーは
+    最大 144 = `MAX_MEMBERS`、封の上限 1024 に収まる）。U3 は新しいブラウザ（端末の追加、キットからの復旧の新しい端末）の登録を
+    開始時と有効化（T2）の両方で `rime_core::sync::admit(SlotKind::Browser, 占有, 端末鍵)` で照合する。枠は**端末鍵ごとに
+    一つ**: 占有 = 現役の端末鍵と、受け付け済みで未完了の登録の端末鍵（重複なし）。同じ端末の A と B の登録、その再送、
+    T2 は同じ一枠を使う（自分の枠があれば通り、なければ空きが要る）。最後の空きを予約した端末はそのまま有効化でき、その間に
+    別の端末鍵が求めれば `conflict` で拒否する（メンバーの版を変える前に止める）。失敗・期限切れ・取り消しで枠を返す。
+    キットも同じく `SlotKind::Kit`。上限で復旧するときは、先に失った端末を失効させる（`active` のキットは現役の端末として失効させられる。期限前の `revocation_pending` のキットは、先に自分の失効を取り消して `active` に戻してから）。並行登録は
+    数える対象に未完了の登録を含め、有効化で原子的に再確認することで上限を越えない。
 - **取り消し**: 猶予中のキット K1 の失効を（K1 自身か現役の端末が）取り消すと、K1 は `active` に戻る。ほかのキットの状態は
   変えず、`current_kit_generation` は同じトランザクションで上の規則で決め直す（K1 より新しい `active` なキットがあれば、
   そちらのまま）。K1 は以後も復旧に使える。
