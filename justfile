@@ -64,4 +64,9 @@ dev-lp:
 # Re-render the PNG icons and previews from docs/brand/*.svg (see docs/brand/README.md).
 # Installs sharp into a temp dir; it is not a repo dependency.
 brand-icons:
-  d=$(mktemp -d) && (cd "$d" && npm init -y >/dev/null && npm i sharp >/dev/null) && SHARP_DIR="$d" node scripts/brand-icons.mjs && rm -rf "$d"
+  #!/usr/bin/env bash
+  set -euo pipefail
+  d=$(mktemp -d)
+  trap 'rm -rf -- "$d"' EXIT
+  (cd "$d" && npm init -y >/dev/null && npm i --ignore-scripts sharp@0.35.5 >/dev/null)
+  SHARP_DIR="$d" node scripts/brand-icons.mjs

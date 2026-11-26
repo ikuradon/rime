@@ -27,5 +27,5 @@ browser takes the SVG or the 32px PNG.
 
 `scripts/brand-icons.mjs` uses [sharp](https://sharp.pixelplumbing.com/). It is
 not a repo dependency: the just recipe installs it into a temporary directory
-(needs Node and npm) and removes it afterwards. Any SVG renderer works too, e.g.
+(needs Node and npm; pinned to sharp 0.35.5, scripts disabled) and removes it afterwards, also on failure. Any SVG renderer works too, e.g.
 `rsvg-convert -w 180 -h 180 docs/brand/rime-icon.svg -o apple-touch-icon.png`.
