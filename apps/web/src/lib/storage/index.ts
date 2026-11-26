@@ -19,7 +19,7 @@ export {
 export { appendKnownShare, listKnownShares } from "./known-shares.ts";
 export { completeOp, listOps, loadOp, saveOp } from "./ops.ts";
 export { requestPersistentStorage, type PersistentStorage } from "./persist.ts";
-export { applyRevocationNotice, type RevocationOutcome } from "./revocation.ts";
+export { applyRevocationNotice, type RevocationOutcome, type VerifySlot } from "./revocation.ts";
 export { DB_NAME, SCHEMA_VERSION, STORES } from "./schema.ts";
 export type {
   DeviceAccountRecord,

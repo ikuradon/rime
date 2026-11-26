@@ -1,25 +1,29 @@
 import type { RevocationNotice } from "@rime/api-types";
 
-import { assertHex32 } from "./bytes.ts";
+import { assertHex32, sameBytes } from "./bytes.ts";
 import { onSuccess, transact, type DbSource } from "./db.ts";
 import { isDeviceAccountRecord, isShareRecord, row } from "./records.ts";
-import { META_KEYS, STORES } from "./schema.ts";
+import { META_KEYS, STORES, type ShareRecord } from "./schema.ts";
+import { readShare } from "./share-store.ts";
 
 export type RevocationOutcome =
   | { applied: false; reason: "not-current-device-key" | "notice-mismatch" }
-  /** `kept`: listed slots whose row was not that pair's share (left untouched). */
+  /** `kept`: listed slots not verified as that pair's share, or changed since (left untouched). */
   | { applied: true; deleted: string[]; kept: string[] };
 
 const NOT_CURRENT: RevocationOutcome = { applied: false, reason: "not-current-device-key" };
 
 /**
  * Compare-and-delete for each listed slot, inside the caller's transaction:
- * read the slot and delete it only if the row really is that pair's share.
- * Anything else (another pair's row, a malformed row) is kept.
+ * read the slot and delete it only if its bytes are exactly the bytes that
+ * were verified (before this transaction) to open as that pair's share.
+ * Anything else (unverified, changed since, another pair's bytes under this
+ * label, a malformed row) is kept.
  */
-function deleteMatchingSlots(
+function deleteVerifiedSlots(
   shares: IDBObjectStore,
   pairs: readonly string[],
+  verified: ReadonlyMap<string, Uint8Array>,
   finish: (deleted: string[], kept: string[]) => void,
 ): void {
   const deleted: string[] = [];
@@ -36,17 +40,18 @@ function deleteMatchingSlots(
   }
   for (const pair of pairs) {
     onSuccess(shares.get(pair), (slot) => {
-      let mine: boolean | undefined;
+      const expected = verified.get(pair);
+      let found: ShareRecord | undefined;
+      let readable = true;
       try {
-        const found = row(slot, isShareRecord, "share");
-        mine = found === undefined ? undefined : found.pairId === pair;
+        found = row(slot, isShareRecord, "share");
       } catch {
-        mine = false;
+        readable = false;
       }
-      if (mine === true) {
+      if (found !== undefined && expected !== undefined && sameBytes(found.bytes, expected)) {
         shares.delete(pair);
         deleted.push(pair);
-      } else if (mine === false) {
+      } else if (found !== undefined || !readable) {
         kept.push(pair);
       }
       settle();
@@ -55,9 +60,50 @@ function deleteMatchingSlots(
 }
 
 /**
+ * Decides whether `bytes` found in the slot of `pairId` really are that pair's
+ * share. The caller opens them with rime-wasm (`DeviceShare.open(bytes,
+ * purpose, groupKey)`) and compares the opened share's `pairId`. It runs
+ * **before** any readwrite transaction (wasm and other awaits must not sit
+ * inside one); a throw or `false` means "not verified" and the slot is kept.
+ */
+export type VerifySlot = (pairId: string, bytes: Uint8Array) => boolean | Promise<boolean>;
+
+async function verifyCandidates(
+  source: DbSource,
+  pairs: readonly string[],
+  verify: VerifySlot,
+): Promise<Map<string, Uint8Array>> {
+  const checked = await Promise.all(
+    pairs.map(async (pair): Promise<[string, Uint8Array] | null> => {
+      try {
+        const bytes = await readShare(source, pair);
+        return bytes !== null && (await verify(pair, bytes)) ? [pair, bytes] : null;
+      } catch {
+        // Unreadable or unverifiable: not deleted.
+        return null;
+      }
+    }),
+  );
+  const verified = new Map<string, Uint8Array>();
+  for (const entry of checked) {
+    if (entry !== null) {
+      verified.set(entry[0], entry[1]);
+    }
+  }
+  return verified;
+}
+
+/**
  * Applies an authenticated `RevocationNotice` (architecture 4.6). The caller
  * has already seen a push with `device_key` and fetched the notice with
  * `GET /v1/devices/self/revocation` signed by that key (U5/U7/U8 own the HTTP).
+ *
+ * The slots are deleted by compare-and-delete on **verified bytes**: first
+ * (read-only, no write lock held) each listed slot's bytes are read and passed
+ * to `verify`, which must confirm they open as that pair's share; then, in one
+ * readwrite, the slot is re-read and deleted only if it still holds exactly
+ * those bytes. A slot labelled with a listed pair but holding another valid
+ * share, an unverifiable row, or a row changed in between is kept (`kept`).
  *
  * Only if the push's `device_key`, the notice's `device_key` and this
  * browser's **current** device key are all the same, and the notice's account
@@ -71,6 +117,7 @@ export async function applyRevocationNotice(
   source: DbSource,
   pushDeviceKey: string,
   notice: RevocationNotice,
+  verify: VerifySlot,
 ): Promise<RevocationOutcome> {
   assertHex32(pushDeviceKey, "push device key");
   assertHex32(notice.device_key, "notice device key");
@@ -79,6 +126,7 @@ export async function applyRevocationNotice(
   for (const pair of pairs) {
     assertHex32(pair, "revoked pair id");
   }
+  const verified = await verifyCandidates(source, pairs, verify);
   const outcome = await transact<RevocationOutcome>(
     source,
     [STORES.meta, STORES.deviceAccounts, STORES.shares],
@@ -96,7 +144,7 @@ export async function applyRevocationNotice(
               done({ applied: false, reason: "notice-mismatch" });
               return;
             }
-            deleteMatchingSlots(tx.objectStore(STORES.shares), pairs, (deleted, kept) => {
+            deleteVerifiedSlots(tx.objectStore(STORES.shares), pairs, verified, (deleted, kept) => {
               done({ applied: true, deleted, kept });
             });
           } catch (error) {
