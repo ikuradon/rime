@@ -78,22 +78,15 @@ impl Fixture {
   }
 
   fn incoming(&self, content: &str) -> IncomingJob {
-    let signer = NostrPublicKey::from_slice(&self.signer()).unwrap();
     let now = self.files.clock.now();
-    let event = EventBuilder::new(Kind::NostrConnect, content)
-      .tag(Tag::public_key(signer))
-      .custom_created_at(Timestamp::from_secs(now))
-      .finalize(&self.client)
-      .unwrap();
-    IncomingJob {
-      account: self.account,
-      request: Nip46Request {
-        event: serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap(),
-        relays: vec![RELAY.into()],
-      },
-      deadline: now + 120,
-      next_push_at: now,
-    }
+    incoming_job(
+      self.account,
+      self.signer(),
+      &self.client,
+      content,
+      now,
+      now + 120,
+    )
   }
 
   async fn enqueue(&self, content: &str) -> Id {
@@ -131,31 +124,7 @@ impl Fixture {
   }
 
   async fn offer(&self, access: &JobAccess, purpose: SignPurpose) -> (PairShare, NonceOffer) {
-    let share = self
-      .store
-      .job_pair_share(access.clone(), purpose, self.files.clock.clone())
-      .await
-      .unwrap();
-    let (nonce, commitment) = commit_for_job(
-      &share,
-      access.account,
-      access.job,
-      access.lease.fence,
-      &mut OsRng,
-    )
-    .unwrap();
-    let offer = self
-      .store
-      .offer_job_nonce(
-        access.clone(),
-        purpose,
-        commitment,
-        nonce,
-        self.files.clock.clone(),
-      )
-      .await
-      .unwrap();
-    (share, offer)
+    offer_nonce(&self.store, access, purpose, self.files.clock.clone()).await
   }
 
   async fn take(
@@ -236,6 +205,178 @@ impl Fixture {
 
   fn local(&self) -> Connection {
     Connection::open(self.files.data().join("local.db")).unwrap()
+  }
+}
+
+fn incoming_job(
+  account: Id,
+  signer: Id,
+  client: &Keys,
+  content: &str,
+  now: u64,
+  deadline: u64,
+) -> IncomingJob {
+  let signer = NostrPublicKey::from_slice(&signer).unwrap();
+  let event = EventBuilder::new(Kind::NostrConnect, content)
+    .tag(Tag::public_key(signer))
+    .custom_created_at(Timestamp::from_secs(now))
+    .finalize(client)
+    .unwrap();
+  IncomingJob {
+    account,
+    request: Nip46Request {
+      event: serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap(),
+      relays: vec![RELAY.into()],
+    },
+    deadline,
+    next_push_at: now,
+  }
+}
+
+async fn offer_nonce(
+  store: &Store,
+  access: &JobAccess,
+  purpose: SignPurpose,
+  clock: Arc<TestClock>,
+) -> (PairShare, NonceOffer) {
+  let share = store
+    .job_pair_share(access.clone(), purpose, clock.clone())
+    .await
+    .unwrap();
+  let (nonce, commitment) = commit_for_job(
+    &share,
+    access.account,
+    access.job,
+    access.lease.fence,
+    &mut OsRng,
+  )
+  .unwrap();
+  let offer = store
+    .offer_job_nonce(access.clone(), purpose, commitment, nonce, clock)
+    .await
+    .unwrap();
+  (share, offer)
+}
+
+pub(super) struct LeaseProbe {
+  pub(super) access: JobAccess,
+  nonce_id: Id,
+}
+
+impl LeaseProbe {
+  pub(super) async fn start(
+    files: &Files,
+    store: &Store,
+    app: &Router,
+    device: &DeviceKey,
+    inbound: bool,
+  ) -> Self {
+    let clock = files.clock.clone();
+    let now = clock.now();
+    let roster: DeviceList = ok(&signed_at(app, device, "GET", DEVICES, vec![], now).await);
+    let account = roster.account_id.to_bytes();
+    let key = key_id(device);
+    let member = roster
+      .devices
+      .iter()
+      .find(|member| member.device_key == key)
+      .unwrap();
+    let pair = |purpose| {
+      member
+        .pairs
+        .iter()
+        .find(|pair| pair.purpose == purpose && pair.state == PairState::Active)
+        .unwrap()
+        .pair_id
+        .to_bytes()
+    };
+    let signer = roster.signer_key.to_bytes();
+    let client = Keys::generate();
+    // Keep the lease live past a kit's or transfer's 72-hour deadline so
+    // these tests exercise revocation before the job could expire on its own.
+    let seconds = 96 * 3600;
+    let deadline = now + seconds;
+    let id = if inbound {
+      store
+        .enqueue_job(
+          incoming_job(account, signer, &client, "revocation probe", now, deadline),
+          clock.clone(),
+        )
+        .await
+        .unwrap()
+    } else {
+      store
+        .reserve_outbound_job(
+          OutboundJobInput {
+            account,
+            device: key.to_bytes(),
+            op_id: random(),
+            body_hash: BODY,
+            signer,
+            client: client.public_key().to_bytes(),
+            deadline,
+          },
+          clock.clone(),
+        )
+        .await
+        .unwrap()
+    };
+    let pairs = ClaimPairs {
+      signer: pair(KeyPurpose::Signer),
+      user: inbound.then(|| pair(KeyPurpose::User)),
+      seconds,
+    };
+    let claim = store
+      .claim_job(id, account, key.to_bytes(), pairs, clock.clone())
+      .await
+      .unwrap();
+    let access = JobAccess {
+      job: id,
+      account,
+      device: key.to_bytes(),
+      lease: LeaseRef {
+        lease_id: claim.lease.lease_id,
+        fence: claim.lease.fence,
+      },
+    };
+    let (_, offer) = offer_nonce(store, &access, SignPurpose::Response, clock).await;
+    Self {
+      access,
+      nonce_id: offer.nonce_id,
+    }
+  }
+
+  pub(super) fn assert_requeued(&self, files: &Files, at: u64) {
+    let main = sql(files);
+    let (state, due, lease): (String, u64, Option<Id>) = main
+      .query_row(
+        "SELECT state, next_push_at, lease_id FROM jobs WHERE id = ?1",
+        [self.access.job],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+      )
+      .unwrap();
+    assert_eq!((state.as_str(), due, lease), ("queued", at, None));
+    for (connection, table) in [
+      (&main, "nonce_refs"),
+      (
+        &Connection::open(files.data().join("local.db")).unwrap(),
+        "secret_nonces",
+      ),
+    ] {
+      let column = if table == "nonce_refs" {
+        "nonce_id"
+      } else {
+        "id"
+      };
+      let count: u64 = connection
+        .query_row(
+          &format!("SELECT count(*) FROM {table} WHERE {column} = ?1"),
+          [self.nonce_id],
+          |row| row.get(0),
+        )
+        .unwrap();
+      assert_eq!(count, 0, "{table}");
+    }
   }
 }
 

@@ -893,6 +893,21 @@ pub(super) fn revoke_leases(tx: &Connection, mark: Tombstone) -> rusqlite::Resul
   )
 }
 
+pub(super) fn close_pending_kit_leases(
+  tx: &Connection,
+  account: Id,
+  now: u64,
+) -> rusqlite::Result<()> {
+  clear_matching_leases(
+    tx,
+    "SELECT id, lease_id FROM jobs WHERE state = 'leased' AND account_id = ?1
+      AND device_key IN (SELECT device_key FROM devices WHERE account_id = ?1
+        AND kit_generation IS NOT NULL AND state = 'revocation_pending')",
+    [account],
+    Some(now),
+  )
+}
+
 fn clear_matching_leases(
   tx: &Connection,
   query: &str,

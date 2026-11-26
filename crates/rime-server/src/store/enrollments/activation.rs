@@ -370,6 +370,8 @@ impl Database {
     committed?;
     if let Some((_, revocation)) = old_kit {
       self.finish_revocation(&revocation)?;
+    } else if activates_device && kind == DeviceKind::RecoveryKit {
+      self.prune_nonces()?;
     }
     if row.kind == Kind::Reshare {
       self.enrollment_rounds.remove(&row.id);

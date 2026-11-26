@@ -9,7 +9,7 @@ use rime_core::{
   sign::{aggregate, commit, sign_event, sign_event_id},
 };
 
-use super::*;
+use super::{jobs::LeaseProbe, *};
 
 const GRACE: u64 = 72 * 3600;
 const DAY: u64 = 24 * 3600;
@@ -412,19 +412,26 @@ async fn old_transfer_cannot_move_an_a_released_and_acquired_by_another_account(
 #[tokio::test]
 async fn restarted_timer_completes_at_effective_time_and_leaves_old_b() {
   let files = Files::new();
-  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
   let attempt = Attempt::prepare(&app, true).await;
   attempt.ready(&app).await;
   let (b, pair) = dkg(&app, &attempt.new, KeyPurpose::Signer).await;
   activate(&app, &attempt.new, &b, &pair).await;
   let ticket: TakeoverTicket = ok(&attempt.submit(&app, &attempt.takeover).await);
+  let user_lease = LeaseProbe::start(&files, &store, &app, &attempt.old, true).await;
+  let signer_only_lease = LeaseProbe::start(&files, &store, &app, &attempt.old, false).await;
   drop(app);
+  drop(store);
   let store = files.store();
   let app = files.app(store.clone(), ORIGIN, Registration::Open);
   let now = ticket.transfer.effective_at;
   files.clock.set(now);
+  let timer_store = store.clone();
   let timer = tokio::spawn(async move {
-    store.maintain_enrollments(Arc::new(FrozenClock(now))).await;
+    timer_store
+      .maintain_enrollments(Arc::new(FrozenClock(now)))
+      .await;
   });
   tokio::time::timeout(Duration::from_secs(5), async {
     while attempt.status(&app, now).await.state != TransferState::Completed {
@@ -433,6 +440,13 @@ async fn restarted_timer_completes_at_effective_time_and_leaves_old_b() {
   })
   .await
   .unwrap();
+  user_lease.assert_requeued(&files, now);
+  assert!(
+    store
+      .renew_job(signer_only_lease.access, 30, files.clock.clone())
+      .await
+      .is_ok()
+  );
   timer.abort();
   let after: DeviceList = ok(&signed_at(&app, &attempt.old, "GET", DEVICES, vec![], now).await);
   assert_eq!(
