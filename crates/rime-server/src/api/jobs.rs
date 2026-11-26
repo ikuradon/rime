@@ -12,14 +12,14 @@ use rime_api::{
 };
 use rime_core::{
   PublicKey, UnsignedEvent,
-  server::{Commitment, SignatureShare, Wire, aggregate, aggregate_id, sign_event, sign_event_id},
+  server::{Commitment, SignatureShare, Wire},
 };
 use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::store::{
   Id, hash,
-  jobs::{Completion, HttpSigningStart, JobAccess, JobError, JobSignTarget, LEASE_SECONDS},
+  jobs::{Completion, JobAccess, JobError, JobSignTarget, JobSigningStart, LEASE_SECONDS},
 };
 
 use super::{Api, Failure};
@@ -212,7 +212,7 @@ async fn sign_user(
   let clock = api.clock.clone();
   let round = match api
     .store
-    .start_http_signature(
+    .start_job_signature(
       access,
       JobSignTarget::User(event_id),
       body_hash,
@@ -220,37 +220,14 @@ async fn sign_user(
     )
     .await?
   {
-    HttpSigningStart::Signed(signature) => return Ok(signature),
-    HttpSigningStart::Ready(round) => *round,
-    HttpSigningStart::Completed(_) => return Err(JobError::Invalid),
+    JobSigningStart::Signed(signature) => return Ok(signature),
+    JobSigningStart::Ready(round) => *round,
+    JobSigningStart::Completed(_) => return Err(JobError::Invalid),
   };
-  let own = sign_event_id(
-    &round.share,
-    round.nonce,
-    &event_id,
-    &device.commitment,
-    &round.commitment,
-  )
-  .map_err(|_| JobError::Invalid)?;
-  let sig = aggregate_id(
-    &round.share,
-    &event_id,
-    &device.commitment,
-    &round.commitment,
-    &device.share,
-    &own,
-  )
-  .map_err(|_| JobError::Invalid)?;
+  let (ticket, signature) = round.sign_user(&device.commitment, &device.share)?;
   api
     .store
-    .finish_user_signature(
-      round.ticket,
-      UserSignature {
-        event_id: Hex32::from_bytes(&event_id),
-        sig: Hex64::from_bytes(&sig),
-      },
-      clock,
-    )
+    .finish_user_signature(ticket, signature, clock)
     .await
 }
 
@@ -285,7 +262,7 @@ async fn complete(
   let device = DeviceSignature::decode(&request.device_commitment, &request.signature_share)?;
   let round = match api
     .store
-    .start_http_signature(
+    .start_job_signature(
       access.clone(),
       JobSignTarget::Response(event.clone()),
       body_hash,
@@ -293,36 +270,16 @@ async fn complete(
     )
     .await?
   {
-    HttpSigningStart::Completed(done) => return Ok(Json(done).into_response()),
-    HttpSigningStart::Ready(round) => *round,
-    HttpSigningStart::Signed(_) => return Err(JobError::Invalid),
+    JobSigningStart::Completed(done) => return Ok(Json(done).into_response()),
+    JobSigningStart::Ready(round) => *round,
+    JobSigningStart::Signed(_) => return Err(JobError::Invalid),
   };
-  let nonce = round
-    .nonce
-    .into_signer_nonce()
-    .map_err(anyhow::Error::from)?;
-  let own = sign_event(
-    &round.share,
-    nonce,
-    &event,
-    &device.commitment,
-    &round.commitment,
-  )
-  .map_err(|_| JobError::Invalid)?;
-  let signed = aggregate(
-    &round.share,
-    &event,
-    &device.commitment,
-    &round.commitment,
-    &device.share,
-    &own,
-  )
-  .map_err(|_| JobError::Invalid)?;
+  let (ticket, signed) = round.sign_response(&event, &device.commitment, &device.share)?;
   let done = api
     .store
     .finish_job(
       access,
-      round.ticket,
+      ticket,
       Completion {
         body_hash,
         event: NostrEvent {

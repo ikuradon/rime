@@ -26,7 +26,12 @@ impl Fixture {
     .await
   }
 
-  async fn job_post(&self, id: Id, action: &str, body: &impl Serialize) -> (StatusCode, Vec<u8>) {
+  pub(super) async fn job_post(
+    &self,
+    id: Id,
+    action: &str,
+    body: &impl Serialize,
+  ) -> (StatusCode, Vec<u8>) {
     self
       .job_http(&self.device, id, action, serde_json::to_vec(body).unwrap())
       .await
@@ -113,6 +118,25 @@ fn nonce_count(f: &Fixture) -> u64 {
 
 fn decode_partial(peer: PublicKey, value: &B64) -> EcdhPartial {
   EcdhPartial::from_bytes(peer, &URL_SAFE_NO_PAD.decode(value.as_str()).unwrap()).unwrap()
+}
+
+fn fill_ecdh_window(f: &Fixture, id: Id, claim: &JobClaim) {
+  f.main()
+    .execute(
+      "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 119)
+     INSERT INTO job_ecdh_uses (account_id, device_key, pair_id, job_id, fence, peer, used_at)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM n",
+      rusqlite::params![
+        f.account,
+        f.device_id(),
+        f.pairs().signer,
+        id,
+        claim.lease.fence,
+        f.client_id(),
+        NOW
+      ],
+    )
+    .unwrap();
 }
 
 #[tokio::test]
@@ -470,22 +494,7 @@ async fn http_ecdh_denial_never_fixes_a_peer_or_returns_a_partial() {
   let f = Fixture::new().await;
   let id = f.enqueue("ECDH quota").await;
   let claim = f.claim_http(id).await;
-  f.main()
-    .execute(
-      "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 119)
-     INSERT INTO job_ecdh_uses (account_id, device_key, pair_id, job_id, fence, peer, used_at)
-     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM n",
-      rusqlite::params![
-        f.account,
-        f.device_id(),
-        f.pairs().signer,
-        id,
-        claim.lease.fence,
-        f.client_id(),
-        NOW
-      ],
-    )
-    .unwrap();
+  fill_ecdh_window(&f, id, &claim);
   let step = JobStep::EcdhPartial {
     lease: lease(&claim),
     peer: Hex32::from_bytes(&f.client_id()),
@@ -499,6 +508,211 @@ async fn http_ecdh_denial_never_fixes_a_peer_or_returns_a_partial() {
   let detail: ApiError = serde_json::from_slice(&response.1).unwrap();
   assert_eq!(detail.error.retry_after_ms, Some(60_000));
   assert_eq!(f.claim_http(id).await, claim);
+}
+
+#[tokio::test]
+async fn http_rate_limited_claim_leaves_queued_and_expired_leases_unchanged() {
+  let f = Fixture::new().await;
+  let expired = f.enqueue("expiring lease").await;
+  let first = f.claim_http(expired).await;
+  fill_ecdh_window(&f, expired, &first);
+  let queued = f.enqueue("queued within the same account").await;
+  f.files.clock.set(first.lease.expires_at);
+
+  let stored = |id: Id| -> (u64, Option<Id>, Option<u64>) {
+    f.main()
+      .query_row(
+        "SELECT fence, lease_id, next_push_at FROM jobs WHERE id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+      )
+      .unwrap()
+  };
+  for id in [queued, expired] {
+    let before = stored(id);
+    let response = f.job_http(&f.device, id, "claim", b"{}".to_vec()).await;
+    failure(
+      &response,
+      StatusCode::TOO_MANY_REQUESTS,
+      ErrorCode::RateLimited,
+    );
+    let detail: ApiError = serde_json::from_slice(&response.1).unwrap();
+    assert_eq!(detail.error.retry_after_ms, Some(30_000));
+    assert_eq!(stored(id), before);
+  }
+  assert_eq!(nonce_count(&f), 2);
+
+  f.files.clock.set(NOW + 60);
+  assert_eq!(f.claim_http(queued).await.lease.fence, 1);
+  assert_eq!(
+    f.claim_http(expired).await.lease.fence,
+    first.lease.fence + 1
+  );
+}
+
+#[tokio::test]
+async fn http_invalid_signature_contributions_burn_the_round() {
+  let f = Fixture::new().await;
+  for route in ["steps", "complete"] {
+    let id = f.enqueue(route).await;
+    let claim = f.claim_http(id).await;
+    let submission = || {
+      if route == "steps" {
+        serde_json::to_value(f.user_step(&claim)).unwrap()
+      } else {
+        serde_json::to_value(f.completion(&claim)).unwrap()
+      }
+    };
+    let mut invalid = submission();
+    // A well-formed contribution from a different commitment passes wire
+    // decoding but fails signature verification, after T1.
+    invalid["signature_share"] = submission()["signature_share"].clone();
+    failure(
+      &f.job_post(id, route, &invalid).await,
+      StatusCode::BAD_REQUEST,
+      ErrorCode::BadRequest,
+    );
+    assert_eq!(nonce_count(&f), 1);
+    assert!(f.outcome_http(id).await.user_signature.is_none());
+    assert!(f.outcome_http(id).await.response_event_id.is_none());
+    failure(
+      &f.job_post(id, route, &invalid).await,
+      StatusCode::CONFLICT,
+      ErrorCode::LeaseLost,
+    );
+    assert_eq!(nonce_count(&f), 0);
+  }
+}
+
+#[tokio::test]
+async fn http_correct_lease_id_with_wrong_fence_does_not_burn_a_nonce() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("mismatched fence").await;
+  let claim = f.claim_http(id).await;
+  let request = f.completion(&claim);
+  let mut stale = request.clone();
+  stale.lease.fence += 1;
+  failure(
+    &f.job_post(id, "complete", &stale).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  assert_eq!(nonce_count(&f), 2);
+  assert_eq!(f.job_post(id, "complete", &request).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn http_release_retry_cannot_release_the_replacement_lease() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("lost release reply").await;
+  let first = f.claim_http(id).await;
+  let release = JobRelease {
+    lease: lease(&first),
+  };
+  assert_eq!(
+    f.job_post(id, "release", &release).await.0,
+    StatusCode::NO_CONTENT
+  );
+  failure(
+    &f.job_post(id, "release", &release).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  let second = f.claim_http(id).await;
+  failure(
+    &f.job_post(id, "release", &release).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  assert_eq!(f.claim_http(id).await, second);
+}
+
+#[tokio::test]
+async fn http_republish_retry_returns_the_result_without_requeueing_acked_delivery() {
+  let f = Fixture::new().await;
+  let original = f.enqueue("original request").await;
+  let claim = f.claim_http(original).await;
+  let done: JobCompleted = ok(
+    &f.job_post(original, "complete", &f.completion(&claim))
+      .await,
+  );
+  let clock = f.files.clock.clone();
+  let delivery = f
+    .store
+    .job_outbox(1, clock.clone())
+    .await
+    .unwrap()
+    .remove(0);
+  assert!(
+    f.store
+      .ack_job_delivery(delivery, clock.clone())
+      .await
+      .unwrap()
+  );
+  let next = f.enqueue("duplicate request").await;
+  let republish = JobStep::Republish {
+    lease: lease(&f.claim_http(next).await),
+    response_event_id: done.event_id,
+  };
+  let replied: JobStepReply = ok(&f.job_post(next, "steps", &republish).await);
+  let delivery = f
+    .store
+    .job_outbox(1, clock.clone())
+    .await
+    .unwrap()
+    .remove(0);
+  assert!(
+    f.store
+      .ack_job_delivery(delivery, clock.clone())
+      .await
+      .unwrap()
+  );
+  assert_eq!(
+    ok::<JobStepReply>(&f.job_post(next, "steps", &republish).await),
+    replied
+  );
+  assert_eq!(f.store.job_outbox(1, clock).await.unwrap(), []);
+}
+
+#[tokio::test]
+async fn http_enrolling_device_cannot_claim_or_read_outcome() {
+  let f = Fixture::new().await;
+  let enrolling = DeviceKey::generate(&mut OsRng);
+  start(
+    &f.app,
+    &f.device,
+    reshare_spec(&enrolling, &f.a, KeyPurpose::User, &known(&f.a)),
+  )
+  .await;
+  let id = f.enqueue("not available to enrolling device").await;
+  for (action, body) in [("claim", b"{}".to_vec()), ("outcome", vec![])] {
+    failure(
+      &f.job_http(&enrolling, id, action, body).await,
+      StatusCode::FORBIDDEN,
+      ErrorCode::Forbidden,
+    );
+  }
+  assert_eq!(f.claim_http(id).await.lease.fence, 1);
+}
+
+#[tokio::test]
+async fn http_parallel_claims_grant_one_lease() {
+  let f = Fixture::new().await;
+  let (second, _, _) = f.second_device().await;
+  let id = f.enqueue("competing claims").await;
+  let (first, second) = tokio::join!(
+    f.job_http(&f.device, id, "claim", b"{}".to_vec()),
+    f.job_http(&second, id, "claim", b"{}".to_vec()),
+  );
+  let (won, held) = if first.0 == StatusCode::OK {
+    (first, second)
+  } else {
+    (second, first)
+  };
+  assert_eq!(ok::<JobClaim>(&won).lease.fence, 1);
+  failure(&held, StatusCode::CONFLICT, ErrorCode::Conflict);
+  let detail: ApiError = serde_json::from_slice(&held.1).unwrap();
+  assert_eq!(detail.error.retry_after_ms, Some(30_000));
 }
 
 #[tokio::test]

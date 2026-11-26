@@ -2,19 +2,20 @@ use nostr::prelude::{
   EventBuilder, FinalizeEvent as _, Keys, Kind, PublicKey as NostrPublicKey, Tag, Timestamp,
 };
 use rime_api::{
-  ClientState, Hex64, JobOutcomeState, LeaseRef, Nip46Request, NostrEvent, SessionBegin,
-  SessionEnd, SessionUpdate, UserSignature,
+  ClientState, JobOutcomeState, JobStep, JobStepReply, LeaseRef, Nip46Request, NostrEvent,
+  SessionBegin, SessionEnd, SessionUpdate,
 };
 use rime_core::{
   KIND_NIP46, UnsignedEvent,
   device::{Commitment, commit, sign_event},
-  server::{ConsumedSignNonce, aggregate, aggregate_id, sign_event_id},
+  server::ConsumedSignNonce,
 };
 use rime_server::store::{
   Id,
   jobs::{
-    ClaimPairs, ClaimedJob, Completion, EcdhLimit, IncomingJob, JobAccess, JobError, NonceOffer,
-    OutboundJobInput, SignIntent, SignPurpose, SigningStart, SigningTicket,
+    ClaimPairs, ClaimedJob, Completion, IncomingJob, JobAccess, JobError, JobSignTarget,
+    JobSigningStart, NonceOffer, OutboundJobInput, SignIntent, SignPurpose, SigningStart,
+    SigningTicket,
   },
 };
 
@@ -157,7 +158,7 @@ impl Fixture {
     }
   }
 
-  async fn offer(&self, access: &JobAccess, purpose: SignPurpose) -> (PairShare, NonceOffer) {
+  async fn offer(&self, access: &JobAccess, purpose: SignPurpose) -> NonceOffer {
     offer_nonce(&self.store, access, purpose, self.files.clock.clone()).await
   }
 
@@ -177,6 +178,22 @@ impl Fixture {
     }
   }
 
+  async fn round(
+    &self,
+    access: &JobAccess,
+    target: JobSignTarget,
+  ) -> Box<rime_server::store::jobs::SigningRound> {
+    match self
+      .store
+      .start_job_signature(access.clone(), target, BODY, self.files.clock.clone())
+      .await
+      .unwrap()
+    {
+      JobSigningStart::Ready(round) => round,
+      other => panic!("expected T1 to succeed, got {other:?}"),
+    }
+  }
+
   async fn response(
     &self,
     access: &JobAccess,
@@ -190,9 +207,9 @@ impl Fixture {
       tags: vec![vec!["p".into(), self.client.public_key().to_hex()]],
       content: content.into(),
     };
-    let (share, offer) = self.offer(access, SignPurpose::Response).await;
-    let (ticket, nonce) = self
-      .take(access, intent(SignPurpose::Response, &offer, event.id()))
+    let offer = self.offer(access, SignPurpose::Response).await;
+    let round = self
+      .round(access, JobSignTarget::Response(event.clone()))
       .await;
     let (device_nonce, device_commitment) = commit(&self.b.share, &mut OsRng);
     let server_commitment = Commitment::from_bytes(&offer.commitment).unwrap();
@@ -204,23 +221,9 @@ impl Fixture {
       &server_commitment,
     )
     .unwrap();
-    let server_sig = sign_event(
-      &share,
-      nonce.into_signer_nonce().unwrap(),
-      &event,
-      &device_commitment,
-      &server_commitment,
-    )
-    .unwrap();
-    let signed_event = aggregate(
-      &share,
-      &event,
-      &device_commitment,
-      &server_commitment,
-      &device_sig,
-      &server_sig,
-    )
-    .unwrap();
+    let (ticket, signed_event) = round
+      .sign_response(&event, &device_commitment, &device_sig)
+      .unwrap();
     let event: NostrEvent = serde_json::from_str(&signed_event.to_json()).unwrap();
     (
       ticket,
@@ -272,16 +275,11 @@ async fn offer_nonce(
   access: &JobAccess,
   purpose: SignPurpose,
   clock: Arc<TestClock>,
-) -> (PairShare, NonceOffer) {
-  let share = store
-    .job_pair_share(access.clone(), purpose, clock.clone())
-    .await
-    .unwrap();
-  let offer = store
+) -> NonceOffer {
+  store
     .offer_job_nonce(access.clone(), purpose, clock)
     .await
-    .unwrap();
-  (share, offer)
+    .unwrap()
 }
 
 pub(super) struct LeaseProbe {
@@ -374,7 +372,7 @@ impl LeaseProbe {
         fence: claim.lease.fence,
       },
     };
-    let (_, offer) = offer_nonce(store, &access, SignPurpose::Response, clock).await;
+    let offer = offer_nonce(store, &access, SignPurpose::Response, clock).await;
     Self {
       access,
       nonce_id: offer.nonce_id,
@@ -433,9 +431,9 @@ async fn claim_retry_fence_deadline_and_nonce_cleanup() {
   assert_eq!(due[0].id, id);
   let first = f.claim(id).await;
   let access = f.access(&first);
-  let (_, offer) = f.offer(&access, SignPurpose::Response).await;
+  let offer = f.offer(&access, SignPurpose::Response).await;
   assert_eq!(f.claim(id).await, first);
-  assert_eq!(f.offer(&access, SignPurpose::Response).await.1, offer);
+  assert_eq!(f.offer(&access, SignPurpose::Response).await, offer);
   assert!(
     !f.store
       .reschedule_job(due[0], Some(NOW + 15), clock.clone())
@@ -484,7 +482,7 @@ async fn fixed_user_signature_and_audited_ecdh_survive_a_new_lease() {
   let clock = f.files.clock.clone();
   let first = f.claim(id).await;
   let access = f.access(&first);
-  let (server, offer) = f.offer(&access, SignPurpose::User).await;
+  let offer = f.offer(&access, SignPurpose::User).await;
   let event = UnsignedEvent {
     pubkey: f.a.share.public_key(),
     created_at: NOW,
@@ -493,7 +491,7 @@ async fn fixed_user_signature_and_audited_ecdh_survive_a_new_lease() {
     content: "note".into(),
   };
   let intent = intent(SignPurpose::User, &offer, event.id());
-  let (ticket, nonce) = f.take(&access, intent).await;
+  let round = f.round(&access, JobSignTarget::User(event.id())).await;
   let (dev_nonce, dev_commitment) = commit(&f.a.share, &mut OsRng);
   let server_commitment = Commitment::from_bytes(&offer.commitment).unwrap();
   let a_dev = sign_event(
@@ -504,27 +502,7 @@ async fn fixed_user_signature_and_audited_ecdh_survive_a_new_lease() {
     &server_commitment,
   )
   .unwrap();
-  let a_srv = sign_event_id(
-    &server,
-    *nonce,
-    &event.id(),
-    &dev_commitment,
-    &server_commitment,
-  )
-  .unwrap();
-  let sig = aggregate_id(
-    &server,
-    &event.id(),
-    &dev_commitment,
-    &server_commitment,
-    &a_dev,
-    &a_srv,
-  )
-  .unwrap();
-  let signature = UserSignature {
-    event_id: Hex32::from_bytes(&event.id()),
-    sig: Hex64::from_bytes(&sig),
-  };
+  let (ticket, signature) = round.sign_user(&dev_commitment, &a_dev).unwrap();
   assert_eq!(
     f.store
       .finish_user_signature(ticket, signature.clone(), clock.clone())
@@ -536,46 +514,27 @@ async fn fixed_user_signature_and_audited_ecdh_survive_a_new_lease() {
     matches!(f.store.begin_job_signature(access.clone(), intent, clock.clone()).await.unwrap(), SigningStart::Signed(s) if s == signature)
   );
 
-  let limit = EcdhLimit {
-    count: 1,
-    seconds: 15,
-  };
   let peer = f.client_id();
-  f.store
-    .charge_job_ecdh(
-      access.clone(),
-      SignPurpose::User,
-      peer,
-      limit,
-      clock.clone(),
-    )
-    .await
-    .unwrap();
-  assert!(
-    matches!(f.store.charge_job_ecdh(access.clone(), SignPurpose::Response, peer, limit, clock.clone()).await, Err(JobError::RateLimited(t)) if t == NOW + 15)
+  let step = |lease, peer| JobStep::EcdhPartial {
+    lease,
+    peer: Hex32::from_bytes(&peer),
+  };
+  let _: JobStepReply = ok(
+    &f.job_post(id, "steps", &step(access.lease.clone(), peer))
+      .await,
   );
   f.store.release_job(access, clock.clone()).await.unwrap();
   let second = f.claim(id).await;
   assert_eq!(second.progress.user_signature, Some(signature));
   assert_eq!(second.progress.ecdh_peer, Some(Hex32::from_bytes(&peer)));
   let access = f.access(&second);
-  assert!(matches!(
-    f.store
-      .charge_job_ecdh(
-        access.clone(),
-        SignPurpose::User,
-        [9; 32],
-        limit,
-        clock.clone()
-      )
+  failure(
+    &f.job_post(id, "steps", &step(access.lease.clone(), [9; 32]))
       .await,
-    Err(JobError::Conflict)
-  ));
-  clock.set(NOW + 15);
-  f.store
-    .charge_job_ecdh(access, SignPurpose::User, peer, limit, clock.clone())
-    .await
-    .unwrap();
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
+  let _: JobStepReply = ok(&f.job_post(id, "steps", &step(access.lease, peer)).await);
   let count: u64 = f.main().query_row(
     "SELECT count(*) FROM job_ecdh_uses WHERE account_id = ?1 AND job_id = ?2 AND pair_id = ?3 AND peer = ?4",
     rusqlite::params![f.account, id, f.pairs().user.unwrap(), peer], |r| r.get(0)).unwrap();
@@ -745,7 +704,7 @@ async fn tombstone_between_job_t1_and_t2_blocks_finish_even_if_main_revocation_f
   let access = f.access(&f.claim(id).await);
   let (ticket, completion) = f.response(&access, "discard", None).await;
   let untouched = f.access(&f.claim(f.enqueue("other lease").await).await);
-  let (_, other_nonce) = f.offer(&untouched, SignPurpose::Response).await;
+  let other_nonce = f.offer(&untouched, SignPurpose::Response).await;
   f.main()
     .execute_batch(
       "CREATE TRIGGER fail_job_revoke BEFORE UPDATE OF state ON jobs WHEN NEW.state = 'queued'
@@ -800,7 +759,7 @@ async fn restored_main_and_relay_are_gated_and_consumed_nonce_never_returns() {
   let id = f.enqueue("restore").await;
   let claim = f.claim(id).await;
   let access = f.access(&claim);
-  let (_, offer) = f.offer(&access, SignPurpose::Response).await;
+  let offer = f.offer(&access, SignPurpose::Response).await;
   let intent = intent(SignPurpose::Response, &offer, BODY);
   let backup = f.files.root.join("jobs-backup.db");
   f.store.backup(backup.clone(), NOW).await.unwrap();

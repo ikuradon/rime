@@ -77,6 +77,7 @@ impl Database {
         seconds: LEASE_SECONDS,
       },
       now,
+      true,
     )?;
     let access = JobAccess {
       job: id,

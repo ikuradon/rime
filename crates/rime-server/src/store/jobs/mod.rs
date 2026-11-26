@@ -14,8 +14,10 @@ use super::{Clock, CounterKind, Database, Device, Id, Scope, Store, Tombstone, r
 
 pub use completion::{Completion, OutboxEntry};
 pub(crate) use http::LEASE_SECONDS;
-pub use signing::{EcdhLimit, NonceOffer, SignIntent, SignPurpose, SigningStart, SigningTicket};
-pub(crate) use signing::{HttpSigningStart, JobSignTarget};
+pub use signing::{
+  JobSignTarget, JobSigningStart, NonceOffer, SignIntent, SignPurpose, SigningRound, SigningStart,
+  SigningTicket,
+};
 
 const RETENTION: u64 = 48 * 60 * 60;
 
@@ -128,8 +130,8 @@ pub struct ClaimPairs {
   pub seconds: u64,
 }
 
-/// Durable claim snapshot. The service obtains the public signing commitments
-/// via [`Store::offer_job_nonce`] and B ECDH via [`Store::charge_job_ecdh`].
+/// Durable lease snapshot. The incoming HTTP claim uses it to obtain B's
+/// authorized ECDH partial and the writer-generated signing commitments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimedJob {
   /// Job ID.
@@ -346,7 +348,7 @@ impl Store {
   ) -> JobResult<ClaimedJob> {
     self
       .job_work(clock, move |db, now| {
-        db.claim_job(job, account, device, pairs, now)
+        db.claim_job(job, account, device, pairs, now, false)
       })
       .await
   }
@@ -678,6 +680,7 @@ impl Database {
     device: Id,
     pairs: ClaimPairs,
     now: u64,
+    needs_signer_ecdh: bool,
   ) -> JobResult<ClaimedJob> {
     self.check_job_device(account, device, now)?;
     self.check_job_scope(account, CounterKind::LogHead)?;
@@ -721,6 +724,11 @@ impl Database {
         .unwrap_or(0),
     };
     self.check_lease_pairs(&job, lease, now)?;
+    // Claim and B's ECDH admission run on the same writer. Check the shared
+    // window before replacing the lease or deleting the previous rounds.
+    if needs_signer_ecdh {
+      signing::check_ecdh_budget(&self.main, account, now)?;
+    }
     let tx = self.main.transaction()?;
     if let Some(old) = job.lease {
       drop_rounds(&tx, &old.id)?;
