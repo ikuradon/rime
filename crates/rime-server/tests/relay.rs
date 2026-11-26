@@ -1,0 +1,264 @@
+#![allow(clippy::unwrap_used)]
+
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
+
+use axum::Router;
+use nostr_sdk::prelude::{
+  Event, EventBuilder, Filter, FinalizeEvent, Keys, Kind, Relay, RelayMessage, RelayNotification,
+  RelayUrl, StreamExt, Tag, Timestamp,
+};
+use rime_server::{
+  relay::{RelayConfig, RelayPolicy},
+  router_with_relay,
+};
+use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle, time::timeout};
+
+const DEADLINE: Duration = Duration::from_secs(5);
+
+async fn start(router: Router) -> (RelayUrl, JoinHandle<()>) {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let address = listener.local_addr().unwrap();
+  let task = tokio::spawn(async move {
+    axum::serve(
+      listener,
+      router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
+  });
+  (
+    RelayUrl::parse(&format!("ws://{address}/relay")).unwrap(),
+    task,
+  )
+}
+
+async fn connect(url: RelayUrl) -> Relay {
+  let relay = Relay::new(url);
+  relay.try_connect().timeout(DEADLINE).await.unwrap();
+  relay
+}
+
+async fn next_message(
+  stream: &mut (impl StreamExt<Item = RelayNotification> + Unpin),
+) -> RelayMessage<'static> {
+  timeout(DEADLINE, async {
+    while let Some(notification) = stream.next().await {
+      if let RelayNotification::Message { message } = notification {
+        return *message;
+      }
+    }
+    panic!("relay disconnected before sending a message");
+  })
+  .await
+  .unwrap()
+}
+
+fn request(peer: &Keys, signer: &Keys, timestamp: Timestamp, content: &str) -> Event {
+  EventBuilder::new(Kind::NostrConnect, content)
+    .tag(Tag::public_key(signer.public_key()))
+    .custom_created_at(timestamp)
+    .finalize(peer)
+    .unwrap()
+}
+
+#[tokio::test]
+async fn rust_nostr_delivers_only_live_matching_verified_events() {
+  let (url, server) = start(rime_server::router()).await;
+  let peer = Keys::generate();
+  let signer = Keys::generate();
+  let now = Timestamp::now();
+  let publisher = connect(url.clone()).await;
+  let subscriber = connect(url).await;
+  let mut messages = subscriber.notifications();
+
+  let past = request(&peer, &signer, now, "before the REQ");
+  publisher
+    .send_event(&past)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap();
+
+  let filter = Filter::new()
+    .kind(Kind::NostrConnect)
+    .author(peer.public_key())
+    .pubkey(signer.public_key())
+    .since(now)
+    .until(now)
+    .limit(0);
+  let id = subscriber.subscribe(filter).await.unwrap();
+  assert_eq!(
+    next_message(&mut messages).await,
+    RelayMessage::eose(id.clone())
+  );
+
+  let note = EventBuilder::new(Kind::TextNote, "not a request")
+    .finalize(&peer)
+    .unwrap();
+  let error = publisher
+    .send_event(&note)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap_err();
+  assert!(error.to_string().contains("restricted:"), "{error}");
+
+  let live = request(&peer, &signer, now, "after the REQ");
+  let mut forged_signature = live.clone();
+  forged_signature.sig = past.sig;
+  let error = publisher
+    .send_event(&forged_signature)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap_err();
+  assert!(error.to_string().contains("invalid:"), "{error}");
+
+  let mut forged_id = live.clone();
+  forged_id.id = past.id;
+  let error = publisher
+    .send_event(&forged_id)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap_err();
+  assert!(error.to_string().contains("invalid:"), "{error}");
+
+  let wrong_recipient = request(&peer, &Keys::generate(), now, "not for this subscriber");
+  publisher
+    .send_event(&wrong_recipient)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap();
+  publisher
+    .send_event(&live)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap();
+  assert_eq!(
+    next_message(&mut messages).await,
+    RelayMessage::event(id.clone(), live)
+  );
+
+  subscriber.unsubscribe(&id).await.unwrap();
+  // The EOSE for the next REQ confirms the previous CLOSE has been processed.
+  let next_id = subscriber
+    .subscribe(Filter::new().kinds([Kind::TextNote]))
+    .await
+    .unwrap();
+  assert_eq!(
+    next_message(&mut messages).await,
+    RelayMessage::eose(next_id)
+  );
+  publisher
+    .send_event(&past)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap();
+  assert!(
+    timeout(Duration::from_millis(100), messages.next())
+      .await
+      .is_err()
+  );
+
+  publisher.disconnect();
+  subscriber.disconnect();
+  server.abort();
+}
+
+#[tokio::test]
+async fn restricted_relay_hands_local_requests_to_the_signer_and_relays_both_directions() {
+  let peer = Keys::generate();
+  let signer = Keys::generate();
+  let stranger = Keys::generate();
+  let now = Timestamp::now();
+  let (tx, mut inbox) = mpsc::channel(1);
+  let config = RelayConfig {
+    policy: RelayPolicy::SignersOnly,
+    ..RelayConfig::default()
+  };
+  let router = router_with_relay(
+    config,
+    Arc::new(BTreeSet::from([signer.public_key()])),
+    Some(tx),
+  )
+  .unwrap();
+  let (url, server) = start(router).await;
+  let publisher = connect(url.clone()).await;
+  let subscriber = connect(url).await;
+  let mut messages = subscriber.notifications();
+  let id = subscriber
+    .subscribe(Filter::new().kind(Kind::NostrConnect))
+    .await
+    .unwrap();
+  assert_eq!(
+    next_message(&mut messages).await,
+    RelayMessage::eose(id.clone())
+  );
+
+  let unrelated = request(&peer, &stranger, now, "valid but unrelated");
+  let error = publisher
+    .send_event(&unrelated)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap_err();
+  assert!(error.to_string().contains("restricted:"), "{error}");
+  assert!(matches!(
+    inbox.try_recv(),
+    Err(mpsc::error::TryRecvError::Empty)
+  ));
+
+  let to_signer = request(&peer, &signer, now, "request");
+  publisher
+    .send_event(&to_signer)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap();
+  let duplicate = publisher
+    .send_event(&to_signer)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap_err();
+  assert!(duplicate.to_string().contains("duplicate:"), "{duplicate}");
+  let backpressured = request(&peer, &signer, now, "request while queue is full");
+  let error = publisher
+    .send_event(&backpressured)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap_err();
+  assert!(error.to_string().contains("rate-limited:"), "{error}");
+  let received = timeout(DEADLINE, inbox.recv()).await.unwrap().unwrap();
+  assert_eq!(received.signer, signer.public_key());
+  assert_eq!(*received.event, to_signer);
+  assert_eq!(
+    next_message(&mut messages).await,
+    RelayMessage::event(id.clone(), to_signer)
+  );
+  drop(received);
+  publisher
+    .send_event(&backpressured)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap();
+  let retried = timeout(DEADLINE, inbox.recv()).await.unwrap().unwrap();
+  assert_eq!(*retried.event, backpressured);
+  assert_eq!(
+    next_message(&mut messages).await,
+    RelayMessage::event(id.clone(), backpressured)
+  );
+
+  let response = request(&signer, &peer, now, "response");
+  publisher
+    .send_event(&response)
+    .ok_timeout(DEADLINE)
+    .await
+    .unwrap();
+  assert_eq!(
+    next_message(&mut messages).await,
+    RelayMessage::event(id, response)
+  );
+  assert!(matches!(
+    inbox.try_recv(),
+    Err(mpsc::error::TryRecvError::Empty)
+  ));
+
+  publisher.disconnect();
+  subscriber.disconnect();
+  server.abort();
+}

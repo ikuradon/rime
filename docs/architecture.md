@@ -790,13 +790,24 @@ sequenceDiagram
 `crates/rime-server/src/ports.rs` に置いた:
 
 - `RelayHub`（内蔵 Relay と外部 Relay のプールの両方を後ろに持つ。U6 が実装）
-  - `watch(Watch { signer_key, external_relays, since }) -> (WatchId, 準備の結果)`（追加）/ `unwatch(WatchId)` / `unwatch_key(signer_key)`
-  - `publish(event, targets) -> oneshot::Receiver<Vec<PublishOutcome>>`
-- `Inbox`（`mpsc::Receiver<Inbound>`、有界）: ハブが kind 24133・`id` と署名の検証済み・監視中の B 宛て・イベント
-  ID で重複排除済みのイベントを、届いた Relay（`RelayRef::BuiltIn` / `External(url)`）付きで渡す。
-- **キューは一本（重要 11）**: 内蔵 Relay は受け付けの判断にこの `InboxSender` を直接使い、`try_send` の結果をその
-  `EVENT` の NIP-01 `OK` にする（入った → `OK true`、満杯・終了 → `OK false "error: busy"`）。`OK true` の後ろに別の
-  キューを挟まない。外部 Relay には返す `OK` がないので、満杯なら捨てて数える。
+  - `watch(Watch { signer_key, external_relays, since }) -> (WatchId, 準備の結果)`（追加）/ `unwatch(WatchId)` /
+    `unwatch_key(signer_key)`。`signer_key` は `nostr::PublicKey`。ハブは監視中の B を内蔵 Relay の `SignerKeys` の
+    スナップショットに反映する。
+  - `publish(Arc<nostr::Event>, targets) -> oneshot::Receiver<Vec<PublishOutcome>>`
+- `Inbox`（`mpsc::Receiver<RelayRequest>`、有界）: **内蔵 Relay（PR #3）の要求キューそのもの**。`ports::inbox(n)` の
+  送り側を `router_with_relay(config, signers, Some(sender))` に渡す（試験 `the_inbox_is_the_relay_request_queue`）。
+  `RelayRequest` は `relay::Inbox::enqueue` が検査を通した要求（kind 24133・`id` と署名の検証、監視中の B 宛て、リプレイの
+  窓と記録、送り主・送信元ごとと全体の上限）で、`signer`（B、`nostr::PublicKey`）と `event`（`Arc<nostr::Event>`）を持つ。
+  処理し終えたら drop する（送り主の枠を持っている）。Relay 側の型は `nostr` crate のもの（`Event`、`PublicKey`）で、
+  `rime_api` の型は HTTP の境目だけで使う。
+- **キューは一本（重要 11）**: 内蔵 Relay は検査とキューへの `try_send` を一つの手順で行い、その結果をその `EVENT` の
+  NIP-01 `OK` にする（入った → `OK true`、満杯 → `OK false "rate-limited: signer request queue is full"`、ほかの拒否も
+  `OK false`）。`OK true` の後ろに別のキューを挟まない。外部 Relay（U6）は同じ送り側に、同じ検査（リプレイの記録と
+  上限）を通して入れ、満杯なら捨てて数える（返す `OK` がない）。`RelayRequest` はまだ届いた Relay を持たないので、U6 が
+  外部 Relay のプールと一緒に `RelayRef` を足す（それまではすべて `BuiltIn`）。
+- `KnownClients`（U5 が実装、U6 が使う）: `is_known(signer, client)`。B と接続済みのセッションを持つクライアントかを、
+  `SignerKeys` と同じく同期のスナップショットで答える。内蔵 Relay の既知クライアント用の予約枠（Issue #6、8 章の U6 の
+  受け入れ条件）に使う。
 - `PushSender`（U4 が実装）: `send(PushTarget, PushMessage) -> oneshot::Receiver<PushOutcome>`。宛先は
   `PushTarget::Device`（その時点の購読を引く）か `PushTarget::Snapshot`（失効のトランザクションが、端末を無効にする前に
   購読とその版を送信待ちの行に控えたもの。失効した端末への最後の通知に使う）。`Gone` は送った購読の版を持つ（4.3）。
@@ -817,9 +828,9 @@ sequenceDiagram
   J->>HUB: watch(B, external_relays, since)
   HUB->>EX: REQ（kind 24133、p タグ = B、since）
   WS->>HUB: EVENT（クライアントが内蔵 Relay に出した）
-  Note over WS,HUB: InboxSender.try_send の結果で OK を返す
+  Note over WS,HUB: 検査と InboxSender.try_send の結果で OK を返す
   EX->>HUB: EVENT
-  HUB->>J: Inbound（検証・重複排除済み）
+  HUB->>J: RelayRequest（検証・リプレイ排除・上限の検査済み）
   J->>J: ジョブを保存
   J->>PS: send(端末, PushMessage::Job)
   API->>J: claim / steps / complete（保存層経由）
@@ -833,14 +844,13 @@ sequenceDiagram
 - 外部 Relay にもつなぐ: bunker URI に外部 Relay を含めた場合や、`switch_relays` で端末が一覧を返した場合。一覧は端末が
   決めて（`SessionUpdate`）、ジョブ経路が `watch` に反映する。
 - 内蔵 Relay・外部 Relay どちらから来たかで処理は変えない（応答の宛先の既定にだけ使う）。
-- PR #3（内蔵 Relay）との関係: #3 の `relay::SignerKeys`（B の検索）と `mpsc::Sender<RelayRequest>`（B 宛ての検証済み
-  イベント）は、`RelayHub` の内蔵 Relay の半分にあたる。U6 は `RelayHub` の実装の中で、
-  - `watch`/`unwatch` を共有の可変な `SignerKeys` の実装に、
-  - #3 の `RelayRequest` のキューを `Inbox` そのものに一本化し（変換のための二段目のキューを作らない。変換は送る側で
-    行い、`try_send` の結果を `OK` に反映する）、
-  - `publish` の `BuiltIn` を、#3 の `routes` と**共有した内部の配信ハンドル**につなぐ（今の `routes` は配信器を外に
-    返さないので、返すように変える）、
-  - 外部 Relay のプールを足す。
+- PR #3（内蔵 Relay、main にマージ済み）との関係: `ports.rs` は #3 の型に合わせた（`Inbox` = #3 の `RelayRequest` の
+  キュー、`SignerKeys` と `RelayRequest` を再公開、イベントと鍵は `nostr` の型）。U6 は `RelayHub` の実装の中で、
+  - `watch`/`unwatch` を共有の可変な `SignerKeys` のスナップショットに反映し、
+  - キューは今のまま一本（`ports::inbox` の送り側を `router_with_relay` に渡す。変換のための二段目のキューを作らない）、
+  - `publish` の `BuiltIn` を、#3 の `routes` と**共有した内部の配信ハンドル**（今の `Connections::forward`）につなぐ（今の
+    `routes` は配信器を外に返さないので、返すように変える）、
+  - 外部 Relay のプールを足す（同じ検査を通し、`RelayRequest` に届いた Relay を足す）。
     結合試験: Inbox が満杯のときクライアントが `OK false` を受けること、公開した応答を内蔵 Relay の購読者が受けること。
     NIP-46 のジョブ経路（U5）は `ports.rs` の型だけを見る。
 
@@ -858,19 +868,19 @@ sequenceDiagram
 
 ## 8. 作業単位（誰がどのファイルを触るか）
 
-| 単位 | 内容                                                                                                                                                                                                         | 触るファイル・モジュール                                                                                          | 依存                        |
-| ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| U0   | 境目（この PR）。型を変えるときは Rust・TS・フィクスチャ（正例・負例）を一つの PR で                                                                                                                         | `docs/architecture.md`、`crates/rime-api/**`、`packages/api-types/**`、`crates/rime-server/src/{ports,config}.rs` | —                           |
-| U1   | rime-core の暗号と通信形式だけ（2.4 の a〜e）                                                                                                                                                                | `crates/rime-core/src/**`（`nip46.rs` を除く。新規 `wire.rs`・`channel.rs`・`device_key.rs`・`persist.rs`）       | —                           |
-| U2   | rime-wasm の束縛（2.3、`PairingSession` を含む）                                                                                                                                                             | `crates/rime-wasm/**`                                                                                             | U1                          |
-| U3   | サーバの API・認証（4.1）・保存層の表と条件付き更新の部品・登録の状態機械・失効・招待コード・KMS・バックアップの方針                                                                                         | `crates/rime-server/src/{api,auth,store}/**`、`main.rs`、`lib.rs` の router                                       | U1、U0                      |
-| U4   | Web Push（VAPID、RFC 8291、`PushSender` の実装、購読の版つき保存）と端末側の購読                                                                                                                             | `crates/rime-server/src/push/**`、`apps/web/src/lib/push/**`                                                      | U0、U3 の保存層             |
-| U5   | NIP-46 の**単独の持ち主**: `rime_core::nip46`（要求の解釈・応答の組み立て）、サーバのジョブ経路（claim・steps・complete の状態機械、再配信の永続タイマー、未送信記録の公開器）、端末の 10 メソッドと重複排除 | `crates/rime-core/src/nip46.rs`、`crates/rime-server/src/nip46/**`、`apps/web/src/lib/signer/**`                  | U1、U2、U3、U4、U6 の trait |
-| U6   | 内蔵 Relay（NIP-01 の WebSocket、kind 24133 のみ）と外部 Relay のプール = `RelayHub` の実装（6 章のキューの一本化を含む）                                                                                    | `crates/rime-server/src/relay/**`                                                                                 | U0（ports.rs）              |
-| U7   | WebApp の画面（登録、取り込み、端末一覧・追加・失効と取り消し、権限の設定、確認ページ、担当端末の表示（方式 Y））                                                                                            | `apps/web/src/routes/**`、`apps/web/src/lib/ui/**`                                                                | U2、U3 の API               |
-| U8   | Service Worker（push → 通知 → 自動署名）と権限判断。端末間の権限の同期（方式 X）または引き継ぎ（方式 Y）は U5 と分担                                                                                         | `apps/web/src/service-worker/**`、`apps/web/src/lib/policy/**`                                                    | U5 の `signer`              |
-| U9   | 端末の保存（IndexedDB の `JsShareStore`、端末鍵、`op_id`、compare-and-delete、`persist()`、失効通知による削除）                                                                                              | `apps/web/src/lib/storage/**`                                                                                     | U2                          |
-| U10  | 復旧キットのページ（別オリジン）                                                                                                                                                                             | `apps/kit/**`（新規）                                                                                             | U2、U9                      |
+| 単位 | 内容                                                                                                                                                                                                                                            | 触るファイル・モジュール                                                                                          | 依存                        |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| U0   | 境目（この PR）。型を変えるときは Rust・TS・フィクスチャ（正例・負例）を一つの PR で                                                                                                                                                            | `docs/architecture.md`、`crates/rime-api/**`、`packages/api-types/**`、`crates/rime-server/src/{ports,config}.rs` | —                           |
+| U1   | rime-core の暗号と通信形式だけ（2.4 の a〜e）                                                                                                                                                                                                   | `crates/rime-core/src/**`（`nip46.rs` を除く。新規 `wire.rs`・`channel.rs`・`device_key.rs`・`persist.rs`）       | —                           |
+| U2   | rime-wasm の束縛（2.3、`PairingSession` を含む）                                                                                                                                                                                                | `crates/rime-wasm/**`                                                                                             | U1                          |
+| U3   | サーバの API・認証（4.1）・保存層の表と条件付き更新の部品・登録の状態機械・失効・招待コード・KMS・バックアップの方針                                                                                                                            | `crates/rime-server/src/{api,auth,store}/**`、`main.rs`、`lib.rs` の router                                       | U1、U0                      |
+| U4   | Web Push（VAPID、RFC 8291、`PushSender` の実装、購読の版つき保存）と端末側の購読                                                                                                                                                                | `crates/rime-server/src/push/**`、`apps/web/src/lib/push/**`                                                      | U0、U3 の保存層             |
+| U5   | NIP-46 の**単独の持ち主**: `rime_core::nip46`（要求の解釈・応答の組み立て）、サーバのジョブ経路（claim・steps・complete の状態機械、再配信の永続タイマー、未送信記録の公開器）、端末の 10 メソッドと重複排除、`KnownClients` のスナップショット | `crates/rime-core/src/nip46.rs`、`crates/rime-server/src/nip46/**`、`apps/web/src/lib/signer/**`                  | U1、U2、U3、U4、U6 の trait |
+| U6   | 内蔵 Relay（NIP-01 の WebSocket、kind 24133 のみ）と外部 Relay のプール = `RelayHub` の実装（6 章のキューの一本化、Issue #6 の受付の公平さ（下の受け入れ条件）を含む）                                                                          | `crates/rime-server/src/relay/**`                                                                                 | U0（ports.rs）              |
+| U7   | WebApp の画面（登録、取り込み、端末一覧・追加・失効と取り消し、権限の設定、確認ページ、担当端末の表示（方式 Y））                                                                                                                               | `apps/web/src/routes/**`、`apps/web/src/lib/ui/**`                                                                | U2、U3 の API               |
+| U8   | Service Worker（push → 通知 → 自動署名）と権限判断。端末間の権限の同期（方式 X）または引き継ぎ（方式 Y）は U5 と分担                                                                                                                            | `apps/web/src/service-worker/**`、`apps/web/src/lib/policy/**`                                                    | U5 の `signer`              |
+| U9   | 端末の保存（IndexedDB の `JsShareStore`、端末鍵、`op_id`、compare-and-delete、`persist()`、失効通知による削除）                                                                                                                                 | `apps/web/src/lib/storage/**`                                                                                     | U2                          |
+| U10  | 復旧キットのページ（別オリジン）                                                                                                                                                                                                                | `apps/kit/**`（新規）                                                                                             | U2、U9                      |
 
 - `crates/rime-server/src/lib.rs` は U3・U4・U5・U6 が `mod` 行を足すので衝突しやすい。各自 1 行の追加に留める。
 - 保存層の表（ジョブ、リース、nonce、未送信記録、操作 ID、nonce 表）は U3 が定義し、ジョブの状態遷移の論理は U5 が書く。
@@ -883,6 +893,18 @@ sequenceDiagram
   4.1 の認証が試験ベクトルを通る、4.1 の初期登録の権限の試験、nonce の二段の確定（T1 の後・T2 の前に止めて同じ nonce が
   二度と出ないこと、4.4.3）、保存確認の再試行（古い回答が現在のチャレンジを消費しないこと、判定済みの再送）、保存確認の nonce が永続 pending に入らず T1 から検証に一回だけ渡ること（2.4 の U1-b）、キットの
   世代の予約と交代（4.5）、猶予の期限の端（4.6）。
+
+- **U6（と U5）の受け入れ条件: 受け口をつなぐ前の受付の公平さ**（Issue #6、PR #3 の 6 回目のレビュー）。内蔵 Relay の
+  `Inbox` を NIP-46 のジョブ経路につなぐ PR は、次が入るまでマージしない:
+  - **既知クライアントの予約枠**（R2・重要）: 全体の受付のトークンバケットとは別に、`KnownClients` が既知と答える
+    クライアント（B と接続済みのセッションを持つ C）用に予約した受付枠を設ける。未知の送信元には、送信元（IP のまとまり）
+    ごとに公平に配分する（一つの送信元が全体の枠を使い切れない）。既知の判定は U5 のセッションの情報から作る
+    （`KnownClients` のスナップショット）。
+  - **滑らかな送り主ごとの上限**（M1・軽微）: 送り主・送信元ごとの 1 秒の固定窓をトークンバケットなどにし、毎秒 5 件以上を
+    まとめて送る送り主の取りこぼしをなくす。
+  - **回帰試験**: レビューの再現手順（攻撃者の接続 8 本・64 本のそれぞれで、既知の正当なクライアントの要求が全部受け付け
+    られること。約 128 の送信元からの洪水の間も既知のクライアントの要求が通ること。まとめて送る 1 人の送り主が取りこぼされ
+    ないこと）を試験に入れる。
 
 ## 9. 決めたことと、オーナーの判断待ち
 

@@ -17,6 +17,7 @@ apps/                   pnpm workspace（Vite+）
   web/                  WebApp: SvelteKit + adapter-static の PWA（SPA）
                         Service Worker は src/service-worker/
   lp/                   ランディングページ: SvelteKit（全ページ prerender）
+  ios-probe/            iPhone 実機確認用の使い捨て PWA（本番とは別物。docs/ios-probe.md）
 packages/
   api-types/            WebApp とサーバ間の型（TypeScript）と、Rust との共有フィクスチャ
   crypto-interop/       rime-core の署名・暗号文を nostr-tools で検証するテスト
