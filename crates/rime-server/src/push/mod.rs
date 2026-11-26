@@ -26,7 +26,7 @@ use tokio::time::Instant;
 
 use crate::{
   ports::{PushOutcome, PushSender, PushTarget},
-  store::{Clock, PushDelivery, Store},
+  store::{Clock, Id, PushDelivery, Store},
 };
 
 use self::{destination::DestinationError, http::Http, vapid::Vapid};
@@ -177,7 +177,7 @@ impl WebPush {
     message: &PushMessage,
     expires: Option<u64>,
   ) -> Delivery {
-    let (device, version, subscription) = match target {
+    let (device, version, subscription, active_only) = match target {
       PushTarget::Device(key) => {
         let key = key.to_bytes();
         let active_only = !matches!(message, PushMessage::Enrollment { .. });
@@ -187,7 +187,7 @@ impl WebPush {
           .push_subscription(key, self.0.clock.now(), active_only)
           .await
         {
-          Ok(Some((version, subscription))) => (key, version, subscription),
+          Ok(Some((version, subscription))) => (key, version, subscription, Some(active_only)),
           Ok(None) => return Delivery::Failed,
           Err(_) => return Delivery::Retry,
         }
@@ -196,12 +196,23 @@ impl WebPush {
         device_key,
         subscription_version,
         subscription,
-      } => (device_key.to_bytes(), subscription_version, subscription),
+      } => (
+        device_key.to_bytes(),
+        subscription_version,
+        subscription,
+        None,
+      ),
     };
 
     let outcome = tokio::time::timeout(
       ATTEMPT_TIMEOUT,
-      self.deliver(&subscription, version, message, expires),
+      self.deliver(
+        &subscription,
+        version,
+        message,
+        expires,
+        active_only.map(|active_only| (device, active_only)),
+      ),
     )
     .await
     .unwrap_or(Delivery::Retry);
@@ -220,11 +231,15 @@ impl WebPush {
     version: u64,
     message: &PushMessage,
     expires: Option<u64>,
+    live_device: Option<(Id, bool)>,
   ) -> Delivery {
-    let now = self.0.clock.now();
-    if expires.is_some_and(|until| until <= now)
-      || matches!(message, PushMessage::Job { deadline, .. } if *deadline <= now)
-    {
+    let deadline = match message {
+      PushMessage::Job { deadline, .. } => {
+        Some(expires.map_or(*deadline, |until| until.min(*deadline)))
+      }
+      _ => expires,
+    };
+    if deadline.is_some_and(|until| until <= self.0.clock.now()) {
       return Delivery::Failed;
     }
     let Ok(_permit) = self.0.connections.acquire().await else {
@@ -244,15 +259,28 @@ impl WebPush {
     let make_request = |endpoint: &url::Url| {
       let now = self.0.clock.now();
       let headers = DeliveryHeaders::for_message(message, now, expires)?;
+      let ttl = headers.ttl;
       let request = self
         .0
         .request(endpoint, headers, &subscription.keys, message, now);
       if request.is_err() {
         tracing::debug!("Web Push request could not be built");
       }
-      request.ok()
+      request.ok().map(|request| (request, ttl))
     };
-    match self.0.http.post(destination, make_request).await {
+    let start = async |post: http::Post| {
+      let enqueue = move |now| post.start(now, deadline);
+      if let Some((device, active_only)) = live_device {
+        self
+          .0
+          .store
+          .start_device_push(device, version, active_only, self.0.clock.clone(), enqueue)
+          .await
+      } else {
+        Ok(enqueue(self.0.clock.now()))
+      }
+    };
+    match self.0.http.post(destination, make_request, start).await {
       Ok(Some(status)) => {
         let delivery = classify(status, version);
         self.0.response_warnings.record(status, delivery);
@@ -260,7 +288,7 @@ impl WebPush {
       }
       Ok(None) => Delivery::Failed,
       Err(_) => {
-        tracing::debug!("Web Push HTTPS request failed");
+        tracing::debug!("Web Push POST could not start or complete");
         Delivery::Retry
       }
     }
@@ -294,7 +322,6 @@ impl Inner {
       .header(header::AUTHORIZATION, auth)
       .header(header::CONTENT_ENCODING, "aes128gcm")
       .header(header::CONTENT_TYPE, "application/octet-stream")
-      .header("ttl", headers.ttl)
       .header("urgency", headers.urgency);
     if let Some(topic) = headers.topic {
       request = request.header("topic", topic);

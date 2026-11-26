@@ -95,26 +95,33 @@ impl Store {
   ) -> Result<Option<(u64, WebPushSubscription)>> {
     self
       .run(move |db| {
-        ensure!(!db.in_safe_mode(), "push unavailable during restore");
-        let device = db.device(&key, now)?;
-        if matches!(device, Device::Revoked | Device::Unknown)
-          || active_only && device != Device::Active
-        {
-          return Ok(None);
-        }
-        let account = enrollments::account(&db.main, &key)?;
-        ensure!(
-          !db.scopes_closed(&[Scope {
-            subject: account,
-            kind: CounterKind::Account
-          }])?,
-          "push account is isolated"
-        );
-        let Some(version) = subscription_version(&db.main, &key)? else {
+        let Some(version) = db.eligible_push_version(&key, now, active_only)? else {
           return Ok(None);
         };
         let bytes = secrets::get(&db.main, &db.keys, &key, PUSH)?;
         Ok(Some((version, serde_json::from_slice(&bytes)?)))
+      })
+      .await
+  }
+
+  /// Hand off the POST inside the writer job that checks the live subscription.
+  /// The callback queues a request synchronously and does no network I/O.
+  pub(crate) async fn start_device_push<T: Send + 'static>(
+    &self,
+    key: Id,
+    version: u64,
+    active_only: bool,
+    clock: std::sync::Arc<dyn super::Clock>,
+    start: impl FnOnce(u64) -> Option<T> + Send + 'static,
+  ) -> Result<Option<T>> {
+    self
+      .run(move |db| {
+        let now = clock.now();
+        let Some(current) = db.eligible_push_version(&key, now, active_only)? else {
+          return Ok(None);
+        };
+        ensure!(current == version, "push subscription changed before POST");
+        Ok(start(now))
       })
       .await
   }
@@ -221,6 +228,25 @@ pub(super) fn subscription_version(main: &Connection, key: &Id) -> Result<Option
 }
 
 impl Database {
+  fn eligible_push_version(&self, key: &Id, now: u64, active_only: bool) -> Result<Option<u64>> {
+    ensure!(!self.in_safe_mode(), "push unavailable during restore");
+    let device = self.device(key, now)?;
+    if matches!(device, Device::Revoked | Device::Unknown)
+      || active_only && device != Device::Active
+    {
+      return Ok(None);
+    }
+    let account = enrollments::account(&self.main, key)?;
+    ensure!(
+      !self.scopes_closed(&[Scope {
+        subject: account,
+        kind: CounterKind::Account,
+      }])?,
+      "push account is isolated"
+    );
+    subscription_version(&self.main, key)
+  }
+
   pub(super) fn enrollment_push_recipient(
     &self,
     actor: Id,

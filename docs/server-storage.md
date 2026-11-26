@@ -43,9 +43,9 @@ HTTP の接続先は `RIME_ADDR`（既定は `127.0.0.1:8080`）。公開 HTTPS 
 
 `rime-server backup PATH` は [SQLite Online Backup API](https://www.sqlite.org/backup.html) で `main.db` の整合したコピーを作り、コピーにだけ store ID、snapshot ID、commit sequence、取得時刻を記録する。出力先は新規パスを指定する。バックアップには `local.db`、その WAL、主鍵ファイル、VAPID 秘密鍵ファイルを含めない。保持期間は **30 日** とし、期限後の削除は運用者が行う。
 
-VAPID 秘密鍵ファイルは別に保管し、DB 復元後も同じ鍵を使用する。鍵を失った場合は `rime-server vapid generate` で新規ファイルを作り、対応する `RIME_VAPID_PUBLIC_KEY` を設定して起動する。端末の起動時の購読確認は公開鍵の不一致を検出すると自動で購読し直し、署名付きの PUT で新しい購読を登録する。
+VAPID 秘密鍵ファイルは別に保管し、DB 復元後も同じ鍵を使用する。鍵を失った場合は `rime-server vapid generate` で新規ファイルを作り、対応する `RIME_VAPID_PUBLIC_KEY` を設定して起動する。アプリに起動時の購読確認を配線した版から、端末は公開鍵の不一致を検出すると自動で購読し直し、署名付きの PUT で新しい購読を登録する。
 
-Web Push の `push_deliveries` は主 DB のバックアップに含む配信進捗で、ratchet の対象外とし、セーフモード中は配信・更新を停止する。購読の秘密は既存の封筒にのみ保持する。
+Web Push の `push_deliveries` は主 DB のバックアップに含む配信進捗で、ratchet の対象外とし、セーフモード中は配信・更新を停止する。購読の秘密は既存の封筒にのみ保持する。復元を確定して通常運転に戻ると、バックアップ時点で未完了だった通知が重複して届くことがある。
 
 1. 対象サーバーと管理コマンドを停止する。運用中の `local.db` とその WAL はその場に保持する。
 2. 既存の `main.db` と、存在する場合は対応する `main.db-wal`、`main.db-shm` を退避し、バックアップのコピーだけをデータディレクトリの `main.db` に配置する。元のバックアップは保持する。

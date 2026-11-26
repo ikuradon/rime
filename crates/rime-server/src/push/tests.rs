@@ -120,6 +120,7 @@ impl Drop for Files {
 }
 
 type PendingRequest = (Request<Vec<u8>>, oneshot::Sender<StatusCode>);
+type HandshakePause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 struct MockPush {
   origin: String,
@@ -129,6 +130,17 @@ struct MockPush {
 
 impl MockPush {
   async fn start(files: &Files) -> Self {
+    Self::serve(files, None).await
+  }
+
+  async fn start_paused(files: &Files) -> (Self, oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (connected, on_connect) = oneshot::channel();
+    let (resume, wait) = oneshot::channel();
+    let service = Self::serve(files, Some((connected, wait))).await;
+    (service, on_connect, resume)
+  }
+
+  async fn serve(files: &Files, mut pause: Option<HandshakePause>) -> Self {
     let CertifiedKey { cert, signing_key } =
       generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     fs::write(files.root.join("ca.der"), cert.der()).unwrap();
@@ -152,7 +164,12 @@ impl MockPush {
         let tls = tls.clone();
         let tx = tx.clone();
         let location = location.clone();
+        let pause = pause.take();
         tokio::spawn(async move {
+          if let Some((connected, resume)) = pause {
+            let _ = connected.send(());
+            let _ = resume.await;
+          }
           let Ok(stream) = tls.accept(socket).await else {
             return;
           };
@@ -208,6 +225,89 @@ impl MockPush {
       },
     }
   }
+}
+
+#[tokio::test]
+async fn revocation_during_tls_prevents_device_post_but_snapshot_still_sends() {
+  let files = Files::new();
+  let (mut mock, connected, resume) = MockPush::start_paused(&files).await;
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  files.seed_devices(&[FIRST, REVOKED]);
+  put(&store, &clock, REVOKED, mock.subscription("/device")).await;
+  let sender = files.sender(&store, clock.clone());
+  let account_id = Hex32::from_bytes(&ACCOUNT);
+  let device_key = Hex32::from_bytes(&REVOKED);
+  let normal = {
+    let sender = sender.clone();
+    let target = PushTarget::Device(device_key.clone());
+    let message = PushMessage::DevicesChanged {
+      account_id: account_id.clone(),
+    };
+    tokio::spawn(async move { sender.attempt(target, &message, None).await })
+  };
+  // The attempt has already loaded the subscription and opened TCP. Hold
+  // the mock's TLS handshake until the writer has committed revocation.
+  tokio::time::timeout(Duration::from_secs(5), connected)
+    .await
+    .unwrap()
+    .unwrap();
+  store
+    .enroll(FIRST, EnrollmentRoute::Revoke(REVOKED), clock.clone())
+    .await
+    .unwrap();
+  resume.send(()).unwrap();
+  assert_eq!(normal.await.unwrap(), Delivery::Failed);
+  assert!(mock.requests.try_recv().is_err());
+
+  let drain = tokio::spawn(async move { sender.drain_once().await.unwrap() });
+  let (request, reply) = mock.next().await;
+  assert_eq!(request.uri(), "/device");
+  assert_eq!(
+    decrypt(request.body()),
+    PushMessage::Revoked {
+      account_id,
+      device_key
+    }
+  );
+  reply.send(StatusCode::CREATED).unwrap();
+  drain.await.unwrap();
+  assert_eq!(files.count("revocation_push"), 0);
+}
+
+#[tokio::test]
+async fn replacing_subscription_during_tls_prevents_post_to_old_version() {
+  let files = Files::new();
+  let (mut mock, connected, resume) = MockPush::start_paused(&files).await;
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  files.seed_devices(&[FIRST]);
+  put(&store, &clock, FIRST, mock.subscription("/old")).await;
+  let sender = files.sender(&store, clock.clone());
+  let target = PushTarget::Device(Hex32::from_bytes(&FIRST));
+  let message = PushMessage::DevicesChanged {
+    account_id: Hex32::from_bytes(&ACCOUNT),
+  };
+  let attempt = {
+    let sender = sender.clone();
+    let target = target.clone();
+    let message = message.clone();
+    tokio::spawn(async move { sender.attempt(target, &message, None).await })
+  };
+  tokio::time::timeout(Duration::from_secs(5), connected)
+    .await
+    .unwrap()
+    .unwrap();
+  put(&store, &clock, FIRST, mock.subscription("/new")).await;
+  resume.send(()).unwrap();
+  assert_eq!(attempt.await.unwrap(), Delivery::Retry);
+  assert!(mock.requests.try_recv().is_err());
+
+  let retry = sender.send(target, message);
+  let (request, reply) = mock.next().await;
+  assert_eq!(request.uri(), "/new");
+  reply.send(StatusCode::CREATED).unwrap();
+  assert_eq!(retry.await.unwrap(), PushOutcome::Accepted);
 }
 
 impl Drop for MockPush {

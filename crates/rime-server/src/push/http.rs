@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use axum::{
@@ -17,6 +17,30 @@ use super::destination::{Destination, PushDestinations};
 pub(super) struct Http {
   public: TlsConnector,
   loopback: Option<TlsConnector>,
+}
+
+pub(super) struct Post {
+  sender: http1::SendRequest<Body>,
+  request: Request<Body>,
+  ttl: u64,
+}
+
+impl Post {
+  // Hyper queues the request synchronously. Only polling the HTTP connection
+  // performs socket I/O. The returned future just waits for the response.
+  pub(super) fn start(
+    mut self,
+    now: u64,
+    deadline: Option<u64>,
+  ) -> Option<impl Future<Output = Result<StatusCode, hyper::Error>> + Send + 'static> {
+    let ttl = deadline.map_or(self.ttl, |until| self.ttl.min(until.saturating_sub(now)));
+    if ttl == 0 {
+      return None;
+    }
+    self.request.headers_mut().insert("ttl", ttl.into());
+    let response = self.sender.send_request(self.request);
+    Some(async move { Ok(response.await?.status()) })
+  }
 }
 
 impl Http {
@@ -48,11 +72,15 @@ impl Http {
 
   // The caller supplies only approved socket addresses. TLS and Host still use
   // the original authority. A one-shot HTTP connection cannot follow Location.
-  pub(super) async fn post(
+  pub(super) async fn post<F>(
     &self,
     target: Destination,
-    make_request: impl FnOnce(&Url) -> Option<Request<Body>>,
-  ) -> Result<Option<StatusCode>> {
+    make_request: impl FnOnce(&Url) -> Option<(Request<Body>, u64)>,
+    start: impl AsyncFnOnce(Post) -> Result<Option<F>>,
+  ) -> Result<Option<StatusCode>>
+  where
+    F: Future<Output = Result<StatusCode, hyper::Error>>,
+  {
     let url = target.url;
     let name = match url
       .host()
@@ -79,7 +107,7 @@ impl Http {
         connector.connect(name.clone(), socket).await
       };
       if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(2), connect).await {
-        let Some(mut request) = make_request(&url) else {
+        let Some((mut request, ttl)) = make_request(&url) else {
           return Ok(None);
         };
         *request.uri_mut() = url[Position::BeforePath..].parse()?;
@@ -87,16 +115,24 @@ impl Http {
           header::HOST,
           url[Position::BeforeHost..Position::AfterPort].parse()?,
         );
-        let (mut sender, mut connection) = http1::Builder::new()
+        let (sender, mut connection) = http1::Builder::new()
           .max_buf_size(16 * 1024)
           .handshake(TokioIo::new(stream))
           .await?;
-        let response = sender.send_request(request);
+        let Some(response) = start(Post {
+          sender,
+          request,
+          ttl,
+        })
+        .await?
+        else {
+          return Ok(None);
+        };
         tokio::pin!(response);
         return tokio::select! {
           biased;
-          result = &mut response => Ok(Some(result?.status())),
-          _ = &mut connection => Ok(Some(response.await?.status())),
+          result = &mut response => Ok(Some(result?)),
+          _ = &mut connection => Ok(Some(response.await?)),
         };
       }
     }
