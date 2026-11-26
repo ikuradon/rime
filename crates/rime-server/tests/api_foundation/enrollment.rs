@@ -1247,6 +1247,136 @@ async fn lost_dkg_round_two_reply_releases_the_purpose_on_retry_after_restart() 
   assert_ne!(next.enrollment_id, ticket.enrollment_id);
 }
 
+struct PartialReshare {
+  signer: EnrollmentTicket,
+  user: EnrollmentTicket,
+  added_user: DeviceDkg,
+  source_signer: DeviceDkg,
+}
+
+async fn partial_reshare_with_earlier_signer_deadline(
+  files: &Files,
+  app: &Router,
+  creator: &DeviceKey,
+  added: &DeviceKey,
+) -> PartialReshare {
+  let (a, b) = activate_account(app, creator).await;
+  let signer = start(
+    app,
+    creator,
+    reshare_spec(added, &b, KeyPurpose::Signer, &known(&b)),
+  )
+  .await;
+  files.clock.set(NOW + 5);
+  let ticket = start(
+    app,
+    creator,
+    reshare_spec(added, &a, KeyPurpose::User, &known(&a)),
+  )
+  .await;
+  assert_eq!(ticket.expires_at, signer.expires_at + 5);
+  let enrollment = reshare(ticket, creator, added, &a);
+  let added_user = contribute(app, creator, added, &enrollment).await;
+  activate(app, added, &enrollment.ticket, &added_user).await;
+  PartialReshare {
+    signer,
+    user: enrollment.ticket,
+    added_user,
+    source_signer: b,
+  }
+}
+
+#[tokio::test]
+async fn b_deadline_revokes_partial_a_after_restart_closes_the_old_b_id() {
+  for restart_before_deadline in [false, true] {
+    let files = Files::new();
+    let app = files.app(files.store(), ORIGIN, Registration::Open);
+    let creator = DeviceKey::generate(&mut OsRng);
+    let added = DeviceKey::generate(&mut OsRng);
+    let partial =
+      partial_reshare_with_earlier_signer_deadline(&files, &app, &creator, &added).await;
+    let deadline = partial.signer.expires_at;
+    drop(app);
+
+    if restart_before_deadline {
+      files.clock.set(deadline - 1);
+      let app = files.app(files.store(), ORIGIN, Registration::Open);
+      assert_eq!(phase(&files, &partial.signer), "closed");
+      let target = format!(
+        "{START}/{}/new-device",
+        partial.signer.enrollment_id.as_str()
+      );
+      failure(
+        &signed_at(&app, &added, "GET", &target, vec![], deadline - 1).await,
+        StatusCode::GONE,
+        ErrorCode::EnrollmentClosed,
+      );
+      assert_eq!(phase(&files, &partial.user), "active");
+    }
+
+    files.clock.set(deadline);
+    let store = files.store();
+    let app = files.app(store.clone(), ORIGIN, Registration::Open);
+    assert_eq!(phase(&files, &partial.signer), "closed");
+    assert_eq!(phase(&files, &partial.user), "active");
+    let list: DeviceList = ok(&signed_at(&app, &creator, "GET", DEVICES, vec![], deadline).await);
+    let added_device = list
+      .devices
+      .iter()
+      .find(|device| device.device_key == key_id(&added))
+      .unwrap();
+    assert_eq!(added_device.state, DeviceState::Enrolling);
+    assert_eq!(added_device.pairs[0].state, PairState::Revoked);
+    assert_eq!(phase(&files, &partial.user), "closed");
+    assert!(
+      store
+        .pair_revoked(
+          partial.user.account_id.to_bytes(),
+          key_id(&added).to_bytes(),
+          partial.added_user.share.pair_id().to_bytes(),
+        )
+        .await
+        .unwrap()
+    );
+  }
+}
+
+#[tokio::test]
+async fn new_b_before_the_old_deadline_replaces_the_interrupted_attempt() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let creator = DeviceKey::generate(&mut OsRng);
+  let added = DeviceKey::generate(&mut OsRng);
+  let partial = partial_reshare_with_earlier_signer_deadline(&files, &app, &creator, &added).await;
+  drop(app);
+
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  assert_eq!(phase(&files, &partial.signer), "closed");
+  let next = start(
+    &app,
+    &creator,
+    reshare_spec(
+      &added,
+      &partial.source_signer,
+      KeyPurpose::Signer,
+      &known(&partial.source_signer),
+    ),
+  )
+  .await;
+  assert_ne!(next.enrollment_id, partial.signer.enrollment_id);
+  let deadline = partial.signer.expires_at;
+  assert!(next.expires_at > deadline);
+  files.clock.set(deadline);
+  assert_eq!(
+    signed_at(&app, &creator, "GET", DEVICES, vec![], deadline)
+      .await
+      .0,
+    StatusCode::OK
+  );
+  assert_eq!(phase(&files, &partial.user), "active");
+  assert_eq!(phase(&files, &next), "protocol");
+}
+
 #[tokio::test]
 async fn earlier_b_deadline_revokes_partial_a_and_retries_an_interrupted_sweep() {
   let files = Files::new();
@@ -1254,24 +1384,12 @@ async fn earlier_b_deadline_revokes_partial_a_and_retries_an_interrupted_sweep()
   let app = files.app(store.clone(), ORIGIN, Registration::Open);
   let creator = DeviceKey::generate(&mut OsRng);
   let added = DeviceKey::generate(&mut OsRng);
-  let (a, b) = activate_account(&app, &creator).await;
-  let pending_b = start(
-    &app,
-    &creator,
-    reshare_spec(&added, &b, KeyPurpose::Signer, &known(&b)),
-  )
-  .await;
-  files.clock.set(NOW + 5);
-  let ticket = start(
-    &app,
-    &creator,
-    reshare_spec(&added, &a, KeyPurpose::User, &known(&a)),
-  )
-  .await;
-  assert_eq!(ticket.expires_at, pending_b.expires_at + 5);
-  let added_a = reshare(ticket, &creator, &added, &a);
-  let pair = contribute(&app, &creator, &added, &added_a).await;
-  activate(&app, &added, &added_a.ticket, &pair).await;
+  let PartialReshare {
+    signer: pending_b,
+    user,
+    added_user,
+    ..
+  } = partial_reshare_with_earlier_signer_deadline(&files, &app, &creator, &added).await;
 
   let deadline = pending_b.expires_at;
   files.clock.set(deadline - 1);
@@ -1281,7 +1399,7 @@ async fn earlier_b_deadline_revokes_partial_a_and_retries_an_interrupted_sweep()
       .0,
     StatusCode::OK
   );
-  assert_eq!(phase(&files, &added_a.ticket), "active");
+  assert_eq!(phase(&files, &user), "active");
   assert_eq!(phase(&files, &pending_b), "protocol");
 
   let main = sql(&files);
@@ -1297,14 +1415,14 @@ async fn earlier_b_deadline_revokes_partial_a_and_retries_an_interrupted_sweep()
     StatusCode::SERVICE_UNAVAILABLE,
     ErrorCode::Unavailable,
   );
-  assert_eq!(phase(&files, &added_a.ticket), "active");
+  assert_eq!(phase(&files, &user), "active");
   assert_eq!(phase(&files, &pending_b), "protocol");
   assert!(
     store
       .pair_revoked(
         pending_b.account_id.to_bytes(),
         key_id(&added).to_bytes(),
-        pair.share.pair_id().to_bytes()
+        added_user.share.pair_id().to_bytes()
       )
       .await
       .unwrap()
@@ -1321,7 +1439,7 @@ async fn earlier_b_deadline_revokes_partial_a_and_retries_an_interrupted_sweep()
     .unwrap();
   assert_eq!(added_device.state, DeviceState::Enrolling);
   assert_eq!(added_device.pairs[0].state, PairState::Revoked);
-  assert_eq!(phase(&files, &added_a.ticket), "closed");
+  assert_eq!(phase(&files, &user), "closed");
   assert_eq!(phase(&files, &pending_b), "closed");
   assert_eq!(row_count(&main, "SELECT count(*) FROM tombstones"), 1);
   assert_eq!(

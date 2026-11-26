@@ -373,6 +373,17 @@ impl Database {
 
   pub(super) fn close_interrupted_enrollments(&mut self) -> Result<()> {
     let tx = self.main.transaction()?;
+    // Keep the deadline on the exact active pair before D8 closes its
+    // counterpart. The next sweep uses the same clock as normal requests.
+    tx.execute(
+      "UPDATE enrollments AS active
+       SET interrupted_counterpart_expires_at = interrupted.expires_at
+       FROM enrollments AS interrupted JOIN devices d ON d.device_key = interrupted.recipient
+       WHERE active.recipient = interrupted.recipient AND active.purpose <> interrupted.purpose
+       AND active.kind = 'reshare' AND active.phase = 'active' AND d.state = 'enrolling'
+       AND interrupted.kind = 'reshare' AND interrupted.phase IN ('protocol', 'pending')",
+      [],
+    )?;
     let interrupted = {
       let mut stmt = tx.prepare(
         "SELECT id FROM enrollments WHERE (kind = 'dkg' AND phase = 'protocol')
@@ -556,6 +567,14 @@ impl Database {
         "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
          VALUES (?1, ?2, ?3, ?4, 0, 'enrolling') ON CONFLICT (device_key) DO NOTHING",
         params![row.recipient, row.account, name, now],
+      )?;
+      // A fresh counterpart started before the deadline replaces the
+      // interrupted attempt. Expiration already ran before this start.
+      tx.execute(
+        "UPDATE enrollments SET interrupted_counterpart_expires_at = NULL
+         WHERE recipient = ?1 AND purpose <> ?2 AND phase = 'active'
+         AND interrupted_counterpart_expires_at IS NOT NULL",
+        params![row.recipient, purpose_name(row.purpose)],
       )?;
     }
     let kind = match row.kind {
@@ -800,7 +819,8 @@ impl EnrollmentRegistry for Registry<'_> {
 
 fn close(db: &Connection, id: &Id) -> Result<()> {
   db.execute(
-    "UPDATE enrollments SET phase = 'closed', challenge_id = NULL WHERE id = ?1",
+    "UPDATE enrollments SET phase = 'closed', challenge_id = NULL,
+     interrupted_counterpart_expires_at = NULL WHERE id = ?1",
     [id],
   )?;
   db.execute(

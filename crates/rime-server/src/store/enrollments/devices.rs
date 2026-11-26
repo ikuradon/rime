@@ -32,10 +32,12 @@ impl Database {
          JOIN devices d ON d.device_key = e.recipient
          WHERE e.kind = 'reshare' AND e.phase = 'active' AND d.state = 'enrolling'
          AND (
-           EXISTS (SELECT 1 FROM enrollments other WHERE other.recipient = e.recipient
+           e.interrupted_counterpart_expires_at <= ?1
+           OR EXISTS (SELECT 1 FROM enrollments other WHERE other.recipient = e.recipient
              AND other.purpose <> e.purpose AND other.phase IN ('protocol', 'pending')
              AND other.expires_at <= ?1)
-           OR (e.expires_at <= ?1 AND NOT EXISTS (SELECT 1 FROM enrollments other
+           OR (e.expires_at <= ?1 AND e.interrupted_counterpart_expires_at IS NULL
+             AND NOT EXISTS (SELECT 1 FROM enrollments other
              WHERE other.recipient = e.recipient AND other.phase <> 'closed' AND other.expires_at > ?1))
          )",
       )?;
@@ -51,8 +53,8 @@ impl Database {
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for mark in marks {
-      // Keep the expired counterpart open until the pair's revocation has
-      // been recorded, so an interrupted sweep can derive this mark again.
+      // Closing the pair also clears any retained deadline. Until the mark
+      // is applied, the next sweep can derive it again.
       self.revoke(mark)?;
     }
     Ok(())
