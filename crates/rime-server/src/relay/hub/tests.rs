@@ -275,6 +275,13 @@ async fn overlapping_watches_keep_old_routes_and_report_only_each_watchs_candida
     deadline(failed).await.unwrap()[1..],
     [ready(&bad_url, false)]
   );
+  let (retry, mut retried) = fixture.hub.watch(watch(b, vec![bad_url], since));
+  assert!(
+    timeout(Duration::from_millis(25), &mut retried)
+      .await
+      .is_err()
+  );
+  fixture.hub.unwatch(retry);
   fixture.hub.unwatch(trial);
   fixture.hub.unwatch(old);
   let request = event(&client, b, "old route still works");
@@ -349,12 +356,10 @@ async fn caps_apply_after_normalization_and_shared_peers_count_once_globally() {
 
   let first = hub.watch(watch(b, urls[..8].to_vec(), 0)).0;
   hub.watch(watch(b, urls[8..16].to_vec(), 0));
-  let (_, overflow) = hub.watch(watch(b, urls[16..17].to_vec(), 0));
+  let overflow = hub.watch(watch(b, urls[16..17].to_vec(), 0)).0;
   assert_eq!(hub.lock().peers.len(), 16);
-  assert_eq!(
-    deadline(overflow).await.unwrap()[1..],
-    [ready(&urls[16], false)]
-  );
+  // Inspect allocation without letting the queued connection tasks run.
+  assert!(hub.lock().watches[&overflow].relays.is_empty());
 
   let other = hub
     .watch(watch(

@@ -190,6 +190,14 @@ impl Peer {
         ready: watch::Sender::new(Readiness::Pending),
       });
       demand.watches.insert((since, id));
+      demand.ready.send_if_modified(|ready| {
+        if matches!(ready, Readiness::Failed) {
+          *ready = Readiness::Pending;
+          true
+        } else {
+          false
+        }
+      });
       receiver = Some(demand.ready.subscribe());
     });
     #[allow(clippy::expect_used)]
