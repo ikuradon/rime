@@ -11,7 +11,7 @@ use std::{
 use rime_api::{CreateAccountRequest, ErrorCode, Hex32, Registration};
 
 use super::{accounts::operation_result, *};
-use crate::kms::{Binding, KeyProvider, RETENTION_SECONDS, envelope_version};
+use crate::kms::{Binding, KeyProvider, RETENTION_SECONDS, envelope_version, with_key_checkpoint};
 
 const TARGET: Id = [11; 32];
 const DEVICE: Id = [12; 32];
@@ -159,22 +159,18 @@ fn crash_worker() {
   };
   let root = Path::new(&root);
   let mut db = Database::open(&root.join("data"), &root.join("master.key")).unwrap();
-  db.checkpoint = |stage| {
-    if std::env::var("RIME_TEST_STAGE").unwrap() == stage {
-      {
-        let mut out = std::io::stdout().lock();
-        writeln!(out, "rime-checkpoint-reached").unwrap();
-        out.flush().unwrap();
-      }
-      loop {
-        thread::park();
-      }
-    }
-  };
+  db.checkpoint = stop_at_checkpoint;
   let stage = std::env::var("RIME_TEST_STAGE").unwrap();
   let argument = std::env::var("RIME_TEST_ARGUMENT").ok();
   if stage.starts_with("key_") {
-    db.rotate_keys(&FixedClock).unwrap();
+    with_key_checkpoint(
+      |stage| {
+        stop_at_checkpoint(stage);
+        Ok(())
+      },
+      || db.rotate_keys(&FixedClock),
+    )
+    .unwrap();
   } else if stage.starts_with("restore_") {
     assert!(db.confirm_restore().unwrap());
   } else if stage.contains("nonce") {
@@ -203,12 +199,25 @@ fn crash_worker() {
   panic!("child terminated before reaching checkpoint {stage}");
 }
 
+fn stop_at_checkpoint(stage: &str) {
+  if std::env::var("RIME_TEST_STAGE").unwrap() == stage {
+    {
+      let mut out = std::io::stdout().lock();
+      writeln!(out, "rime-checkpoint-reached").unwrap();
+      out.flush().unwrap();
+    }
+    loop {
+      thread::park();
+    }
+  }
+}
+
 #[test]
 fn sqlite_migrations_restart_and_retry_transactionally() {
   let files = Files::new();
   {
     let db = files.open();
-    for connection in [&db.main, &db.local] {
+    for (connection, migrations) in [(&db.main, 1), (&db.local, 2)] {
       let journal: String = connection
         .pragma_query_value(None, "journal_mode", |r| r.get(0))
         .unwrap();
@@ -216,7 +225,7 @@ fn sqlite_migrations_restart_and_retry_transactionally() {
         .pragma_query_value(None, "synchronous", |r| r.get(0))
         .unwrap();
       assert_eq!((journal.as_str(), sync), ("wal", 2));
-      assert_eq!(count(connection, "schema_migrations"), 1);
+      assert_eq!(count(connection, "schema_migrations"), migrations);
     }
   }
   let mut db = files.open();
@@ -558,15 +567,39 @@ fn nonce_consumption_is_durable_at_both_commit_boundaries() {
     drop(db);
     let encoded = Hex32::from_bytes(&id);
     files.crash(stage, Some(encoded.as_str()));
-    let mut db = files.open();
-    let attempt = db.consume_nonce(&TARGET, PURPOSE, &id, &guard(None));
+    let local = Connection::open(files.directory().join("local.db")).unwrap();
+    let main = Connection::open(files.directory().join("main.db")).unwrap();
+    let consumed = main
+      .query_row("SELECT consumed FROM nonce_refs", [], |row| {
+        row.get::<_, bool>(0)
+      })
+      .unwrap();
+    assert_eq!(consumed, stage == "nonce_main_committed");
     if stage == "before_nonce_commit" {
-      assert_eq!(&*attempt.unwrap(), NONCE);
+      assert_eq!(
+        local
+          .query_row("SELECT burning FROM secret_nonces", [], |row| row
+            .get::<_, i64>(0))
+          .unwrap(),
+        0
+      );
+    } else if stage == "nonce_burning" {
+      assert_eq!(
+        local
+          .query_row("SELECT burning FROM secret_nonces", [], |row| row
+            .get::<_, i64>(0))
+          .unwrap(),
+        1
+      );
     } else {
-      assert!(attempt.is_err());
+      assert_eq!(count(&local, "secret_nonces"), 0);
     }
+    drop((local, main));
+    let mut db = files.open();
+    let epoch = db.nonce_epoch().unwrap();
+    assert!(epoch.is_some());
     assert!(
-      db.consume_nonce(&TARGET, PURPOSE, &id, &guard(None))
+      db.consume_nonce(&TARGET, PURPOSE, &id, &guard(epoch))
         .is_err()
     );
     drop(db);
@@ -577,11 +610,95 @@ fn nonce_consumption_is_durable_at_both_commit_boundaries() {
       db.consume_nonce(&TARGET, PURPOSE, &id, &guard(None))
         .is_err()
     );
+    let epoch = db.nonce_epoch().unwrap();
     assert!(
-      db.consume_nonce(&TARGET, PURPOSE, &id, &guard(db.nonce_epoch().unwrap()))
+      db.consume_nonce(&TARGET, PURPOSE, &id, &guard(epoch))
         .is_err()
     );
   }
+}
+
+#[test]
+fn dual_nonce_write_failure_closes_attempt_before_retry_and_after_restart() {
+  for restart in [false, true] {
+    let files = Files::new();
+    let mut db = files.open();
+    let initial = guard(db.nonce_epoch().unwrap());
+    let id = db.issue_nonce(&TARGET, PURPOSE, &initial, NONCE).unwrap();
+    db.local
+      .execute_batch(
+        "CREATE TRIGGER fail_burn BEFORE UPDATE OF burning ON secret_nonces
+       BEGIN SELECT RAISE(ABORT, 'synthetic local failure'); END;",
+      )
+      .unwrap();
+    db.main
+      .execute_batch(
+        "CREATE TRIGGER fail_consumed BEFORE UPDATE OF consumed ON nonce_refs
+       BEGIN SELECT RAISE(ABORT, 'synthetic main failure'); END;
+       CREATE TRIGGER fail_reset BEFORE DELETE ON nonce_refs
+       BEGIN SELECT RAISE(ABORT, 'synthetic reset failure'); END;",
+      )
+      .unwrap();
+
+    assert!(db.consume_nonce(&TARGET, PURPOSE, &id, &initial).is_err());
+    assert!(db.consume_nonce(&TARGET, PURPOSE, &id, &initial).is_err());
+    for (connection, sql) in [
+      (&db.local, "SELECT burning FROM secret_nonces"),
+      (&db.main, "SELECT consumed FROM nonce_refs"),
+    ] {
+      assert_eq!(
+        connection
+          .query_row(sql, [], |r| r.get::<_, i64>(0))
+          .unwrap(),
+        0
+      );
+    }
+
+    // Remove the failures without any successful T1 or epoch reset in the interim.
+    db.local.execute_batch("DROP TRIGGER fail_burn;").unwrap();
+    db.main
+      .execute_batch("DROP TRIGGER fail_consumed; DROP TRIGGER fail_reset;")
+      .unwrap();
+    if restart {
+      drop(db);
+      db = files.open();
+    }
+    assert!(db.consume_nonce(&TARGET, PURPOSE, &id, &initial).is_err());
+    let current = guard(db.nonce_epoch().unwrap());
+    assert_ne!(current.epoch, initial.epoch);
+    assert!(db.consume_nonce(&TARGET, PURPOSE, &id, &current).is_err());
+    let fresh = db.issue_nonce(&TARGET, PURPOSE, &current, NONCE).unwrap();
+    assert_ne!(fresh, id);
+    assert_eq!(
+      &*db
+        .consume_nonce(&TARGET, PURPOSE, &fresh, &current)
+        .unwrap(),
+      NONCE
+    );
+  }
+}
+
+#[test]
+fn nonce_writer_migration_closes_attempts_without_a_shutdown_record() {
+  let files = Files::new();
+  let id = files
+    .open()
+    .issue_nonce(&TARGET, PURPOSE, &guard(None), NONCE)
+    .unwrap();
+  // Reconstruct the previous local schema with a still-unconsumed attempt.
+  let local = Connection::open(files.directory().join("local.db")).unwrap();
+  local
+    .execute_batch(
+      "ALTER TABLE ratchet DROP COLUMN nonce_writer_open;
+     DELETE FROM schema_migrations WHERE number = 2;",
+    )
+    .unwrap();
+  drop(local);
+  let mut db = files.open();
+  let current = guard(db.nonce_epoch().unwrap());
+  assert!(current.epoch.is_some());
+  assert!(db.consume_nonce(&TARGET, PURPOSE, &id, &current).is_err());
+  assert_eq!(count(&db.local, "schema_migrations"), 2);
 }
 
 #[test]
@@ -738,12 +855,11 @@ async fn rotation_resumes_with_readable_old_backup_and_retires_after_overlap() {
       SECRET
     );
     store.rotate_keys(Arc::new(FixedClock)).await.unwrap();
-    assert_eq!(
-      &*store
+    assert!(
+      store
         .consume_nonce(TARGET, PURPOSE.into(), id, guard(None))
         .await
-        .unwrap(),
-      NONCE
+        .is_err()
     );
     assert_eq!(store.retire_keys(NOW + RETENTION_SECONDS).await.unwrap(), 0);
     let version = store
@@ -773,6 +889,93 @@ async fn rotation_resumes_with_readable_old_backup_and_retires_after_overlap() {
       1
     );
   }
+}
+
+#[test]
+fn key_rotation_rewraps_a_nonce_preserved_across_clean_shutdown() {
+  let files = Files::new();
+  let id = files
+    .open()
+    .issue_nonce(&TARGET, PURPOSE, &guard(None), NONCE)
+    .unwrap();
+  let mut db = files.open();
+  db.rotate_keys(&FixedClock).unwrap();
+  let envelope: Vec<u8> = db
+    .local
+    .query_row("SELECT envelope FROM secret_nonces", [], |r| r.get(0))
+    .unwrap();
+  assert_eq!(envelope_version(&envelope).unwrap(), 2);
+  assert_eq!(
+    &*db
+      .consume_nonce(&TARGET, PURPOSE, &id, &guard(None))
+      .unwrap(),
+    NONCE
+  );
+}
+
+fn fail_key_parent_sync(stage: &str) -> std::io::Result<()> {
+  if stage == "key_parent_sync" {
+    return Err(std::io::Error::other("synthetic directory sync failure"));
+  }
+  Ok(())
+}
+
+#[tokio::test]
+async fn key_rename_crash_requires_parent_sync_before_rotation_resumes() {
+  let files = Files::new();
+  let store = Store::open(&files.directory(), &files.key()).unwrap();
+  store
+    .write_secret(
+      TARGET,
+      PURPOSE.into(),
+      rime_core::Zeroizing::new(SECRET.to_vec()),
+    )
+    .await
+    .unwrap();
+  drop(store);
+  files.crash("key_ring_renamed", None);
+  assert!(fs::metadata(files.key()).unwrap().len() > 32);
+  let error = with_key_checkpoint(fail_key_parent_sync, || {
+    Database::open(&files.directory(), &files.key())
+  })
+  .err()
+  .unwrap();
+  assert!(format!("{error:#}").contains("synthetic directory sync failure"));
+  let mut db = files.open();
+  let current_envelope_version = |db: &Database| {
+    let envelope: Vec<u8> = db
+      .main
+      .query_row("SELECT envelope FROM sealed_records", [], |r| r.get(0))
+      .unwrap();
+    envelope_version(&envelope).unwrap()
+  };
+  assert_eq!(current_envelope_version(&db), 1);
+  assert_eq!(db.keys.current(), 2);
+  assert!(db.keys.rotation_pending());
+  db.rotate_keys(&FixedClock).unwrap();
+  assert_eq!(current_envelope_version(&db), 2);
+}
+
+#[test]
+fn key_parent_sync_failure_blocks_key_adoption_and_restart() {
+  let files = Files::new();
+  let mut db = files.open();
+  assert!(with_key_checkpoint(fail_key_parent_sync, || db.rotate_keys(&FixedClock)).is_err());
+  assert_eq!(db.keys.current(), 1);
+  assert!(fs::metadata(files.key()).unwrap().len() > 32);
+  drop(db);
+  assert!(
+    with_key_checkpoint(fail_key_parent_sync, || Database::open(
+      &files.directory(),
+      &files.key()
+    ))
+    .is_err()
+  );
+  let mut db = files.open();
+  assert_eq!(db.keys.current(), 2);
+  assert!(db.keys.rotation_pending());
+  db.rotate_keys(&FixedClock).unwrap();
+  assert!(!db.keys.rotation_pending());
 }
 
 #[tokio::test]

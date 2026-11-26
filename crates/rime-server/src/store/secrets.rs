@@ -8,10 +8,17 @@ use crate::kms::{Binding, FileKeys, KeyProvider, envelope_version, random};
 const RECORDS: &str = "sealed_records";
 const NONCES: &str = "secret_nonces";
 
+#[derive(PartialEq, Eq)]
+pub(super) enum NonceWriter {
+  Starting,
+  Ready,
+  ResetRequired,
+}
+
 /// State to recheck on the writer immediately before consuming a one-use nonce.
 #[derive(Clone, Debug)]
 pub struct NonceGuard {
-  /// Recovery epoch observed when the attempt was created.
+  /// Nonce epoch observed when the attempt was created.
   pub epoch: Option<Id>,
   /// Scopes required by the attempt, including all affected accounts.
   pub scopes: Vec<Scope>,
@@ -20,11 +27,12 @@ pub struct NonceGuard {
 }
 
 impl Store {
-  /// Returns the epoch to bind new leases or challenges to. A restore changes it.
+  /// Returns the epoch to bind new leases or challenges to.
+  /// A restore, an interrupted writer, or an uncertain nonce write may invalidate the epoch.
   /// # Errors
   /// The store is restoring or SQLite is unavailable.
   pub async fn nonce_epoch(&self) -> Result<Option<Id>> {
-    self.run(|db| db.nonce_epoch()).await
+    self.run(Database::nonce_epoch).await
   }
 
   /// Publishes a new ID and encrypted one-use nonce for the target and purpose.
@@ -119,11 +127,69 @@ impl Store {
 }
 
 impl Database {
-  pub(super) fn nonce_epoch(&self) -> Result<Option<Id>> {
+  pub(super) fn start_nonce_writer(&mut self) -> Result<()> {
+    let unclean: bool = self.local.query_row(
+      "SELECT nonce_writer_open FROM ratchet WHERE singleton = 1",
+      [],
+      |r| r.get(0),
+    )?;
+    if unclean && !self.in_safe_mode() {
+      let has_refs = self
+        .main
+        .query_row("SELECT EXISTS (SELECT 1 FROM nonce_refs)", [], |r| {
+          r.get::<_, bool>(0)
+        })?;
+      if has_refs {
+        self.reset_nonce_attempts()?;
+      }
+    }
+    // Establish the durable fallback before any T1 can run. A write failure
+    // on both DBs may leave no record of the attempted consumption.
+    self.local.execute(
+      "UPDATE ratchet SET nonce_writer_open = 1 WHERE singleton = 1",
+      [],
+    )?;
+    self.nonce_writer = NonceWriter::Ready;
+    Ok(())
+  }
+
+  pub(super) fn close_nonce_writer(&self) {
+    if self.nonce_writer == NonceWriter::Ready
+      && !std::thread::panicking()
+      && self
+        .local
+        .execute(
+          "UPDATE ratchet SET nonce_writer_open = 0 WHERE singleton = 1",
+          [],
+        )
+        .is_err()
+    {
+      tracing::warn!("could not record a clean nonce writer shutdown");
+    }
+  }
+
+  fn reset_nonce_attempts(&mut self) -> Result<()> {
+    let epoch: Id = random()?;
+    let tx = self.main.transaction()?;
+    tx.execute(
+      "UPDATE store_state SET nonce_epoch = ?1 WHERE singleton = 1",
+      [epoch],
+    )?;
+    tx.execute("DELETE FROM nonce_refs", [])?;
+    tx.commit()?;
+    self.local.execute("DELETE FROM secret_nonces", [])?;
+    Ok(())
+  }
+
+  pub(super) fn nonce_epoch(&mut self) -> Result<Option<Id>> {
     ensure!(
       !self.in_safe_mode(),
       "nonce operations unavailable during restore"
     );
+    if self.nonce_writer == NonceWriter::ResetRequired {
+      self.reset_nonce_attempts()?;
+      self.nonce_writer = NonceWriter::Ready;
+    }
     Ok(
       self
         .main
@@ -131,7 +197,7 @@ impl Database {
     )
   }
 
-  fn check_nonce_guard(&self, guard: &NonceGuard) -> Result<()> {
+  fn check_nonce_guard(&mut self, guard: &NonceGuard) -> Result<()> {
     ensure!(
       self.nonce_epoch()? == guard.epoch && !self.scopes_closed(&guard.scopes)?,
       "nonce attempt is closed"
@@ -211,7 +277,11 @@ impl Database {
     let changed = self.main.execute(
       "UPDATE nonce_refs SET consumed = 1 WHERE target = ?1 AND purpose = ?2 AND nonce_id = ?3 AND consumed = 0",
       params![target, purpose, id],
-    )?;
+    );
+    if !matches!(deleted, Ok(Some(_))) && !matches!(changed, Ok(1)) {
+      self.nonce_writer = NonceWriter::ResetRequired;
+    }
+    let changed = changed?;
     #[cfg(test)]
     self.at("nonce_main_committed");
     ensure!(changed == 1, "nonce attempt is closed");

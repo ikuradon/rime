@@ -99,10 +99,12 @@ impl FileKeys {
     );
     let (current, entries) = Self::decode(&bytes)?;
     match std::fs::remove_file(sidecar(&path, ".rime-rotating")) {
-      Ok(()) => File::open(path.parent().context("master key path has no parent")?)?.sync_all()?,
+      Ok(()) => {}
       Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
       Err(error) => return Err(error).context("remove interrupted key staging file"),
     }
+    // A crashed rotation may have renamed the staging file before syncing its directory.
+    sync_parent(&path)?;
     Ok(Self {
       path,
       current,
@@ -160,17 +162,13 @@ impl FileKeys {
   }
 
   fn save(&self, keep: impl Fn(u32, &Key) -> bool) -> Result<()> {
-    let parent = self
-      .path
-      .parent()
-      .context("master key path has no parent")?;
     let temporary = sidecar(&self.path, ".rime-rotating");
     let mut file = OpenOptions::new()
       .write(true)
       .create_new(true)
       .mode(0o600)
       .open(&temporary)?;
-    let result = (|| {
+    let result = (|| -> Result<()> {
       file.write_all(MAGIC)?;
       file.write_all(&self.current.to_be_bytes())?;
       for (&version, key) in &self.entries {
@@ -182,7 +180,9 @@ impl FileKeys {
       }
       file.sync_all()?;
       std::fs::rename(&temporary, &self.path)?;
-      File::open(parent)?.sync_all()
+      #[cfg(test)]
+      key_checkpoint("key_ring_renamed")?;
+      sync_parent(&self.path)
     })();
     if result.is_err() {
       let _ = std::fs::remove_file(&temporary);
@@ -273,6 +273,37 @@ impl FileKeys {
       .context("envelope key version is unavailable")?;
     Ok(XChaCha20Poly1305::new((&*key.bytes).into()))
   }
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
+  let parent = path.parent().context("master key path has no parent")?;
+  (|| {
+    #[cfg(test)]
+    key_checkpoint("key_parent_sync")?;
+    File::open(parent)?.sync_all()
+  })()
+  .context("sync master key directory")
+}
+
+#[cfg(test)]
+type KeyCheckpoint = fn(&str) -> std::io::Result<()>;
+
+#[cfg(test)]
+thread_local! {
+  static KEY_CHECKPOINT: std::cell::Cell<KeyCheckpoint> = const { std::cell::Cell::new(|_| Ok(())) };
+}
+
+#[cfg(test)]
+fn key_checkpoint(stage: &str) -> std::io::Result<()> {
+  KEY_CHECKPOINT.get()(stage)
+}
+
+#[cfg(test)]
+pub(crate) fn with_key_checkpoint<T>(checkpoint: KeyCheckpoint, action: impl FnOnce() -> T) -> T {
+  let previous = KEY_CHECKPOINT.replace(checkpoint);
+  let result = action();
+  KEY_CHECKPOINT.set(previous);
+  result
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {

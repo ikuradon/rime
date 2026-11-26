@@ -165,6 +165,7 @@ pub(crate) struct Database {
   keys: FileKeys,
   id: Id,
   safe_mode: bool,
+  nonce_writer: secrets::NonceWriter,
   needs_tombstone_retry: bool,
   creation_rate: accounts::CreationRate,
   #[cfg(test)]
@@ -173,7 +174,10 @@ pub(crate) struct Database {
 }
 
 const MAIN_MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("migrations/0001-main.sql"))];
-const LOCAL_MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("migrations/0001-local.sql"))];
+const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
+  (1, include_str!("migrations/0001-local.sql")),
+  (2, include_str!("migrations/0002-local.sql")),
+];
 
 impl Database {
   fn open(directory: &Path, master_key: &Path) -> Result<Self> {
@@ -212,6 +216,7 @@ impl Database {
       keys,
       id,
       safe_mode: false,
+      nonce_writer: secrets::NonceWriter::Starting,
       needs_tombstone_retry: false,
       creation_rate: accounts::CreationRate::default(),
       _lock: lock,
@@ -219,6 +224,7 @@ impl Database {
       checkpoint: |_| {},
     };
     db.reconcile()?;
+    db.start_nonce_writer()?;
     Ok(db)
   }
 
@@ -229,6 +235,12 @@ impl Database {
   #[cfg(test)]
   fn at(&self, stage: &str) {
     (self.checkpoint)(stage);
+  }
+}
+
+impl Drop for Database {
+  fn drop(&mut self) {
+    self.close_nonce_writer();
   }
 }
 
