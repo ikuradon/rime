@@ -92,20 +92,13 @@ async function sendTo(sub: StoredSubscription, pushId: string, intent: Intent): 
     },
     payload.sentAt,
   );
+  let res: Awaited<ReturnType<typeof sendNotification>>;
   try {
-    const res = await sendNotification(sub, JSON.stringify(payload), { TTL: 120, urgency: "high" });
-    appendLog({
-      kind: "push-accepted",
-      pushId,
-      target: sub.id,
-      message: `accepted by ${host} (HTTP ${String(res.statusCode)})`,
-      result: null,
-    });
-    return true;
+    res = await sendNotification(sub, JSON.stringify(payload), { TTL: 120, urgency: "high" });
   } catch (error: unknown) {
     const code = error instanceof WebPushError ? ` HTTP ${String(error.statusCode)}` : "";
     const reason = error instanceof Error ? error.message : String(error);
-    appendLog({
+    tryLog({
       kind: "push-failed",
       pushId,
       target: sub.id,
@@ -114,6 +107,28 @@ async function sendTo(sub: StoredSubscription, pushId: string, intent: Intent): 
     });
     err(`push to ${host} failed${code}: ${reason}`);
     return false;
+  }
+  tryLog({
+    kind: "push-accepted",
+    pushId,
+    target: sub.id,
+    message: `accepted by ${host} (HTTP ${String(res.statusCode)})`,
+    result: null,
+  });
+  return true;
+}
+
+/**
+ * Logging after the push left must not turn a sent push into a "failed" one: if the log
+ * cannot take the line (it is full), say so and carry on.
+ */
+function tryLog(entry: Omit<LogEntry, "at">): void {
+  try {
+    appendLog(entry);
+  } catch (error: unknown) {
+    err(
+      `push was sent, but this line could not be logged: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 
