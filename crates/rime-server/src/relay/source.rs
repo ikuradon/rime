@@ -46,10 +46,14 @@ pub(super) fn group(peer: IpAddr, headers: &HeaderMap, config: &RelayConfig) -> 
   } else {
     peer
   };
-  match client {
-    IpAddr::V4(_) => client,
+  group_ip(client, config.ipv6_prefix_length)
+}
+
+pub(super) fn group_ip(ip: IpAddr, ipv6_prefix_length: u8) -> IpAddr {
+  match ip.to_canonical() {
+    IpAddr::V4(ip) => IpAddr::V4(ip),
     IpAddr::V6(ip) => {
-      let host_bits = u32::from(128 - config.ipv6_prefix_length);
+      let host_bits = u32::from(128 - ipv6_prefix_length);
       let mask = u128::MAX.checked_shl(host_bits).unwrap_or_default();
       IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & mask))
     }

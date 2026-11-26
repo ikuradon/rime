@@ -2,6 +2,9 @@
 
 mod config;
 mod connections;
+mod destination;
+mod external;
+mod hub;
 mod inbox;
 mod protocol;
 mod rate;
@@ -31,7 +34,11 @@ use nostr::prelude::{Event, PublicKey};
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::mpsc;
 
+use crate::ports::{KnownClients, RelayRef};
+
 pub use self::config::{RelayConfig, RelayPolicy};
+pub use self::destination::{PreparedRelays, RelayDestinationPolicy, TooManyRelays};
+pub use self::hub::RelayHub;
 pub use self::inbox::RelayRequest;
 pub use self::source::ForwardedHeader;
 use self::{connections::Connections, inbox::Inbox};
@@ -55,8 +62,10 @@ struct Relay {
   config: RelayConfig,
   connections: Arc<Connections>,
   signers: Arc<dyn SignerKeys>,
+  watched: Option<Arc<hub::SignerSnapshot>>,
   inbox: Option<Inbox>,
   rate_disconnects: AtomicU64,
+  oversized_external_events: AtomicU64,
 }
 
 fn warn_overload(counter: &AtomicU64, reason: &str) {
@@ -134,14 +143,28 @@ impl Relay {
     requests: Option<mpsc::Sender<RelayRequest>>,
   ) -> Self {
     source::prepare_trusted_proxies(&mut config.trusted_proxies);
-    let inbox = requests.map(|sender| Inbox::new(sender, &config));
+    let inbox = requests.map(|sender| Inbox::new(sender, &config, None));
     Self {
       connections: Arc::new(Connections::default()),
       config,
       signers,
+      watched: None,
       inbox,
       rate_disconnects: AtomicU64::new(0),
+      oversized_external_events: AtomicU64::new(0),
     }
+  }
+
+  fn with_hub(
+    config: RelayConfig,
+    watched: Arc<hub::SignerSnapshot>,
+    requests: mpsc::Sender<RelayRequest>,
+    known: Arc<dyn KnownClients>,
+  ) -> Self {
+    let mut relay = Self::new(config, watched.clone(), None);
+    relay.inbox = Some(Inbox::new(requests, &relay.config, Some(known)));
+    relay.watched = Some(watched);
+    relay
   }
 
   fn router(self: Arc<Self>) -> Router {
@@ -182,6 +205,7 @@ impl Relay {
     };
     match protocol::verified_event(raw).and_then(|event| self.forward(source, event)) {
       Ok(()) => json!(["OK", id, true, ""]),
+      Err(inbox::DUPLICATE) => json!(["OK", id, true, inbox::DUPLICATE]),
       Err(reason) => json!(["OK", id, false, reason]),
     }
   }
@@ -201,9 +225,43 @@ impl Relay {
     // tagged. The relay cannot classify encrypted payloads and must avoid feeding
     // locally authored traffic back into the request inbox.
     if !response && let (Some(signer), Some(inbox)) = (local_recipient, &self.inbox) {
-      inbox.enqueue(&self.config, source, signer, &event)?;
+      self.admit(inbox, source, signer, &event, RelayRef::BuiltIn)?;
     }
     self.connections.forward(&event);
     Ok(())
+  }
+
+  fn accept_external(&self, source: IpAddr, signer: PublicKey, event: Event, url: &str) {
+    if protocol::recipient(&event) == Some(signer)
+      && !self.signers.contains(&event.pubkey)
+      && let Some(inbox) = &self.inbox
+    {
+      let source = source::group_ip(source, self.config.ipv6_prefix_length);
+      let _ = self.admit(
+        inbox,
+        source,
+        signer,
+        &Arc::new(event),
+        RelayRef::External(url.to_owned()),
+      );
+    }
+  }
+
+  fn admit(
+    &self,
+    inbox: &Inbox,
+    source: IpAddr,
+    signer: PublicKey,
+    event: &Arc<Event>,
+    relay: RelayRef,
+  ) -> Result<(), &'static str> {
+    if let Some(watched) = &self.watched
+      && watched
+        .since(&signer)
+        .is_none_or(|since| event.created_at.as_secs() < since)
+    {
+      return Err("restricted: event predates the active signer watch or the signer is unwatched");
+    }
+    inbox.enqueue(&self.config, source, signer, event, relay)
   }
 }
