@@ -4,6 +4,7 @@ mod config;
 mod connections;
 mod inbox;
 mod protocol;
+mod rate;
 mod socket;
 mod source;
 
@@ -133,11 +134,12 @@ impl Relay {
     requests: Option<mpsc::Sender<RelayRequest>>,
   ) -> Self {
     source::prepare_trusted_proxies(&mut config.trusted_proxies);
+    let inbox = requests.map(|sender| Inbox::new(sender, &config));
     Self {
       connections: Arc::new(Connections::default()),
       config,
       signers,
-      inbox: requests.map(Inbox::new),
+      inbox,
       rate_disconnects: AtomicU64::new(0),
     }
   }

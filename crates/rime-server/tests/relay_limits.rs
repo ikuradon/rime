@@ -118,7 +118,12 @@ async fn publish(socket: &mut Socket, signed: &Event) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unmatched_subscriber_survives_eight_concurrent_legal_bursts() {
-  let (url, server) = start(RelayConfig::default(), BTreeSet::new()).await;
+  // This test's independent publishers all use the same loopback address.
+  let config = RelayConfig {
+    new_connections_per_source_per_second: 16,
+    ..RelayConfig::default()
+  };
+  let (url, server) = start(config, BTreeSet::new()).await;
   let author = Keys::generate();
   let excluded = Keys::generate().public_key();
   let watched = Keys::generate().public_key();

@@ -2,17 +2,22 @@ use std::{
   collections::HashMap,
   net::IpAddr,
   sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, atomic::AtomicU64},
+  time::Duration,
 };
 
 use nostr::prelude::Event;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::{
   RelayConfig,
   protocol::{self, Filter},
+  rate::TokenBucket,
   warn_overload,
 };
+
+const MAX_CONNECTION_RATE_SOURCES: usize = 65_536;
 
 #[derive(Default)]
 pub(super) struct Connections {
@@ -25,6 +30,33 @@ pub(super) struct Connections {
 struct Registry {
   next_id: u64,
   sessions: HashMap<u64, Session>,
+  source_rates: HashMap<IpAddr, TokenBucket>,
+  rate_cleanup: Option<Instant>,
+}
+
+impl Registry {
+  fn allow_connection(&mut self, source: IpAddr, rate: u32) -> Result<(), &'static str> {
+    let now = Instant::now();
+    if self.rate_cleanup.is_none_or(|cleanup| now >= cleanup) {
+      self
+        .source_rates
+        .retain(|_, bucket| !bucket.is_full(now, rate));
+      self.rate_cleanup = Some(now + Duration::from_secs(1));
+    }
+    if self.source_rates.len() >= MAX_CONNECTION_RATE_SOURCES
+      && !self.source_rates.contains_key(&source)
+    {
+      return Err("Relay connection rate tracking limit reached");
+    }
+    let bucket = self
+      .source_rates
+      .entry(source)
+      .or_insert_with(|| TokenBucket::new(now, rate));
+    if !bucket.take(now, rate) {
+      return Err("Relay source connection rate limit reached");
+    }
+    Ok(())
+  }
 }
 
 struct Session {
@@ -82,6 +114,13 @@ impl Connections {
       drop(registry);
       warn_overload(&self.refused, "relay source IP connection limit reached");
       return Err("Relay source IP connection limit reached");
+    }
+    if let Err(reason) =
+      registry.allow_connection(source, config.new_connections_per_source_per_second)
+    {
+      drop(registry);
+      warn_overload(&self.refused, reason);
+      return Err(reason);
     }
 
     let (outgoing, events) = mpsc::channel(config.max_pending_events);
@@ -249,6 +288,32 @@ mod tests {
   use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind};
 
   use super::*;
+
+  #[tokio::test(start_paused = true)]
+  async fn source_connection_rate_survives_disconnect_and_refills() {
+    let config = RelayConfig::default();
+    let registry = Arc::new(Connections::default());
+    let source = IpAddr::from([192, 0, 2, 1]);
+    let other = IpAddr::from([192, 0, 2, 2]);
+    for _ in 0..config.new_connections_per_source_per_second {
+      drop(registry.connect(source, &config).unwrap());
+    }
+    assert_eq!(
+      registry.connect(source, &config).err(),
+      Some("Relay source connection rate limit reached")
+    );
+    assert!(registry.connect(other, &config).is_ok());
+
+    tokio::time::advance(Duration::from_millis(250)).await;
+    drop(registry.connect(source, &config).unwrap());
+    assert_eq!(
+      registry.connect(source, &config).err(),
+      Some("Relay source connection rate limit reached")
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(registry.connect(source, &config).is_ok());
+    assert!(!registry.lock().source_rates.contains_key(&other));
+  }
 
   #[test]
   fn only_a_full_matching_queue_is_closed() {

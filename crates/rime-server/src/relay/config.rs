@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anyhow::{Context as _, ensure};
+use anyhow::ensure;
 use ipnet::IpNet;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
@@ -26,6 +26,7 @@ pub struct RelayConfig {
   pub max_message_bytes: usize,
   pub max_connections: usize,
   pub max_connections_per_ip: usize,
+  pub new_connections_per_source_per_second: u32,
   pub trusted_proxies: Vec<IpNet>,
   pub forwarded_header: ForwardedHeader,
   pub ipv6_prefix_length: u8,
@@ -37,6 +38,7 @@ pub struct RelayConfig {
   pub initial_command_timeout_seconds: u32,
   pub write_timeout_seconds: u32,
   pub signer_requests_per_second: u32,
+  pub signer_requests_total_per_second: u32,
   pub signer_request_clock_skew_seconds: u32,
   pub signer_request_future_skew_seconds: u32,
   pub signer_replay_capacity: usize,
@@ -50,6 +52,7 @@ impl Default for RelayConfig {
       max_message_bytes: 64 * 1024,
       max_connections: 128,
       max_connections_per_ip: 16,
+      new_connections_per_source_per_second: 4,
       trusted_proxies: Vec::new(),
       forwarded_header: ForwardedHeader::default(),
       ipv6_prefix_length: 64,
@@ -61,6 +64,7 @@ impl Default for RelayConfig {
       initial_command_timeout_seconds: 10,
       write_timeout_seconds: 5,
       signer_requests_per_second: 4,
+      signer_requests_total_per_second: 1_024,
       signer_request_clock_skew_seconds: 600,
       signer_request_future_skew_seconds: 60,
       signer_replay_capacity: 1_048_576,
@@ -79,6 +83,10 @@ impl RelayConfig {
     ensure!(
       self.max_connections_per_ip > 0,
       "max_connections_per_ip must be positive"
+    );
+    ensure!(
+      self.new_connections_per_source_per_second > 0,
+      "new_connections_per_source_per_second must be positive"
     );
     ensure!(
       self.ipv6_prefix_length <= 128,
@@ -117,6 +125,10 @@ impl RelayConfig {
       "signer_requests_per_second must be positive"
     );
     ensure!(
+      self.signer_requests_total_per_second > 0,
+      "signer_requests_total_per_second must be positive"
+    );
+    ensure!(
       self.signer_request_clock_skew_seconds > 0,
       "signer_request_clock_skew_seconds must be positive"
     );
@@ -128,15 +140,15 @@ impl RelayConfig {
       self.signer_replay_capacity_per_source > 0,
       "signer_replay_capacity_per_source must be positive"
     );
-    let requests_per_source = 2 * u128::from(self.signer_requests_per_second);
+    // Integer timestamps retain the inclusive last second. A token bucket
+    // also allows one second of credit to have accumulated before the window.
     let retention_seconds = u128::from(self.signer_request_clock_skew_seconds)
-      + u128::from(self.signer_request_future_skew_seconds);
-    let required = (self.max_connections as u128)
-      .checked_mul(requests_per_source * retention_seconds)
-      .context("required signer_replay_capacity exceeds the supported range")?;
+      + u128::from(self.signer_request_future_skew_seconds)
+      + 1;
+    let required = u128::from(self.signer_requests_total_per_second) * (retention_seconds + 1);
     ensure!(
       self.signer_replay_capacity as u128 >= required,
-      "signer_replay_capacity is {} but must be at least {required} for the configured connection, request rate, and timestamp limits",
+      "signer_replay_capacity is {} but must be at least {required} for the configured global request rate, burst, and timestamp limits",
       self.signer_replay_capacity
     );
     Ok(())
@@ -163,6 +175,7 @@ mod tests {
       "max_message_bytes",
       "max_connections",
       "max_connections_per_ip",
+      "new_connections_per_source_per_second",
       "messages_per_second",
       "max_pending_events",
       "max_subscriptions",
@@ -171,6 +184,7 @@ mod tests {
       "initial_command_timeout_seconds",
       "write_timeout_seconds",
       "signer_requests_per_second",
+      "signer_requests_total_per_second",
       "signer_request_clock_skew_seconds",
       "signer_replay_capacity",
       "signer_replay_capacity_per_source",
@@ -188,14 +202,15 @@ mod tests {
   }
 
   #[test]
-  fn replay_capacity_must_cover_the_configured_connections_rate_and_retention() {
+  fn replay_capacity_must_cover_the_global_rate_burst_and_retention() {
     for (settings, required) in [
-      ("{}", 675_840),
-      (r#"{"max_connections":1024}"#, 5_406_720),
-      (r#"{"signer_requests_per_second":8}"#, 1_351_680),
-      (r#"{"signer_request_clock_skew_seconds":1200}"#, 1_290_240),
-      (r#"{"signer_request_future_skew_seconds":600}"#, 1_228_800),
-      (r#"{"signer_request_future_skew_seconds":0}"#, 614_400),
+      ("{}", 677_888),
+      (r#"{"max_connections":1024}"#, 677_888),
+      (r#"{"signer_requests_per_second":8}"#, 677_888),
+      (r#"{"signer_requests_total_per_second":2048}"#, 1_355_776),
+      (r#"{"signer_request_clock_skew_seconds":1200}"#, 1_292_288),
+      (r#"{"signer_request_future_skew_seconds":600}"#, 1_230_848),
+      (r#"{"signer_request_future_skew_seconds":0}"#, 616_448),
     ] {
       let mut config: RelayConfig = serde_json::from_str(settings).unwrap();
       config.signer_replay_capacity = required - 1;
@@ -213,8 +228,7 @@ mod tests {
   #[test]
   fn replay_capacity_validation_rejects_extreme_settings_without_overflowing() {
     let config = RelayConfig {
-      max_connections: usize::MAX,
-      signer_requests_per_second: u32::MAX,
+      signer_requests_total_per_second: u32::MAX,
       signer_request_clock_skew_seconds: u32::MAX,
       signer_request_future_skew_seconds: u32::MAX,
       signer_replay_capacity: usize::MAX,

@@ -8,9 +8,10 @@ use std::{
 use nostr::prelude::{Event, EventId, PublicKey, Timestamp};
 use tokio::{sync::mpsc, time::Instant};
 
-use super::{RelayConfig, warn_overload};
+use super::{RelayConfig, rate::TokenBucket, warn_overload};
 
 const QUEUE_FULL: &str = "rate-limited: signer request queue is full";
+const GLOBAL_RATE: &str = "rate-limited: relay signer request rate exceeded";
 
 /// A verified kind 24133 request addressed to a local signer.
 ///
@@ -32,13 +33,32 @@ pub(super) struct Inbox {
 }
 
 struct RequestState {
-  clock: u64,
+  clock: ReplayClock,
+  global_rate: TokenBucket,
   expirations: BTreeMap<(u64, EventId), IpAddr>,
   replay_counts: HashMap<IpAddr, usize>,
   outstanding: Vec<Outstanding>,
   next_window: Instant,
   author_counts: HashMap<PublicKey, u32>,
   source_counts: HashMap<IpAddr, u32>,
+}
+
+struct ReplayClock {
+  unix: Duration,
+  sampled_at: Instant,
+}
+
+impl ReplayClock {
+  fn now(&mut self, instant: Instant, wall_seconds: u64) -> u64 {
+    // Forward wall-clock adjustments can expire records sooner. Backward adjustments
+    // must neither reopen expired IDs nor stretch retention relative to the rate limiter.
+    self.unix = self
+      .unix
+      .saturating_add(instant.saturating_duration_since(self.sampled_at))
+      .max(Duration::from_secs(wall_seconds));
+    self.sampled_at = instant;
+    self.unix.as_secs()
+  }
 }
 
 struct Outstanding {
@@ -48,15 +68,20 @@ struct Outstanding {
 }
 
 impl Inbox {
-  pub(super) fn new(sender: mpsc::Sender<RelayRequest>) -> Self {
+  pub(super) fn new(sender: mpsc::Sender<RelayRequest>, config: &RelayConfig) -> Self {
+    let now = Instant::now();
     Self {
       sender,
       state: Mutex::new(RequestState {
-        clock: 0,
+        clock: ReplayClock {
+          unix: Duration::from_secs(Timestamp::now().as_secs()),
+          sampled_at: now,
+        },
+        global_rate: TokenBucket::new(now, config.signer_requests_total_per_second),
         expirations: BTreeMap::new(),
         replay_counts: HashMap::new(),
         outstanding: Vec::new(),
-        next_window: Instant::now(),
+        next_window: now,
         author_counts: HashMap::new(),
         source_counts: HashMap::new(),
       }),
@@ -91,9 +116,8 @@ impl Inbox {
     event: &Arc<Event>,
   ) -> Result<(), &'static str> {
     let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-    // Avoid reopening an expired replay window if the system clock moves backwards.
-    let now = state.clock.max(Timestamp::now().as_secs());
-    state.clock = now;
+    let instant = Instant::now();
+    let now = state.clock.now(instant, Timestamp::now().as_secs());
     let created_at = event.created_at.as_secs();
     let past = u64::from(config.signer_request_clock_skew_seconds);
     let future = u64::from(config.signer_request_future_skew_seconds);
@@ -105,24 +129,25 @@ impl Inbox {
     if state.expirations.contains_key(&expiration) {
       return Err("duplicate: signer request already accepted");
     }
-    if state.expirations.len() >= config.signer_replay_capacity {
-      return Err("rate-limited: signer replay cache is full");
-    }
-    if state
-      .replay_counts
-      .get(&source)
-      .copied()
-      .unwrap_or_default()
-      >= config.signer_replay_capacity_per_source
-    {
-      return Err("rate-limited: signer replay cache is full for this source");
-    }
+    state.check_replay_room(config, source)?;
 
     let permit = self.sender.try_reserve().map_err(|error| match error {
       mpsc::error::TrySendError::Full(()) => QUEUE_FULL,
       mpsc::error::TrySendError::Closed(()) => "error: signer request handler is unavailable",
     })?;
-    state.check_sender(config, self.sender.max_capacity(), source, event.pubkey)?;
+    state.check_sender(
+      config,
+      self.sender.max_capacity(),
+      source,
+      event.pubkey,
+      instant,
+    )?;
+    if !state
+      .global_rate
+      .take(instant, config.signer_requests_total_per_second)
+    {
+      return Err(GLOBAL_RATE);
+    }
 
     let slot = Arc::new(());
     state.outstanding.push(Outstanding {
@@ -144,6 +169,28 @@ impl Inbox {
 }
 
 impl RequestState {
+  fn check_replay_room(&self, config: &RelayConfig, source: IpAddr) -> Result<(), &'static str> {
+    let capacity = config.signer_replay_capacity;
+    let used = self.expirations.len();
+    if used >= capacity {
+      return Err("rate-limited: signer replay cache is full");
+    }
+    let from_source = self.replay_counts.get(&source).copied().unwrap_or_default();
+    if from_source >= config.signer_replay_capacity_per_source {
+      return Err("rate-limited: signer replay cache is full for this source");
+    }
+    let shared = capacity - capacity.div_ceil(8);
+    if used >= shared {
+      // Leave a share available for an origin that has no records yet. Existing
+      // sources above their equal share have to wait for their records to expire.
+      let fair_share = (shared / self.replay_counts.len().saturating_add(1)).max(1);
+      if from_source >= fair_share {
+        return Err("rate-limited: signer replay cache share reached for this source");
+      }
+    }
+    Ok(())
+  }
+
   fn expire(&mut self, now: u64) {
     while let Some((&(expiry, _), &source)) = self.expirations.first_key_value() {
       if expiry >= now {
@@ -165,6 +212,7 @@ impl RequestState {
     capacity: usize,
     source: IpAddr,
     author: PublicKey,
+    now: Instant,
   ) -> Result<(), &'static str> {
     self
       .outstanding
@@ -186,7 +234,6 @@ impl RequestState {
       return Err("rate-limited: too many outstanding requests from sender");
     }
 
-    let now = Instant::now();
     if now >= self.next_window {
       self.next_window = now + Duration::from_secs(1);
       self.author_counts.clear();
@@ -208,6 +255,7 @@ mod tests {
   use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, Tag};
 
   use super::*;
+  use crate::relay::connections::Connections;
 
   fn request(author: &Keys, signer: PublicKey, timestamp: Timestamp, content: &str) -> Arc<Event> {
     Arc::new(
@@ -220,10 +268,123 @@ mod tests {
   }
 
   #[test]
+  fn clock_rollback_cannot_extend_replay_retention_or_reopen_expired_ids() {
+    let start = Instant::now();
+    let mut clock = ReplayClock {
+      unix: Duration::from_secs(100),
+      sampled_at: start,
+    };
+    assert_eq!(clock.now(start + Duration::from_millis(500), 100), 100);
+    assert_eq!(clock.now(start + Duration::from_millis(1_100), 90), 101);
+    assert_eq!(clock.now(start + Duration::from_millis(2_100), 120), 120);
+    assert_eq!(clock.now(start + Duration::from_millis(3_100), 100), 121);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn global_bucket_caps_admission_across_4096_sources_reusing_64_slots() {
+    const SLOTS: u16 = 64;
+    const SOURCES: u16 = 4_096;
+    let config = RelayConfig {
+      max_connections: usize::from(SLOTS),
+      ..RelayConfig::default()
+    };
+    let registry = Arc::new(Connections::default());
+    let (sender, mut receiver) = mpsc::channel(8);
+    let inbox = Inbox::new(sender, &config);
+    let signer = Keys::generate().public_key();
+    let timestamp = Timestamp::now();
+    let mut accepted = 0;
+    let burst = || {
+      let mut events = Vec::new();
+      for author in [Keys::generate(), Keys::generate()] {
+        for index in 0..config.signer_requests_per_second {
+          events.push(request(&author, signer, timestamp, &index.to_string()));
+        }
+      }
+      events
+    };
+    let denied_burst = burst();
+
+    // Drive the production admission and connection accounting without network
+    // or scheduling latency influencing the result.
+    for start in (0..SOURCES).step_by(usize::from(SLOTS)) {
+      let connections: Vec<_> = (start..start + SLOTS)
+        .map(|prefix| {
+          let source = IpAddr::from([0x2001, 0xdb8, 0, prefix, 0, 0, 0, 0]);
+          registry.connect(source, &config).unwrap()
+        })
+        .collect();
+      for (connection, _) in &connections {
+        if accepted < config.signer_requests_total_per_second {
+          for event in burst() {
+            inbox
+              .try_enqueue(&config, connection.source, signer, &event)
+              .unwrap();
+            assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+            accepted += 1;
+          }
+        } else {
+          for event in &denied_burst {
+            assert_eq!(
+              inbox.try_enqueue(&config, connection.source, signer, event),
+              Err(GLOBAL_RATE)
+            );
+          }
+        }
+      }
+    }
+    assert_eq!(accepted, 1_024);
+    assert_eq!(inbox.state.lock().unwrap().expirations.len(), 1_024);
+    assert!(matches!(
+      receiver.try_recv(),
+      Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let event = request(&Keys::generate(), signer, timestamp, "after replenishment");
+    let source = IpAddr::from([192, 0, 2, 1]);
+    inbox.try_enqueue(&config, source, signer, &event).unwrap();
+  }
+
+  #[test]
+  fn pressured_cache_preserves_room_for_sources_with_fewer_records() {
+    // Exercise the hard-cap fallback independently of the configured global rate.
+    let config = RelayConfig {
+      signer_replay_capacity: 8,
+      signer_replay_capacity_per_source: 8,
+      signer_requests_per_second: 8,
+      ..RelayConfig::default()
+    };
+    let (sender, mut receiver) = mpsc::channel(4);
+    let inbox = Inbox::new(sender, &config);
+    let signer = Keys::generate().public_key();
+    let author = Keys::generate();
+    let timestamp = Timestamp::now();
+    let heavy = IpAddr::from([192, 0, 2, 1]);
+    let light = IpAddr::from([192, 0, 2, 2]);
+    for index in 0..7 {
+      let event = request(&author, signer, timestamp, &index.to_string());
+      inbox.enqueue(&config, heavy, signer, &event).unwrap();
+      drop(receiver.try_recv().unwrap());
+    }
+    let event = request(&author, signer, timestamp, "at soft limit");
+    assert_eq!(
+      inbox.enqueue(&config, heavy, signer, &event),
+      Err("rate-limited: signer replay cache share reached for this source")
+    );
+    inbox.enqueue(&config, light, signer, &event).unwrap();
+    drop(receiver.try_recv().unwrap());
+    assert_eq!(
+      inbox.enqueue(&config, heavy, signer, &event),
+      Err("duplicate: signer request already accepted")
+    );
+  }
+
+  #[test]
   fn inbox_reserves_room_for_other_authors_and_sources() {
     let config = RelayConfig::default();
     let (sender, mut receiver) = mpsc::channel(4);
-    let inbox = Inbox::new(sender);
+    let inbox = Inbox::new(sender, &config);
     let signer = Keys::generate().public_key();
     let author = Keys::generate();
     let another = Keys::generate();
@@ -271,7 +432,7 @@ mod tests {
       ..RelayConfig::default()
     };
     let (sender, mut receiver) = mpsc::channel(4);
-    let inbox = Inbox::new(sender);
+    let inbox = Inbox::new(sender, &config);
     let signer = Keys::generate().public_key();
     let author = Keys::generate();
     let now = Timestamp::now();
@@ -321,7 +482,7 @@ mod tests {
       ..RelayConfig::default()
     };
     let (sender, mut receiver) = mpsc::channel(4);
-    let inbox = Inbox::new(sender);
+    let inbox = Inbox::new(sender, &config);
     let signer = Keys::generate().public_key();
     let author = Keys::generate();
     let now = Timestamp::now();
@@ -348,7 +509,7 @@ mod tests {
       let mut state = inbox.state.lock().unwrap();
       state.expire(expiry);
       assert_eq!(state.replay_counts.len(), 2);
-      state.clock = expiry + 1;
+      state.clock.unix = Duration::from_secs(expiry + 1);
     }
     let fresh = request(
       &author,
@@ -377,7 +538,7 @@ mod tests {
       ..RelayConfig::default()
     };
     let (sender, mut receiver) = mpsc::channel(4);
-    let inbox = Inbox::new(sender);
+    let inbox = Inbox::new(sender, &config);
     let signer = Keys::generate().public_key();
     let author = Keys::generate();
     let ip = IpAddr::from([192, 0, 2, 1]);

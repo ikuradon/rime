@@ -65,9 +65,10 @@ mod tests {
 
   #[test]
   fn router_rejects_undersized_replay_capacity_at_startup_without_an_inbox() {
-    let config: RelayConfig = serde_json::from_str(r#"{"max_connections":1024}"#).unwrap();
+    let config: RelayConfig =
+      serde_json::from_str(r#"{"signer_requests_total_per_second":2048}"#).unwrap();
     let error = router_with_relay(config, Arc::new(BTreeSet::new()), None).unwrap_err();
-    assert!(error.to_string().contains("must be at least 5406720"));
+    assert!(error.to_string().contains("must be at least 1355776"));
   }
 
   #[tokio::test]

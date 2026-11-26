@@ -8,6 +8,7 @@ use super::{
   Relay,
   connections::{Connection, Delivery, SocketQueues},
   protocol::{self, Command},
+  rate::TokenBucket,
   warn_overload,
 };
 
@@ -20,22 +21,15 @@ struct Session {
 }
 
 struct MessageRate {
-  last_message: Instant,
-  tokens: f64,
-  capacity: f64,
+  bucket: TokenBucket,
   exceeded: bool,
 }
 
 impl MessageRate {
-  fn allow(&mut self, now: Instant) -> bool {
-    self.tokens =
-      (self.tokens + (now - self.last_message).as_secs_f64() * self.capacity).min(self.capacity);
-    self.last_message = now;
-    self.exceeded = self.tokens < 1.0;
-    if !self.exceeded {
-      self.tokens -= 1.0;
-    }
-    !self.exceeded
+  fn allow(&mut self, now: Instant, per_second: u32) -> bool {
+    let allowed = self.bucket.take(now, per_second);
+    self.exceeded = !allowed;
+    allowed
   }
 }
 
@@ -81,14 +75,12 @@ pub(super) async fn serve(
   mut queues: SocketQueues,
 ) {
   let now = Instant::now();
-  let capacity = f64::from(relay.config.messages_per_second);
+  let per_second = relay.config.messages_per_second;
   let mut session = Session {
     last_received: now,
     has_command: false,
     rate: MessageRate {
-      last_message: now,
-      tokens: capacity,
-      capacity,
+      bucket: TokenBucket::new(now, per_second),
       exceeded: false,
     },
   };
@@ -134,7 +126,7 @@ pub(super) async fn serve(
         }
 
         let exceeded_before = session.rate.exceeded;
-        let allowed = session.rate.allow(now);
+        let allowed = session.rate.allow(now, per_second);
         if allowed {
           session.last_received = now;
         }

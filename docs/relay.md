@@ -23,6 +23,7 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/relay
     "max_message_bytes": 65536,
     "max_connections": 128,
     "max_connections_per_ip": 16,
+    "new_connections_per_source_per_second": 4,
     "trusted_proxies": [],
     "forwarded_header": "x_forwarded_for",
     "ipv6_prefix_length": 64,
@@ -34,6 +35,7 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/relay
     "initial_command_timeout_seconds": 10,
     "write_timeout_seconds": 5,
     "signer_requests_per_second": 4,
+    "signer_requests_total_per_second": 1024,
     "signer_request_clock_skew_seconds": 600,
     "signer_request_future_skew_seconds": 60,
     "signer_replay_capacity": 1048576,
@@ -50,7 +52,9 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/relay
 - サイズ上限は WebSocket フレームと、断片化された場合を含むメッセージ全体に適用する。
   同時接続数には Relay 全体と送信元ごとの上限を適用する。IPv4 はアドレス単位、IPv6 は
   `ipv6_prefix_length`（0〜128、既定は 64）で指定したプレフィックス単位で数える。
-  IPv4-mapped IPv6 アドレスは IPv4 として扱う。
+  IPv4-mapped IPv6 アドレスは IPv4 として扱う。新規接続は送信元ごとに
+  `new_connections_per_source_per_second` 件/秒までとし、1 秒分のバーストを許す。切断しても
+  頻度の記録は残る。送信元の記録は最大 65,536 件で、バケットが満杯に戻った記録を定期的に破棄する。
 - メッセージ頻度と購読数は接続ごと、filter 数は `REQ` ごとに数える。頻度の上限には 1 秒分の
   バーストを許容する。最初の超過メッセージは拒否し、連続して超過すると接続を閉じる。
 - 有効な `REQ` または `EVENT` を最初のタイムアウト以内に送る。サーバは 30 秒またはアイドル
@@ -90,19 +94,27 @@ B の固定一覧を読み込む。NIP-46 の受信処理は未接続。
 イベント ID の重複検査を適用する。ID は `created_at` に過去側の許容幅を足した時刻まで
 メモリに保持する。記録枠には Relay 全体と送信元ごとの上限があり、いずれかが埋まると
 期限前の ID を消さずに新着を拒否する。既定の全体枠は送信元ごとの枠の 256 倍で、記録は
-受け付けた要求に応じてメモリに確保する。B の応答や内部キューを経由しないイベントは、
+受け付けた要求に応じてメモリに確保する。残りが全体枠の 8 分の 1（切り上げ）以下になると、残りの枠は
+記録の少ない送信元を優先する。通常枠を記録中の送信元数に新規送信元 1 つ分を加えた数で
+割った件数（切り捨て、最低 1 件）に達している送信元の新着を拒否する。
+B の応答や内部キューを経由しないイベントは、
 同一 ID の再送もライブ配信する。再起動をまたぐ要求 ID の再送対策、復号とクライアントの
 認可は NIP-46 処理側が担う。
 
-起動時に、設定した同時接続数、送信元ごとの受付頻度、記録の保持時間から全体枠の下限を
-検査する。次の式を満たさない場合は、必要件数を表示して起動を終了する。
+内部キューは全体で `signer_requests_total_per_second` 件/秒（既定は 1,024 件）の
+トークンバケットを共有する。1 秒分のバーストを許し、成功した投入だけがトークンを消費する。
+接続が短時間に入れ替わっても同じバケットを使う。
+
+起動時に、全体の受付頻度と記録の保持時間から全体枠の下限を検査する。時刻が整数秒で
+期限の境界を含む分と、蓄えていたトークンのバースト分に、それぞれ 1 秒の余裕を加える。
+次の式を満たさない場合は、必要件数を表示して起動を終了する。
 
 ```text
-signer_replay_capacity >= max_connections * 2 * signer_requests_per_second * (signer_request_clock_skew_seconds + signer_request_future_skew_seconds)
+signer_replay_capacity >= signer_requests_total_per_second * (signer_request_clock_skew_seconds + signer_request_future_skew_seconds + 2)
 ```
 
-既定値で必要な枠は 675,840 件。接続が短時間に入れ替わると、1 秒間に受け付ける送信元の数は
-同時接続数を超える場合がある。実行時の記録件数には全体と送信元ごとの上限を適用する。
+既定値で必要な枠は 677,888 件。リプレイ記録の期限判定は単調時間で進め、システム時計の
+前進も反映する。システム時計が逆行しても、期限切れの ID が再び有効になることはない。
 
 内部キューへの投入頻度は作者ごとに設定値、送信元ごとにその 2 倍を上限とする。
 処理中を含む同時要求数は作者ごとにキュー容量の 4 分の 1、送信元ごとに 2 分の 1 を上限とする
