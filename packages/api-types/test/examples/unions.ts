@@ -92,6 +92,48 @@ export const unions = {
     sign_user_event: { step: "sign_user_event", signature: { event_id: id, sig } },
     republished: { step: "republished", event_id: id },
   } satisfies Variants<api.JobStepReply, "step">,
+  SyncEntry: {
+    record: {
+      kind: "record",
+      record: {
+        header: {
+          account_id: id,
+          seq: 18,
+          prev_hash: id,
+          author_key: k1,
+          created_at: 1_790_000_000,
+          epoch: 2,
+          unique_tags: [pair],
+          ciphertext_hash: id,
+          sig,
+        },
+        ciphertext: blob,
+      },
+    },
+    checkpoint: {
+      kind: "checkpoint",
+      header: {
+        account_id: id,
+        seq: 19,
+        prev_hash: id,
+        author_key: k1,
+        created_at: 1_790_000_000,
+        epoch: 3,
+        unique_tags: [],
+        ciphertext_hash: id,
+        sig,
+      },
+      checkpoint: {
+        epoch: 3,
+        member_version: 7,
+        base: { seq: 18, hash: id },
+        candidate: pair,
+        part_count: 2,
+        wrap_count: 1,
+        wraps_root: id,
+      },
+    },
+  } satisfies Variants<api.SyncEntry, "kind">,
   AppendSyncReply: {
     appended: { result: "appended", seq: 18 },
     behind: { result: "behind", head: 19 },

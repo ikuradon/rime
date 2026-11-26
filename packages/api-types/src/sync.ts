@@ -45,8 +45,28 @@ export interface SyncHead {
 
 /** `GET /v1/sync/records/after/{seq}`. */
 export interface SyncRecords {
-  records: SyncRecord[];
+  records: SyncEntry[];
   head: SyncHead;
+}
+
+/**
+ * One entry as read back: an ordinary record (`ciphertext_hash` = SHA-256 of `ciphertext`)
+ * or a checkpoint (`ciphertext_hash` = `parts_root`; parts from
+ * `GET /v1/sync/checkpoints/{seq}/parts/{index}`, wraps from `…/wraps`).
+ */
+export type SyncEntry =
+  | { kind: "record"; record: SyncRecord }
+  | { kind: "checkpoint"; header: SyncRecordHeader; checkpoint: CheckpointInfo };
+
+/** The server's claim about a checkpoint; the reader checks it against the header and parts. */
+export interface CheckpointInfo {
+  epoch: number;
+  member_version: number;
+  base: SyncHead;
+  candidate: CandidateId;
+  part_count: number;
+  wrap_count: number;
+  wraps_root: Hex32;
 }
 
 /** An epoch's keys sealed to one device key. */

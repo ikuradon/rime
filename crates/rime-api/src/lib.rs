@@ -62,11 +62,11 @@ pub use session::{
   ClientSession, ClientSessionList, ClientState, EndSessionRequest, StartSessionRequest,
 };
 pub use sync::{
-  AppendSyncRecord, AppendSyncReply, CandidateId, EpochPart, EpochStaged, EpochWraps,
-  MAX_BODY_BYTES, MAX_EPOCH_PART_BYTES, MAX_EPOCH_PART_TAGS, MAX_EPOCH_PARTS, MAX_EPOCH_WRAPS,
-  MAX_EPOCH_WRAPS_PER_REQUEST, MAX_WRAP_SEALED_BYTES, PublishEpoch, SyncHead, SyncKeyWrap,
-  SyncKeyWraps, SyncRecord, SyncRecordHeader, SyncRecords, part_digest, parts_root, wrap_digest,
-  wraps_root,
+  AppendSyncRecord, AppendSyncReply, CandidateId, CheckpointError, CheckpointInfo, EpochPart,
+  EpochStaged, EpochWraps, MAX_BODY_BYTES, MAX_EPOCH_PART_BYTES, MAX_EPOCH_PART_TAGS,
+  MAX_EPOCH_PARTS, MAX_EPOCH_WRAPS, MAX_EPOCH_WRAPS_PER_REQUEST, MAX_WRAP_SEALED_BYTES,
+  PublishEpoch, SyncEntry, SyncHead, SyncKeyWrap, SyncKeyWraps, SyncRecord, SyncRecordHeader,
+  SyncRecords, part_digest, parts_root, verify_checkpoint, wrap_digest, wraps_root,
 };
 
 /// Version of the HTTP API; every path starts with `/v{API_VERSION}`.

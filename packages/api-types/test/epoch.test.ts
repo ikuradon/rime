@@ -14,7 +14,14 @@ import {
   MAX_WRAP_SEALED_BYTES,
 } from "../src/index.ts";
 
+interface Bad {
+  name: string;
+  parts: api.EpochPart[];
+  error: string;
+}
+
 interface Vectors {
+  read: { page: api.SyncRecords; parts: api.EpochPart[]; wraps: api.SyncKeyWrap[]; bad: Bad[] };
   parts: { part: api.EpochPart; digest: string }[];
   parts_root: string;
   wraps: { wrap: api.SyncKeyWrap; digest: string }[];
@@ -79,6 +86,52 @@ function root(tag: string, digests: string[]): string {
   return tagged(tag, [u32(digests.length), Buffer.concat(digests.map((d) => hex(d)))]);
 }
 
+/** The reader's check (independent of `rime_api::verify_checkpoint`): the error or "ok". */
+function verify(
+  header: api.SyncRecordHeader,
+  info: api.CheckpointInfo,
+  parts: api.EpochPart[],
+): string {
+  const headerOk =
+    header.seq === info.base.seq + 1 &&
+    header.prev_hash === info.base.hash &&
+    header.epoch === info.epoch &&
+    header.unique_tags.length === 0;
+  const countOk = parts.length === info.part_count && parts.every((p, i) => p.index === i);
+  const contextOk = parts.every(
+    (p) =>
+      p.epoch === info.epoch &&
+      p.member_version === info.member_version &&
+      p.base.seq === info.base.seq &&
+      p.base.hash === info.base.hash &&
+      p.candidate === info.candidate &&
+      p.total === info.part_count,
+  );
+  const rootOk =
+    root(
+      "rime/sync/v1/epoch-parts",
+      parts.map((p) => partDigest(p)),
+    ) === header.ciphertext_hash;
+  const failures: [boolean, string][] = [
+    [headerOk, "header"],
+    [countOk, "part_count"],
+    [contextOk, "part_context"],
+    [rootOk, "root"],
+  ];
+  return failures.find(([ok]) => !ok)?.[1] ?? "ok";
+}
+
+function checkpointOf(page: api.SyncRecords): {
+  header: api.SyncRecordHeader;
+  checkpoint: api.CheckpointInfo;
+} {
+  const entry = page.records.find((e) => e.kind === "checkpoint");
+  if (entry?.kind !== "checkpoint") {
+    throw new Error("no checkpoint in the page");
+  }
+  return entry;
+}
+
 /** Unpadded base64url of `n` zero bytes. */
 const zeros = (n: number): string => "A".repeat(Math.ceil((n * 4) / 3));
 const h32 = "ff".repeat(32);
@@ -133,7 +186,30 @@ describe("epoch publishing vectors", () => {
       ),
     ).toBe(vectors.wraps_root);
   });
+});
 
+describe("reading a published checkpoint back", () => {
+  test("a reader verifies the published checkpoint from the read responses alone", () => {
+    const { header, checkpoint } = checkpointOf(vectors.read.page);
+    expect(verify(header, checkpoint, vectors.read.parts)).toBe("ok");
+    const sorted = vectors.read.wraps.toSorted((a, b) =>
+      a.recipient_key.localeCompare(b.recipient_key),
+    );
+    expect(
+      root(
+        "rime/sync/v1/epoch-wraps",
+        sorted.map((w) => wrapDigest(w)),
+      ),
+    ).toBe(checkpoint.wraps_root);
+  });
+
+  test.each(vectors.read.bad.map((b) => [b.name, b] as const))("refuses: %s", (_name, bad) => {
+    const { header, checkpoint } = checkpointOf(vectors.read.page);
+    expect(verify(header, checkpoint, bad.parts)).toBe(bad.error);
+  });
+});
+
+describe("limits", () => {
   test("the limits are the same on both sides", () => {
     expect(vectors.limits).toStrictEqual({
       max_body_bytes: MAX_BODY_BYTES,

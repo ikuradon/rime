@@ -245,7 +245,7 @@ export const single = {
   } satisfies api.JobOutcome,
   AppendSyncRecord: { op_id: id, record: syncRecord } satisfies api.AppendSyncRecord,
   SyncRecords: {
-    records: [syncRecord],
+    records: [{ kind: "record", record: syncRecord }],
     head: { seq: 18, hash: id },
   } satisfies api.SyncRecords,
   SyncKeyWraps: {

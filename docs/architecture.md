@@ -4,7 +4,7 @@
 - 目的: NIP-46 の処理、Web Push、WebApp の画面、Service Worker の自動署名、内蔵 Relay を別々のワーカーが並行して作れる
   よう、部品の境目を文書と型で決める。**後続のワーカーはこの文書だけ読めば作業を始められる**ことを目標にした（暗号の
   詳細は [`crypto-spike.md`](crypto-spike.md) と [`nsec-import.md`](nsec-import.md)）。
-- PR #5 の Codex レビュー（重要 1〜12・軽微）と再レビュー（重要 1〜7・軽微）、再々レビュー（重要 1〜3・軽微）、4 回目のレビュー（重要 1〜3）、main 取り込み後のレビュー（重要 1・軽微）、セッション管理のレビュー（重要 1〜3・軽微）、オーナーの判断の反映後のレビュー（重要 1〜6）とその再レビュー（重要 1〜4・軽微）、続く再レビューの公開契約（重要 2・軽微）を反映した。オーナーの判断（9.2）は確定し、本文に反映した。
+- PR #5 の Codex レビュー（重要 1〜12・軽微）と再レビュー（重要 1〜7・軽微）、再々レビュー（重要 1〜3・軽微）、4 回目のレビュー（重要 1〜3）、main 取り込み後のレビュー（重要 1・軽微）、セッション管理のレビュー（重要 1〜3・軽微）、オーナーの判断の反映後のレビュー（重要 1〜6）とその再レビュー（重要 1〜4・軽微）、続く再レビューの公開契約（重要 2・軽微）と読み取りの契約（重要 1）を反映した。オーナーの判断（9.2）は確定し、本文に反映した。
 - この PR で入れたコード（中身の実装は最小限）:
   - `crates/rime-api`: WebApp とサーバ間の JSON の型（Rust、serde）と、要求の署名の正規形（`auth.rs`）。
   - `packages/api-types`: 同じ型の TypeScript 版と、ずれを検出するフィクスチャ（`fixtures/` の正例・負例）、要求の
@@ -294,7 +294,8 @@ function open(
   端末側の `sign_event`（イベント全体から ID と方針の検査）はそのまま。端末に ID だけへの署名の入口は足さない。
 - **U1-h 権限ログの暗号**（`sync`）: 世代の鍵（暗号化・タグ）の生成、端末鍵への封（`SyncKeyWrap`）、記録の暗号化と
   ヘッダの署名・検証（`rime/sync/v1/header`）、一意タグの鍵付きハッシュ、世代交代のチェックポイント（タグの作り直しと
-  状態の引き継ぎ）。JS/WASM だけで動き、WebCrypto を使わない（4.4.5）。
+  状態の引き継ぎ。復号したチェックポイントの先頭に作者の `wraps_root`・メンバーの版・メンバーの鍵の一覧を置く）。
+  JS/WASM だけで動き、WebCrypto を使わない（4.4.5）。
 - **U1 取り込みの移管の証明**（`import::TakeoverProof`）: `import_nsec` が nsec を扱う間に作る、A の秘密鍵の**知識の証明**
   （serai `dleq` の単一生成元の証明。transcript のラベルは `rime/import/v1/takeover`、サーバの origin・移管先のアカウント・
   登録 ID・取り込みの文脈ダイジェスト・`expires_at` を入れる）。**BIP-340 署名ではない**: A の組の協調署名（`sign_event_id`、
@@ -421,40 +422,42 @@ function open(
 
 API の一覧:
 
-| メソッドとパス                                | 誰が                                                                   | 本文 → 応答                                      |
-| --------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------ |
-| `GET /v1/server`                              | 誰でも（認証なし）                                                     | → `ServerInfo`                                   |
-| `POST /v1/accounts`                           | 新しい端末（鍵は未登録）                                               | `CreateAccountRequest` → `CreateAccountResponse` |
-| `GET /v1/devices`                             | 端末                                                                   | → `DeviceList`                                   |
-| `POST /v1/devices/{device_key}/revoke`        | 端末                                                                   | `{}` → `RevokeDeviceResponse`                    |
-| `POST /v1/devices/{device_key}/revoke/cancel` | 端末・キット                                                           | `{}` → 204（遅延中のキットの失効を取り消す）     |
-| `GET /v1/devices/self/revocation`             | 失効した端末                                                           | → `RevocationNotice`                             |
-| `PUT` / `DELETE /v1/devices/self/push`        | 端末                                                                   | `PutPushSubscription` → 204                      |
-| `GET /v1/devices/self/enrollments`            | 新しい端末（D2）                                                       | → `PendingEnrollments`                           |
-| `POST /v1/enrollments`                        | 端末（D1・最初の端末）                                                 | `StartEnrollmentRequest` → `EnrollmentTicket`    |
-| `POST /v1/enrollments/{id}/messages`          | 端末                                                                   | `EnrollmentMessage` → `EnrollmentReply`          |
-| `GET /v1/enrollments/{id}/new-device`         | 新しい端末（D2）                                                       | → `NewDeviceBundle`                              |
-| `POST /v1/jobs/{job_id}/claim`                | 端末                                                                   | `JobClaimRequest` → `JobClaim`                   |
-| `POST /v1/jobs/{job_id}/steps`                | リースを持つ端末                                                       | `JobStep` → `JobStepReply`                       |
-| `POST /v1/jobs/{job_id}/complete`             | リースを持つ端末                                                       | `JobCompletion` → `JobCompleted`                 |
-| `POST /v1/jobs/{job_id}/release`              | リースを持つ端末                                                       | `JobRelease` → 204                               |
-| `POST /v1/sessions`                           | 現役の端末                                                             | `StartSessionRequest` → `ClientSession`          |
-| `POST /v1/sessions/end`                       | 現役の端末                                                             | `EndSessionRequest` → `ClientSession`            |
-| `GET /v1/sessions`                            | 現役の端末                                                             | → `ClientSessionList`                            |
-| `POST /v1/outbound`                           | 現役の端末                                                             | `StartOutboundRequest` → `OutboundJob`           |
-| `POST /v1/sync/records`                       | 現役の端末                                                             | `AppendSyncRecord` → `AppendSyncReply`           |
-| `GET /v1/sync/records/after/{seq}`            | 現役の端末、期限前の猶予中のキット                                     | → `SyncRecords`                                  |
-| `POST /v1/sync/epochs`                        | 現役の端末                                                             | `PublishEpoch` → `SyncHead`                      |
-| `GET /v1/sync/keys/self`                      | 現役の端末、期限前の猶予中のキット（登録中の端末は自分の分の取得だけ） | → `SyncKeyWraps`                                 |
-| `POST /v1/enrollments/{id}/takeover`          | 取り込み中の作成者                                                     | `TakeoverRequest` → `TakeoverTicket`             |
-| `GET /v1/transfers`                           | 現役の端末                                                             | → `TransferList`                                 |
-| `POST /v1/transfers/{id}/cancel`              | 旧アカウントの現役の端末                                               | `{}` → `TransferInfo`                            |
-| `GET /v1/enrollments/{id}/transfer`           | 取り込み中の作成者                                                     | → `TransferInfo`（最新の状態）                   |
-| `POST /v1/enrollments/{id}/transfer/complete` | 取り込み中の作成者                                                     | `{}` → `TransferInfo`（確定の催促、冪等）        |
-| `POST /v1/sync/epochs/{epoch}/parts`          | 現役の端末                                                             | `EpochPart` → `EpochStaged`                      |
-| `POST /v1/sync/epochs/{epoch}/wraps`          | 現役の端末                                                             | `EpochWraps` → `EpochStaged`                     |
-| `GET /v1/jobs/{job_id}/outcome`               | ジョブのアカウントの現役の端末                                         | → `JobOutcome`                                   |
-| `GET /relay`（WebSocket）                     | Nostr クライアント                                                     | NIP-01（kind 24133 のみ）                        |
+| メソッドとパス                                 | 誰が                                                                   | 本文 → 応答                                      |
+| ---------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------------------------ |
+| `GET /v1/server`                               | 誰でも（認証なし）                                                     | → `ServerInfo`                                   |
+| `POST /v1/accounts`                            | 新しい端末（鍵は未登録）                                               | `CreateAccountRequest` → `CreateAccountResponse` |
+| `GET /v1/devices`                              | 端末                                                                   | → `DeviceList`                                   |
+| `POST /v1/devices/{device_key}/revoke`         | 端末                                                                   | `{}` → `RevokeDeviceResponse`                    |
+| `POST /v1/devices/{device_key}/revoke/cancel`  | 端末・キット                                                           | `{}` → 204（遅延中のキットの失効を取り消す）     |
+| `GET /v1/devices/self/revocation`              | 失効した端末                                                           | → `RevocationNotice`                             |
+| `PUT` / `DELETE /v1/devices/self/push`         | 端末                                                                   | `PutPushSubscription` → 204                      |
+| `GET /v1/devices/self/enrollments`             | 新しい端末（D2）                                                       | → `PendingEnrollments`                           |
+| `POST /v1/enrollments`                         | 端末（D1・最初の端末）                                                 | `StartEnrollmentRequest` → `EnrollmentTicket`    |
+| `POST /v1/enrollments/{id}/messages`           | 端末                                                                   | `EnrollmentMessage` → `EnrollmentReply`          |
+| `GET /v1/enrollments/{id}/new-device`          | 新しい端末（D2）                                                       | → `NewDeviceBundle`                              |
+| `POST /v1/jobs/{job_id}/claim`                 | 端末                                                                   | `JobClaimRequest` → `JobClaim`                   |
+| `POST /v1/jobs/{job_id}/steps`                 | リースを持つ端末                                                       | `JobStep` → `JobStepReply`                       |
+| `POST /v1/jobs/{job_id}/complete`              | リースを持つ端末                                                       | `JobCompletion` → `JobCompleted`                 |
+| `POST /v1/jobs/{job_id}/release`               | リースを持つ端末                                                       | `JobRelease` → 204                               |
+| `POST /v1/sessions`                            | 現役の端末                                                             | `StartSessionRequest` → `ClientSession`          |
+| `POST /v1/sessions/end`                        | 現役の端末                                                             | `EndSessionRequest` → `ClientSession`            |
+| `GET /v1/sessions`                             | 現役の端末                                                             | → `ClientSessionList`                            |
+| `POST /v1/outbound`                            | 現役の端末                                                             | `StartOutboundRequest` → `OutboundJob`           |
+| `POST /v1/sync/records`                        | 現役の端末                                                             | `AppendSyncRecord` → `AppendSyncReply`           |
+| `GET /v1/sync/records/after/{seq}`             | 現役の端末、期限前の猶予中のキット                                     | → `SyncRecords`（`SyncEntry` の列）              |
+| `GET /v1/sync/checkpoints/{seq}/parts/{index}` | 現役の端末、期限前の猶予中のキット                                     | → `EpochPart`                                    |
+| `GET /v1/sync/checkpoints/{seq}/wraps`         | 現役の端末、期限前の猶予中のキット                                     | → `SyncKeyWraps`                                 |
+| `POST /v1/sync/epochs`                         | 現役の端末                                                             | `PublishEpoch` → `SyncHead`                      |
+| `GET /v1/sync/keys/self`                       | 現役の端末、期限前の猶予中のキット（登録中の端末は自分の分の取得だけ） | → `SyncKeyWraps`                                 |
+| `POST /v1/enrollments/{id}/takeover`           | 取り込み中の作成者                                                     | `TakeoverRequest` → `TakeoverTicket`             |
+| `GET /v1/transfers`                            | 現役の端末                                                             | → `TransferList`                                 |
+| `POST /v1/transfers/{id}/cancel`               | 旧アカウントの現役の端末                                               | `{}` → `TransferInfo`                            |
+| `GET /v1/enrollments/{id}/transfer`            | 取り込み中の作成者                                                     | → `TransferInfo`（最新の状態）                   |
+| `POST /v1/enrollments/{id}/transfer/complete`  | 取り込み中の作成者                                                     | `{}` → `TransferInfo`（確定の催促、冪等）        |
+| `POST /v1/sync/epochs/{epoch}/parts`           | 現役の端末                                                             | `EpochPart` → `EpochStaged`                      |
+| `POST /v1/sync/epochs/{epoch}/wraps`           | 現役の端末                                                             | `EpochWraps` → `EpochStaged`                     |
+| `GET /v1/jobs/{job_id}/outcome`                | ジョブのアカウントの現役の端末                                         | → `JobOutcome`                                   |
+| `GET /relay`（WebSocket）                      | Nostr クライアント                                                     | NIP-01（kind 24133 のみ）                        |
 
 ### 4.2 アカウント作成と最初の鍵
 
@@ -693,6 +696,22 @@ sequenceDiagram
       タグを重複判定の索引に登録する。
     - **全部そろって公開されるまで追記は再開しない**。途中で止まったら、`EpochStaged` の `parts_missing` を見て足りないもの
       だけを同じ候補で送り直して公開する。並行した公開は一つだけが通る（候補ごとの扱いの細部は Issue #7）。
+  - **読み取りと検証**（公開した端末の一時データを持たない端末が、読み取りの応答だけで確かめる）:
+    - `GET /v1/sync/records/after/{seq}` の各項目は `SyncEntry`: 普通の記録（`record`。`ciphertext_hash` は `ciphertext` の
+      SHA-256）か、**チェックポイント**（`checkpoint`。署名済みのヘッダと `CheckpointInfo`: 世代・メンバーの版・基にした head・
+      確定した候補・断片の数・封の数・`wraps_root`）。
+    - 断片は `GET /v1/sync/checkpoints/{seq}/parts/{index}`（番号順、`EpochPart` を公開時のまま返す）、封は
+      `GET /v1/sync/checkpoints/{seq}/wraps`（`SyncKeyWraps`、全メンバーの分）で取る。
+    - 手順: (1) `rime_api::verify_checkpoint`（ヘッダの `seq` = base + 1・`prev_hash` = base のハッシュ・`epoch` が一致・
+      `unique_tags` が空、断片がちょうど `part_count` 個で番号が 0 から順、各断片の世代・版・base・候補・総数が一致、
+      `parts_root` が署名済みの `ciphertext_hash` と一致）→ (2) ヘッダの署名を作者の端末鍵で検証（U1-h）→ (3) 断片の暗号文を
+      番号順につないで復号 → (4) 復号したチェックポイントの先頭にある**作者の `wraps_root`・メンバーの版・メンバーの鍵の一覧**
+      （U1-h の形式。暗号文の中なので `parts_root` を通じて署名に覆われる）を、取った封から計算した `wraps_root` と
+      `CheckpointInfo` と照らし、自分の封がその中にあることを確かめる → (5) 状態を適用する。どこかで合わなければ、その
+      チェックポイントもそれ以後の記録も適用しない（4.4.5 の iPhone の規則と同じく、古い権限で署名しない）。
+    - 試験: 共有ベクトル `packages/api-types/vectors/epoch-digests.json` の `read`（二つの断片のチェックポイントを含む読み取りの
+      応答と、取った断片・封）を、Rust（`crates/rime-api/tests/epoch.rs`）と TS（`packages/api-types/test/epoch.test.ts`）が
+      それぞれ独立に検証し、断片の欠落・順序の入れ替え・タグや暗号文の変更・範囲外の番号・別の候補の断片を拒否する。
   - 以後のタグは新しい鍵で作られ、作り直したタグと衝突するので、世代をまたいでも同じ要求は二度通らない。
   - 新しい端末・復旧した端末は、最新のチェックポイントとそれ以後の記録だけで状態を作れる（それより前の世代の鍵は要らない）。
     チェックポイントも書いた端末の署名と、断片のハッシュ・ハッシュの鎖で認証される。
@@ -989,7 +1008,8 @@ sequenceDiagram
   世代のキットでも、`active`（取り消された後など）か期限前の `revocation_pending` なら使える。
 - 途中で止まった復旧（A だけ確定）は登録の期限内なら再開でき、期限が切れたら 4.5 と同じく取り消す。
 - **権限ログの引き継ぎ**: キットはメンバーなので（4.4.5）、キットのページはキットの鍵で `GET /v1/sync/keys/self` と
-  `/v1/sync/records/after/{seq}` を読み、最新のチェックポイントとそれ以後の記録を検証して新しい端末に渡す（同じ端末の中、
+  `/v1/sync/records/after/{seq}` と、チェックポイントの断片・封を読み、4.4.5 の「読み取りと検証」の手順で最新の
+  チェックポイントとそれ以後の記録を検証して新しい端末に渡す（同じ端末の中、
   JS/WASM）。新しい端末はそれで権限・取り消し・消費をそのまま引き継ぐ。新しい端末が加わりキットが失効すると版が変わり、
   新しい端末が次の世代を公開する。
 - キットも失っていれば復旧できない（サーバは半分しか持たない）。

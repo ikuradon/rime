@@ -97,14 +97,60 @@ pub enum AppendSyncReply {
   },
 }
 
-/// `GET /v1/sync/records/after/{seq}`: the records after `seq`.
+/// `GET /v1/sync/records/after/{seq}`: the entries after `seq`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncRecords {
   /// At most 256, in order.
-  pub records: Vec<SyncRecord>,
+  pub records: Vec<SyncEntry>,
   /// The current head (more to fetch if beyond the last record).
   pub head: SyncHead,
+}
+
+/// One entry of the log as read back: an ordinary record, or the
+/// checkpoint that opens an epoch (whose body is in parts, fetched with
+/// `GET /v1/sync/checkpoints/{seq}/parts/{index}`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SyncEntry {
+  /// An ordinary record: `header.ciphertext_hash` is the SHA-256 of
+  /// `ciphertext`.
+  Record {
+    /// The record.
+    record: SyncRecord,
+  },
+  /// A checkpoint: `header.ciphertext_hash` is the [`parts_root`] of its
+  /// parts. Check with [`verify_checkpoint`] before decrypting.
+  Checkpoint {
+    /// The signed header.
+    header: SyncRecordHeader,
+    /// How it was published.
+    checkpoint: CheckpointInfo,
+  },
+}
+
+/// What a reader needs to fetch and check a checkpoint's parts. The
+/// server's claim: every field is checked against the signed header and
+/// the parts ([`verify_checkpoint`]), and `wraps_root` against the
+/// encrypted checkpoint (whose first field is the author's `wraps_root`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointInfo {
+  /// The epoch it opens.
+  pub epoch: u64,
+  /// The member set it was sealed to.
+  pub member_version: u64,
+  /// The head it was taken at.
+  pub base: SyncHead,
+  /// The published candidate.
+  pub candidate: CandidateId,
+  /// Number of parts.
+  pub part_count: u32,
+  /// Number of wraps.
+  pub wrap_count: u32,
+  /// [`wraps_root`] of the published wraps (`GET
+  /// /v1/sync/checkpoints/{seq}/wraps` returns them all).
+  pub wraps_root: Hex32,
 }
 
 /// The log's head.
@@ -339,4 +385,68 @@ pub fn wraps_root(wraps: &[SyncKeyWrap]) -> [u8; 32] {
 pub struct SyncKeyWraps {
   /// The wraps.
   pub wraps: Vec<SyncKeyWrap>,
+}
+
+/// Why a fetched checkpoint does not match its signed header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointError {
+  /// The header's `seq`, `prev_hash`, `epoch` or `unique_tags` do not
+  /// match a checkpoint taken at `base` for `epoch`.
+  Header,
+  /// Not exactly `part_count` parts, or a part at the wrong position.
+  PartCount,
+  /// A part names another epoch, member set, base, candidate or total.
+  PartContext,
+  /// The parts' root is not the signed `ciphertext_hash` (data or tags
+  /// changed, a part missing, reordered or replaced).
+  Root,
+}
+
+/// Checks the parts of a checkpoint read back from the log, in index order,
+/// against its signed header (before the header's signature is checked
+/// with the author's device key and the data is decrypted, U1-h). Every
+/// reader does this; the publishing device's staging state is not needed.
+///
+/// # Errors
+///
+/// [`CheckpointError`] on the first mismatch.
+pub fn verify_checkpoint(
+  header: &SyncRecordHeader,
+  info: &CheckpointInfo,
+  parts: &[EpochPart],
+) -> Result<(), CheckpointError> {
+  let next_seq = info
+    .base
+    .seq
+    .checked_add(1)
+    .ok_or(CheckpointError::Header)?;
+  if header.seq != next_seq
+    || header.prev_hash != info.base.hash
+    || header.epoch != info.epoch
+    || !header.unique_tags.is_empty()
+  {
+    return Err(CheckpointError::Header);
+  }
+  if u32::try_from(parts.len()).ok() != Some(info.part_count) {
+    return Err(CheckpointError::PartCount);
+  }
+  for (i, part) in parts.iter().enumerate() {
+    if u32::try_from(i).ok() != Some(part.index) {
+      return Err(CheckpointError::PartCount);
+    }
+    if part.epoch != info.epoch
+      || part.member_version != info.member_version
+      || part.base != info.base
+      || part.candidate != info.candidate
+      || part.total != info.part_count
+    {
+      return Err(CheckpointError::PartContext);
+    }
+  }
+  let digests: Vec<[u8; 32]> = parts.iter().map(part_digest).collect();
+  if parts_root(&digests) == header.ciphertext_hash.to_bytes() {
+    Ok(())
+  } else {
+    Err(CheckpointError::Root)
+  }
 }

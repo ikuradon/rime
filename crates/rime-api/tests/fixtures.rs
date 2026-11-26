@@ -28,8 +28,8 @@ use rime_api::{
   KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingInvite, PendingEnrollments,
   PublishEpoch, PushMessage, PutPushSubscription, Registration, RevocationNotice,
   RevokeDeviceResponse, ServerInfo, SessionEnd, StartEnrollmentRequest, StartOutboundRequest,
-  StartSessionRequest, SyncKeyWraps, SyncRecords, TakeoverRequest, TakeoverTicket, TransferList,
-  TransferState,
+  StartSessionRequest, SyncEntry, SyncKeyWraps, SyncRecords, TakeoverRequest, TakeoverTicket,
+  TransferList, TransferState,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -247,6 +247,11 @@ fn unions(c: &mut Checker) {
     RotationRequired => "rotation_required",
   });
   c.union("AppendSyncReply", tags, tag_of);
+  let (tags, tag_of) = variants!(SyncEntry {
+    Record => "record",
+    Checkpoint => "checkpoint",
+  });
+  c.union("SyncEntry", tags, tag_of);
   let (tags, tag_of) = variants!(PushMessage {
     Job => "job",
     Enrollment => "enrollment",
