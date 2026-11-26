@@ -262,18 +262,57 @@ fn insert_account(db: &Connection, account: &Id, input: &AccountInput) -> Result
      VALUES (?1, ?2, ?3, ?4, 1, 'enrolling')",
     params![input.key, account, input.request.device_name, input.now],
   )?;
+  insert_operation(
+    db,
+    &input.key,
+    &input.request.op_id.to_bytes(),
+    &input.operation,
+    account,
+  )
+}
+
+pub(super) fn insert_operation(
+  db: &Connection,
+  key: &Id,
+  op_id: &Id,
+  operation: &Operation,
+  result: &[u8],
+) -> Result<()> {
   db.execute(
     "INSERT INTO operations VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     params![
-      input.key,
-      input.request.op_id.to_bytes(),
-      input.operation.method,
-      input.operation.target,
-      input.operation.body_hash,
-      account
+      key,
+      op_id,
+      operation.method,
+      operation.target,
+      operation.body_hash,
+      result
     ],
   )?;
   Ok(())
+}
+
+pub(super) fn matching_operation(
+  db: &Connection,
+  key: &Id,
+  op_id: &Id,
+  operation: &Operation,
+) -> Result<Result<Option<Vec<u8>>, ErrorCode>> {
+  let row: Option<(String, String, Id, Vec<u8>)> = db.query_row(
+    "SELECT method, target, body_hash, result FROM operations WHERE device_key = ?1 AND op_id = ?2",
+    params![key, op_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+  ).optional()?;
+  Ok(match row {
+    None => Ok(None),
+    Some((method, target, body_hash, result))
+      if method == operation.method
+        && target == operation.target
+        && body_hash == operation.body_hash =>
+    {
+      Ok(Some(result))
+    }
+    Some(_) => Err(ErrorCode::Conflict),
+  })
 }
 
 pub(super) fn operation_result(
@@ -282,21 +321,11 @@ pub(super) fn operation_result(
   op_id: &Id,
   operation: &Operation,
 ) -> Result<RegistrationResult> {
-  let row: Option<(String, String, Id, Id)> = db.query_row(
-    "SELECT method, target, body_hash, result FROM operations WHERE device_key = ?1 AND op_id = ?2",
-    params![key, op_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-  ).optional()?;
-  Ok(match row {
-    None => Err((ErrorCode::Forbidden, None)),
-    Some((method, target, body_hash, account))
-      if method == operation.method
-        && target == operation.target
-        && body_hash == operation.body_hash =>
-    {
-      Ok(CreateAccountResponse {
-        account_id: Hex32::from_bytes(&account),
-      })
-    }
-    Some(_) => Err((ErrorCode::Conflict, None)),
+  Ok(match matching_operation(db, key, op_id, operation)? {
+    Ok(Some(account)) => Ok(CreateAccountResponse {
+      account_id: Hex32::from_bytes(&account.as_slice().try_into()?),
+    }),
+    Ok(None) => Err((ErrorCode::Forbidden, None)),
+    Err(code) => Err((code, None)),
   })
 }

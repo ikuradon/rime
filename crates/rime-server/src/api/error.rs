@@ -8,8 +8,23 @@ use rime_api::{ApiError, ErrorBody, ErrorCode};
 pub(super) struct Failure(ErrorCode, Option<u64>);
 
 impl Failure {
-  pub(super) fn store(_: anyhow::Error) -> Self {
-    tracing::warn!("API storage operation failed");
+  pub(super) fn store(error: anyhow::Error) -> Self {
+    let error = match error.downcast::<crate::store::Rejection>() {
+      Ok(crate::store::Rejection(code, retry)) => return (code, retry).into(),
+      Err(error) => error,
+    };
+    match error.downcast_ref::<rusqlite::Error>() {
+      Some(rusqlite::Error::SqliteFailure(code, _)) => tracing::warn!(
+        category = "sqlite", sqlite_code = ?code.code, sqlite_extended_code = code.extended_code,
+        "API storage operation failed"
+      ),
+      Some(_) => tracing::warn!(category = "sqlite_result", "API storage operation failed"),
+      None if error.is::<rime_core::Error>() => tracing::warn!(
+        category = "enrollment_record",
+        "API storage operation failed"
+      ),
+      None => tracing::warn!(category = "storage", "API storage operation failed"),
+    }
     ErrorCode::Unavailable.into()
   }
 }

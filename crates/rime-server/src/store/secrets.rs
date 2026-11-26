@@ -1,12 +1,63 @@
 use anyhow::{Context as _, Result, ensure};
 use rime_core::Zeroizing;
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 
 use super::{Clock, Database, Id, Scope, Store};
 use crate::kms::{Binding, FileKeys, KeyProvider, envelope_version, random};
 
 const RECORDS: &str = "sealed_records";
 const NONCES: &str = "secret_nonces";
+
+pub(super) fn put(
+  db: &Connection,
+  keys: &FileKeys,
+  id: &Id,
+  purpose: &str,
+  value: &[u8],
+) -> Result<()> {
+  put_envelope(db, id, purpose, &seal(keys, id, purpose, value)?)
+}
+
+pub(super) fn seal(keys: &FileKeys, id: &Id, purpose: &str, value: &[u8]) -> Result<Vec<u8>> {
+  keys.seal(
+    Binding {
+      table: RECORDS,
+      id,
+      purpose,
+    },
+    value,
+  )
+}
+
+pub(super) fn put_envelope(db: &Connection, id: &Id, purpose: &str, envelope: &[u8]) -> Result<()> {
+  db.execute(
+    "INSERT INTO sealed_records VALUES (?1, ?2, ?3)
+     ON CONFLICT (id, purpose) DO UPDATE SET envelope = excluded.envelope",
+    params![id, purpose, envelope],
+  )?;
+  Ok(())
+}
+
+pub(super) fn get(
+  db: &Connection,
+  keys: &FileKeys,
+  id: &Id,
+  purpose: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+  let envelope: Vec<u8> = db.query_row(
+    "SELECT envelope FROM sealed_records WHERE id = ?1 AND purpose = ?2",
+    params![id, purpose],
+    |r| r.get(0),
+  )?;
+  keys.open(
+    Binding {
+      table: RECORDS,
+      id,
+      purpose,
+    },
+    &envelope,
+  )
+}
 
 #[derive(PartialEq, Eq)]
 pub(super) enum NonceWriter {
@@ -80,20 +131,7 @@ impl Store {
           !db.in_safe_mode(),
           "secret writes unavailable during restore"
         );
-        let envelope = db.keys.seal(
-          Binding {
-            table: RECORDS,
-            id: &id,
-            purpose: &purpose,
-          },
-          &value,
-        )?;
-        db.main.execute(
-          "INSERT INTO sealed_records VALUES (?1, ?2, ?3)
-         ON CONFLICT (id, purpose) DO UPDATE SET envelope = excluded.envelope",
-          params![id, purpose, envelope],
-        )?;
-        Ok(())
+        put(&db.main, &db.keys, &id, &purpose, &value)
       })
       .await
   }
@@ -108,19 +146,7 @@ impl Store {
           !db.in_safe_mode(),
           "secret reads unavailable during restore"
         );
-        let envelope: Vec<u8> = db.main.query_row(
-          "SELECT envelope FROM sealed_records WHERE id = ?1 AND purpose = ?2",
-          params![id, purpose],
-          |r| r.get(0),
-        )?;
-        db.keys.open(
-          Binding {
-            table: RECORDS,
-            id: &id,
-            purpose: &purpose,
-          },
-          &envelope,
-        )
+        get(&db.main, &db.keys, &id, &purpose)
       })
       .await
   }
@@ -218,6 +244,17 @@ impl Database {
     guard: &NonceGuard,
     value: &[u8],
   ) -> Result<Id> {
+    self.issue_nonce_with(target, purpose, guard, value, |_, id| Ok(*id))
+  }
+
+  pub(super) fn issue_nonce_with<T>(
+    &mut self,
+    target: &Id,
+    purpose: &str,
+    guard: &NonceGuard,
+    value: &[u8],
+    publish: impl FnOnce(&Transaction<'_>, &Id) -> Result<T>,
+  ) -> Result<T> {
     self.check_nonce_guard(guard)?;
     let id: Id = random()?;
     let envelope = self.keys.seal(
@@ -240,17 +277,31 @@ impl Database {
       "INSERT INTO secret_nonces (id, purpose, envelope) VALUES (?1, ?2, ?3)",
       params![id, purpose, envelope],
     )?;
-    self.main.execute(
+    let tx = self.main.transaction()?;
+    tx.execute(
       "INSERT INTO nonce_refs VALUES (?1, ?2, ?3, 0)
        ON CONFLICT (target, purpose) DO UPDATE SET nonce_id = excluded.nonce_id, consumed = 0",
       params![target, purpose, id],
     )?;
+    let result = publish(&tx, &id)?;
+    tx.commit()?;
     if let Some(previous) = previous {
       self
         .local
         .execute("DELETE FROM secret_nonces WHERE id = ?1", [previous])?;
     }
-    Ok(id)
+    Ok(result)
+  }
+
+  pub(super) fn nonce_available(&self, target: &Id, purpose: &str, id: &Id) -> Result<bool> {
+    let referenced = self.main.query_row(
+      "SELECT EXISTS (SELECT 1 FROM nonce_refs WHERE target = ?1 AND purpose = ?2 AND nonce_id = ?3 AND consumed = 0)",
+      params![target, purpose, id], |r| r.get::<_, bool>(0),
+    )?;
+    Ok(referenced && self.local.query_row(
+      "SELECT EXISTS (SELECT 1 FROM secret_nonces WHERE id = ?1 AND purpose = ?2 AND burning = 0)",
+      params![id, purpose], |r| r.get::<_, bool>(0),
+    )?)
   }
 
   pub(super) fn consume_nonce(
