@@ -384,7 +384,7 @@ impl Database {
         value: Vec::new(),
       });
     }
-    let activates_device = kits::forms_member(&self.main, row)?;
+    let activates_device = kits::forms_member(&self.main, &self.local, row)?;
     if activates_device {
       updates.push(bump(
         &self.main,

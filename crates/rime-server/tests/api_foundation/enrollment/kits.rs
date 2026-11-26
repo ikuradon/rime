@@ -568,3 +568,69 @@ async fn kit_recovery_can_resume_after_a_and_checks_source_account_and_purpose()
     ErrorCode::Forbidden,
   );
 }
+
+#[tokio::test]
+async fn kit_cannot_become_current_with_a_counterpart_revoked_in_local_db() {
+  let files = Files::new();
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
+  let owner = DeviceKey::generate(&mut OsRng);
+  let kit = DeviceKey::generate(&mut OsRng);
+  let (a, b) = activate_account(&app, &owner).await;
+  let user = reshare(
+    start(
+      &app,
+      &owner,
+      kit_spec(
+        &kit,
+        &a,
+        KeyPurpose::User,
+        &known(&a),
+        DeviceKind::RecoveryKit,
+      ),
+    )
+    .await,
+    &owner,
+    &kit,
+    &a,
+  );
+  let signer = reshare(
+    start(
+      &app,
+      &owner,
+      kit_spec(
+        &kit,
+        &b,
+        KeyPurpose::Signer,
+        &known(&b),
+        DeviceKind::RecoveryKit,
+      ),
+    )
+    .await,
+    &owner,
+    &kit,
+    &b,
+  );
+  let kit_a = contribute(&app, &owner, &kit, &user).await;
+  let kit_b = contribute(&app, &owner, &kit, &signer).await;
+  activate(&app, &kit, &user.ticket, &kit_a).await;
+  let main = sql(&files);
+  main
+    .execute_batch(
+      "CREATE TRIGGER defer_main_revocation BEFORE INSERT ON tombstones
+     BEGIN SELECT RAISE(ABORT, 'test failure'); END;",
+    )
+    .unwrap();
+  let mark = Tombstone {
+    account: user.ticket.account_id.to_bytes(),
+    device: key_id(&kit).to_bytes(),
+    pair: Some(kit_a.share.pair_id().to_bytes()),
+    at: NOW,
+  };
+  assert!(store.revoke(mark).await.is_err());
+  assert_eq!(phase(&files, &user.ticket), "active");
+  activate(&app, &kit, &signer.ticket, &kit_b).await;
+  let roster = list(&app, &owner, NOW).await;
+  assert_eq!(roster.current_kit_generation, None);
+  assert_eq!(member(&roster, &kit).state, DeviceState::Enrolling);
+}

@@ -74,13 +74,28 @@ pub(super) fn admit(db: &Connection, row: &Enrollment, kind: DeviceKind, now: u6
   Ok(())
 }
 
-pub(super) fn forms_member(db: &Connection, row: &Enrollment) -> Result<bool> {
-  Ok(db.query_row(
-    "SELECT d.state = 'enrolling' AND EXISTS (
-       SELECT 1 FROM enrollments WHERE recipient = d.device_key AND purpose <> ?2 AND phase = 'active'
-     ) FROM devices d WHERE d.device_key = ?1",
-    params![row.recipient, purpose_name(row.purpose)], |r| r.get(0),
-  )?)
+pub(super) fn forms_member(
+  main: &Connection,
+  local: &Connection,
+  row: &Enrollment,
+) -> Result<bool> {
+  let counterpart: Option<Id> = main
+    .query_row(
+      "SELECT e.pair_id FROM enrollments e JOIN devices d ON d.device_key = e.recipient
+     WHERE d.device_key = ?1 AND d.state = 'enrolling' AND e.purpose <> ?2 AND e.phase = 'active'",
+      params![row.recipient, purpose_name(row.purpose)],
+      |r| r.get(0),
+    )
+    .optional()?;
+  match counterpart {
+    Some(pair) => Ok(!Database::pair_revoked_in(
+      local,
+      &row.account,
+      &row.recipient,
+      &pair,
+    )?),
+    None => Ok(false),
+  }
 }
 
 pub(super) fn activate_member(db: &Connection, row: &Enrollment, now: u64) -> Result<()> {

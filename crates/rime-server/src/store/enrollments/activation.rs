@@ -304,7 +304,7 @@ impl Database {
         group.to_vec(),
       )?);
     }
-    let activates_device = kits::forms_member(&self.main, row)?;
+    let activates_device = kits::forms_member(&self.main, &self.local, row)?;
     let kind = kits::kind(&self.main, &row.recipient)?;
     let now = clock.now();
     let old_kit = if activates_device
