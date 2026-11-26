@@ -1,0 +1,15 @@
+export type {
+  AppendResult,
+  CatchUpResult,
+  Collision,
+  CurrentRequest,
+  IssueSecretResult,
+  LogDecision,
+  Narrowing,
+  PermissionLog,
+  PermissionSnapshot,
+  RequestIdentity,
+  RotateResult,
+  SyncUnavailable,
+  Widening,
+} from "./types.ts";
