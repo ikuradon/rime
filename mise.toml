@@ -11,5 +11,8 @@ rust = "1.100.0"
 [env]
 # GitHub Actions already restores Cargo artifacts through Swatinem/rust-cache.
 RUSTC_WRAPPER = "{% if get_env(name='GITHUB_ACTIONS', default='') != 'true' %}sccache{% endif %}"
+# Apply each worktree's root in the client while sharing the daemon's cache.
+SCCACHE_CLIENT_SIDE = "1"
 SCCACHE_BASEDIRS = "{{ config_root }}"
+SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS = "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH,OUT_DIR"
 SCCACHE_ALLOW_INCREMENTAL = "1"
