@@ -8,7 +8,7 @@ use rime_api::{
 use rime_core::{
   KIND_NIP46, UnsignedEvent,
   device::{Commitment, commit, sign_event},
-  server::{ConsumedSignNonce, aggregate, aggregate_id, commit_for_job, sign_event_id},
+  server::{ConsumedSignNonce, aggregate, aggregate_id, sign_event_id},
 };
 use rime_server::store::{
   Id,
@@ -19,6 +19,9 @@ use rime_server::store::{
 };
 
 use super::*;
+
+#[path = "jobs/http.rs"]
+mod http;
 
 const BODY: Id = [17; 32];
 const RELAY_TWO: &str = "wss://two.example";
@@ -55,6 +58,37 @@ impl Fixture {
       b,
       client: Keys::generate(),
     }
+  }
+
+  async fn second_device(&self) -> (DeviceKey, DeviceDkg, DeviceDkg) {
+    let second = DeviceKey::generate(&mut OsRng);
+    let add_a = reshare(
+      start(
+        &self.app,
+        &self.device,
+        reshare_spec(&second, &self.a, KeyPurpose::User, &known(&self.a)),
+      )
+      .await,
+      &self.device,
+      &second,
+      &self.a,
+    );
+    let add_b = reshare(
+      start(
+        &self.app,
+        &self.device,
+        reshare_spec(&second, &self.b, KeyPurpose::Signer, &known(&self.b)),
+      )
+      .await,
+      &self.device,
+      &second,
+      &self.b,
+    );
+    let a = contribute(&self.app, &self.device, &second, &add_a).await;
+    let b = contribute(&self.app, &self.device, &second, &add_b).await;
+    activate(&self.app, &second, &add_a.ticket, &a).await;
+    activate(&self.app, &second, &add_b.ticket, &b).await;
+    (second, a, b)
   }
 
   fn device_id(&self) -> Id {
@@ -243,16 +277,8 @@ async fn offer_nonce(
     .job_pair_share(access.clone(), purpose, clock.clone())
     .await
     .unwrap();
-  let (nonce, commitment) = commit_for_job(
-    &share,
-    access.account,
-    access.job,
-    access.lease.fence,
-    &mut OsRng,
-  )
-  .unwrap();
   let offer = store
-    .offer_job_nonce(access.clone(), purpose, commitment, nonce, clock)
+    .offer_job_nonce(access.clone(), purpose, clock)
     .await
     .unwrap();
   (share, offer)
@@ -958,33 +984,7 @@ async fn completion_commit_failure_rolls_back_response_outbox_and_session_togeth
 async fn competing_device_can_claim_after_revocation_but_cannot_replay_its_completion() {
   let f = Fixture::new().await;
   let clock = f.files.clock.clone();
-  let second = DeviceKey::generate(&mut OsRng);
-  let add_a = reshare(
-    start(
-      &f.app,
-      &f.device,
-      reshare_spec(&second, &f.a, KeyPurpose::User, &known(&f.a)),
-    )
-    .await,
-    &f.device,
-    &second,
-    &f.a,
-  );
-  let add_b = reshare(
-    start(
-      &f.app,
-      &f.device,
-      reshare_spec(&second, &f.b, KeyPurpose::Signer, &known(&f.b)),
-    )
-    .await,
-    &f.device,
-    &second,
-    &f.b,
-  );
-  let a = contribute(&f.app, &f.device, &second, &add_a).await;
-  let b = contribute(&f.app, &f.device, &second, &add_b).await;
-  activate(&f.app, &second, &add_a.ticket, &a).await;
-  activate(&f.app, &second, &add_b.ticket, &b).await;
+  let (second, a, b) = f.second_device().await;
   let second_key = key_id(&second).to_bytes();
   let pairs = ClaimPairs {
     signer: b.share.pair_id().to_bytes(),

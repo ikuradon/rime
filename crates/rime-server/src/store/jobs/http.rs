@@ -1,0 +1,135 @@
+use std::sync::Arc;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rime_api::{B64, Hex32, JobClaim, LeaseRef};
+use rusqlite::{OptionalExtension as _, params};
+
+use super::{
+  ClaimPairs, Clock, Database, Device, Id, JobAccess, JobError, JobResult, JobRow, SignPurpose,
+  Store,
+};
+
+pub(crate) const LEASE_SECONDS: u64 = 30;
+
+pub(crate) fn encode(bytes: &[u8]) -> JobResult<B64> {
+  B64::try_from(URL_SAFE_NO_PAD.encode(bytes)).map_err(|error| JobError::Storage(error.into()))
+}
+
+impl Store {
+  pub(crate) async fn job_account(&self, key: Id, clock: Arc<dyn Clock>) -> JobResult<Id> {
+    self
+      .job_work(clock, move |db, now| db.active_job_account(key, now))
+      .await
+  }
+
+  pub(crate) async fn claim_incoming_job(
+    &self,
+    id: Id,
+    account: Id,
+    device: Id,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<JobClaim> {
+    self
+      .job_work(clock, move |db, now| {
+        db.claim_incoming_job(id, account, device, now)
+      })
+      .await
+  }
+}
+
+impl Database {
+  fn active_job_account(&self, key: Id, now: u64) -> JobResult<Id> {
+    match self.device(&key, now)? {
+      Device::Active => Ok(self.main.query_row(
+        "SELECT account_id FROM devices WHERE device_key = ?1",
+        [key],
+        |row| row.get(0),
+      )?),
+      Device::Unknown => Err(JobError::Unauthorized),
+      _ => Err(JobError::Forbidden),
+    }
+  }
+
+  fn claim_incoming_job(
+    &mut self,
+    id: Id,
+    account: Id,
+    device: Id,
+    now: u64,
+  ) -> JobResult<JobClaim> {
+    self.check_job_device(account, device, now)?;
+    let job = JobRow::load(&self.main, id, account)?;
+    if job.outbound_device.is_some() {
+      return Err(JobError::NotFound);
+    }
+    if job.closed(now) {
+      return Err(JobError::Closed);
+    }
+    let signer = self.active_job_pair(account, device, "signer", now)?;
+    let user = self.active_job_pair(account, device, "user", now)?;
+    let claim = self.claim_job(
+      id,
+      account,
+      device,
+      ClaimPairs {
+        signer,
+        user: Some(user),
+        seconds: LEASE_SECONDS,
+      },
+      now,
+    )?;
+    let access = JobAccess {
+      job: id,
+      account,
+      device,
+      lease: LeaseRef {
+        lease_id: claim.lease.lease_id.clone(),
+        fence: claim.lease.fence,
+      },
+    };
+    let signer_ecdh = self.job_ecdh_reply(&access, SignPurpose::Response, claim.client, now)?;
+    let signer_commitment = self.generate_job_nonce(&access, SignPurpose::Response, now)?;
+    let user_commitment = if claim.progress.user_signature.is_none() {
+      Some(encode(
+        &self
+          .generate_job_nonce(&access, SignPurpose::User, now)?
+          .commitment,
+      )?)
+    } else {
+      None
+    };
+    let result = JobClaim {
+      job_id: Hex32::from_bytes(&id),
+      lease: claim.lease,
+      deadline: claim.deadline,
+      request: claim.request.ok_or(JobError::NotFound)?,
+      signer_pair: Hex32::from_bytes(&claim.signer_pair),
+      signer_ecdh,
+      signer_commitment: encode(&signer_commitment.commitment)?,
+      user_pair: Hex32::from_bytes(&claim.user_pair.ok_or(JobError::Forbidden)?),
+      user_commitment,
+      progress: claim.progress,
+      client_generation: claim.client_generation,
+      sync_head: claim.sync_head,
+    };
+    result
+      .check_consistent()
+      .map_err(|error| anyhow::anyhow!(error))?;
+    Ok(result)
+  }
+
+  fn active_job_pair(&self, account: Id, device: Id, purpose: &str, now: u64) -> JobResult<Id> {
+    self
+      .main
+      .query_row(
+        "SELECT pair_id FROM enrollments
+       WHERE account_id = ?1 AND recipient = ?2 AND purpose = ?3 AND phase = 'active'
+         AND (interrupted_counterpart_expires_at IS NULL OR interrupted_counterpart_expires_at > ?4)
+       ORDER BY list_version DESC, id LIMIT 1",
+        params![account, device, purpose, now],
+        |row| row.get(0),
+      )
+      .optional()?
+      .ok_or(JobError::Forbidden)
+  }
+}

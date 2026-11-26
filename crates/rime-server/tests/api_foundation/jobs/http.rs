@@ -1,0 +1,549 @@
+use rime_api::{
+  JobClaim, JobCompleted, JobCompletion, JobOutcome, JobRelease, JobStep, JobStepReply,
+  UnsignedNostrEvent,
+};
+use rime_core::device::{EcdhPartial, ecdh_complete};
+
+use super::*;
+
+impl Fixture {
+  async fn job_http(
+    &self,
+    device: &DeviceKey,
+    id: Id,
+    action: &str,
+    body: Vec<u8>,
+  ) -> (StatusCode, Vec<u8>) {
+    let id = Hex32::from_bytes(&id);
+    signed_at(
+      &self.app,
+      device,
+      if action == "outcome" { "GET" } else { "POST" },
+      &format!("/v1/jobs/{}/{action}", id.as_str()),
+      body,
+      self.files.clock.now(),
+    )
+    .await
+  }
+
+  async fn job_post(&self, id: Id, action: &str, body: &impl Serialize) -> (StatusCode, Vec<u8>) {
+    self
+      .job_http(&self.device, id, action, serde_json::to_vec(body).unwrap())
+      .await
+  }
+
+  async fn claim_http(&self, id: Id) -> JobClaim {
+    ok(
+      &self
+        .job_http(&self.device, id, "claim", b"{}".to_vec())
+        .await,
+    )
+  }
+
+  async fn outcome_http(&self, id: Id) -> JobOutcome {
+    ok(&self.job_http(&self.device, id, "outcome", vec![]).await)
+  }
+
+  fn completion(&self, claim: &JobClaim) -> JobCompletion {
+    let event = UnsignedEvent {
+      pubkey: self.b.share.public_key(),
+      created_at: self.files.clock.now(),
+      kind: KIND_NIP46,
+      tags: vec![vec!["p".into(), self.client.public_key().to_hex()]],
+      content: "opaque answer".into(),
+    };
+    let (nonce, device) = commit(&self.b.share, &mut OsRng);
+    let server = decoded(&claim.signer_commitment);
+    let share = sign_event(&self.b.share, nonce, &event, &device, &server).unwrap();
+    JobCompletion {
+      lease: lease(claim),
+      response: UnsignedNostrEvent {
+        pubkey: Hex32::from_bytes(&event.pubkey.to_bytes()),
+        created_at: event.created_at,
+        kind: event.kind,
+        tags: event.tags,
+        content: event.content,
+      },
+      device_commitment: wire(&device),
+      signature_share: wire(&share),
+      session: None,
+    }
+  }
+
+  fn user_step(&self, claim: &JobClaim) -> JobStep {
+    let event = UnsignedEvent {
+      pubkey: self.a.share.public_key(),
+      created_at: NOW,
+      kind: 1,
+      tags: vec![],
+      content: "device-only event body".into(),
+    };
+    let (nonce, device) = commit(&self.a.share, &mut OsRng);
+    let server = decoded(claim.user_commitment.as_ref().unwrap());
+    let share = sign_event(&self.a.share, nonce, &event, &device, &server).unwrap();
+    JobStep::SignUserEvent {
+      lease: lease(claim),
+      event_id: Hex32::from_bytes(&event.id()),
+      device_commitment: wire(&device),
+      signature_share: wire(&share),
+    }
+  }
+}
+
+fn lease(claim: &JobClaim) -> LeaseRef {
+  LeaseRef {
+    lease_id: claim.lease.lease_id.clone(),
+    fence: claim.lease.fence,
+  }
+}
+
+fn nonce_count(f: &Fixture) -> u64 {
+  f.local()
+    .query_row("SELECT count(*) FROM secret_nonces", [], |r| r.get(0))
+    .unwrap()
+}
+
+fn decode_partial(peer: PublicKey, value: &B64) -> EcdhPartial {
+  EcdhPartial::from_bytes(peer, &URL_SAFE_NO_PAD.decode(value.as_str()).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn http_claim_renew_release_and_deadline() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("claim").await;
+  let first = f.claim_http(id).await;
+  assert_eq!(first, f.claim_http(id).await);
+  assert!(first.check_consistent().is_ok());
+  assert_eq!(first.signer_pair.to_bytes(), f.pairs().signer);
+  assert_eq!(first.user_pair.to_bytes(), f.pairs().user.unwrap());
+  let client = PublicKey::from_bytes(f.client_id()).unwrap();
+  let partial = decode_partial(client, &first.signer_ecdh);
+  ecdh_complete(&f.b.share, client, &partial).unwrap();
+  f.files.clock.set(NOW + 15);
+  let renew = JobStep::RenewLease {
+    lease: lease(&first),
+  };
+  let reply: JobStepReply = ok(&f.job_post(id, "steps", &renew).await);
+  let expiry = NOW + 45;
+  assert_eq!(
+    reply,
+    JobStepReply::RenewLease {
+      lease: rime_api::Lease {
+        expires_at: expiry,
+        ..first.lease.clone()
+      },
+    }
+  );
+  assert_eq!(f.outcome_http(id).await.lease_expires_at, Some(expiry));
+  f.files.clock.set(expiry);
+  let next = f.claim_http(id).await;
+  assert_eq!(next.lease.fence, first.lease.fence + 1);
+  assert_ne!(next.signer_commitment, first.signer_commitment);
+  failure(
+    &f.job_post(id, "steps", &renew).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  assert_eq!(
+    f.job_post(
+      id,
+      "release",
+      &JobRelease {
+        lease: lease(&next)
+      }
+    )
+    .await
+    .0,
+    StatusCode::NO_CONTENT
+  );
+  assert_eq!(nonce_count(&f), 0);
+  assert_eq!(f.outcome_http(id).await.lease_expires_at, None);
+  f.files.clock.set(NOW + 120);
+  failure(
+    &f.job_http(&f.device, id, "claim", b"{}".to_vec()).await,
+    StatusCode::GONE,
+    ErrorCode::JobClosed,
+  );
+  assert_eq!(f.outcome_http(id).await.state, JobOutcomeState::Closed);
+}
+
+#[tokio::test]
+async fn http_user_signature_and_ecdh_are_fixed_across_leases() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("sign and ecdh").await;
+  let first = f.claim_http(id).await;
+  let peer = Hex32::from_bytes(&f.client_id());
+  let step = JobStep::EcdhPartial {
+    lease: lease(&first),
+    peer: peer.clone(),
+  };
+  let partial_reply: JobStepReply = ok(&f.job_post(id, "steps", &step).await);
+  assert_eq!(
+    partial_reply,
+    ok::<JobStepReply>(&f.job_post(id, "steps", &step).await)
+  );
+  let JobStepReply::EcdhPartial { partial } = partial_reply else {
+    panic!("missing partial")
+  };
+  let peer_key = PublicKey::from_bytes(peer.to_bytes()).unwrap();
+  ecdh_complete(&f.a.share, peer_key, &decode_partial(peer_key, &partial)).unwrap();
+  let forbidden_peer = Hex32::from_bytes(&Keys::generate().public_key().to_bytes());
+  let other_peer = JobStep::EcdhPartial {
+    lease: lease(&first),
+    peer: forbidden_peer.clone(),
+  };
+  failure(
+    &f.job_post(id, "steps", &other_peer).await,
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
+
+  let user = f.user_step(&first);
+  let reply: JobStepReply = ok(&f.job_post(id, "steps", &user).await);
+  assert_eq!(
+    reply,
+    ok::<JobStepReply>(&f.job_post(id, "steps", &user).await)
+  );
+  let JobStepReply::SignUserEvent { signature } = reply else {
+    panic!("missing signature")
+  };
+  assert_eq!(
+    f.outcome_http(id).await.user_signature,
+    Some(signature.clone())
+  );
+  f.files.clock.set(first.lease.expires_at);
+  let next = f.claim_http(id).await;
+  assert!(next.check_consistent().is_ok());
+  assert_eq!(next.progress.user_signature, Some(signature));
+  assert!(next.user_commitment.is_none());
+  assert_eq!(next.progress.ecdh_peer, Some(peer.clone()));
+  failure(
+    &f.job_post(id, "steps", &user).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  let wrong = JobStep::EcdhPartial {
+    lease: lease(&next),
+    peer: forbidden_peer,
+  };
+  failure(
+    &f.job_post(id, "steps", &wrong).await,
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
+  let fixed = JobStep::EcdhPartial {
+    lease: lease(&next),
+    peer,
+  };
+  assert_eq!(f.job_post(id, "steps", &fixed).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn http_completion_replays_and_next_day_republish_checks_client() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("original").await;
+  let first = f.claim_http(id).await;
+  let complete = f.completion(&first);
+  let mut wrong_client = complete.clone();
+  wrong_client.response.tags[0][1] = Keys::generate().public_key().to_hex();
+  failure(
+    &f.job_post(id, "complete", &wrong_client).await,
+    StatusCode::BAD_REQUEST,
+    ErrorCode::BadRequest,
+  );
+  assert_eq!(nonce_count(&f), 2);
+
+  let done: JobCompleted = ok(&f.job_post(id, "complete", &complete).await);
+  let original = f
+    .store
+    .job_outbox(10, f.files.clock.clone())
+    .await
+    .unwrap()
+    .remove(0);
+  f.store
+    .ack_job_delivery(original.clone(), f.files.clock.clone())
+    .await
+    .unwrap();
+  f.files.clock.set(NOW + 24 * 3600);
+  assert_eq!(
+    ok::<JobCompleted>(&f.job_post(id, "complete", &complete).await),
+    done
+  );
+  failure(
+    &f.job_post(id, "complete", &wrong_client).await,
+    StatusCode::GONE,
+    ErrorCode::JobClosed,
+  );
+  assert_eq!(
+    f.outcome_http(id).await.response_event_id,
+    Some(done.event_id.clone())
+  );
+  assert_eq!(
+    f.store.job_outbox(10, f.files.clock.clone()).await.unwrap(),
+    []
+  );
+
+  let now = f.files.clock.now();
+  let other_client = incoming_job(
+    f.account,
+    f.signer(),
+    &Keys::generate(),
+    "different client",
+    now,
+    now + 120,
+  );
+  let other = f
+    .store
+    .enqueue_job(other_client, f.files.clock.clone())
+    .await
+    .unwrap();
+  let wrong = JobStep::Republish {
+    lease: lease(&f.claim_http(other).await),
+    response_event_id: done.event_id.clone(),
+  };
+  failure(
+    &f.job_post(other, "steps", &wrong).await,
+    StatusCode::BAD_REQUEST,
+    ErrorCode::BadRequest,
+  );
+  assert_eq!(f.outcome_http(other).await.state, JobOutcomeState::Open);
+
+  let successor = f.enqueue("successor").await;
+  let step = JobStep::Republish {
+    lease: lease(&f.claim_http(successor).await),
+    response_event_id: done.event_id.clone(),
+  };
+  let republished = JobStepReply::Republished {
+    event_id: done.event_id,
+  };
+  assert_eq!(
+    ok::<JobStepReply>(&f.job_post(successor, "steps", &step).await),
+    republished
+  );
+  let deliveries = f.store.job_outbox(10, f.files.clock.clone()).await.unwrap();
+  assert_eq!(deliveries.len(), 1);
+  assert_eq!(deliveries[0].event, original.event);
+  assert_eq!(
+    f.outcome_http(successor).await.state,
+    JobOutcomeState::Completed
+  );
+}
+
+#[tokio::test]
+async fn http_rejects_unauthorized_devices_and_stale_owners() {
+  let f = Fixture::new().await;
+  let (second, _, _) = f.second_device().await;
+  let outsider = DeviceKey::generate(&mut OsRng);
+  let id = f.enqueue("restricted").await;
+  let first = f.claim_http(id).await;
+  let reply = f.job_http(&second, id, "claim", b"{}".to_vec()).await;
+  failure(&reply, StatusCode::CONFLICT, ErrorCode::Conflict);
+  let detail: ApiError = serde_json::from_slice(&reply.1).unwrap();
+  assert_eq!(detail.error.retry_after_ms, Some(30_000));
+
+  let body = serde_json::to_vec(&f.user_step(&first)).unwrap();
+  failure(
+    &f.job_http(&second, id, "steps", body.clone()).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  failure(
+    &f.job_http(&outsider, id, "outcome", vec![]).await,
+    StatusCode::UNAUTHORIZED,
+    ErrorCode::Unauthorized,
+  );
+  create(&f.app, &outsider).await;
+  failure(
+    &f.job_http(&outsider, id, "outcome", vec![]).await,
+    StatusCode::FORBIDDEN,
+    ErrorCode::Forbidden,
+  );
+  let (a_ticket, a) = dkg(&f.app, &outsider, KeyPurpose::User).await;
+  let (b_ticket, b) = dkg(&f.app, &outsider, KeyPurpose::Signer).await;
+  activate(&f.app, &outsider, &a_ticket, &a).await;
+  activate(&f.app, &outsider, &b_ticket, &b).await;
+  failure(
+    &f.job_http(&outsider, id, "outcome", vec![]).await,
+    StatusCode::NOT_FOUND,
+    ErrorCode::NotFound,
+  );
+  f.main()
+    .execute(
+      "UPDATE devices SET state = 'revocation_pending', kit_generation = 1, revocation_at = ?1
+     WHERE device_key = ?2",
+      rusqlite::params![NOW + 72 * 3600, key_id(&second).to_bytes()],
+    )
+    .unwrap();
+  failure(
+    &f.job_http(&second, id, "outcome", vec![]).await,
+    StatusCode::FORBIDDEN,
+    ErrorCode::Forbidden,
+  );
+  f.main()
+    .execute(
+      "UPDATE devices SET state = 'active', kit_generation = NULL, revocation_at = NULL
+     WHERE device_key = ?1",
+      [key_id(&second).to_bytes()],
+    )
+    .unwrap();
+  assert_eq!(nonce_count(&f), 2);
+  f.store
+    .revoke(Tombstone {
+      account: f.account,
+      device: f.device_id(),
+      pair: None,
+      at: NOW,
+    })
+    .await
+    .unwrap();
+  failure(
+    &f.job_http(&f.device, id, "steps", body).await,
+    StatusCode::FORBIDDEN,
+    ErrorCode::Forbidden,
+  );
+  let next: JobClaim = ok(&f.job_http(&second, id, "claim", b"{}".to_vec()).await);
+  assert_eq!(next.lease.fence, first.lease.fence + 1);
+}
+
+#[tokio::test]
+async fn http_jobs_enforce_json_shape_and_body_limit() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("bad shapes").await;
+  for body in [
+    br#"{"device_key":"unexpected"}"#.to_vec(),
+    vec![b' '; 64 * 1024 + 1],
+  ] {
+    failure(
+      &f.job_http(&f.device, id, "claim", body).await,
+      StatusCode::BAD_REQUEST,
+      ErrorCode::BadRequest,
+    );
+  }
+  let claim = f.claim_http(id).await;
+  let prepare = JobStep::PrepareRelays {
+    lease: lease(&claim),
+    relays: vec![],
+  };
+  failure(
+    &f.job_post(id, "steps", &prepare).await,
+    StatusCode::BAD_REQUEST,
+    ErrorCode::BadRequest,
+  );
+  let mut step = serde_json::to_value(JobStep::RenewLease {
+    lease: lease(&claim),
+  })
+  .unwrap();
+  step["lease"]["owner"] = serde_json::json!(key_id(&f.device));
+  failure(
+    &f.job_post(id, "steps", &step).await,
+    StatusCode::BAD_REQUEST,
+    ErrorCode::BadRequest,
+  );
+}
+
+#[tokio::test]
+async fn http_ecdh_denial_never_fixes_a_peer_or_returns_a_partial() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("ECDH quota").await;
+  let claim = f.claim_http(id).await;
+  f.main()
+    .execute(
+      "WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 119)
+     INSERT INTO job_ecdh_uses (account_id, device_key, pair_id, job_id, fence, peer, used_at)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 FROM n",
+      rusqlite::params![
+        f.account,
+        f.device_id(),
+        f.pairs().signer,
+        id,
+        claim.lease.fence,
+        f.client_id(),
+        NOW
+      ],
+    )
+    .unwrap();
+  let step = JobStep::EcdhPartial {
+    lease: lease(&claim),
+    peer: Hex32::from_bytes(&f.client_id()),
+  };
+  let response = f.job_post(id, "steps", &step).await;
+  failure(
+    &response,
+    StatusCode::TOO_MANY_REQUESTS,
+    ErrorCode::RateLimited,
+  );
+  let detail: ApiError = serde_json::from_slice(&response.1).unwrap();
+  assert_eq!(detail.error.retry_after_ms, Some(60_000));
+  assert_eq!(f.claim_http(id).await, claim);
+}
+
+#[tokio::test]
+async fn http_t1_consumption_survives_t2_failure_and_restore() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("T1 stops before T2").await;
+  let mut claim = f.claim_http(id).await;
+  let backed_up_response = f.completion(&claim);
+  let backup = f.files.root.join("http-jobs-backup.db");
+  f.store.backup(backup.clone(), NOW).await.unwrap();
+  for (column, route) in [("user_signature", "steps"), ("response_id", "complete")] {
+    let body = if route == "steps" {
+      serde_json::to_vec(&f.user_step(&claim)).unwrap()
+    } else {
+      serde_json::to_vec(&f.completion(&claim)).unwrap()
+    };
+    // Force the T2 write to abort after the HTTP request has committed T1.
+    f.main().execute_batch(&format!(
+      "CREATE TRIGGER stop_job_t2 BEFORE UPDATE OF {column} ON jobs BEGIN SELECT RAISE(ABORT, 'stop T2'); END;"
+    )).unwrap();
+    failure(
+      &f.job_http(&f.device, id, route, body.clone()).await,
+      StatusCode::SERVICE_UNAVAILABLE,
+      ErrorCode::Unavailable,
+    );
+    assert_eq!(nonce_count(&f), 1);
+    assert!(f.outcome_http(id).await.user_signature.is_none());
+    assert!(f.outcome_http(id).await.response_event_id.is_none());
+    f.main().execute_batch("DROP TRIGGER stop_job_t2").unwrap();
+    failure(
+      &f.job_http(&f.device, id, route, body).await,
+      StatusCode::CONFLICT,
+      ErrorCode::LeaseLost,
+    );
+    assert_eq!(nonce_count(&f), 0);
+    let next = f.claim_http(id).await;
+    assert_eq!(claim.lease.fence + 1, next.lease.fence);
+    assert_ne!(claim.signer_commitment, next.signer_commitment);
+    assert_ne!(claim.user_commitment, next.user_commitment);
+    claim = next;
+  }
+
+  let Fixture {
+    files,
+    app,
+    store,
+    device,
+    ..
+  } = f;
+  drop(app);
+  drop(store);
+  fs::copy(backup, files.data().join("main.db")).unwrap();
+  let store = files.store();
+  let app = files.app(store.clone(), ORIGIN, Registration::Open);
+  let path = format!("/v1/jobs/{}/complete", claim.job_id.as_str());
+  let body = serde_json::to_vec(&backed_up_response).unwrap();
+  failure(
+    &signed(&app, &device, "POST", &path, body.clone()).await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+  assert!(store.confirm_restore().await.unwrap());
+  failure(
+    &signed(&app, &device, "POST", &path, body).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  let path = format!("/v1/jobs/{}/claim", claim.job_id.as_str());
+  let restored: JobClaim = ok(&signed(&app, &device, "POST", &path, b"{}".to_vec()).await);
+  assert_eq!(restored.lease.fence, backed_up_response.lease.fence + 1);
+  assert_ne!(restored.lease.lease_id, backed_up_response.lease.lease_id);
+}

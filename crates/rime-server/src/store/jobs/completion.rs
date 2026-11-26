@@ -402,7 +402,9 @@ impl Database {
 }
 
 fn validate_response(job: &JobRow, response: &NostrEvent) -> JobResult<()> {
-  if response.pubkey.to_bytes() != job.signer || recipient(response)? != job.client {
+  if response.pubkey.to_bytes() != job.signer
+    || recipient(response.kind, &response.tags)? != job.client
+  {
     return Err(JobError::Invalid);
   }
   let pubkey = PublicKey::from_bytes(job.signer).map_err(|_| JobError::Invalid)?;

@@ -1,14 +1,23 @@
 use std::sync::Arc;
 
-use rime_api::{JobCompleted, UserSignature};
+use rime_api::{B64, JobCompleted, UserSignature};
 use rime_core::{
-  KeyPurpose, PairId, PairShare,
-  server::{Commitment, ConsumedSignNonce, PersistedSignNonce, SignNonceBinding, Wire as _},
+  KeyPurpose, OsRng, PairId, PairShare, PublicKey, UnsignedEvent,
+  server::{
+    Commitment, ConsumedSignNonce, PersistedSignNonce, SignNonceBinding, Wire as _, commit_for_job,
+    ecdh_partial,
+  },
 };
 use rusqlite::{OptionalExtension as _, params};
 
 use super::{
   Clock, CounterKind, Database, Id, JobAccess, JobError, JobResult, JobRow, LeaseRow, Scope, Store,
+  http::encode, recipient,
+};
+
+const HTTP_ECDH_LIMIT: EcdhLimit = EcdhLimit {
+  count: 120,
+  seconds: 60,
 };
 
 /// A or B signature bound to a lease.
@@ -165,6 +174,37 @@ pub struct EcdhLimit {
   pub seconds: u64,
 }
 
+// Only a committed writer admission can construct the inputs to this computation.
+struct EcdhPermit {
+  share: PairShare,
+  peer: PublicKey,
+}
+
+impl EcdhPermit {
+  fn compute(self) -> JobResult<Vec<u8>> {
+    let partial = ecdh_partial(&self.share, self.peer, &mut OsRng).map_err(anyhow::Error::from)?;
+    Ok(partial.to_bytes().map_err(anyhow::Error::from)?)
+  }
+}
+
+pub(crate) enum JobSignTarget {
+  User(Id),
+  Response(UnsignedEvent),
+}
+
+pub(crate) enum HttpSigningStart {
+  Ready(Box<SigningMaterial>),
+  Signed(UserSignature),
+  Completed(JobCompleted),
+}
+
+pub(crate) struct SigningMaterial {
+  pub(crate) ticket: SigningTicket,
+  pub(crate) nonce: ConsumedSignNonce,
+  pub(crate) share: PairShare,
+  pub(crate) commitment: Commitment,
+}
+
 impl Store {
   /// Reads an authorized pair share for local signing or commitment generation.
   /// ECDH callers must obtain a recorded permit via [`Store::charge_job_ecdh`].
@@ -184,23 +224,18 @@ impl Store {
       .await
   }
 
-  /// Persists a nonce and its public commitment, or returns the current offer.
-  /// A caller may retry with a newly generated candidate. The existing offer
-  /// wins, and only the selected nonce ever becomes reachable.
+  /// Generates a nonce bound to the current lease or returns its existing offer.
   /// # Errors
   /// Rejects a stale lease, unavailable round, or an unsuccessful write.
   pub async fn offer_job_nonce(
     &self,
     access: JobAccess,
     purpose: SignPurpose,
-    commitment: Commitment,
-    nonce: PersistedSignNonce,
     clock: Arc<dyn Clock>,
   ) -> JobResult<NonceOffer> {
     self
       .job_work(clock, move |db, now| {
-        let commitment = commitment.to_bytes().map_err(anyhow::Error::from)?;
-        db.offer_job_nonce(&access, purpose, commitment.to_vec(), nonce.as_bytes(), now)
+        db.generate_job_nonce(&access, purpose, now)
       })
       .await
   }
@@ -239,6 +274,33 @@ impl Store {
       .await
   }
 
+  pub(crate) async fn start_http_signature(
+    &self,
+    access: JobAccess,
+    target: JobSignTarget,
+    body_hash: Id,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<HttpSigningStart> {
+    self
+      .job_work(clock, move |db, now| {
+        db.start_http_signature(access, target, body_hash, now)
+      })
+      .await
+  }
+
+  pub(crate) async fn user_ecdh_reply(
+    &self,
+    access: JobAccess,
+    peer: Id,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<B64> {
+    self
+      .job_work(clock, move |db, now| {
+        db.job_ecdh_reply(&access, SignPurpose::User, peer, now)
+      })
+      .await
+  }
+
   /// Rechecks the lease and authorization and fixes the verified A signature (T2).
   /// # Errors
   /// Rejects stale authority, a nonmatching result, or a failed write.
@@ -269,13 +331,29 @@ impl Store {
   ) -> JobResult<()> {
     self
       .job_work(clock, move |db, now| {
-        db.charge_job_ecdh(&access, purpose, peer, limit, now)
+        let (job, lease) = db.current_lease(&access, now)?;
+        db.charge_job_ecdh(&job, lease, purpose, peer, limit, now)?;
+        Ok(())
       })
       .await
   }
 }
 
 impl Database {
+  pub(super) fn generate_job_nonce(
+    &mut self,
+    access: &JobAccess,
+    purpose: SignPurpose,
+    now: u64,
+  ) -> JobResult<NonceOffer> {
+    let (job, lease) = self.current_lease(access, now)?;
+    let share = self.load_job_share(purpose.pair(lease)?)?;
+    let (nonce, commitment) = commit_for_job(&share, job.account, job.id, job.fence, &mut OsRng)
+      .map_err(anyhow::Error::from)?;
+    let commitment = commitment.to_bytes().map_err(anyhow::Error::from)?;
+    self.offer_job_nonce(access, purpose, commitment.to_vec(), nonce.as_bytes(), now)
+  }
+
   pub(in crate::store) fn offer_job_nonce(
     &mut self,
     access: &JobAccess,
@@ -336,6 +414,64 @@ impl Database {
       }],
       source: Some((job.account, lease.device, purpose.pair(lease)?)),
     })
+  }
+
+  fn start_http_signature(
+    &mut self,
+    access: JobAccess,
+    target: JobSignTarget,
+    body_hash: Id,
+    now: u64,
+  ) -> JobResult<HttpSigningStart> {
+    if matches!(target, JobSignTarget::Response(_))
+      && let Some(done) = self.replayed_completion(&access, body_hash, now)?
+    {
+      return Ok(HttpSigningStart::Completed(done));
+    }
+    let (job, lease) = self.current_lease(&access, now)?;
+    let (purpose, event) = match target {
+      JobSignTarget::User(id) => {
+        if let Some(signature) = job.progress.user_signature {
+          return if signature.event_id.to_bytes() == id {
+            Ok(HttpSigningStart::Signed(signature))
+          } else {
+            Err(JobError::Conflict)
+          };
+        }
+        (SignPurpose::User, id)
+      }
+      JobSignTarget::Response(event) => {
+        if event.pubkey.to_bytes() != job.signer
+          || recipient(event.kind, &event.tags)? != job.client
+        {
+          return Err(JobError::Invalid);
+        }
+        (SignPurpose::Response, event.id())
+      }
+    };
+    let offer = self
+      .load_nonce_offer(lease.id, purpose)?
+      .ok_or(JobError::LeaseLost)?;
+    let commitment = Commitment::from_bytes(&offer.commitment).map_err(anyhow::Error::from)?;
+    let share = self.load_job_share(purpose.pair(lease)?)?;
+    let intent = SignIntent {
+      purpose,
+      round: offer.nonce_id,
+      event,
+      body_hash,
+    };
+    match self.begin_job_signature(access, intent, now)? {
+      SigningStart::Ready(ticket, nonce) => {
+        Ok(HttpSigningStart::Ready(Box::new(SigningMaterial {
+          ticket,
+          nonce: *nonce,
+          share,
+          commitment,
+        })))
+      }
+      SigningStart::Signed(signature) => Ok(HttpSigningStart::Signed(signature)),
+      SigningStart::Completed(done) => Ok(HttpSigningStart::Completed(done)),
+    }
   }
 
   pub(in crate::store) fn begin_job_signature(
@@ -459,24 +595,20 @@ impl Database {
 
   fn charge_job_ecdh(
     &mut self,
-    access: &JobAccess,
+    job: &JobRow,
+    lease: LeaseRow,
     purpose: SignPurpose,
     peer: Id,
     limit: EcdhLimit,
     now: u64,
-  ) -> JobResult<()> {
+  ) -> JobResult<EcdhPermit> {
     if limit.count == 0 || !(1..=super::RETENTION).contains(&limit.seconds) {
       return Err(JobError::Invalid);
     }
-    let (job, lease) = self.current_lease(access, now)?;
     let pair = purpose.pair(lease)?;
-    let fixed = match purpose {
-      SignPurpose::User => job.progress.ecdh_peer.map(|key| key.to_bytes()),
-      SignPurpose::Response => Some(job.client),
-    };
-    if fixed.is_some_and(|fixed| peer != fixed) {
-      return Err(JobError::Conflict);
-    }
+    let fixed = check_ecdh_peer(job, purpose, peer)?;
+    let peer_key = PublicKey::from_bytes(peer).map_err(|_| JobError::Invalid)?;
+    let share = self.load_job_share(pair)?;
     let tx = self.main.transaction()?;
     let cutoff = now.checked_sub(limit.seconds);
     let (count, oldest): (u32, Option<u64>) = tx.query_row(
@@ -510,8 +642,55 @@ impl Database {
       )?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(EcdhPermit {
+      share,
+      peer: peer_key,
+    })
   }
+
+  pub(super) fn job_ecdh_reply(
+    &mut self,
+    access: &JobAccess,
+    purpose: SignPurpose,
+    peer: Id,
+    now: u64,
+  ) -> JobResult<B64> {
+    let (job, lease) = self.current_lease(access, now)?;
+    check_ecdh_peer(&job, purpose, peer)?;
+    let cached: Option<Vec<u8>> = self
+      .main
+      .query_row(
+        "SELECT partial FROM job_ecdh_replies WHERE lease_id = ?1 AND purpose = ?2",
+        params![lease.id, purpose.name()],
+        |row| row.get(0),
+      )
+      .optional()?;
+    if let Some(bytes) = cached {
+      return encode(&bytes);
+    }
+    let permit = self.charge_job_ecdh(&job, lease, purpose, peer, HTTP_ECDH_LIMIT, now)?;
+    let bytes = permit.compute()?;
+    self.main.execute(
+      "INSERT INTO job_ecdh_replies (lease_id, purpose, partial) VALUES (?1, ?2, ?3)",
+      params![lease.id, purpose.name(), bytes.as_slice()],
+    )?;
+    encode(&bytes)
+  }
+}
+
+fn check_ecdh_peer(job: &JobRow, purpose: SignPurpose, peer: Id) -> JobResult<Option<Id>> {
+  let fixed = match purpose {
+    SignPurpose::User => job
+      .progress
+      .ecdh_peer
+      .as_ref()
+      .map(rime_api::Hex32::to_bytes),
+    SignPurpose::Response => Some(job.client),
+  };
+  if fixed.is_some_and(|fixed| peer != fixed) {
+    return Err(JobError::Conflict);
+  }
+  Ok(fixed)
 }
 
 fn lease_prefix(lease: Id) -> String {
