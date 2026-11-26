@@ -63,7 +63,7 @@ impl Default for RelayConfig {
       signer_requests_per_second: 4,
       signer_request_clock_skew_seconds: 600,
       signer_request_future_skew_seconds: 60,
-      signer_replay_capacity: 65_536,
+      signer_replay_capacity: 1_048_576,
       signer_replay_capacity_per_source: 4_096,
     }
   }

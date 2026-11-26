@@ -128,10 +128,11 @@ async fn cors_preflight() -> impl IntoResponse {
 
 impl Relay {
   fn new(
-    config: RelayConfig,
+    mut config: RelayConfig,
     signers: Arc<dyn SignerKeys>,
     requests: Option<mpsc::Sender<RelayRequest>>,
   ) -> Self {
+    source::prepare_trusted_proxies(&mut config.trusted_proxies);
     Self {
       connections: Arc::new(Connections::default()),
       config,

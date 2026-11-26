@@ -36,7 +36,7 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/relay
     "signer_requests_per_second": 4,
     "signer_request_clock_skew_seconds": 600,
     "signer_request_future_skew_seconds": 60,
-    "signer_replay_capacity": 65536,
+    "signer_replay_capacity": 1048576,
     "signer_replay_capacity_per_source": 4096
   },
   "signer_keys": []
@@ -65,7 +65,9 @@ curl -H 'Accept: application/nostr+json' http://127.0.0.1:8080/relay
 `trusted_proxies` に、管理下のプロキシの IPv4 または IPv6 CIDR を指定する。TCP の接続元が
 この一覧に含まれる場合だけ、`forwarded_header` で選んだ `X-Forwarded-For`
 （`x_forwarded_for`）または `Forwarded`（`forwarded`）を右からたどり、最初の信頼外の
-アドレスを採用する。既定では一覧が空のため、TCP の接続元を使う。選んだヘッダーがない場合、
+アドレスを採用する。IPv4-mapped IPv6 の範囲内に収まる CIDR（例 `::ffff:192.0.2.0/120`）は対応する IPv4
+CIDR（`192.0.2.0/24`）に変換する。IPv4 の /8 未満、IPv6 の /32 未満の範囲では起動時に警告する。
+既定では一覧が空のため、TCP の接続元を使う。選んだヘッダーがない場合、
 信頼済みの区間から有効なアドレスを判定できない場合も TCP の接続元を使う。
 
 各プロキシでは選んだヘッダーに実際の接続元を設定する。外部と接する最初のプロキシは
@@ -87,7 +89,8 @@ B の固定一覧を読み込む。NIP-46 の受信処理は未接続。
 内部キューへの投入には、署名済みの `created_at` の許容幅（既定で過去 600 秒、未来 60 秒）と
 イベント ID の重複検査を適用する。ID は `created_at` に過去側の許容幅を足した時刻まで
 メモリに保持する。記録枠には Relay 全体と送信元ごとの上限があり、いずれかが埋まると
-期限前の ID を消さずに新着を拒否する。B の応答や内部キューを経由しないイベントは、
+期限前の ID を消さずに新着を拒否する。既定の全体枠は送信元ごとの枠の 256 倍で、記録は
+受け付けた要求に応じてメモリに確保する。B の応答や内部キューを経由しないイベントは、
 同一 ID の再送もライブ配信する。再起動をまたぐ要求 ID の再送対策、復号とクライアントの
 認可は NIP-46 処理側が担う。
 

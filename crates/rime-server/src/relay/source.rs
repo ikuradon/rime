@@ -4,7 +4,7 @@ use std::{
 };
 
 use axum::http::HeaderMap;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use serde::Deserialize;
 
 use super::RelayConfig;
@@ -18,6 +18,25 @@ pub enum ForwardedHeader {
   XForwardedFor,
   /// RFC 7239 Forwarded, using the `for` parameter.
   Forwarded,
+}
+
+pub(super) fn prepare_trusted_proxies(proxies: &mut [IpNet]) {
+  for proxy in proxies {
+    if let IpNet::V6(network) = *proxy
+      && let Some(prefix) = network.prefix_len().checked_sub(96)
+      && let Some(ip) = network.network().to_ipv4_mapped()
+      && let Ok(mapped) = Ipv4Net::new(ip, prefix)
+    {
+      *proxy = IpNet::V4(mapped);
+    }
+    let minimum = match proxy {
+      IpNet::V4(_) => 8,
+      IpNet::V6(_) => 32,
+    };
+    if proxy.prefix_len() < minimum {
+      tracing::warn!(cidr = %proxy, "trusted_proxies contains a broad range. Use proxy-only CIDRs");
+    }
+  }
 }
 
 pub(super) fn group(peer: IpAddr, headers: &HeaderMap, config: &RelayConfig) -> IpAddr {
@@ -55,16 +74,18 @@ fn forwarded_client(
   // the next address to its left. Ignore everything to the left of the first
   // untrusted hop, even when the untrusted client supplied malformed data.
   for field in headers.get_all(name).iter().rev() {
-    let mut remaining = Some(field.to_str().ok()?);
+    let mut remaining = Some(field.as_bytes());
     while let Some(tail) = remaining {
       let (left, part) = match header {
-        ForwardedHeader::XForwardedFor => tail
-          .rsplit_once(',')
-          .map_or((None, tail), |(left, part)| (Some(left), part)),
+        ForwardedHeader::XForwardedFor => {
+          let mut parts = tail.rsplitn(2, |&byte| byte == b',');
+          let part = parts.next()?;
+          (parts.next(), part)
+        }
         ForwardedHeader::Forwarded => split_right(tail, b',')?,
       };
       let ip = match header {
-        ForwardedHeader::XForwardedFor => parse_node(part.trim()),
+        ForwardedHeader::XForwardedFor => parse_node(str::from_utf8(part.trim_ascii()).ok()?),
         ForwardedHeader::Forwarded => parse_forwarded(part),
       }?
       .to_canonical();
@@ -78,12 +99,11 @@ fn forwarded_client(
 }
 
 // Split from the trusted (right) side, respecting separators inside quoted strings.
-fn split_right(value: &str, separator: u8) -> Option<(Option<&str>, &str)> {
-  let bytes = value.as_bytes();
+fn split_right(value: &[u8], separator: u8) -> Option<(Option<&[u8]>, &[u8])> {
   let mut quoted = false;
-  for (index, &byte) in bytes.iter().enumerate().rev() {
+  for (index, &byte) in value.iter().enumerate().rev() {
     if byte == b'"' {
-      let escapes = bytes[..index]
+      let escapes = value[..index]
         .iter()
         .rev()
         .take_while(|&&byte| byte == b'\\')
@@ -98,19 +118,20 @@ fn split_right(value: &str, separator: u8) -> Option<(Option<&str>, &str)> {
   (!quoted).then_some((None, value))
 }
 
-fn parse_forwarded(element: &str) -> Option<IpAddr> {
+fn parse_forwarded(element: &[u8]) -> Option<IpAddr> {
   let mut remaining = Some(element);
   let mut ip = None;
   while let Some(tail) = remaining {
     let (left, pair) = split_right(tail, b';')?;
     remaining = left;
-    if !pair.trim().is_empty() {
-      let (name, value) = pair.split_once('=')?;
-      if name.trim().eq_ignore_ascii_case("for") {
+    if !pair.trim_ascii().is_empty() {
+      let separator = pair.iter().position(|&byte| byte == b'=')?;
+      if pair[..separator].trim_ascii().eq_ignore_ascii_case(b"for") {
         if ip.is_some() {
           return None;
         }
-        ip = Some(parse_node(&unquote(value.trim())?)?);
+        let value = str::from_utf8(pair[separator + 1..].trim_ascii()).ok()?;
+        ip = Some(parse_node(&unquote(value)?)?);
       }
     }
   }
@@ -151,12 +172,80 @@ fn parse_node(value: &str) -> Option<IpAddr> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+  use std::{
+    collections::BTreeSet,
+    sync::{
+      Arc,
+      atomic::{AtomicUsize, Ordering},
+    },
+  };
+
   use axum::http::HeaderValue;
+  use tracing_subscriber::{
+    Layer,
+    layer::{Context, SubscriberExt as _},
+  };
 
   use super::*;
 
   fn ip(text: &str) -> IpAddr {
     text.parse().unwrap()
+  }
+
+  #[test]
+  fn broad_proxy_ranges_warn_at_router_startup() {
+    struct CountWarnings(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> Layer<S> for CountWarnings {
+      fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+          self.0.fetch_add(1, Ordering::Relaxed);
+        }
+      }
+    }
+
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let subscriber = tracing_subscriber::registry().with(CountWarnings(Arc::clone(&warnings)));
+    tracing::subscriber::with_default(subscriber, || {
+      for (cidr, expected) in [
+        ("0.0.0.0/0", 1),
+        ("192.0.0.0/7", 1),
+        ("::/0", 1),
+        ("2001:db8::/31", 1),
+        ("::ffff:192.0.0.0/103", 1),
+        ("192.0.0.0/8", 0),
+        ("2001:db8::/32", 0),
+        ("::ffff:192.0.0.0/104", 0),
+        ("192.0.2.1/32", 0),
+      ] {
+        let config = RelayConfig {
+          trusted_proxies: vec![cidr.parse().unwrap()],
+          ..RelayConfig::default()
+        };
+        let _router = crate::router_with_relay(config, Arc::new(BTreeSet::new()), None).unwrap();
+        assert_eq!(warnings.swap(0, Ordering::Relaxed), expected, "{cidr}");
+      }
+    });
+  }
+
+  #[test]
+  fn mapped_ipv4_proxy_ranges_are_normalized_and_keep_their_scope() {
+    let mut config = RelayConfig {
+      trusted_proxies: vec![
+        "::ffff:192.0.2.16/124".parse().unwrap(),
+        "2001:db8::/48".parse().unwrap(),
+      ],
+      ..RelayConfig::default()
+    };
+    prepare_trusted_proxies(&mut config.trusted_proxies);
+    assert_eq!(
+      config.trusted_proxies[0],
+      "192.0.2.16/28".parse::<IpNet>().unwrap()
+    );
+    assert!(trusted(ip("192.0.2.16"), &config.trusted_proxies));
+    assert!(trusted(ip("192.0.2.31"), &config.trusted_proxies));
+    assert!(!trusted(ip("192.0.2.32"), &config.trusted_proxies));
+    assert!(trusted(ip("2001:db8::1"), &config.trusted_proxies));
+    assert!(!trusted(ip("203.0.113.1"), &["::/0".parse().unwrap()]));
   }
 
   #[test]
@@ -229,6 +318,11 @@ mod tests {
       headers.insert("forwarded", HeaderValue::from_static(header));
       assert_eq!(group(peer, &headers, &config), peer);
     }
+    headers.insert(
+      "forwarded",
+      HeaderValue::from_bytes(b"for=198.51.100.1, for=\xff, for=192.0.2.3").unwrap(),
+    );
+    assert_eq!(group(peer, &headers, &config), peer);
   }
 
   #[test]

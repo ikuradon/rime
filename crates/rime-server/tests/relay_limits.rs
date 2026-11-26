@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 
-use axum::{Router, http::StatusCode};
+use axum::{
+  Router,
+  http::{HeaderValue, StatusCode},
+};
 use futures_util::{SinkExt as _, StreamExt as _};
 use nostr_sdk::prelude::{Event, EventBuilder, FinalizeEvent as _, Keys, Kind, PublicKey, Tag};
 use rime_server::{
@@ -42,9 +45,15 @@ async fn start_router(router: Router) -> (String, JoinHandle<()>) {
   (format!("ws://{address}/relay"), task)
 }
 
-async fn connect_with_header(url: &str, name: &'static str, value: &str) -> Result<Socket, Error> {
+async fn connect_with_header(
+  url: &str,
+  name: &'static str,
+  value: impl AsRef<[u8]>,
+) -> Result<Socket, Error> {
   let mut request = url.into_client_request().unwrap();
-  request.headers_mut().insert(name, value.parse().unwrap());
+  request
+    .headers_mut()
+    .insert(name, HeaderValue::from_bytes(value.as_ref()).unwrap());
   timeout(DEADLINE, connect_async(request))
     .await
     .unwrap()
@@ -250,8 +259,8 @@ async fn trusted_x_forwarded_for_uses_separate_client_prefixes_for_connection_li
   let config = RelayConfig {
     max_connections_per_ip: 1,
     trusted_proxies: vec![
-      "127.0.0.0/8".parse().unwrap(),
-      "192.0.2.0/28".parse().unwrap(),
+      "::ffff:127.0.0.0/104".parse().unwrap(),
+      "::ffff:192.0.2.0/124".parse().unwrap(),
     ],
     ..RelayConfig::default()
   };
@@ -278,6 +287,45 @@ async fn trusted_x_forwarded_for_uses_separate_client_prefixes_for_connection_li
     assert_eq!(reply(socket).await, json!(["EOSE", "s"]));
   }
   server.abort();
+}
+
+#[tokio::test]
+async fn opaque_prefix_bytes_do_not_put_distinct_clients_in_the_proxy_bucket() {
+  let cases: [(ForwardedHeader, &str, &[u8], &[u8]); 2] = [
+    (
+      ForwardedHeader::XForwardedFor,
+      "x-forwarded-for",
+      b"\xff, 203.0.113.7",
+      b"\xfe, 203.0.113.8",
+    ),
+    (
+      ForwardedHeader::Forwarded,
+      "forwarded",
+      b"for=\"\xff, for=203.0.113.7;ext=\"\xfe\"",
+      b"for=\xff, for=203.0.113.8",
+    ),
+  ];
+  for (forwarded_header, name, first, second) in cases {
+    let config = RelayConfig {
+      max_connections_per_ip: 1,
+      trusted_proxies: vec!["127.0.0.1/32".parse().unwrap()],
+      forwarded_header,
+      ..RelayConfig::default()
+    };
+    let (url, server) = start(config, BTreeSet::new()).await;
+    let mut first_socket = connect_with_header(&url, name, first).await.unwrap();
+    let mut second_socket = connect_with_header(&url, name, second).await.unwrap();
+    let error = connect_with_header(&url, name, first).await.unwrap_err();
+    let Error::Http(response) = error else {
+      panic!("expected an HTTP refusal: {error}")
+    };
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for socket in [&mut first_socket, &mut second_socket] {
+      send(socket, &json!(["REQ", "s", {}])).await;
+      assert_eq!(reply(socket).await, json!(["EOSE", "s"]));
+    }
+    server.abort();
+  }
 }
 
 #[tokio::test]

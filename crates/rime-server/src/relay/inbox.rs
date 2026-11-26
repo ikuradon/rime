@@ -315,6 +315,38 @@ mod tests {
   }
 
   #[test]
+  fn sixteen_full_sources_leave_room_for_other_sources_at_default_capacity_ratio() {
+    let defaults = RelayConfig::default();
+    // Scale both limits together to exercise admission without filling the entire cache.
+    let config = RelayConfig {
+      signer_replay_capacity: defaults.signer_replay_capacity
+        / defaults.signer_replay_capacity_per_source,
+      signer_replay_capacity_per_source: 1,
+      ..defaults
+    };
+    let (sender, mut receiver) = mpsc::channel(4);
+    let inbox = Inbox::new(sender);
+    let signer = Keys::generate().public_key();
+    let now = Timestamp::now();
+    for index in 1..=17 {
+      let source = IpAddr::from([192, 0, 2, index]);
+      let first = request(&Keys::generate(), signer, now, "first");
+      let second = request(
+        &Keys::generate(),
+        signer,
+        now,
+        "source has filled its allotment",
+      );
+      inbox.enqueue(&config, source, signer, &first).unwrap();
+      drop(receiver.try_recv().unwrap());
+      assert_eq!(
+        inbox.enqueue(&config, source, signer, &second),
+        Err("rate-limited: signer replay cache is full for this source")
+      );
+    }
+  }
+
+  #[test]
   fn replay_record_limit_is_separate_for_each_source_and_expires() {
     let config = RelayConfig {
       signer_replay_capacity_per_source: 1,
