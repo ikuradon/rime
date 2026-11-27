@@ -1,10 +1,10 @@
 <script lang="ts">
   import { asset } from "$app/paths";
-  import { APP_NAME, FOOTER, LEAD, SECTIONS, STATUS, TAGLINE } from "#lib";
+  import { APP_NAME, DESIGN_NOTE, FOOTER, LEAD, SECTIONS, STATUS, TAGLINE } from "#lib";
 </script>
 
 <svelte:head>
-  <title>{APP_NAME} — NIP-46 リモート署名器（開発中）</title>
+  <title>{APP_NAME} — NIP-46 リモート署名器（設計段階）</title>
   <meta name="description" content={TAGLINE} />
 </svelte:head>
 
@@ -17,6 +17,7 @@
 
 <main>
   <p class="lead">{LEAD}</p>
+  <p class="note">{DESIGN_NOTE}</p>
   {#each SECTIONS as section (section.id)}
     <section id={section.id}>
       <h2>{section.heading}</h2>
@@ -76,8 +77,14 @@
   }
 
   .lead {
-    margin: 2rem 0;
+    margin: 2rem 0 0.5rem;
     font-size: 1.1rem;
+  }
+
+  .note {
+    margin: 0 0 2rem;
+    color: var(--muted);
+    font-size: 0.95rem;
   }
 
   section {
