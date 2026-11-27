@@ -23,7 +23,16 @@
   let starting = $state(false);
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
-  const expired = $derived(invite !== "" && remaining === 0 && !done);
+  const expired = $derived(until > 0 && remaining === 0 && !done);
+
+  // 期限で招待の文字列への参照を落とし、期限切れの招待のセッション（pairing_secret）を解放する（設計 4.5）。
+  // 開封の最中は解放を見送るので、秒ごとに繰り返す。開封済みの登録の確認には触れない。
+  $effect(() => {
+    void now;
+    if (!expired) return;
+    invite = "";
+    attempt?.expireInvite();
+  });
 
   async function begin(): Promise<void> {
     const rt = app.rt;
@@ -131,7 +140,7 @@
       </p>
     {/if}
     <a class="button" href={resolve("/")}>ホームへ</a>
-  {:else if invite === ""}
+  {:else if until === 0}
     <p>
       すでに Rime
       を使っている端末の「端末」のページで、下に出る招待コードを入力すると、この端末が追加されます。
@@ -171,6 +180,7 @@
             type="button"
             onclick={() => {
               invite = "";
+              until = 0;
               attempt?.free();
               attempt = undefined;
             }}

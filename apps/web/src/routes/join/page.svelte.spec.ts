@@ -35,7 +35,7 @@ const { default: Page } = await import("./+page.svelte");
 beforeEach(() => {
   vi.stubGlobal("BroadcastChannel", FakeBroadcast);
   mocks.startJoining.mockResolvedValue({
-    attempt: { free: vi.fn<() => void>() },
+    attempt: { free: vi.fn<() => void>(), expireInvite: vi.fn<() => void>() },
     invite: "rime-pair:xyz",
     inviteUntil: Date.now() + 600_000,
   });
@@ -73,7 +73,7 @@ const INVITE = "rime-pair:SECRETSECRETSECRET";
 
 test("the invite is shown as a QR plus the text, and the secret is only in the pixels and the text box", async () => {
   mocks.startJoining.mockResolvedValue({
-    attempt: { free: vi.fn<() => void>() },
+    attempt: { free: vi.fn<() => void>(), expireInvite: vi.fn<() => void>() },
     invite: INVITE,
     inviteUntil: Date.now() + 600_000,
   });
@@ -97,9 +97,11 @@ test("the invite is shown as a QR plus the text, and the secret is only in the p
   expect(warn).not.toHaveBeenCalled();
 });
 
-test("when the invite expires the QR and the text both disappear", async () => {
+test("when the invite expires the QR and the text disappear and only the expired invite session is released", async () => {
+  const free = vi.fn<() => void>();
+  const expireInvite = vi.fn<() => void>();
   mocks.startJoining.mockResolvedValue({
-    attempt: { free: vi.fn<() => void>() },
+    attempt: { free, expireInvite },
     invite: INVITE,
     inviteUntil: Date.now() + 1200,
   });
@@ -108,6 +110,7 @@ test("when the invite expires the QR and the text both disappear", async () => {
   await waitFor(() => {
     expect(container.querySelector("svg[role='img']")).not.toBeNull();
   });
+  expect(expireInvite).not.toHaveBeenCalled();
   await waitFor(
     () => {
       expect(screen.getByText("コードの期限が切れました。もう一度作ってください。")).toBeTruthy();
@@ -118,4 +121,7 @@ test("when the invite expires the QR and the text both disappear", async () => {
   expect(screen.queryByLabelText("招待コード")).toBeNull();
   expect(screen.queryByRole("button", { name: "コピーする" })).toBeNull();
   expect(document.body.textContent).not.toContain("SECRETSECRET");
+  // 期限切れの招待のセッションだけを捨てる。試行全体の free() は呼ばない（開封済みの登録を壊さない）。
+  expect(expireInvite).toHaveBeenCalled();
+  expect(free).not.toHaveBeenCalled();
 });
