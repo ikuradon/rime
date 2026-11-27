@@ -1,0 +1,119 @@
+import type { NoticeSpec } from "./notice.ts";
+
+export const CLEANUP_NOTIFICATIONS = "rime.cleanup-notifications";
+const CACHE = "rime-notification-cleanup";
+const KEEP_UNDISPLAYED_MS = 120_000;
+// WebKit の本番の最短表示時間は 30 秒。表示要求とブラウザ内部の作成時刻の差も見込む。
+const MINIMUM_AGE_MS = 31_000;
+
+type Displayed = Pick<Notification, "data" | "tag" | "close">;
+type Registration = {
+  getNotifications(filter?: GetNotificationOptions): Promise<readonly Displayed[]>;
+  showNotification(title: string, options?: NotificationOptions): Promise<void>;
+};
+interface CleanupCache {
+  keys(): Promise<readonly Request[]>;
+  match(url: string): Promise<Response | undefined>;
+  put(url: string, response: Response): Promise<void>;
+  delete(url: string): Promise<boolean>;
+}
+type CleanupStorage = {
+  has(name: string): Promise<boolean>;
+  open(name: string): Promise<CleanupCache>;
+};
+
+function stamp(notification: Displayed): { instance: string; shownAt: number } | null {
+  const data: unknown = notification.data;
+  if (
+    data === null ||
+    typeof data !== "object" ||
+    !("instance" in data) ||
+    typeof data.instance !== "string" ||
+    !("shownAt" in data) ||
+    typeof data.shownAt !== "number"
+  )
+    return null;
+  return { instance: data.instance, shownAt: data.shownAt };
+}
+
+/** 片付ける通知の個体を記録する。次の push や画面の表示で、十分古い個体だけを閉じる。 */
+export class NotificationCleanup {
+  constructor(
+    private readonly registration: Registration,
+    private readonly storage: CleanupStorage,
+    private readonly origin: string,
+  ) {}
+
+  show = (
+    { title, options }: NoticeSpec,
+    instance: string = crypto.randomUUID(),
+  ): Promise<void> => {
+    const data: unknown = options.data;
+    return this.registration.showNotification(title, {
+      ...options,
+      data: {
+        ...(typeof data === "object" && data !== null ? data : {}),
+        instance,
+        shownAt: Date.now(),
+      },
+    });
+  };
+
+  close = async (tag: string, instance: string): Promise<void> => {
+    const notifications = await this.registration.getNotifications({ tag });
+    const target = notifications.find((notification) => stamp(notification)?.instance === instance);
+    if (target === undefined) {
+      // 確認通知の表示が進行中でも、push の存続中にこの個体を予約しておく。
+      await this.remember(instance);
+    } else {
+      await this.dismiss(target);
+    }
+  };
+
+  async dismiss(notification: Displayed): Promise<void> {
+    const entry = stamp(notification);
+    if (entry === null) {
+      // 更新前の通知は後で照合できないので、このオブジェクトだけを閉じる。
+      notification.close();
+      return;
+    }
+    await this.remember(entry.instance);
+    if (Date.now() - entry.shownAt >= MINIMUM_AGE_MS) notification.close();
+  }
+
+  async collect(): Promise<void> {
+    if (!(await this.storage.has(CACHE))) return;
+    const cache = await this.storage.open(CACHE);
+    const pending = await cache.keys();
+    const displayed = new Map<string, { notification: Displayed; shownAt: number }>();
+    for (const notification of await this.registration.getNotifications()) {
+      const entry = stamp(notification);
+      if (entry !== null)
+        displayed.set(this.key(entry.instance), { notification, shownAt: entry.shownAt });
+    }
+    await Promise.all(
+      pending.map(async ({ url }) => {
+        const entry = displayed.get(url);
+        if (entry !== undefined) {
+          if (Date.now() - entry.shownAt >= MINIMUM_AGE_MS) entry.notification.close();
+          return;
+        }
+        const marker = await cache.match(url);
+        if (Number(marker?.headers.get("x-rime-keep-until")) <= Date.now()) await cache.delete(url);
+      }),
+    );
+  }
+
+  private async remember(instance: string): Promise<void> {
+    const cache = await this.storage.open(CACHE);
+    const expires = String(Date.now() + KEEP_UNDISPLAYED_MS);
+    await cache.put(
+      this.key(instance),
+      new Response(null, { headers: { "x-rime-keep-until": expires } }),
+    );
+  }
+
+  private key(instance: string): string {
+    return `${this.origin}/.rime-notification-cleanup/${encodeURIComponent(instance)}`;
+  }
+}

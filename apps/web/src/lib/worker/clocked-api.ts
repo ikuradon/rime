@@ -48,8 +48,9 @@ export class ClockedApi extends ApiClient {
         if (error.code === "job_closed" || error.code === "not_found") this.jobEnded = true;
         if (
           method === "POST" &&
-          target.endsWith("/claim") &&
+          target === `/v1/jobs/${this.jobId}/claim` &&
           error.code === "conflict" &&
+          error.status === 409 &&
           error.retry_after_ms !== undefined
         ) {
           this.claimHeld = true;

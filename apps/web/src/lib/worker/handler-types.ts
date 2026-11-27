@@ -34,8 +34,8 @@ export interface SessionHooks {
 
 export interface Notifier {
   /** 許可がない・失敗のときは例外。呼び出し側が握る。 */
-  show(spec: NoticeSpec): Promise<void>;
-  close(tag: string): Promise<void>;
+  show(spec: NoticeSpec, instance?: string): Promise<void>;
+  close(tag: string, instance: string): Promise<void>;
 }
 
 export interface WorkerDeps {

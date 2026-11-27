@@ -19,10 +19,12 @@ function failing(status: number, code: string): typeof fetch {
   return () => Promise.resolve(Response.json({ error: { code } }, { status }));
 }
 
-const held: typeof fetch = () =>
-  Promise.resolve(
-    Response.json({ error: { code: "conflict", retry_after_ms: 30_000 } }, { status: 409 }),
-  );
+const held =
+  (status = 409): typeof fetch =>
+  () =>
+    Promise.resolve(
+      Response.json({ error: { code: "conflict", retry_after_ms: 30_000 } }, { status }),
+    );
 
 /** 実 Signer を、claim が失敗する fake の通信につなぐ（claim に失敗するので wasm・ログは使われない）。 */
 function realSigner(transport: typeof fetch, clock: ServerClock, watching = jobId) {
@@ -51,7 +53,7 @@ describe("T7/T14 with the real Signer: the server says the job is over", () => {
   it("clears the initial notice when another device holds the lease, without closing the job", async () => {
     const clock = new ServerClock();
     clock.set(1000, Date.now());
-    const real = realSigner(held, clock);
+    const real = realSigner(held(), clock);
     const env = setup({
       session: () => ({
         handlePush: (m) => real.signer.handlePush(m),
@@ -68,9 +70,19 @@ describe("T7/T14 with the real Signer: the server says the job is over", () => {
 
   it("leaves the current notice alone on a conflict from another job or a later step", async () => {
     const clock = new ServerClock();
-    const { api } = realSigner(held, clock);
+    const { api } = realSigner(held(), clock);
     await api.request("POST", `/v1/jobs/${hex(6)}/claim`, {}).catch(() => {});
     await api.request("POST", `/v1/jobs/${jobId}/steps`, {}).catch(() => {});
+    await api.request("POST", `/v1/jobs/${jobId}/extra/claim`, {}).catch(() => {});
+    expect(api.claimHeld).toBe(false);
+  });
+
+  it("requires status 409 as well as the held response body", async () => {
+    const { api } = realSigner(held(502), new ServerClock());
+    await expect(api.request("POST", `/v1/jobs/${jobId}/claim`, {})).rejects.toMatchObject({
+      status: 502,
+      code: "conflict",
+    });
     expect(api.claimHeld).toBe(false);
   });
 
@@ -191,10 +203,8 @@ describe("T4/T5 with the real ask: a notification that is slow to show", () => {
       "approval.accepted",
       "approval.closed",
     ]);
-    // 遅れて表示された確認の通知も片付ける。
+    // 表示が終わる前に、一般と確認の両方を片付けの対象にする。
+    expect(env.closed).toHaveLength(2);
     stuck.resolve();
-    await vi.waitFor(() => {
-      expect(env.closed.length).toBeGreaterThanOrEqual(2);
-    });
   });
 });

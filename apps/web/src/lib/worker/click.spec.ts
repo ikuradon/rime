@@ -1,18 +1,43 @@
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 import { openNotificationTarget } from "./click.ts";
 import { confirmUrl } from "../ui/confirm-contract.ts";
 import { listenForConfirmationNavigation } from "../ui/confirm-navigation.ts";
 
 const origin = "https://rime.example";
 const path = confirmUrl("a".repeat(64), "b".repeat(64), 2000);
+const data = { type: "rime.navigate", url: path };
+
+function appWorker(scriptURL = `${origin}/service-worker.js`): ServiceWorker {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- identity and scriptURL are all the listener reads
+  return { scriptURL } as ServiceWorker;
+}
+
+function browserMessages() {
+  const expected = appWorker();
+  const registration = { scope: `${origin}/`, active: expected };
+  const controls: { controller: ServiceWorker | null } = { controller: expected };
+  const messages = Object.assign(new EventTarget(), controls, {
+    getRegistration: vi.fn<(url: string) => Promise<typeof registration>>(() =>
+      Promise.resolve(registration),
+    ),
+  });
+  const receive = (message: unknown, source: ServiceWorker | null = expected, trusted = true) => {
+    const event = new MessageEvent("message", { data: message });
+    Object.defineProperty(event, "source", { value: source });
+    // This fixture supplies browser provenance for the trusted path.
+    if (trusted) Object.defineProperty(event, "isTrusted", { value: true });
+    messages.dispatchEvent(event);
+  };
+  return { messages, expected, registration, receive };
+}
 
 function clients(urls: string[], href = `${origin}/`) {
   const focused: string[] = [];
   const opened: string[] = [];
   const navigated: string[] = [];
-  const messages = new EventTarget();
+  const browser = browserMessages();
   const assigned: string[] = [];
-  const stop = listenForConfirmationNavigation(messages, {
+  const stop = listenForConfirmationNavigation(browser.messages, {
     origin,
     href,
     assign: (url) => {
@@ -23,7 +48,7 @@ function clients(urls: string[], href = `${origin}/`) {
     focused,
     opened,
     navigated,
-    messages,
+    ...browser,
     assigned,
     stop,
     api: {
@@ -39,8 +64,9 @@ function clients(urls: string[], href = `${origin}/`) {
               navigated.push(target);
               return Promise.reject(new Error("navigation unavailable"));
             },
-            postMessage: (data: unknown) =>
-              messages.dispatchEvent(new MessageEvent("message", { data })),
+            postMessage: (message: unknown) => {
+              browser.receive(message);
+            },
           })),
         ),
       openWindow: (url: string) => {
@@ -91,6 +117,41 @@ it("opens the home page for an account update", async () => {
   expect(env.navigated).toEqual([]);
 });
 
+it("only accepts the active worker of the app's root registration in an uncontrolled window", async () => {
+  const env = clients([]);
+  env.messages.controller = null;
+  env.receive(data, appWorker());
+  env.receive(data, env.expected);
+  await vi.waitFor(() => {
+    expect(env.assigned).toEqual([`${origin}${path}`]);
+  });
+  expect(env.messages.getRegistration).toHaveBeenCalledWith(`${origin}/`);
+});
+
+it("rejects unknown, other and synthetic senders while controlled", async () => {
+  const env = clients([]);
+  env.receive(data, null);
+  env.receive(data, appWorker());
+  env.receive(data, env.expected, false);
+  await Promise.resolve();
+  expect(env.assigned).toEqual([]);
+  expect(env.messages.getRegistration).not.toHaveBeenCalled();
+});
+
+it("rejects a worker outside the expected app scope or script", async () => {
+  const env = clients([]);
+  env.messages.controller = null;
+  env.registration.scope = `${origin}/other/`;
+  env.receive(data);
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 0);
+  });
+  env.messages.controller = appWorker(`${origin}/other.js`);
+  env.receive(data, env.messages.controller);
+  await Promise.resolve();
+  expect(env.assigned).toEqual([]);
+});
+
 it.each([
   `/\\evil.example${path}`,
   `/\t/evil.example${path}`,
@@ -100,7 +161,8 @@ it.each([
 ])("rejects an unsafe or incomplete notification link %j on both sides", async (url) => {
   const env = clients([`${origin}/`]);
   await openNotificationTarget(env.api, origin, { url });
-  env.messages.dispatchEvent(new MessageEvent("message", { data: { type: "rime.navigate", url } }));
+  env.receive({ type: "rime.navigate", url });
+  await Promise.resolve();
   expect(env.focused).toEqual([]);
   expect(env.opened).toEqual([]);
   expect(env.navigated).toEqual([]);
