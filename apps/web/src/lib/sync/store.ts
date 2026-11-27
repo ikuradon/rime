@@ -46,6 +46,14 @@ export function forgetPermissionLog(scope: PermissionLogScope): Promise<void> {
   return new LogStore(scope).forget();
 }
 
+/**
+ * Same as `forgetPermissionLog`, but inside the caller's readwrite transaction (which must include the
+ * permission log store). The revocation applies the share deletion and this in one commit.
+ */
+export function forgetPermissionLogIn(scope: PermissionLogScope, tx: IDBTransaction): void {
+  new LogStore(scope).forgetIn(tx);
+}
+
 export class LogStore {
   private readonly db: DbSource;
   private readonly scope: string[];
@@ -58,12 +66,16 @@ export class LogStore {
 
   async forget(): Promise<void> {
     await transact(this.db, [STORES.permissionLog], "readwrite", undefined, (tx) => {
-      const store = tx.objectStore(STORES.permissionLog);
-      store.delete([...this.scope, "log"]);
-      store.delete([...this.scope, "rotation"]);
-      store.delete([...this.scope, "recovery"]);
-      store.put(true, [...this.scope, "revoked"]);
+      this.forgetIn(tx);
     });
+  }
+
+  forgetIn(tx: IDBTransaction): void {
+    const store = tx.objectStore(STORES.permissionLog);
+    store.delete([...this.scope, "log"]);
+    store.delete([...this.scope, "rotation"]);
+    store.delete([...this.scope, "recovery"]);
+    store.put(true, [...this.scope, "revoked"]);
   }
 
   assertActive(): Promise<void> {

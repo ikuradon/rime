@@ -49,7 +49,7 @@ let shared: Runtime | undefined;
 /** 画面ごとに一つだけ開く。IndexedDB の接続は閉じずに使い回す。 */
 export async function runtime(onBlocked?: () => void): Promise<Runtime> {
   const wasm = await loadWasm();
-  const here = window.location.origin;
+  const here = globalThis.location.origin;
   // 開発サーバー（http://localhost）だけは、ビルド時に決めた公開オリジンで署名し、here に送る。
   const dev = here.startsWith("http:") && here !== webOrigin;
   shared ??= {

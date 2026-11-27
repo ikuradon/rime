@@ -132,7 +132,9 @@
     {#if view.phase === "submitted"}
       <p role="status">判断を送っています…</p>
     {:else if view.phase === "accepted"}
-      <p role="status">受け付けました。端末が処理を終えるまでお待ちください…</p>
+      <p role="status">
+        受け付けました。端末が処理を終えるまでお待ちください（処理の途中で確認し直しになることがあります）…
+      </p>
     {:else}
       {#key view.attempt}
         <PermissionEditor initial={MINIMAL_PERMISSIONS} submitLabel="承認する" onsubmit={allow} />
