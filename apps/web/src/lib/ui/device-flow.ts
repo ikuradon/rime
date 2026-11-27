@@ -64,7 +64,13 @@ export async function pollJoining(
     const { persistent, ...pin } = identity;
     return { account: openAccount(rt, attempt.key, identity.accountId, pin), persistent };
   } catch (error) {
-    if (error instanceof ApiFailure && error.code === "not_found") return null;
+    // 既存の端末がまだ追加を始めていない間は、サーバがこの鍵を知らない（unauthorized/forbidden）。
+    // 待っている状態なので、エラーにしない。
+    if (
+      error instanceof ApiFailure &&
+      ["not_found", "unauthorized", "forbidden"].includes(error.code)
+    )
+      return null;
     throw error;
   }
 }

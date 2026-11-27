@@ -41,7 +41,6 @@
     if (current === undefined) return;
     try {
       rows = await listClients(current);
-      error = "";
     } catch (cause) {
       error = describeError(cause);
     } finally {

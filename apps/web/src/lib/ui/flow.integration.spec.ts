@@ -11,6 +11,7 @@ import { boot, Registration } from "./account-flow.ts";
 import { approveClient, listClients, restrictClient } from "./clients.ts";
 import {
   addSecondBrowser,
+  required,
   browser,
   connectClient,
   registerOwner,
@@ -19,6 +20,7 @@ import {
   storage,
   stubStorage,
 } from "./flow-support.ts";
+import { pollJoining, startJoining } from "./device-flow.ts";
 import { pageSigner } from "./signer.ts";
 
 let server: DeviceServer;
@@ -45,6 +47,16 @@ test.skipIf(!available)(
     expect(bunker).toContain("secret=");
   },
   60_000,
+);
+
+test.skipIf(!available)(
+  "waiting for an offer is not an error while the server does not know the key",
+  async () => {
+    const rt = await browser(server);
+    const joining = await startJoining(rt);
+    expect(joining).not.toBeNull();
+    expect(await pollJoining(rt, required(joining, "an attempt").attempt)).toBeNull();
+  },
 );
 
 test.skipIf(!available)(

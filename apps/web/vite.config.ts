@@ -27,6 +27,31 @@ const directives: Directives = {
   "form-action": ["none"],
 };
 
+const test = {
+  expect: { requireAssertions: true },
+  projects: [
+    {
+      extends: "./vite.config.ts",
+      test: {
+        name: "server",
+        environment: "node",
+        include: ["src/**/*.{test,spec}.{js,ts}"],
+        exclude: ["src/**/*.svelte.{test,spec}.{js,ts}"],
+      },
+    },
+    {
+      extends: "./vite.config.ts",
+      // Svelte を DOM 側（browser 条件）で解決して、画面を jsdom に描画する。
+      resolve: { conditions: ["browser"] },
+      test: {
+        name: "components",
+        environment: "jsdom",
+        include: ["src/**/*.svelte.{test,spec}.{js,ts}"],
+      },
+    },
+  ],
+};
+
 export default defineConfig(({ command }) => ({
   define: {
     RIME_WEB_ORIGIN: JSON.stringify(webOrigin),
@@ -57,18 +82,5 @@ export default defineConfig(({ command }) => ({
         ...(command === "build" ? { csp: { mode: "hash" as const, directives } } : {}),
       }),
     ]) ?? [],
-  test: {
-    expect: { requireAssertions: true },
-    projects: [
-      {
-        extends: "./vite.config.ts",
-        test: {
-          name: "server",
-          environment: "node",
-          include: ["src/**/*.{test,spec}.{js,ts}"],
-          exclude: ["src/**/*.svelte.{test,spec}.{js,ts}"],
-        },
-      },
-    ],
-  },
+  test,
 }));

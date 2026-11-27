@@ -10,6 +10,7 @@
   --accent: #2f5fd0;
   --accent-text: #ffffff;
   --danger: #b3261e;
+  --danger-solid: #b3261e;
   --danger-bg: #fdecea;
   --warn: #8a5a00;
   --warn-bg: #fff4d6;
@@ -30,6 +31,7 @@
     --accent: #7ea2ff;
     --accent-text: #0b1020;
     --danger: #ff8a80;
+    --danger-solid: #c62828;
     --danger-bg: #3a1a1a;
     --warn: #ffd37a;
     --warn-bg: #3a2c0d;
@@ -212,8 +214,8 @@ button.secondary,
 }
 
 button.danger {
-  background: var(--danger);
-  border-color: var(--danger);
+  background: var(--danger-solid);
+  border-color: var(--danger-solid);
   color: #fff;
 }
 
