@@ -9,6 +9,7 @@
     transfers,
   } from "../../lib/account/index.ts";
   import { kitOrigin } from "../../lib/account/recovery-runtime.ts";
+  import QrScanner from "../../lib/ui/components/QrScanner.svelte";
   import { addDevice } from "../../lib/ui/device-flow.ts";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
@@ -28,6 +29,7 @@
   let error = $state("");
   let notice = $state("");
   let busy = $state(false);
+  let scanning = $state(false);
   let incoming = $state<TransferInfo[]>([]);
   let outgoing = $state<TransferInfo[]>([]);
   // サーバ時刻（API の時刻）で、猶予の期限を判断する。
@@ -144,6 +146,28 @@
         void settleKit(jobToPublish);
       }
     });
+  }
+
+  function startScan(): void {
+    if (busy || scanning) return;
+    error = "";
+    scanning = true;
+  }
+
+  // 検査だけ。承認（「追加する」）まで登録を始めず、読んだ文字列を記録も外部送信もしない。
+  function scanned(text: string): void {
+    if (!scanning) return;
+    scanning = false;
+    const origin = app.account?.api.origin;
+    try {
+      if (origin === undefined) throw new Error();
+      pairingInvite(text, origin);
+    } catch {
+      error = "端末を追加する QR コードではありません。招待コードを貼り付けてください。";
+      return;
+    }
+    invite = text;
+    notice = "招待コードを読み取りました。内容を確かめて「追加する」を押してください。";
   }
 
   async function settleKit(job: KitJob): Promise<void> {
@@ -361,6 +385,29 @@
           spellcheck="false"
           rows="3"
           placeholder="rime-pair:…"></textarea>
+        {#if scanning}
+          <QrScanner
+            onText={scanned}
+            pasteHint="招待コードを貼り付けてください。"
+            onFailure={(message) => {
+              scanning = false;
+              error = message;
+            }}
+            onCancel={() => {
+              scanning = false;
+            }}
+          />
+        {/if}
+        <div class="actions">
+          <button
+            type="button"
+            class="secondary"
+            onclick={startScan}
+            disabled={busy || scanning || kitJob !== undefined}
+          >
+            QR を読み取る
+          </button>
+        </div>
         <label for="dname">名前</label>
         <input
           id="dname"

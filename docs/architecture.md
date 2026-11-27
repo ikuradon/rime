@@ -1374,6 +1374,17 @@ getUserMedia を呼び、video.srcObject のフレームから得た ImageData �
 iOS Safari 実機に本番ビルドと本番 CSP（apps/web/vite.config.ts）を適用し、ネイティブ検出器なしでの読取、
 拒否後の明示的な SAS 切替、離脱後に許可応答が届いた場合を含む全 track の停止と worker 終了を確認する。
 
+**実装の状況（I5）。** `apps/web/src/lib/camera/` に共通のカメラ部品（`scanner.ts`: 押した後にだけ
+`getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false })`、全 track と worker の終了、
+権限要求中に止められたときに後から届いた stream の即時停止、最初の検出だけを採る）と、jsQR 1.4.0 だけを
+import する `qr.worker.ts` を置いた。worker は本番ビルドで `_app/immutable/workers/qr.worker-*.js`（約 131 kB、
+gzip 約 47 kB、押すまで読み込まない）になり、`apps/web/scripts/check-qr-worker.mjs`（`pnpm build` の末尾）が
+同一 origin の `{ type: "module" }` 指定であること、worker にインライン・Blob・data URL・外部 URL がないこと、
+本番 CSP の `worker-src 'self'` を検査する。jsQR のライセンスは `static/THIRD_PARTY_LICENSES.txt` に置き、
+読み取り画面から開ける。端末の追加（`/devices`）は読み取った文字列を `pairingInvite(text, api.origin)` で
+検査して招待欄に入れるだけで、「追加する」まで登録を始めない。「絵文字で照合する」への切替は I4b まで出さない。
+D2（`/join`）の招待は従来どおり文字列で表示し、QR の描画（符号化）は含めない。実機（iOS Safari）の確認は上の項目のとおり C6 で行う。
+
 #### 4.5.2 カメラなしの端末追加（SAS v1、HIGH_RISK 設計案）
 
 D2 が SAS を選ぶとランダムな 128 bit の試行 ID（sid）を作る。D1 は D2 に表示された
@@ -1939,6 +1950,10 @@ S2 の照合・判断の追記は短い SW ロック内で行い、利用者を�
   「未検証」の申告、選んだテンプレートを利用者が確認してから 4.4.7 の outbound を開始する。二重スキャン・二重
   タップで outbound を重複発行しない。読み取り完了・中止・画面離脱でカメラを止め、未許可・機器なし・ロックからの
   復帰で読み取りが失敗した場合は貼り付けへ案内する。画像・URI・secret を記録しない。
+  **実装の状況（I5）。** `lib/ui/client-meta.ts` が申告値を `{ name, host }` に無害化し（NFC、制御・bidi・改行の除去、
+  64 スカラー、512 バイトの HTTPS URL のホストと実効ポート、複数指定は欠落、`image` は読まない）、
+  `UnverifiedClient.svelte` が「未検証」を付けてテキストノードとして描画する。接続画面は貼り付けと QR で同じ
+  `ConnectPreview` を出し、承認するまで outbound を始めない。テンプレートの欄は I3b で足す。
 - **bunker URI を貼る流れ**。Rime で既存の `bunker://` を発行してコピーし、Nostr アプリの接続欄に貼り付ける。
   Rime に届いた `connect` を確認して承認すると接続一覧に出る。Rime 側の接続入力は `nostrconnect://`（L25）。
 

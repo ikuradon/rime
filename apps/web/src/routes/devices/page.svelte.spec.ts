@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
-import { afterEach, expect, test, vi } from "vite-plus/test";
+import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { fakeCamera } from "../../lib/camera/fake-camera.ts";
 
 const now = 2_000_000;
 const mocks = vi.hoisted(() => ({
@@ -8,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   members: undefined as ReadonlySet<string> | undefined,
   finish: vi.fn<() => Promise<void>>(),
   list: undefined as unknown,
+  invite: vi.fn<(uri: string, origin: string) => unknown>(() => ({ device_key: "11".repeat(32) })),
+  addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
 }));
 
 const kit = (state: "revocation_pending" | "active", at: number) => ({
@@ -24,7 +27,10 @@ const kit = (state: "revocation_pending" | "active", at: number) => ({
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
-    account: { api: { now: () => now }, key: { publicKey: "22".repeat(32) } },
+    account: {
+      api: { now: () => now, origin: "https://rime.example" },
+      key: { publicKey: "22".repeat(32) },
+    },
     get list() {
       return mocks.list;
     },
@@ -39,11 +45,17 @@ vi.mock("../../lib/account/index.ts", () => ({
   cancelRevocation: vi.fn<() => Promise<void>>(),
   cancelTransfer: vi.fn<() => Promise<void>>(),
   revokeDevice: vi.fn<() => Promise<void>>(),
-  pairingInvite: () => ({ device_key: "11".repeat(32) }),
+  pairingInvite: (uri: string, origin: string) => mocks.invite(uri, origin),
   transfers: () => Promise.resolve({ outgoing: [], incoming: [] }),
 }));
 vi.mock("../../lib/ui/device-flow.ts", () => ({
-  addDevice: () => Promise.resolve({ finish: mocks.finish }),
+  addDevice: (...args: unknown[]) => mocks.addDevice(...args),
+}));
+
+let camera = fakeCamera();
+vi.mock("../../lib/camera/scanner.ts", async (original) => ({
+  ...(await original()),
+  browserDeps: () => camera.deps,
 }));
 
 const { default: Page } = await import("./+page.svelte");
@@ -53,6 +65,12 @@ const listWith = (device: ReturnType<typeof kit>) => ({
   user_key: "bb".repeat(32),
   signer_key: "cc".repeat(32),
   devices: [device],
+});
+
+beforeEach(() => {
+  camera = fakeCamera();
+  mocks.addDevice.mockResolvedValue({ finish: mocks.finish });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
 });
 
 afterEach(() => {
@@ -118,4 +136,102 @@ test("an activated kit appears as awaiting publication until its key is in a ver
   mocks.members = new Set([kit("active", 0).device_key]);
   render(Page);
   expect(await screen.findByText(/復旧キット・有効.*世代 1（最新）/u)).toBeTruthy();
+});
+
+const INVITE = "rime-pair:abc";
+mocks.list = undefined;
+
+test("scanning a valid invite fills the field and registers nothing until 追加する", async () => {
+  mocks.list = listWith(kit("active", 0));
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
+  await waitFor(() => {
+    expect(camera.workers[0]?.posted.length).toBeGreaterThan(0);
+  });
+  expect(camera.requests[0]).toEqual({
+    video: { facingMode: { ideal: "environment" } },
+    audio: false,
+  });
+  camera.workers[0]?.detect(INVITE);
+  await waitFor(() => {
+    expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").value).toBe(INVITE);
+  });
+  expect(mocks.invite).toHaveBeenCalledWith(INVITE, "https://rime.example");
+  expect(mocks.addDevice).not.toHaveBeenCalled();
+  expect(camera.allStopped()).toBe(true);
+  expect(camera.workers[0]?.terminated).toBe(1);
+  expect(screen.queryByLabelText("カメラの映像")).toBeNull();
+});
+
+test("a QR for another purpose is refused without filling the field or echoing its text", async () => {
+  mocks.list = listWith(kit("active", 0));
+  mocks.invite.mockImplementationOnce(() => {
+    throw new Error("invalid");
+  });
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
+  await waitFor(() => {
+    expect(camera.workers[0]?.posted.length).toBeGreaterThan(0);
+  });
+  camera.workers[0]?.detect("https://example.com/secret-token");
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("端末を追加する QR コードではありません");
+  expect(document.body.textContent).not.toContain("secret-token");
+  expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").value).toBe("");
+  expect(camera.allStopped()).toBe(true);
+});
+
+test("a refused camera explains and leaves the paste field usable (no SAS entry yet)", async () => {
+  mocks.list = listWith(kit("active", 0));
+  camera.deny("NotAllowedError");
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("カメラの使用が許可されませんでした");
+  expect(screen.queryByText(/絵文字/u)).toBeNull();
+  expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").disabled).toBe(false);
+});
+
+test("leaving the page while the permission prompt is open stops the late stream", async () => {
+  mocks.list = listWith(kit("active", 0));
+  const grant = camera.hold();
+  const view = render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
+  await waitFor(() => {
+    expect(camera.requests).toHaveLength(1);
+  });
+  view.unmount();
+  grant();
+  await waitFor(() => {
+    expect(camera.allStopped()).toBe(true);
+  });
+  expect(camera.workers).toHaveLength(0);
+});
+
+test("cancelling stops every track and the worker", async () => {
+  mocks.list = listWith(kit("active", 0));
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
+  await waitFor(() => {
+    expect(camera.workers).toHaveLength(1);
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "やめる" }));
+  expect(camera.allStopped()).toBe(true);
+  expect(camera.workers[0]?.terminated).toBe(1);
+});
+
+test("a double detection fills the field once", async () => {
+  mocks.list = listWith(kit("active", 0));
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
+  await waitFor(() => {
+    expect(camera.workers[0]?.posted.length).toBeGreaterThan(0);
+  });
+  const worker = camera.workers[0];
+  worker?.detect(INVITE);
+  worker?.detect("rime-pair:second");
+  await waitFor(() => {
+    expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").value).toBe(INVITE);
+  });
+  expect(mocks.invite).toHaveBeenCalledTimes(1);
 });

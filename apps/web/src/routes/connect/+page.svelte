@@ -1,10 +1,11 @@
 <script lang="ts">
   import { app } from "../../lib/ui/app.svelte.ts";
   import CopyBox from "../../lib/ui/components/CopyBox.svelte";
+  import ConnectPreview from "../../lib/ui/components/ConnectPreview.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
+  import QrScanner from "../../lib/ui/components/QrScanner.svelte";
   import { describeError } from "../../lib/ui/messages.ts";
   import {
-    describeRequested,
     MINIMAL_PERMISSIONS,
     readNostrConnect,
     type NostrConnectInfo,
@@ -17,8 +18,11 @@
   let notice = $state("");
   let busy = $state(false);
   let pasted = $state("");
+  let scanning = $state(false);
   // 確認した URI と、その表示内容を一緒に持つ。入力を変えたら破棄する。
-  let confirmed = $state<{ uri: string; info: NostrConnectInfo } | undefined>();
+  // `id` は確認ごとに変わり、権限の編集状態を確認の対象に結び付ける。
+  let confirmed = $state<{ id: number; uri: string; info: NostrConnectInfo } | undefined>();
+  let confirmations = 0;
 
   async function makeBunker(): Promise<void> {
     const account = app.account;
@@ -36,21 +40,47 @@
   }
 
   function inspect(): void {
+    // 読み取り中は貼り付けの確認をしない（確認の対象は一つだけ）。
+    if (scanning) return;
     error = "";
     notice = "";
     const uri = pasted.trim();
     const info = readNostrConnect(uri);
-    confirmed = info === null ? undefined : { uri, info };
+    confirmed = info === null ? undefined : { id: (confirmations += 1), uri, info };
     if (info === null) {
       error =
         "nostrconnect:// の形式ではありません。クライアントが出したコードをそのまま貼ってください。";
     }
   }
 
+  function startScan(): void {
+    if (busy || scanning) return;
+    error = "";
+    notice = "";
+    confirmed = undefined;
+    scanning = true;
+  }
+
+  // 読んだ文字列は検査だけに使い、記録も遷移もしない。確認するまで接続は始めない。
+  function scanned(text: string): void {
+    if (!scanning) return;
+    scanning = false;
+    const info = readNostrConnect(text);
+    if (info === null) {
+      error =
+        "接続用の QR コード（nostrconnect://）ではありません。下の欄にコードを貼り付けてください。";
+      return;
+    }
+    pasted = text;
+    confirmed = { id: (confirmations += 1), uri: text, info };
+  }
+
   async function connect(permissions: Permissions): Promise<void> {
     const account = app.account;
     const target = confirmed;
     if (account === undefined || target === undefined || busy) return;
+    // 承認は送信の開始時に消費する。失敗の後は改めて内容を確認してから承認する。
+    confirmed = undefined;
     busy = true;
     error = "";
     try {
@@ -58,10 +88,9 @@
       if (result.kind === "completed") {
         notice = "つながりました。クライアントの画面で確かめてください。";
         pasted = "";
-        confirmed = undefined;
       } else {
         error =
-          "つなげませんでした。クライアントの Relay に届かなかった可能性があります。もう一度試してください。";
+          "つなげませんでした。クライアントの Relay に届かなかった可能性があります。もう一度試す場合は、内容を確かめ直してから承認してください。";
       }
     } catch (cause) {
       error = describeError(cause);
@@ -113,35 +142,46 @@
         }}
         spellcheck="false"
         rows="3"
+        disabled={scanning}
         placeholder="nostrconnect://…"></textarea>
+      {#if scanning}
+        <QrScanner
+          onText={scanned}
+          pasteHint="下の欄にコードを貼り付けてください。"
+          onFailure={(message) => {
+            scanning = false;
+            error = message;
+          }}
+          onCancel={() => {
+            scanning = false;
+          }}
+        />
+      {/if}
       <div class="actions">
+        <button type="button" class="secondary" onclick={startScan} disabled={busy || scanning}>
+          QR を読み取る
+        </button>
         <button
           type="button"
           class="secondary"
           onclick={inspect}
-          disabled={busy || pasted.trim() === ""}
+          disabled={busy || scanning || pasted.trim() === ""}
         >
           内容を確かめる
         </button>
       </div>
       {#if confirmed !== undefined}
         {@const info = confirmed.info}
-        <div class="notice">
-          <p>
-            クライアント: <strong>{info.name ?? "（名前なし）"}</strong>
-            {#if info.url !== null}<span class="muted">（{info.url}）</span>{/if}
-          </p>
-          <p class="muted mono">{info.client}</p>
-          <p class="muted">Relay: {info.relays.join("、")}</p>
-          <p>求めている内容（自己申告）: <strong>{describeRequested(info.requested)}</strong></p>
-          <p>許す権限を選んで承認してください。初めは公開鍵を教えることだけです。</p>
-        </div>
-        <PermissionEditor
-          initial={MINIMAL_PERMISSIONS}
-          submitLabel="承認してつなぐ"
-          {busy}
-          onsubmit={connect}
-        />
+        <ConnectPreview {info} />
+        <!-- 確認の対象が変わったら権限の編集状態を捨てて既定に戻す。 -->
+        {#key confirmed.id}
+          <PermissionEditor
+            initial={MINIMAL_PERMISSIONS}
+            submitLabel="承認してつなぐ"
+            {busy}
+            onsubmit={connect}
+          />
+        {/key}
       {/if}
     </section>
   {/if}

@@ -59,7 +59,7 @@ describe("nostrconnect:// preview", () => {
     expect(readNostrConnect(uri)).toMatchObject({
       client,
       relays: ["wss://relay.example"],
-      name: "App",
+      meta: { name: "App", host: null },
       requested: { methods: ["sign_event"] },
     });
   });
