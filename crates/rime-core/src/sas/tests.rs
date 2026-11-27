@@ -325,21 +325,17 @@ fn authenticated_handles_use_existing_ab_envelopes() {
       &mut OsRng,
     )
     .unwrap();
-    assert!(
-      recipient
-        .open_bundle(&key2, id, purpose, &wrong_sender, &from_server)
-        .is_err()
-    );
-    assert!(
-      recipient
-        .open_bundle(&other, id, purpose, &sealed, &from_server)
-        .is_err()
-    );
-    assert!(
-      recipient
-        .open_bundle(&key2, [0; 32], purpose, &sealed, &from_server)
-        .is_err()
-    );
+    for (device, enrollment, bundle) in [
+      (&key2, id, &wrong_sender),
+      (&other, id, &sealed),
+      (&key2, [0; 32], &sealed),
+    ] {
+      assert!(
+        recipient
+          .open_bundle(device, enrollment, purpose, bundle, &from_server)
+          .is_err()
+      );
+    }
 
     // A different authenticated plaintext kind must fail, even with all
     // correct keys. A future retained-A path will require its own tag.
