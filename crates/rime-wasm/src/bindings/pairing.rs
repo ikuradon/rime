@@ -166,7 +166,7 @@ fn read_base64(value: &str, max_len: usize) -> JsResult<Zeroizing<Vec<u8>>> {
   Ok(decoded)
 }
 
-fn write_box(value: &device::SealedBox) -> JsResult<JsSealedBox> {
+pub(super) fn write_box(value: &device::SealedBox) -> JsResult<JsSealedBox> {
   json_out(&ApiBox {
     v: channel::SEALED_BOX_VERSION,
     sender_key: Hex32::from_bytes(&value.sender().to_bytes()),
@@ -337,30 +337,50 @@ impl PairingSession {
     purpose: Purpose,
     bundle: &JsBundle,
   ) -> JsResult<PairingResult> {
-    use device::Wire as _;
-    let enrollment_id = parse_hex(enrollment_id_hex)?;
-    if parse_hex::<32>(&bundle.enrollment_id().map_err(property_error)?)? != enrollment_id {
-      return Err(JsError::new("bundle names another enrollment"));
-    }
-    let from_server = Zeroizing::new(bundle.from_server().map_err(property_error)?);
-    let sealed = read_box(&bundle.sealed_from_source().map_err(property_error)?)?;
-    let opened = self
-      .session
-      .open_bundle(
-        &self.key,
-        enrollment_id,
-        purpose.core()?,
-        &sealed,
-        &read_base64(&from_server, device::ServerToNewDevice::MAX_LEN)?,
-      )
-      .map_err(error)?;
-    Ok(PairingResult {
-      enrollment: EnrollmentResult::new(opened.share, opened.binding),
-      context: opened.context,
-      sender: opened.sender,
-      anchor: opened.anchor,
-    })
+    with_bundle(
+      enrollment_id_hex,
+      purpose,
+      bundle,
+      |id, purpose, sealed, from_server| {
+        self
+          .session
+          .open_bundle(&self.key, id, purpose, sealed, from_server)
+      },
+    )
   }
+}
+
+pub(super) fn with_bundle(
+  enrollment_id_hex: &str,
+  purpose: Purpose,
+  bundle: &JsBundle,
+  open: impl FnOnce(
+    [u8; 32],
+    rime_core::KeyPurpose,
+    &device::SealedBox,
+    &[u8],
+  ) -> rime_core::Result<channel::OpenedBundle>,
+) -> JsResult<PairingResult> {
+  use device::Wire as _;
+  let enrollment_id = parse_hex(enrollment_id_hex)?;
+  if parse_hex::<32>(&bundle.enrollment_id().map_err(property_error)?)? != enrollment_id {
+    return Err(JsError::new("bundle names another enrollment"));
+  }
+  let from_server = Zeroizing::new(bundle.from_server().map_err(property_error)?);
+  let sealed = read_box(&bundle.sealed_from_source().map_err(property_error)?)?;
+  let opened = open(
+    enrollment_id,
+    purpose.core()?,
+    &sealed,
+    &read_base64(&from_server, device::ServerToNewDevice::MAX_LEN)?,
+  )
+  .map_err(error)?;
+  Ok(PairingResult {
+    enrollment: EnrollmentResult::new(opened.share, opened.binding),
+    context: opened.context,
+    sender: opened.sender,
+    anchor: opened.anchor,
+  })
 }
 
 #[wasm_bindgen]

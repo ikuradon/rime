@@ -300,6 +300,7 @@ struct Accepted {
 pub struct PairingSession {
   device_key: PublicKey,
   secret: PairingSecret,
+  expected_source: Option<(PublicKey, [u8; 32])>,
   accepted: Vec<Accepted>,
   /// The anchor kept for this pairing: the most advanced one seen, so a
   /// late or resent box never moves it back.
@@ -318,9 +319,18 @@ impl std::fmt::Debug for PairingSession {
 impl PairingSession {
   /// A session for `device_key` with a fresh pairing secret.
   pub fn new<R: RngCore + CryptoRng>(device_key: &DeviceKey, rng: &mut R) -> Self {
+    Self::with_secret(device_key.public_key(), PairingSecret::generate(rng), None)
+  }
+
+  pub(crate) fn with_secret(
+    device_key: PublicKey,
+    secret: PairingSecret,
+    expected_source: Option<(PublicKey, [u8; 32])>,
+  ) -> Self {
     Self {
-      device_key: device_key.public_key(),
-      secret: PairingSecret::generate(rng),
+      device_key,
+      secret,
+      expected_source,
       accepted: Vec::new(),
       anchor: None,
     }
@@ -358,10 +368,22 @@ impl PairingSession {
     if device_key.public_key() != self.device_key {
       return Err(Error::Channel("not this session's device key"));
     }
+    if self
+      .expected_source
+      .is_some_and(|(sender, _)| sealed.sender() != sender)
+    {
+      return Err(Error::Channel("not the verified sender"));
+    }
     let plaintext = open(device_key, sealed, &self.secret, &enrollment_id)?;
     let (from_old, anchor) = open_bundle_bytes(&plaintext)?;
     drop(plaintext);
     let ctx = from_old.context().clone();
+    if self
+      .expected_source
+      .is_some_and(|(_, account)| ctx.account != account)
+    {
+      return Err(Error::Channel("not the verified account"));
+    }
     if !bool::from(anchor.account().ct_eq(&ctx.account)) {
       return Err(Error::Channel("anchor is for another account"));
     }

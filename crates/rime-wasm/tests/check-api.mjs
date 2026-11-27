@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -29,6 +30,10 @@ test("only the reviewed handle methods cross the JS boundary", () => {
     Provisional: ["content", "create", "jobId", "originSeq"],
     RecoveryGrant: ["fromBytes", "toBytes"],
     ReshareResult: ["forNewDevice", "forServer"],
+    SasAttempt: ["acceptSource", "confirmLocal", "emojiIndices", "finish", "receive", "startRecipient"],
+    SasMessage: ["kind", "sid", "value"],
+    SasRecipient: ["openBundle"],
+    SasSource: ["recipientKey", "sealBundle"],
     SealedCheckpoint: ["anchor", "parts", "publish", "takeKeys", "wraps"],
     SignerConversationKey: ["purpose"],
     SigningRound: ["aggregateEvent", "commit", "commitment", "signEvent"],
@@ -98,6 +103,67 @@ test("array inputs retain their element types in the generated declarations", ()
   assert.match(declarations, /knownSharesDigest\(known_shares: string\[\]\): string;/);
   assert.match(declarations, /reshareContext\([^\n]+known_shares: string\[\]\)/);
   assert.match(declarations, /reshareStart\([^\n]+known_shares: string\[\]\)/);
+  assert.match(
+    declarations,
+    /static startRecipient\(key: DeviceKey, origin: string, sid: string\): \[SasAttempt, SasMessage\];/,
+  );
+});
+
+test("SAS bindings expose the authenticated A/B handles after both confirmations", async () => {
+  const { initSync, DeviceKey, SasAttempt, SasRecipient, SasSource } = await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  const origin = "https://pairing.example:8443";
+  const account = "ab".repeat(32);
+  const sid = randomBytes(16).toString("hex");
+  const key1 = DeviceKey.generate();
+  const key2 = DeviceKey.generate();
+  assert.throws(() => SasAttempt.startRecipient(key2, origin, sid + "0"));
+  const [d2, c2] = SasAttempt.startRecipient(key2, origin, sid);
+  assert.equal(c2.sid, sid);
+  const [d1, c1] = SasAttempt.acceptSource(key1, origin, sid, account, c2.value);
+  const pass = (to, message) => to.receive(message.sid, message.kind, message.value);
+
+  const p2 = pass(d2, c1);
+  const p1 = pass(d1, p2);
+  assert.equal(pass(d2, p1), undefined);
+  assert.deepEqual(d1.emojiIndices(), d2.emojiIndices());
+  const mac1 = d1.confirmLocal();
+  assert.equal(pass(d2, mac1), undefined);
+  const mac2 = d2.confirmLocal();
+  assert.equal(pass(d1, mac2), undefined);
+  const source = d1.finish();
+  const recipient = d2.finish();
+  assert.ok(source instanceof SasSource);
+  assert.ok(recipient instanceof SasRecipient);
+  assert.equal(source.recipientKey, key2.publicKey);
+  for (const handle of [c2, c1, p2, p1, mac1, mac2, source, recipient, key1, key2]) handle.free();
+});
+
+test("SAS startRecipient enforces the shared HTTPS origin contract", async () => {
+  const fixture = JSON.parse(readFileSync(
+    new URL("../../rime-core/tests/fixtures/sas-v1.json", import.meta.url),
+    "utf8",
+  ));
+  const { initSync, DeviceKey, SasAttempt } = await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  const key = DeviceKey.generate();
+  const sid = fixture.vectors[0].sid;
+  try {
+    for (const origin of fixture.browserOrigins) {
+      const [attempt, commit] = SasAttempt.startRecipient(key, origin, sid);
+      attempt.free();
+      commit.free();
+    }
+    for (const origin of fixture.rejectedOrigins) {
+      assert.throws(
+        () => SasAttempt.startRecipient(key, origin, sid),
+        /expected a canonical HTTPS origin/,
+        origin,
+      );
+    }
+  } finally {
+    key.free();
+  }
 });
 
 test("NIP-46 wasm uses the same event ID as nostr-tools", async () => {
