@@ -65,6 +65,64 @@ fn fixture_round(db: &mut Database) -> Id {
     .nonce_id
 }
 
+pub(super) fn crash_after_binding_intent(db: &mut Database) {
+  db.bind_job_request(&access(), [10; 32], [11; 32], NOW)
+    .unwrap();
+}
+
+#[test]
+fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
+  let files = Files::new();
+  let mut db = files.open();
+  fixture_round(&mut db);
+  db.main
+    .execute(
+      "UPDATE jobs SET outbound_device = NULL, shared = 1, request = X'7b7d' WHERE id = ?1",
+      [JOB],
+    )
+    .unwrap();
+  drop(db);
+  files.crash("job_binding_intent_committed", None);
+  let error = Database::open(&files.directory(), &files.key())
+    .err()
+    .unwrap();
+  assert!(error.to_string().contains("shared state exists"));
+  let mut db =
+    Database::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300)
+      .unwrap();
+  assert_eq!(count(&db.local, "job_binding_intents"), 1);
+  assert_eq!(count(&db.main, "job_request_bindings"), 0);
+  let follower = [77; 32];
+  let next_lease = [78; 32];
+  db.main
+    .execute(
+      "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, state, shared,
+      fence, lease_id, device_key, signer_pair, lease_expires_at, client_generation, sync_head)
+     VALUES (?1, ?2, ?3, ?4, X'7b7d', ?5, 'leased', 1, 1, ?6, ?7, ?8, ?9, 0, 0)",
+      params![
+        follower,
+        TARGET,
+        SIGNER,
+        CLIENT,
+        NOW + 120,
+        next_lease,
+        DEVICE,
+        PAIR,
+        NOW + 10
+      ],
+    )
+    .unwrap();
+  let mut other = access();
+  other.job = follower;
+  other.lease.lease_id = Hex32::from_bytes(&next_lease);
+  assert!(matches!(
+    db.bind_job_request(&other, [10; 32], [11; 32], NOW),
+    Err(JobError::Unavailable),
+  ));
+  assert_eq!(count(&db.local, "job_binding_intents"), 1);
+  assert_eq!(count(&db.main, "job_request_bindings"), 0);
+}
+
 fn access() -> JobAccess {
   JobAccess {
     job: JOB,

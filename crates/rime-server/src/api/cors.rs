@@ -28,7 +28,9 @@ pub(super) async fn kit(
         value.to_str().is_ok_and(|names| {
           names.split(',').all(|name| {
             let name = name.trim();
-            name.eq_ignore_ascii_case("authorization") || name.eq_ignore_ascii_case("content-type")
+            name.eq_ignore_ascii_case("authorization")
+              || name.eq_ignore_ascii_case("content-type")
+              || name.eq_ignore_ascii_case("x-rime-protocol")
           })
         })
       });
@@ -45,7 +47,7 @@ pub(super) async fn kit(
       );
       headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("authorization, content-type"),
+        HeaderValue::from_static("authorization, content-type, x-rime-protocol"),
       );
       headers.insert(
         header::ACCESS_CONTROL_MAX_AGE,

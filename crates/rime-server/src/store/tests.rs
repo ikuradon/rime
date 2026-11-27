@@ -13,6 +13,7 @@ use rime_api::{CreateAccountRequest, ErrorCode, Hex32, Registration};
 use super::{accounts::operation_result, *};
 use crate::kms::{Binding, KeyProvider, RETENTION_SECONDS, envelope_version, with_key_checkpoint};
 
+mod audit;
 mod jobs;
 
 const TARGET: Id = [11; 32];
@@ -178,7 +179,14 @@ fn crash_worker() {
       .block_on(crash_transfer_via_http(root));
     panic!("transfer returned before reaching checkpoint {stage}");
   }
-  let mut db = Database::open(&root.join("data"), &root.join("master.key")).unwrap();
+  let protocol = if stage == "job_binding_intent_committed" {
+    JobProtocol::Shared
+  } else {
+    JobProtocol::Legacy
+  };
+  let mut db =
+    Database::open_with_job_protocol(&root.join("data"), &root.join("master.key"), protocol, 300)
+      .unwrap();
   db.checkpoint = stop_at_checkpoint;
   if stage.starts_with("key_") {
     with_key_checkpoint(
@@ -191,6 +199,8 @@ fn crash_worker() {
     .unwrap();
   } else if stage.starts_with("restore_") {
     assert!(db.confirm_restore().unwrap());
+  } else if stage == "job_binding_intent_committed" {
+    jobs::crash_after_binding_intent(&mut db);
   } else if stage == "job_t1" {
     let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
     jobs::crash_after_job_t1(&mut db, id);
@@ -381,19 +391,14 @@ fn job_and_push_migrations_coexist_on_fresh_and_existing_databases() {
     let tables = db
       .prepare(
         "SELECT name FROM sqlite_schema
-       WHERE name IN ('job_ecdh_replies', 'push_deliveries') ORDER BY rowid",
+       WHERE name IN ('job_ecdh_replies', 'push_deliveries') ORDER BY name",
       )
       .unwrap()
       .query_map([], |row| row.get::<_, String>(0))
       .unwrap()
       .collect::<rusqlite::Result<Vec<_>>>()
       .unwrap();
-    let expected = if previous == Some(500) {
-      ["push_deliveries", "job_ecdh_replies"]
-    } else {
-      ["job_ecdh_replies", "push_deliveries"]
-    };
-    assert_eq!(tables, expected);
+    assert_eq!(tables, ["job_ecdh_replies", "push_deliveries"]);
     assert_eq!(
       count(&db, "job_ecdh_replies"),
       u64::from(previous == Some(401))
@@ -856,7 +861,10 @@ fn nonce_writer_migration_closes_attempts_without_a_shutdown_record() {
   let current = guard(db.nonce_epoch().unwrap());
   assert!(current.epoch.is_some());
   assert!(db.consume_nonce(&TARGET, PURPOSE, &id, &current).is_err());
-  assert_eq!(count(&db.local, "schema_migrations"), 3);
+  assert_eq!(
+    count(&db.local, "schema_migrations"),
+    LOCAL_MIGRATIONS.len() as u64
+  );
 }
 
 #[test]

@@ -212,7 +212,7 @@ async fn kit_cors_is_exact_and_only_on_v1() {
       &on,
       KIT,
       "/v1/accounts",
-      "authorization, content-type",
+      "authorization, content-type, X-Rime-Protocol",
       true,
     ),
     (
@@ -244,7 +244,7 @@ async fn kit_cors_is_exact_and_only_on_v1() {
       assert_eq!(response.headers()[ACCESS_CONTROL_MAX_AGE], "600");
       assert_eq!(
         response.headers()[ACCESS_CONTROL_ALLOW_HEADERS],
-        "authorization, content-type"
+        "authorization, content-type, x-rime-protocol"
       );
     } else {
       assert!(!response.headers().contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));

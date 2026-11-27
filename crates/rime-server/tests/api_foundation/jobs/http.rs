@@ -6,6 +6,9 @@ use rime_core::device::{EcdhPartial, ecdh_complete};
 
 use super::*;
 
+#[path = "shared.rs"]
+mod shared;
+
 impl Fixture {
   async fn job_http(
     &self,
@@ -58,12 +61,16 @@ impl Fixture {
   }
 
   fn completion(&self, claim: &JobClaim) -> JobCompletion {
+    self.completion_with_content(claim, "opaque answer".into())
+  }
+
+  fn completion_with_content(&self, claim: &JobClaim, content: String) -> JobCompletion {
     let event = UnsignedEvent {
       pubkey: self.b.share.public_key(),
       created_at: self.files.clock.now(),
       kind: KIND_NIP46,
       tags: vec![vec!["p".into(), self.client.public_key().to_hex()]],
-      content: "opaque answer".into(),
+      content,
     };
     let (nonce, device) = commit(&self.b.share, &mut OsRng);
     let server = decoded(&claim.signer_commitment);

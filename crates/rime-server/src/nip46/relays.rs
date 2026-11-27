@@ -140,6 +140,9 @@ impl JobRelays {
     let _flight = {
       let _operation = self.lock().await;
       let lease = store.job_relay_lease(access.clone(), clock.clone()).await?;
+      if lease.prepare_seconds == Some(0) {
+        return Err(JobError::LeaseLost);
+      }
       let signer = PublicKey::from_slice(&lease.signer).map_err(|_| JobError::Invalid)?;
       let now = clock.now();
       let mut state = self.state();
@@ -166,24 +169,31 @@ impl JobRelays {
       InFlight { runtime: self, job }
     };
     let destinations = self.policy.resolve_candidates(candidates).await;
-    let receiver = {
+    let (receiver, timeout) = {
       let _operation = self.lock().await;
-      store.job_relay_lease(access.clone(), clock.clone()).await?;
+      let lease = store.job_relay_lease(access.clone(), clock.clone()).await?;
+      if lease.prepare_seconds == Some(0) {
+        return Err(JobError::LeaseLost);
+      }
+      let timeout = lease
+        .prepare_seconds
+        .map_or(PREPARE_TIMEOUT, Duration::from_secs);
       let now = clock.now();
       let mut state = self.state();
       state.prepared.remove(&job);
       let pending = state.preparing.get_mut(&job).ok_or(JobError::LeaseLost)?;
       pending.candidates.clone_from(&destinations.allowed);
-      if destinations.allowed.is_empty() {
+      let receiver = if destinations.allowed.is_empty() {
         None
       } else {
         let (watch, receiver) = self.watch(pending.signer, now, destinations.allowed.clone());
         pending.watch = Some(watch);
         Some(receiver)
-      }
+      };
+      (receiver, timeout)
     };
     let outcomes = if let Some(receiver) = receiver {
-      tokio::time::timeout(PREPARE_TIMEOUT, receiver)
+      tokio::time::timeout(timeout, receiver)
         .await
         .ok()
         .and_then(Result::ok)

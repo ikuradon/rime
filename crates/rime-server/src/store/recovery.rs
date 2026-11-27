@@ -230,13 +230,16 @@ impl Database {
     updates: &[CounterUpdate],
     write: impl FnOnce(&Transaction<'_>, &Connection) -> Result<T>,
   ) -> Result<T> {
-    self.tracked_with_tombstones(updates, &[], write)
+    self.tracked_with_audit(updates, &[], &[], write)
   }
 
-  pub(super) fn tracked_with_tombstones<T>(
+  // Keep the intent, known rollback, and commit ordering together.
+  #[allow(clippy::too_many_lines)]
+  pub(super) fn tracked_with_audit<T>(
     &mut self,
     updates: &[CounterUpdate],
     marks: &[(Id, Tombstone)],
+    facts: &[super::audit::Fact],
     write: impl FnOnce(&Transaction<'_>, &Connection) -> Result<T>,
   ) -> Result<T> {
     ensure!(
@@ -271,6 +274,22 @@ impl Database {
         ],
       )?;
     }
+    let shared_account = updates
+      .iter()
+      .find(|update| {
+        self.job_protocol == crate::config::JobProtocol::Shared
+          && update.scope.kind == CounterKind::LogHead
+      })
+      .map(|update| update.scope.subject);
+    if let Some(account) = shared_account {
+      intent.execute(
+        "INSERT INTO shared_log_intents VALUES (?1, ?2)",
+        params![operation, account],
+      )?;
+    }
+    for fact in facts {
+      fact.record(&intent, Some(operation))?;
+    }
     intent.commit()?;
     #[cfg(test)]
     self.at("intent_committed");
@@ -278,6 +297,12 @@ impl Database {
     let tx = self.main.transaction()?;
     let written = (|| {
       let result = write(&tx, &self.local)?;
+      if let Some(account) = shared_account {
+        tx.execute(
+          "INSERT OR IGNORE INTO shared_job_accounts VALUES (?1)",
+          [account],
+        )?;
+      }
       for (id, mark) in marks {
         tx.execute(
           "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -310,9 +335,14 @@ impl Database {
       Err(error) => {
         // Only a confirmed rollback is evidence that nothing committed.
         tx.rollback()?;
-        self
-          .local
-          .execute("DELETE FROM intent WHERE op_uuid = ?1", params![operation])?;
+        let local = self.local.transaction()?;
+        super::audit::abort(&local, operation)?;
+        local.execute(
+          "DELETE FROM shared_log_intents WHERE operation = ?1",
+          [operation],
+        )?;
+        local.execute("DELETE FROM intent WHERE op_uuid = ?1", [operation])?;
+        local.commit()?;
         return Err(error);
       }
     };
@@ -355,6 +385,30 @@ impl Database {
       params![operation, CounterKind::Invite as i64],
     )?;
     local.execute(ADVANCE, [seq])?;
+    super::audit::confirm(&local, *operation)?;
+    let shared_account = local
+      .query_row(
+        "SELECT account_id FROM shared_log_intents WHERE operation = ?1",
+        [operation],
+        |row| row.get::<_, Id>(0),
+      )
+      .optional()?;
+    if let Some(account) = shared_account {
+      let applied = self.main.query_row(
+        "SELECT EXISTS(SELECT 1 FROM shared_job_accounts WHERE account_id = ?1)",
+        [account],
+        |row| row.get::<_, bool>(0),
+      )?;
+      ensure!(applied, "shared log intent lost its mode marker");
+      local.execute(
+        "INSERT OR IGNORE INTO shared_job_accounts VALUES (?1)",
+        [account],
+      )?;
+      local.execute(
+        "DELETE FROM shared_log_intents WHERE operation = ?1",
+        [operation],
+      )?;
+    }
     local.execute("DELETE FROM intent WHERE op_uuid = ?1", params![operation])?;
     local.commit()?;
     Ok(())
@@ -459,6 +513,7 @@ impl Database {
       self.prune_nonces()?;
     }
     self.reconcile_intents()?;
+    self.mark_unresolved_audit()?;
     if self.safe_mode {
       if self.retry_tombstones().is_err() {
         tracing::warn!("pending revocation could not be applied during restore");
@@ -494,6 +549,33 @@ impl Database {
     advance_ratchet(&self.main, &local)?;
     local.commit()?;
     Ok(())
+  }
+
+  pub(super) fn membership_tombstone_pending(&self, account: Id, now: u64) -> Result<bool> {
+    if self.main.query_row(
+      "SELECT EXISTS(SELECT 1 FROM devices WHERE account_id = ?1
+       AND state = 'revocation_pending' AND revocation_at <= ?2)",
+      params![account, now],
+      |row| row.get::<_, bool>(0),
+    )? {
+      return Ok(true);
+    }
+    let mut statement = self
+      .local
+      .prepare("SELECT op_uuid FROM tombstones WHERE account_id = ?1 AND pair_id = X''")?;
+    let mut marks = statement.query([account])?;
+    while let Some(mark) = marks.next()? {
+      let operation: Id = mark.get(0)?;
+      let applied = self.main.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tombstones WHERE op_uuid = ?1)",
+        [operation],
+        |row| row.get::<_, bool>(0),
+      )?;
+      if !applied {
+        return Ok(true);
+      }
+    }
+    Ok(false)
   }
 
   fn pending_tombstones(&self) -> Result<Vec<(Id, Tombstone)>> {
@@ -546,9 +628,14 @@ impl Database {
   }
 
   pub(super) fn revoke(&mut self, mark: Tombstone) -> Result<()> {
+    self.revoke_by(mark, None)
+  }
+
+  pub(super) fn revoke_by(&mut self, mark: Tombstone, actor: Option<Id>) -> Result<()> {
     ensure!(!self.safe_mode, "revocation unavailable during restore");
     let operation: Id = random()?;
-    self.local.execute(
+    let tx = self.local.transaction()?;
+    let inserted = tx.execute(
       "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)
        ON CONFLICT (account_id, device_key, pair_id) DO NOTHING",
       params![
@@ -559,6 +646,18 @@ impl Database {
         mark.at
       ],
     )?;
+    if inserted == 1 && mark.pair.is_none() {
+      super::audit::Fact {
+        account: mark.account,
+        kind: "device_revoked",
+        occurred_at: mark.at,
+        actor,
+        target: mark.device,
+        identity: mark.device,
+      }
+      .record(&tx, None)?;
+    }
+    tx.commit()?;
     #[cfg(test)]
     self.at("tombstone_committed");
     self.retry_tombstones()

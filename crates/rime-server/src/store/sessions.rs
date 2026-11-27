@@ -75,20 +75,8 @@ pub(super) fn write_session(
   previous: Option<&SessionRow>,
   relays: Option<&[u8]>,
 ) -> JobResult<()> {
+  check_session_capacity(tx, record, previous)?;
   let signer = record.signer_key.to_bytes();
-  let new_known = record.state == ClientState::Known
-    && previous.is_none_or(|row| row.record.state != ClientState::Known);
-  if previous.is_none() || new_known {
-    let (total, known): (u32, u32) = tx.query_row(
-      "SELECT count(*), count(*) FILTER (WHERE state = 'known')
-       FROM job_client_sessions WHERE signer_key = ?1",
-      [signer],
-      |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if previous.is_none() && total >= MAX_SESSIONS || new_known && known >= MAX_KNOWN {
-      return Err(JobError::SessionLimit);
-    }
-  }
   tx.execute(
     "INSERT INTO job_client_sessions (signer_key, client_key, generation, state, relays, changed_by, changed_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -100,6 +88,28 @@ pub(super) fn write_session(
       relays, record.updated_by.to_bytes(), record.updated_at
     ],
   )?;
+  Ok(())
+}
+
+pub(super) fn check_session_capacity(
+  db: &Connection,
+  record: &ClientSession,
+  previous: Option<&SessionRow>,
+) -> JobResult<()> {
+  let signer = record.signer_key.to_bytes();
+  let new_known = record.state == ClientState::Known
+    && previous.is_none_or(|row| row.record.state != ClientState::Known);
+  if previous.is_none() || new_known {
+    let (total, known): (u32, u32) = db.query_row(
+      "SELECT count(*), count(*) FILTER (WHERE state = 'known')
+       FROM job_client_sessions WHERE signer_key = ?1",
+      [signer],
+      |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if previous.is_none() && total >= MAX_SESSIONS || new_known && known >= MAX_KNOWN {
+      return Err(JobError::SessionLimit);
+    }
+  }
   Ok(())
 }
 

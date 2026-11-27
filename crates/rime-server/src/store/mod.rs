@@ -1,6 +1,7 @@
 //! Dedicated SQLite writer and administrative commands.
 
 mod accounts;
+mod audit;
 mod enrollments;
 pub mod jobs;
 mod push;
@@ -24,7 +25,10 @@ use anyhow::{Context as _, Result, ensure};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 
-use crate::kms::{FileKeys, random};
+use crate::{
+  config::JobProtocol,
+  kms::{FileKeys, random},
+};
 
 pub(crate) use accounts::{AccountInput, CreateLimits, Device, Operation, hash};
 pub(crate) use enrollments::{EnrollmentRoute, Rejection, Reply};
@@ -59,6 +63,7 @@ struct Worker {
   sender: Option<async_mpsc::Sender<Job>>,
   thread: Option<JoinHandle<()>>,
   known: Arc<crate::nip46::SessionSnapshot>,
+  job_protocol: JobProtocol,
 }
 
 impl Drop for Worker {
@@ -85,22 +90,45 @@ impl Store {
   /// # Errors
   /// Returns an error if exclusive access, migrations, or startup reconciliation fail.
   pub fn open(directory: &Path, master_key: &Path) -> Result<Self> {
+    Self::open_with_job_protocol(directory, master_key, JobProtocol::Legacy, 300)
+  }
+
+  /// Acquires the writer and validates the configured job protocol against the durable state.
+  /// # Errors
+  /// Returns an error if startup checks fail or the transition is unsafe.
+  pub fn open_with_job_protocol(
+    directory: &Path,
+    master_key: &Path,
+    job_protocol: JobProtocol,
+    approval_timeout: u64,
+  ) -> Result<Self> {
+    ensure!(
+      (120..=3600).contains(&approval_timeout),
+      "invalid approval timeout"
+    );
     let directory = directory.to_owned();
     let master_key = master_key.to_owned();
     let (sender, mut queue) = async_mpsc::channel::<Job>(128);
     let (ready, started) = mpsc::sync_channel(0);
     let thread = thread::Builder::new()
       .name("rime-sqlite".into())
-      .spawn(move || match Database::open(&directory, &master_key) {
-        Ok(mut db) => {
-          if ready.send(Ok(db.known.clone())).is_ok() {
-            while let Some(job) = queue.blocking_recv() {
-              job(&mut db);
+      .spawn(move || {
+        match Database::open_with_job_protocol(
+          &directory,
+          &master_key,
+          job_protocol,
+          approval_timeout,
+        ) {
+          Ok(mut db) => {
+            if ready.send(Ok(db.known.clone())).is_ok() {
+              while let Some(job) = queue.blocking_recv() {
+                job(&mut db);
+              }
             }
           }
-        }
-        Err(error) => {
-          let _ = ready.send(Err(error));
+          Err(error) => {
+            let _ = ready.send(Err(error));
+          }
         }
       })?;
     let known = started
@@ -110,7 +138,12 @@ impl Store {
       sender: Some(sender),
       thread: Some(thread),
       known,
+      job_protocol,
     })))
+  }
+
+  pub(crate) fn job_protocol(&self) -> JobProtocol {
+    self.0.job_protocol
   }
 
   pub(crate) fn known_clients(&self) -> Arc<crate::nip46::SessionSnapshot> {
@@ -219,6 +252,8 @@ pub(crate) struct Database {
   enrollment_rounds: enrollments::Rounds,
   known: Arc<crate::nip46::SessionSnapshot>,
   job_built_in_relay: Option<String>,
+  job_protocol: JobProtocol,
+  approval_timeout: u64,
   #[cfg(test)]
   checkpoint: fn(&str),
   _lock: DirectoryLock,
@@ -247,15 +282,28 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (401, include_str!("migrations/0401-main.sql")),
   (500, include_str!("migrations/0500-main.sql")),
   (501, include_str!("migrations/0501-main.sql")),
+  (600, include_str!("migrations/0600-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),
   (2, include_str!("migrations/0002-local.sql")),
   (300, include_str!("migrations/0300-local.sql")),
+  (600, include_str!("migrations/0600-local.sql")),
+  (601, include_str!("migrations/0601-local.sql")),
 ];
 
 impl Database {
+  #[cfg(test)]
   fn open(directory: &Path, master_key: &Path) -> Result<Self> {
+    Self::open_with_job_protocol(directory, master_key, JobProtocol::Legacy, 300)
+  }
+
+  fn open_with_job_protocol(
+    directory: &Path,
+    master_key: &Path,
+    job_protocol: JobProtocol,
+    approval_timeout: u64,
+  ) -> Result<Self> {
     std::fs::DirBuilder::new()
       .recursive(true)
       .mode(0o700)
@@ -298,10 +346,13 @@ impl Database {
       enrollment_rounds: enrollments::Rounds::default(),
       known: Arc::default(),
       job_built_in_relay: None,
+      job_protocol,
+      approval_timeout,
       _lock: lock,
       #[cfg(test)]
       checkpoint: |_| {},
     };
+    db.check_job_protocol()?;
     db.reconcile()?;
     db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;

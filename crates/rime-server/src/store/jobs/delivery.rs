@@ -9,7 +9,65 @@ use crate::store::push::PUSH;
 const PUSH_INTERVAL: u64 = 15;
 pub(super) const JOB_LIFETIME: u64 = 120;
 
+pub(crate) struct ApprovalPush {
+  pub job: Id,
+  pub account: Id,
+  pub device: Id,
+  pub version: u64,
+  pub deadline: u64,
+}
+
 impl Store {
+  pub(crate) async fn due_approval_pushes(&self, now: u64) -> anyhow::Result<Vec<ApprovalPush>> {
+    self
+      .run(move |db| {
+        if db.in_safe_mode() {
+          return Ok(Vec::new());
+        }
+        let mut statement = db.main.prepare(
+          "SELECT j.id, j.account_id, p.device_key, p.version, j.deadline
+         FROM job_approval_pushes p JOIN jobs j ON j.id = p.job_id
+         WHERE p.next_attempt_at <= ?1 AND j.deadline > ?1
+         ORDER BY p.next_attempt_at, j.id, p.device_key LIMIT 16",
+        )?;
+        Ok(
+          statement
+            .query_map([now], |row| {
+              Ok(ApprovalPush {
+                job: row.get(0)?,
+                account: row.get(1)?,
+                device: row.get(2)?,
+                version: row.get(3)?,
+                deadline: row.get(4)?,
+              })
+            })?
+            .collect::<rusqlite::Result<_>>()?,
+        )
+      })
+      .await
+  }
+
+  pub(crate) async fn finish_approval_push(
+    &self,
+    work: ApprovalPush,
+    retry_at: Option<u64>,
+  ) -> anyhow::Result<()> {
+    self.run(move |db| {
+      if let Some(retry_at) = retry_at {
+        db.main.execute(
+          "UPDATE job_approval_pushes SET next_attempt_at = ?4 WHERE job_id = ?1 AND device_key = ?2 AND version = ?3",
+          params![work.job, work.device, work.version, retry_at],
+        )?;
+      } else {
+        db.main.execute(
+          "DELETE FROM job_approval_pushes WHERE job_id = ?1 AND device_key = ?2 AND version = ?3",
+          params![work.job, work.device, work.version],
+        )?;
+      }
+      Ok(())
+    }).await
+  }
+
   pub(crate) async fn set_job_built_in_relay(&self, url: String) -> anyhow::Result<()> {
     self
       .run(move |db| {
@@ -77,6 +135,61 @@ impl Store {
 }
 
 impl Database {
+  pub(in crate::store) fn check_job_push(
+    &self,
+    id: Id,
+    device: Id,
+    version: u64,
+    approval: bool,
+    now: u64,
+  ) -> anyhow::Result<bool> {
+    let account = self
+      .main
+      .query_row(
+        "SELECT account_id FROM jobs WHERE id = ?1 AND shared AND outbound_device IS NULL",
+        [id],
+        |row| row.get::<_, Id>(0),
+      )
+      .optional()?;
+    let Some(account) = account else {
+      return Ok(!approval);
+    };
+    let job = super::JobRow::load(&self.main, id, account)?;
+    if job.closed(now)
+      || self.check_job_journal(&job).is_err()
+      || self
+        .check_job_scope(job.account, CounterKind::Account)
+        .is_err()
+      || self.check_job_signer(job.account, job.signer).is_err()
+    {
+      return Ok(false);
+    }
+    if !approval {
+      return Ok(job.approval_fence.is_none());
+    }
+    let eligible = self.main.query_row(
+      "SELECT EXISTS(SELECT 1 FROM job_approval_pushes WHERE job_id = ?1 AND device_key = ?2 AND version = ?3)",
+      params![id, device, version], |row| row.get::<_, bool>(0),
+    )?;
+    if !eligible || job.approval_fence.is_none() {
+      return Ok(false);
+    }
+    for purpose in ["user", "signer"] {
+      let pair = match self.active_job_pair(job.account, device, purpose, now) {
+        Ok(pair) => pair,
+        Err(JobError::Forbidden | JobError::NotFound) => return Ok(false),
+        Err(error) => return Err(error.into()),
+      };
+      if self
+        .check_job_pair(&job, device, pair, purpose == "user", now)
+        .is_err()
+      {
+        return Ok(false);
+      }
+    }
+    Ok(true)
+  }
+
   pub(in crate::store) fn relay_signers(&self) -> anyhow::Result<Vec<(Id, Id)>> {
     if self.in_safe_mode() {
       return Ok(Vec::new());
@@ -110,6 +223,7 @@ impl Database {
          JOIN sealed_records sr ON sr.id = d.device_key AND sr.purpose = ?3
          LEFT JOIN job_push_attempts p ON p.job_id = j.id AND p.device_key = d.device_key
          WHERE j.outbound_device IS NULL AND j.deadline > ?1 AND j.state IN ('queued', 'leased')
+           AND j.approval_deadline IS NULL
            AND (
              (j.state = 'leased' AND p.sent_at IS NULL)
              OR (j.state = 'queued' AND j.next_push_at <= ?1

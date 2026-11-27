@@ -364,7 +364,7 @@ impl Store {
   ) -> JobResult<JobSigningStart> {
     self
       .job_work(clock, move |db, now| {
-        db.start_job_signature(access, target, body_hash, now)
+        db.start_job_signature(access, target, body_hash, now, false)
       })
       .await
   }
@@ -394,7 +394,27 @@ impl Store {
             session_update.as_ref(),
           )?;
         }
-        db.start_job_signature(access, JobSignTarget::Response(event), body_hash, now)
+        db.start_job_signature(
+          access,
+          JobSignTarget::Response(event),
+          body_hash,
+          now,
+          false,
+        )
+      })
+      .await
+  }
+
+  pub(crate) async fn start_expiry_signature(
+    &self,
+    access: JobAccess,
+    event: UnsignedEvent,
+    body_hash: Id,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<JobSigningStart> {
+    self
+      .job_work(clock, move |db, now| {
+        db.start_job_signature(access, JobSignTarget::Response(event), body_hash, now, true)
       })
       .await
   }
@@ -457,7 +477,9 @@ impl Database {
     }
     let binding = purpose.binding(&job, lease)?;
     if let Some(offer) = self.load_nonce_offer(lease.id, purpose)? {
-      if !self.nonce_available(binding.target(), binding.purpose(), &offer.nonce_id)? {
+      if !job.shared
+        && !self.nonce_available(binding.target(), binding.purpose(), &offer.nonce_id)?
+      {
         self.end_job_lease(&job, "queued", now)?;
         return Err(JobError::LeaseLost);
       }
@@ -511,6 +533,7 @@ impl Database {
     target: JobSignTarget,
     body_hash: Id,
     now: u64,
+    defer: bool,
   ) -> JobResult<JobSigningStart> {
     if matches!(target, JobSignTarget::Response(_))
       && let Some(done) = self.replayed_completion(&access, body_hash, now)?
@@ -518,6 +541,14 @@ impl Database {
       return Ok(JobSigningStart::Completed(done));
     }
     let (job, lease) = self.current_lease(&access, now)?;
+    self.check_job_owner(&job, lease)?;
+    if defer {
+      if !job.shared || job.outbound_device.is_some() {
+        return Err(JobError::Invalid);
+      }
+    } else {
+      self.check_job_authorization(&job, lease, now)?;
+    }
     let (purpose, event) = match target {
       JobSignTarget::User(id) => {
         if let Some(signature) = job.progress.user_signature {
@@ -549,7 +580,7 @@ impl Database {
       event,
       body_hash,
     };
-    match self.begin_job_signature(access, intent, now)? {
+    match self.consume_job_signing_round(access, intent, now)? {
       SigningStart::Ready(ticket, nonce) => Ok(JobSigningStart::Ready(Box::new(SigningRound {
         ticket,
         nonce: *nonce,
@@ -562,6 +593,23 @@ impl Database {
   }
 
   pub(in crate::store) fn begin_job_signature(
+    &mut self,
+    access: JobAccess,
+    intent: SignIntent,
+    now: u64,
+  ) -> JobResult<SigningStart> {
+    if intent.purpose == SignPurpose::Response
+      && let Some(result) = self.replayed_completion(&access, intent.body_hash, now)?
+    {
+      return Ok(SigningStart::Completed(result));
+    }
+    let (job, lease) = self.current_lease(&access, now)?;
+    self.check_job_owner(&job, lease)?;
+    self.check_job_authorization(&job, lease, now)?;
+    self.consume_job_signing_round(access, intent, now)
+  }
+
+  fn consume_job_signing_round(
     &mut self,
     access: JobAccess,
     intent: SignIntent,
@@ -590,7 +638,9 @@ impl Database {
     }
     let binding = intent.purpose.binding(&job, lease)?;
     if !self.nonce_available(binding.target(), binding.purpose(), &intent.round)? {
-      self.end_job_lease(&job, "queued", now)?;
+      if !job.shared {
+        self.end_job_lease(&job, "queued", now)?;
+      }
       return Err(JobError::LeaseLost);
     }
     let guard = self.job_nonce_guard(&job, lease, intent.purpose)?;
@@ -616,7 +666,9 @@ impl Database {
         Box::new(nonce),
       )),
       Err(error) => {
-        self.end_job_lease(&job, "queued", now)?;
+        if !job.shared {
+          self.end_job_lease(&job, "queued", now)?;
+        }
         Err(error.into())
       }
     }
@@ -628,7 +680,9 @@ impl Database {
     now: u64,
   ) -> JobResult<UserSignature> {
     let VerifiedUserSignature { ticket, signature } = verified;
-    let (job, _) = ticket.check(self, now)?;
+    let (job, lease) = ticket.check(self, now)?;
+    self.check_job_owner(&job, lease)?;
+    self.check_job_authorization(&job, lease, now)?;
     if ticket.intent.purpose != SignPurpose::User
       || ticket.intent.event != signature.event_id.to_bytes()
     {
@@ -728,6 +782,10 @@ impl Database {
     now: u64,
   ) -> JobResult<B64> {
     let (job, lease) = self.current_lease(access, now)?;
+    if purpose == SignPurpose::User {
+      self.check_job_owner(&job, lease)?;
+      self.check_job_authorization(&job, lease, now)?;
+    }
     check_ecdh_peer(&job, purpose, peer)?;
     let cached: Option<Vec<u8>> = self
       .main

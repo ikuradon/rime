@@ -27,6 +27,7 @@ use url::Url;
 
 use crate::{
   auth,
+  config::JobProtocol,
   nip46::JobRelays,
   ports::PushSender,
   push::PushDestinations,
@@ -80,6 +81,7 @@ impl Api {
       "RIME_VAPID_PUBLIC_KEY must encode an uncompressed P-256 public key"
     );
     let url = Url::parse(&relay_url).context("invalid RIME_RELAY_URL")?;
+    let api_version = store.job_protocol().api_version();
     ensure!(
       url.scheme() == "wss"
         && url.has_host()
@@ -93,7 +95,7 @@ impl Api {
       clock,
       origin,
       info: ServerInfo {
-        api_version: rime_api::API_VERSION,
+        api_version,
         server_version: env!("CARGO_PKG_VERSION").into(),
         registration,
         vapid_public_key: vapid,
@@ -199,6 +201,18 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   let public = parts.method == Method::GET && parts.uri.path() == "/v1/server";
   let header = (!public).then(|| auth::parse(&parts.headers));
   let target = auth::target(&api.origin, &parts.method, &parts.uri)?;
+  if api.store.job_protocol() == JobProtocol::Shared
+    && (target == "/v1/outbound"
+      || target == "/v1/sessions"
+      || target.starts_with("/v1/sessions/")
+      || target.starts_with("/v1/jobs/")
+      || target.starts_with("/v1/sync/"))
+  {
+    let mut versions = parts.headers.get_all("x-rime-protocol").iter();
+    if versions.next().is_none_or(|version| version != "2") || versions.next().is_some() {
+      return Err(ErrorCode::Unavailable.into());
+    }
+  }
   if body.size_hint().lower() > MAX_BODY as u64 {
     return Err(ErrorCode::BadRequest.into());
   }
