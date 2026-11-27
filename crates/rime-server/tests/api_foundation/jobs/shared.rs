@@ -675,9 +675,9 @@ async fn shared_expired_follower_can_only_republish_the_selected_event() {
   let event = f.outcome_http(id).await.response_event_id.unwrap();
   let replay = f.enqueue("new outer event with the same request id").await;
   let follower = f.claim_http(replay).await;
-  let reply: JobStepReply = ok(&f.job_post(replay, "steps", &bind(&follower, 3, 4)).await);
+  let binding: JobStepReply = ok(&f.job_post(replay, "steps", &bind(&follower, 3, 4)).await);
   assert_eq!(
-    reply,
+    binding,
     JobStepReply::RequestBound {
       owner_job_id: initial.job_id,
       replay_event_id: Some(event.clone())
