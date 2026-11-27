@@ -52,7 +52,8 @@ function canonicalOrigin(value: string): boolean {
 
 /** Device clients use the public origin. A Vite proxy can pass the same target through. */
 export class ApiClient {
-  private offsetMs = 0;
+  private clockOffset = { ms: 0 };
+  private requestSignal: (() => AbortSignal) | undefined;
 
   constructor(
     readonly origin: string,
@@ -71,7 +72,26 @@ export class ApiClient {
   }
 
   now(): number {
-    return Math.floor((Date.now() + this.offsetMs) / 1000);
+    return Math.floor((Date.now() + this.clockOffset.ms) / 1000);
+  }
+
+  /** Scope cancellation to one operation while sharing the server clock. */
+  withSignal(signal: AbortSignal): ApiClient {
+    return this.withRequestSignal(() => signal);
+  }
+
+  /** Give each HTTP request, including its response body, a fresh deadline. */
+  withRequestTimeout(timeoutMs: number): ApiClient {
+    return this.withRequestSignal(() => AbortSignal.timeout(timeoutMs));
+  }
+
+  private withRequestSignal(createSignal: () => AbortSignal): ApiClient {
+    const client = new ApiClient(this.origin, this.signer, this.transport, this.requestOrigin);
+    client.clockOffset = this.clockOffset;
+    const outer = this.requestSignal;
+    client.requestSignal =
+      outer === undefined ? createSignal : () => AbortSignal.any([outer(), createSignal()]);
+    return client;
   }
 
   async server(): Promise<ServerInfo> {
@@ -89,7 +109,7 @@ export class ApiClient {
     ) {
       throw new ApiFailure("invalid_response");
     }
-    this.offsetMs = info.server_time * 1000 - (before + Date.now()) / 2;
+    this.clockOffset.ms = info.server_time * 1000 - (before + Date.now()) / 2;
     return info;
   }
 
@@ -135,12 +155,15 @@ export class ApiClient {
       throw new ApiFailure("invalid_request");
     }
     const headers = this.headers(method, target, bytes, signed);
+    const signal = this.requestSignal?.();
     let response: Response;
     try {
+      signal?.throwIfAborted();
       response = await this.transport(this.requestOrigin + target, {
         method,
         headers,
         ...(bytes.length > 0 && { body: bytes }),
+        ...(signal === undefined ? {} : { signal }),
         credentials: "omit",
         redirect: "error",
         cache: "no-store",
@@ -152,6 +175,7 @@ export class ApiClient {
     try {
       if (response.status !== 204) json = await response.json();
     } catch {
+      if (signal?.aborted === true) throw new ApiFailure("network");
       throw new ApiFailure("invalid_response", response.status);
     }
     if (!response.ok) throw responseFailure(response.status, json);

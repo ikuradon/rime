@@ -27,7 +27,7 @@ interface KitFile {
 }
 
 /** Save the offered bytes, then return the bytes actually read back from that file. */
-export type SaveAndReadKit = (file: Uint8Array) => Promise<Uint8Array>;
+export type SaveAndReadKit = (file: Uint8Array, generation: number) => Promise<Uint8Array>;
 export const MAX_KIT_BYTES = 64 * 1024;
 
 /** A kit's two storage confirmations share one final file and a single read-back. */
@@ -137,7 +137,7 @@ export class KitEnrollment {
         } satisfies KitFile),
       );
       try {
-        const actual = await saveAndRead(new Uint8Array(file));
+        const actual = await saveAndRead(new Uint8Array(file), generation);
         if (!sameBytes(file, actual)) throw new ApiFailure("storage_failed");
         this.saved = new Uint8Array(actual);
       } finally {

@@ -183,6 +183,18 @@ export class RecoveryKit {
 
 export { BrowserSlotsFull } from "./recovery-state.ts";
 
+/** Verify the actual file with the kit's key against the current permission log. */
+export async function verifySavedKit(
+  wasm: KitWasm,
+  db: DbSource,
+  origin: string,
+  file: Uint8Array,
+  fetcher?: typeof fetch,
+): Promise<void> {
+  const kit = await RecoveryKit.open(wasm, db, origin, file, fetcher);
+  kit.free();
+}
+
 /** A saved kit is ready only once it can read the verified current epoch.
  * publish runs on the browser that offered the kit, after both confirms. */
 export async function activateReplacementKit(
@@ -197,8 +209,7 @@ export async function activateReplacementKit(
   const file = await enrollment.activate(saveAndRead);
   try {
     await publish();
-    const kit = await RecoveryKit.open(wasm, db, origin, file, fetcher);
-    kit.free();
+    await verifySavedKit(wasm, db, origin, file, fetcher);
   } finally {
     file.fill(0);
   }

@@ -1,15 +1,16 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import type { DeviceKind, DeviceInfo, TransferInfo } from "@rime/api-types";
   import {
     cancelRevocation,
     cancelTransfer,
+    pairingInvite,
     revokeDevice,
     transfers,
   } from "../../lib/account/index.ts";
   import { kitOrigin } from "../../lib/account/recovery-runtime.ts";
   import { addDevice } from "../../lib/ui/device-flow.ts";
-  import { app } from "../../lib/ui/app.svelte.ts";
+  import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
     KIND_LABELS,
     kitGraceEnded,
@@ -18,7 +19,6 @@
     MAX_KNOWN_SHARES,
     STATE_LABELS,
   } from "../../lib/ui/devices.ts";
-  import { syncMembership } from "../../lib/ui/membership.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
   import { ignore, sleep } from "../../lib/ui/time.ts";
 
@@ -32,6 +32,13 @@
   let outgoing = $state<TransferInfo[]>([]);
   // サーバ時刻（API の時刻）で、猶予の期限を判断する。
   let now = $state(0);
+  let kitJob = $state.raw<KitJob>();
+  let waitingForKit = $state(false);
+  const pageLifetime = new AbortController();
+
+  onDestroy(() => {
+    pageLifetime.abort();
+  });
 
   const list = $derived(app.list);
   const load = $derived(list === undefined ? null : knownShareLoad(list));
@@ -40,10 +47,21 @@
   );
   const revoked = $derived(list?.devices.filter((device) => device.state === "revoked") ?? []);
   const self = $derived(app.account?.key.publicKey);
+  const pendingPublication = $derived(visible.some((device) => kitPublicationPending(device)));
+
+  function kitPublicationPending(device: DeviceInfo): boolean {
+    return (
+      device.kind === "recovery_kit" &&
+      (device.state === "active" ||
+        (device.state === "revocation_pending" && !kitGraceEnded(device, now))) &&
+      app.publishedMembers?.has(device.device_key) !== true
+    );
+  }
 
   async function load2(): Promise<void> {
     const account = app.account;
     if (account === undefined) return;
+    const refreshing = app.refreshDevices().catch(ignore);
     try {
       const all = await transfers(account.api);
       outgoing = all.outgoing.filter((t) => t.state === "pending");
@@ -51,7 +69,7 @@
     } catch {
       outgoing = [];
     }
-    await app.refresh();
+    await refreshing;
   }
 
   $effect(() => {
@@ -64,7 +82,7 @@
     const ended = app.list?.devices.some((device) => kitGraceEnded(device, now)) === true;
     if (ended && refreshedAt !== now) {
       refreshedAt = now;
-      void untrack(() => app.refresh());
+      void untrack(() => app.refreshDevices().catch(ignore));
     }
   });
 
@@ -99,6 +117,14 @@
     return guarded(async () => {
       const account = app.account;
       if (account === undefined) return;
+      if (kitJob !== undefined) {
+        error = "作成中のキットがあります。キットのページで保存と確認を続けてください。";
+        return;
+      }
+      const kitKey =
+        kind === "recovery_kit"
+          ? pairingInvite(invite.trim(), account.api.origin).device_key
+          : null;
       const job = await addDevice(
         account,
         invite.trim(),
@@ -107,12 +133,39 @@
       );
       invite = "";
       name = "";
-      notice =
-        kind === "recovery_kit"
-          ? "キットの準備ができました。キットのページでファイルを保存すると完了します。"
-          : "追加の準備ができました。新しい端末の画面で完了を待っています。";
-      void settle(job.finish);
+      if (kitKey === null) {
+        notice = "追加の準備ができました。新しい端末の画面で完了を待っています。";
+        void settle(job.finish);
+      } else {
+        const jobToPublish = { key: kitKey, finish: job.finish };
+        kitJob = jobToPublish;
+        notice =
+          "キットのページでファイルを保存して読み戻してください。登録が済むと権限ログを公開します。このページを閉じた場合は、開き直すと公開を再開します。";
+        void settleKit(jobToPublish);
+      }
     });
+  }
+
+  async function settleKit(job: KitJob): Promise<void> {
+    if (waitingForKit || pageLifetime.signal.aborted) return;
+    waitingForKit = true;
+    error = "";
+    try {
+      const result = await app.settleKit(job, pageLifetime.signal);
+      if (result === "closed" || pageLifetime.signal.aborted) return;
+      kitJob = undefined;
+      if (result === "expired") {
+        notice = "";
+        error = "キットの登録を確認できませんでした。キットのページからやり直してください。";
+      } else {
+        notice = "キットの権限ログを公開しました。キットのページで確認を完了してください。";
+      }
+    } catch (cause) {
+      notice = "";
+      error = `キットの権限ログを公開できませんでした。${describeError(cause)}`;
+    } finally {
+      waitingForKit = false;
+    }
   }
 
   /** 相手が終えて一覧に現れたら後片付けする。 */
@@ -124,8 +177,7 @@
       const before = app.list?.devices.filter((d) => d.state === "active").length ?? 0;
       if (before > 0 && app.list?.devices.every((d) => d.state !== "enrolling")) {
         await finish().catch(ignore);
-        const account = app.account;
-        if (account !== undefined) await syncMembership(account).catch(ignore);
+        await app.refreshMembership().catch(ignore);
         notice = "端末が追加されました。";
         return;
       }
@@ -145,12 +197,11 @@
       const account = app.account;
       if (account === undefined) return;
       const result = await revokeDevice(account.api, device.device_key);
-      await syncMembership(account).catch(ignore);
+      await app.refreshDevices().catch(ignore);
       notice =
         result.state === "revocation_pending"
           ? "キットを失効する手続きを始めました。72 時間後に効きます。それまでは取り消せます。"
           : "失効しました。";
-      await app.refresh();
     });
   }
 
@@ -160,7 +211,7 @@
       if (account === undefined) return;
       await cancelRevocation(account.api, device.device_key);
       notice = "キットの失効を取り消しました。";
-      await app.refresh();
+      await app.refreshDevices().catch(ignore);
     });
   }
 
@@ -226,18 +277,19 @@
       <ul class="plain">
         {#each visible as device (device.device_key)}
           {@const grace = kitGraceMessage(device, now)}
+          {@const pending = kitPublicationPending(device)}
           <li class="card">
             <div class="row">
               <div>
                 <strong>{device.name}</strong>
                 {#if device.device_key === self}<span class="badge ok">この端末</span>{/if}
                 <div class="muted">
-                  {KIND_LABELS[device.kind]}・{STATE_LABELS[device.state]}・追加 {when(
-                    device.created_at,
-                  )}
+                  {KIND_LABELS[device.kind]}・{pending
+                    ? "権限ログの公開待ち"
+                    : STATE_LABELS[device.state]}・追加 {when(device.created_at)}
                   {#if device.kit_generation !== undefined}
-                    ・世代 {device.kit_generation}{device.kit_generation ===
-                    list?.current_kit_generation
+                    ・世代 {device.kit_generation}{!pending &&
+                    device.kit_generation === list?.current_kit_generation
                       ? "（最新）"
                       : ""}
                   {/if}
@@ -291,7 +343,8 @@
     <section class="card">
       <h2>端末を追加する</h2>
       <p class="muted">
-        新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。復旧キットは、キットのページに出るコードを使います。
+        新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。
+        復旧キットの場合は、キットのページで「最初のキットを作る・作り直す」を選んでコードを作り、ここで種類を「復旧キット」にしてください。
       </p>
       <form
         autocomplete="off"
@@ -322,11 +375,22 @@
           <option value="recovery_kit">復旧キット</option>
         </select>
         <div class="actions">
-          <button type="submit" disabled={busy || invite.trim() === "" || load?.full === true}>
+          <button
+            type="submit"
+            disabled={busy || kitJob !== undefined || invite.trim() === "" || load?.full === true}
+          >
             追加する
           </button>
         </div>
       </form>
+      {#if kitJob && !waitingForKit}
+        {@const job = kitJob}
+        <button type="button" onclick={() => settleKit(job)}>キットの権限ログの公開を再試行</button>
+      {:else if pendingPublication && !waitingForKit}
+        <button type="button" disabled={busy} onclick={() => guarded(() => app.refreshDevices())}>
+          キットの権限ログの公開を再試行
+        </button>
+      {/if}
     </section>
 
     <section class="card">
@@ -337,7 +401,7 @@
       </p>
       <div class="actions">
         <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- 別オリジン（復旧キットのページ） -->
-        <a class="button secondary" href={kitOrigin} rel="noopener noreferrer">
+        <a class="button secondary" href={kitOrigin} target="_blank" rel="noopener noreferrer">
           キットのページを開く
         </a>
       </div>
