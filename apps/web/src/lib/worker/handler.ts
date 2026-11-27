@@ -11,7 +11,7 @@ import type { WorkerDeps, WorkerSession } from "./handler-types.ts";
 import { jobNotice, jobTag, updateNotice, type NoticeSpec } from "./notice.ts";
 import { afterError, ending } from "./ending.ts";
 import { parsePushMessage } from "./payload.ts";
-import { RELEASE_MS } from "./transport.ts";
+import { Tenure } from "./tenure.ts";
 
 export type { Notifier, SessionHooks, WorkerDeps, WorkerSession } from "./handler-types.ts";
 
@@ -134,10 +134,12 @@ export class PushHandler {
     const controller = new AbortController();
     const cut = Promise.withResolvers<Ending>();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const tenure = new Tenure();
     const armFor = (ms: number, result: Ending): void => {
       clearTimeout(timer);
       timer = setTimeout(() => {
         controller.abort();
+        tenure.start();
         cut.resolve(result);
       }, ms);
     };
@@ -147,37 +149,35 @@ export class PushHandler {
     // 補正前は絶対時刻を使わず、経過時間の枠だけ置く（有効な claim を応答前に中断しない）。
     if (trusted) arm(message.deadline, "expired");
     else armFor(UNTRUSTED_FRAME_MS, "released");
-    // 後始末（release）の所有期間。ロックを放す前（この関数を抜ける前）に必ず失効させる。
-    const tenure = new AbortController();
-    const work = this.run(message, trusted, token, controller.signal, tenure.signal, (until) => {
-      // 署名器の ask の期限がジョブの締め切りより早いときは、SW の待ちの終わり（released）。
-      if (trusted && until < message.deadline) arm(until, "released");
-    });
-    let settle: ReturnType<typeof setTimeout> | undefined;
+    const work = this.run(
+      message,
+      trusted,
+      token,
+      { signal: controller.signal, releaseSignal: tenure.signal, onRelease: tenure.start },
+      (until) => {
+        // 署名器の ask の期限がジョブの締め切りより早いときは、SW の待ちの終わり（released）。
+        if (trusted && until < message.deadline) arm(until, "released");
+      },
+    );
     try {
       const first = await Promise.race([
         work.then((result) => ({ result, cut: false })),
         cut.promise.then((result) => ({ result, cut: true })),
+        // 署名器が先に失敗して release に入り、それが応答しない: 上限で諦めて終了処理とロックの解放へ。
+        tenure.expired.then(() => ({ result: "released" as Ending, cut: true })),
       ]);
       // 終了処理（released か closed）は、ロックを持つこの一か所で、後始末より先に、一度だけ送る（状態表 U6・U7）。
       // 後始末（上限つきの release）と所有期間の失効はそのあと、ロックを放す前に行う。
       this.hub.finish(message.account_id, message.job_id, first.result, token);
       if (first.cut) {
-        // 通信を打ち切ったあと、署名器の後始末（release は abort と別の signal で上限つき）を、
-        // 通知とロックの解放の前に試す。止まったら諦め、サーバのリースの満了に任せる。
-        await Promise.race([
-          work,
-          new Promise<void>((resolve) => {
-            settle = setTimeout(resolve, RELEASE_MS);
-          }),
-        ]);
+        // 打ち切ったあとの後始末は同じ上限の中で試し、止まれば諦める（リースの満了に任せる）。
+        await Promise.race([work, tenure.expired]);
       }
       return first.result;
     } finally {
       clearTimeout(timer);
-      clearTimeout(settle);
       controller.abort();
-      tenure.abort();
+      tenure.end();
     }
   }
 
@@ -185,8 +185,7 @@ export class PushHandler {
     message: JobMessage,
     trusted: boolean,
     token: symbol,
-    signal: AbortSignal,
-    releaseSignal: AbortSignal,
+    gate: { signal: AbortSignal; releaseSignal: AbortSignal; onRelease: () => void },
     tighten: (until: number) => void,
   ): Promise<Ending> {
     let session: WorkerSession | null = null;
@@ -195,13 +194,14 @@ export class PushHandler {
         approve: (notice, abort) => {
           // この試行の処理。終わった試行（通信の signal か所有期間が失効済み）のコールバックが遅れて戻っても、
           // 新しい試行が同じジョブを持つ間は何も出さない（U13）。
-          if (signal.aborted || releaseSignal.aborted)
+          if (gate.signal.aborted || gate.releaseSignal.aborted)
             return Promise.withResolvers<Approval>().promise;
           tighten(notice.deadline);
           return this.approve(notice, abort, message.deadline, token);
         },
-        signal,
-        releaseSignal,
+        signal: gate.signal,
+        releaseSignal: gate.releaseSignal,
+        onRelease: gate.onRelease,
         jobId: message.job_id,
       });
       if (session === null) return "released";

@@ -21,7 +21,7 @@ function sessionOf(
     clock,
     rt.origin,
     key,
-    gatedFetch(hooks.signal, hooks.releaseSignal, rt.transport),
+    gatedFetch(hooks.signal, hooks.releaseSignal, rt.transport, hooks.onRelease),
     rt.requestOrigin ?? rt.origin,
     hooks.jobId,
   );

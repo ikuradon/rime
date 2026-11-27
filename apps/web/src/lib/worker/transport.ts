@@ -37,6 +37,8 @@ export function gatedFetch(
   signal: AbortSignal,
   releaseSignal: AbortSignal,
   base: typeof fetch = globalThis.fetch.bind(globalThis),
+  /** release を始めるたびに呼ぶ。どの経路で始まっても、呼び出し側が同じ所有期間と上限を数え始める。 */
+  onRelease?: () => void,
 ): typeof fetch {
   const gated = abortableFetch(signal, base);
   return (input, init) => {
@@ -45,6 +47,7 @@ export function gatedFetch(
       return gated(input, init);
     if (releaseSignal.aborted)
       return Promise.reject(new DOMException("tenure ended", "AbortError"));
+    onRelease?.();
     return base(input, { ...init, signal: releaseSignal });
   };
 }

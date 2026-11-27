@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function -- 後始末の release の試験 */
+/* oxlint-disable vitest/no-conditional-in-test, eslint/max-lines-per-function -- 後始末の release の試験 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ServerClock } from "./clock.ts";
 import { ClockedApi } from "./clocked-api.ts";
@@ -122,5 +122,51 @@ describe("the cleanup release after the job signal is aborted (L19, gate 4)", ()
     // session.close は端末鍵のハンドルを放すだけで、送信ではない。
     expect(env.log.slice(afterUnlock).filter((entry) => entry !== "close")).toEqual([]);
     expect(env.approval.map((m) => m.type)).toEqual(["approval.closed"]);
+  });
+
+  it("U6: the signer fails first (renew lease_lost) and its release hangs: the same 5 s tenure ends, the lock is freed and the next push claims again", async () => {
+    const seen: string[] = [];
+    const clock = new ServerClock();
+    clock.set(1000, Date.now());
+    const wire: typeof fetch = (input, init) => {
+      const path = new URL(urlOf(input)).pathname;
+      seen.push(path);
+      if (path.endsWith("/renew")) {
+        return Promise.resolve(Response.json({ error: { code: "lease_lost" } }, { status: 409 }));
+      }
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("aborted", "AbortError"));
+        });
+      });
+    };
+    const env: ReturnType<typeof setup> = setup({
+      now: 1000,
+      session: (hooks) => {
+        const api = new ClockedApi(
+          clock,
+          origin,
+          { publicKey: "11".repeat(32), signRequest: () => "test authorization" },
+          gatedFetch(hooks.signal, hooks.releaseSignal, wire, hooks.onRelease),
+          origin,
+          jobId,
+        );
+        return { handlePush: signerLike(api) };
+      },
+    });
+    const first = env.handler.handle(job);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(env.free()).toBe(false);
+    await vi.advanceTimersByTimeAsync(RELEASE_MS - 1);
+    expect(env.free()).toBe(false);
+    await vi.advanceTimersByTimeAsync(2);
+    await first;
+    expect(env.free()).toBe(true);
+    expect(env.approval.map((m) => m.type)).toEqual(["approval.released"]);
+    // 次の再配送の push は捨てられず、claim し直せる。
+    const again = env.handler.handle(job);
+    await vi.advanceTimersByTimeAsync(RELEASE_MS + 10);
+    await again;
+    expect(seen.filter((path) => path.endsWith("/renew"))).toHaveLength(2);
   });
 });
