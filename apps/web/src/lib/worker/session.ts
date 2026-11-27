@@ -27,12 +27,14 @@ function sessionOf(
     hooks.trace,
   );
   const { wasm, db } = rt;
-  const log = openPermissionLog({ wasm, accountId, key, db, anchor: identity.anchor, api });
+  const anchor = identity.anchor;
+  const signerKey = identity.signer.groupKey;
+  const log = openPermissionLog({ wasm, accountId, key, db, anchor, api, signerKey });
   const signer = new Signer({
     api,
     accountId,
     userKey: identity.user.groupKey,
-    signerKey: identity.signer.groupKey,
+    signerKey,
     db,
     wasm,
     log,

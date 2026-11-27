@@ -60,6 +60,7 @@ export class ApiClient {
     readonly signer?: RequestSigner,
     private readonly transport: typeof fetch = globalThis.fetch.bind(globalThis),
     private readonly requestOrigin = origin,
+    readonly protocol: 1 | 2 = API_VERSION,
   ) {
     if (
       !canonicalOrigin(origin) ||
@@ -86,7 +87,13 @@ export class ApiClient {
   }
 
   private withRequestSignal(createSignal: () => AbortSignal): ApiClient {
-    const client = new ApiClient(this.origin, this.signer, this.transport, this.requestOrigin);
+    const client = new ApiClient(
+      this.origin,
+      this.signer,
+      this.transport,
+      this.requestOrigin,
+      this.protocol,
+    );
     client.clockOffset = this.clockOffset;
     const outer = this.requestSignal;
     client.requestSignal =
@@ -99,7 +106,7 @@ export class ApiClient {
     const info = await this.send<ServerInfo>("GET", "/v1/server", new Uint8Array(), false);
     if (
       !isRecord(info) ||
-      info.api_version !== API_VERSION ||
+      info.api_version !== this.protocol ||
       !Number.isSafeInteger(info.server_time) ||
       info.server_time < 0 ||
       typeof info.server_version !== "string" ||
@@ -188,6 +195,7 @@ export class ApiClient {
     const headers = new Headers();
     if (bytes.length > 0) headers.set("content-type", "application/json");
     if (signed) {
+      if (this.protocol === 2 && protocolTarget(target)) headers.set("X-Rime-Protocol", "2");
       try {
         if (!this.signer) throw new ApiFailure("signing_failed");
         headers.set(
@@ -208,4 +216,14 @@ export class ApiClient {
     }
     return headers;
   }
+}
+
+function protocolTarget(target: string): boolean {
+  return (
+    target === "/v1/outbound" ||
+    target === "/v1/sessions" ||
+    target.startsWith("/v1/sessions/") ||
+    target.startsWith("/v1/jobs/") ||
+    target.startsWith("/v1/sync/")
+  );
 }

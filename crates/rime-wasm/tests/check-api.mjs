@@ -35,7 +35,7 @@ test("only the reviewed handle methods cross the JS boundary", () => {
     SasRecipient: ["openBundle"],
     SasSource: ["recipientKey", "sealBundle"],
     SealedCheckpoint: ["anchor", "parts", "publish", "takeKeys", "wraps"],
-    SignerConversationKey: ["purpose"],
+    SignerConversationKey: ["purpose", "responseBinding"],
     SigningRound: ["aggregateEvent", "commit", "commitment", "signEvent"],
     TrustAnchor: ["extend", "first", "follow", "fromBytes", "head", "open", "toBytes"],
     UserConversationKey: ["purpose"],

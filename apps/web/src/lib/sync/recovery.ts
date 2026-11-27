@@ -1,6 +1,11 @@
 import type { DeviceList, SyncKeyWraps } from "@rime/api-types";
 import type { ResharedPair, ReshareSource } from "../account/reshare.ts";
-import { checkpointState, readCheckpoint } from "./checkpoint.ts";
+import {
+  checkpointState,
+  checkpointVersionForProtocol,
+  readCheckpoint,
+  writableCheckpointVersion,
+} from "./checkpoint.ts";
 import { firstLocalLog, readLatest, type Reader } from "./read.ts";
 import { emptyState, provisionalId } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
@@ -29,6 +34,7 @@ export async function readKitLog(options: Reader, anchor: Uint8Array): Promise<L
   return row;
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- keeps the WASM ownership paths paired
 export async function exportRecovery(
   reader: Reader & { wasm: RecoveryWasm },
   kit: ReshareSource,
@@ -37,6 +43,7 @@ export async function exportRecovery(
 ): Promise<RecoveryCapsule> {
   const row = await readKitLog(reader, kit.anchor);
   invariant(row.state !== undefined);
+  const checkpointVersion = writableCheckpointVersion(reader.api.protocol, row);
   const anchor = reader.wasm.TrustAnchor.fromBytes(row.anchor);
   try {
     const user = await kit.share("user", list);
@@ -57,11 +64,11 @@ export async function exportRecovery(
           return {
             kitKey: kit.key.publicKey,
             head: row.head,
-            state: checkpointState(row.state, [...row.state.requests.values()]),
-            pending: [...row.state.pending.values()].map(({ originSeq, record }) => ({
+            state: checkpointState(row.state, [...row.state.requests.values()], checkpointVersion),
+            pending: [...row.state.pending.values()].map(({ originSeq, record, version }) => ({
               seq: originSeq,
               id: provisionalId(record),
-              content: encodeLogRecord(record),
+              content: encodeLogRecord(record, version),
             })),
             grant: grant.toBytes(),
           };
@@ -79,7 +86,10 @@ export async function exportRecovery(
   }
 }
 
-export function restore(capsule: RecoveryCapsule): NonNullable<LocalLog["state"]> {
+export function restore(
+  capsule: RecoveryCapsule,
+  { api, signerKey }: Pick<Reader, "api" | "signerKey">,
+): NonNullable<LocalLog["state"]> {
   return readCheckpoint(
     {
       state: capsule.state.slice(),
@@ -97,6 +107,8 @@ export function restore(capsule: RecoveryCapsule): NonNullable<LocalLog["state"]
       },
     },
     capsule.head,
+    signerKey,
+    checkpointVersionForProtocol(api.protocol),
   );
 }
 
@@ -111,7 +123,7 @@ export async function stageRecoveredLog(
   const row = firstLocalLog(wasm, options.anchor);
   await readLatest(options, row, 0, capsule.head);
   invariant(row.epoch > 0);
-  restore(capsule);
+  restore(capsule, options);
   verifyGrant(options, row, capsule.grant);
   await new LogStore(scope(options)).stageRecovery(capsule);
 }

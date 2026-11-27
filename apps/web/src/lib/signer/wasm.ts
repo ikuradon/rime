@@ -10,6 +10,15 @@ interface Handle {
 
 export interface SignerConversation extends Handle {
   readonly purpose: "signer";
+  responseBinding(
+    account: string,
+    signer: string,
+    client: string,
+    plaintext: string,
+  ): {
+    request_key: string;
+    request_digest: string;
+  };
 }
 
 interface UserConversation extends Handle {

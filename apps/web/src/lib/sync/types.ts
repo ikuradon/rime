@@ -1,5 +1,15 @@
 import type { SyncHead } from "@rime/api-types";
 import type { ClientRecord, Decision, Permissions } from "../policy/index.ts";
+import type {
+  ApprovalRecord,
+  ApprovalSource,
+  ClientMetadata,
+  OnceSource,
+  PolicyRecord,
+  SessionBinding,
+  SessionTarget,
+  SharedState,
+} from "./shared-types.ts";
 
 export interface RequestIdentity {
   client: string;
@@ -8,11 +18,21 @@ export interface RequestIdentity {
   jobId: string;
 }
 
-export type Widening =
-  | { kind: "connect"; permissions: Permissions }
-  | { kind: "grant"; permissions: Permissions };
+export type CryptoMethod = "nip44_encrypt" | "nip44_decrypt" | "nip04_encrypt" | "nip04_decrypt";
+export interface PermissionsV2 {
+  signKinds: number[];
+  legacyKindRanges?: Permissions["kinds"];
+  crypto: { method: CryptoMethod; peer: string }[];
+}
 
-export type Narrowing = { kind: "logout" } | { kind: "block" } | { kind: "revoke" };
+type EncodedPermissions = { permissions: Permissions } | { permissionsV2: PermissionsV2 };
+export type Widening = ({ kind: "connect" } | { kind: "grant" }) & EncodedPermissions;
+
+export type Narrowing =
+  | { kind: "logout"; target?: SessionTarget }
+  | { kind: "block" }
+  | { kind: "revoke" }
+  | { kind: "revoke_scope"; scope: { signKind: number } | { method: CryptoMethod; peer: string } };
 
 /** Correlates a settings approval with StartSessionRequest.op_id. */
 export interface SessionApproval {
@@ -20,7 +40,9 @@ export interface SessionApproval {
   client: string;
   operationId: string;
   expectedGeneration: number;
-  effect: { kind: "unblock" | "reauthorize"; permissions: Permissions };
+  signerKey?: string;
+  clientMetadata?: ClientMetadata | null;
+  effect: { kind: "unblock" | "reauthorize" } & EncodedPermissions;
 }
 
 export type LogDecision =
@@ -29,20 +51,37 @@ export type LogDecision =
       decision: Exclude<Decision, { kind: "ask" }>;
       effect?: Widening | Narrowing;
       consumeSecret?: string;
+      approvalSource?: ApprovalSource;
+      onceSource?: OnceSource;
+      sessionBinding?: SessionBinding;
+      autoSign?: { kind: number; reservedAt: number };
+      clientMetadata?: SessionApproval["clientMetadata"];
     } & RequestIdentity)
   | ({ kind: "retry"; previousJobId: string } & RequestIdentity)
-  | { kind: "confirm" | "cancel"; jobId: string }
+  | { kind: "confirm"; jobId: string; sessionGeneration?: number; activationId?: string }
+  | { kind: "cancel"; jobId: string }
   | { kind: "restrict"; client: string; effect: Narrowing; operationId: string }
   | SessionApproval
-  | { kind: "confirm_session" | "cancel_session"; operationId: string };
+  | {
+      kind: "confirm_session";
+      operationId: string;
+      sessionGeneration?: number;
+      activationId?: string;
+    }
+  | { kind: "cancel_session"; operationId: string };
 
-export type LogRecord = LogDecision | { kind: "issue_secret"; secret: string };
+export type LogRecord =
+  | LogDecision
+  | ApprovalRecord
+  | PolicyRecord
+  | { kind: "issue_secret"; secret: string };
 
 export interface CurrentRequest {
   /** The original decision (which an inherited job must honor). */
   readonly original: Extract<LogDecision, { kind: "decision" }>;
   readonly currentJobId: string;
   readonly previousJobIds: readonly string[];
+  readonly consumedSecret?: boolean;
 }
 
 export interface PermissionSnapshot {
@@ -50,11 +89,16 @@ export interface PermissionSnapshot {
   /** Verified starting point to pass to pairing or kit creation. */
   readonly anchor: Uint8Array;
   readonly clients: ReadonlyMap<string, ClientRecord>;
+  permissionsV2?(client: string): PermissionsV2 | undefined;
   readonly pending: ReadonlyMap<
     string,
     { readonly originSeq: number; readonly record: LogDecision }
   >;
   readonly secrets: ReadonlySet<string>;
+  readonly shared?: SharedState;
+  readonly memberVersion?: number;
+  readonly members?: readonly string[];
+  lastNarrowing?(client: string): number;
   /** The verified request and its current job at this snapshot's head. */
   currentRequest(
     client: string,
@@ -85,7 +129,12 @@ export type CatchUpResult =
 
 export type Collision =
   | { kind: "record"; record: LogRecord; matchedTags: readonly string[] }
-  | { kind: "checkpoint"; requests: readonly CurrentRequest[]; matchedTags: readonly string[] };
+  | {
+      kind: "checkpoint";
+      requests: readonly CurrentRequest[];
+      records?: readonly LogRecord[];
+      matchedTags: readonly string[];
+    };
 
 export type AppendResult =
   | { result: "appended"; seq: number }
@@ -113,6 +162,7 @@ export type RotateResult =
 export interface PermissionLog {
   catchUp(minimumSeq?: number): Promise<CatchUpResult>;
   appendDecision(after: PermissionSnapshot, decision: LogDecision): Promise<AppendResult>;
+  appendApproval?(after: PermissionSnapshot, record: ApprovalRecord): Promise<AppendResult>;
   issueBunkerSecret(after: PermissionSnapshot): Promise<IssueSecretResult>;
   rotateEpoch(memberVersion: number, recoveryGrant?: Uint8Array): Promise<RotateResult>;
 }

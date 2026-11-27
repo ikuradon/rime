@@ -1,6 +1,12 @@
 import { isRecord } from "../api/error.ts";
-import type { Nip46Method, Permissions } from "../policy/index.ts";
-import type { LogDecision, LogRecord, Narrowing, RequestIdentity, Widening } from "./types.ts";
+import type { LogRecord } from "./types.ts";
+import { isDecision } from "./decision-wire.ts";
+import { hex, isApprovalRecord, only, u64 } from "./shared-wire.ts";
+import { isPolicyRecord } from "./policy-record.ts";
+
+export { isDecision, isPermissions } from "./decision-wire.ts";
+export { hex, u64 } from "./shared-wire.ts";
+export type LogVersion = 1 | 2 | 3;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -21,96 +27,65 @@ export function encode(value: unknown): Uint8Array {
 
 export function decode(bytes: Uint8Array): unknown {
   try {
-    return JSON.parse(decoder.decode(bytes));
+    const text = decoder.decode(bytes);
+    const parsed: unknown = JSON.parse(text);
+    const objects: Set<string>[] = [];
+    for (const [token, name] of text.matchAll(
+      /("(?:[^"\\]|\\.)*")\s*:|"(?:[^"\\]|\\.)*"|[{}]/gsu,
+    )) {
+      if (name !== undefined) {
+        const keys = objects.at(-1);
+        const key: unknown = JSON.parse(name);
+        invariant(typeof key === "string" && keys !== undefined && !keys.has(key));
+        keys.add(key);
+      } else if (token === "{") {
+        objects.push(new Set());
+      } else if (token === "}") {
+        objects.pop();
+      }
+    }
+    return parsed;
   } finally {
     bytes.fill(0);
   }
 }
 
-export function u64(x: unknown): x is number {
-  return typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
-}
-
-export function hex(x: unknown): x is string {
-  return typeof x === "string" && /^[0-9a-f]{64}$/u.test(x);
-}
-
-const methods = {
-  connect: true,
-  get_public_key: true,
-  ping: true,
-  sign_event: true,
-  nip44_encrypt: true,
-  nip44_decrypt: true,
-  nip04_encrypt: true,
-  nip04_decrypt: true,
-  switch_relays: true,
-  logout: true,
-} satisfies Record<Nip46Method, true>;
-
-export function isPermissions(x: unknown): x is Permissions {
-  return (
-    isRecord(x) &&
-    Array.isArray(x["methods"]) &&
-    x["methods"].every(
-      (method: unknown) => typeof method === "string" && Object.hasOwn(methods, method),
-    ) &&
-    Array.isArray(x["kinds"]) &&
-    x["kinds"].every(
-      (range: unknown) =>
-        isRecord(range) &&
-        u64(range["from"]) &&
-        u64(range["to"]) &&
-        range["from"] <= range["to"] &&
-        range["to"] <= 65535,
-    )
-  );
-}
-
-function isNarrowing(x: unknown): x is Narrowing {
-  return isRecord(x) && (x["kind"] === "logout" || x["kind"] === "block" || x["kind"] === "revoke");
-}
-
-function isWidening(x: unknown): x is Widening {
-  return (
-    isRecord(x) &&
-    (x["kind"] === "connect" || x["kind"] === "grant") &&
-    isPermissions(x["permissions"])
-  );
-}
-
-function isRequest(x: Record<string, unknown>): x is Record<string, unknown> & RequestIdentity {
-  const id = x["requestId"];
-  return (
-    hex(x["client"]) &&
-    hex(x["jobId"]) &&
-    hex(x["requestHash"]) &&
-    typeof id === "string" &&
-    encoder.encode(id).length <= 256 &&
-    id.length > 0
-  );
-}
-
-const version = 1;
-
 export const updateRequired = new Error("permission log update required");
+export const permissionLogUpdateMessage =
+  "この権限ログには新しい形式の記録があります。アプリを更新してから、もう一度試してください。";
 
-export function encodeLogRecord(record: LogRecord): Uint8Array {
+export function encodeLogRecord(record: LogRecord, version: LogVersion = 1): Uint8Array {
+  invariant(isLogRecord(record, version));
   return encode({ ...record, v: version });
 }
 
 export function readLogRecord(bytes: Uint8Array): LogRecord {
+  return readVersionedLogRecord(bytes).record;
+}
+
+export function readVersionedLogRecord(
+  bytes: Uint8Array,
+  signerKey?: string,
+): {
+  record: LogRecord;
+  version: LogVersion;
+} {
   const value = decode(bytes);
   invariant(isRecord(value));
   const { v, ...record } = value;
-  if (v !== undefined) {
-    invariant(u64(v) && v > 0);
-    if (v !== version) throw updateRequired;
-  }
+  const version = v === undefined ? 1 : v;
+  invariant(u64(version) && version > 0);
+  if (!supportedVersion(version)) throw updateRequired;
   if (typeof record["kind"] === "string" && !Object.hasOwn(recordKinds, record["kind"]))
     throw updateRequired;
-  invariant(isLogRecord(record));
-  return record;
+  if (version === 3 && signerKey !== undefined && record["kind"] === "approve_session")
+    invariant(record["signerKey"] === signerKey);
+  invariant(isLogRecord(record, version));
+  return { record, version };
+}
+
+export function supportedVersion(x: number): x is LogVersion {
+  return x === 1 || x === 2 || x === 3;
 }
 
 const recordKinds = {
@@ -123,54 +98,22 @@ const recordKinds = {
   approve_session: true,
   confirm_session: true,
   cancel_session: true,
+  approval_pending: true,
+  approval_choice: true,
+  approval_once: true,
+  job_history: true,
+  logout_settled: true,
+  security_event: true,
+  security_gap: true,
+  security_cursor: true,
 } satisfies Record<LogRecord["kind"], true>;
 
-export function isDecision(x: unknown): x is LogDecision {
-  if (!isRecord(x)) return false;
-  switch (x["kind"]) {
-    case "decision": {
-      if (!isRequest(x)) return false;
-      const decision = x["decision"];
-      const effect = x["effect"];
-      const secret = x["consumeSecret"];
-      if (!isRecord(decision)) return false;
-      if (decision["kind"] === "deny") {
-        return (
-          typeof decision["reason"] === "string" && effect === undefined && secret === undefined
-        );
-      }
-      return (
-        decision["kind"] === "allow" &&
-        (effect === undefined || isNarrowing(effect) || isWidening(effect)) &&
-        (secret === undefined || (isRecord(effect) && effect["kind"] === "connect" && hex(secret)))
-      );
-    }
-    case "retry":
-      return isRequest(x) && hex(x["previousJobId"]) && x["previousJobId"] !== x.jobId;
-    case "confirm":
-    case "cancel":
-      return hex(x["jobId"]);
-    case "approve_session": {
-      const effect = x["effect"];
-      return (
-        hex(x["client"]) &&
-        hex(x["operationId"]) &&
-        u64(x["expectedGeneration"]) &&
-        isRecord(effect) &&
-        (effect["kind"] === "unblock" || effect["kind"] === "reauthorize") &&
-        isPermissions(effect["permissions"])
-      );
-    }
-    case "confirm_session":
-    case "cancel_session":
-      return hex(x["operationId"]);
-    case "restrict":
-      return hex(x["client"]) && hex(x["operationId"]) && isNarrowing(x["effect"]);
-    default:
-      return false;
-  }
-}
-
-export function isLogRecord(x: unknown): x is LogRecord {
-  return isDecision(x) || (isRecord(x) && x["kind"] === "issue_secret" && hex(x["secret"]));
+export function isLogRecord(x: unknown, version: LogVersion = 1): x is LogRecord {
+  return (
+    isDecision(x, version) ||
+    (isRecord(x) &&
+      (isApprovalRecord(x, version) ||
+        (version === 3 && isPolicyRecord(x)) ||
+        (x["kind"] === "issue_secret" && only(x, "kind secret") && hex(x["secret"]))))
+  );
 }

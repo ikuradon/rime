@@ -1,5 +1,6 @@
 import type {
   JobClaim,
+  JobClaimRequest,
   JobCompleted,
   JobCompletion,
   JobOutcome,
@@ -79,8 +80,8 @@ export class Jobs {
     return `/v1/jobs/${id}/${action}`;
   }
 
-  claim(id: string): Promise<JobClaim> {
-    return this.api.request("POST", this.target(id, "claim"), {});
+  claim(id: string, request: JobClaimRequest = {}): Promise<JobClaim> {
+    return this.api.request("POST", this.target(id, "claim"), request);
   }
 
   async step<S extends JobStepReply["step"]>(
@@ -119,11 +120,15 @@ export class Jobs {
     const outcome = await this.api.request<JobOutcome>("GET", this.target(id, "outcome"));
     if (
       outcome.job_id !== id ||
-      !["open", "closed", "completed"].includes(outcome.state) ||
+      (!["open", "closed", "completed"].includes(outcome.state) &&
+        (this.api.protocol !== 2 ||
+          !["awaiting_approval", "expired_with_response"].includes(outcome.state))) ||
       typeof outcome.session_applied !== "boolean"
     ) {
       throw new ApiFailure("invalid_response");
     }
+    if (this.api.protocol === 2 && !sharedOutcome(outcome))
+      throw new ApiFailure("invalid_response");
     return outcome;
   }
 
@@ -136,6 +141,32 @@ export class Jobs {
       return this.api.request<T>("POST", target, request);
     }
   }
+}
+
+function sharedOutcome(outcome: JobOutcome): boolean {
+  const { state, approval, approval_deadline, response_fence, response_event_id } = outcome;
+  if (
+    approval !== undefined &&
+    (!isRecord(approval) ||
+      !counter(approval.fence) ||
+      !counter(approval.deadline) ||
+      (state !== "open" && state !== "awaiting_approval"))
+  )
+    return false;
+  if (state === "awaiting_approval" && approval === undefined) return false;
+  if (state === "expired_with_response") {
+    return (
+      counter(approval_deadline) &&
+      counter(response_fence) &&
+      hex32(response_event_id) &&
+      !outcome.session_applied
+    );
+  }
+  return (
+    approval_deadline === undefined &&
+    (response_fence === undefined ||
+      (state === "completed" && counter(response_fence) && hex32(response_event_id)))
+  );
 }
 
 function leaseRef({ lease_id, fence }: LeaseRef): LeaseRef {

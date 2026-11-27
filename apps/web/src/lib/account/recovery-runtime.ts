@@ -2,6 +2,7 @@ import type { KitWasm } from "./recovery-kit.ts";
 import { ApiFailure } from "../api/index.ts";
 import type { ClientErrorCode } from "../api/error.ts";
 import { StaleRecoveryHead } from "../sync/recovery-capsule.ts";
+import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RecoveryInProgress } from "./recovery-lock.ts";
 
 declare const RIME_WEB_ORIGIN: string;
@@ -44,6 +45,7 @@ const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
 };
 
 export function recoveryError(error: unknown, retiring = false): string {
+  if (error === updateRequired) return permissionLogUpdateMessage;
   if (error instanceof StaleRecoveryHead)
     return "復旧中に権限ログが更新されました。復旧キットのページで、同じファイルを選び直して再開してください。";
   if (error instanceof RecoveryInProgress)

@@ -1,23 +1,25 @@
+// oxlint-disable import/max-dependencies -- the log coordinates storage, server transport, and verification
 import type { AppendSyncRecord, AppendSyncReply } from "@rime/api-types";
 import { ApiFailure } from "../api/error.ts";
-import { failure, noKeys, RequestError, requireRequest } from "./failure.ts";
+import { failure, noKeys, requireRequest } from "./failure.ts";
+import { collisionAt, payload, suppressPush, validAppend, validateFold } from "./append-record.ts";
 import type { DbSource } from "../storage/index.ts";
 import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
+import { confirmSharedGrant } from "./reconcile.ts";
 import { rotate } from "./rotate.ts";
 import {
-  applyRecord,
   clientView,
   currentRequest,
+  lastNarrowing,
   narrowedSinceDecision,
-  recordTags,
+  permissionsForShared,
+  type recordTags,
   withoutSecret,
 } from "./state.ts";
-import { LogStore, type LocalLog, type VerifiedEntry } from "./store.ts";
+import { LogStore, type LocalLog } from "./store.ts";
 import type {
   AppendResult,
   CatchUpResult,
-  Collision,
-  CurrentRequest,
   IssueSecretResult,
   LogDecision,
   LogRecord,
@@ -25,7 +27,8 @@ import type {
   PermissionSnapshot,
   RotateResult,
 } from "./types.ts";
-import { encodeLogRecord, hex, InvalidLog, invariant, isDecision, u64 } from "./wire.ts";
+import { hex, invariant, isDecision, u64, updateRequired } from "./wire.ts";
+import { isApprovalRecord } from "./shared-wire.ts";
 
 export interface PermissionLogOptions extends Reader {
   db: DbSource;
@@ -56,12 +59,26 @@ class DevicePermissionLog implements PermissionLog {
       const row = await this.refresh(minimumSeq);
       const { state } = row;
       if (!state) throw noKeys;
+      const shared = structuredClone(state.shared);
+      if (shared !== undefined)
+        for (const [id, entry] of row.history ?? []) shared.history.set(id, structuredClone(entry));
       const snapshot: PermissionSnapshot = {
         head: { ...row.head },
         anchor: row.anchor.slice(),
-        clients: clientView(state),
+        clients: clientView(state, this.options.api.protocol === 2),
         pending: structuredClone(state.pending),
         secrets: new Set(state.secrets),
+        permissionsV2(client) {
+          const policy = state.clients.get(client);
+          return policy === undefined ? undefined : structuredClone(permissionsForShared(policy));
+        },
+        ...(shared === undefined ? {} : { shared }),
+        ...(row.memberVersion === undefined ? {} : { memberVersion: row.memberVersion }),
+        ...(row.members === undefined ? {} : { members: [...row.members] }),
+        lastNarrowing(client) {
+          const entry = state.clients.get(client);
+          return entry === undefined ? 0 : lastNarrowing(entry);
+        },
         currentRequest(client, requestId) {
           const request = currentRequest(state, { client, requestId });
           return request === undefined
@@ -70,6 +87,9 @@ class DevicePermissionLog implements PermissionLog {
                 original: withoutSecret(request.original),
                 currentJobId: request.currentJobId,
                 previousJobIds: request.previousJobIds,
+                ...(request.consumedSecret === undefined
+                  ? {}
+                  : { consumedSecret: request.consumedSecret }),
                 narrowed: narrowedSinceDecision(state, request),
               });
         },
@@ -83,8 +103,32 @@ class DevicePermissionLog implements PermissionLog {
 
   async appendDecision(after: PermissionSnapshot, decision: LogDecision): Promise<AppendResult> {
     try {
-      requireRequest(isDecision(decision) && !Object.hasOwn(decision, "v"), "decision");
+      requireRequest(
+        isDecision(decision, this.options.api.protocol) && !Object.hasOwn(decision, "v"),
+        "decision",
+      );
+      if (decision.kind === "confirm" && this.options.api.protocol === 2)
+        await confirmSharedGrant(
+          this.options.api,
+          this.snapshots.get(after)?.state,
+          decision.jobId,
+        );
       return await this.append(after, decision);
+    } catch (error) {
+      return failure(error);
+    }
+  }
+
+  async appendApproval(
+    after: PermissionSnapshot,
+    record: Parameters<NonNullable<PermissionLog["appendApproval"]>>[1],
+  ): Promise<AppendResult> {
+    try {
+      requireRequest(
+        this.options.api.protocol === 2 && isApprovalRecord({ ...record }, 2),
+        "decision",
+      );
+      return await this.append(after, record);
     } catch (error) {
       return failure(error);
     }
@@ -137,6 +181,7 @@ class DevicePermissionLog implements PermissionLog {
     await this.store.assertActive();
     const row = this.snapshots.get(after);
     requireRequest(row?.state !== undefined, "snapshot");
+    if ((row.plaintextVersion ?? 1) > this.options.api.protocol) throw updateRequired;
     const prepared = this.prepareAppend(row, row.state, decision);
     if (!prepared) return { result: "invalid_secret" };
     const { body, tags } = prepared;
@@ -199,14 +244,16 @@ class DevicePermissionLog implements PermissionLog {
     createdAt: number,
   ): { body: AppendSyncRecord; tags: string[] } | undefined {
     const { wasm, key } = this.options;
-    const { plaintext, tags } = payload(keys, decision);
+    const version = this.options.api.protocol;
+    const { plaintext, tags } = payload(keys, decision, version);
     try {
       const matched = [...row.entries.values()].some(
         (entry) => collisionAt(entry, tags) !== undefined,
       );
       if (!validAppend(state, decision, plaintext.length, matched)) return undefined;
-      if (!matched) validateFold(state, decision, row.head.seq + 1, createdAt);
-      const body = {
+      if (!matched)
+        validateFold(state, decision, row.head.seq + 1, createdAt, key.publicKey, version);
+      const body: AppendSyncRecord = {
         op_id: wasm.newCandidate(),
         record: wasm.sealRecord(
           key,
@@ -218,75 +265,11 @@ class DevicePermissionLog implements PermissionLog {
           },
           plaintext,
         ),
+        ...(version === 2 && suppressPush(decision) ? { suppress_push: true } : {}),
       };
       return { body, tags };
     } finally {
       plaintext.fill(0);
     }
-  }
-}
-
-function collisionAt(entry: VerifiedEntry, tags: string[]): Collision | undefined {
-  if (entry.kind === "record") {
-    const matchedTags = tags.filter((tag) => entry.tags.includes(tag));
-    return matchedTags.length === 0
-      ? undefined
-      : { kind: "record", record: entry.record, matchedTags };
-  }
-  const matchedTags: string[] = [];
-  const requests = new Set<CurrentRequest>();
-  for (const tag of tags) {
-    const request = entry.requests.get(tag);
-    if (request !== undefined) {
-      matchedTags.push(tag);
-      requests.add(request);
-    }
-  }
-  if (matchedTags.length === 0) return undefined;
-  return { kind: "checkpoint", requests: [...requests], matchedTags };
-}
-
-function payload(
-  keys: Parameters<typeof recordTags>[0],
-  decision: LogRecord,
-): { plaintext: Uint8Array; tags: string[] } {
-  try {
-    const tags = recordTags(keys, decision);
-    return { tags, plaintext: encodeLogRecord(decision) };
-  } catch {
-    throw new RequestError("decision");
-  }
-}
-
-function validAppend(
-  state: NonNullable<LocalLog["state"]>,
-  decision: LogRecord,
-  size: number,
-  matched: boolean,
-): boolean {
-  const provisional =
-    decision.kind === "approve_session" ||
-    (decision.kind === "decision" &&
-      (decision.effect?.kind === "connect" || decision.effect?.kind === "grant"));
-  requireRequest(size <= (provisional ? 4096 : 32 * 1024), "size");
-  return (
-    decision.kind !== "decision" ||
-    decision.consumeSecret === undefined ||
-    state.secrets.has(decision.consumeSecret) ||
-    matched
-  );
-}
-
-function validateFold(
-  state: NonNullable<LocalLog["state"]>,
-  decision: LogRecord,
-  seq: number,
-  createdAt: number,
-): void {
-  try {
-    applyRecord(structuredClone(state), decision, seq, createdAt);
-  } catch (error) {
-    if (error instanceof InvalidLog) requireRequest(false, "decision");
-    throw error;
   }
 }

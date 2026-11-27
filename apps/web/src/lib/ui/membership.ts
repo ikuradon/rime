@@ -38,6 +38,7 @@ async function publish(account: Account, roster?: DeviceList): Promise<ReadonlyS
     accountId,
     db: rt.db,
     anchor: identity.anchor,
+    signerKey: identity.signer.groupKey,
     ...(roster === undefined ? {} : { roster }),
   };
   // Another tab or device can publish first. Read its checkpoint before retrying.

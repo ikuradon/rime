@@ -1,13 +1,20 @@
+// oxlint-disable eslint/max-lines -- public chain, record, and checkpoint verification share the same reader
 import type { EpochPart, SyncEntry, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
 import type { DeviceKey } from "../account/wasm.ts";
 import type { ApiClient } from "../api/index.ts";
 import { readCheckpoint } from "./checkpoint.ts";
 import { verifyCiphertext } from "./ciphertext.ts";
 import { StaleRecoveryHead } from "./recovery-capsule.ts";
-import { applyRecord, carriedIndex, emptyState, recordTags } from "./state.ts";
+import {
+  applyRecord,
+  carriedApprovalIndex,
+  carriedIndex,
+  emptyState,
+  recordTags,
+} from "./state.ts";
 import type { LocalLog } from "./store.ts";
 import type { Checkpoint, OpenedCheckpoint, SyncWasm } from "./wasm.ts";
-import { hex, invariant, readLogRecord, u64 } from "./wire.ts";
+import { hex, invariant, readVersionedLogRecord, u64 } from "./wire.ts";
 
 export function sameHead(a: SyncHead, b: SyncHead): boolean {
   return a.seq === b.seq && a.hash === b.hash;
@@ -18,6 +25,8 @@ export interface Reader {
   key: DeviceKey;
   accountId: string;
   wasm: SyncWasm;
+  /** Account's verified B key, when this reader has an activated identity. */
+  signerKey?: string;
 }
 
 export function firstLocalLog(wasm: SyncWasm, bytes: Uint8Array): LocalLog {
@@ -70,10 +79,20 @@ export async function readLatest(
     if (row.head.seq === advertised.seq) {
       invariant(sameHead(row.head, advertised) && row.head.seq >= minimumSeq);
       if (expectedHead && !sameHead(row.head, expectedHead)) throw new StaleRecoveryHead();
+      verifyPendingSigner(row, reader.signerKey);
       return;
     }
     invariant(page.records.length > 0);
     /* oxlint-enable eslint/no-await-in-loop */
+  }
+}
+
+function verifyPendingSigner(row: LocalLog, signerKey: string | undefined): void {
+  if (signerKey === undefined) return;
+  // Check unresolved approvals cached by a reader that did not have B.
+  for (const { record, version } of row.state?.pending.values() ?? []) {
+    if (version === 3 && record.kind === "approve_session")
+      invariant(record.signerKey === signerKey);
   }
 }
 
@@ -125,7 +144,7 @@ function readRecord(
 }
 
 function openOrdinary(
-  { wasm, key, accountId }: Reader,
+  { wasm, key, accountId, signerKey }: Reader,
   row: LocalLog,
   record: Extract<SyncEntry, { kind: "record" }>["record"],
   head: SyncHead,
@@ -136,12 +155,20 @@ function openOrdinary(
   try {
     const opened = wasm.openRecord(keys, row.head, members, record);
     try {
-      const plain = readLogRecord(opened.plaintext);
+      const { record: plain, version } = readVersionedLogRecord(opened.plaintext, signerKey);
       invariant(sameHead(opened.head, head));
       const tags = recordTags(keys, plain);
       invariant(equalTags(tags, record.header.unique_tags));
-      applyRecord(state, plain, record.header.seq, record.header.created_at);
+      applyRecord(
+        state,
+        plain,
+        record.header.seq,
+        record.header.created_at,
+        record.header.author_key,
+        version,
+      );
       row.entries.set(record.header.seq, { kind: "record", record: plain, tags });
+      row.plaintextVersion = Math.max(row.plaintextVersion ?? 1, version);
     } finally {
       opened.free();
     }
@@ -236,17 +263,23 @@ async function fetchCheckpoint(
 }
 
 function applyCheckpoint(
-  { wasm, key, accountId }: Reader,
+  { wasm, key, accountId, signerKey }: Reader,
   row: LocalLog,
   { header, info }: Checkpoint,
   wrap: NonNullable<LocalLog["wrap"]>,
   opened: OpenedCheckpoint,
 ): void {
-  const state = readCheckpoint(opened, info.base);
+  const state = readCheckpoint(opened, info.base, signerKey);
   const keys = wasm.openWrap(key, accountId, wrap);
   try {
     const requests = carriedIndex(keys, state.requests.values());
-    invariant(equalTags([...requests.keys()].toSorted(), opened.carriedTags.toSorted()));
+    const approvalRecords = carriedApprovalIndex(keys, state);
+    invariant(
+      equalTags(
+        [...requests.keys(), ...approvalRecords.keys()].toSorted(),
+        opened.carriedTags.toSorted(),
+      ),
+    );
     const next = opened.anchor();
     try {
       row.head = next.head;
@@ -254,11 +287,28 @@ function applyCheckpoint(
     } finally {
       next.free();
     }
-    row.entries.set(header.seq, { kind: "checkpoint", head: row.head, requests });
+    row.entries.set(header.seq, { kind: "checkpoint", head: row.head, requests, approvalRecords });
   } finally {
     keys.free();
   }
   row.state = state;
+  if (state.shared !== undefined) {
+    row.plaintextVersion = Math.max(
+      row.plaintextVersion ?? 1,
+      state.shared.policy === undefined ? 2 : 3,
+    );
+    const history = (row.history ??= new Map());
+    for (const [id, candidate] of state.shared.history) {
+      const previous = history.get(id);
+      invariant(
+        previous === undefined ||
+          (previous.originSeq === candidate.originSeq &&
+            previous.author === candidate.author &&
+            previous.occurredAt === candidate.occurredAt),
+      );
+      history.set(id, candidate);
+    }
+  }
   row.wrap = wrap;
   row.members = opened.members;
 }

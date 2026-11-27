@@ -1,15 +1,20 @@
 import type { SyncHead } from "@rime/api-types";
 import { isRecord } from "../api/error.ts";
 import type { OpenedCheckpoint } from "./wasm.ts";
+import type { LocalLog } from "./store.ts";
 import {
   emptyState,
   lastNarrowing,
+  legacyProjection,
+  permissionsForShared,
   provisionalId,
   requestKey,
   type ClientState,
   type RequestState,
   type State,
 } from "./state.ts";
+import { readSharedCheckpoint, writeSharedCheckpoint } from "./shared-checkpoint.ts";
+import { isClientMetadata, isPermissionsV2 } from "./shared-wire.ts";
 import {
   decode,
   encode,
@@ -17,35 +22,75 @@ import {
   invariant,
   isDecision,
   isPermissions,
-  readLogRecord,
+  readVersionedLogRecord,
+  supportedVersion,
   u64,
   updateRequired,
 } from "./wire.ts";
 
-export function checkpointState(state: State, requests: RequestState[]): Uint8Array {
+export function checkpointVersionForProtocol(protocol: 1 | 2): 2 | 3 {
+  return protocol === 2 ? 3 : 2;
+}
+
+/** Reading ahead allows inspection, but publishing must preserve every record. */
+export function writableCheckpointVersion(
+  protocol: 1 | 2,
+  { state, plaintextVersion = 1 }: Pick<LocalLog, "state" | "plaintextVersion">,
+): 2 | 3 {
+  invariant(state !== undefined);
+  if (
+    plaintextVersion > protocol ||
+    (protocol === 1 && state.shared !== undefined) ||
+    state.shared?.policy !== undefined
+  )
+    throw updateRequired;
+  for (const records of [state.pending, state.requests]) {
+    for (const { version = 1 } of records.values()) {
+      if (version > protocol) throw updateRequired;
+    }
+  }
+  return checkpointVersionForProtocol(protocol);
+}
+
+export function checkpointState(
+  state: State,
+  requests: RequestState[],
+  version: 2 | 3 | 4 = 2,
+): Uint8Array {
+  invariant(version >= 3 || state.shared === undefined);
   return encode({
-    version: 2,
+    version,
     clients: [...state.clients].map(([key, client]) => [
       key,
       {
         ...client,
         blockSeq: client.blockSeq ?? (client.blocked ? client.permissionSeq : 0),
         narrowingSeq: lastNarrowing(client),
+        ...(version >= 3
+          ? {
+              permissionsV2: permissionsForShared(client),
+              permissions: legacyProjection(permissionsForShared(client)),
+            }
+          : {}),
       },
     ]),
     secrets: [...state.secrets],
     requests,
+    ...(version >= 3 ? { shared: writeSharedCheckpoint(state.shared, version === 4 ? 3 : 2) } : {}),
   });
 }
 
 export function readCheckpoint(
   opened: Pick<OpenedCheckpoint, "state" | "provisionalCount" | "provisionalAt">,
   base: SyncHead,
+  signerKey?: string,
+  maximumVersion = 4,
 ): State {
   const raw = decode(opened.state);
   invariant(isRecord(raw) && u64(raw["version"]));
   const version = raw["version"];
-  if (version !== 1 && version !== 2) throw updateRequired;
+  if (version > maximumVersion) throw updateRequired;
+  if (version !== 1 && version !== 2 && version !== 3 && version !== 4) throw updateRequired;
   const state = emptyState();
   invariant(
     Array.isArray(raw["clients"]) &&
@@ -64,12 +109,15 @@ export function readCheckpoint(
     state.secrets.add(secret);
   }
   for (const request of raw["requests"] as unknown[]) {
-    invariant(isRequestState(request, base.seq));
+    invariant(isRequestState(request, base.seq, version));
     const key = requestKey(request.original);
     invariant(!state.requests.has(key));
     state.requests.set(key, request);
   }
-  readProvisional(state, opened, base.seq);
+  if (version >= 3)
+    state.shared = readSharedCheckpoint(raw["shared"], base.seq, version === 3 ? 2 : 3);
+  else invariant(raw["shared"] === undefined);
+  readProvisional(state, opened, base.seq, version, signerKey);
   return state;
 }
 
@@ -77,6 +125,8 @@ function readProvisional(
   state: State,
   opened: Pick<OpenedCheckpoint, "provisionalCount" | "provisionalAt">,
   baseSeq: number,
+  checkpointVersion: number,
+  signerKey?: string,
 ): void {
   const positions = new Set<number>();
   for (let i = 0; i < opened.provisionalCount; i += 1) {
@@ -84,7 +134,8 @@ function readProvisional(
     invariant(piece !== undefined);
     try {
       const originSeq = Number(piece.originSeq);
-      const record = readLogRecord(piece.content);
+      const { record, version } = readVersionedLogRecord(piece.content, signerKey);
+      if (version > Math.max(1, checkpointVersion - 1)) throw updateRequired;
       invariant(
         u64(originSeq) && originSeq > 0 && originSeq <= baseSeq && !positions.has(originSeq),
       );
@@ -96,7 +147,7 @@ function readProvisional(
           !state.pending.has(piece.jobId),
       );
       positions.add(originSeq);
-      state.pending.set(piece.jobId, { originSeq, record });
+      state.pending.set(piece.jobId, { originSeq, record, ...(version === 1 ? {} : { version }) });
     } finally {
       piece.free();
     }
@@ -117,7 +168,21 @@ function readClient(value: unknown, base: number, version: number): ClientState 
   const blockSeq = version === 1 ? (value["blocked"] ? base : 0) : value["blockSeq"];
   invariant(u64(blockSeq) && blockSeq <= base);
   const narrowingSeq = value["narrowingSeq"];
+  const permissionsV2 = value["permissionsV2"];
+  const targetedLogoutSeq = value["targetedLogoutSeq"];
+  const untargetedNarrowingSeq = value["untargetedNarrowingSeq"];
+  const clientMetadata = value["clientMetadata"];
   invariant(narrowingSeq === undefined || (u64(narrowingSeq) && narrowingSeq <= base));
+  invariant(permissionsV2 === undefined || (version >= 3 && isPermissionsV2(permissionsV2)));
+  invariant(clientMetadata === undefined || (version === 4 && isClientMetadata(clientMetadata)));
+  invariant(
+    targetedLogoutSeq === undefined ||
+      (version === 4 && u64(targetedLogoutSeq) && targetedLogoutSeq <= base),
+  );
+  invariant(
+    untargetedNarrowingSeq === undefined ||
+      (version === 4 && u64(untargetedNarrowingSeq) && untargetedNarrowingSeq <= base),
+  );
   return {
     connected: value["connected"],
     blocked: value["blocked"],
@@ -126,18 +191,42 @@ function readClient(value: unknown, base: number, version: number): ClientState 
     permissionSeq: value["permissionSeq"],
     blockSeq,
     ...(narrowingSeq === undefined ? {} : { narrowingSeq }),
+    ...(permissionsV2 === undefined ? {} : { permissionsV2 }),
+    ...(targetedLogoutSeq === undefined ? {} : { targetedLogoutSeq }),
+    ...(untargetedNarrowingSeq === undefined ? {} : { untargetedNarrowingSeq }),
+    ...(clientMetadata === undefined ? {} : { clientMetadata }),
   };
 }
 
-function isRequestState(value: unknown, base: number): value is RequestState {
+function isRequestState(
+  value: unknown,
+  base: number,
+  checkpointVersion: number,
+): value is RequestState {
   if (!isRecord(value)) return false;
-  const { original, currentJobId, previousJobIds, createdAt, originSeq } = value;
+  const {
+    original,
+    currentJobId,
+    previousJobIds,
+    createdAt,
+    originSeq,
+    version = 1,
+    consumedSecret,
+  } = value;
   return (
-    isDecision(original) &&
+    u64(version) &&
+    supportedVersion(version) &&
+    version <= Math.max(1, checkpointVersion - 1) &&
+    isDecision(original, version) &&
     original.kind === "decision" &&
+    (consumedSecret === undefined ||
+      (version >= 2 && consumedSecret === true && original.effect?.kind === "connect")) &&
     hex(currentJobId) &&
     u64(createdAt) &&
     (originSeq === undefined || (u64(originSeq) && originSeq > 0 && originSeq <= base)) &&
+    (version === 1 ||
+      (u64(originSeq) &&
+        (original.approvalSource?.choiceSeq ?? original.onceSource?.choiceSeq ?? 0) < originSeq)) &&
     Array.isArray(previousJobIds) &&
     previousJobIds.every((id: unknown) => hex(id)) &&
     new Set(previousJobIds).size === previousJobIds.length &&

@@ -30,7 +30,7 @@ afterAll(async () => {
 type Owner = Awaited<ReturnType<typeof owner>>;
 
 test.skipIf(!available).each([
-  { index: 0, name: "a future version", record: { v: 2, kind: "decision" } },
+  { index: 0, name: "a future version", record: { v: 4, kind: "decision" } },
   { index: 1, name: "an unknown kind", record: { v: 1, kind: "future_kind" } },
 ])(
   "requires an update for $name without applying it",

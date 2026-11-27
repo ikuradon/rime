@@ -454,6 +454,32 @@ fn changed_or_missing_parts_are_refused() {
   );
 }
 
+#[test]
+fn checkpoint_ciphertext_length_hides_the_nip44_prefix_change_within_a_bucket() {
+  // rotate(1) creates two members and no provisionals here.
+  let edge = crate::nip44::EXTENDED_PREFIX_THRESHOLD - OVERHEAD_TWO_MEMBERS;
+  let sizes = |size| {
+    let state = vec![42; size];
+    let r = rotate(1, &state, &[], &[]);
+    let opened = open(
+      &r,
+      &r.members[0],
+      &r.sealed.parts,
+      &r.sealed.wraps,
+      &info_of(&r.sealed),
+    )
+    .unwrap();
+    assert_eq!(opened.body.state.as_slice(), state);
+    r.sealed
+      .parts
+      .iter()
+      .map(|part| part.data.as_str().len())
+      .collect::<Vec<_>>()
+  };
+  assert_eq!(sizes(edge - 1), sizes(edge));
+  assert_ne!(sizes(edge), sizes(edge + 1));
+}
+
 /// More tags than the ciphertext has bytes: the body is padded so every
 /// part carries data.
 #[test]

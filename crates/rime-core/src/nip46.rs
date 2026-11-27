@@ -91,6 +91,34 @@ fn validate_id(id: &str) -> Result<()> {
   Ok(())
 }
 
+/// Validated wire fields before method interpretation.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BindingRequest {
+  pub id: String,
+  pub method: String,
+  pub params: Vec<String>,
+}
+
+pub(crate) fn binding_request(text: &str) -> Result<BindingRequest> {
+  let invalid = || Error::Policy("invalid NIP-46 binding request");
+  if text.len() > MAX_PLAINTEXT {
+    return Err(invalid());
+  }
+  if !text.trim_start().starts_with('{') {
+    return Err(invalid());
+  }
+  let request: BindingRequest = serde_json::from_str(text).map_err(|_| invalid())?;
+  validate_id(&request.id)?;
+  if request.method.is_empty()
+    || request.method.len() > MAX_METHOD_BYTES
+    || request.params.len() > 4
+  {
+    return Err(invalid());
+  }
+  Ok(request)
+}
+
 fn object(text: &str, max_bytes: usize) -> Result<Map<String, Value>> {
   if text.len() > max_bytes {
     return Err(Error::Policy("NIP-46 JSON exceeds the length limit"));

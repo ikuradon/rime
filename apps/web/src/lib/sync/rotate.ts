@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies -- rotation coordinates the verified log and checkpoint upload
 import {
   MAX_EPOCH_WRAPS_PER_REQUEST,
   type DeviceList,
@@ -7,10 +8,25 @@ import {
 } from "@rime/api-types";
 import { devices } from "../account/devices.ts";
 import { ApiFailure } from "../api/error.ts";
-import { checkpointState } from "./checkpoint.ts";
+import { Jobs } from "../signer/jobs.ts";
+import {
+  checkpointBudget,
+  checkpointFixedBytes,
+  checkpointMemberBytes,
+  fitCheckpoint,
+  provisionalFixedBytes,
+} from "./checkpoint-capacity.ts";
+import { writableCheckpointVersion } from "./checkpoint.ts";
 import { RequestError } from "./failure.ts";
 import { sameHead, type Reader } from "./read.ts";
-import { carriedIndex, carriedRequests, provisionalId, withoutSecret } from "./state.ts";
+import { reconcileForCheckpoint } from "./reconcile.ts";
+import {
+  carriedApprovalIndex,
+  carriedIndex,
+  carriedRequests,
+  provisionalId,
+  withoutSecret,
+} from "./state.ts";
 import type { Candidate, CandidateLog, LocalLog, LogStore } from "./store.ts";
 import type { RotateResult } from "./types.ts";
 import { encodeLogRecord, invariant, u64 } from "./wire.ts";
@@ -23,6 +39,7 @@ export async function rotate(
   grant?: Uint8Array,
 ): Promise<RotateResult> {
   invariant(u64(version) && row.epoch >= 0 && row.state !== undefined);
+  const checkpointVersion = writableCheckpointVersion(reader.api.protocol, row);
   const previous = await store.readCandidate();
   const saved = previous?.candidate;
   if (
@@ -37,6 +54,7 @@ export async function rotate(
   let log: CandidateLog | undefined = previous;
   if (
     candidate === undefined ||
+    (candidate.checkpointVersion ?? 2) !== checkpointVersion ||
     !sameHead(candidate.publish.base, row.head) ||
     candidate.publish.member_version !== version
   ) {
@@ -44,12 +62,11 @@ export async function rotate(
       saved === undefined || saved.publish.candidate === row.checkpoint?.candidate
         ? previous?.invalidated
         : { candidate: saved.publish.candidate, reason: "conflict" as const };
-    candidate = await buildCandidate(reader, row, version, grant);
+    candidate = await buildCandidate(reader, row, version, checkpointVersion, grant);
     log = { candidate, ...(invalidated === undefined ? {} : { invalidated }) };
     if (!(await store.saveCandidate(previous, log)))
       return { result: "conflict", reason: "local_candidate_changed" };
   }
-
   try {
     const head = await upload(reader, candidate);
     return { result: "published", head };
@@ -69,6 +86,7 @@ async function buildCandidate(
   reader: Reader,
   row: LocalLog,
   version: number,
+  checkpointVersion: 2 | 3,
   grant?: Uint8Array,
 ): Promise<Candidate> {
   const { api, wasm, key, accountId } = reader;
@@ -87,7 +105,9 @@ async function buildCandidate(
     candidate: wasm.newCandidate(),
     created_at: now,
   };
-  return sealCandidate(reader, row.epoch + 1, row.state, draft, grant);
+  const state =
+    api.protocol === 2 ? await reconcileForCheckpoint(row.state, new Jobs(api), now) : row.state;
+  return sealCandidate(reader, row.epoch + 1, state, draft, checkpointVersion, grant);
 }
 
 export function memberRoles(list: DeviceList, now: number) {
@@ -105,11 +125,13 @@ export function memberRoles(list: DeviceList, now: number) {
   return { publishers, recoverers };
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- keeps the WASM ownership and clearing paths paired
 function sealCandidate(
   { wasm, accountId, key }: Reader,
   epoch: number,
   state: NonNullable<LocalLog["state"]>,
   draft: Omit<Parameters<SyncWasm["sealCheckpoint"]>[2], "carried_tags">,
+  checkpointVersion: 2 | 3,
   grant: Uint8Array | undefined,
 ): Candidate {
   const keys = wasm.EpochKeys.generate(accountId, BigInt(epoch));
@@ -118,18 +140,27 @@ function sealCandidate(
   let passed = false;
   try {
     const requests = carriedRequests(state, draft.created_at);
-    const carriedTags = [...carriedIndex(keys, requests).keys()];
-    for (const { originSeq, record } of state.pending.values()) {
-      const bytes = encodeLogRecord(record.kind === "decision" ? withoutSecret(record) : record);
+    let budget =
+      checkpointBudget - checkpointFixedBytes - draft.members.length * checkpointMemberBytes;
+    for (const { originSeq, record, version } of state.pending.values()) {
+      const bytes = encodeLogRecord(
+        record.kind === "decision" ? withoutSecret(record) : record,
+        version,
+      );
       try {
+        budget -= provisionalFixedBytes + bytes.length;
         provisional.push(wasm.Provisional.create(BigInt(originSeq), provisionalId(record), bytes));
       } finally {
         bytes.fill(0);
       }
     }
     recovery = grant === undefined ? undefined : parseGrant(wasm, grant);
-    const bytes = checkpointState(state, requests);
+    const bytes = fitCheckpoint(state, requests, checkpointVersion, budget);
     try {
+      const carriedTags = [
+        ...carriedIndex(keys, requests).keys(),
+        ...carriedApprovalIndex(keys, state).keys(),
+      ];
       passed = true;
       const sealed = wasm.sealCheckpoint(
         key,
@@ -140,7 +171,7 @@ function sealCandidate(
         recovery,
       );
       try {
-        return serializedCandidate(sealed, wasm.newCandidate());
+        return serializedCandidate(sealed, wasm.newCandidate(), checkpointVersion);
       } finally {
         sealed.free();
       }
@@ -159,6 +190,7 @@ function sealCandidate(
 function serializedCandidate(
   sealed: ReturnType<SyncWasm["sealCheckpoint"]>,
   opId: string,
+  checkpointVersion: 2 | 3,
 ): Candidate {
   const publish = sealed.publish(opId);
   const wraps = sealed.wraps;
@@ -173,7 +205,12 @@ function serializedCandidate(
     };
     batches.push(JSON.stringify(batch));
   }
-  return { publish, parts: sealed.parts.map((part) => JSON.stringify(part)), wraps: batches };
+  return {
+    checkpointVersion,
+    publish,
+    parts: sealed.parts.map((part) => JSON.stringify(part)),
+    wraps: batches,
+  };
 }
 
 function parseGrant(wasm: SyncWasm, bytes: Uint8Array): ReturnType<SyncWasmGrant> {

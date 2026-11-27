@@ -82,6 +82,7 @@ export function openAccount(
     key,
     db: rt.db,
     anchor: identity.anchor,
+    signerKey: identity.signer.groupKey,
     api,
   });
   return { rt, key, api, accountId, identity, log };

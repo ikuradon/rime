@@ -1526,7 +1526,7 @@ fn seal_inner<R: RngCore + CryptoRng>(
     return Err(Error::Sync("too many carried tags"));
   }
   // Fails early, before anything is encrypted, if the body cannot fit.
-  body_len(members.len(), draft.provisional, draft.state.len(), 0)?;
+  let len = body_len(members.len(), draft.provisional, draft.state.len(), 0)?;
   let wraps = members
     .iter()
     .map(|m| wrap_keys(author, *m, &keys, rng))
@@ -1594,7 +1594,18 @@ fn seal_inner<R: RngCore + CryptoRng>(
   // Every part needs data: when the tags need more parts than the
   // ciphertext has bytes, pad the body (NIP-44's own padding may absorb
   // some of it, so grow until it fits; each round adds at least one byte).
-  let mut pad = 0u32;
+  // The short and extended encrypted length prefixes differ by four bytes.
+  // Fill the bucket that straddles the prefix change with authenticated
+  // inner padding so the public ciphertext size reveals only the bucket.
+  let extended = nip44::EXTENDED_PREFIX_THRESHOLD;
+  let mut pad = if len < extended
+    && nip44::padded_len(u64::try_from(len).map_err(|_| Error::Sync("pad"))?)
+      == u64::try_from(extended).map_err(|_| Error::Sync("pad"))?
+  {
+    u32::try_from(extended - len).map_err(|_| Error::Sync("pad"))?
+  } else {
+    0
+  };
   let mut ciphertext = encrypt(pad, rng)?;
   while ciphertext.len() < tag_parts {
     let missing = u32::try_from(tag_parts - ciphertext.len()).map_err(|_| Error::Sync("pad"))?;

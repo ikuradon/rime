@@ -122,6 +122,7 @@ function fixture(
   };
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- fixture owns the whole process lifetime
 export async function launchDeviceServer(
   inviteCount = 2,
   kitOrigin?: string,
@@ -130,6 +131,7 @@ export async function launchDeviceServer(
       | "RIME_RELAY_URL"
       | "RIME_RELAY_DEV_LOOPBACK_CA_FILE"
       | "RIME_RELAY_ALLOW"
+      | "RIME_JOB_PROTOCOL"
       | "RIME_PUSH_DEV_LOOPBACK_CA_FILE",
       string
     >
