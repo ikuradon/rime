@@ -2340,3 +2340,7 @@ impl crate::wire::Wire for TrustAnchor {
     })
   }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "tests/sync_open_vector.rs"]
+mod open_vector;

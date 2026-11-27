@@ -1,0 +1,261 @@
+import type { EpochPart, SyncEntry, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
+import type { DeviceKey } from "../account/wasm.ts";
+import type { ApiClient } from "../api/index.ts";
+import { readCheckpoint } from "./checkpoint.ts";
+import { verifyCiphertext } from "./ciphertext.ts";
+import { applyRecord, carriedIndex, emptyState, recordTags } from "./state.ts";
+import type { LocalLog } from "./store.ts";
+import type { Checkpoint, OpenedCheckpoint, SyncWasm } from "./wasm.ts";
+import { hex, invariant, readLogRecord, u64 } from "./wire.ts";
+
+export function sameHead(a: SyncHead, b: SyncHead): boolean {
+  return a.seq === b.seq && a.hash === b.hash;
+}
+
+export interface Reader {
+  api: ApiClient;
+  key: DeviceKey;
+  accountId: string;
+  wasm: SyncWasm;
+}
+
+export function firstLocalLog(wasm: SyncWasm, bytes: Uint8Array): LocalLog {
+  const anchor = wasm.TrustAnchor.fromBytes(bytes);
+  try {
+    const head = anchor.head;
+    return {
+      anchor: bytes,
+      head,
+      // With just a pairing anchor, the first applicable record identifies its epoch.
+      epoch: head.seq === 0 ? 0 : -1,
+      members: undefined,
+      wrap: undefined,
+      state: head.seq === 0 ? emptyState() : undefined,
+      entries: new Map(),
+    };
+  } finally {
+    anchor.free();
+  }
+}
+
+export async function readLatest(reader: Reader, row: LocalLog, minimumSeq: number): Promise<void> {
+  invariant(u64(minimumSeq));
+  let advertised = row.head;
+  for (;;) {
+    // Each page is pinned to the verified end of the preceding page.
+    /* oxlint-disable eslint/no-await-in-loop */
+    const page = await reader.api.request<SyncRecords>(
+      "GET",
+      `/v1/sync/records/after/${row.head.seq}`,
+    );
+    invariant(
+      u64(page.head.seq) &&
+        hex(page.head.hash) &&
+        Array.isArray(page.records) &&
+        page.records.length <= 256,
+    );
+    invariant(page.head.seq >= advertised.seq);
+    if (page.head.seq === advertised.seq) invariant(sameHead(page.head, advertised));
+    advertised = page.head;
+    for (const entry of page.records) {
+      invariant(row.head.seq < advertised.seq);
+      await readEntry(reader, row, entry);
+    }
+    if (row.head.seq === advertised.seq) {
+      invariant(sameHead(row.head, advertised) && row.head.seq >= minimumSeq);
+      return;
+    }
+    invariant(page.records.length > 0);
+    /* oxlint-enable eslint/no-await-in-loop */
+  }
+}
+
+async function readEntry(reader: Reader, row: LocalLog, entry: SyncEntry): Promise<void> {
+  switch (entry.kind) {
+    case "record":
+      readRecord(reader, row, entry.record);
+      return;
+    case "checkpoint":
+      await readEpoch(reader, row, entry);
+      return;
+    default:
+      throw new Error("unknown permission log entry");
+  }
+}
+
+function readRecord(
+  reader: Reader,
+  row: LocalLog,
+  record: Extract<SyncEntry, { kind: "record" }>["record"],
+): void {
+  const { wasm, accountId } = reader;
+  const { header } = record;
+  invariant(
+    header.account_id === accountId &&
+      u64(header.epoch) &&
+      u64(header.seq) &&
+      u64(header.created_at),
+  );
+  if (row.epoch !== -1) invariant(header.epoch === row.epoch);
+  const anchor = wasm.TrustAnchor.fromBytes(row.anchor);
+  try {
+    const next = anchor.extend([header], row.members);
+    try {
+      if (row.wrap && row.state && row.members) {
+        openOrdinary(reader, row, record, next.head);
+      } else {
+        verifyCiphertext(record);
+      }
+      row.head = next.head;
+      row.anchor = next.toBytes();
+      row.epoch = header.epoch;
+    } finally {
+      next.free();
+    }
+  } finally {
+    anchor.free();
+  }
+}
+
+function openOrdinary(
+  { wasm, key, accountId }: Reader,
+  row: LocalLog,
+  record: Extract<SyncEntry, { kind: "record" }>["record"],
+  head: SyncHead,
+): void {
+  const { wrap, members, state } = row;
+  invariant(wrap !== undefined && members !== undefined && state !== undefined);
+  const keys = wasm.openWrap(key, accountId, wrap);
+  try {
+    const opened = wasm.openRecord(keys, row.head, members, record);
+    try {
+      const plain = readLogRecord(opened.plaintext);
+      invariant(sameHead(opened.head, head));
+      const tags = recordTags(keys, plain);
+      invariant(equalTags(tags, record.header.unique_tags));
+      applyRecord(state, plain, record.header.seq, record.header.created_at);
+      row.entries.set(record.header.seq, { kind: "record", record: plain, tags });
+    } finally {
+      opened.free();
+    }
+  } finally {
+    keys.free();
+  }
+}
+
+async function readEpoch(
+  reader: Reader,
+  row: LocalLog,
+  { header, checkpoint: info }: Extract<SyncEntry, { kind: "checkpoint" }>,
+): Promise<void> {
+  const { api, wasm, key, accountId } = reader;
+  invariant(
+    header.account_id === accountId &&
+      header.seq === row.head.seq + 1 &&
+      sameHead(info.base, row.head) &&
+      u64(header.epoch) &&
+      header.epoch === info.epoch &&
+      u64(info.member_version),
+  );
+  wasm.checkCheckpointInfo(info);
+  const checkpoint = await fetchCheckpoint(api, header, info);
+  const { wraps } = checkpoint;
+  const anchor = wasm.TrustAnchor.fromBytes(row.anchor);
+  try {
+    const wrap = wraps.find((item) => item.recipient_key === key.publicKey);
+    if (wrap) {
+      const opened = anchor.open(key, checkpoint);
+      try {
+        applyCheckpoint(reader, row, checkpoint, wrap, opened);
+      } finally {
+        opened.free();
+      }
+    } else {
+      // An epoch before pairing can authenticate the history publicly.
+      // A device outside the latest epoch has no usable policy state.
+      const next = anchor.follow(checkpoint);
+      try {
+        row.head = next.head;
+        row.anchor = next.toBytes();
+        row.state = undefined;
+        row.wrap = undefined;
+        row.members = wraps.map((item) => item.recipient_key);
+      } finally {
+        next.free();
+      }
+    }
+    finishEpoch(row, checkpoint);
+  } finally {
+    anchor.free();
+  }
+}
+
+function finishEpoch(row: LocalLog, { info }: Checkpoint): void {
+  // Keep the previous epoch's collision records for in-flight POSTs.
+  const lastCheckpoint = row.checkpoint?.head.seq ?? 0;
+  for (const seq of row.entries.keys()) {
+    if (seq < lastCheckpoint) row.entries.delete(seq);
+  }
+  row.epoch = info.epoch;
+  row.memberVersion = info.member_version;
+  row.checkpoint = { candidate: info.candidate, head: row.head };
+}
+
+async function fetchCheckpoint(
+  api: ApiClient,
+  header: Checkpoint["header"],
+  info: Checkpoint["info"],
+): Promise<Checkpoint> {
+  const endpoint = `/v1/sync/checkpoints/${header.seq}`;
+  const parts: EpochPart[] = [];
+  const window = 8;
+  for (let start = 0; start < info.part_count; start += window) {
+    const length = Math.min(window, info.part_count - start);
+    // Bound concurrent requests on a locked phone.
+    /* oxlint-disable eslint/no-await-in-loop */
+    parts.push(
+      ...(await Promise.all(
+        Array.from({ length }, (_, i) =>
+          api.request<EpochPart>("GET", `${endpoint}/parts/${start + i}`),
+        ),
+      )),
+    );
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  const { wraps } = await api.request<SyncKeyWraps>("GET", `${endpoint}/wraps`);
+  invariant(Array.isArray(wraps) && wraps.length === info.wrap_count);
+
+  return { header, info, parts, wraps };
+}
+
+function applyCheckpoint(
+  { wasm, key, accountId }: Reader,
+  row: LocalLog,
+  { header, info }: Checkpoint,
+  wrap: NonNullable<LocalLog["wrap"]>,
+  opened: OpenedCheckpoint,
+): void {
+  const state = readCheckpoint(opened, info.base);
+  const keys = wasm.openWrap(key, accountId, wrap);
+  try {
+    const requests = carriedIndex(keys, state.requests.values());
+    invariant(equalTags([...requests.keys()].toSorted(), opened.carriedTags.toSorted()));
+    const next = opened.anchor();
+    try {
+      row.head = next.head;
+      row.anchor = next.toBytes();
+    } finally {
+      next.free();
+    }
+    row.entries.set(header.seq, { kind: "checkpoint", head: row.head, requests });
+  } finally {
+    keys.free();
+  }
+  row.state = state;
+  row.wrap = wrap;
+  row.members = opened.members;
+}
+
+function equalTags(first: string[], second: string[]): boolean {
+  return first.length === second.length && first.every((tag, i) => tag === second[i]);
+}
