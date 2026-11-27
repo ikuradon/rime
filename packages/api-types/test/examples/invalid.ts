@@ -26,7 +26,17 @@ const deferNoLease: api.JobStep = { step: "defer" };
 // @ts-expect-error -- the timeout event and signature share must be supplied
 const deferWithoutExpiry: api.JobStep = { step: "defer", lease };
 // @ts-expect-error -- authorization needs the verified log head
-const authorizeWithoutHead: api.JobStep = { step: "authorize", lease };
+const authorizeWithoutHead: api.JobStep = { step: "authorize", lease, member_version: 3 };
+// @ts-expect-error -- a log head alone cannot authenticate membership
+const authorizeWithoutMember: api.JobStep = {
+  step: "authorize",
+  lease,
+  sync_head: { seq: 17, hash: id },
+};
+// @ts-expect-error -- binding needs a separate content digest
+const bindWithoutDigest: api.JobStep = { step: "bind_request", lease, request_key: id };
+// @ts-expect-error -- a deadline is omitted or an integer
+const nullApprovalDeadline: api.JobOutcome = { ...minimal.JobOutcome, approval_deadline: null };
 const deferredNoDeadline: api.JobStepReply = {
   step: "deferred",
   // @ts-expect-error -- the reply needs the effective deadline
@@ -62,6 +72,9 @@ export const invalid = {
   "JobStep.defer_without_lease": deferNoLease,
   "JobStep.defer_without_expiry_response": deferWithoutExpiry,
   "JobStep.authorize_without_head": authorizeWithoutHead,
+  "JobStep.authorize_without_member_version": authorizeWithoutMember,
+  "JobStep.bind_request_without_digest": bindWithoutDigest,
+  "JobOutcome.null_approval_deadline": nullApprovalDeadline,
   "JobStepReply.deferred_without_deadline": deferredNoDeadline,
   "JobOutcome.null_approval": nullApproval,
   "JobStep.sign_user_event_with_event": fullUserEvent,

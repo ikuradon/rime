@@ -72,6 +72,7 @@ export interface JobProgress {
 
 /** `POST /v1/jobs/{job_id}/steps`. */
 export type JobStep =
+  | { step: "bind_request"; lease: LeaseRef; request_key: Hex32; request_digest: Hex32 }
   | {
       step: "defer";
       lease: LeaseRef;
@@ -79,7 +80,13 @@ export type JobStep =
       device_commitment: B64;
       signature_share: B64;
     }
-  | { step: "authorize"; lease: LeaseRef; sync_head: SyncHead }
+  | {
+      step: "authorize";
+      lease: LeaseRef;
+      sync_head: SyncHead;
+      member_version: number;
+      valid_before?: number;
+    }
   | { step: "renew_lease"; lease: LeaseRef }
   | { step: "ecdh_partial"; lease: LeaseRef; peer: Hex32 }
   /** `switch_relays`: subscribe first (at most `MAX_PREPARE_RELAYS`); announce only `ready`. */
@@ -100,6 +107,7 @@ export type JobStep =
 
 /** Answer to a `JobStep`. */
 export type JobStepReply =
+  | { step: "request_bound"; owner_job_id: Hex32; replay_event_id?: Hex32 }
   | { step: "authorized" }
   | { step: "deferred"; approval: ApprovalWait }
   | { step: "renew_lease"; lease: Lease }
@@ -194,6 +202,8 @@ export interface JobOutcome {
   lease_expires_at?: number;
   /** Present while awaiting approval or processing an approved job. */
   approval?: ApprovalWait;
+  /** Effective approval deadline when the timeout response was selected. */
+  approval_deadline?: number;
   /** Fence that produced the selected response, for encrypted history. */
   response_fence?: number;
   user_signature?: UserSignature;

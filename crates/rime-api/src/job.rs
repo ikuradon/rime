@@ -179,6 +179,15 @@ pub struct JobProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobStep {
+  /// Bind a decrypted request to its single response owner before acting.
+  BindRequest {
+    /// Current lease.
+    lease: LeaseRef,
+    /// Keyed digest of the request identity, stable across outer events.
+    request_key: Hex32,
+    /// Separately keyed digest of the validated request body.
+    request_digest: Hex32,
+  },
   /// Seal a signed timeout response, then end the lease and wait for approval.
   Defer {
     /// Current lease.
@@ -190,12 +199,21 @@ pub enum JobStep {
     /// Device signature share for the timeout response.
     signature_share: B64,
   },
-  /// Bind the verified permission-log head to this lease before its next effect.
+  /// Bind the verified log head and membership to this lease before its next effect.
   Authorize {
     /// Current lease.
     lease: LeaseRef,
     /// Exact verified account log head.
     sync_head: SyncHead,
+    /// Membership version of the verified epoch.
+    member_version: u64,
+    /// Exclusive upper bound in Unix seconds for effects using a recent approval.
+    #[serde(
+      default,
+      skip_serializing_if = "Option::is_none",
+      deserialize_with = "crate::encoding::no_null"
+    )]
+    valid_before: Option<u64>,
   },
   /// Extend the lease while actively processing.
   RenewLease {
@@ -260,6 +278,18 @@ pub enum JobStep {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobStepReply {
+  /// Ownership of the request, or the only response a follower can republish.
+  RequestBound {
+    /// The job that chooses the response for this request identity.
+    owner_job_id: Hex32,
+    /// Previously selected event, available to a follower for gated republication.
+    #[serde(
+      default,
+      skip_serializing_if = "Option::is_none",
+      deserialize_with = "crate::encoding::no_null"
+    )]
+    replay_event_id: Option<Hex32>,
+  },
   /// The head is bound to the lease. The next operation checks it again.
   Authorized {},
   /// The shared approval wait is established and the lease has ended.
@@ -517,6 +547,13 @@ pub struct JobOutcome {
     deserialize_with = "crate::encoding::no_null"
   )]
   pub approval: Option<ApprovalWait>,
+  /// Effective approval deadline, retained in `expired_with_response`.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub approval_deadline: Option<u64>,
   /// Fence that produced the selected response, for encrypted history.
   #[serde(
     default,

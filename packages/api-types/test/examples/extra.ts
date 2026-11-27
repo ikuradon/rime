@@ -16,12 +16,23 @@ export const extra = {
     record: single.AppendSyncRecord.record,
   } satisfies api.AppendSyncRecord,
   ApprovalWait: approval,
+  "JobStep.authorize_minimal": {
+    step: "authorize",
+    lease,
+    sync_head: { seq: 17, hash: id },
+    member_version: 3,
+  } satisfies api.JobStep,
+  "JobStepReply.request_bound_minimal": {
+    step: "request_bound",
+    owner_job_id: id,
+  } satisfies api.JobStepReply,
   // The §11 maximal shape checks optional fields. The live state below checks their combination.
   JobOutcome: {
     job_id: id,
     state: "open",
     lease_expires_at: 1_790_000_030,
     approval,
+    approval_deadline: approval.deadline,
     response_fence: lease.fence,
     user_signature: { event_id: id, sig },
     response_event_id: id,
@@ -43,6 +54,7 @@ export const extra = {
   "JobOutcome.expired_with_response": {
     job_id: id,
     state: "expired_with_response",
+    approval_deadline: approval.deadline,
     response_fence: approval.fence,
     response_event_id: id,
     session_applied: false,

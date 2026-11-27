@@ -189,6 +189,8 @@ fn singles(c: &mut Checker) {
   c.parse::<JobOutcome>("JobOutcome.awaiting_approval.json");
   c.parse::<JobOutcome>("JobOutcome.resuming_approval.json");
   c.parse::<JobOutcome>("JobOutcome.expired_with_response.json");
+  c.parse::<JobStep>("JobStep.authorize_minimal.json");
+  c.parse::<JobStepReply>("JobStepReply.request_bound_minimal.json");
   c.both::<AppendSyncRecord>("AppendSyncRecord");
   c.single::<SyncRecords>("SyncRecords");
   c.single::<SyncKeyWraps>("SyncKeyWraps");
@@ -231,6 +233,7 @@ fn unions(c: &mut Checker) {
   });
   c.union("EnrollmentReply", tags, tag_of);
   let (tags, tag_of) = variants!(JobStep {
+    BindRequest => "bind_request",
     Defer => "defer",
     Authorize => "authorize",
     RenewLease => "renew_lease",
@@ -241,6 +244,7 @@ fn unions(c: &mut Checker) {
   });
   c.union("JobStep", tags, tag_of);
   let (tags, tag_of) = variants!(JobStepReply {
+    RequestBound => "request_bound",
     Authorized => "authorized",
     Deferred => "deferred",
     RenewLease => "renew_lease",

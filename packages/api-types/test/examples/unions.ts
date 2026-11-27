@@ -74,6 +74,7 @@ export const unions = {
     cancelled: { step: "cancelled" },
   } satisfies Variants<api.EnrollmentReply, "step">,
   JobStep: {
+    bind_request: { step: "bind_request", lease, request_key: k1, request_digest: k3 },
     defer: {
       step: "defer",
       lease,
@@ -81,7 +82,13 @@ export const unions = {
       device_commitment: blob,
       signature_share: blob,
     },
-    authorize: { step: "authorize", lease, sync_head: { seq: 17, hash: id } },
+    authorize: {
+      step: "authorize",
+      lease,
+      sync_head: { seq: 17, hash: id },
+      member_version: 3,
+      valid_before: 1_790_000_300,
+    },
     renew_lease: { step: "renew_lease", lease },
     ecdh_partial: { step: "ecdh_partial", lease, peer: k3 },
     republish: { step: "republish", lease, response_event_id: id },
@@ -99,6 +106,7 @@ export const unions = {
     },
   } satisfies Variants<api.JobStep, "step">,
   JobStepReply: {
+    request_bound: { step: "request_bound", owner_job_id: k1, replay_event_id: id },
     authorized: { step: "authorized" },
     deferred: { step: "deferred", approval },
     renew_lease: {

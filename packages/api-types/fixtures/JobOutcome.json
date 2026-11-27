@@ -6,6 +6,7 @@
     "fence": 2,
     "deadline": 1790000300
   },
+  "approval_deadline": 1790000300,
   "response_fence": 2,
   "user_signature": {
     "event_id": "4444444444444444444444444444444444444444444444444444444444444444",
