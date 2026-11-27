@@ -1030,7 +1030,7 @@ sequenceDiagram
   エラー応答する。`displayHash` は RFC 8785 の canonical JSON を SHA-256 でハッシュしたもの。端末の言語や kind の
   翻訳はハッシュに入れず、表示対象の値と順序を固定する。平文 v2 の未検証名は確認で別に表示し、通知に転記しない。v3 の通知は 5.3 に従う。
 - `validUntilMax` は初回 defer 前の claim の締め切り + 3600 秒、再 defer では延長済みの締め切り。回収に使う上限で、
-  現在の待ちの確認や利用者の入力を受け付ける期限には outcome を使う。
+  現在の待ちの確認や利用者の入力を受け付ける期限には outcome を使う。版 3 の接続の束縛は 5.8 に従う。
 - `permissionsV2 = { signKinds: number[], legacyKindRanges?: { from, to }[], crypto: { method, peer }[] }`。
   kind と method+peer は重複なし、順序は数値／辞書順。署名 kind の単発の「今後自動」は 1 個だけ加算。暗号は
   5.1 の 4 メソッドと相手の鍵を 1 組だけ加算（自分も A の鍵を入れるので A の移管後は自動とならない）。
@@ -1223,7 +1223,7 @@ sequenceDiagram
 - **ジョブの外の設定**: `POST /v1/sessions`（承認のし直し・block の解除）、`POST /v1/sessions/end`（`logout`・`block`）、
   `GET /v1/sessions`（`ClientSessionList`: アカウントの全行。ほかの端末や失効した端末が変えた行も、最後に変えた端末つきで
   見直して整理できる）。どれも端末鍵で署名した要求（4.1）で、作成・変更は `op_id` の規則に従う。同じ状態への変更は何も
-  変えず今の行を返す。
+  変えず今の行を返す。API 版 3 の known→known の再承認（5.6）は世代を進める。
 - **認可**: 送れるのはそのアカウントの**現役の端末だけ**（登録中・失効猶予中のキット・失効した端末は `forbidden`）。
   `account_id` は認証した端末のアカウントと一致しなければ `forbidden`。行は `(B, C)` ごとで、ある端末の通知はほかの
   アカウントの行に触れない（同じ公開鍵の C がほかのアカウントで既知になることはない）。失効した端末が前に変えた行は残り、
@@ -1931,6 +1931,13 @@ S2 の照合・判断の追記は短い SW ロック内で行い、利用者を�
   照合し直し、別の世代に変更しない。投影と L17 は、この記録をその接続の許可と未履行の要求にだけ適用する。
   記録より先に仮記録があり、後から接続の成功が判明しても、新しい接続の世代に古い切断は効かない。
   block の優先規則は 4.4.7 に従う。
+- **接続を証明できない旧 known 行の切断**。再承認が必要な行にも「切断」を出す。現役端末が認証済みの一覧で見た
+  `(B,C,G)`（`G` はその known 行の世代）を対象にする。追記前に最新ログと行を取り直し、同じ known 行が存続する
+  場合に、`restrict.logout` の `target: { kind: "legacy_row", signerKey: B, sessionGeneration: G }` を同じ条件付き
+  追記で記録する。接続を証明する `activationId` は要求せず、権限を付与する操作は行わない。後から G の接続の
+  確定記録を得ても G にだけ終了を適用する。G より新しい接続には投影・L17 のどちらでも効かない。
+  元の `expected_generation: G` と同じ `op_id` で既存の終了 API を送り、再開・競合・block の扱いは通常の切断と同じ。
+  追記前に行が変わっていた場合は一覧を更新し、追記後に新世代になった場合はその世代に追送しない。
 - 追記後は元の `expected_generation` と `op_id` で `POST /v1/sessions/end` を送る。操作は固有タグ
   `H_tag("client-logout" ‖ op_id)` で一回だけ追記し、同じ ID の再送では対象と記録内容を照合する。中断時は
   実行した端末が保存済みの本文を同じ `op_id` で送る。別の現役端末はログ／checkpoint の未照合操作から対象を復元し、
@@ -1990,7 +1997,8 @@ S2 の照合・判断の追記は短い SW ロック内で行い、利用者を�
   `store_identity` を `store_identity_v3` に変更する。旧バイナリは既存の適用済み migration を繰り返さず、起動時の
   旧名への照会に失敗する。版 3 対応の入口は新旧の名前・最低版・store ID の対応を検査する。
   次の主 DB 取引で同じ切替 ID・版を記録し、両方を照合して
-  から受付を開く。切替が中断しても最低版は戻さず、同じ切替 ID で照合を再開する。起動・復元コマンドは
+  から受付を開く。開く前に現存する旧セッション行の世代と状態も副 DB に控え、旧行の切断を含む 5.6 の照合に使う。
+  切替が中断しても最低版は戻さず、同じ切替 ID で照合を再開する。起動・復元コマンドは
   `local.db` の最低版を入口で照合し、版 1/2 での起動は受付前に拒否する。4.4.5.4 の最初の束縛に対する shared 専用の
   印と既存の intent を維持する。古い主 DB は版 3 対応のセーフモードでだけ開き、最低版を保持して復元を確認する。
   `local.db` が欠落、別ストア、最低版を照合不能なら起動・署名・追記を止める。主 DB の印の欠落から旧版の利用を許可しない。
@@ -2002,17 +2010,20 @@ S2 の照合・判断の追記は短い SW ロック内で行い、利用者を�
   費やせる checkpoint の増分は 1 MiB とし、追加許可と d の予約の時点で正規 JSON への展開サイズも照合する。
   新しい枠が取れない場合は今回だけ確認でき、既存の許可・所有先・未期限の予約は追い出さない。
 
-| v3 の種類                             | 追加の値                                                                           | 一意性・有効化                                                                                              |
-| ------------------------------------- | ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `approve_session` と接続の `decision` | `clientMetadata: {name,host}` または null、展開した署名・暗号・スコープの許可      | 既存の接続確定条件と同じ。接続でメタデータを保存する                                                        |
-| `decision` と `restrict`              | `grant.scope`／`revoke_scope.scope`、自動署名の場合 `autoSign: {kind, reservedAt}` | 既存の要求タグ。grant は成功で確定、取消は先に効く。初回 d の予約は後続の `decision` が最新 head で照合する |
-| `approval_pending`・`job_history`     | `display` に無害化した `clientMetadata` と確認種別・対象（下記）を追加             | 既存のタグ・fence・応答 ID・表示 digest の規則。v3 の表示で初めて出した値だけを v3 の digest に入れる       |
-| `security_event`                      | `source, event, occurredAt`。種別ごとの主体と対象は下記                            | `H_tag("security-event" ‖ sourceId)`。source と状態を検証できる場合だけ記録する                             |
-| `confirm_session`・接続の確定         | `sessionGeneration, activationId`                                                  | 5.6 のサーバ成功と元の仮記録に結び付ける                                                                    |
-| `restrict.logout`・ジョブの logout    | `target: { signerKey, sessionGeneration, activationId }`。C は既存の client        | 5.6 の対象だけに適用する                                                                                    |
-| `logout_settled`                      | `operationId, result: ended\|superseded`                                           | `H_tag("client-logout-settled" ‖ operationId)`。サーバ行の照合で未確定の追送を終える                        |
-| `security_gap`                        | `fromCursor, throughCursor, reason: retention\|unresolved_restore`                 | `H_tag("security-gap" ‖ u64be(fromCursor) ‖ u64be(throughCursor))`                                          |
-| `security_cursor`                     | `throughCursor`                                                                    | `H_tag("security-cursor" ‖ u64be(throughCursor))`。照合済み範囲内で最大値を使う                             |
+| v3 の種類                             | 追加の値                                                                                                                                                                  | 一意性・有効化                                                                                              |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `approve_session` と接続の `decision` | `clientMetadata: {name,host}` または null、展開した署名・暗号・スコープの許可                                                                                             | 既存の接続確定条件と同じ。接続でメタデータを保存する                                                        |
+| `decision` と `restrict`              | `grant.scope`／`revoke_scope.scope`、自動署名の場合 `autoSign: {kind, reservedAt}`                                                                                        | 既存の要求タグ。grant は成功で確定、取消は先に効く。初回 d の予約は後続の `decision` が最新 head で照合する |
+| `approval_pending`・`job_history`     | `display` に無害化した `clientMetadata` と確認種別・対象（下記）を追加                                                                                                    | 既存のタグ・fence・応答 ID・表示 digest の規則。v3 の表示で初めて出した値だけを v3 の digest に入れる       |
+| `approval_pending`・`approval_choice` | `sessionBinding`                                                                                                                                                          | 元の待ちと判断の接続を照合。再取得したリースで置き換えない                                                  |
+| `decision`                            | `sessionBinding`、共有承認では `approvalSource.sessionBinding`、短時間許可では `onceSource.sessionBinding` と `onceSource.authorizedSession`                              | 通常操作の判断と成功再公開の照合に使う。元の承認／短時間許可の束縛も保持                                    |
+| `approval_once`                       | `sessionBinding, authorizedSession`                                                                                                                                       | 元の成功・現在の接続・期限を照合した場合だけ有効                                                            |
+| `security_event`                      | `source, event, occurredAt`。種別ごとの主体と対象は下記                                                                                                                   | `H_tag("security-event" ‖ sourceId)`。source と状態を検証できる場合だけ記録する                             |
+| `confirm_session`・接続の確定         | `sessionGeneration, activationId`                                                                                                                                         | 5.6 のサーバ成功と元の仮記録に結び付ける                                                                    |
+| `restrict.logout`・ジョブの logout    | 通常は `target: { kind: "active", signerKey, sessionGeneration, activationId }`、旧行は `target: { kind: "legacy_row", signerKey, sessionGeneration }`。C は既存の client | 5.6 の対象だけに適用する                                                                                    |
+| `logout_settled`                      | `operationId, result: ended\|superseded`                                                                                                                                  | `H_tag("client-logout-settled" ‖ operationId)`。サーバ行の照合で未確定の追送を終える                        |
+| `security_gap`                        | `fromCursor, throughCursor, reason: retention\|unresolved_restore`                                                                                                        | `H_tag("security-gap" ‖ u64be(fromCursor) ‖ u64be(throughCursor))`                                          |
+| `security_cursor`                     | `throughCursor`                                                                                                                                                           | `H_tag("security-cursor" ‖ u64be(throughCursor))`。照合済み範囲内で最大値を使う                             |
 
 - L17 の狭める変更には、要求から再計算したスコープの取り消し、d の競合、セッションの終了を含める。
   他スコープの許可で代用しない。短時間の同一操作の許可でも、実名義・対象・時刻の必須検査は再実行する。
@@ -2070,6 +2081,43 @@ S2 の照合・判断の追記は短い SW ロック内で行い、利用者を�
   権限、未解決の候補、重複防止、最新利用日時、取り込み位置は優先して保持。既に照合した端末の履歴はその端末に残し、
   旧世代鍵で読める範囲は追加で取り込める。
 
+#### 版 3 の共有承認と短時間許可の接続境界
+
+- 受信ジョブを最初に確認に回す SW は、最新ログと claim により照合した接続を `sessionBinding` として
+  `approval_pending` に固定する。通常の接続済み操作は
+  `{ kind: "active", signerKey, client, sessionGeneration, activationId }`。
+  新しく接続を始める `connect` は `{ kind: "begin", signerKey, client, baseGeneration }` で開始前の世代に固定する
+  （行なしは 5.6 の claim の基準）。既存の接続があれば同じ基準世代の切断も L17 で検査する。
+  どちらもアカウントの権限ログに属する。メンバー・権限ログの世代と接続の世代は独立して照合する。
+- `approval_choice` は同じ束縛を持つ。ページが保存する入力にも待ち fence・表示 digest とともに束縛を含め、
+  SW が元の pending と一致する場合だけ追記する。投影・採用・再 claim の前に最新ログとサーバ行を照合し、リースを
+  取得した直後と restart・`authorize` の前に、そのリースの世代も元の束縛と照合する。共有判断を使う
+  `decision.approvalSource` は元の束縛をコピーし、
+  決定済みの場合も元の値に照合する。再 claim で得た新しい世代から元の束縛を補ったり書き換えたりしない。
+  SW は完全な接続識別を確かめる。writer はリースの世代を現行世代と照合し、authorize と各副作用の確定点で再検査する
+  （署名は T1 と T2）。新しい接続の承認では、開始前の世代を `begin` の確定条件に使う。
+  署名・接続の成功に使う decision は接続の束縛が必須。接続に結び付けられない要求を拒否する記録には束縛を付けない。
+- 古い pending が現行接続と一致しないときはフォームを閉じ、新しい接続へ choice を引き継がない。
+  4.4.5.2 に従い、decision 確定前なら現ポリシーで拒否するか、現在の接続に束縛した新 fence で改めて確認する。
+  既存の締め切りと一つの代表ジョブを維持する。decision 確定後の未履行の旧許可は `permission_changed` の暗号化
+  エラーへ進む。その応答には現在のリースと最新 head・メンバーを使い、旧許可の正の効果は確定しない。
+  同じ要求 ID の代表が既に終端なら 4.4.4.1 に従う。接続世代を証明できない v2 の pending・choice・decision は
+  版 3 の新しいリースで補わず、同じ確定点の規則を適用する。
+- **5 分の再送許可**。4.4.5.3 に加えて、`approval_once` は元の束縛と再利用先の
+  `authorizedSession`（active と同じ形）を持つ。通常操作では両方が承認時の接続を指す。元の要求が実際に接続を
+  始める `connect` なら、元の束縛は開始前、再利用先は元ジョブが `session_applied` で成功した接続
+  （`baseGeneration + 1`、元のジョブ ID が `activationId`）。成功が照合されるまでその候補は使えない。
+  新しい要求 ID の照合と各効果の確定前に、再利用先が現行の接続と完全一致することを要求する。
+  `decision.onceSource` に元の束縛と再利用先を残し、再開・引き継ぎでも変えない。異なる接続や証拠のない旧許可は、
+  decision 前なら短時間許可を使わず通常判断、確定後なら接続の変更として 4.4.5.2 の `permission_changed`。
+  同じ接続で期限だけ過ぎた場合は従来の `approval_expired` を使う。接続の再送で新しい begin や secret 消費は行わない。
+- **同じ ID の再公開**。4.4.4.1 の正常な応答の再公開では、元の成功に記録した接続を現行と照合する。
+  通常操作は元の decision が示す接続、接続成功の応答は実際に確定した接続、短時間許可での再送の応答は
+  `onceSource.authorizedSession` を使う。別の接続や照合不能なら、追随ジョブは成功を再公開せず閉じる。
+  代表・選択済み応答を差し替えず別のエラーも作らない。既存 outbox の送信再試行と、保存済みの期限切れエラーの
+  同一イベントの再公開は 4.4.4.1 の規則を維持する。checkpoint v4 は元の束縛と再利用先、必要な確定済み接続の
+  識別を、保持中の pending・choice・decision・approval_once・応答の照合要約に引き継ぐ。
+
 ### 5.9 実装の順序と受け入れ試験
 
 | 実装 PR の単位                   | 試験で固定すること                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -2086,6 +2134,20 @@ S2 の照合・判断の追記は短い SW ロック内で行い、利用者を�
   停止後に B の仮記録を確定する場合も試す。追記直後に A を停止して同じ op_id を A と別端末から再送する。
   元世代だけが停止し、新世代が適用された場合は接続中へ収束すること。先に HTTP で切断が勝てば B の古い開始が
   失敗すること。行の整理後の再接続、古い主 DB への復元、Relay 変更、遅れた client logout、block との競合も試す。
+- **共有承認と接続の変更**。G で待ちを作り、choice 前／共有 choice 後／decision 後／署名 T1 後の各点で、別端末が
+  切断し同じ C を再接続する場合と、known→known で再承認する場合を試す。新世代のリースを再取得しても旧 choice で
+  成功しないこと。決定前の新 fence では新しい入力が必要で、決定後は `permission_changed`、T1 後に旧署名が
+  確定しないこと。表示時と異なる束縛の入力、SW 停止・別端末での再開、checkpoint v4 からの再開も試す。
+  接続を始める `connect` の待ちで別の接続が先に確定する場合と、版 2 の束縛を証明できない待ち・判断から
+  新リースだけで成功しないことも試す。
+- **5 分の再送と再公開**。G の元の成功に対し、期限内の同内容・新 ID が G で短時間許可になることと、切断・再接続後
+  または設定からの再承認後は通常判断に戻ることを確認する。短時間許可の decision 確定後・副作用前に世代が変われば
+  `permission_changed`。新規 `connect` の再送は元の結果が確定した世代でのみ許可し、別接続では無効。
+  同 ID の追随で旧接続の成功を再公開せず、新しい応答も作らないことと、既存 outbox・期限切れイベントの扱いを確認する。
+- **移行後の旧 known 行**。版 2 の旧行を引き継ぎ、接続の証明がないアプリの切断を選ぶ。再承認や権限追加を一度も
+  行わずその行だけ `logged_out` になること。追記直後に停止し別端末が同じ `op_id` で引き継げること。
+  旧行の確定記録が遅れて揃っても G は復活しないこと、別端末が新しい接続を先に確定した場合や復元後には古い切断が
+  新世代に効かないことを確認する。
 - **監査の復元**。端末墓標を副 DB に書いた直後・主 DB の失効未反映で停止する。即時失効の時刻を保存し、一回だけ
   表示すること。猶予の期限後に処理を再開しても期限時刻を使うこと。移管の commit 前後で停止し、両側の事実が
   同じ元時刻・ID で一回だけ載るか、証拠喪失時は欠落が表示されること。フィードを取り込んだあとに古い主 DB を
