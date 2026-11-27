@@ -102,6 +102,11 @@ describe("a service worker that stops", () => {
       expect(controller.state).toMatchObject({ phase: "ready", via: "page" });
     });
     expect(taken).toEqual(["page"]);
+    // ロックを取ったあとに、SW が送った同じジョブの通知が遅れて届いても、ページの処理は変わらない。
+    channel.emit({ type: "approval.closed", accountId, jobId, reason: "unknown" });
+    channel.emit({ type: "approval.accepted", accountId, jobId });
+    channel.emit({ type: "approval.pending", request });
+    expect(controller.state).toMatchObject({ phase: "ready", via: "page" });
     controller.decide({ kind: "deny" });
     await running;
     expect(states.at(-1)).toEqual({ phase: "done", decision: "finished" });
@@ -184,6 +189,28 @@ describe("leaving while the signer is still claiming", () => {
 });
 
 describe("leaving or timing out while the signer is still claiming", () => {
+  test("a deadline reached during the claim is shown as expired even when the reject propagates", async () => {
+    const clock = { now: 1000 };
+    let enter: (() => void) | undefined;
+    const gate = new Promise<void>((open) => {
+      enter = open;
+    });
+    const { controller } = setup({
+      held: false,
+      now: () => clock.now,
+      takeOver: async (approve) => {
+        await gate;
+        await approve(request, new AbortController().signal);
+        return "completed";
+      },
+    });
+    const running = controller.start();
+    clock.now = request.deadline + 1;
+    enter?.();
+    await running; // approve の reject を投げ直す（署名器と同じ）
+    expect(controller.state).toEqual({ phase: "closed", reason: "expired" });
+  });
+
   test("an approve that starts after the deadline is rejected too", async () => {
     const clock = { now: 1000 };
     const outcomes: string[] = [];

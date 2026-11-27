@@ -50,6 +50,8 @@ export class ConfirmController {
   /** 署名器から得た期限があればそれと URL の期限の早いほう。 */
   private deadline: number;
   private stopped = false;
+  /** ページが排他ロックを取った。以後は SW の通知で状態を変えず、署名器の結果で確定する。 */
+  private owner = false;
   private resolveLocal: ((approval: Approval) => void) | undefined;
   private rejectLocal: ((reason: Error) => void) | undefined;
   private wake: (() => void) | undefined;
@@ -100,6 +102,7 @@ export class ConfirmController {
             await this.workerWait();
           } else {
             ran = true;
+            this.owner = true;
             await this.runHere();
           }
         },
@@ -145,7 +148,7 @@ export class ConfirmController {
 
   private receive(data: unknown): void {
     const message = parseApprovalMessage(data, this.ids());
-    if (message === null || this.stopped) return;
+    if (message === null || this.stopped || this.owner) return;
     if (message.type === "approval.pending") {
       if (this.state.phase !== "looking") return;
       this.deadline = Math.min(this.query.deadline, message.request.deadline);
@@ -167,8 +170,14 @@ export class ConfirmController {
       new Promise<Approval>((resolve, reject) => {
         // claim や復号の待ちの間に、画面を離れた・締め切りが過ぎたなら、待ちを作らず署名器に戻す。
         const deadline = Math.min(this.query.deadline, notice.deadline);
-        if (this.stopped || this.deps.now() >= deadline) {
-          reject(new Error(this.stopped ? "left" : "expired"));
+        if (this.stopped) {
+          reject(new Error("left"));
+          return;
+        }
+        if (this.deps.now() >= deadline) {
+          // 期限に達してから始まった待ちは作らず、画面には「期限切れ」を出す（reject の例外で上書きしない）。
+          this.set({ phase: "closed", reason: "expired" });
+          reject(new Error("expired"));
           return;
         }
         this.resolveLocal = resolve;
