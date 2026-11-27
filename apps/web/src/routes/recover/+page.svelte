@@ -138,7 +138,9 @@
   {/if}
   {#if framed}
     <p role="alert">復旧ページは埋め込み表示では利用できません。新しいタブで開いてください。</p>
-    <p><a href={resolve("/recover")} target="_blank" rel="noopener">復旧ページを開く</a></p>
+    <p>
+      <a href={resolve("/recover")} target="_blank" rel="noopener noreferrer">復旧ページを開く</a>
+    </p>
   {:else if done}
     <p role="status">このブラウザを復旧しました。</p>
     <p><a href={resolve("/")}>Rime を開く</a></p>
