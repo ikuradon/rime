@@ -1,6 +1,6 @@
 export * from "./initial.ts";
 export { accountReady, devices } from "./devices.ts";
-export { createAccount } from "./registration.ts";
+export { createAccount, rememberDevice } from "./registration.ts";
 export * from "./kit.ts";
 export { openCurrentDevice, pendingEnrollments } from "./pairing-state.ts";
 export * from "./recipient.ts";

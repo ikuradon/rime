@@ -57,6 +57,11 @@ export class InitialEnrollment {
     return this.ticket?.enrollment_id;
   }
 
+  /** 登録を始めて ID を得る（再送しても同じ）。画面が ID を先に保存して、再読み込みのあとに状態を取り直せるようにする。 */
+  begin(): Promise<EnrollmentTicket> {
+    return this.getTicket();
+  }
+
   async activate(nsec?: string): Promise<ActivePair> {
     if (this.running) throw new ApiFailure("conflict");
     if (this.abandoned) throw new ApiFailure("enrollment_closed");

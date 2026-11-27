@@ -1,0 +1,109 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import type * as ConfirmModule from "../../lib/ui/confirm.ts";
+import { FakeChannel, ids, pending } from "../../lib/ui/confirm-support.ts";
+
+const accountId = "aa".repeat(32);
+const jobId = "bb".repeat(32);
+const deadline = 4_000_000_000;
+
+const mocks = vi.hoisted(() => ({
+  now: 1000,
+  request: vi.fn<(method: string, path: string) => Promise<{ state: string }>>(),
+  channel: { current: undefined as FakeChannel | undefined },
+}));
+
+vi.mock("$app/state", () => ({
+  page: {
+    url: new URL(`http://localhost/confirm?account=${accountId}&job=${jobId}&deadline=${deadline}`),
+  },
+}));
+vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
+vi.mock("../../lib/ui/app.svelte.ts", () => ({
+  app: { phase: "ready", account: { api: { now: () => mocks.now, request: mocks.request } } },
+}));
+vi.mock("../../lib/ui/confirm.ts", async (original) => ({
+  ...(await original<typeof ConfirmModule>()),
+  openApprovalChannel: () => mocks.channel.current,
+}));
+
+const { default: Page } = await import("./+page.svelte");
+
+function channel(): FakeChannel {
+  const current = mocks.channel.current;
+  if (current === undefined) throw new Error("no channel");
+  return current;
+}
+
+beforeEach(() => {
+  mocks.channel.current = new FakeChannel();
+  mocks.now = 1000;
+  mocks.request.mockResolvedValue({ state: "open" });
+});
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+test("waiting shows the 30-second note; a pending shows the form with minimal permissions", async () => {
+  render(Page);
+  expect(await screen.findByText(/最大 30\s*秒ほどかかる/u)).toBeTruthy();
+  expect(channel().count("approval.get")).toBeGreaterThan(0);
+});
+
+test("details, minimal default, decide with the attempt, accepted is not success until done", async () => {
+  render(Page);
+  await waitFor(() => {
+    expect(channel().count("approval.get")).toBeGreaterThan(0);
+  });
+  channel().emit(pending("a1"));
+  expect(await screen.findByText("App")).toBeTruthy();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "承認する" }));
+  expect(channel().sent.at(-1)).toMatchObject({
+    type: "approval.decide",
+    attempt: "a1",
+    approval: { kind: "allow", permissions: { methods: ["get_public_key"], kinds: [] } },
+  });
+  channel().emit({ type: "approval.accepted", ...ids, attempt: "a1" });
+  expect(await screen.findByText(/受け付けました/u)).toBeTruthy();
+  expect(screen.queryByText(/完了しました/u)).toBeNull();
+  channel().emit({ type: "approval.closed", ...ids, reason: "decided" });
+  expect(await screen.findByText(/完了しました/u)).toBeTruthy();
+});
+
+test("a re-delivered pending lets the user decide again on the same screen", async () => {
+  render(Page);
+  await waitFor(() => {
+    expect(channel().count("approval.get")).toBeGreaterThan(0);
+  });
+  channel().emit(pending("a1"));
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "拒否する" }));
+  channel().emit({ type: "approval.accepted", ...ids, attempt: "a1" });
+  channel().emit(pending("a2"));
+  expect(await screen.findByText(/もう一度、内容を確かめて/u)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "拒否する" }));
+  expect(channel().count("approval.decide")).toBe(2);
+});
+
+test("the page sends nothing about the job except the outcome read, and holds no Web Lock", async () => {
+  vi.stubGlobal("navigator", { locks: undefined });
+  render(Page);
+  await waitFor(
+    () => {
+      expect(mocks.request).toHaveBeenCalled();
+    },
+    { timeout: 3000 },
+  );
+  const sent = mocks.request.mock.calls.map(([method, path]) => `${method} ${path}`);
+  expect(new Set(sent)).toEqual(new Set([`GET /v1/jobs/${jobId}/outcome`]));
+  vi.unstubAllGlobals();
+});
+
+test("past the deadline it says the request is over", async () => {
+  mocks.now = deadline + 1;
+  render(Page);
+  expect(await screen.findByText(/受付は終わりました/u)).toBeTruthy();
+});

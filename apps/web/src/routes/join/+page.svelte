@@ -1,0 +1,184 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { resolve } from "$app/paths";
+  import type { RecipientEnrollment } from "../../lib/account/index.ts";
+  import { app } from "../../lib/ui/app.svelte.ts";
+  import type { Runtime } from "../../lib/ui/runtime.ts";
+  import { pollJoining, startJoining } from "../../lib/ui/device-flow.ts";
+  import { listenAccount } from "../../lib/ui/account-channel.ts";
+  import { describeError } from "../../lib/ui/messages.ts";
+  import { ignore } from "../../lib/ui/time.ts";
+
+  let invite = $state("");
+  let until = $state(0);
+  let now = $state(Date.now());
+  let error = $state("");
+  let done = $state(false);
+  let persistent = $state<boolean>();
+  let attempt: RecipientEnrollment | undefined;
+  let stopped = false;
+  // enrollment の知らせで、待ち時間を待たずに次の照会を走らせる。
+  let wakeUp: (() => void) | undefined;
+  let starting = $state(false);
+
+  const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
+  const expired = $derived(invite !== "" && remaining === 0 && !done);
+
+  async function begin(): Promise<void> {
+    const rt = app.rt;
+    if (rt === undefined || starting) return;
+    starting = true;
+    error = "";
+    try {
+      const key = app.boot?.kind === "joining" ? app.boot.key : undefined;
+      const joining = await startJoining(rt, key);
+      if (joining === null) {
+        error = "この端末はすでにアカウントに入っています。";
+        return;
+      }
+      attempt = joining.attempt;
+      invite = joining.invite;
+      until = joining.inviteUntil;
+      void poll(joining.attempt, rt);
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      starting = false;
+    }
+  }
+
+  /** 2 秒待つ。enrollment の知らせが来たらすぐ戻る。 */
+  function pause(): Promise<void> {
+    return new Promise<void>((resume) => {
+      const timer = setTimeout(resume, 2000);
+      wakeUp = () => {
+        clearTimeout(timer);
+        resume();
+      };
+    }).finally(() => {
+      wakeUp = undefined;
+    });
+  }
+
+  async function poll(current: RecipientEnrollment, rt: Runtime): Promise<void> {
+    /* oxlint-disable eslint/no-await-in-loop */
+    for (;;) {
+      if (stopped || Date.now() > until + 5 * 60_000) return;
+      try {
+        const result = await pollJoining(rt, current);
+        if (result !== null) {
+          persistent = result.persistent;
+          await app.adopt(result.account, result.persistent);
+          done = true;
+          return;
+        }
+        error = "";
+      } catch (cause) {
+        error = describeError(cause);
+      }
+      await pause();
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  onMount(() => {
+    const timer = setInterval(() => {
+      now = Date.now();
+    }, 1000);
+    const unlisten = listenAccount(["enrollment"], () => {
+      wakeUp?.();
+    });
+    return () => {
+      unlisten();
+      stopped = true;
+      clearInterval(timer);
+      attempt?.free();
+    };
+  });
+</script>
+
+<svelte:head>
+  <title>この端末を追加してもらう | Rime</title>
+</svelte:head>
+
+<main>
+  <h1>この端末を追加してもらう</h1>
+
+  {#if app.phase === "loading"}
+    <p role="status">読み込んでいます…</p>
+  {:else if app.phase === "ready" && !done}
+    <p class="notice">この端末はすでに登録されています。</p>
+    <a class="button" href={resolve("/")}>ホームへ</a>
+  {:else if done}
+    <p class="success" role="status">追加されました。この端末でも署名の要求を受けられます。</p>
+    {#if app.account !== undefined}
+      <section class="card" aria-label="追加の確認">
+        <h2>どのアカウントに加わったか</h2>
+        <p class="muted">心当たりのあるアカウントか確かめてください。</p>
+        <p class="muted">アカウント: <span class="mono">{app.account.accountId}</span></p>
+        <p class="muted">
+          署名の鍵（A）: <span class="mono">{app.account.identity.user.groupKey}</span>
+        </p>
+        <p class="muted">
+          追加を承認した端末: <span class="mono">{app.account.identity.senderKey}</span>
+        </p>
+      </section>
+    {/if}
+    {#if persistent === false}
+      <p class="warning" role="alert">
+        このブラウザは保存データの保護を許可しませんでした。端末の持ち分が消えることがあります。
+      </p>
+    {/if}
+    <a class="button" href={resolve("/")}>ホームへ</a>
+  {:else if invite === ""}
+    <p>
+      すでに Rime
+      を使っている端末の「端末」のページで、下に出る招待コードを入力すると、この端末が追加されます。
+    </p>
+    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    <div class="actions">
+      <button type="button" onclick={begin} disabled={starting || app.rt === undefined}>
+        招待コードを作る
+      </button>
+    </div>
+  {:else}
+    <section class="card">
+      <h2>招待コード</h2>
+      <p class="muted">
+        既存の端末の「端末」のページにある「端末を追加する」へ、このコードを貼り付けてください。このコードは
+        10 分で使えなくなります。
+      </p>
+      <textarea readonly rows="4" spellcheck="false" value={invite} aria-label="招待コード"
+      ></textarea>
+      <div class="actions">
+        <button
+          type="button"
+          class="secondary"
+          onclick={() => navigator.clipboard.writeText(invite).catch(ignore)}
+        >
+          コピーする
+        </button>
+      </div>
+      {#if expired}
+        <p class="error" role="alert">コードの期限が切れました。もう一度作ってください。</p>
+        <div class="actions">
+          <button
+            type="button"
+            onclick={() => {
+              invite = "";
+              attempt?.free();
+              attempt = undefined;
+            }}
+          >
+            作り直す
+          </button>
+        </div>
+      {:else}
+        <p role="status">
+          追加を待っています… 残り {Math.floor(remaining / 60)} 分 {remaining % 60} 秒
+        </p>
+      {/if}
+    </section>
+    {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {/if}
+</main>

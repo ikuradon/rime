@@ -1,10 +1,138 @@
 <script lang="ts">
+  import { resolve } from "$app/paths";
   import { APP_NAME } from "#lib";
+  import { kitOrigin } from "../lib/account/recovery-runtime.ts";
+  import { app } from "../lib/ui/app.svelte.ts";
+  import { MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
+
+  const self = $derived(
+    app.list?.devices.find((device) => device.device_key === app.account?.key.publicKey),
+  );
+  const kitCount = $derived(
+    app.list?.devices.filter(
+      (device) =>
+        device.kind === "recovery_kit" &&
+        (device.state === "active" || device.state === "revocation_pending"),
+    ).length ?? 0,
+  );
+  const activeBrowsers = $derived(
+    app.list?.devices.filter((d) => d.kind === "browser" && d.state === "active").length ?? 0,
+  );
 </script>
 
 <svelte:head>
   <title>{APP_NAME}</title>
 </svelte:head>
 
-<h1>{APP_NAME}</h1>
-<p>NIP-46 remote signer.</p>
+<main>
+  <h1>{APP_NAME}</h1>
+
+  {#if app.phase === "loading"}
+    <p role="status">読み込んでいます…</p>
+  {:else if app.phase === "failed"}
+    <p class="error" role="alert">{app.failure}</p>
+  {:else if app.phase === "none"}
+    <p>Nostr の署名を、この端末とサーバーで分け合って守る NIP-46 リモート署名器です。</p>
+    {#if app.info?.registration === "closed"}
+      <p class="warning" role="status">
+        このサーバーは新しいアカウントの登録を受け付けていません。既存のアカウントへの端末の追加と復旧は使えます。
+      </p>
+    {/if}
+    <section class="card">
+      <h2>はじめて使う</h2>
+      <p class="muted">新しい鍵を作るか、いま使っている鍵（nsec）を取り込みます。</p>
+      <div class="actions">
+        <a class="button" href={resolve("/register")}>アカウントを登録する</a>
+      </div>
+    </section>
+    <section class="card">
+      <h2>ほかの端末のアカウントに加わる</h2>
+      <p class="muted">すでに Rime を使っている端末から、この端末を追加してもらいます。</p>
+      <div class="actions">
+        <a class="button secondary" href={resolve("/join")}>この端末を追加してもらう</a>
+      </div>
+    </section>
+    <section class="card">
+      <h2>復旧キットから戻す</h2>
+      <p class="muted">全端末を失ったときは、保存した復旧キットのファイルから復旧します。</p>
+      <div class="actions">
+        <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- 別オリジン（復旧キットのページ） -->
+        <a class="button secondary" href={kitOrigin} rel="noopener noreferrer">
+          復旧キットのページを開く
+        </a>
+      </div>
+    </section>
+  {:else if app.phase === "joining"}
+    <p class="notice">この端末はまだアカウントへの追加が終わっていません。</p>
+    <div class="actions">
+      <a class="button" href={resolve("/join")}>追加を続ける</a>
+    </div>
+  {:else if app.phase === "registering"}
+    <p class="notice">登録が途中で止まっています。続きから進められます。</p>
+    <div class="actions">
+      <a class="button" href={resolve("/register")}>登録を続ける</a>
+    </div>
+  {:else if app.phase === "revoked"}
+    <p class="error" role="alert">
+      この端末は失効されています。署名はできません。引き続き使うには、別の端末から追加し直してもらってください。
+    </p>
+    <div class="actions">
+      <a class="button secondary" href={resolve("/join")}>追加し直してもらう</a>
+    </div>
+  {:else if app.phase === "ready"}
+    {#if app.persistent === false}
+      <p class="warning" role="alert">
+        このブラウザは保存データの保護（persist）を許可しませんでした。ブラウザの都合で、この端末の持ち分が消えることがあります。復旧キットを作って保管してください。
+      </p>
+    {/if}
+    {#if kitCount === 0}
+      <p class="warning">
+        復旧キットがまだありません。全端末を失うと鍵を取り戻せません。
+        <a href={resolve("/devices")}>端末のページ</a>からキットを作ってください。
+      </p>
+    {/if}
+    <section class="card">
+      <h2>この端末</h2>
+      <p>
+        <strong>{self?.name ?? "（名前なし）"}</strong>
+        <span class="badge ok">有効</span>
+      </p>
+      <p class="muted">
+        アカウント: <span class="mono">{app.account?.accountId.slice(0, 16)}…</span>
+      </p>
+      <p class="muted">
+        現役のブラウザ {activeBrowsers} 台、復旧キット {kitCount} 個。{MAX_BROWSERS_NOTE}
+      </p>
+    </section>
+    <section class="card">
+      <h2>通知</h2>
+      {#if app.push === "granted"}
+        <p class="success">
+          通知は有効です。要求が来るとロック画面に知らせます（内容は開くまで表示しません）。
+        </p>
+      {:else if app.push === "denied"}
+        <p class="warning">
+          通知がブラウザで拒否されています。ブラウザの設定で許可すると、署名の確認が届きます。
+        </p>
+      {:else if app.push === "unsupported"}
+        <p class="warning">
+          このブラウザでは通知を使えません。iPhone では「ホーム画面に追加」した Rime
+          から開いてください。
+        </p>
+      {:else}
+        <p class="muted">通知を許可すると、署名の要求を受けたときに知らせられます。</p>
+        <div class="actions">
+          <button type="button" onclick={() => app.turnOnPush()}>通知を有効にする</button>
+        </div>
+      {/if}
+    </section>
+    <section class="card">
+      <h2>つなぐ</h2>
+      <p class="muted">Nostr クライアントにつなぐための bunker URI などを出します。</p>
+      <div class="actions">
+        <a class="button" href={resolve("/connect")}>接続のページへ</a>
+        <a class="button secondary" href={resolve("/clients")}>クライアントの一覧</a>
+      </div>
+    </section>
+  {/if}
+</main>

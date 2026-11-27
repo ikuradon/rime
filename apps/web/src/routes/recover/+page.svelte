@@ -131,42 +131,35 @@
 <main>
   <h1>端末の復旧</h1>
   {#if busy}
-    <p role="status">{status}</p>
+    <p class="notice" role="status">{status}</p>
   {/if}
   {#if error}
-    <p role="alert">{error}</p>
+    <p class="error" role="alert">{error}</p>
   {/if}
   {#if framed}
-    <p role="alert">復旧ページは埋め込み表示では利用できません。新しいタブで開いてください。</p>
+    <p class="error" role="alert">
+      復旧ページは埋め込み表示では利用できません。新しいタブで開いてください。
+    </p>
     <p>
       <a href={resolve("/recover")} target="_blank" rel="noopener noreferrer">復旧ページを開く</a>
     </p>
   {:else if done}
-    <p role="status">このブラウザを復旧しました。</p>
-    <p><a href={resolve("/")}>Rime を開く</a></p>
+    <p class="success" role="status">このブラウザを復旧しました。</p>
+    <p><a class="button" href={resolve("/")}>Rime を開く</a></p>
   {:else if !busy}
     {#if needsKit}
-      <p role="status">
+      <p class="warning" role="status">
         使用したキットの失効を確認できませんでした。キットのページでファイルを選び、復旧を再開してください。
       </p>
     {:else}
       <p>使用したキットがすでに失効している場合は、このブラウザで復旧を再開できます。</p>
     {/if}
-    <button type="button" onclick={() => run()}>復旧を再開</button>
+    <div class="actions">
+      <button type="button" onclick={() => run()}>復旧を再開</button>
+    </div>
     <p>
       <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- dedicated kit origin -->
-      <a href={kitOrigin}>復旧キットのページを開く</a>
+      <a class="muted" href={kitOrigin}>復旧キットのページを開く</a>
     </p>
   {/if}
 </main>
-
-<style>
-  main {
-    max-width: 36rem;
-    margin: 12vh auto 0;
-    padding: 1.5rem;
-    font:
-      1rem/1.6 system-ui,
-      sans-serif;
-  }
-</style>
