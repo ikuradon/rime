@@ -251,6 +251,107 @@ async fn twenty_first_signer_shares_one_subscription_and_receives_events() {
 }
 
 #[tokio::test]
+async fn subscription_batches_split_at_sixty_four_and_keep_one_replacement_slot() {
+  let mut fixture = Fixture::new(64);
+  let (url, socket) = fixture.external();
+  let since = Timestamp::now().as_secs();
+  let keys: Vec<_> = (0..1217).map(|_| Keys::generate().public_key()).collect();
+  let mut watches = Vec::new();
+  for &key in &keys[..1216] {
+    watches.push(fixture.hub.watch(watch(key, vec![url.clone()], since)));
+  }
+  let (_, overflow) = fixture
+    .hub
+    .watch(watch(keys[1216], vec![url.clone()], since));
+  assert_eq!(deadline(overflow).await.unwrap()[1], ready(&url, false));
+  let mut remote = deadline(socket).await.unwrap();
+  let mut subscriptions = HashMap::new();
+  for (batch, keys) in keys[..1216].as_chunks::<64>().0.iter().enumerate() {
+    let req = recv(&mut remote).await;
+    assert_eq!(req[0], "REQ");
+    let mut keys = keys.to_vec();
+    keys.sort();
+    assert_eq!(req[2]["#p"], json!(keys), "batch {batch}");
+    subscriptions.insert(batch, req[1].clone());
+    send(&mut remote, json!(["EOSE", req[1]])).await;
+  }
+  assert_eq!(subscriptions.len(), 19);
+  let removed = watches.remove(0);
+  fixture.hub.unwatch(removed.0);
+  let (_, replacement) = fixture
+    .hub
+    .watch(watch(keys[1216], vec![url.clone()], since));
+  let req = recv(&mut remote).await;
+  assert_eq!(req[0], "REQ");
+  let signers = req[2]["#p"].as_array().unwrap();
+  assert_eq!(signers.len(), 64);
+  assert!(!signers.contains(&json!(keys[0])));
+  assert!(signers.contains(&json!(keys[1216])));
+  assert_eq!(recv(&mut remote).await, json!(["CLOSE", subscriptions[&0]]));
+  send(&mut remote, json!(["EOSE", req[1]])).await;
+  assert_eq!(deadline(replacement).await.unwrap()[1], ready(&url, true));
+
+  for (id, _) in watches.into_iter().take(63) {
+    fixture.hub.unwatch(id);
+  }
+  let key = Keys::generate();
+  let response = event(
+    &key,
+    keys[1216],
+    "membership removal leaves the remaining REQ alone",
+  );
+  let published = fixture
+    .hub
+    .publish(response.clone(), vec![RelayRef::External(url.clone())]);
+  assert_eq!(recv(&mut remote).await, json!(["EVENT", &*response]));
+  send(&mut remote, json!(["OK", response.id, true, ""])).await;
+  assert!(deadline(published).await.unwrap()[0].accepted);
+  assert!(
+    timeout(Duration::from_millis(350), remote.next())
+      .await
+      .is_err()
+  );
+
+  send(&mut remote, json!(["CLOSED", req[1], "blocked"])).await;
+  // A publish reply on the same socket confirms the CLOSED was processed.
+  let barrier = event(&key, keys[1216], "after CLOSED");
+  let outcome = fixture
+    .hub
+    .publish(barrier.clone(), vec![RelayRef::External(url.clone())]);
+  assert_eq!(recv(&mut remote).await, json!(["EVENT", &*barrier]));
+  send(&mut remote, json!(["OK", barrier.id, true, ""])).await;
+  assert!(deadline(outcome).await.unwrap()[0].accepted);
+  let last = Keys::generate().public_key();
+  let (_, expedited) = fixture.hub.watch(watch(last, vec![url.clone()], since));
+  let req = recv(&mut remote).await;
+  assert_eq!(req[0], "REQ");
+  let signers = req[2]["#p"].as_array().unwrap();
+  assert_eq!(signers.len(), 2);
+  assert!(signers.contains(&json!(last)));
+  send(&mut remote, json!(["EOSE", req[1]])).await;
+  assert_eq!(deadline(expedited).await.unwrap()[1], ready(&url, true));
+}
+
+#[tokio::test]
+async fn a_new_signer_subscribes_while_another_batch_waits_to_retry() {
+  let mut fixture = Fixture::new(64);
+  let (url, socket) = fixture.external();
+  let a = Keys::generate().public_key();
+  let b = Keys::generate().public_key();
+  let (_, first) = fixture.hub.watch(watch(a, vec![url.clone()], 0));
+  let mut remote = deadline(socket).await.unwrap();
+  let blocked = recv(&mut remote).await;
+  send(&mut remote, json!(["CLOSED", blocked[1], "blocked"])).await;
+  assert_eq!(deadline(first).await.unwrap()[1], ready(&url, false));
+  let (_, second) = fixture.hub.watch(watch(b, vec![url.clone()], 0));
+  let new = recv(&mut remote).await;
+  assert_eq!(new[0], "REQ");
+  assert_eq!(new[2]["#p"], json!([b]));
+  send(&mut remote, json!(["EOSE", new[1]])).await;
+  assert_eq!(deadline(second).await.unwrap()[1], ready(&url, true));
+}
+
+#[tokio::test]
 async fn replacement_req_precedes_close_and_accepts_in_flight_events_from_the_old_id() {
   let mut fixture = Fixture::new(64);
   let (url, socket) = fixture.external();
@@ -286,7 +387,7 @@ async fn replacement_req_precedes_close_and_accepts_in_flight_events_from_the_ol
 }
 
 #[tokio::test]
-async fn external_event_bucket_caps_valid_events_but_does_not_throttle_publish_replies() {
+async fn an_external_event_flood_leaves_other_signers_and_publish_replies_eligible() {
   let mut fixture = Fixture::with_config(
     64,
     RelayConfig {
@@ -296,12 +397,15 @@ async fn external_event_bucket_caps_valid_events_but_does_not_throttle_publish_r
   );
   let (url, socket) = fixture.external();
   let signer = Keys::generate();
+  let other = Keys::generate().public_key();
   let author = Keys::generate();
   fixture
     .hub
     .watch(watch(signer.public_key(), vec![url.clone()], 0));
+  fixture.hub.watch(watch(other, vec![url.clone()], 0));
   let mut remote = deadline(socket).await.unwrap();
   let req = recv(&mut remote).await;
+  assert_eq!(req[2]["#p"].as_array().unwrap().len(), 2);
   send(&mut remote, json!(["EOSE", req[1]])).await;
   let response = event(&signer, author.public_key(), "response");
   let outcome = fixture
@@ -309,12 +413,17 @@ async fn external_event_bucket_caps_valid_events_but_does_not_throttle_publish_r
     .publish(response.clone(), vec![RelayRef::External(url)]);
   assert_eq!(recv(&mut remote).await, json!(["EVENT", &*response]));
   let first = event(&author, signer.public_key(), "first");
-  let excess = event(&author, signer.public_key(), "over rate");
   send(&mut remote, json!(["EVENT", req[1], &*first])).await;
-  send(&mut remote, json!(["EVENT", req[1], &*excess])).await;
+  for index in 0..20 {
+    let excess = event(&author, signer.public_key(), &format!("over rate {index}"));
+    send(&mut remote, json!(["EVENT", req[1], &*excess])).await;
+  }
+  let pairing = event(&Keys::generate(), other, "independent pairing");
+  send(&mut remote, json!(["EVENT", req[1], &*pairing])).await;
   send(&mut remote, json!(["OK", response.id, true, ""])).await;
   assert!(deadline(outcome).await.unwrap()[0].accepted);
   assert_eq!(fixture.requests.try_recv().unwrap().event.id, first.id);
+  assert_eq!(fixture.requests.try_recv().unwrap().event.id, pairing.id);
   assert!(fixture.requests.try_recv().is_err());
 }
 
@@ -579,9 +688,9 @@ async fn caps_apply_after_normalization_and_shared_peers_count_once_globally() {
 }
 
 #[tokio::test]
-async fn external_socket_caps_limit_host_variants_and_leave_other_accounts_a_share() {
+async fn external_socket_cap_applies_across_paths_and_queries_on_one_host() {
   let (sender, _receiver) = inbox(64);
-  let policy = RelayDestinationPolicy::new((1..=130).map(|ip| format!("127.0.0.{ip}")), false);
+  let policy = RelayDestinationPolicy::new(["127.0.0.1", "127.0.0.2"], false);
   let hub = RelayHub::new(RelayConfig::default(), policy, sender, Arc::new(NoKnown)).unwrap();
   let mut state = hub.lock();
   let accounts: Vec<_> = (0..8).map(|_| Keys::generate().public_key()).collect();
@@ -599,18 +708,40 @@ async fn external_socket_caps_limit_host_variants_and_leave_other_accounts_a_sha
   assert_eq!(leases.len(), 16);
   let other = Keys::generate().public_key();
   assert!(hub.acquire(&mut state, other, "wss://127.0.0.2").is_some());
+}
 
-  drop(leases);
+#[tokio::test]
+async fn first_routes_stay_available_after_nine_or_more_accounts_request_their_full_quota() {
+  let (sender, _receiver) = inbox(64);
+  let policy = RelayDestinationPolicy::new((1..=196).map(|ip| format!("127.0.0.{ip}")), false);
+  let hub = RelayHub::new(RelayConfig::default(), policy, sender, Arc::new(NoKnown)).unwrap();
+  let mut state = hub.lock();
+  let accounts: Vec<_> = (0..12).map(|_| Keys::generate().public_key()).collect();
   let mut leases = Vec::new();
+  // Every destination has a distinct host so only global allocation can refuse it.
   for (index, &account) in accounts.iter().enumerate() {
-    let admitted: Vec<_> = (0..16)
-      .filter_map(|host| {
-        let ip = 3 + index * 16 + host;
-        hub.acquire(&mut state, account, &format!("wss://127.0.0.{ip}"))
-      })
-      .collect();
-    assert_eq!(admitted.len(), if index == 7 { 14 } else { 16 });
-    leases.extend(admitted);
+    let mut routes = (0..16).map(|host| format!("wss://127.0.0.{}", 1 + index * 16 + host));
+    assert!(leases.len() < 128);
+    leases.push(
+      hub
+        .acquire(&mut state, account, &routes.next().unwrap())
+        .unwrap(),
+    );
+    leases.extend(routes.filter_map(|url| hub.acquire(&mut state, account, &url)));
+    if index == 8 {
+      assert_eq!(leases.len(), 99);
+    }
   }
-  assert!(hub.acquire(&mut state, other, "wss://127.0.0.2").is_some());
+  assert_eq!(leases.len(), 102);
+  assert!(
+    hub
+      .acquire(&mut state, accounts[0], "wss://127.0.0.193")
+      .is_none()
+  );
+  let newcomer = Keys::generate().public_key();
+  assert!(
+    hub
+      .acquire(&mut state, newcomer, "wss://127.0.0.194")
+      .is_some()
+  );
 }

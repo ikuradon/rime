@@ -33,6 +33,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_RETRY_INTERVAL: Duration = Duration::from_mins(5);
 const INVALID_EVENT_COOLDOWN: Duration = Duration::from_secs(30);
 const INVALID_EVENT_LIMIT: u8 = 3;
+const VERIFICATION_BUDGET_MULTIPLIER: u32 = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const PUBLISH_SLOTS: usize = 64;
 const RETRY_SLOTS: usize = 65_536;
@@ -207,11 +208,18 @@ impl Peer {
       let batch = if let Some(demand) = subscriptions.get(&signer) {
         demand.batch
       } else {
-        let mut sizes = [0; BATCHES];
+        let mut batches = [(0, false); BATCHES];
         for demand in subscriptions.values() {
-          sizes[demand.batch] += 1;
+          let (size, failed) = &mut batches[demand.batch];
+          *size += 1;
+          *failed |= matches!(*demand.ready.borrow(), Readiness::Failed);
         }
-        let Some(batch) = sizes.iter().position(|&size| size < SIGNERS_PER_BATCH) else {
+        let Some((batch, _)) = batches
+          .iter()
+          .enumerate()
+          .filter(|(_, (size, _))| *size < SIGNERS_PER_BATCH)
+          .min_by_key(|(_, (_, failed))| *failed)
+        else {
           return;
         };
         batch
@@ -356,7 +364,8 @@ struct Connection {
   clock_skew: u32,
   next_id: u64,
   live: HashMap<usize, Subscription>,
-  event_rate: TokenBucket,
+  event_rates: HashMap<PublicKey, TokenBucket>,
+  verification_rate: TokenBucket,
   invalid_events: u8,
   pending: HashMap<EventId, Vec<Publish>>,
 }
@@ -369,6 +378,7 @@ struct Subscription {
   members: Members,
   previous: Option<(u64, Members)>,
   failures: u32,
+  expedited: bool,
   status: SubscriptionStatus,
 }
 
@@ -386,7 +396,13 @@ impl Connection {
       clock_skew: config.signer_request_clock_skew_seconds,
       next_id: 0,
       live: HashMap::new(),
-      event_rate: TokenBucket::new(Instant::now(), config.messages_per_second),
+      event_rates: HashMap::new(),
+      verification_rate: TokenBucket::new(
+        Instant::now(),
+        config
+          .messages_per_second
+          .saturating_mul(VERIFICATION_BUDGET_MULTIPLIER),
+      ),
       invalid_events: 0,
       pending: HashMap::new(),
     }
@@ -484,9 +500,15 @@ impl Connection {
   ) -> anyhow::Result<()> {
     let now = Instant::now();
     let mut batches: [Members; BATCHES] = std::array::from_fn(|_| BTreeMap::new());
-    for (&signer, demand) in desired.borrow().iter() {
-      if let Some(since) = demand.since() {
-        batches[demand.batch].insert(signer, (since, demand.ready.clone()));
+    {
+      let desired = desired.borrow();
+      self
+        .event_rates
+        .retain(|signer, _| desired.contains_key(signer));
+      for (&signer, demand) in desired.iter() {
+        if let Some(since) = demand.since() {
+          batches[demand.batch].insert(signer, (since, demand.ready.clone()));
+        }
       }
     }
     for (batch, members) in batches.into_iter().enumerate() {
@@ -500,10 +522,18 @@ impl Connection {
         }
         continue;
       };
+      let mut expedite = false;
       if let Some(live) = self.live.get(&batch)
         && match live.status {
           SubscriptionStatus::Awaiting(_) => true,
-          SubscriptionStatus::Retry(at) => now < at,
+          SubscriptionStatus::Retry(at) => {
+            expedite = now < at
+              && !live.expedited
+              && members
+                .keys()
+                .any(|signer| !live.members.contains_key(signer));
+            now < at && !expedite
+          }
           SubscriptionStatus::Ready => live.covers(&members),
         }
       {
@@ -529,10 +559,12 @@ impl Connection {
         members,
         previous: None,
         failures: 0,
+        expedited: expedite,
         status: SubscriptionStatus::Awaiting(Instant::now() + REQUEST_TIMEOUT),
       };
       if let Some(old) = self.live.remove(&batch) {
         subscription.failures = old.failures;
+        subscription.expedited |= old.expedited;
         if !matches!(old.status, SubscriptionStatus::Retry(_)) {
           self
             .send(json!(["CLOSE", old.id.to_string()]), write_timeout)
@@ -591,6 +623,7 @@ impl Connection {
         {
           subscription.status = SubscriptionStatus::Ready;
           subscription.failures = 0;
+          subscription.expedited = false;
           subscription.previous = None;
           subscription.set_readiness(desired, Readiness::Ready(subscription.since));
         }
@@ -632,12 +665,6 @@ impl Connection {
     id: &RawValue,
     event: &RawValue,
   ) {
-    if !self
-      .event_rate
-      .take(Instant::now(), relay.config.messages_per_second)
-    {
-      return;
-    }
     let Some(id) = subscription_id(id) else {
       return;
     };
@@ -651,33 +678,55 @@ impl Connection {
       );
       return;
     }
-    let Ok(event) = protocol::verified_event(event) else {
+    let Ok(event) = protocol::parse_event(event) else {
       self.invalid_events += 1;
       return;
     };
-    self.invalid_events = 0;
-    if let Some(signer) = protocol::recipient(&event)
-      && let Some((_, ready)) = members.get(&signer)
-      && let Some(demand) = desired.borrow().get(&signer)
-      && ready.same_channel(&demand.ready)
-      && demand
-        .since()
-        .is_some_and(|since| event.created_at.as_secs() >= since)
-    {
-      relay.accept_external(self.ip, signer, event, url);
+    let Some(signer) = protocol::recipient(&event) else {
+      return;
+    };
+    let Some((_, ready)) = members.get(&signer) else {
+      return;
+    };
+    let desired = desired.borrow();
+    if desired.get(&signer).is_none_or(|demand| {
+      !ready.same_channel(&demand.ready)
+        || demand
+          .since()
+          .is_none_or(|since| event.created_at.as_secs() < since)
+    }) {
+      return;
     }
+    let rate = relay.config.messages_per_second;
+    let now = Instant::now();
+    if !self
+      .event_rates
+      .entry(signer)
+      .or_insert_with(|| TokenBucket::new(now, rate))
+      .take(now, rate)
+      || !self
+        .verification_rate
+        .take(now, rate.saturating_mul(VERIFICATION_BUDGET_MULTIPLIER))
+    {
+      return;
+    }
+    if event.verify().is_err() {
+      self.invalid_events += 1;
+      return;
+    }
+    self.invalid_events = 0;
+    relay.accept_external(self.ip, signer, event, url);
   }
 }
 
 impl Subscription {
   fn covers(&self, members: &Members) -> bool {
-    self.members.len() == members.len()
-      && members.iter().all(|(key, (since, ready))| {
-        self
-          .members
-          .get(key)
-          .is_some_and(|(old_since, old_ready)| old_since <= since && old_ready.same_channel(ready))
-      })
+    members.iter().all(|(key, (since, ready))| {
+      self
+        .members
+        .get(key)
+        .is_some_and(|(old_since, old_ready)| old_since <= since && old_ready.same_channel(ready))
+    })
   }
 
   fn members_for(&self, id: u64) -> Option<&Members> {
@@ -803,6 +852,7 @@ mod tests {
       members: Members::new(),
       previous: None,
       failures: 0,
+      expedited: false,
       status: SubscriptionStatus::Ready,
     };
     for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {

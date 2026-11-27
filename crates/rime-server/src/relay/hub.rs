@@ -196,10 +196,11 @@ impl RelayHub {
     } else {
       state.peers.retain(|_, peer| peer.strong_count() > 0);
       let capacity = self.pool.capacity();
-      let participants = active + usize::from(account.relays.is_empty());
-      // Include room for newly active accounts when allocating new sockets.
-      // Existing watches keep their leases when the share changes.
-      let share = (capacity / (participants + 1)).max(1);
+      let first = account.relays.is_empty();
+      let share = (capacity / (active + 1)).max(1);
+      // Additional sockets cannot consume the slots reserved for first routes.
+      // Keeping live leases also keeps established sessions reachable.
+      let additional_limit = capacity - capacity.div_ceil(4);
       let candidate = Url::parse(url).ok()?;
       let host = candidate.host_str()?;
       let on_host = state
@@ -208,7 +209,7 @@ impl RelayHub {
         .filter(|other| Url::parse(other).is_ok_and(|other| other.host_str() == Some(host)))
         .count();
       if state.peers.len() >= capacity
-        || account.relays.len() >= share
+        || (!first && (state.peers.len() >= additional_limit || account.relays.len() >= share))
         || on_host >= self.relay.config.max_connections_per_ip
       {
         return None;
