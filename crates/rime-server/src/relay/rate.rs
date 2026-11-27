@@ -78,6 +78,10 @@ impl Share {
     Self(self.0 / groups.max(2) as u128)
   }
 
+  pub(super) fn burst_shortfall(self, requests: u32) -> u32 {
+    requests.saturating_sub(u32::try_from(self.capacity(1) / TOKEN).unwrap_or(u32::MAX))
+  }
+
   fn capacity(self, factor: u32) -> u128 {
     (self.0 * u128::from(factor)).max(TOKEN)
   }
@@ -92,7 +96,7 @@ pub(super) struct FairRate<K> {
   protected_rate: u32,
   groups: Shares<K>,
   ceilings: Shares<K>,
-  reserve_loans: Shares<K>,
+  client_loans: Shares<K>,
 }
 
 /// Equal token-bucket shares among groups with a recent admission.
@@ -181,7 +185,7 @@ impl<K: Eq + Hash> FairRate<K> {
       protected: TokenBucket::new(now, protected_rate),
       groups: Shares::new(now),
       ceilings: Shares::new(now),
-      reserve_loans: Shares::new(now),
+      client_loans: Shares::new(now),
     }
   }
 
@@ -206,20 +210,32 @@ impl<K: Eq + Hash> FairRate<K> {
     false
   }
 
-  pub(super) fn take_with_slack(&mut self, key: K, client_has_share: bool, now: Instant) -> bool
+  pub(super) fn take_with_slack(
+    &mut self,
+    key: K,
+    client_has_share: bool,
+    login_shortfall: u32,
+    now: Instant,
+  ) -> bool
   where
     K: Copy,
   {
     self.ceilings.prune(now);
     let ceiling = Share::new(self.shared_rate).split(2);
-    if (!client_has_share && self.groups.has_only(&key))
-      || !self.ceilings.allows(&key, ceiling, 1, now)
-    {
+    if !self.ceilings.allows(&key, ceiling, 1, now) {
       return false;
     }
     if client_has_share && self.take(key, now) {
       self.ceilings.charge(key, ceiling, 1, now);
       return true;
+    }
+
+    let loan = Share::new(login_shortfall);
+    if !client_has_share {
+      self.client_loans.prune(now);
+      if self.groups.has_only(&key) || !self.client_loans.allows(&key, loan, 1, now) {
+        return false;
+      }
     }
 
     // Lend the shared tokens that other admissions cannot currently claim
@@ -229,36 +245,25 @@ impl<K: Eq + Hash> FairRate<K> {
     let claimed = self.groups.claimed_tokens(rate, now);
     if self.shared.credit_at(now, capacity, capacity) / TOKEN > claimed {
       self.shared.take(now, self.shared_rate);
-    } else if client_has_share || !self.lend_from_reserve(key, now) {
+    } else if client_has_share || login_shortfall != 1 || !self.lend_from_reserve(now) {
       return false;
     }
     self.ceilings.charge(key, ceiling, 1, now);
     if client_has_share {
       self.groups.charge(key, rate, 1, now);
+    } else {
+      self.client_loans.charge(key, loan, 1, now);
     }
     true
   }
 
-  fn lend_from_reserve(&mut self, key: K, now: Instant) -> bool
-  where
-    K: Copy,
-  {
-    // Allow one extra request per second for a lone client on the account
-    // without spending its siblings' share or the lower half of the reserve.
+  fn lend_from_reserve(&mut self, now: Instant) -> bool {
+    // Cover a one-request shortfall without spending the lower half of the
+    // new-group reserve. The caller limits the loan to one per B per second.
     let capacity = u128::from(self.protected_rate) * TOKEN;
-    if self.protected_rate < 8
-      || self.protected.credit_at(now, capacity, capacity) < capacity / 2 + TOKEN
-    {
-      return false;
-    }
-    self.reserve_loans.prune(now);
-    let allowance = Share::new(1);
-    if !self.reserve_loans.allows(&key, allowance, 1, now) {
-      return false;
-    }
-    self.protected.take(now, self.protected_rate);
-    self.reserve_loans.charge(key, allowance, 1, now);
-    true
+    self.protected_rate >= 8
+      && self.protected.credit_at(now, capacity, capacity) >= capacity / 2 + TOKEN
+      && self.protected.take(now, self.protected_rate)
   }
 }
 

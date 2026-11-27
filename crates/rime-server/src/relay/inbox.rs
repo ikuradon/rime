@@ -19,6 +19,7 @@ use super::{
 const QUEUE_FULL: &str = "rate-limited: signer request queue is full";
 pub(super) const DUPLICATE: &str = "duplicate: signer request already accepted";
 const GLOBAL_RATE: &str = "rate-limited: relay signer request rate exceeded";
+const LOGIN_BURST: u32 = 4;
 
 /// A verified kind 24133 request addressed to a local signer.
 ///
@@ -420,10 +421,14 @@ impl RequestState {
     } else {
       (account_budget.split(1), true, false)
     };
-    if (!client_has_share && !can_borrow)
-      || !self
-        .known_rate
-        .take_with_slack(signer, client_has_share, now)
+    let login_shortfall = if can_borrow {
+      client_budget.burst_shortfall(LOGIN_BURST)
+    } else {
+      0
+    };
+    if !self
+      .known_rate
+      .take_with_slack(signer, client_has_share, login_shortfall, now)
     {
       return false;
     }
@@ -1039,7 +1044,16 @@ mod tests {
       }
       tokio::time::advance(Duration::from_secs(1)).await;
     }
-    assert!(counts.into_iter().all(|count| count >= 18), "{counts:?}");
+    // Protect the least-served clients. For every size of cohort, their
+    // combined admissions must match or exceed the base (235fd34).
+    counts.sort_unstable();
+    let baseline = [18, 18, 18, 19, 21, 23, 23];
+    for size in 1..=counts.len() {
+      assert!(
+        counts[..size].iter().sum::<usize>() >= baseline[..size].iter().sum::<usize>(),
+        "{size} least-served clients: {counts:?}"
+      );
+    }
   }
 
   #[tokio::test(start_paused = true)]
