@@ -12,9 +12,9 @@ import { createInterface } from "node:readline";
 import { createServer as tlsServer } from "node:tls";
 import { fileURLToPath } from "node:url";
 
-import type { DeviceServer } from "../../../apps/web/src/lib/account/integration-support.ts";
-import type { DeviceKey, AccountWasm } from "../../../apps/web/src/lib/account/wasm.ts";
-import { ApiClient } from "../../../apps/web/src/lib/api/index.ts";
+import { launchDeviceServer } from "../../../apps/web/src/lib/account/integration-support.ts";
+import type { AccountWasm } from "../../../apps/web/src/lib/account/wasm.ts";
+import type { ApiClient } from "../../../apps/web/src/lib/api/index.ts";
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import type { SignerWasm } from "../../../apps/web/src/lib/signer/index.ts";
 
@@ -23,7 +23,6 @@ const pkg = new URL("../../../crates/rime-wasm/pkg/", import.meta.url);
 const binaryDir = resolve(root, process.env["CARGO_TARGET_DIR"] ?? "target", "debug");
 const serverBinary = join(binaryDir, "rime-server");
 const clientBinary = join(binaryDir, "rime-e2e");
-const publicOrigin = "https://rime.example";
 const localhost = "127.0.0.1";
 const secureOrigin = (port: number) => `wss://${localhost}:${port}/relay`;
 
@@ -289,57 +288,17 @@ export async function launchSignerFixture(loopbackRelayCa = true) {
     const builtin = secureOrigin(await listen(builtinTls.server));
     const push = await mockPush(key, cert);
     stops.push(() => push.close());
-    const masterKey = join(directory, "master.key");
-    await writeFile(masterKey, randomBytes(32), { mode: 0o600 });
-    const env = {
-      RIME_ADDR: `${localhost}:0`,
-      RIME_DATA_DIR: join(directory, "data"),
-      RIME_MASTER_KEY_FILE: masterKey,
-      RIME_PUBLIC_ORIGIN: publicOrigin,
+    const server = await launchDeviceServer(4, undefined, {
       RIME_RELAY_URL: builtin,
-      RIME_VAPID_PRIVATE_KEY_FILE: join(directory, "vapid.key"),
       RIME_PUSH_DEV_LOOPBACK_CA_FILE: caDer,
       ...(loopbackRelayCa
         ? { RIME_RELAY_DEV_LOOPBACK_CA_FILE: caDer }
-        : {
-            RIME_RELAY_ALLOW: new URL(external).host,
-          }),
-      REGISTRATION: "invite",
-      NO_COLOR: "1",
-    };
-    const vapid = execFileSync(serverBinary, ["vapid", "generate"], {
-      env,
-      encoding: "utf8",
-    }).trim();
-    const fullEnv = { ...env, RIME_VAPID_PUBLIC_KEY: vapid };
-    const invites = Array.from({ length: 4 }, () =>
-      execFileSync(serverBinary, ["invite", "create"], { env: fullEnv, encoding: "utf8" }).trim(),
-    );
-    apiPort = await launch(children, fullEnv);
-    const address = `http://${localhost}:${apiPort}`;
-    const server: DeviceServer = {
-      wasm,
-      publicOrigin,
-      signed: (device?: DeviceKey, transport?: typeof fetch) =>
-        new ApiClient(publicOrigin, device, transport, address),
-      forward: (input, options) =>
-        fetch(
-          address +
-            new URL(
-              typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
-            ).pathname,
-          options,
-        ),
-      invite(index) {
-        const invite = invites[index];
-        if (invite === undefined) throw new Error("Missing C2 invite");
-        return invite;
-      },
-      saveKit: (_name, bytes) => Promise.resolve(bytes.slice()),
-      close,
-    };
+        : { RIME_RELAY_ALLOW: new URL(external).host }),
+    });
+    stops.push(() => server.close());
+    apiPort = Number(new URL(server.address).port);
     return {
-      server,
+      server: { ...server, close },
       wasm,
       push,
       builtin,

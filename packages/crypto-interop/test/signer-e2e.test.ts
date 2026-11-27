@@ -9,9 +9,19 @@ import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nos
 import * as nip04 from "nostr-tools/nip04";
 import { v2 as nip44 } from "nostr-tools/nip44";
 
-import type { JobClaim, JobOutcome, PushMessage, SyncRecords } from "../../api-types/src/index.ts";
+import type {
+  DeviceList,
+  JobClaim,
+  JobOutcome,
+  PushMessage,
+  SyncRecords,
+} from "../../api-types/src/index.ts";
 import { requestUrl } from "../../../apps/web/src/lib/account/integration-support.ts";
-import { devices, revokeDevice } from "../../../apps/web/src/lib/account/index.ts";
+import {
+  devices,
+  openCurrentDevice,
+  revokeDevice,
+} from "../../../apps/web/src/lib/account/index.ts";
 import { opId } from "../../../apps/web/src/lib/api/index.ts";
 import {
   dispose,
@@ -29,6 +39,13 @@ import {
   type SignerOptions,
 } from "../../../apps/web/src/lib/signer/index.ts";
 import type { Permissions } from "../../../apps/web/src/lib/policy/index.ts";
+import { loadPairingIdentity } from "../../../apps/web/src/lib/storage/index.ts";
+import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
+import {
+  createKit,
+  device as rosterDevice,
+  recover,
+} from "../../../apps/web/src/lib/sync/recovery.integration-support.ts";
 import { e2eEnabled, launchSignerFixture, rustClient } from "./signer-fixture.ts";
 
 const permissions: Permissions = {
@@ -124,6 +141,30 @@ function required<T>(value: T | null | undefined): T {
 
 async function bunkerPointer(uri: string) {
   return required(await parseBunkerInput(uri));
+}
+
+function signerPair(roster: DeviceList, key: string): string {
+  return required(rosterDevice(roster, key)?.pairs.find(({ purpose }) => purpose === "signer"))
+    .pair_id;
+}
+
+function pushTo(signer: Signer) {
+  return async (payload: unknown): Promise<void> => {
+    if (!isPush(payload)) throw new Error("Unexpected decrypted push");
+    await signer.handlePush(payload);
+  };
+}
+
+function observeClaimPairs(signerPairs: string[]): typeof fetch {
+  return inspectJobs(0, async (_index, post) => {
+    const reply = await post.send();
+    if (post.action === "claim" && reply.ok) {
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- genuine server JobClaim
+      const { signer_pair }: JobClaim = await reply.clone().json();
+      signerPairs.push(signer_pair);
+    }
+    return reply;
+  });
 }
 
 type JobPush = Extract<PushMessage, { type: "job" }>;
@@ -690,6 +731,94 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     const client = await bunker();
     await expect(client.sendRequest("unsupported_method", [])).rejects.toThrow("unsupported");
     await client.close();
+  });
+
+  test("a kit-recovered browser signs an existing client's request with its new B pair", async () => {
+    const { server, wasm, push } = fixture;
+    const original = await owner(server, 1);
+    const originalApi = server.signed(original.key);
+    let client: BunkerSigner | undefined;
+    try {
+      const { user_key: user, signer_key: signer } = await devices(originalApi);
+      await rotate(original.log, await rotationVersion(original.log, original.key.publicKey));
+      const initial = new Signer({
+        api: originalApi,
+        accountId: original.account,
+        userKey: user,
+        signerKey: signer,
+        db: original.db,
+        wasm,
+        log: original.log,
+        approve: approveAll,
+      });
+      await push.subscribe(originalApi, pushTo(initial));
+      // Wait for the server's signer watch refresh after enrollment.
+      await delay(1100);
+      const pointer = await bunkerPointer(await initial.createBunkerUri());
+      client = BunkerSigner.fromBunker(generateSecretKey(), pointer, { pool, timeout: WAIT });
+      await client.connect();
+      await originalApi.request("DELETE", "/v1/devices/self/push");
+
+      const saved = await createKit(server, original);
+      try {
+        const {
+          completed,
+          web,
+          id,
+          browser,
+          wasm: recoveryWasm,
+        } = await recover(server, saved.file);
+        try {
+          expect(completed).toBe(true);
+          const key = await openCurrentDevice(wasm, web);
+          try {
+            const claimedPairs: string[] = [];
+            const api = server.signed(key, observeClaimPairs(claimedPairs));
+            const identity = required(await loadPairingIdentity(web, api.origin, id));
+            const roster = await devices(api);
+            const newPair = signerPair(roster, id);
+            expect(newPair).toBe(identity.signer.pairId);
+            expect([
+              signerPair(roster, original.key.publicKey),
+              signerPair(roster, saved.key),
+            ]).not.toContain(newPair);
+            expect(roster.signer_key).toBe(signer);
+            expect(rosterDevice(roster, saved.key)?.state).toBe("revoked");
+            const log = openPermissionLog({
+              wasm: recoveryWasm,
+              api,
+              db: web,
+              key,
+              accountId: identity.accountId,
+              anchor: identity.anchor,
+            });
+            const recovered = new Signer({
+              api,
+              accountId: identity.accountId,
+              userKey: user,
+              signerKey: signer,
+              db: web,
+              wasm,
+              log,
+            });
+            await push.subscribe(api, pushTo(recovered));
+
+            await signedMessage(client, user);
+            expect(claimedPairs).toEqual([newPair]);
+          } finally {
+            key.free();
+          }
+        } finally {
+          browser.free();
+          web.close();
+        }
+      } finally {
+        saved.file.fill(0);
+      }
+    } finally {
+      await client?.close();
+      dispose(original);
+    }
   });
 });
 
