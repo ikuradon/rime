@@ -1,0 +1,94 @@
+/* oxlint-disable eslint/max-lines-per-function -- 試験の環境を一か所で組む */
+import type { PushMessage } from "@rime/api-types";
+import type { PushResult } from "../signer/index.ts";
+import type { AccountMessage, ApprovalMessage } from "../ui/confirm-contract.ts";
+import type { NoticeSpec } from "./notice.ts";
+import { PushHandler, type SessionHooks, type WorkerDeps, type WorkerSession } from "./handler.ts";
+
+export const accountId = "aa".repeat(32);
+export const jobId = "bb".repeat(32);
+export const deviceKey = "dd".repeat(32);
+
+export const job: PushMessage = {
+  type: "job",
+  job_id: jobId,
+  account_id: accountId,
+  deadline: 2000,
+};
+
+/** 試験用の SW の環境。通知・ロック・チャンネル・署名器を差し替える。 */
+export function setup(
+  options: {
+    notificationFails?: boolean;
+    locked?: boolean;
+    session?: (hooks: SessionHooks) => Partial<WorkerSession> | null;
+    now?: number;
+  } = {},
+) {
+  const log: string[] = [];
+  const shown: NoticeSpec[] = [];
+  const closed: string[] = [];
+  const approval: ApprovalMessage[] = [];
+  const account: AccountMessage[] = [];
+  const reports: string[] = [];
+  const lockNames: string[] = [];
+  let held = options.locked === true;
+  let hooks: SessionHooks | undefined;
+  const deps: WorkerDeps = {
+    open: (given) => {
+      hooks = given;
+      log.push("open");
+      const made = options.session === undefined ? {} : options.session(given);
+      if (made === null) return Promise.resolve(null);
+      return Promise.resolve({
+        handlePush: (): Promise<PushResult> => Promise.resolve({ kind: "handled" }),
+        applyRevoked: () => Promise.resolve("handled"),
+        close: () => {
+          log.push("close");
+        },
+        ...made,
+      });
+    },
+    notifier: {
+      show: (spec) => {
+        log.push("show");
+        shown.push(spec);
+        return options.notificationFails === true
+          ? Promise.reject(new TypeError("no permission"))
+          : Promise.resolve();
+      },
+      close: (tag) => {
+        closed.push(tag);
+        return Promise.resolve();
+      },
+    },
+    approvalChannel: { postMessage: (message) => void approval.push(message) },
+    accountChannel: { postMessage: (message) => void account.push(message) },
+    locks: {
+      request: async (name, _options, callback) => {
+        lockNames.push(name);
+        if (held) return callback(null);
+        held = true;
+        try {
+          return await callback({});
+        } finally {
+          held = options.locked === true;
+        }
+      },
+    },
+    now: () => options.now ?? 1000,
+    report: (where) => void reports.push(where),
+  };
+  const handler = new PushHandler(deps);
+  return {
+    handler,
+    log,
+    shown,
+    closed,
+    approval,
+    account,
+    reports,
+    lockNames,
+    hooks: () => hooks,
+  };
+}

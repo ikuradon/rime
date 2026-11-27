@@ -1,0 +1,191 @@
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+// 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
+const accountId = "aa".repeat(32);
+const jobId = "bb".repeat(32);
+
+type Listener = (event: unknown) => void;
+const listeners = new Map<string, Listener>();
+const shown: { title: string; options: NotificationOptions }[] = [];
+const closedNotifications: string[] = [];
+const channels = new Map<string, { posted: unknown[]; listener?: Listener }>();
+const opened: string[] = [];
+const focused: string[] = [];
+let permission = true;
+let windows: string[] = [];
+let opener: () => Promise<unknown> = () => Promise.resolve(null);
+
+vi.mock("../lib/worker/session.ts", () => ({ openWorkerSession: () => () => opener() }));
+
+class FakeChannel {
+  constructor(readonly name: string) {
+    channels.set(name, channels.get(name) ?? { posted: [] });
+  }
+  postMessage(message: unknown): void {
+    channels.get(this.name)?.posted.push(message);
+  }
+  addEventListener(_type: string, listener: Listener): void {
+    const entry = channels.get(this.name);
+    if (entry) entry.listener = listener;
+  }
+}
+
+function install(): void {
+  vi.stubGlobal("BroadcastChannel", FakeChannel);
+  vi.stubGlobal("navigator", {
+    locks: {
+      request: (_name: string, _options: unknown, callback: (lock: object | null) => unknown) =>
+        callback({}),
+    },
+  });
+  vi.stubGlobal("self", {
+    location: { origin: "https://rime.example", href: "https://rime.example/sw.js" },
+    addEventListener: (type: string, listener: Listener) => void listeners.set(type, listener),
+    skipWaiting: () => Promise.resolve(),
+    clients: {
+      claim: () => Promise.resolve(),
+      matchAll: () =>
+        Promise.resolve(
+          windows.map((url) => ({
+            url,
+            focus: () => {
+              focused.push(url);
+              return Promise.resolve();
+            },
+          })),
+        ),
+      openWindow: (url: string) => {
+        opened.push(url);
+        return Promise.resolve();
+      },
+    },
+    registration: {
+      showNotification: (title: string, options: NotificationOptions) => {
+        if (!permission) return Promise.reject(new TypeError("permission denied"));
+        shown.push({ title, options });
+        return Promise.resolve();
+      },
+      getNotifications: ({ tag }: { tag: string }) =>
+        Promise.resolve([{ close: () => void closedNotifications.push(tag) }]),
+    },
+  });
+}
+
+/** waitUntil に渡された Promise を集める。 */
+function dispatch(type: string, event: Record<string, unknown>): Promise<unknown>[] {
+  const waits: Promise<unknown>[] = [];
+  listeners.get(type)?.({
+    ...event,
+    waitUntil: (promise: Promise<unknown>) => void waits.push(promise),
+  });
+  return waits;
+}
+
+const pushEvent = (data: unknown) => ({ data: { json: () => data } });
+
+beforeEach(async () => {
+  listeners.clear();
+  shown.length = 0;
+  closedNotifications.length = 0;
+  channels.clear();
+  opened.length = 0;
+  focused.length = 0;
+  permission = true;
+  windows = [];
+  opener = () => Promise.resolve(null);
+  vi.resetModules();
+  install();
+  await import("./index.ts");
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("service worker wiring", () => {
+  it("registers the lifecycle, push and notificationclick handlers", () => {
+    expect([...listeners.keys()].toSorted()).toEqual([
+      "activate",
+      "install",
+      "notificationclick",
+      "push",
+    ]);
+  });
+
+  it("shows a notice for a push even when nothing else is possible", async () => {
+    await Promise.all(
+      dispatch(
+        "push",
+        pushEvent({ type: "job", job_id: jobId, account_id: accountId, deadline: 9 }),
+      ),
+    );
+    expect(shown).toHaveLength(1);
+    expect(shown[0]?.options.tag).toBe(`rime-job:${accountId}:${jobId}`);
+  });
+
+  it("survives a payload that is not JSON and a missing notification permission", async () => {
+    permission = false;
+    const broken = {
+      data: {
+        json: () => {
+          throw new SyntaxError("x");
+        },
+      },
+    };
+    await expect(Promise.all(dispatch("push", broken))).resolves.toBeDefined();
+    await expect(Promise.all(dispatch("push", { data: null }))).resolves.toBeDefined();
+    expect(shown).toHaveLength(0);
+  });
+
+  it("survives a session that throws", async () => {
+    opener = () => Promise.reject(new Error("wasm failed"));
+    await expect(
+      Promise.all(dispatch("push", pushEvent({ type: "sync", account_id: accountId, head: 1 }))),
+    ).resolves.toBeDefined();
+  });
+
+  it("tells the open pages on rime-account about devices_changed and enrollment", async () => {
+    await Promise.all(
+      dispatch("push", pushEvent({ type: "devices_changed", account_id: accountId })),
+    );
+    await Promise.all(dispatch("push", pushEvent({ type: "enrollment", enrollment_id: jobId })));
+    expect(channels.get("rime-account")?.posted).toEqual([
+      { type: "devices_changed" },
+      { type: "enrollment" },
+    ]);
+  });
+
+  it("closes the notification and opens the confirm page on click", async () => {
+    const target = `/confirm?account=${accountId}&job=${jobId}&deadline=9`;
+    let closed = false;
+    await Promise.all(
+      dispatch("notificationclick", {
+        notification: { close: () => void (closed = true), data: { url: target } },
+      }),
+    );
+    expect(closed).toBe(true);
+    expect(opened).toEqual([`https://rime.example${target}`]);
+  });
+
+  it("focuses an already-open confirm page on click", async () => {
+    const target = `/confirm?account=${accountId}&job=${jobId}&deadline=9`;
+    windows = [`https://rime.example${target}`];
+    await Promise.all(
+      dispatch("notificationclick", {
+        notification: { close: () => {}, data: { url: target } },
+      }),
+    );
+    expect(focused).toEqual([`https://rime.example${target}`]);
+    expect(opened).toEqual([]);
+  });
+
+  it("answers the page's approval.get on rime-approval", () => {
+    channels.get("rime-approval")?.listener?.({
+      data: { type: "approval.get", accountId, jobId },
+    });
+    expect(channels.get("rime-approval")?.posted).toEqual([
+      { type: "approval.closed", accountId, jobId, reason: "unknown" },
+    ]);
+  });
+});

@@ -77,7 +77,7 @@ async function verifyCandidates(
     pairs.map(async (pair): Promise<[string, Uint8Array] | null> => {
       try {
         const bytes = await readShare(source, pair);
-        return bytes !== null && (await verify(pair, bytes)) ? [pair, bytes] : null;
+        return bytes !== null && (await verify(pair, bytes.slice())) ? [pair, bytes] : null;
       } catch {
         // Unreadable or unverifiable: not deleted.
         return null;

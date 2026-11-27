@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
 import { describe, expect, it } from "vite-plus/test";
 import type { RevocationNotice } from "@rime/api-types";
 
@@ -27,6 +28,11 @@ async function enrolled(): Promise<ReturnType<typeof tab>> {
 /** Stands in for the wasm check: everything but the planted bytes(9) verifies. */
 const accept = (_pair: string, candidate: Uint8Array): boolean => candidate[0] !== 9;
 
+const tamper = (_pair: string, candidate: Uint8Array): boolean => {
+  candidate.fill(9);
+  return true;
+};
+
 const broken = (): boolean => {
   throw new Error("wasm failed");
 };
@@ -47,6 +53,14 @@ describe("revocation notice: applied", () => {
     expect(await readShare(connection, pairA)).toBeNull();
     expect(await readShare(connection, pairB)).toBeNull();
     expect(await readShare(connection, survivor)).toEqual(bytes(3));
+  });
+});
+
+describe("revocation notice: verify input", () => {
+  it("gives verify a copy, so it cannot alter the bytes that are then compared", async () => {
+    const connection = await enrolled();
+    const outcome = await applyRevocationNotice(connection, key, notice(), tamper);
+    expect(outcome).toEqual({ applied: true, deleted: [pairA, pairB], kept: [] });
   });
 });
 
