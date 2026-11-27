@@ -1,4 +1,5 @@
-import type { ClientRecord, Permissions } from "../policy/index.ts";
+// oxlint-disable eslint/max-lines -- permission state folds a closed set of signed record variants
+import type { ClientRecord } from "../policy/index.ts";
 import type {
   CurrentRequest,
   LogDecision,
@@ -6,33 +7,47 @@ import type {
   Narrowing,
   RequestIdentity,
   SessionApproval,
-  Widening,
 } from "./types.ts";
+import {
+  applyEffect,
+  lastNarrowing,
+  legacyProjection,
+  permissionsForShared,
+  type ClientState,
+} from "./permission-state.ts";
 import type { EpochKeys } from "./wasm.ts";
-import { invariant } from "./wire.ts";
+import type { ActiveSession, LogPosition, PolicyState, SharedState } from "./shared-types.ts";
+import {
+  applyPolicyRecord,
+  emptyPolicyState,
+  endSession,
+  sessionKey,
+  targetMatches,
+} from "./policy-record.ts";
+import {
+  applyApprovalRecord,
+  approvalKey,
+  emptySharedState,
+  matchesSource,
+  sameIdentity,
+} from "./shared-state.ts";
+import { matchingSession } from "./shared-wire.ts";
+import { invariant, type LogVersion } from "./wire.ts";
 
 export type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
-
-export interface ClientState {
-  connected: boolean;
-  connectionSeq: number;
-  blocked: boolean;
-  blockSeq: number;
-  permissions: Permissions;
-  permissionSeq: number;
-  narrowingSeq?: number;
-}
 
 export type ProvisionalRecord = DecisionRecord | SessionApproval;
 
 export interface PendingDecision {
   originSeq: number;
   record: ProvisionalRecord;
+  version?: LogVersion;
 }
 
 export interface RequestState extends CurrentRequest {
   createdAt: number;
   originSeq?: number;
+  version?: LogVersion;
 }
 
 export interface State {
@@ -40,22 +55,29 @@ export interface State {
   pending: Map<string, PendingDecision>;
   secrets: Set<string>;
   requests: Map<string, RequestState>;
+  shared?: SharedState;
 }
 
-const emptyPermissions: Permissions = { methods: [], kinds: [] };
+function policyState(state: State): PolicyState {
+  const shared = (state.shared ??= emptySharedState());
+  return (shared.policy ??= emptyPolicyState());
+}
+
 const day = 24 * 60 * 60;
 export function emptyState(): State {
   return { clients: new Map(), pending: new Map(), secrets: new Set(), requests: new Map() };
 }
 
-export function clientView(state: State): Map<string, ClientRecord> {
+export function clientView(state: State, shared = false): Map<string, ClientRecord> {
   return new Map(
     [...state.clients].map(([key, value]) => [
       key,
       {
         connected: value.connected,
         blocked: value.blocked,
-        permissions: structuredClone(value.permissions),
+        permissions: structuredClone(
+          shared ? legacyProjection(permissionsForShared(value)) : value.permissions,
+        ),
       },
     ]),
   );
@@ -69,95 +91,126 @@ export function currentRequest(state: State, request: RequestKey): RequestState 
   return state.requests.get(requestKey(request));
 }
 
-export function lastNarrowing(client: ClientState): number {
-  // Older checkpoints did not distinguish narrowing from other policy changes.
-  return (
-    client.narrowingSeq ??
-    Math.max(client.connectionSeq, client.permissionSeq, client.blockSeq ?? 0)
-  );
-}
-
 export function narrowedSinceDecision(state: State, request: RequestState): boolean {
   const client = state.clients.get(request.original.client);
   // A request without its original position cannot prove that restrictions came first.
   return (
     request.originSeq === undefined ||
-    (client !== undefined && lastNarrowing(client) > request.originSeq)
+    (client !== undefined &&
+      lastNarrowing(client) > decisionBasis(request.original, request.originSeq))
   );
 }
 
-function clientOf(state: State, key: string): ClientState {
-  let entry = state.clients.get(key);
-  if (!entry) {
-    entry = {
-      connected: false,
-      connectionSeq: 0,
-      blocked: false,
-      blockSeq: 0,
-      permissions: emptyPermissions,
-      permissionSeq: 0,
-      narrowingSeq: 0,
-    };
-    state.clients.set(key, entry);
-  }
-  return entry;
-}
-
-function applyEffect(
-  state: State,
-  key: string,
-  effect: Narrowing | Widening | SessionApproval["effect"],
-  seq: number,
-): void {
-  const client = clientOf(state, key);
-  client.narrowingSeq = lastNarrowing(client);
-  if (effect.kind === "block" || effect.kind === "logout" || effect.kind === "revoke") {
-    client.narrowingSeq = Math.max(client.narrowingSeq, seq);
-  }
-  const connect =
-    effect.kind === "connect" || effect.kind === "reauthorize" || effect.kind === "unblock";
-  if ((effect.kind === "block" || effect.kind === "unblock") && seq > (client.blockSeq ?? 0)) {
-    client.blocked = effect.kind === "block";
-    client.blockSeq = seq;
-  }
-  if (
-    (connect || effect.kind === "logout" || effect.kind === "block") &&
-    seq > client.connectionSeq
-  ) {
-    client.connectionSeq = seq;
-    client.connected = connect;
-  }
-  if (seq > client.permissionSeq) {
-    client.permissionSeq = seq;
-    client.permissions = "permissions" in effect ? effect.permissions : emptyPermissions;
-  }
+export function decisionBasis(record: DecisionRecord, originSeq: number): number {
+  return record.approvalSource?.pendingSeq ?? record.onceSource?.pendingSeq ?? originSeq;
 }
 
 export function provisionalId(record: ProvisionalRecord): string {
   return record.kind === "approve_session" ? record.operationId : record.jobId;
 }
 
-function resolve(
+// oxlint-disable-next-line eslint/max-lines-per-function -- generation, narrowing, and permission updates commit together
+export function resolve(
   state: State,
   id: string,
   kind: "decision" | "approve_session",
   confirm: boolean,
+  activation?: { generation: number; id: string },
 ): void {
   const pending = state.pending.get(id);
-  if (pending?.record.kind !== kind) return;
+  if (pending?.record.kind !== kind) {
+    invariant(activation === undefined);
+    return;
+  }
   const { effect, client } = pending.record;
-  if (confirm && effect !== undefined) applyEffect(state, client, effect, pending.originSeq);
+  const restriction = state.clients.get(client);
+  const basis =
+    pending.record.kind === "decision"
+      ? decisionBasis(pending.record, pending.originSeq)
+      : pending.originSeq;
+  let mayActivate = true;
+  const connects =
+    effect?.kind === "connect" || effect?.kind === "reauthorize" || effect?.kind === "unblock";
+  if (confirm && pending.version === 3 && connects) {
+    invariant(activation !== undefined && activation.id === id);
+    const original = pending.record;
+    const binding = original.kind === "decision" ? original.sessionBinding : undefined;
+    const signerKey = original.kind === "approve_session" ? original.signerKey : binding?.signerKey;
+    const generationMatches =
+      original.kind === "approve_session"
+        ? original.expectedGeneration === 0 ||
+          activation.generation === original.expectedGeneration + 1
+        : binding?.kind === "begin" && activation.generation === binding.baseGeneration + 1;
+    invariant(signerKey !== undefined && generationMatches);
+    const next: ActiveSession = {
+      kind: "active",
+      signerKey,
+      client,
+      sessionGeneration: activation.generation,
+      activationId: id,
+    };
+    const policy = policyState(state);
+    const key = sessionKey(signerKey, client);
+    const active = policy.active.get(key);
+    const ended = policy.ended.get(key)?.get(next.sessionGeneration);
+    mayActivate =
+      (active === undefined || active.sessionGeneration < next.sessionGeneration) &&
+      (ended === undefined || !targetMatches(next, ended.target)) &&
+      (restriction === undefined ||
+        (restriction.untargetedNarrowingSeq ?? lastNarrowing(restriction)) <= basis);
+    if (mayActivate) {
+      policy.active.set(key, next);
+      if (
+        restriction !== undefined &&
+        restriction.targetedLogoutSeq !== undefined &&
+        restriction.targetedLogoutSeq > pending.originSeq
+      ) {
+        const previous = pending.originSeq - 1;
+        if (restriction.permissionSeq === restriction.targetedLogoutSeq)
+          restriction.permissionSeq = previous;
+        if (restriction.connectionSeq === restriction.targetedLogoutSeq)
+          restriction.connectionSeq = previous;
+        restriction.narrowingSeq = restriction.untargetedNarrowingSeq ?? 0;
+        delete restriction.targetedLogoutSeq;
+      }
+    }
+  } else {
+    invariant(activation === undefined);
+  }
+  if (
+    confirm &&
+    mayActivate &&
+    effect !== undefined &&
+    ((pending.version === 3 && connects) ||
+      pending.version === undefined ||
+      restriction === undefined ||
+      lastNarrowing(restriction) <= basis)
+  ) {
+    applyEffect(state, client, effect, pending.originSeq);
+    if (pending.version === 3 && connects) {
+      const applied = state.clients.get(client);
+      if (applied !== undefined) applied.clientMetadata = pending.record.clientMetadata ?? null;
+    }
+  }
   state.pending.delete(id);
 }
 
-export function applyRecord(state: State, record: LogRecord, seq: number, createdAt: number): void {
+// oxlint-disable-next-line eslint/max-lines-per-function -- exhaustive fold of the signed log variants
+export function applyRecord(
+  state: State,
+  record: LogRecord,
+  seq: number,
+  createdAt: number,
+  author?: string,
+  version: LogVersion = 1,
+): void {
   switch (record.kind) {
     case "issue_secret":
       invariant(!state.secrets.has(record.secret));
       state.secrets.add(record.secret);
       break;
     case "decision":
-      applyDecision(state, record, seq, createdAt);
+      applyDecision(state, record, seq, createdAt, version);
       break;
     case "retry": {
       const key = requestKey(record);
@@ -175,88 +228,179 @@ export function applyRecord(state: State, record: LogRecord, seq: number, create
       break;
     }
     case "confirm":
+      resolve(state, record.jobId, "decision", true, activationOf(record));
+      break;
     case "cancel":
-      resolve(state, record.jobId, "decision", record.kind === "confirm");
+      resolve(state, record.jobId, "decision", false);
       break;
     case "approve_session":
       invariant(!state.pending.has(record.operationId));
-      state.pending.set(record.operationId, { originSeq: seq, record });
+      state.pending.set(record.operationId, {
+        originSeq: seq,
+        record,
+        ...(version === 1 ? {} : { version }),
+      });
       break;
     case "confirm_session":
-    case "cancel_session":
-      resolve(state, record.operationId, "approve_session", record.kind === "confirm_session");
+      resolve(state, record.operationId, "approve_session", true, activationOf(record));
       break;
-    case "restrict":
-      applyEffect(state, record.client, record.effect, seq);
+    case "cancel_session":
+      resolve(state, record.operationId, "approve_session", false);
+      break;
+    case "restrict": {
+      const { effect, client, operationId } = record;
+      if (effect.kind === "logout" && effect.target !== undefined) {
+        const policy = policyState(state);
+        invariant(!policy.logout.has(operationId));
+        policy.logout.set(operationId, { client, target: effect.target, originSeq: seq });
+      }
+      applyNarrowing(state, client, effect, seq);
+      break;
+    }
+    case "approval_pending":
+    case "approval_choice":
+    case "approval_once":
+    case "job_history": {
+      invariant(author !== undefined);
+      const position: LogPosition = { originSeq: seq, author, createdAt };
+      applyApprovalRecord((state.shared ??= emptySharedState()), record, position);
+      break;
+    }
+    case "logout_settled":
+    case "security_event":
+    case "security_gap":
+    case "security_cursor":
+      invariant(author !== undefined);
+      applyPolicyRecord(policyState(state), record, { originSeq: seq, author, createdAt });
       break;
   }
 }
 
-function applyDecision(state: State, record: DecisionRecord, seq: number, createdAt: number): void {
+function activationOf(record: { sessionGeneration?: number; activationId?: string }) {
+  return record.sessionGeneration === undefined || record.activationId === undefined
+    ? undefined
+    : { generation: record.sessionGeneration, id: record.activationId };
+}
+
+function applyNarrowing(state: State, client: string, effect: Narrowing, seq: number): void {
+  const target = effect.kind === "logout" ? effect.target : undefined;
+  if (target !== undefined) {
+    const policy = policyState(state);
+    if (
+      !endSession(policy, client, target, seq) ||
+      [...policy.active.values()].some(
+        (active) => active.client === client && active.signerKey !== target.signerKey,
+      )
+    )
+      return;
+  }
+  if (effect.kind === "block") {
+    const policy = state.shared?.policy;
+    if (policy !== undefined)
+      for (const [key, active] of policy.active) {
+        if (active.client === client) policy.active.delete(key);
+      }
+  }
+  applyEffect(state, client, effect, seq);
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- all decision invariants precede the effects in one fold
+function applyDecision(
+  state: State,
+  record: DecisionRecord,
+  seq: number,
+  createdAt: number,
+  version: LogVersion,
+): void {
   const key = requestKey(record);
   invariant(!state.requests.has(key));
+  if (record.approvalSource !== undefined) {
+    const approval = approvalKey(record.approvalSource);
+    const pending = state.shared?.pendingApprovals.get(approval);
+    const choice = state.shared?.choices.get(approval);
+    invariant(
+      pending !== undefined &&
+        choice !== undefined &&
+        sameIdentity(record, pending.record) &&
+        matchesSource(record.approvalSource, pending, choice) &&
+        (choice.record.action !== "deny" || record.decision.kind === "deny"),
+    );
+  }
+  if (record.onceSource !== undefined) {
+    const source = record.onceSource;
+    const approval = approvalKey(source);
+    const permit = state.shared?.once.get(approval)?.record;
+    const pending = state.shared?.pendingApprovals.get(approval);
+    const choice = state.shared?.choices.get(approval);
+    invariant(
+      permit !== undefined &&
+        pending !== undefined &&
+        choice !== undefined &&
+        pending.record.requestId !== record.requestId &&
+        permit.client === record.client &&
+        permit.expiresAt === source.expiresAt &&
+        createdAt < source.expiresAt &&
+        matchesSource(source, pending, choice) &&
+        matchingSession(permit.authorizedSession, source.authorizedSession) &&
+        record.effect === undefined &&
+        record.consumeSecret === undefined,
+    );
+  }
   state.requests.set(key, {
     original: record,
     currentJobId: record.jobId,
     previousJobIds: [],
+    ...(record.consumeSecret !== undefined && version >= 2 ? { consumedSecret: true } : {}),
     createdAt,
     originSeq: seq,
+    ...(version === 1 ? {} : { version }),
   });
   if (record.consumeSecret !== undefined) invariant(state.secrets.delete(record.consumeSecret));
   const effect = record.effect;
+  if (record.autoSign !== undefined) {
+    invariant(record.autoSign.reservedAt === createdAt);
+    policyState(state).autoSign.set(record.jobId, {
+      client: record.client,
+      eventKind: record.autoSign.kind,
+      reservedAt: record.autoSign.reservedAt,
+    });
+  }
   if (effect?.kind === "connect" || effect?.kind === "grant") {
     invariant(!state.pending.has(record.jobId));
-    state.pending.set(record.jobId, { originSeq: seq, record });
+    state.pending.set(record.jobId, {
+      originSeq: seq,
+      record,
+      ...(version === 1 ? {} : { version }),
+    });
   } else if (effect !== undefined) {
-    applyEffect(state, record.client, effect, seq);
+    applyNarrowing(state, record.client, effect, seq);
   }
-}
-
-export function recordTags(keys: EpochKeys, record: LogRecord): string[] {
-  switch (record.kind) {
-    case "decision": {
-      const tags = [keys.requestTag(record.client, record.requestId)];
-      if (record.consumeSecret !== undefined)
-        tags.push(keys.secretTag(encodeSecret(record.consumeSecret)));
-      return tags;
-    }
-    case "retry":
-      return [keys.retryTag(record.previousJobId)];
-    case "confirm":
-    case "cancel":
-      return [keys.uniqueTag("resolve", [encodeSecret(record.jobId)])];
-    case "approve_session":
-      return [keys.uniqueTag("approve_session", [encodeSecret(record.operationId)])];
-    case "confirm_session":
-    case "cancel_session":
-      return [keys.uniqueTag("resolve_session", [encodeSecret(record.operationId)])];
-    case "restrict":
-      return [keys.uniqueTag("restrict", [encodeSecret(record.operationId)])];
-    case "issue_secret":
-      return [keys.uniqueTag("issue", [encodeSecret(record.secret)])];
-    default:
-      throw new Error("unknown log record");
-  }
-}
-
-function encodeSecret(value: string): Uint8Array {
-  // The secret in a bunker URI is the hex string itself.
-  return new TextEncoder().encode(value);
 }
 
 export function carriedRequests(state: State, now: number): RequestState[] {
-  return [...state.requests.values()]
-    .filter((request) => request.createdAt >= now - day)
-    .map(({ original, currentJobId, previousJobIds, createdAt, originSeq }) => {
-      const carried: RequestState = {
-        original: withoutSecret(original),
-        currentJobId,
-        previousJobIds,
-        createdAt,
-      };
-      if (originSeq !== undefined) carried.originSeq = originSeq;
-      return carried;
+  const carried: RequestState[] = [];
+  for (const request of state.requests.values()) {
+    const {
+      original,
+      currentJobId,
+      previousJobIds,
+      createdAt,
+      originSeq,
+      version,
+      consumedSecret,
+    } = request;
+    if (createdAt < now - day) continue;
+    carried.push({
+      original: withoutSecret(original),
+      currentJobId,
+      previousJobIds,
+      createdAt,
+      ...(originSeq === undefined ? {} : { originSeq }),
+      ...(version === undefined ? {} : { version }),
+      ...(consumedSecret === undefined ? {} : { consumedSecret }),
     });
+  }
+  return carried;
 }
 
 export function carriedIndex(
@@ -282,3 +426,12 @@ export function withoutSecret(record: DecisionRecord): DecisionRecord {
   delete copy.consumeSecret;
   return copy;
 }
+
+export { carriedApprovalIndex, recordTags } from "./record-tags.ts";
+
+export {
+  lastNarrowing,
+  legacyProjection,
+  permissionsForShared,
+  type ClientState,
+} from "./permission-state.ts";

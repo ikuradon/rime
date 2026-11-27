@@ -29,6 +29,7 @@ export async function readKitLog(options: Reader, anchor: Uint8Array): Promise<L
   return row;
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- keeps the WASM ownership paths paired
 export async function exportRecovery(
   reader: Reader & { wasm: RecoveryWasm },
   kit: ReshareSource,
@@ -57,11 +58,15 @@ export async function exportRecovery(
           return {
             kitKey: kit.key.publicKey,
             head: row.head,
-            state: checkpointState(row.state, [...row.state.requests.values()]),
-            pending: [...row.state.pending.values()].map(({ originSeq, record }) => ({
+            state: checkpointState(
+              row.state,
+              [...row.state.requests.values()],
+              reader.api.protocol === 2 ? 3 : 2,
+            ),
+            pending: [...row.state.pending.values()].map(({ originSeq, record, version }) => ({
               seq: originSeq,
               id: provisionalId(record),
-              content: encodeLogRecord(record),
+              content: encodeLogRecord(record, version),
             })),
             grant: grant.toBytes(),
           };

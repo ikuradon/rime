@@ -1,13 +1,20 @@
+// oxlint-disable eslint/max-lines -- public chain, record, and checkpoint verification share the same reader
 import type { EpochPart, SyncEntry, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
 import type { DeviceKey } from "../account/wasm.ts";
 import type { ApiClient } from "../api/index.ts";
 import { readCheckpoint } from "./checkpoint.ts";
 import { verifyCiphertext } from "./ciphertext.ts";
 import { StaleRecoveryHead } from "./recovery-capsule.ts";
-import { applyRecord, carriedIndex, emptyState, recordTags } from "./state.ts";
+import {
+  applyRecord,
+  carriedApprovalIndex,
+  carriedIndex,
+  emptyState,
+  recordTags,
+} from "./state.ts";
 import type { LocalLog } from "./store.ts";
 import type { Checkpoint, OpenedCheckpoint, SyncWasm } from "./wasm.ts";
-import { hex, invariant, readLogRecord, u64 } from "./wire.ts";
+import { hex, invariant, readVersionedLogRecord, u64 } from "./wire.ts";
 
 export function sameHead(a: SyncHead, b: SyncHead): boolean {
   return a.seq === b.seq && a.hash === b.hash;
@@ -136,12 +143,20 @@ function openOrdinary(
   try {
     const opened = wasm.openRecord(keys, row.head, members, record);
     try {
-      const plain = readLogRecord(opened.plaintext);
+      const { record: plain, version } = readVersionedLogRecord(opened.plaintext);
       invariant(sameHead(opened.head, head));
       const tags = recordTags(keys, plain);
       invariant(equalTags(tags, record.header.unique_tags));
-      applyRecord(state, plain, record.header.seq, record.header.created_at);
+      applyRecord(
+        state,
+        plain,
+        record.header.seq,
+        record.header.created_at,
+        record.header.author_key,
+        version,
+      );
       row.entries.set(record.header.seq, { kind: "record", record: plain, tags });
+      row.plaintextVersion = Math.max(row.plaintextVersion ?? 1, version);
     } finally {
       opened.free();
     }
@@ -246,7 +261,13 @@ function applyCheckpoint(
   const keys = wasm.openWrap(key, accountId, wrap);
   try {
     const requests = carriedIndex(keys, state.requests.values());
-    invariant(equalTags([...requests.keys()].toSorted(), opened.carriedTags.toSorted()));
+    const approvalRecords = carriedApprovalIndex(keys, state);
+    invariant(
+      equalTags(
+        [...requests.keys(), ...approvalRecords.keys()].toSorted(),
+        opened.carriedTags.toSorted(),
+      ),
+    );
     const next = opened.anchor();
     try {
       row.head = next.head;
@@ -254,11 +275,28 @@ function applyCheckpoint(
     } finally {
       next.free();
     }
-    row.entries.set(header.seq, { kind: "checkpoint", head: row.head, requests });
+    row.entries.set(header.seq, { kind: "checkpoint", head: row.head, requests, approvalRecords });
   } finally {
     keys.free();
   }
   row.state = state;
+  if (state.shared !== undefined) {
+    row.plaintextVersion = Math.max(
+      row.plaintextVersion ?? 1,
+      state.shared.policy === undefined ? 2 : 3,
+    );
+    const history = (row.history ??= new Map());
+    for (const [id, candidate] of state.shared.history) {
+      const previous = history.get(id);
+      invariant(
+        previous === undefined ||
+          (previous.originSeq === candidate.originSeq &&
+            previous.author === candidate.author &&
+            previous.occurredAt === candidate.occurredAt),
+      );
+      history.set(id, candidate);
+    }
+  }
   row.wrap = wrap;
   row.members = opened.members;
 }

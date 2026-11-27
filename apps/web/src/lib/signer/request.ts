@@ -1,5 +1,7 @@
 import type { JobClaim, NostrEvent } from "@rime/api-types";
 import { bytesToHex } from "@noble/hashes/utils.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { isRecord } from "../api/error.ts";
 import { decide, type Nip46Request, type Permissions } from "../policy/index.ts";
 import type { PermissionSnapshot, RequestIdentity } from "../sync/index.ts";
 import { hex32 } from "./jobs.ts";
@@ -67,6 +69,53 @@ export async function decodeRequest(
     jobId: job.job_id,
   };
   return { parsed, identity };
+}
+
+/** Shared mode binds the validated wire envelope before interpreting its method. */
+export function decodeSharedRequest(
+  {
+    wasm,
+    accountId,
+    userKey,
+    signerKey,
+  }: {
+    wasm: SignerWasm;
+    accountId: string;
+    userKey: string;
+    signerKey: string;
+  },
+  job: JobClaim,
+  key: SignerConversation,
+) {
+  try {
+    const event = verifiedRequest(wasm, signerKey, job);
+    const plaintext = wasm.nip44DecryptNip46(key, event.content);
+    const binding = key.responseBinding(accountId, signerKey, event.pubkey, plaintext);
+    const parsed = parseRequest(wasm, plaintext, userKey);
+    if (parsed === undefined) throw new NoReply();
+    const envelope: unknown = JSON.parse(plaintext);
+    if (!isRecord(envelope)) throw new NoReply();
+    // Wasm rejected duplicate fields and validated the string arguments.
+    const operation = JSON.stringify({ method: envelope["method"], params: envelope["params"] });
+    const bytes = new TextEncoder().encode(operation);
+    try {
+      return {
+        parsed,
+        binding,
+        paramsHash: bytesToHex(sha256(bytes)),
+        identity: {
+          client: event.pubkey,
+          jobId: job.job_id,
+          requestId: parsed.id,
+          requestHash: binding.request_digest,
+        } satisfies RequestIdentity,
+      };
+    } finally {
+      bytes.fill(0);
+    }
+  } catch {
+    throw new NoReply();
+  }
 }
 
 export function proposal(

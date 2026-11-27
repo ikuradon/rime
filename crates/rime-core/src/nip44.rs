@@ -19,6 +19,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::ecdh::SharedSecret;
 use crate::error::{Error, Result};
 use crate::share::KeyPurpose;
+use crate::share::PublicKey;
 
 const VERSION: u8 = 2;
 const MIN_PLAINTEXT: usize = 1;
@@ -57,6 +58,57 @@ impl ConversationKey {
       purpose: shared.purpose(),
       key,
     }
+  }
+
+  /// Derives the stable NIP-46 request key and digest without exporting key material.
+  ///
+  /// # Errors
+  ///
+  /// Fails for a user conversation key or an invalid NIP-46 request envelope.
+  pub fn response_binding(
+    &self,
+    account: &[u8; 32],
+    signer: PublicKey,
+    client: PublicKey,
+    plaintext: &str,
+  ) -> Result<[[u8; 32]; 2]> {
+    self.require(KeyPurpose::Signer)?;
+    let request = crate::nip46::binding_request(plaintext)?;
+    let hk =
+      Hkdf::<Sha256>::from_prk(self.key.as_slice()).map_err(|_| Error::Nip44("prk length"))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    hk.expand(b"rime/nip46/response-binding/v1", key.as_mut_slice())
+      .map_err(|_| Error::Nip44("hkdf expand"))?;
+    let tag = |domain: u8, canonical: &str| -> Result<[u8; 32]> {
+      let mut mac = Hmac::<Sha256>::new_from_slice(key.as_slice())
+        .map_err(|_| Error::Nip44("binding key length"))?;
+      mac.update(&[domain]);
+      mac.update(canonical.as_bytes());
+      Ok(mac.finalize().into_bytes().into())
+    };
+    // The envelope consists of strings and an array of strings. The JSON
+    // serializer's string escaping and this fixed field order give JCS.
+    let identity = Zeroizing::new(
+      serde_json::json!([
+        hex::encode(account),
+        signer.to_hex(),
+        client.to_hex(),
+        &request.id
+      ])
+      .to_string(),
+    );
+    let id = Zeroizing::new(serde_json::Value::String(request.id).to_string());
+    let method = Zeroizing::new(serde_json::Value::String(request.method).to_string());
+    let params = Zeroizing::new(request.params);
+    let params_json = Zeroizing::new(
+      serde_json::to_string(&*params)
+        .map_err(|_| Error::Policy("invalid NIP-46 binding request"))?,
+    );
+    let body = Zeroizing::new(format!(
+      "{{\"id\":{},\"method\":{},\"params\":{}}}",
+      *id, *method, *params_json
+    ));
+    Ok([tag(0, &identity)?, tag(1, &body)?])
   }
 
   #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -5,11 +5,17 @@ import type { State } from "./state.ts";
 import { revoked } from "./failure.ts";
 import { hex, invariant } from "./wire.ts";
 import type { CurrentRequest, LogRecord } from "./types.ts";
+import type { ConfirmedHistory } from "./shared-types.ts";
 import type { RecoveryCapsule } from "./recovery-capsule.ts";
 
 export type VerifiedEntry =
   | { kind: "record"; record: LogRecord; tags: string[] }
-  | { kind: "checkpoint"; head: SyncHead; requests: Map<string, CurrentRequest> };
+  | {
+      kind: "checkpoint";
+      head: SyncHead;
+      requests: Map<string, CurrentRequest>;
+      approvalRecords?: Map<string, LogRecord>;
+    };
 
 export interface LocalLog {
   head: SyncHead;
@@ -21,6 +27,8 @@ export interface LocalLog {
   members: string[] | undefined;
   wrap: SyncKeyWrap | undefined;
   state: State | undefined;
+  history?: Map<string, ConfirmedHistory>;
+  plaintextVersion?: number;
   entries: Map<number, VerifiedEntry>;
 }
 

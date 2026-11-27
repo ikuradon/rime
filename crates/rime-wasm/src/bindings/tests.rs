@@ -264,6 +264,19 @@ async fn dkg_storage_sign_and_ecdh() {
     nip44: rime_core::nip44::ConversationKey::derive(&shared),
   };
   let message = r#"{"id":"r","method":"ping","params":[]}"#;
+  let bound = handle
+    .response_binding(
+      &"01".repeat(32),
+      &share.public_key(),
+      &peer.public_key(),
+      message.into(),
+    )
+    .unwrap();
+  let bound: Value = json_in(&bound).unwrap();
+  for field in ["request_key", "request_digest"] {
+    assert_eq!(bound[field].as_str().unwrap().len(), 64);
+  }
+  assert_ne!(bound["request_key"], bound["request_digest"]);
   let ciphertext = jobs::nip44_encrypt_nip46(&handle, message.into()).unwrap();
   assert_eq!(
     jobs::nip44_decrypt_nip46(&handle, ciphertext).unwrap(),

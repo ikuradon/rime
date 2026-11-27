@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies -- rotation coordinates the verified log and checkpoint upload
 import {
   MAX_EPOCH_WRAPS_PER_REQUEST,
   type DeviceList,
@@ -7,10 +8,23 @@ import {
 } from "@rime/api-types";
 import { devices } from "../account/devices.ts";
 import { ApiFailure } from "../api/error.ts";
-import { checkpointState } from "./checkpoint.ts";
+import { Jobs } from "../signer/jobs.ts";
+import {
+  checkpointBudget,
+  checkpointFixedBytes,
+  fitCheckpoint,
+  provisionalFixedBytes,
+} from "./checkpoint-capacity.ts";
 import { RequestError } from "./failure.ts";
 import { sameHead, type Reader } from "./read.ts";
-import { carriedIndex, carriedRequests, provisionalId, withoutSecret } from "./state.ts";
+import { reconcileForCheckpoint } from "./reconcile.ts";
+import {
+  carriedApprovalIndex,
+  carriedIndex,
+  carriedRequests,
+  provisionalId,
+  withoutSecret,
+} from "./state.ts";
 import type { Candidate, CandidateLog, LocalLog, LogStore } from "./store.ts";
 import type { RotateResult } from "./types.ts";
 import { encodeLogRecord, invariant, u64 } from "./wire.ts";
@@ -87,7 +101,9 @@ async function buildCandidate(
     candidate: wasm.newCandidate(),
     created_at: now,
   };
-  return sealCandidate(reader, row.epoch + 1, row.state, draft, grant);
+  const state =
+    api.protocol === 2 ? await reconcileForCheckpoint(row.state, new Jobs(api), now) : row.state;
+  return sealCandidate(reader, row.epoch + 1, state, draft, grant);
 }
 
 export function memberRoles(list: DeviceList, now: number) {
@@ -105,8 +121,9 @@ export function memberRoles(list: DeviceList, now: number) {
   return { publishers, recoverers };
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- keeps the WASM ownership and clearing paths paired
 function sealCandidate(
-  { wasm, accountId, key }: Reader,
+  { wasm, accountId, key, api }: Reader,
   epoch: number,
   state: NonNullable<LocalLog["state"]>,
   draft: Omit<Parameters<SyncWasm["sealCheckpoint"]>[2], "carried_tags">,
@@ -118,18 +135,26 @@ function sealCandidate(
   let passed = false;
   try {
     const requests = carriedRequests(state, draft.created_at);
-    const carriedTags = [...carriedIndex(keys, requests).keys()];
-    for (const { originSeq, record } of state.pending.values()) {
-      const bytes = encodeLogRecord(record.kind === "decision" ? withoutSecret(record) : record);
+    let budget = checkpointBudget - checkpointFixedBytes - draft.members.length * 32;
+    for (const { originSeq, record, version } of state.pending.values()) {
+      const bytes = encodeLogRecord(
+        record.kind === "decision" ? withoutSecret(record) : record,
+        version,
+      );
       try {
+        budget -= provisionalFixedBytes + bytes.length;
         provisional.push(wasm.Provisional.create(BigInt(originSeq), provisionalId(record), bytes));
       } finally {
         bytes.fill(0);
       }
     }
     recovery = grant === undefined ? undefined : parseGrant(wasm, grant);
-    const bytes = checkpointState(state, requests);
+    const bytes = fitCheckpoint(state, requests, api.protocol === 2 ? 3 : 2, budget);
     try {
+      const carriedTags = [
+        ...carriedIndex(keys, requests).keys(),
+        ...carriedApprovalIndex(keys, state).keys(),
+      ];
       passed = true;
       const sealed = wasm.sealCheckpoint(
         key,

@@ -162,6 +162,26 @@ impl SignerConversationKey {
   pub fn purpose(&self) -> String {
     "signer".into()
   }
+
+  /// Stable keyed identifiers for a verified and decrypted NIP-46 request.
+  #[wasm_bindgen(js_name = responseBinding, unchecked_return_type = "{ request_key: string; request_digest: string }")]
+  pub fn response_binding(
+    &self,
+    account: &str,
+    signer: &str,
+    client: &str,
+    plaintext: String,
+  ) -> JsResult<JsValue> {
+    let plaintext = Zeroizing::new(plaintext);
+    let [request_key, request_digest] = self
+      .nip44
+      .response_binding(&parse_hex(account)?, key(signer)?, key(client)?, &plaintext)
+      .map_err(error)?;
+    json_out(&serde_json::json!({
+      "request_key": Hex32::from_bytes(&request_key),
+      "request_digest": Hex32::from_bytes(&request_digest),
+    }))
+  }
 }
 
 #[wasm_bindgen]

@@ -341,3 +341,47 @@ fn user_key_refuses_nip46_content() {
     Err(crate::Error::Policy(_))
   ));
 }
+
+#[test]
+fn response_binding_uses_stable_keyed_jcs_tags() {
+  let signer =
+    PublicKey::from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+      .unwrap();
+  let client =
+    PublicKey::from_hex("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5")
+      .unwrap();
+  let key = ConversationKey::from_bytes_for_tests(KeyPurpose::Signer, [17; 32]);
+  let account = [34; 32];
+  let a = r#"{"id":"r:雪","method":"future","params":["\n","\\","😀"]}"#;
+  let b =
+    r#" { "params": ["\u000a", "\u005c", "\ud83d\ude00"], "method":"future", "id":"r:\u96ea" } "#;
+  let tags = key.response_binding(&account, signer, client, a).unwrap();
+  assert_eq!(
+    tags.map(hex::encode),
+    [
+      "4b97a71cb18953fd320a0af328520724b39348407f11444eeeca70c4ea3f5db1",
+      "7c20eb27e339c0aae85d99e83bd814c951c49888a65917cfaef11998351bf286",
+    ],
+  );
+  assert_eq!(
+    key.response_binding(&account, signer, client, b).unwrap(),
+    tags
+  );
+  let edited = a.replace("future", "ping");
+  let edited = key
+    .response_binding(&account, signer, client, &edited)
+    .unwrap();
+  assert_eq!(edited[0], tags[0]);
+  assert_ne!(edited[1], tags[1]);
+  for invalid in [
+    r#"{"id":"1","\u0069d":"2","method":"ping","params":[]}"#,
+    r#"{"id":"1","method":"ping","params":[null]}"#,
+    r#"["1","ping",[]]"#,
+  ] {
+    assert!(
+      key
+        .response_binding(&account, signer, client, invalid)
+        .is_err()
+    );
+  }
+}
