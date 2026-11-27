@@ -92,6 +92,19 @@ fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
       .unwrap();
   assert_eq!(count(&db.local, "job_binding_intents"), 1);
   assert_eq!(count(&db.main, "job_request_bindings"), 0);
+  let mut diagnostics = Vec::new();
+  db.job_intent_diagnostics(|kind, ids| diagnostics.push((kind.to_owned(), ids.to_vec())))
+    .unwrap();
+  assert_eq!(
+    diagnostics,
+    [
+      (
+        "binding".to_owned(),
+        vec![Hex32::from_bytes(&JOB).as_str().to_owned()]
+      ),
+      ("terminal".to_owned(), vec![])
+    ],
+  );
   let follower = [77; 32];
   let next_lease = [78; 32];
   db.main
@@ -121,6 +134,42 @@ fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
   ));
   assert_eq!(count(&db.local, "job_binding_intents"), 1);
   assert_eq!(count(&db.main, "job_request_bindings"), 0);
+}
+
+#[test]
+fn job_intent_diagnostics_require_terminal_proof_and_accept_normal_row_retention() {
+  let files = Files::new();
+  let db = files.open();
+  let operation = [33_u8; 32];
+  db.local
+    .execute(
+      "INSERT INTO job_terminal_intents VALUES (?1, ?2, ?3, ?4, NULL, 'expired', NULL, NULL, ?5)",
+      params![JOB, TARGET, SIGNER, CLIENT, operation],
+    )
+    .unwrap();
+  let terminal_ids = || {
+    let mut found = Vec::new();
+    db.job_intent_diagnostics(|kind, ids| {
+      if kind == "terminal" {
+        found.extend_from_slice(ids);
+      }
+    })
+    .unwrap();
+    found
+  };
+  let expected = [Hex32::from_bytes(&JOB).as_str().to_owned()];
+  assert_eq!(terminal_ids(), expected);
+  db.main
+    .execute(
+      "INSERT INTO job_terminal_choices VALUES (?1, ?2)",
+      params![JOB, operation],
+    )
+    .unwrap();
+  assert_eq!(terminal_ids(), expected);
+  db.main
+    .execute("INSERT INTO applied_ops VALUES (?1, 1)", [operation])
+    .unwrap();
+  assert_eq!(terminal_ids(), [] as [String; 0]);
 }
 
 fn access() -> JobAccess {

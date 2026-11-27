@@ -477,9 +477,7 @@ impl Database {
     }
     let binding = purpose.binding(&job, lease)?;
     if let Some(offer) = self.load_nonce_offer(lease.id, purpose)? {
-      if !job.shared
-        && !self.nonce_available(binding.target(), binding.purpose(), &offer.nonce_id)?
-      {
+      if !self.nonce_available(binding.target(), binding.purpose(), &offer.nonce_id)? {
         self.end_job_lease(&job, "queued", now)?;
         return Err(JobError::LeaseLost);
       }
@@ -638,9 +636,7 @@ impl Database {
     }
     let binding = intent.purpose.binding(&job, lease)?;
     if !self.nonce_available(binding.target(), binding.purpose(), &intent.round)? {
-      if !job.shared {
-        self.end_job_lease(&job, "queued", now)?;
-      }
+      self.end_job_lease(&job, "queued", now)?;
       return Err(JobError::LeaseLost);
     }
     let guard = self.job_nonce_guard(&job, lease, intent.purpose)?;
@@ -666,9 +662,7 @@ impl Database {
         Box::new(nonce),
       )),
       Err(error) => {
-        if !job.shared {
-          self.end_job_lease(&job, "queued", now)?;
-        }
+        self.end_job_lease(&job, "queued", now)?;
         Err(error.into())
       }
     }
@@ -712,7 +706,8 @@ impl Database {
     user_signed: bool,
   ) -> rusqlite::Result<bool> {
     let mut stmt = self.main.prepare(
-      "SELECT s.purpose, n.purpose, s.nonce_id, n.consumed
+      "SELECT s.purpose, n.purpose, s.nonce_id,
+              s.message_id IS NOT NULL OR n.consumed OR n.target IS NOT s.lease_id
        FROM job_signing_rounds s LEFT JOIN nonce_refs n USING (nonce_id) WHERE s.lease_id = ?1",
     )?;
     let mut rows = stmt.query([lease])?;

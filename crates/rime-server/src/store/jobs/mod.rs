@@ -4,6 +4,7 @@
 mod completion;
 mod delivery;
 mod http;
+mod journal;
 mod relays;
 mod shared;
 mod signing;
@@ -837,9 +838,7 @@ impl Database {
           return Err(JobError::LeaseLost);
         }
       } else {
-        if !job.shared
-          && self.interrupted_job_round(lease.id, job.progress.user_signature.is_some())?
-        {
+        if self.interrupted_job_round(lease.id, job.progress.user_signature.is_some())? {
           self.end_job_lease(&job, "queued", now)?;
           return Err(JobError::LeaseLost);
         }

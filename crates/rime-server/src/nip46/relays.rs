@@ -141,7 +141,7 @@ impl JobRelays {
       let _operation = self.lock().await;
       let lease = store.job_relay_lease(access.clone(), clock.clone()).await?;
       if lease.prepare_seconds == Some(0) {
-        return Err(JobError::LeaseLost);
+        return Err(JobError::Conflict);
       }
       let signer = PublicKey::from_slice(&lease.signer).map_err(|_| JobError::Invalid)?;
       let now = clock.now();
@@ -173,7 +173,7 @@ impl JobRelays {
       let _operation = self.lock().await;
       let lease = store.job_relay_lease(access.clone(), clock.clone()).await?;
       if lease.prepare_seconds == Some(0) {
-        return Err(JobError::LeaseLost);
+        return Err(JobError::Conflict);
       }
       let timeout = lease
         .prepare_seconds

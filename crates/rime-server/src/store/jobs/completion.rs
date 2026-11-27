@@ -587,6 +587,7 @@ impl Database {
   }
 
   fn maintain_jobs(&mut self, now: u64) -> JobResult<()> {
+    self.warn_unreconciled_job_intents();
     if self.in_safe_mode() {
       return Err(JobError::Unavailable);
     }

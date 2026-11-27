@@ -254,6 +254,7 @@ pub(crate) struct Database {
   job_built_in_relay: Option<String>,
   job_protocol: JobProtocol,
   approval_timeout: u64,
+  last_job_intent_check: Option<std::time::Instant>,
   #[cfg(test)]
   checkpoint: fn(&str),
   _lock: DirectoryLock,
@@ -348,12 +349,14 @@ impl Database {
       job_built_in_relay: None,
       job_protocol,
       approval_timeout,
+      last_job_intent_check: None,
       _lock: lock,
       #[cfg(test)]
       checkpoint: |_| {},
     };
     db.check_job_protocol()?;
     db.reconcile()?;
+    db.warn_unreconciled_job_intents();
     db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;
     db.close_interrupted_job_leases()?;

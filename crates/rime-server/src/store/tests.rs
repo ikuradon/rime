@@ -416,6 +416,90 @@ fn job_and_push_migrations_coexist_on_fresh_and_existing_databases() {
 }
 
 #[test]
+fn job_migration_0600_preserves_signing_round_and_push_attempt() {
+  let mut db = Connection::open_in_memory().unwrap();
+  db.pragma_update(None, "foreign_keys", true).unwrap();
+  let previous = MAIN_MIGRATIONS.partition_point(|(number, _)| *number < 600);
+  migrate(&mut db, &MAIN_MIGRATIONS[..previous]).unwrap();
+  let job = [21_u8; 32];
+  let lease = [24_u8; 32];
+  let nonce = [26_u8; 32];
+  let message = [27_u8; 32];
+  let body_hash = [28_u8; 32];
+  db.execute("INSERT INTO accounts (id) VALUES (?1)", [TARGET])
+    .unwrap();
+  db.execute(
+    "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+     VALUES (?1, ?2, 'active device', ?3, 0, 'active')",
+    params![DEVICE, TARGET, NOW],
+  )
+  .unwrap();
+  db.execute(
+    "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, state, fence,
+     lease_id, device_key, signer_pair, user_pair, lease_expires_at, client_generation, sync_head)
+     VALUES (?1, ?2, ?3, ?4, X'7B7D', ?5, 'leased', 1, ?6, ?7, ?8, ?9, ?10, 0, 0)",
+    params![
+      job,
+      TARGET,
+      [22_u8; 32],
+      [23_u8; 32],
+      NOW + 120,
+      lease,
+      DEVICE,
+      [25_u8; 32],
+      [29_u8; 32],
+      NOW + 30
+    ],
+  )
+  .unwrap();
+  db.execute(
+    "INSERT INTO nonce_refs VALUES (?1, 'fixture signing round', ?2, 1)",
+    params![lease, nonce],
+  )
+  .unwrap();
+  db.execute(
+    "INSERT INTO job_signing_rounds VALUES (?1, 'response', ?2, X'CAFE', ?3, ?4)",
+    params![lease, nonce, message, body_hash],
+  )
+  .unwrap();
+  db.execute(
+    "INSERT INTO job_push_attempts VALUES (?1, ?2, ?3)",
+    params![job, DEVICE, NOW],
+  )
+  .unwrap();
+
+  let assert_rows = |db: &Connection| {
+    assert_eq!(db.query_row(
+      "SELECT nonce_id, commitment, message_id, request_hash, consumed FROM job_signing_rounds
+       JOIN nonce_refs USING (nonce_id) WHERE lease_id = ?1 AND job_signing_rounds.purpose = 'response'",
+      [lease], |row| Ok((row.get::<_, Id>(0)?, row.get::<_, Vec<u8>>(1)?,
+        row.get::<_, Id>(2)?, row.get::<_, Id>(3)?, row.get::<_, bool>(4)?)),
+    ).unwrap(), (nonce, vec![0xca, 0xfe], message, body_hash, true));
+    assert_eq!(
+      db.query_row(
+        "SELECT sent_at FROM job_push_attempts WHERE job_id = ?1 AND device_key = ?2",
+        params![job, DEVICE],
+        |row| row.get::<_, u64>(0),
+      )
+      .unwrap(),
+      NOW
+    );
+    assert!(
+      db.prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query([])
+        .unwrap()
+        .next()
+        .unwrap()
+        .is_none()
+    );
+  };
+  assert_rows(&db);
+  migrate(&mut db, MAIN_MIGRATIONS).unwrap();
+  assert_rows(&db);
+}
+
+#[test]
 fn reconcile_intent_at_each_commit_boundary() {
   for (stage, committed) in [
     ("intent_committed", false),

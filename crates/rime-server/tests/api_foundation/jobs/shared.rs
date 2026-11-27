@@ -12,15 +12,17 @@ fn shared_store(files: &Files, timeout: u64) -> Store {
 async fn shared_fixture(timeout: u64) -> Fixture {
   let files = Files::new();
   let store = shared_store(&files, timeout);
-  let app = files
-    .app(store.clone(), ORIGIN, Registration::Open)
-    .layer(middleware::map_request(|mut request: Request| async move {
-      request
-        .headers_mut()
-        .insert("x-rime-protocol", HeaderValue::from_static("2"));
-      request
-    }));
+  let app = use_shared_protocol(files.app(store.clone(), ORIGIN, Registration::Open));
   Fixture::with_app(files, app, store).await
+}
+
+fn use_shared_protocol(app: Router) -> Router {
+  app.layer(middleware::map_request(|mut request: Request| async move {
+    request
+      .headers_mut()
+      .insert("x-rime-protocol", HeaderValue::from_static("2"));
+    request
+  }))
 }
 
 fn claim_for(wait: &rime_api::ApprovalWait) -> JobClaimRequest {
@@ -45,6 +47,76 @@ fn authorize(claim: &JobClaim, head: SyncHead, version: u64, valid_before: Optio
     member_version: version,
     valid_before,
   }
+}
+
+#[tokio::test]
+async fn shared_prepare_with_two_seconds_left_preserves_lease_for_renewal() {
+  let mut f = shared_fixture(300).await;
+  let (router, relays, task) = rime_server::nip46::start(
+    f.store.clone(),
+    f.files.clock.clone(),
+    Arc::new(NoPush),
+    rime_server::relay::RelayConfig::default(),
+    RELAY.into(),
+  )
+  .await
+  .unwrap();
+  f.app = use_shared_protocol(
+    f.files
+      .api(f.store.clone(), ORIGIN, Registration::Open)
+      .with_job_relays(relays)
+      .attach(router),
+  );
+  let account = Hex32::from_bytes(&f.account);
+  let version = sync::version(&f.files, &account, 2);
+  let epoch = sync::checkpoint(
+    &f.device,
+    &sync::genesis(&account, &f.device),
+    version,
+    &[f.device.public_key()],
+    &[],
+    &[],
+  );
+  let head = sync::stage_publish(&f.app, &f.device, &epoch, NOW).await;
+  let id = f.enqueue("prepare while the lease is still live").await;
+  let claim = f.claim_http(id).await;
+  ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&claim, 9, 10)).await);
+  ok::<JobStepReply>(
+    &f.job_post(id, "steps", &authorize(&claim, head, version, None))
+      .await,
+  );
+  let prepare = JobStep::PrepareRelays {
+    lease: lease(&claim),
+    relays: vec![],
+  };
+  f.files.clock.set(NOW + 8);
+  failure(
+    &f.job_post(id, "steps", &prepare).await,
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
+  assert_eq!(f.outcome_http(id).await.lease_expires_at, Some(NOW + 10));
+  let renew = JobStep::RenewLease {
+    lease: lease(&claim),
+  };
+  assert_eq!(
+    ok::<JobStepReply>(&f.job_post(id, "steps", &renew).await),
+    JobStepReply::RenewLease {
+      lease: rime_api::Lease {
+        expires_at: NOW + 18,
+        ..claim.lease
+      }
+    },
+  );
+  assert_eq!(
+    ok::<JobStepReply>(&f.job_post(id, "steps", &prepare).await),
+    JobStepReply::PrepareRelays {
+      ready: vec![],
+      failed: vec![],
+      rejected: vec![]
+    },
+  );
+  task.abort();
 }
 
 fn defer(f: &Fixture, claim: &JobClaim) -> JobStep {
@@ -464,8 +536,19 @@ async fn shared_authorization_rechecks_t2_after_head_change_and_burns_the_nonce(
     Err(JobError::Conflict)
   ));
   assert!(f.outcome_http(id).await.user_signature.is_none());
+  failure(
+    &f.job_post(id, "claim", &JobClaimRequest::default()).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  assert_eq!(nonce_count(&f), 0);
+  let second = f.claim_http(id).await;
+  assert_eq!(first.lease.fence + 1, second.lease.fence);
+  assert_ne!(first.signer_commitment, second.signer_commitment);
+  assert_ne!(first.user_commitment, second.user_commitment);
+  ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&second, 19, 20)).await);
   ok::<JobStepReply>(
-    &f.job_post(id, "steps", &authorize(&first, next, version, None))
+    &f.job_post(id, "steps", &authorize(&second, next, version, None))
       .await,
   );
   assert!(matches!(
@@ -479,18 +562,89 @@ async fn shared_authorization_rechecks_t2_after_head_change_and_burns_the_nonce(
       .await,
     Err(JobError::LeaseLost),
   ));
-  let second: JobClaim = ok(
-    &f.job_post(
-      id,
-      "claim",
-      &JobClaimRequest {
-        restart: Some(lease(&first)),
-        approval_fence: None,
-      },
-    )
-    .await,
-  );
-  assert_ne!(first.user_commitment, second.user_commitment);
+  ok::<JobStepReply>(&f.job_post(id, "steps", &f.user_step(&second)).await);
+  ok::<JobCompleted>(&f.job_post(id, "complete", &f.completion(&second)).await);
+}
+
+#[tokio::test]
+async fn shared_and_legacy_reclaim_do_not_return_an_interrupted_response_commitment() {
+  for shared in [false, true] {
+    let f = if shared {
+      shared_fixture(300).await
+    } else {
+      Fixture::new().await
+    };
+    let epoch_data = if shared {
+      let account = Hex32::from_bytes(&f.account);
+      let version = sync::version(&f.files, &account, 2);
+      let epoch = sync::checkpoint(
+        &f.device,
+        &sync::genesis(&account, &f.device),
+        version,
+        &[f.device.public_key()],
+        &[],
+        &[],
+      );
+      Some((
+        sync::stage_publish(&f.app, &f.device, &epoch, NOW).await,
+        version,
+      ))
+    } else {
+      None
+    };
+    let id = f.enqueue("response round stops after T1").await;
+    let initial = f.claim_http(id).await;
+    let approval = if let Some((head, version)) = &epoch_data {
+      ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&initial, 9, 10)).await);
+      let (_, approval) = wait(&f, id, &initial).await;
+      Some((approval, head, *version))
+    } else {
+      None
+    };
+    let request = approval
+      .as_ref()
+      .map_or_else(JobClaimRequest::default, |(wait, _, _)| claim_for(wait));
+    let claim: JobClaim = ok(&f.job_post(id, "claim", &request).await);
+    assert_eq!(claim, ok(&f.job_post(id, "claim", &request).await));
+    if let Some((_, head, version)) = &approval {
+      ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&claim, 9, 10)).await);
+      ok::<JobStepReply>(
+        &f.job_post(
+          id,
+          "steps",
+          &authorize(&claim, (*head).clone(), *version, None),
+        )
+        .await,
+      );
+    }
+    let access = JobAccess {
+      job: id,
+      account: f.account,
+      device: f.device_id(),
+      lease: lease(&claim),
+    };
+    let (ticket, completion) = f.response(&access, "interrupted response", None).await;
+    drop((ticket, completion));
+    failure(
+      &f.job_post(id, "claim", &request).await,
+      StatusCode::CONFLICT,
+      ErrorCode::LeaseLost,
+    );
+    assert_eq!(nonce_count(&f), 0);
+
+    let fresh: JobClaim = ok(&f.job_post(id, "claim", &request).await);
+    assert_eq!(fresh.lease.fence, claim.lease.fence + 1);
+    assert_ne!(fresh.signer_commitment, claim.signer_commitment);
+    if let Some((wait, head, version)) = approval {
+      assert_eq!(fresh.deadline, wait.deadline);
+      ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&fresh, 9, 10)).await);
+      ok::<JobStepReply>(
+        &f.job_post(id, "steps", &authorize(&fresh, head.clone(), version, None))
+          .await,
+      );
+    }
+    ok::<JobCompleted>(&f.job_post(id, "complete", &f.completion(&fresh)).await);
+  }
 }
 
 #[tokio::test]
@@ -603,6 +757,43 @@ async fn shared_revoked_resume_owner_returns_wait_and_old_membership_cannot_auth
     StatusCode::CONFLICT,
     ErrorCode::Conflict,
   );
+}
+
+#[tokio::test]
+async fn shared_restart_rejects_a_competing_device_and_a_revoked_owner() {
+  let f = shared_fixture(300).await;
+  let (second, _, _) = f.second_device().await;
+  let id = f.enqueue("restart authority").await;
+  let claim = f.claim_http(id).await;
+  let restart = JobClaimRequest {
+    restart: Some(lease(&claim)),
+    approval_fence: None,
+  };
+  let response = f
+    .job_http(&second, id, "claim", serde_json::to_vec(&restart).unwrap())
+    .await;
+  failure(&response, StatusCode::CONFLICT, ErrorCode::Conflict);
+  let conflict: ApiError = serde_json::from_slice(&response.1).unwrap();
+  assert_eq!(conflict.error.retry_after_ms, Some(10_000));
+  assert_eq!(f.claim_http(id).await, claim);
+
+  f.store
+    .revoke(Tombstone {
+      account: f.account,
+      device: f.device_id(),
+      pair: None,
+      at: NOW,
+    })
+    .await
+    .unwrap();
+  failure(
+    &f.job_post(id, "claim", &restart).await,
+    StatusCode::FORBIDDEN,
+    ErrorCode::Forbidden,
+  );
+  let fresh: JobClaim = ok(&f.job_http(&second, id, "claim", b"{}".to_vec()).await);
+  assert_eq!(fresh.lease.fence, claim.lease.fence + 1);
+  assert_ne!(fresh.signer_commitment, claim.signer_commitment);
 }
 
 #[tokio::test]
