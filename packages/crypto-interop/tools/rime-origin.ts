@@ -44,8 +44,16 @@ function hostPort(text: string, label: string): Address {
   return { host: text.slice(0, index), port };
 }
 
-const listen = hostPort(values.listen, "--listen");
-const upstream = hostPort(values.upstream, "--upstream");
+/** 待ち受けも転送先も loopback だけ。指定ミスで LAN やインターネットに直接公開しない。 */
+function loopback(address: Address, label: string): Address {
+  if (address.host !== "localhost" && !/^127(?:\.\d{1,3}){3}$/u.test(address.host)) {
+    throw new Error(`${label} must be a loopback address (127.x.x.x or localhost)`);
+  }
+  return address;
+}
+
+const listen = loopback(hostPort(values.listen, "--listen"), "--listen");
+const upstream = loopback(hostPort(values.upstream, "--upstream"), "--upstream");
 const root = resolve(values.root);
 
 const TYPES: Record<string, string> = {
@@ -132,8 +140,23 @@ async function serveStatic(
   else createReadStream(target).pipe(response);
 }
 
+/** origin-form（`/` で始まり `//` や `\\` を含まない）だけを受ける。それ以外は null。 */
+function targetPath(target: string | undefined): string | null {
+  if (target === undefined || !target.startsWith("/") || target.startsWith("//")) return null;
+  if (target.includes("\\")) return null;
+  try {
+    return new URL(target, "http://placeholder").pathname;
+  } catch {
+    return null;
+  }
+}
+
 const server = createServer((request, response) => {
-  const path = new URL(request.url ?? "/", "http://placeholder").pathname;
+  const path = targetPath(request.url);
+  if (path === null) {
+    response.writeHead(400, { "content-type": "text/plain" }).end("bad request target\n");
+    return;
+  }
   if (proxied(path)) {
     relayHttp(request, response);
     return;
@@ -150,9 +173,8 @@ const server = createServer((request, response) => {
 
 // WebSocket（/relay）。ヘッダーごと rime-server へ渡し、あとはバイト列をそのまま流す。
 server.on("upgrade", (request: IncomingMessage, socket: Socket, head: Buffer) => {
-  const path = new URL(request.url ?? "/", "http://placeholder").pathname;
-  if (path !== "/relay") {
-    socket.destroy();
+  if (targetPath(request.url) !== "/relay") {
+    socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
     return;
   }
   const outbound = connect(upstream.port, upstream.host, () => {
