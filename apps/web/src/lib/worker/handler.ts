@@ -11,6 +11,7 @@ import type { WorkerDeps, WorkerSession } from "./handler-types.ts";
 import { jobNotice, jobTag, updateNotice, type NoticeSpec } from "./notice.ts";
 import { ending } from "./ending.ts";
 import { parsePushMessage } from "./payload.ts";
+import { RELEASE_MS } from "./transport.ts";
 
 export type { Notifier, SessionHooks, WorkerDeps, WorkerSession } from "./handler-types.ts";
 
@@ -147,16 +148,30 @@ export class PushHandler {
     // 経過時間で区切った処理枠だけ置き、ジョブの終わりはサーバのリース・締め切りに判定させる。
     if (trusted) arm(message.deadline, "expired");
     else armFor(UNTRUSTED_FRAME_MS, "released");
+    const work = this.run(message, trusted, controller.signal, (until) => {
+      // 署名器の ask の期限がジョブの締め切りより早いときは、SW の待ちの終わり（released）。
+      if (trusted && until < message.deadline) arm(until, "released");
+    });
+    let settle: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await Promise.race([
-        this.run(message, trusted, controller.signal, (until) => {
-          // 署名器の ask の期限がジョブの締め切りより早いときは、SW の待ちの終わり（released）。
-          if (trusted && until < message.deadline) arm(until, "released");
-        }),
-        cut.promise,
+      const first = await Promise.race([
+        work.then((result) => ({ result, cut: false })),
+        cut.promise.then((result) => ({ result, cut: true })),
       ]);
+      if (first.cut) {
+        // 通信を打ち切ったあと、署名器の後始末（release は abort と別の signal で上限つき）を、
+        // 通知とロックの解放の前に試す。止まったら諦め、サーバのリースの満了に任せる。
+        await Promise.race([
+          work,
+          new Promise<void>((resolve) => {
+            settle = setTimeout(resolve, RELEASE_MS);
+          }),
+        ]);
+      }
+      return first.result;
     } finally {
       clearTimeout(timer);
+      clearTimeout(settle);
       controller.abort();
     }
   }

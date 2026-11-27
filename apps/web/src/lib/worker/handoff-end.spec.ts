@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Approval, ApprovalRequest } from "../ui/confirm-contract.ts";
 import { jobTag } from "./notice.ts";
+import { RELEASE_MS } from "./transport.ts";
 import { accountId, job, jobId, setup } from "./handler-support.ts";
 
 const request: ApprovalRequest = {
@@ -132,6 +133,7 @@ describe("T7: the job ended", () => {
     expect(env.free()).toBe(false);
     env.clock.now = 2000;
     await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
     await running;
     expect(signal?.aborted).toBe(true);
     expect(env.approval).toEqual([
@@ -183,6 +185,7 @@ describe("clock and signer-side expiry (review 4)", () => {
     const running = env.handler.handle(job);
     await tick();
     await vi.advanceTimersByTimeAsync(61_000);
+    await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
     await running;
     expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
     expect(env.free()).toBe(true);
@@ -221,6 +224,7 @@ describe("clock and signer-side expiry (review 4)", () => {
     await tick();
     env.clock.now = 1500;
     await vi.advanceTimersByTimeAsync(500_000);
+    await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
     await running;
     expect(signal?.aborted).toBe(true);
     expect(env.approval.at(-1)).toEqual({ type: "approval.released", accountId, jobId });

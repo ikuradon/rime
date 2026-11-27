@@ -7,7 +7,7 @@ import type { SessionHooks, WorkerDeps, WorkerSession } from "./handler.ts";
 import { refreshDeviceList } from "./devices.ts";
 import { handleRevoked } from "./revoked.ts";
 import { ready, runtime, type Ready } from "./session-runtime.ts";
-import { abortableFetch } from "./transport.ts";
+import { gatedFetch } from "./transport.ts";
 
 function sessionOf(
   rt: Runtime,
@@ -21,7 +21,7 @@ function sessionOf(
     clock,
     rt.origin,
     key,
-    abortableFetch(hooks.signal, rt.transport),
+    gatedFetch(hooks.signal, rt.transport),
     rt.requestOrigin ?? rt.origin,
     hooks.jobId,
   );

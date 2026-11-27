@@ -1,6 +1,7 @@
 /* oxlint-disable eslint/max-lines-per-function -- 状態表（docs/architecture.md 5 章）の遷移ごとの試験 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Approval, ApprovalRequest } from "../ui/confirm-contract.ts";
+import { RELEASE_MS } from "./transport.ts";
 import { accountId, job, jobId, setup } from "./handler-support.ts";
 
 const request: ApprovalRequest = {
@@ -68,6 +69,8 @@ async function stuckAsk(askDeadline: number) {
   await tick();
   env.clock.now = askDeadline;
   await vi.advanceTimersByTimeAsync((askDeadline - 1000) * 1000);
+  // 止まった署名器の後始末（release の上限）を待ってから、ロックと通知が決まる。
+  await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
   env.handler.receiveApproval(decide(allow));
   await running;
   return env;
