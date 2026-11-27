@@ -207,7 +207,7 @@ describe("leaving or timing out while the signer is still claiming", () => {
     const running = controller.start();
     clock.now = request.deadline + 1;
     enter?.();
-    await running; // approve の reject を投げ直す（署名器と同じ）
+    await running;
     expect(controller.state).toEqual({ phase: "closed", reason: "expired" });
   });
 
