@@ -9,6 +9,7 @@ pub(crate) struct RelayLease {
   pub signer: Id,
   pub client: Id,
   pub outbound: bool,
+  pub prepare_seconds: Option<u64>,
 }
 
 impl Store {
@@ -19,11 +20,21 @@ impl Store {
   ) -> JobResult<RelayLease> {
     self
       .job_work(clock, move |db, now| {
-        let (job, _) = db.current_lease(&access, now)?;
+        let (job, lease) = db.current_lease(&access, now)?;
+        db.check_job_owner(&job, lease)?;
+        db.check_job_authorization(&job, lease, now)?;
         Ok(RelayLease {
           signer: job.signer,
           client: job.client,
           outbound: job.outbound_device.is_some(),
+          prepare_seconds: (job.shared && job.outbound_device.is_none()).then(|| {
+            lease
+              .expires_at
+              .min(job.deadline)
+              .saturating_sub(now)
+              .saturating_sub(2)
+              .min(8)
+          }),
         })
       })
       .await

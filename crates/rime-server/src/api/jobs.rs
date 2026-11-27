@@ -17,6 +17,7 @@ use rime_core::{
 use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, MutexGuard};
 
+use crate::config::JobProtocol;
 use crate::store::{
   Id, hash,
   jobs::{Completion, JobAccess, JobError, JobSignTarget, JobSigningStart, LEASE_SECONDS},
@@ -149,22 +150,26 @@ async fn dispatch(api: &Api, key: Id, request: Request, body: &[u8]) -> Result<R
   let _operation = api.job_operations.lock(job).await;
   match action {
     Action::Claim => {
-      let JobClaimRequest {
-        restart,
-        approval_fence,
-      } = parse(body)?;
-      if restart.is_some() || approval_fence.is_some() {
+      let request: JobClaimRequest = parse(body)?;
+      if (request.restart.is_some() && request.approval_fence.is_some())
+        || (api.store.job_protocol() == JobProtocol::Legacy
+          && (request.restart.is_some() || request.approval_fence.is_some()))
+      {
         return Err(JobError::Invalid);
       }
-      Ok(
-        Json(
-          api
-            .store
-            .claim_incoming_job(job, account, key, clock)
-            .await?,
-        )
-        .into_response(),
-      )
+      let restart = request.restart.is_some();
+      let _relays = match api.job_relays.as_ref().filter(|_| restart) {
+        Some(runtime) => Some(runtime.lock().await),
+        None => None,
+      };
+      let claim = api
+        .store
+        .claim_incoming_job(job, account, key, request, clock)
+        .await?;
+      if restart && let Some(runtime) = &api.job_relays {
+        runtime.discard(job);
+      }
+      Ok(Json(claim).into_response())
     }
     Action::Outcome => {
       Ok(Json(api.store.job_outcome(job, account, key, clock).await?).into_response())
@@ -257,14 +262,116 @@ async fn run_step(
         event_id: done.event_id,
       }
     }
-    JobStep::PrepareRelays { .. }
-    | JobStep::BindRequest { .. }
-    | JobStep::Defer { .. }
-    | JobStep::Authorize { .. } => {
-      return Err(JobError::Invalid);
-    }
+    JobStep::PrepareRelays { .. } => return Err(JobError::Invalid),
+    shared => return run_shared_step(api, shared, access, body_hash).await,
   };
   Ok(reply)
+}
+
+async fn run_shared_step(
+  api: &Api,
+  step: JobStep,
+  access: impl FnOnce(LeaseRef) -> JobAccess,
+  body_hash: Id,
+) -> Result<JobStepReply, JobError> {
+  if api.store.job_protocol() != JobProtocol::Shared {
+    return Err(JobError::Invalid);
+  }
+  let clock = api.clock.clone();
+  match step {
+    JobStep::BindRequest {
+      lease,
+      request_key,
+      request_digest,
+    } => {
+      let access = access(lease);
+      api
+        .store
+        .bind_job_request(
+          access,
+          request_key.to_bytes(),
+          request_digest.to_bytes(),
+          clock,
+        )
+        .await
+    }
+    JobStep::Authorize {
+      lease,
+      sync_head,
+      member_version,
+      valid_before,
+    } => {
+      api
+        .store
+        .authorize_job(
+          access(lease),
+          sync_head,
+          member_version,
+          valid_before,
+          clock,
+        )
+        .await
+    }
+    JobStep::Defer {
+      lease,
+      expiry_response,
+      device_commitment,
+      signature_share,
+    } => {
+      let access = access(lease);
+      let _relays = match &api.job_relays {
+        Some(runtime) => Some(runtime.lock().await),
+        None => None,
+      };
+      if let Some(approval) = api
+        .store
+        .replayed_job_defer(access.clone(), body_hash, clock.clone())
+        .await?
+      {
+        return Ok(JobStepReply::Deferred { approval });
+      }
+      let event = UnsignedEvent {
+        pubkey: PublicKey::from_bytes(expiry_response.pubkey.to_bytes())
+          .map_err(|_| JobError::Invalid)?,
+        created_at: expiry_response.created_at,
+        kind: expiry_response.kind,
+        tags: expiry_response.tags,
+        content: expiry_response.content,
+      };
+      let device = DeviceSignature::decode(&device_commitment, &signature_share)?;
+      let JobSigningStart::Ready(round) = api
+        .store
+        .start_expiry_signature(access.clone(), event.clone(), body_hash, clock.clone())
+        .await?
+      else {
+        return Err(JobError::Invalid);
+      };
+      let (ticket, signed) = round.sign_response(&event, &device.commitment, &device.share)?;
+      let approval = api
+        .store
+        .finish_job_defer(
+          access.clone(),
+          ticket,
+          body_hash,
+          NostrEvent {
+            id: Hex32::from_bytes(&signed.id),
+            pubkey: expiry_response.pubkey,
+            created_at: signed.event.created_at,
+            kind: signed.event.kind,
+            tags: signed.event.tags,
+            content: signed.event.content,
+            sig: Hex64::from_bytes(&signed.sig),
+          },
+          clock,
+        )
+        .await?;
+      if let Some(runtime) = &api.job_relays {
+        runtime.discard(access.job);
+      }
+      Ok(JobStepReply::Deferred { approval })
+    }
+    _ => Err(JobError::Invalid),
+  }
 }
 
 struct DeviceSignature {
@@ -428,6 +535,7 @@ pub(super) fn job_failure(error: JobError, now: u64) -> Failure {
     JobError::RateLimited(until) => (ErrorCode::RateLimited, retry(until)).into(),
     JobError::SessionLimit => ErrorCode::RateLimited.into(),
     JobError::Unavailable => ErrorCode::Unavailable.into(),
+    JobError::DeadlinePending => (ErrorCode::Unavailable, Some(1000)).into(),
     JobError::Storage(error) => Failure::store(error),
   }
 }

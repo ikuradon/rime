@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rime_api::{B64, Hex32, JobClaim, LeaseRef, OutboundJob, StartOutboundRequest};
+use rime_api::{
+  B64, Hex32, JobClaim, JobClaimRequest, LeaseRef, OutboundJob, StartOutboundRequest,
+};
 use rusqlite::{OptionalExtension as _, params};
 
 use super::{
@@ -27,11 +29,12 @@ impl Store {
     id: Id,
     account: Id,
     device: Id,
+    request: JobClaimRequest,
     clock: Arc<dyn Clock>,
   ) -> JobResult<JobClaim> {
     self
       .job_work(clock, move |db, now| {
-        db.claim_incoming_job(id, account, device, now)
+        db.claim_incoming_job(id, account, device, &request, now)
       })
       .await
   }
@@ -132,7 +135,7 @@ impl Database {
         seconds: LEASE_SECONDS,
       },
       now,
-      true,
+      Some(&JobClaimRequest::default()),
     )?;
     let access = JobAccess {
       job: id,
@@ -174,6 +177,7 @@ impl Database {
     id: Id,
     account: Id,
     device: Id,
+    request: &JobClaimRequest,
     now: u64,
   ) -> JobResult<JobClaim> {
     self.check_job_device(account, device, now)?;
@@ -193,10 +197,10 @@ impl Database {
       ClaimPairs {
         signer,
         user: Some(user),
-        seconds: LEASE_SECONDS,
+        seconds: if job.shared { 10 } else { LEASE_SECONDS },
       },
       now,
-      true,
+      Some(request),
     )?;
     let access = JobAccess {
       job: id,
@@ -238,7 +242,13 @@ impl Database {
     Ok(result)
   }
 
-  fn active_job_pair(&self, account: Id, device: Id, purpose: &str, now: u64) -> JobResult<Id> {
+  pub(super) fn active_job_pair(
+    &self,
+    account: Id,
+    device: Id,
+    purpose: &str,
+    now: u64,
+  ) -> JobResult<Id> {
     self
       .main
       .query_row(

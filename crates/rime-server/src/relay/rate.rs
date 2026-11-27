@@ -45,6 +45,14 @@ impl TokenBucket {
     self.credit_at(now, u128::from(rate) * TOKEN, capacity) == capacity
   }
 
+  pub(super) fn full_at(&self, rate: u32, burst: u32) -> Instant {
+    let deficit = (u128::from(burst) * TOKEN).saturating_sub(self.credit);
+    let nanos = u64::try_from(deficit)
+      .unwrap_or(u64::MAX)
+      .div_ceil(u64::from(rate));
+    self.updated + Duration::from_nanos(nanos)
+  }
+
   pub(super) fn available(&self, now: Instant, rate: u32, burst: u32) -> bool {
     self.credit_at(now, u128::from(rate) * TOKEN, u128::from(burst) * TOKEN) >= TOKEN
   }

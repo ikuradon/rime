@@ -220,12 +220,15 @@ impl Database {
     {
       return self.schedule_kit_revocation(account, target, now);
     }
-    self.revoke(Tombstone {
-      account,
-      device: target,
-      pair: None,
-      at: now,
-    })?;
+    self.revoke_by(
+      Tombstone {
+        account,
+        device: target,
+        pair: None,
+        at: now,
+      },
+      Some(key),
+    )?;
     let notice = self.revocation_notice(&target)?;
     Ok(RevokeDeviceResponse {
       state: DeviceState::Revoked,

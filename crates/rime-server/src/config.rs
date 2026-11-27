@@ -8,6 +8,59 @@ use rime_api::Registration;
 /// Name of the environment variable that selects who may create accounts.
 pub const REGISTRATION_ENV: &str = "REGISTRATION";
 
+/// Job and permission-log protocol offered by the server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JobProtocol {
+  /// API v1 for existing devices.
+  #[default]
+  Legacy,
+  /// API v2 with shared approval and durable request ownership.
+  Shared,
+}
+
+impl JobProtocol {
+  pub(crate) const fn api_version(self) -> u32 {
+    match self {
+      Self::Legacy => rime_api::API_VERSION,
+      Self::Shared => 2,
+    }
+  }
+
+  /// Loads the deployment mode and the approval lifetime in seconds.
+  ///
+  /// # Errors
+  /// Returns an error for unknown modes or lifetimes outside 120–3600.
+  pub fn from_env() -> anyhow::Result<(Self, u64)> {
+    fn optional(name: &str) -> anyhow::Result<Option<String>> {
+      match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(anyhow::anyhow!("invalid {name}: {error}")),
+      }
+    }
+    let protocol = optional("RIME_JOB_PROTOCOL")?;
+    let protocol = match protocol.as_deref() {
+      None | Some("legacy") => Self::Legacy,
+      Some("shared") => Self::Shared,
+      Some(_) => anyhow::bail!("RIME_JOB_PROTOCOL must be legacy or shared"),
+    };
+    let timeout = optional("RIME_JOB_APPROVAL_TIMEOUT_SECONDS")?;
+    let seconds = match timeout.as_deref() {
+      None => 300,
+      Some(value) => value
+        .parse::<u64>()
+        .ok()
+        .filter(|seconds| {
+          value.bytes().all(|byte| byte.is_ascii_digit()) && (120..=3600).contains(seconds)
+        })
+        .ok_or_else(|| {
+          anyhow::anyhow!("RIME_JOB_APPROVAL_TIMEOUT_SECONDS must be an integer from 120 to 3600")
+        })?,
+    };
+    Ok((protocol, seconds))
+  }
+}
+
 /// The value of `REGISTRATION` is not one of `invite`, `open`, `closed`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("REGISTRATION must be invite, open or closed")]

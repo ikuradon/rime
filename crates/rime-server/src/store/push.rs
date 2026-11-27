@@ -111,6 +111,7 @@ impl Store {
     key: Id,
     version: u64,
     active_only: bool,
+    job: Option<(Id, bool)>,
     clock: std::sync::Arc<dyn super::Clock>,
     start: impl FnOnce(u64) -> Option<T> + Send + 'static,
   ) -> Result<Option<T>> {
@@ -121,6 +122,11 @@ impl Store {
           return Ok(None);
         };
         ensure!(current == version, "push subscription changed before POST");
+        if let Some((job, approval)) = job
+          && !db.check_job_push(job, key, version, approval, now)?
+        {
+          return Ok(None);
+        }
         Ok(start(now))
       })
       .await

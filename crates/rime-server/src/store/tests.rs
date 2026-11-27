@@ -13,6 +13,7 @@ use rime_api::{CreateAccountRequest, ErrorCode, Hex32, Registration};
 use super::{accounts::operation_result, *};
 use crate::kms::{Binding, KeyProvider, RETENTION_SECONDS, envelope_version, with_key_checkpoint};
 
+mod audit;
 mod jobs;
 
 const TARGET: Id = [11; 32];
@@ -178,7 +179,14 @@ fn crash_worker() {
       .block_on(crash_transfer_via_http(root));
     panic!("transfer returned before reaching checkpoint {stage}");
   }
-  let mut db = Database::open(&root.join("data"), &root.join("master.key")).unwrap();
+  let protocol = if stage == "job_binding_intent_committed" {
+    JobProtocol::Shared
+  } else {
+    JobProtocol::Legacy
+  };
+  let mut db =
+    Database::open_with_job_protocol(&root.join("data"), &root.join("master.key"), protocol, 300)
+      .unwrap();
   db.checkpoint = stop_at_checkpoint;
   if stage.starts_with("key_") {
     with_key_checkpoint(
@@ -191,6 +199,8 @@ fn crash_worker() {
     .unwrap();
   } else if stage.starts_with("restore_") {
     assert!(db.confirm_restore().unwrap());
+  } else if stage == "job_binding_intent_committed" {
+    jobs::crash_after_binding_intent(&mut db);
   } else if stage == "job_t1" {
     let id = Hex32::try_from(argument.unwrap()).unwrap().to_bytes();
     jobs::crash_after_job_t1(&mut db, id);
@@ -381,19 +391,14 @@ fn job_and_push_migrations_coexist_on_fresh_and_existing_databases() {
     let tables = db
       .prepare(
         "SELECT name FROM sqlite_schema
-       WHERE name IN ('job_ecdh_replies', 'push_deliveries') ORDER BY rowid",
+       WHERE name IN ('job_ecdh_replies', 'push_deliveries') ORDER BY name",
       )
       .unwrap()
       .query_map([], |row| row.get::<_, String>(0))
       .unwrap()
       .collect::<rusqlite::Result<Vec<_>>>()
       .unwrap();
-    let expected = if previous == Some(500) {
-      ["push_deliveries", "job_ecdh_replies"]
-    } else {
-      ["job_ecdh_replies", "push_deliveries"]
-    };
-    assert_eq!(tables, expected);
+    assert_eq!(tables, ["job_ecdh_replies", "push_deliveries"]);
     assert_eq!(
       count(&db, "job_ecdh_replies"),
       u64::from(previous == Some(401))
@@ -408,6 +413,99 @@ fn job_and_push_migrations_coexist_on_fresh_and_existing_databases() {
       u64::try_from(MAIN_MIGRATIONS.len()).unwrap()
     );
   }
+}
+
+#[test]
+fn job_migration_0600_preserves_signing_round_and_push_attempt() {
+  let mut db = Connection::open_in_memory().unwrap();
+  db.pragma_update(None, "foreign_keys", true).unwrap();
+  let previous = MAIN_MIGRATIONS.partition_point(|(number, _)| *number < 600);
+  migrate(&mut db, &MAIN_MIGRATIONS[..previous]).unwrap();
+  let job = [21_u8; 32];
+  let lease = [24_u8; 32];
+  let nonce = [26_u8; 32];
+  let message = [27_u8; 32];
+  let body_hash = [28_u8; 32];
+  db.execute("INSERT INTO accounts (id) VALUES (?1)", [TARGET])
+    .unwrap();
+  db.execute(
+    "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+     VALUES (?1, ?2, 'active device', ?3, 0, 'active')",
+    params![DEVICE, TARGET, NOW],
+  )
+  .unwrap();
+  db.execute(
+    "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, state, fence,
+     lease_id, device_key, signer_pair, user_pair, lease_expires_at, client_generation, sync_head)
+     VALUES (?1, ?2, ?3, ?4, X'7B7D', ?5, 'leased', 1, ?6, ?7, ?8, ?9, ?10, 0, 0)",
+    params![
+      job,
+      TARGET,
+      [22_u8; 32],
+      [23_u8; 32],
+      NOW + 120,
+      lease,
+      DEVICE,
+      [25_u8; 32],
+      [29_u8; 32],
+      NOW + 30
+    ],
+  )
+  .unwrap();
+  db.execute(
+    "INSERT INTO nonce_refs VALUES (?1, 'fixture signing round', ?2, 1)",
+    params![lease, nonce],
+  )
+  .unwrap();
+  db.execute(
+    "INSERT INTO job_signing_rounds VALUES (?1, 'response', ?2, X'CAFE', ?3, ?4)",
+    params![lease, nonce, message, body_hash],
+  )
+  .unwrap();
+  db.execute(
+    "INSERT INTO job_push_attempts VALUES (?1, ?2, ?3)",
+    params![job, DEVICE, NOW],
+  )
+  .unwrap();
+
+  let assert_rows = |db: &Connection| {
+    assert_eq!(db.query_row(
+      "SELECT nonce_id, commitment, message_id, request_hash, consumed FROM job_signing_rounds
+       JOIN nonce_refs USING (nonce_id) WHERE lease_id = ?1 AND job_signing_rounds.purpose = 'response'",
+      [lease], |row| Ok((row.get::<_, Id>(0)?, row.get::<_, Vec<u8>>(1)?,
+        row.get::<_, Id>(2)?, row.get::<_, Id>(3)?, row.get::<_, bool>(4)?)),
+    ).unwrap(), (nonce, vec![0xca, 0xfe], message, body_hash, true));
+    assert_eq!(
+      db.query_row(
+        "SELECT sent_at FROM job_push_attempts WHERE job_id = ?1 AND device_key = ?2",
+        params![job, DEVICE],
+        |row| row.get::<_, u64>(0),
+      )
+      .unwrap(),
+      NOW
+    );
+    assert!(
+      db.prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .query([])
+        .unwrap()
+        .next()
+        .unwrap()
+        .is_none()
+    );
+  };
+  assert_rows(&db);
+  let before_authorization_ids = MAIN_MIGRATIONS.partition_point(|(number, _)| *number < 602);
+  migrate(&mut db, &MAIN_MIGRATIONS[..before_authorization_ids]).unwrap();
+  assert_rows(&db);
+  db.execute(
+    "INSERT INTO job_authorizations VALUES (?1, ?2, 0, zeroblob(32), 1, ?3)",
+    params![job, lease, NOW + 8],
+  )
+  .unwrap();
+  migrate(&mut db, MAIN_MIGRATIONS).unwrap();
+  assert_eq!(count(&db, "job_authorizations"), 0);
+  assert_rows(&db);
 }
 
 #[test]
@@ -856,7 +954,10 @@ fn nonce_writer_migration_closes_attempts_without_a_shutdown_record() {
   let current = guard(db.nonce_epoch().unwrap());
   assert!(current.epoch.is_some());
   assert!(db.consume_nonce(&TARGET, PURPOSE, &id, &current).is_err());
-  assert_eq!(count(&db.local, "schema_migrations"), 3);
+  assert_eq!(
+    count(&db.local, "schema_migrations"),
+    LOCAL_MIGRATIONS.len() as u64
+  );
 }
 
 #[test]

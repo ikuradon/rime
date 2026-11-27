@@ -519,6 +519,98 @@ async fn sustained_signature_failures_disconnect_the_external_relay() {
 }
 
 #[tokio::test]
+async fn hub_connection_budget_spans_external_and_reconnected_builtin_sockets() {
+  let mut fixture = Fixture::with_config(
+    8,
+    RelayConfig {
+      messages_per_second: 1_000,
+      signer_requests_per_second: 256,
+      ..RelayConfig::default()
+    },
+  );
+  let signer = Keys::generate().public_key();
+  let client = Keys::generate();
+  let (url, socket) = fixture.external();
+  let (_, prepared) =
+    fixture
+      .hub
+      .watch(watch(signer, vec![url.clone()], Timestamp::now().as_secs()));
+  let mut remote = deadline(socket).await.unwrap();
+  let sub_id = recv(&mut remote).await[1].clone();
+  send(&mut remote, json!(["EOSE", sub_id])).await;
+  assert_eq!(deadline(prepared).await.unwrap()[1], ready(&url, true));
+
+  let (mut local, server) = fixture.built_in().await;
+  // Keep rate-limit time fixed during real socket I/O. The blocking task
+  // inhibits auto-advance and times out in real time if an I/O assertion stalls.
+  tokio::time::pause();
+  let (done, barrier) = std::sync::mpsc::channel();
+  let hold_clock =
+    tokio::task::spawn_blocking(move || barrier.recv_timeout(Duration::from_secs(10)));
+  for index in 0..60 {
+    let request = event(&client, signer, &format!("external {index}"));
+    send(&mut remote, json!(["EVENT", sub_id, &*request])).await;
+    let admitted = deadline(fixture.requests.recv()).await.unwrap();
+    assert_eq!(admitted.relay, RelayRef::External(url.clone()));
+    assert_eq!(admitted.event.id, request.id);
+  }
+  for index in 0..60 {
+    let request = event(&client, signer, &format!("built-in {index}"));
+    send(&mut local, json!(["EVENT", &*request])).await;
+    assert_eq!(recv(&mut local).await, json!(["OK", request.id, true, ""]));
+    assert_eq!(
+      deadline(fixture.requests.recv()).await.unwrap().event.id,
+      request.id
+    );
+  }
+  local.close(None).await.unwrap();
+  drop(local);
+  let (mut reconnected, second_server) = fixture.built_in().await;
+  let excess = event(&client, signer, "reject after reconnect");
+  send(&mut reconnected, json!(["EVENT", &*excess])).await;
+  assert_eq!(
+    recv(&mut reconnected).await,
+    json!([
+      "OK",
+      excess.id,
+      false,
+      "rate-limited: signer-client request rate exceeded"
+    ]),
+  );
+
+  let rejected = event(&client, signer, "drop external excess");
+  send(&mut remote, json!(["EVENT", sub_id, &*rejected])).await;
+  let marker = event(
+    &Keys::generate(),
+    signer,
+    "independent client on the same socket",
+  );
+  send(&mut remote, json!(["EVENT", sub_id, &*marker])).await;
+  assert_eq!(
+    deadline(fixture.requests.recv()).await.unwrap().event.id,
+    marker.id
+  );
+  assert!(matches!(
+    fixture.requests.try_recv(),
+    Err(mpsc::error::TryRecvError::Empty)
+  ));
+  tokio::time::advance(Duration::from_millis(500)).await;
+  send(&mut reconnected, json!(["EVENT", &*excess])).await;
+  assert_eq!(
+    recv(&mut reconnected).await,
+    json!(["OK", excess.id, true, ""])
+  );
+  assert_eq!(
+    deadline(fixture.requests.recv()).await.unwrap().event.id,
+    excess.id
+  );
+  done.send(()).unwrap();
+  hold_clock.await.unwrap().unwrap();
+  server.abort();
+  second_server.abort();
+}
+
+#[tokio::test]
 async fn both_relay_routes_share_one_inbox_and_publish_on_their_wire_connections() {
   let mut fixture = Fixture::new(1);
   let signer = Keys::generate();

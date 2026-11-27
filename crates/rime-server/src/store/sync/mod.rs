@@ -23,6 +23,7 @@ use super::{
   enrollments::{account, counter, publish::SqlPublishRegistry},
   recovery::point,
 };
+use crate::config::JobProtocol;
 use staging::Candidate;
 
 pub(crate) enum SyncRequest {
@@ -126,7 +127,12 @@ impl Database {
     isolated: bool,
   ) -> Result<AppendSyncReply> {
     let Session { account, key, .. } = *session;
-    require(body.suppress_push.is_none(), ErrorCode::BadRequest)?;
+    let shared = self.job_protocol == JobProtocol::Shared;
+    require(
+      shared || body.suppress_push.is_none(),
+      ErrorCode::BadRequest,
+    )?;
+    let suppress_push = body.suppress_push.unwrap_or(false);
     let membership = scope(account, CounterKind::Membership);
     let member_version = u64::try_from(counter(&self.main, membership)?)?;
     let rotation = AppendSyncReply::RotationRequired { member_version };
@@ -186,7 +192,13 @@ impl Database {
           &entry,
           &tags,
         )?;
-        finish_entry(tx, account, &next, &tags, session.now)?;
+        finish_entry(
+          tx,
+          account,
+          &next,
+          &tags,
+          (!suppress_push).then_some(session.now),
+        )?;
         remember(tx, key, op_id, op, &reply)
       })?;
       return Ok(reply);
@@ -296,7 +308,7 @@ impl Database {
         ],
       )?;
       candidate.promote(tx, next.seq)?;
-      finish_entry(tx, account, &next, &tags, session.now)?;
+      finish_entry(tx, account, &next, &tags, Some(session.now))?;
       remember(tx, key, op_id, op, &next)
     })?;
     Ok(next)
@@ -317,7 +329,11 @@ fn epoch_state(db: &Connection, account: Id) -> Result<Option<EpochState>> {
   ).optional()?)
 }
 
-fn head(db: &Connection, account: Id) -> Result<SyncHead> {
+pub(super) fn published_membership(db: &Connection, account: Id) -> Result<Option<u64>> {
+  Ok(epoch_state(db, account)?.map(|state| state.member_version))
+}
+
+pub(super) fn head(db: &Connection, account: Id) -> Result<SyncHead> {
   match point(db, scope(account, CounterKind::LogHead))? {
     None => Ok(SyncHead {
       seq: 0,
@@ -397,20 +413,22 @@ fn finish_entry(
   account: Id,
   next: &SyncHead,
   tags: &[Hex32],
-  now: u64,
+  push_at: Option<u64>,
 ) -> Result<()> {
   tx.execute(
     "INSERT INTO sync_tags SELECT ?1, value, ?2 FROM json_each(?3)",
     params![account, next.seq, serde_json::to_string(tags)?],
   )?;
-  let message = PushMessage::Sync {
-    account_id: Hex32::from_bytes(&account),
-    head: next.seq,
-  };
-  tx.execute(
-    "INSERT INTO sync_push_outbox (account_id, seq, message, created_at) VALUES (?1, ?2, ?3, ?4)",
-    params![account, next.seq, serde_json::to_vec(&message)?, now],
-  )?;
+  if let Some(now) = push_at {
+    let message = PushMessage::Sync {
+      account_id: Hex32::from_bytes(&account),
+      head: next.seq,
+    };
+    tx.execute(
+      "INSERT INTO sync_push_outbox (account_id, seq, message, created_at) VALUES (?1, ?2, ?3, ?4)",
+      params![account, next.seq, serde_json::to_vec(&message)?, now],
+    )?;
+  }
   tx.execute(
     "DELETE FROM sync_candidates WHERE account_id = ?1",
     [account],

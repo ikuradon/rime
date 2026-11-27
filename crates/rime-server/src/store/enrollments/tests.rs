@@ -543,6 +543,31 @@ fn transfer_crash_keeps_main_atomic_and_replays_committed_tombstones() {
       })
       .unwrap();
     assert_eq!(state, if committed { "completed" } else { "pending" });
+    let facts = db
+      .local
+      .prepare(
+        "SELECT kind, state, occurred_at, actor FROM audit_outbox
+       WHERE kind IN ('transfer_in', 'transfer_out') ORDER BY kind",
+      )
+      .unwrap()
+      .query_map([], |row| {
+        Ok((
+          row.get::<_, String>(0)?,
+          row.get::<_, String>(1)?,
+          row.get::<_, u64>(2)?,
+          row.get::<_, Option<Id>>(3)?,
+        ))
+      })
+      .unwrap()
+      .collect::<rusqlite::Result<Vec<_>>>()
+      .unwrap();
+    assert_eq!(facts.len(), 2);
+    assert!(
+      facts
+        .iter()
+        .all(|(_, state, time, _)| state == if committed { "fact" } else { "gap" } && *time == AT)
+    );
+    assert_eq!(facts[1].3, None);
     assert_eq!(
       db.scopes_closed(&[Scope {
         subject: ACCOUNT,

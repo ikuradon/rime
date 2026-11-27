@@ -4,12 +4,17 @@
 mod completion;
 mod delivery;
 mod http;
+mod journal;
 mod relays;
+mod shared;
 mod signing;
 
 use std::sync::Arc;
 
-use rime_api::{Hex32, JobOutcome, JobOutcomeState, JobProgress, Lease, LeaseRef, Nip46Request};
+use rime_api::{
+  ApprovalWait, Hex32, JobClaimRequest, JobOutcome, JobOutcomeState, JobProgress, Lease, LeaseRef,
+  Nip46Request,
+};
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 use super::{
@@ -18,6 +23,7 @@ use super::{
 };
 
 pub use completion::{Completion, OutboxEntry};
+pub(crate) use delivery::ApprovalPush;
 pub(crate) use http::LEASE_SECONDS;
 pub(crate) use relays::RelayLease;
 pub(super) use signing::JobNonceBinding;
@@ -36,6 +42,9 @@ pub enum JobError {
   /// Store in restore mode, or an applicable scope is closed.
   #[error("job storage unavailable")]
   Unavailable,
+  /// The deadline passed but the terminal outcome is still being recorded.
+  #[error("job deadline is being processed")]
+  DeadlinePending,
   /// No device is registered with the authenticated key.
   #[error("unknown device")]
   Unauthorized,
@@ -196,6 +205,10 @@ struct JobRow {
   completion_hash: Option<Id>,
   response: Option<Id>,
   session_applied: bool,
+  shared: bool,
+  approval_fence: Option<u64>,
+  approval_deadline: Option<u64>,
+  response_fence: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -223,10 +236,12 @@ impl JobRow {
   fn load(main: &Connection, id: Id, account: Id) -> JobResult<Self> {
     main
       .query_row(
-        "SELECT signer_key, client_key, request, outbound_device, deadline, state, fence,
-          lease_id, device_key, signer_pair, user_pair, lease_expires_at, client_generation,
-          sync_head, user_signature, ecdh_peer, completion_hash, response_id, session_applied
-         FROM jobs WHERE id = ?1 AND account_id = ?2",
+        "SELECT signer_key, client_key, request, outbound_device, deadline, state, j.fence,
+          j.lease_id, j.device_key, signer_pair, user_pair, lease_expires_at, client_generation,
+          sync_head, user_signature, ecdh_peer, completion_hash, response_id, session_applied,
+          shared, w.fence, approval_deadline, response_fence
+         FROM jobs j LEFT JOIN job_approval_waits w ON w.job_id = j.id
+         WHERE j.id = ?1 AND j.account_id = ?2",
         params![id, account],
         |r| Self::read(r, id, account),
       )
@@ -281,11 +296,19 @@ impl JobRow {
       completion_hash: r.get(16)?,
       response: r.get(17)?,
       session_applied: r.get(18)?,
+      shared: r.get(19)?,
+      approval_fence: r.get(20)?,
+      approval_deadline: r.get(21)?,
+      response_fence: r.get(22)?,
     })
   }
 
   fn closed(&self, now: u64) -> bool {
-    self.deadline <= now || !matches!(self.state.as_str(), "queued" | "leased")
+    self.deadline <= now
+      || !matches!(
+        self.state.as_str(),
+        "queued" | "leased" | "awaiting_approval"
+      )
   }
 
   fn check_audience(&self, device: Id) -> JobResult<()> {
@@ -360,7 +383,7 @@ impl Store {
   ) -> JobResult<ClaimedJob> {
     self
       .job_work(clock, move |db, now| {
-        db.claim_job(job, account, device, pairs, now, false)
+        db.claim_job(job, account, device, pairs, now, None)
       })
       .await
   }
@@ -385,8 +408,8 @@ impl Store {
   pub async fn release_job(&self, access: JobAccess, clock: Arc<dyn Clock>) -> JobResult<()> {
     self
       .job_work(clock, move |db, now| {
-        let (job, _) = db.current_lease(&access, now)?;
-        let state = if job.outbound_device.is_some() {
+        let (job, lease) = db.current_lease(&access, now)?;
+        let state = if job.outbound_device.is_some() || db.is_job_follower(&job, lease)? {
           "cancelled"
         } else {
           "queued"
@@ -404,7 +427,10 @@ impl Store {
       .job_work(clock, move |db, now| {
         db.check_job_scope(account, CounterKind::Account)?;
         let job = JobRow::load(&db.main, id, account)?;
-        if matches!(job.state.as_str(), "queued" | "leased") {
+        if matches!(
+          job.state.as_str(),
+          "queued" | "leased" | "awaiting_approval"
+        ) {
           let state = if job.deadline <= now {
             "expired"
           } else {
@@ -432,10 +458,26 @@ impl Store {
         db.check_job_device(account, device, now)?;
         let job = JobRow::load(&db.main, id, account)?;
         job.check_audience(device)?;
-        let state = if job.state == "completed" {
+        db.check_job_journal(&job)?;
+        let approval = if job.closed(now) {
+          None
+        } else {
+          job.approval_fence.map(|fence| ApprovalWait {
+            fence,
+            deadline: job.deadline,
+          })
+        };
+        let state = if job.state == "expired_with_response" {
+          JobOutcomeState::ExpiredWithResponse
+        } else if job.state == "completed" {
           JobOutcomeState::Completed
         } else if job.closed(now) {
+          if job.approval_fence.is_some() {
+            return Err(JobError::DeadlinePending);
+          }
           JobOutcomeState::Closed
+        } else if approval.is_some() && job.lease.is_none_or(|lease| lease.expires_at <= now) {
+          JobOutcomeState::AwaitingApproval
         } else {
           JobOutcomeState::Open
         };
@@ -446,9 +488,11 @@ impl Store {
             .lease
             .filter(|lease| state == JobOutcomeState::Open && lease.expires_at > now)
             .map(|lease| lease.expires_at),
-          approval: None,
-          approval_deadline: None,
-          response_fence: None,
+          approval,
+          approval_deadline: (state == JobOutcomeState::ExpiredWithResponse)
+            .then_some(job.approval_deadline)
+            .flatten(),
+          response_fence: job.response_fence,
           user_signature: job.progress.user_signature,
           response_event_id: job.response.map(|id| Hex32::from_bytes(&id)),
           session_applied: job.session_applied,
@@ -564,8 +608,12 @@ impl Database {
     self.nonce_epoch()?;
     let job = JobRow::load(&self.main, access.job, access.account)?;
     job.check_audience(access.device)?;
+    self.check_job_journal(&job)?;
     if job.closed(now) {
       return Err(JobError::Closed);
+    }
+    if job.shared {
+      self.check_job_signer(job.account, job.signer)?;
     }
     let lease = job
       .lease
@@ -622,7 +670,7 @@ impl Database {
       if account != input.account || previous.event != input.request.event {
         return Err(JobError::Conflict);
       }
-      if matches!(state.as_str(), "queued" | "leased") {
+      if matches!(state.as_str(), "queued" | "leased" | "awaiting_approval") {
         let limit =
           MAX_REQUEST_RELAYS - usize::from(previous_built_in.is_none() && built_in_relay.is_none());
         if built_in_relay.is_some()
@@ -642,8 +690,8 @@ impl Database {
       return Err(JobError::Closed);
     }
     self.main.execute(
-      "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, next_push_at, built_in_relay)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+      "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, next_push_at, built_in_relay, shared)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
       params![
         id,
         input.account,
@@ -652,7 +700,8 @@ impl Database {
         serde_json::to_vec(&input.request)?,
         input.deadline,
         input.next_push_at,
-        built_in_relay
+        built_in_relay,
+        self.job_protocol == crate::config::JobProtocol::Shared,
       ],
     )?;
     Ok(id)
@@ -729,15 +778,16 @@ impl Database {
     let id: Id = random()?;
     let tx = self.main.transaction()?;
     tx.execute(
-      "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+      "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline, shared)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
       params![
         id,
         input.account,
         input.signer,
         input.client,
         input.device,
-        input.deadline
+        input.deadline,
+        self.job_protocol == crate::config::JobProtocol::Shared,
       ],
     )?;
     super::accounts::insert_operation(&tx, &input.device, &input.op_id, &operation, &id)?;
@@ -752,26 +802,50 @@ impl Database {
     device: Id,
     pairs: ClaimPairs,
     now: u64,
-    needs_signer_ecdh: bool,
+    request: Option<&JobClaimRequest>,
   ) -> JobResult<ClaimedJob> {
     self.check_job_device(account, device, now)?;
     self.check_job_scope(account, CounterKind::LogHead)?;
     self.nonce_epoch()?;
     let job = JobRow::load(&self.main, id, account)?;
     job.check_audience(device)?;
+    self.check_job_journal(&job)?;
     if job.closed(now) {
       return Err(JobError::Closed);
     }
-    if let Some(lease) = job.lease.filter(|lease| lease.expires_at > now) {
+    if job.shared {
+      self.check_job_signer(job.account, job.signer)?;
+    }
+    let live = job.lease.filter(|lease| lease.expires_at > now);
+    let restart = request.and_then(|request| request.restart.as_ref());
+    if restart.is_none() {
+      match (
+        job.approval_fence,
+        request.and_then(|request| request.approval_fence),
+      ) {
+        (Some(_), None) => return Err(JobError::Conflict),
+        (actual, given) if actual != given => return Err(JobError::LeaseLost),
+        _ => {}
+      }
+    }
+    if let Some(lease) = live {
       if lease.device != device {
         return Err(JobError::Held(lease.expires_at));
       }
       self.check_lease_pairs(&job, lease, now)?;
-      if self.interrupted_job_round(lease.id, job.progress.user_signature.is_some())? {
-        self.end_job_lease(&job, "queued", now)?;
-        return Err(JobError::LeaseLost);
+      if let Some(restart) = restart {
+        if restart.lease_id.to_bytes() != lease.id || restart.fence != job.fence {
+          return Err(JobError::LeaseLost);
+        }
+      } else {
+        if self.interrupted_job_round(lease.id, job.progress.user_signature.is_some())? {
+          self.end_job_lease(&job, "queued", now)?;
+          return Err(JobError::LeaseLost);
+        }
+        return job.snapshot(lease);
       }
-      return job.snapshot(lease);
+    } else if restart.is_some() {
+      return Err(JobError::LeaseLost);
     }
     if pairs.seconds == 0 || (job.outbound_device.is_none() != pairs.user.is_some()) {
       return Err(JobError::Invalid);
@@ -798,13 +872,14 @@ impl Database {
     self.check_lease_pairs(&job, lease, now)?;
     // Claim and B's ECDH admission run on the same writer. Check the shared
     // window before replacing the lease or deleting the previous rounds.
-    if needs_signer_ecdh {
+    if request.is_some() {
       signing::check_ecdh_budget(&self.main, account, now)?;
     }
     let tx = self.main.transaction()?;
     if let Some(old) = job.lease {
       drop_rounds(&tx, &old.id)?;
     }
+    tx.execute("DELETE FROM job_authorizations WHERE job_id = ?1", [id])?;
     job.fence = tx.query_row(
       "UPDATE jobs SET state = 'leased', fence = fence + 1, next_push_at = NULL,
         lease_id = ?1, device_key = ?2, signer_pair = ?3, user_pair = ?4,
@@ -831,6 +906,11 @@ impl Database {
 
   fn renew_job(&mut self, access: &JobAccess, seconds: u64, now: u64) -> JobResult<Lease> {
     let (job, mut lease) = self.current_lease(access, now)?;
+    let seconds = if job.shared && job.outbound_device.is_none() {
+      10
+    } else {
+      seconds
+    };
     if seconds == 0 {
       return Err(JobError::Invalid);
     }
@@ -845,12 +925,19 @@ impl Database {
   }
 
   fn end_job_lease(&mut self, job: &JobRow, state: &str, now: u64) -> JobResult<()> {
+    let op = if state == "queued" {
+      None
+    } else {
+      self.terminal_intent(job, state, None)?
+    };
     let tx = self.main.transaction()?;
     if let Some(lease) = job.lease {
       drop_rounds(&tx, &lease.id)?;
     }
     clear_lease(&tx, job.id, state, Some(now))?;
+    let seq = shared::record_terminal_choice(&tx, job.id, op)?;
     tx.commit()?;
+    self.confirm_terminal_choice(seq)?;
     if let Some(lease) = job.lease {
       self.prune_job_nonces(lease.id)?;
     }
@@ -961,6 +1048,18 @@ fn drop_rounds(tx: &Connection, lease: &Id) -> rusqlite::Result<()> {
 }
 
 fn clear_lease(tx: &Connection, id: Id, state: &str, now: Option<u64>) -> rusqlite::Result<()> {
+  let awaiting = state == "queued"
+    && tx.query_row(
+      "SELECT EXISTS (SELECT 1 FROM job_approval_waits WHERE job_id = ?1)",
+      [id],
+      |row| row.get::<_, bool>(0),
+    )?;
+  let state = if awaiting { "awaiting_approval" } else { state };
+  tx.execute("DELETE FROM job_authorizations WHERE job_id = ?1", [id])?;
+  if state != "queued" && state != "awaiting_approval" {
+    tx.execute("DELETE FROM job_approval_waits WHERE job_id = ?1", [id])?;
+    tx.execute("DELETE FROM job_approval_pushes WHERE job_id = ?1", [id])?;
+  }
   if state != "queued" {
     tx.execute("DELETE FROM job_push_attempts WHERE job_id = ?1", [id])?;
   }
@@ -968,7 +1067,7 @@ fn clear_lease(tx: &Connection, id: Id, state: &str, now: Option<u64>) -> rusqli
     "UPDATE jobs SET state = ?1, lease_id = NULL, device_key = NULL, signer_pair = NULL,
       user_pair = NULL, lease_expires_at = NULL, client_generation = NULL, sync_head = NULL,
       next_push_at = CASE WHEN ?1 = 'queued' AND outbound_device IS NULL THEN COALESCE(?2, 0) END,
-      closed_at = CASE WHEN ?1 <> 'queued' THEN ?2 END WHERE id = ?3",
+      closed_at = CASE WHEN ?1 NOT IN ('queued', 'awaiting_approval') THEN ?2 END WHERE id = ?3",
     params![state, now, id],
   )?;
   Ok(())

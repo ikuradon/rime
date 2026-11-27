@@ -266,6 +266,7 @@ impl Database {
     decided(row, decision)
   }
 
+  #[allow(clippy::too_many_lines)]
   fn finish_activation(
     &mut self,
     row: &Enrollment,
@@ -342,11 +343,15 @@ impl Database {
       .iter()
       .map(|(id, revocation)| (*id, revocation.mark))
       .collect();
-    let committed = self.tracked_with_tombstones(&updates, &marks, |tx, local| {
-      let now = clock.now();
-      ensure_current(tx, local, &row.id, id, now)?;
-      kits::admit(tx, row, kind, now)?;
-      let recovered = kits::check_source(tx, local, row, now)?;
+    let revoked = old_kit
+      .as_ref()
+      .map(|(_, revocation)| revocation.mark.device);
+    let facts = activation_facts(row, group, activates_device, revoked, now);
+    let committed = self.tracked_with_audit(&updates, &marks, &facts, |tx, local| {
+      let checked_at = clock.now();
+      ensure_current(tx, local, &row.id, id, checked_at)?;
+      kits::admit(tx, row, kind, checked_at)?;
+      let recovered = kits::check_source(tx, local, row, checked_at)?;
       if row.purpose == KeyPurpose::User && ownership_frozen(local, &row.account, &group)? {
         return reject(ErrorCode::Unavailable);
       }
@@ -396,6 +401,47 @@ impl Database {
     self.enrollment_rounds.remove(&row.id);
     Ok(())
   }
+}
+
+fn activation_facts(
+  row: &Enrollment,
+  group: Id,
+  activates_device: bool,
+  revoked: Option<Id>,
+  now: u64,
+) -> Vec<crate::store::audit::Fact> {
+  let mut facts = Vec::new();
+  if row.kind == Kind::Import {
+    facts.push(crate::store::audit::Fact {
+      account: row.account,
+      kind: "key_imported",
+      occurred_at: now,
+      actor: Some(row.initiator),
+      target: group,
+      identity: row.id,
+    });
+  }
+  if activates_device {
+    facts.push(crate::store::audit::Fact {
+      account: row.account,
+      kind: "device_added",
+      occurred_at: now,
+      actor: Some(row.initiator),
+      target: row.recipient,
+      identity: row.recipient,
+    });
+  }
+  if let Some(revoked) = revoked {
+    facts.push(crate::store::audit::Fact {
+      account: row.account,
+      kind: "device_revoked",
+      occurred_at: now,
+      actor: Some(row.recipient),
+      target: revoked,
+      identity: revoked,
+    });
+  }
+  facts
 }
 
 fn activate_pair(

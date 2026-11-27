@@ -112,8 +112,14 @@ pub struct SignIntent {
 
 /// Opaque proof of a committed T1, consumed by T2.
 pub struct SigningTicket {
-  access: JobAccess,
+  access: Box<JobAccess>,
   intent: SignIntent,
+  authorization: SigningAuthorization,
+}
+
+enum SigningAuthorization {
+  Normal(Option<super::shared::JobAuthorization>),
+  Defer,
 }
 
 impl std::fmt::Debug for SigningTicket {
@@ -124,6 +130,30 @@ impl std::fmt::Debug for SigningTicket {
 
 impl SigningTicket {
   pub(super) fn check(&self, db: &mut Database, now: u64) -> JobResult<(JobRow, LeaseRow)> {
+    let SigningAuthorization::Normal(expected) = &self.authorization else {
+      return Err(JobError::Invalid);
+    };
+    let (job, lease) = self.check_consumed(db, now)?;
+    match db.job_authorization(&job, lease, now) {
+      Ok(current) if current.as_ref() == expected.as_ref() => Ok((job, lease)),
+      Ok(_) | Err(JobError::Conflict) => {
+        // Once T2 rejects the authorization, this lease cannot carry
+        // another effect, even if its other nonce is still unconsumed.
+        db.end_job_lease(&job, "queued", now)?;
+        Err(JobError::Conflict)
+      }
+      Err(error) => Err(error),
+    }
+  }
+
+  pub(super) fn check_defer(&self, db: &mut Database, now: u64) -> JobResult<(JobRow, LeaseRow)> {
+    if !matches!(self.authorization, SigningAuthorization::Defer) {
+      return Err(JobError::Invalid);
+    }
+    self.check_consumed(db, now)
+  }
+
+  fn check_consumed(&self, db: &mut Database, now: u64) -> JobResult<(JobRow, LeaseRow)> {
     let (job, lease) = db.current_lease(&self.access, now)?;
     let recorded: bool = db.main.query_row(
       "SELECT EXISTS (SELECT 1 FROM job_signing_rounds s JOIN nonce_refs n USING (nonce_id)
@@ -364,7 +394,7 @@ impl Store {
   ) -> JobResult<JobSigningStart> {
     self
       .job_work(clock, move |db, now| {
-        db.start_job_signature(access, target, body_hash, now)
+        db.start_job_signature(access, target, body_hash, now, false)
       })
       .await
   }
@@ -394,7 +424,27 @@ impl Store {
             session_update.as_ref(),
           )?;
         }
-        db.start_job_signature(access, JobSignTarget::Response(event), body_hash, now)
+        db.start_job_signature(
+          access,
+          JobSignTarget::Response(event),
+          body_hash,
+          now,
+          false,
+        )
+      })
+      .await
+  }
+
+  pub(crate) async fn start_expiry_signature(
+    &self,
+    access: JobAccess,
+    event: UnsignedEvent,
+    body_hash: Id,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<JobSigningStart> {
+    self
+      .job_work(clock, move |db, now| {
+        db.start_job_signature(access, JobSignTarget::Response(event), body_hash, now, true)
       })
       .await
   }
@@ -511,6 +561,7 @@ impl Database {
     target: JobSignTarget,
     body_hash: Id,
     now: u64,
+    defer: bool,
   ) -> JobResult<JobSigningStart> {
     if matches!(target, JobSignTarget::Response(_))
       && let Some(done) = self.replayed_completion(&access, body_hash, now)?
@@ -518,6 +569,15 @@ impl Database {
       return Ok(JobSigningStart::Completed(done));
     }
     let (job, lease) = self.current_lease(&access, now)?;
+    self.check_job_owner(&job, lease)?;
+    let authorization = if defer {
+      if !job.shared || job.outbound_device.is_some() {
+        return Err(JobError::Invalid);
+      }
+      SigningAuthorization::Defer
+    } else {
+      SigningAuthorization::Normal(self.job_authorization(&job, lease, now)?)
+    };
     let (purpose, event) = match target {
       JobSignTarget::User(id) => {
         if let Some(signature) = job.progress.user_signature {
@@ -549,7 +609,7 @@ impl Database {
       event,
       body_hash,
     };
-    match self.begin_job_signature(access, intent, now)? {
+    match self.consume_job_signing_round(access, intent, authorization, now)? {
       SigningStart::Ready(ticket, nonce) => Ok(JobSigningStart::Ready(Box::new(SigningRound {
         ticket,
         nonce: *nonce,
@@ -565,6 +625,24 @@ impl Database {
     &mut self,
     access: JobAccess,
     intent: SignIntent,
+    now: u64,
+  ) -> JobResult<SigningStart> {
+    if intent.purpose == SignPurpose::Response
+      && let Some(result) = self.replayed_completion(&access, intent.body_hash, now)?
+    {
+      return Ok(SigningStart::Completed(result));
+    }
+    let (job, lease) = self.current_lease(&access, now)?;
+    self.check_job_owner(&job, lease)?;
+    let authorization = SigningAuthorization::Normal(self.job_authorization(&job, lease, now)?);
+    self.consume_job_signing_round(access, intent, authorization, now)
+  }
+
+  fn consume_job_signing_round(
+    &mut self,
+    access: JobAccess,
+    intent: SignIntent,
+    authorization: SigningAuthorization,
     now: u64,
   ) -> JobResult<SigningStart> {
     if intent.purpose == SignPurpose::Response
@@ -612,7 +690,11 @@ impl Database {
     let expected = intent.purpose.core_binding(&job, lease)?;
     match consumed.and_then(|bytes| Ok(PersistedSignNonce::open(&bytes, &expected)?)) {
       Ok(nonce) => Ok(SigningStart::Ready(
-        SigningTicket { access, intent },
+        SigningTicket {
+          access: Box::new(access),
+          intent,
+          authorization,
+        },
         Box::new(nonce),
       )),
       Err(error) => {
@@ -628,7 +710,8 @@ impl Database {
     now: u64,
   ) -> JobResult<UserSignature> {
     let VerifiedUserSignature { ticket, signature } = verified;
-    let (job, _) = ticket.check(self, now)?;
+    let (job, lease) = ticket.check(self, now)?;
+    self.check_job_owner(&job, lease)?;
     if ticket.intent.purpose != SignPurpose::User
       || ticket.intent.event != signature.event_id.to_bytes()
     {
@@ -658,7 +741,8 @@ impl Database {
     user_signed: bool,
   ) -> rusqlite::Result<bool> {
     let mut stmt = self.main.prepare(
-      "SELECT s.purpose, n.purpose, s.nonce_id, n.consumed
+      "SELECT s.purpose, n.purpose, s.nonce_id,
+              s.message_id IS NOT NULL OR n.consumed OR n.target IS NOT s.lease_id
        FROM job_signing_rounds s LEFT JOIN nonce_refs n USING (nonce_id) WHERE s.lease_id = ?1",
     )?;
     let mut rows = stmt.query([lease])?;
@@ -728,6 +812,10 @@ impl Database {
     now: u64,
   ) -> JobResult<B64> {
     let (job, lease) = self.current_lease(access, now)?;
+    if purpose == SignPurpose::User {
+      self.check_job_owner(&job, lease)?;
+      self.check_job_authorization(&job, lease, now)?;
+    }
     check_ecdh_peer(&job, purpose, peer)?;
     let cached: Option<Vec<u8>> = self
       .main

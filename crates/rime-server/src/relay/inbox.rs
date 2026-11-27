@@ -1,5 +1,5 @@
 use std::{
-  collections::{BTreeMap, HashMap, hash_map::Entry},
+  collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry},
   net::IpAddr,
   sync::{Arc, Mutex, PoisonError, Weak, atomic::AtomicU64},
   time::Duration,
@@ -19,6 +19,10 @@ use super::{
 const QUEUE_FULL: &str = "rate-limited: signer request queue is full";
 pub(super) const DUPLICATE: &str = "duplicate: signer request already accepted";
 const GLOBAL_RATE: &str = "rate-limited: relay signer request rate exceeded";
+const CONNECTION_RATE: &str = "rate-limited: signer-client request rate exceeded";
+const CONNECTION_CAPACITY: &str = "rate-limited: signer-client rate table is full";
+const CONNECTION_PER_SECOND: u32 = 2;
+const CONNECTION_BURST: u32 = 120;
 const LOGIN_BURST: u32 = 4;
 
 /// A verified kind 24133 request addressed to a local signer.
@@ -51,6 +55,8 @@ struct RequestState {
   known_demand: HashMap<PublicKey, Shares<PublicKey>>,
   expirations: BTreeMap<(u64, EventId), Origin>,
   replay_counts: HashMap<Origin, usize>,
+  connections: HashMap<ConnectionKey, TokenBucket>,
+  connection_refills: BTreeSet<(Instant, ConnectionKey)>,
   outstanding: Vec<Outstanding>,
   prune_at: Instant,
   authors: HashMap<PublicKey, TokenBucket>,
@@ -65,6 +71,7 @@ enum Source {
 
 // Known clients retain the per-account physical source limits.
 type Origin = (Option<PublicKey>, Source);
+type ConnectionKey = (PublicKey, PublicKey);
 
 struct ReplayClock {
   unix: Duration,
@@ -150,6 +157,8 @@ impl Inbox {
         known_demand: HashMap::new(),
         expirations: BTreeMap::new(),
         replay_counts: HashMap::new(),
+        connections: HashMap::new(),
+        connection_refills: BTreeSet::new(),
         outstanding: Vec::new(),
         prune_at: now,
         authors: HashMap::new(),
@@ -218,6 +227,8 @@ impl Inbox {
       return Err(DUPLICATE);
     }
     state.check_replay_room(config, &origin)?;
+    let connection = (signer, event.pubkey);
+    state.check_connection(connection, config.signer_replay_capacity, instant)?;
 
     let permit = self.sender.try_reserve().map_err(|error| match error {
       mpsc::error::TrySendError::Full(()) => QUEUE_FULL,
@@ -255,11 +266,50 @@ impl Inbox {
       relay,
       _slot: slot,
     });
+    state.charge_connection(connection, instant);
     Ok(())
   }
 }
 
 impl RequestState {
+  fn check_connection(
+    &mut self,
+    connection: ConnectionKey,
+    capacity: usize,
+    now: Instant,
+  ) -> Result<(), &'static str> {
+    while let Some(&(full_at, key)) = self.connection_refills.first() {
+      if full_at > now {
+        break;
+      }
+      self.connection_refills.pop_first();
+      self.connections.remove(&key);
+    }
+    match self.connections.get(&connection) {
+      Some(bucket) if !bucket.available(now, CONNECTION_PER_SECOND, CONNECTION_BURST) => {
+        Err(CONNECTION_RATE)
+      }
+      None if self.connections.len() >= capacity => Err(CONNECTION_CAPACITY),
+      _ => Ok(()),
+    }
+  }
+
+  fn charge_connection(&mut self, connection: ConnectionKey, now: Instant) {
+    let bucket = match self.connections.entry(connection) {
+      Entry::Occupied(entry) => {
+        let full_at = entry.get().full_at(CONNECTION_PER_SECOND, CONNECTION_BURST);
+        self.connection_refills.remove(&(full_at, connection));
+        entry.into_mut()
+      }
+      Entry::Vacant(entry) => entry.insert(TokenBucket::with_burst(now, CONNECTION_BURST)),
+    };
+    bucket.take_with_burst(now, CONNECTION_PER_SECOND, CONNECTION_BURST);
+    self.connection_refills.insert((
+      bucket.full_at(CONNECTION_PER_SECOND, CONNECTION_BURST),
+      connection,
+    ));
+  }
+
   fn check_replay_room(&self, config: &RelayConfig, source: &Origin) -> Result<(), &'static str> {
     let capacity = config.signer_replay_capacity;
     let used = self.expirations.len();
@@ -455,6 +505,101 @@ mod tests {
         .finalize(author)
         .unwrap(),
     )
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn connection_limit_combines_origins_and_only_charges_admitted_requests() {
+    let config = RelayConfig {
+      signer_requests_per_second: 1_000,
+      signer_requests_total_per_second: 10_000,
+      ..RelayConfig::default()
+    };
+    let client = Keys::generate();
+    let signer = Keys::generate().public_key();
+    let known_client = Keys::generate();
+    let known_signer = Keys::generate().public_key();
+    let known = Arc::new(Known::new([(known_signer, known_client.public_key())]));
+    let (sender, mut receiver) = mpsc::channel(1);
+    let inbox = Inbox::new(sender, &config, Some(known));
+    let a = IpAddr::from([192, 0, 2, 1]);
+    let b = IpAddr::from([192, 0, 2, 2]);
+    let timestamp = Timestamp::now();
+    for index in 0..CONNECTION_BURST {
+      let event = request(&client, signer, timestamp, &index.to_string());
+      let (source, relay) = match index % 3 {
+        0 => (a, RelayRef::BuiltIn),
+        1 => (b, RelayRef::BuiltIn),
+        _ => (b, RelayRef::External("wss://other.example".into())),
+      };
+      inbox
+        .try_enqueue(&config, source, signer, &event, relay)
+        .unwrap();
+      assert_eq!(
+        inbox.try_enqueue(&config, b, signer, &event, RelayRef::BuiltIn),
+        Err(DUPLICATE)
+      );
+      if index == CONNECTION_BURST - 2 {
+        let next = request(&client, signer, timestamp, "queue full");
+        assert_eq!(
+          inbox.try_enqueue(&config, b, signer, &next, RelayRef::BuiltIn),
+          Err(QUEUE_FULL)
+        );
+      }
+      assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+    }
+    let overflow = request(&client, signer, timestamp, "connection exhausted");
+    assert_eq!(
+      inbox.try_enqueue(&config, a, signer, &overflow, RelayRef::BuiltIn),
+      Err(CONNECTION_RATE)
+    );
+    {
+      let state = inbox.state.lock().unwrap();
+      assert_eq!(state.expirations.len(), CONNECTION_BURST as usize);
+      assert_eq!(state.connections.len(), 1);
+    }
+    let known_request = request(&known_client, known_signer, timestamp, "known reservation");
+    inbox
+      .try_enqueue(&config, a, known_signer, &known_request, RelayRef::BuiltIn)
+      .unwrap();
+    drop(receiver.try_recv().unwrap());
+    let different_b = request(&client, known_signer, timestamp, "independent B");
+    inbox
+      .try_enqueue(&config, a, known_signer, &different_b, RelayRef::BuiltIn)
+      .unwrap();
+    drop(receiver.try_recv().unwrap());
+    let different_c = request(&known_client, signer, timestamp, "independent C");
+    inbox
+      .try_enqueue(&config, a, signer, &different_c, RelayRef::BuiltIn)
+      .unwrap();
+    drop(receiver.try_recv().unwrap());
+    tokio::time::advance(Duration::from_millis(500)).await;
+    inbox
+      .try_enqueue(&config, a, signer, &overflow, RelayRef::BuiltIn)
+      .unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn connection_table_has_its_own_capacity_and_removes_full_buckets() {
+    let (sender, _receiver) = mpsc::channel(1);
+    let inbox = Inbox::new(sender, &RelayConfig::default(), None);
+    let first = (Keys::generate().public_key(), Keys::generate().public_key());
+    let second = (first.0, Keys::generate().public_key());
+    {
+      let mut state = inbox.state.lock().unwrap();
+      let now = Instant::now();
+      state.check_connection(first, 1, now).unwrap();
+      state.charge_connection(first, now);
+      assert_eq!(
+        state.check_connection(second, 1, now),
+        Err(CONNECTION_CAPACITY)
+      );
+      assert!(state.expirations.is_empty());
+    }
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let mut state = inbox.state.lock().unwrap();
+    state.check_connection(second, 1, Instant::now()).unwrap();
+    assert!(state.connections.is_empty());
+    assert!(state.connection_refills.is_empty());
   }
 
   #[test]

@@ -19,14 +19,14 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::join_all;
-use rime_api::{PushMessage, WebPushSubscription};
+use rime_api::{Hex32, PushMessage, WebPushSubscription};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
 
 use crate::{
   ports::{PushOutcome, PushSender, PushTarget},
-  store::{Clock, Id, PushDelivery, Store},
+  store::{Clock, Id, PushDelivery, Store, jobs::ApprovalPush},
 };
 
 use self::{destination::DestinationError, http::Http, vapid::Vapid};
@@ -38,7 +38,7 @@ const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const QUEUE_INTERVAL: Duration = Duration::from_secs(1);
 const WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Sends Web Push and drains the server's three persistent notification queues.
+/// Sends Web Push and drains persistent notification queues.
 #[derive(Clone)]
 pub struct WebPush(Arc<Inner>);
 
@@ -151,16 +151,41 @@ impl WebPush {
 
   async fn drain_once(&self) -> Result<()> {
     let due = self.0.store.due_push(self.0.clock.now()).await?;
-    let results = join_all(
-      due
-        .into_iter()
-        .map(|delivery| self.deliver_queued(delivery)),
-    )
-    .await;
-    for result in results {
+    let approvals = self.0.store.due_approval_pushes(self.0.clock.now()).await?;
+    let (notifications, approvals) = tokio::join!(
+      join_all(
+        due
+          .into_iter()
+          .map(|delivery| self.deliver_queued(delivery))
+      ),
+      join_all(
+        approvals
+          .into_iter()
+          .map(|work| self.deliver_approval(work))
+      ),
+    );
+    for result in notifications.into_iter().chain(approvals) {
       result?;
     }
     Ok(())
+  }
+
+  async fn deliver_approval(&self, work: ApprovalPush) -> Result<()> {
+    let message = PushMessage::Job {
+      job_id: Hex32::from_bytes(&work.job),
+      account_id: Hex32::from_bytes(&work.account),
+      deadline: work.deadline,
+    };
+    let outcome = self
+      .attempt_versioned(
+        PushTarget::Device(Hex32::from_bytes(&work.device)),
+        &message,
+        Some(work.deadline),
+        Some(work.version),
+      )
+      .await;
+    let retry = (outcome == Delivery::Retry).then(|| self.0.clock.now().saturating_add(5));
+    self.0.store.finish_approval_push(work, retry).await
   }
 
   async fn deliver_queued(&self, work: PushDelivery) -> Result<()> {
@@ -176,6 +201,16 @@ impl WebPush {
     target: PushTarget,
     message: &PushMessage,
     expires: Option<u64>,
+  ) -> Delivery {
+    self.attempt_versioned(target, message, expires, None).await
+  }
+
+  async fn attempt_versioned(
+    &self,
+    target: PushTarget,
+    message: &PushMessage,
+    expires: Option<u64>,
+    approval_version: Option<u64>,
   ) -> Delivery {
     let (device, version, subscription, active_only) = match target {
       PushTarget::Device(key) => {
@@ -203,6 +238,9 @@ impl WebPush {
         None,
       ),
     };
+    if approval_version.is_some_and(|expected| expected != version) {
+      return Delivery::Failed;
+    }
 
     let outcome = tokio::time::timeout(
       ATTEMPT_TIMEOUT,
@@ -212,6 +250,7 @@ impl WebPush {
         message,
         expires,
         active_only.map(|active_only| (device, active_only)),
+        approval_version.is_some(),
       ),
     )
     .await
@@ -232,6 +271,7 @@ impl WebPush {
     message: &PushMessage,
     expires: Option<u64>,
     live_device: Option<(Id, bool)>,
+    approval: bool,
   ) -> Delivery {
     let deadline = match message {
       PushMessage::Job { deadline, .. } => {
@@ -271,10 +311,21 @@ impl WebPush {
     let start = async |post: http::Post| {
       let enqueue = move |now| post.start(now, deadline);
       if let Some((device, active_only)) = live_device {
+        let job = match message {
+          PushMessage::Job { job_id, .. } => Some((job_id.to_bytes(), approval)),
+          _ => None,
+        };
         self
           .0
           .store
-          .start_device_push(device, version, active_only, self.0.clock.clone(), enqueue)
+          .start_device_push(
+            device,
+            version,
+            active_only,
+            job,
+            self.0.clock.clone(),
+            enqueue,
+          )
           .await
       } else {
         Ok(enqueue(self.0.clock.now()))

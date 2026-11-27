@@ -42,6 +42,45 @@ impl Transfer {
     })
   }
 
+  fn audit_facts(
+    &self,
+    row: &Enrollment,
+    activates_device: bool,
+    now: u64,
+  ) -> Vec<crate::store::audit::Fact> {
+    let group = self.info.user_key.to_bytes();
+    let identity = self.info.transfer_id.to_bytes();
+    let mut facts = vec![
+      crate::store::audit::Fact {
+        account: self.old,
+        kind: "transfer_out",
+        occurred_at: now,
+        actor: None,
+        target: group,
+        identity,
+      },
+      crate::store::audit::Fact {
+        account: self.new,
+        kind: "transfer_in",
+        occurred_at: now,
+        actor: Some(row.initiator),
+        target: group,
+        identity,
+      },
+    ];
+    if activates_device {
+      facts.push(crate::store::audit::Fact {
+        account: row.account,
+        kind: "device_added",
+        occurred_at: now,
+        actor: Some(row.initiator),
+        target: row.recipient,
+        identity: row.recipient,
+      });
+    }
+    facts
+  }
+
   fn lookup(db: &Connection, column: &str, id: &Id) -> Result<Self> {
     db.query_row(
       &format!("{TRANSFERS} WHERE {column} = ?1"),
@@ -412,7 +451,8 @@ impl Database {
       .map(|(id, revocation)| (*id, revocation.mark))
       .collect::<Vec<_>>();
     let sealed = TransferShare::load(&self.main, &self.keys, &row.id)?;
-    self.tracked_with_tombstones(&updates, &marks, |tx, local| {
+    let facts = transfer.audit_facts(row, activates_device, now);
+    self.tracked_with_audit(&updates, &marks, &facts, |tx, local| {
       if counter(tx, ownership(transfer.old))? != transfer.ownership_version
         || Database::device_revoked_in(local, &row.recipient)?
       {

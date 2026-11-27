@@ -9,7 +9,7 @@ use anyhow::{Context as _, bail};
 use nostr::prelude::PublicKey;
 use rime_server::{
   api::Api,
-  config::{REGISTRATION_ENV, registration},
+  config::{JobProtocol, REGISTRATION_ENV, registration},
   push::{self, PushDestinations, WebPush},
   relay::{RelayConfig, RelayPolicy},
   store::{Clock as _, Store, SystemClock},
@@ -48,6 +48,7 @@ async fn main() -> anyhow::Result<()> {
     .parse()
     .context("RIME_ADDR must be a socket address such as 127.0.0.1:8080")?;
   let config = load_config()?;
+  let job_protocol = JobProtocol::from_env()?;
   let (router, maintenance, delivery, mut nip46) = if api_configured() {
     if !config.signer_keys.is_empty() {
       tracing::warn!("API mode ignores signer_keys and watches signer keys from SQLite");
@@ -55,7 +56,7 @@ async fn main() -> anyhow::Result<()> {
     let origin = required("RIME_PUBLIC_ORIGIN")?;
     let vapid = required("RIME_VAPID_PUBLIC_KEY")?;
     let relay_url = required("RIME_RELAY_URL")?;
-    let store = open_store()?;
+    let store = open_store(job_protocol)?;
     let clock = Arc::new(SystemClock);
     let destinations = PushDestinations::from_env()?;
     let vapid_path = vapid_key_path()?;
@@ -172,29 +173,30 @@ fn vapid_key_path() -> anyhow::Result<PathBuf> {
     .context("RIME_VAPID_PRIVATE_KEY_FILE is required")
 }
 
-fn open_store() -> anyhow::Result<Store> {
+fn open_store((protocol, timeout): (JobProtocol, u64)) -> anyhow::Result<Store> {
   let directory =
     std::env::var_os("RIME_DATA_DIR").map_or_else(|| PathBuf::from("rime-data"), PathBuf::from);
   let key = std::env::var_os("RIME_MASTER_KEY_FILE").context("RIME_MASTER_KEY_FILE is required")?;
-  Store::open(&directory, &PathBuf::from(key))
+  Store::open_with_job_protocol(&directory, &PathBuf::from(key), protocol, timeout)
 }
 
 async fn administer(command: &[OsString]) -> anyhow::Result<()> {
   let clock = SystemClock;
+  let job_protocol = JobProtocol::from_env()?;
   let message = match command {
     [verb, action] if verb == "invite" && action == "create" => {
-      open_store()?
+      open_store(job_protocol)?
         .create_invite(clock.now() + 24 * 60 * 60)
         .await?
     }
     [verb, path] if verb == "backup" => {
-      open_store()?
+      open_store(job_protocol)?
         .backup(PathBuf::from(path), clock.now())
         .await?;
       "Backup saved. Retain for 30 days.".into()
     }
     [verb, action] if verb == "restore" && action == "confirm" => {
-      if open_store()?.confirm_restore().await? {
+      if open_store(job_protocol)?.confirm_restore().await? {
         "Restore confirmed. Any unresolved operations and isolated scopes remain closed.".into()
       } else {
         "No restore to confirm.".into()
@@ -203,7 +205,10 @@ async fn administer(command: &[OsString]) -> anyhow::Result<()> {
     [verb, action, account] if verb == "restore" && action == "sync" => {
       let account = account.to_str().context("account ID must be hex")?;
       let account = rime_api::Hex32::try_from(account.to_owned())?;
-      if open_store()?.recover_sync_log(account.to_bytes()).await? {
+      if open_store(job_protocol)?
+        .recover_sync_log(account.to_bytes())
+        .await?
+      {
         "Permission log verified and reopened.".into()
       } else {
         "Permission log has no isolation to release.".into()
@@ -213,11 +218,13 @@ async fn administer(command: &[OsString]) -> anyhow::Result<()> {
       push::generate(&vapid_key_path()?)?
     }
     [verb, action] if verb == "keys" && action == "rotate" => {
-      open_store()?.rotate_keys(Arc::new(clock)).await?;
+      open_store(job_protocol)?
+        .rotate_keys(Arc::new(clock))
+        .await?;
       "Key rotation complete. Older keys overlap for 30 days.".into()
     }
     [verb, action] if verb == "keys" && action == "retire" => {
-      let retired = open_store()?.retire_keys(clock.now()).await?;
+      let retired = open_store(job_protocol)?.retire_keys(clock.now()).await?;
       format!("Retired {retired} key version(s).")
     }
     _ => bail!(
