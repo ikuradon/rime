@@ -1,4 +1,3 @@
-import type { PushMessage } from "@rime/api-types";
 import { openCurrentDevice } from "../account/index.ts";
 import { webOrigin } from "../account/recovery-runtime.ts";
 import { Signer } from "../signer/index.ts";
@@ -82,9 +81,10 @@ function sessionOf(rt: Runtime, found: NonNullable<Ready>, hooks: SessionHooks):
     identity,
   };
   return {
-    handlePush: (message: PushMessage) => signer.handlePush(message),
+    handlePush: (message) => signer.handlePush(message),
     applyRevoked: (message) => handleRevoked(env, message),
-    refreshDevices: () => refreshDeviceList({ api, db: rt.db, accountId, deviceKey: key.publicKey }),
+    refreshDevices: () =>
+      refreshDeviceList({ api, db: rt.db, accountId, deviceKey: key.publicKey }),
     close: () => {
       key.free();
     },

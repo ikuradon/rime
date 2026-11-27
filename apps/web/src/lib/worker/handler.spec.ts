@@ -1,25 +1,9 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
 import { describe, expect, it } from "vite-plus/test";
 import type { PushMessage } from "@rime/api-types";
-import { jobLockName, type ApprovalRequest } from "../ui/confirm-contract.ts";
-import { NOTICE_ASK, NOTICE_JOB, jobTag } from "./notice.ts";
+import { jobLockName } from "../ui/confirm-contract.ts";
+import { NOTICE_JOB, jobTag } from "./notice.ts";
 import { accountId, job, jobId, setup } from "./handler-support.ts";
-
-const tick = (): Promise<void> =>
-  new Promise((resolve) => {
-    setTimeout(resolve, 0);
-  });
-
-const request: ApprovalRequest = {
-  accountId,
-  jobId,
-  client: "cc".repeat(32),
-  deadline: 1500,
-  request: {
-    metadata: { name: "Secret Client", url: null, image: null },
-    requestedPermissions: null,
-  },
-};
 
 describe("job push", () => {
   it("shows the generic notice with the per-job tag before signing", async () => {
@@ -64,7 +48,7 @@ describe("job push", () => {
     expect(seen).toEqual([job]);
     expect(env.lockNames).toEqual([jobLockName(accountId, jobId)]);
     expect(env.closed).toEqual([jobTag(accountId, jobId)]);
-    expect(env.log.at(-2)).toBe("close");
+    expect(env.log.indexOf("close")).toBeLessThan(env.log.indexOf("unlock"));
   });
 
   it("does not process the job (and keeps the notice) when the page holds the lock", async () => {
@@ -114,7 +98,7 @@ describe("job push", () => {
     const env = setup({ session: () => ({ handlePush: () => Promise.reject(new Error("boom")) }) });
     await env.handler.handle(job);
     expect(env.reports).toContain("job");
-    expect(env.log.at(-2)).toBe("close");
+    expect(env.log.indexOf("close")).toBeLessThan(env.log.indexOf("unlock"));
   });
 
   it("does not throw when opening the session fails", async () => {
@@ -124,113 +108,13 @@ describe("job push", () => {
       },
     });
     await env.handler.handle(job);
-    expect(env.reports).toContain("push");
+    expect(env.reports).toContain("job");
+    expect(env.free()).toBe(true);
   });
 
   it("ignores a device that is not in an account (after showing the notice)", async () => {
     const env = setup({ session: () => null });
     await env.handler.handle(job);
     expect(env.shown).toHaveLength(1);
-  });
-});
-
-describe("ask", () => {
-  it("shows the confirm notice, shares the detail with the page and resolves on decide", async () => {
-    const decided = Promise.withResolvers<void>();
-    const outcome: unknown[] = [];
-    const env = setup({
-      session: (hooks) => ({
-        handlePush: async () => {
-          const approval = await hooks.approve(request, new AbortController().signal);
-          outcome.push(approval);
-          decided.resolve();
-          return { kind: "completed", eventId: "e" };
-        },
-      }),
-    });
-    const running = env.handler.handle(job);
-    await Promise.resolve();
-    await tick();
-    expect(env.shown.at(-1)?.options.body).toBe(NOTICE_ASK);
-    expect(env.shown.at(-1)?.options.tag).toBe(jobTag(accountId, jobId));
-    expect(JSON.stringify(env.shown)).not.toContain("Secret Client");
-    // ページが取り寄せる。
-    env.handler.receiveApproval({ type: "approval.get", accountId, jobId });
-    expect(env.approval.at(-1)).toEqual({ type: "approval.pending", request });
-    env.handler.receiveApproval({
-      type: "approval.decide",
-      accountId,
-      jobId,
-      approval: { kind: "deny" },
-    });
-    expect(env.approval.at(-1)).toEqual({ type: "approval.accepted", accountId, jobId });
-    await decided.promise;
-    await running;
-    expect(outcome).toEqual([{ kind: "deny" }]);
-  });
-
-  it("closes the prompt on the page when the deadline passes (signal abort)", async () => {
-    const controller = new AbortController();
-    const env = setup({
-      session: (hooks) => ({
-        handlePush: () => {
-          void hooks.approve(request, controller.signal);
-          return Promise.resolve({ kind: "released" });
-        },
-      }),
-    });
-    await env.handler.handle(job);
-    controller.abort();
-    expect(env.approval.at(-1)).toEqual({
-      type: "approval.closed",
-      accountId,
-      jobId,
-      reason: "expired",
-    });
-    expect(env.handler.hub.has(accountId, jobId)).toBe(false);
-  });
-
-  it("sends the closed notice to the page before the lock is released, and nothing after", async () => {
-    const controller = new AbortController();
-    const env = setup({
-      session: (hooks) => ({
-        handlePush: () => {
-          void hooks.approve(request, controller.signal);
-          controller.abort();
-          return Promise.resolve({ kind: "released" });
-        },
-      }),
-    });
-    await env.handler.handle(job);
-    expect(env.log.indexOf("channel:approval.closed")).toBeGreaterThan(env.log.indexOf("lock"));
-    expect(env.log.indexOf("channel:approval.closed")).toBeLessThan(env.log.indexOf("unlock"));
-    expect(
-      env.log.slice(env.log.indexOf("unlock") + 1).some((entry) => entry.startsWith("channel:")),
-    ).toBe(false);
-  });
-
-  it("does not answer approval.get while the job is processed but no detail exists yet", async () => {
-    const gate = Promise.withResolvers<void>();
-    const env = setup({
-      session: () => ({
-        handlePush: async () => {
-          await gate.promise;
-          return { kind: "released" };
-        },
-      }),
-    });
-    const running = env.handler.handle(job);
-    await tick();
-    env.handler.receiveApproval({ type: "approval.get", accountId, jobId });
-    expect(env.approval).toEqual([]);
-    gate.resolve();
-    await running;
-    env.handler.receiveApproval({ type: "approval.get", accountId, jobId });
-    expect(env.approval.at(-1)).toEqual({
-      type: "approval.closed",
-      accountId,
-      jobId,
-      reason: "unknown",
-    });
   });
 });

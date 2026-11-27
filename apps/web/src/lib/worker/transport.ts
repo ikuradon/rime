@@ -3,7 +3,14 @@ function either(first: AbortSignal, second: AbortSignal): AbortSignal {
   const controller = new AbortController();
   for (const source of [first, second]) {
     if (source.aborted) controller.abort(source.reason);
-    else source.addEventListener("abort", () => void controller.abort(source.reason), { once: true });
+    else
+      source.addEventListener(
+        "abort",
+        () => {
+          controller.abort(source.reason);
+        },
+        { once: true },
+      );
   }
   return controller.signal;
 }

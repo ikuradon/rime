@@ -1,9 +1,7 @@
 import { isPermissions } from "../sync/wire.ts";
 import type { Approval, ApprovalMessage, ApprovalRequest } from "../ui/confirm-contract.ts";
 
-/** 状態表（docs/architecture.md 5 章）で足された、SW の待ちが終わったがジョブは終わっていない知らせ。 */
-export type ReleasedMessage = { type: "approval.released"; accountId: string; jobId: string };
-export type OutMessage = ApprovalMessage | ReleasedMessage;
+export type OutMessage = ApprovalMessage;
 
 export interface Outbox {
   postMessage(message: OutMessage): void;
@@ -81,8 +79,9 @@ export class ApprovalHub {
         ? { type: "approval.released", accountId, jobId }
         : { type: "approval.closed", accountId, jobId, reason: ending };
     this.ended.set(id, { message, deadline });
+    // 覚えておくのは直近の分だけ（多すぎる分と、締め切りから十分に過ぎた分は捨てる）。
     for (const [old, entry] of this.ended) {
-      if (this.ended.size <= REMEMBERED && entry.deadline > this.now()) break;
+      if (this.ended.size <= REMEMBERED && entry.deadline + 600 > this.now()) break;
       this.ended.delete(old);
     }
     this.send(message);

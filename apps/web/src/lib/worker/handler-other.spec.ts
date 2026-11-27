@@ -22,11 +22,30 @@ describe("other pushes", () => {
     expect(env.account).toEqual([{ type: "sync" }]);
   });
 
-  it("devices_changed: shows a notice and tells the pages without opening a session", async () => {
-    const env = setup();
+  it("devices_changed: refreshes the device list first, then tells the pages", async () => {
+    const env = setup({
+      session: () => ({
+        refreshDevices: () => {
+          env.log.push("refresh");
+          return Promise.resolve();
+        },
+      }),
+    });
     await env.handler.handle({ type: "devices_changed", account_id: accountId });
-    expect(env.log).toEqual(["show"]);
+    expect(env.log).toEqual(["show", "open", "refresh", "close"]);
     expect(env.account).toEqual([{ type: "devices_changed" }]);
+  });
+
+  it("devices_changed: a failing refresh (or no account) still tells the pages", async () => {
+    const failing = setup({
+      session: () => ({ refreshDevices: () => Promise.reject(new Error("x")) }),
+    });
+    await failing.handler.handle({ type: "devices_changed", account_id: accountId });
+    expect(failing.reports).toContain("devices");
+    expect(failing.account).toEqual([{ type: "devices_changed" }]);
+    const none = setup({ session: () => null });
+    await none.handler.handle({ type: "devices_changed", account_id: accountId });
+    expect(none.account).toEqual([{ type: "devices_changed" }]);
   });
 
   it("enrollment: shows a notice and tells the pages without opening a session", async () => {

@@ -32,6 +32,7 @@ export function setup(
   const account: AccountMessage[] = [];
   const reports: string[] = [];
   const lockNames: string[] = [];
+  const clock = { now: options.now ?? 1000 };
   let held = options.locked === true;
   let hooks: SessionHooks | undefined;
   const deps: WorkerDeps = {
@@ -43,6 +44,7 @@ export function setup(
       return Promise.resolve({
         handlePush: (): Promise<PushResult> => Promise.resolve({ kind: "handled" }),
         applyRevoked: () => Promise.resolve("handled"),
+        refreshDevices: () => Promise.resolve(),
         close: () => {
           log.push("close");
         },
@@ -83,7 +85,7 @@ export function setup(
         }
       },
     },
-    now: () => options.now ?? 1000,
+    now: () => clock.now,
     report: (where) => void reports.push(where),
   };
   const handler = new PushHandler(deps);
@@ -97,5 +99,8 @@ export function setup(
     reports,
     lockNames,
     hooks: () => hooks,
+    clock,
+    /** ロックが空いているか（locked: true の環境では常に他の側が持つ）。 */
+    free: () => !held || options.locked === true,
   };
 }

@@ -23,6 +23,7 @@ function hub(now = 1000) {
     { postMessage: (message) => void sent.push(message) },
     () => now,
   );
+  instance.begin(accountId, jobId);
   return { sent, instance };
 }
 
@@ -34,8 +35,10 @@ describe("approval hub", () => {
     const approval: Approval = await decision;
     expect(approval).toEqual(allow);
     expect(approval).not.toBe(allow);
+    const count = sent.length;
     instance.receive({ type: "approval.decide", accountId, jobId, approval: { kind: "deny" } });
-    expect(sent.at(-1)).toEqual({ type: "approval.closed", accountId, jobId, reason: "decided" });
+    instance.receive({ type: "approval.get", accountId, jobId });
+    expect(sent).toHaveLength(count);
   });
 
   it("refuses to accept a decision after the deadline", () => {
@@ -69,8 +72,18 @@ describe("approval hub", () => {
     instance.receive({ type: "approval.pending", accountId, jobId });
     instance.receive("approval.get");
     expect(sent).toEqual([]);
+    // SW が知らないジョブには答えない（ページがロックを取って代行する）。
     instance.receive({ type: "approval.get", accountId, jobId: "dd".repeat(32) });
-    expect(sent.at(-1)).toMatchObject({ reason: "unknown" });
+    expect(sent).toEqual([]);
+  });
+
+  it("does not register a wait for a job it does not hold, or one that is already aborted", () => {
+    const { sent, instance } = hub();
+    sent.length = 0;
+    void instance.approve(request, AbortSignal.abort());
+    void instance.approve({ ...request, jobId: "dd".repeat(32) }, new AbortController().signal);
+    expect(sent).toEqual([]);
+    expect(instance.has(accountId, jobId)).toBe(false);
   });
 
   it("answers a repeated get with the same detail", () => {

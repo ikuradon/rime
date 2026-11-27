@@ -93,6 +93,28 @@ describe("revoked push", () => {
     ]);
   });
 
+  it("forgets the log before deleting shares, so an interruption leaves nothing that cannot be retried", async () => {
+    const e = await env();
+    let sharesAtForget: unknown[] = [];
+    forgotten.mockImplementationOnce(async () => {
+      sharesAtForget = [await readShare(e.db, userPair), await readShare(e.db, signerPair)];
+    });
+    await handleRevoked(e.value, message);
+    // 権限ログを消す時点では、持ち分はまだある。
+    expect(sharesAtForget).toEqual([bytes(1), bytes(2)]);
+    expect(await readShare(e.db, userPair)).toBeNull();
+  });
+
+  it("when the log cannot be forgotten, the shares are kept and a retry completes both", async () => {
+    const e = await env();
+    forgotten.mockRejectedValueOnce(new Error("quota"));
+    await expect(handleRevoked(e.value, message)).rejects.toThrow(/quota/u);
+    expect(await readShare(e.db, userPair)).toEqual(bytes(1));
+    await expect(handleRevoked(e.value, message)).resolves.toBe("handled");
+    expect(await readShare(e.db, userPair)).toBeNull();
+    expect(forgotten).toHaveBeenCalledTimes(2);
+  });
+
   it("ignores a push for another key without any lookup", async () => {
     const e = await env();
     await expect(handleRevoked(e.value, { ...message, device_key: hex(0x99) })).resolves.toBe(

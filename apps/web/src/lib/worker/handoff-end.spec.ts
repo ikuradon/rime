@@ -1,0 +1,207 @@
+/* oxlint-disable eslint/max-lines-per-function -- 状態表（docs/architecture.md 5 章）の遷移ごとの試験 */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { Approval, ApprovalRequest } from "../ui/confirm-contract.ts";
+import { jobTag } from "./notice.ts";
+import { accountId, job, jobId, setup } from "./handler-support.ts";
+
+const request: ApprovalRequest = {
+  accountId,
+  jobId,
+  client: "cc".repeat(32),
+  deadline: 1500,
+  request: {
+    metadata: { name: "Secret Client", url: null, image: null },
+    requestedPermissions: null,
+  },
+};
+const allow = {
+  kind: "allow",
+  permissions: { methods: ["sign_event"], kinds: [{ from: 1, to: 1 }] },
+};
+const get = { type: "approval.get", accountId, jobId };
+const decide = (approval: unknown) => ({ type: "approval.decide", accountId, jobId, approval });
+const types = (log: string[]): string[] => log.filter((entry) => entry.startsWith("channel:"));
+const tick = async (): Promise<void> => {
+  await vi.advanceTimersByTimeAsync(0);
+};
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** ask に入り、判断を待つ署名器。decided に受け取った判断を溜める。 */
+function asking(then: "complete" | "release" | "ignore" | "throw" = "complete") {
+  const decided: Approval[] = [];
+  const session = (hooks: {
+    approve: (n: ApprovalRequest, s: AbortSignal) => Promise<Approval>;
+    signal: AbortSignal;
+  }) => ({
+    handlePush: async () => {
+      const controller = new AbortController();
+      const waiting = hooks.approve(request, controller.signal);
+      if (then === "complete") {
+        decided.push(await waiting);
+        controller.abort();
+        return { kind: "completed", eventId: "e" } as const;
+      }
+      await tick();
+      controller.abort();
+      if (then === "throw") throw new Error("storage");
+      return { kind: then === "release" ? "released" : "ignored" } as const;
+    },
+  });
+  return { decided, session };
+}
+
+describe("T6: the lease ended while the job is open", () => {
+  it("sends released before the lock is released, and none after", async () => {
+    const flow = asking("release");
+    const env = setup({ session: flow.session });
+    await env.handler.handle(job);
+    expect(types(env.log).at(-1)).toBe("channel:approval.released");
+    expect(env.log.indexOf("channel:approval.released")).toBeLessThan(env.log.indexOf("unlock"));
+    expect(env.log.slice(env.log.indexOf("unlock")).some((e) => e.startsWith("channel:"))).toBe(
+      false,
+    );
+    expect(env.closed).toEqual([]);
+    expect(env.handler.hub.has(accountId, jobId)).toBe(false);
+  });
+
+  it("a late approval.get / decide after the release gets released again, never a stale pending or accepted", async () => {
+    const flow = asking("release");
+    const env = setup({ session: flow.session });
+    await env.handler.handle(job);
+    env.approval.length = 0;
+    env.handler.receiveApproval(get);
+    env.handler.receiveApproval(decide(allow));
+    expect(env.approval).toEqual([
+      { type: "approval.released", accountId, jobId },
+      { type: "approval.released", accountId, jobId },
+    ]);
+    expect(flow.decided).toEqual([]);
+  });
+
+  it("a signer that aborts a pre-aborted wait leaves no pending behind (review 1)", async () => {
+    const env = setup({
+      session: (hooks) => ({
+        handlePush: () => {
+          const aborted = AbortSignal.abort();
+          void hooks.approve(request, aborted);
+          return Promise.resolve({ kind: "released" });
+        },
+      }),
+    });
+    await env.handler.handle(job);
+    env.approval.length = 0;
+    env.handler.receiveApproval(decide(allow));
+    expect(env.approval.map((m) => m.type)).toEqual(["approval.released"]);
+    expect(env.handler.hub.has(accountId, jobId)).toBe(false);
+  });
+});
+
+describe("T7: the job ended", () => {
+  it("past the deadline: closed{expired} before the unlock", async () => {
+    const env = setup({
+      now: 1999,
+      session: () => ({
+        handlePush: () => {
+          env.clock.now = 2000;
+          return Promise.resolve({ kind: "ignored" });
+        },
+      }),
+    });
+    await env.handler.handle(job);
+    expect(env.approval).toEqual([
+      { type: "approval.closed", accountId, jobId, reason: "expired" },
+    ]);
+    expect(env.log.indexOf("channel:approval.closed")).toBeLessThan(env.log.indexOf("unlock"));
+    expect(env.closed).toEqual([jobTag(accountId, jobId)]);
+  });
+
+  it("the deadline frees the lock even when the signer is stuck, and aborts its requests (review 6)", async () => {
+    let signal: AbortSignal | undefined;
+    const env = setup({
+      now: 1990,
+      session: (hooks) => {
+        signal = hooks.signal;
+        return { handlePush: () => new Promise(() => {}) };
+      },
+    });
+    const running = env.handler.handle(job);
+    await tick();
+    expect(env.free()).toBe(false);
+    env.clock.now = 2000;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await running;
+    expect(signal?.aborted).toBe(true);
+    expect(env.approval).toEqual([
+      { type: "approval.closed", accountId, jobId, reason: "expired" },
+    ]);
+    expect(env.free()).toBe(true);
+    // 遅れて届いた確認ページの問い合わせにも、同じ終わりを返す。
+    env.approval.length = 0;
+    env.handler.receiveApproval(get);
+    expect(env.approval).toEqual([
+      { type: "approval.closed", accountId, jobId, reason: "expired" },
+    ]);
+  });
+});
+
+describe("T8/T9: the signer died or the page decided after the SW was gone", () => {
+  it("a crashing signer still tells the page released and frees the lock", async () => {
+    const flow = asking("throw");
+    const env = setup({ session: flow.session });
+    await env.handler.handle(job);
+    expect(env.reports).toContain("job");
+    expect(types(env.log).at(-1)).toBe("channel:approval.released");
+    expect(env.free()).toBe(true);
+  });
+
+  it("a failing session open also frees the lock with released", async () => {
+    const env = setup({
+      session: () => {
+        throw new Error("no wasm");
+      },
+    });
+    await env.handler.handle(job);
+    expect(types(env.log)).toEqual(["channel:approval.released"]);
+    expect(env.free()).toBe(true);
+  });
+});
+
+describe("T14/T16: late pushes and the deadline", () => {
+  it("a push after the deadline shows a notice but does not open the job", async () => {
+    const env = setup({ now: 2000 });
+    await env.handler.handle(job);
+    expect(env.log).toEqual(["show"]);
+    expect(env.lockNames).toEqual([]);
+  });
+
+  it("a decide that arrives at the deadline is answered closed{expired}", async () => {
+    const flow = asking("release");
+    const env = setup({ session: flow.session });
+    const running = env.handler.handle(job);
+    await tick();
+    env.clock.now = 1500;
+    env.handler.receiveApproval(decide(allow));
+    expect(env.approval.at(-1)).toEqual({
+      type: "approval.closed",
+      accountId,
+      jobId,
+      reason: "expired",
+    });
+    await running;
+  });
+
+  it("the page holding the lock means the SW sends nothing about the job", async () => {
+    const env = setup({ locked: true });
+    await env.handler.handle(job);
+    expect(types(env.log)).toEqual([]);
+    env.handler.receiveApproval(get);
+    env.handler.receiveApproval(decide(allow));
+    expect(env.approval).toEqual([]);
+  });
+});
