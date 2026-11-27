@@ -215,57 +215,35 @@ fn rejects_reflected_commit_opening_and_confirmation_kind() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn validates_browser_origin_syntax_and_preserves_bytes() {
+fn validates_browser_origin_contract() {
   let fixture: serde_json::Value =
     serde_json::from_str(include_str!("../../tests/fixtures/sas-v1.json")).unwrap();
-  let sid = Vector::load().sid();
+  let vector = Vector::load();
+  let sid = vector.sid();
+  let device = DeviceKey::generate(&mut vector.rng(&["device2"])).public_key();
   for origin in fixture["browserOrigins"].as_array().unwrap() {
     let origin = origin.as_str().unwrap();
-    assert!(binding(origin, &sid).is_ok(), "{origin}");
+    let (attempt, _) = SasAttempt::start_recipient(
+      device,
+      origin,
+      sid,
+      &mut vector.rng(&["ephemeral2", "nonce2"]),
+    )
+    .unwrap_or_else(|err| panic!("{origin}: {err}"));
+    assert_eq!(
+      attempt.binding.as_slice(),
+      frame(&[DOMAIN, b"add-browser", origin.as_bytes(), &sid]).as_slice()
+    );
   }
 
-  for origin in [
-    "http://example.test",
-    "HTTPS://example.test",
-    "https://EXAMPLE.test",
-    "https://example.test/",
-    "https://example.test/path",
-    "https://example.test?x=1",
-    "https://example.test#fragment",
-    "https://a@example.test",
-    " https://example.test",
-    "https://example.test ",
-    "https://exam ple.test",
-    "https://bücher.example",
-    "https://",
-    "https://-example.test",
-    "https://example-.test",
-    "https://example..test",
-    "https://example.test.",
-    "https://example_test",
-    "https://example.test:",
-    "https://example.test:0",
-    "https://example.test:0444",
-    "https://example.test:443",
-    "https://example.test:65536",
-    "https://example.test:+1",
-    "https://example.test:abc",
-    "https://2001:db8::1",
-    "https://[2001:DB8::1]",
-    "https://[::ffff:192.0.2.1]",
-    "https://[fe80::1%25eth0]",
-    "https://[2001::db8::1]",
-    "https://[::1",
-    "https://[::1]extra",
-    "https://[::1]:443",
-  ] {
-    assert!(binding(origin, &sid).is_err(), "{origin}");
+  for origin in fixture["rejectedOrigins"].as_array().unwrap() {
+    let origin = origin.as_str().unwrap();
+    let result = SasAttempt::start_recipient(device, origin, sid, &mut vector.rng(&[]));
+    assert!(
+      matches!(result, Err(Error::Sas("expected a canonical HTTPS origin"))),
+      "{origin}"
+    );
   }
-  assert!(binding("https://[::]", &sid).is_ok());
-  assert!(binding(&format!("https://{}", "a".repeat(1025)), &sid).is_err());
-  let compressed = binding("https://[::1]", &sid).unwrap();
-  let expanded = binding("https://[0:0:0:0:0:0:0:1]", &sid).unwrap();
-  assert_ne!(*compressed, *expanded);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

@@ -136,7 +136,8 @@ fn start_tuple((attempt, message): (SasAttempt, SasMessage)) -> Array {
 #[wasm_bindgen]
 impl SasAttempt {
   /// Call after recording the new CSPRNG-generated sid and consuming an
-  /// attempt. Pass the server origin as a canonical HTTPS URL.origin.
+  /// attempt. Pass a canonical HTTPS URL.origin within the restricted
+  /// syntax in architecture §4.5.2.
   #[wasm_bindgen(js_name = startRecipient, unchecked_return_type = "[SasAttempt, SasMessage]")]
   pub fn start_recipient(key: &DeviceKey, origin: &str, sid: &str) -> JsResult<Array> {
     Self::start_recipient_with(key, origin, sid, &mut OsRng).map(start_tuple)

@@ -139,6 +139,33 @@ test("SAS bindings expose the authenticated A/B handles after both confirmations
   for (const handle of [c2, c1, p2, p1, mac1, mac2, source, recipient, key1, key2]) handle.free();
 });
 
+test("SAS startRecipient enforces the shared HTTPS origin contract", async () => {
+  const fixture = JSON.parse(readFileSync(
+    new URL("../../rime-core/tests/fixtures/sas-v1.json", import.meta.url),
+    "utf8",
+  ));
+  const { initSync, DeviceKey, SasAttempt } = await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  const key = DeviceKey.generate();
+  const sid = fixture.vectors[0].sid;
+  try {
+    for (const origin of fixture.browserOrigins) {
+      const [attempt, commit] = SasAttempt.startRecipient(key, origin, sid);
+      attempt.free();
+      commit.free();
+    }
+    for (const origin of fixture.rejectedOrigins) {
+      assert.throws(
+        () => SasAttempt.startRecipient(key, origin, sid),
+        /expected a canonical HTTPS origin/,
+        origin,
+      );
+    }
+  } finally {
+    key.free();
+  }
+});
+
 test("NIP-46 wasm uses the same event ID as nostr-tools", async () => {
   const vector = JSON.parse(readFileSync(
     new URL("../../rime-core/src/nip46/event-vector.json", import.meta.url),

@@ -1,5 +1,6 @@
 //! JS owns transport messages and explicitly exported storage bytes. Rust
-//! owns the cryptographic handles and wipes its temporary secret buffers.
+//! owns the cryptographic handles and wipes the buffers it holds in
+//! `Zeroizing` when they are dropped.
 
 #![allow(
   unreachable_pub,

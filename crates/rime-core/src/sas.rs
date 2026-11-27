@@ -3,6 +3,12 @@
 //! REVIEW: Rime composes commitments, x-only ECDH, HKDF and directional
 //! confirmations. Each peer gets one commitment and one opening per attempt.
 //! The caller owns attempt admission, clocks, and the user's comparison.
+//! Dropping the handles wipes the values explicitly held in `Zeroizing`
+//! and drops the ephemeral signing key through k256's key type. HKDF and
+//! HMAC do not zeroize their internal temporary state.
+
+use std::fmt::Write as _;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -148,30 +154,20 @@ fn binding(origin: &str, sid: &[u8; 16]) -> Result<Zeroizing<Vec<u8>>> {
 // The caller supplies its browser's serialized origin. Check the syntax
 // and bind the exact bytes, including the spelling of IPv6 literals.
 fn valid_origin(origin: &str) -> bool {
-  let Some(authority) = origin
-    .strip_prefix("https://")
-    .filter(|_| origin.len() <= 1024)
-  else {
+  let Some(authority) = origin.strip_prefix("https://") else {
     return false;
   };
+  if origin.len() > 1024 || !origin.is_ascii() {
+    return false;
+  }
   let (host_ok, suffix) = if let Some(literal) = authority.strip_prefix('[') {
     let Some((address, suffix)) = literal.split_once(']') else {
       return false;
     };
-    let address_ok = address.bytes().all(|c| lower_hex(c) || c == b':')
-      && address.parse::<std::net::Ipv6Addr>().is_ok();
-    (address_ok, suffix)
+    (canonical_ipv6(address), suffix)
   } else {
     let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
-    let host_ok = host.split('.').all(|label| {
-      !label.is_empty()
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-          .bytes()
-          .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-    });
-    (host_ok, suffix)
+    (valid_unbracketed_host(host), suffix)
   };
   host_ok
     && (suffix.is_empty()
@@ -181,6 +177,63 @@ fn valid_origin(origin: &str) -> bool {
           && port.bytes().all(|c| c.is_ascii_digit())
           && port.parse::<u16>().is_ok_and(|port| port != 443)
       }))
+}
+
+fn valid_unbracketed_host(host: &str) -> bool {
+  let last_label = host.rsplit('.').next().unwrap_or_default();
+  if last_label
+    .as_bytes()
+    .first()
+    .is_some_and(u8::is_ascii_digit)
+  {
+    return host
+      .parse::<Ipv4Addr>()
+      .is_ok_and(|address| address.to_string() == host);
+  }
+  host.split('.').all(|label| {
+    (1..=63).contains(&label.len())
+      && !label.starts_with('-')
+      && !label.ends_with('-')
+      && label
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+  })
+}
+
+// WHATWG host serializing uses hex pieces even for IPv4-mapped addresses.
+// Serialize only to check equality. The caller keeps the original bytes.
+fn canonical_ipv6(input: &str) -> bool {
+  let Ok(address) = input.parse::<Ipv6Addr>() else {
+    return false;
+  };
+  let pieces = address.segments();
+  let mut zero_run = 0;
+  let mut compressed = 0..0;
+  for (index, &piece) in pieces.iter().enumerate() {
+    if piece == 0 {
+      zero_run += 1;
+      if zero_run >= 2 && zero_run > compressed.len() {
+        compressed = index + 1 - zero_run..index + 1;
+      }
+    } else {
+      zero_run = 0;
+    }
+  }
+
+  let mut serialized = String::with_capacity(39);
+  for (index, piece) in pieces.into_iter().enumerate() {
+    if compressed.contains(&index) {
+      if index == compressed.start {
+        serialized.push_str("::");
+      }
+      continue;
+    }
+    if index != 0 && index != compressed.end {
+      serialized.push(':');
+    }
+    let _ = write!(serialized, "{piece:x}");
+  }
+  serialized == input
 }
 
 fn lower_hex(c: u8) -> bool {
@@ -338,9 +391,9 @@ impl std::fmt::Debug for SasAttempt {
 
 impl SasAttempt {
   /// Starts D2 and returns the new handle and `commit2`. The origin must be
-  /// the app-selected server's canonical HTTPS `URL.origin`. The caller
-  /// generates a fresh random 128-bit sid and records it with the attempt
-  /// budget before constructing the handle.
+  /// the app-selected server's HTTPS `URL.origin` within the restricted
+  /// syntax in architecture §4.5.2. The caller generates a fresh random
+  /// 128-bit sid and records it with the attempt budget before starting.
   ///
   /// # Errors
   ///
