@@ -65,6 +65,23 @@ export function parseConfirmQuery(
     : null;
 }
 
+export const CONFIRM_NAVIGATION = "rime.navigate";
+
+/** 通知と SW のメッセージからは、同じオリジンの確認リンクだけを受け付ける。 */
+export function confirmationTarget(path: unknown, origin: string): URL | null {
+  if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) return null;
+  try {
+    const url = new URL(path, origin);
+    if (url.origin !== origin || url.pathname !== CONFIRM_PATH) return null;
+    const query = parseConfirmQuery(url.searchParams);
+    return query === null
+      ? null
+      : new URL(confirmUrl(query.accountId, query.jobId, query.deadline), origin);
+  } catch {
+    return null;
+  }
+}
+
 /** BroadcastChannel で流す全メッセージ。 */
 export type ApprovalMessage =
   /** ページ → SW: 保留中の要求の詳細を求める。 */

@@ -19,6 +19,15 @@
   import type { Permissions } from "../../lib/policy/index.ts";
 
   const query = $derived(parseConfirmQuery(page.url.searchParams));
+  const hasOtherDevice = $derived(
+    app.list?.account_id === query?.accountId &&
+      app.list?.devices.some(
+        (device) =>
+          device.kind === "browser" &&
+          device.state === "active" &&
+          device.device_key !== app.account?.key.publicKey,
+      ) === true,
+  );
 
   let view = $state<ConfirmState>({ phase: "waiting" });
   // 補正した API の時刻と、ジョブの締め切り（URL の deadline）で残り時間を出す（壁時計は使わない）。
@@ -94,10 +103,11 @@
     <a class="button" href={resolve("/")}>ホームへ</a>
   {:else if view.phase === "waiting"}
     <p class="muted" role="timer">あと {left} 秒で受付が終わります。</p>
-    <p role="status">
-      端末が確認をやり直すのを待っています。ロック画面の通知から開いたあとは、最大 30
-      秒ほどかかることがあります。
-    </p>
+    <p role="status">この端末で確認が始まるのを待っています。</p>
+    <p class="muted">確認のやり直しには最大 30 秒ほどかかることがあります。</p>
+    {#if hasOtherDevice}
+      <p>ほかの端末が先に確認している場合は、その端末の通知を確かめてください。</p>
+    {/if}
   {:else if view.phase === "ready" || view.phase === "submitted" || view.phase === "accepted"}
     {@const request = view.request}
     <p class="muted" role="timer">あと {left} 秒で受付が終わります。</p>

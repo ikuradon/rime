@@ -1,5 +1,6 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
 
 // 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
 const accountId = "aa".repeat(32);
@@ -8,7 +9,7 @@ const jobId = "bb".repeat(32);
 type Listener = (event: unknown) => void;
 const listeners = new Map<string, Listener>();
 const shown: { title: string; options: NotificationOptions }[] = [];
-const closedNotifications: string[] = [];
+const hasCache = vi.fn<(name: string) => Promise<boolean>>(() => Promise.resolve(false));
 const channels = new Map<string, { posted: unknown[]; listener?: Listener }>();
 const opened: string[] = [];
 const focused: string[] = [];
@@ -48,6 +49,7 @@ function install(): void {
     location: { origin: "https://rime.example", href: "https://rime.example/sw.js" },
     addEventListener: (type: string, listener: Listener) => void listeners.set(type, listener),
     skipWaiting: () => Promise.resolve(),
+    caches: { has: hasCache },
     clients: {
       claim: () => Promise.resolve(),
       matchAll: () =>
@@ -58,6 +60,7 @@ function install(): void {
               focused.push(url);
               return Promise.resolve();
             },
+            postMessage: () => {},
           })),
         ),
       openWindow: (url: string) => {
@@ -71,8 +74,6 @@ function install(): void {
         shown.push({ title, options });
         return Promise.resolve();
       },
-      getNotifications: ({ tag }: { tag: string }) =>
-        Promise.resolve([{ close: () => void closedNotifications.push(tag) }]),
     },
   });
 }
@@ -92,7 +93,7 @@ const pushEvent = (data: unknown) => ({ data: { json: () => data } });
 beforeEach(async () => {
   listeners.clear();
   shown.length = 0;
-  closedNotifications.length = 0;
+  hasCache.mockClear();
   channels.clear();
   opened.length = 0;
   focused.length = 0;
@@ -109,10 +110,11 @@ afterEach(() => {
 });
 
 describe("service worker wiring", () => {
-  it("registers the lifecycle, push and notificationclick handlers", () => {
+  it("registers the lifecycle, push, cleanup message and notificationclick handlers", () => {
     expect([...listeners.keys()].toSorted()).toEqual([
       "activate",
       "install",
+      "message",
       "notificationclick",
       "push",
     ]);
@@ -127,6 +129,16 @@ describe("service worker wiring", () => {
     );
     expect(shown).toHaveLength(1);
     expect(shown[0]?.options.tag).toBe(`rime-job:${accountId}:${jobId}`);
+    expect(hasCache).toHaveBeenCalledOnce();
+  });
+
+  it("uses waitUntil to collect notifications for browser cleanup messages", async () => {
+    expect(dispatch("message", { isTrusted: false, data: CLEANUP_NOTIFICATIONS })).toEqual([]);
+    expect(dispatch("message", { isTrusted: true, data: "other" })).toEqual([]);
+    const pending = dispatch("message", { isTrusted: true, data: CLEANUP_NOTIFICATIONS });
+    expect(pending).toHaveLength(1);
+    await Promise.all(pending);
+    expect(hasCache).toHaveBeenCalledOnce();
   });
 
   it("survives a payload that is not JSON and a missing notification permission", async () => {

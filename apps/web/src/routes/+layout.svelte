@@ -6,6 +6,8 @@
   // oxlint-disable-next-line import/no-unassigned-import -- 共通の CSS（副作用だけの読み込み）
   import "../lib/ui/app.css";
   import { app } from "../lib/ui/app.svelte.ts";
+  import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
+  import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import type { LayoutProps } from "./$types";
 
   let { children }: LayoutProps = $props();
@@ -22,8 +24,26 @@
     if (page.url.pathname !== "/recover") void app.init();
   });
 
-  onMount(() => () => {
-    app.close();
+  onMount(() => {
+    const worker = navigator.serviceWorker;
+    const stop = worker ? listenForConfirmationNavigation(worker, window.location) : undefined;
+    const clean = (): void => {
+      if (document.visibilityState === "visible") {
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- アプリを制御する SW
+        worker?.controller?.postMessage(CLEANUP_NOTIFICATIONS);
+      }
+    };
+    clean();
+    document.addEventListener("visibilitychange", clean);
+    worker?.addEventListener("controllerchange", clean);
+    const cleanupTimer = setInterval(clean, 30_000);
+    return () => {
+      document.removeEventListener("visibilitychange", clean);
+      worker?.removeEventListener("controllerchange", clean);
+      clearInterval(cleanupTimer);
+      stop?.();
+      app.close();
+    };
   });
 </script>
 

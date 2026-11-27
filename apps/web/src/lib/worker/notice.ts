@@ -46,12 +46,3 @@ export function updateNotice(): NoticeSpec {
     options: { body: NOTICE_UPDATE, tag: UPDATE_TAG, data: { url: "/" } },
   };
 }
-
-/** notificationclick の data から、同じオリジンの相対 URL だけを取り出す。 */
-export function clickTarget(data: unknown): string {
-  if (data !== null && typeof data === "object" && "url" in data && typeof data.url === "string") {
-    const { url } = data;
-    if (url.startsWith("/") && !url.startsWith("//")) return url;
-  }
-  return "/";
-}
