@@ -1,0 +1,428 @@
+/* oxlint-disable eslint/no-console, eslint/max-lines, eslint/max-lines-per-function, import/max-dependencies -- Manual loopback regression with fixed, sanitized output. */
+/* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-return, typescript/no-unsafe-argument, typescript/no-unsafe-call -- CDP messages and Node calls in this standalone script. */
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+
+import { createServer } from "node:net";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+
+const { values } = parseArgs({
+  options: {
+    chromium: { type: "string", default: "chromium" },
+    "no-sandbox": { type: "boolean", default: false },
+  },
+});
+process.chdir(resolve(import.meta.dirname, ".."));
+mkdirSync("target", { recursive: true });
+const run = mkdtempSync(resolve("target/chromium-handoff-"));
+const sleep = (ms) =>
+  new Promise((done) => {
+    setTimeout(done, ms);
+  });
+const procs = [];
+const server = resolve(process.env["CARGO_TARGET_DIR"] ?? "target", "debug", "rime-server");
+async function reserve() {
+  const listener = createServer();
+  listener.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  return listener;
+}
+const [outer, inner] = await Promise.all([reserve(), reserve()]);
+const proxyPort = String(outer.address().port);
+const serverPort = String(inner.address().port);
+outer.close();
+inner.close();
+await Promise.all([once(outer, "close"), once(inner, "close")]);
+const origin = "http://127.0.0.1:" + proxyPort;
+const relay = "ws://127.0.0.1:" + proxyPort + "/relay";
+/** @type {string[]} */
+const apiCalls = [];
+function launch(file, args, options = {}) {
+  const child = spawn(file, args, { stdio: ["ignore", "pipe", "pipe"], ...options });
+  child.on("error", () => {});
+  procs.push(child);
+  return child;
+}
+async function until(name, fn, ms = 15000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Poll loopback readiness.
+    const result = await Promise.resolve()
+      .then(fn)
+      .catch(() => null);
+    if (result !== null && result !== undefined && result !== false && result !== "") return result;
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Poll loopback readiness.
+    await sleep(150);
+  }
+  throw new Error("Timed out: " + name);
+}
+class CDP {
+  constructor(ws) {
+    this.ws = ws;
+    this.next = 0;
+    this.waits = new Map();
+    this.events = [];
+    ws.addEventListener("message", ({ data }) => {
+      const m = JSON.parse(data);
+      if (m.id === undefined) {
+        this.events.push(m);
+        return;
+      }
+      const pending = this.waits.get(m.id);
+      if (pending === undefined) return;
+      const { ok, no, method } = pending;
+      if (m.error === undefined) ok(m.result);
+      else no(new Error("CDP failed: " + method));
+    });
+  }
+  static async open(url) {
+    assert.equal(new URL(url).hostname, "127.0.0.1");
+    const ws = new WebSocket(url);
+    await new Promise((done, fail) => {
+      ws.addEventListener("open", done, { once: true });
+      ws.addEventListener("error", fail, { once: true });
+      AbortSignal.timeout(5000).addEventListener("abort", fail, { once: true });
+    });
+    return new CDP(ws);
+  }
+  async send(method, params = {}) {
+    const id = ++this.next;
+    const { promise, resolve: ok, reject: no } = Promise.withResolvers();
+    this.waits.set(id, { ok, no, method });
+    const timer = setTimeout(() => {
+      no(new Error("CDP failed: " + method + " timed out"));
+    }, 10_000);
+    try {
+      this.ws.send(JSON.stringify({ id, method, params }));
+      return await promise;
+    } finally {
+      clearTimeout(timer);
+      this.waits.delete(id);
+    }
+  }
+  async eval(expression) {
+    const value = await this.send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (value.exceptionDetails !== undefined) throw new Error("Page evaluation failed");
+    return value.result.value;
+  }
+}
+function pageText(cdp, value) {
+  return cdp.eval(`document.body?.innerText.includes(${JSON.stringify(value)})`);
+}
+function click(cdp, text) {
+  return cdp.eval(
+    `[...document.querySelectorAll("button")].find(b => !b.disabled && b.textContent.trim() === ${JSON.stringify(text)})?.click()`,
+  );
+}
+function active(cdp) {
+  return cdp.events
+    .filter(({ method }) => method === "ServiceWorker.workerVersionUpdated")
+    .flatMap(({ params }) => params.versions)
+    .findLast((version) => version.status === "activated");
+}
+try {
+  const data = join(run, "data");
+  const master = join(run, "master.key");
+  writeFileSync(master, randomBytes(32), { mode: 0o600 });
+  const env = {
+    RIME_MASTER_KEY_FILE: master,
+    RIME_DATA_DIR: data,
+    RIME_ADDR: "127.0.0.1:" + serverPort,
+    RIME_PUBLIC_ORIGIN: "https://localhost:8443",
+    RIME_RELAY_URL: "wss://localhost:8443/relay",
+    RIME_VAPID_PRIVATE_KEY_FILE: join(run, "vapid.key"),
+    REGISTRATION: "open",
+    RUST_LOG: "warn",
+  };
+  env.RIME_VAPID_PUBLIC_KEY = execFileSync(server, ["vapid", "generate"], {
+    env,
+    encoding: "utf8",
+  }).trim();
+  const backend = launch(server, [], { env });
+  backend.stderr.resume();
+  const hold = join(run, "hold");
+  const proxySource = `
+    import { existsSync, unlinkSync } from "node:fs";
+    import { serveRimeOrigin } from ${JSON.stringify(pathToFileURL(resolve("packages/crypto-interop/tools/rime-origin.ts")).href)};
+    const [holdFile, listen, upstream] = process.argv.slice(1);
+    serveRimeOrigin({listen, upstream, root: "apps/web/build"}, {
+      hold(method, path) {
+        if (method !== "POST" || path !== "/v1/sync/records" || !existsSync(holdFile)) return false;
+        unlinkSync(holdFile);
+        console.log("held decision append");
+        return true;
+      },
+      response(method, path, status) {
+        console.log("req", method, path.replace(/[0-9a-f]{64}/gu, "<hex>"), status);
+      },
+    });
+  `;
+  const proxy = launch(process.execPath, [
+    "--input-type=module",
+    "-e",
+    proxySource,
+    hold,
+    "127.0.0.1:" + proxyPort,
+    "127.0.0.1:" + serverPort,
+  ]);
+  proxy.stderr.resume();
+  createInterface({ input: proxy.stdout }).on("line", (line) => {
+    apiCalls.push(line);
+  });
+  await until("local server", async () => (await fetch(origin + "/v1/server")).ok);
+  const profile = join(run, "profile");
+  mkdirSync(profile);
+  const browser = launch(values.chromium, [
+    ...(Object.is(values["no-sandbox"], true) ? ["--no-sandbox"] : []),
+    "--headless=new",
+    "--no-first-run",
+    "--disable-gpu",
+    "--disable-background-networking",
+    "--disable-dev-shm-usage",
+    "--remote-debugging-address=127.0.0.1",
+    "--remote-debugging-port=0",
+    "--user-data-dir=" + profile,
+    "about:blank",
+  ]);
+  browser.stderr.resume();
+  const port = await until(
+    "Chromium DevToolsActivePort",
+    () => readFileSync(join(profile, "DevToolsActivePort"), "utf8").split("\n")[0],
+  );
+  const endpoint = "http://127.0.0.1:" + String(port);
+  const browserCDP = await CDP.open(
+    (await (await fetch(endpoint + "/json/version")).json()).webSocketDebuggerUrl,
+  );
+  const targets = async () => (await fetch(endpoint + "/json/list")).json();
+  const blank = (await targets()).find((t) => t.type === "page");
+  const control = await CDP.open(blank.webSocketDebuggerUrl);
+  await control.send("ServiceWorker.enable");
+  const tab = async () => {
+    const { targetId } = await browserCDP.send("Target.createTarget", { url: "about:blank" });
+    const target = await until("new Chrome tab", async () =>
+      (await targets()).find((t) => t.id === targetId),
+    );
+    const cdp = await CDP.open(target.webSocketDebuggerUrl);
+    await cdp.send("Page.enable");
+    // Grant notification display, while preventing any real Web Push subscription in the app.
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source:
+        'if ("PushManager" in globalThis) Object.defineProperty(PushManager.prototype, "subscribe", {value: async () => { throw new Error("CDP only"); }});' +
+        'const Native = BroadcastChannel; globalThis.BroadcastChannel = class extends Native { constructor(name) { if (name === "rime-approval") throw new Error("approval channel isolated"); super(name); } };',
+    });
+    return { cdp, targetId };
+  };
+
+  const first = await tab();
+  await first.cdp.send("Page.navigate", { url: origin + "/register" });
+  await until("registration ready", () =>
+    first.cdp.eval('!!document.querySelector("button[type=submit]:enabled")'),
+  );
+  await click(first.cdp, "登録する");
+  await until("account registered", () => pageText(first.cdp, "登録が終わりました。"));
+  await first.cdp.send("Page.navigate", { url: origin + "/connect" });
+  await until("bunker control", () =>
+    first.cdp.eval(
+      '[...document.querySelectorAll("button")].some(b => !b.disabled && b.textContent.trim() === "bunker URI を作る")',
+    ),
+  );
+  await click(first.cdp, "bunker URI を作る");
+  const bunker = await until("bunker generated", () =>
+    first.cdp.eval(
+      '[...document.querySelectorAll("textarea")].find(t => t.value.startsWith("bunker://"))?.value',
+    ),
+  );
+  const worker = await until("SW activated", () => active(control));
+  console.log("Registration, permission log, and Service Worker initialized");
+
+  await browserCDP.send("Target.closeTarget", { targetId: first.targetId });
+  await browserCDP.send("Browser.grantPermissions", { origin, permissions: ["notifications"] });
+  const probe = launch(
+    process.execPath,
+    [
+      "packages/crypto-interop/tools/nip46-probe.ts",
+      "connect",
+      "--state",
+      join(run, "client.json"),
+      "--relay",
+      relay,
+    ],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  const probeDone = once(probe, "exit");
+  probe.stdin.on("error", () => {});
+  probe.stdin.end(bunker);
+  probe.stdout.setEncoding("utf8").on("data", (chunk) => {
+    for (const line of String(chunk).split("\n")) {
+      const match = line.match(/connected in \d+ ms/u);
+      if (match !== null) console.log("NIP-46 probe:", match[0]);
+    }
+  });
+  probe.stderr.setEncoding("utf8").on("data", (chunk) => {
+    if (String(chunk).includes("timed out")) console.log("NIP-46 probe timed out");
+  });
+  const db = new DatabaseSync(join(data, "main.db"), { readOnly: true });
+  const row = () =>
+    db
+      .prepare(
+        "SELECT lower(hex(account_id)) AS account, lower(hex(id)) AS job, state, deadline, fence, lease_expires_at, session_applied FROM jobs ORDER BY rowid DESC LIMIT 1",
+      )
+      .get();
+  const entries = () =>
+    Number(db.prepare("SELECT count(*) AS count FROM sync_entries").get().count);
+  try {
+    const job = await until("incoming client job", () => row());
+    const before = entries();
+    const sendPush = () =>
+      control.send("ServiceWorker.deliverPushMessage", {
+        origin,
+        registrationId: worker.registrationId,
+        data: JSON.stringify({
+          type: "job",
+          account_id: job.account,
+          job_id: job.job,
+          deadline: job.deadline,
+        }),
+      });
+    await sendPush();
+    await until("first claim", () => row()?.state === "leased");
+    console.log("Synthetic push woke SW without a WebApp tab; real server accepted claim");
+    const beforeColdBoot = apiCalls.filter(
+      (line) => line === "req POST /v1/sync/records 200",
+    ).length;
+    const reopened = await tab();
+    const confirm = new URL("/confirm", origin);
+    confirm.search = new URLSearchParams({
+      account: job.account,
+      job: job.job,
+      deadline: String(job.deadline),
+    });
+    await reopened.cdp.send("Page.navigate", { url: confirm.href });
+    await until("cold approval form", () =>
+      pageText(reopened.cdp, "クライアントが接続を求めています"),
+    );
+    console.log(
+      "Cold /confirm rendered the initial form with the page's approval BroadcastChannel disabled",
+    );
+    await until(
+      "startup membership probe finished",
+      () =>
+        apiCalls.filter((line) => line === "req POST /v1/sync/records 200").length > beforeColdBoot,
+    );
+    writeFileSync(hold, "");
+    await click(reopened.cdp, "承認する");
+    await until("decision accepted before record", () => pageText(reopened.cdp, "受け付けました"));
+    await until("first decision append withheld", () => apiCalls.includes("held decision append"));
+    assert.equal(entries(), before);
+    console.log(
+      "The first decision was accepted by the SW while its append was held before the server",
+    );
+    const stoppable = await until("worker running", () => {
+      const latest = active(control);
+      return latest?.runningStatus === "running" ? latest : null;
+    });
+    await control.send("ServiceWorker.stopWorker", { versionId: stoppable.versionId });
+    await until("worker actually stopped", () => active(control)?.runningStatus === "stopped");
+    await until(
+      "original lease expired",
+      () => Math.floor(Date.now() / 1000) > row().lease_expires_at,
+      35000,
+    );
+    await sendPush();
+    await until("second claim", () => row().fence === 2 && row().state === "leased");
+    await until("new form on the same page", () =>
+      pageText(reopened.cdp, "端末が確認をやり直しました"),
+    );
+    console.log("CDP stopped the active SW; redelivery produced a different form on the same page");
+    await click(reopened.cdp, "承認する");
+    await until("confirmed complete", () =>
+      pageText(reopened.cdp, "完了しました。クライアントに応答しました。"),
+    );
+    const [code] = await Promise.race([probeDone, sleep(15000).then(() => [-1])]);
+    assert.equal(code, 0);
+    assert.equal(row().state, "completed");
+    assert.equal(row().session_applied, 1);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM push_subscriptions").get().count, 0);
+    await until("final policy confirmation saved", () => entries() === before + 2);
+    assert.equal(
+      apiCalls.filter((line) => line === "req POST /v1/jobs/<hex>/complete 200").length,
+      1,
+    );
+    console.log("Server stored a single decision and its finalization; one successful /complete");
+    const bootPosts = apiCalls.filter((line) => line === "req POST /v1/sync/records 200").length;
+    await reopened.cdp.send("Page.navigate", { url: origin + "/diagnostics" });
+    await until("diagnostics view", () => pageText(reopened.cdp, "decided"));
+    const events = await reopened.cdp.eval('document.querySelector("main pre").innerText');
+    const grouped = Map.groupBy(
+      events
+        .trim()
+        .split("\n")
+        .map((line) => line.split(" ")),
+      (entry) => entry[1],
+    );
+    assert.equal(grouped.size, 2);
+    const names = [...grouped.values()].map((group) => group.map((entry) => entry[2]));
+    assert.deepEqual(names, [
+      ["push", "claim", "ask", "pending", "decide"],
+      ["push", "claim", "ask", "pending", "decide", "decided"],
+    ]);
+    console.log("Diagnostics showed both attempts:", JSON.stringify(names));
+    await until(
+      "diagnostics startup probe",
+      () => apiCalls.filter((line) => line === "req POST /v1/sync/records 200").length > bootPosts,
+    );
+    await sleep(400);
+    const startIdle = apiCalls.length;
+    await until(
+      "unchanged foreground caught up",
+      () =>
+        apiCalls
+          .slice(startIdle)
+          .some((line) => line.startsWith("req GET /v1/sync/records/after/")),
+      34000,
+    );
+    const idle = apiCalls.slice(startIdle);
+    assert.ok(idle.includes("req GET /v1/devices 200"));
+    assert.ok(!idle.some((line) => line.startsWith("req POST /v1/sync/records ")));
+    console.log("Thirty-second foreground refresh fetched devices and the log with no sync POST");
+  } finally {
+    db.close();
+  }
+  control.ws.close();
+  browserCDP.ws.close();
+} catch (error) {
+  // Browser protocol and subprocess errors may contain data from the private fixture.
+  console.error(
+    error instanceof Error && /^(?:Timed out:|CDP failed:)/u.test(error.message)
+      ? error.message
+      : "Local Chromium handoff check failed. Verify the build and Chromium executable.",
+  );
+  process.exitCode = 1;
+} finally {
+  for (const proc of procs.toReversed()) {
+    if (proc.exitCode === null && proc.signalCode === null && proc.pid !== undefined) {
+      const stopped = once(proc, "exit");
+      proc.kill();
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Stop children before removing their fixture.
+      await Promise.race([stopped, sleep(2000)]);
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.kill("SIGKILL");
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Ensure the process has stopped.
+        await stopped;
+      }
+    }
+  }
+  rmSync(run, { recursive: true, force: true });
+}
+process.exit(process.exitCode ?? 0);

@@ -1,5 +1,11 @@
-import { isPermissions } from "../sync/wire.ts";
-import type { Approval, ApprovalMessage, ApprovalRequest } from "../ui/confirm-contract.ts";
+import {
+  parseApproval,
+  type Approval,
+  type ApprovalMessage,
+  type ApprovalRequest,
+} from "../ui/confirm-contract.ts";
+import type { ApprovalMailbox } from "./approval-mailbox.ts";
+import type { WorkerDiagnostics } from "./diagnostics.ts";
 
 export type OutMessage = ApprovalMessage;
 
@@ -16,24 +22,6 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/**
- * ページから来た判断を、署名器の権限ログと同じ検査（sync/wire.ts の isPermissions）を通してから、
- * 入力のコピーとして作り直す。違えば null（受理せず、有効な判断をやり直せる）。
- */
-export function parseApproval(value: unknown): Approval | null {
-  if (!record(value)) return null;
-  if (value["kind"] === "deny") return { kind: "deny" };
-  const granted = value["permissions"];
-  if (value["kind"] !== "allow" || !isPermissions(granted)) return null;
-  return {
-    kind: "allow",
-    permissions: {
-      methods: [...granted.methods],
-      kinds: granted.kinds.map(({ from, to }) => ({ from, to })),
-    },
-  };
-}
-
 interface Pending {
   request: ApprovalRequest;
   /** この確認を作った試行（begin が返した所有の印）。 */
@@ -42,19 +30,25 @@ interface Pending {
   attempt: string;
   resolve(approval: Approval): void;
   decided: boolean;
+  stop?(): void;
+}
+
+interface Processing {
+  token: symbol;
+  attempt: string;
+  signal: AbortSignal | undefined;
+  activity: AbortController;
+  write?: Promise<void>;
 }
 
 function key(accountId: string, jobId: string): string {
   return `${accountId}:${jobId}`;
 }
 
-/** 試行の識別子（SW の一回の確認）。再配送の後の新しい pending は新しい attempt になる。 */
-function newAttempt(): string {
-  return crypto.randomUUID();
-}
+const MAIL_POLL_MS = 500;
 
 /**
- * 確認ページとの BroadcastChannel の窓口（状態表 v2: docs/architecture.md 5 章、契約は ui/confirm-contract.ts）。
+ * 確認ページとの窓口（状態表 v2: docs/architecture.md 5 章、契約は ui/confirm-contract.ts）。
  * ジョブを処理するのは SW だけ。ページは get・decide を送り、SW は pending・accepted・released・closed を返す。
  * - SW が処理する間（begin〜finish）だけジョブを扱い、保留中の確認（S2）を持つ。
  * - finish は**ロックを放す前に**一度だけ呼ぶ。released（SW の待ちの終わり）か closed（ジョブの終わり）を送る。
@@ -63,20 +57,32 @@ function newAttempt(): string {
  */
 export class ApprovalHub {
   private readonly pending = new Map<string, Pending>();
-  private readonly processing = new Map<string, { token: symbol; attempt: string }>();
+  private readonly processing = new Map<string, Processing>();
 
   constructor(
     private readonly channel: Outbox,
     private readonly now: () => number,
+    private readonly mailbox?: ApprovalMailbox,
+    private readonly diagnostics?: WorkerDiagnostics,
   ) {}
 
   /**
    * このジョブの SW の処理（一回の試行）を始める（ロックを取った直後）。返した印は、その試行の所有を表す。
    * 試行ごとの処理（approve のコールバックなど）は、この印を付けて呼ぶ。終わった試行の印は受け付けない。
    */
-  begin(accountId: string, jobId: string): symbol {
+  begin(
+    accountId: string,
+    jobId: string,
+    attempt: string = crypto.randomUUID(),
+    signal?: AbortSignal,
+  ): symbol {
     const token = Symbol("attempt");
-    this.processing.set(key(accountId, jobId), { token, attempt: newAttempt() });
+    this.processing.set(key(accountId, jobId), {
+      token,
+      attempt,
+      signal,
+      activity: new AbortController(),
+    });
     return token;
   }
 
@@ -85,17 +91,28 @@ export class ApprovalHub {
    * 送るのはこの一回だけで、解放後に届いた get・decide には何も送らない。
    * 印が今の試行のものでなければ（古い試行の終了処理）、何もしない。
    */
-  finish(accountId: string, jobId: string, ending: Ending, token?: symbol): void {
+  finish(
+    accountId: string,
+    jobId: string,
+    ending: Ending,
+    token?: symbol,
+  ): Promise<void> | undefined {
     const id = key(accountId, jobId);
     const current = this.processing.get(id);
-    if (current === undefined || (token !== undefined && current.token !== token)) return;
+    if (current === undefined || (token !== undefined && current.token !== token)) return undefined;
     this.processing.delete(id);
+    this.pending.get(id)?.stop?.();
     this.pending.delete(id);
-    this.send(
+    // The terminal reply takes precedence over any in-flight pending or accepted write.
+    current.activity.abort();
+    const reply =
       ending === "released"
-        ? { type: "approval.released", accountId, jobId, attempt: current.attempt }
-        : { type: "approval.closed", accountId, jobId, reason: ending },
-    );
+        ? ({ type: "approval.released", accountId, jobId, attempt: current.attempt } as const)
+        : ({ type: "approval.closed", accountId, jobId, reason: ending } as const);
+    this.send(reply);
+    return this.mailbox?.end(reply, current.attempt, current.signal).catch(() => {
+      this.diagnostics?.record("mailbox-failed", current.attempt);
+    });
   }
 
   has(accountId: string, jobId: string): boolean {
@@ -104,8 +121,65 @@ export class ApprovalHub {
 
   private send(message: OutMessage): void {
     // BroadcastChannel の postMessage は送り先のオリジンを取らない（同じオリジンだけに届く）。
-    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel
-    this.channel.postMessage(message);
+    try {
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel
+      this.channel.postMessage(message);
+    } catch (error) {
+      if (this.mailbox === undefined) throw error;
+    }
+  }
+
+  private save(
+    current: Processing,
+    action: (mailbox: ApprovalMailbox) => Promise<void>,
+  ): Promise<void> | undefined {
+    const mailbox = this.mailbox;
+    if (mailbox === undefined) return undefined;
+    current.write = (current.write ?? Promise.resolve())
+      .then(() => action(mailbox))
+      .catch(() => {
+        if (!current.activity.signal.aborted)
+          this.diagnostics?.record("mailbox-failed", current.attempt);
+      });
+    return current.write;
+  }
+
+  private listen(id: string, entry: Pending, signal?: AbortSignal): void {
+    const mailbox = this.mailbox;
+    if (mailbox === undefined) return;
+    let reading = false;
+    const pull = async (): Promise<void> => {
+      if (reading || this.pending.get(id) !== entry) return;
+      reading = true;
+      try {
+        const decision = await mailbox.take(entry.request, entry.attempt, signal);
+        if (decision !== null && this.pending.get(id) === entry) this.receive(decision);
+      } catch {
+        if (signal?.aborted !== true) this.diagnostics?.record("mailbox-failed", entry.attempt);
+      } finally {
+        reading = false;
+      }
+    };
+    const timer = setInterval(() => {
+      void pull();
+    }, MAIL_POLL_MS);
+    entry.stop = () => {
+      clearInterval(timer);
+    };
+  }
+
+  private publish(current: Processing, entry: Pending): void {
+    this.diagnostics?.record("ask", entry.attempt);
+    const reply = {
+      type: "approval.pending",
+      request: entry.request,
+      attempt: entry.attempt,
+    } as const;
+    this.send(reply);
+    void this.save(current, async (mailbox) => {
+      await mailbox.publish(reply, current.activity.signal);
+      this.diagnostics?.record("pending", entry.attempt);
+    });
   }
 
   /**
@@ -127,19 +201,18 @@ export class ApprovalHub {
     const entry: Pending = {
       request: notice,
       owner: current.token,
-      attempt: newAttempt(),
+      attempt: current.attempt,
       resolve,
       decided: false,
     };
     this.pending.set(id, entry);
-    // released は、今ページが出しているフォームの attempt で送る（待ちが先に終わっても覚えておく）。
-    this.processing.set(id, { token: current.token, attempt: entry.attempt });
-    // ページはすでに approval.get で待っているかもしれない。待たせずにこちらから詳細を送る。
-    this.send({ type: "approval.pending", request: notice, attempt: entry.attempt });
+    this.publish(current, entry);
+    this.listen(id, entry, current.activity.signal);
     signal.addEventListener(
       "abort",
       () => {
         // 待ちの終わり。ページへの知らせは finish が（ロックを放す前に）まとめて送る。
+        entry.stop?.();
         if (this.pending.get(id) === entry) this.pending.delete(id);
       },
       { once: true },
@@ -148,18 +221,22 @@ export class ApprovalHub {
     // 送らない。署名器が先に待ちを終えていれば（abort）、この連鎖は動かず accepted も送らない。
     return promise.then((approval) => {
       if (this.processing.get(id)?.token === entry.owner) {
-        this.send({
+        const accepted = {
           type: "approval.accepted",
           accountId: notice.accountId,
           jobId: notice.jobId,
           attempt: entry.attempt,
-        });
+        } as const;
+        this.send(accepted);
+        void this.save(current, (mailbox) =>
+          mailbox.end(accepted, entry.attempt, current.activity.signal),
+        );
       }
       return approval;
     });
   }
 
-  /** BroadcastChannel で届いたデータ。契約外・形の違うものは無視する。 */
+  /** メールボックスや BroadcastChannel で届いたデータ。契約外・形の違うものは無視する。 */
   receive(data: unknown): void {
     if (!record(data)) return;
     const { type, accountId, jobId } = data;
@@ -189,6 +266,8 @@ export class ApprovalHub {
     // released・closed は終了処理（finish）が一度だけ送る。
     if (this.now() >= entry.request.deadline) return;
     entry.decided = true;
+    entry.stop?.();
+    this.diagnostics?.record("decide", entry.attempt);
     entry.resolve(approval);
   }
 }

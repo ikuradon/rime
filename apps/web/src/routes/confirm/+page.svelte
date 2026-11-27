@@ -3,12 +3,8 @@
   import { page } from "$app/state";
   import { resolve } from "$app/paths";
   import { parseConfirmQuery } from "../../lib/ui/confirm-contract.ts";
-  import {
-    ConfirmController,
-    openApprovalChannel,
-    type ConfirmState,
-    type OutcomeState,
-  } from "../../lib/ui/confirm.ts";
+  import { ConfirmController, type ConfirmState, type OutcomeState } from "../../lib/ui/confirm.ts";
+  import { openApprovalMailbox } from "../../lib/ui/confirm-mailbox.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import {
@@ -42,12 +38,13 @@
     const account = app.account;
     if (started || account === undefined || query === null) return;
     started = true;
+    if (account.accountId !== query.accountId) return;
     now = account.api.now();
     deadline = query.deadline;
     controller = new ConfirmController(
       query,
       {
-        channel: openApprovalChannel(),
+        channel: openApprovalMailbox(account.rt.db, query),
         now: () => account.api.now(),
         // ページがジョブについてサーバに送るのは、状態を見る outcome の照会だけ（手順は SW だけが送る）。
         outcome: async () => {
@@ -98,7 +95,7 @@
     </p>
   {:else if app.phase === "loading"}
     <p role="status">読み込んでいます…</p>
-  {:else if app.phase !== "ready"}
+  {:else if app.phase !== "ready" || app.account?.accountId !== query.accountId}
     <p class="notice">この端末は登録されていないか、失効しています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>
   {:else if view.phase === "waiting"}
@@ -164,4 +161,5 @@
     </p>
     <a class="button" href={resolve("/")}>ホームへ</a>
   {/if}
+  <p class="muted"><a href={resolve("/diagnostics")}>通知の診断</a></p>
 </main>

@@ -1,6 +1,7 @@
 import type { ServerInfo } from "@rime/api-types";
 import { ApiClient, ApiFailure, type RequestSigner } from "../api/index.ts";
 import type { ServerClock } from "./clock.ts";
+import type { WorkerEvent } from "./diagnostics.ts";
 
 /** ServerClock の時刻で動き、サーバの時刻を取るたびに ServerClock を更新する API クライアント。 */
 export class ClockedApi extends ApiClient {
@@ -17,12 +18,40 @@ export class ClockedApi extends ApiClient {
     requestOrigin: string,
     /** 処理中のジョブ。終了の根拠にするのはこのジョブ自身の応答だけ。 */
     private readonly jobId?: string,
+    private readonly trace?: (event: WorkerEvent) => void,
   ) {
     super(origin, signer, transport, requestOrigin);
   }
 
   override now(): number {
     return this.clock.now();
+  }
+
+  override async request<T>(
+    method: Parameters<ApiClient["request"]>[0],
+    target: string,
+    body?: object,
+  ): Promise<T> {
+    const root = `/v1/jobs/${this.jobId ?? ""}`;
+    if (
+      method === "POST" &&
+      target === `${root}/steps` &&
+      body !== undefined &&
+      "step" in body &&
+      body.step === "renew_lease"
+    ) {
+      this.trace?.("lease-renew");
+    }
+    if (method !== "POST" || target !== `${root}/claim`)
+      return super.request<T>(method, target, body);
+    try {
+      const claimed = await super.request<T>(method, target, body);
+      this.trace?.("claim");
+      return claimed;
+    } catch (error) {
+      this.trace?.("claim-failed");
+      throw error;
+    }
   }
 
   override async server(): Promise<ServerInfo> {

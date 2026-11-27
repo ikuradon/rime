@@ -19,6 +19,8 @@ export interface ConfirmDeps {
   channel: {
     postMessage(message: ApprovalMessage): void;
     addEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
+    /** A persistent transport checks for new replies regardless of the current form state. */
+    poll?(): void;
     close(): void;
   };
   /** UNIX 秒（補正した API の時刻）。 */

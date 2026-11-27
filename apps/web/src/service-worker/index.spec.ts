@@ -1,6 +1,7 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
+import { freshFactory } from "../lib/storage/test-support.ts";
 
 // 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
 const accountId = "aa".repeat(32);
@@ -38,6 +39,7 @@ class FakeChannel {
 }
 
 function install(): void {
+  vi.stubGlobal("indexedDB", freshFactory());
   vi.stubGlobal("BroadcastChannel", FakeChannel);
   vi.stubGlobal("navigator", {
     locks: {

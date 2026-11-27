@@ -1,9 +1,4 @@
-import {
-  APPROVAL_CHANNEL,
-  parseApprovalMessage,
-  type Approval,
-  type ApprovalMessage,
-} from "./confirm-contract.ts";
+import { parseApprovalMessage, type Approval, type ApprovalMessage } from "./confirm-contract.ts";
 import type { ConfirmDeps, ConfirmState } from "./confirm-types.ts";
 
 export type { ConfirmDeps, ConfirmState, OutcomeState } from "./confirm-types.ts";
@@ -48,8 +43,7 @@ export class ConfirmController {
   }
 
   private send(message: ApprovalMessage): void {
-    // BroadcastChannel の postMessage は送り先のオリジンを取らない（同じオリジンだけに届く）。
-    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Same-origin confirmation transport.
     this.deps.channel.postMessage(message);
   }
 
@@ -92,6 +86,7 @@ export class ConfirmController {
       this.set({ phase: "waiting" });
       this.send({ type: "approval.get", ...this.ids() });
     }
+    this.deps.channel.poll?.();
     if (now - this.lastOutcome >= (this.deps.outcomeEverySec ?? 5)) void this.checkOutcome(now);
   }
 
@@ -153,8 +148,4 @@ export class ConfirmController {
     this.set({ phase: "submitted", request, attempt });
     this.send({ type: "approval.decide", ...this.ids(), attempt, approval });
   }
-}
-
-export function openApprovalChannel(): ConfirmDeps["channel"] {
-  return new BroadcastChannel(APPROVAL_CHANNEL);
 }

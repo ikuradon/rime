@@ -15,6 +15,7 @@ export interface LocalLog {
   head: SyncHead;
   epoch: number;
   memberVersion?: number;
+  membershipProbe?: { version: number; roster: string; at: number };
   checkpoint?: { candidate: string; head: SyncHead };
   anchor: Uint8Array;
   members: string[] | undefined;

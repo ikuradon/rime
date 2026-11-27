@@ -1,0 +1,68 @@
+import { expect, test } from "vite-plus/test";
+import { freshFactory, tab } from "../storage/test-support.ts";
+import { DIAGNOSTIC_LIMIT, WorkerDiagnostics } from "./diagnostics.ts";
+
+test("the ring stores only timestamps, fixed event names and random attempt IDs", async () => {
+  const factory = freshFactory();
+  const sw = tab(factory);
+  const page = tab(factory);
+  try {
+    const logger = new WorkerDiagnostics(sw);
+    const sentinel = "test-only secret marker";
+    const record = logger.record.bind(logger);
+    Reflect.apply(record, logger, [sentinel, crypto.randomUUID()]);
+    Reflect.apply(record, logger, ["push", sentinel]);
+    await logger.flush();
+    const viewer = new WorkerDiagnostics(page);
+    expect(await viewer.read()).toEqual([]);
+    const old = crypto.randomUUID();
+    logger.record("push", old);
+    const attempt = crypto.randomUUID();
+    for (let i = 0; i < DIAGNOSTIC_LIMIT; i += 1) {
+      Reflect.apply(record, logger, [
+        "ask",
+        attempt,
+        { share: sentinel, key: sentinel, decision: sentinel },
+      ]);
+    }
+    await logger.flush();
+    const rows = await viewer.read();
+    expect(rows).toHaveLength(DIAGNOSTIC_LIMIT);
+    expect(rows.map(({ event, attempt: id }) => [event, id])).toEqual(
+      Array.from({ length: DIAGNOSTIC_LIMIT }, () => ["ask", attempt]),
+    );
+    expect(new Set(rows.flatMap((row) => Object.keys(row)))).toEqual(
+      new Set(["at", "attempt", "event"]),
+    );
+    expect(typeof rows[0]?.at).toBe("number");
+    expect(JSON.stringify(rows)).not.toContain(sentinel);
+  } finally {
+    sw.close();
+    page.close();
+  }
+});
+
+test("repeated renewals keep the earlier milestones and occupy one row per attempt", async () => {
+  const connection = tab(freshFactory());
+  try {
+    const logger = new WorkerDiagnostics(connection);
+    const first = crypto.randomUUID();
+    const second = crypto.randomUUID();
+    logger.record("push", first);
+    logger.record("claim", first);
+    logger.record("ask", first);
+    logger.record("lease-renew", first);
+    logger.record("lease-renew", second);
+    for (let i = 0; i < DIAGNOSTIC_LIMIT; i += 1) logger.record("lease-renew", first);
+    await logger.flush();
+    expect(await logger.read()).toMatchObject([
+      { event: "push", attempt: first },
+      { event: "claim", attempt: first },
+      { event: "ask", attempt: first },
+      { event: "lease-renew", attempt: first, count: DIAGNOSTIC_LIMIT + 1 },
+      { event: "lease-renew", attempt: second, count: 1 },
+    ]);
+  } finally {
+    connection.close();
+  }
+});

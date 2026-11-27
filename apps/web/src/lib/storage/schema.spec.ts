@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import { Connection } from "./connection.ts";
+import { commit, onSuccess, transact } from "./db.ts";
 import { SchemaOutdatedError } from "./schema-errors.ts";
 import { saveDeviceKey, loadCurrentDeviceKey } from "./device-keys.ts";
 import { loadEnrollment, saveEnrollmentContribution } from "./enrollments.ts";
@@ -113,5 +114,35 @@ it("adds the permission log in v2→v3 and preserves the existing stores and dat
     expect((await loadEnrollment(upgraded, hex(3)))?.forServer).toEqual(bytes(4));
   } finally {
     upgraded.close();
+  }
+});
+
+it("preserves v3 secrets and permission log when adding the two v4 stores", async () => {
+  const factory = freshFactory();
+  const old = tab(factory, 3);
+  const current = tab(factory, 4);
+  const logKey = ["https://rime.example", hex(1), hex(2), "log"];
+  const log = { head: { seq: 3, hash: hex(4) }, anchor: bytes(5, 6) };
+  try {
+    await writeShare(old, hex(1), bytes(1, 2));
+    await saveDeviceKey(old, hex(2), bytes(3, 4));
+    await commit(old, [STORES.permissionLog], (tx) => {
+      tx.objectStore(STORES.permissionLog).put(log, logKey);
+    });
+    const db = await current.db();
+    expect(db.version).toBe(4);
+    expect([...db.objectStoreNames].toSorted()).toEqual(Object.values(STORES).toSorted());
+    const inbox = db.transaction(STORES.approvalMailbox).objectStore(STORES.approvalMailbox);
+    expect(inbox.index("expires").keyPath).toBe("expiresAt");
+    expect(await readShare(current, hex(1))).toEqual(bytes(1, 2));
+    expect((await loadCurrentDeviceKey(current))?.bytes).toEqual(bytes(3, 4));
+    expect(
+      await transact<unknown>(current, [STORES.permissionLog], "readonly", null, (tx, done) => {
+        onSuccess<unknown>(tx.objectStore(STORES.permissionLog).get(logKey), done);
+      }),
+    ).toEqual(log);
+  } finally {
+    old.close();
+    current.close();
   }
 });

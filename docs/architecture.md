@@ -1193,12 +1193,16 @@ sequenceDiagram
   - 期限: `deadline` はジョブの締め切り（push の `PushMessage::Job.deadline`、確認ページの URL）。補正した API の時刻で比べる。
     サーバの時刻が分からないときは端末の時計だけで claim を中断しない。署名器の ask の期限がジョブの締め切りより早ければ、
     その期限は「SW の待ちの終わり」（released）。`closed{expired}` はジョブの締め切りだけ。
-  - メッセージ（BroadcastChannel `rime-approval`）: ページ → SW: `approval.get`、`approval.decide{attempt}`。SW → ページ:
+  - メッセージ: ページ → SW: `approval.get`、`approval.decide{attempt}`。SW → ページ:
     `approval.pending{request, attempt}`、`approval.accepted{attempt}`（**署名器が判断を受け取った後**だけ）、
     `approval.released{attempt}`（SW の待ちの終わり、ジョブはまだ開いている）、`approval.closed{reason: decided|expired}`
     （ジョブの終わり）。`attempt` は SW の一回の試行（claim のリース）を識別する値で、ページは今表示しているフォームの
     attempt と合わないメッセージで状態を変えない（新しい `pending` は新しいフォームとして受ける）。SW が知らないジョブの
-    `get`・`decide` には答えない。
+    `get`・`decide` には答えない。確認ページは同一オリジンの IndexedDB の一時ストアを通してやり取りする。
+    開いたページの `get` に対し、実際に ask を待っている SW が要求を見て応答する。メモリ状態を失った SW の古いフォームを
+    新しく開いたページに返さない。再配送では、新しい SW が新しい attempt と保留を保存する。判断は一致する attempt の
+    所有者だけが受け取り、再配送の試行には持ち越さない。ページが以前の版なら BroadcastChannel `rime-approval` も使える。
+    一時ストアには確認に必要な公開鍵・表示用情報・期限・権限だけを保存する。保持期限を過ぎた行は次の取得・保留の保存時に除く。
   - 完了の確かめ: ページは `accepted` を受けた後も、`closed` か `outcome` が completed/closed になるまで状態を見続ける
     （`outcome` の照会は締め切りまで間隔をあけて）。
 
@@ -1243,8 +1247,9 @@ sequenceDiagram
   - 順序は、後始末（release）の始まり方で二つに分かれる。放した後は何も送らない。
     - 打ち切り（ジョブ・ask のタイマー）が先: 終了の通知（`released`・`closed`）→ 後始末（上限つきの release）→
       所有期間の失効 → ロックの解放。
-    - release が先（署名器の失敗など、署名器が自分で release に入る）: release の開始 → 上限（5 秒）で release の signal を
-      失効 → `released` の通知 → ロックの解放 → 次の再配送の push で claim し直す。
+    - release が先（署名器の失敗など、署名器が自分で release に入る）: release の開始 → release が応答しなければ signal を
+      失効 → `released` の通知と IndexedDB での保存 → ロックの解放 → 次の再配送の push で claim し直す。
+      IndexedDB を使う場合は、開始から 3 秒で release を打ち切り、共通の 5 秒の上限まで終了の保存に使う。
   - 判断の記録と `complete` の「一回」は**論理の操作**として数える。同じ本文の `/complete` の再送（応答の喪失後）は冪等で、
     二回目の complete には当たらない。
   - `closed{decided}` は成功が確定したときだけ。claim などが `job_closed` を返して「終わった」ことしか分からないときは、

@@ -31,14 +31,17 @@ function asError(error: unknown, fallback: string): Error {
  * `QuotaExceededError` rejection. Readwrite transactions ask for strict
  * durability.
  */
+// oxlint-disable-next-line eslint/max-lines-per-function -- Transaction, cancellation and completion must share one lifetime.
 export async function transact<T>(
   source: DbSource,
   stores: readonly StoreName[],
   mode: IDBTransactionMode,
   initial: T,
   body: Body<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const db = await source.db();
+  const db = await open(source, signal);
+  signal?.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
     let tx: IDBTransaction;
     try {
@@ -60,10 +63,16 @@ export async function transact<T>(
         // already finished
       }
     };
+    const abort = (): void => {
+      fail(signal?.reason);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
     tx.addEventListener("complete", () => {
+      signal?.removeEventListener("abort", abort);
       resolve(result);
     });
     tx.addEventListener("abort", () => {
+      signal?.removeEventListener("abort", abort);
       reject(failure ?? tx.error ?? new DOMException("aborted", "AbortError"));
     });
     try {
@@ -80,15 +89,38 @@ export async function transact<T>(
   });
 }
 
+async function open(source: DbSource, signal?: AbortSignal): Promise<IDBDatabase> {
+  if (signal === undefined) return source.db();
+  signal.throwIfAborted();
+  const cancelled = Promise.withResolvers<never>();
+  const abort = (): void => {
+    cancelled.reject(signal.reason);
+  };
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([source.db(), cancelled.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 /** `transact` for a body that returns nothing: resolves after the commit. */
 export async function commit(
   source: DbSource,
   stores: readonly StoreName[],
   body: (tx: IDBTransaction, fail: (error: unknown) => void) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
-  await transact<null>(source, stores, "readwrite", null, (tx, _done, fail) => {
-    body(tx, fail);
-  });
+  await transact<null>(
+    source,
+    stores,
+    "readwrite",
+    null,
+    (tx, _done, fail) => {
+      body(tx, fail);
+    },
+    signal,
+  );
 }
 
 /** Attaches a success callback; a failed request aborts the transaction. */

@@ -1,11 +1,16 @@
-import type { AppendSyncReply, SyncHead } from "@rime/api-types";
+import type { AppendSyncReply, DeviceList, SyncHead } from "@rime/api-types";
+import { devices } from "../account/devices.ts";
 import { ApiFailure } from "../api/index.ts";
 import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
-import { rotate } from "./rotate.ts";
+import { memberRoles, rotate } from "./rotate.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
 import { restore, scope } from "./recovery.ts";
 import { invariant, u64 } from "./wire.ts";
+
+// The roster has no member_version. Recheck even if the visible roster has
+// not changed, so an invisible version change (e.g. restoration) can recover.
+const MEMBERSHIP_RECHECK_SEC = 5 * 60;
 
 /** A future-epoch record at this exact head can never be appended. If another
  * publisher reaches that epoch first, the probe's base is already stale. */
@@ -35,7 +40,7 @@ async function membership({ wasm, api, key, accountId }: Reader, row: LocalLog):
 
 /** Publish the current membership. With a staged transfer, K must already be revoked. */
 export async function publishMembership(
-  options: PermissionLogOptions,
+  options: PermissionLogOptions & { roster?: DeviceList },
 ): Promise<{ head: SyncHead; members: readonly string[] }> {
   const store = new LogStore(scope(options));
   await store.assertActive();
@@ -50,7 +55,10 @@ export async function publishMembership(
     grant = capsule.grant;
   }
   invariant(row.state !== undefined);
-  const version = await membership(options, row);
+  const known = currentVersion(options, row);
+  const probe = known === undefined ? await confirmMembership(options, row) : undefined;
+  const version = known ?? probe?.version;
+  invariant(version !== undefined);
   if (row.memberVersion !== version) {
     const result = await rotate(options, store, row, version, grant);
     if (result.result !== "published") throw new ApiFailure("conflict");
@@ -62,9 +70,58 @@ export async function publishMembership(
       row.members !== undefined &&
       row.memberVersion === version,
   );
+  if (probe !== undefined) row.membershipProbe = probe;
   if (!(await store.save(previous === undefined ? undefined : before, row))) {
     throw new ApiFailure("conflict");
   }
   if (capsule) await store.clearRecovery();
   return { head: row.head, members: row.members };
+}
+
+async function confirmMembership(options: Reader & { roster?: DeviceList }, row: LocalLog) {
+  // Observe the roster before checking the version. A concurrent addition or
+  // revocation after this observation remains visible on the next poll.
+  const roster = options.roster ?? (await devices(options.api));
+  invariant(roster.account_id === options.accountId);
+  const at = options.api.now();
+  return { version: await membership(options, row), roster: rosterSnapshot(roster), at };
+}
+
+function rosterSnapshot(roster: DeviceList): string {
+  // Revoked rows are evidence of an intermediate membership even when the
+  // live keys have returned to the checkpoint's set.
+  return JSON.stringify(
+    roster.devices
+      .toSorted((a, b) => a.device_key.localeCompare(b.device_key))
+      .map(({ device_key, kind, state, revocation_at }) => [
+        device_key,
+        kind,
+        state,
+        revocation_at,
+      ]),
+  );
+}
+
+function currentVersion(
+  { accountId, api, roster }: Reader & { roster?: DeviceList },
+  row: LocalLog,
+): number | undefined {
+  const now = api.now();
+  const probe = row.membershipProbe;
+  if (
+    roster?.account_id !== accountId ||
+    row.wrap === undefined ||
+    row.members === undefined ||
+    probe === undefined ||
+    probe.version !== row.memberVersion ||
+    now < probe.at ||
+    now - probe.at >= MEMBERSHIP_RECHECK_SEC ||
+    probe.roster !== rosterSnapshot(roster)
+  )
+    return undefined;
+  const { publishers, recoverers } = memberRoles(roster, now);
+  const live = new Set([...publishers, ...recoverers]);
+  if (live.size === row.members.length && row.members.every((key) => live.has(key)))
+    return probe.version;
+  return undefined;
 }

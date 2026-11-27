@@ -10,6 +10,9 @@ import { CLEANUP_NOTIFICATIONS, NotificationCleanup } from "../lib/worker/notifi
 import { ServerClock } from "../lib/worker/clock.ts";
 import { openWorkerSession } from "../lib/worker/session.ts";
 import { syncClock } from "../lib/worker/session-runtime.ts";
+import { Connection } from "../lib/storage/connection.ts";
+import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
+import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
 
 declare const self: ServiceWorkerGlobalScope;
 
@@ -19,11 +22,14 @@ const collect = () => notifier.collect().catch(() => {});
 // 署名器・ハブ・ジョブの期限が同じ、サーバに補正した時計を使う。
 const clock = new ServerClock();
 const approvalChannel = new BroadcastChannel(APPROVAL_CHANNEL);
+const db = new Connection();
 const handler = new PushHandler({
   open: openWorkerSession(self.location.origin, clock),
   syncClock: syncClock(self.location.origin, clock),
   notifier,
   approvalChannel,
+  approvalMailbox: new ApprovalMailbox(db),
+  diagnostics: new WorkerDiagnostics(db),
   accountChannel: new BroadcastChannel(ACCOUNT_CHANNEL),
   locks: navigator.locks,
   now: () => clock.now(),
