@@ -1,0 +1,215 @@
+import type { UserSignature } from "@rime/api-types";
+import { ApiFailure } from "../api/index.ts";
+import type {
+  Collision,
+  CurrentRequest,
+  LogDecision,
+  PermissionLog,
+  PermissionSnapshot,
+  RequestIdentity,
+} from "../sync/index.ts";
+import { hex32, isApiError, type Jobs } from "./jobs.ts";
+
+export type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
+
+function sameRequest(left: RequestIdentity, right: RequestIdentity): boolean {
+  return left.client === right.client && left.requestId === right.requestId;
+}
+
+export async function current(log: PermissionLog, minimum?: number): Promise<PermissionSnapshot> {
+  const reply = await log.catchUp(minimum);
+  if (reply.result !== "current") throw new ApiFailure("unavailable");
+  return reply.snapshot;
+}
+
+function collisionDecision(
+  collision: Collision,
+  proposed: DecisionRecord,
+): DecisionRecord | undefined {
+  if (collision.kind === "record" && collision.record.kind === "decision") {
+    const record = collision.record;
+    if (sameRequest(record, proposed)) return record;
+    if (proposed.consumeSecret !== undefined && proposed.consumeSecret === record.consumeSecret)
+      return undefined;
+  }
+  if (collision.kind === "checkpoint") {
+    const match = collision.requests.find(({ original }) => sameRequest(original, proposed));
+    if (match !== undefined) return match.original;
+    // A checkpoint deliberately stores the consumed secret's tag only.
+    if (proposed.consumeSecret !== undefined) return undefined;
+  }
+  throw new ApiFailure("invalid_response");
+}
+
+export type Authorization =
+  | { kind: "proceed"; record: DecisionRecord; signatures: UserSignature[] }
+  | { kind: "republish"; eventId: string }
+  | { kind: "wait" }
+  | { kind: "behind" }
+  | { kind: "secret_spent" }
+  | { kind: "deny"; reason: string };
+
+export async function authorize(
+  log: PermissionLog,
+  jobs: Jobs,
+  snapshot: PermissionSnapshot,
+  proposed: DecisionRecord,
+): Promise<Authorization> {
+  const reply = await log.appendDecision(snapshot, proposed);
+  switch (reply.result) {
+    case "appended":
+      return { kind: "proceed", record: proposed, signatures: [] };
+    case "behind":
+      return { kind: "behind" };
+    case "invalid_secret":
+      return { kind: "secret_spent" };
+    case "tag_taken": {
+      const original = collisionDecision(reply.collision, proposed);
+      if (original === undefined) return { kind: "secret_spent" };
+      if (original.requestHash !== proposed.requestHash)
+        return { kind: "deny", reason: "request_id_reused" };
+      return inherit(log, jobs, proposed, original, reply.seq);
+    }
+    case "invalid_request":
+    case "rotation_required":
+    case "unavailable":
+      throw new ApiFailure("unavailable");
+    default:
+      throw new ApiFailure("invalid_response");
+  }
+}
+
+async function inherit(
+  log: PermissionLog,
+  jobs: Jobs,
+  request: RequestIdentity,
+  original: DecisionRecord,
+  minimum: number,
+): Promise<Authorization> {
+  const snapshot = await current(log, minimum);
+  const chain = matchingChain(snapshot, original);
+  if (chain === undefined) throw new ApiFailure("invalid_response");
+
+  const job = chain.currentJobId;
+  if (job !== request.jobId) {
+    const outcome = await jobs.outcome(job);
+    if (outcome.state === "completed") {
+      if (!hex32(outcome.response_event_id)) throw new ApiFailure("invalid_response");
+      return { kind: "republish", eventId: outcome.response_event_id };
+    }
+    if (outcome.state === "open") return { kind: "wait" };
+    if (cancelled(snapshot, original)) return { kind: "deny", reason: "connection_cancelled" };
+
+    const next = await log.appendDecision(snapshot, {
+      ...request,
+      kind: "retry",
+      previousJobId: job,
+    });
+    // The next pass reads the updated verified chain before considering this request again.
+    if (next.result === "behind" || next.result === "tag_taken") return { kind: "behind" };
+    if (next.result !== "appended") throw new ApiFailure("unavailable");
+    return {
+      kind: "proceed",
+      record: original,
+      signatures: await earlierSignatures(jobs, [...chain.previousJobIds, job]),
+    };
+  }
+  if (cancelled(snapshot, original)) return { kind: "deny", reason: "connection_cancelled" };
+  return {
+    kind: "proceed",
+    record: original,
+    signatures: await earlierSignatures(jobs, chain.previousJobIds),
+  };
+}
+
+function matchingChain(
+  snapshot: PermissionSnapshot,
+  original: DecisionRecord,
+): CurrentRequest | undefined {
+  const chain = snapshot.currentRequest(original.client, original.requestId);
+  return chain?.original.jobId === original.jobId &&
+    chain.original.requestHash === original.requestHash
+    ? chain
+    : undefined;
+}
+
+function cancelled(snapshot: PermissionSnapshot, original: DecisionRecord): boolean {
+  return original.effect?.kind === "connect" && !snapshot.pending.has(original.jobId);
+}
+
+async function earlierSignatures(jobs: Jobs, earlier: readonly string[]): Promise<UserSignature[]> {
+  const signatures: UserSignature[] = [];
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (const id of earlier) {
+    const outcome = await jobs.outcome(id);
+    if (outcome.state !== "closed") throw new ApiFailure("invalid_response");
+    if (outcome.user_signature !== undefined) signatures.push(outcome.user_signature);
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  return signatures;
+}
+
+async function settleConnect(
+  log: PermissionLog,
+  jobs: Jobs,
+  snapshot: PermissionSnapshot,
+  record: DecisionRecord,
+): Promise<boolean> {
+  const chain = matchingChain(snapshot, record);
+  if (chain === undefined) return false;
+  const outcome = await jobs.outcome(chain.currentJobId).catch((error: unknown) => {
+    // Private outbound jobs are only visible to the device that started them.
+    if (isApiError(error, "not_found")) return;
+    throw error;
+  });
+  if (outcome === undefined || outcome.state === "open") return false;
+  const kind = outcome.state === "completed" && outcome.session_applied ? "confirm" : "cancel";
+  const reply = await log.appendDecision(snapshot, { kind, jobId: record.jobId });
+  if (reply.result === "appended" || reply.result === "behind" || reply.result === "tag_taken") {
+    return true;
+  }
+  throw new ApiFailure("unavailable");
+}
+
+export async function permissionsFor(
+  log: PermissionLog,
+  jobs: Jobs,
+  minimum: number,
+  identity: RequestIdentity,
+): Promise<PermissionSnapshot> {
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const snapshot = await current(log, minimum);
+    let refresh = false;
+    for (const { record } of snapshot.pending.values()) {
+      if (
+        record.kind !== "decision" ||
+        record.client !== identity.client ||
+        sameRequest(record, identity)
+      )
+        continue;
+      if (await settleConnect(log, jobs, snapshot, record)) {
+        refresh = true;
+        break;
+      }
+    }
+    if (!refresh) return snapshot;
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  throw new ApiFailure("unavailable");
+}
+
+export async function finalize(log: PermissionLog, jobs: Jobs, id: string): Promise<void> {
+  try {
+    /* oxlint-disable eslint/no-await-in-loop */
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const snapshot = await current(log);
+      const { record } = snapshot.pending.get(id) ?? {};
+      if (record?.kind !== "decision" || !(await settleConnect(log, jobs, snapshot, record)))
+        return;
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+  } catch {
+    // The next request reconciles the pending log entry.
+  }
+}

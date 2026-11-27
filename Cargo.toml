@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/rime-api", "crates/rime-core", "crates/rime-wasm", "crates/rime-server"]
+members = [
+  "crates/rime-api",
+  "crates/rime-core",
+  "crates/rime-wasm",
+  "crates/rime-server",
+  "crates/rime-e2e",
+]
 
 [workspace.package]
 version = "0.1.0"

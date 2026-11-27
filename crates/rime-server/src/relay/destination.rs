@@ -6,6 +6,7 @@ use std::{
 
 use futures_util::future::join_all;
 use rime_api::MAX_PREPARE_RELAYS;
+use rustls::pki_types::CertificateDer;
 use tokio::time::timeout;
 use url::{Host, Position, Url};
 
@@ -16,6 +17,7 @@ use crate::net::{is_public, resolve_host};
 pub struct RelayDestinationPolicy {
   allow: HashMap<u16, HashSet<String>>,
   public: bool,
+  pub(super) loopback_ca: Option<CertificateDer<'static>>,
   #[cfg(test)]
   dns_lookups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -63,11 +65,19 @@ impl RelayDestinationPolicy {
     policy
   }
 
-  /// Reads the comma-separated `RIME_RELAY_ALLOW` patterns and `RIME_RELAY_PUBLIC=1`.
-  pub fn from_env() -> Self {
+  /// Reads the relay allowlist, public mode and optional development loopback CA.
+  ///
+  /// # Errors
+  /// Returns an error if the configured development CA file cannot be read.
+  pub fn from_env() -> anyhow::Result<Self> {
     let allow = std::env::var("RIME_RELAY_ALLOW").unwrap_or_default();
     let public = std::env::var("RIME_RELAY_PUBLIC").is_ok_and(|value| value == "1");
-    Self::new(allow.split(','), public)
+    let mut policy = Self::new(allow.split(','), public);
+    if let Some(path) = std::env::var_os("RIME_RELAY_DEV_LOOPBACK_CA_FILE") {
+      policy.loopback_ca = Some(CertificateDer::from(std::fs::read(path)?));
+      tracing::warn!("development Relay loopback CA enabled");
+    }
+    Ok(policy)
   }
 
   /// Normalizes and checks all candidates without opening WebSocket connections.
@@ -117,8 +127,18 @@ impl RelayDestinationPolicy {
   }
 
   fn allows_host(&self, host: &Host<&str>, port: u16) -> bool {
-    self.explicitly_allowed(host, port)
+    self.uses_loopback_ca(host)
+      || self.explicitly_allowed(host, port)
       || self.public && port == 443 && matches!(host, Host::Domain(_))
+  }
+
+  pub(super) fn uses_loopback_ca(&self, host: &Host<&str>) -> bool {
+    self.loopback_ca.is_some()
+      && match host {
+        Host::Domain(name) => *name == "localhost",
+        Host::Ipv4(ip) => ip.is_loopback(),
+        Host::Ipv6(ip) => ip.is_loopback(),
+      }
   }
 
   fn explicitly_allowed(&self, host: &Host<&str>, port: u16) -> bool {
@@ -137,6 +157,14 @@ impl RelayDestinationPolicy {
   }
 
   pub(super) async fn addresses(&self, candidate: &str) -> anyhow::Result<Vec<SocketAddr>> {
+    self.addresses_with(candidate, resolve_host).await
+  }
+
+  pub(super) async fn addresses_with(
+    &self,
+    candidate: &str,
+    lookup: impl AsyncFnOnce(Host<&str>, u16) -> std::io::Result<Vec<SocketAddr>>,
+  ) -> anyhow::Result<Vec<SocketAddr>> {
     let url = Url::parse(candidate)?;
     anyhow::ensure!(url.scheme() == "wss", "relay scheme is disallowed");
     let host = url
@@ -153,12 +181,19 @@ impl RelayDestinationPolicy {
         .dns_lookups
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let addresses = resolve_host(host.clone(), port).await?;
+    let addresses = lookup(host.clone(), port).await?;
     anyhow::ensure!(!addresses.is_empty(), "relay host did not resolve");
-    anyhow::ensure!(
-      self.explicitly_allowed(&host, port) || addresses.iter().all(|addr| is_public(addr.ip())),
-      "relay host resolved to a non-public address"
-    );
+    if self.uses_loopback_ca(&host) {
+      anyhow::ensure!(
+        addresses.iter().all(|addr| addr.ip().is_loopback()),
+        "development relay host resolved to a non-loopback address"
+      );
+    } else {
+      anyhow::ensure!(
+        self.explicitly_allowed(&host, port) || addresses.iter().all(|addr| is_public(addr.ip())),
+        "relay host resolved to a non-public address"
+      );
+    }
     Ok(addresses)
   }
 }
@@ -218,6 +253,40 @@ pub(super) fn normalize_url(input: &str) -> Option<String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn development_root_is_opt_in_and_rejects_mixed_dns_answers() {
+    let url = "wss://localhost:8443/relay";
+    assert!(!RelayDestinationPolicy::default().allows_candidate(url));
+    let policy = RelayDestinationPolicy {
+      loopback_ca: Some(CertificateDer::from(vec![])),
+      ..RelayDestinationPolicy::default()
+    };
+    assert!(policy.allows_candidate(url));
+    assert!(!policy.allows_candidate("wss://192.0.2.10:8443/relay"));
+    assert!(!policy.uses_loopback_ca(&Host::Domain("other.example")));
+    let loopback = "127.0.0.2:8443".parse::<SocketAddr>().unwrap();
+    let public = "8.8.8.8:8443".parse::<SocketAddr>().unwrap();
+    assert!(
+      policy
+        .addresses_with(url, async |_, _| Ok(vec![loopback, public]))
+        .await
+        .is_err()
+    );
+    assert!(
+      policy
+        .addresses_with(url, async |_, _| Ok(vec![public]))
+        .await
+        .is_err()
+    );
+    assert_eq!(
+      policy
+        .addresses_with(url, async |_, _| Ok(vec![loopback]))
+        .await
+        .unwrap(),
+      [loopback],
+    );
+  }
 
   #[test]
   fn normalize_before_deduplicating_and_counting_candidates() {

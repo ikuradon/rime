@@ -47,3 +47,6 @@ jobs:
       # package is missing instead of skipping wasm.spec.ts.
       - name: Test web with the built wasm package
         run: just test-web-wasm
+
+      - name: Test NIP-46 across both clients
+        run: just test-signer-e2e

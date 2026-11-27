@@ -59,7 +59,13 @@ export function clientView(state: State): Map<string, ClientRecord> {
   );
 }
 
-export const requestKey = (r: RequestIdentity): string => JSON.stringify([r.client, r.requestId]);
+type RequestKey = Pick<RequestIdentity, "client" | "requestId">;
+
+export const requestKey = (r: RequestKey): string => JSON.stringify([r.client, r.requestId]);
+
+export function currentRequest(state: State, request: RequestKey): RequestState | undefined {
+  return state.requests.get(requestKey(request));
+}
 
 function clientOf(state: State, key: string): ClientState {
   let entry = state.clients.get(key);
@@ -131,7 +137,7 @@ export function applyRecord(state: State, record: LogRecord, seq: number, create
       break;
     case "retry": {
       const key = requestKey(record);
-      const current = state.requests.get(key);
+      const current = currentRequest(state, record);
       invariant(
         current?.currentJobId === record.previousJobId &&
           current.original.requestHash === record.requestHash &&

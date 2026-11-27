@@ -810,7 +810,7 @@ sequenceDiagram
            繰り返す（J2 が `completed` → J2 の応答を `republish`、`open` → 待つ、`closed` → `retry(J2)` を追記して後任になる）。
            A の署名は鎖の上のどのジョブのものでも（照合を通せば）使う。最初の判断の記録からでも、引き継ぎの記録からでも、同じ
            「今の担当」にたどり着く。サーバは閉じたジョブの `JobOutcome` を、重複判定の期間（24 時間）より長く（48 時間）残す。
-           チェックポイントの照合情報にも今の担当と確定済みの応答・署名を入れるので、世代交代の後もたどれる。
+           チェックポイントの照合情報で世代交代の後も今の担当をたどれる。応答の ID と A の署名は `JobOutcome` から取る。
        - 中身のハッシュが違う（同じ要求 ID で別の中身）→ エラー応答。
        - `secret` のタグだけが衝突（別の要求 ID）→ その secret はもう使われた。**再公開しない**。`connect` をエラー応答で拒否する。
   4. **権限を広げる変更と狭める変更**（重要 6）: 権限ログの記録とセッションの行・応答は別々のトランザクションなので、
@@ -822,7 +822,8 @@ sequenceDiagram
        `complete`（`session.begin`）→ サーバがセッションの行の世代を照合して `known` にし、ジョブを完了する（照合に失敗したら
        `conflict` で、何も公開しない）→ 「connect 確定（J）」を記録。仮の記録しかない許可は、`GET /v1/jobs/{J}/outcome` が
        `completed` かつ `session_applied` を返したときだけ確定として扱い、見た端末が確定の記録を書き足す。`closed`・
-       `session_applied = false` なら「connect 取り消し（J）」を書き足す。
+       `session_applied = false` なら「connect 取り消し（J）」を書き足す。引き継ぎがある場合は検証済みのログの鎖から
+       現在の担当を引き、その `JobOutcome` で元の仮記録を照合する。照合に使った head で追記し、競合したら鎖を読み直す。
      - **確定は仮の記録の位置で効く**（重要 1）: 権限の状態はログを `seq` の順に畳み込んで作るが、「connect 確定（J）」は
        末尾ではなく**元の仮の記録の位置**で効く。したがって仮の記録より後にある `logout`・`block`・取り消しは、確定がいつ
        書かれても常に勝つ（遅れて書かれた確定が、後から行った logout を上書きしない）。確定の記録が仮の記録より後の狭める変更を
@@ -1165,7 +1166,7 @@ sequenceDiagram
   ```
 
   `ask` のとき Service Worker は通知を出してリースを延長し、利用者が通知から開いた確認ページで決める。締め切りを過ぎたら
-  何も送らない（`release`）。
+  何も送らない（`release`）。Rime は `auth_url` を返さない。クライアントは確認が終わるまで最大 120 秒待つ。
 
 - 必須の規則: 未知のクライアントの `connect` は `ask`（0 章のなりすまし対策）。`connect` の済んでいないクライアントの
   署名・ECDH の要求は拒否。`connect` の `secret` は端末が bunker URI を作るときに生成し、権限ログで端末間に共有し、一回だけ
@@ -1188,7 +1189,7 @@ sequenceDiagram
 | `nip44_encrypt` / `nip44_decrypt` | `ecdh_partial`（相手）         | A の `_rpc` API                                                                          |
 | `nip04_encrypt` / `nip04_decrypt` | `ecdh_partial`（相手）         | A の NIP-04                                                                              |
 | `switch_relays`                   | `prepare_relays`（候補の一覧） | `ready` の一覧か `null` を返す。一覧なら `session.relays`（旧 Relay に応答、4.4.6）      |
-| `logout`                          | なし                           | ack の後に権限を消す（`session.end = logout`。配送は止めない）                           |
+| `logout`                          | なし                           | 権限ログに記録してから ack（`session.end = logout`。配送は止めない）                     |
 | その他・将来のメソッド            | —                              | `error` 応答（unsupported）                                                              |
 
 ## 6. サーバ内部の境目（内蔵 Relay・外部 Relay と NIP-46 ジョブ経路）

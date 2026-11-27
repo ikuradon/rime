@@ -55,6 +55,7 @@ struct Transport {
   relay: Arc<Relay>,
   policy: RelayDestinationPolicy,
   tls: TlsConnector,
+  loopback_tls: Option<TlsConnector>,
   retries: Mutex<RetryBudget>,
 }
 
@@ -101,11 +102,21 @@ impl Pool {
     let tls = tls_connector(RootCertStore::from_iter(
       webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
     ))?;
+    let loopback_tls = policy
+      .loopback_ca
+      .as_ref()
+      .map(|ca| {
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.clone())?;
+        tls_connector(roots)
+      })
+      .transpose()?;
     let slots = Arc::new(Semaphore::new(relay.config.max_connections));
     let transport = Arc::new(Transport {
       relay,
       policy,
       tls,
+      loopback_tls,
       retries: Mutex::default(),
     });
     Ok(Self { transport, slots })
@@ -280,17 +291,39 @@ impl Peer {
 
 impl Transport {
   async fn connect(&self, url: &str, attempt: usize) -> anyhow::Result<(Socket, IpAddr)> {
-    let addresses = self.policy.addresses(url).await?;
+    self
+      .connect_with(url, attempt, crate::net::resolve_host)
+      .await
+  }
+
+  async fn connect_with(
+    &self,
+    url: &str,
+    attempt: usize,
+    resolve: impl AsyncFnOnce(Host<&str>, u16) -> std::io::Result<Vec<std::net::SocketAddr>>,
+  ) -> anyhow::Result<(Socket, IpAddr)> {
+    let addresses = self.policy.addresses_with(url, resolve).await?;
     let addr = addresses[attempt % addresses.len()];
-    let name = match Url::parse(url)?.host() {
-      Some(Host::Domain(name)) => ServerName::try_from(name.to_owned())?,
-      Some(Host::Ipv4(ip)) => ServerName::IpAddress(IpAddr::from(ip).into()),
-      Some(Host::Ipv6(ip)) => ServerName::IpAddress(IpAddr::from(ip).into()),
-      None => anyhow::bail!("missing relay host"),
+    let parsed = Url::parse(url)?;
+    let host = parsed
+      .host()
+      .ok_or_else(|| anyhow::anyhow!("missing relay host"))?;
+    let connector = if self.policy.uses_loopback_ca(&host) {
+      self
+        .loopback_tls
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("loopback Relay CA is disabled"))?
+    } else {
+      &self.tls
+    };
+    let name = match host {
+      Host::Domain(name) => ServerName::try_from(name.to_owned())?,
+      Host::Ipv4(ip) => ServerName::IpAddress(IpAddr::from(ip).into()),
+      Host::Ipv6(ip) => ServerName::IpAddress(IpAddr::from(ip).into()),
     };
     // Connect to the checked address, but validate the certificate against the URL host.
     let tcp = TcpStream::connect(addr).await?;
-    let tls = self.tls.connect(name, tcp).await?;
+    let tls = connector.connect(name, tcp).await?;
     // An external Relay adds its own EVENT envelope. Leave room for it
     // and for discarding larger events without losing the shared socket.
     let limit = MIN_RECEIVE_LIMIT.max(self.relay.config.max_message_bytes.saturating_add(128));
@@ -840,6 +873,60 @@ mod tests {
       error.to_string(),
       "relay host resolved to a non-public address"
     );
+  }
+
+  #[tokio::test]
+  async fn transport_dials_the_checked_loopback_address_and_keeps_the_tls_name() {
+    use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::accept_async;
+
+    let listener = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let checked = listener.local_addr().unwrap();
+    let rcgen::CertifiedKey { cert, signing_key } =
+      rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = cert.der().clone();
+    let server =
+      ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+          vec![cert.clone()],
+          PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+    let receiving = tokio::spawn(async move {
+      let (socket, _) = listener.accept().await.unwrap();
+      let tls = TlsAcceptor::from(Arc::new(server))
+        .accept(socket)
+        .await
+        .unwrap();
+      accept_async(tls).await.unwrap();
+    });
+    let mut policy = RelayDestinationPolicy::default();
+    policy.loopback_ca = Some(cert);
+    let relay = Arc::new(Relay::new(
+      RelayConfig::default(),
+      Arc::new(BTreeSet::new()),
+      None,
+    ));
+    let pool = Pool::new(relay, policy).unwrap();
+    let url = format!("wss://localhost:{}/relay", checked.port());
+    let (_, connected) = timeout(
+      Duration::from_secs(3),
+      pool.transport.connect_with(&url, 0, async |host, port| {
+        assert_eq!(host, Host::Domain("localhost"));
+        assert_eq!(port, checked.port());
+        Ok(vec![checked])
+      }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(connected, checked.ip());
+    receiving.await.unwrap();
   }
 
   #[test]

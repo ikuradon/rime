@@ -1,0 +1,91 @@
+import type { ClientSessionList, OutboundJob } from "@rime/api-types";
+import type { DeviceShare } from "../account/wasm.ts";
+import { ApiFailure } from "../api/index.ts";
+import { isApiError } from "./jobs.ts";
+import { openShare, type Answer, type MethodContext } from "./methods.ts";
+import { NIP46_KIND, NoReply } from "./request.ts";
+import { fromWire, signingParts, type SignerWasm } from "./wasm.ts";
+
+export interface ConversationContext extends MethodContext {
+  signerKey: string;
+}
+
+type SignerKey = Extract<ReturnType<SignerWasm["ecdhComplete"]>, { purpose: "signer" }>;
+
+export async function withConversation<T>(
+  context: ConversationContext,
+  job: OutboundJob,
+  client: string,
+  action: (share: DeviceShare, key: SignerKey) => Promise<T>,
+): Promise<T> {
+  const { wasm, signerKey } = context;
+  const share = await openShare(context, job.signer_pair, "signer", signerKey);
+  try {
+    const key = wasm.ecdhComplete(share, client, fromWire(job.signer_ecdh));
+    try {
+      if (key.purpose !== "signer") throw new NoReply();
+      return await action(share, key);
+    } finally {
+      key.free();
+    }
+  } finally {
+    share.free();
+  }
+}
+
+export async function complete(
+  context: ConversationContext,
+  job: OutboundJob,
+  client: string,
+  id: string,
+  answer: Answer,
+  share: DeviceShare,
+  key: SignerKey,
+): Promise<{ kind: "completed"; eventId: string }> {
+  const { jobs, wasm, signerKey } = context;
+  const { api } = jobs;
+  const session = "session" in answer ? answer.session : undefined;
+  const payload = responseBody(wasm, id, answer);
+  if (api.now() >= job.lease.expires_at || api.now() >= job.deadline) throw new NoReply();
+  const response = {
+    kind: NIP46_KIND,
+    pubkey: signerKey,
+    tags: [["p", client]],
+    created_at: api.now(),
+    content: wasm.nip44EncryptNip46(key, payload),
+  };
+  try {
+    const reply = await jobs.complete(job.job_id, {
+      lease: job.lease,
+      response,
+      ...signingParts(wasm, share, response, job.signer_commitment),
+      ...(session === undefined ? {} : { session }),
+    });
+    if (reply.event_id !== wasm.eventId(response)) throw new ApiFailure("invalid_response");
+    return { kind: "completed", eventId: reply.event_id };
+  } catch (error) {
+    if (session?.begin && isApiError(error, "conflict")) {
+      const { sessions } = await api.request<ClientSessionList>("GET", "/v1/sessions");
+      if (
+        sessions.some(
+          (row) =>
+            row.client_key === client && row.signer_key === signerKey && row.state === "blocked",
+        )
+      )
+        throw new NoReply();
+      // A new lease is required to use any changed generation.
+    }
+    throw error;
+  }
+}
+
+function responseBody(wasm: SignerWasm, id: string, answer: Answer): string {
+  try {
+    return "result" in answer
+      ? wasm.nip46Response(id, answer.result)
+      : wasm.nip46Response(id, undefined, answer.error);
+  } catch {
+    if ("session" in answer && answer.session !== undefined) throw new NoReply();
+    return wasm.nip46Response(id, undefined, "response_too_large");
+  }
+}
