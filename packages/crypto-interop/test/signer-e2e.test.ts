@@ -719,16 +719,21 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
   test("tampered_log_is_rejected before a stale device signs", async () => {
     await ensureBackup();
     route = primaryOnly;
-    const key = generateSecretKey();
-    const client = await bunker(key);
-    await client.close();
-    const previous = await current(d2.log);
-    expect(previous.clients.get(getPublicKey(key))?.connected).toBe(true);
-    route = ignore;
     try {
+      const key = generateSecretKey();
+      const clientKey = getPublicKey(key);
+      const client = await bunker(key);
+      await client.close();
+      // The relay response can reach the client before the signer confirms the log entry.
+      await expect
+        .poll(async () => (await current(d2.log)).clients.get(clientKey)?.connected, {
+          timeout: 6_000,
+        })
+        .toBe(true);
+      route = ignore;
       const written = await append(d1.log, {
         kind: "restrict",
-        client: getPublicKey(key),
+        client: clientKey,
         effect: { kind: "revoke" },
         operationId: opId(),
       });
