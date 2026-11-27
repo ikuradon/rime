@@ -260,6 +260,12 @@ async fn grace_boundary_revokes_and_prevents_a_pending_recovery_at_t2() {
   let before = response.effective_at - 1;
   files.clock.set(before);
   let roster = list(&app, &kit, before).await;
+  assert_eq!(member(&roster, &kit).state, DeviceState::RevocationPending);
+  failure(
+    &audit::read(&app, &kit, "0", before).await,
+    StatusCode::FORBIDDEN,
+    ErrorCode::Forbidden,
+  );
   let new = DeviceKey::generate(&mut OsRng);
   let spec = kit_spec(
     &new,
@@ -669,6 +675,13 @@ async fn kit_cannot_become_current_with_a_counterpart_revoked_in_local_db() {
   let kit_a = contribute(&app, &owner, &kit, &user).await;
   let kit_b = contribute(&app, &owner, &kit, &signer).await;
   activate(&app, &kit, &user.ticket, &kit_a).await;
+  let roster = list(&app, &owner, NOW).await;
+  assert_eq!(member(&roster, &kit).state, DeviceState::Enrolling);
+  failure(
+    &audit::read(&app, &kit, "0", NOW).await,
+    StatusCode::FORBIDDEN,
+    ErrorCode::Forbidden,
+  );
   let main = sql(&files);
   main
     .execute_batch(

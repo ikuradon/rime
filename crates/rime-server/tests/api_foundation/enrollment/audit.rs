@@ -10,7 +10,12 @@ use super::*;
 const PATH: &str = "/v1/security-changes/after/";
 const RETENTION: u64 = 30 * 24 * 60 * 60;
 
-async fn read(app: &Router, key: &DeviceKey, cursor: &str, now: u64) -> (StatusCode, Vec<u8>) {
+pub(super) async fn read(
+  app: &Router,
+  key: &DeviceKey,
+  cursor: &str,
+  now: u64,
+) -> (StatusCode, Vec<u8>) {
   signed_at(app, key, "GET", &format!("{PATH}{cursor}"), vec![], now).await
 }
 

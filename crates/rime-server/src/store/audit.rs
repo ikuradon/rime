@@ -210,6 +210,7 @@ impl Database {
       None => 0,
     };
 
+    // Both state lookups repeat the predicate of the partial audit_feed_state index.
     let (issued, pending): (u64, Option<u64>) = self.local.query_row(
       "SELECT COALESCE((SELECT issued_through FROM audit_cursors WHERE account_id = ?1), 0),
               (SELECT min(seq) FROM audit_outbox
