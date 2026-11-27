@@ -23,6 +23,8 @@ export interface SignerOptions {
   hangAfterRecord?: boolean;
   /** 最初の complete の応答が失われ、同じ本文を再送する（実 Jobs.complete と同じ）。 */
   loseFirstCompleteReply?: boolean;
+  /** 二台の競合を試すときは、端末ごとに名前を指定してサーバを共有する。 */
+  shared?: { device: string; server: CountingServer; clock: { now: number } };
 }
 
 const never = (): Promise<never> => new Promise<never>(() => {});
@@ -39,9 +41,10 @@ export function signerOn(
   return async (
     approve: (n: ApprovalRequest, s: AbortSignal) => Promise<Approval>,
     cancel: AbortSignal,
-  ): Promise<"completed" | "ignored" | "released"> => {
-    server.claims += 1;
-    if (server.completed) return "ignored";
+  ): Promise<"completed" | "ignored" | "released" | "held"> => {
+    const claim = server.claim(options.shared?.clock.now ?? 0, options.shared?.device);
+    if (claim !== "claimed") return claim === "held" ? "held" : "ignored";
+    let approval: Approval | undefined;
     if (!server.recorded && mode !== "auto") {
       const wait = new AbortController();
       cancel.addEventListener("abort", () => {
@@ -52,7 +55,7 @@ export function signerOn(
       });
       try {
         // 実際の署名器の ask と同じく、待ちの終わり（abort）で判断待ちを抜ける。
-        await Promise.race([
+        approval = await Promise.race([
           approve(notice(mode.askDeadline), wait.signal),
           new Promise<never>((_resolve, reject) => {
             wait.signal.addEventListener("abort", () => {
@@ -74,7 +77,7 @@ export function signerOn(
       options.hangAfterRecord = false;
       return never();
     }
-    server.complete();
+    server.complete(approval);
     if (options.loseFirstCompleteReply === true) {
       options.loseFirstCompleteReply = false;
       server.complete();
@@ -141,6 +144,8 @@ export interface Rig {
   log(entry: string): number;
   controller: ConfirmController;
   states: ConfirmState[];
+  notifications: Set<string>;
+  notificationLog: string[];
 }
 
 /**
@@ -148,9 +153,11 @@ export interface Rig {
  * 遅らせられるチャネル・手順を数えるサーバにつなぐ。ページはサーバに outcome の照会しか送れない（v2）。
  */
 export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptions = {}): Rig {
-  const clock = { now: 1000 };
+  const clock = swOptions.shared?.clock ?? { now: 1000 };
   const locks = new SharedLocks();
-  const server = new CountingServer();
+  const server = swOptions.shared?.server ?? new CountingServer();
+  const notifications = new Set<string>();
+  const notificationLog: string[] = [];
   const channel = new DelayedChannel();
   const post = channel.sw.postMessage;
   channel.sw.postMessage = (message) => {
@@ -160,22 +167,36 @@ export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptio
   const swSigner = signerOn(server, sw, swOptions);
   const makeHandler = (): PushHandler => {
     const made = new PushHandler({
-      open: (hooks) =>
-        Promise.resolve<WorkerSession>({
+      open: (hooks) => {
+        let held = false;
+        return Promise.resolve<WorkerSession>({
           handlePush: async () => {
             const result = await swSigner(hooks.approve, hooks.signal);
+            held = result === "held";
             return result === "completed"
               ? { kind: "completed", eventId: "e" }
-              : { kind: result === "ignored" ? "ignored" : "released" };
+              : { kind: result === "released" ? "released" : "ignored" };
           },
           jobEnded: () => server.completed,
-          claimHeld: () => false,
+          claimHeld: () => held,
           outcome: () => Promise.resolve(server.completed ? "completed" : "open"),
           applyRevoked: () => Promise.resolve("ignored"),
           refreshDevices: () => Promise.resolve(),
           close: () => {},
-        }),
-      notifier: { show: () => Promise.resolve(), close: () => Promise.resolve() },
+        });
+      },
+      notifier: {
+        show: (spec) => {
+          notificationLog.push(spec.options.requireInteraction === true ? "ask" : "show");
+          notifications.add(spec.options.tag ?? "");
+          return Promise.resolve();
+        },
+        close: (tag) => {
+          notificationLog.push("close");
+          notifications.delete(tag);
+          return Promise.resolve();
+        },
+      },
       approvalChannel: channel.sw,
       accountChannel: { postMessage: () => {} },
       locks,
@@ -213,6 +234,8 @@ export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptio
     handler: makeHandler(),
     controller,
     states,
+    notifications,
+    notificationLog,
     log: (entry) => locks.log.indexOf(entry),
     /** ブラウザが SW を止めて起こし直した（メモリの状態は失われる）。 */
     restartSw: () => {

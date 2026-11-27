@@ -1,8 +1,10 @@
-import { clickTarget } from "./notice.ts";
+import { CONFIRM_NAVIGATION, confirmationTarget } from "../ui/confirm-contract.ts";
 
 interface WindowLike {
   readonly url: string;
   focus(): Promise<unknown>;
+  navigate(url: string): Promise<WindowLike | null>;
+  postMessage(message: unknown): void;
 }
 
 export interface ClientsLike {
@@ -11,32 +13,43 @@ export interface ClientsLike {
 }
 
 /**
- * 通知のクリック。確認ページがすでに開いていればそこへ focus し、なければ開く。
- * ほかの画面（登録の途中など）は、遷移させずに別に開く。
+ * 確認の通知は起動済みの PWA を再利用する。iOS で navigate が効かない場合に備えて
+ * ページ側にも遷移先を知らせる。
  */
 export async function openNotificationTarget(
   clients: ClientsLike,
   origin: string,
   data: unknown,
 ): Promise<void> {
-  // 解決した後の URL を SW のオリジンと照合する（文字列の先頭の検査だけでは足りない）。
-  let target = new URL(clickTarget(data), origin);
-  if (target.origin !== new URL(origin).origin) target = new URL("/", origin);
+  if (data === null || typeof data !== "object" || !("url" in data)) return;
+  const home = data.url === "/";
+  const target = home ? new URL("/", origin) : confirmationTarget(data.url, origin);
+  if (target === null) return;
   const open = await clients.matchAll({ type: "window", includeUncontrolled: true });
-  const same = open.find((client) => {
+  const local = open.filter((client) => {
     try {
-      const url = new URL(client.url);
-      return (
-        url.origin === target.origin &&
-        url.pathname + url.search === target.pathname + target.search
-      );
+      return new URL(client.url).origin === origin;
     } catch {
       return false;
     }
   });
-  if (same === undefined) {
+  const same = local.find((client) => client.url.split("#")[0] === target.href);
+  const existing = same ?? (home ? undefined : local[0]);
+  if (existing === undefined) {
     await clients.openWindow(target.href);
-  } else {
-    await same.focus();
+    return;
   }
+  await existing.focus().catch(() => {});
+  if (home) return;
+  let recipient = existing;
+  if (same === undefined) {
+    try {
+      recipient = (await existing.navigate(target.href)) ?? existing;
+    } catch {
+      // navigate が失敗しても、アプリ側の受信処理に任せる。
+    }
+  }
+  // Client の URL が一致していても、アプリ内ですでに別の画面に進んでいる場合がある。
+  // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Service Worker の WindowClient
+  recipient.postMessage({ type: CONFIRM_NAVIGATION, url: target.pathname + target.search });
 }

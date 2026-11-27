@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   now: 1000,
   request: vi.fn<(method: string, path: string) => Promise<{ state: string }>>(),
   channel: { current: undefined as FakeChannel | undefined },
+  list: [] as { device_key: string; kind: string; state: string }[],
 }));
 
 vi.mock("$app/state", () => ({
@@ -21,7 +22,16 @@ vi.mock("$app/state", () => ({
 }));
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
-  app: { phase: "ready", account: { api: { now: () => mocks.now, request: mocks.request } } },
+  app: {
+    phase: "ready",
+    account: {
+      key: { publicKey: "self" },
+      api: { now: () => mocks.now, request: mocks.request },
+    },
+    get list() {
+      return { account_id: accountId, devices: mocks.list };
+    },
+  },
 }));
 vi.mock("../../lib/ui/confirm.ts", async (original) => ({
   ...(await original<typeof ConfirmModule>()),
@@ -39,6 +49,7 @@ function channel(): FakeChannel {
 beforeEach(() => {
   mocks.channel.current = new FakeChannel();
   mocks.now = 1000;
+  mocks.list = [{ device_key: "self", kind: "browser", state: "active" }];
   mocks.request.mockResolvedValue({ state: "open" });
 });
 afterEach(() => {
@@ -47,10 +58,22 @@ afterEach(() => {
 });
 
 test("waiting points to the other device and explains the redelivery delay", async () => {
+  mocks.list.push({ device_key: "other", kind: "browser", state: "active" });
   render(Page);
-  expect(await screen.findByText(/ほかの端末で確認しているかもしれません/u)).toBeTruthy();
+  expect(await screen.findByText(/ほかの端末が先に確認している場合/u)).toBeTruthy();
   expect(await screen.findByText(/最大 30\s*秒ほどかかる/u)).toBeTruthy();
   expect(channel().count("approval.get")).toBeGreaterThan(0);
+});
+
+test("does not suggest another device when only this browser can receive requests", async () => {
+  mocks.list.push(
+    { device_key: "kit", kind: "recovery_kit", state: "active" },
+    { device_key: "removed", kind: "browser", state: "revoked" },
+    { device_key: "new", kind: "browser", state: "enrolling" },
+  );
+  render(Page);
+  expect(await screen.findByText(/この端末で確認が始まるのを待っています/u)).toBeTruthy();
+  expect(screen.queryByText(/ほかの端末が先に確認している場合/u)).toBeNull();
 });
 
 test("details, minimal default, decide with the attempt, accepted is not success until done", async () => {

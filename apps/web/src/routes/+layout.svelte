@@ -6,6 +6,7 @@
   // oxlint-disable-next-line import/no-unassigned-import -- 共通の CSS（副作用だけの読み込み）
   import "../lib/ui/app.css";
   import { app } from "../lib/ui/app.svelte.ts";
+  import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
   import type { LayoutProps } from "./$types";
 
   let { children }: LayoutProps = $props();
@@ -22,8 +23,14 @@
     if (page.url.pathname !== "/recover") void app.init();
   });
 
-  onMount(() => () => {
-    app.close();
+  onMount(() => {
+    const stop = navigator.serviceWorker
+      ? listenForConfirmationNavigation(navigator.serviceWorker, window.location)
+      : undefined;
+    return () => {
+      stop?.();
+      app.close();
+    };
   });
 </script>
 

@@ -1,16 +1,31 @@
-import { describe, expect, it } from "vite-plus/test";
+import { expect, it } from "vite-plus/test";
 import { openNotificationTarget } from "./click.ts";
-import { clickTarget } from "./notice.ts";
+import { confirmUrl } from "../ui/confirm-contract.ts";
+import { listenForConfirmationNavigation } from "../ui/confirm-navigation.ts";
 
 const origin = "https://rime.example";
-const path = "/confirm?account=a&job=b&deadline=2";
+const path = confirmUrl("a".repeat(64), "b".repeat(64), 2000);
 
-function clients(urls: string[]) {
+function clients(urls: string[], href = `${origin}/`) {
   const focused: string[] = [];
   const opened: string[] = [];
+  const navigated: string[] = [];
+  const messages = new EventTarget();
+  const assigned: string[] = [];
+  const stop = listenForConfirmationNavigation(messages, {
+    origin,
+    href,
+    assign: (url) => {
+      assigned.push(String(url));
+    },
+  });
   return {
     focused,
     opened,
+    navigated,
+    messages,
+    assigned,
+    stop,
     api: {
       matchAll: () =>
         Promise.resolve(
@@ -20,6 +35,12 @@ function clients(urls: string[]) {
               focused.push(url);
               return Promise.resolve();
             },
+            navigate: (target: string) => {
+              navigated.push(target);
+              return Promise.reject(new Error("navigation unavailable"));
+            },
+            postMessage: (data: unknown) =>
+              messages.dispatchEvent(new MessageEvent("message", { data })),
           })),
         ),
       openWindow: (url: string) => {
@@ -30,33 +51,58 @@ function clients(urls: string[]) {
   };
 }
 
-describe("notification click", () => {
-  it("opens the confirm page when it is not open yet", async () => {
-    const env = clients([`${origin}/devices`]);
-    await openNotificationTarget(env.api, origin, { url: path });
-    expect(env.opened).toEqual([`${origin}${path}`]);
-    expect(env.focused).toEqual([]);
-  });
+it("focuses the running PWA, tries navigation and sends a message that opens the confirm page", async () => {
+  const env = clients(["https://other.example/", `${origin}/devices`]);
+  await openNotificationTarget(env.api, origin, { url: path });
+  expect(env.focused).toEqual([`${origin}/devices`]);
+  expect(env.navigated).toEqual([`${origin}${path}`]);
+  expect(env.assigned).toEqual([`${origin}${path}`]);
+  expect(env.opened).toEqual([]);
+  env.stop();
+});
 
-  it("focuses the confirm page when it is already open", async () => {
-    const env = clients([`${origin}/`, `${origin}${path}`]);
-    await openNotificationTarget(env.api, origin, { url: path });
-    expect(env.focused).toEqual([`${origin}${path}`]);
-    expect(env.opened).toEqual([]);
-  });
+it("opens a new window when no same-origin window exists", async () => {
+  const env = clients(["https://other.example/"]);
+  await openNotificationTarget(env.api, origin, { url: path });
+  expect(env.opened).toEqual([`${origin}${path}`]);
+  expect(env.focused).toEqual([]);
+});
 
-  it("opens only a same-origin URL after resolving it (a backslash is a slash in a URL)", async () => {
-    const env = clients([]);
-    await openNotificationTarget(env.api, origin, { url: "/\\evil.example/x" });
-    await openNotificationTarget(env.api, origin, { url: "/\t/evil.example" });
-    expect(env.opened.every((url) => new URL(url).origin === origin)).toBe(true);
-    expect(env.opened).toHaveLength(2);
-  });
+it("focuses the same confirmation when it is already open", async () => {
+  const env = clients([`${origin}/`, `${origin}${path}`], `${origin}${path}`);
+  await openNotificationTarget(env.api, origin, { url: path });
+  expect(env.focused).toEqual([`${origin}${path}`]);
+  expect(env.navigated).toEqual([]);
+  expect(env.assigned).toEqual([]);
+  expect(env.opened).toEqual([]);
+});
 
-  it("never opens another origin or a malformed target", () => {
-    expect(clickTarget({ url: "https://evil.example/" })).toBe("/");
-    expect(clickTarget({ url: "//evil.example/" })).toBe("/");
-    expect(clickTarget(null)).toBe("/");
-    expect(clickTarget({ url: 3 })).toBe("/");
-  });
+it("returns to the confirmation even when the client's URL still matches after in-app navigation", async () => {
+  const env = clients([`${origin}${path}`], `${origin}/devices`);
+  await openNotificationTarget(env.api, origin, { url: path });
+  expect(env.navigated).toEqual([]);
+  expect(env.assigned).toEqual([`${origin}${path}`]);
+});
+
+it("opens the home page for an account update", async () => {
+  const env = clients([`${origin}/devices`]);
+  await openNotificationTarget(env.api, origin, { url: "/" });
+  expect(env.opened).toEqual([`${origin}/`]);
+  expect(env.navigated).toEqual([]);
+});
+
+it.each([
+  `/\\evil.example${path}`,
+  `/\t/evil.example${path}`,
+  `https://evil.example${path}`,
+  "/devices",
+  "/confirm",
+])("rejects an unsafe or incomplete notification link %j on both sides", async (url) => {
+  const env = clients([`${origin}/`]);
+  await openNotificationTarget(env.api, origin, { url });
+  env.messages.dispatchEvent(new MessageEvent("message", { data: { type: "rime.navigate", url } }));
+  expect(env.focused).toEqual([]);
+  expect(env.opened).toEqual([]);
+  expect(env.navigated).toEqual([]);
+  expect(env.assigned).toEqual([]);
 });
