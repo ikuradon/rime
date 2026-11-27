@@ -6,6 +6,7 @@ pub mod jobs;
 mod push;
 mod recovery;
 mod secrets;
+pub(crate) mod sessions;
 mod sync;
 
 pub(crate) use push::PushDelivery;
@@ -57,6 +58,7 @@ type Job = Box<dyn FnOnce(&mut Database) + Send>;
 struct Worker {
   sender: Option<async_mpsc::Sender<Job>>,
   thread: Option<JoinHandle<()>>,
+  known: Arc<crate::nip46::SessionSnapshot>,
 }
 
 impl Drop for Worker {
@@ -91,7 +93,7 @@ impl Store {
       .name("rime-sqlite".into())
       .spawn(move || match Database::open(&directory, &master_key) {
         Ok(mut db) => {
-          if ready.send(Ok(())).is_ok() {
+          if ready.send(Ok(db.known.clone())).is_ok() {
             while let Some(job) = queue.blocking_recv() {
               job(&mut db);
             }
@@ -101,13 +103,18 @@ impl Store {
           let _ = ready.send(Err(error));
         }
       })?;
-    started
+    let known = started
       .recv()
       .context("SQLite writer failed during startup")??;
     Ok(Self(Arc::new(Worker {
       sender: Some(sender),
       thread: Some(thread),
+      known,
     })))
+  }
+
+  pub(crate) fn known_clients(&self) -> Arc<crate::nip46::SessionSnapshot> {
+    self.0.known.clone()
   }
 
   pub(crate) async fn run<T: Send + 'static>(
@@ -141,7 +148,15 @@ impl Store {
   /// # Errors
   /// Returns an error if recovery fails or storage cannot be verified.
   pub async fn confirm_restore(&self) -> Result<bool> {
-    self.run(Database::confirm_restore).await
+    self
+      .run(|db| {
+        let restored = db.confirm_restore()?;
+        if restored {
+          db.load_session_snapshot()?;
+        }
+        Ok(restored)
+      })
+      .await
   }
 
   /// Generates a single-use invite with the given inclusive expiry time.
@@ -202,6 +217,7 @@ pub(crate) struct Database {
   needs_tombstone_retry: bool,
   creation_rate: accounts::CreationRate,
   enrollment_rounds: enrollments::Rounds,
+  known: Arc<crate::nip46::SessionSnapshot>,
   #[cfg(test)]
   checkpoint: fn(&str),
   _lock: DirectoryLock,
@@ -229,6 +245,7 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (400, include_str!("migrations/0400-main.sql")),
   (401, include_str!("migrations/0401-main.sql")),
   (500, include_str!("migrations/0500-main.sql")),
+  (501, include_str!("migrations/0501-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),
@@ -278,6 +295,7 @@ impl Database {
       needs_tombstone_retry: false,
       creation_rate: accounts::CreationRate::default(),
       enrollment_rounds: enrollments::Rounds::default(),
+      known: Arc::default(),
       _lock: lock,
       #[cfg(test)]
       checkpoint: |_| {},
@@ -286,6 +304,7 @@ impl Database {
     db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;
     db.close_interrupted_job_leases()?;
+    db.load_session_snapshot()?;
     Ok(db)
   }
 

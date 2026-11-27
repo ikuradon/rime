@@ -4,6 +4,7 @@ mod cors;
 mod enrollment;
 mod error;
 mod jobs;
+mod sessions;
 mod sync;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -250,6 +251,9 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   }
   if let Some(request) = jobs::route(&parts.method, target)? {
     return jobs::handle(&api, key, request, &body).await;
+  }
+  if let Some(route) = sessions::route(&parts.method, target, &body)? {
+    return sessions::handle(&api, key, route).await;
   }
   let device = api
     .store

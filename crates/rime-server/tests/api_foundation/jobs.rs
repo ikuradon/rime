@@ -23,6 +23,8 @@ use super::*;
 
 #[path = "jobs/http.rs"]
 mod http;
+#[path = "jobs/sessions.rs"]
+mod sessions;
 
 const BODY: Id = [17; 32];
 const RELAY_TWO: &str = "wss://two.example";
@@ -703,6 +705,14 @@ async fn tombstone_between_job_t1_and_t2_blocks_finish_even_if_main_revocation_f
   let (ticket, completion) = f.response(&access, "discard", None).await;
   let untouched = f.access(&f.claim(f.enqueue("other lease").await).await);
   let other_nonce = f.offer(&untouched, SignPurpose::Response).await;
+  let mut expires_during_retry = f.incoming("expires during retry");
+  expires_during_retry.next_push_at = NOW + 1;
+  expires_during_retry.deadline = NOW + 1;
+  let expired = f
+    .store
+    .enqueue_job(expires_during_retry, clock.clone())
+    .await
+    .unwrap();
   f.main()
     .execute_batch(
       "CREATE TRIGGER fail_job_revoke BEFORE UPDATE OF state ON jobs WHEN NEW.state = 'queued'
@@ -734,6 +744,15 @@ async fn tombstone_between_job_t1_and_t2_blocks_finish_even_if_main_revocation_f
     Err(JobError::Forbidden)
   ));
   assert_eq!(f.store.job_outbox(10, clock.clone()).await.unwrap(), []);
+  clock.set(NOW + 1);
+  f.store.maintain_jobs(clock.clone()).await.unwrap();
+  let state: String = f
+    .main()
+    .query_row("SELECT state FROM jobs WHERE id = ?1", [expired], |row| {
+      row.get(0)
+    })
+    .unwrap();
+  assert_eq!(state, "expired");
   f.main()
     .execute_batch("DROP TRIGGER fail_job_revoke")
     .unwrap();

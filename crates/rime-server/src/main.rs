@@ -46,11 +46,7 @@ async fn main() -> anyhow::Result<()> {
     .parse()
     .context("RIME_ADDR must be a socket address such as 127.0.0.1:8080")?;
   let config = load_config()?;
-  if matches!(config.relay.policy, RelayPolicy::SignersOnly) && config.signer_keys.is_empty() {
-    tracing::warn!("signers_only relay has an empty signer_keys list");
-  }
-  let router = rime_server::router_with_relay(config.relay, Arc::new(config.signer_keys), None)?;
-  let (router, maintenance, delivery) = if api_configured() {
+  let (router, maintenance, delivery, nip46) = if api_configured() {
     let origin = required("RIME_PUBLIC_ORIGIN")?;
     let vapid = required("RIME_VAPID_PUBLIC_KEY")?;
     let relay_url = required("RIME_RELAY_URL")?;
@@ -72,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
       origin,
       registration,
       vapid,
-      relay_url,
+      relay_url.clone(),
     )?
     .with_push(destinations, Some(Arc::new(push.clone())));
     let api = match std::env::var(KIT_ORIGIN_ENV) {
@@ -80,12 +76,24 @@ async fn main() -> anyhow::Result<()> {
       Err(std::env::VarError::NotPresent) => api,
       Err(std::env::VarError::NotUnicode(_)) => bail!("invalid RIME_KIT_ORIGIN"),
     };
+    let (router, nip46) = rime_server::nip46::start(
+      store.clone(),
+      clock.clone(),
+      Arc::new(push.clone()),
+      config.relay,
+      relay_url,
+    )
+    .await?;
     let router = api.attach(router);
     let maintenance = tokio::spawn(async move { store.maintain_enrollments(clock).await });
     let delivery = tokio::spawn(async move { push.maintain().await });
-    (router, Some(maintenance), Some(delivery))
+    (router, Some(maintenance), Some(delivery), Some(nip46))
   } else {
-    (router, None, None)
+    if matches!(config.relay.policy, RelayPolicy::SignersOnly) && config.signer_keys.is_empty() {
+      tracing::warn!("signers_only relay has an empty signer_keys list");
+    }
+    let router = rime_server::router_with_relay(config.relay, Arc::new(config.signer_keys), None)?;
+    (router, None, None, None)
   };
 
   let listener = tokio::net::TcpListener::bind(addr)
@@ -108,6 +116,9 @@ async fn main() -> anyhow::Result<()> {
   }
   if let Some(delivery) = delivery {
     delivery.abort();
+  }
+  if let Some(nip46) = nip46 {
+    nip46.abort();
   }
   result
 }

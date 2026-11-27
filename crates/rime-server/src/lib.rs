@@ -10,6 +10,7 @@ mod auth;
 pub mod config;
 pub mod kms;
 mod net;
+pub mod nip46;
 pub mod ports;
 pub mod push;
 pub mod relay;
