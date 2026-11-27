@@ -20,8 +20,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use rime_api::{
-  ApiError, AppendSyncRecord, AppendSyncReply, ClientSession, ClientSessionList, ClientState,
-  CreateAccountRequest, CreateAccountResponse, DeviceKind, DeviceList, DeviceState,
+  ApiError, AppendSyncRecord, AppendSyncReply, ApprovalWait, ClientSession, ClientSessionList,
+  ClientState, CreateAccountRequest, CreateAccountResponse, DeviceKind, DeviceList, DeviceState,
   EndSessionRequest, EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart,
   EnrollmentTicket, EpochPart, EpochStaged, EpochWraps, ErrorCode, JobClaim, JobClaimRequest,
   JobCompleted, JobCompletion, JobOutcome, JobOutcomeState, JobRelease, JobStep, JobStepReply,
@@ -165,7 +165,8 @@ fn singles(c: &mut Checker) {
   c.single::<EnrollmentTicket>("EnrollmentTicket");
   c.single::<NewDeviceBundle>("NewDeviceBundle");
   c.single::<PendingEnrollments>("PendingEnrollments");
-  c.single::<JobClaimRequest>("JobClaimRequest");
+  c.both::<JobClaimRequest>("JobClaimRequest");
+  c.single::<ApprovalWait>("ApprovalWait");
   c.both::<JobClaim>("JobClaim");
   c.parse::<JobClaim>("JobClaim.after_sign.json");
   c.parse::<JobCompletion>("JobCompletion.begin.json");
@@ -183,6 +184,7 @@ fn singles(c: &mut Checker) {
   c.single::<EpochWraps>("EpochWraps");
   c.single::<EpochStaged>("EpochStaged");
   c.both::<JobOutcome>("JobOutcome");
+  c.parse::<JobOutcome>("JobOutcome.awaiting_approval.json");
   c.single::<AppendSyncRecord>("AppendSyncRecord");
   c.single::<SyncRecords>("SyncRecords");
   c.single::<SyncKeyWraps>("SyncKeyWraps");
@@ -225,6 +227,7 @@ fn unions(c: &mut Checker) {
   });
   c.union("EnrollmentReply", tags, tag_of);
   let (tags, tag_of) = variants!(JobStep {
+    Defer => "defer",
     RenewLease => "renew_lease",
     EcdhPartial => "ecdh_partial",
     PrepareRelays => "prepare_relays",
@@ -233,6 +236,7 @@ fn unions(c: &mut Checker) {
   });
   c.union("JobStep", tags, tag_of);
   let (tags, tag_of) = variants!(JobStepReply {
+    Deferred => "deferred",
     RenewLease => "renew_lease",
     EcdhPartial => "ecdh_partial",
     PrepareRelays => "prepare_relays",
@@ -286,6 +290,7 @@ fn enums(c: &mut Checker) {
     "JobOutcomeState",
     &every!(JobOutcomeState {
       Open,
+      AwaitingApproval,
       Completed,
       Closed
     }),
@@ -365,7 +370,10 @@ fn every_invalid_fixture_is_refused() {
       "CreateAccountRequest" => refused::<CreateAccountRequest>(&text),
       "CreateAccountResponse" => refused::<CreateAccountResponse>(&text),
       "ServerInfo" => refused::<ServerInfo>(&text),
+      "JobClaimRequest" => refused::<JobClaimRequest>(&text),
+      "JobOutcome" => refused::<JobOutcome>(&text),
       "JobStep" => refused::<JobStep>(&text),
+      "JobStepReply" => refused::<JobStepReply>(&text),
       "EnrollmentMessage" => refused::<EnrollmentMessage>(&text),
       "JobCompletion" => refused::<JobCompletion>(&text),
       "PushMessage" => refused::<PushMessage>(&text),

@@ -10,6 +10,11 @@ export const point = `02${"66".repeat(32)}`;
 export const sig = "77".repeat(64);
 export const blob = "AQID";
 export const lease: api.LeaseRef = { lease_id: id, fence: 2 };
+export const approval: api.ApprovalWait = {
+  waiting_device: k1,
+  fence: lease.fence,
+  deadline: 1_790_000_300,
+};
 export const unsigned: api.UnsignedNostrEvent = {
   pubkey: k1,
   created_at: 1_790_000_000,

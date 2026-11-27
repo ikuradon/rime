@@ -1,7 +1,7 @@
 // Positive examples: every union variant and every string enum value.
 import type * as api from "../../src/index.ts";
 
-import { blob, id, k1, k3, lease, pair, point, sealed, sig } from "./common.ts";
+import { approval, blob, id, k1, k3, lease, pair, point, sealed, sig } from "./common.ts";
 
 /** One example per variant of a union tagged by `K`. */
 type Variants<U, K extends keyof U> = {
@@ -61,6 +61,7 @@ export const unions = {
     cancelled: { step: "cancelled" },
   } satisfies Variants<api.EnrollmentReply, "step">,
   JobStep: {
+    defer: { step: "defer", lease },
     renew_lease: { step: "renew_lease", lease },
     ecdh_partial: { step: "ecdh_partial", lease, peer: k3 },
     republish: { step: "republish", lease, response_event_id: id },
@@ -78,6 +79,7 @@ export const unions = {
     },
   } satisfies Variants<api.JobStep, "step">,
   JobStepReply: {
+    deferred: { step: "deferred", approval },
     renew_lease: {
       step: "renew_lease",
       lease: { lease_id: id, fence: 2, expires_at: 1_790_000_060 },
@@ -184,6 +186,11 @@ export const enums = {
     cancelled: true,
     expired: true,
   } satisfies All<api.TransferState>,
-  JobOutcomeState: { open: true, completed: true, closed: true } satisfies All<api.JobOutcomeState>,
+  JobOutcomeState: {
+    open: true,
+    awaiting_approval: true,
+    completed: true,
+    closed: true,
+  } satisfies All<api.JobOutcomeState>,
   ClientState: { known: true, logged_out: true, blocked: true } satisfies All<api.ClientState>,
 };

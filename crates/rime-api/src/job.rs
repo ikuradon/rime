@@ -15,11 +15,20 @@ use crate::{B64, Hex32, Hex64, NostrEvent, UnsignedNostrEvent};
 /// Most relays one [`JobStep::PrepareRelays`] may name.
 pub const MAX_PREPARE_RELAYS: usize = 8;
 
-/// `POST /v1/jobs/{job_id}/claim`. No fields: the server knows the device's
-/// pairs from its key.
+/// `POST /v1/jobs/{job_id}/claim`. The server knows the device's pairs from
+/// its key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct JobClaimRequest {}
+pub struct JobClaimRequest {
+  /// Replace the caller's matching live lease with a fresh lease and fence.
+  /// Omit to claim normally or retrieve the caller's existing lease.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub restart: Option<LeaseRef>,
+}
 
 /// A lease on a job, granted to one device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +172,12 @@ pub struct JobProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobStep {
-  /// Extend the lease (waiting for the user's approval).
+  /// End the current lease and wait for this device's user decision.
+  Defer {
+    /// Current lease.
+    lease: LeaseRef,
+  },
+  /// Extend the lease while actively processing.
   RenewLease {
     /// Current lease.
     lease: LeaseRef,
@@ -226,6 +240,11 @@ pub enum JobStep {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobStepReply {
+  /// The device owns the approval wait and the lease has ended.
+  Deferred {
+    /// The wait established by the step.
+    approval: ApprovalWait,
+  },
   /// The renewed lease (same id and fence, later expiry).
   RenewLease {
     /// The lease.
@@ -431,10 +450,24 @@ pub struct JobRelease {
 pub enum JobOutcomeState {
   /// Not closed; `lease_expires_at` says whether someone holds it.
   Open,
+  /// Waiting for one device's user decision; there is no live lease.
+  AwaitingApproval,
   /// Completed: `response_event_id` is the answer.
   Completed,
   /// Closed without an answer (deadline, released by everyone).
   Closed,
+}
+
+/// Server metadata about a job awaiting a user decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalWait {
+  /// The device key that owns this wait.
+  pub waiting_device: Hex32,
+  /// Fence of the lease that established this wait.
+  pub fence: u64,
+  /// Effective job deadline (Unix seconds).
+  pub deadline: u64,
 }
 
 /// `GET /v1/jobs/{job_id}/outcome`, by an active device of the job's
@@ -455,6 +488,13 @@ pub struct JobOutcome {
     deserialize_with = "crate::encoding::no_null"
   )]
   pub lease_expires_at: Option<u64>,
+  /// Present exactly while `awaiting_approval`.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub approval: Option<ApprovalWait>,
   /// The A signature fixed for it, if any (a successor job may use it
   /// after checking the id against its own request).
   #[serde(

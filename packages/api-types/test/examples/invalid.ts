@@ -13,6 +13,19 @@ const noOpId: api.CreateAccountRequest = { device_key: k1, device_name: "iPhone"
 const extraField: api.ServerInfo = { ...single.ServerInfo, extra: true };
 // @ts-expect-error -- unknown tag
 const unknownStep: api.JobStep = { step: "sign_anything", lease };
+// @ts-expect-error -- `restart` is omitted or names a lease and fence
+const nullRestart: api.JobClaimRequest = { restart: null };
+// @ts-expect-error -- the old lease and fence are required
+const booleanRestart: api.JobClaimRequest = { restart: true };
+// @ts-expect-error -- `defer` needs the current lease
+const deferNoLease: api.JobStep = { step: "defer" };
+const deferredNoDeadline: api.JobStepReply = {
+  step: "deferred",
+  // @ts-expect-error -- the reply needs the effective deadline
+  approval: { waiting_device: k1, fence: lease.fence },
+};
+// @ts-expect-error -- `approval` is omitted or contains the wait metadata
+const nullApproval: api.JobOutcome = { ...minimal.JobOutcome, approval: null };
 // @ts-expect-error -- storage_challenge needs its op_id
 const noChallengeOp: api.EnrollmentMessage = { step: "storage_challenge" };
 // @ts-expect-error -- `null` for an optional object
@@ -34,6 +47,11 @@ const fullUserEvent: api.JobStep = oldSignStep;
 const bareBegin: api.JobCompletion = { ...single.JobCompletion, session: { begin: {} } };
 
 export const invalid = {
+  "JobClaimRequest.null_restart": nullRestart,
+  "JobClaimRequest.boolean_restart": booleanRestart,
+  "JobStep.defer_without_lease": deferNoLease,
+  "JobStepReply.deferred_without_deadline": deferredNoDeadline,
+  "JobOutcome.null_approval": nullApproval,
   "JobStep.sign_user_event_with_event": fullUserEvent,
   "JobCompletion.begin_without_generation": bareBegin,
   "CreateAccountRequest.null_invite": nullInvite,

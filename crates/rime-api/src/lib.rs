@@ -51,9 +51,10 @@ pub use enrollment::{
 pub use error::{ApiError, ErrorBody, ErrorCode};
 pub use event::{NostrEvent, UnsignedNostrEvent};
 pub use job::{
-  JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobOutcome, JobOutcomeState, JobProgress,
-  JobRelease, JobStep, JobStepReply, Lease, LeaseRef, MAX_PREPARE_RELAYS, Nip46Request,
-  OutboundJob, SessionBegin, SessionEnd, SessionUpdate, StartOutboundRequest, UserSignature,
+  ApprovalWait, JobClaim, JobClaimRequest, JobCompleted, JobCompletion, JobOutcome,
+  JobOutcomeState, JobProgress, JobRelease, JobStep, JobStepReply, Lease, LeaseRef,
+  MAX_PREPARE_RELAYS, Nip46Request, OutboundJob, SessionBegin, SessionEnd, SessionUpdate,
+  StartOutboundRequest, UserSignature,
 };
 pub use pairing::{PAIRING_URI_PREFIX, PairingInvite, SealedBox};
 pub use push::{PushKeys, PushMessage, PutPushSubscription, WebPushSubscription};
