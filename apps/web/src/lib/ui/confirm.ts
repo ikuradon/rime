@@ -47,8 +47,10 @@ export interface ConfirmDeps {
  */
 export class ConfirmController {
   state: ConfirmState = { phase: "looking" };
-  /** 署名器から得た期限があればそれと URL の期限の早いほう。 */
+  /** ジョブの締め切り（URL の deadline。API の時刻で比べる）。代行の可否と「期限切れ」の表示はこれで決める。 */
   private deadline: number;
+  /** SW が表示している間のフォームの期限（署名器の ask の期限）。過ぎたらフォームを捨てて looking に戻る。 */
+  private formDeadline = Number.POSITIVE_INFINITY;
   private stopped = false;
   /** ページが排他ロックを取った。以後は SW の通知で状態を変えず、署名器の結果で確定する。 */
   private owner = false;
@@ -65,9 +67,10 @@ export class ConfirmController {
     this.deadline = query.deadline;
   }
 
-  /** 画面の残り秒数に使う、有効な締め切り（UNIX 秒）。 */
+  /** 画面の残り秒数に使う期限（UNIX 秒）。フォームを出している間はフォームの期限、それ以外はジョブの締め切り。 */
   get effectiveDeadline(): number {
-    return this.deadline;
+    const showing = this.state.phase === "ready" || this.state.phase === "sending";
+    return showing ? Math.min(this.deadline, this.formDeadline) : this.deadline;
   }
 
   private set(state: ConfirmState): void {
@@ -94,6 +97,7 @@ export class ConfirmController {
     });
     // 締め切り（URL か署名器の早いほう）に達したら、どの待ちにいても終わらせる（T11・T15・T16）。
     this.watcher = setInterval(() => {
+      this.expireForm();
       this.expireWaiting();
     }, this.deps.pollMs ?? 1000);
     /* oxlint-disable eslint/no-await-in-loop */
@@ -149,6 +153,12 @@ export class ConfirmController {
     this.wake?.();
   }
 
+  /** SW が見せているフォームの期限（ask の期限）が過ぎた。ジョブはまだ続くので、捨てて looking に戻る。 */
+  private expireForm(): void {
+    if (this.owner || this.stopped || this.deps.now() < this.formDeadline) return;
+    if (this.state.phase === "ready" || this.state.phase === "sending") this.discardForm();
+  }
+
   private async workerWait(): Promise<void> {
     if (this.state.phase === "looking") {
       this.send({ type: "approval.get", ...this.ids() });
@@ -172,7 +182,7 @@ export class ConfirmController {
     if (message === null || this.stopped || this.owner) return;
     if (message.type === "approval.pending") {
       if (this.state.phase !== "looking") return;
-      this.deadline = Math.min(this.query.deadline, message.request.deadline);
+      this.formDeadline = message.request.deadline;
       this.set({ phase: "ready", request: message.request, via: "sw" });
     } else if (message.type === "approval.accepted") {
       if (this.state.phase !== "sending") return;
@@ -196,7 +206,7 @@ export class ConfirmController {
       this.state.phase !== "looking"
     )
       this.set({ phase: "looking" });
-    this.deadline = this.query.deadline;
+    this.formDeadline = Number.POSITIVE_INFINITY;
     this.wake?.();
   }
 
@@ -206,12 +216,11 @@ export class ConfirmController {
     const approve = (notice: ApprovalRequest, signal: AbortSignal): Promise<Approval> =>
       new Promise<Approval>((resolve, reject) => {
         // claim や復号の待ちの間に、画面を離れた・締め切りが過ぎたなら、待ちを作らず署名器に戻す。
-        const deadline = Math.min(this.query.deadline, notice.deadline);
         if (this.stopped) {
           reject(new Error("left"));
           return;
         }
-        if (this.deps.now() >= deadline) {
+        if (this.deps.now() >= this.deadline) {
           // 期限に達してから始まった待ちは作らず、画面には「期限切れ」を出す（reject の例外で上書きしない）。
           this.set({ phase: "closed", reason: "expired" });
           reject(new Error("expired"));
@@ -219,7 +228,6 @@ export class ConfirmController {
         }
         this.resolveLocal = resolve;
         this.rejectLocal = reject;
-        this.deadline = Math.min(this.query.deadline, notice.deadline);
         // 判断を待っている間の abort（締め切り・リース切れ）だけが「終了」。判断を渡したあとの
         // abort は署名器の後始末なので、処理の結果で画面を決める。
         signal.addEventListener("abort", () => {
@@ -247,6 +255,10 @@ export class ConfirmController {
     const { request, via } = this.state;
     if (this.deps.now() >= this.deadline) {
       this.set({ phase: "closed", reason: "expired" });
+      return;
+    }
+    if (via === "sw" && this.deps.now() >= this.formDeadline) {
+      this.discardForm();
       return;
     }
     this.set({ phase: "sending", request });
