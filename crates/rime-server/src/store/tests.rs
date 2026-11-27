@@ -26,6 +26,12 @@ const NOW: u64 = 1_790_000_000;
 
 pub(super) struct Files(PathBuf);
 
+impl Database {
+  fn open(directory: &Path, master_key: &Path) -> Result<Self> {
+    Self::open_with_job_protocol(directory, master_key, JobProtocol::Legacy, 300, &FixedClock)
+  }
+}
+
 impl Files {
   pub(super) fn new() -> Self {
     let id = Hex32::from_bytes(&random().unwrap());
@@ -184,9 +190,14 @@ fn crash_worker() {
   } else {
     JobProtocol::Legacy
   };
-  let mut db =
-    Database::open_with_job_protocol(&root.join("data"), &root.join("master.key"), protocol, 300)
-      .unwrap();
+  let mut db = Database::open_with_job_protocol(
+    &root.join("data"),
+    &root.join("master.key"),
+    protocol,
+    300,
+    &FixedClock,
+  )
+  .unwrap();
   db.checkpoint = stop_at_checkpoint;
   if stage.starts_with("key_") {
     with_key_checkpoint(
@@ -198,7 +209,7 @@ fn crash_worker() {
     )
     .unwrap();
   } else if stage.starts_with("restore_") {
-    assert!(db.confirm_restore().unwrap());
+    assert!(db.confirm_restore(NOW).unwrap());
   } else if stage == "job_binding_intent_committed" {
     jobs::crash_after_binding_intent(&mut db);
   } else if stage == "job_t1" {
@@ -567,7 +578,7 @@ fn restoring_before_or_after_commit_keeps_ambiguous_scopes_closed() {
     files.restore();
     let mut db = files.open();
     assert!(db.in_safe_mode());
-    assert!(db.confirm_restore().unwrap());
+    assert!(db.confirm_restore(NOW).unwrap());
     assert_eq!(count(&db.local, "intent"), 1);
     drop(db);
     let db = files.open();
@@ -610,7 +621,7 @@ fn unmarked_older_main_detected_by_sequence() {
   files.restore();
   let mut db = files.open();
   assert!(db.in_safe_mode());
-  assert!(db.confirm_restore().unwrap());
+  assert!(db.confirm_restore(NOW).unwrap());
   assert_eq!(
     db.main
       .query_row("SELECT version FROM counters WHERE kind = 2", [], |r| r
@@ -647,7 +658,7 @@ fn restore_freezes_divergent_equal_version_and_preserves_higher_counters() {
       .unwrap();
   }
   let mut db = files.open();
-  assert!(db.confirm_restore().unwrap());
+  assert!(db.confirm_restore(NOW).unwrap());
   let head = Scope {
     subject: TARGET,
     kind: CounterKind::LogHead,
@@ -698,8 +709,8 @@ fn restore_confirm_restarts_and_same_snapshot_reopens_safe_mode() {
       .main
       .query_row("SELECT nonce_epoch FROM store_state", [], |r| r.get(0))
       .unwrap();
-    assert!(db.confirm_restore().unwrap());
-    assert!(!db.confirm_restore().unwrap());
+    assert!(db.confirm_restore(NOW).unwrap());
+    assert!(!db.confirm_restore(NOW).unwrap());
     assert_eq!(db.nonce_epoch().unwrap(), Some(epoch));
     assert_eq!(count(&db.main, "snapshot"), 0);
     for kind in [CounterKind::LogHead, CounterKind::Ownership] {
@@ -731,7 +742,7 @@ fn restore_confirm_restarts_and_same_snapshot_reopens_safe_mode() {
     files.restore();
     let mut db = files.open();
     assert!(db.in_safe_mode());
-    assert!(db.confirm_restore().unwrap());
+    assert!(db.confirm_restore(NOW).unwrap());
     assert_ne!(db.nonce_epoch().unwrap(), Some(epoch));
   }
 }
@@ -800,7 +811,7 @@ fn restore_reapplies_tombstone_and_preserves_replays() {
   assert!(db.in_safe_mode());
   assert_eq!(db.device(&DEVICE, NOW).unwrap(), Device::Revoked);
   assert_eq!(count(&db.main, "tombstones"), 1);
-  assert!(db.confirm_restore().unwrap());
+  assert!(db.confirm_restore(NOW).unwrap());
   assert!(!db.consume_auth(DEVICE, nonce, NOW + 60, NOW).unwrap());
   drop(db);
   assert_eq!(count(&files.open().main, "tombstones"), 1);
@@ -861,7 +872,7 @@ fn nonce_consumption_is_durable_at_both_commit_boundaries() {
     drop(db);
     files.restore();
     let mut db = files.open();
-    assert!(db.confirm_restore().unwrap());
+    assert!(db.confirm_restore(NOW).unwrap());
     assert!(
       db.consume_nonce(&TARGET, PURPOSE, &id, &guard(None))
         .is_err()
@@ -996,7 +1007,7 @@ fn invite_crash_rolls_back_or_replays_and_scopes_close_on_ambiguous_restore() {
     files.restore();
     let mut db = files.open();
     assert!(db.in_safe_mode());
-    assert!(db.confirm_restore().unwrap());
+    assert!(db.confirm_restore(NOW).unwrap());
     assert_eq!(
       db.create_account(&input, LIMITS).unwrap(),
       Err((ErrorCode::Unavailable, None))
@@ -1035,7 +1046,7 @@ fn restored_consumed_invite_and_operation_method_or_path_conflict() {
   drop(db);
   files.restore();
   let mut db = files.open();
-  assert!(db.confirm_restore().unwrap());
+  assert!(db.confirm_restore(NOW).unwrap());
   assert_eq!(
     db.create_account(&input, LIMITS).unwrap(),
     Err((ErrorCode::InviteInvalid, None))

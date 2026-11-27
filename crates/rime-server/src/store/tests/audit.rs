@@ -40,7 +40,7 @@ fn audit_cursors_survive_restore_and_old_facts_become_retention_gaps() {
   drop(db);
   files.restore();
   let mut db = files.open();
-  assert!(db.confirm_restore().unwrap());
+  assert!(db.confirm_restore(NOW).unwrap());
   let next = fact("device_added", [77; 32], NOW + 1);
   let tx = db.local.transaction().unwrap();
   next.record(&tx, None).unwrap();
@@ -106,7 +106,7 @@ fn audit_confirmed_rollback_and_late_proof_keep_original_cursor_and_source_id() 
   crate::store::audit::confirm(&tx, committed).unwrap();
   crate::store::audit::abort(&tx, aborted).unwrap();
   tx.commit().unwrap();
-  db.mark_unresolved_audit().unwrap();
+  db.mark_unresolved_audit(NOW).unwrap();
   let tx = db.local.transaction().unwrap();
   let original: (Id, u64) = tx
     .query_row(
@@ -157,7 +157,7 @@ fn audit_prunes_old_gap_targets_and_preserves_recent_proof_material() {
     .record(&tx, Some(recent))
     .unwrap();
   tx.commit().unwrap();
-  db.mark_unresolved_audit().unwrap();
+  db.mark_unresolved_audit(NOW).unwrap();
   db.prune_audit(NOW + RETENTION_SECONDS).unwrap();
   let tx = db.local.transaction().unwrap();
   crate::store::audit::confirm(&tx, expired).unwrap();
@@ -176,6 +176,124 @@ fn audit_prunes_old_gap_targets_and_preserves_recent_proof_material() {
     )
     .unwrap();
   assert_eq!((gaps_without_details, reissued), (2, 1));
+}
+
+const GAP_OPERATION: Id = [8; 32];
+const GAP_DEADLINE: u64 = NOW + RETENTION_SECONDS;
+
+struct AuditClock(u64);
+
+impl Clock for AuditClock {
+  fn now(&self) -> u64 {
+    self.0
+  }
+}
+
+fn open_at(files: &Files, now: u64) -> Database {
+  Database::open_with_job_protocol(
+    &files.directory(),
+    &files.key(),
+    JobProtocol::Legacy,
+    300,
+    &AuditClock(now),
+  )
+  .unwrap()
+}
+
+fn restore_with_unproven_audit_intent() -> Files {
+  let files = Files::new();
+  let mut db = files.open();
+  db.backup(&files.backup(), NOW).unwrap();
+  let base = sequence(&db.main).unwrap();
+  let tx = db.local.transaction().unwrap();
+  tx.execute(
+    "INSERT INTO intent VALUES (?1, ?2)",
+    params![GAP_OPERATION, base],
+  )
+  .unwrap();
+  fact("device_added", DEVICE, NOW)
+    .record(&tx, Some(GAP_OPERATION))
+    .unwrap();
+  tx.commit().unwrap();
+  drop(db);
+  files.restore();
+  files
+}
+
+fn assert_terminal_gap(db: &Database) {
+  let row: (String, Id, u64, u64) = db
+    .local
+    .query_row(
+      "SELECT state, account_id, seq, issued_through
+     FROM audit_outbox JOIN audit_cursors USING (account_id)
+     WHERE operation IS NULL AND source_id IS NULL AND kind IS NULL
+       AND occurred_at IS NULL AND actor IS NULL AND target IS NULL",
+      [],
+      |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .unwrap();
+  assert_eq!(row, ("gap".into(), TARGET, 1, 1));
+  assert_eq!(count(&db.local, "audit_outbox"), 1);
+}
+
+#[test]
+fn audit_safe_mode_maintenance_redacts_gaps_at_retention_boundary() {
+  let files = restore_with_unproven_audit_intent();
+  let mut db = open_at(&files, GAP_DEADLINE - 1);
+  assert!(db.in_safe_mode());
+  db.maintain_enrollment_state(GAP_DEADLINE - 1).unwrap();
+  let retained: (Id, Id, String) = db
+    .local
+    .query_row(
+      "SELECT actor, target, kind FROM audit_outbox WHERE state = 'gap' AND operation = ?1",
+      [GAP_OPERATION],
+      |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap();
+  assert_eq!(retained, (DEVICE, DEVICE, "device_added".into()));
+  db.maintain_enrollment_state(GAP_DEADLINE).unwrap();
+  assert!(db.in_safe_mode());
+  assert_terminal_gap(&db);
+  assert_eq!(count(&db.local, "intent"), 1);
+
+  record_commit(&db.main, &GAP_OPERATION).unwrap();
+  assert!(db.confirm_restore(GAP_DEADLINE + 1).unwrap());
+  assert_terminal_gap(&db);
+  assert_eq!(count(&db.local, "intent"), 0);
+}
+
+#[test]
+fn audit_startup_redacts_expired_pending_rows_when_they_become_gaps() {
+  let files = restore_with_unproven_audit_intent();
+  let db = open_at(&files, GAP_DEADLINE);
+  assert!(db.in_safe_mode());
+  assert_terminal_gap(&db);
+  assert_eq!(count(&db.local, "intent"), 1);
+}
+
+#[test]
+fn audit_startup_prunes_expired_gaps_before_reconciling_returned_proof() {
+  let files = restore_with_unproven_audit_intent();
+  let db = open_at(&files, GAP_DEADLINE - 1);
+  assert!(db.in_safe_mode());
+  record_commit(&db.main, &GAP_OPERATION).unwrap();
+  drop(db);
+
+  let db = open_at(&files, GAP_DEADLINE);
+  assert!(db.in_safe_mode());
+  assert_terminal_gap(&db);
+  assert_eq!(count(&db.local, "intent"), 0);
+}
+
+#[test]
+fn audit_restore_confirmation_prunes_expired_gaps_before_reconciling_returned_proof() {
+  let files = restore_with_unproven_audit_intent();
+  let mut db = open_at(&files, GAP_DEADLINE - 1);
+  assert!(db.in_safe_mode());
+  record_commit(&db.main, &GAP_OPERATION).unwrap();
+  assert!(db.confirm_restore(GAP_DEADLINE).unwrap());
+  assert_terminal_gap(&db);
+  assert_eq!(count(&db.local, "intent"), 0);
 }
 
 #[test]

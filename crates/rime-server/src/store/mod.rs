@@ -118,6 +118,7 @@ impl Store {
           &master_key,
           job_protocol,
           approval_timeout,
+          &SystemClock,
         ) {
           Ok(mut db) => {
             if ready.send(Ok(db.known.clone())).is_ok() {
@@ -183,7 +184,7 @@ impl Store {
   pub async fn confirm_restore(&self) -> Result<bool> {
     self
       .run(|db| {
-        let restored = db.confirm_restore()?;
+        let restored = db.confirm_restore(SystemClock.now())?;
         if restored {
           db.load_session_snapshot()?;
         }
@@ -296,16 +297,12 @@ const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
 ];
 
 impl Database {
-  #[cfg(test)]
-  fn open(directory: &Path, master_key: &Path) -> Result<Self> {
-    Self::open_with_job_protocol(directory, master_key, JobProtocol::Legacy, 300)
-  }
-
   fn open_with_job_protocol(
     directory: &Path,
     master_key: &Path,
     job_protocol: JobProtocol,
     approval_timeout: u64,
+    clock: &dyn Clock,
   ) -> Result<Self> {
     std::fs::DirBuilder::new()
       .recursive(true)
@@ -357,7 +354,7 @@ impl Database {
       checkpoint: |_| {},
     };
     db.check_job_protocol()?;
-    db.reconcile()?;
+    db.reconcile(clock.now())?;
     db.warn_unreconciled_job_intents();
     db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;

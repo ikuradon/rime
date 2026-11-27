@@ -153,27 +153,34 @@ pub(super) fn abort(tx: &Connection, operation: Id) -> Result<()> {
   Ok(())
 }
 
+pub(super) fn prune_gaps(local: &Connection, now: u64) -> Result<()> {
+  local.execute(
+    "UPDATE audit_outbox SET operation = NULL, source_id = NULL, kind = NULL,
+         occurred_at = NULL, actor = NULL, target = NULL
+     WHERE state = 'gap' AND occurred_at <= ?1 AND operation IS NOT NULL",
+    [now.checked_sub(RETENTION_SECONDS)],
+  )?;
+  Ok(())
+}
+
 impl Database {
-  pub(super) fn mark_unresolved_audit(&self) -> Result<()> {
-    self.local.execute(
+  pub(super) fn mark_unresolved_audit(&mut self, now: u64) -> Result<()> {
+    let local = self.local.transaction()?;
+    local.execute(
       "UPDATE audit_outbox SET state = 'gap' WHERE state = 'pending'",
       [],
     )?;
+    prune_gaps(&local, now)?;
+    local.commit()?;
     Ok(())
   }
 
   pub(super) fn prune_audit(&self, now: u64) -> Result<()> {
-    let cutoff = now.checked_sub(RETENTION_SECONDS);
+    prune_gaps(&self.local, now)?;
     self.local.execute(
       "UPDATE audit_outbox SET state = 'retention', kind = NULL, actor = NULL, target = NULL
        WHERE state = 'fact' AND occurred_at <= ?1",
-      [cutoff],
-    )?;
-    self.local.execute(
-      "UPDATE audit_outbox SET operation = NULL, source_id = NULL, kind = NULL,
-           occurred_at = NULL, actor = NULL, target = NULL
-       WHERE state = 'gap' AND occurred_at <= ?1 AND operation IS NOT NULL",
-      [cutoff],
+      [now.checked_sub(RETENTION_SECONDS)],
     )?;
     Ok(())
   }
