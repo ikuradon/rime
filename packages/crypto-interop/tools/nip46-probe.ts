@@ -16,7 +16,16 @@
 // 4 = 時間切れ・拒否・接続の失敗。
 
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -126,12 +135,58 @@ async function waitReady(pool: ReadyPool): Promise<void> {
 }
 
 /** 鍵は書き始めから 0600 の新しいファイルに入れ、完成してから置き換える（既存の公開ファイルに値を書かない）。 */
-function saveState(path: string, state: State): void {
+function saveState(path: string, state: State, mode: "create" | "update"): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = join(dirname(path), `.tmp-${randomBytes(6).toString("hex")}`);
   writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-  renameSync(temporary, path);
+  if (mode === "update") {
+    renameSync(temporary, path);
+    return;
+  }
+  // 初回は排他的に公開する（同じ state への並行した connect が、先の鍵を上書きしない）。
+  try {
+    linkSync(temporary, path);
+  } catch {
+    throw new UsageError(
+      "the client key file appeared while connecting (another connect?). This connection was not saved; delete the file and start over.",
+    );
+  } finally {
+    unlinkSync(temporary);
+  }
 }
+
+/** 依存ライブラリは Relay の NOTICE・例外・URL を console に書く。出力は自前の固定文言だけにする。 */
+for (const name of ["debug", "log", "info", "warn", "error"] as const) {
+  console[name] = () => {};
+}
+
+/** 試験で使う Relay の形だけを受ける: wss://（ローカルの試験だけ ws://127.x）、認証情報・クエリ・ハッシュなし。 */
+function checkRelays(relays: string[]): string[] {
+  for (const relay of relays) {
+    let url: URL;
+    try {
+      url = new URL(relay);
+    } catch {
+      throw new UsageError("a relay URL is not valid (the value is not shown)");
+    }
+    const local = url.protocol === "ws:" && /^127(?:\.\d{1,3}){3}$/u.test(url.hostname);
+    if (
+      (url.protocol !== "wss:" && !local) ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.search !== "" ||
+      url.hash !== ""
+    ) {
+      throw new UsageError(
+        "a relay URL must be wss:// (or ws://127.x for a local rehearsal) with no credentials, query or fragment (the value is not shown)",
+      );
+    }
+  }
+  return relays;
+}
+
+const BAD_SIGNATURE =
+  "the signer returned an improperly signed event (signature verification FAILED)";
 
 /** 既存の鍵を黙って壊さない。置き換えるときは利用者が消してから。 */
 function refuseExisting(path: string): void {
@@ -179,6 +234,7 @@ function describeFailure(error: unknown): string {
   if (/^nostr-tools\/nip46: timeout after \d+ms waiting for "[a-z_]+"$/u.test(message)) {
     return message;
   }
+  if (message.startsWith("event returned from bunker is improperly signed")) return BAD_SIGNATURE;
   if (message === "the relay did not answer the subscription within 15 s") return message;
   return "unexpected error (details withheld)";
 }
@@ -208,7 +264,7 @@ async function connect(
   refuseExisting(statePath);
   const parsed = await parseBunkerInput(uri);
   if (parsed === null) throw new UsageError("not a bunker:// URI");
-  const pointer: BunkerPointer = { ...parsed, relays: relays ?? parsed.relays };
+  const pointer: BunkerPointer = { ...parsed, relays: checkRelays(relays ?? parsed.relays) };
   out(`${stamp()} signer ${pointer.pubkey}`);
   out(`${stamp()} relay host ${relayHosts(pointer.relays)}`);
   const secretKey = generateSecretKey();
@@ -221,11 +277,15 @@ async function connect(
     out(`${stamp()} connected in ${Math.round(performance.now() - start)} ms`);
     // get_public_key は送らない（別の要求なので、もう 1 回 Push が要る）。公開鍵は最初の sign で分かる。
     // secret は一回しか使えない。保存しない（以降の署名は connect せずに送る）。
-    saveState(statePath, {
-      clientSecretKey: toHex(secretKey),
-      remoteSignerPubkey: pointer.pubkey,
-      relays: pointer.relays,
-    });
+    saveState(
+      statePath,
+      {
+        clientSecretKey: toHex(secretKey),
+        remoteSignerPubkey: pointer.pubkey,
+        relays: pointer.relays,
+      },
+      "create",
+    );
     out(`${stamp()} saved client key to ${statePath} (keep it private; delete it after the test)`);
   } finally {
     await signer.close();
@@ -245,7 +305,7 @@ async function sign(args: {
   const state = loadState(args.statePath);
   const pointer: BunkerPointer = {
     pubkey: state.remoteSignerPubkey,
-    relays: args.relays ?? state.relays,
+    relays: checkRelays(args.relays ?? state.relays),
     secret: null,
   };
   const secretKey = fromHex(state.clientSecretKey);
@@ -285,7 +345,7 @@ async function sign(args: {
       JSON.stringify(event.tags) === JSON.stringify(draft.tags);
     // 初回の保存は、署名・本文・鍵の照合がすべて通ってから。
     if (valid && sameKey && sameBody && state.userPubkey === undefined) {
-      saveState(args.statePath, { ...state, userPubkey: event.pubkey });
+      saveState(args.statePath, { ...state, userPubkey: event.pubkey }, "update");
     }
     out(`  id        ${event.id}`);
     out(
@@ -346,7 +406,9 @@ try {
     process.exitCode = EXIT.usage;
   } else {
     // サーバの拒否（method_not_permitted など）も、時間切れも、ここに来る。
-    out(`${stamp()} FAILED: ${describeFailure(error)}`);
-    process.exitCode = EXIT.failed;
+    const reason = describeFailure(error);
+    out(`${stamp()} FAILED: ${reason}`);
+    // 署名が不正な応答は、時間切れ・拒否とは別に exit 3（署名の検証失敗）。
+    process.exitCode = reason === BAD_SIGNATURE ? EXIT.invalid : EXIT.failed;
   }
 }

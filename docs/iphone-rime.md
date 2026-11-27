@@ -112,6 +112,7 @@ T=$(mktemp -d "$HOME/rime-iphone-test.XXXXXX") && export T && chmod 700 "$T"
 export RIME_DATA_DIR='$T/data'
 export RIME_MASTER_KEY_FILE='$T/master.key'
 export RIME_VAPID_PRIVATE_KEY_FILE='$T/vapid.key'
+export RIME_ORIGIN='$RIME_ORIGIN'
 export RIME_PUBLIC_ORIGIN='$RIME_ORIGIN'
 export RIME_RELAY_URL='wss://${RIME_ORIGIN#https://}/relay'
 EOF
@@ -130,7 +131,7 @@ target/debug/rime-server invite create                # 招待コード（24 時
 
 ```sh
 export T=$HOME/rime-iphone-test.XXXXXX     # 自分のディレクトリ名に置き換える（ls -d ~/rime-iphone-test.* で分かる）
-. "$T/env.sh"
+. "$T/env.sh" && echo "$RIME_ORIGIN"          # 手順 3 の curl が使う。URL が表示されること
 ```
 
 招待コードは新しく作る場合だけ `invite create`（サーバを止めた状態で。データディレクトリの排他ロック）。使い切った・期限が切れた
