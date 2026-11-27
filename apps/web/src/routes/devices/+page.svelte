@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import type { DeviceKind, DeviceInfo, TransferInfo } from "@rime/api-types";
   import {
     cancelRevocation,
     cancelTransfer,
+    pairingInvite,
     revokeDevice,
     transfers,
   } from "../../lib/account/index.ts";
@@ -32,6 +33,14 @@
   let outgoing = $state<TransferInfo[]>([]);
   // サーバ時刻（API の時刻）で、猶予の期限を判断する。
   let now = $state(0);
+  type KitJob = { key: string; finish: () => Promise<void> };
+  let kitJob = $state.raw<KitJob>();
+  let waitingForKit = $state(false);
+  let closed = false;
+
+  onDestroy(() => {
+    closed = true;
+  });
 
   const list = $derived(app.list);
   const load = $derived(list === undefined ? null : knownShareLoad(list));
@@ -99,6 +108,11 @@
     return guarded(async () => {
       const account = app.account;
       if (account === undefined) return;
+      const kitKey =
+        kind === "recovery_kit"
+          ? pairingInvite(invite.trim(), account.api.origin).device_key
+          : null;
+      if (kitKey !== null && kitJob !== undefined) return;
       const job = await addDevice(
         account,
         invite.trim(),
@@ -107,12 +121,58 @@
       );
       invite = "";
       name = "";
-      notice =
-        kind === "recovery_kit"
-          ? "キットの準備ができました。キットのページでファイルを保存すると完了します。"
-          : "追加の準備ができました。新しい端末の画面で完了を待っています。";
-      void settle(job.finish);
+      if (kitKey === null) {
+        notice = "追加の準備ができました。新しい端末の画面で完了を待っています。";
+        void settle(job.finish);
+      } else {
+        const jobToPublish = { key: kitKey, finish: job.finish };
+        kitJob = jobToPublish;
+        notice =
+          "このページを開いたまま、キットのページでファイルを保存して読み戻してください。保存を確認すると、ここで権限ログを公開します。";
+        void settleKit(jobToPublish);
+      }
     });
+  }
+
+  async function settleKit(job: KitJob): Promise<void> {
+    const account = app.account;
+    if (account === undefined || waitingForKit || closed) return;
+    waitingForKit = true;
+    error = "";
+    const deadline = performance.now() + 15 * 60_000;
+    try {
+      /* oxlint-disable eslint/no-await-in-loop */
+      while (performance.now() < deadline) {
+        if (closed) return;
+        await app.refresh();
+        if (closed || app.account !== account) return;
+        const device = app.list?.devices.find((entry) => entry.device_key === job.key);
+        if (device?.state === "revoked" || (device && kitGraceEnded(device, account.api.now())))
+          break;
+        if (
+          device?.kind === "recovery_kit" &&
+          (device.state === "active" || device.state === "revocation_pending")
+        ) {
+          await syncMembership(account);
+          kitJob = undefined;
+          notice = "キットの権限ログを公開しました。キットのページで確認を完了してください。";
+          await job.finish().catch(ignore);
+          return;
+        }
+        await sleep(1500);
+      }
+      /* oxlint-enable eslint/no-await-in-loop */
+      if (!closed) {
+        kitJob = undefined;
+        notice = "";
+        error = "キットの登録を確認できませんでした。キットのページからやり直してください。";
+      }
+    } catch (cause) {
+      notice = "";
+      error = `キットの権限ログを公開できませんでした。${describeError(cause)}`;
+    } finally {
+      waitingForKit = false;
+    }
   }
 
   /** 相手が終えて一覧に現れたら後片付けする。 */
@@ -291,7 +351,8 @@
     <section class="card">
       <h2>端末を追加する</h2>
       <p class="muted">
-        新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。復旧キットは、キットのページに出るコードを使います。
+        新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。
+        復旧キットの場合は、キットのページで「最初のキットを作る・作り直す」を選んでコードを作り、ここで種類を「復旧キット」にしてください。
       </p>
       <form
         autocomplete="off"
@@ -322,11 +383,18 @@
           <option value="recovery_kit">復旧キット</option>
         </select>
         <div class="actions">
-          <button type="submit" disabled={busy || invite.trim() === "" || load?.full === true}>
+          <button
+            type="submit"
+            disabled={busy || kitJob !== undefined || invite.trim() === "" || load?.full === true}
+          >
             追加する
           </button>
         </div>
       </form>
+      {#if kitJob && !waitingForKit}
+        {@const job = kitJob}
+        <button type="button" onclick={() => settleKit(job)}>キットの権限ログの公開を再試行</button>
+      {/if}
     </section>
 
     <section class="card">
@@ -337,7 +405,7 @@
       </p>
       <div class="actions">
         <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- 別オリジン（復旧キットのページ） -->
-        <a class="button secondary" href={kitOrigin} rel="noopener noreferrer">
+        <a class="button secondary" href={kitOrigin} target="_blank" rel="noopener noreferrer">
           キットのページを開く
         </a>
       </div>

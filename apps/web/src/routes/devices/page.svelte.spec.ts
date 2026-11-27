@@ -1,9 +1,11 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 
 const now = 2_000_000;
 const mocks = vi.hoisted(() => ({
   refresh: vi.fn<() => Promise<void>>(),
+  publish: vi.fn<() => Promise<void>>(),
+  finish: vi.fn<() => Promise<void>>(),
   list: undefined as unknown,
 }));
 
@@ -32,10 +34,13 @@ vi.mock("../../lib/account/index.ts", () => ({
   cancelRevocation: vi.fn<() => Promise<void>>(),
   cancelTransfer: vi.fn<() => Promise<void>>(),
   revokeDevice: vi.fn<() => Promise<void>>(),
+  pairingInvite: () => ({ device_key: "11".repeat(32) }),
   transfers: () => Promise.resolve({ outgoing: [], incoming: [] }),
 }));
-vi.mock("../../lib/ui/device-flow.ts", () => ({ addDevice: vi.fn<() => Promise<void>>() }));
-vi.mock("../../lib/ui/membership.ts", () => ({ syncMembership: vi.fn<() => Promise<void>>() }));
+vi.mock("../../lib/ui/device-flow.ts", () => ({
+  addDevice: () => Promise.resolve({ finish: mocks.finish }),
+}));
+vi.mock("../../lib/ui/membership.ts", () => ({ syncMembership: mocks.publish }));
 
 const { default: Page } = await import("./+page.svelte");
 
@@ -67,4 +72,31 @@ test("a stale list whose grace already ended shows no cancel button and refreshe
   await waitFor(() => {
     expect(mocks.refresh).toHaveBeenCalled();
   });
+});
+
+test("a kit's publication failure remains retryable without offering the kit again", async () => {
+  mocks.list = {
+    ...listWith(kit("active", 0)),
+    devices: [
+      kit("active", 0),
+      { ...kit("active", 0), device_key: "33".repeat(32), state: "enrolling" },
+    ],
+  };
+  mocks.publish
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockImplementationOnce(() => Promise.resolve());
+  mocks.finish.mockImplementationOnce(() => Promise.resolve());
+  render(Page);
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:test" },
+  });
+  await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "recovery_kit" } });
+  await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
+
+  const retry = await screen.findByRole("button", { name: "キットの権限ログの公開を再試行" });
+  expect(mocks.finish).not.toHaveBeenCalled();
+  await fireEvent.click(retry);
+  expect(await screen.findByText(/キットの権限ログを公開しました/u)).toBeTruthy();
+  expect(mocks.publish).toHaveBeenCalledTimes(2);
+  expect(mocks.finish).toHaveBeenCalledTimes(1);
 });
