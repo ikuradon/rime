@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -102,6 +103,10 @@ test("array inputs retain their element types in the generated declarations", ()
   assert.match(declarations, /knownSharesDigest\(known_shares: string\[\]\): string;/);
   assert.match(declarations, /reshareContext\([^\n]+known_shares: string\[\]\)/);
   assert.match(declarations, /reshareStart\([^\n]+known_shares: string\[\]\)/);
+  assert.match(
+    declarations,
+    /static startRecipient\(key: DeviceKey, origin: string, sid: string\): \[SasAttempt, SasMessage\];/,
+  );
 });
 
 test("SAS bindings expose the authenticated A/B handles after both confirmations", async () => {
@@ -109,10 +114,13 @@ test("SAS bindings expose the authenticated A/B handles after both confirmations
   initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
   const origin = "https://pairing.example:8443";
   const account = "ab".repeat(32);
+  const sid = randomBytes(16).toString("hex");
   const key1 = DeviceKey.generate();
   const key2 = DeviceKey.generate();
-  const [d2, c2] = SasAttempt.startRecipient(key2, origin);
-  const [d1, c1] = SasAttempt.acceptSource(key1, origin, c2.sid, account, c2.value);
+  assert.throws(() => SasAttempt.startRecipient(key2, origin, sid + "0"));
+  const [d2, c2] = SasAttempt.startRecipient(key2, origin, sid);
+  assert.equal(c2.sid, sid);
+  const [d1, c1] = SasAttempt.acceptSource(key1, origin, sid, account, c2.value);
   const pass = (to, message) => to.receive(message.sid, message.kind, message.value);
 
   const p2 = pass(d2, c1);

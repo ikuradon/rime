@@ -304,7 +304,9 @@ impl std::fmt::Debug for SasAttempt {
 
 impl SasAttempt {
   /// Starts D2 and returns the new handle and `commit2`. The origin must be
-  /// the app-selected server's canonical HTTPS `URL.origin`.
+  /// the app-selected server's canonical HTTPS `URL.origin`. The caller
+  /// generates a fresh random 128-bit sid and records it with the attempt
+  /// budget before constructing the handle.
   ///
   /// # Errors
   ///
@@ -312,10 +314,9 @@ impl SasAttempt {
   pub fn start_recipient(
     device: PublicKey,
     origin: &str,
+    sid: [u8; 16],
     rng: &mut (impl RngCore + CryptoRng),
   ) -> Result<(Self, SasMessage)> {
-    let mut sid = [0; 16];
-    rng.fill_bytes(&mut sid);
     let binding = binding(origin, &sid)?;
     let local = LocalOpening::new(device, None, &binding, rng)?;
     let commit2 = SasMessage::outgoing(sid, SasKind::Commit2, &local.commitment);

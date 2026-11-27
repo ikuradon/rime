@@ -22,7 +22,8 @@ fn compare(v: &Vector) -> (SasAttempt, SasAttempt) {
   let (mut d2, c2) = SasAttempt::start_recipient_with(
     &d2_key,
     v.text("origin"),
-    &mut v.rng(&["sid", "ephemeral2", "nonce2"]),
+    v.text("sid"),
+    &mut v.rng(&["ephemeral2", "nonce2"]),
   )
   .unwrap();
   assert_eq!(c2.sid(), v.text("sid"));

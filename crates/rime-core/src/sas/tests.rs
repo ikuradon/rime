@@ -36,7 +36,8 @@ impl Vector {
     SasAttempt::start_recipient(
       key.public_key(),
       self.text("origin"),
-      &mut self.rng(&["sid", "ephemeral2", "nonce2"]),
+      self.sid(),
+      &mut self.rng(&["ephemeral2", "nonce2"]),
     )
     .unwrap()
   }
