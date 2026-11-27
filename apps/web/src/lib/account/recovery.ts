@@ -2,6 +2,7 @@ import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import { ApiClient } from "../api/index.ts";
 import {
   currentDevicePublicKey,
+  DeviceKeyConflictError,
   loadPairingIdentity,
   type DbSource,
   type PersistentStorage,
@@ -21,7 +22,7 @@ import {
 } from "./index.ts";
 import type { KitWasm, RecoveryRecipient } from "./recovery-kit.ts";
 import { rememberDevice } from "./registration.ts";
-import { failure, getMeta, putMeta } from "./recovery-state.ts";
+import { failure, getMeta } from "./recovery-state.ts";
 
 /** D2. Its device key, both new shares and the recovered log live at the WebApp origin. */
 export class RecoveryBrowser {
@@ -51,8 +52,7 @@ export class RecoveryBrowser {
       const api = new ApiClient(origin, key, fetcher);
       await api.server();
       if (current === null) {
-        await putMeta(db, slot, { deviceKey: key.publicKey });
-        await rememberDevice(db, key);
+        await rememberDevice(db, key, slot);
         return new RecoveryBrowser(
           wasm,
           db,
@@ -71,6 +71,7 @@ export class RecoveryBrowser {
       );
     } catch (error) {
       key.free();
+      if (error instanceof DeviceKeyConflictError) failure();
       throw error;
     }
   }
