@@ -4,6 +4,7 @@
 mod completion;
 mod delivery;
 mod http;
+mod relays;
 mod signing;
 
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use super::{
 
 pub use completion::{Completion, OutboxEntry};
 pub(crate) use http::LEASE_SECONDS;
+pub(crate) use relays::RelayLease;
 pub(super) use signing::JobNonceBinding;
 pub use signing::{
   JobSignTarget, JobSigningStart, NonceOffer, SignIntent, SignPurpose, SigningRound, SigningStart,
@@ -25,6 +27,8 @@ pub use signing::{
 };
 
 const RETENTION: u64 = 48 * 60 * 60;
+const OUTBOUND_PER_DEVICE: u32 = 4;
+const OUTBOUND_PER_ACCOUNT: u32 = 16;
 
 /// Job operation rejection or persistence failure.
 #[derive(Debug, thiserror::Error)]
@@ -59,8 +63,8 @@ pub enum JobError {
   /// The account has no capacity for this session change.
   #[error("client session capacity reached")]
   SessionLimit,
-  /// Cooperative ECDH budget exhausted.
-  #[error("ECDH rate limited until {0}")]
+  /// An operation budget is exhausted.
+  #[error("job rate limited until {0}")]
   RateLimited(u64),
   /// A storage or encoding failure.
   #[error("job persistence failed")]
@@ -382,7 +386,12 @@ impl Store {
     self
       .job_work(clock, move |db, now| {
         let (job, _) = db.current_lease(&access, now)?;
-        db.end_job_lease(&job, "queued", now)
+        let state = if job.outbound_device.is_some() {
+          "cancelled"
+        } else {
+          "queued"
+        };
+        db.end_job_lease(&job, state, now)
       })
       .await
   }
@@ -689,6 +698,31 @@ impl Database {
     if input.deadline <= now {
       return Err(JobError::Closed);
     }
+    let (account_count, device_count, account_expiry, device_expiry): (
+      u32,
+      u32,
+      Option<u64>,
+      Option<u64>,
+    ) = self.main.query_row(
+      "SELECT count(*), count(*) FILTER (WHERE outbound_device = ?2),
+           min(deadline), min(deadline) FILTER (WHERE outbound_device = ?2)
+         FROM jobs
+         WHERE account_id = ?1 AND outbound_device IS NOT NULL AND deadline > ?3
+           AND state IN ('queued', 'leased')",
+      params![input.account, input.device, now],
+      |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let retry = account_expiry
+      .filter(|_| account_count >= OUTBOUND_PER_ACCOUNT)
+      .into_iter()
+      .chain(device_expiry.filter(|_| device_count >= OUTBOUND_PER_DEVICE))
+      .max();
+    if let Some(retry) = retry {
+      return Err(JobError::RateLimited(retry));
+    }
+    // An exact replay above can still recover a live lease at capacity.
+    // Reject new reservations before inserting rows if a claim cannot use ECDH.
+    signing::check_ecdh_budget(&self.main, input.account, now)?;
     let id: Id = random()?;
     let tx = self.main.transaction()?;
     tx.execute(

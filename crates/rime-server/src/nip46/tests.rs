@@ -27,7 +27,9 @@ use crate::{
 use super::*;
 
 mod external;
+mod relays;
 pub(crate) use external::exercise_external_first_completion;
+pub(crate) use relays::{exercise_outbound, exercise_saturation, exercise_switch};
 
 const NOW: u64 = 1_790_000_000;
 const ACCOUNT: Id = [1; 32];
@@ -593,7 +595,7 @@ async fn production_router_returns_ok_false_after_64_queued_requests() {
       signer_requests_per_second: 128,
       ..RelayConfig::default()
     };
-    let (router, _intake) = runtime
+    let (router, _relays, _intake) = runtime
       .block_on(start(
         store,
         Arc::new(SystemClock),
@@ -655,7 +657,7 @@ async fn production_router_delivers_built_in_requests_and_publishes_to_subscribe
   files.account(ACCOUNT, b);
   files.subscribe([4; 32]);
   let sender = Arc::new(Push::default());
-  let (router, runtime) = start(
+  let (router, _relays, runtime) = start(
     store,
     Arc::new(SystemClock),
     sender.clone(),

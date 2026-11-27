@@ -118,7 +118,7 @@ impl Files {
     Store::open(&self.data(), &self.key()).unwrap()
   }
 
-  fn app(&self, store: Store, origin: &str, mode: Registration) -> Router {
+  fn api(&self, store: Store, origin: &str, mode: Registration) -> Api {
     Api::new(
       store,
       self.clock.clone(),
@@ -134,7 +134,10 @@ impl Files {
         .unwrap(),
       None,
     )
-    .attach(router())
+  }
+
+  fn app(&self, store: Store, origin: &str, mode: Registration) -> Router {
+    self.api(store, origin, mode).attach(router())
   }
 
   fn replay_count(&self) -> u64 {

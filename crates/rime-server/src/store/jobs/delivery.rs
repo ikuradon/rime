@@ -7,7 +7,7 @@ use super::{Clock, CounterKind, Database, Device, Id, IncomingJob, JobError, Job
 use crate::store::push::PUSH;
 
 const PUSH_INTERVAL: u64 = 15;
-const JOB_LIFETIME: u64 = 120;
+pub(super) const JOB_LIFETIME: u64 = 120;
 
 impl Store {
   pub(crate) async fn set_job_built_in_relay(&self, url: String) -> anyhow::Result<()> {

@@ -508,7 +508,7 @@ async fn http_rejects_unauthorized_devices_and_stale_owners() {
 
 #[tokio::test]
 async fn http_jobs_enforce_json_shape_and_body_limit() {
-  let f = Fixture::new().await;
+  let (f, service) = Fixture::with_service().await;
   let id = f.enqueue("bad shapes").await;
   for body in [
     br#"{"device_key":"unexpected"}"#.to_vec(),
@@ -525,10 +525,13 @@ async fn http_jobs_enforce_json_shape_and_body_limit() {
     lease: lease(&claim),
     relays: vec![],
   };
-  failure(
-    &f.job_post(id, "steps", &prepare).await,
-    StatusCode::BAD_REQUEST,
-    ErrorCode::BadRequest,
+  assert_eq!(
+    ok::<JobStepReply>(&f.job_post(id, "steps", &prepare).await),
+    JobStepReply::PrepareRelays {
+      ready: vec![],
+      failed: vec![],
+      rejected: vec![]
+    },
   );
   let mut step = serde_json::to_value(JobStep::RenewLease {
     lease: lease(&claim),
@@ -540,6 +543,7 @@ async fn http_jobs_enforce_json_shape_and_body_limit() {
     StatusCode::BAD_REQUEST,
     ErrorCode::BadRequest,
   );
+  service.abort();
 }
 
 #[tokio::test]

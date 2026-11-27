@@ -16,6 +16,8 @@ use crate::net::{is_public, resolve_host};
 pub struct RelayDestinationPolicy {
   allow: HashMap<u16, HashSet<String>>,
   public: bool,
+  #[cfg(test)]
+  dns_lookups: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Normalized candidates that passed policy, and the names of rejected candidates.
@@ -35,8 +37,8 @@ impl RelayDestinationPolicy {
   /// Entries default to port 443 and may specify another port explicitly.
   pub fn new(allow: impl IntoIterator<Item = impl AsRef<str>>, public: bool) -> Self {
     let mut policy = Self {
-      allow: HashMap::new(),
       public,
+      ..Self::default()
     };
     for entry in allow {
       let entry = entry.as_ref().trim();
@@ -76,7 +78,10 @@ impl RelayDestinationPolicy {
     &self,
     candidates: &[String],
   ) -> Result<PreparedRelays, TooManyRelays> {
-    let mut prepared = normalize(candidates)?;
+    Ok(self.resolve_candidates(normalize(candidates)?).await)
+  }
+
+  pub(crate) async fn resolve_candidates(&self, mut prepared: PreparedRelays) -> PreparedRelays {
     let checks = join_all(prepared.allowed.iter().map(|candidate| async move {
       timeout(Duration::from_secs(3), self.addresses(candidate))
         .await
@@ -91,10 +96,15 @@ impl RelayDestinationPolicy {
         prepared.rejected.push(candidate);
       }
     }
-    Ok(prepared)
+    prepared
   }
 
-  pub(super) fn allows_candidate(&self, candidate: &str) -> bool {
+  #[cfg(test)]
+  pub(crate) fn dns_lookups(&self) -> usize {
+    self.dns_lookups.load(std::sync::atomic::Ordering::Relaxed)
+  }
+
+  pub(crate) fn allows_candidate(&self, candidate: &str) -> bool {
     Url::parse(candidate)
       .ok()
       .filter(|url| url.scheme() == "wss")
@@ -137,6 +147,12 @@ impl RelayDestinationPolicy {
       self.allows_host(&host, port),
       "relay host or port is disallowed"
     );
+    #[cfg(test)]
+    if matches!(host, Host::Domain(_)) {
+      self
+        .dns_lookups
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let addresses = resolve_host(host.clone(), port).await?;
     anyhow::ensure!(!addresses.is_empty(), "relay host did not resolve");
     anyhow::ensure!(
@@ -147,7 +163,7 @@ impl RelayDestinationPolicy {
   }
 }
 
-pub(super) fn normalize(candidates: &[String]) -> Result<PreparedRelays, TooManyRelays> {
+pub(crate) fn normalize(candidates: &[String]) -> Result<PreparedRelays, TooManyRelays> {
   let mut allowed = Vec::new();
   let mut rejected = Vec::new();
   let mut seen = HashSet::new();

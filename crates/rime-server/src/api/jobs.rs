@@ -8,7 +8,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rime_api::{
   B64, ErrorCode, Hex32, Hex64, JobClaimRequest, JobCompletion, JobRelease, JobStep, JobStepReply,
-  LeaseRef, NostrEvent, UserSignature,
+  LeaseRef, NostrEvent, StartOutboundRequest, UserSignature,
 };
 use rime_core::{
   PublicKey, UnsignedEvent,
@@ -85,8 +85,40 @@ pub(super) async fn handle(
   request: Request,
   body: &[u8],
 ) -> Result<Response, Failure> {
-  dispatch(api, key, request, body)
+  let result = if matches!(request.action, Action::Complete | Action::Release) {
+    // Carry watch changes through after a durable commit even if the HTTP
+    // client's request future is cancelled.
+    let api = api.clone();
+    let body = body.to_vec();
+    tokio::spawn(async move { dispatch(&api, key, request, &body).await })
+      .await
+      .unwrap_or(Err(JobError::Unavailable))
+  } else {
+    dispatch(api, key, request, body).await
+  };
+  result.map_err(|error| job_failure(error, api.clock.now()))
+}
+
+pub(super) async fn outbound(api: &Api, key: Id, body: &[u8]) -> Result<Response, Failure> {
+  let work = async {
+    let request: StartOutboundRequest = parse(body)?;
+    let account = request.account_id.to_bytes();
+    let clock = api.clock.clone();
+    let job = api
+      .store
+      .reserve_http_outbound(key, request, hash(body), clock.clone())
+      .await?;
+    // An exact outbound retry is also a claim. Use the same stripe as
+    // completion so an active T1–T2 round cannot be mistaken for a crash.
+    let _operation = api.job_operations.lock(job).await;
+    api
+      .store
+      .claim_http_outbound(job, account, key, clock)
+      .await
+  };
+  work
     .await
+    .map(|job| Json(job).into_response())
     .map_err(|error| job_failure(error, api.clock.now()))
 }
 
@@ -94,13 +126,27 @@ async fn dispatch(api: &Api, key: Id, request: Request, body: &[u8]) -> Result<R
   let Request { job, action } = request;
   let clock = api.clock.clone();
   let account = api.store.job_account(key, clock.clone()).await?;
-  let _operation = api.job_operations.lock(job).await;
   let access = |lease: LeaseRef| JobAccess {
     job,
     account,
     device: key,
     lease,
   };
+  let step = if matches!(action, Action::Step) {
+    match parse(body)? {
+      JobStep::PrepareRelays { lease, relays } => {
+        let runtime = api.job_relays.as_ref().ok_or(JobError::Unavailable)?;
+        let reply = runtime
+          .prepare(&api.store, clock, access(lease), &relays)
+          .await?;
+        return Ok(Json(reply).into_response());
+      }
+      step => Some(step),
+    }
+  } else {
+    None
+  };
+  let _operation = api.job_operations.lock(job).await;
   match action {
     Action::Claim => {
       let JobClaimRequest {} = parse(body)?;
@@ -119,7 +165,14 @@ async fn dispatch(api: &Api, key: Id, request: Request, body: &[u8]) -> Result<R
     }
     Action::Release => {
       let JobRelease { lease } = parse(body)?;
+      let _relays = match &api.job_relays {
+        Some(runtime) => Some(runtime.lock().await),
+        None => None,
+      };
       api.store.release_job(access(lease), clock).await?;
+      if let Some(runtime) = &api.job_relays {
+        runtime.discard(job);
+      }
       Ok(StatusCode::NO_CONTENT.into_response())
     }
     Action::Complete => {
@@ -127,59 +180,80 @@ async fn dispatch(api: &Api, key: Id, request: Request, body: &[u8]) -> Result<R
       complete(api, access(request.lease.clone()), hash(body), request).await
     }
     Action::Step => {
-      let step = parse(body)?;
-      let reply = match step {
-        JobStep::RenewLease { lease } => JobStepReply::RenewLease {
-          lease: api
-            .store
-            .renew_job(access(lease), LEASE_SECONDS, clock)
-            .await?,
-        },
-        JobStep::EcdhPartial { lease, peer } => JobStepReply::EcdhPartial {
-          partial: api
-            .store
-            .user_ecdh_reply(access(lease), peer.to_bytes(), clock)
-            .await?,
-        },
-        JobStep::SignUserEvent {
-          lease,
-          event_id,
-          device_commitment,
-          signature_share,
-        } => {
-          let submission = DeviceSignature::decode(&device_commitment, &signature_share)?;
-          JobStepReply::SignUserEvent {
-            signature: sign_user(
-              api,
-              access(lease),
-              event_id.to_bytes(),
-              hash(body),
-              submission,
-            )
-            .await?,
-          }
-        }
-        JobStep::Republish {
-          lease,
-          response_event_id,
-        } => JobStepReply::Republished {
-          event_id: api
-            .store
-            .republish_job(
-              access(lease),
-              hash(body),
-              response_event_id.to_bytes(),
-              Vec::new(),
-              clock,
-            )
-            .await?
-            .event_id,
-        },
-        JobStep::PrepareRelays { .. } => return Err(JobError::Invalid),
-      };
+      let reply = run_step(api, step.ok_or(JobError::Invalid)?, access, hash(body)).await?;
       Ok(Json(reply).into_response())
     }
   }
+}
+
+async fn run_step(
+  api: &Api,
+  step: JobStep,
+  access: impl FnOnce(LeaseRef) -> JobAccess,
+  body_hash: Id,
+) -> Result<JobStepReply, JobError> {
+  let clock = api.clock.clone();
+  let reply = match step {
+    JobStep::RenewLease { lease } => JobStepReply::RenewLease {
+      lease: api
+        .store
+        .renew_job(access(lease), LEASE_SECONDS, clock)
+        .await?,
+    },
+    JobStep::EcdhPartial { lease, peer } => JobStepReply::EcdhPartial {
+      partial: api
+        .store
+        .user_ecdh_reply(access(lease), peer.to_bytes(), clock)
+        .await?,
+    },
+    JobStep::SignUserEvent {
+      lease,
+      event_id,
+      device_commitment,
+      signature_share,
+    } => {
+      let submission = DeviceSignature::decode(&device_commitment, &signature_share)?;
+      JobStepReply::SignUserEvent {
+        signature: sign_user(
+          api,
+          access(lease),
+          event_id.to_bytes(),
+          body_hash,
+          submission,
+        )
+        .await?,
+      }
+    }
+    JobStep::Republish {
+      lease,
+      response_event_id,
+    } => {
+      let access = access(lease);
+      let job = access.job;
+      let _relays = match &api.job_relays {
+        Some(runtime) => Some(runtime.lock().await),
+        None => None,
+      };
+      let done = api
+        .store
+        .republish_job(
+          access,
+          body_hash,
+          response_event_id.to_bytes(),
+          Vec::new(),
+          clock,
+        )
+        .await?;
+      if let Some(runtime) = &api.job_relays {
+        runtime.discard(job);
+      }
+      JobStepReply::Republished {
+        event_id: done.event_id,
+      }
+    }
+    JobStep::PrepareRelays { .. } => return Err(JobError::Invalid),
+  };
+  Ok(reply)
 }
 
 struct DeviceSignature {
@@ -235,6 +309,10 @@ async fn complete(
   request: JobCompletion,
 ) -> Result<Response, JobError> {
   let clock = api.clock.clone();
+  let _relays = match &api.job_relays {
+    Some(runtime) => Some(runtime.lock().await),
+    None => None,
+  };
   if let Some(done) = api
     .store
     .replayed_job_completion(access.clone(), body_hash, clock.clone())
@@ -242,11 +320,30 @@ async fn complete(
   {
     return Ok(Json(done).into_response());
   }
+  let lease = api
+    .store
+    .job_relay_lease(access.clone(), clock.clone())
+    .await?;
   if let Some(update) = &request.session {
     update.check_consistent().map_err(|_| JobError::Invalid)?;
-    if update.relays.is_some() {
-      return Err(JobError::Invalid);
+    if let Some(relays) = &update.relays {
+      if update.end.is_some() {
+        return Err(JobError::Invalid);
+      }
+      api
+        .job_relays
+        .as_ref()
+        .ok_or(JobError::Invalid)?
+        .validate(&access, relays)?;
     }
+  }
+  if lease.outbound
+    && !request
+      .session
+      .as_ref()
+      .is_some_and(|update| update.begin.is_some() && update.relays.is_some())
+  {
+    return Err(JobError::Invalid);
   }
   let response = request.response;
   let event = UnsignedEvent {
@@ -276,7 +373,7 @@ async fn complete(
   let done = api
     .store
     .finish_job(
-      access,
+      access.clone(),
       ticket,
       Completion {
         body_hash,
@@ -290,11 +387,19 @@ async fn complete(
           sig: Hex64::from_bytes(&signed.sig),
         },
         relays: Vec::new(),
-        session: request.session,
+        session: request.session.clone(),
       },
       clock,
     )
     .await?;
+  if let Some(runtime) = &api.job_relays {
+    runtime.completed(
+      access.job,
+      done.event_id.to_bytes(),
+      lease,
+      request.session.as_ref(),
+    );
+  }
   Ok(Json(done).into_response())
 }
 

@@ -45,6 +45,29 @@ impl Fixture {
     let files = Files::new();
     let store = files.store();
     let app = files.app(store.clone(), ORIGIN, Registration::Open);
+    Self::with_app(files, app, store).await
+  }
+
+  async fn with_service() -> (Self, tokio::task::JoinHandle<()>) {
+    let files = Files::new();
+    let store = files.store();
+    let (router, relays, task) = rime_server::nip46::start(
+      store.clone(),
+      files.clock.clone(),
+      Arc::new(NoPush),
+      rime_server::relay::RelayConfig::default(),
+      RELAY.into(),
+    )
+    .await
+    .unwrap();
+    let app = files
+      .api(store.clone(), ORIGIN, Registration::Open)
+      .with_job_relays(relays)
+      .attach(router);
+    (Self::with_app(files, app, store).await, task)
+  }
+
+  async fn with_app(files: Files, app: Router, store: Store) -> Self {
     let device = DeviceKey::generate(&mut OsRng);
     let account = create(&app, &device).await.to_bytes();
     let (a_ticket, a) = dkg(&app, &device, KeyPurpose::User).await;
@@ -244,6 +267,18 @@ impl Fixture {
 
   fn local(&self) -> Connection {
     Connection::open(self.files.data().join("local.db")).unwrap()
+  }
+}
+
+struct NoPush;
+
+impl rime_server::ports::PushSender for NoPush {
+  fn send(
+    &self,
+    _: rime_server::ports::PushTarget,
+    _: rime_api::PushMessage,
+  ) -> tokio::sync::oneshot::Receiver<rime_server::ports::PushOutcome> {
+    panic!("a job without a push subscription was sent to Web Push")
   }
 }
 

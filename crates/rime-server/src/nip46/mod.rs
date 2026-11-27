@@ -1,9 +1,11 @@
 //! Durable NIP-46 intake, device delivery and response publication.
 
+mod relays;
 mod snapshot;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub use relays::JobRelays;
 pub(crate) use snapshot::SessionSnapshot;
 
 use std::{
@@ -33,8 +35,8 @@ use crate::{
 const INBOX_CAPACITY: usize = 64;
 const DELIVERY_BATCH: u32 = 16;
 
-/// Starts the NIP-46 service and returns the router that shares its intake
-/// queue and publication state. The caller monitors the task for an unexpected exit.
+/// Starts the NIP-46 service and returns its router, API relay state and
+/// supervised background task.
 ///
 /// # Errors
 /// Returns an error if the relay configuration or initial watches cannot load.
@@ -44,30 +46,36 @@ pub async fn start(
   sender: Arc<dyn PushSender>,
   config: RelayConfig,
   built_in_url: String,
-) -> anyhow::Result<(Router, JoinHandle<()>)> {
+) -> anyhow::Result<(Router, Arc<JobRelays>, JoinHandle<()>)> {
   let (incoming, inbox) = ports::inbox(INBOX_CAPACITY);
+  let policy = RelayDestinationPolicy::from_env();
   let hub = Arc::new(relay::RelayHub::new(
     config,
-    RelayDestinationPolicy::from_env(),
+    policy.clone(),
     incoming,
     store.known_clients(),
   )?);
   let router = crate::health_routes().merge(hub.router());
+  let relays = Arc::new(JobRelays::new(hub.clone(), policy));
   let service = Service::new(store, clock, hub, sender, built_in_url).await?;
   let mut watches = Watches {
     hub: service.hub.clone(),
     active: BTreeMap::new(),
   };
   service.refresh_watches(&mut watches).await?;
+  relays
+    .reconcile(&service.store, service.clock.clone())
+    .await?;
+  let shared = relays.clone();
   let task = tokio::spawn(async move {
     tokio::select! {
       () = service.intake(inbox) => {}
-      () = service.maintain(watches) => {}
+      () = service.maintain(watches, shared) => {}
       () = service.deliver() => {}
       () = service.publish() => {}
     }
   });
-  Ok((router, task))
+  Ok((router, relays, task))
 }
 
 struct Service {
@@ -195,7 +203,7 @@ impl Service {
     Ok(())
   }
 
-  async fn maintain(&self, mut watches: Watches) {
+  async fn maintain(&self, mut watches: Watches, relays: Arc<JobRelays>) {
     let mut interval = ticker();
     loop {
       interval.tick().await;
@@ -205,6 +213,13 @@ impl Service {
       }
       if self.store.maintain_jobs(self.clock.clone()).await.is_err() {
         tracing::debug!("could not maintain NIP-46 jobs");
+      }
+      if relays
+        .reconcile(&self.store, self.clock.clone())
+        .await
+        .is_err()
+      {
+        tracing::debug!("could not reconcile NIP-46 session watches");
       }
     }
   }

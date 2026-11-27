@@ -39,7 +39,11 @@ impl Fixture {
     Self::with_config(capacity, RelayConfig::default())
   }
 
-  fn with_config(capacity: usize, mut config: RelayConfig) -> Self {
+  fn with_config(capacity: usize, config: RelayConfig) -> Self {
+    Self::with_destinations(capacity, config, Vec::new())
+  }
+
+  fn with_destinations(capacity: usize, mut config: RelayConfig, extra: Vec<String>) -> Self {
     let (sender, requests) = inbox(capacity);
     config.policy = RelayPolicy::SignersOnly;
     let listeners: Vec<_> = (0..3)
@@ -52,7 +56,8 @@ impl Fixture {
     let policy = RelayDestinationPolicy::new(
       listeners
         .iter()
-        .map(|listener| listener.local_addr().unwrap().to_string()),
+        .map(|listener| listener.local_addr().unwrap().to_string())
+        .chain(extra),
       false,
     );
     let mut hub = RelayHub::new(config, policy, sender, Arc::new(NoKnown)).unwrap();
@@ -159,6 +164,43 @@ async fn external_first_completion_reaches_built_in_subscriber() {
   )
   .await;
   server.abort();
+}
+
+#[tokio::test]
+async fn switch_keeps_old_and_sibling_routes_until_the_answer_and_promotes_only_ready_relays() {
+  let down = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let address = down.local_addr().unwrap();
+  let mut fixture =
+    Fixture::with_destinations(64, RelayConfig::default(), vec![address.to_string()]);
+  let old = fixture.external();
+  let other = fixture.external();
+  let candidate = fixture.external();
+  drop(down);
+  crate::nip46::tests::exercise_switch(
+    Arc::new(fixture.hub),
+    fixture.requests,
+    old,
+    other,
+    candidate,
+    &format!("wss://{address}"),
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn outbound_first_response_reaches_client_on_the_prepared_local_tls_relay() {
+  let down = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let address = down.local_addr().unwrap();
+  let mut fixture =
+    Fixture::with_destinations(64, RelayConfig::default(), vec![address.to_string()]);
+  let target = fixture.external();
+  drop(down);
+  crate::nip46::tests::exercise_outbound(
+    Arc::new(fixture.hub),
+    target,
+    &format!("wss://{address}"),
+  )
+  .await;
 }
 
 #[tokio::test]
@@ -760,4 +802,38 @@ async fn first_routes_stay_available_after_nine_or_more_accounts_request_their_f
       .acquire(&mut state, newcomer, "wss://127.0.0.194")
       .is_some()
   );
+}
+
+#[tokio::test]
+async fn switch_at_pool_capacity_fails_the_second_relay_and_keeps_the_old_one() {
+  let mut fixture = Fixture::with_destinations(
+    64,
+    RelayConfig::default(),
+    (2..=254).map(|host| format!("127.0.0.{host}")).collect(),
+  );
+  let old = fixture.external();
+  let hub = Arc::new(fixture.hub);
+  let mut leases = Vec::new();
+  crate::nip46::tests::exercise_saturation(
+    hub.clone(),
+    fixture.requests,
+    old,
+    "wss://127.0.0.254",
+    |signer| {
+      let mut state = hub.lock();
+      assert_eq!(state.accounts[&signer].relays.len(), 1);
+      for account in 0..12 {
+        let key = Keys::generate().public_key();
+        leases.extend((0..16).filter_map(|route| {
+          hub.acquire(
+            &mut state,
+            key,
+            &format!("wss://127.0.0.{}", 2 + 16 * account + route),
+          )
+        }));
+      }
+      assert!(state.peers.len() > 96);
+    },
+  )
+  .await;
 }
