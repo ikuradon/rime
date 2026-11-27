@@ -284,6 +284,7 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (500, include_str!("migrations/0500-main.sql")),
   (501, include_str!("migrations/0501-main.sql")),
   (600, include_str!("migrations/0600-main.sql")),
+  (602, include_str!("migrations/0602-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),

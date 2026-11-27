@@ -86,7 +86,6 @@ impl Store {
         }
         let (job, lease) = ticket.check(db, now)?;
         db.check_job_owner(&job, lease)?;
-        db.check_job_authorization(&job, lease, now)?;
         db.finish_job(&job, lease, completion, now)
       })
       .await
@@ -283,7 +282,7 @@ impl Store {
       if !ticket.response_matches(&access, event.id.to_bytes(), body_hash) {
         return Err(JobError::Invalid);
       }
-      let (job, lease) = ticket.check(db, now)?;
+      let (job, lease) = ticket.check_defer(db, now)?;
       db.check_job_owner(&job, lease)?;
       if !job.shared || job.outbound_device.is_some() {
         return Err(JobError::Invalid);
@@ -631,7 +630,13 @@ impl Database {
       AND NOT EXISTS (SELECT 1 FROM job_outbox o WHERE o.event_id = job_responses.event_id)",
       [now],
     )?;
-    tx.execute("DELETE FROM jobs WHERE closed_at <= ?1", [cutoff])?;
+    // A republish can extend response retention past the original close.
+    // Keep the representative available for both bind and republish checks.
+    tx.execute(
+      "DELETE FROM jobs WHERE closed_at <= ?1 AND NOT (shared AND response_id IS NOT NULL
+       AND EXISTS (SELECT 1 FROM job_responses r WHERE r.event_id = jobs.response_id))",
+      [cutoff],
+    )?;
     tx.execute("DELETE FROM job_ecdh_uses WHERE used_at <= ?1", [cutoff])?;
     tx.commit()?;
     if expired_deliveries > 0 {

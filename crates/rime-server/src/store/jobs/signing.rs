@@ -112,8 +112,14 @@ pub struct SignIntent {
 
 /// Opaque proof of a committed T1, consumed by T2.
 pub struct SigningTicket {
-  access: JobAccess,
+  access: Box<JobAccess>,
   intent: SignIntent,
+  authorization: SigningAuthorization,
+}
+
+enum SigningAuthorization {
+  Normal(Option<super::shared::JobAuthorization>),
+  Defer,
 }
 
 impl std::fmt::Debug for SigningTicket {
@@ -124,6 +130,24 @@ impl std::fmt::Debug for SigningTicket {
 
 impl SigningTicket {
   pub(super) fn check(&self, db: &mut Database, now: u64) -> JobResult<(JobRow, LeaseRow)> {
+    let SigningAuthorization::Normal(expected) = &self.authorization else {
+      return Err(JobError::Invalid);
+    };
+    let (job, lease) = self.check_consumed(db, now)?;
+    if db.job_authorization(&job, lease, now)?.as_ref() != expected.as_ref() {
+      return Err(JobError::Conflict);
+    }
+    Ok((job, lease))
+  }
+
+  pub(super) fn check_defer(&self, db: &mut Database, now: u64) -> JobResult<(JobRow, LeaseRow)> {
+    if !matches!(self.authorization, SigningAuthorization::Defer) {
+      return Err(JobError::Invalid);
+    }
+    self.check_consumed(db, now)
+  }
+
+  fn check_consumed(&self, db: &mut Database, now: u64) -> JobResult<(JobRow, LeaseRow)> {
     let (job, lease) = db.current_lease(&self.access, now)?;
     let recorded: bool = db.main.query_row(
       "SELECT EXISTS (SELECT 1 FROM job_signing_rounds s JOIN nonce_refs n USING (nonce_id)
@@ -540,13 +564,14 @@ impl Database {
     }
     let (job, lease) = self.current_lease(&access, now)?;
     self.check_job_owner(&job, lease)?;
-    if defer {
+    let authorization = if defer {
       if !job.shared || job.outbound_device.is_some() {
         return Err(JobError::Invalid);
       }
+      SigningAuthorization::Defer
     } else {
-      self.check_job_authorization(&job, lease, now)?;
-    }
+      SigningAuthorization::Normal(self.job_authorization(&job, lease, now)?)
+    };
     let (purpose, event) = match target {
       JobSignTarget::User(id) => {
         if let Some(signature) = job.progress.user_signature {
@@ -578,7 +603,7 @@ impl Database {
       event,
       body_hash,
     };
-    match self.consume_job_signing_round(access, intent, now)? {
+    match self.consume_job_signing_round(access, intent, authorization, now)? {
       SigningStart::Ready(ticket, nonce) => Ok(JobSigningStart::Ready(Box::new(SigningRound {
         ticket,
         nonce: *nonce,
@@ -603,14 +628,15 @@ impl Database {
     }
     let (job, lease) = self.current_lease(&access, now)?;
     self.check_job_owner(&job, lease)?;
-    self.check_job_authorization(&job, lease, now)?;
-    self.consume_job_signing_round(access, intent, now)
+    let authorization = SigningAuthorization::Normal(self.job_authorization(&job, lease, now)?);
+    self.consume_job_signing_round(access, intent, authorization, now)
   }
 
   fn consume_job_signing_round(
     &mut self,
     access: JobAccess,
     intent: SignIntent,
+    authorization: SigningAuthorization,
     now: u64,
   ) -> JobResult<SigningStart> {
     if intent.purpose == SignPurpose::Response
@@ -658,7 +684,11 @@ impl Database {
     let expected = intent.purpose.core_binding(&job, lease)?;
     match consumed.and_then(|bytes| Ok(PersistedSignNonce::open(&bytes, &expected)?)) {
       Ok(nonce) => Ok(SigningStart::Ready(
-        SigningTicket { access, intent },
+        SigningTicket {
+          access: Box::new(access),
+          intent,
+          authorization,
+        },
         Box::new(nonce),
       )),
       Err(error) => {
@@ -676,7 +706,6 @@ impl Database {
     let VerifiedUserSignature { ticket, signature } = verified;
     let (job, lease) = ticket.check(self, now)?;
     self.check_job_owner(&job, lease)?;
-    self.check_job_authorization(&job, lease, now)?;
     if ticket.intent.purpose != SignPurpose::User
       || ticket.intent.event != signature.event_id.to_bytes()
     {

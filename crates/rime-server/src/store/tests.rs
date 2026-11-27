@@ -495,7 +495,16 @@ fn job_migration_0600_preserves_signing_round_and_push_attempt() {
     );
   };
   assert_rows(&db);
+  let before_authorization_ids = MAIN_MIGRATIONS.partition_point(|(number, _)| *number < 602);
+  migrate(&mut db, &MAIN_MIGRATIONS[..before_authorization_ids]).unwrap();
+  assert_rows(&db);
+  db.execute(
+    "INSERT INTO job_authorizations VALUES (?1, ?2, 0, zeroblob(32), 1, ?3)",
+    params![job, lease, NOW + 8],
+  )
+  .unwrap();
   migrate(&mut db, MAIN_MIGRATIONS).unwrap();
+  assert_eq!(count(&db, "job_authorizations"), 0);
   assert_rows(&db);
 }
 

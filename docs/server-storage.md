@@ -112,6 +112,8 @@ Web Push の `push_deliveries` は主 DB のバックアップに含む配信進
 
 - `0600-main.sql` は既存ジョブの状態、リース、署名ラウンド、ECDH 応答と push 試行を保持してテーブルを再構築する。
   束縛、承認待ちと案内、認可、終端選択を保存するテーブルを追加する。
+- `0602-main.sql` はリースに結び付く認可へ識別子を追加する。移行時に以前の認可を破棄し、有効なリースは再度 authorize
+  できる。T2 は T1 で照合した認可と同じ識別子・head・メンバー版・期限を照合する。
 - `0600-local.sql` は `shared_job_accounts`（共有モードの印）、`job_binding_intents`（代表選択）、
   `job_terminal_intents`（終端選択）を追加する。`0601-local.sql` は `shared_log_intents`（共有権限ログの書き込み）と
   `audit_cursors`、`audit_outbox`（監査の連番、事実、欠落）を追加する。通常の主 DB バックアップからの復元でも、副 DB と

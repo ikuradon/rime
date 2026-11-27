@@ -529,6 +529,7 @@ async fn shared_authorization_rechecks_t2_after_head_change_and_burns_the_nonce(
     )
     .unwrap();
   assert!(!pushed);
+  register_authorization(&f, id, &first, next.clone(), version, None).await;
   assert!(matches!(
     f.store
       .finish_user_signature(signed, f.files.clock.clone())
@@ -564,6 +565,219 @@ async fn shared_authorization_rechecks_t2_after_head_change_and_burns_the_nonce(
   ));
   ok::<JobStepReply>(&f.job_post(id, "steps", &f.user_step(&second)).await);
   ok::<JobCompleted>(&f.job_post(id, "complete", &f.completion(&second)).await);
+}
+
+async fn membership_head(f: &Fixture) -> (SyncHead, u64) {
+  let account = Hex32::from_bytes(&f.account);
+  let version = sync::version(&f.files, &account, 2);
+  let epoch = sync::checkpoint(
+    &f.device,
+    &sync::genesis(&account, &f.device),
+    version,
+    &[f.device.public_key()],
+    &[],
+    &[],
+  );
+  (
+    sync::stage_publish(&f.app, &f.device, &epoch, NOW).await,
+    version,
+  )
+}
+
+async fn register_authorization(
+  f: &Fixture,
+  id: Id,
+  claim: &JobClaim,
+  head: SyncHead,
+  version: u64,
+  valid_before: Option<u64>,
+) {
+  assert_eq!(
+    ok::<JobStepReply>(
+      &f.job_post(id, "steps", &authorize(claim, head, version, valid_before))
+        .await
+    ),
+    JobStepReply::Authorized {},
+  );
+}
+
+fn job_access(f: &Fixture, id: Id, claim: &JobClaim) -> JobAccess {
+  JobAccess {
+    job: id,
+    account: f.account,
+    device: f.device_id(),
+    lease: lease(claim),
+  }
+}
+
+async fn pending_user_signature(
+  f: &Fixture,
+  access: &JobAccess,
+  claim: &JobClaim,
+) -> rime_server::store::jobs::VerifiedUserSignature {
+  let event = UnsignedEvent {
+    pubkey: f.a.share.public_key(),
+    created_at: f.files.clock.now(),
+    kind: 1,
+    tags: vec![],
+    content: "short-lived permission".into(),
+  };
+  let round = f.round(access, JobSignTarget::User(event.id())).await;
+  let (nonce, commitment) = commit(&f.a.share, &mut OsRng);
+  let server_commitment = decoded(claim.user_commitment.as_ref().unwrap());
+  let share = sign_event(&f.a.share, nonce, &event, &commitment, &server_commitment).unwrap();
+  round.sign_user(&commitment, &share).unwrap()
+}
+
+#[tokio::test]
+async fn shared_response_t2_rejects_reauthorizing_the_same_lease_and_session() {
+  let f = shared_fixture(300).await;
+  let (head, version) = membership_head(&f).await;
+  let id = f.enqueue("reauthorize between response transactions").await;
+  let claim = f.claim_http(id).await;
+  ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&claim, 1, 2)).await);
+  let valid_before = Some(NOW + 8);
+  register_authorization(&f, id, &claim, head.clone(), version, valid_before).await;
+  let access = job_access(&f, id, &claim);
+  let session = SessionUpdate {
+    begin: Some(SessionBegin {
+      client_generation: claim.client_generation,
+    }),
+    relays: None,
+    end: None,
+  };
+  let (ticket, response) = f
+    .response(
+      &access,
+      "response under the first authorization",
+      Some(session.clone()),
+    )
+    .await;
+  // An identical upsert is a new authorization, even before the original
+  // deadline and with no change to the published head or membership.
+  register_authorization(&f, id, &claim, head.clone(), version, valid_before).await;
+  assert!(matches!(
+    f.store
+      .finish_job(access, ticket, response, f.files.clock.clone())
+      .await,
+    Err(JobError::Conflict),
+  ));
+  assert_eq!(f.outcome_http(id).await.response_event_id, None);
+  assert_eq!(
+    f.store.job_outbox(16, f.files.clock.clone()).await.unwrap(),
+    []
+  );
+  assert!(
+    f.store
+      .job_client_session(f.account, f.signer(), f.client_id(), f.files.clock.clone())
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  let restart = JobClaimRequest {
+    restart: Some(lease(&claim)),
+    approval_fence: None,
+  };
+  let fresh: JobClaim = ok(&f.job_post(id, "claim", &restart).await);
+  assert_eq!(fresh.lease.fence, claim.lease.fence + 1);
+  assert_ne!(fresh.signer_commitment, claim.signer_commitment);
+  ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&fresh, 1, 2)).await);
+  register_authorization(&f, id, &fresh, head, version, valid_before).await;
+  let mut response = f.completion(&fresh);
+  response.session = Some(session);
+  let done: JobCompleted = ok(&f.job_post(id, "complete", &response).await);
+  assert_eq!(
+    f.outcome_http(id).await.response_event_id,
+    Some(done.event_id)
+  );
+  assert_eq!(
+    f.store
+      .job_client_session(f.account, f.signer(), f.client_id(), f.files.clock.clone())
+      .await
+      .unwrap()
+      .unwrap()
+      .0
+      .state,
+    ClientState::Known
+  );
+}
+
+#[tokio::test]
+async fn shared_new_request_has_its_own_owner_and_short_authorization_expires_at_t2() {
+  let f = shared_fixture(300).await;
+  let (head, version) = membership_head(&f).await;
+  let original = f.enqueue("original request id").await;
+  let first = f.claim_http(original).await;
+  assert_eq!(
+    ok::<JobStepReply>(&f.job_post(original, "steps", &bind(&first, 1, 2)).await),
+    JobStepReply::RequestBound {
+      owner_job_id: first.job_id.clone(),
+      replay_event_id: None
+    }
+  );
+  register_authorization(&f, original, &first, head.clone(), version, None).await;
+  let original_result: JobCompleted = ok(
+    &f.job_post(original, "complete", &f.completion(&first))
+      .await,
+  );
+
+  let id = f.enqueue("new request id").await;
+  let claim = f.claim_http(id).await;
+  assert_ne!(claim.job_id, first.job_id);
+  assert_eq!(
+    ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&claim, 3, 2)).await),
+    JobStepReply::RequestBound {
+      owner_job_id: claim.job_id.clone(),
+      replay_event_id: None
+    }
+  );
+  let expires = NOW + 5;
+  register_authorization(&f, id, &claim, head.clone(), version, Some(expires)).await;
+  let access = job_access(&f, id, &claim);
+  let signed_a = pending_user_signature(&f, &access, &claim).await;
+  let (ticket, response) = f.response(&access, "short authorization", None).await;
+  f.files.clock.set(expires);
+  assert!(matches!(
+    f.store
+      .finish_user_signature(signed_a, f.files.clock.clone())
+      .await,
+    Err(JobError::Conflict),
+  ));
+  assert!(matches!(
+    f.store
+      .finish_job(access, ticket, response, f.files.clock.clone())
+      .await,
+    Err(JobError::Conflict),
+  ));
+  let pending = f.outcome_http(id).await;
+  assert_eq!(pending.user_signature, None);
+  assert_eq!(pending.response_event_id, None);
+  assert!(
+    f.store
+      .job_outbox(16, f.files.clock.clone())
+      .await
+      .unwrap()
+      .iter()
+      .all(|entry| entry.event.id == original_result.event_id)
+  );
+
+  failure(
+    &f.job_post(id, "claim", &JobClaimRequest::default()).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  let fresh = f.claim_http(id).await;
+  assert_ne!(fresh.user_commitment, claim.user_commitment);
+  assert_ne!(fresh.signer_commitment, claim.signer_commitment);
+  ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&fresh, 3, 2)).await);
+  register_authorization(&f, id, &fresh, head, version, None).await;
+  let done: JobCompleted = ok(&f.job_post(id, "complete", &f.completion(&fresh)).await);
+  assert_ne!(done.event_id, original_result.event_id);
+  assert_eq!(
+    f.outcome_http(id).await.response_event_id,
+    Some(done.event_id)
+  );
 }
 
 #[tokio::test]
@@ -864,19 +1078,24 @@ async fn shared_expired_follower_can_only_republish_the_selected_event() {
   f.files.clock.set(approval.deadline);
   f.store.maintain_jobs(f.files.clock.clone()).await.unwrap();
   let event = f.outcome_http(id).await.response_event_id.unwrap();
+  f.files.clock.set(approval.deadline + 60);
   let replay = f.enqueue("new outer event with the same request id").await;
   let follower = f.claim_http(replay).await;
   let binding: JobStepReply = ok(&f.job_post(replay, "steps", &bind(&follower, 3, 4)).await);
   assert_eq!(
     binding,
     JobStepReply::RequestBound {
-      owner_job_id: initial.job_id,
+      owner_job_id: initial.job_id.clone(),
       replay_event_id: Some(event.clone())
     }
   );
   ok::<JobStepReply>(
-    &f.job_post(replay, "steps", &authorize(&follower, head, version, None))
-      .await,
+    &f.job_post(
+      replay,
+      "steps",
+      &authorize(&follower, head.clone(), version, None),
+    )
+    .await,
   );
   failure(
     &f.job_post(replay, "complete", &f.completion(&follower))
@@ -905,6 +1124,97 @@ async fn shared_expired_follower_can_only_republish_the_selected_event() {
   let entries = f.store.job_outbox(16, f.files.clock.clone()).await.unwrap();
   assert_ne!(entries, []);
   assert!(entries.iter().all(|entry| entry.event.id == event));
+  republish_across_close_retention(
+    &f,
+    &initial.job_id,
+    &event,
+    approval.deadline,
+    head,
+    version,
+  )
+  .await;
+}
+
+async fn republish_across_close_retention(
+  f: &Fixture,
+  owner: &Hex32,
+  event: &Hex32,
+  closed_at: u64,
+  head: SyncHead,
+  version: u64,
+) {
+  const RETENTION: u64 = 48 * 60 * 60;
+  let first_cutoff = closed_at + RETENTION;
+  f.files.clock.set(first_cutoff - 1);
+  let bound_before = f
+    .enqueue("follower bound before the original retention cutoff")
+    .await;
+  let first = f.claim_http(bound_before).await;
+  let expected_binding = JobStepReply::RequestBound {
+    owner_job_id: owner.clone(),
+    replay_event_id: Some(event.clone()),
+  };
+  assert_eq!(
+    ok::<JobStepReply>(&f.job_post(bound_before, "steps", &bind(&first, 3, 4)).await),
+    expected_binding,
+  );
+
+  // The first republish moved the body's retention 60 seconds past the
+  // original close cutoff. A sweep must preserve the representative here.
+  f.files.clock.set(first_cutoff + 1);
+  f.store.maintain_jobs(f.files.clock.clone()).await.unwrap();
+  let arrived_later = f
+    .enqueue("follower arriving after the original retention cutoff")
+    .await;
+  let second = f.claim_http(arrived_later).await;
+  assert_eq!(
+    ok::<JobStepReply>(
+      &f.job_post(arrived_later, "steps", &bind(&second, 3, 4))
+        .await
+    ),
+    expected_binding,
+  );
+  for (id, claim) in [(bound_before, first), (arrived_later, second)] {
+    register_authorization(f, id, &claim, head.clone(), version, None).await;
+    let republish = JobStep::Republish {
+      lease: lease(&claim),
+      response_event_id: event.clone(),
+    };
+    assert_eq!(
+      ok::<JobStepReply>(&f.job_post(id, "steps", &republish).await),
+      JobStepReply::Republished {
+        event_id: event.clone()
+      },
+    );
+    assert_eq!(f.outcome_http(id).await.state, JobOutcomeState::Closed);
+  }
+  let entries = f.store.job_outbox(16, f.files.clock.clone()).await.unwrap();
+  assert_ne!(entries, []);
+  assert!(entries.iter().all(|entry| entry.event.id == *event));
+  let responses: u64 = f
+    .main()
+    .query_row("SELECT count(*) FROM job_responses", [], |row| row.get(0))
+    .unwrap();
+  assert_eq!(responses, 1);
+
+  f.files.clock.set(first_cutoff + 1 + RETENTION);
+  f.store.maintain_jobs(f.files.clock.clone()).await.unwrap();
+  assert!(
+    f.store
+      .job_response(f.account, event.to_bytes(), f.files.clock.clone())
+      .await
+      .unwrap()
+      .is_none()
+  );
+  let retained: bool = f
+    .main()
+    .query_row(
+      "SELECT EXISTS(SELECT 1 FROM jobs WHERE id = ?1)",
+      [owner.to_bytes()],
+      |row| row.get(0),
+    )
+    .unwrap();
+  assert!(!retained);
 }
 
 #[tokio::test]

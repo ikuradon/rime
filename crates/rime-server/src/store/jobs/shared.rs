@@ -23,6 +23,14 @@ struct Binding {
   operation: Id,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct JobAuthorization {
+  id: Id,
+  head: SyncHead,
+  member_version: u64,
+  valid_before: Option<u64>,
+}
+
 impl Store {
   pub(crate) async fn bind_job_request(
     &self,
@@ -55,18 +63,23 @@ impl Store {
           return Err(JobError::Conflict);
         }
         db.check_authorization_head(&job, &head, member_version, valid_before, now)?;
+        let authorization_id: Id = random()?;
         db.main.execute(
-          "INSERT INTO job_authorizations VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+          "INSERT INTO job_authorizations
+           (job_id, lease_id, head_seq, head_hash, member_version, valid_before, authorization_id)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (job_id) DO UPDATE SET lease_id = excluded.lease_id,
            head_seq = excluded.head_seq, head_hash = excluded.head_hash,
-           member_version = excluded.member_version, valid_before = excluded.valid_before",
+           member_version = excluded.member_version, valid_before = excluded.valid_before,
+           authorization_id = excluded.authorization_id",
           params![
             job.id,
             lease.id,
             head.seq,
             head.hash.to_bytes(),
             member_version,
-            valid_before
+            valid_before,
+            authorization_id
           ],
         )?;
         Ok(JobStepReply::Authorized {})
@@ -406,29 +419,47 @@ impl Database {
     lease: LeaseRow,
     now: u64,
   ) -> JobResult<()> {
+    self.job_authorization(job, lease, now).map(|_| ())
+  }
+
+  pub(super) fn job_authorization(
+    &self,
+    job: &JobRow,
+    lease: LeaseRow,
+    now: u64,
+  ) -> JobResult<Option<JobAuthorization>> {
     if !job.shared {
-      return Ok(());
+      return Ok(None);
     }
-    let (head, version, valid_before) = self
+    let authorization = self
       .main
       .query_row(
-        "SELECT head_seq, head_hash, member_version, valid_before FROM job_authorizations
+        "SELECT head_seq, head_hash, member_version, valid_before, authorization_id
+         FROM job_authorizations
        WHERE job_id = ?1 AND lease_id = ?2",
         params![job.id, lease.id],
         |row| {
-          Ok((
-            SyncHead {
+          Ok(JobAuthorization {
+            id: row.get(4)?,
+            head: SyncHead {
               seq: row.get(0)?,
               hash: Hex32::from_bytes(&row.get::<_, Id>(1)?),
             },
-            row.get::<_, u64>(2)?,
-            row.get::<_, Option<u64>>(3)?,
-          ))
+            member_version: row.get(2)?,
+            valid_before: row.get(3)?,
+          })
         },
       )
       .optional()?
       .ok_or(JobError::Conflict)?;
-    self.check_authorization_head(job, &head, version, valid_before, now)
+    self.check_authorization_head(
+      job,
+      &authorization.head,
+      authorization.member_version,
+      authorization.valid_before,
+      now,
+    )?;
+    Ok(Some(authorization))
   }
 
   fn check_authorization_head(
