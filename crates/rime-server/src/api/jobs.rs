@@ -102,9 +102,18 @@ pub(super) async fn handle(
 pub(super) async fn outbound(api: &Api, key: Id, body: &[u8]) -> Result<Response, Failure> {
   let work = async {
     let request: StartOutboundRequest = parse(body)?;
+    let account = request.account_id.to_bytes();
+    let clock = api.clock.clone();
+    let job = api
+      .store
+      .reserve_http_outbound(key, request, hash(body), clock.clone())
+      .await?;
+    // An exact outbound retry is also a claim. Use the same stripe as
+    // completion so an active T1–T2 round cannot be mistaken for a crash.
+    let _operation = api.job_operations.lock(job).await;
     api
       .store
-      .start_outbound(key, request, hash(body), api.clock.clone())
+      .claim_http_outbound(job, account, key, clock)
       .await
   };
   work

@@ -36,36 +36,50 @@ impl Store {
       .await
   }
 
-  pub(crate) async fn start_outbound(
+  pub(crate) async fn reserve_http_outbound(
     &self,
     device: Id,
     request: StartOutboundRequest,
     body_hash: Id,
     clock: Arc<dyn Clock>,
+  ) -> JobResult<Id> {
+    self
+      .job_work(clock, move |db, now| {
+        db.reserve_http_outbound(device, &request, body_hash, now)
+      })
+      .await
+  }
+
+  pub(crate) async fn claim_http_outbound(
+    &self,
+    id: Id,
+    account: Id,
+    device: Id,
+    clock: Arc<dyn Clock>,
   ) -> JobResult<OutboundJob> {
     self
       .job_work(clock, move |db, now| {
-        db.start_outbound(device, &request, body_hash, now)
+        db.claim_http_outbound(id, account, device, now)
       })
       .await
   }
 }
 
 impl Database {
-  fn start_outbound(
+  fn reserve_http_outbound(
     &mut self,
     device: Id,
     request: &StartOutboundRequest,
     body_hash: Id,
     now: u64,
-  ) -> JobResult<OutboundJob> {
+  ) -> JobResult<Id> {
     let account = self.active_job_account(device, now)?;
     if request.account_id.to_bytes() != account {
       return Err(JobError::Forbidden);
     }
     let client = request.client_key.to_bytes();
     rime_core::PublicKey::from_bytes(client).map_err(|_| JobError::Invalid)?;
-    let signer_pair = self.active_job_pair(account, device, "signer", now)?;
+    self.active_job_pair(account, device, "signer", now)?;
     let signer: Id = self
       .main
       .query_row(
@@ -75,7 +89,7 @@ impl Database {
       )
       .optional()?
       .ok_or(JobError::Forbidden)?;
-    let id = self.reserve_outbound_job(
+    self.reserve_outbound_job(
       &OutboundJobInput {
         account,
         device,
@@ -86,14 +100,28 @@ impl Database {
         deadline: now.saturating_add(JOB_LIFETIME),
       },
       now,
-    )?;
+    )
+  }
+
+  fn claim_http_outbound(
+    &mut self,
+    id: Id,
+    account: Id,
+    device: Id,
+    now: u64,
+  ) -> JobResult<OutboundJob> {
+    self.check_job_device(account, device, now)?;
     let job = JobRow::load(&self.main, id, account)?;
+    if job.outbound_device != Some(device) {
+      return Err(JobError::NotFound);
+    }
     if job.closed(now) {
       return Err(JobError::Closed);
     }
     if job.fence != 0 && job.lease.is_none_or(|lease| lease.expires_at <= now) {
       return Err(JobError::LeaseLost);
     }
+    let signer_pair = self.active_job_pair(account, device, "signer", now)?;
     let claim = self.claim_job(
       id,
       account,
@@ -115,7 +143,7 @@ impl Database {
         fence: claim.lease.fence,
       },
     };
-    let signer_ecdh = self.job_ecdh_reply(&access, SignPurpose::Response, client, now)?;
+    let signer_ecdh = self.job_ecdh_reply(&access, SignPurpose::Response, job.client, now)?;
     let signer_commitment = self.generate_job_nonce(&access, SignPurpose::Response, now)?;
     Ok(OutboundJob {
       job_id: Hex32::from_bytes(&id),

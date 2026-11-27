@@ -1058,11 +1058,12 @@ async fn outbound_has_one_authenticated_owner_and_never_sends_push() {
     )
     .unwrap();
   }
-  let job: OutboundJob = ok(fixture.post("/v1/outbound", &request).await);
-  assert_eq!(
-    ok::<OutboundJob>(fixture.post("/v1/outbound", &request).await),
-    job
+  let (started, retried) = tokio::join!(
+    fixture.post("/v1/outbound", &request),
+    fixture.post("/v1/outbound", &request),
   );
+  let job: OutboundJob = ok(started);
+  assert_eq!(ok::<OutboundJob>(retried), job);
   let path = |action| format!("/v1/jobs/{}/{action}", job.job_id.as_str());
   failure(
     fixture.post_as(&second, &path("claim"), &json!({})).await,
