@@ -1,5 +1,6 @@
 //! HTTP endpoints for discovery, accounts, enrollment, and devices.
 
+mod audit;
 mod cors;
 mod enrollment;
 mod error;
@@ -31,7 +32,7 @@ use crate::{
   nip46::JobRelays,
   ports::PushSender,
   push::PushDestinations,
-  store::{AccountInput, Clock, CreateLimits, Device, Operation, Store, hash},
+  store::{AccountInput, Clock, CreateLimits, Device, Id, Operation, Store, hash},
 };
 
 use self::error::Failure;
@@ -267,6 +268,11 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
       .map(|response| Json(response).into_response())
       .map_err(Failure::from);
   }
+  if parts.method == Method::GET
+    && let Some(cursor) = target.strip_prefix("/v1/security-changes/after/")
+  {
+    return audit::page(&api, key, cursor.to_owned(), now).await;
+  }
   if let Some(route) = enrollment::route(&parts.method, target, &body, &api.origin)? {
     return enrollment::handle(&api, key, route).await;
   }
@@ -282,6 +288,10 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   if let Some(route) = sessions::route(&parts.method, target, &body)? {
     return sessions::handle(&api, key, route).await;
   }
+  unmatched_route(&api, key, now).await
+}
+
+async fn unmatched_route(api: &Api, key: Id, now: u64) -> Result<Response, Failure> {
   let device = api
     .store
     .run(move |db| db.device(&key, now))

@@ -292,6 +292,7 @@ const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (300, include_str!("migrations/0300-local.sql")),
   (600, include_str!("migrations/0600-local.sql")),
   (601, include_str!("migrations/0601-local.sql")),
+  (603, include_str!("migrations/0603-local.sql")),
 ];
 
 impl Database {

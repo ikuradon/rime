@@ -22,6 +22,7 @@ export type * from "./encoding.ts";
 export * from "./error.ts";
 export * from "./server.ts";
 export * from "./account.ts";
+export * from "./audit.ts";
 export * from "./pairing.ts";
 export * from "./enrollment.ts";
 export * from "./event.ts";

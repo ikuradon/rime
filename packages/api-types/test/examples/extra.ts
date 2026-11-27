@@ -1,11 +1,40 @@
 // Further positive forms (`<Type>.<case>.json`): contract states the maximal form cannot show.
 import type * as api from "../../src/index.ts";
 
-import { approval, blob, id, k2, k3, lease, pair, sig, unsigned } from "./common.ts";
+import {
+  approval,
+  blob,
+  id,
+  k2,
+  k3,
+  lease,
+  pair,
+  securityCursor,
+  securityFact,
+  securityGap,
+  sig,
+  unsigned,
+} from "./common.ts";
 import { single } from "./single.ts";
 
 /** Further positive forms of a type, as `<Type>.<case>.json`. */
 export const extra = {
+  "SecurityChange.system_actor": {
+    ...securityFact,
+    event_kind: "device_revoked",
+    actor: null,
+  } satisfies api.SecurityChange,
+  SecurityChanges: {
+    entries: [securityFact, securityGap],
+    end_cursor: securityCursor,
+    end_seq: 6,
+    oldest_available_seq: 4,
+  } satisfies api.SecurityChanges,
+  "SecurityChanges.minimal": {
+    entries: [],
+    end_cursor: securityCursor,
+    end_seq: 0,
+  } satisfies api.SecurityChanges,
   // Maximal shape for §11. Real callers send one mode at a time.
   JobClaimRequest: { restart: lease, approval_fence: lease.fence } satisfies api.JobClaimRequest,
   "JobClaimRequest.minimal": {} satisfies api.JobClaimRequest,

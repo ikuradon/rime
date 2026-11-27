@@ -32,3 +32,20 @@ export const request: api.NostrEvent = {
   sig,
 };
 export const sealed: api.SealedBox = { v: 1, sender_key: k1, ciphertext: blob };
+
+export const securityCursor: api.SecurityCursor = "ab".repeat(40);
+export const securityFact = {
+  kind: "fact",
+  seq: 4,
+  source_id: id,
+  event_kind: "device_added",
+  occurred_at: 1_790_000_000,
+  actor: k1,
+  target: k2,
+} as const satisfies api.SecurityChange;
+export const securityGap = {
+  kind: "gap",
+  from_seq: 5,
+  through_seq: 6,
+  reason: "unresolved_restore",
+} as const satisfies api.SecurityChange;

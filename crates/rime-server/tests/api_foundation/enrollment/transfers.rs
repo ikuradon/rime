@@ -797,3 +797,44 @@ async fn old_owner_without_an_active_device_has_no_wait() {
   assert_eq!(phase(&files, &attempt.old_a), "closed");
   assert_eq!(phase(&files, &attempt.new_a), "active");
 }
+
+#[tokio::test]
+async fn audit_feed_projects_each_transfer_side_and_keeps_retries_at_the_same_position() {
+  use super::audit::page;
+  use rime_api::{SecurityChange, SecurityEventKind};
+
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let attempt = Attempt::prepare(&app, true).await;
+  attempt.ready(&app).await;
+  let (b, pair) = dkg(&app, &attempt.new, KeyPurpose::Signer).await;
+  activate(&app, &attempt.new, &b, &pair).await;
+  let ticket: TakeoverTicket = ok(&attempt.submit(&app, &attempt.takeover).await);
+  let before = page(&app, &attempt.old, "0", NOW).await;
+  let now = ticket.transfer.effective_at;
+  files.clock.set(now);
+  assert_eq!(
+    attempt.complete(&app, now).await.state,
+    TransferState::Completed
+  );
+  let out = page(&app, &attempt.old, before.end_cursor.as_str(), now).await;
+  let incoming = page(&app, &attempt.new, "0", now).await;
+  assert!(matches!(&out.entries[..], [SecurityChange::Fact {
+    event_kind: SecurityEventKind::TransferOut, actor: None, target, occurred_at, ..
+  }] if *target == ticket.transfer.user_key && *occurred_at == now));
+  assert!(matches!(&incoming.entries[..],
+    [SecurityChange::Fact {
+       event_kind: SecurityEventKind::TransferIn, actor: Some(actor), target, occurred_at, ..
+     }, SecurityChange::Fact { event_kind: SecurityEventKind::DeviceAdded, .. }]
+     if *actor == key_id(&attempt.new) && *target == ticket.transfer.user_key && *occurred_at == now
+  ));
+  assert_eq!(
+    attempt.complete(&app, now).await.state,
+    TransferState::Completed
+  );
+  assert_eq!(
+    page(&app, &attempt.old, before.end_cursor.as_str(), now).await,
+    out
+  );
+  assert_eq!(page(&app, &attempt.new, "0", now).await, incoming);
+}

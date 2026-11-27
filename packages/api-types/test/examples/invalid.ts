@@ -2,7 +2,8 @@
 // accepts the value.
 import type * as api from "../../src/index.ts";
 
-import { id, k1, lease, unsigned } from "./common.ts";
+import { id, k1, lease, securityFact, securityGap, unsigned } from "./common.ts";
+import { extra } from "./extra.ts";
 import { minimal, single } from "./single.ts";
 
 // @ts-expect-error -- `null` for an optional field (senders omit it)
@@ -64,7 +65,27 @@ const fullUserEvent: api.JobStep = oldSignStep;
 // @ts-expect-error -- `begin` must name the row generation
 const bareBegin: api.JobCompletion = { ...single.JobCompletion, session: { begin: {} } };
 
+const { actor: _actor, ...factWithoutActor } = securityFact;
+// @ts-expect-error -- system actions must explicitly encode a null actor
+const omittedActor: api.SecurityChange = factWithoutActor;
+// @ts-expect-error -- the raw operation identifier must never be exposed
+const extraOperation: api.SecurityChange = { ...securityFact, operation: id };
+// @ts-expect-error -- missing outcomes only use the known reasons
+const unknownGap: api.SecurityChange = { ...securityGap, reason: "unknown" };
+// @ts-expect-error -- use the fact/gap tag, even when the event kind is known
+const oldFactTag: api.SecurityChange = { ...securityFact, kind: "device_added" };
+const nullOldest: api.SecurityChanges = {
+  ...extra["SecurityChanges.minimal"],
+  // @ts-expect-error -- the optional sequence is omitted or a number
+  oldest_available_seq: null,
+};
+
 export const invalid = {
+  "SecurityChange.omitted_actor": omittedActor,
+  "SecurityChange.extra_operation": extraOperation,
+  "SecurityChange.unknown_gap": unknownGap,
+  "SecurityChange.old_fact_tag": oldFactTag,
+  "SecurityChanges.null_oldest": nullOldest,
   "JobClaimRequest.null_restart": nullRestart,
   "JobClaimRequest.null_approval_fence": nullApprovalFence,
   "AppendSyncRecord.null_suppress_push": nullSuppressPush,

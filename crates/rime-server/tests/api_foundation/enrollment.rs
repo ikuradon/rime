@@ -25,6 +25,8 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::*;
 
+#[path = "enrollment/audit.rs"]
+mod audit;
 #[path = "enrollment/kits.rs"]
 mod kits;
 #[path = "enrollment/push.rs"]

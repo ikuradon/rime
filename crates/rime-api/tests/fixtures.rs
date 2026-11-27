@@ -27,9 +27,10 @@ use rime_api::{
   JobCompleted, JobCompletion, JobOutcome, JobOutcomeState, JobRelease, JobStep, JobStepReply,
   KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingInvite, PendingEnrollments,
   PublishEpoch, PushMessage, PutPushSubscription, Registration, RevocationNotice,
-  RevokeDeviceResponse, ServerInfo, SessionEnd, StartEnrollmentRequest, StartOutboundRequest,
-  StartSessionRequest, SyncEntry, SyncKeyWraps, SyncRecords, TakeoverRequest, TakeoverTicket,
-  TransferList, TransferState,
+  RevokeDeviceResponse, SecurityChange, SecurityChanges, SecurityEventKind, SecurityGapReason,
+  ServerInfo, SessionEnd, StartEnrollmentRequest, StartOutboundRequest, StartSessionRequest,
+  SyncEntry, SyncKeyWraps, SyncRecords, TakeoverRequest, TakeoverTicket, TransferList,
+  TransferState,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -192,6 +193,7 @@ fn singles(c: &mut Checker) {
   c.parse::<JobStep>("JobStep.authorize_minimal.json");
   c.parse::<JobStepReply>("JobStepReply.request_bound_minimal.json");
   c.both::<AppendSyncRecord>("AppendSyncRecord");
+  c.both::<SecurityChanges>("SecurityChanges");
   c.single::<SyncRecords>("SyncRecords");
   c.single::<SyncKeyWraps>("SyncKeyWraps");
   c.both::<JobCompletion>("JobCompletion");
@@ -266,6 +268,12 @@ fn unions(c: &mut Checker) {
     Checkpoint => "checkpoint",
   });
   c.union("SyncEntry", tags, tag_of);
+  let (tags, tag_of) = variants!(SecurityChange {
+    Fact => "fact",
+    Gap => "gap",
+  });
+  c.union("SecurityChange", tags, tag_of);
+  c.parse::<SecurityChange>("SecurityChange.system_actor.json");
   let (tags, tag_of) = variants!(PushMessage {
     Job => "job",
     Enrollment => "enrollment",
@@ -277,6 +285,23 @@ fn unions(c: &mut Checker) {
 }
 
 fn enums(c: &mut Checker) {
+  c.all(
+    "SecurityEventKind",
+    &every!(SecurityEventKind {
+      DeviceAdded,
+      DeviceRevoked,
+      KeyImported,
+      TransferIn,
+      TransferOut
+    }),
+  );
+  c.all(
+    "SecurityGapReason",
+    &every!(SecurityGapReason {
+      Retention,
+      UnresolvedRestore
+    }),
+  );
   c.all(
     "DeviceState",
     &every!(DeviceState {
@@ -380,6 +405,8 @@ fn every_invalid_fixture_is_refused() {
     let ok = match ty {
       "CreateAccountRequest" => refused::<CreateAccountRequest>(&text),
       "CreateAccountResponse" => refused::<CreateAccountResponse>(&text),
+      "SecurityChange" => refused::<SecurityChange>(&text),
+      "SecurityChanges" => refused::<SecurityChanges>(&text),
       "ServerInfo" => refused::<ServerInfo>(&text),
       "AppendSyncRecord" => refused::<AppendSyncRecord>(&text),
       "JobClaimRequest" => refused::<JobClaimRequest>(&text),

@@ -482,12 +482,14 @@ impl Database {
     rewrap(&mut self.main, &self.keys, RECORDS)?;
     #[cfg(test)]
     self.at("key_main_rewrapped");
-    rewrap(&mut self.local, &self.keys, NONCES)
+    rewrap(&mut self.local, &self.keys, NONCES)?;
+    rewrap(&mut self.local, &self.keys, super::audit::CURSOR_KEYS)
   }
 
   pub(super) fn retire_keys(&mut self, now: u64) -> Result<usize> {
     require_current(&self.main, &self.keys, RECORDS)?;
     require_current(&self.local, &self.keys, NONCES)?;
+    require_current(&self.local, &self.keys, super::audit::CURSOR_KEYS)?;
     self.keys.retire(now)
   }
 }

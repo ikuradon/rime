@@ -12,6 +12,8 @@ import {
   pair,
   point,
   sealed,
+  securityFact,
+  securityGap,
   sig,
   unsigned,
 } from "./common.ts";
@@ -25,6 +27,10 @@ type Variants<U, K extends keyof U> = {
 type All<E extends string> = Record<E, true>;
 
 export const unions = {
+  SecurityChange: {
+    fact: securityFact,
+    gap: securityGap,
+  } satisfies Variants<api.SecurityChange, "kind">,
   StartEnrollmentRequest: {
     // The spec is carried as `spec`; one file is enough for the wrapper.
     with_op_id: { op_id: id, spec: { kind: "dkg", purpose: "user" } },
@@ -181,6 +187,17 @@ export const unions = {
 };
 
 export const enums = {
+  SecurityEventKind: {
+    device_added: true,
+    device_revoked: true,
+    key_imported: true,
+    transfer_in: true,
+    transfer_out: true,
+  } satisfies Record<api.SecurityEventKind, true>,
+  SecurityGapReason: {
+    retention: true,
+    unresolved_restore: true,
+  } satisfies Record<api.SecurityGapReason, true>,
   ErrorCode: {
     bad_request: true,
     unauthorized: true,
