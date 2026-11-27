@@ -116,6 +116,59 @@ fn nonce_count(f: &Fixture) -> u64 {
     .unwrap()
 }
 
+#[tokio::test]
+async fn blocked_connect_completion_can_retry_with_an_error_response() {
+  let f = Fixture::new().await;
+  let id = f.enqueue("approval awaiting signature").await;
+  let claim = f.claim_http(id).await;
+  let block = rime_api::EndSessionRequest {
+    account_id: Hex32::from_bytes(&f.account),
+    client_key: Hex32::from_bytes(&f.client_id()),
+    op_id: Hex32::from_bytes(&random()),
+    end: SessionEnd::Block,
+    expected_generation: 0,
+  };
+  let result: rime_api::ClientSession = ok(
+    &signed_at(
+      &f.app,
+      &f.device,
+      "POST",
+      "/v1/sessions/end",
+      serde_json::to_vec(&block).unwrap(),
+      NOW,
+    )
+    .await,
+  );
+  assert_eq!(result.state, ClientState::Blocked);
+
+  let mut denied = f.completion(&claim);
+  denied.session = Some(SessionUpdate {
+    begin: Some(SessionBegin {
+      client_generation: claim.client_generation,
+    }),
+    end: None,
+    relays: None,
+  });
+  let before = nonce_count(&f);
+  failure(
+    &f.job_post(id, "complete", &denied).await,
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
+  assert_eq!(nonce_count(&f), before);
+  assert_eq!(
+    f.store.job_outbox(10, f.files.clock.clone()).await.unwrap(),
+    []
+  );
+  let completed: JobCompleted = ok(&f.job_post(id, "complete", &f.completion(&claim)).await);
+  assert_eq!(
+    f.store.job_outbox(10, f.files.clock.clone()).await.unwrap()[0]
+      .event
+      .id,
+    completed.event_id,
+  );
+}
+
 fn decode_partial(peer: PublicKey, value: &B64) -> EcdhPartial {
   EcdhPartial::from_bytes(peer, &URL_SAFE_NO_PAD.decode(value.as_str()).unwrap()).unwrap()
 }

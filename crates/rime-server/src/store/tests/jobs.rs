@@ -1,4 +1,4 @@
-use rime_api::LeaseRef;
+use rime_api::{LeaseRef, PushMessage};
 use rime_core::Zeroizing;
 use std::time::Instant;
 
@@ -84,6 +84,101 @@ fn intent(round: Id) -> SignIntent {
     event: [75; 32],
     body_hash: [76; 32],
   }
+}
+
+struct At(u64);
+
+impl Clock for At {
+  fn now(&self) -> u64 {
+    self.0
+  }
+}
+
+const OTHER: Id = [13; 32];
+
+async fn lease_for_push_test(store: &Store, owner: Id, expires: u64) {
+  store.run(move |db| {
+    db.main.execute(
+      "UPDATE jobs SET state = 'leased', fence = 1, lease_id = ?1, device_key = ?2,
+       signer_pair = ?3, lease_expires_at = ?4, client_generation = 0, sync_head = 0, next_push_at = NULL
+       WHERE id = ?5",
+      params![LEASE, owner, PAIR, expires, JOB],
+    )?;
+    Ok(())
+  }).await.unwrap();
+}
+
+#[tokio::test]
+async fn release_expiry_and_effective_revocation_requeue_push_with_device_cooldowns() {
+  let files = Files::new();
+  let store = Store::open(&files.directory(), &files.key()).unwrap();
+  store
+    .run(|db| {
+      fixture(db);
+      db.main.execute(
+        "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+       VALUES (?1, ?2, 'other browser', ?3, 0, 'active')",
+        params![OTHER, TARGET, NOW],
+      )?;
+      for key in [DEVICE, OTHER] {
+        db.main
+          .execute("INSERT INTO push_subscriptions VALUES (?1, 1)", [key])?;
+        db.main.execute(
+          "INSERT INTO sealed_records VALUES (?1, 'device-push', X'')",
+          [key],
+        )?;
+      }
+      db.main.execute(
+        "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, next_push_at)
+       VALUES (?1, ?2, ?3, ?4, X'', ?5, ?6)",
+        params![JOB, TARGET, SIGNER, CLIENT, NOW + 120, NOW],
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let take = |offset| store.take_job_pushes(16, Arc::new(At(NOW + offset)));
+  assert_eq!(take(0).await.unwrap().len(), 2);
+  lease_for_push_test(&store, DEVICE, NOW + 30).await;
+  store
+    .release_job(access(), Arc::new(At(NOW + 1)))
+    .await
+    .unwrap();
+  assert_eq!(take(14).await.unwrap(), []);
+  assert_eq!(take(15).await.unwrap().len(), 2);
+
+  lease_for_push_test(&store, DEVICE, NOW + 31).await;
+  assert_eq!(take(30).await.unwrap(), []);
+  store.maintain_jobs(Arc::new(At(NOW + 31))).await.unwrap();
+  assert_eq!(take(31).await.unwrap().len(), 2);
+
+  lease_for_push_test(&store, OTHER, NOW + 100).await;
+  store
+    .run(|db| {
+      db.main.execute(
+        "UPDATE devices SET state = 'revocation_pending', revocation_at = ?1 WHERE device_key = ?2",
+        params![NOW + 46, OTHER],
+      )?;
+      db.main.execute(
+        "DELETE FROM sealed_records WHERE id = ?1 AND purpose = 'device-push'",
+        [OTHER],
+      )?;
+      db.maintain_enrollment_state(NOW + 46)?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  assert_eq!(
+    take(46).await.unwrap(),
+    [(
+      Hex32::from_bytes(&DEVICE),
+      PushMessage::Job {
+        job_id: Hex32::from_bytes(&JOB),
+        account_id: Hex32::from_bytes(&TARGET),
+        deadline: NOW + 120,
+      }
+    )],
+  );
 }
 
 pub(super) fn crash_after_job_t1(db: &mut Database, round: Id) {

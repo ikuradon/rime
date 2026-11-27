@@ -259,10 +259,11 @@ async fn complete(
   let device = DeviceSignature::decode(&request.device_commitment, &request.signature_share)?;
   let round = match api
     .store
-    .start_job_signature(
+    .start_response_signature(
       access.clone(),
-      JobSignTarget::Response(event.clone()),
+      event.clone(),
       body_hash,
+      request.session.clone(),
       clock.clone(),
     )
     .await?
@@ -297,7 +298,7 @@ async fn complete(
   Ok(Json(done).into_response())
 }
 
-fn job_failure(error: JobError, now: u64) -> Failure {
+pub(super) fn job_failure(error: JobError, now: u64) -> Failure {
   let retry = |until: u64| Some(until.saturating_sub(now).saturating_mul(1000));
   match error {
     JobError::Unauthorized => ErrorCode::Unauthorized.into(),
@@ -309,6 +310,7 @@ fn job_failure(error: JobError, now: u64) -> Failure {
     JobError::Conflict => ErrorCode::Conflict.into(),
     JobError::Invalid => ErrorCode::BadRequest.into(),
     JobError::RateLimited(until) => (ErrorCode::RateLimited, retry(until)).into(),
+    JobError::SessionLimit => ErrorCode::RateLimited.into(),
     JobError::Unavailable => ErrorCode::Unavailable.into(),
     JobError::Storage(error) => Failure::store(error),
   }

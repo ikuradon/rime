@@ -7,9 +7,11 @@ use rime_core::{PublicKey, SignedEvent, UnsignedEvent};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::{
-  Clock, CounterKind, Database, Id, JobAccess, JobError, JobResult, JobRow, LeaseRow, RETENTION,
-  SigningTicket, Store, drop_rounds, merge_relays, recipient,
+  Clock, CounterKind, Database, Id, JobAccess, JobError, JobResult, JobRow, LeaseRow,
+  MAX_REQUEST_RELAYS, RETENTION, SigningTicket, Store, drop_rounds, merge_relays, recipient,
 };
+
+use crate::store::sessions::{SessionRow, session, write_session};
 
 const OUTBOX_GRACE: u64 = 10 * 60;
 
@@ -35,30 +37,8 @@ pub struct OutboxEntry {
   pub relay: String,
   /// Give up at this time.
   pub expires_at: u64,
+  pub(crate) built_in: bool,
   delivery_id: Id,
-}
-
-pub(super) struct SessionRow {
-  pub(super) generation: u64,
-  pub(super) state: String,
-  relays: Option<Vec<u8>>,
-  changed_at: u64,
-  changed_by: Id,
-}
-
-pub(super) fn session(
-  main: &Connection,
-  signer: Id,
-  client: Id,
-) -> rusqlite::Result<Option<SessionRow>> {
-  main.query_row(
-    "SELECT generation, state, relays, changed_at, changed_by FROM job_client_sessions WHERE signer_key = ?1 AND client_key = ?2",
-    params![signer, client],
-    |r| Ok(SessionRow {
-      generation: r.get(0)?, state: r.get(1)?, relays: r.get(2)?,
-      changed_at: r.get(3)?, changed_by: r.get(4)?,
-    }),
-  ).optional()
 }
 
 impl Store {
@@ -182,7 +162,32 @@ impl Store {
   /// Rejects restore mode or storage failure.
   pub async fn job_outbox(&self, limit: u32, clock: Arc<dyn Clock>) -> JobResult<Vec<OutboxEntry>> {
     self
-      .job_work(clock, move |db, now| db.job_outbox(limit, now))
+      .job_work(clock, move |db, now| db.job_outbox(limit, now, false))
+      .await
+  }
+
+  pub(crate) async fn take_job_outbox(
+    &self,
+    limit: u32,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<Vec<OutboxEntry>> {
+    self
+      .job_work(clock, move |db, now| {
+        let entries = db.job_outbox(limit, now, true)?;
+        let tx = db.main.transaction()?;
+        for entry in &entries {
+          tx.execute(
+            "UPDATE job_outbox SET next_attempt_at = ?1 WHERE event_id = ?2 AND relay = ?3",
+            params![
+              now.saturating_add(15),
+              entry.event.id.to_bytes(),
+              entry.relay
+            ],
+          )?;
+        }
+        tx.commit()?;
+        Ok(entries)
+      })
       .await
   }
 
@@ -254,20 +259,35 @@ impl Database {
     now: u64,
   ) -> JobResult<JobCompleted> {
     validate_response(job, &input.event)?;
+    merge_relays(&mut input.relays, [], rime_api::MAX_PREPARE_RELAYS)?;
+    let max_destinations = MAX_REQUEST_RELAYS + 2 * rime_api::MAX_PREPARE_RELAYS;
     if let Some(request) = &job.request {
       let request: rime_api::Nip46Request = serde_json::from_slice(request)?;
-      merge_relays(&mut input.relays, request.relays);
+      merge_relays(&mut input.relays, request.relays, max_destinations)?;
     }
     let previous = session(&self.main, job.signer, job.client)?;
     if let Some(relays) = previous.as_ref().and_then(|r| r.relays.as_ref()) {
       merge_relays(
         &mut input.relays,
         serde_json::from_slice::<Vec<String>>(relays)?,
-      );
+        max_destinations,
+      )?;
+    }
+    let observed_built_in: Option<String> = self.main.query_row(
+      "SELECT built_in_relay FROM jobs WHERE id = ?1",
+      [job.id],
+      |row| row.get(0),
+    )?;
+    let built_in_relay = observed_built_in
+      .as_deref()
+      .or(self.job_built_in_relay.as_deref());
+    if let Some(relay) = built_in_relay {
+      merge_relays(&mut input.relays, [relay.to_owned()], max_destinations)?;
     }
     let event = input.event.id.to_bytes();
+    self.check_job_signer(job.account, job.signer)?;
     let tx = self.main.transaction()?;
-    let session_applied = update_session(
+    let changed_session = update_session(
       &tx,
       job,
       lease,
@@ -275,14 +295,24 @@ impl Database {
       input.session.as_ref(),
       now,
     )?;
-    save_response(&tx, job, &input, now)?;
+    save_response(&tx, job, &input, built_in_relay, now)?;
     drop_rounds(&tx, &lease.id)?;
+    tx.execute("DELETE FROM job_push_attempts WHERE job_id = ?1", [job.id])?;
     tx.execute(
       "UPDATE jobs SET state = 'completed', response_id = ?1, completion_hash = ?2, closed_at = ?3,
         session_applied = ?4, next_push_at = NULL WHERE id = ?5",
-      params![event, input.body_hash, now, session_applied, job.id],
+      params![
+        event,
+        input.body_hash,
+        now,
+        changed_session.is_some(),
+        job.id
+      ],
     )?;
     tx.commit()?;
+    if let Some(record) = changed_session {
+      self.known.apply(&record);
+    }
     self.prune_job_nonces(lease.id)?;
     Ok(JobCompleted {
       event_id: input.event.id,
@@ -308,40 +338,27 @@ impl Database {
     self.check_job_signer(account, signer)?;
     session(&self.main, signer, client)?
       .map(|row| {
-        let state = match row.state.as_str() {
-          "known" => ClientState::Known,
-          "logged_out" => ClientState::LoggedOut,
-          "blocked" => ClientState::Blocked,
-          _ => return Err(JobError::Storage(anyhow::anyhow!("invalid session state"))),
-        };
-        Ok((
-          ClientSession {
-            client_key: Hex32::from_bytes(&client),
-            signer_key: Hex32::from_bytes(&signer),
-            state,
-            generation: row.generation,
-            updated_at: row.changed_at,
-            updated_by: Hex32::from_bytes(&row.changed_by),
-          },
-          row
-            .relays
-            .as_deref()
-            .map(serde_json::from_slice)
-            .transpose()?,
-        ))
+        let relays = row
+          .relays
+          .as_deref()
+          .map(serde_json::from_slice)
+          .transpose()?;
+        Ok((row.record, relays))
       })
       .transpose()
   }
 
-  fn job_outbox(&self, limit: u32, now: u64) -> JobResult<Vec<OutboxEntry>> {
+  fn job_outbox(&self, limit: u32, now: u64, due_only: bool) -> JobResult<Vec<OutboxEntry>> {
     if self.in_safe_mode() {
       return Err(JobError::Unavailable);
     }
     let mut statement = self.main.prepare(
-      "SELECT r.account_id, r.event, o.relay, o.expires_at, o.delivery_id FROM job_outbox o
-       JOIN job_responses r USING (event_id) WHERE o.expires_at > ?1 ORDER BY o.expires_at, o.event_id, o.relay"
+      "SELECT r.account_id, r.event, o.relay, o.expires_at, o.delivery_id, o.built_in FROM job_outbox o
+       JOIN job_responses r USING (event_id)
+       WHERE o.expires_at > ?1 AND (NOT ?2 OR o.next_attempt_at <= ?1)
+       ORDER BY o.next_attempt_at, o.expires_at, o.event_id, o.relay",
     )?;
-    let mut rows = statement.query([now])?;
+    let mut rows = statement.query(params![now, due_only])?;
     let mut entries = Vec::new();
     while entries.len() < limit as usize {
       let Some(row) = rows.next()? else { break };
@@ -353,6 +370,7 @@ impl Database {
             relay: row.get(2)?,
             expires_at: row.get(3)?,
             delivery_id: row.get(4)?,
+            built_in: row.get(5)?,
           });
         }
         Err(JobError::Unavailable) => {}
@@ -366,8 +384,10 @@ impl Database {
     if self.in_safe_mode() {
       return Err(JobError::Unavailable);
     }
-    if self.needs_tombstone_retry {
-      self.retry_tombstones()?;
+    if self.needs_tombstone_retry && self.retry_tombstones().is_err() {
+      // The local tombstone still fences the affected authority. Other jobs
+      // must continue expiring and requeuing while main catches up.
+      tracing::debug!("job maintenance could not reapply a pending tombstone");
     }
     let jobs = self
       .main
@@ -388,7 +408,7 @@ impl Database {
     }
     let cutoff = now.checked_sub(RETENTION);
     let tx = self.main.transaction()?;
-    tx.execute("DELETE FROM job_outbox WHERE expires_at <= ?1", [now])?;
+    let expired_deliveries = tx.execute("DELETE FROM job_outbox WHERE expires_at <= ?1", [now])?;
     tx.execute(
       "DELETE FROM job_responses WHERE retain_until <= ?1
       AND NOT EXISTS (SELECT 1 FROM job_outbox o WHERE o.event_id = job_responses.event_id)",
@@ -397,6 +417,10 @@ impl Database {
     tx.execute("DELETE FROM jobs WHERE closed_at <= ?1", [cutoff])?;
     tx.execute("DELETE FROM job_ecdh_uses WHERE used_at <= ?1", [cutoff])?;
     tx.commit()?;
+    if expired_deliveries > 0 {
+      tracing::warn!(expired_deliveries, "NIP-46 response deliveries expired");
+    }
+    self.prune_logged_out(now)?;
     Ok(())
   }
 }
@@ -423,7 +447,13 @@ fn validate_response(job: &JobRow, response: &NostrEvent) -> JobResult<()> {
   .map_err(|_| JobError::Invalid)
 }
 
-fn save_response(tx: &Connection, job: &JobRow, input: &Completion, now: u64) -> JobResult<()> {
+fn save_response(
+  tx: &Connection,
+  job: &JobRow,
+  input: &Completion,
+  built_in_relay: Option<&str>,
+  now: u64,
+) -> JobResult<()> {
   let bytes = serde_json::to_vec(&input.event)?;
   let id = input.event.id.to_bytes();
   let expires = job
@@ -443,10 +473,26 @@ fn save_response(tx: &Connection, job: &JobRow, input: &Completion, now: u64) ->
   let delivery_id: Id = super::random()?;
   for relay in &input.relays {
     tx.execute(
-      "INSERT INTO job_outbox (event_id, relay, expires_at, delivery_id) VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT (event_id, relay) DO UPDATE SET expires_at = max(job_outbox.expires_at, excluded.expires_at), delivery_id = excluded.delivery_id",
-      params![id, relay, expires, delivery_id],
+      "INSERT INTO job_outbox (event_id, relay, expires_at, delivery_id, built_in) VALUES (?1, ?2, ?3, ?4, ?5)
+       ON CONFLICT (event_id, relay) DO UPDATE SET expires_at = max(job_outbox.expires_at, excluded.expires_at),
+         delivery_id = excluded.delivery_id, next_attempt_at = 0, built_in = max(job_outbox.built_in, excluded.built_in)",
+      params![id, relay, expires, delivery_id, built_in_relay == Some(relay.as_str())],
     )?;
+  }
+  Ok(())
+}
+
+pub(super) fn check_session_begin(
+  lease: LeaseRow,
+  previous: Option<&SessionRow>,
+  update: Option<&SessionUpdate>,
+) -> JobResult<()> {
+  if let Some(begin) = update.and_then(|update| update.begin.as_ref())
+    && (lease.client_generation != begin.client_generation
+      || previous.map_or(0, |row| row.record.generation) != begin.client_generation
+      || previous.is_some_and(|row| row.record.state == ClientState::Blocked))
+  {
+    return Err(JobError::Conflict);
   }
   Ok(())
 }
@@ -458,47 +504,49 @@ fn update_session(
   previous: Option<&SessionRow>,
   update: Option<&SessionUpdate>,
   now: u64,
-) -> JobResult<bool> {
+) -> JobResult<Option<ClientSession>> {
   let Some(update) = update else {
-    return Ok(false);
+    return Ok(None);
   };
   update.check_consistent().map_err(|_| JobError::Invalid)?;
-  let generation = previous.map_or(0, |r| r.generation);
-  let old_state = previous.map_or("logged_out", |r| r.state.as_str());
-  let state = if let Some(begin) = &update.begin {
-    if begin.client_generation != lease.client_generation
-      || generation != begin.client_generation
-      || old_state == "blocked"
-    {
-      return Err(JobError::Conflict);
-    }
-    "known"
-  } else if let Some(end) = update.end {
-    match end {
-      SessionEnd::Logout if old_state == "blocked" => return Ok(false),
-      SessionEnd::Logout => "logged_out",
-      SessionEnd::Block => "blocked",
-    }
-  } else if update.relays.is_none() {
-    return Ok(false);
-  } else if old_state == "blocked" {
-    return Err(JobError::Conflict);
+  check_session_begin(lease, previous, Some(update))?;
+  let old_state = previous.map_or(ClientState::LoggedOut, |row| row.record.state);
+  let state = if update.begin.is_some() {
+    ClientState::Known
   } else {
-    old_state
+    match update.end {
+      Some(SessionEnd::Logout) if old_state == ClientState::Blocked => return Ok(None),
+      Some(SessionEnd::Logout) => ClientState::LoggedOut,
+      Some(SessionEnd::Block) => ClientState::Blocked,
+      None if update.relays.is_none() => return Ok(None),
+      None if old_state == ClientState::Blocked => return Err(JobError::Conflict),
+      None => old_state,
+    }
   };
+  if state == old_state && update.relays.is_none() {
+    return Ok(None);
+  }
   let relays = if update.end.is_some() {
     None
   } else if let Some(relays) = &update.relays {
+    if relays.len() > rime_api::MAX_PREPARE_RELAYS {
+      return Err(JobError::Invalid);
+    }
     Some(serde_json::to_vec(relays)?)
   } else {
-    previous.and_then(|r| r.relays.clone())
+    previous.and_then(|row| row.relays.clone())
   };
-  let generation = generation.checked_add(1).ok_or(JobError::Conflict)?;
-  tx.execute(
-    "INSERT INTO job_client_sessions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-     ON CONFLICT (signer_key, client_key) DO UPDATE SET generation = excluded.generation,
-     state = excluded.state, relays = excluded.relays, changed_by = excluded.changed_by, changed_at = excluded.changed_at",
-    params![job.signer, job.client, generation, state, relays, lease.device, now],
-  )?;
-  Ok(true)
+  let record = ClientSession {
+    signer_key: Hex32::from_bytes(&job.signer),
+    client_key: Hex32::from_bytes(&job.client),
+    generation: previous
+      .map_or(0, |row| row.record.generation)
+      .checked_add(1)
+      .ok_or(JobError::Conflict)?,
+    state,
+    updated_at: now,
+    updated_by: Hex32::from_bytes(&lease.device),
+  };
+  write_session(tx, &record, previous, relays.as_deref())?;
+  Ok(Some(record))
 }

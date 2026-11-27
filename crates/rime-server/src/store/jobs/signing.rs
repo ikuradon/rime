@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rime_api::{B64, Hex32, Hex64, JobCompleted, UserSignature};
+use rime_api::{B64, Hex32, Hex64, JobCompleted, SessionUpdate, UserSignature};
 use rime_core::{
   KeyPurpose, OsRng, PairId, PairShare, PublicKey, SignedEvent, UnsignedEvent,
   server::{
@@ -365,6 +365,36 @@ impl Store {
     self
       .job_work(clock, move |db, now| {
         db.start_job_signature(access, target, body_hash, now)
+      })
+      .await
+  }
+
+  pub(crate) async fn start_response_signature(
+    &self,
+    access: JobAccess,
+    event: UnsignedEvent,
+    body_hash: Id,
+    session_update: Option<SessionUpdate>,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<JobSigningStart> {
+    self
+      .job_work(clock, move |db, now| {
+        if let Some(done) = db.replayed_completion(&access, body_hash, now)? {
+          return Ok(JobSigningStart::Completed(done));
+        }
+        if session_update
+          .as_ref()
+          .is_some_and(|update| update.begin.is_some())
+        {
+          let (job, lease) = db.current_lease(&access, now)?;
+          let previous = super::session(&db.main, job.signer, job.client)?;
+          super::completion::check_session_begin(
+            lease,
+            previous.as_ref(),
+            session_update.as_ref(),
+          )?;
+        }
+        db.start_job_signature(access, JobSignTarget::Response(event), body_hash, now)
       })
       .await
   }

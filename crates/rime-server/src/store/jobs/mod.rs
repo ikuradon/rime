@@ -2,6 +2,7 @@
 //! requests and perform signature aggregation and network I/O outside the writer.
 
 mod completion;
+mod delivery;
 mod http;
 mod signing;
 
@@ -10,7 +11,10 @@ use std::sync::Arc;
 use rime_api::{Hex32, JobOutcome, JobOutcomeState, JobProgress, Lease, LeaseRef, Nip46Request};
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
-use super::{Clock, CounterKind, Database, Device, Id, Scope, Store, Tombstone, random};
+use super::{
+  Clock, CounterKind, Database, Device, Id, Scope, Store, Tombstone, hash, random,
+  sessions::session,
+};
 
 pub use completion::{Completion, OutboxEntry};
 pub(crate) use http::LEASE_SECONDS;
@@ -52,6 +56,9 @@ pub enum JobError {
   /// Invalid job input.
   #[error("invalid job input")]
   Invalid,
+  /// The account has no capacity for this session change.
+  #[error("client session capacity reached")]
+  SessionLimit,
   /// Cooperative ECDH budget exhausted.
   #[error("ECDH rate limited until {0}")]
   RateLimited(u64),
@@ -93,7 +100,7 @@ pub struct JobAccess {
 pub struct IncomingJob {
   /// Account owning B.
   pub account: Id,
-  /// The event and observed relays. The event ID is the job ID.
+  /// The event and observed relays. The job ID is derived from the account and event ID.
   pub request: Nip46Request,
   /// Unix seconds at which the job closes.
   pub deadline: u64,
@@ -305,7 +312,7 @@ impl JobRow {
 }
 
 impl Store {
-  async fn job_work<T: Send + 'static>(
+  pub(super) async fn job_work<T: Send + 'static>(
     &self,
     clock: Arc<dyn Clock>,
     work: impl FnOnce(&mut Database, u64) -> JobResult<T> + Send + 'static,
@@ -318,7 +325,7 @@ impl Store {
   /// Rejects a blocked client, expired new job, closed scope or storage failure.
   pub async fn enqueue_job(&self, input: IncomingJob, clock: Arc<dyn Clock>) -> JobResult<Id> {
     self
-      .job_work(clock, move |db, now| db.enqueue_job(input, now))
+      .job_work(clock, move |db, now| db.enqueue_job(input, None, now))
       .await
   }
 
@@ -480,7 +487,7 @@ impl Store {
 }
 
 impl Database {
-  fn check_job_scope(&self, account: Id, kind: CounterKind) -> JobResult<()> {
+  pub(super) fn check_job_scope(&self, account: Id, kind: CounterKind) -> JobResult<()> {
     if self.scopes_closed(&[Scope {
       subject: account,
       kind,
@@ -490,7 +497,7 @@ impl Database {
     Ok(())
   }
 
-  fn check_job_device(&self, account: Id, device: Id, now: u64) -> JobResult<()> {
+  pub(super) fn check_job_device(&self, account: Id, device: Id, now: u64) -> JobResult<()> {
     self.check_job_scope(account, CounterKind::Account)?;
     let belongs: bool = self.main.query_row(
       "SELECT EXISTS (SELECT 1 FROM devices WHERE device_key = ?1 AND account_id = ?2)",
@@ -561,19 +568,38 @@ impl Database {
     Ok((job, lease))
   }
 
-  fn enqueue_job(&mut self, mut input: IncomingJob, now: u64) -> JobResult<Id> {
+  fn enqueue_job(
+    &mut self,
+    mut input: IncomingJob,
+    built_in_relay: Option<&str>,
+    now: u64,
+  ) -> JobResult<Id> {
     self.check_job_scope(input.account, CounterKind::Account)?;
-    let id = input.request.event.id.to_bytes();
-    if let Some((account, previous, state)) = self
+    let signer = recipient(input.request.event.kind, &input.request.event.tags)?;
+    let client = input.request.event.pubkey.to_bytes();
+    self.check_job_route(input.account, signer, client)?;
+    let limit = MAX_REQUEST_RELAYS - usize::from(built_in_relay.is_none());
+    merge_relays(&mut input.request.relays, [], limit)?;
+    let event_id = input.request.event.id.to_bytes();
+    let mut job_key = [0; 64];
+    job_key[..32].copy_from_slice(&input.account);
+    job_key[32..].copy_from_slice(&event_id);
+    let id = hash(&job_key);
+    // P4a used the event ID directly. Preserve any outstanding jobs and their leases.
+    if let Some((account, previous, state, id, previous_built_in)) = self
       .main
       .query_row(
-        "SELECT account_id, request, state FROM jobs WHERE id = ?1",
-        [id],
+        "SELECT account_id, request, state, id, built_in_relay FROM jobs
+         WHERE id = ?1 OR (id = ?2 AND account_id = ?3 AND outbound_device IS NULL)
+         ORDER BY id = ?1 DESC LIMIT 1",
+        params![id, event_id, input.account],
         |r| {
           Ok((
             r.get::<_, Id>(0)?,
             r.get::<_, Option<Vec<u8>>>(1)?,
             r.get::<_, String>(2)?,
+            r.get::<_, Id>(3)?,
+            r.get::<_, Option<String>>(4)?,
           ))
         },
       )
@@ -585,24 +611,27 @@ impl Database {
         return Err(JobError::Conflict);
       }
       if matches!(state.as_str(), "queued" | "leased") {
-        merge_relays(&mut input.request.relays, previous.relays);
+        let limit =
+          MAX_REQUEST_RELAYS - usize::from(previous_built_in.is_none() && built_in_relay.is_none());
+        if built_in_relay.is_some()
+          && let Some(previous_built_in) = previous_built_in
+        {
+          input.request.relays = vec![previous_built_in];
+        }
+        merge_relays(&mut input.request.relays, previous.relays, limit)?;
         self.main.execute(
-          "UPDATE jobs SET request = ?1 WHERE id = ?2",
-          params![serde_json::to_vec(&input.request)?, id],
+          "UPDATE jobs SET request = ?1, built_in_relay = coalesce(built_in_relay, ?2) WHERE id = ?3",
+          params![serde_json::to_vec(&input.request)?, built_in_relay, id],
         )?;
       }
       return Ok(id);
     }
-    let signer = recipient(input.request.event.kind, &input.request.event.tags)?;
-    let client = input.request.event.pubkey.to_bytes();
-    self.check_job_route(input.account, signer, client)?;
     if input.deadline <= now {
       return Err(JobError::Closed);
     }
-    merge_relays(&mut input.request.relays, []);
     self.main.execute(
-      "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, next_push_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+      "INSERT INTO jobs (id, account_id, signer_key, client_key, request, deadline, next_push_at, built_in_relay)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
       params![
         id,
         input.account,
@@ -610,7 +639,8 @@ impl Database {
         client,
         serde_json::to_vec(&input.request)?,
         input.deadline,
-        input.next_push_at
+        input.next_push_at,
+        built_in_relay
       ],
     )?;
     Ok(id)
@@ -618,16 +648,20 @@ impl Database {
 
   fn check_job_route(&self, account: Id, signer: Id, client: Id) -> JobResult<()> {
     self.check_job_signer(account, signer)?;
-    if completion::session(&self.main, signer, client)?.is_some_and(|row| row.state == "blocked") {
+    if session(&self.main, signer, client)?
+      .is_some_and(|row| row.record.state == rime_api::ClientState::Blocked)
+    {
       return Err(JobError::Forbidden);
     }
     Ok(())
   }
 
-  fn check_job_signer(&self, account: Id, signer: Id) -> JobResult<()> {
+  pub(super) fn check_job_signer(&self, account: Id, signer: Id) -> JobResult<()> {
     let owns: bool = self.main.query_row(
-      "SELECT EXISTS (SELECT 1 FROM account_keys WHERE account_id = ?1 AND purpose = 'signer' AND public_key = ?2)",
-      params![account, signer], |r| r.get(0),
+      "SELECT count(*) = 1 AND max(account_id = ?1) = 1
+       FROM account_keys WHERE purpose = 'signer' AND public_key = ?2",
+      params![account, signer],
+      |r| r.get(0),
     )?;
     if !owns {
       return Err(JobError::Forbidden);
@@ -712,8 +746,8 @@ impl Database {
       signer_pair: pairs.signer,
       user_pair: pairs.user,
       expires_at: job.deadline.min(now.saturating_add(pairs.seconds)),
-      client_generation: completion::session(&self.main, job.signer, job.client)?
-        .map_or(0, |r| r.generation),
+      client_generation: session(&self.main, job.signer, job.client)?
+        .map_or(0, |r| r.record.generation),
       sync_head: self
         .main
         .query_row(
@@ -841,10 +875,21 @@ impl Database {
   }
 }
 
-fn merge_relays(relays: &mut Vec<String>, more: impl IntoIterator<Item = String>) {
+// Up to 16 external relays per B, plus the built-in relay.
+const MAX_REQUEST_RELAYS: usize = 17;
+
+fn merge_relays(
+  relays: &mut Vec<String>,
+  more: impl IntoIterator<Item = String>,
+  limit: usize,
+) -> JobResult<()> {
   relays.extend(more);
   relays.sort_unstable();
   relays.dedup();
+  if relays.len() > limit {
+    return Err(JobError::Invalid);
+  }
+  Ok(())
 }
 
 fn recipient(kind: u16, tags: &[Vec<String>]) -> JobResult<Id> {
@@ -879,6 +924,9 @@ fn drop_rounds(tx: &Connection, lease: &Id) -> rusqlite::Result<()> {
 }
 
 fn clear_lease(tx: &Connection, id: Id, state: &str, now: Option<u64>) -> rusqlite::Result<()> {
+  if state != "queued" {
+    tx.execute("DELETE FROM job_push_attempts WHERE job_id = ?1", [id])?;
+  }
   tx.execute(
     "UPDATE jobs SET state = ?1, lease_id = NULL, device_key = NULL, signer_pair = NULL,
       user_pair = NULL, lease_expires_at = NULL, client_generation = NULL, sync_head = NULL,
