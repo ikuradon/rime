@@ -1,4 +1,5 @@
 import type { JobClaim, NostrEvent } from "@rime/api-types";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { decide, type Nip46Request, type Permissions } from "../policy/index.ts";
 import type { PermissionSnapshot, RequestIdentity } from "../sync/index.ts";
 import { hex32 } from "./jobs.ts";
@@ -112,7 +113,7 @@ export async function digest(text: string): Promise<string> {
   const bytes = new TextEncoder().encode(text);
   try {
     const result = await crypto.subtle.digest("SHA-256", bytes);
-    return new Uint8Array(result).toHex();
+    return bytesToHex(new Uint8Array(result));
   } finally {
     bytes.fill(0);
   }

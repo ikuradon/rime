@@ -4,7 +4,14 @@ import { failure, noKeys, RequestError, requireRequest } from "./failure.ts";
 import type { DbSource } from "../storage/index.ts";
 import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
 import { rotate } from "./rotate.ts";
-import { applyRecord, clientView, currentRequest, recordTags, withoutSecret } from "./state.ts";
+import {
+  applyRecord,
+  clientView,
+  currentRequest,
+  narrowedSinceDecision,
+  recordTags,
+  withoutSecret,
+} from "./state.ts";
 import { LogStore, type LocalLog, type VerifiedEntry } from "./store.ts";
 import type {
   AppendResult,
@@ -63,6 +70,7 @@ class DevicePermissionLog implements PermissionLog {
                 original: withoutSecret(request.original),
                 currentJobId: request.currentJobId,
                 previousJobIds: request.previousJobIds,
+                narrowed: narrowedSinceDecision(state, request),
               });
         },
       };

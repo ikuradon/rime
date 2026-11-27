@@ -1,4 +1,5 @@
 import type { NostrEvent, UnsignedNostrEvent } from "@rime/api-types";
+import { decode as fromWire, encode } from "../account/protocol.ts";
 import type { AccountWasm, DeviceShare } from "../account/wasm.ts";
 import { isRecord } from "../api/error.ts";
 import type { Nip46Request } from "../policy/index.ts";
@@ -65,13 +66,11 @@ export function parseRequest(
   }
 }
 
-export function fromWire(value: string): Uint8Array {
-  return Uint8Array.fromBase64(value, { alphabet: "base64url" });
-}
+export { fromWire };
 
 function toWire(value: Uint8Array): string {
   try {
-    return value.toBase64({ alphabet: "base64url", omitPadding: true });
+    return encode(value);
   } finally {
     value.fill(0);
   }

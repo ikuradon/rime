@@ -56,7 +56,10 @@ export interface PermissionSnapshot {
   >;
   readonly secrets: ReadonlySet<string>;
   /** The verified request and its current job at this snapshot's head. */
-  currentRequest(client: string, requestId: string): CurrentRequest | undefined;
+  currentRequest(
+    client: string,
+    requestId: string,
+  ): (CurrentRequest & { readonly narrowed: boolean }) | undefined;
 }
 
 export type SyncUnavailable = {

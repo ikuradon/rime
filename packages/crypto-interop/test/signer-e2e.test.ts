@@ -148,6 +148,13 @@ function signerPair(roster: DeviceList, key: string): string {
     .pair_id;
 }
 
+function withChangedIv(box: string, index: number, mask: number): string {
+  const [ciphertext, encoded] = box.split("?iv=");
+  const iv = Buffer.from(required(encoded), "base64");
+  iv[index] = required(iv[index]) ^ mask;
+  return `${required(ciphertext)}?iv=${iv.toString("base64")}`;
+}
+
 function pushTo(signer: Signer) {
   return async (payload: unknown): Promise<void> => {
     if (!isPush(payload)) throw new Error("Unexpected decrypted push");
@@ -360,9 +367,15 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     expect(await client.nip04Decrypt(peerPublic, nip04.encrypt(peer, userKey, "相手→端末"))).toBe(
       "相手→端末",
     );
-    for (const invalid of ["invalid", "AAAA?iv=AAAA"]) {
+    const singleBlock = nip04.encrypt(peer, userKey, "x");
+    for (const invalid of [
+      "invalid",
+      "AAAA?iv=AAAA",
+      withChangedIv(singleBlock, 15, 0x0f),
+      withChangedIv(singleBlock, 0, 0x78 ^ 0xff),
+    ]) {
       // oxlint-disable-next-line eslint/no-await-in-loop -- exercise the same NIP-46 session
-      await expect(client.nip04Decrypt(peerPublic, invalid)).rejects.toThrow("nip04_failed");
+      await expect(client.nip04Decrypt(peerPublic, invalid)).rejects.toThrow(/^nip04_failed$/u);
     }
     await client.close();
   });
@@ -544,6 +557,65 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     }
   });
 
+  test.each(["block", "logout", "revoke"] as const)(
+    "a handoff after %s answers with an error without A signing or ECDH",
+    async (restriction) => {
+      await ensureBackup();
+      route = primaryOnly;
+      const key = generateSecretKey();
+      const client = await bunker(key);
+      const stopped = Promise.withResolvers<string[]>();
+      const stopping = new Set<string>();
+      const released = new Set<string>();
+      const backupSteps: string[] = [];
+      intercept = async (device, post) => {
+        const step = stepOf(post.body);
+        if (step === "sign_user_event" || step === "ecdh_partial") {
+          if (device === 1) {
+            stopping.add(post.id);
+            throw new Error("Device stopped after the decision append");
+          }
+          backupSteps.push(step);
+        }
+        const response = await post.send();
+        if (device === 1 && post.action === "release" && response.ok && stopping.has(post.id)) {
+          released.add(post.id);
+          if (released.size === 2) stopped.resolve([...released]);
+        }
+        return response;
+      };
+      try {
+        const signing: Promise<unknown> = client
+          .signEvent(draft())
+          .catch((error: unknown) => error);
+        const encrypting: Promise<unknown> = client
+          .nip44Encrypt(getPublicKey(generateSecretKey()), "inherit after narrowing")
+          .catch((error: unknown) => error);
+        const jobs = (await stopped.promise).map((id) =>
+          required(arrivals.find(({ job_id }) => job_id === id)),
+        );
+        await append(d2.log, {
+          kind: "restrict",
+          client: getPublicKey(key),
+          effect: { kind: restriction },
+          operationId: opId(),
+        });
+        await Promise.all(
+          jobs.map(async (job) => {
+            expect((await backup.handlePush(job)).kind).toBe("completed");
+          }),
+        );
+        expect(await signing).toEqual(new Error("permissions_changed"));
+        expect(await encrypting).toEqual(new Error("permissions_changed"));
+        expect(backupSteps).toEqual([]);
+      } finally {
+        intercept = forwardJob;
+        route = deliver;
+        await client.close();
+      }
+    },
+  );
+
   test("provisional_connect_cannot_authorize and logout_applies_before_ack", async () => {
     await ensureBackup();
     route = primaryOnly;
@@ -715,8 +787,15 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       await revokeDevice(fixture.server.signed(d1.key), d2.key.publicKey);
       await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
       expect((await d2.log.catchUp()).result).toBe("unavailable");
-      const prior = required(notify.find(({ message }) => message.type === "job"));
-      expect(await backup.handlePush(prior.message)).toEqual({ kind: "ignored" });
+      route = ignore;
+      const freshJob = await incomingJob(c, { id: opId(), method: "ping", params: [] });
+      await expect(
+        secondApi.request("POST", `/v1/jobs/${freshJob.job_id}/claim`, {}),
+      ).rejects.toMatchObject({
+        code: "forbidden",
+      });
+      expect(await backup.handlePush(freshJob)).toEqual({ kind: "ignored" });
+      expect((await primary.handlePush(freshJob)).kind).toBe("completed");
       await expect(secondApi.request("GET", "/v1/sync/keys/self")).rejects.toMatchObject({
         code: "forbidden",
       });

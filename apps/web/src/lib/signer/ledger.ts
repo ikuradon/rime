@@ -1,8 +1,8 @@
 import type { UserSignature } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
+import { decide, type Nip46Request } from "../policy/index.ts";
 import type {
   Collision,
-  CurrentRequest,
   LogDecision,
   PermissionLog,
   PermissionSnapshot,
@@ -42,8 +42,8 @@ function collisionDecision(
 }
 
 export type Authorization =
-  | { kind: "proceed"; record: DecisionRecord; signatures: UserSignature[] }
-  | { kind: "republish"; eventId: string }
+  | { kind: "proceed"; record: DecisionRecord; signatures: UserSignature[]; inherited: boolean }
+  | { kind: "republish"; eventId: string; record: DecisionRecord }
   | { kind: "wait" }
   | { kind: "behind" }
   | { kind: "secret_spent" }
@@ -58,7 +58,7 @@ export async function authorize(
   const reply = await log.appendDecision(snapshot, proposed);
   switch (reply.result) {
     case "appended":
-      return { kind: "proceed", record: proposed, signatures: [] };
+      return { kind: "proceed", record: proposed, signatures: [], inherited: false };
     case "behind":
       return { kind: "behind" };
     case "invalid_secret":
@@ -95,7 +95,7 @@ async function inherit(
     const outcome = await jobs.outcome(job);
     if (outcome.state === "completed") {
       if (!hex32(outcome.response_event_id)) throw new ApiFailure("invalid_response");
-      return { kind: "republish", eventId: outcome.response_event_id };
+      return { kind: "republish", eventId: outcome.response_event_id, record: original };
     }
     if (outcome.state === "open") return { kind: "wait" };
     if (cancelled(snapshot, original)) return { kind: "deny", reason: "connection_cancelled" };
@@ -111,6 +111,7 @@ async function inherit(
     return {
       kind: "proceed",
       record: original,
+      inherited: true,
       signatures: await earlierSignatures(jobs, [...chain.previousJobIds, job]),
     };
   }
@@ -118,6 +119,7 @@ async function inherit(
   return {
     kind: "proceed",
     record: original,
+    inherited: true,
     signatures: await earlierSignatures(jobs, chain.previousJobIds),
   };
 }
@@ -125,12 +127,39 @@ async function inherit(
 function matchingChain(
   snapshot: PermissionSnapshot,
   original: DecisionRecord,
-): CurrentRequest | undefined {
+): ReturnType<PermissionSnapshot["currentRequest"]> {
   const chain = snapshot.currentRequest(original.client, original.requestId);
   return chain?.original.jobId === original.jobId &&
     chain.original.requestHash === original.requestHash
     ? chain
     : undefined;
+}
+
+type Action = Extract<Authorization, { kind: "proceed" | "republish" | "deny" }>;
+
+/** A replay may only use the permission recorded for this exact request. */
+export async function checkInherited(
+  log: PermissionLog,
+  action: Action,
+  request: Nip46Request | undefined,
+): Promise<Action> {
+  if (
+    action.kind === "deny" ||
+    (action.kind === "proceed" && !action.inherited) ||
+    action.record.decision.kind === "deny"
+  )
+    return action;
+  const snapshot = await current(log);
+  const chain = matchingChain(snapshot, action.record);
+  if (chain === undefined) throw new ApiFailure("invalid_response");
+  if (chain.narrowed) return { kind: "deny", reason: "permissions_changed" };
+  if (action.kind === "proceed" && cancelled(snapshot, action.record))
+    return { kind: "deny", reason: "connection_cancelled" };
+  if (request !== undefined) {
+    const decision = decide(snapshot.clients.get(action.record.client), request);
+    if (decision.kind === "deny") return decision;
+  }
+  return action;
 }
 
 function cancelled(snapshot: PermissionSnapshot, original: DecisionRecord): boolean {

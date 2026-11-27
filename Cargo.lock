@@ -2037,6 +2037,7 @@ name = "rime-e2e"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "futures-util",
  "nostr-connect",
  "nostr-sdk",

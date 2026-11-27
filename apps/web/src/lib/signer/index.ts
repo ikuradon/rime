@@ -1,15 +1,22 @@
 // oxlint-disable import/max-dependencies -- public workflow wires the isolated protocol components
 import type { JobClaim, PushMessage } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
-import type { Permissions } from "../policy/index.ts";
+import type { Nip46Request, Permissions } from "../policy/index.ts";
 import type { DbSource } from "../storage/index.ts";
 import type { PermissionLog, RequestIdentity } from "../sync/index.ts";
 import { ask } from "./approval.ts";
 import { complete, withConversation, type ConversationContext } from "./conversation.ts";
 import { Jobs, consistentClaim, counter, hex32, isApiError } from "./jobs.ts";
-import { authorize, current, finalize, permissionsFor } from "./ledger.ts";
+import {
+  authorize,
+  checkInherited,
+  current,
+  finalize,
+  permissionsFor,
+  type Authorization,
+} from "./ledger.ts";
 import { connectOutbound } from "./outbound.ts";
-import { perform } from "./methods.ts";
+import { perform, type Answer } from "./methods.ts";
 import {
   decodeRequest,
   NoReply,
@@ -113,7 +120,12 @@ export class Signer {
     const client = event.pubkey;
     return withConversation(this.methods, job, client, async (share, key) => {
       const { parsed, identity } = await decodeRequest(this.methods, job, event, key);
-      const auth = await this.authorizeRequest(job, parsed, identity);
+      const request = "request" in parsed ? parsed.request : undefined;
+      const auth = await checkInherited(
+        log,
+        await this.authorizeRequest(job, parsed, identity),
+        request,
+      );
       if (auth.kind === "republish") {
         const response = await this.jobs.step(
           job.job_id,
@@ -122,22 +134,7 @@ export class Signer {
         );
         return { kind: "republished", eventId: response.event_id };
       }
-      const error =
-        auth.kind === "deny"
-          ? auth.reason
-          : auth.record.decision.kind === "deny"
-            ? auth.record.decision.reason
-            : undefined;
-      const answer =
-        error !== undefined || !("request" in parsed) || auth.kind !== "proceed"
-          ? { error: error ?? "invalid_request" }
-          : await perform(
-              this.methods,
-              job,
-              parsed.request,
-              auth.signatures,
-              this.options.relayCandidates ?? (() => []),
-            );
+      const answer = await this.answer(job, auth, request);
       const response = await complete(this.methods, job, client, parsed.id, answer, share, key);
       if (
         auth.kind === "proceed" &&
@@ -149,6 +146,28 @@ export class Signer {
       }
       return response;
     });
+  }
+
+  private async answer(
+    job: JobClaim,
+    auth: Extract<Authorization, { kind: "deny" | "proceed" }>,
+    request: Nip46Request | undefined,
+  ): Promise<Answer> {
+    if (auth.kind === "deny") return { error: auth.reason };
+    if (auth.record.decision.kind === "deny") return { error: auth.record.decision.reason };
+    if (request === undefined) return { error: "invalid_request" };
+    const answer = await perform(
+      this.methods,
+      job,
+      request,
+      auth.signatures,
+      this.options.relayCandidates ?? (() => []),
+    );
+    if ("result" in answer && auth.inherited) {
+      const latest = await checkInherited(this.options.log, auth, request);
+      if (latest.kind === "deny") return { error: latest.reason };
+    }
+    return answer;
   }
 
   private async authorizeRequest(job: JobClaim, parsed: DecodedRequest, identity: RequestIdentity) {

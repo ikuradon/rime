@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt as _;
 use nostr_connect::client::NostrConnect;
 use nostr_sdk::prelude::{
@@ -86,15 +87,29 @@ async fn rust_nip04_round_trip(signer: &NostrConnect, user: PublicKey) -> Result
   ensure!(nip04::decrypt(peer.secret_key(), &user, ciphertext)? == "端末→相手");
   let ciphertext = nip04::encrypt(peer.secret_key(), &user, "相手→端末")?;
   ensure!(signer.nip04_decrypt_async(&public_key, &ciphertext).await? == "相手→端末");
-  for invalid in ["invalid", "AAAA?iv=AAAA"] {
+  let single_block = nip04::encrypt(peer.secret_key(), &user, "x")?;
+  let invalid_padding = change_iv(&single_block, 15, 0x0f)?;
+  let invalid_utf8 = change_iv(&single_block, 0, b'x' ^ 0xff)?;
+  let mut expected_error = None;
+  for invalid in ["invalid", "AAAA?iv=AAAA", &invalid_padding, &invalid_utf8] {
     let error = signer
       .nip04_decrypt_async(&public_key, invalid)
       .await
       .err()
       .context("invalid NIP-04 ciphertext accepted")?;
     ensure!(error.to_string().contains("nip04_failed"));
+    let display = error.to_string();
+    let expected = expected_error.get_or_insert_with(|| display.clone());
+    ensure!(display == *expected);
   }
   Ok(())
+}
+
+fn change_iv(encrypted: &str, index: usize, mask: u8) -> Result<String> {
+  let (ciphertext, encoded) = encrypted.split_once("?iv=").context("missing NIP-04 IV")?;
+  let mut iv = STANDARD.decode(encoded)?;
+  *iv.get_mut(index).context("short NIP-04 IV")? ^= mask;
+  Ok(format!("{ciphertext}?iv={}", STANDARD.encode(iv)))
 }
 
 async fn rust_nip44_round_trip(signer: &NostrConnect, user: PublicKey) -> Result<()> {
