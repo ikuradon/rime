@@ -90,3 +90,28 @@ it("scrubs only private draft request bodies from v1 operation storage", async (
   const next = tab(factory);
   expect((await listOps(next)).map((op) => op.opId).toSorted()).toEqual([hex(6), hex(7)]);
 });
+
+it("adds the permission log in v2→v3 and preserves the existing stores and data", async () => {
+  const factory = freshFactory();
+  const old = tab(factory, 2);
+  const v2 = await old.db();
+  const names = [...v2.objectStoreNames].toSorted();
+  expect(names).not.toContain(STORES.permissionLog);
+  await writeShare(old, hex(1), bytes(1, 2));
+  await saveDeviceKey(old, hex(2), bytes(3));
+  await saveEnrollmentContribution(old, hex(3), { forServer: bytes(4), forNewDevice: bytes(5) });
+  old.close();
+
+  const upgraded = tab(factory, 3);
+  try {
+    const v3 = await upgraded.db();
+    expect([...v3.objectStoreNames].toSorted()).toEqual(
+      [...names, STORES.permissionLog].toSorted(),
+    );
+    expect(await readShare(upgraded, hex(1))).toEqual(bytes(1, 2));
+    expect((await loadCurrentDeviceKey(upgraded))?.bytes).toEqual(bytes(3));
+    expect((await loadEnrollment(upgraded, hex(3)))?.forServer).toEqual(bytes(4));
+  } finally {
+    upgraded.close();
+  }
+});

@@ -19,14 +19,9 @@ import {
   type LogDecision,
   type PermissionLog,
   type PermissionSnapshot,
-  type SyncWasm,
 } from "./index.ts";
 
-async function wasmForSync(): Promise<SyncWasm> {
-  const file = new URL("../../../../../crates/rime-wasm/pkg/rime_wasm.js", import.meta.url);
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- initialized in launchDeviceServer
-  return (await import(file.href)) as SyncWasm;
-}
+import { wasmForSync } from "./signed-record-support.ts";
 
 type Kind = "browser" | "recovery_kit";
 

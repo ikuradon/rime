@@ -2,6 +2,8 @@ import type { PublishEpoch, SyncHead, SyncKeyWrap } from "@rime/api-types";
 import { STORES, transact, type DbSource } from "../storage/index.ts";
 import { onSuccess } from "../storage/db.ts";
 import type { State } from "./state.ts";
+import { revoked } from "./failure.ts";
+import { hex, invariant } from "./wire.ts";
 import type { CurrentRequest, LogRecord } from "./types.ts";
 
 export type VerifiedEntry =
@@ -31,11 +33,49 @@ export interface CandidateLog {
   invalidated?: { candidate: string; reason: "conflict" };
 }
 
+export interface PermissionLogScope {
+  db: DbSource;
+  origin: string;
+  accountId: string;
+  deviceKey: string;
+}
+
+/** Call after the device's revocation is verified. The tombstone fences other tabs. */
+export function forgetPermissionLog(scope: PermissionLogScope): Promise<void> {
+  return new LogStore(scope).forget();
+}
+
 export class LogStore {
-  constructor(
-    private readonly db: DbSource,
-    private readonly scope: string[],
-  ) {}
+  private readonly db: DbSource;
+  private readonly scope: string[];
+
+  constructor({ db, origin, accountId, deviceKey }: PermissionLogScope) {
+    invariant(hex(accountId) && hex(deviceKey));
+    this.db = db;
+    this.scope = [origin, accountId, deviceKey];
+  }
+
+  async forget(): Promise<void> {
+    await transact(this.db, [STORES.permissionLog], "readwrite", undefined, (tx) => {
+      const store = tx.objectStore(STORES.permissionLog);
+      store.delete([...this.scope, "log"]);
+      store.delete([...this.scope, "rotation"]);
+      store.put(true, [...this.scope, "revoked"]);
+    });
+  }
+
+  assertActive(): Promise<void> {
+    return transact(this.db, [STORES.permissionLog], "readonly", undefined, (tx, _done, fail) => {
+      this.ifActive(tx.objectStore(STORES.permissionLog), fail, () => {});
+    });
+  }
+
+  private ifActive(store: IDBObjectStore, fail: (error: Error) => void, run: () => void): void {
+    onSuccess(store.count([...this.scope, "revoked"]), (count) => {
+      if (count === 0) run();
+      else fail(revoked);
+    });
+  }
 
   read(): Promise<LocalLog | undefined> {
     return this.get<LocalLog>("log");
@@ -84,15 +124,17 @@ export class LogStore {
     matches: (value: T | undefined) => boolean,
     value: T,
   ): Promise<boolean> {
-    return transact(this.db, [STORES.permissionLog], "readwrite", false, (tx, done) => {
+    return transact(this.db, [STORES.permissionLog], "readwrite", false, (tx, done, fail) => {
       const store = tx.objectStore(STORES.permissionLog);
       const key = [...this.scope, slot];
-      // oxlint-disable-next-line typescript/no-unsafe-assignment -- rows are private structured clones written below
-      const request: IDBRequest<T | undefined> = store.get(key);
-      onSuccess(request, (current) => {
-        if (!matches(current)) return;
-        onSuccess(store.put(value, key), () => {
-          done(true);
+      this.ifActive(store, fail, () => {
+        // oxlint-disable-next-line typescript/no-unsafe-assignment -- rows are private structured clones written below
+        const request: IDBRequest<T | undefined> = store.get(key);
+        onSuccess(request, (current) => {
+          if (!matches(current)) return;
+          onSuccess(store.put(value, key), () => {
+            done(true);
+          });
         });
       });
     });

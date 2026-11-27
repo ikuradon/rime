@@ -14,6 +14,15 @@ export type Widening =
 
 export type Narrowing = { kind: "logout" } | { kind: "block" } | { kind: "revoke" };
 
+/** Correlates a settings approval with StartSessionRequest.op_id. */
+export interface SessionApproval {
+  kind: "approve_session";
+  client: string;
+  operationId: string;
+  expectedGeneration: number;
+  effect: { kind: "unblock" | "reauthorize"; permissions: Permissions };
+}
+
 export type LogDecision =
   | ({
       kind: "decision";
@@ -23,7 +32,9 @@ export type LogDecision =
     } & RequestIdentity)
   | ({ kind: "retry"; previousJobId: string } & RequestIdentity)
   | { kind: "confirm" | "cancel"; jobId: string }
-  | { kind: "restrict"; client: string; effect: Narrowing; operationId: string };
+  | { kind: "restrict"; client: string; effect: Narrowing; operationId: string }
+  | SessionApproval
+  | { kind: "confirm_session" | "cancel_session"; operationId: string };
 
 export type LogRecord = LogDecision | { kind: "issue_secret"; secret: string };
 
@@ -48,10 +59,24 @@ export interface PermissionSnapshot {
 
 export type SyncUnavailable = {
   result: "unavailable";
-  reason: "verification" | "transport" | "storage" | "no_epoch_keys";
+  reason:
+    | "verification"
+    | "transport"
+    | "storage"
+    | "no_epoch_keys"
+    | "update_required"
+    | "revoked";
 };
 
-export type CatchUpResult = { result: "current"; snapshot: PermissionSnapshot } | SyncUnavailable;
+export type InvalidRequest = {
+  result: "invalid_request";
+  reason: "snapshot" | "decision" | "size" | "minimum_seq" | "member_version" | "recovery_grant";
+};
+
+export type CatchUpResult =
+  | { result: "current"; snapshot: PermissionSnapshot }
+  | InvalidRequest
+  | SyncUnavailable;
 
 export type Collision =
   | { kind: "record"; record: LogRecord; matchedTags: readonly string[] }
@@ -63,6 +88,7 @@ export type AppendResult =
   | { result: "tag_taken"; seq: number; collision: Collision }
   | { result: "rotation_required"; member_version: number }
   | { result: "invalid_secret" }
+  | InvalidRequest
   | SyncUnavailable;
 
 export type IssueSecretResult =
@@ -71,7 +97,11 @@ export type IssueSecretResult =
 
 export type RotateResult =
   | { result: "published"; head: SyncHead }
-  | { result: "conflict" }
+  | {
+      result: "conflict";
+      reason: "already_current" | "server_conflict" | "local_candidate_changed" | "staging_reset";
+    }
+  | InvalidRequest
   | SyncUnavailable;
 
 /** An append must use the exact head at which its decision was made. */

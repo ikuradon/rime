@@ -91,6 +91,40 @@ function isRequest(x: Record<string, unknown>): x is Record<string, unknown> & R
   );
 }
 
+const version = 1;
+
+export const updateRequired = new Error("permission log update required");
+
+export function encodeLogRecord(record: LogRecord): Uint8Array {
+  return encode({ ...record, v: version });
+}
+
+export function readLogRecord(bytes: Uint8Array): LogRecord {
+  const value = decode(bytes);
+  invariant(isRecord(value));
+  const { v, ...record } = value;
+  if (v !== undefined) {
+    invariant(u64(v) && v > 0);
+    if (v !== version) throw updateRequired;
+  }
+  if (typeof record["kind"] === "string" && !Object.hasOwn(recordKinds, record["kind"]))
+    throw updateRequired;
+  invariant(isLogRecord(record));
+  return record;
+}
+
+const recordKinds = {
+  decision: true,
+  retry: true,
+  confirm: true,
+  cancel: true,
+  restrict: true,
+  issue_secret: true,
+  approve_session: true,
+  confirm_session: true,
+  cancel_session: true,
+} satisfies Record<LogRecord["kind"], true>;
+
 export function isDecision(x: unknown): x is LogDecision {
   if (!isRecord(x)) return false;
   switch (x["kind"]) {
@@ -116,6 +150,20 @@ export function isDecision(x: unknown): x is LogDecision {
     case "confirm":
     case "cancel":
       return hex(x["jobId"]);
+    case "approve_session": {
+      const effect = x["effect"];
+      return (
+        hex(x["client"]) &&
+        hex(x["operationId"]) &&
+        u64(x["expectedGeneration"]) &&
+        isRecord(effect) &&
+        (effect["kind"] === "unblock" || effect["kind"] === "reauthorize") &&
+        isPermissions(effect["permissions"])
+      );
+    }
+    case "confirm_session":
+    case "cancel_session":
+      return hex(x["operationId"]);
     case "restrict":
       return hex(x["client"]) && hex(x["operationId"]) && isNarrowing(x["effect"]);
     default:

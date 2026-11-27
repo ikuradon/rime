@@ -67,7 +67,10 @@ test.skipIf(!available)(
       await fillCheckpoint(d1.log, client);
       const d3 = await pair(server, d1.account, d1, (await current(d1.log)).anchor);
       try {
-        expect(await compete(d1, d2, d3)).toEqual({ result: "conflict" });
+        expect(await compete(d1, d2, d3)).toEqual({
+          result: "conflict",
+          reason: "server_conflict",
+        });
       } finally {
         dispose(d3);
       }
@@ -122,13 +125,22 @@ async function compete(
     release();
   }
   const result = await losing;
-  const losingRow = new LogStore(d2.db, [
-    server.signed(d2.key).origin,
-    d1.account,
-    d2.key.publicKey,
-  ]);
-  expect(await losingRow.readCandidate()).toMatchObject({ invalidated: { reason: "conflict" } });
+  await checkLosingCandidate(d2, d1.account, version);
   return result;
+}
+
+async function checkLosingCandidate(d2: Device, accountId: string, version: number): Promise<void> {
+  const losingRow = new LogStore({
+    db: d2.db,
+    origin: server.signed(d2.key).origin,
+    accountId,
+    deviceKey: d2.key.publicKey,
+  });
+  expect(await losingRow.readCandidate()).toMatchObject({ invalidated: { reason: "conflict" } });
+  expect(await d2.log.rotateEpoch(version)).toEqual({
+    result: "conflict",
+    reason: "already_current",
+  });
 }
 
 async function pauseAfterStaging(d2: Device, version: number) {

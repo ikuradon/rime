@@ -1,5 +1,6 @@
 import type { AppendSyncRecord, AppendSyncReply } from "@rime/api-types";
 import { ApiFailure } from "../api/error.ts";
+import { failure, noKeys, RequestError, requireRequest } from "./failure.ts";
 import type { DbSource } from "../storage/index.ts";
 import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
 import { rotate } from "./rotate.ts";
@@ -16,9 +17,8 @@ import type {
   PermissionLog,
   PermissionSnapshot,
   RotateResult,
-  SyncUnavailable,
 } from "./types.ts";
-import { encode, hex, invariant, isDecision, u64 } from "./wire.ts";
+import { encodeLogRecord, hex, InvalidLog, invariant, isDecision, u64 } from "./wire.ts";
 
 export interface PermissionLogOptions extends Reader {
   db: DbSource;
@@ -31,8 +31,6 @@ export function openPermissionLog(options: PermissionLogOptions): PermissionLog 
   return new DevicePermissionLog(options);
 }
 
-const noKeys = new Error("no epoch keys");
-
 class DevicePermissionLog implements PermissionLog {
   private readonly store: LogStore;
   private readonly snapshots = new WeakMap<PermissionSnapshot, LocalLog>();
@@ -42,11 +40,12 @@ class DevicePermissionLog implements PermissionLog {
     const { api, accountId, key, db, anchor } = options;
     invariant(hex(accountId) && api.signer?.publicKey === key.publicKey);
     this.anchor = anchor.slice();
-    this.store = new LogStore(db, [api.origin, accountId, key.publicKey]);
+    this.store = new LogStore({ db, origin: api.origin, accountId, deviceKey: key.publicKey });
   }
 
   async catchUp(minimumSeq = 0): Promise<CatchUpResult> {
     try {
+      requireRequest(u64(minimumSeq), "minimum_seq");
       const row = await this.refresh(minimumSeq);
       const { state } = row;
       if (!state) throw noKeys;
@@ -60,16 +59,16 @@ class DevicePermissionLog implements PermissionLog {
       this.snapshots.set(snapshot, row);
       return { result: "current", snapshot };
     } catch (error) {
-      return unavailable(error);
+      return failure(error);
     }
   }
 
   async appendDecision(after: PermissionSnapshot, decision: LogDecision): Promise<AppendResult> {
     try {
-      invariant(isDecision(decision));
+      requireRequest(isDecision(decision) && !Object.hasOwn(decision, "v"), "decision");
       return await this.append(after, decision);
     } catch (error) {
-      return unavailable(error);
+      return failure(error);
     }
   }
 
@@ -79,12 +78,13 @@ class DevicePermissionLog implements PermissionLog {
       const reply = await this.append(after, { kind: "issue_secret", secret });
       return reply.result === "appended" ? { ...reply, secret } : reply;
     } catch (error) {
-      return unavailable(error);
+      return failure(error);
     }
   }
 
   async rotateEpoch(memberVersion: number, recoveryGrant?: Uint8Array): Promise<RotateResult> {
     try {
+      requireRequest(u64(memberVersion), "member_version");
       const row = await this.refresh(0);
       if (row.state === undefined) throw noKeys;
       const reply = await rotate(this.options, this.store, row, memberVersion, recoveryGrant);
@@ -95,12 +95,13 @@ class DevicePermissionLog implements PermissionLog {
       }
       return reply;
     } catch (error) {
-      return unavailable(error);
+      return failure(error);
     }
   }
 
   private async refresh(minimumSeq: number): Promise<LocalLog> {
     const { store, options } = this;
+    await store.assertActive();
     // A service worker and a page can move the same device's head concurrently.
     /* oxlint-disable eslint/no-await-in-loop */
     for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -115,8 +116,9 @@ class DevicePermissionLog implements PermissionLog {
   }
 
   private async append(after: PermissionSnapshot, decision: LogRecord): Promise<AppendResult> {
+    await this.store.assertActive();
     const row = this.snapshots.get(after);
-    invariant(row?.state !== undefined);
+    requireRequest(row?.state !== undefined, "snapshot");
     const prepared = this.prepareAppend(row, row.state, decision);
     if (!prepared) return { result: "invalid_secret" };
     const { body, tags } = prepared;
@@ -164,25 +166,28 @@ class DevicePermissionLog implements PermissionLog {
       row.wrap === undefined
         ? wasm.EpochKeys.generate(accountId, 1n)
         : wasm.openWrap(key, accountId, row.wrap);
-    const plaintext = encode(decision);
-    const createdAt = api.now();
     try {
-      const tags = recordTags(keys, decision);
+      return this.sealAppend(row, state, decision, keys, api.now());
+    } finally {
+      keys.free();
+    }
+  }
+
+  private sealAppend(
+    row: LocalLog,
+    state: NonNullable<LocalLog["state"]>,
+    decision: LogRecord,
+    keys: Parameters<typeof recordTags>[0],
+    createdAt: number,
+  ): { body: AppendSyncRecord; tags: string[] } | undefined {
+    const { wasm, key } = this.options;
+    const { plaintext, tags } = payload(keys, decision);
+    try {
       const matched = [...row.entries.values()].some(
         (entry) => collisionAt(entry, tags) !== undefined,
       );
-      if (decision.kind === "decision") {
-        if (
-          decision.consumeSecret !== undefined &&
-          !state.secrets.has(decision.consumeSecret) &&
-          !matched
-        )
-          return undefined;
-        // The unresolved record has to fit the WASM provisional envelope during rotation.
-        if (decision.effect?.kind === "connect" || decision.effect?.kind === "grant")
-          invariant(plaintext.length <= 4096);
-      }
-      if (!matched) applyRecord(structuredClone(state), decision, row.head.seq + 1, createdAt);
+      if (!validAppend(state, decision, plaintext.length, matched)) return undefined;
+      if (!matched) validateFold(state, decision, row.head.seq + 1, createdAt);
       const body = {
         op_id: wasm.newCandidate(),
         record: wasm.sealRecord(
@@ -199,7 +204,6 @@ class DevicePermissionLog implements PermissionLog {
       return { body, tags };
     } finally {
       plaintext.fill(0);
-      keys.free();
     }
   }
 }
@@ -224,18 +228,47 @@ function collisionAt(entry: VerifiedEntry, tags: string[]): Collision | undefine
   return { kind: "checkpoint", requests: [...requests], matchedTags };
 }
 
-function unavailable(error: unknown): SyncUnavailable {
-  if (error === noKeys) return { result: "unavailable", reason: "no_epoch_keys" };
-  if (
-    error instanceof DOMException ||
-    (error instanceof ApiFailure && error.code === "storage_failed")
-  )
-    return { result: "unavailable", reason: "storage" };
-  if (
-    error instanceof ApiFailure &&
-    error.code !== "invalid_response" &&
-    error.code !== "invalid_request"
-  )
-    return { result: "unavailable", reason: "transport" };
-  return { result: "unavailable", reason: "verification" };
+function payload(
+  keys: Parameters<typeof recordTags>[0],
+  decision: LogRecord,
+): { plaintext: Uint8Array; tags: string[] } {
+  try {
+    const tags = recordTags(keys, decision);
+    return { tags, plaintext: encodeLogRecord(decision) };
+  } catch {
+    throw new RequestError("decision");
+  }
+}
+
+function validAppend(
+  state: NonNullable<LocalLog["state"]>,
+  decision: LogRecord,
+  size: number,
+  matched: boolean,
+): boolean {
+  const provisional =
+    decision.kind === "approve_session" ||
+    (decision.kind === "decision" &&
+      (decision.effect?.kind === "connect" || decision.effect?.kind === "grant"));
+  requireRequest(size <= (provisional ? 4096 : 32 * 1024), "size");
+  return (
+    decision.kind !== "decision" ||
+    decision.consumeSecret === undefined ||
+    state.secrets.has(decision.consumeSecret) ||
+    matched
+  );
+}
+
+function validateFold(
+  state: NonNullable<LocalLog["state"]>,
+  decision: LogRecord,
+  seq: number,
+  createdAt: number,
+): void {
+  try {
+    applyRecord(structuredClone(state), decision, seq, createdAt);
+  } catch (error) {
+    if (error instanceof InvalidLog) requireRequest(false, "decision");
+    throw error;
+  }
 }

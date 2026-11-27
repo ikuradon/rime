@@ -1,5 +1,3 @@
-import type { SyncHead } from "@rime/api-types";
-import { isRecord } from "../api/error.ts";
 import type { ClientRecord, Permissions } from "../policy/index.ts";
 import type {
   CurrentRequest,
@@ -7,27 +5,31 @@ import type {
   LogRecord,
   Narrowing,
   RequestIdentity,
+  SessionApproval,
   Widening,
 } from "./types.ts";
-import type { EpochKeys, OpenedCheckpoint } from "./wasm.ts";
-import { decode, encode, hex, invariant, isDecision, isPermissions, u64 } from "./wire.ts";
+import type { EpochKeys } from "./wasm.ts";
+import { invariant } from "./wire.ts";
 
-type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
+export type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
 
-interface ClientState {
+export interface ClientState {
   connected: boolean;
   connectionSeq: number;
   blocked: boolean;
+  blockSeq: number;
   permissions: Permissions;
   permissionSeq: number;
 }
 
+export type ProvisionalRecord = DecisionRecord | SessionApproval;
+
 export interface PendingDecision {
   originSeq: number;
-  record: DecisionRecord;
+  record: ProvisionalRecord;
 }
 
-interface RequestState extends CurrentRequest {
+export interface RequestState extends CurrentRequest {
   createdAt: number;
 }
 
@@ -57,7 +59,7 @@ export function clientView(state: State): Map<string, ClientRecord> {
   );
 }
 
-const requestKey = (r: RequestIdentity): string => JSON.stringify([r.client, r.requestId]);
+export const requestKey = (r: RequestIdentity): string => JSON.stringify([r.client, r.requestId]);
 
 function clientOf(state: State, key: string): ClientState {
   let entry = state.clients.get(key);
@@ -66,6 +68,7 @@ function clientOf(state: State, key: string): ClientState {
       connected: false,
       connectionSeq: 0,
       blocked: false,
+      blockSeq: 0,
       permissions: emptyPermissions,
       permissionSeq: 0,
     };
@@ -74,17 +77,47 @@ function clientOf(state: State, key: string): ClientState {
   return entry;
 }
 
-function applyEffect(state: State, key: string, effect: Narrowing | Widening, seq: number): void {
+function applyEffect(
+  state: State,
+  key: string,
+  effect: Narrowing | Widening | SessionApproval["effect"],
+  seq: number,
+): void {
   const client = clientOf(state, key);
-  if (effect.kind === "block") client.blocked = true;
-  if ((effect.kind === "logout" || effect.kind === "connect") && seq > client.connectionSeq) {
+  const connect =
+    effect.kind === "connect" || effect.kind === "reauthorize" || effect.kind === "unblock";
+  if ((effect.kind === "block" || effect.kind === "unblock") && seq > (client.blockSeq ?? 0)) {
+    client.blocked = effect.kind === "block";
+    client.blockSeq = seq;
+  }
+  if (
+    (connect || effect.kind === "logout" || effect.kind === "block") &&
+    seq > client.connectionSeq
+  ) {
     client.connectionSeq = seq;
-    client.connected = effect.kind === "connect";
+    client.connected = connect;
   }
   if (seq > client.permissionSeq) {
     client.permissionSeq = seq;
     client.permissions = "permissions" in effect ? effect.permissions : emptyPermissions;
   }
+}
+
+export function provisionalId(record: ProvisionalRecord): string {
+  return record.kind === "approve_session" ? record.operationId : record.jobId;
+}
+
+function resolve(
+  state: State,
+  id: string,
+  kind: "decision" | "approve_session",
+  confirm: boolean,
+): void {
+  const pending = state.pending.get(id);
+  if (pending?.record.kind !== kind) return;
+  const { effect, client } = pending.record;
+  if (confirm && effect !== undefined) applyEffect(state, client, effect, pending.originSeq);
+  state.pending.delete(id);
 }
 
 export function applyRecord(state: State, record: LogRecord, seq: number, createdAt: number): void {
@@ -112,16 +145,17 @@ export function applyRecord(state: State, record: LogRecord, seq: number, create
       break;
     }
     case "confirm":
-    case "cancel": {
-      const pending = state.pending.get(record.jobId);
-      if (pending !== undefined) {
-        const { effect, client } = pending.record;
-        if (record.kind === "confirm" && effect !== undefined)
-          applyEffect(state, client, effect, pending.originSeq);
-        state.pending.delete(record.jobId);
-      }
+    case "cancel":
+      resolve(state, record.jobId, "decision", record.kind === "confirm");
       break;
-    }
+    case "approve_session":
+      invariant(!state.pending.has(record.operationId));
+      state.pending.set(record.operationId, { originSeq: seq, record });
+      break;
+    case "confirm_session":
+    case "cancel_session":
+      resolve(state, record.operationId, "approve_session", record.kind === "confirm_session");
+      break;
     case "restrict":
       applyEffect(state, record.client, record.effect, seq);
       break;
@@ -160,6 +194,11 @@ export function recordTags(keys: EpochKeys, record: LogRecord): string[] {
     case "confirm":
     case "cancel":
       return [keys.uniqueTag("resolve", [encodeSecret(record.jobId)])];
+    case "approve_session":
+      return [keys.uniqueTag("approve_session", [encodeSecret(record.operationId)])];
+    case "confirm_session":
+    case "cancel_session":
+      return [keys.uniqueTag("resolve_session", [encodeSecret(record.operationId)])];
     case "restrict":
       return [keys.uniqueTag("restrict", [encodeSecret(record.operationId)])];
     case "issue_secret":
@@ -207,94 +246,4 @@ export function withoutSecret(record: DecisionRecord): DecisionRecord {
   const copy = { ...record };
   delete copy.consumeSecret;
   return copy;
-}
-
-export function checkpointState(state: State, requests: RequestState[]): Uint8Array {
-  return encode({ version: 1, clients: [...state.clients], secrets: [...state.secrets], requests });
-}
-
-export function readCheckpoint(opened: OpenedCheckpoint, base: SyncHead): State {
-  const raw = decode(opened.state);
-  const state = emptyState();
-  invariant(
-    isRecord(raw) &&
-      raw["version"] === 1 &&
-      Array.isArray(raw["clients"]) &&
-      Array.isArray(raw["requests"]) &&
-      Array.isArray(raw["secrets"]),
-  );
-  for (const pair of raw["clients"] as unknown[]) {
-    invariant(Array.isArray(pair) && pair.length === 2);
-    const key: unknown = pair[0];
-    const client: unknown = pair[1];
-    invariant(hex(key) && isClient(client, base.seq) && !state.clients.has(key));
-    state.clients.set(key, client);
-  }
-  for (const secret of raw["secrets"] as unknown[]) {
-    invariant(hex(secret) && !state.secrets.has(secret));
-    state.secrets.add(secret);
-  }
-  for (const request of raw["requests"] as unknown[]) {
-    invariant(isRequestState(request));
-    const key = requestKey(request.original);
-    invariant(!state.requests.has(key));
-    state.requests.set(key, request);
-  }
-  readProvisional(state, opened, base.seq);
-  return state;
-}
-
-function readProvisional(state: State, opened: OpenedCheckpoint, baseSeq: number): void {
-  const positions = new Set<number>();
-  for (let i = 0; i < opened.provisionalCount; i += 1) {
-    const piece = opened.provisionalAt(i);
-    invariant(piece !== undefined);
-    try {
-      const originSeq = Number(piece.originSeq);
-      const record = decode(piece.content);
-      invariant(
-        u64(originSeq) && originSeq > 0 && originSeq <= baseSeq && !positions.has(originSeq),
-      );
-      invariant(
-        isDecision(record) &&
-          record.kind === "decision" &&
-          record.jobId === piece.jobId &&
-          (record.effect?.kind === "connect" || record.effect?.kind === "grant") &&
-          !state.pending.has(piece.jobId),
-      );
-      positions.add(originSeq);
-      state.pending.set(piece.jobId, { originSeq, record });
-    } finally {
-      piece.free();
-    }
-  }
-}
-
-function isClient(value: unknown, base: number): value is ClientState {
-  return (
-    isRecord(value) &&
-    typeof value["connected"] === "boolean" &&
-    typeof value["blocked"] === "boolean" &&
-    isPermissions(value["permissions"]) &&
-    u64(value["connectionSeq"]) &&
-    value["connectionSeq"] <= base &&
-    u64(value["permissionSeq"]) &&
-    value["permissionSeq"] <= base
-  );
-}
-
-function isRequestState(value: unknown): value is RequestState {
-  if (!isRecord(value)) return false;
-  const { original, currentJobId, previousJobIds, createdAt } = value;
-  return (
-    isDecision(original) &&
-    original.kind === "decision" &&
-    hex(currentJobId) &&
-    u64(createdAt) &&
-    Array.isArray(previousJobIds) &&
-    previousJobIds.every((id: unknown) => hex(id)) &&
-    new Set(previousJobIds).size === previousJobIds.length &&
-    !previousJobIds.includes(currentJobId) &&
-    (previousJobIds[0] ?? currentJobId) === original.jobId
-  );
 }

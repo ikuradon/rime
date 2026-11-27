@@ -1,10 +1,11 @@
 import type { EpochPart, SyncEntry, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
 import type { DeviceKey } from "../account/wasm.ts";
 import type { ApiClient } from "../api/index.ts";
-import { applyRecord, carriedIndex, emptyState, readCheckpoint, recordTags } from "./state.ts";
+import { readCheckpoint } from "./checkpoint.ts";
+import { applyRecord, carriedIndex, emptyState, recordTags } from "./state.ts";
 import type { LocalLog } from "./store.ts";
 import type { Checkpoint, OpenedCheckpoint, SyncWasm } from "./wasm.ts";
-import { decode, hex, invariant, isLogRecord, u64 } from "./wire.ts";
+import { hex, invariant, readLogRecord, u64 } from "./wire.ts";
 
 export function sameHead(a: SyncHead, b: SyncHead): boolean {
   return a.seq === b.seq && a.hash === b.hash;
@@ -125,8 +126,8 @@ function openOrdinary(
   try {
     const opened = wasm.openRecord(keys, row.head, members, record);
     try {
-      const plain = decode(opened.plaintext);
-      invariant(isLogRecord(plain) && sameHead(opened.head, head));
+      const plain = readLogRecord(opened.plaintext);
+      invariant(sameHead(opened.head, head));
       const tags = recordTags(keys, plain);
       invariant(equalTags(tags, record.header.unique_tags));
       applyRecord(state, plain, record.header.seq, record.header.created_at);

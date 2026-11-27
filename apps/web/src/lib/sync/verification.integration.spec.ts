@@ -1,5 +1,6 @@
+import { wasmForSync } from "./signed-record-support.ts";
 import { createHash } from "node:crypto";
-import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+import { afterAll, assert, beforeAll, expect, test } from "vite-plus/test";
 import {
   MAX_EPOCH_PARTS,
   type EpochPart,
@@ -27,7 +28,7 @@ import { LogStore } from "./store.ts";
 
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(1);
+  if (available) server = await launchDeviceServer(2);
 }, 15000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -48,13 +49,20 @@ function change(value: string): string {
   return (value[0] === "A" ? "B" : "A") + value.slice(1);
 }
 
-function responseForPage(page: SyncRecords, mode: Mode, wrapsRoot: string | undefined): Response {
+function responseForPage(
+  page: SyncRecords,
+  mode: Mode,
+  wraps: SyncKeyWrap[] | undefined,
+): Response {
   for (const entry of page.records) {
     if (entry.kind === "checkpoint") {
       if (mode === "part-count") entry.checkpoint.part_count = MAX_EPOCH_PARTS + 1;
       if (mode === "zero-parts") entry.checkpoint.part_count = 0;
       if (mode === "wrap-count") entry.checkpoint.wrap_count = 145;
-      if (wrapsRoot !== undefined) entry.checkpoint.wraps_root = wrapsRoot;
+      if (wraps !== undefined) {
+        entry.checkpoint.wrap_count = wraps.length;
+        entry.checkpoint.wraps_root = rootForWraps(wraps);
+      }
     } else {
       const record = entry.record;
       if (mode === "ciphertext") record.ciphertext = change(record.ciphertext);
@@ -75,7 +83,7 @@ const tamper =
     if (path.includes("/records/after/")) {
       // oxlint-disable-next-line typescript/no-unsafe-assignment -- forwarded JSON from the integration server
       const page: SyncRecords = await response.json();
-      return responseForPage(page, mode, changed === undefined ? undefined : rootForWraps(changed));
+      return responseForPage(page, mode, changed);
     }
     if (mode === "part" && path.endsWith("/parts/0")) {
       // oxlint-disable-next-line typescript/no-unsafe-assignment -- forwarded JSON from the integration server
@@ -128,6 +136,53 @@ test.skipIf(!available)(
   30000,
 );
 
+test.skipIf(!available)(
+  "rejects a real extra wrap for another recipient even with a matching server root and count",
+  async () => {
+    const d1 = await owner(server, 1);
+    const storage = tab(freshFactory());
+    try {
+      const head = await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+      const api = server.signed(d1.key);
+      const { wraps } = await api.request<SyncKeyWraps>(
+        "GET",
+        `/v1/sync/checkpoints/${head.seq}/wraps`,
+      );
+      assert(wraps[0] !== undefined);
+      const extra = await extraWrap(d1, wraps[0]);
+      const log = d1.reopen(tamper("matching-server-root", [], [...wraps, extra]), storage);
+      expect(await log.catchUp()).toEqual({ result: "unavailable", reason: "verification" });
+      const store = new LogStore({
+        db: storage,
+        origin: api.origin,
+        accountId: d1.account,
+        deviceKey: d1.key.publicKey,
+      });
+      expect(await store.read()).toBeUndefined();
+      expect((await current(d1.reopen(undefined, storage))).head).toEqual(head);
+    } finally {
+      storage.close();
+      dispose(d1);
+    }
+  },
+  30000,
+);
+
+async function extraWrap(
+  d1: Awaited<ReturnType<typeof owner>>,
+  authorWrap: SyncKeyWrap,
+): Promise<SyncKeyWrap> {
+  const wasm = await wasmForSync();
+  const stranger = server.wasm.DeviceKey.generate();
+  const keys = wasm.openWrap(d1.key, d1.account, authorWrap);
+  try {
+    return wasm.wrapKeys(d1.key, stranger.publicKey, keys);
+  } finally {
+    keys.free();
+    stranger.free();
+  }
+}
+
 async function rejectTampered(
   d1: Awaited<ReturnType<typeof owner>>,
   minimum: number,
@@ -160,7 +215,12 @@ async function rejectTampered(
         result: "unavailable",
         reason: "verification",
       });
-      const row = new LogStore(storage, [api.origin, d1.account, d1.key.publicKey]);
+      const row = new LogStore({
+        db: storage,
+        origin: api.origin,
+        accountId: d1.account,
+        deviceKey: d1.key.publicKey,
+      });
       expect(await row.read()).toBeUndefined();
       storage.close();
     }),

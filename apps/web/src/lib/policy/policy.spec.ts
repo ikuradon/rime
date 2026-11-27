@@ -56,3 +56,14 @@ test("block wins even over an allowed method or a new connect", () => {
   expect(decide(blocked, sign(1))).toEqual({ kind: "deny", reason: "blocked" });
   expect(decide(blocked, connect)).toEqual({ kind: "deny", reason: "blocked" });
 });
+
+test("allows logout and connected reconnect while a block takes precedence", () => {
+  const logout: Nip46Request = { id: "logout", method: "logout" };
+  expect(decide(connected, connect)).toEqual({ kind: "allow" });
+  expect(decide(connected, logout)).toEqual({ kind: "allow" });
+  expect(decide(undefined, logout)).toEqual({ kind: "allow" });
+  expect(decide({ ...connected, blocked: true }, logout)).toEqual({
+    kind: "deny",
+    reason: "blocked",
+  });
+});

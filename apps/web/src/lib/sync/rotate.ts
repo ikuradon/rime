@@ -6,12 +6,13 @@ import {
 } from "@rime/api-types";
 import { devices } from "../account/devices.ts";
 import { ApiFailure } from "../api/error.ts";
+import { checkpointState } from "./checkpoint.ts";
+import { RequestError } from "./failure.ts";
 import { sameHead, type Reader } from "./read.ts";
-import { carriedIndex, carriedRequests, checkpointState, withoutSecret } from "./state.ts";
+import { carriedIndex, carriedRequests, provisionalId, withoutSecret } from "./state.ts";
 import type { Candidate, CandidateLog, LocalLog, LogStore } from "./store.ts";
 import type { RotateResult } from "./types.ts";
-import type { Provisional, SyncWasm } from "./wasm.ts";
-import { encode, invariant, u64 } from "./wire.ts";
+import { encodeLogRecord, invariant, u64 } from "./wire.ts";
 
 export async function rotate(
   reader: Reader,
@@ -30,7 +31,7 @@ export async function rotate(
   )
     return { result: "published", head: row.checkpoint.head };
   if (row.memberVersion !== undefined && version <= row.memberVersion)
-    return { result: "conflict" };
+    return { result: "conflict", reason: "already_current" };
   let candidate = saved;
   let log: CandidateLog | undefined = previous;
   if (
@@ -39,12 +40,13 @@ export async function rotate(
     candidate.publish.member_version !== version
   ) {
     const invalidated =
-      saved === undefined
+      saved === undefined || saved.publish.candidate === row.checkpoint?.candidate
         ? previous?.invalidated
         : { candidate: saved.publish.candidate, reason: "conflict" as const };
     candidate = await buildCandidate(reader, row, version, grant);
     log = { candidate, ...(invalidated === undefined ? {} : { invalidated }) };
-    if (!(await store.saveCandidate(previous, log))) return { result: "conflict" };
+    if (!(await store.saveCandidate(previous, log)))
+      return { result: "conflict", reason: "local_candidate_changed" };
   }
 
   try {
@@ -55,7 +57,10 @@ export async function rotate(
     await store.saveCandidate(log, {
       invalidated: { candidate: candidate.publish.candidate, reason: "conflict" },
     });
-    return { result: "conflict" };
+    return {
+      result: "conflict",
+      reason: error.status === undefined ? "staging_reset" : "server_conflict",
+    };
   }
 }
 
@@ -102,21 +107,21 @@ function sealCandidate(
   grant: Uint8Array | undefined,
 ): Candidate {
   const keys = wasm.EpochKeys.generate(accountId, BigInt(epoch));
-  const provisional: Provisional[] = [];
+  const provisional: ReturnType<SyncWasm["Provisional"]["create"]>[] = [];
   let recovery: ReturnType<SyncWasmGrant> | undefined;
   let passed = false;
   try {
     const requests = carriedRequests(state, draft.created_at);
     const carriedTags = [...carriedIndex(keys, requests).keys()];
     for (const { originSeq, record } of state.pending.values()) {
-      const bytes = encode(withoutSecret(record));
+      const bytes = encodeLogRecord(record.kind === "decision" ? withoutSecret(record) : record);
       try {
-        provisional.push(wasm.Provisional.create(BigInt(originSeq), record.jobId, bytes));
+        provisional.push(wasm.Provisional.create(BigInt(originSeq), provisionalId(record), bytes));
       } finally {
         bytes.fill(0);
       }
     }
-    recovery = grant === undefined ? undefined : wasm.RecoveryGrant.fromBytes(grant);
+    recovery = grant === undefined ? undefined : parseGrant(wasm, grant);
     const bytes = checkpointState(state, requests);
     try {
       passed = true;
@@ -165,7 +170,16 @@ function serializedCandidate(
   return { publish, parts: sealed.parts.map((part) => JSON.stringify(part)), wraps: batches };
 }
 
-type SyncWasmGrant = Reader["wasm"]["RecoveryGrant"]["fromBytes"];
+function parseGrant(wasm: SyncWasm, bytes: Uint8Array): ReturnType<SyncWasmGrant> {
+  try {
+    return wasm.RecoveryGrant.fromBytes(bytes);
+  } catch {
+    throw new RequestError("recovery_grant");
+  }
+}
+
+type SyncWasm = Reader["wasm"];
+type SyncWasmGrant = SyncWasm["RecoveryGrant"]["fromBytes"];
 
 async function upload(reader: Reader, candidate: Candidate): Promise<SyncHead> {
   const { api } = reader;
