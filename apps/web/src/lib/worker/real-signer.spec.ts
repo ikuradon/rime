@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 実 Signer・実 ask を fake の通信・通知・ロックにつなぐ試験 */
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 実 Signer・実 ask を fake の通信・通知・ロックにつなぐ試験 */
 import type { JobClaim } from "@rime/api-types";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { ask } from "../signer/approval.ts";
@@ -80,7 +80,9 @@ describe("T7/T14 with the real Signer: the server says the job is over", () => {
         }),
       });
       await env.handler.handle(message);
-      expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
+      expect(env.approval).toEqual([
+        { type: "approval.released", accountId, jobId, attempt: expect.any(String) },
+      ]);
       expect(env.closed).toEqual([]);
     },
   );
@@ -103,7 +105,9 @@ describe("T6 with the real ClockedApi: another job's outcome is not a reason to 
     });
     await env.handler.handle(message);
     expect(real.api.jobEnded).toBe(false);
-    expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
+    expect(env.approval).toEqual([
+      { type: "approval.released", accountId, jobId, attempt: expect.any(String) },
+    ]);
     expect(env.closed).toEqual([]);
   });
 
@@ -166,6 +170,8 @@ describe("T4/T5 with the real ask: a notification that is slow to show", () => {
       type: "approval.decide",
       accountId,
       jobId,
+      attempt: (env.approval.findLast((m) => m.type === "approval.pending") as { attempt: string })
+        .attempt,
       approval: { kind: "deny" },
     });
     await running;

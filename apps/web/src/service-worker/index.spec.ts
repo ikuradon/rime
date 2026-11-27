@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 // 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
@@ -192,7 +192,7 @@ describe("service worker wiring", () => {
         pushEvent({ type: "job", job_id: jobId, account_id: accountId, deadline: 4102444800 }),
       ),
     );
-    const released = { type: "approval.released", accountId, jobId };
+    const released = { type: "approval.released", accountId, jobId, attempt: expect.any(String) };
     expect(channels.get("rime-approval")?.posted).toEqual([released]);
     channels.get("rime-approval")?.listener?.({ data: { type: "approval.get", accountId, jobId } });
     expect(channels.get("rime-approval")?.posted).toEqual([released]);

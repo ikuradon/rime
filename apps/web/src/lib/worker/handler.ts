@@ -78,14 +78,14 @@ export class PushHandler {
     }
   }
 
-  /** T1: 通知（毎回）→ ロック → 処理 → 終わりの知らせ → ロックを放す。 */
+  /** U1: 通知（毎回）→ ロック → 処理 → 終わりの知らせ → ロックを放す（状態表 v2）。 */
   private async job(message: JobMessage): Promise<void> {
     const { account_id: accountId, job_id: jobId, deadline } = message;
     // 通知は処理より先に、ジョブごとの tag で出す（再 push は置き換わる）。確認待ちの間の再 push で
     // 確認の通知を一般の文言に戻さない。
     await this.show(jobNotice(accountId, jobId, deadline, this.hub.has(accountId, jobId)));
     const id = `${accountId}:${jobId}`;
-    // 締め切りを過ぎた push はジョブを開かない（T14）。サーバの時刻で補正できていないときは、
+    // 締め切りを過ぎた push はジョブを開かない（U11）。サーバの時刻で補正できていないときは、
     // 端末の時計だけで捨てず、サーバ（claim）に決めてもらう。
     const trusted = await this.deps.syncClock();
     if (this.active.has(id) || (trusted && this.deps.now() >= deadline)) return;
@@ -94,7 +94,7 @@ export class PushHandler {
       const outcome = await this.deps.locks.request(
         jobLockName(accountId, jobId),
         { ifAvailable: true },
-        // ロックが取れない: ページが処理している。SW は何もしない。
+        // ロックが取れない: 同じジョブを SW の別の試行が処理している。何もしない。
         (lock) => (lock === null ? Promise.resolve(null) : this.locked(message, trusted)),
       );
       if (outcome === "decided" || outcome === "expired") {
@@ -148,7 +148,9 @@ export class PushHandler {
     // 経過時間で区切った処理枠だけ置き、ジョブの終わりはサーバのリース・締め切りに判定させる。
     if (trusted) arm(message.deadline, "expired");
     else armFor(UNTRUSTED_FRAME_MS, "released");
-    const work = this.run(message, trusted, controller.signal, (until) => {
+    // 後始末（release）の所有期間。ロックを放す前（この関数を抜ける前）に必ず失効させる。
+    const tenure = new AbortController();
+    const work = this.run(message, trusted, controller.signal, tenure.signal, (until) => {
       // 署名器の ask の期限がジョブの締め切りより早いときは、SW の待ちの終わり（released）。
       if (trusted && until < message.deadline) arm(until, "released");
     });
@@ -173,6 +175,7 @@ export class PushHandler {
       clearTimeout(timer);
       clearTimeout(settle);
       controller.abort();
+      tenure.abort();
     }
   }
 
@@ -180,6 +183,7 @@ export class PushHandler {
     message: JobMessage,
     trusted: boolean,
     signal: AbortSignal,
+    releaseSignal: AbortSignal,
     tighten: (until: number) => void,
   ): Promise<Ending> {
     let session: WorkerSession | null = null;
@@ -190,6 +194,7 @@ export class PushHandler {
           return this.approve(notice, abort, message.deadline);
         },
         signal,
+        releaseSignal,
         jobId: message.job_id,
       });
       if (session === null) return "released";
@@ -241,6 +246,7 @@ export class PushHandler {
       session = await this.deps.open({
         approve: () => Promise.reject(new Error("no approval for this push")),
         signal: AbortSignal.timeout(25_000),
+        releaseSignal: AbortSignal.abort(),
       });
       if (session === null) return message.type === "devices_changed";
       if (message.type === "revoked") return (await session.applyRevoked(message)) === "handled";

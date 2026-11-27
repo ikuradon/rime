@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function -- 試験の環境を一か所で組む */
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-assignment, typescript/no-unsafe-type-assertion -- 試験の環境を一か所で組む */
 import type { PushMessage } from "@rime/api-types";
 import type { PushResult } from "../signer/index.ts";
 import type { AccountMessage, ApprovalMessage } from "../ui/confirm-contract.ts";
@@ -111,5 +111,19 @@ export function setup(
     clock,
     /** ロックが空いているか（locked: true の環境では常に他の側が持つ）。 */
     free: () => !held || options.locked === true,
+  };
+}
+
+/** 直近の approval.pending の attempt を付けた decide（ページが今のフォームの attempt で送る形）。 */
+export function decideFor(env: { approval: { type: string }[] }, approval: unknown) {
+  const pending = env.approval.findLast((m) => m.type === "approval.pending") as
+    | { attempt: string }
+    | undefined;
+  return {
+    type: "approval.decide",
+    accountId,
+    jobId,
+    attempt: pending?.attempt ?? "none",
+    approval,
   };
 }

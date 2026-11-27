@@ -34,18 +34,20 @@ function server(answerRelease: boolean, seen: string[]): typeof fetch {
 }
 
 /** 署名器と同じ形の後始末: 進行中の通信が失敗したら、リースを release してから戻る。 */
-function signerLike(api: ClockedApi) {
+function signerLike(api: ClockedApi, startCleanup?: Promise<void>) {
   return async () => {
     try {
       await api.request("POST", `/v1/jobs/${jobId}/renew`, {});
     } catch {
+      // 後始末の開始が遅れる（signal 非対応の待ち。実 Signer の claim 後の持ち分の読込など）。
+      await startCleanup;
       await api.request("POST", `/v1/jobs/${jobId}/release`, {}).catch(() => {});
     }
     return { kind: "released" } as const;
   };
 }
 
-function build(answerRelease: boolean, seen: string[]) {
+function build(answerRelease: boolean, seen: string[], startCleanup?: Promise<void>) {
   const clock = new ServerClock();
   clock.set(1000, Date.now());
   const env: ReturnType<typeof setup> = setup({
@@ -60,11 +62,11 @@ function build(answerRelease: boolean, seen: string[]) {
         clock,
         origin,
         { publicKey: "11".repeat(32), signRequest: () => "test authorization" },
-        gatedFetch(hooks.signal, logged),
+        gatedFetch(hooks.signal, hooks.releaseSignal, logged),
         origin,
         jobId,
       );
-      return { handlePush: signerLike(api) };
+      return { handlePush: signerLike(api, startCleanup) };
     },
   });
   return env;
@@ -99,5 +101,26 @@ describe("the cleanup release after the job signal is aborted (L19, gate 4)", ()
     await running;
     expect(env.approval.map((m) => m.type)).toEqual(["approval.closed"]);
     expect(env.free()).toBe(true);
+  });
+
+  it("U13: a cleanup that starts after the lock was released sends nothing (no release, no message)", async () => {
+    const seen: string[] = [];
+    const late = Promise.withResolvers<void>();
+    const env = build(true, seen, late.promise);
+    const running = env.handler.handle(job);
+    await vi.advanceTimersByTimeAsync(0);
+    env.clock.now = 2000;
+    await vi.advanceTimersByTimeAsync(1_000_000);
+    await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
+    await running;
+    expect(env.free()).toBe(true);
+    const afterUnlock = env.log.length;
+    // 所有期間が終わって（ロックを放した）あとに、遅れた後始末がやっと動き出す。
+    late.resolve();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(seen).toEqual([`/v1/jobs/${jobId}/renew`]);
+    // session.close は端末鍵のハンドルを放すだけで、送信ではない。
+    expect(env.log.slice(afterUnlock).filter((entry) => entry !== "close")).toEqual([]);
+    expect(env.approval.map((m) => m.type)).toEqual(["approval.closed"]);
   });
 });

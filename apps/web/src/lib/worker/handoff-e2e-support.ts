@@ -14,17 +14,21 @@ export const notice = (deadline: number): ApprovalRequest => ({
   request: { metadata: null, requestedPermissions: null },
 });
 
-/**
- * SW とページが共通に使う署名器の模型。サーバへの送信（claim・判断の記録・complete・release）を数える。
- * ask しない（自動の判断）ときは approve を呼ばずに記録して complete する。
- */
 export interface SignerOptions {
   /** この signal が abort したらリースの終わり（待ちを抜けて release する）。 */
   leaseEnd?: AbortSignal;
-  /** 判断を受け取った後、記録を送る前に止まる（ブラウザが SW を止めたときの模型）。 */
+  /** 判断を受け取った後、記録を送る前に止まる（ブラウザが SW を止めたときの模型）。一回だけ。 */
   hangAfterDecision?: boolean;
+  /** 記録を送った後、complete の前に止まる。一回だけ。 */
+  hangAfterRecord?: boolean;
 }
 
+const never = (): Promise<never> => new Promise<never>(() => {});
+
+/**
+ * SW の署名器の模型。サーバへの送信（claim・判断の記録・complete・release）を数える。
+ * 同じジョブを再度処理するとき、すでに記録済みなら確認も記録もやり直さず complete だけ送る（保存済みの判断で続行）。
+ */
 export function signerOn(
   server: CountingServer,
   mode: "auto" | { askDeadline: number },
@@ -34,12 +38,9 @@ export function signerOn(
     approve: (n: ApprovalRequest, s: AbortSignal) => Promise<Approval>,
     cancel: AbortSignal,
   ): Promise<"completed" | "ignored" | "released"> => {
-    if (server.closed) {
-      server.claim();
-      return "ignored";
-    }
-    server.claim();
-    if (mode !== "auto") {
+    server.claims += 1;
+    if (server.completed) return "ignored";
+    if (!server.recorded && mode !== "auto") {
       const wait = new AbortController();
       cancel.addEventListener("abort", () => {
         wait.abort();
@@ -63,10 +64,16 @@ export function signerOn(
       }
       if (options.hangAfterDecision === true) {
         options.hangAfterDecision = false;
-        await new Promise<never>(() => {});
+        return never();
       }
     }
-    return server.finishWith();
+    if (!server.recorded) server.record();
+    if (options.hangAfterRecord === true) {
+      options.hangAfterRecord = false;
+      return never();
+    }
+    server.complete();
+    return "completed";
   };
 }
 
@@ -81,7 +88,7 @@ export class DelayedChannel {
   toSw: (data: unknown) => void = () => {};
 
   /** SW 側 */
-  readonly sw = {
+  sw = {
     postMessage: (message: ApprovalMessage): void => {
       this.sentBySw.push(message);
       if (this.dropped) return;
@@ -124,22 +131,26 @@ export interface Rig {
   channel: DelayedChannel;
   handler: PushHandler;
   restartSw(): void;
+  /** ロックと SW→ページの通知の順序（log）での位置。 */
+  log(entry: string): number;
   controller: ConfirmController;
   states: ConfirmState[];
-  shown: string[];
 }
 
-/** 同じ端末の SW の PushHandler とページの ConfirmController を、一つのロック・チャネル・サーバにつなぐ。 */
-export function rig(
-  sw: "auto" | { askDeadline: number },
-  page: "auto" | { askDeadline: number },
-  swOptions: SignerOptions = {},
-): Rig {
+/**
+ * 同じ端末の SW の PushHandler と確認ページの ConfirmController を、一つの Web Lock（SW だけが使う）・
+ * 遅らせられるチャネル・手順を数えるサーバにつなぐ。ページはサーバに outcome の照会しか送れない（v2）。
+ */
+export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptions = {}): Rig {
   const clock = { now: 1000 };
   const locks = new SharedLocks();
   const server = new CountingServer();
   const channel = new DelayedChannel();
-  const shown: string[] = [];
+  const post = channel.sw.postMessage;
+  channel.sw.postMessage = (message) => {
+    locks.log.push(`msg:${message.type}`);
+    post(message);
+  };
   const swSigner = signerOn(server, sw, swOptions);
   const makeHandler = (): PushHandler => {
     const made = new PushHandler({
@@ -151,18 +162,12 @@ export function rig(
               ? { kind: "completed", eventId: "e" }
               : { kind: result === "ignored" ? "ignored" : "released" };
           },
-          jobEnded: () => server.closed,
+          jobEnded: () => server.completed,
           applyRevoked: () => Promise.resolve("ignored"),
           refreshDevices: () => Promise.resolve(),
           close: () => {},
         }),
-      notifier: {
-        show: (spec) => {
-          shown.push(String(spec.options.body));
-          return Promise.resolve();
-        },
-        close: () => Promise.resolve(),
-      },
+      notifier: { show: () => Promise.resolve(), close: () => Promise.resolve() },
       approvalChannel: channel.sw,
       accountChannel: { postMessage: () => {} },
       locks,
@@ -174,22 +179,19 @@ export function rig(
     };
     return made;
   };
-  const handler = makeHandler();
   const states: ConfirmState[] = [];
-  const pageSigner = signerOn(server, page);
   const controller = new ConfirmController(
     { accountId, jobId, deadline: 2000 },
     {
       channel: channel.page,
-      locks: {
-        request: (name, options, callback) => locks.request(name, options, callback),
-      },
       now: () => clock.now,
-      takeOver: async (approve, cancel) => {
-        const result = await pageSigner(approve, cancel);
-        return result;
+      outcome: () => {
+        server.outcomeCalls += 1;
+        return Promise.resolve(server.completed ? "completed" : "open");
       },
       pollMs: 1000,
+      outcomeEverySec: 5,
+      acceptWithinSec: 5,
     },
     (state) => {
       states.push(state);
@@ -200,10 +202,10 @@ export function rig(
     locks,
     server,
     channel,
-    handler,
+    handler: makeHandler(),
     controller,
     states,
-    shown,
+    log: (entry) => locks.log.indexOf(entry),
     /** ブラウザが SW を止めて起こし直した（メモリの状態は失われる）。 */
     restartSw: () => {
       value.handler = makeHandler();

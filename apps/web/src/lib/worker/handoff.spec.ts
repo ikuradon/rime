@@ -1,8 +1,8 @@
-/* oxlint-disable eslint/max-lines-per-function -- 状態表（docs/architecture.md 5 章）の遷移ごとの試験 */
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-assignment, typescript/no-unsafe-type-assertion -- 状態表（docs/architecture.md 5 章）の遷移ごとの試験 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Approval, ApprovalRequest } from "../ui/confirm-contract.ts";
 import { NOTICE_ASK, NOTICE_JOB, jobTag } from "./notice.ts";
-import { accountId, job, jobId, setup } from "./handler-support.ts";
+import { accountId, job, jobId, setup, decideFor } from "./handler-support.ts";
 
 const request: ApprovalRequest = {
   accountId,
@@ -19,7 +19,6 @@ const allow = {
   permissions: { methods: ["sign_event"], kinds: [{ from: 1, to: 1 }] },
 };
 const get = { type: "approval.get", accountId, jobId };
-const decide = (approval: unknown) => ({ type: "approval.decide", accountId, jobId, approval });
 const types = (log: string[]): string[] => log.filter((entry) => entry.startsWith("channel:"));
 const tick = async (): Promise<void> => {
   await vi.advanceTimersByTimeAsync(0);
@@ -94,8 +93,12 @@ describe("T4: ask", () => {
     });
     expect(JSON.stringify(again.shown)).not.toContain("Secret Client");
     again.handler.receiveApproval(get);
-    expect(again.approval.at(-1)).toEqual({ type: "approval.pending", request });
-    again.handler.receiveApproval(decide({ kind: "deny" }));
+    expect(again.approval.at(-1)).toEqual({
+      type: "approval.pending",
+      request,
+      attempt: expect.any(String),
+    });
+    again.handler.receiveApproval(decideFor(again, { kind: "deny" }));
     await running;
     expect(env.free()).toBe(true);
   });
@@ -107,7 +110,7 @@ describe("T4: ask", () => {
     await tick();
     await env.handler.handle(job);
     expect(env.shown.at(-1)?.options).toMatchObject({ body: NOTICE_ASK, requireInteraction: true });
-    env.handler.receiveApproval(decide({ kind: "deny" }));
+    env.handler.receiveApproval(decideFor(env, { kind: "deny" }));
     await running;
   });
 });
@@ -118,8 +121,8 @@ describe("T5: decide", () => {
     const env = setup({ session: flow.session });
     const running = env.handler.handle(job);
     await tick();
-    env.handler.receiveApproval(decide(allow));
-    env.handler.receiveApproval(decide({ kind: "deny" }));
+    env.handler.receiveApproval(decideFor(env, allow));
+    env.handler.receiveApproval(decideFor(env, { kind: "deny" }));
     await running;
     expect(flow.decided).toEqual([allow]);
     expect(types(env.log).filter((t) => t === "channel:approval.accepted")).toHaveLength(1);
@@ -134,13 +137,13 @@ describe("T5: decide", () => {
     const running = env.handler.handle(job);
     await tick();
     env.handler.receiveApproval(
-      decide({ kind: "allow", permissions: { methods: ["rm"], kinds: [] } }),
+      decideFor(env, { kind: "allow", permissions: { methods: ["rm"], kinds: [] } }),
     );
     env.handler.receiveApproval(
-      decide({ kind: "allow", permissions: { methods: [], kinds: [{ from: 9, to: 1 }] } }),
+      decideFor(env, { kind: "allow", permissions: { methods: [], kinds: [{ from: 9, to: 1 }] } }),
     );
     expect(types(env.log)).toEqual(["channel:approval.pending"]);
-    env.handler.receiveApproval(decide(allow));
+    env.handler.receiveApproval(decideFor(env, allow));
     await running;
     expect(flow.decided).toEqual([allow]);
   });
@@ -150,7 +153,7 @@ describe("T5: decide", () => {
     const env = setup({ session: flow.session, now: 1500 });
     const running = env.handler.handle(job);
     await tick();
-    env.handler.receiveApproval(decide(allow));
+    env.handler.receiveApproval(decideFor(env, allow));
     await running;
     expect(env.approval.some((m) => m.type === "approval.accepted")).toBe(false);
   });

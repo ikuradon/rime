@@ -1,9 +1,9 @@
-/* oxlint-disable eslint/max-lines-per-function -- 状態表（docs/architecture.md 5 章）の遷移ごとの試験 */
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-assignment, typescript/no-unsafe-type-assertion -- 状態表（docs/architecture.md 5 章）の遷移ごとの試験 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Approval, ApprovalRequest } from "../ui/confirm-contract.ts";
 import { jobTag } from "./notice.ts";
 import { RELEASE_MS } from "./transport.ts";
-import { accountId, job, jobId, setup } from "./handler-support.ts";
+import { accountId, job, jobId, setup, decideFor } from "./handler-support.ts";
 
 const request: ApprovalRequest = {
   accountId,
@@ -20,7 +20,6 @@ const allow = {
   permissions: { methods: ["sign_event"], kinds: [{ from: 1, to: 1 }] },
 };
 const get = { type: "approval.get", accountId, jobId };
-const decide = (approval: unknown) => ({ type: "approval.decide", accountId, jobId, approval });
 const types = (log: string[]): string[] => log.filter((entry) => entry.startsWith("channel:"));
 const tick = async (): Promise<void> => {
   await vi.advanceTimersByTimeAsync(0);
@@ -77,7 +76,7 @@ describe("T6: the lease ended while the job is open", () => {
     await env.handler.handle(job);
     env.approval.length = 0;
     env.handler.receiveApproval(get);
-    env.handler.receiveApproval(decide(allow));
+    env.handler.receiveApproval(decideFor(env, allow));
     expect(env.approval).toEqual([]);
     expect(flow.decided).toEqual([]);
   });
@@ -94,7 +93,7 @@ describe("T6: the lease ended while the job is open", () => {
     });
     await env.handler.handle(job);
     env.approval.length = 0;
-    env.handler.receiveApproval(decide(allow));
+    env.handler.receiveApproval(decideFor(env, allow));
     expect(env.approval).toEqual([]);
     expect(env.handler.hub.has(accountId, jobId)).toBe(false);
   });
@@ -187,7 +186,9 @@ describe("clock and signer-side expiry (review 4)", () => {
     await vi.advanceTimersByTimeAsync(61_000);
     await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
     await running;
-    expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
+    expect(env.approval).toEqual([
+      { type: "approval.released", accountId, jobId, attempt: expect.any(String) },
+    ]);
     expect(env.free()).toBe(true);
   });
 
@@ -203,7 +204,9 @@ describe("clock and signer-side expiry (review 4)", () => {
       }),
     });
     await env.handler.handle(job);
-    expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
+    expect(env.approval).toEqual([
+      { type: "approval.released", accountId, jobId, attempt: expect.any(String) },
+    ]);
   });
 
   it("cuts a stuck renew at the signer's earlier ask deadline and tells released (the job continues)", async () => {
@@ -227,7 +230,12 @@ describe("clock and signer-side expiry (review 4)", () => {
     await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
     await running;
     expect(signal?.aborted).toBe(true);
-    expect(env.approval.at(-1)).toEqual({ type: "approval.released", accountId, jobId });
+    expect(env.approval.at(-1)).toEqual({
+      type: "approval.released",
+      accountId,
+      jobId,
+      attempt: expect.any(String),
+    });
     expect(env.free()).toBe(true);
   });
 });
@@ -269,10 +277,12 @@ describe("T14/T16: late pushes and the deadline", () => {
     await tick();
     env.clock.now = 1500;
     env.approval.length = 0;
-    env.handler.receiveApproval(decide(allow));
+    env.handler.receiveApproval(decideFor(env, allow));
     expect(env.approval).toEqual([]);
     await running;
-    expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
+    expect(env.approval).toEqual([
+      { type: "approval.released", accountId, jobId, attempt: expect.any(String) },
+    ]);
   });
 
   it("the page holding the lock means the SW sends nothing about the job", async () => {
@@ -280,7 +290,7 @@ describe("T14/T16: late pushes and the deadline", () => {
     await env.handler.handle(job);
     expect(types(env.log)).toEqual([]);
     env.handler.receiveApproval(get);
-    env.handler.receiveApproval(decide(allow));
+    env.handler.receiveApproval(decideFor(env, allow));
     expect(env.approval).toEqual([]);
   });
 });

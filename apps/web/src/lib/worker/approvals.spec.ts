@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
 import { describe, expect, it } from "vite-plus/test";
 import type { Approval, ApprovalMessage, ApprovalRequest } from "../ui/confirm-contract.ts";
 import { ApprovalHub, parseApproval } from "./approvals.ts";
@@ -17,6 +17,10 @@ const allow = {
   permissions: { methods: ["sign_event"], kinds: [{ from: 1, to: 1 }] },
 };
 
+const attemptOf = (sent: ApprovalMessage[]): string =>
+  (sent.findLast((m) => m.type === "approval.pending") as { attempt: string } | undefined)
+    ?.attempt ?? "none";
+
 function hub(now = 1000) {
   const sent: ApprovalMessage[] = [];
   const instance = new ApprovalHub(
@@ -31,12 +35,24 @@ describe("approval hub", () => {
   it("resolves approve() with a copy of the user's decision and accepts it once", async () => {
     const { sent, instance } = hub();
     const decision = instance.approve(request, new AbortController().signal);
-    instance.receive({ type: "approval.decide", accountId, jobId, approval: allow });
+    instance.receive({
+      type: "approval.decide",
+      accountId,
+      jobId,
+      attempt: attemptOf(sent),
+      approval: allow,
+    });
     const approval: Approval = await decision;
     expect(approval).toEqual(allow);
     expect(approval).not.toBe(allow);
     const count = sent.length;
-    instance.receive({ type: "approval.decide", accountId, jobId, approval: { kind: "deny" } });
+    instance.receive({
+      type: "approval.decide",
+      accountId,
+      jobId,
+      attempt: attemptOf(sent),
+      approval: { kind: "deny" },
+    });
     instance.receive({ type: "approval.get", accountId, jobId });
     expect(sent).toHaveLength(count);
   });
@@ -45,7 +61,13 @@ describe("approval hub", () => {
     const { sent, instance } = hub(2000);
     void instance.approve(request, new AbortController().signal);
     sent.length = 0;
-    instance.receive({ type: "approval.decide", accountId, jobId, approval: allow });
+    instance.receive({
+      type: "approval.decide",
+      accountId,
+      jobId,
+      attempt: attemptOf(sent),
+      approval: allow,
+    });
     expect(sent).toEqual([]);
   });
 
@@ -60,7 +82,13 @@ describe("approval hub", () => {
     const { sent, instance } = hub();
     void instance.approve(request, new AbortController().signal);
     sent.length = 0;
-    instance.receive({ type: "approval.decide", accountId, jobId, approval });
+    instance.receive({
+      type: "approval.decide",
+      accountId,
+      jobId,
+      attempt: attemptOf(sent),
+      approval,
+    });
     expect(sent).toEqual([]);
     expect(parseApproval(approval)).toBeNull();
   });
@@ -91,6 +119,60 @@ describe("approval hub", () => {
     const { sent, instance } = hub();
     void instance.approve(request, new AbortController().signal);
     instance.receive({ type: "approval.get", accountId, jobId });
-    expect(sent.at(-1)).toEqual({ type: "approval.pending", request });
+    expect(sent.at(-1)).toEqual({ type: "approval.pending", request, attempt: expect.any(String) });
+  });
+
+  it("ignores a decide whose attempt is not the current form's (v2)", () => {
+    const { sent, instance } = hub();
+    void instance.approve(request, new AbortController().signal);
+    sent.length = 0;
+    instance.receive({
+      type: "approval.decide",
+      accountId,
+      jobId,
+      attempt: "old",
+      approval: allow,
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("sends accepted only after the signer's wait received the decision, never after the wait ended", async () => {
+    const { sent, instance } = hub();
+    const ended = new AbortController();
+    const waiting = instance.approve(request, new AbortController().signal);
+    instance.receive({
+      type: "approval.decide",
+      accountId,
+      jobId,
+      attempt: attemptOf(sent),
+      approval: allow,
+    });
+    // 判断を受け取った（待ちの連鎖に渡った）後に accepted。
+    expect(sent.some((m) => m.type === "approval.accepted")).toBe(false);
+    await waiting;
+    expect(sent.at(-1)).toMatchObject({ type: "approval.accepted" });
+    // 署名器が先に待ちを終えた（abort）ときは、保留がなく decide は何も起こさない。
+    const second = hub();
+    second.instance.approve(request, ended.signal).catch(() => {});
+    ended.abort();
+    second.sent.length = 0;
+    second.instance.receive({
+      type: "approval.decide",
+      accountId,
+      jobId,
+      attempt: "x",
+      approval: allow,
+    });
+    expect(second.sent).toEqual([]);
+  });
+
+  it("new attempts for each ask, so a re-push shows a new form", () => {
+    const first = hub();
+    void first.instance.approve(request, new AbortController().signal);
+    const a = attemptOf(first.sent);
+    first.instance.finish(accountId, jobId, "released");
+    first.instance.begin(accountId, jobId);
+    void first.instance.approve(request, new AbortController().signal);
+    expect(attemptOf(first.sent)).not.toBe(a);
   });
 });

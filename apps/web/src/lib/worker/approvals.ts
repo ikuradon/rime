@@ -36,6 +36,8 @@ export function parseApproval(value: unknown): Approval | null {
 
 interface Pending {
   request: ApprovalRequest;
+  /** この確認（pending）の識別子。ページは今のフォームの attempt と合う decide だけ送る。 */
+  attempt: string;
   resolve(approval: Approval): void;
   decided: boolean;
 }
@@ -44,15 +46,23 @@ function key(accountId: string, jobId: string): string {
   return `${accountId}:${jobId}`;
 }
 
+/** 試行の識別子（SW の一回の確認）。再配送の後の新しい pending は新しい attempt になる。 */
+function newAttempt(): string {
+  return crypto.randomUUID();
+}
+
 /**
- * 確認ページとの BroadcastChannel の窓口（状態表 docs/architecture.md 5 章、契約は ui/confirm-contract.ts）。
- * - SW がロックを持つ間（begin〜finish）だけジョブを扱い、保留中の要求（S2）を持つ。
- * - finish は**ロックを放す前に**一度だけ呼ぶ。released（処理だけの終わり）か closed（ジョブの終わり）を送る。
- * - ロックを持たないジョブについて、状態を作り出す通知（pending・accepted）は送らない。
+ * 確認ページとの BroadcastChannel の窓口（状態表 v2: docs/architecture.md 5 章、契約は ui/confirm-contract.ts）。
+ * ジョブを処理するのは SW だけ。ページは get・decide を送り、SW は pending・accepted・released・closed を返す。
+ * - SW が処理する間（begin〜finish）だけジョブを扱い、保留中の確認（S2）を持つ。
+ * - finish は**ロックを放す前に**一度だけ呼ぶ。released（SW の待ちの終わり）か closed（ジョブの終わり）を送る。
+ *   finish の後は、そのジョブについて何も送らない（U13）。
+ * - accepted は、署名器が判断を受け取った後だけ送る。
  */
 export class ApprovalHub {
   private readonly pending = new Map<string, Pending>();
-  private readonly processing = new Set<string>();
+  private readonly processing = new Map<string, string>();
+
   constructor(
     private readonly channel: Outbox,
     private readonly now: () => number,
@@ -60,20 +70,22 @@ export class ApprovalHub {
 
   /** このジョブの SW の処理を始める（ロックを取った直後）。 */
   begin(accountId: string, jobId: string): void {
-    this.processing.add(key(accountId, jobId));
+    this.processing.set(key(accountId, jobId), newAttempt());
   }
 
   /**
    * 処理を終える。**ロックを放す前に**一度だけ呼ぶ。保留を捨て、released か closed を送る。
-   * 送るのはこの一回だけで、解放後に遅れて届いた get・decide には何も送らない（ロックを持たないジョブ）。
+   * 送るのはこの一回だけで、解放後に届いた get・decide には何も送らない。
    */
   finish(accountId: string, jobId: string, ending: Ending): void {
     const id = key(accountId, jobId);
-    if (!this.processing.delete(id)) return;
+    const attempt = this.processing.get(id);
+    if (attempt === undefined) return;
+    this.processing.delete(id);
     this.pending.delete(id);
     this.send(
       ending === "released"
-        ? { type: "approval.released", accountId, jobId }
+        ? { type: "approval.released", accountId, jobId, attempt }
         : { type: "approval.closed", accountId, jobId, reason: ending },
     );
   }
@@ -89,17 +101,19 @@ export class ApprovalHub {
   }
 
   /**
-   * lib/signer の approve に渡す。ロックを持たないジョブ・終わった待ち（abort 済み）では何も登録せず、
+   * lib/signer の approve に渡す。処理中でないジョブ・終わった待ち（abort 済み）では何も登録せず、
    * 判断が来ない待ちにする（署名器はすでに待ちを終えている）。
    */
   approve(notice: ApprovalRequest, signal: AbortSignal): Promise<Approval> {
     const id = key(notice.accountId, notice.jobId);
     const { promise, resolve } = Promise.withResolvers<Approval>();
     if (!this.processing.has(id) || signal.aborted) return promise;
-    const entry: Pending = { request: notice, resolve, decided: false };
+    const entry: Pending = { request: notice, attempt: newAttempt(), resolve, decided: false };
     this.pending.set(id, entry);
+    // released は、今ページが出しているフォームの attempt で送る（待ちが先に終わっても覚えておく）。
+    this.processing.set(id, entry.attempt);
     // ページはすでに approval.get で待っているかもしれない。待たせずにこちらから詳細を送る。
-    this.send({ type: "approval.pending", request: notice });
+    this.send({ type: "approval.pending", request: notice, attempt: entry.attempt });
     signal.addEventListener(
       "abort",
       () => {
@@ -108,7 +122,19 @@ export class ApprovalHub {
       },
       { once: true },
     );
-    return promise;
+    // accepted は、判断が署名器の待ちの連鎖に渡る瞬間（署名器が受け取った後）に送る。decide を受けた時点では
+    // 送らない。署名器が先に待ちを終えていれば（abort）、この連鎖は動かず accepted も送らない。
+    return promise.then((approval) => {
+      if (this.processing.has(id)) {
+        this.send({
+          type: "approval.accepted",
+          accountId: notice.accountId,
+          jobId: notice.jobId,
+          attempt: entry.attempt,
+        });
+      }
+      return approval;
+    });
   }
 
   /** BroadcastChannel で届いたデータ。契約外・形の違うものは無視する。 */
@@ -124,25 +150,23 @@ export class ApprovalHub {
     ) {
       return;
     }
-    const id = key(accountId, jobId);
-    const entry = this.pending.get(id);
-    // 保留がない（ロックを持たない・まだ詳細がない・終わった）ときは何も答えない。
-    // ページはロックを取って代行する。ロックを放した後に旧処理の知らせを送り直すと、遅れて届いて
-    // 代行を止めうる（状態表 T13）。
+    // 保留がない（処理していない・まだ確認が出ていない・終わった）ときは何も答えない（U9）。
+    const entry = this.pending.get(key(accountId, jobId));
     if (entry === undefined) return;
     if (type === "approval.get") {
       // 判断を受け付け済みなら、完了の知らせ（finish）が続く。ここでは何も送らない。
-      if (!entry.decided) this.send({ type: "approval.pending", request: entry.request });
+      if (!entry.decided) {
+        this.send({ type: "approval.pending", request: entry.request, attempt: entry.attempt });
+      }
       return;
     }
-    if (entry.decided) return;
+    if (entry.decided || data["attempt"] !== entry.attempt) return;
     const approval = parseApproval(data["approval"]);
     if (approval === null) return;
     // 期限（署名器の ask の期限・ジョブの締め切り）を過ぎて届いた判断は受け付けない。何も送らない:
-    // ページへの released・closed は、ロックを持つ側の終了処理（finish）が一度だけ、ジョブの状態に基づいて送る。
+    // released・closed は終了処理（finish）が一度だけ送る。
     if (this.now() >= entry.request.deadline) return;
     entry.decided = true;
     entry.resolve(approval);
-    this.send({ type: "approval.accepted", accountId, jobId });
   }
 }

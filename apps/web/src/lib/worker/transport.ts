@@ -24,24 +24,27 @@ export function abortableFetch(
     base(input, { ...init, signal: init?.signal ? either(signal, init.signal) : signal });
 }
 
-/** 後始末の release をサーバに届けるための上限（ミリ秒）。ジョブの signal の abort とは別に数える。 */
+/** 後始末（release）の所有期間の上限（ミリ秒）。切断（cut）から数え、後始末全体で共通。 */
 export const RELEASE_MS = 5000;
 
 /**
  * ジョブの signal で通信を打ち切る fetch。ただし `/release` だけは、その abort では打ち切らず、
- * 上限（RELEASE_MS）つきの別の signal で送る（abort の後でも署名器の後始末の release がサーバに届く）。
- * release が止まったときはその上限で諦め、サーバのリースの満了に任せる。
+ * 後始末の所有期間の signal（releaseSignal）が有効な間だけ送る。
+ * releaseSignal は SW がロックを放す前に失効する。失効後は release を新しく始めず、送信中のものも打ち切る
+ * （放した後は何も送らない）。release が止まったら所有期間の満了で諦め、サーバのリースの満了に任せる。
  */
 export function gatedFetch(
   signal: AbortSignal,
+  releaseSignal: AbortSignal,
   base: typeof fetch = globalThis.fetch.bind(globalThis),
 ): typeof fetch {
   const gated = abortableFetch(signal, base);
   return (input, init) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const release = new URL(url, "http://local.invalid").pathname.endsWith("/release");
-    return release
-      ? base(input, { ...init, signal: AbortSignal.timeout(RELEASE_MS) })
-      : gated(input, init);
+    if (!new URL(url, "http://local.invalid").pathname.endsWith("/release"))
+      return gated(input, init);
+    if (releaseSignal.aborted)
+      return Promise.reject(new DOMException("tenure ended", "AbortError"));
+    return base(input, { ...init, signal: releaseSignal });
   };
 }

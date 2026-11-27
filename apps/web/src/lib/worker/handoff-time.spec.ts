@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { Approval, ApprovalRequest } from "../ui/confirm-contract.ts";
 import { RELEASE_MS } from "./transport.ts";
-import { accountId, job, jobId, setup } from "./handler-support.ts";
+import { accountId, job, jobId, setup, decideFor } from "./handler-support.ts";
 
 const request: ApprovalRequest = {
   accountId,
@@ -18,7 +18,6 @@ const allow = {
   kind: "allow",
   permissions: { methods: ["sign_event"], kinds: [{ from: 1, to: 1 }] },
 };
-const decide = (approval: unknown) => ({ type: "approval.decide", accountId, jobId, approval });
 const tick = async (): Promise<void> => {
   await vi.advanceTimersByTimeAsync(0);
 };
@@ -71,7 +70,7 @@ async function stuckAsk(askDeadline: number) {
   await vi.advanceTimersByTimeAsync((askDeadline - 1000) * 1000);
   // 止まった署名器の後始末（release の上限）を待ってから、ロックと通知が決まる。
   await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
-  env.handler.receiveApproval(decide(allow));
+  env.handler.receiveApproval(decideFor(env, allow));
   await running;
   return env;
 }
@@ -95,7 +94,7 @@ describe("the ask deadline and the job deadline (L19)", () => {
     const running = env.handler.handle(job);
     await tick();
     env.clock.now = 1499;
-    env.handler.receiveApproval(decide(allow));
+    env.handler.receiveApproval(decideFor(env, allow));
     await running;
     expect(env.approval.map((m) => m.type)).toEqual([
       "approval.pending",

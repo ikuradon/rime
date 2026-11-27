@@ -20,6 +20,8 @@ export interface SessionHooks {
   approve: NonNullable<SignerOptions["approve"]>;
   /** ジョブの締め切りで abort する。通信（fetch）はこれで打ち切る。 */
   signal: AbortSignal;
+  /** 後始末（release）の所有期間。SW がロックを放す前に失効し、失効後は何も送らない。 */
+  releaseSignal: AbortSignal;
   /** 処理するジョブ（終了の根拠はこのジョブ自身の応答だけ）。 */
   jobId?: string;
 }
