@@ -1388,7 +1388,10 @@ gzip 約 47 kB、押すまで読み込まない）になり、`apps/web/scripts/
 本番 CSP の `worker-src 'self'` を検査する。jsQR のライセンスは `static/THIRD_PARTY_LICENSES.txt` に置き、
 読み取り画面から開ける。端末の追加（`/devices`）は読み取った文字列を `pairingInvite(text, api.origin)` で
 検査して招待欄に入れるだけで、「追加する」まで登録を始めない。「絵文字で照合する」への切替は I4b まで出さない。
-D2（`/join`）の招待は従来どおり文字列で表示し、QR の描画（符号化）は含めない。実機（iOS Safari）の確認は上の項目のとおり C6 で行う。
+D2（`/join`）は招待を QR でも表示する（I5b）。`apps/web/src/lib/qr/render.ts` が qrcode-generator 2.0.4（MIT、
+`createSvgTag` などの文字列出力は使わない）の module 表から SVG を `createElementNS` で組み立てる（`innerHTML` 等なし、CSP は不変）。
+誤り訂正は M、余白は規格の 4 モジュールを SVG の内側に白で描き、色は常に白地に黒（ダークモードでも反転しない）。
+招待の文字列とコピーは残し、期限（10 分）が切れると QR と文字列を画面から消す。実機（iOS Safari）の確認は上の項目のとおり C6 で行う。
 
 #### 4.5.2 カメラなしの端末追加（SAS v1、HIGH_RISK 設計案）
 

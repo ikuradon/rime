@@ -233,6 +233,15 @@ export class RecipientEnrollment {
     this.session = undefined;
   }
 
+  /**
+   * 期限（inviteUntil）を過ぎた招待のセッション（pairing_secret）だけを捨てる。開封済みの結果と確認は残す。
+   * 開封の最中は、その呼び出しが同じセッションを使っているので触らない（呼び出し側が後でもう一度呼ぶ）。
+   */
+  expireInvite(): void {
+    if (this.session === undefined || this.preparing || Date.now() < this.inviteUntil) return;
+    this.dropInvite();
+  }
+
   free(): void {
     this.dropInvite();
     for (const { result } of this.opened.values()) result.free();

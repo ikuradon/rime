@@ -18,7 +18,10 @@ class FakeBroadcast {
   }
 }
 
-vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
+vi.mock("$app/paths", () => ({
+  resolve: (path: string) => path,
+  asset: (path: string) => `/${path}`,
+}));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: { phase: "none", rt: {}, boot: { kind: "none" }, adopt: vi.fn<() => Promise<void>>() },
 }));
@@ -32,7 +35,7 @@ const { default: Page } = await import("./+page.svelte");
 beforeEach(() => {
   vi.stubGlobal("BroadcastChannel", FakeBroadcast);
   mocks.startJoining.mockResolvedValue({
-    attempt: { free: vi.fn<() => void>() },
+    attempt: { free: vi.fn<() => void>(), expireInvite: vi.fn<() => void>() },
     invite: "rime-pair:xyz",
     inviteUntil: Date.now() + 600_000,
   });
@@ -64,4 +67,111 @@ test("D: an enrollment notice runs the next poll at once instead of waiting for 
   });
   cleanup();
   expect(mocks.listeners).toHaveLength(0);
+});
+
+const INVITE = "rime-pair:SECRETSECRETSECRET";
+
+test("the invite is shown as a QR plus the text, and the secret is only in the pixels and the text box", async () => {
+  mocks.startJoining.mockResolvedValue({
+    attempt: { free: vi.fn<() => void>(), expireInvite: vi.fn<() => void>() },
+    invite: INVITE,
+    inviteUntil: Date.now() + 600_000,
+  });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const href = location.href;
+  const { container } = render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
+  await waitFor(() => {
+    expect(container.querySelector("svg[role='img']")).not.toBeNull();
+  });
+  expect(container.querySelectorAll("svg[role='img'] path")).toHaveLength(1);
+  expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").value).toBe(INVITE);
+  for (const el of document.body.querySelectorAll("*")) {
+    for (const name of el.getAttributeNames()) {
+      expect(el.getAttribute(name)).not.toContain("SECRETSECRET");
+    }
+  }
+  expect(location.href).toBe(href);
+  expect(log).not.toHaveBeenCalled();
+  expect(warn).not.toHaveBeenCalled();
+});
+
+test("when the invite expires the QR and the text disappear and only the expired invite session is released", async () => {
+  const free = vi.fn<() => void>();
+  const expireInvite = vi.fn<() => void>();
+  mocks.startJoining.mockResolvedValue({
+    attempt: { free, expireInvite },
+    invite: INVITE,
+    inviteUntil: Date.now() + 1200,
+  });
+  const { container } = render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
+  await waitFor(() => {
+    expect(container.querySelector("svg[role='img']")).not.toBeNull();
+  });
+  expect(expireInvite).not.toHaveBeenCalled();
+  await waitFor(
+    () => {
+      expect(screen.getByText("コードの期限が切れました。もう一度作ってください。")).toBeTruthy();
+    },
+    { timeout: 4000 },
+  );
+  expect(container.querySelector("svg")).toBeNull();
+  expect(screen.queryByLabelText("招待コード")).toBeNull();
+  expect(screen.queryByRole("button", { name: "コピーする" })).toBeNull();
+  expect(document.body.textContent).not.toContain("SECRETSECRET");
+  // 期限切れの招待のセッションだけを捨てる。試行全体の free() は呼ばない（開封済みの登録を壊さない）。
+  expect(expireInvite).toHaveBeenCalled();
+  expect(free).not.toHaveBeenCalled();
+});
+
+test("after the registration succeeded the expiry still releases the invite session, and the page keeps no invite text", async () => {
+  const expireInvite = vi.fn<() => void>();
+  mocks.startJoining.mockResolvedValue({
+    attempt: { free: vi.fn<() => void>(), expireInvite },
+    invite: INVITE,
+    inviteUntil: Date.now() + 1200,
+  });
+  mocks.pollJoining.mockResolvedValue({ account: {}, persistent: true });
+  render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
+  await waitFor(() => {
+    expect(screen.getByText("追加されました。この端末でも署名の要求を受けられます。")).toBeTruthy();
+  });
+  expect(expireInvite).not.toHaveBeenCalled();
+  // 完了画面に留まったまま期限を過ぎる。
+  await waitFor(
+    () => {
+      expect(expireInvite).toHaveBeenCalled();
+    },
+    { timeout: 4000 },
+  );
+  expect(document.body.textContent).not.toContain("SECRETSECRET");
+  expect(screen.queryByLabelText("招待コード")).toBeNull();
+});
+
+test("an expired attempt stays expired when the device clock moves back, and can be remade", async () => {
+  const start = Date.now();
+  mocks.startJoining.mockResolvedValue({
+    attempt: { free: vi.fn<() => void>(), expireInvite: vi.fn<() => void>() },
+    invite: INVITE,
+    inviteUntil: start + 1200,
+  });
+  const { container } = render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
+  await waitFor(
+    () => {
+      expect(screen.getByText("コードの期限が切れました。もう一度作ってください。")).toBeTruthy();
+    },
+    { timeout: 4000 },
+  );
+  // 時計が期限の前に戻る。
+  vi.spyOn(Date, "now").mockReturnValue(start);
+  await sleep(2200);
+  expect(screen.getByText("コードの期限が切れました。もう一度作ってください。")).toBeTruthy();
+  expect(container.querySelector("svg")).toBeNull();
+  expect(screen.queryByLabelText("招待コード")).toBeNull();
+  await userEvent.setup().click(screen.getByRole("button", { name: "作り直す" }));
+  expect(screen.getByRole("button", { name: "招待コードを作る" })).toBeTruthy();
 });

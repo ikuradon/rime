@@ -8,6 +8,7 @@
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { describeError } from "../../lib/ui/messages.ts";
   import { ignore } from "../../lib/ui/time.ts";
+  import InviteQr from "../../lib/ui/components/InviteQr.svelte";
 
   let invite = $state("");
   let until = $state(0);
@@ -22,7 +23,21 @@
   let starting = $state(false);
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
-  const expired = $derived(invite !== "" && remaining === 0 && !done);
+  // 一度期限が来た試行は、端末の時計が戻っても期限切れのまま。「作り直す」でだけ戻る。
+  let lapsed = $state(false);
+  const expired = $derived(lapsed && !done);
+
+  // 期限で招待の文字列への参照を落とし、期限切れの招待のセッション（pairing_secret）を解放する（設計 4.5）。
+  // 登録が成功していても同じ（画面の表示とは別）。開封の最中は解放を見送るので、秒ごとに繰り返す。
+  // 開封済みの登録の確認には触れない。
+  $effect(() => {
+    void now;
+    if (until === 0) return;
+    if (remaining === 0) lapsed = true;
+    if (!lapsed) return;
+    invite = "";
+    attempt?.expireInvite();
+  });
 
   async function begin(): Promise<void> {
     const rt = app.rt;
@@ -39,6 +54,7 @@
       attempt = joining.attempt;
       invite = joining.invite;
       until = joining.inviteUntil;
+      lapsed = false;
       void poll(joining.attempt, rt);
     } catch (cause) {
       error = describeError(cause);
@@ -68,6 +84,8 @@
         const result = await pollJoining(rt, current);
         if (result !== null) {
           persistent = result.persistent;
+          // 登録できたので、招待（pairing_secret を含む文字列）はもう要らない。
+          invite = "";
           await app.adopt(result.account, result.persistent);
           done = true;
           return;
@@ -130,7 +148,7 @@
       </p>
     {/if}
     <a class="button" href={resolve("/")}>ホームへ</a>
-  {:else if invite === ""}
+  {:else if until === 0}
     <p>
       すでに Rime
       を使っている端末の「端末」のページで、下に出る招待コードを入力すると、この端末が追加されます。
@@ -148,17 +166,21 @@
         既存の端末の「端末」のページにある「端末を追加する」へ、このコードを貼り付けてください。このコードは
         10 分で使えなくなります。
       </p>
-      <textarea readonly rows="4" spellcheck="false" value={invite} aria-label="招待コード"
-      ></textarea>
-      <div class="actions">
-        <button
-          type="button"
-          class="secondary"
-          onclick={() => navigator.clipboard.writeText(invite).catch(ignore)}
-        >
-          コピーする
-        </button>
-      </div>
+      {#if !expired}
+        <p class="muted">既存の端末のカメラで、この QR コードを読み取ることもできます。</p>
+        <InviteQr value={invite} />
+        <textarea readonly rows="4" spellcheck="false" value={invite} aria-label="招待コード"
+        ></textarea>
+        <div class="actions">
+          <button
+            type="button"
+            class="secondary"
+            onclick={() => navigator.clipboard.writeText(invite).catch(ignore)}
+          >
+            コピーする
+          </button>
+        </div>
+      {/if}
       {#if expired}
         <p class="error" role="alert">コードの期限が切れました。もう一度作ってください。</p>
         <div class="actions">
@@ -166,6 +188,8 @@
             type="button"
             onclick={() => {
               invite = "";
+              until = 0;
+              lapsed = false;
               attempt?.free();
               attempt = undefined;
             }}
