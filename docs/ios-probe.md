@@ -1,5 +1,7 @@
 # iPhone 実機テスト（`apps/ios-probe`）
 
+Rime 本体で確かめる続きは [iphone-rime.md](iphone-rime.md)。
+
 Rime の前提を iPhone の実機で確かめるための、**使い捨ての**確認用 PWA。本番の WebApp（`apps/web`）とは
 別物で、コードも鍵も共有しない。テストが済んだら捨ててよい。
 
