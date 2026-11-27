@@ -53,7 +53,7 @@ function canonicalOrigin(value: string): boolean {
 /** Device clients use the public origin. A Vite proxy can pass the same target through. */
 export class ApiClient {
   private clockOffset = { ms: 0 };
-  private signal: AbortSignal | undefined;
+  private requestSignal: (() => AbortSignal) | undefined;
 
   constructor(
     readonly origin: string,
@@ -77,9 +77,20 @@ export class ApiClient {
 
   /** Scope cancellation to one operation while sharing the server clock. */
   withSignal(signal: AbortSignal): ApiClient {
+    return this.withRequestSignal(() => signal);
+  }
+
+  /** Give each HTTP request, including its response body, a fresh deadline. */
+  withRequestTimeout(timeoutMs: number): ApiClient {
+    return this.withRequestSignal(() => AbortSignal.timeout(timeoutMs));
+  }
+
+  private withRequestSignal(createSignal: () => AbortSignal): ApiClient {
     const client = new ApiClient(this.origin, this.signer, this.transport, this.requestOrigin);
     client.clockOffset = this.clockOffset;
-    client.signal = this.signal === undefined ? signal : AbortSignal.any([this.signal, signal]);
+    const outer = this.requestSignal;
+    client.requestSignal =
+      outer === undefined ? createSignal : () => AbortSignal.any([outer(), createSignal()]);
     return client;
   }
 
@@ -144,14 +155,15 @@ export class ApiClient {
       throw new ApiFailure("invalid_request");
     }
     const headers = this.headers(method, target, bytes, signed);
+    const signal = this.requestSignal?.();
     let response: Response;
     try {
-      this.signal?.throwIfAborted();
+      signal?.throwIfAborted();
       response = await this.transport(this.requestOrigin + target, {
         method,
         headers,
         ...(bytes.length > 0 && { body: bytes }),
-        ...(this.signal === undefined ? {} : { signal: this.signal }),
+        ...(signal === undefined ? {} : { signal }),
         credentials: "omit",
         redirect: "error",
         cache: "no-store",
@@ -163,7 +175,7 @@ export class ApiClient {
     try {
       if (response.status !== 204) json = await response.json();
     } catch {
-      if (this.signal?.aborted === true) throw new ApiFailure("network");
+      if (signal?.aborted === true) throw new ApiFailure("network");
       throw new ApiFailure("invalid_response", response.status);
     }
     if (!response.ok) throw responseFailure(response.status, json);

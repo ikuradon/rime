@@ -1,5 +1,8 @@
+/* oxlint-disable import/max-dependencies -- exercises real HTTP, Wasm, storage, and UI sync together */
 import { createServer, request, type Server } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vite-plus/test";
+import { append } from "../sync/integration-support.ts";
 import { emptyDb, wasmOf } from "../sync/recovery.integration-support.ts";
 import { openAccount, type Account } from "../ui/account-flow.ts";
 import { AppState } from "../ui/app.svelte.ts";
@@ -24,7 +27,7 @@ interface Scenario {
 
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer();
+  if (available) server = await launchDeviceServer(3);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -120,13 +123,9 @@ async function activateKit(owner: Account) {
   }
 }
 
-function shortenNextMembershipDeadline() {
+function shortenMembershipRequestTimeouts() {
   const timeout = AbortSignal.timeout.bind(AbortSignal);
-  const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-    if (ms !== 20_000) return timeout(ms);
-    spy.mockRestore();
-    return timeout(1500);
-  });
+  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(ms === 20_000 ? 1500 : ms));
 }
 
 const cases = [
@@ -160,7 +159,7 @@ test.skipIf(!available).each(cases.map((scenario, invite) => ({ scenario, invite
     const storage = emptyDb();
     try {
       await app.adopt(openAccount(rt, owner.key, owner.accountId, owner.identity), true);
-      shortenNextMembershipDeadline();
+      shortenMembershipRequestTimeouts();
       await Promise.all([
         expect(app.refreshDevices()).rejects.toMatchObject({ code: "network" }),
         (async () => {
@@ -186,4 +185,82 @@ test.skipIf(!available).each(cases.map((scenario, invite) => ({ scenario, invite
     }
   },
   20_000,
+);
+
+async function appendHistory(owner: Account) {
+  // Write from an independent cache so the publishing tab has to catch up.
+  const db = emptyDb();
+  const writer = openAccount({ ...owner.rt, db }, owner.key, owner.accountId, owner.identity);
+  try {
+    for (let i = 1; i <= 257; i += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each signed entry extends the previous head
+      await append(writer.log, {
+        kind: "restrict",
+        client: owner.key.publicKey,
+        operationId: i.toString(16).padStart(64, "0"),
+        effect: { kind: "block" },
+      });
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function slowHistory() {
+  const pages: number[] = [];
+  let started = 0;
+  let elapsed = 0;
+  const transport: typeof fetch = async (input, init) => {
+    const path = new URL(requestUrl(input)).pathname;
+    const offset = /^\/v1\/sync\/records\/after\/(\d+)$/u.exec(path)?.[1];
+    if (offset === undefined || pages.length >= 2) return server.forward(input, init);
+    if (pages.length === 0) started = performance.now();
+    await delay(10_250, undefined, { signal: init?.signal ?? undefined });
+    const reply = await server.forward(input, init);
+    pages.push(Number(offset));
+    elapsed = performance.now() - started;
+    return reply;
+  };
+  return { transport, pages, elapsed: () => elapsed };
+}
+
+test.skipIf(!available)(
+  "publishes and verifies the kit after two responsive log pages take over 20 seconds to read",
+  async () => {
+    stubStorage();
+    const owner = await registerOwner(server, 2);
+    const storage = emptyDb();
+    try {
+      await appendHistory(owner);
+      const kit = await activateKit(owner);
+      try {
+        const { transport, elapsed, pages } = slowHistory();
+        const app = new AppState();
+        app.account = openAccount(
+          { ...owner.rt, transport },
+          owner.key,
+          owner.accountId,
+          owner.identity,
+        );
+        await app.refreshDevices();
+        expect(pages).toEqual([1, 257]);
+        expect(elapsed()).toBeGreaterThan(20_000);
+        expect(app.publishedMembers?.has(kit.key)).toBe(true);
+        await verifySavedKit(
+          await wasmOf(),
+          storage,
+          server.publicOrigin,
+          kit.file,
+          server.forward,
+        );
+      } finally {
+        kit.file.fill(0);
+      }
+    } finally {
+      storage.close();
+      owner.key.free();
+      owner.rt.db.close();
+    }
+  },
+  85_000,
 );
