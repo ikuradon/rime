@@ -28,6 +28,7 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: { phase: "ready", account: { api: { now: () => mocks.now } } },
 }));
 vi.mock("../../lib/ui/signer.ts", () => ({
+  gatedAccount: (account: unknown) => account,
   pageSigner: (_account: unknown, approve: Approve) => ({
     handlePush: (message: unknown) => mocks.handlePush(message, approve),
   }),

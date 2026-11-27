@@ -188,8 +188,16 @@ describe("T9・T10: the decision", () => {
     expect(states.at(-1)).toEqual({ phase: "done", decision: "finished" });
   });
 
-  test("T10: a signer that released the job shows closed/expired, a failure shows closed/failed", async () => {
-    const released = setup({ held: false, takeOver: () => Promise.resolve("released") });
+  test("T10: a signer that released the job at the job deadline shows closed/expired, a failure closed/failed", async () => {
+    const clock = { now: 1000 };
+    const released = setup({
+      held: false,
+      now: () => clock.now,
+      takeOver: () => {
+        clock.now = 2000;
+        return Promise.resolve("released");
+      },
+    });
     await released.controller.start();
     expect(released.controller.state).toEqual({ phase: "closed", reason: "expired" });
     const failing = setup({ held: false, takeOver: () => Promise.reject(new Error("boom")) });

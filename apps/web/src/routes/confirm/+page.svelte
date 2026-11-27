@@ -15,7 +15,7 @@
     MINIMAL_PERMISSIONS,
     parseRequestedPermissions,
   } from "../../lib/ui/permissions.ts";
-  import { pageSigner } from "../../lib/ui/signer.ts";
+  import { gatedAccount, pageSigner } from "../../lib/ui/signer.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
 
   const query = $derived(parseConfirmQuery(page.url.searchParams));
@@ -47,8 +47,8 @@
         channel: openApprovalChannel(),
         locks: navigator.locks,
         now: () => account.api.now(),
-        takeOver: async (approve) => {
-          const result = await pageSigner(account, approve).handlePush({
+        takeOver: async (approve, cancel) => {
+          const result = await pageSigner(gatedAccount(account, cancel), approve).handlePush({
             type: "job",
             job_id: query.jobId,
             account_id: query.accountId,

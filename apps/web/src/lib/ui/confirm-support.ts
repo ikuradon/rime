@@ -50,6 +50,7 @@ export function setup(options: {
   held: boolean | (() => boolean);
   now?: number | (() => number);
   takeOver?: ConfirmDeps["takeOver"];
+  pollMs?: number;
 }) {
   const channel = new FakeChannel();
   const states: ConfirmState[] = [];
@@ -60,7 +61,7 @@ export function setup(options: {
       locks: locks(typeof options.held === "function" ? options.held : () => options.held === true),
       now: () => (typeof options.now === "function" ? options.now() : (options.now ?? 1000)),
       takeOver: options.takeOver ?? (() => Promise.resolve("ignored")),
-      pollMs: 5,
+      pollMs: options.pollMs ?? 5,
     },
     (state) => {
       states.push(state);
