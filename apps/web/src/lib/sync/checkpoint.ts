@@ -1,6 +1,7 @@
 import type { SyncHead } from "@rime/api-types";
 import { isRecord } from "../api/error.ts";
 import type { OpenedCheckpoint } from "./wasm.ts";
+import type { LocalLog } from "./store.ts";
 import {
   emptyState,
   lastNarrowing,
@@ -26,6 +27,30 @@ import {
   u64,
   updateRequired,
 } from "./wire.ts";
+
+export function checkpointVersionForProtocol(protocol: 1 | 2): 2 | 3 {
+  return protocol === 2 ? 3 : 2;
+}
+
+/** Reading ahead allows inspection, but publishing must preserve every record. */
+export function writableCheckpointVersion(
+  protocol: 1 | 2,
+  { state, plaintextVersion = 1 }: Pick<LocalLog, "state" | "plaintextVersion">,
+): 2 | 3 {
+  invariant(state !== undefined);
+  if (
+    plaintextVersion > protocol ||
+    (protocol === 1 && state.shared !== undefined) ||
+    state.shared?.policy !== undefined
+  )
+    throw updateRequired;
+  for (const records of [state.pending, state.requests]) {
+    for (const { version = 1 } of records.values()) {
+      if (version > protocol) throw updateRequired;
+    }
+  }
+  return checkpointVersionForProtocol(protocol);
+}
 
 export function checkpointState(
   state: State,
@@ -59,10 +84,12 @@ export function readCheckpoint(
   opened: Pick<OpenedCheckpoint, "state" | "provisionalCount" | "provisionalAt">,
   base: SyncHead,
   signerKey?: string,
+  maximumVersion = 4,
 ): State {
   const raw = decode(opened.state);
   invariant(isRecord(raw) && u64(raw["version"]));
   const version = raw["version"];
+  if (version > maximumVersion) throw updateRequired;
   if (version !== 1 && version !== 2 && version !== 3 && version !== 4) throw updateRequired;
   const state = emptyState();
   invariant(
@@ -108,12 +135,9 @@ function readProvisional(
     try {
       const originSeq = Number(piece.originSeq);
       const { record, version } = readVersionedLogRecord(piece.content, signerKey);
+      if (version > Math.max(1, checkpointVersion - 1)) throw updateRequired;
       invariant(
-        u64(originSeq) &&
-          originSeq > 0 &&
-          originSeq <= baseSeq &&
-          !positions.has(originSeq) &&
-          version <= Math.max(1, checkpointVersion - 1),
+        u64(originSeq) && originSeq > 0 && originSeq <= baseSeq && !positions.has(originSeq),
       );
       invariant(
         (record.kind === "approve_session" ||

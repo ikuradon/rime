@@ -1,6 +1,11 @@
 import type { DeviceList, SyncKeyWraps } from "@rime/api-types";
 import type { ResharedPair, ReshareSource } from "../account/reshare.ts";
-import { checkpointState, readCheckpoint } from "./checkpoint.ts";
+import {
+  checkpointState,
+  checkpointVersionForProtocol,
+  readCheckpoint,
+  writableCheckpointVersion,
+} from "./checkpoint.ts";
 import { firstLocalLog, readLatest, type Reader } from "./read.ts";
 import { emptyState, provisionalId } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
@@ -38,6 +43,7 @@ export async function exportRecovery(
 ): Promise<RecoveryCapsule> {
   const row = await readKitLog(reader, kit.anchor);
   invariant(row.state !== undefined);
+  const checkpointVersion = writableCheckpointVersion(reader.api.protocol, row);
   const anchor = reader.wasm.TrustAnchor.fromBytes(row.anchor);
   try {
     const user = await kit.share("user", list);
@@ -58,11 +64,7 @@ export async function exportRecovery(
           return {
             kitKey: kit.key.publicKey,
             head: row.head,
-            state: checkpointState(
-              row.state,
-              [...row.state.requests.values()],
-              reader.api.protocol === 2 ? 3 : 2,
-            ),
+            state: checkpointState(row.state, [...row.state.requests.values()], checkpointVersion),
             pending: [...row.state.pending.values()].map(({ originSeq, record, version }) => ({
               seq: originSeq,
               id: provisionalId(record),
@@ -86,7 +88,7 @@ export async function exportRecovery(
 
 export function restore(
   capsule: RecoveryCapsule,
-  signerKey?: string,
+  { api, signerKey }: Pick<Reader, "api" | "signerKey">,
 ): NonNullable<LocalLog["state"]> {
   return readCheckpoint(
     {
@@ -106,6 +108,7 @@ export function restore(
     },
     capsule.head,
     signerKey,
+    checkpointVersionForProtocol(api.protocol),
   );
 }
 
@@ -120,7 +123,7 @@ export async function stageRecoveredLog(
   const row = firstLocalLog(wasm, options.anchor);
   await readLatest(options, row, 0, capsule.head);
   invariant(row.epoch > 0);
-  restore(capsule, options.signerKey);
+  restore(capsule, options);
   verifyGrant(options, row, capsule.grant);
   await new LogStore(scope(options)).stageRecovery(capsule);
 }

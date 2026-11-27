@@ -24,7 +24,7 @@ use crate::share::PublicKey;
 const VERSION: u8 = 2;
 const MIN_PLAINTEXT: usize = 1;
 /// Plaintexts of this length or more use the 6-byte prefix `[0, 0, u32]`.
-const EXTENDED_PREFIX_THRESHOLD: usize = 65536;
+pub(crate) const EXTENDED_PREFIX_THRESHOLD: usize = 65536;
 /// Rime's own cap (NIP-44 allows up to 2^32 - 1 bytes and asks implementations
 /// to pick a limit). NIP-46 messages and DMs are far smaller.
 pub const MAX_PLAINTEXT: usize = 4 * 1024 * 1024;

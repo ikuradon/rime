@@ -1,4 +1,5 @@
 import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
+import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 
 const texts: Partial<Record<ClientErrorCode, string>> = {
   bad_request: "サーバーが要求を受け付けませんでした。内容を確かめてやり直してください。",
@@ -26,6 +27,7 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
 
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
+  if (error === updateRequired) return permissionLogUpdateMessage;
   if (error instanceof ApiFailure) {
     return texts[error.code] ?? "予期しない問題が起きました。";
   }

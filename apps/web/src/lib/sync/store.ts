@@ -33,6 +33,7 @@ export interface LocalLog {
 }
 
 export interface Candidate {
+  checkpointVersion?: 2 | 3;
   publish: PublishEpoch;
   parts: string[];
   wraps: string[];

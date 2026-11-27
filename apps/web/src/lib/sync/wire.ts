@@ -51,6 +51,8 @@ export function decode(bytes: Uint8Array): unknown {
 }
 
 export const updateRequired = new Error("permission log update required");
+export const permissionLogUpdateMessage =
+  "この権限ログには新しい形式の記録があります。アプリを更新してから、もう一度試してください。";
 
 export function encodeLogRecord(record: LogRecord, version: LogVersion = 1): Uint8Array {
   invariant(isLogRecord(record, version));

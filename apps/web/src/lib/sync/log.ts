@@ -149,7 +149,6 @@ class DevicePermissionLog implements PermissionLog {
       requireRequest(u64(memberVersion), "member_version");
       const row = await this.refresh(0);
       if (row.state === undefined) throw noKeys;
-      if ((row.plaintextVersion ?? 1) > this.options.api.protocol) throw updateRequired;
       const reply = await rotate(this.options, this.store, row, memberVersion, recoveryGrant);
       if (reply.result === "published") {
         const updated = await this.refresh(reply.head.seq);
