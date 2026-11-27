@@ -166,8 +166,9 @@ export class PushHandler {
         // 署名器が先に失敗して release に入り、それが応答しない: 上限で諦めて終了処理とロックの解放へ。
         tenure.expired.then(() => ({ result: "released" as Ending, cut: true })),
       ]);
-      // 終了処理（released か closed）は、ロックを持つこの一か所で、後始末より先に、一度だけ送る（状態表 U6・U7）。
-      // 後始末（上限つきの release）と所有期間の失効はそのあと、ロックを放す前に行う。
+      // 終了処理（released か closed）は、ロックを持つこの一か所で一度だけ送る（状態表 U6・U7）。順序は二つ:
+      // 打ち切りが先なら 通知 → 後始末（上限つきの release）→ 失効 → unlock。release が先（署名器の失敗など）なら
+      // release の開始 → 上限で失効 → 通知 → unlock（ここに来るのは上限の満了後）。
       this.hub.finish(message.account_id, message.job_id, first.result, token);
       if (first.cut) {
         // 打ち切ったあとの後始末は同じ上限の中で試し、止まれば諦める（リースの満了に任せる）。
