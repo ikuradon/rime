@@ -3,7 +3,12 @@
   import CopyBox from "../../lib/ui/components/CopyBox.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import { describeError } from "../../lib/ui/messages.ts";
-  import { readNostrConnect, type NostrConnectInfo } from "../../lib/ui/permissions.ts";
+  import {
+    describePermissions,
+    MINIMAL_PERMISSIONS,
+    readNostrConnect,
+    type NostrConnectInfo,
+  } from "../../lib/ui/permissions.ts";
   import { pageSigner } from "../../lib/ui/signer.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
 
@@ -12,7 +17,8 @@
   let notice = $state("");
   let busy = $state(false);
   let pasted = $state("");
-  let info = $state<NostrConnectInfo | undefined>();
+  // 確認した URI と、その表示内容を一緒に持つ。入力を変えたら破棄する。
+  let confirmed = $state<{ uri: string; info: NostrConnectInfo } | undefined>();
 
   async function makeBunker(): Promise<void> {
     const account = app.account;
@@ -32,8 +38,10 @@
   function inspect(): void {
     error = "";
     notice = "";
-    info = readNostrConnect(pasted.trim()) ?? undefined;
-    if (info === undefined) {
+    const uri = pasted.trim();
+    const info = readNostrConnect(uri);
+    confirmed = info === null ? undefined : { uri, info };
+    if (info === null) {
       error =
         "nostrconnect:// の形式ではありません。クライアントが出したコードをそのまま貼ってください。";
     }
@@ -41,15 +49,16 @@
 
   async function connect(permissions: Permissions): Promise<void> {
     const account = app.account;
-    if (account === undefined || busy) return;
+    const target = confirmed;
+    if (account === undefined || target === undefined || busy) return;
     busy = true;
     error = "";
     try {
-      const result = await pageSigner(account).connectOutbound(pasted.trim(), permissions);
+      const result = await pageSigner(account).connectOutbound(target.uri, permissions);
       if (result.kind === "completed") {
         notice = "つながりました。クライアントの画面で確かめてください。";
         pasted = "";
-        info = undefined;
+        confirmed = undefined;
       } else {
         error =
           "つなげませんでした。クライアントの Relay に届かなかった可能性があります。もう一度試してください。";
@@ -99,6 +108,9 @@
       <textarea
         id="nc"
         bind:value={pasted}
+        oninput={() => {
+          confirmed = undefined;
+        }}
         spellcheck="false"
         rows="3"
         placeholder="nostrconnect://…"></textarea>
@@ -112,7 +124,8 @@
           内容を確かめる
         </button>
       </div>
-      {#if info !== undefined}
+      {#if confirmed !== undefined}
+        {@const info = confirmed.info}
         <div class="notice">
           <p>
             クライアント: <strong>{info.name ?? "（名前なし）"}</strong>
@@ -120,10 +133,11 @@
           </p>
           <p class="muted mono">{info.client}</p>
           <p class="muted">Relay: {info.relays.join("、")}</p>
-          <p>許す権限を選んで承認してください。</p>
+          <p>求めている内容（自己申告）: <strong>{describePermissions(info.requested)}</strong></p>
+          <p>許す権限を選んで承認してください。初めは公開鍵を教えることだけです。</p>
         </div>
         <PermissionEditor
-          initial={info.requested}
+          initial={MINIMAL_PERMISSIONS}
           submitLabel="承認してつなぐ"
           {busy}
           onsubmit={connect}

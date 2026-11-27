@@ -12,6 +12,7 @@
   import { app } from "../../lib/ui/app.svelte.ts";
   import {
     KIND_LABELS,
+    kitGraceEnded,
     kitGraceMessage,
     knownShareLoad,
     MAX_KNOWN_SHARES,
@@ -29,7 +30,8 @@
   let busy = $state(false);
   let incoming = $state<TransferInfo[]>([]);
   let outgoing = $state<TransferInfo[]>([]);
-  let now = $state(Math.floor(Date.now() / 1000));
+  // サーバ時刻（API の時刻）で、猶予の期限を判断する。
+  let now = $state(0);
 
   const list = $derived(app.list);
   const load = $derived(list === undefined ? null : knownShareLoad(list));
@@ -56,10 +58,21 @@
     if (app.phase === "ready") void untrack(load2);
   });
 
+  // 猶予の期限に達したキットがあれば、古い一覧のままにせず取り直す。
+  let refreshedAt = 0;
+  $effect(() => {
+    const ended = app.list?.devices.some((device) => kitGraceEnded(device, now)) === true;
+    if (ended && refreshedAt !== now) {
+      refreshedAt = now;
+      void untrack(() => app.refresh());
+    }
+  });
+
   onMount(() => {
+    now = app.account?.api.now() ?? now;
     const timer = setInterval(() => {
-      now = Math.floor(Date.now() / 1000);
-    }, 30_000);
+      now = app.account?.api.now() ?? now;
+    }, 5000);
     return () => {
       clearInterval(timer);
     };
@@ -232,7 +245,7 @@
               </div>
               <div class="actions">
                 {#if device.state === "active" || device.state === "revocation_pending"}
-                  {#if device.state === "revocation_pending"}
+                  {#if device.state === "revocation_pending" && !kitGraceEnded(device, now)}
                     <button
                       type="button"
                       class="secondary"
@@ -255,6 +268,10 @@
             </div>
             {#if grace !== undefined}
               <p class="warning" role="alert">{grace}</p>
+            {:else if kitGraceEnded(device, now)}
+              <p class="warning" role="status">
+                失効の期限に達しました。もう取り消せません。一覧を更新しています。
+              </p>
             {/if}
           </li>
         {/each}

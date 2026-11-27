@@ -18,6 +18,13 @@ describe("requested permissions", () => {
     });
   });
 
+  test("unreadable kinds never widen the signing range", () => {
+    expect(parseRequestedPermissions("sign_event:abc,sign_event:99999")).toEqual({
+      methods: ["get_public_key", "sign_event"],
+      kinds: [],
+    });
+  });
+
   test("a bare sign_event asks for every kind; none asked gives no kinds", () => {
     expect(parseRequestedPermissions("sign_event").kinds).toEqual([{ from: 0, to: 65_535 }]);
     expect(parseRequestedPermissions(null)).toEqual({ methods: ["get_public_key"], kinds: [] });

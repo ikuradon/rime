@@ -9,16 +9,36 @@ export const MAX_KNOWN_SHARES = 1024;
 /** 設計書 4.6 の文面。キットの失効が 72 時間の猶予に入っているときに見せる。 */
 export function kitGraceMessage(device: DeviceInfo, now: number): string | undefined {
   if (device.kind !== "recovery_kit" || device.state !== "revocation_pending") return undefined;
+  if (kitGraceEnded(device, now)) return undefined;
   const left = Math.max(0, (device.revocation_at ?? now) - now);
   const days = Math.ceil(left / 86_400);
   const when = left < 86_400 ? `あと ${Math.max(1, Math.ceil(left / 3600))} 時間` : `${days} 日後`;
   return `キットの失効が ${when} に効きます。心当たりがなければ取り消してください`;
 }
 
-/** 再共有が conflict になる上限に近いか。 */
+/** 猶予の期限（サーバ時刻）に達したのに、取得済みの一覧がまだ「猶予中」のままか。 */
+export function kitGraceEnded(device: DeviceInfo, now: number): boolean {
+  return (
+    device.kind === "recovery_kit" &&
+    device.state === "revocation_pending" &&
+    (device.revocation_at ?? Number.POSITIVE_INFINITY) <= now
+  );
+}
+
+/**
+ * 再共有が conflict になる上限に近いか。サーバの台帳と同じく、用途（A・B）ごとに、
+ * 保留でない組の検証点を数え、どちらかが上限に達したら追加できない。
+ */
 export function knownShareLoad(list: DeviceList): { count: number; near: boolean; full: boolean } {
-  const count = new Set(list.devices.flatMap((device) => device.pairs.map((p) => p.device_share)))
-    .size;
+  const perPurpose = (purpose: "user" | "signer") =>
+    new Set(
+      list.devices.flatMap((device) =>
+        device.pairs
+          .filter((pair) => pair.purpose === purpose && pair.state !== "pending")
+          .map((pair) => pair.device_share),
+      ),
+    ).size;
+  const count = Math.max(perPurpose("user"), perPurpose("signer"));
   return { count, near: count >= MAX_KNOWN_SHARES * 0.9, full: count >= MAX_KNOWN_SHARES };
 }
 

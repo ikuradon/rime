@@ -9,6 +9,8 @@ export interface ClientSettings {
   log: PermissionLog;
   accountId: string;
   signerKey: string;
+  /** 中断した承認を残す保存先。画面では localStorage。 */
+  pending?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
 }
 
 export interface ClientRow {
@@ -95,52 +97,146 @@ export async function restrictClient(
   });
 }
 
+/** 結果が分からない（サーバ側で適用済みかもしれない）失敗の種類。 */
+const UNKNOWN_OUTCOME = new Set(["network", "unavailable", "internal"]);
+
+/** 中断しても引き継げるように、非秘密の操作だけを保存する。 */
+export interface PendingApproval {
+  operationId: string;
+  client: string;
+  expectedGeneration: number;
+  kind: "unblock" | "reauthorize";
+  permissions: Permissions;
+  /** http: StartSessionRequest の結果が未確定。confirm: サーバは受理済みで、ログの確定だけが残る。 */
+  stage: "http" | "confirm";
+}
+
+type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+function pendingKey(settings: ClientSettings): string {
+  return `rime.pending-approval:${settings.accountId}`;
+}
+
+function pendingStorage(settings: ClientSettings): PendingStorage {
+  return settings.pending ?? localStorage;
+}
+
+export function loadPending(settings: ClientSettings): PendingApproval | undefined {
+  try {
+    const value: unknown = JSON.parse(
+      pendingStorage(settings).getItem(pendingKey(settings)) ?? "null",
+    );
+    if (
+      value !== null &&
+      typeof value === "object" &&
+      "operationId" in value &&
+      "stage" in value &&
+      "client" in value
+    ) {
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- 自分で書いた形を検査済み
+      return value as PendingApproval;
+    }
+  } catch {
+    // 壊れた記録は無いものとして扱う
+  }
+  return undefined;
+}
+
+function savePending(settings: ClientSettings, pending: PendingApproval): void {
+  pendingStorage(settings).setItem(pendingKey(settings), JSON.stringify(pending));
+}
+
+function clearPending(settings: ClientSettings): void {
+  pendingStorage(settings).removeItem(pendingKey(settings));
+}
+
+/** StartSessionRequest。結果が分からないときは同じ op_id で数回送り直す（サーバは受理済みなら同じ応答を返す）。 */
+async function startSession(settings: ClientSettings, op: PendingApproval): Promise<ClientSession> {
+  let last: unknown;
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return await settings.api.request<ClientSession>("POST", "/v1/sessions", {
+        op_id: op.operationId,
+        account_id: settings.accountId,
+        client_key: op.client,
+        expected_generation: op.expectedGeneration,
+      });
+    } catch (error) {
+      if (!(error instanceof ApiFailure) || !UNKNOWN_OUTCOME.has(error.code)) throw error;
+      last = error;
+    }
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  throw last;
+}
+
+/**
+ * HTTP の確定とログの追記を分けて進める。
+ * - サーバが拒否した（世代の不一致など）: 仮の記録を取り消す。
+ * - 結果が分からない: 同じ op_id で再送し、それでも分からなければ保存した操作を残して利用者に伝える。
+ * - 受理済み: ログの確定だけを再試行する。確定できなくても取り消さない（操作は保存して引き継ぐ）。
+ */
+async function finishApproval(
+  settings: ClientSettings,
+  op: PendingApproval,
+): Promise<ClientSession | undefined> {
+  savePending(settings, op);
+  let row: ClientSession | undefined;
+  if (op.stage === "http") {
+    try {
+      row = await startSession(settings, op);
+    } catch (error) {
+      if (error instanceof ApiFailure && !UNKNOWN_OUTCOME.has(error.code)) {
+        clearPending(settings);
+        await record(settings, { kind: "cancel_session", operationId: op.operationId }).catch(
+          () => null,
+        );
+      }
+      throw error;
+    }
+    savePending(settings, { ...op, stage: "confirm" });
+  }
+  await record(settings, { kind: "confirm_session", operationId: op.operationId });
+  clearPending(settings);
+  return row;
+}
+
 /**
  * block の解除と、承認のし直し。広げる変更なので仮の記録 → StartSessionRequest → 確定の順。
- * 世代が違えば（409）サーバの行を取り直して一度だけ読み直す。
+ * `expectedGeneration` は利用者に見せた行の世代。サーバが 409 を返したら、取り直して再判断してもらう。
  */
 export async function approveClient(
   settings: ClientSettings,
   client: string,
   kind: "unblock" | "reauthorize",
   permissions: Permissions,
-): Promise<ClientSession> {
-  const operationId = opId();
-  const current = async (): Promise<number> => {
-    const { sessions } = await settings.api.request<ClientSessionList>("GET", "/v1/sessions");
-    return (
-      sessions.find((row) => row.client_key === client && row.signer_key === settings.signerKey)
-        ?.generation ?? 0
-    );
+  expectedGeneration: number,
+): Promise<ClientSession | undefined> {
+  const op: PendingApproval = {
+    operationId: opId(),
+    client,
+    expectedGeneration,
+    kind,
+    permissions,
+    stage: "http",
   };
-  const expectedGeneration = await current();
   await append(settings, {
     kind: "approve_session",
     client,
-    operationId,
+    operationId: op.operationId,
     expectedGeneration,
     effect: { kind, permissions },
   });
-  try {
-    const row = await settings.api.request<ClientSession>("POST", "/v1/sessions", {
-      op_id: operationId,
-      account_id: settings.accountId,
-      client_key: client,
-      expected_generation: expectedGeneration,
-    });
-    await record(settings, { kind: "confirm_session", operationId });
-    return row;
-  } catch (error) {
-    // サーバが拒否した（世代の不一致など）ときだけ仮の記録を取り消す。通信の失敗では
-    // サーバ側で適用済みかもしれないので、記録は残して利用者にやり直してもらう。
-    if (
-      error instanceof ApiFailure &&
-      !["network", "unavailable", "internal"].includes(error.code)
-    ) {
-      await record(settings, { kind: "cancel_session", operationId }).catch(() => null);
-    }
-    throw error;
-  }
+  return finishApproval(settings, op);
+}
+
+/** 中断した承認があれば、同じ操作を引き継いで完了させる。引き継いだら true。 */
+export async function resumeApproval(settings: ClientSettings): Promise<boolean> {
+  const pending = loadPending(settings);
+  if (pending === undefined) return false;
+  await finishApproval(settings, pending);
+  return true;
 }
 
 function record(

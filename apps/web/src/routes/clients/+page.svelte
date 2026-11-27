@@ -4,13 +4,14 @@
   import {
     approveClient,
     listClients,
+    resumeApproval,
     restrictClient,
     type ClientRow,
     type ClientSettings,
   } from "../../lib/ui/clients.ts";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
-  import { describePermissions, DEFAULT_KINDS } from "../../lib/ui/permissions.ts";
+  import { describePermissions, MINIMAL_PERMISSIONS } from "../../lib/ui/permissions.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
 
   let rows = $state<ClientRow[]>([]);
@@ -18,12 +19,10 @@
   let error = $state("");
   let notice = $state("");
   let busy = $state(false);
-  let editing = $state<{ client: string; kind: "unblock" | "reauthorize" } | undefined>();
-
-  const fallback: Permissions = {
-    methods: ["get_public_key", "sign_event"],
-    kinds: [...DEFAULT_KINDS],
-  };
+  // 開いたフォームは、利用者に見せた行の世代に束縛する。
+  let editing = $state<
+    { client: string; kind: "unblock" | "reauthorize"; generation: number } | undefined
+  >();
 
   function settings(): ClientSettings | undefined {
     const account = app.account;
@@ -40,6 +39,10 @@
     const current = settings();
     if (current === undefined) return;
     try {
+      // 前回中断した承認があれば、同じ操作を引き継いで完了させる。
+      if (await resumeApproval(current).catch(() => false)) {
+        notice = "中断していた承認を完了しました。";
+      }
       rows = await listClients(current);
     } catch (cause) {
       error = describeError(cause);
@@ -66,11 +69,14 @@
       notice = done;
       editing = undefined;
     } catch (cause) {
-      // 世代の不一致は、別の端末が先に変えた。取り直して見せる。
-      error =
-        failureCode(cause) === "conflict"
-          ? "別の端末が先にこのクライアントの状態を変えました。最新の一覧を読み込みました。もう一度確かめてから操作してください。"
-          : describeError(cause);
+      // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
+      if (failureCode(cause) === "conflict") {
+        editing = undefined;
+        error =
+          "別の端末が先にこのクライアントの状態を変えました。最新の一覧を読み込みました。もう一度確かめてから操作してください。";
+      } else {
+        error = describeError(cause);
+      }
     } finally {
       busy = false;
       await reload();
@@ -88,7 +94,7 @@
     if (target === undefined) return;
     void run(
       async (current) => {
-        await approveClient(current, target.client, target.kind, permissions);
+        await approveClient(current, target.client, target.kind, permissions, target.generation);
       },
       target.kind === "unblock" ? "ブロックを解除しました。" : "権限を設定し直しました。",
     );
@@ -154,7 +160,7 @@
             <PermissionEditor
               initial={row.permissions !== undefined && row.permissions.methods.length > 0
                 ? row.permissions
-                : fallback}
+                : MINIMAL_PERMISSIONS}
               submitLabel={editing.kind === "unblock" ? "解除して承認する" : "この権限にする"}
               {busy}
               onsubmit={approve}
@@ -168,7 +174,12 @@
                 <button
                   type="button"
                   disabled={busy}
-                  onclick={() => (editing = { client: row.client, kind: "unblock" })}
+                  onclick={() =>
+                    (editing = {
+                      client: row.client,
+                      kind: "unblock",
+                      generation: row.session?.generation ?? 0,
+                    })}
                 >
                   ブロックを解除する
                 </button>
@@ -178,7 +189,12 @@
                     type="button"
                     class="secondary"
                     disabled={busy}
-                    onclick={() => (editing = { client: row.client, kind: "reauthorize" })}
+                    onclick={() =>
+                      (editing = {
+                        client: row.client,
+                        kind: "reauthorize",
+                        generation: row.session?.generation ?? 0,
+                      })}
                   >
                     権限を変える
                   </button>

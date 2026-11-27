@@ -7,7 +7,8 @@ import {
   type DeviceServer,
 } from "../account/integration-support.ts";
 import { devices } from "../account/index.ts";
-import { boot, Registration } from "./account-flow.ts";
+import { boot } from "./account-flow.ts";
+import { Registration } from "./registration-flow.ts";
 import { approveClient, listClients, restrictClient } from "./clients.ts";
 import {
   addSecondBrowser,
@@ -15,12 +16,11 @@ import {
   browser,
   connectClient,
   registerOwner,
-  revoke,
-  settingsOf,
   storage,
   stubStorage,
 } from "./flow-support.ts";
 import { pollJoining, startJoining } from "./device-flow.ts";
+import { generationOf, revoke, settingsOf } from "./session-support.ts";
 import { pageSigner } from "./signer.ts";
 
 let server: DeviceServer;
@@ -78,9 +78,12 @@ test.skipIf(!available)(
       session: { state: "blocked" },
     });
     const permissions = { methods: ["get_public_key"] as const, kinds: [] };
-    expect(await approveClient(settings, client, "unblock", permissions)).toMatchObject({
-      state: "known",
-    });
+    const generation = generationOf(await listClients(settings), client);
+    expect(await approveClient(settings, client, "unblock", permissions, generation)).toMatchObject(
+      {
+        state: "known",
+      },
+    );
     expect((await listClients(settings)).find((row) => row.client === client)).toMatchObject({
       blocked: false,
     });

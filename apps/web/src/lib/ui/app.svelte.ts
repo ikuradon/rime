@@ -1,6 +1,6 @@
 import type { DeviceList, ServerInfo } from "@rime/api-types";
 import { devices } from "../account/index.ts";
-import { ACCOUNT_CHANNEL } from "./confirm-contract.ts";
+import { ACCOUNT_CHANNEL, parseAccountMessage } from "./confirm-contract.ts";
 import { boot, type Account, type Boot } from "./account-flow.ts";
 import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
@@ -96,7 +96,9 @@ class AppState {
   private watch(): void {
     if (this.channel !== undefined) return;
     this.channel = new BroadcastChannel(ACCOUNT_CHANNEL);
-    this.channel.addEventListener("message", () => void this.refresh());
+    this.channel.addEventListener("message", (event: MessageEvent<unknown>) => {
+      if (parseAccountMessage(event.data) !== null) void this.refresh();
+    });
     this.timer = setInterval(() => {
       if (document.visibilityState === "visible") void this.refresh();
     }, 30_000);

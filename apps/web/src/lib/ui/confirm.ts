@@ -1,6 +1,7 @@
 import {
   APPROVAL_CHANNEL,
   jobLockName,
+  parseApprovalMessage,
   type Approval,
   type ApprovalMessage,
   type ApprovalRequest,
@@ -8,7 +9,7 @@ import {
 
 export type ConfirmState =
   | { phase: "looking" }
-  /** SW が処理中で、詳細だけ受け取った。判断は SW に返す。 */
+  /** 詳細を受け取った。via=worker なら判断は SW に返し、page ならこのページが処理している。 */
   | { phase: "ready"; request: ApprovalRequest; via: "worker" | "page" }
   | { phase: "sending"; request: ApprovalRequest }
   | { phase: "done"; decision: "allow" | "deny" | "finished" }
@@ -32,150 +33,158 @@ export interface ConfirmDeps {
       callback: (lock: object | null) => Promise<void>,
     ): Promise<void>;
   };
-  /** UNIX 秒。 */
+  /** UNIX 秒（API の時刻）。 */
   now(): number;
   takeOver: TakeOver;
   /** 待ち時間（ミリ秒）。試験で短くする。 */
   pollMs?: number;
 }
 
-function isMessage(value: unknown): value is ApprovalMessage {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    "type" in value &&
-    typeof value.type === "string" &&
-    value.type.startsWith("approval.")
-  );
-}
-
 /**
  * 確認ページの動き（契約は confirm-contract.ts）。
  * ロックが取れればページ自身が処理し、取れなければ SW が処理中なので詳細を待つ。
+ * SW を待つ間も締め切りまでロックを取り直し続け、取れたら署名器でジョブを確かめ直して代行する。
  */
 export class ConfirmController {
   state: ConfirmState = { phase: "looking" };
+  /** 署名器から得た期限があればそれと URL の期限の早いほう。 */
+  private deadline: number;
   private stopped = false;
   private resolveLocal: ((approval: Approval) => void) | undefined;
-  private timer: ReturnType<typeof setTimeout> | undefined;
-  private readonly settled = Promise.withResolvers<void>();
+  private rejectLocal: ((reason: Error) => void) | undefined;
+  private wake: (() => void) | undefined;
 
   constructor(
     private readonly query: { accountId: string; jobId: string; deadline: number },
     private readonly deps: ConfirmDeps,
     private readonly onChange: (state: ConfirmState) => void,
-  ) {}
+  ) {
+    this.deadline = query.deadline;
+  }
+
+  /** 画面の残り秒数に使う、有効な締め切り（UNIX 秒）。 */
+  get effectiveDeadline(): number {
+    return this.deadline;
+  }
 
   private set(state: ConfirmState): void {
     this.state = state;
     this.onChange(state);
   }
 
-  /** 終わる（またはページを閉じる）まで解決しない。 */
+  private finished(): boolean {
+    return this.state.phase === "done" || this.state.phase === "closed";
+  }
+
+  private expire(): boolean {
+    if (this.deps.now() < this.deadline || this.finished()) return false;
+    this.set({ phase: "closed", reason: "expired" });
+    return true;
+  }
+
+  /** 終わる（または stop() される）まで解決しない。 */
   async start(): Promise<void> {
-    const { accountId, jobId, deadline } = this.query;
-    if (this.deps.now() >= deadline) {
-      this.set({ phase: "closed", reason: "expired" });
-      return;
-    }
+    if (this.expire()) return;
     this.deps.channel.addEventListener("message", (event) => {
       this.receive(event.data);
     });
-    // ロックが取れたら SW は処理していない（または止められた）ので、ページが同じジョブを処理し直す。
-    await this.deps.locks.request(
-      jobLockName(accountId, jobId),
-      { ifAvailable: true },
-      async (lock) => {
-        if (lock === null) {
-          this.waitForWorker();
-          await this.settled.promise;
-          return;
-        }
-        await this.runHere();
-      },
-    );
+    /* oxlint-disable eslint/no-await-in-loop */
+    while (!this.stopped && !this.finished() && !this.expire()) {
+      let ran = false;
+      // ロックが取れたら SW は処理していない（または止められた）ので、ページが同じジョブを処理し直す。
+      await this.deps.locks.request(
+        jobLockName(this.query.accountId, this.query.jobId),
+        { ifAvailable: true },
+        async (lock) => {
+          if (lock === null) {
+            await this.workerWait();
+          } else {
+            ran = true;
+            await this.runHere();
+          }
+        },
+      );
+      if (ran) return;
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
   }
 
+  /** 画面を離れる。ローカルの判断待ちを解いて、リースとロックを放す。 */
   stop(): void {
     this.stopped = true;
-    clearTimeout(this.timer);
+    this.rejectLocal?.(new Error("left"));
+    this.rejectLocal = undefined;
+    this.resolveLocal = undefined;
+    this.wake?.();
     this.deps.channel.close();
-    this.settled.resolve();
   }
 
-  private ask(): void {
-    this.send({
-      type: "approval.get",
-      accountId: this.query.accountId,
-      jobId: this.query.jobId,
-    });
-  }
-
-  /** BroadcastChannel の postMessage は送り先のオリジンを取らない（同じオリジンだけに届く）。 */
   private send(message: ApprovalMessage): void {
+    // BroadcastChannel の postMessage は送り先のオリジンを取らない（同じオリジンだけに届く）。
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel
     this.deps.channel.postMessage(message);
   }
 
-  private waitForWorker(): void {
-    const tick = (): void => {
-      if (this.stopped || this.state.phase !== "looking") return;
-      if (this.deps.now() >= this.query.deadline) {
-        this.set({ phase: "closed", reason: "expired" });
-        this.settled.resolve();
-        return;
-      }
-      this.ask();
-      this.timer = setTimeout(tick, this.deps.pollMs ?? 1000);
-    };
-    tick();
+  private async workerWait(): Promise<void> {
+    if (this.state.phase === "looking") {
+      this.send({ type: "approval.get", ...this.ids() });
+    }
+    await new Promise<void>((done) => {
+      const timer = setTimeout(done, this.deps.pollMs ?? 1000);
+      this.wake = () => {
+        clearTimeout(timer);
+        done();
+      };
+    });
+    this.wake = undefined;
+  }
+
+  private ids(): { accountId: string; jobId: string } {
+    return { accountId: this.query.accountId, jobId: this.query.jobId };
   }
 
   private receive(data: unknown): void {
-    if (!isMessage(data)) return;
-    if (
-      "accountId" in data &&
-      (data.accountId !== this.query.accountId || data.jobId !== this.query.jobId)
-    )
-      return;
-    if (data.type === "approval.pending") {
-      if (
-        data.request.accountId !== this.query.accountId ||
-        data.request.jobId !== this.query.jobId
-      )
-        return;
-      if (this.state.phase === "looking")
-        this.set({ phase: "ready", request: data.request, via: "worker" });
-    } else if (data.type === "approval.accepted") {
+    const message = parseApprovalMessage(data, this.ids());
+    if (message === null || this.stopped) return;
+    if (message.type === "approval.pending") {
+      if (this.state.phase !== "looking") return;
+      this.deadline = Math.min(this.query.deadline, message.request.deadline);
+      this.set({ phase: "ready", request: message.request, via: "worker" });
+    } else if (message.type === "approval.accepted") {
+      if (this.state.phase !== "sending") return;
       this.set({ phase: "done", decision: "finished" });
-      this.settled.resolve();
-    } else if (data.type === "approval.closed" && this.state.phase !== "done") {
-      this.set({ phase: "closed", reason: data.reason });
-      this.settled.resolve();
+      this.wake?.();
+    } else if (!this.finished()) {
+      this.set({ phase: "closed", reason: message.reason });
+      this.wake?.();
     }
   }
 
   private async runHere(): Promise<void> {
+    // SW が見せていた古い詳細は捨てて、署名器で確かめ直した内容を出す。
+    if (this.state.phase !== "looking") this.set({ phase: "looking" });
     const approve = (notice: ApprovalRequest, signal: AbortSignal): Promise<Approval> =>
-      new Promise<Approval>((resolve) => {
+      new Promise<Approval>((resolve, reject) => {
         this.resolveLocal = resolve;
+        this.rejectLocal = reject;
+        this.deadline = Math.min(this.query.deadline, notice.deadline);
+        // 判断を待っている間の abort（締め切り・リース切れ）だけが「終了」。判断を渡したあとの
+        // abort は署名器の後始末なので、処理の結果で画面を決める。
         signal.addEventListener("abort", () => {
-          if (this.state.phase === "ready" || this.state.phase === "sending") {
-            this.set({ phase: "closed", reason: "expired" });
-          }
+          if (this.state.phase === "ready") this.set({ phase: "closed", reason: "expired" });
         });
         this.set({ phase: "ready", request: notice, via: "page" });
       });
     try {
       const result = await this.deps.takeOver(approve);
-      if (this.state.phase === "done" || this.state.phase === "closed") return;
+      if (this.stopped || this.finished()) return;
       if (result === "completed" || result === "republished") {
         this.set({ phase: "done", decision: "finished" });
       } else {
         this.set({ phase: "closed", reason: result === "released" ? "expired" : "unknown" });
       }
     } catch {
-      if (this.state.phase !== "done") this.set({ phase: "closed", reason: "failed" });
+      if (!this.stopped && !this.finished()) this.set({ phase: "closed", reason: "failed" });
     }
   }
 
@@ -183,23 +192,17 @@ export class ConfirmController {
   decide(approval: Approval): void {
     if (this.state.phase !== "ready") return;
     const { request, via } = this.state;
-    if (this.deps.now() >= this.query.deadline) {
+    if (this.deps.now() >= this.deadline) {
       this.set({ phase: "closed", reason: "expired" });
       return;
     }
+    this.set({ phase: "sending", request });
     if (via === "page") {
-      this.set({ phase: "sending", request });
       this.resolveLocal?.(approval);
       this.resolveLocal = undefined;
-      return;
+    } else {
+      this.send({ type: "approval.decide", ...this.ids(), approval });
     }
-    this.set({ phase: "sending", request });
-    this.send({
-      type: "approval.decide",
-      accountId: this.query.accountId,
-      jobId: this.query.jobId,
-      approval,
-    });
   }
 }
 

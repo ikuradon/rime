@@ -73,7 +73,8 @@ async function outboundDecision(
   };
 }
 
-function parseUri(uri: string) {
+/** 画面の確認表示も同じ検査を使う。 */
+export function parseUri(uri: string) {
   const target = new URL(uri);
   const relays = target.searchParams.getAll("relay");
   const [secret, ...extra] = target.searchParams.getAll("secret");

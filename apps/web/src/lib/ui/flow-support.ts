@@ -1,10 +1,10 @@
 import { expect, vi } from "vite-plus/test";
-import { devices, revokeDevice } from "../account/index.ts";
+import { devices } from "../account/index.ts";
 import type { DeviceServer } from "../account/integration-support.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import { wasmForSync } from "../sync/signed-record-support.ts";
-import { boot, Registration, type Account } from "./account-flow.ts";
-import type { ClientSettings } from "./clients.ts";
+import { boot, type Account } from "./account-flow.ts";
+import { Registration } from "./registration-flow.ts";
 import { addDevice, pollJoining, startJoining } from "./device-flow.ts";
 import { syncMembership } from "./membership.ts";
 import type { AppWasm, Runtime } from "./runtime.ts";
@@ -68,15 +68,6 @@ export async function addSecondBrowser(
   return { ...joined.account, runtime: second };
 }
 
-export function settingsOf(account: Account): ClientSettings {
-  return {
-    api: account.api,
-    log: account.log,
-    accountId: account.accountId,
-    signerKey: account.identity.signer.groupKey,
-  };
-}
-
 /** 接続済みのクライアントを権限ログに作る（NIP-46 の connect を承認したあとの状態）。 */
 export async function connectClient(owner: Account, client: string): Promise<void> {
   const permissions = { methods: ["sign_event"] as const, kinds: [{ from: 1, to: 1 }] };
@@ -96,8 +87,4 @@ export async function connectClient(owner: Account, client: string): Promise<voi
   const next = await owner.log.catchUp();
   const snapshot = required(next.result === "current" ? next.snapshot : null, "a snapshot");
   await owner.log.appendDecision(snapshot, { kind: "confirm", jobId: connect.jobId });
-}
-
-export async function revoke(owner: Account, device: string): Promise<string> {
-  return (await revokeDevice(owner.api, device)).state;
 }

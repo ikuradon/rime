@@ -1,3 +1,4 @@
+import { parseUri } from "../signer/outbound.ts";
 import type { Nip46Method, Permissions } from "../policy/index.ts";
 
 /** 画面で選べるメソッド（connect・logout・ping は常に許されるか、権限の対象外）。 */
@@ -21,11 +22,8 @@ export const METHOD_LABELS: Record<(typeof GRANTABLE_METHODS)[number], string> =
   switch_relays: "接続先の Relay を切り替える",
 };
 
-/** 署名を許す kind の既定。投稿・リアクション・プロフィールなどのよく使う範囲。 */
-export const DEFAULT_KINDS: readonly { from: number; to: number }[] = [
-  { from: 0, to: 1 },
-  { from: 3, to: 7 },
-];
+/** 付与の初期値は最小。公開鍵を教えること（connect の承認に含めてよい）だけ。 */
+export const MINIMAL_PERMISSIONS: Permissions = { methods: ["get_public_key"], kinds: [] };
 
 const known = new Set<string>(GRANTABLE_METHODS);
 
@@ -35,7 +33,10 @@ function grantable(method: string): method is (typeof GRANTABLE_METHODS)[number]
 
 const MAX_KIND = 65_535;
 
-/** NIP-46 の `perms` 文字列（例: `sign_event:1,nip44_encrypt`）を権限の初期値にする。 */
+/**
+ * NIP-46 の `perms` 文字列（例: `sign_event:1,nip44_encrypt`）を「求めている内容」として読む。
+ * 表示だけに使い、付与の初期値にはしない。読めない kind から署名の範囲を補わない。
+ */
 export function parseRequestedPermissions(text: string | null): Permissions {
   const methods = new Set<Nip46Method>(["get_public_key"]);
   const kinds: { from: number; to: number }[] = [];
@@ -53,9 +54,6 @@ export function parseRequestedPermissions(text: string | null): Permissions {
     if (Number.isSafeInteger(kind) && kind >= 0 && kind <= MAX_KIND) {
       kinds.push({ from: kind, to: kind });
     }
-  }
-  if (methods.has("sign_event") && kinds.length === 0 && !signAll) {
-    kinds.push(...DEFAULT_KINDS);
   }
   return {
     methods: [...methods],
@@ -110,15 +108,12 @@ export interface NostrConnectInfo {
   requested: Permissions;
 }
 
-/** 画面の確認用に nostrconnect:// の中身を読む。形が違えば null（実際の検証は署名器が行う）。 */
+/** 画面の確認用に nostrconnect:// の中身を読む。検査は署名器の `parseUri` と同じ。形が違えば null。 */
 export function readNostrConnect(uri: string): NostrConnectInfo | null {
   try {
-    if (!uri.startsWith("nostrconnect://") || uri.length > 4096) return null;
+    if (uri.length > 4096) return null;
+    const { client, relays } = parseUri(uri);
     const url = new URL(uri);
-    const client = url.hostname;
-    if (!/^[0-9a-f]{64}$/u.test(client)) return null;
-    const relays = url.searchParams.getAll("relay");
-    if (relays.length === 0 || !url.searchParams.has("secret")) return null;
     return {
       client,
       relays,

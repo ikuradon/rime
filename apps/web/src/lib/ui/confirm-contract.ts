@@ -91,6 +91,97 @@ export type ApprovalMessage =
 
 export type { Approval, ApprovalRequest };
 
+const HEX32 = /^[0-9a-f]{64}$/u;
+const CLOSED_REASONS = new Set(["unknown", "expired", "decided"]);
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function text(value: unknown): value is string | null {
+  return value === null || (typeof value === "string" && value.length <= 2048);
+}
+
+function asText(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function closedReason(value: unknown): value is "unknown" | "expired" | "decided" {
+  return typeof value === "string" && CLOSED_REASONS.has(value);
+}
+
+function parseRequest(value: unknown, ids: { accountId: string; jobId: string }) {
+  if (!record(value) || !record(value["request"])) return null;
+  const inner = value["request"];
+  const metadata = inner["metadata"];
+  const deadline = value["deadline"];
+  if (
+    value["accountId"] !== ids.accountId ||
+    value["jobId"] !== ids.jobId ||
+    typeof value["client"] !== "string" ||
+    !HEX32.test(value["client"]) ||
+    typeof deadline !== "number" ||
+    !Number.isSafeInteger(deadline) ||
+    deadline <= 0 ||
+    !text(inner["requestedPermissions"]) ||
+    (metadata !== null && !record(metadata)) ||
+    (record(metadata) && !["name", "url", "image"].every((key) => text(metadata[key] ?? null)))
+  ) {
+    return null;
+  }
+  const meta = record(metadata)
+    ? {
+        name: asText(metadata["name"]),
+        url: asText(metadata["url"]),
+        image: asText(metadata["image"]),
+      }
+    : null;
+  return {
+    accountId: ids.accountId,
+    jobId: ids.jobId,
+    client: value["client"],
+    deadline,
+    request: { metadata: meta, requestedPermissions: asText(inner["requestedPermissions"]) },
+  } satisfies ApprovalRequest;
+}
+
+/**
+ * SW → ページの BroadcastChannel のメッセージを、契約どおりの形・対象 ID だけ通して作り直す。
+ * 契約外・別のジョブ・欠けた項目は null（無視する）。ページが受け取る型だけを扱う。
+ */
+export function parseApprovalMessage(
+  data: unknown,
+  ids: { accountId: string; jobId: string },
+): Extract<
+  ApprovalMessage,
+  { type: "approval.pending" | "approval.accepted" | "approval.closed" }
+> | null {
+  if (!record(data)) return null;
+  if (data["type"] === "approval.pending") {
+    const request = parseRequest(data["request"], ids);
+    return request === null ? null : { type: "approval.pending", request };
+  }
+  const named = data["accountId"] === ids.accountId && data["jobId"] === ids.jobId;
+  if (!named) return null;
+  if (data["type"] === "approval.accepted") return { type: "approval.accepted", ...ids };
+  const reason = data["reason"];
+  return data["type"] === "approval.closed" && closedReason(reason)
+    ? { type: "approval.closed", ...ids, reason }
+    : null;
+}
+
+/** `rime-account` の知らせ。契約外のものは null。 */
+export function parseAccountMessage(data: unknown): AccountMessage | null {
+  if (!record(data)) return null;
+  const type = data["type"];
+  return type === "devices_changed" ||
+    type === "enrollment" ||
+    type === "sync" ||
+    type === "revoked"
+    ? { type }
+    : null;
+}
+
 /**
  * SW → 開いている画面への知らせ（P8 が送り、P9 の画面が受ける）。
  * 受けた画面は GET /v1/devices などを取り直す。届かなくても画面は 30 秒おきと

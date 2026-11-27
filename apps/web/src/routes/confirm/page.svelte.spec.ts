@@ -86,13 +86,15 @@ test("with a service worker it shows the details and sends the chosen permission
   channel().emit({ type: "approval.pending", request });
   expect(await screen.findByText("Demo App")).toBeTruthy();
   expect(screen.getByText(/確かめられていません/u)).toBeTruthy();
-  await userEvent.setup().click(screen.getByRole("button", { name: "承認する" }));
+  // 求めている内容は表示するだけ。何も選ばずに承認しても、付与は公開鍵を教えることだけ。
+  expect(screen.getByText(/クライアントが求めている内容/u).textContent).toContain(
+    "イベントに署名する",
+  );
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "承認する" }));
   expect(channel().sent.at(-1)).toMatchObject({
     type: "approval.decide",
-    approval: {
-      kind: "allow",
-      permissions: { methods: ["get_public_key", "sign_event", "nip44_encrypt"] },
-    },
+    approval: { kind: "allow", permissions: { methods: ["get_public_key"], kinds: [] } },
   });
   channel().emit({ type: "approval.accepted", accountId, jobId });
   expect(await screen.findByText(/判断を受け付けました/u)).toBeTruthy();

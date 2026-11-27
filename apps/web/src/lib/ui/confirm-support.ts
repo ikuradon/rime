@@ -28,22 +28,27 @@ export class FakeChannel {
   }
 
   emit(message: ApprovalMessage): void {
-    this.listener?.(new MessageEvent("message", { data: message }));
+    this.emitRaw(message);
+  }
+
+  /** 契約外のデータも流せる。 */
+  emitRaw(data: unknown): void {
+    this.listener?.(new MessageEvent("message", { data }));
   }
 }
 
 /** locks.request の代わり。held なら別の処理（SW）がロックを持っている。 */
-function locks(held: boolean): ConfirmDeps["locks"] {
+function locks(held: () => boolean): ConfirmDeps["locks"] {
   return {
     request: async (_name, _options, callback) => {
-      await callback(held ? null : {});
+      await callback(held() ? null : {});
     },
   };
 }
 
 export function setup(options: {
-  held: boolean;
-  now?: number;
+  held: boolean | (() => boolean);
+  now?: number | (() => number);
   takeOver?: ConfirmDeps["takeOver"];
 }) {
   const channel = new FakeChannel();
@@ -52,8 +57,8 @@ export function setup(options: {
     { accountId, jobId, deadline: 2000 },
     {
       channel,
-      locks: locks(options.held),
-      now: () => options.now ?? 1000,
+      locks: locks(typeof options.held === "function" ? options.held : () => options.held === true),
+      now: () => (typeof options.now === "function" ? options.now() : (options.now ?? 1000)),
       takeOver: options.takeOver ?? (() => Promise.resolve("ignored")),
       pollMs: 5,
     },

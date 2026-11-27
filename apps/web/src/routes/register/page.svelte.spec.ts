@@ -19,7 +19,7 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
     adopt: mocks.adopt,
   },
 }));
-vi.mock("../../lib/ui/account-flow.ts", () => ({
+vi.mock("../../lib/ui/registration-flow.ts", () => ({
   Registration: { start: mocks.start, resume: vi.fn<() => void>() },
   forgetRegistration: vi.fn<() => void>(),
 }));
@@ -74,6 +74,31 @@ test("the nsec is passed once to the registration and cleared from the field", a
     expect(mocks.run).toHaveBeenCalledWith("nsec1example");
   });
   expect(mocks.start).toHaveBeenCalledWith({}, expect.objectContaining({ kind: "import" }));
+  const fields = document.querySelectorAll<HTMLInputElement>("input[type=password]");
+  expect([...fields].every((field) => field.value === "")).toBe(true);
+});
+
+test("switching back to a new key clears the typed nsec and the acknowledgement", async () => {
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(screen.getByLabelText(/いま使っている鍵（nsec）を取り込む/u));
+  await user.type(screen.getByLabelText("nsec"), "nsec1example");
+  await user.click(screen.getByLabelText(/この限界を理解したうえで/u));
+  await user.click(screen.getByLabelText(/新しい鍵を作る/u));
+  await user.click(screen.getByLabelText(/いま使っている鍵（nsec）を取り込む/u));
+  expect(screen.getByLabelText<HTMLInputElement>("nsec").value).toBe("");
+  expect(screen.getByLabelText<HTMLInputElement>(/この限界を理解したうえで/u).checked).toBe(false);
+});
+
+test("a failing start leaves no nsec in the field", async () => {
+  mocks.start.mockRejectedValueOnce(new Error("boom"));
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(screen.getByLabelText(/いま使っている鍵（nsec）を取り込む/u));
+  await user.click(screen.getByLabelText(/この限界を理解したうえで/u));
+  await user.type(screen.getByLabelText("nsec"), "nsec1example");
+  await user.click(screen.getByRole("button", { name: "取り込んで登録する" }));
+  await screen.findByRole("alert");
   const fields = document.querySelectorAll<HTMLInputElement>("input[type=password]");
   expect([...fields].every((field) => field.value === "")).toBe(true);
 });

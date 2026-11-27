@@ -10,18 +10,24 @@
   } from "../../lib/ui/confirm.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
-  import { parseRequestedPermissions } from "../../lib/ui/permissions.ts";
+  import {
+    describePermissions,
+    MINIMAL_PERMISSIONS,
+    parseRequestedPermissions,
+  } from "../../lib/ui/permissions.ts";
   import { pageSigner } from "../../lib/ui/signer.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
 
   const query = $derived(parseConfirmQuery(page.url.searchParams));
 
   let view = $state<ConfirmState>({ phase: "looking" });
-  let now = $state(Math.floor(Date.now() / 1000));
+  // API の時刻と、署名器から得た締め切りで残り時間を出す（壁時計は使わない）。
+  let now = $state(0);
+  let deadline = $state(0);
   let controller: ConfirmController | undefined;
   let started = false;
 
-  const left = $derived(query === null ? 0 : Math.max(0, query.deadline - now));
+  const left = $derived(Math.max(0, deadline - now));
   const reasons = {
     expired: "この確認の受付は終わりました（時間切れか、別の端末が先に処理しました）。",
     unknown: "この要求は見つかりません。すでに処理されたか、期限が切れています。",
@@ -33,6 +39,8 @@
     const account = app.account;
     if (started || account === undefined || query === null) return;
     started = true;
+    now = account.api.now();
+    deadline = query.deadline;
     controller = new ConfirmController(
       query,
       {
@@ -51,6 +59,7 @@
       },
       (next) => {
         view = next;
+        deadline = controller?.effectiveDeadline ?? deadline;
       },
     );
     void controller.start();
@@ -62,7 +71,7 @@
 
   onMount(() => {
     const timer = setInterval(() => {
-      now = Math.floor(Date.now() / 1000);
+      now = app.account?.api.now() ?? now;
     }, 1000);
     return () => {
       clearInterval(timer);
@@ -107,6 +116,15 @@
       {/if}
       <p class="muted">クライアントの鍵:</p>
       <p class="mono">{request.client}</p>
+      <p>
+        クライアントが求めている内容:
+        <strong>
+          {describePermissions(parseRequestedPermissions(request.request.requestedPermissions))}
+        </strong>
+      </p>
+      <p class="muted">
+        求めている内容は自己申告です。許可は、下で選んだものだけになります（初めは公開鍵を教えることだけ）。
+      </p>
       <p class="muted">
         名前やサイトはクライアントが自分で名乗った値で、確かめられていません。心当たりがなければ拒否してください。
       </p>
@@ -114,11 +132,7 @@
     {#if view.phase === "sending"}
       <p role="status">判断を送っています…</p>
     {:else}
-      <PermissionEditor
-        initial={parseRequestedPermissions(request.request.requestedPermissions)}
-        submitLabel="承認する"
-        onsubmit={allow}
-      />
+      <PermissionEditor initial={MINIMAL_PERMISSIONS} submitLabel="承認する" onsubmit={allow} />
       <div class="actions">
         <button type="button" class="danger" onclick={() => controller?.decide({ kind: "deny" })}>
           拒否する

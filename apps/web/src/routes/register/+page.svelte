@@ -6,7 +6,8 @@
     forgetRegistration,
     Registration,
     type RegistrationInput,
-  } from "../../lib/ui/account-flow.ts";
+  } from "../../lib/ui/registration-flow.ts";
+  import NsecInput from "../../lib/ui/components/NsecInput.svelte";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
 
   type Stage = "form" | "working" | "takeover" | "done";
@@ -46,6 +47,9 @@
     if (rt === undefined || busy) return;
     busy = true;
     error = "";
+    // 入力欄の値は、使う前に取り出して欄から消す（失敗しても画面の状態に残さない）。
+    const secret = nsec.trim();
+    nsec = "";
     try {
       if (registration === undefined) {
         if (app.boot?.kind === "registering") {
@@ -60,7 +64,7 @@
         }
       }
       stage = "working";
-      await proceed();
+      await proceed(secret);
     } catch (cause) {
       fail(cause);
     } finally {
@@ -68,12 +72,9 @@
     }
   }
 
-  async function proceed(): Promise<void> {
+  async function proceed(secret: string): Promise<void> {
     const current = registration;
     if (current === undefined) return;
-    const secret = nsec.trim();
-    // 取り込む nsec は渡した直後に入力欄から消す。コピーが残る可能性は注意書きのとおり。
-    nsec = "";
     try {
       const result = await current.run(current.kind === "import" ? secret : undefined);
       persistent = result.persistent;
@@ -99,8 +100,10 @@
     busy = true;
     error = "";
     stage = "working";
+    const secret = nsec.trim();
+    nsec = "";
     try {
-      await proceed();
+      await proceed(secret);
     } catch (cause) {
       fail(cause);
     } finally {
@@ -130,7 +133,9 @@
       transferAt = info.effective_at;
       if (info.state === "completed") {
         stage = "working";
-        await proceed();
+        const secret = nsec.trim();
+        nsec = "";
+        await proceed(secret);
       } else if (info.state !== "pending") {
         error = "移管は取り消されたか、期限が切れました。最初からやり直してください。";
       }
@@ -152,6 +157,18 @@
     registration = undefined;
     location.assign(resolve("/"));
   }
+
+  // 再読み込みのあと、移管を申請済みなら状態の確認に戻る。
+  $effect(() => {
+    const boot = app.boot;
+    const rt = app.rt;
+    if (boot?.kind !== "registering" || rt === undefined || boot.saved.transfer === undefined)
+      return;
+    if (registration !== undefined) return;
+    registration = Registration.resume(rt, boot.key, boot.saved);
+    stage = "takeover";
+    transferAt = -1;
+  });
 
   function when(seconds: number): string {
     return new Date(seconds * 1000).toLocaleString("ja-JP");
@@ -205,9 +222,15 @@
         </div>
       {:else}
         <p class="notice" role="status">
-          申請しました。効く日時: <strong>{when(transferAt)}</strong>
+          {#if transferAt > 0}申請しました。効く日時: <strong>
+              {when(transferAt)}
+            </strong>{:else}申請済みです。「状態を確かめる」で、効く日時と進み具合を読み直せます。{/if}
           このページを閉じても大丈夫です。nsec は保存していないので、確定のときにもう一度入力が要ります。
         </p>
+        <label for="transfer-nsec">
+          確定のときに使う nsec（確定していれば、状態を確かめるときに使います）
+        </label>
+        <NsecInput id="transfer-nsec" bind:value={nsec} />
         <div class="actions">
           <button type="button" onclick={checkTransfer} disabled={busy}>状態を確かめる</button>
         </div>
@@ -234,16 +257,7 @@
     {:else}
       {#if savedKind() === "import" && (step === "user" || step === "account")}
         <label for="resume-nsec">nsec をもう一度入力してください</label>
-        <input
-          id="resume-nsec"
-          type="password"
-          bind:value={nsec}
-          autocomplete="off"
-          autocapitalize="off"
-          spellcheck="false"
-          data-1p-ignore
-          data-lpignore="true"
-        />
+        <NsecInput id="resume-nsec" bind:value={nsec} />
       {/if}
       <div class="actions">
         <button type="button" onclick={resuming && registration === undefined ? begin : retry}>
@@ -267,7 +281,16 @@
       <fieldset>
         <legend>鍵の作り方</legend>
         <label class="inline">
-          <input type="radio" name="kind" value="dkg" bind:group={kind} />
+          <input
+            type="radio"
+            name="kind"
+            value="dkg"
+            bind:group={kind}
+            onchange={() => {
+              nsec = "";
+              understood = false;
+            }}
+          />
           <span>新しい鍵を作る（おすすめ）。完全な鍵はどこにも作られません。</span>
         </label>
         <label class="inline">
@@ -312,21 +335,7 @@
 
       {#if importing}
         <label for="nsec">nsec</label>
-        <input
-          id="nsec"
-          type="password"
-          name="rime-secret-entry"
-          bind:value={nsec}
-          required
-          autocomplete="off"
-          autocapitalize="off"
-          autocorrect="off"
-          spellcheck="false"
-          inputmode="text"
-          data-1p-ignore
-          data-lpignore="true"
-          data-form-type="other"
-        />
+        <NsecInput id="nsec" bind:value={nsec} required />
         <p class="muted">入力した値は送信したらこの欄から消します。保存も記録もしません。</p>
       {/if}
 

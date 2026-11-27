@@ -6,9 +6,12 @@ import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 const client = "ab".repeat(32);
 const mocks = vi.hoisted(() => ({
   listClients: vi.fn<() => Promise<unknown[]>>(),
+  resumeApproval: vi.fn<() => Promise<boolean>>(),
   restrictClient: vi.fn<(s: unknown, c: string, e: string, g: number) => Promise<void>>(),
   approveClient:
-    vi.fn<(s: unknown, c: string, k: string, p: { methods: string[] }) => Promise<void>>(),
+    vi.fn<
+      (s: unknown, c: string, k: string, p: { methods: string[] }, g: number) => Promise<void>
+    >(),
 }));
 
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
@@ -37,6 +40,7 @@ const row = (blocked: boolean) => ({
 });
 
 beforeEach(() => {
+  mocks.resumeApproval.mockResolvedValue(false);
   mocks.listClients.mockResolvedValue([row(false)]);
 });
 afterEach(() => {
@@ -51,10 +55,13 @@ test("edits a connected client's permissions and re-approves with the new set", 
   await user.click(screen.getByLabelText("暗号化する（NIP-44）"));
   await user.click(screen.getByRole("button", { name: "この権限にする" }));
   await waitFor(() => {
-    expect(mocks.approveClient).toHaveBeenCalledWith(expect.anything(), client, "reauthorize", {
-      methods: ["get_public_key", "sign_event", "nip44_encrypt"],
-      kinds: [{ from: 1, to: 1 }],
-    });
+    expect(mocks.approveClient).toHaveBeenCalledWith(
+      expect.anything(),
+      client,
+      "reauthorize",
+      { methods: ["get_public_key", "sign_event", "nip44_encrypt"], kinds: [{ from: 1, to: 1 }] },
+      3,
+    );
   });
 });
 
@@ -85,4 +92,23 @@ test("a generation conflict reloads the list and tells the user", async () => {
     expect(mocks.listClients).toHaveBeenCalledTimes(2);
   });
   expect(screen.getByRole("alert").textContent).toContain("別の端末が先に");
+});
+
+test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {
+  mocks.listClients.mockResolvedValue([row(true)]);
+  mocks.approveClient.mockRejectedValueOnce(new ApiFailure("conflict", 409));
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "ブロックを解除する" }));
+  // フォームを開いたあとで、別の端末が状態を進めた（一覧の取り直しで世代が変わる）。
+  mocks.listClients.mockResolvedValue([
+    { ...row(true), session: { generation: 9, state: "blocked" } },
+  ]);
+  await user.click(screen.getByRole("button", { name: "解除して承認する" }));
+  await waitFor(() => {
+    expect(mocks.approveClient.mock.calls[0]?.[4]).toBe(3);
+  });
+  expect(await screen.findByText(/別の端末が先に/u)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "解除して承認する" })).toBeNull();
+  expect(screen.getByRole("button", { name: "ブロックを解除する" })).toBeTruthy();
 });
