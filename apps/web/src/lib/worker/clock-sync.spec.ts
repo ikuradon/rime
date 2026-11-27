@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines-per-function -- 試験のまとまり */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ServerClock } from "./clock.ts";
 import { boundedSync } from "./clock-sync.ts";
@@ -28,6 +29,7 @@ describe("boundedSync: the limit covers the WASM initialization too (L19)", () =
     let settled = false;
     void result.then(() => {
       settled = true;
+      return settled;
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(settled).toBe(false);
@@ -65,10 +67,12 @@ describe("boundedSync: the limit covers the WASM initialization too (L19)", () =
       },
     });
     // 時刻の取得が上限で false になったあと（clockKnown: false 相当）の処理。
-    const synced = slow.then((known) => env.handler.handle({ ...job, account_id: accountId }).then(() => known));
+    const synced = slow.then((known) =>
+      env.handler.handle({ ...job, account_id: accountId }).then(() => known),
+    );
     await vi.advanceTimersByTimeAsync(3000);
     await vi.advanceTimersByTimeAsync(30_000);
-    expect(signal?.aborted ?? false).toBe(false);
+    expect(signal?.aborted).not.toBe(true);
     answer.resolve({ kind: "completed", eventId: "e" });
     await expect(synced).resolves.toBe(false);
   });

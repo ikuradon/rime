@@ -7,7 +7,8 @@ import { APPROVAL_CHANNEL, ACCOUNT_CHANNEL } from "../lib/ui/confirm-contract.ts
 import { openNotificationTarget } from "../lib/worker/click.ts";
 import { PushHandler, type Notifier } from "../lib/worker/handler.ts";
 import { ServerClock } from "../lib/worker/clock.ts";
-import { openWorkerSession, syncClock } from "../lib/worker/session.ts";
+import { openWorkerSession } from "../lib/worker/session.ts";
+import { syncClock } from "../lib/worker/session-runtime.ts";
 
 declare const self: ServiceWorkerGlobalScope;
 

@@ -18,6 +18,8 @@ let opener: () => Promise<unknown> = () => Promise.resolve(null);
 
 vi.mock("../lib/worker/session.ts", () => ({
   openWorkerSession: () => () => opener(),
+}));
+vi.mock("../lib/worker/session-runtime.ts", () => ({
   syncClock: () => () => Promise.resolve(true),
 }));
 

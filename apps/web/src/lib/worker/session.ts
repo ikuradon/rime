@@ -3,7 +3,6 @@ import { openPermissionLog } from "../sync/index.ts";
 import type { Runtime } from "../ui/runtime.ts";
 import type { ServerClock } from "./clock.ts";
 import { ClockedApi } from "./clocked-api.ts";
-import { boundedSync } from "./clock-sync.ts";
 import type { SessionHooks, WorkerDeps, WorkerSession } from "./handler.ts";
 import { refreshDeviceList } from "./devices.ts";
 import { handleRevoked } from "./revoked.ts";
@@ -52,17 +51,6 @@ function sessionOf(
       key.free();
     },
   };
-}
-
-/** 時刻の取得の上限（これを過ぎたら補正なしで進む）。 */
-const CLOCK_TIMEOUT_MS = 3000;
-
-/**
- * サーバの時刻を（まだなら）短い上限内で取って SW の時計を補正する。取れなければ false。
- * false のときは端末の時計だけで有効な claim を中断しない（期限の最終判断はサーバのリースと締め切り）。
- */
-export function syncClock(origin: string, clock: ServerClock): () => Promise<boolean> {
-  return () => boundedSync(clock, () => runtime(origin), CLOCK_TIMEOUT_MS);
 }
 
 /**
