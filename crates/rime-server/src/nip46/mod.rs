@@ -34,7 +34,7 @@ const INBOX_CAPACITY: usize = 64;
 const DELIVERY_BATCH: u32 = 16;
 
 /// Starts the NIP-46 service and returns the router that shares its intake
-/// queue and publication state. The task lives for the lifetime of the server.
+/// queue and publication state. The caller monitors the task for an unexpected exit.
 ///
 /// # Errors
 /// Returns an error if the relay configuration or initial watches cannot load.
@@ -60,6 +60,7 @@ pub async fn start(
     sender,
     built_in_url,
     nip04: AtomicU64::new(0),
+    intake_failures: AtomicU64::new(0),
   };
   let mut watches = Watches {
     hub: service.hub.clone(),
@@ -67,12 +68,12 @@ pub async fn start(
   };
   service.refresh_watches(&mut watches).await?;
   let task = tokio::spawn(async move {
-    tokio::join!(
-      service.intake(inbox),
-      service.maintain(watches),
-      service.deliver(),
-      service.publish(),
-    );
+    tokio::select! {
+      () = service.intake(inbox) => {}
+      () = service.maintain(watches) => {}
+      () = service.deliver() => {}
+      () = service.publish() => {}
+    }
   });
   Ok((router, task))
 }
@@ -84,6 +85,7 @@ struct Service {
   sender: Arc<dyn PushSender>,
   built_in_url: String,
   nip04: AtomicU64,
+  intake_failures: AtomicU64,
 }
 
 struct Watches {
@@ -128,8 +130,14 @@ impl Service {
         .save_request(request.signer, &request.event, &request.relay)
         .await;
       drop(request);
-      if matches!(result, Err(JobError::Storage(_))) {
-        tracing::debug!("could not persist incoming NIP-46 request");
+      if matches!(result, Err(JobError::Storage(_) | JobError::Unavailable)) {
+        let failures = self
+          .intake_failures
+          .fetch_add(1, Ordering::Relaxed)
+          .saturating_add(1);
+        if failures.is_power_of_two() {
+          tracing::warn!(failures, "could not persist incoming NIP-46 requests");
+        }
       }
     }
   }

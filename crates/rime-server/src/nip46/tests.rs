@@ -13,8 +13,11 @@ use nostr::prelude::{EventBuilder, EventId, FinalizeEvent as _, Keys, Kind, Tag,
 use rime_api::{ClientSession, ClientState, Hex32, PushMessage};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::oneshot};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio::{
+  net::{TcpListener, TcpStream},
+  sync::oneshot,
+};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 
 use crate::{
   ports::{KnownClients as _, PublishOutcome, PushOutcome, WatchOutcome},
@@ -238,6 +241,7 @@ fn service(store: Store, clock: Arc<TestClock>, hub: Arc<Hub>, sender: Arc<Push>
     sender,
     built_in_url: BUILT_IN.into(),
     nip04: AtomicU64::new(0),
+    intake_failures: AtomicU64::new(0),
   }
 }
 
@@ -532,6 +536,112 @@ async fn relay_origin_limit_rejects_accumulation_without_replacing_recorded_orig
   assert!(!written.relays.iter().any(|url| url == EXTERNAL));
 }
 
+type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn connect_relay(router: Router) -> (RelaySocket, JoinHandle<()>) {
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let server = tokio::spawn(async move {
+    axum::serve(
+      listener,
+      router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
+  });
+  let (socket, _) = connect_async(format!("ws://{addr}/relay")).await.unwrap();
+  (socket, server)
+}
+
+#[tokio::test]
+async fn production_router_returns_ok_false_after_64_queued_requests() {
+  let files = Files::new();
+  let store = files.store();
+  let first_signer = Keys::generate().public_key();
+  files.account(ACCOUNT, first_signer);
+  files.subscribe([4; 32]);
+  let clients: Vec<_> = (0_u8..8)
+    .map(|n| {
+      let signer = if n == 0 {
+        first_signer
+      } else {
+        let signer = Keys::generate().public_key();
+        files.account([n + 1; 32], signer);
+        signer
+      };
+      let client = Keys::generate();
+      files.client_session(signer, client.public_key(), "known");
+      (signer, client)
+    })
+    .collect();
+  drop(store);
+  let store = files.store();
+  let (ready, router) = oneshot::channel();
+  let (release, parked) = std::sync::mpsc::channel::<()>();
+  // Park the current-thread runtime immediately after start returns, before
+  // the consumer polls the receiver. The router runs on the test runtime.
+  let worker = std::thread::spawn(move || {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap();
+    let config = RelayConfig {
+      messages_per_second: 128,
+      signer_requests_per_second: 128,
+      ..RelayConfig::default()
+    };
+    let (router, _intake) = runtime
+      .block_on(start(
+        store,
+        Arc::new(SystemClock),
+        Arc::new(Push::default()),
+        config,
+        BUILT_IN.into(),
+      ))
+      .unwrap();
+    ready.send(router).unwrap();
+    let _ = parked.recv();
+  });
+  let (mut socket, server) = connect_relay(router.await.unwrap()).await;
+  let now = SystemClock.now();
+  for (signer, client) in &clients {
+    for n in 0..8 {
+      let event = event(client, *signer, now, &format!("queued {n}"));
+      assert_eq!(
+        publish_to_relay(&mut socket, &event).await,
+        json!(["OK", event.id, true, ""])
+      );
+    }
+  }
+  let overflow = event(&clients[0].1, first_signer, now, "overflow");
+  assert_eq!(
+    publish_to_relay(&mut socket, &overflow).await,
+    json!([
+      "OK",
+      overflow.id,
+      false,
+      "rate-limited: signer request queue is full"
+    ])
+  );
+  assert_eq!(files.jobs(), 0);
+  server.abort();
+  drop(release);
+  worker.join().unwrap();
+}
+
+async fn publish_to_relay(socket: &mut RelaySocket, event: &Event) -> Value {
+  socket
+    .send(Message::text(json!(["EVENT", event]).to_string()))
+    .await
+    .unwrap();
+  let wire = time::timeout(Duration::from_secs(3), socket.next())
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+  serde_json::from_str(&wire.into_text().unwrap()).unwrap()
+}
+
 #[tokio::test]
 async fn production_router_delivers_built_in_requests_and_publishes_to_subscriber() {
   let files = Files::new();
@@ -551,17 +661,7 @@ async fn production_router_delivers_built_in_requests_and_publishes_to_subscribe
   )
   .await
   .unwrap();
-  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-  let addr = listener.local_addr().unwrap();
-  let server = tokio::spawn(async move {
-    axum::serve(
-      listener,
-      router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .unwrap();
-  });
-  let (mut socket, _) = connect_async(format!("ws://{addr}/relay")).await.unwrap();
+  let (mut socket, server) = connect_relay(router).await;
   socket
     .send(Message::text(
       json!(["REQ", "responses", {"#p": [c.public_key()]}]).to_string(),

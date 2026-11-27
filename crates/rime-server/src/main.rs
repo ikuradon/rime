@@ -1,7 +1,8 @@
 //! Entry point of the Rime server binary.
 
 use std::{
-  collections::BTreeSet, ffi::OsString, io::Write as _, net::SocketAddr, path::PathBuf, sync::Arc,
+  collections::BTreeSet, ffi::OsString, future::pending, io::Write as _, net::SocketAddr,
+  path::PathBuf, sync::Arc,
 };
 
 use anyhow::{Context as _, bail};
@@ -14,6 +15,7 @@ use rime_server::{
   store::{Clock as _, Store, SystemClock},
 };
 use serde::Deserialize;
+use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 
 const KIT_ORIGIN_ENV: &str = "RIME_KIT_ORIGIN";
@@ -46,7 +48,10 @@ async fn main() -> anyhow::Result<()> {
     .parse()
     .context("RIME_ADDR must be a socket address such as 127.0.0.1:8080")?;
   let config = load_config()?;
-  let (router, maintenance, delivery, nip46) = if api_configured() {
+  let (router, maintenance, delivery, mut nip46) = if api_configured() {
+    if !config.signer_keys.is_empty() {
+      tracing::warn!("API mode ignores signer_keys and watches signer keys from SQLite");
+    }
     let origin = required("RIME_PUBLIC_ORIGIN")?;
     let vapid = required("RIME_VAPID_PUBLIC_KEY")?;
     let relay_url = required("RIME_RELAY_URL")?;
@@ -104,13 +109,15 @@ async fn main() -> anyhow::Result<()> {
     .context("failed to read bound address")?;
   tracing::info!(%addr, "rime-server listening");
 
-  let result = axum::serve(
+  let server = axum::serve(
     listener,
     router.into_make_service_with_connect_info::<SocketAddr>(),
   )
-  .with_graceful_shutdown(shutdown_signal())
-  .await
-  .context("server error");
+  .with_graceful_shutdown(shutdown_signal());
+  let result = tokio::select! {
+    result = server => result.context("server error"),
+    result = wait_for_nip46(nip46.as_mut()) => result,
+  };
   if let Some(maintenance) = maintenance {
     maintenance.abort();
   }
@@ -121,6 +128,19 @@ async fn main() -> anyhow::Result<()> {
     nip46.abort();
   }
   result
+}
+
+async fn wait_for_nip46(task: Option<&mut JoinHandle<()>>) -> anyhow::Result<()> {
+  let Some(task) = task else {
+    return pending().await;
+  };
+  let reason = match task.await {
+    Ok(()) => "completed",
+    Err(error) if error.is_panic() => "panicked",
+    Err(_) => "cancelled",
+  };
+  tracing::error!(reason, "NIP-46 service stopped; exiting rime-server");
+  bail!("NIP-46 service stopped ({reason})");
 }
 
 fn api_configured() -> bool {
@@ -221,5 +241,24 @@ fn load_config() -> anyhow::Result<FileConfig> {
 async fn shutdown_signal() {
   if let Err(error) = tokio::signal::ctrl_c().await {
     tracing::error!(%error, "failed to listen for ctrl-c");
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::wait_for_nip46;
+
+  #[tokio::test]
+  async fn nip46_task_exit_is_a_server_error() {
+    let mut finished = tokio::spawn(async {});
+    let mut cancelled = tokio::spawn(std::future::pending::<()>());
+    cancelled.abort();
+    for (task, reason) in [(&mut finished, "completed"), (&mut cancelled, "cancelled")] {
+      let result = wait_for_nip46(Some(task)).await;
+      assert_eq!(
+        result.err().map(|error| error.to_string()),
+        Some(format!("NIP-46 service stopped ({reason})")),
+      );
+    }
   }
 }
