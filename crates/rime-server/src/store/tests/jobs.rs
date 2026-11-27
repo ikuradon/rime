@@ -1,4 +1,5 @@
 use rime_api::LeaseRef;
+use rime_core::Zeroizing;
 use std::time::Instant;
 
 use super::*;
@@ -39,6 +40,31 @@ fn fixture(db: &Database) {
     .unwrap();
 }
 
+fn fixture_round(db: &mut Database) -> Id {
+  fixture(db);
+  db.main
+    .execute(
+      "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline, state,
+      fence, lease_id, device_key, signer_pair, lease_expires_at, client_generation, sync_head)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'leased', 1, ?7, ?5, ?8, ?9, 0, 0)",
+      params![
+        JOB,
+        TARGET,
+        SIGNER,
+        CLIENT,
+        DEVICE,
+        NOW + 120,
+        LEASE,
+        PAIR,
+        NOW + 30
+      ],
+    )
+    .unwrap();
+  db.offer_job_nonce(&access(), SignPurpose::Response, vec![5], NONCE, NOW)
+    .unwrap()
+    .nonce_id
+}
+
 fn access() -> JobAccess {
   JobAccess {
     job: JOB,
@@ -70,26 +96,66 @@ pub(super) fn crash_after_job_t1(db: &mut Database, round: Id) {
 }
 
 #[tokio::test]
+async fn generic_nonce_helpers_cannot_access_job_rounds() {
+  let files = Files::new();
+  let (nonce, purpose, guard) = {
+    let mut db = files.open();
+    let nonce = fixture_round(&mut db);
+    let purpose: String = db
+      .main
+      .query_row(
+        "SELECT purpose FROM nonce_refs WHERE nonce_id = ?1",
+        [nonce],
+        |row| row.get(0),
+      )
+      .unwrap();
+    let guard = NonceGuard {
+      epoch: db.nonce_epoch().unwrap(),
+      scopes: vec![Scope {
+        subject: TARGET,
+        kind: CounterKind::Account,
+      }],
+      source: Some((TARGET, DEVICE, PAIR)),
+    };
+    (nonce, purpose, guard)
+  };
+  let store = Store::open(&files.directory(), &files.key()).unwrap();
+  assert!(
+    store
+      .issue_nonce(
+        LEASE,
+        purpose.clone(),
+        guard.clone(),
+        Zeroizing::new(NONCE.to_vec())
+      )
+      .await
+      .is_err()
+  );
+  assert!(
+    store
+      .consume_nonce(LEASE, purpose.clone(), nonce, guard.clone())
+      .await
+      .is_err()
+  );
+  store.run(move |db| {
+    // The fixed enrollment purpose cannot be substituted for the job binding.
+    assert!(db.consume_storage_check_nonce(&LEASE, &JOB, &nonce, &guard).is_err());
+    assert!(db.nonce_available(&LEASE, &purpose, &nonce)?);
+    let untouched: bool = db.main.query_row(
+      "SELECT message_id IS NULL AND request_hash IS NULL FROM job_signing_rounds WHERE nonce_id = ?1",
+      [nonce], |row| row.get(0),
+    )?;
+    assert!(untouched);
+    Ok(())
+  }).await.unwrap();
+}
+
+#[tokio::test]
 async fn child_killed_after_job_t1_cannot_receive_same_nonce_or_finish_round() {
   let files = Files::new();
   let old_round = {
     let mut db = files.open();
-    fixture(&db);
-    db.main.execute(
-      "INSERT INTO jobs (id, account_id, signer_key, client_key, outbound_device, deadline, state,
-        fence, lease_id, device_key, signer_pair, lease_expires_at, client_generation, sync_head)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'leased', 1, ?7, ?5, ?8, ?9, 0, 0)",
-      params![JOB, TARGET, SIGNER, CLIENT, DEVICE, NOW + 120, LEASE, PAIR, NOW + 30],
-    ).unwrap();
-    db.offer_job_nonce(
-      &access(),
-      SignPurpose::Response,
-      vec![5],
-      NONCE,
-      FixedClock.now(),
-    )
-    .unwrap()
-    .nonce_id
+    fixture_round(&mut db)
   };
   files.crash("job_t1", Some(Hex32::from_bytes(&old_round).as_str()));
   {

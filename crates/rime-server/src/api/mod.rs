@@ -3,6 +3,7 @@
 mod cors;
 mod enrollment;
 mod error;
+mod jobs;
 mod sync;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -45,6 +46,7 @@ pub struct Api {
   kit_origin: Option<axum::http::HeaderValue>,
   push_destinations: PushDestinations,
   push_sender: Option<Arc<dyn PushSender>>,
+  job_operations: jobs::JobOperations,
 }
 
 impl std::fmt::Debug for Api {
@@ -98,6 +100,7 @@ impl Api {
       kit_origin: None,
       push_destinations: PushDestinations::default(),
       push_sender: None,
+      job_operations: jobs::JobOperations::default(),
       limits: CreateLimits {
         total: 60,
         per_ip: 5,
@@ -244,6 +247,9 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   }
   if let Some(request) = sync::route(&parts.method, target, &body)? {
     return sync::handle(&api, key, request).await;
+  }
+  if let Some(request) = jobs::route(&parts.method, target)? {
+    return jobs::handle(&api, key, request, &body).await;
   }
   let device = api
     .store

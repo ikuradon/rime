@@ -1,15 +1,23 @@
 use std::sync::Arc;
 
-use rime_api::{JobCompleted, UserSignature};
+use rime_api::{B64, Hex32, Hex64, JobCompleted, UserSignature};
 use rime_core::{
-  KeyPurpose, PairId, PairShare,
-  server::{Commitment, ConsumedSignNonce, PersistedSignNonce, SignNonceBinding, Wire as _},
+  KeyPurpose, OsRng, PairId, PairShare, PublicKey, SignedEvent, UnsignedEvent,
+  server::{
+    Commitment, ConsumedSignNonce, PersistedSignNonce, SignNonceBinding, SignatureShare, Wire as _,
+    aggregate, aggregate_id, commit_for_job, ecdh_partial, sign_event, sign_event_id,
+  },
 };
-use rusqlite::{OptionalExtension as _, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::{
   Clock, CounterKind, Database, Id, JobAccess, JobError, JobResult, JobRow, LeaseRow, Scope, Store,
+  http::encode, recipient,
 };
+use crate::store::secrets::JOB_NONCE_PREFIX;
+
+const ECDH_MAX_USES: u32 = 120;
+const ECDH_WINDOW: u64 = 60;
 
 /// A or B signature bound to a lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,17 +56,35 @@ impl SignPurpose {
     })
   }
 
-  fn binding(self, job: &JobRow, lease: LeaseRow) -> JobResult<String> {
-    use rime_api::Hex32;
-    Ok(format!(
-      "{}{}:{}:{}:{}:{}",
-      lease_prefix(lease.id),
-      Hex32::from_bytes(&job.account).as_str(),
-      Hex32::from_bytes(&self.pair(lease)?).as_str(),
-      Hex32::from_bytes(&job.id).as_str(),
-      job.fence,
-      self.name()
-    ))
+  fn binding(self, job: &JobRow, lease: LeaseRow) -> JobResult<JobNonceBinding> {
+    Ok(JobNonceBinding {
+      lease: lease.id,
+      purpose: format!(
+        "{}{}:{}:{}:{}:{}",
+        lease_prefix(lease.id),
+        Hex32::from_bytes(&job.account).as_str(),
+        Hex32::from_bytes(&self.pair(lease)?).as_str(),
+        Hex32::from_bytes(&job.id).as_str(),
+        job.fence,
+        self.name()
+      ),
+    })
+  }
+}
+
+// Only the signing module can bind database-checked job and lease state.
+pub(in crate::store) struct JobNonceBinding {
+  lease: Id,
+  purpose: String,
+}
+
+impl JobNonceBinding {
+  pub(in crate::store) fn target(&self) -> &Id {
+    &self.lease
+  }
+
+  pub(in crate::store) fn purpose(&self) -> &str {
+    &self.purpose
   }
 }
 
@@ -156,51 +182,138 @@ impl std::fmt::Debug for SigningStart {
   }
 }
 
-/// Account-wide sliding-window limit for cooperative ECDH.
-#[derive(Clone, Copy, Debug)]
-pub struct EcdhLimit {
-  /// Maximum permits during the window, shared across devices, jobs and A/B.
-  pub count: u32,
-  /// Window length in seconds, from 1 through 172800.
-  pub seconds: u64,
+// Only a committed writer admission can construct the inputs to this computation.
+struct EcdhPermit {
+  share: PairShare,
+  peer: PublicKey,
+}
+
+impl EcdhPermit {
+  fn compute(self) -> JobResult<Vec<u8>> {
+    let partial = ecdh_partial(&self.share, self.peer, &mut OsRng).map_err(anyhow::Error::from)?;
+    Ok(partial.to_bytes().map_err(anyhow::Error::from)?)
+  }
+}
+
+/// The message to sign with this lease's A or B pair.
+#[derive(Debug)]
+pub enum JobSignTarget {
+  /// An A signature exposes only the event ID.
+  User(Id),
+  /// A B signature covers the NIP-46 response to this job's client.
+  Response(UnsignedEvent),
+}
+
+/// Result of resolving the current round and committing T1.
+#[derive(Debug)]
+pub enum JobSigningStart {
+  /// The round can sign its bound message once.
+  Ready(Box<SigningRound>),
+  /// A's signature was already fixed.
+  Signed(UserSignature),
+  /// The same lease and request body already completed the job.
+  Completed(JobCompleted),
+}
+
+/// The server's signing material for one authorized message after T1.
+pub struct SigningRound {
+  ticket: SigningTicket,
+  nonce: ConsumedSignNonce,
+  share: PairShare,
+  commitment: Commitment,
+}
+
+/// An A signature verified by aggregation and bound to its T1 ticket.
+#[derive(Debug)]
+pub struct VerifiedUserSignature {
+  ticket: SigningTicket,
+  signature: UserSignature,
+}
+
+impl std::fmt::Debug for SigningRound {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("SigningRound").finish_non_exhaustive()
+  }
+}
+
+impl SigningRound {
+  /// Signs the authorized event ID with A and verifies the aggregate.
+  /// # Errors
+  /// Rejects a B round or an invalid device contribution.
+  pub fn sign_user(
+    self,
+    device: &Commitment,
+    contribution: &SignatureShare,
+  ) -> JobResult<VerifiedUserSignature> {
+    if self.ticket.intent.purpose != SignPurpose::User {
+      return Err(JobError::Invalid);
+    }
+    let event = self.ticket.intent.event;
+    let own = sign_event_id(&self.share, self.nonce, &event, device, &self.commitment)
+      .map_err(|_| JobError::Invalid)?;
+    let sig = aggregate_id(
+      &self.share,
+      &event,
+      device,
+      &self.commitment,
+      contribution,
+      &own,
+    )
+    .map_err(|_| JobError::Invalid)?;
+    Ok(VerifiedUserSignature {
+      ticket: self.ticket,
+      signature: UserSignature {
+        event_id: Hex32::from_bytes(&event),
+        sig: Hex64::from_bytes(&sig),
+      },
+    })
+  }
+
+  /// Signs and verifies the same B response checked in T1.
+  /// # Errors
+  /// Rejects an A round, a different message or an invalid device contribution.
+  pub fn sign_response(
+    self,
+    event: &UnsignedEvent,
+    device: &Commitment,
+    contribution: &SignatureShare,
+  ) -> JobResult<(SigningTicket, SignedEvent)> {
+    if self.ticket.intent.purpose != SignPurpose::Response || self.ticket.intent.event != event.id()
+    {
+      return Err(JobError::Invalid);
+    }
+    let nonce = self
+      .nonce
+      .into_signer_nonce()
+      .map_err(anyhow::Error::from)?;
+    let own = sign_event(&self.share, nonce, event, device, &self.commitment)
+      .map_err(|_| JobError::Invalid)?;
+    let signed = aggregate(
+      &self.share,
+      event,
+      device,
+      &self.commitment,
+      contribution,
+      &own,
+    )
+    .map_err(|_| JobError::Invalid)?;
+    Ok((self.ticket, signed))
+  }
 }
 
 impl Store {
-  /// Reads an authorized pair share for local signing or commitment generation.
-  /// ECDH callers must obtain a recorded permit via [`Store::charge_job_ecdh`].
-  /// # Errors
-  /// Rejects closed jobs, stale authority and unavailable or corrupt shares.
-  pub async fn job_pair_share(
-    &self,
-    access: JobAccess,
-    purpose: SignPurpose,
-    clock: Arc<dyn Clock>,
-  ) -> JobResult<PairShare> {
-    self
-      .job_work(clock, move |db, now| {
-        let (_, lease) = db.current_lease(&access, now)?;
-        Ok(db.load_job_share(purpose.pair(lease)?)?)
-      })
-      .await
-  }
-
-  /// Persists a nonce and its public commitment, or returns the current offer.
-  /// A caller may retry with a newly generated candidate. The existing offer
-  /// wins, and only the selected nonce ever becomes reachable.
+  /// Generates a nonce bound to the current lease or returns its existing offer.
   /// # Errors
   /// Rejects a stale lease, unavailable round, or an unsuccessful write.
   pub async fn offer_job_nonce(
     &self,
     access: JobAccess,
     purpose: SignPurpose,
-    commitment: Commitment,
-    nonce: PersistedSignNonce,
     clock: Arc<dyn Clock>,
   ) -> JobResult<NonceOffer> {
     self
       .job_work(clock, move |db, now| {
-        let commitment = commitment.to_bytes().map_err(anyhow::Error::from)?;
-        db.offer_job_nonce(&access, purpose, commitment.to_vec(), nonce.as_bytes(), now)
+        db.generate_job_nonce(&access, purpose, now)
       })
       .await
   }
@@ -239,43 +352,67 @@ impl Store {
       .await
   }
 
+  /// Resolves the current signing round from the lease and consumes its nonce.
+  /// # Errors
+  /// Rejects stale authorization, an invalid target, or failure to commit T1.
+  pub async fn start_job_signature(
+    &self,
+    access: JobAccess,
+    target: JobSignTarget,
+    body_hash: Id,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<JobSigningStart> {
+    self
+      .job_work(clock, move |db, now| {
+        db.start_job_signature(access, target, body_hash, now)
+      })
+      .await
+  }
+
+  pub(crate) async fn user_ecdh_reply(
+    &self,
+    access: JobAccess,
+    peer: Id,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<B64> {
+    self
+      .job_work(clock, move |db, now| {
+        db.job_ecdh_reply(&access, SignPurpose::User, peer, now)
+      })
+      .await
+  }
+
   /// Rechecks the lease and authorization and fixes the verified A signature (T2).
   /// # Errors
   /// Rejects stale authority, a nonmatching result, or a failed write.
   pub async fn finish_user_signature(
     &self,
-    ticket: SigningTicket,
-    signature: UserSignature,
+    verified: VerifiedUserSignature,
     clock: Arc<dyn Clock>,
   ) -> JobResult<UserSignature> {
     self
       .job_work(clock, move |db, now| {
-        db.finish_user_signature(&ticket, signature, now)
-      })
-      .await
-  }
-
-  /// Records a permit before U5 computes a partial. B is bound to C, and
-  /// the first admitted A peer is fixed for all subsequent leases.
-  /// # Errors
-  /// Rejects stale authority, a different peer, an exhausted budget or a failed write.
-  pub async fn charge_job_ecdh(
-    &self,
-    access: JobAccess,
-    purpose: SignPurpose,
-    peer: Id,
-    limit: EcdhLimit,
-    clock: Arc<dyn Clock>,
-  ) -> JobResult<()> {
-    self
-      .job_work(clock, move |db, now| {
-        db.charge_job_ecdh(&access, purpose, peer, limit, now)
+        db.finish_user_signature(verified, now)
       })
       .await
   }
 }
 
 impl Database {
+  pub(super) fn generate_job_nonce(
+    &mut self,
+    access: &JobAccess,
+    purpose: SignPurpose,
+    now: u64,
+  ) -> JobResult<NonceOffer> {
+    let (job, lease) = self.current_lease(access, now)?;
+    let share = self.load_job_share(purpose.pair(lease)?)?;
+    let (nonce, commitment) = commit_for_job(&share, job.account, job.id, job.fence, &mut OsRng)
+      .map_err(anyhow::Error::from)?;
+    let commitment = commitment.to_bytes().map_err(anyhow::Error::from)?;
+    self.offer_job_nonce(access, purpose, commitment.to_vec(), nonce.as_bytes(), now)
+  }
+
   pub(in crate::store) fn offer_job_nonce(
     &mut self,
     access: &JobAccess,
@@ -290,14 +427,14 @@ impl Database {
     }
     let binding = purpose.binding(&job, lease)?;
     if let Some(offer) = self.load_nonce_offer(lease.id, purpose)? {
-      if !self.nonce_available(&lease.id, &binding, &offer.nonce_id)? {
+      if !self.nonce_available(binding.target(), binding.purpose(), &offer.nonce_id)? {
         self.end_job_lease(&job, "queued", now)?;
         return Err(JobError::LeaseLost);
       }
       return Ok(offer);
     }
     let guard = self.job_nonce_guard(&job, lease, purpose)?;
-    let nonce_id = self.issue_nonce_with(&lease.id, &binding, &guard, nonce, |tx, id| {
+    let nonce_id = self.issue_job_nonce(&binding, &guard, nonce, |tx, id| {
       tx.execute(
         "INSERT INTO job_signing_rounds (lease_id, purpose, nonce_id, commitment) VALUES (?1, ?2, ?3, ?4)",
         params![lease.id, purpose.name(), id, commitment],
@@ -338,6 +475,62 @@ impl Database {
     })
   }
 
+  fn start_job_signature(
+    &mut self,
+    access: JobAccess,
+    target: JobSignTarget,
+    body_hash: Id,
+    now: u64,
+  ) -> JobResult<JobSigningStart> {
+    if matches!(target, JobSignTarget::Response(_))
+      && let Some(done) = self.replayed_completion(&access, body_hash, now)?
+    {
+      return Ok(JobSigningStart::Completed(done));
+    }
+    let (job, lease) = self.current_lease(&access, now)?;
+    let (purpose, event) = match target {
+      JobSignTarget::User(id) => {
+        if let Some(signature) = job.progress.user_signature {
+          return if signature.event_id.to_bytes() == id {
+            Ok(JobSigningStart::Signed(signature))
+          } else {
+            Err(JobError::Conflict)
+          };
+        }
+        (SignPurpose::User, id)
+      }
+      JobSignTarget::Response(event) => {
+        if event.pubkey.to_bytes() != job.signer
+          || recipient(event.kind, &event.tags)? != job.client
+        {
+          return Err(JobError::Invalid);
+        }
+        (SignPurpose::Response, event.id())
+      }
+    };
+    let offer = self
+      .load_nonce_offer(lease.id, purpose)?
+      .ok_or(JobError::LeaseLost)?;
+    let commitment = Commitment::from_bytes(&offer.commitment).map_err(anyhow::Error::from)?;
+    let share = self.load_job_share(purpose.pair(lease)?)?;
+    let intent = SignIntent {
+      purpose,
+      round: offer.nonce_id,
+      event,
+      body_hash,
+    };
+    match self.begin_job_signature(access, intent, now)? {
+      SigningStart::Ready(ticket, nonce) => Ok(JobSigningStart::Ready(Box::new(SigningRound {
+        ticket,
+        nonce: *nonce,
+        share,
+        commitment,
+      }))),
+      SigningStart::Signed(signature) => Ok(JobSigningStart::Signed(signature)),
+      SigningStart::Completed(done) => Ok(JobSigningStart::Completed(done)),
+    }
+  }
+
   pub(in crate::store) fn begin_job_signature(
     &mut self,
     access: JobAccess,
@@ -366,12 +559,12 @@ impl Database {
       return Err(JobError::LeaseLost);
     }
     let binding = intent.purpose.binding(&job, lease)?;
-    if !self.nonce_available(&lease.id, &binding, &intent.round)? {
+    if !self.nonce_available(binding.target(), binding.purpose(), &intent.round)? {
       self.end_job_lease(&job, "queued", now)?;
       return Err(JobError::LeaseLost);
     }
     let guard = self.job_nonce_guard(&job, lease, intent.purpose)?;
-    let consumed = self.consume_nonce_with(&lease.id, &binding, &intent.round, &guard, |tx| {
+    let consumed = self.consume_job_nonce(&binding, &intent.round, &guard, |tx| {
       let changed = tx.execute(
         "UPDATE job_signing_rounds SET message_id = ?1, request_hash = ?2
          WHERE lease_id = ?3 AND purpose = ?4 AND nonce_id = ?5 AND message_id IS NULL",
@@ -401,10 +594,10 @@ impl Database {
 
   fn finish_user_signature(
     &mut self,
-    ticket: &SigningTicket,
-    signature: UserSignature,
+    verified: VerifiedUserSignature,
     now: u64,
   ) -> JobResult<UserSignature> {
+    let VerifiedUserSignature { ticket, signature } = verified;
     let (job, _) = ticket.check(self, now)?;
     if ticket.intent.purpose != SignPurpose::User
       || ticket.intent.event != signature.event_id.to_bytes()
@@ -423,7 +616,7 @@ impl Database {
 
   pub(super) fn prune_job_nonces(&self, lease: Id) -> rusqlite::Result<()> {
     self.local.execute(
-      "DELETE FROM secret_nonces WHERE purpose GLOB 'job-sign:*' AND purpose GLOB ?1",
+      "DELETE FROM secret_nonces WHERE purpose GLOB ?1",
       [format!("{}*", lease_prefix(lease))],
     )?;
     Ok(())
@@ -459,37 +652,18 @@ impl Database {
 
   fn charge_job_ecdh(
     &mut self,
-    access: &JobAccess,
+    job: &JobRow,
+    lease: LeaseRow,
     purpose: SignPurpose,
     peer: Id,
-    limit: EcdhLimit,
     now: u64,
-  ) -> JobResult<()> {
-    if limit.count == 0 || !(1..=super::RETENTION).contains(&limit.seconds) {
-      return Err(JobError::Invalid);
-    }
-    let (job, lease) = self.current_lease(access, now)?;
+  ) -> JobResult<EcdhPermit> {
     let pair = purpose.pair(lease)?;
-    let fixed = match purpose {
-      SignPurpose::User => job.progress.ecdh_peer.map(|key| key.to_bytes()),
-      SignPurpose::Response => Some(job.client),
-    };
-    if fixed.is_some_and(|fixed| peer != fixed) {
-      return Err(JobError::Conflict);
-    }
+    let fixed = check_ecdh_peer(job, purpose, peer)?;
+    let peer_key = PublicKey::from_bytes(peer).map_err(|_| JobError::Invalid)?;
+    let share = self.load_job_share(pair)?;
     let tx = self.main.transaction()?;
-    let cutoff = now.checked_sub(limit.seconds);
-    let (count, oldest): (u32, Option<u64>) = tx.query_row(
-      "SELECT count(*), min(used_at) FROM job_ecdh_uses
-       WHERE account_id = ?1 AND (?2 IS NULL OR used_at > ?2)",
-      params![job.account, cutoff],
-      |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if count >= limit.count {
-      return Err(JobError::RateLimited(
-        oldest.unwrap_or(now).saturating_add(limit.seconds),
-      ));
-    }
+    check_ecdh_budget(&tx, job.account, now)?;
     tx.execute(
       "INSERT INTO job_ecdh_uses (account_id, device_key, pair_id, job_id, fence, peer, used_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -510,10 +684,68 @@ impl Database {
       )?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(EcdhPermit {
+      share,
+      peer: peer_key,
+    })
+  }
+
+  pub(super) fn job_ecdh_reply(
+    &mut self,
+    access: &JobAccess,
+    purpose: SignPurpose,
+    peer: Id,
+    now: u64,
+  ) -> JobResult<B64> {
+    let (job, lease) = self.current_lease(access, now)?;
+    check_ecdh_peer(&job, purpose, peer)?;
+    let cached: Option<Vec<u8>> = self
+      .main
+      .query_row(
+        "SELECT partial FROM job_ecdh_replies WHERE lease_id = ?1 AND purpose = ?2",
+        params![lease.id, purpose.name()],
+        |row| row.get(0),
+      )
+      .optional()?;
+    if let Some(bytes) = cached {
+      return encode(&bytes);
+    }
+    let permit = self.charge_job_ecdh(&job, lease, purpose, peer, now)?;
+    let bytes = permit.compute()?;
+    self.main.execute(
+      "INSERT INTO job_ecdh_replies (lease_id, purpose, partial) VALUES (?1, ?2, ?3)",
+      params![lease.id, purpose.name(), bytes.as_slice()],
+    )?;
+    encode(&bytes)
   }
 }
 
+pub(super) fn check_ecdh_budget(db: &Connection, account: Id, now: u64) -> JobResult<()> {
+  let (count, oldest): (u32, Option<u64>) = db.query_row(
+    "SELECT count(*), min(used_at) FROM job_ecdh_uses
+     WHERE account_id = ?1 AND (?2 IS NULL OR used_at > ?2)",
+    params![account, now.checked_sub(ECDH_WINDOW)],
+    |r| Ok((r.get(0)?, r.get(1)?)),
+  )?;
+  if count >= ECDH_MAX_USES {
+    return Err(JobError::RateLimited(
+      oldest.unwrap_or(now).saturating_add(ECDH_WINDOW),
+    ));
+  }
+  Ok(())
+}
+
+fn check_ecdh_peer(job: &JobRow, purpose: SignPurpose, peer: Id) -> JobResult<Option<Id>> {
+  let fixed = match purpose {
+    SignPurpose::User => job.progress.ecdh_peer.as_ref().map(Hex32::to_bytes),
+    SignPurpose::Response => Some(job.client),
+  };
+  if fixed.is_some_and(|fixed| peer != fixed) {
+    return Err(JobError::Conflict);
+  }
+  Ok(fixed)
+}
+
 fn lease_prefix(lease: Id) -> String {
-  format!("job-sign:{}:", rime_api::Hex32::from_bytes(&lease).as_str())
+  format!("{JOB_NONCE_PREFIX}{}:", Hex32::from_bytes(&lease).as_str())
 }

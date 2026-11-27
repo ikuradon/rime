@@ -28,7 +28,7 @@ use crate::kms::{FileKeys, random};
 pub(crate) use accounts::{AccountInput, CreateLimits, Device, Operation, hash};
 pub(crate) use enrollments::{EnrollmentRoute, Rejection, Reply};
 pub use recovery::{CounterKind, CounterUpdate, Scope, Tombstone};
-pub use secrets::NonceGuard;
+use secrets::NonceGuard;
 
 /// Stable random IDs used by the SQL store.
 pub type Id = [u8; 32];
@@ -227,6 +227,7 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (200, include_str!("migrations/0200-main.sql")),
   (300, include_str!("migrations/0300-main.sql")),
   (400, include_str!("migrations/0400-main.sql")),
+  (401, include_str!("migrations/0401-main.sql")),
   (500, include_str!("migrations/0500-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[

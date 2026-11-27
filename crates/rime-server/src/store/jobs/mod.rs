@@ -1,20 +1,24 @@
 //! Durable job operations for the NIP-46 service. Callers authenticate wire
-//! requests and perform cryptography and network I/O outside the writer.
+//! requests and perform signature aggregation and network I/O outside the writer.
 
 mod completion;
+mod http;
 mod signing;
 
 use std::sync::Arc;
 
-use rime_api::{
-  Hex32, JobOutcome, JobOutcomeState, JobProgress, Lease, LeaseRef, Nip46Request, NostrEvent,
-};
+use rime_api::{Hex32, JobOutcome, JobOutcomeState, JobProgress, Lease, LeaseRef, Nip46Request};
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 use super::{Clock, CounterKind, Database, Device, Id, Scope, Store, Tombstone, random};
 
 pub use completion::{Completion, OutboxEntry};
-pub use signing::{EcdhLimit, NonceOffer, SignIntent, SignPurpose, SigningStart, SigningTicket};
+pub(crate) use http::LEASE_SECONDS;
+pub(super) use signing::JobNonceBinding;
+pub use signing::{
+  JobSignTarget, JobSigningStart, NonceOffer, SignIntent, SignPurpose, SigningRound, SigningStart,
+  SigningTicket, VerifiedUserSignature,
+};
 
 const RETENTION: u64 = 48 * 60 * 60;
 
@@ -24,6 +28,9 @@ pub enum JobError {
   /// Store in restore mode, or an applicable scope is closed.
   #[error("job storage unavailable")]
   Unavailable,
+  /// No device is registered with the authenticated key.
+  #[error("unknown device")]
+  Unauthorized,
   /// Caller or pair lacks current authority.
   #[error("job access forbidden")]
   Forbidden,
@@ -124,8 +131,8 @@ pub struct ClaimPairs {
   pub seconds: u64,
 }
 
-/// Durable claim snapshot. The service obtains the public signing commitments
-/// via [`Store::offer_job_nonce`] and B ECDH via [`Store::charge_job_ecdh`].
+/// Durable lease snapshot. The incoming HTTP claim uses it to obtain B's
+/// authorized ECDH partial and the writer-generated signing commitments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimedJob {
   /// Job ID.
@@ -342,7 +349,7 @@ impl Store {
   ) -> JobResult<ClaimedJob> {
     self
       .job_work(clock, move |db, now| {
-        db.claim_job(job, account, device, pairs, now)
+        db.claim_job(job, account, device, pairs, now, false)
       })
       .await
   }
@@ -586,7 +593,7 @@ impl Database {
       }
       return Ok(id);
     }
-    let signer = recipient(&input.request.event)?;
+    let signer = recipient(input.request.event.kind, &input.request.event.tags)?;
     let client = input.request.event.pubkey.to_bytes();
     self.check_job_route(input.account, signer, client)?;
     if input.deadline <= now {
@@ -674,6 +681,7 @@ impl Database {
     device: Id,
     pairs: ClaimPairs,
     now: u64,
+    needs_signer_ecdh: bool,
   ) -> JobResult<ClaimedJob> {
     self.check_job_device(account, device, now)?;
     self.check_job_scope(account, CounterKind::LogHead)?;
@@ -717,6 +725,11 @@ impl Database {
         .unwrap_or(0),
     };
     self.check_lease_pairs(&job, lease, now)?;
+    // Claim and B's ECDH admission run on the same writer. Check the shared
+    // window before replacing the lease or deleting the previous rounds.
+    if needs_signer_ecdh {
+      signing::check_ecdh_budget(&self.main, account, now)?;
+    }
     let tx = self.main.transaction()?;
     if let Some(old) = job.lease {
       drop_rounds(&tx, &old.id)?;
@@ -834,12 +847,11 @@ fn merge_relays(relays: &mut Vec<String>, more: impl IntoIterator<Item = String>
   relays.dedup();
 }
 
-fn recipient(event: &NostrEvent) -> JobResult<Id> {
-  if event.kind != rime_core::KIND_NIP46 {
+fn recipient(kind: u16, tags: &[Vec<String>]) -> JobResult<Id> {
+  if kind != rime_core::KIND_NIP46 {
     return Err(JobError::Invalid);
   }
-  let mut recipients = event
-    .tags
+  let mut recipients = tags
     .iter()
     .filter(|tag| tag.first().is_some_and(|name| name == "p"));
   let recipient = recipients
@@ -857,6 +869,7 @@ fn recipient(event: &NostrEvent) -> JobResult<Id> {
 }
 
 fn drop_rounds(tx: &Connection, lease: &Id) -> rusqlite::Result<()> {
+  tx.execute("DELETE FROM job_ecdh_replies WHERE lease_id = ?1", [lease])?;
   tx.execute("DELETE FROM nonce_refs WHERE nonce_id IN (SELECT nonce_id FROM job_signing_rounds WHERE lease_id = ?1)", [lease])?;
   tx.execute(
     "DELETE FROM job_signing_rounds WHERE lease_id = ?1",
