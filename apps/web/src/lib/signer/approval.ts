@@ -6,9 +6,9 @@ import { NoReply, type Approval, type ApprovalRequest } from "./request.ts";
 const WAIT_SECONDS = 120;
 
 export async function ask(
-  jobs: Jobs,
-  options: SignerOptions,
-  job: JobClaim,
+  jobs: Pick<Jobs, "step">,
+  options: Pick<SignerOptions, "api" | "approve" | "accountId">,
+  job: Pick<JobClaim, "job_id" | "deadline" | "lease">,
   client: string,
   request: ApprovalRequest["request"],
 ): Promise<Approval> {
@@ -33,14 +33,16 @@ export async function ask(
   try {
     /* oxlint-disable eslint/no-await-in-loop */
     while (api.now() < deadline && api.now() < lease.expires_at) {
-      const after = Math.max(0, Math.min(deadline, lease.expires_at - 10) - api.now());
+      // A lease that covers the whole ask has no time left to gain from renewing.
+      const renewAt = lease.expires_at >= deadline ? deadline : lease.expires_at - 10;
+      const after = Math.max(0, renewAt - api.now());
       const reply = await waitForDecision(decision, after);
       if (reply !== undefined) {
         if (api.now() >= deadline || api.now() >= lease.expires_at) throw new NoReply();
         job.lease = lease;
         return reply;
       }
-      if (api.now() >= deadline) break;
+      if (api.now() >= Math.min(deadline, lease.expires_at)) break;
       ({ lease } = await jobs.step(job.job_id, { step: "renew_lease", lease }, "renew_lease"));
     }
     /* oxlint-enable eslint/no-await-in-loop */

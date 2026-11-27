@@ -27,6 +27,7 @@ export function setup(
     clockKnown?: boolean;
     /** 確認の通知（requireInteraction）の表示だけを、この Promise が解けるまで止める。 */
     holdAsk?: Promise<void>;
+    mailbox?: WorkerDeps["approvalMailbox"];
   } = {},
 ) {
   const log: string[] = [];
@@ -40,6 +41,7 @@ export function setup(
   let held = options.locked === true;
   let hooks: SessionHooks | undefined;
   const deps: WorkerDeps = {
+    ...(options.mailbox === undefined ? {} : { approvalMailbox: options.mailbox }),
     open: (given) => {
       hooks = given;
       log.push("open");

@@ -4,6 +4,7 @@ import { ServerClock } from "./clock.ts";
 import { ClockedApi } from "./clocked-api.ts";
 import { job, jobId, setup } from "./handler-support.ts";
 import { RELEASE_MS, gatedFetch } from "./transport.ts";
+import { ApprovalMailbox } from "./approval-mailbox.ts";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -169,4 +170,32 @@ describe("the cleanup release after the job signal is aborted (L19, gate 4)", ()
     await again;
     expect(seen.filter((path) => path.endsWith("/renew"))).toHaveLength(2);
   });
+});
+
+it("an IDB finish queued near the end of release cannot hold the lock past the same five seconds", async () => {
+  const mailbox = new ApprovalMailbox({ db: () => new Promise(() => {}) });
+  const end = vi.spyOn(mailbox, "end").mockImplementation(() => new Promise(() => {}));
+  const env = setup({
+    mailbox,
+    session: ({ onRelease }) => ({
+      handlePush: async () => {
+        onRelease?.();
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, RELEASE_MS - 100);
+        });
+        return { kind: "released" };
+      },
+    }),
+  });
+  const running = env.handler.handle(job);
+  await vi.advanceTimersByTimeAsync(RELEASE_MS - 1);
+  expect(end).toHaveBeenCalledTimes(1);
+  const signal = end.mock.calls[0]?.[2];
+  expect(signal?.aborted).toBe(false);
+  expect(env.free()).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(signal?.aborted).toBe(true);
+  expect(env.free()).toBe(true);
+  await running;
+  expect(env.approval.map((entry) => entry.type)).toEqual(["approval.released"]);
 });

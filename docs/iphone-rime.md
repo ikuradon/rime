@@ -249,13 +249,31 @@ curl -s -i --http1.1 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-We
 手順 5 の成功時や時間切れ時に、確認ページ下部の「通知の診断」（`/diagnostics`）を開いて「更新」「コピー」を押し、試行時刻と
 一緒に保存する。タイムアウトしたら再試行の前に採取する。診断は直近 128 件を UTC とランダムな試行 ID で表示する。
 同じ試行の `push` → `claim` → `ask` → `pending` → `decide` → `decided` を探す。再配送で処理が始まると別の試行 ID に
-なる。`claim-failed`、`mailbox-failed`、`notification-failed`、`lease-renew` があればその行も残す。確認ページが開けなかった
+なる。`claim-failed`、`mailbox-failed`、`notification-failed`、`lease-renew` があればその行も残す。
+`lease-renew ×N` は最初に更新を試した UTC 時刻と、その試行での更新回数を示す。確認ページが開けなかった
 場合は、同じ PWA 内で確認ページを開ける次の試行の前後に採取し、前の試行の UTC を添える。
 
 手順 6〜7 でも、署名や未応答を確認した直後の UTC と PC 側の `ms`、ロック画面の通知を控え、確認ページを開ける機会に診断を
 まとめて採取する。サーバー側で method/path を記録していれば、UTC で照合し、端末一覧が変わらない状態で PWA を前面に
 60 秒以上置いたときの要求も記録する。診断のコピーには鍵・本文・bunker URI は含まれない。確認画面のスクリーンショットに
 写るクライアント名・公開鍵と、PC の bunker URI や試験用鍵のファイルの扱いは手順 5 に従う。
+
+#### PC の Chromium で冷たい起動と SW の停止を再現する
+
+リポジトリのルートで、Node、Chromium または Chrome、手順 1 のビルド依存を用意する。WebApp はローカル検証用のオリジンで
+ビルドする。
+
+```sh
+PUBLIC_RIME_WEB_ORIGIN=https://localhost:8443 just build
+node scripts/chromium-handoff.mjs --chromium /path/to/chromium
+```
+
+`--chromium` の既定は PATH 上の `chromium`。通常はブラウザのサンドボックスを使う。サンドボックスを確保できない隔離済みの
+検証環境でのみ、必要に応じて `--no-sandbox` を付ける。Unix ソケットのパスが長すぎる環境では `TMPDIR=/tmp` で実行する。
+
+ループバックだけで、閉じた WebApp に合成 Push を届け、冷たい確認ページを開く。中継でログ追記を保留して判断の受理を確かめ、
+CDP で SW を停止する。リース満了後の再配送で同じ画面から再承認し、クライアントの接続、判断記録、1 回の complete、
+両試行の診断を検証する。Apple Push とトンネルは使わない。使い捨ての鍵、サーバーデータ、Chromium プロファイルは実行後に消える。
 
 ### 6. ベースライン: ロックしていない署名
 

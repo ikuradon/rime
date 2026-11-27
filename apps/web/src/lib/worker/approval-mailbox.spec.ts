@@ -1,5 +1,7 @@
 import { expect, test, vi } from "vite-plus/test";
 import { freshFactory, tab } from "../storage/test-support.ts";
+import { onSuccess, transact } from "../storage/db.ts";
+import { STORES } from "../storage/schema.ts";
 import { ids, request } from "../ui/confirm-support.ts";
 import { openApprovalMailbox } from "../ui/confirm-mailbox.ts";
 import { jobLockName } from "../ui/confirm-contract.ts";
@@ -103,6 +105,8 @@ test("a cold get needs the live owner and decisions cannot cross attempt boundar
       approval: { kind: "deny" },
     } as const;
     await page.decide(decision);
+    expect(await sw.take(ids, "other")).toBeNull();
+    expect(await sw.take(ids, "first")).toEqual(decision);
     await sw.publish(second);
     await page.decide(decision);
     expect(await sw.take(ids, "second")).toBeNull();
@@ -110,5 +114,84 @@ test("a cold get needs the live owner and decisions cannot cross attempt boundar
   } finally {
     a.close();
     b.close();
+  }
+});
+
+const message = { type: "approval.pending", request, attempt: "first" } as const;
+const deny = {
+  type: "approval.decide",
+  ...ids,
+  attempt: "first",
+  approval: { kind: "deny" },
+} as const;
+
+test("only the first decision for an attempt is stored, even across two connections", async () => {
+  const factory = freshFactory();
+  const a = tab(factory);
+  const b = tab(factory);
+  const sw = new ApprovalMailbox(a);
+  const page = new ApprovalMailbox(b);
+  try {
+    await sw.publish(message);
+    await page.decide(deny);
+    await sw.decide({
+      ...deny,
+      approval: { kind: "allow", permissions: { methods: [], kinds: [] } },
+    });
+    expect(await sw.take(ids, "first")).toEqual(deny);
+    expect(await page.read(ids, 0)).toBeNull();
+    const accepted = { type: "approval.accepted", ...ids, attempt: "first" } as const;
+    await sw.end(accepted, "first");
+    expect(await sw.take(ids, "first")).toBeNull();
+    expect(await page.read(ids, 0)).toEqual(accepted);
+  } finally {
+    a.close();
+    b.close();
+  }
+});
+
+test.each([
+  { type: "approval.released", ...ids, attempt: "first" },
+  { type: "approval.closed", ...ids, reason: "decided" },
+] as const)("a cold page receives $type and an old decision cannot reopen it", async (reply) => {
+  const db = tab(freshFactory());
+  const sw = new ApprovalMailbox(db);
+  try {
+    await sw.publish(message);
+    await sw.end(reply, "first");
+    const page = new ApprovalMailbox(db);
+    const ticket = await page.get(ids);
+    await page.decide(deny);
+    expect(await page.read(ids, ticket)).toEqual(reply);
+    expect(await sw.take(ids, "first")).toBeNull();
+  } finally {
+    db.close();
+  }
+});
+
+test("the expired mailbox refuses decisions and the next get removes the row", async () => {
+  const db = tab(freshFactory());
+  const box = new ApprovalMailbox(db);
+  const now = vi.spyOn(Date, "now").mockReturnValue(1000);
+  try {
+    await box.publish(message);
+    now.mockReturnValue(301_000);
+    await box.decide(deny);
+    expect(await box.read(ids, 0)).toBeNull();
+    expect(await box.take(ids, "first")).toBeNull();
+    await box.get({ ...ids, jobId: "cc".repeat(32) });
+    const keys = await transact<IDBValidKey[]>(
+      db,
+      [STORES.approvalMailbox],
+      "readonly",
+      [],
+      (tx, done) => {
+        onSuccess(tx.objectStore(STORES.approvalMailbox).getAllKeys(), done);
+      },
+    );
+    expect(keys).toEqual([[ids.accountId, "cc".repeat(32)]]);
+  } finally {
+    now.mockRestore();
+    db.close();
   }
 });

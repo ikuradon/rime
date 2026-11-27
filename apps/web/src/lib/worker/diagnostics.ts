@@ -17,7 +17,7 @@ const events = [
   "mailbox-failed",
 ] as const;
 export type WorkerEvent = (typeof events)[number];
-export type Diagnostic = { at: number; event: WorkerEvent; attempt: string };
+export type Diagnostic = { at: number; event: WorkerEvent; attempt: string; count?: number };
 export const DIAGNOSTIC_LIMIT = 128;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
@@ -27,7 +27,7 @@ export class WorkerDiagnostics {
   constructor(private readonly db: DbSource) {}
 
   record(event: WorkerEvent, attempt: string): void {
-    if (!events.includes(event) || !uuid.test(attempt)) return;
+    if (!events.includes(event) || typeof attempt !== "string" || !uuid.test(attempt)) return;
     const write = this.write({ at: Date.now(), event, attempt });
     this.writes.add(write);
     void write
@@ -65,7 +65,19 @@ export class WorkerDiagnostics {
       (tx) => {
         const store = tx.objectStore(STORES.workerDiagnostics);
         onSuccess<unknown>(store.get("events"), (value) => {
-          store.put([...eventsFromStore(value).slice(1 - DIAGNOSTIC_LIMIT), entry], "events");
+          const rows = eventsFromStore(value);
+          if (entry.event === "lease-renew") {
+            const renew = rows.find(
+              ({ event, attempt }) => event === entry.event && attempt === entry.attempt,
+            );
+            if (renew !== undefined) {
+              renew.count = (renew.count ?? 1) + 1;
+              store.put(rows, "events");
+              return;
+            }
+            entry.count = 1;
+          }
+          store.put([...rows.slice(1 - DIAGNOSTIC_LIMIT), entry], "events");
         });
       },
       AbortSignal.timeout(2000),

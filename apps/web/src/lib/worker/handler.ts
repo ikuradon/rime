@@ -151,16 +151,23 @@ export class PushHandler {
     trace: (event: WorkerEvent) => void,
   ): Promise<JobEnding> {
     const { account_id: accountId, job_id: jobId } = message;
-    const token = this.hub.begin(accountId, jobId, attempt);
+    const tenure = new Tenure();
+    const token = this.hub.begin(accountId, jobId, attempt, tenure.signal);
     let result: JobEnding = "released";
     try {
-      result = await this.process(message, trusted, token, trace);
+      result = await this.process(message, trusted, token, trace, tenure);
     } catch (error) {
       this.deps.report?.("job", error);
     } finally {
       // ロックを放す前に、ページへ released か closed を一度だけ送る。
-      await this.hub.finish(accountId, jobId, pageEnding(result), token);
-      trace(result);
+      tenure.start();
+      try {
+        const finishing = this.hub.finish(accountId, jobId, pageEnding(result), token);
+        await Promise.race([finishing, tenure.expired]);
+        trace(result);
+      } finally {
+        tenure.end();
+      }
     }
     return result;
   }
@@ -175,11 +182,11 @@ export class PushHandler {
     trusted: boolean,
     token: symbol,
     trace: (event: WorkerEvent) => void,
+    tenure: Tenure,
   ): Promise<JobEnding> {
     const controller = new AbortController();
     const cut = Promise.withResolvers<Ending>();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const tenure = new Tenure();
     const armFor = (ms: number, result: Ending): void => {
       clearTimeout(timer);
       timer = setTimeout(() => {
@@ -211,6 +218,7 @@ export class PushHandler {
         // 署名器が先に失敗して release に入り、それが応答しない: 上限で諦めて終了処理とロックの解放へ。
         tenure.expired.then(() => ({ result: "released" as Ending, cut: true })),
       ]);
+      tenure.start();
       // 終了処理は一か所で一度だけ。順序は 打ち切りが先: 通知→release→失効→unlock、release が先: release→失効→通知→unlock。
       const finishing = this.hub.finish(
         message.account_id,
@@ -218,16 +226,12 @@ export class PushHandler {
         pageEnding(first.result),
         token,
       );
-      if (first.cut) {
-        // 打ち切ったあとの後始末は同じ上限の中で試し、止まれば諦める（リースの満了に任せる）。
-        await Promise.race([work, tenure.expired]);
-      }
-      await finishing;
+      // IDB の書き込みと release は同じ 5 秒を共有する。満了時は両方を打ち切る。
+      await Promise.race([Promise.all([finishing, first.cut ? work : undefined]), tenure.expired]);
       return first.result;
     } finally {
       clearTimeout(timer);
       controller.abort();
-      tenure.end();
     }
   }
 

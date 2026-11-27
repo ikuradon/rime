@@ -41,3 +41,28 @@ test("the ring stores only timestamps, fixed event names and random attempt IDs"
     page.close();
   }
 });
+
+test("repeated renewals keep the earlier milestones and occupy one row per attempt", async () => {
+  const connection = tab(freshFactory());
+  try {
+    const logger = new WorkerDiagnostics(connection);
+    const first = crypto.randomUUID();
+    const second = crypto.randomUUID();
+    logger.record("push", first);
+    logger.record("claim", first);
+    logger.record("ask", first);
+    logger.record("lease-renew", first);
+    logger.record("lease-renew", second);
+    for (let i = 0; i < DIAGNOSTIC_LIMIT; i += 1) logger.record("lease-renew", first);
+    await logger.flush();
+    expect(await logger.read()).toMatchObject([
+      { event: "push", attempt: first },
+      { event: "claim", attempt: first },
+      { event: "ask", attempt: first },
+      { event: "lease-renew", attempt: first, count: DIAGNOSTIC_LIMIT + 1 },
+      { event: "lease-renew", attempt: second, count: 1 },
+    ]);
+  } finally {
+    connection.close();
+  }
+});

@@ -12,7 +12,10 @@
     try {
       const events = await new WorkerDiagnostics(db).read();
       output = events
-        .map(({ at, event, attempt }) => `${new Date(at).toISOString()} ${attempt} ${event}`)
+        .map(
+          ({ at, event, attempt, count }) =>
+            `${new Date(at).toISOString()} ${attempt} ${event}${count === undefined ? "" : ` ×${count}`}`,
+        )
         .join("\n");
       status = events.length === 0 ? "この端末に記録はありません。" : "";
     } catch {

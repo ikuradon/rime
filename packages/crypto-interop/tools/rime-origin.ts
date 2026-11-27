@@ -22,14 +22,6 @@ import { connect, type Socket } from "node:net";
 import { extname, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
-const { values } = parseArgs({
-  options: {
-    listen: { type: "string", default: "127.0.0.1:8090" },
-    upstream: { type: "string", default: "127.0.0.1:8080" },
-    root: { type: "string", default: "apps/web/build" },
-  },
-});
-
 interface Address {
   host: string;
   port: number;
@@ -51,10 +43,6 @@ function loopback(address: Address, label: string): Address {
   }
   return address;
 }
-
-const listen = loopback(hostPort(values.listen, "--listen"), "--listen");
-const upstream = loopback(hostPort(values.upstream, "--upstream"), "--upstream");
-const root = resolve(values.root);
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -82,7 +70,12 @@ function forwardedHeaders(request: IncomingMessage): Record<string, string | str
   };
 }
 
-function relayHttp(request: IncomingMessage, response: ServerResponse): void {
+function relayHttp(
+  request: IncomingMessage,
+  response: ServerResponse,
+  upstream: Address,
+  onResponse?: (status: number) => void,
+): void {
   const outbound = httpRequest(
     {
       ...upstream,
@@ -91,7 +84,9 @@ function relayHttp(request: IncomingMessage, response: ServerResponse): void {
       headers: forwardedHeaders(request),
     },
     (inbound) => {
-      response.writeHead(inbound.statusCode ?? 502, inbound.headers);
+      const status = inbound.statusCode ?? 502;
+      onResponse?.(status);
+      response.writeHead(status, inbound.headers);
       inbound.pipe(response);
     },
   );
@@ -106,6 +101,7 @@ async function serveStatic(
   request: IncomingMessage,
   response: ServerResponse,
   path: string,
+  root: string,
 ): Promise<void> {
   let target = resolve(root, `.${decodeURIComponent(path)}`);
   if (target !== root && !target.startsWith(root + sep)) {
@@ -151,28 +147,13 @@ function targetPath(target: string | undefined): string | null {
   }
 }
 
-const server = createServer((request, response) => {
-  const path = targetPath(request.url);
-  if (path === null) {
-    response.writeHead(400, { "content-type": "text/plain" }).end("bad request target\n");
-    return;
-  }
-  if (proxied(path)) {
-    relayHttp(request, response);
-    return;
-  }
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    response.writeHead(405).end();
-    return;
-  }
-  serveStatic(request, response, path).catch(() => {
-    if (!response.headersSent) response.writeHead(400);
-    response.end();
-  });
-});
-
 // WebSocket（/relay）。ヘッダーごと rime-server へ渡し、あとはバイト列をそのまま流す。
-server.on("upgrade", (request: IncomingMessage, socket: Socket, head: Buffer) => {
+function relayUpgrade(
+  request: IncomingMessage,
+  socket: Socket,
+  head: Buffer,
+  upstream: Address,
+): void {
   if (targetPath(request.url) !== "/relay") {
     socket.end("HTTP/1.1 400 Bad Request\r\nconnection: close\r\n\r\n");
     return;
@@ -191,10 +172,60 @@ server.on("upgrade", (request: IncomingMessage, socket: Socket, head: Buffer) =>
   };
   outbound.on("error", close);
   socket.on("error", close);
-});
+}
 
-server.listen(listen.port, listen.host, () => {
-  process.stdout.write(
-    `rime-origin: http://${listen.host}:${listen.port}  (static ${root}, upstream ${upstream.host}:${upstream.port})\n`,
-  );
-});
+/** Starts the loopback proxy. Manual browser tests can hold a selected HTTP request before forwarding it. */
+export function serveRimeOrigin(
+  config: { listen: string; upstream: string; root: string },
+  observe?: {
+    hold(method: string | undefined, path: string): boolean;
+    response(method: string | undefined, path: string, status: number): void;
+  },
+) {
+  const listen = loopback(hostPort(config.listen, "--listen"), "--listen");
+  const upstream = loopback(hostPort(config.upstream, "--upstream"), "--upstream");
+  const root = resolve(config.root);
+  const server = createServer((request, response) => {
+    const path = targetPath(request.url);
+    if (path === null) {
+      response.writeHead(400, { "content-type": "text/plain" }).end("bad request target\n");
+      return;
+    }
+    if (proxied(path)) {
+      if (observe?.hold(request.method, path) === true) return;
+      relayHttp(request, response, upstream, (status) => {
+        observe?.response(request.method, path, status);
+      });
+      return;
+    }
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      response.writeHead(405).end();
+      return;
+    }
+    serveStatic(request, response, path, root).catch(() => {
+      if (!response.headersSent) response.writeHead(400);
+      response.end();
+    });
+  });
+
+  server.on("upgrade", (request: IncomingMessage, socket: Socket, head: Buffer) => {
+    relayUpgrade(request, socket, head, upstream);
+  });
+  return server.listen(listen.port, listen.host);
+}
+
+if (import.meta.main) {
+  const { values } = parseArgs({
+    options: {
+      listen: { type: "string", default: "127.0.0.1:8090" },
+      upstream: { type: "string", default: "127.0.0.1:8080" },
+      root: { type: "string", default: "apps/web/build" },
+    },
+  });
+  const server = serveRimeOrigin(values);
+  server.once("listening", () => {
+    process.stdout.write(
+      `rime-origin: http://${values.listen}  (static ${resolve(values.root)}, upstream ${values.upstream})\n`,
+    );
+  });
+}

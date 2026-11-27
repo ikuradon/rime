@@ -24,11 +24,35 @@ function fromStore(value: unknown): Mail | undefined {
   return value as Mail | undefined;
 }
 
-// Wall-clock time is used only for local garbage collection. Job and ask
-// deadlines are checked against the server-adjusted clock by their callers.
+// Retention exceeds the 120-second job lifetime. Wall-clock time is used
+// only for garbage collection. The caller checks deadlines on the server clock.
 const KEEP_MS = 5 * 60_000;
 const storeName = STORES.approvalMailbox;
-const timeout = () => AbortSignal.timeout(2000);
+const IO_MS = 2000;
+const timeout = () => AbortSignal.timeout(IO_MS);
+
+// AbortSignal.any is unavailable in the older Safari versions that support Web Push.
+async function within<T>(
+  owner: AbortSignal | undefined,
+  operation: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  if (owner === undefined) return operation(timeout());
+  owner.throwIfAborted();
+  const control = new AbortController();
+  const abort = (): void => {
+    control.abort(owner.reason);
+  };
+  owner.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(() => {
+    control.abort(new DOMException("mailbox timed out", "TimeoutError"));
+  }, IO_MS);
+  try {
+    return await operation(control.signal);
+  } finally {
+    clearTimeout(timer);
+    owner.removeEventListener("abort", abort);
+  }
+}
 
 export class ApprovalMailbox {
   constructor(private readonly db: DbSource) {}
@@ -100,36 +124,45 @@ export class ApprovalMailbox {
     );
   }
 
-  async publish(message: Pending): Promise<void> {
+  async publish(message: Pending, owner?: AbortSignal): Promise<void> {
     const { request } = message;
     const reply = parseApprovalMessage(message, request);
     if (reply === null) throw new Error("invalid approval pending");
-    const signal = timeout();
-    await this.prune(signal);
-    await this.update(
-      request,
-      undefined,
-      (mail, save) => {
-        mail.expiresAt = Date.now() + KEEP_MS;
-        mail.reply = reply;
-        mail.answered = mail.requested;
-        delete mail.decision;
-        save();
-      },
-      signal,
-    );
+    await within(owner, async (signal) => {
+      await this.prune(signal);
+      await this.update(
+        request,
+        undefined,
+        (mail, save) => {
+          mail.expiresAt = Date.now() + KEEP_MS;
+          mail.reply = reply;
+          mail.answered = mail.requested;
+          delete mail.decision;
+          save();
+        },
+        signal,
+      );
+    });
   }
 
   /** Only the worker holding this attempt calls this, during its ask wait. */
-  take(ids: ApprovalIds, attempt: string): Promise<Decision | null> {
-    return this.update<Decision | null>(ids, null, (mail, save) => {
-      if (mail.reply?.type !== "approval.pending" || mail.reply.attempt !== attempt) return null;
-      if (mail.answered !== mail.requested) {
-        mail.answered = mail.requested;
-        save();
-      }
-      return mail.decision ?? null;
-    });
+  take(ids: ApprovalIds, attempt: string, owner?: AbortSignal): Promise<Decision | null> {
+    return within(owner, (signal) =>
+      this.update<Decision | null>(
+        ids,
+        null,
+        (mail, save) => {
+          if (mail.reply?.type !== "approval.pending" || mail.reply.attempt !== attempt)
+            return null;
+          if (mail.answered !== mail.requested) {
+            mail.answered = mail.requested;
+            save();
+          }
+          return mail.decision ?? null;
+        },
+        signal,
+      ),
+    );
   }
 
   async decide(message: Decision): Promise<void> {
@@ -148,19 +181,28 @@ export class ApprovalMailbox {
     });
   }
 
-  async end(reply: Exclude<Reply, Pending>, attempt: string): Promise<void> {
-    await this.update(reply, undefined, (mail, save) => {
-      // An automatic job with no waiting page needs no mailbox entry.
-      if (mail.requested === 0 && mail.reply === undefined) return;
-      if (
-        reply.type !== "approval.closed" &&
-        (mail.reply === undefined || !("attempt" in mail.reply) || mail.reply.attempt !== attempt)
-      )
-        return;
-      mail.reply = reply;
-      delete mail.decision;
-      save();
-    });
+  async end(reply: Exclude<Reply, Pending>, attempt: string, owner?: AbortSignal): Promise<void> {
+    await within(owner, (signal) =>
+      this.update(
+        reply,
+        undefined,
+        (mail, save) => {
+          // An automatic job with no waiting page needs no mailbox entry.
+          if (mail.requested === 0 && mail.reply === undefined) return;
+          if (
+            reply.type !== "approval.closed" &&
+            (mail.reply === undefined ||
+              !("attempt" in mail.reply) ||
+              mail.reply.attempt !== attempt)
+          )
+            return;
+          mail.reply = reply;
+          delete mail.decision;
+          save();
+        },
+        signal,
+      ),
+    );
   }
 
   private prune(signal: AbortSignal): Promise<void> {

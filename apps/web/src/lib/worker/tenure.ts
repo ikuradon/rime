@@ -1,8 +1,8 @@
 import { RELEASE_MS } from "./transport.ts";
 
 /**
- * 後始末（release）の所有期間と、共通の上限（RELEASE_MS）。timer・ask の期限・署名器の失敗・例外のどの経路で
- * release が始まっても、最初の一回だけ数え始め、満了で release の signal を失効させる。
+ * 後始末（release と確認の保存）の所有期間と共通の上限（RELEASE_MS）。
+ * 後始末が始まった時点から一度だけ数え、満了で通信と保存に渡す signal を失効させる。
  * ロックを放す前に必ず end() する（放した後は何も送らない）。
  */
 export class Tenure {

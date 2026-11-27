@@ -1,11 +1,13 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   parseApproval,
   type Approval,
   type ApprovalMessage,
   type ApprovalRequest,
 } from "../ui/confirm-contract.ts";
+import { freshFactory, tab } from "../storage/test-support.ts";
+import { ApprovalMailbox } from "./approval-mailbox.ts";
 import { ApprovalHub } from "./approvals.ts";
 
 const accountId = "aa".repeat(32);
@@ -180,4 +182,49 @@ describe("approval hub", () => {
     void first.instance.approve(request, new AbortController().signal);
     expect(attemptOf(first.sent)).not.toBe(a);
   });
+});
+
+it("the live owner refuses a stored decision delivered at the ask deadline", async () => {
+  const db = tab(freshFactory());
+  const mailbox = new ApprovalMailbox(db);
+  const sent: string[] = [];
+  const wait = new AbortController();
+  let now = request.deadline - 1;
+  const owner = new ApprovalHub(
+    {
+      postMessage: ({ type }) => {
+        sent.push(type);
+      },
+    },
+    () => now,
+    mailbox,
+  );
+  const receive = vi.spyOn(owner, "receive");
+  const ids = { accountId, jobId };
+  const message = { type: "approval.pending", request, attempt: "first" };
+  const deny = {
+    type: "approval.decide",
+    ...ids,
+    attempt: "first",
+    approval: { kind: "deny" },
+  } as const;
+  try {
+    const token = owner.begin(accountId, jobId, "first");
+    void owner.approve(request, wait.signal, token);
+    await vi.waitFor(async () => {
+      expect(await mailbox.read(ids, 0)).toEqual(message);
+    });
+    now = request.deadline;
+    await mailbox.decide(deny);
+    await vi.waitFor(
+      () => {
+        expect(receive).toHaveBeenCalledWith(deny);
+      },
+      { timeout: 2000 },
+    );
+    expect(sent).toEqual(["approval.pending"]);
+  } finally {
+    wait.abort();
+    db.close();
+  }
 });
