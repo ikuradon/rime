@@ -18,7 +18,11 @@ export async function waitForSavedKit(
 ): Promise<void> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const stop = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
-  const transport: typeof fetch = (input, init) => fetcher(input, { ...init, signal: stop });
+  const transport: typeof fetch = (input, init) =>
+    fetcher(input, {
+      ...init,
+      signal: init?.signal ? AbortSignal.any([stop, init.signal]) : stop,
+    });
   /* oxlint-disable eslint/no-await-in-loop */
   for (;;) {
     signal?.throwIfAborted();

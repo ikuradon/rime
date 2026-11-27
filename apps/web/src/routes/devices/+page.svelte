@@ -117,14 +117,14 @@
     return guarded(async () => {
       const account = app.account;
       if (account === undefined) return;
-      const kitKey =
-        kind === "recovery_kit"
-          ? pairingInvite(invite.trim(), account.api.origin).device_key
-          : null;
       if (kitJob !== undefined) {
         error = "作成中のキットがあります。キットのページで保存と確認を続けてください。";
         return;
       }
+      const kitKey =
+        kind === "recovery_kit"
+          ? pairingInvite(invite.trim(), account.api.origin).device_key
+          : null;
       const job = await addDevice(
         account,
         invite.trim(),
