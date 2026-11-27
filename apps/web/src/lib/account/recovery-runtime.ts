@@ -2,6 +2,7 @@ import type { KitWasm } from "./recovery-kit.ts";
 import { ApiFailure } from "../api/index.ts";
 import type { ClientErrorCode } from "../api/error.ts";
 import { StaleRecoveryHead } from "../sync/recovery-capsule.ts";
+import { RecoveryInProgress } from "./recovery-lock.ts";
 
 declare const RIME_WEB_ORIGIN: string;
 declare const RIME_KIT_ORIGIN: string;
@@ -45,6 +46,10 @@ const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
 export function recoveryError(error: unknown, retiring = false): string {
   if (error instanceof StaleRecoveryHead)
     return "復旧中に権限ログが更新されました。復旧キットのページで、同じファイルを選び直して再開してください。";
+  if (error instanceof RecoveryInProgress)
+    return "別のウィンドウで復旧が進行中です。そのウィンドウで続けるか、閉じてから再試行してください。";
+  if (error instanceof Error && error.message === "recovery_lock_unavailable")
+    return "このブラウザでは復旧に必要な Web Locks を利用できません。対応ブラウザで開いてください。";
   if (retiring)
     return "復旧が中断されました。キットを選び直すか、使用したキットが失効済みなら WebApp の復旧ページで再開してください。";
   if (error instanceof Error && error.message === "recovery_channel")

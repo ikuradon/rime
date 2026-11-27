@@ -67,10 +67,10 @@ export async function beginRecovery(
   server: DeviceServer,
   file: Uint8Array,
   fetcher = server.forward,
+  web = emptyDb(),
 ) {
   const wasm = await wasmOf();
   const { publicOrigin, forward } = server;
-  const web = emptyDb();
   const kitDb = emptyDb();
   const kit = await RecoveryKit.open(wasm, kitDb, publicOrigin, file, forward);
   const browser = await RecoveryBrowser.open(wasm, web, publicOrigin, true, fetcher);

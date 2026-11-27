@@ -1,5 +1,5 @@
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
-import { ApiClient } from "../api/index.ts";
+import { ApiClient, ApiFailure } from "../api/index.ts";
 import {
   currentDevicePublicKey,
   DeviceKeyConflictError,
@@ -29,6 +29,19 @@ import { dropMeta, failure, getMeta, putMeta } from "./recovery-state.ts";
 interface ReplacementOffer {
   enrollmentId: string;
   operation: ReshareOperation;
+}
+
+async function resumeRecipient(wasm: KitWasm, db: DbSource, api: ApiClient, key: DeviceKey) {
+  try {
+    const resumed = await RecipientEnrollment.restartSigner(wasm, db, api, key, true);
+    return resumed.status === "active" ? undefined : resumed.attempt;
+  } catch (cause) {
+    if (!(cause instanceof ApiFailure && cause.code === "unauthorized" && cause.status === 401))
+      throw cause;
+    // The browser can reserve its key before the server accepts its first pairing.
+    if ((await loadPairingIdentity(db, api.origin, key.publicKey)) !== undefined) throw cause;
+    return new RecipientEnrollment(wasm, db, api, key, "browser");
+  }
 }
 
 /** D2. Its device key, both new shares and the recovered log live at the WebApp origin. */
@@ -69,14 +82,8 @@ export class RecoveryBrowser {
         );
       }
       if (!canStart) return new RecoveryBrowser(wasm, db, api, key);
-      const restart = await RecipientEnrollment.restartSigner(wasm, db, api, key, true);
-      return new RecoveryBrowser(
-        wasm,
-        db,
-        api,
-        key,
-        restart.status === "active" ? undefined : restart.attempt,
-      );
+      const attempt = await resumeRecipient(wasm, db, api, key);
+      return new RecoveryBrowser(wasm, db, api, key, attempt);
     } catch (error) {
       key.free();
       if (error instanceof DeviceKeyConflictError) failure();

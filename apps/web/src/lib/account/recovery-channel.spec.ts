@@ -9,6 +9,7 @@ import {
 } from "./recovery-flow.ts";
 import { RecoveryChannel } from "./recovery-channel.ts";
 import type { RecoveryRecipient } from "./recovery-kit.ts";
+import { RecoveryInProgress } from "./recovery-lock.ts";
 
 const webOrigin = "https://rime.example";
 const origin = "https://kit.rime.example";
@@ -153,13 +154,16 @@ function endpoints() {
   };
 }
 
-test("reports a stale recovery head to the other window", async () => {
+test.each([
+  { error: StaleRecoveryHead, message: "conflict" },
+  { error: RecoveryInProgress, message: "recovery_in_progress" },
+])("reports $message to the other window", async ({ error, message }) => {
   const { kit, web } = endpoints();
   try {
     const stored = kit.wait("stored");
-    web.reportFailure(new StaleRecoveryHead());
-    await expect(stored).rejects.toBeInstanceOf(StaleRecoveryHead);
-    await expect(kit.wait("stored")).rejects.toMatchObject({ code: "conflict" });
+    web.reportFailure(new error());
+    await expect(stored).rejects.toBeInstanceOf(error);
+    await expect(kit.wait("stored")).rejects.toThrow(message);
   } finally {
     kit.close();
     web.close();

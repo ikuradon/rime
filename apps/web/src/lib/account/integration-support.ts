@@ -59,6 +59,17 @@ function invite(env: NodeJS.ProcessEnv): string {
   }
 }
 
+function seedBrowsers(directory: string, account: string, keys: string[]): void {
+  using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+  const insert = db.prepare(
+    `INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+     VALUES (?, ?, 'Pre-existing browser', unixepoch(), 0, 'active')`,
+  );
+  db.exec("BEGIN");
+  for (const key of keys) insert.run(Buffer.from(key, "hex"), Buffer.from(account, "hex"));
+  db.exec("COMMIT");
+}
+
 function fixture(
   wasm: AccountWasm,
   directory: string,
@@ -74,6 +85,9 @@ function fixture(
       new ApiClient(publicOrigin, key, fetcher, address),
     forward: ((input, options) =>
       fetch(address + new URL(requestUrl(input)).pathname, options)) satisfies typeof fetch,
+    seedBrowsers(account: string, keys: string[]): void {
+      seedBrowsers(directory, account, keys);
+    },
     invite(index: number): string {
       const code = invites[index];
       if (code === undefined) throw new Error("No such fixture invite");

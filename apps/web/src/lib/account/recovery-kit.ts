@@ -8,18 +8,20 @@ import type { RecoveryWasm } from "../sync/wasm.ts";
 import {
   devices,
   finishReshare,
-  offerDevice,
   offerReshare,
   pairingInvite,
+  recoverySource,
   reshareOperation,
   revokeDevice,
   type AccountWasm,
+  type KitEnrollment,
   type ResharedPair,
   type ReshareOperation,
   type ReshareSource,
+  type SaveAndReadKit,
 } from "./index.ts";
-import { recoverySource, type KitEnrollment, type SaveAndReadKit } from "./kit.ts";
 import { dropMeta, failure, getMeta, putMeta } from "./recovery-state.ts";
+import { RecoveryCapacity } from "./recovery-capacity.ts";
 
 export type KitWasm = AccountWasm & RecoveryWasm;
 
@@ -39,13 +41,16 @@ export interface RecoveryRecipient {
 export class RecoveryKit {
   private recipient?: string;
   private handedOff?: SyncHead;
+  private readonly capacity: RecoveryCapacity;
 
   private constructor(
     private readonly wasm: KitWasm,
     private readonly db: DbSource,
     private readonly api: ApiClient,
     private readonly source: ReshareSource,
-  ) {}
+  ) {
+    this.capacity = new RecoveryCapacity(api, source.accountId, source.key.publicKey);
+  }
 
   static async open(
     wasm: KitWasm,
@@ -90,30 +95,37 @@ export class RecoveryKit {
     }
     if (pairingInvite(invite, api.origin).device_key !== deviceKey) failure();
     const ops = { user: reshareOperation(), signer: reshareOperation() };
-    let pairs: Both<ResharedPair>;
+    const offer = (purpose: KeyPurpose) =>
+      offerReshare(
+        wasm,
+        db,
+        api,
+        source,
+        invite,
+        "Recovered browser",
+        "browser",
+        purpose,
+        ops[purpose],
+      );
+    let user: ResharedPair;
     if (retainedUser === null) {
-      pairs = await offerDevice(wasm, db, api, source, invite, "Recovered browser", "browser", ops);
+      // A successful A offer reserves the device's slot for B.
+      user = await offer("user").catch((cause: unknown) =>
+        this.capacity.rejectAdmission(cause, deviceKey),
+      );
     } else {
       if (previous?.pairs.user.pairId !== retainedUser) failure();
       ops.user = previous.ops.user;
-      pairs = {
-        user: previous.pairs.user,
-        signer: await offerReshare(
-          wasm,
-          db,
-          api,
-          source,
-          invite,
-          "Recovered browser",
-          "browser",
-          "signer",
-          ops.signer,
-        ),
-      };
+      user = previous.pairs.user;
     }
+    const pairs = { user, signer: await offer("signer") };
     await putMeta(db, slot, { pairs, ops });
     this.recipient = deviceKey;
     if (previous) await this.clean(previous, retainedUser);
+  }
+
+  revokeLostBrowser(key: string): Promise<boolean> {
+    return this.capacity.revokeLostBrowser(key);
   }
 
   private async clean({ pairs, ops }: Offers, keep: string | null = null): Promise<void> {
@@ -168,6 +180,8 @@ export class RecoveryKit {
     this.source.key.free();
   }
 }
+
+export { BrowserSlotsFull } from "./recovery-state.ts";
 
 /** A saved kit is ready only once it can read the verified current epoch.
  * publish runs on the browser that offered the kit, after both confirms. */

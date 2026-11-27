@@ -6,6 +6,7 @@ import {
   type RecoveryCapsule,
 } from "../sync/recovery-capsule.ts";
 import type { RecoveryRecipient } from "./recovery-kit.ts";
+import { RecoveryInProgress } from "./recovery-lock.ts";
 
 export const recoveryNonce = (value: unknown): value is string =>
   typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
@@ -29,7 +30,7 @@ type Data = {
   "replacement-offered": null;
   "replacement-active": null;
   "replacement-published": null;
-  failure: "stale-head" | null;
+  failure: "stale-head" | "recovery-in-progress" | null;
 };
 
 type Kind = keyof Data;
@@ -85,7 +86,7 @@ const validate = {
   "replacement-offered": (value) => value === null,
   "replacement-active": (value) => value === null,
   "replacement-published": (value) => value === null,
-  failure: (value) => value === null || value === "stale-head",
+  failure: (value) => value === null || value === "stale-head" || value === "recovery-in-progress",
 } satisfies Record<Kind, (value: unknown) => boolean>;
 
 export class RecoveryChannel {
@@ -94,7 +95,7 @@ export class RecoveryChannel {
   private readonly accepted = new Set<Kind>();
   readonly signal = this.abort.signal;
   private readonly interval: number;
-  private failure?: StaleRecoveryHead;
+  private failure?: Error;
 
   constructor(
     private readonly peer: Window,
@@ -138,11 +139,15 @@ export class RecoveryChannel {
   }
 
   reportFailure(cause: unknown): void {
-    this.send("failure", cause instanceof StaleRecoveryHead ? "stale-head" : null);
+    let reason: Data["failure"] = null;
+    if (cause instanceof StaleRecoveryHead) reason = "stale-head";
+    if (cause instanceof RecoveryInProgress) reason = "recovery-in-progress";
+    this.send("failure", reason);
   }
 
   private receiveFailure(reason: Data["failure"]): void {
     if (reason === "stale-head") this.failure = new StaleRecoveryHead();
+    if (reason === "recovery-in-progress") this.failure = new RecoveryInProgress();
     this.close();
   }
 

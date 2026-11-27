@@ -8,6 +8,7 @@
   } from "../../../web/src/lib/account/index.ts";
   import {
     activateReplacementKit,
+    BrowserSlotsFull,
     RecoveryKit,
   } from "../../../web/src/lib/account/recovery-kit.ts";
   import { RecoveryChannel } from "../../../web/src/lib/account/recovery-channel.ts";
@@ -25,12 +26,13 @@
   import { ApiClient, ApiFailure, opId } from "../../../web/src/lib/api/index.ts";
   import { Connection } from "../../../web/src/lib/storage/index.ts";
   import { sameBytes } from "../../../web/src/lib/storage/bytes.ts";
+  import LostBrowser from "./LostBrowser.svelte";
 
-  let kit: RecoveryKit | undefined;
+  let kit = $state.raw<RecoveryKit>();
+  let capacity = $state.raw<BrowserSlotsFull>();
   let db: Connection | undefined;
   let status = $state("");
   let error = $state("");
-  let checked = $state(false);
   let busy = $state(false);
   let done = $state(false);
   let ready = $state(false);
@@ -70,7 +72,6 @@
     if (!file || busy) return;
     kit?.free();
     kit = undefined;
-    checked = false;
     error = "";
     status = "端末一覧と権限ログを照合しています。";
     busy = true;
@@ -89,7 +90,6 @@
         if (disposed) opened.free();
         else {
           kit = opened;
-          checked = true;
           status = "キットを確認しました。";
         }
       } finally {
@@ -119,7 +119,7 @@
   }
 
   function start() {
-    if (!kit) return;
+    if (!kit || capacity) return;
     const peer = openPopup("recover");
     if (!peer) return;
     const opened = kit;
@@ -140,12 +140,14 @@
     } catch (cause) {
       if (!disposed) {
         status = "";
-        error = recoveryError(cause, retiring);
+        if (cause instanceof BrowserSlotsFull) {
+          kit = opened;
+          capacity = cause;
+        } else error = recoveryError(cause, retiring);
       }
       peer.reportFailure(cause);
     } finally {
-      checked = false;
-      opened.free();
+      if (opened !== kit) opened.free();
       peer.close();
       busy = false;
     }
@@ -315,14 +317,26 @@
       id="kit"
       type="file"
       accept=".json,.rime,application/json"
-      disabled={busy}
+      disabled={busy || capacity !== undefined}
       onchange={checkFile}
     />
-    <button type="button" disabled={!checked || busy} onclick={start}>復旧を開始</button>
+    <button type="button" disabled={!kit || busy || capacity !== undefined} onclick={start}>
+      復旧を開始
+    </button>
+    {#if capacity && kit}
+      <LostBrowser
+        {kit}
+        browsers={capacity.browsers}
+        onready={() => {
+          capacity = undefined;
+          status = "続けるには「復旧を開始」を選んでください。";
+        }}
+      />
+    {/if}
   {/if}
   {#if !ready}
     <p>
-      <button type="button" disabled={busy} onclick={startReplacement}>
+      <button type="button" disabled={busy || capacity !== undefined} onclick={startReplacement}>
         復旧済みのブラウザで新しいキットを作成
       </button>
     </p>

@@ -4,6 +4,7 @@
   import { resolve } from "$app/paths";
   import { RecoveryBrowser } from "../../lib/account/recovery.ts";
   import { RecoveryChannel, recoveryNonce } from "../../lib/account/recovery-channel.ts";
+  import { withRecoveryLock } from "../../lib/account/recovery-lock.ts";
   import {
     kitOrigin,
     loadKitWasm,
@@ -23,6 +24,7 @@
   let done = $state(false);
   let busy = $state(false);
   let needsKit = $state(false);
+  let framed = $state(false);
   let channel: RecoveryChannel | undefined;
   let disposed = false;
 
@@ -36,18 +38,33 @@
   };
 
   async function run(peer?: RecoveryChannel, replacement = false) {
-    if (busy) return;
+    if (busy || window.top !== window) return;
     busy = true;
     status = "復旧端末を確認しています。";
     error = "";
     needsKit = false;
-    const db = new Connection();
-    let recipient: RecoveryBrowser | undefined;
     try {
       if (window.location.origin !== webOrigin) throw new Error("web_origin");
       if (peer) await acceptPopup(peer, detach);
+      await withRecoveryLock(navigator.locks, () => recover(peer, replacement));
+    } catch (cause) {
+      if (!disposed) error = recoveryError(cause);
+      peer?.reportFailure(cause);
+    } finally {
+      if (peer) window.opener = null;
+      peer?.close();
+      status = "";
+      busy = false;
+    }
+  }
+
+  async function recover(peer: RecoveryChannel | undefined, replacement: boolean) {
+    if (disposed || peer?.signal.aborted) return;
+    const db = new Connection();
+    let recipient: RecoveryBrowser | undefined;
+    try {
       const wasm = await loadKitWasm();
-      if (disposed) return;
+      if (disposed || peer?.signal.aborted) return;
       recipient = await RecoveryBrowser.open(
         wasm,
         db,
@@ -72,16 +89,9 @@
       } else {
         peer?.send("failure", null);
       }
-    } catch (cause) {
-      if (!disposed) error = recoveryError(cause);
-      peer?.reportFailure(cause);
     } finally {
-      if (peer) window.opener = null;
       recipient?.free();
-      peer?.close();
       db.close();
-      status = "";
-      busy = false;
     }
   }
 
@@ -91,6 +101,10 @@
   }
 
   onMount(() => {
+    if (window.top !== window) {
+      framed = true;
+      return;
+    }
     const fragment = window.location.hash.slice(1);
     const replacement = fragment.startsWith("replace-");
     const nonce = replacement ? fragment.slice("replace-".length) : fragment;
@@ -122,7 +136,10 @@
   {#if error}
     <p role="alert">{error}</p>
   {/if}
-  {#if done}
+  {#if framed}
+    <p role="alert">復旧ページは埋め込み表示では利用できません。新しいタブで開いてください。</p>
+    <p><a href={resolve("/recover")} target="_blank" rel="noopener">復旧ページを開く</a></p>
+  {:else if done}
     <p role="status">このブラウザを復旧しました。</p>
     <p><a href={resolve("/")}>Rime を開く</a></p>
   {:else if !busy}

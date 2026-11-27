@@ -1,6 +1,13 @@
+import type { DeviceInfo } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import { STORES, transact, type DbSource } from "../storage/index.ts";
 import { commit, onSuccess } from "../storage/db.ts";
+
+export class BrowserSlotsFull extends ApiFailure {
+  constructor(readonly browsers: DeviceInfo[]) {
+    super("conflict", 409);
+  }
+}
 
 export function failure(): never {
   throw new ApiFailure("conflict");
