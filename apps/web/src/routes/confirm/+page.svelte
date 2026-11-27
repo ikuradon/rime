@@ -96,8 +96,8 @@
     <p class="muted" role="timer">あと {left} 秒で受付が終わります。</p>
     <p role="status">
       ほかの端末で確認しているかもしれません。その端末の通知を確かめてください。
-      確認が中断された場合は、この画面で確認をやり直せることがあります。
-      再配送には最大 30 秒ほどかかることがあります。
+      確認が中断された場合は、この画面で確認をやり直せることがあります。 再配送には最大 30
+      秒ほどかかることがあります。
     </p>
   {:else if view.phase === "ready" || view.phase === "submitted" || view.phase === "accepted"}
     {@const request = view.request}
