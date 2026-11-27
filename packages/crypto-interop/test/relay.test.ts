@@ -19,6 +19,7 @@ const root = fileURLToPath(new URL("../../../", import.meta.url));
 let server: ChildProcess | undefined;
 let configDir: string | undefined;
 let address: string;
+let relayInfo: Response;
 
 beforeAll(async () => {
   execFileSync("cargo", ["build", "--locked", "-p", "rime-server", "--target-dir", "target"], {
@@ -51,6 +52,12 @@ beforeAll(async () => {
     const bound = /addr=(127\.0\.0\.1:[0-9]+)/u.exec(line)?.[1];
     if (bound !== undefined) {
       address = bound;
+      // Binding the listener precedes polling the HTTP server. Use the NIP-11
+      // request as a readiness barrier before starting the WebSocket timers.
+      relayInfo = await fetch(`http://${address}/relay`, {
+        headers: { Accept: "application/nostr+json" },
+        signal: AbortSignal.timeout(5000),
+      });
       return;
     }
   }
@@ -120,13 +127,10 @@ test("nostr-tools publishes, subscribes and receives rejection reasons", async (
 }, 10_000);
 
 test("the WebSocket endpoint serves a NIP-11 document", async () => {
-  const response = await fetch(`http://${address}/relay`, {
-    headers: { Accept: "application/nostr+json" },
-  });
-  expect(response.ok).toBe(true);
-  expect(response.headers.get("content-type")).toBe("application/nostr+json");
-  expect(response.headers.get("access-control-allow-origin")).toBe("*");
-  await expect(response.json()).resolves.toMatchObject({
+  expect(relayInfo.ok).toBe(true);
+  expect(relayInfo.headers.get("content-type")).toBe("application/nostr+json");
+  expect(relayInfo.headers.get("access-control-allow-origin")).toBe("*");
+  await expect(relayInfo.json()).resolves.toMatchObject({
     supported_nips: [1, 11, 46],
     limitation: { max_subscriptions: 1 },
   });
