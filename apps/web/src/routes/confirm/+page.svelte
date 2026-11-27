@@ -7,6 +7,7 @@
     ConfirmController,
     openApprovalChannel,
     type ConfirmState,
+    type OutcomeState,
   } from "../../lib/ui/confirm.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
@@ -15,25 +16,18 @@
     MINIMAL_PERMISSIONS,
     parseRequestedPermissions,
   } from "../../lib/ui/permissions.ts";
-  import { gatedAccount, pageSigner } from "../../lib/ui/signer.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
 
   const query = $derived(parseConfirmQuery(page.url.searchParams));
 
-  let view = $state<ConfirmState>({ phase: "looking" });
-  // API の時刻と、署名器から得た締め切りで残り時間を出す（壁時計は使わない）。
+  let view = $state<ConfirmState>({ phase: "waiting" });
+  // 補正した API の時刻と、ジョブの締め切り（URL の deadline）で残り時間を出す（壁時計は使わない）。
   let now = $state(0);
   let deadline = $state(0);
   let controller: ConfirmController | undefined;
   let started = false;
 
   const left = $derived(Math.max(0, deadline - now));
-  const reasons = {
-    expired: "この確認の受付は終わりました（時間切れか、別の端末が先に処理しました）。",
-    unknown: "この要求は見つかりません。すでに処理されたか、期限が切れています。",
-    decided: "この要求はすでに判断されています。",
-    failed: "この確認を続けられませんでした。クライアント側でもう一度つなぎ直してください。",
-  } as const;
 
   function start(): void {
     const account = app.account;
@@ -45,24 +39,21 @@
       query,
       {
         channel: openApprovalChannel(),
-        locks: navigator.locks,
         now: () => account.api.now(),
-        takeOver: async (approve, cancel) => {
-          const result = await pageSigner(gatedAccount(account, cancel), approve).handlePush({
-            type: "job",
-            job_id: query.jobId,
-            account_id: query.accountId,
-            deadline: query.deadline,
-          });
-          return result.kind;
+        // ページがジョブについてサーバに送るのは、状態を見る outcome の照会だけ（手順は SW だけが送る）。
+        outcome: async () => {
+          const reply = await account.api.request<{ state: OutcomeState }>(
+            "GET",
+            `/v1/jobs/${query.jobId}/outcome`,
+          );
+          return reply.state;
         },
       },
       (next) => {
         view = next;
-        deadline = controller?.effectiveDeadline ?? deadline;
       },
     );
-    void controller.start();
+    controller.start();
   }
 
   $effect(() => {
@@ -101,11 +92,20 @@
   {:else if app.phase !== "ready"}
     <p class="notice">この端末は登録されていないか、失効しています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>
-  {:else if view.phase === "looking"}
-    <p role="status">要求を探しています…</p>
-  {:else if view.phase === "ready" || view.phase === "sending"}
+  {:else if view.phase === "waiting"}
+    <p class="muted" role="timer">あと {left} 秒で受付が終わります。</p>
+    <p role="status">
+      端末が確認をやり直すのを待っています。ロック画面の通知から開いたあとは、最大 30
+      秒ほどかかることがあります。
+    </p>
+  {:else if view.phase === "ready" || view.phase === "submitted" || view.phase === "accepted"}
     {@const request = view.request}
     <p class="muted" role="timer">あと {left} 秒で受付が終わります。</p>
+    {#if view.phase === "ready" && view.again}
+      <p class="warning" role="status">
+        端末が確認をやり直しました。もう一度、内容を確かめて判断してください。
+      </p>
+    {/if}
     <section class="card">
       <h2>クライアントが接続を求めています</h2>
       <p>
@@ -129,25 +129,27 @@
         名前やサイトはクライアントが自分で名乗った値で、確かめられていません。心当たりがなければ拒否してください。
       </p>
     </section>
-    {#if view.phase === "sending"}
+    {#if view.phase === "submitted"}
       <p role="status">判断を送っています…</p>
+    {:else if view.phase === "accepted"}
+      <p role="status">受け付けました。端末が処理を終えるまでお待ちください…</p>
     {:else}
-      <PermissionEditor initial={MINIMAL_PERMISSIONS} submitLabel="承認する" onsubmit={allow} />
-      <div class="actions">
-        <button type="button" class="danger" onclick={() => controller?.decide({ kind: "deny" })}>
-          拒否する
-        </button>
-      </div>
+      {#key view.attempt}
+        <PermissionEditor initial={MINIMAL_PERMISSIONS} submitLabel="承認する" onsubmit={allow} />
+        <div class="actions">
+          <button type="button" class="danger" onclick={() => controller?.decide({ kind: "deny" })}>
+            拒否する
+          </button>
+        </div>
+      {/key}
     {/if}
   {:else if view.phase === "done"}
-    <p class="success" role="status">
-      {view.decision === "finished"
-        ? "判断を受け付けました。クライアントに応答します。"
-        : "完了しました。"}
-    </p>
+    <p class="success" role="status">完了しました。クライアントに応答しました。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>
   {:else}
-    <p class="warning" role="status">{reasons[view.reason]}</p>
+    <p class="warning" role="status">
+      この確認の受付は終わりました（時間切れか、別の端末が先に処理しました）。
+    </p>
     <a class="button" href={resolve("/")}>ホームへ</a>
   {/if}
 </main>

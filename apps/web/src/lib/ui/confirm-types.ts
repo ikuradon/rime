@@ -1,19 +1,19 @@
-import type { Approval, ApprovalMessage, ApprovalRequest } from "./confirm-contract.ts";
+import type { ApprovalMessage, ApprovalRequest } from "./confirm-contract.ts";
 
+/** 確認ページの表示の状態（docs/architecture.md 5 章の状態表 v2）。 */
 export type ConfirmState =
-  | { phase: "looking" }
-  /** 詳細を受け取った。via=worker なら判断は SW に返し、page ならこのページが処理している。 */
-  | { phase: "ready"; request: ApprovalRequest; via: "sw" | "page" }
-  | { phase: "sending"; request: ApprovalRequest }
-  | { phase: "done"; decision: "allow" | "deny" | "finished" }
-  | { phase: "closed"; reason: "expired" | "unknown" | "decided" | "failed" };
+  /** 詳細を待つ・SW の確認のやり直しを待つ。 */
+  | { phase: "waiting" }
+  /** フォーム。again は、前に別のフォームを出していた（再配送などで確認をやり直す）。 */
+  | { phase: "ready"; request: ApprovalRequest; attempt: string; again: boolean }
+  /** 判断を送り、accepted を待っている。 */
+  | { phase: "submitted"; request: ApprovalRequest; attempt: string }
+  /** SW が判断を受け取った。完了まで見続ける。 */
+  | { phase: "accepted"; request: ApprovalRequest; attempt: string }
+  | { phase: "done" }
+  | { phase: "closed"; reason: "expired" };
 
-/** ページ自身が署名器でジョブを処理し直す関数（lib/signer の Signer.handlePush を呼ぶ）。 */
-export type TakeOver = (
-  approve: (notice: ApprovalRequest, signal: AbortSignal) => Promise<Approval>,
-  /** 離脱・締め切りで abort される。claim・renew など進行中の通信を打ち切るのに使う（release は別に上限つきで試みる）。 */
-  cancel: AbortSignal,
-) => Promise<"completed" | "republished" | "released" | "ignored" | "handled">;
+export type OutcomeState = "open" | "closed" | "completed";
 
 export interface ConfirmDeps {
   channel: {
@@ -21,16 +21,14 @@ export interface ConfirmDeps {
     addEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
     close(): void;
   };
-  locks: {
-    request(
-      name: string,
-      options: { ifAvailable: true },
-      callback: (lock: object | null) => Promise<void>,
-    ): Promise<void>;
-  };
-  /** UNIX 秒（API の時刻）。 */
+  /** UNIX 秒（補正した API の時刻）。 */
   now(): number;
-  takeOver: TakeOver;
-  /** 待ち時間（ミリ秒）。試験で短くする。 */
+  /** `GET /v1/jobs/{id}/outcome`。ページがジョブについてサーバに送る唯一の通信。 */
+  outcome(): Promise<OutcomeState>;
+  /** 周期の間隔（ミリ秒）。試験で短くする。 */
   pollMs?: number;
+  /** `outcome` を照会する間隔（秒）。 */
+  outcomeEverySec?: number;
+  /** decide のあと accepted を待つ時間（秒）。過ぎたら waiting に戻る。 */
+  acceptWithinSec?: number;
 }

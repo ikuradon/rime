@@ -13,6 +13,7 @@ export const request: ApprovalRequest = {
 
 export class FakeChannel {
   readonly sent: ApprovalMessage[] = [];
+  closed = false;
   private listener: ((event: MessageEvent<unknown>) => void) | undefined;
 
   postMessage(message: ApprovalMessage): void {
@@ -24,6 +25,7 @@ export class FakeChannel {
   }
 
   close(): void {
+    this.closed = true;
     this.listener = undefined;
   }
 
@@ -35,33 +37,41 @@ export class FakeChannel {
   emitRaw(data: unknown): void {
     this.listener?.(new MessageEvent("message", { data }));
   }
+
+  count(type: ApprovalMessage["type"]): number {
+    return this.sent.filter((message) => message.type === type).length;
+  }
 }
 
-/** locks.request の代わり。held なら別の処理（SW）がロックを持っている。 */
-function locks(held: () => boolean): ConfirmDeps["locks"] {
-  return {
-    request: async (_name, _options, callback) => {
-      await callback(held() ? null : {});
-    },
-  };
-}
+export const ids = { accountId, jobId };
 
-export function setup(options: {
-  held: boolean | (() => boolean);
-  now?: number | (() => number);
-  takeOver?: ConfirmDeps["takeOver"];
-  pollMs?: number;
-}) {
+/** SW が出す pending（試行 attempt のフォーム）。 */
+export const pending = (attempt: string): ApprovalMessage => ({
+  type: "approval.pending",
+  request,
+  attempt,
+});
+
+export function setup(
+  options: {
+    now?: () => number;
+    outcome?: ConfirmDeps["outcome"];
+    acceptWithinSec?: number;
+    outcomeEverySec?: number;
+  } = {},
+) {
   const channel = new FakeChannel();
   const states: ConfirmState[] = [];
+  const outcome = options.outcome ?? (() => Promise.resolve("open" as const));
   const controller = new ConfirmController(
     { accountId, jobId, deadline: 2000 },
     {
       channel,
-      locks: locks(typeof options.held === "function" ? options.held : () => options.held === true),
-      now: () => (typeof options.now === "function" ? options.now() : (options.now ?? 1000)),
-      takeOver: options.takeOver ?? (() => Promise.resolve("ignored")),
-      pollMs: options.pollMs ?? 5,
+      now: options.now ?? (() => 1000),
+      outcome,
+      pollMs: 5,
+      acceptWithinSec: options.acceptWithinSec ?? 5,
+      outcomeEverySec: options.outcomeEverySec ?? 5,
     },
     (state) => {
       states.push(state);

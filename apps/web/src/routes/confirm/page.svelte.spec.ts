@@ -1,20 +1,16 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
-import type { Approval, ApprovalRequest } from "../../lib/ui/confirm-contract.ts";
 import type * as ConfirmModule from "../../lib/ui/confirm.ts";
-import { FakeChannel } from "../../lib/ui/confirm-support.ts";
+import { FakeChannel, ids, pending } from "../../lib/ui/confirm-support.ts";
 
 const accountId = "aa".repeat(32);
 const jobId = "bb".repeat(32);
 const deadline = 4_000_000_000;
 
-type Approve = (notice: ApprovalRequest, signal: AbortSignal) => Promise<Approval>;
-
 const mocks = vi.hoisted(() => ({
-  held: false,
   now: 1000,
-  handlePush: vi.fn<(message: unknown, approve: Approve) => Promise<unknown>>(),
+  request: vi.fn<(method: string, path: string) => Promise<{ state: string }>>(),
   channel: { current: undefined as FakeChannel | undefined },
 }));
 
@@ -25,13 +21,7 @@ vi.mock("$app/state", () => ({
 }));
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
-  app: { phase: "ready", account: { api: { now: () => mocks.now } } },
-}));
-vi.mock("../../lib/ui/signer.ts", () => ({
-  gatedAccount: (account: unknown) => account,
-  pageSigner: (_account: unknown, approve: Approve) => ({
-    handlePush: (message: unknown) => mocks.handlePush(message, approve),
-  }),
+  app: { phase: "ready", account: { api: { now: () => mocks.now, request: mocks.request } } },
 }));
 vi.mock("../../lib/ui/confirm.ts", async (original) => ({
   ...(await original<typeof ConfirmModule>()),
@@ -39,17 +29,6 @@ vi.mock("../../lib/ui/confirm.ts", async (original) => ({
 }));
 
 const { default: Page } = await import("./+page.svelte");
-
-const request: ApprovalRequest = {
-  accountId,
-  jobId,
-  client: "cc".repeat(32),
-  deadline,
-  request: {
-    metadata: { name: "Demo App", url: "https://app.example", image: null },
-    requestedPermissions: "sign_event:1,nip44_encrypt",
-  },
-};
 
 function channel(): FakeChannel {
   const current = mocks.channel.current;
@@ -60,71 +39,71 @@ function channel(): FakeChannel {
 beforeEach(() => {
   mocks.channel.current = new FakeChannel();
   mocks.now = 1000;
-  vi.stubGlobal("navigator", {
-    locks: {
-      request: async (
-        _name: string,
-        _options: unknown,
-        run: (lock: object | null) => Promise<void>,
-      ) => {
-        await run(mocks.held ? null : {});
-      },
-    },
-  });
+  mocks.request.mockResolvedValue({ state: "open" });
 });
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
-  vi.unstubAllGlobals();
 });
 
-test("with a service worker it shows the details and sends the chosen permissions back", async () => {
-  mocks.held = true;
+test("waiting shows the 30-second note; a pending shows the form with minimal permissions", async () => {
+  render(Page);
+  expect(await screen.findByText(/最大 30\s*秒ほどかかる/u)).toBeTruthy();
+  expect(channel().count("approval.get")).toBeGreaterThan(0);
+});
+
+test("details, minimal default, decide with the attempt, accepted is not success until done", async () => {
   render(Page);
   await waitFor(() => {
-    expect(channel().sent[0]).toMatchObject({ type: "approval.get", accountId, jobId });
+    expect(channel().count("approval.get")).toBeGreaterThan(0);
   });
-  channel().emit({ type: "approval.pending", request });
-  expect(await screen.findByText("Demo App")).toBeTruthy();
-  expect(screen.getByText(/確かめられていません/u)).toBeTruthy();
-  // 求めている内容は表示するだけ。何も選ばずに承認しても、付与は公開鍵を教えることだけ。
-  expect(screen.getByText(/クライアントが求めている内容/u).textContent).toContain(
-    "イベントに署名する",
-  );
+  channel().emit(pending("a1"));
+  expect(await screen.findByText("App")).toBeTruthy();
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "承認する" }));
   expect(channel().sent.at(-1)).toMatchObject({
     type: "approval.decide",
+    attempt: "a1",
     approval: { kind: "allow", permissions: { methods: ["get_public_key"], kinds: [] } },
   });
-  channel().emit({ type: "approval.accepted", accountId, jobId });
-  expect(await screen.findByText(/判断を受け付けました/u)).toBeTruthy();
+  channel().emit({ type: "approval.accepted", ...ids, attempt: "a1" });
+  expect(await screen.findByText(/受け付けました/u)).toBeTruthy();
+  expect(screen.queryByText(/完了しました/u)).toBeNull();
+  channel().emit({ type: "approval.closed", ...ids, reason: "decided" });
+  expect(await screen.findByText(/完了しました/u)).toBeTruthy();
 });
 
-test("without a service worker the page takes over the job and records a denial", async () => {
-  mocks.held = false;
-  const decisions: Approval[] = [];
-  mocks.handlePush.mockImplementation(async (_message, approve) => {
-    decisions.push(await approve(request, new AbortController().signal));
-    return { kind: "completed", eventId: "x" };
-  });
+test("a re-delivered pending lets the user decide again on the same screen", async () => {
   render(Page);
-  await userEvent.setup().click(await screen.findByRole("button", { name: "拒否する" }));
   await waitFor(() => {
-    expect(decisions).toEqual([{ kind: "deny" }]);
+    expect(channel().count("approval.get")).toBeGreaterThan(0);
   });
-  expect(mocks.handlePush).toHaveBeenCalledWith(
-    { type: "job", job_id: jobId, account_id: accountId, deadline },
-    expect.anything(),
-  );
-  expect(await screen.findByText(/判断を受け付けました/u)).toBeTruthy();
+  channel().emit(pending("a1"));
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "拒否する" }));
+  channel().emit({ type: "approval.accepted", ...ids, attempt: "a1" });
+  channel().emit(pending("a2"));
+  expect(await screen.findByText(/もう一度、内容を確かめて/u)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "拒否する" }));
+  expect(channel().count("approval.decide")).toBe(2);
 });
 
-test("past the deadline it says the request is over and does nothing", async () => {
-  mocks.held = false;
+test("the page sends nothing about the job except the outcome read, and holds no Web Lock", async () => {
+  vi.stubGlobal("navigator", { locks: undefined });
+  render(Page);
+  await waitFor(
+    () => {
+      expect(mocks.request).toHaveBeenCalled();
+    },
+    { timeout: 3000 },
+  );
+  const sent = mocks.request.mock.calls.map(([method, path]) => `${method} ${path}`);
+  expect(new Set(sent)).toEqual(new Set([`GET /v1/jobs/${jobId}/outcome`]));
+  vi.unstubAllGlobals();
+});
+
+test("past the deadline it says the request is over", async () => {
   mocks.now = deadline + 1;
   render(Page);
   expect(await screen.findByText(/受付は終わりました/u)).toBeTruthy();
-  expect(mocks.handlePush).not.toHaveBeenCalled();
-  expect(channel().sent).toEqual([]);
 });

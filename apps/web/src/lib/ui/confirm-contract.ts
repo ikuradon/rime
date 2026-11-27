@@ -1,34 +1,27 @@
 /**
- * 確認ページの契約（P8 の通知・サービスワーカーと P9 の確認ページが共有する）。
+ * 確認ページの契約（P8 の通知・サービスワーカーと P9 の確認ページが共有する。状態表 v2、docs/architecture.md 5 章）。
  *
- * 流れ:
- * 1. ロック画面の通知は一般の文言だけ（詳細・クライアント名・権限は載せない）。クリックで
- *    {@link confirmUrl} の URL（`/confirm?account=&job=&deadline=<UNIX 秒>`）を開く。auth_url は使わない。
- *    URL に載せるのは公開してよい値だけで、秘密・要求の中身は載せない。
- * 2. 保留中の要求の詳細は、SW が保持している ApprovalRequest（lib/signer の `approve(notice, signal)` に
- *    渡されたもの）を BroadcastChannel {@link APPROVAL_CHANNEL} 経由で、ページが `approval.get` で取り寄せる。
- *    SW は `approval.pending`、判断の受付は `approval.accepted`、待ちの終わり（ジョブは続く）は
- *    `approval.released`、ジョブの終わりは `approval.closed` で答える。
- * 3. ページは詳細を見せ、利用者が選んだ権限（既定は公開鍵を教えることだけ。要求の権限は「求めている内容」の
- *    表示だけ）を `approval.decide` で返す。SW は `approve` の Promise を `Approval` で解決する。
- * 4. SW の待ちがリース終了・再起動の準備などで終わったがジョブは続くときは `approval.released`、ジョブが終わった
- *    （完了・締め切り・取り消し）ときだけ `approval.closed`。どちらも SW はロックを放す前に送る。
- *    判断を受け付けたあとの abort は後片付けで、ページは終了と見なさない。
- * 5. ジョブごとの Web Locks の排他 {@link jobLockName} で、処理する側（SW かページ）だけが進む:
- *    - SW は job を処理する間 `navigator.locks.request(jobLockName(...), {ifAvailable: true}, …)` で
- *      ロックを保持する。取れなければ（ページが処理中なら）そのジョブは処理しない。
- *    - ページは締め切りまで、同じ名前を `{ifAvailable: true}` で繰り返し要求する。取れたら SW はいない
- *      （または止められた）ので、ページ自身が lib/signer の `Signer.handlePush({type:"job", …})` で
- *      ジョブを確かめ直して（claim し直し）、ページの承認フォームを `approve` として応答まで進める。
- *      ロックは処理が終わる（または画面を離れる）まで保持する。離脱・締め切りでは、判断待ちを reject し、進行中の
- *      claim・renew の通信を打ち切り、上限つきの release を試してからロックを放す。ロックを取ったページは、そのジョブの SW の通知
- *      （pending・accepted・released・closed）で状態を変えない。取れない間は SW が処理中なので
- *      `approval.get` を繰り返して `pending` を待つ。画面を離れたら待ちを解いてリースとロックを放す。
- *    - ジョブの締め切りは URL の deadline（API の時刻で比べる）。代行の可否と closed{expired} の表示はこれで決める。
- *      署名器の ask の期限（ApprovalRequest.deadline）は SW が表示しているフォームの期限にすぎず、過ぎたら
- *      フォームを捨てて looking に戻り、ロックの取得を続ける（released と同じ扱い。L19）。
- * 6. 受け取るメッセージは、必須項目・値の形・対象のアカウントとジョブ・現在の状態を検査してから使う。
- *    検査の上限は署名器の受理範囲（各文字列 4096 バイトまで）にそろえる。契約外のものは無視する。
+ * **ジョブを処理するのは常に SW だけ**。確認ページは判断を SW に渡すだけで、ジョブの手順（claim・steps・complete・
+ * release）も Web Lock も持たない。ページがサーバに送るのは、状態を見る `GET /v1/jobs/{id}/outcome` だけ。
+ * SW が止められたら、サーバの再配送（リースの満了の 30 秒の後の push）で SW が起き直して確認をやり直す
+ * （iPhone では確認が最大 30 秒ほど遅れうる。ジョブの締め切り 120 秒の中）。
+ *
+ * 1. ロック画面の通知は一般の文言だけ。クリックで {@link confirmUrl}（`/confirm?account=&job=&deadline=<UNIX 秒>`）を開く。
+ *    auth_url は使わない。URL は公開してよい値だけ。`deadline` はジョブの締め切りで、補正した API の時刻で比べる。
+ * 2. BroadcastChannel {@link APPROVAL_CHANNEL}（`rime-approval`）:
+ *    - ページ → SW: `approval.get`（開いたとき・待っている間）、`approval.decide{attempt, approval}`。
+ *    - SW → ページ: `approval.pending{request, attempt}`、`approval.accepted{attempt}`（**署名器が判断を受け取った後**だけ）、
+ *      `approval.released{attempt}`（SW の待ちが終わったがジョブは開いている。リースの終わり・ask の期限）、
+ *      `approval.closed{reason: decided|expired}`（**ジョブの終わり**だけ）。
+ *    - `attempt` は SW の一回の試行（claim のリース）を識別する文字列。ページは今のフォームの attempt と合わない
+ *      accepted / released で状態を変えず、新しい `pending` は新しいフォームとして受ける（再配送で来た確認をやり直せる）。
+ *    - SW は released / closed を、ジョブのロックを放す**前**に送る。放した後、その試行は何も送らない。
+ *      SW が知らないジョブの `get`・`decide` には答えない。
+ * 3. ページは `accepted` を受けた後も、`closed` か `outcome` が completed/closed になるまで見続け、成功の表示は完了まで
+ *    出さない。`accepted` が一定時間来ない `decide` は、成功と見なさず `waiting` に戻る。
+ * 4. 受け取るメッセージは、必須項目・値の形・対象のアカウントとジョブ・現在の状態を検査してから使う。文字列は署名器の受理範囲
+ *    （各 4096 バイトまで）にそろえる。契約外のものは無視する。
+ * 5. `jobLockName` は **SW だけ**がジョブの処理の間に使う排他の名前。ページは使わない。
  */
 import type { Approval, ApprovalRequest } from "../signer/index.ts";
 
@@ -38,7 +31,7 @@ export const CONFIRM_PATH = "/confirm";
 /** 同じオリジンのページとサービスワーカーの間で使う BroadcastChannel の名前。 */
 export const APPROVAL_CHANNEL = "rime-approval";
 
-/** ジョブごとの排他ロックの名前（SW とページが同じ名前を使う）。 */
+/** ジョブごとの排他ロックの名前（SW だけが、ジョブの処理の間に使う）。 */
 export function jobLockName(accountId: string, jobId: string): string {
   return `rime-job:${accountId}:${jobId}`;
 }
@@ -76,32 +69,32 @@ export function parseConfirmQuery(
 export type ApprovalMessage =
   /** ページ → SW: 保留中の要求の詳細を求める。 */
   | { type: "approval.get"; accountId: string; jobId: string }
-  /** SW → ページ: 詳細。`request.deadline` は秒（UNIX 時刻）。 */
-  | { type: "approval.pending"; request: ApprovalRequest }
-  /** ページ → SW: 利用者の判断。承認の権限は利用者が確認ページで選んだもの。 */
-  | { type: "approval.decide"; accountId: string; jobId: string; approval: Approval }
-  /** SW → ページ: decide を受け付けた。 */
-  | { type: "approval.accepted"; accountId: string; jobId: string }
-  /**
-   * SW → ページ: SW の待ちが終わったが、ジョブはまだ終わっていない（リースの終わり・SW の再起動の準備など）。
-   * ページは今のフォームを捨て、締め切りまでロックの取得を試し続ける。SW はロックを放す前に送る。
-   */
-  | { type: "approval.released"; accountId: string; jobId: string }
-  /**
-   * SW → ページ: **ジョブが終わった**ときだけ（decided = 完了、expired = 締め切り、unknown = SW がそのジョブを
-   * 知らない）。リースの終わりには使わない（approval.released）。SW はロックを放す前に送る。
-   */
+  /** SW → ページ: 詳細と、この試行の識別子。`request.deadline`（ask の期限）は SW のフォームの期限。 */
+  | { type: "approval.pending"; request: ApprovalRequest; attempt: string }
+  /** ページ → SW: 利用者の判断。attempt は今表示しているフォームのもの。 */
+  | {
+      type: "approval.decide";
+      accountId: string;
+      jobId: string;
+      attempt: string;
+      approval: Approval;
+    }
+  /** SW → ページ: 署名器が判断を受け取った（この後に限る）。 */
+  | { type: "approval.accepted"; accountId: string; jobId: string; attempt: string }
+  /** SW → ページ: SW の待ちが終わったが、ジョブはまだ開いている。ロックを放す前に送る。 */
+  | { type: "approval.released"; accountId: string; jobId: string; attempt: string }
+  /** SW → ページ: ジョブが終わった（decided = 完了、expired = 締め切り）。ロックを放す前に送る。 */
   | {
       type: "approval.closed";
       accountId: string;
       jobId: string;
-      reason: "unknown" | "expired" | "decided";
+      reason: "expired" | "decided";
     };
 
 export type { Approval, ApprovalRequest };
 
 const HEX32 = /^[0-9a-f]{64}$/u;
-const CLOSED_REASONS = new Set(["unknown", "expired", "decided"]);
+const CLOSED_REASONS = new Set(["expired", "decided"]);
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -121,7 +114,7 @@ function asText(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
-function closedReason(value: unknown): value is "unknown" | "expired" | "decided" {
+function closedReason(value: unknown): value is "expired" | "decided" {
   return typeof value === "string" && CLOSED_REASONS.has(value);
 }
 
@@ -172,14 +165,18 @@ export function parseApprovalMessage(
   { type: "approval.pending" | "approval.accepted" | "approval.released" | "approval.closed" }
 > | null {
   if (!record(data)) return null;
+  const attempt = data["attempt"];
+  const hasAttempt = typeof attempt === "string" && attempt.length > 0 && attempt.length <= 128;
   if (data["type"] === "approval.pending") {
     const request = parseRequest(data["request"], ids);
-    return request === null ? null : { type: "approval.pending", request };
+    return request === null || !hasAttempt ? null : { type: "approval.pending", request, attempt };
   }
   const named = data["accountId"] === ids.accountId && data["jobId"] === ids.jobId;
   if (!named) return null;
-  if (data["type"] === "approval.accepted") return { type: "approval.accepted", ...ids };
-  if (data["type"] === "approval.released") return { type: "approval.released", ...ids };
+  if (data["type"] === "approval.accepted" && hasAttempt)
+    return { type: "approval.accepted", ...ids, attempt };
+  if (data["type"] === "approval.released" && hasAttempt)
+    return { type: "approval.released", ...ids, attempt };
   const reason = data["reason"];
   return data["type"] === "approval.closed" && closedReason(reason)
     ? { type: "approval.closed", ...ids, reason }
