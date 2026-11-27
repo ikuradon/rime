@@ -1,7 +1,12 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
 import { describe, expect, it } from "vite-plus/test";
-import type { Approval, ApprovalMessage, ApprovalRequest } from "../ui/confirm-contract.ts";
-import { ApprovalHub, parseApproval } from "./approvals.ts";
+import {
+  parseApproval,
+  type Approval,
+  type ApprovalMessage,
+  type ApprovalRequest,
+} from "../ui/confirm-contract.ts";
+import { ApprovalHub } from "./approvals.ts";
 
 const accountId = "aa".repeat(32);
 const jobId = "bb".repeat(32);
@@ -170,7 +175,7 @@ describe("approval hub", () => {
     const first = hub();
     void first.instance.approve(request, new AbortController().signal);
     const a = attemptOf(first.sent);
-    first.instance.finish(accountId, jobId, "released");
+    void first.instance.finish(accountId, jobId, "released");
     first.instance.begin(accountId, jobId);
     void first.instance.approve(request, new AbortController().signal);
     expect(attemptOf(first.sent)).not.toBe(a);

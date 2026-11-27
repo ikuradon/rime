@@ -1,6 +1,7 @@
 /* oxlint-disable eslint/max-lines-per-function, eslint/no-promise-executor-return -- 同じ端末の二つの入口をつなぐ試験の環境 */
 import type { Approval, ApprovalMessage, ApprovalRequest } from "../ui/confirm-contract.ts";
-import { ConfirmController, type ConfirmState } from "../ui/confirm.ts";
+import { ConfirmController, type ConfirmDeps, type ConfirmState } from "../ui/confirm.ts";
+import type { ApprovalMailbox } from "./approval-mailbox.ts";
 import { PushHandler, type WorkerSession } from "./handler.ts";
 import { accountId, jobId } from "./handler-support.ts";
 import { SharedLocks } from "./handoff-e2e-locks.ts";
@@ -25,6 +26,8 @@ export interface SignerOptions {
   loseFirstCompleteReply?: boolean;
   /** 二台の競合を試すときは、端末ごとに名前を指定してサーバを共有する。 */
   shared?: { device: string; server: CountingServer; clock: { now: number } };
+  mailbox?: () => ApprovalMailbox;
+  pageChannel?: ConfirmDeps["channel"];
 }
 
 const never = (): Promise<never> => new Promise<never>(() => {});
@@ -198,6 +201,7 @@ export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptio
         },
       },
       approvalChannel: channel.sw,
+      ...(swOptions.mailbox === undefined ? {} : { approvalMailbox: swOptions.mailbox() }),
       accountChannel: { postMessage: () => {} },
       locks,
       now: () => clock.now,
@@ -212,7 +216,7 @@ export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptio
   const controller = new ConfirmController(
     { accountId, jobId, deadline: 2000 },
     {
-      channel: channel.page,
+      channel: swOptions.pageChannel ?? channel.page,
       now: () => clock.now,
       outcome: () => {
         server.outcomeCalls += 1;

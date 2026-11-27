@@ -3,6 +3,8 @@ import type { PushResult, SignerOptions } from "../signer/index.ts";
 import type { AccountMessage } from "../ui/confirm-contract.ts";
 import type { Outbox } from "./approvals.ts";
 import type { NoticeSpec } from "./notice.ts";
+import type { ApprovalMailbox } from "./approval-mailbox.ts";
+import type { WorkerDiagnostics, WorkerEvent } from "./diagnostics.ts";
 
 /** push を受けた SW が一件の処理に使う、この端末のアカウントの窓口。 */
 export interface WorkerSession {
@@ -30,6 +32,7 @@ export interface SessionHooks {
   onRelease?: () => void;
   /** 処理するジョブ（終了の根拠はこのジョブ自身の応答だけ）。 */
   jobId?: string;
+  trace?: (event: WorkerEvent) => void;
 }
 
 export interface Notifier {
@@ -43,6 +46,8 @@ export interface WorkerDeps {
   open(hooks: SessionHooks): Promise<WorkerSession | null>;
   notifier: Notifier;
   approvalChannel: Outbox;
+  approvalMailbox?: ApprovalMailbox;
+  diagnostics?: WorkerDiagnostics;
   accountChannel: { postMessage(message: AccountMessage): void };
   locks: {
     request<T>(

@@ -1,7 +1,7 @@
-import type { AppendSyncReply, SyncHead } from "@rime/api-types";
+import type { AppendSyncReply, DeviceList, SyncHead } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
-import { rotate } from "./rotate.ts";
+import { memberRoles, rotate } from "./rotate.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
 import { restore, scope } from "./recovery.ts";
@@ -35,7 +35,7 @@ async function membership({ wasm, api, key, accountId }: Reader, row: LocalLog):
 
 /** Publish the current membership. With a staged transfer, K must already be revoked. */
 export async function publishMembership(
-  options: PermissionLogOptions,
+  options: PermissionLogOptions & { roster?: DeviceList },
 ): Promise<{ head: SyncHead; members: readonly string[] }> {
   const store = new LogStore(scope(options));
   await store.assertActive();
@@ -50,7 +50,7 @@ export async function publishMembership(
     grant = capsule.grant;
   }
   invariant(row.state !== undefined);
-  const version = await membership(options, row);
+  const version = currentVersion(options, row) ?? (await membership(options, row));
   if (row.memberVersion !== version) {
     const result = await rotate(options, store, row, version, grant);
     if (result.result !== "published") throw new ApiFailure("conflict");
@@ -67,4 +67,19 @@ export async function publishMembership(
   }
   if (capsule) await store.clearRecovery();
   return { head: row.head, members: row.members };
+}
+
+/** Periodic reads can compare the observed roster to the verified checkpoint.
+ * Explicit publication and recovery still ask the server for its current version. */
+function currentVersion(
+  { accountId, api, roster }: Reader & { roster?: DeviceList },
+  row: LocalLog,
+): number | undefined {
+  if (roster?.account_id !== accountId || row.wrap === undefined || row.members === undefined)
+    return undefined;
+  const { publishers, recoverers } = memberRoles(roster, api.now());
+  const live = new Set([...publishers, ...recoverers]);
+  if (live.size === row.members.length && row.members.every((key) => live.has(key)))
+    return row.memberVersion;
+  return undefined;
 }

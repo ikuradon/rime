@@ -1,7 +1,6 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
-import type * as ConfirmModule from "../../lib/ui/confirm.ts";
 import { FakeChannel, ids, pending } from "../../lib/ui/confirm-support.ts";
 
 const accountId = "aa".repeat(32);
@@ -25,6 +24,8 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
     account: {
+      accountId,
+      rt: { db: {} },
       key: { publicKey: "self" },
       api: { now: () => mocks.now, request: mocks.request },
     },
@@ -33,9 +34,8 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
     },
   },
 }));
-vi.mock("../../lib/ui/confirm.ts", async (original) => ({
-  ...(await original<typeof ConfirmModule>()),
-  openApprovalChannel: () => mocks.channel.current,
+vi.mock("../../lib/ui/confirm-mailbox.ts", () => ({
+  openApprovalMailbox: () => mocks.channel.current,
 }));
 
 const { default: Page } = await import("./+page.svelte");

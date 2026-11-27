@@ -82,7 +82,7 @@ export class AppState {
     }
   }
 
-  async refreshMembership(): Promise<ReadonlySet<string> | undefined> {
+  async refreshMembership(roster?: DeviceList): Promise<ReadonlySet<string> | undefined> {
     const account = this.account;
     if (
       account === undefined ||
@@ -91,16 +91,17 @@ export class AppState {
       ) !== true
     )
       return undefined;
-    const members = await syncMembership(account);
+    const members = await syncMembership(account, roster);
     if (this.account !== account) return undefined;
     this.publishedMembers = members;
     return members;
   }
 
   /** Visiting the roster also resumes publication from the server's live membership. */
-  async refreshDevices(): Promise<void> {
-    await this.refresh();
-    await this.refreshMembership();
+  async refreshDevices(periodic = false): Promise<void> {
+    const roster = await this.refresh();
+    if (!periodic || roster !== undefined)
+      await this.refreshMembership(periodic ? roster : undefined);
   }
 
   async settleKit(job: KitJob, signal: AbortSignal): Promise<"published" | "closed" | "expired"> {
@@ -167,13 +168,13 @@ export class AppState {
       else if (message !== null) void this.refresh();
     });
     this.timer = setInterval(() => {
-      if (document.visibilityState === "visible") void this.refreshDevices().catch(ignore);
+      if (document.visibilityState === "visible") void this.refreshDevices(true).catch(ignore);
     }, 30_000);
     document.addEventListener("visibilitychange", this.onVisibility);
   }
 
   private readonly onVisibility = (): void => {
-    if (document.visibilityState === "visible") void this.refreshDevices().catch(ignore);
+    if (document.visibilityState === "visible") void this.refreshDevices(true).catch(ignore);
   };
 
   close(): void {

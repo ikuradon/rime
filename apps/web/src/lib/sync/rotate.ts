@@ -1,5 +1,6 @@
 import {
   MAX_EPOCH_WRAPS_PER_REQUEST,
+  type DeviceList,
   type EpochStaged,
   type EpochWraps,
   type SyncHead,
@@ -75,17 +76,7 @@ async function buildCandidate(
   const list = await devices(api);
   invariant(list.account_id === accountId);
   const now = api.now();
-  const publishers = list.devices
-    .filter((device) => device.kind === "browser" && device.state === "active")
-    .map((device) => device.device_key);
-  const recoverers = list.devices
-    .filter(
-      (device) =>
-        device.kind === "recovery_kit" &&
-        (device.state === "active" ||
-          (device.state === "revocation_pending" && (device.revocation_at ?? 0) > now)),
-    )
-    .map((device) => device.device_key);
+  const { publishers, recoverers } = memberRoles(list, now);
   invariant(publishers.includes(key.publicKey));
   const draft = {
     member_version: version,
@@ -97,6 +88,21 @@ async function buildCandidate(
     created_at: now,
   };
   return sealCandidate(reader, row.epoch + 1, row.state, draft, grant);
+}
+
+export function memberRoles(list: DeviceList, now: number) {
+  const publishers = list.devices
+    .filter((device) => device.kind === "browser" && device.state === "active")
+    .map((device) => device.device_key);
+  const recoverers = list.devices
+    .filter(
+      (device) =>
+        device.kind === "recovery_kit" &&
+        (device.state === "active" ||
+          (device.state === "revocation_pending" && (device.revocation_at ?? 0) > now)),
+    )
+    .map((device) => device.device_key);
+  return { publishers, recoverers };
 }
 
 function sealCandidate(

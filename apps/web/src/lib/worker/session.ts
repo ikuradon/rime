@@ -24,6 +24,7 @@ function sessionOf(
     gatedFetch(hooks.signal, hooks.releaseSignal, rt.transport, hooks.onRelease),
     rt.requestOrigin ?? rt.origin,
     hooks.jobId,
+    hooks.trace,
   );
   const { wasm, db } = rt;
   const log = openPermissionLog({ wasm, accountId, key, db, anchor: identity.anchor, api });

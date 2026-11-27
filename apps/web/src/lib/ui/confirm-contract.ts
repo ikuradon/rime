@@ -8,7 +8,7 @@
  *
  * 1. ロック画面の通知は一般の文言だけ。クリックで {@link confirmUrl}（`/confirm?account=&job=&deadline=<UNIX 秒>`）を開く。
  *    auth_url は使わない。URL は公開してよい値だけ。`deadline` はジョブの締め切りで、補正した API の時刻で比べる。
- * 2. BroadcastChannel {@link APPROVAL_CHANNEL}（`rime-approval`）:
+ * 2. 同一オリジンの IndexedDB（更新前のページとの互換用に BroadcastChannel {@link APPROVAL_CHANNEL} も使う）:
  *    - ページ → SW: `approval.get`（開いたとき・待っている間）、`approval.decide{attempt, approval}`。
  *    - SW → ページ: `approval.pending{request, attempt}`、`approval.accepted{attempt}`（**署名器が判断を受け取った後**だけ）、
  *      `approval.released{attempt}`（SW の待ちが終わったがジョブは開いている。リースの終わり・ask の期限）、
@@ -24,6 +24,7 @@
  * 5. `jobLockName` は **SW だけ**がジョブの処理の間に使う排他の名前。ページは使わない。
  */
 import type { Approval, ApprovalRequest } from "../signer/index.ts";
+import { isPermissions } from "../sync/wire.ts";
 
 /** 通知のクリックで開く確認ページのパス。 */
 export const CONFIRM_PATH = "/confirm";
@@ -82,7 +83,7 @@ export function confirmationTarget(path: unknown, origin: string): URL | null {
   }
 }
 
-/** BroadcastChannel で流す全メッセージ。 */
+/** ページと SW が使う全メッセージ。 */
 export type ApprovalMessage =
   /** ページ → SW: 保留中の要求の詳細を求める。 */
   | { type: "approval.get"; accountId: string; jobId: string }
@@ -115,6 +116,21 @@ const CLOSED_REASONS = new Set(["expired", "decided"]);
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Match the permission log's validation and copy only the decision fields. */
+export function parseApproval(value: unknown): Approval | null {
+  if (!record(value)) return null;
+  if (value["kind"] === "deny") return { kind: "deny" };
+  const granted = value["permissions"];
+  if (value["kind"] !== "allow" || !isPermissions(granted)) return null;
+  return {
+    kind: "allow",
+    permissions: {
+      methods: [...granted.methods],
+      kinds: granted.kinds.map(({ from, to }) => ({ from, to })),
+    },
+  };
 }
 
 /** 署名器（rime-core の NIP-46 パーサー）が受理する、connect の各文字列の上限（バイト）。 */
@@ -171,7 +187,7 @@ function parseRequest(value: unknown, ids: { accountId: string; jobId: string })
 }
 
 /**
- * SW → ページの BroadcastChannel のメッセージを、契約どおりの形・対象 ID だけ通して作り直す。
+ * SW → ページのメッセージを、契約どおりの形・対象 ID だけ通して作り直す。
  * 契約外・別のジョブ・欠けた項目は null（無視する）。ページが受け取る型だけを扱う。
  */
 export function parseApprovalMessage(
