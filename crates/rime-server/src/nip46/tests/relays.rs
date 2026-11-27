@@ -22,6 +22,9 @@ use tower::ServiceExt as _;
 
 use super::*;
 
+#[path = "relay_review.rs"]
+mod review;
+
 const ORIGIN: &str = "https://local.example";
 type Remote = WebSocketStream<TlsStream<TcpStream>>;
 
@@ -48,6 +51,20 @@ impl Fixture {
       .seed_job_dkg(ACCOUNT, device.public_key().to_bytes(), now)
       .await
       .unwrap();
+    Self::attach(files, store, clock, device, signer, hub, router, policy).await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn attach(
+    files: Files,
+    store: Store,
+    clock: Arc<TestClock>,
+    device: DeviceKey,
+    signer: PairShare,
+    hub: Arc<dyn RelayHub>,
+    router: Router,
+    policy: RelayDestinationPolicy,
+  ) -> Self {
     let push = Arc::new(Push::default());
     let service = Arc::new(
       Service::new(
@@ -115,7 +132,17 @@ impl Fixture {
     target: &str,
     body: &impl Serialize,
   ) -> (StatusCode, Vec<u8>) {
-    let body = serde_json::to_vec(body).unwrap();
+    self
+      .post_bytes_as(device, target, serde_json::to_vec(body).unwrap())
+      .await
+  }
+
+  async fn post_bytes_as(
+    &self,
+    device: &DeviceKey,
+    target: &str,
+    body: Vec<u8>,
+  ) -> (StatusCode, Vec<u8>) {
     let nonce: [u8; 16] = crate::kms::random().unwrap();
     let header = device
       .sign_request(

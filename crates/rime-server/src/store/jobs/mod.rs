@@ -27,6 +27,8 @@ pub use signing::{
 };
 
 const RETENTION: u64 = 48 * 60 * 60;
+const OUTBOUND_PER_DEVICE: u32 = 4;
+const OUTBOUND_PER_ACCOUNT: u32 = 16;
 
 /// Job operation rejection or persistence failure.
 #[derive(Debug, thiserror::Error)]
@@ -696,6 +698,31 @@ impl Database {
     if input.deadline <= now {
       return Err(JobError::Closed);
     }
+    let (account_count, device_count, account_expiry, device_expiry): (
+      u32,
+      u32,
+      Option<u64>,
+      Option<u64>,
+    ) = self.main.query_row(
+      "SELECT count(*), count(*) FILTER (WHERE outbound_device = ?2),
+           min(deadline), min(deadline) FILTER (WHERE outbound_device = ?2)
+         FROM jobs
+         WHERE account_id = ?1 AND outbound_device IS NOT NULL AND deadline > ?3
+           AND state IN ('queued', 'leased')",
+      params![input.account, input.device, now],
+      |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let retry = account_expiry
+      .filter(|_| account_count >= OUTBOUND_PER_ACCOUNT)
+      .into_iter()
+      .chain(device_expiry.filter(|_| device_count >= OUTBOUND_PER_DEVICE))
+      .max();
+    if let Some(retry) = retry {
+      return Err(JobError::RateLimited(retry));
+    }
+    // An exact replay above can still recover a live lease at capacity.
+    // Reject new reservations before inserting rows if a claim cannot use ECDH.
+    signing::check_ecdh_budget(&self.main, input.account, now)?;
     let id: Id = random()?;
     let tx = self.main.transaction()?;
     tx.execute(

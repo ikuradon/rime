@@ -325,7 +325,11 @@ impl Database {
     if let Some(record) = changed_session {
       self.known.apply(&record);
     }
-    self.prune_job_nonces(lease.id)?;
+    // The committed transaction removed the nonce references. A local
+    // cleanup failure leaves unreachable envelopes for startup to prune.
+    if let Err(error) = self.prune_job_nonces(lease.id) {
+      tracing::warn!(%error, "could not prune local NIP-46 nonces after completion");
+    }
     Ok(JobCompleted {
       event_id: input.event.id,
     })

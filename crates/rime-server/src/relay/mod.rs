@@ -37,6 +37,7 @@ use tokio::sync::mpsc;
 use crate::ports::{KnownClients, RelayRef};
 
 pub use self::config::{RelayConfig, RelayPolicy};
+pub(crate) use self::destination::normalize as normalize_relay_candidates;
 pub use self::destination::{PreparedRelays, RelayDestinationPolicy, TooManyRelays};
 pub use self::hub::RelayHub;
 pub use self::inbox::RelayRequest;

@@ -398,7 +398,7 @@ async fn complete(
       done.event_id.to_bytes(),
       lease,
       request.session.as_ref(),
-    )?;
+    );
   }
   Ok(Json(done).into_response())
 }

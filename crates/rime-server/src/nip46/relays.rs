@@ -10,7 +10,7 @@ use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncGuard, oneshot};
 
 use crate::{
   ports::{RelayHub, RelayRef, Watch, WatchId, WatchOutcome},
-  relay::RelayDestinationPolicy,
+  relay::{RelayDestinationPolicy, normalize_relay_candidates},
   store::{
     Clock, Id, Store,
     jobs::{JobAccess, JobError, JobResult, RelayLease},
@@ -51,13 +51,15 @@ struct State {
 
 struct Preparation {
   access: JobAccess,
+  signer: PublicKey,
+  candidates: Vec<String>,
   watch: Option<HeldWatch>,
 }
 
 struct HeldWatch {
   hub: Arc<dyn RelayHub>,
   id: WatchId,
-  signer: Id,
+  signer: PublicKey,
   since: u64,
   relays: Vec<String>,
 }
@@ -99,16 +101,16 @@ impl JobRelays {
 
   fn watch(
     &self,
-    signer: Id,
+    signer: PublicKey,
     since: u64,
     relays: Vec<String>,
-  ) -> JobResult<(HeldWatch, oneshot::Receiver<Vec<WatchOutcome>>)> {
+  ) -> (HeldWatch, oneshot::Receiver<Vec<WatchOutcome>>) {
     let (id, receiver) = self.hub.watch(Watch {
-      signer_key: PublicKey::from_slice(&signer).map_err(|_| JobError::Invalid)?,
+      signer_key: signer,
       since,
       external_relays: relays.clone(),
     });
-    Ok((
+    (
       HeldWatch {
         hub: self.hub.clone(),
         id,
@@ -117,7 +119,7 @@ impl JobRelays {
         relays,
       },
       receiver,
-    ))
+    )
   }
 
   pub(crate) async fn prepare(
@@ -128,9 +130,18 @@ impl JobRelays {
     candidates: &[String],
   ) -> JobResult<JobStepReply> {
     let job = access.job;
+    let candidates = normalize_relay_candidates(candidates).map_err(|_| JobError::Invalid)?;
+    let allowed = candidates
+      .allowed
+      .iter()
+      .filter(|url| self.policy.allows_candidate(url))
+      .cloned()
+      .collect::<Vec<_>>();
     let _flight = {
       let _operation = self.lock().await;
-      store.job_relay_lease(access.clone(), clock.clone()).await?;
+      let lease = store.job_relay_lease(access.clone(), clock.clone()).await?;
+      let signer = PublicKey::from_slice(&lease.signer).map_err(|_| JobError::Invalid)?;
+      let now = clock.now();
       let mut state = self.state();
       if state.preparing.contains_key(&job)
         || state
@@ -140,38 +151,34 @@ impl JobRelays {
           .count()
           >= ACCOUNT_PREPARATIONS
       {
-        return Err(JobError::RateLimited(clock.now() + 1));
+        return Err(JobError::RateLimited(now.saturating_add(1)));
       }
+      state.admit(&access, signer, &allowed, now)?;
       state.preparing.insert(
         job,
         Preparation {
           access: access.clone(),
+          signer,
+          candidates: allowed,
           watch: None,
         },
       );
       InFlight { runtime: self, job }
     };
-    let destinations = self
-      .policy
-      .prepare_relays(candidates)
-      .await
-      .map_err(|_| JobError::Invalid)?;
+    let destinations = self.policy.resolve_candidates(candidates).await;
     let receiver = {
       let _operation = self.lock().await;
-      let lease = store.job_relay_lease(access.clone(), clock.clone()).await?;
+      store.job_relay_lease(access.clone(), clock.clone()).await?;
       let now = clock.now();
       let mut state = self.state();
-      state.admit(&access, lease.signer, &destinations.allowed, now)?;
       state.prepared.remove(&job);
+      let pending = state.preparing.get_mut(&job).ok_or(JobError::LeaseLost)?;
+      pending.candidates.clone_from(&destinations.allowed);
       if destinations.allowed.is_empty() {
         None
       } else {
-        let (watch, receiver) = self.watch(lease.signer, now, destinations.allowed.clone())?;
-        state
-          .preparing
-          .get_mut(&job)
-          .ok_or(JobError::LeaseLost)?
-          .watch = Some(watch);
+        let (watch, receiver) = self.watch(pending.signer, now, destinations.allowed.clone());
+        pending.watch = Some(watch);
         Some(receiver)
       }
     };
@@ -198,7 +205,7 @@ impl JobRelays {
       .and_then(|pending| pending.watch.take());
     if !ready.is_empty() {
       let watch = watch.ok_or(JobError::LeaseLost)?;
-      let watch = self.restrict(watch, &ready)?;
+      let watch = self.restrict(watch, &ready);
       state.prepared.insert(job, (access, watch));
     }
     Ok(JobStepReply::PrepareRelays {
@@ -208,14 +215,13 @@ impl JobRelays {
     })
   }
 
-  fn restrict(&self, watch: HeldWatch, relays: &[String]) -> JobResult<HeldWatch> {
+  fn restrict(&self, watch: HeldWatch, relays: &[String]) -> HeldWatch {
     if watch.relays.len() == relays.len() {
-      return Ok(watch);
+      return watch;
     }
     // Acquire the subset while the original watch is still in place.
     // The hub reuses the live subscriptions, including their since value.
-    let (replacement, _) = self.watch(watch.signer, watch.since, relays.to_vec())?;
-    Ok(replacement)
+    self.watch(watch.signer, watch.since, relays.to_vec()).0
   }
 
   pub(crate) fn validate(&self, access: &JobAccess, relays: &[String]) -> JobResult<()> {
@@ -244,7 +250,7 @@ impl JobRelays {
     event: Id,
     lease: RelayLease,
     update: Option<&SessionUpdate>,
-  ) -> JobResult<()> {
+  ) {
     let mut state = self.state();
     let session = (lease.signer, lease.client);
     if let Some(update) = update
@@ -254,14 +260,20 @@ impl JobRelays {
         state.retired.entry(event).or_default().push(old);
       }
       if let Some(relays) = &update.relays {
-        let (_, watch) = state.prepared.remove(&job).ok_or(JobError::Invalid)?;
-        state
-          .confirmed
-          .insert(session, self.restrict(watch, relays)?);
+        if let Some((_, watch)) = state.prepared.remove(&job) {
+          state
+            .confirmed
+            .insert(session, self.restrict(watch, relays));
+        } else {
+          // Validation and completion share the operations lock. If a watch
+          // is ever missing here, the committed session remains authoritative.
+          tracing::warn!(
+            "prepared NIP-46 watch missing after completion; reconciling from storage"
+          );
+        }
       }
     }
     state.discard(job);
-    Ok(())
   }
 
   pub(super) async fn reconcile(&self, store: &Store, clock: Arc<dyn Clock>) -> anyhow::Result<()> {
@@ -286,7 +298,7 @@ impl JobRelays {
         .flat_map(|(event, watches)| {
           watches
             .iter()
-            .map(move |watch| (*event, watch.signer, watch.relays.clone()))
+            .map(move |watch| (*event, watch.signer.to_bytes(), watch.relays.clone()))
         })
         .collect();
       (preparations, retired)
@@ -302,6 +314,7 @@ impl JobRelays {
     for pending in state.preparing.values_mut() {
       if !live.contains(&pending.access.lease.lease_id.to_bytes()) {
         pending.watch = None;
+        pending.candidates.clear();
       }
     }
     state.retired.retain(|event, _| publishing.contains(event));
@@ -313,14 +326,12 @@ impl JobRelays {
       }
       let session = (signer, client);
       sessions.insert(session);
-      if state
-        .confirmed
-        .get(&session)
-        .is_some_and(|watch| watch.relays == relays)
-      {
+      if state.confirmed.get(&session).is_some_and(|watch| {
+        watch.relays.iter().collect::<BTreeSet<_>>() == relays.iter().collect()
+      }) {
         continue;
       }
-      let (watch, _) = self.watch(signer, now, relays)?;
+      let (watch, _) = self.watch(PublicKey::from_slice(&signer)?, now, relays);
       state.confirmed.insert(session, watch);
     }
     state
@@ -335,13 +346,14 @@ impl State {
     self.prepared.remove(&job);
     if let Some(pending) = self.preparing.get_mut(&job) {
       pending.watch = None;
+      pending.candidates.clear();
     }
   }
 
   fn admit(
     &mut self,
     access: &JobAccess,
-    signer: Id,
+    signer: PublicKey,
     candidates: &[String],
     now: u64,
   ) -> JobResult<()> {
@@ -356,18 +368,19 @@ impl State {
           .filter(|(job, _)| **job != access.job)
           .map(|(_, (_, watch))| watch),
       )
+      .filter(|watch| watch.signer == signer)
+      .flat_map(|watch| watch.relays.iter())
       .chain(
         self
           .preparing
           .values()
-          .filter_map(|pending| pending.watch.as_ref()),
+          .filter(|pending| pending.signer == signer)
+          .flat_map(|pending| &pending.candidates),
       )
-      .filter(|watch| watch.signer == signer)
-      .flat_map(|watch| watch.relays.iter())
       .chain(candidates)
       .collect();
     if occupied.len() > ACCOUNT_RELAYS {
-      return Err(JobError::RateLimited(now + 1));
+      return Err(JobError::RateLimited(now.saturating_add(1)));
     }
     self.prune_attempts(now);
     let retry = candidates
