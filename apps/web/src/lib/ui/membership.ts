@@ -3,6 +3,7 @@ import { ApiFailure } from "../api/index.ts";
 import type { Account } from "./account-flow.ts";
 
 const running = new WeakMap<Account, Promise<ReadonlySet<string>>>();
+const MEMBERSHIP_TIMEOUT_MS = 20_000;
 
 /**
  * 端末の組（追加・失効）に合わせて、権限ログの新しい鍵世代を公開する。
@@ -21,7 +22,15 @@ export function syncMembership(account: Account): Promise<ReadonlySet<string>> {
 
 async function publish(account: Account): Promise<ReadonlySet<string>> {
   const { rt, api, key, accountId, identity } = account;
-  const options = { wasm: rt.wasm, api, key, accountId, db: rt.db, anchor: identity.anchor };
+  // One deadline covers catch-up, epoch publication and conflict retries.
+  const options = {
+    wasm: rt.wasm,
+    api: api.withSignal(AbortSignal.timeout(MEMBERSHIP_TIMEOUT_MS)),
+    key,
+    accountId,
+    db: rt.db,
+    anchor: identity.anchor,
+  };
   // Another tab or device can publish first. Read its checkpoint before retrying.
   for (let attempt = 0; ; attempt += 1) {
     try {

@@ -10,6 +10,7 @@ import { ignore, sleep } from "./time.ts";
 
 export type Phase = "loading" | "failed" | Exclude<Boot["kind"], "ready"> | "ready";
 export type KitJob = { key: string; finish: () => Promise<void> };
+const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
 
 /** 画面が共有する状態。重い部品は lib/ の呼び出しだけで、画面はここを読む。 */
 export class AppState {
@@ -69,7 +70,9 @@ export class AppState {
     const account = this.account;
     if (account === undefined) return undefined;
     try {
-      const list = await devices(account.api);
+      const list = await devices(
+        account.api.withSignal(AbortSignal.timeout(DEVICE_REFRESH_TIMEOUT_MS)),
+      );
       if (this.account !== account) return undefined;
       this.list = list;
       return list;

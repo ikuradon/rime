@@ -52,7 +52,8 @@ function canonicalOrigin(value: string): boolean {
 
 /** Device clients use the public origin. A Vite proxy can pass the same target through. */
 export class ApiClient {
-  private offsetMs = 0;
+  private clockOffset = { ms: 0 };
+  private signal: AbortSignal | undefined;
 
   constructor(
     readonly origin: string,
@@ -71,7 +72,15 @@ export class ApiClient {
   }
 
   now(): number {
-    return Math.floor((Date.now() + this.offsetMs) / 1000);
+    return Math.floor((Date.now() + this.clockOffset.ms) / 1000);
+  }
+
+  /** Scope cancellation to one operation while sharing the server clock. */
+  withSignal(signal: AbortSignal): ApiClient {
+    const client = new ApiClient(this.origin, this.signer, this.transport, this.requestOrigin);
+    client.clockOffset = this.clockOffset;
+    client.signal = this.signal === undefined ? signal : AbortSignal.any([this.signal, signal]);
+    return client;
   }
 
   async server(): Promise<ServerInfo> {
@@ -89,7 +98,7 @@ export class ApiClient {
     ) {
       throw new ApiFailure("invalid_response");
     }
-    this.offsetMs = info.server_time * 1000 - (before + Date.now()) / 2;
+    this.clockOffset.ms = info.server_time * 1000 - (before + Date.now()) / 2;
     return info;
   }
 
@@ -137,10 +146,12 @@ export class ApiClient {
     const headers = this.headers(method, target, bytes, signed);
     let response: Response;
     try {
+      this.signal?.throwIfAborted();
       response = await this.transport(this.requestOrigin + target, {
         method,
         headers,
         ...(bytes.length > 0 && { body: bytes }),
+        ...(this.signal === undefined ? {} : { signal: this.signal }),
         credentials: "omit",
         redirect: "error",
         cache: "no-store",
@@ -152,6 +163,7 @@ export class ApiClient {
     try {
       if (response.status !== 204) json = await response.json();
     } catch {
+      if (this.signal?.aborted === true) throw new ApiFailure("network");
       throw new ApiFailure("invalid_response", response.status);
     }
     if (!response.ok) throw responseFailure(response.status, json);
