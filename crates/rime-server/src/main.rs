@@ -81,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
       Err(std::env::VarError::NotPresent) => api,
       Err(std::env::VarError::NotUnicode(_)) => bail!("invalid RIME_KIT_ORIGIN"),
     };
-    let (router, nip46) = rime_server::nip46::start(
+    let (router, relays, nip46) = rime_server::nip46::start(
       store.clone(),
       clock.clone(),
       Arc::new(push.clone()),
@@ -89,7 +89,7 @@ async fn main() -> anyhow::Result<()> {
       relay_url,
     )
     .await?;
-    let router = api.attach(router);
+    let router = api.with_job_relays(relays).attach(router);
     let maintenance = tokio::spawn(async move { store.maintain_enrollments(clock).await });
     let delivery = tokio::spawn(async move { push.maintain().await });
     (router, Some(maintenance), Some(delivery), Some(nip46))

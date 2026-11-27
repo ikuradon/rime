@@ -261,28 +261,40 @@ impl Database {
     validate_response(job, &input.event)?;
     merge_relays(&mut input.relays, [], rime_api::MAX_PREPARE_RELAYS)?;
     let max_destinations = MAX_REQUEST_RELAYS + 2 * rime_api::MAX_PREPARE_RELAYS;
+    let previous = session(&self.main, job.signer, job.client)?;
+    let built_in_relay;
     if let Some(request) = &job.request {
       let request: rime_api::Nip46Request = serde_json::from_slice(request)?;
       merge_relays(&mut input.relays, request.relays, max_destinations)?;
-    }
-    let previous = session(&self.main, job.signer, job.client)?;
-    if let Some(relays) = previous.as_ref().and_then(|r| r.relays.as_ref()) {
-      merge_relays(
-        &mut input.relays,
-        serde_json::from_slice::<Vec<String>>(relays)?,
-        max_destinations,
+      if let Some(relays) = previous.as_ref().and_then(|r| r.relays.as_ref()) {
+        merge_relays(
+          &mut input.relays,
+          serde_json::from_slice::<Vec<String>>(relays)?,
+          max_destinations,
+        )?;
+      }
+      let observed_built_in: Option<String> = self.main.query_row(
+        "SELECT built_in_relay FROM jobs WHERE id = ?1",
+        [job.id],
+        |row| row.get(0),
       )?;
-    }
-    let observed_built_in: Option<String> = self.main.query_row(
-      "SELECT built_in_relay FROM jobs WHERE id = ?1",
-      [job.id],
-      |row| row.get(0),
-    )?;
-    let built_in_relay = observed_built_in
-      .as_deref()
-      .or(self.job_built_in_relay.as_deref());
-    if let Some(relay) = built_in_relay {
-      merge_relays(&mut input.relays, [relay.to_owned()], max_destinations)?;
+      built_in_relay = observed_built_in.or_else(|| self.job_built_in_relay.clone());
+      if let Some(relay) = &built_in_relay {
+        merge_relays(&mut input.relays, [relay.clone()], max_destinations)?;
+      }
+    } else {
+      let update = input.session.as_ref().ok_or(JobError::Invalid)?;
+      let relays = update
+        .relays
+        .as_ref()
+        .filter(|relays| !relays.is_empty())
+        .ok_or(JobError::Invalid)?;
+      if update.begin.is_none() {
+        return Err(JobError::Invalid);
+      }
+      input.relays.clone_from(relays);
+      merge_relays(&mut input.relays, [], rime_api::MAX_PREPARE_RELAYS)?;
+      built_in_relay = None;
     }
     let event = input.event.id.to_bytes();
     self.check_job_signer(job.account, job.signer)?;
@@ -295,7 +307,7 @@ impl Database {
       input.session.as_ref(),
       now,
     )?;
-    save_response(&tx, job, &input, built_in_relay, now)?;
+    save_response(&tx, job, &input, built_in_relay.as_deref(), now)?;
     drop_rounds(&tx, &lease.id)?;
     tx.execute("DELETE FROM job_push_attempts WHERE job_id = ?1", [job.id])?;
     tx.execute(

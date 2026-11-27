@@ -27,6 +27,7 @@ use url::Url;
 
 use crate::{
   auth,
+  nip46::JobRelays,
   ports::PushSender,
   push::PushDestinations,
   store::{AccountInput, Clock, CreateLimits, Device, Operation, Store, hash},
@@ -48,6 +49,7 @@ pub struct Api {
   push_destinations: PushDestinations,
   push_sender: Option<Arc<dyn PushSender>>,
   job_operations: jobs::JobOperations,
+  job_relays: Option<Arc<JobRelays>>,
 }
 
 impl std::fmt::Debug for Api {
@@ -102,11 +104,19 @@ impl Api {
       push_destinations: PushDestinations::default(),
       push_sender: None,
       job_operations: jobs::JobOperations::default(),
+      job_relays: None,
       limits: CreateLimits {
         total: 60,
         per_ip: 5,
       },
     })
+  }
+
+  /// Shares the supervised NIP-46 service's relay preparations and watches.
+  #[must_use]
+  pub fn with_job_relays(mut self, relays: Arc<JobRelays>) -> Self {
+    self.job_relays = Some(relays);
+    self
   }
 
   /// Configures subscription validation and outgoing best-effort enrollment pushes.
@@ -251,6 +261,9 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   }
   if let Some(request) = jobs::route(&parts.method, target)? {
     return jobs::handle(&api, key, request, &body).await;
+  }
+  if parts.method == Method::POST && target == "/v1/outbound" {
+    return jobs::outbound(&api, key, &body).await;
   }
   if let Some(route) = sessions::route(&parts.method, target, &body)? {
     return sessions::handle(&api, key, route).await;

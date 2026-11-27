@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use rime_api::{B64, Hex32, JobClaim, LeaseRef};
+use rime_api::{B64, Hex32, JobClaim, LeaseRef, OutboundJob, StartOutboundRequest};
 use rusqlite::{OptionalExtension as _, params};
 
 use super::{
-  ClaimPairs, Clock, Database, Device, Id, JobAccess, JobError, JobResult, JobRow, SignPurpose,
-  Store,
+  ClaimPairs, Clock, Database, Device, Id, JobAccess, JobError, JobResult, JobRow,
+  OutboundJobInput, SignPurpose, Store, delivery::JOB_LIFETIME,
 };
 
 pub(crate) const LEASE_SECONDS: u64 = 30;
@@ -35,9 +35,100 @@ impl Store {
       })
       .await
   }
+
+  pub(crate) async fn start_outbound(
+    &self,
+    device: Id,
+    request: StartOutboundRequest,
+    body_hash: Id,
+    clock: Arc<dyn Clock>,
+  ) -> JobResult<OutboundJob> {
+    self
+      .job_work(clock, move |db, now| {
+        db.start_outbound(device, &request, body_hash, now)
+      })
+      .await
+  }
 }
 
 impl Database {
+  fn start_outbound(
+    &mut self,
+    device: Id,
+    request: &StartOutboundRequest,
+    body_hash: Id,
+    now: u64,
+  ) -> JobResult<OutboundJob> {
+    let account = self.active_job_account(device, now)?;
+    if request.account_id.to_bytes() != account {
+      return Err(JobError::Forbidden);
+    }
+    let client = request.client_key.to_bytes();
+    rime_core::PublicKey::from_bytes(client).map_err(|_| JobError::Invalid)?;
+    let signer_pair = self.active_job_pair(account, device, "signer", now)?;
+    let signer: Id = self
+      .main
+      .query_row(
+        "SELECT public_key FROM account_keys WHERE account_id = ?1 AND purpose = 'signer'",
+        [account],
+        |row| row.get(0),
+      )
+      .optional()?
+      .ok_or(JobError::Forbidden)?;
+    let id = self.reserve_outbound_job(
+      &OutboundJobInput {
+        account,
+        device,
+        op_id: request.op_id.to_bytes(),
+        body_hash,
+        signer,
+        client,
+        deadline: now.saturating_add(JOB_LIFETIME),
+      },
+      now,
+    )?;
+    let job = JobRow::load(&self.main, id, account)?;
+    if job.closed(now) {
+      return Err(JobError::Closed);
+    }
+    if job.fence != 0 && job.lease.is_none_or(|lease| lease.expires_at <= now) {
+      return Err(JobError::LeaseLost);
+    }
+    let claim = self.claim_job(
+      id,
+      account,
+      device,
+      ClaimPairs {
+        signer: signer_pair,
+        user: None,
+        seconds: LEASE_SECONDS,
+      },
+      now,
+      true,
+    )?;
+    let access = JobAccess {
+      job: id,
+      account,
+      device,
+      lease: LeaseRef {
+        lease_id: claim.lease.lease_id.clone(),
+        fence: claim.lease.fence,
+      },
+    };
+    let signer_ecdh = self.job_ecdh_reply(&access, SignPurpose::Response, client, now)?;
+    let signer_commitment = self.generate_job_nonce(&access, SignPurpose::Response, now)?;
+    Ok(OutboundJob {
+      job_id: Hex32::from_bytes(&id),
+      lease: claim.lease,
+      deadline: claim.deadline,
+      signer_pair: Hex32::from_bytes(&claim.signer_pair),
+      signer_ecdh,
+      signer_commitment: encode(&signer_commitment.commitment)?,
+      client_generation: claim.client_generation,
+      sync_head: claim.sync_head,
+    })
+  }
+
   fn active_job_account(&self, key: Id, now: u64) -> JobResult<Id> {
     match self.device(&key, now)? {
       Device::Active => Ok(self.main.query_row(

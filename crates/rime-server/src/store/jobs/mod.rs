@@ -4,6 +4,7 @@
 mod completion;
 mod delivery;
 mod http;
+mod relays;
 mod signing;
 
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use super::{
 
 pub use completion::{Completion, OutboxEntry};
 pub(crate) use http::LEASE_SECONDS;
+pub(crate) use relays::RelayLease;
 pub(super) use signing::JobNonceBinding;
 pub use signing::{
   JobSignTarget, JobSigningStart, NonceOffer, SignIntent, SignPurpose, SigningRound, SigningStart,
@@ -59,8 +61,8 @@ pub enum JobError {
   /// The account has no capacity for this session change.
   #[error("client session capacity reached")]
   SessionLimit,
-  /// Cooperative ECDH budget exhausted.
-  #[error("ECDH rate limited until {0}")]
+  /// An operation budget is exhausted.
+  #[error("job rate limited until {0}")]
   RateLimited(u64),
   /// A storage or encoding failure.
   #[error("job persistence failed")]
@@ -382,7 +384,12 @@ impl Store {
     self
       .job_work(clock, move |db, now| {
         let (job, _) = db.current_lease(&access, now)?;
-        db.end_job_lease(&job, "queued", now)
+        let state = if job.outbound_device.is_some() {
+          "cancelled"
+        } else {
+          "queued"
+        };
+        db.end_job_lease(&job, state, now)
       })
       .await
   }
