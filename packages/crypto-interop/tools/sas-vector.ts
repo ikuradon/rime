@@ -4,17 +4,42 @@ import { createECDH, createHash, createHmac, hkdfSync, timingSafeEqual } from "n
 import { pathToFileURL } from "node:url";
 
 const domain = "rime/sas/v1";
-const sourceUrl = "https://PAIRING.example:8443/a/path";
-const origin = new URL(sourceUrl).origin;
-const sid = Buffer.from("00112233445566778899aabbccddeeff", "hex");
-const account = "0123456789abcdef".repeat(4);
 const scalar = (n: number) => n.toString(16).padStart(64, "0");
-const device1 = scalar(1);
-const device2 = scalar(2);
-const ephemeral1 = scalar(5);
-const ephemeral2 = scalar(6);
-const nonce1 = Buffer.from("42".repeat(32), "hex");
-const nonce2 = Buffer.from("77".repeat(32), "hex");
+
+const cases = [
+  {
+    sourceUrl: "https://PAIRING.example:8443/a/path",
+    sidHex: "00112233445566778899aabbccddeeff",
+    account: "0123456789abcdef".repeat(4),
+    device1: scalar(1),
+    device2: scalar(2),
+    ephemeral1: scalar(5),
+    ephemeral2: scalar(6),
+    nonce1: "42".repeat(32),
+    nonce2: "77".repeat(32),
+  },
+  {
+    sourceUrl: "https://Bücher.example:443/pairing",
+    sidHex: "9d8c7b6a5948372615041322110f0e0d",
+    account: "fedcba9876543210".repeat(4),
+    device1: scalar(9),
+    device2: scalar(10),
+    ephemeral1: scalar(11),
+    ephemeral2: scalar(15),
+    nonce1: "32".repeat(32),
+    nonce2: "91".repeat(32),
+  },
+];
+
+const originInputs = [
+  "https://EXAMPLE.test/path?query#fragment",
+  "https://example.test:65535",
+  "https://Bücher.example",
+  "https://127.0.0.1:8443",
+  "https://[2001:0db8:0:0:0:0:0:1]:8443/path",
+  "https://[::ffff:192.0.2.1]",
+  "https://localhost:1",
+];
 
 function frame(...fields: (string | Buffer)[]) {
   return Buffer.concat(
@@ -41,8 +66,8 @@ function sha(bytes: Buffer) {
   return createHash("sha256").update(bytes).digest();
 }
 
-function transcript(attemptId: Buffer, p1: Buffer, p2: Buffer) {
-  const binding = frame(domain, "add-browser", origin, attemptId);
+function transcript(origin: string, sid: Buffer, p1: Buffer, p2: Buffer) {
+  const binding = frame(domain, "add-browser", origin, sid);
   const c1 = sha(frame("commit", binding, p1));
   const c2 = sha(frame("commit", binding, p2));
   return { c1, c2, t: sha(frame("transcript", binding, c2, c1, p2, p1)) };
@@ -67,58 +92,63 @@ function derive(x: Buffer, t: Buffer) {
   };
 }
 
-function negativeCases(p1: Buffer, p2: Buffer, x: Buffer, c2: Buffer, confirm2: Buffer) {
+function negativeCases(
+  { origin, sid, p1, p2 }: { origin: string; sid: Buffer; p1: Buffer; p2: Buffer },
+  x: Buffer,
+  c2: Buffer,
+  confirm2: Buffer,
+) {
   const changedOpening = Buffer.from(p2);
   changedOpening[changedOpening.length - 1] = 0;
   const otherSid = Buffer.from(sid);
   otherSid[0] = 1;
   const swappedRole = Buffer.from(p2);
   swappedRole.write("D1", 4, "ascii");
-  const otherAttempt = transcript(otherSid, p1, p2);
+  const otherAttempt = transcript(origin, otherSid, p1, p2);
   const otherAttemptConfirm2 = derive(x, otherAttempt.t).confirm2;
   return {
     vector: {
       changedOpening: changedOpening.toString("hex"),
       swappedRole: swappedRole.toString("hex"),
-      swappedRoleCommit: transcript(sid, p1, swappedRole).c2.toString("hex"),
+      swappedRoleCommit: transcript(origin, sid, p1, swappedRole).c2.toString("hex"),
       otherSid: otherSid.toString("hex"),
       otherAttemptConfirm2: otherAttemptConfirm2.toString("hex"),
     },
     checks: {
-      changedOpeningRejected: !timingSafeEqual(transcript(sid, p1, changedOpening).c2, c2),
-      swappedRoleRejected: !swappedRole.subarray(4, 6).equals(Buffer.from("D2")),
+      changedOpeningRejected: !timingSafeEqual(transcript(origin, sid, p1, changedOpening).c2, c2),
       otherAttemptMacRejected: !timingSafeEqual(otherAttemptConfirm2, confirm2),
     },
   };
 }
 
-export function sasVector() {
-  const e1 = key(ephemeral1);
-  const e2 = key(ephemeral2);
-  const k1 = xOnly(key(device1));
-  const k2 = xOnly(key(device2));
-  const p1 = frame("D1", k1, xOnly(e1), nonce1, account);
-  const p2 = frame("D2", k2, xOnly(e2), nonce2);
-  const { c1, c2, t } = transcript(sid, p1, p2);
+function sasVector({ sidHex, ...inputs }: (typeof cases)[number]) {
+  const origin = new URL(inputs.sourceUrl).origin;
+  const sid = Buffer.from(sidHex, "hex");
+  const device1 = key(inputs.device1);
+  const device2 = key(inputs.device2);
+  const e1 = key(inputs.ephemeral1);
+  const e2 = key(inputs.ephemeral2);
+  const p1 = frame(
+    "D1",
+    xOnly(device1),
+    xOnly(e1),
+    Buffer.from(inputs.nonce1, "hex"),
+    inputs.account,
+  );
+  const p2 = frame("D2", xOnly(device2), xOnly(e2), Buffer.from(inputs.nonce2, "hex"));
+  const { c1, c2, t } = transcript(origin, sid, p1, p2);
   const evenPoint = (ecdh: ReturnType<typeof key>) =>
     Buffer.concat([Buffer.from([2]), xOnly(ecdh)]);
   const x1 = e1.computeSecret(evenPoint(e2));
   const x2 = e2.computeSecret(evenPoint(e1));
   const d1 = derive(x1, t);
   const d2 = derive(x2, t);
-  const negatives = negativeCases(p1, p2, x1, c2, d2.confirm2);
+  const negatives = negativeCases({ origin, sid, p1, p2 }, x1, c2, d2.confirm2);
   return {
     vector: {
-      sourceUrl,
+      ...inputs,
       origin,
       sid: sid.toString("hex"),
-      account,
-      device1,
-      device2,
-      ephemeral1,
-      ephemeral2,
-      nonce1: nonce1.toString("hex"),
-      nonce2: nonce2.toString("hex"),
       p1: p1.toString("hex"),
       p2: p2.toString("hex"),
       c1: c1.toString("hex"),
@@ -131,14 +161,28 @@ export function sasVector() {
       ...negatives.vector,
     },
     checks: {
-      peersMatch: timingSafeEqual(x1, x2) && timingSafeEqual(d1.p, d2.p),
-      oddY: e2.getPublicKey(undefined, "compressed")[0] === 3,
-      reflectedMacRejected: !timingSafeEqual(d1.confirm1, d2.confirm2),
+      peersMatch:
+        timingSafeEqual(x1, x2) &&
+        timingSafeEqual(d1.p, d2.p) &&
+        timingSafeEqual(d1.confirm1, d2.confirm1) &&
+        timingSafeEqual(d1.confirm2, d2.confirm2),
+      oddY: [device1, device2, e1, e2].map((k) => k.getPublicKey(undefined, "compressed")[0] === 3),
       ...negatives.checks,
     },
   };
 }
 
+export function sasFixtures() {
+  const results = cases.map((input) => sasVector(input));
+  return {
+    fixture: {
+      vectors: results.map(({ vector }) => vector),
+      browserOrigins: originInputs.map((input) => new URL(input).origin),
+    },
+    checks: results.map(({ checks }) => checks),
+  };
+}
+
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  process.stdout.write(`${JSON.stringify(sasVector().vector, null, 2)}\n`);
+  process.stdout.write(`${JSON.stringify(sasFixtures().fixture, null, 2)}\n`);
 }

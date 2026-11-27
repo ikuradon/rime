@@ -48,8 +48,13 @@ fn compare(v: &Vector) -> (SasAttempt, SasAttempt) {
 
 #[wasm_bindgen_test]
 fn sas_bindings_match_independent_vector() {
-  let v = Vector::load();
-  let (mut d1, mut d2) = compare(&v);
+  for v in Vector::all() {
+    check_vector(&v);
+  }
+}
+
+fn check_vector(v: &Vector) {
+  let (mut d1, mut d2) = compare(v);
   assert_eq!(d1.emoji_indices().unwrap().to_vec(), v.indices());
   assert_eq!(d2.emoji_indices().unwrap().to_vec(), v.indices());
   let mac1 = d1.confirm_local().unwrap();

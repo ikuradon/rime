@@ -8,7 +8,16 @@ pub(super) struct Vector(Value);
 
 impl Vector {
   pub(super) fn load() -> Self {
-    Self(serde_json::from_str(include_str!("sas-v1.json")).unwrap())
+    Self::all().into_iter().next().unwrap()
+  }
+
+  pub(super) fn all() -> Vec<Self> {
+    let mut fixture: Value = serde_json::from_str(include_str!("sas-v1.json")).unwrap();
+    serde_json::from_value::<Vec<Value>>(fixture["vectors"].take())
+      .unwrap()
+      .into_iter()
+      .map(Self)
+      .collect()
   }
 
   pub(super) fn text(&self, field: &str) -> &str {

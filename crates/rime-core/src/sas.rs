@@ -139,15 +139,52 @@ fn hash(fields: &[&[u8]]) -> [u8; 32] {
 }
 
 fn binding(origin: &str, sid: &[u8; 16]) -> Result<Zeroizing<Vec<u8>>> {
-  const ORIGIN: Error = Error::Sas("expected a canonical HTTPS origin");
-  if origin.len() > 1024 || !origin.is_ascii() {
-    return Err(ORIGIN);
-  }
-  let parsed = url::Url::parse(origin).map_err(|_| ORIGIN)?;
-  if parsed.scheme() != "https" || parsed.origin().ascii_serialization() != origin {
-    return Err(ORIGIN);
+  if !valid_origin(origin) {
+    return Err(Error::Sas("expected a canonical HTTPS origin"));
   }
   Ok(frame(&[DOMAIN, b"add-browser", origin.as_bytes(), sid]))
+}
+
+// The caller supplies its browser's serialized origin. Check the syntax
+// and bind the exact bytes, including the spelling of IPv6 literals.
+fn valid_origin(origin: &str) -> bool {
+  let Some(authority) = origin
+    .strip_prefix("https://")
+    .filter(|_| origin.len() <= 1024)
+  else {
+    return false;
+  };
+  let (host_ok, suffix) = if let Some(literal) = authority.strip_prefix('[') {
+    let Some((address, suffix)) = literal.split_once(']') else {
+      return false;
+    };
+    let address_ok = address.bytes().all(|c| lower_hex(c) || c == b':')
+      && address.parse::<std::net::Ipv6Addr>().is_ok();
+    (address_ok, suffix)
+  } else {
+    let (host, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+    let host_ok = host.split('.').all(|label| {
+      !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+          .bytes()
+          .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    });
+    (host_ok, suffix)
+  };
+  host_ok
+    && (suffix.is_empty()
+      || suffix.strip_prefix(':').is_some_and(|port| {
+        !port.is_empty()
+          && !port.starts_with('0')
+          && port.bytes().all(|c| c.is_ascii_digit())
+          && port.parse::<u16>().is_ok_and(|port| port != 443)
+      }))
+}
+
+fn lower_hex(c: u8) -> bool {
+  c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
 }
 
 fn take<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
@@ -183,10 +220,7 @@ impl Peer {
     take(&mut input, 32)?; // The commitment binds the nonce as raw bytes.
     let account = if side == Side::Source {
       let wire = take(&mut input, 64)?;
-      if !wire
-        .iter()
-        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
-      {
+      if !wire.iter().copied().all(lower_hex) {
         return Err(Error::Sas("account ID encoding"));
       }
       let mut account = [0; 32];

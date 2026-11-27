@@ -92,7 +92,12 @@ impl Vector {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn matches_independent_sas_vector_on_both_sides() {
-  let v = Vector::load();
+  for v in Vector::all() {
+    check_vector(&v);
+  }
+}
+
+fn check_vector(v: &Vector) {
   let (mut d1, mut d2) = v.compare();
   for attempt in [&d1, &d2] {
     assert_eq!(attempt.emoji_indices().unwrap().as_slice(), v.indices());
@@ -177,6 +182,90 @@ fn rejects_changed_opening_role_order_and_other_attempt() {
   let cancel = SasMessage::from_parts(v.sid(), SasKind::Cancel, &[]).unwrap();
   assert!(d2.receive(cancel).is_err());
   assert!(d2.receive(v.message(SasKind::Commit1, "c1")).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn rejects_reflected_commit_opening_and_confirmation_kind() {
+  let v = Vector::load();
+  let (mut d2, c2) = v.recipient();
+  let reflected_commit = SasMessage::from_parts(v.sid(), SasKind::Commit1, c2.value()).unwrap();
+  let p2 = d2.receive(reflected_commit).unwrap().unwrap();
+  assert!(SasMessage::from_parts(v.sid(), SasKind::Open1, p2.value()).is_err());
+  // Even past the length gate, the reflected opening matches the
+  // commitment but carries the wrong role and closes the attempt.
+  let reflected_open = SasMessage::outgoing(v.sid(), SasKind::Open1, p2.value());
+  assert!(matches!(
+    d2.receive(reflected_open),
+    Err(Error::Sas("opening role"))
+  ));
+  assert!(d2.confirm_local().is_err());
+
+  let (mut d1, _) = v.compare();
+  let mac1 = d1.confirm_local().unwrap();
+  assert!(matches!(
+    d1.receive(mac1),
+    Err(Error::Sas("wrong message role"))
+  ));
+  assert!(
+    d1.receive(v.message(SasKind::Confirm2, "confirm2"))
+      .is_err()
+  );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn validates_browser_origin_syntax_and_preserves_bytes() {
+  let fixture: serde_json::Value =
+    serde_json::from_str(include_str!("../../tests/fixtures/sas-v1.json")).unwrap();
+  let sid = Vector::load().sid();
+  for origin in fixture["browserOrigins"].as_array().unwrap() {
+    let origin = origin.as_str().unwrap();
+    assert!(binding(origin, &sid).is_ok(), "{origin}");
+  }
+
+  for origin in [
+    "http://example.test",
+    "HTTPS://example.test",
+    "https://EXAMPLE.test",
+    "https://example.test/",
+    "https://example.test/path",
+    "https://example.test?x=1",
+    "https://example.test#fragment",
+    "https://a@example.test",
+    " https://example.test",
+    "https://example.test ",
+    "https://exam ple.test",
+    "https://bücher.example",
+    "https://",
+    "https://-example.test",
+    "https://example-.test",
+    "https://example..test",
+    "https://example.test.",
+    "https://example_test",
+    "https://example.test:",
+    "https://example.test:0",
+    "https://example.test:0444",
+    "https://example.test:443",
+    "https://example.test:65536",
+    "https://example.test:+1",
+    "https://example.test:abc",
+    "https://2001:db8::1",
+    "https://[2001:DB8::1]",
+    "https://[::ffff:192.0.2.1]",
+    "https://[fe80::1%25eth0]",
+    "https://[2001::db8::1]",
+    "https://[::1",
+    "https://[::1]extra",
+    "https://[::1]:443",
+  ] {
+    assert!(binding(origin, &sid).is_err(), "{origin}");
+  }
+  assert!(binding("https://[::]", &sid).is_ok());
+  assert!(binding(&format!("https://{}", "a".repeat(1025)), &sid).is_err());
+  let compressed = binding("https://[::1]", &sid).unwrap();
+  let expanded = binding("https://[0:0:0:0:0:0:0:1]", &sid).unwrap();
+  assert_ne!(*compressed, *expanded);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
