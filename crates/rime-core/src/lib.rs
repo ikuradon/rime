@@ -42,6 +42,7 @@ pub mod nip46;
 pub mod persist;
 mod point;
 pub mod reshare;
+pub mod sas;
 mod share;
 pub mod sign;
 pub mod storage_check;

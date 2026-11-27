@@ -15,6 +15,7 @@ mod enrollment;
 mod jobs;
 mod nip46;
 mod pairing;
+mod sas;
 mod sync;
 
 use js_sys::{JSON, Uint8Array};

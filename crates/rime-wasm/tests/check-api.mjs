@@ -29,6 +29,10 @@ test("only the reviewed handle methods cross the JS boundary", () => {
     Provisional: ["content", "create", "jobId", "originSeq"],
     RecoveryGrant: ["fromBytes", "toBytes"],
     ReshareResult: ["forNewDevice", "forServer"],
+    SasAttempt: ["acceptSource", "confirmLocal", "emojiIndices", "finish", "receive", "startRecipient"],
+    SasMessage: ["kind", "sid", "value"],
+    SasRecipient: ["openBundle"],
+    SasSource: ["recipientKey", "sealBundle"],
     SealedCheckpoint: ["anchor", "parts", "publish", "takeKeys", "wraps"],
     SignerConversationKey: ["purpose"],
     SigningRound: ["aggregateEvent", "commit", "commitment", "signEvent"],
@@ -98,6 +102,33 @@ test("array inputs retain their element types in the generated declarations", ()
   assert.match(declarations, /knownSharesDigest\(known_shares: string\[\]\): string;/);
   assert.match(declarations, /reshareContext\([^\n]+known_shares: string\[\]\)/);
   assert.match(declarations, /reshareStart\([^\n]+known_shares: string\[\]\)/);
+});
+
+test("SAS bindings expose the authenticated A/B handles after both confirmations", async () => {
+  const { initSync, DeviceKey, SasAttempt, SasRecipient, SasSource } = await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  const origin = "https://pairing.example:8443";
+  const account = "ab".repeat(32);
+  const key1 = DeviceKey.generate();
+  const key2 = DeviceKey.generate();
+  const [d2, c2] = SasAttempt.startRecipient(key2, origin);
+  const [d1, c1] = SasAttempt.acceptSource(key1, origin, c2.sid, account, c2.value);
+  const pass = (to, message) => to.receive(message.sid, message.kind, message.value);
+
+  const p2 = pass(d2, c1);
+  const p1 = pass(d1, p2);
+  assert.equal(pass(d2, p1), undefined);
+  assert.deepEqual(d1.emojiIndices(), d2.emojiIndices());
+  const mac1 = d1.confirmLocal();
+  assert.equal(pass(d2, mac1), undefined);
+  const mac2 = d2.confirmLocal();
+  assert.equal(pass(d1, mac2), undefined);
+  const source = d1.finish();
+  const recipient = d2.finish();
+  assert.ok(source instanceof SasSource);
+  assert.ok(recipient instanceof SasRecipient);
+  assert.equal(source.recipientKey, key2.publicKey);
+  for (const handle of [c2, c1, p2, p1, mac1, mac2, source, recipient, key1, key2]) handle.free();
 });
 
 test("NIP-46 wasm uses the same event ID as nostr-tools", async () => {

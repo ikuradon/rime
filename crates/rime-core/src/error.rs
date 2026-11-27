@@ -62,6 +62,9 @@ pub enum Error {
   /// content is not what the receiver expected.
   #[error("sealed box: {0}")]
   Channel(&'static str),
+  /// A SAS attempt, message or state transition was rejected.
+  #[error("SAS: {0}")]
+  Sas(&'static str),
   /// The permission log's cryptography refused a record, a checkpoint or
   /// a key wrap.
   #[error("permission log: {0}")]

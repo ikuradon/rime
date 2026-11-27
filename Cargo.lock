@@ -2028,6 +2028,7 @@ dependencies = [
  "sha2",
  "subtle",
  "thiserror 2.0.21",
+ "url",
  "wasm-bindgen-test",
  "zeroize",
 ]
