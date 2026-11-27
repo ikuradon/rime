@@ -19,6 +19,7 @@ use super::{
 const QUEUE_FULL: &str = "rate-limited: signer request queue is full";
 pub(super) const DUPLICATE: &str = "duplicate: signer request already accepted";
 const GLOBAL_RATE: &str = "rate-limited: relay signer request rate exceeded";
+const LOGIN_BURST: u32 = 4;
 
 /// A verified kind 24133 request addressed to a local signer.
 ///
@@ -45,7 +46,7 @@ pub(super) struct Inbox {
 struct RequestState {
   clock: ReplayClock,
   global_rate: TokenBucket,
-  unknown_rate: FairRate<IpAddr>,
+  unknown_rate: FairRate<Source>,
   known_rate: FairRate<PublicKey>,
   known_demand: HashMap<PublicKey, Shares<PublicKey>>,
   expirations: BTreeMap<(u64, EventId), Origin>,
@@ -56,9 +57,14 @@ struct RequestState {
   sources: HashMap<Origin, SourceBudget>,
 }
 
-// Unknown senders share a physical source limit. An authenticated known
-// sender uses its B's source budget, including on a shared relay or NAT.
-type Origin = (Option<PublicKey>, IpAddr);
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum Source {
+  Ip(IpAddr),
+  External { url: Arc<str>, signer: PublicKey },
+}
+
+// Known clients retain the per-account physical source limits.
+type Origin = (Option<PublicKey>, Source);
 
 struct ReplayClock {
   unix: Duration,
@@ -185,8 +191,19 @@ impl Inbox {
       .known_clients
       .as_ref()
       .is_some_and(|clients| clients.is_known(&signer, &event.pubkey));
+    let source = match &relay {
+      RelayRef::External(url) if !known => Source::External {
+        url: Arc::from(url.as_str()),
+        signer,
+      },
+      _ => Source::Ip(source),
+    };
     let origin = (known.then_some(signer), source);
     let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let origin = state
+      .replay_counts
+      .get_key_value(&origin)
+      .map_or(origin, |(active, _)| active.clone());
     let instant = Instant::now();
     let now = state.clock.now(instant, Timestamp::now().as_secs());
     let created_at = event.created_at.as_secs();
@@ -200,32 +217,37 @@ impl Inbox {
     if state.expirations.contains_key(&expiration) {
       return Err(DUPLICATE);
     }
-    state.check_replay_room(config, origin)?;
+    state.check_replay_room(config, &origin)?;
 
     let permit = self.sender.try_reserve().map_err(|error| match error {
       mpsc::error::TrySendError::Full(()) => QUEUE_FULL,
       mpsc::error::TrySendError::Closed(()) => "error: signer request handler is unavailable",
     })?;
     let capacity = self.sender.max_capacity();
-    state.check_outstanding(capacity, self.known_clients.is_some(), origin, event.pubkey)?;
+    state.check_outstanding(
+      capacity,
+      self.known_clients.is_some(),
+      &origin,
+      event.pubkey,
+    )?;
     let rate = config.signer_requests_per_second;
     let global = config.signer_requests_total_per_second;
-    state.check_sender(rate, origin, event.pubkey, instant)?;
+    state.check_sender(rate, &origin, event.pubkey, instant)?;
     if !state.global_rate.available(instant, global, global)
-      || !state.take_share(origin, event.pubkey, instant)
+      || !state.take_share(&origin, event.pubkey, instant)
     {
       return Err(GLOBAL_RATE);
     }
     state.global_rate.take(instant, global);
-    state.charge_sender(rate, origin, event.pubkey, instant);
+    state.charge_sender(rate, &origin, event.pubkey, instant);
 
     let slot = Arc::new(());
     state.outstanding.push(Outstanding {
       author: event.pubkey,
-      origin,
+      origin: origin.clone(),
       slot: Arc::downgrade(&slot),
     });
-    state.expirations.insert(expiration, origin);
+    state.expirations.insert(expiration, origin.clone());
     *state.replay_counts.entry(origin).or_default() += 1;
     permit.send(RelayRequest {
       signer,
@@ -238,13 +260,13 @@ impl Inbox {
 }
 
 impl RequestState {
-  fn check_replay_room(&self, config: &RelayConfig, source: Origin) -> Result<(), &'static str> {
+  fn check_replay_room(&self, config: &RelayConfig, source: &Origin) -> Result<(), &'static str> {
     let capacity = config.signer_replay_capacity;
     let used = self.expirations.len();
     if used >= capacity {
       return Err("rate-limited: signer replay cache is full");
     }
-    let from_source = self.replay_counts.get(&source).copied().unwrap_or_default();
+    let from_source = self.replay_counts.get(source).copied().unwrap_or_default();
     if from_source >= config.signer_replay_capacity_per_source {
       return Err("rate-limited: signer replay cache is full for this source");
     }
@@ -261,11 +283,14 @@ impl RequestState {
   }
 
   fn expire(&mut self, now: u64) {
-    while let Some((&(expiry, _), &source)) = self.expirations.first_key_value() {
-      if expiry >= now {
+    while self
+      .expirations
+      .first_key_value()
+      .is_some_and(|(&(expiry, _), _)| expiry < now)
+    {
+      let Some((_, source)) = self.expirations.pop_first() else {
         break;
-      }
-      self.expirations.pop_first();
+      };
       if let Entry::Occupied(mut count) = self.replay_counts.entry(source) {
         *count.get_mut() -= 1;
         if *count.get() == 0 {
@@ -279,7 +304,7 @@ impl RequestState {
     &mut self,
     capacity: usize,
     reserve_for_known: bool,
-    origin: Origin,
+    origin: &Origin,
     author: PublicKey,
   ) -> Result<(), &'static str> {
     self
@@ -296,7 +321,7 @@ impl RequestState {
     let source_in_flight = self
       .outstanding
       .iter()
-      .filter(|request| request.origin == origin)
+      .filter(|request| &request.origin == origin)
       .count();
     let author_share = capacity / if origin.0.is_some() { 8 } else { 4 };
     if author_in_flight >= author_share.max(1) || source_in_flight >= (capacity / 2).max(1) {
@@ -330,7 +355,7 @@ impl RequestState {
   fn check_sender(
     &mut self,
     rate: u32,
-    origin: Origin,
+    origin: &Origin,
     author: PublicKey,
     now: Instant,
   ) -> Result<(), &'static str> {
@@ -354,7 +379,7 @@ impl RequestState {
       .is_some_and(|bucket| !bucket.available(now, rate, author_burst))
       || self
         .sources
-        .get_mut(&origin)
+        .get_mut(origin)
         .is_some_and(|budget| !budget.allows(&author, source_rate, source_burst, now))
     {
       return Err("rate-limited: too many signer requests from sender");
@@ -362,7 +387,7 @@ impl RequestState {
     Ok(())
   }
 
-  fn charge_sender(&mut self, rate: u32, origin: Origin, author: PublicKey, now: Instant) {
+  fn charge_sender(&mut self, rate: u32, origin: &Origin, author: PublicKey, now: Instant) {
     let (author_burst, source_rate, source_burst) = sender_limits(rate);
     self
       .authors
@@ -371,7 +396,7 @@ impl RequestState {
       .take_with_burst(now, rate, author_burst);
     self
       .sources
-      .entry(origin)
+      .entry(origin.clone())
       .or_insert_with(|| SourceBudget {
         total: TokenBucket::with_burst(now, source_burst),
         known_clients: origin.0.map(|_| Shares::new(now)),
@@ -379,23 +404,24 @@ impl RequestState {
       .charge(author, source_rate, source_burst, now);
   }
 
-  fn take_share(&mut self, origin: Origin, author: PublicKey, now: Instant) -> bool {
+  fn take_share(&mut self, origin: &Origin, author: PublicKey, now: Instant) -> bool {
     let Some(signer) = origin.0 else {
-      return self.unknown_rate.take(origin.1, now);
+      return self.unknown_rate.take(origin.1.clone(), now);
     };
     let account_budget = self.known_rate.share(&signer, now);
     let demand = self.known_demand.get_mut(&signer);
-    let client_budget = if let Some(clients) = demand {
+    let (client_budget, client_has_share) = if let Some(clients) = demand {
       clients.prune(now);
       let budget = clients.share(&author, account_budget);
-      if !clients.allows(&author, budget, 1, now) {
-        return false;
-      }
-      budget
+      (budget, clients.allows(&author, budget, 1, now))
     } else {
-      account_budget.split(1)
+      (account_budget.split(1), true)
     };
-    if !self.known_rate.take(signer, now) {
+    let login_shortfall = client_budget.burst_shortfall(LOGIN_BURST);
+    if !self
+      .known_rate
+      .take_with_slack(signer, client_has_share, login_shortfall, now)
+    {
       return false;
     }
     self
@@ -757,6 +783,113 @@ mod tests {
   }
 
   #[tokio::test(start_paused = true)]
+  async fn unknown_external_senders_share_only_their_relay_url_and_signer_budget() {
+    let config = RelayConfig {
+      signer_requests_per_second: 1,
+      ..RelayConfig::default()
+    };
+    let (sender, mut receiver) = mpsc::channel(64);
+    let inbox = Inbox::new(sender, &config, Some(Arc::new(Known::new([]))));
+    let relay_ip = IpAddr::from([192, 0, 2, 1]);
+    let other_relay_ip = IpAddr::from([192, 0, 2, 2]);
+    let a = Keys::generate().public_key();
+    let b = Keys::generate().public_key();
+    let submit = |ip, url: &str, signer| {
+      let event = request(&Keys::generate(), signer, Timestamp::now(), "pairing");
+      inbox.try_enqueue(&config, ip, signer, &event, RelayRef::External(url.into()))
+    };
+    let relay = "wss://relay.test";
+    for _ in 0..2 {
+      submit(relay_ip, relay, a).unwrap();
+      assert_eq!(receiver.try_recv().unwrap().signer, a);
+    }
+    assert_eq!(
+      submit(other_relay_ip, relay, a),
+      Err("rate-limited: too many signer requests from sender")
+    );
+    submit(relay_ip, relay, b).unwrap();
+    assert_eq!(receiver.try_recv().unwrap().signer, b);
+    submit(relay_ip, "wss://other.test", a).unwrap();
+    assert_eq!(receiver.try_recv().unwrap().signer, a);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn four_login_requests_fit_with_64_or_128_recently_active_known_accounts() {
+    for count in [64, 128] {
+      assert_login_bursts_fit(count, None).await;
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn four_login_requests_fit_while_another_client_of_the_same_signer_is_active() {
+    for count in [128, 64] {
+      let sibling = Keys::generate();
+      assert_login_bursts_fit(count, Some(&sibling)).await;
+    }
+  }
+
+  async fn assert_login_bursts_fit(count: usize, sibling: Option<&Keys>) {
+    let config = RelayConfig::default();
+    let timestamp = Timestamp::now();
+    let ip = IpAddr::from([192, 0, 2, 1]);
+    let accounts: Vec<_> = (0..count)
+      .map(|_| (Keys::generate().public_key(), Keys::generate()))
+      .collect();
+    let (signer, client) = &accounts[0];
+    let known = Known::new(
+      accounts
+        .iter()
+        .map(|(b, c)| (*b, c.public_key()))
+        .chain(sibling.map(|c| (*signer, c.public_key()))),
+    );
+    let (sender, mut receiver) = mpsc::channel(64);
+    let inbox = Inbox::new(sender, &config, Some(Arc::new(known)));
+    for round in 0..20 {
+      for (b, c) in &accounts[1..] {
+        let event = request(c, *b, timestamp, &round.to_string());
+        inbox
+          .enqueue(&config, ip, *b, &event, RelayRef::BuiltIn)
+          .unwrap();
+        assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+      }
+      let steady = sibling.map(|c| request(c, *signer, timestamp, &format!("steady {round}")));
+      if let Some(event) = &steady
+        && round % 2 == 0
+      {
+        inbox
+          .enqueue(&config, ip, *signer, event, RelayRef::BuiltIn)
+          .unwrap();
+        assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+      }
+      let mut batch = Vec::new();
+      for index in 0..4 {
+        let event = request(client, *signer, timestamp, &format!("{round}/{index}"));
+        let admitted = inbox.enqueue(&config, ip, *signer, &event, RelayRef::BuiltIn);
+        assert_eq!(
+          admitted,
+          Ok(()),
+          "{count} accounts, round {round}, request {index}"
+        );
+        let admitted = receiver.try_recv().unwrap();
+        assert_eq!(admitted.event.id, event.id);
+        batch.push(admitted);
+      }
+      if let Some(event) = &steady
+        && round % 2 != 0
+      {
+        inbox
+          .enqueue(&config, ip, *signer, event, RelayRef::BuiltIn)
+          .unwrap();
+        assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+      }
+      // Exercise the documented queue capacity while the first four
+      // requests are still being processed, then return their slots.
+      drop(batch);
+      tokio::time::advance(Duration::from_secs(1)).await;
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
   async fn known_client_survives_reviewed_connection_churn_and_source_pressure() {
     // Model the review's 8 and 64 rotating connections, and the source count
     // needed to exhaust the old shared bucket. Drive the real connection and
@@ -776,9 +909,11 @@ mod tests {
       let (_legitimate, _queues) = connections.connect(client_ip, &config).unwrap();
       let attack_keys: Vec<_> = (0..128).map(|_| Keys::generate()).collect();
       let timestamp = Timestamp::now();
-      let mut denied = 0;
+      let mut ticks_limited = 0;
       let mut admitted = 0;
+      let mut known_admitted = 0;
       for tick in 0..10_u16 {
+        let mut unknown_limited = false;
         for start in (0..128).step_by(usize::from(slots)) {
           let active: Vec<_> = (start..start + slots)
             .map(|prefix| {
@@ -802,22 +937,43 @@ mod tests {
                   assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
                   admitted += 1;
                 }
-                Err(GLOBAL_RATE | "rate-limited: too many signer requests from sender") => {
-                  denied += 1;
-                }
+                Err(GLOBAL_RATE) => unknown_limited = true,
+                Err("rate-limited: too many signer requests from sender") => {}
                 Err(reason) => panic!("{reason}"),
               }
             }
           }
+          if start + slots == 128 && tick % 2 == 0 {
+            let batch: Vec<_> = (0..4)
+              .map(|index| {
+                let legit = request(
+                  &client,
+                  signer,
+                  timestamp,
+                  &format!("legitimate {tick}/{index}"),
+                );
+                assert_eq!(
+                  inbox.try_enqueue(&config, client_ip, signer, &legit, RelayRef::BuiltIn),
+                  Ok(()),
+                  "{slots} connections, tick {tick}, request {index}"
+                );
+                let accepted = receiver.try_recv().unwrap();
+                assert_eq!(accepted.event.id, legit.id);
+                accepted
+              })
+              .collect();
+            known_admitted += batch.len();
+          }
         }
-        let legit = request(&client, signer, timestamp, &format!("legitimate {tick}"));
-        inbox
-          .try_enqueue(&config, client_ip, signer, &legit, RelayRef::BuiltIn)
-          .unwrap();
-        assert_eq!(receiver.try_recv().unwrap().event.id, legit.id);
+        ticks_limited += usize::from(unknown_limited);
         tokio::time::advance(Duration::from_millis(500)).await;
       }
-      assert!(denied > 0 && admitted > 512);
+      assert!(
+        ticks_limited >= 9,
+        "{slots} connections: {ticks_limited} saturated ticks"
+      );
+      assert!(admitted > 512);
+      assert_eq!(known_admitted, 20);
     }
   }
 
@@ -872,6 +1028,58 @@ mod tests {
       submit(&clients[7], b, "beyond the unknown source share"),
       Err(GLOBAL_RATE)
     );
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn sequential_known_clients_keep_their_share_with_sixty_four_active_accounts() {
+    let config = RelayConfig::default();
+    let signer = Keys::generate().public_key();
+    let clients: Vec<_> = (0..7).map(|_| Keys::generate()).collect();
+    let others: Vec<_> = (0..63)
+      .map(|_| (Keys::generate().public_key(), Keys::generate()))
+      .collect();
+    let known = others
+      .iter()
+      .map(|(b, c)| (*b, c.public_key()))
+      .chain(clients.iter().map(|c| (signer, c.public_key())));
+    let (sender, mut receiver) = mpsc::channel(64);
+    let inbox = Inbox::new(sender, &config, Some(Arc::new(Known::new(known))));
+    let timestamp = Timestamp::now();
+    let ip = IpAddr::from([192, 0, 2, 1]);
+    let mut counts = [0; 7];
+    for tick in 0..20 {
+      for (b, c) in &others {
+        let event = request(c, *b, timestamp, &tick.to_string());
+        inbox
+          .try_enqueue(&config, ip, *b, &event, RelayRef::BuiltIn)
+          .unwrap();
+        assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+      }
+      for (client, total) in clients.iter().zip(&mut counts) {
+        for number in 0..8 {
+          let event = request(client, signer, timestamp, &format!("{tick}/{number}"));
+          match inbox.try_enqueue(&config, ip, signer, &event, RelayRef::BuiltIn) {
+            Ok(()) => {
+              assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+              *total += 1;
+            }
+            Err(GLOBAL_RATE | "rate-limited: too many signer requests from sender") => {}
+            Err(reason) => panic!("{reason}"),
+          }
+        }
+      }
+      tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    // Protect the least-served clients. For every size of cohort, their
+    // combined admissions must match or exceed the base (235fd34).
+    counts.sort_unstable();
+    let baseline = [18, 18, 18, 19, 21, 23, 23];
+    for size in 1..=counts.len() {
+      assert!(
+        counts[..size].iter().sum::<usize>() >= baseline[..size].iter().sum::<usize>(),
+        "{size} least-served clients: {counts:?}"
+      );
+    }
   }
 
   #[tokio::test(start_paused = true)]

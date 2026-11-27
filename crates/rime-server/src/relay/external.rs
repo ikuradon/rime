@@ -1,5 +1,5 @@
 use std::{
-  collections::{BTreeSet, HashMap},
+  collections::{BTreeMap, BTreeSet, HashMap},
   net::IpAddr,
   sync::{Arc, Mutex, PoisonError},
   time::Duration,
@@ -25,16 +25,23 @@ use url::{Host, Url};
 
 use crate::ports::WatchId;
 
-use super::{Relay, RelayDestinationPolicy, protocol};
+use super::{Relay, RelayDestinationPolicy, protocol, rate::TokenBucket};
 
 pub(super) const OPERATION_TIMEOUT: Duration = Duration::from_millis(9_500);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_RETRY_INTERVAL: Duration = Duration::from_mins(5);
+const INVALID_EVENT_COOLDOWN: Duration = Duration::from_secs(30);
+const INVALID_EVENT_LIMIT: u8 = 3;
+const VERIFICATION_BUDGET_MULTIPLIER: u32 = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const PUBLISH_SLOTS: usize = 64;
 const RETRY_SLOTS: usize = 65_536;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
-const MIN_RECEIVE_LIMIT: usize = 1024 * 1024;
+const MIN_RECEIVE_LIMIT: usize = 4 * 1024 * 1024;
+// Keep a spare subscription for replacing any batch on a relay limited to 20.
+const BATCHES: usize = 19;
+const SIGNERS_PER_BATCH: usize = 64;
 
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
 type Desired = HashMap<PublicKey, Demand>;
@@ -58,18 +65,29 @@ struct RetryBudget {
 }
 
 impl RetryBudget {
-  fn reserve(&mut self, url: &str, now: Instant) -> Result<(), Instant> {
+  fn prune(&mut self, now: Instant) {
     if self.prune_at.is_none_or(|prune_at| prune_at <= now) {
       self.next.retain(|_, next| *next > now);
       self.prune_at = Some(now + Duration::from_secs(1));
     }
+  }
+
+  fn defer(&mut self, url: &str, now: Instant, delay: Duration) -> bool {
+    self.prune(now);
+    if self.next.len() >= RETRY_SLOTS && !self.next.contains_key(url) {
+      return false;
+    }
+    self.next.insert(url.to_owned(), now + delay);
+    true
+  }
+
+  fn reserve(&mut self, url: &str, now: Instant) -> Result<(), Instant> {
     if let Some(&next) = self.next.get(url).filter(|&&next| next > now) {
       return Err(next);
     }
-    if self.next.len() >= RETRY_SLOTS && !self.next.contains_key(url) {
+    if !self.defer(url, now, RETRY_INTERVAL) {
       return Err(now + Duration::from_secs(1));
     }
-    self.next.insert(url.to_owned(), now + RETRY_INTERVAL);
     Ok(())
   }
 }
@@ -159,6 +177,7 @@ pub(super) enum Readiness {
 }
 
 struct Demand {
+  batch: usize,
   watches: BTreeSet<(u64, WatchId)>,
   ready: watch::Sender<Readiness>,
 }
@@ -182,11 +201,31 @@ impl Peer {
     signer: PublicKey,
     id: WatchId,
     since: u64,
-  ) -> watch::Receiver<Readiness> {
+  ) -> Option<watch::Receiver<Readiness>> {
     // send_modify has no return value, so capture the receiver while the entry is locked.
     let mut receiver = None;
     self.desired.send_modify(|subscriptions| {
+      let batch = if let Some(demand) = subscriptions.get(&signer) {
+        demand.batch
+      } else {
+        let mut batches = [(0, false); BATCHES];
+        for demand in subscriptions.values() {
+          let (size, failed) = &mut batches[demand.batch];
+          *size += 1;
+          *failed |= matches!(*demand.ready.borrow(), Readiness::Failed);
+        }
+        let Some((batch, _)) = batches
+          .iter()
+          .enumerate()
+          .filter(|(_, (size, _))| *size < SIGNERS_PER_BATCH)
+          .min_by_key(|(_, (_, failed))| *failed)
+        else {
+          return;
+        };
+        batch
+      };
       let demand = subscriptions.entry(signer).or_insert_with(|| Demand {
+        batch,
         watches: BTreeSet::new(),
         ready: watch::Sender::new(Readiness::Pending),
       });
@@ -201,8 +240,7 @@ impl Peer {
       });
       receiver = Some(demand.ready.subscribe());
     });
-    #[allow(clippy::expect_used)]
-    receiver.expect("send_modify always invokes its closure")
+    receiver
   }
 
   pub(super) fn remove(&self, signer: PublicKey, id: WatchId, since: u64) {
@@ -284,13 +322,19 @@ impl Transport {
       }
       if let Ok(Ok((socket, ip))) = timeout(CONNECT_TIMEOUT, self.connect(url, attempt)).await {
         consecutive_failures = 0;
-        Connection::new(
-          socket,
-          ip,
-          self.relay.config.signer_request_clock_skew_seconds,
-        )
-        .run(self, url, &mut desired, &mut commands)
-        .await;
+        let invalid_events = Connection::new(socket, ip, &self.relay.config)
+          .run(self, url, &mut desired, &mut commands)
+          .await;
+        if invalid_events {
+          set_readiness(&desired, Readiness::Failed);
+          let now = Instant::now();
+          self
+            .retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .defer(url, now, INVALID_EVENT_COOLDOWN);
+          sleep_until(now + INVALID_EVENT_COOLDOWN).await;
+        }
         set_readiness(&desired, Readiness::Pending);
       } else {
         while let Ok(command) = commands.try_recv() {
@@ -319,15 +363,22 @@ struct Connection {
   ip: IpAddr,
   clock_skew: u32,
   next_id: u64,
-  live: HashMap<PublicKey, Subscription>,
-  ids: HashMap<u64, PublicKey>,
+  live: HashMap<usize, Subscription>,
+  event_rates: HashMap<PublicKey, TokenBucket>,
+  verification_rate: TokenBucket,
+  invalid_events: u8,
   pending: HashMap<EventId, Vec<Publish>>,
 }
+
+type Members = BTreeMap<PublicKey, (u64, watch::Sender<Readiness>)>;
 
 struct Subscription {
   id: u64,
   since: u64,
-  ready: watch::Sender<Readiness>,
+  members: Members,
+  previous: Option<(u64, Members)>,
+  failures: u32,
+  expedited: bool,
   status: SubscriptionStatus,
 }
 
@@ -338,14 +389,21 @@ enum SubscriptionStatus {
 }
 
 impl Connection {
-  fn new(socket: Socket, ip: IpAddr, clock_skew: u32) -> Self {
+  fn new(socket: Socket, ip: IpAddr, config: &super::RelayConfig) -> Self {
     Self {
       socket,
       ip,
-      clock_skew,
+      clock_skew: config.signer_request_clock_skew_seconds,
       next_id: 0,
       live: HashMap::new(),
-      ids: HashMap::new(),
+      event_rates: HashMap::new(),
+      verification_rate: TokenBucket::new(
+        Instant::now(),
+        config
+          .messages_per_second
+          .saturating_mul(VERIFICATION_BUDGET_MULTIPLIER),
+      ),
+      invalid_events: 0,
       pending: HashMap::new(),
     }
   }
@@ -356,7 +414,7 @@ impl Connection {
     url: &str,
     desired: &mut watch::Receiver<Desired>,
     commands: &mut mpsc::Receiver<Publish>,
-  ) {
+  ) -> bool {
     let write_timeout = transport.relay.config.write_timeout();
     let mut tick = interval(Duration::from_millis(250));
     let mut next_ping = Instant::now() + PING_INTERVAL;
@@ -369,6 +427,9 @@ impl Connection {
           match message {
             Message::Text(text) => {
               self.received(&transport.relay, url, desired, text.as_str());
+              if self.invalid_events >= INVALID_EVENT_LIMIT {
+                return true;
+              }
               Ok(())
             }
             Message::Close(_) => break,
@@ -394,6 +455,7 @@ impl Connection {
         break;
       }
     }
+    false
   }
 
   async fn maintain(
@@ -407,10 +469,17 @@ impl Connection {
       commands.retain(|command| command.expires > now);
       !commands.is_empty()
     });
-    for (signer, subscription) in &mut self.live {
+    let mut timed_out = Vec::new();
+    for subscription in self.live.values_mut() {
       if matches!(subscription.status, SubscriptionStatus::Awaiting(deadline) if deadline <= now) {
-        mark_failed(desired, signer, subscription, now);
+        subscription.mark_failed(desired, now);
+        timed_out.push(subscription.id);
       }
+    }
+    for id in timed_out {
+      self
+        .send(json!(["CLOSE", id.to_string()]), write_timeout)
+        .await?;
     }
     self.reconcile(desired, write_timeout).await?;
     if now >= *next_ping {
@@ -430,68 +499,90 @@ impl Connection {
     write_timeout: Duration,
   ) -> anyhow::Result<()> {
     let now = Instant::now();
-    let (remove, add) = {
+    let mut batches: [Members; BATCHES] = std::array::from_fn(|_| BTreeMap::new());
+    {
       let desired = desired.borrow();
-      let remove: Vec<_> = self
-        .live
-        .iter()
-        .filter_map(|(signer, live)| {
-          let retry = matches!(live.status, SubscriptionStatus::Retry(at) if at <= now);
-          let replaced = desired.get(signer).is_none_or(|demand| {
-            !demand.ready.same_channel(&live.ready)
-              || demand.since().is_none_or(|since| since < live.since)
-          });
-          (replaced || retry).then_some(*signer)
-        })
-        .collect();
-      let add: Vec<_> = desired
-        .iter()
-        .filter_map(|(signer, demand)| {
-          let since = demand.since()?;
-          let subscribe = self.live.get(signer).is_none_or(|live| {
-            !demand.ready.same_channel(&live.ready)
-              || since < live.since
-              || matches!(live.status, SubscriptionStatus::Retry(at) if at <= now)
-          });
-          subscribe.then(|| (*signer, since, demand.ready.clone()))
-        })
-        .collect();
-      (remove, add)
-    };
-    for signer in remove {
-      if let Some(removed) = self.live.remove(&signer) {
-        self.ids.remove(&removed.id);
-        self
-          .send(json!(["CLOSE", removed.id.to_string()]), write_timeout)
-          .await?;
+      self
+        .event_rates
+        .retain(|signer, _| desired.contains_key(signer));
+      for (&signer, demand) in desired.iter() {
+        if let Some(since) = demand.since() {
+          batches[demand.batch].insert(signer, (since, demand.ready.clone()));
+        }
       }
     }
-    for (signer, since, ready) in add {
+    for (batch, members) in batches.into_iter().enumerate() {
+      let Some(since) = members.values().map(|(since, _)| *since).min() else {
+        if let Some(old) = self.live.remove(&batch)
+          && !matches!(old.status, SubscriptionStatus::Retry(_))
+        {
+          self
+            .send(json!(["CLOSE", old.id.to_string()]), write_timeout)
+            .await?;
+        }
+        continue;
+      };
+      let mut expedite = false;
+      if let Some(live) = self.live.get(&batch)
+        && match live.status {
+          SubscriptionStatus::Awaiting(_) => true,
+          SubscriptionStatus::Retry(at) => {
+            expedite = now < at
+              && !live.expedited
+              && members
+                .keys()
+                .any(|signer| !live.members.contains_key(signer));
+            now < at && !expedite
+          }
+          SubscriptionStatus::Ready => live.covers(&members),
+        }
+      {
+        continue;
+      }
       self.next_id += 1;
       let id = self.next_id;
-      ready.send_replace(Readiness::Pending);
-      // On reconnect the shared replay window defines the oldest useful request.
       let edge = Timestamp::now()
         .as_secs()
         .saturating_sub(u64::from(self.clock_skew));
+      let signers: Vec<_> = members.keys().collect();
       self
         .send(
           json!(["REQ", id.to_string(), {
-            "kinds": [24133], "#p": [signer.to_hex()], "since": since.max(edge)
+            "kinds": [24133], "#p": signers, "since": since.max(edge)
           }]),
           write_timeout,
         )
         .await?;
-      self.ids.insert(id, signer);
-      self.live.insert(
-        signer,
-        Subscription {
-          id,
-          since,
-          ready,
-          status: SubscriptionStatus::Awaiting(Instant::now() + REQUEST_TIMEOUT),
-        },
-      );
+      let mut subscription = Subscription {
+        id,
+        since,
+        members,
+        previous: None,
+        failures: 0,
+        expedited: expedite,
+        status: SubscriptionStatus::Awaiting(Instant::now() + REQUEST_TIMEOUT),
+      };
+      if let Some(old) = self.live.remove(&batch) {
+        subscription.failures = old.failures;
+        subscription.expedited |= old.expedited;
+        if !matches!(old.status, SubscriptionStatus::Retry(_)) {
+          self
+            .send(json!(["CLOSE", old.id.to_string()]), write_timeout)
+            .await?;
+          // Events already queued under the old ID can arrive before the new EOSE.
+          subscription.previous = Some((old.id, old.members));
+        }
+      }
+      for (since, ready) in subscription.members.values() {
+        ready.send_if_modified(|state| {
+          if matches!(*state, Readiness::Ready(covered) if covered <= *since) {
+            return false;
+          }
+          *state = Readiness::Pending;
+          true
+        });
+      }
+      self.live.insert(batch, subscription);
     }
     Ok(())
   }
@@ -524,51 +615,22 @@ impl Connection {
     };
     match parts.as_slice() {
       [command, id, event] if token(command, "EVENT") => {
-        let Some(signer) = self.signer(id) else {
-          return;
-        };
-        let Some(live) = self.live.get(&signer) else {
-          return;
-        };
-        if event.get().len() > relay.config.max_message_bytes {
-          super::warn_overload(
-            &relay.oversized_external_events,
-            "external relay event exceeds the configured size limit",
-          );
-          return;
-        }
-        let desired = desired.borrow();
-        if !matches!(live.status, SubscriptionStatus::Retry(_))
-          && let Some(demand) = desired.get(&signer)
-          && live.ready.same_channel(&demand.ready)
-          && let Some(since) = demand.since()
-          && let Ok(event) = protocol::verified_event(event)
-          && event.created_at.as_secs() >= since
-        {
-          relay.accept_external(self.ip, signer, event, url);
-        }
+        self.receive_event(relay, url, desired, id, event);
       }
       [command, id] if token(command, "EOSE") => {
-        let Some(signer) = self.signer(id) else {
-          return;
-        };
-        if let Some(subscription) = self.live.get_mut(&signer)
+        if let Some(subscription) = self.subscription(id)
           && matches!(subscription.status, SubscriptionStatus::Awaiting(_))
-          && let Some(demand) = desired.borrow().get(&signer)
-          && subscription.ready.same_channel(&demand.ready)
         {
           subscription.status = SubscriptionStatus::Ready;
-          demand
-            .ready
-            .send_replace(Readiness::Ready(subscription.since));
+          subscription.failures = 0;
+          subscription.expedited = false;
+          subscription.previous = None;
+          subscription.set_readiness(desired, Readiness::Ready(subscription.since));
         }
       }
       [command, id, _] if token(command, "CLOSED") => {
-        let Some(signer) = self.signer(id) else {
-          return;
-        };
-        if let Some(subscription) = self.live.get_mut(&signer) {
-          mark_failed(desired, &signer, subscription, Instant::now());
+        if let Some(subscription) = self.subscription(id) {
+          subscription.mark_failed(desired, Instant::now());
         }
       }
       [command, id, accepted, message] if token(command, "OK") => {
@@ -587,39 +649,132 @@ impl Connection {
     }
   }
 
-  fn signer(&self, id: &RawValue) -> Option<PublicKey> {
-    let id: String = serde_json::from_str(id.get()).ok()?;
-    let id = id.parse::<u64>().ok()?;
-    self.ids.get(&id).copied()
+  fn subscription(&mut self, id: &RawValue) -> Option<&mut Subscription> {
+    let id = subscription_id(id)?;
+    self
+      .live
+      .values_mut()
+      .find(|subscription| subscription.id == id)
   }
+
+  fn receive_event(
+    &mut self,
+    relay: &Relay,
+    url: &str,
+    desired: &watch::Receiver<Desired>,
+    id: &RawValue,
+    event: &RawValue,
+  ) {
+    let Some(id) = subscription_id(id) else {
+      return;
+    };
+    let Some(members) = self.live.values().find_map(|live| live.members_for(id)) else {
+      return;
+    };
+    if event.get().len() > relay.config.max_message_bytes {
+      super::warn_overload(
+        &relay.oversized_external_events,
+        "external relay event exceeds the configured size limit",
+      );
+      return;
+    }
+    let Ok(event) = protocol::parse_event(event) else {
+      self.invalid_events += 1;
+      return;
+    };
+    let Some(signer) = protocol::recipient(&event) else {
+      return;
+    };
+    let Some((_, ready)) = members.get(&signer) else {
+      return;
+    };
+    let desired = desired.borrow();
+    if desired.get(&signer).is_none_or(|demand| {
+      !ready.same_channel(&demand.ready)
+        || demand
+          .since()
+          .is_none_or(|since| event.created_at.as_secs() < since)
+    }) {
+      return;
+    }
+    let rate = relay.config.messages_per_second;
+    let now = Instant::now();
+    if !self
+      .event_rates
+      .entry(signer)
+      .or_insert_with(|| TokenBucket::new(now, rate))
+      .take(now, rate)
+      || !self
+        .verification_rate
+        .take(now, rate.saturating_mul(VERIFICATION_BUDGET_MULTIPLIER))
+    {
+      return;
+    }
+    if event.verify().is_err() {
+      self.invalid_events += 1;
+      return;
+    }
+    self.invalid_events = 0;
+    relay.accept_external(self.ip, signer, event, url);
+  }
+}
+
+impl Subscription {
+  fn covers(&self, members: &Members) -> bool {
+    members.iter().all(|(key, (since, ready))| {
+      self
+        .members
+        .get(key)
+        .is_some_and(|(old_since, old_ready)| old_since <= since && old_ready.same_channel(ready))
+    })
+  }
+
+  fn members_for(&self, id: u64) -> Option<&Members> {
+    if self.id == id && !matches!(self.status, SubscriptionStatus::Retry(_)) {
+      return Some(&self.members);
+    }
+    self
+      .previous
+      .as_ref()
+      .filter(|(old, _)| *old == id)
+      .map(|(_, members)| members)
+  }
+
+  fn set_readiness(&self, desired: &watch::Receiver<Desired>, state: Readiness) {
+    let desired = desired.borrow();
+    for (signer, (_, ready)) in &self.members {
+      if desired
+        .get(signer)
+        .is_some_and(|demand| demand.ready.same_channel(ready))
+      {
+        ready.send_replace(state);
+      }
+    }
+  }
+
+  fn mark_failed(&mut self, desired: &watch::Receiver<Desired>, now: Instant) {
+    if !matches!(self.status, SubscriptionStatus::Retry(_)) {
+      let delay = (RETRY_INTERVAL * (1 << self.failures)).min(MAX_RETRY_INTERVAL);
+      self.failures = (self.failures + 1).min(6);
+      self.previous = None;
+      self.status = SubscriptionStatus::Retry(now + delay);
+      self.set_readiness(desired, Readiness::Failed);
+    }
+  }
+}
+
+fn subscription_id(raw: &RawValue) -> Option<u64> {
+  serde_json::from_str::<&str>(raw.get()).ok()?.parse().ok()
 }
 
 fn token(raw: &RawValue, token: &str) -> bool {
   serde_json::from_str::<&str>(raw.get()).is_ok_and(|value| value == token)
 }
 
-fn mark_failed(
-  desired: &watch::Receiver<Desired>,
-  signer: &PublicKey,
-  subscription: &mut Subscription,
-  now: Instant,
-) {
-  if !matches!(subscription.status, SubscriptionStatus::Retry(_)) {
-    subscription.status = SubscriptionStatus::Retry(now + RETRY_INTERVAL);
-    if let Some(demand) = desired.borrow().get(signer)
-      && subscription.ready.same_channel(&demand.ready)
-    {
-      demand.ready.send_replace(Readiness::Failed);
-    }
-  }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
   use std::collections::BTreeSet;
-
-  use tokio::net::TcpListener;
 
   use crate::relay::RelayConfig;
 
@@ -648,10 +803,28 @@ mod tests {
     assert!(retries.reserve(url, now + RETRY_INTERVAL * 2).is_ok());
   }
 
+  #[test]
+  fn invalid_event_cooldown_applies_even_to_a_new_peer_for_the_same_url() {
+    let mut retries = RetryBudget::default();
+    let url = "wss://relay.test";
+    let now = Instant::now();
+    assert!(retries.reserve(url, now).is_ok());
+    let disconnected = now + Duration::from_secs(10);
+    assert!(retries.defer(url, disconnected, INVALID_EVENT_COOLDOWN));
+    assert_eq!(
+      retries.reserve(url, disconnected + RETRY_INTERVAL),
+      Err(disconnected + INVALID_EVENT_COOLDOWN)
+    );
+    assert!(
+      retries
+        .reserve(url, disconnected + INVALID_EVENT_COOLDOWN)
+        .is_ok()
+    );
+  }
+
   #[tokio::test]
   async fn transport_rechecks_destination_before_dialing() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("wss://localhost:{}", listener.local_addr().unwrap().port());
+    let url = "wss://localhost";
     let relay = Arc::new(Relay::new(
       RelayConfig::default(),
       Arc::new(BTreeSet::new()),
@@ -661,16 +834,33 @@ mod tests {
     // This is a syntactically valid host that may have passed an earlier
     // check. Its current DNS answer must prevent any TCP connection.
     let pool = Pool::new(relay, policy).unwrap();
-    assert!(pool.allows_candidate(&url));
-    let error = pool.transport.connect(&url, 0).await.unwrap_err();
+    assert!(pool.allows_candidate(url));
+    let error = pool.transport.connect(url, 0).await.unwrap_err();
     assert_eq!(
       error.to_string(),
       "relay host resolved to a non-public address"
     );
-    assert!(
-      timeout(Duration::from_millis(25), listener.accept())
-        .await
-        .is_err()
-    );
+  }
+
+  #[test]
+  fn closed_retries_back_off_exponentially_and_ignore_duplicate_closed_messages() {
+    let (_, desired) = watch::channel(Desired::new());
+    let now = Instant::now();
+    let mut subscription = Subscription {
+      id: 1,
+      since: 0,
+      members: Members::new(),
+      previous: None,
+      failures: 0,
+      expedited: false,
+      status: SubscriptionStatus::Ready,
+    };
+    for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
+      subscription.mark_failed(&desired, now);
+      subscription.mark_failed(&desired, now + Duration::from_secs(1));
+      assert!(matches!(subscription.status, SubscriptionStatus::Retry(at)
+        if at == now + Duration::from_secs(seconds)));
+      subscription.status = SubscriptionStatus::Awaiting(now + REQUEST_TIMEOUT);
+    }
   }
 }

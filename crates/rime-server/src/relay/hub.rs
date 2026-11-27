@@ -11,6 +11,7 @@ use tokio::{
   sync::{mpsc, oneshot},
   time::{Instant, timeout_at},
 };
+use url::Url;
 
 use crate::ports::{KnownClients, PublishOutcome, RelayRef, Watch, WatchId, WatchOutcome};
 
@@ -97,7 +98,11 @@ struct Account {
 
 impl Account {
   fn is_active(&self) -> bool {
-    !self.watches.is_empty() || self.relays.values().any(|peer| peer.strong_count() > 0)
+    !self.watches.is_empty() || self.has_relays()
+  }
+
+  fn has_relays(&self) -> bool {
+    self.relays.values().any(|peer| peer.strong_count() > 0)
   }
 }
 
@@ -168,10 +173,20 @@ impl RelayHub {
       return None;
     }
     state.prune_accounts(signer);
-    let account = state.accounts.entry(signer).or_default();
-    if let Some(peer) = account.relays.get(url).and_then(Weak::upgrade) {
+    if let Some(peer) = state
+      .accounts
+      .get(&signer)
+      .and_then(|account| account.relays.get(url))
+      .and_then(Weak::upgrade)
+    {
       return Some(peer);
     }
+    let active = state
+      .accounts
+      .values()
+      .filter(|account| account.has_relays())
+      .count();
+    let account = state.accounts.entry(signer).or_default();
     account.relays.retain(|_, peer| peer.strong_count() > 0);
     if account.relays.len() >= MAX_ACCOUNT_RELAYS {
       return None;
@@ -180,7 +195,23 @@ impl RelayHub {
       peer
     } else {
       state.peers.retain(|_, peer| peer.strong_count() > 0);
-      if state.peers.len() >= self.pool.capacity() {
+      let capacity = self.pool.capacity();
+      let first = account.relays.is_empty();
+      let share = (capacity / (active + 1)).max(1);
+      // Additional sockets cannot consume the slots reserved for first routes.
+      // Keeping live leases also keeps established sessions reachable.
+      let additional_limit = capacity - capacity.div_ceil(4);
+      let candidate = Url::parse(url).ok()?;
+      let host = candidate.host_str()?;
+      let on_host = state
+        .peers
+        .keys()
+        .filter(|other| Url::parse(other).is_ok_and(|other| other.host_str() == Some(host)))
+        .count();
+      if state.peers.len() >= capacity
+        || (!first && (state.peers.len() >= additional_limit || account.relays.len() >= share))
+        || on_host >= self.relay.config.max_connections_per_ip
+      {
         return None;
       }
       let peer = self.pool.start(&self.runtime, url.to_owned());
@@ -238,10 +269,10 @@ impl crate::ports::RelayHub for RelayHub {
     let mut relays = Vec::new();
     let mut waits = Vec::new();
     for url in candidates {
-      let ready = self.acquire(&mut state, signer, &url).map(|peer| {
-        let ready = peer.0.add(signer, id, watch.since);
+      let ready = self.acquire(&mut state, signer, &url).and_then(|peer| {
+        let ready = peer.0.add(signer, id, watch.since)?;
         relays.push(peer);
-        ready
+        Some(ready)
       });
       waits.push((url, ready));
     }

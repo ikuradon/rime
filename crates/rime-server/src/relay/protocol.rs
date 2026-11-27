@@ -66,6 +66,14 @@ pub(super) fn event_id(raw: &RawValue) -> Option<String> {
 }
 
 pub(super) fn verified_event(raw: &RawValue) -> Result<Event, &'static str> {
+  let event = parse_event(raw)?;
+  event
+    .verify()
+    .map_err(|_| "invalid: event ID or signature verification failed")?;
+  Ok(event)
+}
+
+pub(super) fn parse_event(raw: &RawValue) -> Result<Event, &'static str> {
   let invalid = "invalid: malformed event";
   let encoding: EventEncoding = serde_json::from_str(raw.get()).map_err(|_| invalid)?;
   if !raw.get().starts_with('{') || !is_hex(&encoding.pubkey, 64) || !is_hex(&encoding.sig, 128) {
@@ -75,9 +83,6 @@ pub(super) fn verified_event(raw: &RawValue) -> Result<Event, &'static str> {
   if event.kind != KIND {
     return Err("restricted: this relay accepts only kind 24133");
   }
-  event
-    .verify()
-    .map_err(|_| "invalid: event ID or signature verification failed")?;
   Ok(event)
 }
 
