@@ -96,7 +96,7 @@ describe("a service worker that stops", () => {
       expect(channel.sent.length).toBeGreaterThan(0);
     });
     channel.emit({ type: "approval.pending", request });
-    expect(controller.state).toMatchObject({ phase: "ready", via: "worker" });
+    expect(controller.state).toMatchObject({ phase: "ready", via: "sw" });
     held = false;
     await vi.waitFor(() => {
       expect(controller.state).toMatchObject({ phase: "ready", via: "page" });

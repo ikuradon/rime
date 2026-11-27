@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { resolve } from "$app/paths";
   import { goto } from "$app/navigation";
   import { app } from "../../lib/ui/app.svelte.ts";
@@ -7,6 +8,7 @@
     Registration,
     type RegistrationInput,
   } from "../../lib/ui/registration-flow.ts";
+  import { listenAccount } from "../../lib/ui/account-channel.ts";
   import NsecInput from "../../lib/ui/components/NsecInput.svelte";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
 
@@ -21,6 +23,8 @@
   let error = $state("");
   let step = $state<"account" | "user" | "signer" | "finish">("account");
   let transferAt = $state(0);
+  // 移管が確定している（nsec を入力して取り込みを完了できる）。状態の照会は nsec を使わない。
+  let transferReady = $state(false);
   let persistent = $state<boolean>();
   let registration = $state.raw<Registration>();
   let busy = $state(false);
@@ -131,17 +135,31 @@
     try {
       const info = await registration.checkTransfer();
       transferAt = info.effective_at;
-      if (info.state === "completed") {
-        stage = "working";
-        const secret = nsec.trim();
-        nsec = "";
-        await proceed(secret);
-      } else if (info.state !== "pending") {
+      transferReady = info.state === "completed";
+      if (!transferReady && info.state !== "pending") {
         error = "移管は取り消されたか、期限が切れました。最初からやり直してください。";
       }
     } catch (cause) {
       fail(cause);
     } finally {
+      busy = false;
+    }
+  }
+
+  /** 確定している移管を、nsec で完了する。入力は受け取った直後に欄と状態から消し、どの結果でも残さない。 */
+  async function finishTransfer(): Promise<void> {
+    if (registration === undefined || busy || !transferReady) return;
+    const secret = nsec.trim();
+    nsec = "";
+    busy = true;
+    error = "";
+    try {
+      stage = "working";
+      await proceed(secret);
+    } catch (cause) {
+      fail(cause);
+    } finally {
+      nsec = "";
       busy = false;
     }
   }
@@ -157,6 +175,15 @@
     registration = undefined;
     location.assign(resolve("/"));
   }
+
+  // enrollment の知らせ（rime-account）で、この画面の既存の状態の照会を走らせる。ポーリングは別にある。
+  onMount(() =>
+    listenAccount(["enrollment"], () => {
+      if (busy || registration === undefined) return;
+      if (stage === "takeover" && transferAt !== 0) void checkTransfer();
+      else if (stage === "working" && registration.kind === "dkg") void retry();
+    }),
+  );
 
   // 再読み込みのあと、移管を申請済みなら状態の確認に戻る。
   $effect(() => {
@@ -227,13 +254,21 @@
             </strong>{:else}申請済みです。「状態を確かめる」で、効く日時と進み具合を読み直せます。{/if}
           このページを閉じても大丈夫です。nsec は保存していないので、確定のときにもう一度入力が要ります。
         </p>
-        <label for="transfer-nsec">
-          確定のときに使う nsec（確定していれば、状態を確かめるときに使います）
-        </label>
-        <NsecInput id="transfer-nsec" bind:value={nsec} />
         <div class="actions">
           <button type="button" onclick={checkTransfer} disabled={busy}>状態を確かめる</button>
         </div>
+        {#if transferReady}
+          <p class="success" role="status">
+            移管が確定しました。nsec を入力して、取り込みを完了してください。
+          </p>
+          <label for="transfer-nsec">nsec</label>
+          <NsecInput id="transfer-nsec" bind:value={nsec} />
+          <div class="actions">
+            <button type="button" onclick={finishTransfer} disabled={busy || nsec.trim() === ""}>
+              取り込みを完了する
+            </button>
+          </div>
+        {/if}
       {/if}
     </section>
   {:else if stage === "working" || resuming}

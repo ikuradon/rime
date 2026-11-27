@@ -21,7 +21,7 @@ describe("confirm page with a service worker", () => {
       expect(channel.sent[0]).toMatchObject({ type: "approval.get" });
     });
     channel.emit({ type: "approval.pending", request });
-    expect(controller.state).toMatchObject({ phase: "ready", via: "worker" });
+    expect(controller.state).toMatchObject({ phase: "ready", via: "sw" });
     controller.decide({ kind: "allow", permissions: { methods: ["sign_event"], kinds: [] } });
     expect(channel.sent.at(-1)).toMatchObject({
       type: "approval.decide",

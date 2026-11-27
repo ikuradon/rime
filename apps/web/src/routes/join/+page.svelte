@@ -5,8 +5,9 @@
   import { app } from "../../lib/ui/app.svelte.ts";
   import type { Runtime } from "../../lib/ui/runtime.ts";
   import { pollJoining, startJoining } from "../../lib/ui/device-flow.ts";
+  import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { describeError } from "../../lib/ui/messages.ts";
-  import { ignore, sleep } from "../../lib/ui/time.ts";
+  import { ignore } from "../../lib/ui/time.ts";
 
   let invite = $state("");
   let until = $state(0);
@@ -16,6 +17,8 @@
   let persistent = $state<boolean>();
   let attempt: RecipientEnrollment | undefined;
   let stopped = false;
+  // enrollment の知らせで、待ち時間を待たずに次の照会を走らせる。
+  let wakeUp: (() => void) | undefined;
   let starting = $state(false);
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
@@ -44,6 +47,19 @@
     }
   }
 
+  /** 2 秒待つ。enrollment の知らせが来たらすぐ戻る。 */
+  function pause(): Promise<void> {
+    return new Promise<void>((resume) => {
+      const timer = setTimeout(resume, 2000);
+      wakeUp = () => {
+        clearTimeout(timer);
+        resume();
+      };
+    }).finally(() => {
+      wakeUp = undefined;
+    });
+  }
+
   async function poll(current: RecipientEnrollment, rt: Runtime): Promise<void> {
     /* oxlint-disable eslint/no-await-in-loop */
     for (;;) {
@@ -60,7 +76,7 @@
       } catch (cause) {
         error = describeError(cause);
       }
-      await sleep(2000);
+      await pause();
     }
     /* oxlint-enable eslint/no-await-in-loop */
   }
@@ -69,7 +85,11 @@
     const timer = setInterval(() => {
       now = Date.now();
     }, 1000);
+    const unlisten = listenAccount(["enrollment"], () => {
+      wakeUp?.();
+    });
     return () => {
+      unlisten();
       stopped = true;
       clearInterval(timer);
       attempt?.free();

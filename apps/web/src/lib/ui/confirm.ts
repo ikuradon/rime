@@ -10,7 +10,7 @@ import {
 export type ConfirmState =
   | { phase: "looking" }
   /** 詳細を受け取った。via=worker なら判断は SW に返し、page ならこのページが処理している。 */
-  | { phase: "ready"; request: ApprovalRequest; via: "worker" | "page" }
+  | { phase: "ready"; request: ApprovalRequest; via: "sw" | "page" }
   | { phase: "sending"; request: ApprovalRequest }
   | { phase: "done"; decision: "allow" | "deny" | "finished" }
   | { phase: "closed"; reason: "expired" | "unknown" | "decided" | "failed" };
@@ -55,6 +55,7 @@ export class ConfirmController {
   private resolveLocal: ((approval: Approval) => void) | undefined;
   private rejectLocal: ((reason: Error) => void) | undefined;
   private wake: (() => void) | undefined;
+  private watcher: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     private readonly query: { accountId: string; jobId: string; deadline: number },
@@ -71,6 +72,7 @@ export class ConfirmController {
 
   private set(state: ConfirmState): void {
     this.state = state;
+    if (this.finished()) clearInterval(this.watcher);
     this.onChange(state);
   }
 
@@ -90,6 +92,10 @@ export class ConfirmController {
     this.deps.channel.addEventListener("message", (event) => {
       this.receive(event.data);
     });
+    // 締め切り（URL か署名器の早いほう）に達したら、どの待ちにいても終わらせる（T11・T15・T16）。
+    this.watcher = setInterval(() => {
+      this.expireWaiting();
+    }, this.deps.pollMs ?? 1000);
     /* oxlint-disable eslint/no-await-in-loop */
     while (!this.stopped && !this.finished() && !this.expire()) {
       let ran = false;
@@ -115,6 +121,7 @@ export class ConfirmController {
   /** 画面を離れる。ローカルの判断待ちを解いて、リースとロックを放す。 */
   stop(): void {
     this.stopped = true;
+    clearInterval(this.watcher);
     this.rejectLocal?.(new Error("left"));
     this.rejectLocal = undefined;
     this.resolveLocal = undefined;
@@ -126,6 +133,20 @@ export class ConfirmController {
     // BroadcastChannel の postMessage は送り先のオリジンを取らない（同じオリジンだけに届く）。
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel
     this.deps.channel.postMessage(message);
+  }
+
+  /**
+   * 締め切りに達した。判断待ちなら reject して署名器にリースを放させる（ロックは処理が戻って放される）。
+   * ページが署名器に判断を渡したあと（処理中）は、署名器の結果に任せる。
+   */
+  private expireWaiting(): void {
+    if (this.stopped || this.finished() || this.deps.now() < this.deadline) return;
+    if (this.owner && this.state.phase === "sending") return;
+    this.set({ phase: "closed", reason: "expired" });
+    this.rejectLocal?.(new Error("expired"));
+    this.rejectLocal = undefined;
+    this.resolveLocal = undefined;
+    this.wake?.();
   }
 
   private async workerWait(): Promise<void> {
@@ -152,15 +173,31 @@ export class ConfirmController {
     if (message.type === "approval.pending") {
       if (this.state.phase !== "looking") return;
       this.deadline = Math.min(this.query.deadline, message.request.deadline);
-      this.set({ phase: "ready", request: message.request, via: "worker" });
+      this.set({ phase: "ready", request: message.request, via: "sw" });
     } else if (message.type === "approval.accepted") {
       if (this.state.phase !== "sending") return;
       this.set({ phase: "done", decision: "finished" });
       this.wake?.();
+    } else if (message.type === "approval.released") {
+      this.discardForm();
     } else if (!this.finished()) {
-      this.set({ phase: "closed", reason: message.reason });
+      // closed はジョブの終わりだけ（T7）。ただし締め切り前の expired は終わりとは言えないので、released と同じに扱う。
+      if (message.reason === "expired" && this.deps.now() < this.deadline) this.discardForm();
+      else this.set({ phase: "closed", reason: message.reason });
       this.wake?.();
     }
+  }
+
+  /** SW の待ちが終わった（ジョブは続く）。古いフォームを捨てて、ロックの取得を試し続ける（T6）。 */
+  private discardForm(): void {
+    if (
+      this.state.phase !== "done" &&
+      this.state.phase !== "closed" &&
+      this.state.phase !== "looking"
+    )
+      this.set({ phase: "looking" });
+    this.deadline = this.query.deadline;
+    this.wake?.();
   }
 
   private async runHere(): Promise<void> {
@@ -216,6 +253,7 @@ export class ConfirmController {
     if (via === "page") {
       this.resolveLocal?.(approval);
       this.resolveLocal = undefined;
+      this.rejectLocal = undefined;
     } else {
       this.send({ type: "approval.decide", ...this.ids(), approval });
     }
