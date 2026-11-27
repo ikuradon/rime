@@ -538,7 +538,7 @@ async fn shared_authorization_rechecks_t2_after_head_change_and_burns_the_nonce(
   ));
   assert!(f.outcome_http(id).await.user_signature.is_none());
   failure(
-    &f.job_post(id, "claim", &JobClaimRequest::default()).await,
+    &f.job_post(id, "complete", &f.completion(&first)).await,
     StatusCode::CONFLICT,
     ErrorCode::LeaseLost,
   );
@@ -679,7 +679,12 @@ async fn shared_response_t2_rejects_reauthorizing_the_same_lease_and_session() {
     restart: Some(lease(&claim)),
     approval_fence: None,
   };
-  let fresh: JobClaim = ok(&f.job_post(id, "claim", &restart).await);
+  failure(
+    &f.job_post(id, "claim", &restart).await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  let fresh = f.claim_http(id).await;
   assert_eq!(fresh.lease.fence, claim.lease.fence + 1);
   assert_ne!(fresh.signer_commitment, claim.signer_commitment);
   ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&fresh, 1, 2)).await);
@@ -735,15 +740,8 @@ async fn shared_new_request_has_its_own_owner_and_short_authorization_expires_at
   let expires = NOW + 5;
   register_authorization(&f, id, &claim, head.clone(), version, Some(expires)).await;
   let access = job_access(&f, id, &claim);
-  let signed_a = pending_user_signature(&f, &access, &claim).await;
   let (ticket, response) = f.response(&access, "short authorization", None).await;
   f.files.clock.set(expires);
-  assert!(matches!(
-    f.store
-      .finish_user_signature(signed_a, f.files.clock.clone())
-      .await,
-    Err(JobError::Conflict),
-  ));
   assert!(matches!(
     f.store
       .finish_job(access, ticket, response, f.files.clock.clone())
@@ -751,7 +749,7 @@ async fn shared_new_request_has_its_own_owner_and_short_authorization_expires_at
     Err(JobError::Conflict),
   ));
   let pending = f.outcome_http(id).await;
-  assert_eq!(pending.user_signature, None);
+  assert_eq!(pending.lease_expires_at, None);
   assert_eq!(pending.response_event_id, None);
   assert!(
     f.store
@@ -762,11 +760,6 @@ async fn shared_new_request_has_its_own_owner_and_short_authorization_expires_at
       .all(|entry| entry.event.id == original_result.event_id)
   );
 
-  failure(
-    &f.job_post(id, "claim", &JobClaimRequest::default()).await,
-    StatusCode::CONFLICT,
-    ErrorCode::LeaseLost,
-  );
   let fresh = f.claim_http(id).await;
   assert_ne!(fresh.user_commitment, claim.user_commitment);
   assert_ne!(fresh.signer_commitment, claim.signer_commitment);
@@ -777,6 +770,36 @@ async fn shared_new_request_has_its_own_owner_and_short_authorization_expires_at
   assert_eq!(
     f.outcome_http(id).await.response_event_id,
     Some(done.event_id)
+  );
+}
+
+#[tokio::test]
+async fn shared_user_t2_expires_at_valid_before() {
+  let f = shared_fixture(300).await;
+  let (head, version) = membership_head(&f).await;
+  let id = f
+    .enqueue("A authorization expires between transactions")
+    .await;
+  let claim = f.claim_http(id).await;
+  ok::<JobStepReply>(&f.job_post(id, "steps", &bind(&claim, 1, 2)).await);
+  let expires = NOW + 5;
+  register_authorization(&f, id, &claim, head, version, Some(expires)).await;
+  let access = job_access(&f, id, &claim);
+  let signed = pending_user_signature(&f, &access, &claim).await;
+  f.files.clock.set(expires);
+  assert!(matches!(
+    f.store
+      .finish_user_signature(signed, f.files.clock.clone())
+      .await,
+    Err(JobError::Conflict),
+  ));
+  let outcome = f.outcome_http(id).await;
+  assert_eq!(outcome.user_signature, None);
+  assert_eq!(outcome.lease_expires_at, None);
+  assert_eq!(nonce_count(&f), 0);
+  assert_ne!(
+    f.claim_http(id).await.user_commitment,
+    claim.user_commitment
   );
 }
 

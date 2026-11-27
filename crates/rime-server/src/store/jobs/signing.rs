@@ -134,10 +134,16 @@ impl SigningTicket {
       return Err(JobError::Invalid);
     };
     let (job, lease) = self.check_consumed(db, now)?;
-    if db.job_authorization(&job, lease, now)?.as_ref() != expected.as_ref() {
-      return Err(JobError::Conflict);
+    match db.job_authorization(&job, lease, now) {
+      Ok(current) if current.as_ref() == expected.as_ref() => Ok((job, lease)),
+      Ok(_) | Err(JobError::Conflict) => {
+        // Once T2 rejects the authorization, this lease cannot carry
+        // another effect, even if its other nonce is still unconsumed.
+        db.end_job_lease(&job, "queued", now)?;
+        Err(JobError::Conflict)
+      }
+      Err(error) => Err(error),
     }
-    Ok((job, lease))
   }
 
   pub(super) fn check_defer(&self, db: &mut Database, now: u64) -> JobResult<(JobRow, LeaseRow)> {
