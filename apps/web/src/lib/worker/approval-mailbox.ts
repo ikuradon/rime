@@ -28,8 +28,8 @@ function fromStore(value: unknown): Mail | undefined {
 // only for garbage collection. The caller checks deadlines on the server clock.
 const KEEP_MS = 5 * 60_000;
 const storeName = STORES.approvalMailbox;
-const IO_MS = 2000;
-const timeout = () => AbortSignal.timeout(IO_MS);
+export const MAILBOX_IO_MS = 2000;
+const timeout = () => AbortSignal.timeout(MAILBOX_IO_MS);
 
 // AbortSignal.any is unavailable in the older Safari versions that support Web Push.
 async function within<T>(
@@ -45,7 +45,7 @@ async function within<T>(
   owner.addEventListener("abort", abort, { once: true });
   const timer = setTimeout(() => {
     control.abort(new DOMException("mailbox timed out", "TimeoutError"));
-  }, IO_MS);
+  }, MAILBOX_IO_MS);
   try {
     return await operation(control.signal);
   } finally {

@@ -12,6 +12,7 @@ import { jobNotice, jobTag, updateNotice, type NoticeSpec } from "./notice.ts";
 import { afterError, ending } from "./ending.ts";
 import { parsePushMessage } from "./payload.ts";
 import { Tenure } from "./tenure.ts";
+import { MAILBOX_IO_MS } from "./approval-mailbox.ts";
 import type { WorkerEvent } from "./diagnostics.ts";
 
 export type { Notifier, SessionHooks, WorkerDeps, WorkerSession } from "./handler-types.ts";
@@ -151,8 +152,8 @@ export class PushHandler {
     trace: (event: WorkerEvent) => void,
   ): Promise<JobEnding> {
     const { account_id: accountId, job_id: jobId } = message;
-    const tenure = new Tenure();
-    const token = this.hub.begin(accountId, jobId, attempt, tenure.signal);
+    const tenure = new Tenure(this.deps.approvalMailbox === undefined ? 0 : MAILBOX_IO_MS);
+    const token = this.hub.begin(accountId, jobId, attempt, tenure.mailboxSignal);
     let result: JobEnding = "released";
     try {
       result = await this.process(message, trusted, token, trace, tenure);
@@ -205,7 +206,12 @@ export class PushHandler {
       message,
       trusted,
       token,
-      { signal: controller.signal, releaseSignal: tenure.signal, onRelease: tenure.start, trace },
+      {
+        signal: controller.signal,
+        releaseSignal: tenure.releaseSignal,
+        onRelease: tenure.startRelease,
+        trace,
+      },
       (until) => {
         // 署名器の ask の期限がジョブの締め切りより早いときは、SW の待ちの終わり（released）。
         if (trusted && until < message.deadline) arm(until, "released");
@@ -216,10 +222,11 @@ export class PushHandler {
         work.then((result) => ({ result, cut: false })),
         cut.promise.then((result) => ({ result, cut: true })),
         // 署名器が先に失敗して release に入り、それが応答しない: 上限で諦めて終了処理とロックの解放へ。
-        tenure.expired.then(() => ({ result: "released" as Ending, cut: true })),
+        tenure.releaseExpired.then(() => ({ result: "released" as Ending, cut: true })),
       ]);
       tenure.start();
-      // 終了処理は一か所で一度だけ。順序は 打ち切りが先: 通知→release→失効→unlock、release が先: release→失効→通知→unlock。
+      if (first.cut) controller.abort();
+      // release が先に時間切れになっても、保存の signal は共有の上限まで有効。
       const finishing = this.hub.finish(
         message.account_id,
         message.job_id,

@@ -1247,8 +1247,9 @@ sequenceDiagram
   - 順序は、後始末（release）の始まり方で二つに分かれる。放した後は何も送らない。
     - 打ち切り（ジョブ・ask のタイマー）が先: 終了の通知（`released`・`closed`）→ 後始末（上限つきの release）→
       所有期間の失効 → ロックの解放。
-    - release が先（署名器の失敗など、署名器が自分で release に入る）: release の開始 → 上限（5 秒）で release の signal を
-      失効 → `released` の通知 → ロックの解放 → 次の再配送の push で claim し直す。
+    - release が先（署名器の失敗など、署名器が自分で release に入る）: release の開始 → release が応答しなければ signal を
+      失効 → `released` の通知と IndexedDB での保存 → ロックの解放 → 次の再配送の push で claim し直す。
+      IndexedDB を使う場合は、開始から 3 秒で release を打ち切り、共通の 5 秒の上限まで終了の保存に使う。
   - 判断の記録と `complete` の「一回」は**論理の操作**として数える。同じ本文の `/complete` の再送（応答の喪失後）は冪等で、
     二回目の complete には当たらない。
   - `closed{decided}` は成功が確定したときだけ。claim などが `job_closed` を返して「終わった」ことしか分からないときは、

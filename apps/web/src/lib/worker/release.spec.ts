@@ -5,6 +5,10 @@ import { ClockedApi } from "./clocked-api.ts";
 import { job, jobId, setup } from "./handler-support.ts";
 import { RELEASE_MS, gatedFetch } from "./transport.ts";
 import { ApprovalMailbox } from "./approval-mailbox.ts";
+import { freshFactory, tab } from "../storage/test-support.ts";
+import { openApprovalMailbox } from "../ui/confirm-mailbox.ts";
+import { ConfirmController } from "../ui/confirm.ts";
+import { ids, request } from "../ui/confirm-support.ts";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -198,4 +202,69 @@ it("an IDB finish queued near the end of release cannot hold the lock past the s
   expect(env.free()).toBe(true);
   await running;
   expect(env.approval.map((entry) => entry.type)).toEqual(["approval.released"]);
+});
+
+it("U6: a release that starts first and times out closes the durable form before unlocking", async () => {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const factory = freshFactory();
+  const workerDb = tab(factory);
+  const pageDb = tab(factory);
+  const mailbox = new ApprovalMailbox(workerDb);
+  const pageMailbox = new ApprovalMailbox(pageDb);
+  const allowRelease = Promise.withResolvers<void>();
+  const ask = new AbortController();
+  const env = setup({
+    mailbox,
+    session: (hooks) => ({
+      handlePush: async () => {
+        void hooks.approve(request, ask.signal);
+        await allowRelease.promise;
+        ask.abort();
+        const transport = gatedFetch(
+          hooks.signal,
+          hooks.releaseSignal,
+          server(false, []),
+          hooks.onRelease,
+        );
+        await transport(origin + "/release").catch(() => {});
+        return { kind: "released" };
+      },
+    }),
+  });
+  const end = mailbox.end.bind(mailbox);
+  vi.spyOn(mailbox, "end").mockImplementation(async (...args) => {
+    await end(...args);
+    env.log.push("mailbox:released");
+  });
+  const page = new ConfirmController(
+    { ...ids, deadline: request.deadline },
+    {
+      channel: openApprovalMailbox(pageDb, ids),
+      now: () => env.clock.now,
+      outcome: () => Promise.resolve("open"),
+    },
+    () => {},
+  );
+  try {
+    const running = env.handler.handle(job);
+    page.start();
+    await vi.waitFor(() => {
+      expect(page.state.phase).toBe("ready");
+    });
+    allowRelease.resolve();
+    await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
+    await running;
+    const released = await pageMailbox.read(ids, 0);
+    expect(released?.type).toBe("approval.released");
+    expect(env.log.indexOf("mailbox:released")).toBeGreaterThan(-1);
+    expect(env.log.indexOf("mailbox:released")).toBeLessThan(env.log.indexOf("unlock"));
+    await vi.waitFor(() => {
+      expect(page.state.phase).toBe("waiting");
+    });
+  } finally {
+    page.stop();
+    workerDb.close();
+    pageDb.close();
+  }
 });
