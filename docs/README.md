@@ -6,3 +6,4 @@ Rime の設計メモ置き場。
 - [crypto-spike.md](crypto-spike.md): 暗号の技術検証（ライブラリ選定、DKG・署名・再共有・ECDH・NIP-44/04・復旧キット）
 - [nsec-import.md](nsec-import.md): 既存 nsec の取り込みと、新規端末の保存確認
 - [ios-probe.md](ios-probe.md): iPhone 実機でロック中の Push・IndexedDB・署名を確かめる使い捨ての確認用 PWA と、トンネルの手順
+- [iphone-rime.md](iphone-rime.md): iPhone 実機で Rime 本体（WebApp・rime-server）がロック中の Push から NIP-46 の署名まで完了するかを確かめる手順（PC のクライアント `nip46-probe`、同一オリジンのプロキシ）
