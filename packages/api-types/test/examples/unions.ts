@@ -1,7 +1,20 @@
 // Positive examples: every union variant and every string enum value.
 import type * as api from "../../src/index.ts";
 
-import { approval, blob, id, k1, k3, lease, pair, point, sealed, sig } from "./common.ts";
+import {
+  approval,
+  blob,
+  id,
+  k1,
+  k2,
+  k3,
+  lease,
+  pair,
+  point,
+  sealed,
+  sig,
+  unsigned,
+} from "./common.ts";
 
 /** One example per variant of a union tagged by `K`. */
 type Variants<U, K extends keyof U> = {
@@ -61,7 +74,14 @@ export const unions = {
     cancelled: { step: "cancelled" },
   } satisfies Variants<api.EnrollmentReply, "step">,
   JobStep: {
-    defer: { step: "defer", lease },
+    defer: {
+      step: "defer",
+      lease,
+      expiry_response: { ...unsigned, pubkey: k2, kind: 24_133, tags: [["p", k3]], content: blob },
+      device_commitment: blob,
+      signature_share: blob,
+    },
+    authorize: { step: "authorize", lease, sync_head: { seq: 17, hash: id } },
     renew_lease: { step: "renew_lease", lease },
     ecdh_partial: { step: "ecdh_partial", lease, peer: k3 },
     republish: { step: "republish", lease, response_event_id: id },
@@ -79,6 +99,7 @@ export const unions = {
     },
   } satisfies Variants<api.JobStep, "step">,
   JobStepReply: {
+    authorized: { step: "authorized" },
     deferred: { step: "deferred", approval },
     renew_lease: {
       step: "renew_lease",
@@ -190,6 +211,7 @@ export const enums = {
     open: true,
     awaiting_approval: true,
     completed: true,
+    expired_with_response: true,
     closed: true,
   } satisfies All<api.JobOutcomeState>,
   ClientState: { known: true, logged_out: true, blocked: true } satisfies All<api.ClientState>,

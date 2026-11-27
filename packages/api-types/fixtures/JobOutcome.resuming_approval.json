@@ -1,0 +1,10 @@
+{
+  "job_id": "4444444444444444444444444444444444444444444444444444444444444444",
+  "state": "open",
+  "approval": {
+    "fence": 2,
+    "deadline": 1790000300
+  },
+  "lease_expires_at": 1790000290,
+  "session_applied": false
+}

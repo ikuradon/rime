@@ -23,6 +23,10 @@ const nullSuppressPush: api.AppendSyncRecord = { ...single.AppendSyncRecord, sup
 const booleanRestart: api.JobClaimRequest = { restart: true };
 // @ts-expect-error -- `defer` needs the current lease
 const deferNoLease: api.JobStep = { step: "defer" };
+// @ts-expect-error -- the timeout event and signature share must be supplied
+const deferWithoutExpiry: api.JobStep = { step: "defer", lease };
+// @ts-expect-error -- authorization needs the verified log head
+const authorizeWithoutHead: api.JobStep = { step: "authorize", lease };
 const deferredNoDeadline: api.JobStepReply = {
   step: "deferred",
   // @ts-expect-error -- the reply needs the effective deadline
@@ -56,6 +60,8 @@ export const invalid = {
   "AppendSyncRecord.null_suppress_push": nullSuppressPush,
   "JobClaimRequest.boolean_restart": booleanRestart,
   "JobStep.defer_without_lease": deferNoLease,
+  "JobStep.defer_without_expiry_response": deferWithoutExpiry,
+  "JobStep.authorize_without_head": authorizeWithoutHead,
   "JobStepReply.deferred_without_deadline": deferredNoDeadline,
   "JobOutcome.null_approval": nullApproval,
   "JobStep.sign_user_event_with_event": fullUserEvent,

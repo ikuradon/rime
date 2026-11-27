@@ -166,6 +166,7 @@ fn singles(c: &mut Checker) {
   c.single::<NewDeviceBundle>("NewDeviceBundle");
   c.single::<PendingEnrollments>("PendingEnrollments");
   c.both::<JobClaimRequest>("JobClaimRequest");
+  c.parse::<JobClaimRequest>("JobClaimRequest.restart.json");
   c.parse::<JobClaimRequest>("JobClaimRequest.resume_approval.json");
   c.single::<ApprovalWait>("ApprovalWait");
   c.both::<JobClaim>("JobClaim");
@@ -186,6 +187,8 @@ fn singles(c: &mut Checker) {
   c.single::<EpochStaged>("EpochStaged");
   c.both::<JobOutcome>("JobOutcome");
   c.parse::<JobOutcome>("JobOutcome.awaiting_approval.json");
+  c.parse::<JobOutcome>("JobOutcome.resuming_approval.json");
+  c.parse::<JobOutcome>("JobOutcome.expired_with_response.json");
   c.both::<AppendSyncRecord>("AppendSyncRecord");
   c.single::<SyncRecords>("SyncRecords");
   c.single::<SyncKeyWraps>("SyncKeyWraps");
@@ -229,6 +232,7 @@ fn unions(c: &mut Checker) {
   c.union("EnrollmentReply", tags, tag_of);
   let (tags, tag_of) = variants!(JobStep {
     Defer => "defer",
+    Authorize => "authorize",
     RenewLease => "renew_lease",
     EcdhPartial => "ecdh_partial",
     PrepareRelays => "prepare_relays",
@@ -237,6 +241,7 @@ fn unions(c: &mut Checker) {
   });
   c.union("JobStep", tags, tag_of);
   let (tags, tag_of) = variants!(JobStepReply {
+    Authorized => "authorized",
     Deferred => "deferred",
     RenewLease => "renew_lease",
     EcdhPartial => "ecdh_partial",
@@ -293,6 +298,7 @@ fn enums(c: &mut Checker) {
       Open,
       AwaitingApproval,
       Completed,
+      ExpiredWithResponse,
       Closed
     }),
   );

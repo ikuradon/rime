@@ -9,6 +9,7 @@ export const extra = {
   // Maximal shape for §11. Real callers send one mode at a time.
   JobClaimRequest: { restart: lease, approval_fence: lease.fence } satisfies api.JobClaimRequest,
   "JobClaimRequest.minimal": {} satisfies api.JobClaimRequest,
+  "JobClaimRequest.restart": { restart: lease } satisfies api.JobClaimRequest,
   "JobClaimRequest.resume_approval": { approval_fence: lease.fence } satisfies api.JobClaimRequest,
   "AppendSyncRecord.minimal": {
     op_id: id,
@@ -21,7 +22,7 @@ export const extra = {
     state: "open",
     lease_expires_at: 1_790_000_030,
     approval,
-    completed_fence: lease.fence,
+    response_fence: lease.fence,
     user_signature: { event_id: id, sig },
     response_event_id: id,
     session_applied: false,
@@ -30,6 +31,20 @@ export const extra = {
     job_id: id,
     state: "awaiting_approval",
     approval,
+    session_applied: false,
+  } satisfies api.JobOutcome,
+  "JobOutcome.resuming_approval": {
+    job_id: id,
+    state: "open",
+    approval,
+    lease_expires_at: 1_790_000_290,
+    session_applied: false,
+  } satisfies api.JobOutcome,
+  "JobOutcome.expired_with_response": {
+    job_id: id,
+    state: "expired_with_response",
+    response_fence: approval.fence,
+    response_event_id: id,
     session_applied: false,
   } satisfies api.JobOutcome,
   // Already signed by an earlier lease: the event, no commitment.

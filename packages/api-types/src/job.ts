@@ -2,6 +2,7 @@
 
 import type { B64, Hex32, Hex64 } from "./encoding.ts";
 import type { NostrEvent, UnsignedNostrEvent } from "./event.ts";
+import type { SyncHead } from "./sync.ts";
 /** Most relays one `prepare_relays` step may name (after normalization). */
 export const MAX_PREPARE_RELAYS = 8;
 
@@ -71,7 +72,14 @@ export interface JobProgress {
 
 /** `POST /v1/jobs/{job_id}/steps`. */
 export type JobStep =
-  | { step: "defer"; lease: LeaseRef }
+  | {
+      step: "defer";
+      lease: LeaseRef;
+      expiry_response: UnsignedNostrEvent;
+      device_commitment: B64;
+      signature_share: B64;
+    }
+  | { step: "authorize"; lease: LeaseRef; sync_head: SyncHead }
   | { step: "renew_lease"; lease: LeaseRef }
   | { step: "ecdh_partial"; lease: LeaseRef; peer: Hex32 }
   /** `switch_relays`: subscribe first (at most `MAX_PREPARE_RELAYS`); announce only `ready`. */
@@ -92,6 +100,7 @@ export type JobStep =
 
 /** Answer to a `JobStep`. */
 export type JobStepReply =
+  | { step: "authorized" }
   | { step: "deferred"; approval: ApprovalWait }
   | { step: "renew_lease"; lease: Lease }
   | { step: "ecdh_partial"; partial: B64 }
@@ -164,7 +173,12 @@ export interface JobRelease {
   lease: LeaseRef;
 }
 
-export type JobOutcomeState = "open" | "awaiting_approval" | "completed" | "closed";
+export type JobOutcomeState =
+  | "open"
+  | "awaiting_approval"
+  | "completed"
+  | "expired_with_response"
+  | "closed";
 
 export interface ApprovalWait {
   /** Fence of the lease that established this wait. */
@@ -180,8 +194,8 @@ export interface JobOutcome {
   lease_expires_at?: number;
   /** Present while awaiting approval or processing an approved job. */
   approval?: ApprovalWait;
-  /** Fence of the lease that completed this job, for encrypted history. */
-  completed_fence?: number;
+  /** Fence that produced the selected response, for encrypted history. */
+  response_fence?: number;
   user_signature?: UserSignature;
   response_event_id?: Hex32;
   session_applied: boolean;

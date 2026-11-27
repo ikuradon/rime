@@ -257,7 +257,9 @@ async fn run_step(
         event_id: done.event_id,
       }
     }
-    JobStep::PrepareRelays { .. } | JobStep::Defer { .. } => return Err(JobError::Invalid),
+    JobStep::PrepareRelays { .. } | JobStep::Defer { .. } | JobStep::Authorize { .. } => {
+      return Err(JobError::Invalid);
+    }
   };
   Ok(reply)
 }
