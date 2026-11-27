@@ -126,6 +126,7 @@ impl Database {
     isolated: bool,
   ) -> Result<AppendSyncReply> {
     let Session { account, key, .. } = *session;
+    require(body.suppress_push.is_none(), ErrorCode::BadRequest)?;
     let membership = scope(account, CounterKind::Membership);
     let member_version = u64::try_from(counter(&self.main, membership)?)?;
     let rotation = AppendSyncReply::RotationRequired { member_version };

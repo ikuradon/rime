@@ -166,6 +166,7 @@ fn singles(c: &mut Checker) {
   c.single::<NewDeviceBundle>("NewDeviceBundle");
   c.single::<PendingEnrollments>("PendingEnrollments");
   c.both::<JobClaimRequest>("JobClaimRequest");
+  c.parse::<JobClaimRequest>("JobClaimRequest.resume_approval.json");
   c.single::<ApprovalWait>("ApprovalWait");
   c.both::<JobClaim>("JobClaim");
   c.parse::<JobClaim>("JobClaim.after_sign.json");
@@ -185,7 +186,7 @@ fn singles(c: &mut Checker) {
   c.single::<EpochStaged>("EpochStaged");
   c.both::<JobOutcome>("JobOutcome");
   c.parse::<JobOutcome>("JobOutcome.awaiting_approval.json");
-  c.single::<AppendSyncRecord>("AppendSyncRecord");
+  c.both::<AppendSyncRecord>("AppendSyncRecord");
   c.single::<SyncRecords>("SyncRecords");
   c.single::<SyncKeyWraps>("SyncKeyWraps");
   c.both::<JobCompletion>("JobCompletion");
@@ -370,6 +371,7 @@ fn every_invalid_fixture_is_refused() {
       "CreateAccountRequest" => refused::<CreateAccountRequest>(&text),
       "CreateAccountResponse" => refused::<CreateAccountResponse>(&text),
       "ServerInfo" => refused::<ServerInfo>(&text),
+      "AppendSyncRecord" => refused::<AppendSyncRecord>(&text),
       "JobClaimRequest" => refused::<JobClaimRequest>(&text),
       "JobOutcome" => refused::<JobOutcome>(&text),
       "JobStep" => refused::<JobStep>(&text),

@@ -65,6 +65,13 @@ pub struct AppendSyncRecord {
   /// The record; its `seq` must be the current head + 1 and its
   /// `prev_hash` the head's hash.
   pub record: SyncRecord,
+  /// Skip the generic sync push for this append; omitted means normal delivery.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub suppress_push: Option<bool>,
 }
 
 /// Answer to [`AppendSyncRecord`].

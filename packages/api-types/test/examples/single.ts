@@ -117,7 +117,6 @@ export const single = {
       },
     ],
   } satisfies api.PendingEnrollments,
-  JobClaimRequest: { restart: lease } satisfies api.JobClaimRequest,
   JobClaim: {
     job_id: id,
     lease: { lease_id: id, fence: 2, expires_at: 1_790_000_030 },
@@ -235,7 +234,11 @@ export const single = {
     parts_missing: [1],
     wraps_received: 1,
   } satisfies api.EpochStaged,
-  AppendSyncRecord: { op_id: id, record: syncRecord } satisfies api.AppendSyncRecord,
+  AppendSyncRecord: {
+    op_id: id,
+    record: syncRecord,
+    suppress_push: true,
+  } satisfies api.AppendSyncRecord,
   SyncRecords: {
     records: [{ kind: "record", record: syncRecord }],
     head: { seq: 18, hash: id },
@@ -252,7 +255,6 @@ export const single = {
 };
 
 export const minimal = {
-  JobClaimRequest: {} satisfies api.JobClaimRequest,
   ApiError: { error: { code: "internal", message: "" } } satisfies api.ApiError,
   CreateAccountRequest: {
     op_id: id,

@@ -28,6 +28,13 @@ pub struct JobClaimRequest {
     deserialize_with = "crate::encoding::no_null"
   )]
   pub restart: Option<LeaseRef>,
+  /// Fence of the shared approval wait to resume. Excludes `restart`.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub approval_fence: Option<u64>,
 }
 
 /// A lease on a job, granted to one device.
@@ -240,7 +247,7 @@ pub enum JobStep {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobStepReply {
-  /// The device owns the approval wait and the lease has ended.
+  /// The shared approval wait is established and the lease has ended.
   Deferred {
     /// The wait established by the step.
     approval: ApprovalWait,
@@ -450,7 +457,7 @@ pub struct JobRelease {
 pub enum JobOutcomeState {
   /// Not closed; `lease_expires_at` says whether someone holds it.
   Open,
-  /// Waiting for one device's user decision; there is no live lease.
+  /// Waiting for a user decision on any eligible device; no lease is live.
   AwaitingApproval,
   /// Completed: `response_event_id` is the answer.
   Completed,
@@ -462,8 +469,6 @@ pub enum JobOutcomeState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalWait {
-  /// The device key that owns this wait.
-  pub waiting_device: Hex32,
   /// Fence of the lease that established this wait.
   pub fence: u64,
   /// Effective job deadline (Unix seconds).
@@ -488,13 +493,20 @@ pub struct JobOutcome {
     deserialize_with = "crate::encoding::no_null"
   )]
   pub lease_expires_at: Option<u64>,
-  /// Present exactly while `awaiting_approval`.
+  /// Present while waiting for approval or processing an approved job.
   #[serde(
     default,
     skip_serializing_if = "Option::is_none",
     deserialize_with = "crate::encoding::no_null"
   )]
   pub approval: Option<ApprovalWait>,
+  /// Fence of the lease that completed this job, for encrypted history.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub completed_fence: Option<u64>,
   /// The A signature fixed for it, if any (a successor job may use it
   /// after checking the id against its own request).
   #[serde(

@@ -6,6 +6,14 @@ import { single } from "./single.ts";
 
 /** Further positive forms of a type, as `<Type>.<case>.json`. */
 export const extra = {
+  // Maximal shape for §11. Real callers send one mode at a time.
+  JobClaimRequest: { restart: lease, approval_fence: lease.fence } satisfies api.JobClaimRequest,
+  "JobClaimRequest.minimal": {} satisfies api.JobClaimRequest,
+  "JobClaimRequest.resume_approval": { approval_fence: lease.fence } satisfies api.JobClaimRequest,
+  "AppendSyncRecord.minimal": {
+    op_id: id,
+    record: single.AppendSyncRecord.record,
+  } satisfies api.AppendSyncRecord,
   ApprovalWait: approval,
   // The §11 maximal shape checks optional fields. The live state below checks their combination.
   JobOutcome: {
@@ -13,6 +21,7 @@ export const extra = {
     state: "open",
     lease_expires_at: 1_790_000_030,
     approval,
+    completed_fence: lease.fence,
     user_signature: { event_id: id, sig },
     response_event_id: id,
     session_applied: false,

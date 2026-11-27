@@ -9,6 +9,8 @@ export const MAX_PREPARE_RELAYS = 8;
 export interface JobClaimRequest {
   /** Replace this device's matching live lease and advance its fence. */
   restart?: LeaseRef;
+  /** Fence of the shared approval wait to resume. Excludes `restart`. */
+  approval_fence?: number;
 }
 
 export interface Lease {
@@ -165,7 +167,6 @@ export interface JobRelease {
 export type JobOutcomeState = "open" | "awaiting_approval" | "completed" | "closed";
 
 export interface ApprovalWait {
-  waiting_device: Hex32;
   /** Fence of the lease that established this wait. */
   fence: number;
   /** Effective job deadline (Unix seconds). */
@@ -177,8 +178,10 @@ export interface JobOutcome {
   job_id: Hex32;
   state: JobOutcomeState;
   lease_expires_at?: number;
-  /** Present exactly while `awaiting_approval`. */
+  /** Present while awaiting approval or processing an approved job. */
   approval?: ApprovalWait;
+  /** Fence of the lease that completed this job, for encrypted history. */
+  completed_fence?: number;
   user_signature?: UserSignature;
   response_event_id?: Hex32;
   session_applied: boolean;

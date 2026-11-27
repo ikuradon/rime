@@ -15,6 +15,10 @@ const extraField: api.ServerInfo = { ...single.ServerInfo, extra: true };
 const unknownStep: api.JobStep = { step: "sign_anything", lease };
 // @ts-expect-error -- `restart` is omitted or names a lease and fence
 const nullRestart: api.JobClaimRequest = { restart: null };
+// @ts-expect-error -- the approval fence must be a number
+const nullApprovalFence: api.JobClaimRequest = { approval_fence: null };
+// @ts-expect-error -- suppress_push is omitted or boolean
+const nullSuppressPush: api.AppendSyncRecord = { ...single.AppendSyncRecord, suppress_push: null };
 // @ts-expect-error -- the old lease and fence are required
 const booleanRestart: api.JobClaimRequest = { restart: true };
 // @ts-expect-error -- `defer` needs the current lease
@@ -22,7 +26,7 @@ const deferNoLease: api.JobStep = { step: "defer" };
 const deferredNoDeadline: api.JobStepReply = {
   step: "deferred",
   // @ts-expect-error -- the reply needs the effective deadline
-  approval: { waiting_device: k1, fence: lease.fence },
+  approval: { fence: lease.fence },
 };
 // @ts-expect-error -- `approval` is omitted or contains the wait metadata
 const nullApproval: api.JobOutcome = { ...minimal.JobOutcome, approval: null };
@@ -48,6 +52,8 @@ const bareBegin: api.JobCompletion = { ...single.JobCompletion, session: { begin
 
 export const invalid = {
   "JobClaimRequest.null_restart": nullRestart,
+  "JobClaimRequest.null_approval_fence": nullApprovalFence,
+  "AppendSyncRecord.null_suppress_push": nullSuppressPush,
   "JobClaimRequest.boolean_restart": booleanRestart,
   "JobStep.defer_without_lease": deferNoLease,
   "JobStepReply.deferred_without_deadline": deferredNoDeadline,
