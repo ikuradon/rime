@@ -75,7 +75,7 @@ impl TestRelay {
     self.incoming.send(server).unwrap();
     timeout(DEADLINE, client_async(request, client))
       .await
-      .expect("WebSocket upgrade timed out")
+      .unwrap_or_else(|_| panic!("WebSocket upgrade timed out"))
       .map(|(socket, _)| socket)
   }
 
@@ -213,8 +213,9 @@ async fn unmatched_subscriber_survives_eight_concurrent_legal_bursts() {
 
 #[tokio::test(start_paused = true)]
 async fn receive_only_subscriber_survives_idle_period_via_server_ping() {
+  const IDLE_SECONDS: u32 = 1;
   let config = RelayConfig {
-    idle_timeout_seconds: 1,
+    idle_timeout_seconds: IDLE_SECONDS,
     ..RelayConfig::default()
   };
   let relay = TestRelay::new(config, BTreeSet::new());
@@ -222,14 +223,13 @@ async fn receive_only_subscriber_survives_idle_period_via_server_ping() {
   send(&mut subscriber, &json!(["REQ", "s", {}])).await;
   assert_eq!(reply(&mut subscriber).await, json!(["EOSE", "s"]));
 
-  let subscribed = Instant::now();
-  let idle = Duration::from_secs(1);
+  let idle_deadline = Instant::now() + Duration::from_secs(u64::from(IDLE_SECONDS));
   for _ in 0..4 {
     assert!(matches!(read(&mut subscriber).await, Message::Ping(_)));
     subscriber.flush().await.unwrap();
   }
 
-  assert!(Instant::now() - subscribed > idle);
+  assert!(Instant::now() > idle_deadline);
 
   // Use a fresh publisher so the subscriber is the only connection expected
   // to survive the idle window with no application commands.
