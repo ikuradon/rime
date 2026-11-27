@@ -18,6 +18,10 @@ export function stubStorage(): void {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
     removeItem: (key: string) => storage.delete(key),
+    key: (index: number) => [...storage.keys()][index] ?? null,
+    get length() {
+      return storage.size;
+    },
   });
 }
 
@@ -76,9 +80,9 @@ export async function connectClient(owner: Account, client: string): Promise<voi
   const connect = {
     kind: "decision",
     client,
-    requestId: "ui-connect",
+    requestId: `ui-connect-${client.slice(0, 8)}`,
     requestHash: "ee".repeat(32),
-    jobId: "ff".repeat(32),
+    jobId: `${client.slice(0, 2)}${"ff".repeat(31)}`,
     decision: { kind: "allow" },
     effect: { kind: "connect", permissions },
   } as const;

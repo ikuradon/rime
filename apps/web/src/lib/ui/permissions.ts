@@ -38,7 +38,7 @@ const MAX_KIND = 65_535;
  * 表示だけに使い、付与の初期値にはしない。読めない kind から署名の範囲を補わない。
  */
 export function parseRequestedPermissions(text: string | null): Permissions {
-  const methods = new Set<Nip46Method>(["get_public_key"]);
+  const methods = new Set<Nip46Method>();
   const kinds: { from: number; to: number }[] = [];
   let signAll = false;
   for (const raw of (text ?? "").split(",")) {
@@ -78,6 +78,11 @@ export function parseKindRanges(text: string): { from: number; to: number }[] | 
 
 export function formatKindRanges(ranges: readonly { from: number; to: number }[]): string {
   return ranges.map(({ from, to }) => (from === to ? `${from}` : `${from}-${to}`)).join(", ");
+}
+
+/** 要求の表示。クライアントが何も申告していなければ、その旨を出す（既定の許可とは別）。 */
+export function describeRequested(permissions: Permissions): string {
+  return permissions.methods.length === 0 ? "申告なし" : describePermissions(permissions);
 }
 
 export function describePermissions(permissions: Permissions): string {

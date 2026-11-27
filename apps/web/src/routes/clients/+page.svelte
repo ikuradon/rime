@@ -4,7 +4,7 @@
   import {
     approveClient,
     listClients,
-    resumeApproval,
+    resumeApprovals,
     restrictClient,
     type ClientRow,
     type ClientSettings,
@@ -40,8 +40,10 @@
     if (current === undefined) return;
     try {
       // 前回中断した承認があれば、同じ操作を引き継いで完了させる。
-      if (await resumeApproval(current).catch(() => false)) {
-        notice = "中断していた承認を完了しました。";
+      try {
+        if ((await resumeApprovals(current)) > 0) notice = "中断していた承認を完了しました。";
+      } catch (cause) {
+        error = `中断していた承認を完了できませんでした。${describeError(cause)}`;
       }
       rows = await listClients(current);
     } catch (cause) {

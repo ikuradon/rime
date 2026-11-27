@@ -1,7 +1,7 @@
 import type { ClientSession, ClientSessionList } from "@rime/api-types";
 import { ApiFailure, opId, type ApiClient } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
-import type { LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
+import type { Collision, LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
 
 /** 設定画面から行うクライアントの操作（設計書 4.4.5〜4.4.7）。 */
 export interface ClientSettings {
@@ -10,7 +10,7 @@ export interface ClientSettings {
   accountId: string;
   signerKey: string;
   /** 中断した承認を残す保存先。画面では localStorage。 */
-  pending?: Pick<Storage, "getItem" | "setItem" | "removeItem">;
+  pending?: Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
 }
 
 export interface ClientRow {
@@ -31,10 +31,23 @@ async function append(settings: ClientSettings, decision: LogDecision): Promise<
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     const reply = await settings.log.appendDecision(await snapshotOf(settings.log), decision);
     if (reply.result === "appended") return;
+    // 同じ内容の記録がすでに確定している（確定のあとで中断した）なら、完了として扱う。別の内容は衝突のまま。
+    if (reply.result === "tag_taken" && sameDecision(reply.collision, decision)) return;
     if (reply.result !== "behind") break;
   }
   /* oxlint-enable eslint/no-await-in-loop */
   throw new ApiFailure("conflict");
+}
+
+function sameDecision(collision: Collision, decision: LogDecision): boolean {
+  const taken = collision.kind === "record" ? collision.record : undefined;
+  return (
+    taken !== undefined &&
+    "operationId" in taken &&
+    "operationId" in decision &&
+    taken.kind === decision.kind &&
+    taken.operationId === decision.operationId
+  );
 }
 
 async function snapshotOf(log: PermissionLog): Promise<PermissionSnapshot> {
@@ -98,7 +111,8 @@ export async function restrictClient(
 }
 
 /** 結果が分からない（サーバ側で適用済みかもしれない）失敗の種類。 */
-const UNKNOWN_OUTCOME = new Set(["network", "unavailable", "internal"]);
+// 2xx の本文を読めない invalid_response も、サーバが適用したかどうか分からない。
+const UNKNOWN_OUTCOME = new Set(["network", "unavailable", "internal", "invalid_response"]);
 
 /** 中断しても引き継げるように、非秘密の操作だけを保存する。 */
 export interface PendingApproval {
@@ -111,21 +125,20 @@ export interface PendingApproval {
   stage: "http" | "confirm";
 }
 
-type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
 
-function pendingKey(settings: ClientSettings): string {
-  return `rime.pending-approval:${settings.accountId}`;
+// 操作 ID ごとに別のキーへ保存する。別のタブの操作を上書き・削除しない。
+function pendingPrefix(settings: ClientSettings): string {
+  return `rime.pending-approval:${settings.accountId}:`;
 }
 
 function pendingStorage(settings: ClientSettings): PendingStorage {
   return settings.pending ?? localStorage;
 }
 
-export function loadPending(settings: ClientSettings): PendingApproval | undefined {
+function parsePending(text: string | null): PendingApproval | undefined {
   try {
-    const value: unknown = JSON.parse(
-      pendingStorage(settings).getItem(pendingKey(settings)) ?? "null",
-    );
+    const value: unknown = JSON.parse(text ?? "null");
     if (
       value !== null &&
       typeof value === "object" &&
@@ -142,12 +155,28 @@ export function loadPending(settings: ClientSettings): PendingApproval | undefin
   return undefined;
 }
 
-function savePending(settings: ClientSettings, pending: PendingApproval): void {
-  pendingStorage(settings).setItem(pendingKey(settings), JSON.stringify(pending));
+/** 保存してある中断中の承認すべて。 */
+export function loadPending(settings: ClientSettings): PendingApproval[] {
+  const storage = pendingStorage(settings);
+  const prefix = pendingPrefix(settings);
+  const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index)).filter(
+    (key): key is string => key?.startsWith(prefix) === true,
+  );
+  return keys
+    .map((key) => parsePending(storage.getItem(key)))
+    .filter((entry): entry is PendingApproval => entry !== undefined);
 }
 
-function clearPending(settings: ClientSettings): void {
-  pendingStorage(settings).removeItem(pendingKey(settings));
+function savePending(settings: ClientSettings, pending: PendingApproval): void {
+  pendingStorage(settings).setItem(
+    pendingPrefix(settings) + pending.operationId,
+    JSON.stringify(pending),
+  );
+}
+
+/** 自分の操作だけを消す。 */
+function clearPending(settings: ClientSettings, operationId: string): void {
+  pendingStorage(settings).removeItem(pendingPrefix(settings) + operationId);
 }
 
 /** StartSessionRequest。結果が分からないときは同じ op_id で数回送り直す（サーバは受理済みなら同じ応答を返す）。 */
@@ -188,7 +217,7 @@ async function finishApproval(
       row = await startSession(settings, op);
     } catch (error) {
       if (error instanceof ApiFailure && !UNKNOWN_OUTCOME.has(error.code)) {
-        clearPending(settings);
+        clearPending(settings, op.operationId);
         await record(settings, { kind: "cancel_session", operationId: op.operationId }).catch(
           () => null,
         );
@@ -198,7 +227,7 @@ async function finishApproval(
     savePending(settings, { ...op, stage: "confirm" });
   }
   await record(settings, { kind: "confirm_session", operationId: op.operationId });
-  clearPending(settings);
+  clearPending(settings, op.operationId);
   return row;
 }
 
@@ -231,12 +260,25 @@ export async function approveClient(
   return finishApproval(settings, op);
 }
 
-/** 中断した承認があれば、同じ操作を引き継いで完了させる。引き継いだら true。 */
-export async function resumeApproval(settings: ClientSettings): Promise<boolean> {
-  const pending = loadPending(settings);
-  if (pending === undefined) return false;
-  await finishApproval(settings, pending);
-  return true;
+/**
+ * 中断した承認があれば、同じ操作を引き継いで完了させる。引き継いだ件数を返す。
+ * 一件が失敗しても残りを続け、最初のエラーを最後に投げる（保存した操作は残る）。
+ */
+export async function resumeApprovals(settings: ClientSettings): Promise<number> {
+  let first: Error | undefined;
+  let done = 0;
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (const pending of loadPending(settings)) {
+    try {
+      await finishApproval(settings, pending);
+      done += 1;
+    } catch (error) {
+      first ??= error instanceof Error ? error : new ApiFailure("unavailable");
+    }
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  if (first !== undefined) throw first;
+  return done;
 }
 
 function record(

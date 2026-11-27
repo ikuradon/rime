@@ -9,13 +9,13 @@ import {
 import { devices } from "../account/index.ts";
 import { nsecOf } from "../storage/wasm-support.ts";
 import { boot } from "./account-flow.ts";
-import { browser, required, storage, stubStorage } from "./flow-support.ts";
-import { resumable } from "./session-support.ts";
+import { browser, registerOwner, required, storage, stubStorage } from "./flow-support.ts";
+import { readyAccount, resumable, skewedClock } from "./session-support.ts";
 import { Registration } from "./registration-flow.ts";
 
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(5);
+  if (available) server = await launchDeviceServer(6);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -59,6 +59,25 @@ test.skipIf(!available)(
     expect(list.devices[0]?.state).toBe("active");
     expect(list.devices[0]?.pairs.filter((pair) => pair.state === "active")).toHaveLength(2);
     expect(storage.has("rime.registration")).toBe(false);
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "retrying on the same screen after B's round 2 failed keeps the accepted round 1",
+  async () => {
+    const rt = await browser(server, failingOn("dkg_round2", 2));
+    const registration = await Registration.start(rt, {
+      kind: "dkg",
+      name: "Same screen",
+      invite: server.invite(4),
+    });
+    await expect(registration.run()).rejects.toMatchObject({ code: "conflict" });
+    expect(registration.step).toBe("signer");
+    // 同じ画面の「B をやり直す」: 受理済みの round 1 を別の DKG 状態でやり直さない。
+    const { account } = await registration.run();
+    const pairs = required((await devices(account.api)).devices[0], "the device").pairs;
+    expect(pairs.filter((pair) => pair.state === "active")).toHaveLength(2);
   },
   60_000,
 );
@@ -112,4 +131,15 @@ test.skipIf(!available)(
     expect((await resumed.checkTransfer()).state).toBe("pending");
   },
   90_000,
+);
+
+test.skipIf(!available)(
+  "the account's clock is corrected at boot, so deadlines use server time",
+  async () => {
+    const owner = await registerOwner(server, 5);
+    const rt = { ...owner.rt, transport: skewedClock(server, 10) };
+    const account = readyAccount(await boot(rt));
+    expect(account.api.now() - Math.floor(Date.now() / 1000)).toBeGreaterThan(5);
+  },
+  60_000,
 );

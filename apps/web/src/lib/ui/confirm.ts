@@ -165,6 +165,12 @@ export class ConfirmController {
     if (this.state.phase !== "looking") this.set({ phase: "looking" });
     const approve = (notice: ApprovalRequest, signal: AbortSignal): Promise<Approval> =>
       new Promise<Approval>((resolve, reject) => {
+        // claim や復号の待ちの間に、画面を離れた・締め切りが過ぎたなら、待ちを作らず署名器に戻す。
+        const deadline = Math.min(this.query.deadline, notice.deadline);
+        if (this.stopped || this.deps.now() >= deadline) {
+          reject(new Error(this.stopped ? "left" : "expired"));
+          return;
+        }
         this.resolveLocal = resolve;
         this.rejectLocal = reject;
         this.deadline = Math.min(this.query.deadline, notice.deadline);
@@ -175,6 +181,7 @@ export class ConfirmController {
         });
         this.set({ phase: "ready", request: notice, via: "page" });
       });
+    if (this.stopped) return;
     try {
       const result = await this.deps.takeOver(approve);
       if (this.stopped || this.finished()) return;

@@ -129,23 +129,32 @@ export class Registration {
   ): Promise<void> {
     if (this.done[purpose]) return;
     this.step = purpose;
-    if (this.reloaded.delete(purpose) && (await this.reconcile(accountId, purpose))) {
-      this.done[purpose] = true;
-      return;
+    // 同じ画面での再試行は、作成済みの実体（ラウンドの操作 ID と DKG の状態を持つ）をそのまま使う。
+    // 再読み込み後の最初の一回だけ、サーバの状態を照合する。照合が一時的に失敗しても消費しない。
+    let enrollment = purpose === "user" ? this.user : this.signer;
+    if (enrollment === undefined && this.reloaded.has(purpose)) {
+      if (await this.reconcile(accountId, purpose)) {
+        this.reloaded.delete(purpose);
+        this.done[purpose] = true;
+        return;
+      }
+      this.reloaded.delete(purpose);
     }
-    const { wasm, db } = this.rt;
-    const { ops, kind } = this.saved;
-    const enrollment = new InitialEnrollment(
-      wasm,
-      db,
-      this.api,
-      accountId,
-      purpose,
-      ops[purpose],
-      purpose === "user" ? kind : "dkg",
-    );
-    if (purpose === "user") this.user = enrollment;
-    else this.signer = enrollment;
+    if (enrollment === undefined) {
+      const { wasm, db } = this.rt;
+      const { ops, kind } = this.saved;
+      enrollment = new InitialEnrollment(
+        wasm,
+        db,
+        this.api,
+        accountId,
+        purpose,
+        ops[purpose],
+        purpose === "user" ? kind : "dkg",
+      );
+      if (purpose === "user") this.user = enrollment;
+      else this.signer = enrollment;
+    }
     // 始めた時点で登録の ID を保存する。再読み込みのあと、この ID で状態を取り直す。
     this.remember(purpose, (await enrollment.begin()).enrollment_id);
     await enrollment.activate(purpose === "user" ? nsec : undefined);

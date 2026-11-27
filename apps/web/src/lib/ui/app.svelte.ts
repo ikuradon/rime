@@ -74,6 +74,7 @@ class AppState {
   /** 登録・追加が終わった端末を ready にする。 */
   async adopt(account: Account, persistent: boolean, publish = false): Promise<void> {
     // 新しいアカウントの最初の鍵世代。失敗しても画面は使え、後で端末の追加などのときにやり直す。
+    await account.api.server().catch(() => null);
     if (publish) await syncMembership(account).catch(() => null);
     this.account = account;
     this.persistent = persistent;

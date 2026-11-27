@@ -2,6 +2,7 @@ import { describe, expect, test } from "vite-plus/test";
 import {
   buildPermissions,
   describePermissions,
+  describeRequested,
   parseKindRanges,
   parseRequestedPermissions,
   readNostrConnect,
@@ -10,7 +11,7 @@ import {
 describe("requested permissions", () => {
   test("reads the NIP-46 perms string and keeps only methods the user can grant", () => {
     expect(parseRequestedPermissions("sign_event:1,sign_event:7,nip44_encrypt,bogus")).toEqual({
-      methods: ["get_public_key", "sign_event", "nip44_encrypt"],
+      methods: ["sign_event", "nip44_encrypt"],
       kinds: [
         { from: 1, to: 1 },
         { from: 7, to: 7 },
@@ -20,14 +21,15 @@ describe("requested permissions", () => {
 
   test("unreadable kinds never widen the signing range", () => {
     expect(parseRequestedPermissions("sign_event:abc,sign_event:99999")).toEqual({
-      methods: ["get_public_key", "sign_event"],
+      methods: ["sign_event"],
       kinds: [],
     });
   });
 
   test("a bare sign_event asks for every kind; none asked gives no kinds", () => {
     expect(parseRequestedPermissions("sign_event").kinds).toEqual([{ from: 0, to: 65_535 }]);
-    expect(parseRequestedPermissions(null)).toEqual({ methods: ["get_public_key"], kinds: [] });
+    expect(parseRequestedPermissions(null)).toEqual({ methods: [], kinds: [] });
+    expect(describeRequested(parseRequestedPermissions(null))).toBe("申告なし");
   });
 
   test("rejects malformed kind ranges", () => {
@@ -58,7 +60,7 @@ describe("nostrconnect:// preview", () => {
       client,
       relays: ["wss://relay.example"],
       name: "App",
-      requested: { methods: ["get_public_key", "sign_event"] },
+      requested: { methods: ["sign_event"] },
     });
   });
 

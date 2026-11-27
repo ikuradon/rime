@@ -100,6 +100,8 @@ export async function boot(rt: Runtime): Promise<Boot> {
   if (accountId === null || identity === undefined) return { kind: "joining", key };
   const account = openAccount(rt, key, accountId, identity);
   try {
+    // 確認ページやキットの期限の判断に使う時計を、このアカウントの API で補正しておく。
+    await account.api.server();
     const list = await devices(account.api);
     const self = list.devices.find((device) => device.device_key === key.publicKey);
     if (self?.state !== "active") return { kind: "joining", key };

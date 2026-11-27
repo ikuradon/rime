@@ -2,29 +2,27 @@
  * 確認ページの契約（P8 の通知・サービスワーカーと P9 の確認ページが共有する）。
  *
  * 流れ:
- * 1. ロック画面の通知は一般の文言だけ（詳細・クライアント名・権限は載せない）。
- *    クリックで {@link confirmUrl} の URL を開く。auth_url は使わない。
- * 2. 確認ページ（/confirm）は URL の account と job だけを受け取る。秘密・要求の中身は URL に載せない。
- *    ページ自身は job を claim しない（リースは署名器だけが持つ）。
- * 3. 保留中の要求の詳細は、サービスワーカーが保持している ApprovalRequest（lib/signer の
- *    `approve(notice, signal)` に渡されたもの）を、BroadcastChannel {@link APPROVAL_CHANNEL} 経由で
- *    ページが取り寄せる。
- * 4. ページは詳細（クライアント鍵・名前・URL・要求権限・残り時間）を見せ、
- *    承認なら利用者が選んだ Permissions を、拒否なら deny を {@link ApprovalMessage} の decide で返す。
- *    サービスワーカーは `approve` の Promise を `Approval` で解決する（承認: `{kind:"allow",permissions}`、
- *    拒否: `{kind:"deny"}`）。ページはそれ以外に署名器を呼ばない。
- * 5. 締め切りまたはリース終了（approve の signal が abort）では、サービスワーカーが `closed` を送る。
- *    ページは「この要求はすでに終了しました」と表示し、ボタンを無効にする。
- * 6. iPhone では SW が承認待ちの間に止められうる。そこでジョブごとに Web Locks の排他
- *    {@link jobLockName} を使い、ジョブを処理する側（SW またはページ）だけが進む:
+ * 1. ロック画面の通知は一般の文言だけ（詳細・クライアント名・権限は載せない）。クリックで
+ *    {@link confirmUrl} の URL（`/confirm?account=&job=&deadline=<UNIX 秒>`）を開く。auth_url は使わない。
+ *    URL に載せるのは公開してよい値だけで、秘密・要求の中身は載せない。
+ * 2. 保留中の要求の詳細は、SW が保持している ApprovalRequest（lib/signer の `approve(notice, signal)` に
+ *    渡されたもの）を BroadcastChannel {@link APPROVAL_CHANNEL} 経由で、ページが `approval.get` で取り寄せる。
+ *    SW は `approval.pending`、判断の受付は `approval.accepted`、終了は `approval.closed` で答える。
+ * 3. ページは詳細を見せ、利用者が選んだ権限（既定は公開鍵を教えることだけ。要求の権限は「求めている内容」の
+ *    表示だけ）を `approval.decide` で返す。SW は `approve` の Promise を `Approval` で解決する。
+ * 4. 締め切りまたはリース終了（approve の signal が abort）で、SW は `approval.closed` を送る。
+ *    判断を受け付けたあとの abort は後片付けで、ページは終了と見なさない。
+ * 5. ジョブごとの Web Locks の排他 {@link jobLockName} で、処理する側（SW かページ）だけが進む:
  *    - SW は job を処理する間 `navigator.locks.request(jobLockName(...), {ifAvailable: true}, …)` で
- *      ロックを保持する。取れなければ（すでにページが処理中なら）そのジョブは処理しない。
- *    - ページは同じ名前を `{ifAvailable: true}` で要求する。取れたら SW はいない（または止められた）
- *      ので、ページ自身が lib/signer の `Signer.handlePush({type:"job", …})` で同じジョブを
- *      claim し直し（同じ端末のリース再取得は設計書 4.4.3 で可）、ページの承認フォームを
- *      `approve` コールバックとして、判断の記録から応答までを進める。ロックは処理が終わるまで保持する。
- *      取れなければ SW が処理中なので、ページは approval.get を繰り返して pending を待つ。
- *    - 締め切り（URL の deadline）を過ぎていれば、どちらの経路でも「終了済み」。
+ *      ロックを保持する。取れなければ（ページが処理中なら）そのジョブは処理しない。
+ *    - ページは締め切りまで、同じ名前を `{ifAvailable: true}` で繰り返し要求する。取れたら SW はいない
+ *      （または止められた）ので、ページ自身が lib/signer の `Signer.handlePush({type:"job", …})` で
+ *      ジョブを確かめ直して（claim し直し）、ページの承認フォームを `approve` として応答まで進める。
+ *      ロックは処理が終わる（または画面を離れる）まで保持する。取れない間は SW が処理中なので
+ *      `approval.get` を繰り返して `pending` を待つ。画面を離れたら待ちを解いてリースとロックを放す。
+ *    - 有効な締め切りは、URL の deadline と署名器の ApprovalRequest.deadline の早いほう。時刻は API の時刻。
+ * 6. 受け取るメッセージは、必須項目・値の形・対象のアカウントとジョブ・現在の状態を検査してから使う。
+ *    検査の上限は署名器の受理範囲（各文字列 4096 バイトまで）にそろえる。契約外のものは無視する。
  */
 import type { Approval, ApprovalRequest } from "../signer/index.ts";
 
@@ -33,9 +31,6 @@ export const CONFIRM_PATH = "/confirm";
 
 /** 同じオリジンのページとサービスワーカーの間で使う BroadcastChannel の名前。 */
 export const APPROVAL_CHANNEL = "rime-approval";
-
-/** ページが `pending` を待つ時間。これを過ぎたら「すでに終了」と見なす。 */
-export const APPROVAL_LOOKUP_MS = 3000;
 
 /** ジョブごとの排他ロックの名前（SW とページが同じ名前を使う）。 */
 export function jobLockName(accountId: string, jobId: string): string {
@@ -98,8 +93,14 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/** 署名器（rime-core の NIP-46 パーサー）が受理する、connect の各文字列の上限（バイト）。 */
+const MAX_FIELD_BYTES = 4096;
+const encoder = new TextEncoder();
+
 function text(value: unknown): value is string | null {
-  return value === null || (typeof value === "string" && value.length <= 2048);
+  return (
+    value === null || (typeof value === "string" && encoder.encode(value).length <= MAX_FIELD_BYTES)
+  );
 }
 
 function asText(value: unknown): string | null {

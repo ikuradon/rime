@@ -150,3 +150,88 @@ describe("messages and deadlines", () => {
     await running;
   });
 });
+
+describe("leaving while the signer is still claiming", () => {
+  test("an approve that starts after leaving is rejected so the lease and lock are released", async () => {
+    let enter: (() => void) | undefined;
+    const gate = new Promise<void>((open) => {
+      enter = open;
+    });
+    const outcomes: string[] = [];
+    const { controller } = setup({
+      held: false,
+      takeOver: async (approve) => {
+        // claim・復号の待ち（この間に利用者が画面を離れる）
+        await gate;
+        try {
+          await approve(request, new AbortController().signal);
+        } catch (error) {
+          outcomes.push(String(error));
+          throw error;
+        }
+        return "completed";
+      },
+    });
+    const running = controller.start();
+    await vi.waitFor(() => {
+      expect(controller.state.phase).toBe("looking");
+    });
+    controller.stop();
+    enter?.();
+    await running;
+    expect(outcomes).toEqual(["Error: left"]);
+  });
+});
+
+describe("leaving or timing out while the signer is still claiming", () => {
+  test("an approve that starts after the deadline is rejected too", async () => {
+    const clock = { now: 1000 };
+    const outcomes: string[] = [];
+    let enter: (() => void) | undefined;
+    const gate = new Promise<void>((open) => {
+      enter = open;
+    });
+    const { controller } = setup({
+      held: false,
+      now: () => clock.now,
+      takeOver: async (approve) => {
+        await gate;
+        try {
+          await approve(request, new AbortController().signal);
+        } catch (error) {
+          outcomes.push(String(error));
+        }
+        return "released";
+      },
+    });
+    const running = controller.start();
+    clock.now = request.deadline + 1;
+    enter?.();
+    await running;
+    expect(outcomes).toEqual(["Error: expired"]);
+  });
+});
+
+const big = (size: number) => ({
+  ...request,
+  request: {
+    metadata: { name: "a".repeat(size), url: "u".repeat(size), image: null },
+    requestedPermissions: "p".repeat(size),
+  },
+});
+
+describe("channel limits match the signer's", () => {
+  test("accepts a 4096-byte permission string and metadata, refuses 4097 bytes", async () => {
+    const { channel, controller } = setup({ held: true });
+    const running = controller.start();
+    await vi.waitFor(() => {
+      expect(channel.sent.length).toBeGreaterThan(0);
+    });
+    channel.emit({ type: "approval.pending", request: big(4097) });
+    expect(controller.state.phase).toBe("looking");
+    channel.emit({ type: "approval.pending", request: big(4096) });
+    expect(controller.state.phase).toBe("ready");
+    controller.stop();
+    await running;
+  });
+});

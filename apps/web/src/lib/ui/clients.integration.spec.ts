@@ -8,17 +8,23 @@ import {
   approveClient,
   listClients,
   loadPending,
-  resumeApproval,
+  resumeApprovals,
   type ClientSettings,
 } from "./clients.ts";
 import { stubStorage } from "./flow-support.ts";
-import { blockedClient, logFailingConfirm, losingSessionReply } from "./session-support.ts";
+import {
+  blockedClient,
+  blockedKeys,
+  logFailingConfirm,
+  logLosingConfirmResult,
+  losingSessionReply,
+} from "./session-support.ts";
 
 const minimal = { methods: ["get_public_key"] as const, kinds: [] };
 
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(4);
+  if (available) server = await launchDeviceServer(8);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -43,7 +49,7 @@ test.skipIf(!available)(
     ).rejects.toMatchObject({
       code: "conflict",
     });
-    expect(loadPending(settings)).toBeUndefined();
+    expect(loadPending(settings)).toEqual([]);
     expect((await stateOf(settings, client))?.blocked).toBe(false);
   },
   90_000,
@@ -59,7 +65,7 @@ test.skipIf(!available)(
     await approveClient(lossy, client, "unblock", minimal, generation);
     expect(sent).toHaveLength(2);
     expect(sent[0]).toBe(sent[1]);
-    expect(loadPending(settings)).toBeUndefined();
+    expect(loadPending(settings)).toEqual([]);
     expect(await stateOf(settings, client)).toMatchObject({ blocked: false, connected: true });
   },
   90_000,
@@ -76,10 +82,62 @@ test.skipIf(!available)(
       code: "conflict",
     });
     // サーバは受理済み。取り消し（cancel_session）は書かず、操作を保存して残す。
-    expect(loadPending(settings)).toMatchObject({ stage: "confirm", kind: "unblock" });
-    expect(await resumeApproval(settings)).toBe(true);
-    expect(loadPending(settings)).toBeUndefined();
+    expect(loadPending(settings)).toMatchObject([{ stage: "confirm", kind: "unblock" }]);
+    expect(await resumeApprovals(settings)).toBe(1);
+    expect(loadPending(settings)).toEqual([]);
     expect(await stateOf(settings, client)).toMatchObject({ blocked: false, connected: true });
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "a confirm_session already committed in the log lets the saved operation finish",
+  async () => {
+    const { owner, settings, client, generation } = await blockedClient(server, 3);
+    const lying = { ...settings, log: logLosingConfirmResult(owner.log) };
+    await expect(
+      approveClient(lying, client, "unblock", minimal, generation),
+    ).rejects.toMatchObject({
+      code: "conflict",
+    });
+    expect(loadPending(settings)).toHaveLength(1);
+    // 再開: 同じ op ID の確定がすでにログにある。同じ内容なので完了として扱う。
+    expect(await resumeApprovals(settings)).toBe(1);
+    expect(loadPending(settings)).toEqual([]);
+    expect(await stateOf(settings, client)).toMatchObject({ blocked: false, connected: true });
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "a 2xx reply whose body is lost is resent with the same op_id, never cancelled",
+  async () => {
+    const { owner, settings, client, generation } = await blockedClient(server, 4);
+    const sent: string[] = [];
+    const transport = losingSessionReply(server, sent, "garble");
+    const api = server.signed(owner.key, transport);
+    await approveClient({ ...settings, api }, client, "unblock", minimal, generation);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toBe(sent[1]);
+    expect(await stateOf(settings, client)).toMatchObject({ blocked: false, connected: true });
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "one operation finishing does not erase another operation's saved resume info",
+  async () => {
+    const { owner, settings, first, second } = await blockedKeys(server, 5, 2);
+    const stuck = { ...settings, log: logFailingConfirm(owner.log) };
+    await expect(
+      approveClient(stuck, first.key, "unblock", minimal, first.generation),
+    ).rejects.toMatchObject({ code: "conflict" });
+    // 別のクライアントの承認は普通に完了する（タブをまたいだ並行を模す）。
+    await approveClient(settings, second.key, "unblock", minimal, second.generation);
+    expect(loadPending(settings).map((entry) => entry.client)).toEqual([first.key]);
+    expect(await resumeApprovals(settings)).toBe(1);
+    expect(loadPending(settings)).toEqual([]);
+    expect((await stateOf(settings, first.key))?.blocked).toBe(false);
   },
   90_000,
 );

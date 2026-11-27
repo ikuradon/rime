@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 const client = "ab".repeat(32);
 const mocks = vi.hoisted(() => ({
   listClients: vi.fn<() => Promise<unknown[]>>(),
-  resumeApproval: vi.fn<() => Promise<boolean>>(),
+  resumeApprovals: vi.fn<() => Promise<number>>(),
   restrictClient: vi.fn<(s: unknown, c: string, e: string, g: number) => Promise<void>>(),
   approveClient:
     vi.fn<
@@ -40,7 +40,7 @@ const row = (blocked: boolean) => ({
 });
 
 beforeEach(() => {
-  mocks.resumeApproval.mockResolvedValue(false);
+  mocks.resumeApprovals.mockResolvedValue(0);
   mocks.listClients.mockResolvedValue([row(false)]);
 });
 afterEach(() => {
@@ -111,4 +111,11 @@ test("an unblock form stays bound to the generation it showed and closes on a co
   expect(await screen.findByText(/別の端末が先に/u)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "解除して承認する" })).toBeNull();
   expect(screen.getByRole("button", { name: "ブロックを解除する" })).toBeTruthy();
+});
+
+test("a failing resume of a saved approval is shown, not swallowed", async () => {
+  mocks.resumeApprovals.mockRejectedValueOnce(new ApiFailure("conflict", 409));
+  render(Page);
+  expect(await screen.findByText(/中断していた承認を完了できませんでした/u)).toBeTruthy();
+  expect(await screen.findByText("接続中")).toBeTruthy();
 });

@@ -11,7 +11,7 @@
   import { app } from "../../lib/ui/app.svelte.ts";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import {
-    describePermissions,
+    describeRequested,
     MINIMAL_PERMISSIONS,
     parseRequestedPermissions,
   } from "../../lib/ui/permissions.ts";
@@ -119,7 +119,7 @@
       <p>
         クライアントが求めている内容:
         <strong>
-          {describePermissions(parseRequestedPermissions(request.request.requestedPermissions))}
+          {describeRequested(parseRequestedPermissions(request.request.requestedPermissions))}
         </strong>
       </p>
       <p class="muted">

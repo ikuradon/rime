@@ -4,7 +4,7 @@
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import { describeError } from "../../lib/ui/messages.ts";
   import {
-    describePermissions,
+    describeRequested,
     MINIMAL_PERMISSIONS,
     readNostrConnect,
     type NostrConnectInfo,
@@ -133,7 +133,7 @@
           </p>
           <p class="muted mono">{info.client}</p>
           <p class="muted">Relay: {info.relays.join("、")}</p>
-          <p>求めている内容（自己申告）: <strong>{describePermissions(info.requested)}</strong></p>
+          <p>求めている内容（自己申告）: <strong>{describeRequested(info.requested)}</strong></p>
           <p>許す権限を選んで承認してください。初めは公開鍵を教えることだけです。</p>
         </div>
         <PermissionEditor
