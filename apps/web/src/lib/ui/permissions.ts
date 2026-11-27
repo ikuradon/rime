@@ -1,4 +1,5 @@
 import { parseUri } from "../signer/outbound.ts";
+import { metaFromParams, type ClientMeta } from "./client-meta.ts";
 import type { Nip46Method, Permissions } from "../policy/index.ts";
 
 /** 画面で選べるメソッド（connect・logout・ping は常に許されるか、権限の対象外）。 */
@@ -108,8 +109,8 @@ export function buildPermissions(
 export interface NostrConnectInfo {
   client: string;
   relays: string[];
-  name: string | null;
-  url: string | null;
+  /** 申告値は無害化済み。画像は読まない。常に「未検証」と一緒に出す（5.5）。 */
+  meta: ClientMeta;
   requested: Permissions;
 }
 
@@ -122,8 +123,7 @@ export function readNostrConnect(uri: string): NostrConnectInfo | null {
     return {
       client,
       relays,
-      name: url.searchParams.get("name"),
-      url: url.searchParams.get("url"),
+      meta: metaFromParams(url.searchParams),
       requested: parseRequestedPermissions(url.searchParams.get("perms")),
     };
   } catch {

@@ -1,0 +1,86 @@
+/**
+ * クライアントが申告したメタデータの無害化（設計 5.5）。申告したアプリの鍵 C は分かっても、
+ * 名称・サイトの所有は検証できないので、常に `{ name, host }` に落として「未検証」と一緒に出す。
+ * 画像は読まない・取得しない・保存しない。
+ */
+export interface ClientMeta {
+  name: string | null;
+  host: string | null;
+}
+
+export const NO_META: ClientMeta = { name: null, host: null };
+
+const MAX_JSON_BYTES = 2048;
+const MAX_URL_BYTES = 512;
+const MAX_NAME_SCALARS = 64;
+const encoder = new TextEncoder();
+
+// 制御文字（改行・タブを含む）、行・段落の区切り、bidi 制御（ALM・LRM・RLM・埋め込み・分離）。
+const REMOVED = /[\p{Cc}\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069]/gu;
+
+export function sanitizeName(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.isWellFormed()) return null;
+  const cleaned = raw.normalize("NFC").replaceAll(REMOVED, "").replaceAll(/\s+/gu, " ").trim();
+  const cut = Array.from(cleaned).slice(0, MAX_NAME_SCALARS).join("").trim();
+  return cut === "" ? null : cut;
+}
+
+/** 512 バイトまでの絶対 HTTPS URL（ユーザー情報・フラグメントなし）から、ASCII ホストと実効ポートだけを採る。 */
+export function sanitizeHost(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.isWellFormed()) return null;
+  if (encoder.encode(raw).length > MAX_URL_BYTES) return null;
+  // URL パーサは空白・改行を黙って捨てる。申告値は一字でも混ざっていれば捨てる。
+  if (/[\p{Cc}\s#]/u.test(raw)) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.hash !== "") {
+    return null;
+  }
+  // eslint-disable-next-line no-control-regex
+  if (url.hostname === "" || !/^[\u0021-\u007E]+$/u.test(url.hostname)) return null;
+  return url.port === "" ? url.hostname : `${url.hostname}:${url.port}`;
+}
+
+export function toMeta(name: unknown, url: unknown): ClientMeta {
+  return { name: sanitizeName(name), host: sanitizeHost(url) };
+}
+
+/** `connect` の第 4 引数（UTF-8 2 KiB までの JSON オブジェクト）。認識する値は文字列だけ。 */
+export function metaFromJson(text: unknown): ClientMeta {
+  if (typeof text !== "string" || encoder.encode(text).length > MAX_JSON_BYTES) return NO_META;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return NO_META;
+  }
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return NO_META;
+  const record: Record<string, unknown> = Object.fromEntries(Object.entries(value));
+  return toMeta(record["name"], record["url"]);
+}
+
+/** `nostrconnect://` の query。同じ項目が複数あれば欠落として扱う。`image` は見ない。 */
+export function metaFromParams(params: URLSearchParams): ClientMeta {
+  const single = (key: string): string | null => {
+    const all = params.getAll(key);
+    return all.length === 1 ? (all[0] ?? null) : null;
+  };
+  return toMeta(single("name"), single("url"));
+}
+
+/** C の短縮鍵（先頭と末尾）。完全な鍵は別に展開して照合させる。 */
+export function shortKey(key: string): string {
+  return key.length <= 14 ? key : `${key.slice(0, 8)}…${key.slice(-6)}`;
+}
+
+/** 文字列だけの要約（通知や履歴の本文用）。名称が空なら C の短縮鍵。 */
+export function unverifiedText(meta: ClientMeta, client: string): string {
+  const who = meta.name === null ? shortKey(client) : `『${meta.name}』 · ${shortKey(client)}`;
+  return meta.host === null
+    ? `未検証のアプリ ${who}`
+    : `未検証のアプリ ${who}（未検証のサイト ${meta.host}）`;
+}

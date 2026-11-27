@@ -1,10 +1,11 @@
 <script lang="ts">
   import { app } from "../../lib/ui/app.svelte.ts";
   import CopyBox from "../../lib/ui/components/CopyBox.svelte";
+  import ConnectPreview from "../../lib/ui/components/ConnectPreview.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
+  import QrScanner from "../../lib/ui/components/QrScanner.svelte";
   import { describeError } from "../../lib/ui/messages.ts";
   import {
-    describeRequested,
     MINIMAL_PERMISSIONS,
     readNostrConnect,
     type NostrConnectInfo,
@@ -17,6 +18,7 @@
   let notice = $state("");
   let busy = $state(false);
   let pasted = $state("");
+  let scanning = $state(false);
   // 確認した URI と、その表示内容を一緒に持つ。入力を変えたら破棄する。
   let confirmed = $state<{ uri: string; info: NostrConnectInfo } | undefined>();
 
@@ -45,6 +47,28 @@
       error =
         "nostrconnect:// の形式ではありません。クライアントが出したコードをそのまま貼ってください。";
     }
+  }
+
+  function startScan(): void {
+    if (busy || scanning) return;
+    error = "";
+    notice = "";
+    confirmed = undefined;
+    scanning = true;
+  }
+
+  // 読んだ文字列は検査だけに使い、記録も遷移もしない。確認するまで接続は始めない。
+  function scanned(text: string): void {
+    if (!scanning) return;
+    scanning = false;
+    const info = readNostrConnect(text);
+    if (info === null) {
+      error =
+        "接続用の QR コード（nostrconnect://）ではありません。下の欄にコードを貼り付けてください。";
+      return;
+    }
+    pasted = text;
+    confirmed = { uri: text, info };
   }
 
   async function connect(permissions: Permissions): Promise<void> {
@@ -114,7 +138,23 @@
         spellcheck="false"
         rows="3"
         placeholder="nostrconnect://…"></textarea>
+      {#if scanning}
+        <QrScanner
+          onText={scanned}
+          pasteHint="下の欄にコードを貼り付けてください。"
+          onFailure={(message) => {
+            scanning = false;
+            error = message;
+          }}
+          onCancel={() => {
+            scanning = false;
+          }}
+        />
+      {/if}
       <div class="actions">
+        <button type="button" class="secondary" onclick={startScan} disabled={busy || scanning}>
+          QR を読み取る
+        </button>
         <button
           type="button"
           class="secondary"
@@ -126,16 +166,7 @@
       </div>
       {#if confirmed !== undefined}
         {@const info = confirmed.info}
-        <div class="notice">
-          <p>
-            クライアント: <strong>{info.name ?? "（名前なし）"}</strong>
-            {#if info.url !== null}<span class="muted">（{info.url}）</span>{/if}
-          </p>
-          <p class="muted mono">{info.client}</p>
-          <p class="muted">Relay: {info.relays.join("、")}</p>
-          <p>求めている内容（自己申告）: <strong>{describeRequested(info.requested)}</strong></p>
-          <p>許す権限を選んで承認してください。初めは公開鍵を教えることだけです。</p>
-        </div>
+        <ConnectPreview {info} />
         <PermissionEditor
           initial={MINIMAL_PERMISSIONS}
           submitLabel="承認してつなぐ"
