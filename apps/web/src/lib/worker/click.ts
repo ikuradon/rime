@@ -19,7 +19,9 @@ export async function openNotificationTarget(
   origin: string,
   data: unknown,
 ): Promise<void> {
-  const target = new URL(clickTarget(data), origin);
+  // 解決した後の URL を SW のオリジンと照合する（文字列の先頭の検査だけでは足りない）。
+  let target = new URL(clickTarget(data), origin);
+  if (target.origin !== new URL(origin).origin) target = new URL("/", origin);
   const open = await clients.matchAll({ type: "window", includeUncontrolled: true });
   const same = open.find((client) => {
     try {

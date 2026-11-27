@@ -11,7 +11,9 @@ import {
 import { openPermissionLog } from "../sync/index.ts";
 import { apiFor, loadWasm, type Runtime } from "../ui/runtime.ts";
 import type { SessionHooks, WorkerDeps, WorkerSession } from "./handler.ts";
+import { refreshDeviceList } from "./devices.ts";
 import { handleRevoked } from "./revoked.ts";
+import { abortableFetch } from "./transport.ts";
 
 let shared: Runtime | undefined;
 
@@ -51,7 +53,8 @@ async function ready(rt: Runtime) {
 
 function sessionOf(rt: Runtime, found: NonNullable<Ready>, hooks: SessionHooks): WorkerSession {
   const { key, accountId, identity } = found;
-  const api = apiFor(rt, key);
+  // 通信はジョブの締め切りで打ち切る（待ちが止まってもロックを持ち続けない）。
+  const api = apiFor({ ...rt, transport: abortableFetch(hooks.signal, rt.transport) }, key);
   const log = openPermissionLog({
     wasm: rt.wasm,
     accountId,
@@ -81,6 +84,7 @@ function sessionOf(rt: Runtime, found: NonNullable<Ready>, hooks: SessionHooks):
   return {
     handlePush: (message: PushMessage) => signer.handlePush(message),
     applyRevoked: (message) => handleRevoked(env, message),
+    refreshDevices: () => refreshDeviceList({ api, db: rt.db, accountId, deviceKey: key.publicKey }),
     close: () => {
       key.free();
     },

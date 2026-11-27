@@ -25,7 +25,7 @@ export interface RevokedEnv {
  * - device_key が自分の今の鍵と違えば無視する（別の端末宛て・再登録の後の古い通知）。
  * - 同じなら GET /v1/devices/self/revocation で照会し、RevocationNotice の組のスロットだけを
  *   compare-and-delete する（検証済みのバイト列と同じときだけ消す）。
- * - 消したら、この端末の権限ログも消す（他のタブにも墓標で伝わる）。
+ * - 持ち分の前に、この端末の権限ログを消して墓標を立てる（他のタブにも伝わる）。
  */
 export async function handleRevoked(
   env: RevokedEnv,
@@ -41,6 +41,15 @@ export async function handleRevoked(
   if (notice.device_key !== env.deviceKey || notice.account_id !== identity.accountId) {
     return "ignored";
   }
+  // 先に権限ログを消して墓標を立てる（対象は この origin・アカウント・端末鍵の範囲だけ）。
+  // 照会で失効が確かめられているので、このログはもう使えない。途中で止まっても、持ち分は残っているので
+  // 次の revoked の push・照会でやり直せる（逆順だと、持ち分だけ消えてログが残る戻せない中断点ができる）。
+  await forgetPermissionLog({
+    db,
+    origin: api.origin,
+    accountId: identity.accountId,
+    deviceKey: env.deviceKey,
+  });
   const outcome = await applyRevocationNotice(db, env.deviceKey, notice, (pairId, bytes) => {
     // 手元の組（user・signer）のスロットだけ、その組の持ち分として開けるかを確かめる。
     const pair =
@@ -60,12 +69,5 @@ export async function handleRevoked(
       share.free();
     }
   });
-  if (!outcome.applied) return "ignored";
-  await forgetPermissionLog({
-    db,
-    origin: api.origin,
-    accountId: identity.accountId,
-    deviceKey: env.deviceKey,
-  });
-  return "handled";
+  return outcome.applied ? "handled" : "ignored";
 }
