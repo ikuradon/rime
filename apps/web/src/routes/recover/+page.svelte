@@ -10,95 +10,97 @@
     recoveryError,
     webOrigin,
   } from "../../lib/account/recovery-runtime.ts";
+  import {
+    acceptPopup,
+    publishReplacement,
+    receiveRecovery,
+    type RecoveryStep,
+  } from "../../lib/account/recovery-flow.ts";
   import { Connection } from "../../lib/storage/index.ts";
 
-  let status = $state("復旧の準備をしています。");
+  let status = $state("");
   let error = $state("");
   let done = $state(false);
+  let busy = $state(false);
   let channel: RecoveryChannel | undefined;
   let disposed = false;
 
-  async function run() {
+  const progress: Record<RecoveryStep, string> = {
+    offering: "キットからの再共有を待っています。",
+    saving: "新しい端末に A と B の持ち分を保存しています。",
+    transferring: "引き継いだ権限ログと委任を検証しています。",
+    waiting_to_retire: "復旧に使ったキットの失効を待っています。",
+    retiring: "復旧に使ったキットを失効しています。",
+    publishing: "新しい世代の権限ログを公開しています。",
+  };
+
+  async function run(peer?: RecoveryChannel, replacement = false) {
+    if (busy) return;
+    busy = true;
+    status = "復旧端末を確認しています。";
+    error = "";
     const db = new Connection();
     let recipient: RecoveryBrowser | undefined;
     try {
-      if (window.location.origin !== webOrigin) throw new Error();
-      const nonce = window.location.hash.slice(1);
-      const opener: unknown = window.opener;
-      if (opener && recoveryNonce(nonce)) {
-        // WindowProxy's identity is checked by the channel on every message.
-        channel = new RecoveryChannel(window.opener as Window, kitOrigin, nonce);
-        const start = channel.wait("start");
-        channel.send("ready", null);
-        await start;
-        replaceState(resolve("/recover"), {});
-      }
+      if (window.location.origin !== webOrigin) throw new Error("web_origin");
+      if (peer) await acceptPopup(peer, detach);
       const wasm = await loadKitWasm();
       if (disposed) return;
-      recipient = await RecoveryBrowser.open(wasm, db, webOrigin, channel !== undefined);
-      if (await recipient.completeIfRevoked()) {
+      recipient = await RecoveryBrowser.open(
+        wasm,
+        db,
+        webOrigin,
+        peer !== undefined && !replacement,
+      );
+      done = await recipient.completeIfRevoked();
+      if (peer && replacement && done) {
+        status = "新しいキットのファイル保存を待っています。";
+        await publishReplacement(recipient, peer);
+      } else if (peer && !replacement && !done) {
+        await receiveRecovery(
+          peer,
+          recipient,
+          (step) => {
+            status = progress[step];
+          },
+          navigator.storage,
+        );
         done = true;
-        channel?.send("failure", null);
-        return;
+      } else {
+        peer?.send("failure", null);
       }
-      if (!channel) {
-        status = "復旧を再開するには、復旧キットのページでファイルをもう一度選んでください。";
-        return;
-      }
-      await recover(recipient, channel);
-      await replacement(recipient, channel);
     } catch (cause) {
-      // Recovery has already been committed when only the optional replacement fails.
-      if (!disposed && !done) error = recoveryError(cause);
-      channel?.send("failure", null);
+      if (!disposed) error = recoveryError(cause);
+      peer?.send("failure", null);
     } finally {
+      if (peer) window.opener = null;
       recipient?.free();
-      channel?.close();
+      peer?.close();
       db.close();
+      status = "";
+      busy = false;
     }
   }
 
-  async function recover(recipient: RecoveryBrowser, peer: RecoveryChannel) {
-    const offered = peer.wait("offered");
-    peer.send("recipient", recipient.recipient());
-    status = "キットからの再共有を待っています。";
-    await offered;
-    status = "新しい端末に A と B の持ち分を保存しています。";
-    await recipient.activate(navigator.storage);
-    const transfer = peer.wait("transfer");
-    peer.send("active", null);
-    status = "引き継いだ権限ログと委任を検証しています。";
-    const capsule = await transfer;
-    try {
-      if (!(await recipient.hasTransfer())) await recipient.stage(capsule);
-    } finally {
-      capsule.state.fill(0);
-      for (const piece of capsule.pending) piece.content.fill(0);
-    }
-    const retired = peer.wait("retired");
-    peer.send("stored", null);
-    status = "復旧に使ったキットの失効を待っています。";
-    await retired;
-    status = "新しい世代の権限ログを公開しています。";
-    if (!(await recipient.complete())) throw new Error();
-    done = true;
-  }
-
-  async function replacement(recipient: RecoveryBrowser, peer: RecoveryChannel) {
-    const invite = peer.wait("replacement");
-    peer.send("recovered", null);
-    const publish = await recipient.offerReplacement(await invite);
-    const active = peer.wait("replacement-active");
-    peer.send("replacement-offered", null);
-    await active;
-    await publish();
-    peer.send("replacement-published", null);
+  function detach() {
+    window.opener = null;
+    replaceState(resolve("/recover"), {});
   }
 
   onMount(() => {
-    void run();
+    const fragment = window.location.hash.slice(1);
+    const replacement = fragment.startsWith("replace-");
+    const nonce = replacement ? fragment.slice("replace-".length) : fragment;
+    const opener: unknown = window.opener;
+    if (opener && recoveryNonce(nonce)) {
+      channel = new RecoveryChannel(window.opener as Window, kitOrigin, nonce);
+      void run(channel, replacement);
+    } else {
+      window.opener = null;
+    }
     return () => {
       disposed = true;
+      channel?.send("failure", null);
       channel?.close();
     };
   });
@@ -111,18 +113,22 @@
 
 <main>
   <h1>端末の復旧</h1>
+  {#if busy}
+    <p role="status">{status}</p>
+  {/if}
   {#if error}
     <p role="alert">{error}</p>
+  {/if}
+  {#if done}
+    <p role="status">このブラウザを復旧しました。</p>
+    <p><a href={resolve("/")}>Rime を開く</a></p>
+  {:else if !busy}
+    <p>使用したキットがすでに失効している場合は、このブラウザで復旧を再開できます。</p>
+    <button type="button" onclick={() => run()}>復旧を再開</button>
     <p>
       <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- dedicated kit origin -->
       <a href={kitOrigin}>復旧キットのページを開く</a>
     </p>
-  {:else if done}
-    <p role="status">このブラウザを復旧しました。</p>
-    <p>復旧キットのページで新しいキットを作成できます。</p>
-    <p><a href={resolve("/")}>Rime を開く</a></p>
-  {:else}
-    <p role="status">{status}</p>
   {/if}
 </main>
 

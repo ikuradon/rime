@@ -42,6 +42,8 @@ const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
 };
 
 export function recoveryError(error: unknown): string {
+  if (error instanceof Error && error.message === "recovery_channel")
+    return "相手のウィンドウが閉じたか、接続が中断されました。もう一度お試しください。";
   if (!(error instanceof ApiFailure)) return "復旧データの検証を完了できませんでした。";
   return recoveryErrors[error.code] ?? "サーバーが復旧の要求を受け付けませんでした。";
 }

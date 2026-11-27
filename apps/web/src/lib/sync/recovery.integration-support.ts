@@ -1,4 +1,5 @@
 import type { DeviceList } from "@rime/api-types";
+import { expect } from "vite-plus/test";
 import {
   KitEnrollment,
   RecipientEnrollment,
@@ -87,8 +88,9 @@ export async function recover(server: DeviceServer, file: Uint8Array) {
   const { browser, kit, kitDb } = attempt;
   try {
     await browser.activate();
-    await browser.stage(await kit.handoff());
-    await kit.retire();
+    const capsule = await kit.handoff();
+    await browser.stage(capsule);
+    await kit.retire(capsule.head);
     const completed = await browser.complete();
     return { ...attempt, completed };
   } finally {
@@ -101,26 +103,45 @@ export async function replaceKit(
   server: DeviceServer,
   attempt: Awaited<ReturnType<typeof beginRecovery>>,
 ) {
-  const { wasm, browser } = attempt;
+  const { wasm, browser, web } = attempt;
   const key = wasm.DeviceKey.generate();
   const db = emptyDb();
   const recipient = new RecipientEnrollment(wasm, db, server.signed(key), key, "recovery_kit");
   const enrollment = new KitEnrollment(recipient);
   try {
-    const publish = await browser.offerReplacement(recipient.invite());
+    await browser.offerReplacement(recipient.invite());
     let file = new Uint8Array();
-    await activateReplacementKit(
+    let saves = 0;
+    const activate = (publish: () => Promise<void>) =>
+      activateReplacementKit(
+        wasm,
+        db,
+        server.publicOrigin,
+        enrollment,
+        async (bytes) => {
+          saves += 1;
+          file = new Uint8Array(await server.saveKit("replacement", bytes));
+          return file;
+        },
+        publish,
+        server.forward,
+      );
+    await expect(
+      activate(() => Promise.reject(new Error("interrupted publication"))),
+    ).rejects.toThrow("interrupted publication");
+    const reopened = await RecoveryBrowser.open(
       wasm,
-      db,
+      web,
       server.publicOrigin,
-      enrollment,
-      async (bytes) => {
-        file = new Uint8Array(await server.saveKit("replacement", bytes));
-        return file;
-      },
-      publish,
+      false,
       server.forward,
     );
+    try {
+      await activate(() => reopened.publishReplacement(key.publicKey));
+    } finally {
+      reopened.free();
+    }
+    expect(saves).toBe(1);
     return file;
   } finally {
     enrollment.free();

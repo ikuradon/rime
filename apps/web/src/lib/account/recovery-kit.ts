@@ -1,8 +1,9 @@
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
-import type { KeyPurpose } from "@rime/api-types";
+import type { KeyPurpose, SyncHead, SyncRecords } from "@rime/api-types";
 import type { ApiClient } from "../api/index.ts";
 import type { DbSource } from "../storage/index.ts";
 import { exportRecovery, readKitLog } from "../sync/recovery.ts";
+import { sameHead } from "../sync/read.ts";
 import type { RecoveryWasm } from "../sync/wasm.ts";
 import {
   devices,
@@ -37,7 +38,7 @@ export interface RecoveryRecipient {
 /** D1. Only the kit origin holds these key and share handles. */
 export class RecoveryKit {
   private recipient?: string;
-  private handedOff = false;
+  private handedOff?: SyncHead;
 
   private constructor(
     private readonly wasm: KitWasm,
@@ -142,16 +143,21 @@ export class RecoveryKit {
         failure();
     }
     const capsule = await exportRecovery(this.reader(), this.source, list, offer.pairs);
-    this.handedOff = true;
+    this.handedOff = { ...capsule.head };
     return capsule;
   }
 
-  async retire(): Promise<void> {
+  async retire(head: SyncHead): Promise<void> {
     const recipient = this.recipient;
-    if (recipient === undefined || !this.handedOff) failure();
+    if (recipient === undefined || !this.handedOff || !sameHead(head, this.handedOff)) failure();
     const slot = this.slot(recipient);
     const offer = await getMeta<Offers>(this.db, slot);
     if (!offer) failure();
+    // The handoff already verified this head. Check for any newer record
+    // immediately before revocation, without reading the whole log again.
+    const latest = await this.api.request<SyncRecords>("GET", `/v1/sync/records/after/${head.seq}`);
+    if (!sameHead(latest.head, head) || !Array.isArray(latest.records) || latest.records.length > 0)
+      failure();
     const result = await revokeDevice(this.api, this.source.key.publicKey);
     if (result.state !== "revoked") failure();
     await this.clean(offer);

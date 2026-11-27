@@ -9,20 +9,27 @@ import {
 } from "../storage/index.ts";
 import type { PermissionLogOptions } from "../sync/log.ts";
 import { publishMembership } from "../sync/membership.ts";
-import { stagedRecovery, stageRecoveredLog } from "../sync/recovery.ts";
+import { stageRecoveredLog } from "../sync/recovery.ts";
 import {
   devices,
   openCurrentDevice,
   RecipientEnrollment,
   finishReshare,
   offerDevice,
+  pairingInvite,
   reshareOperation,
   storedSource,
   type DeviceKey,
+  type ReshareOperation,
 } from "./index.ts";
 import type { KitWasm, RecoveryRecipient } from "./recovery-kit.ts";
 import { rememberDevice } from "./registration.ts";
-import { failure, getMeta } from "./recovery-state.ts";
+import { dropMeta, failure, getMeta, putMeta } from "./recovery-state.ts";
+
+interface ReplacementOffer {
+  enrollmentId: string;
+  operation: ReshareOperation;
+}
 
 /** D2. Its device key, both new shares and the recovered log live at the WebApp origin. */
 export class RecoveryBrowser {
@@ -61,6 +68,7 @@ export class RecoveryBrowser {
           new RecipientEnrollment(wasm, db, api, key, "browser"),
         );
       }
+      if (!canStart) return new RecoveryBrowser(wasm, db, api, key);
       const restart = await RecipientEnrollment.restartSigner(wasm, db, api, key, true);
       return new RecoveryBrowser(
         wasm,
@@ -108,11 +116,6 @@ export class RecoveryBrowser {
     await stageRecoveredLog(log, kitKey, capsule);
   }
 
-  async hasTransfer(): Promise<boolean> {
-    const { log } = await this.log();
-    return (await stagedRecovery(log)) !== undefined;
-  }
-
   completeIfRevoked(): Promise<boolean> {
     return this.attempt ? Promise.resolve(false) : this.complete();
   }
@@ -127,9 +130,11 @@ export class RecoveryBrowser {
     return true;
   }
 
-  async offerReplacement(invite: string): Promise<() => Promise<void>> {
+  async offerReplacement(invite: string, expectedKey?: string): Promise<() => Promise<void>> {
     const { log } = await this.log();
     const { wasm, db, api, key } = this;
+    const recipient = pairingInvite(invite, api.origin).device_key;
+    if (expectedKey !== undefined && expectedKey !== recipient) failure();
     const ops = { user: reshareOperation(), signer: reshareOperation() };
     const source = storedSource(wasm, db, key, log.accountId, log.anchor);
     const offered = await offerDevice(
@@ -142,13 +147,43 @@ export class RecoveryBrowser {
       "recovery_kit",
       ops,
     );
-    return async () => {
-      await publishMembership(log);
-      await Promise.all([
-        finishReshare(db, api, offered.user.enrollmentId, ops.user),
-        finishReshare(db, api, offered.signer.enrollmentId, ops.signer),
-      ]);
-    };
+    await putMeta(db, this.replacementSlot(recipient), [
+      { enrollmentId: offered.user.enrollmentId, operation: ops.user },
+      { enrollmentId: offered.signer.enrollmentId, operation: ops.signer },
+    ] satisfies ReplacementOffer[]);
+    return () => this.publishReplacement(recipient);
+  }
+
+  private replacementSlot(recipient: string): string {
+    return `replacement-kit:${this.api.origin}:${this.key.publicKey}:${recipient}`;
+  }
+
+  async publishReplacement(recipient: string): Promise<void> {
+    const { log } = await this.log();
+    const { db, api } = this;
+    const list = await devices(api);
+    if (
+      list.account_id !== log.accountId ||
+      !list.devices.some(
+        (entry) =>
+          entry.device_key === recipient &&
+          entry.kind === "recovery_kit" &&
+          (entry.state === "active" ||
+            (entry.state === "revocation_pending" && (entry.revocation_at ?? 0) > api.now())),
+      )
+    )
+      failure();
+    await publishMembership(log);
+    const slot = this.replacementSlot(recipient);
+    const offers = await getMeta<ReplacementOffer[]>(db, slot);
+    if (offers) {
+      await Promise.all(
+        offers.map(({ enrollmentId, operation }) =>
+          finishReshare(db, api, enrollmentId, operation),
+        ),
+      );
+      await dropMeta(db, slot);
+    }
   }
 
   free(): void {

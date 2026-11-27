@@ -94,7 +94,11 @@ export class LogStore {
   async stageRecovery(capsule: RecoveryCapsule): Promise<void> {
     const saved = await this.comparePut<RecoveryCapsule>(
       "recovery",
-      (current) => current === undefined,
+      (current) =>
+        current === undefined ||
+        (current.kitKey === capsule.kitKey &&
+          (current.head.seq < capsule.head.seq ||
+            (current.head.seq === capsule.head.seq && current.head.hash === capsule.head.hash))),
       capsule,
     );
     invariant(saved);

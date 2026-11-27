@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 import { devices, recoverySource, type AccountWasm } from "../account/index.ts";
 import { RecoveryBrowser } from "../account/recovery.ts";
+import { RecoveryKit } from "../account/recovery-kit.ts";
 import {
   available,
   launchDeviceServer,
@@ -8,7 +9,7 @@ import {
 } from "../account/integration-support.ts";
 import { opId, type ApiClient } from "../api/index.ts";
 import { must } from "../storage/test-support.ts";
-import { append, dispose, owner } from "./integration-support.ts";
+import { append, current, dispose, owner, rotate, rotationVersion } from "./integration-support.ts";
 import { assertCarried, consumeAndAllow } from "./recovery-assertions.ts";
 import {
   beginRecovery,
@@ -20,7 +21,7 @@ import {
 
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(1);
+  if (available) server = await launchDeviceServer(2);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -84,7 +85,71 @@ async function stageAndRetire(
   await expect(browser.stage({ ...capsule, grant: changed })).rejects.toThrow(/grant/iu);
   expect(device(await devices(api), kitKey)?.state).toBe("revocation_pending");
   await browser.stage(capsule);
-  await kit.retire();
+  await kit.retire(capsule.head);
+}
+
+test.skipIf(!available)(
+  "rejects an outdated transfer before retiring the kit when another browser writes",
+  async () => {
+    const original = await owner(server, 1);
+    const file = await createKit(server, original);
+    const client = original.key.publicKey;
+    const secret = await consumeAndAllow(original.log, client);
+    const attempt = await beginRecovery(server, file.file);
+    const { browser, kit, kitDb, web, wasm } = attempt;
+    const api = server.signed(original.key);
+    try {
+      await browser.activate();
+      const first = await kit.handoff();
+      await browser.stage(first);
+      await rotate(original.log, await rotationVersion(original.log, client));
+      await append(original.log, {
+        kind: "restrict",
+        client,
+        operationId: opId(),
+        effect: { kind: "revoke" },
+      });
+      expect((await current(original.log)).head.seq).toBeGreaterThan(first.head.seq);
+      await expect(browser.stage(first)).rejects.toMatchObject({ code: "conflict" });
+      await expect(kit.retire(first.head)).rejects.toMatchObject({ code: "conflict" });
+      expect(device(await devices(api), file.key)?.state).toBe("active");
+      const resumedKit = await RecoveryKit.open(wasm, kitDb, api.origin, file.file, server.forward);
+      try {
+        await resumeWithLatest(attempt, resumedKit, (await current(original.log)).head);
+      } finally {
+        resumedKit.free();
+      }
+      await assertCarried(server, attempt, client, secret);
+    } finally {
+      browser.free();
+      kit.free();
+      kitDb.close();
+      web.close();
+      file.file.fill(0);
+      dispose(original);
+    }
+  },
+  30_000,
+);
+
+async function resumeWithLatest(
+  { wasm, web }: Awaited<ReturnType<typeof beginRecovery>>,
+  kit: RecoveryKit,
+  head: Awaited<ReturnType<typeof current>>["head"],
+) {
+  const reopened = await RecoveryBrowser.open(wasm, web, server.publicOrigin, true, server.forward);
+  try {
+    const invite = reopened.recipient();
+    expect(invite.invite).toBeNull();
+    await kit.offer(invite);
+    const latest = await kit.handoff();
+    expect(latest.head).toEqual(head);
+    await reopened.stage(latest);
+    await kit.retire(latest.head);
+    expect(await reopened.complete()).toBe(true);
+  } finally {
+    reopened.free();
+  }
 }
 
 test.skipIf(!available)(

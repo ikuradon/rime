@@ -168,9 +168,3 @@ function verifyGrant({ wasm, key, api, accountId }: Reader, row: LocalLog, bytes
 export function scope({ api, db, accountId, key }: PermissionLogOptions) {
   return { origin: api.origin, db, accountId, deviceKey: key.publicKey };
 }
-
-export function stagedRecovery(
-  options: PermissionLogOptions,
-): Promise<RecoveryCapsule | undefined> {
-  return new LogStore(scope(options)).readRecovery();
-}

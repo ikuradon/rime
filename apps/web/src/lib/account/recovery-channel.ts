@@ -1,3 +1,4 @@
+import type { SyncHead } from "@rime/api-types";
 import { isRecord } from "../api/error.ts";
 import { isRecoveryCapsule, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { RecoveryRecipient } from "./recovery-kit.ts";
@@ -16,10 +17,11 @@ type Data = {
   offered: null;
   active: null;
   transfer: RecoveryCapsule;
-  stored: null;
+  stored: SyncHead;
   retired: null;
   recovered: null;
-  replacement: string;
+  "replacement-request": null;
+  replacement: { invite: string | null; deviceKey: string };
   "replacement-offered": null;
   "replacement-active": null;
   "replacement-published": null;
@@ -44,10 +46,19 @@ const validate = {
   offered: (value) => value === null,
   active: (value) => value === null,
   transfer: isRecoveryCapsule,
-  stored: (value) => value === null,
+  stored: (value) =>
+    isRecord(value) &&
+    typeof value["seq"] === "number" &&
+    Number.isSafeInteger(value["seq"]) &&
+    value["seq"] >= 0 &&
+    recoveryNonce(value["hash"]),
   retired: (value) => value === null,
   recovered: (value) => value === null,
-  replacement: isInvite,
+  "replacement-request": (value) => value === null,
+  replacement: (value) =>
+    isRecord(value) &&
+    recoveryNonce(value["deviceKey"]) &&
+    (value["invite"] === null || isInvite(value["invite"])),
   "replacement-offered": (value) => value === null,
   "replacement-active": (value) => value === null,
   "replacement-published": (value) => value === null,
@@ -56,16 +67,28 @@ const validate = {
 
 export class RecoveryChannel {
   private waiter: ((kind: unknown, data: unknown) => void) | undefined;
-  private abort = new AbortController();
+  private readonly abort = new AbortController();
   private readonly accepted = new Set<Kind>();
+  readonly signal = this.abort.signal;
+  private readonly interval: number;
 
   constructor(
     private readonly peer: Window,
     private readonly origin: string,
     private readonly nonce: string,
+    private readonly local: Window = window,
   ) {
-    window.addEventListener("message", this.receive, { signal: this.abort.signal });
+    local.addEventListener("message", this.receive, { signal: this.signal });
+    local.addEventListener("pagehide", this.leave, { signal: this.signal });
+    this.interval = local.setInterval(() => {
+      if (peer.closed) this.close();
+    }, 1_000);
   }
+
+  private leave = (): void => {
+    this.send("failure", null);
+    this.close();
+  };
 
   private receive = (event: MessageEvent<unknown>): void => {
     const { data } = event;
@@ -76,28 +99,29 @@ export class RecoveryChannel {
       data["protocol"] === "rime-recovery-v1" &&
       data["nonce"] === this.nonce
     ) {
-      this.waiter?.(data["kind"], data["data"]);
+      if (data["kind"] === "failure" && validate.failure(data["data"])) this.close();
+      else this.waiter?.(data["kind"], data["data"]);
     }
   };
 
   send<K extends Kind>(kind: K, data: Data[K]): void {
+    if (this.signal.aborted || this.peer.closed) return;
     this.peer.postMessage(
       { protocol: "rime-recovery-v1", nonce: this.nonce, kind, data },
       this.origin,
     );
   }
 
-  wait<K extends Kind>(kind: K): Promise<Data[K]> {
-    if (this.waiter || this.accepted.has(kind) || this.abort.signal.aborted)
+  wait<K extends Kind>(kind: K, timeoutMs = 45_000): Promise<Data[K]> {
+    if (this.waiter || this.accepted.has(kind) || this.signal.aborted || this.peer.closed)
       return Promise.reject(new Error("recovery_channel"));
     const outcome = Promise.withResolvers<Data[K]>();
     const abort = () => {
       outcome.reject(new Error("recovery_channel"));
     };
-    const timer = window.setTimeout(abort, 15 * 60 * 1000);
-    this.abort.signal.addEventListener("abort", abort, { once: true });
+    const timer = this.local.setTimeout(abort, timeoutMs);
+    this.signal.addEventListener("abort", abort, { once: true });
     this.waiter = (actual, value) => {
-      if (actual === "failure" && validate.failure(value)) abort();
       if (actual === kind && validate[kind](value)) {
         this.accepted.add(kind);
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- validated for this kind above
@@ -105,13 +129,14 @@ export class RecoveryChannel {
       }
     };
     return outcome.promise.finally(() => {
-      window.clearTimeout(timer);
-      this.abort.signal.removeEventListener("abort", abort);
+      this.local.clearTimeout(timer);
+      this.signal.removeEventListener("abort", abort);
       this.waiter = undefined;
     });
   }
 
   close(): void {
+    this.local.clearInterval(this.interval);
     this.abort.abort();
   }
 }

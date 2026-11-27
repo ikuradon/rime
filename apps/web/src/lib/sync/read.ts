@@ -1,6 +1,6 @@
 import type { EpochPart, SyncEntry, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
 import type { DeviceKey } from "../account/wasm.ts";
-import type { ApiClient } from "../api/index.ts";
+import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { readCheckpoint } from "./checkpoint.ts";
 import { verifyCiphertext } from "./ciphertext.ts";
 import { applyRecord, carriedIndex, emptyState, recordTags } from "./state.ts";
@@ -42,10 +42,9 @@ export async function readLatest(
   reader: Reader,
   row: LocalLog,
   minimumSeq: number,
-  through?: SyncHead,
+  expectedHead?: SyncHead,
 ): Promise<void> {
   invariant(u64(minimumSeq));
-  if (through && sameHead(row.head, through)) return;
   let advertised = row.head;
   for (;;) {
     // Each page is pinned to the verified end of the preceding page.
@@ -66,15 +65,10 @@ export async function readLatest(
     for (const entry of page.records) {
       invariant(row.head.seq < advertised.seq);
       await readEntry(reader, row, entry);
-      if (through && row.head.seq >= through.seq) {
-        invariant(sameHead(row.head, through));
-        return;
-      }
     }
     if (row.head.seq === advertised.seq) {
-      invariant(
-        through === undefined && sameHead(row.head, advertised) && row.head.seq >= minimumSeq,
-      );
+      invariant(sameHead(row.head, advertised) && row.head.seq >= minimumSeq);
+      if (expectedHead && !sameHead(row.head, expectedHead)) throw new ApiFailure("conflict");
       return;
     }
     invariant(page.records.length > 0);

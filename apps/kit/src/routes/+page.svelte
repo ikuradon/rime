@@ -1,7 +1,11 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import { MAX_KIT_BYTES, KitEnrollment } from "../../../web/src/lib/account/kit.ts";
-  import { RecipientEnrollment } from "../../../web/src/lib/account/recipient.ts";
+  import {
+    MAX_KIT_BYTES,
+    KitEnrollment,
+    RecipientEnrollment,
+    type DeviceKey,
+  } from "../../../web/src/lib/account/index.ts";
   import {
     activateReplacementKit,
     RecoveryKit,
@@ -13,7 +17,12 @@
     recoveryError,
     webOrigin,
   } from "../../../web/src/lib/account/recovery-runtime.ts";
-  import { ApiClient, opId } from "../../../web/src/lib/api/index.ts";
+  import {
+    sendRecovery,
+    sendReplacement,
+    type RecoveryStep,
+  } from "../../../web/src/lib/account/recovery-flow.ts";
+  import { ApiClient, ApiFailure, opId } from "../../../web/src/lib/api/index.ts";
   import { Connection } from "../../../web/src/lib/storage/index.ts";
   import { sameBytes } from "../../../web/src/lib/storage/bytes.ts";
 
@@ -25,14 +34,29 @@
   let busy = $state(false);
   let done = $state(false);
   let ready = $state(false);
-  let replacementReady = $state(false);
   let saveUrl = $state("");
   let channel: RecoveryChannel | undefined;
-  let replace: (() => void) | undefined;
   let readBack: ReturnType<typeof Promise.withResolvers<Uint8Array>> | undefined;
   let download: Uint8Array | undefined;
   let confirmedFile: Uint8Array | undefined;
   let disposed = false;
+
+  interface Replacement {
+    key: DeviceKey;
+    recipient: RecipientEnrollment;
+    enrollment: KitEnrollment;
+    offered: boolean;
+  }
+  let replacement: Replacement | undefined;
+
+  const progress: Record<RecoveryStep, string> = {
+    offering: "A と B の持ち分を新しい端末に再共有しています。",
+    saving: "新しい端末に持ち分を保存しています。",
+    transferring: "新しい端末へ権限ログを引き継いでいます。",
+    waiting_to_retire: "端末の確認を待っています。",
+    retiring: "使用したキットの失効前に権限ログを確認しています。",
+    publishing: "新しい端末が権限ログを公開しています。",
+  };
 
   async function readFile(file: File): Promise<Uint8Array> {
     if (file.size === 0 || file.size > MAX_KIT_BYTES) throw new Error("invalid_kit_size");
@@ -79,108 +103,149 @@
     }
   }
 
-  function start() {
-    if (!kit || !db || busy) return;
+  function openPopup(mode: "recover" | "replace"): RecoveryChannel | undefined {
+    if (busy || window.location.origin !== kitOrigin || window.top !== window) return;
     const nonce = opId();
-    const peer = window.open(new URL(`/recover#${nonce}`, webOrigin), "_blank", "popup");
+    const fragment = mode === "replace" ? `replace-${nonce}` : nonce;
+    const peer = window.open(new URL(`/recover#${fragment}`, webOrigin), "_blank", "popup");
     if (!peer) {
-      error = "ポップアップを許可してから、もう一度復旧を開始してください。";
+      error = "ポップアップを許可してから、もう一度お試しください。";
       return;
     }
     error = "";
     busy = true;
-    const opened = kit;
-    kit = undefined;
     channel = new RecoveryChannel(peer, webOrigin, nonce);
-    void recover(opened, db, channel);
+    return channel;
   }
 
-  async function recover(opened: RecoveryKit, storage: Connection, peer: RecoveryChannel) {
-    let retireRequested = false;
-    let released = false;
+  function start() {
+    if (!kit) return;
+    const peer = openPopup("recover");
+    if (!peer) return;
+    const opened = kit;
+    kit = undefined;
+    void recover(opened, peer);
+  }
+
+  async function recover(opened: RecoveryKit, peer: RecoveryChannel) {
+    let retiring = false;
     try {
       status = "WebApp の新しい端末からの招待を待っています。";
-      await peer.wait("ready");
-      const invitation = peer.wait("recipient");
-      peer.send("start", null);
-      const recipient = await invitation;
-      status = "A と B の持ち分を新しい端末に再共有しています。";
-      await opened.offer(recipient);
-      const active = peer.wait("active");
-      peer.send("offered", null);
-      await active;
-      status = "新しい端末へ権限ログを引き継いでいます。";
-      await transferLog(opened, peer);
-      retireRequested = true;
-      await opened.retire();
-      opened.free();
-      released = true;
-      status = "使用したキットを失効させました。";
-      const recovered = peer.wait("recovered");
-      peer.send("retired", null);
-      await recovered;
+      await sendRecovery(peer, opened, (step) => {
+        retiring ||= step === "retiring";
+        status = progress[step];
+      });
       done = true;
       status = "WebApp の新しい端末を復旧しました。";
-      const choice = Promise.withResolvers<void>();
-      replace = () => {
-        choice.resolve();
-      };
-      await choice.promise;
-      if (!disposed) await makeReplacement(storage, peer);
     } catch (cause) {
       if (!disposed) {
-        error =
-          retireRequested && !done
-            ? "WebApp の復旧ページを再読み込みして、復旧を再開してください。"
-            : recoveryError(cause);
+        status = "";
+        error = retiring
+          ? "復旧が中断されました。キットを選び直すか、使用したキットが失効済みなら WebApp の復旧ページで再開してください。"
+          : recoveryError(cause);
       }
       peer.send("failure", null);
     } finally {
       checked = false;
-      if (!released) opened.free();
+      opened.free();
       peer.close();
       busy = false;
     }
   }
 
-  async function transferLog(opened: RecoveryKit, peer: RecoveryChannel) {
-    const capsule = await opened.handoff();
-    const stored = peer.wait("stored");
-    peer.send("transfer", capsule);
-    capsule.state.fill(0);
-    for (const piece of capsule.pending) piece.content.fill(0);
-    await stored;
+  function startReplacement() {
+    const peer = openPopup("replace");
+    if (!peer) return;
+    db ??= new Connection({ name: "rime-kit" });
+    void makeReplacement(db, peer);
   }
 
   async function makeReplacement(storage: Connection, peer: RecoveryChannel) {
-    const wasm = await loadKitWasm();
-    const key = wasm.DeviceKey.generate();
-    const api = new ApiClient(webOrigin, key);
-    const recipient = new RecipientEnrollment(wasm, storage, api, key, "recovery_kit");
-    const enrollment = new KitEnrollment(recipient);
     try {
-      status = "新しい復旧キットを準備しています。";
-      const offered = peer.wait("replacement-offered");
-      peer.send("replacement", recipient.invite());
-      await offered;
-      await activateReplacementKit(wasm, storage, webOrigin, enrollment, saveAndRead, async () => {
-        status = "新しいキットの権限ログを確認しています。";
-        const published = peer.wait("replacement-published");
-        peer.send("replacement-active", null);
-        await published;
-      });
+      status = "復旧済みの WebApp 端末を確認しています。";
+      await sendReplacement(
+        peer,
+        async () => {
+          const wasm = await loadKitWasm();
+          replacement ??= newReplacement(wasm, storage);
+          return {
+            invite: replacement.offered ? null : replacement.recipient.invite(),
+            deviceKey: replacement.key.publicKey,
+          };
+        },
+        (publish) => activateSavedReplacement(storage, peer, publish),
+      );
       ready = true;
+      done = true;
       status = "新しいキットを確認しました。ファイルは安全な場所に保管してください。";
+    } catch (cause) {
+      if (!disposed) {
+        status = "";
+        error = `${recoveryError(cause)} 検証が完了するまで保存したファイルを使わず、作成を再試行してください。`;
+      }
+      peer.send("failure", null);
+      if (
+        !replacement?.offered ||
+        (cause instanceof ApiFailure && cause.code === "enrollment_closed")
+      )
+        clearReplacement();
     } finally {
       confirmedFile?.fill(0);
       confirmedFile = undefined;
-      enrollment.free();
-      recipient.free();
-      key.free();
+      if (ready || disposed) clearReplacement();
+      peer.close();
+      busy = false;
     }
   }
 
-  async function saveAndRead(file: Uint8Array): Promise<Uint8Array> {
+  async function activateSavedReplacement(
+    storage: Connection,
+    peer: RecoveryChannel,
+    publish: () => Promise<void>,
+  ): Promise<void> {
+    const attempt = replacement;
+    if (!attempt) throw new Error("recovery_channel");
+    attempt.offered = true;
+    await activateReplacementKit(
+      await loadKitWasm(),
+      storage,
+      webOrigin,
+      attempt.enrollment,
+      (file) => saveAndRead(file, peer.signal),
+      async () => {
+        status = "新しいキットの権限ログを確認しています。";
+        await publish();
+      },
+    );
+  }
+
+  function newReplacement(
+    wasm: Awaited<ReturnType<typeof loadKitWasm>>,
+    storage: Connection,
+  ): Replacement {
+    const key = wasm.DeviceKey.generate();
+    const recipient = new RecipientEnrollment(
+      wasm,
+      storage,
+      new ApiClient(webOrigin, key),
+      key,
+      "recovery_kit",
+    );
+    return { key, recipient, enrollment: new KitEnrollment(recipient), offered: false };
+  }
+
+  function clearReplacement() {
+    replacement?.enrollment.free();
+    replacement?.recipient.free();
+    replacement?.key.free();
+    replacement = undefined;
+  }
+
+  async function saveAndRead(file: Uint8Array, signal: AbortSignal): Promise<Uint8Array> {
+    if (signal.aborted) {
+      file.fill(0);
+      throw new Error("recovery_channel");
+    }
     const bytes = new Uint8Array(file);
     file.fill(0);
     saveUrl = URL.createObjectURL(new Blob([bytes], { type: "application/json" }));
@@ -188,9 +253,14 @@
     status = "新しいキットを保存し、保存したファイルを選んで確認してください。";
     const pending = Promise.withResolvers<Uint8Array>();
     readBack = pending;
+    const abort = () => {
+      pending.reject(new Error("recovery_channel"));
+    };
+    signal.addEventListener("abort", abort, { once: true });
     try {
       return await pending.promise;
     } finally {
+      signal.removeEventListener("abort", abort);
       URL.revokeObjectURL(saveUrl);
       saveUrl = "";
       readBack = undefined;
@@ -220,18 +290,11 @@
     }
   }
 
-  function createReplacement() {
-    const create = replace;
-    replace = undefined;
-    replacementReady = true;
-    create?.();
-  }
-
   onDestroy(() => {
     disposed = true;
     kit?.free();
     channel?.close();
-    replace?.();
+    if (!busy) clearReplacement();
     readBack?.reject(new Error("closed"));
     db?.close();
   });
@@ -258,8 +321,13 @@
       onchange={checkFile}
     />
     <button type="button" disabled={!checked || busy} onclick={start}>復旧を開始</button>
-  {:else if !ready && !replacementReady}
-    <button type="button" onclick={createReplacement}>新しいキットを作成</button>
+  {/if}
+  {#if !ready}
+    <p>
+      <button type="button" disabled={busy} onclick={startReplacement}>
+        復旧済みのブラウザで新しいキットを作成
+      </button>
+    </p>
   {/if}
   {#if saveUrl}
     <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- local download blob -->

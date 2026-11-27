@@ -65,6 +65,27 @@ async function expireB(attempt: Attempt) {
   }
 }
 
+async function checkReadOnlyResume(attempt: Attempt, origin: string) {
+  const key = await openCurrentDevice(attempt.wasm, attempt.web);
+  const api = server.signed(key);
+  const readonly = await RecoveryBrowser.open(
+    attempt.wasm,
+    attempt.web,
+    origin,
+    false,
+    server.forward,
+  );
+  try {
+    const before = await pendingEnrollments(api);
+    expect(before.enrollments.some((entry) => entry.purpose === "signer")).toBe(true);
+    await expect(readonly.completeIfRevoked()).rejects.toMatchObject({ code: "forbidden" });
+    expect(await pendingEnrollments(api)).toEqual(before);
+  } finally {
+    readonly.free();
+    key.free();
+  }
+}
+
 test.skipIf(!available).each([
   {
     name: "resumes before expiration with the original A and a fresh B",
@@ -90,6 +111,7 @@ test.skipIf(!available).each([
     const api = server.signed(original.key);
     try {
       const user = await partialA(attempt, api);
+      await checkReadOnlyResume(attempt, api.origin);
       await interrupt(attempt);
       const reopened = await RecoveryBrowser.open(wasm, web, api.origin, true, server.forward);
       const kit = await RecoveryKit.open(wasm, kitDb, api.origin, file.file, server.forward);
@@ -98,8 +120,9 @@ test.skipIf(!available).each([
         expect(invite.retainedUser).toBe(retained(user));
         await kit.offer(invite);
         await reopened.activate();
-        await reopened.stage(await kit.handoff());
-        await kit.retire();
+        const capsule = await kit.handoff();
+        await reopened.stage(capsule);
+        await kit.retire(capsule.head);
         expect(await reopened.complete()).toBe(true);
         const pairs = must(device(await devices(api), id)).pairs;
         expect(pairs.find((pair) => pair.pair_id === user)?.state).toBe(state);
