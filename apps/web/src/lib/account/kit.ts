@@ -28,6 +28,7 @@ interface KitFile {
 
 /** Save the offered bytes, then return the bytes actually read back from that file. */
 export type SaveAndReadKit = (file: Uint8Array) => Promise<Uint8Array>;
+export const MAX_KIT_BYTES = 64 * 1024;
 
 /** A kit's two storage confirmations share one final file and a single read-back. */
 export class KitEnrollment {
@@ -195,7 +196,7 @@ function isKitFile(value: unknown): value is KitFile {
 
 function readKitFile(bytes: Uint8Array): KitFile {
   try {
-    if (bytes.length > 64 * 1024) throw new Error();
+    if (bytes.length > MAX_KIT_BYTES) throw new Error();
     const file: unknown = JSON.parse(text.decode(bytes));
     if (!isKitFile(file)) throw new Error();
     return file;

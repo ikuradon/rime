@@ -74,13 +74,18 @@ export class RecipientEnrollment {
     db: DbSource,
     api: ApiClient,
     key: DeviceKey,
+    keepIdentity = false,
   ): Promise<{ status: "active" } | { status: "pairing"; attempt: RecipientEnrollment }> {
     if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
-    const state = await restartPairingState(wasm, db, api, key);
+    const state = await restartPairingState(wasm, db, api, key, keepIdentity);
     if (state.status === "active") return state;
     const attempt = new RecipientEnrollment(wasm, db, api, key, "browser");
     attempt.pin = state.pin;
     return { status: "pairing", attempt };
+  }
+
+  retainedUserPair(): string | undefined {
+    return this.pin?.user.pairId;
   }
 
   async prepare(): Promise<PairingIdentity> {
@@ -186,12 +191,13 @@ export class RecipientEnrollment {
 
   async finishBrowser(
     storage?: PersistentStorage,
+    keepIdentity = false,
   ): Promise<PairingIdentity & { persistent: boolean }> {
     const identity = await this.prepare();
     if (!this.pin) await this.confirmBrowser("user");
     await this.confirmBrowser("signer");
     const persistent = await accountReady(this.api, identity.accountId, storage);
-    await clearPairingIdentity(this.db, this.api.origin, this.key.publicKey);
+    if (!keepIdentity) await clearPairingIdentity(this.db, this.api.origin, this.key.publicKey);
     return { ...identity, persistent };
   }
 

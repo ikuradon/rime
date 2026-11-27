@@ -40,7 +40,7 @@ jobs:
       - name: Check (fmt, lint, type check, tests)
         run: just check
 
-      - name: Build (Rust, wasm, web, lp)
+      - name: Build (Rust, wasm, web, kit, lp)
         run: just build
 
       # Runs the web tests against the freshly built wasm package; fails if the

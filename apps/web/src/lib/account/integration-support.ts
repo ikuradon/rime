@@ -1,9 +1,9 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync, promises } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { ApiClient, opId } from "../api/index.ts";
 import type { DbSource } from "../storage/index.ts";
@@ -13,6 +13,7 @@ const root = fileURLToPath(new URL("../../../../../", import.meta.url));
 const pkg = new URL("../../../../../crates/rime-wasm/pkg/", import.meta.url);
 const binary = resolve(root, process.env["CARGO_TARGET_DIR"] ?? "target", "debug/rime-server");
 const publicOrigin = "https://rime.example";
+const { mkdtemp, readFile, rm, writeFile } = promises;
 
 export const available = existsSync(new URL("rime_wasm.js", pkg)) && existsSync(binary);
 if (!available && process.env["RIME_REQUIRE_WASM"] === "1") {
@@ -83,6 +84,22 @@ function fixture(
       await writeFile(file, bytes, { mode: 0o600 });
       return readFile(file);
     },
+    expireRecoveryEnrollment(id: string, at: number): void {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const result = db
+        .prepare("UPDATE enrollments SET expires_at = ? WHERE id = ?")
+        .run(at, Buffer.from(id, "hex"));
+      if (result.changes !== 1) throw new Error("No such enrollment");
+    },
+    expireKit(key: string, at: number): void {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const result = db
+        .prepare(
+          "UPDATE devices SET revocation_at = ? WHERE device_key = ? AND state = 'revocation_pending'",
+        )
+        .run(at, Buffer.from(key, "hex"));
+      if (result.changes !== 1) throw new Error("No such pending kit");
+    },
     async close(): Promise<void> {
       await stop(server);
       await rm(directory, { recursive: true, force: true });
@@ -90,7 +107,10 @@ function fixture(
   };
 }
 
-export async function launchDeviceServer(inviteCount = 2): Promise<ReturnType<typeof fixture>> {
+export async function launchDeviceServer(
+  inviteCount = 2,
+  kitOrigin?: string,
+): Promise<ReturnType<typeof fixture>> {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- generated wasm package
   const wasm = (await import(new URL("rime_wasm.js", pkg).href)) as AccountWasm & {
     initSync(input: { module: Uint8Array }): unknown;
@@ -106,6 +126,7 @@ export async function launchDeviceServer(inviteCount = 2): Promise<ReturnType<ty
       RIME_DATA_DIR: join(directory, "data"),
       RIME_ADDR: "127.0.0.1:0",
       RIME_PUBLIC_ORIGIN: publicOrigin,
+      ...(kitOrigin === undefined ? {} : { RIME_KIT_ORIGIN: kitOrigin }),
       RIME_RELAY_URL: "wss://rime.example/relay",
       RIME_VAPID_PRIVATE_KEY_FILE: join(directory, "vapid.key"),
       REGISTRATION: "invite",

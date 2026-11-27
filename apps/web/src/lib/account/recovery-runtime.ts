@@ -1,0 +1,47 @@
+import type { KitWasm } from "./recovery-kit.ts";
+import { ApiFailure } from "../api/index.ts";
+import type { ClientErrorCode } from "../api/error.ts";
+
+declare const RIME_WEB_ORIGIN: string;
+declare const RIME_KIT_ORIGIN: string;
+
+export const webOrigin = RIME_WEB_ORIGIN;
+export const kitOrigin = RIME_KIT_ORIGIN;
+
+const bindings = import.meta.glob("../../../../../crates/rime-wasm/pkg/rime_wasm.js");
+let initializing: Promise<KitWasm> | undefined;
+
+export function loadKitWasm(): Promise<KitWasm> {
+  initializing ??= initialize().catch((error: unknown) => {
+    initializing = undefined;
+    throw error;
+  });
+  return initializing;
+}
+
+async function initialize(): Promise<KitWasm> {
+  const load = Object.values(bindings)[0];
+  if (!load) throw new Error("missing_wasm");
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- wasm-pack generated exports
+  const wasm = (await load()) as KitWasm & { default(): Promise<unknown> };
+  await wasm.default();
+  return wasm;
+}
+
+const mismatch = "キットと端末一覧が一致しないか、キットが失効しています。";
+const offline = "サーバーに接続できません。接続を確認して再試行してください。";
+const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
+  invalid_request: "ファイルの形式、接続先、または A・B の持ち分が一致しません。",
+  forbidden: mismatch,
+  unauthorized: mismatch,
+  enrollment_closed: "端末登録の期限が切れました。キットのページからやり直してください。",
+  network: offline,
+  unavailable: offline,
+  storage_failed: "このブラウザに復旧データを保存できませんでした。",
+  conflict: "別の端末登録と競合したか、既存の端末がこのブラウザに保存されています。",
+};
+
+export function recoveryError(error: unknown): string {
+  if (!(error instanceof ApiFailure)) return "復旧データの検証を完了できませんでした。";
+  return recoveryErrors[error.code] ?? "サーバーが復旧の要求を受け付けませんでした。";
+}

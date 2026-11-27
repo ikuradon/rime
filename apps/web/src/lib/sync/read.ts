@@ -38,8 +38,14 @@ export function firstLocalLog(wasm: SyncWasm, bytes: Uint8Array): LocalLog {
   }
 }
 
-export async function readLatest(reader: Reader, row: LocalLog, minimumSeq: number): Promise<void> {
+export async function readLatest(
+  reader: Reader,
+  row: LocalLog,
+  minimumSeq: number,
+  through?: SyncHead,
+): Promise<void> {
   invariant(u64(minimumSeq));
+  if (through && sameHead(row.head, through)) return;
   let advertised = row.head;
   for (;;) {
     // Each page is pinned to the verified end of the preceding page.
@@ -60,9 +66,15 @@ export async function readLatest(reader: Reader, row: LocalLog, minimumSeq: numb
     for (const entry of page.records) {
       invariant(row.head.seq < advertised.seq);
       await readEntry(reader, row, entry);
+      if (through && row.head.seq >= through.seq) {
+        invariant(sameHead(row.head, through));
+        return;
+      }
     }
     if (row.head.seq === advertised.seq) {
-      invariant(sameHead(row.head, advertised) && row.head.seq >= minimumSeq);
+      invariant(
+        through === undefined && sameHead(row.head, advertised) && row.head.seq >= minimumSeq,
+      );
       return;
     }
     invariant(page.records.length > 0);

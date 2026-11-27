@@ -7,7 +7,7 @@ import type {
   SyncRecord,
   SyncRecordHeader,
 } from "@rime/api-types";
-import type { DeviceKey } from "../account/wasm.ts";
+import type { DeviceKey, DeviceShare } from "../account/wasm.ts";
 
 interface Handle {
   free(): void;
@@ -90,6 +90,19 @@ export interface SyncWasm {
     provisional: Provisional[],
     grant?: Handle,
   ): Handle & { parts: EpochPart[]; wraps: SyncKeyWrap[]; publish(opId: string): PublishEpoch };
+}
+
+export interface RecoveryWasm extends SyncWasm {
+  grantRecovery(
+    kit: DeviceKey,
+    anchor: TrustAnchor,
+    user: DeviceShare,
+    signer: DeviceShare,
+    userContext: Uint8Array,
+    signerContext: Uint8Array,
+    userPair: string,
+    signerPair: string,
+  ): Handle & { toBytes(): Uint8Array };
 }
 
 export type { EpochKeys, OpenedCheckpoint, Provisional, TrustAnchor };

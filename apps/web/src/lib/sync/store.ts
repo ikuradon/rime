@@ -5,6 +5,7 @@ import type { State } from "./state.ts";
 import { revoked } from "./failure.ts";
 import { hex, invariant } from "./wire.ts";
 import type { CurrentRequest, LogRecord } from "./types.ts";
+import type { RecoveryCapsule } from "./recovery-capsule.ts";
 
 export type VerifiedEntry =
   | { kind: "record"; record: LogRecord; tags: string[] }
@@ -60,6 +61,7 @@ export class LogStore {
       const store = tx.objectStore(STORES.permissionLog);
       store.delete([...this.scope, "log"]);
       store.delete([...this.scope, "rotation"]);
+      store.delete([...this.scope, "recovery"]);
       store.put(true, [...this.scope, "revoked"]);
     });
   }
@@ -83,6 +85,25 @@ export class LogStore {
 
   readCandidate(): Promise<CandidateLog | undefined> {
     return this.get<CandidateLog>("rotation");
+  }
+
+  readRecovery(): Promise<RecoveryCapsule | undefined> {
+    return this.get("recovery");
+  }
+
+  async stageRecovery(capsule: RecoveryCapsule): Promise<void> {
+    const saved = await this.comparePut<RecoveryCapsule>(
+      "recovery",
+      (current) => current === undefined,
+      capsule,
+    );
+    invariant(saved);
+  }
+
+  async clearRecovery(): Promise<void> {
+    await transact(this.db, [STORES.permissionLog], "readwrite", undefined, (tx) => {
+      tx.objectStore(STORES.permissionLog).delete([...this.scope, "recovery"]);
+    });
   }
 
   save(before: SyncHead | undefined, next: LocalLog): Promise<boolean> {
