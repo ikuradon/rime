@@ -772,12 +772,19 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     await ensureBackup();
     const c = generateSecretKey();
     const client = await bunker(c);
+    const signingJob = Promise.withResolvers<string>();
+    intercept = (_device, post) => {
+      if (stepOf(post.body) === "sign_user_event") signingJob.resolve(post.id);
+      return post.send();
+    };
     try {
-      const before = notify.length;
       await signedMessage(client, userKey);
+      const jobId = await signingJob.promise;
       await expect
         .poll(() => {
-          const jobs = notify.slice(before).filter(({ message }) => message.type === "job");
+          const jobs = notify.filter(
+            ({ message }) => message.type === "job" && message.job_id === jobId,
+          );
           return jobs.map(({ result }) => result.kind).toSorted();
         })
         .toEqual(["completed", "ignored"]);
@@ -826,6 +833,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
         code: "forbidden",
       });
     } finally {
+      intercept = forwardJob;
       route = deliver;
       await client.close();
     }
