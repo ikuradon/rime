@@ -2,7 +2,7 @@
 
 mod snapshot;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use snapshot::SessionSnapshot;
 
@@ -53,15 +53,7 @@ pub async fn start(
     store.known_clients(),
   )?);
   let router = crate::health_routes().merge(hub.router());
-  let service = Service {
-    store,
-    clock,
-    hub,
-    sender,
-    built_in_url,
-    nip04: AtomicU64::new(0),
-    intake_failures: AtomicU64::new(0),
-  };
+  let service = Service::new(store, clock, hub, sender, built_in_url).await?;
   let mut watches = Watches {
     hub: service.hub.clone(),
     active: BTreeMap::new(),
@@ -124,6 +116,25 @@ impl Drop for Watches {
 }
 
 impl Service {
+  async fn new(
+    store: Store,
+    clock: Arc<dyn Clock>,
+    hub: Arc<dyn RelayHub>,
+    sender: Arc<dyn PushSender>,
+    built_in_url: String,
+  ) -> anyhow::Result<Self> {
+    store.set_job_built_in_relay(built_in_url.clone()).await?;
+    Ok(Self {
+      store,
+      clock,
+      hub,
+      sender,
+      built_in_url,
+      nip04: AtomicU64::new(0),
+      intake_failures: AtomicU64::new(0),
+    })
+  }
+
   async fn intake(&self, mut inbox: Inbox) {
     while let Some(request) = inbox.recv().await {
       let result = self

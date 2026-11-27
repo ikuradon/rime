@@ -10,6 +10,15 @@ const PUSH_INTERVAL: u64 = 15;
 const JOB_LIFETIME: u64 = 120;
 
 impl Store {
+  pub(crate) async fn set_job_built_in_relay(&self, url: String) -> anyhow::Result<()> {
+    self
+      .run(move |db| {
+        db.job_built_in_relay = Some(url);
+        Ok(())
+      })
+      .await
+  }
+
   pub(crate) async fn relay_signers(&self) -> anyhow::Result<Vec<Id>> {
     self
       .run(|db| {

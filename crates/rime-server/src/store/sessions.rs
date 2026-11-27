@@ -189,15 +189,12 @@ impl Database {
     }
     let signer = signer.ok_or(JobError::Forbidden)?;
     rime_core::PublicKey::from_bytes(change.client).map_err(|_| JobError::Invalid)?;
-    let previous = session(&self.main, signer, change.client)?;
     let saved = matching_operation(&self.main, &key, &change.op_id, &change.operation)?
       .map_err(|_| JobError::Conflict)?;
     if let Some(saved) = saved {
-      return match previous {
-        Some(row) => Ok(row.record),
-        None => Ok(serde_json::from_slice(&saved)?),
-      };
+      return Ok(serde_json::from_slice(&saved)?);
     }
+    let previous = session(&self.main, signer, change.client)?;
     let mut record = previous.as_ref().map_or_else(
       || ClientSession {
         signer_key: Hex32::from_bytes(&signer),

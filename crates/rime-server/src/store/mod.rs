@@ -218,6 +218,7 @@ pub(crate) struct Database {
   creation_rate: accounts::CreationRate,
   enrollment_rounds: enrollments::Rounds,
   known: Arc<crate::nip46::SessionSnapshot>,
+  job_built_in_relay: Option<String>,
   #[cfg(test)]
   checkpoint: fn(&str),
   _lock: DirectoryLock,
@@ -296,6 +297,7 @@ impl Database {
       creation_rate: accounts::CreationRate::default(),
       enrollment_rounds: enrollments::Rounds::default(),
       known: Arc::default(),
+      job_built_in_relay: None,
       _lock: lock,
       #[cfg(test)]
       checkpoint: |_| {},

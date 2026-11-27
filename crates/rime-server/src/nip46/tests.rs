@@ -26,6 +26,9 @@ use crate::{
 
 use super::*;
 
+mod external;
+pub(crate) use external::exercise_external_first_completion;
+
 const NOW: u64 = 1_790_000_000;
 const ACCOUNT: Id = [1; 32];
 const BUILT_IN: &str = "wss://local.example/relay";

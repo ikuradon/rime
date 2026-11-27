@@ -273,6 +273,17 @@ impl Database {
         max_destinations,
       )?;
     }
+    let observed_built_in: Option<String> = self.main.query_row(
+      "SELECT built_in_relay FROM jobs WHERE id = ?1",
+      [job.id],
+      |row| row.get(0),
+    )?;
+    let built_in_relay = observed_built_in
+      .as_deref()
+      .or(self.job_built_in_relay.as_deref());
+    if let Some(relay) = built_in_relay {
+      merge_relays(&mut input.relays, [relay.to_owned()], max_destinations)?;
+    }
     let event = input.event.id.to_bytes();
     self.check_job_signer(job.account, job.signer)?;
     let tx = self.main.transaction()?;
@@ -284,7 +295,7 @@ impl Database {
       input.session.as_ref(),
       now,
     )?;
-    save_response(&tx, job, &input, now)?;
+    save_response(&tx, job, &input, built_in_relay, now)?;
     drop_rounds(&tx, &lease.id)?;
     tx.execute("DELETE FROM job_push_attempts WHERE job_id = ?1", [job.id])?;
     tx.execute(
@@ -436,7 +447,13 @@ fn validate_response(job: &JobRow, response: &NostrEvent) -> JobResult<()> {
   .map_err(|_| JobError::Invalid)
 }
 
-fn save_response(tx: &Connection, job: &JobRow, input: &Completion, now: u64) -> JobResult<()> {
+fn save_response(
+  tx: &Connection,
+  job: &JobRow,
+  input: &Completion,
+  built_in_relay: Option<&str>,
+  now: u64,
+) -> JobResult<()> {
   let bytes = serde_json::to_vec(&input.event)?;
   let id = input.event.id.to_bytes();
   let expires = job
@@ -454,17 +471,12 @@ fn save_response(tx: &Connection, job: &JobRow, input: &Completion, now: u64) ->
     return Err(JobError::Conflict);
   }
   let delivery_id: Id = super::random()?;
-  let built_in_relay: Option<String> = tx.query_row(
-    "SELECT built_in_relay FROM jobs WHERE id = ?1",
-    [job.id],
-    |row| row.get(0),
-  )?;
   for relay in &input.relays {
     tx.execute(
       "INSERT INTO job_outbox (event_id, relay, expires_at, delivery_id, built_in) VALUES (?1, ?2, ?3, ?4, ?5)
        ON CONFLICT (event_id, relay) DO UPDATE SET expires_at = max(job_outbox.expires_at, excluded.expires_at),
          delivery_id = excluded.delivery_id, next_attempt_at = 0, built_in = max(job_outbox.built_in, excluded.built_in)",
-      params![id, relay, expires, delivery_id, built_in_relay.as_ref() == Some(relay)],
+      params![id, relay, expires, delivery_id, built_in_relay == Some(relay.as_str())],
     )?;
   }
   Ok(())

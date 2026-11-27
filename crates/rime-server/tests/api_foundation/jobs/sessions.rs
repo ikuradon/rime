@@ -73,7 +73,10 @@ async fn sessions_authenticate_scope_replay_and_preserve_block_order() {
     (ClientState::Blocked, 2)
   );
   let replayed: ClientSession = ok(&change(&f, &f.device, SESSIONS, &approve).await);
-  assert_eq!(replayed, blocked);
+  assert_eq!(replayed, known);
+  let visible: ClientSessionList =
+    ok(&signed_at(&f.app, &f.device, "GET", SESSIONS, vec![], NOW).await);
+  assert_eq!(visible.sessions, vec![blocked.clone()]);
   let logout = end_request(&f, 1, SessionEnd::Logout);
   failure(
     &change(&f, &f.device, END, &logout).await,

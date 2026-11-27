@@ -7,7 +7,7 @@ use rime_core::device::{
 };
 
 use super::*;
-use crate::store::{Tombstone, tests::Files};
+use crate::store::{Tombstone, secrets, tests::Files};
 use rime_api::{TakeoverRequest, TransferState};
 use rime_core::device::DeviceKey;
 use rime_core::sync::PublishRegistry as _;
@@ -160,6 +160,110 @@ impl ShareStore for Slot {
   fn read(&self, _: PairId) -> Result<Option<rime_core::Zeroizing<Vec<u8>>>, StoreError> {
     Ok(self.0.clone())
   }
+}
+
+impl Store {
+  pub(crate) async fn seed_job_dkg(
+    &self,
+    account: Id,
+    device: Id,
+    now: u64,
+  ) -> Result<(PairShare, PairShare)> {
+    self
+      .run(move |db| {
+        db.main
+          .execute("INSERT INTO accounts VALUES (?1)", [account])?;
+        db.main.execute(
+          "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+         VALUES (?1, ?2, 'fixture', ?3, 1, 'active')",
+          params![device, account, now],
+        )?;
+        Ok((
+          seed_dkg(db, account, device, KeyPurpose::User, now)?,
+          seed_dkg(db, account, device, KeyPurpose::Signer, now)?,
+        ))
+      })
+      .await
+  }
+}
+
+fn seed_dkg(
+  db: &Database,
+  account: Id,
+  device: Id,
+  purpose: KeyPurpose,
+  now: u64,
+) -> Result<PairShare> {
+  use rime_core::{device as device_core, server as server_core};
+
+  let id = random()?;
+  let context = DkgContext {
+    account,
+    enrollment_id: id,
+    purpose: core_purpose(purpose),
+  };
+  let mut rng = OsRng;
+  let (server, server_one) = server_core::dkg_part1(&context, Role::Server, &mut rng)?;
+  let (device_state, device_one) = device_core::dkg_part1(&context, Role::Device, &mut rng)?;
+  let (server, server_two) = server_core::dkg_part2(server, &device_one)?;
+  let (device_state, device_two) = device_core::dkg_part2(device_state, &server_one)?;
+  let mut pending = server_core::dkg_part3(server, &device_two)?;
+  let device_dkg = device_core::dkg_part3(device_state, &server_two)?;
+  let pair = device_dkg.share.pair_id().to_bytes();
+  db.main.execute(
+    "INSERT INTO enrollments (id, account_id, initiator, recipient, purpose, kind, phase,
+       expires_at, list_version, pair_id, ticket)
+     VALUES (?1, ?2, ?3, ?3, ?4, 'dkg', 'pending', ?5, 1, ?6, X'')",
+    params![
+      id,
+      account,
+      device,
+      purpose_name(purpose),
+      now + LIFETIME,
+      pair
+    ],
+  )?;
+  let row = db.find_enrollment(&id)?;
+  let registry = Registry {
+    local: &db.local,
+    row: &row,
+    now,
+  };
+  let server_core::Challenge::Check(challenge) = pending.storage_challenge(&registry, &mut rng)?
+  else {
+    anyhow::bail!("fixture expected a pending DKG")
+  };
+  let proof = store_and_respond(
+    &device_dkg.share,
+    &mut Slot::default(),
+    &device_dkg.binding,
+    &challenge,
+    &mut rng,
+  )?;
+  let server_core::Activation::Prepared(prepared) = pending.activate(&proof, &registry)? else {
+    anyhow::bail!("fixture expected a prepared DKG")
+  };
+  secrets::put(
+    &db.main,
+    &db.keys,
+    &id,
+    ACTIVE_RECORD,
+    &pending.active_record_bytes(&prepared)?,
+  )?;
+  secrets::put(&db.main, &db.keys, &id, SHARE, &prepared.storage_bytes()?)?;
+  db.main.execute(
+    "UPDATE enrollments SET phase = 'active' WHERE id = ?1",
+    [id],
+  )?;
+  db.main.execute(
+    "INSERT INTO account_keys (account_id, purpose, public_key) VALUES (?1, ?2, ?3)",
+    params![
+      account,
+      purpose_name(purpose),
+      device_dkg.share.public_key().to_bytes()
+    ],
+  )?;
+  Ok(device_dkg.share)
 }
 
 #[test]

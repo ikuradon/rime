@@ -146,6 +146,22 @@ fn ready(url: &str, ready: bool) -> WatchOutcome {
 }
 
 #[tokio::test]
+async fn external_first_completion_reaches_built_in_subscriber() {
+  let mut fixture = Fixture::new(64);
+  let (local, server) = fixture.built_in().await;
+  let (url, remote) = fixture.external();
+  crate::nip46::tests::exercise_external_first_completion(
+    Arc::new(fixture.hub),
+    fixture.requests,
+    local,
+    &url,
+    remote,
+  )
+  .await;
+  server.abort();
+}
+
+#[tokio::test]
 async fn a_publish_can_open_its_own_connection_and_outlives_its_result_receiver() {
   let mut fixture = Fixture::new(8);
   let (url, socket) = fixture.external();
