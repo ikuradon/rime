@@ -70,6 +70,7 @@ function seedBrowsers(directory: string, account: string, keys: string[]): void 
   db.exec("COMMIT");
 }
 
+// The real server listener receives the same bytes through this test proxy.
 function fixture(
   wasm: AccountWasm,
   directory: string,
@@ -80,7 +81,7 @@ function fixture(
   return {
     wasm,
     publicOrigin,
-    // The real server listener receives the same bytes through this test proxy.
+    address,
     signed: (key?: DeviceKey, fetcher?: typeof fetch) =>
       new ApiClient(publicOrigin, key, fetcher, address),
     forward: ((input, options) =>
@@ -124,6 +125,15 @@ function fixture(
 export async function launchDeviceServer(
   inviteCount = 2,
   kitOrigin?: string,
+  relay: Partial<
+    Record<
+      | "RIME_RELAY_URL"
+      | "RIME_RELAY_DEV_LOOPBACK_CA_FILE"
+      | "RIME_RELAY_ALLOW"
+      | "RIME_PUSH_DEV_LOOPBACK_CA_FILE",
+      string
+    >
+  > = {},
 ): Promise<ReturnType<typeof fixture>> {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- generated wasm package
   const wasm = (await import(new URL("rime_wasm.js", pkg).href)) as AccountWasm & {
@@ -142,6 +152,7 @@ export async function launchDeviceServer(
       RIME_PUBLIC_ORIGIN: publicOrigin,
       ...(kitOrigin === undefined ? {} : { RIME_KIT_ORIGIN: kitOrigin }),
       RIME_RELAY_URL: "wss://rime.example/relay",
+      ...relay,
       RIME_VAPID_PRIVATE_KEY_FILE: join(directory, "vapid.key"),
       REGISTRATION: "invite",
       RUST_LOG: "info",

@@ -3,6 +3,7 @@ import { isRecord } from "../api/error.ts";
 import type { OpenedCheckpoint } from "./wasm.ts";
 import {
   emptyState,
+  lastNarrowing,
   provisionalId,
   requestKey,
   type ClientState,
@@ -26,7 +27,11 @@ export function checkpointState(state: State, requests: RequestState[]): Uint8Ar
     version: 2,
     clients: [...state.clients].map(([key, client]) => [
       key,
-      { ...client, blockSeq: client.blockSeq ?? (client.blocked ? client.permissionSeq : 0) },
+      {
+        ...client,
+        blockSeq: client.blockSeq ?? (client.blocked ? client.permissionSeq : 0),
+        narrowingSeq: lastNarrowing(client),
+      },
     ]),
     secrets: [...state.secrets],
     requests,
@@ -59,7 +64,7 @@ export function readCheckpoint(
     state.secrets.add(secret);
   }
   for (const request of raw["requests"] as unknown[]) {
-    invariant(isRequestState(request));
+    invariant(isRequestState(request, base.seq));
     const key = requestKey(request.original);
     invariant(!state.requests.has(key));
     state.requests.set(key, request);
@@ -111,6 +116,8 @@ function readClient(value: unknown, base: number, version: number): ClientState 
   );
   const blockSeq = version === 1 ? (value["blocked"] ? base : 0) : value["blockSeq"];
   invariant(u64(blockSeq) && blockSeq <= base);
+  const narrowingSeq = value["narrowingSeq"];
+  invariant(narrowingSeq === undefined || (u64(narrowingSeq) && narrowingSeq <= base));
   return {
     connected: value["connected"],
     blocked: value["blocked"],
@@ -118,17 +125,19 @@ function readClient(value: unknown, base: number, version: number): ClientState 
     connectionSeq: value["connectionSeq"],
     permissionSeq: value["permissionSeq"],
     blockSeq,
+    ...(narrowingSeq === undefined ? {} : { narrowingSeq }),
   };
 }
 
-function isRequestState(value: unknown): value is RequestState {
+function isRequestState(value: unknown, base: number): value is RequestState {
   if (!isRecord(value)) return false;
-  const { original, currentJobId, previousJobIds, createdAt } = value;
+  const { original, currentJobId, previousJobIds, createdAt, originSeq } = value;
   return (
     isDecision(original) &&
     original.kind === "decision" &&
     hex(currentJobId) &&
     u64(createdAt) &&
+    (originSeq === undefined || (u64(originSeq) && originSeq > 0 && originSeq <= base)) &&
     Array.isArray(previousJobIds) &&
     previousJobIds.every((id: unknown) => hex(id)) &&
     new Set(previousJobIds).size === previousJobIds.length &&

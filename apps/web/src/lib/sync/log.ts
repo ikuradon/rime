@@ -4,7 +4,14 @@ import { failure, noKeys, RequestError, requireRequest } from "./failure.ts";
 import type { DbSource } from "../storage/index.ts";
 import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
 import { rotate } from "./rotate.ts";
-import { applyRecord, clientView, recordTags } from "./state.ts";
+import {
+  applyRecord,
+  clientView,
+  currentRequest,
+  narrowedSinceDecision,
+  recordTags,
+  withoutSecret,
+} from "./state.ts";
 import { LogStore, type LocalLog, type VerifiedEntry } from "./store.ts";
 import type {
   AppendResult,
@@ -55,6 +62,17 @@ class DevicePermissionLog implements PermissionLog {
         clients: clientView(state),
         pending: structuredClone(state.pending),
         secrets: new Set(state.secrets),
+        currentRequest(client, requestId) {
+          const request = currentRequest(state, { client, requestId });
+          return request === undefined
+            ? undefined
+            : structuredClone({
+                original: withoutSecret(request.original),
+                currentJobId: request.currentJobId,
+                previousJobIds: request.previousJobIds,
+                narrowed: narrowedSinceDecision(state, request),
+              });
+        },
       };
       this.snapshots.set(snapshot, row);
       return { result: "current", snapshot };

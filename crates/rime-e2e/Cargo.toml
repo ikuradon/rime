@@ -1,0 +1,19 @@
+[package]
+name = "rime-e2e"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.22.1"
+futures-util = "0.3.34"
+nostr-connect = "=0.45.3"
+nostr-sdk = { version = "0.45.6", default-features = false, features = ["ring", "rustls-tls-native-roots"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time"] }
+
+[lints]
+workspace = true

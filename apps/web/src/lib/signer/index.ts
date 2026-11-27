@@ -1,0 +1,232 @@
+// oxlint-disable import/max-dependencies -- public workflow wires the isolated protocol components
+import type { JobClaim, PushMessage } from "@rime/api-types";
+import { ApiFailure, type ApiClient } from "../api/index.ts";
+import type { Nip46Request, Permissions } from "../policy/index.ts";
+import type { DbSource } from "../storage/index.ts";
+import type { PermissionLog, RequestIdentity } from "../sync/index.ts";
+import { ask } from "./approval.ts";
+import { complete, withConversation, type ConversationContext } from "./conversation.ts";
+import { Jobs, consistentClaim, counter, hex32, isApiError } from "./jobs.ts";
+import {
+  authorize,
+  checkInherited,
+  current,
+  finalize,
+  permissionsFor,
+  type Authorization,
+} from "./ledger.ts";
+import { connectOutbound } from "./outbound.ts";
+import { perform, type Answer } from "./methods.ts";
+import {
+  decodeRequest,
+  NoReply,
+  proposal,
+  verifiedRequest,
+  type Approval,
+  type ApprovalRequest,
+} from "./request.ts";
+import type { DecodedRequest, SignerWasm } from "./wasm.ts";
+
+export type { Approval, ApprovalRequest } from "./request.ts";
+export type { SignerWasm } from "./wasm.ts";
+
+export interface SignerOptions {
+  api: ApiClient;
+  accountId: string;
+  /** Trusted keys for this account. */
+  userKey: string;
+  signerKey: string;
+  db: DbSource;
+  wasm: SignerWasm;
+  log: PermissionLog;
+  /** Resolves when the user decides. The signal closes the prompt when its lease ends. */
+  approve?: (notice: ApprovalRequest, signal: AbortSignal) => Promise<Approval>;
+  /** Configured candidates for an incoming switch_relays request. */
+  relayCandidates?: () => readonly string[] | Promise<readonly string[]>;
+  /** Enrollment, membership and revocation notifications belong to their own handlers. */
+  onAccountPush?: (message: Exclude<PushMessage, { type: "job" | "sync" }>) => void | Promise<void>;
+}
+
+export type PushResult =
+  | { kind: "completed" | "republished"; eventId: string }
+  | { kind: "released" | "ignored" | "handled" };
+
+type JobResult = PushResult & { kind: "completed" | "republished" | "released" | "ignored" };
+
+export class Signer {
+  private readonly jobs: Jobs;
+  private readonly methods: ConversationContext;
+  private readonly active = new Set<string>();
+
+  constructor(private readonly options: SignerOptions) {
+    const { api, db, wasm, userKey, signerKey, accountId } = options;
+    if (![userKey, signerKey, accountId].every((key) => hex32(key)))
+      throw new ApiFailure("invalid_request");
+    this.jobs = new Jobs(api);
+    this.methods = { wasm, db, jobs: this.jobs, userKey, signerKey };
+  }
+
+  /** Accepts the decrypted, decoded Web Push payload. */
+  async handlePush(message: PushMessage): Promise<PushResult> {
+    if ("account_id" in message && message.account_id !== this.options.accountId)
+      return { kind: "ignored" };
+    if (message.type === "job") {
+      if (!hex32(message.job_id) || !counter(message.deadline)) return { kind: "ignored" };
+      return this.handleJob(message.job_id);
+    }
+    if (message.type === "sync") {
+      await current(this.options.log, message.head);
+    } else {
+      await this.options.onAccountPush?.(message);
+    }
+    return { kind: "handled" };
+  }
+
+  private async handleJob(id: string): Promise<JobResult> {
+    if (this.active.has(id)) return { kind: "ignored" };
+    this.active.add(id);
+    let claim: JobClaim | undefined;
+    try {
+      claim = await this.jobs.claim(id);
+      if (claim.job_id !== id || !consistentClaim(claim)) throw new NoReply();
+      const { api } = this.options;
+      if (api.now() >= claim.lease.expires_at) throw new NoReply();
+      return await this.inbound(claim);
+    } catch (error) {
+      if (claim !== undefined) {
+        if (hex32(claim.lease?.lease_id) && counter(claim.lease.fence)) {
+          await this.jobs.release(id, claim.lease);
+        }
+        if (error instanceof NoReply || error instanceof ApiFailure) return { kind: "released" };
+      }
+      if (
+        isApiError(error, "conflict") ||
+        isApiError(error, "lease_lost") ||
+        isApiError(error, "job_closed") ||
+        isApiError(error, "not_found") ||
+        isApiError(error, "forbidden")
+      ) {
+        return { kind: "ignored" };
+      }
+      throw error;
+    } finally {
+      this.active.delete(id);
+    }
+  }
+
+  private inbound(job: JobClaim): Promise<JobResult> {
+    const { wasm, signerKey, log } = this.options;
+    const event = verifiedRequest(wasm, signerKey, job);
+    const client = event.pubkey;
+    return withConversation(this.methods, job, client, async (share, key) => {
+      const { parsed, identity } = await decodeRequest(this.methods, job, event, key);
+      const request = "request" in parsed ? parsed.request : undefined;
+      const auth = await checkInherited(
+        log,
+        await this.authorizeRequest(job, parsed, identity),
+        request,
+      );
+      if (auth.kind === "republish") {
+        const response = await this.jobs.step(
+          job.job_id,
+          { step: "republish", lease: job.lease, response_event_id: auth.eventId },
+          "republished",
+        );
+        return { kind: "republished", eventId: response.event_id };
+      }
+      const answer = await this.answer(job, auth, request);
+      const response = await complete(this.methods, job, client, parsed.id, answer, share, key);
+      if (
+        auth.kind === "proceed" &&
+        auth.record.effect?.kind === "connect" &&
+        "session" in answer &&
+        answer.session?.begin
+      ) {
+        await finalize(log, this.jobs, auth.record.jobId);
+      }
+      return response;
+    });
+  }
+
+  private async answer(
+    job: JobClaim,
+    auth: Extract<Authorization, { kind: "deny" | "proceed" }>,
+    request: Nip46Request | undefined,
+  ): Promise<Answer> {
+    if (auth.kind === "deny") return { error: auth.reason };
+    if (auth.record.decision.kind === "deny") return { error: auth.record.decision.reason };
+    if (request === undefined) return { error: "invalid_request" };
+    const answer = await perform(
+      this.methods,
+      job,
+      request,
+      auth.signatures,
+      this.options.relayCandidates ?? (() => []),
+    );
+    if ("result" in answer && auth.inherited) {
+      const latest = await checkInherited(this.options.log, auth, request);
+      if (latest.kind === "deny") return { error: latest.reason };
+    }
+    return answer;
+  }
+
+  private async authorizeRequest(job: JobClaim, parsed: DecodedRequest, identity: RequestIdentity) {
+    const { log, signerKey } = this.options;
+    let approval: Approval | undefined;
+    let denySpentSecret = false;
+    /* oxlint-disable eslint/no-await-in-loop */
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const snapshot = await permissionsFor(log, this.jobs, job.sync_head, identity);
+      const prior = snapshot.currentRequest(identity.client, identity.requestId)?.original;
+      const proposed = proposal(
+        signerKey,
+        identity,
+        parsed,
+        snapshot,
+        approval,
+        denySpentSecret,
+        prior,
+      );
+      if (proposed === "ask" && "request" in parsed && parsed.request.method === "connect") {
+        approval = await ask(this.jobs, this.options, job, identity.client, parsed.request);
+        continue;
+      }
+      if (proposed === "ask") throw new NoReply();
+      const auth = await authorize(log, this.jobs, snapshot, proposed);
+      if (auth.kind === "behind") continue;
+      if (auth.kind === "secret_spent") {
+        if (denySpentSecret) throw new NoReply();
+        denySpentSecret = true;
+        continue;
+      }
+      if (auth.kind === "wait") throw new NoReply();
+      return auth;
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+    throw new NoReply();
+  }
+
+  async createBunkerUri(): Promise<string> {
+    const { api, log, signerKey } = this.options;
+    const { relay_url: relay } = await api.server();
+    const uri = new URL(`bunker://${signerKey}`);
+    uri.searchParams.append("relay", relay);
+    /* oxlint-disable eslint/no-await-in-loop */
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const reply = await log.issueBunkerSecret(await current(log));
+      if (reply.result === "appended") {
+        uri.searchParams.set("secret", reply.secret);
+        return uri.href;
+      }
+      if (reply.result !== "behind") break;
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+    throw new ApiFailure("unavailable");
+  }
+
+  /** Starts an already user-approved, device-initiated connection. */
+  connectOutbound(uri: string, permissions: Permissions): Promise<PushResult> {
+    const { accountId, log } = this.options;
+    return connectOutbound(this.methods, accountId, log, uri, permissions);
+  }
+}

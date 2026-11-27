@@ -48,7 +48,7 @@ pub async fn start(
   built_in_url: String,
 ) -> anyhow::Result<(Router, Arc<JobRelays>, JoinHandle<()>)> {
   let (incoming, inbox) = ports::inbox(INBOX_CAPACITY);
-  let policy = RelayDestinationPolicy::from_env();
+  let policy = RelayDestinationPolicy::from_env()?;
   let hub = Arc::new(relay::RelayHub::new(
     config,
     policy.clone(),

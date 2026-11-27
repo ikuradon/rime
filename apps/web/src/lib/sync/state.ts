@@ -20,6 +20,7 @@ export interface ClientState {
   blockSeq: number;
   permissions: Permissions;
   permissionSeq: number;
+  narrowingSeq?: number;
 }
 
 export type ProvisionalRecord = DecisionRecord | SessionApproval;
@@ -31,6 +32,7 @@ export interface PendingDecision {
 
 export interface RequestState extends CurrentRequest {
   createdAt: number;
+  originSeq?: number;
 }
 
 export interface State {
@@ -59,7 +61,30 @@ export function clientView(state: State): Map<string, ClientRecord> {
   );
 }
 
-export const requestKey = (r: RequestIdentity): string => JSON.stringify([r.client, r.requestId]);
+type RequestKey = Pick<RequestIdentity, "client" | "requestId">;
+
+export const requestKey = (r: RequestKey): string => JSON.stringify([r.client, r.requestId]);
+
+export function currentRequest(state: State, request: RequestKey): RequestState | undefined {
+  return state.requests.get(requestKey(request));
+}
+
+export function lastNarrowing(client: ClientState): number {
+  // Older checkpoints did not distinguish narrowing from other policy changes.
+  return (
+    client.narrowingSeq ??
+    Math.max(client.connectionSeq, client.permissionSeq, client.blockSeq ?? 0)
+  );
+}
+
+export function narrowedSinceDecision(state: State, request: RequestState): boolean {
+  const client = state.clients.get(request.original.client);
+  // A request without its original position cannot prove that restrictions came first.
+  return (
+    request.originSeq === undefined ||
+    (client !== undefined && lastNarrowing(client) > request.originSeq)
+  );
+}
 
 function clientOf(state: State, key: string): ClientState {
   let entry = state.clients.get(key);
@@ -71,6 +96,7 @@ function clientOf(state: State, key: string): ClientState {
       blockSeq: 0,
       permissions: emptyPermissions,
       permissionSeq: 0,
+      narrowingSeq: 0,
     };
     state.clients.set(key, entry);
   }
@@ -84,6 +110,10 @@ function applyEffect(
   seq: number,
 ): void {
   const client = clientOf(state, key);
+  client.narrowingSeq = lastNarrowing(client);
+  if (effect.kind === "block" || effect.kind === "logout" || effect.kind === "revoke") {
+    client.narrowingSeq = Math.max(client.narrowingSeq, seq);
+  }
   const connect =
     effect.kind === "connect" || effect.kind === "reauthorize" || effect.kind === "unblock";
   if ((effect.kind === "block" || effect.kind === "unblock") && seq > (client.blockSeq ?? 0)) {
@@ -131,7 +161,7 @@ export function applyRecord(state: State, record: LogRecord, seq: number, create
       break;
     case "retry": {
       const key = requestKey(record);
-      const current = state.requests.get(key);
+      const current = currentRequest(state, record);
       invariant(
         current?.currentJobId === record.previousJobId &&
           current.original.requestHash === record.requestHash &&
@@ -170,6 +200,7 @@ function applyDecision(state: State, record: DecisionRecord, seq: number, create
     currentJobId: record.jobId,
     previousJobIds: [],
     createdAt,
+    originSeq: seq,
   });
   if (record.consumeSecret !== undefined) invariant(state.secrets.delete(record.consumeSecret));
   const effect = record.effect;
@@ -216,12 +247,16 @@ function encodeSecret(value: string): Uint8Array {
 export function carriedRequests(state: State, now: number): RequestState[] {
   return [...state.requests.values()]
     .filter((request) => request.createdAt >= now - day)
-    .map(({ currentJobId, previousJobIds, createdAt, original }) => ({
-      currentJobId,
-      previousJobIds,
-      createdAt,
-      original: withoutSecret(original),
-    }));
+    .map(({ original, currentJobId, previousJobIds, createdAt, originSeq }) => {
+      const carried: RequestState = {
+        original: withoutSecret(original),
+        currentJobId,
+        previousJobIds,
+        createdAt,
+      };
+      if (originSeq !== undefined) carried.originSeq = originSeq;
+      return carried;
+    });
 }
 
 export function carriedIndex(

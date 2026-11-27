@@ -1,0 +1,932 @@
+// oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function -- C2 cases share one live server and two real clients
+// oxlint-disable vitest/no-conditional-in-test -- fault injection callbacks select a device and HTTP step
+import { setTimeout as delay } from "node:timers/promises";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
+import { afterAll, beforeAll, describe, expect, test } from "vite-plus/test";
+import { BunkerSigner, createNostrConnectURI, parseBunkerInput } from "nostr-tools/nip46";
+import { SimplePool, type SubscribeManyParams } from "nostr-tools/pool";
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
+import * as nip04 from "nostr-tools/nip04";
+import { v2 as nip44 } from "nostr-tools/nip44";
+
+import type {
+  DeviceList,
+  JobClaim,
+  JobOutcome,
+  PushMessage,
+  SyncRecords,
+} from "../../api-types/src/index.ts";
+import { requestUrl } from "../../../apps/web/src/lib/account/integration-support.ts";
+import {
+  devices,
+  openCurrentDevice,
+  revokeDevice,
+} from "../../../apps/web/src/lib/account/index.ts";
+import { opId } from "../../../apps/web/src/lib/api/index.ts";
+import {
+  dispose,
+  owner,
+  pair,
+  rotate,
+  rotationVersion,
+  current,
+  append,
+} from "../../../apps/web/src/lib/sync/integration-support.ts";
+import {
+  Signer,
+  type Approval,
+  type PushResult,
+  type SignerOptions,
+} from "../../../apps/web/src/lib/signer/index.ts";
+import type { Permissions } from "../../../apps/web/src/lib/policy/index.ts";
+import { loadPairingIdentity } from "../../../apps/web/src/lib/storage/index.ts";
+import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
+import {
+  createKit,
+  device as rosterDevice,
+  recover,
+} from "../../../apps/web/src/lib/sync/recovery.integration-support.ts";
+import { e2eEnabled, launchSignerFixture, rustClient } from "./signer-fixture.ts";
+
+const permissions: Permissions = {
+  methods: [
+    "get_public_key",
+    "ping",
+    "sign_event",
+    "nip04_decrypt",
+    "nip04_encrypt",
+    "nip44_encrypt",
+    "nip44_decrypt",
+    "switch_relays",
+  ],
+  kinds: [{ from: 1, to: 1 }],
+};
+const WAIT = 120_000;
+const draft = () => ({
+  kind: 1,
+  created_at: Math.floor(Date.now() / 1000),
+  content: "signed via Rime",
+  tags: [],
+});
+
+function isPush(value: unknown): value is PushMessage {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "type" in value &&
+    typeof value.type === "string" &&
+    ["job", "enrollment", "devices_changed", "sync", "revoked"].includes(value.type)
+  );
+}
+
+async function signedMessage(signer: BunkerSigner, user: string): Promise<void> {
+  const message = draft();
+  const event = await signer.signEvent(message);
+  const independent = {
+    kind: event.kind,
+    created_at: event.created_at,
+    content: event.content,
+    tags: event.tags,
+    id: event.id,
+    sig: event.sig,
+    pubkey: event.pubkey,
+  };
+  expect(verifyEvent(independent)).toBe(true);
+  expect(independent).toMatchObject({ ...message, pubkey: user });
+}
+
+const approveAll: NonNullable<SignerOptions["approve"]> = () =>
+  Promise.resolve({ kind: "allow", permissions });
+
+function deliver(_device: number, message: PushMessage, signer: Signer): Promise<PushResult> {
+  return signer.handlePush(message);
+}
+
+function primaryOnly(device: number, message: PushMessage, signer: Signer): Promise<PushResult> {
+  return message.type === "job" && device !== 1
+    ? Promise.resolve({ kind: "ignored" })
+    : signer.handlePush(message);
+}
+
+function corruptSync(seq: number): typeof fetch {
+  return async (input, options) => {
+    const response = await fetch(input, options);
+    if (!response.ok || !requestUrl(input).includes("/v1/sync/records/after/")) return response;
+    // oxlint-disable-next-line typescript/no-unsafe-assignment -- genuine server response
+    const page: SyncRecords = await response.json();
+    for (const entry of page.records) {
+      if (entry.kind === "record" && entry.record.header.seq === seq)
+        entry.record.header.sig = "0".repeat(128);
+    }
+    return Response.json(page);
+  };
+}
+
+function backupOnly(device: number, message: PushMessage, signer: Signer): Promise<PushResult> {
+  return message.type === "job" && device === 1
+    ? Promise.resolve({ kind: "ignored" })
+    : signer.handlePush(message);
+}
+
+function relayCandidatesFor(scenario: string, relay: string): string[] {
+  if (scenario === "switch-success") return [relay, "ws://127.0.0.1:1"];
+  if (scenario === "switch-failure") return [`${relay}-unavailable`];
+  return [];
+}
+
+function required<T>(value: T | null | undefined): T {
+  if (value === null || value === undefined) throw new Error("Missing fixture value");
+  return value;
+}
+
+async function bunkerPointer(uri: string) {
+  return required(await parseBunkerInput(uri));
+}
+
+function signerPair(roster: DeviceList, key: string): string {
+  return required(rosterDevice(roster, key)?.pairs.find(({ purpose }) => purpose === "signer"))
+    .pair_id;
+}
+
+function withChangedIv(box: string, index: number, mask: number): string {
+  const [ciphertext, encoded] = box.split("?iv=");
+  const iv = Buffer.from(required(encoded), "base64");
+  iv[index] = required(iv[index]) ^ mask;
+  return `${required(ciphertext)}?iv=${iv.toString("base64")}`;
+}
+
+function pushTo(signer: Signer) {
+  return async (payload: unknown): Promise<void> => {
+    if (!isPush(payload)) throw new Error("Unexpected decrypted push");
+    await signer.handlePush(payload);
+  };
+}
+
+function observeClaimPairs(signerPairs: string[]): typeof fetch {
+  return inspectJobs(0, async (_index, post) => {
+    const reply = await post.send();
+    if (post.action === "claim" && reply.ok) {
+      // oxlint-disable-next-line typescript/no-unsafe-assignment -- genuine server JobClaim
+      const { signer_pair }: JobClaim = await reply.clone().json();
+      signerPairs.push(signer_pair);
+    }
+    return reply;
+  });
+}
+
+type JobPush = Extract<PushMessage, { type: "job" }>;
+
+interface JobPost {
+  id: string;
+  action: string;
+  body: unknown;
+  send(): Promise<Response>;
+}
+
+type Intercept = (device: number, post: JobPost) => Promise<Response>;
+const forwardJob: Intercept = (_device, post) => post.send();
+const ignore = (): Promise<PushResult> => Promise.resolve({ kind: "ignored" });
+
+function pausedComplete() {
+  const paused = Promise.withResolvers<string>();
+  const wake = Promise.withResolvers<void>();
+  const intercept: Intercept = async (device, post) => {
+    if (device === 1 && post.action === "complete") {
+      paused.resolve(post.id);
+      await wake.promise;
+    }
+    return post.send();
+  };
+  return { paused: paused.promise, resume: wake.resolve, intercept };
+}
+
+function stepOf(body: unknown): string | undefined {
+  if (typeof body === "object" && body !== null && "step" in body && typeof body.step === "string")
+    return body.step;
+  return undefined;
+}
+
+function inspectJobs(index: number, intercept: Intercept): typeof fetch {
+  return (input, init) => {
+    const send = () => fetch(input, init);
+    const match = /^\/v1\/jobs\/([0-9a-f]{64})\/(\w+)$/u.exec(new URL(requestUrl(input)).pathname);
+    const bytes = init?.body;
+    if (match?.[1] === undefined || match[2] === undefined || !(bytes instanceof Uint8Array))
+      return send();
+    const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    return intercept(index, { id: match[1], action: match[2], body, send });
+  };
+}
+
+function sendNip46(
+  pool: SimplePool,
+  relay: string,
+  secret: Uint8Array,
+  signer: string,
+  message: object,
+) {
+  const content = nip44.encrypt(
+    JSON.stringify(message),
+    nip44.utils.getConversationKey(secret, signer),
+  );
+  return Promise.any(
+    pool.publish(
+      [relay],
+      finalizeEvent({ ...draft(), kind: 24133, tags: [["p", signer]], content }, secret),
+    ),
+  );
+}
+
+class ReadyPool extends SimplePool {
+  ready = Promise.withResolvers<void>();
+
+  override subscribe(...args: Parameters<SimplePool["subscribe"]>) {
+    const [relays, filter, params] = args;
+    const wrapped: SubscribeManyParams = {
+      ...params,
+      oneose: () => {
+        params.oneose?.();
+        this.ready.resolve();
+      },
+    };
+    return super.subscribe(relays, filter, wrapped);
+  }
+}
+
+describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () => {
+  let fixture: Awaited<ReturnType<typeof launchSignerFixture>>;
+  let d1: Awaited<ReturnType<typeof owner>>;
+  let d2: Awaited<ReturnType<typeof pair>>;
+  let primary: Signer;
+  let backup: Signer;
+  let userKey: string;
+  let signerKey: string;
+  let candidates: string[] = [];
+  let allow = approveAll;
+  let route = deliver;
+  let intercept = forwardJob;
+  const trusted = getCACertificates("default");
+  const pool = new SimplePool({ enablePing: false });
+  const notify: { device: number; message: PushMessage; result: PushResult }[] = [];
+  const arrivals: JobPush[] = [];
+
+  async function addDevice(device: typeof d2, index: number): Promise<Signer> {
+    const api = fixture.server.signed(
+      device.key,
+      inspectJobs(index, (deviceNumber, post) => intercept(deviceNumber, post)),
+    );
+    const signer = new Signer({
+      api,
+      userKey,
+      signerKey,
+      accountId: d1.account,
+      db: device.db,
+      log: device.log,
+      wasm: fixture.wasm,
+      approve: (notice, signal) => allow?.(notice, signal) ?? Promise.resolve({ kind: "deny" }),
+      relayCandidates: () => candidates,
+    });
+    await fixture.push.subscribe(api, async (payload) => {
+      if (!isPush(payload)) throw new Error("Unexpected decrypted push");
+      if (payload.type === "job") arrivals.push(payload);
+      const result = await route(index, payload, signer);
+      notify.push({ device: index, message: payload, result });
+    });
+    return signer;
+  }
+
+  beforeAll(async () => {
+    fixture = await launchSignerFixture();
+    setDefaultCACertificates([...trusted, fixture.ca]);
+    d1 = await owner(fixture.server, 0);
+    const { user_key, signer_key } = await devices(fixture.server.signed(d1.key));
+    userKey = user_key;
+    signerKey = signer_key;
+    await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+    primary = await addDevice(d1, 1);
+    // The real server refreshes its local signer watch on its one-second tick.
+    await delay(1100);
+  }, 30_000);
+
+  afterAll(async () => {
+    pool.destroy();
+    await fixture?.server.close();
+    dispose(...[d1, d2].filter(Boolean));
+    setDefaultCACertificates(trusted);
+  });
+
+  async function bunker(key = generateSecretKey(), uri?: string): Promise<BunkerSigner> {
+    const client = await bunkerSession(key, uri);
+    await client.connect();
+    return client;
+  }
+
+  async function bunkerSession(key: Uint8Array, uri?: string): Promise<BunkerSigner> {
+    const pointer = await bunkerPointer(uri ?? (await primary.createBunkerUri()));
+    return BunkerSigner.fromBunker(key, pointer, { pool, timeout: WAIT });
+  }
+
+  async function ensureBackup(): Promise<void> {
+    if (backup !== undefined) return;
+    d2 = await pair(fixture.server, d1.account, d1, (await current(d1.log)).anchor);
+    await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+    backup = await addDevice(d2, 2);
+  }
+
+  async function incomingJob(
+    key: Uint8Array,
+    request: object,
+    existing = new Set(arrivals.map((message) => message.job_id)),
+  ): Promise<JobPush> {
+    await sendNip46(pool, fixture.builtin, key, signerKey, request);
+    const nextJob = () => arrivals.find((message) => !existing.has(message.job_id));
+    await expect.poll(nextJob, { timeout: 6_000 }).toBeDefined();
+    return required(nextJob());
+  }
+
+  test("js_bunker_connect and js_get_public_key", async () => {
+    const client = await bunker();
+    expect(client.bp.pubkey).toBe(signerKey);
+    expect(await client.getPublicKey()).toBe(userKey);
+    await client.close();
+  });
+
+  test("js_ping and js_sign_event_verify", async () => {
+    const client = await bunker();
+    await expect(client.ping()).resolves.toBeUndefined();
+    await signedMessage(client, userKey);
+    await client.close();
+  });
+
+  test("js_nip04_round_trip and js_nip04_uniform_error", async () => {
+    const client = await bunker();
+    const peer = generateSecretKey();
+    const peerPublic = getPublicKey(peer);
+    const encrypted = await client.nip04Encrypt(peerPublic, "端末→相手");
+    expect(nip04.decrypt(peer, userKey, encrypted)).toBe("端末→相手");
+    expect(await client.nip04Decrypt(peerPublic, nip04.encrypt(peer, userKey, "相手→端末"))).toBe(
+      "相手→端末",
+    );
+    const singleBlock = nip04.encrypt(peer, userKey, "x");
+    for (const invalid of [
+      "invalid",
+      "AAAA?iv=AAAA",
+      withChangedIv(singleBlock, 15, 0x0f),
+      withChangedIv(singleBlock, 0, 0x78 ^ 0xff),
+    ]) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- exercise the same NIP-46 session
+      await expect(client.nip04Decrypt(peerPublic, invalid)).rejects.toThrow(/^nip04_failed$/u);
+    }
+    await client.close();
+  });
+
+  test("js_nip44_round_trip", async () => {
+    const client = await bunker();
+    const peer = generateSecretKey();
+    const peerPublic = getPublicKey(peer);
+    const key = nip44.utils.getConversationKey(peer, userKey);
+    expect(nip44.decrypt(await client.nip44Encrypt(peerPublic, "端末→相手"), key)).toBe(
+      "端末→相手",
+    );
+    expect(await client.nip44Decrypt(peerPublic, nip44.encrypt("相手→端末", key))).toBe(
+      "相手→端末",
+    );
+    await client.close();
+  });
+
+  test("js_switch_relays_success and js_switch_relays_failure", async () => {
+    const client = await bunker();
+    try {
+      candidates = [`${fixture.external}-unavailable`];
+      expect(await client.sendRequest("switch_relays", [])).toBe("null");
+      expect(await client.switchRelays()).toBe(false);
+      await client.ping();
+      expect(client.bp.relays).toEqual([fixture.builtin]);
+      candidates = [fixture.external, "ws://127.0.0.1:1/relay"];
+      expect(await client.switchRelays()).toBe(true);
+      expect(client.bp.relays).toEqual([fixture.external]);
+      await client.ping();
+      candidates = ["ws://127.0.0.1:1/relay"];
+      expect(await client.sendRequest("switch_relays", [])).toBe("null");
+      await client.ping();
+    } finally {
+      candidates = [];
+      await client.close();
+    }
+  }, 45_000);
+
+  test("js_logout_denies_next_signature and secret_collision_does_not_republish", async () => {
+    const key = generateSecretKey();
+    const url = await primary.createBunkerUri();
+    const client = await bunker(key, url);
+    const pointer = await bunkerPointer(url);
+    const duplicate = BunkerSigner.fromBunker(generateSecretKey(), pointer, {
+      pool,
+      timeout: WAIT,
+    });
+    await expect(duplicate.connect()).rejects.toThrow("secret_used");
+    await duplicate.close();
+    await client.logout();
+    const loggedOut = BunkerSigner.fromBunker(key, pointer, { pool, timeout: WAIT });
+    await expect(loggedOut.signEvent(draft())).rejects.toThrow("not_connected");
+    await loggedOut.close();
+  });
+
+  test("js_nostrconnect_uri", async () => {
+    const secret = generateSecretKey();
+    const uri = createNostrConnectURI({
+      clientPubkey: getPublicKey(secret),
+      relays: [fixture.external],
+      secret: opId(),
+    });
+    const readyPool = new ReadyPool();
+    const waiting = BunkerSigner.fromURI(secret, uri, {
+      pool: readyPool,
+      timeout: WAIT,
+      skipSwitchRelays: true,
+    });
+    try {
+      await readyPool.ready.promise;
+      expect((await primary.connectOutbound(uri, permissions)).kind).toBe("completed");
+      const client = await waiting;
+      expect(client.bp.pubkey).toBe(signerKey);
+      expect(await client.getPublicKey()).toBe(userKey);
+      await client.close();
+    } finally {
+      readyPool.destroy();
+    }
+  }, 20_000);
+
+  test.each([
+    ["rust_bunker_connect and rust_get_public_key", "connect"],
+    ["rust_ping", "ping"],
+    ["rust_sign_event_verify", "sign"],
+    ["rust_nip04_round_trip and rust_nip04_uniform_error", "nip04"],
+    ["rust_nip44_round_trip", "nip44"],
+    ["rust_switch_relays_success", "switch-success"],
+    ["rust_switch_relays_failure", "switch-failure"],
+    ["rust_logout_denies_next_signature", "logout"],
+  ])(
+    "%s",
+    async (_label, scenario) => {
+      candidates = relayCandidatesFor(scenario, fixture.external);
+      const run = rustClient(
+        scenario,
+        await primary.createBunkerUri(),
+        userKey,
+        fixture.caFile,
+        fixture.external,
+      );
+      try {
+        expect(await run.done).toBe(true);
+      } finally {
+        run.child.kill();
+        candidates = [];
+      }
+    },
+    20_000,
+  );
+
+  test("rust_nostrconnect_uri", async () => {
+    const prior = fixture.subscriptions();
+    const run = rustClient("outbound", fixture.external, userKey, fixture.caFile);
+    try {
+      const line = await run.firstLine;
+      await expect.poll(fixture.subscriptions, { timeout: 5_000 }).toBeGreaterThan(prior);
+      expect((await primary.connectOutbound(line, permissions)).kind).toBe("completed");
+      expect(await run.done).toBe(true);
+    } finally {
+      run.child.kill();
+    }
+  }, 20_000);
+
+  test("approval_resumes_pending_request", async () => {
+    const pending = Promise.withResolvers<Approval>();
+    const asked = Promise.withResolvers<string>();
+    const renewed = Promise.withResolvers<number>();
+    intercept = async (_device, post) => {
+      const reply = await post.send();
+      if (stepOf(post.body) === "renew_lease") renewed.resolve(reply.status);
+      return reply;
+    };
+    allow = (notice) => {
+      asked.resolve(notice.jobId);
+      return pending.promise;
+    };
+    const connected = bunker();
+    void connected.catch(() => {});
+    try {
+      expect(await asked.promise).toMatch(/^[0-9a-f]{64}$/u);
+      expect(await renewed.promise).toBe(200);
+      pending.resolve({ kind: "allow", permissions });
+      await (await connected).close();
+    } finally {
+      pending.resolve({ kind: "deny" });
+      allow = approveAll;
+      intercept = forwardJob;
+    }
+  });
+
+  test("handoff_after_decision", async () => {
+    await ensureBackup();
+    route = primaryOnly;
+    const client = await bunker();
+    const stopped = Promise.withResolvers<string>();
+    let signAttemptsOnBackup = 0;
+    intercept = async (device, post) => {
+      if (stepOf(post.body) === "sign_user_event") {
+        if (device === 1) throw new Error("Device stopped after the decision append");
+        signAttemptsOnBackup += 1;
+      }
+      const response = await post.send();
+      if (post.action === "release") stopped.resolve(post.id);
+      return response;
+    };
+    try {
+      const signed = signedMessage(client, userKey);
+      void signed.catch(() => {});
+      const jobId = await stopped.promise;
+      const job = required(arrivals.find(({ job_id }) => job_id === jobId));
+      expect((await backup.handlePush(job)).kind).toBe("completed");
+      await signed;
+      expect(signAttemptsOnBackup).toBe(1);
+    } finally {
+      intercept = forwardJob;
+      route = deliver;
+      await client.close();
+    }
+  });
+
+  test.each(["block", "logout", "revoke"] as const)(
+    "a handoff after %s answers with an error without A signing or ECDH",
+    async (restriction) => {
+      await ensureBackup();
+      route = primaryOnly;
+      const key = generateSecretKey();
+      const client = await bunker(key);
+      const stopped = Promise.withResolvers<string[]>();
+      const stopping = new Set<string>();
+      const released = new Set<string>();
+      const backupSteps: string[] = [];
+      intercept = async (device, post) => {
+        const step = stepOf(post.body);
+        if (step === "sign_user_event" || step === "ecdh_partial") {
+          if (device === 1) {
+            stopping.add(post.id);
+            throw new Error("Device stopped after the decision append");
+          }
+          backupSteps.push(step);
+        }
+        const response = await post.send();
+        if (device === 1 && post.action === "release" && response.ok && stopping.has(post.id)) {
+          released.add(post.id);
+          if (released.size === 2) stopped.resolve([...released]);
+        }
+        return response;
+      };
+      try {
+        const signing: Promise<unknown> = client
+          .signEvent(draft())
+          .catch((error: unknown) => error);
+        const encrypting: Promise<unknown> = client
+          .nip44Encrypt(getPublicKey(generateSecretKey()), "inherit after narrowing")
+          .catch((error: unknown) => error);
+        const jobs = (await stopped.promise).map((id) =>
+          required(arrivals.find(({ job_id }) => job_id === id)),
+        );
+        await append(d2.log, {
+          kind: "restrict",
+          client: getPublicKey(key),
+          effect: { kind: restriction },
+          operationId: opId(),
+        });
+        await Promise.all(
+          jobs.map(async (job) => {
+            expect((await backup.handlePush(job)).kind).toBe("completed");
+          }),
+        );
+        expect(await signing).toEqual(new Error("permissions_changed"));
+        expect(await encrypting).toEqual(new Error("permissions_changed"));
+        expect(backupSteps).toEqual([]);
+      } finally {
+        intercept = forwardJob;
+        route = deliver;
+        await client.close();
+      }
+    },
+  );
+
+  test("provisional_connect_cannot_authorize and logout_applies_before_ack", async () => {
+    await ensureBackup();
+    route = primaryOnly;
+    const client = await bunkerSession(generateSecretKey());
+    const connecting = pausedComplete();
+    const logout = pausedComplete();
+    try {
+      intercept = connecting.intercept;
+      const connected = client.connect();
+      void connected.catch(() => {});
+      await connecting.paused;
+      route = backupOnly;
+      await expect(client.signEvent(draft())).rejects.toThrow("not_connected");
+      connecting.resume();
+      await connected;
+      await signedMessage(client, userKey);
+
+      route = primaryOnly;
+      intercept = logout.intercept;
+      const ended = client.sendRequest("logout", []);
+      void ended.catch(() => {});
+      await logout.paused;
+      route = backupOnly;
+      await expect(client.signEvent(draft())).rejects.toThrow("not_connected");
+      logout.resume();
+      await expect(ended).resolves.toBe("ack");
+    } finally {
+      connecting.resume();
+      logout.resume();
+      intercept = forwardJob;
+      route = deliver;
+      await client.close();
+    }
+  });
+
+  test("republish_after_complete and republish_rejects_different_client", async () => {
+    await ensureBackup();
+    route = ignore;
+    const key = generateSecretKey();
+    const request = { id: opId(), method: "logout", params: [] };
+    const first = await incomingJob(key, request);
+    const firstResult = await primary.handlePush(first);
+    expect(firstResult.kind).toBe("completed");
+    const event = required("eventId" in firstResult ? firstResult.eventId : undefined);
+    try {
+      const duplicate = await incomingJob(key, request);
+      expect(await backup.handlePush(duplicate)).toEqual({ kind: "republished", eventId: event });
+      const unrelated = await incomingJob(generateSecretKey(), request);
+      const api = fixture.server.signed(d1.key);
+      const {
+        lease: { lease_id, fence },
+      } = await api.request<JobClaim>("POST", `/v1/jobs/${unrelated.job_id}/claim`, {});
+      await expect(
+        api.request("POST", `/v1/jobs/${unrelated.job_id}/steps`, {
+          step: "republish",
+          lease: { lease_id, fence },
+          response_event_id: event,
+        }),
+      ).rejects.toMatchObject({ code: "bad_request" });
+      await api.request("POST", `/v1/jobs/${unrelated.job_id}/release`, {
+        lease: { lease_id, fence },
+      });
+    } finally {
+      route = deliver;
+    }
+  });
+
+  test("reuse_signature_after_deadline", async () => {
+    await ensureBackup();
+    route = primaryOnly;
+    const key = generateSecretKey();
+    const client = await bunker(key);
+    await client.close();
+    route = ignore;
+    let signatureSteps = 0;
+    intercept = (device, post) => {
+      if (stepOf(post.body) === "sign_user_event") signatureSteps += 1;
+      if (device === 1 && post.action === "complete") throw new Error("Stopped after A was signed");
+      return post.send();
+    };
+    const request = { id: opId(), method: "sign_event", params: [JSON.stringify(draft())] };
+    try {
+      const old = await incomingJob(key, request);
+      expect(await primary.handlePush(old)).toEqual({ kind: "released" });
+      const outcome = () =>
+        fixture.server.signed(d2.key).request<JobOutcome>("GET", `/v1/jobs/${old.job_id}/outcome`);
+      expect((await outcome()).user_signature).toBeDefined();
+      await expect
+        .poll(outcome, { timeout: 125_000, interval: 1000 })
+        .toMatchObject({ state: "closed" });
+      const replacement = await incomingJob(key, request);
+      expect((await backup.handlePush(replacement)).kind).toBe("completed");
+      expect(signatureSteps).toBe(1);
+    } finally {
+      intercept = forwardJob;
+      route = deliver;
+    }
+  }, 155_000);
+
+  test("tampered_log_is_rejected before a stale device signs", async () => {
+    await ensureBackup();
+    route = primaryOnly;
+    const key = generateSecretKey();
+    const client = await bunker(key);
+    await client.close();
+    const previous = await current(d2.log);
+    expect(previous.clients.get(getPublicKey(key))?.connected).toBe(true);
+    route = ignore;
+    try {
+      const written = await append(d1.log, {
+        kind: "restrict",
+        client: getPublicKey(key),
+        effect: { kind: "revoke" },
+        operationId: opId(),
+      });
+      const log = d2.reopen(corruptSync(written.seq));
+      const tampered = new Signer({
+        api: fixture.server.signed(d2.key),
+        accountId: d1.account,
+        userKey,
+        signerKey,
+        wasm: fixture.wasm,
+        db: d2.db,
+        log,
+      });
+      const job = await incomingJob(key, {
+        id: opId(),
+        method: "sign_event",
+        params: [JSON.stringify(draft())],
+      });
+      expect(await tampered.handlePush(job)).toEqual({ kind: "released" });
+      const outcome = await fixture.server
+        .signed(d1.key)
+        .request<JobOutcome>("GET", `/v1/jobs/${job.job_id}/outcome`);
+      expect(outcome.user_signature).toBeUndefined();
+      expect(outcome.response_event_id).toBeUndefined();
+      expect(await log.catchUp(written.seq)).toMatchObject({
+        result: "unavailable",
+        reason: "verification",
+      });
+      expect((await d2.log.catchUp(written.seq)).result).toBe("current");
+    } finally {
+      route = deliver;
+    }
+  });
+
+  test("two_devices_claim_once, permission_revocation_applies_on_other_device, revoked_device_cannot_claim_or_read_generation", async () => {
+    await ensureBackup();
+    const c = generateSecretKey();
+    const client = await bunker(c);
+    try {
+      const before = notify.length;
+      await signedMessage(client, userKey);
+      await expect
+        .poll(() => {
+          const jobs = notify.slice(before).filter(({ message }) => message.type === "job");
+          return jobs.map(({ result }) => result.kind).toSorted();
+        })
+        .toEqual(["completed", "ignored"]);
+      await append(d1.log, {
+        kind: "restrict",
+        client: getPublicKey(c),
+        effect: { kind: "revoke" },
+        operationId: opId(),
+      });
+      route = backupOnly;
+      await expect(client.signEvent(draft())).rejects.toThrow("method_not_permitted");
+      const secondApi = fixture.server.signed(d2.key);
+      await revokeDevice(fixture.server.signed(d1.key), d2.key.publicKey);
+      await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+      expect((await d2.log.catchUp()).result).toBe("unavailable");
+      route = ignore;
+      const freshJob = await incomingJob(c, { id: opId(), method: "ping", params: [] });
+      await expect(
+        secondApi.request("POST", `/v1/jobs/${freshJob.job_id}/claim`, {}),
+      ).rejects.toMatchObject({
+        code: "forbidden",
+      });
+      expect(await backup.handlePush(freshJob)).toEqual({ kind: "ignored" });
+      expect((await primary.handlePush(freshJob)).kind).toBe("completed");
+      await expect(secondApi.request("GET", "/v1/sync/keys/self")).rejects.toMatchObject({
+        code: "forbidden",
+      });
+    } finally {
+      route = deliver;
+      await client.close();
+    }
+    expect(fixture.push.errors).toEqual([]);
+  }, 25_000);
+
+  test("unsupported methods are answered after a verified decision", async () => {
+    const client = await bunker();
+    await expect(client.sendRequest("unsupported_method", [])).rejects.toThrow("unsupported");
+    await client.close();
+  });
+
+  test("a kit-recovered browser signs an existing client's request with its new B pair", async () => {
+    const { server, wasm, push } = fixture;
+    const original = await owner(server, 1);
+    const originalApi = server.signed(original.key);
+    let client: BunkerSigner | undefined;
+    try {
+      const { user_key: user, signer_key: signer } = await devices(originalApi);
+      await rotate(original.log, await rotationVersion(original.log, original.key.publicKey));
+      const initial = new Signer({
+        api: originalApi,
+        accountId: original.account,
+        userKey: user,
+        signerKey: signer,
+        db: original.db,
+        wasm,
+        log: original.log,
+        approve: approveAll,
+      });
+      await push.subscribe(originalApi, pushTo(initial));
+      // Wait for the server's signer watch refresh after enrollment.
+      await delay(1100);
+      const pointer = await bunkerPointer(await initial.createBunkerUri());
+      client = BunkerSigner.fromBunker(generateSecretKey(), pointer, { pool, timeout: WAIT });
+      await client.connect();
+      await originalApi.request("DELETE", "/v1/devices/self/push");
+
+      const saved = await createKit(server, original);
+      try {
+        const {
+          completed,
+          web,
+          id,
+          browser,
+          wasm: recoveryWasm,
+        } = await recover(server, saved.file);
+        try {
+          expect(completed).toBe(true);
+          const key = await openCurrentDevice(wasm, web);
+          try {
+            const claimedPairs: string[] = [];
+            const api = server.signed(key, observeClaimPairs(claimedPairs));
+            const identity = required(await loadPairingIdentity(web, api.origin, id));
+            const roster = await devices(api);
+            const newPair = signerPair(roster, id);
+            expect(newPair).toBe(identity.signer.pairId);
+            expect([
+              signerPair(roster, original.key.publicKey),
+              signerPair(roster, saved.key),
+            ]).not.toContain(newPair);
+            expect(roster.signer_key).toBe(signer);
+            expect(rosterDevice(roster, saved.key)?.state).toBe("revoked");
+            const log = openPermissionLog({
+              wasm: recoveryWasm,
+              api,
+              db: web,
+              key,
+              accountId: identity.accountId,
+              anchor: identity.anchor,
+            });
+            const recovered = new Signer({
+              api,
+              accountId: identity.accountId,
+              userKey: user,
+              signerKey: signer,
+              db: web,
+              wasm,
+              log,
+            });
+            await push.subscribe(api, pushTo(recovered));
+
+            await signedMessage(client, user);
+            expect(claimedPairs).toEqual([newPair]);
+          } finally {
+            key.free();
+          }
+        } finally {
+          browser.free();
+          web.close();
+        }
+      } finally {
+        saved.file.fill(0);
+      }
+    } finally {
+      await client?.close();
+      dispose(original);
+    }
+  });
+});
+
+describe.skipIf(!e2eEnabled)("development Relay CA", () => {
+  test("the default trust does not accept the fixture CA even for an allowlisted loopback", async () => {
+    const fixture = await launchSignerFixture(false);
+    const d1 = await owner(fixture.server, 0);
+    try {
+      const api = fixture.server.signed(d1.key);
+      const { user_key: userKey, signer_key: signerKey } = await devices(api);
+      await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+      const signer = new Signer({
+        api,
+        accountId: d1.account,
+        userKey,
+        signerKey,
+        db: d1.db,
+        log: d1.log,
+        wasm: fixture.wasm,
+      });
+      const uri = createNostrConnectURI({
+        clientPubkey: getPublicKey(generateSecretKey()),
+        relays: [fixture.external],
+        secret: opId(),
+      });
+      expect(await signer.connectOutbound(uri, permissions)).toEqual({ kind: "released" });
+    } finally {
+      dispose(d1);
+      await fixture.server.close();
+    }
+  }, 30_000);
+});
