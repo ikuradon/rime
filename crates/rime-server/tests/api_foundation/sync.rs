@@ -382,6 +382,7 @@ pub(super) fn record(
 ) -> AppendSyncRecord {
   AppendSyncRecord {
     op_id: op(),
+    suppress_push: None,
     record: seal_record(
       author,
       keys,

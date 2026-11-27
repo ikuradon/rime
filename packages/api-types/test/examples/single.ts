@@ -117,7 +117,6 @@ export const single = {
       },
     ],
   } satisfies api.PendingEnrollments,
-  JobClaimRequest: {} satisfies api.JobClaimRequest,
   JobClaim: {
     job_id: id,
     lease: { lease_id: id, fence: 2, expires_at: 1_790_000_030 },
@@ -235,15 +234,11 @@ export const single = {
     parts_missing: [1],
     wraps_received: 1,
   } satisfies api.EpochStaged,
-  JobOutcome: {
-    job_id: id,
-    state: "open",
-    lease_expires_at: 1_790_000_030,
-    user_signature: { event_id: id, sig },
-    response_event_id: id,
-    session_applied: false,
-  } satisfies api.JobOutcome,
-  AppendSyncRecord: { op_id: id, record: syncRecord } satisfies api.AppendSyncRecord,
+  AppendSyncRecord: {
+    op_id: id,
+    record: syncRecord,
+    suppress_push: true,
+  } satisfies api.AppendSyncRecord,
   SyncRecords: {
     records: [{ kind: "record", record: syncRecord }],
     head: { seq: 18, hash: id },

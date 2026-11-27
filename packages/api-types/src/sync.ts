@@ -27,6 +27,8 @@ export interface SyncRecord {
 export interface AppendSyncRecord {
   op_id: Hex32;
   record: SyncRecord;
+  /** Skip this append's generic sync push. */
+  suppress_push?: boolean;
 }
 
 export type AppendSyncReply =

@@ -2,11 +2,17 @@
 
 import type { B64, Hex32, Hex64 } from "./encoding.ts";
 import type { NostrEvent, UnsignedNostrEvent } from "./event.ts";
+import type { SyncHead } from "./sync.ts";
 /** Most relays one `prepare_relays` step may name (after normalization). */
 export const MAX_PREPARE_RELAYS = 8;
 
 /** `POST /v1/jobs/{job_id}/claim`. */
-export type JobClaimRequest = Record<string, never>;
+export interface JobClaimRequest {
+  /** Replace this device's matching live lease and advance its fence. */
+  restart?: LeaseRef;
+  /** Fence of the shared approval wait to resume. Excludes `restart`. */
+  approval_fence?: number;
+}
 
 export interface Lease {
   lease_id: Hex32;
@@ -66,6 +72,21 @@ export interface JobProgress {
 
 /** `POST /v1/jobs/{job_id}/steps`. */
 export type JobStep =
+  | { step: "bind_request"; lease: LeaseRef; request_key: Hex32; request_digest: Hex32 }
+  | {
+      step: "defer";
+      lease: LeaseRef;
+      expiry_response: UnsignedNostrEvent;
+      device_commitment: B64;
+      signature_share: B64;
+    }
+  | {
+      step: "authorize";
+      lease: LeaseRef;
+      sync_head: SyncHead;
+      member_version: number;
+      valid_before?: number;
+    }
   | { step: "renew_lease"; lease: LeaseRef }
   | { step: "ecdh_partial"; lease: LeaseRef; peer: Hex32 }
   /** `switch_relays`: subscribe first (at most `MAX_PREPARE_RELAYS`); announce only `ready`. */
@@ -86,6 +107,9 @@ export type JobStep =
 
 /** Answer to a `JobStep`. */
 export type JobStepReply =
+  | { step: "request_bound"; owner_job_id: Hex32; replay_event_id?: Hex32 }
+  | { step: "authorized" }
+  | { step: "deferred"; approval: ApprovalWait }
   | { step: "renew_lease"; lease: Lease }
   | { step: "ecdh_partial"; partial: B64 }
   /** Only this step's candidates; `rejected` were refused by policy and never contacted. */
@@ -157,13 +181,31 @@ export interface JobRelease {
   lease: LeaseRef;
 }
 
-export type JobOutcomeState = "open" | "completed" | "closed";
+export type JobOutcomeState =
+  | "open"
+  | "awaiting_approval"
+  | "completed"
+  | "expired_with_response"
+  | "closed";
+
+export interface ApprovalWait {
+  /** Fence of the lease that established this wait. */
+  fence: number;
+  /** Effective job deadline (Unix seconds). */
+  deadline: number;
+}
 
 /** `GET /v1/jobs/{job_id}/outcome`: what became of a job, for a successor. */
 export interface JobOutcome {
   job_id: Hex32;
   state: JobOutcomeState;
   lease_expires_at?: number;
+  /** Present while awaiting approval or processing an approved job. */
+  approval?: ApprovalWait;
+  /** Effective approval deadline when the timeout response was selected. */
+  approval_deadline?: number;
+  /** Fence that produced the selected response, for encrypted history. */
+  response_fence?: number;
   user_signature?: UserSignature;
   response_event_id?: Hex32;
   session_applied: boolean;

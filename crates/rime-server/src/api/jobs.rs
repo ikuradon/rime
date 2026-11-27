@@ -149,7 +149,13 @@ async fn dispatch(api: &Api, key: Id, request: Request, body: &[u8]) -> Result<R
   let _operation = api.job_operations.lock(job).await;
   match action {
     Action::Claim => {
-      let JobClaimRequest {} = parse(body)?;
+      let JobClaimRequest {
+        restart,
+        approval_fence,
+      } = parse(body)?;
+      if restart.is_some() || approval_fence.is_some() {
+        return Err(JobError::Invalid);
+      }
       Ok(
         Json(
           api
@@ -251,7 +257,12 @@ async fn run_step(
         event_id: done.event_id,
       }
     }
-    JobStep::PrepareRelays { .. } => return Err(JobError::Invalid),
+    JobStep::PrepareRelays { .. }
+    | JobStep::BindRequest { .. }
+    | JobStep::Defer { .. }
+    | JobStep::Authorize { .. } => {
+      return Err(JobError::Invalid);
+    }
   };
   Ok(reply)
 }

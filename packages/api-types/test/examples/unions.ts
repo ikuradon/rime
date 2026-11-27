@@ -1,7 +1,20 @@
 // Positive examples: every union variant and every string enum value.
 import type * as api from "../../src/index.ts";
 
-import { blob, id, k1, k3, lease, pair, point, sealed, sig } from "./common.ts";
+import {
+  approval,
+  blob,
+  id,
+  k1,
+  k2,
+  k3,
+  lease,
+  pair,
+  point,
+  sealed,
+  sig,
+  unsigned,
+} from "./common.ts";
 
 /** One example per variant of a union tagged by `K`. */
 type Variants<U, K extends keyof U> = {
@@ -61,6 +74,21 @@ export const unions = {
     cancelled: { step: "cancelled" },
   } satisfies Variants<api.EnrollmentReply, "step">,
   JobStep: {
+    bind_request: { step: "bind_request", lease, request_key: k1, request_digest: k3 },
+    defer: {
+      step: "defer",
+      lease,
+      expiry_response: { ...unsigned, pubkey: k2, kind: 24_133, tags: [["p", k3]], content: blob },
+      device_commitment: blob,
+      signature_share: blob,
+    },
+    authorize: {
+      step: "authorize",
+      lease,
+      sync_head: { seq: 17, hash: id },
+      member_version: 3,
+      valid_before: 1_790_000_300,
+    },
     renew_lease: { step: "renew_lease", lease },
     ecdh_partial: { step: "ecdh_partial", lease, peer: k3 },
     republish: { step: "republish", lease, response_event_id: id },
@@ -78,6 +106,9 @@ export const unions = {
     },
   } satisfies Variants<api.JobStep, "step">,
   JobStepReply: {
+    request_bound: { step: "request_bound", owner_job_id: k1, replay_event_id: id },
+    authorized: { step: "authorized" },
+    deferred: { step: "deferred", approval },
     renew_lease: {
       step: "renew_lease",
       lease: { lease_id: id, fence: 2, expires_at: 1_790_000_060 },
@@ -184,6 +215,12 @@ export const enums = {
     cancelled: true,
     expired: true,
   } satisfies All<api.TransferState>,
-  JobOutcomeState: { open: true, completed: true, closed: true } satisfies All<api.JobOutcomeState>,
+  JobOutcomeState: {
+    open: true,
+    awaiting_approval: true,
+    completed: true,
+    expired_with_response: true,
+    closed: true,
+  } satisfies All<api.JobOutcomeState>,
   ClientState: { known: true, logged_out: true, blocked: true } satisfies All<api.ClientState>,
 };

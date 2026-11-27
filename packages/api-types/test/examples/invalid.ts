@@ -13,6 +13,37 @@ const noOpId: api.CreateAccountRequest = { device_key: k1, device_name: "iPhone"
 const extraField: api.ServerInfo = { ...single.ServerInfo, extra: true };
 // @ts-expect-error -- unknown tag
 const unknownStep: api.JobStep = { step: "sign_anything", lease };
+// @ts-expect-error -- `restart` is omitted or names a lease and fence
+const nullRestart: api.JobClaimRequest = { restart: null };
+// @ts-expect-error -- the approval fence must be a number
+const nullApprovalFence: api.JobClaimRequest = { approval_fence: null };
+// @ts-expect-error -- suppress_push is omitted or boolean
+const nullSuppressPush: api.AppendSyncRecord = { ...single.AppendSyncRecord, suppress_push: null };
+// @ts-expect-error -- the old lease and fence are required
+const booleanRestart: api.JobClaimRequest = { restart: true };
+// @ts-expect-error -- `defer` needs the current lease
+const deferNoLease: api.JobStep = { step: "defer" };
+// @ts-expect-error -- the timeout event and signature share must be supplied
+const deferWithoutExpiry: api.JobStep = { step: "defer", lease };
+// @ts-expect-error -- authorization needs the verified log head
+const authorizeWithoutHead: api.JobStep = { step: "authorize", lease, member_version: 3 };
+// @ts-expect-error -- a log head alone cannot authenticate membership
+const authorizeWithoutMember: api.JobStep = {
+  step: "authorize",
+  lease,
+  sync_head: { seq: 17, hash: id },
+};
+// @ts-expect-error -- binding needs a separate content digest
+const bindWithoutDigest: api.JobStep = { step: "bind_request", lease, request_key: id };
+// @ts-expect-error -- a deadline is omitted or an integer
+const nullApprovalDeadline: api.JobOutcome = { ...minimal.JobOutcome, approval_deadline: null };
+const deferredNoDeadline: api.JobStepReply = {
+  step: "deferred",
+  // @ts-expect-error -- the reply needs the effective deadline
+  approval: { fence: lease.fence },
+};
+// @ts-expect-error -- `approval` is omitted or contains the wait metadata
+const nullApproval: api.JobOutcome = { ...minimal.JobOutcome, approval: null };
 // @ts-expect-error -- storage_challenge needs its op_id
 const noChallengeOp: api.EnrollmentMessage = { step: "storage_challenge" };
 // @ts-expect-error -- `null` for an optional object
@@ -34,6 +65,18 @@ const fullUserEvent: api.JobStep = oldSignStep;
 const bareBegin: api.JobCompletion = { ...single.JobCompletion, session: { begin: {} } };
 
 export const invalid = {
+  "JobClaimRequest.null_restart": nullRestart,
+  "JobClaimRequest.null_approval_fence": nullApprovalFence,
+  "AppendSyncRecord.null_suppress_push": nullSuppressPush,
+  "JobClaimRequest.boolean_restart": booleanRestart,
+  "JobStep.defer_without_lease": deferNoLease,
+  "JobStep.defer_without_expiry_response": deferWithoutExpiry,
+  "JobStep.authorize_without_head": authorizeWithoutHead,
+  "JobStep.authorize_without_member_version": authorizeWithoutMember,
+  "JobStep.bind_request_without_digest": bindWithoutDigest,
+  "JobOutcome.null_approval_deadline": nullApprovalDeadline,
+  "JobStepReply.deferred_without_deadline": deferredNoDeadline,
+  "JobOutcome.null_approval": nullApproval,
   "JobStep.sign_user_event_with_event": fullUserEvent,
   "JobCompletion.begin_without_generation": bareBegin,
   "CreateAccountRequest.null_invite": nullInvite,

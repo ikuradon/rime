@@ -1,0 +1,7 @@
+{
+  "step": "deferred",
+  "approval": {
+    "fence": 2,
+    "deadline": 1790000300
+  }
+}

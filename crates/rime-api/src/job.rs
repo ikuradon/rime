@@ -10,16 +10,32 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{B64, Hex32, Hex64, NostrEvent, UnsignedNostrEvent};
+use crate::{B64, Hex32, Hex64, NostrEvent, SyncHead, UnsignedNostrEvent};
 
 /// Most relays one [`JobStep::PrepareRelays`] may name.
 pub const MAX_PREPARE_RELAYS: usize = 8;
 
-/// `POST /v1/jobs/{job_id}/claim`. No fields: the server knows the device's
-/// pairs from its key.
+/// `POST /v1/jobs/{job_id}/claim`. The server knows the device's pairs from
+/// its key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct JobClaimRequest {}
+pub struct JobClaimRequest {
+  /// Replace the caller's matching live lease with a fresh lease and fence.
+  /// Omit to claim normally or retrieve the caller's existing lease.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub restart: Option<LeaseRef>,
+  /// Fence of the shared approval wait to resume. Excludes `restart`.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub approval_fence: Option<u64>,
+}
 
 /// A lease on a job, granted to one device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,7 +179,43 @@ pub struct JobProgress {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobStep {
-  /// Extend the lease (waiting for the user's approval).
+  /// Bind a decrypted request to its single response owner before acting.
+  BindRequest {
+    /// Current lease.
+    lease: LeaseRef,
+    /// Keyed digest of the request identity, stable across outer events.
+    request_key: Hex32,
+    /// Separately keyed digest of the validated request body.
+    request_digest: Hex32,
+  },
+  /// Seal a signed timeout response, then end the lease and wait for approval.
+  Defer {
+    /// Current lease.
+    lease: LeaseRef,
+    /// Kind 24133 from B to C, with the encrypted timeout response.
+    expiry_response: UnsignedNostrEvent,
+    /// Device commitment for B on this lease.
+    device_commitment: B64,
+    /// Device signature share for the timeout response.
+    signature_share: B64,
+  },
+  /// Bind the verified log head and membership to this lease before its next effect.
+  Authorize {
+    /// Current lease.
+    lease: LeaseRef,
+    /// Exact verified account log head.
+    sync_head: SyncHead,
+    /// Membership version of the verified epoch.
+    member_version: u64,
+    /// Exclusive upper bound in Unix seconds for effects using a recent approval.
+    #[serde(
+      default,
+      skip_serializing_if = "Option::is_none",
+      deserialize_with = "crate::encoding::no_null"
+    )]
+    valid_before: Option<u64>,
+  },
+  /// Extend the lease while actively processing.
   RenewLease {
     /// Current lease.
     lease: LeaseRef,
@@ -226,6 +278,25 @@ pub enum JobStep {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 pub enum JobStepReply {
+  /// Ownership of the request, or the only response a follower can republish.
+  RequestBound {
+    /// The job that chooses the response for this request identity.
+    owner_job_id: Hex32,
+    /// Previously selected event, available to a follower for gated republication.
+    #[serde(
+      default,
+      skip_serializing_if = "Option::is_none",
+      deserialize_with = "crate::encoding::no_null"
+    )]
+    replay_event_id: Option<Hex32>,
+  },
+  /// The head is bound to the lease. The next operation checks it again.
+  Authorized {},
+  /// The shared approval wait is established and the lease has ended.
+  Deferred {
+    /// The wait established by the step.
+    approval: ApprovalWait,
+  },
   /// The renewed lease (same id and fence, later expiry).
   RenewLease {
     /// The lease.
@@ -431,10 +502,24 @@ pub struct JobRelease {
 pub enum JobOutcomeState {
   /// Not closed; `lease_expires_at` says whether someone holds it.
   Open,
+  /// Waiting for a user decision on any eligible device; no lease is live.
+  AwaitingApproval,
   /// Completed: `response_event_id` is the answer.
   Completed,
+  /// The approval deadline selected the pre-signed error in `response_event_id`.
+  ExpiredWithResponse,
   /// Closed without an answer (deadline, released by everyone).
   Closed,
+}
+
+/// Server metadata about a job awaiting a user decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalWait {
+  /// Fence of the lease that established this wait.
+  pub fence: u64,
+  /// Effective job deadline (Unix seconds).
+  pub deadline: u64,
 }
 
 /// `GET /v1/jobs/{job_id}/outcome`, by an active device of the job's
@@ -455,6 +540,27 @@ pub struct JobOutcome {
     deserialize_with = "crate::encoding::no_null"
   )]
   pub lease_expires_at: Option<u64>,
+  /// Present while waiting for approval or processing an approved job.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub approval: Option<ApprovalWait>,
+  /// Effective approval deadline, retained in `expired_with_response`.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub approval_deadline: Option<u64>,
+  /// Fence that produced the selected response, for encrypted history.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub response_fence: Option<u64>,
   /// The A signature fixed for it, if any (a successor job may use it
   /// after checking the id against its own request).
   #[serde(
@@ -463,7 +569,7 @@ pub struct JobOutcome {
     deserialize_with = "crate::encoding::no_null"
   )]
   pub user_signature: Option<UserSignature>,
-  /// Its response, once `completed`.
+  /// The selected response, once `completed` or `expired_with_response`.
   #[serde(
     default,
     skip_serializing_if = "Option::is_none",

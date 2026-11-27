@@ -446,6 +446,9 @@ impl Store {
             .lease
             .filter(|lease| state == JobOutcomeState::Open && lease.expires_at > now)
             .map(|lease| lease.expires_at),
+          approval: None,
+          approval_deadline: None,
+          response_fence: None,
           user_signature: job.progress.user_signature,
           response_event_id: job.response.map(|id| Hex32::from_bytes(&id)),
           session_applied: job.session_applied,
