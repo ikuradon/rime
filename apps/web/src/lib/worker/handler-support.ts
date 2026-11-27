@@ -50,6 +50,7 @@ export function setup(
         applyRevoked: () => Promise.resolve("handled"),
         refreshDevices: () => Promise.resolve(),
         jobEnded: () => false,
+        outcome: () => Promise.resolve("unknown"),
         close: () => {
           log.push("close");
         },

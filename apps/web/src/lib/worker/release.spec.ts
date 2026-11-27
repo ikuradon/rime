@@ -73,7 +73,7 @@ function build(answerRelease: boolean, seen: string[], startCleanup?: Promise<vo
 }
 
 describe("the cleanup release after the job signal is aborted (L19, gate 4)", () => {
-  it("is delivered to the server before the notice and the unlock", async () => {
+  it("is delivered to the server after the end notice and before the unlock", async () => {
     const seen: string[] = [];
     const env = build(true, seen);
     const running = env.handler.handle(job);
@@ -82,10 +82,10 @@ describe("the cleanup release after the job signal is aborted (L19, gate 4)", ()
     await vi.advanceTimersByTimeAsync(1_000_000);
     await running;
     expect(seen).toEqual([`/v1/jobs/${jobId}/renew`, `/v1/jobs/${jobId}/release`]);
+    // 状態表 U6・U7: 終了の通知 → 後始末（release）→ ロックを放す。
     const release = env.log.indexOf("wire:release");
-    expect(release).toBeGreaterThan(-1);
-    expect(release).toBeLessThan(env.log.indexOf("channel:approval.closed"));
-    expect(env.log.indexOf("channel:approval.closed")).toBeLessThan(env.log.indexOf("unlock"));
+    expect(release).toBeGreaterThan(env.log.indexOf("channel:approval.closed"));
+    expect(release).toBeLessThan(env.log.indexOf("unlock"));
     expect(env.free()).toBe(true);
   });
 

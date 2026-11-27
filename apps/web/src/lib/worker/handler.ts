@@ -9,7 +9,7 @@ import {
 import { ApprovalHub, type Ending } from "./approvals.ts";
 import type { WorkerDeps, WorkerSession } from "./handler-types.ts";
 import { jobNotice, jobTag, updateNotice, type NoticeSpec } from "./notice.ts";
-import { ending } from "./ending.ts";
+import { afterError, ending } from "./ending.ts";
 import { parsePushMessage } from "./payload.ts";
 import { RELEASE_MS } from "./transport.ts";
 
@@ -113,15 +113,15 @@ export class PushHandler {
   /** ロックを持つ間の処理。どの経路でも finish（released か closed）を呼んでから返す。 */
   private async locked(message: JobMessage, trusted: boolean): Promise<Ending> {
     const { account_id: accountId, job_id: jobId } = message;
-    this.hub.begin(accountId, jobId);
+    const token = this.hub.begin(accountId, jobId);
     let result: Ending = "released";
     try {
-      result = await this.process(message, trusted);
+      result = await this.process(message, trusted, token);
     } catch (error) {
       this.deps.report?.("job", error);
     } finally {
       // ロックを放す前に、ページへ released か closed を一度だけ送る。
-      this.hub.finish(accountId, jobId, result);
+      this.hub.finish(accountId, jobId, result, token);
     }
     return result;
   }
@@ -130,7 +130,7 @@ export class PushHandler {
    * 締め切りで通信を打ち切り、署名器の終わりを待たずにロックを放せるようにする。
    * 署名器が知らせた早い有効期限（ask の待ち）にも張り直す。そちらで切れたときは、ジョブは続くので released。
    */
-  private async process(message: JobMessage, trusted: boolean): Promise<Ending> {
+  private async process(message: JobMessage, trusted: boolean, token: symbol): Promise<Ending> {
     const controller = new AbortController();
     const cut = Promise.withResolvers<Ending>();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -144,13 +144,12 @@ export class PushHandler {
     const arm = (until: number, result: Ending): void => {
       armFor(Math.max(0, (until - this.deps.now()) * 1000), result);
     };
-    // 補正できていない間は、端末の時計の絶対時刻を使わない（有効な claim を応答前に中断しない）。
-    // 経過時間で区切った処理枠だけ置き、ジョブの終わりはサーバのリース・締め切りに判定させる。
+    // 補正前は絶対時刻を使わず、経過時間の枠だけ置く（有効な claim を応答前に中断しない）。
     if (trusted) arm(message.deadline, "expired");
     else armFor(UNTRUSTED_FRAME_MS, "released");
     // 後始末（release）の所有期間。ロックを放す前（この関数を抜ける前）に必ず失効させる。
     const tenure = new AbortController();
-    const work = this.run(message, trusted, controller.signal, tenure.signal, (until) => {
+    const work = this.run(message, trusted, token, controller.signal, tenure.signal, (until) => {
       // 署名器の ask の期限がジョブの締め切りより早いときは、SW の待ちの終わり（released）。
       if (trusted && until < message.deadline) arm(until, "released");
     });
@@ -160,6 +159,9 @@ export class PushHandler {
         work.then((result) => ({ result, cut: false })),
         cut.promise.then((result) => ({ result, cut: true })),
       ]);
+      // 終了処理（released か closed）は、ロックを持つこの一か所で、後始末より先に、一度だけ送る（状態表 U6・U7）。
+      // 後始末（上限つきの release）と所有期間の失効はそのあと、ロックを放す前に行う。
+      this.hub.finish(message.account_id, message.job_id, first.result, token);
       if (first.cut) {
         // 通信を打ち切ったあと、署名器の後始末（release は abort と別の signal で上限つき）を、
         // 通知とロックの解放の前に試す。止まったら諦め、サーバのリースの満了に任せる。
@@ -182,6 +184,7 @@ export class PushHandler {
   private async run(
     message: JobMessage,
     trusted: boolean,
+    token: symbol,
     signal: AbortSignal,
     releaseSignal: AbortSignal,
     tighten: (until: number) => void,
@@ -190,8 +193,12 @@ export class PushHandler {
     try {
       session = await this.deps.open({
         approve: (notice, abort) => {
+          // この試行の処理。終わった試行（通信の signal か所有期間が失効済み）のコールバックが遅れて戻っても、
+          // 新しい試行が同じジョブを持つ間は何も出さない（U13）。
+          if (signal.aborted || releaseSignal.aborted)
+            return Promise.withResolvers<Approval>().promise;
           tighten(notice.deadline);
-          return this.approve(notice, abort, message.deadline);
+          return this.approve(notice, abort, message.deadline, token);
         },
         signal,
         releaseSignal,
@@ -199,10 +206,10 @@ export class PushHandler {
       });
       if (session === null) return "released";
       const result = await session.handlePush(message);
-      return ending(result, session.jobEnded(), trusted && this.deps.now() >= message.deadline);
+      return await ending(result, session, trusted && this.deps.now() >= message.deadline);
     } catch (error) {
       this.deps.report?.("job", error);
-      return session?.jobEnded() === true ? "decided" : "released";
+      return await afterError(session, trusted && this.deps.now() >= message.deadline);
     } finally {
       session?.close();
     }
@@ -217,8 +224,9 @@ export class PushHandler {
     notice: ApprovalRequest,
     signal: AbortSignal,
     deadline: number,
+    token: symbol,
   ): Promise<Approval> {
-    const decision = this.hub.approve(notice, signal);
+    const decision = this.hub.approve(notice, signal, token);
     if (this.hub.has(notice.accountId, notice.jobId)) {
       const key = `${notice.accountId}:${notice.jobId}`;
       this.askShown.set(key, this.show(jobNotice(notice.accountId, notice.jobId, deadline, true)));

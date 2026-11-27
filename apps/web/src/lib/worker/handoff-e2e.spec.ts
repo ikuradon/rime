@@ -181,4 +181,17 @@ describe("v2: the SW is the only one that sends the job's steps; the page only p
     // claim・記録・complete はいずれも SW の一回ぶんだけ（ページ起因の送信があれば増える）。
     expect(r.server).toMatchObject({ claims: 1, decisions: 1, completes: 1, releases: 0 });
   });
+
+  it("one logical complete: a resend of the same /complete body after a lost reply is idempotent and counted apart", async () => {
+    const r = rig({ askDeadline: 1900 }, { loseFirstCompleteReply: true });
+    const sw = r.handler.handle(job);
+    await advance(10);
+    r.controller.start();
+    await advance(10);
+    r.controller.decide(deny);
+    await advance(10);
+    await sw;
+    expect(r.server).toMatchObject({ decisions: 1, completes: 1, completeSends: 2 });
+    expect(r.controller.state.phase).toBe("done");
+  });
 });

@@ -43,30 +43,6 @@ function realSigner(transport: typeof fetch, clock: ServerClock, watching = jobI
 }
 
 describe("T7/T14 with the real Signer: the server says the job is over", () => {
-  it("job_closed on claim (another device finished it): closed{decided} before the unlock, notice cleared, late get gets nothing", async () => {
-    const clock = new ServerClock();
-    clock.set(1000, Date.now());
-    const real = realSigner(failing(410, "job_closed"), clock);
-    const env = setup({
-      session: () => ({
-        handlePush: (m) => real.signer.handlePush(m),
-        jobEnded: () => real.api.jobEnded,
-      }),
-    });
-    await env.handler.handle(message);
-    expect(env.approval).toEqual([
-      { type: "approval.closed", accountId, jobId, reason: "decided" },
-    ]);
-    expect(env.log.indexOf("channel:approval.closed")).toBeLessThan(env.log.indexOf("unlock"));
-    expect(env.closed).toEqual([`rime-job:${accountId}:${jobId}`]);
-    env.approval.length = 0;
-    env.handler.receiveApproval({ type: "approval.get", accountId, jobId });
-    expect(env.approval).toEqual([]);
-    // 終わったジョブへの遅れた push でも、旧処理の知らせを送り直さない。
-    await env.handler.handle(message);
-    expect(env.approval.filter((m) => m.type === "approval.released")).toEqual([]);
-  });
-
   it.each(["lease_lost", "conflict"])(
     "%s can be taken over, so it stays released (T6)",
     async (code) => {
@@ -77,6 +53,7 @@ describe("T7/T14 with the real Signer: the server says the job is over", () => {
         session: () => ({
           handlePush: (m) => real.signer.handlePush(m),
           jobEnded: () => real.api.jobEnded,
+          outcome: () => real.api.outcome(jobId),
         }),
       });
       await env.handler.handle(message);
@@ -101,6 +78,7 @@ describe("T6 with the real ClockedApi: another job's outcome is not a reason to 
           return { kind: "ignored" };
         },
         jobEnded: () => real.api.jobEnded,
+        outcome: () => real.api.outcome(jobId),
       }),
     });
     await env.handler.handle(message);

@@ -49,4 +49,20 @@ export class ClockedApi extends ApiClient {
       throw error;
     }
   }
+
+  /** 処理中のジョブ自身の outcome。形が違う・取れないときは "unknown"。 */
+  async outcome(jobId: string): Promise<"open" | "completed" | "closed" | "unknown"> {
+    try {
+      const reply = await this.request<{ job_id?: unknown; state?: unknown }>(
+        "GET",
+        `/v1/jobs/${jobId}/outcome`,
+      );
+      if (reply.job_id !== jobId) return "unknown";
+      return reply.state === "open" || reply.state === "completed" || reply.state === "closed"
+        ? reply.state
+        : "unknown";
+    } catch {
+      return "unknown";
+    }
+  }
 }

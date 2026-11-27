@@ -21,6 +21,8 @@ export interface SignerOptions {
   hangAfterDecision?: boolean;
   /** 記録を送った後、complete の前に止まる。一回だけ。 */
   hangAfterRecord?: boolean;
+  /** 最初の complete の応答が失われ、同じ本文を再送する（実 Jobs.complete と同じ）。 */
+  loseFirstCompleteReply?: boolean;
 }
 
 const never = (): Promise<never> => new Promise<never>(() => {});
@@ -73,6 +75,10 @@ export function signerOn(
       return never();
     }
     server.complete();
+    if (options.loseFirstCompleteReply === true) {
+      options.loseFirstCompleteReply = false;
+      server.complete();
+    }
     return "completed";
   };
 }
@@ -163,6 +169,7 @@ export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptio
               : { kind: result === "ignored" ? "ignored" : "released" };
           },
           jobEnded: () => server.completed,
+          outcome: () => Promise.resolve(server.completed ? "completed" : "open"),
           applyRevoked: () => Promise.resolve("ignored"),
           refreshDevices: () => Promise.resolve(),
           close: () => {},

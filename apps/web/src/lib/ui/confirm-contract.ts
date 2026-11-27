@@ -79,7 +79,7 @@ export type ApprovalMessage =
       attempt: string;
       approval: Approval;
     }
-  /** SW → ページ: 署名器が判断を受け取った（この後に限る）。 */
+  /** SW → ページ: 判断を署名器の待ちに渡した（この後に限る）。採用されるとは限らず、受け付けた後でも再入力が要ることがある。 */
   | { type: "approval.accepted"; accountId: string; jobId: string; attempt: string }
   /** SW → ページ: SW の待ちが終わったが、ジョブはまだ開いている。ロックを放す前に送る。 */
   | { type: "approval.released"; accountId: string; jobId: string; attempt: string }
