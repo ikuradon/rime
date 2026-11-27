@@ -70,17 +70,14 @@ describe("T6: the lease ended while the job is open", () => {
     expect(env.handler.hub.has(accountId, jobId)).toBe(false);
   });
 
-  it("a late approval.get / decide after the release gets released again, never a stale pending or accepted", async () => {
+  it("sends nothing after the lock is released: a late get / decide gets no reply (T13, review 1)", async () => {
     const flow = asking("release");
     const env = setup({ session: flow.session });
     await env.handler.handle(job);
     env.approval.length = 0;
     env.handler.receiveApproval(get);
     env.handler.receiveApproval(decide(allow));
-    expect(env.approval).toEqual([
-      { type: "approval.released", accountId, jobId },
-      { type: "approval.released", accountId, jobId },
-    ]);
+    expect(env.approval).toEqual([]);
     expect(flow.decided).toEqual([]);
   });
 
@@ -97,7 +94,7 @@ describe("T6: the lease ended while the job is open", () => {
     await env.handler.handle(job);
     env.approval.length = 0;
     env.handler.receiveApproval(decide(allow));
-    expect(env.approval.map((m) => m.type)).toEqual(["approval.released"]);
+    expect(env.approval).toEqual([]);
     expect(env.handler.hub.has(accountId, jobId)).toBe(false);
   });
 });
@@ -141,12 +138,57 @@ describe("T7: the job ended", () => {
       { type: "approval.closed", accountId, jobId, reason: "expired" },
     ]);
     expect(env.free()).toBe(true);
-    // 遅れて届いた確認ページの問い合わせにも、同じ終わりを返す。
+    // 解放後に遅れて届いた問い合わせには答えない。
     env.approval.length = 0;
     env.handler.receiveApproval(get);
-    expect(env.approval).toEqual([
-      { type: "approval.closed", accountId, jobId, reason: "expired" },
-    ]);
+    expect(env.approval).toEqual([]);
+  });
+});
+
+describe("clock and signer-side expiry (review 4)", () => {
+  it("does not drop a push as expired while the clock is not synced with the server", async () => {
+    const env = setup({ now: 2500, clockKnown: false });
+    await env.handler.handle(job);
+    expect(env.lockNames).toHaveLength(1);
+  });
+
+  it("does not finalize expired from the device clock alone when the signer left", async () => {
+    const env = setup({
+      now: 1000,
+      clockKnown: false,
+      session: () => ({
+        handlePush: () => {
+          env.clock.now = 2500;
+          return Promise.resolve({ kind: "ignored" });
+        },
+      }),
+    });
+    await env.handler.handle(job);
+    expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
+  });
+
+  it("cuts a stuck renew at the signer's earlier ask deadline and tells released (the job continues)", async () => {
+    let signal: AbortSignal | undefined;
+    const env = setup({
+      now: 1000,
+      session: (hooks) => {
+        signal = hooks.signal;
+        return {
+          handlePush: () => {
+            void hooks.approve(request, new AbortController().signal);
+            return Promise.withResolvers<never>().promise;
+          },
+        };
+      },
+    });
+    const running = env.handler.handle(job);
+    await tick();
+    env.clock.now = 1500;
+    await vi.advanceTimersByTimeAsync(500_000);
+    await running;
+    expect(signal?.aborted).toBe(true);
+    expect(env.approval.at(-1)).toEqual({ type: "approval.released", accountId, jobId });
+    expect(env.free()).toBe(true);
   });
 });
 

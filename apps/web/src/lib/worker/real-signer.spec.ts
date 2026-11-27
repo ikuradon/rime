@@ -1,0 +1,153 @@
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 実 Signer・実 ask を fake の通信・通知・ロックにつなぐ試験 */
+import type { JobClaim } from "@rime/api-types";
+import { describe, expect, it, vi } from "vite-plus/test";
+import { ask } from "../signer/approval.ts";
+import { Signer, type SignerOptions, type SignerWasm } from "../signer/index.ts";
+import type { Jobs } from "../signer/jobs.ts";
+import { freshFactory, hex, tab } from "../storage/test-support.ts";
+import type { ApprovalRequest } from "../ui/confirm-contract.ts";
+import { ServerClock } from "./clock.ts";
+import { ClockedApi } from "./clocked-api.ts";
+import { setup } from "./handler-support.ts";
+
+const accountId = hex(4);
+const jobId = hex(5);
+const origin = "https://rime.example";
+const message = { type: "job", job_id: jobId, account_id: accountId, deadline: 5000 } as const;
+
+function failing(status: number, code: string): typeof fetch {
+  return () => Promise.resolve(Response.json({ error: { code } }, { status }));
+}
+
+/** 実 Signer を、claim が失敗する fake の通信につなぐ（claim に失敗するので wasm・ログは使われない）。 */
+function realSigner(transport: typeof fetch, clock: ServerClock) {
+  const api = new ClockedApi(
+    clock,
+    origin,
+    { publicKey: hex(11), signRequest: () => "test authorization" },
+    transport,
+    origin,
+  );
+  const db = tab(freshFactory());
+  const signer = new Signer({
+    api,
+    accountId,
+    userKey: hex(3),
+    signerKey: hex(2),
+    db,
+    log: {} as never,
+    wasm: {} as SignerWasm,
+  });
+  return { api, signer };
+}
+
+describe("T7/T14 with the real Signer: the server says the job is over", () => {
+  it("job_closed on claim (another device finished it): closed{decided} before the unlock, notice cleared, late get gets nothing", async () => {
+    const clock = new ServerClock();
+    clock.set(1000, Date.now());
+    const real = realSigner(failing(410, "job_closed"), clock);
+    const env = setup({
+      session: () => ({
+        handlePush: (m) => real.signer.handlePush(m),
+        jobEnded: () => real.api.jobEnded,
+      }),
+    });
+    await env.handler.handle(message);
+    expect(env.approval).toEqual([
+      { type: "approval.closed", accountId, jobId, reason: "decided" },
+    ]);
+    expect(env.log.indexOf("channel:approval.closed")).toBeLessThan(env.log.indexOf("unlock"));
+    expect(env.closed).toEqual([`rime-job:${accountId}:${jobId}`]);
+    env.approval.length = 0;
+    env.handler.receiveApproval({ type: "approval.get", accountId, jobId });
+    expect(env.approval).toEqual([]);
+    // 終わったジョブへの遅れた push でも、旧処理の知らせを送り直さない。
+    await env.handler.handle(message);
+    expect(env.approval.filter((m) => m.type === "approval.released")).toEqual([]);
+  });
+
+  it.each(["lease_lost", "conflict"])(
+    "%s can be taken over, so it stays released (T6)",
+    async (code) => {
+      const clock = new ServerClock();
+      clock.set(1000, Date.now());
+      const real = realSigner(failing(409, code), clock);
+      const env = setup({
+        session: () => ({
+          handlePush: (m) => real.signer.handlePush(m),
+          jobEnded: () => real.api.jobEnded,
+        }),
+      });
+      await env.handler.handle(message);
+      expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
+      expect(env.closed).toEqual([]);
+    },
+  );
+});
+
+const request: ApprovalRequest = {
+  accountId,
+  jobId,
+  client: hex(1),
+  deadline: 4000,
+  request: { metadata: null, requestedPermissions: null },
+};
+
+function realAsk() {
+  const jobs = {
+    step: (_id: string, body: { lease: unknown }) => Promise.resolve({ lease: body.lease }),
+  } as unknown as Jobs;
+  const job = {
+    job_id: jobId,
+    deadline: 5000,
+    lease: { lease_id: hex(7), fence: 1, expires_at: 5000 },
+  } as unknown as JobClaim;
+  return (approve: NonNullable<SignerOptions["approve"]>) =>
+    ask(
+      jobs,
+      { api: { now: () => 1000 }, approve, accountId } as unknown as SignerOptions,
+      job,
+      request.client,
+      request.request,
+    );
+}
+
+describe("T4/T5 with the real ask: a notification that is slow to show", () => {
+  it("delivers the user's decision to the signer even while showNotification is pending (review 5)", async () => {
+    const outcomes: string[] = [];
+    const stuck = Promise.withResolvers<void>();
+    const env = setup({
+      holdAsk: stuck.promise,
+      session: (hooks) => ({
+        handlePush: async () => {
+          const approval = await realAsk()(hooks.approve);
+          outcomes.push(approval.kind);
+          return { kind: "completed", eventId: "e" };
+        },
+      }),
+    });
+    const original = env.handler;
+    const running = original.handle(message);
+    await vi.waitFor(() => {
+      expect(env.approval.some((m) => m.type === "approval.pending")).toBe(true);
+    });
+    original.receiveApproval({
+      type: "approval.decide",
+      accountId,
+      jobId,
+      approval: { kind: "deny" },
+    });
+    await running;
+    expect(outcomes).toEqual(["deny"]);
+    expect(env.approval.map((m) => m.type)).toEqual([
+      "approval.pending",
+      "approval.accepted",
+      "approval.closed",
+    ]);
+    // 遅れて表示された確認の通知も片付ける。
+    stuck.resolve();
+    await vi.waitFor(() => {
+      expect(env.closed.length).toBeGreaterThanOrEqual(2);
+    });
+  });
+});

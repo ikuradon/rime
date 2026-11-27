@@ -1,17 +1,13 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
-import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import type { RevocationNotice } from "@rime/api-types";
 import type { ApiClient } from "../api/index.ts";
 import { bindDeviceKeyToAccount, saveDeviceKey } from "../storage/device-keys.ts";
 import { readShare, writeShare } from "../storage/share-store.ts";
+import { STORES } from "../storage/schema.ts";
 import { bytes, freshFactory, hex, tab } from "../storage/test-support.ts";
 import type { PairingIdentity } from "../storage/index.ts";
 import { handleRevoked, type RevokedEnv } from "./revoked.ts";
-
-const forgotten = vi.hoisted(() => vi.fn<(scope: unknown) => Promise<void>>());
-vi.mock("../sync/index.ts", () => ({
-  forgetPermissionLog: (scope: unknown) => forgotten(scope),
-}));
 
 const key = hex(0x11);
 const account = hex(0x22);
@@ -67,9 +63,24 @@ async function env(notice: Partial<RevocationNotice> = {}) {
 
 const message = { type: "revoked", account_id: account, device_key: key } as const;
 
-beforeEach(() => {
-  forgotten.mockReset().mockResolvedValue();
-});
+const origin = "https://rime.example";
+
+/** この端末の権限ログの墓標が立っているか（取引の外から読む）。 */
+async function tombstoned(db: ReturnType<typeof tab>): Promise<boolean> {
+  const idb = await db.db();
+  return new Promise((resolve, reject) => {
+    const request = idb
+      .transaction(STORES.permissionLog)
+      .objectStore(STORES.permissionLog)
+      .get([origin, account, key, "revoked"]);
+    request.addEventListener("success", () => {
+      resolve(request.result === true);
+    });
+    request.addEventListener("error", () => {
+      reject(request.error ?? new Error("read failed"));
+    });
+  });
+}
 
 describe("revoked push", () => {
   it("looks up the notice, deletes only the listed verified slots and forgets the log", async () => {
@@ -79,9 +90,8 @@ describe("revoked push", () => {
     expect(await readShare(e.db, userPair)).toBeNull();
     expect(await readShare(e.db, signerPair)).toBeNull();
     expect(await readShare(e.db, other)).toEqual(bytes(3));
-    expect(forgotten).toHaveBeenCalledWith(
-      expect.objectContaining({ accountId: account, deviceKey: key }),
-    );
+    // 持ち分の削除と同じ取引で、権限ログの墓標が立つ。
+    expect(await tombstoned(e.db)).toBe(true);
     // 開くときに使う組の用途と群の鍵は、手元の identity のもの。
     expect(
       e.opened
@@ -93,28 +103,6 @@ describe("revoked push", () => {
     ]);
   });
 
-  it("forgets the log before deleting shares, so an interruption leaves nothing that cannot be retried", async () => {
-    const e = await env();
-    let sharesAtForget: unknown[] = [];
-    forgotten.mockImplementationOnce(async () => {
-      sharesAtForget = [await readShare(e.db, userPair), await readShare(e.db, signerPair)];
-    });
-    await handleRevoked(e.value, message);
-    // 権限ログを消す時点では、持ち分はまだある。
-    expect(sharesAtForget).toEqual([bytes(1), bytes(2)]);
-    expect(await readShare(e.db, userPair)).toBeNull();
-  });
-
-  it("when the log cannot be forgotten, the shares are kept and a retry completes both", async () => {
-    const e = await env();
-    forgotten.mockRejectedValueOnce(new Error("quota"));
-    await expect(handleRevoked(e.value, message)).rejects.toThrow(/quota/u);
-    expect(await readShare(e.db, userPair)).toEqual(bytes(1));
-    await expect(handleRevoked(e.value, message)).resolves.toBe("handled");
-    expect(await readShare(e.db, userPair)).toBeNull();
-    expect(forgotten).toHaveBeenCalledTimes(2);
-  });
-
   it("ignores a push for another key without any lookup", async () => {
     const e = await env();
     await expect(handleRevoked(e.value, { ...message, device_key: hex(0x99) })).resolves.toBe(
@@ -122,7 +110,7 @@ describe("revoked push", () => {
     );
     expect(e.request).not.toHaveBeenCalled();
     expect(await readShare(e.db, userPair)).toEqual(bytes(1));
-    expect(forgotten).not.toHaveBeenCalled();
+    expect(await tombstoned(e.db)).toBe(false);
   });
 
   it("ignores a push when the browser has enrolled with a newer key since", async () => {
@@ -140,7 +128,6 @@ describe("revoked push", () => {
     const wrongAccount = await env({ account_id: hex(0x78) });
     await expect(handleRevoked(wrongAccount.value, message)).resolves.toBe("ignored");
     expect(await readShare(wrongAccount.db, userPair)).toEqual(bytes(1));
-    expect(forgotten).not.toHaveBeenCalled();
   });
 
   it("does not delete a slot that is not one of this device's pairs", async () => {

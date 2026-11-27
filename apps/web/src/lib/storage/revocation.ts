@@ -3,7 +3,7 @@ import type { RevocationNotice } from "@rime/api-types";
 import { assertHex32, sameBytes } from "./bytes.ts";
 import { onSuccess, transact, type DbSource } from "./db.ts";
 import { isDeviceAccountRecord, isShareRecord, row } from "./records.ts";
-import { META_KEYS, STORES, type ShareRecord } from "./schema.ts";
+import { META_KEYS, STORES, type ShareRecord, type StoreName } from "./schema.ts";
 import { readShare } from "./share-store.ts";
 
 export type RevocationOutcome =
@@ -93,6 +93,17 @@ async function verifyCandidates(
   return verified;
 }
 
+function checkedPairs(pushDeviceKey: string, notice: RevocationNotice): string[] {
+  assertHex32(pushDeviceKey, "push device key");
+  assertHex32(notice.device_key, "notice device key");
+  assertHex32(notice.account_id, "notice account id");
+  const pairs = [...new Set(notice.revoked_pairs)];
+  for (const pair of pairs) {
+    assertHex32(pair, "revoked pair id");
+  }
+  return pairs;
+}
+
 /**
  * Applies an authenticated `RevocationNotice` (architecture 4.6). The caller
  * has already seen a push with `device_key` and fetched the notice with
@@ -118,18 +129,17 @@ export async function applyRevocationNotice(
   pushDeviceKey: string,
   notice: RevocationNotice,
   verify: VerifySlot,
+  /**
+   * Extra writes that must commit with the deletion or not at all (the SW forgets the permission log here).
+   * Called inside the same readwrite transaction, only when the notice is applied. Its store must be listed.
+   */
+  also?: { stores: readonly StoreName[]; write(tx: IDBTransaction): void },
 ): Promise<RevocationOutcome> {
-  assertHex32(pushDeviceKey, "push device key");
-  assertHex32(notice.device_key, "notice device key");
-  assertHex32(notice.account_id, "notice account id");
-  const pairs = [...new Set(notice.revoked_pairs)];
-  for (const pair of pairs) {
-    assertHex32(pair, "revoked pair id");
-  }
+  const pairs = checkedPairs(pushDeviceKey, notice);
   const verified = await verifyCandidates(source, pairs, verify);
-  const outcome = await transact<RevocationOutcome>(
+  return transact<RevocationOutcome>(
     source,
-    [STORES.meta, STORES.deviceAccounts, STORES.shares],
+    [STORES.meta, STORES.deviceAccounts, STORES.shares, ...(also?.stores ?? [])],
     "readwrite",
     NOT_CURRENT,
     (tx, done, fail) => {
@@ -144,9 +154,15 @@ export async function applyRevocationNotice(
               done({ applied: false, reason: "notice-mismatch" });
               return;
             }
-            deleteVerifiedSlots(tx.objectStore(STORES.shares), pairs, verified, (deleted, kept) => {
-              done({ applied: true, deleted, kept });
-            });
+            const finish = (deleted: string[], kept: string[]): void => {
+              try {
+                also?.write(tx);
+                done({ applied: true, deleted, kept });
+              } catch (error) {
+                fail(error);
+              }
+            };
+            deleteVerifiedSlots(tx.objectStore(STORES.shares), pairs, verified, finish);
           } catch (error) {
             fail(error);
           }
@@ -154,5 +170,4 @@ export async function applyRevocationNotice(
       });
     },
   );
-  return outcome;
 }

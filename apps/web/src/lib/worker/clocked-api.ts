@@ -1,0 +1,49 @@
+import type { ServerInfo } from "@rime/api-types";
+import { ApiClient, ApiFailure, type RequestSigner } from "../api/index.ts";
+import type { ServerClock } from "./clock.ts";
+
+/** ServerClock の時刻で動き、サーバの時刻を取るたびに ServerClock を更新する API クライアント。 */
+export class ClockedApi extends ApiClient {
+  /** ジョブの手順が確定した終わり（job_closed・not_found）を返したか。 */
+  jobEnded = false;
+
+  constructor(
+    private readonly clock: ServerClock,
+    origin: string,
+    signer: RequestSigner | undefined,
+    transport: typeof fetch | undefined,
+    requestOrigin: string,
+  ) {
+    super(origin, signer, transport, requestOrigin);
+  }
+
+  override now(): number {
+    return this.clock.now();
+  }
+
+  override async server(): Promise<ServerInfo> {
+    const before = Date.now();
+    const info = await super.server();
+    this.clock.set(info.server_time, before);
+    return info;
+  }
+
+  override async sendBytes<T>(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    target: string,
+    body: Uint8Array,
+  ): Promise<T> {
+    try {
+      return await super.sendBytes<T>(method, target, body);
+    } catch (error) {
+      if (
+        target.startsWith("/v1/jobs/") &&
+        error instanceof ApiFailure &&
+        (error.code === "job_closed" || error.code === "not_found")
+      ) {
+        this.jobEnded = true;
+      }
+      throw error;
+    }
+  }
+}

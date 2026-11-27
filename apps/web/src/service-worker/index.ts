@@ -6,7 +6,8 @@
 import { APPROVAL_CHANNEL, ACCOUNT_CHANNEL } from "../lib/ui/confirm-contract.ts";
 import { openNotificationTarget } from "../lib/worker/click.ts";
 import { PushHandler, type Notifier } from "../lib/worker/handler.ts";
-import { openWorkerSession } from "../lib/worker/session.ts";
+import { ServerClock } from "../lib/worker/clock.ts";
+import { openWorkerSession, syncClock } from "../lib/worker/session.ts";
 
 declare const self: ServiceWorkerGlobalScope;
 
@@ -19,14 +20,17 @@ const notifier: Notifier = {
   },
 };
 
+// 署名器・ハブ・ジョブの期限が同じ、サーバに補正した時計を使う。
+const clock = new ServerClock();
 const approvalChannel = new BroadcastChannel(APPROVAL_CHANNEL);
 const handler = new PushHandler({
-  open: openWorkerSession(self.location.origin),
+  open: openWorkerSession(self.location.origin, clock),
+  syncClock: syncClock(self.location.origin, clock),
   notifier,
   approvalChannel,
   accountChannel: new BroadcastChannel(ACCOUNT_CHANNEL),
   locks: navigator.locks,
-  now: () => Math.floor(Date.now() / 1000),
+  now: () => clock.now(),
   report: (where, error) => {
     // 秘密を含めないよう、場所と例外の名前だけ。
     console.warn("rime sw", where, error instanceof Error ? error.name : "error");

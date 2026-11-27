@@ -16,7 +16,10 @@ let permission = true;
 let windows: string[] = [];
 let opener: () => Promise<unknown> = () => Promise.resolve(null);
 
-vi.mock("../lib/worker/session.ts", () => ({ openWorkerSession: () => () => opener() }));
+vi.mock("../lib/worker/session.ts", () => ({
+  openWorkerSession: () => () => opener(),
+  syncClock: () => () => Promise.resolve(true),
+}));
 
 class FakeChannel {
   constructor(readonly name: string) {
@@ -180,7 +183,7 @@ describe("service worker wiring", () => {
     expect(opened).toEqual([]);
   });
 
-  it("tells the page released after a job without an account, and repeats it to a late approval.get", async () => {
+  it("tells the page released once for a job without an account, and nothing to a late approval.get", async () => {
     await Promise.all(
       dispatch(
         "push",
@@ -190,6 +193,6 @@ describe("service worker wiring", () => {
     const released = { type: "approval.released", accountId, jobId };
     expect(channels.get("rime-approval")?.posted).toEqual([released]);
     channels.get("rime-approval")?.listener?.({ data: { type: "approval.get", accountId, jobId } });
-    expect(channels.get("rime-approval")?.posted).toEqual([released, released]);
+    expect(channels.get("rime-approval")?.posted).toEqual([released]);
   });
 });

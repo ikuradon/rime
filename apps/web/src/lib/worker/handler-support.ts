@@ -23,6 +23,10 @@ export function setup(
     locked?: boolean;
     session?: (hooks: SessionHooks) => Partial<WorkerSession> | null;
     now?: number;
+    /** サーバの時刻で補正できていない（false）か。 */
+    clockKnown?: boolean;
+    /** 確認の通知（requireInteraction）の表示だけを、この Promise が解けるまで止める。 */
+    holdAsk?: Promise<void>;
   } = {},
 ) {
   const log: string[] = [];
@@ -45,6 +49,7 @@ export function setup(
         handlePush: (): Promise<PushResult> => Promise.resolve({ kind: "handled" }),
         applyRevoked: () => Promise.resolve("handled"),
         refreshDevices: () => Promise.resolve(),
+        jobEnded: () => false,
         close: () => {
           log.push("close");
         },
@@ -54,6 +59,9 @@ export function setup(
     notifier: {
       show: (spec) => {
         log.push("show");
+        if (options.holdAsk !== undefined && spec.options.requireInteraction === true) {
+          return options.holdAsk;
+        }
         shown.push(spec);
         return options.notificationFails === true
           ? Promise.reject(new TypeError("no permission"))
@@ -86,6 +94,7 @@ export function setup(
       },
     },
     now: () => clock.now,
+    syncClock: () => Promise.resolve(options.clockKnown !== false),
     report: (where) => void reports.push(where),
   };
   const handler = new PushHandler(deps);

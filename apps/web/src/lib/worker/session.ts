@@ -1,88 +1,49 @@
-import { openCurrentDevice } from "../account/index.ts";
-import { webOrigin } from "../account/recovery-runtime.ts";
 import { Signer } from "../signer/index.ts";
-import {
-  accountOfDeviceKey,
-  Connection,
-  loadCurrentDeviceKey,
-  loadPairingIdentity,
-} from "../storage/index.ts";
 import { openPermissionLog } from "../sync/index.ts";
-import { apiFor, loadWasm, type Runtime } from "../ui/runtime.ts";
+import type { Runtime } from "../ui/runtime.ts";
+import type { ServerClock } from "./clock.ts";
+import { ClockedApi } from "./clocked-api.ts";
 import type { SessionHooks, WorkerDeps, WorkerSession } from "./handler.ts";
 import { refreshDeviceList } from "./devices.ts";
 import { handleRevoked } from "./revoked.ts";
+import { ready, runtime, type Ready } from "./session-runtime.ts";
 import { abortableFetch } from "./transport.ts";
 
-let shared: Runtime | undefined;
-
-/** SW に一つだけ。画面と違って window がないので、オリジンは SW 自身の場所から取る。 */
-async function runtime(origin: string): Promise<Runtime> {
-  const wasm = await loadWasm();
-  // 画面（ui/runtime.ts）と同じ: 開発サーバー（http）だけ、公開オリジンで署名して here に送る。
-  const dev = origin.startsWith("http:") && origin !== webOrigin;
-  shared ??= {
-    wasm,
-    db: new Connection(),
-    origin: dev ? webOrigin : origin,
-    ...(dev ? { requestOrigin: origin } : {}),
-  };
-  return shared;
-}
-
-type Ready = Awaited<ReturnType<typeof ready>>;
-
-/** 端末鍵・アカウント・本人確認の材料がそろっていれば、署名器に要るものを返す。なければ null。 */
-async function ready(rt: Runtime) {
-  const stored = await loadCurrentDeviceKey(rt.db);
-  if (stored === null) return null;
-  stored.bytes.fill(0);
-  const key = await openCurrentDevice(rt.wasm, rt.db);
-  try {
-    const accountId = await accountOfDeviceKey(rt.db, key.publicKey);
-    const identity = await loadPairingIdentity(rt.db, rt.origin, key.publicKey);
-    if (accountId !== null && identity !== undefined) return { key, accountId, identity };
-  } catch (error) {
-    key.free();
-    throw error;
-  }
-  key.free();
-  return null;
-}
-
-function sessionOf(rt: Runtime, found: NonNullable<Ready>, hooks: SessionHooks): WorkerSession {
+function sessionOf(
+  rt: Runtime,
+  clock: ServerClock,
+  found: NonNullable<Ready>,
+  hooks: SessionHooks,
+): WorkerSession {
   const { key, accountId, identity } = found;
   // 通信はジョブの締め切りで打ち切る（待ちが止まってもロックを持ち続けない）。
-  const api = apiFor({ ...rt, transport: abortableFetch(hooks.signal, rt.transport) }, key);
-  const log = openPermissionLog({
-    wasm: rt.wasm,
-    accountId,
+  const api = new ClockedApi(
+    clock,
+    rt.origin,
     key,
-    db: rt.db,
-    anchor: identity.anchor,
-    api,
-  });
+    abortableFetch(hooks.signal, rt.transport),
+    rt.requestOrigin ?? rt.origin,
+  );
+  const { wasm, db } = rt;
+  const log = openPermissionLog({ wasm, accountId, key, db, anchor: identity.anchor, api });
   const signer = new Signer({
     api,
     accountId,
     userKey: identity.user.groupKey,
     signerKey: identity.signer.groupKey,
-    db: rt.db,
-    wasm: rt.wasm,
+    db,
+    wasm,
     log,
     approve: hooks.approve,
   });
-  const env = {
-    db: rt.db,
-    wasm: rt.wasm,
-    api,
-    origin: rt.origin,
-    deviceKey: key.publicKey,
-    identity,
-  };
   return {
     handlePush: (message) => signer.handlePush(message),
-    applyRevoked: (message) => handleRevoked(env, message),
+    jobEnded: () => api.jobEnded,
+    applyRevoked: (message) =>
+      handleRevoked(
+        { db: rt.db, wasm: rt.wasm, api, origin: rt.origin, deviceKey: key.publicKey, identity },
+        message,
+      ),
     refreshDevices: () =>
       refreshDeviceList({ api, db: rt.db, accountId, deviceKey: key.publicKey }),
     close: () => {
@@ -91,17 +52,37 @@ function sessionOf(rt: Runtime, found: NonNullable<Ready>, hooks: SessionHooks):
   };
 }
 
+/** サーバの時刻を（まだなら）取って SW の時計を補正する。取れなければ false（端末の時計だけで期限切れと決めない）。 */
+export function syncClock(origin: string, clock: ServerClock): () => Promise<boolean> {
+  return async () => {
+    if (clock.known) return true;
+    try {
+      const rt = await runtime(origin);
+      await new ClockedApi(
+        clock,
+        rt.origin,
+        undefined,
+        undefined,
+        rt.requestOrigin ?? rt.origin,
+      ).server();
+    } catch {
+      return false;
+    }
+    return clock.known;
+  };
+}
+
 /**
  * この端末の署名器を、一件の push の処理のために作る。端末がアカウントに入っていなければ null。
  * 端末鍵のハンドル（wasm）は close() で放す。
  */
-export function openWorkerSession(origin: string): WorkerDeps["open"] {
+export function openWorkerSession(origin: string, clock: ServerClock): WorkerDeps["open"] {
   return async (hooks) => {
     const rt = await runtime(origin);
     const found = await ready(rt);
     if (found === null) return null;
     try {
-      return sessionOf(rt, found, hooks);
+      return sessionOf(rt, clock, found, hooks);
     } catch (error) {
       found.key.free();
       throw error;

@@ -11,7 +11,6 @@ export interface Outbox {
 export type Ending = "released" | "decided" | "expired";
 
 const HEX32 = /^[0-9a-f]{64}$/u;
-const REMEMBERED = 64;
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -54,9 +53,6 @@ function key(accountId: string, jobId: string): string {
 export class ApprovalHub {
   private readonly pending = new Map<string, Pending>();
   private readonly processing = new Set<string>();
-  /** 終わったジョブの最後の知らせ。遅れて届いた approval.get・decide に同じ答えを返す（締め切りまで）。 */
-  private readonly ended = new Map<string, { message: OutMessage; deadline: number }>();
-
   constructor(
     private readonly channel: Outbox,
     private readonly now: () => number,
@@ -64,27 +60,22 @@ export class ApprovalHub {
 
   /** このジョブの SW の処理を始める（ロックを取った直後）。 */
   begin(accountId: string, jobId: string): void {
-    const id = key(accountId, jobId);
-    this.ended.delete(id);
-    this.processing.add(id);
+    this.processing.add(key(accountId, jobId));
   }
 
-  /** 処理を終える（ロックを放す前）。保留を捨て、released か closed を一度だけ送る。 */
-  finish(accountId: string, jobId: string, ending: Ending, deadline: number): void {
+  /**
+   * 処理を終える。**ロックを放す前に**一度だけ呼ぶ。保留を捨て、released か closed を送る。
+   * 送るのはこの一回だけで、解放後に遅れて届いた get・decide には何も送らない（ロックを持たないジョブ）。
+   */
+  finish(accountId: string, jobId: string, ending: Ending): void {
     const id = key(accountId, jobId);
     if (!this.processing.delete(id)) return;
     this.pending.delete(id);
-    const message: OutMessage =
+    this.send(
       ending === "released"
         ? { type: "approval.released", accountId, jobId }
-        : { type: "approval.closed", accountId, jobId, reason: ending };
-    this.ended.set(id, { message, deadline });
-    // 覚えておくのは直近の分だけ（多すぎる分と、締め切りから十分に過ぎた分は捨てる）。
-    for (const [old, entry] of this.ended) {
-      if (this.ended.size <= REMEMBERED && entry.deadline + 600 > this.now()) break;
-      this.ended.delete(old);
-    }
-    this.send(message);
+        : { type: "approval.closed", accountId, jobId, reason: ending },
+    );
   }
 
   has(accountId: string, jobId: string): boolean {
@@ -135,13 +126,10 @@ export class ApprovalHub {
     }
     const id = key(accountId, jobId);
     const entry = this.pending.get(id);
-    if (entry === undefined) {
-      // 保留がない。終わった後なら同じ知らせを返す（released・closed。ページはこれでロックの取得か終了表示に進む）。
-      // 処理中でまだ詳細がないとき、または SW が知らないジョブには答えない（ページはロックを取って代行する）。
-      const last = this.ended.get(id);
-      if (last !== undefined && !this.processing.has(id)) this.send(last.message);
-      return;
-    }
+    // 保留がない（ロックを持たない・まだ詳細がない・終わった）ときは何も答えない。
+    // ページはロックを取って代行する。ロックを放した後に旧処理の知らせを送り直すと、遅れて届いて
+    // 代行を止めうる（状態表 T13）。
+    if (entry === undefined) return;
     if (type === "approval.get") {
       // 判断を受け付け済みなら、完了の知らせ（finish）が続く。ここでは何も送らない。
       if (!entry.decided) this.send({ type: "approval.pending", request: entry.request });
