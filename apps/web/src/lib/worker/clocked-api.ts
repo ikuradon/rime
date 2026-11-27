@@ -6,6 +6,8 @@ import type { ServerClock } from "./clock.ts";
 export class ClockedApi extends ApiClient {
   /** 処理中のジョブ自身の手順が、確定した終わり（job_closed・not_found）を返したか。ほかのジョブの応答は数えない。 */
   jobEnded = false;
+  /** このジョブの claim を、ほかの端末の有効なリースが拒んだか。 */
+  claimHeld = false;
 
   constructor(
     private readonly clock: ServerClock,
@@ -41,10 +43,17 @@ export class ClockedApi extends ApiClient {
       if (
         this.jobId !== undefined &&
         target.startsWith(`/v1/jobs/${this.jobId}/`) &&
-        error instanceof ApiFailure &&
-        (error.code === "job_closed" || error.code === "not_found")
+        error instanceof ApiFailure
       ) {
-        this.jobEnded = true;
+        if (error.code === "job_closed" || error.code === "not_found") this.jobEnded = true;
+        if (
+          method === "POST" &&
+          target.endsWith("/claim") &&
+          error.code === "conflict" &&
+          error.retry_after_ms !== undefined
+        ) {
+          this.claimHeld = true;
+        }
       }
       throw error;
     }

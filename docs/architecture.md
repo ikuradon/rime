@@ -1213,6 +1213,7 @@ sequenceDiagram
 
   ページの表示の状態: `waiting`（詳細を待つ・SW の確認のやり直しを待つ）、`ready`（フォーム）、`submitted`（判断を送り、
   accepted を待つ）、`accepted`（受け付けた・処理中）、`done`（完了）、`closed{expired}`。
+  `waiting` では、先着の別端末が確認している可能性を伝え、その端末の通知を案内する。
 
   遷移:
 

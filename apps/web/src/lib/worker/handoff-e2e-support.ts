@@ -169,6 +169,7 @@ export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptio
               : { kind: result === "ignored" ? "ignored" : "released" };
           },
           jobEnded: () => server.completed,
+          claimHeld: () => false,
           outcome: () => Promise.resolve(server.completed ? "completed" : "open"),
           applyRevoked: () => Promise.resolve("ignored"),
           refreshDevices: () => Promise.resolve(),

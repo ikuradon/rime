@@ -19,6 +19,11 @@ export type { Notifier, SessionHooks, WorkerDeps, WorkerSession } from "./handle
 const UNTRUSTED_FRAME_MS = 60_000;
 
 type JobMessage = Extract<PushMessage, { type: "job" }>;
+type JobEnding = Ending | "held";
+
+function pageEnding(result: JobEnding): Ending {
+  return result === "held" ? "released" : result;
+}
 
 /**
  * SW の push の処理（A10: 論理は lib、service-worker/index.ts は配線だけ。状態表は docs/architecture.md 5 章）。
@@ -97,7 +102,7 @@ export class PushHandler {
         // ロックが取れない: 同じジョブを SW の別の試行が処理している。何もしない。
         (lock) => (lock === null ? Promise.resolve(null) : this.locked(message, trusted)),
       );
-      if (outcome === "decided" || outcome === "expired") {
+      if (outcome === "decided" || outcome === "expired" || outcome === "held") {
         const tag = jobTag(accountId, jobId);
         const late = this.askShown.get(id);
         await this.hide(tag);
@@ -111,17 +116,17 @@ export class PushHandler {
   }
 
   /** ロックを持つ間の処理。どの経路でも finish（released か closed）を呼んでから返す。 */
-  private async locked(message: JobMessage, trusted: boolean): Promise<Ending> {
+  private async locked(message: JobMessage, trusted: boolean): Promise<JobEnding> {
     const { account_id: accountId, job_id: jobId } = message;
     const token = this.hub.begin(accountId, jobId);
-    let result: Ending = "released";
+    let result: JobEnding = "released";
     try {
       result = await this.process(message, trusted, token);
     } catch (error) {
       this.deps.report?.("job", error);
     } finally {
       // ロックを放す前に、ページへ released か closed を一度だけ送る。
-      this.hub.finish(accountId, jobId, result, token);
+      this.hub.finish(accountId, jobId, pageEnding(result), token);
     }
     return result;
   }
@@ -130,7 +135,7 @@ export class PushHandler {
    * 締め切りで通信を打ち切り、署名器の終わりを待たずにロックを放せるようにする。
    * 署名器が知らせた早い有効期限（ask の待ち）にも張り直す。そちらで切れたときは、ジョブは続くので released。
    */
-  private async process(message: JobMessage, trusted: boolean, token: symbol): Promise<Ending> {
+  private async process(message: JobMessage, trusted: boolean, token: symbol): Promise<JobEnding> {
     const controller = new AbortController();
     const cut = Promise.withResolvers<Ending>();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -167,7 +172,7 @@ export class PushHandler {
         tenure.expired.then(() => ({ result: "released" as Ending, cut: true })),
       ]);
       // 終了処理は一か所で一度だけ。順序は 打ち切りが先: 通知→release→失効→unlock、release が先: release→失効→通知→unlock。
-      this.hub.finish(message.account_id, message.job_id, first.result, token);
+      this.hub.finish(message.account_id, message.job_id, pageEnding(first.result), token);
       if (first.cut) {
         // 打ち切ったあとの後始末は同じ上限の中で試し、止まれば諦める（リースの満了に任せる）。
         await Promise.race([work, tenure.expired]);
@@ -186,7 +191,7 @@ export class PushHandler {
     token: symbol,
     gate: { signal: AbortSignal; releaseSignal: AbortSignal; onRelease: () => void },
     tighten: (until: number) => void,
-  ): Promise<Ending> {
+  ): Promise<JobEnding> {
     let session: WorkerSession | null = null;
     try {
       session = await this.deps.open({
@@ -205,6 +210,8 @@ export class PushHandler {
       });
       if (session === null) return "released";
       const result = await session.handlePush(message);
+      // 先着端末が確認する。こちらの通知だけを片付け、再配送されたら新しく claim する。
+      if (session.claimHeld()) return "held";
       return await ending(result, session, trusted && this.deps.now() >= message.deadline);
     } catch (error) {
       this.deps.report?.("job", error);

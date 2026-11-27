@@ -46,8 +46,9 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-test("waiting shows the 30-second note; a pending shows the form with minimal permissions", async () => {
+test("waiting points to the other device and explains the redelivery delay", async () => {
   render(Page);
+  expect(await screen.findByText(/ほかの端末で確認しているかもしれません/u)).toBeTruthy();
   expect(await screen.findByText(/最大 30\s*秒ほどかかる/u)).toBeTruthy();
   expect(channel().count("approval.get")).toBeGreaterThan(0);
 });

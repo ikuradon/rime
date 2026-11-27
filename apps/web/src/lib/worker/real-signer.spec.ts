@@ -19,6 +19,11 @@ function failing(status: number, code: string): typeof fetch {
   return () => Promise.resolve(Response.json({ error: { code } }, { status }));
 }
 
+const held: typeof fetch = () =>
+  Promise.resolve(
+    Response.json({ error: { code: "conflict", retry_after_ms: 30_000 } }, { status: 409 }),
+  );
+
 /** 実 Signer を、claim が失敗する fake の通信につなぐ（claim に失敗するので wasm・ログは使われない）。 */
 function realSigner(transport: typeof fetch, clock: ServerClock, watching = jobId) {
   const api = new ClockedApi(
@@ -43,6 +48,32 @@ function realSigner(transport: typeof fetch, clock: ServerClock, watching = jobI
 }
 
 describe("T7/T14 with the real Signer: the server says the job is over", () => {
+  it("clears the initial notice when another device holds the lease, without closing the job", async () => {
+    const clock = new ServerClock();
+    clock.set(1000, Date.now());
+    const real = realSigner(held, clock);
+    const env = setup({
+      session: () => ({
+        handlePush: (m) => real.signer.handlePush(m),
+        jobEnded: () => real.api.jobEnded,
+        claimHeld: () => real.api.claimHeld,
+        outcome: () => real.api.outcome(jobId),
+      }),
+    });
+    await env.handler.handle(message);
+    expect(env.shown).toHaveLength(1);
+    expect(env.closed).toEqual([env.shown[0]?.options.tag]);
+    expect(env.approval.map((m) => m.type)).toEqual(["approval.released"]);
+  });
+
+  it("leaves the current notice alone on a conflict from another job or a later step", async () => {
+    const clock = new ServerClock();
+    const { api } = realSigner(held, clock);
+    await api.request("POST", `/v1/jobs/${hex(6)}/claim`, {}).catch(() => {});
+    await api.request("POST", `/v1/jobs/${jobId}/steps`, {}).catch(() => {});
+    expect(api.claimHeld).toBe(false);
+  });
+
   it.each(["lease_lost", "conflict"])(
     "%s can be taken over, so it stays released (T6)",
     async (code) => {
@@ -53,6 +84,7 @@ describe("T7/T14 with the real Signer: the server says the job is over", () => {
         session: () => ({
           handlePush: (m) => real.signer.handlePush(m),
           jobEnded: () => real.api.jobEnded,
+          claimHeld: () => real.api.claimHeld,
           outcome: () => real.api.outcome(jobId),
         }),
       });

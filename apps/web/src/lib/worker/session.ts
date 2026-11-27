@@ -40,6 +40,7 @@ function sessionOf(
   return {
     handlePush: (message) => signer.handlePush(message),
     jobEnded: () => api.jobEnded,
+    claimHeld: () => api.claimHeld,
     outcome: () =>
       hooks.jobId === undefined ? Promise.resolve("unknown") : api.outcome(hooks.jobId),
     applyRevoked: (message) =>

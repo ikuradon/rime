@@ -7,11 +7,13 @@ import type { NoticeSpec } from "./notice.ts";
 /** push を受けた SW が一件の処理に使う、この端末のアカウントの窓口。 */
 export interface WorkerSession {
   handlePush(message: PushMessage): Promise<PushResult>;
-  /** 自分の鍵宛ての revoked の後始末（照会・compare-and-delete・権限ログの消去）。 */
   /** この処理の中で、サーバがジョブの確定した終わり（job_closed など）を返したか。 */
   jobEnded(): boolean;
+  /** このジョブの claim を、ほかの端末の有効なリースが拒んだか。 */
+  claimHeld(): boolean;
   /** 処理中のジョブ自身の GET outcome（完了か、完了せずに終わったか）。確かめられなければ unknown。 */
   outcome(): Promise<"open" | "completed" | "closed" | "unknown">;
+  /** 自分の鍵宛ての revoked の後始末（照会・compare-and-delete・権限ログの消去）。 */
   applyRevoked(message: Extract<PushMessage, { type: "revoked" }>): Promise<"handled" | "ignored">;
   /** devices_changed: GET /v1/devices を取り直して、見えた持ち分を保存する。 */
   refreshDevices(): Promise<void>;
