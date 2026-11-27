@@ -1,6 +1,6 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 偽の video と偽のカメラで状態遷移を数える */
 import { describe, expect, test, vi } from "vite-plus/test";
-import { fakeCamera } from "./fake-camera.ts";
+import { FakeWorker, fakeCamera } from "./fake-camera.ts";
 import { classifyFailure, QrScan, type ScanFailure } from "./scanner.ts";
 
 function setup() {
@@ -146,6 +146,55 @@ describe("QrScan", () => {
     await scan.start(element);
     expect(failures).toEqual(["failed"]);
     expect(camera.allStopped()).toBe(true);
+  });
+});
+
+describe("a failure inside the frame timer", () => {
+  test.each([
+    [
+      "the frame read throws",
+      (camera: ReturnType<typeof fakeCamera>) => {
+        camera.deps.grab = () => {
+          throw new Error("canvas");
+        };
+      },
+    ],
+    [
+      "posting to the worker throws",
+      (camera: ReturnType<typeof fakeCamera>) => {
+        camera.deps.createWorker = () => {
+          const worker = new FakeWorker();
+          worker.postMessage = () => {
+            throw new Error("clone");
+          };
+          camera.workers.push(worker);
+          return worker;
+        };
+      },
+    ],
+  ])("%s: stops every track and the worker and reports once", async (_name, inject) => {
+    const { scan, camera, element, failures, texts } = setup();
+    inject(camera);
+    await scan.start(element);
+    camera.ticks[0]?.();
+    camera.ticks[0]?.();
+    expect(failures).toEqual(["failed"]);
+    expect(camera.allStopped()).toBe(true);
+    expect(camera.workers[0]?.terminated).toBe(1);
+    expect(scan.active).toBe(false);
+    expect(texts).toEqual([]);
+  });
+
+  test("a throwing reschedule is also a failure", async () => {
+    const { scan, camera, element, failures } = setup();
+    await scan.start(element);
+    camera.deps.schedule = () => {
+      throw new Error("timer");
+    };
+    camera.ticks[0]?.();
+    expect(failures).toEqual(["failed"]);
+    expect(camera.allStopped()).toBe(true);
+    expect(camera.workers[0]?.terminated).toBe(1);
   });
 });
 

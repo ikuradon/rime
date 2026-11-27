@@ -20,7 +20,9 @@
   let pasted = $state("");
   let scanning = $state(false);
   // 確認した URI と、その表示内容を一緒に持つ。入力を変えたら破棄する。
-  let confirmed = $state<{ uri: string; info: NostrConnectInfo } | undefined>();
+  // `id` は確認ごとに変わり、権限の編集状態を確認の対象に結び付ける。
+  let confirmed = $state<{ id: number; uri: string; info: NostrConnectInfo } | undefined>();
+  let confirmations = 0;
 
   async function makeBunker(): Promise<void> {
     const account = app.account;
@@ -38,11 +40,13 @@
   }
 
   function inspect(): void {
+    // 読み取り中は貼り付けの確認をしない（確認の対象は一つだけ）。
+    if (scanning) return;
     error = "";
     notice = "";
     const uri = pasted.trim();
     const info = readNostrConnect(uri);
-    confirmed = info === null ? undefined : { uri, info };
+    confirmed = info === null ? undefined : { id: (confirmations += 1), uri, info };
     if (info === null) {
       error =
         "nostrconnect:// の形式ではありません。クライアントが出したコードをそのまま貼ってください。";
@@ -68,13 +72,15 @@
       return;
     }
     pasted = text;
-    confirmed = { uri: text, info };
+    confirmed = { id: (confirmations += 1), uri: text, info };
   }
 
   async function connect(permissions: Permissions): Promise<void> {
     const account = app.account;
     const target = confirmed;
     if (account === undefined || target === undefined || busy) return;
+    // 承認は送信の開始時に消費する。失敗の後は改めて内容を確認してから承認する。
+    confirmed = undefined;
     busy = true;
     error = "";
     try {
@@ -82,10 +88,9 @@
       if (result.kind === "completed") {
         notice = "つながりました。クライアントの画面で確かめてください。";
         pasted = "";
-        confirmed = undefined;
       } else {
         error =
-          "つなげませんでした。クライアントの Relay に届かなかった可能性があります。もう一度試してください。";
+          "つなげませんでした。クライアントの Relay に届かなかった可能性があります。もう一度試す場合は、内容を確かめ直してから承認してください。";
       }
     } catch (cause) {
       error = describeError(cause);
@@ -137,6 +142,7 @@
         }}
         spellcheck="false"
         rows="3"
+        disabled={scanning}
         placeholder="nostrconnect://…"></textarea>
       {#if scanning}
         <QrScanner
@@ -159,7 +165,7 @@
           type="button"
           class="secondary"
           onclick={inspect}
-          disabled={busy || pasted.trim() === ""}
+          disabled={busy || scanning || pasted.trim() === ""}
         >
           内容を確かめる
         </button>
@@ -167,12 +173,15 @@
       {#if confirmed !== undefined}
         {@const info = confirmed.info}
         <ConnectPreview {info} />
-        <PermissionEditor
-          initial={MINIMAL_PERMISSIONS}
-          submitLabel="承認してつなぐ"
-          {busy}
-          onsubmit={connect}
-        />
+        <!-- 確認の対象が変わったら権限の編集状態を捨てて既定に戻す。 -->
+        {#key confirmed.id}
+          <PermissionEditor
+            initial={MINIMAL_PERMISSIONS}
+            submitLabel="承認してつなぐ"
+            {busy}
+            onsubmit={connect}
+          />
+        {/key}
       {/if}
     </section>
   {/if}

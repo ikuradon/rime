@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines-per-function -- 無害化の規則を一つずつ並べる */
 import { describe, expect, test } from "vite-plus/test";
 import {
   metaFromJson,
@@ -29,6 +30,38 @@ describe("sanitizeName", () => {
     expect(Array.from(String(cut))).toHaveLength(64);
     expect(sanitizeName("a".repeat(64))).toHaveLength(64);
     expect(sanitizeName(`${"a".repeat(63)} b`)).toBe("a".repeat(63));
+  });
+
+  test("removal and whitespace shaping happen before NFC, so the result is NFC", () => {
+    const acute = String.fromCodePoint(0x301);
+    for (const noise of [
+      "\n",
+      "\r\n",
+      "\t",
+      String.fromCodePoint(0x202e),
+      String.fromCodePoint(0),
+    ]) {
+      const name = sanitizeName(`Cafe${noise}${acute}`);
+      expect(name).toBe("Caf\u00E9");
+      expect(name).toBe(name?.normalize("NFC"));
+    }
+  });
+
+  test("cuts at 64 scalars after NFC and stays NFC at the boundary", () => {
+    const acute = String.fromCodePoint(0x301);
+    // 63 個の a の後ろの e + 結合アクセントは NFC で 1 文字になり、64 個に収まる。
+    const composed = sanitizeName(`${"a".repeat(63)}e${acute}`);
+    expect(composed).toBe(`${"a".repeat(63)}\u00E9`);
+    // 64 個の後ろの結合文字は、切る前に合成される（64 個目に取り込まれる）。
+    expect(sanitizeName(`${"a".repeat(64)}${acute}`)).toBe(`${"a".repeat(63)}\u00E1`);
+    // 65 個目以降は落とし、結果は NFC のまま。
+    const cut = sanitizeName(`${"a".repeat(70)}${acute}`);
+    expect(Array.from(String(cut))).toHaveLength(64);
+    expect(cut).toBe(cut?.normalize("NFC"));
+    // NFC で 2 文字に分解する文字（U+0958）を境界に置いても 64 を超えない。
+    const expanding = sanitizeName(`${"a".repeat(63)}${String.fromCodePoint(0x958)}`);
+    expect(Array.from(String(expanding)).length).toBeLessThanOrEqual(64);
+    expect(expanding).toBe(expanding?.normalize("NFC"));
   });
 
   test("an empty, non-string or ill-formed value has no name", () => {

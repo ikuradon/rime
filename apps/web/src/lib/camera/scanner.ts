@@ -153,16 +153,23 @@ export class QrScan {
   #loop(video: HTMLVideoElement): void {
     this.#cancelTimer = this.#deps.schedule(() => {
       if (this.#state !== "running") return;
-      if (!this.#pending) {
-        const frame = this.#deps.grab(video);
-        if (frame !== null && this.#worker !== undefined) {
-          this.#pending = true;
-          this.#sequence += 1;
-          this.#worker.postMessage({ id: this.#sequence, ...frame }, [frame.pixels]);
-        }
+      // タイマーの中の例外（Canvas の読み出し・worker への転送・再スケジュール）も失敗として止める。
+      try {
+        this.#tick(video);
+        this.#loop(video);
+      } catch {
+        this.#fail("failed");
       }
-      this.#loop(video);
     });
+  }
+
+  #tick(video: HTMLVideoElement): void {
+    if (this.#pending) return;
+    const frame = this.#deps.grab(video);
+    if (frame === null || this.#worker === undefined) return;
+    this.#pending = true;
+    this.#sequence += 1;
+    this.#worker.postMessage({ id: this.#sequence, ...frame }, [frame.pixels]);
   }
 
   #onReply(reply: DecodeReply): void {

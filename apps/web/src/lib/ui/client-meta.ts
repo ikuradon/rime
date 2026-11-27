@@ -20,9 +20,15 @@ const REMOVED = /[\p{Cc}\u061C\u200E\u200F\u2028\u2029\u202A-\u202E\u2066-\u2069
 
 export function sanitizeName(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.isWellFormed()) return null;
-  const cleaned = raw.normalize("NFC").replaceAll(REMOVED, "").replaceAll(/\s+/gu, " ").trim();
-  const cut = Array.from(cleaned).slice(0, MAX_NAME_SCALARS).join("").trim();
-  return cut === "" ? null : cut;
+  // 除去と空白の整形を先にしてから NFC にする（除去で隣り合った基底文字と結合文字を合成させる）。
+  let name = raw.replaceAll(REMOVED, "").replaceAll(/\s+/gu, " ").trim().normalize("NFC");
+  // 切った後も NFC であること。NFC は文字数を増やす場合があるので、収まるまで繰り返す。
+  for (let round = 0; round < 3; round += 1) {
+    const scalars = Array.from(name);
+    if (scalars.length <= MAX_NAME_SCALARS && name === name.normalize("NFC")) break;
+    name = scalars.slice(0, MAX_NAME_SCALARS).join("").trim().normalize("NFC");
+  }
+  return name === "" ? null : name;
 }
 
 /** 512 バイトまでの絶対 HTTPS URL（ユーザー情報・フラグメントなし）から、ASCII ホストと実効ポートだけを採る。 */

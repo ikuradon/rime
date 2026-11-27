@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
 
 const mocks = vi.hoisted(() => ({
@@ -172,4 +172,76 @@ test("leaving the page stops the camera", async () => {
   view.unmount();
   expect(camera.allStopped()).toBe(true);
   expect(camera.workers[0]?.terminated).toBe(1);
+});
+
+const uriFor = (key: string) =>
+  `nostrconnect://${key.repeat(64)}?relay=wss%3A%2F%2Frelay.example&secret=s-${key}&name=App${key}`;
+
+test("a scan after a pasted confirmation resets the permission choice to the default", async () => {
+  mocks.connectOutbound.mockResolvedValue({ kind: "completed" });
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(screen.getByLabelText("nostrconnect://"));
+  await user.paste(uriFor("a"));
+  await user.click(screen.getByRole("button", { name: "内容を確かめる" }));
+  const box = await screen.findByLabelText("イベントに署名する");
+  await user.click(box);
+  expect(screen.getByLabelText<HTMLInputElement>("イベントに署名する").checked).toBe(true);
+  await scan(uriFor("b"));
+  await screen.findByText(/Appb/u);
+  expect(screen.getByLabelText<HTMLInputElement>("イベントに署名する").checked).toBe(false);
+  await user.click(screen.getByRole("button", { name: "承認してつなぐ" }));
+  await waitFor(() => {
+    expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
+  });
+  expect(mocks.connectOutbound.mock.calls[0]?.[0]).toBe(uriFor("b"));
+  expect(mocks.connectOutbound.mock.calls[0]?.[1].methods).toEqual(["get_public_key"]);
+});
+
+test("the paste box is disabled while the camera is open", async () => {
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "QR を読み取る" }));
+  expect(screen.getByLabelText<HTMLTextAreaElement>("nostrconnect://").disabled).toBe(true);
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "内容を確かめる" }).disabled).toBe(
+    true,
+  );
+});
+
+async function openByPaste(text: string): Promise<void> {
+  const user = userEvent.setup();
+  await user.click(screen.getByLabelText("nostrconnect://"));
+  await user.paste(text);
+  await user.click(screen.getByRole("button", { name: "内容を確かめる" }));
+}
+
+describe.each([
+  ["released", () => mocks.connectOutbound.mockResolvedValue({ kind: "released" })],
+  ["throws", () => mocks.connectOutbound.mockRejectedValue(new Error("early"))],
+])("an immediate failure (%s)", (_name, arrange) => {
+  test.each([
+    ["paste", openByPaste],
+    ["scan", scan],
+  ])(
+    "a rapid double tap starts one outbound and a retry needs a new confirmation (%s)",
+    async (_via, open) => {
+      arrange();
+      render(Page);
+      await open(uriFor("f"));
+      const approve = await screen.findByRole("button", { name: "承認してつなぐ" });
+      void fireEvent.click(approve);
+      void fireEvent.click(approve);
+      await screen.findByRole("alert");
+      void fireEvent.click(approve);
+      expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
+      // 承認は消費済み。確かめ直すまで承認のボタンは出ない。
+      expect(screen.queryByRole("button", { name: "承認してつなぐ" })).toBeNull();
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: "内容を確かめる" }));
+      await user.click(await screen.findByRole("button", { name: "承認してつなぐ" }));
+      await waitFor(() => {
+        expect(mocks.connectOutbound).toHaveBeenCalledTimes(2);
+      });
+    },
+  );
 });
