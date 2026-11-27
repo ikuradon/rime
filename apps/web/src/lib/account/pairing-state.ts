@@ -86,6 +86,7 @@ export async function restartPairingState(
   db: DbSource,
   api: ApiClient,
   key: DeviceKey,
+  keepIdentity = false,
 ): Promise<{ status: "active" } | { status: "pairing"; pin: PairingIdentity | undefined }> {
   const list = await devices(api).catch((error: unknown) => {
     if (error instanceof ApiFailure && ["forbidden", "unauthorized"].includes(error.code))
@@ -97,7 +98,7 @@ export async function restartPairingState(
       (device) => device.device_key === key.publicKey && device.state === "active",
     ) === true
   ) {
-    await clearPairingIdentity(db, api.origin, key.publicKey);
+    if (!keepIdentity) await clearPairingIdentity(db, api.origin, key.publicKey);
     return { status: "active" };
   }
   const pin = await loadPairingIdentity(db, api.origin, key.publicKey);

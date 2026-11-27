@@ -69,4 +69,30 @@ describe("device key pointer", () => {
     expect(await currentDevicePublicKey(tabA)).toBe(hex(0x44));
     expect(await currentDevicePublicKey(tabB)).toBe(hex(0x44));
   });
+
+  it("two recovery tabs can reserve just one device and its matching recovery metadata", async () => {
+    const factory = freshFactory();
+    const tabA = tab(factory);
+    const tabB = tab(factory);
+    const second = hex(0x44);
+    const slot = "recovery-browser:https://rime.example";
+    const results = await Promise.allSettled([
+      saveDeviceKey(tabA, key, bytes(1), slot),
+      saveDeviceKey(tabB, second, bytes(2), slot),
+    ]);
+    expect(results.map(({ status }) => status).toSorted()).toEqual(["fulfilled", "rejected"]);
+    const current = await currentDevicePublicKey(tabA);
+    const db = await tabA.db();
+    const get = db.transaction("meta").objectStore("meta").get(slot);
+    const metadata = await new Promise<unknown>((resolve, reject) => {
+      get.addEventListener("success", () => {
+        resolve(get.result);
+      });
+      get.addEventListener("error", () => {
+        reject(new Error("recovery metadata read failed", { cause: get.error }));
+      });
+    });
+    expect([key, second]).toContain(current);
+    expect(metadata).toEqual({ deviceKey: current });
+  });
 });

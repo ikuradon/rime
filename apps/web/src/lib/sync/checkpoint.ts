@@ -33,7 +33,10 @@ export function checkpointState(state: State, requests: RequestState[]): Uint8Ar
   });
 }
 
-export function readCheckpoint(opened: OpenedCheckpoint, base: SyncHead): State {
+export function readCheckpoint(
+  opened: Pick<OpenedCheckpoint, "state" | "provisionalCount" | "provisionalAt">,
+  base: SyncHead,
+): State {
   const raw = decode(opened.state);
   invariant(isRecord(raw) && u64(raw["version"]));
   const version = raw["version"];
@@ -65,7 +68,11 @@ export function readCheckpoint(opened: OpenedCheckpoint, base: SyncHead): State 
   return state;
 }
 
-function readProvisional(state: State, opened: OpenedCheckpoint, baseSeq: number): void {
+function readProvisional(
+  state: State,
+  opened: Pick<OpenedCheckpoint, "provisionalCount" | "provisionalAt">,
+  baseSeq: number,
+): void {
   const positions = new Set<number>();
   for (let i = 0; i < opened.provisionalCount; i += 1) {
     const piece = opened.provisionalAt(i);

@@ -1,0 +1,42 @@
+import { defineConfig, lazyPlugins } from "vite-plus";
+import adapter from "@sveltejs/adapter-static";
+import { sveltekit } from "@sveltejs/kit/vite";
+import { recoveryOrigins } from "../web/src/lib/account/recovery-origin.ts";
+
+const { webOrigin, kitOrigin } = recoveryOrigins(
+  process.env["PUBLIC_RIME_WEB_ORIGIN"],
+  process.env["PUBLIC_RIME_KIT_ORIGIN"],
+);
+type Config = NonNullable<Parameters<typeof sveltekit>[0]>;
+type Directives = NonNullable<NonNullable<Config["csp"]>["directives"]>;
+type ConnectSource = NonNullable<Directives["connect-src"]>[number];
+// The canonical origin above is a CSP host source. SvelteKit models a finite hostname grammar.
+// oxlint-disable-next-line typescript/no-unsafe-type-assertion
+const apiSource = webOrigin as ConnectSource;
+
+export default defineConfig({
+  define: {
+    RIME_WEB_ORIGIN: JSON.stringify(webOrigin),
+    RIME_KIT_ORIGIN: JSON.stringify(kitOrigin),
+  },
+  server: { port: 5174, strictPort: true },
+  preview: { port: 5174, strictPort: true },
+  plugins:
+    lazyPlugins(() => [
+      sveltekit({
+        adapter: adapter(),
+        csp: {
+          mode: "hash",
+          directives: {
+            "default-src": ["none"],
+            "script-src": ["self", "wasm-unsafe-eval"],
+            "style-src": ["self"],
+            "connect-src": ["self", apiSource],
+            "img-src": ["self", "blob:"],
+            "base-uri": ["none"],
+            "form-action": ["none"],
+          },
+        },
+      }),
+    ]) ?? [],
+});

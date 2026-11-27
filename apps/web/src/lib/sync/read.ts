@@ -3,6 +3,7 @@ import type { DeviceKey } from "../account/wasm.ts";
 import type { ApiClient } from "../api/index.ts";
 import { readCheckpoint } from "./checkpoint.ts";
 import { verifyCiphertext } from "./ciphertext.ts";
+import { StaleRecoveryHead } from "./recovery-capsule.ts";
 import { applyRecord, carriedIndex, emptyState, recordTags } from "./state.ts";
 import type { LocalLog } from "./store.ts";
 import type { Checkpoint, OpenedCheckpoint, SyncWasm } from "./wasm.ts";
@@ -38,7 +39,12 @@ export function firstLocalLog(wasm: SyncWasm, bytes: Uint8Array): LocalLog {
   }
 }
 
-export async function readLatest(reader: Reader, row: LocalLog, minimumSeq: number): Promise<void> {
+export async function readLatest(
+  reader: Reader,
+  row: LocalLog,
+  minimumSeq: number,
+  expectedHead?: SyncHead,
+): Promise<void> {
   invariant(u64(minimumSeq));
   let advertised = row.head;
   for (;;) {
@@ -63,6 +69,7 @@ export async function readLatest(reader: Reader, row: LocalLog, minimumSeq: numb
     }
     if (row.head.seq === advertised.seq) {
       invariant(sameHead(row.head, advertised) && row.head.seq >= minimumSeq);
+      if (expectedHead && !sameHead(row.head, expectedHead)) throw new StaleRecoveryHead();
       return;
     }
     invariant(page.records.length > 0);

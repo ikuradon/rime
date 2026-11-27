@@ -22,28 +22,37 @@ export interface StoredDeviceKey {
  * never moves the current pointer). The row is keyed by the **public key**; the account comes later
  * as a separate row (`bindDeviceKeyToAccount`). Saving the same key again is a
  * no-op; a different secret under the same public key is rejected.
- * Resolves after the commit.
+ * A recovery slot reserves an empty browser and records the new key atomically.
  */
 export async function saveDeviceKey(
   source: DbSource,
   publicKeyHex: string,
   exported: Uint8Array,
+  recoverySlot?: string,
 ): Promise<void> {
   assertHex32(publicKeyHex, "device public key");
   assertBytes(exported, "device key bytes");
   const own = copyBytes(exported);
   await commit(source, [STORES.deviceKeys, STORES.meta], (tx, fail) => {
     const keys = tx.objectStore(STORES.deviceKeys);
+    const meta = tx.objectStore(STORES.meta);
+    const record: DeviceKeyRecord = { publicKey: publicKeyHex, bytes: own, createdAt: Date.now() };
+    if (recoverySlot !== undefined) {
+      onSuccess(meta.count(META_KEYS.currentDeviceKey), (count) => {
+        if (count !== 0) {
+          fail(new DeviceKeyConflictError());
+          return;
+        }
+        keys.add(record, publicKeyHex);
+        meta.put(publicKeyHex, META_KEYS.currentDeviceKey);
+        meta.put({ deviceKey: publicKeyHex }, recoverySlot);
+      });
+      return;
+    }
     onSuccess(keys.get(publicKeyHex), (value) => {
       try {
         const existing = row(value, isDeviceKeyRecord, "device key");
-        const meta = tx.objectStore(STORES.meta);
         if (existing === undefined) {
-          const record: DeviceKeyRecord = {
-            publicKey: publicKeyHex,
-            bytes: own,
-            createdAt: Date.now(),
-          };
           keys.put(record, publicKeyHex);
           // A new key becomes the current one.
           meta.put(publicKeyHex, META_KEYS.currentDeviceKey);

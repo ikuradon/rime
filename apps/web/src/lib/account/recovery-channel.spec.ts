@@ -1,0 +1,263 @@
+import { afterEach, expect, test, vi } from "vite-plus/test";
+import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
+import {
+  acceptPopup,
+  publishReplacement,
+  receiveRecovery,
+  sendRecovery,
+  sendReplacement,
+} from "./recovery-flow.ts";
+import { RecoveryChannel } from "./recovery-channel.ts";
+import type { RecoveryRecipient } from "./recovery-kit.ts";
+import { RecoveryInProgress } from "./recovery-lock.ts";
+
+const webOrigin = "https://rime.example";
+const origin = "https://kit.rime.example";
+const nonce = "a".repeat(64);
+
+function setup() {
+  const local = fakeWindow();
+  const postMessage = vi.fn<(message: unknown, targetOrigin: string) => void>();
+  const peer = Object.assign(fakeWindow(), { postMessage });
+  const channel = new RecoveryChannel(windowProxy(peer), origin, nonce, windowProxy(local));
+  const data = { protocol: "rime-recovery-v1", nonce, kind: "active", data: null };
+  const dispatch = (overrides: object = {}) => {
+    local.dispatchEvent(
+      Object.assign(new Event("message"), {
+        origin,
+        source: peer,
+        data,
+        ...overrides,
+      }),
+    );
+  };
+  return { channel, data, dispatch, postMessage, peer };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+test("accepts a well-formed message only from the pinned window, origin and nonce", async () => {
+  const { channel, data, dispatch, postMessage } = setup();
+  try {
+    const accepted = vi.fn<(value: null) => void>();
+    const wait = channel.wait("active").then(accepted);
+    dispatch({ origin: origin + ".other" });
+    dispatch({ source: {} });
+    dispatch({ data: { ...data, nonce: "b".repeat(64) } });
+    dispatch({ data: { ...data, data: "not null" } });
+    dispatch({ data: { ...data, kind: "stored" } });
+    await Promise.resolve();
+    expect(accepted).not.toHaveBeenCalled();
+    dispatch();
+    await wait;
+    expect(accepted).toHaveBeenCalledExactlyOnceWith(null);
+    dispatch();
+    await expect(channel.wait("active")).rejects.toThrow("recovery_channel");
+    channel.send("retired", null);
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith({ ...data, kind: "retired" }, origin);
+  } finally {
+    channel.close();
+  }
+});
+
+function fakeWindow() {
+  return Object.assign(new EventTarget(), {
+    closed: false,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  });
+}
+
+function windowProxy(value: EventTarget): Window {
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- simulated WindowProxy identity
+  return value as unknown as Window;
+}
+
+test("remembers a failure even between waits", async () => {
+  const { channel, data, dispatch } = setup();
+  dispatch({ data: { ...data, kind: "failure" } });
+  expect(channel.signal.aborted).toBe(true);
+  await expect(channel.wait("active")).rejects.toThrow("recovery_channel");
+});
+
+test("interrupts the pending wait within a second after the popup closes", async () => {
+  vi.useFakeTimers();
+  const { channel, peer } = setup();
+  try {
+    const pending = channel.wait("active");
+    peer.closed = true;
+    await Promise.all([
+      expect(pending).rejects.toThrow("recovery_channel"),
+      vi.advanceTimersByTimeAsync(1000),
+    ]);
+    expect(channel.signal.aborted).toBe(true);
+  } finally {
+    channel.close();
+  }
+});
+
+test.each([
+  { kind: "ready", timeout: 45_000 },
+  { kind: "offered", timeout: 120_000 },
+  { kind: "active", timeout: 300_000 },
+  { kind: "transfer", timeout: 300_000 },
+  { kind: "stored", timeout: 300_000 },
+  { kind: "recovered", timeout: 300_000 },
+  { kind: "replacement-active", timeout: 900_000 },
+] as const)("uses the deadline for $kind", async ({ kind, timeout }) => {
+  vi.useFakeTimers();
+  const { channel } = setup();
+  const timedOut = vi.fn<(error: unknown) => void>();
+  try {
+    const pending = channel.wait(kind).catch(timedOut);
+    await vi.advanceTimersByTimeAsync(timeout - 1);
+    expect(timedOut).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(timedOut).toHaveBeenCalledExactlyOnceWith(new Error("recovery_channel"));
+  } finally {
+    channel.close();
+  }
+});
+
+function transmit(
+  to: EventTarget,
+  from: EventTarget,
+  senderOrigin: string,
+  receiverOrigin: string,
+) {
+  return (data: unknown, target: string) => {
+    if (target !== receiverOrigin) return;
+    const event = Object.assign(new Event("message"), {
+      data: structuredClone(data),
+      origin: senderOrigin,
+      source: from,
+    });
+    queueMicrotask(() => {
+      to.dispatchEvent(event);
+    });
+  };
+}
+
+function endpoints() {
+  const kit = fakeWindow();
+  const web = fakeWindow();
+  Object.assign(kit, { postMessage: transmit(kit, web, webOrigin, origin) });
+  Object.assign(web, { postMessage: transmit(web, kit, origin, webOrigin) });
+  return {
+    kit: new RecoveryChannel(windowProxy(web), webOrigin, nonce, windowProxy(kit)),
+    web: new RecoveryChannel(windowProxy(kit), origin, nonce, windowProxy(web)),
+  };
+}
+
+test.each([
+  { error: StaleRecoveryHead, message: "conflict" },
+  { error: RecoveryInProgress, message: "recovery_in_progress" },
+])("reports $message to the other window", async ({ error, message }) => {
+  const { kit, web } = endpoints();
+  try {
+    const stored = kit.wait("stored");
+    web.reportFailure(new error());
+    await expect(stored).rejects.toBeInstanceOf(error);
+    await expect(kit.wait("stored")).rejects.toThrow(message);
+  } finally {
+    kit.close();
+    web.close();
+  }
+});
+
+test("runs the page handshake, transfer, retirement and publication through both window channels", async () => {
+  const { kit, web } = endpoints();
+  const head = { seq: 7, hash: nonce };
+  const invitation = { deviceKey: nonce, invite: "example invite", retainedUser: null };
+  const capsule: RecoveryCapsule = {
+    kitKey: nonce,
+    head,
+    state: new Uint8Array([1]),
+    pending: [],
+    grant: new Uint8Array([2]),
+  };
+  const events: string[] = [];
+  const record = (event: string): Promise<void> => {
+    events.push(event);
+    return Promise.resolve();
+  };
+  const send = {
+    offer(value: RecoveryRecipient) {
+      expect(value).toEqual(invitation);
+      return record("offer");
+    },
+    handoff: () => Promise.resolve(capsule),
+    retire(value: typeof head) {
+      expect(value).toEqual(head);
+      return record("retire");
+    },
+  };
+  const receive = {
+    recipient: () => invitation,
+    activate: () => record("save"),
+    stage(value: RecoveryCapsule) {
+      expect(value.state).toEqual(new Uint8Array([1]));
+      return record("stage");
+    },
+    complete: () => record("publish").then(() => true),
+  };
+  try {
+    await Promise.all([
+      sendRecovery(kit, send, () => {}),
+      acceptPopup(web, () => {
+        events.push("detach");
+      }).then(() => receiveRecovery(web, receive, () => {})),
+    ]);
+    expect(events).toEqual(["detach", "offer", "save", "stage", "retire", "publish"]);
+    expect(capsule.state).toEqual(new Uint8Array([0]));
+  } finally {
+    kit.close();
+    web.close();
+  }
+});
+
+test.each([
+  { invite: "example invite", steps: ["offer", "activate", "publish"] },
+  { invite: null, steps: ["activate", "retry"] },
+])("runs the replacement handshake and publication (invite $invite)", async ({ invite, steps }) => {
+  const { kit, web } = endpoints();
+  const events: string[] = [];
+  const browser = {
+    offerReplacement(value: string, deviceKey: string) {
+      expect(value).toBe(invite);
+      expect(deviceKey).toBe(nonce);
+      events.push("offer");
+      return Promise.resolve(() => {
+        events.push("publish");
+        return Promise.resolve();
+      });
+    },
+    publishReplacement(deviceKey: string) {
+      expect(deviceKey).toBe(nonce);
+      events.push("retry");
+      return Promise.resolve();
+    },
+  };
+  try {
+    await Promise.all([
+      sendReplacement(
+        kit,
+        () => Promise.resolve({ invite, deviceKey: nonce }),
+        async (confirm) => {
+          events.push("activate");
+          await confirm();
+        },
+      ),
+      acceptPopup(web, () => {}).then(() => publishReplacement(browser, web)),
+    ]);
+    expect(events).toEqual(steps);
+  } finally {
+    kit.close();
+    web.close();
+  }
+});

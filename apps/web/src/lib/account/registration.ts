@@ -4,10 +4,14 @@ import { bindDeviceKeyToAccount, saveDeviceKey, type DbSource } from "../storage
 import { invalidReply } from "./protocol.ts";
 import { wasmCall, type DeviceKey } from "./wasm.ts";
 
-export async function rememberDevice(source: DbSource, key: DeviceKey): Promise<void> {
+export async function rememberDevice(
+  source: DbSource,
+  key: DeviceKey,
+  recoverySlot?: string,
+): Promise<void> {
   const bytes = wasmCall(() => key.export(), "storage_failed");
   try {
-    await saveDeviceKey(source, key.publicKey, bytes);
+    await saveDeviceKey(source, key.publicKey, bytes, recoverySlot);
   } finally {
     bytes.fill(0);
   }

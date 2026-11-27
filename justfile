@@ -35,7 +35,7 @@ fix:
   cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
   pnpm run fix
 
-# Build everything: Rust workspace, wasm package, apps/web and apps/lp.
+# Build everything: Rust workspace, wasm package, apps/web, apps/kit and apps/lp.
 build: build-rust build-wasm build-ts
 
 build-rust:
@@ -61,6 +61,10 @@ serve:
 # Dev server for the WebApp.
 dev-web:
   pnpm --filter @rime/web dev
+
+# Dev server for the separate recovery-kit origin.
+dev-kit:
+  pnpm --filter @rime/kit dev
 
 # Dev server for the landing page.
 dev-lp:
