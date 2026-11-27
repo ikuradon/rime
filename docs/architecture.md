@@ -963,7 +963,7 @@ sequenceDiagram
 | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `approval_pending`                        | `jobId, approvalFence, client, requestId, requestHash, display, displayHash, expiryResponseEventId, validUntilMax`。最初の SW が要求を検証してから書く。時刻は未確定時の回収用上限で、表示期限は outcome                      | `H_tag("approval-pending" ‖ jobId ‖ u64be(approvalFence))`。ログだけでは未確定で、outcome が同じ fence の待ちまたは処理中なら有効                                                                                           |
 | `approval_choice`                         | job・待ち fence・要求の識別値・`displayHash`・pending の元 seq と author、`action: once\|always\|deny`。接続時だけ `template: minimal\|basic\|broad` を承認と一緒に指定。他人の暗号の always には `peerWarningAccepted: true` | `H_tag("approval-choice" ‖ jobId ‖ u64be(approvalFence))`。同じ待ちで最初の正当な一件だけ。署名した author と位置は既存ヘッダから読む。現在の待ちと pending に一致しなければ使わない                                        |
-| `job_history`                             | `jobId, executionFence, responseEventId, client, display, mode, result`。mode は `automatic\|manual\|replay`、result は `ok\|denied\|error`。端末と時刻は署名済みヘッダの author・created_at                                  | `H_tag("job-history" ‖ jobId ‖ u64be(executionFence) ‖ responseEventId)`。処理 SW が応答 ID を計算した時点で complete/republish の**前**に候補を追記し、outcome の応答 fence と応答 ID の両方が一致した候補だけアプリに出す |
+| `job_history`                             | `jobId, executionFence, responseEventId, jobDeadline, client, display, mode, result`。mode は `automatic\|manual\|replay`、result は `ok\|denied\|error`。端末と時刻は署名済みヘッダの author・created_at                     | `H_tag("job-history" ‖ jobId ‖ u64be(executionFence) ‖ responseEventId)`。処理 SW が応答 ID を計算した時点で complete/republish の**前**に候補を追記し、outcome の応答 fence と応答 ID の両方が一致した候補だけアプリに出す |
 | `decision`、`approve_session`、`restrict` | 既存の識別値と効果の規則に、下記の `permissionsV2` または `revoke_scope` を追加する                                                                                                                                           | 既存の一意タグを変えない。grant と接続は仮として記録し、grant は対応する完了した履歴候補が `ok` のときだけ確定する。connect は完了と `session_applied` の条件も必要                                                         |
 
 - `display` は `appName`（検証済み登録名、無ければクライアント鍵の表示用短縮）、`method`、署名なら `eventKind` と
@@ -999,7 +999,7 @@ sequenceDiagram
     許可の元 seq に確定する。確定した許可と元 seq は履歴表示の上限を理由に捨てない。
   - 稼働中 → pending・choice・対応候補と各元位置を追認用に持ち越す。閉鎖、選ばれた ID・fence の不一致 → その候補を
     破棄し、成立しない仮 grant は取り消す。照会エラーは未確定として再試行し、調査できる候補を無根拠に破棄しない。
-  - 候補の確定可能な最終期限 + 48 時間を過ぎて `outcome` が存在しない場合は照合不能とする。新しい端末は照合済み
+  - 候補の確定可能な最終期限（`jobDeadline`、待ち候補は `validUntilMax`）+ 48 時間を過ぎて `outcome` が存在しない場合は照合不能とする。新しい端末は照合済み
     checkpoint の要約、既存端末は自ら照合した保存値までを保証する。証拠のない履歴は表示せず、証拠のない仮 grant は
     有効にしない。保持期間内の通信障害・一時的な照会失敗は再試行する。
 - 履歴の初期値は checkpoint に収まる直近 24 時間の照合済み要約。容量が足りない場合は最古の履歴要約を外し、
@@ -1066,10 +1066,11 @@ sequenceDiagram
    の API（読む・書く・世代公開、outbound とセッション更新を含む）で `X-Rime-Protocol: 2` を送る。CORS でもこの
    ヘッダを許し、通常の端末認証・本文の署名は維持する。旧クライアント（ヘッダなし・旧版）は対象 API の処理前に
    `unavailable`。現役端末でも旧 SW にリースやデータを渡さない。認証済みの失効・アカウント管理の入口は維持する。
-3. 版 2 を確認した新端末だけが新しい書き手、受信ジョブの 10 秒リース、defer、authorize を使う。旧端末が残った場合は
-   アプリを更新してから再開する。最初の v2 レコードまたは v3 チェックポイントを受理する前で、新ジョブ・公開待ちを
-   停止／排出済みなら legacy に戻せる。以後は v1 書き手や解釈できないリリースに戻さない。事故時は仕事とログ追記を
-   一時停止し、v2/v3 を読めるバージョンで復旧する。ログ・失効・nonce の復元規則は維持する。
+3. 版 2 では新しい書き手、受信ジョブの 10 秒リース、defer、authorize を使う。旧端末はアプリを更新してから再開する。
+   サーバは暗号文の版が読めないため、shared モードで最初のログ追記または世代公開を受理するトランザクションで、主 DB に
+   後戻り不可の印を保存する。その印がなく、新ジョブと公開待ちを停止／排出済みの場合だけ legacy に戻せる。
+   印が付いた後の旧モード起動は拒否する。事故時は仕事とログ追記を一時停止し、v2/v3 を読めるバージョンで復旧する。
+   既存のログ・失効・nonce の復元規則を維持する。バックアップ復元で印が巻き戻り得る場合は shared のまま復元する。
 
 #### 4.4.6 セッションの Relay と終了（重要 5）
 
