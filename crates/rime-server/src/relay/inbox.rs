@@ -410,22 +410,14 @@ impl RequestState {
     };
     let account_budget = self.known_rate.share(&signer, now);
     let demand = self.known_demand.get_mut(&signer);
-    let (client_budget, client_has_share, can_borrow) = if let Some(clients) = demand {
+    let (client_budget, client_has_share) = if let Some(clients) = demand {
       clients.prune(now);
       let budget = clients.share(&author, account_budget);
-      (
-        budget,
-        clients.allows(&author, budget, 1, now),
-        clients.has_only(&author),
-      )
+      (budget, clients.allows(&author, budget, 1, now))
     } else {
-      (account_budget.split(1), true, false)
+      (account_budget.split(1), true)
     };
-    let login_shortfall = if can_borrow {
-      client_budget.burst_shortfall(LOGIN_BURST)
-    } else {
-      0
-    };
+    let login_shortfall = client_budget.burst_shortfall(LOGIN_BURST);
     if !self
       .known_rate
       .take_with_slack(signer, client_has_share, login_shortfall, now)
@@ -823,43 +815,77 @@ mod tests {
 
   #[tokio::test(start_paused = true)]
   async fn four_login_requests_fit_with_64_or_128_recently_active_known_accounts() {
+    for count in [64, 128] {
+      assert_login_bursts_fit(count, None).await;
+    }
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn four_login_requests_fit_while_another_client_of_the_same_signer_is_active() {
+    for count in [128, 64] {
+      let sibling = Keys::generate();
+      assert_login_bursts_fit(count, Some(&sibling)).await;
+    }
+  }
+
+  async fn assert_login_bursts_fit(count: usize, sibling: Option<&Keys>) {
     let config = RelayConfig::default();
     let timestamp = Timestamp::now();
     let ip = IpAddr::from([192, 0, 2, 1]);
-    for count in [64, 128] {
-      let accounts: Vec<_> = (0..count)
-        .map(|_| (Keys::generate().public_key(), Keys::generate()))
-        .collect();
-      let known = Known::new(accounts.iter().map(|(b, c)| (*b, c.public_key())));
-      let (sender, mut receiver) = mpsc::channel(64);
-      let inbox = Inbox::new(sender, &config, Some(Arc::new(known)));
-      let (signer, client) = &accounts[0];
-      for round in 0..20 {
-        for (b, c) in &accounts[1..] {
-          let event = request(c, *b, timestamp, &round.to_string());
-          inbox
-            .enqueue(&config, ip, *b, &event, RelayRef::BuiltIn)
-            .unwrap();
-          assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
-        }
-        let mut batch = Vec::new();
-        for index in 0..4 {
-          let event = request(client, *signer, timestamp, &format!("{round}/{index}"));
-          let admitted = inbox.enqueue(&config, ip, *signer, &event, RelayRef::BuiltIn);
-          assert_eq!(
-            admitted,
-            Ok(()),
-            "{count} accounts, round {round}, request {index}"
-          );
-          let admitted = receiver.try_recv().unwrap();
-          assert_eq!(admitted.event.id, event.id);
-          batch.push(admitted);
-        }
-        // Exercise the documented queue capacity while the first four
-        // requests are still being processed, then return their slots.
-        drop(batch);
-        tokio::time::advance(Duration::from_secs(1)).await;
+    let accounts: Vec<_> = (0..count)
+      .map(|_| (Keys::generate().public_key(), Keys::generate()))
+      .collect();
+    let (signer, client) = &accounts[0];
+    let known = Known::new(
+      accounts
+        .iter()
+        .map(|(b, c)| (*b, c.public_key()))
+        .chain(sibling.map(|c| (*signer, c.public_key()))),
+    );
+    let (sender, mut receiver) = mpsc::channel(64);
+    let inbox = Inbox::new(sender, &config, Some(Arc::new(known)));
+    for round in 0..20 {
+      for (b, c) in &accounts[1..] {
+        let event = request(c, *b, timestamp, &round.to_string());
+        inbox
+          .enqueue(&config, ip, *b, &event, RelayRef::BuiltIn)
+          .unwrap();
+        assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
       }
+      let steady = sibling.map(|c| request(c, *signer, timestamp, &format!("steady {round}")));
+      if let Some(event) = &steady
+        && round % 2 == 0
+      {
+        inbox
+          .enqueue(&config, ip, *signer, event, RelayRef::BuiltIn)
+          .unwrap();
+        assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+      }
+      let mut batch = Vec::new();
+      for index in 0..4 {
+        let event = request(client, *signer, timestamp, &format!("{round}/{index}"));
+        let admitted = inbox.enqueue(&config, ip, *signer, &event, RelayRef::BuiltIn);
+        assert_eq!(
+          admitted,
+          Ok(()),
+          "{count} accounts, round {round}, request {index}"
+        );
+        let admitted = receiver.try_recv().unwrap();
+        assert_eq!(admitted.event.id, event.id);
+        batch.push(admitted);
+      }
+      if let Some(event) = &steady
+        && round % 2 != 0
+      {
+        inbox
+          .enqueue(&config, ip, *signer, event, RelayRef::BuiltIn)
+          .unwrap();
+        assert_eq!(receiver.try_recv().unwrap().event.id, event.id);
+      }
+      // Exercise the documented queue capacity while the first four
+      // requests are still being processed, then return their slots.
+      drop(batch);
+      tokio::time::advance(Duration::from_secs(1)).await;
     }
   }
 

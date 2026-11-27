@@ -155,7 +155,7 @@ impl<K: Eq + Hash> Shares<K> {
       .take_credit(now, share.0, capacity);
   }
 
-  pub(super) fn has_only(&self, key: &K) -> bool {
+  fn has_only(&self, key: &K) -> bool {
     self.buckets.len() == 1 && self.buckets.contains_key(key)
   }
 
@@ -232,6 +232,8 @@ impl<K: Eq + Hash> FairRate<K> {
 
     let loan = Share::new(login_shortfall);
     if !client_has_share {
+      // All clients of this account share one loan limit. A loan does not
+      // spend the account's fair credit, which its other clients can still use.
       self.client_loans.prune(now);
       if self.groups.has_only(&key) || !self.client_loans.allows(&key, loan, 1, now) {
         return false;
