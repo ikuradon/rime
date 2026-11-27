@@ -11,7 +11,7 @@ import type {
   SessionBinding,
   SessionTarget,
 } from "./shared-types.ts";
-import type { CryptoMethod, PermissionsV2 } from "./types.ts";
+import type { CryptoMethod, PermissionsV2, RequestIdentity } from "./types.ts";
 
 const encoder = new TextEncoder();
 const cryptoMethods = new Set(["nip04_decrypt", "nip04_encrypt", "nip44_decrypt", "nip44_encrypt"]);
@@ -192,15 +192,20 @@ export function displayHash(display: ApprovalDisplay): string {
   return bytesToHex(sha256(encoder.encode(canonicalDisplay({ ...display }))));
 }
 
-function requestFields(x: Record<string, unknown>): boolean {
+export function isRequestIdentity(
+  x: Record<string, unknown>,
+): x is Record<string, unknown> & RequestIdentity {
   const id = x["requestId"];
   return (
     hex(x["client"]) &&
     hex(x["jobId"]) &&
     hex(x["requestHash"]) &&
-    safeText(id) &&
+    typeof id === "string" &&
     id.length > 0 &&
-    id.trim() === id &&
+    // Rust str::trim uses Unicode White_Space. U+200B and U+FEFF are valid
+    // format characters in this opaque identifier.
+    !/^\p{White_Space}|\p{White_Space}$/u.test(id) &&
+    !/[\p{Cc}\p{Cs}]/u.test(id) &&
     encoder.encode(id).length <= 256
   );
 }
@@ -223,7 +228,7 @@ export function isApprovalRecord(
     case "approval_pending":
       return (
         u64(approvalFence) &&
-        requestFields(x) &&
+        isRequestIdentity(x) &&
         isDisplay(display, version) &&
         displayHash(display) === x["displayHash"] &&
         hex(expiryResponseEventId) &&
@@ -237,7 +242,7 @@ export function isApprovalRecord(
     case "approval_choice":
       return (
         u64(approvalFence) &&
-        requestFields(x) &&
+        isRequestIdentity(x) &&
         hex(x["displayHash"]) &&
         u64(x["pendingSeq"]) &&
         x["pendingSeq"] > 0 &&

@@ -1,6 +1,6 @@
-// oxlint-disable eslint/max-lines-per-function -- multi-stage ledger expectations share their original decision
-import { assert, expect, test } from "vite-plus/test";
-import type { JobOutcome } from "@rime/api-types";
+// oxlint-disable eslint/max-lines, eslint/max-lines-per-function -- ledger cases share authenticated approval and outcome fixtures
+import { assert, expect, test, vi } from "vite-plus/test";
+import type { JobOutcome, JobStep, JobStepReply } from "@rime/api-types";
 import { ApiClient } from "../api/index.ts";
 import { reconcileForCheckpoint } from "../sync/reconcile.ts";
 import { displayHash } from "../sync/shared-wire.ts";
@@ -18,9 +18,17 @@ import {
   narrowedSinceDecision,
   type State,
 } from "../sync/state.ts";
-import type { PermissionSnapshot } from "../sync/types.ts";
+import type { LogDecision, PermissionSnapshot } from "../sync/types.ts";
 import { Jobs } from "./jobs.ts";
-import { matchShortPermit, mayRepublish, sharedChoice, sharedEffect } from "./shared-ledger.ts";
+import {
+  authorizeSharedEffect,
+  bindSharedRequest,
+  matchShortPermit,
+  mayRepublish,
+  sharedChoice,
+  sharedEffect,
+  type RetryIdentity,
+} from "./shared-ledger.ts";
 
 const jobId = "11".repeat(32);
 const nextId = "12".repeat(32);
@@ -107,6 +115,19 @@ const waiting: JobOutcome = {
 };
 const v3 = { version: 3, session } as const;
 const newSession = { version: 3, session: rotated } as const;
+const retryIdentity: RetryIdentity = {
+  jobId: nextId,
+  client,
+  requestId: "new",
+  signerKey: signer,
+  userKey: permit.userKey,
+  method: permit.method,
+  paramsHash: permit.paramsHash,
+  sessionKnown: true,
+  connectSecret: false,
+  clientGeneration: 5,
+  context: v3,
+};
 
 function setup(): State {
   const state = emptyState();
@@ -137,7 +158,10 @@ function snapshot(state: State, members = [author]): PermissionSnapshot {
 }
 
 function jobs(outcome: JobOutcome) {
-  const transport: typeof fetch = () => Promise.resolve(Response.json(outcome));
+  return jobsUsing(() => Promise.resolve(Response.json(outcome)));
+}
+
+function jobsUsing(transport: typeof fetch) {
   return new Jobs(
     new ApiClient(
       "https://rime.example",
@@ -148,6 +172,65 @@ function jobs(outcome: JobOutcome) {
     ),
   );
 }
+
+const lease = { lease_id: "ab".repeat(32), fence: 7 };
+
+function step(expected: JobStep, reply: JobStepReply, id: string) {
+  const request = vi.fn<typeof fetch>((input, init) => {
+    expect(input).toBe(`https://rime.example/v1/jobs/${id}/steps`);
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("x-rime-protocol")).toBe("2");
+    const body = init?.body;
+    assert(body instanceof Uint8Array);
+    expect(JSON.parse(new TextDecoder().decode(body))).toEqual(expected);
+    return Promise.resolve(Response.json(reply));
+  });
+  return { request, jobs: jobsUsing(request) };
+}
+
+test("bindSharedRequest sends the lease and tags and returns the selected owner and replay", async () => {
+  const tags = { request_key: client, request_digest: response };
+  const mock = step(
+    { step: "bind_request", lease, ...tags },
+    { step: "request_bound", owner_job_id: jobId, replay_event_id: response },
+    nextId,
+  );
+  await expect(bindSharedRequest(mock.jobs, nextId, lease, tags)).resolves.toEqual({
+    ownerJobId: jobId,
+    replayEventId: response,
+  });
+  expect(mock.request).toHaveBeenCalledOnce();
+});
+
+test("authorizeSharedEffect sends the verified head, member version and exclusive deadline", async () => {
+  const state = setup();
+  applyRecord(state, candidate, 4, 150, author, 3);
+  const matched = await matchShortPermit(snapshot(state), jobs(complete), retryIdentity, 399);
+  assert(matched.kind === "allow");
+  const retry = {
+    kind: "decision",
+    client,
+    jobId: nextId,
+    requestId: retryIdentity.requestId,
+    requestHash: response,
+    decision: { kind: "allow" },
+    sessionBinding: session,
+    onceSource: matched.source,
+  } as const;
+  applyRecord(state, retry, 5, 399, author, 3);
+  const verified = snapshot(state);
+  const mock = step(
+    { step: "authorize", lease, sync_head: verified.head, member_version: 2, valid_before: 400 },
+    { step: "authorized" },
+    nextId,
+  );
+  vi.spyOn(mock.jobs.api, "now").mockReturnValue(399);
+  await expect(authorizeSharedEffect(mock.jobs, retry, lease, verified, v3)).resolves.toEqual({
+    kind: "allow",
+    validBefore: 400,
+  });
+  expect(mock.request).toHaveBeenCalledOnce();
+});
 
 test("shared choice is bound to the wait, display, member and original L17 position", () => {
   const state = setup();
@@ -169,6 +252,10 @@ test("shared choice is bound to the wait, display, member and original L17 posit
   expect(sharedChoice(snapshot(state), wait, waiting, wait.displayHash, v3, 390)).toEqual({
     kind: "waiting",
   });
+  const newFence = { ...waiting, approval: { fence: 2, deadline: 390 } };
+  expect(sharedChoice(snapshot(state), wait, newFence, wait.displayHash, v3, 110)).toEqual({
+    kind: "reconfirm",
+  });
   applyRecord(
     state,
     { kind: "restrict", client, operationId: nextId, effect: { kind: "revoke" } },
@@ -185,19 +272,7 @@ test("shared choice is bound to the wait, display, member and original L17 posit
 test("same operation with a new ID uses the original exclusive expiry and established session", async () => {
   const state = setup();
   applyRecord(state, candidate, 4, 150, author, 3);
-  const request = {
-    jobId: nextId,
-    client,
-    requestId: "new",
-    signerKey: signer,
-    userKey: permit.userKey,
-    method: permit.method,
-    paramsHash: permit.paramsHash,
-    sessionKnown: true,
-    connectSecret: false,
-    clientGeneration: 5,
-    context: v3,
-  };
+  const request = retryIdentity;
   await expect(matchShortPermit(snapshot(state), jobs(waiting), request, 200)).resolves.toEqual({
     kind: "wait",
   });
@@ -235,6 +310,138 @@ test("same operation with a new ID uses the original exclusive expiry and establ
   const later = { ...complete, job_id: nextId };
   expect(mayRepublish(later, response, snapshot(state), retry, newSession)).toBe(false);
   expect(mayRepublish(later, response, snapshot(state), retry, v3)).toBe(true);
+});
+
+test.each([
+  ["paramsHash", response],
+  ["method", "ping"],
+  ["client", response],
+  ["signerKey", response],
+  ["userKey", response],
+  ["requestId", wait.requestId],
+  ["jobId", wait.jobId],
+] satisfies [keyof RetryIdentity, string][])(
+  "a different retry %s cannot borrow approval",
+  async (field, value) => {
+    const state = setup();
+    applyRecord(state, candidate, 4, 150, author, 3);
+    await expect(
+      matchShortPermit(snapshot(state), jobs(complete), { ...retryIdentity, [field]: value }, 200),
+    ).resolves.toEqual({ kind: "ordinary" });
+  },
+);
+
+test.each([
+  { label: "error", record: { ...candidate, result: "error" } },
+  { label: "denied", record: { ...candidate, result: "denied" } },
+  { label: "approval_pending", record: wait },
+] as const)("a $label history cannot authorize a new request", async ({ record }) => {
+  const state = setup();
+  assert(state.shared !== undefined);
+  state.shared.history.set(jobId, {
+    record,
+    author,
+    originSeq: 4,
+    createdAt: 150,
+    occurredAt: 150,
+    sessionApplied: false,
+  });
+  await expect(
+    matchShortPermit(snapshot(state), jobs(complete), retryIdentity, 200),
+  ).resolves.toEqual({ kind: "ordinary" });
+});
+
+function connectSetup(consumeSecret: boolean): State {
+  const state = emptyState();
+  const sessionBinding = { kind: "begin", signerKey: signer, client, baseGeneration: 4 } as const;
+  const connectDisplay = { method: "connect", appName: "app" };
+  const digest = displayHash(connectDisplay);
+  applyRecord(
+    state,
+    { ...wait, sessionBinding, display: connectDisplay, displayHash: digest },
+    1,
+    90,
+    author,
+    3,
+  );
+  applyRecord(state, { ...choice, sessionBinding, displayHash: digest }, 2, 100, author, 3);
+  applyRecord(
+    state,
+    { ...permit, sessionBinding, method: "connect", clientGenerationAtClaim: 4 },
+    3,
+    101,
+    author,
+    3,
+  );
+  const secret = "da".repeat(32);
+  applyRecord(state, { kind: "issue_secret", secret }, 4, 110, author, 3);
+  applyRecord(
+    state,
+    {
+      kind: "decision",
+      jobId,
+      client,
+      requestId: wait.requestId,
+      requestHash: wait.requestHash,
+      sessionBinding,
+      decision: { kind: "allow" },
+      effect: { kind: "connect", permissionsV2: { signKinds: [], crypto: [] } },
+      ...(consumeSecret ? { consumeSecret: secret } : {}),
+    },
+    5,
+    120,
+    author,
+    3,
+  );
+  applyRecord(state, { ...candidate, display: connectDisplay }, 6, 150, author, 3);
+  return state;
+}
+
+test.each([
+  {
+    label: "confirmed session and consumed secret",
+    sessionApplied: true,
+    consumed: true,
+    result: "allow",
+  },
+  { label: "session unapplied", sessionApplied: false, consumed: true, result: "ordinary" },
+  { label: "secret unconsumed", sessionApplied: true, consumed: false, result: "ordinary" },
+])("connect retry checks $label", async ({ sessionApplied, consumed, result }) => {
+  await expect(
+    matchShortPermit(
+      snapshot(connectSetup(consumed)),
+      jobs({ ...complete, session_applied: sessionApplied }),
+      { ...retryIdentity, method: "connect", connectSecret: true },
+      200,
+    ),
+  ).resolves.toMatchObject({ kind: result });
+});
+
+type Decision = Extract<LogDecision, { kind: "decision" }>;
+
+test.each([
+  { label: "the same decision twice", changed: {}, previous: 1 },
+  { label: "a different request ID", changed: { requestId: "new" }, previous: 0 },
+  { label: "a different job ID", changed: { jobId: nextId }, previous: 0 },
+])("a shared choice cannot authorize $label", ({ changed, previous }) => {
+  const state = setup();
+  const result = sharedChoice(snapshot(state), wait, waiting, wait.displayHash, v3, 110);
+  assert(result.kind === "ready");
+  const original: Decision = {
+    kind: "decision",
+    jobId,
+    client,
+    requestId: wait.requestId,
+    requestHash: wait.requestHash,
+    approvalSource: result.source,
+    sessionBinding: session,
+    decision: { kind: "allow" },
+  };
+  for (let index = 0; index < previous; index += 1) applyRecord(state, original, 4, 110, author, 3);
+  expect(() => {
+    applyRecord(state, { ...original, ...changed }, 5, 111, author, 3);
+  }).toThrow("invalid permission log");
+  expect(state.requests.size).toBe(previous);
 });
 
 test("rotation distinguishes the selected outcome and preserves L17 over a late grant", async () => {

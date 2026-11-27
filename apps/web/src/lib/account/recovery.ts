@@ -114,6 +114,7 @@ export class RecoveryBrowser {
       key,
       accountId: identity.accountId,
       anchor: identity.anchor,
+      signerKey: identity.signer.groupKey,
     };
     return { log, kitKey: identity.senderKey };
   }

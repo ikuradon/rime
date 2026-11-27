@@ -84,7 +84,10 @@ export async function exportRecovery(
   }
 }
 
-export function restore(capsule: RecoveryCapsule): NonNullable<LocalLog["state"]> {
+export function restore(
+  capsule: RecoveryCapsule,
+  signerKey?: string,
+): NonNullable<LocalLog["state"]> {
   return readCheckpoint(
     {
       state: capsule.state.slice(),
@@ -102,6 +105,7 @@ export function restore(capsule: RecoveryCapsule): NonNullable<LocalLog["state"]
       },
     },
     capsule.head,
+    signerKey,
   );
 }
 
@@ -116,7 +120,7 @@ export async function stageRecoveredLog(
   const row = firstLocalLog(wasm, options.anchor);
   await readLatest(options, row, 0, capsule.head);
   invariant(row.epoch > 0);
-  restore(capsule);
+  restore(capsule, options.signerKey);
   verifyGrant(options, row, capsule.grant);
   await new LogStore(scope(options)).stageRecovery(capsule);
 }

@@ -1,6 +1,6 @@
 import { isRecord } from "../api/error.ts";
 import type { Nip46Method, Permissions } from "../policy/index.ts";
-import type { LogDecision, Narrowing, RequestIdentity, Widening } from "./types.ts";
+import type { LogDecision, Narrowing, Widening } from "./types.ts";
 import type { LogVersion } from "./wire.ts";
 import {
   hex,
@@ -9,6 +9,7 @@ import {
   isCryptoMethod,
   isOnceSource,
   isPermissionsV2,
+  isRequestIdentity,
   isSessionBinding,
   isSessionTarget,
   kind,
@@ -16,8 +17,6 @@ import {
   only,
   u64,
 } from "./shared-wire.ts";
-
-const encoder = new TextEncoder();
 
 const methods = {
   connect: true,
@@ -92,18 +91,6 @@ function isWidening(x: unknown, version: LogVersion): x is Widening {
   );
 }
 
-function isRequest(x: Record<string, unknown>): x is Record<string, unknown> & RequestIdentity {
-  const id = x["requestId"];
-  return (
-    hex(x["client"]) &&
-    hex(x["jobId"]) &&
-    hex(x["requestHash"]) &&
-    typeof id === "string" &&
-    encoder.encode(id).length <= 256 &&
-    id.length > 0
-  );
-}
-
 // oxlint-disable-next-line eslint/max-lines-per-function -- exhaustive validation of versioned decision variants
 export function isDecision(x: unknown, version: LogVersion = 1): x is LogDecision {
   if (!isRecord(x)) return false;
@@ -114,7 +101,10 @@ export function isDecision(x: unknown, version: LogVersion = 1): x is LogDecisio
       // The legacy inherited-request writer spreads its decision into retry.
       // Only the retry identity and predecessor participate in the fold.
       return (
-        version === 1 && isRequest(x) && hex(x["previousJobId"]) && x["previousJobId"] !== x.jobId
+        version === 1 &&
+        isRequestIdentity(x) &&
+        hex(x["previousJobId"]) &&
+        x["previousJobId"] !== x.jobId
       );
     case "confirm":
       return (
@@ -233,7 +223,7 @@ function validSources(x: Record<string, unknown>, version: LogVersion): boolean 
 }
 
 function isRequestDecision(x: Record<string, unknown>, version: LogVersion): boolean {
-  if (!isRequest(x)) return false;
+  if (!isRequestIdentity(x)) return false;
   const decision = x["decision"];
   const effect = x["effect"];
   const secret = x["consumeSecret"];

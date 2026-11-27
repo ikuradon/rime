@@ -51,7 +51,7 @@ export async function publishMembership(
   await readLatest(options, row, 0);
   let grant: Uint8Array | undefined;
   if (capsule && sameHead(row.head, capsule.head) && row.state === undefined) {
-    row.state = restore(capsule);
+    row.state = restore(capsule, options.signerKey);
     grant = capsule.grant;
   }
   invariant(row.state !== undefined);

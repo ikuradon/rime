@@ -3,11 +3,13 @@ import { assert, expect, test } from "vite-plus/test";
 import { sessionFor } from "../signer/shared-ledger.ts";
 import { checkpointState, readCheckpoint } from "./checkpoint.ts";
 import { sessionKey } from "./policy-record.ts";
+import { displayHash } from "./shared-wire.ts";
 import { applyRecord, emptyState } from "./state.ts";
 import type { LogDecision, PermissionSnapshot } from "./types.ts";
 import {
   encode,
   encodeLogRecord,
+  isLogRecord,
   readLogRecord,
   readVersionedLogRecord,
   updateRequired,
@@ -67,7 +69,7 @@ test("reads unversioned v1 and v2, rejects unknown kinds and duplicate JSON keys
   ).toThrow("invalid permission log");
 });
 
-test("v3 settings approval requires B and rejects disagreement with verified B", () => {
+test("v3 settings approval requires B and compares it with the supplied verified key", () => {
   expect(readVersionedLogRecord(encodeLogRecord(approval, 3), b)).toEqual({
     record: approval,
     version: 3,
@@ -81,6 +83,60 @@ test("v3 settings approval requires B and rejects disagreement with verified B",
     "invalid permission log",
   );
   expect(readLogRecord(encodeLogRecord(legacy, 2))).toEqual(legacy);
+});
+
+test("v4 provisional settings approval checks verified B while a kit uses the encrypted value", () => {
+  const base = { seq: 1, hash: "12".repeat(32) };
+  function checkpoint() {
+    return {
+      state: checkpointState(emptyState(), [], 4),
+      provisionalCount: 1,
+      provisionalAt: () => ({
+        originSeq: 1n,
+        jobId: op,
+        content: encodeLogRecord(approval, 3),
+        free() {},
+      }),
+    };
+  }
+  expect(readCheckpoint(checkpoint(), base, b).pending.get(op)?.record).toEqual(approval);
+  expect(() => readCheckpoint(checkpoint(), base, newB)).toThrow("invalid permission log");
+  expect(readCheckpoint(checkpoint(), base).pending.get(op)?.record).toEqual(approval);
+});
+
+test.each([
+  { label: "zero-width format characters", requestId: "\uFEFFprefix\u200B", valid: true },
+  { label: "256 UTF-8 bytes", requestId: "é".repeat(128), valid: true },
+  { label: "over 256 UTF-8 bytes", requestId: "é".repeat(129), valid: false },
+  { label: "Unicode whitespace at the edge", requestId: "\u00A0id", valid: false },
+  { label: "an embedded control", requestId: "id\u0085inside", valid: false },
+  { label: "an empty ID", requestId: "", valid: false },
+])("automatic decisions and confirmation requests agree on $label", ({ requestId, valid }) => {
+  const identity = { jobId: op, client: c, requestId, requestHash: logoutId };
+  const display = { appName: "app", method: "ping" };
+  const digest = displayHash(display);
+  const decision = { kind: "decision", ...identity, decision: { kind: "allow" } } as const;
+  const pending = {
+    kind: "approval_pending",
+    ...identity,
+    approvalFence: 1,
+    display,
+    displayHash: digest,
+    expiryResponseEventId: op,
+    validUntilMax: 500,
+  } as const;
+  const choice = {
+    kind: "approval_choice",
+    ...identity,
+    approvalFence: 1,
+    displayHash: digest,
+    pendingSeq: 1,
+    pendingAuthor: author,
+    action: "once",
+  } as const;
+  for (const record of [decision, pending, choice]) {
+    expect(isLogRecord(record, 2)).toBe(valid);
+  }
 });
 
 test("v3 settings reapproval activates its original B and retains old-B logout through v4", () => {

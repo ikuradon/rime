@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies -- share the same signed claim and Wasm fixtures across request rejection cases
 import type { JobClaim, UserSignature } from "@rime/api-types";
 import { expect, test, vi } from "vite-plus/test";
 import { ApiClient } from "../api/index.ts";
@@ -8,6 +9,7 @@ import { Signer, type SignerWasm } from "./index.ts";
 import { Jobs } from "./jobs.ts";
 import { authorize, type DecisionRecord } from "./ledger.ts";
 import { perform } from "./methods.ts";
+import { decodeSharedRequest, NoReply } from "./request.ts";
 
 const client = hex(1);
 const signerKey = hex(2);
@@ -78,6 +80,41 @@ function fakeLog() {
     rotateEpoch: mockNever(),
   } satisfies PermissionLog;
 }
+
+test("decodeSharedRequest binds the exact envelope and hashes the wire method and params", () => {
+  const job = claim();
+  const wasm = fakeWasm(job);
+  const plain = ' { "params": ["snow 雪", "line\\n"], "id": "r", "method": "future" } ';
+  const binding = { request_key: hex(11), request_digest: hex(12) };
+  const responseBinding = vi.fn<
+    (account: string, signer: string, peer: string, text: string) => typeof binding
+  >(() => binding);
+  const key = { purpose: "signer", responseBinding, free() {} } as const;
+  const parseNip46Request = vi.fn<SignerWasm["parseNip46Request"]>(() => ({
+    id: "r",
+    method: "unsupported",
+  }));
+  const context = {
+    accountId,
+    userKey,
+    signerKey,
+    wasm: { ...wasm, nip44DecryptNip46: () => plain, parseNip46Request },
+  };
+  const result = decodeSharedRequest(context, job, key);
+  expect(responseBinding).toHaveBeenCalledExactlyOnceWith(accountId, signerKey, client, plain);
+  expect(parseNip46Request).toHaveBeenCalledExactlyOnceWith(plain, userKey);
+  expect(result).toEqual({
+    binding,
+    identity: { client, requestId: "r", requestHash: binding.request_digest, jobId },
+    parsed: { id: "r", request: { id: "r", method: "unsupported" } },
+    paramsHash: "e751108716438d2e1dea516833f597e3355b1230905158215da2e562c387485d",
+  });
+  responseBinding.mockImplementationOnce(() => {
+    throw new Error("invalid binding envelope");
+  });
+  expect(() => decodeSharedRequest(context, job, key)).toThrow(NoReply);
+  expect(parseNip46Request).toHaveBeenCalledOnce();
+});
 
 function mockApi(transport: typeof fetch): ApiClient {
   return new ApiClient(

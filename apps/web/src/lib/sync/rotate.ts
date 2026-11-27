@@ -12,6 +12,7 @@ import { Jobs } from "../signer/jobs.ts";
 import {
   checkpointBudget,
   checkpointFixedBytes,
+  checkpointMemberBytes,
   fitCheckpoint,
   provisionalFixedBytes,
 } from "./checkpoint-capacity.ts";
@@ -135,7 +136,8 @@ function sealCandidate(
   let passed = false;
   try {
     const requests = carriedRequests(state, draft.created_at);
-    let budget = checkpointBudget - checkpointFixedBytes - draft.members.length * 32;
+    let budget =
+      checkpointBudget - checkpointFixedBytes - draft.members.length * checkpointMemberBytes;
     for (const { originSeq, record, version } of state.pending.values()) {
       const bytes = encodeLogRecord(
         record.kind === "decision" ? withoutSecret(record) : record,

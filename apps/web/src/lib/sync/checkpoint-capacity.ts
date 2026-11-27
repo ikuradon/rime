@@ -5,6 +5,7 @@ import { invariant } from "./wire.ts";
 // rime-core sync::body_len allows 4 MiB including both inner envelope lists.
 export const checkpointBudget = 4 * 1024 * 1024;
 export const checkpointFixedBytes = 66;
+export const checkpointMemberBytes = 32;
 export const provisionalFixedBytes = 42;
 
 export function fitCheckpoint(

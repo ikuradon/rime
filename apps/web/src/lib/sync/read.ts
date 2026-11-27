@@ -25,6 +25,8 @@ export interface Reader {
   key: DeviceKey;
   accountId: string;
   wasm: SyncWasm;
+  /** Account's verified B key, when this reader has an activated identity. */
+  signerKey?: string;
 }
 
 export function firstLocalLog(wasm: SyncWasm, bytes: Uint8Array): LocalLog {
@@ -77,10 +79,20 @@ export async function readLatest(
     if (row.head.seq === advertised.seq) {
       invariant(sameHead(row.head, advertised) && row.head.seq >= minimumSeq);
       if (expectedHead && !sameHead(row.head, expectedHead)) throw new StaleRecoveryHead();
+      verifyPendingSigner(row, reader.signerKey);
       return;
     }
     invariant(page.records.length > 0);
     /* oxlint-enable eslint/no-await-in-loop */
+  }
+}
+
+function verifyPendingSigner(row: LocalLog, signerKey: string | undefined): void {
+  if (signerKey === undefined) return;
+  // Check unresolved approvals cached by a reader that did not have B.
+  for (const { record, version } of row.state?.pending.values() ?? []) {
+    if (version === 3 && record.kind === "approve_session")
+      invariant(record.signerKey === signerKey);
   }
 }
 
@@ -132,7 +144,7 @@ function readRecord(
 }
 
 function openOrdinary(
-  { wasm, key, accountId }: Reader,
+  { wasm, key, accountId, signerKey }: Reader,
   row: LocalLog,
   record: Extract<SyncEntry, { kind: "record" }>["record"],
   head: SyncHead,
@@ -143,7 +155,7 @@ function openOrdinary(
   try {
     const opened = wasm.openRecord(keys, row.head, members, record);
     try {
-      const { record: plain, version } = readVersionedLogRecord(opened.plaintext);
+      const { record: plain, version } = readVersionedLogRecord(opened.plaintext, signerKey);
       invariant(sameHead(opened.head, head));
       const tags = recordTags(keys, plain);
       invariant(equalTags(tags, record.header.unique_tags));
@@ -251,13 +263,13 @@ async function fetchCheckpoint(
 }
 
 function applyCheckpoint(
-  { wasm, key, accountId }: Reader,
+  { wasm, key, accountId, signerKey }: Reader,
   row: LocalLog,
   { header, info }: Checkpoint,
   wrap: NonNullable<LocalLog["wrap"]>,
   opened: OpenedCheckpoint,
 ): void {
-  const state = readCheckpoint(opened, info.base);
+  const state = readCheckpoint(opened, info.base, signerKey);
   const keys = wasm.openWrap(key, accountId, wrap);
   try {
     const requests = carriedIndex(keys, state.requests.values());

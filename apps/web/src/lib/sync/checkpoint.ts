@@ -58,6 +58,7 @@ export function checkpointState(
 export function readCheckpoint(
   opened: Pick<OpenedCheckpoint, "state" | "provisionalCount" | "provisionalAt">,
   base: SyncHead,
+  signerKey?: string,
 ): State {
   const raw = decode(opened.state);
   invariant(isRecord(raw) && u64(raw["version"]));
@@ -89,7 +90,7 @@ export function readCheckpoint(
   if (version >= 3)
     state.shared = readSharedCheckpoint(raw["shared"], base.seq, version === 3 ? 2 : 3);
   else invariant(raw["shared"] === undefined);
-  readProvisional(state, opened, base.seq, version);
+  readProvisional(state, opened, base.seq, version, signerKey);
   return state;
 }
 
@@ -98,6 +99,7 @@ function readProvisional(
   opened: Pick<OpenedCheckpoint, "provisionalCount" | "provisionalAt">,
   baseSeq: number,
   checkpointVersion: number,
+  signerKey?: string,
 ): void {
   const positions = new Set<number>();
   for (let i = 0; i < opened.provisionalCount; i += 1) {
@@ -105,7 +107,7 @@ function readProvisional(
     invariant(piece !== undefined);
     try {
       const originSeq = Number(piece.originSeq);
-      const { record, version } = readVersionedLogRecord(piece.content);
+      const { record, version } = readVersionedLogRecord(piece.content, signerKey);
       invariant(
         u64(originSeq) &&
           originSeq > 0 &&
