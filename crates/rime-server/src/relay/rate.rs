@@ -91,6 +91,7 @@ pub(super) struct FairRate<K> {
   shared_rate: u32,
   protected_rate: u32,
   groups: Shares<K>,
+  ceilings: Shares<K>,
 }
 
 /// Equal token-bucket shares among groups with a recent admission.
@@ -148,6 +149,25 @@ impl<K: Eq + Hash> Shares<K> {
       .or_insert_with(|| TokenBucket::with_credit(now, capacity))
       .take_credit(now, share.0, capacity);
   }
+
+  pub(super) fn available_tokens(&self, key: &K, share: Share, now: Instant) -> u128 {
+    let capacity = share.capacity(1);
+    self
+      .buckets
+      .get(key)
+      .map_or(capacity, |bucket| bucket.credit_at(now, share.0, capacity))
+      / TOKEN
+  }
+
+  pub(super) fn claimed_tokens(&self, share: Share, except: Option<&K>, now: Instant) -> u128 {
+    let capacity = share.capacity(1);
+    self
+      .buckets
+      .iter()
+      .filter(|(key, bucket)| except != Some(*key) && active(bucket, now))
+      .map(|(_, bucket)| bucket.credit_at(now, share.0, capacity) / TOKEN)
+      .sum()
+  }
 }
 
 fn active(bucket: &TokenBucket, now: Instant) -> bool {
@@ -164,12 +184,17 @@ impl<K: Eq + Hash> FairRate<K> {
       shared: TokenBucket::new(now, shared_rate),
       protected: TokenBucket::new(now, protected_rate),
       groups: Shares::new(now),
+      ceilings: Shares::new(now),
     }
   }
 
   pub(super) fn share(&mut self, key: &K, now: Instant) -> Share {
     self.groups.prune(now);
     self.groups.share(key, Share::new(self.shared_rate))
+  }
+
+  pub(super) fn available_tokens(&self, key: &K, share: Share, now: Instant) -> u128 {
+    self.groups.available_tokens(key, share, now)
   }
 
   pub(super) fn take(&mut self, key: K, now: Instant) -> bool {
@@ -186,6 +211,36 @@ impl<K: Eq + Hash> FairRate<K> {
       return true;
     }
     false
+  }
+
+  pub(super) fn take_with_slack(&mut self, key: K, client_has_share: bool, now: Instant) -> bool
+  where
+    K: Copy,
+  {
+    self.ceilings.prune(now);
+    let ceiling = Share::new(self.shared_rate).split(2);
+    if !self.ceilings.allows(&key, ceiling, 1, now) {
+      return false;
+    }
+    if client_has_share && self.take(key, now) {
+      self.ceilings.charge(key, ceiling, 1, now);
+      return true;
+    }
+
+    // Lend the shared tokens that other admissions cannot currently claim
+    // through an active group's share. New groups have a separate reserve.
+    let capacity = u128::from(self.shared_rate) * TOKEN;
+    let rate = self.share(&key, now);
+    let claimed = self.groups.claimed_tokens(rate, None, now);
+    if self.shared.credit_at(now, capacity, capacity) / TOKEN <= claimed {
+      return false;
+    }
+    self.shared.take(now, self.shared_rate);
+    self.ceilings.charge(key, ceiling, 1, now);
+    if client_has_share {
+      self.groups.charge(key, rate, 1, now);
+    }
+    true
   }
 }
 

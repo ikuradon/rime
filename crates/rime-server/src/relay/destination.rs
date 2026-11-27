@@ -1,4 +1,8 @@
-use std::{collections::HashSet, net::SocketAddr, time::Duration};
+use std::{
+  collections::{HashMap, HashSet},
+  net::SocketAddr,
+  time::Duration,
+};
 
 use futures_util::future::join_all;
 use rime_api::MAX_PREPARE_RELAYS;
@@ -10,7 +14,7 @@ use crate::net::{is_public, resolve_host};
 /// Address rules shared by job preparation and the external relay pool.
 #[derive(Clone, Debug, Default)]
 pub struct RelayDestinationPolicy {
-  allow: HashSet<String>,
+  allow: HashMap<u16, HashSet<String>>,
   public: bool,
 }
 
@@ -28,24 +32,33 @@ pub struct TooManyRelays;
 
 impl RelayDestinationPolicy {
   /// Allows exact hosts and subdomain patterns such as `*.example.com`.
+  /// Entries default to port 443 and may specify another port explicitly.
   pub fn new(allow: impl IntoIterator<Item = impl AsRef<str>>, public: bool) -> Self {
-    Self {
-      allow: allow
-        .into_iter()
-        .filter_map(|entry| {
-          let entry = entry.as_ref().trim();
-          let (prefix, host) = entry
-            .strip_prefix("*.")
-            .map_or(("", entry), |host| ("*.", host));
-          let host = Host::parse(host.trim_end_matches('.')).ok()?;
-          if !prefix.is_empty() && !matches!(host, Host::Domain(_)) {
-            return None;
-          }
-          Some(format!("{prefix}{host}"))
-        })
-        .collect(),
+    let mut policy = Self {
+      allow: HashMap::new(),
       public,
+    };
+    for entry in allow {
+      let entry = entry.as_ref().trim();
+      let (prefix, authority) = entry
+        .strip_prefix("*.")
+        .map_or(("", entry), |host| ("*.", host));
+      if authority.contains(['/', '?', '#']) {
+        continue;
+      }
+      if let Some(url) =
+        normalize_url(&format!("wss://{authority}")).and_then(|url| Url::parse(&url).ok())
+        && let Some(host) = url.host()
+        && (prefix.is_empty() || matches!(host, Host::Domain(_)))
+      {
+        policy
+          .allow
+          .entry(url.port().unwrap_or(443))
+          .or_default()
+          .insert(format!("{prefix}{host}"));
+      }
     }
+    policy
   }
 
   /// Reads the comma-separated `RIME_RELAY_ALLOW` patterns and `RIME_RELAY_PUBLIC=1`.
@@ -84,37 +97,50 @@ impl RelayDestinationPolicy {
   pub(super) fn allows_candidate(&self, candidate: &str) -> bool {
     Url::parse(candidate)
       .ok()
-      .and_then(|url| url.host().map(|host| self.allows_host(&host)))
+      .filter(|url| url.scheme() == "wss")
+      .and_then(|url| {
+        url
+          .host()
+          .map(|host| self.allows_host(&host, url.port().unwrap_or(443)))
+      })
       .unwrap_or(false)
   }
 
-  fn allows_host(&self, host: &Host<&str>) -> bool {
-    self.explicitly_allowed(host) || self.public && matches!(host, Host::Domain(_))
+  fn allows_host(&self, host: &Host<&str>, port: u16) -> bool {
+    self.explicitly_allowed(host, port)
+      || self.public && port == 443 && matches!(host, Host::Domain(_))
   }
 
-  fn explicitly_allowed(&self, host: &Host<&str>) -> bool {
+  fn explicitly_allowed(&self, host: &Host<&str>, port: u16) -> bool {
+    let Some(allow) = self.allow.get(&port) else {
+      return false;
+    };
     match host {
       Host::Domain(host) => {
-        self.allow.contains(*host)
+        allow.contains(*host)
           || host
             .match_indices('.')
-            .any(|(index, _)| self.allow.contains(&format!("*{}", &host[index..])))
+            .any(|(index, _)| allow.contains(&format!("*{}", &host[index..])))
       }
-      _ => self.allow.contains(&host.to_string()),
+      _ => allow.contains(&host.to_string()),
     }
   }
 
   pub(super) async fn addresses(&self, candidate: &str) -> anyhow::Result<Vec<SocketAddr>> {
     let url = Url::parse(candidate)?;
+    anyhow::ensure!(url.scheme() == "wss", "relay scheme is disallowed");
     let host = url
       .host()
       .ok_or_else(|| anyhow::anyhow!("missing relay host"))?;
-    anyhow::ensure!(self.allows_host(&host), "relay host is disallowed");
     let port = url.port_or_known_default().unwrap_or(443);
+    anyhow::ensure!(
+      self.allows_host(&host, port),
+      "relay host or port is disallowed"
+    );
     let addresses = resolve_host(host.clone(), port).await?;
     anyhow::ensure!(!addresses.is_empty(), "relay host did not resolve");
     anyhow::ensure!(
-      self.explicitly_allowed(&host) || addresses.iter().all(|addr| is_public(addr.ip())),
+      self.explicitly_allowed(&host, port) || addresses.iter().all(|addr| is_public(addr.ip())),
       "relay host resolved to a non-public address"
     );
     Ok(addresses)
@@ -251,6 +277,10 @@ mod tests {
       "100.100.100.200",
       "169.254.169.254",
       "168.63.129.16",
+      "192.31.196.255",
+      "192.175.48.0",
+      "192.52.193.1",
+      "::ffff:192.175.48.1",
       "224.0.0.1",
       "0.0.0.0",
       "::",
@@ -265,8 +295,52 @@ mod tests {
     ] {
       assert!(!is_public(ip.parse().unwrap()), "{ip}");
     }
-    for ip in ["8.8.8.8", "1.1.1.1", "2001:4860::8888", "2606:4700::1111"] {
+    for ip in [
+      "8.8.8.8",
+      "1.1.1.1",
+      "192.31.197.1",
+      "192.175.49.1",
+      "192.52.194.1",
+      "2001:4860::8888",
+      "2606:4700::1111",
+    ] {
       assert!(is_public(ip.parse().unwrap()), "{ip}");
     }
+  }
+
+  #[tokio::test]
+  async fn nonstandard_ports_require_an_explicit_host_and_port_before_dns() {
+    let policy = RelayDestinationPolicy::new(
+      [
+        "localhost",
+        "127.0.0.1:8443",
+        "*.example.test:9443",
+        "[::1]:7443",
+      ],
+      true,
+    );
+    assert!(policy.allows_candidate("wss://public.test"));
+    for denied in [
+      "wss://localhost:6379",
+      "wss://public.test:22",
+      "wss://127.0.0.1",
+      "wss://example.test:9443",
+    ] {
+      assert!(!policy.allows_candidate(denied));
+      assert_eq!(
+        policy.addresses(denied).await.unwrap_err().to_string(),
+        "relay host or port is disallowed"
+      );
+    }
+    assert!(policy.allows_candidate("wss://a.example.test:9443"));
+    let candidates = [
+      "wss://127.0.0.1:8443",
+      "wss://[::1]:7443",
+      "wss://localhost:22",
+    ]
+    .map(str::to_owned);
+    let prepared = policy.prepare_relays(&candidates).await.unwrap();
+    assert_eq!(prepared.allowed, candidates[..2]);
+    assert_eq!(prepared.rejected, candidates[2..]);
   }
 }
