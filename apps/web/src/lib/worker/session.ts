@@ -23,6 +23,7 @@ function sessionOf(
     key,
     abortableFetch(hooks.signal, rt.transport),
     rt.requestOrigin ?? rt.origin,
+    hooks.jobId,
   );
   const { wasm, db } = rt;
   const log = openPermissionLog({ wasm, accountId, key, db, anchor: identity.anchor, api });
@@ -52,19 +53,27 @@ function sessionOf(
   };
 }
 
-/** サーバの時刻を（まだなら）取って SW の時計を補正する。取れなければ false（端末の時計だけで期限切れと決めない）。 */
+/** 時刻の取得の上限（これを過ぎたら補正なしで進む）。 */
+const CLOCK_TIMEOUT_MS = 3000;
+
+/**
+ * サーバの時刻を（まだなら）短い上限内で取って SW の時計を補正する。取れなければ false。
+ * false のときは端末の時計だけで有効な claim を中断しない（期限の最終判断はサーバのリースと締め切り）。
+ */
 export function syncClock(origin: string, clock: ServerClock): () => Promise<boolean> {
   return async () => {
     if (clock.known) return true;
     try {
       const rt = await runtime(origin);
-      await new ClockedApi(
+      const transport = abortableFetch(AbortSignal.timeout(CLOCK_TIMEOUT_MS), rt.transport);
+      const api = new ClockedApi(
         clock,
         rt.origin,
         undefined,
-        undefined,
+        transport,
         rt.requestOrigin ?? rt.origin,
-      ).server();
+      );
+      await api.server();
     } catch {
       return false;
     }

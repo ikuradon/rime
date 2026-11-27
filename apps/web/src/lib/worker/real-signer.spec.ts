@@ -20,13 +20,14 @@ function failing(status: number, code: string): typeof fetch {
 }
 
 /** 実 Signer を、claim が失敗する fake の通信につなぐ（claim に失敗するので wasm・ログは使われない）。 */
-function realSigner(transport: typeof fetch, clock: ServerClock) {
+function realSigner(transport: typeof fetch, clock: ServerClock, watching = jobId) {
   const api = new ClockedApi(
     clock,
     origin,
     { publicKey: hex(11), signRequest: () => "test authorization" },
     transport,
     origin,
+    watching,
   );
   const db = tab(freshFactory());
   const signer = new Signer({
@@ -83,6 +84,36 @@ describe("T7/T14 with the real Signer: the server says the job is over", () => {
       expect(env.closed).toEqual([]);
     },
   );
+});
+
+describe("T6 with the real ClockedApi: another job's outcome is not a reason to close this job (L19)", () => {
+  it("a 404 for job B's outcome while processing job A leaves A released", async () => {
+    const clock = new ServerClock();
+    clock.set(1000, Date.now());
+    const other = hex(6);
+    const real = realSigner(failing(404, "not_found"), clock, jobId);
+    const env = setup({
+      session: () => ({
+        handlePush: async () => {
+          await real.api.request("GET", `/v1/jobs/${other}/outcome`).catch(() => {});
+          return { kind: "ignored" };
+        },
+        jobEnded: () => real.api.jobEnded,
+      }),
+    });
+    await env.handler.handle(message);
+    expect(real.api.jobEnded).toBe(false);
+    expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
+    expect(env.closed).toEqual([]);
+  });
+
+  it("A's own not_found / job_closed still counts", async () => {
+    const clock = new ServerClock();
+    clock.set(1000, Date.now());
+    const real = realSigner(failing(404, "not_found"), clock, jobId);
+    await real.api.request("POST", `/v1/jobs/${jobId}/claim`, {}).catch(() => {});
+    expect(real.api.jobEnded).toBe(true);
+  });
 });
 
 const request: ApprovalRequest = {

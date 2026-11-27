@@ -138,10 +138,9 @@ export class ApprovalHub {
     if (entry.decided) return;
     const approval = parseApproval(data["approval"]);
     if (approval === null) return;
-    if (this.now() >= entry.request.deadline) {
-      this.send({ type: "approval.closed", accountId, jobId, reason: "expired" });
-      return;
-    }
+    // 期限（署名器の ask の期限・ジョブの締め切り）を過ぎて届いた判断は受け付けない。何も送らない:
+    // ページへの released・closed は、ロックを持つ側の終了処理（finish）が一度だけ、ジョブの状態に基づいて送る。
+    if (this.now() >= entry.request.deadline) return;
     entry.decided = true;
     entry.resolve(approval);
     this.send({ type: "approval.accepted", accountId, jobId });

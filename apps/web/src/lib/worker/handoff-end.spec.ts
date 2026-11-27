@@ -152,6 +152,42 @@ describe("clock and signer-side expiry (review 4)", () => {
     expect(env.lockNames).toHaveLength(1);
   });
 
+  it("with no server time, a claim in flight is not cut before the server answers, however far the device clock is ahead", async () => {
+    let signal: AbortSignal | undefined;
+    const answer = Promise.withResolvers<{ kind: "completed"; eventId: string }>();
+    const env = setup({
+      now: 9999,
+      clockKnown: false,
+      session: (hooks) => {
+        signal = hooks.signal;
+        return { handlePush: () => answer.promise };
+      },
+    });
+    const running = env.handler.handle(job);
+    await tick();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(signal?.aborted).toBe(false);
+    answer.resolve({ kind: "completed", eventId: "e" });
+    await running;
+    expect(env.approval).toEqual([
+      { type: "approval.closed", accountId, jobId, reason: "decided" },
+    ]);
+  });
+
+  it("with no server time, a stuck request is cut by an elapsed-time frame (released), never as expired", async () => {
+    const env = setup({
+      now: 9999,
+      clockKnown: false,
+      session: () => ({ handlePush: () => Promise.withResolvers<never>().promise }),
+    });
+    const running = env.handler.handle(job);
+    await tick();
+    await vi.advanceTimersByTimeAsync(61_000);
+    await running;
+    expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
+    expect(env.free()).toBe(true);
+  });
+
   it("does not finalize expired from the device clock alone when the signer left", async () => {
     const env = setup({
       now: 1000,
@@ -222,20 +258,17 @@ describe("T14/T16: late pushes and the deadline", () => {
     expect(env.lockNames).toEqual([]);
   });
 
-  it("a decide that arrives at the deadline is answered closed{expired}", async () => {
+  it("a decide that arrives at the deadline is not accepted and sends nothing by itself", async () => {
     const flow = asking("release");
     const env = setup({ session: flow.session });
     const running = env.handler.handle(job);
     await tick();
     env.clock.now = 1500;
+    env.approval.length = 0;
     env.handler.receiveApproval(decide(allow));
-    expect(env.approval.at(-1)).toEqual({
-      type: "approval.closed",
-      accountId,
-      jobId,
-      reason: "expired",
-    });
+    expect(env.approval).toEqual([]);
     await running;
+    expect(env.approval).toEqual([{ type: "approval.released", accountId, jobId }]);
   });
 
   it("the page holding the lock means the SW sends nothing about the job", async () => {

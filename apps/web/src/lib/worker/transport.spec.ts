@@ -11,6 +11,12 @@ const hanging: typeof fetch = (_input, init) =>
   });
 
 describe("abortableFetch", () => {
+  it("cuts a clock request that does not answer within its timeout signal (L19)", async () => {
+    await expect(
+      abortableFetch(AbortSignal.timeout(20), hanging)("https://rime.example/v1/server"),
+    ).rejects.toThrow(/aborted|timed out/iu);
+  });
+
   it("cuts a stuck request when the job deadline signal aborts", async () => {
     const controller = new AbortController();
     const pending = abortableFetch(controller.signal, hanging)("https://rime.example/v1/x");

@@ -1,60 +1,21 @@
 import type { PushMessage } from "@rime/api-types";
-import type { PushResult, SignerOptions } from "../signer/index.ts";
+
 import {
   jobLockName,
   type AccountMessage,
   type Approval,
   type ApprovalRequest,
 } from "../ui/confirm-contract.ts";
-import { ApprovalHub, type Ending, type Outbox } from "./approvals.ts";
+import { ApprovalHub, type Ending } from "./approvals.ts";
+import type { WorkerDeps, WorkerSession } from "./handler-types.ts";
 import { jobNotice, jobTag, updateNotice, type NoticeSpec } from "./notice.ts";
 import { ending } from "./ending.ts";
 import { parsePushMessage } from "./payload.ts";
 
-/** push を受けた SW が一件の処理に使う、この端末のアカウントの窓口。 */
-export interface WorkerSession {
-  handlePush(message: PushMessage): Promise<PushResult>;
-  /** 自分の鍵宛ての revoked の後始末（照会・compare-and-delete・権限ログの消去）。 */
-  /** この処理の中で、サーバがジョブの確定した終わり（job_closed など）を返したか。 */
-  jobEnded(): boolean;
-  applyRevoked(message: Extract<PushMessage, { type: "revoked" }>): Promise<"handled" | "ignored">;
-  /** devices_changed: GET /v1/devices を取り直して、見えた持ち分を保存する。 */
-  refreshDevices(): Promise<void>;
-  close(): void;
-}
+export type { Notifier, SessionHooks, WorkerDeps, WorkerSession } from "./handler-types.ts";
 
-export interface SessionHooks {
-  approve: NonNullable<SignerOptions["approve"]>;
-  /** ジョブの締め切りで abort する。通信（fetch）はこれで打ち切る。 */
-  signal: AbortSignal;
-}
-
-export interface Notifier {
-  /** 許可がない・失敗のときは例外。呼び出し側が握る。 */
-  show(spec: NoticeSpec): Promise<void>;
-  close(tag: string): Promise<void>;
-}
-
-export interface WorkerDeps {
-  /** 端末がアカウントに入っていなければ null。 */
-  open(hooks: SessionHooks): Promise<WorkerSession | null>;
-  notifier: Notifier;
-  approvalChannel: Outbox;
-  accountChannel: { postMessage(message: AccountMessage): void };
-  locks: {
-    request<T>(
-      name: string,
-      options: { ifAvailable: true },
-      callback: (lock: object | null) => Promise<T>,
-    ): Promise<T>;
-  };
-  /** UNIX 秒。サーバに補正した時刻（署名器の api.now() と同じ時計）。 */
-  now(): number;
-  /** サーバの時刻で補正できたか（できる間は true を返す）。できなければ端末の時計だけで期限切れと決めない。 */
-  syncClock(): Promise<boolean>;
-  /** 想定外の例外の記録。秘密を含めない（名前だけ）。 */
-  report?(where: string, error: unknown): void;
-}
+/** 時刻が分からないときの処理枠（ミリ秒）。 */
+const UNTRUSTED_FRAME_MS = 60_000;
 
 type JobMessage = Extract<PushMessage, { type: "job" }>;
 
@@ -172,22 +133,25 @@ export class PushHandler {
     const controller = new AbortController();
     const cut = Promise.withResolvers<Ending>();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const arm = (until: number, result: Ending): void => {
+    const armFor = (ms: number, result: Ending): void => {
       clearTimeout(timer);
-      timer = setTimeout(
-        () => {
-          controller.abort();
-          cut.resolve(result);
-        },
-        Math.max(0, (until - this.deps.now()) * 1000),
-      );
+      timer = setTimeout(() => {
+        controller.abort();
+        cut.resolve(result);
+      }, ms);
     };
-    // サーバの時刻に補正できていない間は、端末の時計だけでジョブの終わりと確定しない。
-    arm(message.deadline, trusted ? "expired" : "released");
+    const arm = (until: number, result: Ending): void => {
+      armFor(Math.max(0, (until - this.deps.now()) * 1000), result);
+    };
+    // 補正できていない間は、端末の時計の絶対時刻を使わない（有効な claim を応答前に中断しない）。
+    // 経過時間で区切った処理枠だけ置き、ジョブの終わりはサーバのリース・締め切りに判定させる。
+    if (trusted) arm(message.deadline, "expired");
+    else armFor(UNTRUSTED_FRAME_MS, "released");
     try {
       return await Promise.race([
         this.run(message, trusted, controller.signal, (until) => {
-          if (until < message.deadline) arm(until, "released");
+          // 署名器の ask の期限がジョブの締め切りより早いときは、SW の待ちの終わり（released）。
+          if (trusted && until < message.deadline) arm(until, "released");
         }),
         cut.promise,
       ]);
@@ -211,6 +175,7 @@ export class PushHandler {
           return this.approve(notice, abort, message.deadline);
         },
         signal,
+        jobId: message.job_id,
       });
       if (session === null) return "released";
       const result = await session.handlePush(message);

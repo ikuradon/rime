@@ -41,11 +41,12 @@ describe("approval hub", () => {
     expect(sent).toHaveLength(count);
   });
 
-  it("refuses to accept a decision after the deadline", () => {
+  it("refuses a decision after the deadline, with no accepted and no closed of its own", () => {
     const { sent, instance } = hub(2000);
     void instance.approve(request, new AbortController().signal);
+    sent.length = 0;
     instance.receive({ type: "approval.decide", accountId, jobId, approval: allow });
-    expect(sent.at(-1)).toMatchObject({ type: "approval.closed", reason: "expired" });
+    expect(sent).toEqual([]);
   });
 
   it.each([
