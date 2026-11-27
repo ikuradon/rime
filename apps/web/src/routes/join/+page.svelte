@@ -23,13 +23,18 @@
   let starting = $state(false);
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
-  const expired = $derived(until > 0 && remaining === 0 && !done);
+  // 一度期限が来た試行は、端末の時計が戻っても期限切れのまま。「作り直す」でだけ戻る。
+  let lapsed = $state(false);
+  const expired = $derived(lapsed && !done);
 
   // 期限で招待の文字列への参照を落とし、期限切れの招待のセッション（pairing_secret）を解放する（設計 4.5）。
-  // 開封の最中は解放を見送るので、秒ごとに繰り返す。開封済みの登録の確認には触れない。
+  // 登録が成功していても同じ（画面の表示とは別）。開封の最中は解放を見送るので、秒ごとに繰り返す。
+  // 開封済みの登録の確認には触れない。
   $effect(() => {
     void now;
-    if (!expired) return;
+    if (until === 0) return;
+    if (remaining === 0) lapsed = true;
+    if (!lapsed) return;
     invite = "";
     attempt?.expireInvite();
   });
@@ -49,6 +54,7 @@
       attempt = joining.attempt;
       invite = joining.invite;
       until = joining.inviteUntil;
+      lapsed = false;
       void poll(joining.attempt, rt);
     } catch (cause) {
       error = describeError(cause);
@@ -78,6 +84,8 @@
         const result = await pollJoining(rt, current);
         if (result !== null) {
           persistent = result.persistent;
+          // 登録できたので、招待（pairing_secret を含む文字列）はもう要らない。
+          invite = "";
           await app.adopt(result.account, result.persistent);
           done = true;
           return;
@@ -181,6 +189,7 @@
             onclick={() => {
               invite = "";
               until = 0;
+              lapsed = false;
               attempt?.free();
               attempt = undefined;
             }}
