@@ -9,3 +9,9 @@ declare global {
     // interface Platform {}
   }
 }
+
+// 試験が静的な検査のために原文を取り込む（Vite の ?raw）。
+declare module "*?raw" {
+  const source: string;
+  export default source;
+}

@@ -18,7 +18,10 @@ class FakeBroadcast {
   }
 }
 
-vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
+vi.mock("$app/paths", () => ({
+  resolve: (path: string) => path,
+  asset: (path: string) => `/${path}`,
+}));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: { phase: "none", rt: {}, boot: { kind: "none" }, adopt: vi.fn<() => Promise<void>>() },
 }));
@@ -64,4 +67,55 @@ test("D: an enrollment notice runs the next poll at once instead of waiting for 
   });
   cleanup();
   expect(mocks.listeners).toHaveLength(0);
+});
+
+const INVITE = "rime-pair:SECRETSECRETSECRET";
+
+test("the invite is shown as a QR plus the text, and the secret is only in the pixels and the text box", async () => {
+  mocks.startJoining.mockResolvedValue({
+    attempt: { free: vi.fn<() => void>() },
+    invite: INVITE,
+    inviteUntil: Date.now() + 600_000,
+  });
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const href = location.href;
+  const { container } = render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
+  await waitFor(() => {
+    expect(container.querySelector("svg[role='img']")).not.toBeNull();
+  });
+  expect(container.querySelectorAll("svg[role='img'] path")).toHaveLength(1);
+  expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").value).toBe(INVITE);
+  for (const el of document.body.querySelectorAll("*")) {
+    for (const name of el.getAttributeNames()) {
+      expect(el.getAttribute(name)).not.toContain("SECRETSECRET");
+    }
+  }
+  expect(location.href).toBe(href);
+  expect(log).not.toHaveBeenCalled();
+  expect(warn).not.toHaveBeenCalled();
+});
+
+test("when the invite expires the QR and the text both disappear", async () => {
+  mocks.startJoining.mockResolvedValue({
+    attempt: { free: vi.fn<() => void>() },
+    invite: INVITE,
+    inviteUntil: Date.now() + 1200,
+  });
+  const { container } = render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
+  await waitFor(() => {
+    expect(container.querySelector("svg[role='img']")).not.toBeNull();
+  });
+  await waitFor(
+    () => {
+      expect(screen.getByText("コードの期限が切れました。もう一度作ってください。")).toBeTruthy();
+    },
+    { timeout: 4000 },
+  );
+  expect(container.querySelector("svg")).toBeNull();
+  expect(screen.queryByLabelText("招待コード")).toBeNull();
+  expect(screen.queryByRole("button", { name: "コピーする" })).toBeNull();
+  expect(document.body.textContent).not.toContain("SECRETSECRET");
 });

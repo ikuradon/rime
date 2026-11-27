@@ -8,6 +8,7 @@
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { describeError } from "../../lib/ui/messages.ts";
   import { ignore } from "../../lib/ui/time.ts";
+  import InviteQr from "../../lib/ui/components/InviteQr.svelte";
 
   let invite = $state("");
   let until = $state(0);
@@ -148,17 +149,21 @@
         既存の端末の「端末」のページにある「端末を追加する」へ、このコードを貼り付けてください。このコードは
         10 分で使えなくなります。
       </p>
-      <textarea readonly rows="4" spellcheck="false" value={invite} aria-label="招待コード"
-      ></textarea>
-      <div class="actions">
-        <button
-          type="button"
-          class="secondary"
-          onclick={() => navigator.clipboard.writeText(invite).catch(ignore)}
-        >
-          コピーする
-        </button>
-      </div>
+      {#if !expired}
+        <p class="muted">既存の端末のカメラで、この QR コードを読み取ることもできます。</p>
+        <InviteQr value={invite} />
+        <textarea readonly rows="4" spellcheck="false" value={invite} aria-label="招待コード"
+        ></textarea>
+        <div class="actions">
+          <button
+            type="button"
+            class="secondary"
+            onclick={() => navigator.clipboard.writeText(invite).catch(ignore)}
+          >
+            コピーする
+          </button>
+        </div>
+      {/if}
       {#if expired}
         <p class="error" role="alert">コードの期限が切れました。もう一度作ってください。</p>
         <div class="actions">
