@@ -129,18 +129,7 @@ export async function replaceKit(
     await expect(
       activate(() => Promise.reject(new Error("interrupted publication"))),
     ).rejects.toThrow("interrupted publication");
-    const reopened = await RecoveryBrowser.open(
-      wasm,
-      web,
-      server.publicOrigin,
-      false,
-      server.forward,
-    );
-    try {
-      await activate(() => reopened.publishReplacement(key.publicKey));
-    } finally {
-      reopened.free();
-    }
+    await activate(() => retryPublication(server, wasm, web, key.publicKey));
     expect(saves).toBe(1);
     return file;
   } finally {
@@ -148,5 +137,19 @@ export async function replaceKit(
     recipient.free();
     key.free();
     db.close();
+  }
+}
+
+async function retryPublication(
+  server: DeviceServer,
+  wasm: KitWasm,
+  web: ReturnType<typeof emptyDb>,
+  key: string,
+): Promise<void> {
+  const browser = await RecoveryBrowser.open(wasm, web, server.publicOrigin, false, server.forward);
+  try {
+    await browser.publishReplacement(key);
+  } finally {
+    browser.free();
   }
 }
