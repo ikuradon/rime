@@ -259,6 +259,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
   let d2: Awaited<ReturnType<typeof pair>>;
   let primary: Signer;
   let backup: Signer;
+  let disconnectBackupPush: () => Promise<void>;
   let userKey: string;
   let signerKey: string;
   let candidates: string[] = [];
@@ -270,7 +271,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
   const notify: { device: number; message: PushMessage; result: PushResult }[] = [];
   const arrivals: JobPush[] = [];
 
-  async function addDevice(device: typeof d2, index: number): Promise<Signer> {
+  async function addDevice(device: typeof d2, index: number) {
     const api = fixture.server.signed(
       device.key,
       inspectJobs(index, (deviceNumber, post) => intercept(deviceNumber, post)),
@@ -286,13 +287,13 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       approve: (notice, signal) => allow?.(notice, signal) ?? Promise.resolve({ kind: "deny" }),
       relayCandidates: () => candidates,
     });
-    await fixture.push.subscribe(api, async (payload) => {
+    const disconnectPush = await fixture.push.subscribe(api, async (payload) => {
       if (!isPush(payload)) throw new Error("Unexpected decrypted push");
       if (payload.type === "job") arrivals.push(payload);
       const result = await route(index, payload, signer);
       notify.push({ device: index, message: payload, result });
     });
-    return signer;
+    return { signer, disconnectPush };
   }
 
   beforeAll(async () => {
@@ -303,7 +304,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     userKey = user_key;
     signerKey = signer_key;
     await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
-    primary = await addDevice(d1, 1);
+    ({ signer: primary } = await addDevice(d1, 1));
     // The real server refreshes its local signer watch on its one-second tick.
     await delay(1100);
   }, 30_000);
@@ -330,7 +331,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     if (backup !== undefined) return;
     d2 = await pair(fixture.server, d1.account, d1, (await current(d1.log)).anchor);
     await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
-    backup = await addDevice(d2, 2);
+    ({ signer: backup, disconnectPush: disconnectBackupPush } = await addDevice(d2, 2));
   }
 
   async function incomingJob(
@@ -775,7 +776,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
           return jobs.map(({ result }) => result.kind).toSorted();
         })
         .toEqual(["completed", "ignored"]);
-      await append(d1.log, {
+      const { seq } = await append(d1.log, {
         kind: "restrict",
         client: getPublicKey(c),
         effect: { kind: "revoke" },
@@ -783,6 +784,22 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       });
       route = backupOnly;
       await expect(client.signEvent(draft())).rejects.toThrow("method_not_permitted");
+      await expect
+        .poll(
+          () =>
+            notify.some(
+              ({ device, message, result }) =>
+                device === 2 &&
+                message.type === "sync" &&
+                message.head === seq &&
+                result.kind === "handled",
+            ),
+          { timeout: 6_000 },
+        )
+        .toBe(true);
+      // End background delivery before revoking the backup. The assertions below
+      // use its old credentials explicitly to check what the server refuses.
+      await disconnectBackupPush();
       const secondApi = fixture.server.signed(d2.key);
       await revokeDevice(fixture.server.signed(d1.key), d2.key.publicKey);
       await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
@@ -796,6 +813,10 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       });
       expect(await backup.handlePush(freshJob)).toEqual({ kind: "ignored" });
       expect((await primary.handlePush(freshJob)).kind).toBe("completed");
+      await expect(secondApi.request("GET", "/v1/sync/records/after/0")).rejects.toMatchObject({
+        code: "forbidden",
+        status: 403,
+      });
       await expect(secondApi.request("GET", "/v1/sync/keys/self")).rejects.toMatchObject({
         code: "forbidden",
       });

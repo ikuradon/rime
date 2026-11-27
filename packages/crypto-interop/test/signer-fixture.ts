@@ -199,7 +199,7 @@ function receiver(receive: ReceivePush) {
 async function mockPush(key: Buffer, cert: Buffer) {
   const receivers = new Map<string, ReturnType<typeof receiver>>();
   const errors: unknown[] = [];
-  const tasks = new Set<Promise<void>>();
+  const tasks = new Map<Promise<void>, ReturnType<typeof receiver>>();
   const server = httpsServer({ key, cert }, (request, response) => {
     const target = receivers.get(request.url ?? "");
     if (
@@ -224,7 +224,7 @@ async function mockPush(key: Buffer, cert: Buffer) {
           .catch((error: unknown) => {
             errors.push(error);
           });
-        tasks.add(task);
+        tasks.set(task, target);
         void task.finally(() => {
           tasks.delete(task);
         });
@@ -237,18 +237,28 @@ async function mockPush(key: Buffer, cert: Buffer) {
   const port = await listen(server);
   return {
     errors,
-    async subscribe(api: ApiClient, receive: ReceivePush): Promise<void> {
+    async subscribe(api: ApiClient, receive: ReceivePush): Promise<() => Promise<void>> {
       const path = `/${randomBytes(16).toString("hex")}`;
-      const target = receiver(receive);
+      let connected = true;
+      const target = receiver((message) => {
+        if (connected) return receive(message);
+      });
       receivers.set(path, target);
       await api.request("PUT", "/v1/devices/self/push", {
         subscription: { endpoint: `https://${localhost}:${port}${path}`, keys: target.keys },
       });
+      // The push service can still accept queued deliveries while the device is offline.
+      return async () => {
+        connected = false;
+        await Promise.all(
+          [...tasks].filter(([, recipient]) => recipient === target).map(([task]) => task),
+        );
+      };
     },
     async close(): Promise<void> {
       server.closeAllConnections();
       server.close();
-      await Promise.all(tasks);
+      await Promise.all(tasks.keys());
     },
   };
 }
