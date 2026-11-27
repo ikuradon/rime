@@ -2,6 +2,7 @@ import type { EpochPart, SyncEntry, SyncHead, SyncKeyWraps, SyncRecords } from "
 import type { DeviceKey } from "../account/wasm.ts";
 import type { ApiClient } from "../api/index.ts";
 import { readCheckpoint } from "./checkpoint.ts";
+import { verifyCiphertext } from "./ciphertext.ts";
 import { applyRecord, carriedIndex, emptyState, recordTags } from "./state.ts";
 import type { LocalLog } from "./store.ts";
 import type { Checkpoint, OpenedCheckpoint, SyncWasm } from "./wasm.ts";
@@ -102,6 +103,8 @@ function readRecord(
     try {
       if (row.wrap && row.state && row.members) {
         openOrdinary(reader, row, record, next.head);
+      } else {
+        verifyCiphertext(record);
       }
       row.head = next.head;
       row.anchor = next.toBytes();

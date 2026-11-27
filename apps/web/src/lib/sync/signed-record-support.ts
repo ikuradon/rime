@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { AppendSyncReply, SyncKeyWrap, SyncKeyWraps } from "@rime/api-types";
 import type { DeviceServer } from "../account/integration-support.ts";
 import type { DeviceKey } from "../account/wasm.ts";
@@ -7,14 +8,24 @@ import type { EpochKeys, SyncWasm } from "./wasm.ts";
 import { recordTags } from "./state.ts";
 import { encode } from "./wire.ts";
 
+const wasmPackage = new URL("../../../../../crates/rime-wasm/pkg/", import.meta.url);
+
 type TestWasm = SyncWasm & {
+  initSync(input: { module: Uint8Array }): void;
+  DeviceKey: { open(bytes: Uint8Array): DeviceKey };
   wrapKeys(author: DeviceKey, recipient: string, keys: EpochKeys): SyncKeyWrap;
 };
 
 export async function wasmForSync(): Promise<TestWasm> {
-  const file = new URL("../../../../../crates/rime-wasm/pkg/rime_wasm.js", import.meta.url);
+  const file = new URL("rime_wasm.js", wasmPackage);
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- initialized in launchDeviceServer
   return (await import(file.href)) as TestWasm;
+}
+
+export async function initSyncWasm(): Promise<TestWasm> {
+  const wasm = await wasmForSync();
+  wasm.initSync({ module: readFileSync(new URL("rime_wasm_bg.wasm", wasmPackage)) });
+  return wasm;
 }
 
 /** A real signed record with a controlled time or a wire version this client cannot write. */
