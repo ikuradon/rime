@@ -57,13 +57,16 @@ export function confirmUrl(accountId: string, jobId: string, deadline: number): 
 
 /** 確認ページが URL から取り出す値。形式が違えば null。 */
 export function parseConfirmQuery(
-  query: URLSearchParams,
+  query: Pick<URLSearchParams, "get">,
 ): { accountId: string; jobId: string; deadline: number } | null {
   const accountId = query.get("account") ?? "";
   const jobId = query.get("job") ?? "";
   const deadline = Number(query.get("deadline"));
   const hex32 = /^[0-9a-f]{64}$/u;
-  return hex32.test(accountId) && hex32.test(jobId) && Number.isSafeInteger(deadline) && deadline > 0
+  return hex32.test(accountId) &&
+    hex32.test(jobId) &&
+    Number.isSafeInteger(deadline) &&
+    deadline > 0
     ? { accountId, jobId, deadline }
     : null;
 }
@@ -87,3 +90,12 @@ export type ApprovalMessage =
     };
 
 export type { Approval, ApprovalRequest };
+
+/**
+ * SW → 開いている画面への知らせ（P8 が送り、P9 の画面が受ける）。
+ * 受けた画面は GET /v1/devices などを取り直す。届かなくても画面は 30 秒おきと
+ * 前面に戻ったときに取り直すので、取りこぼしても壊れない（enrollment の push は捨てられうる）。
+ */
+export const ACCOUNT_CHANNEL = "rime-account";
+
+export type AccountMessage = { type: "devices_changed" | "enrollment" | "sync" | "revoked" };

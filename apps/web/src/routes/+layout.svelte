@@ -1,7 +1,47 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import { page } from "$app/state";
+  import { resolve } from "$app/paths";
+  import { APP_NAME } from "#lib";
+  // oxlint-disable-next-line import/no-unassigned-import -- 共通の CSS（副作用だけの読み込み）
+  import "../lib/ui/app.css";
+  import { app } from "../lib/ui/app.svelte.ts";
   import type { LayoutProps } from "./$types";
 
   let { children }: LayoutProps = $props();
+
+  const links = [
+    { href: "/", label: "ホーム" },
+    { href: "/devices", label: "端末" },
+    { href: "/clients", label: "クライアント" },
+    { href: "/connect", label: "接続" },
+  ] as const;
+
+  // 復旧ページは自分で IndexedDB とロックを扱うので、そこでは起動しない（出たあとに起動する）。
+  $effect(() => {
+    if (page.url.pathname !== "/recover") void app.init();
+  });
+
+  onMount(() => () => {
+    app.close();
+  });
 </script>
 
-{@render children()}
+<div class="shell">
+  <header>
+    <a class="brand" href={resolve("/")}>{APP_NAME}</a>
+    {#if app.phase === "ready"}
+      <nav aria-label="メインメニュー">
+        {#each links as link (link.href)}
+          <a
+            href={resolve(link.href)}
+            aria-current={page.url.pathname === link.href ? "page" : undefined}
+          >
+            {link.label}
+          </a>
+        {/each}
+      </nav>
+    {/if}
+  </header>
+  {@render children()}
+</div>

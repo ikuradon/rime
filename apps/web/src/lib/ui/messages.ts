@@ -1,0 +1,39 @@
+import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
+
+const texts: Partial<Record<ClientErrorCode, string>> = {
+  bad_request: "サーバーが要求を受け付けませんでした。内容を確かめてやり直してください。",
+  unauthorized: "この端末の認証に失敗しました。時計のずれか、端末が失効している可能性があります。",
+  forbidden: "この操作は許されていません。端末が失効しているか、権限がありません。",
+  not_found: "対象が見つかりません。期限が切れたか、すでに片付いています。",
+  conflict: "ほかの操作と重なりました。一覧を更新して、もう一度試してください。",
+  registration_closed: "このサーバーは新しいアカウントの登録を受け付けていません。",
+  invite_invalid: "招待コードが正しくないか、すでに使われたか、期限が切れています。",
+  enrollment_closed: "登録の期限が切れたか、取り消されました。最初からやり直してください。",
+  key_in_use: "この鍵はすでに別のアカウントで使われています。",
+  check_failed: "保存の確認に失敗しました。このブラウザに保存できているか確かめてください。",
+  lease_lost: "処理の権利を失いました。もう一度開いてください。",
+  job_closed: "この要求はすでに終了しています。",
+  rate_limited: "短い間に操作が多すぎます。しばらくしてからやり直してください。",
+  unavailable: "サーバーに接続できません。接続を確認して、もう一度試してください。",
+  network: "サーバーに接続できません。接続を確認して、もう一度試してください。",
+  internal: "サーバーで問題が起きました。しばらくしてからやり直してください。",
+  invalid_response: "サーバーの応答を確認できませんでした。時間をおいてやり直してください。",
+  invalid_request: "入力の形式が正しくありません。",
+  body_too_large: "送る内容が大きすぎます。",
+  signing_failed: "要求の署名に失敗しました。",
+  storage_failed: "このブラウザにデータを保存、または読み出せませんでした。",
+};
+
+/** 利用者に見せる文。秘密や内部の詳細は含めない。 */
+export function describeError(error: unknown): string {
+  if (error instanceof ApiFailure) {
+    return texts[error.code] ?? "予期しない問題が起きました。";
+  }
+  // 型の名前だけを添える（内容には秘密が混ざりうるので出さない）。
+  const kind = error instanceof Error ? `（${error.name}）` : "";
+  return `予期しない問題が起きました${kind}。もう一度試してください。`;
+}
+
+export function failureCode(error: unknown): ClientErrorCode | undefined {
+  return error instanceof ApiFailure ? error.code : undefined;
+}

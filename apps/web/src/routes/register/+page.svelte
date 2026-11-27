@@ -1,0 +1,346 @@
+<script lang="ts">
+  import { resolve } from "$app/paths";
+  import { goto } from "$app/navigation";
+  import { app } from "../../lib/ui/app.svelte.ts";
+  import {
+    forgetRegistration,
+    Registration,
+    type RegistrationInput,
+  } from "../../lib/ui/account-flow.ts";
+  import { describeError, failureCode } from "../../lib/ui/messages.ts";
+
+  type Stage = "form" | "working" | "takeover" | "done";
+
+  let stage = $state<Stage>("form");
+  let kind = $state<"dkg" | "import">("dkg");
+  let name = $state("このブラウザ");
+  let invite = $state("");
+  let nsec = $state("");
+  let understood = $state(false);
+  let error = $state("");
+  let step = $state<"account" | "user" | "signer" | "finish">("account");
+  let transferAt = $state(0);
+  let persistent = $state<boolean>();
+  let registration = $state.raw<Registration>();
+  let busy = $state(false);
+
+  const mode = $derived(app.info?.registration);
+  const resuming = $derived(app.phase === "registering");
+  const needsInvite = $derived(mode === "invite" && !resuming);
+  const closed = $derived(mode === "closed" && !resuming);
+  const importing = $derived(kind === "import");
+
+  const steps = [
+    ["account", "アカウントを作る"],
+    ["user", "署名の鍵（A）を用意する"],
+    ["signer", "通信の鍵（B）を用意する"],
+    ["finish", "保存を確かめる"],
+  ] as const;
+
+  function savedKind(): "dkg" | "import" {
+    return app.boot?.kind === "registering" ? app.boot.saved.kind : kind;
+  }
+
+  async function begin(): Promise<void> {
+    const rt = app.rt;
+    if (rt === undefined || busy) return;
+    busy = true;
+    error = "";
+    try {
+      if (registration === undefined) {
+        if (app.boot?.kind === "registering") {
+          registration = Registration.resume(rt, app.boot.key, app.boot.saved);
+        } else {
+          const input: RegistrationInput = {
+            kind,
+            name: name.trim() === "" ? "このブラウザ" : name.trim(),
+            ...(needsInvite ? { invite: invite.trim() } : {}),
+          };
+          registration = await Registration.start(rt, input);
+        }
+      }
+      stage = "working";
+      await proceed();
+    } catch (cause) {
+      fail(cause);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function proceed(): Promise<void> {
+    const current = registration;
+    if (current === undefined) return;
+    const secret = nsec.trim();
+    // 取り込む nsec は渡した直後に入力欄から消す。コピーが残る可能性は注意書きのとおり。
+    nsec = "";
+    try {
+      const result = await current.run(current.kind === "import" ? secret : undefined);
+      persistent = result.persistent;
+      await app.adopt(result.account, result.persistent, true);
+      stage = "done";
+    } finally {
+      step = current.step;
+    }
+  }
+
+  function fail(cause: unknown): void {
+    error = describeError(cause);
+    step = registration?.step ?? step;
+    if (failureCode(cause) === "key_in_use" && savedKind() === "import") {
+      stage = "takeover";
+    } else if (stage === "form") {
+      stage = "form";
+    }
+  }
+
+  async function retry(): Promise<void> {
+    if (busy) return;
+    busy = true;
+    error = "";
+    stage = "working";
+    try {
+      await proceed();
+    } catch (cause) {
+      fail(cause);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function takeover(): Promise<void> {
+    if (registration === undefined || busy) return;
+    busy = true;
+    error = "";
+    try {
+      transferAt = (await registration.requestTakeover()).effective_at;
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function checkTransfer(): Promise<void> {
+    if (registration === undefined || busy) return;
+    busy = true;
+    error = "";
+    try {
+      const info = await registration.checkTransfer();
+      transferAt = info.effective_at;
+      if (info.state === "completed") {
+        stage = "working";
+        await proceed();
+      } else if (info.state !== "pending") {
+        error = "移管は取り消されたか、期限が切れました。最初からやり直してください。";
+      }
+    } catch (cause) {
+      fail(cause);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function abandon(): Promise<void> {
+    busy = true;
+    try {
+      await registration?.abandon();
+    } catch {
+      // サーバ側の未完了の登録は期限で消える。
+    }
+    forgetRegistration();
+    registration = undefined;
+    location.assign(resolve("/"));
+  }
+
+  function when(seconds: number): string {
+    return new Date(seconds * 1000).toLocaleString("ja-JP");
+  }
+</script>
+
+<svelte:head>
+  <title>アカウントの登録 | Rime</title>
+</svelte:head>
+
+<main>
+  <h1>アカウントの登録</h1>
+
+  {#if app.phase === "loading"}
+    <p role="status">読み込んでいます…</p>
+  {:else if app.phase === "ready" && stage !== "done"}
+    <p class="notice">この端末はすでに登録されています。</p>
+    <a class="button" href={resolve("/")}>ホームへ</a>
+  {:else if stage === "done"}
+    <p class="success" role="status">登録が終わりました。</p>
+    {#if persistent === false}
+      <p class="warning" role="alert">
+        このブラウザは保存データの保護を許可しませんでした。端末の持ち分が消えることがあるので、すぐ復旧キットを作ってください。
+      </p>
+    {/if}
+    {#if savedKind() === "import" || kind === "import"}
+      <p class="warning">
+        取り込み元の nsec が残っているアプリ、メモ、バックアップから、nsec を消してください。Rime
+        はそれを確かめられません。
+      </p>
+    {/if}
+    <p>次に、復旧キットを作って安全な場所に保管してください。</p>
+    <div class="actions">
+      <a class="button" href={resolve("/devices")}>端末のページでキットを作る</a>
+      <button type="button" class="secondary" onclick={() => goto(resolve("/"))}>あとで</button>
+    </div>
+  {:else if closed}
+    <p class="warning" role="status">このサーバーは新しいアカウントの登録を受け付けていません。</p>
+  {:else if stage === "takeover"}
+    <p class="error" role="alert">{error}</p>
+    <section class="card">
+      <h2>この鍵は別のアカウントにあります</h2>
+      <p>
+        あなたがこの nsec の持ち主なら、そのアカウントから移管を申請できます。移管は申請の 72
+        時間後に効きます（古いアカウントに現役の端末がなければすぐ）。古いアカウントの端末から、効く前に取り消せます。
+      </p>
+      {#if transferAt === 0}
+        <div class="actions">
+          <button type="button" onclick={takeover} disabled={busy}>移管を申請する</button>
+          <button type="button" class="secondary" onclick={abandon} disabled={busy}>やめる</button>
+        </div>
+      {:else}
+        <p class="notice" role="status">
+          申請しました。効く日時: <strong>{when(transferAt)}</strong>
+          このページを閉じても大丈夫です。nsec は保存していないので、確定のときにもう一度入力が要ります。
+        </p>
+        <div class="actions">
+          <button type="button" onclick={checkTransfer} disabled={busy}>状態を確かめる</button>
+        </div>
+      {/if}
+    </section>
+  {:else if stage === "working" || resuming}
+    <ol class="plain">
+      {#each steps as [id, label] (id)}
+        <li>
+          {steps.findIndex(([s]) => s === id) < steps.findIndex(([s]) => s === step)
+            ? "✔"
+            : id === step
+              ? "▶"
+              : "・"}
+          {label}
+        </li>
+      {/each}
+    </ol>
+    {#if error}
+      <p class="error" role="alert">{error}</p>
+    {/if}
+    {#if busy}
+      <p role="status">進めています。このページを閉じないでください。</p>
+    {:else}
+      {#if savedKind() === "import" && (step === "user" || step === "account")}
+        <label for="resume-nsec">nsec をもう一度入力してください</label>
+        <input
+          id="resume-nsec"
+          type="password"
+          bind:value={nsec}
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          data-1p-ignore
+          data-lpignore="true"
+        />
+      {/if}
+      <div class="actions">
+        <button type="button" onclick={resuming && registration === undefined ? begin : retry}>
+          {step === "signer" ? "B をやり直す" : "続ける"}
+        </button>
+        <button type="button" class="secondary" onclick={abandon}>最初からやり直す</button>
+      </div>
+    {/if}
+  {:else}
+    <form
+      autocomplete="off"
+      onsubmit={(event) => {
+        event.preventDefault();
+        void begin();
+      }}
+    >
+      {#if error}
+        <p class="error" role="alert">{error}</p>
+      {/if}
+
+      <fieldset>
+        <legend>鍵の作り方</legend>
+        <label class="inline">
+          <input type="radio" name="kind" value="dkg" bind:group={kind} />
+          <span>新しい鍵を作る（おすすめ）。完全な鍵はどこにも作られません。</span>
+        </label>
+        <label class="inline">
+          <input type="radio" name="kind" value="import" bind:group={kind} />
+          <span>いま使っている鍵（nsec）を取り込む。</span>
+        </label>
+      </fieldset>
+
+      {#if importing}
+        <div class="warning" role="note">
+          <p>
+            <strong>取り込む前に読んでください。</strong>
+            この nsec を入れたことのあるアプリ・端末・メモは、取り込み後も同じ鍵で署名できます。Rime の失効や端末の管理は、その人たちには効きません。暗号文も（過去も未来も）読めます。
+          </p>
+          <p>漏れた疑いのある鍵は取り込まず、新しい鍵を作ってください。</p>
+          <p>
+            取り込みの間、この端末は完全な鍵を一度だけ扱います。拡張機能や同じオリジンのスクリプトからは守れません。クリップボードに残った値は、ブラウザから消せません。取り込んだあとは、ほかのアプリ・保管場所から
+            nsec を消してください。
+          </p>
+          <label class="inline">
+            <input type="checkbox" bind:checked={understood} />
+            <span>読みました。この限界を理解したうえで取り込みます。</span>
+          </label>
+        </div>
+      {/if}
+
+      <label for="device-name">この端末の名前</label>
+      <input id="device-name" type="text" bind:value={name} maxlength="64" autocomplete="off" />
+
+      {#if needsInvite}
+        <label for="invite">招待コード</label>
+        <input
+          id="invite"
+          type="text"
+          bind:value={invite}
+          required
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <p class="muted">このサーバーは招待制です。管理者から受け取ったコードを入れてください。</p>
+      {/if}
+
+      {#if importing}
+        <label for="nsec">nsec</label>
+        <input
+          id="nsec"
+          type="password"
+          name="rime-secret-entry"
+          bind:value={nsec}
+          required
+          autocomplete="off"
+          autocapitalize="off"
+          autocorrect="off"
+          spellcheck="false"
+          inputmode="text"
+          data-1p-ignore
+          data-lpignore="true"
+          data-form-type="other"
+        />
+        <p class="muted">入力した値は送信したらこの欄から消します。保存も記録もしません。</p>
+      {/if}
+
+      <div class="actions">
+        <button
+          type="submit"
+          disabled={busy ||
+            app.rt === undefined ||
+            (importing && (!understood || nsec.trim() === "")) ||
+            (needsInvite && invite.trim() === "")}
+        >
+          {importing ? "取り込んで登録する" : "登録する"}
+        </button>
+      </div>
+    </form>
+  {/if}
+</main>
