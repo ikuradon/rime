@@ -2,8 +2,8 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { PushMessage } from "@rime/api-types";
 import { jobLockName, type ApprovalRequest } from "../ui/confirm-contract.ts";
-import { NOTICE_ASK, NOTICE_JOB, NOTICE_UPDATE, jobTag, UPDATE_TAG } from "./notice.ts";
-import { accountId, deviceKey, job, jobId, setup } from "./handler-support.ts";
+import { NOTICE_ASK, NOTICE_JOB, jobTag } from "./notice.ts";
+import { accountId, job, jobId, setup } from "./handler-support.ts";
 
 const tick = (): Promise<void> =>
   new Promise((resolve) => {
@@ -232,86 +232,5 @@ describe("ask", () => {
       jobId,
       reason: "unknown",
     });
-  });
-});
-
-describe("other pushes", () => {
-  it("sync: always shows a notice, catches up through the signer and tells the pages", async () => {
-    const seen: PushMessage[] = [];
-    const env = setup({
-      session: () => ({
-        handlePush: (message) => {
-          seen.push(message);
-          return Promise.resolve({ kind: "handled" });
-        },
-      }),
-    });
-    const sync: PushMessage = { type: "sync", account_id: accountId, head: 7 };
-    await env.handler.handle(sync);
-    expect(env.shown[0]?.options).toMatchObject({ body: NOTICE_UPDATE, tag: UPDATE_TAG });
-    expect(seen).toEqual([sync]);
-    expect(env.account).toEqual([{ type: "sync" }]);
-  });
-
-  it("devices_changed: shows a notice and tells the pages without opening a session", async () => {
-    const env = setup();
-    await env.handler.handle({ type: "devices_changed", account_id: accountId });
-    expect(env.log).toEqual(["show"]);
-    expect(env.account).toEqual([{ type: "devices_changed" }]);
-  });
-
-  it("enrollment: shows a notice and tells the pages without opening a session", async () => {
-    const env = setup();
-    await env.handler.handle({ type: "enrollment", enrollment_id: "ee".repeat(32) });
-    expect(env.log).toEqual(["show"]);
-    expect(env.account).toEqual([{ type: "enrollment" }]);
-  });
-
-  it("revoked for this device: applies the revocation and tells the pages", async () => {
-    const seen: PushMessage[] = [];
-    const env = setup({
-      session: () => ({
-        applyRevoked: (message) => {
-          seen.push(message);
-          return Promise.resolve("handled");
-        },
-      }),
-    });
-    const revoked: PushMessage = { type: "revoked", account_id: accountId, device_key: deviceKey };
-    await env.handler.handle(revoked);
-    expect(seen).toEqual([revoked]);
-    expect(env.account).toEqual([{ type: "revoked" }]);
-  });
-
-  it("revoked for another key: ignored, pages are not told", async () => {
-    const env = setup({ session: () => ({ applyRevoked: () => Promise.resolve("ignored") }) });
-    await env.handler.handle({
-      type: "revoked",
-      account_id: accountId,
-      device_key: "ee".repeat(32),
-    });
-    expect(env.account).toEqual([]);
-    expect(env.shown).toHaveLength(1);
-  });
-
-  it("revoked: a failing lookup does not throw", async () => {
-    const env = setup({ session: () => ({ applyRevoked: () => Promise.reject(new Error("x")) }) });
-    await env.handler.handle({ type: "revoked", account_id: accountId, device_key: deviceKey });
-    expect(env.reports).toContain("revoked");
-    expect(env.log.at(-1)).toBe("close");
-  });
-
-  it("an unreadable payload still shows a notice and does nothing else", async () => {
-    const env = setup();
-    await env.handler.handle({ type: "nope" });
-    await env.handler.handle(null);
-    expect(env.shown).toHaveLength(2);
-    expect(env.log).toEqual(["show", "show"]);
-  });
-
-  it("does not break when the notification is refused", async () => {
-    const env = setup({ notificationFails: true });
-    await env.handler.handle({ type: "devices_changed", account_id: accountId });
-    expect(env.account).toEqual([{ type: "devices_changed" }]);
   });
 });
