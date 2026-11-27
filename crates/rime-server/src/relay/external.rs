@@ -64,18 +64,29 @@ struct RetryBudget {
 }
 
 impl RetryBudget {
-  fn reserve(&mut self, url: &str, now: Instant) -> Result<(), Instant> {
+  fn prune(&mut self, now: Instant) {
     if self.prune_at.is_none_or(|prune_at| prune_at <= now) {
       self.next.retain(|_, next| *next > now);
       self.prune_at = Some(now + Duration::from_secs(1));
     }
+  }
+
+  fn defer(&mut self, url: &str, now: Instant, delay: Duration) -> bool {
+    self.prune(now);
+    if self.next.len() >= RETRY_SLOTS && !self.next.contains_key(url) {
+      return false;
+    }
+    self.next.insert(url.to_owned(), now + delay);
+    true
+  }
+
+  fn reserve(&mut self, url: &str, now: Instant) -> Result<(), Instant> {
     if let Some(&next) = self.next.get(url).filter(|&&next| next > now) {
       return Err(next);
     }
-    if self.next.len() >= RETRY_SLOTS && !self.next.contains_key(url) {
+    if !self.defer(url, now, RETRY_INTERVAL) {
       return Err(now + Duration::from_secs(1));
     }
-    self.next.insert(url.to_owned(), now + RETRY_INTERVAL);
     Ok(())
   }
 }
@@ -308,7 +319,13 @@ impl Transport {
           .await;
         if invalid_events {
           set_readiness(&desired, Readiness::Failed);
-          sleep_until(Instant::now() + INVALID_EVENT_COOLDOWN).await;
+          let now = Instant::now();
+          self
+            .retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .defer(url, now, INVALID_EVENT_COOLDOWN);
+          sleep_until(now + INVALID_EVENT_COOLDOWN).await;
         }
         set_readiness(&desired, Readiness::Pending);
       } else {
@@ -735,6 +752,25 @@ mod tests {
         .is_ok()
     );
     assert!(retries.reserve(url, now + RETRY_INTERVAL * 2).is_ok());
+  }
+
+  #[test]
+  fn invalid_event_cooldown_applies_even_to_a_new_peer_for_the_same_url() {
+    let mut retries = RetryBudget::default();
+    let url = "wss://relay.test";
+    let now = Instant::now();
+    assert!(retries.reserve(url, now).is_ok());
+    let disconnected = now + Duration::from_secs(10);
+    assert!(retries.defer(url, disconnected, INVALID_EVENT_COOLDOWN));
+    assert_eq!(
+      retries.reserve(url, disconnected + RETRY_INTERVAL),
+      Err(disconnected + INVALID_EVENT_COOLDOWN)
+    );
+    assert!(
+      retries
+        .reserve(url, disconnected + INVALID_EVENT_COOLDOWN)
+        .is_ok()
+    );
   }
 
   #[tokio::test]
