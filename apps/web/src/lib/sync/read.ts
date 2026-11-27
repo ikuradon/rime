@@ -1,8 +1,9 @@
 import type { EpochPart, SyncEntry, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
 import type { DeviceKey } from "../account/wasm.ts";
-import { ApiFailure, type ApiClient } from "../api/index.ts";
+import type { ApiClient } from "../api/index.ts";
 import { readCheckpoint } from "./checkpoint.ts";
 import { verifyCiphertext } from "./ciphertext.ts";
+import { StaleRecoveryHead } from "./recovery-capsule.ts";
 import { applyRecord, carriedIndex, emptyState, recordTags } from "./state.ts";
 import type { LocalLog } from "./store.ts";
 import type { Checkpoint, OpenedCheckpoint, SyncWasm } from "./wasm.ts";
@@ -68,7 +69,7 @@ export async function readLatest(
     }
     if (row.head.seq === advertised.seq) {
       invariant(sameHead(row.head, advertised) && row.head.seq >= minimumSeq);
-      if (expectedHead && !sameHead(row.head, expectedHead)) throw new ApiFailure("conflict");
+      if (expectedHead && !sameHead(row.head, expectedHead)) throw new StaleRecoveryHead();
       return;
     }
     invariant(page.records.length > 0);

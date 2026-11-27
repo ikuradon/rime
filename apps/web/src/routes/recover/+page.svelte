@@ -22,6 +22,7 @@
   let error = $state("");
   let done = $state(false);
   let busy = $state(false);
+  let needsKit = $state(false);
   let channel: RecoveryChannel | undefined;
   let disposed = false;
 
@@ -39,6 +40,7 @@
     busy = true;
     status = "復旧端末を確認しています。";
     error = "";
+    needsKit = false;
     const db = new Connection();
     let recipient: RecoveryBrowser | undefined;
     try {
@@ -53,6 +55,7 @@
         peer !== undefined && !replacement,
       );
       done = await recipient.completeIfRevoked();
+      needsKit = !peer && !done;
       if (peer && replacement && done) {
         status = "新しいキットのファイル保存を待っています。";
         await publishReplacement(recipient, peer);
@@ -71,7 +74,7 @@
       }
     } catch (cause) {
       if (!disposed) error = recoveryError(cause);
-      peer?.send("failure", null);
+      peer?.reportFailure(cause);
     } finally {
       if (peer) window.opener = null;
       recipient?.free();
@@ -123,7 +126,13 @@
     <p role="status">このブラウザを復旧しました。</p>
     <p><a href={resolve("/")}>Rime を開く</a></p>
   {:else if !busy}
-    <p>使用したキットがすでに失効している場合は、このブラウザで復旧を再開できます。</p>
+    {#if needsKit}
+      <p role="status">
+        使用したキットの失効を確認できませんでした。キットのページでファイルを選び、復旧を再開してください。
+      </p>
+    {:else}
+      <p>使用したキットがすでに失効している場合は、このブラウザで復旧を再開できます。</p>
+    {/if}
     <button type="button" onclick={() => run()}>復旧を再開</button>
     <p>
       <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- dedicated kit origin -->

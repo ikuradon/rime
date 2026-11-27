@@ -1,4 +1,4 @@
-import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
+import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { KeyPurpose, SyncHead, SyncRecords } from "@rime/api-types";
 import type { ApiClient } from "../api/index.ts";
 import type { DbSource } from "../storage/index.ts";
@@ -156,8 +156,8 @@ export class RecoveryKit {
     // The handoff already verified this head. Check for any newer record
     // immediately before revocation, without reading the whole log again.
     const latest = await this.api.request<SyncRecords>("GET", `/v1/sync/records/after/${head.seq}`);
-    if (!sameHead(latest.head, head) || !Array.isArray(latest.records) || latest.records.length > 0)
-      failure();
+    if (!Array.isArray(latest.records)) failure();
+    if (!sameHead(latest.head, head) || latest.records.length > 0) throw new StaleRecoveryHead();
     const result = await revokeDevice(this.api, this.source.key.publicKey);
     if (result.state !== "revoked") failure();
     await this.clean(offer);

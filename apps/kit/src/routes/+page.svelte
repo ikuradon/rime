@@ -140,11 +140,9 @@
     } catch (cause) {
       if (!disposed) {
         status = "";
-        error = retiring
-          ? "復旧が中断されました。キットを選び直すか、使用したキットが失効済みなら WebApp の復旧ページで再開してください。"
-          : recoveryError(cause);
+        error = recoveryError(cause, retiring);
       }
-      peer.send("failure", null);
+      peer.reportFailure(cause);
     } finally {
       checked = false;
       opened.free();

@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vite-plus/test";
-import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
+import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import {
   acceptPopup,
   publishReplacement,
@@ -99,6 +99,30 @@ test("interrupts the pending wait within a second after the popup closes", async
   }
 });
 
+test.each([
+  { kind: "ready", timeout: 45_000 },
+  { kind: "offered", timeout: 120_000 },
+  { kind: "active", timeout: 300_000 },
+  { kind: "transfer", timeout: 300_000 },
+  { kind: "stored", timeout: 300_000 },
+  { kind: "recovered", timeout: 300_000 },
+  { kind: "replacement-active", timeout: 900_000 },
+] as const)("uses the deadline for $kind", async ({ kind, timeout }) => {
+  vi.useFakeTimers();
+  const { channel } = setup();
+  const timedOut = vi.fn<(error: unknown) => void>();
+  try {
+    const pending = channel.wait(kind).catch(timedOut);
+    await vi.advanceTimersByTimeAsync(timeout - 1);
+    expect(timedOut).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await pending;
+    expect(timedOut).toHaveBeenCalledExactlyOnceWith(new Error("recovery_channel"));
+  } finally {
+    channel.close();
+  }
+});
+
 function transmit(
   to: EventTarget,
   from: EventTarget,
@@ -128,6 +152,19 @@ function endpoints() {
     web: new RecoveryChannel(windowProxy(kit), origin, nonce, windowProxy(web)),
   };
 }
+
+test("reports a stale recovery head to the other window", async () => {
+  const { kit, web } = endpoints();
+  try {
+    const stored = kit.wait("stored");
+    web.reportFailure(new StaleRecoveryHead());
+    await expect(stored).rejects.toBeInstanceOf(StaleRecoveryHead);
+    await expect(kit.wait("stored")).rejects.toMatchObject({ code: "conflict" });
+  } finally {
+    kit.close();
+    web.close();
+  }
+});
 
 test("runs the page handshake, transfer, retirement and publication through both window channels", async () => {
   const { kit, web } = endpoints();

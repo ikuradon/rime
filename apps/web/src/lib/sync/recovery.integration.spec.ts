@@ -110,8 +110,14 @@ test.skipIf(!available)(
         effect: { kind: "revoke" },
       });
       expect((await current(original.log)).head.seq).toBeGreaterThan(first.head.seq);
-      await expect(browser.stage(first)).rejects.toMatchObject({ code: "conflict" });
-      await expect(kit.retire(first.head)).rejects.toMatchObject({ code: "conflict" });
+      await expect(browser.stage(first)).rejects.toMatchObject({
+        name: "StaleRecoveryHead",
+        code: "conflict",
+      });
+      await expect(kit.retire(first.head)).rejects.toMatchObject({
+        name: "StaleRecoveryHead",
+        code: "conflict",
+      });
       expect(device(await devices(api), file.key)?.state).toBe("active");
       const resumedKit = await RecoveryKit.open(wasm, kitDb, api.origin, file.file, server.forward);
       try {
@@ -139,6 +145,7 @@ async function resumeWithLatest(
 ) {
   const reopened = await RecoveryBrowser.open(wasm, web, server.publicOrigin, true, server.forward);
   try {
+    expect(await reopened.completeIfRevoked()).toBe(false);
     const invite = reopened.recipient();
     expect(invite.invite).toBeNull();
     await kit.offer(invite);

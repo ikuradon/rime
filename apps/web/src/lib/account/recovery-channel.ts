@@ -1,6 +1,10 @@
 import type { SyncHead } from "@rime/api-types";
 import { isRecord } from "../api/error.ts";
-import { isRecoveryCapsule, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
+import {
+  isRecoveryCapsule,
+  StaleRecoveryHead,
+  type RecoveryCapsule,
+} from "../sync/recovery-capsule.ts";
 import type { RecoveryRecipient } from "./recovery-kit.ts";
 
 export const recoveryNonce = (value: unknown): value is string =>
@@ -25,10 +29,29 @@ type Data = {
   "replacement-offered": null;
   "replacement-active": null;
   "replacement-published": null;
-  failure: null;
+  failure: "stale-head" | null;
 };
 
 type Kind = keyof Data;
+
+const minute = 60_000;
+const waitTimes: Partial<Record<Kind, number>> = {
+  recipient: 2 * minute,
+  offered: 2 * minute,
+  // Enrollment can include a storage permission prompt.
+  active: 5 * minute,
+  // Both pages read and verify the log and checkpoints.
+  transfer: 5 * minute,
+  stored: 5 * minute,
+  retired: 2 * minute,
+  recovered: 5 * minute,
+  "replacement-request": 5 * minute,
+  replacement: 2 * minute,
+  "replacement-offered": 2 * minute,
+  // The user saves and reads back the file.
+  "replacement-active": 15 * minute,
+  "replacement-published": 5 * minute,
+};
 
 function recipient(value: unknown): value is RecoveryRecipient {
   return (
@@ -62,7 +85,7 @@ const validate = {
   "replacement-offered": (value) => value === null,
   "replacement-active": (value) => value === null,
   "replacement-published": (value) => value === null,
-  failure: (value) => value === null,
+  failure: (value) => value === null || value === "stale-head",
 } satisfies Record<Kind, (value: unknown) => boolean>;
 
 export class RecoveryChannel {
@@ -71,6 +94,7 @@ export class RecoveryChannel {
   private readonly accepted = new Set<Kind>();
   readonly signal = this.abort.signal;
   private readonly interval: number;
+  private failure?: StaleRecoveryHead;
 
   constructor(
     private readonly peer: Window,
@@ -99,8 +123,9 @@ export class RecoveryChannel {
       data["protocol"] === "rime-recovery-v1" &&
       data["nonce"] === this.nonce
     ) {
-      if (data["kind"] === "failure" && validate.failure(data["data"])) this.close();
-      else this.waiter?.(data["kind"], data["data"]);
+      if (data["kind"] === "failure" && validate.failure(data["data"])) {
+        this.receiveFailure(data["data"]);
+      } else this.waiter?.(data["kind"], data["data"]);
     }
   };
 
@@ -112,14 +137,23 @@ export class RecoveryChannel {
     );
   }
 
-  wait<K extends Kind>(kind: K, timeoutMs = 45_000): Promise<Data[K]> {
+  reportFailure(cause: unknown): void {
+    this.send("failure", cause instanceof StaleRecoveryHead ? "stale-head" : null);
+  }
+
+  private receiveFailure(reason: Data["failure"]): void {
+    if (reason === "stale-head") this.failure = new StaleRecoveryHead();
+    this.close();
+  }
+
+  wait<K extends Kind>(kind: K): Promise<Data[K]> {
     if (this.waiter || this.accepted.has(kind) || this.signal.aborted || this.peer.closed)
-      return Promise.reject(new Error("recovery_channel"));
+      return Promise.reject(this.failure ?? new Error("recovery_channel"));
     const outcome = Promise.withResolvers<Data[K]>();
     const abort = () => {
-      outcome.reject(new Error("recovery_channel"));
+      outcome.reject(this.failure ?? new Error("recovery_channel"));
     };
-    const timer = this.local.setTimeout(abort, timeoutMs);
+    const timer = this.local.setTimeout(abort, waitTimes[kind] ?? 45_000);
     this.signal.addEventListener("abort", abort, { once: true });
     this.waiter = (actual, value) => {
       if (actual === kind && validate[kind](value)) {

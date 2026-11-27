@@ -1,6 +1,13 @@
 import type { SyncHead } from "@rime/api-types";
-import { isRecord } from "../api/error.ts";
+import { ApiFailure, isRecord } from "../api/error.ts";
 import { hex, u64 } from "./wire.ts";
+
+export class StaleRecoveryHead extends ApiFailure {
+  constructor() {
+    super("conflict");
+    this.name = "StaleRecoveryHead";
+  }
+}
 
 interface PendingPiece {
   seq: number;

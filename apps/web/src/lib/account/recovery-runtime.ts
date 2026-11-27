@@ -1,6 +1,7 @@
 import type { KitWasm } from "./recovery-kit.ts";
 import { ApiFailure } from "../api/index.ts";
 import type { ClientErrorCode } from "../api/error.ts";
+import { StaleRecoveryHead } from "../sync/recovery-capsule.ts";
 
 declare const RIME_WEB_ORIGIN: string;
 declare const RIME_KIT_ORIGIN: string;
@@ -41,7 +42,11 @@ const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
   conflict: "別の端末登録と競合したか、既存の端末がこのブラウザに保存されています。",
 };
 
-export function recoveryError(error: unknown): string {
+export function recoveryError(error: unknown, retiring = false): string {
+  if (error instanceof StaleRecoveryHead)
+    return "復旧中に権限ログが更新されました。復旧キットのページで、同じファイルを選び直して再開してください。";
+  if (retiring)
+    return "復旧が中断されました。キットを選び直すか、使用したキットが失効済みなら WebApp の復旧ページで再開してください。";
   if (error instanceof Error && error.message === "recovery_channel")
     return "相手のウィンドウが閉じたか、接続が中断されました。もう一度お試しください。";
   if (!(error instanceof ApiFailure)) return "復旧データの検証を完了できませんでした。";

@@ -87,8 +87,7 @@ export async function publishReplacement(
     replacement.invite === null
       ? () => browser.publishReplacement(replacement.deviceKey)
       : await browser.offerReplacement(replacement.invite, replacement.deviceKey);
-  // The user needs time to save the file. Closed peers still abort within a second.
-  const active = peer.wait("replacement-active", 15 * 60_000);
+  const active = peer.wait("replacement-active");
   peer.send("replacement-offered", null);
   await active;
   await publish();
