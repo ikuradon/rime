@@ -32,7 +32,7 @@ describe("job push", () => {
       }),
     });
     await env.handler.handle(job);
-    expect(env.log.slice(0, 3)).toEqual(["show", "open", "sign"]);
+    expect(env.log.slice(0, 4)).toEqual(["show", "lock", "open", "sign"]);
     const [first] = env.shown;
     expect(first?.options.tag).toBe(jobTag(accountId, jobId));
     expect(first?.options.body).toBe(NOTICE_JOB);
@@ -64,7 +64,7 @@ describe("job push", () => {
     expect(seen).toEqual([job]);
     expect(env.lockNames).toEqual([jobLockName(accountId, jobId)]);
     expect(env.closed).toEqual([jobTag(accountId, jobId)]);
-    expect(env.log.at(-1)).toBe("close");
+    expect(env.log.at(-2)).toBe("close");
   });
 
   it("does not process the job (and keeps the notice) when the page holds the lock", async () => {
@@ -114,7 +114,7 @@ describe("job push", () => {
     const env = setup({ session: () => ({ handlePush: () => Promise.reject(new Error("boom")) }) });
     await env.handler.handle(job);
     expect(env.reports).toContain("job");
-    expect(env.log.at(-1)).toBe("close");
+    expect(env.log.at(-2)).toBe("close");
   });
 
   it("does not throw when opening the session fails", async () => {
@@ -188,6 +188,25 @@ describe("ask", () => {
       reason: "expired",
     });
     expect(env.handler.hub.has(accountId, jobId)).toBe(false);
+  });
+
+  it("sends the closed notice to the page before the lock is released, and nothing after", async () => {
+    const controller = new AbortController();
+    const env = setup({
+      session: (hooks) => ({
+        handlePush: () => {
+          void hooks.approve(request, controller.signal);
+          controller.abort();
+          return Promise.resolve({ kind: "released" });
+        },
+      }),
+    });
+    await env.handler.handle(job);
+    expect(env.log.indexOf("channel:approval.closed")).toBeGreaterThan(env.log.indexOf("lock"));
+    expect(env.log.indexOf("channel:approval.closed")).toBeLessThan(env.log.indexOf("unlock"));
+    expect(
+      env.log.slice(env.log.indexOf("unlock") + 1).some((entry) => entry.startsWith("channel:")),
+    ).toBe(false);
   });
 
   it("does not answer approval.get while the job is processed but no detail exists yet", async () => {

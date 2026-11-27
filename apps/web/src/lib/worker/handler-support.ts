@@ -62,17 +62,24 @@ export function setup(
         return Promise.resolve();
       },
     },
-    approvalChannel: { postMessage: (message) => void approval.push(message) },
+    approvalChannel: {
+      postMessage: (message) => {
+        log.push(`channel:${message.type}`);
+        approval.push(message);
+      },
+    },
     accountChannel: { postMessage: (message) => void account.push(message) },
     locks: {
       request: async (name, _options, callback) => {
         lockNames.push(name);
         if (held) return callback(null);
         held = true;
+        log.push("lock");
         try {
           return await callback({});
         } finally {
           held = options.locked === true;
+          log.push("unlock");
         }
       },
     },
