@@ -7,8 +7,10 @@ import { ACCOUNT_CHANNEL, parseAccountMessage, type AccountMessage } from "./con
 export function listenAccount(
   types: readonly AccountMessage["type"][],
   onMessage: (message: AccountMessage) => void,
-  open: () => Pick<BroadcastChannel, "addEventListener" | "close"> = () =>
-    new BroadcastChannel(ACCOUNT_CHANNEL),
+  open: () => {
+    addEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
+    close(): void;
+  } = () => new BroadcastChannel(ACCOUNT_CHANNEL),
 ): () => void {
   const channel = open();
   channel.addEventListener("message", (event: MessageEvent<unknown>) => {

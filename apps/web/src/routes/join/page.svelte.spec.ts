@@ -1,5 +1,6 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
+import { sleep } from "../../lib/ui/time.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
@@ -53,7 +54,7 @@ test("D: an enrollment notice runs the next poll at once instead of waiting for 
   for (const listener of mocks.listeners) {
     listener(new MessageEvent("message", { data: { type: "devices_changed" } }));
   }
-  await new Promise((done) => setTimeout(done, 100));
+  await sleep(100);
   expect(mocks.pollJoining).toHaveBeenCalledTimes(1);
   for (const listener of mocks.listeners) {
     listener(new MessageEvent("message", { data: { type: "enrollment" } }));
