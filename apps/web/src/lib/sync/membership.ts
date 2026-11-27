@@ -34,7 +34,9 @@ async function membership({ wasm, api, key, accountId }: Reader, row: LocalLog):
 }
 
 /** Publish the current membership. With a staged transfer, K must already be revoked. */
-export async function publishMembership(options: PermissionLogOptions): Promise<SyncHead> {
+export async function publishMembership(
+  options: PermissionLogOptions,
+): Promise<{ head: SyncHead; members: readonly string[] }> {
   const store = new LogStore(scope(options));
   await store.assertActive();
   const previous = await store.read();
@@ -54,10 +56,15 @@ export async function publishMembership(options: PermissionLogOptions): Promise<
     if (result.result !== "published") throw new ApiFailure("conflict");
     await readLatest(options, row, result.head.seq);
   }
-  invariant(row.state !== undefined && row.wrap !== undefined && row.memberVersion === version);
+  invariant(
+    row.state !== undefined &&
+      row.wrap !== undefined &&
+      row.members !== undefined &&
+      row.memberVersion === version,
+  );
   if (!(await store.save(previous === undefined ? undefined : before, row))) {
     throw new ApiFailure("conflict");
   }
   if (capsule) await store.clearRecovery();
-  return row.head;
+  return { head: row.head, members: row.members };
 }

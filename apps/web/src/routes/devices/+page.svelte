@@ -10,7 +10,7 @@
   } from "../../lib/account/index.ts";
   import { kitOrigin } from "../../lib/account/recovery-runtime.ts";
   import { addDevice } from "../../lib/ui/device-flow.ts";
-  import { app } from "../../lib/ui/app.svelte.ts";
+  import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
     KIND_LABELS,
     kitGraceEnded,
@@ -19,7 +19,6 @@
     MAX_KNOWN_SHARES,
     STATE_LABELS,
   } from "../../lib/ui/devices.ts";
-  import { syncMembership } from "../../lib/ui/membership.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
   import { ignore, sleep } from "../../lib/ui/time.ts";
 
@@ -33,13 +32,12 @@
   let outgoing = $state<TransferInfo[]>([]);
   // サーバ時刻（API の時刻）で、猶予の期限を判断する。
   let now = $state(0);
-  type KitJob = { key: string; finish: () => Promise<void> };
   let kitJob = $state.raw<KitJob>();
   let waitingForKit = $state(false);
-  let closed = false;
+  const pageLifetime = new AbortController();
 
   onDestroy(() => {
-    closed = true;
+    pageLifetime.abort();
   });
 
   const list = $derived(app.list);
@@ -49,10 +47,21 @@
   );
   const revoked = $derived(list?.devices.filter((device) => device.state === "revoked") ?? []);
   const self = $derived(app.account?.key.publicKey);
+  const pendingPublication = $derived(visible.some((device) => kitPublicationPending(device)));
+
+  function kitPublicationPending(device: DeviceInfo): boolean {
+    return (
+      device.kind === "recovery_kit" &&
+      (device.state === "active" ||
+        (device.state === "revocation_pending" && !kitGraceEnded(device, now))) &&
+      app.publishedMembers?.has(device.device_key) !== true
+    );
+  }
 
   async function load2(): Promise<void> {
     const account = app.account;
     if (account === undefined) return;
+    const refreshing = app.refreshDevices().catch(ignore);
     try {
       const all = await transfers(account.api);
       outgoing = all.outgoing.filter((t) => t.state === "pending");
@@ -60,7 +69,7 @@
     } catch {
       outgoing = [];
     }
-    await app.refresh();
+    await refreshing;
   }
 
   $effect(() => {
@@ -73,7 +82,7 @@
     const ended = app.list?.devices.some((device) => kitGraceEnded(device, now)) === true;
     if (ended && refreshedAt !== now) {
       refreshedAt = now;
-      void untrack(() => app.refresh());
+      void untrack(() => app.refreshDevices().catch(ignore));
     }
   });
 
@@ -112,7 +121,10 @@
         kind === "recovery_kit"
           ? pairingInvite(invite.trim(), account.api.origin).device_key
           : null;
-      if (kitKey !== null && kitJob !== undefined) return;
+      if (kitJob !== undefined) {
+        error = "作成中のキットがあります。キットのページで保存と確認を続けてください。";
+        return;
+      }
       const job = await addDevice(
         account,
         invite.trim(),
@@ -128,44 +140,25 @@
         const jobToPublish = { key: kitKey, finish: job.finish };
         kitJob = jobToPublish;
         notice =
-          "このページを開いたまま、キットのページでファイルを保存して読み戻してください。保存を確認すると、ここで権限ログを公開します。";
+          "キットのページでファイルを保存して読み戻してください。登録が済むと権限ログを公開します。このページを閉じた場合は、開き直すと公開を再開します。";
         void settleKit(jobToPublish);
       }
     });
   }
 
   async function settleKit(job: KitJob): Promise<void> {
-    const account = app.account;
-    if (account === undefined || waitingForKit || closed) return;
+    if (waitingForKit || pageLifetime.signal.aborted) return;
     waitingForKit = true;
     error = "";
-    const deadline = performance.now() + 15 * 60_000;
     try {
-      /* oxlint-disable eslint/no-await-in-loop */
-      while (performance.now() < deadline) {
-        if (closed) return;
-        await app.refresh();
-        if (closed || app.account !== account) return;
-        const device = app.list?.devices.find((entry) => entry.device_key === job.key);
-        if (device?.state === "revoked" || (device && kitGraceEnded(device, account.api.now())))
-          break;
-        if (
-          device?.kind === "recovery_kit" &&
-          (device.state === "active" || device.state === "revocation_pending")
-        ) {
-          await syncMembership(account);
-          kitJob = undefined;
-          notice = "キットの権限ログを公開しました。キットのページで確認を完了してください。";
-          await job.finish().catch(ignore);
-          return;
-        }
-        await sleep(1500);
-      }
-      /* oxlint-enable eslint/no-await-in-loop */
-      if (!closed) {
-        kitJob = undefined;
+      const result = await app.settleKit(job, pageLifetime.signal);
+      if (result === "closed" || pageLifetime.signal.aborted) return;
+      kitJob = undefined;
+      if (result === "expired") {
         notice = "";
         error = "キットの登録を確認できませんでした。キットのページからやり直してください。";
+      } else {
+        notice = "キットの権限ログを公開しました。キットのページで確認を完了してください。";
       }
     } catch (cause) {
       notice = "";
@@ -184,8 +177,7 @@
       const before = app.list?.devices.filter((d) => d.state === "active").length ?? 0;
       if (before > 0 && app.list?.devices.every((d) => d.state !== "enrolling")) {
         await finish().catch(ignore);
-        const account = app.account;
-        if (account !== undefined) await syncMembership(account).catch(ignore);
+        await app.refreshMembership().catch(ignore);
         notice = "端末が追加されました。";
         return;
       }
@@ -205,12 +197,11 @@
       const account = app.account;
       if (account === undefined) return;
       const result = await revokeDevice(account.api, device.device_key);
-      await syncMembership(account).catch(ignore);
+      await app.refreshDevices().catch(ignore);
       notice =
         result.state === "revocation_pending"
           ? "キットを失効する手続きを始めました。72 時間後に効きます。それまでは取り消せます。"
           : "失効しました。";
-      await app.refresh();
     });
   }
 
@@ -220,7 +211,7 @@
       if (account === undefined) return;
       await cancelRevocation(account.api, device.device_key);
       notice = "キットの失効を取り消しました。";
-      await app.refresh();
+      await app.refreshDevices().catch(ignore);
     });
   }
 
@@ -286,18 +277,19 @@
       <ul class="plain">
         {#each visible as device (device.device_key)}
           {@const grace = kitGraceMessage(device, now)}
+          {@const pending = kitPublicationPending(device)}
           <li class="card">
             <div class="row">
               <div>
                 <strong>{device.name}</strong>
                 {#if device.device_key === self}<span class="badge ok">この端末</span>{/if}
                 <div class="muted">
-                  {KIND_LABELS[device.kind]}・{STATE_LABELS[device.state]}・追加 {when(
-                    device.created_at,
-                  )}
+                  {KIND_LABELS[device.kind]}・{pending
+                    ? "権限ログの公開待ち"
+                    : STATE_LABELS[device.state]}・追加 {when(device.created_at)}
                   {#if device.kit_generation !== undefined}
-                    ・世代 {device.kit_generation}{device.kit_generation ===
-                    list?.current_kit_generation
+                    ・世代 {device.kit_generation}{!pending &&
+                    device.kit_generation === list?.current_kit_generation
                       ? "（最新）"
                       : ""}
                   {/if}
@@ -394,6 +386,10 @@
       {#if kitJob && !waitingForKit}
         {@const job = kitJob}
         <button type="button" onclick={() => settleKit(job)}>キットの権限ログの公開を再試行</button>
+      {:else if pendingPublication && !waitingForKit}
+        <button type="button" disabled={busy} onclick={() => guarded(() => app.refreshDevices())}>
+          キットの権限ログの公開を再試行
+        </button>
       {/if}
     </section>
 

@@ -14,6 +14,7 @@
   import { sameBytes } from "../../../web/src/lib/storage/bytes.ts";
 
   let saveUrl = $state("");
+  let filename = $state("");
   let error = $state("");
   let download: Uint8Array | undefined;
   let confirmedFile: Uint8Array | undefined;
@@ -24,7 +25,11 @@
     confirmedFile = undefined;
   }
 
-  export async function saveAndRead(file: Uint8Array, signal: AbortSignal): Promise<Uint8Array> {
+  export async function saveAndRead(
+    file: Uint8Array,
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<Uint8Array> {
     if (signal.aborted) {
       file.fill(0);
       throw new Error("recovery_channel");
@@ -32,6 +37,7 @@
     clearReadBack();
     const bytes = new Uint8Array(file);
     file.fill(0);
+    filename = `rime-recovery-kit-${generation}.json`;
     saveUrl = URL.createObjectURL(new Blob([bytes], { type: "application/json" }));
     download = bytes;
     error = "";
@@ -83,7 +89,7 @@
 {#if saveUrl}
   <p role="status">新しいキットを保存し、保存したファイルを選んで確認してください。</p>
   <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- local download blob -->
-  <a href={saveUrl} download="rime-recovery-kit.json">新しいキットを保存</a>
+  <a href={saveUrl} download={filename}>新しいキットを保存</a>
   <label for="saved">保存したファイル</label>
   <input id="saved" type="file" accept=".json,.rime,application/json" onchange={verifyDownload} />
   {#if error}<p role="alert" class="error">{error}</p>{/if}

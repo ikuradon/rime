@@ -3,8 +3,9 @@ import { afterEach, expect, test, vi } from "vite-plus/test";
 
 const now = 2_000_000;
 const mocks = vi.hoisted(() => ({
-  refresh: vi.fn<() => Promise<void>>(),
-  publish: vi.fn<() => Promise<void>>(),
+  refresh: vi.fn<() => Promise<void>>(() => Promise.resolve()),
+  settle: vi.fn<() => Promise<string>>(),
+  members: undefined as ReadonlySet<string> | undefined,
   finish: vi.fn<() => Promise<void>>(),
   list: undefined as unknown,
 }));
@@ -27,7 +28,11 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
     get list() {
       return mocks.list;
     },
-    refresh: mocks.refresh,
+    get publishedMembers() {
+      return mocks.members;
+    },
+    refreshDevices: mocks.refresh,
+    settleKit: mocks.settle,
   },
 }));
 vi.mock("../../lib/account/index.ts", () => ({
@@ -40,7 +45,6 @@ vi.mock("../../lib/account/index.ts", () => ({
 vi.mock("../../lib/ui/device-flow.ts", () => ({
   addDevice: () => Promise.resolve({ finish: mocks.finish }),
 }));
-vi.mock("../../lib/ui/membership.ts", () => ({ syncMembership: mocks.publish }));
 
 const { default: Page } = await import("./+page.svelte");
 
@@ -53,6 +57,7 @@ const listWith = (device: ReturnType<typeof kit>) => ({
 
 afterEach(() => {
   cleanup();
+  mocks.members = undefined;
   vi.clearAllMocks();
 });
 
@@ -82,9 +87,10 @@ test("a kit's publication failure remains retryable without offering the kit aga
       { ...kit("active", 0), device_key: "33".repeat(32), state: "enrolling" },
     ],
   };
-  mocks.publish
-    .mockRejectedValueOnce(new Error("offline"))
-    .mockImplementationOnce(() => Promise.resolve());
+  mocks.settle.mockRejectedValueOnce(new Error("offline")).mockImplementationOnce(async () => {
+    await mocks.finish();
+    return "published";
+  });
   mocks.finish.mockImplementationOnce(() => Promise.resolve());
   render(Page);
   await fireEvent.input(screen.getByLabelText("招待コード"), {
@@ -93,10 +99,23 @@ test("a kit's publication failure remains retryable without offering the kit aga
   await fireEvent.change(screen.getByLabelText("種類"), { target: { value: "recovery_kit" } });
   await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
 
-  const retry = await screen.findByRole("button", { name: "キットの権限ログの公開を再試行" });
+  await screen.findByText(/キットの権限ログを公開できませんでした/u);
+  const retry = screen.getByRole("button", { name: "キットの権限ログの公開を再試行" });
   expect(mocks.finish).not.toHaveBeenCalled();
   await fireEvent.click(retry);
   expect(await screen.findByText(/キットの権限ログを公開しました/u)).toBeTruthy();
-  expect(mocks.publish).toHaveBeenCalledTimes(2);
+  expect(mocks.settle).toHaveBeenCalledTimes(2);
   expect(mocks.finish).toHaveBeenCalledTimes(1);
+});
+
+test("an activated kit appears as awaiting publication until its key is in a verified checkpoint", async () => {
+  mocks.list = { ...listWith(kit("active", 0)), current_kit_generation: 1 };
+  const waiting = render(Page);
+  expect(await screen.findByText(/復旧キット・権限ログの公開待ち/u)).toBeTruthy();
+  expect(screen.queryByText(/世代 1（最新）/u)).toBeNull();
+  waiting.unmount();
+
+  mocks.members = new Set([kit("active", 0).device_key]);
+  render(Page);
+  expect(await screen.findByText(/復旧キット・有効.*世代 1（最新）/u)).toBeTruthy();
 });

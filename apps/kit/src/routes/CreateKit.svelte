@@ -45,8 +45,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
   import { kitOrigin, recoveryError } from "../../../web/src/lib/account/recovery-runtime.ts";
-  import { verifySavedKit } from "../../../web/src/lib/account/recovery-kit.ts";
-  import { sleep } from "../../../web/src/lib/ui/time.ts";
+  import { waitForSavedKit } from "./kit-verification.ts";
   import SaveKit from "./SaveKit.svelte";
 
   let { onreset }: { onreset: () => void } = $props();
@@ -61,11 +60,14 @@
   let error = $state("");
   let status = $state("招待コードを作っています。");
   const pairingLifetime = new AbortController();
-  const kitFetch: typeof fetch = (input, init) =>
-    fetch(input, {
+  const kitFetch: typeof fetch = (input, init) => {
+    const signals = [pairingLifetime.signal, AbortSignal.timeout(12_000)];
+    if (init?.signal) signals.push(init.signal);
+    return fetch(input, {
       ...init,
-      signal: AbortSignal.any([pairingLifetime.signal, AbortSignal.timeout(12_000)]),
+      signal: AbortSignal.any(signals),
     });
+  };
 
   async function startPairing() {
     busy = true;
@@ -111,18 +113,11 @@
     error = "";
     status = "キットの登録を確認しています。";
     try {
-      const file = await pairing.enrollment.activate((bytes) => {
+      const file = await pairing.enrollment.activate((bytes, generation) => {
         status = "";
-        return saver.saveAndRead(bytes, pairingLifetime.signal);
+        return saver.saveAndRead(bytes, generation, pairingLifetime.signal);
       });
-      try {
-        pairingFileSaved = true;
-        invite = "";
-        status = "登録済みのブラウザが公開した権限ログを確認しています。";
-        await waitForKitLog(db, file);
-      } finally {
-        file.fill(0);
-      }
+      await verifyFile(file, db);
       ready = true;
       status = "新しいキットを確認しました。ファイルは安全な場所に保管してください。";
     } catch (cause) {
@@ -130,7 +125,7 @@
         status = "";
         if (pairingFileSaved) {
           error =
-            "権限ログを確認できませんでした。登録済みのブラウザの「端末」で公開を確認し、もう一度お試しください。確認が済むまで保存したファイルは使わないでください。";
+            "権限ログを確認できませんでした。登録済みのブラウザの「端末」を開き、権限ログが公開されたらもう一度確認してください。確認が済むまで保存したファイルは使わないでください。";
         } else if (cause instanceof ApiFailure && cause.code === "enrollment_closed") {
           clearPairing();
           error = recoveryError(cause);
@@ -151,21 +146,23 @@
     }
   }
 
-  async function waitForKitLog(storage: Connection, file: Uint8Array) {
-    const wasm = await loadKitWasm();
-    // D1 checks for activation separately and might still be publishing the epoch.
-    /* oxlint-disable eslint/no-await-in-loop */
-    for (let attempt = 0; ; attempt += 1) {
-      pairingLifetime.signal.throwIfAborted();
-      try {
-        await verifySavedKit(wasm, storage, webOrigin, file, kitFetch);
-        return;
-      } catch (cause) {
-        if (attempt === 4 || pairingLifetime.signal.aborted) throw cause;
-      }
-      await sleep(1500);
+  async function verifyFile(file: Uint8Array, storage: Connection) {
+    try {
+      pairingFileSaved = true;
+      invite = "";
+      status =
+        "登録済みのブラウザが公開した権限ログを確認しています。「端末」のページを閉じた場合は開き直してください。確認が済むまで保存したファイルは使わないでください。";
+      await waitForSavedKit({
+        wasm: await loadKitWasm(),
+        db: storage,
+        origin: webOrigin,
+        file,
+        signal: pairingLifetime.signal,
+        fetcher: kitFetch,
+      });
+    } finally {
+      file.fill(0);
     }
-    /* oxlint-enable eslint/no-await-in-loop */
   }
 
   onMount(() => {
@@ -186,7 +183,8 @@
   <p>
     登録済みのブラウザで Rime の「端末」ページを開き、「端末を追加する」で種類を
     「復旧キット」にして、下のコードを貼り付けてください。このコードは 10 分で期限が切れます。
-    追加後は「ファイルの作成へ進む」を選んでください。
+    追加後は「ファイルの作成へ進む」を選んでください。ファイルを読み戻すと、登録済みのブラウザが権限ログを公開します。
+    「端末」のページを開いておくか、閉じた場合は開き直してください。
   </p>
   <label for="kit-invite">招待コード</label>
   <textarea id="kit-invite" rows="4" readonly spellcheck="false" value={invite}></textarea>

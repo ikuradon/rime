@@ -6,16 +6,19 @@ import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
 import { enablePush, startPush, type PushStatus } from "./push.ts";
 import { apiFor, runtime, type Runtime } from "./runtime.ts";
+import { ignore, sleep } from "./time.ts";
 
 export type Phase = "loading" | "failed" | Exclude<Boot["kind"], "ready"> | "ready";
+export type KitJob = { key: string; finish: () => Promise<void> };
 
 /** 画面が共有する状態。重い部品は lib/ の呼び出しだけで、画面はここを読む。 */
-class AppState {
+export class AppState {
   phase = $state<Phase>("loading");
   failure = $state("");
   info = $state.raw<ServerInfo>();
   account = $state.raw<Account>();
   list = $state.raw<DeviceList>();
+  publishedMembers = $state.raw<ReadonlySet<string>>();
   boot = $state.raw<Boot>();
   /** persist() の結果。まだ分からなければ null。 */
   persistent = $state<boolean | null>(null);
@@ -45,6 +48,7 @@ class AppState {
         this.account = result.account;
         this.list = result.list;
         this.phase = "ready";
+        void this.refreshMembership().catch(ignore);
         this.persistent = await persisted();
         this.watch();
         if (info !== null) this.push = await startPush(result.account, info);
@@ -61,21 +65,78 @@ class AppState {
   }
 
   /** 端末一覧を取り直す。 */
-  async refresh(): Promise<void> {
+  async refresh(): Promise<DeviceList | undefined> {
     const account = this.account;
-    if (account === undefined) return;
+    if (account === undefined) return undefined;
     try {
-      this.list = await devices(account.api);
+      const list = await devices(account.api);
+      if (this.account !== account) return undefined;
+      this.list = list;
+      return list;
     } catch (error) {
       this.failure = describeError(error);
+      return undefined;
     }
+  }
+
+  async refreshMembership(): Promise<ReadonlySet<string> | undefined> {
+    const account = this.account;
+    if (
+      account === undefined ||
+      this.list?.devices.some(
+        (entry) => entry.device_key === account.key.publicKey && entry.state === "active",
+      ) !== true
+    )
+      return undefined;
+    const members = await syncMembership(account);
+    if (this.account !== account) return undefined;
+    this.publishedMembers = members;
+    return members;
+  }
+
+  /** Visiting the roster also resumes publication from the server's live membership. */
+  async refreshDevices(): Promise<void> {
+    await this.refresh();
+    await this.refreshMembership();
+  }
+
+  async settleKit(job: KitJob, signal: AbortSignal): Promise<"published" | "closed" | "expired"> {
+    const account = this.account;
+    if (account === undefined) return "closed";
+    const deadline = performance.now() + 15 * 60_000;
+    /* oxlint-disable eslint/no-await-in-loop */
+    while (performance.now() < deadline) {
+      if (signal.aborted || this.account !== account) return "closed";
+      const list = await this.refresh();
+      if (signal.aborted || this.account !== account) return "closed";
+      const entry = list?.devices.find((device) => device.device_key === job.key);
+      const current = account.api.now();
+      if (
+        entry?.state === "revoked" ||
+        (entry?.revocation_at !== undefined && entry.revocation_at <= current)
+      )
+        break;
+      if (
+        entry?.kind === "recovery_kit" &&
+        (entry.state === "active" || entry.state === "revocation_pending") &&
+        (await this.refreshMembership())?.has(job.key) === true
+      ) {
+        await job.finish().catch(ignore);
+        return "published";
+      }
+      await sleep(1500, signal);
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+    return signal.aborted ? "closed" : "expired";
   }
 
   /** 登録・追加が終わった端末を ready にする。 */
   async adopt(account: Account, persistent: boolean, publish = false): Promise<void> {
     // 新しいアカウントの最初の鍵世代。失敗しても画面は使え、後で端末の追加などのときにやり直す。
     await account.api.server().catch(() => null);
-    if (publish) await syncMembership(account).catch(() => null);
+    this.publishedMembers = publish
+      ? ((await syncMembership(account).catch(() => null)) ?? undefined)
+      : undefined;
     this.account = account;
     this.persistent = persistent;
     this.list = await devices(account.api);
@@ -98,17 +159,23 @@ class AppState {
     if (this.channel !== undefined) return;
     this.channel = new BroadcastChannel(ACCOUNT_CHANNEL);
     this.channel.addEventListener("message", (event: MessageEvent<unknown>) => {
-      if (parseAccountMessage(event.data) !== null) void this.refresh();
+      const message = parseAccountMessage(event.data);
+      if (message?.type === "devices_changed") void this.refreshDevices().catch(ignore);
+      else if (message !== null) void this.refresh();
     });
     this.timer = setInterval(() => {
-      if (document.visibilityState === "visible") void this.refresh();
+      if (document.visibilityState === "visible") void this.refreshDevices().catch(ignore);
     }, 30_000);
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") void this.refresh();
-    });
+    document.addEventListener("visibilitychange", this.onVisibility);
   }
 
+  private readonly onVisibility = (): void => {
+    if (document.visibilityState === "visible") void this.refreshDevices().catch(ignore);
+  };
+
   close(): void {
+    if (this.channel !== undefined)
+      document.removeEventListener("visibilitychange", this.onVisibility);
     this.channel?.close();
     clearInterval(this.timer);
   }

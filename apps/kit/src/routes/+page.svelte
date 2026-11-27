@@ -192,13 +192,13 @@
       storage,
       webOrigin,
       attempt.enrollment,
-      (file) => {
+      (file, generation) => {
         status = "";
         if (!saveKit) {
           file.fill(0);
           throw new Error("recovery_channel");
         }
-        return saveKit.saveAndRead(file, peer.signal);
+        return saveKit.saveAndRead(file, generation, peer.signal);
       },
       async () => {
         status = "新しいキットの権限ログを確認しています。";
