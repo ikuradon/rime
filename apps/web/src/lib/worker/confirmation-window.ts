@@ -1,16 +1,11 @@
 import { CONFIRM_ROUTE } from "../ui/confirm-contract.ts";
 
-interface ConfirmationRoute {
-  href: string;
-  visible: boolean;
-}
-
 /** WindowClient.url describes the document load and can lag behind SvelteKit navigation. */
 export async function currentConfirmationRoute(client: {
   postMessage(message: unknown, transfer: Transferable[]): void;
-}): Promise<ConfirmationRoute | undefined> {
+}): Promise<string | undefined> {
   const { port1, port2 } = new MessageChannel();
-  const response = Promise.withResolvers<ConfirmationRoute | null>();
+  const response = Promise.withResolvers<string | null>();
   const timeout = setTimeout(() => {
     response.resolve(null);
   }, 250);
@@ -18,16 +13,7 @@ export async function currentConfirmationRoute(client: {
     "message",
     (event: MessageEvent<unknown>) => {
       const data = event.data;
-      response.resolve(
-        data !== null &&
-          typeof data === "object" &&
-          "href" in data &&
-          typeof data.href === "string" &&
-          "visible" in data &&
-          typeof data.visible === "boolean"
-          ? { href: data.href, visible: data.visible }
-          : null,
-      );
+      response.resolve(typeof data === "string" && URL.canParse(data) ? data : null);
     },
     { once: true },
   );

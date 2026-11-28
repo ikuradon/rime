@@ -8,6 +8,7 @@ import { join, resolve as resolvePath, extname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const root = resolvePath(process.argv[2] ?? "apps/web/build");
+const mode = process.argv[3];
 const types = {
   ".js": "text/javascript",
   ".html": "text/html",
@@ -170,25 +171,43 @@ try {
   );
   assert.deepEqual(clientUrls, [origin + "/"], "Chromium still reports the loaded document URL");
 
-  await evaluate(`(async () => {
-    const registration = await navigator.serviceWorker.ready;
-    await registration.showNotification("Rime local regression", {
-      tag: "rime-local-same-job", data: { url: ${JSON.stringify(clicked)} }
-    });
-  })()`);
-  await evaluate(
-    `(async () => {
-    const [notice] = await self.registration.getNotifications({ tag: "rime-local-same-job" });
-    if (!notice) throw Error("Expected a real notification");
-    const event = new Event("notificationclick");
-    const pending = [];
-    Object.defineProperty(event, "notification", { value: notice });
-    event.waitUntil = promise => pending.push(promise);
-    self.dispatchEvent(event);
-    await Promise.all(pending);
-  })()`,
-    worker,
-  );
+  if (mode === "--route-timeout" || mode === "--broadcast-only") {
+    await evaluate(
+      `(() => {
+      const original = WindowClient.prototype.postMessage;
+      WindowClient.prototype.postMessage = function (message, ...rest) {
+        if (message.type === "rime.confirm-route") return;
+        if (${mode === "--broadcast-only"} && message.type === "rime.navigate")
+          throw new Error("direct message unavailable");
+        return original.call(this, message, ...rest);
+      };
+    })()`,
+      worker,
+    );
+  }
+
+  const clickNotification = async () => {
+    await evaluate(`(async () => {
+      const registration = await navigator.serviceWorker.ready;
+      await registration.showNotification("Rime local regression", {
+        tag: "rime-local-same-job", data: { url: ${JSON.stringify(clicked)} }
+      });
+    })()`);
+    await evaluate(
+      `(async () => {
+      const [notice] = await self.registration.getNotifications({ tag: "rime-local-same-job" });
+      if (!notice) throw Error("Expected a real notification");
+      const event = new Event("notificationclick");
+      const pending = [];
+      Object.defineProperty(event, "notification", { value: notice });
+      event.waitUntil = promise => pending.push(promise);
+      self.dispatchEvent(event);
+      await Promise.all(pending);
+    })()`,
+      worker,
+    );
+  };
+  await clickNotification();
   assert.equal(await evaluate("location.pathname + location.search"), current);
   assert.equal(await evaluate("window.confirmationDocument"), documentId);
   assert.equal(
@@ -205,6 +224,19 @@ try {
   assert.doesNotMatch(trace, /click-navigate|click-open/u);
   // oxlint-disable-next-line eslint/no-console -- output the diagnostic evidence for the browser run
   console.log("Same job via SvelteKit goto, different notice deadline:", trace);
+  if (mode === "--route-timeout" || mode === "--broadcast-only") {
+    await clickNotification();
+    await wait(
+      () => evaluate(`location.pathname + location.search === ${JSON.stringify(clicked)}`),
+      "the page to apply the notification hint",
+    );
+    await send("Page.navigate", { url: origin + "/diagnostics" }, page);
+    const secondTrace = await wait(async () => {
+      const content = await evaluate('document.querySelector("pre")?.textContent');
+      return content?.match(/ click-done$/gmu)?.length === 2 ? content : null;
+    }, "both processed clicks");
+    assert.doesNotMatch(secondTrace, /click-navigate|click-open/u);
+  }
 
   // With no registered account, a job push can display only the method-neutral fallback.
   const push = { type: "job", account_id: account, job_id: job, deadline: 4_102_444_800 };

@@ -3,6 +3,7 @@ import {
   CONFIRM_PATH,
   confirmationTarget,
   sameSharedConfirmation,
+  type ConfirmationClickMessage,
 } from "../ui/confirm-contract.ts";
 
 import type { LocalEvent, WorkerEvent } from "./diagnostics.ts";
@@ -11,6 +12,7 @@ import { probeTarget } from "./notification-probe.ts";
 declare const RIME_NOTIFICATION_PROBE: boolean;
 
 interface WindowLike {
+  readonly id?: string;
   readonly url: string;
   focus(): Promise<unknown>;
   navigate(url: string): Promise<WindowLike | null>;
@@ -36,10 +38,12 @@ export async function openNotificationTarget(
     shared = false,
     localTrace,
     currentRoute,
+    broadcast,
   }: {
     shared?: boolean;
     localTrace?: (event: LocalEvent, count?: number) => void;
-    currentRoute?: (client: WindowLike) => Promise<{ href: string } | undefined>;
+    currentRoute?: (client: WindowLike) => Promise<string | undefined>;
+    broadcast?: (clientId: string, message: ConfirmationClickMessage) => Promise<boolean>;
   } = {},
 ): Promise<void> {
   if (data === null || typeof data !== "object" || !("url" in data)) {
@@ -82,15 +86,27 @@ export async function openNotificationTarget(
       return false;
     }
   };
-  const routes =
-    shared && target.pathname === CONFIRM_PATH && currentRoute !== undefined
-      ? await Promise.all(local.map((client) => currentRoute(client)))
-      : [];
-  const same = local.find((client, index) => {
-    const href = routes[index]?.href ?? client.url;
+  const sharedConfirmation = shared && target.pathname === CONFIRM_PATH;
+  const matches = (href: string): boolean => {
     return href.split("#")[0] === target.href || (shared && sameSharedConfirmation(href, target));
-  });
-  const existing = same ?? (home ? undefined : local[0]);
+  };
+  const routes =
+    sharedConfirmation && currentRoute !== undefined
+      ? await Promise.all(
+          local.map((client) =>
+            currentRoute(client).then(
+              (href) => href ?? null,
+              () => null,
+            ),
+          ),
+        )
+      : local.map(({ url }) => url);
+  const known = routes.findIndex((href) => href !== null && matches(href));
+  const possible = local.findIndex(
+    (client, index) => routes[index] === null && matches(client.url),
+  );
+  const selected = known >= 0 ? known : possible >= 0 ? possible : home ? -1 : 0;
+  const existing = local[selected];
   if (existing === undefined) {
     trace((await openTarget()) ? "click-done" : "click-failed");
     return;
@@ -108,9 +124,36 @@ export async function openNotificationTarget(
     trace(focused ? "click-done" : "click-failed");
     return;
   }
+  const message = { type: CONFIRM_NAVIGATION, url: target.pathname + target.search } as const;
+  const deliver = (client: WindowLike, hint: typeof message): boolean => {
+    trace("click-message");
+    try {
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Service Worker の WindowClient
+      client.postMessage(hint);
+      localTrace?.("click-message-ok");
+      return true;
+    } catch (error) {
+      localTrace?.("click-message-failed");
+      if (localTrace === undefined && !sharedConfirmation) throw error;
+      return false;
+    }
+  };
+  let atTarget = selected === known || selected === possible;
+  if (sharedConfirmation) {
+    const hint = { ...message, attempt: crypto.randomUUID() };
+    const sent = deliver(existing, hint);
+    const heard =
+      existing.id !== undefined && broadcast !== undefined
+        ? await broadcast(existing.id, hint)
+        : false;
+    if (focused || sent || heard || atTarget) {
+      trace("click-done");
+      return;
+    }
+  }
+
   let recipient = existing;
-  let atTarget = same !== undefined;
-  if (same === undefined) {
+  if (!atTarget) {
     trace("click-navigate");
     try {
       const navigated = await existing.navigate(target.href);
@@ -125,16 +168,7 @@ export async function openNotificationTarget(
       // navigate が失敗しても、アプリ側の受信処理に任せる。
     }
   }
-  // Client の URL が一致していても、アプリ内ですでに別の画面に進んでいる場合がある。
-  trace("click-message");
-  try {
-    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Service Worker の WindowClient
-    recipient.postMessage({ type: CONFIRM_NAVIGATION, url: target.pathname + target.search });
-    localTrace?.("click-message-ok");
-    trace("click-done");
-  } catch (error) {
-    localTrace?.("click-message-failed");
-    if (localTrace === undefined) throw error;
-    trace(atTarget || (await openTarget()) ? "click-done" : "click-failed");
-  }
+  // A shared confirmation already received both hints before falling back to navigation.
+  const sent = !sharedConfirmation && deliver(recipient, message);
+  trace(sent || atTarget || (await openTarget()) ? "click-done" : "click-failed");
 }
