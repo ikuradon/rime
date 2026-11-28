@@ -14,11 +14,16 @@ export function failure(): never {
   throw new ApiFailure("conflict");
 }
 
+export interface RecoveryBrowserStateKey {
+  kind: "recovery-browser";
+  origin: string;
+}
+
 type RecoveryStateKey =
-  | { kind: "recovery-browser"; origin: string }
+  | RecoveryBrowserStateKey
   | { kind: "replacement-kit" | "kit-recovery"; origin: string; source: string; recipient: string };
 
-function storageKey(key: RecoveryStateKey): string {
+export function storageKey(key: RecoveryStateKey): string {
   switch (key.kind) {
     case "recovery-browser":
       return `recovery-browser:${key.origin}`;
@@ -28,6 +33,17 @@ function storageKey(key: RecoveryStateKey): string {
     default:
       throw new TypeError("unknown recovery state");
   }
+}
+
+export function isRecoveryBrowserStateKey(value: unknown): value is RecoveryBrowserStateKey {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "kind" in value &&
+    value.kind === "recovery-browser" &&
+    "origin" in value &&
+    typeof value.origin === "string"
+  );
 }
 
 export function getRecoveryState<T>(db: DbSource, key: RecoveryStateKey): Promise<T | undefined> {

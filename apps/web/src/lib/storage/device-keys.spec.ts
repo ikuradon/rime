@@ -1,3 +1,4 @@
+import { META_KEYS, STORES } from "./schema.ts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -8,7 +9,7 @@ import {
   loadCurrentDeviceKey,
   saveDeviceKey,
 } from "./device-keys.ts";
-import { rawDb, bytes, freshFactory, hex, tab } from "./test-support.ts";
+import { rawDb, rawGet, bytes, freshFactory, hex, tab } from "./test-support.ts";
 
 describe("device keys", () => {
   const key = hex(0x11);
@@ -77,8 +78,14 @@ describe("device key pointer", () => {
     const second = hex(0x44);
     const slot = "recovery-browser:https://rime.example";
     const results = await Promise.allSettled([
-      saveDeviceKey(tabA, key, bytes(1), slot),
-      saveDeviceKey(tabB, second, bytes(2), slot),
+      saveDeviceKey(tabA, key, bytes(1), {
+        kind: "recovery-browser",
+        origin: "https://rime.example",
+      }),
+      saveDeviceKey(tabB, second, bytes(2), {
+        kind: "recovery-browser",
+        origin: "https://rime.example",
+      }),
     ]);
     expect(results.map(({ status }) => status).toSorted()).toEqual(["fulfilled", "rejected"]);
     const current = await currentDevicePublicKey(tabA);
@@ -95,4 +102,15 @@ describe("device key pointer", () => {
     expect([key, second]).toContain(current);
     expect(metadata).toEqual({ deviceKey: current });
   });
+});
+
+it("rejects a raw meta key before writing the device key or pointer", async () => {
+  const connection = tab(freshFactory());
+  // @ts-expect-error Registration callers must provide a typed recovery slot, not a meta key.
+  await expect(saveDeviceKey(connection, hex(3), bytes(4), "current_device_key")).rejects.toThrow(
+    /invalid recovery browser slot/u,
+  );
+  expect(await currentDevicePublicKey(connection)).toBeNull();
+  expect(await rawGet(connection, STORES.deviceKeys, hex(3))).toBeUndefined();
+  expect(await rawGet(connection, STORES.meta, META_KEYS.currentDeviceKey)).toBeUndefined();
 });

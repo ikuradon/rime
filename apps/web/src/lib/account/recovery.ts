@@ -6,6 +6,7 @@ import {
   loadPairingIdentity,
   type DbSource,
   type PersistentStorage,
+  type RecoveryBrowserStateKey,
 } from "../storage/index.ts";
 import type { PermissionLogOptions } from "../sync/log.ts";
 import { publishMembership } from "../sync/membership.ts";
@@ -66,10 +67,10 @@ export class RecoveryBrowser {
     canStart: boolean,
     fetcher?: typeof fetch,
   ): Promise<RecoveryBrowser> {
-    const slot = `recovery-browser:${origin}`;
+    const slot: RecoveryBrowserStateKey = { kind: "recovery-browser", origin };
     const [current, own] = await Promise.all([
       currentDevicePublicKey(db),
-      getRecoveryState<{ deviceKey: string }>(db, { kind: "recovery-browser", origin }),
+      getRecoveryState<{ deviceKey: string }>(db, slot),
     ]);
     if (current === null ? !canStart : own?.deviceKey !== current) failure();
     const key = current === null ? wasm.DeviceKey.generate() : await openCurrentDevice(wasm, db);

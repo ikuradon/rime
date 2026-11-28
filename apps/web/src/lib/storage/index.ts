@@ -61,6 +61,7 @@ export {
   BrowserSlotsFull,
   failure,
   getRecoveryState,
+  type RecoveryBrowserStateKey,
   saveRecoveryState,
   removeRecoveryState,
 } from "./recovery-state.ts";

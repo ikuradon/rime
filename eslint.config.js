@@ -1,5 +1,7 @@
 // Oxlint handles general TS/JS rules. ESLint applies the storage boundary to
 // product scripts and also checks Svelte templates.
+import eslintComments from "@eslint-community/eslint-plugin-eslint-comments";
+import { getStaticValue } from "@eslint-community/eslint-utils";
 import { dirname, resolve } from "node:path";
 import svelte from "eslint-plugin-svelte";
 import { defineConfig } from "eslint/config";
@@ -34,6 +36,8 @@ const rawMembers = new Set([
   "openKeyCursor",
 ]);
 const webLib = resolve(import.meta.dirname, "apps/web/src/lib");
+const wasmEntry = resolve(import.meta.dirname, "crates/rime-wasm/pkg/rime_wasm.js");
+const globalNames = new Set(["globalThis", "window", "self"]);
 
 /** @param {string} name */
 function rawIndexedDb(name) {
@@ -46,12 +50,12 @@ function rawIndexedDb(name) {
  * @returns {"test" | "internal" | null}
  */
 function blockedImport(filename, specifier) {
+  const path = specifier.replace(/[?#].*$/u, "");
+  const stem = path.replace(/\.(?:js|ts|mjs)$/u, "");
   if (
-    specifier.startsWith("fake-indexeddb") ||
-    helperNames.some(
-      (name) => specifier.endsWith(`/${name}.ts`) || specifier.endsWith(`/${name}`),
-    ) ||
-    /\.spec\./u.test(specifier)
+    path.startsWith("fake-indexeddb") ||
+    helperNames.some((name) => stem.endsWith(`/${name}`)) ||
+    /\.spec\./u.test(path)
   ) {
     return "test";
   }
@@ -63,6 +67,79 @@ function blockedImport(filename, specifier) {
   if (marker === -1 || filename.includes(storagePath)) return null;
   const target = resolved.slice(marker + storagePath.length);
   return publicStorage.has(target) ? null : "internal";
+}
+
+/**
+ * @param {import("eslint").Rule.Node} node
+ * @returns {node is Extract<import("eslint").Rule.Node, {type: "CallExpression"}>}
+ */
+function isViteGlob(node) {
+  if (node.type !== "CallExpression") return false;
+  const { callee } = node;
+  return (
+    callee.type === "MemberExpression" &&
+    callee.object.type === "MetaProperty" &&
+    callee.object.meta.name === "import" &&
+    callee.object.property.name === "meta" &&
+    (callee.computed
+      ? callee.property.type === "Literal" && callee.property.value === "glob"
+      : callee.property.type === "Identifier" && callee.property.name === "glob")
+  );
+}
+
+/**
+ * @param {import("eslint").Rule.RuleContext} context
+ * @param {import("eslint").Rule.Node} node
+ */
+function checkGlob(context, node) {
+  if (!isViteGlob(node)) return;
+  const first = node.arguments[0];
+  const patterns = first?.type === "ArrayExpression" ? first.elements : [first];
+  for (const pattern of patterns) {
+    if (pattern?.type !== "Literal" || typeof pattern.value !== "string") {
+      context.report({ node, messageId: "dynamic" });
+      continue;
+    }
+    if (resolve(dirname(context.filename), pattern.value) === wasmEntry) continue;
+    context.report({
+      loc: pattern.loc ?? node.loc,
+      messageId: blockedImport(context.filename, pattern.value) ?? "dynamic",
+    });
+  }
+}
+
+/**
+ * @param {import("eslint").Rule.RuleContext} context
+ * @param {import("eslint").Rule.Node} node
+ */
+function checkComputed(context, node) {
+  if (node.type !== "MemberExpression" || !node.computed || context.filename.includes(storagePath))
+    return;
+  const { object, property } = node;
+  if (property.type !== "Literal" && object.type === "Identifier" && globalNames.has(object.name)) {
+    context.report({ node, messageId: "raw" });
+    return;
+  }
+  // The Literal visitor checks this case.
+  if (property.type === "Literal") return;
+  const result = getStaticValue(property, context.sourceCode.getScope(node));
+  if (typeof result?.value === "string" && rawIndexedDb(result.value)) {
+    context.report({ node, messageId: "raw" });
+  }
+}
+
+/**
+ * @param {import("eslint").Rule.RuleContext} context
+ * @param {import("eslint").Rule.Node | null | undefined} source
+ */
+function checkImport(context, source) {
+  if (source === null || source === undefined) return;
+  if (source.type !== "Literal" || typeof source.value !== "string") {
+    context.report({ node: source, messageId: "dynamic" });
+    return;
+  }
+  const messageId = blockedImport(context.filename, source.value);
+  if (messageId !== null) context.report({ node: source, messageId });
 }
 
 /** @type {import("eslint").Rule.RuleModule} */
@@ -79,17 +156,6 @@ const storageBoundary = {
   create(context) {
     const file = context.filename;
 
-    /** @param {import("eslint").Rule.Node | null | undefined} source */
-    function checkImport(source) {
-      if (source === null || source === undefined) return;
-      if (source.type !== "Literal" || typeof source.value !== "string") {
-        context.report({ node: source, messageId: "dynamic" });
-        return;
-      }
-      const messageId = blockedImport(file, source.value);
-      if (messageId !== null) context.report({ node: source, messageId });
-    }
-
     /**
      * @param {import("eslint").Rule.Node} node
      * @param {unknown} name
@@ -100,17 +166,23 @@ const storageBoundary = {
     }
 
     return {
+      CallExpression: (node) => {
+        checkGlob(context, node);
+      },
+      MemberExpression: (node) => {
+        checkComputed(context, node);
+      },
       ImportDeclaration: (node) => {
-        checkImport(node.source);
+        checkImport(context, node.source);
       },
       ExportNamedDeclaration: (node) => {
-        checkImport(node.source);
+        checkImport(context, node.source);
       },
       ExportAllDeclaration: (node) => {
-        checkImport(node.source);
+        checkImport(context, node.source);
       },
       ImportExpression: (node) => {
-        checkImport(node.source);
+        checkImport(context, node.source);
       },
       Identifier: (node) => {
         checkRaw(node, node.name);
@@ -227,8 +299,19 @@ export default defineConfig(
   {
     files: sourceFiles,
     ignores: testFiles,
-    plugins: { rime: { rules: { "storage-boundary": storageBoundary } } },
-    rules: { "rime/storage-boundary": "error" },
+    plugins: {
+      rime: { rules: { "storage-boundary": storageBoundary } },
+      "eslint-comments": eslintComments,
+    },
+    rules: {
+      "rime/storage-boundary": "error",
+      "eslint-comments/no-unlimited-disable": "error",
+      "eslint-comments/no-restricted-disable": [
+        "error",
+        "rime/storage-boundary",
+        "eslint-comments/*",
+      ],
+    },
   },
   {
     files: ["apps/{web,kit}/src/**/*.{ts,js}", "packages/*/src/**/*.{ts,js}"],

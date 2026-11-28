@@ -1,5 +1,10 @@
 import { assertBytes, assertHex32, copyBytes, sameBytes } from "./bytes.ts";
 import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import {
+  isRecoveryBrowserStateKey,
+  storageKey,
+  type RecoveryBrowserStateKey,
+} from "./recovery-state.ts";
 import { isDeviceAccountRecord, isDeviceKeyRecord, row } from "./records.ts";
 import { META_KEYS, STORES, type DeviceAccountRecord, type DeviceKeyRecord } from "./schema.ts";
 
@@ -16,6 +21,24 @@ export interface StoredDeviceKey {
   bytes: Uint8Array;
 }
 
+function reserveRecoveryKey(
+  tx: IDBTransaction,
+  record: DeviceKeyRecord,
+  recovery: string,
+  fail: (error: unknown) => void,
+): void {
+  const meta = tx.objectStore(STORES.meta);
+  onSuccess(meta.count(META_KEYS.currentDeviceKey), (count) => {
+    if (count !== 0) {
+      fail(new DeviceKeyConflictError());
+      return;
+    }
+    tx.objectStore(STORES.deviceKeys).add(record, record.publicKey);
+    meta.put(record.publicKey, META_KEYS.currentDeviceKey);
+    meta.put({ deviceKey: record.publicKey }, recovery);
+  });
+}
+
 /**
  * Stores a device key before any account exists, and makes it this browser's
  * current key (only when it is new: saving a key that is already stored again
@@ -28,25 +51,21 @@ export async function saveDeviceKey(
   source: DbSource,
   publicKeyHex: string,
   exported: Uint8Array,
-  recoverySlot?: string,
+  recoverySlot?: RecoveryBrowserStateKey,
 ): Promise<void> {
   assertHex32(publicKeyHex, "device public key");
   assertBytes(exported, "device key bytes");
+  if (recoverySlot !== undefined && !isRecoveryBrowserStateKey(recoverySlot)) {
+    throw new TypeError("invalid recovery browser slot");
+  }
+  const recovery = recoverySlot === undefined ? undefined : storageKey(recoverySlot);
   const own = copyBytes(exported);
   await commit(source, "device-key", (tx, fail) => {
     const keys = tx.objectStore(STORES.deviceKeys);
     const meta = tx.objectStore(STORES.meta);
     const record: DeviceKeyRecord = { publicKey: publicKeyHex, bytes: own, createdAt: Date.now() };
-    if (recoverySlot !== undefined) {
-      onSuccess(meta.count(META_KEYS.currentDeviceKey), (count) => {
-        if (count !== 0) {
-          fail(new DeviceKeyConflictError());
-          return;
-        }
-        keys.add(record, publicKeyHex);
-        meta.put(publicKeyHex, META_KEYS.currentDeviceKey);
-        meta.put({ deviceKey: publicKeyHex }, recoverySlot);
-      });
+    if (recovery !== undefined) {
+      reserveRecoveryKey(tx, record, recovery, fail);
       return;
     }
     onSuccess(keys.get(publicKeyHex), (value) => {
