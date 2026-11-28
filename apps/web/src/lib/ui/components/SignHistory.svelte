@@ -41,12 +41,13 @@
       <li>
         <span class="ic"><Icon name="hourglass" /></span>
         <span class="tx">
+          <b>{wait.what}</b>
           <span class="who">
             <span class="chip warn tiny">未検証</span>
             {#if wait.app.name !== null}<span>『{wait.app.name}』</span>{/if}
             <span class="mono">C {shortKey(wait.app.client)}</span>
           </span>
-          <span>{wait.what} · まだ結果が出ていません。成功には数えません。</span>
+          <span>まだ結果が出ていません。成功には数えません。</span>
         </span>
         <span class="meta">
           <span class="chip warn">あと {Math.max(0, wait.deadline - now)} 秒</span>
@@ -72,11 +73,11 @@
       <li class:danger={row.kind === "denied"}>
         <span class="ic"><Icon name={ICON[row.kind]} /></span>
         <span class="tx">
+          <b>{row.what}</b>
           <span class="who">
             <span class="chip warn tiny">未検証</span>
             {#if row.app.name !== null}<span>『{row.app.name}』</span>{/if}
             <span class="mono">C {shortKey(row.app.client)}</span>
-            <span>· {row.what}</span>
           </span>
           <span>{row.note}</span>
         </span>
