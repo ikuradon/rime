@@ -20,6 +20,7 @@ import { notificationStamp, type NotificationCleanup } from "./notification-clea
 import { NotificationMailbox, notificationSettings } from "./notification-mailbox.ts";
 import { SharedMailbox } from "./shared-mailbox.ts";
 import { Tenure } from "./tenure.ts";
+import { either } from "./transport.ts";
 
 type JobPush = Extract<PushMessage, { type: "job" }>;
 const NOTIFICATION_LOOKUP_MS = 250;
@@ -142,13 +143,15 @@ export class SharedWorker {
     action: (signal: AbortSignal) => Promise<T>,
   ): Promise<T | null> {
     const controller = new AbortController();
-    const timeout = Promise.withResolvers<null>();
-    const timer = setTimeout(() => {
-      controller.abort();
-      timeout.resolve(null);
-    }, NOTIFICATION_STORAGE_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, NOTIFICATION_STORAGE_MS);
+    });
     try {
-      return await Promise.race([action(controller.signal), timeout.promise]);
+      return await Promise.race([action(controller.signal), timeout]);
     } catch {
       return null;
     } finally {
@@ -168,12 +171,14 @@ export class SharedWorker {
   }
 
   private async currentNotice(tag?: string) {
-    const fallback = Promise.withResolvers<null>();
-    const timer = setTimeout(() => {
-      fallback.resolve(null);
-    }, NOTIFICATION_LOOKUP_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const fallback = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(null);
+      }, NOTIFICATION_LOOKUP_MS);
+    });
     try {
-      return await Promise.race([this.options.notifier.current(tag), fallback.promise]);
+      return await Promise.race([this.options.notifier.current(tag), fallback]);
     } catch {
       return null;
     } finally {
@@ -306,7 +311,7 @@ export class SharedWorker {
     }
     await this.withNotificationStorage(async (storageSignal) => {
       const ids = { account, job };
-      const journalSignal = AbortSignal.any([signal, storageSignal]);
+      const journalSignal = either(signal, storageSignal);
       const replacement = await this.notifications.replacementFor(ids, journalSignal);
       if (replacement !== undefined && replacement.fence !== wait.fence)
         await this.notifications.forgetReplacement(ids, replacement.instance, journalSignal);

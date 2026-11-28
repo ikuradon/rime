@@ -548,12 +548,50 @@ test("t105: a verified new fence drops the old replacement even when display fai
   const entries = new NotificationMailbox(r.db);
   await entries.replace({ account, job }, { original: "old", instance: "replacement", fence: 1 });
   r.show.mockRejectedValueOnce(new Error("show failed"));
-  await r.make().resume(account, job);
+  const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  Reflect.deleteProperty(AbortSignal, "any");
+  try {
+    await r.make().resume(account, job);
+  } finally {
+    if (any !== undefined) Object.defineProperty(AbortSignal, "any", any);
+  }
   expect(await r.mailbox.read({ account, device, job })).toMatchObject({
     fence: 2,
     phase: "ready",
   });
   expect(await entries.replacementFor({ account, job })).toBeUndefined();
+});
+
+test("t105: delivery displays the generic notice without Promise.withResolvers", async () => {
+  const r = rig();
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  // Exercise the delivery timers separately from the existing job tenure and DB helpers.
+  const read = vi.spyOn(NotificationMailbox.prototype, "replacementFor").mockResolvedValueOnce({
+    original: "old",
+    instance: "replacement",
+    fence: 1,
+    expiresAt: Date.now() + 1000,
+  });
+  const withResolvers = Object.getOwnPropertyDescriptor(Promise, "withResolvers");
+  const restore = () => {
+    if (withResolvers !== undefined) Object.defineProperty(Promise, "withResolvers", withResolvers);
+  };
+  r.syncClock.mockImplementationOnce(() => {
+    restore();
+    return Promise.resolve(true);
+  });
+  Reflect.deleteProperty(Promise, "withResolvers");
+  try {
+    await r.make().push(push);
+  } finally {
+    restore();
+    read.mockRestore();
+  }
+  expect(r.show.mock.lastCall?.[0].options).toMatchObject({
+    body: NOTICE_JOB,
+    tag: jobTag(account, job),
+  });
+  expect(r.run).toHaveBeenCalledOnce();
 });
 
 test.each([false, true])(
