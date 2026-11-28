@@ -17,12 +17,7 @@ import {
   restrictClient,
   type ClientSettings,
 } from "./clients.ts";
-import {
-  connected,
-  permission,
-  simultaneousPosts,
-  tabStorage,
-} from "./clients-logout-test-support.ts";
+import { connected, permission, pausedEnd } from "./clients-logout-test-support.ts";
 import { required, stubStorage } from "./flow-support.ts";
 
 beforeEach(stubStorage);
@@ -37,14 +32,21 @@ async function rowOf(settings: ClientSettings, client: string) {
   );
 }
 
-function withEndTransport(settings: ClientSettings, server: DeviceServer, transport: typeof fetch) {
+function withEndTransport(
+  settings: ClientSettings,
+  server: DeviceServer,
+  transport: typeof fetch,
+  onSessionList?: () => void,
+) {
   const api = new ApiClient(
     settings.api.origin,
     settings.api.signer,
-    (input, options) =>
-      requestUrl(input).endsWith("/v1/sessions/end")
-        ? transport(input, options)
-        : server.forward(input, options),
+    (input, options) => {
+      const path = new URL(requestUrl(input)).pathname;
+      if (path === "/v1/sessions/end") return transport(input, options);
+      if (path === "/v1/sessions" && options?.method === "GET") onSessionList?.();
+      return server.forward(input, options);
+    },
     server.address,
     settings.api.protocol,
   );
@@ -97,12 +99,14 @@ test.skipIf(!available).each(protocols)(
       });
       const afterLogout = await logHead(settings.log);
 
-      await expect(resumeLogouts(lossy)).rejects.toMatchObject({ code: "network" });
+      expect(await resumeLogouts(lossy)).toMatchObject([
+        { client, status: "failed", cause: { code: "network" } },
+      ]);
       expect(await rowOf(settings, client)).toMatchObject({
         logoutPending: true,
         session: { state: "logged_out", generation: 2 },
       });
-      expect(await resumeLogouts(lossy)).toBe(1);
+      expect(await resumeLogouts(lossy)).toEqual([{ client, status: "completed" }]);
       expect(await rowOf(settings, client)).toMatchObject(confirmedEnd);
       expect(sent).toHaveLength(2);
       expect(expectSameBytes(sent)).toBe(true);
@@ -125,12 +129,29 @@ test.skipIf(!available)(
         code: "network",
       });
       const head = await logHead(settings.log);
-      const requests = simultaneousPosts(server);
-      const tab = withEndTransport(settings, server, requests.transport);
-      expect(await Promise.all([resumeLogouts(tab), resumeLogouts({ ...tab })])).toEqual([1, 1]);
+      const gate = pausedEnd(server);
+      const tab = withEndTransport(settings, server, gate.transport);
+      const read = vi.fn<() => void>();
+      const secondTab = withEndTransport(settings, server, gate.transport, read);
+      const first = resumeLogouts(tab);
+      await gate.entered;
+      const second = resumeLogouts(secondTab);
+      try {
+        await expect
+          .poll(async () => {
+            const { pending } = await navigator.locks.query();
+            return pending?.map((lock) => lock.name);
+          })
+          .toContain(`rime:client-logout:${settings.accountId}:${settings.signerKey}:${client}`);
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        gate.release();
+      }
+      const completed = [{ client, status: "completed" }];
+      expect(await Promise.all([first, second])).toEqual([completed, completed]);
+      expect(gate.transport).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(1);
       expect(await rowOf(settings, client)).toMatchObject(confirmedEnd);
-      expect(requests.status).toEqual([200, 200]);
-      expect(expectSameBytes(requests.sent)).toBe(true);
       expect(await logHead(settings.log)).toEqual(head);
     } finally {
       await server.close();
@@ -145,16 +166,24 @@ test.skipIf(!available)(
     const server = await launchDeviceServer(1);
     try {
       const { settings, client } = await connected(server, 1);
-      const requests = simultaneousPosts(server);
-      const tab = withEndTransport(settings, server, requests.transport);
-      // 両方が別々の操作 ID を作った場合を再現する。
-      const other = { ...tab, pending: tabStorage() };
-      const row = await rowOf(settings, client);
-      await Promise.all([logoutClient(tab, row), logoutClient(other, row)]);
-      expect(requests.status.toSorted((a, b) => a - b)).toEqual([200, 409]);
-      expect(expectSameBytes(requests.sent)).toBe(false);
+      let status: number | undefined;
+      const forwardAfterWinner: typeof fetch = async (input, options) => {
+        // ブラウザのロックを共有しない端末が同じ世代の終了を先に確定する。
+        await settings.api.request("POST", "/v1/sessions/end", {
+          op_id: opId(),
+          account_id: settings.accountId,
+          client_key: client,
+          end: "logout",
+          expected_generation: 1,
+        });
+        const response = await server.forward(input, options);
+        status = response.status;
+        return response;
+      };
+      const tab = withEndTransport(settings, server, forwardAfterWinner);
+      await logoutClient(tab, await rowOf(settings, client));
+      expect(status).toBe(409);
       expect(await rowOf(tab, client)).toMatchObject(confirmedEnd);
-      expect(await rowOf(other, client)).toMatchObject(confirmedEnd);
     } finally {
       await server.close();
     }
@@ -176,7 +205,7 @@ test.skipIf(!available)(
         code: "forbidden",
         client,
       });
-      expect(await resumeLogouts(rejected)).toBe(0);
+      expect(await resumeLogouts(rejected)).toEqual([]);
       expect(refuse).toHaveBeenCalledTimes(1);
       const remaining = await rowOf(settings, client);
       expect(remaining).toMatchObject({
@@ -247,7 +276,9 @@ test.skipIf(!available).each(replacements)(
       });
       await replace(settings, client);
 
-      await expect(resumeLogouts(lossy)).rejects.toMatchObject({ code: "conflict" });
+      expect(await resumeLogouts(lossy)).toMatchObject([
+        { client, status: "failed", cause: { code: "conflict" } },
+      ]);
       expect(sent).toHaveLength(1);
       expect(await rowOf(settings, client)).toMatchObject({
         connected: true,

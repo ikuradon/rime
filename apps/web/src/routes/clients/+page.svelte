@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import { LogoutStopped } from "../../lib/ui/client-logout.ts";
@@ -24,7 +25,10 @@
   let notice = $state("");
   let busy = $state(false);
   let ending = $state<string>();
-  let stopped = $state<{ client: string; message: string }>();
+  const stopped = new SvelteMap<string, string>();
+  const stoppedWithoutRow = $derived(
+    [...stopped].filter(([client]) => !rows.some((row) => row.client === client)),
+  );
   // 開いたフォームは、利用者に見せた行の世代に束縛する。
   let editing = $state<
     { client: string; kind: "unblock" | "reauthorize"; generation: number } | undefined
@@ -44,8 +48,10 @@
   async function readRows(current: ClientSettings): Promise<void> {
     try {
       rows = await listClients(current);
-      const settled = rows.find((row) => row.client === stopped?.client)?.session?.state;
-      if (settled === "logged_out" || settled === "blocked") stopped = undefined;
+      for (const row of rows) {
+        if (row.session?.state === "logged_out" || row.session?.state === "blocked")
+          stopped.delete(row.client);
+      }
     } catch (cause) {
       error ||= describeError(cause);
     } finally {
@@ -64,14 +70,13 @@
   function showLogoutFailure(cause: unknown): void {
     const message = `ログアウトを完了できませんでした。${describeError(cause)}`;
     if (cause instanceof LogoutStopped && cause.code !== "conflict") {
-      stopped = {
-        client: cause.client,
-        message:
-          message +
+      stopped.set(
+        cause.client,
+        message +
           " 一覧から再試行できます。接続アプリ側に切断操作があれば、そちらからも切断できます。",
-      };
+      );
     } else {
-      error = message;
+      error ||= message;
     }
   }
 
@@ -83,7 +88,12 @@
     try {
       await continueApprovals(current);
       try {
-        if ((await resumeLogouts(current)) > 0) notice = "中断していたログアウトを完了しました。";
+        const results = await resumeLogouts(current);
+        for (const result of results) {
+          if (result.status === "failed") showLogoutFailure(result.cause);
+        }
+        if (results.some((result) => result.status === "completed"))
+          notice = "中断していたログアウトを完了しました。";
       } catch (cause) {
         showLogoutFailure(cause);
       }
@@ -116,7 +126,7 @@
     if (current === undefined || busy) return;
     busy = true;
     ending = logout;
-    if (logout !== undefined && logout === stopped?.client) stopped = undefined;
+    if (logout !== undefined) stopped.delete(logout);
     error = "";
     notice = "";
     try {
@@ -175,7 +185,10 @@
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
     <p class="muted">この署名器につないだことのある Nostr クライアントです。</p>
-    {#if error || stopped}<p class="error" role="alert">{error || stopped?.message}</p>{/if}
+    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#each stoppedWithoutRow as [client, message] (client)}
+      <p class="error" role="alert">{short(client)} {message}</p>
+    {/each}
     {#if notice}<p class="success" role="status">{notice}</p>{/if}
     <div class="actions">
       <button type="button" class="secondary" onclick={reload} disabled={busy}>
@@ -219,6 +232,9 @@
               </div>
             </div>
           </div>
+          {#if stopped.has(row.client)}
+            <p class="error" role="alert">{stopped.get(row.client)}</p>
+          {/if}
           {#if editing?.client === row.client}
             <PermissionEditor
               initial={row.permissions !== undefined && row.permissions.methods.length > 0
@@ -277,7 +293,7 @@
                     disabled={busy}
                     onclick={() => logout(row)}
                   >
-                    {row.logoutPending || stopped?.client === row.client
+                    {row.logoutPending || stopped.has(row.client)
                       ? "ログアウトを再試行する"
                       : "ログアウトさせる"}
                   </button>

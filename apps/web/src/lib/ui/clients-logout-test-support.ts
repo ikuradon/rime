@@ -1,6 +1,7 @@
+import { vi } from "vite-plus/test";
 import type { DeviceServer } from "../account/integration-support.ts";
 import { opId } from "../api/index.ts";
-import { append, type ClientSettings } from "./client-settings.ts";
+import { append } from "./client-settings.ts";
 import { browser } from "./flow-support.ts";
 import { syncMembership } from "./membership.ts";
 import { Registration } from "./registration-flow.ts";
@@ -8,38 +9,15 @@ import { settingsOf } from "./session-support.ts";
 
 export const permission = { methods: ["sign_event"] as const, kinds: [{ from: 1, to: 1 }] };
 
-export function simultaneousPosts(server: DeviceServer) {
-  const both = Promise.withResolvers<void>();
-  const sent: Uint8Array[] = [];
-  const status: number[] = [];
-  const transport: typeof fetch = async (input, options) => {
-    const body = options?.body;
-    if (!(body instanceof Uint8Array)) throw new TypeError("expected the logout body");
-    sent.push(new Uint8Array(body));
-    if (sent.length === 2) both.resolve();
-    await both.promise;
-    const response = await server.forward(input, options);
-    status.push(response.status);
-    return response;
-  };
-  return { transport, sent, status };
-}
-
-export function tabStorage(): NonNullable<ClientSettings["pending"]> {
-  const entries = new Map<string, string>();
-  return {
-    get length() {
-      return entries.size;
-    },
-    key: (i) => [...entries.keys()][i] ?? null,
-    getItem: (key) => entries.get(key) ?? null,
-    setItem(key, value) {
-      entries.set(key, value);
-    },
-    removeItem(key) {
-      entries.delete(key);
-    },
-  };
+export function pausedEnd(server: DeviceServer) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const transport = vi.fn<typeof fetch>(async (input, options) => {
+    entered.resolve();
+    await release.promise;
+    return server.forward(input, options);
+  });
+  return { transport, entered: entered.promise, release: release.resolve };
 }
 
 export async function connected(server: DeviceServer, protocol: 1 | 2) {

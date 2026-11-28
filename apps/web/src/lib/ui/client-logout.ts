@@ -82,6 +82,29 @@ function ended(row: ClientSession | undefined, op: PendingLogout): boolean {
   return row?.state === "logged_out" && row.generation === op.generation + 1;
 }
 
+function withLogoutLock<T>(
+  settings: ClientSettings,
+  client: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  const locks = globalThis.navigator?.locks;
+  if (typeof locks?.request !== "function") return Promise.reject(new ApiFailure("unavailable"));
+  return locks.request(
+    `rime:client-logout:${settings.accountId}:${settings.signerKey}:${client}`,
+    {
+      mode: "exclusive",
+    },
+    work,
+  );
+}
+
+async function logoutRow(settings: ClientSettings, client: string, api: ClientSettings["api"]) {
+  const list = await api.request<ClientSessionList>("GET", "/v1/sessions");
+  return list.sessions.find(
+    (row) => row.signer_key === settings.signerKey && row.client_key === client,
+  );
+}
+
 /** 元の接続を照合する。通信の結果が不明なら保存した本文で再開する。 */
 async function finishLogout(settings: ClientSettings, op: PendingLogout): Promise<void> {
   const storage = pendingStorage(settings);
@@ -101,10 +124,7 @@ async function finishLogout(settings: ClientSettings, op: PendingLogout): Promis
 
 async function applyLogout(settings: ClientSettings, op: PendingLogout): Promise<void> {
   const api = settings.api.withRequestTimeout(10_000);
-  const latest = async () =>
-    (await api.request<ClientSessionList>("GET", "/v1/sessions")).sessions.find(
-      (row) => row.signer_key === settings.signerKey && row.client_key === op.client,
-    );
+  const latest = () => logoutRow(settings, op.client, api);
   const superseded = (): never => {
     throw new LogoutStopped(op.client, new ApiFailure("conflict"));
   };
@@ -160,28 +180,53 @@ async function postEnd(
   throw new ApiFailure("unavailable");
 }
 
-export async function logoutClient(settings: ClientSettings, row: ClientRow): Promise<void> {
-  const pending = loadLogouts(settings).find((op) => op.client === row.client);
-  if (pending !== undefined) return finishLogout(settings, pending);
-  const { session } = row;
-  if (session?.state !== "known") throw new ApiFailure("conflict");
-  const op: PendingLogout = {
-    operationId: opId(),
-    client: row.client,
-    generation: session.generation,
-    updatedAt: session.updated_at,
-    updatedBy: session.updated_by,
-    connectionSeq: row.connectionSeq,
-  };
-  pendingStorage(settings).setItem(logoutPrefix(settings) + op.operationId, JSON.stringify(op));
-  await finishLogout(settings, op);
+export function logoutClient(settings: ClientSettings, row: ClientRow): Promise<void> {
+  return withLogoutLock(settings, row.client, async () => {
+    const pending = loadLogouts(settings).find((op) => op.client === row.client);
+    if (pending !== undefined) return finishLogout(settings, pending);
+    const { session } = row;
+    if (session?.state !== "known") throw new ApiFailure("conflict");
+    const op: PendingLogout = {
+      operationId: opId(),
+      client: row.client,
+      generation: session.generation,
+      updatedAt: session.updated_at,
+      updatedBy: session.updated_by,
+      connectionSeq: row.connectionSeq,
+    };
+    pendingStorage(settings).setItem(logoutPrefix(settings) + op.operationId, JSON.stringify(op));
+    await finishLogout(settings, op);
+  });
 }
 
+export type LogoutResumeResult =
+  | { client: string; status: "completed" | "skipped" }
+  | { client: string; status: "failed"; cause: unknown };
+
 /** 設定画面に戻ったとき、保存済みの切断を再開する。 */
-export async function resumeLogouts(settings: ClientSettings): Promise<number> {
-  const pending = loadLogouts(settings);
-  const results = await Promise.allSettled(pending.map((op) => finishLogout(settings, op)));
-  const failed = results.find((result) => result.status === "rejected");
-  if (failed !== undefined) throw failed.reason;
-  return results.length;
+export function resumeLogouts(settings: ClientSettings): Promise<LogoutResumeResult[]> {
+  return Promise.all(loadLogouts(settings).map((op) => resumeLogout(settings, op)));
+}
+
+async function resumeLogout(
+  settings: ClientSettings,
+  op: PendingLogout,
+): Promise<LogoutResumeResult> {
+  const { client, operationId } = op;
+  try {
+    const status = await withLogoutLock(settings, client, async () => {
+      const key = logoutPrefix(settings) + operationId;
+      const pending = parseLogout(pendingStorage(settings).getItem(key));
+      if (pending?.operationId === operationId && pending.client === client) {
+        await finishLogout(settings, pending);
+        return "completed";
+      }
+      // ロック待ちの間に別タブが保留を片付けた。以降は一覧で照合するだけ。
+      const row = await logoutRow(settings, client, settings.api.withRequestTimeout(10_000));
+      return ended(row, op) ? "completed" : "skipped";
+    });
+    return { client, status };
+  } catch (cause) {
+    return { client, status: "failed", cause };
+  }
 }
