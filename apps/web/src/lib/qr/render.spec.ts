@@ -29,7 +29,7 @@ const CSP = `const directives: Directives = {
   "script-src": ["self", "wasm-unsafe-eval"],
   "style-src": ["self"],
   // API は同じオリジン。Relay への接続は SW・サーバが行い、画面は行わない。
-  "connect-src": ["self"],
+  "connect-src": connectSrc(observability),
   "img-src": ["self", "data:"],
   "manifest-src": ["self"],
   "worker-src": ["self"],
@@ -39,5 +39,7 @@ const CSP = `const directives: Directives = {
 
 test("the production CSP in vite.config.ts is unchanged by the QR", () => {
   // I5（17ca38f）時点の原文。QR は SVG を DOM に挿すだけで、CSP には何も足さない。変えるときは設計と合わせて更新する。
+  // connect-src は観測のビルド設定で決まる。既定（フラグなし）が ['self'] のままであることは
+  // observability/build-config.spec.ts と check-observability-bundle.mjs が確かめる。
   expect(viteConfig).toContain(CSP);
 });

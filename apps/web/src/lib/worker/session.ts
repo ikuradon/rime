@@ -1,4 +1,4 @@
-import { Signer } from "../signer/index.ts";
+import { Signer, type SignerOptions } from "../signer/index.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import type { Runtime } from "../ui/runtime.ts";
 import type { ServerClock } from "./clock.ts";
@@ -9,11 +9,13 @@ import { handleRevoked } from "./revoked.ts";
 import { ready, runtime, type Ready } from "./session-runtime.ts";
 import { gatedFetch } from "./transport.ts";
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- one session wires the api, log and signer
 function sessionOf(
   rt: Runtime,
   clock: ServerClock,
   found: NonNullable<Ready>,
   hooks: SessionHooks,
+  stage?: SignerOptions["stage"],
 ): WorkerSession {
   const { key, accountId, identity } = found;
   // 通信はジョブの締め切りで打ち切る（待ちが止まってもロックを持ち続けない）。
@@ -40,6 +42,7 @@ function sessionOf(
     wasm,
     log,
     approve: hooks.approve,
+    ...(stage === undefined ? {} : { stage }),
   });
   return {
     handlePush: (message) => signer.handlePush(message),
@@ -64,13 +67,17 @@ function sessionOf(
  * この端末の署名器を、一件の push の処理のために作る。端末がアカウントに入っていなければ null。
  * 端末鍵のハンドル（wasm）は close() で放す。
  */
-export function openWorkerSession(origin: string, clock: ServerClock): WorkerDeps["open"] {
+export function openWorkerSession(
+  origin: string,
+  clock: ServerClock,
+  stage?: SignerOptions["stage"],
+): WorkerDeps["open"] {
   return async (hooks) => {
     const rt = await runtime(origin);
     const found = await ready(rt);
     if (found === null) return null;
     try {
-      return sessionOf(rt, clock, found, hooks);
+      return sessionOf(rt, clock, found, hooks, stage);
     } catch (error) {
       found.key.free();
       throw error;

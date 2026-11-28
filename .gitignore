@@ -21,3 +21,6 @@ dist/
 
 # NIP-46 probe client key (docs/iphone-rime.md)
 .probe/
+
+# Observability: local runtime config for the dev server (see docs/web-observability.md)
+apps/web/static/rime-obs.json

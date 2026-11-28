@@ -16,6 +16,7 @@ import type { PushResult, SignerOptions } from "./index.ts";
 import { consistentClaim, hex32, isApiError } from "./jobs.ts";
 import { current, finalize, permissionsFor, type DecisionRecord } from "./ledger.ts";
 import { perform, type Answer } from "./methods.ts";
+import { notify } from "./stage.ts";
 import { decodeSharedRequest, NoReply, verifiedRequest } from "./request.ts";
 import {
   authorizeSharedEffect,
@@ -33,6 +34,7 @@ import {
 } from "./shared-proposal.ts";
 
 // The caller owns the job Web Lock throughout this operation.
+// oxlint-disable-next-line eslint/max-lines-per-function -- claim, run and release with the stage notifications
 export async function handleSharedJob(
   options: SignerOptions,
   context: ConversationContext,
@@ -63,6 +65,7 @@ export async function handleSharedJob(
     let claim = await jobs.claim(id, wait === undefined ? {} : { approval_fence: wait.fence });
     claim = checkedClaim(claim, id);
     lease = claim.lease;
+    notify(options, wait === undefined ? "claimed" : "resumed", id);
     // An existing lease could have consumed a nonce before the worker stopped.
     if (outcome.lease_expires_at !== undefined) {
       claim = checkedClaim(await jobs.claim(id, { restart: lease }), id);
@@ -78,8 +81,12 @@ export async function handleSharedJob(
       isApiError(error, "job_closed") ||
       isApiError(error, "not_found") ||
       isApiError(error, "forbidden")
-    )
+    ) {
+      notify(options, "released", id);
       return { kind: "released" };
+    }
+    // 別の端末が lease を持っている（conflict）のは失敗ではない。例外はそのまま投げる。
+    notify(options, isApiError(error, "conflict") ? "released" : "failed", id);
     throw error;
   }
 }
@@ -211,6 +218,7 @@ async function republish(
     "republished",
   );
   if (reply.event_id !== eventId) throw new NoReply();
+  notify(input.options, "completed", job.job_id);
   return { kind: "republished", eventId };
 }
 
@@ -472,9 +480,11 @@ async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<Push
     const observed = await context.jobs.outcome(job.job_id);
     if (observed.approval?.fence !== job.lease.fence) throw error;
   }
+  notify(input.options, "deferred", job.job_id);
   return { kind: "deferred" };
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- the stage notifications mark each phase in order
 async function execute(input: Inbound, record: DecisionRecord): Promise<PushResult> {
   const {
     options: { log, wasm, relayCandidates },
@@ -488,6 +498,7 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
   } = input;
   const auth = () => authorizeLatest(input);
   const initial = await auth();
+  notify(input.options, "signing", job.job_id);
   let answer: Answer =
     initial.kind === "deny"
       ? { error: initial.reason }
@@ -498,6 +509,7 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
           : await perform(context, job, request, [], relayCandidates ?? (() => []));
   let snapshot = await current(log);
   let response = encryptedResponse(context, job, identity.client, identity.requestId, answer, key);
+  notify(input.options, "signed", job.job_id);
   const recordHistory = () =>
     appendApproval(log, snapshot, {
       kind: "job_history",
@@ -521,6 +533,7 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
     if (confirmed.kind !== "deny" || confirmed.reason !== latest.reason) throw new NoReply();
   }
   const result = await completeResponse(context, job, identity.client, answer, share, response);
+  notify(input.options, "completed", job.job_id);
   if (record.effect?.kind === "connect" || record.effect?.kind === "grant")
     await finalize(log, context.jobs, job.job_id);
   return { ...result, display, automatic: record.approvalSource === undefined };

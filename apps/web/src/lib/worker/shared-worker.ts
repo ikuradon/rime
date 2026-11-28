@@ -13,6 +13,7 @@ import { openOutcome } from "../sync/reconcile.ts";
 import { isRecord } from "../api/error.ts";
 import { confirmUrl, jobLockName } from "../ui/confirm-contract.ts";
 import { shortKey } from "../ui/client-meta.ts";
+import { notify, type StageNotifier } from "../signer/stage.ts";
 import type { DbSource } from "../storage/index.ts";
 import type { WorkerDeps } from "./handler-types.ts";
 import { jobNotice, jobTag, NOTICE_ASK } from "./notice.ts";
@@ -52,6 +53,8 @@ interface SharedWorkerOptions {
   syncClock: WorkerDeps["syncClock"];
   changed(account: string, job: string, signal: AbortSignal): Promise<void>;
   report?: WorkerDeps["report"];
+  /** Value-free stage notifications for observability; never changes the flow. */
+  stage?: StageNotifier;
 }
 
 export class SharedWorker {
@@ -537,6 +540,7 @@ export class SharedWorker {
     signal.throwIfAborted();
     if (deadline <= jobs.api.now()) return this.project(session, outcome, undefined, signal);
     if (!(await this.show(spec))) return;
+    notify(this.options, "approval_requested", job);
     if (replaced !== undefined)
       await this.notifications.forgetReplacement(ids, replaced.instance, signal);
     await this.mailbox.markApprovalNotified(row, signal);

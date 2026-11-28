@@ -18,7 +18,7 @@ import { openWorkerSession } from "../lib/worker/session.ts";
 import { syncClock } from "../lib/worker/session-runtime.ts";
 import { Connection } from "../lib/storage/connection.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
-import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
+import { createWorkerObserver } from "../lib/observability/worker.ts";
 
 import { jobProtocol } from "../lib/ui/runtime.ts";
 import { parsePushMessage } from "../lib/worker/payload.ts";
@@ -40,9 +40,11 @@ const collect = () => notifier.collect().catch(() => {});
 const clock = new ServerClock();
 const approvalChannel = new BroadcastChannel(APPROVAL_CHANNEL);
 const db = new Connection();
-const diagnostics = new WorkerDiagnostics(db);
+// 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
+const observer = createWorkerObserver();
+const diagnostics = observer.diagnostics(db);
 const handler = new PushHandler({
-  open: openWorkerSession(self.location.origin, clock),
+  open: openWorkerSession(self.location.origin, clock, observer.stage),
   syncClock: syncClock(self.location.origin, clock),
   notifier,
   ...(jobProtocol === 2 && {
@@ -58,6 +60,7 @@ const handler = new PushHandler({
   report: (where, error) => {
     // 秘密を含めないよう、場所と例外の名前だけ。
     console.warn("rime sw", where, error instanceof Error ? error.name : "error");
+    observer.report(where, error);
   },
 });
 
@@ -68,7 +71,7 @@ const shared =
         locks: navigator.locks,
         notifier,
         syncClock: syncClock(self.location.origin, clock),
-        open: openSharedSession(self.location.origin, clock),
+        open: openSharedSession(self.location.origin, clock, observer.stage),
         changed: async (account, job, signal) => {
           for (const client of await self.clients.matchAll({
             type: "window",
@@ -83,7 +86,9 @@ const shared =
         },
         report: (where, error) => {
           console.warn("rime sw", where, error instanceof Error ? error.name : "error");
+          observer.report(where, error);
         },
+        ...(observer.stage === undefined ? {} : { stage: observer.stage }),
       })
     : undefined;
 
@@ -91,6 +96,12 @@ const cleanup = async () => {
   await shared?.cleanup();
 };
 const collectShared = () => cleanup().then(collect);
+
+// 観測の送信の完了は、処理の Promise とは別に waitUntil へ登録する（処理は観測先の遅れを待たない）。
+function observed<T>(event: ExtendableEvent, work: Promise<T>): Promise<T> {
+  event.waitUntil(observer.after(work));
+  return work;
+}
 
 function waitForShared(
   event: ExtendableEvent,
@@ -128,22 +139,26 @@ function payload(event: PushEvent): unknown {
 
 self.addEventListener("push", (event) => {
   const data = payload(event);
+  observer.pushReceived(data);
   const message = shared === undefined ? null : parsePushMessage(data);
   const keepAlive = (pending: Promise<void>) => {
     event.waitUntil(pending);
   };
   if (shared === undefined) {
-    event.waitUntil(handler.handle(data, keepAlive));
+    event.waitUntil(observed(event, handler.handle(data, keepAlive)));
   } else {
     const work =
       message?.type === "job"
-        ? shared.push(message, keepAlive).catch(() => {})
+        ? observer.timeShared(message.type, () => shared.push(message, keepAlive)).catch(() => {})
         : handler.handle(data, keepAlive);
     waitForShared(
       event,
-      message?.type === "job" || message?.type === "sync"
-        ? work.then(() => shared.tick(message.account_id))
-        : work,
+      observed(
+        event,
+        message?.type === "job" || message?.type === "sync"
+          ? work.then(() => shared.tick(message.account_id))
+          : work,
+      ),
       cleanup,
     );
   }
@@ -164,11 +179,14 @@ self.addEventListener("message", (event) => {
     return;
   const hint = sharedHint(event.data);
   if (hint?.type === "approval.tick")
-    waitForShared(event, shared.tick(hint.account), collectShared);
+    waitForShared(event, observed(event, shared.tick(hint.account)), collectShared);
   if (hint?.type === "approval.resume")
     waitForShared(
       event,
-      shared.resume(hint.account, hint.job).then(() => shared.tick(hint.account)),
+      observed(
+        event,
+        shared.resume(hint.account, hint.job).then(() => shared.tick(hint.account)),
+      ),
       collectShared,
     );
 });
@@ -180,17 +198,21 @@ self.addEventListener("notificationclick", (event) => {
   diagnostics.record("click", attempt);
   const data: unknown = event.notification.data;
   event.waitUntil(
-    openNotificationTarget(self.clients, self.location.origin, data, (step) => {
-      diagnostics.record(step, attempt);
-    })
-      .catch(() => {
-        diagnostics.record("click-failed", attempt);
+    observed(
+      event,
+      openNotificationTarget(self.clients, self.location.origin, data, (step) => {
+        diagnostics.record(step, attempt);
       })
-      .then(() => diagnostics.flush()),
+        .catch(() => {
+          diagnostics.record("click-failed", attempt);
+        })
+        .then(() => diagnostics.flush()),
+    ),
   );
   if (shared !== undefined && data !== null && typeof data === "object" && "url" in data) {
     const target = confirmationTarget(data.url, self.location.origin);
     const query = target === null ? null : parseConfirmQuery(target.searchParams);
-    if (query !== null) waitForShared(event, shared.resume(query.accountId, query.jobId), cleanup);
+    if (query !== null)
+      waitForShared(event, observed(event, shared.resume(query.accountId, query.jobId)), cleanup);
   }
 });

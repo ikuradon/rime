@@ -5,6 +5,7 @@ import { expect, test, vi } from "vite-plus/test";
 import { ApiFailure } from "../api/index.ts";
 import type { PushResult } from "../signer/index.ts";
 import type { Jobs } from "../signer/jobs.ts";
+import type { StageNotifier } from "../signer/stage.ts";
 import type { PermissionLog, PermissionSnapshot } from "../sync/types.ts";
 import type { ApprovalPending } from "../sync/shared-types.ts";
 import { approvalKey, emptySharedState } from "../sync/shared-state.ts";
@@ -70,6 +71,7 @@ function rig() {
   const syncClock = vi.fn<() => Promise<boolean>>(() => Promise.resolve(true));
   const changed = vi.fn<typeof noOp>(noOp);
   const report = vi.fn<(where: string, error: unknown) => void>();
+  const stage = vi.fn<StageNotifier>();
   const inspect = vi.fn<() => Promise<JobOutcome>>(() => Promise.resolve(outcome));
   const written = vi.fn<NonNullable<PermissionLog["appendApproval"]>>((_snapshot, record) => {
     if (record.kind !== "approval_choice") throw new Error("unexpected draft");
@@ -92,6 +94,7 @@ function rig() {
       locks,
       changed,
       report,
+      stage,
       syncClock,
       notifier:
         notifier ??
@@ -120,6 +123,7 @@ function rig() {
     syncClock,
     changed,
     report,
+    stage,
     inspect,
     written,
     shared,
@@ -959,4 +963,27 @@ test("U14: a response that lands after the lock is released cannot claim or publ
   } finally {
     vi.useRealTimers();
   }
+});
+
+test("observability: the approval stage is notified once, when the notice is really shown, with only the job", async () => {
+  const r = rig();
+  r.show.mockRejectedValueOnce(new Error("unavailable"));
+  await r.make().tick(account);
+  expect(r.stage).not.toHaveBeenCalled();
+  await r.make().resume(account, job);
+  expect(r.stage.mock.calls).toEqual([["approval_requested", job]]);
+  // Already notified: the following wake shows nothing and notifies nothing.
+  await r.make().resume(account, job);
+  expect(r.stage).toHaveBeenCalledTimes(1);
+});
+
+test("observability: a throwing observer or a missing one never changes the notification flow", async () => {
+  const r = rig();
+  r.stage.mockImplementation(() => {
+    throw new Error("observer exploded");
+  });
+  await r.make().tick(account);
+  expect(r.show).toHaveBeenCalledOnce();
+  expect(await r.mailbox.read({ account, device, job })).toMatchObject({ approvalNotified: true });
+  expect(r.report).not.toHaveBeenCalled();
 });

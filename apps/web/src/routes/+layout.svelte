@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- 画面の配線の入口。観測（既定のビルドでは何もしない）の import を足した
   import { onMount } from "svelte";
   import { page } from "$app/state";
   import { afterNavigate, goto } from "$app/navigation";
@@ -9,12 +10,19 @@
   import { app } from "../lib/ui/app.svelte.ts";
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
   import { watchSharedApprovals } from "../lib/ui/shared-navigation.ts";
+  import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import type { LayoutProps } from "./$types";
 
   let { children }: LayoutProps = $props();
   let approvalBanner = $state<{ count: number; query: string }>();
   let approvalWatcher: ReturnType<typeof watchSharedApprovals> | undefined;
+  // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
+  let observer = $state<PageObserver>();
+
+  $effect(() => {
+    observer?.route(page.route.id);
+  });
 
   afterNavigate(({ to }) => {
     if (to !== null) void approvalWatcher?.recordConfirmation(to.url);
@@ -60,6 +68,7 @@
   });
 
   onMount(() => {
+    observer = startPageObserver();
     const worker = navigator.serviceWorker;
     const stop = worker ? listenForConfirmationNavigation(worker, window.location) : undefined;
     const clean = (): void => {
@@ -77,6 +86,8 @@
       worker?.removeEventListener("controllerchange", clean);
       clearInterval(cleanupTimer);
       stop?.();
+      observer?.stop();
+      observer = undefined;
       app.close();
     };
   });
