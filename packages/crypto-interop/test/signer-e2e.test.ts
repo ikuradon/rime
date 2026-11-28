@@ -389,6 +389,106 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     }
   });
 
+  test("a client known to B cannot reconnect to another B or bypass a block in the permission log", async () => {
+    const { server, wasm, push } = fixture;
+    const other = await owner(server, 2);
+    const api = server.signed(other.key);
+    const key = generateSecretKey();
+    const uri = await primary.createBunkerUri();
+    const first = await bunker(key, uri);
+    try {
+      await rotate(other.log, await rotationVersion(other.log, other.key.publicKey));
+      const { signer_key: otherB, user_key: otherA } = await devices(api);
+      const signer = new Signer({
+        api,
+        db: other.db,
+        accountId: other.account,
+        userKey: otherA,
+        signerKey: otherB,
+        log: other.log,
+        wasm,
+      });
+      const disconnect = await push.subscribe(api, pushTo(signer));
+      const second = BunkerSigner.fromBunker(
+        key,
+        { ...(await bunkerPointer(uri)), pubkey: otherB },
+        { pool, timeout: 8000 },
+      );
+      try {
+        // The real server refreshes its signer watch on its one-second tick.
+        await delay(1100);
+        await expect(first.sendRequest("connect", [otherB])).rejects.toThrow("wrong_signer");
+        await expect(second.connect()).rejects.toThrow("secret_used");
+        await expect(second.sendRequest("connect", [otherB])).rejects.toThrow("secret_required");
+        expect(await api.request<ClientSessionList>("GET", "/v1/sessions")).toEqual({
+          sessions: [],
+        });
+      } finally {
+        await second.close();
+        await disconnect();
+      }
+
+      const clientKey = getPublicKey(key);
+      await append(d1.log, {
+        kind: "restrict",
+        client: clientKey,
+        effect: { kind: "block" },
+        operationId: opId(),
+      });
+      const { sessions } = await server
+        .signed(d1.key)
+        .request<ClientSessionList>("GET", "/v1/sessions");
+      expect(sessions.find((row) => row.client_key === clientKey)?.state).toBe("known");
+      await expect(first.sendRequest("connect", [signerKey])).rejects.toThrow("blocked");
+    } finally {
+      await first.close();
+      dispose(other);
+    }
+  });
+
+  test("a real claim made stale by logout is released before any reconnect response", async () => {
+    const key = generateSecretKey();
+    await (await bunker(key)).close();
+    const clientKey = getPublicKey(key);
+    const api = fixture.server.signed(d1.key);
+    const { sessions } = await api.request<ClientSessionList>("GET", "/v1/sessions");
+    const before = required(sessions.find((row) => row.client_key === clientKey));
+    route = ignore;
+    const actions: string[] = [];
+    let claimedGeneration: number | undefined;
+    try {
+      const job = await incomingJob(key, { id: opId(), method: "connect", params: [signerKey] });
+      intercept = async (_device, post) => {
+        if (post.id !== job.job_id) return post.send();
+        actions.push(post.action);
+        const reply = await post.send();
+        if (post.action === "claim" && reply.ok) {
+          // oxlint-disable-next-line typescript/no-unsafe-assignment -- genuine claim held until the generation advances
+          const claim: JobClaim = await reply.clone().json();
+          claimedGeneration = claim.client_generation;
+          await api.request("POST", "/v1/sessions/end", {
+            op_id: opId(),
+            account_id: d1.account,
+            client_key: clientKey,
+            end: "logout",
+            expected_generation: before.generation,
+          });
+        }
+        return reply;
+      };
+      expect(await primary.handlePush(job)).toEqual({ kind: "released" });
+      expect(claimedGeneration).toBe(before.generation);
+      expect(actions).toEqual(["claim", "release"]);
+      const outcome = await api.request<JobOutcome>("GET", `/v1/jobs/${job.job_id}/outcome`);
+      expect(outcome).toMatchObject({ state: "open", session_applied: false });
+      expect(outcome.lease_expires_at).toBeUndefined();
+      expect(outcome.response_event_id).toBeUndefined();
+    } finally {
+      intercept = forwardJob;
+      route = deliver;
+    }
+  });
+
   test("js_ping and js_sign_event_verify", async () => {
     const client = await bunker();
     await expect(client.ping()).resolves.toBeUndefined();

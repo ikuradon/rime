@@ -348,6 +348,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       ]),
     ).toBe(true);
     const snapshot = await current(d1.log);
+    expect([...(snapshot.shared?.once.values() ?? [])]).toEqual([]);
     expect([...(snapshot.shared?.choices.values() ?? [])].map(({ record }) => record)).toEqual([
       expect.objectContaining({
         jobId: job,
@@ -611,6 +612,11 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(confirmation?.effect).toBeUndefined();
     expect(confirmation?.consumeSecret).toBeUndefined();
     expect(confirmation?.onceSource).toBeUndefined();
+    await inbound("wrong-b", "connect", [userKey, initialSecret]);
+    expect((await current(d1.log)).currentRequest(who, "wrong-b")?.original.decision).toEqual({
+      kind: "deny",
+      reason: "wrong_signer",
+    });
     const retryDevice = generateSecretKey();
     lostDeferReplies = 2;
     const interrupted = await inbound(

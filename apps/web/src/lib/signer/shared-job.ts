@@ -353,7 +353,6 @@ async function proposedDecision(
         paramsHash,
         clientGeneration: job.client_generation,
         sessionKnown: snapshot.clients.get(identity.client)?.connected === true,
-        connectSecret: false,
         context: { version: 2 },
       },
       jobs.api.now(),
@@ -428,7 +427,11 @@ async function adopt(
           ...(choice.record.peerWarningAccepted === true ? { peerWarningAccepted: true } : {}),
         };
   if (!validSelection(input.display, selected)) return "ask";
-  if (action === "once" && snapshot.shared?.once.has(approvalKey(source)) !== true) {
+  if (
+    action === "once" &&
+    request.method !== "connect" &&
+    snapshot.shared?.once.has(approvalKey(source)) !== true
+  ) {
     await appendApproval(options.log, snapshot, {
       ...source,
       ...optionsKeys(options),

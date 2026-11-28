@@ -121,10 +121,9 @@ const retryIdentity: RetryIdentity = {
   requestId: "new",
   signerKey: signer,
   userKey: permit.userKey,
-  method: permit.method,
+  method: "sign_event",
   paramsHash: permit.paramsHash,
   sessionKnown: true,
-  connectSecret: false,
   clientGeneration: 5,
   context: v3,
 };
@@ -351,70 +350,43 @@ test.each([
   ).resolves.toEqual({ kind: "ordinary" });
 });
 
-function connectSetup(consumeSecret: boolean): State {
+test("an in-flight v2 connect decision keeps its original expiry and established generation", () => {
   const state = emptyState();
-  const sessionBinding = { kind: "begin", signerKey: signer, client, baseGeneration: 4 } as const;
   const connectDisplay = { method: "connect", appName: "app" };
   const digest = displayHash(connectDisplay);
-  applyRecord(
-    state,
-    { ...wait, sessionBinding, display: connectDisplay, displayHash: digest },
-    1,
-    90,
-    author,
-    3,
-  );
-  applyRecord(state, { ...choice, sessionBinding, displayHash: digest }, 2, 100, author, 3);
-  applyRecord(
-    state,
-    { ...permit, sessionBinding, method: "connect", clientGenerationAtClaim: 4 },
-    3,
-    101,
-    author,
-    3,
-  );
-  const secret = "da".repeat(32);
-  applyRecord(state, { kind: "issue_secret", secret }, 4, 110, author, 3);
-  applyRecord(
-    state,
-    {
-      kind: "decision",
-      jobId,
-      client,
-      requestId: wait.requestId,
-      requestHash: wait.requestHash,
-      sessionBinding,
-      decision: { kind: "allow" },
-      effect: { kind: "connect", permissionsV2: { signKinds: [], crypto: [] } },
-      ...(consumeSecret ? { consumeSecret: secret } : {}),
-    },
-    5,
-    120,
-    author,
-    3,
-  );
-  applyRecord(state, { ...candidate, display: connectDisplay }, 6, 150, author, 3);
-  return state;
-}
-
-test.each([
-  {
-    label: "confirmed session and consumed secret",
-    sessionApplied: true,
-    consumed: true,
-    result: "allow",
-  },
-  { label: "session unapplied", sessionApplied: false, consumed: true, result: "ordinary" },
-  { label: "secret unconsumed", sessionApplied: true, consumed: false, result: "ordinary" },
-])("connect retry checks $label", async ({ sessionApplied, consumed, result }) => {
-  await expect(
-    matchShortPermit(
-      snapshot(connectSetup(consumed)),
-      jobs({ ...complete, session_applied: sessionApplied }),
-      { ...retryIdentity, method: "connect", connectSecret: true },
-      200,
-    ),
-  ).resolves.toMatchObject({ kind: result });
+  const oldWait = { ...wait, display: connectDisplay, displayHash: digest };
+  const oldChoice = { ...choice, displayHash: digest };
+  const oldPermit = { ...permit, method: "connect", clientGenerationAtClaim: 4 };
+  delete oldWait.sessionBinding;
+  delete oldChoice.sessionBinding;
+  delete oldPermit.sessionBinding;
+  delete oldPermit.authorizedSession;
+  applyRecord(state, oldWait, 1, 90, author, 2);
+  applyRecord(state, oldChoice, 2, 100, author, 2);
+  applyRecord(state, oldPermit, 3, 101, author, 2);
+  const selected = sharedChoice(snapshot(state), oldWait, waiting, digest, { version: 2 }, 110);
+  assert(selected.kind === "ready");
+  const retry = {
+    kind: "decision",
+    decision: { kind: "allow" },
+    jobId: nextId,
+    client,
+    requestId: "reconnect",
+    requestHash: response,
+    onceSource: { ...selected.source, expiresAt: oldPermit.expiresAt },
+  } as const;
+  applyRecord(state, retry, 4, 120, author, 2);
+  const verified = snapshot(state);
+  const active = { version: 2, clientGeneration: 5 } as const;
+  expect(sharedEffect(verified, retry, active, 399)).toEqual({ kind: "allow", validBefore: 400 });
+  expect(sharedEffect(verified, retry, { ...active, clientGeneration: 6 }, 399)).toEqual({
+    kind: "deny",
+    reason: "permission_changed",
+  });
+  expect(sharedEffect(verified, retry, active, 400)).toEqual({
+    kind: "deny",
+    reason: "approval_expired",
+  });
 });
 
 type Decision = Extract<LogDecision, { kind: "decision" }>;
