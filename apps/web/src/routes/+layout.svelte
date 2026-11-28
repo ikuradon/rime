@@ -13,6 +13,7 @@
   import type { LayoutProps } from "./$types";
 
   let { children }: LayoutProps = $props();
+  let approvalBanner = $state<{ count: number; query: string }>();
 
   const links = [
     { href: "/", label: "ホーム" },
@@ -29,16 +30,26 @@
   $effect(() => {
     const account = app.account;
     const stop =
-      app.phase === "ready" && account?.api.protocol === 2 && page.url.pathname !== "/recover"
-        ? watchSharedApprovals(account, (url) => {
-            const target = new URL(url, window.location.origin);
-            void goto(resolve(`/confirm?${target.searchParams.toString()}`)).catch(() =>
-              window.location.assign(url),
-            );
-          })
+      app.phase === "ready" && account?.api.protocol === 2
+        ? watchSharedApprovals(
+            account,
+            (url) => {
+              const target = new URL(url, window.location.origin);
+              void goto(resolve(`/confirm${target.search}`)).catch(() =>
+                window.location.assign(url),
+              );
+            },
+            (count, url) => {
+              approvalBanner =
+                url === undefined
+                  ? undefined
+                  : { count, query: new URL(url, location.origin).search };
+            },
+          )
         : undefined;
     return () => {
       stop?.();
+      approvalBanner = undefined;
     };
   });
 
@@ -81,5 +92,10 @@
       </nav>
     {/if}
   </header>
+  {#if page.url.pathname === "/" && approvalBanner !== undefined}
+    <p class="notice">
+      <a href={resolve(`/confirm${approvalBanner.query}`)}>承認待ち {approvalBanner.count} 件</a>
+    </p>
+  {/if}
   {@render children()}
 </div>

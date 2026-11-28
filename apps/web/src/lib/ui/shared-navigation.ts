@@ -5,6 +5,8 @@ import { confirmUrl } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 
 type Hint = NonNullable<ReturnType<typeof sharedHint>>;
+const protectedRoutes = new Set(["confirm", "recover", "join", "devices", "diagnostics"]);
+const visitKey = ({ job, fence }: SharedApprovalRow) => `${job}:${fence}`;
 
 async function expectedWorker(): Promise<ServiceWorker | null> {
   const container = navigator.serviceWorker;
@@ -57,18 +59,19 @@ export function currentForm(row: SharedApprovalRow, outcome: JobOutcome, now: nu
 export function watchSharedApprovals(
   account: Account,
   navigate: (url: string) => void,
+  updateBanner: (count: number, url: string | undefined) => void,
 ): () => void {
   const { accountId, key, rt, api } = account;
   const mailbox = new SharedMailbox(rt.db);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
-  let moving = false;
+  const visited = new Set<string>();
   let running = false;
   let next = false;
   let retry = 5000;
   const visible = () => !stopped && document.visibilityState === "visible";
   const canNavigate = () =>
-    visible() && !moving && location.pathname !== "/confirm" && location.pathname !== "/recover";
+    visible() && !protectedRoutes.has(location.pathname.split("/")[1] ?? "");
 
   async function check(wake: boolean): Promise<void> {
     clearTimeout(timer);
@@ -86,13 +89,22 @@ export function watchSharedApprovals(
         (a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job),
       );
       const active = ordered.filter((row) => row.deadline > api.now());
-      const ready = active.find((row) => row.phase === "ready");
-      const probe = ready ?? active[0];
+      if (!visible()) return;
+      const ready = active.filter((row) => row.phase === "ready");
+      const first = ready[0];
+      updateBanner(
+        ready.length,
+        first === undefined ? undefined : confirmUrl(accountId, first.job, first.deadline),
+      );
+      const candidate = canNavigate()
+        ? ready.find((row) => !visited.has(visitKey(row)))
+        : undefined;
+      const probe = candidate ?? first ?? active[0];
       if (probe !== undefined) {
         const observed = await approvalOutcome(account, probe.job);
         const matches = currentForm(probe, observed, api.now());
         pending = matches || active.length > 1;
-        if (matches && probe.phase === "ready" && canNavigate()) {
+        if (matches && candidate !== undefined && canNavigate()) {
           // A newer projection or a submitted choice can arrive while the outcome is in flight.
           const latest = await mailbox.read(probe, AbortSignal.timeout(2000));
           if (
@@ -101,7 +113,7 @@ export function watchSharedApprovals(
             latest.fence === probe.fence &&
             latest.digest === probe.digest
           ) {
-            moving = true;
+            visited.add(visitKey(probe));
             navigate(confirmUrl(accountId, probe.job, probe.deadline));
           }
         }

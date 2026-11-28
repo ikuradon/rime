@@ -22,6 +22,7 @@ export interface SharedApprovalRow {
   phase: "ready" | "submitted" | "accepted";
   selection?: SharedSelection;
   other?: boolean;
+  approvalNotified?: true;
   expiresAt: number;
 }
 
@@ -53,6 +54,7 @@ function rowFrom(value: unknown): SharedApprovalRow | undefined {
     expiresAt,
     selection,
     other,
+    approvalNotified,
   } = value;
   if (
     !hex32(account) ||
@@ -83,6 +85,7 @@ function rowFrom(value: unknown): SharedApprovalRow | undefined {
     expiresAt,
     ...(choice !== undefined && validSelection(display, choice) ? { selection: choice } : {}),
     ...(other === true ? { other } : {}),
+    ...(approvalNotified === true ? { approvalNotified } : {}),
   };
 }
 
@@ -185,6 +188,7 @@ export class SharedMailbox {
                 : "ready"
               : "accepted",
           ...(acceptedBy !== undefined && acceptedBy !== device ? { other: true } : {}),
+          ...(same && old?.approvalNotified === true ? { approvalNotified: true } : {}),
           ...(acceptedBy === undefined && same && old?.selection !== undefined
             ? { selection: old.selection }
             : {}),
@@ -193,6 +197,17 @@ export class SharedMailbox {
       },
       signal,
       origin,
+    );
+  }
+
+  markApprovalNotified(form: SharedApprovalRow, signal: AbortSignal): Promise<boolean> {
+    return this.update(
+      form,
+      (old) =>
+        old?.fence === form.fence && old.digest === form.digest && old.approvalNotified !== true
+          ? { ...old, approvalNotified: true }
+          : false,
+      signal,
     );
   }
 

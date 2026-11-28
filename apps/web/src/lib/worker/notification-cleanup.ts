@@ -42,6 +42,7 @@ export class NotificationCleanup {
     private readonly registration: Registration,
     private readonly storage: CleanupStorage,
     private readonly origin: string,
+    private readonly scheduleCleanup = false,
   ) {}
 
   show = (
@@ -132,9 +133,10 @@ export class NotificationCleanup {
       this.key(instance),
       new Response(null, { headers: { "x-rime-keep-until": expires } }),
     );
-    setTimeout(() => {
-      void this.collect().catch(() => {});
-    }, MINIMUM_AGE_MS);
+    if (this.scheduleCleanup)
+      setTimeout(() => {
+        void this.collect().catch(() => {});
+      }, MINIMUM_AGE_MS);
   }
 
   private key(instance: string): string {

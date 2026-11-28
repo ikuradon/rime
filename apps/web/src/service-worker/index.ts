@@ -28,7 +28,12 @@ import { sharedHint } from "../lib/worker/shared-mailbox.ts";
 
 declare const self: ServiceWorkerGlobalScope;
 
-const notifier = new NotificationCleanup(self.registration, self.caches, self.location.origin);
+const notifier = new NotificationCleanup(
+  self.registration,
+  self.caches,
+  self.location.origin,
+  jobProtocol === 2,
+);
 const collect = () => notifier.collect().catch(() => {});
 
 // 署名器・ハブ・ジョブの期限が同じ、サーバに補正した時計を使う。

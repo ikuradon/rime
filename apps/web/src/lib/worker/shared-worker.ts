@@ -4,7 +4,7 @@ import type { Jobs } from "../signer/jobs.ts";
 import { isApiError } from "../signer/jobs.ts";
 import { current, finalize } from "../signer/ledger.ts";
 import { sharedChoice } from "../signer/shared-ledger.ts";
-import { appendApproval } from "../signer/shared-job.ts";
+import { NoReply } from "../signer/request.ts";
 import type { PushResult, Signer } from "../signer/index.ts";
 import type { PermissionLog } from "../sync/index.ts";
 import type { PermissionSnapshot } from "../sync/types.ts";
@@ -12,7 +12,6 @@ import { approvalKey } from "../sync/shared-state.ts";
 import { isRecord } from "../api/error.ts";
 import { confirmUrl, jobLockName } from "../ui/confirm-contract.ts";
 import { shortKey } from "../ui/client-meta.ts";
-import type { ApprovalDisplay } from "../sync/shared-types.ts";
 import type { DbSource } from "../storage/index.ts";
 import type { WorkerDeps } from "./handler-types.ts";
 import { jobNotice, jobTag, NOTICE_ASK } from "./notice.ts";
@@ -21,7 +20,10 @@ import { notificationSettings, SharedMailbox } from "./shared-mailbox.ts";
 import { Tenure } from "./tenure.ts";
 
 type JobPush = Extract<PushMessage, { type: "job" }>;
-type Notice = { instance: string; previousFence?: number };
+type Notice = { previousFence: number | undefined };
+const NOTIFICATION_LOOKUP_MS = 250;
+const PUSH_LOCK_RETRIES = 3;
+const PUSH_LOCK_DELAY_MS = 100;
 
 export interface SharedSession {
   account: string;
@@ -60,7 +62,7 @@ export class SharedWorker {
   async push({ account_id: account, job_id: job, deadline }: JobPush): Promise<void> {
     const { notifier } = this.options;
     const tag = jobTag(account, job);
-    const shown = await notifier.current(tag).catch(() => []);
+    const shown = await this.currentNotice(tag);
     const previous = shown
       .map(({ data }: { data: unknown }) => data)
       .find((data) => isRecord(data) && typeof data["approvalFence"] === "number");
@@ -69,13 +71,25 @@ export class SharedWorker {
       isRecord(previous) && typeof previous["approvalFence"] === "number"
         ? previous["approvalFence"]
         : undefined;
-    await this.show(jobNotice(account, job, deadline, false), instance);
+    const replaced = await this.show(jobNotice(account, job, deadline, false), instance);
     await notifier.close(tag, instance).catch(() => {});
     await this.options.syncClock();
-    await this.job(account, job, {
-      instance,
-      ...(previousFence === undefined ? {} : { previousFence }),
-    });
+    await this.job(account, job, { previousFence: replaced ? previousFence : undefined });
+  }
+
+  private async currentNotice(tag: string) {
+    const fallback = Promise.withResolvers<[]>();
+    const timer = setTimeout(() => {
+      fallback.resolve([]);
+    }, NOTIFICATION_LOOKUP_MS);
+    try {
+      return await Promise.race([
+        this.options.notifier.current(tag).catch(() => []),
+        fallback.promise,
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   tick(account: string): Promise<void> {
@@ -119,19 +133,30 @@ export class SharedWorker {
 
   private async job(account: string, job: string, notice?: Notice): Promise<void> {
     try {
-      await this.options.locks.request(
-        jobLockName(account, job),
-        { ifAvailable: true },
-        async (lock) => {
-          if (lock === null) return;
-          await this.bounded(async (session, signal) => {
-            if (session.account !== account) return;
-            const outcome = await session.jobs.outcome(job);
-            signal.throwIfAborted();
-            await this.process(session, outcome, notice, signal);
+      const attempts = notice === undefined ? 1 : PUSH_LOCK_RETRIES + 1;
+      // oxlint-disable eslint/no-await-in-loop -- give a colliding push a short, bounded wait
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        if (attempt !== 0)
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, PUSH_LOCK_DELAY_MS);
           });
-        },
-      );
+        const acquired = await this.options.locks.request(
+          jobLockName(account, job),
+          { ifAvailable: true },
+          async (lock) => {
+            if (lock === null) return false;
+            await this.bounded(async (session, signal) => {
+              if (session.account !== account) return;
+              const outcome = await session.jobs.outcome(job);
+              signal.throwIfAborted();
+              await this.process(session, outcome, notice, signal);
+            });
+            return true;
+          },
+        );
+        if (acquired) return;
+      }
+      // oxlint-enable eslint/no-await-in-loop
     } catch (error) {
       this.options.report?.("approval.job", error);
     }
@@ -165,14 +190,16 @@ export class SharedWorker {
     }
     const key = approvalKey(pending.record);
     const row = await this.mailbox.read({ account, device, job }, signal);
-    let selected = sharedChoice(
-      snapshot,
-      pending.record,
-      outcome,
-      pending.record.displayHash,
-      { version: 2 },
-      jobs.api.now(),
-    );
+    const select = (from: PermissionSnapshot) =>
+      sharedChoice(
+        from,
+        pending.record,
+        outcome,
+        pending.record.displayHash,
+        { version: 2 },
+        jobs.api.now(),
+      );
+    let selected = select(snapshot);
     if (
       selected.kind === "waiting" &&
       row?.phase === "submitted" &&
@@ -183,7 +210,7 @@ export class SharedWorker {
       outcome.state === "awaiting_approval"
     ) {
       const { jobId, approvalFence, displayHash, client, requestHash, requestId } = pending.record;
-      await appendApproval(log, snapshot, {
+      const record = {
         kind: "approval_choice",
         jobId,
         approvalFence,
@@ -194,16 +221,19 @@ export class SharedWorker {
         pendingSeq: pending.originSeq,
         pendingAuthor: pending.author,
         ...row.selection,
-      });
+      } as const;
+      let reply = await log.appendApproval?.(snapshot, record);
+      if (reply === undefined) throw new NoReply();
+      if (reply.result === "behind") {
+        snapshot = await current(log);
+        if (select(snapshot).kind === "waiting" && wait.deadline > jobs.api.now())
+          reply = await log.appendApproval?.(snapshot, record);
+        else reply = undefined;
+      }
+      if (reply !== undefined && reply.result !== "appended" && reply.result !== "tag_taken")
+        throw new NoReply();
       snapshot = await current(log);
-      selected = sharedChoice(
-        snapshot,
-        pending.record,
-        outcome,
-        pending.record.displayHash,
-        { version: 2 },
-        jobs.api.now(),
-      );
+      selected = select(snapshot);
     }
 
     if (wait.deadline <= jobs.api.now()) return;
@@ -217,21 +247,7 @@ export class SharedWorker {
         signal,
         snapshot,
       );
-      if (
-        notice !== undefined &&
-        selected.kind === "waiting" &&
-        (notice.previousFence === wait.fence || row?.fence !== wait.fence)
-      ) {
-        await this.showApproval(
-          account,
-          job,
-          wait.deadline,
-          wait.fence,
-          pending.record.client,
-          pending.record.display,
-          signal,
-        );
-      }
+      if (selected.kind === "waiting") await this.showApproval(session, outcome, notice, signal);
     }
     if (selected.kind === "waiting") return;
     const remaining = this.held.get(job);
@@ -280,15 +296,7 @@ export class SharedWorker {
       const pending = this.pending(snapshot, outcome);
       if (pending === undefined) return;
       await this.project(session, outcome, undefined, signal, snapshot);
-      await this.showApproval(
-        session.account,
-        previous.job_id,
-        wait.deadline,
-        wait.fence,
-        pending.record.client,
-        pending.record.display,
-        signal,
-      );
+      await this.showApproval(session, outcome, notice, signal);
     } else if (outcome.state !== "open") {
       await this.project(session, outcome, undefined, signal);
       if (
@@ -343,14 +351,25 @@ export class SharedWorker {
   }
 
   private async showApproval(
-    account: string,
-    job: string,
-    deadline: number,
-    fence: number,
-    client: string,
-    display: ApprovalDisplay,
+    session: SharedSession,
+    outcome: JobOutcome,
+    notice: Notice | undefined,
     signal: AbortSignal,
   ): Promise<void> {
+    const { account, device, jobs } = session;
+    const job = outcome.job_id;
+    const row = await this.mailbox.read({ account, device, job }, signal);
+    // A late push may replace a visible approval notice. A previously dismissed
+    // notice has no visible fence to restore.
+    if (
+      row === undefined ||
+      row.phase !== "ready" ||
+      row.fence !== outcome.approval?.fence ||
+      row.deadline <= jobs.api.now() ||
+      (row.approvalNotified === true && notice?.previousFence !== row.fence)
+    )
+      return;
+    const { client, display, deadline, fence } = row;
     const settings = await notificationSettings(this.options.db, signal);
     const spec = jobNotice(account, job, deadline, true);
     spec.options.body = settings.details
@@ -362,13 +381,17 @@ export class SharedWorker {
       approvalFence: fence,
     };
     signal.throwIfAborted();
-    await this.show(spec);
+    if (await this.show(spec)) await this.mailbox.markApprovalNotified(row, signal);
   }
 
-  private async show(spec: ReturnType<typeof jobNotice>, instance?: string): Promise<void> {
-    await this.options.notifier
-      .show(spec, instance)
-      .catch((error: unknown) => this.options.report?.("notification", error));
+  private async show(spec: ReturnType<typeof jobNotice>, instance?: string): Promise<boolean> {
+    try {
+      await this.options.notifier.show(spec, instance);
+      return true;
+    } catch (error) {
+      this.options.report?.("notification", error);
+      return false;
+    }
   }
 
   private async bounded<T>(

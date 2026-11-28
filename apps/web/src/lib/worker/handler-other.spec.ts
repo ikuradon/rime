@@ -5,6 +5,19 @@ import { NOTICE_UPDATE, UPDATE_TAG } from "./notice.ts";
 import { accountId, deviceKey, setup } from "./handler-support.ts";
 
 describe("other pushes", () => {
+  it.each([
+    { temporaryUpdates: false, closed: [] },
+    { temporaryUpdates: true, closed: [UPDATE_TAG] },
+  ])(
+    "reserves an update for cleanup only in shared mode ($temporaryUpdates)",
+    async ({ temporaryUpdates, closed }) => {
+      const env = setup({ temporaryUpdates });
+      await env.handler.handle({ type: "devices_changed", account_id: accountId });
+      expect(env.shown).toHaveLength(1);
+      expect(env.closed).toEqual(closed);
+    },
+  );
+
   it("sync: always shows a notice, catches up through the signer and tells the pages", async () => {
     const seen: PushMessage[] = [];
     const env = setup({

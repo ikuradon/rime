@@ -9,6 +9,7 @@ import { SimplePool } from "nostr-tools/pool";
 import { requestUrl } from "../../../apps/web/src/lib/account/integration-support.ts";
 import { devices } from "../../../apps/web/src/lib/account/index.ts";
 import { ApiClient } from "../../../apps/web/src/lib/api/index.ts";
+import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import {
@@ -43,15 +44,17 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
   const replayReplies = new Map<string, unknown>();
   let dropResumeClaim = false;
   let lostDeferReplies = 0;
+  let interruptOrdinary: "stop" | "release" | undefined;
 
   try {
     await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
     const { signer_key: signerKey, user_key: userKey } = await devices(server.signed(d1.key));
     const wasm = await wasmForSync();
+    const primaryLocks = new SharedLocks();
     const makeWorker = (device: typeof local) =>
       new SharedWorker({
         db: device.db,
-        locks: new SharedLocks(),
+        locks: device === d1 ? primaryLocks : new SharedLocks(),
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- notification-only fixture
         notifier: {
           current: () => Promise.resolve([]),
@@ -73,6 +76,14 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
                 ? JSON.parse(new TextDecoder().decode(init.body))
                 : undefined;
             observed.push({ target, method: init?.method ?? "GET", body });
+            if (interruptOrdinary !== undefined && target.endsWith("/complete")) {
+              // A signature share was produced locally, but the response was never sent.
+              return Promise.resolve(
+                Response.json({ error: { code: "lease_lost" } }, { status: 409 }),
+              );
+            }
+            if (interruptOrdinary === "stop" && target.endsWith("/release"))
+              return Promise.reject(new Error("worker stopped before release"));
             const response = fetch(input, init);
             if (
               lostDeferReplies > 0 &&
@@ -146,12 +157,18 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
         },
       });
     let worker = makeWorker(d1);
-    const arrivals = new Map<string, Promise<void>>();
+    const arrivals = new Map<
+      string,
+      {
+        push: Extract<NonNullable<ReturnType<typeof parsePushMessage>>, { type: "job" }>;
+        operation: Promise<void>;
+      }
+    >();
     await fixture.push.subscribe(server.signed(d1.key), (value) => {
       const push = parsePushMessage(value);
       if (push?.type !== "job" || arrivals.has(push.job_id)) return Promise.resolve();
       const operation = worker.push(push);
-      arrivals.set(push.job_id, operation);
+      arrivals.set(push.job_id, { push, operation });
       return operation;
     });
     await delay(1100);
@@ -181,7 +198,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       await expect.poll(next, { timeout: 8000 }).toBeDefined();
       const job = next();
       if (job === undefined) throw new Error("No delivery");
-      await arrivals.get(job);
+      await arrivals.get(job)?.operation;
       return job;
     };
     const job = await inbound("shared-connect", "connect", [signerKey]);
@@ -209,6 +226,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(theirs.fence).toBe(mine.fence);
     expect(Object.keys(mine).toSorted()).toEqual([
       "account",
+      "approvalNotified",
       "client",
       "deadline",
       "device",
@@ -261,6 +279,43 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect((await jobs.outcome(ping)).state).toBe("completed");
     const unsupported = await inbound("unknown", "future_method", []);
     expect((await jobs.outcome(unsupported)).state).toBe("completed");
+    // oxlint-disable eslint/no-await-in-loop -- each real-server round is isolated before switching the transport fault
+    for (const mode of ["stop", "release"] as const) {
+      interruptOrdinary = mode;
+      const ordinary = await inbound(`ordinary-${mode}`, "ping", []);
+      interruptOrdinary = undefined;
+      const arrival = arrivals.get(ordinary);
+      if (arrival === undefined) throw new Error("Missing ordinary delivery");
+      const ids = { account: d1.account, device: d1.key.publicKey, job: ordinary };
+      const open = await jobs.outcome(ordinary);
+      expect(open.state).toBe("open");
+      expect(open.lease_expires_at !== undefined).toBe(mode === "stop");
+      expect(open.approval).toBeUndefined();
+      expect(primaryLocks.free).toBe(true);
+      await expect(d1Box.read(ids)).resolves.toBeUndefined();
+      worker = makeWorker(d1);
+      await worker.push(arrival.push);
+      expect(await jobs.outcome(ordinary)).toMatchObject({ state: "completed", response_fence: 2 });
+      const attempts = observed.filter(({ target }) => target === `/v1/jobs/${ordinary}/complete`);
+      expect(attempts).toHaveLength(2);
+      const first = attempts[0]?.body;
+      const second = attempts[1]?.body;
+      if (!isRecord(first) || !isRecord(second)) throw new Error("Missing response commitments");
+      expect(first).toMatchObject({ lease: { fence: 1 } });
+      expect(second).toMatchObject({ lease: { fence: 2 } });
+      expect(typeof first["device_commitment"]).toBe("string");
+      expect(typeof second["device_commitment"]).toBe("string");
+      expect(first["device_commitment"]).not.toBe(second["device_commitment"]);
+      expect(first["signature_share"]).not.toBe(second["signature_share"]);
+      expect(
+        observed.filter(
+          ({ target, body }) =>
+            target === `/v1/jobs/${ordinary}/claim` && isRecord(body) && "restart" in body,
+        ),
+      ).toHaveLength(mode === "stop" ? 1 : 0);
+      await expect(d1Box.read(ids)).resolves.toBeUndefined();
+    }
+    // oxlint-enable eslint/no-await-in-loop
     const replay = await inbound("shared-connect", "connect", [signerKey]);
     expect(replayReplies.get(`/v1/jobs/${replay}/steps`)).toMatchObject({
       step: "republished",
@@ -355,12 +410,13 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
 }
 
 test.skipIf(!e2eEnabled)(
-  "U1 U2 U3 U4 U5 U6 U7 U10 U11 U17 U19 U20: shared connect survives worker recreation and two competing choices",
+  "U1 U2 U3 U4 U5 U6 U7 U9 U10 U11 U15 U17 U19 U20: shared connect survives worker recreation and two competing choices",
   () => sharedFlow(false),
   60_000,
 );
 
-// Enable after F2 exposes the follower's selected event and fence through outcome.
+// After F2 (PR #61) lands, replace skip with skipIf(!e2eEnabled). The follower
+// outcome must be completed, with the leader's event ID, its own fence and session_applied=false.
 // oxlint-disable-next-line vitest/no-disabled-tests -- F2 supplies the outcome evidence this assertion requires
 test.skip(
   "F2 U18/U20: a stopped follower's replay history is confirmed from outcome across rotation",
