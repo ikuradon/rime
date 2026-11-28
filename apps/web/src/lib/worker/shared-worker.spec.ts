@@ -529,6 +529,45 @@ test("R2: lock contention still shows a notice and an exception does not skip de
   }
 });
 
+test.each([
+  { lookup: "available", silent: true },
+  { lookup: "unavailable", silent: undefined },
+])(
+  "L59: lock contention with a visible form when the notification list is $lookup",
+  async ({ lookup, silent }) => {
+    const r = rig();
+    if (lookup === "unavailable")
+      r.current.mockRejectedValue(new Error("notification lookup unavailable"));
+    const confirming = vi.fn<(account: string, job: string) => Promise<boolean>>(() =>
+      Promise.resolve(true),
+    );
+    const release = Promise.withResolvers<void>();
+    const locked = r.locks.request(
+      jobLockName(account, job),
+      { ifAvailable: true },
+      () => release.promise,
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const blocked = r.make(undefined, undefined, undefined, confirming).push(push);
+      await vi.waitFor(() => {
+        expect(r.show).toHaveBeenCalledOnce();
+      });
+      await blocked;
+      expect(r.inspect).not.toHaveBeenCalled();
+      expect(r.current).toHaveBeenCalled();
+      expect(confirming).toHaveBeenCalledWith(account, job);
+      const options = r.show.mock.lastCall?.[0].options;
+      expect(options).toMatchObject({ tag: UPDATE_TAG, body: NOTICE_APPROVAL_FALLBACK });
+      expect(options?.silent).toBe(silent);
+    } finally {
+      release.resolve();
+      await locked;
+      vi.useRealTimers();
+    }
+  },
+);
+
 test("R2: the visible form gets a silent common notice without marking approval as displayed", async () => {
   const r = rig();
   const confirming = vi.fn<() => Promise<boolean>>(() => Promise.resolve(true));
