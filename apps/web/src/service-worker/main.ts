@@ -58,6 +58,12 @@ export function start(): void {
           });
         }
       : undefined,
+    jobProtocol === 2
+      ? async (tag) => {
+          const [, account, job] = tag.split(":");
+          if (account !== undefined && job !== undefined) await shared?.resume(account, job);
+        }
+      : undefined,
   );
   const collect = async () => {
     await notifier.collect().catch(() => {});

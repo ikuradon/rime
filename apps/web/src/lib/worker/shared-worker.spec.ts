@@ -27,6 +27,7 @@ import {
   NOTICE_ASK,
   NOTICE_SHARED_JOB,
   NOTICE_UPDATE,
+  NOTICE_APPROVAL_FALLBACK,
   UPDATE_TAG,
   type NoticeSpec,
 } from "./notice.ts";
@@ -119,9 +120,9 @@ function rig() {
           current,
           show,
           reserve,
-          observeJob() {},
-          knownJobInstances: () => Promise.resolve([]),
-          recordJobInstances: noOp,
+          observeJob: () => Promise.resolve(true),
+          beginJobDisplay: () => Promise.resolve(true),
+          finishJobDisplay: noOp,
         } as unknown as NotificationCleanup),
       open: () =>
         Promise.resolve({
@@ -247,10 +248,10 @@ test("R2: a pending approval is the first notice and a later push only needs a c
   await restarted.push(push);
   expect(r.show.mock.calls.map(([spec]) => spec.options.body)).toEqual([
     "04040404…040404 · 接続の承認が必要です",
-    "アカウントの更新があります",
+    NOTICE_APPROVAL_FALLBACK,
   ]);
-  expect(r.show.mock.lastCall?.[0].options).toMatchObject({ tag: "rime-update", silent: true });
-  expect(r.show.mock.lastCall?.[0].options.data).toBeUndefined();
+  expect(r.show.mock.lastCall?.[0].options).toMatchObject({ tag: UPDATE_TAG, data: { url: "/" } });
+  expect(r.show.mock.lastCall?.[0].options.silent).toBeUndefined();
 });
 
 test("R2: a push waits briefly for the job lock and publishes the approval notice", async () => {
@@ -287,9 +288,13 @@ test("a second push keeps the existing approval and reserves its common notice",
   const approval = displayed.get(tag);
   await sw.push(push);
   expect(shown).toHaveLength(2);
-  expect(optionsShown.at(-1)).toMatchObject({ tag: UPDATE_TAG, silent: true, renotify: false });
+  expect(optionsShown.at(-1)).toMatchObject({
+    tag: UPDATE_TAG,
+    renotify: false,
+    body: NOTICE_APPROVAL_FALLBACK,
+  });
   expect(displayed.get(tag)).toBe(approval);
-  expect(displayed.get(UPDATE_TAG)?.data).not.toHaveProperty("url");
+  expect(displayed.get(UPDATE_TAG)?.data).toMatchObject({ url: "/" });
   expect(displayed.get(tag)).toMatchObject({
     tag,
     data: { approvalFence: 1 },
@@ -368,6 +373,7 @@ function notificationRig({ replaceByTag = true, refuseEarlyClose = false } = {})
       "https://rime.example",
       false,
       cleanupClose,
+      noOp,
     );
   return {
     notifier: restart(),
@@ -413,7 +419,10 @@ test.each([false, true])(
           : [`show ${tag}`, `close ${tag}`, `show ${tag}`],
       );
       await sw.push(push);
-      expect(platform.optionsShown.at(-1)).toMatchObject({ tag: UPDATE_TAG, silent: true });
+      expect(platform.optionsShown.at(-1)).toMatchObject({
+        tag: UPDATE_TAG,
+        body: NOTICE_APPROVAL_FALLBACK,
+      });
       expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(
         refuseEarlyClose ? 2 : 1,
       );
@@ -438,7 +447,7 @@ test.each([false, true])(
       }
       expect(extraDeliveries).toEqual(
         refuseEarlyClose
-          ? [{ tag: UPDATE_TAG, silent: true, scoped: 2, replacement: undefined }]
+          ? [{ tag: UPDATE_TAG, silent: undefined, scoped: 2, replacement: undefined }]
           : [],
       );
       await vi.advanceTimersByTimeAsync(31_000);
@@ -526,7 +535,10 @@ test("R2: the visible form only gets a common notice and does not mark approval 
   await sw.push(push);
   await sw.tick(account);
   expect(r.show).toHaveBeenCalledOnce();
-  expect(r.show.mock.lastCall?.[0].options).toMatchObject({ tag: UPDATE_TAG, silent: true });
+  expect(r.show.mock.lastCall?.[0].options).toMatchObject({
+    tag: UPDATE_TAG,
+    body: NOTICE_APPROVAL_FALLBACK,
+  });
   expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
   confirming.mockResolvedValue(false);
   await sw.push(push);
@@ -534,10 +546,11 @@ test("R2: the visible form only gets a common notice and does not mark approval 
 });
 
 test.each(["lookup failure", "lookup timeout", "journal timeout"])(
-  "R2 M1: a missing approval is displayed once despite %s",
+  "L59: a missing approval remains pending during %s and displays on recovery",
   async (failure) => {
     const r = rig();
     const platform = notificationRig({ replaceByTag: false });
+    const read = platform.current.getMockImplementation();
     const journal = vi.spyOn(NotificationMailbox.prototype, "replacementFor");
     try {
       if (failure === "lookup failure") platform.current.mockRejectedValue(new Error("offline"));
@@ -545,14 +558,22 @@ test.each(["lookup failure", "lookup timeout", "journal timeout"])(
       if (failure === "journal timeout") journal.mockReturnValue(new Promise(() => {}));
       const sw = r.make(platform.notifier);
       await sw.push(push);
-      expect(platform.optionsShown).toMatchObject([{ data: { approvalFence: 1 } }]);
+      expect(platform.optionsShown).toMatchObject([{ tag: UPDATE_TAG, data: { url: "/" } }]);
+      expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
+      if (read === undefined) throw new Error("missing notification lookup");
+      platform.current.mockImplementation(read);
+      journal.mockRestore();
+      await sw.tick(account);
+      expect(platform.optionsShown.at(-1)).toMatchObject({ data: { approvalFence: 1 } });
       expect(await r.mailbox.read({ account, device, job })).toMatchObject({
         approvalNotified: true,
       });
-      await sw.tick(account);
       await sw.push(push);
       expect(platform.listing().filter(({ tag }) => tag === jobTag(account, job))).toHaveLength(1);
-      expect(platform.optionsShown.at(-1)).toMatchObject({ tag: UPDATE_TAG, silent: true });
+      expect(platform.optionsShown.at(-1)).toMatchObject({
+        tag: UPDATE_TAG,
+        body: NOTICE_APPROVAL_FALLBACK,
+      });
     } finally {
       journal.mockRestore();
     }
@@ -566,8 +587,8 @@ test("R2 M1: an unknown list still caps job notices across a restart and a fence
   r.outcome({ job_id: job, state: "open", session_applied: false });
   await r.make(platform.notifier).push(push);
   r.outcome(wait);
-  platform.current.mockRejectedValue(new Error("notification lookup unavailable"));
   await r.make(platform.restart()).push(push);
+  platform.current.mockRejectedValue(new Error("notification lookup unavailable"));
   expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(2);
   const next = { ...pending, approvalFence: 2 };
   r.shared.pendingApprovals.set(approvalKey(next), {
@@ -579,21 +600,41 @@ test("R2 M1: an unknown list still caps job notices across a restart and a fence
   r.outcome({ ...wait, approval: { fence: 2, deadline } });
   const restarted = r.make(platform.restart());
   await restarted.push(push);
-  expect(platform.optionsShown.at(-1)).toMatchObject({ tag: UPDATE_TAG, silent: true });
+  expect(platform.optionsShown.at(-1)).toMatchObject({
+    tag: UPDATE_TAG,
+    body: NOTICE_APPROVAL_FALLBACK,
+  });
   expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(2);
   expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
 });
 
-test("R2 M1: a push uses the common notice if both sources for the notice count fail", async () => {
+test("L59: an unavailable list uses the common notice even after the snapshot was initialized", async () => {
   const r = rig();
   const platform = notificationRig();
+  await platform.notifier.observeJob(jobTag(account, job), []);
   platform.current.mockRejectedValue(new Error("notification lookup unavailable"));
-  vi.spyOn(platform.notifier, "knownJobInstances").mockRejectedValue(
-    new Error("cache unavailable"),
-  );
-  await r.make(platform.notifier).push(push);
-  expect(platform.optionsShown).toMatchObject([{ tag: UPDATE_TAG, silent: true }]);
+  await r.make(platform.restart()).push(push);
+  expect(platform.optionsShown).toMatchObject([
+    { tag: UPDATE_TAG, body: NOTICE_APPROVAL_FALLBACK },
+  ]);
   expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
+});
+
+test("L59: a pending OS display survives restart and blocks scoped display until it is observed", async () => {
+  const r = rig();
+  const platform = notificationRig({ replaceByTag: false });
+  const tag = jobTag(account, job);
+  const held = crypto.randomUUID();
+  await platform.notifier.observeJob(tag, []);
+  expect(await platform.notifier.beginJobDisplay(tag, held)).toBe(true);
+  const restarted = r.make(platform.restart());
+  await restarted.push(push);
+  expect(platform.optionsShown).toMatchObject([{ tag: UPDATE_TAG, data: { url: "/" } }]);
+  expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
+  await platform.notifier.show(jobNotice(account, job, deadline, false), held);
+  await restarted.tick(account);
+  expect(platform.displayed.get(tag)?.data).toMatchObject({ approvalFence: 1 });
+  expect(await r.mailbox.read({ account, device, job })).toMatchObject({ approvalNotified: true });
 });
 
 test("R2 L1: an approval survives cleanup when neither fallback display succeeded", async () => {
@@ -602,6 +643,8 @@ test("R2 L1: an approval survives cleanup when neither fallback display succeede
   const show = vi
     .spyOn(platform.notifier, "show")
     .mockRejectedValueOnce(new Error("general failed"))
+    .mockRejectedValueOnce(new Error("quiet failed"))
+    .mockRejectedValueOnce(new Error("quiet failed"))
     .mockRejectedValueOnce(new Error("quiet failed"));
   const response = Promise.withResolvers<JobOutcome>();
   r.inspect.mockReturnValueOnce(response.promise);
@@ -609,7 +652,7 @@ test("R2 L1: an approval survives cleanup when neither fallback display succeede
   try {
     const handling = r.make(platform.notifier).push(push);
     await vi.waitFor(() => {
-      expect(show).toHaveBeenCalledTimes(2);
+      expect(show).toHaveBeenCalledTimes(4);
     }, 2000);
     response.resolve(wait);
     await handling;
@@ -644,6 +687,148 @@ test("R2 L2: a locked delivery preserves the approval when an unrelated generic 
     expect(await new NotificationMailbox(r.db).replacementFor({ account, job })).toBeUndefined();
   } finally {
     release.resolve();
+    vi.useRealTimers();
+  }
+});
+
+test("G1: a verified cleanup persists the remaining approval across a restart", async () => {
+  const r = rig();
+  const platform = notificationRig({ replaceByTag: false, refuseEarlyClose: true });
+  const tag = jobTag(account, job);
+  const sw = r.make(platform.notifier);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    r.outcome({ job_id: job, state: "open", session_applied: false });
+    await sw.push(push);
+    r.outcome(wait);
+    await sw.push(push);
+    expect(platform.listing()).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(31_001);
+    await platform.notifier.collect();
+    const approval = platform.listing().map((notice) => notificationStamp(notice));
+    expect(approval).toMatchObject([{ fence: 1 }]);
+    expect(await platform.restart().knownJobInstances(tag)).toEqual([approval[0]?.instance]);
+    const next = { ...pending, approvalFence: 2 };
+    r.shared.pendingApprovals.set(approvalKey(next), {
+      author: device,
+      originSeq: 2,
+      createdAt: 100,
+      record: next,
+    });
+    r.outcome({ ...wait, approval: { fence: 2, deadline } });
+    const lookup = platform.current.getMockImplementation();
+    if (lookup === undefined) throw new Error("missing notification lookup");
+    platform.current.mockRejectedValue(new Error("lookup unavailable"));
+    const restarted = r.make(platform.restart());
+    await restarted.push(push);
+    expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
+    platform.current.mockImplementation(lookup);
+    await restarted.tick(account);
+    expect(platform.displayed.get(tag)?.data).toMatchObject({ approvalFence: 2 });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("G2: a worker with no snapshot cannot add a third notice during an upgrade", async () => {
+  const r = rig();
+  const platform = notificationRig({ replaceByTag: false, refuseEarlyClose: true });
+  const tag = jobTag(account, job);
+  await platform.notifier.show({
+    title: "Rime",
+    options: { tag, data: { approvalFence: 1 } },
+  });
+  await platform.notifier.show({
+    title: "Rime",
+    options: { tag: `${tag}:temporary`, body: NOTICE_SHARED_JOB },
+  });
+  const next = { ...pending, approvalFence: 2 };
+  r.shared.pendingApprovals.set(approvalKey(next), {
+    author: device,
+    originSeq: 2,
+    createdAt: 100,
+    record: next,
+  });
+  r.outcome({ ...wait, approval: { fence: 2, deadline } });
+  platform.current.mockRejectedValue(new Error("lookup unavailable"));
+  const sw = r.make(platform.restart());
+  await sw.push(push);
+  expect(platform.listing().filter((notice) => notice.tag.startsWith(tag))).toHaveLength(2);
+  expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
+});
+
+test("G3: dismissing the first generic does not suppress the first approval", async () => {
+  const r = rig();
+  const platform = notificationRig();
+  const outcome = Promise.withResolvers<JobOutcome>();
+  r.inspect.mockReturnValueOnce(outcome.promise);
+  const tag = jobTag(account, job);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const handling = r.make(platform.notifier).push(push);
+    await vi.waitFor(() => {
+      expect(platform.displayed.has(tag)).toBe(true);
+    }, 2000);
+    platform.displayed.get(tag)?.close();
+    outcome.resolve(wait);
+    await handling;
+    expect(platform.displayed.get(tag)?.data).toMatchObject({ approvalFence: 1 });
+    expect(await r.mailbox.read({ account, device, job })).toMatchObject({
+      approvalNotified: true,
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("G4: a push retries when the first two OS displays fail", async () => {
+  const r = rig();
+  const platform = notificationRig();
+  const show = vi
+    .spyOn(platform.notifier, "show")
+    .mockRejectedValueOnce(new Error("show failed"))
+    .mockRejectedValueOnce(new Error("show failed again"));
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  await r.make(platform.notifier).push(push);
+  expect(show).toHaveBeenCalledTimes(3);
+  expect(platform.optionsShown).toHaveLength(1);
+});
+
+test("G4: the worker records a push with no successful OS display", async () => {
+  const r = rig();
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  r.show.mockRejectedValue(new Error("OS refused every display"));
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  await r.make(undefined, undefined, diagnostic).push(push);
+  expect(r.show).toHaveBeenCalledTimes(4);
+  const unshown = diagnostic.mock.calls.filter(([event]) => event === "notice-push-unshown");
+  expect(unshown).toHaveLength(1);
+  expect(unshown[0]?.[2]).toEqual(
+    diagnostic.mock.calls.find(([event]) => event === "push-received")?.[2],
+  );
+});
+
+test("G4: a held scoped display does not block either push from displaying", async () => {
+  const r = rig();
+  const platform = notificationRig();
+  const settle = Promise.withResolvers<void>();
+  const show = vi.spyOn(platform.notifier, "show").mockReturnValueOnce(settle.promise);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const sw = r.make(platform.notifier);
+    const first = sw.push(push);
+    await vi.waitFor(() => {
+      expect(show).toHaveBeenCalledOnce();
+    });
+    const second = sw.push(push);
+    await vi.advanceTimersByTimeAsync(2499);
+    const successes = platform.optionsShown.length;
+    settle.resolve();
+    await Promise.all([first, second]);
+    expect(successes).toBe(2);
+  } finally {
+    settle.resolve();
     vi.useRealTimers();
   }
 });
@@ -828,9 +1013,8 @@ test.each(["read error", "read timeout", "write error", "write timeout"])(
         }, 500);
         await delivery;
         expect(optionsShown.at(-1)).toMatchObject({
-          body: NOTICE_UPDATE,
+          body: NOTICE_APPROVAL_FALLBACK,
           tag: UPDATE_TAG,
-          silent: true,
         });
         expect(displayed.get(tag)).toBe(approval);
         expect(displayed.size).toBe(2);
@@ -847,7 +1031,8 @@ test.each(["read error", "read timeout", "write error", "write timeout"])(
         job,
         attempts[0],
       );
-      expect(diagnostic).toHaveBeenCalledWith("notice-temporary", job, attempts[0]);
+      const instance: unknown = expect.any(String);
+      expect(diagnostic).toHaveBeenCalledWith("notice-temporary", job, { attempt: instance });
       expect(receivedSignals.map((signal) => signal?.aborted)).toEqual(
         failure.endsWith("timeout") ? [true, true] : [],
       );

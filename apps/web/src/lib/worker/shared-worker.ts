@@ -15,7 +15,14 @@ import { confirmUrl, jobLockName } from "../ui/confirm-contract.ts";
 import { notify, type StageNotifier } from "../signer/stage.ts";
 import type { DbSource } from "../storage/index.ts";
 import type { WorkerDeps } from "./handler-types.ts";
-import { jobNotice, jobTag, NOTICE_SHARED_JOB, updateNotice } from "./notice.ts";
+import {
+  jobNotice,
+  jobTag,
+  NOTICE_APPROVAL_FALLBACK,
+  NOTICE_SHARED_JOB,
+  UPDATE_TAG,
+  updateNotice,
+} from "./notice.ts";
 import { sharedNoticeBody } from "./notice-body.ts";
 import { notificationStamp, type NotificationCleanup } from "./notification-cleanup.ts";
 import { NotificationMailbox, notificationSettings } from "./notification-mailbox.ts";
@@ -28,6 +35,10 @@ type JobPush = Extract<PushMessage, { type: "job" }>;
 const NOTIFICATION_LOOKUP_MS = 250;
 const NOTIFICATION_STORAGE_MS = 100;
 const PUSH_NOTICE_BUDGET_MS = 1_500;
+const PUSH_NOTICE_DEADLINE_MS = 2_500;
+const FALLBACK_QUEUE_MS = 350;
+const COMMON_ATTEMPT_MS = 200;
+const COMMON_ATTEMPTS = 3;
 const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
 const temporaryTag = (tag: string) => `${tag}:temporary`;
@@ -37,6 +48,9 @@ interface Delivery {
   instance: string;
   keepAlive?: (cleanup: Promise<void>) => void;
   confirming: Promise<boolean>;
+  until: number;
+  common?: Promise<void>;
+  fallback?: "update";
   shown?: "general" | "quiet" | "final";
 }
 
@@ -95,14 +109,13 @@ export class SharedWorker {
     const delivery: Delivery = {
       instance,
       confirming: this.confirming(account, job),
+      until: Date.now() + PUSH_NOTICE_DEADLINE_MS,
       ...(keepAlive !== undefined && { keepAlive }),
     };
     this.options.diagnostic?.("push-received", job, { attempt: instance });
     let fallback: Promise<void> | undefined;
     const ensureNotice = () =>
-      (fallback ??= this.present(tag, async () => {
-        if (delivery.shown === undefined) await this.showDelivery(account, job, deadline, delivery);
-      }));
+      (fallback ??= this.ensureDelivery(tag, account, job, deadline, delivery));
     const timer = setTimeout(() => {
       void ensureNotice().catch(() => {});
     }, PUSH_NOTICE_BUDGET_MS);
@@ -114,7 +127,25 @@ export class SharedWorker {
     } finally {
       clearTimeout(timer);
       await ensureNotice();
+      if (delivery.shown === undefined)
+        this.options.diagnostic?.("notice-push-unshown", job, { attempt: delivery.instance });
     }
+  }
+
+  private async ensureDelivery(
+    tag: string,
+    account: string,
+    job: string,
+    deadline: number,
+    delivery: Delivery,
+  ): Promise<void> {
+    if (delivery.shown !== undefined) return;
+    const queued = this.present(tag, async () => {
+      if (delivery.shown === undefined && Date.now() < delivery.until)
+        await this.showDelivery(account, job, deadline, delivery);
+    }).catch(() => {});
+    await this.within(queued, FALLBACK_QUEUE_MS);
+    if (delivery.shown === undefined) await this.showCommon(job, delivery);
   }
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- keep the durable journal and OS replacement ordered
@@ -131,12 +162,13 @@ export class SharedWorker {
     spec.options.renotify = false;
     const attempt = { attempt: instance };
     const shown = await this.jobNotices(tag, job, instance);
+    if (delivery.shown !== undefined || Date.now() >= delivery.until) return;
     if (
       shown === null ||
       shown.some((notice) => notificationStamp(notice)?.automatic === true) ||
       (await delivery.confirming)
     ) {
-      await this.showQuiet(job, delivery);
+      await this.showCommon(job, delivery);
       return;
     }
     const ids = { account, job };
@@ -147,19 +179,20 @@ export class SharedWorker {
             (event) => this.options.diagnostic?.(event, job, attempt),
           )
         : false;
+    if (delivery.shown !== undefined || Date.now() >= delivery.until) return;
     if (
       replaced === null ||
       !(await this.clearForDisplay(shown, tag, job, { instance, protectExisting: true }))
     ) {
-      await this.showQuiet(job, delivery);
+      await this.showCommon(job, delivery);
       return;
     }
+    if (delivery.shown !== undefined) return;
     const reserve = () => this.options.notifier.reserve(instance).catch(() => {});
-    if (!(await this.showJob(spec, tag, job, "general", instance))) {
-      await this.showQuiet(job, delivery);
+    if (!(await this.showJob(spec, tag, job, "general", instance, undefined, delivery))) {
+      await this.showCommon(job, delivery);
       return;
     }
-    delivery.shown = "general";
     // A terminal projection can invalidate the record while the OS displays the replacement.
     const cleanup = replaced
       ? this.withNotificationStorage(
@@ -178,16 +211,66 @@ export class SharedWorker {
     }
   }
 
-  private async showQuiet(job: string, delivery: Delivery): Promise<void> {
-    if (delivery.shown !== undefined) return;
+  private showCommon(job: string, delivery: Delivery): Promise<void> {
+    return (delivery.common ??= this.retryCommon(job, delivery));
+  }
+
+  private async retryCommon(job: string, delivery: Delivery): Promise<void> {
     const spec = updateNotice();
-    delete spec.options.data;
-    spec.options.silent = true;
+    if (delivery.fallback === "update") {
+      delete spec.options.data;
+      spec.options.silent = true;
+    } else {
+      spec.options.body = NOTICE_APPROVAL_FALLBACK;
+    }
     spec.options.renotify = false;
-    if (await this.show(spec, job, "temporary", delivery.instance)) {
-      delivery.shown = "quiet";
-      const cleanup = this.options.notifier.reserve(delivery.instance).catch(() => {});
-      delivery.keepAlive?.(cleanup);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each retry gets its own bounded OS attempt
+    for (let i = 0; i < COMMON_ATTEMPTS && delivery.shown === undefined; i++) {
+      const remaining = delivery.until - Date.now();
+      if (remaining <= 0) return;
+      const instance = crypto.randomUUID();
+      const display = this.show(spec, job, "temporary", instance).then((shown) => {
+        if (shown) {
+          delivery.shown ??= "quiet";
+          const cleanup = (async () => {
+            await this.within(this.reserveCommon(instance), FALLBACK_QUEUE_MS);
+          })();
+          try {
+            delivery.keepAlive?.(cleanup);
+          } catch {
+            // An OS result can arrive after the push event has ended.
+          }
+        }
+        return shown;
+      });
+      // oxlint-disable-next-line eslint/no-await-in-loop -- wait for success or this attempt's deadline
+      if ((await this.within(display, Math.min(COMMON_ATTEMPT_MS, remaining))) === null)
+        this.options.diagnostic?.("notice-display-timeout", job, { attempt: instance });
+    }
+  }
+
+  private async reserveCommon(instance: string): Promise<void> {
+    try {
+      await this.options.notifier.reserve(instance);
+      const shown = await this.currentNotice();
+      if (shown === null) return;
+      await this.reserveRetired(shown.filter((notice) => notice.tag === UPDATE_TAG));
+    } catch {
+      // A later wake can collect any previous reservations.
+    }
+  }
+
+  private async within<T>(action: Promise<T>, ms: number): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        resolve(null);
+      }, ms);
+    });
+    try {
+      return await Promise.race([action, timeout]);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -200,9 +283,11 @@ export class SharedWorker {
     const matching = shown.filter(
       (notice) => notice.tag === tag || notice.tag === temporaryTag(tag),
     );
-    this.options.notifier.observeJob(tag, matching);
+    const available = await this.withNotificationStorage(() =>
+      this.options.notifier.observeJob(tag, matching),
+    );
     this.options.diagnostic?.("notice-lookup-ok", job, { ...attempt, count: matching.length });
-    return matching;
+    return available === true ? matching : null;
   }
 
   /** Only the objects returned by the lookup can be closed. Verify the OS accepted close(). */
@@ -216,13 +301,11 @@ export class SharedWorker {
       signal,
       keep,
       protectExisting,
-      allowUnknown,
     }: {
       instance?: string | undefined;
       signal?: AbortSignal;
       keep?: Displayed[number];
       protectExisting?: boolean;
-      allowUnknown?: boolean;
     } = {},
   ): Promise<boolean> {
     if (shown.length === 0) return true;
@@ -241,12 +324,7 @@ export class SharedWorker {
     }
     const remaining = await this.jobNotices(tag, job, instance);
     signal?.throwIfAborted();
-    if (remaining === null) {
-      if (allowUnknown !== true || preserved !== undefined) return false;
-      await this.reserveRetired(retiring);
-      signal?.throwIfAborted();
-      return true;
-    }
+    if (remaining === null) return false;
     const remainingCount = remaining.length - (preserved === undefined ? 0 : 1);
     if (remainingCount > 0)
       this.options.diagnostic?.("notice-close-pending", job, {
@@ -259,7 +337,7 @@ export class SharedWorker {
       const reserved = await this.reserveRetired(retiring);
       if (reserved === null) return false;
     }
-    return preserved === undefined && remaining.length < 2;
+    return remaining.length < 2 && (protectExisting !== true || remaining.length === 0);
   }
 
   private preferredNotice(
@@ -395,7 +473,7 @@ export class SharedWorker {
                     stamp.fence <= intent.fence)
                 );
               })
-              .map((notice) => this.options.notifier.dismiss(notice)),
+              .map((notice) => this.options.notifier.dismiss(notice, false)),
           );
           await this.notifications.finishCleanup(intent);
         }),
@@ -493,7 +571,11 @@ export class SharedWorker {
         await this.after(session, outcome, result, signal, delivery);
       } else if (outcome.state !== "open") {
         await this.project(session, outcome, undefined, signal);
-        if (delivery !== undefined) await this.quietDelivery(account, job, signal, delivery);
+        if (delivery !== undefined) {
+          delivery.fallback = "update";
+          signal.throwIfAborted();
+          await this.showCommon(job, delivery);
+        }
         await finalize(log, jobs, job);
       }
       return;
@@ -648,10 +730,11 @@ export class SharedWorker {
   ): Promise<void> {
     const settings = await notificationSettings(this.options.db, signal);
     const tag = jobTag(account, job);
+    delivery.fallback = "update";
     await this.present(tag, async () => {
       signal.throwIfAborted();
       if (!settings.automatic) {
-        await this.showQuiet(job, delivery);
+        await this.showCommon(job, delivery);
         return;
       }
       const spec = jobNotice(account, job, jobs.api.now(), false);
@@ -661,7 +744,7 @@ export class SharedWorker {
       let shown = await this.jobNotices(tag, job, delivery.instance);
       signal.throwIfAborted();
       if (shown === null) {
-        await this.showQuiet(job, delivery);
+        await this.showCommon(job, delivery);
         shown = await this.jobNotices(tag, job, delivery.instance);
       }
       if (
@@ -669,24 +752,19 @@ export class SharedWorker {
         !(await this.clearForDisplay(shown, tag, job, { instance: delivery.instance, signal }))
       ) {
         signal.throwIfAborted();
-        await this.showQuiet(job, delivery);
+        await this.showCommon(job, delivery);
         return;
       }
       signal.throwIfAborted();
-      if (await this.showJob(spec, tag, job, "automatic", this.finalInstance(delivery), signal))
-        delivery.shown = "final";
-    });
-  }
-
-  private async quietDelivery(
-    account: string,
-    job: string,
-    signal: AbortSignal,
-    delivery: Delivery,
-  ): Promise<void> {
-    await this.present(jobTag(account, job), () => {
-      signal.throwIfAborted();
-      return this.showQuiet(job, delivery);
+      await this.showJob(
+        spec,
+        tag,
+        job,
+        "automatic",
+        this.finalInstance(delivery),
+        signal,
+        delivery,
+      );
     });
   }
 
@@ -744,13 +822,17 @@ export class SharedWorker {
     const foreground = await (delivery?.confirming ?? this.confirming(account, job));
     const tag = jobTag(account, job);
     if (foreground) {
-      if (delivery !== undefined) await this.quietDelivery(account, job, signal, delivery);
+      signal.throwIfAborted();
+      if (delivery !== undefined) await this.showCommon(job, delivery);
       return;
     }
     const expire = async () => {
       await this.project(session, outcome, undefined, signal);
       signal.throwIfAborted();
-      if (delivery !== undefined) await this.showQuiet(job, delivery);
+      if (delivery !== undefined) {
+        delivery.fallback = "update";
+        await this.showCommon(job, delivery);
+      }
     };
     // oxlint-disable-next-line eslint/max-lines-per-function -- keep display and the I3c journal in one presentation turn
     await this.present(tag, async () => {
@@ -764,56 +846,52 @@ export class SharedWorker {
       const shown = await this.jobNotices(tag, job, delivery?.instance);
       signal.throwIfAborted();
       if (deadline <= jobs.api.now()) return expire();
-      const sameFence = shown?.filter((notice) => notificationStamp(notice)?.fence === fence);
-      const alreadyVisible =
-        sameFence === undefined ? undefined : this.preferredNotice(sameFence, true);
+      if (shown === null || replaced === null) {
+        if (delivery !== undefined) await this.showCommon(job, delivery);
+        return;
+      }
+      const sameFence = shown.filter((notice) => notificationStamp(notice)?.fence === fence);
+      const alreadyVisible = this.preferredNotice(sameFence, true);
       // If the OS kept the original, keep that approval and only retire the generic copy.
-      if (shown !== null && alreadyVisible !== undefined)
+      if (alreadyVisible !== undefined)
         await this.clearForDisplay(shown, tag, job, {
           instance: delivery?.instance,
           signal,
           keep: alreadyVisible,
         });
       else if (
-        shown === null
-          ? row.approvalNotified !== true
-          : (row.approvalNotified !== true || replaced?.fence === fence) &&
-            this.shouldShowApproval(shown, fence, replaced ?? undefined, delivery)
+        row.approvalNotified !== true ||
+        (replaced?.fence === fence &&
+          shown.some((notice) => {
+            const instance = notificationStamp(notice)?.instance;
+            return (
+              instance !== undefined &&
+              (instance === replaced.instance || instance === replaced.previous)
+            );
+          }))
       ) {
         if (
-          shown !== null &&
           !(await this.clearForDisplay(shown, tag, job, {
             instance: delivery?.instance,
             signal,
-            allowUnknown: row.approvalNotified !== true,
           }))
         )
           return;
         signal.throwIfAborted();
         if (deadline <= jobs.api.now()) return expire();
-        if (
-          !(await this.showVerifiedApproval(
-            row,
-            settings.details,
-            shown === null,
-            signal,
-            delivery,
-          ))
-        )
-          return;
+        if (!(await this.showVerifiedApproval(row, settings.details, signal, delivery))) return;
       }
       signal.throwIfAborted();
-      if (replaced?.instance !== undefined && (shown !== null || row.approvalNotified !== true))
+      if (replaced?.instance !== undefined)
         await this.notifications.forgetReplacement(ids, replaced.instance, signal);
-      await this.mailbox.markApprovalNotified(row, signal);
-      if (delivery !== undefined) await this.showQuiet(job, delivery);
+      if (row.approvalNotified !== true) await this.mailbox.markApprovalNotified(row, signal);
+      if (delivery !== undefined) await this.showCommon(job, delivery);
     });
   }
 
   private async showVerifiedApproval(
     { account, job, deadline, fence, client, display }: SharedApprovalRow,
     details: boolean,
-    lookupUnknown: boolean,
     signal: AbortSignal,
     delivery?: Delivery,
   ): Promise<boolean> {
@@ -829,11 +907,10 @@ export class SharedWorker {
         "approval",
         this.finalInstance(delivery),
         signal,
-        lookupUnknown,
+        delivery,
       ))
     )
       return false;
-    if (delivery !== undefined) delivery.shown = "final";
     notify(this.options, "approval_requested", job);
     return true;
   }
@@ -845,49 +922,41 @@ export class SharedWorker {
     kind: "general" | "approval" | "automatic",
     instance: string,
     signal?: AbortSignal,
-    retireUnknownPrevious = false,
+    delivery?: Delivery,
   ): Promise<boolean> {
-    const previous = await this.withNotificationStorage(() =>
-      this.options.notifier.knownJobInstances(tag),
-    );
     signal?.throwIfAborted();
-    if (previous === null || previous.length >= 2) return false;
-    const record = (instances: string[]) =>
-      this.withNotificationStorage(() => this.options.notifier.recordJobInstances(tag, instances));
-    await record([...previous, instance]);
-    signal?.throwIfAborted();
-    if (!(await this.show(spec, job, kind, instance))) {
-      await record(previous);
+    const reservation = this.options.notifier.beginJobDisplay(tag, instance);
+    const reserved = await this.withNotificationStorage(() => reservation);
+    const finish = (shown: boolean) =>
+      this.withNotificationStorage(() =>
+        this.options.notifier.finishJobDisplay(tag, instance, shown),
+      );
+    if (reserved !== true) {
+      if (reserved === null)
+        void reservation.then((saved) => (saved ? finish(false) : null)).catch(() => {});
       return false;
     }
-    const [old] = previous;
-    if (retireUnknownPrevious && old !== undefined && old !== "" && signal?.aborted !== true)
-      await this.withNotificationStorage(() => this.options.notifier.reserve(old));
-    return true;
-  }
-
-  private shouldShowApproval(
-    shown: Displayed,
-    fence: number,
-    replaced: Awaited<ReturnType<NotificationMailbox["replacementFor"]>>,
-    delivery?: Delivery,
-  ): boolean {
-    if (replaced?.fence === fence)
-      return shown.some((notice) => {
-        const instance = notificationStamp(notice)?.instance;
-        return (
-          instance !== undefined &&
-          (instance === replaced.instance || instance === replaced.previous)
-        );
-      });
-    return (
-      delivery?.shown !== "general" ||
-      shown.some((notice) => {
-        const stamp = notificationStamp(notice);
-        // Another push may have closed and replaced this push's still-visible generic notice.
-        return stamp !== null && stamp.fence === undefined && !stamp.automatic;
-      })
-    );
+    let shown = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      signal?.throwIfAborted();
+      if (
+        kind === "general" &&
+        delivery !== undefined &&
+        (delivery.shown !== undefined || Date.now() >= delivery.until)
+      )
+        return false;
+      timer = setTimeout(() => {
+        this.options.diagnostic?.("notice-display-timeout", job, { attempt: instance });
+      }, FALLBACK_QUEUE_MS);
+      shown = await this.show(spec, job, kind, instance);
+      if (shown && delivery !== undefined)
+        delivery.shown = kind === "general" ? "general" : "final";
+      return shown;
+    } finally {
+      clearTimeout(timer);
+      await finish(shown);
+    }
   }
 
   private async show(

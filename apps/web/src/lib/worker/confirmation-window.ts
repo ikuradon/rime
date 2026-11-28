@@ -28,16 +28,21 @@ export async function hasVisibleConfirmation(
   });
   try {
     return await Promise.race([
-      clients.matchAll({ type: "window" }).then(async (windows) => {
-        const matches = await Promise.all(
-          windows
-            .filter((client) => client.visibilityState === "visible")
-            .map(async (client) => {
-              const route = await currentConfirmationRoute(client);
-              return route !== undefined && sameSharedConfirmation(route, target);
-            }),
-        );
-        return matches.includes(true);
+      clients.matchAll({ type: "window" }).then((windows) => {
+        const visible = windows.filter((client) => client.visibilityState === "visible");
+        return new Promise<boolean>((resolve) => {
+          let remaining = visible.length;
+          if (remaining === 0) resolve(false);
+          const finished = (route?: string) => {
+            if (route !== undefined && sameSharedConfirmation(route, target)) resolve(true);
+            else if (--remaining === 0) resolve(false);
+          };
+          for (const client of visible) {
+            void currentConfirmationRoute(client).then(finished, () => {
+              finished();
+            });
+          }
+        });
       }),
       timeout,
     ]);

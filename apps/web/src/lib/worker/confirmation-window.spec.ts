@@ -4,6 +4,21 @@ import { currentConfirmationRoute, hasVisibleConfirmation } from "./confirmation
 
 afterEach(() => vi.useRealTimers());
 
+it("G5: a matching visible window beats a silent window and a different job", async () => {
+  const origin = "https://rime.example";
+  const account = "a".repeat(64);
+  const job = "b".repeat(64);
+  const responding = (routeJob: string) => ({
+    visibilityState: "visible" as const,
+    postMessage: (_: unknown, ports: MessagePort[]) => {
+      ports[0]?.postMessage(origin + confirmUrl(account, routeJob, 1234));
+    },
+  });
+  const silent = { visibilityState: "visible" as const, postMessage() {} };
+  const matchAll = () => Promise.resolve([silent, responding("c".repeat(64)), responding(job)]);
+  await expect(hasVisibleConfirmation({ matchAll }, origin, account, job)).resolves.toBe(true);
+});
+
 it.each([
   { reply: "https://rime.example/", expected: "https://rime.example/" },
   { reply: { href: "https://rime.example/" }, expected: undefined },

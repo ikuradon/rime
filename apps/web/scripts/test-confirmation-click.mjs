@@ -204,7 +204,7 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
         self.dispatchEvent(event);
         for (let i = 0; i < pending.length; ++i) await pending[i];
         const current = (await self.registration.getNotifications()).map(({ tag, data, body }) => ({
-          tag, fence: data?.approvalFence, keys: Object.keys(data ?? {}).sort(), body,
+          tag, fence: data?.approvalFence, keys: Object.keys(data ?? {}).sort(), body, url: data?.url,
         }));
         return { calls, current, elapsed: performance.now() - started };
       } finally {
@@ -221,12 +221,14 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
   ]);
   assert.equal(first.current.find(({ tag }) => tag === scoped)?.fence, 1, JSON.stringify(first));
   const repeat = await dispatch(job);
-  const quiet = [{ tag: "rime-update", silent: true, body: "アカウントの更新があります" }];
-  assert.deepEqual(repeat.calls, quiet);
+  const common = [{ tag: "rime-update", silent: false, body: "承認を待っている要求があります" }];
+  assert.deepEqual(repeat.calls, common);
   assert.deepEqual(repeat.current.find(({ tag }) => tag === "rime-update")?.keys, [
     "instance",
     "shownAt",
+    "url",
   ]);
+  assert.equal(repeat.current.find(({ tag }) => tag === "rime-update")?.url, "/");
   assert.equal(repeat.current.filter(({ tag }) => tag === scoped).length, 1);
   const route = "/confirm?" + new URLSearchParams({ account, job: foregroundJob, deadline });
   await evaluate(`(async () => {
@@ -239,11 +241,11 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
     ),
   );
   const foreground = await dispatch(foregroundJob);
-  assert.deepEqual(foreground.calls, quiet);
+  assert.deepEqual(foreground.calls, common);
   assert.ok(!foreground.current.some(({ tag }) => tag.endsWith(foregroundJob)));
   assert.equal(
     foreground.current.find(({ tag }) => tag === "rime-update")?.body,
-    "アカウントの更新があります",
+    "承認を待っている要求があります",
   );
   // oxlint-disable-next-line eslint/no-console -- browser test evidence
   console.log("--push-approval-notices", JSON.stringify({ first, repeat, foreground }));
