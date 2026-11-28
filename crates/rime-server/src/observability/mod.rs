@@ -5,10 +5,11 @@ mod metrics;
 mod tests;
 
 use std::{
+  collections::VecDeque,
   io::{self, Write},
   net::SocketAddr,
-  sync::Arc,
-  time::{Duration, SystemTime, UNIX_EPOCH},
+  sync::{Arc, Mutex, PoisonError},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result};
@@ -22,7 +23,10 @@ use serde::Serialize;
 use tokio::{net::TcpListener, task::JoinHandle};
 use tracing::{Metadata, Subscriber};
 use tracing_subscriber::{
-  EnvFilter, Layer, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+  EnvFilter, Layer,
+  filter::{FilterExt as _, filter_fn},
+  layer::SubscriberExt as _,
+  util::SubscriberInitExt as _,
 };
 
 pub(crate) use metrics::{JobMode, RelayDirection, metrics, relay_connected};
@@ -103,7 +107,12 @@ impl Config {
     }
   }
 
-  /// Starts the configured sinks and installs a panic hook for the daemon.
+  /// Whether the daemon must remove messages from its logs and error output.
+  pub fn scrubs_logs(&self) -> bool {
+    self.json_logs || self.dsn.is_some()
+  }
+
+  /// Starts the configured sinks and installs the daemon's logging.
   ///
   /// # Errors
   /// Returns an error if the loopback listener cannot bind.
@@ -115,22 +124,32 @@ impl Config {
     let sentry = self.sentry(Arc::new(SentryTransport));
     let client = sentry.as_ref().and_then(Hub::client);
     let metrics_task = listener.map(metrics::start);
-    let filter = EnvFilter::builder()
-      .with_regex(false)
-      .try_from_env()
-      .unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::registry()
-      .with(ReportLayer { sentry })
-      .with(
-        LogLayer {
-          json: self.json_logs,
-          write: io::stdout,
-        }
-        .with_filter(filter),
-      )
-      .init();
-    // The default hook prints the untrusted panic payload to stderr.
-    install_panic_hook();
+    if self.scrubs_logs() {
+      let filter = EnvFilter::builder()
+        .with_regex(false)
+        .try_from_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+      tracing_subscriber::registry()
+        .with(ReportLayer::new(sentry))
+        .with(
+          LogLayer {
+            json: self.json_logs,
+            write: io::stdout,
+          }
+          .with_filter(filter),
+        )
+        .init();
+      install_panic_hook();
+    } else {
+      let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+      tracing_subscriber::registry()
+        .with(metrics_task.as_ref().map(|_| ReportLayer::new(None)))
+        .with(
+          tracing_subscriber::fmt::layer()
+            .with_filter(filter_fn(|meta| meta.target() != REPORT_TARGET).and(filter)),
+        )
+        .init();
+    }
     Ok(Guard {
       client,
       metrics_task,
@@ -329,7 +348,67 @@ fn event_error(event: &tracing::Event<'_>) -> Option<ErrorType> {
 }
 
 struct ReportLayer {
-  sentry: Option<Hub>,
+  sentry: Option<SentryReporter>,
+}
+
+impl ReportLayer {
+  fn new(sentry: Option<Hub>) -> Self {
+    Self {
+      sentry: sentry.map(|hub| SentryReporter {
+        hub,
+        rate: Mutex::default(),
+      }),
+    }
+  }
+}
+
+const SENTRY_WINDOW: Duration = Duration::from_mins(1);
+const SENTRY_EVENTS_PER_WINDOW: usize = 6;
+
+#[derive(Default)]
+struct SentryRate {
+  last_by_type: [Option<Instant>; ErrorType::ALL.len()],
+  recent: VecDeque<Instant>,
+}
+
+impl SentryRate {
+  fn allow(&mut self, kind: ErrorType, now: Instant) -> bool {
+    let last = &mut self.last_by_type[kind as usize];
+    if last.is_some_and(|previous| now.duration_since(previous) < SENTRY_WINDOW) {
+      return false;
+    }
+    while self
+      .recent
+      .front()
+      .is_some_and(|previous| now.duration_since(*previous) >= SENTRY_WINDOW)
+    {
+      self.recent.pop_front();
+    }
+    if self.recent.len() >= SENTRY_EVENTS_PER_WINDOW {
+      return false;
+    }
+    *last = Some(now);
+    self.recent.push_back(now);
+    true
+  }
+}
+
+struct SentryReporter {
+  hub: Hub,
+  rate: Mutex<SentryRate>,
+}
+
+impl SentryReporter {
+  fn capture(&self, kind: ErrorType) {
+    let allowed = self
+      .rate
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .allow(kind, Instant::now());
+    if allowed {
+      self.hub.capture_event(sentry_event(kind));
+    }
+  }
 }
 
 impl<S: Subscriber> Layer<S> for ReportLayer {
@@ -341,8 +420,8 @@ impl<S: Subscriber> Layer<S> for ReportLayer {
       if let Some(metrics) = metrics() {
         metrics.error(kind);
       }
-      if let Some(hub) = &self.sentry {
-        hub.capture_event(sentry_event(kind));
+      if let Some(sentry) = &self.sentry {
+        sentry.capture(kind);
       }
     }
   }

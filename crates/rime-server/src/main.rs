@@ -39,12 +39,15 @@ async fn main() -> anyhow::Result<()> {
       .init();
     return administer(&command).await;
   }
-  let _observability = observability::Config::from_env()?.start().await?;
-  if let Err(error) = serve().await {
+  let config = observability::Config::from_env()?;
+  let scrub = config.scrubs_logs();
+  let _observability = config.start().await?;
+  let result = serve(scrub).await;
+  if scrub && let Err(error) = &result {
     observability::report(ErrorType::Server);
-    bail!("{}", safe_server_failure(&error));
+    bail!("{}", safe_server_failure(error));
   }
-  Ok(())
+  result
 }
 
 fn safe_server_failure(error: &anyhow::Error) -> &'static str {
@@ -54,17 +57,19 @@ fn safe_server_failure(error: &anyhow::Error) -> &'static str {
   match error.downcast_ref::<&'static str>().copied() {
     Some(
       message @ ("RIME_MASTER_KEY_FILE is required"
-      | "RIME_ADDR must be a socket address"
       | "data directory is already locked"
       | "master key is already in use"
       | "RIME_VAPID_PRIVATE_KEY_FILE is required"
       | "invalid RIME_KIT_ORIGIN"),
     ) => message,
+    Some("RIME_ADDR must be a socket address such as 127.0.0.1:8080") => {
+      "RIME_ADDR must be a socket address"
+    }
     _ => "rime-server failed",
   }
 }
 
-async fn serve() -> anyhow::Result<()> {
+async fn serve(scrub: bool) -> anyhow::Result<()> {
   let registration = match std::env::var(REGISTRATION_ENV) {
     Ok(value) => registration(Some(&value))?,
     Err(std::env::VarError::NotPresent) => registration(None)?,
@@ -73,7 +78,7 @@ async fn serve() -> anyhow::Result<()> {
   let addr: SocketAddr = std::env::var("RIME_ADDR")
     .unwrap_or_else(|_| DEFAULT_ADDR.to_owned())
     .parse()
-    .context("RIME_ADDR must be a socket address")?;
+    .context("RIME_ADDR must be a socket address such as 127.0.0.1:8080")?;
   let config = load_config()?;
   let job_protocol = JobProtocol::from_env()?;
   let (router, maintenance, delivery, mut nip46) = if api_configured() {
@@ -133,11 +138,14 @@ async fn serve() -> anyhow::Result<()> {
   let listener = tokio::net::TcpListener::bind(addr)
     .await
     .with_context(|| format!("failed to bind {addr}"))?;
-  observability::server_listening(
-    listener
-      .local_addr()
-      .context("failed to read bound address")?,
-  );
+  let addr = listener
+    .local_addr()
+    .context("failed to read bound address")?;
+  if scrub {
+    observability::server_listening(addr);
+  } else {
+    tracing::info!(%addr, "rime-server listening");
+  }
 
   let server = axum::serve(
     listener,
@@ -146,7 +154,7 @@ async fn serve() -> anyhow::Result<()> {
   .with_graceful_shutdown(shutdown_signal());
   let result = tokio::select! {
     result = server => result.context("server error"),
-    result = wait_for_nip46(nip46.as_mut()) => result,
+    result = wait_for_nip46(nip46.as_mut(), scrub) => result,
   };
   if let Some(maintenance) = maintenance {
     maintenance.abort();
@@ -160,7 +168,7 @@ async fn serve() -> anyhow::Result<()> {
   result
 }
 
-async fn wait_for_nip46(task: Option<&mut JoinHandle<()>>) -> anyhow::Result<()> {
+async fn wait_for_nip46(task: Option<&mut JoinHandle<()>>, scrub: bool) -> anyhow::Result<()> {
   let Some(task) = task else {
     return pending().await;
   };
@@ -169,6 +177,9 @@ async fn wait_for_nip46(task: Option<&mut JoinHandle<()>>) -> anyhow::Result<()>
     Err(error) if error.is_panic() => "panicked",
     Err(_) => "cancelled",
   };
+  if !scrub {
+    tracing::error!(reason, "NIP-46 service stopped; exiting rime-server");
+  }
   bail!("NIP-46 service stopped ({reason})");
 }
 
@@ -289,7 +300,7 @@ mod tests {
     let mut cancelled = tokio::spawn(std::future::pending::<()>());
     cancelled.abort();
     for (task, reason) in [(&mut finished, "completed"), (&mut cancelled, "cancelled")] {
-      let result = wait_for_nip46(Some(task)).await;
+      let result = wait_for_nip46(Some(task), false).await;
       assert_eq!(
         result.err().map(|error| error.to_string()),
         Some(format!("NIP-46 service stopped ({reason})")),

@@ -14,7 +14,10 @@ use sentry::{
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::metrics::{JobMode, Metrics};
-use super::{Config, ErrorType, LogLayer, ReportLayer, install_panic_hook, sentry_event};
+use super::{
+  Config, ErrorType, LogLayer, ReportLayer, SENTRY_EVENTS_PER_WINDOW, SENTRY_WINDOW, SentryRate,
+  install_panic_hook, sentry_event,
+};
 
 const PROHIBITED: [&str; 20] = [
   "device-share-fixture",
@@ -91,6 +94,22 @@ async fn defaults_have_no_metrics_listener_or_sentry_transport() {
   assert!(config.sentry(transport).is_none());
   assert!(config.bind_metrics().await.unwrap().is_none());
   assert!(!config.json_logs);
+  assert!(!config.scrubs_logs());
+  assert!(configured_sentry().scrubs_logs());
+}
+
+#[test]
+fn sentry_rate_limits_each_error_type_and_all_types_per_rolling_minute() {
+  let now = Instant::now();
+  let mut rate = SentryRate::default();
+  for &kind in &ErrorType::ALL[..SENTRY_EVENTS_PER_WINDOW] {
+    assert!(rate.allow(kind, now));
+    assert!(!rate.allow(kind, now + Duration::from_secs(1)));
+  }
+  let overflow = ErrorType::ALL[SENTRY_EVENTS_PER_WINDOW];
+  assert!(!rate.allow(overflow, now + Duration::from_secs(59)));
+  assert!(rate.allow(overflow, now + SENTRY_WINDOW));
+  assert!(rate.allow(ErrorType::ALL[0], now + SENTRY_WINDOW));
 }
 
 #[tokio::test]
@@ -232,6 +251,40 @@ fn startup_logs_retain_only_the_listener_address() {
   }
 }
 
+#[tokio::test]
+async fn configured_scrubbing_alone_replaces_the_panic_hook() {
+  const CHILD: &str = "RIME_TEST_CONFIGURED_PANIC_HOOK";
+  const MARKER: &str = "synthetic-panic-details";
+  if std::env::var_os(CHILD).is_some() {
+    let _guard = Config::from_env().unwrap().start().await.unwrap();
+    assert!(std::panic::catch_unwind(|| panic!("{MARKER}")).is_err());
+    return;
+  }
+  for scrub in [false, true] {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+      .args([
+        "--exact",
+        "observability::tests::configured_scrubbing_alone_replaces_the_panic_hook",
+        "--nocapture",
+      ])
+      .env_clear()
+      .env(CHILD, "1");
+    if scrub {
+      child.env("RIME_JSON_LOGS", "1");
+    }
+    let output = child.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.contains("\"error_type\":\"panic\""), scrub);
+    assert!(!stdout.contains(MARKER));
+    assert_eq!(
+      String::from_utf8(output.stderr).unwrap().contains(MARKER),
+      !scrub
+    );
+  }
+}
+
 #[test]
 fn log_and_panic_pipeline_scrubs_payloads_before_mock_transport() {
   const CHILD: &str = "RIME_TEST_OBSERVABILITY_PANIC_CHILD";
@@ -261,7 +314,7 @@ fn log_and_panic_pipeline_scrubs_payloads_before_mock_transport() {
         move || logs.clone()
       },
     })
-    .with(ReportLayer { sentry: hub });
+    .with(ReportLayer::new(hub));
   let hook = std::panic::take_hook();
   install_panic_hook();
   tracing::subscriber::with_default(subscriber, || {
@@ -269,6 +322,7 @@ fn log_and_panic_pipeline_scrubs_payloads_before_mock_transport() {
     let span = tracing::info_span!("request", untrusted = %error);
     let _entered = span.enter();
     tracing::error!(error = ?error, "{}", payload());
+    super::report(ErrorType::ApiInternal);
     super::report(ErrorType::ApiInternal);
     let result = std::panic::catch_unwind(|| panic!("{}", payload()));
     assert!(result.is_err());
@@ -284,9 +338,9 @@ fn log_and_panic_pipeline_scrubs_payloads_before_mock_transport() {
       line["error_type"].as_str().unwrap().to_owned()
     })
     .collect();
-  assert_eq!(kinds, ["other", "api_internal", "panic"]);
+  assert_eq!(kinds, ["other", "api_internal", "api_internal", "panic"]);
   let outgoing = transport.0.lock().unwrap();
-  for (envelope, kind) in outgoing.iter().zip(kinds) {
+  for (envelope, kind) in outgoing.iter().zip(["other", "api_internal", "panic"]) {
     let mut encoded = Vec::new();
     envelope.to_writer(&mut encoded).unwrap();
     assert_scrubbed(&String::from_utf8(encoded).unwrap());
@@ -340,6 +394,27 @@ fn metrics_expose_only_aggregate_timings_and_fixed_labels() {
     "rime_jobs_completed_total{mode=\"approval\"} 1",
     "rime_job_leases_expired_total 1",
     "rime_errors_total{type=\"push_delivery\"} 1",
+  ] {
+    assert!(
+      output.lines().any(|actual| actual == line),
+      "missing {line}"
+    );
+  }
+}
+
+#[test]
+fn histogram_distinguishes_subsecond_samples() {
+  let metrics = Metrics::default();
+  let now = Instant::now();
+  metrics.push_started([1; 32], now);
+  metrics.job_claimed([1; 32], now + Duration::from_millis(50));
+  metrics.push_started([2; 32], now);
+  metrics.job_claimed([2; 32], now + Duration::from_millis(120));
+  let output = metrics.render();
+  for line in [
+    "rime_job_push_to_claim_seconds_bucket{le=\"0.05\"} 1",
+    "rime_job_push_to_claim_seconds_bucket{le=\"0.1\"} 1",
+    "rime_job_push_to_claim_seconds_bucket{le=\"0.25\"} 2",
   ] {
     assert!(
       output.lines().any(|actual| actual == line),

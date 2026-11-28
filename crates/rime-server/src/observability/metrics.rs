@@ -14,7 +14,10 @@ use super::ErrorType;
 use crate::store::Id;
 
 static METRICS: OnceLock<Metrics> = OnceLock::new();
-const BUCKETS: [u64; 10] = [1, 2, 5, 10, 30, 60, 120, 300, 600, 3600];
+const BUCKETS_MS: [u64; 14] = [
+  50, 100, 250, 500, 1_000, 2_000, 5_000, 10_000, 30_000, 60_000, 120_000, 300_000, 600_000,
+  3_600_000,
+];
 const MAX_TIMINGS: usize = 8192;
 const TIMING_TTL: Duration = Duration::from_mins(90);
 const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
@@ -269,13 +272,13 @@ impl Counts {
 
 #[derive(Clone, Default)]
 struct Histogram {
-  buckets: [u64; BUCKETS.len() + 1],
+  buckets: [u64; BUCKETS_MS.len() + 1],
   sum: f64,
 }
 
 impl Histogram {
   fn observe(&mut self, value: Duration) {
-    let bucket = BUCKETS.partition_point(|seconds| Duration::from_secs(*seconds) < value);
+    let bucket = BUCKETS_MS.partition_point(|ms| Duration::from_millis(*ms) < value);
     self.buckets[bucket] += 1;
     self.sum += value.as_secs_f64();
   }
@@ -283,11 +286,12 @@ impl Histogram {
   fn render(&self, out: &mut String, name: &str) {
     let _ = writeln!(out, "# TYPE {name} histogram");
     let mut count = 0;
-    for (bound, observations) in BUCKETS.iter().zip(self.buckets) {
+    for (ms, observations) in BUCKETS_MS.iter().zip(self.buckets) {
       count += observations;
+      let bound = Duration::from_millis(*ms).as_secs_f64();
       let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {count}");
     }
-    count += self.buckets[BUCKETS.len()];
+    count += self.buckets[BUCKETS_MS.len()];
     let _ = writeln!(
       out,
       "{name}_bucket{{le=\"+Inf\"}} {count}\n{name}_sum {}\n{name}_count {count}",

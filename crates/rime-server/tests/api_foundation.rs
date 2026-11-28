@@ -1005,6 +1005,44 @@ fn tcp_request(address: SocketAddr, bytes: &[u8]) -> String {
 }
 
 #[test]
+fn binary_retains_legacy_diagnostics_until_log_scrubbing_is_enabled() {
+  let files = Files::new();
+  let config = files.root.join("relay.json");
+  fs::write(&config, r#"{"relay":{"policy":"signers_only"}}"#).unwrap();
+  let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+  for (metrics, json) in [(false, false), (true, false), (false, true)] {
+    let mut server = Command::new(env!("CARGO_BIN_EXE_rime-server"));
+    server
+      .env_clear()
+      .env("RIME_RELAY_CONFIG", &config)
+      .env("RIME_ADDR", occupied.local_addr().unwrap().to_string());
+    if metrics {
+      server
+        .env("RIME_METRICS", "1")
+        .env("RIME_METRICS_ADDR", "127.0.0.1:0");
+    }
+    if json {
+      server.env("RIME_JSON_LOGS", "1");
+    }
+    let output = server.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+      stdout.contains("signers_only relay has an empty signer_keys list"),
+      !json
+    );
+    assert_eq!(stderr.contains("failed to bind"), !json);
+    assert_eq!(stderr.contains("Address already in use"), !json);
+    if json {
+      assert!(stderr.contains("rime-server failed"));
+      let last: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+      assert_eq!(last["error_type"], "server");
+    }
+  }
+}
+
+#[test]
 fn binary_metrics_are_opt_in_and_separate_from_application_listener() {
   const SCRAPE: &[u8] = b"GET /metrics HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
   let app_socket = TcpListener::bind("127.0.0.1:0").unwrap();

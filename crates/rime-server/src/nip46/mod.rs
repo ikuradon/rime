@@ -297,14 +297,16 @@ impl Service {
             .iter()
             .any(|result| result.relay == relay && result.accepted)
         });
-      if !accepted
-        || self
-          .store
-          .ack_job_delivery(entry, self.clock.clone())
-          .await
-          .is_err()
+      if !accepted {
+        report(ErrorType::JobPublish);
+      } else if self
+        .store
+        .ack_job_delivery(entry, self.clock.clone())
+        .await
+        .is_err()
       {
         report(ErrorType::JobPublish);
+        tracing::debug!("could not record NIP-46 publication acknowledgment");
       }
     }))
     .await;
