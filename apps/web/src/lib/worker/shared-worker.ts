@@ -141,10 +141,9 @@ export class SharedWorker {
       fallback.resolve(null);
     }, NOTIFICATION_LOOKUP_MS);
     try {
-      return await Promise.race([
-        this.options.notifier.current(tag).catch(() => null),
-        fallback.promise,
-      ]);
+      return await Promise.race([this.options.notifier.current(tag), fallback.promise]);
+    } catch {
+      return null;
     } finally {
       clearTimeout(timer);
     }

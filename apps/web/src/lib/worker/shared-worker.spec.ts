@@ -336,7 +336,7 @@ test.each([false, true])(
   },
 );
 
-test.each(["timeout", "error"])(
+test.each(["timeout", "error", "throw"])(
   "G2: an unknown lookup (%s) leaves the approval in place and coalesces temporary notices",
   async (failure) => {
     const r = rig();
@@ -349,7 +349,11 @@ test.each(["timeout", "error"])(
       const approval = displayed.get(tag);
       const deliverWithUnknownLookup = async () => {
         if (failure === "timeout") current.mockReturnValueOnce(Promise.withResolvers<[]>().promise);
-        else current.mockRejectedValueOnce(new Error("lookup failed"));
+        else if (failure === "error") current.mockRejectedValueOnce(new Error("lookup failed"));
+        else
+          current.mockImplementationOnce(() => {
+            throw new Error("lookup failed");
+          });
         const delivery = sw.push(push);
         await vi.advanceTimersByTimeAsync(250);
         await delivery;
