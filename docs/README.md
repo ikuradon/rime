@@ -7,3 +7,4 @@ Rime の設計メモ置き場。
 - [nsec-import.md](nsec-import.md): 既存 nsec の取り込みと、新規端末の保存確認
 - [ios-probe.md](ios-probe.md): iPhone 実機でロック中の Push・IndexedDB・署名を確かめる使い捨ての確認用 PWA と、トンネルの手順
 - [iphone-rime.md](iphone-rime.md): iPhone 実機で Rime 本体（WebApp・rime-server）がロック中の Push から NIP-46 の署名まで完了するかを確かめる手順（PC のクライアント `nip46-probe`、同一オリジンのプロキシ）
+- [web-observability.md](web-observability.md): 開発・検証用の WebApp と Service Worker の Sentry 観測（既定は無効。設定、送るもの、除去、既定のビルドに入らない根拠）

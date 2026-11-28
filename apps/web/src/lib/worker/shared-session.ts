@@ -1,5 +1,5 @@
 import { Jobs } from "../signer/jobs.ts";
-import { Signer } from "../signer/index.ts";
+import { Signer, type SignerOptions } from "../signer/index.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import { jobProtocol } from "../ui/runtime.ts";
 import { ClockedApi } from "./clocked-api.ts";
@@ -9,7 +9,11 @@ import type { SharedSession } from "./shared-worker.ts";
 import { gatedFetch } from "./transport.ts";
 
 // oxlint-disable eslint/max-lines-per-function -- a scoped signer owns one WASM key and one transport
-export function openSharedSession(origin: string, clock: ServerClock) {
+export function openSharedSession(
+  origin: string,
+  clock: ServerClock,
+  stage?: SignerOptions["stage"],
+) {
   return async (
     signal: AbortSignal,
     releaseSignal: AbortSignal,
@@ -52,6 +56,7 @@ export function openSharedSession(origin: string, clock: ServerClock) {
         db,
         wasm,
         log,
+        ...(stage === undefined ? {} : { stage }),
       });
       return {
         account: accountId,

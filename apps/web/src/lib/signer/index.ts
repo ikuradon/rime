@@ -17,6 +17,7 @@ import {
 } from "./ledger.ts";
 import type { ApprovalDisplay } from "../sync/shared-types.ts";
 import { handleSharedJob } from "./shared-job.ts";
+import { notify, type StageNotifier } from "./stage.ts";
 import { connectOutbound } from "./outbound.ts";
 import { perform, type Answer } from "./methods.ts";
 import {
@@ -45,6 +46,8 @@ export interface SignerOptions {
   approve?: (notice: ApprovalRequest, signal: AbortSignal) => Promise<Approval>;
   /** Configured candidates for an incoming switch_relays request. */
   relayCandidates?: () => readonly string[] | Promise<readonly string[]>;
+  /** Value-free stage notifications for observability; never changes the flow. */
+  stage?: StageNotifier;
   /** Enrollment, membership and revocation notifications belong to their own handlers. */
   onAccountPush?: (message: Exclude<PushMessage, { type: "job" | "sync" }>) => void | Promise<void>;
 }
@@ -102,6 +105,7 @@ export class Signer {
     let claim: JobClaim | undefined;
     try {
       claim = await this.jobs.claim(id);
+      notify(this.options, "claimed", id);
       if (claim.job_id !== id || !consistentClaim(claim)) throw new NoReply();
       const { api } = this.options;
       if (api.now() >= claim.lease.expires_at) throw new NoReply();
@@ -111,7 +115,10 @@ export class Signer {
         if (hex32(claim.lease?.lease_id) && counter(claim.lease.fence)) {
           await this.jobs.release(id, claim.lease);
         }
-        if (error instanceof NoReply || error instanceof ApiFailure) return { kind: "released" };
+        if (error instanceof NoReply || error instanceof ApiFailure) {
+          notify(this.options, "released", id);
+          return { kind: "released" };
+        }
       }
       if (
         isApiError(error, "conflict") ||
@@ -120,8 +127,10 @@ export class Signer {
         isApiError(error, "not_found") ||
         isApiError(error, "forbidden")
       ) {
+        notify(this.options, "released", id);
         return { kind: "ignored" };
       }
+      notify(this.options, "failed", id);
       throw error;
     } finally {
       this.active.delete(id);
@@ -146,10 +155,12 @@ export class Signer {
           { step: "republish", lease: job.lease, response_event_id: auth.eventId },
           "republished",
         );
+        notify(this.options, "completed", job.job_id);
         return { kind: "republished", eventId: response.event_id };
       }
       const answer = await this.answer(job, auth, request);
       const response = await complete(this.methods, job, client, parsed.id, answer, share, key);
+      notify(this.options, "completed", job.job_id);
       if (
         auth.kind === "proceed" &&
         auth.record.effect?.kind === "connect" &&
@@ -170,6 +181,7 @@ export class Signer {
     if (auth.kind === "deny") return { error: auth.reason };
     if (auth.record.decision.kind === "deny") return { error: auth.record.decision.reason };
     if (request === undefined) return { error: "invalid_request" };
+    notify(this.options, "signing", job.job_id);
     const answer = await perform(
       this.methods,
       job,
@@ -181,6 +193,7 @@ export class Signer {
       const latest = await checkInherited(this.options.log, auth, request);
       if (latest.kind === "deny") return { error: latest.reason };
     }
+    notify(this.options, "signed", job.job_id);
     return answer;
   }
 
@@ -202,7 +215,9 @@ export class Signer {
         prior,
       );
       if (proposed === "ask" && "request" in parsed && parsed.request.method === "connect") {
+        notify(this.options, "approval_requested", job.job_id);
         approval = await ask(this.jobs, this.options, job, identity.client, parsed.request);
+        notify(this.options, "resumed", job.job_id);
         continue;
       }
       if (proposed === "ask") throw new NoReply();

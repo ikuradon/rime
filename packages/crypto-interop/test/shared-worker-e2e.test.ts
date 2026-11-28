@@ -32,6 +32,13 @@ import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-suppor
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
 
+/** `seen` が `expected` を、この順序で（間に別の段階があってよい）含むか。 */
+function inOrder(seen: string[], expected: string[]): boolean {
+  let at = 0;
+  for (const stage of seen) if (stage === expected[at]) at += 1;
+  return at === expected.length;
+}
+
 async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
   const fixture = await launchSignerFixture(true, "shared");
   const trusted = getCACertificates("default");
@@ -50,6 +57,9 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
   let interruptReplay = false;
   let stoppedReplay: string | undefined;
   let stallNotifications = false;
+  // 署名器の段階の通知（観測用）。値を持たない段階名とジョブ ID だけ。
+  const stages: [string, string][] = [];
+  const stagesOf = (job: string) => stages.filter(([, id]) => id === job).map(([stage]) => stage);
 
   try {
     await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
@@ -174,6 +184,9 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
             db: device.db,
             wasm: fixture.wasm,
             log,
+            stage: (stage, id) => {
+              stages.push([stage, id]);
+            },
           });
           return Promise.resolve({
             account: d1.account,
@@ -278,6 +291,10 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     await Promise.all([worker.resume(d1.account, job), backup.resume(d1.account, job)]);
     await backup.tick(d1.account);
     expect(await jobs.outcome(job)).toMatchObject({ state: "completed", session_applied: true });
+    // 観測の段階: 承認待ちに入り（deferred）、承認後に再開し、署名・complete まで進んだ。
+    expect(
+      inOrder(stagesOf(job), ["claimed", "deferred", "resumed", "signing", "signed", "completed"]),
+    ).toBe(true);
     const snapshot = await current(d1.log);
     expect([...(snapshot.shared?.choices.values() ?? [])].map(({ record }) => record)).toEqual([
       expect.objectContaining({
@@ -339,6 +356,16 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     await worker.resume(d1.account, denied);
     const denial = await jobs.outcome(denied);
     expect(denial).toMatchObject({ state: "completed", session_applied: false });
+    expect(
+      inOrder(stagesOf(denied), [
+        "claimed",
+        "deferred",
+        "resumed",
+        "signing",
+        "signed",
+        "completed",
+      ]),
+    ).toBe(true);
     if (denial.response_event_id === undefined) throw new Error("Missing denial response");
     const reply = await Promise.race([received.promise, delay(5000, null, { ref: false })]);
     subscription.close();

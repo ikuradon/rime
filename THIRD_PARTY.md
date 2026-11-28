@@ -32,3 +32,6 @@ domain" とある）。Rime の実装とテストは NIP-44、NIP-46、NIP-19 �
 Rust の crate（`Cargo.lock`）と npm のパッケージ（`pnpm-lock.yaml`）は、それぞれの配布元のライセンスで利用する。
 Rime の成果物（WebApp や LP の JS・Wasm、`rime-server` のバイナリ）を配布するときは、同梱する依存に必要な表示を
 その成果物に添える（MPL-2.0 の一部の依存と、`secp256k1-sys` などの同梱 C ソースの表示も対象）。
+
+開発・検証用のビルド（`PUBLIC_RIME_OBS_BUILD=1`、[web-observability.md](docs/web-observability.md)）だけが `@sentry/browser`（MIT）を
+バンドルする。既定のビルドには入らない。そのビルドの出力を配布するときは、MIT の表示をその成果物に添える。

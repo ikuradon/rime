@@ -2,10 +2,18 @@ import { defineConfig, lazyPlugins } from "vite-plus";
 import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { recoveryOrigins } from "./src/lib/account/recovery-origin.ts";
+import { connectSrc, observabilityBuild } from "./src/lib/observability/build-config.ts";
 
 const { webOrigin, kitOrigin } = recoveryOrigins(
   process.env["PUBLIC_RIME_WEB_ORIGIN"],
   process.env["PUBLIC_RIME_KIT_ORIGIN"],
+);
+
+// 開発・検証用の観測（Sentry）。`PUBLIC_RIME_OBS_BUILD=1` のときだけ SDK をバンドルに入れ、
+// そのときだけ DSN の origin を connect-src に足す。既定（フラグなし）はどちらも変わらない。
+const observability = observabilityBuild(
+  process.env["PUBLIC_RIME_OBS_BUILD"],
+  process.env["PUBLIC_RIME_OBS_SENTRY_DSN"],
 );
 
 type Config = NonNullable<Parameters<typeof sveltekit>[0]>;
@@ -19,7 +27,7 @@ const directives: Directives = {
   "script-src": ["self", "wasm-unsafe-eval"],
   "style-src": ["self"],
   // API は同じオリジン。Relay への接続は SW・サーバが行い、画面は行わない。
-  "connect-src": ["self"],
+  "connect-src": connectSrc(observability),
   "img-src": ["self", "data:"],
   "manifest-src": ["self"],
   "worker-src": ["self"],
@@ -56,6 +64,8 @@ export default defineConfig(({ command }) => ({
   define: {
     RIME_WEB_ORIGIN: JSON.stringify(webOrigin),
     RIME_KIT_ORIGIN: JSON.stringify(kitOrigin),
+    RIME_OBS_BUILD: JSON.stringify(observability.enabled),
+    RIME_OBS_DSN: JSON.stringify(observability.dsn),
   },
   server: {
     port: 5173,
