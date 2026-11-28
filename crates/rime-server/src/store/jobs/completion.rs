@@ -331,6 +331,26 @@ impl Store {
 }
 
 impl Database {
+  pub(super) fn follower_republication(&self, job: &JobRow) -> JobResult<Option<(Id, u64)>> {
+    if !job.shared || job.state != "cancelled" {
+      return Ok(None);
+    }
+    // The republish hash is committed with the outbox and lease closure.
+    // A binding reply alone only says which event could be republished.
+    Ok(
+      self
+        .main
+        .query_row(
+          "SELECT replay_event_id, fence FROM job_binding_replies
+           WHERE job_id = ?1 AND fence = ?2 AND owner_job_id != job_id
+             AND republish_hash IS NOT NULL AND replay_event_id IS NOT NULL",
+          params![job.id, job.fence],
+          |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?,
+    )
+  }
+
   pub(super) fn replayed_completion(
     &self,
     access: &JobAccess,

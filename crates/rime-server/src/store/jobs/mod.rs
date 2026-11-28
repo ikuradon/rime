@@ -459,6 +459,7 @@ impl Store {
         let job = JobRow::load(&db.main, id, account)?;
         job.check_audience(device)?;
         db.check_job_journal(&job)?;
+        let republication = db.follower_republication(&job)?;
         let approval = if job.closed(now) {
           None
         } else {
@@ -469,7 +470,7 @@ impl Store {
         };
         let state = if job.state == "expired_with_response" {
           JobOutcomeState::ExpiredWithResponse
-        } else if job.state == "completed" {
+        } else if job.state == "completed" || republication.is_some() {
           JobOutcomeState::Completed
         } else if job.closed(now) {
           if job.approval_fence.is_some() {
@@ -481,6 +482,10 @@ impl Store {
         } else {
           JobOutcomeState::Open
         };
+        let (response, response_fence) = republication
+          .map_or((job.response, job.response_fence), |(event, fence)| {
+            (Some(event), Some(fence))
+          });
         Ok(JobOutcome {
           job_id: Hex32::from_bytes(&id),
           state,
@@ -492,9 +497,9 @@ impl Store {
           approval_deadline: (state == JobOutcomeState::ExpiredWithResponse)
             .then_some(job.approval_deadline)
             .flatten(),
-          response_fence: job.response_fence,
+          response_fence,
           user_signature: job.progress.user_signature,
-          response_event_id: job.response.map(|id| Hex32::from_bytes(&id)),
+          response_event_id: response.map(|id| Hex32::from_bytes(&id)),
           session_applied: job.session_applied,
         })
       })
