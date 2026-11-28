@@ -355,6 +355,25 @@ curl -s $RIME_ORIGIN/rime-obs.json                                 # {"enabled":
 
 ### C6 再テスト（BUG-1 と承認待ち。shared ビルド。観測は経路しだい）
 
+#### R1 の追加確認
+
+1. ホームを開いたまま新しい承認要求を送り、通知をタップせず、背景へ移さずに「要求の確認」が開くか確かめる。
+   「接続」画面で繰り返し、画面はそのままで「承認待ち」のリンクが出ることを確かめる。
+2. フォームの「あと N 秒」が毎秒減ること、受付期限を過ぎたフォームから判断できないことを確かめる。
+3. T1〜T3・T4・T6 後半で通知を一件ずつタップする。表示時刻とタップ時刻を UTC で控え、
+   各回の直後に `/diagnostics` で「更新」「コピー」を押す。controller と scope・script・`updateViaCache` を比較し、
+   `push-received` の `job=` で `claim`・`ask-stored`・`pending`・`decide`・`resume`・`decided` を追う。
+   `push-received` は端末時計で SW の push リスナーに入った時刻。PC と端末の UTC 時刻を照合してから差を解釈する。
+   `approval-message-*` と `approval-broadcast-*` は合図の送受信、`click-*` は同じ試行 ID で照会や遷移の結果を示す。
+
+通知タップだけを切り分けるときは、手順 1 の shared Web ビルドに `VITE_RIME_NOTIFICATION_PROBE=1` を加える。
+検証用ホーム画面アプリの `/diagnostics` で controller が表示された後、「試験通知を出す」を押す。
+`probe-shown` が出たら、まず前面のバナーをタップし、次に通知を出し直して背景・ロック中・アプリ終了の各条件でタップする。
+各試行の前に `/diagnostics` を開き直す。タップ後に「試験通知から開きました。」が表示されるか確認し、
+表示されなければ Rime を開いて診断を更新する。`click` が無い場合は SW リスナー入口の記録が無い。
+`click` があれば、`click-clients` の件数と focus・navigate・message・open の結果で失敗箇所を特定する。
+通常ビルドでは試験通知ボタンと試験用 URL の受け付けは無効。
+
 対象は `main` の `e649c4a` 以降。前回（2026-11-27、`main` の `086e1b8`、iPhone 17 Pro Max・iOS 27.3、cloudflared の quick tunnel、
 本物の Apple Push）は、BUG-1（起動中の PWA で通知をタップしても確認ページに移らず、診断に click の行もない）が FAIL、冷たい起動は
 タップ後に少し待ってフォームが出たが最初の試行は判断できず再配送で回復、ロック画面に通知が積もり、診断ページへの導線が弱かった。

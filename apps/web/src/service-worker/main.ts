@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-// oxlint-disable import/max-dependencies, eslint/max-lines-per-function, unicorn/consistent-function-scoping -- entry point wires browser events to the two configured protocols
+// oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function, unicorn/consistent-function-scoping -- entry point wires browser events to the two configured protocols
 
 // Service Worker of the Rime WebApp. The logic lives in $lib/worker (A10); this file only wires
 // the worker globals to it: push -> PushHandler, notificationclick -> the confirmation page.
@@ -24,7 +24,9 @@ import { jobProtocol } from "../lib/ui/runtime.ts";
 import { parsePushMessage } from "../lib/worker/payload.ts";
 import { SharedWorker } from "../lib/worker/shared-worker.ts";
 import { openSharedSession } from "../lib/worker/shared-session.ts";
-import { sharedHint } from "../lib/worker/shared-mailbox.ts";
+import { SHARED_APPROVAL_CHANNEL, sharedHint } from "../lib/worker/shared-mailbox.ts";
+import type { StageNotifier } from "../lib/signer/stage.ts";
+import { probeEnabled } from "../lib/worker/notification-probe.ts";
 
 declare const self: ServiceWorkerGlobalScope;
 
@@ -45,6 +47,23 @@ export function start(): void {
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
   const observer = createWorkerObserver();
   const diagnostics = observer.diagnostics(db);
+  const sharedChannel =
+    jobProtocol === 2 ? new BroadcastChannel(SHARED_APPROVAL_CHANNEL) : undefined;
+  const sharedStage: StageNotifier = (stage, job) => {
+    const event = {
+      claimed: "claim",
+      resumed: "resume",
+      approval_requested: "ask",
+      deferred: "ask-stored",
+      completed: "decided",
+      released: "released",
+      failed: "job-failed",
+      signing: undefined,
+      signed: undefined,
+    } as const;
+    if (event[stage] !== undefined) diagnostics.local(event[stage], { job });
+    observer.stage?.(stage, job);
+  };
   const handler = new PushHandler({
     open: openWorkerSession(self.location.origin, clock, observer.stage),
     syncClock: syncClock(self.location.origin, clock),
@@ -73,24 +92,48 @@ export function start(): void {
           locks: navigator.locks,
           notifier,
           syncClock: syncClock(self.location.origin, clock),
-          open: openSharedSession(self.location.origin, clock, observer.stage),
+          open: openSharedSession(self.location.origin, clock, sharedStage),
           changed: async (account, job, signal) => {
-            for (const client of await self.clients.matchAll({
-              type: "window",
-              includeUncontrolled: true,
-            })) {
+            const hint = { type: "approval.changed", account, job };
+            signal.throwIfAborted();
+            try {
+              // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel is same-origin
+              sharedChannel?.postMessage(hint);
+              diagnostics.local("approval-broadcast-ok", { job });
+            } catch {
+              diagnostics.local("approval-broadcast-failed", { job });
+            }
+            try {
+              const clients = await self.clients.matchAll({
+                type: "window",
+                includeUncontrolled: true,
+              });
               signal.throwIfAborted();
-              if (new URL(client.url).origin === self.location.origin) {
-                // oxlint-disable-next-line unicorn/require-post-message-target-origin -- same-origin WindowClient
-                client.postMessage({ type: "approval.changed", account, job });
+              const local = clients.filter(
+                (client) => new URL(client.url).origin === self.location.origin,
+              );
+              diagnostics.local("approval-message-clients", { job, count: local.length });
+              for (const client of local) {
+                try {
+                  // oxlint-disable-next-line unicorn/require-post-message-target-origin -- same-origin WindowClient
+                  client.postMessage(hint);
+                  diagnostics.local("approval-message-ok", { job });
+                } catch {
+                  diagnostics.local("approval-message-failed", { job });
+                }
               }
+            } catch {
+              diagnostics.local("approval-message-failed", { job });
             }
           },
           report: (where, error) => {
             console.warn("rime sw", where, error instanceof Error ? error.name : "error");
             observer.report(where, error);
           },
-          ...(observer.stage === undefined ? {} : { stage: observer.stage }),
+          stage: sharedStage,
+          diagnostic: (event, job) => {
+            diagnostics.local(event, { job });
+          },
         })
       : undefined;
 
@@ -105,17 +148,20 @@ export function start(): void {
     return work;
   }
 
+  async function finishShared(work: Promise<void>, sweep: () => Promise<void>): Promise<void> {
+    try {
+      await work;
+    } finally {
+      await Promise.all([sweep(), diagnostics.flush()]);
+    }
+  }
+
   function waitForShared(
     event: ExtendableEvent,
     work: Promise<void>,
     sweep: () => Promise<void>,
   ): void {
-    event.waitUntil(
-      work.then(sweep, async (error: unknown) => {
-        await sweep();
-        throw error;
-      }),
-    );
+    event.waitUntil(finishShared(work, sweep));
   }
 
   approvalChannel.addEventListener("message", (event) => {
@@ -140,6 +186,7 @@ export function start(): void {
   }
 
   self.addEventListener("push", (event) => {
+    const at = Date.now();
     const data = payload(event);
     observer.pushReceived(data);
     const message = shared === undefined ? null : parsePushMessage(data);
@@ -149,6 +196,8 @@ export function start(): void {
     if (shared === undefined) {
       event.waitUntil(observed(event, handler.handle(data, keepAlive)));
     } else {
+      if (message?.type === "job") diagnostics.local("push-received", { job: message.job_id, at });
+      else if (message === null) diagnostics.local("push-unrecognized", { at });
       const work =
         message?.type === "job"
           ? observer.timeShared(message.type, () => shared.push(message, keepAlive)).catch(() => {})
@@ -194,28 +243,60 @@ export function start(): void {
   });
 
   self.addEventListener("notificationclick", (event) => {
-    event.waitUntil(notifier.dismiss(event.notification).catch(() => {}));
-    event.waitUntil(collect());
     const attempt = crypto.randomUUID();
     diagnostics.record("click", attempt);
+    event.waitUntil(diagnostics.flush());
+    const local = shared !== undefined || probeEnabled;
+    event.waitUntil(
+      notifier.dismiss(event.notification).catch(() => {
+        if (local) diagnostics.local("click-dismiss-failed", { attempt });
+        return diagnostics.flush();
+      }),
+    );
+    event.waitUntil(collect());
     const data: unknown = event.notification.data;
+    const target =
+      data !== null && typeof data === "object" && "url" in data
+        ? confirmationTarget(data.url, self.location.origin)
+        : null;
+    const query = target === null ? null : parseConfirmQuery(target.searchParams);
     event.waitUntil(
       observed(
         event,
-        openNotificationTarget(self.clients, self.location.origin, data, (step) => {
-          diagnostics.record(step, attempt);
-        })
+        openNotificationTarget(
+          self.clients,
+          self.location.origin,
+          data,
+          (step) => {
+            diagnostics.record(step, attempt);
+          },
+          local
+            ? (step, count) => {
+                diagnostics.local(step, {
+                  attempt,
+                  ...(query === null ? {} : { job: query.jobId }),
+                  ...(count === undefined ? {} : { count }),
+                });
+              }
+            : undefined,
+        )
           .catch(() => {
             diagnostics.record("click-failed", attempt);
           })
           .then(() => diagnostics.flush()),
       ),
     );
-    if (shared !== undefined && data !== null && typeof data === "object" && "url" in data) {
-      const target = confirmationTarget(data.url, self.location.origin);
-      const query = target === null ? null : parseConfirmQuery(target.searchParams);
-      if (query !== null)
-        waitForShared(event, observed(event, shared.resume(query.accountId, query.jobId)), cleanup);
-    }
+    if (shared !== undefined && query !== null)
+      waitForShared(
+        event,
+        observed(
+          event,
+          shared.resume(query.accountId, query.jobId).catch((error: unknown) => {
+            diagnostics.local("click-resume-failed", { attempt, job: query.jobId });
+            observer.report("approval.resume", error);
+          }),
+        ),
+        cleanup,
+      );
   });
 }

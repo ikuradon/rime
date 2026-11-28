@@ -1,7 +1,11 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- minimal verified-account and SW fixtures */
 import type { JobOutcome } from "@rime/api-types";
 import { afterEach, expect, test, vi } from "vite-plus/test";
-import { SharedMailbox, type SharedApprovalRow } from "../worker/shared-mailbox.ts";
+import {
+  SHARED_APPROVAL_CHANNEL,
+  SharedMailbox,
+  type SharedApprovalRow,
+} from "../worker/shared-mailbox.ts";
 import { confirmUrl } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 import { watchSharedApprovals } from "./shared-navigation.ts";
@@ -39,6 +43,15 @@ function setup() {
     controller,
     getRegistration: () => Promise.resolve({ scope: `${origin}/`, active: controller }),
   });
+  const channels = new Map<string, EventTarget>();
+  class Channel extends EventTarget {
+    constructor(name: string) {
+      super();
+      channels.set(name, this);
+    }
+    close() {}
+  }
+  vi.stubGlobal("BroadcastChannel", Channel);
   vi.stubGlobal("document", doc);
   vi.stubGlobal("location", location);
   vi.stubGlobal("navigator", { serviceWorker });
@@ -91,6 +104,7 @@ function setup() {
     request,
     list,
     serviceWorker,
+    channels,
     controller,
     postMessage,
     setRows: (next: SharedApprovalRow[]) => {
@@ -208,5 +222,28 @@ test("approval.changed only wakes the check for a trusted message from the expec
   send(r.controller, account, true);
   await vi.advanceTimersByTimeAsync(0);
   expect(r.navigate).toHaveBeenCalledOnce();
+  stop();
+});
+
+test("a same-origin broadcast wakes an idle foreground page even when direct delivery is absent", async () => {
+  const r = setup();
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row()]);
+  const send = (eventOrigin: string) => {
+    const event = new MessageEvent("message", {
+      origin: eventOrigin,
+      data: { type: "approval.changed", account, job },
+    });
+    Object.defineProperty(event, "isTrusted", { value: true });
+    r.channels.get(SHARED_APPROVAL_CHANNEL)?.dispatchEvent(event);
+  };
+  send("https://elsewhere.example");
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.navigate).not.toHaveBeenCalled();
+  send(origin);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(confirmUrl(account, job, 2000));
   stop();
 });

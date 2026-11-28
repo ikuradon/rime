@@ -7,6 +7,7 @@ import { Connection } from "../lib/storage/connection.ts";
 import { STORES } from "../lib/storage/schema.ts";
 import { commit } from "../lib/storage/db.ts";
 import { recordCleanup } from "../lib/worker/notification-mailbox.ts";
+import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
 
 // 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
 const accountId = "aa".repeat(32);
@@ -281,6 +282,45 @@ describe("service worker wiring", () => {
     );
     expect(focused).toEqual([`https://rime.example${target}`]);
     expect(opened).toEqual([]);
+  });
+
+  it("records shared push receipt and click entry even if the notification cannot be dismissed", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    const deadline = 4102444800;
+    const target = `/confirm?account=${accountId}&job=${jobId}&deadline=${deadline}`;
+    await Promise.all(
+      dispatch("push", pushEvent({ type: "job", job_id: jobId, account_id: accountId, deadline })),
+    );
+    await Promise.all(
+      dispatch("notificationclick", {
+        notification: {
+          data: { url: target },
+          close: () => {
+            throw new TypeError("notification close failed");
+          },
+        },
+      }),
+    );
+    const db = new Connection();
+    try {
+      const diagnostics = await new WorkerDiagnostics(db).read();
+      expect(diagnostics[0]).toMatchObject({ event: "push-received", job: jobId });
+      expect(diagnostics[1]).toMatchObject({ event: "click" });
+      expect(diagnostics).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ event: "click-dismiss-failed" }),
+          expect.objectContaining({ event: "click-clients", count: 0, job: jobId }),
+          expect.objectContaining({ event: "click-open-ok", job: jobId }),
+        ]),
+      );
+      expect(JSON.stringify(diagnostics)).not.toContain(accountId);
+      expect(JSON.stringify(diagnostics)).not.toContain("notification close failed");
+      expect(opened).toEqual([`https://rime.example${target}`]);
+    } finally {
+      db.close();
+    }
   });
 
   it("tells the page released once for a job without an account, and nothing to a late approval.get", async () => {

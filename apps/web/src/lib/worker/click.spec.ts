@@ -94,6 +94,30 @@ it("opens a new window when no same-origin window exists", async () => {
   expect(env.focused).toEqual([]);
 });
 
+it("falls back to opening a shared confirmation if finding existing windows fails", async () => {
+  const env = clients([]);
+  const trace = vi.fn<(event: string, count?: number) => void>();
+  const matchAll = vi.fn<typeof env.api.matchAll>().mockRejectedValue(new Error("unavailable"));
+  await openNotificationTarget({ ...env.api, matchAll }, origin, { url: path }, undefined, trace);
+  expect(env.opened).toEqual([`${origin}${path}`]);
+  expect(trace.mock.calls).toEqual([
+    ["click-clients-failed"],
+    ["click-clients", 0],
+    ["click-open-ok"],
+  ]);
+  env.stop();
+});
+
+it("falls back to opening a shared confirmation when the existing client cannot navigate", async () => {
+  const env = clients([`${origin}/devices`]);
+  await openNotificationTarget(env.api, origin, { url: path }, undefined, () => {});
+  expect(env.focused).toEqual([`${origin}/devices`]);
+  expect(env.navigated).toEqual([`${origin}${path}`]);
+  expect(env.opened).toEqual([`${origin}${path}`]);
+  expect(env.assigned).toEqual([]);
+  env.stop();
+});
+
 it("focuses the same confirmation when it is already open", async () => {
   const env = clients([`${origin}/`, `${origin}${path}`], `${origin}${path}`);
   await openNotificationTarget(env.api, origin, { url: path });
@@ -158,6 +182,7 @@ it.each([
   `https://evil.example${path}`,
   "/devices",
   "/confirm",
+  "/diagnostics?tap=1",
 ])("rejects an unsafe or incomplete notification link %j on both sides", async (url) => {
   const env = clients([`${origin}/`]);
   await openNotificationTarget(env.api, origin, { url });

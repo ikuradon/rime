@@ -1,4 +1,5 @@
-import { CONFIRM_NAVIGATION, confirmationTarget } from "./confirm-contract.ts";
+import { CONFIRM_NAVIGATION, confirmationTarget, parseConfirmQuery } from "./confirm-contract.ts";
+import { probeTarget } from "../worker/notification-probe.ts";
 
 interface NavigationWorkerContainer extends Pick<
   ServiceWorkerContainer,
@@ -13,6 +14,7 @@ interface NavigationWorkerContainer extends Pick<
 export function listenForConfirmationNavigation(
   serviceWorker: NavigationWorkerContainer,
   location: Pick<Location, "origin" | "href" | "assign">,
+  report?: (valid: boolean, job: string | undefined) => void,
 ): () => void {
   const scope = `${location.origin}/`;
   const script = `${scope}service-worker.js`;
@@ -38,16 +40,14 @@ export function listenForConfirmationNavigation(
     ) {
       return;
     }
-    const target = confirmationTarget(data.url, location.origin);
+    const target =
+      confirmationTarget(data.url, location.origin) ?? probeTarget(data.url, location.origin);
     if (target === null) return;
     const worker = await expectedWorker();
-    if (
-      !stopped &&
-      worker === source &&
-      worker.scriptURL === script &&
-      location.href !== target.href
-    )
-      location.assign(target.href);
+    if (stopped) return;
+    const valid = worker === source && worker.scriptURL === script;
+    report?.(valid, parseConfirmQuery(target.searchParams)?.jobId);
+    if (valid && location.href !== target.href) location.assign(target.href);
   }
 
   const receive = (event: MessageEvent<unknown>): void => {

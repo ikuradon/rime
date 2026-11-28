@@ -12,6 +12,10 @@
   import { watchSharedApprovals } from "../lib/ui/shared-navigation.ts";
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
+  import { Connection } from "../lib/storage/connection.ts";
+  import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
+  import { jobProtocol } from "../lib/ui/runtime.ts";
+  import { probeEnabled } from "../lib/worker/notification-probe.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
   import { unsupportedReason } from "../lib/platform/requirements.ts";
   import type { LayoutProps } from "./$types";
@@ -83,7 +87,15 @@
     };
     if (document.readyState === "complete") register();
     else window.addEventListener("load", register, { once: true });
-    const stop = worker ? listenForConfirmationNavigation(worker, window.location) : undefined;
+    const db = jobProtocol === 2 || probeEnabled ? new Connection() : undefined;
+    const diagnostics = db === undefined ? undefined : new WorkerDiagnostics(db);
+    const stop = listenForConfirmationNavigation(worker, window.location, (valid, job) => {
+      diagnostics?.local(
+        valid ? "click-page-received" : "click-page-ignored",
+        job === undefined ? {} : { job },
+      );
+    });
+    if (jobProtocol === 2 || probeEnabled) worker.startMessages?.();
     const clean = (): void => {
       if (document.visibilityState === "visible") {
         // oxlint-disable-next-line unicorn/require-post-message-target-origin -- アプリを制御する SW
@@ -99,7 +111,8 @@
       worker?.removeEventListener("controllerchange", clean);
       clearInterval(cleanupTimer);
       window.removeEventListener("load", register);
-      stop?.();
+      stop();
+      db?.close();
       observer?.stop();
       observer = undefined;
       app.close();
@@ -126,7 +139,7 @@
         </nav>
       {/if}
     </header>
-    {#if page.url.pathname === "/" && approvalBanner !== undefined}
+    {#if approvalBanner !== undefined && links.some(({ href }) => href === page.url.pathname)}
       <p class="notice">
         <a href={resolve(`/confirm?${approvalBanner.query}`)}>承認待ち {approvalBanner.count} 件</a>
       </p>
