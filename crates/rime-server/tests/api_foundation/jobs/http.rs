@@ -411,10 +411,11 @@ async fn http_completion_replays_and_next_day_republish_checks_client() {
   let deliveries = f.store.job_outbox(10, f.files.clock.clone()).await.unwrap();
   assert_eq!(deliveries.len(), 1);
   assert_eq!(deliveries[0].event, original.event);
-  assert_eq!(
-    f.outcome_http(successor).await.state,
-    JobOutcomeState::Completed
-  );
+  let outcome = f.outcome_http(successor).await;
+  assert_eq!(outcome.state, JobOutcomeState::Completed);
+  assert_eq!(outcome.response_event_id, Some(done.event_id));
+  assert_eq!(outcome.response_fence, None);
+  assert!(!outcome.session_applied);
 
   // J2 was delivered a day after J1. Another day later J1 has aged out,
   // but looking up J2 still leads to the same signed answer.
