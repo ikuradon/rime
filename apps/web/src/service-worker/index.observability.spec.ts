@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines, unicorn/consistent-function-scoping, typescript/no-unsafe-assignment -- 試験: 不正な push の表と、観測の失敗の差し替え */
 /* oxlint-disable typescript/strict-void-return, typescript/no-confusing-void-expression -- 試験: 未解決の Promise の差し替え */
 /* oxlint-disable vitest/valid-expect, eslint/no-await-in-loop, typescript/no-base-to-string -- 試験: 失敗した項目名の表示・条件つきの検査・ループの中の待ち・fetch の差し替え */
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験: SW のグローバルの差し替えと、封筒の検査 */
@@ -17,6 +18,8 @@ let opener: () => Promise<unknown> = () => Promise.resolve(null);
 let config: Response | Error = new Response('{"enabled":true}', { status: 200 });
 let calls: { url: string; init: RequestInit | undefined }[] = [];
 let hangObservability = false;
+let noticesShown = 0;
+let cacheChecks = 0;
 
 vi.mock("../lib/worker/session.ts", () => ({ openWorkerSession: () => () => opener() }));
 let sharedOpens = 0;
@@ -61,7 +64,10 @@ function install(enabled: boolean): void {
     addEventListener: (type: string, listener: Listener) => void listeners.set(type, listener),
     skipWaiting: () => Promise.resolve(),
     caches: {
-      has: () => Promise.resolve(false),
+      has: () => {
+        cacheChecks += 1;
+        return Promise.resolve(false);
+      },
       open: () => Promise.resolve({ put: () => Promise.resolve() }),
     },
     clients: {
@@ -71,7 +77,10 @@ function install(enabled: boolean): void {
     },
     registration: {
       getNotifications: () => Promise.resolve([]),
-      showNotification: () => Promise.resolve(),
+      showNotification: () => {
+        noticesShown += 1;
+        return Promise.resolve();
+      },
     },
   });
 }
@@ -97,6 +106,8 @@ async function boot(
   config = runtimeConfig;
   opener = () => Promise.resolve(null);
   sharedOpens = 0;
+  noticesShown = 0;
+  cacheChecks = 0;
   vi.resetModules();
   install(enabled);
   await import("./index.ts");
@@ -227,5 +238,66 @@ describe("an observability build", () => {
     });
     expect(clicks.length).toBeGreaterThanOrEqual(4);
     await Promise.all(clicks);
+  });
+
+  it.each([
+    [
+      "an object that cannot become a string",
+      { type: "job", job_id: Object.create(null), account_id: accountId, deadline: 9 },
+    ],
+    [
+      "a throwing toString",
+      {
+        type: "job",
+        job_id: {
+          toString: () => {
+            throw new Error("no");
+          },
+        },
+      },
+    ],
+    ["a non-hex string", { type: "job", job_id: "not-a-job", account_id: accountId, deadline: 9 }],
+    ["an array", { type: "job", job_id: [jobId] }],
+  ])("a malformed push (%s) still gets the generic notice and cleanup", async (_name, body) => {
+    await boot(true);
+    await Promise.all(dispatch("push", pushEvent(body)));
+    expect(noticesShown).toBe(1);
+    expect(cacheChecks).toBeGreaterThan(0);
+  });
+
+  it("a failing observer never stops the notice or the cleanup", async () => {
+    await boot(true);
+    const { WorkerTimeline } = await import("../lib/observability/timeline.ts");
+    const boom = () => {
+      throw new Error("observer exploded");
+    };
+    const spies = [
+      vi.spyOn(WorkerTimeline.prototype, "pushReceived").mockImplementation(boom),
+      vi.spyOn(WorkerTimeline.prototype, "diagnostic").mockImplementation(boom),
+      vi.spyOn(WorkerTimeline.prototype, "sharedReceived").mockImplementation(boom),
+    ];
+    await Promise.all(dispatch("push", pushEvent(job)));
+    expect(noticesShown).toBe(1);
+    expect(cacheChecks).toBeGreaterThan(0);
+    for (const spy of spies) spy.mockRestore();
+  });
+
+  it("a failing observer in the shared push path leaves the notice, tick and cleanup running", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    await boot(true);
+    const { WorkerTimeline } = await import("../lib/observability/timeline.ts");
+    const boom = () => {
+      throw new Error("observer exploded");
+    };
+    const spies = [
+      vi.spyOn(WorkerTimeline.prototype, "pushReceived").mockImplementation(boom),
+      vi.spyOn(WorkerTimeline.prototype, "sharedReceived").mockImplementation(boom),
+      vi.spyOn(WorkerTimeline.prototype, "sharedEnded").mockImplementation(boom),
+    ];
+    await Promise.all(dispatch("push", pushEvent(job)));
+    expect(noticesShown).toBeGreaterThan(0);
+    expect(sharedOpens).toBeGreaterThan(0);
+    expect(cacheChecks).toBeGreaterThan(0);
+    for (const spy of spies) spy.mockRestore();
   });
 });

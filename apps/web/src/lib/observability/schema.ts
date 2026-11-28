@@ -114,7 +114,16 @@ export type Spec =
   | { readonly type: "ms" }
   | { readonly type: "count" };
 
-const OUTCOME = ["decided", "expired", "released", "held", "deferred", "failed", "ok"] as const;
+const OUTCOME = [
+  "decided",
+  "expired",
+  "released",
+  "held",
+  "deferred",
+  "duplicate",
+  "failed",
+  "ok",
+] as const;
 const STAGES = [
   "claimed",
   "resumed",

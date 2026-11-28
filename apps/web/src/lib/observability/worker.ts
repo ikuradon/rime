@@ -72,20 +72,33 @@ export class ActiveWorkerObserver implements WorkerObserver {
     if (await this.observer.ready) this.observer.emit("sw.boot", { ready_ms: this.now() - boot });
   }
 
+  // 観測のどの失敗（同期・非同期）も、SW のリスナーとジョブ・通知の処理へ伝えない。
   diagnostics(db: DbSource): WorkerDiagnostics {
-    return new ObservedDiagnostics(db, this.timeline);
+    try {
+      return new ObservedDiagnostics(db, this.timeline);
+    } catch {
+      return new WorkerDiagnostics(db);
+    }
   }
 
   pushReceived(data: unknown): void {
-    this.timeline.pushReceived(data);
+    try {
+      this.timeline.pushReceived(data);
+    } catch {
+      // 観測の失敗で push の処理を止めない。
+    }
   }
 
   report(where: string, error: unknown): void {
-    this.observer.error(where, error);
+    try {
+      this.observer.error(where, error);
+    } catch {
+      // 同上。
+    }
   }
 
   async timeShared<T>(kind: string, run: () => Promise<T>): Promise<T> {
-    const { cold, run: tracked } = this.timeline.sharedReceived(kind);
+    const received = this.safely(() => this.timeline.sharedReceived(kind));
     const start = this.now();
     let outcome: "ok" | "failed" = "ok";
     try {
@@ -94,13 +107,23 @@ export class ActiveWorkerObserver implements WorkerObserver {
       outcome = "failed";
       throw error;
     } finally {
-      this.timeline.sharedEnded(tracked);
-      this.observer.emit("shared.push", {
-        kind: pushKindOf(kind),
-        cold,
-        outcome,
-        duration_ms: this.now() - start,
+      this.safely(() => {
+        this.timeline.sharedEnded(received?.run);
+        this.observer.emit("shared.push", {
+          kind: pushKindOf(kind),
+          cold: received?.cold ?? false,
+          outcome,
+          duration_ms: this.now() - start,
+        });
       });
+    }
+  }
+
+  private safely<T>(action: () => T): T | undefined {
+    try {
+      return action();
+    } catch {
+      return undefined;
     }
   }
 

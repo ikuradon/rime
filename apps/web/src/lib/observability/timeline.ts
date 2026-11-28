@@ -5,50 +5,19 @@
 import type { JobStage } from "../signer/stage.ts";
 import type { WorkerEvent } from "../worker/diagnostics.ts";
 import type { Observer } from "./observer.ts";
-import { gap, remember } from "./timeline-support.ts";
+import { ClickTimeline } from "./click-timeline.ts";
+import { gap, remember, type Run } from "./timeline-support.ts";
+export type { Run } from "./timeline-support.ts";
 import { pushKindOf } from "./validate.ts";
 
+const JOB_ID = /^[0-9a-f]{64}$/u;
 const JOB_END: ReadonlySet<WorkerEvent> = new Set(["decided", "expired", "released", "held"]);
-const CLICK_END: ReadonlySet<WorkerEvent> = new Set([
-  "click-done",
-  "click-failed",
-  "click-invalid",
-]);
-const STEP_MAX = 20;
-
-export interface Run {
-  readonly id: string;
-  readonly path: "legacy" | "shared";
-  readonly trigger: "push" | "resume";
-  readonly cold: boolean;
-  readonly start: number;
-  jobId: string | undefined;
-  claimAt?: number;
-  askAt?: number;
-  decideAt?: number;
-  signingAt?: number;
-  signedAt?: number;
-  completedAt?: number;
-  waited?: number;
-  claim: "ok" | "failed" | "none";
-  renews: number;
-  failed: boolean;
-  notificationFailed: boolean;
-  mailboxFailed: boolean;
-  asked: boolean;
-}
-
-interface Click {
-  readonly start: number;
-  readonly cold: boolean;
-  readonly steps: string[];
-}
 
 export class WorkerTimeline {
   private readonly runs = new Map<string, Run>();
   private readonly byJob = new Map<string, Run>();
   private readonly deferred = new Map<string, number>();
-  private readonly clicks = new Map<string, Click>();
+  private readonly clickLine: ClickTimeline;
   private kind = "unknown";
   private job: string | undefined;
   private first = true;
@@ -57,7 +26,9 @@ export class WorkerTimeline {
     private readonly observer: Observer,
     private readonly now: () => number,
     private readonly boot: number,
-  ) {}
+  ) {
+    this.clickLine = new ClickTimeline(observer, now);
+  }
 
   /** SW の起動後、最初のイベントだけ冷たい起動。 */
   private cold(): boolean {
@@ -66,10 +37,14 @@ export class WorkerTimeline {
     return first;
   }
 
+  /** 種類とジョブの対応だけ（未検証の値は文字列のときだけ受ける。変換はしない）。 */
   pushReceived(data: unknown): void {
     const record = data !== null && typeof data === "object" ? data : {};
-    this.kind = pushKindOf("type" in record ? record.type : undefined);
-    this.job = this.kind === "job" && "job_id" in record ? String(record.job_id) : undefined;
+    const type = "type" in record ? record.type : undefined;
+    const jobId = "job_id" in record ? record.job_id : undefined;
+    this.kind = pushKindOf(typeof type === "string" ? type : undefined);
+    this.job =
+      this.kind === "job" && typeof jobId === "string" && JOB_ID.test(jobId) ? jobId : undefined;
   }
 
   private begin(
@@ -92,10 +67,24 @@ export class WorkerTimeline {
       notificationFailed: false,
       mailboxFailed: false,
       asked: false,
+      bound: false,
+      contended: this.active(jobId) !== undefined,
     };
     remember(this.runs, id, run);
-    if (jobId !== undefined) remember(this.byJob, jobId, run);
     return run;
+  }
+
+  /** 同じジョブで、処理を取得して動いている試行。 */
+  private active(jobId: string | undefined): Run | undefined {
+    const run = jobId === undefined ? undefined : this.byJob.get(jobId);
+    return run !== undefined && this.runs.has(run.id) ? run : undefined;
+  }
+
+  /** この試行が処理を取得した。以降の署名器の通知はこの試行に付く（後発の push は上書きしない）。 */
+  private bind(run: Run): void {
+    run.bound = true;
+    if (run.jobId !== undefined && this.active(run.jobId) === undefined)
+      remember(this.byJob, run.jobId, run);
   }
 
   /** attempt を持たない shared の push の受信。その処理の追跡を始める。 */
@@ -117,13 +106,15 @@ export class WorkerTimeline {
 
   /** shared の push の処理が戻った。署名器の通知で閉じていなければ、閉じる（放棄）。 */
   sharedEnded(run: Run | undefined): void {
-    if (run !== undefined && this.runs.has(run.id)) this.finish(run, "released");
+    if (run === undefined || !this.runs.has(run.id)) return;
+    // 処理を取得せず、同じジョブの別の処理が動いていた: 重複。
+    this.finish(run, !run.bound && run.contended ? "duplicate" : "released");
   }
 
   diagnostic(event: WorkerEvent, attempt: string): void {
     if (event === "push") this.push(attempt);
-    else if (event === "click") this.click(attempt);
-    else if (event.startsWith("click-")) this.clickStep(event, attempt);
+    else if (event === "click") this.clickLine.begin(attempt, this.cold(), this.boot);
+    else if (event.startsWith("click-")) this.clickLine.step(event, attempt);
     else this.legacyStep(event, attempt);
   }
 
@@ -136,7 +127,11 @@ export class WorkerTimeline {
       attempt,
     });
     // job のときだけ段階を追う（ほかの種類は終わりの印がない）。
-    if (this.kind === "job") this.begin(attempt, "legacy", "push", cold, this.job);
+    if (this.kind === "job") {
+      const run = this.begin(attempt, "legacy", "push", cold, this.job);
+      // ハンドラは、同じジョブを処理中の先の試行がいると後発を重複として終える（終わりの印なし）。
+      if (run.contended) this.finish(run, "duplicate");
+    }
     this.kind = "unknown";
     this.job = undefined;
   }
@@ -146,9 +141,9 @@ export class WorkerTimeline {
     if (run === undefined) return;
     const at = this.now();
     if (JOB_END.has(event)) this.finish(run, event);
-    else if (event === "claim") this.claimed(run, at);
+    else if (event === "claim") this.claimedBy(run, at);
     else if (event === "ask" || event === "pending") this.asked(run, at);
-    else if (event === "claim-failed") run.claim = "failed";
+    else if (event === "claim-failed") this.claimFailed(run);
     else if (event === "lease-renew") run.renews += 1;
     else if (event === "decide") run.decideAt = at;
     else if (event === "notification-failed") run.notificationFailed = true;
@@ -158,14 +153,20 @@ export class WorkerTimeline {
   /** 署名器の段階の通知。push から始まった処理にも、再開・巡回（push なし）の処理にも使う。 */
   stage(stage: JobStage, jobId: string): void {
     const at = this.now();
-    let run = this.byJob.get(jobId);
-    if (stage === "approval_requested" && (run === undefined || !this.runs.has(run.id))) {
+    let run = this.active(jobId);
+    if (stage === "approval_requested" && run === undefined) {
       // shared の承認の通知を出した（処理の外。承認待ちを保存した処理はすでに閉じている）。
       this.observer.emit("job.approval_requested", { attempt: crypto.randomUUID(), cold: false });
       return;
     }
-    if (run === undefined || !this.runs.has(run.id)) {
-      run = this.begin(crypto.randomUUID(), "shared", "resume", false, jobId);
+    if (run === undefined) {
+      // 処理を取得した試行（claim を行った試行）に結び付ける。shared は、待っている最も古い push の試行、
+      // なければ再開・巡回の処理として新しく始める。後発の push はこの結び付きを上書きしない。
+      const waiting = [...this.runs.values()].find(
+        (candidate) => candidate.jobId === jobId && candidate.path === "shared" && !candidate.bound,
+      );
+      run = waiting ?? this.begin(crypto.randomUUID(), "shared", "resume", false, jobId);
+      this.bind(run);
     }
     if (stage === "claimed") this.claimed(run, at);
     else if (stage === "approval_requested") this.asked(run, at);
@@ -185,6 +186,16 @@ export class WorkerTimeline {
     else if (stage === "deferred") this.finish(run, "deferred");
     else if (stage === "released") this.finish(run, "released");
     else if (stage === "failed") this.finish(run, "failed");
+  }
+
+  private claimedBy(run: Run, at: number): void {
+    this.bind(run);
+    this.claimed(run, at);
+  }
+
+  private claimFailed(run: Run): void {
+    this.bind(run);
+    run.claim = "failed";
   }
 
   private claimed(run: Run, at: number): void {
@@ -263,28 +274,6 @@ export class WorkerTimeline {
       lease_renews: run.renews,
       notification_failed: run.notificationFailed,
       mailbox_failed: run.mailboxFailed,
-    });
-  }
-
-  private click(attempt: string): void {
-    const cold = this.cold();
-    const at = this.now();
-    remember(this.clicks, attempt, { start: at, cold, steps: ["click"] });
-    this.observer.emit("click.received", { attempt, cold, since_boot_ms: at - this.boot });
-  }
-
-  private clickStep(event: WorkerEvent, attempt: string): void {
-    const click = this.clicks.get(attempt);
-    if (click === undefined) return;
-    if (click.steps.length < STEP_MAX) click.steps.push(event);
-    if (!CLICK_END.has(event)) return;
-    this.clicks.delete(attempt);
-    this.observer.emit("click.timeline", {
-      attempt,
-      cold: click.cold,
-      outcome: event === "click-done" ? "ok" : "failed",
-      steps: click.steps.join(">"),
-      duration_ms: this.now() - click.start,
     });
   }
 }
