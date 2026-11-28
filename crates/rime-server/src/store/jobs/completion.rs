@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use rime_api::{
   ApprovalWait, ClientSession, ClientState, Hex32, JobCompleted, NostrEvent, SessionEnd,
@@ -13,7 +13,10 @@ use super::{
   shared::record_terminal_choice,
 };
 
-use crate::store::sessions::{SessionRow, check_session_capacity, session, write_session};
+use crate::{
+  observability::JobMode,
+  store::sessions::{SessionRow, check_session_capacity, session, write_session},
+};
 
 const OUTBOX_GRACE: u64 = 10 * 60;
 
@@ -208,12 +211,15 @@ impl Store {
         if db.in_safe_mode() {
           return Err(JobError::Unavailable);
         }
-        Ok(
-          db.main.execute(
-            "DELETE FROM job_outbox WHERE event_id = ?1 AND relay = ?2 AND delivery_id = ?3",
-            params![entry.event.id.to_bytes(), entry.relay, entry.delivery_id],
-          )? == 1,
-        )
+        let event = entry.event.id.to_bytes();
+        let removed = db.main.execute(
+          "DELETE FROM job_outbox WHERE event_id = ?1 AND relay = ?2 AND delivery_id = ?3",
+          params![event, entry.relay, entry.delivery_id],
+        )? == 1;
+        if removed && let Some(metrics) = crate::observability::metrics() {
+          metrics.response_published(event, Instant::now());
+        }
+        Ok(removed)
       })
       .await
   }
@@ -324,6 +330,9 @@ impl Store {
         params![deadline, job.id],
       )?;
       tx.commit()?;
+      if first && let Some(metrics) = crate::observability::metrics() {
+        metrics.approval_started();
+      }
       db.prune_job_nonces(lease.id)?;
       Ok(ApprovalWait { fence: job.fence, deadline })
     }).await
@@ -487,6 +496,7 @@ impl Database {
       check_session_capacity(&self.main, &changed.record, previous.as_ref())?;
     }
     let op = self.terminal_intent(job, "completed", Some((event, job.fence)))?;
+    let metrics = crate::observability::metrics().filter(|_| job.request.is_some());
     let tx = self.main.transaction()?;
     if let Some(changed) = &changed_session {
       write_session(
@@ -519,6 +529,14 @@ impl Database {
     )?;
     let seq = record_terminal_choice(&tx, job.id, op)?;
     tx.commit()?;
+    if let Some(metrics) = metrics {
+      let mode = match (job.shared, job.approval_deadline) {
+        (false, _) => JobMode::Legacy,
+        (true, None) => JobMode::Automatic,
+        (true, Some(_)) => JobMode::Approval,
+      };
+      metrics.job_ended(job.id, Some(event), Some(mode), job.approval_wait(now));
+    }
     self.confirm_terminal_choice(seq)?;
     if let Some(changed) = changed_session {
       self.known.apply(&changed.record);
@@ -686,6 +704,7 @@ impl Database {
     let mut relays = Vec::new();
     let built_in = self.incoming_destinations(job, previous.as_ref(), &mut relays)?;
     let op = self.terminal_intent(job, "expired_with_response", Some((id, fence)))?;
+    let metrics = crate::observability::metrics();
     let tx = self.main.transaction()?;
     if let Some(lease) = job.lease {
       drop_rounds(&tx, &lease.id)?;
@@ -710,6 +729,12 @@ impl Database {
     )?;
     let seq = record_terminal_choice(&tx, job.id, op)?;
     tx.commit()?;
+    if let Some(metrics) = metrics {
+      if job.lease.is_some_and(|lease| lease.expires_at <= now) {
+        metrics.lease_expired();
+      }
+      metrics.job_ended(job.id, Some(id), None, job.approval_wait(now));
+    }
     self.confirm_terminal_choice(seq)?;
     if let Some(lease) = job.lease {
       self.prune_job_nonces(lease.id)?;

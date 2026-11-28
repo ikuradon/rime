@@ -106,6 +106,8 @@ async fn upgrade_or_info(
         .max_frame_size(relay.config.max_message_bytes)
         .max_message_size(relay.config.max_message_bytes)
         .on_upgrade(move |socket| async move {
+          let _connected =
+            crate::observability::relay_connected(crate::observability::RelayDirection::Inbound);
           socket::serve(socket, &relay, connection, queues).await;
         })
     }

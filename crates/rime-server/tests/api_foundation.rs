@@ -1005,6 +1005,104 @@ fn tcp_request(address: SocketAddr, bytes: &[u8]) -> String {
 }
 
 #[test]
+fn binary_retains_legacy_diagnostics_until_log_scrubbing_is_enabled() {
+  let files = Files::new();
+  let config = files.root.join("relay.json");
+  fs::write(&config, r#"{"relay":{"policy":"signers_only"}}"#).unwrap();
+  let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+  for (metrics, json) in [(false, false), (true, false), (false, true)] {
+    let mut server = Command::new(env!("CARGO_BIN_EXE_rime-server"));
+    server
+      .env_clear()
+      .env("RIME_RELAY_CONFIG", &config)
+      .env("RIME_ADDR", occupied.local_addr().unwrap().to_string());
+    if metrics {
+      server
+        .env("RIME_METRICS", "1")
+        .env("RIME_METRICS_ADDR", "127.0.0.1:0");
+    }
+    if json {
+      server.env("RIME_JSON_LOGS", "1");
+    }
+    let output = server.output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+      stdout.contains("signers_only relay has an empty signer_keys list"),
+      !json
+    );
+    assert_eq!(stderr.contains("failed to bind"), !json);
+    assert_eq!(stderr.contains("Address already in use"), !json);
+    if json {
+      assert!(stderr.contains("rime-server failed"));
+      let last: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+      assert_eq!(last["error_type"], "server");
+    }
+  }
+}
+
+#[test]
+fn binary_metrics_are_opt_in_and_separate_from_application_listener() {
+  const SCRAPE: &[u8] = b"GET /metrics HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+  let app_socket = TcpListener::bind("127.0.0.1:0").unwrap();
+  let metrics_socket = TcpListener::bind("127.0.0.1:0").unwrap();
+  let app = app_socket.local_addr().unwrap();
+  let metrics = metrics_socket.local_addr().unwrap();
+  drop((app_socket, metrics_socket));
+
+  for enabled in [false, true] {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rime-server"));
+    command
+      .env_clear()
+      .env("RIME_ADDR", format!("0.0.0.0:{}", app.port()))
+      .env("RIME_METRICS_ADDR", metrics.to_string())
+      .stdout(Stdio::null());
+    if enabled {
+      command.env("RIME_METRICS", "1");
+    }
+    let _server = Running(command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(app).is_err() {
+      assert!(Instant::now() < deadline, "server did not bind");
+      std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(tcp_request(app, SCRAPE).starts_with("HTTP/1.1 404"));
+    if enabled {
+      let response = tcp_request(metrics, SCRAPE);
+      assert!(response.starts_with("HTTP/1.1 200"));
+      assert!(response.contains("text/plain; version=0.0.4; charset=utf-8"));
+      assert!(response.contains("rime_relay_connections{direction=\"inbound\"} 0"));
+      let stream = TcpStream::connect(app).unwrap();
+      stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+      let (relay, _) =
+        tokio_tungstenite::tungstenite::client(format!("ws://{app}/relay"), stream).unwrap();
+      let wait_for_connections = |expected: u32| {
+        let sample = format!("rime_relay_connections{{direction=\"inbound\"}} {expected}\n");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !tcp_request(metrics, SCRAPE).contains(&sample) {
+          assert!(
+            Instant::now() < deadline,
+            "missing connection sample {expected}"
+          );
+          std::thread::sleep(Duration::from_millis(10));
+        }
+      };
+      wait_for_connections(1);
+      drop(relay);
+      wait_for_connections(0);
+    } else {
+      assert!(
+        TcpStream::connect(metrics).is_err(),
+        "metrics listened without opt-in"
+      );
+    }
+  }
+}
+
+#[test]
 fn binary_validates_before_bind_and_excludes_other_server_and_admin_processes() {
   let files = Files::new();
   let address = TcpListener::bind("127.0.0.1:0")

@@ -5,6 +5,9 @@ use rime_server::config::JobProtocol;
 use super::*;
 use crate::enrollment::sync;
 
+#[path = "metrics.rs"]
+mod metrics;
+
 fn shared_store(files: &Files, timeout: u64) -> Store {
   Store::open_with_job_protocol(&files.data(), &files.key(), JobProtocol::Shared, timeout).unwrap()
 }

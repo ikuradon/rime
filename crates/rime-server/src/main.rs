@@ -10,6 +10,7 @@ use nostr::prelude::PublicKey;
 use rime_server::{
   api::Api,
   config::{JobProtocol, REGISTRATION_ENV, registration},
+  observability::{self, ErrorType},
   push::{self, PushDestinations, WebPush},
   relay::{RelayConfig, RelayPolicy},
   store::{Clock as _, Store, SystemClock},
@@ -31,13 +32,44 @@ struct FileConfig {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
   let command: Vec<_> = std::env::args_os().skip(1).collect();
-  let logging = tracing_subscriber::fmt()
-    .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")));
   if !command.is_empty() {
-    logging.with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt()
+      .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+      .with_writer(std::io::stderr)
+      .init();
     return administer(&command).await;
   }
-  logging.init();
+  let config = observability::Config::from_env()?;
+  let scrub = config.scrubs_logs();
+  let _observability = config.start().await?;
+  let result = serve(scrub).await;
+  if scrub && let Err(error) = &result {
+    observability::report(ErrorType::Server);
+    bail!("{}", safe_server_failure(error));
+  }
+  result
+}
+
+fn safe_server_failure(error: &anyhow::Error) -> &'static str {
+  if error.is::<rime_server::config::BadRegistration>() {
+    return "REGISTRATION must be invite, open or closed";
+  }
+  match error.downcast_ref::<&'static str>().copied() {
+    Some(
+      message @ ("RIME_MASTER_KEY_FILE is required"
+      | "data directory is already locked"
+      | "master key is already in use"
+      | "RIME_VAPID_PRIVATE_KEY_FILE is required"
+      | "invalid RIME_KIT_ORIGIN"),
+    ) => message,
+    Some("RIME_ADDR must be a socket address such as 127.0.0.1:8080") => {
+      "RIME_ADDR must be a socket address"
+    }
+    _ => "rime-server failed",
+  }
+}
+
+async fn serve(scrub: bool) -> anyhow::Result<()> {
   let registration = match std::env::var(REGISTRATION_ENV) {
     Ok(value) => registration(Some(&value))?,
     Err(std::env::VarError::NotPresent) => registration(None)?,
@@ -109,7 +141,11 @@ async fn main() -> anyhow::Result<()> {
   let addr = listener
     .local_addr()
     .context("failed to read bound address")?;
-  tracing::info!(%addr, "rime-server listening");
+  if scrub {
+    observability::server_listening(addr);
+  } else {
+    tracing::info!(%addr, "rime-server listening");
+  }
 
   let server = axum::serve(
     listener,
@@ -118,7 +154,7 @@ async fn main() -> anyhow::Result<()> {
   .with_graceful_shutdown(shutdown_signal());
   let result = tokio::select! {
     result = server => result.context("server error"),
-    result = wait_for_nip46(nip46.as_mut()) => result,
+    result = wait_for_nip46(nip46.as_mut(), scrub) => result,
   };
   if let Some(maintenance) = maintenance {
     maintenance.abort();
@@ -132,7 +168,7 @@ async fn main() -> anyhow::Result<()> {
   result
 }
 
-async fn wait_for_nip46(task: Option<&mut JoinHandle<()>>) -> anyhow::Result<()> {
+async fn wait_for_nip46(task: Option<&mut JoinHandle<()>>, scrub: bool) -> anyhow::Result<()> {
   let Some(task) = task else {
     return pending().await;
   };
@@ -141,7 +177,9 @@ async fn wait_for_nip46(task: Option<&mut JoinHandle<()>>) -> anyhow::Result<()>
     Err(error) if error.is_panic() => "panicked",
     Err(_) => "cancelled",
   };
-  tracing::error!(reason, "NIP-46 service stopped; exiting rime-server");
+  if !scrub {
+    tracing::error!(reason, "NIP-46 service stopped; exiting rime-server");
+  }
   bail!("NIP-46 service stopped ({reason})");
 }
 
@@ -262,7 +300,7 @@ mod tests {
     let mut cancelled = tokio::spawn(std::future::pending::<()>());
     cancelled.abort();
     for (task, reason) in [(&mut finished, "completed"), (&mut cancelled, "cancelled")] {
-      let result = wait_for_nip46(Some(task)).await;
+      let result = wait_for_nip46(Some(task), false).await;
       assert_eq!(
         result.err().map(|error| error.to_string()),
         Some(format!("NIP-46 service stopped ({reason})")),

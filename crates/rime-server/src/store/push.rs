@@ -127,7 +127,13 @@ impl Store {
         {
           return Ok(None);
         }
-        Ok(start(now))
+        let started = start(now);
+        if let (Some(_), Some((job, _)), Some(metrics)) =
+          (&started, job, crate::observability::metrics())
+        {
+          metrics.push_started(job, std::time::Instant::now());
+        }
+        Ok(started)
       })
       .await
   }
