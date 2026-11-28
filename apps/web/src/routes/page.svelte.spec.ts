@@ -27,7 +27,6 @@ vi.mock("../lib/account/recovery-runtime.ts", () => ({ kitOrigin: "https://kit.e
 
 const { default: Home } = await import("./+page.svelte");
 const { default: Settings } = await import("./settings/+page.svelte");
-const { default: History } = await import("./history/+page.svelte");
 
 const device = (key: string, kind: string, state: string, name = key) => ({
   device_key: key,
@@ -56,8 +55,12 @@ afterEach(() => {
 test("home (card layout): state hero, counts, notification and connect cards", () => {
   render(Home);
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("ホーム");
-  expect(screen.getByText("署名できます")).toBeTruthy();
-  expect(screen.getByText(/この端末（仕事用の iPhone）で/u)).toBeTruthy();
+  // 通知の許可だけで「署名できる」とは言わない（t144 G2）。届く状態と、届かないときの診断を案内する。
+  expect(screen.getByText("通知が届く状態です")).toBeTruthy();
+  expect(screen.queryByText("署名できます")).toBeNull();
+  expect(
+    screen.getByText(/この端末（仕事用の iPhone）に、署名の確認の通知が届きます/u),
+  ).toBeTruthy();
   const counts = screen.getByRole("list", { name: "端末の数" });
   expect(
     within(counts)
@@ -94,16 +97,29 @@ test("the pre-registration home keeps the three ways in", () => {
   expect(screen.getByRole("link", { name: "この端末を追加してもらう" })).toBeTruthy();
 });
 
-test("settings links to the notification diagnostics, devices and the kit page", () => {
+test("settings leads to the notification page, diagnostics, devices, the kit page and the nsec explanation", () => {
   render(Settings);
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("設定");
   expect(screen.getByText("いまの状態: オン")).toBeTruthy();
+  expect(screen.getByText("許可済み")).toBeTruthy();
   const hrefs = screen.getAllByRole("link").map((link) => link.getAttribute("href"));
-  expect(hrefs).toEqual(["/diagnostics", "/devices", "https://kit.example"]);
+  expect(hrefs).toEqual([
+    "/settings/notifications",
+    "/diagnostics",
+    "/devices",
+    "https://kit.example",
+    "/settings/transfer",
+  ]);
+  expect(screen.getByText("nsec の移管について")).toBeTruthy();
 });
 
-test("history says honestly that it is not ready yet", () => {
-  render(History);
-  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("履歴");
-  expect(screen.getByText("まだ表示できません")).toBeTruthy();
+test("settings says when notifications are off or refused, and flags a missing kit", () => {
+  fixtures.app.push = "denied";
+  fixtures.app.list = {
+    account_id: "ab".repeat(32),
+    devices: [device("self", "browser", "active")],
+  };
+  render(Settings);
+  expect(screen.getByText("いまの状態: ブラウザで拒否されています")).toBeTruthy();
+  expect(screen.getByText("キットなし")).toBeTruthy();
 });

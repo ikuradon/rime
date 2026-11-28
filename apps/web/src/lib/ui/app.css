@@ -1155,3 +1155,198 @@ input.sw:checked::after {
 input.sw:disabled {
   opacity: 0.45;
 }
+
+/* ───── I3b-2b: 履歴・セキュリティの出来事・通知の設定・nsec の説明 ───── */
+
+/* 下のタブに隠れないよう、focus で動かすスクロールの余白（広い画面は左のメニューなので不要）。 */
+html {
+  scroll-padding-bottom: calc(var(--tabbar-height) + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 62rem) {
+  html {
+    scroll-padding-bottom: 0;
+  }
+}
+
+/* 切り替え（タブ）。ボタンのまま、選んでいる側を塗る */
+.seg {
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  margin: 0 0 1rem;
+  background: var(--card);
+  border: 1px solid var(--rule);
+  border-radius: 99px;
+}
+
+.seg button {
+  flex: 1;
+  min-height: 2.6rem;
+  padding: 0.3rem 0.5rem;
+  border: 0;
+  border-radius: 99px;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.seg button[aria-selected="true"] {
+  background: var(--card2);
+  color: var(--ice);
+  box-shadow: inset 0 0 0 1px var(--rule2);
+}
+
+/* 絞り込みのチップ */
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0 0 0.8rem;
+}
+
+.filters button {
+  min-height: 2.3rem;
+  padding: 0.3rem 0.8rem;
+  border-radius: 99px;
+  border: 1px solid var(--rule2);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.filters button[aria-pressed="true"] {
+  color: var(--ice);
+  background: var(--violet-bg);
+  border-color: rgba(124, 140, 255, 0.5);
+}
+
+.chip.tiny {
+  padding: 0.2rem 0.45rem;
+  font-size: 0.7rem;
+}
+
+/* 行の右側（チップと時刻） */
+.list .meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.25rem;
+  text-align: right;
+}
+
+.list .meta time {
+  color: var(--dim);
+  font-size: 0.75rem;
+}
+
+.list .tx .who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.list > li.gap .ic {
+  color: var(--warn);
+}
+
+.list > li.danger .ic {
+  color: var(--danger);
+}
+
+/* 行ぜんたいがリンク（右に矢印） */
+.list > li.linked {
+  padding: 0;
+}
+
+.list a.rowlink {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.75rem 0.9rem;
+  min-height: 3.2rem;
+  color: inherit;
+  text-decoration: none;
+}
+
+.list a.rowlink:focus-visible {
+  outline-offset: -3px;
+}
+
+.list a.rowlink .go {
+  margin-left: auto;
+  color: var(--dim);
+  flex: none;
+}
+
+/* 通知の見え方（ロック画面の再現） */
+.lockview {
+  background: linear-gradient(180deg, #1a2a5a, #0e1a3c);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  padding: 0.8rem;
+  margin: 0 0 0.8rem;
+}
+
+.lockview > .cap {
+  color: var(--muted);
+  font-size: 0.78rem;
+  margin: 0 0 0.5rem;
+}
+
+.lockview .noti {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-start;
+  padding: 0.6rem 0.7rem;
+  border-radius: 14px;
+  background: rgba(232, 237, 248, 0.14);
+}
+
+.lockview .noti img {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  flex: none;
+}
+
+.lockview .noti b {
+  display: block;
+  font-size: 0.9rem;
+}
+
+.lockview .noti span {
+  display: block;
+  font-size: 0.82rem;
+  color: var(--ice);
+}
+
+.lockview .noti time {
+  margin-left: auto;
+  color: var(--dim);
+  font-size: 0.72rem;
+  flex: none;
+}
+
+/* スイッチの行（通知の設定）。説明は下に折り返す */
+.list > li.setting {
+  align-items: center;
+}
+
+.list > li.setting label {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex: 1;
+  margin: 0;
+  min-width: 0;
+}
+
+.list > li.setting label .tx {
+  flex: 1;
+}
