@@ -251,7 +251,7 @@ test("R2: a pending approval is the first notice and a later push only needs a c
     NOTICE_APPROVAL_FALLBACK,
   ]);
   expect(r.show.mock.lastCall?.[0].options).toMatchObject({ tag: UPDATE_TAG, data: { url: "/" } });
-  expect(r.show.mock.lastCall?.[0].options.silent).toBeUndefined();
+  expect(r.show.mock.lastCall?.[0].options.silent).toBe(true);
 });
 
 test("R2: a push waits briefly for the job lock and publishes the approval notice", async () => {
@@ -279,7 +279,7 @@ test("R2: a push waits briefly for the job lock and publishes the approval notic
   }
 });
 
-test("a second push keeps the existing approval and reserves its common notice", async () => {
+test("a second push keeps the existing approval and reserves a silent common notice", async () => {
   const r = rig();
   const { notifier, displayed, shown, optionsShown } = notificationRig();
   const sw = r.make(notifier);
@@ -292,6 +292,7 @@ test("a second push keeps the existing approval and reserves its common notice",
     tag: UPDATE_TAG,
     renotify: false,
     body: NOTICE_APPROVAL_FALLBACK,
+    silent: true,
   });
   expect(displayed.get(tag)).toBe(approval);
   expect(displayed.get(UPDATE_TAG)?.data).toMatchObject({ url: "/" });
@@ -528,7 +529,7 @@ test("R2: lock contention still shows a notice and an exception does not skip de
   }
 });
 
-test("R2: the visible form only gets a common notice and does not mark approval as displayed", async () => {
+test("R2: the visible form gets a silent common notice without marking approval as displayed", async () => {
   const r = rig();
   const confirming = vi.fn<() => Promise<boolean>>(() => Promise.resolve(true));
   const sw = r.make(undefined, undefined, undefined, confirming);
@@ -538,6 +539,7 @@ test("R2: the visible form only gets a common notice and does not mark approval 
   expect(r.show.mock.lastCall?.[0].options).toMatchObject({
     tag: UPDATE_TAG,
     body: NOTICE_APPROVAL_FALLBACK,
+    silent: true,
   });
   expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
   confirming.mockResolvedValue(false);
@@ -559,6 +561,7 @@ test.each(["lookup failure", "lookup timeout", "journal timeout"])(
       const sw = r.make(platform.notifier);
       await sw.push(push);
       expect(platform.optionsShown).toMatchObject([{ tag: UPDATE_TAG, data: { url: "/" } }]);
+      expect(platform.optionsShown[0]?.silent).not.toBe(true);
       expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
       if (read === undefined) throw new Error("missing notification lookup");
       platform.current.mockImplementation(read);
@@ -617,6 +620,7 @@ test("L59: an unavailable list uses the common notice even after the snapshot wa
   expect(platform.optionsShown).toMatchObject([
     { tag: UPDATE_TAG, body: NOTICE_APPROVAL_FALLBACK },
   ]);
+  expect(platform.optionsShown[0]?.silent).not.toBe(true);
   expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
 });
 
@@ -630,11 +634,23 @@ test("L59: a pending OS display survives restart and blocks scoped display until
   const restarted = r.make(platform.restart());
   await restarted.push(push);
   expect(platform.optionsShown).toMatchObject([{ tag: UPDATE_TAG, data: { url: "/" } }]);
+  expect(platform.optionsShown[0]?.silent).not.toBe(true);
   expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
   await platform.notifier.show(jobNotice(account, job, deadline, false), held);
   await restarted.tick(account);
   expect(platform.displayed.get(tag)?.data).toMatchObject({ approvalFence: 1 });
   expect(await r.mailbox.read({ account, device, job })).toMatchObject({ approvalNotified: true });
+});
+
+test("L59: an unavailable list keeps the common notice audible even with a visible form", async () => {
+  const r = rig();
+  const platform = notificationRig();
+  platform.current.mockRejectedValue(new Error("lookup unavailable"));
+  await r.make(platform.notifier, undefined, undefined, () => Promise.resolve(true)).push(push);
+  expect(platform.optionsShown).toMatchObject([
+    { tag: UPDATE_TAG, body: NOTICE_APPROVAL_FALLBACK, data: { url: "/" } },
+  ]);
+  expect(platform.optionsShown[0]?.silent).not.toBe(true);
 });
 
 test("R2 L1: an approval survives cleanup when neither fallback display succeeded", async () => {

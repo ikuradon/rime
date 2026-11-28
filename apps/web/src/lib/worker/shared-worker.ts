@@ -163,14 +163,10 @@ export class SharedWorker {
     const attempt = { attempt: instance };
     const shown = await this.jobNotices(tag, job, instance);
     if (delivery.shown !== undefined || Date.now() >= delivery.until) return;
-    if (
-      shown === null ||
-      shown.some((notice) => notificationStamp(notice)?.automatic === true) ||
-      (await delivery.confirming)
-    ) {
-      await this.showCommon(job, delivery);
-      return;
-    }
+    if (shown === null) return this.showCommon(job, delivery);
+    const foreground = await delivery.confirming;
+    if (foreground || shown.some((notice) => notificationStamp(notice)?.automatic === true))
+      return this.showCommon(job, delivery, foreground);
     const ids = { account, job };
     const replaced =
       shown.length === 1
@@ -211,17 +207,18 @@ export class SharedWorker {
     }
   }
 
-  private showCommon(job: string, delivery: Delivery): Promise<void> {
-    return (delivery.common ??= this.retryCommon(job, delivery));
+  private showCommon(job: string, delivery: Delivery, silent = false): Promise<void> {
+    return (delivery.common ??= this.retryCommon(job, delivery, silent));
   }
 
-  private async retryCommon(job: string, delivery: Delivery): Promise<void> {
+  private async retryCommon(job: string, delivery: Delivery, silent: boolean): Promise<void> {
     const spec = updateNotice();
     if (delivery.fallback === "update") {
       delete spec.options.data;
       spec.options.silent = true;
     } else {
       spec.options.body = NOTICE_APPROVAL_FALLBACK;
+      if (silent) spec.options.silent = true;
     }
     spec.options.renotify = false;
     // oxlint-disable-next-line eslint/no-await-in-loop -- each retry gets its own bounded OS attempt
@@ -821,11 +818,7 @@ export class SharedWorker {
     const settings = await notificationSettings(this.options.db, signal);
     const foreground = await (delivery?.confirming ?? this.confirming(account, job));
     const tag = jobTag(account, job);
-    if (foreground) {
-      signal.throwIfAborted();
-      if (delivery !== undefined) await this.showCommon(job, delivery);
-      return;
-    }
+    if (foreground && delivery === undefined) return;
     const expire = async () => {
       await this.project(session, outcome, undefined, signal);
       signal.throwIfAborted();
@@ -850,6 +843,7 @@ export class SharedWorker {
         if (delivery !== undefined) await this.showCommon(job, delivery);
         return;
       }
+      if (foreground && delivery !== undefined) return this.showCommon(job, delivery, true);
       const sameFence = shown.filter((notice) => notificationStamp(notice)?.fence === fence);
       const alreadyVisible = this.preferredNotice(sameFence, true);
       // If the OS kept the original, keep that approval and only retire the generic copy.
@@ -885,7 +879,12 @@ export class SharedWorker {
       if (replaced?.instance !== undefined)
         await this.notifications.forgetReplacement(ids, replaced.instance, signal);
       if (row.approvalNotified !== true) await this.mailbox.markApprovalNotified(row, signal);
-      if (delivery !== undefined) await this.showCommon(job, delivery);
+      if (delivery !== undefined)
+        await this.showCommon(
+          job,
+          delivery,
+          row.approvalNotified === true || alreadyVisible !== undefined,
+        );
     });
   }
 
