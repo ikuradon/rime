@@ -186,15 +186,17 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
   const job = "d".repeat(64);
   const foregroundJob = "9".repeat(64);
   const deadline = Math.floor(Date.now() / 1000) + 300;
-  const dispatch = (id) =>
+  const dispatch = (id, unavailable = false) =>
     evaluate(
       `(async () => {
       const calls = [];
       const show = self.registration.showNotification;
+      const list = self.registration.getNotifications;
       self.registration.showNotification = async function (title, options) {
         calls.push({ tag: options?.tag, silent: options?.silent ?? false, body: options?.body });
         await show.call(this, title, options);
       };
+      if (${unavailable}) self.registration.getNotifications = () => Promise.reject(Error("fixture lookup unavailable"));
       try {
         const payload = ${JSON.stringify({ type: "job", account_id: account, job_id: id, deadline })};
         const started = performance.now();
@@ -203,12 +205,13 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
         event.waitUntil = promise => pending.push(promise);
         self.dispatchEvent(event);
         for (let i = 0; i < pending.length; ++i) await pending[i];
-        const current = (await self.registration.getNotifications()).map(({ tag, data, body }) => ({
+        const current = (await list.call(self.registration)).map(({ tag, data, body }) => ({
           tag, fence: data?.approvalFence, keys: Object.keys(data ?? {}).sort(), body, url: data?.url,
         }));
         return { calls, current, elapsed: performance.now() - started };
       } finally {
         self.registration.showNotification = show;
+        self.registration.getNotifications = list;
       }
     })()`,
       worker,
@@ -221,7 +224,7 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
   ]);
   assert.equal(first.current.find(({ tag }) => tag === scoped)?.fence, 1, JSON.stringify(first));
   const repeat = await dispatch(job);
-  const common = [{ tag: "rime-update", silent: false, body: "承認を待っている要求があります" }];
+  const common = [{ tag: "rime-update", silent: true, body: "承認を待っている要求があります" }];
   assert.deepEqual(repeat.calls, common);
   assert.deepEqual(repeat.current.find(({ tag }) => tag === "rime-update")?.keys, [
     "instance",
@@ -247,8 +250,12 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
     foreground.current.find(({ tag }) => tag === "rime-update")?.body,
     "承認を待っている要求があります",
   );
+  const unknown = await dispatch(job, true);
+  assert.deepEqual(unknown.calls, [{ ...common[0], silent: false }]);
+  assert.equal(unknown.current.find(({ tag }) => tag === "rime-update")?.url, "/");
+  assert.equal(unknown.current.filter(({ tag }) => tag === scoped).length, 1);
   // oxlint-disable-next-line eslint/no-console -- browser test evidence
-  console.log("--push-approval-notices", JSON.stringify({ first, repeat, foreground }));
+  console.log("--push-approval-notices", JSON.stringify({ first, repeat, foreground, unknown }));
 }
 
 let socket;
