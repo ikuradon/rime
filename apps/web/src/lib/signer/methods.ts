@@ -8,6 +8,7 @@ import type { Jobs } from "./jobs.ts";
 import { fromWire, signingParts, type SignerWasm } from "./wasm.ts";
 
 export type Answer = { result: string; session?: SessionUpdate } | { error: string };
+type BeforeSign = (event: UnsignedNostrEvent) => Promise<string | null>;
 
 export interface MethodContext {
   wasm: SignerWasm;
@@ -40,6 +41,7 @@ export async function perform(
   request: Nip46Request,
   signatures: UserSignature[],
   relays: () => readonly string[] | Promise<readonly string[]>,
+  beforeSign?: BeforeSign,
 ): Promise<Answer> {
   const { jobs, userKey } = context;
   const { job_id: id, lease } = job;
@@ -58,7 +60,7 @@ export async function perform(
     case "unsupported":
       return { error: "unsupported" };
     case "sign_event":
-      return sign(context, job, request.event, signatures);
+      return sign(context, job, request.event, signatures, beforeSign);
     case "switch_relays": {
       const candidates = [...(await relays())];
       const { ready } = await jobs.step(
@@ -85,6 +87,7 @@ async function sign(
   job: JobClaim,
   event: UnsignedNostrEvent,
   inherited: UserSignature[],
+  beforeSign: BeforeSign | undefined,
 ): Promise<Answer> {
   const { wasm, jobs, userKey } = context;
   const eventId = wasm.eventId(event);
@@ -93,6 +96,10 @@ async function sign(
   if (job.user_commitment === undefined) return { error: "invalid_signature" };
   const share = await openShare(context, job.user_pair, "user", userKey);
   try {
+    if (beforeSign !== undefined) {
+      const error = await beforeSign(event);
+      if (error !== null) return { error };
+    }
     const reply = await jobs.step(
       job.job_id,
       {

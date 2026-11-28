@@ -4,10 +4,15 @@
     approvalOutcome,
     currentForm,
     fromApprovalWorker,
+    signatureExpired,
     wakeApproval,
   } from "../shared-navigation.ts";
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
-  import { validSelection, type SharedSelection } from "../../signer/shared-proposal.ts";
+  import {
+    requestExpiredNotice,
+    validSelection,
+    type SharedSelection,
+  } from "../../signer/shared-proposal.ts";
   import {
     expandTemplate,
     parsePermissionClaims,
@@ -25,7 +30,9 @@
   let { account, job }: { account: Account; job: string } = $props();
   let row = $state<SharedApprovalRow>();
   const claims = $derived(parsePermissionClaims(row?.display.requestedPermissions ?? null));
-  let phase = $state<"waiting" | "completed" | "expired_with_response" | "closed">("waiting");
+  let phase = $state<
+    "waiting" | "completed" | "signature_expired" | "expired_with_response" | "closed"
+  >("waiting");
   let peerWarningAccepted = $state(false);
   let submitting = $state(false);
   let failure = $state(false);
@@ -52,7 +59,9 @@
           outcome.state === "closed"
         ) {
           row = undefined;
-          phase = outcome.state;
+          const expired = await signatureExpired(account, outcome);
+          signal.signal.throwIfAborted();
+          phase = expired ? "signature_expired" : outcome.state;
           return;
         }
         const current =
@@ -123,8 +132,11 @@
 <h1>要求の確認</h1>
 {#if phase === "completed"}
   <p role="status">処理済み</p>
+{:else if phase === "signature_expired"}
+  <p role="status">{requestExpiredNotice}</p>
 {:else if phase === "expired_with_response"}
   <p role="status">承認期限切れ</p>
+  <p>依頼元のアプリから送り直してください。</p>
 {:else if phase === "closed"}
   <p role="status">終了しました</p>
 {:else if row === undefined}

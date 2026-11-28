@@ -1,9 +1,9 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines -- the shared job mixes a lease, ledger and one in-memory conversation
-import type { JobClaim, JobOutcome, Lease } from "@rime/api-types";
+import type { JobClaim, JobOutcome, Lease, UnsignedNostrEvent } from "@rime/api-types";
 import type { DeviceShare } from "../account/wasm.ts";
 import { approvalKey, onceSeconds } from "../sync/shared-state.ts";
 import type { ApprovalDisplay, ApprovalRecord, ApprovalSource } from "../sync/shared-types.ts";
-import { displayHash, isDisplay } from "../sync/shared-wire.ts";
+import { displayHash, isDisplay, u64 } from "../sync/shared-wire.ts";
 import type { PermissionLog, PermissionSnapshot, RequestIdentity } from "../sync/types.ts";
 import type { Nip46Request } from "../policy/index.ts";
 import {
@@ -28,6 +28,7 @@ import {
 import { signingParts, type SignerConversation } from "./wasm.ts";
 import {
   burstWarning,
+  requestExpiredNotice,
   sharedProposal,
   displayFor,
   validSelection,
@@ -35,6 +36,7 @@ import {
 } from "./shared-proposal.ts";
 import { expandTemplate } from "./templates.ts";
 import { reserveLocalSignature } from "./auto-sign.ts";
+import { signRule } from "./sign-rules.ts";
 
 // The caller owns the job Web Lock throughout this operation.
 // oxlint-disable-next-line eslint/max-lines-per-function -- claim, run and release with the stage notifications
@@ -317,6 +319,7 @@ async function proposedDecision(
     relays: job.request.relays,
   });
   if (evaluated.kind === "deny") return { ...base, decision: evaluated };
+  if (evaluated.kind === "wait") throw new NoReply();
   if (evaluated.detail !== undefined && request?.method === "sign_event") {
     input.display = displayFor(
       identity.client,
@@ -375,12 +378,8 @@ async function proposedDecision(
   if (evaluated.kind === "ask") return "ask";
   if (
     request?.method === "sign_event" &&
-    !(await reserveLocalSignature(
-      options.db,
-      [jobs.api.origin, options.accountId, jobs.api.signer?.publicKey ?? ""],
-      { client: identity.client, eventKind: request.event.kind, job: job.job_id },
-      now,
-    ))
+    job.progress.user_signature === undefined &&
+    !(await reserveSignature(input, request.event.kind, now))
   ) {
     input.display = withBurstWarning(input.display);
     return "ask";
@@ -390,6 +389,19 @@ async function proposedDecision(
     decision: { kind: "allow" },
     ...(request?.method === "logout" ? { effect: { kind: "logout" } } : {}),
   };
+}
+
+function reserveSignature(
+  { options, context: { jobs }, identity, job }: Inbound,
+  eventKind: number,
+  now: number,
+) {
+  return reserveLocalSignature(
+    options.db,
+    [jobs.api.origin, options.accountId, jobs.api.signer?.publicKey ?? ""],
+    { client: identity.client, eventKind, job: job.job_id },
+    now,
+  );
 }
 
 function withBurstWarning(display: ApprovalDisplay): ApprovalDisplay {
@@ -544,11 +556,10 @@ async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<Push
 // oxlint-disable-next-line eslint/max-lines-per-function -- the stage notifications mark each phase in order
 async function execute(input: Inbound, record: DecisionRecord): Promise<PushResult> {
   const {
-    options: { log, wasm, relayCandidates },
+    options: { log, wasm },
     context,
     job,
     identity,
-    request,
     key,
     share,
     display,
@@ -556,14 +567,8 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
   const auth = () => authorizeLatest(input, record);
   const initial = await auth();
   notify(input.options, "signing", job.job_id);
-  let answer: Answer =
-    initial.kind === "deny"
-      ? { error: initial.reason }
-      : request === undefined
-        ? { error: "invalid_request" }
-        : request.method === "connect" && record.onceSource !== undefined
-          ? { result: request.secret ?? "ack" }
-          : await perform(context, job, request, [], relayCandidates ?? (() => []));
+  let answer =
+    initial.kind === "deny" ? { error: initial.reason } : await performAuthorized(input, record);
   let snapshot = await current(log);
   let response = encryptedResponse(context, job, identity.client, identity.requestId, answer, key);
   notify(input.options, "signed", job.job_id);
@@ -575,7 +580,10 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
       responseEventId: wasm.eventId(response),
       jobDeadline: job.deadline,
       client: identity.client,
-      display,
+      display:
+        "error" in answer && answer.error === "request_expired" && display.eventKind !== undefined
+          ? { ...display, summary: requestExpiredNotice }
+          : display,
       mode: record.approvalSource === undefined ? "automatic" : "manual",
       result: "result" in answer ? "ok" : record.decision.kind === "deny" ? "denied" : "error",
     });
@@ -601,6 +609,46 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
   };
 }
 
+function performAuthorized(input: Inbound, record: DecisionRecord): Answer | Promise<Answer> {
+  const {
+    request,
+    context,
+    job,
+    options: { relayCandidates },
+  } = input;
+  if (request === undefined) return { error: "invalid_request" };
+  if (request.method === "connect" && record.onceSource !== undefined)
+    return { result: request.secret ?? "ack" };
+  return perform(context, job, request, [], relayCandidates ?? (() => []), (event) =>
+    beforeSign(input, record, event),
+  );
+}
+
+async function beforeSign(
+  input: Inbound,
+  record: DecisionRecord,
+  event: UnsignedNostrEvent,
+): Promise<string | null> {
+  const api = input.context.jobs.api;
+  const timed = event.kind === 27235 || event.kind === 24242;
+  if (record.approvalSource === undefined && record.onceSource === undefined) {
+    const now = await signatureTime(api);
+    if (timed && !u64(now)) throw new NoReply();
+    if (!(await reserveSignature(input, event.kind, now))) return "signature_rate_limited_retry";
+  }
+  if (timed) {
+    const rule = signRule(
+      event,
+      await signatureTime(api),
+      input.options.userKey,
+      input.job.request.relays,
+    );
+    if (rule.mode === "wait") throw new NoReply();
+    if (rule.mode === "deny") return rule.reason;
+  }
+  return null;
+}
+
 async function signatureTime(api: SignerOptions["api"]): Promise<number> {
   if (!api.hasServerTime()) await api.server().catch(() => null);
   return api.hasServerTime() ? api.now() : Number.NaN;
@@ -610,19 +658,20 @@ async function authorizeLatest(
   { options: { log, signerKey, userKey }, context: { jobs }, job, identity, request }: Inbound,
   record: DecisionRecord,
 ) {
-  const now = request?.method === "sign_event" ? await signatureTime(jobs.api) : Number.NaN;
   const snapshot = await current(log);
   const authorization = await authorizeSharedEffect(jobs, identity, job.lease, snapshot, {
     version: 2,
     clientGeneration: job.client_generation,
   });
   if (authorization.kind === "deny" || request?.method !== "sign_event") return authorization;
+  const now = await signatureTime(jobs.api);
   const evaluated = sharedProposal(snapshot, identity.client, signerKey, request, {
     now,
     userKey,
     relays: job.request.relays,
   });
   if (evaluated.kind === "deny") return evaluated;
+  if (evaluated.kind === "wait") throw new NoReply();
   if (
     evaluated.kind !== "allow" &&
     record.approvalSource === undefined &&

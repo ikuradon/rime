@@ -11,7 +11,7 @@ const recipient = "33".repeat(32);
 function display(kind: number, tags: string[][], content = "") {
   const event = { pubkey: client, kind, tags, created_at: 123, content };
   const rule = signRule(event, 123, client, []);
-  if (rule.mode === "deny") throw new Error("expected valid request");
+  if (rule.mode === "deny" || rule.mode === "wait") throw new Error("expected valid request");
   return displayFor(client, client, { method: "sign_event", id, event }, id, rule.detail);
 }
 

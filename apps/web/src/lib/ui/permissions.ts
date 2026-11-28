@@ -1,5 +1,4 @@
 import { parseUri } from "../signer/outbound.ts";
-import { parsePermissionClaims } from "../signer/templates.ts";
 import { metaFromParams, type ClientMeta } from "./client-meta.ts";
 import type { Nip46Method, Permissions } from "../policy/index.ts";
 
@@ -121,18 +120,11 @@ export function readNostrConnect(uri: string): NostrConnectInfo | null {
     if (uri.length > 4096) return null;
     const { client, relays } = parseUri(uri);
     const url = new URL(uri);
-    const claims = parsePermissionClaims(url.searchParams.get("perms"));
     return {
       client,
       relays,
       meta: metaFromParams(url.searchParams),
-      requested: {
-        methods: [
-          ...(claims.signKinds.length === 0 ? [] : (["sign_event"] as const)),
-          ...claims.crypto,
-        ],
-        kinds: claims.signKinds.map((kind) => ({ from: kind, to: kind })),
-      },
+      requested: parseRequestedPermissions(url.searchParams.get("perms")),
     };
   } catch {
     return null;

@@ -243,6 +243,34 @@ test("Blossom checks both 300-second bounds, recognized operations and delete", 
   ).toBe("deny");
 });
 
+function evaluateAt(request: Nip46Request, time: number) {
+  return sharedProposal(snapshot(), client, signer, request, {
+    now: time,
+    userKey: user,
+    relays: [],
+  });
+}
+
+test.each([
+  [http("https://api.example/path", "GET"), http("https://api.example/path", "get"), now + 61],
+  [
+    blossom(100, "delete"),
+    sign(24242, [
+      ["t", "get"],
+      ["expiration", "bad"],
+    ]),
+    now + 100,
+  ],
+] as const)(
+  "time-bound sign request distinguishes unavailable time from malformed and expired",
+  (valid, invalid, expiry) => {
+    expect(evaluateAt(valid, Number.NaN)).toEqual({ kind: "wait" });
+    expect(evaluateAt(invalid, Number.NaN)).toEqual({ kind: "deny", reason: "invalid_request" });
+    expect(evaluateAt(valid, now).kind).toBe("ask");
+    expect(evaluateAt(valid, expiry)).toEqual({ kind: "deny", reason: "request_expired" });
+  },
+);
+
 test("Zap requires one recipient and preserves millisats, scopes automatic Zap to one app", () => {
   const policy = authority({ zap: true });
   const missing = sign(9734, [["p", peer]]);

@@ -12,6 +12,7 @@ import { isHttpMethod, isZapAmount } from "../sync/policy-display.ts";
 
 export type SignRule =
   | { mode: "deny"; reason: string }
+  | { mode: "wait" }
   | {
       mode: "ordinary" | "once" | "auto" | "scoped";
       detail?: SignDetail;
@@ -23,6 +24,8 @@ export const alwaysConfirm = new Set([
 ]);
 export const scopedOrConditional = new Set([22242, 27235, 24242, 9734, 30078]);
 const invalid: SignRule = { mode: "deny", reason: "invalid_request" };
+const waitForTime: SignRule = { mode: "wait" };
+const expired: SignRule = { mode: "deny", reason: "request_expired" };
 
 function tags(event: UnsignedNostrEvent, name: string): string[][] {
   return event.tags.filter(([tag]) => tag === name);
@@ -91,11 +94,12 @@ function httpAuth(
     url === null ||
     !isHttpMethod(method) ||
     (payload !== undefined && !hex(payload)) ||
-    event.content !== "" ||
-    !u64(now) ||
-    Math.abs(now - event.created_at) > 60
+    event.content !== ""
   )
     return invalid;
+  if (!u64(now)) return waitForTime;
+  if (now - event.created_at > 60) return expired;
+  if (event.created_at - now > 60) return invalid;
   const detail = { type: "http", url: url.href, method } as const;
   const safe =
     url.protocol === "https:" &&
@@ -123,7 +127,9 @@ function blossom(event: UnsignedNostrEvent, now: number): SignRule {
   )
     return invalid;
   const expiration = Number(raw);
-  if (!u64(now) || !u64(expiration) || expiration <= now) return invalid;
+  if (!u64(expiration)) return invalid;
+  if (!u64(now)) return waitForTime;
+  if (expiration <= now) return expired;
   const servers = tags(event, "server").flatMap(([, server]) =>
     server === undefined ? [] : [server],
   );

@@ -25,6 +25,8 @@ export type SharedSelection =
   | { action: "always"; peerWarningAccepted?: true; scope?: PolicyScope };
 
 export const burstWarning = "短時間に同じ種類の署名が続いています";
+export const requestExpiredNotice =
+  "依頼の有効期限が切れたため署名できませんでした。依頼元のアプリから送り直してください。";
 
 export function canGrantKind(kind: number): boolean {
   return !alwaysConfirm.has(kind) && !scopedOrConditional.has(kind) && kind !== 24133;
@@ -110,7 +112,7 @@ export interface ProposalContext {
   policy?: PolicyState;
 }
 
-export type SharedProposal = Decision & {
+export type SharedProposal = (Decision | { kind: "wait" }) & {
   detail?: SignDetail;
   scope?: PolicyScope;
   pendingBinding?: string;
@@ -165,6 +167,7 @@ export function sharedProposal(
       ...context.relays,
     ]);
     if (rule.mode === "deny") return { kind: "deny", reason: rule.reason };
+    if (rule.mode === "wait") return { kind: "wait" };
     const display = rule.detail === undefined ? {} : { detail: rule.detail };
     if (rule.mode === "auto")
       return automaticSignature(context, client, kind, { kind: "allow", ...display });
