@@ -22,6 +22,7 @@
     const mailbox = new SharedMailbox(account.rt.db);
     const signal = new AbortController();
     let running = false;
+    let delay = 5000;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function refresh(): Promise<void> {
       clearTimeout(timer);
@@ -44,14 +45,16 @@
           saved !== undefined && currentForm(saved, outcome, account.api.now()) ? saved : undefined;
         if (current?.fence !== row?.fence) peerWarningAccepted = false;
         row = current;
+        delay = 5000;
       } catch {
+        delay = Math.min(delay + 5000, 15000);
         if (!signal.signal.aborted) row = undefined;
       } finally {
         running = false;
         if (!signal.signal.aborted && phase === "waiting" && document.visibilityState === "visible")
           timer = setTimeout(() => {
             void refresh();
-          }, 5000);
+          }, delay);
       }
     }
     const changed = (event: MessageEvent<unknown>) => {

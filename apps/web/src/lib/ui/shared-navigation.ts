@@ -74,7 +74,7 @@ export function watchSharedApprovals(
     clearTimeout(timer);
     if (!visible()) return;
     if (running) {
-      next ||= wake;
+      next = true;
       return;
     }
     running = true;
@@ -85,24 +85,24 @@ export function watchSharedApprovals(
       const ordered = rows.toSorted(
         (a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job),
       );
-      pending = ordered.some((row) => row.deadline > api.now());
-      if (canNavigate()) {
-        const row = ordered.find((item) => item.phase === "ready" && item.deadline > api.now());
-        if (
-          row !== undefined &&
-          currentForm(row, await approvalOutcome(account, row.job), api.now()) &&
-          canNavigate()
-        ) {
+      const active = ordered.filter((row) => row.deadline > api.now());
+      const ready = active.find((row) => row.phase === "ready");
+      const probe = ready ?? active[0];
+      if (probe !== undefined) {
+        const observed = await approvalOutcome(account, probe.job);
+        const matches = currentForm(probe, observed, api.now());
+        pending = matches || active.length > 1;
+        if (matches && probe.phase === "ready" && canNavigate()) {
           // A newer projection or a submitted choice can arrive while the outcome is in flight.
-          const latest = await mailbox.read(row, AbortSignal.timeout(2000));
+          const latest = await mailbox.read(probe, AbortSignal.timeout(2000));
           if (
             canNavigate() &&
             latest?.phase === "ready" &&
-            latest.fence === row.fence &&
-            latest.digest === row.digest
+            latest.fence === probe.fence &&
+            latest.digest === probe.digest
           ) {
             moving = true;
-            navigate(confirmUrl(accountId, row.job, row.deadline));
+            navigate(confirmUrl(accountId, probe.job, probe.deadline));
           }
         }
       }
