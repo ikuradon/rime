@@ -22,7 +22,14 @@ export function abortableFetch(
 ): typeof fetch {
   return (input, init) => {
     const active = init?.signal ? either(signal, init.signal) : signal;
-    if (active.aborted) return Promise.reject(new DOMException("transport ended", "AbortError"));
+    if (active.aborted) {
+      const reason: unknown = active.reason;
+      return Promise.reject(
+        reason instanceof Error
+          ? reason
+          : new DOMException("The operation was aborted", "AbortError"),
+      );
+    }
     return base(input, { ...init, signal: active });
   };
 }
