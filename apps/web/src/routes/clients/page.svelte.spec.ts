@@ -270,7 +270,10 @@ test("shared (API 2): lists what is always confirmed and always denied, and warn
   await userEvent.setup().click(screen.getByRole("button", { name: "権限を変える" }));
   expect(screen.getAllByRole("switch")).toHaveLength(7);
   const notice = screen.getByTestId("editor-notice").textContent;
-  expect(notice).toContain("「イベントに署名する」と kind の範囲だけ");
+  expect(notice).toContain(
+    "版 2 の自動署名に反映されるのは、「イベントに署名する」と kind の範囲だけ",
+  );
+  expect(notice).toContain("暗号などのほかのスイッチは反映されません");
   expect(notice).toContain("相手ごとの暗号の許可は消え");
 });
 

@@ -38,43 +38,49 @@ test("the template cards list exactly what the signer grants for that request", 
 
 test("the card text names each granted kind with its number", () => {
   const basic =
-    "自動で署名: ノート（投稿）、リポスト、リアクション、汎用リポスト、コメント（kind 1、6、7、16、1111）";
+    "追加する自動署名: ノート（投稿）、リポスト、リアクション、汎用リポスト、コメント（kind 1、6、7、16、1111）";
   const broad =
-    "自動で署名: ノート（投稿）、リポスト、リアクション、汎用リポスト、画像、動画、短い動画、ファイル情報、コメント、長文記事（kind 1、6、7、16、20、21、22、1063、1111、30023）";
+    "追加する自動署名: ノート（投稿）、リポスト、リアクション、汎用リポスト、画像、動画、短い動画、ファイル情報、コメント、長文記事（kind 1、6、7、16、20、21、22、1063、1111、30023）";
   expect(templateCards(null).map((card) => card.grants)).toEqual([
-    "自動で署名: なし",
+    "追加する自動署名: なし",
     basic,
     broad,
   ]);
   expect(templateCards("sign_event:7,sign_event:3").map((card) => card.grants)).toEqual([
-    "自動で署名: なし",
-    "自動で署名: リアクション（kind 7）",
-    "自動で署名: リアクション（kind 7）",
+    "追加する自動署名: なし",
+    "追加する自動署名: リアクション（kind 7）",
+    "追加する自動署名: リアクション（kind 7）",
   ]);
 });
 
 test("the whole card text is built from the real grant: narrow, empty and wide requests", () => {
   const narrow = templateCards("sign_event:1,sign_event:7,nip44_decrypt");
   expect(narrow.map((card) => [card.summary, card.grants])).toEqual([
-    ["まずは様子を見たいとき。署名のたびに確認します。", "自動で署名: なし"],
     [
-      "申告された操作のうち、次の種類を確認なしで署名します。ほかは署名のたびに確認します。",
-      "自動で署名: ノート（投稿）、リアクション（kind 1、7）",
+      "まずは様子を見たいとき。このテンプレートでは、自動署名の許可を追加しません。",
+      "追加する自動署名: なし",
     ],
     [
-      "申告された操作のうち、次の種類を確認なしで署名します。ほかは署名のたびに確認します。",
-      "自動で署名: ノート（投稿）、リアクション（kind 1、7）",
+      "申告された操作のうち、このテンプレートで、次の自動署名の許可を追加します。",
+      "追加する自動署名: ノート（投稿）、リアクション（kind 1、7）",
+    ],
+    [
+      "申告された操作のうち、このテンプレートで、次の自動署名の許可を追加します。",
+      "追加する自動署名: ノート（投稿）、リアクション（kind 1、7）",
     ],
   ]);
+});
+
+test("crypto-only, empty and wide requests: the card says only what the template adds", () => {
   // 暗号だけの申告: どのカードも「署名はなし」で、自動で署名すると言わない。
   const cryptoOnly = templateCards("nip44_decrypt,nip04_encrypt");
   expect(cryptoOnly.map((card) => card.grants)).toEqual([
-    "自動で署名: なし",
-    "自動で署名: なし",
-    "自動で署名: なし",
+    "追加する自動署名: なし",
+    "追加する自動署名: なし",
+    "追加する自動署名: なし",
   ]);
   expect(cryptoOnly[1]?.summary).toBe(
-    "この申告には、自動で署名できる種類がありません。署名のたびに確認します。",
+    "この申告には、このテンプレートで追加できる自動署名の許可がありません。",
   );
   expect(cryptoOnly[2]?.summary).toBe(cryptoOnly[1]?.summary);
   expect(cryptoOnly.flatMap((card) => card.kinds)).toEqual([]);
@@ -85,18 +91,29 @@ test("the whole card text is built from the real grant: narrow, empty and wide r
     "sign_event:1,sign_event:6,sign_event:7,sign_event:16,sign_event:20,sign_event:30023",
   );
   expect(wide[1]?.grants).toBe(
-    "自動で署名: ノート（投稿）、リポスト、リアクション、汎用リポスト（kind 1、6、7、16）",
+    "追加する自動署名: ノート（投稿）、リポスト、リアクション、汎用リポスト（kind 1、6、7、16）",
   );
   expect(wide[2]?.grants).toBe(
-    "自動で署名: ノート（投稿）、リポスト、リアクション、汎用リポスト、画像、長文記事（kind 1、6、7、16、20、30023）",
+    "追加する自動署名: ノート（投稿）、リポスト、リアクション、汎用リポスト、画像、長文記事（kind 1、6、7、16、20、30023）",
   );
   // 申告なしは、テンプレート全体。説明に「申告された操作のうち」とは言わない。
   expect(templateCards(null)[1]?.summary).toBe(
-    "次の種類を確認なしで署名します。ほかは署名のたびに確認します。",
+    "このテンプレートで、次の自動署名の許可を追加します。",
   );
   // どの説明にも、付与と無関係な静的な例示（リポスト・画像など）は入らない。
+  const narrow = templateCards("sign_event:1,sign_event:7,nip44_decrypt");
   const prose = [...narrow, ...cryptoOnly, ...wide].map((card) => card.summary).join("");
   expect(prose).not.toMatch(/リポスト|コメント|画像|動画|ファイル情報|長文/u);
+  // 毎回の確認は言い切らない（テンプレートの外に、条件付きの自動処理がある）。範囲は「このテンプレートで追加する自動署名の許可」。
+  const everything = [...narrow, ...cryptoOnly, ...wide, ...templateCards(null)]
+    .map((card) => `${card.summary}${card.grants}`)
+    .join("");
+  expect(everything).not.toMatch(/署名のたびに確認|ほかは|毎回確認|すべて確認/u);
+  expect(templateCards(null).map((card) => card.summary)).toEqual([
+    "まずは様子を見たいとき。このテンプレートでは、自動署名の許可を追加しません。",
+    "このテンプレートで、次の自動署名の許可を追加します。",
+    "このテンプレートで、次の自動署名の許可を追加します。",
+  ]);
 });
 
 test("the three templates are shown in the order minimal, basic, broad with minimal recommended", () => {

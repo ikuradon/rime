@@ -115,16 +115,19 @@ export interface TemplateCard {
   recommended: boolean;
   /** 付与される署名の kind。`expandTemplate`（署名器が付与に使うもの）の結果そのもの。 */
   kinds: readonly number[];
-  /** 「自動で署名: …」の文。 */
+  /** 「追加する自動署名: …」の文。 */
   grants: string;
 }
 
-/** 説明文は、実際に付与される kind の数と申告の有無だけから作る（kind の例示は `grants` に出す）。 */
+/**
+ * 説明文は「このテンプレートで追加する自動署名の許可」だけを言う（kind の例示は `grants` に出す）。
+ * 「署名のたびに確認します」とは言い切らない: テンプレートの外にも、条件付きの自動処理（短期の Blossom など）がある。
+ */
 function summaryOf(id: PermissionTemplate, count: number, declared: boolean): string {
-  if (id === "minimal") return "まずは様子を見たいとき。署名のたびに確認します。";
-  if (count === 0)
-    return "この申告には、自動で署名できる種類がありません。署名のたびに確認します。";
-  return `${declared ? "申告された操作のうち、" : ""}次の種類を確認なしで署名します。ほかは署名のたびに確認します。`;
+  if (id === "minimal")
+    return "まずは様子を見たいとき。このテンプレートでは、自動署名の許可を追加しません。";
+  if (count === 0) return "この申告には、このテンプレートで追加できる自動署名の許可がありません。";
+  return `${declared ? "申告された操作のうち、" : ""}このテンプレートで、次の自動署名の許可を追加します。`;
 }
 
 /** 接続のテンプレートのカード。付与される kind は `expandTemplate` から作る（表示と付与を同じ定義にする）。 */
@@ -140,8 +143,8 @@ export function templateCards(requested: string | null | undefined): TemplateCar
       kinds,
       grants:
         kinds.length === 0
-          ? "自動で署名: なし"
-          : `自動で署名: ${kinds.map((kind) => signName(kind)).join("、")}（kind ${kinds.join("、")}）`,
+          ? "追加する自動署名: なし"
+          : `追加する自動署名: ${kinds.map((kind) => signName(kind)).join("、")}（kind ${kinds.join("、")}）`,
     };
   });
 }

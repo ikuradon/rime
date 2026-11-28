@@ -204,6 +204,9 @@
   {#if remaining > 0}
     <Countdown {remaining} />
   {/if}
+  {#if row.phase === "ready" && remaining > 0}
+    <p class="muted small" data-testid="buttons-below">操作のボタンは、内容の下にあります。</p>
+  {/if}
   {#if view.lead !== ""}<p class="lead">{view.lead}</p>{/if}
   <section class="card flat" aria-label="依頼したアプリ">
     <UnverifiedClient {meta} client={row.client} open={row.display.method === "connect"} />

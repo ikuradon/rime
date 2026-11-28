@@ -540,14 +540,11 @@ button:disabled {
   gap: 0.6rem;
 }
 
-/* 確認ページなど、押す場所を画面の下に固定する帯 */
+/* 確認ページなどの操作のボタンの帯。固定（sticky）にはせず、通常の流れで本文の後ろに置く（本文に重ならない） */
 .actionbar {
-  position: sticky;
-  bottom: 0;
-  margin: 0.8rem -1rem 0;
-  padding: 0.75rem 1rem calc(1rem + env(safe-area-inset-bottom, 0px));
-  background: linear-gradient(180deg, rgba(11, 21, 48, 0), rgba(11, 21, 48, 0.98) 0.8rem);
-  border-top: 1px solid rgba(38, 51, 92, 0.6);
+  margin: 1rem 0 0;
+  padding: 0.9rem 0 env(safe-area-inset-bottom, 0px);
+  border-top: 1px solid var(--rule);
 }
 
 .actionbar .stack button,
@@ -558,11 +555,6 @@ button:disabled {
 /* 帯のあとの文は、帯に詰めない */
 .actionbar + p {
   margin-top: 0.8rem;
-}
-
-/* 固定の操作の帯があるページでは、フォーカスやスクロールの位置が帯の下に隠れないよう、帯の高さぶんの余白を取る */
-html:has(.actionbar) {
-  scroll-padding-bottom: 14rem;
 }
 
 :focus-visible {
@@ -1085,18 +1077,6 @@ ol.steps {
 }
 
 @media (min-width: 62rem) {
-  html:has(.actionbar) {
-    scroll-padding-bottom: 0;
-  }
-
-  .actionbar {
-    margin: 0.8rem 0 0;
-    padding: 0.75rem 0 0;
-    background: none;
-    border-top: 1px solid var(--rule);
-    position: static;
-  }
-
   .actionbar .stack {
     flex-direction: row;
     flex-wrap: wrap;

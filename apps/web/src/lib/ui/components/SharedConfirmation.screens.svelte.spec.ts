@@ -115,9 +115,9 @@ test("connect: three template cards from the real definitions, minimal preselect
   const radios = screen.getAllByRole<HTMLInputElement>("radio");
   expect(radios.map((radio) => radio.value)).toEqual(["minimal", "basic", "broad"]);
   expect(radios.map((radio) => radio.checked)).toEqual([true, false, false]);
-  // 各カードの「自動で署名」は、署名器が付与する kind（テンプレートの定義）と同じ。
+  // 各カードの「追加する自動署名」は、署名器が付与する kind（テンプレートの定義）と同じ。
   const grants = [...document.querySelectorAll(".choice .grants")].map((node) => node.textContent);
-  expect(grants[0]).toBe("自動で署名: なし");
+  expect(grants[0]).toBe("追加する自動署名: なし");
   expect(grants[1]).toContain("kind 1、6、7、16、1111");
   expect(grants[2]).toContain("kind 1、6、7、16、20、21、22、1063、1111、30023");
   expect(screen.getByText("おすすめ")).toBeTruthy();
@@ -141,13 +141,15 @@ test("connect: the cards follow what the app asked for, and the unverified clien
   await setup(connect("sign_event:1,sign_event:7,nip44_decrypt"));
   await screen.findByText("未検証のアプリ");
   const grants = [...document.querySelectorAll(".choice .grants")].map((node) => node.textContent);
-  expect(grants[0]).toBe("自動で署名: なし");
-  expect(grants[1]).toBe("自動で署名: ノート（投稿）、リアクション（kind 1、7）");
+  expect(grants[0]).toBe("追加する自動署名: なし");
+  expect(grants[1]).toBe("追加する自動署名: ノート（投稿）、リアクション（kind 1、7）");
   expect(grants[2]).toBe(grants[1]);
   // カード全体の文面が、実際の付与（expandTemplate）と一致する。静的な例示（リポスト・画像など）は出さない。
   const cardText = [...document.querySelectorAll(".choice")].map((node) => node.textContent);
   expect(cardText.join("\n")).not.toMatch(/リポスト|コメント|画像|動画|ファイル情報|長文/u);
-  expect(cardText[1]).toContain("申告された操作のうち、次の種類を確認なしで署名します。");
+  expect(cardText[1]).toContain(
+    "申告された操作のうち、このテンプレートで、次の自動署名の許可を追加します。",
+  );
   // 求めた操作（自己申告）と、初回確認の暗号メソッド
   expect(screen.getByText("署名 kind 1、7")).toBeTruthy();
   expect(screen.getByText("復号する（NIP-44）（初回確認）")).toBeTruthy();
@@ -442,12 +444,37 @@ test("right after the deadline no choice can be made even with the checkbox tick
   expect(mocks.wake).not.toHaveBeenCalled();
 });
 
-// ───── 操作の帯が本文を隠さない（文面の順序） ─────
+// ───── 操作の帯は本文のあと（重ならない）・保存の失敗の位置 ─────
 
-test("the re-send note and a save failure come before the action bar, never after it", async () => {
+function before(first: Node, second: Node): boolean {
+  return (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+}
+
+test("the re-send note comes before the action bar, and a short note at the top says the buttons are below", async () => {
   await setup(sign(7));
   const bar = (await screen.findByRole("button", { name: "今回だけ" })).closest(".actionbar");
-  const note = screen.getByText(/依頼元が先に時間切れになった場合/u);
   expect(bar).not.toBeNull();
-  expect(note.compareDocumentPosition(bar as Node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const note = screen.getByText(/依頼元が先に時間切れになった場合/u);
+  expect(before(note, bar as Node)).toBe(true);
+  const hint = screen.getByTestId("buttons-below");
+  expect(hint.textContent).toBe("操作のボタンは、内容の下にあります。");
+  // 案内は本文の上のほう（見出しの直後）、帯より前。
+  expect(before(hint, note)).toBe(true);
+});
+
+test("a failed save shows the error before the action bar and keeps the buttons usable", async () => {
+  await setup(sign(7));
+  const user = userEvent.setup();
+  const once = await button("今回だけ");
+  // 送る直前の outcome の照合が失敗する（保存の失敗）。
+  mocks.outcome.mockRejectedValue(new Error("network"));
+  await user.click(once);
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toBe("判断を保存できませんでした。もう一度お試しください。");
+  const bar = once.closest(".actionbar");
+  expect(bar).not.toBeNull();
+  expect(before(alert, bar as Node)).toBe(true);
+  expect(before(screen.getByText(/依頼元が先に時間切れになった場合/u), alert)).toBe(true);
+  expect(once.disabled).toBe(false);
+  expect(mocks.wake).not.toHaveBeenCalled();
 });
