@@ -13,7 +13,6 @@
     MINIMAL_PERMISSIONS,
     parseRequestedPermissions,
   } from "../../lib/ui/permissions.ts";
-  import type { Permissions } from "../../lib/policy/index.ts";
 
   const query = $derived(parseConfirmQuery(page.url.searchParams));
   const hasOtherDevice = $derived(
@@ -77,7 +76,7 @@
     };
   });
 
-  function allow(permissions: Permissions): void {
+  function allow(permissions: typeof MINIMAL_PERMISSIONS): void {
     controller?.decide({ kind: "allow", permissions });
   }
 </script>

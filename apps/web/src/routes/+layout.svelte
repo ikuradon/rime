@@ -28,12 +28,18 @@
 
   $effect(() => {
     const account = app.account;
-    if (app.phase === "ready" && account?.api.protocol === 2 && page.url.pathname !== "/recover")
-      return watchSharedApprovals(account, (url) => {
-        const target = new URL(url, window.location.origin);
-        void goto(resolve("/confirm") + target.search).catch(() => window.location.assign(url));
-      });
-    return undefined;
+    const stop =
+      app.phase === "ready" && account?.api.protocol === 2 && page.url.pathname !== "/recover"
+        ? watchSharedApprovals(account, (url) => {
+            const target = new URL(url, window.location.origin);
+            void goto(resolve(`/confirm?${target.searchParams.toString()}`)).catch(() =>
+              window.location.assign(url),
+            );
+          })
+        : undefined;
+    return () => {
+      stop?.();
+    };
   });
 
   onMount(() => {

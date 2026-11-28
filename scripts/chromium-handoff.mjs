@@ -393,7 +393,7 @@ try {
           ": first form, response at " +
           duration +
           " ms, fence " +
-          row().fence +
+          String(row().fence) +
           ", one decision and one complete",
       );
     } else {

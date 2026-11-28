@@ -17,6 +17,7 @@
   let submitting = $state(false);
   let failure = $state(false);
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- one lifecycle owns the listeners, polling and cancellation
   $effect(() => {
     const ids = { account: account.accountId, device: account.key.publicKey, job };
     const mailbox = new SharedMailbox(account.rt.db);
