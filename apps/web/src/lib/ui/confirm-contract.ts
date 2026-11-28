@@ -67,6 +67,7 @@ export function parseConfirmQuery(
 }
 
 export const CONFIRM_NAVIGATION = "rime.navigate";
+export const CONFIRM_ROUTE = "rime.confirm-route";
 
 /** 通知と SW のメッセージからは、同じオリジンの確認リンクだけを受け付ける。 */
 export function confirmationTarget(path: unknown, origin: string): URL | null {

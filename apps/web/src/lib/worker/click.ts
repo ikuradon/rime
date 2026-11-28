@@ -1,5 +1,6 @@
 import {
   CONFIRM_NAVIGATION,
+  CONFIRM_PATH,
   confirmationTarget,
   sameSharedConfirmation,
 } from "../ui/confirm-contract.ts";
@@ -13,7 +14,7 @@ interface WindowLike {
   readonly url: string;
   focus(): Promise<unknown>;
   navigate(url: string): Promise<WindowLike | null>;
-  postMessage(message: unknown): void;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
 }
 
 export interface ClientsLike {
@@ -34,7 +35,12 @@ export async function openNotificationTarget(
   {
     shared = false,
     localTrace,
-  }: { shared?: boolean; localTrace?: (event: LocalEvent, count?: number) => void } = {},
+    currentRoute,
+  }: {
+    shared?: boolean;
+    localTrace?: (event: LocalEvent, count?: number) => void;
+    currentRoute?: (client: WindowLike) => Promise<{ href: string } | undefined>;
+  } = {},
 ): Promise<void> {
   if (data === null || typeof data !== "object" || !("url" in data)) {
     trace("click-invalid");
@@ -76,11 +82,14 @@ export async function openNotificationTarget(
       return false;
     }
   };
-  const same = local.find(
-    (client) =>
-      client.url.split("#")[0] === target.href ||
-      (shared && sameSharedConfirmation(client.url, target)),
-  );
+  const routes =
+    shared && target.pathname === CONFIRM_PATH && currentRoute !== undefined
+      ? await Promise.all(local.map((client) => currentRoute(client)))
+      : [];
+  const same = local.find((client, index) => {
+    const href = routes[index]?.href ?? client.url;
+    return href.split("#")[0] === target.href || (shared && sameSharedConfirmation(href, target));
+  });
   const existing = same ?? (home ? undefined : local[0]);
   if (existing === undefined) {
     trace((await openTarget()) ? "click-done" : "click-failed");

@@ -15,7 +15,7 @@ import { confirmUrl, jobLockName } from "../ui/confirm-contract.ts";
 import { notify, type StageNotifier } from "../signer/stage.ts";
 import type { DbSource } from "../storage/index.ts";
 import type { WorkerDeps } from "./handler-types.ts";
-import { jobNotice, jobTag } from "./notice.ts";
+import { jobNotice, jobTag, NOTICE_SHARED_JOB } from "./notice.ts";
 import { sharedNoticeBody } from "./notice-body.ts";
 import { notificationStamp, type NotificationCleanup } from "./notification-cleanup.ts";
 import { NotificationMailbox, notificationSettings } from "./notification-mailbox.ts";
@@ -56,7 +56,11 @@ interface SharedWorkerOptions {
   report?: WorkerDeps["report"];
   /** Value-free stage notifications for observability; never changes the flow. */
   stage?: StageNotifier;
-  diagnostic?(event: LocalEvent | WorkerEvent, job: string): void;
+  diagnostic?(
+    event: LocalEvent | WorkerEvent,
+    job: string,
+    details?: { attempt?: string; count?: number },
+  ): void;
 }
 
 export class SharedWorker {
@@ -77,9 +81,11 @@ export class SharedWorker {
     keepAlive?: (cleanup: Promise<void>) => void,
   ): Promise<void> {
     const tag = jobTag(account, job);
-    await this.present(tag, () => this.showDelivery(account, job, deadline, keepAlive)).catch(
-      (error: unknown) => this.options.report?.("notification.delivery", error),
-    );
+    const instance = crypto.randomUUID();
+    this.options.diagnostic?.("push-received", job, { attempt: instance });
+    await this.present(tag, () =>
+      this.showDelivery(account, job, deadline, instance, keepAlive),
+    ).catch((error: unknown) => this.options.report?.("notification.delivery", error));
     await this.options.syncClock();
     await this.job(account, job, true);
   }
@@ -88,19 +94,27 @@ export class SharedWorker {
     account: string,
     job: string,
     deadline: number,
+    instance: string,
     keepAlive?: (cleanup: Promise<void>) => void,
   ): Promise<void> {
     const tag = jobTag(account, job);
     const spec = jobNotice(account, job, deadline, false);
+    spec.options.body = NOTICE_SHARED_JOB;
     spec.options.renotify = false;
-    const shown = await this.currentNotice(tag);
-    const instance = crypto.randomUUID();
+    const attempt = { attempt: instance };
+    const shown = await this.currentNotice(tag, (event, count) =>
+      this.options.diagnostic?.(event, job, {
+        ...attempt,
+        ...(count === undefined ? {} : { count }),
+      }),
+    );
     const ids = { account, job };
     const replaced =
       shown === null
         ? null
-        : await this.withNotificationStorage((signal) =>
-            this.recordReplacement(ids, shown, instance, signal),
+        : await this.withNotificationStorage(
+            (signal) => this.recordReplacement(ids, shown, instance, signal),
+            (event) => this.options.diagnostic?.(event, job, attempt),
           );
     const reserve = () => this.options.notifier.reserve(instance).catch(() => {});
     if (replaced === null) spec.options.tag = temporaryTag(tag);
@@ -108,7 +122,7 @@ export class SharedWorker {
       const cleanup = reserve();
       keepAlive?.(cleanup);
     }
-    await this.show(spec, instance);
+    await this.show(spec, job, replaced === null ? "temporary" : "general", instance);
     if (replaced === true) {
       // A terminal projection can invalidate the record while the OS displays
       // the replacement. An unknown result leaves reconciliation to later wakes.
@@ -146,18 +160,21 @@ export class SharedWorker {
 
   private async withNotificationStorage<T>(
     action: (signal: AbortSignal) => Promise<T>,
+    trace?: (event: "notice-storage-timeout" | "notice-storage-failed") => void,
   ): Promise<T | null> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<null>((resolve) => {
       timer = setTimeout(() => {
-        controller.abort();
+        trace?.("notice-storage-timeout");
         resolve(null);
+        controller.abort();
       }, NOTIFICATION_STORAGE_MS);
     });
     try {
       return await Promise.race([action(controller.signal), timeout]);
     } catch {
+      trace?.("notice-storage-failed");
       return null;
     } finally {
       clearTimeout(timer);
@@ -175,16 +192,26 @@ export class SharedWorker {
     return operation;
   }
 
-  private async currentNotice(tag?: string) {
+  private async currentNotice(
+    tag?: string,
+    trace?: (
+      event: "notice-lookup-ok" | "notice-lookup-timeout" | "notice-lookup-failed",
+      count?: number,
+    ) => void,
+  ) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const fallback = new Promise<null>((resolve) => {
       timer = setTimeout(() => {
+        trace?.("notice-lookup-timeout");
         resolve(null);
       }, NOTIFICATION_LOOKUP_MS);
     });
     try {
-      return await Promise.race([this.options.notifier.current(tag), fallback]);
+      const shown = await Promise.race([this.options.notifier.current(tag), fallback]);
+      if (shown !== null) trace?.("notice-lookup-ok", shown.length);
+      return shown;
     } catch {
+      trace?.("notice-lookup-failed");
       return null;
     } finally {
       clearTimeout(timer);
@@ -462,7 +489,7 @@ export class SharedWorker {
           automatic: true,
         };
         signal.throwIfAborted();
-        await this.show(spec);
+        await this.show(spec, previous.job_id, "automatic");
       }
     }
   }
@@ -547,18 +574,25 @@ export class SharedWorker {
     };
     signal.throwIfAborted();
     if (deadline <= jobs.api.now()) return this.project(session, outcome, undefined, signal);
-    if (!(await this.show(spec))) return;
+    if (!(await this.show(spec, job, "approval"))) return;
     notify(this.options, "approval_requested", job);
     if (replaced !== undefined)
       await this.notifications.forgetReplacement(ids, replaced.instance, signal);
     await this.mailbox.markApprovalNotified(row, signal);
   }
 
-  private async show(spec: ReturnType<typeof jobNotice>, instance?: string): Promise<boolean> {
+  private async show(
+    spec: ReturnType<typeof jobNotice>,
+    job: string,
+    kind: "general" | "temporary" | "approval" | "automatic",
+    instance: string = crypto.randomUUID(),
+  ): Promise<boolean> {
+    this.options.diagnostic?.(`notice-${kind}`, job, { attempt: instance });
     try {
       await this.options.notifier.show(spec, instance);
       return true;
     } catch (error) {
+      this.options.diagnostic?.("notification-failed", job, { attempt: instance });
       // Keep retrying display, but report each failure name only once per worker.
       const name = error instanceof Error ? error.name : "error";
       if (!this.notificationFailures.has(name)) {

@@ -46,6 +46,8 @@ export function notificationStamp(notification: Displayed) {
 
 /** 片付ける通知の個体を記録する。次の push や画面の表示で、十分古い個体だけを閉じる。 */
 export class NotificationCleanup {
+  private sweep: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
+
   constructor(
     private readonly registration: Registration,
     private readonly storage: CleanupStorage,
@@ -115,30 +117,49 @@ export class NotificationCleanup {
       if (entry !== null)
         displayed.set(this.key(entry.instance), { notification, shownAt: entry.shownAt });
     }
+    const now = Date.now();
     await Promise.all(
       pending.map(async ({ url }) => {
         const entry = displayed.get(url);
         if (entry !== undefined) {
-          if (Date.now() - entry.shownAt >= MINIMUM_AGE_MS) entry.notification.close();
+          const due = entry.shownAt + MINIMUM_AGE_MS;
+          if (now >= due) entry.notification.close();
+          else this.schedule(due);
           return;
         }
         const marker = await cache.match(url);
-        if (Number(marker?.headers.get("x-rime-keep-until")) <= Date.now()) await cache.delete(url);
+        const expires = Number(marker?.headers.get("x-rime-keep-until"));
+        if (expires <= now) await cache.delete(url);
+        else {
+          const due = expires - KEEP_UNDISPLAYED_MS + MINIMUM_AGE_MS;
+          if (due > now) this.schedule(due);
+        }
       }),
     );
   }
 
   async reserve(instance: string): Promise<void> {
     const cache = await this.storage.open(CACHE);
-    const expires = String(Date.now() + KEEP_UNDISPLAYED_MS);
+    const now = Date.now();
+    const expires = String(now + KEEP_UNDISPLAYED_MS);
     await cache.put(
       this.key(instance),
       new Response(null, { headers: { "x-rime-keep-until": expires } }),
     );
-    if (this.scheduleCleanup)
-      setTimeout(() => {
+    this.schedule(now + MINIMUM_AGE_MS);
+  }
+
+  private schedule(at: number): void {
+    if (!this.scheduleCleanup || (this.sweep !== undefined && this.sweep.at <= at)) return;
+    clearTimeout(this.sweep?.timer);
+    const timer = setTimeout(
+      () => {
+        this.sweep = undefined;
         void this.collect().catch(() => {});
-      }, MINIMUM_AGE_MS);
+      },
+      Math.max(0, at - Date.now()),
+    );
+    this.sweep = { at, timer };
   }
 
   private key(instance: string): string {

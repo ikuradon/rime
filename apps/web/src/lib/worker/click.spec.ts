@@ -195,6 +195,36 @@ it.each([false, true])(
   },
 );
 
+it("reuses the window whose current route opened a shared confirmation with goto", async () => {
+  const current = `${origin}${confirmUrl(account, job, 3000)}`;
+  const env = clients([`${origin}/devices`, `${origin}/`], current, { shared: true });
+  const routes = new Map([
+    [`${origin}/devices`, { href: `${origin}/devices` }],
+    [`${origin}/`, { href: current }],
+  ]);
+  await openNotificationTarget(env.api, origin, { url: path }, undefined, {
+    ...sharedClick,
+    currentRoute: (window) => Promise.resolve(routes.get(window.url)),
+  });
+  expect(env.focused).toEqual([`${origin}/`]);
+  expect(env.navigated).toEqual([]);
+  expect(env.assigned).toEqual([]);
+  expect(env.opened).toEqual([]);
+  env.stop();
+});
+
+it("navigates a window that left the requested shared job via an in-app route", async () => {
+  const loaded = `${origin}${path}`;
+  const current = `${origin}/devices`;
+  const env = clients([loaded], current, { shared: true });
+  await openNotificationTarget(env.api, origin, { url: path }, undefined, {
+    ...sharedClick,
+    currentRoute: () => Promise.resolve({ href: current }),
+  });
+  expect(env.navigated).toEqual([loaded]);
+  env.stop();
+});
+
 it.each([confirmUrl("c".repeat(64), job, 3000), confirmUrl(account, "c".repeat(64), 3000)])(
   "still navigates a shared page displaying another account or job (%s)",
   async (current) => {

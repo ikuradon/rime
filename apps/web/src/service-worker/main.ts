@@ -11,6 +11,7 @@ import {
   parseConfirmQuery,
 } from "../lib/ui/confirm-contract.ts";
 import { openNotificationTarget } from "../lib/worker/click.ts";
+import { currentConfirmationRoute } from "../lib/worker/confirmation-window.ts";
 import { approvalDelivery } from "../lib/worker/approval-delivery.ts";
 import { PushHandler } from "../lib/worker/handler.ts";
 import { CLEANUP_NOTIFICATIONS, NotificationCleanup } from "../lib/worker/notification-cleanup.ts";
@@ -100,8 +101,8 @@ export function start(): void {
             observer.report(where, error);
           },
           stage: sharedStage,
-          diagnostic: (event, job) => {
-            diagnostics.local(event, { job });
+          diagnostic: (event, job, details) => {
+            diagnostics.local(event, { ...details, job });
           },
         })
       : undefined;
@@ -165,8 +166,7 @@ export function start(): void {
     if (shared === undefined) {
       event.waitUntil(observed(event, handler.handle(data, keepAlive)));
     } else {
-      if (message?.type === "job") diagnostics.local("push-received", { job: message.job_id, at });
-      else if (message === null) diagnostics.local("push-unrecognized", { at });
+      if (message === null) diagnostics.local("push-unrecognized", { at });
       const work =
         message?.type === "job"
           ? observer.timeShared(message.type, () => shared.push(message, keepAlive)).catch(() => {})
@@ -241,6 +241,7 @@ export function start(): void {
           },
           {
             shared: shared !== undefined,
+            ...(shared !== undefined && { currentRoute: currentConfirmationRoute }),
             ...(local && {
               localTrace: (step, count) => {
                 diagnostics.local(step, {

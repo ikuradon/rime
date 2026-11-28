@@ -374,6 +374,35 @@ curl -s $RIME_ORIGIN/rime-obs.json                                 # {"enabled":
 `click` があれば、`click-clients` の件数と focus・navigate・message・open の結果で失敗箇所を特定する。
 通常ビルドには試験通知のコードを入れない。ビルド後の検査で通常ビルドと試験ビルドの成果物を確かめる。
 
+#### R2 の追加確認
+
+1. ホームから自動で確認へ移るか「承認待ち」のリンクで確認を開く。フォームを表示したまま同じジョブの古い通知をタップし、
+   確認の URL とフォームを保つことを確かめる。診断は同じ click 試行に `click-focus` があり、`click-navigate` と
+   `click-open` がない。別のジョブの通知では対象の確認に移ることも確かめる。
+2. T1・T3・T5(3) で、通知センターを消去してから接続要求を一件だけ送り、通知の件数・出た順序・UTC 時刻を控える。
+   復号前に一般通知が出た場合は「新しい要求があります」。詳細が有効なら接続の承認案内で「接続」を確認する。
+   診断ではジョブ ID ごとに `push-received` の回数と `notice-general`・`notice-approval` の回数を数える。
+   この二つと `notice-automatic` は同一ジョブ tag、`notice-temporary` はその一時 tag の表示要求。
+   一般・一時の表示行は `push-received` と同じ試行 ID で、`notice-lookup-ok count=N` は照会で見えた通知個体数。
+   `notice-lookup-timeout`・`notice-lookup-failed`・`notice-storage-timeout`・`notice-storage-failed` は
+   一時 tag に進んだ理由を示す。表示要求が拒否された場合は同じ試行 ID で `notification-failed` が出る。
+   照会で一件しか見えず、端末では複数件見える場合は、同じジョブ ID の行と通知センターの件数を対にして記録する。
+3. T4 後半・T5(1) の自動署名では、既定の自動通知オフで一時的に一般通知が出る。表示から 31 秒以上経ったあと Rime を
+   前面に出し、一般通知が片付くことを確かめる。自動通知をオンにした試験プロファイルでは、結果確定後に
+   `notice-automatic` が出て、「自動処理しました」の表示になることを確かめる。現行 UI に設定操作はない。
+   オンでの確認は使い捨ての試験環境で行う。登録後、Mac の Safari の Web Inspector で iPhone の Rime に接続して、
+   コンソールで次を実行する。Web Inspector が使えなければオンの確認は未判定とする。
+
+   ```js
+   const request = indexedDB.open("rime");
+   request.onsuccess = () => {
+     const db = request.result;
+     const tx = db.transaction("meta", "readwrite");
+     tx.objectStore("meta").put({ details: true, automatic: true }, "notification_settings");
+     tx.oncomplete = () => db.close();
+   };
+   ```
+
 対象は `main` の `e649c4a` 以降。前回（2026-11-27、`main` の `086e1b8`、iPhone 17 Pro Max・iOS 27.3、cloudflared の quick tunnel、
 本物の Apple Push）は、BUG-1（起動中の PWA で通知をタップしても確認ページに移らず、診断に click の行もない）が FAIL、冷たい起動は
 タップ後に少し待ってフォームが出たが最初の試行は判断できず再配送で回復、ロック画面に通知が積もり、診断ページへの導線が弱かった。
@@ -544,7 +573,7 @@ node tools/nip46-probe.ts sign
 Rime の画面には、アカウントの公開鍵を表示する所が見当たらない（`5a44ca2`）ので、画面との照合はできない。公開鍵が分かる
 別の手段があれば `--expect-pubkey <64 桁 hex>` で渡すと、それと一致したときだけ合格になる。（`main` でも見当たらない。表示が入ったら、ここで画面の値と照合する）
 
-iPhone には「署名の要求があります」の通知が出る。署名が終わった後も、最短の表示時間と次の片付けの契機までは残りうる。**通知の出方は観測として記録するだけで、
+iPhone には shared では「新しい要求があります」、legacy では「署名の要求があります」の一般通知が出ることがある。署名が終わった後も、最短の表示時間と次の片付けの契機までは残りうる。**通知の出方は観測として記録するだけで、
 合否には使わない**（合否は PC の結果）。
 
 画面を点けて Rime を開いた状態でも 1 回試す（参考。ロック中の試験の代わりにはならない）。
@@ -730,7 +759,7 @@ PC（Linux、Chromium 158 の `--headless`、`--host-resolver-rules` と自己�
   `.env.example` の名前。観測の既知の制約（段階の計測の重なり）が直ったら、T4 の読み方を更新する。
 
 - 手順 4・5: 登録・ホーム・接続・確認ページの文言（`apps/web/src/routes/`）。
-- 手順 5・7: ロック画面の通知の文言（`apps/web/src/lib/worker/notice.ts` の `NOTICE_*`。現在: `署名の要求があります`、
+- 手順 5・7: ロック画面の通知の文言（`apps/web/src/lib/worker/notice.ts` の `NOTICE_*`。現在: `新しい要求があります`、`署名の要求があります`、
   `確認が必要な要求があります。開いて内容を確かめてください`、`アカウントの更新があります`）。
 - 確認ページ・SW の遷移と期限（`docs/architecture.md` の 5 章、状態表 v2）。
 - 手順 1: `apps/web/vite.config.ts` の CSP（ハッシュ、`fs.allow`）。静的ホスト側で CSP を HTTP ヘッダーにも付ける指示が

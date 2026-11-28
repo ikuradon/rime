@@ -1,0 +1,249 @@
+// Run against a VITE_RIME_JOB_PROTOCOL=2 static build with Node 26 and Chromium.
+/* oxlint-disable typescript/no-unsafe-argument, typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-member-access, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/restrict-plus-operands -- The web workspace has no Node or DevTools Protocol types. */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { join, resolve as resolvePath, extname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+
+const root = resolvePath(process.argv[2] ?? "apps/web/build");
+const types = {
+  ".js": "text/javascript",
+  ".html": "text/html",
+  ".json": "application/json",
+  ".wasm": "application/wasm",
+  ".css": "text/css",
+  ".webmanifest": "application/manifest+json",
+};
+const server = createServer((req, res) => {
+  const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+  const file = extname(path) ? path : "/index.html";
+  void readFile(join(root, file)).then(
+    (data) => {
+      res.writeHead(200, { "Content-Type": types[extname(file)] ?? "application/octet-stream" });
+      return res.end(data);
+    },
+    () => res.writeHead(404).end(),
+  );
+});
+await new Promise((resolve, reject) => {
+  server.on("error", reject);
+  server.listen(0, "127.0.0.1", resolve);
+});
+const origin = `http://127.0.0.1:${server.address().port}`;
+const profile = await mkdtemp("/tmp/rime-r2-chromium-");
+const chrome = spawn(
+  process.env.CHROMIUM ?? "chromium",
+  [
+    "--headless",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-background-networking",
+    "--disable-gpu",
+    "--remote-debugging-port=0",
+    `--user-data-dir=${profile}`,
+    "about:blank",
+  ],
+  { stdio: "ignore" },
+);
+
+// oxlint-disable-next-line eslint/no-await-in-loop -- bounded polling for Chromium startup and page readiness
+async function wait(action, label) {
+  // oxlint-disable eslint/no-await-in-loop
+  for (let i = 0; i < 100; i++) {
+    try {
+      const result = await action();
+      if (result) return result;
+    } catch {}
+    await delay(100);
+  }
+  // oxlint-enable eslint/no-await-in-loop
+  throw new Error(`Timed out waiting for ${label}`);
+}
+let socket;
+try {
+  const [port, path] = await wait(
+    async () => (await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n"),
+    "Chromium",
+  );
+  socket = new WebSocket(`ws://127.0.0.1:${port}${path}`);
+  await new Promise((resolve, reject) => {
+    socket.addEventListener("open", resolve, { once: true });
+    socket.addEventListener("error", reject, { once: true });
+  });
+  let sequence = 0;
+  const messages = new Map();
+  socket.addEventListener("message", ({ data }) => {
+    const result = JSON.parse(data);
+    messages.get(result.id)?.(result);
+  });
+  const send = async (method, params = {}, sessionId) => {
+    const id = ++sequence;
+    const response = new Promise((resolve) => {
+      messages.set(id, resolve);
+    });
+    socket.send(JSON.stringify({ id, method, params, sessionId }));
+    try {
+      const reply = await Promise.race([response, delay(5000, null, { ref: false })]);
+      if (!reply) throw new Error(`CDP timeout: ${method}`);
+      if (reply.error) throw new Error(JSON.stringify(reply.error));
+      return reply.result;
+    } finally {
+      messages.delete(id);
+    }
+  };
+  const { targetInfos } = await send("Target.getTargets");
+  const target = targetInfos.find(({ type }) => type === "page");
+  const attach = async (targetId) =>
+    (await send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
+  const page = await attach(target.targetId);
+  const evaluate = async (expression, session = page) => {
+    const result = await send(
+      "Runtime.evaluate",
+      {
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture: true,
+      },
+      session,
+    );
+    if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+    return result.result.value;
+  };
+  await send("Browser.grantPermissions", { origin, permissions: ["notifications"] });
+  await send("Page.navigate", { url: origin + "/" }, page);
+  await wait(() => evaluate("navigator.serviceWorker?.controller?.scriptURL"), "root controller");
+
+  // Use the same compiled SvelteKit goto export as the application's layout.
+  const nodes = join(root, "_app/immutable/nodes");
+  const layoutName = (await readdir(nodes)).find((file) => file.startsWith("0."));
+  assert.ok(layoutName, "SvelteKit root layout");
+  const layout = await readFile(join(nodes, layoutName), "utf8");
+  const localName = layout.match(/([\w$]+)\([\w$]+\(`\/confirm\?\$\{/u)?.[1];
+  assert.ok(localName, "layout's SvelteKit goto call");
+  const imports = [...layout.matchAll(/import\s*\{([^}]+)\}\s*from\s*"([^"]+)"/gu)];
+  const gotoModule = imports.find(([, names]) =>
+    names.split(",").some(
+      (entry) =>
+        entry
+          .trim()
+          .split(/\s+as\s+/u)
+          .at(-1) === localName,
+    ),
+  );
+  assert.ok(gotoModule, "layout's SvelteKit goto import");
+  const [, names, modulePath] = gotoModule;
+  const gotoExport = names
+    .split(",")
+    .map((entry) => entry.trim().split(/\s+as\s+/u))
+    .find((entry) => entry.at(-1) === localName)[0];
+  const gotoUrl = new URL(modulePath, origin + "/_app/immutable/nodes/" + layoutName).href;
+
+  const account = "a".repeat(64);
+  const job = "b".repeat(64);
+  const confirmation = "/confirm?" + new URLSearchParams({ account, job });
+  const current = confirmation + "&deadline=3000";
+  const clicked = confirmation + "&deadline=2000";
+  await evaluate(`(async () => {
+    window.confirmationDocument = crypto.randomUUID();
+    const { [${JSON.stringify(gotoExport)}]: goto } = await import(${JSON.stringify(gotoUrl)});
+    await goto(${JSON.stringify(current)});
+  })()`);
+  const documentId = await evaluate("window.confirmationDocument");
+  assert.ok(documentId, "goto kept the original document");
+  assert.equal(await evaluate("location.pathname + location.search"), current);
+
+  const workerTarget = await wait(
+    async () =>
+      (await send("Target.getTargets")).targetInfos.find(
+        ({ type, url }) => type === "service_worker" && url.startsWith(origin),
+      ),
+    "worker target",
+  );
+  const worker = await attach(workerTarget.targetId);
+  const clientUrls = await evaluate(
+    `(async () => (await self.clients.matchAll({ type: "window" }))
+    .map(({ url }) => url))()`,
+    worker,
+  );
+  assert.deepEqual(clientUrls, [origin + "/"], "Chromium still reports the loaded document URL");
+
+  await evaluate(`(async () => {
+    const registration = await navigator.serviceWorker.ready;
+    await registration.showNotification("Rime local regression", {
+      tag: "rime-local-same-job", data: { url: ${JSON.stringify(clicked)} }
+    });
+  })()`);
+  await evaluate(
+    `(async () => {
+    const [notice] = await self.registration.getNotifications({ tag: "rime-local-same-job" });
+    if (!notice) throw Error("Expected a real notification");
+    const event = new Event("notificationclick");
+    const pending = [];
+    Object.defineProperty(event, "notification", { value: notice });
+    event.waitUntil = promise => pending.push(promise);
+    self.dispatchEvent(event);
+    await Promise.all(pending);
+  })()`,
+    worker,
+  );
+  assert.equal(await evaluate("location.pathname + location.search"), current);
+  assert.equal(await evaluate("window.confirmationDocument"), documentId);
+  assert.equal(
+    (await send("Target.getTargets")).targetInfos.filter(({ type }) => type === "page").length,
+    1,
+  );
+  await send("Page.navigate", { url: origin + "/diagnostics" }, page);
+  const trace = await wait(async () => {
+    const content = await evaluate('document.querySelector("pre")?.textContent');
+    return content?.includes("click-page-received job=") ? content : null;
+  }, "the shared confirmation acknowledgment");
+  assert.match(trace, /click-clients[^\n]* count=1/u);
+  assert.match(trace, /click-done/u);
+  assert.doesNotMatch(trace, /click-navigate|click-open/u);
+  // oxlint-disable-next-line eslint/no-console -- output the diagnostic evidence for the browser run
+  console.log("Same job via SvelteKit goto, different notice deadline:", trace);
+
+  // With no registered account, a job push can display only the method-neutral fallback.
+  const push = { type: "job", account_id: account, job_id: job, deadline: 4_102_444_800 };
+  const notices = await evaluate(
+    `(async () => {
+    const event = new PushEvent("push", { data: ${JSON.stringify(JSON.stringify(push))} });
+    const pending = [];
+    event.waitUntil = promise => pending.push(promise);
+    self.dispatchEvent(event);
+    await Promise.all(pending);
+    return (await self.registration.getNotifications({ tag: ${JSON.stringify(`rime-job:${account}:${job}`)} }))
+      .map(({ body, data }) => ({ body, instance: data.instance }));
+  })()`,
+    worker,
+  );
+  assert.deepEqual(
+    notices.map(({ body }) => body),
+    ["新しい要求があります"],
+  );
+  const attempt = notices[0].instance;
+  await evaluate(
+    `[...document.querySelectorAll("button")].find(b => b.textContent === "更新").click()`,
+  );
+  const pushTrace = await wait(async () => {
+    const content = await evaluate('document.querySelector("pre")?.textContent');
+    return content?.includes(attempt + " notice-general") ? content : null;
+  }, "the displayed general notice diagnostic");
+  for (const event of ["push-received", "notice-lookup-ok", "notice-general"])
+    assert.ok(pushTrace.includes(`${attempt} ${event} job=${job}`));
+} finally {
+  socket?.close();
+  await new Promise((resolve) => {
+    if (chrome.exitCode !== null || chrome.signalCode !== null) {
+      resolve();
+      return;
+    }
+    chrome.once("exit", resolve);
+    chrome.kill();
+  });
+  server.close();
+  await rm(profile, { recursive: true, force: true, maxRetries: 4 }).catch(() => {});
+}
