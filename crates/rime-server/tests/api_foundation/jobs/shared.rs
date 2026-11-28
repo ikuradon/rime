@@ -1117,34 +1117,10 @@ async fn shared_expired_follower_can_only_republish_the_selected_event() {
   assert_eq!(open.state, JobOutcomeState::Open);
   assert_eq!(open.response_event_id, None);
   assert_eq!(open.response_fence, None);
-  let restarted: JobClaim = ok(
-    &f.job_post(
-      replay,
-      "claim",
-      &JobClaimRequest {
-        restart: Some(lease(&follower)),
-        approval_fence: None,
-      },
-    )
-    .await,
-  );
-  assert!(restarted.lease.fence > follower.lease.fence);
+  let restarted = restart_follower(&f, replay, &follower, &event).await;
   assert_eq!(
     ok::<JobStepReply>(&f.job_post(replay, "steps", &bind(&restarted, 3, 4)).await),
     binding
-  );
-  failure(
-    &f.job_post(
-      replay,
-      "steps",
-      &JobStep::Republish {
-        lease: lease(&follower),
-        response_event_id: event.clone(),
-      },
-    )
-    .await,
-    StatusCode::CONFLICT,
-    ErrorCode::LeaseLost,
   );
   ok::<JobStepReply>(
     &f.job_post(
@@ -1187,18 +1163,7 @@ async fn shared_expired_follower_can_only_republish_the_selected_event() {
   let entries = f.store.job_outbox(16, f.files.clock.clone()).await.unwrap();
   assert_ne!(entries, []);
   assert!(entries.iter().all(|entry| entry.event.id == event));
-  let timed_out = f.enqueue("bound follower left before republication").await;
-  let pending = f.claim_http(timed_out).await;
-  assert_eq!(
-    ok::<JobStepReply>(&f.job_post(timed_out, "steps", &bind(&pending, 3, 4)).await),
-    binding,
-  );
-  f.files.clock.set(pending.deadline);
-  f.store.maintain_jobs(f.files.clock.clone()).await.unwrap();
-  let expired = f.outcome_http(timed_out).await;
-  assert_eq!(expired.state, JobOutcomeState::Closed);
-  assert_eq!(expired.response_event_id, None);
-  assert_eq!(expired.response_fence, None);
+  assert_follower_expires_without_republishing(&f, &binding).await;
   assert_eq!(f.outcome_http(replay).await, outcome);
   republish_across_close_retention(
     &f,
@@ -1209,6 +1174,50 @@ async fn shared_expired_follower_can_only_republish_the_selected_event() {
     version,
   )
   .await;
+}
+
+async fn restart_follower(f: &Fixture, id: Id, claim: &JobClaim, event: &Hex32) -> JobClaim {
+  let restarted: JobClaim = ok(
+    &f.job_post(
+      id,
+      "claim",
+      &JobClaimRequest {
+        restart: Some(lease(claim)),
+        approval_fence: None,
+      },
+    )
+    .await,
+  );
+  assert!(restarted.lease.fence > claim.lease.fence);
+  failure(
+    &f.job_post(
+      id,
+      "steps",
+      &JobStep::Republish {
+        lease: lease(claim),
+        response_event_id: event.clone(),
+      },
+    )
+    .await,
+    StatusCode::CONFLICT,
+    ErrorCode::LeaseLost,
+  );
+  restarted
+}
+
+async fn assert_follower_expires_without_republishing(f: &Fixture, binding: &JobStepReply) {
+  let timed_out = f.enqueue("bound follower left before republication").await;
+  let pending = f.claim_http(timed_out).await;
+  assert_eq!(
+    &ok::<JobStepReply>(&f.job_post(timed_out, "steps", &bind(&pending, 3, 4)).await),
+    binding,
+  );
+  f.files.clock.set(pending.deadline);
+  f.store.maintain_jobs(f.files.clock.clone()).await.unwrap();
+  let expired = f.outcome_http(timed_out).await;
+  assert_eq!(expired.state, JobOutcomeState::Closed);
+  assert_eq!(expired.response_event_id, None);
+  assert_eq!(expired.response_fence, None);
 }
 
 async fn republish_across_close_retention(
@@ -1322,12 +1331,9 @@ async fn shared_follower_of_owner_without_response_closes_without_response() {
   assert_eq!(outcome.state, JobOutcomeState::Closed);
   assert_eq!(outcome.response_event_id, None);
   assert_eq!(outcome.response_fence, None);
-  assert!(
-    f.store
-      .job_outbox(16, f.files.clock.clone())
-      .await
-      .unwrap()
-      .is_empty()
+  assert_eq!(
+    f.store.job_outbox(16, f.files.clock.clone()).await.unwrap(),
+    []
   );
 }
 
