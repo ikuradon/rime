@@ -284,11 +284,13 @@ test.each([false, true])(
       expect(shown).toHaveLength(2);
       expect(displayed.get(tag)?.data).not.toHaveProperty("approvalFence");
       const entries = new NotificationMailbox(r.db);
+      const instanceId: unknown = expect.any(String);
+      const expiry: unknown = expect.any(Number);
       expect(await entries.replacementFor({ account, job })).toEqual({
-        original: expect.any(String),
-        instance: expect.any(String),
+        original: instanceId,
+        instance: instanceId,
         fence: 1,
-        expiresAt: expect.any(Number),
+        expiresAt: expiry,
       });
 
       release.resolve();
