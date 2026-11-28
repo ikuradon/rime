@@ -1,7 +1,7 @@
 // Service Worker の観測。既存の処理（push・notificationclick）の中身には手を入れず、
 // WorkerDiagnostics が記録する段階の印（push → claim → 承認 → 終了、クリックの各段階）を時間と件数に変えて送る。
 // 無効のビルドでは何もしない（この関数は pass-through を返し、以降のコードはバンドルから消える）。
-import type { DbSource } from "../storage/db.ts";
+import type { DbSource } from "../storage/index.ts";
 import type { StageNotifier } from "../signer/stage.ts";
 import { WorkerDiagnostics } from "../worker/diagnostics.ts";
 import { loadSink } from "./loader.ts";

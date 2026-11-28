@@ -5,7 +5,7 @@ import { ClockedApi } from "./clocked-api.ts";
 import { job, jobId, setup } from "./handler-support.ts";
 import { RELEASE_MS, gatedFetch } from "./transport.ts";
 import { ApprovalMailbox } from "./approval-mailbox.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { mockConnection, freshFactory, tab } from "../storage/test-support.ts";
 import { openApprovalMailbox } from "../ui/confirm-mailbox.ts";
 import { ConfirmController } from "../ui/confirm.ts";
 import { ids, request } from "../ui/confirm-support.ts";
@@ -177,7 +177,7 @@ describe("the cleanup release after the job signal is aborted (L19, gate 4)", ()
 });
 
 it("an IDB finish queued near the end of release cannot hold the lock past the same five seconds", async () => {
-  const mailbox = new ApprovalMailbox({ db: () => new Promise(() => {}) });
+  const mailbox = new ApprovalMailbox(mockConnection(() => new Promise(() => {})));
   const end = vi.spyOn(mailbox, "end").mockImplementation(() => new Promise(() => {}));
   const env = setup({
     mailbox,

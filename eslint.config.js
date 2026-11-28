@@ -1,14 +1,17 @@
-// ESLint runs only on `.svelte` files.
-//
-// Oxlint (via `vp check`) lints every .ts/.js file and the <script> blocks of
-// .svelte files, but it cannot see Svelte templates. eslint-plugin-svelte
-// fills that gap (e.g. `{@html}` XSS, invalid bindings, unused
-// svelte-ignore comments). JS/TS rules stay with Oxlint so the two linters do
-// not report the same problem twice.
+// Oxlint handles general TS/JS rules. ESLint applies the storage boundary to
+// product scripts and also checks Svelte templates.
+import eslintComments from "@eslint-community/eslint-plugin-eslint-comments";
 import svelte from "eslint-plugin-svelte";
 import { defineConfig } from "eslint/config";
 import globals from "globals";
 import ts from "typescript-eslint";
+
+import {
+  scriptFiles,
+  sourceFiles,
+  storageBoundary,
+  testFiles,
+} from "./scripts/eslint-storage-boundary.js";
 
 export default defineConfig(
   {
@@ -108,5 +111,27 @@ export default defineConfig(
       "svelte/require-each-key": "error",
       "svelte/valid-each-key": "error",
     },
+  },
+  {
+    files: sourceFiles,
+    ignores: testFiles,
+    plugins: {
+      rime: { rules: { "storage-boundary": storageBoundary } },
+      "eslint-comments": eslintComments,
+    },
+    rules: {
+      "rime/storage-boundary": "error",
+      "eslint-comments/no-unlimited-disable": "error",
+      "eslint-comments/no-restricted-disable": [
+        "error",
+        "rime/storage-boundary",
+        "eslint-comments/*",
+      ],
+    },
+  },
+  {
+    files: scriptFiles,
+    ignores: testFiles,
+    languageOptions: { parser: ts.parser },
   },
 );

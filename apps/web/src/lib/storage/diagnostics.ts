@@ -1,0 +1,180 @@
+import { onSuccess, transact, write, type DbSource } from "./db.ts";
+import { STORES } from "./schema.ts";
+
+declare const RIME_NOTIFICATION_PROBE: boolean;
+
+const events = [
+  "push",
+  "resume",
+  "replayed",
+  "claim",
+  "claim-failed",
+  "ask",
+  "pending",
+  "decide",
+  "lease-renew",
+  "decided",
+  "expired",
+  "released",
+  "held",
+  "notification-failed",
+  "mailbox-failed",
+  "click",
+  "click-invalid",
+  "click-open",
+  "click-focus",
+  "click-focus-failed",
+  "click-navigate",
+  "click-navigate-failed",
+  "click-message",
+  "click-done",
+  "click-failed",
+] as const;
+export type WorkerEvent = (typeof events)[number];
+const localEvents = [
+  "push-received",
+  "push-unrecognized",
+  "notice-lookup-ok",
+  "notice-lookup-timeout",
+  "notice-lookup-failed",
+  "notice-storage-timeout",
+  "notice-storage-failed",
+  "notice-general",
+  "notice-temporary",
+  "notice-approval",
+  "notice-automatic",
+  "ask-stored",
+  "pending-cleared",
+  "choice-accepted",
+  "job-failed",
+  "click-dismiss-failed",
+  "click-clients",
+  "click-clients-failed",
+  "click-focus-ok",
+  "click-navigate-ok",
+  "click-message-ok",
+  "click-message-failed",
+  "click-open-ok",
+  "click-open-empty",
+  "click-open-failed",
+  "click-resume-failed",
+  "approval-message-clients",
+  "approval-message-ok",
+  "approval-message-failed",
+  "approval-message-received",
+  "approval-message-ignored",
+  "approval-broadcast-ok",
+  "approval-broadcast-failed",
+  "approval-broadcast-received",
+  "approval-broadcast-ignored",
+  "click-page-received",
+  "click-page-ignored",
+] as const;
+export type LocalEvent = (typeof localEvents)[number] | "probe-shown" | "probe-show-failed";
+export type Diagnostic = {
+  at: number;
+  event: WorkerEvent | LocalEvent;
+  attempt: string;
+  job?: string;
+  count?: number;
+};
+export const DIAGNOSTIC_LIMIT = 128;
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+const knownEvents: ReadonlySet<Diagnostic["event"]> = new Set([...events, ...localEvents]);
+
+export class WorkerDiagnostics {
+  private readonly writes = new Set<Promise<void>>();
+
+  constructor(private readonly db: DbSource) {}
+
+  record(event: WorkerEvent, attempt: string): void {
+    if (!events.includes(event) || typeof attempt !== "string" || !uuid.test(attempt)) return;
+    this.enqueue({ at: Date.now(), event, attempt });
+  }
+
+  /** Local only. Never copy arbitrary data, URLs or exception text into the ring. */
+  local(
+    event: Diagnostic["event"],
+    details: { attempt?: string; job?: string; count?: number; at?: number } = {},
+  ): void {
+    const { attempt = crypto.randomUUID(), at = Date.now(), job, count } = details;
+    const probeEvent =
+      RIME_NOTIFICATION_PROBE && (event === "probe-shown" || event === "probe-show-failed");
+    if (
+      (!probeEvent && !knownEvents.has(event)) ||
+      typeof attempt !== "string" ||
+      !uuid.test(attempt)
+    )
+      return;
+    this.enqueue({
+      at,
+      event,
+      attempt,
+      ...(job !== undefined && /^[0-9a-f]{64}$/u.test(job) && { job }),
+      ...(count !== undefined && Number.isSafeInteger(count) && { count }),
+    });
+  }
+
+  private enqueue(entry: Diagnostic): void {
+    const pending = this.write(entry);
+    this.writes.add(pending);
+    void pending
+      .catch(() => {})
+      .finally(() => {
+        this.writes.delete(pending);
+      });
+  }
+
+  async flush(): Promise<void> {
+    await Promise.allSettled(this.writes);
+  }
+
+  read(): Promise<Diagnostic[]> {
+    return transact<Diagnostic[]>(
+      this.db,
+      [STORES.workerDiagnostics],
+      "readonly",
+      [],
+      (tx, done) => {
+        onSuccess<unknown>(tx.objectStore(STORES.workerDiagnostics).get("events"), (value) => {
+          done(eventsFromStore(value));
+        });
+      },
+      AbortSignal.timeout(2000),
+    );
+  }
+
+  private write(entry: Diagnostic): Promise<void> {
+    return write(
+      this.db,
+      "diagnostics",
+      undefined,
+      (tx) => {
+        const store = tx.objectStore(STORES.workerDiagnostics);
+        onSuccess<unknown>(store.get("events"), (value) => {
+          const rows = eventsFromStore(value);
+          if (entry.event === "lease-renew") {
+            const renew = rows.find(
+              ({ event, attempt }) => event === entry.event && attempt === entry.attempt,
+            );
+            if (renew !== undefined) {
+              renew.count = (renew.count ?? 1) + 1;
+              store.put(rows, "events");
+              return;
+            }
+            entry.count = 1;
+          }
+          store.put([...rows.slice(1 - DIAGNOSTIC_LIMIT), entry], "events");
+        });
+      },
+      AbortSignal.timeout(2000),
+    );
+  }
+}
+
+function eventsFromStore(value: unknown): Diagnostic[] {
+  // This store has one key, written exclusively by WorkerDiagnostics.write.
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- local diagnostic row schema
+  return Array.isArray(value) ? (value as Diagnostic[]) : [];
+}

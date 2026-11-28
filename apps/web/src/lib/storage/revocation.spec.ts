@@ -1,11 +1,11 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
-import { describe, expect, it, vi } from "vite-plus/test";
+import { describe, expect, it } from "vite-plus/test";
 import type { RevocationNotice } from "@rime/api-types";
 
 import { bindDeviceKeyToAccount, saveDeviceKey } from "./device-keys.ts";
 import { applyRevocationNotice } from "./revocation.ts";
 import { readShare, writeShare } from "./share-store.ts";
-import { rawPut } from "./test-support.ts";
+import { rawGet, withPatchedStore, rawPut } from "./test-support.ts";
 import { STORES } from "./schema.ts";
 import { bytes, freshFactory, hex, tab } from "./test-support.ts";
 
@@ -64,58 +64,50 @@ describe("revocation notice: verify input", () => {
   });
 });
 
-const also = (write: (tx: IDBTransaction) => void) => ({
-  stores: [STORES.permissionLog],
-  write,
-});
-const marker = (tx: IDBTransaction): void => {
-  tx.objectStore(STORES.permissionLog).put(true, ["o", account, key, "revoked"]);
-};
-const boom = (): never => {
-  throw new Error("interrupted");
-};
+const worker = { origin: "https://rime.example" };
+const tombstone = [worker.origin, account, key, "revoked"];
 
-describe("revocation notice: extra writes in the same commit", () => {
-  it("commits the extra write together with the deletion", async () => {
+describe("worker revocation", () => {
+  it("commits the tombstone with the deletion", async () => {
     const connection = await enrolled();
-    await applyRevocationNotice(connection, key, notice(), accept, also(marker));
+    await applyRevocationNotice(connection, key, notice(), accept, worker);
     expect(await readShare(connection, pairA)).toBeNull();
-    const idb = await connection.db();
-    const found = await new Promise<unknown>((resolve) => {
-      const request = idb
-        .transaction(STORES.permissionLog)
-        .objectStore(STORES.permissionLog)
-        .get(["o", account, key, "revoked"]);
-      request.addEventListener("success", () => {
-        resolve(request.result);
-      });
-    });
-    expect(found).toBe(true);
+    expect(await rawGet(connection, STORES.permissionLog, tombstone)).toBe(true);
   });
 
-  it("an extra write that fails rolls the deletion back, and a retry completes", async () => {
+  it("rolls back the deletion if the tombstone fails and lets a retry complete", async () => {
     const connection = await enrolled();
-    await expect(
-      applyRevocationNotice(connection, key, notice(), accept, also(boom)),
-    ).rejects.toThrow(/interrupted/u);
+    await withPatchedStore(
+      "put",
+      () => {
+        throw new Error("interrupted");
+      },
+      async () => {
+        await expect(
+          applyRevocationNotice(connection, key, notice(), accept, worker),
+        ).rejects.toThrow(/interrupted/u);
+      },
+    );
     expect(await readShare(connection, pairA)).toEqual(bytes(1));
     expect(await readShare(connection, pairB)).toEqual(bytes(2));
-    const outcome = await applyRevocationNotice(connection, key, notice(), accept, also(marker));
+    expect(await rawGet(connection, STORES.permissionLog, tombstone)).toBeUndefined();
+    const outcome = await applyRevocationNotice(connection, key, notice(), accept, worker);
     expect(outcome).toEqual({ applied: true, deleted: [pairA, pairB], kept: [] });
   });
 
-  it("does not run the extra write when the notice is not applied", async () => {
+  it("does not record a tombstone for another device", async () => {
     const connection = await enrolled();
     const stranger = hex(0x99);
-    const spy = vi.fn<(tx: IDBTransaction) => void>();
     await applyRevocationNotice(
       connection,
       stranger,
       notice({ device_key: stranger }),
       accept,
-      also(spy),
+      worker,
     );
-    expect(spy).not.toHaveBeenCalled();
+    expect(
+      await rawGet(connection, STORES.permissionLog, [worker.origin, account, stranger, "revoked"]),
+    ).toBeUndefined();
   });
 });
 

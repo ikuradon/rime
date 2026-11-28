@@ -1,10 +1,12 @@
 import type { RevocationNotice } from "@rime/api-types";
 
 import { assertHex32, sameBytes } from "./bytes.ts";
-import { onSuccess, transact, type DbSource } from "./db.ts";
+import { onSuccess, write, type DbSource } from "./db.ts";
 import { isDeviceAccountRecord, isShareRecord, row } from "./records.ts";
-import { META_KEYS, STORES, type ShareRecord, type StoreName } from "./schema.ts";
+import { META_KEYS, STORES, type ShareRecord } from "./schema.ts";
 import { readShare } from "./share-store.ts";
+import { clearSharedMailboxIn } from "./shared-mailbox.ts";
+import { forgetPermissionLogIn } from "./permission-store.ts";
 
 export type RevocationOutcome =
   | { applied: false; reason: "not-current-device-key" | "notice-mismatch" }
@@ -104,6 +106,19 @@ function checkedPairs(pushDeviceKey: string, notice: RevocationNotice): string[]
   return pairs;
 }
 
+function cleanupWorkerState(
+  tx: IDBTransaction,
+  source: DbSource,
+  origin: string,
+  notice: RevocationNotice,
+): void {
+  clearSharedMailboxIn(tx, notice.account_id, notice.device_key);
+  forgetPermissionLogIn(
+    { db: source, origin, accountId: notice.account_id, deviceKey: notice.device_key },
+    tx,
+  );
+}
+
 /**
  * Applies an authenticated `RevocationNotice` (architecture 4.6). The caller
  * has already seen a push with `device_key` and fetched the notice with
@@ -129,18 +144,13 @@ export async function applyRevocationNotice(
   pushDeviceKey: string,
   notice: RevocationNotice,
   verify: VerifySlot,
-  /**
-   * Extra writes that must commit with the deletion or not at all (the SW forgets the permission log here).
-   * Called inside the same readwrite transaction, only when the notice is applied. Its store must be listed.
-   */
-  also?: { stores: readonly StoreName[]; write(tx: IDBTransaction): void },
+  worker?: { origin: string },
 ): Promise<RevocationOutcome> {
   const pairs = checkedPairs(pushDeviceKey, notice);
   const verified = await verifyCandidates(source, pairs, verify);
-  return transact<RevocationOutcome>(
+  return write<RevocationOutcome>(
     source,
-    [STORES.meta, STORES.deviceAccounts, STORES.shares, ...(also?.stores ?? [])],
-    "readwrite",
+    worker === undefined ? "revocation" : "worker-revocation",
     NOT_CURRENT,
     (tx, done, fail) => {
       onSuccess(tx.objectStore(STORES.meta).get(META_KEYS.currentDeviceKey), (current) => {
@@ -156,7 +166,7 @@ export async function applyRevocationNotice(
             }
             const finish = (deleted: string[], kept: string[]): void => {
               try {
-                also?.write(tx);
+                if (worker !== undefined) cleanupWorkerState(tx, source, worker.origin, notice);
                 done({ applied: true, deleted, kept });
               } catch (error) {
                 fail(error);

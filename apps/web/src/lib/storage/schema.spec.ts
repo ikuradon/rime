@@ -1,18 +1,25 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { Connection } from "./connection.ts";
-import { commit, onSuccess, transact } from "./db.ts";
+import { onSuccess, transact } from "./db.ts";
 import { SchemaOutdatedError } from "./schema-errors.ts";
 import { saveDeviceKey, loadCurrentDeviceKey } from "./device-keys.ts";
 import { loadEnrollment, saveEnrollmentContribution } from "./enrollments.ts";
 import { SCHEMA_VERSION, STORES } from "./schema.ts";
 import { listOps, saveOp } from "./ops.ts";
 import { readShare, writeShare } from "./share-store.ts";
-import { bytes, freshFactory, hex, openIgnoringVersionChange, tab } from "./test-support.ts";
+import {
+  rawCommit,
+  rawDb,
+  bytes,
+  freshFactory,
+  hex,
+  openIgnoringVersionChange,
+  tab,
+} from "./test-support.ts";
 
 describe("schema", () => {
   it("creates every store on first open", async () => {
-    const db = await tab(freshFactory()).db();
+    const db = await rawDb(tab(freshFactory()));
     expect([...db.objectStoreNames].toSorted()).toEqual(Object.values(STORES).toSorted());
   });
 
@@ -33,7 +40,7 @@ describe("schema", () => {
     const factory = freshFactory();
     const old = tab(factory);
     await writeShare(old, hex(1), bytes(1));
-    const upgraded = await tab(factory, SCHEMA_VERSION + 1).db();
+    const upgraded = await rawDb(tab(factory, SCHEMA_VERSION + 1));
     expect(upgraded.version).toBe(SCHEMA_VERSION + 1);
   });
 });
@@ -41,8 +48,8 @@ describe("schema", () => {
 describe("schema upgrades across old and new code", () => {
   it("tells old code that the data is newer, instead of failing obscurely", async () => {
     const factory = freshFactory();
-    await tab(factory, SCHEMA_VERSION + 1).db();
-    await expect(tab(factory).db()).rejects.toBeInstanceOf(SchemaOutdatedError);
+    await rawDb(tab(factory, SCHEMA_VERSION + 1));
+    await expect(rawDb(tab(factory))).rejects.toBeInstanceOf(SchemaOutdatedError);
   });
 
   it("reports a blocked upgrade while another connection stays open", async () => {
@@ -50,15 +57,13 @@ describe("schema upgrades across old and new code", () => {
     // A connection that ignores `versionchange` (an old bundle).
     const stubborn = await openIgnoringVersionChange(factory, SCHEMA_VERSION);
     let blocked = 0;
-    const next = new Connection({
-      factory,
-      version: SCHEMA_VERSION + 1,
+    const next = tab(factory, SCHEMA_VERSION + 1, {
       onBlocked: () => {
         blocked += 1;
         stubborn.close();
       },
     });
-    const db = await next.db();
+    const db = await rawDb(next);
     expect(blocked).toBe(1);
     expect(db.version).toBe(SCHEMA_VERSION + 1);
   });
@@ -95,7 +100,7 @@ it("scrubs only private draft request bodies from v1 operation storage", async (
 it("adds the permission log in v2→v3 and preserves the existing stores and data", async () => {
   const factory = freshFactory();
   const old = tab(factory, 2);
-  const v2 = await old.db();
+  const v2 = await rawDb(old);
   const names = [...v2.objectStoreNames].toSorted();
   expect(names).not.toContain(STORES.permissionLog);
   await writeShare(old, hex(1), bytes(1, 2));
@@ -105,7 +110,7 @@ it("adds the permission log in v2→v3 and preserves the existing stores and dat
 
   const upgraded = tab(factory, 3);
   try {
-    const v3 = await upgraded.db();
+    const v3 = await rawDb(upgraded);
     expect([...v3.objectStoreNames].toSorted()).toEqual(
       [...names, STORES.permissionLog].toSorted(),
     );
@@ -126,10 +131,10 @@ it("preserves v3 secrets and permission log when adding the two v4 stores", asyn
   try {
     await writeShare(old, hex(1), bytes(1, 2));
     await saveDeviceKey(old, hex(2), bytes(3, 4));
-    await commit(old, [STORES.permissionLog], (tx) => {
+    await rawCommit(old, [STORES.permissionLog], (tx) => {
       tx.objectStore(STORES.permissionLog).put(log, logKey);
     });
-    const db = await current.db();
+    const db = await rawDb(current);
     expect(db.version).toBe(4);
     expect([...db.objectStoreNames].toSorted()).toEqual(Object.values(STORES).toSorted());
     const inbox = db.transaction(STORES.approvalMailbox).objectStore(STORES.approvalMailbox);

@@ -46,7 +46,6 @@ export function sanitizeHost(raw: unknown): string | null {
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.hash !== "") {
     return null;
   }
-  // eslint-disable-next-line no-control-regex
   if (url.hostname === "" || !/^[\u0021-\u007E]+$/u.test(url.hostname)) return null;
   return url.port === "" ? url.hostname : `${url.hostname}:${url.port}`;
 }

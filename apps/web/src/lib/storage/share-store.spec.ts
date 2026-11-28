@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { transact, type DbSource } from "./db.ts";
+import { write } from "./db.ts";
 import { STORES } from "./schema.ts";
 import {
   createShareStore,
@@ -11,7 +11,16 @@ import {
   ShareSlotOccupiedError,
   writeShare,
 } from "./share-store.ts";
-import { bytes, freshFactory, hex, rawPut, tab, withPatchedStore } from "./test-support.ts";
+import {
+  mockConnection,
+  rawDb,
+  bytes,
+  freshFactory,
+  hex,
+  rawPut,
+  tab,
+  withPatchedStore,
+} from "./test-support.ts";
 
 const PAIR = hex(0xab);
 const OTHER_PAIR = hex(0xcd);
@@ -38,7 +47,7 @@ describe("JsShareStore: write and read", () => {
 
   it("reads in a new transaction and writes in a strict-durability readwrite one", async () => {
     const connection = tab(freshFactory());
-    const db = await connection.db();
+    const db = await rawDb(connection);
     const spy = vi.spyOn(db, "transaction");
     await writeShare(connection, PAIR, bytes(1));
     await readShare(connection, PAIR);
@@ -118,7 +127,7 @@ describe("compare-and-delete of leftovers", () => {
   it("deletes only when the slot still holds the inspected bytes, in one readwrite transaction", async () => {
     const connection = tab(freshFactory());
     await writeShare(connection, PAIR, bytes(7, 7));
-    const db = await connection.db();
+    const db = await rawDb(connection);
     const spy = vi.spyOn(db, "transaction");
     expect(await deleteRemnantIfUnchanged(connection, PAIR, bytes(7, 7))).toBe(true);
     expect(spy).toHaveBeenCalledTimes(1);
@@ -206,11 +215,9 @@ describe("quota errors are rejections (a real full disk is not reproducible here
       objectStore: () => ({}),
     });
     const stubDb = { transaction: () => stubTx };
-    const source: DbSource = {
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a stub transaction
-      db: () => Promise.resolve(stubDb as unknown as IDBDatabase),
-    };
-    const pending = transact(source, [STORES.shares], "readwrite", null, () => {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a stub transaction
+    const source = mockConnection(() => Promise.resolve(stubDb as unknown as IDBDatabase));
+    const pending = write(source, "share", null, () => {
       queueMicrotask(() => {
         stubTx.dispatchEvent(new Event("abort"));
       });

@@ -11,14 +11,15 @@ import type { ApprovalPending } from "../sync/shared-types.ts";
 import { approvalKey, emptySharedState } from "../sync/shared-state.ts";
 import { displayHash } from "../sync/shared-wire.ts";
 import { STORES } from "../storage/index.ts";
-import { commit } from "../storage/db.ts";
-import { freshFactory, hex, tab } from "../storage/test-support.ts";
+import { rawCommit, freshFactory, hex, tab } from "../storage/test-support.ts";
 import { SharedLocks } from "./handoff-e2e-locks.ts";
-import { SharedMailbox, clearSharedMailboxIn } from "./shared-mailbox.ts";
+import { SharedMailbox } from "./shared-mailbox.ts";
+import { clearSharedMailboxIn } from "../storage/shared-mailbox.ts";
 import { SharedWorker } from "./shared-worker.ts";
 import { approvalDelivery } from "./approval-delivery.ts";
 import { NotificationCleanup } from "./notification-cleanup.ts";
-import { NotificationMailbox, recordCleanup } from "./notification-mailbox.ts";
+import { NotificationMailbox } from "./notification-mailbox.ts";
+import { recordCleanup } from "../storage/notification-mailbox.ts";
 import { jobLockName } from "../ui/confirm-contract.ts";
 import { jobNotice, jobTag, NOTICE_ASK, NOTICE_SHARED_JOB, type NoticeSpec } from "./notice.ts";
 
@@ -608,7 +609,7 @@ test.each(["time", "fence"])(
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       await notifier.show(older);
-      await commit(r.db, [STORES.approvalMailbox], (tx) => {
+      await rawCommit(r.db, [STORES.approvalMailbox], (tx) => {
         recordCleanup(tx, { account, job }, 1);
       });
       if (guard === "time") vi.setSystemTime(Date.now() + 1);
@@ -737,7 +738,7 @@ test("N2: terminal cleanup closes the fallback and preserves an automatic result
   const sw = r.make(notifier);
   const tag = jobTag(account, job);
   const eventId = hex(7);
-  await commit(r.db, [STORES.meta], (tx) => {
+  await rawCommit(r.db, [STORES.meta], (tx) => {
     tx.objectStore(STORES.meta).put({ automatic: true }, "notification_settings");
   });
   r.inspect.mockResolvedValueOnce({ job_id: job, state: "open", session_applied: false });
@@ -769,7 +770,7 @@ test("N2: terminal cleanup closes the fallback and preserves an automatic result
 
 test("a tick retries a failed approval display and uses generic text when details are off", async () => {
   const r = rig();
-  await commit(r.db, [STORES.meta], (tx) => {
+  await rawCommit(r.db, [STORES.meta], (tx) => {
     tx.objectStore(STORES.meta).put({ details: false }, "notification_settings");
   });
   r.show.mockRejectedValueOnce(new Error("unavailable"));
@@ -850,7 +851,7 @@ test.each([
   async ({ enabled, details, sameEvent, body }) => {
     const r = rig();
     const eventId = hex(7);
-    await commit(r.db, [STORES.meta], (tx) => {
+    await rawCommit(r.db, [STORES.meta], (tx) => {
       tx.objectStore(STORES.meta).put({ automatic: enabled, details }, "notification_settings");
     });
     r.inspect.mockResolvedValueOnce({ job_id: job, state: "open", session_applied: false });
@@ -1027,7 +1028,7 @@ test("U12: verified revocation deletes one device's projection in the same trans
   await r.mailbox.project(account, device, wait, pending, undefined, stop);
   await r.mailbox.project(account, other, wait, pending, undefined, stop);
   const origin = "https://rime.example";
-  await commit(r.db, [STORES.approvalMailbox, STORES.permissionLog], (tx) => {
+  await rawCommit(r.db, [STORES.approvalMailbox, STORES.permissionLog], (tx) => {
     clearSharedMailboxIn(tx, account, device);
     tx.objectStore(STORES.permissionLog).put(true, [origin, account, device, "revoked"]);
   });

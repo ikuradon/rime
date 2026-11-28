@@ -1,3 +1,5 @@
+import { hasIndexedDb } from "../storage/connection.ts";
+
 /**
  * Rime が前提にしているブラウザ機能の一覧（唯一の場所）。足りなければ先へ進まない。
  * 最低は iOS / iPadOS 17.4（Safari 17.4）。理由: Promise.withResolvers・AbortSignal.any は
@@ -87,7 +89,7 @@ export const REQUIREMENTS: readonly Requirement[] = [
     id: "IndexedDB",
     where: "storage/db.ts, storage/connection.ts",
     scopes: ["page", "worker"],
-    has: (g) => fn(member(g["indexedDB"], "open")),
+    has: hasIndexedDb,
   },
   {
     id: "Web Locks",

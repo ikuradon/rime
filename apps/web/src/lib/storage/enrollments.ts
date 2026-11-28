@@ -1,5 +1,5 @@
 import { assertBytes, assertHex32, copyBytes } from "./bytes.ts";
-import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { commit, onSuccess, transact, write, type DbSource } from "./db.ts";
 import { isEnrollmentRecord, row } from "./records.ts";
 import { STORES, type EnrollmentRecord } from "./schema.ts";
 
@@ -34,27 +34,21 @@ export async function saveEnrollmentContribution(
     envelope: null,
     createdAt: Date.now(),
   };
-  const stored = await transact<EnrollmentRecord>(
-    source,
-    [STORES.enrollments],
-    "readwrite",
-    fresh,
-    (tx, done, fail) => {
-      const store = tx.objectStore(STORES.enrollments);
-      onSuccess(store.get(enrollmentId), (value) => {
-        try {
-          const existing = row(value, isEnrollmentRecord, "enrollment");
-          if (existing === undefined) {
-            store.put(fresh, enrollmentId);
-          } else {
-            done(existing);
-          }
-        } catch (error) {
-          fail(error);
+  const stored = await write<EnrollmentRecord>(source, "enrollment", fresh, (tx, done, fail) => {
+    const store = tx.objectStore(STORES.enrollments);
+    onSuccess(store.get(enrollmentId), (value) => {
+      try {
+        const existing = row(value, isEnrollmentRecord, "enrollment");
+        if (existing === undefined) {
+          store.put(fresh, enrollmentId);
+        } else {
+          done(existing);
         }
-      });
-    },
-  );
+      } catch (error) {
+        fail(error);
+      }
+    });
+  });
   return clone(stored);
 }
 
@@ -70,29 +64,23 @@ export async function saveEnrollmentEnvelope(
   assertHex32(enrollmentId, "enrollment id");
   assertBytes(envelope, "envelope");
   const own = copyBytes(envelope);
-  const stored = await transact<Uint8Array>(
-    source,
-    [STORES.enrollments],
-    "readwrite",
-    own,
-    (tx, done, fail) => {
-      const store = tx.objectStore(STORES.enrollments);
-      onSuccess(store.get(enrollmentId), (value) => {
-        try {
-          const existing = row(value, isEnrollmentRecord, "enrollment");
-          if (existing === undefined) {
-            fail(new Error("no such enrollment"));
-          } else if (existing.envelope === null) {
-            store.put({ ...existing, envelope: own }, enrollmentId);
-          } else {
-            done(existing.envelope);
-          }
-        } catch (error) {
-          fail(error);
+  const stored = await write<Uint8Array>(source, "enrollment", own, (tx, done, fail) => {
+    const store = tx.objectStore(STORES.enrollments);
+    onSuccess(store.get(enrollmentId), (value) => {
+      try {
+        const existing = row(value, isEnrollmentRecord, "enrollment");
+        if (existing === undefined) {
+          fail(new Error("no such enrollment"));
+        } else if (existing.envelope === null) {
+          store.put({ ...existing, envelope: own }, enrollmentId);
+        } else {
+          done(existing.envelope);
         }
-      });
-    },
-  );
+      } catch (error) {
+        fail(error);
+      }
+    });
+  });
   return copyBytes(stored);
 }
 
@@ -122,7 +110,7 @@ export async function loadEnrollment(
 /** Discards the contribution when the enrollment ends (done or cancelled). */
 export async function deleteEnrollment(source: DbSource, enrollmentId: string): Promise<void> {
   assertHex32(enrollmentId, "enrollment id");
-  await commit(source, [STORES.enrollments], (tx) => {
+  await commit(source, "enrollment", (tx) => {
     tx.objectStore(STORES.enrollments).delete(enrollmentId);
   });
 }

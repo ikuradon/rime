@@ -1,4 +1,4 @@
-import type { DbSource } from "../storage/db.ts";
+import type { DbSource } from "../storage/index.ts";
 import { ApprovalMailbox, type ApprovalIds } from "../worker/approval-mailbox.ts";
 import type { ApprovalMessage } from "./confirm-contract.ts";
 import type { ConfirmDeps } from "./confirm-types.ts";

@@ -20,4 +20,4 @@ export type {
 export { openPermissionLog, type PermissionLogOptions } from "./log.ts";
 export type { SyncWasm } from "./wasm.ts";
 
-export { forgetPermissionLog, forgetPermissionLogIn, type PermissionLogScope } from "./store.ts";
+export { forgetPermissionLog, type PermissionLogScope } from "./store.ts";

@@ -1,5 +1,5 @@
 import { expect, test } from "vite-plus/test";
-import { freshFactory, hex, tab } from "../storage/test-support.ts";
+import { mockConnection, freshFactory, hex, tab } from "../storage/test-support.ts";
 import { reserveLocalSignature } from "./auto-sign.ts";
 import { burstWarning, validSelection } from "./shared-proposal.ts";
 
@@ -56,7 +56,7 @@ test("11 concurrent attempts across two SW connections consume exactly ten durab
 });
 
 test("an unavailable database cannot authorize an automatic signature and burst approval stays once-only", async () => {
-  const db = { db: () => Promise.reject(new Error("blocked")) };
+  const db = mockConnection(() => Promise.reject(new Error("blocked")));
   expect(
     await reserveLocalSignature(db, partition, { client, eventKind: 1, job: hex(80) }, 500),
   ).toBe(false);
