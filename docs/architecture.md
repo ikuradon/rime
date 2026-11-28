@@ -2269,6 +2269,8 @@ U20 の履歴は再公開を確定した追随の outcome の応答 ID と追随
 - `connect` の第 4 引数の JSON と `nostrconnect://` の `name`・`url`・`image` は、申告したアプリの C は分かっても
   名称・サイト・画像の所有は検証できない。同じ無害化処理を通し、`{ name: string | null, host: string | null }` にする。
   JSON は UTF-8 2 KiB までのオブジェクト、認識する値は文字列だけ。URI 側は同じ項目の複数指定を欠落として扱う。
+  URI は一意なトップレベルの `name`・`url`・`perms` を優先し、指定がない項目は一意な `metadata` の
+  JSON から補う。トップレベルで重複する項目は JSON で補わない。`perms` は申告の表示にだけ使う。
   名前は NFC、制御文字・bidi 制御文字・改行を除去し、空白をまとめて前後を除き、最大 64 Unicode スカラーに切る。
   URL は 512 バイトまでの絶対 HTTPS URL で、ユーザー情報・フラグメントが無いときに ASCII ホストと実効ポートを採る。
   URL は文字列表示のみ。画像フィールドは描画・取得・永続化せず、Rime の既定アイコンを使う。
@@ -2287,7 +2289,8 @@ U20 の履歴は再公開を確定した追随の outcome の応答 ID と追随
   タップで outbound を重複発行しない。読み取り完了・中止・画面離脱でカメラを止め、未許可・機器なし・ロックからの
   復帰で読み取りが失敗した場合は貼り付けへ案内する。画像・URI・secret を記録しない。
   **実装の状況（I5）。** `lib/ui/client-meta.ts` が申告値を `{ name, host }` に無害化し（NFC、制御・bidi・改行の除去、
-  64 スカラー、512 バイトの HTTPS URL のホストと実効ポート、複数指定は欠落、`image` は読まない）、
+  64 スカラー、512 バイトの HTTPS URL のホストと実効ポート、`image` は読まない）。
+  `lib/signer/outbound.ts` が URI のトップレベルと `metadata` JSON から処理する申告値を選ぶ。
   `UnverifiedClient.svelte` が「未検証」を付けてテキストノードとして描画する。接続画面は貼り付けと QR で同じ
   `ConnectPreview` を出し、承認するまで outbound を始めない。テンプレートの欄は I3b で足す。
 - **bunker URI を貼る流れ**。Rime で既存の `bunker://` を発行してコピーし、Nostr アプリの接続欄に貼り付ける。
@@ -2640,10 +2643,11 @@ sequenceDiagram
   HUB->>EX: EVENT
 ```
 
-- 内蔵 Relay は kind 24133 だけを受け付け、保存せずライブ配信だけをする（PR #3、`docs/relay.md`）。クライアントは
+- 内蔵 Relay は kind 24133 だけを受け付け、NIP-42 AUTH なしでライブ配信する（PR #3、`docs/relay.md`）。クライアントは
   要求を送る前に応答を購読するので足りる。`relay_url` は `ServerInfo` に出し、bunker URI の既定の Relay にする。
 - 外部 Relay にもつなぐ: bunker URI に外部 Relay を含めた場合や、`switch_relays` で端末が一覧を返した場合。一覧は端末が
-  決めて（`SessionUpdate`）、ジョブ経路が `watch` に反映する。
+  決めて（`SessionUpdate`）、ジョブ経路が `watch` に反映する。既定の外部 Relay は空。接続を繰り返し
+  失敗した場合は、外部接続プールが上限 5 分の指数バックオフとジッタで再試行する（`docs/relay.md`）。
 - 内蔵 Relay・外部 Relay どちらから来たかで処理は変えない（応答の宛先の既定にだけ使う）。
 - PR #3（内蔵 Relay、main にマージ済み）との関係: `ports.rs` は #3 の型に合わせた（`Inbox` = #3 の `RelayRequest` の
   キュー、`SignerKeys` と `RelayRequest` を再公開、イベントと鍵は `nostr` の型）。U6 は `RelayHub` の実装の中で、

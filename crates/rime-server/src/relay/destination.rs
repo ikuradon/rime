@@ -254,6 +254,14 @@ pub(super) fn normalize_url(input: &str) -> Option<String> {
 mod tests {
   use super::*;
 
+  #[test]
+  fn unset_external_relay_configuration_allows_no_destinations() {
+    let policy = RelayDestinationPolicy::new([""], false);
+    assert!(policy.allow.is_empty());
+    assert!(!policy.public);
+    assert!(policy.loopback_ca.is_none());
+  }
+
   #[tokio::test]
   async fn development_root_is_opt_in_and_rejects_mixed_dns_answers() {
     let url = "wss://localhost:8443/relay";

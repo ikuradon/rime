@@ -2,6 +2,7 @@ import type { OutboundJob } from "@rime/api-types";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import type { PermissionLog } from "../sync/index.ts";
+import { clientMetadataFields, toMeta } from "../ui/client-meta.ts";
 import { complete, withConversation, type ConversationContext } from "./conversation.ts";
 import type { PushResult } from "./index.ts";
 import { consistentEnvelope, hex32, type Jobs } from "./jobs.ts";
@@ -95,7 +96,20 @@ export function parseUri(uri: string) {
     throw new ApiFailure("invalid_request");
   }
 
-  return { client, secret, relays };
+  const metadata = target.searchParams.getAll("metadata");
+  const fields = clientMetadataFields(metadata.length === 1 ? metadata[0] : null);
+  const claim = (key: string): string | null => {
+    const values = target.searchParams.getAll(key);
+    const value = values.length === 0 ? fields[key] : values.length === 1 ? values[0] : null;
+    return typeof value === "string" && value.isWellFormed() ? value : null;
+  };
+  return {
+    client,
+    secret,
+    relays,
+    meta: toMeta(claim("name"), claim("url")),
+    requestedPermissions: claim("perms"),
+  };
 }
 
 async function recordApproval(

@@ -86,6 +86,7 @@ function forwardTls(key: Buffer, cert: Buffer, port: () => number) {
   return {
     server,
     subscriptions: () => subscriptions,
+    connections: () => connections.size,
     destroy() {
       for (const socket of connections) socket.destroy();
       server.close();
@@ -287,12 +288,22 @@ export async function launchSignerFixture(
     const { key, cert, ca } = await certs(directory);
     const caFile = join(directory, "ca.pem");
     const caDer = join(directory, "ca.der");
-    const externalPort = await launch(children, { RIME_ADDR: `${localhost}:0`, NO_COLOR: "1" });
-    const externalTls = forwardTls(key, cert, () => externalPort);
-    stops.push(() => {
-      externalTls.destroy();
-    });
-    const external = secureOrigin(await listen(externalTls.server));
+    const externalRelay = async () => {
+      const port = await launch(children, { RIME_ADDR: `${localhost}:0`, NO_COLOR: "1" });
+      const tls = forwardTls(key, cert, () => port);
+      stops.push(() => {
+        tls.destroy();
+      });
+      return {
+        url: secureOrigin(await listen(tls.server)),
+        subscriptions: tls.subscriptions,
+        connections: tls.connections,
+      };
+    };
+    const external = await externalRelay();
+    // Give the outbound cases a route with no watches owned by earlier cases.
+    const outbound = await externalRelay();
+    const switched = await externalRelay();
     let apiPort = 0;
     const builtinTls = forwardTls(key, cert, () => apiPort);
     stops.push(() => {
@@ -307,7 +318,7 @@ export async function launchSignerFixture(
       RIME_PUSH_DEV_LOOPBACK_CA_FILE: caDer,
       ...(loopbackRelayCa
         ? { RIME_RELAY_DEV_LOOPBACK_CA_FILE: caDer }
-        : { RIME_RELAY_ALLOW: new URL(external).host }),
+        : { RIME_RELAY_ALLOW: new URL(external.url).host }),
     });
     stops.push(() => server.close());
     apiPort = Number(new URL(server.address).port);
@@ -324,10 +335,11 @@ export async function launchSignerFixture(
       wasm,
       push,
       builtin,
-      external,
+      external: external.url,
+      outbound,
+      switched: switched.url,
       ca,
       caFile,
-      subscriptions: externalTls.subscriptions,
     };
   } catch (error) {
     await close();

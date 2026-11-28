@@ -62,11 +62,13 @@ fn request(peer: &Keys, signer: &Keys, timestamp: Timestamp, content: &str) -> E
 }
 
 #[tokio::test]
-async fn rust_nostr_delivers_only_live_matching_verified_events() {
+async fn rust_nostr_delivers_only_live_matching_verified_events_without_auth() {
   let (url, server) = start(rime_server::router()).await;
   let peer = Keys::generate();
   let signer = Keys::generate();
   let now = Timestamp::now();
+  // Both Relay clients have no connection signer. REQ and EVENT must succeed
+  // without a NIP-42 AUTH exchange, independently of the event signature.
   let publisher = connect(url.clone()).await;
   let subscriber = connect(url).await;
   let mut messages = subscriber.notifications();

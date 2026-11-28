@@ -2,7 +2,6 @@
 import { describe, expect, test } from "vite-plus/test";
 import {
   metaFromJson,
-  metaFromParams,
   NO_META,
   sanitizeHost,
   sanitizeName,
@@ -132,18 +131,6 @@ describe("metaFromJson", () => {
       name: "Ok",
       host: null,
     });
-  });
-});
-
-describe("metaFromParams", () => {
-  test("a repeated name or url counts as missing", () => {
-    const params = new URLSearchParams("name=A&name=B&url=https%3A%2F%2Fa.example");
-    expect(metaFromParams(params)).toEqual({ name: null, host: "a.example" });
-  });
-
-  test("never reads the image field", () => {
-    const params = new URLSearchParams("image=https%3A%2F%2Fa.example%2Fi.png");
-    expect(metaFromParams(params)).toEqual(NO_META);
   });
 });
 

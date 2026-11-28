@@ -28,7 +28,8 @@ async fn main() -> Result<()> {
   let user = PublicKey::from_hex(&args.next().context("missing A public key")?)?;
   let keys = Keys::generate();
   if case == "outbound" {
-    return rust_nostrconnect_uri(&input, user, keys).await;
+    let expected = RelayUrl::parse(&args.next().context("missing expected relay")?)?;
+    return rust_nostrconnect_uri(&input, expected, user, keys).await;
   }
   let uri = NostrConnectUri::parse(input)?;
   if case == "reconnect" {
@@ -141,16 +142,41 @@ async fn rust_nip44_round_trip(signer: &NostrConnect, user: PublicKey) -> Result
   Ok(())
 }
 
-async fn rust_nostrconnect_uri(relay: &str, user: PublicKey, keys: Keys) -> Result<()> {
-  let relays = [RelayUrl::parse(relay)?];
+async fn rust_nostrconnect_uri(
+  relay: &str,
+  expected: RelayUrl,
+  user: PublicKey,
+  keys: Keys,
+) -> Result<()> {
+  let relay = RelayUrl::parse(relay)?;
+  let relays = [relay.clone()];
   let secret = Keys::generate().public_key().to_hex();
   let uri = NostrConnectUri::client_with_secret(keys.public_key(), relays, "rime-e2e", secret);
   writeln!(io::stdout(), "{uri}")?;
-  let signer = NostrConnect::new(uri, keys, WAIT, None)?;
+  let signer = NostrConnect::new(uri, keys.clone(), WAIT, None)?;
   let bunker = signer.bunker_uri().await?;
-  ensure!(bunker.remote_signer_public_key().is_some());
-  ensure!(signer.get_public_key_async().await? == user);
+  let signer_key = *bunker
+    .remote_signer_public_key()
+    .context("missing B public key")?;
+  // nostr-connect has no switch_relays API. Use the SDK RPC transport, then
+  // bootstrap on only the returned relay with a client-originated connect.
+  let response = rpc(&keys, signer_key, &relay, "switch_relays").await?;
+  let relays: Vec<RelayUrl> = serde_json::from_str(&response)?;
+  ensure!(relays == [expected]);
   signer.shutdown().await;
+  let switched = NostrConnect::new(
+    NostrConnectUri::Bunker {
+      remote_signer_public_key: signer_key,
+      relays,
+      secret: None,
+    },
+    keys,
+    WAIT,
+    None,
+  )?;
+  let actual = switched.get_public_key_async().await;
+  switched.shutdown().await;
+  ensure!(actual? == user);
   Ok(())
 }
 

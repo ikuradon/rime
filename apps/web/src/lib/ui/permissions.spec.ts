@@ -51,9 +51,34 @@ describe("requested permissions", () => {
   });
 });
 
-describe("nostrconnect:// preview", () => {
-  const client = "ab".repeat(32);
+const client = "ab".repeat(32);
+const base = `nostrconnect://${client}?relay=wss%3A%2F%2Frelay.example&secret=s`;
 
+test("explicit empty claims suppress metadata fallback for name, URL and permissions", () => {
+  const metadata = encodeURIComponent(
+    JSON.stringify({ name: "App", url: "https://app.example", perms: "sign_event:1" }),
+  );
+  expect(readNostrConnect(`${base}&metadata=${metadata}&name=&url=&perms=`)).toMatchObject({
+    meta: { name: null, host: null },
+    requested: { methods: [], kinds: [] },
+  });
+});
+
+test("drops isolated surrogates in URI metadata while retaining a valid host", () => {
+  const metadata = encodeURIComponent(
+    JSON.stringify({
+      name: "\uD800",
+      url: "https://app.example/path",
+      perms: "sign_event:1,nip44_encrypt:\uDC00",
+    }),
+  );
+  expect(readNostrConnect(`${base}&metadata=${metadata}`)).toMatchObject({
+    meta: { name: null, host: "app.example" },
+    requested: { methods: [], kinds: [] },
+  });
+});
+
+describe("nostrconnect:// preview", () => {
   test("shows the self-declared name and requested permissions", () => {
     const uri = `nostrconnect://${client}?relay=wss%3A%2F%2Frelay.example&secret=s&name=App&perms=sign_event%3A1`;
     expect(readNostrConnect(uri)).toMatchObject({
@@ -74,12 +99,55 @@ describe("nostrconnect:// preview", () => {
     ["sign_event", [{ from: 0, to: 65535 }]],
     ["sign_event:42424", [{ from: 42424, to: 42424 }]],
   ] as const)("legacy preview displays %s and the session-control methods", (sign, kinds) => {
-    const relays = "relay=wss%3A%2F%2Frelay.example";
     const perms = encodeURIComponent(`${sign},get_public_key,switch_relays`);
-    const preview = readNostrConnect(`nostrconnect://${client}?${relays}&secret=s&perms=${perms}`);
+    const preview = readNostrConnect(`${base}&perms=${perms}`);
     expect(preview?.requested).toEqual({
       methods: ["sign_event", "get_public_key", "switch_relays"],
       kinds,
     });
   });
+});
+
+describe("nostrconnect:// metadata", () => {
+  test("sanitizes metadata JSON and takes unique top-level claims first", () => {
+    const metadata = encodeURIComponent(
+      JSON.stringify({
+        name: "JSON name",
+        url: "https://json.example:8443/path?value=private",
+        image: "https://json.example/icon.png",
+        perms: "sign_event:7",
+      }),
+    );
+    const top = new URLSearchParams({ name: " A\u202Epp ", image: "https://top.example/a.png" });
+    expect(readNostrConnect(`${base}&metadata=${metadata}&${top}`)).toEqual({
+      client,
+      relays: ["wss://relay.example"],
+      meta: { name: "App", host: "json.example:8443" },
+      requested: { methods: ["sign_event"], kinds: [{ from: 7, to: 7 }] },
+    });
+    expect(
+      readNostrConnect(`${base}&metadata=${metadata}&url=https://top.example/&perms=nip44_encrypt`),
+    ).toMatchObject({
+      meta: { name: "JSON name", host: "top.example" },
+      requested: { methods: ["nip44_encrypt"], kinds: [] },
+    });
+    expect(
+      readNostrConnect(`${base}&metadata=${metadata}&name=A&name=B&perms=x&perms=y`),
+    ).toMatchObject({
+      meta: { name: null, host: "json.example:8443" },
+      requested: { methods: [], kinds: [] },
+    });
+  });
+
+  test.each(["{", "[]", '{"name":3}', JSON.stringify({ name: "x".repeat(2048) })])(
+    "keeps core connection fields when metadata is invalid",
+    (value) => {
+      expect(readNostrConnect(`${base}&metadata=${encodeURIComponent(value)}`)).toEqual({
+        client,
+        relays: ["wss://relay.example"],
+        meta: { name: null, host: null },
+        requested: { methods: [], kinds: [] },
+      });
+    },
+  );
 });

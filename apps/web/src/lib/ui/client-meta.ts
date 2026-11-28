@@ -57,25 +57,21 @@ export function toMeta(name: unknown, url: unknown): ClientMeta {
 
 /** `connect` の第 4 引数（UTF-8 2 KiB までの JSON オブジェクト）。認識する値は文字列だけ。 */
 export function metaFromJson(text: unknown): ClientMeta {
-  if (typeof text !== "string" || encoder.encode(text).length > MAX_JSON_BYTES) return NO_META;
+  const fields = clientMetadataFields(text);
+  return toMeta(fields["name"], fields["url"]);
+}
+
+/** Only bounded JSON objects can supply client claims. */
+export function clientMetadataFields(text: unknown): Record<string, unknown> {
+  if (typeof text !== "string" || encoder.encode(text).length > MAX_JSON_BYTES) return {};
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
-    return NO_META;
+    return {};
   }
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return NO_META;
-  const record: Record<string, unknown> = Object.fromEntries(Object.entries(value));
-  return toMeta(record["name"], record["url"]);
-}
-
-/** `nostrconnect://` の query。同じ項目が複数あれば欠落として扱う。`image` は見ない。 */
-export function metaFromParams(params: URLSearchParams): ClientMeta {
-  const single = (key: string): string | null => {
-    const all = params.getAll(key);
-    return all.length === 1 ? (all[0] ?? null) : null;
-  };
-  return toMeta(single("name"), single("url"));
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value));
 }
 
 /** C の短縮鍵（先頭と末尾）。完全な鍵は別に展開して照合させる。 */

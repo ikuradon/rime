@@ -743,6 +743,79 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       expect((await current(d1.log)).clients.get(who)).toEqual(grants);
       expect((await current(d1.log)).secrets.has(fresh)).toBe(true);
 
+      const waitingClient = BunkerSigner.fromBunker(
+        secret,
+        { pubkey: signerKey, secret: null, relays: [fixture.builtin] },
+        { pool, timeout: 60_000 },
+      );
+      const outgoing = vi.spyOn(pool, "publish");
+      try {
+        const rpc = (index: number) => {
+          const event = outgoing.mock.calls[index]?.[1];
+          if (event === undefined) throw new Error("Missing client RPC");
+          const key = nip44.utils.getConversationKey(secret, signerKey);
+          const request: unknown = JSON.parse(nip44.decrypt(event.content, key));
+          if (!isRecord(request) || typeof request["id"] !== "string") {
+            throw new Error("Missing client request ID");
+          }
+          return request["id"];
+        };
+        const draft = {
+          kind: 1,
+          created_at: pageApi.now(),
+          content: "Approved after the client stopped waiting",
+          tags: [],
+        };
+        const seen = new Set(arrivals.keys());
+        const newJob = () => [...arrivals.keys()].find((id) => !seen.has(id));
+        const timedOut = waitingClient.signEvent(draft).then(
+          () => null,
+          (error: unknown) => error,
+        );
+        await expect.poll(newJob, { timeout: 8_000 }).toBeDefined();
+        const original = newJob();
+        if (original === undefined) throw new Error("Missing signing job");
+        await arrivals.get(original)?.operation;
+        expect(await jobs.outcome(original)).toMatchObject({ state: "awaiting_approval" });
+        expect(await timedOut).toMatchObject({
+          message: 'nostr-tools/nip46: timeout after 60000ms waiting for "sign_event"',
+        });
+        expect(await jobs.outcome(original)).toMatchObject({ state: "awaiting_approval" });
+
+        const form = await d1Box.read(approvalIds(original));
+        if (form === undefined) throw new Error("Missing late approval form");
+        const approvedAt = pageApi.now();
+        expect(await d1Box.submit(form, { action: "once" }, approvedAt)).toBe(true);
+        await worker.resume(d1.account, original);
+        const outcome = await jobs.outcome(original);
+        expect(outcome.state).toBe("completed");
+        expect(outcome.response_event_id).toMatch(/^[a-f0-9]{64}$/u);
+
+        const repeated = await inbound(rpc(0), "sign_event", [JSON.stringify(draft)]);
+        expect(replayReplies.get(`/v1/jobs/${repeated}/steps`)).toMatchObject({
+          step: "republished",
+          event_id: outcome.response_event_id,
+        });
+        const result = await waitingClient.signEvent(draft);
+        expect(result).toMatchObject({ ...draft, pubkey: userKey });
+        // Original, same-ID replay, then the new client RPC.
+        const retryId = rpc(2);
+        expect(retryId).not.toBe(rpc(0));
+        const settled = await current(d1.log);
+        const choice = [...(settled.shared?.choices.values() ?? [])].find(
+          ({ record }) => record.jobId === original,
+        );
+        if (choice === undefined) throw new Error("Missing choice for the original job");
+        const retryDecision = settled.currentRequest(who, retryId)?.original;
+        expect(retryDecision?.onceSource).toMatchObject({
+          jobId: original,
+          expiresAt: choice.createdAt + 300,
+        });
+      } finally {
+        outgoing.mockRestore();
+        await waitingClient.close();
+      }
+
       const rustUri = new URL(`bunker://${signerKey}`);
       rustUri.searchParams.append("relay", fixture.builtin);
       rustUri.searchParams.set("secret", await issueSecret());
@@ -1003,7 +1076,7 @@ async function verifyBurst({
 test.skipIf(!e2eEnabled)(
   "G1 U1–U7 U9–U11 U15–U17 U19 U20: shared approval, template intersection and burst retries",
   () => sharedFlow(false),
-  90_000,
+  165_000,
 );
 
 test.skipIf(!e2eEnabled)(

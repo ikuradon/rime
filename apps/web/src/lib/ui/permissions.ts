@@ -1,5 +1,5 @@
 import { parseUri } from "../signer/outbound.ts";
-import { metaFromParams, type ClientMeta } from "./client-meta.ts";
+import type { ClientMeta } from "./client-meta.ts";
 import type { Nip46Method, Permissions } from "../policy/index.ts";
 
 /** 画面で選べるメソッド（connect・logout・ping は常に許されるか、権限の対象外）。 */
@@ -118,13 +118,12 @@ export interface NostrConnectInfo {
 export function readNostrConnect(uri: string): NostrConnectInfo | null {
   try {
     if (uri.length > 4096) return null;
-    const { client, relays } = parseUri(uri);
-    const url = new URL(uri);
+    const { client, relays, meta, requestedPermissions } = parseUri(uri);
     return {
       client,
       relays,
-      meta: metaFromParams(url.searchParams),
-      requested: parseRequestedPermissions(url.searchParams.get("perms")),
+      meta,
+      requested: parseRequestedPermissions(requestedPermissions),
     };
   } catch {
     return null;

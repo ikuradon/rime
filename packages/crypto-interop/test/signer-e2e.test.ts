@@ -240,6 +240,7 @@ function sendNip46(
 
 class ReadyPool extends SimplePool {
   ready = Promise.withResolvers<void>();
+  synced = new Set<string>();
 
   override subscribe(...args: Parameters<SimplePool["subscribe"]>) {
     const [relays, filter, params] = args;
@@ -247,6 +248,7 @@ class ReadyPool extends SimplePool {
       ...params,
       oneose: () => {
         params.oneose?.();
+        for (const relay of relays) this.synced.add(relay);
         this.ready.resolve();
       },
     };
@@ -580,27 +582,49 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     }
   });
 
-  test("js_nostrconnect_uri", async () => {
+  test("nostr-tools switches relay immediately after nostrconnect and accepts a client connect", async () => {
     const secret = generateSecretKey();
+    const old = fixture.outbound;
+    const prior = old.subscriptions();
     const uri = createNostrConnectURI({
       clientPubkey: getPublicKey(secret),
-      relays: [fixture.external],
+      relays: [old.url],
       secret: opId(),
     });
     const readyPool = new ReadyPool();
-    const waiting = BunkerSigner.fromURI(secret, uri, {
-      pool: readyPool,
-      timeout: WAIT,
-      skipSwitchRelays: true,
-    });
+    const waiting = BunkerSigner.fromURI(
+      secret,
+      uri,
+      {
+        pool: readyPool,
+        timeout: WAIT,
+      },
+      WAIT,
+    );
+    void waiting.catch(() => {});
+    candidates = [fixture.switched];
     try {
       await readyPool.ready.promise;
       expect((await primary.connectOutbound(uri, permissions)).kind).toBe("completed");
       const client = await waiting;
-      expect(client.bp.pubkey).toBe(signerKey);
-      expect(await client.getPublicKey()).toBe(userKey);
-      await client.close();
+      try {
+        expect(client.bp.pubkey).toBe(signerKey);
+        await expect.poll(() => client.bp.relays, { timeout: 10_000 }).toEqual([fixture.switched]);
+        await expect
+          .poll(() => readyPool.synced.has(fixture.switched), { timeout: 5_000 })
+          .toBe(true);
+        // Client and server each received EOSE on the old relay. Once the
+        // client leaves, the server must also release its superseded watch.
+        expect(old.subscriptions()).toBeGreaterThanOrEqual(prior + 2);
+        readyPool.close([old.url]);
+        await expect.poll(old.connections, { timeout: 5_000 }).toBe(0);
+        expect(await client.getPublicKey()).toBe(userKey);
+        expect(await client.sendRequest("connect", [signerKey])).toBe("ack");
+      } finally {
+        await client.close();
+      }
     } finally {
+      candidates = [];
       readyPool.destroy();
     }
   }, 20_000);
@@ -639,16 +663,22 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     20_000,
   );
 
-  test("rust_nostrconnect_uri", async () => {
-    const prior = fixture.subscriptions();
-    const run = rustClient("outbound", fixture.external, userKey, fixture.caFile);
+  test("rust-nostr switches relay immediately after nostrconnect and reconnects on the returned relay", async () => {
+    const old = fixture.outbound;
+    const prior = old.subscriptions();
+    candidates = [fixture.switched];
+    const run = rustClient("outbound", old.url, userKey, fixture.caFile, fixture.switched);
+    void run.done.catch(() => {});
     try {
       const line = await run.firstLine;
-      await expect.poll(fixture.subscriptions, { timeout: 5_000 }).toBeGreaterThan(prior);
+      await expect.poll(old.subscriptions, { timeout: 5_000 }).toBeGreaterThan(prior);
       expect((await primary.connectOutbound(line, permissions)).kind).toBe("completed");
       expect(await run.done).toBe(true);
+      expect(old.subscriptions()).toBeGreaterThanOrEqual(prior + 2);
+      await expect.poll(old.connections, { timeout: 5_000 }).toBe(0);
     } finally {
       run.child.kill();
+      candidates = [];
     }
   }, 20_000);
 
