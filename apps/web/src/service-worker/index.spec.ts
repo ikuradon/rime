@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
+/* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
 import { jobTag } from "../lib/worker/notice.ts";
@@ -53,6 +53,9 @@ class FakeChannel {
   }
 }
 
+/** 試験が self から消す機能（なければ全部そろっている）。 */
+let removed: Record<string, unknown> = {};
+
 function install(): void {
   vi.stubGlobal("indexedDB", freshFactory());
   vi.stubGlobal("BroadcastChannel", FakeChannel);
@@ -63,6 +66,17 @@ function install(): void {
     },
   });
   vi.stubGlobal("self", {
+    Promise,
+    AbortSignal,
+    Array,
+    String,
+    structuredClone,
+    WebAssembly,
+    crypto,
+    indexedDB: globalThis.indexedDB,
+    BroadcastChannel: FakeChannel,
+    navigator: globalThis.navigator,
+    ...removed,
     location: { origin: "https://rime.example", href: "https://rime.example/sw.js" },
     addEventListener: (type: string, listener: Listener) => void listeners.set(type, listener),
     skipWaiting: () => Promise.resolve(),
@@ -123,6 +137,7 @@ beforeEach(async () => {
   windows = [];
   opener = () => Promise.resolve(null);
   openShared.mockClear();
+  removed = {};
   vi.resetModules();
   install();
   await import("./index.ts");
@@ -279,5 +294,104 @@ describe("service worker wiring", () => {
     expect(channels.get("rime-approval")?.posted).toEqual([released]);
     channels.get("rime-approval")?.listener?.({ data: { type: "approval.get", accountId, jobId } });
     expect(channels.get("rime-approval")?.posted).toEqual([released]);
+  });
+});
+
+describe("service worker without a required feature", () => {
+  const drops: [string, Record<string, unknown>][] = [
+    [
+      "Promise.withResolvers",
+      { Promise: Object.create(Promise, { withResolvers: { value: undefined } }) as unknown },
+    ],
+    ["AbortSignal.any", { AbortSignal: { timeout: () => 0 } }],
+    ["AbortSignal.timeout", { AbortSignal: { any: () => 0 } }],
+    ["IndexedDB", { indexedDB: undefined }],
+    ["BroadcastChannel", { BroadcastChannel: undefined }],
+    ["WebAssembly.instantiate", { WebAssembly: { Module: () => null, Instance: () => null } }],
+    ["WebAssembly.Module", { WebAssembly: { instantiate: () => null, Instance: () => null } }],
+    ["WebAssembly.Instance", { WebAssembly: { instantiate: () => null, Module: () => null } }],
+    ["structuredClone", { structuredClone: undefined }],
+    [
+      "crypto.subtle.digest",
+      { crypto: { subtle: {}, randomUUID: () => "x", getRandomValues: () => null } },
+    ],
+    [
+      "crypto.randomUUID",
+      { crypto: { subtle: { digest: () => null }, getRandomValues: () => null } },
+    ],
+    [
+      "crypto.getRandomValues",
+      { crypto: { subtle: { digest: () => null }, randomUUID: () => "x" } },
+    ],
+    ["Array.toSorted", { Array: { prototype: {} } }],
+    ["String.isWellFormed", { String: { prototype: {} } }],
+    [
+      "AbortSignal.throwIfAborted",
+      { AbortSignal: { any: () => 0, timeout: () => 0, prototype: {} } },
+    ],
+    ["indexedDB.open", { indexedDB: {} }],
+    ["locks.request", { navigator: { locks: {} } }],
+  ];
+
+  it.each(drops)("%s が無ければ、ジョブを処理せず一般の通知だけを出す", async (_name, gone) => {
+    listeners.clear();
+    shown.length = 0;
+    removed = gone;
+    vi.resetModules();
+    install();
+    await import("./index.ts");
+    expect([...listeners.keys()].toSorted()).toEqual([
+      "activate",
+      "install",
+      "notificationclick",
+      "push",
+    ]);
+    await Promise.all(
+      dispatch(
+        "push",
+        pushEvent({ type: "job", job_id: jobId, account_id: accountId, deadline: 9 }),
+      ),
+    );
+    expect(shown).toEqual([
+      {
+        title: "Rime",
+        options: {
+          body: "この iOS では使えません。iOS 17.4 以降に更新してください",
+          tag: "rime-unsupported",
+        },
+      },
+    ]);
+    expect(openShared).not.toHaveBeenCalled();
+  });
+
+  it("通知 API（showNotification）が無くても、push・クリックで同期の例外を出さず何も始めない", async () => {
+    listeners.clear();
+    shown.length = 0;
+    vi.resetModules();
+    install();
+    const self = globalThis.self as unknown as { registration: Record<string, unknown> };
+    self.registration = {};
+    await import("./index.ts");
+    expect(() => dispatch("push", pushEvent({ type: "job", job_id: jobId }))).not.toThrow();
+    await Promise.all(dispatch("push", pushEvent({ type: "job", job_id: jobId })));
+    expect(() =>
+      dispatch("notificationclick", { notification: { close: () => {} } }),
+    ).not.toThrow();
+    expect(shown).toEqual([]);
+    expect(openShared).not.toHaveBeenCalled();
+  });
+
+  it("別の機能だけが無く通知は出せるとき、続けて受けた push のすべてに一般通知を出す", async () => {
+    listeners.clear();
+    shown.length = 0;
+    removed = { structuredClone: undefined };
+    vi.resetModules();
+    install();
+    await import("./index.ts");
+    await Promise.all(
+      [0, 1, 2].flatMap(() => dispatch("push", pushEvent({ type: "sync", account_id: accountId }))),
+    );
+    expect(shown).toHaveLength(3);
+    expect(shown.every((n) => n.title === "Rime")).toBe(true);
   });
 });

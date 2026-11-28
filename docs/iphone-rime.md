@@ -175,7 +175,7 @@ curl -s -i --http1.1 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-We
 
 ### 4. iPhone: 追加・登録・通知
 
-1. iPhone（iOS 16.4 以降）の **Safari** で `$RIME_ORIGIN/` を開く（証明書が信頼されること。警告が出たら止める）。
+1. iPhone（iOS 17.4 以降。Rime が Safari 17.4 追加の `Promise.withResolvers`・`AbortSignal.any` を使うため。足りない iOS では「この iOS では使えません」の画面が出て先へ進めない）の **Safari** で `$RIME_ORIGIN/` を開く（証明書が信頼されること。警告が出たら止める）。
 2. 共有ボタン →「ホーム画面に追加」。**ホーム画面のアイコンから**開き直す（Safari のタブのままだと Push は使えない）。
 3. 登録: ホームの「はじめて使う」から **アカウントの登録**。**「新しい鍵を作る」**、端末の名前（例 `iphone`）、
    招待コードを入れて「登録する」。
