@@ -13,12 +13,13 @@
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
-  import { missingFeatures } from "../lib/platform/requirements.ts";
+  import { unsupportedReason } from "../lib/platform/requirements.ts";
   import type { LayoutProps } from "./$types";
 
   let { children }: LayoutProps = $props();
   // 必要な機能が足りない環境では、画面・登録・承認・SW の登録のどれも始めない。
-  const unsupported = missingFeatures(globalThis, "page").length > 0;
+  const reason = unsupportedReason(globalThis);
+  const unsupported = reason !== null;
   let approvalBanner = $state<{ count: number; query: string }>();
   let approvalWatcher: ReturnType<typeof watchSharedApprovals> | undefined;
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
@@ -107,7 +108,7 @@
 </script>
 
 {#if unsupported}
-  <Unsupported />
+  <Unsupported reason={reason ?? "version"} />
 {:else}
   <div class="shell">
     <header>
