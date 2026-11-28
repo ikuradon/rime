@@ -207,6 +207,23 @@ test("a late push restores a still-visible approval with the same tag and no ren
   });
 });
 
+test("G2: does not restore an approval that expires during the visibility check", async () => {
+  const r = rig();
+  const tag = jobTag(account, job);
+  const { notifier, displayed, current, shown } = notificationRig();
+  const sw = r.make(notifier);
+  await sw.tick(account);
+  current.mockResolvedValueOnce([...displayed.values()]).mockImplementationOnce(() => {
+    r.time(deadline);
+    return Promise.resolve([...displayed.values()]);
+  });
+  await sw.push(push);
+  expect(shown).toHaveLength(2);
+  expect(displayed.get(tag)?.data).not.toHaveProperty("approvalFence");
+  expect(await r.mailbox.read({ account, device, job })).toBeUndefined();
+  expect(await new NotificationMailbox(r.db).replacementFor({ account, job })).toBeUndefined();
+});
+
 function notificationRig() {
   const displayed = new Map<string, Awaited<ReturnType<NotificationCleanup["current"]>>[number]>();
   const shown: unknown[] = [];

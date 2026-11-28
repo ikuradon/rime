@@ -464,13 +464,7 @@ export class SharedWorker {
     const job = outcome.job_id;
     const ids = { account, job };
     const row = await this.mailbox.read({ account, device, job }, signal);
-    if (
-      row === undefined ||
-      row.phase !== "ready" ||
-      row.fence !== outcome.approval?.fence ||
-      row.deadline <= jobs.api.now()
-    )
-      return;
+    if (row === undefined || row.phase !== "ready" || row.fence !== outcome.approval?.fence) return;
     const { client, display, deadline, fence } = row;
     const replaced = await this.notifications.replacementFor(ids, signal);
     const settings = await notificationSettings(this.options.db, signal);
@@ -500,6 +494,7 @@ export class SharedWorker {
       approvalFence: fence,
     };
     signal.throwIfAborted();
+    if (deadline <= jobs.api.now()) return this.project(session, outcome, undefined, signal);
     if (!(await this.show(spec))) return;
     if (replaced !== undefined)
       await this.notifications.forgetReplacement(ids, replaced.instance, signal);
