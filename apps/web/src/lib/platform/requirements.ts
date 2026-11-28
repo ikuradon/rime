@@ -1,0 +1,124 @@
+/**
+ * Rime が前提にしているブラウザ機能の一覧（唯一の場所）。足りなければ先へ進まない。
+ * 最低は iOS / iPadOS 17.4（Safari 17.4）。理由: Promise.withResolvers・AbortSignal.any は
+ * Safari 17.4 で追加された。コードの前提の場所は各 `where` を参照。
+ */
+export const MIN_IOS = "17.4";
+
+export type Scope = "page" | "worker";
+
+export interface Requirement {
+  /** 利用者には見せない識別名（試験・診断用）。 */
+  readonly id: string;
+  /** 前提にしているコードの場所。 */
+  readonly where: string;
+  readonly scopes: readonly Scope[];
+  readonly has: (g: Bag) => boolean;
+}
+
+type Bag = Record<string, unknown>;
+const fn = (value: unknown): boolean => typeof value === "function";
+const isBag = (value: unknown): value is Bag =>
+  (typeof value === "object" && value !== null) || typeof value === "function";
+const obj = (value: unknown): boolean => typeof value === "object" && value !== null;
+const member = (value: unknown, key: string): unknown => (isBag(value) ? value[key] : undefined);
+const nav = (g: Bag): unknown => g["navigator"];
+
+export const REQUIREMENTS: readonly Requirement[] = [
+  {
+    id: "Promise.withResolvers",
+    where:
+      "worker/handler.ts, worker/tenure.ts, worker/shared-worker.ts, storage/db.ts, account/kit.ts, account/recovery-channel.ts, signer/approval.ts",
+    scopes: ["page", "worker"],
+    has: (g) => fn(member(g["Promise"], "withResolvers")),
+  },
+  {
+    id: "AbortSignal.any",
+    where: "api/client.ts",
+    scopes: ["page", "worker"],
+    has: (g) => fn(member(g["AbortSignal"], "any")),
+  },
+  {
+    id: "AbortSignal.timeout",
+    where:
+      "worker/clock-sync.ts, worker/diagnostics.ts, worker/handler.ts, ui/shared-navigation.ts",
+    scopes: ["page", "worker"],
+    has: (g) => fn(member(g["AbortSignal"], "timeout")),
+  },
+  {
+    id: "Service Worker",
+    where: "service-worker/index.ts, ui/push.ts",
+    scopes: ["page"],
+    has: (g) => {
+      const n = nav(g);
+      return isBag(n) && "serviceWorker" in n;
+    },
+  },
+  {
+    id: "Web Push",
+    where: "ui/push.ts, service-worker/index.ts",
+    scopes: ["page"],
+    has: (g) => fn(g["PushManager"]),
+  },
+  {
+    id: "Notification",
+    where: "ui/push.ts, worker/notice.ts",
+    scopes: ["page"],
+    has: (g) => fn(g["Notification"]),
+  },
+  {
+    id: "showNotification",
+    where: "worker/notification-cleanup.ts, worker/handler.ts",
+    scopes: ["worker"],
+    has: (g) => fn(member(g["registration"], "showNotification")),
+  },
+  {
+    id: "IndexedDB",
+    where: "storage/db.ts, storage/connection.ts",
+    scopes: ["page", "worker"],
+    has: (g) => obj(g["indexedDB"]),
+  },
+  {
+    id: "Web Locks",
+    where: "worker/handler.ts, worker/shared-worker.ts, ui/runtime.ts",
+    scopes: ["page", "worker"],
+    has: (g) => obj(member(nav(g), "locks")),
+  },
+  {
+    id: "BroadcastChannel",
+    where: "service-worker/index.ts, ui/account-channel.ts, account/recovery-channel.ts",
+    scopes: ["page", "worker"],
+    has: (g) => fn(g["BroadcastChannel"]),
+  },
+  {
+    id: "crypto.subtle",
+    where: "signer/, account/ (crypto.subtle と crypto.randomUUID)",
+    scopes: ["page", "worker"],
+    has: (g) => obj(member(g["crypto"], "subtle")) && fn(member(g["crypto"], "randomUUID")),
+  },
+  {
+    id: "WebAssembly",
+    where: "rime-wasm の読み込み（lib/index.ts 経由）",
+    scopes: ["page", "worker"],
+    has: (g) => obj(g["WebAssembly"]),
+  },
+];
+
+/** 足りない機能の識別名。空なら全部そろっている。 */
+export function missingFeatures(g: object, scope: Scope): string[] {
+  if (!isBag(g)) return REQUIREMENTS.filter((r) => r.scopes.includes(scope)).map((r) => r.id);
+  return REQUIREMENTS.filter((r) => r.scopes.includes(scope) && !safe(r, g)).map((r) => r.id);
+}
+
+function safe(r: Requirement, g: Bag): boolean {
+  try {
+    return r.has(g);
+  } catch {
+    return false;
+  }
+}
+
+/** 利用者向けの文言（平易に。秘密・要求の中身は入れない）。 */
+export const UNSUPPORTED_TITLE = "この iOS では使えません";
+export const UNSUPPORTED_BODY = `Rime は iOS / iPadOS ${MIN_IOS} 以降（Safari ${MIN_IOS} 以降）が必要です。iOS を更新してから、Safari で開いて「ホーム画面に追加」したアイコンから開き直してください。`;
+export const UNSUPPORTED_NOTICE = `この iOS では使えません。iOS ${MIN_IOS} 以降に更新してください`;

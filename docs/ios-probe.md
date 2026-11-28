@@ -102,7 +102,7 @@ pnpm --filter @rime/ios-probe serve        # http://127.0.0.1:8787
 
 ## iPhone に出す: トンネルの選び方
 
-iOS で Web Push が使えるのは **iOS / iPadOS 16.4 以降**で、**ホーム画面に追加した PWA** だけ（Safari のタブでは
+iOS で Web Push が使えるのは **iOS / iPadOS 17.4 以降**（Web Push 自体は 16.4 から使えるが、Rime は Safari 17.4 で追加された `Promise.withResolvers`・`AbortSignal.any` を使うため 17.4 を最低にする）で、**ホーム画面に追加した PWA** だけ（Safari のタブでは
 使えない）。サービス・ワーカーと通知には **HTTPS（信頼される証明書）** が要る。自己署名証明書は iOS では
 サービス・ワーカーが登録できず使えない。手元の PC を HTTPS で iPhone に見せる方法:
 
