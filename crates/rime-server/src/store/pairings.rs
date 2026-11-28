@@ -7,6 +7,8 @@ use rime_api::{
 };
 use rusqlite::{OptionalExtension as _, params};
 
+use crate::relay::source::group_ip;
+
 use super::{Database, Device, Id, Rejection, hash};
 
 const LIFETIME: u64 = 600;
@@ -16,6 +18,10 @@ const SID_REPLAY_WINDOW: u64 = 2 * MAX_SKEW_SECS;
 const TOTAL_SLOTS: u32 = 256;
 const LIVE_PER_IP: u32 = 8;
 const LIVE_PER_D2: u32 = 2;
+
+pub(crate) fn source_group(ip: IpAddr) -> IpAddr {
+  group_ip(ip, 64)
+}
 
 pub(crate) enum PairingAction {
   Create(PairingMessage, IpAddr),
@@ -51,6 +57,29 @@ fn reject<T>(code: ErrorCode) -> Result<T> {
 }
 
 impl Database {
+  pub(super) fn normalize_pairing_sources(&mut self) -> Result<()> {
+    // Older rows used the full IPv6 address. Preserve their remaining lifetime
+    // and count them against the same prefix as new rows.
+    let tx = self.local.transaction()?;
+    let peers = {
+      let mut rows = tx.prepare("SELECT DISTINCT peer FROM pairings WHERE instr(peer, ':') > 0")?;
+      rows
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for peer in peers {
+      let group = source_group(peer.parse()?).to_string();
+      if peer != group {
+        tx.execute(
+          "UPDATE pairings SET peer = ?1 WHERE peer = ?2",
+          params![group, peer],
+        )?;
+      }
+    }
+    tx.commit()?;
+    Ok(())
+  }
+
   pub(super) fn prune_pairings(&mut self, now: u64) -> Result<()> {
     let tx = self.local.transaction()?;
     tx.execute(
@@ -96,8 +125,8 @@ impl Database {
       )
       .optional()?;
     let Some((d1, d2, expires_at, messages)) = mailbox else {
-      if let PairingAction::Create(message, ip) = action {
-        self.create_pairing(sid, key, message, ip, now)?;
+      if let PairingAction::Create(message, source) = action {
+        self.create_pairing(sid, key, message, source, now)?;
         return Ok(None);
       }
       return reject(ErrorCode::NotFound);
@@ -148,10 +177,10 @@ impl Database {
     sid: [u8; 16],
     key: Id,
     message: PairingMessage,
-    ip: IpAddr,
+    source: IpAddr,
     now: u64,
   ) -> Result<()> {
-    let peer = ip.to_string();
+    let peer = source.to_string();
     let sid_hash = hash(&sid);
     let retired: bool = self.local.query_row(
       "SELECT EXISTS (SELECT 1 FROM pairing_sid_tombstones WHERE sid_hash = ?1)",

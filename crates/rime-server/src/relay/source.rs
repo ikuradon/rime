@@ -20,7 +20,7 @@ pub enum ForwardedHeader {
   Forwarded,
 }
 
-pub(super) fn prepare_trusted_proxies(proxies: &mut [IpNet]) {
+pub(crate) fn prepare_trusted_proxies(proxies: &mut [IpNet]) {
   for proxy in proxies {
     if let IpNet::V6(network) = *proxy
       && let Some(prefix) = network.prefix_len().checked_sub(96)
@@ -40,16 +40,30 @@ pub(super) fn prepare_trusted_proxies(proxies: &mut [IpNet]) {
 }
 
 pub(super) fn group(peer: IpAddr, headers: &HeaderMap, config: &RelayConfig) -> IpAddr {
-  let peer = peer.to_canonical();
-  let client = if trusted(peer, &config.trusted_proxies) {
-    forwarded_client(headers, config.forwarded_header, &config.trusted_proxies).unwrap_or(peer)
-  } else {
-    peer
-  };
+  let client = client_ip(
+    peer,
+    headers,
+    config.forwarded_header,
+    &config.trusted_proxies,
+  );
   group_ip(client, config.ipv6_prefix_length)
 }
 
-pub(super) fn group_ip(ip: IpAddr, ipv6_prefix_length: u8) -> IpAddr {
+pub(crate) fn client_ip(
+  peer: IpAddr,
+  headers: &HeaderMap,
+  header: ForwardedHeader,
+  proxies: &[IpNet],
+) -> IpAddr {
+  let peer = peer.to_canonical();
+  if trusted(peer, proxies) {
+    forwarded_client(headers, header, proxies).unwrap_or(peer)
+  } else {
+    peer
+  }
+}
+
+pub(crate) fn group_ip(ip: IpAddr, ipv6_prefix_length: u8) -> IpAddr {
   match ip.to_canonical() {
     IpAddr::V4(ip) => IpAddr::V4(ip),
     IpAddr::V6(ip) => {

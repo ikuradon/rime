@@ -358,6 +358,7 @@ impl Database {
     };
     db.check_job_protocol()?;
     db.reconcile(clock.now())?;
+    db.normalize_pairing_sources()?;
     db.warn_unreconciled_job_intents();
     db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;

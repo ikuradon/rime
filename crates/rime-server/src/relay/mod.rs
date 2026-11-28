@@ -9,7 +9,7 @@ mod inbox;
 mod protocol;
 mod rate;
 mod socket;
-mod source;
+pub(crate) mod source;
 
 use std::{
   collections::BTreeSet,

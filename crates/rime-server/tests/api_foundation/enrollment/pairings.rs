@@ -1,6 +1,7 @@
 use super::*;
 use rime_api::{PairingEntry, PairingKind as Kind, PairingMessage, PairingMessages, PairingRole};
 use rime_core::sas::{SasAttempt, SasKind, SasMessage, SasPairing};
+use rime_server::relay::{ForwardedHeader, RelayConfig};
 
 struct Relay {
   sid: [u8; 16],
@@ -607,6 +608,146 @@ async fn creation_and_message_rates_apply_before_signature_using_tcp_peer() {
   let d2 = DeviceKey::generate(&mut OsRng);
   assert_eq!(r.put(&app, &d2, &commit2()).await, StatusCode::NO_CONTENT);
   assert_eq!(r.read(&app, &d2).await.messages.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_request_limits_share_an_ipv6_prefix() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let r = Relay::new();
+  let from = |method, path, peer: &str| {
+    let mut req = request(method, path, None, vec![], 1);
+    req
+      .extensions_mut()
+      .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+    req
+  };
+
+  for (method, path, per_ip) in [
+    ("PUT", r.create.as_str(), 10),
+    ("GET", r.messages.as_str(), 180),
+  ] {
+    for _ in 0..per_ip {
+      assert_eq!(
+        send(&app, from(method, path, "[2001:db8:1:2::1]:80"))
+          .await
+          .0,
+        StatusCode::UNAUTHORIZED
+      );
+    }
+    let followup = if method == "GET" { "POST" } else { method };
+    failure(
+      &send(&app, from(followup, path, "[2001:db8:1:2::2]:81")).await,
+      StatusCode::TOO_MANY_REQUESTS,
+      ErrorCode::RateLimited,
+    );
+    assert_eq!(
+      send(&app, from(followup, path, "[2001:db8:1:3::1]:80"))
+        .await
+        .0,
+      StatusCode::UNAUTHORIZED
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_request_limits_only_use_forwarded_addresses_from_trusted_proxies() {
+  let files = Files::new();
+  let app = files
+    .api(files.store(), ORIGIN, Registration::Open)
+    .with_pairing_proxy_config(&RelayConfig {
+      trusted_proxies: vec!["192.0.2.1/32".parse().unwrap()],
+      ..RelayConfig::default()
+    })
+    .attach(router());
+  let r = Relay::new();
+  let from = |peer, forwarded: &str| {
+    let mut req = request("PUT", &r.create, None, vec![], peer);
+    req
+      .headers_mut()
+      .insert("x-forwarded-for", forwarded.parse().unwrap());
+    req
+  };
+  for _ in 0..10 {
+    assert_eq!(
+      send(&app, from(1, "198.51.100.1")).await.0,
+      StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+      send(&app, from(2, "198.51.100.1")).await.0,
+      StatusCode::UNAUTHORIZED
+    );
+  }
+  for (peer, forwarded) in [(1, "198.51.100.2, 198.51.100.1"), (2, "198.51.100.2")] {
+    failure(
+      &send(&app, from(peer, forwarded)).await,
+      StatusCode::TOO_MANY_REQUESTS,
+      ErrorCode::RateLimited,
+    );
+  }
+  assert_eq!(
+    send(&app, from(1, "198.51.100.2")).await.0,
+    StatusCode::UNAUTHORIZED
+  );
+}
+
+#[tokio::test]
+async fn pairing_live_limit_uses_forwarded_ipv6_prefix_and_counts_existing_rows() {
+  let files = Files::new();
+  let relay = RelayConfig {
+    trusted_proxies: vec!["192.0.2.1/32".parse().unwrap()],
+    forwarded_header: ForwardedHeader::Forwarded,
+    ipv6_prefix_length: 128,
+    ..RelayConfig::default()
+  };
+  let app = || {
+    files
+      .api(files.store(), ORIGIN, Registration::Open)
+      .with_pairing_proxy_config(&relay)
+      .attach(router())
+  };
+  let put = |forwarded: &str| {
+    let r = Relay::new();
+    let key = DeviceKey::generate(&mut OsRng);
+    let body = json(&commit2());
+    let header = sign(&key, "PUT", &r.create, &body, NOW).to_header();
+    let mut req = request("PUT", &r.create, Some(&header), body, 1);
+    req
+      .headers_mut()
+      .insert("forwarded", forwarded.parse().unwrap());
+    req
+  };
+  let first = app();
+  for _ in 0..8 {
+    assert_eq!(
+      send(&first, put(r#"for="[2001:db8:1:2::1]""#)).await.0,
+      StatusCode::NO_CONTENT
+    );
+  }
+  drop(first);
+  let db = Connection::open(files.data().join("local.db")).unwrap();
+  assert_eq!(
+    row_count(
+      &db,
+      "SELECT count(*) FROM pairings WHERE peer = '2001:db8:1:2::'"
+    ),
+    8
+  );
+  // Simulate rows saved before grouping was applied.
+  db.execute("UPDATE pairings SET peer = '2001:db8:1:2::1'", [])
+    .unwrap();
+  drop(db);
+
+  let reopened = app();
+  failure(
+    &send(&reopened, put(r#"for="[2001:db8:1:2::2]""#)).await,
+    StatusCode::TOO_MANY_REQUESTS,
+    ErrorCode::RateLimited,
+  );
+  assert_eq!(
+    send(&reopened, put(r#"for="[2001:db8:1:3::1]""#)).await.0,
+    StatusCode::NO_CONTENT
+  );
 }
 
 #[tokio::test]

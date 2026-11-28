@@ -33,6 +33,7 @@ use crate::{
   nip46::JobRelays,
   ports::PushSender,
   push::PushDestinations,
+  relay::RelayConfig,
   store::{AccountInput, Clock, CreateLimits, Device, Id, Operation, Store, hash},
 };
 
@@ -53,6 +54,7 @@ pub struct Api {
   push_sender: Option<Arc<dyn PushSender>>,
   job_operations: jobs::JobOperations,
   job_relays: Option<Arc<JobRelays>>,
+  pairing_sources: pairings::Sources,
 }
 
 impl std::fmt::Debug for Api {
@@ -109,6 +111,7 @@ impl Api {
       push_sender: None,
       job_operations: jobs::JobOperations::default(),
       job_relays: None,
+      pairing_sources: pairings::Sources::default(),
       limits: CreateLimits {
         total: 60,
         per_ip: 5,
@@ -120,6 +123,13 @@ impl Api {
   #[must_use]
   pub fn with_job_relays(mut self, relays: Arc<JobRelays>) -> Self {
     self.job_relays = Some(relays);
+    self
+  }
+
+  /// Uses the built-in relay's trusted proxy settings for SAS pairing limits.
+  #[must_use]
+  pub fn with_pairing_proxy_config(mut self, relay: &RelayConfig) -> Self {
+    self.pairing_sources = pairings::Sources::from(relay);
     self
   }
 
@@ -159,7 +169,7 @@ impl Api {
       )
       .layer(middleware::from_fn_with_state(self.store, restore_gate))
       .layer(middleware::from_fn_with_state(
-        Arc::new(std::sync::Mutex::new(pairings::Rate::default())),
+        Arc::new(pairings::Guard::new(self.pairing_sources)),
         pairings::guard,
       ));
     match kit_origin {

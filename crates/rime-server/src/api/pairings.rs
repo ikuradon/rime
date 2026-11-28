@@ -6,17 +6,24 @@ use std::{
 use axum::{
   Json,
   extract::{ConnectInfo, Request, State},
-  http::{Extensions, HeaderValue, Method, StatusCode, header::CACHE_CONTROL, request::Parts},
+  http::{HeaderValue, Method, StatusCode, header::CACHE_CONTROL, request::Parts},
   middleware::Next,
   response::{IntoResponse as _, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ipnet::IpNet;
 use rime_api::{ErrorCode, Hex, Hex32, PairingKind, PairingMessage};
 use rime_core::sas::{SasKind, SasMessage};
 use tokio::time::Instant;
 
 use super::{Api, Failure};
-use crate::store::{CreateLimits, CreationRate, Id, pairings::PairingAction};
+use crate::{
+  relay::{ForwardedHeader, RelayConfig, source},
+  store::{
+    CreateLimits, CreationRate, Id,
+    pairings::{PairingAction, source_group},
+  },
+};
 
 pub(super) const MAX_BODY: usize = 1024;
 const CREATE_LIMIT: CreateLimits = CreateLimits {
@@ -29,33 +36,71 @@ const MESSAGE_LIMIT: CreateLimits = CreateLimits {
 };
 
 #[derive(Default)]
-pub(super) struct Rate {
+struct Rate {
   epoch: Option<Instant>,
   create: CreationRate,
   messages: CreationRate,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Sources {
+  trusted_proxies: Vec<IpNet>,
+  forwarded_header: ForwardedHeader,
+}
+
+impl From<&RelayConfig> for Sources {
+  fn from(config: &RelayConfig) -> Self {
+    let mut trusted_proxies = config.trusted_proxies.clone();
+    source::prepare_trusted_proxies(&mut trusted_proxies);
+    Self {
+      trusted_proxies,
+      forwarded_header: config.forwarded_header,
+    }
+  }
+}
+
+pub(super) struct Guard {
+  sources: Sources,
+  rate: Mutex<Rate>,
+}
+
+impl Guard {
+  pub(super) fn new(sources: Sources) -> Self {
+    Self {
+      sources,
+      rate: Mutex::default(),
+    }
+  }
+}
+
+#[derive(Clone, Copy)]
+struct SourceGroup(IpAddr);
+
 pub(super) fn path(target: &str) -> bool {
   target == "/v1/pairings" || target.starts_with("/v1/pairings/")
 }
 
-fn peer(extensions: &Extensions) -> IpAddr {
-  extensions
-    .get::<ConnectInfo<SocketAddr>>()
-    .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |peer| {
-      peer.0.ip().to_canonical()
-    })
-}
-
 pub(super) async fn guard(
-  State(rate): State<Arc<Mutex<Rate>>>,
-  request: Request,
+  State(guard): State<Arc<Guard>>,
+  mut request: Request,
   next: Next,
 ) -> Response {
   if !path(request.uri().path()) {
     return next.run(request).await;
   }
-  let admitted = rate
+  let group = request
+    .extensions()
+    .get::<ConnectInfo<SocketAddr>>()
+    .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |peer| {
+      source_group(source::client_ip(
+        peer.0.ip(),
+        request.headers(),
+        guard.sources.forwarded_header,
+        &guard.sources.trusted_proxies,
+      ))
+    });
+  let admitted = guard
+    .rate
     .lock()
     .map_err(|_| Failure::from(ErrorCode::Unavailable))
     .and_then(|mut rate| {
@@ -70,11 +115,14 @@ pub(super) async fn guard(
         (&mut rate.messages, MESSAGE_LIMIT)
       };
       bucket
-        .admit(peer(request.extensions()), now, limit)
+        .admit(group, now, limit)
         .map_err(|delay| (ErrorCode::RateLimited, Some(delay)).into())
     });
   let mut response = match admitted {
-    Ok(()) => next.run(request).await,
+    Ok(()) => {
+      request.extensions_mut().insert(SourceGroup(group));
+      next.run(request).await
+    }
     Err(error) => error.into_response(),
   };
   response
@@ -111,7 +159,11 @@ pub(super) async fn handle(
     }
     check_message(sid, key, &message)?;
     if action == Method::PUT {
-      PairingAction::Create(message, peer(&parts.extensions))
+      let source = parts
+        .extensions
+        .get::<SourceGroup>()
+        .ok_or(ErrorCode::Unavailable)?;
+      PairingAction::Create(message, source.0)
     } else {
       PairingAction::Append(message)
     }
