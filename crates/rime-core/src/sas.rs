@@ -17,17 +17,53 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::channel::{self, OpenedBundle, PairingSecret, PairingSession, SealedBox};
+use crate::channel::{self, OpenedBundle, PairingPin, PairingSecret, PairingSession, SealedBox};
 use crate::device_key::DeviceKey;
 use crate::error::{Error, Result};
 use crate::reshare::ForNewDevice;
-use crate::share::{KeyPurpose, PublicKey};
+use crate::share::{KeyPurpose, PairId, PublicKey};
 use crate::sync::TrustAnchor;
 
 const DOMAIN: &[u8] = b"rime/sas/v1";
 const OPEN2_LEN: usize = 4 * 4 + 2 + 32 * 3;
 const OPEN1_LEN: usize = OPEN2_LEN + 4 + 64;
 const STATE: Error = Error::Sas("unexpected attempt state");
+
+/// A nonzero 128-bit SAS attempt ID. It is a public relay address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AttemptId([u8; 16]);
+
+impl AttemptId {
+  /// Generates a fresh attempt ID using the recipient's CSPRNG.
+  ///
+  /// # Errors
+  ///
+  /// Fails if the RNG fails or returns all zeros.
+  pub fn generate(rng: &mut (impl RngCore + CryptoRng)) -> Result<Self> {
+    let mut bytes = [0; 16];
+    rng
+      .try_fill_bytes(&mut bytes)
+      .map_err(|_| Error::Sas("attempt ID randomness unavailable"))?;
+    Self::from_bytes(bytes)
+  }
+
+  /// Validates the attempt ID selected by the local pairing flow.
+  ///
+  /// # Errors
+  ///
+  /// Fails for an all-zero ID.
+  pub fn from_bytes(bytes: [u8; 16]) -> Result<Self> {
+    if bytes == [0; 16] {
+      return Err(Error::Sas("all-zero attempt ID"));
+    }
+    Ok(Self(bytes))
+  }
+
+  /// The 16 bytes encoded as lowercase hex on the wire.
+  pub const fn to_bytes(self) -> [u8; 16] {
+    self.0
+  }
+}
 
 /// The kind includes the sender role for all cryptographic messages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +98,7 @@ impl SasKind {
 /// A bounded SAS v1 value and its attempt ID, independent of transport encoding.
 #[derive(Debug)]
 pub struct SasMessage {
-  sid: [u8; 16],
+  sid: AttemptId,
   kind: SasKind,
   value: Vec<u8>,
 }
@@ -73,15 +109,16 @@ impl SasMessage {
   ///
   /// # Errors
   ///
-  /// Fails if the value has a different length from the one fixed by its kind.
+  /// Fails for an all-zero attempt ID or a value of the wrong length.
   pub fn from_parts(sid: [u8; 16], kind: SasKind, value: &[u8]) -> Result<Self> {
+    let sid = AttemptId::from_bytes(sid)?;
     if value.len() != kind.len() {
       return Err(Error::Sas("message length"));
     }
     Ok(Self::outgoing(sid, kind, value))
   }
 
-  fn outgoing(sid: [u8; 16], kind: SasKind, value: &[u8]) -> Self {
+  fn outgoing(sid: AttemptId, kind: SasKind, value: &[u8]) -> Self {
     Self {
       sid,
       kind,
@@ -91,7 +128,7 @@ impl SasMessage {
 
   /// The attempt ID (encode as 32 lowercase hex digits for display).
   pub const fn sid(&self) -> [u8; 16] {
-    self.sid
+    self.sid.to_bytes()
   }
 
   /// Message kind.
@@ -144,11 +181,11 @@ fn hash(fields: &[&[u8]]) -> [u8; 32] {
   Sha256::digest(frame(fields).as_slice()).into()
 }
 
-fn binding(origin: &str, sid: &[u8; 16]) -> Result<Zeroizing<Vec<u8>>> {
+fn binding(origin: &str, sid: AttemptId) -> Result<Zeroizing<Vec<u8>>> {
   if !valid_origin(origin) {
     return Err(Error::Sas("expected a canonical HTTPS origin"));
   }
-  Ok(frame(&[DOMAIN, b"add-browser", origin.as_bytes(), sid]))
+  Ok(frame(&[DOMAIN, b"add-browser", origin.as_bytes(), &sid.0]))
 }
 
 // The caller supplies its browser's serialized origin. Check the syntax
@@ -373,7 +410,7 @@ struct State {
 /// expiry. The caller may keep sendable messages for identical retransmits
 /// until its attempt deadline.
 pub struct SasAttempt {
-  sid: [u8; 16],
+  sid: AttemptId,
   device: PublicKey,
   side: Side,
   source_account: Option<[u8; 32]>,
@@ -394,17 +431,49 @@ impl SasAttempt {
   /// the app-selected server's HTTPS `URL.origin` within the restricted
   /// syntax in architecture §4.5.2. The caller generates a fresh random
   /// 128-bit sid and records it with the attempt budget before starting.
+  /// Prefer [`Self::start_recipient_recorded`] for new callers.
   ///
   /// # Errors
   ///
-  /// Fails on an invalid origin or if the ephemeral key equals the device key.
+  /// Fails on an invalid origin, an all-zero sid, or a duplicate key.
   pub fn start_recipient(
     device: PublicKey,
     origin: &str,
     sid: [u8; 16],
     rng: &mut (impl RngCore + CryptoRng),
   ) -> Result<(Self, SasMessage)> {
-    let binding = binding(origin, &sid)?;
+    let sid = AttemptId::from_bytes(sid)?;
+    Self::start_recipient_bound(device, sid, binding(origin, sid)?, rng)
+  }
+
+  /// Generates D2's sid and starts only after the caller durably records it.
+  /// The recorder commits the new sid and consumes the attempt budget in
+  /// one transaction, refusing an already used ID. It must return success
+  /// only once the transaction has committed.
+  ///
+  /// # Errors
+  ///
+  /// Fails on an invalid origin, sid generation or recording failure, or a
+  /// duplicate key. A successfully recorded attempt is spent even if later
+  /// initialization fails.
+  pub async fn start_recipient_recorded<E: From<Error>>(
+    device: PublicKey,
+    origin: &str,
+    rng: &mut (impl RngCore + CryptoRng),
+    record: impl AsyncFnOnce(AttemptId) -> std::result::Result<(), E>,
+  ) -> std::result::Result<(Self, SasMessage), E> {
+    let sid = AttemptId::generate(rng)?;
+    let binding = binding(origin, sid)?;
+    record(sid).await?;
+    Ok(Self::start_recipient_bound(device, sid, binding, rng)?)
+  }
+
+  fn start_recipient_bound(
+    device: PublicKey,
+    sid: AttemptId,
+    binding: Zeroizing<Vec<u8>>,
+    rng: &mut (impl RngCore + CryptoRng),
+  ) -> Result<(Self, SasMessage)> {
     let local = LocalOpening::new(device, None, &binding, rng)?;
     let commit2 = SasMessage::outgoing(sid, SasKind::Commit2, &local.commitment);
     Ok((
@@ -437,10 +506,11 @@ impl SasAttempt {
     commit2: SasMessage,
     rng: &mut (impl RngCore + CryptoRng),
   ) -> Result<(Self, SasMessage)> {
+    let sid = AttemptId::from_bytes(sid)?;
     if commit2.sid != sid || commit2.kind != SasKind::Commit2 {
       return Err(Error::Sas("expected commit2 for the selected attempt"));
     }
-    let binding = binding(origin, &sid)?;
+    let binding = binding(origin, sid)?;
     let local = LocalOpening::new(device, Some(account), &binding, rng)?;
     let commit1 = SasMessage::outgoing(sid, SasKind::Commit1, &local.commitment);
     Ok((
@@ -630,6 +700,37 @@ impl SasAttempt {
   ///
   /// Fails unless both local approval and the verified peer MAC are present.
   pub fn finish(self) -> Result<SasPairing> {
+    let (device, side) = (self.device, self.side);
+    let comparison = self.verified()?;
+    Ok(match side {
+      Side::Source => SasPairing::Source(SasSource {
+        sender: device,
+        recipient: comparison.peer.device,
+        account: comparison.account,
+        secret: comparison.secret,
+      }),
+      Side::Recipient => SasPairing::Recipient(SasRecipient::new(device, comparison, None)),
+    })
+  }
+
+  /// The recipient's handoff for a B-only retry with a retained A. The
+  /// verified K1 and account must match the pin before any B box is opened.
+  ///
+  /// # Errors
+  ///
+  /// Fails on the source side, if either confirmation is missing, or if
+  /// the device, source or account differs from the pin.
+  pub fn finish_with_pin(self, pin: PairingPin) -> Result<SasRecipient> {
+    if self.side != Side::Recipient {
+      return Err(STATE);
+    }
+    let device = self.device;
+    let comparison = self.verified()?;
+    pin.check(device, Some((comparison.peer.device, comparison.account)))?;
+    Ok(SasRecipient::new(device, comparison, Some(pin)))
+  }
+
+  fn verified(self) -> Result<Comparison> {
     let state = self.state.ok_or(STATE)?;
     let Phase::Comparing(comparison) = state.phase else {
       return Err(STATE);
@@ -637,21 +738,7 @@ impl SasAttempt {
     if comparison.local_mac.is_none() || state.received[2].is_none() {
       return Err(STATE);
     }
-    Ok(match self.side {
-      Side::Source => SasPairing::Source(SasSource {
-        sender: self.device,
-        recipient: comparison.peer.device,
-        account: comparison.account,
-        secret: comparison.secret,
-      }),
-      Side::Recipient => SasPairing::Recipient(SasRecipient {
-        session: PairingSession::with_secret(
-          self.device,
-          comparison.secret,
-          Some((comparison.peer.device, comparison.account)),
-        ),
-      }),
-    })
+    Ok(comparison)
   }
 }
 
@@ -664,7 +751,7 @@ pub enum SasPairing {
   Recipient(SasRecipient),
 }
 
-/// Source of ordinary A/B bundles for the verified recipient and account.
+/// Source of pairing bundles for the verified recipient and account.
 #[derive(Debug)]
 pub struct SasSource {
   sender: PublicKey,
@@ -692,6 +779,37 @@ impl SasSource {
     anchor: &TrustAnchor,
     rng: &mut (impl RngCore + CryptoRng),
   ) -> Result<SealedBox> {
+    self.check_bundle(from, bundle)?;
+    channel::seal_bundle(from, self.recipient, &self.secret, bundle, anchor, rng)
+  }
+
+  /// Seals a B-only bundle after matching the retained A to the local record
+  /// and confirming closure of the old B (architecture §4.5.3).
+  ///
+  /// # Errors
+  ///
+  /// Fails on the same conditions as [`Self::seal_bundle`], or for a non-B bundle.
+  pub fn seal_bundle_b(
+    &self,
+    from: &DeviceKey,
+    bundle: &ForNewDevice,
+    anchor: &TrustAnchor,
+    retained_a: PairId,
+    rng: &mut (impl RngCore + CryptoRng),
+  ) -> Result<SealedBox> {
+    self.check_bundle(from, bundle)?;
+    channel::seal_bundle_b(
+      from,
+      self.recipient,
+      &self.secret,
+      bundle,
+      anchor,
+      retained_a,
+      rng,
+    )
+  }
+
+  fn check_bundle(&self, from: &DeviceKey, bundle: &ForNewDevice) -> Result<()> {
     let ctx = bundle.context();
     if from.public_key() != self.sender
       || ctx.new_device_key != self.recipient
@@ -699,20 +817,30 @@ impl SasSource {
     {
       return Err(Error::Sas("bundle does not match the verified pairing"));
     }
-    channel::seal_bundle(from, self.recipient, &self.secret, bundle, anchor, rng)
+    Ok(())
   }
 }
 
-/// Recipient of ordinary A/B bundles from the verified sender and account.
+/// Recipient of pairing bundles from the verified sender and account.
 #[derive(Debug)]
 pub struct SasRecipient {
   session: PairingSession,
 }
 
 impl SasRecipient {
-  /// Opens one ordinary A/B bundle, checking the sender and account before
-  /// finishing the reshare. The original pairing-bundle plaintext tag is
-  /// required.
+  fn new(device: PublicKey, comparison: Comparison, pin: Option<PairingPin>) -> Self {
+    Self {
+      session: PairingSession::with_secret(
+        device,
+        comparison.secret,
+        Some((comparison.peer.device, comparison.account)),
+        pin,
+      ),
+    }
+  }
+
+  /// Opens the bundle for this recipient's pairing mode, checking the sender,
+  /// account and any retained A pin before finishing the reshare.
   ///
   /// # Errors
   ///

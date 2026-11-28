@@ -11,6 +11,10 @@ impl Vector {
     Self::all().into_iter().next().unwrap()
   }
 
+  pub(super) fn load_pairing_b() -> Self {
+    Self(serde_json::from_str(include_str!("pairing-b-v1.json")).unwrap())
+  }
+
   pub(super) fn all() -> Vec<Self> {
     let mut fixture: Value = serde_json::from_str(include_str!("sas-v1.json")).unwrap();
     serde_json::from_value::<Vec<Value>>(fixture["vectors"].take())

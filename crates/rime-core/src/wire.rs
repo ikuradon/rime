@@ -110,6 +110,8 @@ pub enum Kind {
   /// `channel`: the plaintext of a pairing box (`ForNewDevice` and the
   /// sender's trust anchor).
   PairingBundle = 17,
+  /// `channel`: the B-only pairing plaintext, prefixed with the retained A pair ID.
+  PairingBundleB = 18,
 }
 
 /// A message with a fixed binary encoding.

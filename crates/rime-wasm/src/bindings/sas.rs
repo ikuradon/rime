@@ -1,12 +1,15 @@
 use std::rc::Rc;
 
-use js_sys::{Array, Uint8Array};
+use js_sys::{Array, Function, Promise, Uint8Array};
 use rand_core::{CryptoRng, OsRng, RngCore};
 use rime_api::Hex;
-use rime_core::{device, sas};
-use wasm_bindgen::{JsError, JsValue, prelude::wasm_bindgen};
+use rime_core::{PairId, device, sas};
+use wasm_bindgen::{JsCast, JsError, JsValue, prelude::wasm_bindgen};
+use wasm_bindgen_futures::{JsFuture, future_to_promise};
 
-use super::pairing::{DeviceKey, JsBundle, JsSealedBox, PairingResult, with_bundle, write_box};
+use super::pairing::{
+  DeviceKey, JsBundle, JsSealedBox, PairingPin, PairingResult, with_bundle, write_box,
+};
 use super::{JsResult, Purpose, bytes, decode, error, parse_hex};
 
 #[wasm_bindgen]
@@ -75,13 +78,13 @@ pub struct SasAttempt {
 
 impl SasAttempt {
   fn started(
-    key: &DeviceKey,
+    key: Rc<device::DeviceKey>,
     start: rime_core::Result<(sas::SasAttempt, sas::SasMessage)>,
   ) -> JsResult<(Self, SasMessage)> {
     let (attempt, commitment) = start.map_err(error)?;
     Ok((
       Self {
-        key: Rc::clone(&key.0),
+        key,
         attempt: Some(attempt),
       },
       SasMessage(commitment),
@@ -95,7 +98,7 @@ impl SasAttempt {
     rng: &mut (impl RngCore + CryptoRng),
   ) -> JsResult<(Self, SasMessage)> {
     Self::started(
-      key,
+      Rc::clone(&key.0),
       sas::SasAttempt::start_recipient(key.0.public_key(), origin, parse_hex(sid)?, rng),
     )
   }
@@ -113,7 +116,7 @@ impl SasAttempt {
       sas::SasMessage::from_parts(sid, sas::SasKind::Commit2, &bytes(commitment, 32)?)
         .map_err(error)?;
     Self::started(
-      key,
+      Rc::clone(&key.0),
       sas::SasAttempt::accept_source(
         key.0.public_key(),
         origin,
@@ -133,6 +136,14 @@ fn start_tuple((attempt, message): (SasAttempt, SasMessage)) -> Array {
   pair
 }
 
+struct RecordStartError(JsValue);
+
+impl From<rime_core::Error> for RecordStartError {
+  fn from(err: rime_core::Error) -> Self {
+    Self(error(err).into())
+  }
+}
+
 #[wasm_bindgen]
 impl SasAttempt {
   /// Call after recording the new CSPRNG-generated sid and consuming an
@@ -141,6 +152,43 @@ impl SasAttempt {
   #[wasm_bindgen(js_name = startRecipient, unchecked_return_type = "[SasAttempt, SasMessage]")]
   pub fn start_recipient(key: &DeviceKey, origin: &str, sid: &str) -> JsResult<Array> {
     Self::start_recipient_with(key, origin, sid, &mut OsRng).map(start_tuple)
+  }
+
+  /// Generates sid and awaits the recorder before returning a handle or
+  /// commitment. Resolve only after the transaction records sid and spends
+  /// an attempt. Reject on storage failure, budget exhaustion or reuse.
+  #[wasm_bindgen(
+    js_name = startRecipientRecorded,
+    unchecked_return_type = "Promise<[SasAttempt, SasMessage]>"
+  )]
+  pub fn start_recipient_recorded(
+    key: &DeviceKey,
+    origin: String,
+    #[wasm_bindgen(unchecked_param_type = "(sid: string) => Promise<void>")] record: Function,
+  ) -> Promise {
+    let key = Rc::clone(&key.0);
+    future_to_promise(async move {
+      let start = sas::SasAttempt::start_recipient_recorded(
+        key.public_key(),
+        &origin,
+        &mut OsRng,
+        async move |sid| {
+          let sid = Hex::from_bytes(&sid.to_bytes());
+          let promise = record
+            .call1(&JsValue::UNDEFINED, &JsValue::from_str(sid.as_str()))
+            .map_err(RecordStartError)?
+            .dyn_into::<Promise>()
+            .map_err(|_| {
+              RecordStartError(JsError::new("sid recorder must return a Promise").into())
+            })?;
+          JsFuture::from(promise).await.map_err(RecordStartError)?;
+          Ok(())
+        },
+      )
+      .await
+      .map_err(|err: RecordStartError| err.0)?;
+      Ok(start_tuple(Self::started(key, Ok(start))?).into())
+    })
   }
 
   #[wasm_bindgen(js_name = acceptSource, unchecked_return_type = "[SasAttempt, SasMessage]")]
@@ -209,6 +257,18 @@ impl SasAttempt {
       .into(),
     })
   }
+
+  /// Completes the recipient handoff with a verified retained A pin.
+  #[wasm_bindgen(js_name = finishWithPin)]
+  pub fn finish_with_pin(self, pin: PairingPin) -> JsResult<SasRecipient> {
+    let attempt = self
+      .attempt
+      .ok_or_else(|| JsError::new("SAS attempt closed"))?;
+    Ok(SasRecipient {
+      key: self.key,
+      recipient: attempt.finish_with_pin(pin.0).map_err(error)?,
+    })
+  }
 }
 
 #[wasm_bindgen]
@@ -230,6 +290,26 @@ impl SasSource {
     let sealed = self
       .source
       .seal_bundle(&self.key, &decode(bundle)?, &decode(anchor)?, &mut OsRng)
+      .map_err(error)?;
+    write_box(&sealed)
+  }
+
+  #[wasm_bindgen(js_name = sealBundleB)]
+  pub fn seal_bundle_b(
+    &self,
+    bundle: &Uint8Array,
+    anchor: &Uint8Array,
+    retained_user_pair_id: &str,
+  ) -> JsResult<JsSealedBox> {
+    let sealed = self
+      .source
+      .seal_bundle_b(
+        &self.key,
+        &decode(bundle)?,
+        &decode(anchor)?,
+        PairId::from_bytes(parse_hex(retained_user_pair_id)?),
+        &mut OsRng,
+      )
       .map_err(error)?;
     write_box(&sealed)
   }

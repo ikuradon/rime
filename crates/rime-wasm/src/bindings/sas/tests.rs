@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used, reason = "hard-coded WASM test vector")]
 
 use super::*;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use wasm_bindgen_test::wasm_bindgen_test;
+
+use crate::bindings::json_out;
 
 #[path = "../../../../rime-core/tests/fixtures/sas.rs"]
 mod fixture;
@@ -82,4 +85,78 @@ fn sas_bindings_close_on_invalid_input() {
     assert!(d1.confirm_local().is_err());
     assert!(d1.finish().is_err());
   }
+}
+
+#[wasm_bindgen_test]
+fn wasm_opens_independent_b_only_vector() {
+  let sas = Vector::load();
+  let v = Vector::load_pairing_b();
+  let recipient_attempt = || {
+    let (_, mut d2) = compare(&sas);
+    d2.confirm_local().unwrap();
+    d2.receive(
+      sas.text("sid"),
+      SasKind::Confirm1,
+      &Uint8Array::from(sas.bytes("confirm1").as_slice()),
+    )
+    .unwrap();
+    d2
+  };
+  let ordinary = recipient_attempt();
+  let device = DeviceKey(Rc::clone(&ordinary.key));
+  let sender = device::DeviceKey::generate(&mut sas.rng(&["device1"]))
+    .public_key()
+    .to_hex();
+  let sas::SasPairing::Recipient(recipient) = ordinary.attempt.unwrap().finish().unwrap() else {
+    panic!("expected recipient")
+  };
+  let mut ordinary = SasRecipient {
+    key: ordinary.key,
+    recipient,
+  };
+  let bundle = |enrollment, ciphertext, server| -> JsBundle {
+    json_out(&serde_json::json!({
+      "enrollment_id": v.text(enrollment),
+      "sealed_from_source": {
+        "v": 1,
+        "sender_key": sender,
+        "ciphertext": URL_SAFE_NO_PAD.encode(v.bytes(ciphertext)),
+      },
+      "from_server": URL_SAFE_NO_PAD.encode(v.bytes(server)),
+    }))
+    .unwrap()
+  };
+  let stored = ordinary
+    .open_bundle(
+      v.text("userEnrollment"),
+      Purpose::User,
+      &bundle("userEnrollment", "userBox", "userFromServer"),
+    )
+    .unwrap()
+    .share();
+  let saved = json_out(&serde_json::json!({
+    "senderKey": sender,
+    "accountId": sas.text("account"),
+    "userEnrollmentId": v.text("userEnrollment"),
+    "userPairId": v.text("retainedA"),
+    "userGroupKey": v.text("userGroup"),
+    "signerGroupKey": v.text("signerGroup"),
+  }))
+  .unwrap();
+  let active = json_out(&serde_json::json!({
+    "enrollmentId": v.text("userEnrollment"),
+    "pairId": v.text("retainedA"),
+  }))
+  .unwrap();
+  let pin = PairingPin::verify(&device, &saved, &stored, Some(active)).unwrap();
+  let mut pinned = recipient_attempt().finish_with_pin(pin).unwrap();
+  let opened = pinned
+    .open_bundle(
+      v.text("signerEnrollment"),
+      Purpose::Signer,
+      &bundle("signerEnrollment", "signerOnlyBox", "signerFromServer"),
+    )
+    .unwrap();
+  assert_eq!(opened.share().pair_id(), v.text("resultB"));
+  assert_eq!(opened.anchor().unwrap().to_vec(), v.bytes("anchor"));
 }

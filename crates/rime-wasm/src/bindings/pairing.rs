@@ -7,8 +7,8 @@ use rime_api::{
   Hex32, SealedBox as ApiBox,
   auth::{self, Nonce16, RequestToSign},
 };
-use rime_core::{channel, device, reshare};
-use serde::Serialize;
+use rime_core::{PairId, channel, device, reshare};
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsError, prelude::wasm_bindgen};
 use zeroize::Zeroizing;
 
@@ -35,6 +35,18 @@ export interface NewDeviceBundle {
   enrollment_id: string;
   sealed_from_source: SealedBox;
   from_server: string;
+}
+export interface PairingPinData {
+  senderKey: string;
+  accountId: string;
+  userEnrollmentId: string;
+  userPairId: string;
+  userGroupKey: string;
+  signerGroupKey: string;
+}
+export interface ActiveUserEnrollment {
+  enrollmentId: string;
+  pairId: string;
 }
 "#;
 
@@ -69,6 +81,12 @@ extern "C" {
   fn sealed_from_source(this: &JsBundle) -> Result<JsSealedBox, wasm_bindgen::JsValue>;
   #[wasm_bindgen(method, getter, catch)]
   fn from_server(this: &JsBundle) -> Result<String, wasm_bindgen::JsValue>;
+
+  #[wasm_bindgen(typescript_type = "PairingPinData")]
+  pub type JsPinData;
+
+  #[wasm_bindgen(typescript_type = "ActiveUserEnrollment")]
+  pub type JsActiveUserEnrollment;
 }
 
 fn property_error(_: wasm_bindgen::JsValue) -> JsError {
@@ -245,6 +263,90 @@ pub fn seal_bundle(
   write_box(&sealed)
 }
 
+#[wasm_bindgen(js_name = sealBundleB)]
+pub fn seal_bundle_b(
+  from: &DeviceKey,
+  to_hex: &str,
+  pairing_secret: &Uint8Array,
+  for_new_device: &Uint8Array,
+  anchor: &Uint8Array,
+  retained_user_pair_id: &str,
+) -> JsResult<JsSealedBox> {
+  let sealed = device::seal_bundle_b(
+    &from.0,
+    key(to_hex)?,
+    &secret(pairing_secret)?,
+    &decode(for_new_device)?,
+    &decode(anchor)?,
+    PairId::from_bytes(parse_hex(retained_user_pair_id)?),
+    &mut OsRng,
+  )
+  .map_err(error)?;
+  write_box(&sealed)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PinData {
+  sender_key: Hex32,
+  account_id: Hex32,
+  user_enrollment_id: Hex32,
+  user_pair_id: Hex32,
+  user_group_key: Hex32,
+  signer_group_key: Hex32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveUserEnrollment {
+  enrollment_id: Hex32,
+  pair_id: Hex32,
+}
+
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct PairingPin(pub(super) device::PairingPin);
+
+#[wasm_bindgen]
+impl PairingPin {
+  /// Verify saved expectations against the read-back A share and a fresh
+  /// authenticated observation of A under this device's key.
+  pub fn verify(
+    device_key: &DeviceKey,
+    saved: &JsPinData,
+    stored_user: &DeviceShare,
+    active_user: Option<JsActiveUserEnrollment>,
+  ) -> JsResult<Self> {
+    let saved: PinData = json_in(saved.as_ref())?;
+    let active = active_user
+      .map(|value| json_in::<ActiveUserEnrollment>(value.as_ref()))
+      .transpose()?
+      .map(|active| {
+        (
+          active.enrollment_id.to_bytes(),
+          PairId::from_bytes(active.pair_id.to_bytes()),
+        )
+      });
+    device::PairingPin::verify(
+      device::PairingPinData {
+        sender: rime_core::PublicKey::from_bytes(saved.sender_key.to_bytes()).map_err(error)?,
+        account: saved.account_id.to_bytes(),
+        user_enrollment_id: saved.user_enrollment_id.to_bytes(),
+        user_pair_id: PairId::from_bytes(saved.user_pair_id.to_bytes()),
+        user_group_key: rime_core::PublicKey::from_bytes(saved.user_group_key.to_bytes())
+          .map_err(error)?,
+        signer_group_key: rime_core::PublicKey::from_bytes(saved.signer_group_key.to_bytes())
+          .map_err(error)?,
+      },
+      device_key.0.public_key(),
+      &stored_user.0,
+      active,
+    )
+    .map(Self)
+    .map_err(error)
+  }
+}
+
 #[wasm_bindgen]
 #[derive(Debug)]
 pub struct PairingSession {
@@ -309,6 +411,16 @@ impl PairingSession {
       key: Rc::clone(&device_key.0),
       session: device::PairingSession::new(&device_key.0, &mut OsRng),
     }
+  }
+
+  /// Creates a QR session whose only accepted plaintext is B for the pin.
+  #[wasm_bindgen(js_name = createWithPin)]
+  pub fn create_with_pin(device_key: &DeviceKey, pin: PairingPin) -> JsResult<Self> {
+    Ok(Self {
+      key: Rc::clone(&device_key.0),
+      session: device::PairingSession::new_with_pin(&device_key.0, pin.0, &mut OsRng)
+        .map_err(error)?,
+    })
   }
 
   pub fn invite(&self, server_origin: &str) -> JsResult<JsString> {
