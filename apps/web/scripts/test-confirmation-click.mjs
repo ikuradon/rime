@@ -7,6 +7,8 @@ import { createServer } from "node:http";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { join, resolve as resolvePath, extname } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { build } from "vite";
 
 const root = resolvePath(process.argv[2] ?? "apps/web/build");
 const mode = process.argv[3];
@@ -14,6 +16,7 @@ const allHintsFail = mode === "--all-hints-fail";
 const concurrentTaps = mode === "--concurrent-taps";
 const moveDuringRequery = mode === "--move-during-requery";
 const pushNotices = mode === "--push-notices";
+const pushApprovalNotices = mode === "--push-approval-notices";
 const focusOnly = mode === "--focus-only" || concurrentTaps || moveDuringRequery;
 const routeTimeout = mode === "--route-timeout" || mode === "--broadcast-only" || allHintsFail;
 const directFails = mode === "--broadcast-only" || allHintsFail || focusOnly;
@@ -25,8 +28,53 @@ const types = {
   ".css": "text/css",
   ".webmanifest": "application/manifest+json",
 };
+const here = (path) => fileURLToPath(new URL(path, import.meta.url));
+async function buildApprovalWorker() {
+  const bundle = await build({
+    configFile: false,
+    root: here("../"),
+    define: {
+      "import.meta.env.VITE_RIME_JOB_PROTOCOL": '"2"',
+      RIME_WEB_ORIGIN: '"https://rime.example"',
+      RIME_KIT_ORIGIN: '"https://kit.example"',
+      RIME_OBS_BUILD: "false",
+      RIME_OBS_DSN: "undefined",
+      RIME_NOTIFICATION_PROBE: "false",
+    },
+    plugins: [
+      {
+        name: "test-approval-session",
+        enforce: "pre",
+        resolveId(source) {
+          if (source.endsWith("/shared-session.ts")) return here("./test-confirmation-session.ts");
+          return null;
+        },
+      },
+    ],
+    build: {
+      write: false,
+      lib: { entry: here("../src/service-worker/index.ts"), formats: ["es"] },
+      rolldownOptions: { output: { codeSplitting: false } },
+    },
+  });
+  const result = Array.isArray(bundle) ? bundle[0] : bundle;
+  const entry = result.output.find((output) => output.type === "chunk" && output.isEntry);
+  assert.ok(entry, "compiled notification worker fixture");
+  assert.ok(
+    entry.code.includes("a waiting approval cannot write to the server"),
+    "fixture session is linked",
+  );
+  return entry.code;
+}
+
+const approvalWorker = pushApprovalNotices ? await buildApprovalWorker() : undefined;
 const server = createServer((req, res) => {
   const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+  if (path === "/service-worker.js" && approvalWorker !== undefined) {
+    res.writeHead(200, { "Content-Type": "text/javascript" });
+    res.end(approvalWorker);
+    return;
+  }
   const file = extname(path) ? path : "/index.html";
   void readFile(join(root, file)).then(
     (data) => {
@@ -132,6 +180,75 @@ async function checkPushNotices(evaluate, worker) {
   }
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- the three browser cases share one registered worker
+async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
+  const account = "c".repeat(64);
+  const job = "d".repeat(64);
+  const foregroundJob = "9".repeat(64);
+  const deadline = Math.floor(Date.now() / 1000) + 300;
+  const dispatch = (id) =>
+    evaluate(
+      `(async () => {
+      const calls = [];
+      const show = self.registration.showNotification;
+      self.registration.showNotification = async function (title, options) {
+        calls.push({ tag: options?.tag, silent: options?.silent ?? false, body: options?.body });
+        await show.call(this, title, options);
+      };
+      try {
+        const payload = ${JSON.stringify({ type: "job", account_id: account, job_id: id, deadline })};
+        const started = performance.now();
+        const pending = [];
+        const event = new PushEvent("push", { data: JSON.stringify(payload) });
+        event.waitUntil = promise => pending.push(promise);
+        self.dispatchEvent(event);
+        for (let i = 0; i < pending.length; ++i) await pending[i];
+        const current = (await self.registration.getNotifications()).map(({ tag, data, body }) => ({
+          tag, fence: data?.approvalFence, keys: Object.keys(data ?? {}).sort(), body,
+        }));
+        return { calls, current, elapsed: performance.now() - started };
+      } finally {
+        self.registration.showNotification = show;
+      }
+    })()`,
+      worker,
+    );
+  const scoped = `rime-job:${account}:${job}`;
+  const first = await dispatch(job);
+  assert.ok(first.elapsed < 1500, `resolved approval push exceeded budget: ${first.elapsed} ms`);
+  assert.deepEqual(first.calls, [
+    { tag: scoped, silent: false, body: "aaaaaaaa…aaaaaa · 接続の承認が必要です" },
+  ]);
+  assert.equal(first.current.find(({ tag }) => tag === scoped)?.fence, 1, JSON.stringify(first));
+  const repeat = await dispatch(job);
+  const quiet = [{ tag: "rime-update", silent: true, body: "アカウントの更新があります" }];
+  assert.deepEqual(repeat.calls, quiet);
+  assert.deepEqual(repeat.current.find(({ tag }) => tag === "rime-update")?.keys, [
+    "instance",
+    "shownAt",
+  ]);
+  assert.equal(repeat.current.filter(({ tag }) => tag === scoped).length, 1);
+  const route = "/confirm?" + new URLSearchParams({ account, job: foregroundJob, deadline });
+  await evaluate(`(async () => {
+    const { [${JSON.stringify(gotoExport)}]: goto } = await import(${JSON.stringify(gotoUrl)});
+    await goto(${JSON.stringify(route)});
+  })()`);
+  assert.ok(
+    (await evaluate("location.pathname + location.search + '|'+document.visibilityState")).endsWith(
+      "|visible",
+    ),
+  );
+  const foreground = await dispatch(foregroundJob);
+  assert.deepEqual(foreground.calls, quiet);
+  assert.ok(!foreground.current.some(({ tag }) => tag.endsWith(foregroundJob)));
+  assert.equal(
+    foreground.current.find(({ tag }) => tag === "rime-update")?.body,
+    "アカウントの更新があります",
+  );
+  // oxlint-disable-next-line eslint/no-console -- browser test evidence
+  console.log("--push-approval-notices", JSON.stringify({ first, repeat, foreground }));
+}
+
 let socket;
 try {
   const [port, path] = await wait(
@@ -147,6 +264,13 @@ try {
   const messages = new Map();
   socket.addEventListener("message", ({ data }) => {
     const result = JSON.parse(data);
+    if (pushApprovalNotices && result.method === "Runtime.consoleAPICalled") {
+      // oxlint-disable-next-line eslint/no-console -- fixture warnings help diagnose browser integration failures
+      console.warn(
+        "fixture worker",
+        result.params.args.map(({ value }) => value),
+      );
+    }
     messages.get(result.id)?.(result);
   });
   const send = async (method, params = {}, sessionId) => {
@@ -195,6 +319,7 @@ try {
     "worker target",
   );
   const worker = await attach(workerTarget.targetId);
+  if (pushApprovalNotices) await send("Runtime.enable", {}, worker);
   if (pushNotices) await checkPushNotices(evaluate, worker);
   // Use the same compiled SvelteKit goto export as the application's layout.
   const nodes = join(root, "_app/immutable/nodes");
@@ -220,6 +345,7 @@ try {
     .map((entry) => entry.trim().split(/\s+as\s+/u))
     .find((entry) => entry.at(-1) === localName)[0];
   const gotoUrl = new URL(modulePath, origin + "/_app/immutable/nodes/" + layoutName).href;
+  if (pushApprovalNotices) await checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport);
 
   const account = "a".repeat(64);
   const job = "b".repeat(64);

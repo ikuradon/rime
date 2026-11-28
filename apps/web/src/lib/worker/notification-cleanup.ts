@@ -3,6 +3,7 @@ import type { NoticeSpec } from "./notice.ts";
 export const CLEANUP_NOTIFICATIONS = "rime.cleanup-notifications";
 const CACHE = "rime-notification-cleanup";
 const KEEP_UNDISPLAYED_MS = 120_000;
+const KEEP_JOB_SNAPSHOT_MS = 48 * 60 * 60 * 1000;
 // WebKit の本番の最短表示時間は 30 秒。表示要求とブラウザ内部の作成時刻の差も見込む。
 const MINIMUM_AGE_MS = 31_000;
 
@@ -47,6 +48,7 @@ export function notificationStamp(notification: Displayed) {
 /** 片付ける通知の個体を記録する。次の push や画面の表示で、十分古い個体だけを閉じる。 */
 export class NotificationCleanup {
   private sweep: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
+  private readonly jobInstances = new Map<string, string[]>();
 
   constructor(
     private readonly registration: Registration,
@@ -73,6 +75,38 @@ export class NotificationCleanup {
 
   current(tag?: string): Promise<readonly Displayed[]> {
     return this.registration.getNotifications(tag === undefined ? undefined : { tag });
+  }
+
+  observeJob(tag: string, shown: readonly Displayed[]): void {
+    this.jobInstances.set(
+      tag,
+      shown.map((notice) => notificationStamp(notice)?.instance ?? ""),
+    );
+  }
+
+  async knownJobInstances(tag: string): Promise<string[]> {
+    const observed = this.jobInstances.get(tag);
+    if (observed !== undefined) return observed;
+    const cache = await this.storage.open(CACHE);
+    const marker = await cache.match(this.jobKey(tag));
+    if (marker === undefined) return [];
+    const data: unknown = await marker.json();
+    if (Array.isArray(data) && data.every((entry): entry is string => typeof entry === "string"))
+      return data;
+    throw new Error("Invalid job notification snapshot");
+  }
+
+  async recordJobInstances(tag: string, instances: string[]): Promise<void> {
+    // Keep the last known count in this worker even if the cache is momentarily unavailable.
+    this.jobInstances.set(tag, instances);
+    const cache = await this.storage.open(CACHE);
+    await cache.put(
+      this.jobKey(tag),
+      new Response(JSON.stringify(instances), {
+        headers: { "x-rime-keep-until": String(Date.now() + KEEP_JOB_SNAPSHOT_MS) },
+      }),
+    );
+    if (this.jobInstances.get(tag) === instances) this.jobInstances.delete(tag);
   }
 
   async closeAccount(account: string): Promise<void> {
@@ -143,7 +177,7 @@ export class NotificationCleanup {
         const marker = await cache.match(url);
         const expires = Number(marker?.headers.get("x-rime-keep-until"));
         if (expires <= now) await cache.delete(url);
-        else {
+        else if (!url.startsWith(this.jobKey(""))) {
           const due = expires - KEEP_UNDISPLAYED_MS + MINIMUM_AGE_MS;
           if (due > now) this.schedule(due);
         }
@@ -177,5 +211,9 @@ export class NotificationCleanup {
 
   private key(instance: string): string {
     return `${this.origin}/.rime-notification-cleanup/${encodeURIComponent(instance)}`;
+  }
+
+  private jobKey(tag: string): string {
+    return `${this.origin}/.rime-notification-cleanup/job/${encodeURIComponent(tag)}`;
   }
 }

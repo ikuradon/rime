@@ -19,7 +19,7 @@ import { jobNotice, jobTag, NOTICE_SHARED_JOB, updateNotice } from "./notice.ts"
 import { sharedNoticeBody } from "./notice-body.ts";
 import { notificationStamp, type NotificationCleanup } from "./notification-cleanup.ts";
 import { NotificationMailbox, notificationSettings } from "./notification-mailbox.ts";
-import { SharedMailbox } from "./shared-mailbox.ts";
+import { SharedMailbox, type SharedApprovalRow } from "./shared-mailbox.ts";
 import { Tenure } from "./tenure.ts";
 import { either } from "./transport.ts";
 import type { LocalEvent, WorkerEvent } from "./diagnostics.ts";
@@ -155,24 +155,19 @@ export class SharedWorker {
       return;
     }
     const reserve = () => this.options.notifier.reserve(instance).catch(() => {});
-    if (!replaced) {
-      const cleanup = reserve();
-      keepAlive?.(cleanup);
-    }
-    if (!(await this.show(spec, job, "general", instance))) {
+    if (!(await this.showJob(spec, tag, job, "general", instance))) {
       await this.showQuiet(job, delivery);
       return;
     }
     delivery.shown = "general";
-    if (replaced) {
-      // A terminal projection can invalidate the record while the OS displays
-      // the replacement. An unknown result leaves reconciliation to later wakes.
-      const cleanup = this.withNotificationStorage(
-        async (signal) =>
-          (await this.notifications.replacementFor(ids, signal))?.instance === instance,
-      ).then((stillCurrent) => (stillCurrent === false ? reserve() : undefined));
-      keepAlive?.(cleanup);
-    }
+    // A terminal projection can invalidate the record while the OS displays the replacement.
+    const cleanup = replaced
+      ? this.withNotificationStorage(
+          async (signal) =>
+            (await this.notifications.replacementFor(ids, signal))?.instance === instance,
+        ).then((stillCurrent) => (stillCurrent === false ? reserve() : undefined))
+      : reserve();
+    keepAlive?.(cleanup);
   }
 
   private async confirming(account: string, job: string): Promise<boolean> {
@@ -205,6 +200,7 @@ export class SharedWorker {
     const matching = shown.filter(
       (notice) => notice.tag === tag || notice.tag === temporaryTag(tag),
     );
+    this.options.notifier.observeJob(tag, matching);
     this.options.diagnostic?.("notice-lookup-ok", job, { ...attempt, count: matching.length });
     return matching;
   }
@@ -220,21 +216,19 @@ export class SharedWorker {
       signal,
       keep,
       protectExisting,
+      allowUnknown,
     }: {
       instance?: string | undefined;
       signal?: AbortSignal;
       keep?: Displayed[number];
       protectExisting?: boolean;
+      allowUnknown?: boolean;
     } = {},
   ): Promise<boolean> {
     if (shown.length === 0) return true;
     const preserved =
       keep ??
-      (shown.length < 2
-        ? undefined
-        : shown.toSorted(
-            (a, b) => (notificationStamp(b)?.shownAt ?? 0) - (notificationStamp(a)?.shownAt ?? 0),
-          )[0]);
+      (shown.length < 2 ? undefined : this.preferredNotice(shown, protectExisting === true));
     const retiring = shown.filter((notice) => notice !== preserved);
     if (retiring.length === 0) return false;
     signal?.throwIfAborted();
@@ -247,7 +241,12 @@ export class SharedWorker {
     }
     const remaining = await this.jobNotices(tag, job, instance);
     signal?.throwIfAborted();
-    if (remaining === null) return false;
+    if (remaining === null) {
+      if (allowUnknown !== true || preserved !== undefined) return false;
+      await this.reserveRetired(retiring);
+      signal?.throwIfAborted();
+      return true;
+    }
     const remainingCount = remaining.length - (preserved === undefined ? 0 : 1);
     if (remainingCount > 0)
       this.options.diagnostic?.("notice-close-pending", job, {
@@ -261,6 +260,20 @@ export class SharedWorker {
       if (reserved === null) return false;
     }
     return preserved === undefined && remaining.length < 2;
+  }
+
+  private preferredNotice(
+    shown: Displayed,
+    protectApproval: boolean,
+  ): Displayed[number] | undefined {
+    const newest = shown.toSorted(
+      (a, b) => (notificationStamp(b)?.shownAt ?? 0) - (notificationStamp(a)?.shownAt ?? 0),
+    );
+    return (
+      (protectApproval
+        ? newest.find((notice) => notificationStamp(notice)?.fence !== undefined)
+        : undefined) ?? newest[0]
+    );
   }
 
   private reserveRetired(retiring: Displayed) {
@@ -660,7 +673,7 @@ export class SharedWorker {
         return;
       }
       signal.throwIfAborted();
-      if (await this.show(spec, job, "automatic", this.finalInstance(delivery)))
+      if (await this.showJob(spec, tag, job, "automatic", this.finalInstance(delivery), signal))
         delivery.shown = "final";
     });
   }
@@ -726,7 +739,7 @@ export class SharedWorker {
     const job = outcome.job_id;
     const row = await this.mailbox.read({ account, device, job }, signal);
     if (row === undefined || row.phase !== "ready" || row.fence !== outcome.approval?.fence) return;
-    const { client, display, deadline, fence } = row;
+    const { deadline, fence } = row;
     const settings = await notificationSettings(this.options.db, signal);
     const foreground = await (delivery?.confirming ?? this.confirming(account, job));
     const tag = jobTag(account, job);
@@ -739,6 +752,7 @@ export class SharedWorker {
       signal.throwIfAborted();
       if (delivery !== undefined) await this.showQuiet(job, delivery);
     };
+    // oxlint-disable-next-line eslint/max-lines-per-function -- keep display and the I3c journal in one presentation turn
     await this.present(tag, async () => {
       signal.throwIfAborted();
       const ids = { account, job };
@@ -747,45 +761,109 @@ export class SharedWorker {
         (event) => this.options.diagnostic?.(event, job),
       );
       signal.throwIfAborted();
-      const shown = replaced === null ? null : await this.jobNotices(tag, job, delivery?.instance);
+      const shown = await this.jobNotices(tag, job, delivery?.instance);
       signal.throwIfAborted();
-      if (shown === null) {
-        if (delivery !== undefined) await this.showQuiet(job, delivery);
-        return;
-      }
       if (deadline <= jobs.api.now()) return expire();
-      const alreadyVisible = shown.find((notice) => notificationStamp(notice)?.fence === fence);
+      const sameFence = shown?.filter((notice) => notificationStamp(notice)?.fence === fence);
+      const alreadyVisible =
+        sameFence === undefined ? undefined : this.preferredNotice(sameFence, true);
       // If the OS kept the original, keep that approval and only retire the generic copy.
-      if (alreadyVisible !== undefined)
+      if (shown !== null && alreadyVisible !== undefined)
         await this.clearForDisplay(shown, tag, job, {
           instance: delivery?.instance,
           signal,
           keep: alreadyVisible,
         });
       else if (
-        (row.approvalNotified !== true || replaced?.fence === fence) &&
-        this.shouldShowApproval(shown, fence, replaced ?? undefined, delivery)
+        shown === null
+          ? row.approvalNotified !== true
+          : (row.approvalNotified !== true || replaced?.fence === fence) &&
+            this.shouldShowApproval(shown, fence, replaced ?? undefined, delivery)
       ) {
         if (
-          !(await this.clearForDisplay(shown, tag, job, { instance: delivery?.instance, signal }))
+          shown !== null &&
+          !(await this.clearForDisplay(shown, tag, job, {
+            instance: delivery?.instance,
+            signal,
+            allowUnknown: row.approvalNotified !== true,
+          }))
         )
           return;
         signal.throwIfAborted();
         if (deadline <= jobs.api.now()) return expire();
-        const spec = jobNotice(account, job, deadline, true);
-        spec.options.body = sharedNoticeBody(settings.details, false, client, display);
-        spec.options.renotify = false;
-        spec.options.data = { url: confirmUrl(account, job, deadline), approvalFence: fence };
-        if (!(await this.show(spec, job, "approval", this.finalInstance(delivery)))) return;
-        if (delivery !== undefined) delivery.shown = "final";
-        notify(this.options, "approval_requested", job);
+        if (
+          !(await this.showVerifiedApproval(
+            row,
+            settings.details,
+            shown === null,
+            signal,
+            delivery,
+          ))
+        )
+          return;
       }
       signal.throwIfAborted();
-      if (replaced?.instance !== undefined)
+      if (replaced?.instance !== undefined && (shown !== null || row.approvalNotified !== true))
         await this.notifications.forgetReplacement(ids, replaced.instance, signal);
       await this.mailbox.markApprovalNotified(row, signal);
       if (delivery !== undefined) await this.showQuiet(job, delivery);
     });
+  }
+
+  private async showVerifiedApproval(
+    { account, job, deadline, fence, client, display }: SharedApprovalRow,
+    details: boolean,
+    lookupUnknown: boolean,
+    signal: AbortSignal,
+    delivery?: Delivery,
+  ): Promise<boolean> {
+    const spec = jobNotice(account, job, deadline, true);
+    spec.options.body = sharedNoticeBody(details, false, client, display);
+    spec.options.renotify = false;
+    spec.options.data = { url: confirmUrl(account, job, deadline), approvalFence: fence };
+    if (
+      !(await this.showJob(
+        spec,
+        jobTag(account, job),
+        job,
+        "approval",
+        this.finalInstance(delivery),
+        signal,
+        lookupUnknown,
+      ))
+    )
+      return false;
+    if (delivery !== undefined) delivery.shown = "final";
+    notify(this.options, "approval_requested", job);
+    return true;
+  }
+
+  private async showJob(
+    spec: ReturnType<typeof jobNotice>,
+    tag: string,
+    job: string,
+    kind: "general" | "approval" | "automatic",
+    instance: string,
+    signal?: AbortSignal,
+    retireUnknownPrevious = false,
+  ): Promise<boolean> {
+    const previous = await this.withNotificationStorage(() =>
+      this.options.notifier.knownJobInstances(tag),
+    );
+    signal?.throwIfAborted();
+    if (previous === null || previous.length >= 2) return false;
+    const record = (instances: string[]) =>
+      this.withNotificationStorage(() => this.options.notifier.recordJobInstances(tag, instances));
+    await record([...previous, instance]);
+    signal?.throwIfAborted();
+    if (!(await this.show(spec, job, kind, instance))) {
+      await record(previous);
+      return false;
+    }
+    const [old] = previous;
+    if (retireUnknownPrevious && old !== undefined && old !== "" && signal?.aborted !== true)
+      await this.withNotificationStorage(() => this.options.notifier.reserve(old));
+    return true;
   }
 
   private shouldShowApproval(

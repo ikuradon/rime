@@ -119,6 +119,9 @@ function rig() {
           current,
           show,
           reserve,
+          observeJob() {},
+          knownJobInstances: () => Promise.resolve([]),
+          recordJobInstances: noOp,
         } as unknown as NotificationCleanup),
       open: () =>
         Promise.resolve({
@@ -324,48 +327,59 @@ function notificationRig({ replaceByTag = true, refuseEarlyClose = false } = {})
         listing().filter(({ tag }) => filter?.tag === undefined || tag === filter.tag),
       ),
   );
-  const notifier = new NotificationCleanup(
-    {
-      getNotifications: current,
-      showNotification: (_title, options) => {
-        const data: unknown = options?.data;
-        const next = {
-          data,
-          tag: options?.tag ?? "",
-          close: () => {
-            const stamp = notificationStamp(next);
-            if (refuseEarlyClose && stamp !== null && Date.now() - stamp.shownAt < 31_000) return;
-            sequence.push(`close ${next.tag}`);
-            instances.delete(next);
-            if (displayed.get(next.tag) === next) displayed.delete(next.tag);
-          },
-        };
-        displayed.set(next.tag, next);
-        instances.add(next);
-        sequence.push(`show ${next.tag}`);
-        shown.push(data);
-        if (options !== undefined) optionsShown.push(options);
-        return noOp();
+  const restart = () =>
+    new NotificationCleanup(
+      {
+        getNotifications: current,
+        showNotification: (_title, options) => {
+          const data: unknown = options?.data;
+          const next = {
+            data,
+            tag: options?.tag ?? "",
+            close: () => {
+              const stamp = notificationStamp(next);
+              if (refuseEarlyClose && stamp !== null && Date.now() - stamp.shownAt < 31_000) return;
+              sequence.push(`close ${next.tag}`);
+              instances.delete(next);
+              if (displayed.get(next.tag) === next) displayed.delete(next.tag);
+            },
+          };
+          displayed.set(next.tag, next);
+          instances.add(next);
+          sequence.push(`show ${next.tag}`);
+          shown.push(data);
+          if (options !== undefined) optionsShown.push(options);
+          return noOp();
+        },
       },
-    },
-    {
-      has: () => Promise.resolve(journal.size > 0),
-      open: () =>
-        Promise.resolve({
-          keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
-          match: (url) => Promise.resolve(journal.get(url)),
-          put: (url, response) => {
-            journal.set(url, response);
-            return noOp();
-          },
-          delete: (url) => Promise.resolve(journal.delete(url)),
-        }),
-    },
-    "https://rime.example",
-    false,
+      {
+        has: () => Promise.resolve(journal.size > 0),
+        open: () =>
+          Promise.resolve({
+            keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
+            match: (url) => Promise.resolve(journal.get(url)?.clone()),
+            put: (url, response) => {
+              journal.set(url, response);
+              return noOp();
+            },
+            delete: (url) => Promise.resolve(journal.delete(url)),
+          }),
+      },
+      "https://rime.example",
+      false,
+      cleanupClose,
+    );
+  return {
+    notifier: restart(),
+    restart,
+    displayed,
+    shown,
+    optionsShown,
+    current,
+    listing,
+    sequence,
     cleanupClose,
-  );
-  return { notifier, displayed, shown, optionsShown, current, listing, sequence, cleanupClose };
+  };
 }
 
 test.each([false, true])(
@@ -519,17 +533,119 @@ test("R2: the visible form only gets a common notice and does not mark approval 
   expect(r.show.mock.lastCall?.[0].options).toMatchObject({ data: { approvalFence: 1 } });
 });
 
-test("R2: a push with an unavailable notification list can recover the missing approval on its tick", async () => {
+test.each(["lookup failure", "lookup timeout", "journal timeout"])(
+  "R2 M1: a missing approval is displayed once despite %s",
+  async (failure) => {
+    const r = rig();
+    const platform = notificationRig({ replaceByTag: false });
+    const journal = vi.spyOn(NotificationMailbox.prototype, "replacementFor");
+    try {
+      if (failure === "lookup failure") platform.current.mockRejectedValue(new Error("offline"));
+      if (failure === "lookup timeout") platform.current.mockReturnValue(new Promise(() => {}));
+      if (failure === "journal timeout") journal.mockReturnValue(new Promise(() => {}));
+      const sw = r.make(platform.notifier);
+      await sw.push(push);
+      expect(platform.optionsShown).toMatchObject([{ data: { approvalFence: 1 } }]);
+      expect(await r.mailbox.read({ account, device, job })).toMatchObject({
+        approvalNotified: true,
+      });
+      await sw.tick(account);
+      await sw.push(push);
+      expect(platform.listing().filter(({ tag }) => tag === jobTag(account, job))).toHaveLength(1);
+      expect(platform.optionsShown.at(-1)).toMatchObject({ tag: UPDATE_TAG, silent: true });
+    } finally {
+      journal.mockRestore();
+    }
+  },
+);
+
+test("R2 M1: an unknown list still caps job notices across a restart and a fence change", async () => {
   const r = rig();
-  const platform = notificationRig({ replaceByTag: false });
-  platform.current.mockRejectedValueOnce(new Error("notification lookup unavailable"));
-  const sw = r.make(platform.notifier);
-  await sw.push(push);
+  const platform = notificationRig({ replaceByTag: false, refuseEarlyClose: true });
+  const tag = jobTag(account, job);
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  await r.make(platform.notifier).push(push);
+  r.outcome(wait);
+  platform.current.mockRejectedValue(new Error("notification lookup unavailable"));
+  await r.make(platform.restart()).push(push);
+  expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(2);
+  const next = { ...pending, approvalFence: 2 };
+  r.shared.pendingApprovals.set(approvalKey(next), {
+    author: device,
+    originSeq: 2,
+    createdAt: 100,
+    record: next,
+  });
+  r.outcome({ ...wait, approval: { fence: 2, deadline } });
+  const restarted = r.make(platform.restart());
+  await restarted.push(push);
+  expect(platform.optionsShown.at(-1)).toMatchObject({ tag: UPDATE_TAG, silent: true });
+  expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(2);
+  expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
+});
+
+test("R2 M1: a push uses the common notice if both sources for the notice count fail", async () => {
+  const r = rig();
+  const platform = notificationRig();
+  platform.current.mockRejectedValue(new Error("notification lookup unavailable"));
+  vi.spyOn(platform.notifier, "knownJobInstances").mockRejectedValue(
+    new Error("cache unavailable"),
+  );
+  await r.make(platform.notifier).push(push);
   expect(platform.optionsShown).toMatchObject([{ tag: UPDATE_TAG, silent: true }]);
   expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
-  await sw.tick(account);
-  expect(platform.listing().filter(({ tag }) => tag === jobTag(account, job))).toHaveLength(1);
-  expect(platform.optionsShown.at(-1)).toMatchObject({ data: { approvalFence: 1 } });
+});
+
+test("R2 L1: an approval survives cleanup when neither fallback display succeeded", async () => {
+  const r = rig();
+  const platform = notificationRig();
+  const show = vi
+    .spyOn(platform.notifier, "show")
+    .mockRejectedValueOnce(new Error("general failed"))
+    .mockRejectedValueOnce(new Error("quiet failed"));
+  const response = Promise.withResolvers<JobOutcome>();
+  r.inspect.mockReturnValueOnce(response.promise);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const handling = r.make(platform.notifier).push(push);
+    await vi.waitFor(() => {
+      expect(show).toHaveBeenCalledTimes(2);
+    }, 2000);
+    response.resolve(wait);
+    await handling;
+    expect(platform.optionsShown).toMatchObject([{ data: { approvalFence: 1 } }]);
+    await vi.advanceTimersByTimeAsync(31_000);
+    await platform.notifier.collect();
+    expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual([1]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("R2 L2: a locked delivery preserves the approval when an unrelated generic is newer", async () => {
+  const r = rig();
+  const platform = notificationRig({ replaceByTag: false });
+  const tag = jobTag(account, job);
+  const sw = r.make(platform.notifier);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const release = Promise.withResolvers<void>();
+  try {
+    await sw.tick(account);
+    const approval = platform.listing()[0];
+    await vi.advanceTimersByTimeAsync(1);
+    await platform.notifier.show(jobNotice(account, job, deadline, false));
+    const locked = r.locks.request(tag, { ifAvailable: true }, () => release.promise);
+    const delivery = sw.push(push);
+    await vi.advanceTimersByTimeAsync(300);
+    await delivery;
+    release.resolve();
+    await locked;
+    expect(platform.listing().filter((notice) => notice.tag === tag)).toEqual([approval]);
+    expect(await new NotificationMailbox(r.db).replacementFor({ account, job })).toBeUndefined();
+  } finally {
+    release.resolve();
+    vi.useRealTimers();
+  }
 });
 
 test("R2: a failed final notification still tries a visible general notice in the same push", async () => {
