@@ -16,6 +16,14 @@ const full = (): Record<string, unknown> => ({
       return null;
     }
   },
+  PushSubscription: class {
+    toJSON(): null {
+      return null;
+    }
+    unsubscribe(): null {
+      return null;
+    }
+  },
   Notification: Object.assign(() => null, { requestPermission: () => null }),
   indexedDB: { open: () => null },
   BroadcastChannel: class {},
@@ -56,6 +64,18 @@ describe("missingFeatures", () => {
         "PushManager.subscribe": () =>
           (g["PushManager"] = class {
             getSubscription(): null {
+              return null;
+            }
+          }),
+        "PushSubscription.toJSON": () =>
+          (g["PushSubscription"] = class {
+            unsubscribe(): null {
+              return null;
+            }
+          }),
+        "PushSubscription.unsubscribe": () =>
+          (g["PushSubscription"] = class {
+            toJSON(): null {
               return null;
             }
           }),

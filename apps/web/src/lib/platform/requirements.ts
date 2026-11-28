@@ -109,6 +109,18 @@ export const REQUIREMENTS: readonly Requirement[] = [
     has: (g) => proto(g, "PushManager", "subscribe"),
   },
   {
+    id: "PushSubscription.toJSON",
+    where: "push/index.ts:74（購読のサーバーへの送信）",
+    scopes: ["page"],
+    has: (g) => proto(g, "PushSubscription", "toJSON"),
+  },
+  {
+    id: "PushSubscription.unsubscribe",
+    where: "push/index.ts:57,70（購読の解除・鍵の更新）",
+    scopes: ["page"],
+    has: (g) => proto(g, "PushSubscription", "unsubscribe"),
+  },
+  {
     id: "Notification.requestPermission",
     where: "push/index.ts:44（通知の許可）",
     scopes: ["page"],

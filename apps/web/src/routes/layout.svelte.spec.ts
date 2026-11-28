@@ -29,7 +29,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function stubFull(): void {
+function stubFull(subscription: Record<string, unknown> = {}): void {
+  vi.stubGlobal(
+    "PushSubscription",
+    Object.assign(function () {}, {
+      prototype: { toJSON: () => null, unsubscribe: () => null, ...subscription },
+    }),
+  );
   vi.stubGlobal(
     "PushManager",
     class {
@@ -94,3 +100,14 @@ test("ページの読み込みが終わる前は登録せず、load のあとに
   expect(register).toHaveBeenCalledOnce();
   state.mockRestore();
 });
+
+test.each(["toJSON", "unsubscribe"])(
+  "PushSubscription.%s が無ければ専用の画面で、起動も購読も登録も始めない",
+  (method) => {
+    stubFull({ [method]: undefined });
+    render(Layout, { children, params: {}, data: {} });
+    expect(screen.getByRole("heading").textContent).toBe("この iOS では使えません");
+    expect(init).not.toHaveBeenCalled();
+    expect(register).not.toHaveBeenCalled();
+  },
+);
