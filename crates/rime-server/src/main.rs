@@ -10,6 +10,7 @@ use nostr::prelude::PublicKey;
 use rime_server::{
   api::Api,
   config::{JobProtocol, REGISTRATION_ENV, registration},
+  observability::{self, ErrorType},
   push::{self, PushDestinations, WebPush},
   relay::{RelayConfig, RelayPolicy},
   store::{Clock as _, Store, SystemClock},
@@ -31,13 +32,39 @@ struct FileConfig {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
   let command: Vec<_> = std::env::args_os().skip(1).collect();
-  let logging = tracing_subscriber::fmt()
-    .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")));
   if !command.is_empty() {
-    logging.with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt()
+      .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+      .with_writer(std::io::stderr)
+      .init();
     return administer(&command).await;
   }
-  logging.init();
+  let _observability = observability::Config::from_env()?.start().await?;
+  if let Err(error) = serve().await {
+    observability::report(ErrorType::Server);
+    bail!("{}", safe_server_failure(&error));
+  }
+  Ok(())
+}
+
+fn safe_server_failure(error: &anyhow::Error) -> &'static str {
+  if error.is::<rime_server::config::BadRegistration>() {
+    return "REGISTRATION must be invite, open or closed";
+  }
+  match error.downcast_ref::<&'static str>().copied() {
+    Some(
+      message @ ("RIME_MASTER_KEY_FILE is required"
+      | "RIME_ADDR must be a socket address"
+      | "data directory is already locked"
+      | "master key is already in use"
+      | "RIME_VAPID_PRIVATE_KEY_FILE is required"
+      | "invalid RIME_KIT_ORIGIN"),
+    ) => message,
+    _ => "rime-server failed",
+  }
+}
+
+async fn serve() -> anyhow::Result<()> {
   let registration = match std::env::var(REGISTRATION_ENV) {
     Ok(value) => registration(Some(&value))?,
     Err(std::env::VarError::NotPresent) => registration(None)?,
@@ -46,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
   let addr: SocketAddr = std::env::var("RIME_ADDR")
     .unwrap_or_else(|_| DEFAULT_ADDR.to_owned())
     .parse()
-    .context("RIME_ADDR must be a socket address such as 127.0.0.1:8080")?;
+    .context("RIME_ADDR must be a socket address")?;
   let config = load_config()?;
   let job_protocol = JobProtocol::from_env()?;
   let (router, maintenance, delivery, mut nip46) = if api_configured() {
@@ -106,10 +133,7 @@ async fn main() -> anyhow::Result<()> {
   let listener = tokio::net::TcpListener::bind(addr)
     .await
     .with_context(|| format!("failed to bind {addr}"))?;
-  let addr = listener
-    .local_addr()
-    .context("failed to read bound address")?;
-  tracing::info!(%addr, "rime-server listening");
+  tracing::info!(name: "rime.server_listening", "rime-server listening");
 
   let server = axum::serve(
     listener,
@@ -141,7 +165,6 @@ async fn wait_for_nip46(task: Option<&mut JoinHandle<()>>) -> anyhow::Result<()>
     Err(error) if error.is_panic() => "panicked",
     Err(_) => "cancelled",
   };
-  tracing::error!(reason, "NIP-46 service stopped; exiting rime-server");
   bail!("NIP-46 service stopped ({reason})");
 }
 

@@ -1,0 +1,379 @@
+//! Opt-in server telemetry with fixed output schemas.
+
+mod metrics;
+#[cfg(test)]
+mod tests;
+
+use std::{
+  io::{self, Write},
+  net::SocketAddr,
+  sync::Arc,
+  time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context as _, Result};
+use sentry::{
+  Client, ClientOptions, Hub, TransportFactory, TransportOptions,
+  protocol::{Event, Exception, Level},
+  transports::UreqHttpTransportOptions,
+  types::{Dsn, Scheme},
+};
+use serde::Serialize;
+use tokio::{net::TcpListener, task::JoinHandle};
+use tracing::{Metadata, Subscriber};
+use tracing_subscriber::{
+  EnvFilter, Layer, layer::SubscriberExt as _, util::SubscriberInitExt as _,
+};
+
+pub(crate) use metrics::{JobMode, RelayDirection, metrics, relay_connected};
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Settings for the server's metrics listener, log format and Sentry transport.
+#[derive(Default)]
+pub struct Config {
+  metrics_addr: Option<SocketAddr>,
+  json_logs: bool,
+  dsn: Option<Dsn>,
+}
+
+impl std::fmt::Debug for Config {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Config").finish_non_exhaustive()
+  }
+}
+
+impl Config {
+  /// Loads process environment settings.
+  ///
+  /// # Errors
+  /// A switch must be empty, `0` or `1`. The metrics address must be a
+  /// loopback socket address and the Sentry DSN must use HTTPS.
+  pub fn from_env() -> Result<Self> {
+    Self::read(|name| match std::env::var(name) {
+      Ok(value) => Ok(Some(value)),
+      Err(std::env::VarError::NotPresent) => Ok(None),
+      Err(std::env::VarError::NotUnicode(_)) => anyhow::bail!("invalid {name}"),
+    })
+  }
+
+  fn read(get: impl Fn(&str) -> Result<Option<String>>) -> Result<Self> {
+    let enabled = |name| match get(name)?.as_deref() {
+      None | Some("" | "0") => Ok(false),
+      Some("1") => Ok(true),
+      Some(_) => anyhow::bail!("{name} must be 0 or 1"),
+    };
+    let metrics_addr = if enabled("RIME_METRICS")? {
+      let ip = get("RIME_METRICS_ADDR")?
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "127.0.0.1:9090".into())
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback())
+        .context("RIME_METRICS_ADDR must be a loopback socket address")?;
+      Some(ip)
+    } else {
+      None
+    };
+    let dsn = get("RIME_SENTRY_DSN")?
+      .filter(|value| !value.is_empty())
+      .map(|value| {
+        value
+          .parse::<Dsn>()
+          .ok()
+          .filter(|dsn| dsn.scheme() == Scheme::Https)
+          .context("RIME_SENTRY_DSN must be a valid HTTPS Sentry DSN")
+      })
+      .transpose()?;
+    Ok(Self {
+      metrics_addr,
+      json_logs: enabled("RIME_JSON_LOGS")?,
+      dsn,
+    })
+  }
+
+  async fn bind_metrics(&self) -> Result<Option<TcpListener>> {
+    match self.metrics_addr {
+      Some(addr) => Ok(Some(
+        TcpListener::bind(addr)
+          .await
+          .context("could not bind RIME_METRICS_ADDR")?,
+      )),
+      None => Ok(None),
+    }
+  }
+
+  /// Starts the configured sinks and installs a panic hook for the daemon.
+  ///
+  /// # Errors
+  /// Returns an error if the loopback listener cannot bind.
+  ///
+  /// # Panics
+  /// Must be called once, before starting the daemon or installing another subscriber.
+  pub async fn start(self) -> Result<Guard> {
+    let listener = self.bind_metrics().await?;
+    let sentry = self.sentry(Arc::new(SentryTransport));
+    let client = sentry.as_ref().and_then(Hub::client);
+    let metrics_task = listener.map(metrics::start);
+    let filter = EnvFilter::builder()
+      .with_regex(false)
+      .try_from_env()
+      .unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::registry()
+      .with(ReportLayer { sentry })
+      .with(
+        LogLayer {
+          json: self.json_logs,
+          write: io::stdout,
+        }
+        .with_filter(filter),
+      )
+      .init();
+    // The default hook prints the untrusted panic payload to stderr.
+    install_panic_hook();
+    Ok(Guard {
+      client,
+      metrics_task,
+    })
+  }
+
+  fn sentry(&self, transport: Arc<dyn TransportFactory>) -> Option<Hub> {
+    let dsn = self.dsn.clone()?;
+    let mut options = ClientOptions::default();
+    options.dsn = Some(dsn);
+    options.default_integrations = false;
+    options.send_default_pii = false;
+    options.server_name = None;
+    options.shutdown_timeout = SHUTDOWN_TIMEOUT;
+    options.before_breadcrumb = Some(Arc::new(|_| None));
+    options.before_send = Some(Arc::new(|event| scrub_sentry(&event)));
+    options.transport = Some(transport);
+    let client = Client::from(options);
+    // Neither process-wide Sentry options nor another hub's scope are used.
+    Some(Hub::new(Some(Arc::new(client)), Arc::default()))
+  }
+}
+
+fn install_panic_hook() {
+  std::panic::set_hook(Box::new(|_| report(ErrorType::Panic)));
+}
+
+/// Keeps telemetry sinks active for the lifetime of the server.
+pub struct Guard {
+  client: Option<Arc<Client>>,
+  metrics_task: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Guard {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("Guard").finish_non_exhaustive()
+  }
+}
+
+impl Drop for Guard {
+  fn drop(&mut self) {
+    if let Some(task) = &self.metrics_task {
+      task.abort();
+    }
+    if let Some(client) = &self.client {
+      client.close(Some(SHUTDOWN_TIMEOUT));
+    }
+  }
+}
+
+struct SentryTransport;
+
+impl TransportFactory for SentryTransport {
+  fn create_transport_with_options(&self, options: TransportOptions) -> Arc<dyn sentry::Transport> {
+    let agent = ureq::Agent::config_builder()
+      .proxy(None)
+      .max_redirects(0)
+      .timeout_global(Some(SHUTDOWN_TIMEOUT))
+      .build()
+      .new_agent();
+    Arc::new(
+      UreqHttpTransportOptions::from(options)
+        .with_agent(agent)
+        .build(),
+    )
+  }
+}
+
+macro_rules! error_types {
+  ($($(#[$attr:meta])* $variant:ident => $name:literal),+ $(,)?) => {
+    /// Closed set of error types allowed in telemetry.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ErrorType { $($(#[$attr])* $variant),+ }
+
+    impl ErrorType {
+      const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+      const fn as_str(self) -> &'static str {
+        match self { $(Self::$variant => $name),+ }
+      }
+
+      fn parse(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|kind| kind.as_str() == name)
+      }
+    }
+  };
+}
+
+error_types! {
+  /// HTTP handler returned 503.
+  ApiUnavailable => "api_unavailable",
+  /// HTTP handler returned 500.
+  ApiInternal => "api_internal",
+  /// NIP-46 persistence or scheduled maintenance failed.
+  JobStorage => "job_storage",
+  /// NIP-46 publication or its acknowledgment failed.
+  JobPublish => "job_publish",
+  /// A push delivery or queue operation failed.
+  PushDelivery => "push_delivery",
+  /// Connection to an external relay failed.
+  RelayConnect => "relay_connect",
+  /// The server could not start or continue serving.
+  Server => "server",
+  /// Rust panic.
+  Panic => "panic",
+  /// Other application ERROR event.
+  Other => "other",
+}
+
+fn sentry_event(kind: ErrorType) -> Event<'static> {
+  Event {
+    level: if kind == ErrorType::Panic {
+      Level::Fatal
+    } else {
+      Level::Error
+    },
+    exception: vec![Exception {
+      ty: kind.as_str().to_owned(),
+      ..Exception::default()
+    }]
+    .into(),
+    ..Event::default()
+  }
+}
+
+fn scrub_sentry(event: &Event<'_>) -> Option<Event<'static>> {
+  let kind = ErrorType::parse(&event.exception.values.first()?.ty)?;
+  // Rebuild instead of clearing selected fields. A newly added SDK field is
+  // excluded by default, as are caller-supplied timestamps and identifiers.
+  Some(sentry_event(kind))
+}
+
+const REPORT_TARGET: &str = "rime_server::observability::report";
+
+/// Records a failure without formatting the underlying error or its cause chain.
+pub fn report(kind: ErrorType) {
+  tracing::error!(target: REPORT_TARGET, error_type = kind.as_str());
+}
+
+fn is_server_event(meta: &Metadata<'_>) -> bool {
+  meta
+    .module_path()
+    .is_some_and(|module| module == "rime_server" || module.starts_with("rime_server::"))
+}
+
+fn event_error(event: &tracing::Event<'_>) -> Option<ErrorType> {
+  let meta = event.metadata();
+  if *meta.level() != tracing::Level::ERROR || !is_server_event(meta) {
+    return None;
+  }
+  if meta.target() == REPORT_TARGET && meta.module_path() == Some(module_path!()) {
+    #[derive(Default)]
+    struct ErrorTypeField(Option<ErrorType>);
+    impl tracing::field::Visit for ErrorTypeField {
+      fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "error_type" {
+          self.0 = ErrorType::parse(value);
+        }
+      }
+
+      fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+    let mut field = ErrorTypeField::default();
+    event.record(&mut field);
+    return field.0;
+  }
+  Some(ErrorType::Other)
+}
+
+struct ReportLayer {
+  sentry: Option<Hub>,
+}
+
+impl<S: Subscriber> Layer<S> for ReportLayer {
+  fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+    if self.sentry.is_none() && metrics().is_none() {
+      return;
+    }
+    if let Some(kind) = event_error(event) {
+      if let Some(metrics) = metrics() {
+        metrics.error(kind);
+      }
+      if let Some(hub) = &self.sentry {
+        hub.capture_event(sentry_event(kind));
+      }
+    }
+  }
+}
+
+struct LogLayer<F> {
+  json: bool,
+  write: F,
+}
+
+#[derive(Serialize)]
+struct LogLine<'a> {
+  timestamp_unix_ms: u64,
+  level: &'static str,
+  module: &'a str,
+  line: Option<u32>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  event: Option<&'a str>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  error_type: Option<&'static str>,
+}
+
+impl<S: Subscriber, W: Write, F: Fn() -> W + 'static> Layer<S> for LogLayer<F> {
+  fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+    let meta = event.metadata();
+    if !is_server_event(meta) {
+      return;
+    }
+    let line = LogLine {
+      timestamp_unix_ms: u64::try_from(
+        SystemTime::now()
+          .duration_since(UNIX_EPOCH)
+          .unwrap_or_default()
+          .as_millis(),
+      )
+      .unwrap_or(u64::MAX),
+      level: meta.level().as_str(),
+      module: meta.module_path().unwrap_or("rime_server"),
+      line: meta.line(),
+      event: meta.name().strip_prefix("rime."),
+      error_type: event_error(event).map(ErrorType::as_str),
+    };
+    // Serialize first and write the complete line in one operation.
+    let output = if self.json {
+      let Ok(mut output) = serde_json::to_string(&line) else {
+        return;
+      };
+      output.push('\n');
+      output
+    } else {
+      format!(
+        "{} {} {}:{} {}\n",
+        line.timestamp_unix_ms,
+        line.level,
+        line.module,
+        line.line.unwrap_or_default(),
+        line.error_type.or(line.event).unwrap_or_default()
+      )
+    };
+    let _ = (self.write)().write_all(output.as_bytes());
+  }
+}

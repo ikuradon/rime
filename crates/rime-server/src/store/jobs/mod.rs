@@ -9,7 +9,10 @@ mod relays;
 mod shared;
 mod signing;
 
-use std::sync::Arc;
+use std::{
+  sync::Arc,
+  time::{Duration, Instant},
+};
 
 use rime_api::{
   ApprovalWait, Hex32, JobClaimRequest, JobOutcome, JobOutcomeState, JobProgress, Lease, LeaseRef,
@@ -209,6 +212,7 @@ struct JobRow {
   approval_fence: Option<u64>,
   approval_deadline: Option<u64>,
   response_fence: Option<u64>,
+  approval_started_at: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -239,7 +243,7 @@ impl JobRow {
         "SELECT signer_key, client_key, request, outbound_device, deadline, state, j.fence,
           j.lease_id, j.device_key, signer_pair, user_pair, lease_expires_at, client_generation,
           sync_head, user_signature, ecdh_peer, completion_hash, response_id, session_applied,
-          shared, w.fence, approval_deadline, response_fence
+          shared, w.fence, approval_deadline, response_fence, w.started_at
          FROM jobs j LEFT JOIN job_approval_waits w ON w.job_id = j.id
          WHERE j.id = ?1 AND j.account_id = ?2",
         params![id, account],
@@ -300,7 +304,23 @@ impl JobRow {
       approval_fence: r.get(20)?,
       approval_deadline: r.get(21)?,
       response_fence: r.get(22)?,
+      approval_started_at: r.get(23)?,
     })
+  }
+
+  fn approval_wait(&self, now: u64) -> Option<Duration> {
+    self
+      .approval_started_at
+      .map(|started| Duration::from_secs(now.saturating_sub(started)))
+  }
+
+  fn observe_claim(&self, now: u64) {
+    if let Some(metrics) = crate::observability::metrics() {
+      if self.lease.is_some_and(|old| old.expires_at <= now) {
+        metrics.lease_expired();
+      }
+      metrics.job_claimed(self.id, Instant::now());
+    }
   }
 
   fn closed(&self, now: u64) -> bool {
@@ -903,6 +923,7 @@ impl Database {
       |r| r.get(0),
     )?;
     tx.commit()?;
+    job.observe_claim(now);
     if let Some(old) = job.lease {
       self.prune_job_nonces(old.id)?;
     }
@@ -942,6 +963,14 @@ impl Database {
     clear_lease(&tx, job.id, state, Some(now))?;
     let seq = shared::record_terminal_choice(&tx, job.id, op)?;
     tx.commit()?;
+    if let Some(metrics) = crate::observability::metrics() {
+      if job.lease.is_some_and(|lease| lease.expires_at <= now) {
+        metrics.lease_expired();
+      }
+      if state != "queued" {
+        metrics.job_ended(job.id, None, None, job.approval_wait(now));
+      }
+    }
     self.confirm_terminal_choice(seq)?;
     if let Some(lease) = job.lease {
       self.prune_job_nonces(lease.id)?;

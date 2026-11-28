@@ -355,9 +355,13 @@ impl Transport {
       }
       if let Ok(Ok((socket, ip))) = timeout(CONNECT_TIMEOUT, self.connect(url, attempt)).await {
         consecutive_failures = 0;
-        let invalid_events = Connection::new(socket, ip, &self.relay.config)
-          .run(self, url, &mut desired, &mut commands)
-          .await;
+        let invalid_events = {
+          let _connected =
+            crate::observability::relay_connected(crate::observability::RelayDirection::Outbound);
+          Connection::new(socket, ip, &self.relay.config)
+            .run(self, url, &mut desired, &mut commands)
+            .await
+        };
         if invalid_events {
           set_readiness(&desired, Readiness::Failed);
           let now = Instant::now();
@@ -370,6 +374,7 @@ impl Transport {
         }
         set_readiness(&desired, Readiness::Pending);
       } else {
+        crate::observability::report(crate::observability::ErrorType::RelayConnect);
         while let Ok(command) = commands.try_recv() {
           let _ = command
             .reply

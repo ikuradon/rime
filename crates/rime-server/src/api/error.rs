@@ -67,6 +67,15 @@ impl IntoResponse for Failure {
       ErrorCode::JobClosed => (StatusCode::GONE, "job closed"),
       ErrorCode::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
     };
+    match code {
+      ErrorCode::Unavailable => {
+        crate::observability::report(crate::observability::ErrorType::ApiUnavailable);
+      }
+      ErrorCode::Internal => {
+        crate::observability::report(crate::observability::ErrorType::ApiInternal);
+      }
+      _ => {}
+    }
     (
       status,
       Json(ApiError {

@@ -27,6 +27,7 @@ use tokio::{
 };
 
 use crate::{
+  observability::{ErrorType, report},
   ports::{self, Inbox, PushSender, PushTarget, RelayHub, RelayRef, Watch, WatchId},
   relay::{self, RelayConfig, RelayDestinationPolicy},
   store::{Clock, Store, jobs::JobError},
@@ -150,6 +151,7 @@ impl Service {
         .await;
       drop(request);
       if matches!(result, Err(JobError::Storage(_) | JobError::Unavailable)) {
+        report(ErrorType::JobStorage);
         let failures = self
           .intake_failures
           .fetch_add(1, Ordering::Relaxed)
@@ -208,10 +210,12 @@ impl Service {
     loop {
       interval.tick().await;
       if self.refresh_watches(&mut watches).await.is_err() {
+        report(ErrorType::JobStorage);
         watches.reconcile(&BTreeSet::new(), self.clock.now());
         tracing::debug!("could not refresh NIP-46 watches");
       }
       if self.store.maintain_jobs(self.clock.clone()).await.is_err() {
+        report(ErrorType::JobStorage);
         tracing::debug!("could not maintain NIP-46 jobs");
       }
       if relays
@@ -219,6 +223,7 @@ impl Service {
         .await
         .is_err()
       {
+        report(ErrorType::JobStorage);
         tracing::debug!("could not reconcile NIP-46 session watches");
       }
     }
@@ -238,6 +243,7 @@ impl Service {
       .take_job_pushes(DELIVERY_BATCH, self.clock.clone())
       .await
     else {
+      report(ErrorType::JobStorage);
       return;
     };
     // Creating send receivers starts the work. Keep at most one bounded
@@ -264,11 +270,13 @@ impl Service {
       .take_job_outbox(DELIVERY_BATCH, self.clock.clone())
       .await
     else {
+      report(ErrorType::JobStorage);
       return;
     };
     join_all(entries.into_iter().map(|entry| async move {
       let Ok(event) = serde_json::to_value(&entry.event).and_then(serde_json::from_value::<Event>)
       else {
+        report(ErrorType::JobStorage);
         tracing::warn!("could not decode stored NIP-46 response");
         return;
       };
@@ -277,23 +285,26 @@ impl Service {
       } else {
         RelayRef::External(entry.relay.clone())
       };
-      if entry.expires_at > self.clock.now()
-        && self
-          .hub
-          .publish(Arc::new(event), vec![relay.clone()])
-          .await
-          .is_ok_and(|results| {
-            results
-              .iter()
-              .any(|result| result.relay == relay && result.accepted)
-          })
-        && self
+      if entry.expires_at <= self.clock.now() {
+        return;
+      }
+      let accepted = self
+        .hub
+        .publish(Arc::new(event), vec![relay.clone()])
+        .await
+        .is_ok_and(|results| {
+          results
+            .iter()
+            .any(|result| result.relay == relay && result.accepted)
+        });
+      if !accepted
+        || self
           .store
           .ack_job_delivery(entry, self.clock.clone())
           .await
           .is_err()
       {
-        tracing::debug!("could not record NIP-46 publication acknowledgment");
+        report(ErrorType::JobPublish);
       }
     }))
     .await;
