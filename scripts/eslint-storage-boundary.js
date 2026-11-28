@@ -148,7 +148,7 @@ function checkGlob(context, node) {
     }
     if (resolve(dirname(context.filename), pattern.value) === wasmEntry) continue;
     context.report({
-      loc: pattern.loc ?? node.loc,
+      node: pattern,
       messageId: blockedImport(context.filename, pattern.value) ?? "dynamic",
     });
   }
@@ -176,7 +176,7 @@ function checkComputed(context, node) {
 
 /**
  * @param {import("eslint").Rule.RuleContext} context
- * @param {import("eslint").Rule.Node | null | undefined} source
+ * @param {(import("eslint").JSSyntaxElement & { value?: unknown }) | null | undefined} source
  */
 function checkImport(context, source) {
   if (source === null || source === undefined) return;
