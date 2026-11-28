@@ -1,4 +1,5 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- only the account fields used by the component */
+/* oxlint-disable import/max-dependencies -- exercises the rendered form with a projected mailbox and verified history */
 import type { JobOutcome } from "@rime/api-types";
 import { cleanup, render, screen } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
@@ -6,6 +7,10 @@ import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { freshFactory, hex, tab } from "../../storage/test-support.ts";
 import { SharedMailbox } from "../../worker/shared-mailbox.ts";
 import { displayHash } from "../../sync/shared-wire.ts";
+import { emptySharedState, historyKey } from "../../sync/shared-state.ts";
+import type { HistoryCandidate } from "../../sync/shared-types.ts";
+import type { CatchUpResult } from "../../sync/types.ts";
+import { requestExpiredNotice } from "../../signer/shared-proposal.ts";
 import type { Account } from "../account-flow.ts";
 import type * as SharedNavigation from "../shared-navigation.ts";
 
@@ -43,7 +48,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function setup() {
+async function setup(catchUp?: () => Promise<CatchUpResult>) {
   const db = tab(freshFactory());
   const mailbox = new SharedMailbox(db);
   await mailbox.project(
@@ -70,10 +75,63 @@ async function setup() {
     key: { publicKey: device },
     rt: { db },
     api: { now: () => 1000 },
+    log: { catchUp },
   } as unknown as Account;
   render(SharedConfirmation, { account, job });
   return mailbox;
 }
+
+test.each([
+  [27235, 2, requestExpiredNotice],
+  [24242, 2, requestExpiredNotice],
+  [24242, 3, "処理済み"],
+])(
+  "kind %i terminal display uses the selected execution fence %i",
+  async (eventKind, executionFence, text) => {
+    const responseEventId = hex(10);
+    const record: HistoryCandidate = {
+      kind: "job_history",
+      jobId: job,
+      executionFence,
+      responseEventId,
+      jobDeadline: 2000,
+      client: hex(4),
+      display: { appName: "app", method: "sign_event", eventKind, summary: requestExpiredNotice },
+      mode: "manual",
+      result: "denied",
+    };
+    const shared = emptySharedState();
+    shared.historyCandidates.set(historyKey(record), {
+      record,
+      author: device,
+      originSeq: 1,
+      createdAt: 1600,
+    });
+    mocks.outcome.mockResolvedValue({
+      job_id: job,
+      state: "completed",
+      response_event_id: responseEventId,
+      response_fence: 2,
+      session_applied: false,
+    });
+    await setup(() =>
+      Promise.resolve({
+        result: "current",
+        snapshot: {
+          head: { seq: 1, hash: hex(11) },
+          anchor: new Uint8Array(),
+          clients: new Map(),
+          pending: new Map(),
+          secrets: new Set(),
+          currentRequest() {},
+          shared,
+        },
+      }),
+    );
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
+  },
+);
 
 test.each([
   ["completed", "処理済み"],

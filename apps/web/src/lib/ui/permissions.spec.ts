@@ -69,4 +69,17 @@ describe("nostrconnect:// preview", () => {
     expect(readNostrConnect(`nostrconnect://zz?relay=wss://a&secret=s`)).toBeNull();
     expect(readNostrConnect(`nostrconnect://${client}?secret=s`)).toBeNull();
   });
+
+  test.each([
+    ["sign_event", [{ from: 0, to: 65535 }]],
+    ["sign_event:42424", [{ from: 42424, to: 42424 }]],
+  ] as const)("legacy preview displays %s and the session-control methods", (sign, kinds) => {
+    const relays = "relay=wss%3A%2F%2Frelay.example";
+    const perms = encodeURIComponent(`${sign},get_public_key,switch_relays`);
+    const preview = readNostrConnect(`nostrconnect://${client}?${relays}&secret=s&perms=${perms}`);
+    expect(preview?.requested).toEqual({
+      methods: ["sign_event", "get_public_key", "switch_relays"],
+      kinds,
+    });
+  });
 });

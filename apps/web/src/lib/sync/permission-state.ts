@@ -129,6 +129,7 @@ function removeScope(
         ({ method, peer }) => method !== scope.method || peer !== scope.peer,
       ),
     };
+  if (!("signKind" in scope)) return current;
   const { signKind } = scope;
   const ranges = current.legacyKindRanges?.flatMap(({ from, to }) => {
     if (signKind < from || signKind > to) return [{ from, to }];
@@ -161,7 +162,7 @@ function applyPermissions(
     const current = permissionsForShared(client);
     client.permissionsV2 = removeScope(current, effect.scope);
     client.permissions = legacyProjection(client.permissionsV2);
-  } else {
+  } else if (effect.kind !== "grant") {
     client.permissions = emptyPermissions;
     delete client.permissionsV2;
   }

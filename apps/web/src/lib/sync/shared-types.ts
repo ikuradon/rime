@@ -32,6 +32,26 @@ export interface ClientMetadata {
   host: string | null;
 }
 
+export type PolicyScope =
+  | { relayUrl: string }
+  | { httpHost: string }
+  | { zap: true }
+  | { appData: { userKey: string; d: string } };
+
+export interface AppDataBinding {
+  userKey: string;
+  d: string;
+  eventId: string;
+}
+
+export type SignDetail =
+  | { type: "vanish"; relays: string[] }
+  | { type: "relay"; url: string }
+  | { type: "http"; url: string; method: string }
+  | { type: "blossom"; operation: string; expiration: number; servers: string[] }
+  | { type: "zap"; amount: string | null; peer: string }
+  | { type: "appData"; d: string; conflict?: true };
+
 export interface ApprovalDisplay {
   appName: string;
   method: string;
@@ -41,6 +61,10 @@ export interface ApprovalDisplay {
   recipient?: "self" | "other";
   requestedPermissions?: string;
   clientMetadata?: ClientMetadata | null;
+  signDetail?: SignDetail;
+  signingEventId?: string;
+  burst?: true;
+  scope?: PolicyScope;
 }
 
 export type ApprovalPending = RequestIdentity & {
@@ -62,6 +86,7 @@ export type ApprovalChoice = RequestIdentity & {
   action: "once" | "always" | "deny";
   template?: "minimal" | "basic" | "broad";
   peerWarningAccepted?: true;
+  scope?: PolicyScope;
   sessionBinding?: SessionBinding;
 };
 
@@ -148,6 +173,9 @@ export interface PolicyState {
   ended: Map<string, Map<number, { target: SessionTarget; originSeq: number }>>;
   logout: Map<string, PendingLogout>;
   autoSign: Map<string, { client: string; eventKind: number; reservedAt: number }>;
+  autoSignHighWater: number;
+  scopes: Map<string, Map<string, PolicyScope>>;
+  appData: Map<string, AppDataBinding & { client: string; pendingJob?: string }>;
   audit: Map<string, Positioned<Extract<PolicyRecord, { kind: "security_event" }>>>;
   gaps: Extract<PolicyRecord, { kind: "security_gap" }>[];
   cursor: number;

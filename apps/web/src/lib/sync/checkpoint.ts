@@ -15,6 +15,7 @@ import {
 } from "./state.ts";
 import { readSharedCheckpoint, writeSharedCheckpoint } from "./shared-checkpoint.ts";
 import { isClientMetadata, isPermissionsV2 } from "./shared-wire.ts";
+import { assertScopeReservations, isProvisional } from "./scope.ts";
 import {
   decode,
   encode,
@@ -118,6 +119,7 @@ export function readCheckpoint(
     state.shared = readSharedCheckpoint(raw["shared"], base.seq, version === 3 ? 2 : 3);
   else invariant(raw["shared"] === undefined);
   readProvisional(state, opened, base.seq, version, signerKey);
+  assertScopeReservations(state.shared?.policy, state.pending);
   return state;
 }
 
@@ -141,8 +143,7 @@ function readProvisional(
       );
       invariant(
         (record.kind === "approve_session" ||
-          (record.kind === "decision" &&
-            (record.effect?.kind === "connect" || record.effect?.kind === "grant"))) &&
+          (record.kind === "decision" && isProvisional(record))) &&
           provisionalId(record) === piece.jobId &&
           !state.pending.has(piece.jobId),
       );

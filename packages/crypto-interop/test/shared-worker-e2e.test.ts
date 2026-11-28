@@ -2,7 +2,7 @@
 // oxlint-disable vitest/expect-expect, vitest/no-conditional-in-test -- parse observed HTTP and Web Push when counting fixture calls
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
-import { expect, test } from "vite-plus/test";
+import { expect, test, vi } from "vite-plus/test";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { v2 as nip44 } from "nostr-tools/nip44";
 import { SimplePool } from "nostr-tools/pool";
@@ -10,6 +10,7 @@ import { requestUrl } from "../../../apps/web/src/lib/account/integration-suppor
 import { devices } from "../../../apps/web/src/lib/account/index.ts";
 import { ApiClient } from "../../../apps/web/src/lib/api/index.ts";
 import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
+import { burstWarning, validSelection } from "../../../apps/web/src/lib/signer/shared-proposal.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
@@ -30,6 +31,8 @@ import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
 import { historyFromOutcome } from "../../../apps/web/src/lib/sync/shared-state.ts";
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
+import { STORES } from "../../../apps/web/src/lib/storage/index.ts";
+import { hex, rawPut } from "../../../apps/web/src/lib/storage/test-support.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
 
 /** `seen` が `expected` を、この順序で（間に別の段階があってよい）含むか。 */
@@ -57,6 +60,8 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
   let interruptReplay = false;
   let stoppedReplay: string | undefined;
   let stallNotifications = false;
+  let stopBeforeSignature = false;
+  let serverTimeUnavailable = false;
   // 署名器の段階の通知（観測用）。値を持たない段階名とジョブ ID だけ。
   const stages: [string, string][] = [];
   const stagesOf = (job: string) => stages.filter(([, id]) => id === job).map(([stage]) => stage);
@@ -110,6 +115,14 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
                 ? JSON.parse(new TextDecoder().decode(init.body))
                 : undefined;
             observed.push({ target, method: init?.method ?? "GET", body });
+            if (serverTimeUnavailable && target === "/v1/server")
+              return Promise.resolve(new Response(null, { status: 503 }));
+            if (stopBeforeSignature && isRecord(body) && body["step"] === "sign_user_event") {
+              stopBeforeSignature = false;
+              return Promise.resolve(
+                Response.json({ error: { code: "lease_lost" } }, { status: 409 }),
+              );
+            }
             if (stoppedReplay !== undefined && target.startsWith(stoppedReplay))
               return Promise.reject(new Error("worker stopped after republish"));
             if (interruptOrdinary !== undefined && target.endsWith("/complete")) {
@@ -565,7 +578,12 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     ).toBe(job);
     const retryDevice = generateSecretKey();
     lostDeferReplies = 2;
-    const interrupted = await inbound("lost-claim", "connect", [signerKey], retryDevice);
+    const interrupted = await inbound(
+      "lost-claim",
+      "connect",
+      [signerKey, "", "sign_event:1"],
+      retryDevice,
+    );
     const defers = observed.filter(
       ({ target, body }) =>
         target === `/v1/jobs/${interrupted}/steps` &&
@@ -584,7 +602,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     });
     if (projected === undefined) throw new Error("Missing interrupted wait");
     await expect(
-      d1Box.submit(projected, { action: "once", template: "minimal" }, pageApi.now()),
+      d1Box.submit(projected, { action: "once", template: "broad" }, pageApi.now()),
     ).resolves.toBe(true);
     dropResumeClaim = true;
     stallNotifications = true;
@@ -624,6 +642,40 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(
       observed.filter(({ target }) => target === `/v1/jobs/${interrupted}/complete`),
     ).toHaveLength(1);
+
+    if (!verifyReplayHistory) {
+      const client = getPublicKey(retryDevice);
+      const send = (id: string, draft: string) => inbound(id, "sign_event", [draft], retryDevice);
+      const deliver = async (receiver: SharedWorker, jobId: string) => {
+        const seen = arrivals.get(jobId);
+        if (seen === undefined) throw new Error("Missing delivery");
+        await receiver.push(seen.push);
+      };
+      const authority = { send, jobs, log: d1.log, worker, deliver, client };
+      await verifyTransientClock(authority, (unavailable) => {
+        serverTimeUnavailable = unavailable;
+      });
+      await verifyUnsignedHandoff({
+        ...authority,
+        backup,
+        primary: d1,
+        secondary: local,
+        origin: server.publicOrigin,
+        signerKey,
+        secret: retryDevice,
+        observed,
+        interrupt: () => {
+          stopBeforeSignature = true;
+        },
+      });
+      await verifyBurst({
+        ...authority,
+        jobs,
+        account: d1.account,
+        device: d1.key.publicKey,
+        mailbox: d1Box,
+      });
+    }
   } finally {
     pool.destroy();
     await server.close();
@@ -632,10 +684,225 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
   }
 }
 
+interface SigningFixture {
+  send: (id: string, draft: string) => Promise<string>;
+  jobs: Jobs;
+  log: Parameters<typeof current>[0];
+  worker: SharedWorker;
+  deliver: (receiver: SharedWorker, job: string) => Promise<void>;
+  client: string;
+}
+
+async function verifyTransientClock(
+  { send, jobs, log, worker, deliver, client }: SigningFixture,
+  unavailable: (value: boolean) => void,
+) {
+  const now = jobs.api.now();
+  const drafts = [
+    {
+      kind: 27235,
+      created_at: now,
+      content: "",
+      tags: [
+        ["u", "https://api.example/a"],
+        ["method", "GET"],
+      ],
+    },
+    {
+      kind: 24242,
+      created_at: now,
+      content: "",
+      tags: [
+        ["t", "delete"],
+        ["expiration", String(now + 120)],
+      ],
+    },
+  ];
+  /* oxlint-disable eslint/no-await-in-loop -- each clock failure precedes a retry of that logical request */
+  for (const draft of drafts) {
+    const id = `clock-${draft.kind}`;
+    unavailable(true);
+    const job = await send(id, JSON.stringify(draft));
+    expect(await jobs.outcome(job)).toMatchObject({ state: "open" });
+    expect((await current(log)).currentRequest(client, id)).toBeUndefined();
+    unavailable(false);
+    await deliver(worker, job);
+    expect(await jobs.outcome(job)).toMatchObject({ state: "awaiting_approval" });
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+}
+
+async function verifyUnsignedHandoff({
+  send,
+  jobs,
+  log,
+  worker,
+  deliver,
+  client,
+  backup,
+  primary,
+  secondary,
+  origin,
+  signerKey,
+  secret,
+  observed,
+  interrupt,
+}: SigningFixture & {
+  backup: SharedWorker;
+  primary: Awaited<ReturnType<typeof owner>>;
+  secondary: Awaited<ReturnType<typeof pair>>;
+  origin: string;
+  signerKey: string;
+  secret: Uint8Array;
+  observed: { target: string; body: unknown }[];
+  interrupt: () => void;
+}) {
+  const eventKind = 24242;
+  const key = (device: string) => [origin, primary.account, device, "auto-sign"];
+  const conversation = nip44.utils.getConversationKey(secret, signerKey);
+  const now = jobs.api.now();
+  async function openUnsigned(id: string) {
+    interrupt();
+    const draft = JSON.stringify({
+      kind: eventKind,
+      created_at: jobs.api.now(),
+      content: id,
+      tags: [
+        ["t", "get"],
+        ["expiration", String(jobs.api.now() + 200)],
+      ],
+    });
+    const job = await send(id, draft);
+    expect((await current(log)).currentRequest(client, id)?.original).toMatchObject({
+      jobId: job,
+      decision: { kind: "allow" },
+    });
+    expect(await jobs.outcome(job)).toMatchObject({ state: "open" });
+    return job;
+  }
+  async function verifyRetry(receiver: SharedWorker, job: string) {
+    const start = observed.length;
+    await deliver(receiver, job);
+    expect(await jobs.outcome(job)).toMatchObject({ state: "completed" });
+    const resumed = observed
+      .slice(start)
+      .filter(({ target }) => target.startsWith(`/v1/jobs/${job}/`));
+    expect(resumed.some(({ body }) => isRecord(body) && body["step"] === "sign_user_event")).toBe(
+      false,
+    );
+    const response = resumed.find(({ target }) => target.endsWith("/complete"))?.body;
+    if (
+      !isRecord(response) ||
+      !isRecord(response["response"]) ||
+      typeof response["response"]["content"] !== "string"
+    )
+      throw new Error("Missing encrypted response");
+    expect(JSON.parse(nip44.decrypt(response["response"]["content"], conversation))).toMatchObject({
+      error: "signature_rate_limited_retry",
+    });
+  }
+
+  await rawPut(secondary.db, STORES.permissionLog, key(secondary.key.publicKey), {
+    lastSeen: now,
+    entries: Array.from({ length: 10 }, (_, i) => ({
+      client,
+      eventKind,
+      reservedAt: now,
+      job: hex(i + 1),
+    })),
+  });
+  const takeover = await openUnsigned("full-device-handoff");
+  await verifyRetry(backup, takeover);
+
+  const failedRead = await openUnsigned("failed-window-read");
+  // oxlint-disable-next-line typescript/unbound-method -- the spy invokes this with its original receiver
+  const get = IDBObjectStore.prototype.get;
+  const abortRead = vi.spyOn(IDBObjectStore.prototype, "get").mockImplementation(function (
+    this: IDBObjectStore,
+    id,
+  ) {
+    const result: IDBRequest<unknown> = get.call(this, id);
+    if (Array.isArray(id) && id.at(-1) === "auto-sign") this.transaction.abort();
+    return result;
+  });
+  try {
+    await verifyRetry(worker, failedRead);
+  } finally {
+    abortRead.mockRestore();
+  }
+
+  const rollback = await openUnsigned("rolled-back-window");
+  const ahead = jobs.api.now() + 60;
+  await rawPut(primary.db, STORES.permissionLog, key(primary.key.publicKey), {
+    lastSeen: ahead,
+    entries: [{ client, eventKind, reservedAt: ahead, job: rollback }],
+  });
+  await verifyRetry(worker, rollback);
+  await rawPut(primary.db, STORES.permissionLog, key(primary.key.publicKey), {
+    lastSeen: jobs.api.now(),
+    entries: [],
+  });
+}
+
+// oxlint-disable-next-line vitest/no-conditional-expect -- this shared-flow phase runs once
+async function verifyBurst({
+  send,
+  jobs,
+  account,
+  device,
+  worker,
+  mailbox,
+  log,
+  client,
+}: {
+  send: (id: string, draft: string) => Promise<string>;
+  jobs: Jobs;
+  account: string;
+  device: string;
+  worker: SharedWorker;
+  mailbox: SharedMailbox;
+  log: Parameters<typeof current>[0];
+  client: string;
+}) {
+  function draft(index: number, kind = 1) {
+    return JSON.stringify({
+      kind,
+      created_at: jobs.api.now(),
+      content: `request ${index}`,
+      tags: [],
+    });
+  }
+  expect((await current(log)).permissionsV2?.(client)?.signKinds).toEqual([1]);
+  /* oxlint-disable eslint/no-await-in-loop -- the 11th request follows ten completed reservations */
+  for (let index = 0; index < 10; index += 1) {
+    const job = await send(`burst-${index}`, draft(index));
+    expect(await jobs.outcome(job)).toMatchObject({ state: "completed" });
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  const exact = draft(10);
+  const manual = await send("burst-manual", exact);
+  const form = await mailbox.read({ account, device, job: manual });
+  if (form === undefined) throw new Error("Missing burst approval");
+  expect(form.display.summary).toContain(burstWarning);
+  expect(validSelection(form.display, { action: "always" })).toBe(false);
+  expect(await mailbox.submit(form, { action: "once" }, jobs.api.now())).toBe(true);
+  await worker.resume(account, manual);
+  expect(await jobs.outcome(manual)).toMatchObject({ state: "completed" });
+  const retry = await send("burst-retry", exact);
+  expect(await jobs.outcome(retry)).toMatchObject({ state: "completed" });
+  expect(
+    (await current(log)).currentRequest(client, "burst-retry")?.original.onceSource?.jobId,
+  ).toBe(manual);
+  const distinct = await send("burst-distinct", draft(11));
+  expect(await jobs.outcome(distinct)).toMatchObject({ state: "awaiting_approval" });
+  const outside = await send("outside-template", draft(1, 20));
+  expect(await jobs.outcome(outside)).toMatchObject({ state: "awaiting_approval" });
+}
+
 test.skipIf(!e2eEnabled)(
-  "G1 U1–U7 U9–U11 U15–U17 U19 U20: shared connect survives worker recreation and competing choices",
+  "G1 U1–U7 U9–U11 U15–U17 U19 U20: shared approval, template intersection and burst retries",
   () => sharedFlow(false),
-  60_000,
+  90_000,
 );
 
 test.skipIf(!e2eEnabled)(

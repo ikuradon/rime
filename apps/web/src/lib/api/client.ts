@@ -52,7 +52,7 @@ function canonicalOrigin(value: string): boolean {
 
 /** Device clients use the public origin. A Vite proxy can pass the same target through. */
 export class ApiClient {
-  private clockOffset = { ms: 0 };
+  private clockOffset = { ms: 0, synced: false };
   private requestSignal: (() => AbortSignal) | undefined;
 
   constructor(
@@ -74,6 +74,10 @@ export class ApiClient {
 
   now(): number {
     return Math.floor((Date.now() + this.clockOffset.ms) / 1000);
+  }
+
+  hasServerTime(): boolean {
+    return this.clockOffset.synced;
   }
 
   /** Scope cancellation to one operation while sharing the server clock. */
@@ -117,6 +121,7 @@ export class ApiClient {
       throw new ApiFailure("invalid_response");
     }
     this.clockOffset.ms = info.server_time * 1000 - (before + Date.now()) / 2;
+    this.clockOffset.synced = true;
     return info;
   }
 

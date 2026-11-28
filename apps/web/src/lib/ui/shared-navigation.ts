@@ -1,5 +1,8 @@
 import type { JobOutcome } from "@rime/api-types";
 import { Jobs } from "../signer/jobs.ts";
+import { current } from "../signer/ledger.ts";
+import { requestExpiredNotice } from "../signer/shared-proposal.ts";
+import { historyFromOutcome } from "../sync/shared-state.ts";
 import { SharedMailbox, sharedHint, type SharedApprovalRow } from "../worker/shared-mailbox.ts";
 import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
@@ -51,6 +54,31 @@ export async function fromApprovalWorker(
 
 export function approvalOutcome(account: Account, job: string): Promise<JobOutcome> {
   return new Jobs(account.api.withSignal(AbortSignal.timeout(4000))).outcome(job);
+}
+
+/** Match the encrypted history to the server's selected response before showing its failure. */
+export async function signatureExpired(account: Account, outcome: JobOutcome): Promise<boolean> {
+  if (outcome.state !== "completed" || outcome.response_event_id === undefined) return false;
+  const { shared } = await current(account.log);
+  const saved = shared?.history.get(outcome.job_id);
+  if (saved !== undefined) {
+    const confirmed = historyFromOutcome(saved, outcome);
+    return confirmed !== undefined && expired(confirmed);
+  }
+  for (const candidate of shared?.historyCandidates.values() ?? []) {
+    const confirmed = historyFromOutcome(candidate, outcome);
+    if (confirmed !== undefined) return expired(confirmed);
+  }
+  return false;
+}
+
+function expired({ record }: NonNullable<ReturnType<typeof historyFromOutcome>>): boolean {
+  return (
+    record.kind === "job_history" &&
+    record.result !== "ok" &&
+    (record.display.eventKind === 27235 || record.display.eventKind === 24242) &&
+    record.display.summary === requestExpiredNotice
+  );
 }
 
 export function currentForm(row: SharedApprovalRow, outcome: JobOutcome, now: number): boolean {

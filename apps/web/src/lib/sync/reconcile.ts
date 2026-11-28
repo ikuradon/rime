@@ -5,6 +5,7 @@ import { historyFromOutcome, historyRetention, outcomeRetention } from "./shared
 import type { SharedState } from "./shared-types.ts";
 import { resolve, type State } from "./state.ts";
 import { invariant } from "./wire.ts";
+import { inSigningWindow } from "./sign-window.ts";
 
 type ReadOutcome = (id: string) => Promise<JobOutcome>;
 
@@ -61,6 +62,11 @@ export async function reconcileForCheckpoint(
   const state = structuredClone(original);
   const shared = state.shared;
   if (shared === undefined) return state;
+  if (shared.policy !== undefined) {
+    for (const [id, entry] of shared.policy.autoSign) {
+      if (!inSigningWindow(entry, now)) shared.policy.autoSign.delete(id);
+    }
+  }
 
   const deadlines = new Map<string, number>();
   for (const { record } of shared.pendingApprovals.values()) {

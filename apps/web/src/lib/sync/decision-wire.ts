@@ -2,6 +2,7 @@ import { isRecord } from "../api/error.ts";
 import type { Nip46Method, Permissions } from "../policy/index.ts";
 import type { LogDecision, Narrowing, Widening } from "./types.ts";
 import type { LogVersion } from "./wire.ts";
+import { isAppDataBinding, isScope, scopeKey } from "./scope.ts";
 import {
   hex,
   isApprovalSource,
@@ -68,7 +69,8 @@ function isNarrowing(x: unknown, version: LogVersion): x is Narrowing {
         only(x, "kind scope") &&
         isRecord(scope) &&
         ((only(scope, "signKind") && kind(scope["signKind"])) ||
-          (only(scope, "method peer") && isCryptoMethod(scope["method"]) && hex(scope["peer"])))
+          (only(scope, "method peer") && isCryptoMethod(scope["method"]) && hex(scope["peer"])) ||
+          (version === 3 && isScope(scope)))
       );
     }
     default:
@@ -87,7 +89,8 @@ function isWidening(x: unknown, version: LogVersion): x is Widening {
   return (
     isRecord(x) &&
     (x["kind"] === "connect" || x["kind"] === "grant") &&
-    encodedPermissions(x, version)
+    (encodedPermissions(x, version) ||
+      (version === 3 && x["kind"] === "grant" && only(x, "kind scope") && isScope(x["scope"])))
   );
 }
 
@@ -159,9 +162,11 @@ export function isDecision(x: unknown, version: LogVersion = 1): x is LogDecisio
 }
 
 function validDecisionPolicy(x: Record<string, unknown>, version: LogVersion): boolean {
-  const { autoSign, clientMetadata, decision, effect } = x;
-  if (version < 3) return autoSign === undefined && clientMetadata === undefined;
+  const { autoSign, appDataBinding, clientMetadata, decision, effect } = x;
+  if (version < 3)
+    return autoSign === undefined && clientMetadata === undefined && appDataBinding === undefined;
   return (
+    validScopeDecision(x) &&
     (clientMetadata === undefined ||
       (isRecord(effect) && effect["kind"] === "connect" && isClientMetadata(clientMetadata))) &&
     (autoSign === undefined ||
@@ -174,6 +179,29 @@ function validDecisionPolicy(x: Record<string, unknown>, version: LogVersion): b
         effect === undefined &&
         x["approvalSource"] === undefined &&
         x["onceSource"] === undefined))
+  );
+}
+
+function validScopeDecision(x: Record<string, unknown>): boolean {
+  const { appDataBinding, decision, effect } = x;
+  const scope =
+    isRecord(effect) && effect["kind"] === "grant" && isScope(effect["scope"])
+      ? effect["scope"]
+      : undefined;
+  if (appDataBinding === undefined && scope === undefined) return true;
+  if (
+    !isRecord(decision) ||
+    decision["kind"] !== "allow" ||
+    x["approvalSource"] === undefined ||
+    x["onceSource"] !== undefined ||
+    x["autoSign"] !== undefined
+  )
+    return false;
+  return (
+    appDataBinding === undefined ||
+    (isAppDataBinding(appDataBinding) &&
+      (effect === undefined ||
+        (scope !== undefined && scopeKey(scope) === scopeKey({ appData: appDataBinding }))))
   );
 }
 
@@ -231,7 +259,7 @@ function isRequestDecision(x: Record<string, unknown>, version: LogVersion): boo
     !isRecord(decision) ||
     !only(
       x,
-      "kind client requestId requestHash jobId decision effect consumeSecret approvalSource onceSource sessionBinding autoSign clientMetadata",
+      "kind client requestId requestHash jobId decision effect consumeSecret approvalSource onceSource sessionBinding autoSign appDataBinding clientMetadata",
     ) ||
     !validSources(x, version) ||
     !validDecisionPolicy(x, version)

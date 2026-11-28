@@ -58,6 +58,7 @@ export type PushResult =
       eventId: string;
       display?: ApprovalDisplay;
       automatic?: boolean;
+      client?: string;
     }
   | { kind: "released" | "ignored" | "handled" | "deferred" };
 

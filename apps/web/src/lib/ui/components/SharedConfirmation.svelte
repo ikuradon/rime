@@ -4,15 +4,35 @@
     approvalOutcome,
     currentForm,
     fromApprovalWorker,
+    signatureExpired,
     wakeApproval,
   } from "../shared-navigation.ts";
   import { SharedMailbox, type SharedApprovalRow } from "../../worker/shared-mailbox.ts";
-  import { validSelection, type SharedSelection } from "../../signer/shared-proposal.ts";
+  import {
+    requestExpiredNotice,
+    validSelection,
+    type SharedSelection,
+  } from "../../signer/shared-proposal.ts";
+  import {
+    expandTemplate,
+    parsePermissionClaims,
+    type PermissionTemplate,
+  } from "../../signer/templates.ts";
+  import { METHOD_LABELS } from "../permissions.ts";
   import type { Account } from "../account-flow.ts";
+
+  const templates = [
+    { id: "minimal", label: "最小" },
+    { id: "basic", label: "基本" },
+    { id: "broad", label: "広め" },
+  ] as const satisfies readonly { id: PermissionTemplate; label: string }[];
 
   let { account, job }: { account: Account; job: string } = $props();
   let row = $state<SharedApprovalRow>();
-  let phase = $state<"waiting" | "completed" | "expired_with_response" | "closed">("waiting");
+  const claims = $derived(parsePermissionClaims(row?.display.requestedPermissions ?? null));
+  let phase = $state<
+    "waiting" | "completed" | "signature_expired" | "expired_with_response" | "closed"
+  >("waiting");
   let peerWarningAccepted = $state(false);
   let submitting = $state(false);
   let failure = $state(false);
@@ -39,7 +59,9 @@
           outcome.state === "closed"
         ) {
           row = undefined;
-          phase = outcome.state;
+          const expired = await signatureExpired(account, outcome);
+          signal.signal.throwIfAborted();
+          phase = expired ? "signature_expired" : outcome.state;
           return;
         }
         const current =
@@ -110,8 +132,11 @@
 <h1>要求の確認</h1>
 {#if phase === "completed"}
   <p role="status">処理済み</p>
+{:else if phase === "signature_expired"}
+  <p role="status">{requestExpiredNotice}</p>
 {:else if phase === "expired_with_response"}
   <p role="status">承認期限切れ</p>
+  <p>依頼元のアプリから送り直してください。</p>
 {:else if phase === "closed"}
   <p role="status">終了しました</p>
 {:else if row === undefined}
@@ -122,6 +147,13 @@
     <p class="mono">{row.client}</p>
     <p>{row.display.method}{row.display.summary ? ` · ${row.display.summary}` : ""}</p>
     {#if row.display.peer}
+      <p>
+        {row.display.recipient === "self"
+          ? "自分宛て"
+          : row.display.method === "nip44_encrypt"
+            ? "DM の暗号化"
+            : "他人宛て"}
+      </p>
       <p>相手の鍵</p>
       <p class="mono">{row.display.peer}</p>
     {/if}
@@ -131,13 +163,32 @@
   {:else if row.phase === "accepted"}
     <p role="status">{row.other ? "別の端末で受け付けました。" : "判断を受け付けました。"}</p>
   {:else if row.display.method === "connect"}
-    <button
-      type="button"
-      disabled={submitting}
-      onclick={() => submit({ action: "once", template: "minimal" })}
-    >
-      つなぐ（このアプリの依頼はすべて毎回確認）
-    </button>
+    <p>アプリが求めた操作</p>
+    {#if !claims.declared}
+      <p>申告なし</p>
+    {:else if claims.signKinds.length === 0 && claims.crypto.length === 0}
+      <p>認識できる申告なし</p>
+    {:else}
+      {#if claims.signKinds.length > 0}<p>署名 kind {claims.signKinds.join("、")}</p>{/if}
+      {#each claims.crypto as method (method)}
+        <p>{METHOD_LABELS[method]}（初回確認）</p>
+      {/each}
+    {/if}
+    {#each templates as template (template.id)}
+      {@const kinds = expandTemplate(
+        template.id,
+        row.display.requestedPermissions ?? null,
+      ).signKinds}
+      <button
+        type="button"
+        disabled={submitting}
+        onclick={() => submit({ action: "once", template: template.id })}
+      >
+        つなぐ（{template.label} · {kinds.length === 0
+          ? "自動許可する kind なし"
+          : `自動許可 kind ${kinds.join("、")}`}）
+      </button>
+    {/each}
   {:else}
     <button type="button" disabled={submitting} onclick={() => submit({ action: "once" })}>
       今回だけ
@@ -147,6 +198,8 @@
         <input type="checkbox" bind:checked={peerWarningAccepted} />
         この相手との内容がアプリに渡り得ることを確認しました。
       </label>
+    {:else if row.display.recipient === "self" && row.display.method.endsWith("_decrypt")}
+      <p>今後自動を選ぶと、このアプリに他の自分宛てのデータも渡り得ます。</p>
     {/if}
     {#if validSelection(row.display, always)}
       <button type="button" disabled={submitting} onclick={() => submit(always)}>今後自動</button>

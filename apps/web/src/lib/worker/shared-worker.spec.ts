@@ -752,7 +752,12 @@ test.each([
   { enabled: false, details: true, sameEvent: true, body: undefined },
   { enabled: true, details: true, sameEvent: false, body: undefined },
   { enabled: true, details: false, sameEvent: true, body: "要求を自動処理しました" },
-  { enabled: true, details: true, sameEvent: true, body: "safe · 署名を自動処理しました" },
+  {
+    enabled: true,
+    details: true,
+    sameEvent: true,
+    body: "04040404…040404 · 署名を自動処理しました",
+  },
 ])(
   "automatic notification honors settings and the selected response ($enabled, $details, $sameEvent)",
   async ({ enabled, details, sameEvent, body }) => {
@@ -772,6 +777,7 @@ test.each([
       kind: "completed",
       eventId,
       automatic: true,
+      client,
       display: { appName: "safe", method: "sign_event" },
     });
     await r.make().push(push);
