@@ -310,9 +310,7 @@ async function proposedDecision(
     if (permit.kind === "allow")
       return { ...base, decision: { kind: "allow" }, onceSource: permit.source };
   }
-  if (request?.method === "sign_event" && !jobs.api.hasServerTime())
-    await jobs.api.server().catch(() => null);
-  const now = jobs.api.hasServerTime() ? jobs.api.now() : Number.NaN;
+  const now = request?.method === "sign_event" ? await signatureTime(jobs.api) : Number.NaN;
   const evaluated = sharedProposal(snapshot, identity.client, options.signerKey, parsed.request, {
     now,
     userKey: options.userKey,
@@ -555,7 +553,7 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
     share,
     display,
   } = input;
-  const auth = () => authorizeLatest(input);
+  const auth = () => authorizeLatest(input, record);
   const initial = await auth();
   notify(input.options, "signing", job.job_id);
   let answer: Answer =
@@ -603,11 +601,35 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
   };
 }
 
-async function authorizeLatest({ options: { log }, context: { jobs }, job, identity }: Inbound) {
-  return authorizeSharedEffect(jobs, identity, job.lease, await current(log), {
+async function signatureTime(api: SignerOptions["api"]): Promise<number> {
+  if (!api.hasServerTime()) await api.server().catch(() => null);
+  return api.hasServerTime() ? api.now() : Number.NaN;
+}
+
+async function authorizeLatest(
+  { options: { log, signerKey, userKey }, context: { jobs }, job, identity, request }: Inbound,
+  record: DecisionRecord,
+) {
+  const now = request?.method === "sign_event" ? await signatureTime(jobs.api) : Number.NaN;
+  const snapshot = await current(log);
+  const authorization = await authorizeSharedEffect(jobs, identity, job.lease, snapshot, {
     version: 2,
     clientGeneration: job.client_generation,
   });
+  if (authorization.kind === "deny" || request?.method !== "sign_event") return authorization;
+  const evaluated = sharedProposal(snapshot, identity.client, signerKey, request, {
+    now,
+    userKey,
+    relays: job.request.relays,
+  });
+  if (evaluated.kind === "deny") return evaluated;
+  if (
+    evaluated.kind !== "allow" &&
+    record.approvalSource === undefined &&
+    record.onceSource === undefined
+  )
+    return { kind: "deny", reason: "permission_changed" } as const;
+  return authorization;
 }
 
 export async function appendApproval(
