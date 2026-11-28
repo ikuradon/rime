@@ -101,7 +101,11 @@ test("start over reports checking when the previous creation has an uncertain re
   render(Page);
   await userEvent.setup().click(screen.getByRole("button", { name: "最初からやり直す" }));
   expect(mocks.abandon).toHaveBeenCalledOnce();
-  expect((await screen.findByRole("alert")).textContent).toContain("確認中");
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "確認のため「続ける」を押してください。",
+  );
+  await userEvent.setup().click(screen.getByRole("button", { name: "続ける" }));
+  expect(mocks.run).toHaveBeenCalledOnce();
   expect(mocks.start).not.toHaveBeenCalled();
 });
 

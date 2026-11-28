@@ -6,13 +6,18 @@ import { isDeviceAccountRecord, isDeviceKeyRecord, isOpRecord, row } from "./rec
 import { PROGRESS, progressRow, type RegistrationProgress } from "./registration-progress.ts";
 import { META_KEYS, STORES, type OpRecord } from "./schema.ts";
 import { writerState, type Writer } from "./writer-source.ts";
+import {
+  readRecoveryBrowser,
+  recoveryBrowserKey,
+  type RecipientReservation,
+} from "./recipient-reservation.ts";
 
 const scope = [STORES.meta, STORES.deviceKeys, STORES.deviceAccounts, STORES.ops] as const;
 
 export interface RegistrationCancellation {
   key: string;
   origin: string;
-  kind: "account" | "join";
+  kind: "account" | RecipientReservation["kind"];
   progress?: RegistrationProgress;
   account?: string;
   identity?: PairingIdentity;
@@ -30,7 +35,7 @@ function readCancellation(
     !writer ||
     key === null ||
     key === undefined ||
-    (writer.kind !== "account" && writer.kind !== "join")
+    (writer.kind !== "account" && writer.kind !== "join" && writer.kind !== "recover")
   ) {
     visit(null);
     return;
@@ -56,7 +61,15 @@ function readCancellation(
         visit(null);
         return;
       }
-      readReferences(tx, { origin, key, kind, progress: progress?.progress }, visit);
+      const target = { origin, key, kind, progress: progress?.progress };
+      if (kind === "recover") {
+        readRecoveryBrowser(meta, origin, key, (matches) => {
+          if (matches) readReferences(tx, target, visit);
+          else visit(null);
+        });
+      } else {
+        readReferences(tx, target, visit);
+      }
     });
   });
 }
@@ -228,6 +241,7 @@ export function completeRegistrationCancellation(
         // A former bound key and its data are kept for reconciliation.
         if (state.account === undefined) keys.delete(state.key);
         if (state.kind === "account") meta.delete(PROGRESS);
+        if (state.kind === "recover") meta.delete(recoveryBrowserKey(state.origin));
         meta.delete(RESERVATION);
         meta.delete(META_KEYS.currentDeviceKey);
         advance(null);

@@ -17,6 +17,8 @@ import {
 import {
   acquireRegistration,
   currentDevicePublicKey,
+  loadRecipientReservation,
+  type RecipientReservation,
   type RegistrationLease,
 } from "../storage/index.ts";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
@@ -29,6 +31,7 @@ export interface Joining {
   attempt: RecipientEnrollment;
   invite: string;
   inviteUntil: number;
+  reservation: RecipientReservation | null;
 }
 
 /** 招待（rime-pair:…）を作る。すでにアカウントに入っていれば null。 */
@@ -54,6 +57,7 @@ export async function startJoining(
     if (current === null) await rememberDevice(lease.writer, deviceKey);
     const api = registrationClient(apiFor(rt, deviceKey), lease.writer);
     await api.server();
+    const reservation = await loadRecipientReservation(lease.writer, rt.origin);
     const attempt = await newAttempt(rt, api, deviceKey, current !== null, lease);
     if (attempt === null) {
       await lease.end();
@@ -61,7 +65,7 @@ export async function startJoining(
       return null;
     }
     attempt.retainLease(lease);
-    return { attempt, invite: attempt.invite(), inviteUntil: attempt.inviteUntil };
+    return { attempt, invite: attempt.invite(), inviteUntil: attempt.inviteUntil, reservation };
   } catch (error) {
     if (key === undefined) deviceKey?.free();
     await lease.end();
@@ -114,14 +118,15 @@ export async function pollJoining(
   }
 }
 
-/** Close the saved legacy QR procedure before permitting a different registration. */
+/** Close the saved recipient procedure before permitting a different registration. */
 export async function cancelJoining(
   rt: Runtime,
   expected: string,
   signal?: AbortSignal,
+  kind: RecipientReservation["kind"] = "join",
 ): Promise<RegistrationCancellationResult> {
   const lease = await acquireRegistration(rt.db, {
-    kind: "join",
+    kind,
     origin: rt.origin,
     expected,
     ...(signal === undefined ? {} : { signal }),

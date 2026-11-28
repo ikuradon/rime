@@ -73,7 +73,7 @@ const suppliers = ["offer", "recover", "kit-offer"] as const;
 const registrationOperations: Partial<Record<WriteOperation, readonly RegistrationKind[]>> = {
   "device-key": receivers,
   "registration-progress": ["account"],
-  "registration-cancel": ["account", "join"],
+  "registration-cancel": ["account", "join", "recover"],
   "device-account": receivers,
   pairing: receivers,
   share: receivers,

@@ -2,11 +2,14 @@ import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { sleep } from "../../lib/ui/time.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import type { RecipientReservation } from "../../lib/storage/index.ts";
 
 const mocks = vi.hoisted(() => ({
   startJoining: vi.fn<() => Promise<unknown>>(),
   pollJoining: vi.fn<() => Promise<unknown>>(),
   cancelJoining: vi.fn<() => Promise<string>>(),
+  loadReservation: vi.fn<() => Promise<RecipientReservation | null>>(),
+  resumed: false,
   releaseLease: vi.fn<() => Promise<void>>(),
   listeners: [] as ((event: MessageEvent<unknown>) => void)[],
 }));
@@ -26,8 +29,20 @@ vi.mock("$app/paths", () => ({
   asset: (path: string) => `/${path}`,
 }));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
-  app: { phase: "none", rt: {}, boot: { kind: "none" }, adopt: vi.fn<() => Promise<void>>() },
+  app: {
+    get phase() {
+      return mocks.resumed ? "joining" : "none";
+    },
+    rt: {},
+    get boot() {
+      return mocks.resumed
+        ? { kind: "joining", key: { publicKey: "11".repeat(32) } }
+        : { kind: "none" };
+    },
+    adopt: vi.fn<() => Promise<void>>(),
+  },
 }));
+vi.mock("../../lib/storage/index.ts", () => ({ loadRecipientReservation: mocks.loadReservation }));
 vi.mock("../../lib/ui/device-flow.ts", () => ({
   startJoining: mocks.startJoining,
   pollJoining: mocks.pollJoining,
@@ -37,6 +52,8 @@ vi.mock("../../lib/ui/device-flow.ts", () => ({
 const { default: Page } = await import("./+page.svelte");
 
 beforeEach(() => {
+  mocks.resumed = false;
+  mocks.loadReservation.mockResolvedValue(null);
   vi.stubGlobal("BroadcastChannel", FakeBroadcast);
   mocks.startJoining.mockResolvedValue({
     attempt: {
@@ -47,6 +64,7 @@ beforeEach(() => {
     },
     invite: "rime-pair:xyz",
     inviteUntil: Date.now() + 600_000,
+    reservation: { kind: "join", key: "11".repeat(32) },
   });
   mocks.pollJoining.mockResolvedValue(null);
   mocks.releaseLease.mockResolvedValue();
@@ -92,6 +110,37 @@ test("stopping hides the QR, releases the receiver and checks the registration w
   expect(screen.queryByLabelText("招待コード")).toBeNull();
   expect((await screen.findByRole("alert")).textContent).toContain("確認中");
 });
+
+test("a previously bound incomplete device with no reservation has no stop button", async () => {
+  mocks.resumed = true;
+  render(Page);
+  await waitFor(() => {
+    expect(mocks.loadReservation).toHaveBeenCalledOnce();
+  });
+  expect(screen.queryByRole("button", { name: "追加を中止" })).toBeNull();
+});
+
+test.each(["join", "recover"] as const)(
+  "stops the saved %s reservation and returns home",
+  async (kind) => {
+    const key = "11".repeat(32);
+    const assign = vi.fn<(path: string) => void>();
+    vi.stubGlobal("location", { assign });
+    mocks.resumed = true;
+    mocks.loadReservation.mockResolvedValue({ kind, key });
+    mocks.cancelJoining.mockResolvedValue("cancelled");
+    render(Page);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "追加を中止" }));
+    expect(mocks.cancelJoining).toHaveBeenCalledExactlyOnceWith(
+      {},
+      key,
+      expect.any(AbortSignal),
+      kind,
+    );
+    expect(mocks.releaseLease).not.toHaveBeenCalled();
+    expect(assign).toHaveBeenCalledExactlyOnceWith("/");
+  },
+);
 
 test("the invite is shown as a QR plus the text, and the secret is only in the pixels and the text box", async () => {
   mocks.startJoining.mockResolvedValue({

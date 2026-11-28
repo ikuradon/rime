@@ -4,6 +4,7 @@
   import { beforeNavigate } from "$app/navigation";
   import { resolve } from "$app/paths";
   import type { RecipientEnrollment } from "../../lib/account/index.ts";
+  import { loadRecipientReservation, type RecipientReservation } from "../../lib/storage/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import type { Runtime } from "../../lib/ui/runtime.ts";
   import { cancelJoining, pollJoining, startJoining } from "../../lib/ui/device-flow.ts";
@@ -31,13 +32,27 @@
   let wakeUp: (() => void) | undefined;
   let starting = $state(false);
   let cancelling = $state(false);
-  let reserved = $state<string>();
+  let reserved = $state<RecipientReservation | null>(null);
   let polling: Promise<void> | undefined;
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
   // 一度期限が来た試行は、端末の時計が戻っても期限切れのまま。「作り直す」でだけ戻る。
   let lapsed = $state(false);
   const expired = $derived(lapsed && !done);
+
+  $effect(() => {
+    const rt = app.rt;
+    if (app.phase === "loading" || rt === undefined) return;
+    let visible = true;
+    const restore = async () => {
+      const saved = await loadRecipientReservation(rt.db, rt.origin);
+      if (visible && !starting && !cancelling && attempt === undefined) reserved = saved;
+    };
+    void restore().catch(ignore);
+    return () => {
+      visible = false;
+    };
+  });
 
   // 期限で招待の文字列への参照を落とし、期限切れの招待のセッション（pairing_secret）を解放する（設計 4.5）。
   // 登録が成功していても同じ（画面の表示とは別）。開封の最中は解放を見送るので、秒ごとに繰り返す。
@@ -64,7 +79,7 @@
         return;
       }
       attempt = joining.attempt;
-      reserved = joining.attempt.key.publicKey;
+      reserved = joining.reservation;
       invite = joining.invite;
       until = joining.inviteUntil;
       lapsed = false;
@@ -78,21 +93,22 @@
 
   async function cancel(): Promise<void> {
     const rt = app.rt;
-    const boot = app.boot;
-    const key = reserved ?? (boot?.kind === "joining" ? boot.key.publicKey : undefined);
-    if (!rt || key === undefined || starting || cancelling) return;
+    const reservation = reserved;
+    if (!rt || reservation === null || starting || cancelling) return;
     cancelling = true;
     const previous = attempt;
     attempt = undefined;
     invite = "";
     until = 0;
-    error = "追加の状態を確認中です。";
+    error =
+      reservation.kind === "recover" ? "復旧の状態を確認中です。" : "追加の状態を確認中です。";
     try {
       await previous?.releaseLease();
       wakeUp?.();
       await polling;
       if (
-        (await cancelJoining(rt, key, pageLifetime.signal)) === "cancelled" &&
+        (await cancelJoining(rt, reservation.key, pageLifetime.signal, reservation.kind)) ===
+          "cancelled" &&
         !pageLifetime.signal.aborted
       )
         location.assign(resolve("/"));
@@ -201,11 +217,11 @@
       <button
         type="button"
         onclick={begin}
-        disabled={starting || cancelling || app.rt === undefined}
+        disabled={starting || cancelling || app.rt === undefined || reserved?.kind === "recover"}
       >
         招待コードを作る
       </button>
-      {#if reserved || app.boot?.kind === "joining"}
+      {#if reserved !== null}
         <button type="button" class="secondary" onclick={cancel} disabled={starting || cancelling}>
           追加を中止
         </button>
@@ -280,9 +296,11 @@
         </p>
       {/if}
     </section>
-    <button type="button" class="secondary" onclick={cancel} disabled={cancelling}>
-      追加を中止
-    </button>
+    {#if reserved !== null}
+      <button type="button" class="secondary" onclick={cancel} disabled={cancelling}>
+        追加を中止
+      </button>
+    {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   {/if}
 </main>

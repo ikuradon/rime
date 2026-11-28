@@ -88,6 +88,7 @@ export {
   type RegistrationLease,
 } from "./ownership.ts";
 export { checkRegistration } from "./db.ts";
+export { loadRecipientReservation, type RecipientReservation } from "./recipient-reservation.ts";
 export {
   canCancelRegistration,
   cancellationEnrollmentIds,

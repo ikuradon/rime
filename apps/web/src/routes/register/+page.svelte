@@ -196,6 +196,8 @@
         pageLifetime.signal.throwIfAborted();
         registration = undefined;
         location.assign(resolve("/"));
+      } else if (stage !== "takeover" && step === "account") {
+        error = "登録の状態を確認中です。確認のため「続ける」を押してください。";
       }
     } catch (cause) {
       error = describeError(cause);

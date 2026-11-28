@@ -44,7 +44,7 @@ export async function cancelRegistration(
   const ids = cancellationEnrollmentIds(before);
   const unbound = before.account === undefined;
   try {
-    if (before.kind === "join") {
+    if (before.kind !== "account") {
       await api.server();
       ids.push(...(await pendingIds(api, unbound)));
     }
@@ -57,7 +57,7 @@ export async function cancelRegistration(
         if (!terminal(error)) throw error;
       });
     }
-    if (before.kind === "join" && (await pendingIds(api, unbound)).length > 0) return "checking";
+    if (before.kind !== "account" && (await pendingIds(api, unbound)).length > 0) return "checking";
     return (await completeRegistrationCancellation(writer, before, ids)) ? "cancelled" : "checking";
   } catch (error) {
     if (error instanceof ApiFailure || (error instanceof Error && error.name === "AbortError"))
