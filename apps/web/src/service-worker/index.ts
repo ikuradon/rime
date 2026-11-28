@@ -87,6 +87,24 @@ const shared =
       })
     : undefined;
 
+const cleanup = async () => {
+  await shared?.cleanup();
+};
+const collectShared = () => cleanup().then(collect);
+
+function waitForShared(
+  event: ExtendableEvent,
+  work: Promise<void>,
+  sweep: () => Promise<void>,
+): void {
+  event.waitUntil(
+    work.then(sweep, async (error: unknown) => {
+      await sweep();
+      throw error;
+    }),
+  );
+}
+
 approvalChannel.addEventListener("message", (event) => {
   handler.receiveApproval(event.data);
 });
@@ -97,6 +115,7 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(self.clients.claim());
+  if (shared !== undefined) event.waitUntil(collectShared());
 });
 
 function payload(event: PushEvent): unknown {
@@ -110,25 +129,31 @@ function payload(event: PushEvent): unknown {
 self.addEventListener("push", (event) => {
   const data = payload(event);
   const message = shared === undefined ? null : parsePushMessage(data);
-  const keepAlive = (cleanup: Promise<void>) => {
-    event.waitUntil(cleanup);
+  const keepAlive = (pending: Promise<void>) => {
+    event.waitUntil(pending);
   };
-  if (shared !== undefined && message?.type === "job") {
-    event.waitUntil(
-      shared
-        .push(message, keepAlive)
-        .catch(() => {})
-        .then(() => shared.tick(message.account_id)),
+  if (shared === undefined) {
+    event.waitUntil(handler.handle(data, keepAlive));
+  } else {
+    const work =
+      message?.type === "job"
+        ? shared.push(message, keepAlive).catch(() => {})
+        : handler.handle(data, keepAlive);
+    waitForShared(
+      event,
+      message?.type === "job" || message?.type === "sync"
+        ? work.then(() => shared.tick(message.account_id))
+        : work,
+      cleanup,
     );
-  } else if (shared !== undefined && message?.type === "sync") {
-    event.waitUntil(handler.handle(data, keepAlive).then(() => shared.tick(message.account_id)));
-  } else event.waitUntil(handler.handle(data, keepAlive));
+  }
   event.waitUntil(collect());
 });
 
 self.addEventListener("message", (event) => {
   if (!event.isTrusted) return;
-  if (event.data === CLEANUP_NOTIFICATIONS) event.waitUntil(collect());
+  if (event.data === CLEANUP_NOTIFICATIONS)
+    event.waitUntil(shared === undefined ? collect() : collectShared());
   if (
     shared === undefined ||
     event.source === null ||
@@ -138,9 +163,14 @@ self.addEventListener("message", (event) => {
   )
     return;
   const hint = sharedHint(event.data);
-  if (hint?.type === "approval.tick") event.waitUntil(shared.tick(hint.account));
+  if (hint?.type === "approval.tick")
+    waitForShared(event, shared.tick(hint.account), collectShared);
   if (hint?.type === "approval.resume")
-    event.waitUntil(shared.resume(hint.account, hint.job).then(() => shared.tick(hint.account)));
+    waitForShared(
+      event,
+      shared.resume(hint.account, hint.job).then(() => shared.tick(hint.account)),
+      collectShared,
+    );
 });
 
 self.addEventListener("notificationclick", (event) => {
@@ -161,6 +191,6 @@ self.addEventListener("notificationclick", (event) => {
   if (shared !== undefined && data !== null && typeof data === "object" && "url" in data) {
     const target = confirmationTarget(data.url, self.location.origin);
     const query = target === null ? null : parseConfirmQuery(target.searchParams);
-    if (query !== null) event.waitUntil(shared.resume(query.accountId, query.jobId));
+    if (query !== null) waitForShared(event, shared.resume(query.accountId, query.jobId), cleanup);
   }
 });

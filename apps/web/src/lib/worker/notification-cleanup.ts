@@ -22,7 +22,7 @@ type CleanupStorage = {
   open(name: string): Promise<CleanupCache>;
 };
 
-function stamp(notification: Displayed): { instance: string; shownAt: number } | null {
+export function notificationStamp(notification: Displayed) {
   const data: unknown = notification.data;
   if (
     data === null ||
@@ -33,7 +33,15 @@ function stamp(notification: Displayed): { instance: string; shownAt: number } |
     typeof data.shownAt !== "number"
   )
     return null;
-  return { instance: data.instance, shownAt: data.shownAt };
+  return {
+    instance: data.instance,
+    shownAt: data.shownAt,
+    fence:
+      "approvalFence" in data && typeof data.approvalFence === "number"
+        ? data.approvalFence
+        : undefined,
+    automatic: "automatic" in data && data.automatic === true,
+  };
 }
 
 /** 片付ける通知の個体を記録する。次の push や画面の表示で、十分古い個体だけを閉じる。 */
@@ -60,8 +68,8 @@ export class NotificationCleanup {
     });
   };
 
-  current(tag: string): Promise<readonly Displayed[]> {
-    return this.registration.getNotifications({ tag });
+  current(tag?: string): Promise<readonly Displayed[]> {
+    return this.registration.getNotifications(tag === undefined ? undefined : { tag });
   }
 
   async closeAccount(account: string): Promise<void> {
@@ -73,17 +81,11 @@ export class NotificationCleanup {
     );
   }
 
-  async closeCurrent(tag: string, signal: AbortSignal): Promise<void> {
-    const shown = await this.current(tag);
-    signal.throwIfAborted();
-    // The snapshot belongs to this lock tenure. Its instance IDs are safe to
-    // journal even if the lock is released while the cache write is pending.
-    await Promise.all(shown.map((notification) => this.dismiss(notification)));
-  }
-
   close = async (tag: string, instance: string): Promise<void> => {
     const notifications = await this.registration.getNotifications({ tag });
-    const target = notifications.find((notification) => stamp(notification)?.instance === instance);
+    const target = notifications.find(
+      (notification) => notificationStamp(notification)?.instance === instance,
+    );
     if (target === undefined) {
       // 確認通知の表示が進行中でも、push の存続中にこの個体を予約しておく。
       await this.reserve(instance);
@@ -93,7 +95,7 @@ export class NotificationCleanup {
   };
 
   async dismiss(notification: Displayed): Promise<void> {
-    const entry = stamp(notification);
+    const entry = notificationStamp(notification);
     if (entry === null) {
       // 更新前の通知は後で照合できないので、このオブジェクトだけを閉じる。
       notification.close();
@@ -109,7 +111,7 @@ export class NotificationCleanup {
     const pending = await cache.keys();
     const displayed = new Map<string, { notification: Displayed; shownAt: number }>();
     for (const notification of await this.registration.getNotifications()) {
-      const entry = stamp(notification);
+      const entry = notificationStamp(notification);
       if (entry !== null)
         displayed.set(this.key(entry.instance), { notification, shownAt: entry.shownAt });
     }

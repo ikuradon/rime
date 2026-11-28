@@ -9,20 +9,23 @@ import type { PushResult, Signer } from "../signer/index.ts";
 import type { PermissionLog } from "../sync/index.ts";
 import type { PermissionSnapshot } from "../sync/types.ts";
 import { approvalKey } from "../sync/shared-state.ts";
+import { openOutcome } from "../sync/reconcile.ts";
 import { isRecord } from "../api/error.ts";
 import { confirmUrl, jobLockName } from "../ui/confirm-contract.ts";
 import { shortKey } from "../ui/client-meta.ts";
 import type { DbSource } from "../storage/index.ts";
 import type { WorkerDeps } from "./handler-types.ts";
 import { jobNotice, jobTag, NOTICE_ASK } from "./notice.ts";
-import type { NotificationCleanup } from "./notification-cleanup.ts";
-import { notificationSettings, SharedMailbox } from "./shared-mailbox.ts";
+import { notificationStamp, type NotificationCleanup } from "./notification-cleanup.ts";
+import { NotificationMailbox, notificationSettings } from "./notification-mailbox.ts";
+import { SharedMailbox } from "./shared-mailbox.ts";
 import { Tenure } from "./tenure.ts";
 
 type JobPush = Extract<PushMessage, { type: "job" }>;
 const NOTIFICATION_LOOKUP_MS = 250;
 const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
+const temporaryTag = (tag: string) => `${tag}:temporary`;
 
 export interface SharedSession {
   account: string;
@@ -51,47 +54,132 @@ interface SharedWorkerOptions {
 
 export class SharedWorker {
   private readonly mailbox: SharedMailbox;
+  private readonly notifications: NotificationMailbox;
   private readonly notificationFailures = new Set<string>();
-  private readonly replacedApprovals = new Map<string, { fence: number }>();
+  private readonly presentations = new Map<string, Promise<void>>();
   private readonly ticks = new Map<string, Promise<void>>();
   private readonly held = new Map<string, number>();
 
   constructor(private readonly options: SharedWorkerOptions) {
     this.mailbox = new SharedMailbox(options.db);
+    this.notifications = new NotificationMailbox(options.db);
   }
 
   async push(
     { account_id: account, job_id: job, deadline }: JobPush,
     keepAlive?: (cleanup: Promise<void>) => void,
   ): Promise<void> {
-    const { notifier } = this.options;
     const tag = jobTag(account, job);
-    const shown = await this.currentNotice(tag);
-    const previousFence = shown
-      .map(({ data }: { data: unknown }) => (isRecord(data) ? data["approvalFence"] : undefined))
-      .find((fence) => typeof fence === "number");
-    const instance = crypto.randomUUID();
-    const replaced = await this.show(jobNotice(account, job, deadline, false), instance);
-    if (replaced && previousFence !== undefined)
-      this.replacedApprovals.set(tag, { fence: previousFence });
-    const cleanup = notifier.reserve(instance).catch(() => {});
-    keepAlive?.(cleanup);
+    await this.present(tag, () => this.showDelivery(account, job, deadline, keepAlive)).catch(
+      (error: unknown) => this.options.report?.("notification.delivery", error),
+    );
     await this.options.syncClock();
     await this.job(account, job, true);
   }
 
-  private async currentNotice(tag: string) {
-    const fallback = Promise.withResolvers<[]>();
+  private async showDelivery(
+    account: string,
+    job: string,
+    deadline: number,
+    keepAlive?: (cleanup: Promise<void>) => void,
+  ): Promise<void> {
+    const tag = jobTag(account, job);
+    const spec = jobNotice(account, job, deadline, false);
+    spec.options.renotify = false;
+    const shown = await this.currentNotice(tag);
+    const instance = crypto.randomUUID();
+    if (shown === null) {
+      spec.options.tag = temporaryTag(tag);
+    } else {
+      const ids = { account, job };
+      const previous = await this.notifications.replacementFor(ids);
+      const stamp = shown
+        .map((notice) => notificationStamp(notice))
+        .find((value) => value !== null);
+      const observed =
+        stamp?.fence === undefined ? undefined : { original: stamp.instance, fence: stamp.fence };
+      const carried =
+        stamp &&
+        previous &&
+        (stamp.instance === previous.instance || stamp.instance === previous.previous)
+          ? { original: previous.original, fence: previous.fence, previous: stamp.instance }
+          : undefined;
+      const replaced = observed ?? carried;
+      if (replaced !== undefined) {
+        // Commit before asking the OS to replace the visible individual. Keep
+        // the replacement visible until verification can also observe dismissal.
+        await this.notifications.replace(ids, { ...replaced, instance });
+        await this.show(spec, instance);
+        // Terminal projection can commit while the OS is displaying the
+        // replacement. If it invalidated the record, this is now transient.
+        if ((await this.notifications.replacementFor(ids))?.instance !== instance) {
+          const cleanup = this.options.notifier.reserve(instance).catch(() => {});
+          keepAlive?.(cleanup);
+        }
+        return;
+      }
+    }
+    const cleanup = this.options.notifier.reserve(instance).catch(() => {});
+    keepAlive?.(cleanup);
+    await this.show(spec, instance);
+  }
+
+  private present(tag: string, action: () => Promise<void>): Promise<void> {
+    const operation = (this.presentations.get(tag) ?? Promise.resolve())
+      .catch(() => {})
+      .then(action)
+      .finally(() => {
+        if (this.presentations.get(tag) === operation) this.presentations.delete(tag);
+      });
+    this.presentations.set(tag, operation);
+    return operation;
+  }
+
+  private async currentNotice(tag?: string) {
+    const fallback = Promise.withResolvers<null>();
     const timer = setTimeout(() => {
-      fallback.resolve([]);
+      fallback.resolve(null);
     }, NOTIFICATION_LOOKUP_MS);
     try {
       return await Promise.race([
-        this.options.notifier.current(tag).catch(() => []),
+        this.options.notifier.current(tag).catch(() => null),
         fallback.promise,
       ]);
     } finally {
       clearTimeout(timer);
+    }
+  }
+
+  async cleanup(): Promise<void> {
+    try {
+      const intents = await this.notifications.cleanups();
+      if (intents.length === 0) return;
+      const shown = await this.currentNotice();
+      if (shown === null) return;
+      await Promise.all(
+        intents.map(async (intent) => {
+          const tag = jobTag(intent.account, intent.job);
+          await Promise.all(
+            shown
+              .filter((notice) => {
+                if (notice.tag !== tag && notice.tag !== temporaryTag(tag)) return false;
+                const stamp = notificationStamp(notice);
+                return (
+                  stamp !== null &&
+                  !stamp.automatic &&
+                  stamp.shownAt <= intent.through &&
+                  (intent.fence === undefined ||
+                    stamp.fence === undefined ||
+                    stamp.fence <= intent.fence)
+                );
+              })
+              .map((notice) => this.options.notifier.dismiss(notice)),
+          );
+          await this.notifications.finishCleanup(intent);
+        }),
+      );
+    } catch (error) {
+      this.options.report?.("notification.cleanup", error);
     }
   }
 
@@ -175,9 +263,7 @@ export class SharedWorker {
     const { account, device, jobs, log } = session;
     const job = outcome.job_id;
     const wait = outcome.approval;
-    const tag = jobTag(account, job);
-    if (this.replacedApprovals.get(tag)?.fence !== wait?.fence) this.replacedApprovals.delete(tag);
-    if (wait === undefined) {
+    if (wait === undefined || !openOutcome(outcome)) {
       if (outcome.state === "open" && delivered) {
         const result = await session.run(outcome);
         await this.after(session, outcome, result, delivered, signal);
@@ -187,6 +273,9 @@ export class SharedWorker {
       }
       return;
     }
+    const replacement = await this.notifications.replacementFor({ account, job }, signal);
+    if (replacement !== undefined && replacement.fence !== wait.fence)
+      await this.notifications.forgetReplacement({ account, job }, replacement.instance, signal);
     let snapshot = await current(log);
     const pending = this.pending(snapshot, outcome);
     if (pending === undefined) {
@@ -242,7 +331,7 @@ export class SharedWorker {
     }
 
     if (wait.deadline <= jobs.api.now()) {
-      this.replacedApprovals.delete(tag);
+      await this.project(session, outcome, undefined, signal);
       return;
     }
     if (selected.kind === "reconfirm") {
@@ -322,6 +411,10 @@ export class SharedWorker {
             ? `${result.display.appName} · ${operationLabel(result.display.method)}を自動処理しました`
             : "要求を自動処理しました";
         spec.options.renotify = false;
+        spec.options.data = {
+          url: confirmUrl(session.account, previous.job_id, session.jobs.api.now()),
+          automatic: true,
+        };
         signal.throwIfAborted();
         await this.show(spec);
       }
@@ -346,12 +439,6 @@ export class SharedWorker {
       signal,
       session.jobs.api.origin,
     );
-    if (pending === undefined || acceptedBy !== undefined) {
-      signal.throwIfAborted();
-      const tag = jobTag(account, outcome.job_id);
-      this.replacedApprovals.delete(tag);
-      void this.options.notifier.closeCurrent(tag, signal).catch(() => {});
-    }
     if (changed) {
       signal.throwIfAborted();
       await this.options.changed(account, outcome.job_id, signal);
@@ -363,23 +450,46 @@ export class SharedWorker {
     outcome: JobOutcome,
     signal: AbortSignal,
   ): Promise<void> {
+    await this.present(jobTag(session.account, outcome.job_id), () =>
+      this.presentApproval(session, outcome, signal),
+    );
+  }
+
+  private async presentApproval(
+    session: SharedSession,
+    outcome: JobOutcome,
+    signal: AbortSignal,
+  ): Promise<void> {
     const { account, device, jobs } = session;
     const job = outcome.job_id;
-    const tag = jobTag(account, job);
-    const replaced = this.replacedApprovals.get(tag);
+    const ids = { account, job };
     const row = await this.mailbox.read({ account, device, job }, signal);
-    // A late push may replace a visible approval notice. A previously dismissed
-    // notice has no visible fence to restore.
     if (
       row === undefined ||
       row.phase !== "ready" ||
       row.fence !== outcome.approval?.fence ||
-      row.deadline <= jobs.api.now() ||
-      (row.approvalNotified === true && replaced?.fence !== row.fence)
+      row.deadline <= jobs.api.now()
     )
       return;
     const { client, display, deadline, fence } = row;
+    const replaced = await this.notifications.replacementFor(ids, signal);
     const settings = await notificationSettings(this.options.db, signal);
+    if (replaced?.fence === fence) {
+      const shown = await this.currentNotice(jobTag(account, job));
+      if (shown === null) return;
+      const replacementStillVisible = shown.some((notice) => {
+        const stamp = notificationStamp(notice);
+        return (
+          stamp !== null &&
+          (stamp.instance === replaced.instance || stamp.instance === replaced.previous)
+        );
+      });
+      if (!replacementStillVisible) {
+        await this.mailbox.markApprovalNotified(row, signal);
+        await this.notifications.forgetReplacement(ids, replaced.instance, signal);
+        return;
+      }
+    } else if (row.approvalNotified === true) return;
     const spec = jobNotice(account, job, deadline, true);
     spec.options.body = settings.details
       ? `${shortKey(client)} · ${operationLabel(display.method)}の承認が必要です`
@@ -390,10 +500,10 @@ export class SharedWorker {
       approvalFence: fence,
     };
     signal.throwIfAborted();
-    if (await this.show(spec)) {
-      if (this.replacedApprovals.get(tag) === replaced) this.replacedApprovals.delete(tag);
-      await this.mailbox.markApprovalNotified(row, signal);
-    }
+    if (!(await this.show(spec))) return;
+    if (replaced !== undefined)
+      await this.notifications.forgetReplacement(ids, replaced.instance, signal);
+    await this.mailbox.markApprovalNotified(row, signal);
   }
 
   private async show(spec: ReturnType<typeof jobNotice>, instance?: string): Promise<boolean> {
