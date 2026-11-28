@@ -1,5 +1,8 @@
-import { assertHex32 } from "./bytes.ts";
+import { assertHex32, sameBytes } from "./bytes.ts";
 import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { RESERVATION } from "./ownership-rows.ts";
+import { deleteRegistrationProgress } from "./registration-progress.ts";
+import { writerState } from "./writer-source.ts";
 import { STORES } from "./schema.ts";
 
 interface PairingPair {
@@ -63,8 +66,28 @@ export function savePairingIdentity(
   identity: PairingIdentity,
 ): Promise<void> {
   const id = key(origin, deviceKey);
-  return commit(source, "pairing", (tx) => {
-    tx.objectStore(STORES.meta).put(identity, id);
+  if (!isIdentity(identity)) throw new TypeError("invalid pairing identity");
+  return commit(source, "pairing", (tx, fail, advance, current) => {
+    if (current?.key !== deviceKey || writerState(source)?.origin !== origin) {
+      fail(new Error("pairing identity does not match current registration"));
+      return;
+    }
+    const meta = tx.objectStore(STORES.meta);
+    onSuccess<unknown>(meta.get(id), (value) => {
+      if (value !== undefined && !isIdentity(value))
+        throw new TypeError("invalid pairing identity");
+      if (
+        value !== undefined &&
+        value.accountId === identity.accountId &&
+        value.senderKey === identity.senderKey &&
+        sameBytes(value.anchor, identity.anchor) &&
+        value.user.pairId === identity.user.pairId &&
+        value.signer.pairId === identity.signer.pairId
+      )
+        return;
+      meta.put(identity, id);
+      advance(deviceKey);
+    });
   });
 }
 
@@ -95,7 +118,43 @@ export function clearPairingIdentity(
   deviceKey: string,
 ): Promise<void> {
   const id = key(origin, deviceKey);
-  return commit(source, "pairing", (tx) => {
-    tx.objectStore(STORES.meta).delete(id);
+  return commit(source, "pairing", (tx, fail, advance, current) => {
+    if (current?.key !== deviceKey || writerState(source)?.origin !== origin) {
+      fail(new Error("pairing identity does not match current registration"));
+      return;
+    }
+    const meta = tx.objectStore(STORES.meta);
+    onSuccess(meta.count(id), (count) => {
+      if (count !== 0) {
+        meta.delete(id);
+        advance(deviceKey);
+      }
+    });
+  });
+}
+
+export function completeRegistration(
+  source: DbSource,
+  origin: string,
+  deviceKey: string,
+): Promise<void> {
+  return commit(source, "pairing", (tx, fail, advance, current) => {
+    if (current?.key !== deviceKey || writerState(source)?.origin !== origin) {
+      fail(new Error("registration does not match current device"));
+      return;
+    }
+    const meta = tx.objectStore(STORES.meta);
+    onSuccess(meta.count(key(origin, deviceKey)), (identity) => {
+      if (identity === 0) {
+        fail(new Error("pairing identity missing"));
+        return;
+      }
+      onSuccess(meta.count(RESERVATION), (reservation) => {
+        if (reservation === 0) return;
+        meta.delete(RESERVATION);
+        if (writerState(source)?.kind === "account") deleteRegistrationProgress(meta);
+        advance(deviceKey);
+      });
+    });
   });
 }

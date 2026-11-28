@@ -1,13 +1,8 @@
+import { fixtureCreateAccount } from "../account/integration-support.ts";
+import type { RecipientEnrollment } from "../account/index.ts";
+import { fixtureOfferDevice, fixtureRecipient } from "../account/integration-support.ts";
 import type { AppendSyncReply, SyncHead } from "@rime/api-types";
-import {
-  createAccount,
-  KitEnrollment,
-  recoverySource,
-  offerDevice,
-  RecipientEnrollment,
-  reshareOperation,
-  storedSource,
-} from "../account/index.ts";
+import { KitEnrollment, recoverySource, reshareOperation, storedSource } from "../account/index.ts";
 import { initial, type DeviceServer } from "../account/integration-support.ts";
 import type { DeviceKey } from "../account/wasm.ts";
 import { opId } from "../api/index.ts";
@@ -40,7 +35,14 @@ export async function owner(
   const { wasm, signed } = server;
   const key = wasm.DeviceKey.generate();
   const db = tab(freshFactory());
-  const account = await createAccount(db, signed(key), key, opId(), "Owner", server.invite(index));
+  const account = await fixtureCreateAccount(
+    db,
+    signed(key),
+    key,
+    opId(),
+    "Owner",
+    server.invite(index),
+  );
   await initial(server, key, db, account);
   const trusted = wasm.TrustAnchor.first(account, key.publicKey);
   const anchor = trusted.toBytes();
@@ -78,9 +80,9 @@ export async function pair(
   const { wasm, signed } = server;
   const key = wasm.DeviceKey.generate();
   const db = tab(freshFactory());
-  const pairing = new RecipientEnrollment(wasm, db, signed(key), key, kind);
+  const pairing = await fixtureRecipient(wasm, db, signed(key), key, kind);
   try {
-    await offerDevice(
+    await fixtureOfferDevice(
       wasm,
       source.db,
       signed(source.key),

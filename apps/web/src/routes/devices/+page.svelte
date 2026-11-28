@@ -1,5 +1,7 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- Route lifecycle, device operations and scanner wiring.
   import { onDestroy, onMount, untrack } from "svelte";
+  import { beforeNavigate } from "$app/navigation";
   import type { DeviceKind, DeviceInfo, TransferInfo } from "@rime/api-types";
   import {
     cancelRevocation,
@@ -38,6 +40,10 @@
   let kitJob = $state.raw<KitJob>();
   let waitingForKit = $state(false);
   const pageLifetime = new AbortController();
+
+  beforeNavigate(({ from, to }) => {
+    if (from?.route.id !== to?.route.id) pageLifetime.abort();
+  });
 
   onDestroy(() => {
     pageLifetime.abort();
@@ -133,6 +139,7 @@
         invite.trim(),
         name.trim() === "" ? "新しい端末" : name.trim(),
         kind,
+        pageLifetime.signal,
       );
       invite = "";
       name = "";

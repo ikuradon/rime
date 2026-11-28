@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { replaceState } from "$app/navigation";
+  import { beforeNavigate, replaceState } from "$app/navigation";
   import { resolve } from "$app/paths";
   import { RecoveryBrowser } from "../../lib/account/recovery.ts";
   import { RecoveryChannel, recoveryNonce } from "../../lib/account/recovery-channel.ts";
@@ -27,6 +27,10 @@
   let framed = $state(false);
   let channel: RecoveryChannel | undefined;
   let disposed = false;
+  const pageLifetime = new AbortController();
+  beforeNavigate(({ from, to }) => {
+    if (from?.route.id !== to?.route.id) pageLifetime.abort();
+  });
 
   const progress: Record<RecoveryStep, string> = {
     offering: "キットからの再共有を待っています。",
@@ -70,6 +74,10 @@
         db,
         webOrigin,
         peer !== undefined && !replacement,
+        undefined,
+        peer === undefined
+          ? pageLifetime.signal
+          : AbortSignal.any([pageLifetime.signal, peer.signal]),
       );
       done = await recipient.completeIfRevoked();
       needsKit = !peer && !done;
@@ -117,6 +125,7 @@
     }
     return () => {
       disposed = true;
+      pageLifetime.abort();
       channel?.send("failure", null);
       channel?.close();
     };

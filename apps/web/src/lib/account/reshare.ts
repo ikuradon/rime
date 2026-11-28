@@ -14,9 +14,9 @@ import { isRecord } from "../api/error.ts";
 import {
   deleteEnrollment,
   loadEnrollment,
+  limitRegistration,
   readShare,
   saveEnrollmentContribution,
-  saveEnrollmentEnvelope,
   type DbSource,
 } from "../storage/index.ts";
 import { devices, knownSharesForReshare } from "./devices.ts";
@@ -141,24 +141,28 @@ async function contribution(
   let saved = await loadEnrollment(db, id);
   if (!saved) {
     const commitment = decode(ticket.start.server_commitment);
-    const result = wasmCall(
-      () => wasm.reshareStart(share, context, commitment, known),
-      "invalid_response",
-    );
-    try {
-      saved = await saveEnrollmentContribution(db, id, result);
-    } finally {
-      result.free();
-    }
-  }
-  let envelope = saved.envelope;
-  if (!envelope) {
     const secret = decode(invite.pairing_secret);
     try {
-      const box = wasmCall(() =>
-        wasm.sealBundle(offer.key, invite.device_key, secret, saved.forNewDevice, offer.anchor),
+      const result = wasmCall(
+        () => wasm.reshareStart(share, context, commitment, known),
+        "invalid_response",
       );
-      envelope = await saveEnrollmentEnvelope(db, id, utf8.encode(JSON.stringify(box)));
+      try {
+        const recipientBytes = result.forNewDevice;
+        try {
+          const box = wasmCall(() =>
+            wasm.sealBundle(offer.key, invite.device_key, secret, recipientBytes, offer.anchor),
+          );
+          saved = await saveEnrollmentContribution(db, id, {
+            forServer: result.forServer,
+            envelope: utf8.encode(JSON.stringify(box)),
+          });
+        } finally {
+          recipientBytes.fill(0);
+        }
+      } finally {
+        result.free();
+      }
     } finally {
       secret.fill(0);
     }
@@ -166,7 +170,7 @@ async function contribution(
   return {
     step: "reshare_contribution",
     for_server: encode(saved.forServer),
-    sealed_for_new_device: envelopeOf(envelope),
+    sealed_for_new_device: envelopeOf(saved.envelope),
   };
 }
 
@@ -236,6 +240,7 @@ export async function offerReshare(
       { name, kind, purpose },
       digest,
     );
+    limitRegistration(db, api.millisecondsUntil(ticket.expires_at));
     const id = ticket.enrollment_id;
     const context = wasmCall(() =>
       wasm.reshareContext(share, source.accountId, id, invite.device_key, known),

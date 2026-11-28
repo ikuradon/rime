@@ -48,10 +48,11 @@ export function isDeviceAccountRecord(value: unknown): value is DeviceAccountRec
 export function isEnrollmentRecord(value: unknown): value is EnrollmentRecord {
   return (
     isObject(value) &&
+    value["v"] === 5 &&
     typeof value["enrollmentId"] === "string" &&
     value["forServer"] instanceof Uint8Array &&
-    value["forNewDevice"] instanceof Uint8Array &&
-    isNullableBytes(value["envelope"])
+    value["envelope"] instanceof Uint8Array &&
+    typeof value["createdAt"] === "number"
   );
 }
 

@@ -1,3 +1,4 @@
+import { fixtureRecipient } from "./integration-support.ts";
 /* oxlint-disable import/max-dependencies -- exercises the normal UI, account, and recovery flows together */
 import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { readShare, loadCurrentDeviceKey, loadPairingIdentity } from "../storage/index.ts";
@@ -14,7 +15,7 @@ import { boot } from "../ui/account-flow.ts";
 import { ignore } from "../ui/time.ts";
 import { waitForSavedKit } from "../../../../kit/src/routes/kit-verification.ts";
 import { ApiClient, opId } from "../api/index.ts";
-import { devices, KitEnrollment, RecipientEnrollment } from "./index.ts";
+import { devices, KitEnrollment } from "./index.ts";
 import {
   available,
   launchDeviceServer,
@@ -53,7 +54,7 @@ async function offerKit(owner: Owner, generation: number) {
   const requests: string[] = [];
   const fetcher = observeKitRequests(requests);
   const key = wasm.DeviceKey.generate();
-  const recipient = new RecipientEnrollment(
+  const recipient = await fixtureRecipient(
     wasm,
     db,
     new ApiClient(server.publicOrigin, key, fetcher),

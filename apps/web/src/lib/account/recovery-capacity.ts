@@ -11,19 +11,18 @@ export class RecoveryCapacity {
   private blocked: { recipient: string; browsers: DeviceInfo[] } | undefined;
 
   constructor(
-    private readonly api: ApiClient,
     private readonly account: string,
     private readonly kit: string,
   ) {}
 
-  private async roster(recipient: string) {
-    const list = await devices(this.api);
+  private async roster(api: ApiClient, recipient: string) {
+    const list = await devices(api);
     if (list.account_id !== this.account) failure();
     const kit = list.devices.find((entry) => entry.device_key === this.kit);
     if (
       kit?.kind !== "recovery_kit" ||
       (kit.state !== "active" &&
-        !(kit.state === "revocation_pending" && (kit.revocation_at ?? 0) > this.api.now()))
+        !(kit.state === "revocation_pending" && (kit.revocation_at ?? 0) > api.now()))
     ) {
       throw new ApiFailure("forbidden");
     }
@@ -39,29 +38,29 @@ export class RecoveryCapacity {
     return { kit, full: slots.length >= MAX_RECOVERY_BROWSERS, browsers };
   }
 
-  async rejectAdmission(cause: unknown, recipient: string): Promise<never> {
+  async rejectAdmission(api: ApiClient, cause: unknown, recipient: string): Promise<never> {
     if (!(cause instanceof ApiFailure && cause.code === "conflict" && cause.status === 409))
       throw cause;
-    const { full, browsers } = await this.roster(recipient);
+    const { full, browsers } = await this.roster(api, recipient);
     if (!full || browsers.length === 0) throw cause;
     this.blocked = { recipient, browsers };
     throw new BrowserSlotsFull(browsers);
   }
 
-  async revokeLostBrowser(key: string): Promise<boolean> {
+  async revokeLostBrowser(api: ApiClient, key: string): Promise<boolean> {
     const blocked = this.blocked;
     if (blocked === undefined) failure();
     this.requireBrowser(blocked.browsers, key);
-    let roster = await this.roster(blocked.recipient);
+    let roster = await this.roster(api, blocked.recipient);
     if (roster.full && roster.kit.state === "revocation_pending") {
       this.requireBrowser(roster.browsers, key);
-      await cancelRevocation(this.api, this.kit);
-      roster = await this.roster(blocked.recipient);
+      await cancelRevocation(api, this.kit);
+      roster = await this.roster(api, blocked.recipient);
     }
     if (roster.full) {
       this.requireBrowser(roster.browsers, key);
       if (roster.kit.state !== "active") failure();
-      if ((await revokeDevice(this.api, key)).state !== "revoked") failure();
+      if ((await revokeDevice(api, key)).state !== "revoked") failure();
     }
     this.blocked = undefined;
     return roster.full;

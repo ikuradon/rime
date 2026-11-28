@@ -149,7 +149,7 @@
         peer,
         async () => {
           const wasm = await loadKitWasm();
-          replacement ??= { ...newAttempt(wasm, storage), offered: false };
+          replacement ??= { ...(await newAttempt(wasm, storage)), offered: false };
           return {
             invite: replacement.offered ? null : replacement.recipient.invite(),
             deviceKey: replacement.key.publicKey,

@@ -3,7 +3,7 @@ import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 
 import { Connection, type ConnectionOptions } from "./connection.ts";
-import { DB_NAME, SCHEMA_VERSION } from "./schema.ts";
+import { DB_NAME, META_KEYS, SCHEMA_VERSION, STORES } from "./schema.ts";
 import { connect, connectionState, installConnection } from "./connection-state.ts";
 
 /** A fresh, empty IndexedDB; each connection from it is one "tab". */
@@ -11,19 +11,21 @@ export function freshFactory(): IDBFactory {
   return new IDBFactory();
 }
 
+const namespaces = new WeakMap<IDBFactory, string>();
+
 export function tab(
   factory: IDBFactory,
   version?: number,
   options?: ConnectionOptions,
 ): Connection {
   const connection = new Connection(options);
-  installConnection(
-    connection,
-    connect(
-      () => factory.open(options?.name ?? DB_NAME, version ?? SCHEMA_VERSION),
-      options?.onBlocked,
-    ),
-  );
+  const name = options?.name ?? DB_NAME;
+  const lockName = namespaces.get(factory) ?? `rime:device-write:test:${crypto.randomUUID()}`;
+  namespaces.set(factory, lockName);
+  installConnection(connection, {
+    ...connect(() => factory.open(name, version ?? SCHEMA_VERSION), options?.onBlocked),
+    lockName,
+  });
   return connection;
 }
 
@@ -33,7 +35,11 @@ export function rawDb(connection: Connection): Promise<IDBDatabase> {
 
 export function mockConnection(open: () => Promise<IDBDatabase>): Connection {
   const connection = new Connection();
-  installConnection(connection, { open, close: () => {} });
+  installConnection(connection, {
+    open,
+    close: () => {},
+    lifetime: () => new AbortController().signal,
+  });
   return connection;
 }
 
@@ -140,6 +146,41 @@ export function openIgnoringVersionChange(
     });
     request.addEventListener("error", () => {
       reject(request.error ?? new Error("open failed"));
+    });
+  });
+}
+
+/** Populate unrelated, already-active v4/v5 fixture rows for storage-reader tests. */
+export async function seedDevice(db: Connection, key: string, secret: Uint8Array): Promise<void> {
+  await rawCommit(db, [STORES.deviceKeys, STORES.meta], (tx) => {
+    tx.objectStore(STORES.deviceKeys).put({ publicKey: key, bytes: secret, createdAt: 0 }, key);
+    tx.objectStore(STORES.meta).put(key, META_KEYS.currentDeviceKey);
+  });
+}
+
+export function seedAccount(db: Connection, key: string, account: string): Promise<void> {
+  return rawPut(db, STORES.deviceAccounts, key, { publicKey: key, accountId: account, boundAt: 0 });
+}
+
+export function seedShare(db: Connection, pair: string, material: Uint8Array): Promise<void> {
+  return rawPut(db, STORES.shares, pair, { pairId: pair, bytes: material, writtenAt: 0 });
+}
+
+/** Read all stores at the same point in time, including keys of out-of-line rows. */
+export async function snapshotStorage(connection: Connection): Promise<unknown[]> {
+  const db = await rawDb(connection);
+  const names = [...db.objectStoreNames];
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(names);
+    const rows = names.map((name) => {
+      const store = tx.objectStore(name);
+      return { name, keys: store.getAllKeys(), values: store.getAll() };
+    });
+    tx.addEventListener("complete", () => {
+      resolve(rows.map(({ name, keys, values }) => [name, keys.result, values.result]));
+    });
+    tx.addEventListener("abort", () => {
+      reject(tx.error ?? new Error("fixture snapshot aborted"));
     });
   });
 }

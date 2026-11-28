@@ -1,15 +1,18 @@
+import { fixtureCreateAccount } from "./integration-support.ts";
+import {
+  fixtureAccountWriter,
+  fixtureOfferDevice,
+  fixtureOfferReshare,
+  fixtureRecipient,
+} from "./integration-support.ts";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { listOps, loadPairingIdentity } from "../storage/index.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import {
-  createAccount,
   devices,
   InitialEnrollment,
-  offerDevice,
-  offerReshare,
   KitEnrollment,
-  RecipientEnrollment,
   reshareOperation,
   storedSource,
 } from "./index.ts";
@@ -37,7 +40,7 @@ async function account(index: number, transport?: typeof fetch) {
   const db = tab(freshFactory());
   const key = wasm.DeviceKey.generate();
   const api = signed(key, transport);
-  const id = await createAccount(db, api, key, opId(), "Browser", fixture.invite(index));
+  const id = await fixtureCreateAccount(db, api, key, opId(), "Browser", fixture.invite(index));
   return { db, key, api, id };
 }
 
@@ -62,7 +65,15 @@ test.skipIf(!available)(
         dropReplies("storage_challenge", challenges, 1, dropReplies("storage_check", checks, 2)),
       ),
     );
-    const attempt = new InitialEnrollment(fixture.wasm, db, api, id, "user", opId());
+    const scoped = await fixtureAccountWriter(db, api, key);
+    const attempt = new InitialEnrollment(
+      fixture.wasm,
+      scoped.lease.writer,
+      scoped.api,
+      id,
+      "user",
+      opId(),
+    );
     try {
       await expect(attempt.activate()).rejects.toMatchObject({ code: "network" });
       await expect(attempt.activate()).rejects.toMatchObject({ code: "network" });
@@ -71,6 +82,7 @@ test.skipIf(!available)(
       expectSame(checks, 3);
       expectSame(challenges, 2);
     } finally {
+      await scoped.lease.end();
       attempt.free();
       key.free();
     }
@@ -82,19 +94,44 @@ test.skipIf(!available)(
   async () => {
     const { db, key, api, id } = await account(1, dropReplies("dkg_round1", [], 2));
     const operation = opId();
-    const first = new InitialEnrollment(fixture.wasm, db, api, id, "user", operation);
+    const scoped = await fixtureAccountWriter(db, api, key);
+    const first = new InitialEnrollment(
+      fixture.wasm,
+      scoped.lease.writer,
+      scoped.api,
+      id,
+      "user",
+      operation,
+    );
     await expect(first.activate()).rejects.toMatchObject({ code: "network" });
     const enrollmentId = first.enrollmentId;
     first.free();
-    const reopened = new InitialEnrollment(fixture.wasm, db, api, id, "user", operation);
+    await scoped.lease.end();
+    const next = await fixtureAccountWriter(db, api, key);
+    const reopened = new InitialEnrollment(
+      fixture.wasm,
+      next.lease.writer,
+      next.api,
+      id,
+      "user",
+      operation,
+    );
     expect(await reopened.resume()).toMatchObject({ enrollment_id: enrollmentId });
     await reopened.abandon();
     expect(await listOps(db)).toHaveLength(0);
-    const replacement = new InitialEnrollment(fixture.wasm, db, api, id, "user", opId());
+    const replacement = new InitialEnrollment(
+      fixture.wasm,
+      next.lease.writer,
+      next.api,
+      id,
+      "user",
+      opId(),
+    );
     try {
       await replacement.activate();
       expect(replacement.enrollmentId).not.toBe(enrollmentId);
     } finally {
+      await next.lease.end();
       replacement.free();
       key.free();
     }
@@ -114,13 +151,22 @@ test.skipIf(!available).each([
     });
     const transport = observePost("storage_check", rejectOnce(code, status), challenge);
     const { db, key, api, id } = await account(index, transport);
-    const attempt = new InitialEnrollment(fixture.wasm, db, api, id, "user", opId());
+    const scoped = await fixtureAccountWriter(db, api, key);
+    const attempt = new InitialEnrollment(
+      fixture.wasm,
+      scoped.lease.writer,
+      scoped.api,
+      id,
+      "user",
+      opId(),
+    );
     try {
       await expect(attempt.activate()).rejects.toMatchObject({ code });
       await attempt.activate();
       expect(challenges).toHaveLength(2);
       expect(challenges[1]).not.toBe(challenges[0]);
     } finally {
+      await scoped.lease.end();
       attempt.free();
       key.free();
     }
@@ -143,7 +189,7 @@ test.skipIf(!available)(
     const { wasm, signed } = fixture;
     const owner = await sourceAccount(4);
     const recipientKey = wasm.DeviceKey.generate();
-    const recipient = new RecipientEnrollment(
+    const recipient = await fixtureRecipient(
       wasm,
       tab(freshFactory()),
       signed(recipientKey),
@@ -155,7 +201,7 @@ test.skipIf(!available)(
     const operation = reshareOperation();
     const invite = recipient.invite();
     const offer = () =>
-      offerReshare(
+      fixtureOfferReshare(
         wasm,
         owner.db,
         api,
@@ -195,10 +241,10 @@ test.skipIf(!available)(
         rejectOnce("check_failed", 422, ({ url }) => url.endsWith(bUrl)),
       ),
     );
-    const recipient = new RecipientEnrollment(wasm, db, api, key, "recovery_kit");
+    const recipient = await fixtureRecipient(wasm, db, api, key, "recovery_kit");
     const attempt = new KitEnrollment(recipient);
     try {
-      const offer = await offerDevice(
+      const offer = await fixtureOfferDevice(
         wasm,
         owner.db,
         owner.api,

@@ -1,3 +1,12 @@
+import { fixtureCreateAccount } from "./integration-support.ts";
+// oxlint-disable eslint/max-lines -- End-to-end device, rotation and recovery scenarios share the real server.
+import {
+  fixtureOfferDevice,
+  fixtureOfferReshare,
+  fixtureFinishReshare,
+  fixtureRecipient,
+  resumeFixtureRecipient,
+} from "./integration-support.ts";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { readShare } from "../storage/index.ts";
@@ -7,14 +16,9 @@ import {
   accountReady,
   applyOwnRevocation,
   cancelRevocation,
-  createAccount,
   devices,
-  finishReshare,
   KitEnrollment,
-  offerDevice,
-  offerReshare,
   openCurrentDevice,
-  RecipientEnrollment,
   recoverySource,
   reshareOperation,
   revokeDevice,
@@ -51,7 +55,7 @@ async function createOwner() {
   expect(await ownerApi.server()).toMatchObject({ registration: "invite" });
   const sent: { authorization: string | null; body: unknown }[] = [];
   const accountOp = opId();
-  const account = await createAccount(
+  const account = await fixtureCreateAccount(
     ownerDb,
     signed(owner, loseFirstAccountReply(sent)),
     owner,
@@ -84,9 +88,9 @@ async function exerciseBrowser({ ownerDb, ownerApi, source }: Owner): Promise<vo
   const secondary = wasm.DeviceKey.generate();
   const secondaryDb = db();
   const secondaryApi = signed(secondary);
-  const pairing = new RecipientEnrollment(wasm, secondaryDb, secondaryApi, secondary, "browser");
+  const pairing = await fixtureRecipient(wasm, secondaryDb, secondaryApi, secondary, "browser");
   const add = operations();
-  const offered = await offerDevice(
+  const offered = await fixtureOfferDevice(
     wasm,
     ownerDb,
     ownerApi,
@@ -99,8 +103,8 @@ async function exerciseBrowser({ ownerDb, ownerApi, source }: Owner): Promise<vo
   const paired = await pairing.finishBrowser(persist);
   expect(paired.user.pairId).toBe(offered.user.pairId);
   expect(paired.signer.pairId).toBe(offered.signer.pairId);
-  await finishReshare(ownerDb, ownerApi, offered.user.enrollmentId, add.user);
-  await finishReshare(ownerDb, ownerApi, offered.signer.enrollmentId, add.signer);
+  await fixtureFinishReshare(ownerDb, ownerApi, offered.user.enrollmentId, add.user);
+  await fixtureFinishReshare(ownerDb, ownerApi, offered.signer.enrollmentId, add.signer);
   const beforeRevoke = await devices(ownerApi);
   expect(await revokeDevice(ownerApi, secondary.publicKey)).toMatchObject({ state: "revoked" });
   await expect(devices(secondaryApi)).rejects.toMatchObject({ code: "forbidden", status: 403 });
@@ -122,10 +126,10 @@ async function kitFrom(
 ) {
   const { wasm, signed } = fixture;
   const key = wasm.DeviceKey.generate();
-  const recipient = new RecipientEnrollment(wasm, db(), signed(key), key, "recovery_kit");
+  const recipient = await fixtureRecipient(wasm, db(), signed(key), key, "recovery_kit");
   const attempt = new KitEnrollment(recipient);
   const ops = operations();
-  const offeredKit = await offerDevice(
+  const offeredKit = await fixtureOfferDevice(
     wasm,
     storage,
     api,
@@ -143,8 +147,8 @@ async function kitFrom(
       ?.state,
   ).toBe("enrolling");
   const bytes = await attempt.activate((data) => fixture.saveKit(`kit-${key.publicKey}`, data));
-  await finishReshare(storage, api, offeredKit.user.enrollmentId, ops.user);
-  await finishReshare(storage, api, offeredKit.signer.enrollmentId, ops.signer);
+  await fixtureFinishReshare(storage, api, offeredKit.user.enrollmentId, ops.user);
+  await fixtureFinishReshare(storage, api, offeredKit.signer.enrollmentId, ops.signer);
   const generation = recipient.kitGeneration();
   const id = key.publicKey;
   attempt.free();
@@ -186,10 +190,10 @@ async function startRecovery(kit: Awaited<ReturnType<typeof recoverySource>>) {
   const factory = freshFactory();
   const previous = tab(factory);
   const newKey = wasm.DeviceKey.generate();
-  const newPairing = new RecipientEnrollment(wasm, previous, signed(newKey), newKey, "browser");
+  const newPairing = await fixtureRecipient(wasm, previous, signed(newKey), newKey, "browser");
   const recoveryDb = db();
   const originalOps = operations();
-  const original = await offerDevice(
+  const original = await fixtureOfferDevice(
     wasm,
     recoveryDb,
     kit.api,
@@ -200,7 +204,9 @@ async function startRecovery(kit: Awaited<ReturnType<typeof recoverySource>>) {
     originalOps,
   );
   expect(await newPairing.confirmBrowser("user")).toBe(original.user.pairId);
-  newPairing.free();
+  await newPairing.releaseLease().finally(() => {
+    newPairing.free();
+  });
   newKey.free();
   previous.close();
 
@@ -212,11 +218,11 @@ async function recoverAfterReload(kit: Awaited<ReturnType<typeof recoverySource>
   const { factory, recoveryDb, original, originalOps } = await startRecovery(kit);
   const reopened = tab(factory);
   const sameKey = await openCurrentDevice(wasm, reopened);
-  const restart = await RecipientEnrollment.restartSigner(wasm, reopened, signed(sameKey), sameKey);
+  const restart = await resumeFixtureRecipient(wasm, reopened, signed(sameKey), sameKey);
   if (restart.status !== "pairing") throw new Error("Expected partial pairing");
   const restarted = restart.attempt;
   const newOp = reshareOperation();
-  const replacement = await offerReshare(
+  const replacement = await fixtureOfferReshare(
     wasm,
     recoveryDb,
     kit.api,
@@ -237,9 +243,9 @@ async function recoverAfterReload(kit: Awaited<ReturnType<typeof recoverySource>
     )?.state,
   ).toBe("active");
   const revocation = await revokeDevice(kit.api, kitId);
-  await finishReshare(recoveryDb, kit.api, original.user.enrollmentId, originalOps.user);
-  await finishReshare(recoveryDb, kit.api, original.signer.enrollmentId, originalOps.signer);
-  await finishReshare(recoveryDb, kit.api, replacement.enrollmentId, newOp);
+  await fixtureFinishReshare(recoveryDb, kit.api, original.user.enrollmentId, originalOps.user);
+  await fixtureFinishReshare(recoveryDb, kit.api, original.signer.enrollmentId, originalOps.signer);
+  await fixtureFinishReshare(recoveryDb, kit.api, replacement.enrollmentId, newOp);
   restarted.free();
   sameKey.free();
   kit.source.key.free();
@@ -267,10 +273,10 @@ test.skipIf(!available)(
     const { wasm, signed } = fixture;
     const denied = wasm.DeviceKey.generate();
     await expect(
-      createAccount(db(), signed(denied), denied, opId(), "No invite"),
+      fixtureCreateAccount(db(), signed(denied), denied, opId(), "No invite"),
     ).rejects.toMatchObject({ code: "registration_closed", status: 403 });
     await expect(
-      createAccount(db(), signed(denied), denied, opId(), "Wrong invite", "invalid"),
+      fixtureCreateAccount(db(), signed(denied), denied, opId(), "Wrong invite", "invalid"),
     ).rejects.toMatchObject({ code: "invite_invalid", status: 403 });
     await expect(
       signed(denied).request("POST", "/v1/accounts", { bytes: "X".repeat(65_536) }),
@@ -281,7 +287,7 @@ test.skipIf(!available)(
     denied.free();
     const key = wasm.DeviceKey.generate();
     const storage = db();
-    const id = await createAccount(
+    const id = await fixtureCreateAccount(
       storage,
       signed(key),
       key,

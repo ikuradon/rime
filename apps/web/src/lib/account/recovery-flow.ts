@@ -27,7 +27,7 @@ export async function sendRecovery(
   const invitation = peer.wait("recipient");
   peer.send("start", null);
   progress("offering");
-  await kit.offer(await invitation);
+  await kit.offer(await invitation, peer.signal);
   const active = peer.wait("active");
   peer.send("offered", null);
   await active;

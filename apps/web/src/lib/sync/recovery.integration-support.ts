@@ -1,12 +1,7 @@
+import { fixtureOfferDevice, fixtureRecipient } from "../account/integration-support.ts";
 import type { DeviceList } from "@rime/api-types";
 import { expect } from "vite-plus/test";
-import {
-  KitEnrollment,
-  RecipientEnrollment,
-  offerDevice,
-  reshareOperation,
-  storedSource,
-} from "../account/index.ts";
+import { KitEnrollment, reshareOperation, storedSource } from "../account/index.ts";
 import type { DeviceServer } from "../account/integration-support.ts";
 import { RecoveryKit, activateReplacementKit, type KitWasm } from "../account/recovery-kit.ts";
 import { RecoveryBrowser } from "../account/recovery.ts";
@@ -31,11 +26,11 @@ export async function createKit(
   const source = storedSource(wasm, db, ownerDevice.key, account, anchor);
   const kitKey = wasm.DeviceKey.generate();
   const kitDb = emptyDb();
-  const recipient = new RecipientEnrollment(wasm, kitDb, signed(kitKey), kitKey, "recovery_kit");
+  const recipient = await fixtureRecipient(wasm, kitDb, signed(kitKey), kitKey, "recovery_kit");
   const kit = new KitEnrollment(recipient);
   const api = signed(source.key);
   try {
-    await offerDevice(wasm, db, api, source, recipient.invite(), "Kit", "recovery_kit", {
+    await fixtureOfferDevice(wasm, db, api, source, recipient.invite(), "Kit", "recovery_kit", {
       user: reshareOperation(),
       signer: reshareOperation(),
     });
@@ -106,7 +101,7 @@ export async function replaceKit(
   const { wasm, browser, web } = attempt;
   const key = wasm.DeviceKey.generate();
   const db = emptyDb();
-  const recipient = new RecipientEnrollment(wasm, db, server.signed(key), key, "recovery_kit");
+  const recipient = await fixtureRecipient(wasm, db, server.signed(key), key, "recovery_kit");
   const enrollment = new KitEnrollment(recipient);
   try {
     await browser.offerReplacement(recipient.invite());
@@ -129,6 +124,7 @@ export async function replaceKit(
     await expect(
       activate(() => Promise.reject(new Error("interrupted publication"))),
     ).rejects.toThrow("interrupted publication");
+    await browser.release();
     await activate(() => retryPublication(server, wasm, web, key.publicKey));
     expect(saves).toBe(1);
     return file;

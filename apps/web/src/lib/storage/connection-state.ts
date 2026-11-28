@@ -5,6 +5,8 @@ import { upgrade } from "./schema.ts";
 interface ConnectionState {
   open(this: void): Promise<IDBDatabase>;
   close(this: void): void;
+  lifetime(this: void): AbortSignal;
+  lockName?: string;
 }
 
 const states = new WeakMap<Connection, ConnectionState>();
@@ -24,11 +26,17 @@ function closeDatabase(db: IDBDatabase): void {
 }
 
 /** Cache one native connection and drop it on version change or browser close. */
+// oxlint-disable-next-line eslint/max-lines-per-function -- One lifecycle applies to open, close and version change.
 export function connect(
   requestOpen: () => IDBOpenDBRequest,
   onBlocked?: () => void,
 ): ConnectionState {
   let opened: Promise<IDBDatabase> | undefined;
+  let lifetime = new AbortController();
+  function invalidate(): void {
+    lifetime.abort();
+    lifetime = new AbortController();
+  }
   function open(): Promise<IDBDatabase> {
     if (opened !== undefined) return opened;
     const pending = new Promise<IDBDatabase>((resolve, reject) => {
@@ -39,7 +47,10 @@ export function connect(
       request.addEventListener("success", () => {
         const db = request.result;
         const drop = (): void => {
-          if (opened === pending) opened = undefined;
+          if (opened === pending) {
+            opened = undefined;
+            invalidate();
+          }
           db.close();
         };
         db.addEventListener("versionchange", drop);
@@ -66,9 +77,11 @@ export function connect(
   }
   return {
     open,
+    lifetime: () => lifetime.signal,
     close() {
       const pending = opened;
       opened = undefined;
+      invalidate();
       void pending?.then(closeDatabase, () => {});
     },
   };

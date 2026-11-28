@@ -1,16 +1,18 @@
-import { describe, expect, it } from "vite-plus/test";
+import { expect, it } from "vite-plus/test";
 
 import { bindDeviceKeyToAccount, saveDeviceKey } from "./device-keys.ts";
+import { duringRegistration } from "./ownership.ts";
 import { applyRevocationNotice } from "./revocation.ts";
 import { STORES } from "./schema.ts";
 import { createShareStore } from "./share-store.ts";
 import { freshFactory, hex, rawPut, tab } from "./test-support.ts";
 import { ACCOUNT, ENROLLMENT, EXPIRES, load, nsecOf, ORIGIN, present } from "./wasm-support.ts";
 
-describe.skipIf(!present)("revocation with the real rime-wasm package", () => {
-  // Slot A is labelled A but holds B's valid share: a revocation of A must not
-  // delete it, and B's own slot is untouched.
-  it("a revocation keeps a slot whose bytes are another valid share, and deletes the real one", async () => {
+// Slot A is labelled A but holds B's valid share: a revocation of A must not
+// delete it, and B's own slot is untouched.
+it.skipIf(!present)(
+  "a revocation keeps a slot whose bytes are another valid share, and deletes the real one",
+  async () => {
     const { wasm, imported } = await load();
     const a = imported.share;
     const b = wasm.importNsec(
@@ -23,10 +25,12 @@ describe.skipIf(!present)("revocation with the real rime-wasm package", () => {
     expect(b.pairId).not.toBe(a.pairId);
     const connection = tab(freshFactory());
     const key = hex(0x11);
-    await saveDeviceKey(connection, key, new Uint8Array([1]));
-    await bindDeviceKeyToAccount(connection, key, ACCOUNT);
+    await duringRegistration(connection, { kind: "account", origin: ORIGIN }, async (writer) => {
+      await saveDeviceKey(writer, key, new Uint8Array([1]));
+      await bindDeviceKeyToAccount(writer, key, ACCOUNT);
+      await createShareStore(writer).write(b.pairId, b.export());
+    });
     const store = createShareStore(connection);
-    await store.write(b.pairId, b.export());
     await rawPut(connection, STORES.shares, a.pairId, {
       pairId: a.pairId,
       bytes: b.export(),
@@ -54,5 +58,5 @@ describe.skipIf(!present)("revocation with the real rime-wasm package", () => {
     expect(again).toEqual({ applied: true, deleted: [a.pairId], kept: [] });
     expect(await store.read(a.pairId)).toBeNull();
     expect(await store.read(b.pairId)).toEqual(b.export());
-  });
-});
+  },
+);

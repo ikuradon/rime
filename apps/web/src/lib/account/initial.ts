@@ -1,6 +1,6 @@
 import type { EnrollmentTicket, KeyPurpose, TakeoverTicket } from "@rime/api-types";
 import { ApiFailure, DurableRequests, jsonBytes, opId, type ApiClient } from "../api/index.ts";
-import { createShareStore, type DbSource } from "../storage/index.ts";
+import { createShareStore, limitRegistration, type DbSource } from "../storage/index.ts";
 import {
   decode,
   encode,
@@ -97,6 +97,8 @@ export class InitialEnrollment {
     ) {
       invalidReply();
     }
+    if (this.ticket === ticket)
+      limitRegistration(this.source, this.api.millisecondsUntil(ticket.expires_at));
     return ticket;
   }
 

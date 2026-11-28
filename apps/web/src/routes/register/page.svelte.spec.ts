@@ -1,27 +1,41 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { RegistrationUnverified } from "../../lib/ui/registration-unverified.ts";
+import { RegistrationInviteNeeded } from "../../lib/ui/registration-invite-needed.ts";
 
 const mocks = vi.hoisted(() => ({
-  run: vi.fn<(nsec?: string) => Promise<unknown>>(),
+  run: vi.fn<(nsec?: string, invite?: string) => Promise<unknown>>(),
   start: vi.fn<(rt: unknown, input: { kind: string }) => Promise<unknown>>(),
+  resume: vi.fn<(...args: unknown[]) => unknown>(),
   adopt: vi.fn<() => Promise<void>>(),
+  resuming: false,
 }));
 
-vi.mock("$app/navigation", () => ({ goto: vi.fn<() => void>() }));
+vi.mock("$app/navigation", () => ({
+  beforeNavigate: vi.fn<() => void>(),
+  goto: vi.fn<() => void>(),
+}));
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
-    phase: "none",
-    info: { registration: "open" },
+    get phase() {
+      return mocks.resuming ? "registering" : "none";
+    },
+    get info() {
+      return { registration: mocks.resuming ? "invite" : "open" };
+    },
     rt: {},
-    boot: { kind: "none" },
+    get boot() {
+      return mocks.resuming
+        ? { kind: "registering", key: {}, saved: { kind: "dkg" } }
+        : { kind: "none" };
+    },
     adopt: mocks.adopt,
   },
 }));
 vi.mock("../../lib/ui/registration-flow.ts", () => ({
-  Registration: { start: mocks.start, resume: vi.fn<() => void>() },
-  forgetRegistration: vi.fn<() => void>(),
+  Registration: { start: mocks.start, resume: mocks.resume },
 }));
 
 const { default: Page } = await import("./+page.svelte");
@@ -29,10 +43,50 @@ const { default: Page } = await import("./+page.svelte");
 beforeEach(() => {
   mocks.run.mockResolvedValue({ account: {}, persistent: true });
   mocks.start.mockResolvedValue({ kind: "import", step: "user", run: mocks.run });
+  mocks.resume.mockReturnValue({ kind: "dkg", step: "account", run: mocks.run });
 });
 afterEach(() => {
   cleanup();
+  mocks.resuming = false;
   vi.clearAllMocks();
+});
+
+test("a verified registration asks for the existing invite field and reuses its registration", async () => {
+  mocks.resuming = true;
+  mocks.run.mockRejectedValueOnce(new RegistrationInviteNeeded());
+  render(Page);
+  const user = userEvent.setup();
+  expect(screen.queryByLabelText("招待コード")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "続ける" }));
+  const invite = await screen.findByLabelText<HTMLInputElement>("招待コード");
+  const submit = screen.getByRole("button", { name: "続ける" });
+  expect(submit).toHaveProperty("disabled", true);
+  await user.type(invite, "  retry-code  ");
+  await user.click(submit);
+  expect(await screen.findByText(/復旧キットを作って安全な場所/u)).toBeTruthy();
+  expect(mocks.resume).toHaveBeenCalledTimes(1);
+  expect(mocks.start).not.toHaveBeenCalled();
+  expect(mocks.run).toHaveBeenLastCalledWith(undefined, "retry-code");
+});
+
+test("a registration already bound to its account continues without asking again", async () => {
+  mocks.resuming = true;
+  render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "続ける" }));
+  expect(await screen.findByText(/復旧キットを作って安全な場所/u)).toBeTruthy();
+  expect(screen.queryByLabelText("招待コード")).toBeNull();
+  expect(mocks.run.mock.calls).toEqual([[undefined]]);
+  expect(mocks.start).not.toHaveBeenCalled();
+});
+
+test("an unverifiable reservation shows a stop message without asking for an invite", async () => {
+  mocks.resuming = true;
+  mocks.run.mockRejectedValueOnce(new RegistrationUnverified());
+  render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "続ける" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("処理を停止しました");
+  expect(screen.queryByLabelText("招待コード")).toBeNull();
+  expect(mocks.start).not.toHaveBeenCalled();
 });
 
 test("import shows the limits first and stays disabled until they are acknowledged", async () => {
@@ -73,7 +127,11 @@ test("the nsec is passed once to the registration and cleared from the field", a
   await waitFor(() => {
     expect(mocks.run).toHaveBeenCalledWith("nsec1example");
   });
-  expect(mocks.start).toHaveBeenCalledWith({}, expect.objectContaining({ kind: "import" }));
+  expect(mocks.start).toHaveBeenCalledWith(
+    {},
+    expect.objectContaining({ kind: "import" }),
+    expect.any(AbortSignal),
+  );
   const fields = document.querySelectorAll<HTMLInputElement>("input[type=password]");
   expect([...fields].every((field) => field.value === "")).toBe(true);
 });

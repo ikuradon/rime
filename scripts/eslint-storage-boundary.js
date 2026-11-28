@@ -1,10 +1,10 @@
-import { getStaticValue } from "@eslint-community/eslint-utils";
+import { checkComputed, checkReflect } from "./eslint-storage-globals.js";
 import { statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const appNames = ["web", "kit"];
-const sourceRoots = [...appNames.map((name) => `apps/${name}/src`), "packages/*/src"];
+export const sourceRoots = [...appNames.map((name) => `apps/${name}/src`), "packages/*/src"];
 const scriptExtensions = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
 const extensions = [...scriptExtensions, "svelte"];
 const generatedDirs = new Set(["node_modules", "build", ".svelte-kit"]);
@@ -42,8 +42,6 @@ const rawMembers = new Set([
 ]);
 const webLib = resolve(root, "apps/web/src/lib");
 const wasmEntry = resolve(root, "crates/rime-wasm/pkg/rime_wasm.js");
-const globalNames = new Set(["globalThis", "window", "self"]);
-
 /** @param {string} name */
 function rawIndexedDb(name) {
   return rawMembers.has(name) || /^IDB[A-Z]/u.test(name);
@@ -156,26 +154,6 @@ function checkGlob(context, node) {
 
 /**
  * @param {import("eslint").Rule.RuleContext} context
- * @param {import("eslint").Rule.Node} node
- */
-function checkComputed(context, node) {
-  if (node.type !== "MemberExpression" || !node.computed || context.filename.includes(storagePath))
-    return;
-  const { object, property } = node;
-  if (property.type !== "Literal" && object.type === "Identifier" && globalNames.has(object.name)) {
-    context.report({ node, messageId: "raw" });
-    return;
-  }
-  // The Literal visitor checks this case.
-  if (property.type === "Literal") return;
-  const result = getStaticValue(property, context.sourceCode.getScope(node));
-  if (typeof result?.value === "string" && rawIndexedDb(result.value)) {
-    context.report({ node, messageId: "raw" });
-  }
-}
-
-/**
- * @param {import("eslint").Rule.RuleContext} context
  * @param {(import("eslint").JSSyntaxElement & { value?: unknown }) | null | undefined} source
  */
 function checkImport(context, source) {
@@ -200,15 +178,16 @@ export const storageBoundary = {
     },
     schema: [],
   },
+  // oxlint-disable-next-line eslint/max-lines-per-function -- Keep the syntax visitors together.
   create(context) {
-    const file = context.filename;
+    const insideStorage = context.filename.includes(storagePath);
 
     /**
      * @param {import("eslint").Rule.Node} node
      * @param {unknown} name
      */
     function checkRaw(node, name) {
-      if (file.includes(storagePath) || typeof name !== "string" || !rawIndexedDb(name)) return;
+      if (insideStorage || typeof name !== "string" || !rawIndexedDb(name)) return;
       context.report({ node, messageId: "raw" });
     }
 
@@ -218,10 +197,11 @@ export const storageBoundary = {
           checkImport(context, node.arguments[0]);
         } else {
           checkGlob(context, node);
+          if (!insideStorage) checkReflect(context, node);
         }
       },
       MemberExpression: (node) => {
-        checkComputed(context, node);
+        if (!insideStorage) checkComputed(context, node, rawIndexedDb);
       },
       ImportDeclaration: (node) => {
         checkImport(context, node.source);

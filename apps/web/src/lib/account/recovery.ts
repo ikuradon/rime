@@ -1,12 +1,19 @@
+import { registrationClient } from "./writer-client.ts";
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import { ApiClient, ApiFailure } from "../api/index.ts";
 import {
+  acquireRegistration,
+  failure,
+  getRecoveryState,
+  removeRecoveryState,
+  saveRecoveryState,
+  completeRegistration,
   currentDevicePublicKey,
+  type RegistrationLease,
   DeviceKeyConflictError,
   loadPairingIdentity,
   type DbSource,
   type PersistentStorage,
-  type RecoveryBrowserStateKey,
 } from "../storage/index.ts";
 import type { PermissionLogOptions } from "../sync/log.ts";
 import { publishMembership } from "../sync/membership.ts";
@@ -25,12 +32,6 @@ import {
 } from "./index.ts";
 import type { KitWasm, RecoveryRecipient } from "./recovery-kit.ts";
 import { rememberDevice } from "./registration.ts";
-import {
-  removeRecoveryState,
-  failure,
-  getRecoveryState,
-  saveRecoveryState,
-} from "./recovery-state.ts";
 
 interface ReplacementOffer {
   enrollmentId: string;
@@ -57,6 +58,7 @@ export class RecoveryBrowser {
     private readonly db: DbSource,
     private readonly api: ApiClient,
     private readonly key: DeviceKey,
+    private readonly lease: RegistrationLease,
     private readonly attempt?: RecipientEnrollment,
   ) {}
 
@@ -66,32 +68,42 @@ export class RecoveryBrowser {
     origin: string,
     canStart: boolean,
     fetcher?: typeof fetch,
+    signal?: AbortSignal,
   ): Promise<RecoveryBrowser> {
-    const slot: RecoveryBrowserStateKey = { kind: "recovery-browser", origin };
-    const [current, own] = await Promise.all([
-      currentDevicePublicKey(db),
-      getRecoveryState<{ deviceKey: string }>(db, slot),
-    ]);
-    if (current === null ? !canStart : own?.deviceKey !== current) failure();
-    const key = current === null ? wasm.DeviceKey.generate() : await openCurrentDevice(wasm, db);
+    const lease = await acquireRegistration(db, {
+      kind: "recover",
+      origin,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    const writer = lease.writer;
+    let key: DeviceKey | undefined;
     try {
-      const api = new ApiClient(origin, key, fetcher);
-      await api.server();
+      const [current, own] = await Promise.all([
+        currentDevicePublicKey(writer),
+        getRecoveryState<{ deviceKey: string }>(writer, { kind: "recovery-browser", origin }),
+      ]);
+      if (current === null ? !canStart : own?.deviceKey !== current) failure();
+      key = current === null ? wasm.DeviceKey.generate() : await openCurrentDevice(wasm, writer);
+      const api = registrationClient(new ApiClient(origin, key, fetcher), lease.writer);
       if (current === null) {
-        await rememberDevice(db, key, slot);
+        await rememberDevice(writer, key);
+        await api.server();
         return new RecoveryBrowser(
           wasm,
-          db,
+          writer,
           api,
           key,
-          new RecipientEnrollment(wasm, db, api, key, "browser"),
+          lease,
+          new RecipientEnrollment(wasm, writer, api, key, "browser"),
         );
       }
-      if (!canStart) return new RecoveryBrowser(wasm, db, api, key);
-      const attempt = await resumeRecipient(wasm, db, api, key);
-      return new RecoveryBrowser(wasm, db, api, key, attempt);
+      await api.server();
+      if (!canStart) return new RecoveryBrowser(wasm, writer, api, key, lease);
+      const attempt = await resumeRecipient(wasm, writer, api, key);
+      return new RecoveryBrowser(wasm, writer, api, key, lease, attempt);
     } catch (error) {
-      key.free();
+      key?.free();
+      await lease.end();
       if (error instanceof DeviceKeyConflictError) failure();
       throw error;
     }
@@ -106,7 +118,7 @@ export class RecoveryBrowser {
   }
 
   async activate(storage?: PersistentStorage): Promise<void> {
-    await this.attempt?.finishBrowser(storage, true);
+    await this.attempt?.finishBrowser(storage, true, false);
   }
 
   private async log() {
@@ -141,6 +153,7 @@ export class RecoveryBrowser {
     if (!list.devices.some((device) => device.device_key === kitKey && device.state === "revoked"))
       return false;
     await publishMembership(log);
+    await completeRegistration(this.db, this.api.origin, this.key.publicKey);
     return true;
   }
 
@@ -205,7 +218,12 @@ export class RecoveryBrowser {
     }
   }
 
+  release(): Promise<void> {
+    return this.lease.end();
+  }
+
   free(): void {
+    void this.release().catch(() => {});
     this.attempt?.free();
     this.key.free();
   }

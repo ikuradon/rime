@@ -1,6 +1,7 @@
 <script lang="ts">
   // oxlint-disable import/max-dependencies -- 追加の待ち受けの配線の入口。
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
+  import { beforeNavigate } from "$app/navigation";
   import { resolve } from "$app/paths";
   import type { RecipientEnrollment } from "../../lib/account/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
@@ -11,6 +12,12 @@
   import { ignore } from "../../lib/ui/time.ts";
   import InviteQr from "../../lib/ui/components/InviteQr.svelte";
   import Steps from "../../lib/ui/components/Steps.svelte";
+
+  const pageLifetime = new AbortController();
+  beforeNavigate(({ from, to }) => {
+    if (from?.route.id !== to?.route.id) pageLifetime.abort();
+  });
+  onDestroy(() => pageLifetime.abort());
 
   let invite = $state("");
   let until = $state(0);
@@ -48,7 +55,7 @@
     error = "";
     try {
       const key = app.boot?.kind === "joining" ? app.boot.key : undefined;
-      const joining = await startJoining(rt, key);
+      const joining = await startJoining(rt, key, pageLifetime.signal);
       if (joining === null) {
         error = "この端末はすでにアカウントに入っています。";
         return;

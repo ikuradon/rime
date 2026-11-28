@@ -14,7 +14,7 @@ export const DB_NAME = "rime";
  * layout. An upgrade step may create stores and indexes; it must never delete
  * or re-create `shares`, `device_keys`, `enrollments` or `quarantine`.
  */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const STORES = {
   /** key = `PairId` hex, value = `ShareRecord`. */
@@ -69,13 +69,12 @@ export interface DeviceAccountRecord {
 }
 
 export interface EnrollmentRecord {
+  v: 5;
   enrollmentId: string;
   /** D1's contribution for the server, fixed before it is first sent. */
   forServer: Uint8Array;
-  /** D1's contribution for the new device. */
-  forNewDevice: Uint8Array;
-  /** The sealed bundle for the new device, once it exists. Fixed once set. */
-  envelope: Uint8Array | null;
+  /** The sealed bundle for the new device. Fixed together with forServer. */
+  envelope: Uint8Array;
   createdAt: number;
 }
 
@@ -131,6 +130,25 @@ export function upgrade(db: IDBDatabase, transaction: IDBTransaction, oldVersion
     transaction.objectStore(STORES.approvalMailbox).createIndex("expires", "expiresAt");
     ensure(STORES.workerDiagnostics);
   }
+  if (oldVersion < 5 && db.version >= 5 && oldVersion > 0) {
+    migrateEnrollments(transaction.objectStore(STORES.enrollments));
+  }
+}
+
+function migrateEnrollments(store: IDBObjectStore): void {
+  const cursor = store.openCursor();
+  cursor.addEventListener("success", () => {
+    const entry = cursor.result;
+    if (entry === null) return;
+    const value: unknown = entry.value;
+    if (typeof value === "object" && value !== null) {
+      // Retain the old ID for reconciliation, fencing it from the new writer.
+      const legacy = { ...value, v: 4 };
+      Reflect.deleteProperty(legacy, "forNewDevice");
+      entry.update(legacy);
+    }
+    entry.continue();
+  });
 }
 
 function discardPrivateRequests(store: IDBObjectStore): void {

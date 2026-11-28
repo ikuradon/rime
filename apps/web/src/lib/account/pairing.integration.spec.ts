@@ -1,15 +1,19 @@
+import { fixtureCreateAccount } from "./integration-support.ts";
+import { RecipientEnrollment } from "./index.ts";
+import {
+  fixtureOfferDevice,
+  fixtureOfferReshare,
+  fixtureRecipient,
+  resumeFixtureRecipient,
+} from "./integration-support.ts";
 import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { loadPairingIdentity } from "../storage/index.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import {
-  createAccount,
-  offerDevice,
-  offerReshare,
   openCurrentDevice,
   pairingInvite,
   pendingEnrollments,
-  RecipientEnrollment,
   reshareOperation,
   storedSource,
 } from "./index.ts";
@@ -39,7 +43,14 @@ async function owner(server: DeviceServer, index: number) {
   const key = wasm.DeviceKey.generate();
   const storage = db();
   const api = signed(key);
-  const account = await createAccount(storage, api, key, opId(), "Owner", server.invite(index));
+  const account = await fixtureCreateAccount(
+    storage,
+    api,
+    key,
+    opId(),
+    "Owner",
+    server.invite(index),
+  );
   await initial(server, key, storage, account);
   const anchor = wasm.TrustAnchor.first(account, key.publicKey);
   const source = storedSource(wasm, storage, key, account, anchor.toBytes());
@@ -74,9 +85,9 @@ async function prepareAbandonedBrowser(
   const transport = observePost("storage_check", () =>
     Promise.resolve(replyError("check_failed", 422)),
   );
-  const recipient = new RecipientEnrollment(wasm, storage, signed(key, transport), key, "browser");
+  const recipient = await fixtureRecipient(wasm, storage, signed(key, transport), key, "browser");
   try {
-    const original = await offerDevice(
+    const original = await fixtureOfferDevice(
       wasm,
       source.storage,
       source.api,
@@ -89,6 +100,7 @@ async function prepareAbandonedBrowser(
     await expect(recipient.confirmBrowser("user")).rejects.toMatchObject({ code: "check_failed" });
     return { factory, original };
   } finally {
+    await recipient.releaseLease();
     recipient.free();
     key.free();
     storage.close();
@@ -111,11 +123,11 @@ test.skipIf(!available)(
     const storage = tab(factory);
     const key = await openCurrentDevice(wasm, storage);
     const api = signed(key);
-    const restart = await RecipientEnrollment.restartSigner(wasm, storage, api, key);
+    const restart = await resumeFixtureRecipient(wasm, storage, api, key);
     const attempt = pairingAttempt(restart);
     try {
       expect((await pendingEnrollments(api)).enrollments).toHaveLength(0);
-      const replacement = await offerDevice(
+      const replacement = await fixtureOfferDevice(
         wasm,
         d1.storage,
         d1.api,
@@ -129,7 +141,7 @@ test.skipIf(!available)(
       expect(replacement.signer.enrollmentId).not.toBe(original.signer.enrollmentId);
       expect((await attempt.finishBrowser()).user.pairId).toBe(replacement.user.pairId);
       expect(await loadPairingIdentity(storage, api.origin, key.publicKey)).toBeUndefined();
-      expect(await RecipientEnrollment.restartSigner(wasm, storage, api, key)).toEqual({
+      expect(await resumeFixtureRecipient(wasm, storage, api, key)).toEqual({
         status: "active",
       });
     } finally {
@@ -168,7 +180,7 @@ function offerTestBundle(
   invite: string,
   purpose: "user" | "signer",
 ) {
-  return offerReshare(
+  return fixtureOfferReshare(
     wasm,
     source.storage,
     source.api,
@@ -188,7 +200,7 @@ test.skipIf(!available)(
     const { wasm, signed } = fixture;
     const key = wasm.DeviceKey.generate();
     let transport: typeof fetch = fetch;
-    const pairing = new RecipientEnrollment(
+    const pairing = await fixtureRecipient(
       wasm,
       db(),
       signed(key, (input, options) => transport(input, options)),

@@ -1,0 +1,249 @@
+import { connectionState } from "./connection-state.ts";
+import { onSuccess, write, type DbSource } from "./db.ts";
+import {
+  incrementRevision,
+  OWNER,
+  parseOwner,
+  parseReservation,
+  readCurrent,
+  RESERVATION,
+  type Owner,
+} from "./ownership-rows.ts";
+import { STORES } from "./schema.ts";
+import {
+  backingConnection,
+  checkWriter,
+  issueWriter,
+  writerState,
+  type Current,
+  type RegistrationKind,
+  type Writer,
+  type WriterState,
+} from "./writer-source.ts";
+
+export const DEVICE_WRITE_LOCK = "rime:device-write";
+const MAX_OPERATION_MS = 15 * 60_000;
+
+export class RegistrationBusy extends Error {
+  constructor() {
+    super("recovery_in_progress");
+    this.name = "RegistrationBusy";
+  }
+}
+
+interface RegistrationOptions {
+  kind: RegistrationKind;
+  origin: string;
+  /** undefined permits inspecting the current key after acquiring the lock. */
+  expected?: string | null;
+  /** An implicit resume may only use a key already reserved for this procedure. */
+  resumeReserved?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface RegistrationLease {
+  readonly writer: Writer;
+  readonly signal: AbortSignal;
+  end(): Promise<void>;
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- Check the reservation and install ownership atomically.
+function claim(
+  db: DbSource,
+  { kind, origin, expected, resumeReserved }: RegistrationOptions,
+  signal: AbortSignal,
+): Promise<{ owner: Owner; current: Current }> {
+  const id = crypto.randomUUID();
+  return write<{ owner: Owner; current: Current } | undefined>(
+    db,
+    "registration-owner",
+    undefined,
+    (tx, done, fail) => {
+      const meta = tx.objectStore(STORES.meta);
+      onSuccess<unknown>(meta.get(OWNER), (value) => {
+        const previous = parseOwner(value);
+        readCurrent(meta, (current) => {
+          if (expected !== undefined && current.key !== expected) {
+            fail(new Error("registration current device changed"));
+            return;
+          }
+          onSuccess<unknown>(meta.get(RESERVATION), (saved) => {
+            const reservation = parseReservation(saved);
+            if (
+              reservation === undefined
+                ? resumeReserved === true && current.key !== null
+                : reservation.key !== current.key ||
+                  reservation.origin !== origin ||
+                  reservation.kind !== kind
+            ) {
+              fail(new Error("another registration is reserved"));
+              return;
+            }
+            const owner: Owner = {
+              v: 5,
+              id,
+              generation: incrementRevision(previous?.generation ?? 0),
+              held: true,
+              kind,
+              origin,
+            };
+            meta.put(owner, OWNER);
+            done({ owner, current });
+          });
+        });
+      });
+    },
+    signal,
+  ).then((claimed) => {
+    if (claimed === undefined) throw new Error("registration ownership missing");
+    return claimed;
+  });
+}
+
+function release(db: DbSource, owner: Owner): Promise<void> {
+  return write(
+    db,
+    "registration-owner",
+    undefined,
+    (tx) => {
+      const meta = tx.objectStore(STORES.meta);
+      onSuccess<unknown>(meta.get(OWNER), (value) => {
+        const now = parseOwner(value);
+        if (now?.id === owner.id && now.generation === owner.generation)
+          meta.put({ ...owner, held: false }, OWNER);
+      });
+    },
+    AbortSignal.timeout(20_000),
+  );
+}
+
+function writerLifetime(db: DbSource, options: RegistrationOptions) {
+  const control = new AbortController();
+  const wallDeadline = Date.now() + MAX_OPERATION_MS;
+  const monotonicDeadline = performance.now() + MAX_OPERATION_MS;
+  const signals = [
+    control.signal,
+    connectionState(backingConnection(db)).lifetime(),
+    AbortSignal.timeout(MAX_OPERATION_MS),
+  ];
+  if (options.signal !== undefined) signals.push(options.signal);
+  const signal = AbortSignal.any(signals);
+  const onHide = (): void => {
+    control.abort();
+  };
+  globalThis.addEventListener?.("pagehide", onHide);
+  return {
+    control,
+    signal,
+    wallDeadline,
+    monotonicDeadline,
+    dispose: () => {
+      globalThis.removeEventListener?.("pagehide", onHide);
+      control.abort();
+    },
+  };
+}
+
+async function holdRegistration(
+  db: DbSource,
+  options: RegistrationOptions,
+  lifetime: ReturnType<typeof writerLifetime>,
+  ready: PromiseWithResolvers<RegistrationLease>,
+  released: Promise<void>,
+): Promise<void> {
+  const { signal, control, wallDeadline, monotonicDeadline } = lifetime;
+  const { owner, current } = await claim(db, options, signal);
+  const state: WriterState = {
+    connection: backingConnection(db),
+    owner: owner.id,
+    generation: owner.generation,
+    kind: owner.kind,
+    origin: owner.origin,
+    current,
+    signal,
+    expire: control,
+    wallDeadline,
+    monotonicDeadline,
+    pending: new Set(),
+  };
+  const writer = issueWriter(state);
+  const ended = Promise.withResolvers<void>();
+  const wake = (): void => {
+    ended.resolve();
+  };
+  signal.addEventListener("abort", wake, { once: true });
+  try {
+    checkWriter(state);
+    ready.resolve({
+      writer,
+      signal,
+      end: () => {
+        control.abort();
+        return released;
+      },
+    });
+    await ended.promise;
+  } finally {
+    control.abort();
+    clearTimeout(state.timer);
+    signal.removeEventListener("abort", wake);
+    await Promise.allSettled(state.pending);
+    await release(db, owner);
+  }
+}
+
+/** Ownership is installed only while the shared Web Lock is held. */
+export function acquireRegistration(
+  db: DbSource,
+  options: RegistrationOptions,
+): Promise<RegistrationLease> {
+  const locks = globalThis.navigator?.locks;
+  if (locks === undefined) return Promise.reject(new Error("recovery_lock_unavailable"));
+  if (writerState(db) !== undefined)
+    return Promise.reject(new TypeError("registration already held"));
+
+  const ready = Promise.withResolvers<RegistrationLease>();
+  const released = Promise.withResolvers<void>();
+  // The caller may abandon the lease without waiting on the DB release.
+  void released.promise.catch(() => {});
+  const lifetime = writerLifetime(db, options);
+  const lockName = connectionState(backingConnection(db)).lockName ?? DEVICE_WRITE_LOCK;
+  void locks
+    .request(lockName, { mode: "exclusive", ifAvailable: true }, async (lock) => {
+      if (lock === null) throw new RegistrationBusy();
+      lifetime.signal.throwIfAborted();
+      await holdRegistration(db, options, lifetime, ready, released.promise);
+    })
+    .then(
+      () => {
+        released.resolve();
+        return null;
+      },
+      (error: unknown) => {
+        ready.reject(error);
+        released.reject(error);
+        return null;
+      },
+    )
+    .finally(lifetime.dispose);
+  return ready.promise;
+}
+
+export async function duringRegistration<T>(
+  db: DbSource,
+  options: RegistrationOptions,
+  work: (writer: Writer, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const lease = await acquireRegistration(db, options);
+  try {
+    return await work(lease.writer, lease.signal);
+  } finally {
+    await lease.end();
+  }
+}
+
+export function registrationSignal(source: DbSource): AbortSignal | undefined {
+  const state = writerState(source);
+  if (state !== undefined) checkWriter(state);
+  return state?.signal;
+}

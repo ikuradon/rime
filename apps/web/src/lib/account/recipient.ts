@@ -4,7 +4,11 @@ import {
   appendKnownShare,
   bindDeviceKeyToAccount,
   createShareStore,
+  completeRegistration,
+  type RegistrationLease,
   clearPairingIdentity,
+  limitRegistration,
+  registrationSignal,
   savePairingIdentity,
   type PairingIdentity,
   type DbSource,
@@ -49,6 +53,13 @@ export class RecipientEnrollment {
   private readonly activating = new Set<KeyPurpose>();
   private preparing = false;
   private pin: PairingIdentity | undefined;
+  private lease?: RegistrationLease;
+
+  retainLease(lease: RegistrationLease): void {
+    if (this.lease !== undefined || this.db !== lease.writer)
+      throw new TypeError("recipient storage lease mismatch");
+    this.lease = lease;
+  }
 
   constructor(
     private readonly wasm: AccountWasm,
@@ -58,6 +69,7 @@ export class RecipientEnrollment {
     private readonly kind: "browser" | "recovery_kit",
   ) {
     if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
+    if (registrationSignal(db) !== undefined) limitRegistration(db, this.inviteUntil - Date.now());
     this.session = wasmCall(() => wasm.PairingSession.create(key));
     this.requests = new DurableRequests(db, api);
   }
@@ -148,6 +160,7 @@ export class RecipientEnrollment {
     ) {
       invalidReply();
     }
+    limitRegistration(this.db, this.api.millisecondsUntil(pending.expires_at));
     const id = pending.enrollment_id;
     const bundle = checked(
       await this.api.request("GET", `/v1/enrollments/${id}/new-device`),
@@ -192,12 +205,16 @@ export class RecipientEnrollment {
   async finishBrowser(
     storage?: PersistentStorage,
     keepIdentity = false,
+    finishRegistration = true,
   ): Promise<PairingIdentity & { persistent: boolean }> {
     const identity = await this.prepare();
     if (!this.pin) await this.confirmBrowser("user");
     await this.confirmBrowser("signer");
     const persistent = await accountReady(this.api, identity.accountId, storage);
+    if (finishRegistration)
+      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
     if (!keepIdentity) await clearPairingIdentity(this.db, this.api.origin, this.key.publicKey);
+    await this.lease?.end();
     return { ...identity, persistent };
   }
 
@@ -242,7 +259,12 @@ export class RecipientEnrollment {
     this.dropInvite();
   }
 
+  async releaseLease(): Promise<void> {
+    await this.lease?.end();
+  }
+
   free(): void {
+    void this.releaseLease().catch(() => {});
     this.dropInvite();
     for (const { result } of this.opened.values()) result.free();
     this.opened.clear();

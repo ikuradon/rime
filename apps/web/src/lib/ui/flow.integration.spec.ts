@@ -60,6 +60,28 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
+  "renewing a legacy QR in the same document keeps the reserved device",
+  async () => {
+    const rt = await browser(server);
+    const first = required(await startJoining(rt), "first QR");
+    const key = first.attempt.key.publicKey;
+    await first.attempt.releaseLease();
+    first.attempt.free();
+    first.attempt.key.free();
+    const second = required(await startJoining(rt), "replacement QR");
+    try {
+      expect(second.attempt.key.publicKey).toBe(key);
+      expect(second.invite).not.toBe(first.invite);
+    } finally {
+      await second.attempt.releaseLease();
+      second.attempt.free();
+      second.attempt.key.free();
+      rt.db.close();
+    }
+  },
+);
+
+test.skipIf(!available)(
   "block and unblock a client with the settings functions, then revoke a browser",
   async () => {
     const owner = await registerOwner(server, 2);
@@ -113,7 +135,7 @@ test.skipIf(!available)(
     await expect(registration.run()).rejects.toMatchObject({ code: "conflict" });
     expect(registration.step).toBe("signer");
     // 保存した操作 ID が残るので、再読み込み後も続けられる。
-    expect(storage.get("rime.registration")).toContain("ops");
+    expect(storage.has("rime.registration")).toBe(false);
     const { account } = await registration.run();
     expect((await devices(account.api)).devices[0]?.state).toBe("active");
     expect(storage.has("rime.registration")).toBe(false);

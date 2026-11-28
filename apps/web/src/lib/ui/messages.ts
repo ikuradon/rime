@@ -1,5 +1,8 @@
 import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
 import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
+import { RegistrationUnverified } from "./registration-unverified.ts";
+
+const registrationStopped = "保存した登録を確認できないため、処理を停止しました。";
 
 const texts: Partial<Record<ClientErrorCode, string>> = {
   bad_request: "サーバーが要求を受け付けませんでした。内容を確かめてやり直してください。",
@@ -28,6 +31,7 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
   if (error === updateRequired) return permissionLogUpdateMessage;
+  if (error instanceof RegistrationUnverified) return registrationStopped;
   if (error instanceof ApiFailure) {
     return texts[error.code] ?? "予期しない問題が起きました。";
   }

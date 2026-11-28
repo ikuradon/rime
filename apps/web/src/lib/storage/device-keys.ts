@@ -1,10 +1,13 @@
 import { assertBytes, assertHex32, copyBytes, sameBytes } from "./bytes.ts";
 import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { storageKey } from "./recovery-state.ts";
+import { RESERVATION } from "./ownership-rows.ts";
 import {
-  isRecoveryBrowserStateKey,
-  storageKey,
-  type RecoveryBrowserStateKey,
-} from "./recovery-state.ts";
+  parseRegistrationProgress,
+  storeInitialProgress,
+  type RegistrationProgress,
+} from "./registration-progress.ts";
+import { writerState, type WriterState } from "./writer-source.ts";
 import { isDeviceAccountRecord, isDeviceKeyRecord, row } from "./records.ts";
 import { META_KEYS, STORES, type DeviceAccountRecord, type DeviceKeyRecord } from "./schema.ts";
 
@@ -21,22 +24,32 @@ export interface StoredDeviceKey {
   bytes: Uint8Array;
 }
 
-function reserveRecoveryKey(
-  tx: IDBTransaction,
-  record: DeviceKeyRecord,
-  recovery: string,
-  fail: (error: unknown) => void,
+function reserveDeviceKey(
+  meta: IDBObjectStore,
+  writer: WriterState,
+  publicKey: string,
+  progress?: RegistrationProgress,
 ): void {
-  const meta = tx.objectStore(STORES.meta);
-  onSuccess(meta.count(META_KEYS.currentDeviceKey), (count) => {
-    if (count !== 0) {
-      fail(new DeviceKeyConflictError());
-      return;
-    }
-    tx.objectStore(STORES.deviceKeys).add(record, record.publicKey);
-    meta.put(record.publicKey, META_KEYS.currentDeviceKey);
-    meta.put({ deviceKey: record.publicKey }, recovery);
-  });
+  meta.put(publicKey, META_KEYS.currentDeviceKey);
+  meta.put(
+    {
+      v: 5,
+      kind: writer.kind,
+      origin: writer.origin,
+      key: publicKey,
+      ...(progress !== undefined && { accountOp: progress.ops.account }),
+    },
+    RESERVATION,
+  );
+  if (progress !== undefined) {
+    if (writer.kind !== "account") throw new TypeError("account Writer required");
+    storeInitialProgress(meta, writer.origin, publicKey, progress);
+  }
+  if (writer.kind === "recover")
+    meta.put(
+      { deviceKey: publicKey },
+      storageKey({ kind: "recovery-browser", origin: writer.origin }),
+    );
 }
 
 /**
@@ -47,51 +60,59 @@ function reserveRecoveryKey(
  * no-op; a different secret under the same public key is rejected.
  * A recovery slot reserves an empty browser and records the new key atomically.
  */
+// oxlint-disable-next-line eslint/max-lines-per-function -- The reservation, key bytes and pointer are one update.
 export async function saveDeviceKey(
   source: DbSource,
   publicKeyHex: string,
   exported: Uint8Array,
-  recoverySlot?: RecoveryBrowserStateKey,
+  progress?: RegistrationProgress,
 ): Promise<void> {
   assertHex32(publicKeyHex, "device public key");
   assertBytes(exported, "device key bytes");
-  if (recoverySlot !== undefined && !isRecoveryBrowserStateKey(recoverySlot)) {
-    throw new TypeError("invalid recovery browser slot");
+  if (progress !== undefined) {
+    const parsed = parseRegistrationProgress(progress);
+    if (parsed === undefined) throw new TypeError("invalid registration progress");
+    progress = parsed;
   }
-  const recovery = recoverySlot === undefined ? undefined : storageKey(recoverySlot);
   const own = copyBytes(exported);
-  await commit(source, "device-key", (tx, fail) => {
-    const keys = tx.objectStore(STORES.deviceKeys);
-    const meta = tx.objectStore(STORES.meta);
-    const record: DeviceKeyRecord = { publicKey: publicKeyHex, bytes: own, createdAt: Date.now() };
-    if (recovery !== undefined) {
-      reserveRecoveryKey(tx, record, recovery, fail);
-      return;
-    }
-    onSuccess(keys.get(publicKeyHex), (value) => {
-      try {
-        const existing = row(value, isDeviceKeyRecord, "device key");
-        if (existing === undefined) {
-          keys.put(record, publicKeyHex);
-          // A new key becomes the current one.
-          meta.put(publicKeyHex, META_KEYS.currentDeviceKey);
-        } else if (sameBytes(existing.bytes, own)) {
-          // A retry of a key that is already stored must not move the pointer
-          // (another tab may have saved a newer key meanwhile). It only
-          // restores a missing pointer.
-          onSuccess(meta.count(META_KEYS.currentDeviceKey), (count) => {
-            if (count === 0) {
-              meta.put(publicKeyHex, META_KEYS.currentDeviceKey);
-            }
-          });
-        } else {
-          fail(new DeviceKeyConflictError());
-        }
-      } catch (error) {
-        fail(error);
+  try {
+    await commit(source, "device-key", (tx, fail, advance, current) => {
+      if (current === undefined || (current.key !== null && current.key !== publicKeyHex)) {
+        fail(new DeviceKeyConflictError());
+        return;
       }
+      const keys = tx.objectStore(STORES.deviceKeys);
+      const meta = tx.objectStore(STORES.meta);
+      onSuccess<unknown>(keys.get(publicKeyHex), (value) => {
+        const existing = row(value, isDeviceKeyRecord, "device key");
+        if (
+          existing !== undefined &&
+          (existing.publicKey !== publicKeyHex || !sameBytes(existing.bytes, own))
+        ) {
+          fail(new DeviceKeyConflictError());
+          return;
+        }
+        if (current.key === publicKeyHex) {
+          if (existing === undefined) fail(new DeviceKeyConflictError());
+          return;
+        }
+        const writer = writerState(source);
+        if (writer === undefined) throw new Error("registration Writer required");
+        if (existing === undefined) {
+          const record: DeviceKeyRecord = {
+            publicKey: publicKeyHex,
+            bytes: own,
+            createdAt: Date.now(),
+          };
+          keys.add(record, publicKeyHex);
+        }
+        reserveDeviceKey(meta, writer, publicKeyHex, progress);
+        advance(publicKeyHex);
+      });
     });
-  });
+  } finally {
+    own.fill(0);
+  }
 }
 
 /** The key this browser currently acts as, or `null` before the first save. */
@@ -140,7 +161,11 @@ export async function bindDeviceKeyToAccount(
 ): Promise<void> {
   assertHex32(publicKeyHex, "device public key");
   assertHex32(accountId, "account id");
-  await commit(source, "device-account", (tx, fail) => {
+  await commit(source, "device-account", (tx, fail, advance, current) => {
+    if (current?.key !== publicKeyHex) {
+      fail(new DeviceKeyConflictError());
+      return;
+    }
     onSuccess(tx.objectStore(STORES.deviceKeys).count(publicKeyHex), (count) => {
       if (count === 0) {
         fail(new Error("no such device key"));
@@ -157,6 +182,7 @@ export async function bindDeviceKeyToAccount(
               boundAt: Date.now(),
             };
             accounts.put(record, publicKeyHex);
+            advance(publicKeyHex);
           } else if (existing.accountId !== accountId) {
             fail(new Error("this device key already belongs to another account"));
           }

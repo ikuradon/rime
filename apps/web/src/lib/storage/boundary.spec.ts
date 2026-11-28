@@ -1,9 +1,9 @@
 // @vitest-environment node
-import { globSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { globSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ESLint } from "eslint";
-import { sourceFiles } from "../../../../../scripts/eslint-storage-boundary.js";
+import { sourceRoots } from "../../../../../scripts/eslint-storage-boundary.js";
 import { Connection } from "./connection.ts";
 import { transact, write } from "./db.ts";
 import { STORES } from "./schema.ts";
@@ -38,6 +38,10 @@ const examples = [
   'db["trans" + "action"](name)["object" + "Store"](name);',
   'const field = "trans" + "action"; db[field](name);',
   "window[field]; self[field];",
+  "(window as unknown as Record<string, unknown>)[field];",
+  "const a: typeof globalThis = globalThis; const b = a!; (b satisfies object)[field];",
+  "const a = self; Reflect.get(a, field);",
+  'const a = self; const r = Reflect; r["get"]((a as object), field);',
   'import { browser } from "./ui/flow-support.js";',
   'import * as helper from "./worker/handler-support.js?raw";',
   'export * from "./sync/integration-support.mjs?fixture";',
@@ -183,10 +187,37 @@ async function inspectDirectives(lint: ESLint, file: string) {
   }));
 }
 
+function filesIn(directory: string): string[] {
+  return readdirSync(join(root, directory), { withFileTypes: true, recursive: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(root, join(entry.parentPath, entry.name)));
+}
+
 it("keeps every configured product file free of boundary-disabling directives", async () => {
-  const files = globSync(sourceFiles, { cwd: root });
+  const files = globSync(sourceRoots, { cwd: root }).flatMap((directory) => filesIn(directory));
   const audited = await Promise.all(files.map((file) => inspectDirectives(eslint, file)));
   expect(audited.flat()).toEqual([]);
+});
+
+it("audits inline suppression in a hidden directory covered by ESLint", async () => {
+  const directory = mkdtempSync(join(root, "apps/web/src/lib/.boundary-"));
+  try {
+    const file = join(directory, "relay.mjs");
+    const source = 'export { onSuccess } from "../storage/db.ts";';
+    writeFileSync(file, source);
+    const [result] = await eslint.lintFiles(file);
+    expect(result?.messages).toEqual([
+      expect.objectContaining({ ruleId: "rime/storage-boundary", severity: 2 }),
+    ]);
+    const directive = "eslint rime/storage-boundary: off";
+    writeFileSync(file, `/* ${directive} */\n${source}`);
+    const path = relative(root, file);
+    const files = filesIn("apps/web/src");
+    expect(files).toContain(path);
+    expect(await inspectDirectives(eslint, path)).toEqual([{ file: path, directive }]);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
 });
 
 it(

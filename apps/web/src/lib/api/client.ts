@@ -53,6 +53,7 @@ function canonicalOrigin(value: string): boolean {
 /** Device clients use the public origin. A Vite proxy can pass the same target through. */
 export class ApiClient {
   private clockOffset = { ms: 0, synced: false };
+  private requestGuard: (() => Promise<void>) | undefined;
   private requestSignal: (() => AbortSignal) | undefined;
 
   constructor(
@@ -76,6 +77,10 @@ export class ApiClient {
     return Math.floor((Date.now() + this.clockOffset.ms) / 1000);
   }
 
+  millisecondsUntil(serverTime: number): number {
+    return serverTime * 1000 - (Date.now() + this.clockOffset.ms);
+  }
+
   hasServerTime(): boolean {
     return this.clockOffset.synced;
   }
@@ -85,12 +90,25 @@ export class ApiClient {
     return this.withRequestSignal(() => signal);
   }
 
+  withGuard(guard: () => Promise<void>): ApiClient {
+    const client = this.copy();
+    const prior = this.requestGuard;
+    client.requestGuard =
+      prior === undefined
+        ? guard
+        : async () => {
+            await prior();
+            await guard();
+          };
+    return client;
+  }
+
   /** Give each HTTP request, including its response body, a fresh deadline. */
   withRequestTimeout(timeoutMs: number): ApiClient {
     return this.withRequestSignal(() => AbortSignal.timeout(timeoutMs));
   }
 
-  private withRequestSignal(createSignal: () => AbortSignal): ApiClient {
+  private copy(): ApiClient {
     const client = new ApiClient(
       this.origin,
       this.signer,
@@ -99,6 +117,13 @@ export class ApiClient {
       this.protocol,
     );
     client.clockOffset = this.clockOffset;
+    client.requestGuard = this.requestGuard;
+    client.requestSignal = this.requestSignal;
+    return client;
+  }
+
+  private withRequestSignal(createSignal: () => AbortSignal): ApiClient {
+    const client = this.copy();
     const outer = this.requestSignal;
     client.requestSignal =
       outer === undefined ? createSignal : () => AbortSignal.any([outer(), createSignal()]);
@@ -166,8 +191,11 @@ export class ApiClient {
     ) {
       throw new ApiFailure("invalid_request");
     }
-    const headers = this.headers(method, target, bytes, signed);
     const signal = this.requestSignal?.();
+    signal?.throwIfAborted();
+    if (this.requestGuard !== undefined) await this.requestGuard();
+    signal?.throwIfAborted();
+    const headers = this.headers(method, target, bytes, signed);
     let response: Response;
     try {
       signal?.throwIfAborted();
@@ -190,6 +218,7 @@ export class ApiClient {
       if (signal?.aborted === true) throw new ApiFailure("network");
       throw new ApiFailure("invalid_response", response.status);
     }
+    signal?.throwIfAborted();
     if (!response.ok) throw responseFailure(response.status, json);
     // Endpoints own their success type. The transport owns HTTP/error validation.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion

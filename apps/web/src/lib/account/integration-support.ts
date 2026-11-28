@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines, import/max-dependencies -- Shared real-server lifecycle and registration fixtures.
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, promises } from "node:fs";
@@ -6,8 +7,26 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { ApiClient, opId } from "../api/index.ts";
-import type { DbSource } from "../storage/index.ts";
-import { InitialEnrollment, type AccountWasm, type DeviceKey } from "./index.ts";
+import {
+  acquireRegistration,
+  completeRegistration,
+  currentDevicePublicKey,
+  duringRegistration,
+  savePairingIdentity,
+  type DbSource,
+  type Writer,
+} from "../storage/index.ts";
+import { registrationClient } from "./writer-client.ts";
+import {
+  createAccount,
+  InitialEnrollment,
+  RecipientEnrollment,
+  offerDevice,
+  offerReshare,
+  finishReshare,
+  type AccountWasm,
+  type DeviceKey,
+} from "./index.ts";
 
 const root = fileURLToPath(new URL("../../../../../", import.meta.url));
 const pkg = new URL("../../../../../crates/rime-wasm/pkg/", import.meta.url);
@@ -208,7 +227,7 @@ export function replyError(code: "check_failed" | "conflict", status: number): R
   return Response.json({ error: { code } }, { status });
 }
 
-export async function initial(
+export function initial(
   server: ReturnType<typeof fixture>,
   key: DeviceKey,
   storage: DbSource,
@@ -216,23 +235,151 @@ export async function initial(
   nsec?: string,
 ) {
   const { wasm, signed } = server;
-  const api = signed(key);
-  const user = new InitialEnrollment(
-    wasm,
+  return duringRegistration(
     storage,
-    api,
-    id,
-    "user",
-    opId(),
-    nsec === undefined ? "dkg" : "import",
+    { kind: "account", origin: signed(key).origin, expected: key.publicKey },
+    async (writer) => {
+      const api = registrationClient(signed(key), writer);
+      const user = new InitialEnrollment(
+        wasm,
+        writer,
+        api,
+        id,
+        "user",
+        opId(),
+        nsec === undefined ? "dkg" : "import",
+      );
+      const signer = new InitialEnrollment(wasm, writer, api, id, "signer", opId());
+      try {
+        const both = { user: await user.activate(nsec), signer: await signer.activate() };
+        const anchor = wasm.TrustAnchor.first(id, key.publicKey);
+        try {
+          if (user.enrollmentId === undefined || signer.enrollmentId === undefined)
+            throw new Error("missing enrollment");
+          await savePairingIdentity(writer, api.origin, key.publicKey, {
+            accountId: id,
+            senderKey: key.publicKey,
+            anchor: anchor.toBytes(),
+            user: { ...both.user, enrollmentId: user.enrollmentId },
+            signer: { ...both.signer, enrollmentId: signer.enrollmentId },
+          });
+          await completeRegistration(writer, api.origin, key.publicKey);
+        } finally {
+          anchor.free();
+        }
+        return both;
+      } finally {
+        user.free();
+        signer.free();
+      }
+    },
   );
-  const signer = new InitialEnrollment(wasm, storage, api, id, "signer", opId());
+}
+
+export function fixtureCreateAccount(
+  db: DbSource,
+  api: ApiClient,
+  key: DeviceKey,
+  operation: string,
+  name: string,
+  code?: string,
+): Promise<string> {
+  return duringRegistration(db, { kind: "account", origin: api.origin, expected: null }, (writer) =>
+    createAccount(writer, api, key, operation, name, code),
+  );
+}
+
+export async function fixtureAccountWriter(db: DbSource, api: ApiClient, key: DeviceKey) {
+  const lease = await acquireRegistration(db, {
+    kind: "account",
+    origin: api.origin,
+    expected: key.publicKey,
+  });
+  return { lease, api: registrationClient(api, lease.writer) };
+}
+
+export async function fixtureRecipient(
+  ...[wasm, db, api, key, kind]: ConstructorParameters<typeof RecipientEnrollment>
+): Promise<RecipientEnrollment> {
+  const lease = await acquireRegistration(db, {
+    kind: kind === "browser" ? "join" : "kit-receive",
+    origin: api.origin,
+    expected: await currentDevicePublicKey(db),
+  });
   try {
-    return { user: await user.activate(nsec), signer: await signer.activate() };
-  } finally {
-    user.free();
-    signer.free();
+    const recipient = new RecipientEnrollment(
+      wasm,
+      lease.writer,
+      registrationClient(api, lease.writer),
+      key,
+      kind,
+    );
+    recipient.retainLease(lease);
+    return recipient;
+  } catch (error) {
+    await lease.end();
+    throw error;
   }
+}
+
+export async function resumeFixtureRecipient(
+  ...[wasm, db, api, key, keep]: Parameters<typeof RecipientEnrollment.restartSigner>
+) {
+  const lease = await acquireRegistration(db, {
+    kind: "join",
+    origin: api.origin,
+    expected: key.publicKey,
+  });
+  try {
+    const result = await RecipientEnrollment.restartSigner(
+      wasm,
+      lease.writer,
+      registrationClient(api, lease.writer),
+      key,
+      keep,
+    );
+    if (result.status === "active") await lease.end();
+    else result.attempt.retainLease(lease);
+    return result;
+  } catch (error) {
+    await lease.end();
+    throw error;
+  }
+}
+
+async function supplyFixture<T>(
+  db: DbSource,
+  api: ApiClient,
+  fn: (writer: Writer, scoped: ApiClient) => Promise<T>,
+): Promise<T> {
+  const current = await currentDevicePublicKey(db);
+  return duringRegistration(
+    db,
+    {
+      kind: current === null ? "kit-offer" : "offer",
+      origin: api.origin,
+      expected: current,
+    },
+    (writer) => fn(writer, registrationClient(api, writer)),
+  );
+}
+
+export function fixtureOfferDevice(
+  ...[wasm, db, api, ...rest]: Parameters<typeof offerDevice>
+): ReturnType<typeof offerDevice> {
+  return supplyFixture(db, api, (writer, scoped) => offerDevice(wasm, writer, scoped, ...rest));
+}
+
+export function fixtureOfferReshare(
+  ...[wasm, db, api, ...rest]: Parameters<typeof offerReshare>
+): ReturnType<typeof offerReshare> {
+  return supplyFixture(db, api, (writer, scoped) => offerReshare(wasm, writer, scoped, ...rest));
+}
+
+export function fixtureFinishReshare(
+  ...[db, api, ...rest]: Parameters<typeof finishReshare>
+): ReturnType<typeof finishReshare> {
+  return supplyFixture(db, api, (writer, scoped) => finishReshare(writer, scoped, ...rest));
 }
 
 export function loseFirstAccountReply(

@@ -1,7 +1,16 @@
+import { registrationClient } from "./writer-client.ts";
 import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { KeyPurpose, SyncHead, SyncRecords } from "@rime/api-types";
 import type { ApiClient } from "../api/index.ts";
-import type { DbSource } from "../storage/index.ts";
+import {
+  acquireRegistration,
+  failure,
+  getRecoveryState,
+  removeRecoveryState,
+  saveRecoveryState,
+  type DbSource,
+  type RegistrationLease,
+} from "../storage/index.ts";
 import { exportRecovery, readKitLog } from "../sync/recovery.ts";
 import { sameHead } from "../sync/read.ts";
 import type { RecoveryWasm } from "../sync/wasm.ts";
@@ -20,12 +29,6 @@ import {
   type ReshareSource,
   type SaveAndReadKit,
 } from "./index.ts";
-import {
-  removeRecoveryState,
-  failure,
-  getRecoveryState,
-  saveRecoveryState,
-} from "./recovery-state.ts";
 import { RecoveryCapacity } from "./recovery-capacity.ts";
 
 export type KitWasm = AccountWasm & RecoveryWasm;
@@ -46,15 +49,32 @@ export interface RecoveryRecipient {
 export class RecoveryKit {
   private recipient?: string;
   private handedOff?: SyncHead;
+  private lease: RegistrationLease | undefined;
   private readonly capacity: RecoveryCapacity;
+
+  private get db(): DbSource {
+    return this.lease?.writer ?? this.connection;
+  }
+
+  private get api(): ApiClient {
+    return this.lease === undefined
+      ? this.client
+      : registrationClient(this.client, this.lease.writer);
+  }
+
+  async release(): Promise<void> {
+    const lease = this.lease;
+    await lease?.end();
+    if (this.lease === lease) this.lease = undefined;
+  }
 
   private constructor(
     private readonly wasm: KitWasm,
-    private readonly db: DbSource,
-    private readonly api: ApiClient,
+    private readonly connection: DbSource,
+    private readonly client: ApiClient,
     private readonly source: ReshareSource,
   ) {
-    this.capacity = new RecoveryCapacity(api, source.accountId, source.key.publicKey);
+    this.capacity = new RecoveryCapacity(source.accountId, source.key.publicKey);
   }
 
   static async open(
@@ -93,7 +113,23 @@ export class RecoveryKit {
     } as const;
   }
 
-  async offer({ deviceKey, invite, retainedUser }: RecoveryRecipient): Promise<void> {
+  async offer(recipient: RecoveryRecipient, signal?: AbortSignal): Promise<void> {
+    if (this.lease !== undefined) failure();
+    this.lease = await acquireRegistration(this.connection, {
+      kind: "kit-offer",
+      origin: this.client.origin,
+      expected: null,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    try {
+      await this.offerOwned(recipient);
+    } catch (error) {
+      await this.release();
+      throw error;
+    }
+  }
+
+  private async offerOwned({ deviceKey, invite, retainedUser }: RecoveryRecipient): Promise<void> {
     if (this.recipient !== undefined) failure();
     const { wasm, db, api, source } = this;
     const slot = this.slot(deviceKey);
@@ -121,7 +157,7 @@ export class RecoveryKit {
     if (retainedUser === null) {
       // A successful A offer reserves the device's slot for B.
       user = await offer("user").catch((cause: unknown) =>
-        this.capacity.rejectAdmission(cause, deviceKey),
+        this.capacity.rejectAdmission(api, cause, deviceKey),
       );
     } else {
       if (previous?.pairs.user.pairId !== retainedUser) failure();
@@ -134,8 +170,18 @@ export class RecoveryKit {
     if (previous) await this.clean(previous, retainedUser);
   }
 
-  revokeLostBrowser(key: string): Promise<boolean> {
-    return this.capacity.revokeLostBrowser(key);
+  async revokeLostBrowser(key: string): Promise<boolean> {
+    if (this.lease !== undefined) failure();
+    this.lease = await acquireRegistration(this.connection, {
+      kind: "kit-offer",
+      origin: this.client.origin,
+      expected: null,
+    });
+    try {
+      return await this.capacity.revokeLostBrowser(this.api, key);
+    } finally {
+      await this.release();
+    }
   }
 
   private async clean({ pairs, ops }: Offers, keep: string | null = null): Promise<void> {
@@ -184,9 +230,11 @@ export class RecoveryKit {
     if (result.state !== "revoked") failure();
     await this.clean(offer);
     await removeRecoveryState(this.db, slot);
+    await this.release();
   }
 
   free(): void {
+    void this.release().catch(() => {});
     this.source.key.free();
   }
 }

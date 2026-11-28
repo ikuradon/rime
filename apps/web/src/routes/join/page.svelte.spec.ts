@@ -18,6 +18,7 @@ class FakeBroadcast {
   }
 }
 
+vi.mock("$app/navigation", () => ({ beforeNavigate: vi.fn<() => void>() }));
 vi.mock("$app/paths", () => ({
   resolve: (path: string) => path,
   asset: (path: string) => `/${path}`,
