@@ -7,9 +7,11 @@
 読み手は試験の担当者。この手順だけで、PC の準備から結果の記録まで進められるように書いた。
 
 > **この文書の状態**: WebApp の画面（P9）・Service Worker（P8）・復旧キット（P10b）は `main` にマージ済み。
-> この手順は **`main` の `5a44ca2`** に、この PR（手順書と補助）を載せた状態を読み、PC で実行して確かめた。確認ページ・通知・
-> 期限の説明は `docs/architecture.md` の 5 章（状態表 v2、U1〜U13）に合わせてある。`main` がさらに進んだら、画面・通知の
-> 文言を `apps/web/src/routes/`・`apps/web/src/lib/worker/notice.ts` と見比べる。
+> 手順 1〜9 の基本の試験は **`main` の `5a44ca2`** の状態を PC で実行して確かめた。次の実機の再テスト（**C6**。BUG-1 と承認待ち）の
+> 節と、手順 1・2 の shared ビルド・観測の設定は、**`main` の `e649c4a`**（I3a・I3c・F2・I5・I5b・I4b サーバ・O1・O2・iOS 17.4 の最低 #69 を含む）の
+> コードと docs に合わせてあり、コマンドと設定名は同じ `main` で実在を確かめた（iPhone での実行は未実施）。確認ページ・通知・
+> 期限の説明は `docs/architecture.md` の 5 章（状態表 v2、U1〜U13）に合わせてある。`main` がさらに進んだら、末尾の
+> 「`main` が進んだときに見直す所」を見る。
 
 ## 始める前に（試験の担当者の判断が要るもの）
 
@@ -39,9 +41,16 @@
 - API は端末の署名つきリクエストを要求し、Relay は登録済みの署名鍵宛て以外の要求を受けない設計（`docs/relay.md`）。
 - 同一オリジンのプロキシは `127.0.0.1`（loopback）にしか bind しない。ほかのアドレスを指定すると起動しない。
   トンネルだけが入口になる。
+- **観測つきの WebApp のビルドは、公開のトンネルに載せない**。観測つきのバンドルには Web 用の DSN が入り、プロキシは認証なしで
+  `apps/web/build` の静的ファイルをそのまま返す（招待制は静的ファイルには効かない）。quick tunnel・Funnel のように URL に到達できる
+  第三者がいる経路では、観測なしの shared ビルドを使い、`rime-obs.json` も作らない。詳しくは手順 1 の「観測の設定」の最初の分岐。
 - 試験が済んだらトンネルとサーバを止め、データを消す（「後片付け」）。
 
 ## 確かめること
+
+**次の実機の再テスト（C6）は、手順 5 の次の「C6 再テスト」の節の T0〜T10**（BUG-1 の通知のタップ、承認待ちと復元、冷たい起動の
+初回の遅れ、通知が積もらないこと、二台での承認、QR での端末の追加、診断の導線。各項目に、観測で何を見るかを添えてある）。
+下の表は、基本の試験（手順 4〜9）の問い。
 
 | #   | 問い                                                                                                                       | 見る所                         |
 | --- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
@@ -65,14 +74,15 @@ Rime は出さない（この手順の方針）。
 
 ### 1. ビルドと設定（PC）
 
-**どのコードをビルドするか**: `main`（`5a44ca2` 以降）に、この PR（手順書と補助）を載せたものを使う。この PR が
-`main` に入るまでは、PR のブランチをそのまま使える（`main` の上に載せてある）。入ったあとは最新の `main` でよい:
+**どのコードをビルドするか**: 最新の `main`（C6 の再テストは `e649c4a` 以降。#69 を含む）を使う:
 
 ```sh
 git fetch origin
-git switch --detach origin/ikuradon/rime-q2-iphone        # この PR が main に入ったら: git switch main && git pull
-git merge-base --is-ancestor 5a44ca2 HEAD && echo "main 5a44ca2 included"
+git switch --detach origin/main
+git merge-base --is-ancestor e649c4a HEAD && echo "main e649c4a included"
 git grep -n "NOTICE_ASK" apps/web/src/lib/worker/notice.ts | head -1   # SW の通知が入っている
+git grep -n "VITE_RIME_JOB_PROTOCOL" apps/web/src/lib/ui/runtime.ts    # shared のビルドの印（C6）
+git grep -n "PUBLIC_RIME_OBS_BUILD" apps/web/vite.config.ts            # 観測のビルドの印（C6）
 ```
 
 以降の手順は、すべてこのリポジトリのルートで行う。結果を報告するときは `git rev-parse --short HEAD` も添える。
@@ -87,15 +97,19 @@ cargo build -p rime-server --locked                                 # 速度を�
 末尾に `/` を付けない。https だけ:
 
 ```sh
-export RIME_ORIGIN=https://pc.tail1234.ts.net     # 例。自分のトンネルの URL に置き換える
+export RIME_ORIGIN=https://rime-test.example.invalid     # 例（実在しない名前）。自分のトンネルの URL に置き換える
 case $RIME_ORIGIN in https://*/*|https://) echo "NG: 末尾の / やパスを付けない" ;; https://?*) echo OK ;; *) echo "NG: https で始める" ;; esac
 ```
 
-WebApp をビルドする（このオリジンが WebApp に埋め込まれる。後から変えたらビルドし直す）:
+WebApp をビルドする（このオリジンが WebApp に埋め込まれる。後から変えたらビルドし直す）。**C6 の再テストは shared**
+（`VITE_RIME_JOB_PROTOCOL=2`。サーバ側は下の `RIME_JOB_PROTOCOL=shared` と組にする。どちらかだけ変えない）:
 
 ```sh
-PUBLIC_RIME_WEB_ORIGIN=$RIME_ORIGIN pnpm --filter @rime/web build   # apps/web/build ができる
+VITE_RIME_JOB_PROTOCOL=2 PUBLIC_RIME_WEB_ORIGIN=$RIME_ORIGIN pnpm --filter @rime/web build   # apps/web/build ができる
 ```
+
+観測を有効にする場合は、このコマンドの代わりに下の「観測の設定（C6 再テスト）」のビルドを使う（同じ出力先。両方は実行しない）。
+shared を使わない基本の試験（手順 4〜9 だけ）なら、`VITE_RIME_JOB_PROTOCOL=2` と、下の `RIME_JOB_PROTOCOL` の行を外す。
 
 サーバの設定。**試行ごとに新しい専用のディレクトリを作る**（既存の試験データのマスター鍵を上書きしない。データは
 使い捨ての場所に。`/tmp` は小さいので使わない）。環境変数は `env.sh` に書き出して、あとで同じ設定を読み直せるようにする:
@@ -110,6 +124,7 @@ export RIME_VAPID_PRIVATE_KEY_FILE='$T/vapid.key'
 export RIME_ORIGIN='$RIME_ORIGIN'
 export RIME_PUBLIC_ORIGIN='$RIME_ORIGIN'
 export RIME_RELAY_URL='wss://${RIME_ORIGIN#https://}/relay'
+export RIME_JOB_PROTOCOL='shared'
 EOF
 )
 . "$T/env.sh"
@@ -129,15 +144,94 @@ export T=$HOME/rime-iphone-test.XXXXXX     # 自分のディレクトリ名に�
 . "$T/env.sh" && echo "$RIME_ORIGIN"          # 手順 3 の curl が使う。URL が表示されること
 ```
 
+`RIME_JOB_PROTOCOL=shared` は、サーバと管理コマンド（`invite create` など）に同じ値を渡す。試行ごとに新しい `$T` を作るので、
+legacy のデータとの切り替えは起きない（既存のデータでの切り替えは別の作業）。
+
 招待コードは新しく作る場合だけ `invite create`（サーバを止めた状態で。データディレクトリの排他ロック）。使い切った・期限が切れた
 コードは無効。`RIME_PUBLIC_ORIGIN` は https でなければサーバが起動しない（確認済み。`http://127.0.0.1` では拒否される）。
 
-### 2. 起動（PC。ターミナル 3 つ）
+### 観測の設定（C6 再テスト）
 
-ターミナル 1: rime-server（`. "$T/env.sh"` を読んだシェルで）:
+C6 では、iPhone の SW とページの計測を Sentry に、サーバのメトリクスを Grafana の Mimir に、サーバの JSON ログを Loki に送る
+（開発・検証用。既定ではどれも送らない。詳細は [web-observability.md](web-observability.md)・
+[server-observability.md](server-observability.md)）。**値（DSN・URL・トークン）は Luca が用意し、ファイルに置く。この文書・チャット・
+PR・コミットに値を書かない**。ファイルは、リポジトリ直下に置く（`.env.*` は gitignore 済みで、置いてよいのは名前だけの `.env.example`）。
+
+**最初の分岐: Web の観測（Sentry。iPhone の SW とページ）を使うか。ここを先に決める。決まるまでの既定は「Web の観測なし」。**
+
+- **既定（経路が未決定、または公開のトンネル）**: **Web の観測なし**。観測つきのビルドを作らない・配らない。`.env.web-observability` は要らない。
+  WebApp は、上の「WebApp をビルドする」の shared ビルド（`VITE_RIME_JOB_PROTOCOL=2` だけ）を使い、`rime-obs.json` も作らない。
+  **表 B の Sentry の列、T0 の Sentry と `controlled` の確認、TU の Sentry の根拠は、すべて未実施**と記録する（診断の画面と PC の結果が根拠）。
+  ビルドの最後の検査（`scripts/check-observability-bundle.mjs`）が、出力に `sentry` と `rime-obs.json` が無いことを確かめる。
+- **アクセスを制限した、承認済みの経路**（URL に到達できるのがオーナーの端末と Luca だけで、第三者が取得できない経路）が決まり、承認が出たときだけ、
+  観測つきの WebApp のビルドを使える。どの経路が条件を満たすかは、試験の担当者が決める（この文書は特定の経路の保証をしない）。
+- **サーバの観測（メトリクスと JSON ログ → Alloy → Mimir・Loki）は、どちらの分岐でも使える**。ループバックだけで、トンネルには出ない。
+  Web の観測を使わなくても、準備の条件（`rime-obs.json` など）には影響しない。
+
+| ファイル（リポジトリ直下）                | 名前                                                                                       | 値を決める人                                             | 使う所                     |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------ | -------------------------------------------------------- | -------------------------- |
+| `.env.web-observability`                  | `PUBLIC_RIME_OBS_BUILD`（`1`）、`PUBLIC_RIME_OBS_SENTRY_DSN`                               | `PUBLIC_RIME_OBS_BUILD` は固定。DSN（Web 用）は **Luca** | WebApp のビルド            |
+| `.env.observability`                      | `RIME_SENTRY_DSN`（サーバ用）。`RIME_METRICS`・`RIME_METRICS_ADDR`・`RIME_JSON_LOGS`       | DSN は **Luca**。ほかは下の起動コマンドが指定する        | rime-server の起動         |
+| `.env.alloy`                              | `ALLOY_MIMIR_URL`、`ALLOY_MIMIR_BEARER_TOKEN`、`ALLOY_LOKI_URL`、`ALLOY_LOKI_BEARER_TOKEN` | **Luca**（Grafana の書き込み先と認証）                   | Alloy の起動               |
+| ビルド後の `apps/web/build/rime-obs.json` | `{"enabled":true,"environment":"iphone"}`                                                  | 固定（下のコマンドで作る）                               | 実行時のスイッチ（iPhone） |
+
+Luca が設定する欄は、上の表の **サーバ用 DSN と Alloy の 4 つ**（Web 用の DSN は、上の分岐で Web の観測を使うと決まったときだけ。
+別のプロジェクトでも同じでもよい）。`.env.web-observability` の行と `rime-obs.json` の行は、その場合だけ使う。Sentry の
+プロジェクトは、IP アドレスを保存しない設定（Prevent Storing of IP Addresses）にしておく。
+
+ファイルがそろっているかを、値を表示せずに確かめる:
+
+```sh
+for f in .env.observability .env.alloy; do [ -f "$f" ] && echo "$f ok" || echo "$f MISSING"; done
+grep -q '^RIME_SENTRY_DSN=.' .env.observability && echo "server dsn set"
+grep -q '^ALLOY_MIMIR_URL=.' .env.alloy && grep -q '^ALLOY_LOKI_URL=.' .env.alloy && echo "alloy urls set"
+chmod 600 .env.observability .env.alloy
+# Web の観測を使うと決まったときだけ（既定では不要）:
+[ -f .env.web-observability ] && grep -q '^PUBLIC_RIME_OBS_SENTRY_DSN=.' .env.web-observability && echo "web dsn set" && chmod 600 .env.web-observability
+```
+
+観測つきの WebApp をビルドする（上の分岐で Web の観測を使うと決まったときだけ。上の WebApp のビルドの代わり。**shared 用**。`( )` の中だけで読み込み、
+ほかのビルドに値を残さない）。`rime-obs.json` を作るまで iPhone は何も送らない:
+
+```sh
+( set -a; . ./.env.web-observability; set +a
+  VITE_RIME_JOB_PROTOCOL=2 PUBLIC_RIME_WEB_ORIGIN=$RIME_ORIGIN pnpm --filter @rime/web build )
+printf '{"enabled":true,"environment":"iphone"}' > apps/web/build/rime-obs.json
+ls apps/web/build/rime-obs-files.json    # 観測つきのビルドだけにある
+```
+
+TU（legacy。後述）では、Web の観測は使わない（上の shared 固定のコマンドを legacy のサーバと組み合わせない）。
+ビルドの出力には DSN が入る。`apps/web/build` は、DSN を知ってよい人（オーナーと Luca）だけに使い、公開のトンネル・公開のサーバには載せない。
+同じ `apps/web/build` を、観測なしのビルドに作り直すときは、先に `rm -rf apps/web/build` で消してから、観測なしのビルドを実行する。
+
+サーバの起動と Alloy は手順 2。ログの取り込みのために、サーバの標準出力は `$T/server-observability.jsonl` に書く。
+`.env.observability` と `.env.alloy` が無い（サーバの観測も使わない）場合は、手順 2 の「観測なし」のサーバの起動を使う。
+
+### 2. 起動（PC。ターミナル 3 つ。観測を使うなら 4 つ）
+
+ターミナル 1: rime-server（`. "$T/env.sh"` を読んだシェルで）。**観測なし**（基本の試験）:
 
 ```sh
 target/debug/rime-server              # "rime-server listening addr=127.0.0.1:8080"
+```
+
+**観測あり**（C6。メトリクスは `127.0.0.1:9090/metrics`。公開のポートには出ない）。`RIME_JSON_LOGS=1` のログは JSON Lines
+（`"event":"server_listening"`）で、`tee` で画面とファイルの両方に出す。**新しいシェルでは、先に `$T` を手順 1 の再開用コマンドで
+設定する**（空のままだと `/server-observability.jsonl` に書こうとする）。メトリクスのアドレスは、Alloy と T0 が使う 9090 に**起動コマンドで固定**する
+（`.env.observability` に別の値があっても、この指定が勝つ）:
+
+全体を 1 つのサブシェルに入れる。前提の確認や設定ファイルの読み込みに失敗したら、そこで `exit 1` して、サーバを起動しない
+（そのまま貼り付けても、失敗の後の行は実行されない）:
+
+```sh
+( set -eo pipefail
+  export T=$HOME/rime-iphone-test.XXXXXX     # 手順 1 の「中断して再開するとき」と同じ（自分のディレクトリ名に置き換える）
+  [ -d "$T" ] && [ -f "$T/env.sh" ] || { echo "STOP: T が違う（$T/env.sh が無い）"; exit 1; }
+  [ -f ./.env.observability ] || { echo "STOP: .env.observability が無い"; exit 1; }
+  . "$T/env.sh"
+  umask 077; set -a; . ./.env.observability; set +a
+  RIME_METRICS=1 RIME_METRICS_ADDR=127.0.0.1:9090 RIME_JSON_LOGS=1 \
+    target/debug/rime-server | tee "$T/server-observability.jsonl" )
 ```
 
 ターミナル 2: 同一オリジンのプロキシ。`rime-server` は WebApp の静的ファイルを配らない。`packages/crypto-interop/tools/rime-origin.ts` が
@@ -157,6 +251,26 @@ tailscale funnel --bg 8090                       # Tailscale Funnel（初回は�
 cloudflared tunnel --url http://127.0.0.1:8090   # cloudflared（出た URL が RIME_ORIGIN。先にこれを張ってから手順 1 に戻る）
 ```
 
+ターミナル 4（観測あり。Alloy。リポジトリ外のツールで、この文書は Alloy の起動を確かめていない）: **リポジトリのルートで**、
+先に `$T` を設定する（新しいシェルには手順 1 の値が伝わらない。空のままだと `/alloy.alloy` を作ろうとする）。Alloy の設定は
+[server-observability.md](server-observability.md) の `alloy` のコードブロックを、ログのパスだけ置き換えて使う。Alloy が
+`127.0.0.1:9090` をスクレイプし、`$T/server-observability.jsonl` を読んで Mimir と Loki に送る:
+
+全体を 1 つのサブシェルに入れ、失敗したらそこで止める（設定の生成に失敗した設定ファイルで Alloy を起動しない）:
+
+````sh
+( set -eo pipefail
+  export T=$HOME/rime-iphone-test.XXXXXX     # 手順 1 の「中断して再開するとき」と同じ（自分のディレクトリ名に置き換える）
+  [ -d "$T" ] && [ -f "$T/env.sh" ] || { echo "STOP: T が違う（$T/env.sh が無い）"; exit 1; }
+  [ -f ./.env.alloy ] || { echo "STOP: .env.alloy が無い"; exit 1; }
+  . "$T/env.sh"
+  awk '/^```alloy$/{f=1;next} /^```$/{f=0} f' docs/server-observability.md \
+    | sed "s#/path/to/rime-data/server-observability.jsonl#$T/server-observability.jsonl#" > "$T/alloy.alloy"
+  [ -s "$T/alloy.alloy" ] || { echo "STOP: alloy.alloy が空"; exit 1; }
+  set -a; . ./.env.alloy; set +a
+  alloy run "$T/alloy.alloy" )
+````
+
 > vite の `preview` ではなく小さなプロキシにした理由: `apps/web/vite.config.ts` のプロキシは `/v1` だけで `/relay`
 > がなく、`preview` はトンネルのホスト名を拒否する設定が要る。製品の設定を変えずに済ませるため。
 
@@ -167,6 +281,13 @@ curl -s  $RIME_ORIGIN/v1/server                  # JSON。"relay_url" が wss://
 curl -sI $RIME_ORIGIN/ | head -1                 # HTTP/2 200（または 1.1 200）
 curl -s -i --http1.1 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-WebSocket-Version: 13' \
   -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --max-time 3 $RIME_ORIGIN/relay | head -1   # 101 Switching Protocols
+```
+
+C6（shared・観測）では、あと 2 つ確かめる（URL は `$RIME_ORIGIN`）:
+
+```sh
+curl -s $RIME_ORIGIN/v1/server | grep -o '"api_version":[0-9]*'   # "api_version":2（shared のサーバ）
+curl -s $RIME_ORIGIN/rime-obs.json                                 # {"enabled":true,"environment":"iphone"}（Web の観測を使うときだけ。既定では確かめない）
 ```
 
 3 つとも通ること。**3 つめ（WebSocket。HTTP/2 では Upgrade が使えないので `--http1.1` を付けている）が通らなければ先へ進まない**（トンネルが WebSocket を通さない。クライアントの
@@ -213,7 +334,7 @@ curl -s -i --http1.1 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-We
    [WebKit の最短表示時間の変更](https://results.webkit.org/commit?id=313831%40main&repository_id=webkit)
 5. 先着端末の確認通知をタップする。Rime がすでに開いている場合は、その画面が前面に出て確認ページ（`/confirm`）に移る。
    Rime の画面が開いていない場合は、確認ページが新しく開く。クライアントの鍵・名前（このスクリプトは名乗らないので「名前なし」）・求める内容
-   （「申告なし」）が出る。**「許すこと」で「イベントに署名する」にチェックし、kind に `1` を入れて「承認する」**。
+   （「申告なし」）が出る。**legacy のビルド**（TU）では「許すこと」で「イベントに署名する」にチェックし、kind に `1` を入れて「承認する」。**shared のビルド**（C6 の T1〜T10）の接続の確認には kind の入力がなく、「つなぐ（このアプリの依頼はすべて毎回確認）」か「拒否」だけ。「つなぐ」で接続しても kind 1 の自動の署名は付かない（接続の直後の権限は空）。自動の署名が要る試験（T4 の後半・T5）の前には、下の「shared での自動の署名の準備」を行う。
 
    - **ジョブを処理するのは常に Service Worker だけ**で、確認ページは判断を SW に渡すだけ（ページがジョブを引き継ぐことはない）。
      判断を送ると「判断を送っています…」→「受け付けました。端末が処理を終えるまでお待ちください…」と出る。**これは処理中の
@@ -232,36 +353,149 @@ curl -s -i --http1.1 -H 'Upgrade: websocket' -H 'Connection: Upgrade' -H 'Sec-We
 `.probe/nip46-client.json` は PC のクライアント鍵（使い捨て。試験が済んだら消す。`.gitignore` 済み）。接続は 1 回だけでよく、
 以降の `sign` はこの鍵で `connect` せずに送る。**`connect` は既存の鍵ファイルがあると何もせずエラーで止まる**（鍵を黙って壊さない。接続をやり直すときは、先に `.probe/nip46-client.json` を消す）。確認通知が出ない場合や、タップしても確認ページが開かない場合は「うまくいかないとき」へ。
 
-### C6 の再テスト（手順 5〜7 を 2 通りで実行）
+### C6 再テスト（BUG-1 と承認待ち。shared ビルド。観測は経路しだい）
 
-修正を含む `origin/ikuradon/rime-p8c-ios-ask`（マージ後は最新の `main`）を手順 1 でビルドし、
-`git rev-parse --short HEAD` を控える。最初の試行を始める前に UTC 時刻を控える。2 回とも同じ設定と使い捨てのアカウントを使い、
-手順 5 で新しい bunker URI を作る。再接続前に PC の試験用 `.probe/nip46-client.json` を片付ける。
+対象は `main` の `e649c4a` 以降。前回（2026-11-27、`main` の `086e1b8`、iPhone 17 Pro Max・iOS 27.3、cloudflared の quick tunnel、
+本物の Apple Push）は、BUG-1（起動中の PWA で通知をタップしても確認ページに移らず、診断に click の行もない）が FAIL、冷たい起動は
+タップ後に少し待ってフォームが出たが最初の試行は判断できず再配送で回復、ロック画面に通知が積もり、診断ページへの導線が弱かった。
+その後 `main` に入ったもの（I3a の承認待ち、I3c の通知の耐久化、F2、診断への導線、QR の読み取り・表示、サーバとアプリの観測）が
+実機で効くかを確かめる。**一人で実行する**ことを前提に、PC の準備 → iPhone の操作 → 後片付けの順に並べてある。観測の宛先
+（Sentry・Grafana）の設定と結果を読むのは Luca。
 
-1. **冷たい起動**: 手順 5 で URI を作った後、iOS の App スイッチャーで Rime を終了する。その状態で PC から `connect` を開始し、
-   通知をタップする。確認ページが開き、フォームが出るか、承認後に「完了しました」と PC の `connected` がそろうかを記録する。
-   手順 6〜7 の署名でも、要求を送る前に Rime を App スイッチャーから終了する。手順 7 は、その後で画面をロックする。
-2. **バックグラウンド**: 手順 5 で URI を作った後、Rime は終了せず iOS のホーム画面へ戻る。その状態で PC から `connect` を
-   開始し、通知をタップする。前の画面から確認ページに移ること、フォームと両方の完了表示を確認する。手順 6〜7 はホーム画面へ
-   戻る操作を使い、Rime を終了させずに繰り返す。
+**準備（この順に。実行しないと確かめられない）**:
 
-各試行で、PC から送った時刻、通知の時刻、タップからフォーム表示・承認・完了までの時間、PC の結果と終了コードを控える。
-手順 5 の成功時や時間切れ時に、確認ページ下部の「通知の診断」（`/diagnostics`）を開いて「更新」「コピー」を押し、試行時刻と
-一緒に保存する。タイムアウトしたら再試行の前に採取する。診断は直近 128 件を UTC とランダムな試行 ID で表示する。
-同じ試行の `push` → `claim` → `ask` → `pending` → `decide` → `decided` を探す。再配送で処理が始まると別の試行 ID に
-なる。`claim-failed`、`mailbox-failed`、`notification-failed`、`lease-renew` があればその行も残す。
-`lease-renew ×N` は最初に更新を試した UTC 時刻と、その試行での更新回数を示す。確認ページが開けなかった
-場合は、同じ PWA 内で確認ページを開ける次の試行の前後に採取し、前の試行の UTC を添える。
+0. **先に 2 つ判断する**（どちらも、あとの手順を変える）。
+   (a) **Web の観測を使うか**: 手順 1 の「観測の設定」の最初の分岐のとおり。**今回は使わない**（オーナーの決定: 今までの quick tunnel で、Web の観測（Sentry）なしの shared ビルドを配る。サーバの観測は loopback の Alloy で使う）。使わないときは、
+   `.env.web-observability`・`rime-obs.json`・`controlled`・表 B の Sentry の列はすべて未実施で、以降の準備の条件にしない。
+   (b) **TU（既存の PWA の更新の確認）の対象か**: 前回の PWA が**同じオリジン**に残り、前回の `$T` も残っているときだけ対象（下の TU）。
+   対象なら **TU を先に最後まで行って止め**（旧環境）、そのあと旧い試験の状態を片付けてから、下の 1〜 に進む。対象でなければ未実施と記録して 1 へ。
+1. 手順 1 の「shared ビルド」まで済ませる（`VITE_RIME_JOB_PROTOCOL=2` のビルド、`RIME_JOB_PROTOCOL=shared` のサーバ、新しい `$T`。
+   TU を行った場合は、`apps/web/build` を `rm -rf apps/web/build` で消してからビルドする。legacy と shared の選択は SW のバンドルにも入る）。
+   Web の観測を使う場合だけ、手順 1 の観測つきのビルドを使う。`git rev-parse --short HEAD` と、最初の試行の前の UTC 時刻
+   （`date -u +%FT%TZ`）を控える。
+2. 手順 2 で起動する（サーバ・プロキシ・トンネル。サーバの観測を使うなら Alloy も）。手順 3 の経路の確認を通す（`api_version` が 2。
+   `rime-obs.json` が出るのは Web の観測を使うときだけ）。
+3. 手順 4（PWA を、ホーム画面のアイコンから登録・通知を有効に）。TU を行った場合、同一オリジンでは**旧 PWA を削除してから**新しい PWA を入れる
+   （別オリジンなら新しい PWA をそのまま追加する）。登録のあと、**T0（疎通）**を確かめる。
+4. T1〜T10 は**この順に**行う（T4 が成功した接続を T5 で使うため。T7 は二台目がなければ T8 の後でもよい。T10 は最後）。
+   **shared での接続の承認**: T1〜T4・T6・T10 の接続の確認では「つなぐ（このアプリの依頼はすべて毎回確認）」を押す（kind の入力はない）。
+   **shared での自動の署名の準備**（T4 の `sign` の前に一度、試験用のクライアントにだけ）: T4 で接続したあと、ロックしないで `sign` を 1 回送り、確認ページで kind 1 の署名に「今後自動」を押す（`SharedConfirmation` のボタン）。これで以後の kind 1 の `sign` が自動になる。準備の `sign` は T4 の計測に含めず、計測は準備の後に Rime を終了してから送る `sign` で行う。準備ができなければ T4 の後半と T5 の自動署名の項目は未実施と記録する。
+   **各 `connect` の直前の約束**: (a) PC の `packages/crypto-interop/.probe/nip46-client.json` が残っていれば消す（`connect` は既存の
+   鍵ファイルがあると何もせず止まる。消すのは**接続をやり直す回だけ**で、T5 の `sign` の前には消さない）。(b) iPhone で新しい
+   bunker URI を作る（手順 5 の 1〜2）。(c) PC は手順 5 の 3 のコマンド（`cd packages/crypto-interop`、`read -rs BUNKER`、
+   `printf '%s' "$BUNKER" | node tools/nip46-probe.ts connect`、`unset BUNKER`）をそのまま使う。使った URI・時間切れの URI は捨てる。
 
-手順 6〜7 でも、署名や未応答を確認した直後の UTC と PC 側の `ms`、ロック画面の通知を控え、確認ページを開ける機会に診断を
-まとめて採取する。サーバー側で method/path を記録していれば、UTC で照合し、端末一覧が変わらない状態で PWA を前面に
-60 秒以上置いたときの要求も記録する。診断のコピーには鍵・本文・bunker URI は含まれない。確認画面のスクリーンショットに
-写るクライアント名・公開鍵と、PC の bunker URI や試験用鍵のファイルの扱いは手順 5 に従う。
+shared では承認待ちの期限が既定 300 秒（`RIME_JOB_APPROVAL_TIMEOUT_SECONDS`。確認ページの「あと N 秒」が正）。ただし PC の
+`connect` の待ちは最大 120 秒なので、120 秒を過ぎたら新しい URI でやり直す。ほかの前提・読み方は手順 5〜9 のとおり。
 
-#### PC の Chromium で冷たい起動と SW の停止を再現する
+**TU: 既存の PWA の更新（#69。条件つき。旧環境で、shared より先に最後まで）**。#69 で SW の登録の経路が変わった（SvelteKit の自動登録をやめ、
+機能の検査の後、load の後に `layout` が明示的に登録する。`apps/web/src/routes/+layout.svelte`）。前回の試験でホーム画面に追加した PWA が、
+新しい SW に更新され、通知の許可・購読・署名がそのまま動くかを確かめる。**Web の観測なしに固定する**（TU では `rime-obs.json` も観測つきビルドも使わない）。
 
-リポジトリのルートで、Node、Chromium または Chrome、手順 1 のビルド依存を用意する。WebApp はローカル検証用のオリジンで
-ビルドする。
+1. **適格性（最初に）**: 前回と**同じオリジン**（固定 URL）で、前回の `$T`（アカウントのデータ）と旧 PWA が残っていること。
+   quick tunnel は起動のたびに URL が変わり、前回の PWA は別のオリジンなので更新の経路にならない。満たさなければ **TU は未実施**と記録して、
+   上の準備 1 へ進む（新規に登録した PWA の疎通は T0 で見る）。
+2. **旧環境で更新の前を記録する**: iPhone で旧 PWA をホーム画面のアイコンから開き、ホームの通知の欄が「通知は有効です」であること、
+   「端末」の自分の行が有効であることを記録する。PC で、旧ビルドが `apps/web/build` に残っていれば、**新しいビルドで上書きする前に**
+   `sha256sum apps/web/build/service-worker.js | tee "$T/sw-before.sha256"`（`$T` は旧）を控える（無ければ「更新前は未取得」）。
+3. **同じオリジン・旧 `$T` で、legacy の新しいビルドとサーバを起動**: 先に、手順 1 の『どのコードをビルドするか』の切り替え（`git switch --detach origin/main` と確認）と、
+   依存と Wasm の準備（`mise install && just install`、`wasm-pack build crates/rime-wasm --target web --release --locked`）**だけ**を行う
+   （Wasm を作らないと WebApp の署名に使うバインディングがない）。新しいサーバのデータ（新しい `$T`）と shared のビルドは作らない（TU の後）。
+   そのうえで旧 `$T/env.sh` を読み、前回と同じ `RIME_ORIGIN` を復元する（`. "$T/env.sh"; echo "$RIME_ORIGIN"`）。
+   旧い設定のまま `RIME_JOB_PROTOCOL` を設定しない（`env -u RIME_JOB_PROTOCOL`）。
+   `VITE_RIME_JOB_PROTOCOL=2` を付けずにビルドする（既存データを shared に切り替えない）:
+
+   ```sh
+   cargo build -p rime-server --locked
+   PUBLIC_RIME_WEB_ORIGIN=$RIME_ORIGIN pnpm --filter @rime/web build      # 観測なし・legacy。$RIME_ORIGIN は前回と同じ
+   ( . "$T/env.sh"; env -u RIME_JOB_PROTOCOL target/debug/rime-server )   # $T は旧
+   ```
+
+   手順 2 のプロキシとトンネルを同じオリジンで起動し、手順 3 の経路の確認を通す。`curl -s $RIME_ORIGIN/v1/server | grep -o '"api_version":[0-9]*'` が
+   **`"api_version":1`**（legacy）であること。`curl -s $RIME_ORIGIN/service-worker.js | sha256sum` が更新前の控えと違うことは、**配信物が変わった**ことだけを示す。
+
+4. **iPhone で更新させる**: Rime を App スイッチャーで終了し、ホーム画面のアイコンから開き直す（1〜2 回）。新しい SW は `skipWaiting`・`clients.claim` を呼ぶが、
+   **開き直しただけでは、新しい SW のインストールが済んだとは確定しない**（iOS が更新を確かめる時機は未確認）。
+5. **版の判定と疎通を、別々に記録する**。
+   - **版**: 新しい SW が動いていると判定できるのは、Mac の Safari の Web Inspector などで、**現に動いている SW のソース／ビルドを確認できたとき**だけ。
+     できなければ「**版は未確認**」と記録する。PC のハッシュは配信物の差、`page.start` の `controlled` は任意の SW が制御しているかどうか、
+     `sw.boot` は #69 より前の O2 ビルドにもあるので、いずれも版の証拠にしない。
+   - **疎通**: ホームの通知の欄が「通知は有効です」のまま（「通知を有効にする」が出ない）、設定 → 通知 → Rime が許可のまま。そのうえで push が届くか:
+     PC に `.probe/nip46-client.json` が残っていればそのまま `sign`（手順 6 と同じ）。**前回の PC の鍵が無ければ、再接続の `connect`（手順 5）の承認が
+     最初の push を使う**ので、「更新後の最初の push ＝ `connect`」「署名 ＝ 次の push」と**分けて**記録する。通知の有無、`signature VALID`、所要 ms を控える。
+6. **うまくいかないとき**（順に）: (1) Rime を App スイッチャーで終了し、ホーム画面のアイコンから開き直す。(2) ホームの通知の欄が
+   「通知は有効です」でなければ「通知を有効にする」を押す（購読のやり直し。手順 4 の 5）。(3) それでも動かなければ、ホーム画面の
+   Rime のアイコンを削除して Safari から入れ直す。**アイコンを消すとこの端末の鍵（IndexedDB）も消える**ので、同じアカウントには
+   戻れない。手順 4 から新しい招待コードで登録し直し、購読も作り直す。状態（どの段階で失敗したか、診断の値）を先に記録する。
+7. **TU を記録して、shared の試験へ切り替える**: 旧 PWA と旧い試験の状態（鍵・アカウント）を、同じオリジンのまま新しい `$T` の shared に
+   使い回さない。**接続の失効は旧環境（サーバ・プロキシ・トンネル）が動いている間に行う**（止めた後では失効できない）。次のどちらかにする。
+   (a) **別のオリジン**（新しい URL）: 失効が要る接続があれば先に失効してから、旧環境のサーバ・プロキシ・トンネルを止める。新しい PWA を入れ、
+   新しい `$T` で準備 1 以降へ進む。
+   (b) **同じオリジン**: 次の順に行う。(1) TU の結果を記録する。(2) 旧環境が動いている間に「後片付け」の 1（接続の失効）を行う。
+   (3) PC の `.probe/` の鍵を消す（「後片付け」の 2）。(4) 旧環境のサーバ・プロキシ・トンネルを止める。(5) 旧 `$T` を消し（「後片付け」の 3）、
+   旧 PWA のアイコンを削除する。(6) 新しい `$T`・新しい PWA・shared のビルド（`rm -rf apps/web/build` のあと）で準備 1 以降へ進む。
+
+**A. 操作と合格のしるし**（上から順に行う）
+
+| ID  | 確かめること                                                         | 操作（iPhone と PC）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | 合格のしるし                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --- | -------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| T0  | 疎通（先にこれだけ）                                                 | 登録のあと、Rime のホーム → iOS のホーム画面 → Rime の順に開き直す。通常の API・Relay の経路の確認（手順 3）はいつも行う。**サーバの観測を使うときだけ**、PC で `curl -s http://127.0.0.1:9090/metrics \| grep -c '^rime_'`（アドレスは手順 2 で 9090 に固定した）                                                                                                                                                                                                                                                                                                         | 手順 3 の経路の確認が通る。サーバの観測を使うときは、件数が 0 でない（系列がまだ少ないときは T5 のあとに再実行。**未確認**）。**サーバの観測を使わないときは、メトリクスと表 B のサーバの観測は未実施と記録する**（失敗と判定しない）。観測のビルドのときは、観測の側（表 B）にも届く。**観測なしのビルドのときは Sentry は未実施**                                                                                                                                              |
+| T1  | **BUG-1** 前面で通知 → 確認ページ                                    | URI を作り、Rime を**前面**（ホームを表示）にして、PC で `connect`。バナーが出たらタップ（出ずに移ったらそのまま）。確認ページで「つなぐ（このアプリの依頼はすべて毎回確認）」を押す                                                                                                                                                                                                                                                                                                                                                                                       | 確認ページ（`/confirm`）が開き、「接続」の画面のままにならない。フォームと「あと N 秒」が出る。承認で PC に `connected`                                                                                                                                                                                                                                                                                                                                                          |
+| T2  | **BUG-1** 背景（iOS のホーム画面）で通知 → 確認ページ                | PC の `.probe/nip46-client.json` を消し、新しい URI を作って、Rime を終了せずに iOS のホーム画面へ戻し、PC で `connect`。通知をタップして承認                                                                                                                                                                                                                                                                                                                                                                                                                              | 前の画面から確認ページに移る（T1 と同じ）                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| T3  | **BUG-1** ロック中の通知 → 確認ページ                                | 同じく新しい URI を作り、サイドボタンでロックして、PC で `connect`。**ロック画面の通知をタップ**（Face ID / パスコードで開く）して承認                                                                                                                                                                                                                                                                                                                                                                                                                                     | 解除後に Rime が確認ページで開く。ロック画面の文言は一般のものだけ（`確認が必要な要求があります。開いて内容を確かめてください`）。スクリーンショット                                                                                                                                                                                                                                                                                                                             |
+| T4  | **冷たい起動の初回の遅れ**                                           | 新しい URI を作ったあと、Rime を App スイッチャーで終了 → PC で `connect` → 通知をタップ → フォーム →「つなぐ（このアプリの依頼はすべて毎回確認）」→ `connected` が出て鍵が保存されたことを確かめる。**次に、準備 4 の「shared での自動の署名の準備」**（ロックしないで `sign` を 1 回、確認ページで kind 1 に「今後自動」）を済ませる（この `sign` は計測しない）。**そのあと、Rime をもう一度 App スイッチャーで終了してから** 計測の `sign`（ロックしない）を 1 回。T4 が失敗したら、鍵を消して新しい URI で T4 をやり直す                                              | 最初の試行でフォームが出て判断できる（「端末が確認をやり直しました」が出ない）。タップ → フォーム、承認 → 完了の秒数と、`sign` の `N ms` を控える。**T5 の自動署名の項目（(1)）は、T4 と自動の署名の準備が成功したときだけ行う**。準備ができなければ T5 の (1) は未実施と記録し、T5 の (2)(3)（競合・同期の通知、古い承認通知の終端）は行う                                                                                                                                      |
+| T5  | **通知が積もらない**（I3c。31 秒後の片付け、古い通知の終端）         | T4 の接続のまま、(1) ロックして `sign --delay 15` を 2〜3 回（自動署名の通知）。(2) 二台目があれば、iPhone のロック中に二台目で端末の追加や同時の承認を行い、競合・同期の通知（「アカウントの更新があります」など）を起こす。結果が出たら、**ロック画面に出た最後の通知の時刻（スクリーンショットで控える）から 31 秒以上**待って Rime を前面に出す。前面に出す直前と直後の通知センターの件数を記録する。(3) 最後に、古い承認通知: 鍵を消して新しい URI で `connect`（承認通知が出る）→ **判断せずに**ロックしたまま受付期限（既定 300 秒）を過ぎるまで置く → 通知をタップ | 前面に出したあと、一時の通知（署名の要求・アカウントの更新）が消える（前回は 4 件が積もった。片付けの基準は通知ごとの表示から 31 秒）。古い承認通知は、サーバの結果に応じて「処理済み」「承認期限切れ」「終了しました」のどれかを出す。**再現できない項目（二台目がなく競合・同期の通知が出ない、利用者による通知の消去、古い通知の終端）は「未判定」と記録する**。自動署名の通知だけでは、承認通知の終端は確かめられない。設定 → 通知 → Rime のロック画面のプレビューも確かめる |
+| T6  | **承認待ちと復元**（I3a・I3c）                                       | 新しい URI で `connect`。フォームが出たら**判断せずに** Rime を App スイッチャーで終了 → PC に応答が届いていないことを確かめる → 受付期限内に前面で開き直す → 承認。続けて、新しい URI で「つなぐ（このアプリの依頼はすべて毎回確認）」を選んで接続し、`sign` を送る                                                                                                                                                                                                                                                                                                       | 開き直したフォームが戻り、承認後に「処理済み」と PC の `connected`。`sign` も確認が出て、承認後に `signature VALID`                                                                                                                                                                                                                                                                                                                                                              |
+| T7  | **二台での承認**（二台目があれば。任意）                             | 二台目（別の iPhone、または T8 で追加した PC の端末）で通知を有効にできている状態で `connect`。片方で承認する。**二台目がまだなければ T8 を先に行い**、追加した端末で通知を有効にできたときだけ T7 を行う（有効にできなければ未実施）                                                                                                                                                                                                                                                                                                                                      | もう片方も同じ判断を採用して「処理済み」になる。PC の `connected` は 1 回                                                                                                                                                                                                                                                                                                                                                                                                        |
+| T8  | **QR での端末の追加**（I5・I5b）                                     | PC のブラウザで `$RIME_ORIGIN/join` を開き（新しい端末の役。「招待コードを作る」）、QR を出す。iPhone の Rime の「端末」→「端末を追加する」→「QR を読み取る」でカメラの許可 → 読み取り → 名前 → 追加。下の「QR の確認項目」も見る                                                                                                                                                                                                                                                                                                                                          | 招待コードの欄に入り、追加が通る。許可を拒否したときは理由と貼り付けへの案内が出る                                                                                                                                                                                                                                                                                                                                                                                               |
+| T9  | **診断の導線**                                                       | PWA（URL バーなし）のホームの「通知」の欄の「通知の診断」を押す。「更新」「コピー」を押す                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | URL を打たずに `/diagnostics` が開き、直近 128 件が UTC で出る。コピーに鍵・本文・bunker URI は含まれない                                                                                                                                                                                                                                                                                                                                                                        |
+| T10 | **実クライアント nokakoi**（オーナーの決定。試験用のアカウントだけ） | 新しい bunker URI を作り、PC か iPhone のブラウザで公開の Web クライアント nokakoi を開いて、その URI で接続する（Rime の確認ページで承認）。接続できたら、試験用の投稿を 1 回だけ署名させる（本文は試験用の文字列だけ。投稿を送ると公開のリレーに流れうる）。本人のアカウント・本物の鍵は使わない。結果は接続と署名を分けて記録する                                                                                                                                                                                                                                       | nokakoi が接続済みになり、投稿に署名できる。Rime の側の通知・確認ページの流れは T1〜T6 と同じ。終わったら nokakoi の側の接続を消し、「後片付け」の 1 で Rime の接続も失効させる                                                                                                                                                                                                                                                                                                  |
+
+**B. 観測で何を見るか**（宛先の設定と読み方は Luca。イベントの定義は [web-observability.md](web-observability.md)、メトリクスは [server-observability.md](server-observability.md)）
+
+| ID  | Sentry のイベント・段階（`environment:iphone`）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Grafana のメトリクス・Loki・診断                                                                                                                                                                                                                                                                                                     |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| T0  | **Web の観測を使うときだけ**: `sw.boot`（`ready_ms`）と `page.start`（`display` が `standalone`、`controlled`）が届く。既定（Web の観測なし）では**未実施**                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Mimir に `rime_relay_connections` ほか `rime_` の系列。Loki の `{service="rime-server"}` に `event` が `server_listening` の行                                                                                                                                                                                                       |
+| T1  | `push.received`（`kind` が `job`、`cold` が false）→ `click.received` → `click.timeline`（`outcome` が `ok`、`steps` が `click>click-focus>click-navigate>click-message>click-done`）→ `page.confirm_shown`（`via_message`）。タップなしで移ったときは click 系が出ないことがある（合格）。**`click.received` が無いことだけでは、タップが SW に届かなかったとは断定しない**（送信の失敗・頻度の上限・初期化前のバッファでも欠ける）。主な根拠は診断の `click` 系の行（SW が自分の端末に書く）。`click.timeline` の `steps` が途中で止まっていれば、その段階が原因の候補                                                                                                                                                                          | 診断（`/diagnostics`）の `click` → `click-focus` → `click-navigate` → `click-message` → `click-done`。**`click` の行が無ければ、タップが SW に届いていない候補**（前回の BUG-1 の形）                                                                                                                                                |
+| T2  | T1 と同じ。`page.confirm_shown` の `via_message` が true なら、SW のクリックの遷移の合図を受けて開いた                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | 診断は T1 と同じ                                                                                                                                                                                                                                                                                                                     |
+| T3  | T1 と同じ                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | 診断は T1 と同じ                                                                                                                                                                                                                                                                                                                     |
+| T4  | `push.received`（`cold` が true、`since_boot_ms`）、`sw.boot`（`ready_ms`）、`job.claimed`（`push_to_claim_ms`）、`job.approval_requested`（`push_to_ask_ms`）、`job.progress` の `stage` が `signing`・`signed`（`push_to_stage_ms`）、`job.timeline`（`sign_ms`、`complete_ms`、`claim_to_end_ms`、`push_to_end_ms`、`lease_renews`）。**claim〜signed ＝ 同じ `attempt` の `job.claimed` の `push_to_claim_ms` と `job.progress`（`stage` が `signed`）の `push_to_stage_ms` の差**。`attempt` が違う組は引かない（再配送・再開は別の試行）。承認後の再開側の claim〜signed と、最初の push の claim は区別する（再開側は `trigger` が `resume`）。同じ `attempt` の組が見つからないとき（重なりによる欠け）は、時間を出さず「欠け」と記録する | `rime_job_push_to_claim_seconds`、`rime_job_claim_to_publish_seconds`、`rime_job_push_to_publish_seconds`、自動署名は `rime_job_automatic_wait_seconds`。再配送が出たら `rime_job_leases_expired_total` が増え、Sentry の `push.received` が同じ時間帯に複数ある。診断は `push` → `claim` → `ask` → `pending` → `decide` → `decided` |
+| T5  | `job.timeline` の `notification_failed`（true の回は通知の表示が失敗）・`mailbox_failed`、`sw.error`・`page.error` が無いこと。**通知の片付けそのものを数える観測はない**ので、通知センターの件数は目視                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 診断の `notification-failed`・`mailbox-failed` の行                                                                                                                                                                                                                                                                                  |
+| T6  | `job.claimed`、`job.approval_requested`、`job.timeline`（`outcome` が `deferred`）、開き直し後 `job.progress`（`stage` が `resumed` → `signing` → `signed`）、`job.timeline`（`trigger` が `resume`、`outcome` が `decided`、`mode` が `approval`、`approval_wait_ms`）が**揃うこと**を見る。shared では、承認待ちに入ると最初の `job.timeline` が `deferred` で閉じ、通知を出したときの `job.approval_requested` は**別の `attempt`** で出ることがある。**イベントの到着順は合格の条件にしない**（`attempt` と `trigger` で組にする）                                                                                                                                                                                                            | `rime_job_approval_waits_started_total` +1、`rime_job_approval_wait_seconds`、`rime_jobs_completed_total{mode="approval"}` +1。診断は `ask` → `pending` → `resume` → `decide` → `decided`                                                                                                                                            |
+| T7  | 先着でない端末の `job.timeline`（`outcome` が `released`・`duplicate`・`held` など）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `rime_jobs_completed_total` が 1 つのジョブにつき 1 しか増えない。診断は後着の端末の `released`                                                                                                                                                                                                                                      |
+| T8  | 専用のイベントはない。`page.error` が無いことは、カメラ・module worker・CSP が成功した証明にはならない（拾えない失敗がある）。**画面の結果が根拠**。必要なら、Mac の Safari の Web Inspector で console の CSP 違反を見る（用意できなければ「console は未確認」と記録）                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | なし                                                                                                                                                                                                                                                                                                                                 |
+| T9  | 専用のイベントはない                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 診断に `click` 系と `resume`・`replayed` の行が T1〜T6 の分だけ並ぶ                                                                                                                                                                                                                                                                  |
+
+サーバの Sentry には、失敗（`rime_errors_total` の種別）のときだけ届く。**届かないのが正常**。再配送などで同じジョブの push が
+重なると、段階の分類と所要時間の一部（`sign_ms` など）が欠けうる（[web-observability.md](web-observability.md) の「依存と制約」）。
+重なりが見えたら、その時刻とジョブの前後を記録に残す。
+
+**QR の確認項目（T8）**: I5（カメラ。PR #54）と I5b（招待の QR。PR #57）の実機の項目。**本番ビルドで行う**（手順 1 のビルド。dev サーバではない。
+本番の CSP がかかる）。PC で用意できない項目（`nostrconnect://` の QR など）は、できなかった理由を記録する（未実施）。
+
+1. `/join` の QR が鮮明で、周囲の余白が白い（システムのライト・ダークの両方）。
+2. iPhone の PWA で、カメラの許可のダイアログが出て、背面カメラの映像が出る。Safari のタブでも同様（ホーム画面から開いた PWA が本題）。
+3. 実際の招待コード（長い）の QR が、通常の距離で読める。部屋が暗い・画面の反射があるときも試す。画面を回す・拡大しても壊れない。
+4. module worker が起動する（読み取りが動けばよい）。console に CSP 違反が無いことは、Web Inspector が使えるときだけ確かめる（使えなければ未確認）。
+5. 許可を**拒否**したとき、理由と貼り付けへの案内が出る。
+6. 許可のダイアログが出ている間に画面を移る・タブを切り替える・ロックする → 許可のあとに映像が始まらず、インジケータが消える。
+7. **読み取り後・取り消し後・ホーム画面へ戻った後**に、カメラのインジケータが消える。
+8. ほかのアプリがカメラを使っている間のエラーの表示。ロック・背景からの復帰後に読み取りが失敗扱いになり貼り付けへ案内されること。
+9. QR を読み取っただけでは追加が走らない（「追加」を押すまで要求が出ない）。
+10. BarcodeDetector が無くても、**招待の QR と `nostrconnect://` の QR の両方**を読める。`nostrconnect://` の QR は、QR を出せる Nostr クライアントが
+    あるときだけ（「接続」のページの「QR を読み取る」）。無ければ、その旨を記録して未実施。
+11. 10 分後に QR とコードが消え、「作り直す」で新しい読める QR が出る。
+
+SAS（絵文字での照合）は Web がまだ `main` にない（下の「`main` が進んだときに見直す所」）。
+
+**PC のループバック再試験**（実機の代わりではない。コードの回帰を見る。Apple Push とトンネルは使わない）:
+
+```sh
+node scripts/chromium-handoff.mjs --shared --scenario cold      # 冷たい起動。--scenario restore で前面への復帰
+```
+
+legacy の冷たい起動と SW の停止の再現は、リポジトリのルートで、Node、Chromium または Chrome、手順 1 のビルド依存を用意して実行する。
+WebApp はローカル検証用のオリジンでビルドする。
 
 ```sh
 PUBLIC_RIME_WEB_ORIGIN=https://localhost:8443 just build
@@ -270,30 +504,11 @@ node scripts/chromium-handoff.mjs --chromium /path/to/chromium
 
 `--chromium` の既定は PATH 上の `chromium`。通常はブラウザのサンドボックスを使う。サンドボックスを確保できない隔離済みの
 検証環境でのみ、必要に応じて `--no-sandbox` を付ける。Unix ソケットのパスが長すぎる環境では `TMPDIR=/tmp` で実行する。
+閉じた WebApp に合成 Push を届けて冷たい確認ページを開き、中継でログ追記を保留して判断の受理を確かめ、CDP で SW を停止する。
+リース満了後の再配送で同じ画面から再承認し、クライアントの接続、判断記録、1 回の complete、両試行の診断を検証する。使い捨ての鍵、
+サーバーデータ、Chromium プロファイルは実行後に消える。
 
-ループバックだけで、閉じた WebApp に合成 Push を届け、冷たい確認ページを開く。中継でログ追記を保留して判断の受理を確かめ、
-CDP で SW を停止する。リース満了後の再配送で同じ画面から再承認し、クライアントの接続、判断記録、1 回の complete、
-両試行の診断を検証する。Apple Push とトンネルは使わない。使い捨ての鍵、サーバーデータ、Chromium プロファイルは実行後に消える。
-
-### C6 再テスト（shared ビルド）
-
-WebApp と SW を `VITE_RIME_JOB_PROTOCOL=2` でビルドし、試験用データのサーバを
-`RIME_JOB_PROTOCOL=shared` で起動する。`GET /v1/server` の `api_version` は 2。
-既存の legacy データを使ったモード切り替えは別の作業として扱う。
-
-1. Rime を前面で開いて接続要求を送る。通知のタップなしで確認ページに移ることを確認する。次にホームへ戻るか
-   アプリを背景にして要求を送り、通知をタップして同じジョブのフォームに到達するか確認する。ホームの「通知の診断」で
-   `click`、`click-focus`、`click-navigate`、`click-message`、`click-done` の時刻を控える。
-2. 待ちができた後でアプリを閉じ、依頼元に応答が届いていないことを確認する。前面で Rime を開き直し、
-   受付期限までにフォームが復元されるか確認する。最初のフォームまでの時間、選択から「処理済み」までの時間を控える。
-3. 「つなぐ（このアプリの依頼はすべて毎回確認）」で接続し、続く署名要求でも確認が出ることを確認する。
-   二台が使える場合は片方で判断を確定し、もう片方が同じ判断を採用して処理済みになることを確認する。
-4. ロック中に競合・自動処理・同期の通知を発生させる。31 秒を過ぎて Rime を前面に出し、一時通知が消えることを確認する。
-   古い承認通知を開いたときはサーバ結果に応じて「処理済み」「承認期限切れ」「終了しました」を確認する。
-   iOS の設定でロック時のプレビュー表示も確認する。
-
-PC のループバック再試験は `node scripts/chromium-handoff.mjs --shared --scenario cold`。
-`--scenario restore` で前面への復帰を確認できる。どちらも試験用の Chromium プロファイルを作り、終了時に削除する。
+C6 の目的は BUG-1 と承認待ちなので、手順 6〜7（署名の基準値とロック中の署名）は、必要なら T4〜T5 のあとに条件 A・D だけ行えばよい。
 
 ### 6. ベースライン: ロックしていない署名
 
@@ -370,6 +585,23 @@ D の期待: `FAILED: kind_not_permitted`（署名は返らない）。時間切
 | 条件 | ロックの実際（継続したか） | PC の結果（終了コード・`FAILED` の文言） | 所要 ms | ロック画面の通知（有無・文言・スクショ） | 備考（iOS のバージョン、解除後の画面の様子） |
 | ---- | -------------------------- | ---------------------------------------- | ------- | ---------------------------------------- | -------------------------------------------- |
 
+**C6 再テストの記録**（T0〜T10 の各試験について。T10 は表 A の行のとおり接続と署名を分けて記録する。表 A・B は「C6 再テスト」の節）。観測の側から探せるように、次を残す:
+
+| 項目                 | 控え方                                                                                                                                                             |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 試験 ID と revision  | `T1` など。`git rev-parse --short HEAD`                                                                                                                            |
+| 時刻（UTC）          | PC から `connect`・`sign` を送った時刻、通知が出た時刻、タップ、フォーム表示、承認、完了（`date -u +%T`、または PC の出力）。秒まで                                |
+| PC の結果            | 終了コード、`connected in … ms` または `response received after N ms`、`FAILED:` の文言                                                                            |
+| 診断の画面の値       | `/diagnostics` の「更新」→「コピー」の全文（直近 128 件、UTC、試行 ID）。**時間切れの直後、再試行の前に**採る。試行 ID と、`lease-renew ×N` の回数もそのまま       |
+| 画面の様子           | ロック画面・確認ページ（「処理済み」など）のスクリーンショット。ロックが続いたか（人の確認）                                                                       |
+| Sentry のイベント ID | イベントの詳細の画面の上部の **Event ID**（32 桁の 16 進）を、試験 ID と時刻（UTC）に並べて控える。`environment:iphone`、イベント名（`click.timeline` など）で探す |
+| Grafana のメトリクス | メトリクス名と、見た期間（UTC）、値（件数・ヒストグラムの分位）。`rime_job_*` は試験の前後の差を読む                                                               |
+| Loki                 | `{service="rime-server"}` の `event` と、同じ時間帯の行の時刻                                                                                                      |
+
+観測のイベントは、診断の試行 ID と一致するかが**未確認**なので、時刻（UTC）で対応づける。**観測の値（DSN・URL・トークン）、
+bunker URI、招待コードは記録に写さない**。Sentry・Grafana の画面を写すときも、URL と DSN を隠す。読む側（Luca）は、この表の
+UTC を基準に、Sentry は `environment:iphone` と時刻とイベント名で、Grafana は `instance="rime-dev"` の `rime_` の系列で絞る。
+
 ロックが継続したかは、人の確認が唯一の根拠（SW からは画面のロックを判定できない。`docs/ios-probe.md` と同じ）。**触って
 しまった回は、ロック中の結果として数えない。** iOS のバージョンと、iPhone の機種も書く。
 
@@ -404,14 +636,22 @@ Push が届かなかったとは限らない。
 
 ## 後片付け
 
-- PC: サーバ・プロキシ・トンネルを止める（Ctrl-C。Funnel は `tailscale funnel --https=443 off`）。`$T`（`master.key`・
-  `vapid.key`・データ・`env.sh`）を消す。`packages/crypto-interop/.probe/` を消す。
-- iPhone: ホーム画面の Rime のアイコンを消す。設定 → 通知に残ったら消す。
-- 招待コード・bunker URI・クライアント鍵をどこにも残さない（チャット・メモ・クリップボード履歴・シェルの履歴）。
-- **実機試験のあとに、NIP-46 の接続を失効させる**: 試験で作った接続（クライアント）を WebApp の「クライアント」から削除して
-  失効させ、`packages/crypto-interop/.probe/`（`nip46-client.json` にクライアント秘密鍵が入る）を消す。`.probe/` は
-  `.gitignore` 済みだが、無視されたファイルも `git stash -u` や作業ツリーのコピー・バックアップには含まれる。失効させる前の
-  状態を stash・バックアップ・共有フォルダに残さず、残してしまったら接続の失効を先に済ませる。再試験では新しい鍵を作る。
+**この順に行う**（接続の失効の画面は、PWA とサーバが動いている間にしか使えない）。
+
+1. **接続を失効させる**（サーバと PWA を消す前に）: T10 で nokakoi を使ったなら、nokakoi の側でログアウトだけでなく、保存された試験用のアカウントを一覧から削除する。試験で作った接続（クライアント）を WebApp の「クライアント」から削除して失効させる。
+   記録に必要な観測の値（Sentry の Event ID・Grafana の値）と診断のコピーは、この前に控え終える。
+2. PC のクライアント鍵: `packages/crypto-interop/.probe/`（`nip46-client.json` にクライアント秘密鍵が入る）を消す。`.probe/` は
+   `.gitignore` 済みだが、無視されたファイルも `git stash -u` や作業ツリーのコピー・バックアップには含まれる。失効させる前の
+   状態を stash・バックアップ・共有フォルダに残さず、残してしまったら接続の失効を先に済ませる。再試験では新しい鍵を作る。
+3. PC: サーバ・プロキシ・トンネル・Alloy を止める（Ctrl-C。Funnel は `tailscale funnel --https=443 off`）。トンネルが止まり、URL が
+   使えなくなったことを `curl -sI $RIME_ORIGIN/ | head -1` で確かめる。`$T`（`master.key`・`vapid.key`・データ・`env.sh`・
+   `server-observability.jsonl`・`alloy.alloy`）を消す。
+4. **観測の設定**（C6）: リポジトリ直下の `.env.web-observability`・`.env.observability`・`.env.alloy` を消す（DSN とトークンの置き場）。
+   DSN が埋め込まれた `apps/web/build/` も消す（`rime-obs.json` だけ消すと、再ビルドなしで送信を止められるが、**効くのは SW が起動し直したとき
+   とページを開き直したときから**。稼働中は送り続ける）。シェルに読み込んだ値があれば `unset` する（`. ./.env.*` を `( )` の外で読んだ場合）。
+   Sentry・Mimir・Loki に残ったデータの扱いは Luca が決める。
+5. iPhone: ホーム画面の Rime のアイコンを消す（SW も消える）。設定 → 通知に残ったら消す。自動ロックを変えたなら元に戻す。
+6. 招待コード・bunker URI・クライアント鍵をどこにも残さない（チャット・メモ・クリップボード履歴・シェルの履歴）。
 
 ## PC で確かめたこと・確かめていないこと
 
@@ -458,8 +698,17 @@ PC（Linux、Chromium 158 の `--headless`、`--host-resolver-rules` と自己�
 
 ## `main` が進んだときに見直す所
 
-画面・通知の文言は `main` の `5a44ca2` に合わせてある（P8・P9・P10b はマージ済みで、【確定待ち】の印はない）。`main` が進んだら、
-次を実物と見比べる。
+画面・通知の文言は `main` の `5a44ca2` に、C6 再テストの節・観測の設定は `e649c4a` に合わせてある（P8・P9・P10b はマージ済みで、
+【確定待ち】の印はない）。`main` が進んだら、次を実物と見比べる。
+
+- **I4d（PR #68。端末の追加の「絵文字で照合する」SAS の Web）が入ったら**: T8 の追加の流れ（「端末を追加する」→ 招待コード →
+  追加）に、絵文字の照合の画面が加わる。操作・文言・合格のしるし（照合が一致したときだけ追加される、など）を足し、`apps/web/src/routes/devices/`・
+  `/join` と見比べる。サーバの SAS の中継（I4b）は `main` にあるが、Web がないので C6 では試さない。
+- iOS 17.4 の最低（#69）は手順 4 に反映済み。最低版（`apps/web/src/lib/platform/requirements.ts` の `MIN_IOS`）や
+  必要な機能の検査が変わったら、手順 4 の版の記述と「この iOS では使えません」の画面の説明を合わせる。C6 の iPhone（iOS 27.3）は満たす。
+- C6 再テストの節: 通知・診断・確認ページの文言（`処理済み`・`承認期限切れ`・`終了しました`、`SharedConfirmation.svelte`）、観測のイベント名と
+  フィールド（`apps/web/src/lib/observability/schema.ts`）、メトリクス名（`docs/server-observability.md` の表）、
+  `.env.example` の名前。観測の既知の制約（段階の計測の重なり）が直ったら、T4 の読み方を更新する。
 
 - 手順 4・5: 登録・ホーム・接続・確認ページの文言（`apps/web/src/routes/`）。
 - 手順 5・7: ロック画面の通知の文言（`apps/web/src/lib/worker/notice.ts` の `NOTICE_*`。現在: `署名の要求があります`、
