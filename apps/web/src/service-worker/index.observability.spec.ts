@@ -60,6 +60,15 @@ function install(enabled: boolean): void {
     },
   });
   vi.stubGlobal("self", {
+    Promise,
+    AbortSignal,
+    Array,
+    String,
+    WebAssembly,
+    crypto,
+    indexedDB: globalThis.indexedDB,
+    BroadcastChannel: globalThis.BroadcastChannel,
+    navigator: globalThis.navigator,
     location: { origin: "https://rime.example", href: "https://rime.example/sw.js" },
     addEventListener: (type: string, listener: Listener) => void listeners.set(type, listener),
     skipWaiting: () => Promise.resolve(),

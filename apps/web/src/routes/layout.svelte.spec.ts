@@ -10,7 +10,9 @@ const init = vi.hoisted(() => vi.fn<() => Promise<void>>(() => Promise.resolve()
 vi.mock("../lib/ui/app.svelte.ts", () => ({
   app: { phase: "loading", init, close: () => {} },
 }));
-vi.mock("$app/state", () => ({ page: { url: new URL("https://rime.example/register") } }));
+vi.mock("$app/state", () => ({
+  page: { url: new URL("https://rime.example/register"), route: { id: "/register" } },
+}));
 vi.mock("$app/navigation", () => ({ afterNavigate: () => {}, goto: () => Promise.resolve() }));
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 
