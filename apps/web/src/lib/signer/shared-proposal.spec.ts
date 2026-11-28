@@ -365,7 +365,7 @@ test("session control, unknown methods, and connect keep their policy order", ()
     requestedPermissions: null,
     metadata: null,
   } as const;
-  expect(evaluate(connect).kind).toBe("ask");
+  expect(evaluate(connect)).toEqual({ kind: "deny", reason: "secret_required" });
   expect(evaluate({ ...connect, signer: peer }).kind).toBe("deny");
   expect(evaluate({ ...connect, secret: "not-issued" }).kind).toBe("deny");
   for (const template of ["minimal", "basic", "broad"] as const)

@@ -150,8 +150,8 @@ export function sharedProposal(
   if (request.method === "unsupported") return { kind: "deny", reason: "unsupported" };
   if (request.method === "connect") {
     if (request.signer !== signerKey) return { kind: "deny", reason: "wrong_signer" };
-    if (request.secret !== null && !snapshot.secrets.has(request.secret))
-      return { kind: "deny", reason: "secret_used" };
+    if (request.secret === null) return { kind: "deny", reason: "secret_required" };
+    if (!snapshot.secrets.has(request.secret)) return { kind: "deny", reason: "secret_used" };
     return { kind: "ask" };
   }
   if (row?.connected !== true) return { kind: "deny", reason: "not_connected" };

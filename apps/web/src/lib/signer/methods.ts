@@ -47,6 +47,7 @@ export async function perform(
   const { job_id: id, lease } = job;
   switch (request.method) {
     case "connect":
+      // With a verified known session, begin only checks the claim generation.
       return {
         result: request.secret ?? "ack",
         session: { begin: { client_generation: job.client_generation } },

@@ -16,6 +16,7 @@ import type { PushResult, SignerOptions } from "./index.ts";
 import { consistentClaim, hex32, isApiError } from "./jobs.ts";
 import { current, finalize, permissionsFor, type DecisionRecord } from "./ledger.ts";
 import { perform, type Answer } from "./methods.ts";
+import { activeSession, confirmsSession } from "./reconnect.ts";
 import { notify } from "./stage.ts";
 import { decodeSharedRequest, NoReply, verifiedRequest } from "./request.ts";
 import {
@@ -291,26 +292,12 @@ async function proposedDecision(
   const base = { kind: "decision", ...identity } as const;
   if ("error" in parsed) return { ...base, decision: { kind: "deny", reason: parsed.error } };
   const wait = outcome.approval;
-  if (parsed.request.method === "connect" && wait === undefined) {
-    const connect = parsed.request;
-    const permit = await matchShortPermit(
-      snapshot,
-      jobs,
-      {
-        ...identity,
-        ...optionsKeys(options),
-        method: connect.method,
-        paramsHash,
-        clientGeneration: job.client_generation,
-        sessionKnown: snapshot.clients.get(identity.client)?.connected === true,
-        connectSecret: connect.secret !== null,
-        context: { version: 2 },
-      },
-      jobs.api.now(),
-    );
-    if (permit.kind === "wait") throw new NoReply();
-    if (permit.kind === "allow")
-      return { ...base, decision: { kind: "allow" }, onceSource: permit.source };
+  if (
+    parsed.request.method === "connect" &&
+    parsed.request.signer === options.signerKey &&
+    (await activeSession(jobs, job, snapshot, options.signerKey, identity.client))
+  ) {
+    return { ...base, decision: { kind: "allow" } };
   }
   const now = request?.method === "sign_event" ? await signatureTime(jobs.api) : Number.NaN;
   const evaluated = sharedProposal(snapshot, identity.client, options.signerKey, parsed.request, {
@@ -562,8 +549,9 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
     identity,
     key,
     share,
-    display,
   } = input;
+  const reconnect = confirmsSession(input.request, record);
+  const display = reconnect ? { appName: input.display.appName, method: "connect" } : input.display;
   const auth = () => authorizeLatest(input, record);
   const initial = await auth();
   notify(input.options, "signing", job.job_id);
@@ -605,7 +593,7 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
     ...result,
     client: identity.client,
     display,
-    automatic: record.approvalSource === undefined,
+    automatic: record.approvalSource === undefined && !reconnect,
   };
 }
 
@@ -617,8 +605,6 @@ function performAuthorized(input: Inbound, record: DecisionRecord): Answer | Pro
     options: { relayCandidates },
   } = input;
   if (request === undefined) return { error: "invalid_request" };
-  if (request.method === "connect" && record.onceSource !== undefined)
-    return { result: request.secret ?? "ack" };
   return perform(context, job, request, [], relayCandidates ?? (() => []), (event) =>
     beforeSign(input, record, event),
   );
@@ -659,10 +645,15 @@ async function authorizeLatest(
   record: DecisionRecord,
 ) {
   const snapshot = await current(log);
+  const sessionActive =
+    !confirmsSession(request, record) ||
+    (await activeSession(jobs, job, snapshot, signerKey, identity.client));
   const authorization = await authorizeSharedEffect(jobs, identity, job.lease, snapshot, {
     version: 2,
     clientGeneration: job.client_generation,
   });
+  if (authorization.kind === "allow" && !sessionActive)
+    return { kind: "deny", reason: "not_connected" } as const;
   if (authorization.kind === "deny" || request?.method !== "sign_event") return authorization;
   const now = await signatureTime(jobs.api);
   const evaluated = sharedProposal(snapshot, identity.client, signerKey, request, {

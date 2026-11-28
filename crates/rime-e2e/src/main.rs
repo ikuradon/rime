@@ -31,6 +31,9 @@ async fn main() -> Result<()> {
     return rust_nostrconnect_uri(&input, user, keys).await;
   }
   let uri = NostrConnectUri::parse(input)?;
+  if case == "reconnect" {
+    return rust_bunker_reconnect(uri, keys, user).await;
+  }
   let signer = NostrConnect::new(uri, keys.clone(), WAIT, None)?;
   let bunker = signer.bunker_uri().await?;
   let signer_key = *bunker
@@ -67,6 +70,22 @@ async fn main() -> Result<()> {
     _ => anyhow::bail!("unknown Rust client test"),
   }
   signer.shutdown().await;
+  Ok(())
+}
+
+async fn rust_bunker_reconnect(uri: NostrConnectUri, keys: Keys, user: PublicKey) -> Result<()> {
+  let mut without_secret = uri.clone();
+  let NostrConnectUri::Bunker { secret, .. } = &mut without_secret else {
+    anyhow::bail!("expected a bunker URI");
+  };
+  ensure!(secret.take().is_some());
+  // Recreate the client as on reload, retaining only its key and URI.
+  for uri in [uri.clone(), uri, without_secret] {
+    let signer = NostrConnect::new(uri, keys.clone(), WAIT, None)?;
+    let result = signer.get_public_key_async().await;
+    signer.shutdown().await;
+    ensure!(result? == user);
+  }
   Ok(())
 }
 

@@ -20,6 +20,7 @@ import { handleSharedJob } from "./shared-job.ts";
 import { notify, type StageNotifier } from "./stage.ts";
 import { connectOutbound } from "./outbound.ts";
 import { perform, type Answer } from "./methods.ts";
+import { activeSession, confirmsSession } from "./reconnect.ts";
 import {
   decodeRequest,
   NoReply,
@@ -182,6 +183,19 @@ export class Signer {
     if (auth.kind === "deny") return { error: auth.reason };
     if (auth.record.decision.kind === "deny") return { error: auth.record.decision.reason };
     if (request === undefined) return { error: "invalid_request" };
+    if (confirmsSession(request, auth.record)) {
+      const { log, signerKey } = this.options;
+      const { client } = auth.record;
+      const snapshot = await current(log);
+      if (!(await activeSession(this.jobs, job, snapshot, signerKey, client)))
+        return { error: "not_connected" };
+      const latest = await current(log);
+      if (
+        latest.clients.get(client)?.connected !== true ||
+        latest.currentRequest(client, auth.record.requestId)?.narrowed !== false
+      )
+        return { error: "permissions_changed" };
+    }
     notify(this.options, "signing", job.job_id);
     const answer = await perform(
       this.methods,
@@ -206,6 +220,12 @@ export class Signer {
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const snapshot = await permissionsFor(log, this.jobs, job.sync_head, identity);
       const prior = snapshot.currentRequest(identity.client, identity.requestId)?.original;
+      const request = "request" in parsed ? parsed.request : undefined;
+      const sessionKnown =
+        prior === undefined &&
+        request?.method === "connect" &&
+        request.signer === signerKey &&
+        (await activeSession(this.jobs, job, snapshot, signerKey, identity.client));
       const proposed = proposal(
         signerKey,
         identity,
@@ -214,6 +234,7 @@ export class Signer {
         approval,
         denySpentSecret,
         prior,
+        sessionKnown,
       );
       if (proposed === "ask" && "request" in parsed && parsed.request.method === "connect") {
         notify(this.options, "approval_requested", job.job_id);
