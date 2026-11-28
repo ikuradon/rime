@@ -20,15 +20,30 @@ interface WindowLike {
 }
 
 type RouteLookup = (client: WindowLike) => Promise<string | undefined>;
+const versionedRoute = /^#rime-route=[0-9a-f-]{36}:[0-9]+$/u;
+const pendingFallbacks = new Map<string, Promise<boolean>>();
 
 async function observeRoute(lookup: RouteLookup | undefined, client: WindowLike, origin: string) {
   try {
     const href = await lookup?.(client);
     if (href === undefined) return null;
     const route = new URL(href);
-    return route.origin === origin ? route.href : null;
+    return route.origin === origin && versionedRoute.test(route.hash) ? route.href : null;
   } catch {
     return null;
+  }
+}
+
+/** Concurrent taps share the first fallback and its deadline. */
+async function joinFallback(key: string, move: () => Promise<boolean>): Promise<boolean> {
+  const pending = pendingFallbacks.get(key);
+  if (pending !== undefined) return pending;
+  const operation = Promise.resolve().then(move);
+  pendingFallbacks.set(key, operation);
+  try {
+    return await operation;
+  } finally {
+    pendingFallbacks.delete(key);
   }
 }
 
@@ -172,9 +187,15 @@ export async function openNotificationTarget(
       route !== null &&
       route !== undefined &&
       selected !== known &&
-      (await observeRoute(currentRoute, existing, origin)) === route
+      existing.id !== undefined
     ) {
-      trace((await navigate()) === null ? "click-failed" : "click-done");
+      const ids = target.searchParams;
+      const key = JSON.stringify([existing.id, ids.get("account"), ids.get("job")]);
+      const moved = await joinFallback(key, async () => {
+        if ((await observeRoute(currentRoute, existing, origin)) !== route) return false;
+        return (await navigate()) !== null;
+      });
+      trace(moved ? "click-done" : "click-failed");
     } else {
       // An unknown or changed route may now be displaying a form in the same document.
       trace("click-failed");

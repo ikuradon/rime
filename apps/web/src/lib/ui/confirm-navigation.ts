@@ -36,6 +36,47 @@ async function expectedWorker(
   return serviceWorker.controller ?? (registration?.scope === scope ? registration.active : null);
 }
 
+/** Track same-document navigation without exposing the page's actual URL to the worker. */
+function observeHistory(location: Pick<Location, "href">) {
+  const documentId = crypto.randomUUID();
+  let href = location.href;
+  let revision = 0;
+  const advance = (): void => {
+    if (href === location.href) return;
+    href = location.href;
+    revision += 1;
+  };
+  const stamp = (): string => {
+    advance();
+    return `rime-route=${documentId}:${revision}`;
+  };
+  if (typeof window === "undefined") return { stamp, stop() {} };
+  const history = window.history;
+  // oxlint-disable-next-line typescript/unbound-method -- The wrapper forwards the original receiver.
+  const { pushState, replaceState } = history;
+  // SvelteKit commits goto and replaceState via these methods. Native traversals use popstate.
+  const track = (write: History["pushState"]): History["pushState"] =>
+    function (this: History, ...args) {
+      write.apply(this, args);
+      advance();
+    };
+  const push = track(pushState);
+  const replace = track(replaceState);
+  history.pushState = push;
+  history.replaceState = replace;
+  window.addEventListener("popstate", advance);
+  window.addEventListener("hashchange", advance);
+  return {
+    stamp,
+    stop() {
+      if (history.pushState === push) history.pushState = pushState;
+      if (history.replaceState === replace) history.replaceState = replaceState;
+      window.removeEventListener("popstate", advance);
+      window.removeEventListener("hashchange", advance);
+    },
+  };
+}
+
 /** アプリの起動中に確認の通知をタップしたときの遷移を受け取る。 */
 // oxlint-disable-next-line eslint/max-lines-per-function -- Route queries and navigation share worker authentication.
 export function listenForConfirmationNavigation(
@@ -46,6 +87,7 @@ export function listenForConfirmationNavigation(
   const scope = `${location.origin}/`;
   const script = `${scope}service-worker.js`;
   const channel = shared ? new BroadcastChannel(CONFIRM_CLICK_CHANNEL) : undefined;
+  const history = shared ? observeHistory(location) : undefined;
   let stopped = false;
   let lastAttempt: string | undefined;
 
@@ -70,14 +112,16 @@ export function listenForConfirmationNavigation(
     ) {
       return;
     }
-    if (shared && data.type === CONFIRM_ROUTE) {
+    if (history !== undefined && data.type === CONFIRM_ROUTE) {
       const port = event.ports[0];
       if (port === undefined) return;
       try {
         const worker = await expectedWorker(serviceWorker, scope);
         if (!stopped && worker === source && worker.scriptURL === script) {
           const { pathname, search } = new URL(location.href);
-          port.postMessage(confirmationTarget(pathname + search, location.origin)?.href ?? scope);
+          const route = confirmationTarget(pathname + search, location.origin)?.href ?? scope;
+          // The existing reply is an absolute URL string. Its fragment carries only the version.
+          port.postMessage(`${route}#${history.stamp()}`);
         }
       } finally {
         port.close();
@@ -152,5 +196,6 @@ export function listenForConfirmationNavigation(
     stopped = true;
     serviceWorker.removeEventListener("message", receive);
     channel?.close();
+    history?.stop();
   };
 }

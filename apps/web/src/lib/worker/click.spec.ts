@@ -11,6 +11,8 @@ const job = "b".repeat(64);
 const path = confirmUrl(account, job, 2000);
 const data = { type: "rime.navigate", url: path };
 const sharedClick = { shared: true, localTrace: () => {} };
+const stamped = (href: string, revision = 0) =>
+  `${href}#rime-route=00000000-0000-4000-8000-000000000000:${revision}`;
 // oxlint-disable-next-line unicorn/no-useless-undefined -- The mock deliberately returns an unknown route.
 const unknownRoute = () => Promise.resolve(undefined);
 
@@ -174,7 +176,7 @@ it("reuses a shared client when focus fails but navigation succeeds", async () =
   const trace = vi.fn<(event: string) => void>();
   await openNotificationTarget(env.api, origin, { url: path }, trace, {
     ...sharedClick,
-    currentRoute: () => Promise.resolve(`${origin}/devices`),
+    currentRoute: () => Promise.resolve(stamped(`${origin}/devices`)),
   });
   expect(env.navigated).toEqual([`${origin}${path}`]);
   expect(env.opened).toEqual([]);
@@ -214,8 +216,8 @@ it("reuses the window whose current route opened a shared confirmation with goto
   const current = `${origin}${confirmUrl(account, job, 3000)}`;
   const env = clients([`${origin}/devices`, `${origin}/`], current, { shared: true });
   const routes = new Map([
-    [`${origin}/devices`, `${origin}/devices`],
-    [`${origin}/`, current],
+    [`${origin}/devices`, stamped(`${origin}/devices`)],
+    [`${origin}/`, stamped(current)],
   ]);
   await openNotificationTarget(env.api, origin, { url: path }, undefined, {
     ...sharedClick,
@@ -234,7 +236,7 @@ it("lets the page return after it left the requested shared job via an in-app ro
   const env = clients([loaded], current, { shared: true });
   await openNotificationTarget(env.api, origin, { url: path }, undefined, {
     ...sharedClick,
-    currentRoute: () => Promise.resolve(current),
+    currentRoute: () => Promise.resolve(stamped(current)),
   });
   expect(env.navigated).toEqual([]);
   expect(env.assigned).toEqual([loaded]);
@@ -269,7 +271,7 @@ it("prefers a confirmed match to a stale matching document URL from a timed-out 
   const lookup = vi
     .fn<() => Promise<string | undefined>>()
     .mockImplementationOnce(unknownRoute)
-    .mockResolvedValueOnce(current);
+    .mockResolvedValueOnce(stamped(current));
   await openNotificationTarget(env.api, origin, { url: path }, undefined, {
     ...sharedClick,
     currentRoute: lookup,
@@ -339,7 +341,7 @@ it("keeps a known other window and records completion only after the fallback na
   const started = Promise.withResolvers<string>();
   const moved = Promise.withResolvers<typeof client | null>();
   const trace = vi.fn<(event: string) => void>();
-  const currentRoute = vi.fn<() => Promise<string>>(() => Promise.resolve(href));
+  const currentRoute = vi.fn<() => Promise<string>>(() => Promise.resolve(stamped(href)));
   const click = openNotificationTarget(
     {
       ...env.api,
@@ -375,8 +377,9 @@ it("keeps a known other window and records completion only after the fallback na
 });
 
 it.each([
-  { second: () => Promise.resolve(`${origin}${confirmUrl(account, job, 3000)}`) },
-  { second: () => Promise.resolve(`${origin}/devices`) },
+  { second: () => Promise.resolve(stamped(`${origin}${confirmUrl(account, job, 3000)}`)) },
+  { second: () => Promise.resolve(stamped(`${origin}/devices`)) },
+  { second: () => Promise.resolve(stamped(`${origin}/`, 1)) },
   { second: unknownRoute },
 ])(
   "keeps the document if the fallback's route check changes or is unanswered (%#)",
@@ -386,7 +389,7 @@ it.each([
     const trace = vi.fn<(event: string) => void>();
     const currentRoute = vi
       .fn<() => Promise<string | undefined>>()
-      .mockResolvedValueOnce(href)
+      .mockResolvedValueOnce(stamped(`${origin}/`))
       .mockImplementationOnce(second);
     await openNotificationTarget(env.api, origin, { url: path }, trace, {
       ...sharedClick,
@@ -400,6 +403,61 @@ it.each([
     env.stop();
   },
 );
+
+it("treats an old unversioned route reply as unknown", async () => {
+  const env = clients([`${origin}/`], `${origin}/diagnostics`, {
+    messageFails: true,
+    navigateWorks: true,
+    shared: true,
+  });
+  const trace = vi.fn<(event: string) => void>();
+  const currentRoute = vi.fn<() => Promise<string>>(() => Promise.resolve(`${origin}/`));
+  await openNotificationTarget(env.api, origin, { url: path }, trace, {
+    ...sharedClick,
+    currentRoute,
+  });
+  expect(currentRoute).toHaveBeenCalledOnce();
+  expect(env.navigated).toEqual([]);
+  expect(env.opened).toEqual([]);
+  expect(trace).toHaveBeenLastCalledWith("click-failed");
+  env.stop();
+});
+
+it("coalesces two taps for the same window and job while the first fallback is in flight", async () => {
+  const env = clients([`${origin}/`], `${origin}/diagnostics`, {
+    messageFails: true,
+    shared: true,
+  });
+  const [client] = await env.api.matchAll();
+  // oxlint-disable-next-line vitest/no-conditional-in-test -- The fixture must provide the selected client.
+  if (client === undefined) throw new Error("missing test window");
+  const moved = Promise.withResolvers<NonNullable<typeof client>>();
+  const navigate = vi.fn<(url: string) => Promise<NonNullable<typeof client>>>(() => moved.promise);
+  const windows = { ...env.api, matchAll: () => Promise.resolve([{ ...client, navigate }]) };
+  const options = {
+    ...sharedClick,
+    currentRoute: vi.fn<() => Promise<string>>(() => Promise.resolve(stamped(`${origin}/`))),
+  };
+  const first = openNotificationTarget(windows, origin, { url: path }, undefined, options);
+  await vi.waitFor(() => {
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(`${origin}${path}`);
+  });
+  const second = openNotificationTarget(
+    windows,
+    origin,
+    { url: confirmUrl(account, job, 2500) },
+    undefined,
+    options,
+  );
+  await vi.waitFor(() => {
+    expect(options.currentRoute).toHaveBeenCalledTimes(3);
+  });
+  moved.resolve(client);
+  await Promise.all([first, second]);
+  expect(navigate).toHaveBeenCalledExactlyOnceWith(`${origin}${path}`);
+  expect(env.opened).toEqual([]);
+  env.stop();
+});
 
 it.each([
   { href: `${origin}${path}#form`, reply: `${origin}${path}` },
@@ -418,11 +476,55 @@ it.each([
   channel.port1.start();
   try {
     env.receive({ type: CONFIRM_ROUTE }, env.expected, true, [channel.port2]);
-    expect(await response.promise).toBe(reply);
+    const answered = await response.promise;
+    expect(answered).toEqual(expect.stringMatching(/#rime-route=[0-9a-f-]{36}:0$/u));
+    expect(String(answered).split("#")[0]).toBe(reply);
   } finally {
     channel.port1.close();
     env.stop();
   }
+});
+
+it("increments the route revision for each history move, including a return to the original screen", async () => {
+  const location = {
+    origin,
+    href: `${origin}/diagnostics`,
+    assign: vi.fn<(url: string) => void>(),
+  };
+  const windowEvents = new EventTarget();
+  const pushState = (_data: unknown, _unused: string, url: string): void => {
+    location.href = new URL(url, origin).href;
+  };
+  const history = { pushState, replaceState: pushState };
+  vi.stubGlobal("window", Object.assign(windowEvents, { history }));
+  const { messages, expected, receive } = browserMessages();
+  const stop = listenForConfirmationNavigation(messages, location, { shared: true });
+  const query = () =>
+    currentConfirmationRoute({
+      postMessage(message, transfer) {
+        receive(
+          message,
+          expected,
+          true,
+          transfer.filter((item) => item instanceof MessagePort),
+        );
+      },
+    });
+  try {
+    const original = await query();
+    expect(original).toEqual(expect.stringMatching(/:0$/u));
+    history.pushState(null, "", "/devices");
+    history.replaceState(null, "", "/diagnostics");
+    const returned = await query();
+    expect(returned).toBe(original?.replace(/:0$/u, ":2"));
+    location.href = `${origin}/devices`;
+    windowEvents.dispatchEvent(new Event("popstate"));
+    expect(await query()).toBe(original?.replace(/:0$/u, ":3"));
+  } finally {
+    stop();
+  }
+  expect(history.pushState).toBe(pushState);
+  expect(history.replaceState).toBe(pushState);
 });
 
 it.each([

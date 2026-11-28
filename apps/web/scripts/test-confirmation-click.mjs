@@ -11,7 +11,9 @@ import { setTimeout as delay } from "node:timers/promises";
 const root = resolvePath(process.argv[2] ?? "apps/web/build");
 const mode = process.argv[3];
 const allHintsFail = mode === "--all-hints-fail";
-const focusOnly = mode === "--focus-only";
+const concurrentTaps = mode === "--concurrent-taps";
+const moveDuringRequery = mode === "--move-during-requery";
+const focusOnly = mode === "--focus-only" || concurrentTaps || moveDuringRequery;
 const routeTimeout = mode === "--route-timeout" || mode === "--broadcast-only" || allHintsFail;
 const directFails = mode === "--broadcast-only" || allHintsFail || focusOnly;
 const types = {
@@ -152,10 +154,13 @@ try {
   const confirmation = "/confirm?" + new URLSearchParams({ account, job });
   const current = confirmation + "&deadline=3000";
   const clicked = confirmation + "&deadline=2000";
+  const later = confirmation + "&deadline=2500";
   const start = focusOnly ? "/diagnostics" : current;
   await evaluate(`(async () => {
     window.confirmationDocument = crypto.randomUUID();
     const { [${JSON.stringify(gotoExport)}]: goto } = await import(${JSON.stringify(gotoUrl)});
+    window.gotoConfirmationTest = goto;
+    if (${moveDuringRequery}) await goto("/devices");
     await goto(${JSON.stringify(start)});
   })()`);
   const documentId = await evaluate("window.confirmationDocument");
@@ -181,8 +186,13 @@ try {
     await evaluate(
       `(() => {
       const original = WindowClient.prototype.postMessage;
+      let routes = 0;
       WindowClient.prototype.postMessage = function (message, ...rest) {
         if (${routeTimeout} && message.type === "rime.confirm-route") return;
+        if (${moveDuringRequery} && message.type === "rime.confirm-route" && ++routes === 2) {
+          self.releaseRoute = () => original.call(this, message, ...rest);
+          return;
+        }
         if (${directFails} && message.type === "rime.navigate")
           throw new Error("direct message unavailable");
         return original.call(this, message, ...rest);
@@ -197,38 +207,71 @@ try {
           return ${focusOnly} ? Promise.resolve(this) : Promise.reject(new Error("focus unavailable"));
         };
       }
+      if (${concurrentTaps}) {
+        const originalNavigate = WindowClient.prototype.navigate;
+        self.navigationRequests = [];
+        WindowClient.prototype.navigate = async function (url) {
+          self.navigationRequests.push(url);
+          // Keep the first operation in flight long enough for both clicks to attempt the fallback.
+          await new Promise(resolve => setTimeout(resolve, 120));
+          return originalNavigate.call(this, url);
+        };
+      }
     })()`,
       worker,
     );
   }
 
   const clickNotification = async () => {
+    const targets = concurrentTaps ? [clicked, later] : [clicked];
     await evaluate(`(async () => {
       const registration = await navigator.serviceWorker.ready;
-      await registration.showNotification("Rime local regression", {
-        tag: "rime-local-same-job", data: { url: ${JSON.stringify(clicked)} }
-      });
+      await Promise.all(${JSON.stringify(targets)}.map((url, index) =>
+        registration.showNotification("Rime local regression", {
+          tag: "rime-local-same-job-" + index, data: { url }
+        })));
     })()`);
     await evaluate(
       `(async () => {
-      const [notice] = await self.registration.getNotifications({ tag: "rime-local-same-job" });
-      if (!notice) throw Error("Expected a real notification");
-      const event = new Event("notificationclick");
+      const notices = await Promise.all(${JSON.stringify(targets)}.map((_, index) =>
+        self.registration.getNotifications({ tag: "rime-local-same-job-" + index })));
       const pending = [];
-      Object.defineProperty(event, "notification", { value: notice });
-      event.waitUntil = promise => pending.push(promise);
-      self.dispatchEvent(event);
+      for (const [notice] of notices) {
+        if (!notice) throw Error("Expected a real notification");
+        const event = new Event("notificationclick");
+        Object.defineProperty(event, "notification", { value: notice });
+        event.waitUntil = promise => pending.push(promise);
+        self.dispatchEvent(event);
+      }
       await Promise.all(pending);
     })()`,
       worker,
     );
   };
-  await clickNotification();
-  assert.equal(
-    await evaluate("location.pathname + location.search"),
-    focusOnly ? clicked : current,
-  );
-  if (focusOnly) assert.equal(await evaluate("window.confirmationDocument"), undefined);
+  const tap = clickNotification();
+  if (moveDuringRequery) {
+    await evaluate(
+      `(async () => {
+      while (!self.releaseRoute) await new Promise(resolve => setTimeout(resolve, 5));
+    })()`,
+      worker,
+    );
+    await evaluate('window.gotoConfirmationTest("/devices")');
+    assert.equal(await evaluate("window.confirmationDocument"), documentId);
+    await evaluate("self.releaseRoute()", worker);
+  }
+  await tap;
+  let destination = focusOnly ? clicked : current;
+  if (concurrentTaps) {
+    const requested = await evaluate("self.navigationRequests", worker);
+    assert.equal(requested.length, 1, "concurrent clicks share one WindowClient.navigate call");
+    destination = new URL(requested[0]).pathname + new URL(requested[0]).search;
+    assert.ok([clicked, later].includes(destination));
+  }
+  if (moveDuringRequery) destination = "/devices";
+  assert.equal(await evaluate("location.pathname + location.search"), destination);
+  if (focusOnly && !moveDuringRequery)
+    assert.equal(await evaluate("window.confirmationDocument"), undefined);
   else assert.equal(await evaluate("window.confirmationDocument"), documentId);
   assert.equal(
     (await send("Target.getTargets")).targetInfos.filter(({ type }) => type === "page").length,
@@ -237,17 +280,21 @@ try {
   await send("Page.navigate", { url: origin + "/diagnostics" }, page);
   const trace = await wait(async () => {
     const content = await evaluate('document.querySelector("pre")?.textContent');
-    const expected = allHintsFail
-      ? "click-failed"
-      : focusOnly
-        ? "click-navigate-ok"
-        : "click-page-received job=";
+    const expected =
+      allHintsFail || moveDuringRequery
+        ? "click-failed"
+        : focusOnly
+          ? "click-navigate-ok"
+          : "click-page-received job=";
     return content?.includes(expected) ? content : null;
   }, "the notification click outcome");
   assert.match(trace, /click-clients[^\n]* count=1/u);
   assert.doesNotMatch(trace, /click-open/u);
   if (allHintsFail) {
     assert.match(trace, /click-focus-failed[\s\S]*click-message-failed[\s\S]*click-failed/u);
+    assert.doesNotMatch(trace, /click-navigate|click-done/u);
+  } else if (moveDuringRequery) {
+    assert.match(trace, /click-focus-ok[\s\S]*click-message-failed[\s\S]*click-failed/u);
     assert.doesNotMatch(trace, /click-navigate|click-done/u);
   } else if (focusOnly) {
     assert.match(
