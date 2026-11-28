@@ -24,6 +24,26 @@ export {
   savePairingIdentity,
   type PairingIdentity,
 } from "./pairing.ts";
+export {
+  beginTrial,
+  closeTrial,
+  isSid,
+  listStartRecords,
+  loadSasBudget,
+  loadTrial,
+  loadUsedSids,
+  PairingStartError,
+  saveStartRecord,
+  SAS_START_LIMIT,
+  SAS_START_WINDOW_MS,
+  updateStartRecord,
+  type BeginInput,
+  type PairingRole,
+  type PairingStartCode,
+  type StartRecord,
+  type TrialMode,
+  type TrialRecord,
+} from "./pairing-trials.ts";
 export { requestPersistentStorage, type PersistentStorage } from "./persist.ts";
 export { applyRevocationNotice, type RevocationOutcome, type VerifySlot } from "./revocation.ts";
 export { DB_NAME, SCHEMA_VERSION, STORES } from "./schema.ts";

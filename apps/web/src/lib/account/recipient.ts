@@ -14,7 +14,12 @@ import {
 import { accountReady } from "./devices.ts";
 import { rememberDevice } from "./registration.ts";
 import { invalidReply, purposes, StorageCheck } from "./protocol.ts";
-import { pendingEnrollments, restartPairingState } from "./pairing-state.ts";
+import {
+  pendingEnrollments,
+  restartPairingState,
+  retainedPin,
+  stillActive,
+} from "./pairing-state.ts";
 import { checked, isBundle } from "./responses.ts";
 export type { PairingIdentity } from "../storage/index.ts";
 import {
@@ -23,7 +28,28 @@ import {
   type DeviceKey,
   type PairingResult,
   type PairingSession,
+  type SasRecipient,
 } from "./wasm.ts";
+
+/** What opens D2's boxes: the QR session, or the handle a SAS comparison produced. */
+interface Opener {
+  openBundle: PairingSession["openBundle"];
+  free(): void;
+}
+
+export interface RecipientOptions {
+  /** Open with this handle instead of a new QR session (SAS, or a pinned QR session). */
+  opener?: Opener & Partial<Pick<PairingSession, "invite">>;
+  /**
+   * SAS: the window after this device's own finish. It replaces the QR invite's 10 minutes
+   * for opening and for storage confirmation, and each enrollment's `expires_at` also applies.
+   */
+  until?: { expired(): boolean };
+  /** Checks that this tab still owns the open generation, before each step that acts. */
+  guard?: () => Promise<void>;
+  /** A retained A (architecture 4.5.3): only B is accepted. */
+  pin?: PairingIdentity;
+}
 
 interface Opened {
   pending: PendingEnrollment;
@@ -43,7 +69,9 @@ function pairOf({ pending, result }: Opened): PairingIdentity["user"] {
 /** Recipient-side pairing. Keep this instance alive to retry either storage confirmation. */
 export class RecipientEnrollment {
   readonly inviteUntil = Date.now() + 10 * 60 * 1000;
-  private session: PairingSession | undefined;
+  private session: (Opener & Partial<Pick<PairingSession, "invite">>) | undefined;
+  private readonly until: RecipientOptions["until"];
+  private readonly guard: RecipientOptions["guard"];
   private readonly opened = new Map<KeyPurpose, Opened>();
   private readonly requests: DurableRequests;
   private readonly activating = new Set<KeyPurpose>();
@@ -56,16 +84,58 @@ export class RecipientEnrollment {
     readonly api: ApiClient,
     readonly key: DeviceKey,
     private readonly kind: "browser" | "recovery_kit",
+    options: RecipientOptions = {},
   ) {
     if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
-    this.session = wasmCall(() => wasm.PairingSession.create(key));
+    this.session = options.opener ?? wasmCall(() => wasm.PairingSession.create(key));
+    this.until = options.until;
+    this.guard = options.guard;
+    this.pin = options.pin;
     this.requests = new DurableRequests(db, api);
   }
 
+  /** SAS: D2 holds the verified handle; there is no QR invite and no secret to show. */
+  static fromSas(
+    wasm: AccountWasm,
+    db: DbSource,
+    api: ApiClient,
+    key: DeviceKey,
+    handle: SasRecipient,
+    options: Pick<RecipientOptions, "until" | "guard" | "pin"> = {},
+  ): RecipientEnrollment {
+    return new RecipientEnrollment(wasm, db, api, key, "browser", { ...options, opener: handle });
+  }
+
+  /** A QR session that accepts only B for the retained A. */
+  static async withPin(
+    wasm: AccountWasm,
+    db: DbSource,
+    api: ApiClient,
+    key: DeviceKey,
+    pin: PairingIdentity,
+    options: Pick<RecipientOptions, "guard"> = {},
+  ): Promise<RecipientEnrollment> {
+    const verified = await retainedPin(wasm, db, key, pin);
+    const session = wasmCall(() => wasm.PairingSession.createWithPin(key, verified));
+    return new RecipientEnrollment(wasm, db, api, key, "browser", {
+      ...options,
+      opener: session,
+      pin,
+    });
+  }
+
   invite(): string {
-    if (!this.session || Date.now() >= this.inviteUntil) throw new ApiFailure("enrollment_closed");
     const session = this.session;
-    return wasmCall(() => session.invite(this.api.origin));
+    if (session?.invite === undefined || Date.now() >= this.inviteUntil) {
+      throw new ApiFailure("enrollment_closed");
+    }
+    const invite = session.invite.bind(session);
+    return wasmCall(() => invite(this.api.origin));
+  }
+
+  /** Closed by time: the SAS enrollment window, or the QR invite's 10 minutes. */
+  private lapsed(): boolean {
+    return this.until === undefined ? Date.now() >= this.inviteUntil : this.until.expired();
   }
 
   /** Recovers a partial pairing, starts a fresh pairing, or reports an already active browser. */
@@ -101,8 +171,8 @@ export class RecipientEnrollment {
   private async openBundles(): Promise<PairingIdentity> {
     const tasks: readonly KeyPurpose[] = this.pin ? ["signer"] : purposes;
     if (!tasks.every((purpose) => this.opened.has(purpose))) {
-      if (!this.session || Date.now() >= this.inviteUntil)
-        throw new ApiFailure("enrollment_closed");
+      if (!this.session || this.lapsed()) throw new ApiFailure("enrollment_closed");
+      await this.guard?.();
       if (this.kind === "browser") await rememberDevice(this.db, this.key);
       const { enrollments } = await pendingEnrollments(this.api);
       // Open in purpose order. One wasm session pins both boxes and the latest anchor.
@@ -132,7 +202,7 @@ export class RecipientEnrollment {
   }
 
   private async openBundle(
-    session: PairingSession,
+    session: Opener,
     purpose: KeyPurpose,
     enrollments: PendingEnrollment[],
   ): Promise<void> {
@@ -140,6 +210,11 @@ export class RecipientEnrollment {
     const matching = enrollments.filter((entry) => entry.purpose === purpose);
     const pending = matching[0];
     if (matching.length !== 1 || pending?.bundle_ready !== true) throw new ApiFailure("not_found");
+    // SAS: the enrollment's own expiry also closes opening, even inside our 15 minutes.
+    if (this.until !== undefined && this.api.now() >= pending.expires_at) {
+      throw new ApiFailure("enrollment_closed");
+    }
+    await this.guard?.();
     const generation = pending.kit_generation;
     if (
       this.kind === "browser"
@@ -176,6 +251,12 @@ export class RecipientEnrollment {
   async confirmBrowser(purpose: KeyPurpose): Promise<string> {
     if (this.kind !== "browser") throw new ApiFailure("invalid_request");
     const identity = await this.prepare();
+    await this.guard?.();
+    if (this.lapsed()) throw new ApiFailure("enrollment_closed");
+    // A retained A must still be active right before B is confirmed (4.5.3).
+    if (this.pin && purpose === "signer" && !(await stillActive(this.db, this.api, this.pin))) {
+      throw new ApiFailure("enrollment_closed");
+    }
     await bindDeviceKeyToAccount(this.db, this.key.publicKey, identity.accountId);
     await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
     const opened = this.required(purpose);
@@ -238,7 +319,7 @@ export class RecipientEnrollment {
    * 開封の最中は、その呼び出しが同じセッションを使っているので触らない（呼び出し側が後でもう一度呼ぶ）。
    */
   expireInvite(): void {
-    if (this.session === undefined || this.preparing || Date.now() < this.inviteUntil) return;
+    if (this.session === undefined || this.preparing || !this.lapsed()) return;
     this.dropInvite();
   }
 

@@ -22,7 +22,13 @@ import {
 import { devices, knownSharesForReshare } from "./devices.ts";
 import { decode, encode, invalidReply, messages, start, text, utf8 } from "./protocol.ts";
 import { expectStep } from "./responses.ts";
-import { wasmCall, type AccountWasm, type DeviceKey, type DeviceShare } from "./wasm.ts";
+import {
+  wasmCall,
+  type AccountWasm,
+  type DeviceKey,
+  type DeviceShare,
+  type SasSource,
+} from "./wasm.ts";
 
 export function pairingInvite(uri: string, origin: string): PairingInvite {
   try {
@@ -45,6 +51,66 @@ export function pairingInvite(uri: string, origin: string): PairingInvite {
   } catch {
     throw new ApiFailure("invalid_request");
   }
+}
+
+/**
+ * Who the sealed box is for, and how it is sealed. A QR invite seals with its pairing_secret;
+ * a SAS-verified recipient seals through its own handle, whose secret never leaves wasm.
+ */
+export interface OfferTarget {
+  /** The recipient's device key (K2). */
+  readonly deviceKey: string;
+  /** Seals the ordinary A/B box, or the B-only box when `retainedUserPairId` is given. */
+  seal(forNewDevice: Uint8Array, anchor: Uint8Array, retainedUserPairId?: string): SealedBox;
+}
+
+export function inviteTarget(wasm: AccountWasm, key: DeviceKey, invite: PairingInvite): OfferTarget {
+  return {
+    deviceKey: invite.device_key,
+    seal(forNewDevice, anchor, retained) {
+      const secret = decode(invite.pairing_secret);
+      try {
+        return retained === undefined
+          ? wasmCall(() => wasm.sealBundle(key, invite.device_key, secret, forNewDevice, anchor))
+          : wasmCall(() =>
+              wasm.sealBundleB(key, invite.device_key, secret, forNewDevice, anchor, retained),
+            );
+      } finally {
+        secret.fill(0);
+      }
+    },
+  };
+}
+
+export function sasTarget(source: SasSource): OfferTarget {
+  return {
+    deviceKey: source.recipientKey,
+    seal(forNewDevice, anchor, retained) {
+      return retained === undefined
+        ? wasmCall(() => source.sealBundle(forNewDevice, anchor))
+        : wasmCall(() => source.sealBundleB(forNewDevice, anchor, retained));
+    },
+  };
+}
+
+/** Called around one enrollment's start so D1 can clean it up if the result is unknown (4.5.3). */
+export interface StartHooks {
+  /** Before the start POST may be sent for the first time. */
+  beforeStart?(): Promise<void>;
+  /** The ticket is known (also on a retry that returns the stored ticket). */
+  ticket?(enrollmentId: string, expiresAt: number): Promise<void>;
+  /** The contribution was accepted. */
+  accepted?(pairId: string): Promise<void>;
+}
+
+export interface OfferOptions {
+  /** B only: the retained A's pair id, matched to the sender's old record. */
+  retainedUserPairId?: string;
+  /** Stops sealing and sending once passed (the 15 minutes after this device's finish). */
+  until?: { expired(): boolean };
+  /** Checks the trial's ownership and generation just before each step. */
+  guard?: () => Promise<void>;
+  hooks?: StartHooks;
 }
 
 export interface ReshareSource {
@@ -131,11 +197,12 @@ async function contribution(
   wasm: AccountWasm,
   db: DbSource,
   offer: ReshareSource,
-  invite: PairingInvite,
+  target: OfferTarget,
   share: DeviceShare,
   ticket: EnrollmentTicket & { start: Extract<EnrollmentStart, { kind: "reshare" }> },
   context: Uint8Array,
   known: string[],
+  retained: string | undefined,
 ): Promise<EnrollmentMessage> {
   const id = ticket.enrollment_id;
   let saved = await loadEnrollment(db, id);
@@ -153,15 +220,8 @@ async function contribution(
   }
   let envelope = saved.envelope;
   if (!envelope) {
-    const secret = decode(invite.pairing_secret);
-    try {
-      const box = wasmCall(() =>
-        wasm.sealBundle(offer.key, invite.device_key, secret, saved.forNewDevice, offer.anchor),
-      );
-      envelope = await saveEnrollmentEnvelope(db, id, utf8.encode(JSON.stringify(box)));
-    } finally {
-      secret.fill(0);
-    }
+    const box = target.seal(saved.forNewDevice, offer.anchor, retained);
+    envelope = await saveEnrollmentEnvelope(db, id, utf8.encode(JSON.stringify(box)));
   }
   return {
     step: "reshare_contribution",
@@ -175,7 +235,7 @@ async function startReshare(
   requests: DurableRequests,
   operation: ReshareOperation,
   source: ReshareSource,
-  invite: PairingInvite,
+  target: OfferTarget,
   share: DeviceShare,
   to: { name: string; kind: DeviceKind; purpose: KeyPurpose },
   digest: string,
@@ -184,7 +244,7 @@ async function startReshare(
     kind: "reshare",
     purpose: to.purpose,
     source_pair: share.pairId,
-    new_device_key: invite.device_key,
+    new_device_key: target.deviceKey,
     new_device_name: to.name,
     new_device_kind: to.kind,
     known_shares_digest: digest,
@@ -212,39 +272,65 @@ export async function offerReshare(
   db: DbSource,
   api: ApiClient,
   source: ReshareSource,
-  inviteUri: string,
+  recipient: string | OfferTarget,
   name: string,
   kind: DeviceKind,
   purpose: KeyPurpose,
   operation: ReshareOperation,
+  options: OfferOptions = {},
 ): Promise<ResharedPair> {
   if (api.signer?.publicKey !== source.key.publicKey) throw new ApiFailure("invalid_request");
-  const invite = pairingInvite(inviteUri, api.origin);
+  const target =
+    typeof recipient === "string"
+      ? inviteTarget(wasm, source.key, pairingInvite(recipient, api.origin))
+      : recipient;
+  const { guard, hooks, until } = options;
   const list = await devices(api);
   const known = await knownSharesForReshare(db, list, source.accountId, purpose);
   const digest = wasmCall(() => wasm.knownSharesDigest(known));
   const requests = new DurableRequests(db, api);
   const share = await source.share(purpose, list);
   try {
+    await guard?.();
+    if (until?.expired() === true) throw new ApiFailure("enrollment_closed");
+    // The record that lets a later generation clean this start up goes down before any send.
+    await hooks?.beforeStart?.();
     const ticket = await startReshare(
       wasm,
       requests,
       operation,
       source,
-      invite,
+      target,
       share,
       { name, kind, purpose },
       digest,
     );
     const id = ticket.enrollment_id;
+    await hooks?.ticket?.(id, ticket.expires_at);
+    // Sealing and sending stop at the earlier of this device's 15 minutes and the ticket's expiry.
+    await guard?.();
+    if (until?.expired() === true || api.now() >= ticket.expires_at) {
+      throw new ApiFailure("enrollment_closed");
+    }
     const context = wasmCall(() =>
-      wasm.reshareContext(share, source.accountId, id, invite.device_key, known),
+      wasm.reshareContext(share, source.accountId, id, target.deviceKey, known),
     );
-    const body = await contribution(wasm, db, source, invite, share, ticket, context, known);
+    const body = await contribution(
+      wasm,
+      db,
+      source,
+      target,
+      share,
+      ticket,
+      context,
+      known,
+      options.retainedUserPairId,
+    );
     const accepted = expectStep(
       await requests.postPrivate(operation.contributionId, messages(id), body),
       "accepted",
     );
+    await hooks?.accepted?.(accepted.pair_id);
     return { enrollmentId: id, pairId: accepted.pair_id, expiresAt: ticket.expires_at, context };
   } finally {
     share.free();

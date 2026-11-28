@@ -12,7 +12,7 @@ import { cancelEnrollment, type ActivePair } from "./initial.ts";
 import { devices } from "./devices.ts";
 import { messages } from "./protocol.ts";
 import { checked, isPendingList, isReply } from "./responses.ts";
-import { wasmCall, type AccountWasm, type DeviceKey } from "./wasm.ts";
+import { wasmCall, type AccountWasm, type DeviceKey, type PairingPin } from "./wasm.ts";
 
 export async function verifyStoredUser(
   wasm: AccountWasm,
@@ -59,7 +59,7 @@ function ignoreUnavailableEnrollment(error: unknown): null {
   throw error;
 }
 
-async function probeUser(requests: DurableRequests, pin: PairingIdentity): Promise<boolean> {
+export async function probeUser(requests: DurableRequests, pin: PairingIdentity): Promise<boolean> {
   const op = opId();
   const target = messages(pin.user.enrollmentId);
   try {
@@ -78,6 +78,55 @@ async function probeUser(requests: DurableRequests, pin: PairingIdentity): Promi
     return false;
   } finally {
     await requests.complete(op);
+  }
+}
+
+/** A fresh, authenticated observation that the retained A is still active (4.5.3). */
+export async function stillActive(
+  db: DbSource,
+  api: ApiClient,
+  pin: PairingIdentity,
+): Promise<boolean> {
+  return probeUser(new DurableRequests(db, api), pin);
+}
+
+/** The wasm pin for a retained A: the stored share read back, plus a fresh active observation. */
+export async function retainedPin(
+  wasm: AccountWasm,
+  db: DbSource,
+  key: DeviceKey,
+  pin: PairingIdentity,
+): Promise<PairingPin> {
+  const bytes = await readShare(db, pin.user.pairId);
+  if (!bytes) throw new ApiFailure("storage_failed");
+  try {
+    const share = wasmCall(
+      () => wasm.DeviceShare.open(bytes, "user", pin.user.groupKey),
+      "storage_failed",
+    );
+    try {
+      return wasmCall(
+        () =>
+          wasm.PairingPin.verify(
+            key,
+            {
+              senderKey: pin.senderKey,
+              accountId: pin.accountId,
+              userEnrollmentId: pin.user.enrollmentId,
+              userPairId: pin.user.pairId,
+              userGroupKey: pin.user.groupKey,
+              signerGroupKey: pin.signer.groupKey,
+            },
+            share,
+            { enrollmentId: pin.user.enrollmentId, pairId: pin.user.pairId },
+          ),
+        "invalid_response",
+      );
+    } finally {
+      share.free();
+    }
+  } finally {
+    bytes.fill(0);
   }
 }
 

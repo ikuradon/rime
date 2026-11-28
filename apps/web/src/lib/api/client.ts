@@ -86,6 +86,23 @@ export class ApiClient {
     return this.withRequestSignal(() => AbortSignal.timeout(timeoutMs));
   }
 
+  /**
+   * Wrap the transport of a client that shares this one's clock correction and signal. The
+   * wrapper sees every signed request just before it is sent, including each re-signed retry.
+   */
+  withTransport(wrap: (inner: typeof fetch) => typeof fetch): ApiClient {
+    const client = new ApiClient(
+      this.origin,
+      this.signer,
+      wrap(this.transport),
+      this.requestOrigin,
+      this.protocol,
+    );
+    client.clockOffset = this.clockOffset;
+    if (this.requestSignal !== undefined) client.requestSignal = this.requestSignal;
+    return client;
+  }
+
   private withRequestSignal(createSignal: () => AbortSignal): ApiClient {
     const client = new ApiClient(
       this.origin,
