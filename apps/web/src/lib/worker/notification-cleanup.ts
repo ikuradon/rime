@@ -53,6 +53,7 @@ export class NotificationCleanup {
     private readonly storage: CleanupStorage,
     private readonly origin: string,
     private readonly scheduleCleanup = false,
+    private readonly traceClose?: (instance: string, tag: string) => void,
   ) {}
 
   show = (
@@ -104,18 +105,28 @@ export class NotificationCleanup {
       return;
     }
     await this.reserve(entry.instance);
-    if (Date.now() - entry.shownAt >= MINIMUM_AGE_MS) notification.close();
+    if (Date.now() - entry.shownAt >= MINIMUM_AGE_MS) {
+      notification.close();
+      this.traceClose?.(entry.instance, notification.tag);
+    }
   }
 
   async collect(): Promise<void> {
     if (!(await this.storage.has(CACHE))) return;
     const cache = await this.storage.open(CACHE);
     const pending = await cache.keys();
-    const displayed = new Map<string, { notification: Displayed; shownAt: number }>();
+    const displayed = new Map<
+      string,
+      { notification: Displayed; shownAt: number; instance: string }
+    >();
     for (const notification of await this.registration.getNotifications()) {
       const entry = notificationStamp(notification);
       if (entry !== null)
-        displayed.set(this.key(entry.instance), { notification, shownAt: entry.shownAt });
+        displayed.set(this.key(entry.instance), {
+          notification,
+          shownAt: entry.shownAt,
+          instance: entry.instance,
+        });
     }
     const now = Date.now();
     await Promise.all(
@@ -123,8 +134,10 @@ export class NotificationCleanup {
         const entry = displayed.get(url);
         if (entry !== undefined) {
           const due = entry.shownAt + MINIMUM_AGE_MS;
-          if (now >= due) entry.notification.close();
-          else this.schedule(due);
+          if (now >= due) {
+            entry.notification.close();
+            this.traceClose?.(entry.instance, entry.notification.tag);
+          } else this.schedule(due);
           return;
         }
         const marker = await cache.match(url);

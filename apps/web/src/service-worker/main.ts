@@ -13,7 +13,10 @@ import {
   parseConfirmQuery,
 } from "../lib/ui/confirm-contract.ts";
 import { openNotificationTarget } from "../lib/worker/click.ts";
-import { currentConfirmationRoute } from "../lib/worker/confirmation-window.ts";
+import {
+  currentConfirmationRoute,
+  hasVisibleConfirmation,
+} from "../lib/worker/confirmation-window.ts";
 import { ConfirmationClickHints } from "../lib/worker/confirmation-click-hints.ts";
 import { approvalDelivery } from "../lib/worker/approval-delivery.ts";
 import { PushHandler } from "../lib/worker/handler.ts";
@@ -37,21 +40,33 @@ declare const RIME_NOTIFICATION_PROBE: boolean;
 
 /** 機能がそろっているときだけ呼ぶ（index.ts が検査する）。 */
 export function start(): void {
+  const db = new Connection();
+  // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
+  const observer = createWorkerObserver();
+  const diagnostics = observer.diagnostics(db);
   const notifier = new NotificationCleanup(
     self.registration,
     self.caches,
     self.location.origin,
     jobProtocol === 2,
+    jobProtocol === 2
+      ? (attempt, tag) => {
+          const job = /^rime-job:[0-9a-f]{64}:([0-9a-f]{64})/u.exec(tag)?.[1];
+          diagnostics.local("notice-cleanup-close", {
+            attempt,
+            ...(job === undefined ? {} : { job }),
+          });
+        }
+      : undefined,
   );
-  const collect = () => notifier.collect().catch(() => {});
+  const collect = async () => {
+    await notifier.collect().catch(() => {});
+    if (jobProtocol === 2) await diagnostics.flush();
+  };
 
   // 署名器・ハブ・ジョブの期限が同じ、サーバに補正した時計を使う。
   const clock = new ServerClock();
   const approvalChannel = new BroadcastChannel(APPROVAL_CHANNEL);
-  const db = new Connection();
-  // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
-  const observer = createWorkerObserver();
-  const diagnostics = observer.diagnostics(db);
   const sharedChannel =
     jobProtocol === 2 ? new BroadcastChannel(SHARED_APPROVAL_CHANNEL) : undefined;
   const clickHints =
@@ -103,6 +118,8 @@ export function start(): void {
           syncClock: syncClock(self.location.origin, clock),
           open: openSharedSession(self.location.origin, clock, sharedStage),
           changed: approvalDelivery(self.clients, self.location.origin, sharedChannel, diagnostics),
+          confirming: (account, job) =>
+            hasVisibleConfirmation(self.clients, self.location.origin, account, job),
           report: (where, error) => {
             console.warn("rime sw", where, error instanceof Error ? error.name : "error");
             observer.report(where, error);

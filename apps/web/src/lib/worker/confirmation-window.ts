@@ -1,4 +1,52 @@
-import { CONFIRM_ROUTE } from "../ui/confirm-contract.ts";
+import { CONFIRM_ROUTE, confirmUrl, sameSharedConfirmation } from "../ui/confirm-contract.ts";
+
+const ROUTE_LOOKUP_MS = 250;
+
+interface NotificationWindows {
+  matchAll(options: { type: "window" }): Promise<
+    readonly {
+      visibilityState: WindowClient["visibilityState"];
+      postMessage(message: unknown, transfer: Transferable[]): void;
+    }[]
+  >;
+}
+
+/** WindowClient.url can be stale. Suppress a notice only on a reply from a visible window. */
+export async function hasVisibleConfirmation(
+  clients: NotificationWindows,
+  origin: string,
+  account: string,
+  job: string,
+): Promise<boolean> {
+  // Only the two IDs participate in comparison; the target still needs a valid query.
+  const target = new URL(confirmUrl(account, job, 1), origin);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => {
+      resolve(false);
+    }, ROUTE_LOOKUP_MS);
+  });
+  try {
+    return await Promise.race([
+      clients.matchAll({ type: "window" }).then(async (windows) => {
+        const matches = await Promise.all(
+          windows
+            .filter((client) => client.visibilityState === "visible")
+            .map(async (client) => {
+              const route = await currentConfirmationRoute(client);
+              return route !== undefined && sameSharedConfirmation(route, target);
+            }),
+        );
+        return matches.includes(true);
+      }),
+      timeout,
+    ]);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** WindowClient.url describes the document load and can lag behind SvelteKit navigation. */
 export async function currentConfirmationRoute(client: {
@@ -8,7 +56,7 @@ export async function currentConfirmationRoute(client: {
   const response = Promise.withResolvers<string | null>();
   const timeout = setTimeout(() => {
     response.resolve(null);
-  }, 250);
+  }, ROUTE_LOOKUP_MS);
   port1.addEventListener(
     "message",
     (event: MessageEvent<unknown>) => {

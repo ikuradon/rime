@@ -39,6 +39,8 @@ const localEvents = [
   "notice-lookup-failed",
   "notice-storage-timeout",
   "notice-storage-failed",
+  "notice-close-pending",
+  "notice-cleanup-close",
   "notice-general",
   "notice-temporary",
   "notice-approval",

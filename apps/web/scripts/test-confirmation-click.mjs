@@ -13,6 +13,7 @@ const mode = process.argv[3];
 const allHintsFail = mode === "--all-hints-fail";
 const concurrentTaps = mode === "--concurrent-taps";
 const moveDuringRequery = mode === "--move-during-requery";
+const pushNotices = mode === "--push-notices";
 const focusOnly = mode === "--focus-only" || concurrentTaps || moveDuringRequery;
 const routeTimeout = mode === "--route-timeout" || mode === "--broadcast-only" || allHintsFail;
 const directFails = mode === "--broadcast-only" || allHintsFail || focusOnly;
@@ -69,6 +70,68 @@ async function wait(action, label) {
   // oxlint-enable eslint/no-await-in-loop
   throw new Error(`Timed out waiting for ${label}`);
 }
+
+// Use the built worker and Chromium's real persistent notifications. The page
+// holds the Web Lock to exercise a job push that cannot resolve its outcome.
+// oxlint-disable-next-line eslint/max-lines-per-function -- Chromium instrumentation and its assertions share this browser case
+async function checkPushNotices(evaluate, worker) {
+  const account = "c".repeat(64);
+  const job = "d".repeat(64);
+  const tag = `rime-job:${account}:${job}`;
+  const payload = { type: "job", account_id: account, job_id: job, deadline: 4_102_444_800 };
+  await evaluate(`new Promise((resolve, reject) => {
+    navigator.locks.request(${JSON.stringify(tag)}, () => new Promise(release => {
+      self.releaseRimeTestJob = release;
+      resolve();
+    })).catch(reject);
+  })`);
+  try {
+    const trace = await evaluate(
+      `(async () => {
+        const tag = ${JSON.stringify(tag)};
+        const events = [];
+        const show = self.registration.showNotification.bind(self.registration);
+        const close = Notification.prototype.close;
+        try {
+          self.registration.showNotification = async (title, options) => {
+            events.push(["show", options?.tag, options?.body]);
+            await show(title, options);
+          };
+          Notification.prototype.close = function () {
+            events.push(["close", this.tag]);
+            return close.call(this);
+          };
+          const dispatch = async () => {
+            const pending = [];
+            const event = new PushEvent("push", { data: JSON.stringify(${JSON.stringify(payload)}) });
+            event.waitUntil = promise => pending.push(promise);
+            self.dispatchEvent(event);
+            // waitUntil can be called again during an active event.
+            for (let i = 0; i < pending.length; ++i) await pending[i];
+            return (await self.registration.getNotifications({ tag })).map(({ body }) => body);
+          };
+          return { first: await dispatch(), second: await dispatch(), events };
+        } finally {
+          self.registration.showNotification = show;
+          Notification.prototype.close = close;
+        }
+      })()`,
+      worker,
+    );
+    assert.deepEqual(trace.first, ["新しい要求があります"]);
+    assert.deepEqual(trace.second, trace.first);
+    assert.deepEqual(trace.events, [
+      ["show", tag, "新しい要求があります"],
+      ["close", tag],
+      ["show", tag, "新しい要求があります"],
+    ]);
+    // oxlint-disable-next-line eslint/no-console -- print evidence for the browser run
+    console.log("--push-notices", trace);
+  } finally {
+    await evaluate("self.releaseRimeTestJob()");
+  }
+}
+
 let socket;
 try {
   const [port, path] = await wait(
@@ -124,6 +187,15 @@ try {
   await send("Page.navigate", { url: origin + "/" }, page);
   await wait(() => evaluate("navigator.serviceWorker?.controller?.scriptURL"), "root controller");
 
+  const workerTarget = await wait(
+    async () =>
+      (await send("Target.getTargets")).targetInfos.find(
+        ({ type, url }) => type === "service_worker" && url.startsWith(origin),
+      ),
+    "worker target",
+  );
+  const worker = await attach(workerTarget.targetId);
+  if (pushNotices) await checkPushNotices(evaluate, worker);
   // Use the same compiled SvelteKit goto export as the application's layout.
   const nodes = join(root, "_app/immutable/nodes");
   const layoutName = (await readdir(nodes)).find((file) => file.startsWith("0."));
@@ -167,14 +239,6 @@ try {
   assert.ok(documentId, "goto kept the original document");
   assert.equal(await evaluate("location.pathname + location.search"), start);
 
-  const workerTarget = await wait(
-    async () =>
-      (await send("Target.getTargets")).targetInfos.find(
-        ({ type, url }) => type === "service_worker" && url.startsWith(origin),
-      ),
-    "worker target",
-  );
-  const worker = await attach(workerTarget.targetId);
   const clientUrls = await evaluate(
     `(async () => (await self.clients.matchAll({ type: "window" }))
     .map(({ url }) => url))()`,
