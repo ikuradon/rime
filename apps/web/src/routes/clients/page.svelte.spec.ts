@@ -18,11 +18,16 @@ const mocks = vi.hoisted(() => ({
     >(),
 }));
 
+const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2 }));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
     account: {
-      api: {},
+      api: {
+        get protocol() {
+          return protocol.value;
+        },
+      },
       log: {},
       accountId: "aa".repeat(32),
       identity: { signer: { groupKey: "cc".repeat(32) } },
@@ -44,6 +49,7 @@ const row = (blocked: boolean) => ({
 });
 
 beforeEach(() => {
+  protocol.value = 1;
   mocks.resumeApprovals.mockResolvedValue(0);
   mocks.resumeLogouts.mockResolvedValue([]);
   mocks.listClients.mockResolvedValue([row(false)]);
@@ -244,4 +250,51 @@ test("a failing resume of a saved approval is shown, not swallowed", async () =>
   render(Page);
   expect(await screen.findByText(/中断していた承認を完了できませんでした/u)).toBeTruthy();
   expect(await screen.findByText("接続中")).toBeTruthy();
+});
+
+test("shared (API 2): lists what is always confirmed and always denied, and warns before applying an edit", async () => {
+  protocol.value = 2;
+  const { alwaysConfirm } = await import("../../lib/signer/sign-rules.ts");
+  render(Page);
+  await screen.findByRole("button", { name: "権限を変える" });
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("アプリ");
+  const confirm = screen.getByRole("list", { name: "いつも毎回確認する種類の一覧" });
+  expect(within(confirm).getAllByRole("listitem")).toHaveLength(alwaysConfirm.size);
+  expect(within(confirm).getByText("プロフィール · kind 0")).toBeTruthy();
+  expect(within(confirm).getByText("フォロー · kind 3")).toBeTruthy();
+  expect(within(confirm).getAllByText("毎回確認")).toHaveLength(alwaysConfirm.size);
+  expect(screen.queryByTestId("legacy-note")).toBeNull();
+  const denied = screen.getByRole("list", { name: "常に拒否する種類の一覧" });
+  expect(within(denied).getByText(/kind 24133/u)).toBeTruthy();
+  // 権限のスイッチは checkbox のまま、状態を role=switch で伝える。適用の前に、保存される範囲と消える許可を伝える。
+  await userEvent.setup().click(screen.getByRole("button", { name: "権限を変える" }));
+  expect(screen.getAllByRole("switch")).toHaveLength(7);
+  const notice = screen.getByTestId("editor-notice").textContent;
+  expect(notice).toContain(
+    "版 2 の自動署名に反映されるのは、「イベントに署名する」と kind の範囲だけ",
+  );
+  expect(notice).toContain("暗号などのほかのスイッチは反映されません");
+  expect(notice).toContain("相手ごとの暗号の許可は消え");
+});
+
+test("legacy (API 1, the default): no always-confirm promise, the legacy rule is explained, no shared warning", async () => {
+  const { decide } = await import("../../lib/policy/index.ts");
+  // 従来の判断では、範囲に入れた kind 3 は確認なしで許可される。画面の説明はこれに合わせる。
+  const connected = {
+    connected: true,
+    blocked: false,
+    permissions: { methods: ["sign_event" as const], kinds: [{ from: 3, to: 3 }] },
+  };
+  const event = { kind: 3, created_at: 1, tags: [], content: "", pubkey: "" };
+  expect(decide(connected, { id: "r", method: "sign_event", event }).kind).toBe("allow");
+  render(Page);
+  await screen.findByRole("button", { name: "権限を変える" });
+  expect(screen.queryByRole("list", { name: "いつも毎回確認する種類の一覧" })).toBeNull();
+  expect(screen.queryByText(/「今後自動」にはできません/u)).toBeNull();
+  expect(screen.getByTestId("legacy-note").textContent).toContain("従来の方式（版 1）");
+  expect(
+    within(screen.getByRole("list", { name: "常に拒否する種類の一覧" })).getByText(/kind 24133/u),
+  ).toBeTruthy();
+  await userEvent.setup().click(screen.getByRole("button", { name: "権限を変える" }));
+  expect(screen.queryByTestId("editor-notice")).toBeNull();
 });

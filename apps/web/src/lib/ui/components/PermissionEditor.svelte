@@ -15,12 +15,15 @@
     busy = false,
     onsubmit,
     oncancel,
+    notice,
   }: {
     initial: Permissions;
     submitLabel: string;
     busy?: boolean;
     onsubmit: (permissions: Permissions) => void;
     oncancel?: () => void;
+    /** 適用の前に読ませる注意（版 2 で保存される範囲と、消える許可）。 */
+    notice?: string | undefined;
   } = $props();
 
   // 開いた時点の値で始める（編集中に親が変わっても上書きしない）。
@@ -49,11 +52,13 @@
 
 <form onsubmit={submit}>
   <fieldset>
-    <legend>許すこと</legend>
+    <legend>確認なしで許すこと</legend>
     {#each GRANTABLE_METHODS as method (method)}
-      <label class="inline">
+      <label class="inline switch-row">
         <input
           type="checkbox"
+          role="switch"
+          class="sw"
           checked={methods.has(method)}
           onchange={(event) => {
             toggle(method, event.currentTarget.checked);
@@ -73,6 +78,12 @@
       autocomplete="off"
     />
     <p class="muted">kind 0〜65535。範囲は 3-7 のように書きます。kind 24133 は常に拒否します。</p>
+  {/if}
+  {#if notice !== undefined}
+    <p class="warning" data-testid="editor-notice">
+      <span class="note-title">適用する前に</span>
+      {notice}
+    </p>
   {/if}
   {#if problem}<p class="error" role="alert">{problem}</p>{/if}
   <div class="actions">

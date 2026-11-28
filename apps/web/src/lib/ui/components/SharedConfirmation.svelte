@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- 確認の部品。判断の入口と、表示の部品・文言の import がある
   import { resolve } from "$app/paths";
   import {
     approvalOutcome,
@@ -13,19 +14,16 @@
     validSelection,
     type SharedSelection,
   } from "../../signer/shared-proposal.ts";
-  import {
-    expandTemplate,
-    parsePermissionClaims,
-    type PermissionTemplate,
-  } from "../../signer/templates.ts";
+  import { parsePermissionClaims, type PermissionTemplate } from "../../signer/templates.ts";
+  import { NO_META } from "../client-meta.ts";
+  import { confirmView, templateCards } from "../confirm-view.ts";
+  import { alwaysConfirmKinds, kindLabel } from "../kinds.ts";
   import { METHOD_LABELS } from "../permissions.ts";
   import type { Account } from "../account-flow.ts";
-
-  const templates = [
-    { id: "minimal", label: "最小" },
-    { id: "basic", label: "基本" },
-    { id: "broad", label: "広め" },
-  ] as const satisfies readonly { id: PermissionTemplate; label: string }[];
+  import Countdown from "./Countdown.svelte";
+  import Icon from "./Icon.svelte";
+  import Steps, { type Step } from "./Steps.svelte";
+  import UnverifiedClient from "./UnverifiedClient.svelte";
 
   let { account, job }: { account: Account; job: string } = $props();
   let row = $state<SharedApprovalRow>();
@@ -34,6 +32,8 @@
     "waiting" | "completed" | "signature_expired" | "expired_with_response" | "closed"
   >("waiting");
   let peerWarningAccepted = $state(false);
+  // 接続のテンプレート。既定は最小（付与はこの選択だけ。カードの中身は templateCards が定義から作る）。
+  let template = $state<PermissionTemplate>("minimal");
   let submitting = $state(false);
   let failure = $state(false);
   let now = $state(0);
@@ -77,7 +77,10 @@
         }
         const current =
           saved !== undefined && currentForm(saved, outcome, account.api.now()) ? saved : undefined;
-        if (current?.fence !== row?.fence) peerWarningAccepted = false;
+        if (current?.fence !== row?.fence) {
+          peerWarningAccepted = false;
+          template = "minimal";
+        }
         now = account.api.now();
         row = current;
         delay = 5000;
@@ -133,104 +136,296 @@
     action: "always",
     ...(peerWarningAccepted ? { peerWarningAccepted: true } : {}),
   });
+
+  // 表示だけの導出。「今後自動」を出すか・押せるかは、これまでと同じ validSelection で決める。
+  const view = $derived(row === undefined ? undefined : confirmView(row.display));
+  const meta = $derived(row?.display.clientMetadata ?? NO_META);
+  const cards = $derived(templateCards(row?.display.requestedPermissions ?? null));
+  const chosen = $derived(cards.find((card) => card.id === template));
+  // 相手の確認（チェック）を済ませれば選べるか。選べるなら、チェックが済むまでは押せない形で出す。
+  const alwaysOffered = $derived(
+    row !== undefined &&
+      validSelection(row.display, { action: "always", peerWarningAccepted: true }),
+  );
+  const alwaysAllowed = $derived(row !== undefined && validSelection(row.display, always));
+
+  function steps(stage: "submitted" | "accepted", other: boolean): Step[] {
+    return [
+      // 「この端末」と言うのは、この端末からの送信を確かめられたときだけ（送信済み、または自分の判断が採用された）。
+      // 別の端末で採用された場合は、端末を言わずに判断が確定したことを伝える。
+      {
+        title: "選びました",
+        detail:
+          stage === "accepted" && other ? "判断が確定しています。" : "この端末に保存しました。",
+        state: "done",
+      },
+      stage === "submitted"
+        ? { title: "受け付けました", detail: "共有の確認を待っています。", state: "now" }
+        : {
+            title: "受け付けました",
+            detail: other ? "別の端末で受け付けました。" : "判断を受け付けました。",
+            state: "done",
+          },
+      {
+        title: "完了",
+        detail:
+          stage === "accepted"
+            ? "端末が処理を終えるのを待っています。途中で、確認し直しになることがあります。"
+            : "アプリに応答したことを、サーバが確かめた状態です。",
+        state: stage === "accepted" ? "now" : "todo",
+      },
+    ];
+  }
 </script>
 
-<h1>要求の確認</h1>
+<h1>{view?.title ?? "要求の確認"}</h1>
 {#if phase === "completed"}
-  <p role="status">処理済み</p>
+  <section class="card">
+    <Steps
+      label="判断の進み具合"
+      steps={[
+        { title: "選びました", detail: "判断が確定しています。", state: "done" },
+        { title: "受け付けました", detail: "判断が確定しました。", state: "done" },
+        { title: "完了", detail: "アプリへの応答を、サーバが確かめました。", state: "done" },
+      ]}
+    />
+  </section>
+  <p class="success" role="status">処理済み</p>
 {:else if phase === "signature_expired"}
-  <p role="status">{requestExpiredNotice}</p>
+  <p class="warning" role="status">{requestExpiredNotice}</p>
 {:else if phase === "expired_with_response"}
-  <p role="status">承認期限切れ</p>
+  <p class="warning" role="status">承認期限切れ</p>
   <p>依頼元のアプリから送り直してください。</p>
 {:else if phase === "closed"}
-  <p role="status">終了しました</p>
-{:else if row === undefined}
+  <p class="notice" role="status">終了しました</p>
+{:else if row === undefined || view === undefined}
   <p role="status">要求の状態を確認しています。</p>
 {:else}
-  <section class="card">
-    <p>クライアントの鍵</p>
-    <p class="mono">{row.client}</p>
-    <p>{row.display.method}{row.display.summary ? ` · ${row.display.summary}` : ""}</p>
-    {#if row.display.peer}
-      <p>
-        {row.display.recipient === "self"
-          ? "自分宛て"
-          : row.display.method === "nip44_encrypt"
-            ? "DM の暗号化"
-            : "他人宛て"}
-      </p>
-      <p>相手の鍵</p>
-      <p class="mono">{row.display.peer}</p>
-    {/if}
-  </section>
   {#if remaining > 0}
-    <p class="muted" role="timer">あと {remaining} 秒で受付が終わります。</p>
-  {/if}
-  {#if remaining === 0 && row.phase === "ready"}
-    <p role="status">受付期限を過ぎました。要求の状態を確認しています。</p>
-  {:else if row.phase === "submitted"}
-    <p role="status">判断を保存しました。共有の確認を待っています。</p>
-  {:else if row.phase === "accepted"}
-    <p role="status">{row.other ? "別の端末で受け付けました。" : "判断を受け付けました。"}</p>
-  {:else if row.display.method === "connect"}
-    <p>アプリが求めた操作</p>
-    {#if !claims.declared}
-      <p>申告なし</p>
-    {:else if claims.signKinds.length === 0 && claims.crypto.length === 0}
-      <p>認識できる申告なし</p>
-    {:else}
-      {#if claims.signKinds.length > 0}<p>署名 kind {claims.signKinds.join("、")}</p>{/if}
-      {#each claims.crypto as method (method)}
-        <p>{METHOD_LABELS[method]}（初回確認）</p>
-      {/each}
-    {/if}
-    {#each templates as template (template.id)}
-      {@const kinds = expandTemplate(
-        template.id,
-        row.display.requestedPermissions ?? null,
-      ).signKinds}
-      <button
-        type="button"
-        disabled={submitting}
-        onclick={() => submit({ action: "once", template: template.id })}
-      >
-        つなぐ（{template.label} · {kinds.length === 0
-          ? "自動許可する kind なし"
-          : `自動許可 kind ${kinds.join("、")}`}）
-      </button>
-    {/each}
-  {:else}
-    <button type="button" disabled={submitting} onclick={() => submit({ action: "once" })}>
-      今回だけ
-    </button>
-    {#if row.display.recipient === "other"}
-      <label>
-        <input type="checkbox" bind:checked={peerWarningAccepted} />
-        この相手との内容がアプリに渡り得ることを確認しました。
-      </label>
-    {:else if row.display.recipient === "self" && row.display.method.endsWith("_decrypt")}
-      <p>今後自動を選ぶと、このアプリに他の自分宛てのデータも渡り得ます。</p>
-    {/if}
-    {#if validSelection(row.display, always)}
-      <button type="button" disabled={submitting} onclick={() => submit(always)}>今後自動</button>
-    {/if}
+    <Countdown {remaining} />
   {/if}
   {#if row.phase === "ready" && remaining > 0}
-    <button
-      type="button"
-      class="danger"
-      disabled={submitting}
-      onclick={() => submit({ action: "deny" })}
-    >
-      拒否
-    </button>
-  {:else if row.phase !== "ready"}
-    <p>処理が完了していない場合は、期限までにいずれかの端末で Rime を開いてください。</p>
+    <p class="muted small" data-testid="buttons-below">操作のボタンは、内容の下にあります。</p>
   {/if}
-  <p>依頼元が先に時間切れになった場合、承認後に依頼元で同じ操作を送り直してください。</p>
+  {#if view.lead !== ""}<p class="lead">{view.lead}</p>{/if}
+  <section class="card flat" aria-label="依頼したアプリ">
+    <UnverifiedClient {meta} client={row.client} open={row.display.method === "connect"} />
+  </section>
+  {#if row.display.method !== "connect"}
+    <section class="card" aria-label="要求の内容">
+      {#if view.chips.length > 0}
+        <div class="legend">
+          {#each view.chips as chip (chip.text)}
+            <span class={`chip ${chip.tone}`}>{chip.text}</span>
+          {/each}
+        </div>
+      {/if}
+      {#if row.display.summary}
+        <p class="muted small">{row.display.method} · {row.display.summary}</p>
+      {:else}
+        <p class="muted small">{row.display.method}</p>
+      {/if}
+      {#if row.display.peer}
+        <p class="muted small">相手の鍵</p>
+        <p class="keybox">{row.display.peer}</p>
+      {/if}
+    </section>
+  {/if}
+  {#if remaining === 0 && row.phase === "ready"}
+    <p class="warning" role="status">受付期限を過ぎました。要求の状態を確認しています。</p>
+  {:else if row.phase === "submitted" || row.phase === "accepted"}
+    <section class="card" aria-label="判断の進み具合">
+      <Steps label="判断の進み具合" steps={steps(row.phase, row.other === true)} />
+    </section>
+    {#if row.phase === "submitted"}
+      <p role="status">判断を保存しました。共有の確認を待っています。</p>
+    {:else}
+      <p role="status">{row.other ? "別の端末で受け付けました。" : "判断を受け付けました。"}</p>
+    {/if}
+  {:else if row.display.method === "connect"}
+    <div class="warning">
+      <span class="note-title">名前とサイトは、アプリが自分で名乗った値です</span>
+      確かめられていません。心当たりがなければ「拒否」を選んでください。
+    </div>
+    <h2 class="section">アプリが求めた操作（自己申告）</h2>
+    <ul class="list">
+      {#if !claims.declared}
+        <li><span class="tx"><b>申告なし</b></span></li>
+      {:else if claims.signKinds.length === 0 && claims.crypto.length === 0}
+        <li><span class="tx"><b>認識できる申告なし</b></span></li>
+      {:else}
+        {#if claims.signKinds.length > 0}
+          <li>
+            <span class="ic"><Icon name="note" /></span>
+            <span class="tx">
+              <b>署名 kind {claims.signKinds.join("、")}</b>
+              <span>{claims.signKinds.map(kindLabel).join("、")}</span>
+            </span>
+          </li>
+        {/if}
+        {#each claims.crypto as method (method)}
+          <li>
+            <span class="ic"><Icon name="key" /></span>
+            <span class="tx">
+              <b>{METHOD_LABELS[method]}（初回確認）</b>
+              <span>初めて使うときに、あらためて確認します</span>
+            </span>
+          </li>
+        {/each}
+      {/if}
+    </ul>
+    <fieldset class="choices">
+      <legend>つなぐ範囲を選ぶ</legend>
+      {#each cards as card (card.id)}
+        <label class="choice">
+          <input type="radio" name="template" value={card.id} bind:group={template} />
+          <span class="tx">
+            <b>
+              {card.label}
+              {#if card.recommended}<span class="chip vio">おすすめ</span>{/if}
+            </b>
+            <span>{card.summary}</span>
+            <span class="grants">{card.grants}</span>
+          </span>
+        </label>
+      {/each}
+    </fieldset>
+    <p class="muted small">
+      どのテンプレートでも、プロフィール・フォロー・削除・Relay 一覧・ウォレットなどは<strong>
+        毎回確認
+      </strong>します。許可は、あとから「アプリ」で変えられます。
+    </p>
+  {:else}
+    {#if view.alwaysConfirm}
+      <h2 class="section">いつも毎回確認する種類</h2>
+      <p class="muted small">
+        この種類は、安全のため<strong>いつも毎回確認</strong>します。「今後自動」にはできません。
+      </p>
+      <ul class="list" aria-label="いつも毎回確認する種類の一覧">
+        {#each alwaysConfirmKinds() as kind (kind)}
+          <li><span class="tx"><b>{kindLabel(kind)}</b></span></li>
+        {/each}
+      </ul>
+    {/if}
+    {#if view.burst}
+      <p class="warning">
+        <span class="note-title">短時間に同じ種類の署名が続いています</span>
+        今回は「今後自動」を選べません。
+      </p>
+    {/if}
+    {#if view.warning === "other"}
+      <div class="strong" role="group" aria-labelledby="peer-warning">
+        <p class="hd" id="peer-warning">
+          <Icon name="warn" />「今後自動」は慎重に
+        </p>
+        <p>
+          今後自動にすると、<strong>
+            この相手とのやりとりの内容が、確認なしでこのアプリに渡る
+          </strong>ことがあります。DM の中身をアプリが読めるようになります。
+        </p>
+        <p>対象は、このアプリ・このメソッド・この相手だけです。</p>
+        <label class="check">
+          <input type="checkbox" bind:checked={peerWarningAccepted} />
+          この相手との内容がアプリに渡り得ることを確認しました。
+        </label>
+      </div>
+    {:else if view.warning === "self-decrypt"}
+      <div class="strong" role="group" aria-labelledby="decrypt-warning">
+        <p class="hd" id="decrypt-warning">
+          <Icon name="warn" />復号は、強めの警告です
+        </p>
+        <p>
+          今後自動を選ぶと、このアプリに他の自分宛てのデータも渡り得ます。Rime
+          は、復号を許す範囲を、データごとには絞れないためです。
+        </p>
+      </div>
+    {/if}
+  {/if}
+  <!-- 再送の案内と保存の失敗は、操作の帯の手前に置く（帯が本文に重ならない）。 -->
+  {#if row.phase !== "ready"}
+    <p class="notice vio">
+      処理が完了していない場合は、期限までにいずれかの端末で Rime を開いてください。
+    </p>
+  {/if}
+  <p class="muted small">
+    依頼元が先に時間切れになった場合、承認後に依頼元で同じ操作を送り直してください。
+  </p>
+  {#if failure}
+    <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
+  {/if}
+  {#if row.phase === "ready" && remaining > 0}
+    {#if row.display.method !== "connect"}
+      <h2 class="section">どうしますか</h2>
+      <ul class="list">
+        <li>
+          <span class="tx">
+            <b>今回だけ</b>
+            <span>この 1 回だけ許可します。次に頼まれたら、また確認します。</span>
+          </span>
+        </li>
+        {#if alwaysOffered}
+          <li>
+            <span class="tx">
+              <b>今後自動</b>
+              <span>
+                {view.alwaysNote}、これからは確認なしで許可します。ほかの種類は、今までどおり確認します。あとから取り消せます。
+              </span>
+            </span>
+          </li>
+        {/if}
+        <li>
+          <span class="tx">
+            <b>拒否</b>
+            <span>許可しません。アプリにはエラーが返ります。</span>
+          </span>
+        </li>
+      </ul>
+    {/if}
+    <div class="actionbar">
+      <div class="stack">
+        {#if row.display.method === "connect"}
+          <button
+            type="button"
+            class="two"
+            disabled={submitting}
+            onclick={() => submit({ action: "once", template })}
+          >
+            <span>つなぐ（{chosen?.label}）</span>
+            <small>{chosen?.grants}</small>
+          </button>
+        {:else}
+          <button type="button" disabled={submitting} onclick={() => submit({ action: "once" })}>
+            今回だけ
+          </button>
+          {#if alwaysOffered}
+            <button
+              type="button"
+              class="violet two"
+              disabled={submitting || !alwaysAllowed}
+              onclick={() => submit(always)}
+            >
+              <span>今後自動</span>
+              <small>
+                {alwaysAllowed
+                  ? `${view.alwaysNote}・あとで取り消せます`
+                  : "上のチェックを入れると選べます"}
+              </small>
+            </button>
+          {/if}
+        {/if}
+        <button
+          type="button"
+          class="danger"
+          disabled={submitting}
+          onclick={() => submit({ action: "deny" })}
+        >
+          拒否
+        </button>
+      </div>
+    </div>
+  {/if}
 {/if}
-{#if failure}
+{#if failure && row === undefined}
   <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
 {/if}
-<a href={resolve("/")}>ホームへ</a>
+<p><a href={resolve("/")}>ホームへ</a></p>

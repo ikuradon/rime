@@ -235,3 +235,51 @@ test("a double detection fills the field once", async () => {
   });
   expect(mocks.invite).toHaveBeenCalledTimes(1);
 });
+
+test("追加する is disabled while the camera is open, so a late detection cannot be wiped by add()", async () => {
+  mocks.list = listWith(kit("active", 0));
+  render(Page);
+  const add = await screen.findByRole<HTMLButtonElement>("button", { name: "追加する" });
+  const field = screen.getByLabelText<HTMLTextAreaElement>("招待コード");
+  await fireEvent.input(field, { target: { value: INVITE } });
+  expect(add.disabled).toBe(false);
+  await fireEvent.click(screen.getByRole("button", { name: "QR を読み取る" }));
+  await waitFor(() => {
+    expect(camera.workers[0]?.posted.length).toBeGreaterThan(0);
+  });
+  expect(add.disabled).toBe(true);
+  await fireEvent.click(add);
+  expect(mocks.addDevice).not.toHaveBeenCalled();
+  await fireEvent.click(screen.getByRole("button", { name: "やめる" }));
+  expect(add.disabled).toBe(false);
+});
+
+test("hiding the page or pagehide stops every track and sends the user to the paste field", async () => {
+  mocks.list = listWith(kit("active", 0));
+  const hidden = vi.spyOn(document, "visibilityState", "get");
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
+  await waitFor(() => {
+    expect(camera.workers[0]?.posted.length).toBeGreaterThan(0);
+  });
+  hidden.mockReturnValue("hidden");
+  document.dispatchEvent(new Event("visibilitychange"));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "招待コードを貼り付けてください",
+  );
+  expect(camera.allStopped()).toBe(true);
+  expect(camera.workers[0]?.terminated).toBe(1);
+  expect(screen.queryByLabelText("カメラの映像")).toBeNull();
+  hidden.mockRestore();
+
+  // pagehide（ページを離れる・ロック）も同じ。
+  await fireEvent.click(screen.getByRole("button", { name: "QR を読み取る" }));
+  await waitFor(() => {
+    expect(camera.workers[1]?.posted.length).toBeGreaterThan(0);
+  });
+  window.dispatchEvent(new Event("pagehide"));
+  await waitFor(() => {
+    expect(camera.workers[1]?.terminated).toBe(1);
+  });
+  expect(camera.allStopped()).toBe(true);
+});

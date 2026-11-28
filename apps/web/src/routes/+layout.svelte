@@ -7,7 +7,7 @@
   import { onMount } from "svelte";
   import { page } from "$app/state";
   import { afterNavigate, goto } from "$app/navigation";
-  import { resolve } from "$app/paths";
+  import { asset, resolve } from "$app/paths";
   import { APP_NAME } from "#lib";
   // oxlint-disable-next-line import/no-unassigned-import -- 共通の CSS（副作用だけの読み込み）
   import "../lib/ui/app.css";
@@ -20,6 +20,8 @@
   import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
   import { jobProtocol } from "../lib/ui/runtime.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
+  import Icon from "../lib/ui/components/Icon.svelte";
+  import type { IconName } from "../lib/ui/icons.ts";
   import { unsupportedReason } from "../lib/platform/requirements.ts";
   import type { LayoutProps } from "./$types";
 
@@ -40,12 +42,24 @@
     if (to !== null) void approvalWatcher?.recordConfirmation(to.url);
   });
 
-  const links = [
-    { href: "/", label: "ホーム" },
-    { href: "/devices", label: "端末" },
-    { href: "/clients", label: "クライアント" },
-    { href: "/connect", label: "接続" },
-  ] as const;
+  // 下のタブ（広い画面では左のメニュー）。`match` はそのタブの下にある画面。
+  const tabs = [
+    { href: "/", label: "ホーム", icon: "home", match: ["/"] },
+    { href: "/clients", label: "アプリ", icon: "apps", match: ["/clients", "/connect"] },
+    { href: "/history", label: "履歴", icon: "clock", match: ["/history"] },
+    { href: "/devices", label: "端末", icon: "phone", match: ["/devices"] },
+    { href: "/settings", label: "設定", icon: "gear", match: ["/settings", "/diagnostics"] },
+  ] as const satisfies readonly {
+    href: string;
+    label: string;
+    icon: IconName;
+    match: readonly string[];
+  }[];
+  // 確認ページは、一つの判断に集中する画面なので、メニューを出さない。
+  const focused = $derived(page.url.pathname === "/confirm");
+  const onTab = $derived(
+    tabs.some(({ match }) => match.some((path) => path === page.url.pathname)),
+  );
 
   // 復旧ページは自分で IndexedDB とロックを扱うので、そこでは起動しない（出たあとに起動する）。
   $effect(() => {
@@ -131,25 +145,39 @@
 {:else}
   <div class="shell">
     <header>
-      <a class="brand" href={resolve("/")}>{APP_NAME}</a>
-      {#if app.phase === "ready"}
-        <nav aria-label="メインメニュー">
-          {#each links as link (link.href)}
-            <a
-              href={resolve(link.href)}
-              aria-current={page.url.pathname === link.href ? "page" : undefined}
-            >
-              {link.label}
-            </a>
-          {/each}
-        </nav>
-      {/if}
+      <a class="brand" href={resolve("/")}>
+        <img src={asset("favicon.svg")} alt="" width="30" height="30" />
+        {APP_NAME}
+      </a>
     </header>
-    {#if approvalBanner !== undefined && links.some(({ href }) => href === page.url.pathname)}
-      <p class="notice">
-        <a href={resolve(`/confirm?${approvalBanner.query}`)}>承認待ち {approvalBanner.count} 件</a>
-      </p>
+    <div class="body">
+      {#if approvalBanner !== undefined && onTab}
+        <a
+          class="banner"
+          href={resolve(`/confirm?${approvalBanner.query}`)}
+          aria-label={`承認待ち ${approvalBanner.count} 件`}
+        >
+          <Icon name="lock" size="l" />
+          <span>
+            <b>承認待ち {approvalBanner.count} 件</b>
+            <span>タップして、内容を確かめてください</span>
+          </span>
+        </a>
+      {/if}
+      {@render children()}
+    </div>
+    {#if app.phase === "ready" && !focused}
+      <nav class="tabbar" aria-label="メインメニュー">
+        {#each tabs as tab (tab.href)}
+          <a
+            href={resolve(tab.href)}
+            aria-current={tab.match.some((path) => path === page.url.pathname) ? "page" : undefined}
+          >
+            <Icon name={tab.icon} />
+            {tab.label}
+          </a>
+        {/each}
+      </nav>
     {/if}
-    {@render children()}
   </div>
 {/if}

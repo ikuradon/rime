@@ -166,7 +166,7 @@ test("the displayed countdown follows the corrected clock and disables expired d
   mocks.outcome.mockResolvedValue(wait);
   let now = deadline - 1;
   await setup(undefined, () => now);
-  expect(await screen.findByText("あと 1 秒で受付が終わります。")).toBeTruthy();
+  expect(await screen.findByText("あと 1 秒")).toBeTruthy();
   now = deadline;
   expect(
     await screen.findByText(

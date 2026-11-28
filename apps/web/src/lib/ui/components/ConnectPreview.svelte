@@ -8,7 +8,8 @@
 </script>
 
 <div class="notice">
-  <p>クライアント: <UnverifiedClient meta={info.meta} client={info.client} /></p>
+  <p>クライアント:</p>
+  <UnverifiedClient meta={info.meta} client={info.client} />
   <p class="muted">Relay: {info.relays.join("、")}</p>
   <p>求めている内容（自己申告）: <strong>{describeRequested(info.requested)}</strong></p>
   <p>許す権限を選んで承認してください。初めは公開鍵を教えることだけです。</p>

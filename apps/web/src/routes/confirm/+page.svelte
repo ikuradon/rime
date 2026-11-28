@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- 確認ページの配線の入口。判断・表示の部品の import がある
   import { onMount } from "svelte";
   import { page } from "$app/state";
   import { resolve } from "$app/paths";
@@ -6,6 +7,7 @@
   import { ConfirmController, type ConfirmState, type OutcomeState } from "../../lib/ui/confirm.ts";
   import { openApprovalMailbox } from "../../lib/ui/confirm-mailbox.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
+  import Countdown from "../../lib/ui/components/Countdown.svelte";
   import SharedConfirmation from "../../lib/ui/components/SharedConfirmation.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import {
@@ -104,7 +106,7 @@
     <p class="notice">この端末は登録されていないか、失効しています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>
   {:else if view.phase === "waiting"}
-    <p class="muted" role="timer">あと {left} 秒で受付が終わります。</p>
+    <Countdown remaining={left} />
     <p role="status">この端末で確認が始まるのを待っています。</p>
     <p class="muted">確認のやり直しには最大 30 秒ほどかかることがあります。</p>
     {#if hasOtherDevice}
@@ -112,7 +114,7 @@
     {/if}
   {:else if view.phase === "ready" || view.phase === "submitted" || view.phase === "accepted"}
     {@const request = view.request}
-    <p class="muted" role="timer">あと {left} 秒で受付が終わります。</p>
+    <Countdown remaining={left} />
     {#if view.phase === "ready" && view.again}
       <p class="warning" role="status">
         端末が確認をやり直しました。もう一度、内容を確かめて判断してください。
@@ -127,7 +129,7 @@
         <p class="muted">サイト: {request.request.metadata.url}</p>
       {/if}
       <p class="muted">クライアントの鍵:</p>
-      <p class="mono">{request.client}</p>
+      <p class="keybox">{request.client}</p>
       <p>
         クライアントが求めている内容:
         <strong>

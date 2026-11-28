@@ -17,6 +17,7 @@
     kitGraceEnded,
     kitGraceMessage,
     knownShareLoad,
+    MAX_BROWSERS_NOTE,
     MAX_KNOWN_SHARES,
     STATE_LABELS,
   } from "../../lib/ui/devices.ts";
@@ -260,6 +261,7 @@
 
 <main>
   <h1>端末</h1>
+  <p class="lead">あなたの署名を受け持つ端末です。{MAX_BROWSERS_NOTE}</p>
 
   {#if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
@@ -366,6 +368,10 @@
 
     <section class="card">
       <h2>端末を追加する</h2>
+      <p class="warning">
+        <span class="note-title">心当たりのある端末だけ追加してください</span>
+        追加した端末は、あなたの署名の持ち分の一部を持ちます。知らない QR は読み取らないでください。
+      </p>
       <p class="muted">
         新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。
         復旧キットの場合は、キットのページで「最初のキットを作る・作り直す」を選んでコードを作り、ここで種類を「復旧キット」にしてください。
@@ -424,7 +430,11 @@
         <div class="actions">
           <button
             type="submit"
-            disabled={busy || kitJob !== undefined || invite.trim() === "" || load?.full === true}
+            disabled={busy ||
+              scanning ||
+              kitJob !== undefined ||
+              invite.trim() === "" ||
+              load?.full === true}
           >
             追加する
           </button>

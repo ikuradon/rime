@@ -130,6 +130,11 @@ function click(cdp, text) {
     `[...document.querySelectorAll("button")].find(b => !b.disabled && b.textContent.trim() === ${JSON.stringify(text)})?.click()`,
   );
 }
+function clickPrefix(cdp, text) {
+  return cdp.eval(
+    `[...document.querySelectorAll("button")].find(b => !b.disabled && b.textContent.trim().startsWith(${JSON.stringify(text)}))?.click()`,
+  );
+}
 function active(cdp) {
   return cdp.events
     .filter(({ method }) => method === "ServiceWorker.workerVersionUpdated")
@@ -344,7 +349,8 @@ try {
           'Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" }); document.dispatchEvent(new Event("visibilitychange")); true',
         );
       }
-      const accept = "つなぐ（このアプリの依頼はすべて毎回確認）";
+      // 接続の確認は、テンプレートのカードの「最小」を選んだまま（既定）押す。ボタンには付与の説明の小さな文字が続く。
+      const accept = "つなぐ（最小）";
       try {
         await until("the first form", () => pageText(viewing, accept), 15_000);
       } catch (error) {
@@ -363,7 +369,7 @@ try {
       assert.equal(row().state, "awaiting_approval");
       assert.equal(row().fence, 1);
       const t = performance.now();
-      await click(viewing, accept);
+      await clickPrefix(viewing, accept);
       await until("complete", () => pageText(viewing, "処理済み"), 18_000);
       assert.equal((await Promise.race([probeDone, sleep(15000).then(() => [-1])]))[0], 0);
       assert.equal(row().state, "completed");

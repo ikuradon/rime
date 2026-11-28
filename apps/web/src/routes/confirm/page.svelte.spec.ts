@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { FakeChannel, ids, pending } from "../../lib/ui/confirm-support.ts";
@@ -130,4 +130,15 @@ test("past the deadline it says the request is over", async () => {
   mocks.now = deadline + 1;
   render(Page);
   expect(await screen.findByText(/受付は終わりました/u)).toBeTruthy();
+});
+
+test("the remaining time is a bar plus 'あと N 秒' on the waiting and the deciding screens", async () => {
+  mocks.now = deadline - 90;
+  render(Page);
+  const waiting = await screen.findByRole("timer");
+  expect(within(waiting).getByText("あと 90 秒")).toBeTruthy();
+  expect(waiting.querySelector("progress")?.getAttribute("value")).toBe("90");
+  channel().emit(pending("a1"));
+  await screen.findByText("App");
+  expect(within(screen.getByRole("timer")).getByText("あと 90 秒")).toBeTruthy();
 });
