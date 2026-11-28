@@ -1,0 +1,42 @@
+/* oxlint-disable typescript/no-unsafe-argument, typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-member-access, typescript/strict-boolean-expressions -- apps/web に Node の型がないビルド後の検査スクリプト */
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const out = new URL("../build/", import.meta.url).pathname;
+const enabled = process.env.VITE_RIME_NOTIFICATION_PROBE === "1";
+const target = "/diagnostics?tap=1";
+const labels = [
+  "試験通知を出す",
+  "試験通知から開きました",
+  "Rime 通知テスト",
+  "タップすると通知の診断を開きます",
+  "rime-diagnostics-probe",
+  "probe-shown",
+  "probe-show-failed",
+];
+const files = readdirSync(out, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile() && /\.(?:m?js|html|json|webmanifest|map)$/u.test(entry.name))
+  .map((entry) => join(entry.parentPath, entry.name));
+const contents = new Map(files.map((path) => [path, readFileSync(path, "utf8")]));
+const worker = contents.get(join(out, "service-worker.js"));
+const page = contents.get(join(out, "index.html"));
+if (!worker || !page) throw new Error("check-notification-probe: build output is missing");
+
+if (enabled) {
+  const browser = [...contents].filter(([path]) => path.endsWith(".js") && path.includes("/_app/"));
+  for (const marker of [...labels, target]) {
+    if (!browser.some(([, body]) => body.includes(marker)))
+      throw new Error(`check-notification-probe: probe page is missing ${marker}`);
+  }
+  if (!worker.includes(target))
+    throw new Error("check-notification-probe: the worker has no probe destination");
+} else {
+  const markers = [...labels, target, "NotificationProbe"];
+  for (const [path, body] of contents) {
+    const marker = markers.find((value) => body.includes(value));
+    if (marker !== undefined)
+      throw new Error(`check-notification-probe: default build contains ${marker} in ${path}`);
+  }
+}
+// oxlint-disable-next-line eslint/no-console -- ビルドの検査結果
+console.log(`check-notification-probe: ok (${enabled ? "probe" : "default"} build)`);

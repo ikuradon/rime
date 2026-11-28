@@ -22,6 +22,7 @@ import { NotificationMailbox, notificationSettings } from "./notification-mailbo
 import { SharedMailbox } from "./shared-mailbox.ts";
 import { Tenure } from "./tenure.ts";
 import { either } from "./transport.ts";
+import type { LocalEvent, WorkerEvent } from "./diagnostics.ts";
 
 type JobPush = Extract<PushMessage, { type: "job" }>;
 const NOTIFICATION_LOOKUP_MS = 250;
@@ -55,6 +56,7 @@ interface SharedWorkerOptions {
   report?: WorkerDeps["report"];
   /** Value-free stage notifications for observability; never changes the flow. */
   stage?: StageNotifier;
+  diagnostic?(event: LocalEvent | WorkerEvent, job: string): void;
 }
 
 export class SharedWorker {
@@ -237,6 +239,7 @@ export class SharedWorker {
   }
 
   async resume(account: string, job: string): Promise<void> {
+    this.options.diagnostic?.("resume", job);
     await this.options.syncClock();
     await this.job(account, job);
   }
@@ -288,6 +291,7 @@ export class SharedWorker {
       }
       // oxlint-enable eslint/no-await-in-loop
     } catch (error) {
+      this.options.diagnostic?.("job-failed", job);
       this.options.report?.("approval.job", error);
     }
   }
@@ -360,6 +364,7 @@ export class SharedWorker {
         pendingAuthor: pending.author,
         ...row.selection,
       } as const;
+      this.options.diagnostic?.("decide", job);
       let reply = await log.appendApproval?.(snapshot, record);
       if (reply === undefined) throw new NoReply();
       if (reply.result === "behind") {
@@ -481,6 +486,14 @@ export class SharedWorker {
       session.jobs.api.origin,
     );
     if (changed) {
+      this.options.diagnostic?.(
+        pending === undefined
+          ? "pending-cleared"
+          : acceptedBy === undefined
+            ? "pending"
+            : "choice-accepted",
+        outcome.job_id,
+      );
       signal.throwIfAborted();
       await this.options.changed(account, outcome.job_id, signal);
     }

@@ -10,7 +10,7 @@
   },
   "scripts": {
     "dev": "vp dev",
-    "build": "vp build && node scripts/check-qr-worker.mjs && node scripts/generate-observability-files.mjs && node scripts/check-observability-bundle.mjs && node scripts/check-no-auto-sw.mjs",
+    "build": "vp build && node scripts/check-qr-worker.mjs && node scripts/generate-observability-files.mjs && node scripts/check-observability-bundle.mjs && node scripts/check-no-auto-sw.mjs && node scripts/check-notification-probe.mjs",
     "preview": "vp preview",
     "prepare": "svelte-kit sync || echo ''",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && tsc -p src/service-worker/tsconfig.json",

@@ -1,10 +1,14 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- minimal verified-account and SW fixtures */
 import type { JobOutcome } from "@rime/api-types";
 import { afterEach, expect, test, vi } from "vite-plus/test";
-import { SharedMailbox, type SharedApprovalRow } from "../worker/shared-mailbox.ts";
+import {
+  SHARED_APPROVAL_CHANNEL,
+  SharedMailbox,
+  type SharedApprovalRow,
+} from "../worker/shared-mailbox.ts";
 import { confirmUrl } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
-import { watchSharedApprovals } from "./shared-navigation.ts";
+import { listenForSharedChanges, watchSharedApprovals } from "./shared-navigation.ts";
 
 const account = "a".repeat(64);
 const device = "b".repeat(64);
@@ -26,6 +30,17 @@ function row(id = job, deadline = 2000, fence = 1): SharedApprovalRow {
   };
 }
 
+function sendHint(
+  transport: EventTarget | undefined,
+  { accountId = account, jobId = job, source = null as object | null, trusted = true } = {},
+): void {
+  const event = new MessageEvent("message", {
+    data: { type: "approval.changed", account: accountId, job: jobId },
+  });
+  Object.defineProperties(event, { isTrusted: { value: trusted }, source: { value: source } });
+  transport?.dispatchEvent(event);
+}
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- stub one browser and its verified account
 function setup() {
   vi.useFakeTimers();
@@ -39,6 +54,15 @@ function setup() {
     controller,
     getRegistration: () => Promise.resolve({ scope: `${origin}/`, active: controller }),
   });
+  const channels = new Map<string, EventTarget>();
+  class Channel extends EventTarget {
+    constructor(name: string) {
+      super();
+      channels.set(name, this);
+    }
+    close() {}
+  }
+  vi.stubGlobal("BroadcastChannel", Channel);
   vi.stubGlobal("document", doc);
   vi.stubGlobal("location", location);
   vi.stubGlobal("navigator", { serviceWorker });
@@ -66,17 +90,13 @@ function setup() {
     location.search = target.search;
   });
   const banner = vi.fn<(count: number, url: string | undefined) => void>();
-  const start = () =>
-    watchSharedApprovals(
-      {
-        accountId: account,
-        key: { publicKey: device },
-        rt: { db: {} },
-        api: { now: () => 1000, withSignal: () => ({ protocol: 2, request }) },
-      } as unknown as Account,
-      navigate,
-      banner,
-    );
+  const verified = {
+    accountId: account,
+    key: { publicKey: device },
+    rt: { db: {} },
+    api: { now: () => 1000, withSignal: () => ({ protocol: 2, request }) },
+  } as unknown as Account;
+  const start = () => watchSharedApprovals(verified, navigate, banner);
   const check = async () => {
     page.dispatchEvent(new Event("pageshow"));
     await vi.advanceTimersByTimeAsync(0);
@@ -91,8 +111,10 @@ function setup() {
     request,
     list,
     serviceWorker,
+    channels,
     controller,
     postMessage,
+    verified,
     setRows: (next: SharedApprovalRow[]) => {
       rows = next;
     },
@@ -185,28 +207,81 @@ test.each(["/confirm", "/recover", "/join", "/devices", "/diagnostics", "/connec
   },
 );
 
+test("a late approval offers a link without interrupting the clients editor", async () => {
+  const r = setup();
+  r.location.pathname = "/clients";
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row()]);
+  sendHint(r.channels.get(SHARED_APPROVAL_CHANNEL));
+  await vi.advanceTimersByTimeAsync(10);
+  expect(r.banner).toHaveBeenLastCalledWith(1, confirmUrl(account, job, 2000));
+  expect(r.navigate).not.toHaveBeenCalled();
+  stop();
+});
+
 test("approval.changed only wakes the check for a trusted message from the expected worker", async () => {
   const r = setup();
   r.setRows([]);
   const { stop } = r.start();
   await vi.advanceTimersByTimeAsync(0);
   r.list.mockClear();
-  const send = (source: object, accountId: string, isTrusted: boolean) => {
-    const event = Object.assign(new Event("message"), {
-      source,
-      data: { type: "approval.changed", account: accountId, job },
-    });
-    Object.defineProperty(event, "isTrusted", { value: isTrusted });
-    r.serviceWorker.dispatchEvent(event);
-  };
-  send(r.controller, account, false);
-  send(r.controller, "f".repeat(64), true);
-  send({}, account, true);
+  sendHint(r.serviceWorker, { source: r.controller, trusted: false });
+  sendHint(r.serviceWorker, { source: r.controller, accountId: "f".repeat(64) });
+  sendHint(r.serviceWorker, { source: {} });
   await vi.advanceTimersByTimeAsync(0);
   expect(r.list).not.toHaveBeenCalled();
   r.setRows([row()]);
-  send(r.controller, account, true);
+  sendHint(r.serviceWorker, { source: r.controller });
   await vi.advanceTimersByTimeAsync(0);
   expect(r.navigate).toHaveBeenCalledOnce();
+  stop();
+});
+
+test("a broadcast with empty origin wakes an idle foreground page for the same account", async () => {
+  const r = setup();
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row()]);
+  const channel = r.channels.get(SHARED_APPROVAL_CHANNEL);
+  sendHint(channel, { accountId: "f".repeat(64) });
+  sendHint(channel, { trusted: false });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.navigate).not.toHaveBeenCalled();
+  sendHint(channel);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(confirmUrl(account, job, 2000));
+  stop();
+});
+
+test("a direct hint and a broadcast for the same approval navigate only once", async () => {
+  const r = setup();
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row()]);
+  const channel = r.channels.get(SHARED_APPROVAL_CHANNEL);
+  sendHint(r.serviceWorker, { source: r.controller });
+  sendHint(channel);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(confirmUrl(account, job, 2000));
+  r.location.pathname = "/";
+  sendHint(channel);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(r.navigate).toHaveBeenCalledOnce();
+  stop();
+});
+
+test("an open confirmation ignores broadcasts for another job", () => {
+  const r = setup();
+  const refresh = vi.fn<() => void>();
+  const stop = listenForSharedChanges(r.verified, refresh, job);
+  const channel = r.channels.get(SHARED_APPROVAL_CHANNEL);
+  sendHint(channel, { jobId: "f".repeat(64) });
+  expect(refresh).not.toHaveBeenCalled();
+  sendHint(channel);
+  expect(refresh).toHaveBeenCalledOnce();
   stop();
 });

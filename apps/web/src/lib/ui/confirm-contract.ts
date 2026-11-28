@@ -83,6 +83,25 @@ export function confirmationTarget(path: unknown, origin: string): URL | null {
   }
 }
 
+/** 共有確認の表示先はジョブで決まる。URL の期限は outcome を読むための目印。 */
+export function sameSharedConfirmation(href: string, target: URL): boolean {
+  if (target.pathname !== CONFIRM_PATH) return false;
+  try {
+    const current = new URL(href);
+    if (current.origin !== target.origin || current.pathname !== CONFIRM_PATH) return false;
+    const shown = parseConfirmQuery(current.searchParams);
+    const requested = parseConfirmQuery(target.searchParams);
+    return (
+      shown !== null &&
+      requested !== null &&
+      shown.accountId === requested.accountId &&
+      shown.jobId === requested.jobId
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** ページと SW が使う全メッセージ。 */
 export type ApprovalMessage =
   /** ページ → SW: 保留中の要求の詳細を求める。 */

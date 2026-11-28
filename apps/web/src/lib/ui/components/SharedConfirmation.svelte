@@ -3,7 +3,7 @@
   import {
     approvalOutcome,
     currentForm,
-    fromApprovalWorker,
+    listenForSharedChanges,
     signatureExpired,
     wakeApproval,
   } from "../shared-navigation.ts";
@@ -36,6 +36,17 @@
   let peerWarningAccepted = $state(false);
   let submitting = $state(false);
   let failure = $state(false);
+  let now = $state(0);
+  const deadline = $derived(row?.deadline);
+  const remaining = $derived(deadline === undefined ? 0 : Math.max(0, deadline - now));
+
+  $effect(() => {
+    if (deadline === undefined) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") now = account.api.now();
+    }, 1000);
+    return () => clearInterval(timer);
+  });
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- one lifecycle owns the listeners, polling and cancellation
   $effect(() => {
@@ -67,6 +78,7 @@
         const current =
           saved !== undefined && currentForm(saved, outcome, account.api.now()) ? saved : undefined;
         if (current?.fence !== row?.fence) peerWarningAccepted = false;
+        now = account.api.now();
         row = current;
         delay = 5000;
       } catch {
@@ -80,24 +92,18 @@
           }, delay);
       }
     }
-    const changed = (event: MessageEvent<unknown>) => {
-      void fromApprovalWorker(event, ids.account)
-        .then((valid) => {
-          return valid ? refresh() : undefined;
-        })
-        .catch(() => {});
-    };
     const wake = () => {
+      now = account.api.now();
       void refresh();
     };
-    navigator.serviceWorker?.addEventListener("message", changed);
+    const stopChanges = listenForSharedChanges(account, wake, ids.job);
     document.addEventListener("visibilitychange", wake);
     window.addEventListener("pageshow", wake);
     wake();
     return () => {
       signal.abort();
       clearTimeout(timer);
-      navigator.serviceWorker?.removeEventListener("message", changed);
+      stopChanges();
       document.removeEventListener("visibilitychange", wake);
       window.removeEventListener("pageshow", wake);
     };
@@ -158,7 +164,12 @@
       <p class="mono">{row.display.peer}</p>
     {/if}
   </section>
-  {#if row.phase === "submitted"}
+  {#if remaining > 0}
+    <p class="muted" role="timer">あと {remaining} 秒で受付が終わります。</p>
+  {/if}
+  {#if remaining === 0 && row.phase === "ready"}
+    <p role="status">受付期限を過ぎました。要求の状態を確認しています。</p>
+  {:else if row.phase === "submitted"}
     <p role="status">判断を保存しました。共有の確認を待っています。</p>
   {:else if row.phase === "accepted"}
     <p role="status">{row.other ? "別の端末で受け付けました。" : "判断を受け付けました。"}</p>
@@ -205,7 +216,7 @@
       <button type="button" disabled={submitting} onclick={() => submit(always)}>今後自動</button>
     {/if}
   {/if}
-  {#if row.phase === "ready"}
+  {#if row.phase === "ready" && remaining > 0}
     <button
       type="button"
       class="danger"
@@ -214,7 +225,7 @@
     >
       拒否
     </button>
-  {:else}
+  {:else if row.phase !== "ready"}
     <p>処理が完了していない場合は、期限までにいずれかの端末で Rime を開いてください。</p>
   {/if}
   <p>依頼元が先に時間切れになった場合、承認後に依頼元で同じ操作を送り直してください。</p>

@@ -1,25 +1,70 @@
+<script module lang="ts">
+  declare const RIME_NOTIFICATION_PROBE: boolean;
+</script>
+
 <script lang="ts">
   import { onMount } from "svelte";
   import { Connection } from "../../lib/storage/connection.ts";
   import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
 
+  const probe = RIME_NOTIFICATION_PROBE ? import("./NotificationProbe.svelte") : undefined;
+
   let output = $state("");
   let status = $state("");
   let db: Connection | undefined;
+  let refreshId = 0;
+
+  function address(url: string): string {
+    const { origin, pathname } = new URL(url);
+    return origin + pathname;
+  }
+
+  async function workers(): Promise<string[]> {
+    const serviceWorker = navigator.serviceWorker;
+    try {
+      const registrations = await serviceWorker.getRegistrations();
+      const controller = serviceWorker.controller;
+      const lines = [
+        `controller ${controller === null ? "none" : address(controller.scriptURL)}`,
+        `registrations ${registrations.length}`,
+      ];
+      for (const registration of registrations) {
+        lines.push(
+          `scope ${address(registration.scope)} updateViaCache=${registration.updateViaCache}`,
+        );
+        for (const worker of [registration.active, registration.waiting, registration.installing]) {
+          if (worker === null) continue;
+          lines.push(
+            `  ${worker.state} ${address(worker.scriptURL)}${worker === controller ? " (controller)" : ""}`,
+          );
+        }
+      }
+      return lines;
+    } catch {
+      return ["registrations unavailable"];
+    }
+  }
 
   async function refresh(): Promise<void> {
     if (db === undefined) return;
+    const id = ++refreshId;
     try {
-      const events = await new WorkerDiagnostics(db).read();
-      output = events
-        .map(
-          ({ at, event, attempt, count }) =>
-            `${new Date(at).toISOString()} ${attempt} ${event}${count === undefined ? "" : ` ×${count}`}`,
-        )
-        .join("\n");
+      const [events, registration] = await Promise.all([
+        new WorkerDiagnostics(db).read(),
+        workers(),
+      ]);
+      if (id !== refreshId) return;
+      output = [
+        ...registration,
+        "",
+        ...events.map(
+          ({ at, event, attempt, job, count }) =>
+            `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}`,
+        ),
+      ].join("\n");
       status = events.length === 0 ? "この端末に記録はありません。" : "";
     } catch {
-      status = "この端末の記録を読めませんでした。";
+      if (id === refreshId) status = "この端末の記録を読めませんでした。";
     }
   }
 
@@ -36,7 +81,13 @@
     const connection = new Connection();
     db = connection;
     void refresh();
-    return () => connection.close();
+    navigator.serviceWorker.addEventListener("controllerchange", refresh);
+    return () => {
+      navigator.serviceWorker.removeEventListener("controllerchange", refresh);
+      db = undefined;
+      refreshId++;
+      connection.close();
+    };
   });
 </script>
 
@@ -45,6 +96,11 @@
 <main>
   <h1>通知の診断</h1>
   <p>この端末の通知と確認の記録（直近 128 件、UTC）</p>
+  {#if probe !== undefined}
+    {#await probe then { default: NotificationProbe }}
+      <NotificationProbe {refresh} />
+    {/await}
+  {/if}
   <div class="actions">
     <button type="button" onclick={refresh}>更新</button>
     <button type="button" onclick={copy} disabled={!output}>コピー</button>

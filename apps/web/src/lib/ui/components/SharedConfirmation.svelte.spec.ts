@@ -48,7 +48,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function setup(catchUp?: () => Promise<CatchUpResult>) {
+async function setup(catchUp?: () => Promise<CatchUpResult>, now = () => 1000) {
   const db = tab(freshFactory());
   const mailbox = new SharedMailbox(db);
   await mailbox.project(
@@ -74,7 +74,7 @@ async function setup(catchUp?: () => Promise<CatchUpResult>) {
     accountId,
     key: { publicKey: device },
     rt: { db },
-    api: { now: () => 1000 },
+    api: { now },
     log: { catchUp },
   } as unknown as Account;
   render(SharedConfirmation, { account, job });
@@ -160,4 +160,20 @@ test("submit refuses a choice when the server has replaced the fence since rende
   expect(mocks.outcome).toHaveBeenCalledTimes(2);
   expect((await mailbox.read({ account: accountId, device, job }))?.phase).toBe("ready");
   expect(mocks.wake).not.toHaveBeenCalled();
+});
+
+test("the displayed countdown follows the corrected clock and disables expired decisions", async () => {
+  mocks.outcome.mockResolvedValue(wait);
+  let now = deadline - 1;
+  await setup(undefined, () => now);
+  expect(await screen.findByText("あと 1 秒で受付が終わります。")).toBeTruthy();
+  now = deadline;
+  expect(
+    await screen.findByText(
+      "受付期限を過ぎました。要求の状態を確認しています。",
+      {},
+      { timeout: 2500 },
+    ),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button")).toBeNull();
 });

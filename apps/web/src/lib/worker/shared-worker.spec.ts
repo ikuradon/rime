@@ -16,6 +16,7 @@ import { freshFactory, hex, tab } from "../storage/test-support.ts";
 import { SharedLocks } from "./handoff-e2e-locks.ts";
 import { SharedMailbox, clearSharedMailboxIn } from "./shared-mailbox.ts";
 import { SharedWorker } from "./shared-worker.ts";
+import { approvalDelivery } from "./approval-delivery.ts";
 import { NotificationCleanup } from "./notification-cleanup.ts";
 import { NotificationMailbox, recordCleanup } from "./notification-mailbox.ts";
 import { jobLockName } from "../ui/confirm-contract.ts";
@@ -88,11 +89,14 @@ function rig() {
         pending: new Map(),
       } as unknown as PermissionSnapshot,
     });
-  const make = (notifier?: NotificationCleanup) =>
+  const make = (
+    notifier?: NotificationCleanup,
+    deliver: ReturnType<typeof approvalDelivery> = changed,
+  ) =>
     new SharedWorker({
       db,
       locks,
-      changed,
+      changed: deliver,
       report,
       stage,
       syncClock,
@@ -140,6 +144,71 @@ function rig() {
     },
   };
 }
+
+test("a stuck direct-delivery lookup leaves the approval notice and job lock available", async () => {
+  const r = rig();
+  const origin = "https://rime.example";
+  const postMessage = vi.fn<(hint: unknown) => void>();
+  const broadcast = vi.fn<(hint: unknown) => void>();
+  const local = vi.fn<(event: string) => void>();
+  const started = Promise.withResolvers<void>();
+  const lookup =
+    Promise.withResolvers<readonly { url: string; postMessage(hint: unknown): void }[]>();
+  const deliver = approvalDelivery(
+    {
+      matchAll: () => {
+        started.resolve();
+        return lookup.promise;
+      },
+    },
+    origin,
+    { postMessage: broadcast },
+    { local },
+  );
+  const work = r.make(undefined, deliver).push(push);
+  await started.promise;
+  expect(broadcast).toHaveBeenCalledExactlyOnceWith({ type: "approval.changed", account, job });
+  expect(r.locks.free).toBe(false);
+  await work;
+  expect(r.show.mock.calls[1]?.[0].options).toMatchObject({ requireInteraction: true });
+  expect(r.locks.free).toBe(true);
+  expect(local).toHaveBeenCalledWith("approval-message-failed", { job });
+  lookup.resolve([{ url: origin, postMessage }]);
+  await lookup.promise;
+  expect(postMessage).not.toHaveBeenCalled();
+});
+
+test("aborting the job releases a pending lookup and prevents direct delivery from late results", async () => {
+  const origin = "https://rime.example";
+  const postMessage = vi.fn<(hint: unknown) => void>();
+  const broadcast = vi.fn<(hint: unknown) => void>();
+  const local = vi.fn<(event: string) => void>();
+  const lookup =
+    Promise.withResolvers<readonly { url: string; postMessage(hint: unknown): void }[]>();
+  const signal = new AbortController();
+  const deliver = approvalDelivery(
+    { matchAll: () => lookup.promise },
+    origin,
+    { postMessage: broadcast },
+    { local },
+  );
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const failure = vi.fn<(error: unknown) => void>();
+    const delivery = deliver(account, job, signal.signal).catch(failure);
+    expect(broadcast).toHaveBeenCalledOnce();
+    signal.abort();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failure).toHaveBeenCalledWith(expect.objectContaining({ name: "AbortError" }));
+    await delivery;
+    lookup.resolve([{ url: origin, postMessage }]);
+    await lookup.promise;
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(local).not.toHaveBeenCalledWith("approval-message-failed", { job });
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 test("R2: a previously projected wait still gets an approval notice, only once after dismissal", async () => {
   const r = rig();

@@ -11,6 +11,7 @@ import { clearNotificationMailboxIn, recordCleanup } from "./notification-mailbo
 
 const storeName = STORES.approvalMailbox;
 const prefix = "shared";
+export const SHARED_APPROVAL_CHANNEL = "rime-shared-approval";
 
 export interface SharedApprovalRow {
   account: string;

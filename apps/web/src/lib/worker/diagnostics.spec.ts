@@ -66,3 +66,24 @@ test("repeated renewals keep the earlier milestones and occupy one row per attem
     connection.close();
   }
 });
+
+test("local rows preserve the push receipt time and allow a job ID without copying input fields", async () => {
+  const connection = tab(freshFactory());
+  try {
+    const logger = new WorkerDiagnostics(connection);
+    const job = "a".repeat(64);
+    const attempt = crypto.randomUUID();
+    const at = 23;
+    const record = logger.local.bind(logger);
+    Reflect.apply(record, logger, ["push-received", { at, job, attempt, secret: "omit me" }]);
+    Reflect.apply(record, logger, ["unrecognized event", { at, job, attempt }]);
+    logger.local("claim", { job: "invalid ID", attempt, at });
+    await logger.flush();
+    expect(await logger.read()).toEqual([
+      { event: "push-received", at, job, attempt },
+      { event: "claim", at, attempt },
+    ]);
+  } finally {
+    connection.close();
+  }
+});

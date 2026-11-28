@@ -3,7 +3,13 @@ import { Jobs } from "../signer/jobs.ts";
 import { current } from "../signer/ledger.ts";
 import { requestExpiredNotice } from "../signer/shared-proposal.ts";
 import { historyFromOutcome } from "../sync/shared-state.ts";
-import { SharedMailbox, sharedHint, type SharedApprovalRow } from "../worker/shared-mailbox.ts";
+import {
+  SHARED_APPROVAL_CHANNEL,
+  SharedMailbox,
+  sharedHint,
+  type SharedApprovalRow,
+} from "../worker/shared-mailbox.ts";
+import { WorkerDiagnostics } from "../worker/diagnostics.ts";
 import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 
@@ -13,6 +19,7 @@ const protectedRoutes = new Set([
   "recover",
   "join",
   "devices",
+  "clients",
   "diagnostics",
   "connect",
 ]);
@@ -38,18 +45,47 @@ export async function wakeApproval(hint: Hint): Promise<void> {
   }
 }
 
-export async function fromApprovalWorker(
-  event: MessageEvent<unknown>,
-  account: string,
-): Promise<boolean> {
-  const hint = sharedHint(event.data);
-  return (
-    event.isTrusted &&
-    event.source !== null &&
-    hint?.type === "approval.changed" &&
-    hint.account === account &&
-    event.source === (await expectedWorker())
-  );
+/** These hints wake a read. The mailbox and server outcome still govern the form. */
+export function listenForSharedChanges(
+  account: Account,
+  refresh: () => void,
+  job?: string,
+): () => void {
+  const diagnostics = new WorkerDiagnostics(account.rt.db);
+  const channel = new BroadcastChannel(SHARED_APPROVAL_CHANNEL);
+  const worker = navigator.serviceWorker;
+  let stopped = false;
+  const receive = async (event: MessageEvent<unknown>, broadcast: boolean): Promise<void> => {
+    const hint = sharedHint(event.data);
+    if (
+      hint?.type !== "approval.changed" ||
+      hint.account !== account.accountId ||
+      (job !== undefined && hint.job !== job)
+    )
+      return;
+    // BroadcastChannel already restricts delivery to the same origin and storage partition.
+    const valid =
+      event.isTrusted &&
+      (broadcast ||
+        (event.source !== null && event.source === (await expectedWorker().catch(() => null))));
+    if (stopped) return;
+    const transport = broadcast ? "approval-broadcast" : "approval-message";
+    diagnostics.local(`${transport}-${valid ? "received" : "ignored"}`, { job: hint.job });
+    if (valid) refresh();
+  };
+  const message = (event: MessageEvent<unknown>) => {
+    void receive(event, false);
+  };
+  const broadcast = (event: MessageEvent<unknown>) => {
+    void receive(event, true);
+  };
+  worker?.addEventListener("message", message);
+  channel.addEventListener("message", broadcast);
+  return () => {
+    stopped = true;
+    worker?.removeEventListener("message", message);
+    channel.close();
+  };
 }
 
 export function approvalOutcome(account: Account, job: string): Promise<JobOutcome> {
@@ -202,15 +238,12 @@ export function watchSharedApprovals(
   const wake = () => {
     void check(true);
   };
-  const changed = (event: MessageEvent<unknown>) => {
-    void fromApprovalWorker(event, accountId)
-      .then((valid) => (valid ? check(false) : undefined))
-      .catch(() => {});
-  };
+  const stopChanges = listenForSharedChanges(account, () => {
+    void check(false);
+  });
   document.addEventListener("visibilitychange", wake);
   globalThis.addEventListener("pageshow", wake);
   navigator.serviceWorker?.addEventListener("controllerchange", wake);
-  navigator.serviceWorker?.addEventListener("message", changed);
   void recordConfirmation(location);
   wake();
   function stop(): void {
@@ -219,7 +252,7 @@ export function watchSharedApprovals(
     document.removeEventListener("visibilitychange", wake);
     globalThis.removeEventListener("pageshow", wake);
     navigator.serviceWorker?.removeEventListener("controllerchange", wake);
-    navigator.serviceWorker?.removeEventListener("message", changed);
+    stopChanges();
   }
   return { stop, recordConfirmation };
 }
