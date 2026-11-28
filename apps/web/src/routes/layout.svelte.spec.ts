@@ -29,7 +29,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function stubFull(subscription: Record<string, unknown> = {}): void {
+function stubFull(
+  subscription: Record<string, unknown> = {},
+  manager: Record<string, unknown> = {},
+): void {
   vi.stubGlobal(
     "PushSubscription",
     Object.assign(function () {}, {
@@ -38,14 +41,9 @@ function stubFull(subscription: Record<string, unknown> = {}): void {
   );
   vi.stubGlobal(
     "PushManager",
-    class {
-      getSubscription(): null {
-        return null;
-      }
-      subscribe(): null {
-        return null;
-      }
-    },
+    Object.assign(function () {}, {
+      prototype: { getSubscription: () => null, subscribe: () => null, ...manager },
+    }),
   );
   vi.stubGlobal(
     "Notification",
@@ -105,6 +103,17 @@ test.each(["toJSON", "unsubscribe"])(
   "PushSubscription.%s が無ければ専用の画面で、起動も購読も登録も始めない",
   (method) => {
     stubFull({ [method]: undefined });
+    render(Layout, { children, params: {}, data: {} });
+    expect(screen.getByRole("heading").textContent).toBe("この iOS では使えません");
+    expect(init).not.toHaveBeenCalled();
+    expect(register).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["getSubscription", "subscribe"])(
+  "PushManager.%s が無ければ専用の画面で、起動も購読も登録も始めない",
+  (method) => {
+    stubFull({}, { [method]: undefined });
     render(Layout, { children, params: {}, data: {} });
     expect(screen.getByRole("heading").textContent).toBe("この iOS では使えません");
     expect(init).not.toHaveBeenCalled();
