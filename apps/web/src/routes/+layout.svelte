@@ -92,11 +92,14 @@
     else window.addEventListener("load", register, { once: true });
     const db = jobProtocol === 2 || RIME_NOTIFICATION_PROBE ? new Connection() : undefined;
     const diagnostics = db === undefined ? undefined : new WorkerDiagnostics(db);
-    const stop = listenForConfirmationNavigation(worker, window.location, (valid, job) => {
-      diagnostics?.local(
-        valid ? "click-page-received" : "click-page-ignored",
-        job === undefined ? {} : { job },
-      );
+    const stop = listenForConfirmationNavigation(worker, window.location, {
+      shared: jobProtocol === 2,
+      report: (valid, job) => {
+        diagnostics?.local(
+          valid ? "click-page-received" : "click-page-ignored",
+          job === undefined ? {} : { job },
+        );
+      },
     });
     if (jobProtocol === 2 || RIME_NOTIFICATION_PROBE) worker.startMessages?.();
     const clean = (): void => {

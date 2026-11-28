@@ -284,6 +284,22 @@ describe("service worker wiring", () => {
     expect(opened).toEqual([]);
   });
 
+  it("uses the existing shared confirmation when a notification has an earlier deadline", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    const target = `/confirm?account=${accountId}&job=${jobId}&deadline=9`;
+    const current = `https://rime.example/confirm?account=${accountId}&job=${jobId}&deadline=10`;
+    windows = ["https://rime.example/", current];
+    await Promise.all(
+      dispatch("notificationclick", {
+        notification: { close: () => {}, data: { url: target } },
+      }),
+    );
+    expect(focused).toEqual([current]);
+    expect(opened).toEqual([]);
+  });
+
   it("records shared push receipt and click entry even if the notification cannot be dismissed", async () => {
     vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
     vi.resetModules();

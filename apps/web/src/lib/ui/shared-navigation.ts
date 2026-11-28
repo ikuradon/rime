@@ -19,6 +19,7 @@ const protectedRoutes = new Set([
   "recover",
   "join",
   "devices",
+  "clients",
   "diagnostics",
   "connect",
 ]);

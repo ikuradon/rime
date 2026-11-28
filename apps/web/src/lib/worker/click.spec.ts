@@ -1,11 +1,15 @@
+// oxlint-disable eslint/max-lines -- exercise the worker and page sides with the same browser fixture
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { openNotificationTarget, type ClientsLike } from "./click.ts";
 import { confirmUrl } from "../ui/confirm-contract.ts";
 import { listenForConfirmationNavigation } from "../ui/confirm-navigation.ts";
 
 const origin = "https://rime.example";
-const path = confirmUrl("a".repeat(64), "b".repeat(64), 2000);
+const account = "a".repeat(64);
+const job = "b".repeat(64);
+const path = confirmUrl(account, job, 2000);
 const data = { type: "rime.navigate", url: path };
+const sharedClick = { shared: true, localTrace: () => {} };
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -37,20 +41,24 @@ function browserMessages() {
 function clients(
   urls: string[],
   href = `${origin}/`,
-  { focusFails = false, navigateWorks = false, messageFails = false } = {},
+  { focusFails = false, navigateWorks = false, messageFails = false, shared = false } = {},
 ) {
   const focused: string[] = [];
   const opened: string[] = [];
   const navigated: string[] = [];
   const browser = browserMessages();
   const assigned: string[] = [];
-  const stop = listenForConfirmationNavigation(browser.messages, {
-    origin,
-    href,
-    assign: (url) => {
-      assigned.push(String(url));
+  const stop = listenForConfirmationNavigation(
+    browser.messages,
+    {
+      origin,
+      href,
+      assign: (url) => {
+        assigned.push(String(url));
+      },
     },
-  });
+    { shared },
+  );
   return {
     focused,
     opened,
@@ -113,7 +121,10 @@ it("falls back to opening a shared confirmation if finding existing windows fail
   const env = clients([]);
   const trace = vi.fn<(event: string, count?: number) => void>();
   const matchAll = vi.fn<typeof env.api.matchAll>().mockRejectedValue(new Error("unavailable"));
-  await openNotificationTarget({ ...env.api, matchAll }, origin, { url: path }, undefined, trace);
+  await openNotificationTarget({ ...env.api, matchAll }, origin, { url: path }, undefined, {
+    shared: true,
+    localTrace: trace,
+  });
   expect(env.opened).toEqual([`${origin}${path}`]);
   expect(trace.mock.calls).toEqual([
     ["click-clients-failed"],
@@ -125,7 +136,7 @@ it("falls back to opening a shared confirmation if finding existing windows fail
 
 it("opens a shared confirmation when both navigation and messaging fail", async () => {
   const env = clients([`${origin}/devices`], undefined, { messageFails: true });
-  await openNotificationTarget(env.api, origin, { url: path }, undefined, () => {});
+  await openNotificationTarget(env.api, origin, { url: path }, undefined, sharedClick);
   expect(env.focused).toEqual([`${origin}/devices`]);
   expect(env.navigated).toEqual([`${origin}${path}`]);
   expect(env.opened).toEqual([`${origin}${path}`]);
@@ -135,7 +146,7 @@ it("opens a shared confirmation when both navigation and messaging fail", async 
 
 it("uses a successful navigation hint when the shared client cannot navigate", async () => {
   const env = clients([`${origin}/devices`]);
-  await openNotificationTarget(env.api, origin, { url: path }, undefined, () => {});
+  await openNotificationTarget(env.api, origin, { url: path }, undefined, sharedClick);
   expect(env.navigated).toEqual([`${origin}${path}`]);
   expect(env.assigned).toEqual([`${origin}${path}`]);
   expect(env.opened).toEqual([]);
@@ -149,7 +160,7 @@ it("reuses a shared client when focus fails but navigation succeeds", async () =
     messageFails: true,
   });
   const trace = vi.fn<(event: string) => void>();
-  await openNotificationTarget(env.api, origin, { url: path }, trace, () => {});
+  await openNotificationTarget(env.api, origin, { url: path }, trace, sharedClick);
   expect(env.navigated).toEqual([`${origin}${path}`]);
   expect(env.opened).toEqual([]);
   expect(trace).toHaveBeenCalledWith("click-focus-failed");
@@ -162,13 +173,49 @@ it.each([path, "/"])(
   async (target) => {
     const href = `${origin}${target}`;
     const env = clients([href], href, { focusFails: true, messageFails: true });
-    await openNotificationTarget(env.api, origin, { url: target }, undefined, () => {});
+    await openNotificationTarget(env.api, origin, { url: target }, undefined, sharedClick);
     expect(env.focused).toEqual([href]);
     expect(env.navigated).toEqual([]);
     expect(env.opened).toEqual([]);
     env.stop();
   },
 );
+
+it.each([false, true])(
+  "reuses the same shared job with a newer deadline even if delivering the hint fails (%s)",
+  async (messageFails) => {
+    const current = `https://RIME.EXAMPLE:443/confirm?deadline=3000&job=${job}&account=${account}#form`;
+    const env = clients([`${origin}/devices`, current], current, { shared: true, messageFails });
+    await openNotificationTarget(env.api, origin, { url: path }, undefined, sharedClick);
+    expect(env.focused).toEqual([current]);
+    expect(env.navigated).toEqual([]);
+    expect(env.assigned).toEqual([]);
+    expect(env.opened).toEqual([]);
+    env.stop();
+  },
+);
+
+it.each([confirmUrl("c".repeat(64), job, 3000), confirmUrl(account, "c".repeat(64), 3000)])(
+  "still navigates a shared page displaying another account or job (%s)",
+  async (current) => {
+    const href = `${origin}${current}`;
+    const env = clients([href], href, { shared: true });
+    await openNotificationTarget(env.api, origin, { url: path }, undefined, sharedClick);
+    expect(env.navigated).toEqual([`${origin}${path}`]);
+    expect(env.assigned).toEqual([`${origin}${path}`]);
+    expect(env.opened).toEqual([]);
+    env.stop();
+  },
+);
+
+it("legacy keeps using the full URL to match an existing confirmation", async () => {
+  const current = `${origin}${confirmUrl(account, job, 3000)}`;
+  const env = clients([current], current);
+  await openNotificationTarget(env.api, origin, { url: path });
+  expect(env.navigated).toEqual([`${origin}${path}`]);
+  expect(env.assigned).toEqual([`${origin}${path}`]);
+  env.stop();
+});
 
 it("allows only the fixed probe target in a probe build on both sides", async () => {
   vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);

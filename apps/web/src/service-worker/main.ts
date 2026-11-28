@@ -11,6 +11,7 @@ import {
   parseConfirmQuery,
 } from "../lib/ui/confirm-contract.ts";
 import { openNotificationTarget } from "../lib/worker/click.ts";
+import { approvalDelivery } from "../lib/worker/approval-delivery.ts";
 import { PushHandler } from "../lib/worker/handler.ts";
 import { CLEANUP_NOTIFICATIONS, NotificationCleanup } from "../lib/worker/notification-cleanup.ts";
 import { ServerClock } from "../lib/worker/clock.ts";
@@ -93,39 +94,7 @@ export function start(): void {
           notifier,
           syncClock: syncClock(self.location.origin, clock),
           open: openSharedSession(self.location.origin, clock, sharedStage),
-          changed: async (account, job, signal) => {
-            const hint = { type: "approval.changed", account, job };
-            signal.throwIfAborted();
-            try {
-              // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel is same-origin
-              sharedChannel?.postMessage(hint);
-              diagnostics.local("approval-broadcast-ok", { job });
-            } catch {
-              diagnostics.local("approval-broadcast-failed", { job });
-            }
-            try {
-              const clients = await self.clients.matchAll({
-                type: "window",
-                includeUncontrolled: true,
-              });
-              signal.throwIfAborted();
-              const local = clients.filter(
-                (client) => new URL(client.url).origin === self.location.origin,
-              );
-              diagnostics.local("approval-message-clients", { job, count: local.length });
-              for (const client of local) {
-                try {
-                  // oxlint-disable-next-line unicorn/require-post-message-target-origin -- same-origin WindowClient
-                  client.postMessage(hint);
-                  diagnostics.local("approval-message-ok", { job });
-                } catch {
-                  diagnostics.local("approval-message-failed", { job });
-                }
-              }
-            } catch {
-              diagnostics.local("approval-message-failed", { job });
-            }
-          },
+          changed: approvalDelivery(self.clients, self.location.origin, sharedChannel, diagnostics),
           report: (where, error) => {
             console.warn("rime sw", where, error instanceof Error ? error.name : "error");
             observer.report(where, error);
@@ -270,15 +239,18 @@ export function start(): void {
           (step) => {
             diagnostics.record(step, attempt);
           },
-          local
-            ? (step, count) => {
+          {
+            shared: shared !== undefined,
+            ...(local && {
+              localTrace: (step, count) => {
                 diagnostics.local(step, {
                   attempt,
                   ...(query === null ? {} : { job: query.jobId }),
                   ...(count === undefined ? {} : { count }),
                 });
-              }
-            : undefined,
+              },
+            }),
+          },
         )
           .catch(() => {
             diagnostics.record("click-failed", attempt);

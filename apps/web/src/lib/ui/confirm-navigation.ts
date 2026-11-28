@@ -1,4 +1,9 @@
-import { CONFIRM_NAVIGATION, confirmationTarget, parseConfirmQuery } from "./confirm-contract.ts";
+import {
+  CONFIRM_NAVIGATION,
+  confirmationTarget,
+  parseConfirmQuery,
+  sameSharedConfirmation,
+} from "./confirm-contract.ts";
 import { probeTarget } from "../worker/notification-probe.ts";
 
 declare const RIME_NOTIFICATION_PROBE: boolean;
@@ -12,22 +17,30 @@ interface NavigationWorkerContainer extends Pick<
   ): Promise<Pick<ServiceWorkerRegistration, "scope" | "active"> | undefined>;
 }
 
+interface ConfirmationNavigationOptions {
+  shared?: boolean;
+  report?: (valid: boolean, job: string | undefined) => void;
+}
+
+async function expectedWorker(
+  serviceWorker: NavigationWorkerContainer,
+  scope: string,
+): Promise<ServiceWorker | null> {
+  if (serviceWorker.controller !== null) return serviceWorker.controller;
+  const registration = await serviceWorker.getRegistration(scope).catch(() => null);
+  // 照会中に制御が始まったら、その時点の controller を優先する。
+  return serviceWorker.controller ?? (registration?.scope === scope ? registration.active : null);
+}
+
 /** アプリの起動中に確認の通知をタップしたときの遷移を受け取る。 */
 export function listenForConfirmationNavigation(
   serviceWorker: NavigationWorkerContainer,
   location: Pick<Location, "origin" | "href" | "assign">,
-  report?: (valid: boolean, job: string | undefined) => void,
+  { shared = false, report }: ConfirmationNavigationOptions = {},
 ): () => void {
   const scope = `${location.origin}/`;
   const script = `${scope}service-worker.js`;
   let stopped = false;
-
-  async function expectedWorker(): Promise<ServiceWorker | null> {
-    if (serviceWorker.controller !== null) return serviceWorker.controller;
-    const registration = await serviceWorker.getRegistration(scope).catch(() => null);
-    // 照会中に制御が始まったら、その時点の controller を優先する。
-    return serviceWorker.controller ?? (registration?.scope === scope ? registration.active : null);
-  }
 
   async function navigate(event: MessageEvent<unknown>): Promise<void> {
     const { data, source, isTrusted } = event;
@@ -46,11 +59,16 @@ export function listenForConfirmationNavigation(
       confirmationTarget(data.url, location.origin) ??
       (RIME_NOTIFICATION_PROBE ? probeTarget(data.url, location.origin) : null);
     if (target === null) return;
-    const worker = await expectedWorker();
+    const worker = await expectedWorker(serviceWorker, scope);
     if (stopped) return;
     const valid = worker === source && worker.scriptURL === script;
     report?.(valid, parseConfirmQuery(target.searchParams)?.jobId);
-    if (valid && location.href !== target.href) location.assign(target.href);
+    if (
+      valid &&
+      location.href !== target.href &&
+      !(shared && sameSharedConfirmation(location.href, target))
+    )
+      location.assign(target.href);
   }
 
   const receive = (event: MessageEvent<unknown>): void => {

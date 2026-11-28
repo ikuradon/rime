@@ -207,6 +207,20 @@ test.each(["/confirm", "/recover", "/join", "/devices", "/diagnostics", "/connec
   },
 );
 
+test("a late approval offers a link without interrupting the clients editor", async () => {
+  const r = setup();
+  r.location.pathname = "/clients";
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row()]);
+  sendHint(r.channels.get(SHARED_APPROVAL_CHANNEL));
+  await vi.advanceTimersByTimeAsync(10);
+  expect(r.banner).toHaveBeenLastCalledWith(1, confirmUrl(account, job, 2000));
+  expect(r.navigate).not.toHaveBeenCalled();
+  stop();
+});
+
 test("approval.changed only wakes the check for a trusted message from the expected worker", async () => {
   const r = setup();
   r.setRows([]);

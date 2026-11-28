@@ -1,4 +1,8 @@
-import { CONFIRM_NAVIGATION, confirmationTarget } from "../ui/confirm-contract.ts";
+import {
+  CONFIRM_NAVIGATION,
+  confirmationTarget,
+  sameSharedConfirmation,
+} from "../ui/confirm-contract.ts";
 
 import type { LocalEvent, WorkerEvent } from "./diagnostics.ts";
 import { probeTarget } from "./notification-probe.ts";
@@ -27,7 +31,10 @@ export async function openNotificationTarget(
   origin: string,
   data: unknown,
   trace: (event: WorkerEvent) => void = () => {},
-  localTrace?: (event: LocalEvent, count?: number) => void,
+  {
+    shared = false,
+    localTrace,
+  }: { shared?: boolean; localTrace?: (event: LocalEvent, count?: number) => void } = {},
 ): Promise<void> {
   if (data === null || typeof data !== "object" || !("url" in data)) {
     trace("click-invalid");
@@ -69,7 +76,11 @@ export async function openNotificationTarget(
       return false;
     }
   };
-  const same = local.find((client) => client.url.split("#")[0] === target.href);
+  const same = local.find(
+    (client) =>
+      client.url.split("#")[0] === target.href ||
+      (shared && sameSharedConfirmation(client.url, target)),
+  );
   const existing = same ?? (home ? undefined : local[0]);
   if (existing === undefined) {
     trace((await openTarget()) ? "click-done" : "click-failed");
