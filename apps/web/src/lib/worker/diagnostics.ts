@@ -1,6 +1,8 @@
 import { onSuccess, transact, type DbSource } from "../storage/db.ts";
 import { STORES } from "../storage/schema.ts";
 
+declare const RIME_NOTIFICATION_PROBE: boolean;
+
 const events = [
   "push",
   "resume",
@@ -58,10 +60,8 @@ const localEvents = [
   "approval-broadcast-ignored",
   "click-page-received",
   "click-page-ignored",
-  "probe-shown",
-  "probe-show-failed",
 ] as const;
-export type LocalEvent = (typeof localEvents)[number];
+export type LocalEvent = (typeof localEvents)[number] | "probe-shown" | "probe-show-failed";
 export type Diagnostic = {
   at: number;
   event: WorkerEvent | LocalEvent;
@@ -90,7 +90,14 @@ export class WorkerDiagnostics {
     details: { attempt?: string; job?: string; count?: number; at?: number } = {},
   ): void {
     const { attempt = crypto.randomUUID(), at = Date.now(), job, count } = details;
-    if (!knownEvents.has(event) || typeof attempt !== "string" || !uuid.test(attempt)) return;
+    const probeEvent =
+      RIME_NOTIFICATION_PROBE && (event === "probe-shown" || event === "probe-show-failed");
+    if (
+      (!probeEvent && !knownEvents.has(event)) ||
+      typeof attempt !== "string" ||
+      !uuid.test(attempt)
+    )
+      return;
     this.enqueue({
       at,
       event,

@@ -62,11 +62,11 @@ export function listenForSharedChanges(
       (job !== undefined && hint.job !== job)
     )
       return;
+    // BroadcastChannel already restricts delivery to the same origin and storage partition.
     const valid =
       event.isTrusted &&
-      (broadcast
-        ? event.origin === location.origin
-        : event.source !== null && event.source === (await expectedWorker().catch(() => null)));
+      (broadcast ||
+        (event.source !== null && event.source === (await expectedWorker().catch(() => null))));
     if (stopped) return;
     const transport = broadcast ? "approval-broadcast" : "approval-message";
     diagnostics.local(`${transport}-${valid ? "received" : "ignored"}`, { job: hint.job });

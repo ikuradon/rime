@@ -3,6 +3,8 @@ import { CONFIRM_NAVIGATION, confirmationTarget } from "../ui/confirm-contract.t
 import type { LocalEvent, WorkerEvent } from "./diagnostics.ts";
 import { probeTarget } from "./notification-probe.ts";
 
+declare const RIME_NOTIFICATION_PROBE: boolean;
+
 interface WindowLike {
   readonly url: string;
   focus(): Promise<unknown>;
@@ -34,7 +36,8 @@ export async function openNotificationTarget(
   const home = data.url === "/";
   const target = home
     ? new URL("/", origin)
-    : (confirmationTarget(data.url, origin) ?? probeTarget(data.url, origin));
+    : (confirmationTarget(data.url, origin) ??
+      (RIME_NOTIFICATION_PROBE ? probeTarget(data.url, origin) : null));
   if (target === null) {
     trace("click-invalid");
     return;
@@ -82,9 +85,7 @@ export async function openNotificationTarget(
     trace("click-focus-failed");
   }
   if (home) {
-    trace(
-      focused || (localTrace !== undefined && (await openTarget())) ? "click-done" : "click-failed",
-    );
+    trace(focused ? "click-done" : "click-failed");
     return;
   }
   let recipient = existing;
@@ -104,12 +105,6 @@ export async function openNotificationTarget(
       // navigate が失敗しても、アプリ側の受信処理に任せる。
     }
   }
-  // Try the native fallback before sending a page navigation hint, to avoid double navigation.
-  const fallback = localTrace !== undefined && (!focused || !atTarget);
-  if (fallback && (await openTarget())) {
-    trace("click-done");
-    return;
-  }
   // Client の URL が一致していても、アプリ内ですでに別の画面に進んでいる場合がある。
   trace("click-message");
   try {
@@ -120,6 +115,6 @@ export async function openNotificationTarget(
   } catch (error) {
     localTrace?.("click-message-failed");
     if (localTrace === undefined) throw error;
-    trace(!fallback && (await openTarget()) ? "click-done" : "click-failed");
+    trace(atTarget || (await openTarget()) ? "click-done" : "click-failed");
   }
 }

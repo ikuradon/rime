@@ -1,3 +1,7 @@
+<script module lang="ts">
+  declare const RIME_NOTIFICATION_PROBE: boolean;
+</script>
+
 <script lang="ts">
   // oxlint-disable import/max-dependencies -- 画面の配線の入口。観測（既定のビルドでは何もしない）と機能の検査の import がある
   import { onMount } from "svelte";
@@ -15,7 +19,6 @@
   import { Connection } from "../lib/storage/connection.ts";
   import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
   import { jobProtocol } from "../lib/ui/runtime.ts";
-  import { probeEnabled } from "../lib/worker/notification-probe.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
   import { unsupportedReason } from "../lib/platform/requirements.ts";
   import type { LayoutProps } from "./$types";
@@ -87,7 +90,7 @@
     };
     if (document.readyState === "complete") register();
     else window.addEventListener("load", register, { once: true });
-    const db = jobProtocol === 2 || probeEnabled ? new Connection() : undefined;
+    const db = jobProtocol === 2 || RIME_NOTIFICATION_PROBE ? new Connection() : undefined;
     const diagnostics = db === undefined ? undefined : new WorkerDiagnostics(db);
     const stop = listenForConfirmationNavigation(worker, window.location, (valid, job) => {
       diagnostics?.local(
@@ -95,7 +98,7 @@
         job === undefined ? {} : { job },
       );
     });
-    if (jobProtocol === 2 || probeEnabled) worker.startMessages?.();
+    if (jobProtocol === 2 || RIME_NOTIFICATION_PROBE) worker.startMessages?.();
     const clean = (): void => {
       if (document.visibilityState === "visible") {
         // oxlint-disable-next-line unicorn/require-post-message-target-origin -- アプリを制御する SW

@@ -66,6 +66,7 @@ export default defineConfig(({ command }) => ({
     RIME_KIT_ORIGIN: JSON.stringify(kitOrigin),
     RIME_OBS_BUILD: JSON.stringify(observability.enabled),
     RIME_OBS_DSN: JSON.stringify(observability.dsn),
+    RIME_NOTIFICATION_PROBE: JSON.stringify(process.env["VITE_RIME_NOTIFICATION_PROBE"] === "1"),
   },
   server: {
     port: 5173,

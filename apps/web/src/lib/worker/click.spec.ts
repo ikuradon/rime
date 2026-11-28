@@ -1,11 +1,13 @@
-import { expect, it, vi } from "vite-plus/test";
-import { openNotificationTarget } from "./click.ts";
+import { afterEach, expect, it, vi } from "vite-plus/test";
+import { openNotificationTarget, type ClientsLike } from "./click.ts";
 import { confirmUrl } from "../ui/confirm-contract.ts";
 import { listenForConfirmationNavigation } from "../ui/confirm-navigation.ts";
 
 const origin = "https://rime.example";
 const path = confirmUrl("a".repeat(64), "b".repeat(64), 2000);
 const data = { type: "rime.navigate", url: path };
+
+afterEach(() => vi.unstubAllGlobals());
 
 function appWorker(scriptURL = `${origin}/service-worker.js`): ServiceWorker {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- identity and scriptURL are all the listener reads
@@ -31,7 +33,12 @@ function browserMessages() {
   return { messages, expected, registration, receive };
 }
 
-function clients(urls: string[], href = `${origin}/`) {
+// oxlint-disable-next-line eslint/max-lines-per-function -- a browser fixture with controllable failures
+function clients(
+  urls: string[],
+  href = `${origin}/`,
+  { focusFails = false, navigateWorks = false, messageFails = false } = {},
+) {
   const focused: string[] = [];
   const opened: string[] = [];
   const navigated: string[] = [];
@@ -54,20 +61,28 @@ function clients(urls: string[], href = `${origin}/`) {
     api: {
       matchAll: () =>
         Promise.resolve(
-          urls.map((url) => ({
-            url,
-            focus: () => {
-              focused.push(url);
-              return Promise.resolve();
-            },
-            navigate: (target: string) => {
-              navigated.push(target);
-              return Promise.reject(new Error("navigation unavailable"));
-            },
-            postMessage: (message: unknown) => {
-              browser.receive(message);
-            },
-          })),
+          urls.map((url) => {
+            const client: Awaited<ReturnType<ClientsLike["matchAll"]>>[number] = {
+              url,
+              focus: () => {
+                focused.push(url);
+                return focusFails
+                  ? Promise.reject(new Error("focus unavailable"))
+                  : Promise.resolve();
+              },
+              navigate: (target: string) => {
+                navigated.push(target);
+                return navigateWorks
+                  ? Promise.resolve({ ...client, url: target })
+                  : Promise.reject(new Error("navigation unavailable"));
+              },
+              postMessage: (message: unknown) => {
+                if (messageFails) throw new Error("message unavailable");
+                browser.receive(message);
+              },
+            };
+            return client;
+          }),
         ),
       openWindow: (url: string) => {
         opened.push(url);
@@ -108,8 +123,8 @@ it("falls back to opening a shared confirmation if finding existing windows fail
   env.stop();
 });
 
-it("falls back to opening a shared confirmation when the existing client cannot navigate", async () => {
-  const env = clients([`${origin}/devices`]);
+it("opens a shared confirmation when both navigation and messaging fail", async () => {
+  const env = clients([`${origin}/devices`], undefined, { messageFails: true });
   await openNotificationTarget(env.api, origin, { url: path }, undefined, () => {});
   expect(env.focused).toEqual([`${origin}/devices`]);
   expect(env.navigated).toEqual([`${origin}${path}`]);
@@ -118,6 +133,54 @@ it("falls back to opening a shared confirmation when the existing client cannot 
   env.stop();
 });
 
+it("uses a successful navigation hint when the shared client cannot navigate", async () => {
+  const env = clients([`${origin}/devices`]);
+  await openNotificationTarget(env.api, origin, { url: path }, undefined, () => {});
+  expect(env.navigated).toEqual([`${origin}${path}`]);
+  expect(env.assigned).toEqual([`${origin}${path}`]);
+  expect(env.opened).toEqual([]);
+  env.stop();
+});
+
+it("reuses a shared client when focus fails but navigation succeeds", async () => {
+  const env = clients([`${origin}/devices`], undefined, {
+    focusFails: true,
+    navigateWorks: true,
+    messageFails: true,
+  });
+  const trace = vi.fn<(event: string) => void>();
+  await openNotificationTarget(env.api, origin, { url: path }, trace, () => {});
+  expect(env.navigated).toEqual([`${origin}${path}`]);
+  expect(env.opened).toEqual([]);
+  expect(trace).toHaveBeenCalledWith("click-focus-failed");
+  expect(trace).toHaveBeenLastCalledWith("click-done");
+  env.stop();
+});
+
+it.each([path, "/"])(
+  "reuses a shared client already at %s even when focus fails",
+  async (target) => {
+    const href = `${origin}${target}`;
+    const env = clients([href], href, { focusFails: true, messageFails: true });
+    await openNotificationTarget(env.api, origin, { url: target }, undefined, () => {});
+    expect(env.focused).toEqual([href]);
+    expect(env.navigated).toEqual([]);
+    expect(env.opened).toEqual([]);
+    env.stop();
+  },
+);
+
+it("allows only the fixed probe target in a probe build on both sides", async () => {
+  vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
+  const env = clients([`${origin}/diagnostics`]);
+  const url = "/diagnostics?tap=1";
+  await openNotificationTarget(env.api, origin, { url: `${url}&extra=1` });
+  await openNotificationTarget(env.api, origin, { url });
+  expect(env.navigated).toEqual([`${origin}${url}`]);
+  expect(env.assigned).toEqual([`${origin}${url}`]);
+  expect(env.opened).toEqual([]);
+  env.stop();
+});
 it("focuses the same confirmation when it is already open", async () => {
   const env = clients([`${origin}/`, `${origin}${path}`], `${origin}${path}`);
   await openNotificationTarget(env.api, origin, { url: path });

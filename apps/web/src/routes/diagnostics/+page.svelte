@@ -1,14 +1,17 @@
+<script module lang="ts">
+  declare const RIME_NOTIFICATION_PROBE: boolean;
+</script>
+
 <script lang="ts">
   import { onMount } from "svelte";
-  import { page } from "$app/state";
   import { Connection } from "../../lib/storage/connection.ts";
   import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
-  import { probeEnabled, probePath } from "../../lib/worker/notification-probe.ts";
+
+  const probe = RIME_NOTIFICATION_PROBE ? import("./NotificationProbe.svelte") : undefined;
 
   let output = $state("");
   let status = $state("");
   let db: Connection | undefined;
-  let showing = $state(false);
   let refreshId = 0;
 
   function address(url: string): string {
@@ -65,30 +68,6 @@
     }
   }
 
-  async function showProbe(): Promise<void> {
-    if (!probeEnabled || db === undefined || showing) return;
-    showing = true;
-    const diagnostics = new WorkerDiagnostics(db);
-    try {
-      if (Notification.permission === "default") await Notification.requestPermission();
-      const registration = await navigator.serviceWorker.getRegistration("/");
-      if (registration?.active === null || registration?.active === undefined)
-        throw new Error("inactive");
-      await registration.showNotification("Rime 通知テスト", {
-        body: "タップすると通知の診断を開きます。",
-        tag: "rime-diagnostics-probe",
-        data: { url: probePath },
-      });
-      diagnostics.local("probe-shown");
-    } catch {
-      diagnostics.local("probe-show-failed");
-    } finally {
-      await diagnostics.flush();
-      await refresh();
-      showing = false;
-    }
-  }
-
   async function copy(): Promise<void> {
     try {
       await navigator.clipboard.writeText(output);
@@ -103,18 +82,12 @@
     db = connection;
     void refresh();
     navigator.serviceWorker.addEventListener("controllerchange", refresh);
-    if (probeEnabled) window.addEventListener("pageshow", refresh);
     return () => {
       navigator.serviceWorker.removeEventListener("controllerchange", refresh);
-      if (probeEnabled) window.removeEventListener("pageshow", refresh);
       db = undefined;
       refreshId++;
       connection.close();
     };
-  });
-
-  $effect(() => {
-    if (probeEnabled && page.url.searchParams.get("tap") === "1") void refresh();
   });
 </script>
 
@@ -123,11 +96,10 @@
 <main>
   <h1>通知の診断</h1>
   <p>この端末の通知と確認の記録（直近 128 件、UTC）</p>
-  {#if probeEnabled}
-    <button type="button" onclick={showProbe} disabled={showing}>試験通知を出す</button>
-    {#if page.url.searchParams.get("tap") === "1"}
-      <p role="status">試験通知から開きました。</p>
-    {/if}
+  {#if probe !== undefined}
+    {#await probe then { default: NotificationProbe }}
+      <NotificationProbe {refresh} />
+    {/await}
   {/if}
   <div class="actions">
     <button type="button" onclick={refresh}>更新</button>

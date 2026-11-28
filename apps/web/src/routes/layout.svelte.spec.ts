@@ -2,16 +2,33 @@
 import { cleanup, render, screen } from "@testing-library/svelte";
 import { createRawSnippet } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { confirmUrl } from "../lib/ui/confirm-contract.ts";
 
 const register = vi.hoisted(() =>
   vi.fn<(url: string, options: unknown) => Promise<void>>(() => Promise.resolve()),
 );
 const init = vi.hoisted(() => vi.fn<() => Promise<void>>(() => Promise.resolve()));
-vi.mock("../lib/ui/app.svelte.ts", () => ({
-  app: { phase: "loading", init, close: () => {} },
-}));
-vi.mock("$app/state", () => ({
+const fixtures = vi.hoisted(() => ({
+  app: {
+    phase: "loading",
+    account: undefined as { api: { protocol: number } } | undefined,
+  },
   page: { url: new URL("https://rime.example/register"), route: { id: "/register" } },
+  pending: undefined as string | undefined,
+}));
+vi.mock("../lib/ui/app.svelte.ts", () => ({
+  app: Object.assign(fixtures.app, { init, close: () => {} }),
+}));
+vi.mock("$app/state", () => ({ page: fixtures.page }));
+vi.mock("../lib/ui/shared-navigation.ts", () => ({
+  watchSharedApprovals: (
+    _account: unknown,
+    _navigate: unknown,
+    banner: (count: number, url: string | undefined) => void,
+  ) => {
+    banner(2, fixtures.pending);
+    return { stop() {} };
+  },
 }));
 vi.mock("$app/navigation", () => ({ afterNavigate: () => {}, goto: () => Promise.resolve() }));
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
@@ -23,6 +40,10 @@ const children = createRawSnippet(() => ({ render: () => "<p>本体の画面</p>
 beforeEach(() => {
   init.mockClear();
   register.mockClear();
+  fixtures.app.phase = "loading";
+  fixtures.app.account = undefined;
+  fixtures.page.url = new URL("https://rime.example/register");
+  fixtures.pending = undefined;
 });
 afterEach(() => {
   cleanup();
@@ -118,5 +139,20 @@ test.each(["getSubscription", "subscribe"])(
     expect(screen.getByRole("heading").textContent).toBe("この iOS では使えません");
     expect(init).not.toHaveBeenCalled();
     expect(register).not.toHaveBeenCalled();
+  },
+);
+
+test.each(["/", "/devices", "/clients", "/connect"])(
+  "承認待ちのリンクが %s に表示され、確認先を指す",
+  (path) => {
+    stubFull();
+    fixtures.app.phase = "ready";
+    fixtures.app.account = { api: { protocol: 2 } };
+    fixtures.page.url = new URL(path, "https://rime.example");
+    fixtures.pending = confirmUrl("a".repeat(64), "b".repeat(64), 2000);
+    render(Layout, { children, params: {}, data: {} });
+    expect(screen.getByRole("link", { name: "承認待ち 2 件" }).getAttribute("href")).toBe(
+      fixtures.pending,
+    );
   },
 );

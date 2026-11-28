@@ -26,9 +26,9 @@ import { SharedWorker } from "../lib/worker/shared-worker.ts";
 import { openSharedSession } from "../lib/worker/shared-session.ts";
 import { SHARED_APPROVAL_CHANNEL, sharedHint } from "../lib/worker/shared-mailbox.ts";
 import type { StageNotifier } from "../lib/signer/stage.ts";
-import { probeEnabled } from "../lib/worker/notification-probe.ts";
 
 declare const self: ServiceWorkerGlobalScope;
+declare const RIME_NOTIFICATION_PROBE: boolean;
 
 /** 機能がそろっているときだけ呼ぶ（index.ts が検査する）。 */
 export function start(): void {
@@ -246,7 +246,7 @@ export function start(): void {
     const attempt = crypto.randomUUID();
     diagnostics.record("click", attempt);
     event.waitUntil(diagnostics.flush());
-    const local = shared !== undefined || probeEnabled;
+    const local = shared !== undefined || RIME_NOTIFICATION_PROBE;
     event.waitUntil(
       notifier.dismiss(event.notification).catch(() => {
         if (local) diagnostics.local("click-dismiss-failed", { attempt });

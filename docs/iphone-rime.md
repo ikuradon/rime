@@ -372,7 +372,7 @@ curl -s $RIME_ORIGIN/rime-obs.json                                 # {"enabled":
 各試行の前に `/diagnostics` を開き直す。タップ後に「試験通知から開きました。」が表示されるか確認し、
 表示されなければ Rime を開いて診断を更新する。`click` が無い場合は SW リスナー入口の記録が無い。
 `click` があれば、`click-clients` の件数と focus・navigate・message・open の結果で失敗箇所を特定する。
-通常ビルドでは試験通知ボタンと試験用 URL の受け付けは無効。
+通常ビルドには試験通知のコードを入れない。ビルド後の検査で通常ビルドと試験ビルドの成果物を確かめる。
 
 対象は `main` の `e649c4a` 以降。前回（2026-11-27、`main` の `086e1b8`、iPhone 17 Pro Max・iOS 27.3、cloudflared の quick tunnel、
 本物の Apple Push）は、BUG-1（起動中の PWA で通知をタップしても確認ページに移らず、診断に click の行もない）が FAIL、冷たい起動は

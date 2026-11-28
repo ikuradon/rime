@@ -1,6 +1,8 @@
 import { CONFIRM_NAVIGATION, confirmationTarget, parseConfirmQuery } from "./confirm-contract.ts";
 import { probeTarget } from "../worker/notification-probe.ts";
 
+declare const RIME_NOTIFICATION_PROBE: boolean;
+
 interface NavigationWorkerContainer extends Pick<
   ServiceWorkerContainer,
   "addEventListener" | "removeEventListener" | "controller"
@@ -41,7 +43,8 @@ export function listenForConfirmationNavigation(
       return;
     }
     const target =
-      confirmationTarget(data.url, location.origin) ?? probeTarget(data.url, location.origin);
+      confirmationTarget(data.url, location.origin) ??
+      (RIME_NOTIFICATION_PROBE ? probeTarget(data.url, location.origin) : null);
     if (target === null) return;
     const worker = await expectedWorker();
     if (stopped) return;
