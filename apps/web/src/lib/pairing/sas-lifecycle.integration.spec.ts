@@ -310,7 +310,7 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
-  "an unknown start result blocks the next start until the old one can no longer exist; a known one is cancelled",
+  "an unknown start result blocks the next start until the old one can no longer exist",
   async () => {
     const d1Owner = await owner();
     const recipient = newRecipient(fixture);
@@ -482,4 +482,97 @@ test.skipIf(!available)(
       ),
     ).rejects.toBeDefined();
   },
+);
+
+test.skipIf(!available)(
+  "an enrollment that the server already expired is not sealed over or opened by D2",
+  async () => {
+    const d1Owner = await owner();
+    const recipient = newRecipient(fixture);
+    const d2 = await beginD2(fixture, recipient);
+    const d1 = await beginD1(fixture, d1Owner, await published(d2));
+    const { o1, o2 } = await verify(d1, d2);
+    const offer = await offerToRecipient(
+      {
+        wasm: fixture.wasm,
+        db: d1Owner.profile.db,
+        api: fixture.signed(d1Owner.key),
+        source: d1Owner.source,
+        trial: d1.trial,
+      },
+      { target: sasTarget(o1.handle as SasSource), name: "Late", until: o1.enrollment },
+    );
+    if (offer.kind !== "started") throw new Error("expected a started offer");
+    // the registration's own deadline passes inside this device's 15 minutes
+    for (const pair of Object.values(offer.pairs))
+      fixture.expireRecoveryEnrollment(pair.enrollmentId, 1);
+    const attempt = RecipientEnrollment.fromSas(
+      fixture.wasm,
+      recipient.profile.db,
+      fixture.signed(recipient.key),
+      recipient.key,
+      o2.handle as SasRecipient,
+      { until: o2.enrollment },
+    );
+    const failure = await attempt.finishBrowser().catch((error: unknown) => error);
+    expect(["enrollment_closed", "not_found"]).toContain((failure as { code?: string }).code);
+    attempt.free();
+    await d1.trial.close("done");
+    await d2.trial.close("done");
+  },
+  30_000,
+);
+
+test.skipIf(!available)(
+  "a known pending enrollment is cancelled before the next generation starts a new one",
+  async () => {
+    const d1Owner = await owner();
+    const recipient = newRecipient(fixture);
+    const d2 = await beginD2(fixture, recipient);
+    const d1 = await beginD1(fixture, d1Owner, await published(d2));
+    const { o1 } = await verify(d1, d2);
+    const env = (trial: typeof d1.trial, fetcher?: typeof fetch) => ({
+      wasm: fixture.wasm,
+      db: d1Owner.profile.db,
+      api: fixture.signed(d1Owner.key, fetcher),
+      source: d1Owner.source,
+      trial,
+    });
+    const first = await offerToRecipient(env(d1.trial), {
+      target: sasTarget(o1.handle as SasSource),
+      name: "First",
+      until: o1.enrollment,
+    });
+    if (first.kind !== "started") throw new Error("expected a started offer");
+    const oldIds = Object.values(first.pairs).map((pair) => pair.enrollmentId);
+    // the user switches mode: the generation closes with both enrollments still pending
+    await d1.trial.close("switch");
+    await d2.trial.close("switch");
+
+    const second = tapFetch();
+    const d2b = await beginD2(fixture, recipient);
+    const d1b = await beginD1(fixture, d1Owner, await published(d2b));
+    const again = await verify(d1b, d2b);
+    const retry = await offerToRecipient(env(d1b.trial, second.fetcher), {
+      target: sasTarget(again.o1.handle as SasSource),
+      name: "Second",
+      until: again.o1.enrollment,
+    });
+    expect(retry).toMatchObject({ kind: "started", purposes: ["user", "signer"] });
+    const order = second.seen
+      .filter((request) => request.method === "POST")
+      .map((request) =>
+        request.path === "/v1/enrollments"
+          ? "start"
+          : oldIds.some((id) => request.path === `/v1/enrollments/${id}/messages`) &&
+              request.body?.includes('"step":"cancel"') === true
+            ? "cancel-old"
+            : "other",
+      );
+    expect(order.filter((step) => step === "cancel-old")).toHaveLength(2);
+    expect(order.indexOf("start")).toBeGreaterThan(order.lastIndexOf("cancel-old"));
+    await d1b.trial.close("done");
+    await d2b.trial.close("done");
+  },
+  40_000,
 );

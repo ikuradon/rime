@@ -93,7 +93,10 @@ export async function joinSourceSas(
   sid: string,
   accountId: string,
 ): Promise<SasDriver> {
-  if (!isSid(sid)) throw new ApiFailure("invalid_request");
+  if (!isSid(sid)) {
+    await ctx.trial.close("invalid-sid");
+    throw new ApiFailure("invalid_request");
+  }
   await ctx.trial.begin("sas", sid);
   try {
     const relay = new PairingRelay(ctx.api, sid);

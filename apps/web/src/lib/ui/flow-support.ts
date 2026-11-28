@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies -- 二つのブラウザの画面関数と試験の環境を一か所で組む
 import { expect, vi } from "vite-plus/test";
 import { devices } from "../account/index.ts";
 import type { DeviceServer } from "../account/integration-support.ts";

@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   startJoining: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   pollJoining: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   startSasJoining: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
-  abandonJoining: vi.fn<(...args: unknown[]) => Promise<void>>(),
+  abandonJoining: vi.fn<(...args: unknown[]) => Promise<void>>(() => Promise.resolve()),
   sasRecipient: vi.fn<(...args: unknown[]) => unknown>(),
 }));
 
@@ -38,7 +38,6 @@ const { default: Page } = await import("./+page.svelte");
 
 beforeEach(() => {
   vi.stubGlobal("BroadcastChannel", FakeBroadcast);
-  mocks.abandonJoining.mockResolvedValue(undefined);
   mocks.pollJoining.mockResolvedValue(null);
 });
 afterEach(() => {
