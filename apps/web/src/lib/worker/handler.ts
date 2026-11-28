@@ -47,7 +47,7 @@ export class PushHandler {
   }
 
   /** push イベントの本文（復号済み・JSON 解析済み）を処理する。例外は投げない。 */
-  async handle(data: unknown): Promise<void> {
+  async handle(data: unknown, keepAlive?: (cleanup: Promise<void>) => void): Promise<void> {
     const attempt = crypto.randomUUID();
     const trace = (event: WorkerEvent): void => this.deps.diagnostics?.record(event, attempt);
     trace("push");
@@ -59,7 +59,7 @@ export class PushHandler {
       } else if (message.type === "job") {
         await this.job(message, attempt, trace);
       } else {
-        await this.other(message);
+        await this.other(message, keepAlive);
       }
     } catch (error) {
       this.deps.report?.("push", error);
@@ -306,15 +306,27 @@ export class PushHandler {
     return decision;
   }
 
-  private async other(message: Exclude<PushMessage, JobMessage>): Promise<void> {
-    await this.show(updateNotice());
+  private async other(
+    message: Exclude<PushMessage, JobMessage>,
+    keepAlive?: (cleanup: Promise<void>) => void,
+  ): Promise<void> {
+    const instance = crypto.randomUUID();
+    const notice = updateNotice();
+    await this.show(notice, instance);
+    const cleanup = this.deps.reserveUpdate?.(instance).catch((error: unknown) => {
+      this.deps.report?.("notification", error);
+    });
+    if (cleanup !== undefined) keepAlive?.(cleanup);
     // enrollment は画面が取り直すための合図だけ（SW は何も取りに行かない）。
     let relevant = message.type === "enrollment";
     if (message.type !== "enrollment") {
       relevant = await this.withSession(message);
     }
     // 画面は 30 秒おきと前面に戻ったときにも取り直す。ここで知らせるのは早める合図。
-    if (relevant) this.notifyPages(message.type);
+    if (relevant) {
+      this.notifyPages(message.type);
+      if (message.type === "revoked") await this.deps.onRevoked?.(message.account_id);
+    }
   }
 
   /** sync・devices_changed・revoked: 取りに行く側。画面に知らせてよいときだけ true。 */

@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 import { launchDeviceServer } from "../../../apps/web/src/lib/account/integration-support.ts";
 import type { AccountWasm } from "../../../apps/web/src/lib/account/wasm.ts";
-import type { ApiClient } from "../../../apps/web/src/lib/api/index.ts";
+import { ApiClient } from "../../../apps/web/src/lib/api/index.ts";
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import type { SignerWasm } from "../../../apps/web/src/lib/signer/index.ts";
 
@@ -263,7 +263,10 @@ async function mockPush(key: Buffer, cert: Buffer) {
   };
 }
 
-export async function launchSignerFixture(loopbackRelayCa = true) {
+export async function launchSignerFixture(
+  loopbackRelayCa = true,
+  protocol: "legacy" | "shared" = "legacy",
+) {
   const wasm = await signerWasm();
   const directory = await mkdtemp(join(tmpdir(), "rime-c2-"));
   const children = new Set<ChildProcess>();
@@ -300,6 +303,7 @@ export async function launchSignerFixture(loopbackRelayCa = true) {
     stops.push(() => push.close());
     const server = await launchDeviceServer(4, undefined, {
       RIME_RELAY_URL: builtin,
+      RIME_JOB_PROTOCOL: protocol,
       RIME_PUSH_DEV_LOOPBACK_CA_FILE: caDer,
       ...(loopbackRelayCa
         ? { RIME_RELAY_DEV_LOOPBACK_CA_FILE: caDer }
@@ -308,7 +312,15 @@ export async function launchSignerFixture(loopbackRelayCa = true) {
     stops.push(() => server.close());
     apiPort = Number(new URL(server.address).port);
     return {
-      server: { ...server, close },
+      server: {
+        ...server,
+        close,
+        signed:
+          protocol === "legacy"
+            ? server.signed
+            : (device?: Parameters<typeof server.signed>[0], transport?: typeof fetch) =>
+                new ApiClient(server.publicOrigin, device, transport, server.address, 2),
+      },
       wasm,
       push,
       builtin,

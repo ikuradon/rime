@@ -48,5 +48,5 @@ jobs:
       - name: Test web with the built wasm package
         run: just test-web-wasm
 
-      - name: Test NIP-46 across both clients
+      - name: Test legacy NIP-46 clients and shared Service Worker
         run: just test-signer-e2e

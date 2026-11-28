@@ -17,8 +17,13 @@ const { values } = parseArgs({
   options: {
     chromium: { type: "string", default: "chromium" },
     "no-sandbox": { type: "boolean", default: false },
+    shared: { type: "boolean", default: false },
+    scenario: { type: "string", default: "cold" },
   },
 });
+const scenario = values.scenario;
+const shared = Object.is(values.shared, true);
+assert.ok(["cold", "restore", "foreground"].includes(scenario));
 process.chdir(resolve(import.meta.dirname, ".."));
 mkdirSync("target", { recursive: true });
 const run = mkdtempSync(resolve("target/chromium-handoff-"));
@@ -131,6 +136,12 @@ function active(cdp) {
     .flatMap(({ params }) => params.versions)
     .findLast((version) => version.status === "activated");
 }
+async function stopSharedWorker(control) {
+  const owner = active(control);
+  if (owner?.runningStatus === "running")
+    await control.send("ServiceWorker.stopWorker", { versionId: owner.versionId });
+  await until("first worker stopped", () => active(control)?.runningStatus === "stopped");
+}
 try {
   const data = join(run, "data");
   const master = join(run, "master.key");
@@ -139,6 +150,7 @@ try {
     RIME_MASTER_KEY_FILE: master,
     RIME_DATA_DIR: data,
     RIME_ADDR: "127.0.0.1:" + serverPort,
+    RIME_JOB_PROTOCOL: shared ? "shared" : "legacy",
     RIME_PUBLIC_ORIGIN: "https://localhost:8443",
     RIME_RELAY_URL: "wss://localhost:8443/relay",
     RIME_VAPID_PRIVATE_KEY_FILE: join(run, "vapid.key"),
@@ -215,6 +227,7 @@ try {
     );
     const cdp = await CDP.open(target.webSocketDebuggerUrl);
     await cdp.send("Page.enable");
+    if (shared) await cdp.send("Network.enable");
     // Grant notification display, while preventing any real Web Push subscription in the app.
     await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
       source:
@@ -246,7 +259,21 @@ try {
   const worker = await until("SW activated", () => active(control));
   console.log("Registration, permission log, and Service Worker initialized");
 
-  await browserCDP.send("Target.closeTarget", { targetId: first.targetId });
+  const page = !shared || scenario === "cold" ? null : first.cdp;
+  if (page === null) await browserCDP.send("Target.closeTarget", { targetId: first.targetId });
+  else {
+    await page.send("Page.navigate", { url: origin + "/" });
+    await until("home diagnostics link", () =>
+      page.eval(
+        `document.querySelector('main a[href="/diagnostics"]')?.textContent.trim() === "通知の診断"`,
+      ),
+    );
+    if (scenario === "restore") {
+      await page.eval(`Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+      navigator.serviceWorker.addEventListener("message", event => event.stopImmediatePropagation(), {capture: true}); true`);
+      await page.send("Page.setWebLifecycleState", { state: "frozen" });
+    }
+  }
   await browserCDP.send("Browser.grantPermissions", { origin, permissions: ["notifications"] });
   const probe = launch(
     process.execPath,
@@ -296,106 +323,189 @@ try {
         }),
       });
     await sendPush();
-    await until("first claim", () => row()?.state === "leased");
-    console.log("Synthetic push woke SW without a WebApp tab; real server accepted claim");
-    const beforeColdBoot = apiCalls.filter(
-      (line) => line === "req POST /v1/sync/records 200",
-    ).length;
-    const reopened = await tab();
-    const confirm = new URL("/confirm", origin);
-    confirm.search = new URLSearchParams({
-      account: job.account,
-      job: job.job,
-      deadline: String(job.deadline),
-    });
-    await reopened.cdp.send("Page.navigate", { url: confirm.href });
-    await until("cold approval form", () =>
-      pageText(reopened.cdp, "クライアントが接続を求めています"),
-    );
-    console.log(
-      "Cold /confirm rendered the initial form with the page's approval BroadcastChannel disabled",
-    );
-    await until(
-      "startup membership probe finished",
-      () =>
-        apiCalls.filter((line) => line === "req POST /v1/sync/records 200").length > beforeColdBoot,
-    );
-    writeFileSync(hold, "");
-    await click(reopened.cdp, "承認する");
-    await until("decision accepted before record", () => pageText(reopened.cdp, "受け付けました"));
-    await until("first decision append withheld", () => apiCalls.includes("held decision append"));
-    assert.equal(entries(), before);
-    console.log(
-      "The first decision was accepted by the SW while its append was held before the server",
-    );
-    const stoppable = await until("worker running", () => {
-      const latest = active(control);
-      return latest?.runningStatus === "running" ? latest : null;
-    });
-    await control.send("ServiceWorker.stopWorker", { versionId: stoppable.versionId });
-    await until("worker actually stopped", () => active(control)?.runningStatus === "stopped");
-    await until(
-      "original lease expired",
-      () => Math.floor(Date.now() / 1000) > row().lease_expires_at,
-      35000,
-    );
-    await sendPush();
-    await until("second claim", () => row().fence === 2 && row().state === "leased");
-    await until("new form on the same page", () =>
-      pageText(reopened.cdp, "端末が確認をやり直しました"),
-    );
-    console.log("CDP stopped the active SW; redelivery produced a different form on the same page");
-    await click(reopened.cdp, "承認する");
-    await until("confirmed complete", () =>
-      pageText(reopened.cdp, "完了しました。クライアントに応答しました。"),
-    );
-    const [code] = await Promise.race([probeDone, sleep(15000).then(() => [-1])]);
-    assert.equal(code, 0);
-    assert.equal(row().state, "completed");
-    assert.equal(row().session_applied, 1);
-    assert.equal(db.prepare("SELECT count(*) AS count FROM push_subscriptions").get().count, 0);
-    await until("final policy confirmation saved", () => entries() === before + 2);
-    assert.equal(
-      apiCalls.filter((line) => line === "req POST /v1/jobs/<hex>/complete 200").length,
-      1,
-    );
-    console.log("Server stored a single decision and its finalization; one successful /complete");
-    const bootPosts = apiCalls.filter((line) => line === "req POST /v1/sync/records 200").length;
-    await reopened.cdp.send("Page.navigate", { url: origin + "/diagnostics" });
-    await until("diagnostics view", () => pageText(reopened.cdp, "decided"));
-    const events = await reopened.cdp.eval('document.querySelector("main pre").innerText');
-    const grouped = Map.groupBy(
-      events
-        .trim()
-        .split("\n")
-        .map((line) => line.split(" ")),
-      (entry) => entry[1],
-    );
-    assert.equal(grouped.size, 2);
-    const names = [...grouped.values()].map((group) => group.map((entry) => entry[2]));
-    assert.deepEqual(names, [
-      ["push", "claim", "ask", "pending", "decide"],
-      ["push", "claim", "ask", "pending", "decide", "decided"],
-    ]);
-    console.log("Diagnostics showed both attempts:", JSON.stringify(names));
-    await until(
-      "diagnostics startup probe",
-      () => apiCalls.filter((line) => line === "req POST /v1/sync/records 200").length > bootPosts,
-    );
-    await sleep(400);
-    const startIdle = apiCalls.length;
-    await until(
-      "unchanged foreground caught up",
-      () =>
-        apiCalls
-          .slice(startIdle)
-          .some((line) => line.startsWith("req GET /v1/sync/records/after/")),
-      34000,
-    );
-    const idle = apiCalls.slice(startIdle);
-    assert.ok(idle.includes("req GET /v1/devices 200"));
-    assert.ok(!idle.some((line) => line.startsWith("req POST /v1/sync/records ")));
-    console.log("Thirty-second foreground refresh fetched devices and the log with no sync POST");
+    if (shared) {
+      await until("durable approval wait", () => row()?.state === "awaiting_approval");
+      const deferred = row();
+      assert.equal(deferred.fence, 1);
+      assert.equal(deferred.lease_expires_at, null);
+      assert.equal(entries(), before + 1);
+      let viewing = page;
+      if (scenario === "cold") {
+        await stopSharedWorker(control);
+        const reopened = await tab();
+        viewing = reopened.cdp;
+        // Opening the home page discovers the pending row and navigates without a click event.
+        await viewing.send("Page.navigate", { url: origin + "/" });
+      } else if (scenario === "restore") {
+        await page.send("Page.setWebLifecycleState", { state: "active" });
+        await page.send("Page.bringToFront");
+        assert.equal(await page.eval("location.pathname"), "/");
+        await page.eval(
+          'Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" }); document.dispatchEvent(new Event("visibilitychange")); true',
+        );
+      }
+      const accept = "つなぐ（このアプリの依頼はすべて毎回確認）";
+      try {
+        await until("the first form", () => pageText(viewing, accept), 15_000);
+      } catch (error) {
+        const state = await viewing.eval(
+          "({ route: location.pathname, visible: document.visibilityState, controller: Boolean(navigator.serviceWorker?.controller) })",
+        );
+        console.log(
+          "Cold boot state:",
+          JSON.stringify(state),
+          "HTTP statuses:",
+          JSON.stringify(apiCalls.slice(-20)),
+        );
+        throw error;
+      }
+      assert.equal(await viewing.eval("location.pathname"), "/confirm");
+      assert.equal(row().state, "awaiting_approval");
+      assert.equal(row().fence, 1);
+      const t = performance.now();
+      await click(viewing, accept);
+      await until("complete", () => pageText(viewing, "処理済み"), 18_000);
+      assert.equal((await Promise.race([probeDone, sleep(15000).then(() => [-1])]))[0], 0);
+      assert.equal(row().state, "completed");
+      assert.equal(row().session_applied, 1);
+      assert.equal(row().fence, 2);
+      await until("final policy confirmation saved", () => entries() === before + 6);
+      assert.equal(
+        apiCalls.filter((line) => line === "req POST /v1/jobs/<hex>/complete 200").length,
+        1,
+      );
+      assert.equal(
+        apiCalls.filter((line) => line.startsWith("req POST /v1/jobs/<hex>/release ")).length,
+        0,
+      );
+      assert.equal(
+        viewing.events.filter(
+          ({ method, params }) =>
+            method === "Network.requestWillBeSent" &&
+            params.request.method === "POST" &&
+            new URL(params.request.url).pathname.startsWith("/v1/jobs/"),
+        ).length,
+        0,
+      );
+      const duration = Math.round(performance.now() - t);
+      console.log(
+        scenario +
+          ": first form, response at " +
+          duration +
+          " ms, fence " +
+          String(row().fence) +
+          ", one decision and one complete",
+      );
+    } else {
+      await until("first claim", () => row()?.state === "leased");
+      console.log("Synthetic push woke SW without a WebApp tab; real server accepted claim");
+      const beforeColdBoot = apiCalls.filter(
+        (line) => line === "req POST /v1/sync/records 200",
+      ).length;
+      const reopened = await tab();
+      const confirm = new URL("/confirm", origin);
+      confirm.search = new URLSearchParams({
+        account: job.account,
+        job: job.job,
+        deadline: String(job.deadline),
+      });
+      await reopened.cdp.send("Page.navigate", { url: confirm.href });
+      await until("cold approval form", () =>
+        pageText(reopened.cdp, "クライアントが接続を求めています"),
+      );
+      console.log(
+        "Cold /confirm rendered the initial form with the page's approval BroadcastChannel disabled",
+      );
+      await until(
+        "startup membership probe finished",
+        () =>
+          apiCalls.filter((line) => line === "req POST /v1/sync/records 200").length >
+          beforeColdBoot,
+      );
+      writeFileSync(hold, "");
+      await click(reopened.cdp, "承認する");
+      await until("decision accepted before record", () =>
+        pageText(reopened.cdp, "受け付けました"),
+      );
+      await until("first decision append withheld", () =>
+        apiCalls.includes("held decision append"),
+      );
+      assert.equal(entries(), before);
+      console.log(
+        "The first decision was accepted by the SW while its append was held before the server",
+      );
+      const stoppable = await until("worker running", () => {
+        const latest = active(control);
+        return latest?.runningStatus === "running" ? latest : null;
+      });
+      await control.send("ServiceWorker.stopWorker", { versionId: stoppable.versionId });
+      await until("worker actually stopped", () => active(control)?.runningStatus === "stopped");
+      await until(
+        "original lease expired",
+        () => Math.floor(Date.now() / 1000) > row().lease_expires_at,
+        35000,
+      );
+      await sendPush();
+      await until("second claim", () => row().fence === 2 && row().state === "leased");
+      await until("new form on the same page", () =>
+        pageText(reopened.cdp, "端末が確認をやり直しました"),
+      );
+      console.log(
+        "CDP stopped the active SW; redelivery produced a different form on the same page",
+      );
+      await click(reopened.cdp, "承認する");
+      await until("confirmed complete", () =>
+        pageText(reopened.cdp, "完了しました。クライアントに応答しました。"),
+      );
+      const [code] = await Promise.race([probeDone, sleep(15000).then(() => [-1])]);
+      assert.equal(code, 0);
+      assert.equal(row().state, "completed");
+      assert.equal(row().session_applied, 1);
+      assert.equal(db.prepare("SELECT count(*) AS count FROM push_subscriptions").get().count, 0);
+      await until("final policy confirmation saved", () => entries() === before + 2);
+      assert.equal(
+        apiCalls.filter((line) => line === "req POST /v1/jobs/<hex>/complete 200").length,
+        1,
+      );
+      console.log("Server stored a single decision and its finalization; one successful /complete");
+      const bootPosts = apiCalls.filter((line) => line === "req POST /v1/sync/records 200").length;
+      await reopened.cdp.send("Page.navigate", { url: origin + "/diagnostics" });
+      await until("diagnostics view", () => pageText(reopened.cdp, "decided"));
+      const events = await reopened.cdp.eval('document.querySelector("main pre").innerText');
+      const grouped = Map.groupBy(
+        events
+          .trim()
+          .split("\n")
+          .map((line) => line.split(" ")),
+        (entry) => entry[1],
+      );
+      assert.equal(grouped.size, 2);
+      const names = [...grouped.values()].map((group) => group.map((entry) => entry[2]));
+      assert.deepEqual(names, [
+        ["push", "claim", "ask", "pending", "decide"],
+        ["push", "claim", "ask", "pending", "decide", "decided"],
+      ]);
+      console.log("Diagnostics showed both attempts:", JSON.stringify(names));
+      await until(
+        "diagnostics startup probe",
+        () =>
+          apiCalls.filter((line) => line === "req POST /v1/sync/records 200").length > bootPosts,
+      );
+      await sleep(400);
+      const startIdle = apiCalls.length;
+      await until(
+        "unchanged foreground caught up",
+        () =>
+          apiCalls
+            .slice(startIdle)
+            .some((line) => line.startsWith("req GET /v1/sync/records/after/")),
+        34000,
+      );
+      const idle = apiCalls.slice(startIdle);
+      assert.ok(idle.includes("req GET /v1/devices 200"));
+      assert.ok(!idle.some((line) => line.startsWith("req POST /v1/sync/records ")));
+      console.log("Thirty-second foreground refresh fetched devices and the log with no sync POST");
+    }
   } finally {
     db.close();
   }

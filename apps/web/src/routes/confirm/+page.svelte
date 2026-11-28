@@ -6,13 +6,13 @@
   import { ConfirmController, type ConfirmState, type OutcomeState } from "../../lib/ui/confirm.ts";
   import { openApprovalMailbox } from "../../lib/ui/confirm-mailbox.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
+  import SharedConfirmation from "../../lib/ui/components/SharedConfirmation.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import {
     describeRequested,
     MINIMAL_PERMISSIONS,
     parseRequestedPermissions,
   } from "../../lib/ui/permissions.ts";
-  import type { Permissions } from "../../lib/policy/index.ts";
 
   const query = $derived(parseConfirmQuery(page.url.searchParams));
   const hasOtherDevice = $derived(
@@ -36,7 +36,7 @@
 
   function start(): void {
     const account = app.account;
-    if (started || account === undefined || query === null) return;
+    if (started || account === undefined || account.api.protocol === 2 || query === null) return;
     started = true;
     if (account.accountId !== query.accountId) return;
     now = account.api.now();
@@ -76,7 +76,7 @@
     };
   });
 
-  function allow(permissions: Permissions): void {
+  function allow(permissions: typeof MINIMAL_PERMISSIONS): void {
     controller?.decide({ kind: "allow", permissions });
   }
 </script>
@@ -87,9 +87,14 @@
 </svelte:head>
 
 <main>
-  <h1>つなぐ許可の確認</h1>
-
-  {#if query === null}
+  {#if app.account?.api.protocol !== 2}
+    <h1>つなぐ許可の確認</h1>
+  {/if}
+  {#if query !== null && app.phase === "ready" && app.account?.api.protocol === 2 && app.account.accountId === query.accountId}
+    {#key query.jobId}
+      <SharedConfirmation account={app.account} job={query.jobId} />
+    {/key}
+  {:else if query === null}
     <p class="error" role="alert">
       確認のリンクが正しくありません。通知からもう一度開いてください。
     </p>

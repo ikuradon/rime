@@ -8,6 +8,7 @@ import type {
   PermissionSnapshot,
   RequestIdentity,
 } from "../sync/index.ts";
+import { historyFromOutcome } from "../sync/shared-state.ts";
 import { hex32, isApiError, type Jobs } from "./jobs.ts";
 
 export type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
@@ -191,8 +192,22 @@ async function settleConnect(
     if (isApiError(error, "not_found")) return;
     throw error;
   });
-  if (outcome === undefined || outcome.state === "open") return false;
-  const kind = outcome.state === "completed" && outcome.session_applied ? "confirm" : "cancel";
+  if (outcome === undefined || outcome.state === "open" || outcome.state === "awaiting_approval")
+    return false;
+  let confirmed = outcome.state === "completed" && outcome.session_applied;
+  if (jobs.api.protocol === 2 && outcome.state === "completed") {
+    const history =
+      snapshot.shared?.history.get(outcome.job_id) ??
+      [...(snapshot.shared?.historyCandidates.values() ?? [])]
+        .map((candidate) => historyFromOutcome(candidate, outcome))
+        .find((candidate) => candidate !== undefined);
+    if (history === undefined) return false;
+    confirmed =
+      history.record.kind === "job_history" &&
+      history.record.result === "ok" &&
+      (record.effect?.kind !== "connect" || history.sessionApplied);
+  }
+  const kind = confirmed ? "confirm" : "cancel";
   const reply = await log.appendDecision(snapshot, { kind, jobId: record.jobId });
   if (reply.result === "appended" || reply.result === "behind" || reply.result === "tag_taken") {
     return true;

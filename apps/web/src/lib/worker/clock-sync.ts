@@ -6,6 +6,7 @@ interface RuntimeLike {
   origin: string;
   requestOrigin?: string | undefined;
   transport?: typeof fetch | undefined;
+  protocol?: 1 | 2;
 }
 
 /**
@@ -33,6 +34,9 @@ export async function boundedSync(
       undefined,
       abortableFetch(signal, rt.transport),
       rt.requestOrigin ?? rt.origin,
+      undefined,
+      undefined,
+      rt.protocol,
     );
     await api.server();
     return clock.known;

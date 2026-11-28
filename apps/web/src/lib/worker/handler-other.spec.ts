@@ -5,6 +5,29 @@ import { NOTICE_UPDATE, UPDATE_TAG } from "./notice.ts";
 import { accountId, deviceKey, setup } from "./handler-support.ts";
 
 describe("other pushes", () => {
+  it.each([
+    { protocol: 1, reservations: 0 },
+    { protocol: 2, reservations: 1 },
+  ])(
+    "reserves update cleanup in protocol 2 without delaying pages ($protocol)",
+    async ({ protocol, reservations }) => {
+      const instances: string[] = [];
+      const journal = Promise.withResolvers<void>();
+      const reserveUpdate = (instance: string) => {
+        instances.push(instance);
+        return journal.promise;
+      };
+      // oxlint-disable-next-line vitest/no-conditional-in-test -- wire the protocol under test
+      const env = setup({ reserveUpdate: protocol === 2 ? reserveUpdate : undefined });
+      await env.handler.handle({ type: "sync", account_id: accountId, head: 7 });
+      expect(env.shown).toHaveLength(1);
+      expect(instances).toHaveLength(reservations);
+      expect(env.closed).toEqual([]);
+      expect(env.account).toEqual([{ type: "sync" }]);
+      journal.resolve();
+    },
+  );
+
   it("sync: always shows a notice, catches up through the signer and tells the pages", async () => {
     const seen: PushMessage[] = [];
     const env = setup({

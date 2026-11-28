@@ -1,5 +1,5 @@
 // oxlint-disable import/max-dependencies -- public workflow wires the isolated protocol components
-import type { JobClaim, PushMessage } from "@rime/api-types";
+import type { JobClaim, JobOutcome, PushMessage } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import type { Nip46Request, Permissions } from "../policy/index.ts";
 import type { DbSource } from "../storage/index.ts";
@@ -15,6 +15,8 @@ import {
   permissionsFor,
   type Authorization,
 } from "./ledger.ts";
+import type { ApprovalDisplay } from "../sync/shared-types.ts";
+import { handleSharedJob } from "./shared-job.ts";
 import { connectOutbound } from "./outbound.ts";
 import { perform, type Answer } from "./methods.ts";
 import {
@@ -48,8 +50,13 @@ export interface SignerOptions {
 }
 
 export type PushResult =
-  | { kind: "completed" | "republished"; eventId: string }
-  | { kind: "released" | "ignored" | "handled" };
+  | {
+      kind: "completed" | "republished";
+      eventId: string;
+      display?: ApprovalDisplay;
+      automatic?: boolean;
+    }
+  | { kind: "released" | "ignored" | "handled" | "deferred" };
 
 type JobResult = PushResult & { kind: "completed" | "republished" | "released" | "ignored" };
 
@@ -72,6 +79,8 @@ export class Signer {
       return { kind: "ignored" };
     if (message.type === "job") {
       if (!hex32(message.job_id) || !counter(message.deadline)) return { kind: "ignored" };
+      if (this.options.api.protocol === 2)
+        return this.handleShared(await this.jobs.outcome(message.job_id));
       return this.handleJob(message.job_id);
     }
     if (message.type === "sync") {
@@ -80,6 +89,11 @@ export class Signer {
       await this.options.onAccountPush?.(message);
     }
     return { kind: "handled" };
+  }
+
+  handleShared(outcome: JobOutcome): Promise<PushResult> {
+    if (this.options.api.protocol !== 2) throw new ApiFailure("unavailable");
+    return handleSharedJob(this.options, this.methods, outcome);
   }
 
   private async handleJob(id: string): Promise<JobResult> {

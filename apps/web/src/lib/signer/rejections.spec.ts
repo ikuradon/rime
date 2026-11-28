@@ -107,6 +107,7 @@ test("decodeSharedRequest binds the exact envelope and hashes the wire method an
     binding,
     identity: { client, requestId: "r", requestHash: binding.request_digest, jobId },
     parsed: { id: "r", request: { id: "r", method: "unsupported" } },
+    legacyHash: "3119df1bba95089230849cb2e8f3b89d094390b5bd2feef7aab040cfa43a878b",
     paramsHash: "e751108716438d2e1dea516833f597e3355b1230905158215da2e562c387485d",
   });
   responseBinding.mockImplementationOnce(() => {

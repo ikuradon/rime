@@ -8,6 +8,7 @@ import { STORES } from "../storage/schema.ts";
 import { bytes, freshFactory, hex, tab } from "../storage/test-support.ts";
 import type { PairingIdentity } from "../storage/index.ts";
 import { handleRevoked, type RevokedEnv } from "./revoked.ts";
+import { commit } from "../storage/db.ts";
 
 const key = hex(0x11);
 const account = hex(0x22);
@@ -83,6 +84,35 @@ async function tombstoned(db: ReturnType<typeof tab>): Promise<boolean> {
 }
 
 describe("revoked push", () => {
+  it("clears the revoked device's mailbox in the share and permission log transaction", async () => {
+    const e = await env();
+    const otherKey = hex(0x77);
+    const entry = ["shared", account, key, hex(0x66)];
+    const otherEntry = ["shared", account, otherKey, hex(0x66)];
+    await commit(e.db, [STORES.approvalMailbox], (tx) => {
+      const store = tx.objectStore(STORES.approvalMailbox);
+      store.put("revoked device", entry);
+      store.put("other device", otherEntry);
+    });
+    const idb = await e.db.db();
+    const transactions = vi.spyOn(idb, "transaction");
+    await expect(handleRevoked(e.value, message)).resolves.toBe("handled");
+    const writes = transactions.mock.calls.filter(([, mode]) => mode === "readwrite");
+    expect(writes.map(([stores]) => stores)).toEqual([
+      expect.arrayContaining([STORES.approvalMailbox, STORES.permissionLog, STORES.shares]),
+    ]);
+    const request = idb
+      .transaction(STORES.approvalMailbox)
+      .objectStore(STORES.approvalMailbox)
+      .getAll();
+    const rows = await new Promise<unknown>((resolve) => {
+      request.onsuccess = () => {
+        resolve(request.result);
+      };
+    });
+    expect(rows).toEqual(["other device"]);
+  });
+
   it("looks up the notice, deletes only the listed verified slots and forgets the log", async () => {
     const e = await env();
     await expect(handleRevoked(e.value, message)).resolves.toBe("handled");

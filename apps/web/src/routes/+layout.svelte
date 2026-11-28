@@ -1,16 +1,24 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { page } from "$app/state";
+  import { afterNavigate, goto } from "$app/navigation";
   import { resolve } from "$app/paths";
   import { APP_NAME } from "#lib";
   // oxlint-disable-next-line import/no-unassigned-import -- 共通の CSS（副作用だけの読み込み）
   import "../lib/ui/app.css";
   import { app } from "../lib/ui/app.svelte.ts";
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
+  import { watchSharedApprovals } from "../lib/ui/shared-navigation.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import type { LayoutProps } from "./$types";
 
   let { children }: LayoutProps = $props();
+  let approvalBanner = $state<{ count: number; query: string }>();
+  let approvalWatcher: ReturnType<typeof watchSharedApprovals> | undefined;
+
+  afterNavigate(({ to }) => {
+    if (to !== null) void approvalWatcher?.recordConfirmation(to.url);
+  });
 
   const links = [
     { href: "/", label: "ホーム" },
@@ -22,6 +30,33 @@
   // 復旧ページは自分で IndexedDB とロックを扱うので、そこでは起動しない（出たあとに起動する）。
   $effect(() => {
     if (page.url.pathname !== "/recover") void app.init();
+  });
+
+  $effect(() => {
+    const account = app.account;
+    approvalWatcher =
+      app.phase === "ready" && account?.api.protocol === 2
+        ? watchSharedApprovals(
+            account,
+            (url) => {
+              const target = new URL(url, window.location.origin);
+              void goto(resolve(`/confirm?${target.searchParams.toString()}`)).catch(() =>
+                window.location.assign(url),
+              );
+            },
+            (count, url) => {
+              approvalBanner =
+                url === undefined
+                  ? undefined
+                  : { count, query: new URL(url, location.origin).searchParams.toString() };
+            },
+          )
+        : undefined;
+    return () => {
+      approvalWatcher?.stop();
+      approvalWatcher = undefined;
+      approvalBanner = undefined;
+    };
   });
 
   onMount(() => {
@@ -63,5 +98,10 @@
       </nav>
     {/if}
   </header>
+  {#if page.url.pathname === "/" && approvalBanner !== undefined}
+    <p class="notice">
+      <a href={resolve(`/confirm?${approvalBanner.query}`)}>承認待ち {approvalBanner.count} 件</a>
+    </p>
+  {/if}
   {@render children()}
 </div>

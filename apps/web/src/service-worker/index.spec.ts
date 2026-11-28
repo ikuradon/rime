@@ -1,6 +1,7 @@
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
+import { jobTag } from "../lib/worker/notice.ts";
 import { freshFactory } from "../lib/storage/test-support.ts";
 
 // 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
@@ -11,6 +12,10 @@ type Listener = (event: unknown) => void;
 const listeners = new Map<string, Listener>();
 const shown: { title: string; options: NotificationOptions }[] = [];
 const hasCache = vi.fn<(name: string) => Promise<boolean>>(() => Promise.resolve(false));
+const getNotifications =
+  vi.fn<
+    (filter?: GetNotificationOptions) => Promise<readonly Pick<Notification, "tag" | "close">[]>
+  >();
 const channels = new Map<string, { posted: unknown[]; listener?: Listener }>();
 const opened: string[] = [];
 const focused: string[] = [];
@@ -51,7 +56,10 @@ function install(): void {
     location: { origin: "https://rime.example", href: "https://rime.example/sw.js" },
     addEventListener: (type: string, listener: Listener) => void listeners.set(type, listener),
     skipWaiting: () => Promise.resolve(),
-    caches: { has: hasCache },
+    caches: {
+      has: hasCache,
+      open: () => Promise.resolve({ put: () => Promise.resolve() }),
+    },
     clients: {
       claim: () => Promise.resolve(),
       matchAll: () =>
@@ -71,6 +79,7 @@ function install(): void {
       },
     },
     registration: {
+      getNotifications,
       showNotification: (title: string, options: NotificationOptions) => {
         if (!permission) return Promise.reject(new TypeError("permission denied"));
         shown.push({ title, options });
@@ -96,6 +105,7 @@ beforeEach(async () => {
   listeners.clear();
   shown.length = 0;
   hasCache.mockClear();
+  getNotifications.mockReset().mockResolvedValue([]);
   channels.clear();
   opened.length = 0;
   focused.length = 0;
@@ -108,7 +118,9 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("service worker wiring", () => {
@@ -174,6 +186,30 @@ describe("service worker wiring", () => {
       { type: "enrollment" },
     ]);
   });
+
+  it.each([
+    { protocol: undefined, queries: 0, closed: 0 },
+    { protocol: "2", queries: 1, closed: 1 },
+  ])(
+    "cleans the account's job notices after verified revocation only in protocol 2 ($protocol)",
+    async ({ protocol, queries, closed }) => {
+      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      vi.resetModules();
+      await import("./index.ts");
+      const applyRevoked = vi.fn<() => Promise<"handled">>(() => Promise.resolve("handled"));
+      opener = () => Promise.resolve({ applyRevoked, close() {} });
+      const close = vi.fn<() => void>();
+      getNotifications.mockResolvedValueOnce([{ tag: jobTag(accountId, jobId), close }]);
+      await Promise.all(
+        dispatch("push", pushEvent({ type: "revoked", account_id: accountId, device_key: jobId })),
+      );
+      expect(applyRevoked).toHaveBeenCalledOnce();
+      expect(channels.get("rime-account")?.posted).toEqual([{ type: "revoked" }]);
+      expect(getNotifications).toHaveBeenCalledTimes(queries);
+      expect(close).toHaveBeenCalledTimes(closed);
+    },
+  );
 
   it("closes the notification and opens the confirm page on click", async () => {
     const target = `/confirm?account=${accountId}&job=${jobId}&deadline=9`;

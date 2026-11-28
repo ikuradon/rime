@@ -42,6 +42,7 @@ export class NotificationCleanup {
     private readonly registration: Registration,
     private readonly storage: CleanupStorage,
     private readonly origin: string,
+    private readonly scheduleCleanup = false,
   ) {}
 
   show = (
@@ -59,12 +60,33 @@ export class NotificationCleanup {
     });
   };
 
+  current(tag: string): Promise<readonly Displayed[]> {
+    return this.registration.getNotifications({ tag });
+  }
+
+  async closeAccount(account: string): Promise<void> {
+    const displayed = await this.registration.getNotifications();
+    await Promise.all(
+      displayed
+        .filter(({ tag }) => tag.startsWith(`rime-job:${account}:`))
+        .map((notification) => this.dismiss(notification)),
+    );
+  }
+
+  async closeCurrent(tag: string, signal: AbortSignal): Promise<void> {
+    const shown = await this.current(tag);
+    signal.throwIfAborted();
+    // The snapshot belongs to this lock tenure. Its instance IDs are safe to
+    // journal even if the lock is released while the cache write is pending.
+    await Promise.all(shown.map((notification) => this.dismiss(notification)));
+  }
+
   close = async (tag: string, instance: string): Promise<void> => {
     const notifications = await this.registration.getNotifications({ tag });
     const target = notifications.find((notification) => stamp(notification)?.instance === instance);
     if (target === undefined) {
       // 確認通知の表示が進行中でも、push の存続中にこの個体を予約しておく。
-      await this.remember(instance);
+      await this.reserve(instance);
     } else {
       await this.dismiss(target);
     }
@@ -77,7 +99,7 @@ export class NotificationCleanup {
       notification.close();
       return;
     }
-    await this.remember(entry.instance);
+    await this.reserve(entry.instance);
     if (Date.now() - entry.shownAt >= MINIMUM_AGE_MS) notification.close();
   }
 
@@ -104,13 +126,17 @@ export class NotificationCleanup {
     );
   }
 
-  private async remember(instance: string): Promise<void> {
+  async reserve(instance: string): Promise<void> {
     const cache = await this.storage.open(CACHE);
     const expires = String(Date.now() + KEEP_UNDISPLAYED_MS);
     await cache.put(
       this.key(instance),
       new Response(null, { headers: { "x-rime-keep-until": expires } }),
     );
+    if (this.scheduleCleanup)
+      setTimeout(() => {
+        void this.collect().catch(() => {});
+      }, MINIMUM_AGE_MS);
   }
 
   private key(instance: string): string {

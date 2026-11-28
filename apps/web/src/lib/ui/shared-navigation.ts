@@ -1,0 +1,197 @@
+import type { JobOutcome } from "@rime/api-types";
+import { Jobs } from "../signer/jobs.ts";
+import { SharedMailbox, sharedHint, type SharedApprovalRow } from "../worker/shared-mailbox.ts";
+import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
+import type { Account } from "./account-flow.ts";
+
+type Hint = NonNullable<ReturnType<typeof sharedHint>>;
+const protectedRoutes = new Set([
+  "confirm",
+  "recover",
+  "join",
+  "devices",
+  "diagnostics",
+  "connect",
+]);
+const visitKey = ({ job, fence }: SharedApprovalRow) => `${job}:${fence}`;
+type PageUrl = Pick<Location, "pathname" | "search">;
+
+async function expectedWorker(): Promise<ServiceWorker | null> {
+  const container = navigator.serviceWorker;
+  if (container === undefined) return null;
+  const origin = location.origin;
+  const registration = await container.getRegistration(`${origin}/`);
+  const worker = container.controller ?? registration?.active;
+  return registration?.scope === `${origin}/` && worker?.scriptURL === `${origin}/service-worker.js`
+    ? worker
+    : null;
+}
+
+export async function wakeApproval(hint: Hint): Promise<void> {
+  try {
+    (await expectedWorker())?.postMessage(hint);
+  } catch {
+    // Opener, resume, or the next visible tick tries again.
+  }
+}
+
+export async function fromApprovalWorker(
+  event: MessageEvent<unknown>,
+  account: string,
+): Promise<boolean> {
+  const hint = sharedHint(event.data);
+  return (
+    event.isTrusted &&
+    event.source !== null &&
+    hint?.type === "approval.changed" &&
+    hint.account === account &&
+    event.source === (await expectedWorker())
+  );
+}
+
+export function approvalOutcome(account: Account, job: string): Promise<JobOutcome> {
+  return new Jobs(account.api.withSignal(AbortSignal.timeout(4000))).outcome(job);
+}
+
+export function currentForm(row: SharedApprovalRow, outcome: JobOutcome, now: number): boolean {
+  return (
+    outcome.job_id === row.job &&
+    outcome.approval?.fence === row.fence &&
+    outcome.approval.deadline === row.deadline &&
+    now < row.deadline
+  );
+}
+
+/** Only a visible page with a verified account wakes the worker or offers a confirmation. */
+// oxlint-disable eslint/max-lines-per-function -- listeners, ordering and timer share the lifetime of this page
+export function watchSharedApprovals(
+  account: Account,
+  navigate: (url: string) => void,
+  updateBanner: (count: number, url: string | undefined) => void,
+) {
+  const { accountId, key, rt, api } = account;
+  const mailbox = new SharedMailbox(rt.db);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  const visited = new Set<string>();
+  const opening = new Set<string>();
+  let running = false;
+  let next = false;
+  let retry = 5000;
+  const visible = () => !stopped && document.visibilityState === "visible";
+  const canNavigate = () =>
+    visible() && !protectedRoutes.has(location.pathname.split("/")[1] ?? "");
+
+  function confirmationJob(url: PageUrl): string | undefined {
+    if (url.pathname !== "/confirm") return undefined;
+    const query = parseConfirmQuery(new URLSearchParams(url.search));
+    return query?.accountId === accountId ? query.jobId : undefined;
+  }
+
+  async function recordConfirmation(url: PageUrl): Promise<void> {
+    const job = confirmationJob(url);
+    if (stopped || job === undefined || opening.has(job)) return;
+    opening.add(job);
+    try {
+      const row = await mailbox.read(
+        { account: accountId, device: key.publicKey, job },
+        AbortSignal.timeout(2000),
+      );
+      if (row?.phase === "ready" && row.deadline > api.now()) visited.add(visitKey(row));
+    } catch {
+      // The next check can record the visit while the confirmation is open.
+    } finally {
+      opening.delete(job);
+    }
+  }
+
+  async function check(wake: boolean): Promise<void> {
+    clearTimeout(timer);
+    if (!visible()) return;
+    if (running) {
+      next = true;
+      return;
+    }
+    running = true;
+    let pending = false;
+    try {
+      if (wake) await wakeApproval({ type: "approval.tick", account: accountId });
+      const rows = await mailbox.list(accountId, key.publicKey, AbortSignal.timeout(2000));
+      const ordered = rows.toSorted(
+        (a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job),
+      );
+      const active = ordered.filter((row) => row.deadline > api.now());
+      if (!visible()) return;
+      const ready = active.filter((row) => row.phase === "ready");
+      const currentJob = confirmationJob(location);
+      const viewed = ready.find((row) => row.job === currentJob);
+      if (viewed !== undefined) visited.add(visitKey(viewed));
+      const first = ready[0];
+      updateBanner(
+        ready.length,
+        first === undefined ? undefined : confirmUrl(accountId, first.job, first.deadline),
+      );
+      const candidate = canNavigate()
+        ? ready.find((row) => !visited.has(visitKey(row)))
+        : undefined;
+      const probe = candidate ?? first ?? active[0];
+      if (probe !== undefined) {
+        const observed = await approvalOutcome(account, probe.job);
+        const matches = currentForm(probe, observed, api.now());
+        pending = matches || active.length > 1;
+        if (matches && candidate !== undefined && canNavigate()) {
+          // A newer projection or a submitted choice can arrive while the outcome is in flight.
+          const latest = await mailbox.read(probe, AbortSignal.timeout(2000));
+          if (
+            canNavigate() &&
+            latest?.phase === "ready" &&
+            latest.fence === probe.fence &&
+            latest.digest === probe.digest &&
+            !visited.has(visitKey(probe)) &&
+            !opening.has(probe.job)
+          ) {
+            visited.add(visitKey(probe));
+            navigate(confirmUrl(accountId, probe.job, probe.deadline));
+          }
+        }
+      }
+      retry = 5000;
+    } catch {
+      retry = Math.min(retry + 5000, 15000);
+      pending = true;
+    } finally {
+      running = false;
+      if (visible() && (next || pending)) {
+        const delay = next ? 0 : retry;
+        next = false;
+        timer = setTimeout(() => {
+          void check(true);
+        }, delay);
+      }
+    }
+  }
+
+  const wake = () => {
+    void check(true);
+  };
+  const changed = (event: MessageEvent<unknown>) => {
+    void fromApprovalWorker(event, accountId)
+      .then((valid) => (valid ? check(false) : undefined))
+      .catch(() => {});
+  };
+  document.addEventListener("visibilitychange", wake);
+  globalThis.addEventListener("pageshow", wake);
+  navigator.serviceWorker?.addEventListener("controllerchange", wake);
+  navigator.serviceWorker?.addEventListener("message", changed);
+  void recordConfirmation(location);
+  wake();
+  function stop(): void {
+    stopped = true;
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", wake);
+    globalThis.removeEventListener("pageshow", wake);
+    navigator.serviceWorker?.removeEventListener("controllerchange", wake);
+    navigator.serviceWorker?.removeEventListener("message", changed);
+  }
+  return { stop, recordConfirmation };
+}

@@ -6,7 +6,7 @@ const spec = jobNotice("a".repeat(64), "b".repeat(64), 2000, false);
 const tag = spec.options.tag ?? "";
 
 function fixture() {
-  let current: Pick<Notification, "data" | "tag" | "close"> | undefined;
+  const displayed = new Map<string, Pick<Notification, "data" | "tag" | "close">>();
   const closed: unknown[] = [];
   const journal = new Map<string, Response>();
   const cache = {
@@ -21,7 +21,9 @@ function fixture() {
   const registration = {
     getNotifications: (filter?: GetNotificationOptions) =>
       Promise.resolve(
-        current !== undefined && (!filter || filter.tag === current.tag) ? [current] : [],
+        [...displayed.values()].filter(
+          (notification) => !filter || filter.tag === notification.tag,
+        ),
       ),
     showNotification: (_title: string, options?: NotificationOptions) => {
       const data: unknown = options?.data;
@@ -30,14 +32,14 @@ function fixture() {
         data,
         close: () => {
           closed.push(data);
-          if (current === notification) current = undefined;
+          if (displayed.get(notification.tag) === notification) displayed.delete(notification.tag);
         },
       };
-      current = notification;
+      displayed.set(notification.tag, notification);
       return Promise.resolve();
     },
   };
-  const make = () =>
+  const make = (scheduleCleanup = false) =>
     new NotificationCleanup(
       registration,
       {
@@ -45,10 +47,11 @@ function fixture() {
         open: () => Promise.resolve(cache),
       },
       "https://rime.example",
+      scheduleCleanup,
     );
   vi.useFakeTimers();
   vi.setSystemTime(1_000);
-  return { make, closed, journal, current: () => current };
+  return { make, closed, journal, current: () => displayed.get(tag) };
 }
 
 afterEach(() => {
@@ -97,3 +100,33 @@ it("remembers an ask notice whose display is still pending when the job finishes
   await worker.collect();
   expect(env.closed).toMatchObject([{ instance: "late-ask" }]);
 });
+
+it("closeCurrent scopes cleanup to the job and closeAccount scopes it to the account", async () => {
+  const env = fixture();
+  const worker = env.make();
+  const account = "a".repeat(64);
+  await worker.show(spec, "current");
+  await worker.show(jobNotice(account, "c".repeat(64), 2000, false), "other-job");
+  await worker.show(jobNotice("d".repeat(64), "b".repeat(64), 2000, false), "other-account");
+  vi.setSystemTime(32_000);
+  await worker.closeCurrent(tag, new AbortController().signal);
+  expect(env.closed).toMatchObject([{ instance: "current" }]);
+  await worker.closeAccount(account);
+  expect(env.closed).toMatchObject([{ instance: "current" }, { instance: "other-job" }]);
+});
+
+it.each([
+  { enabled: false, count: 0, closed: [] },
+  { enabled: true, count: 1, closed: [{ instance: "scheduled" }] },
+])(
+  "schedules the 31-second cleanup only when enabled ($enabled)",
+  async ({ enabled, count, closed }) => {
+    const env = fixture();
+    const worker = env.make(enabled);
+    await worker.show(spec, "scheduled");
+    await worker.close(tag, "scheduled");
+    expect(vi.getTimerCount()).toBe(count);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(env.closed).toMatchObject(closed);
+  },
+);

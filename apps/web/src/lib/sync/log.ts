@@ -32,6 +32,7 @@ import { isApprovalRecord } from "./shared-wire.ts";
 
 export interface PermissionLogOptions extends Reader {
   db: DbSource;
+  signal?: AbortSignal;
   /** Trusted bytes from TrustAnchor.first, a pairing envelope, or a kit. */
   anchor: Uint8Array;
 }
@@ -50,7 +51,13 @@ class DevicePermissionLog implements PermissionLog {
     const { api, accountId, key, db, anchor } = options;
     invariant(hex(accountId) && api.signer?.publicKey === key.publicKey);
     this.anchor = anchor.slice();
-    this.store = new LogStore({ db, origin: api.origin, accountId, deviceKey: key.publicKey });
+    this.store = new LogStore({
+      db,
+      origin: api.origin,
+      accountId,
+      deviceKey: key.publicKey,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
   }
 
   async catchUp(minimumSeq = 0): Promise<CatchUpResult> {
