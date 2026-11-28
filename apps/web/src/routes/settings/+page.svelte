@@ -2,15 +2,16 @@
   import { resolve } from "$app/paths";
   import { kitOrigin } from "../../lib/account/recovery-runtime.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
+  import Icon from "../../lib/ui/components/Icon.svelte";
+  import { pushState } from "../../lib/ui/notification-settings.ts";
 
-  const pushText = $derived(
-    app.push === "granted"
-      ? "オン"
-      : app.push === "denied"
-        ? "ブラウザで拒否されています"
-        : app.push === "unsupported"
-          ? "このブラウザでは使えません"
-          : "まだ許可していません",
+  const push = $derived(pushState(app.push));
+  const kitCount = $derived(
+    app.list?.devices.filter(
+      (device) =>
+        device.kind === "recovery_kit" &&
+        (device.state === "active" || device.state === "revocation_pending"),
+    ).length ?? 0,
   );
 </script>
 
@@ -25,44 +26,63 @@
   {:else}
     <h2 class="section">通知</h2>
     <ul class="list">
-      <li>
-        <span class="tx">
-          <b>署名の確認の通知</b>
-          <span>いまの状態: {pushText}</span>
-        </span>
-        {#if app.push === "default" || app.push === undefined}
-          <button type="button" class="small" onclick={() => app.turnOnPush()}>
-            通知を有効にする
-          </button>
-        {/if}
+      <li class="linked">
+        <a class="rowlink" href={resolve("/settings/notifications")}>
+          <span class="ic"><Icon name="bell" /></span>
+          <span class="tx">
+            <b>通知の設定</b>
+            <span>いまの状態: {push.text}</span>
+          </span>
+          <span class={push.chip}>{push.label}</span>
+          <span class="go"><Icon name="chev" /></span>
+        </a>
       </li>
-      <li>
-        <span class="tx">
-          <b>通知の診断</b>
-          <span>通知が届かないときに、原因を確かめます。</span>
-        </span>
-        <a class="button secondary small" href={resolve("/diagnostics")}>開く</a>
+      <li class="linked">
+        <a class="rowlink" href={resolve("/diagnostics")}>
+          <span class="ic"><Icon name="pulse" /></span>
+          <span class="tx">
+            <b>通知の診断</b>
+            <span>通知が届かないときに、原因を確かめます。</span>
+          </span>
+          <span class="go"><Icon name="chev" /></span>
+        </a>
       </li>
     </ul>
 
     <h2 class="section">鍵と復旧</h2>
     <ul class="list">
-      <li>
-        <span class="tx">
-          <b>端末と復旧キット</b>
-          <span>端末の追加・失効と、復旧キットの作成。</span>
-        </span>
-        <a class="button secondary small" href={resolve("/devices")}>開く</a>
+      <li class="linked">
+        <a class="rowlink" href={resolve("/devices")}>
+          <span class="ic"><Icon name="phone" /></span>
+          <span class="tx">
+            <b>端末と復旧キット</b>
+            <span>端末の追加・失効と、復旧キットの作成。</span>
+          </span>
+          {#if kitCount === 0}<span class="chip warn">キットなし</span>{/if}
+          <span class="go"><Icon name="chev" /></span>
+        </a>
       </li>
-      <li>
-        <span class="tx">
-          <b>復旧キットのページ</b>
-          <span>別のオリジンで、ファイルを作る・復旧します。</span>
-        </span>
+      <li class="linked">
         <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- 別オリジン（復旧キットのページ） -->
-        <a class="button secondary small" href={kitOrigin} rel="noopener noreferrer">開く</a>
+        <a class="rowlink" href={kitOrigin} rel="noopener noreferrer">
+          <span class="ic"><Icon name="lock" /></span>
+          <span class="tx">
+            <b>復旧キットのページ</b>
+            <span>別のオリジンで、ファイルを作る・復旧します。</span>
+          </span>
+          <span class="go"><Icon name="chev" /></span>
+        </a>
+      </li>
+      <li class="linked">
+        <a class="rowlink" href={resolve("/settings/transfer")}>
+          <span class="ic"><Icon name="key" /></span>
+          <span class="tx">
+            <b>nsec の移管について</b>
+            <span>別のアカウントで使っている鍵を、新しいアカウントに移す手続きの説明。</span>
+          </span>
+          <span class="go"><Icon name="chev" /></span>
+        </a>
       </li>
     </ul>
-    <p class="muted">通知の細かい設定と、鍵（nsec）の移管の説明は、次の更新で追加します。</p>
   {/if}
 </main>

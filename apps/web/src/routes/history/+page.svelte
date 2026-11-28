@@ -1,6 +1,101 @@
 <script lang="ts">
-  import { resolve } from "$app/paths";
+  import { untrack } from "svelte";
+  import { page } from "$app/state";
   import { app } from "../../lib/ui/app.svelte.ts";
+  import type { AuditFeed } from "../../lib/ui/audit-feed.ts";
+  import { NO_HELD, type HeldSecurity } from "../../lib/ui/audit-view.ts";
+  import SecurityEvents from "../../lib/ui/components/SecurityEvents.svelte";
+  import SignHistory from "../../lib/ui/components/SignHistory.svelte";
+  import { loadHistory, loadSecurityFeed, type HistoryLoad } from "../../lib/ui/history.ts";
+  import { describeError } from "../../lib/ui/messages.ts";
+
+  type View = "sign" | "security";
+  let chosen = $state<View>();
+  // 通知やリンクから `?view=security` で開ける。
+  const view = $derived<View>(
+    chosen ?? (page.url.searchParams.get("view") === "security" ? "security" : "sign"),
+  );
+
+  let loaded = $state<HistoryLoad>();
+  let loadFailure = $state("");
+  let feed = $state.raw<AuditFeed>();
+  let feedFailure = $state("");
+  let feedDone = $state(false);
+  let now = $state(0);
+
+  const held = $derived<HeldSecurity>(loaded?.held ?? NO_HELD);
+  const names = $derived(
+    new Map((app.list?.devices ?? []).map((device) => [device.device_key, device.name] as const)),
+  );
+
+  // 端末のログの読み取りは一度だけ。セキュリティの一覧も、端末がすでに持つ事実を重ねるのでこれを待つ。
+  let signLoad: Promise<void> | undefined;
+  const ensureSign = (): Promise<void> => (signLoad ??= readSign());
+
+  // 読み取りは同時に 1 件だけ（`signBusy` の間は読み直さない）。世代の番号で、古い要求の結果が新しい結果を上書きしない。
+  let signGeneration = 0;
+  let signBusy = $state(false);
+
+  /** 端末の記録の読み直し（失敗したあとの再試行）。読み取り中は何もしない。 */
+  function retrySign(): void {
+    if (signBusy) return;
+    signLoad = undefined;
+    void ensureSign();
+  }
+
+  async function readSign(): Promise<void> {
+    const account = app.account;
+    if (account === undefined) return;
+    signGeneration += 1;
+    const generation = signGeneration;
+    signBusy = true;
+    try {
+      const result = await loadHistory(account);
+      if (generation !== signGeneration) return;
+      loaded = result;
+      loadFailure = "";
+    } catch (cause) {
+      if (generation !== signGeneration) return;
+      loadFailure = describeError(cause);
+    } finally {
+      if (generation === signGeneration) {
+        signBusy = false;
+        now = account.api.now();
+      }
+    }
+  }
+
+  async function readSecurity(): Promise<void> {
+    const account = app.account;
+    if (account === undefined) return;
+    feedDone = false;
+    await ensureSign();
+    try {
+      feed = await loadSecurityFeed(account);
+      feedFailure = "";
+    } catch (cause) {
+      feed = undefined;
+      feedFailure = describeError(cause);
+    }
+    feedDone = true;
+    now = account.api.now();
+  }
+
+  $effect(() => {
+    if (app.phase !== "ready") return;
+    untrack(() => {
+      void ensureSign();
+    });
+  });
+
+  // セキュリティの一覧は、開いたときに読む（サーバへの要求が増えるため）。
+  $effect(() => {
+    if (app.phase === "ready" && view === "security" && !untrack(() => feedDone)) {
+      untrack(() => {
+        void readSecurity();
+      });
+    }
+  });
 </script>
 
 <svelte:head>
@@ -12,15 +107,68 @@
   {#if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
-    <p class="lead">署名の記録（自動・確認して許可・拒否）を、ここに出す予定です。</p>
-    <section class="card">
-      <h2>まだ表示できません</h2>
-      <p class="muted">
-        履歴の画面は準備中です。いまは、確認が必要な要求は通知から開く確認ページで判断できます。つないだアプリの状態は「アプリ」で見られます。
-      </p>
-      <div class="actions">
-        <a class="button secondary" href={resolve("/clients")}>アプリを見る</a>
+    <div class="seg" role="tablist" aria-label="履歴の種類">
+      <button
+        type="button"
+        role="tab"
+        id="tab-sign"
+        aria-selected={view === "sign"}
+        aria-controls="panel-sign"
+        onclick={() => (chosen = "sign")}
+      >
+        署名・暗号
+      </button>
+      <button
+        type="button"
+        role="tab"
+        id="tab-security"
+        aria-selected={view === "security"}
+        aria-controls="panel-security"
+        onclick={() => (chosen = "security")}
+      >
+        セキュリティ
+      </button>
+    </div>
+
+    {#if view === "sign"}
+      <div role="tabpanel" id="panel-sign" aria-labelledby="tab-sign">
+        {#if loadFailure !== ""}
+          <p class="error" role="alert">{loadFailure}</p>
+          <div class="actions">
+            <button type="button" class="secondary" onclick={retrySign} disabled={signBusy}>
+              端末の記録を読み直す
+            </button>
+          </div>
+        {:else if loaded === undefined}
+          <p role="status">読み込んでいます…</p>
+        {:else if !loaded.recorded}
+          <section class="card">
+            <h2>この形式のアカウントでは、署名の履歴を出せません</h2>
+            <p class="muted">
+              署名・暗号化・復号の履歴は、共有の確認に対応した形式のアカウントで記録します。「セキュリティ」の出来事は、このアカウントでも見られます。
+            </p>
+          </section>
+        {:else}
+          <SignHistory view={loaded.sign} {now} />
+        {/if}
       </div>
-    </section>
+    {:else}
+      <div role="tabpanel" id="panel-security" aria-labelledby="tab-security">
+        {#if !feedDone}
+          <p role="status">読み込んでいます…</p>
+        {:else}
+          <SecurityEvents
+            {feed}
+            {held}
+            context={{ self: app.account?.key.publicKey, names }}
+            {now}
+            failure={feedFailure}
+            heldFailure={loadFailure}
+            onRetry={retrySign}
+            retrying={signBusy}
+          />
+        {/if}
+      </div>
+    {/if}
   {/if}
 </main>

@@ -195,6 +195,8 @@ test.each([
   ["/devices", "端末"],
   ["/settings", "設定"],
   ["/diagnostics", "設定"],
+  ["/settings/notifications", "設定"],
+  ["/settings/transfer", "設定"],
 ])("%s highlights the %s tab", (path, label) => {
   renderReady(path);
   const current = within(screen.getByRole("navigation", { name: "メインメニュー" }))

@@ -48,7 +48,12 @@
     { href: "/clients", label: "アプリ", icon: "apps", match: ["/clients", "/connect"] },
     { href: "/history", label: "履歴", icon: "clock", match: ["/history"] },
     { href: "/devices", label: "端末", icon: "phone", match: ["/devices"] },
-    { href: "/settings", label: "設定", icon: "gear", match: ["/settings", "/diagnostics"] },
+    {
+      href: "/settings",
+      label: "設定",
+      icon: "gear",
+      match: ["/settings", "/settings/notifications", "/settings/transfer", "/diagnostics"],
+    },
   ] as const satisfies readonly {
     href: string;
     label: string;

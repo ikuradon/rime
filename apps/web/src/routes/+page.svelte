@@ -90,11 +90,12 @@
       <img class="deco" src={asset("favicon.svg")} alt="" />
       <p class="big" id="hero-title">
         <span class={app.push === "granted" ? "dot" : "dot warn"} aria-hidden="true"></span>
-        {app.push === "granted" ? "署名できます" : "通知がオフです"}
+        {app.push === "granted" ? "通知が届く状態です" : "通知がオフです"}
       </p>
       <p class="sub">
         {#if app.push === "granted"}
-          この端末（{self?.name ?? "名前なし"}）で、あなたが許可した範囲の署名を受け付けています。
+          この端末（{self?.name ??
+            "名前なし"}）に、署名の確認の通知が届きます。届かないときは、下の「通知の診断」で確かめられます。
         {:else}
           この端末（{self?.name ??
             "名前なし"}）では、署名の確認が届きません。下の「通知」で有効にしてください。
