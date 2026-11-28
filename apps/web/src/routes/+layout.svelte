@@ -1,12 +1,14 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { page } from "$app/state";
+  import { goto } from "$app/navigation";
   import { resolve } from "$app/paths";
   import { APP_NAME } from "#lib";
   // oxlint-disable-next-line import/no-unassigned-import -- 共通の CSS（副作用だけの読み込み）
   import "../lib/ui/app.css";
   import { app } from "../lib/ui/app.svelte.ts";
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
+  import { watchSharedApprovals } from "../lib/ui/shared-navigation.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import type { LayoutProps } from "./$types";
 
@@ -22,6 +24,16 @@
   // 復旧ページは自分で IndexedDB とロックを扱うので、そこでは起動しない（出たあとに起動する）。
   $effect(() => {
     if (page.url.pathname !== "/recover") void app.init();
+  });
+
+  $effect(() => {
+    const account = app.account;
+    if (app.phase === "ready" && account?.api.protocol === 2 && page.url.pathname !== "/recover")
+      return watchSharedApprovals(account, (url) => {
+        const target = new URL(url, window.location.origin);
+        void goto(resolve("/confirm") + target.search).catch(() => window.location.assign(url));
+      });
+    return undefined;
   });
 
   onMount(() => {

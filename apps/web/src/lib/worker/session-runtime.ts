@@ -6,7 +6,7 @@ import {
   loadCurrentDeviceKey,
   loadPairingIdentity,
 } from "../storage/index.ts";
-import { loadWasm, type Runtime } from "../ui/runtime.ts";
+import { jobProtocol, loadWasm, type Runtime } from "../ui/runtime.ts";
 import { boundedSync } from "./clock-sync.ts";
 import type { ServerClock } from "./clock.ts";
 
@@ -19,6 +19,7 @@ export async function runtime(origin: string): Promise<Runtime> {
   const dev = origin.startsWith("http:") && origin !== webOrigin;
   shared ??= {
     wasm,
+    protocol: jobProtocol,
     db: new Connection(),
     origin: dev ? webOrigin : origin,
     ...(dev ? { requestOrigin: origin } : {}),

@@ -25,6 +25,7 @@ function sessionOf(
     rt.requestOrigin ?? rt.origin,
     hooks.jobId,
     hooks.trace,
+    rt.protocol,
   );
   const { wasm, db } = rt;
   const anchor = identity.anchor;

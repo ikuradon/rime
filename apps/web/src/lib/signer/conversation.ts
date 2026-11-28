@@ -1,4 +1,4 @@
-import type { ClientSessionList, OutboundJob } from "@rime/api-types";
+import type { ClientSessionList, OutboundJob, UnsignedNostrEvent } from "@rime/api-types";
 import type { DeviceShare } from "../account/wasm.ts";
 import { ApiFailure } from "../api/index.ts";
 import { isApiError } from "./jobs.ts";
@@ -33,7 +33,7 @@ export async function withConversation<T>(
   }
 }
 
-export async function complete(
+export function complete(
   context: ConversationContext,
   job: OutboundJob,
   client: string,
@@ -42,18 +42,39 @@ export async function complete(
   share: DeviceShare,
   key: SignerKey,
 ): Promise<{ kind: "completed"; eventId: string }> {
-  const { jobs, wasm, signerKey } = context;
-  const { api } = jobs;
-  const session = "session" in answer ? answer.session : undefined;
+  const response = encryptedResponse(context, job, client, id, answer, key);
+  return completeResponse(context, job, client, answer, share, response);
+}
+
+export function encryptedResponse(
+  { jobs: { api }, wasm, signerKey }: ConversationContext,
+  job: OutboundJob,
+  client: string,
+  id: string,
+  answer: Answer,
+  key: SignerKey,
+): UnsignedNostrEvent {
   const payload = responseBody(wasm, id, answer);
   if (api.now() >= job.lease.expires_at || api.now() >= job.deadline) throw new NoReply();
-  const response = {
+  return {
     kind: NIP46_KIND,
     pubkey: signerKey,
     tags: [["p", client]],
     created_at: api.now(),
     content: wasm.nip44EncryptNip46(key, payload),
   };
+}
+
+export async function completeResponse(
+  { jobs, wasm }: ConversationContext,
+  job: OutboundJob,
+  client: string,
+  answer: Answer,
+  share: DeviceShare,
+  response: UnsignedNostrEvent,
+): Promise<{ kind: "completed"; eventId: string }> {
+  const { api } = jobs;
+  const session = "session" in answer ? answer.session : undefined;
   try {
     const reply = await jobs.complete(job.job_id, {
       lease: job.lease,
@@ -69,7 +90,9 @@ export async function complete(
       if (
         sessions.some(
           (row) =>
-            row.client_key === client && row.signer_key === signerKey && row.state === "blocked",
+            row.client_key === client &&
+            row.signer_key === response.pubkey &&
+            row.state === "blocked",
         )
       )
         throw new NoReply();

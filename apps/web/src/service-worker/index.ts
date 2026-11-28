@@ -1,9 +1,15 @@
 /// <reference lib="webworker" />
+// oxlint-disable import/max-dependencies -- entry point wires browser events to the two configured protocols
 
 // Service Worker of the Rime WebApp. The logic lives in $lib/worker (A10); this file only wires
 // the worker globals to it: push -> PushHandler, notificationclick -> the confirmation page.
 
-import { APPROVAL_CHANNEL, ACCOUNT_CHANNEL } from "../lib/ui/confirm-contract.ts";
+import {
+  APPROVAL_CHANNEL,
+  ACCOUNT_CHANNEL,
+  confirmationTarget,
+  parseConfirmQuery,
+} from "../lib/ui/confirm-contract.ts";
 import { openNotificationTarget } from "../lib/worker/click.ts";
 import { PushHandler } from "../lib/worker/handler.ts";
 import { CLEANUP_NOTIFICATIONS, NotificationCleanup } from "../lib/worker/notification-cleanup.ts";
@@ -14,6 +20,12 @@ import { Connection } from "../lib/storage/connection.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
 import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
 
+import { jobProtocol } from "../lib/ui/runtime.ts";
+import { parsePushMessage } from "../lib/worker/payload.ts";
+import { SharedWorker } from "../lib/worker/shared-worker.ts";
+import { openSharedSession } from "../lib/worker/shared-session.ts";
+import { sharedHint } from "../lib/worker/shared-mailbox.ts";
+
 declare const self: ServiceWorkerGlobalScope;
 
 const notifier = new NotificationCleanup(self.registration, self.caches, self.location.origin);
@@ -23,13 +35,16 @@ const collect = () => notifier.collect().catch(() => {});
 const clock = new ServerClock();
 const approvalChannel = new BroadcastChannel(APPROVAL_CHANNEL);
 const db = new Connection();
+const diagnostics = new WorkerDiagnostics(db);
 const handler = new PushHandler({
   open: openWorkerSession(self.location.origin, clock),
   syncClock: syncClock(self.location.origin, clock),
   notifier,
+  temporaryUpdates: jobProtocol === 2,
+  onRevoked: (account) => notifier.closeAccount(account),
   approvalChannel,
   approvalMailbox: new ApprovalMailbox(db),
-  diagnostics: new WorkerDiagnostics(db),
+  diagnostics,
   accountChannel: new BroadcastChannel(ACCOUNT_CHANNEL),
   locks: navigator.locks,
   now: () => clock.now(),
@@ -38,6 +53,32 @@ const handler = new PushHandler({
     console.warn("rime sw", where, error instanceof Error ? error.name : "error");
   },
 });
+
+const shared =
+  jobProtocol === 2
+    ? new SharedWorker({
+        db,
+        locks: navigator.locks,
+        notifier,
+        syncClock: syncClock(self.location.origin, clock),
+        open: openSharedSession(self.location.origin, clock),
+        changed: async (account, job, signal) => {
+          for (const client of await self.clients.matchAll({
+            type: "window",
+            includeUncontrolled: true,
+          })) {
+            signal.throwIfAborted();
+            if (new URL(client.url).origin === self.location.origin) {
+              // oxlint-disable-next-line unicorn/require-post-message-target-origin -- same-origin WindowClient
+              client.postMessage({ type: "approval.changed", account, job });
+            }
+          }
+        },
+        report: (where, error) => {
+          console.warn("rime sw", where, error instanceof Error ? error.name : "error");
+        },
+      })
+    : undefined;
 
 approvalChannel.addEventListener("message", (event) => {
   handler.receiveApproval(event.data);
@@ -60,20 +101,56 @@ function payload(event: PushEvent): unknown {
 }
 
 self.addEventListener("push", (event) => {
-  event.waitUntil(handler.handle(payload(event)));
+  const data = payload(event);
+  const message = shared === undefined ? null : parsePushMessage(data);
+  if (shared !== undefined && message?.type === "job") {
+    event.waitUntil(
+      shared
+        .push(message)
+        .catch(() => {})
+        .then(() => shared.tick(message.account_id)),
+    );
+  } else if (shared !== undefined && message?.type === "sync") {
+    event.waitUntil(handler.handle(data).then(() => shared.tick(message.account_id)));
+  } else event.waitUntil(handler.handle(data));
   event.waitUntil(collect());
 });
 
 self.addEventListener("message", (event) => {
-  if (event.isTrusted && event.data === CLEANUP_NOTIFICATIONS) event.waitUntil(collect());
+  if (!event.isTrusted) return;
+  if (event.data === CLEANUP_NOTIFICATIONS) event.waitUntil(collect());
+  if (
+    shared === undefined ||
+    event.source === null ||
+    !("url" in event.source) ||
+    event.source.type !== "window" ||
+    new URL(event.source.url).origin !== self.location.origin
+  )
+    return;
+  const hint = sharedHint(event.data);
+  if (hint?.type === "approval.tick") event.waitUntil(shared.tick(hint.account));
+  if (hint?.type === "approval.resume")
+    event.waitUntil(shared.resume(hint.account, hint.job).then(() => shared.tick(hint.account)));
 });
 
 self.addEventListener("notificationclick", (event) => {
   event.waitUntil(notifier.dismiss(event.notification).catch(() => {}));
   event.waitUntil(collect());
+  const attempt = crypto.randomUUID();
+  diagnostics.record("click", attempt);
+  const data: unknown = event.notification.data;
   event.waitUntil(
-    openNotificationTarget(self.clients, self.location.origin, event.notification.data).catch(
-      () => {},
-    ),
+    openNotificationTarget(self.clients, self.location.origin, data, (step) => {
+      diagnostics.record(step, attempt);
+    })
+      .catch(() => {
+        diagnostics.record("click-failed", attempt);
+      })
+      .then(() => diagnostics.flush()),
   );
+  if (shared !== undefined && data !== null && typeof data === "object" && "url" in data) {
+    const target = confirmationTarget(data.url, self.location.origin);
+    const query = target === null ? null : parseConfirmQuery(target.searchParams);
+    if (query !== null) event.waitUntil(shared.resume(query.accountId, query.jobId));
+  }
 });

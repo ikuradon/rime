@@ -3,6 +3,8 @@ import { STORES } from "../storage/schema.ts";
 
 const events = [
   "push",
+  "resume",
+  "replayed",
   "claim",
   "claim-failed",
   "ask",
@@ -15,6 +17,16 @@ const events = [
   "held",
   "notification-failed",
   "mailbox-failed",
+  "click",
+  "click-invalid",
+  "click-open",
+  "click-focus",
+  "click-focus-failed",
+  "click-navigate",
+  "click-navigate-failed",
+  "click-message",
+  "click-done",
+  "click-failed",
 ] as const;
 export type WorkerEvent = (typeof events)[number];
 export type Diagnostic = { at: number; event: WorkerEvent; attempt: string; count?: number };

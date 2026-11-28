@@ -97,12 +97,15 @@ export function decodeSharedRequest(
     if (!isRecord(envelope)) throw new NoReply();
     // Wasm rejected duplicate fields and validated the string arguments.
     const operation = JSON.stringify({ method: envelope["method"], params: envelope["params"] });
-    const bytes = new TextEncoder().encode(operation);
+    const encoder = new TextEncoder();
+    const bytes = encoder.encode(operation);
+    const legacy = encoder.encode(plaintext);
     try {
       return {
         parsed,
         binding,
         paramsHash: bytesToHex(sha256(bytes)),
+        legacyHash: bytesToHex(sha256(legacy)),
         identity: {
           client: event.pubkey,
           jobId: job.job_id,
@@ -112,6 +115,7 @@ export function decodeSharedRequest(
       };
     } finally {
       bytes.fill(0);
+      legacy.fill(0);
     }
   } catch {
     throw new NoReply();

@@ -19,7 +19,7 @@ export const UPDATE_TAG = "rime-update";
 
 export interface NoticeSpec {
   title: string;
-  options: NotificationOptions;
+  options: NotificationOptions & { renotify?: boolean };
 }
 
 export function jobNotice(

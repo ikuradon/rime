@@ -59,6 +59,25 @@ export class NotificationCleanup {
     });
   };
 
+  current(tag: string): Promise<readonly Displayed[]> {
+    return this.registration.getNotifications({ tag });
+  }
+
+  async closeAccount(account: string): Promise<void> {
+    const displayed = await this.registration.getNotifications();
+    await Promise.all(
+      displayed
+        .filter(({ tag }) => tag.startsWith(`rime-job:${account}:`))
+        .map((notification) => this.dismiss(notification)),
+    );
+  }
+
+  async closeCurrent(tag: string, signal: AbortSignal): Promise<void> {
+    const shown = await this.current(tag);
+    signal.throwIfAborted();
+    await Promise.all(shown.map((notification) => this.dismiss(notification, signal)));
+  }
+
   close = async (tag: string, instance: string): Promise<void> => {
     const notifications = await this.registration.getNotifications({ tag });
     const target = notifications.find((notification) => stamp(notification)?.instance === instance);
@@ -70,14 +89,15 @@ export class NotificationCleanup {
     }
   };
 
-  async dismiss(notification: Displayed): Promise<void> {
+  async dismiss(notification: Displayed, signal?: AbortSignal): Promise<void> {
     const entry = stamp(notification);
     if (entry === null) {
       // 更新前の通知は後で照合できないので、このオブジェクトだけを閉じる。
       notification.close();
       return;
     }
-    await this.remember(entry.instance);
+    await this.remember(entry.instance, signal);
+    signal?.throwIfAborted();
     if (Date.now() - entry.shownAt >= MINIMUM_AGE_MS) notification.close();
   }
 
@@ -104,13 +124,17 @@ export class NotificationCleanup {
     );
   }
 
-  private async remember(instance: string): Promise<void> {
+  private async remember(instance: string, signal?: AbortSignal): Promise<void> {
     const cache = await this.storage.open(CACHE);
+    signal?.throwIfAborted();
     const expires = String(Date.now() + KEEP_UNDISPLAYED_MS);
     await cache.put(
       this.key(instance),
       new Response(null, { headers: { "x-rime-keep-until": expires } }),
     );
+    setTimeout(() => {
+      void this.collect().catch(() => {});
+    }, MINIMUM_AGE_MS);
   }
 
   private key(instance: string): string {

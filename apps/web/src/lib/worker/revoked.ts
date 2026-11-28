@@ -9,6 +9,7 @@ import {
   type DbSource,
   type PairingIdentity,
 } from "../storage/index.ts";
+import { clearSharedMailboxIn } from "./shared-mailbox.ts";
 import { forgetPermissionLogIn } from "../sync/index.ts";
 
 export interface RevokedEnv {
@@ -72,8 +73,9 @@ export async function handleRevoked(
     // 持ち分の削除と、この端末の権限ログの消去（墓標）を一つの取引で確定する。途中で止まっても
     // 半分だけ適用された状態は残らない（コミットされなければどちらも残り、次の照会でやり直せる）。
     {
-      stores: [STORES.permissionLog],
+      stores: [STORES.permissionLog, STORES.approvalMailbox],
       write: (tx) => {
+        clearSharedMailboxIn(tx, identity.accountId, env.deviceKey);
         forgetPermissionLogIn(
           { db, origin: api.origin, accountId: identity.accountId, deviceKey: env.deviceKey },
           tx,

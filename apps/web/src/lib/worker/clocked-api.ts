@@ -19,8 +19,9 @@ export class ClockedApi extends ApiClient {
     /** 処理中のジョブ。終了の根拠にするのはこのジョブ自身の応答だけ。 */
     private readonly jobId?: string,
     private readonly trace?: (event: WorkerEvent) => void,
+    protocol: 1 | 2 = 1,
   ) {
-    super(origin, signer, transport, requestOrigin);
+    super(origin, signer, transport, requestOrigin, protocol);
   }
 
   override now(): number {

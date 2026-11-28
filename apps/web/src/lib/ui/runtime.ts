@@ -8,6 +8,8 @@ import type { SyncWasm } from "../sync/index.ts";
 /** wasm-pack が作る rime-wasm の、画面が使う部分。 */
 export type AppWasm = AccountWasm & SyncWasm & SignerWasm;
 
+export const jobProtocol: 1 | 2 = import.meta.env["VITE_RIME_JOB_PROTOCOL"] === "2" ? 2 : 1;
+
 export interface Runtime {
   wasm: AppWasm;
   db: Connection;
@@ -17,11 +19,18 @@ export interface Runtime {
   requestOrigin?: string;
   /** 試験用: API の送信先を差し替える。画面では使わない。 */
   transport?: typeof fetch;
+  protocol?: 1 | 2;
 }
 
 /** 端末鍵で署名する API クライアント。本番では署名するオリジンと送信先は同じ。 */
 export function apiFor(rt: Runtime, key?: DeviceKey): ApiClient {
-  return new ApiClient(rt.origin, key, rt.transport, rt.requestOrigin ?? rt.origin);
+  return new ApiClient(
+    rt.origin,
+    key,
+    rt.transport,
+    rt.requestOrigin ?? rt.origin,
+    rt.protocol ?? jobProtocol,
+  );
 }
 
 const bindings = import.meta.glob("../../../../../crates/rime-wasm/pkg/rime_wasm.js");

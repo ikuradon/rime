@@ -49,6 +49,7 @@ export interface PermissionLogScope {
   origin: string;
   accountId: string;
   deviceKey: string;
+  signal?: AbortSignal;
 }
 
 /** Call after the device's revocation is verified. The tombstone fences other tabs. */
@@ -67,10 +68,12 @@ export function forgetPermissionLogIn(scope: PermissionLogScope, tx: IDBTransact
 export class LogStore {
   private readonly db: DbSource;
   private readonly scope: string[];
+  private readonly signal: AbortSignal | undefined;
 
-  constructor({ db, origin, accountId, deviceKey }: PermissionLogScope) {
+  constructor({ db, origin, accountId, deviceKey, signal }: PermissionLogScope) {
     invariant(hex(accountId) && hex(deviceKey));
     this.db = db;
+    this.signal = signal;
     this.scope = [origin, accountId, deviceKey];
   }
 
@@ -89,9 +92,16 @@ export class LogStore {
   }
 
   assertActive(): Promise<void> {
-    return transact(this.db, [STORES.permissionLog], "readonly", undefined, (tx, _done, fail) => {
-      this.ifActive(tx.objectStore(STORES.permissionLog), fail, () => {});
-    });
+    return transact(
+      this.db,
+      [STORES.permissionLog],
+      "readonly",
+      undefined,
+      (tx, _done, fail) => {
+        this.ifActive(tx.objectStore(STORES.permissionLog), fail, () => {});
+      },
+      this.signal,
+    );
   }
 
   private ifActive(store: IDBObjectStore, fail: (error: Error) => void, run: () => void): void {
@@ -163,6 +173,7 @@ export class LogStore {
           .get([...this.scope, slot]);
         onSuccess(request, done);
       },
+      this.signal,
     );
   }
 
@@ -171,19 +182,26 @@ export class LogStore {
     matches: (value: T | undefined) => boolean,
     value: T,
   ): Promise<boolean> {
-    return transact(this.db, [STORES.permissionLog], "readwrite", false, (tx, done, fail) => {
-      const store = tx.objectStore(STORES.permissionLog);
-      const key = [...this.scope, slot];
-      this.ifActive(store, fail, () => {
-        // oxlint-disable-next-line typescript/no-unsafe-assignment -- rows are private structured clones written below
-        const request: IDBRequest<T | undefined> = store.get(key);
-        onSuccess(request, (current) => {
-          if (!matches(current)) return;
-          onSuccess(store.put(value, key), () => {
-            done(true);
+    return transact(
+      this.db,
+      [STORES.permissionLog],
+      "readwrite",
+      false,
+      (tx, done, fail) => {
+        const store = tx.objectStore(STORES.permissionLog);
+        const key = [...this.scope, slot];
+        this.ifActive(store, fail, () => {
+          // oxlint-disable-next-line typescript/no-unsafe-assignment -- rows are private structured clones written below
+          const request: IDBRequest<T | undefined> = store.get(key);
+          onSuccess(request, (current) => {
+            if (!matches(current)) return;
+            onSuccess(store.put(value, key), () => {
+              done(true);
+            });
           });
         });
-      });
-    });
+      },
+      this.signal,
+    );
   }
 }

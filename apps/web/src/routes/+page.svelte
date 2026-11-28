@@ -108,7 +108,8 @@
       <h2>通知</h2>
       {#if app.push === "granted"}
         <p class="success">
-          通知は有効です。要求が来るとロック画面に知らせます（内容は開くまで表示しません）。
+          通知は有効です。要求が来るとロック画面に知らせます。
+          {#if app.account?.api.protocol !== 2}内容は開くまで表示しません。{/if}
         </p>
       {:else if app.push === "denied"}
         <p class="warning">
@@ -125,6 +126,7 @@
           <button type="button" onclick={() => app.turnOnPush()}>通知を有効にする</button>
         </div>
       {/if}
+      <p><a href={resolve("/diagnostics")}>通知の診断</a></p>
     </section>
     <section class="card">
       <h2>つなぐ</h2>

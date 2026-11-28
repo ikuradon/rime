@@ -81,7 +81,10 @@ export class Jobs {
   }
 
   claim(id: string, request: JobClaimRequest = {}): Promise<JobClaim> {
-    return this.api.request("POST", this.target(id, "claim"), request);
+    return this.api.request("POST", this.target(id, "claim"), {
+      ...request,
+      ...(request.restart === undefined ? {} : { restart: leaseRef(request.restart) }),
+    });
   }
 
   async step<S extends JobStepReply["step"]>(
@@ -144,12 +147,23 @@ export class Jobs {
 }
 
 function sharedOutcome(outcome: JobOutcome): boolean {
-  const { state, approval, approval_deadline, response_fence, response_event_id } = outcome;
+  const {
+    state,
+    approval,
+    approval_deadline,
+    response_fence,
+    response_event_id,
+    lease_expires_at,
+  } = outcome;
+  if (lease_expires_at !== undefined && (!counter(lease_expires_at) || state !== "open"))
+    return false;
   if (
     approval !== undefined &&
     (!isRecord(approval) ||
       !counter(approval.fence) ||
+      approval.fence === 0 ||
       !counter(approval.deadline) ||
+      approval.deadline === 0 ||
       (state !== "open" && state !== "awaiting_approval"))
   )
     return false;

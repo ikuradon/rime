@@ -1,0 +1,545 @@
+// oxlint-disable import/max-dependencies, eslint/max-lines -- the shared job mixes a lease, ledger and one in-memory conversation
+import type { JobClaim, JobOutcome, Lease } from "@rime/api-types";
+import type { DeviceShare } from "../account/wasm.ts";
+import { approvalKey, onceSeconds } from "../sync/shared-state.ts";
+import type { ApprovalDisplay, ApprovalRecord, ApprovalSource } from "../sync/shared-types.ts";
+import { displayHash } from "../sync/shared-wire.ts";
+import type { PermissionLog, PermissionSnapshot, RequestIdentity } from "../sync/types.ts";
+import type { Nip46Request } from "../policy/index.ts";
+import {
+  completeResponse,
+  encryptedResponse,
+  withConversation,
+  type ConversationContext,
+} from "./conversation.ts";
+import type { PushResult, SignerOptions } from "./index.ts";
+import { consistentClaim, hex32, isApiError } from "./jobs.ts";
+import { current, finalize, permissionsFor, type DecisionRecord } from "./ledger.ts";
+import { perform, type Answer } from "./methods.ts";
+import { decodeSharedRequest, NoReply, verifiedRequest } from "./request.ts";
+import {
+  authorizeSharedEffect,
+  bindSharedRequest,
+  matchShortPermit,
+  mayRepublish,
+  sharedChoice,
+} from "./shared-ledger.ts";
+import { signingParts, type SignerConversation } from "./wasm.ts";
+import {
+  sharedProposal,
+  displayFor,
+  validSelection,
+  type SharedSelection,
+} from "./shared-proposal.ts";
+
+// The caller owns the job Web Lock throughout this operation.
+export async function handleSharedJob(
+  options: SignerOptions,
+  context: ConversationContext,
+  outcome: JobOutcome,
+): Promise<PushResult> {
+  const { jobs } = context;
+  const id = outcome.job_id;
+  const wait = outcome.approval;
+  if (outcome.state !== "open" && outcome.state !== "awaiting_approval") return { kind: "ignored" };
+  if (wait !== undefined) {
+    const snapshot = await current(options.log);
+    const pending = snapshot.shared?.pendingApprovals.get(
+      approvalKey({ jobId: id, approvalFence: wait.fence }),
+    );
+    if (pending === undefined) return { kind: "ignored" };
+    const choice = sharedChoice(
+      snapshot,
+      pending.record,
+      outcome,
+      pending.record.displayHash,
+      { version: 2 },
+      jobs.api.now(),
+    );
+    if (choice.kind === "waiting") return { kind: "ignored" };
+  }
+  let lease: Lease | undefined;
+  try {
+    let claim = await jobs.claim(id, wait === undefined ? {} : { approval_fence: wait.fence });
+    claim = checkedClaim(claim, id);
+    lease = claim.lease;
+    // An existing lease could have consumed a nonce before the worker stopped.
+    if (outcome.lease_expires_at !== undefined) {
+      claim = checkedClaim(await jobs.claim(id, { restart: lease }), id);
+      lease = claim.lease;
+    }
+    if (jobs.api.now() >= lease.expires_at) throw new NoReply();
+    return await inbound(options, context, claim, outcome);
+  } catch (error) {
+    if (lease !== undefined && !isApiError(error, "job_closed")) await jobs.release(id, lease);
+    if (
+      error instanceof NoReply ||
+      isApiError(error, "lease_lost") ||
+      isApiError(error, "job_closed") ||
+      isApiError(error, "not_found") ||
+      isApiError(error, "forbidden")
+    )
+      return { kind: "released" };
+    throw error;
+  }
+}
+
+function checkedClaim(claim: JobClaim, id: string) {
+  if (claim.job_id !== id || !consistentClaim(claim)) throw new NoReply();
+  return claim;
+}
+
+interface Inbound {
+  options: SignerOptions;
+  context: ConversationContext;
+  job: JobClaim;
+  outcome: JobOutcome;
+  share: DeviceShare;
+  key: SignerConversation;
+  identity: RequestIdentity;
+  parsed: ReturnType<typeof decodeSharedRequest>["parsed"];
+  paramsHash: string;
+  display: ApprovalDisplay;
+  request?: Nip46Request;
+}
+
+function inbound(
+  options: SignerOptions,
+  context: ConversationContext,
+  job: JobClaim,
+  outcome: JobOutcome,
+) {
+  const event = verifiedRequest(options.wasm, options.signerKey, job);
+  return withConversation(context, job, event.pubkey, async (share, key) => {
+    const decoded = decodeSharedRequest(options, job, key);
+    const { identity, parsed, paramsHash } = decoded;
+    const request = "request" in parsed ? parsed.request : undefined;
+    const eventId =
+      request?.method === "sign_event" ? options.wasm.eventId(request.event) : undefined;
+    const display = displayFor(identity.client, options.userKey, request, eventId);
+    const input: Inbound = {
+      options,
+      context,
+      job,
+      outcome,
+      share,
+      key,
+      identity,
+      parsed,
+      paramsHash,
+      display,
+      ...(request === undefined ? {} : { request }),
+    };
+    const binding = await bindSharedRequest(context.jobs, job.job_id, job.lease, decoded.binding);
+    if (binding.ownerJobId !== job.job_id)
+      return follow(input, binding.ownerJobId, binding.replayEventId);
+    return represent(input, decoded.legacyHash);
+  });
+}
+
+async function follow(
+  input: Inbound,
+  owner: string,
+  replay: string | undefined,
+): Promise<PushResult> {
+  if (replay === undefined) return { kind: "handled" };
+  const {
+    context: { jobs },
+    options: { log },
+    identity,
+    job,
+  } = input;
+  const outcome = await jobs.outcome(owner);
+  const snapshot = await current(log, job.sync_head);
+  const decision = snapshot.currentRequest(identity.client, identity.requestId)?.original;
+  if (decision !== undefined && decision.requestHash !== identity.requestHash) throw new NoReply();
+  if (!mayRepublish(outcome, replay, snapshot, decision, { version: 2 })) throw new NoReply();
+  return republish(input, snapshot, outcome, replay);
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- authorize the same bound response after recording its history candidate
+async function republish(
+  input: Inbound,
+  snapshot: PermissionSnapshot,
+  source: JobOutcome,
+  eventId: string,
+): Promise<PushResult> {
+  const {
+    context: { jobs },
+    options: { log },
+    job,
+    identity,
+    display,
+  } = input;
+  if (snapshot.memberVersion === undefined) throw new NoReply();
+  await appendApproval(log, snapshot, {
+    kind: "job_history",
+    jobId: job.job_id,
+    executionFence: job.lease.fence,
+    responseEventId: eventId,
+    jobDeadline: job.deadline,
+    client: identity.client,
+    display,
+    mode: "replay",
+    result: source.state === "expired_with_response" ? "error" : "ok",
+  });
+  const latest = await current(log);
+  if (
+    latest.memberVersion === undefined ||
+    !mayRepublish(
+      source,
+      eventId,
+      latest,
+      latest.currentRequest(identity.client, identity.requestId)?.original,
+      { version: 2 },
+    )
+  )
+    throw new NoReply();
+  await jobs.step(
+    job.job_id,
+    {
+      step: "authorize",
+      lease: job.lease,
+      sync_head: latest.head,
+      member_version: latest.memberVersion,
+    },
+    "authorized",
+  );
+  const reply = await jobs.step(
+    job.job_id,
+    { step: "republish", lease: job.lease, response_event_id: eventId },
+    "republished",
+  );
+  if (reply.event_id !== eventId) throw new NoReply();
+  return { kind: "republished", eventId };
+}
+
+async function represent(input: Inbound, legacyHash: string): Promise<PushResult> {
+  const {
+    options: { log },
+    context: { jobs },
+    job,
+    identity,
+  } = input;
+  const snapshot = await permissionsFor(log, jobs, job.sync_head, identity);
+  const prior = snapshot.currentRequest(identity.client, identity.requestId);
+  if (prior !== undefined) {
+    if (prior.original.jobId === job.job_id && prior.original.requestHash === identity.requestHash)
+      return execute(input, prior.original);
+    if (prior.original.requestHash !== legacyHash || prior.narrowed) throw new NoReply();
+    const outcome = await jobs.outcome(prior.currentJobId);
+    if (outcome.state !== "completed" || !hex32(outcome.response_event_id)) throw new NoReply();
+    if (!mayRepublish(outcome, outcome.response_event_id, snapshot, prior.original, { version: 2 }))
+      throw new NoReply();
+    return republish(input, snapshot, outcome, outcome.response_event_id);
+  }
+
+  const proposed = await proposedDecision(input, snapshot);
+  if (proposed === "ask") return defer(input, snapshot);
+  const latest = await current(log);
+  const moved = latest.head.seq !== snapshot.head.seq;
+  if (moved && proposed.approvalSource === undefined) throw new NoReply();
+  if (moved) {
+    const selected = sharedChoice(
+      latest,
+      identity,
+      input.outcome,
+      displayHash(input.display),
+      { version: 2 },
+      jobs.api.now(),
+    );
+    if (
+      selected.kind !== "ready" ||
+      selected.source.choiceSeq !== proposed.approvalSource?.choiceSeq
+    )
+      throw new NoReply();
+  }
+  const changed = await log.appendDecision(latest, proposed);
+  if (changed.result !== "appended") throw new NoReply();
+  return execute(input, proposed);
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- keep the policy order visible
+async function proposedDecision(
+  input: Inbound,
+  snapshot: PermissionSnapshot,
+): Promise<DecisionRecord | "ask"> {
+  const {
+    options,
+    context: { jobs },
+    job,
+    identity,
+    paramsHash,
+    request,
+    parsed,
+    display,
+    outcome,
+  } = input;
+  const base = { kind: "decision", ...identity } as const;
+  if ("error" in parsed) return { ...base, decision: { kind: "deny", reason: parsed.error } };
+  const wait = outcome.approval;
+  if (parsed.request.method === "connect" && wait === undefined) {
+    const connect = parsed.request;
+    const permit = await matchShortPermit(
+      snapshot,
+      jobs,
+      {
+        ...identity,
+        ...optionsKeys(options),
+        method: connect.method,
+        paramsHash,
+        clientGeneration: job.client_generation,
+        sessionKnown: snapshot.clients.get(identity.client)?.connected === true,
+        connectSecret: connect.secret !== null,
+        context: { version: 2 },
+      },
+      jobs.api.now(),
+    );
+    if (permit.kind === "wait") throw new NoReply();
+    if (permit.kind === "allow")
+      return { ...base, decision: { kind: "allow" }, onceSource: permit.source };
+  }
+  const evaluated = sharedProposal(snapshot, identity.client, options.signerKey, parsed.request);
+  if (evaluated.kind === "deny") return { ...base, decision: evaluated };
+  if (wait !== undefined) {
+    const choice = sharedChoice(
+      snapshot,
+      identity,
+      outcome,
+      displayHash(display),
+      { version: 2 },
+      jobs.api.now(),
+    );
+    if (choice.kind === "waiting") throw new NoReply();
+    if (choice.kind === "reconfirm") return "ask";
+    return adopt(input, snapshot, choice.action, choice.source);
+  }
+  if (request !== undefined && evaluated.kind === "ask" && request.method !== "connect") {
+    const permit = await matchShortPermit(
+      snapshot,
+      jobs,
+      {
+        ...identity,
+        ...optionsKeys(options),
+        method: request.method,
+        paramsHash,
+        clientGeneration: job.client_generation,
+        sessionKnown: snapshot.clients.get(identity.client)?.connected === true,
+        connectSecret: false,
+        context: { version: 2 },
+      },
+      jobs.api.now(),
+    );
+    if (permit.kind === "wait") throw new NoReply();
+    if (permit.kind === "allow")
+      return { ...base, decision: { kind: "allow" }, onceSource: permit.source };
+  }
+  if (evaluated.kind === "ask") return "ask";
+  return {
+    ...base,
+    decision: { kind: "allow" },
+    ...(request?.method === "logout" ? { effect: { kind: "logout" } } : {}),
+  };
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- validate and adopt a single verified choice
+async function adopt(
+  input: Inbound,
+  snapshot: PermissionSnapshot,
+  action: SharedSelection["action"],
+  source: ApprovalSource,
+): Promise<DecisionRecord> {
+  const {
+    identity,
+    context: { jobs },
+    options,
+    job,
+    request,
+    paramsHash,
+  } = input;
+  if (request === undefined) throw new NoReply();
+  const base = { kind: "decision", ...identity, approvalSource: source } as const;
+  if (action === "deny") return { ...base, decision: { kind: "deny", reason: "approval_denied" } };
+  const choice = snapshot.shared?.choices.get(approvalKey(source));
+  if (choice === undefined) throw new NoReply();
+  const selected: SharedSelection =
+    choice.record.action === "once"
+      ? { action: "once", ...(choice.record.template === "minimal" ? { template: "minimal" } : {}) }
+      : {
+          action: "always",
+          ...(choice.record.peerWarningAccepted === true ? { peerWarningAccepted: true } : {}),
+        };
+  if (!validSelection(input.display, selected)) throw new NoReply();
+  if (action === "once" && snapshot.shared?.once.has(approvalKey(source)) !== true) {
+    await appendApproval(options.log, snapshot, {
+      ...source,
+      ...optionsKeys(options),
+      kind: "approval_once",
+      client: identity.client,
+      method: request.method,
+      paramsHash,
+      expiresAt: choice.createdAt + onceSeconds,
+      clientGenerationAtClaim: job.client_generation,
+    });
+    // The permit is only usable after the outcome matches a successful history candidate.
+    snapshot = await current(options.log);
+    const reevaluated = sharedChoice(
+      snapshot,
+      identity,
+      input.outcome,
+      displayHash(input.display),
+      { version: 2 },
+      jobs.api.now(),
+    );
+    if (reevaluated.kind !== "ready" || reevaluated.source.choiceSeq !== source.choiceSeq)
+      throw new NoReply();
+  }
+  return {
+    ...base,
+    decision: { kind: "allow" },
+    ...(request.method === "connect"
+      ? {
+          effect: { kind: "connect", permissionsV2: { signKinds: [], crypto: [] } },
+          ...(request.secret === null ? {} : { consumeSecret: request.secret }),
+        }
+      : action === "always"
+        ? grant(request)
+        : {}),
+  };
+}
+
+function optionsKeys({ signerKey, userKey }: SignerOptions) {
+  return { signerKey, userKey };
+}
+
+function grant(request: Nip46Request): Pick<DecisionRecord, "effect"> {
+  if (request.method === "sign_event")
+    return {
+      effect: { kind: "grant", permissionsV2: { signKinds: [request.event.kind], crypto: [] } },
+    };
+  if ("peer" in request)
+    return {
+      effect: {
+        kind: "grant",
+        permissionsV2: { signKinds: [], crypto: [{ method: request.method, peer: request.peer }] },
+      },
+    };
+  throw new NoReply();
+}
+
+async function defer(input: Inbound, snapshot: PermissionSnapshot): Promise<PushResult> {
+  const {
+    context,
+    options: { log, wasm },
+    job,
+    identity,
+    key,
+    share,
+    display,
+    outcome,
+  } = input;
+  const expiry = encryptedResponse(
+    context,
+    job,
+    identity.client,
+    identity.requestId,
+    { error: "approval_deadline" },
+    key,
+  );
+  const recorded = await appendApproval(log, snapshot, {
+    kind: "approval_pending",
+    ...identity,
+    approvalFence: job.lease.fence,
+    display,
+    displayHash: displayHash(display),
+    expiryResponseEventId: wasm.eventId(expiry),
+    validUntilMax: outcome.approval === undefined ? job.deadline + 3600 : job.deadline,
+  });
+  if (!recorded) throw new NoReply();
+  try {
+    const { approval } = await context.jobs.step(
+      job.job_id,
+      {
+        step: "defer",
+        lease: job.lease,
+        expiry_response: expiry,
+        ...signingParts(wasm, share, expiry, job.signer_commitment),
+      },
+      "deferred",
+    );
+    if (approval.fence !== job.lease.fence) throw new NoReply();
+  } catch (error) {
+    const observed = await context.jobs.outcome(job.job_id);
+    if (observed.approval?.fence !== job.lease.fence) throw error;
+  }
+  return { kind: "deferred" };
+}
+
+async function execute(input: Inbound, record: DecisionRecord): Promise<PushResult> {
+  const {
+    options: { log, wasm, relayCandidates },
+    context,
+    job,
+    identity,
+    request,
+    key,
+    share,
+    display,
+  } = input;
+  const auth = () => authorizeLatest(input);
+  const initial = await auth();
+  let answer: Answer =
+    initial.kind === "deny"
+      ? { error: initial.reason }
+      : request === undefined
+        ? { error: "invalid_request" }
+        : request.method === "connect" && record.onceSource !== undefined
+          ? { result: request.secret ?? "ack" }
+          : await perform(context, job, request, [], relayCandidates ?? (() => []));
+  let snapshot = await current(log);
+  let response = encryptedResponse(context, job, identity.client, identity.requestId, answer, key);
+  const recordHistory = () =>
+    appendApproval(log, snapshot, {
+      kind: "job_history",
+      jobId: job.job_id,
+      executionFence: job.lease.fence,
+      responseEventId: wasm.eventId(response),
+      jobDeadline: job.deadline,
+      client: identity.client,
+      display,
+      mode: record.approvalSource === undefined ? "automatic" : "manual",
+      result: "result" in answer ? "ok" : record.decision.kind === "deny" ? "denied" : "error",
+    });
+  await recordHistory();
+  const latest = await auth();
+  if (latest.kind === "deny" && (!("error" in answer) || answer.error !== latest.reason)) {
+    answer = { error: latest.reason };
+    response = encryptedResponse(context, job, identity.client, identity.requestId, answer, key);
+    snapshot = await current(log);
+    await recordHistory();
+    const confirmed = await auth();
+    if (confirmed.kind !== "deny" || confirmed.reason !== latest.reason) throw new NoReply();
+  }
+  const result = await completeResponse(context, job, identity.client, answer, share, response);
+  if (record.effect?.kind === "connect" || record.effect?.kind === "grant")
+    await finalize(log, context.jobs, job.job_id);
+  return { ...result, display, automatic: record.approvalSource === undefined };
+}
+
+async function authorizeLatest({ options: { log }, context: { jobs }, job, identity }: Inbound) {
+  return authorizeSharedEffect(jobs, identity, job.lease, await current(log), {
+    version: 2,
+    clientGeneration: job.client_generation,
+  });
+}
+
+export async function appendApproval(
+  log: PermissionLog,
+  snapshot: PermissionSnapshot,
+  record: ApprovalRecord,
+): Promise<boolean> {
+  const reply = await log.appendApproval?.(snapshot, record);
+  if (reply?.result === "appended") return true;
+  if (reply?.result === "tag_taken") return false;
+  throw new NoReply();
+}

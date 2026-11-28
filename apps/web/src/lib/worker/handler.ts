@@ -307,14 +307,21 @@ export class PushHandler {
   }
 
   private async other(message: Exclude<PushMessage, JobMessage>): Promise<void> {
-    await this.show(updateNotice());
+    const instance = crypto.randomUUID();
+    const notice = updateNotice();
+    await this.show(notice, instance);
+    if (this.deps.temporaryUpdates === true && notice.options.tag !== undefined)
+      await this.hide(notice.options.tag, instance);
     // enrollment は画面が取り直すための合図だけ（SW は何も取りに行かない）。
     let relevant = message.type === "enrollment";
     if (message.type !== "enrollment") {
       relevant = await this.withSession(message);
     }
     // 画面は 30 秒おきと前面に戻ったときにも取り直す。ここで知らせるのは早める合図。
-    if (relevant) this.notifyPages(message.type);
+    if (relevant) {
+      this.notifyPages(message.type);
+      if (message.type === "revoked") await this.deps.onRevoked?.(message.account_id);
+    }
   }
 
   /** sync・devices_changed・revoked: 取りに行く側。画面に知らせてよいときだけ true。 */
