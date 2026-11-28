@@ -92,14 +92,23 @@ export class NotificationMailbox {
     );
   }
 
-  replace({ account, job }: Job, entry: Omit<ApprovalReplacement, "expiresAt">): Promise<void> {
-    return commit(this.db, [store], (tx) => {
-      tx.objectStore(store).put({ ...entry, expiresAt: Date.now() + keepMs }, [
-        replacement,
-        account,
-        job,
-      ]);
-    });
+  replace(
+    { account, job }: Job,
+    entry: Omit<ApprovalReplacement, "expiresAt">,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return commit(
+      this.db,
+      [store],
+      (tx) => {
+        tx.objectStore(store).put({ ...entry, expiresAt: Date.now() + keepMs }, [
+          replacement,
+          account,
+          job,
+        ]);
+      },
+      signal,
+    );
   }
 
   forgetReplacement({ account, job }: Job, instance: string, signal?: AbortSignal): Promise<void> {

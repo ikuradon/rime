@@ -16,9 +16,9 @@ import { SharedLocks } from "./handoff-e2e-locks.ts";
 import { SharedMailbox, clearSharedMailboxIn } from "./shared-mailbox.ts";
 import { SharedWorker } from "./shared-worker.ts";
 import { NotificationCleanup } from "./notification-cleanup.ts";
-import { NotificationMailbox } from "./notification-mailbox.ts";
+import { NotificationMailbox, recordCleanup } from "./notification-mailbox.ts";
 import { jobLockName } from "../ui/confirm-contract.ts";
-import { jobTag, NOTICE_ASK, NOTICE_JOB, type NoticeSpec } from "./notice.ts";
+import { jobNotice, jobTag, NOTICE_ASK, NOTICE_JOB, type NoticeSpec } from "./notice.ts";
 
 const account = hex(1);
 const device = hex(2);
@@ -122,6 +122,7 @@ function rig() {
     report,
     inspect,
     written,
+    shared,
     current,
     make,
     outcome(next: JobOutcome) {
@@ -371,6 +372,189 @@ test.each(["timeout", "error", "throw"])(
     }
   },
 );
+
+test.each(["read error", "read timeout", "write error", "write timeout"])(
+  "t105: a notification journal %s still delivers one temporary notice and runs the job",
+  async (failure) => {
+    const r = rig();
+    const tag = jobTag(account, job);
+    const { notifier, displayed, optionsShown } = notificationRig();
+    const sw = r.make(notifier);
+    await sw.tick(account);
+    const approval = displayed.get(tag);
+    r.outcome({ job_id: job, state: "open", session_applied: false });
+    const read = vi.spyOn(NotificationMailbox.prototype, "replacementFor");
+    const write = vi.spyOn(NotificationMailbox.prototype, "replace");
+    const receivedSignals: (AbortSignal | undefined)[] = [];
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      if (failure === "read error") read.mockRejectedValue(new Error("reading journal"));
+      if (failure === "read timeout")
+        read.mockImplementation((_job, signal) => {
+          receivedSignals.push(signal);
+          return Promise.withResolvers<undefined>().promise;
+        });
+      if (failure === "write error") write.mockRejectedValue(new Error("writing journal"));
+      if (failure === "write timeout")
+        write.mockImplementation((_job, _entry, signal) => {
+          receivedSignals.push(signal);
+          return Promise.withResolvers<void>().promise;
+        });
+
+      const deliver = async (count: number) => {
+        const delivery = sw.push(push);
+        await vi.waitFor(() => {
+          expect(r.run).toHaveBeenCalledTimes(count);
+          expect(optionsShown).toHaveLength(count + 1);
+        }, 500);
+        await delivery;
+        expect(optionsShown.at(-1)).toMatchObject({ body: NOTICE_JOB, tag: `${tag}:temporary` });
+        expect(displayed.get(tag)).toBe(approval);
+        expect(displayed.size).toBe(2);
+      };
+      await deliver(1);
+      await deliver(2);
+      expect(receivedSignals.map((signal) => signal?.aborted)).toEqual(
+        failure.endsWith("timeout") ? [true, true] : [],
+      );
+      vi.setSystemTime(Date.now() + 31_000);
+      await notifier.collect();
+      expect([...displayed.values()]).toEqual([approval]);
+    } finally {
+      read.mockRestore();
+      write.mockRestore();
+      vi.useRealTimers();
+    }
+  },
+);
+
+test("t105: a stalled read after display cannot delay a delivered job", async () => {
+  const r = rig();
+  const { notifier } = notificationRig();
+  const sw = r.make(notifier);
+  await sw.tick(account);
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  const received = Promise.withResolvers<AbortSignal | undefined>();
+  const journal = new NotificationMailbox(r.db);
+  const originalRead = journal.replacementFor.bind(journal);
+  const read = vi
+    .spyOn(NotificationMailbox.prototype, "replacementFor")
+    .mockImplementationOnce(originalRead)
+    .mockImplementationOnce((_ids, signal) => {
+      received.resolve(signal);
+      return Promise.withResolvers<undefined>().promise;
+    });
+  const cleanup: Promise<void>[] = [];
+  try {
+    await sw.push(push, (operation) => {
+      cleanup.push(operation);
+    });
+    expect(r.run).toHaveBeenCalledOnce();
+    expect(cleanup).toHaveLength(1);
+    const signal = await received.promise;
+    await Promise.all(cleanup);
+    expect(signal?.aborted).toBe(true);
+  } finally {
+    read.mockRestore();
+  }
+});
+
+test("t105: a failed notification journal read cannot block a submitted approval", async () => {
+  const r = rig();
+  const sw = r.make();
+  await sw.tick(account);
+  const row = await r.mailbox.read({ account, device, job });
+  if (row === undefined) throw new Error("missing projected form");
+  await r.mailbox.submit(row, { action: "deny" }, 100);
+  const read = vi
+    .spyOn(NotificationMailbox.prototype, "replacementFor")
+    .mockRejectedValueOnce(new Error("reading journal"));
+  try {
+    await sw.resume(account, job);
+    expect(r.written).toHaveBeenCalledOnce();
+    expect(r.run).toHaveBeenCalledOnce();
+  } finally {
+    read.mockRestore();
+  }
+});
+
+test("t105: a terminal outcome during replacement display reserves the late generic notice", async () => {
+  const r = rig();
+  const { notifier, displayed } = notificationRig();
+  const sw = r.make(notifier);
+  const show = notifier.show;
+  const operations: Promise<void>[] = [];
+  await sw.tick(account);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.spyOn(notifier, "show").mockImplementationOnce(async (spec, instance) => {
+      r.outcome({ job_id: job, state: "closed", session_applied: false });
+      await sw.resume(account, job);
+      vi.setSystemTime(Date.now() + 1);
+      await show(spec, instance);
+    });
+    await sw.push(push, (operation) => {
+      operations.push(operation);
+    });
+    await Promise.all(operations);
+    expect(displayed.get(jobTag(account, job))?.data).not.toHaveProperty("approvalFence");
+    vi.setSystemTime(Date.now() + 31_000);
+    await notifier.collect();
+    expect(displayed.size).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["time", "fence"])(
+  "t105: cleanup leaves the notification with a newer %s",
+  async (guard) => {
+    const r = rig();
+    const { notifier, displayed } = notificationRig();
+    const tag = jobTag(account, job);
+    const older = jobNotice(account, job, deadline, false);
+    older.options.tag = `${tag}:temporary`;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await notifier.show(older);
+      await commit(r.db, [STORES.approvalMailbox], (tx) => {
+        recordCleanup(tx, { account, job }, 1);
+      });
+      if (guard === "time") vi.setSystemTime(Date.now() + 1);
+      const newer = jobNotice(account, job, deadline, true);
+      newer.options.data = { approvalFence: guard === "fence" ? 2 : 1 };
+      await notifier.show(newer);
+      const approval = displayed.get(tag);
+      vi.setSystemTime(Date.now() + 31_000);
+      await r.make(notifier).cleanup();
+      expect(await new NotificationMailbox(r.db).cleanups()).toEqual([]);
+      expect([...displayed.values()]).toEqual([approval]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+test("t105: a verified new fence drops the old replacement even when display fails", async () => {
+  const r = rig();
+  const next = { ...pending, approvalFence: 2 };
+  r.shared.pendingApprovals.set(approvalKey(next), {
+    author: device,
+    originSeq: 2,
+    createdAt: 100,
+    record: next,
+  });
+  r.outcome({ ...wait, approval: { fence: 2, deadline } });
+  const entries = new NotificationMailbox(r.db);
+  await entries.replace({ account, job }, { original: "old", instance: "replacement", fence: 1 });
+  r.show.mockRejectedValueOnce(new Error("show failed"));
+  await r.make().resume(account, job);
+  expect(await r.mailbox.read({ account, device, job })).toMatchObject({
+    fence: 2,
+    phase: "ready",
+  });
+  expect(await entries.replacementFor({ account, job })).toBeUndefined();
+});
 
 test.each([false, true])(
   "N2: terminal cleanup after lock release does no job work (restart: %s)",

@@ -23,6 +23,7 @@ import { Tenure } from "./tenure.ts";
 
 type JobPush = Extract<PushMessage, { type: "job" }>;
 const NOTIFICATION_LOOKUP_MS = 250;
+const NOTIFICATION_STORAGE_MS = 100;
 const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
 const temporaryTag = (tag: string) => `${tag}:temporary`;
@@ -88,40 +89,71 @@ export class SharedWorker {
     spec.options.renotify = false;
     const shown = await this.currentNotice(tag);
     const instance = crypto.randomUUID();
-    if (shown === null) {
-      spec.options.tag = temporaryTag(tag);
-    } else {
-      const ids = { account, job };
-      const previous = await this.notifications.replacementFor(ids);
-      const stamp = shown
-        .map((notice) => notificationStamp(notice))
-        .find((value) => value !== null);
-      const observed =
-        stamp?.fence === undefined ? undefined : { original: stamp.instance, fence: stamp.fence };
-      const carried =
-        stamp &&
-        previous &&
-        (stamp.instance === previous.instance || stamp.instance === previous.previous)
-          ? { original: previous.original, fence: previous.fence, previous: stamp.instance }
-          : undefined;
-      const replaced = observed ?? carried;
-      if (replaced !== undefined) {
-        // Commit before asking the OS to replace the visible individual. Keep
-        // the replacement visible until verification can also observe dismissal.
-        await this.notifications.replace(ids, { ...replaced, instance });
-        await this.show(spec, instance);
-        // Terminal projection can commit while the OS is displaying the
-        // replacement. If it invalidated the record, this is now transient.
-        if ((await this.notifications.replacementFor(ids))?.instance !== instance) {
-          const cleanup = this.options.notifier.reserve(instance).catch(() => {});
-          keepAlive?.(cleanup);
-        }
-        return;
-      }
+    const ids = { account, job };
+    const replaced =
+      shown === null
+        ? null
+        : await this.withNotificationStorage((signal) =>
+            this.recordReplacement(ids, shown, instance, signal),
+          );
+    const reserve = () => this.options.notifier.reserve(instance).catch(() => {});
+    if (replaced === null) spec.options.tag = temporaryTag(tag);
+    if (replaced !== true) {
+      const cleanup = reserve();
+      keepAlive?.(cleanup);
     }
-    const cleanup = this.options.notifier.reserve(instance).catch(() => {});
-    keepAlive?.(cleanup);
     await this.show(spec, instance);
+    if (replaced === true) {
+      // A terminal projection can invalidate the record while the OS displays
+      // the replacement. An unknown result leaves reconciliation to later wakes.
+      const cleanup = this.withNotificationStorage(
+        async (signal) =>
+          (await this.notifications.replacementFor(ids, signal))?.instance === instance,
+      ).then((stillCurrent) => (stillCurrent === false ? reserve() : undefined));
+      keepAlive?.(cleanup);
+    }
+  }
+
+  private async recordReplacement(
+    ids: { account: string; job: string },
+    shown: Awaited<ReturnType<NotificationCleanup["current"]>>,
+    instance: string,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const previous = await this.notifications.replacementFor(ids, signal);
+    const stamp = shown.map((notice) => notificationStamp(notice)).find((value) => value !== null);
+    const observed =
+      stamp?.fence === undefined ? undefined : { original: stamp.instance, fence: stamp.fence };
+    const carried =
+      stamp &&
+      previous &&
+      (stamp.instance === previous.instance || stamp.instance === previous.previous)
+        ? { original: previous.original, fence: previous.fence, previous: stamp.instance }
+        : undefined;
+    const entry = observed ?? carried;
+    if (entry === undefined) return false;
+    // Keep the active notice until the replacement is durably recorded.
+    signal.throwIfAborted();
+    await this.notifications.replace(ids, { ...entry, instance }, signal);
+    return true;
+  }
+
+  private async withNotificationStorage<T>(
+    action: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T | null> {
+    const controller = new AbortController();
+    const timeout = Promise.withResolvers<null>();
+    const timer = setTimeout(() => {
+      controller.abort();
+      timeout.resolve(null);
+    }, NOTIFICATION_STORAGE_MS);
+    try {
+      return await Promise.race([action(controller.signal), timeout.promise]);
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private present(tag: string, action: () => Promise<void>): Promise<void> {
@@ -272,9 +304,14 @@ export class SharedWorker {
       }
       return;
     }
-    const replacement = await this.notifications.replacementFor({ account, job }, signal);
-    if (replacement !== undefined && replacement.fence !== wait.fence)
-      await this.notifications.forgetReplacement({ account, job }, replacement.instance, signal);
+    await this.withNotificationStorage(async (storageSignal) => {
+      const ids = { account, job };
+      const journalSignal = AbortSignal.any([signal, storageSignal]);
+      const replacement = await this.notifications.replacementFor(ids, journalSignal);
+      if (replacement !== undefined && replacement.fence !== wait.fence)
+        await this.notifications.forgetReplacement(ids, replacement.instance, journalSignal);
+    });
+    signal.throwIfAborted();
     let snapshot = await current(log);
     const pending = this.pending(snapshot, outcome);
     if (pending === undefined) {
