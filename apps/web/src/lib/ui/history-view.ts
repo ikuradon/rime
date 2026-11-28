@@ -108,7 +108,14 @@ function rowOf(id: string, confirmed: ConfirmedHistory): HistoryRow {
     };
   }
   if (record.result === "denied")
-    return { id, at: occurredAt, app, what, note: `${note} · 応答しませんでした`, kind: "denied" };
+    return {
+      id,
+      at: occurredAt,
+      app,
+      what,
+      note: "要求を拒否しました（アプリにはエラーが返りました）",
+      kind: "denied",
+    };
   if (record.result === "error")
     return {
       id,

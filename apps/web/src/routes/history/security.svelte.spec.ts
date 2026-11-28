@@ -21,6 +21,7 @@ const fixtures = vi.hoisted((): Fixtures => ({
   requests: [],
   shared: undefined,
   offline: false,
+  catchUpFails: false,
 }));
 vi.mock("$app/state", () => ({ page: fixtures.page }));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({ app: fixtures.app }));

@@ -12,20 +12,46 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-test("explains the single transfer path with the 72-hour wait and cancellation", () => {
+test("limits the single transfer path to a key already in use, and says a free key needs no transfer", () => {
   render(Transfer);
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("nsec の移管について");
-  expect(screen.getByText(/nsec を扱う手続きは、この移管の 1 本です/u)).toBeTruthy();
+  expect(screen.getByText(/別のアカウントですでに使われているときの手続きです/u)).toBeTruthy();
+  expect(
+    screen.getByText(/別のアカウントで使われている鍵を移す手続きは、この移管の 1 本です/u),
+  ).toBeTruthy();
+  expect(screen.getByText(/どのアカウントでも使われていない nsec は、移管なしで/u)).toBeTruthy();
+  expect(screen.queryByText(/nsec を扱う手続きは、この移管の 1 本です/u)).toBeNull();
+});
+
+test("separates the wait, the server's confirmation and finishing the import on this device", () => {
+  render(Transfer);
   const steps = within(screen.getByRole("list", { name: "移管のながれ" })).getAllByRole("listitem");
   expect(
-    steps.map((step) => step.querySelector("b")?.textContent?.replace(/（.*）$/u, "")),
-  ).toEqual(["証明を送る", "72 時間待つ", "移管が確定する"]);
+    steps.map((step) => step.querySelector("b")?.textContent?.replace(/（[^（）]*）$/u, "")),
+  ).toEqual(["証明を送る（申請）", "待つ", "サーバで確定する", "この端末で取り込みを終える"]);
   expect(steps[0]?.textContent).toContain("nsec そのものはサーバに送りません");
+  expect(steps[0]?.textContent).toContain("まだ移管は終わっていません");
+  // 待機期間は、元のアカウントに使える端末があるときだけ
+  expect(steps[1]?.textContent).toContain("使える端末があるときは、申請から 72 時間待ちます");
   expect(steps[1]?.textContent).toContain("元の端末から取り消せます");
-  expect(steps[2]?.textContent).toContain("元のアカウントの、この鍵の端末はすべて失効します");
-  expect(
-    screen.getByText("元のアカウントに使える端末がないときは、待たずにすぐ移管します。"),
-  ).toBeTruthy();
+  expect(steps[1]?.textContent).toContain("使える端末がないときは、待機期間はありません");
+  // サーバでの確定は条件つき
+  expect(steps[2]?.textContent).toContain("条件");
+  expect(steps[2]?.textContent).toContain("24 時間以内に確定できなかったときは期限切れ");
+  // 確定のあと、この端末で nsec を入れ直す
+  expect(steps[3]?.textContent).toContain("nsec をもう一度入力して、取り込みを完了します");
+  expect(steps[3]?.textContent).toContain("完了するまで、この端末ではこの鍵を使えません");
+});
+
+test("says what stops on the old account: signing with this key, not the devices themselves", () => {
+  render(Transfer);
+  const text = document.body.textContent;
+  expect(text).toContain("元の端末では、この鍵で署名できなくなります");
+  expect(text).toContain("元の端末そのものは失効せず");
+  expect(text).toContain("接続用の鍵（B）とほかのデータも残ります");
+  // 端末全体が失効するように読める文は書かない
+  expect(text).not.toContain("この鍵の端末はすべて失効");
+  expect(text).not.toContain("待たずにすぐ移管します");
 });
 
 test("says the architecture's sentence about what an nsec can and cannot bring back", () => {

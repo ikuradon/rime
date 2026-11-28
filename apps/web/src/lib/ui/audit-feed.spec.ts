@@ -1,6 +1,7 @@
 import { expect, test } from "vite-plus/test";
 import { ApiFailure } from "../api/index.ts";
 import {
+  MAX_DATE_SECONDS,
   MAX_PAGE_ENTRIES,
   MAX_PAGES,
   MAX_SECURITY_SEQ,
@@ -204,4 +205,45 @@ test("a network or server failure is passed on unchanged", async () => {
     request: (): Promise<never> => Promise.reject(new ApiFailure("network")),
   };
   await expect(readAuditFeed(source)).rejects.toMatchObject({ code: "network" });
+});
+
+const at = (value: number) => page([fact(1, { occurred_at: value })], 1);
+
+test("F2: a time the Date object cannot show is rejected; the limit itself is accepted", () => {
+  expect(MAX_DATE_SECONDS).toBe(8_640_000_000_000);
+  expect(parseAuditPage(at(MAX_DATE_SECONDS), 0).entries).toHaveLength(1);
+  expect(() => parseAuditPage(at(MAX_DATE_SECONDS + 1), 0)).toThrow(ApiFailure);
+  expect(() => parseAuditPage(at(2 ** 53 - 1), 0)).toThrow(ApiFailure);
+});
+
+test("F6: from the second page on, the same position keeps the same token and a new position changes it", async () => {
+  const advanced = server([page([fact(1)], 1), page([fact(2)], 2), page([], 2)]);
+  expect((await readAuditFeed(advanced.source)).endSeq).toBe(2);
+  // 位置が変わらないのに token が違う
+  const sameSeqNewToken = server([
+    page([fact(1)], 1),
+    { entries: [], end_cursor: cursor(99), end_seq: 1 },
+  ]);
+  await expect(readAuditFeed(sameSeqNewToken.source)).rejects.toMatchObject({
+    code: "invalid_response",
+  });
+  // 位置が進んだのに token が同じ
+  const newSeqSameToken = server([
+    page([fact(1)], 1),
+    { entries: [fact(2)], end_cursor: cursor(1), end_seq: 2 },
+  ]);
+  await expect(readAuditFeed(newSeqSameToken.source)).rejects.toMatchObject({
+    code: "invalid_response",
+  });
+});
+
+test("F6: the first page, read from the literal 0, may answer with any valid token; a re-read from 0 is the same read", async () => {
+  const first = server([page([], 0)]);
+  expect((await readAuditFeed(first.source)).entries).toEqual([]);
+  const again = server([page([fact(1)], 1), page([], 1)]);
+  const one = await readAuditFeed(again.source);
+  const twoSource = server([page([fact(1)], 1), page([], 1)]);
+  expect(await readAuditFeed(twoSource.source)).toEqual(one);
+  expect(again.seen[0]).toBe("/v1/security-changes/after/0");
+  expect(twoSource.seen[0]).toBe("/v1/security-changes/after/0");
 });

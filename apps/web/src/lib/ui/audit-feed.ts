@@ -59,6 +59,13 @@ function seqNumber(value: unknown, min: number): value is number {
   );
 }
 
+/** JS の `Date` が表せる最大の時刻（秒）。これを超える時刻は描画で例外になるので、解析で拒否する。 */
+export const MAX_DATE_SECONDS = 8_640_000_000_000;
+
+function dateSeconds(value: unknown): value is number {
+  return seqNumber(value, 0) && value <= MAX_DATE_SECONDS;
+}
+
 function hex32(value: unknown): value is string {
   return typeof value === "string" && HEX32.test(value);
 }
@@ -79,7 +86,7 @@ function readEntry(raw: unknown): SecurityChange {
       !seqNumber(seq, 1) ||
       !hex32(sourceId) ||
       !isEventKind(eventKind) ||
-      !seqNumber(at, 0) ||
+      !dateSeconds(at) ||
       !(actor === null || hex32(actor)) ||
       !hex32(target)
     )
@@ -186,6 +193,10 @@ export async function readAuditFeed(source: FeedSource): Promise<AuditFeed> {
       `/v1/security-changes/after/${cursor}`,
     );
     const parsed = parseAuditPage(raw, after);
+    // 2 ページ目以降（最初のリテラル `0` を除く）は、位置が変わらないなら同じ token、進むなら違う token。
+    // token の中身は解釈しない（HMAC の検証はサーバの仕事）。矛盾した応答だけを見つける。
+    if (cursor !== "0" && (parsed.endSeq === after) !== (parsed.endCursor === cursor))
+      return invalid();
     for (const entry of parsed.entries) {
       if (entry.kind === "fact") {
         // 同じ事実を二度出さない（source_id は事実の識別子）。

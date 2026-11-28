@@ -7,7 +7,7 @@
     type HistoryKind,
     type HistoryView,
   } from "../history-view.ts";
-  import { whenText } from "../audit-text.ts";
+  import { isoTime, whenText } from "../audit-text.ts";
   import type { IconName } from "../icons.ts";
   import Icon from "./Icon.svelte";
 
@@ -65,7 +65,7 @@
   {/each}
 </div>
 
-{#each groups as group (group.label)}
+{#each groups as group (group.key)}
   <h2 class="section">{group.label}</h2>
   <ul class="list" aria-label={group.label}>
     {#each group.rows as row (row.id)}
@@ -83,7 +83,7 @@
         </span>
         <span class="meta">
           <span class={label.tone === "plain" ? "chip" : `chip ${label.tone}`}>{label.text}</span>
-          <time datetime={new Date(row.at * 1000).toISOString()}>{whenText(row.at, now)}</time>
+          <time datetime={isoTime(row.at)}>{whenText(row.at, now)}</time>
         </span>
       </li>
     {/each}

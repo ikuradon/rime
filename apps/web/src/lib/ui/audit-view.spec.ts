@@ -1,6 +1,6 @@
 import type { SecurityChange } from "@rime/api-types";
 import { expect, test } from "vite-plus/test";
-import { dayLabel, groupRows, RETENTION_SECONDS, whenText } from "./audit-text.ts";
+import { dayLabel, groupRows, isoTime, RETENTION_SECONDS, whenText } from "./audit-text.ts";
 import { auditRows, heldFromPolicy, NO_HELD, type HeldFact } from "./audit-view.ts";
 import { emptyPolicyState } from "../sync/policy-record.ts";
 
@@ -233,4 +233,38 @@ test("labels days and times in the viewer's local time", () => {
   const later = new Date(2026, 10, 29, 9, 0).getTime() / 1000;
   expect(whenText(at, later)).toBe("11-24");
   expect(whenText(later - 60, later)).toBe("08:59");
+});
+
+test("F1: groups carry their own keys, so the same day can appear twice without a clash", () => {
+  const rows = auditRows(
+    [
+      fact(1, "device_added", { occurred_at: NOW - 60 }),
+      fact(2, "device_revoked", { occurred_at: NOW - 86_400 }),
+      fact(3, "key_imported", { occurred_at: NOW - 30 }),
+    ],
+    NO_HELD,
+    {},
+  );
+  const groups = groupRows(rows, NOW);
+  expect(groups.map((group) => group.label)).toEqual(["きょう", "きのう", "きょう"]);
+  expect(new Set(groups.map((group) => group.key)).size).toBe(3);
+  expect(groups.map((group) => group.rows.length)).toEqual([1, 1, 1]);
+});
+
+test("F2: a time that cannot be shown reads 不明 and gets its own group, without throwing", () => {
+  expect(whenText(9e15, NOW)).toBe("不明");
+  expect(whenText(Number.NaN, NOW)).toBe("不明");
+  expect(isoTime(9e15)).toBeUndefined();
+  expect(isoTime(0)).toBe("1970-01-01T00:00:00.000Z");
+  expect(dayLabel(9e15, NOW)).toBe("日時不明");
+  const rows = auditRows([], { facts: [held(1, { occurredAt: 9e15 })], gaps: [] }, {});
+  expect(groupRows(rows, NOW).map((group) => group.label)).toEqual(["日時不明"]);
+});
+
+test("F3: when the device log is unknown, a gap is not called the device's own gap", () => {
+  const [unknown] = auditRows([gap(1, 3, "retention")], NO_HELD, { heldKnown: false });
+  expect(unknown?.title).toBe("サーバでは、この期間の記録を表示できません");
+  expect(unknown?.detail).toContain("端末にあるかどうかは分かりません");
+  const [known] = auditRows([gap(1, 3, "retention")], NO_HELD, { heldKnown: true });
+  expect(known?.title).toBe("この期間の記録は表示できません");
 });

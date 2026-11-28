@@ -3,6 +3,7 @@ import { dayLabel } from "./audit-text.ts";
 
 export interface HistoryGroup {
   label: string;
+  key: string;
   rows: HistoryRow[];
 }
 
@@ -13,7 +14,7 @@ export function groupLabelFor(rows: readonly HistoryRow[], now: number): History
     const label = dayLabel(row.at, now);
     const current = groups.at(-1);
     if (current?.label === label) current.rows.push(row);
-    else groups.push({ label, rows: [row] });
+    else groups.push({ label, key: row.id, rows: [row] });
   }
   return groups;
 }

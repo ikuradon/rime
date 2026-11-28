@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { AuditFeed } from "../audit-feed.ts";
-  import { groupRows, whenText, type AuditContext } from "../audit-text.ts";
+  import { groupRows, isoTime, whenText, type AuditContext } from "../audit-text.ts";
   import { auditRows, type HeldSecurity } from "../audit-view.ts";
   import Icon from "./Icon.svelte";
 
@@ -10,6 +10,8 @@
     context,
     now,
     failure = "",
+    heldFailure = "",
+    onRetry,
   }: {
     /** サーバのフィード。読めなかったときは undefined（端末が持つ記録だけを出す）。 */
     feed: AuditFeed | undefined;
@@ -18,13 +20,32 @@
     now: number;
     /** フィードを読めなかった理由（利用者向けの文）。 */
     failure?: string;
+    /** この端末の記録（暗号化ログ）を読めなかった理由。空なら読めている（照合済みの空を含む）。 */
+    heldFailure?: string;
+    /** 端末の記録を読み直す。 */
+    onRetry?: () => void;
   } = $props();
 
-  const rows = $derived(auditRows(feed?.entries ?? [], held, context));
+  const rows = $derived(
+    auditRows(feed?.entries ?? [], held, { ...context, heldKnown: heldFailure === "" }),
+  );
   const groups = $derived(groupRows(rows, now));
 </script>
 
 <p class="lead">端末の追加や失効、鍵の取り込みや移管など、アカウントの安全に関わる出来事です。</p>
+
+{#if heldFailure !== ""}
+  <p class="warning" role="alert">
+    <span class="note-title">この端末の記録を読めませんでした</span>
+    {heldFailure}
+    サーバの記録の欠落が、この端末にもないとは限りません。
+  </p>
+  {#if onRetry !== undefined}
+    <div class="actions">
+      <button type="button" class="secondary" onclick={onRetry}>端末の記録を読み直す</button>
+    </div>
+  {/if}
+{/if}
 
 {#if failure !== ""}
   <p class="warning" role="alert">
@@ -40,7 +61,7 @@
   </p>
 {/if}
 
-{#each groups as group (group.label)}
+{#each groups as group (group.key)}
   <h2 class="section">{group.label}</h2>
   <ul class="list" aria-label={group.label}>
     {#each group.rows as row (row.id)}
@@ -58,14 +79,14 @@
             {#if row.mismatch === true}<span class="chip warn">記録が食い違っています</span>{/if}
           {/if}
           {#if row.at !== undefined}
-            <time datetime={new Date(row.at * 1000).toISOString()}>{whenText(row.at, now)}</time>
+            <time datetime={isoTime(row.at)}>{whenText(row.at, now)}</time>
           {/if}
         </span>
       </li>
     {/each}
   </ul>
 {:else}
-  {#if failure === ""}
+  {#if failure === "" && heldFailure === ""}
     <section class="card">
       <h2>まだ出来事はありません</h2>
       <p class="muted">端末の追加・失効、nsec の取り込み・移管があると、ここに並びます。</p>

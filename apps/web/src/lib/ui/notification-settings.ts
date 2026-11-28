@@ -1,5 +1,5 @@
 import { sharedNoticeBody } from "../worker/notice-body.ts";
-import { NOTICE_TITLE } from "../worker/notice.ts";
+import { NOTICE_ASK, NOTICE_JOB, NOTICE_TITLE } from "../worker/notice.ts";
 import type { PushStatus } from "./push.ts";
 
 /** 通知の許可の状態の表示（設定の一覧と通知の設定で同じ文にする）。 */
@@ -36,3 +36,18 @@ export function noticePreview(details: boolean, automatic: boolean): NoticePrevi
   });
   return { title: NOTICE_TITLE, body };
 }
+
+/** 版 1（既定のビルド）の通知。設定は読まず、いつも一般の文言（`lib/worker/notice.ts` の `jobNotice`）。 */
+export const v1Notices: readonly (NoticePreview & { label: string })[] = [
+  { label: "自動で処理する要求（処理の前に出ます）", title: NOTICE_TITLE, body: NOTICE_JOB },
+  { label: "確認が必要な要求", title: NOTICE_TITLE, body: NOTICE_ASK },
+];
+
+/**
+ * iPhone のプレビューの案内。「設定」アプリに Rime と該当の項目が表示される場合の手順として書く。
+ * 項目の名前・選択肢は iOS の版で違うことがあり、実機では未確認なので例として扱う。
+ */
+export const IOS_PREVIEW = {
+  title: "iPhone では、プレビューの設定も確かめられます",
+  body: "iPhone の「設定」アプリの通知の一覧に Rime が表示され、「プレビューを表示」の項目があるときは、ロック解除後だけに見せる選択肢（例:「ロックされていないとき」）にしておくと、iPhone がロックされている間は内容が隠れます。項目の名前や選択肢は iOS の版で違うことがあり、Rime では実機で確かめていません。Rime の設定とは別に、iPhone 側の設定が優先されます。",
+} as const;

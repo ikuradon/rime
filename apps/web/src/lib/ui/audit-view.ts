@@ -166,7 +166,7 @@ export function auditRows(
       id: `gap:${range.from}-${range.through}:${range.reason}`,
       seq: range.through,
       kind: "gap",
-      ...describeGap(range),
+      ...describeGap(range, context),
     });
   }
   return rows.toSorted((a, b) => b.seq - a.seq);

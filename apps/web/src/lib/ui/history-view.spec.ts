@@ -68,7 +68,8 @@ test("sorts confirmed rows newest first and labels automatic, confirmed, denied 
     ["failed", "リアクション"],
   ]);
   expect(view.rows[0]?.note).toBe("同じ応答をもう一度送りました");
-  expect(view.rows[1]?.note).toContain("応答しませんでした");
+  expect(view.rows[1]?.note).toBe("要求を拒否しました（アプリにはエラーが返りました）");
+  expect(view.rows[1]?.note).not.toContain("応答しませんでした");
 });
 
 test("an approval that ran out is an expired row, not a success", () => {

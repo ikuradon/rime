@@ -32,6 +32,12 @@
   let signLoad: Promise<void> | undefined;
   const ensureSign = (): Promise<void> => (signLoad ??= readSign());
 
+  /** 端末の記録の読み直し（失敗したあとの再試行）。 */
+  function retrySign(): void {
+    signLoad = undefined;
+    void ensureSign();
+  }
+
   async function readSign(): Promise<void> {
     const account = app.account;
     if (account === undefined) return;
@@ -113,6 +119,11 @@
       <div role="tabpanel" id="panel-sign" aria-labelledby="tab-sign">
         {#if loadFailure !== ""}
           <p class="error" role="alert">{loadFailure}</p>
+          <div class="actions">
+            <button type="button" class="secondary" onclick={retrySign}>
+              端末の記録を読み直す
+            </button>
+          </div>
         {:else if loaded === undefined}
           <p role="status">読み込んでいます…</p>
         {:else if !loaded.recorded}
@@ -137,6 +148,8 @@
             context={{ self: app.account?.key.publicKey, names }}
             {now}
             failure={feedFailure}
+            heldFailure={loadFailure}
+            onRetry={retrySign}
           />
         {/if}
       </div>

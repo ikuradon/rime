@@ -88,6 +88,8 @@ export interface Fixtures {
   shared: unknown;
   /** true の間、サーバのフィードは通信に失敗する。 */
   offline: boolean;
+  /** true の間、端末のログの読み取り（catch-up）が失敗する。 */
+  catchUpFails: boolean;
 }
 
 export function resetFixtures(fixtures: Fixtures): void {
@@ -96,6 +98,7 @@ export function resetFixtures(fixtures: Fixtures): void {
   fixtures.page.url = new URL("https://rime.example/history");
   fixtures.shared = shared();
   fixtures.offline = false;
+  fixtures.catchUpFails = false;
   let index = 0;
   Object.assign(fixtures.app, {
     phase: "ready",
@@ -119,7 +122,11 @@ export function resetFixtures(fixtures: Fixtures): void {
       },
       log: {
         catchUp: () =>
-          Promise.resolve({ result: "current", snapshot: { shared: fixtures.shared } }),
+          Promise.resolve(
+            fixtures.catchUpFails
+              ? { result: "unavailable" }
+              : { result: "current", snapshot: { shared: fixtures.shared } },
+          ),
       },
     },
   });

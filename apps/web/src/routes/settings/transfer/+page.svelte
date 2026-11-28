@@ -7,6 +7,7 @@
     TRANSFER_DANGER,
     TRANSFER_LIMIT,
     TRANSFER_RANGE,
+    TRANSFER_SCOPE,
     TRANSFER_STEPS,
   } from "../../../lib/ui/transfer-text.ts";
 </script>
@@ -21,11 +22,8 @@
   {#if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
-    <p class="lead">
-      いま使っている nsec が、別のアカウントですでに使われているとき、元の nsec
-      を持っている証明を送って、新しいアカウントに移す手続きです。nsec を扱う手続きは、この移管の 1
-      本です。
-    </p>
+    <p class="lead">{TRANSFER_SCOPE.lead}</p>
+    <p class="muted">{TRANSFER_SCOPE.free}</p>
 
     <p class="notice vio" role="note">
       <span class="note-title">{TRANSFER_RANGE.title}</span>
@@ -36,10 +34,6 @@
     <section class="card">
       <Steps label="移管のながれ" steps={TRANSFER_STEPS} />
     </section>
-
-    <p class="success" role="note">
-      元のアカウントに使える端末がないときは、待たずにすぐ移管します。
-    </p>
 
     <h2 class="section">はじめかた</h2>
     <p class="muted">

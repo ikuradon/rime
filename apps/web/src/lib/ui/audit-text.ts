@@ -35,6 +35,8 @@ export interface AuditContext {
   self?: string | undefined;
   /** 端末の公開鍵 → 端末の名前（名簿から）。 */
   names?: ReadonlyMap<string, string>;
+  /** false: この端末の記録を読めていない。サーバの欠落を、端末にとっての欠落と言い切らない。 */
+  heldKnown?: boolean;
 }
 
 /** 欠落の範囲（両端を含む連番）。 */
@@ -99,9 +101,20 @@ export function describeFact(
   return FACT_TEXT[kind](target, by, context);
 }
 
-export function describeGap(range: GapRange): Pick<AuditRow, "title" | "detail" | "tone" | "icon"> {
+export function describeGap(
+  range: GapRange,
+  context: AuditContext = {},
+): Pick<AuditRow, "title" | "detail" | "tone" | "icon"> {
   const count = range.through - range.from + 1;
   const amount = count === 1 ? "1 件" : `最大 ${count} 件`;
+  if (context.heldKnown === false) {
+    return {
+      title: "サーバでは、この期間の記録を表示できません",
+      detail: `この端末の記録を読めていないので、端末にあるかどうかは分かりません（${amount}）。`,
+      tone: "warn",
+      icon: "warn",
+    };
+  }
   return {
     title: "この期間の記録は表示できません",
     detail:
@@ -114,7 +127,10 @@ export function describeGap(range: GapRange): Pick<AuditRow, "title" | "detail" 
 }
 
 export interface AuditGroup {
+  /** 見出しの文字。同じ見出しが離れて現れることがある（復元で連番と時刻の順が食い違うため）。 */
   label: string;
+  /** グループの一意なキー（先頭の行の ID）。見出しの文字をキーにしない。 */
+  key: string;
   rows: AuditRow[];
 }
 
@@ -125,8 +141,19 @@ function dayStart(seconds: number): number {
   return Math.floor(new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime() / 1000);
 }
 
-/** 「きょう」「きのう」「過去 30 日」「30 日より前」。 */
+/** `Date` で表せる時刻か（範囲外・非数は「不明」と表示する）。 */
+export function showableTime(at: number): boolean {
+  return Number.isFinite(at) && Math.abs(at) <= 8_640_000_000_000;
+}
+
+/** `<time datetime>` に入れる ISO 文字列。表せなければ undefined。 */
+export function isoTime(at: number): string | undefined {
+  return showableTime(at) ? new Date(at * 1000).toISOString() : undefined;
+}
+
+/** 「きょう」「きのう」「過去 30 日」「30 日より前」。時刻が表せなければ「日時不明」。 */
 export function dayLabel(at: number, now: number): string {
+  if (!showableTime(at)) return "日時不明";
   const today = dayStart(now);
   if (at >= today) return "きょう";
   if (at >= today - DAY) return "きのう";
@@ -146,7 +173,7 @@ export function groupRows(rows: readonly AuditRow[], now: number): AuditGroup[] 
     }
     const current = groups.at(-1);
     if (current?.label === label) current.rows.push(row);
-    else groups.push({ label, rows: [row] });
+    else groups.push({ label, key: row.id, rows: [row] });
   });
   return groups;
 }
@@ -155,6 +182,7 @@ const pad = (n: number): string => String(n).padStart(2, "0");
 
 /** 「21:02」（きょう）、「きのう 18:20」、「11-24」（それより前）。 */
 export function whenText(at: number, now: number): string {
+  if (!showableTime(at)) return "不明";
   const date = new Date(at * 1000);
   const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
   const today = dayStart(now);
