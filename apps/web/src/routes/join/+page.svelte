@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- 追加の待ち受けの配線の入口。
   import { onMount } from "svelte";
   import { resolve } from "$app/paths";
   import type { RecipientEnrollment } from "../../lib/account/index.ts";
@@ -9,6 +10,7 @@
   import { describeError } from "../../lib/ui/messages.ts";
   import { ignore } from "../../lib/ui/time.ts";
   import InviteQr from "../../lib/ui/components/InviteQr.svelte";
+  import Steps from "../../lib/ui/components/Steps.svelte";
 
   let invite = $state("");
   let until = $state(0);
@@ -160,6 +162,31 @@
       </button>
     </div>
   {:else}
+    {#if !expired}
+      <section class="card" aria-label="追加の進み具合">
+        <Steps
+          label="この端末を追加してもらう手順"
+          steps={[
+            {
+              title: "コードを作る",
+              detail: "この端末で、招待コードを作りました。",
+              state: "done",
+            },
+            {
+              title: "ほかの端末で、この QR を読み取る",
+              detail: "すでに Rime を使っている端末の「端末」のページで読み取ります。",
+              state: "now",
+            },
+            {
+              title: "ほかの端末で承認する",
+              detail: "承認するまで、この端末は使えません。",
+              state: "todo",
+            },
+            { title: "この端末で使えるようになる", detail: "", state: "todo" },
+          ]}
+        />
+      </section>
+    {/if}
     <section class="card">
       <h2>招待コード</h2>
       <p class="muted">

@@ -1,5 +1,5 @@
 /* oxlint-disable typescript/no-extraneous-class, eslint/max-classes-per-file -- 環境の差し替え（fake） */
-import { cleanup, render, screen } from "@testing-library/svelte";
+import { cleanup, render, screen, within } from "@testing-library/svelte";
 import { createRawSnippet } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { confirmUrl } from "../lib/ui/confirm-contract.ts";
@@ -31,7 +31,7 @@ vi.mock("../lib/ui/shared-navigation.ts", () => ({
   },
 }));
 vi.mock("$app/navigation", () => ({ afterNavigate: () => {}, goto: () => Promise.resolve() }));
-vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
+vi.mock("$app/paths", () => ({ resolve: (path: string) => path, asset: (path: string) => path }));
 
 import Layout from "./+layout.svelte";
 
@@ -142,7 +142,7 @@ test.each(["getSubscription", "subscribe"])(
   },
 );
 
-test.each(["/", "/devices", "/clients", "/connect"])(
+test.each(["/", "/devices", "/clients", "/connect", "/history", "/settings"])(
   "承認待ちのリンクが %s に表示され、確認先を指す",
   (path) => {
     stubFull();
@@ -156,3 +156,63 @@ test.each(["/", "/devices", "/clients", "/connect"])(
     );
   },
 );
+
+const tabs = [
+  ["ホーム", "/"],
+  ["アプリ", "/clients"],
+  ["履歴", "/history"],
+  ["端末", "/devices"],
+  ["設定", "/settings"],
+] as const;
+
+function renderReady(path: string): void {
+  stubFull();
+  fixtures.app.phase = "ready";
+  fixtures.app.account = { api: { protocol: 2 } };
+  fixtures.page.url = new URL(path, "https://rime.example");
+  render(Layout, { children, params: {}, data: {} });
+}
+
+test("the main menu has five tabs: ホーム・アプリ・履歴・端末・設定, in that order", () => {
+  renderReady("/");
+  const nav = screen.getByRole("navigation", { name: "メインメニュー" });
+  const links = within(nav).getAllByRole("link");
+  expect(links.map((link) => link.textContent.trim())).toEqual(tabs.map(([label]) => label));
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(tabs.map(([, href]) => href));
+  expect(links.map((link) => link.getAttribute("aria-current"))).toEqual([
+    "page",
+    null,
+    null,
+    null,
+    null,
+  ]);
+});
+
+test.each([
+  ["/clients", "アプリ"],
+  ["/connect", "アプリ"],
+  ["/history", "履歴"],
+  ["/devices", "端末"],
+  ["/settings", "設定"],
+  ["/diagnostics", "設定"],
+])("%s highlights the %s tab", (path, label) => {
+  renderReady(path);
+  const current = within(screen.getByRole("navigation", { name: "メインメニュー" }))
+    .getAllByRole("link")
+    .filter((link) => link.getAttribute("aria-current") === "page");
+  expect(current.map((link) => link.textContent.trim())).toEqual([label]);
+});
+
+test("the confirmation page is a focused screen without the menu", () => {
+  renderReady("/confirm");
+  expect(screen.queryByRole("navigation", { name: "メインメニュー" })).toBeNull();
+  expect(screen.getByText("本体の画面")).toBeTruthy();
+});
+
+test("the menu is not offered before the account is ready", () => {
+  stubFull();
+  fixtures.app.phase = "none";
+  fixtures.page.url = new URL("/", "https://rime.example");
+  render(Layout, { children, params: {}, data: {} });
+  expect(screen.queryByRole("navigation", { name: "メインメニュー" })).toBeNull();
+});

@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- アプリの一覧の配線の入口。操作ごとの部品と文言の import がある
   import { untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
@@ -15,6 +16,7 @@
     type ClientSettings,
   } from "../../lib/ui/clients.ts";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
+  import { alwaysConfirmKinds, kindLabel } from "../../lib/ui/kinds.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
   import { describePermissions, MINIMAL_PERMISSIONS } from "../../lib/ui/permissions.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
@@ -175,16 +177,19 @@
 </script>
 
 <svelte:head>
-  <title>クライアント | Rime</title>
+  <title>アプリ | Rime</title>
 </svelte:head>
 
 <main>
-  <h1>クライアント</h1>
+  <h1>アプリ</h1>
 
   {#if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
-    <p class="muted">この署名器につないだことのある Nostr クライアントです。</p>
+    <p class="lead">
+      この署名器につないだことのある Nostr
+      クライアント（アプリ）です。権限をここで確かめ、変えられます。
+    </p>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     {#each stoppedWithoutRow as [client, message] (client)}
       <p class="error" role="alert">{short(client)} {message}</p>
@@ -200,7 +205,8 @@
       <p role="status">読み込んでいます…</p>
     {:else if rows.length === 0}
       <p class="notice">
-        まだクライアントはありません。「接続」のページで bunker URI を作ってつないでください。
+        まだアプリはありません。ホームの「アプリをつなぐ」から、bunker URI
+        を作ってつないでください。
       </p>
     {/if}
 
@@ -311,6 +317,28 @@
           {/if}
         </li>
       {/each}
+    </ul>
+    <h2 class="section">どのアプリでも、いつも毎回確認する種類</h2>
+    <p class="muted small">
+      次の種類は、権限を変えても「今後自動」にはできません。署名のたびに確認します。
+    </p>
+    <ul class="list" aria-label="いつも毎回確認する種類の一覧">
+      {#each alwaysConfirmKinds() as kind (kind)}
+        <li class="locked">
+          <span class="tx"><b>{kindLabel(kind)}</b></span>
+          <span class="chip warn">毎回確認</span>
+        </li>
+      {/each}
+    </ul>
+    <h2 class="section">常に拒否</h2>
+    <ul class="list" aria-label="常に拒否する種類の一覧">
+      <li>
+        <span class="tx">
+          <b>{kindLabel(24133)}・未対応のメソッド</b>
+          <span>アプリの許可や確認でも通しません。</span>
+        </span>
+        <span class="chip bad">拒否</span>
+      </li>
     </ul>
   {/if}
 </main>

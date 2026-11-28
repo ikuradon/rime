@@ -245,3 +245,20 @@ test("a failing resume of a saved approval is shown, not swallowed", async () =>
   expect(await screen.findByText(/中断していた承認を完了できませんでした/u)).toBeTruthy();
   expect(await screen.findByText("接続中")).toBeTruthy();
 });
+
+test("the apps screen lists what is always confirmed and always denied, from the signer's own sets", async () => {
+  const { alwaysConfirm } = await import("../../lib/signer/sign-rules.ts");
+  render(Page);
+  await screen.findByRole("button", { name: "権限を変える" });
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("アプリ");
+  const confirm = screen.getByRole("list", { name: "いつも毎回確認する種類の一覧" });
+  expect(within(confirm).getAllByRole("listitem")).toHaveLength(alwaysConfirm.size);
+  expect(within(confirm).getByText("プロフィール · kind 0")).toBeTruthy();
+  expect(within(confirm).getByText("フォロー · kind 3")).toBeTruthy();
+  expect(within(confirm).getAllByText("毎回確認")).toHaveLength(alwaysConfirm.size);
+  const denied = screen.getByRole("list", { name: "常に拒否する種類の一覧" });
+  expect(within(denied).getByText(/kind 24133/u)).toBeTruthy();
+  // 権限のスイッチは checkbox のまま、状態を role=switch で伝える。
+  await userEvent.setup().click(screen.getByRole("button", { name: "権限を変える" }));
+  expect(screen.getAllByRole("switch")).toHaveLength(7);
+});

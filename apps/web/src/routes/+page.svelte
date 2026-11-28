@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { resolve } from "$app/paths";
+  import { asset, resolve } from "$app/paths";
   import { APP_NAME } from "#lib";
   import { kitOrigin } from "../lib/account/recovery-runtime.ts";
   import { app } from "../lib/ui/app.svelte.ts";
@@ -25,7 +25,7 @@
 </svelte:head>
 
 <main>
-  <h1>{APP_NAME}</h1>
+  <h1>{app.phase === "ready" ? "ホーム" : APP_NAME}</h1>
 
   {#if app.phase === "loading"}
     <p role="status">読み込んでいます…</p>
@@ -82,30 +82,51 @@
   {:else if app.phase === "ready"}
     {#if app.persistent === false}
       <p class="warning" role="alert">
+        <span class="note-title">保存データの保護が許可されていません</span>
         このブラウザは保存データの保護（persist）を許可しませんでした。ブラウザの都合で、この端末の持ち分が消えることがあります。復旧キットを作って保管してください。
       </p>
     {/if}
+    <section class="hero" aria-labelledby="hero-title">
+      <img class="deco" src={asset("favicon.svg")} alt="" />
+      <p class="big" id="hero-title">
+        <span class={app.push === "granted" ? "dot" : "dot warn"} aria-hidden="true"></span>
+        {app.push === "granted" ? "署名できます" : "通知がオフです"}
+      </p>
+      <p class="sub">
+        {#if app.push === "granted"}
+          この端末（{self?.name ?? "名前なし"}）で、あなたが許可した範囲の署名を受け付けています。
+        {:else}
+          この端末（{self?.name ??
+            "名前なし"}）では、署名の確認が届きません。下の「通知」で有効にしてください。
+        {/if}
+      </p>
+      <div class="legend">
+        <span class={app.push === "granted" ? "chip ok" : "chip warn"}>
+          通知 {app.push === "granted" ? "オン" : "オフ"}
+        </span>
+        <span class="chip">アカウント {app.account?.accountId.slice(0, 8)}…</span>
+      </div>
+    </section>
+    <ul class="stat" aria-label="端末の数">
+      <li>
+        <b>{activeBrowsers}</b>
+        <span>現役のブラウザ</span>
+      </li>
+      <li class:attn={kitCount === 0}>
+        <b>{kitCount}</b>
+        <span>復旧キット{kitCount === 0 ? "（なし）" : ""}</span>
+      </li>
+    </ul>
     {#if kitCount === 0}
       <p class="warning">
-        復旧キットがまだありません。全端末を失うと鍵を取り戻せません。
+        <span class="note-title">復旧キットがまだありません</span>
+        全端末を失うと鍵を取り戻せません。いま作っておくと安心です。
         <a href={resolve("/devices")}>端末のページ</a>からキットを作ってください。
       </p>
     {/if}
-    <section class="card">
-      <h2>この端末</h2>
-      <p>
-        <strong>{self?.name ?? "（名前なし）"}</strong>
-        <span class="badge ok">有効</span>
-      </p>
-      <p class="muted">
-        アカウント: <span class="mono">{app.account?.accountId.slice(0, 16)}…</span>
-      </p>
-      <p class="muted">
-        現役のブラウザ {activeBrowsers} 台、復旧キット {kitCount} 個。{MAX_BROWSERS_NOTE}
-      </p>
-    </section>
-    <section class="card">
-      <h2>通知</h2>
+    <p class="muted">{MAX_BROWSERS_NOTE}</p>
+    <section class="card" aria-labelledby="notify-title">
+      <h2 id="notify-title">通知</h2>
       {#if app.push === "granted"}
         <p class="success">
           通知は有効です。要求が来るとロック画面に知らせます。
@@ -128,12 +149,12 @@
       {/if}
       <p><a href={resolve("/diagnostics")}>通知の診断</a></p>
     </section>
-    <section class="card">
-      <h2>つなぐ</h2>
-      <p class="muted">Nostr クライアントにつなぐための bunker URI などを出します。</p>
+    <section class="card" aria-labelledby="connect-title">
+      <h2 id="connect-title">アプリをつなぐ</h2>
+      <p class="muted">Nostr クライアントにつなぐための bunker URI を出すか、QR を読み取ります。</p>
       <div class="actions">
-        <a class="button" href={resolve("/connect")}>接続のページへ</a>
-        <a class="button secondary" href={resolve("/clients")}>クライアントの一覧</a>
+        <a class="button" href={resolve("/connect")}>アプリをつなぐ</a>
+        <a class="button secondary" href={resolve("/clients")}>つないだアプリを見る</a>
       </div>
     </section>
   {/if}

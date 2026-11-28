@@ -49,11 +49,13 @@
 
 <form onsubmit={submit}>
   <fieldset>
-    <legend>許すこと</legend>
+    <legend>確認なしで許すこと</legend>
     {#each GRANTABLE_METHODS as method (method)}
-      <label class="inline">
+      <label class="inline switch-row">
         <input
           type="checkbox"
+          role="switch"
+          class="sw"
           checked={methods.has(method)}
           onchange={(event) => {
             toggle(method, event.currentTarget.checked);
