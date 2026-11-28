@@ -35,7 +35,7 @@
             account,
             (url) => {
               const target = new URL(url, window.location.origin);
-              void goto(resolve(`/confirm${target.search}`)).catch(() =>
+              void goto(resolve(`/confirm?${target.searchParams.toString()}`)).catch(() =>
                 window.location.assign(url),
               );
             },
@@ -43,7 +43,7 @@
               approvalBanner =
                 url === undefined
                   ? undefined
-                  : { count, query: new URL(url, location.origin).search };
+                  : { count, query: new URL(url, location.origin).searchParams.toString() };
             },
           )
         : undefined;
@@ -94,7 +94,7 @@
   </header>
   {#if page.url.pathname === "/" && approvalBanner !== undefined}
     <p class="notice">
-      <a href={resolve(`/confirm${approvalBanner.query}`)}>承認待ち {approvalBanner.count} 件</a>
+      <a href={resolve(`/confirm?${approvalBanner.query}`)}>承認待ち {approvalBanner.count} 件</a>
     </p>
   {/if}
   {@render children()}
