@@ -2,16 +2,18 @@
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { RetainedLost } from "../account/recipient.ts";
 import { revokeDevice } from "../account/index.ts";
+import { PairingLockError } from "../pairing/lock.ts";
 import {
   available,
   launchDeviceServer,
   type DeviceServer,
 } from "../account/integration-support.ts";
-import { FakeLocks } from "../pairing/integration-support.ts";
+import type { FakeLocks } from "../pairing/integration-support.ts";
 import { lockName } from "../pairing/lock.ts";
 import { enrollmentStarts, tap } from "../pairing/sas-support.ts";
 import { loadPairingIdentity } from "../storage/index.ts";
 import {
+  abandonJoining,
   addDevice,
   pollJoining,
   releaseRetained,
@@ -66,7 +68,9 @@ test.skipIf(!available)(
     await adding;
     expect(enrollmentStarts(watch.seen)).toHaveLength(0);
     expect(
-      watch.seen.filter((request) => request.method === "POST" && request.path.endsWith("/messages")),
+      watch.seen.filter(
+        (request) => request.method === "POST" && request.path.endsWith("/messages"),
+      ),
     ).toHaveLength(0);
     expect(held(owner.rt)).toBe(false);
     await joining.trial?.close("x");
@@ -92,7 +96,7 @@ test.skipIf(!available)(
       return server.forward(input, init);
     });
     const lifetime = new AbortController();
-    const starting = startSasJoining(second, () => undefined, lifetime.signal).then(
+    const starting = startSasJoining(second, () => {}, lifetime.signal).then(
       () => "started",
       () => "refused",
     );
@@ -165,8 +169,14 @@ async function keptAttempt() {
   const second = await browser(server, (input, init) => {
     const path = new URL(urlOf(input)).pathname;
     if (offline && init?.method === "POST") return Promise.reject(new TypeError("offline"));
-    if (closedProbe && init?.method === "POST" && /^\/v1\/enrollments\/[0-9a-f]{64}\/messages$/u.test(path)) {
-      return Promise.resolve(Response.json({ error: { code: "enrollment_closed" } }, { status: 409 }));
+    if (
+      closedProbe &&
+      init?.method === "POST" &&
+      /^\/v1\/enrollments\/[0-9a-f]{64}\/messages$/u.test(path)
+    ) {
+      return Promise.resolve(
+        Response.json({ error: { code: "enrollment_closed" } }, { status: 409 }),
+      );
     }
     return server.forward(input, init);
   });
@@ -197,7 +207,9 @@ test.skipIf(!available)(
     lose();
     await expect(pollJoining(second, kept.attempt)).rejects.toBeInstanceOf(RetainedLost);
     await releaseRetained(second, kept.trial, kept.attempt.key);
-    expect(await loadPairingIdentity(second.db, second.origin, kept.attempt.key.publicKey)).toBeUndefined();
+    expect(
+      await loadPairingIdentity(second.db, second.origin, kept.attempt.key.publicKey),
+    ).toBeUndefined();
     expect(held(second)).toBe(false);
   },
   60_000,
@@ -215,4 +227,34 @@ test.skipIf(!available)(
     await kept.trial?.close("x");
   },
   60_000,
+);
+
+// M2 (behaviour): while an abandoned attempt is being settled, another tab is still refused.
+test.skipIf(!available)(
+  "M2: another tab cannot start while the abandoned attempt's registrations are still being settled",
+  async () => {
+    const reached = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    let settling = false;
+    let gated = false;
+    const second = await browser(server, async (input, init) => {
+      const path = new URL(urlOf(input)).pathname;
+      if (settling && !gated && path === "/v1/devices") {
+        gated = true;
+        reached.resolve();
+        await gate.promise;
+      }
+      return server.forward(input, init);
+    });
+    const first = required(await startJoining(second), "the first attempt");
+    // a second start in the same profile, for the key that the first one chose
+    settling = true;
+    const abandoning = abandonJoining(second, first.trial, first.attempt.key, "switch");
+    await reached.promise;
+    await expect(startJoining(second)).rejects.toBeInstanceOf(PairingLockError);
+    gate.resolve();
+    await abandoning;
+    expect(held(second)).toBe(false);
+  },
+  40_000,
 );

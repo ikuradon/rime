@@ -328,6 +328,7 @@ const ENROLLMENT_MESSAGES = /^\/v1\/enrollments\/[0-9a-f]{64}\/messages$/u;
  * re-signed retry, first checks the open generation and this device's window; a start also makes
  * the largest `ts` it may carry durable, and checks again before it goes out.
  */
+// oxlint-disable-next-line eslint/max-lines-per-function -- the window checks and the durable ts update are one transport
 function recordingApi(
   env: OfferEnv,
   k2: string,

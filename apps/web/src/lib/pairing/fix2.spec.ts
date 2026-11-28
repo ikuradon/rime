@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function, import/max-dependencies -- 差し戻し 2（t110-2 の R1・R2）の回帰試験。書込みの境界を一つずつ確かめる */
+/* oxlint-disable eslint/max-lines-per-function, import/max-dependencies, promise/always-return, vitest/no-conditional-in-test -- 差し戻し 2（t110-2 の R1・R2）の回帰試験。書込みの境界を一つずつ確かめる */
 import { expect, test } from "vite-plus/test";
 import {
   listStartRecords,
@@ -32,7 +32,7 @@ async function open() {
 
 async function refused(promise: Promise<unknown>): Promise<void> {
   const error: unknown = await promise.then(
-    () => undefined,
+    () => {},
     (cause: unknown) => cause,
   );
   expect(error).toMatchObject({ name: "GateClosedError" });
@@ -93,9 +93,9 @@ test("the sealed contribution and the start record are written only while the ge
       gate,
     ),
   );
-  expect((await listStartRecords(profile.db, origin, hex(2))).map((entry) => entry.purpose)).toEqual([
-    "user",
-  ]);
+  expect(
+    (await listStartRecords(profile.db, origin, hex(2))).map((entry) => entry.purpose),
+  ).toEqual(["user"]);
   expect(await loadEnrollment(profile.db, hex(5))).not.toBeNull();
   expect(await loadEnrollment(profile.db, hex(6))).toBeNull();
 });
@@ -108,6 +108,7 @@ test("a newer generation is not written to by an older gate", async () => {
   await next.begin("qr");
   await refused(saveOp(profile.db, hex(8), { kind: "k" }, old));
   await saveOp(profile.db, hex(8), { kind: "k" }, gateOf(next));
+  expect(await loadOp(profile.db, hex(8))).not.toBeNull();
 });
 
 // R1: a cleanup that never finishes does not keep the lock.
@@ -115,7 +116,7 @@ test("a cleanup that hangs releases the lock after its limit and reports it", as
   const profile = newProfile(origin);
   const trial = await Trial.acquire({ ...profile.env(), cleanupLimitMs: 60 }, "d1", key);
   await trial.begin("qr");
-  const closing = trial.close("page-closed", () => new Promise<void>(() => undefined));
+  const closing = trial.close("page-closed", () => new Promise<void>(() => {}));
   const outcome = closing.then(
     () => "done",
     (error: unknown) => (error instanceof Error ? error.message : "other"),

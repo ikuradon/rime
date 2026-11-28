@@ -118,7 +118,7 @@ export class RecipientEnrollment {
     const bound =
       options.until === undefined
         ? api
-        : api.withTransport((inner) => async (input, init) => {
+        : api.withTransport((inner) => (input, init) => {
             this.assertSendable(new URL(requestUrl(input)).pathname, init?.method);
             return inner(input, init);
           });

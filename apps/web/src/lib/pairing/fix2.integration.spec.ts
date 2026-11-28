@@ -115,7 +115,8 @@ test.skipIf(!available)(
       }),
     ).rejects.toBeDefined();
     const contributions = watch.seen.filter(
-      (request) => request.method === "POST" && request.body?.includes("reshare_contribution") === true,
+      (request) =>
+        request.method === "POST" && request.body?.includes("reshare_contribution") === true,
     );
     expect(contributions).toHaveLength(0);
     await d1.trial.close("x");
@@ -194,7 +195,12 @@ test.skipIf(!available)(
       ...args: Parameters<typeof original>
     ) {
       const [key] = args as [unknown];
-      if (armed && this.name === "meta" && typeof key === "string" && key.startsWith("pairing-trial:")) {
+      if (
+        armed &&
+        this.name === "meta" &&
+        typeof key === "string" &&
+        key.startsWith("pairing-trial:")
+      ) {
         armed = false;
         owner.profile.clocks.advance(COMPARISON_MS + 1000);
       }

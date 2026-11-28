@@ -381,7 +381,7 @@ async function closeWithCleanup(
     // 待つ時間には上限がある。間に合わなかった開始は結果不明として残り、次の開始が待つ（4.5.3）。
     const pending = inflight?.();
     if (pending !== undefined) {
-      await Promise.race([pending.catch(() => undefined), sleep(INFLIGHT_WAIT_MS)]);
+      await Promise.race([pending.catch(() => {}), sleep(INFLIGHT_WAIT_MS)]);
     }
     if (recipientKey !== undefined) {
       await settleStarts({ api: account.api, db: account.rt.db }, recipientKey).catch(() => {});

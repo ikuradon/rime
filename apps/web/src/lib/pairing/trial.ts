@@ -118,8 +118,11 @@ export class Trial {
 
   /** Runs when the generation closes (free handles here). Runs at once if it already has. */
   onClose(dispose: () => void): void {
-    if (this.closing === undefined) {this.disposers.push(dispose);}
-    else {dispose();}
+    if (this.closing === undefined) {
+      this.disposers.push(dispose);
+    } else {
+      dispose();
+    }
   }
 
   /** The single transaction that makes this a new generation. Spend happens inside it for SAS. */

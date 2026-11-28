@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines, eslint/max-lines-per-function -- trials, budget, sid history and start records share one transaction discipline
+// oxlint-disable eslint/max-lines, eslint/max-lines-per-function, eslint/max-classes-per-file -- trials, budget, sid history and start records share one transaction discipline
 import { commit, onSuccess, transact, type DbSource } from "./db.ts";
 import { STORES } from "./schema.ts";
 

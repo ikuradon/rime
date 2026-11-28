@@ -176,7 +176,7 @@ test("R1: a registration deadline closes the attempt even while a poll never ret
     key: { publicKey: "aa".repeat(32) },
   });
   // the request hangs: the poll loop never gets to look at a clock
-  mocks.pollJoining.mockImplementation(() => new Promise<never>(() => undefined));
+  mocks.pollJoining.mockImplementation(() => new Promise<never>(() => {}));
   render(Page);
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
   await waitFor(() => {
