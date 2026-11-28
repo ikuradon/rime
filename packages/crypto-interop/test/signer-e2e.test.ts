@@ -10,6 +10,7 @@ import * as nip04 from "nostr-tools/nip04";
 import { v2 as nip44 } from "nostr-tools/nip44";
 
 import type {
+  ClientSessionList,
   DeviceList,
   JobClaim,
   JobOutcome,
@@ -352,6 +353,142 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     await client.close();
   });
 
+  test("nostr-tools reconnects with the same client key without changing permissions or generation", async () => {
+    const key = generateSecretKey();
+    const uri = await primary.createBunkerUri();
+    await (await bunker(key, uri)).close();
+    const freshUri = await primary.createBunkerUri();
+    const unusedSecret = required(new URL(freshUri).searchParams.get("secret"));
+    const noSecret = new URL(uri);
+    noSecret.searchParams.delete("secret");
+    const clientKey = getPublicKey(key);
+    const api = fixture.server.signed(d1.key);
+    const sessions = () => api.request<ClientSessionList>("GET", "/v1/sessions");
+    const before = await sessions();
+    const grants = (await current(d1.log)).clients.get(clientKey);
+    const approve = allow;
+    const unexpectedlyAsked = new Error("Reconnect requested approval");
+    allow = () => Promise.reject(unexpectedlyAsked);
+    try {
+      await (await bunker(key, uri)).close();
+      const client = await bunker(key, noSecret.href);
+      try {
+        await expect(
+          client.sendRequest("connect", [signerKey, unusedSecret, "sign_event:2222"]),
+        ).resolves.toBe(unusedSecret);
+      } finally {
+        await client.close();
+      }
+      expect(await sessions()).toEqual(before);
+      const snapshot = await current(d1.log);
+      expect(snapshot.clients.get(clientKey)).toEqual(grants);
+      expect(snapshot.secrets.has(unusedSecret)).toBe(true);
+      expect(grants?.connected).toBe(true);
+    } finally {
+      allow = approve;
+    }
+  });
+
+  test("a client known to B cannot reconnect to another B or bypass a block in the permission log", async () => {
+    const { server, wasm, push } = fixture;
+    const other = await owner(server, 2);
+    const api = server.signed(other.key);
+    const key = generateSecretKey();
+    const uri = await primary.createBunkerUri();
+    const first = await bunker(key, uri);
+    try {
+      await rotate(other.log, await rotationVersion(other.log, other.key.publicKey));
+      const { signer_key: otherB, user_key: otherA } = await devices(api);
+      const signer = new Signer({
+        api,
+        db: other.db,
+        accountId: other.account,
+        userKey: otherA,
+        signerKey: otherB,
+        log: other.log,
+        wasm,
+      });
+      const disconnect = await push.subscribe(api, pushTo(signer));
+      const second = BunkerSigner.fromBunker(
+        key,
+        { ...(await bunkerPointer(uri)), pubkey: otherB },
+        { pool, timeout: 8000 },
+      );
+      try {
+        // The real server refreshes its signer watch on its one-second tick.
+        await delay(1100);
+        await expect(first.sendRequest("connect", [otherB])).rejects.toThrow("wrong_signer");
+        await expect(second.connect()).rejects.toThrow("secret_used");
+        await expect(second.sendRequest("connect", [otherB])).rejects.toThrow("secret_required");
+        expect(await api.request<ClientSessionList>("GET", "/v1/sessions")).toEqual({
+          sessions: [],
+        });
+      } finally {
+        await second.close();
+        await disconnect();
+      }
+
+      const clientKey = getPublicKey(key);
+      await append(d1.log, {
+        kind: "restrict",
+        client: clientKey,
+        effect: { kind: "block" },
+        operationId: opId(),
+      });
+      const { sessions } = await server
+        .signed(d1.key)
+        .request<ClientSessionList>("GET", "/v1/sessions");
+      expect(sessions.find((row) => row.client_key === clientKey)?.state).toBe("known");
+      await expect(first.sendRequest("connect", [signerKey])).rejects.toThrow("blocked");
+    } finally {
+      await first.close();
+      dispose(other);
+    }
+  });
+
+  test("a real claim made stale by logout is released before any reconnect response", async () => {
+    const key = generateSecretKey();
+    await (await bunker(key)).close();
+    const clientKey = getPublicKey(key);
+    const api = fixture.server.signed(d1.key);
+    const { sessions } = await api.request<ClientSessionList>("GET", "/v1/sessions");
+    const before = required(sessions.find((row) => row.client_key === clientKey));
+    route = ignore;
+    const actions: string[] = [];
+    let claimedGeneration: number | undefined;
+    try {
+      const job = await incomingJob(key, { id: opId(), method: "connect", params: [signerKey] });
+      intercept = async (_device, post) => {
+        if (post.id !== job.job_id) return post.send();
+        actions.push(post.action);
+        const reply = await post.send();
+        if (post.action === "claim" && reply.ok) {
+          // oxlint-disable-next-line typescript/no-unsafe-assignment -- genuine claim held until the generation advances
+          const claim: JobClaim = await reply.clone().json();
+          claimedGeneration = claim.client_generation;
+          await api.request("POST", "/v1/sessions/end", {
+            op_id: opId(),
+            account_id: d1.account,
+            client_key: clientKey,
+            end: "logout",
+            expected_generation: before.generation,
+          });
+        }
+        return reply;
+      };
+      expect(await primary.handlePush(job)).toEqual({ kind: "released" });
+      expect(claimedGeneration).toBe(before.generation);
+      expect(actions).toEqual(["claim", "release"]);
+      const outcome = await api.request<JobOutcome>("GET", `/v1/jobs/${job.job_id}/outcome`);
+      expect(outcome).toMatchObject({ state: "open", session_applied: false });
+      expect(outcome.lease_expires_at).toBeUndefined();
+      expect(outcome.response_event_id).toBeUndefined();
+    } finally {
+      intercept = forwardJob;
+      route = deliver;
+    }
+  });
+
   test("js_ping and js_sign_event_verify", async () => {
     const client = await bunker();
     await expect(client.ping()).resolves.toBeUndefined();
@@ -429,8 +566,18 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     await duplicate.close();
     await client.logout();
     const loggedOut = BunkerSigner.fromBunker(key, pointer, { pool, timeout: WAIT });
+    await expect(loggedOut.connect()).rejects.toThrow("secret_used");
     await expect(loggedOut.signEvent(draft())).rejects.toThrow("not_connected");
     await loggedOut.close();
+    const noSecret = { ...pointer, secret: null };
+    const disconnected = BunkerSigner.fromBunker(key, noSecret, { pool, timeout: WAIT });
+    const unknown = BunkerSigner.fromBunker(generateSecretKey(), noSecret, { pool, timeout: WAIT });
+    try {
+      await expect(disconnected.connect()).rejects.toThrow("secret_required");
+      await expect(unknown.connect()).rejects.toThrow("secret_required");
+    } finally {
+      await Promise.all([disconnected.close(), unknown.close()]);
+    }
   });
 
   test("js_nostrconnect_uri", async () => {
@@ -460,6 +607,10 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
 
   test.each([
     ["rust_bunker_connect and rust_get_public_key", "connect"],
+    [
+      "rust-nostr reconnects after recreating the client with and without its spent secret",
+      "reconnect",
+    ],
     ["rust_ping", "ping"],
     ["rust_sign_event_verify", "sign"],
     ["rust_nip04_round_trip and rust_nip04_uniform_error", "nip04"],
@@ -646,6 +797,39 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     } finally {
       connecting.resume();
       logout.resume();
+      intercept = forwardJob;
+      route = deliver;
+      await client.close();
+    }
+  });
+
+  test("legacy reconnect completion racing a logged logout cannot restore grants", async () => {
+    const key = generateSecretKey();
+    const client = await bunker(key);
+    const reconnect = pausedComplete();
+    try {
+      route = primaryOnly;
+      intercept = reconnect.intercept;
+      const reply = client.sendRequest("connect", [signerKey]);
+      void reply.catch(() => {});
+      const id = await reconnect.paused;
+      const clientKey = getPublicKey(key);
+      await append(d1.log, {
+        kind: "restrict",
+        client: clientKey,
+        effect: { kind: "logout" },
+        operationId: opId(),
+      });
+      reconnect.resume();
+      await expect(reply).resolves.toBe("ack");
+      const outcome = await fixture.server
+        .signed(d1.key)
+        .request<JobOutcome>("GET", `/v1/jobs/${id}/outcome`);
+      expect(outcome).toMatchObject({ state: "completed", session_applied: false });
+      expect((await current(d1.log)).clients.get(clientKey)?.connected).toBe(false);
+      await expect(client.signEvent(draft())).rejects.toThrow("not_connected");
+    } finally {
+      reconnect.resume();
       intercept = forwardJob;
       route = deliver;
       await client.close();

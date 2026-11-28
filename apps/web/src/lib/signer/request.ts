@@ -130,6 +130,7 @@ export function proposal(
   approval: Approval | undefined,
   denySpentSecret: boolean,
   prior: DecisionRecord | undefined,
+  sessionKnown: boolean,
 ): DecisionRecord | "ask" {
   const base = { kind: "decision", ...identity } as const;
   if ("error" in parsed) return { ...base, decision: { kind: "deny", reason: parsed.error } };
@@ -146,19 +147,19 @@ export function proposal(
     return prior.requestHash === identity.requestHash
       ? { ...prior, ...identity }
       : { ...base, decision: { kind: "deny", reason: "request_id_reused" } };
-  if (denySpentSecret || (request.secret !== null && !snapshot.secrets.has(request.secret))) {
+  if (sessionKnown) return { ...base, decision: { kind: "allow" } };
+  if (request.secret === null)
+    return { ...base, decision: { kind: "deny", reason: "secret_required" } };
+  if (denySpentSecret || !snapshot.secrets.has(request.secret)) {
     return { ...base, decision: { kind: "deny", reason: "secret_used" } };
   }
-  if (decision.kind === "ask" && approval === undefined) return "ask";
-  if (approval?.kind === "deny") return { ...base, decision: { kind: "deny", reason: "rejected" } };
-  let granted: Permissions | undefined;
-  if (decision.kind === "ask") granted = approval?.permissions;
-  else if (request.secret !== null) granted = client?.permissions;
+  if (approval === undefined) return "ask";
+  if (approval.kind === "deny") return { ...base, decision: { kind: "deny", reason: "rejected" } };
   return {
     ...base,
     decision: { kind: "allow" },
-    ...(granted === undefined ? {} : { effect: { kind: "connect", permissions: granted } }),
-    ...(request.secret === null ? {} : { consumeSecret: request.secret }),
+    effect: { kind: "connect", permissions: approval.permissions },
+    consumeSecret: request.secret,
   };
 }
 

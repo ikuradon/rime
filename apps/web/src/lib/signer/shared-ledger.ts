@@ -1,6 +1,7 @@
-// oxlint-disable eslint/max-lines -- the shared processing entry points implement one authorization contract
+// oxlint-disable eslint/max-lines, import/max-dependencies -- the shared processing entry points implement one authorization contract
 import type { ClientSession, JobOutcome, LeaseRef } from "@rime/api-types";
 import { ApiFailure } from "../api/error.ts";
+import type { Nip46Request } from "../policy/index.ts";
 import { sessionKey } from "../sync/policy-record.ts";
 import { openOutcome } from "../sync/reconcile.ts";
 import {
@@ -116,11 +117,10 @@ export interface RetryIdentity {
   client: string;
   signerKey: string;
   userKey: string;
-  method: string;
+  method: Exclude<Nip46Request["method"], "connect">;
   paramsHash: string;
   clientGeneration: number;
   sessionKnown: boolean;
-  connectSecret: boolean;
   /** Required by the version 3 caller, including for a migrated legacy row. */
   context: BindingContext;
 }
@@ -166,16 +166,7 @@ export async function matchShortPermit(
       waiting = true;
       continue;
     }
-    if (
-      confirmed?.record.kind !== "job_history" ||
-      confirmed.record.result !== "ok" ||
-      (intent.method === "connect" &&
-        (!confirmed.sessionApplied ||
-          (intent.connectSecret &&
-            snapshot.currentRequest(record.client, pending.record.requestId)?.consumedSecret !==
-              true)))
-    )
-      continue;
+    if (confirmed?.record.kind !== "job_history" || confirmed.record.result !== "ok") continue;
     const {
       jobId,
       approvalFence,
@@ -219,8 +210,7 @@ function validRetrySession(
     );
   return (
     record.sessionBinding === undefined &&
-    intent.clientGeneration ===
-      record.clientGenerationAtClaim + (intent.method === "connect" ? 1 : 0)
+    intent.clientGeneration === record.clientGenerationAtClaim
   );
 }
 
@@ -263,6 +253,7 @@ export function sharedEffect(
   if (now >= validBefore) return { kind: "deny", reason: "approval_expired" };
   if (context.version === 2 && original.onceSource !== undefined) {
     const permit = snapshot.shared?.once.get(approvalKey(original.onceSource))?.record;
+    // Older decisions can still reference a connect permit issued before the session began.
     if (
       permit === undefined ||
       context.clientGeneration !==
