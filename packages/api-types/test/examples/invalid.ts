@@ -6,6 +6,9 @@ import { id, k1, lease, securityFact, securityGap, unsigned } from "./common.ts"
 import { extra } from "./extra.ts";
 import { minimal, single } from "./single.ts";
 
+// @ts-expect-error -- cancellation carries an empty value
+const nonemptyCancel: api.PairingMessage = { kind: "cancel", value: "AA" };
+
 // @ts-expect-error -- `null` for an optional field (senders omit it)
 const nullInvite: api.CreateAccountRequest = { ...minimal.CreateAccountRequest, invite_code: null };
 // @ts-expect-error -- a required field is missing
@@ -103,6 +106,7 @@ const nullOldest: api.SecurityChanges = {
 };
 
 export const invalid = {
+  "PairingMessage.nonempty_cancel": nonemptyCancel,
   "SecurityChange.omitted_actor": omittedActor,
   "SecurityChange.extra_operation": extraOperation,
   "SecurityChange.unknown_gap": unknownGap,

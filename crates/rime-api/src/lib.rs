@@ -61,7 +61,10 @@ pub use job::{
   MAX_PREPARE_RELAYS, Nip46Request, OutboundJob, SessionBegin, SessionEnd, SessionUpdate,
   StartOutboundRequest, UserSignature,
 };
-pub use pairing::{PAIRING_URI_PREFIX, PairingInvite, SealedBox};
+pub use pairing::{
+  PAIRING_URI_PREFIX, PairingEntry, PairingInvite, PairingKind, PairingMessage, PairingMessages,
+  PairingRole, SealedBox,
+};
 pub use push::{PushKeys, PushMessage, PutPushSubscription, WebPushSubscription};
 pub use server::{Registration, ServerInfo};
 pub use session::{

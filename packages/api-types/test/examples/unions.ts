@@ -27,6 +27,15 @@ type Variants<U, K extends keyof U> = {
 type All<E extends string> = Record<E, true>;
 
 export const unions = {
+  PairingMessage: {
+    commit1: { kind: "commit1", value: "A".repeat(43) },
+    commit2: { kind: "commit2", value: "A".repeat(43) },
+    open1: { kind: "open1", value: "A".repeat(243) },
+    open2: { kind: "open2", value: "A".repeat(152) },
+    confirm1: { kind: "confirm1", value: "A".repeat(43) },
+    confirm2: { kind: "confirm2", value: "A".repeat(43) },
+    cancel: { kind: "cancel", value: "" },
+  } satisfies Variants<api.PairingMessage, "kind">,
   SecurityChange: {
     fact: securityFact,
     gap: securityGap,
@@ -187,6 +196,16 @@ export const unions = {
 };
 
 export const enums = {
+  PairingKind: {
+    commit1: true,
+    commit2: true,
+    open1: true,
+    open2: true,
+    confirm1: true,
+    confirm2: true,
+    cancel: true,
+  } satisfies All<api.PairingKind>,
+  PairingRole: { d1: true, d2: true } satisfies All<api.PairingRole>,
   SecurityEventKind: {
     device_added: true,
     device_revoked: true,

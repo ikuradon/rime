@@ -76,7 +76,8 @@ async fn main() -> anyhow::Result<()> {
       vapid,
       relay_url.clone(),
     )?
-    .with_push(destinations, Some(Arc::new(push.clone())));
+    .with_push(destinations, Some(Arc::new(push.clone())))
+    .with_pairing_proxy_config(&config.relay);
     let api = match std::env::var(KIT_ORIGIN_ENV) {
       Ok(value) => api.with_kit_origin(&value)?,
       Err(std::env::VarError::NotPresent) => api,

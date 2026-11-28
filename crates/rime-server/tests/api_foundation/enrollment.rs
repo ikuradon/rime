@@ -29,6 +29,8 @@ use super::*;
 mod audit;
 #[path = "enrollment/kits.rs"]
 mod kits;
+#[path = "enrollment/pairings.rs"]
+mod pairings;
 #[path = "enrollment/push.rs"]
 mod push;
 #[path = "enrollment/transfers.rs"]

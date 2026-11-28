@@ -25,12 +25,12 @@ use rime_api::{
   EndSessionRequest, EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart,
   EnrollmentTicket, EpochPart, EpochStaged, EpochWraps, ErrorCode, JobClaim, JobClaimRequest,
   JobCompleted, JobCompletion, JobOutcome, JobOutcomeState, JobRelease, JobStep, JobStepReply,
-  KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingInvite, PendingEnrollments,
-  PublishEpoch, PushMessage, PutPushSubscription, Registration, RevocationNotice,
-  RevokeDeviceResponse, SecurityChange, SecurityChanges, SecurityEventKind, SecurityGapReason,
-  ServerInfo, SessionEnd, StartEnrollmentRequest, StartOutboundRequest, StartSessionRequest,
-  SyncEntry, SyncKeyWraps, SyncRecords, TakeoverRequest, TakeoverTicket, TransferList,
-  TransferState,
+  KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingEntry, PairingInvite, PairingKind,
+  PairingMessage, PairingMessages, PairingRole, PendingEnrollments, PublishEpoch, PushMessage,
+  PutPushSubscription, Registration, RevocationNotice, RevokeDeviceResponse, SecurityChange,
+  SecurityChanges, SecurityEventKind, SecurityGapReason, ServerInfo, SessionEnd,
+  StartEnrollmentRequest, StartOutboundRequest, StartSessionRequest, SyncEntry, SyncKeyWraps,
+  SyncRecords, TakeoverRequest, TakeoverTicket, TransferList, TransferState,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -143,6 +143,7 @@ fn every_fixture_matches_the_rust_types() {
   singles(&mut c);
   unions(&mut c);
   enums(&mut c);
+  pairings(&mut c);
 
   let files = fs::read_dir(dir())
     .unwrap()
@@ -284,6 +285,39 @@ fn unions(c: &mut Checker) {
   c.union("PushMessage", tags, tag_of);
 }
 
+fn pairings(c: &mut Checker) {
+  c.single::<PairingEntry>("PairingEntry");
+  c.single::<PairingMessages>("PairingMessages");
+  c.union::<PairingMessage>(
+    "PairingMessage",
+    &[
+      "commit1", "commit2", "open1", "open2", "confirm1", "confirm2", "cancel",
+    ],
+    |message| match message.kind {
+      PairingKind::Commit1 => "commit1",
+      PairingKind::Commit2 => "commit2",
+      PairingKind::Open1 => "open1",
+      PairingKind::Open2 => "open2",
+      PairingKind::Confirm1 => "confirm1",
+      PairingKind::Confirm2 => "confirm2",
+      PairingKind::Cancel => "cancel",
+    },
+  );
+  c.all(
+    "PairingKind",
+    &every!(PairingKind {
+      Commit1,
+      Commit2,
+      Open1,
+      Open2,
+      Confirm1,
+      Confirm2,
+      Cancel
+    }),
+  );
+  c.all("PairingRole", &every!(PairingRole { D1, D2 }));
+}
+
 fn enums(c: &mut Checker) {
   c.all(
     "SecurityEventKind",
@@ -418,6 +452,7 @@ fn every_invalid_fixture_is_refused() {
       "PushMessage" => refused::<PushMessage>(&text),
       "StartEnrollmentRequest" => refused::<StartEnrollmentRequest>(&text),
       "NewDeviceBundle" => refused::<NewDeviceBundle>(&text),
+      "PairingMessage" => refused::<PairingMessage>(&text),
       other => panic!("{name}: no Rust check for {other}"),
     };
     assert!(ok, "{name} was accepted");

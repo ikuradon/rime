@@ -5,6 +5,7 @@ mod cors;
 mod enrollment;
 mod error;
 mod jobs;
+mod pairings;
 mod sessions;
 mod sync;
 
@@ -15,7 +16,7 @@ use axum::{
   Json, Router,
   body::{HttpBody as _, to_bytes},
   extract::{ConnectInfo, Request, State},
-  http::Method,
+  http::{Method, request::Parts},
   middleware::{self, Next},
   response::{IntoResponse as _, Response},
   routing::any,
@@ -32,6 +33,7 @@ use crate::{
   nip46::JobRelays,
   ports::PushSender,
   push::PushDestinations,
+  relay::RelayConfig,
   store::{AccountInput, Clock, CreateLimits, Device, Id, Operation, Store, hash},
 };
 
@@ -52,6 +54,7 @@ pub struct Api {
   push_sender: Option<Arc<dyn PushSender>>,
   job_operations: jobs::JobOperations,
   job_relays: Option<Arc<JobRelays>>,
+  pairing_sources: pairings::Sources,
 }
 
 impl std::fmt::Debug for Api {
@@ -108,6 +111,7 @@ impl Api {
       push_sender: None,
       job_operations: jobs::JobOperations::default(),
       job_relays: None,
+      pairing_sources: pairings::Sources::default(),
       limits: CreateLimits {
         total: 60,
         per_ip: 5,
@@ -119,6 +123,13 @@ impl Api {
   #[must_use]
   pub fn with_job_relays(mut self, relays: Arc<JobRelays>) -> Self {
     self.job_relays = Some(relays);
+    self
+  }
+
+  /// Uses the built-in relay's trusted proxy settings for SAS pairing limits.
+  #[must_use]
+  pub fn with_pairing_proxy_config(mut self, relay: &RelayConfig) -> Self {
+    self.pairing_sources = pairings::Sources::from(relay);
     self
   }
 
@@ -156,7 +167,11 @@ impl Api {
           .fallback(fallback)
           .with_state(self.clone()),
       )
-      .layer(middleware::from_fn_with_state(self.store, restore_gate));
+      .layer(middleware::from_fn_with_state(self.store, restore_gate))
+      .layer(middleware::from_fn_with_state(
+        Arc::new(pairings::Guard::new(self.pairing_sources)),
+        pairings::guard,
+      ));
     match kit_origin {
       Some(origin) => router.layer(middleware::from_fn_with_state(origin, cors::kit)),
       None => router,
@@ -202,6 +217,11 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   let public = parts.method == Method::GET && parts.uri.path() == "/v1/server";
   let header = (!public).then(|| auth::parse(&parts.headers));
   let target = auth::target(&api.origin, &parts.method, &parts.uri)?;
+  let max_body = if pairings::path(target) {
+    pairings::MAX_BODY
+  } else {
+    MAX_BODY
+  };
   if api.store.job_protocol() == JobProtocol::Shared
     && (target == "/v1/outbound"
       || target == "/v1/sessions"
@@ -214,10 +234,10 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
       return Err(ErrorCode::Unavailable.into());
     }
   }
-  if body.size_hint().lower() > MAX_BODY as u64 {
+  if body.size_hint().lower() > max_body as u64 {
     return Err(ErrorCode::BadRequest.into());
   }
-  let body = to_bytes(body, MAX_BODY)
+  let body = to_bytes(body, max_body)
     .await
     .map_err(|_| ErrorCode::BadRequest)?;
   if matches!(parts.method, Method::GET | Method::DELETE) && !body.is_empty() {
@@ -229,9 +249,10 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
     info.server_time = now;
     return Ok(Json(info).into_response());
   };
+  let header = header?;
   let key = auth::authenticate(
     &api.store,
-    &header?,
+    &header,
     &api.origin,
     parts.method.as_str(),
     target,
@@ -239,41 +260,19 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
     now,
   )
   .await?;
+  if pairings::path(target) {
+    return pairings::handle(&api, key, header.ts, &parts, target, &body).await;
+  }
 
   if parts.method == Method::POST && target == "/v1/accounts" {
-    let request: CreateAccountRequest =
-      serde_json::from_slice(&body).map_err(|_| ErrorCode::BadRequest)?;
-    let ip = parts
-      .extensions
-      .get::<ConnectInfo<SocketAddr>>()
-      .map(|peer| peer.0.ip().to_canonical());
-    let input = AccountInput {
-      key,
-      now,
-      ip,
-      request,
-      registration: api.info.registration,
-      operation: Operation {
-        method: parts.method.as_str().to_owned(),
-        target: target.to_owned(),
-        body_hash: hash(&body),
-      },
-    };
-    let result = api
-      .store
-      .run(move |db| db.create_account(&input, api.limits))
-      .await
-      .map_err(Failure::store)?;
-    return result
-      .map(|response| Json(response).into_response())
-      .map_err(Failure::from);
+    return create_account(&api, &parts, key, target, &body, now).await;
   }
   if parts.method == Method::GET
     && let Some(cursor) = target.strip_prefix("/v1/security-changes/after/")
   {
     return audit::page(&api, key, cursor.to_owned(), now).await;
   }
-  if let Some(route) = enrollment::route(&parts.method, target, &body, &api.origin)? {
+  if let Some(route) = enrollment::route(&parts.method, target, &body, &api.origin, header.ts)? {
     return enrollment::handle(&api, key, route).await;
   }
   if let Some(request) = sync::route(&parts.method, target, &body)? {
@@ -306,4 +305,40 @@ async fn unmatched_route(api: &Api, key: Id, now: u64) -> Result<Response, Failu
     }
     .into(),
   )
+}
+
+async fn create_account(
+  api: &Api,
+  parts: &Parts,
+  key: Id,
+  target: &str,
+  body: &[u8],
+  now: u64,
+) -> Result<Response, Failure> {
+  let request: CreateAccountRequest =
+    serde_json::from_slice(body).map_err(|_| ErrorCode::BadRequest)?;
+  let ip = parts
+    .extensions
+    .get::<ConnectInfo<SocketAddr>>()
+    .map(|peer| peer.0.ip().to_canonical());
+  let input = AccountInput {
+    key,
+    now,
+    ip,
+    request,
+    registration: api.info.registration,
+    operation: Operation {
+      method: parts.method.as_str().to_owned(),
+      target: target.to_owned(),
+      body_hash: hash(body),
+    },
+  };
+  let limits = api.limits;
+  api
+    .store
+    .run(move |db| db.create_account(&input, limits))
+    .await
+    .map_err(Failure::store)?
+    .map(|response| Json(response).into_response())
+    .map_err(Failure::from)
 }

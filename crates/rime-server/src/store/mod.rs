@@ -4,6 +4,7 @@ mod accounts;
 mod audit;
 mod enrollments;
 pub mod jobs;
+pub(crate) mod pairings;
 mod push;
 mod recovery;
 mod secrets;
@@ -30,7 +31,7 @@ use crate::{
   kms::{FileKeys, random},
 };
 
-pub(crate) use accounts::{AccountInput, CreateLimits, Device, Operation, hash};
+pub(crate) use accounts::{AccountInput, CreateLimits, CreationRate, Device, Operation, hash};
 pub(crate) use enrollments::{EnrollmentRoute, Rejection, Reply};
 pub use recovery::{CounterKind, CounterUpdate, Scope, Tombstone};
 use secrets::NonceGuard;
@@ -214,7 +215,7 @@ impl Store {
     self.run(move |db| db.retire_keys(now)).await
   }
 
-  /// Discards expired enrollment state while the HTTP server is idle.
+  /// Discards expired enrollment and pairing relay state while the HTTP server is idle.
   pub async fn maintain_enrollments(&self, clock: Arc<dyn Clock>) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -225,6 +226,7 @@ impl Store {
       if self
         .run(move |db| {
           let now = clock.now();
+          db.prune_pairings(now)?;
           db.prune_sync_candidates(now)?;
           db.maintain_enrollment_state(now)
         })
@@ -249,7 +251,7 @@ pub(crate) struct Database {
   safe_mode: bool,
   nonce_writer: secrets::NonceWriter,
   needs_tombstone_retry: bool,
-  creation_rate: accounts::CreationRate,
+  creation_rate: CreationRate,
   enrollment_rounds: enrollments::Rounds,
   known: Arc<crate::nip46::SessionSnapshot>,
   job_built_in_relay: Option<String>,
@@ -293,6 +295,7 @@ const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (300, include_str!("migrations/0300-local.sql")),
   (600, include_str!("migrations/0600-local.sql")),
   (601, include_str!("migrations/0601-local.sql")),
+  (602, include_str!("migrations/0602-local.sql")),
   (603, include_str!("migrations/0603-local.sql")),
 ];
 
@@ -342,7 +345,7 @@ impl Database {
       safe_mode: false,
       nonce_writer: secrets::NonceWriter::Starting,
       needs_tombstone_retry: false,
-      creation_rate: accounts::CreationRate::default(),
+      creation_rate: CreationRate::default(),
       enrollment_rounds: enrollments::Rounds::default(),
       known: Arc::default(),
       job_built_in_relay: None,
@@ -355,6 +358,7 @@ impl Database {
     };
     db.check_job_protocol()?;
     db.reconcile(clock.now())?;
+    db.normalize_pairing_sources()?;
     db.warn_unreconciled_job_intents();
     db.close_interrupted_enrollments()?;
     db.start_nonce_writer()?;

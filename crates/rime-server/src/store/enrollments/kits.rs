@@ -141,7 +141,7 @@ impl Database {
     Ok(match route {
       EnrollmentRoute::Devices => true,
       EnrollmentRoute::Revoke(target) | EnrollmentRoute::CancelRevoke(target) => *target == key,
-      EnrollmentRoute::Start(request, _) => matches!(
+      EnrollmentRoute::Start(request, _, _) => matches!(
         request.spec,
         EnrollmentSpec::Reshare {
           new_device_kind: DeviceKind::Browser,

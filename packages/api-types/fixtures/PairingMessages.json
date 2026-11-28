@@ -1,0 +1,26 @@
+{
+  "expires_at": 1790000600,
+  "messages": [
+    {
+      "role": "d2",
+      "message": {
+        "kind": "commit2",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    {
+      "role": "d1",
+      "message": {
+        "kind": "commit1",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    {
+      "role": "d1",
+      "message": {
+        "kind": "cancel",
+        "value": ""
+      }
+    }
+  ]
+}
