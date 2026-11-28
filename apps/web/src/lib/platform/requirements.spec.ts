@@ -1,6 +1,12 @@
 /* oxlint-disable typescript/no-extraneous-class, eslint/max-classes-per-file, eslint/max-lines-per-function, typescript/strict-void-return, typescript/no-unsafe-type-assertion -- 環境の差し替え（fake） */
 import { describe, expect, it } from "vite-plus/test";
-import { REQUIREMENTS, UNSUPPORTED_BODY, missingFeatures } from "./requirements.ts";
+import {
+  REQUIREMENTS,
+  UNSUPPORTED_BODY,
+  isStandalone,
+  missingFeatures,
+  unsupportedReason,
+} from "./requirements.ts";
 
 const full = (): Record<string, unknown> => ({
   Promise,
@@ -123,5 +129,61 @@ describe("missingFeatures", () => {
     // 対応済みの版でも出うる（Safari のタブなど）ので、更新と、ホーム画面からの起動を分けて案内する。
     expect(UNSUPPORTED_BODY).toContain("17.4 より前");
     expect(UNSUPPORTED_BODY).toContain("ホーム画面");
+  });
+});
+
+// iOS の Safari のタブ: Push と Notification がない。ホーム画面に追加すれば使える。
+const safariTab = (): Record<string, unknown> => {
+  const g = full();
+  delete g["PushManager"];
+  delete g["PushSubscription"];
+  delete g["Notification"];
+  return g;
+};
+const standalone = (g: Record<string, unknown>): Record<string, unknown> => ({
+  ...g,
+  navigator: { ...(g["navigator"] as object), standalone: true },
+});
+
+describe("unsupportedReason", () => {
+  it("そろっていれば null", () => {
+    expect(unsupportedReason(full())).toBeNull();
+  });
+
+  it("タブで Push だけが足りないときはホーム画面への追加の案内", () => {
+    expect(unsupportedReason(safariTab())).toBe("install");
+  });
+
+  it("display-mode が standalone なら、Push が足りないのは版の問題", () => {
+    const g = { ...safariTab(), matchMedia: () => ({ matches: true }) };
+    expect(isStandalone(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("ホーム画面のアプリで Push が足りないのは版の問題", () => {
+    expect(unsupportedReason(standalone(safariTab()))).toBe("version");
+  });
+
+  it("Push 以外も足りなければ、タブでも版の問題", () => {
+    const g = safariTab();
+    g["Promise"] = {};
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("PushManager はあってメソッドだけが欠けるのは、タブでも版の問題", () => {
+    const g = full();
+    g["PushSubscription"] = class {};
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("matchMedia が投げても落ちない", () => {
+    const g = {
+      ...safariTab(),
+      matchMedia: () => {
+        throw new Error("x");
+      },
+    };
+    expect(isStandalone(g)).toBe(false);
+    expect(unsupportedReason(g)).toBe("install");
   });
 });

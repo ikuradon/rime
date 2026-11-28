@@ -13,6 +13,11 @@ export interface Requirement {
   /** 前提にしているコードの場所。 */
   readonly where: string;
   readonly scopes: readonly Scope[];
+  /**
+   * `"push"`: iOS の Safari ではホーム画面に追加したアプリ（standalone）でだけ使える機能。
+   * タブで開いたときに欠けるのは版の問題ではないので、案内を分ける。
+   */
+  readonly group?: "push";
   readonly has: (g: Bag) => boolean;
 }
 
@@ -98,30 +103,35 @@ export const REQUIREMENTS: readonly Requirement[] = [
   },
   {
     id: "PushManager.getSubscription",
+    group: "push",
     where: "push/index.ts:56,65（購読の確認・解除）",
     scopes: ["page"],
     has: (g) => proto(g, "PushManager", "getSubscription"),
   },
   {
     id: "PushManager.subscribe",
+    group: "push",
     where: "push/index.ts:73（購読）",
     scopes: ["page"],
     has: (g) => proto(g, "PushManager", "subscribe"),
   },
   {
     id: "PushSubscription.toJSON",
+    group: "push",
     where: "push/index.ts:74（購読のサーバーへの送信）",
     scopes: ["page"],
     has: (g) => proto(g, "PushSubscription", "toJSON"),
   },
   {
     id: "PushSubscription.unsubscribe",
+    group: "push",
     where: "push/index.ts:57,70（購読の解除・鍵の更新）",
     scopes: ["page"],
     has: (g) => proto(g, "PushSubscription", "unsubscribe"),
   },
   {
     id: "Notification.requestPermission",
+    group: "push",
     where: "push/index.ts:44（通知の許可）",
     scopes: ["page"],
     has: (g) => fn(member(g["Notification"], "requestPermission")),
@@ -185,7 +195,41 @@ function safe(r: Requirement, g: Bag): boolean {
   }
 }
 
+/** ページで足りないときの理由。`install` はホーム画面に追加していないだけ、`version` は版が古い（またはほかの不足）。 */
+export type UnsupportedReason = "install" | "version";
+
+/** ホーム画面に追加したアプリとして開いているか（iOS の navigator.standalone と display-mode）。 */
+export function isStandalone(g: object): boolean {
+  if (!isBag(g)) return false;
+  if (member(nav(g), "standalone") === true) return true;
+  const match = g["matchMedia"];
+  if (typeof match !== "function") return false;
+  try {
+    const result: unknown = Reflect.apply(match, g, ["(display-mode: standalone)"]);
+    return member(result, "matches") === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * ページの機能の検査の結果。そろっていれば null。Push の API（PushManager）がなく、足りないのが Push の機能だけで、
+ * ホーム画面に追加したアプリとして開いていないときは `install`（版の問題ではない）。それ以外は `version`。
+ */
+export function unsupportedReason(g: object): UnsupportedReason | null {
+  const missing = missingFeatures(g, "page");
+  if (missing.length === 0) return null;
+  const push = new Set(REQUIREMENTS.filter((r) => r.group === "push").map((r) => r.id));
+  // iOS の Safari のタブでは Push の API そのもの（PushManager）がない。API はあってメソッドが欠けるのは版の問題。
+  const pushAbsent = isBag(g) && g["PushManager"] === undefined;
+  if (pushAbsent && !isStandalone(g) && missing.every((id) => push.has(id))) return "install";
+  return "version";
+}
+
 /** 利用者向けの文言（平易に。秘密・要求の中身は入れない）。 */
+export const INSTALL_TITLE = "ホーム画面に追加してから開いてください";
+export const INSTALL_BODY =
+  "Rime の通知は、ホーム画面に追加したアイコンから開いたときに使えます。Safari の共有ボタンから「ホーム画面に追加」を選び、ホーム画面の Rime のアイコンから開き直してください。";
 export const UNSUPPORTED_TITLE = "この iOS では使えません";
 export const UNSUPPORTED_BODY = `Rime は iOS / iPadOS ${MIN_IOS} 以降（Safari ${MIN_IOS} 以降）が必要です。iOS が ${MIN_IOS} より前のときは、iOS を更新してください。${MIN_IOS} 以降のときは、Safari で開いて「ホーム画面に追加」したアイコンから開き直してください。`;
 export const UNSUPPORTED_NOTICE = `この iOS では使えません。iOS ${MIN_IOS} 以降に更新してください`;
