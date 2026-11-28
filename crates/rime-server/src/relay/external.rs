@@ -32,6 +32,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_RETRY_INTERVAL: Duration = Duration::from_mins(5);
 const INVALID_EVENT_COOLDOWN: Duration = Duration::from_secs(30);
+const STABLE_CONNECTION: Duration = Duration::from_secs(30);
+const RETRY_MEMORY: Duration = Duration::from_secs(30);
 const INVALID_EVENT_LIMIT: u8 = 3;
 const VERIFICATION_BUDGET_MULTIPLIER: u32 = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -61,36 +63,96 @@ struct Transport {
 
 #[derive(Default)]
 struct RetryBudget {
-  next: HashMap<String, Instant>,
+  entries: HashMap<String, RetryEntry>,
   prune_at: Option<Instant>,
+}
+
+struct RetryEntry {
+  next: Instant,
+  backoff: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Reservation {
+  started: Instant,
+  backoff: Duration,
 }
 
 impl RetryBudget {
   fn prune(&mut self, now: Instant) {
     if self.prune_at.is_none_or(|prune_at| prune_at <= now) {
-      self.next.retain(|_, next| *next > now);
+      self
+        .entries
+        .retain(|_, entry| entry.next + RETRY_MEMORY > now);
       self.prune_at = Some(now + Duration::from_secs(1));
     }
   }
 
-  fn defer(&mut self, url: &str, now: Instant, delay: Duration) -> bool {
+  fn defer(&mut self, url: &str, now: Instant, next: Instant, backoff: Duration) -> bool {
     self.prune(now);
-    if self.next.len() >= RETRY_SLOTS && !self.next.contains_key(url) {
+    if self.entries.len() >= RETRY_SLOTS && !self.entries.contains_key(url) {
       return false;
     }
-    self.next.insert(url.to_owned(), now + delay);
+    let entry = self
+      .entries
+      .entry(url.to_owned())
+      .or_insert(RetryEntry { next, backoff });
+    if next >= entry.next {
+      *entry = RetryEntry { next, backoff };
+    }
     true
   }
 
-  fn reserve(&mut self, url: &str, now: Instant) -> Result<(), Instant> {
-    if let Some(&next) = self.next.get(url).filter(|&&next| next > now) {
-      return Err(next);
+  fn reserve(&mut self, url: &str, now: Instant) -> Result<Reservation, Instant> {
+    self.prune(now);
+    let mut backoff = RETRY_INTERVAL;
+    if let Some(entry) = self.entries.get(url) {
+      if entry.next > now {
+        return Err(entry.next);
+      }
+      if entry.next + RETRY_MEMORY > now {
+        backoff = entry.backoff;
+      }
     }
-    if !self.defer(url, now, RETRY_INTERVAL) {
+    if !self.defer(url, now, now + RETRY_INTERVAL, backoff) {
       return Err(now + Duration::from_secs(1));
     }
-    Ok(())
+    Ok(Reservation {
+      started: now,
+      backoff,
+    })
   }
+
+  fn disconnected(
+    &mut self,
+    url: &str,
+    now: Instant,
+    reservation: Reservation,
+    uptime: Duration,
+    invalid_events: bool,
+    jitter: u32,
+  ) -> Instant {
+    let Reservation { started, backoff } = reservation;
+    let (delay, following) = if uptime >= STABLE_CONNECTION {
+      (RETRY_INTERVAL, RETRY_INTERVAL)
+    } else {
+      (backoff, (backoff * 2).min(MAX_RETRY_INTERVAL))
+    };
+    let cooldown = if invalid_events {
+      INVALID_EVENT_COOLDOWN
+    } else {
+      Duration::ZERO
+    };
+    let next = (started + reconnect_delay(delay, jitter)).max(now + cooldown);
+    self.defer(url, now, next, following);
+    next
+  }
+}
+
+fn reconnect_delay(base: Duration, jitter: u32) -> Duration {
+  // Leave room for jitter even at the cap. The longest delay is five minutes.
+  let floor = base.min(MAX_RETRY_INTERVAL * 4 / 5);
+  floor + floor / 4 * jitter / u32::MAX
 }
 
 impl Pool {
@@ -344,35 +406,37 @@ impl Transport {
     let mut attempt = 0;
     let mut consecutive_failures = 0;
     loop {
+      let started = Instant::now();
       let reservation = self
         .retries
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .reserve(url, Instant::now());
-      if let Err(next) = reservation {
-        sleep_until(next).await;
-        continue;
-      }
+        .reserve(url, started);
+      let reservation = match reservation {
+        Ok(reservation) => reservation,
+        Err(next) => {
+          sleep_until(next).await;
+          continue;
+        }
+      };
+      let mut uptime = Duration::ZERO;
+      let mut invalid_events = false;
       if let Ok(Ok((socket, ip))) = timeout(CONNECT_TIMEOUT, self.connect(url, attempt)).await {
         consecutive_failures = 0;
-        let invalid_events = {
+        let connected = Instant::now();
+        invalid_events = {
           let _connected =
             crate::observability::relay_connected(crate::observability::RelayDirection::Outbound);
           Connection::new(socket, ip, &self.relay.config)
             .run(self, url, &mut desired, &mut commands)
             .await
         };
+        uptime = connected.elapsed();
         if invalid_events {
           set_readiness(&desired, Readiness::Failed);
-          let now = Instant::now();
-          self
-            .retries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .defer(url, now, INVALID_EVENT_COOLDOWN);
-          sleep_until(now + INVALID_EVENT_COOLDOWN).await;
+        } else {
+          set_readiness(&desired, Readiness::Pending);
         }
-        set_readiness(&desired, Readiness::Pending);
       } else {
         crate::observability::report(crate::observability::ErrorType::RelayConnect);
         while let Ok(command) = commands.try_recv() {
@@ -384,6 +448,22 @@ impl Transport {
         if consecutive_failures >= 2 {
           set_readiness(&desired, Readiness::Failed);
         }
+      }
+      let next = self
+        .retries
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .disconnected(
+          url,
+          Instant::now(),
+          reservation,
+          uptime,
+          invalid_events,
+          crate::kms::random().map_or(0, u32::from_ne_bytes),
+        );
+      if invalid_events {
+        sleep_until(next).await;
+        set_readiness(&desired, Readiness::Pending);
       }
       attempt = attempt.wrapping_add(1);
     }
@@ -819,19 +899,40 @@ mod tests {
   use super::*;
 
   #[test]
+  fn reconnect_delay_doubles_with_jitter_and_stays_capped() {
+    for (base, minimum, maximum) in [
+      (5, 5_000, 6_250),
+      (10, 10_000, 12_500),
+      (20, 20_000, 25_000),
+      (300, 240_000, 300_000),
+    ] {
+      let base = Duration::from_secs(base);
+      assert_eq!(reconnect_delay(base, 0), Duration::from_millis(minimum));
+      assert_eq!(
+        reconnect_delay(base, u32::MAX),
+        Duration::from_millis(maximum)
+      );
+    }
+  }
+
+  #[test]
   fn connection_attempts_are_bounded_per_normalized_destination() {
     let now = Instant::now();
     let mut retries = RetryBudget::default();
     let url = "wss://a.example";
     assert!(retries.reserve(url, now).is_ok());
     assert_eq!(
-      retries.reserve(url, now + Duration::from_secs(4)),
-      Err(now + RETRY_INTERVAL)
+      retries
+        .reserve(url, now + Duration::from_secs(4))
+        .unwrap_err(),
+      now + RETRY_INTERVAL
     );
     assert!(retries.reserve(url, now + RETRY_INTERVAL).is_ok());
     assert_eq!(
-      retries.reserve(url, now + Duration::from_secs(9)),
-      Err(now + RETRY_INTERVAL * 2)
+      retries
+        .reserve(url, now + Duration::from_secs(9))
+        .unwrap_err(),
+      now + RETRY_INTERVAL * 2
     );
     assert!(
       retries
@@ -846,17 +947,51 @@ mod tests {
     let mut retries = RetryBudget::default();
     let url = "wss://relay.test";
     let now = Instant::now();
-    assert!(retries.reserve(url, now).is_ok());
+    let reservation = retries.reserve(url, now).unwrap();
     let disconnected = now + Duration::from_secs(10);
-    assert!(retries.defer(url, disconnected, INVALID_EVENT_COOLDOWN));
+    let next = retries.disconnected(url, disconnected, reservation, disconnected - now, true, 0);
+    assert_eq!(next, disconnected + INVALID_EVENT_COOLDOWN);
     assert_eq!(
-      retries.reserve(url, disconnected + RETRY_INTERVAL),
-      Err(disconnected + INVALID_EVENT_COOLDOWN)
-    );
-    assert!(
       retries
-        .reserve(url, disconnected + INVALID_EVENT_COOLDOWN)
-        .is_ok()
+        .reserve(url, disconnected + RETRY_INTERVAL)
+        .unwrap_err(),
+      next
+    );
+    assert_eq!(
+      retries.reserve(url, next).unwrap().backoff,
+      RETRY_INTERVAL * 2
+    );
+  }
+
+  #[test]
+  fn retries_share_the_backoff_by_url_and_reset_after_stability_or_inactivity() {
+    let mut retries = RetryBudget::default();
+    let url = "wss://relay.test";
+    let mut now = Instant::now();
+    for seconds in [5, 10, 20, 40, 80, 160, 240, 240] {
+      let attempt = retries.reserve(url, now).unwrap();
+      let next = retries.disconnected(url, now, attempt, Duration::ZERO, false, 0);
+      assert_eq!(next - now, Duration::from_secs(seconds));
+      assert_eq!(
+        retries
+          .reserve(url, next - Duration::from_millis(1))
+          .unwrap_err(),
+        next
+      );
+      now = next;
+    }
+    let attempt = retries.reserve(url, now).unwrap();
+    now += STABLE_CONNECTION;
+    assert_eq!(
+      retries.disconnected(url, now, attempt, STABLE_CONNECTION, false, 0),
+      now
+    );
+    let attempt = retries.reserve(url, now).unwrap();
+    assert_eq!(attempt.backoff, RETRY_INTERVAL);
+    let next = retries.disconnected(url, now, attempt, Duration::ZERO, false, 0);
+    assert_eq!(
+      retries.reserve(url, next + RETRY_MEMORY).unwrap().backoff,
+      RETRY_INTERVAL
     );
   }
 
