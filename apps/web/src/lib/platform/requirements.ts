@@ -20,7 +20,6 @@ type Bag = Record<string, unknown>;
 const fn = (value: unknown): boolean => typeof value === "function";
 const isBag = (value: unknown): value is Bag =>
   (typeof value === "object" && value !== null) || typeof value === "function";
-const obj = (value: unknown): boolean => typeof value === "object" && value !== null;
 const member = (value: unknown, key: string): unknown => (isBag(value) ? value[key] : undefined);
 const proto = (g: Bag, name: string, method: string): boolean =>
   fn(member(member(g[name], "prototype"), method));
@@ -54,12 +53,6 @@ export const REQUIREMENTS: readonly Requirement[] = [
     has: (g) => proto(g, "Array", "toSorted"),
   },
   {
-    id: "Array.findLast",
-    where: "worker/handler-support.ts",
-    scopes: ["page", "worker"],
-    has: (g) => proto(g, "Array", "findLast"),
-  },
-  {
     id: "String.isWellFormed",
     where: "ui/client-meta.ts",
     scopes: ["page", "worker"],
@@ -78,18 +71,6 @@ export const REQUIREMENTS: readonly Requirement[] = [
     has: (g) => {
       return fn(member(member(nav(g), "serviceWorker"), "register"));
     },
-  },
-  {
-    id: "Web Push",
-    where: "ui/push.ts, service-worker/index.ts",
-    scopes: ["page"],
-    has: (g) => fn(g["PushManager"]),
-  },
-  {
-    id: "Notification",
-    where: "ui/push.ts, worker/notice.ts",
-    scopes: ["page"],
-    has: (g) => fn(g["Notification"]),
   },
   {
     id: "showNotification",
@@ -116,16 +97,65 @@ export const REQUIREMENTS: readonly Requirement[] = [
     has: (g) => fn(g["BroadcastChannel"]),
   },
   {
-    id: "crypto.subtle",
-    where: "signer/, account/ (crypto.subtle と crypto.randomUUID)",
-    scopes: ["page", "worker"],
-    has: (g) => obj(member(g["crypto"], "subtle")) && fn(member(g["crypto"], "randomUUID")),
+    id: "PushManager.getSubscription",
+    where: "push/index.ts:56,65（購読の確認・解除）",
+    scopes: ["page"],
+    has: (g) => proto(g, "PushManager", "getSubscription"),
   },
   {
-    id: "WebAssembly",
-    where: "rime-wasm の読み込み（lib/index.ts 経由）",
+    id: "PushManager.subscribe",
+    where: "push/index.ts:73（購読）",
+    scopes: ["page"],
+    has: (g) => proto(g, "PushManager", "subscribe"),
+  },
+  {
+    id: "Notification.requestPermission",
+    where: "push/index.ts:44（通知の許可）",
+    scopes: ["page"],
+    has: (g) => fn(member(g["Notification"], "requestPermission")),
+  },
+  {
+    id: "structuredClone",
+    where: "sync/log.ts, sync/state.ts, sync/reconcile.ts, sync/append-record.ts",
     scopes: ["page", "worker"],
-    has: (g) => obj(g["WebAssembly"]),
+    has: (g) => fn(g["structuredClone"]),
+  },
+  {
+    id: "crypto.getRandomValues",
+    where: "api/client.ts:23（操作 ID）",
+    scopes: ["page", "worker"],
+    has: (g) => fn(member(g["crypto"], "getRandomValues")),
+  },
+  {
+    id: "crypto.randomUUID",
+    where:
+      "worker/handler.ts, worker/approvals.ts, worker/notification-*.ts, worker/shared-worker.ts, service-worker/main.ts ほか（12 か所）",
+    scopes: ["page", "worker"],
+    has: (g) => fn(member(g["crypto"], "randomUUID")),
+  },
+  {
+    id: "crypto.subtle.digest",
+    where: "api/durable.ts:46, signer/request.ts:168",
+    scopes: ["page", "worker"],
+    has: (g) => fn(member(member(g["crypto"], "subtle"), "digest")),
+  },
+  {
+    id: "WebAssembly.instantiate",
+    where: "rime-wasm の生成物（pkg/*.js の WebAssembly.instantiate／instantiateStreaming）",
+    scopes: ["page", "worker"],
+    has: (g) => fn(member(g["WebAssembly"], "instantiate")),
+  },
+  {
+    id: "WebAssembly.Module",
+    where: "rime-wasm の生成物（pkg/*.js）",
+    scopes: ["page", "worker"],
+    has: (g) => fn(member(g["WebAssembly"], "Module")),
+  },
+  {
+    id: "WebAssembly.Instance",
+    where: "rime-wasm の生成物（pkg/*.js）",
+    scopes: ["page", "worker"],
+    has: (g) => fn(member(g["WebAssembly"], "Instance")),
   },
 ];
 

@@ -70,6 +70,7 @@ function install(): void {
     AbortSignal,
     Array,
     String,
+    structuredClone,
     WebAssembly,
     crypto,
     indexedDB: globalThis.indexedDB,
@@ -306,8 +307,22 @@ describe("service worker without a required feature", () => {
     ["AbortSignal.timeout", { AbortSignal: { any: () => 0 } }],
     ["IndexedDB", { indexedDB: undefined }],
     ["BroadcastChannel", { BroadcastChannel: undefined }],
-    ["WebAssembly", { WebAssembly: undefined }],
-    ["crypto.subtle", { crypto: {} }],
+    ["WebAssembly.instantiate", { WebAssembly: { Module: () => null, Instance: () => null } }],
+    ["WebAssembly.Module", { WebAssembly: { instantiate: () => null, Instance: () => null } }],
+    ["WebAssembly.Instance", { WebAssembly: { instantiate: () => null, Module: () => null } }],
+    ["structuredClone", { structuredClone: undefined }],
+    [
+      "crypto.subtle.digest",
+      { crypto: { subtle: {}, randomUUID: () => "x", getRandomValues: () => null } },
+    ],
+    [
+      "crypto.randomUUID",
+      { crypto: { subtle: { digest: () => null }, getRandomValues: () => null } },
+    ],
+    [
+      "crypto.getRandomValues",
+      { crypto: { subtle: { digest: () => null }, randomUUID: () => "x" } },
+    ],
     ["Array.toSorted", { Array: { prototype: {} } }],
     ["String.isWellFormed", { String: { prototype: {} } }],
     [
@@ -369,7 +384,7 @@ describe("service worker without a required feature", () => {
   it("別の機能だけが無く通知は出せるとき、続けて受けた push のすべてに一般通知を出す", async () => {
     listeners.clear();
     shown.length = 0;
-    removed = { WebAssembly: undefined };
+    removed = { structuredClone: undefined };
     vi.resetModules();
     install();
     await import("./index.ts");

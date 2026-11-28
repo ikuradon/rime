@@ -30,8 +30,21 @@ afterEach(() => {
 });
 
 function stubFull(): void {
-  vi.stubGlobal("PushManager", class {});
-  vi.stubGlobal("Notification", class {});
+  vi.stubGlobal(
+    "PushManager",
+    class {
+      getSubscription(): null {
+        return null;
+      }
+      subscribe(): null {
+        return null;
+      }
+    },
+  );
+  vi.stubGlobal(
+    "Notification",
+    Object.assign(() => null, { requestPermission: () => null }),
+  );
   vi.stubGlobal("indexedDB", { open: () => null });
   vi.stubGlobal("BroadcastChannel", class {});
   vi.stubGlobal("navigator", {
@@ -43,7 +56,11 @@ function stubFull(): void {
     },
     locks: { request: () => null },
   });
-  vi.stubGlobal("crypto", { subtle: {}, randomUUID: () => "x" });
+  vi.stubGlobal("crypto", {
+    subtle: { digest: () => null },
+    randomUUID: () => "x",
+    getRandomValues: () => null,
+  });
 }
 
 test("機能が足りなければ専用の画面を出し、起動も本体の画面も始めない", () => {
@@ -64,4 +81,16 @@ test("全部そろっていれば今までどおり起動して本体を出す",
   expect(init).toHaveBeenCalledOnce();
   expect(register).toHaveBeenCalledOnce();
   expect(register.mock.calls[0]?.[0]).toBe("/service-worker.js");
+});
+
+test("ページの読み込みが終わる前は登録せず、load のあとに一度だけ登録する（従来の自動登録と同じ時機）", () => {
+  stubFull();
+  const state = vi.spyOn(document, "readyState", "get").mockReturnValue("loading");
+  render(Layout, { children, params: {}, data: {} });
+  expect(register).not.toHaveBeenCalled();
+  window.dispatchEvent(new Event("load"));
+  expect(register).toHaveBeenCalledOnce();
+  window.dispatchEvent(new Event("load"));
+  expect(register).toHaveBeenCalledOnce();
+  state.mockRestore();
 });

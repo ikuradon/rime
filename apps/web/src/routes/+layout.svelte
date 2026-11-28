@@ -76,7 +76,12 @@
     observer = startPageObserver();
     const worker = navigator.serviceWorker;
     // SvelteKit の自動登録は使わない（機能の検査の前に登録されるため）。検査を通ったあとだけ登録する。
-    void worker.register("/service-worker.js", { type: "module" }).catch(() => {});
+    // SvelteKit の自動登録と同じ時機（load のあと）に揃える。
+    const register = (): void => {
+      void worker.register("/service-worker.js", { type: "module" }).catch(() => {});
+    };
+    if (document.readyState === "complete") register();
+    else window.addEventListener("load", register, { once: true });
     const stop = worker ? listenForConfirmationNavigation(worker, window.location) : undefined;
     const clean = (): void => {
       if (document.visibilityState === "visible") {
@@ -92,6 +97,7 @@
       document.removeEventListener("visibilitychange", clean);
       worker?.removeEventListener("controllerchange", clean);
       clearInterval(cleanupTimer);
+      window.removeEventListener("load", register);
       stop?.();
       observer?.stop();
       observer = undefined;

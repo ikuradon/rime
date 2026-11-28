@@ -7,12 +7,20 @@ const full = (): Record<string, unknown> => ({
   AbortSignal,
   Array,
   String,
-  PushManager: class {},
-  Notification: class {},
+  structuredClone,
+  PushManager: class {
+    getSubscription(): null {
+      return null;
+    }
+    subscribe(): null {
+      return null;
+    }
+  },
+  Notification: Object.assign(() => null, { requestPermission: () => null }),
   indexedDB: { open: () => null },
   BroadcastChannel: class {},
-  WebAssembly,
-  crypto: { subtle: {}, randomUUID: () => "x" },
+  WebAssembly: { instantiate: () => null, Module: () => null, Instance: () => null },
+  crypto: { subtle: { digest: () => null }, randomUUID: () => "x", getRandomValues: () => null },
   navigator: { serviceWorker: { register: () => null }, locks: { request: () => null } },
   registration: { showNotification: () => Promise.resolve() },
 });
@@ -36,18 +44,39 @@ describe("missingFeatures", () => {
         "AbortSignal.timeout": () => (g["AbortSignal"] = { any: () => 0 }),
         "Service Worker": () => (g["navigator"] = { locks: { request: () => null } }),
         "Array.toSorted": () => (g["Array"] = { prototype: { findLast: () => 0 } }),
-        "Array.findLast": () => (g["Array"] = { prototype: { toSorted: () => 0 } }),
         "String.isWellFormed": () => (g["String"] = { prototype: {} }),
         "AbortSignal.throwIfAborted": () =>
           (g["AbortSignal"] = { any: () => 0, timeout: () => 0, prototype: {} }),
-        "Web Push": () => delete g["PushManager"],
-        Notification: () => delete g["Notification"],
+        "PushManager.getSubscription": () =>
+          (g["PushManager"] = class {
+            subscribe(): null {
+              return null;
+            }
+          }),
+        "PushManager.subscribe": () =>
+          (g["PushManager"] = class {
+            getSubscription(): null {
+              return null;
+            }
+          }),
+        "Notification.requestPermission": () => (g["Notification"] = class {}),
+        structuredClone: () => delete g["structuredClone"],
         showNotification: () => (g["registration"] = {}),
         IndexedDB: () => delete g["indexedDB"],
         "Web Locks": () => (g["navigator"] = { serviceWorker: { register: () => null } }),
         BroadcastChannel: () => delete g["BroadcastChannel"],
-        "crypto.subtle": () => (g["crypto"] = {}),
-        WebAssembly: () => delete g["WebAssembly"],
+        "crypto.subtle.digest": () =>
+          (g["crypto"] = { subtle: {}, randomUUID: () => "x", getRandomValues: () => null }),
+        "crypto.randomUUID": () =>
+          (g["crypto"] = { subtle: { digest: () => null }, getRandomValues: () => null }),
+        "crypto.getRandomValues": () =>
+          (g["crypto"] = { subtle: { digest: () => null }, randomUUID: () => "x" }),
+        "WebAssembly.instantiate": () =>
+          (g["WebAssembly"] = { Module: () => null, Instance: () => null }),
+        "WebAssembly.Module": () =>
+          (g["WebAssembly"] = { instantiate: () => null, Instance: () => null }),
+        "WebAssembly.Instance": () =>
+          (g["WebAssembly"] = { instantiate: () => null, Module: () => null }),
       };
       drop[id]?.();
       expect(missingFeatures(g, scope)).toContain(id);

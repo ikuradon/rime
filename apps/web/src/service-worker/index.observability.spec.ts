@@ -64,6 +64,7 @@ function install(enabled: boolean): void {
     AbortSignal,
     Array,
     String,
+    structuredClone,
     WebAssembly,
     crypto,
     indexedDB: globalThis.indexedDB,
