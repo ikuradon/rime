@@ -44,6 +44,7 @@ const examples = [
   'const a = self; const r = Reflect; r["get"]((a as object), field);',
   "(0, globalThis)[field];",
   "(condition ? globalThis : self)[field];",
+  "(condition ? globalThis : ordinary)[field];",
   "(condition ? ordinary : self)[field];",
   "globalThis.window[field];",
   "let b; b = globalThis; b[field];",

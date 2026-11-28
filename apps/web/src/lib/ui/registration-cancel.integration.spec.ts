@@ -1,5 +1,5 @@
-// oxlint-disable import/max-dependencies, vitest/no-conditional-in-test -- Real-server fixtures inspect variant setup and persisted state.
-import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+// oxlint-disable eslint/max-lines, import/max-dependencies, vitest/no-conditional-in-test -- Real-server fixtures inspect variant setup and persisted state.
+import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { available, launchDeviceServer, requestUrl } from "../account/integration-support.ts";
 import { RecoveryBrowser } from "../account/recovery.ts";
 import { STORES, loadRegistrationProgress, readShare } from "../storage/index.ts";
@@ -46,6 +46,35 @@ function observe() {
   };
   return { calls, transport };
 }
+
+test.skipIf(!available)(
+  "an expired cancellation cannot clear the reservation after the final server reply",
+  async () => {
+    const elapsed = vi.spyOn(performance, "now").mockReturnValue(100);
+    let lists = 0;
+    const rt = await browser(server, (request, options) => {
+      if (requestUrl(request).endsWith("/v1/devices/self/enrollments")) {
+        lists += 1;
+        if (lists === 2) elapsed.mockReturnValue(20_101);
+        return Promise.resolve(Response.json({ enrollments: [] }));
+      }
+      return server.forward(request, options);
+    });
+    const joining = required(await startJoining(rt), "expiring cancellation");
+    try {
+      await joining.attempt.releaseLease();
+      const before = await unchangedRows(rt.db, [lifecycle]);
+      await expect(cancelJoining(rt, joining.attempt.key.publicKey)).resolves.toBe("checking");
+      expect(lists).toBe(2);
+      expect(await unchangedRows(rt.db, [lifecycle])).toEqual(before);
+    } finally {
+      joining.attempt.free();
+      joining.attempt.key.free();
+      elapsed.mockRestore();
+      rt.db.close();
+    }
+  },
+);
 
 test.skipIf(!available)(
   "an explicitly rejected invite can be re-entered for the same reservation",
