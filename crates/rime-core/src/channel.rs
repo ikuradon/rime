@@ -38,7 +38,7 @@ use crate::device_key::DeviceKey;
 use crate::error::{Error, Result};
 use crate::nip44;
 use crate::reshare::{EnrollmentContext, ForNewDevice, ServerToNewDevice, new_device_finish};
-use crate::share::{KeyPurpose, PairId, PairShare, PublicKey};
+use crate::share::{KeyPurpose, PairId, PairShare, PublicKey, Role};
 use crate::storage_check::EnrollmentBinding;
 use crate::sync::TrustAnchor;
 use crate::wire::{HEADER_LEN, Kind, Reader, Wire, Writer};
@@ -234,7 +234,8 @@ pub struct OpenedBundle {
 }
 
 const BUNDLE_MAX_LEN: usize = HEADER_LEN + 2 + ForNewDevice::MAX_LEN + TrustAnchor::MAX_LEN;
-const _: () = assert!(BUNDLE_MAX_LEN <= MAX_SEALED_PLAINTEXT);
+const BUNDLE_B_MAX_LEN: usize = BUNDLE_MAX_LEN + 32;
+const _: () = assert!(BUNDLE_B_MAX_LEN <= MAX_SEALED_PLAINTEXT);
 
 /// Seals what D1 sends the new device for one enrollment: its
 /// `ForNewDevice` and its trust anchor for the permission log (the anchor
@@ -251,11 +252,60 @@ pub fn seal_bundle<R: RngCore + CryptoRng>(
   anchor: &TrustAnchor,
   rng: &mut R,
 ) -> Result<SealedBox> {
+  seal_envelope(from, to, pairing_secret, for_new_device, anchor, None, rng)
+}
+
+/// Seals a B-only reshare, naming the retained A from D1's previous enrollment
+/// record. The caller must match that record to the active A in the fresh
+/// device listing and confirm the old B is closed before starting B.
+///
+/// # Errors
+///
+/// Fails for a non-B enrollment or on the same conditions as [`seal_bundle`].
+pub fn seal_bundle_b(
+  from: &DeviceKey,
+  to: PublicKey,
+  pairing_secret: &PairingSecret,
+  for_new_device: &ForNewDevice,
+  anchor: &TrustAnchor,
+  retained_a: PairId,
+  rng: &mut (impl RngCore + CryptoRng),
+) -> Result<SealedBox> {
+  if for_new_device.context().purpose != KeyPurpose::Signer {
+    return Err(Error::Channel("B-only envelope requires signer purpose"));
+  }
+  seal_envelope(
+    from,
+    to,
+    pairing_secret,
+    for_new_device,
+    anchor,
+    Some(retained_a),
+    rng,
+  )
+}
+
+fn seal_envelope(
+  from: &DeviceKey,
+  to: PublicKey,
+  pairing_secret: &PairingSecret,
+  for_new_device: &ForNewDevice,
+  anchor: &TrustAnchor,
+  retained_a: Option<PairId>,
+  rng: &mut (impl RngCore + CryptoRng),
+) -> Result<SealedBox> {
   let ctx = for_new_device.context();
   if !bool::from(anchor.account().ct_eq(&ctx.account)) {
     return Err(Error::Channel("anchor is for another account"));
   }
-  let mut w = Writer::new(Kind::PairingBundle, BUNDLE_MAX_LEN);
+  let mut w = match retained_a {
+    Some(pair) => {
+      let mut w = Writer::new(Kind::PairingBundleB, BUNDLE_B_MAX_LEN);
+      w.bytes(&pair.to_bytes());
+      w
+    }
+    None => Writer::new(Kind::PairingBundle, BUNDLE_MAX_LEN),
+  };
   w.blob(&for_new_device.to_bytes()?)?;
   w.bytes(&anchor.to_bytes()?);
   let plaintext = w.finish();
@@ -269,12 +319,99 @@ pub fn seal_bundle<R: RngCore + CryptoRng>(
   )
 }
 
-fn open_bundle_bytes(plaintext: &[u8]) -> Result<(ForNewDevice, TrustAnchor)> {
-  let mut r = Reader::open(plaintext, Kind::PairingBundle, BUNDLE_MAX_LEN)?;
+fn open_bundle_bytes(
+  plaintext: &[u8],
+  pin: Option<&PairingPin>,
+) -> Result<(ForNewDevice, TrustAnchor)> {
+  let mut r = if let Some(pin) = pin {
+    let mut r = Reader::open(plaintext, Kind::PairingBundleB, BUNDLE_B_MAX_LEN)?;
+    if r.pair_id()? != pin.data.user_pair_id {
+      return Err(Error::Channel("retained A pair differs from the pin"));
+    }
+    r
+  } else {
+    Reader::open(plaintext, Kind::PairingBundle, BUNDLE_MAX_LEN)?
+  };
   let from_old = ForNewDevice::from_bytes(r.blob(ForNewDevice::MAX_LEN)?)?;
   let anchor = TrustAnchor::from_bytes(r.take(r.remaining())?)?;
   r.finish()?;
   Ok((from_old, anchor))
+}
+
+/// Local expectations saved when D2 retained A from an authenticated pairing.
+#[derive(Clone, Copy, Debug)]
+pub struct PairingPinData {
+  /// D1's authenticated device key.
+  pub sender: PublicKey,
+  /// The account fixed by the earlier pairing.
+  pub account: [u8; 32],
+  /// A's enrollment ID.
+  pub user_enrollment_id: [u8; 32],
+  /// A's resulting pair ID.
+  pub user_pair_id: PairId,
+  /// A's group key.
+  pub user_group_key: PublicKey,
+  /// The expected B group key.
+  pub signer_group_key: PublicKey,
+}
+
+/// A retained A pin checked against local storage and a fresh active enrollment
+/// observation. Bound to the recipient device for which A was queried.
+#[derive(Debug)]
+pub struct PairingPin {
+  data: PairingPinData,
+  device_key: PublicKey,
+}
+
+impl PairingPin {
+  /// Checks the saved pin against A's read-back share and D2's own authenticated
+  /// lookup of A. Supply the active enrollment's ID and pair ID as observed
+  /// under `device_key`, or `None` if the lookup did not confirm an active A.
+  /// The caller checks server state again before B's storage confirmation and
+  /// closes the pinned attempt if A expires or is revoked.
+  ///
+  /// # Errors
+  ///
+  /// Fails if A is unconfirmed, the IDs differ, or the read-back share's role,
+  /// purpose, pair ID or group key differs from the pin.
+  pub fn verify(
+    data: PairingPinData,
+    device_key: PublicKey,
+    stored_a: &PairShare,
+    active_a: Option<([u8; 32], PairId)>,
+  ) -> Result<Self> {
+    if active_a != Some((data.user_enrollment_id, data.user_pair_id)) {
+      return Err(Error::Channel("active A does not match the pin"));
+    }
+    if stored_a.role() != Role::Device
+      || stored_a.purpose() != KeyPurpose::User
+      || stored_a.pair_id() != data.user_pair_id
+      || stored_a.public_key() != data.user_group_key
+    {
+      return Err(Error::Channel("stored A does not match the pin"));
+    }
+    Ok(Self { data, device_key })
+  }
+
+  pub(crate) fn check(
+    &self,
+    device: PublicKey,
+    source: Option<(PublicKey, [u8; 32])>,
+  ) -> Result<()> {
+    if self.device_key != device {
+      return Err(Error::Channel("pin is for another recipient"));
+    }
+    if source.is_some_and(|verified| verified != self.source()) {
+      return Err(Error::Channel(
+        "pin differs from the verified source or account",
+      ));
+    }
+    Ok(())
+  }
+
+  const fn source(&self) -> (PublicKey, [u8; 32]) {
+    (self.data.sender, self.data.account)
+  }
 }
 
 /// What a session has accepted so far, per purpose: the context and the
@@ -301,6 +438,7 @@ pub struct PairingSession {
   device_key: PublicKey,
   secret: PairingSecret,
   expected_source: Option<(PublicKey, [u8; 32])>,
+  pin: Option<Box<PairingPin>>,
   accepted: Vec<Accepted>,
   /// The anchor kept for this pairing: the most advanced one seen, so a
   /// late or resent box never moves it back.
@@ -319,18 +457,45 @@ impl std::fmt::Debug for PairingSession {
 impl PairingSession {
   /// A session for `device_key` with a fresh pairing secret.
   pub fn new<R: RngCore + CryptoRng>(device_key: &DeviceKey, rng: &mut R) -> Self {
-    Self::with_secret(device_key.public_key(), PairingSecret::generate(rng), None)
+    Self::with_secret(
+      device_key.public_key(),
+      PairingSecret::generate(rng),
+      None,
+      None,
+    )
+  }
+
+  /// A QR session that accepts only a B-only envelope for the retained A.
+  ///
+  /// # Errors
+  ///
+  /// Fails if the pin belongs to another recipient.
+  pub fn new_with_pin(
+    device_key: &DeviceKey,
+    pin: PairingPin,
+    rng: &mut (impl RngCore + CryptoRng),
+  ) -> Result<Self> {
+    let recipient = device_key.public_key();
+    pin.check(recipient, None)?;
+    Ok(Self::with_secret(
+      recipient,
+      PairingSecret::generate(rng),
+      Some(pin.source()),
+      Some(pin),
+    ))
   }
 
   pub(crate) fn with_secret(
     device_key: PublicKey,
     secret: PairingSecret,
     expected_source: Option<(PublicKey, [u8; 32])>,
+    pin: Option<PairingPin>,
   ) -> Self {
     Self {
       device_key,
       secret,
       expected_source,
+      pin: pin.map(Box::new),
       accepted: Vec::new(),
       anchor: None,
     }
@@ -368,6 +533,11 @@ impl PairingSession {
     if device_key.public_key() != self.device_key {
       return Err(Error::Channel("not this session's device key"));
     }
+    if self.pin.as_ref().is_some_and(|pin| {
+      purpose != KeyPurpose::Signer || enrollment_id == pin.data.user_enrollment_id
+    }) {
+      return Err(Error::Channel("expected a new B enrollment for the pin"));
+    }
     if self
       .expected_source
       .is_some_and(|(sender, _)| sealed.sender() != sender)
@@ -375,7 +545,7 @@ impl PairingSession {
       return Err(Error::Channel("not the verified sender"));
     }
     let plaintext = open(device_key, sealed, &self.secret, &enrollment_id)?;
-    let (from_old, anchor) = open_bundle_bytes(&plaintext)?;
+    let (from_old, anchor) = open_bundle_bytes(&plaintext, self.pin.as_deref())?;
     drop(plaintext);
     let ctx = from_old.context().clone();
     if self
@@ -395,6 +565,13 @@ impl PairingSession {
     }
     if ctx.purpose != purpose {
       return Err(Error::Channel("bundle is for the other key"));
+    }
+    if self
+      .pin
+      .as_ref()
+      .is_some_and(|pin| ctx.group_key != pin.data.signer_group_key)
+    {
+      return Err(Error::Channel("B group key differs from the pin"));
     }
     let sender = sealed.sender();
     for seen in &self.accepted {

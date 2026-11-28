@@ -82,7 +82,8 @@ pub mod device {
   //! - Loading a stored share: [`PairShare::import_secret`](crate::PairShare::import_secret).
 
   pub use crate::channel::{
-    OpenedBundle, PairingSecret, PairingSession, SealedBox, open as open_box, seal, seal_bundle,
+    OpenedBundle, PairingPin, PairingPinData, PairingSecret, PairingSession, SealedBox,
+    open as open_box, seal, seal_bundle, seal_bundle_b,
   };
   pub use crate::device_key::DeviceKey;
   pub use crate::dkg::{

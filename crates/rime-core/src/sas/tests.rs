@@ -9,9 +9,15 @@ mod fixture;
 
 use fixture::Vector;
 
+mod pairing_b;
+
 impl Vector {
   fn sid(&self) -> [u8; 16] {
     self.bytes("sid").try_into().unwrap()
+  }
+
+  fn attempt_id(&self) -> AttemptId {
+    AttemptId::from_bytes(self.sid()).unwrap()
   }
 
   fn account(&self) -> [u8; 32] {
@@ -72,13 +78,18 @@ impl Vector {
     (d1, d2)
   }
 
-  #[cfg(not(target_arch = "wasm32"))]
-  fn pairing(&self) -> (SasSource, SasRecipient) {
+  fn confirmed(&self) -> (SasAttempt, SasAttempt) {
     let (mut d1, mut d2) = self.compare();
     let mac1 = d1.confirm_local().unwrap();
     d2.receive(mac1).unwrap();
     let mac2 = d2.confirm_local().unwrap();
     d1.receive(mac2).unwrap();
+    (d1, d2)
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  fn pairing(&self) -> (SasSource, SasRecipient) {
+    let (d1, d2) = self.confirmed();
     let SasPairing::Source(source) = d1.finish().unwrap() else {
       panic!("source")
     };
@@ -95,6 +106,68 @@ fn matches_independent_sas_vector_on_both_sides() {
   for v in Vector::all() {
     check_vector(&v);
   }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn rejects_zero_sid_at_every_existing_boundary() {
+  let v = Vector::load();
+  let device = DeviceKey::generate(&mut v.rng(&["device2"])).public_key();
+  assert!(AttemptId::from_bytes([0; 16]).is_err());
+  assert!(SasMessage::from_parts([0; 16], SasKind::Cancel, &[]).is_err());
+  for result in [
+    SasAttempt::start_recipient(device, v.text("origin"), [0; 16], &mut v.rng(&[])),
+    SasAttempt::accept_source(
+      device,
+      v.text("origin"),
+      [0; 16],
+      v.account(),
+      v.message(SasKind::Commit2, "c2"),
+      &mut v.rng(&[]),
+    ),
+  ] {
+    assert!(matches!(result, Err(Error::Sas("all-zero attempt ID"))));
+  }
+  assert_eq!(
+    AttemptId::generate(&mut v.rng(&["sid"]))
+      .unwrap()
+      .to_bytes(),
+    v.sid()
+  );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn generated_sid_is_recorded_before_any_secret_generation() {
+  use crate::tests::block_on;
+
+  let v = Vector::load();
+  let device = DeviceKey::generate(&mut v.rng(&["device2"])).public_key();
+  let result = block_on(SasAttempt::start_recipient_recorded(
+    device,
+    v.text("origin"),
+    &mut v.rng(&["sid"]),
+    async |sid| {
+      assert_eq!(sid, v.attempt_id());
+      Err(Error::Storage("test recorder rejected"))
+    },
+  ));
+  assert!(matches!(
+    result,
+    Err(Error::Storage("test recorder rejected"))
+  ));
+  let (_, commit) = block_on(SasAttempt::start_recipient_recorded(
+    device,
+    v.text("origin"),
+    &mut v.rng(&["sid", "ephemeral2", "nonce2"]),
+    async |sid| {
+      assert_eq!(sid, v.attempt_id());
+      Ok::<_, Error>(())
+    },
+  ))
+  .unwrap();
+  assert_eq!(commit.sid(), v.sid());
+  assert_eq!(commit.value(), v.bytes("c2"));
 }
 
 fn check_vector(v: &Vector) {
@@ -194,7 +267,7 @@ fn rejects_reflected_commit_opening_and_confirmation_kind() {
   assert!(SasMessage::from_parts(v.sid(), SasKind::Open1, p2.value()).is_err());
   // Even past the length gate, the reflected opening matches the
   // commitment but carries the wrong role and closes the attempt.
-  let reflected_open = SasMessage::outgoing(v.sid(), SasKind::Open1, p2.value());
+  let reflected_open = SasMessage::outgoing(v.attempt_id(), SasKind::Open1, p2.value());
   assert!(matches!(
     d2.receive(reflected_open),
     Err(Error::Sas("opening role"))
@@ -261,12 +334,16 @@ fn validates_opening_before_sending_and_origin_is_bound() {
   ] {
     let mut opening = p2.clone();
     opening[offset..offset + replacement.len()].copy_from_slice(&replacement);
-    let binding = binding(v.text("origin"), &v.sid()).unwrap();
+    let binding = binding(v.text("origin"), v.attempt_id()).unwrap();
     let c2 = hash(&[b"commit", &binding, &opening]);
-    let (mut d1, _) = v.source(SasMessage::outgoing(v.sid(), SasKind::Commit2, &c2));
+    let (mut d1, _) = v.source(SasMessage::outgoing(v.attempt_id(), SasKind::Commit2, &c2));
     assert!(
-      d1.receive(SasMessage::outgoing(v.sid(), SasKind::Open2, &opening))
-        .is_err()
+      d1.receive(SasMessage::outgoing(
+        v.attempt_id(),
+        SasKind::Open2,
+        &opening
+      ))
+      .is_err()
     );
     assert!(d1.emoji_indices().is_err());
   }
@@ -276,7 +353,7 @@ fn validates_opening_before_sending_and_origin_is_bound() {
     "https://pairing.example:443",
     "http://pairing.example",
   ] {
-    assert!(binding(origin, &v.sid()).is_err());
+    assert!(binding(origin, v.attempt_id()).is_err());
   }
   let (mut d1, _) = SasAttempt::accept_source(
     device.public_key(),
@@ -298,12 +375,12 @@ fn validates_opening_before_sending_and_origin_is_bound() {
   let (mut d2, _) = v.recipient();
   let mut p1 = v.bytes("p1");
   p1[OPEN1_LEN - 64..].make_ascii_uppercase();
-  let binding = binding(v.text("origin"), &v.sid()).unwrap();
+  let binding = binding(v.text("origin"), v.attempt_id()).unwrap();
   let c1 = hash(&[b"commit", &binding, &p1]);
-  d2.receive(SasMessage::outgoing(v.sid(), SasKind::Commit1, &c1))
+  d2.receive(SasMessage::outgoing(v.attempt_id(), SasKind::Commit1, &c1))
     .unwrap();
   assert!(
-    d2.receive(SasMessage::outgoing(v.sid(), SasKind::Open1, &p1))
+    d2.receive(SasMessage::outgoing(v.attempt_id(), SasKind::Open1, &p1))
       .is_err()
   );
 }

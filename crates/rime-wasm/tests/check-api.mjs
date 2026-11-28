@@ -25,15 +25,19 @@ test("only the reviewed handle methods cross the JS boundary", () => {
       "takeKeys",
     ],
     OpenedRecord: ["head", "plaintext"],
+    PairingPin: ["verify"],
     PairingResult: ["accountId", "anchor", "binding", "groupKey", "senderKey", "share"],
-    PairingSession: ["create", "invite", "openBundle"],
+    PairingSession: ["create", "createWithPin", "invite", "openBundle"],
     Provisional: ["content", "create", "jobId", "originSeq"],
     RecoveryGrant: ["fromBytes", "toBytes"],
     ReshareResult: ["forNewDevice", "forServer"],
-    SasAttempt: ["acceptSource", "confirmLocal", "emojiIndices", "finish", "receive", "startRecipient"],
+    SasAttempt: [
+      "acceptSource", "confirmLocal", "emojiIndices", "finish", "finishWithPin", "receive",
+      "startRecipient", "startRecipientRecorded",
+    ],
     SasMessage: ["kind", "sid", "value"],
     SasRecipient: ["openBundle"],
-    SasSource: ["recipientKey", "sealBundle"],
+    SasSource: ["recipientKey", "sealBundle", "sealBundleB"],
     SealedCheckpoint: ["anchor", "parts", "publish", "takeKeys", "wraps"],
     SignerConversationKey: ["purpose", "responseBinding"],
     SigningRound: ["aggregateEvent", "commit", "commitment", "signEvent"],
@@ -87,6 +91,7 @@ test("the storage call owns the read-back and the exported function surface is b
     "reshareStart",
     "seal",
     "sealBundle",
+    "sealBundleB",
     "sealCheckpoint",
     "sealRecord",
     "storeAndRespond",
@@ -106,6 +111,10 @@ test("array inputs retain their element types in the generated declarations", ()
   assert.match(
     declarations,
     /static startRecipient\(key: DeviceKey, origin: string, sid: string\): \[SasAttempt, SasMessage\];/,
+  );
+  assert.match(
+    declarations,
+    /static startRecipientRecorded\(key: DeviceKey, origin: string, record: \(sid: string\) => Promise<void>\): Promise<\[SasAttempt, SasMessage\]>;/,
   );
 });
 
@@ -164,6 +173,147 @@ test("SAS startRecipient enforces the shared HTTPS origin contract", async () =>
   } finally {
     key.free();
   }
+});
+
+test("SAS discloses its new commitment only after the sid recorder has committed", async () => {
+  const { initSync, DeviceKey, SasAttempt } = await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  const key = DeviceKey.generate();
+  const origin = "https://pairing.example";
+  const zero = "0".repeat(32);
+  try {
+    assert.throws(() => SasAttempt.startRecipient(key, origin, zero), /all-zero attempt ID/);
+    assert.throws(
+      () => SasAttempt.acceptSource(key, origin, zero, "ab".repeat(32), new Uint8Array(32)),
+      /all-zero attempt ID/,
+    );
+    const failure = new Error("attempt budget refused");
+    await assert.rejects(
+      SasAttempt.startRecipientRecorded(key, origin, () => Promise.reject(failure)),
+      (error) => error === failure,
+    );
+    await assert.rejects(
+      SasAttempt.startRecipientRecorded(key, origin, () => undefined),
+      /recorder must return a Promise/,
+    );
+    let invoked = false;
+    await assert.rejects(
+      SasAttempt.startRecipientRecorded(key, origin + "/", async () => { invoked = true; }),
+      /expected a canonical HTTPS origin/,
+    );
+    assert.equal(invoked, false);
+
+    const commit = Promise.withResolvers();
+    const seen = Promise.withResolvers();
+    const starting = SasAttempt.startRecipientRecorded(key, origin, (sid) => {
+      seen.resolve(sid);
+      return commit.promise;
+    });
+    let ready = false;
+    void starting.then(() => { ready = true; });
+    const recordedSid = await seen.promise;
+    assert.match(recordedSid, /^[0-9a-f]{32}$/u);
+    assert.notEqual(recordedSid, zero);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ready, false);
+    commit.resolve();
+    const [attempt, message] = await starting;
+    assert.equal(message.sid, recordedSid);
+    assert.throws(() => attempt.receive(zero, "commit1", new Uint8Array(32)), /all-zero attempt ID/);
+    assert.throws(() => attempt.confirmLocal(), /SAS attempt closed/);
+    message.free();
+    attempt.free();
+  } finally {
+    key.free();
+  }
+});
+
+test("the WASM QR and SAS handles enforce the retained A pin", async () => {
+  const readFixture = (name) => JSON.parse(readFileSync(
+    new URL(`../../rime-core/tests/fixtures/${name}.json`, import.meta.url),
+    "utf8",
+  ));
+  const v = readFixture("pairing-b-v1");
+  const sas = readFixture("sas-v1").vectors[0];
+  const { initSync, DeviceKey, DeviceShare, PairingPin, PairingSession, SasAttempt,
+    sealBundle, sealBundleB } = await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  const loadKey = (secret) => DeviceKey.open(Buffer.from("72696d650f01" + secret, "hex"));
+  const sourceKey = loadKey(sas.device1);
+  const recipientKey = loadKey(sas.device2);
+  const userSource = Buffer.from(v.userFromSource, "hex");
+  const signerSource = Buffer.from(v.signerFromSource, "hex");
+  const anchor = Buffer.from(v.anchor, "hex");
+  const bundle = (sealed, enrollment, server) => ({
+    enrollment_id: enrollment,
+    sealed_from_source: sealed,
+    from_server: Buffer.from(server, "hex").toString("base64url"),
+  });
+  const userBundle = (sealed) => bundle(sealed, v.userEnrollment, v.userFromServer);
+  const signerBundle = (sealed) => bundle(sealed, v.signerEnrollment, v.signerFromServer);
+  const saved = {
+    senderKey: sourceKey.publicKey,
+    accountId: sas.account,
+    userEnrollmentId: v.userEnrollment,
+    userPairId: v.retainedA,
+    userGroupKey: v.userGroup,
+    signerGroupKey: v.signerGroup,
+  };
+  const active = { enrollmentId: v.userEnrollment, pairId: v.retainedA };
+  const openSigner = (recipient, sealed) =>
+    recipient.openBundle(v.signerEnrollment, "signer", signerBundle(sealed));
+  const negotiate = (pin) => {
+    const sid = randomBytes(16).toString("hex");
+    const [d2, c2] = SasAttempt.startRecipient(recipientKey, sas.origin, sid);
+    const [d1, c1] = SasAttempt.acceptSource(sourceKey, sas.origin, sid, sas.account, c2.value);
+    const pass = (to, message) => to.receive(message.sid, message.kind, message.value);
+    const p2 = pass(d2, c1);
+    const p1 = pass(d1, p2);
+    pass(d2, p1);
+    const mac1 = d1.confirmLocal();
+    const mac2 = d2.confirmLocal();
+    pass(d1, mac2);
+    pass(d2, mac1);
+    for (const frame of [c2, c1, p2, p1, mac1, mac2]) frame.free();
+    return [d1.finish(), pin ? d2.finishWithPin(pin) : d2.finish()];
+  };
+  const [ordinarySource, ordinaryRecipient] = negotiate();
+  const user = ordinaryRecipient.openBundle(
+    v.userEnrollment, "user", userBundle(ordinarySource.sealBundle(userSource, anchor)),
+  );
+  const share = user.share;
+  const stored = DeviceShare.open(share.export(), "user", v.userGroup);
+  assert.equal(stored.pairId, v.retainedA);
+  assert.throws(() => PairingPin.verify(recipientKey, saved, stored), /active A does not match/);
+  assert.throws(
+    () => openSigner(ordinaryRecipient, ordinarySource.sealBundleB(signerSource, anchor, v.retainedA)),
+    /another kind of message/,
+  );
+  const pin = () => PairingPin.verify(recipientKey, saved, stored, active);
+  const [source, recipient] = negotiate(pin());
+  assert.throws(() => openSigner(recipient, source.sealBundle(signerSource, anchor)), /another kind/);
+  assert.throws(
+    () => openSigner(recipient, source.sealBundleB(signerSource, anchor, v.resultB)),
+    /retained A pair differs/,
+  );
+  const assertSigner = (result) => {
+    const share = result.share;
+    assert.equal(share.pairId, v.resultB);
+    share.free();
+    result.free();
+  };
+  assertSigner(openSigner(recipient, source.sealBundleB(signerSource, anchor, v.retainedA)));
+  const qr = PairingSession.createWithPin(recipientKey, pin());
+  const invite = JSON.parse(Buffer.from(qr.invite(sas.origin).slice("rime-pair:".length), "base64url"));
+  const secret = Buffer.from(invite.pairing_secret, "base64url");
+  const target = recipientKey.publicKey;
+  assert.throws(
+    () => openSigner(qr, sealBundle(sourceKey, target, secret, signerSource, anchor)),
+    /another kind of message/,
+  );
+  assertSigner(openSigner(qr, sealBundleB(sourceKey, target, secret, signerSource, anchor, v.retainedA)));
+  for (const handle of [qr, recipient, source, share, stored, user, ordinaryRecipient,
+    ordinarySource, sourceKey, recipientKey]) handle.free();
 });
 
 test("NIP-46 wasm uses the same event ID as nostr-tools", async () => {
