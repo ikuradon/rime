@@ -141,12 +141,12 @@ export class SharedWorker {
     }
     const ids = { account, job };
     const replaced =
-      shown.length === 0
-        ? false
-        : await this.withNotificationStorage(
+      shown.length === 1
+        ? await this.withNotificationStorage(
             (signal) => this.recordReplacement(ids, shown, instance, signal),
             (event) => this.options.diagnostic?.(event, job, attempt),
-          );
+          )
+        : false;
     if (
       replaced === null ||
       !(await this.clearForDisplay(shown, tag, job, { instance, protectExisting: true }))
@@ -246,6 +246,7 @@ export class SharedWorker {
       }
     }
     const remaining = await this.jobNotices(tag, job, instance);
+    signal?.throwIfAborted();
     if (remaining === null) return false;
     const remainingCount = remaining.length - (preserved === undefined ? 0 : 1);
     if (remainingCount > 0)

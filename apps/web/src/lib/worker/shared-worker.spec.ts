@@ -403,13 +403,37 @@ test.each([false, true])(
       expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(
         refuseEarlyClose ? 2 : 1,
       );
+      const extraDeliveries: unknown[] = [];
+      if (refuseEarlyClose) {
+        const release = Promise.withResolvers<void>();
+        const locked = r.locks.request(tag, { ifAvailable: true }, () => release.promise);
+        try {
+          const overflow = sw.push(push);
+          await vi.advanceTimersByTimeAsync(300);
+          await overflow;
+          extraDeliveries.push({
+            tag: platform.optionsShown.at(-1)?.tag,
+            silent: platform.optionsShown.at(-1)?.silent,
+            scoped: platform.listing().filter((notice) => notice.tag === tag).length,
+            replacement: await new NotificationMailbox(r.db).replacementFor({ account, job }),
+          });
+        } finally {
+          release.resolve();
+          await locked;
+        }
+      }
+      expect(extraDeliveries).toEqual(
+        refuseEarlyClose
+          ? [{ tag: UPDATE_TAG, silent: true, scoped: 2, replacement: undefined }]
+          : [],
+      );
       await vi.advanceTimersByTimeAsync(31_000);
       await platform.notifier.collect();
       expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual([1]);
       expect(platform.cleanupClose).toHaveBeenCalledWith(expect.any(String), UPDATE_TAG);
       expect(
         diagnostic.mock.calls.filter(([event]) => event === "notice-close-pending"),
-      ).toHaveLength(refuseEarlyClose ? 2 : 0);
+      ).toHaveLength(refuseEarlyClose ? 3 : 0);
     } finally {
       vi.useRealTimers();
     }
