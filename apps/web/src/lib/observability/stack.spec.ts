@@ -106,12 +106,12 @@ describe("a short synthetic value alone in any stack field is not sent", () => {
     expect(out.find(({ lineno }) => lineno === 92)?.filename).toBe("service-worker.js");
   });
 
-  test("a page file name is accepted only when the browser reported loading it", async () => {
+  test("a page file name is accepted only when it is in the build's list; any other becomes the fixed 'page'", async () => {
     const sent: string[] = [];
     const sink = createSentrySink({
       dsn: DSN,
       environment: "verification",
-      files: () => new Set(["BhsCxku8.js"]),
+      files: { known: () => new Set(["BhsCxku8.js"]), other: "page" },
       transport: capturingTransport(sent),
     });
     const observer = new Observer({
@@ -128,7 +128,7 @@ describe("a short synthetic value alone in any stack field is not sent", () => {
     await sink.flush(1000);
     const payload = (sentEnvelopes(sent)[0] as [unknown, [unknown, Event][]])[1][0]?.[1];
     expect(payload?.exception?.values?.[0]?.stacktrace?.frames).toEqual([
-      { lineno: 3, colno: 4 },
+      { filename: "page", lineno: 3, colno: 4 },
       { filename: "BhsCxku8.js", lineno: 1, colno: 2 },
     ]);
     expect(sent.join()).not.toContain("Zq9Lm2Xp");

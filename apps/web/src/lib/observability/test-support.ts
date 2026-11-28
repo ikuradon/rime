@@ -7,7 +7,7 @@ export const DSN = "https://publickey@sentry.example.invalid/7";
 
 /** スタックのファイル名として既知の、自アプリのファイル（SW のスクリプト）。 */
 const FILES: ReadonlySet<string> = new Set(["service-worker.js"]);
-export const KNOWN_FILES = (): ReadonlySet<string> => FILES;
+export const KNOWN_FILES = { known: (): ReadonlySet<string> => FILES };
 
 /** 送信の封筒（ヘッダと全アイテム）を JSON にして集める送信口。 */
 export function capturingTransport(sent: string[]): NonNullable<BrowserOptions["transport"]> {

@@ -37,7 +37,14 @@ const connect = /connect-src ([^;]*)/u.exec(csp)?.[1] ?? fail("the CSP has no co
 const enabled = process.env.PUBLIC_RIME_OBS_BUILD === "1";
 const dsn = process.env.PUBLIC_RIME_OBS_SENTRY_DSN ?? "";
 const sdk = /__SENTRY__|sentry\.javascript\./u;
-const probes = [/sentry/iu, /rime-obs\.json/u, /job\.timeline/u, /push\.received/u, /sw\.boot/u];
+const probes = [
+  /sentry/iu,
+  /rime-obs\.json/u,
+  /rime-obs-files/u,
+  /job\.timeline/u,
+  /push\.received/u,
+  /sw\.boot/u,
+];
 
 if (enabled) {
   const origin = dsnOrigin(dsn);
@@ -52,7 +59,28 @@ if (enabled) {
     if (path.endsWith(".js")) continue;
     if (body.includes(dsn)) fail(`observability build: the DSN is in ${path}`);
   }
+  // ページのスタックに残してよいファイル名の一覧: ビルドの成果物（build/_app の JS）と完全に一致する。
+  const listed =
+    text.get(join(out, "rime-obs-files.json")) ?? fail("rime-obs-files.json is missing");
+  const manifest = JSON.parse(listed);
+  const built = [
+    ...new Set(
+      all
+        .filter((path) => path.includes("/_app/") && path.endsWith(".js"))
+        .map((path) => path.slice(path.lastIndexOf("/") + 1)),
+    ),
+  ].toSorted();
+  if (manifest.v !== 1 || JSON.stringify(manifest.files) !== JSON.stringify(built))
+    fail("observability build: rime-obs-files.json does not match the built _app/**/*.js files");
+  // ページの実行時の読み取り（file-manifest.ts）が一覧を捨てない形か（一つでも不正なら全体が捨てられる）。
+  if (
+    built.length === 0 ||
+    built.length > 4096 ||
+    !built.every((name) => /^[A-Za-z0-9._-]{1,128}\.js$/u.test(name))
+  )
+    fail("observability build: a built file name is not accepted by the runtime manifest reader");
 } else {
+  if (text.has(join(out, "rime-obs-files.json"))) fail("default build: rime-obs-files.json exists");
   for (const [path, body] of text) {
     for (const probe of probes) {
       if (probe.test(body)) fail(`default build: ${path} contains ${probe}`);

@@ -1,5 +1,7 @@
+import { loadFileManifest } from "./file-manifest.ts";
 import { loadRuntimeConfig } from "./runtime-config.ts";
 import type { Context } from "./schema.ts";
+import type { KnownFiles } from "./scrub.ts";
 import type { Sink } from "./sink.ts";
 
 // vite.config.ts の `define` が埋める定数。無効のビルドでは `false` に置き換わり、これを条件にした枝は
@@ -9,25 +11,7 @@ declare const RIME_OBS_BUILD: boolean;
 declare const RIME_OBS_DSN: string;
 
 /** SW のスタックのファイル名は、SW のスクリプト 1 つ（依存はそこにまとまる）だけ。 */
-const SW_FILES: ReadonlySet<string> = new Set(["service-worker.js"]);
-
-/**
- * ページのスタックのファイル名として送ってよいもの: ブラウザが実際に読み込んだ同一オリジンのスクリプト
- * （Resource Timing）のファイル名。エラーの文面ではなく、ブラウザの記録を出所にする。
- */
-function pageFiles(): ReadonlySet<string> {
-  const names = new Set<string>();
-  for (const entry of performance.getEntriesByType("resource")) {
-    try {
-      const url = new URL(entry.name);
-      if (url.origin === location.origin && url.pathname.endsWith(".js"))
-        names.add(url.pathname.slice(url.pathname.lastIndexOf("/") + 1));
-    } catch {
-      // 読めない記録は使わない。
-    }
-  }
-  return names;
-}
+const SW_FILES: KnownFiles = { known: () => new Set(["service-worker.js"]) };
 
 /**
  * Sink を用意する。無効のビルドでは何もせず null を返す（この関数の中の動的 import ごと、バンドルから消える）。
@@ -38,11 +22,13 @@ export function loadSink(context: Context): Promise<Sink | null> {
   return (async () => {
     const config = await loadRuntimeConfig();
     if (config === null) return null;
+    // ページ: ビルドが生成した成果物の一覧にあるファイル名だけ。それ以外は固定の `page`。
+    const names = context === "sw" ? undefined : await loadFileManifest();
     const { createSentrySink } = await import("./sentry-sink.ts");
     return createSentrySink({
       dsn: RIME_OBS_DSN,
       environment: config.environment,
-      files: context === "sw" ? () => SW_FILES : pageFiles,
+      files: names === undefined ? SW_FILES : { known: () => names, other: "page" },
     });
   })().catch(() => null);
 }

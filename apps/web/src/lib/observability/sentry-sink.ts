@@ -23,7 +23,7 @@ export interface SentrySinkOptions {
   readonly environment: string;
   /** 試験で送信口を差し替える。本番は fetch。 */
   readonly transport?: BrowserOptions["transport"];
-  /** スタックのファイル名として送ってよい、自アプリのファイル名（信頼できる出所のもの）。 */
+  /** スタックのファイル名として送ってよい、自アプリのファイル名（ビルドで確定したもの）。 */
   readonly files: KnownFiles;
   /** 試験用: 送信口の検査で捨てた理由（本文は渡さない）。 */
   readonly onReject?: (reason: string) => void;

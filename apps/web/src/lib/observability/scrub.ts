@@ -34,18 +34,26 @@ export function looksSecret(text: string): boolean {
   return SECRET_SHAPES.some((shape) => shape.test(text));
 }
 
-/** 信頼できる出所（ビルドの成果物・ブラウザが読み込んだ自アプリのスクリプト）のファイル名の集合。 */
-export type KnownFiles = () => ReadonlySet<string>;
+/**
+ * スタックのフレームに残してよいファイル名。`known` はビルドで確定した自アプリのファイル名の集合
+ * （実行時に集めた URL からは作らない）。`other` は、集合にないファイル名の代わりに置く固定の文字列で、
+ * なければファイル名を持たないフレームにする。
+ */
+export interface KnownFiles {
+  readonly known: () => ReadonlySet<string>;
+  readonly other?: string;
+}
 
 /**
  * URL・パスのクエリ・フラグメントとディレクトリを落としたファイル名が、**自アプリのファイルとして
  * 既知のもの**に一致するときだけ返す。スタックの文面は自由に作れるので、形が合うだけでは通さない。
+ * 一致しない（ファイル名がない場合を含む）ときは固定の `other`（なければ undefined）。
  */
 export function frameFile(value: unknown, files: KnownFiles): string | undefined {
-  if (typeof value !== "string") return undefined;
+  if (typeof value !== "string") return files.other;
   const [withoutQuery = ""] = value.split(/[?#]/u);
   const base = withoutQuery.slice(withoutQuery.lastIndexOf("/") + 1);
-  return files().has(base) ? base : undefined;
+  return files.known().has(base) ? base : files.other;
 }
 
 function uint(value: unknown): number | undefined {
