@@ -625,17 +625,24 @@ async fn late_put_cannot_recreate_an_expired_mailbox_during_the_full_skew_window
   // window ahead of server time, then arrive another window after that.
   let last_live = deadline - 1;
   files.clock.set(last_live);
-  let late = sign(&d2, "PUT", &r.create, &body, last_live + MAX_SKEW_SECS).to_header();
-  files.clock.set(last_live + 2 * MAX_SKEW_SECS);
-  failure(
-    &send(
-      &app,
-      request("PUT", &r.create, Some(&late), body.clone(), 1),
-    )
-    .await,
-    StatusCode::NOT_FOUND,
-    ErrorCode::NotFound,
-  );
+  let retries = std::array::from_fn::<_, 2, _>(|_| {
+    sign(&d2, "PUT", &r.create, &body, last_live + MAX_SKEW_SECS).to_header()
+  });
+  for (header, arrives_at) in retries
+    .iter()
+    .zip([deadline + 1, last_live + 2 * MAX_SKEW_SECS])
+  {
+    files.clock.set(arrives_at);
+    failure(
+      &send(
+        &app,
+        request("PUT", &r.create, Some(header), body.clone(), 1),
+      )
+      .await,
+      StatusCode::NOT_FOUND,
+      ErrorCode::NotFound,
+    );
+  }
   assert_eq!(local_rows(&files), 0);
   let db = Connection::open(files.data().join("local.db")).unwrap();
   let (sid_hash, delete_at): (Vec<u8>, u64) = db
@@ -648,14 +655,8 @@ async fn late_put_cannot_recreate_an_expired_mailbox_during_the_full_skew_window
   assert_eq!(sid_hash, Sha256::digest(r.sid).to_vec());
   assert_eq!(delete_at, deadline + 2 * MAX_SKEW_SECS);
   files.clock.set(delete_at);
-  failure(
-    &signed_at(&app, &d2, "PUT", &r.create, body.clone(), delete_at).await,
-    StatusCode::NOT_FOUND,
-    ErrorCode::NotFound,
-  );
-  files.clock.set(delete_at + 1);
   assert_eq!(
-    signed_at(&app, &d2, "PUT", &r.create, body, delete_at + 1)
+    signed_at(&app, &d2, "PUT", &r.create, body, delete_at)
       .await
       .0,
     StatusCode::NO_CONTENT

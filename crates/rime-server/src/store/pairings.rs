@@ -54,13 +54,13 @@ impl Database {
   pub(super) fn prune_pairings(&mut self, now: u64) -> Result<()> {
     let tx = self.local.transaction()?;
     tx.execute(
-      "DELETE FROM pairing_sid_tombstones WHERE delete_at < ?1",
+      "DELETE FROM pairing_sid_tombstones WHERE delete_at <= ?1",
       [now],
     )?;
     tx.execute(
       "INSERT INTO pairing_sid_tombstones (sid_hash, delete_at)
        SELECT sid_hash, expires_at + ?3 FROM pairings
-       WHERE expires_at BETWEEN ?2 AND ?1",
+       WHERE expires_at > ?2 AND expires_at <= ?1",
       params![
         now,
         now.saturating_sub(SID_REPLAY_WINDOW),

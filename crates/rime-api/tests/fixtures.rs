@@ -143,6 +143,7 @@ fn every_fixture_matches_the_rust_types() {
   singles(&mut c);
   unions(&mut c);
   enums(&mut c);
+  pairings(&mut c);
 
   let files = fs::read_dir(dir())
     .unwrap()
@@ -163,8 +164,6 @@ fn singles(c: &mut Checker) {
   c.single::<RevocationNotice>("RevocationNotice");
   c.single::<StartEnrollmentRequest>("StartEnrollmentRequest.with_op_id");
   c.single::<PairingInvite>("PairingInvite");
-  c.single::<PairingEntry>("PairingEntry");
-  c.single::<PairingMessages>("PairingMessages");
   c.single::<EnrollmentTicket>("EnrollmentTicket");
   c.single::<NewDeviceBundle>("NewDeviceBundle");
   c.single::<PendingEnrollments>("PendingEnrollments");
@@ -205,21 +204,6 @@ fn singles(c: &mut Checker) {
 }
 
 fn unions(c: &mut Checker) {
-  c.union::<PairingMessage>(
-    "PairingMessage",
-    &[
-      "commit1", "commit2", "open1", "open2", "confirm1", "confirm2", "cancel",
-    ],
-    |message| match message.kind {
-      PairingKind::Commit1 => "commit1",
-      PairingKind::Commit2 => "commit2",
-      PairingKind::Open1 => "open1",
-      PairingKind::Open2 => "open2",
-      PairingKind::Confirm1 => "confirm1",
-      PairingKind::Confirm2 => "confirm2",
-      PairingKind::Cancel => "cancel",
-    },
-  );
   let (tags, tag_of) = variants!(EnrollmentSpec {
     Dkg => "dkg",
     Import => "import",
@@ -301,7 +285,24 @@ fn unions(c: &mut Checker) {
   c.union("PushMessage", tags, tag_of);
 }
 
-fn enums(c: &mut Checker) {
+fn pairings(c: &mut Checker) {
+  c.single::<PairingEntry>("PairingEntry");
+  c.single::<PairingMessages>("PairingMessages");
+  c.union::<PairingMessage>(
+    "PairingMessage",
+    &[
+      "commit1", "commit2", "open1", "open2", "confirm1", "confirm2", "cancel",
+    ],
+    |message| match message.kind {
+      PairingKind::Commit1 => "commit1",
+      PairingKind::Commit2 => "commit2",
+      PairingKind::Open1 => "open1",
+      PairingKind::Open2 => "open2",
+      PairingKind::Confirm1 => "confirm1",
+      PairingKind::Confirm2 => "confirm2",
+      PairingKind::Cancel => "cancel",
+    },
+  );
   c.all(
     "PairingKind",
     &every!(PairingKind {
@@ -315,6 +316,9 @@ fn enums(c: &mut Checker) {
     }),
   );
   c.all("PairingRole", &every!(PairingRole { D1, D2 }));
+}
+
+fn enums(c: &mut Checker) {
   c.all(
     "SecurityEventKind",
     &every!(SecurityEventKind {
