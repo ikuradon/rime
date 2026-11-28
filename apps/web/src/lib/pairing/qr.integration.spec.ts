@@ -167,3 +167,54 @@ test.skipIf(!available)(
     attempt.free();
   },
 );
+
+test.skipIf(!available)(
+  "B-only: a B that carries another trust anchor than the retained A's is refused",
+  async () => {
+    const owner = await newOwner(fixture, 0);
+    const recipient = newRecipient(fixture);
+    const api2 = fixture.signed(recipient.key);
+    const first = new RecipientEnrollment(
+      fixture.wasm,
+      recipient.profile.db,
+      api2,
+      recipient.key,
+      "browser",
+    );
+    const trial1 = await Trial.acquire(owner.profile.env(), "d1", owner.key.publicKey);
+    await trial1.begin("qr");
+    await qrOffer(owner, trial1, first.invite());
+    await first.confirmBrowser("user");
+    first.free();
+    await trial1.close("tab closed");
+    const state = await restartPairingState(
+      fixture.wasm,
+      recipient.profile.db,
+      api2,
+      recipient.key,
+      true,
+    );
+    if (state.status !== "pairing" || state.pin === undefined) throw new Error("expected kept A");
+    const pinned = await RecipientEnrollment.withPin(
+      fixture.wasm,
+      recipient.profile.db,
+      api2,
+      recipient.key,
+      state.pin,
+    );
+    // D1 keeps its keys but carries a different anchor in the new B
+    const other = fixture.wasm.TrustAnchor.first(
+      owner.accountId,
+      fixture.wasm.DeviceKey.generate().publicKey,
+    );
+    const swapped = { ...owner, source: { ...owner.source, anchor: other.toBytes() } };
+    other.free();
+    const trial2 = await Trial.acquire(owner.profile.env(), "d1", owner.key.publicKey);
+    await trial2.begin("qr");
+    await qrOffer(swapped, trial2, pinned.invite());
+    await expect(pinned.prepare()).rejects.toMatchObject({ code: "invalid_response" });
+    await trial2.close("done");
+    pinned.free();
+  },
+  30_000,
+);

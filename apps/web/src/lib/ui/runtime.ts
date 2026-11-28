@@ -20,6 +20,8 @@ export interface Runtime {
   /** 試験用: API の送信先を差し替える。画面では使わない。 */
   transport?: typeof fetch;
   protocol?: 1 | 2;
+  /** 試験用: 端末の追加の排他ロックの管理者を差し替える。画面では navigator.locks を使う。 */
+  locks?: Pick<LockManager, "request">;
 }
 
 /** 端末鍵で署名する API クライアント。本番では署名するオリジンと送信先は同じ。 */

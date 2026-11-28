@@ -1388,7 +1388,7 @@ gzip 約 47 kB、押すまで読み込まない）になり、`apps/web/scripts/
 同一 origin の `{ type: "module" }` 指定であること、worker にインライン・Blob・data URL・外部 URL がないこと、
 本番 CSP の `worker-src 'self'` を検査する。jsQR のライセンスは `static/THIRD_PARTY_LICENSES.txt` に置き、
 読み取り画面から開ける。端末の追加（`/devices`）は読み取った文字列を `pairingInvite(text, api.origin)` で
-検査して招待欄に入れるだけで、「追加する」まで登録を始めない。「絵文字で照合する」への切替は I4b まで出さない。
+検査して招待欄に入れるだけで、「追加する」まで登録を始めない。「絵文字で照合する」への切替は I4d で同じ画面に出した。
 D2（`/join`）は招待を QR でも表示する（I5b）。`apps/web/src/lib/qr/render.ts` が qrcode-generator 2.0.4（MIT、
 `createSvgTag` などの文字列出力は使わない）の module 表から SVG を `createElementNS` で組み立てる（`innerHTML` 等なし、CSP は不変）。
 誤り訂正は M、余白は規格の 4 モジュールを SVG の内側に白で描き、色は常に白地に黒（ダークモードでも反転しない）。
@@ -1554,9 +1554,39 @@ Web は期限後の再送・再署名を止める。
 `start_recipient_recorded` / `startRecipientRecorded` は新しい sid を生成し、呼び出し元の記録処理の
 成功を待ってから秘密材料を生成し、ハンドルと commit2 を返す。
 
-**Web で実装する項目（I4d）。** 記録処理は新しい sid の既使用検査・記録と試行枠の消費を同じ
-トランザクションで行う。Web は試行の上限・世代・期限を管理し、再送用メッセージを期限まで保持する。
-Matrix 絵文字・名前の表示、中継の呼び出し、B 専用の封筒と pin の入力を接続する。
+**実装の状況（I4d Web）。** `apps/web/src/lib/pairing/` に、QR と SAS で共通の試行管理と SAS の流れを置いた。
+
+- **試行の所有（`trial.ts`・`lock.ts`）**: 各端末は Web Locks の排他ロック（`rime:pairing:{origin}`、`ifAvailable`）を
+  先に取り、取れなければ「別のタブで端末を追加しています」と出す。Web Locks が使えない環境では何も始めない。
+  `Trial.begin` が IndexedDB（`meta` ストア、スキーマ版は上げない）の単一の取引で世代を進め、モード・役割・端末鍵・開始時刻・
+  SAS の sid を記録する。非同期の応答・押下・封筒の開封・登録の書込みの直前に `guard()` が所有権と世代を照合し、
+  閉じた世代は `TrialClosed` になる。再読込やタブ終了のあと、次の所有者は新しい世代を始め、旧世代を再開しない。
+  切替・取消は世代を閉じ（送受信・表示・ハンドルが止まる）、その後で旧登録を片付ける。
+- **試行の上限（`storage/pairing-trials.ts`）**: SAS の開始は役割ごとに直近 24 時間で 3 回。D2 は
+  `startRecipientRecorded` の記録処理の中で、D1 は入力した sid の形を確かめた直後に、世代の前進・sid の既使用検査と記録・
+  枠の消費を同じ取引で行い、その後で秘密・コミット・通信に進む。失敗・取消・期限切れ・成功のどれでも返さず、各開始から
+  24 時間経った枠だけが戻る。直近の開始より時計が戻っていれば開始を止め、記録できない（取引の失敗・形の崩れ）ときも止める。
+  消費した sid は D1・D2 共通の履歴（origin ごと、4096 件で満杯になれば止める）に残り、再入力・再使用を拒否する。
+  QR の開始は枠を使わない。
+- **10 分・15 分（`deadline.ts`）**: 各端末の照合は開始から 10 分で、単調経過時間と壁時計の早い方で判定し、
+  一度過ぎたら戻らない。期限を過ぎると新しい確認の受理と発行を止める。照合が成立した端末は、その時点から 15 分
+  （各登録の `expires_at` の早い方）の間だけ封筒の作成・開封・保存確認ができる。10 分の直前の成立は 10 分後の開封を妨げない。
+- **中継と進行（`relay.ts`・`sas-driver.ts`・`sas-start.ts`）**: 中継の応答は形を検査してから使う。暗号の規則はすべて wasm の
+  ハンドルが持ち、画面側は送受信と停止だけを行う。一つでも検査に失敗すれば試行全体を中止し、cancel を best effort で送る。
+  相手の MAC は先に届いても保留し、本人が「同じ」を押すまで確認を発行しない。自分の確認の POST の応答を失ったときは、
+  同じ値を新しい認証の nonce で送り直し、成立したあとも送り終えるまで（または中継の終了・15 分まで）送り続ける。
+  送信が失敗し続けていても読み取りは続ける（片方向の切断で相手の確認を取りこぼさない）。
+  **ポーリングの頻度**: 各端末が約 2 秒に 1 回（`POLL_MS`＝2000）だけ中継を読み、二端末の合計は毎分約 60 回に
+  POST 数回を足した値で、I4b レビュー F4 の 150 回/分以下に収まる（中継の送信元の上限は 180 回/分）。`rate_limited` のときは
+  `retry_after_ms` まで待ち、ネットワークの失敗は 10 秒まで間隔を広げる。
+- **画面（`SasComparison.svelte`）**: 7 個の絵文字を番号・位置・絵文字・名前（日本語と Matrix の英語名）で同時に出し、
+  読み上げも同順。「7 個とも同じ順で同じ」と「違う・中止」を並べ、どちらも既定にしない。端末名や中継の文字列は比較に使わない。
+  絵文字表は Matrix v1.13 の `sas-emoji.json`（Apache-2.0）の 64 件で、`emoji-table.ts` に置き、試験で件数・順序・名前を固定した。
+- **D1 の登録（`offer.ts`）**: 照合が成立したあと、固定された K2・account_id にだけ封筒を作る（`OfferTarget`: QR は
+  招待の `pairing_secret`、SAS は `SasSource` のハンドル）。各開始 POST の前に、origin・K1・K2・account_id・世代・用途・開始 op_id・
+  署名の ts を IndexedDB に記録し、再署名のたびに（時刻補正後の再試行も）送信の直前にトランスポートで最大の ts を更新する。
+- **D2 の開封（`RecipientEnrollment`）**: SAS では `fromSas` が `SasRecipient` のハンドルで開く。開封・保存確認の直前に
+  `guard()` と期限（15 分と各登録の `expires_at`）を確かめる。
 
 #### 4.5.3 QR・SAS 共通の旧登録の片付けと B のやり直し
 
@@ -1584,6 +1614,17 @@ Matrix 絵文字・名前の表示、中継の呼び出し、B 専用の封筒�
 **実装の状況（I4b 中継）。** 開始に HTTP 署名の ts を渡し、登録 writer の同じ now で
 `|now − ts| ≤ 60` の判定と新規チケットの `expires_at = now + 900` の計算を行う。
 認証後に行列で鮮度を失った開始は 401。範囲内の冪等再送は既存チケットの期限を返す。HTTP の形・認可は既存どおり。
+
+**実装の状況（I4d Web、4.5.3）。** D1 は `settleStarts` で同じ K2 の未解決の開始を片付けてから次を始める。登録 ID が分かっている
+ものは cancel を送り（閉鎖済み・期限切れ・active との競合は片付け済みとして扱い、active は一覧で判断する）、
+ID が不明なものは、最後に署名した `ts + 60 + 900` 秒を新鮮な `GET /v1/server` の `server_time` が過ぎるまで同じ K2 の
+開始を保留する（`OfferWaiting`）。そのあと DeviceList で K2 を照会して `planOffer` が上の表を実装する:
+新規または active の組がなければ新規 A/B、active の A が一つで B がなく A の pair_id が旧世代の記録と一致すれば
+B だけ（`sealBundleB`。QR・SAS とも A の POST は 0 件）、両方 active なら何も始めず完了、それ以外・pending が残る・
+記録欠落は止まる（`OfferStopped`）。D2 は `restartPairingState` で自鍵を照会して放棄した pending を取り消し、
+保持できる A があれば `PairingPin.verify`（保存済みの A を読み戻し、認証した照会で active を確認）で pin を作って、
+QR は `createWithPin`、SAS は `finishWithPin` に渡す。B の保存確認の直前にも A の active を再照会する（Info-4）。
+再試行の前後で、新しい B の送り主・account_id・groupKey を pin と照合するのは core 側（I4c）。
 
 **通常の「端末を追加する」から再開する条件。** 旧世代を閉じ、新しい QR の承認または新しい SAS の相互確認を
 済ませてから、D1 は固定した account_id の DeviceList で K2 を照会し、次の用途を決める。

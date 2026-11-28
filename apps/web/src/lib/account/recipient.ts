@@ -22,6 +22,7 @@ import {
   stillActive,
 } from "./pairing-state.ts";
 import { checked, isBundle } from "./responses.ts";
+import { sameBytes } from "../storage/bytes.ts";
 export type { PairingIdentity } from "../storage/index.ts";
 import {
   wasmCall,
@@ -173,7 +174,7 @@ export class RecipientEnrollment {
     const tasks: readonly KeyPurpose[] = this.pin ? ["signer"] : purposes;
     if (!tasks.every((purpose) => this.opened.has(purpose))) {
       if (!this.session || this.lapsed()) throw new ApiFailure("enrollment_closed");
-      await this.guard?.();
+      if (this.guard !== undefined) await this.guard();
       if (this.kind === "browser") await rememberDevice(this.db, this.key);
       const { enrollments } = await pendingEnrollments(this.api);
       // Open in purpose order. One wasm session pins both boxes and the latest anchor.
@@ -215,7 +216,7 @@ export class RecipientEnrollment {
     if (this.until !== undefined && this.api.now() >= pending.expires_at) {
       throw new ApiFailure("enrollment_closed");
     }
-    await this.guard?.();
+    if (this.guard !== undefined) await this.guard();
     const generation = pending.kit_generation;
     if (
       this.kind === "browser"
@@ -239,6 +240,11 @@ export class RecipientEnrollment {
       result.free();
       invalidReply();
     }
+    // The retained A's trust anchor must be the one this B carries (I4c review, Low-2).
+    if (this.pin && !sameBytes(this.pin.anchor, result.anchor)) {
+      result.free();
+      invalidReply();
+    }
     this.opened.set(purpose, { pending, result, check: new StorageCheck() });
   }
 
@@ -252,7 +258,7 @@ export class RecipientEnrollment {
   async confirmBrowser(purpose: KeyPurpose): Promise<string> {
     if (this.kind !== "browser") throw new ApiFailure("invalid_request");
     const identity = await this.prepare();
-    await this.guard?.();
+    if (this.guard !== undefined) await this.guard();
     if (this.lapsed()) throw new ApiFailure("enrollment_closed");
     // A retained A must still be active right before B is confirmed (4.5.3).
     if (this.pin && purpose === "signer" && !(await stillActive(this.db, this.api, this.pin))) {

@@ -26,7 +26,7 @@ import { openAccount, type Account } from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
 
 function trialEnv(rt: Runtime, origin: string): TrialEnv {
-  return { db: rt.db, origin };
+  return { db: rt.db, origin, locks: rt.locks };
 }
 
 // ---- 新しい端末として加わる（D2） ----

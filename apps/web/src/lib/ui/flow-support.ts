@@ -2,6 +2,7 @@ import { expect, vi } from "vite-plus/test";
 import { devices } from "../account/index.ts";
 import type { DeviceServer } from "../account/integration-support.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
+import { FakeLocks, locksOf } from "../pairing/integration-support.ts";
 import { wasmForSync } from "../sync/signed-record-support.ts";
 import { boot, type Account } from "./account-flow.ts";
 import { Registration } from "./registration-flow.ts";
@@ -39,6 +40,8 @@ export async function browser(server: DeviceServer, transport?: typeof fetch): P
     db: tab(freshFactory()),
     origin: server.publicOrigin,
     transport: transport ?? server.forward,
+    // 各ブラウザは自分の排他ロックを持つ（実際のブラウザでも別のプロファイルは別）。
+    locks: locksOf(new FakeLocks()),
   };
 }
 
