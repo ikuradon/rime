@@ -198,27 +198,45 @@ function safe(r: Requirement, g: Bag): boolean {
 /** ページで足りないときの理由。`install` はホーム画面に追加していないだけ、`version` は版が古い（またはほかの不足）。 */
 export type UnsupportedReason = "install" | "version";
 
-/** プロパティの読み取りで例外を投げるホスト環境でも落ちない読み取り。読めなければ undefined。 */
+/** 読み取りで例外が出たことを表す印（値が無いこととは区別する）。 */
+const UNREADABLE = Symbol("unreadable");
+
+/** プロパティの読み取りで例外を投げるホスト環境でも落ちない読み取り。例外なら UNREADABLE。 */
 const read = (value: unknown, key: string): unknown => {
   try {
     return member(value, key);
   } catch {
-    return undefined;
+    return UNREADABLE;
   }
 };
 
-/** ホーム画面に追加したアプリとして開いているか（iOS の navigator.standalone と display-mode）。 */
-export function isStandalone(g: object): boolean {
-  if (!isBag(g)) return false;
-  if (read(read(g, "navigator"), "standalone") === true) return true;
+/**
+ * ホーム画面に追加したアプリとして開いているか。`yes`・`no` は確かめられたとき、`unknown` は確かめられないとき。
+ * iOS の Safari は navigator.standalone を true／false で出す。無ければ display-mode の照会の結果を使う。
+ */
+export function standaloneState(g: object): "yes" | "no" | "unknown" {
+  if (!isBag(g)) return "unknown";
+  const flag = read(read(g, "navigator"), "standalone");
+  if (flag === true) return "yes";
+  let media: "yes" | "no" | "unknown" = "unknown";
   const match = read(g, "matchMedia");
-  if (typeof match !== "function") return false;
-  try {
-    const result: unknown = Reflect.apply(match, g, ["(display-mode: standalone)"]);
-    return read(result, "matches") === true;
-  } catch {
-    return false;
+  if (typeof match === "function") {
+    try {
+      const matches = read(Reflect.apply(match, g, ["(display-mode: standalone)"]), "matches");
+      if (matches === true) media = "yes";
+      else if (matches === false) media = "no";
+    } catch {
+      media = "unknown";
+    }
   }
+  if (media === "yes") return "yes";
+  if (flag === false || media === "no") return "no";
+  return "unknown";
+}
+
+/** ホーム画面に追加したアプリとして開いていると確かめられたか。 */
+export function isStandalone(g: object): boolean {
+  return standaloneState(g) === "yes";
 }
 
 /**
@@ -236,17 +254,18 @@ export function isAppleMobile(g: object): boolean {
 
 /**
  * ページの機能の検査の結果。そろっていれば null。iOS / iPadOS で、Push の API（PushManager）がなく、足りないのが
- * Push の機能だけで、ホーム画面に追加したアプリとして開いていないときは `install`（版の問題ではない）。
- * それ以外（デスクトップ、判定できないときを含む）は `version`。
+ * Push の機能だけで、ホーム画面に追加したアプリとして開いていないと確かめられたときは `install`（版の問題ではない）。
+ * それ以外（デスクトップ、読み取りの例外などで判定できないときを含む）は `version`。
  */
 export function unsupportedReason(g: object): UnsupportedReason | null {
   const missing = missingFeatures(g, "page");
   if (missing.length === 0) return null;
   const push = new Set(REQUIREMENTS.filter((r) => r.group === "push").map((r) => r.id));
   // iOS の Safari のタブでは Push の API そのもの（PushManager）がない。API はあってメソッドが欠けるのは版の問題。
+  // 読み取りの例外は『無い』と区別する（確かめられないときは版の案内）。
   const pushAbsent = isBag(g) && read(g, "PushManager") === undefined;
   const onlyPush = missing.every((id) => push.has(id));
-  if (pushAbsent && onlyPush && isAppleMobile(g) && !isStandalone(g)) return "install";
+  if (pushAbsent && onlyPush && isAppleMobile(g) && standaloneState(g) === "no") return "install";
   return "version";
 }
 

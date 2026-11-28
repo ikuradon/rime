@@ -6,6 +6,7 @@ import {
   isAppleMobile,
   isStandalone,
   missingFeatures,
+  standaloneState,
   unsupportedReason,
 } from "./requirements.ts";
 
@@ -144,7 +145,7 @@ const withAgent = (
   maxTouchPoints = 0,
 ): Record<string, unknown> => ({
   ...g,
-  navigator: { ...(g["navigator"] as object), userAgent, maxTouchPoints },
+  navigator: { ...(g["navigator"] as object), userAgent, maxTouchPoints, standalone: false },
 });
 const safariTab = (agent = IPHONE, touch = 5): Record<string, unknown> => {
   const g = withAgent(full(), agent, touch);
@@ -157,6 +158,16 @@ const standalone = (g: Record<string, unknown>): Record<string, unknown> => ({
   ...g,
   navigator: { ...(g["navigator"] as object), standalone: true },
 });
+
+/** 一つのプロパティだけを、読むと例外を投げる getter にする（ほかの要件は保つ）。 */
+const throwing = (target: object, key: string): void => {
+  Object.defineProperty(target, key, {
+    configurable: true,
+    get: () => {
+      throw new Error(key);
+    },
+  });
+};
 
 describe("unsupportedReason", () => {
   it("そろっていれば null", () => {
@@ -184,7 +195,7 @@ describe("unsupportedReason", () => {
   });
 
   it("PushManager はあってメソッドだけが欠けるのは、タブでも版の問題", () => {
-    const g = full();
+    const g = withAgent(full(), IPHONE, 5);
     g["PushSubscription"] = class {};
     expect(unsupportedReason(g)).toBe("version");
   });
@@ -207,26 +218,49 @@ describe("unsupportedReason", () => {
     expect(unsupportedReason(g)).toBe("version");
   });
 
-  it("読み取りで例外を投げる getter があっても落ちない", () => {
+  it("PushManager が読めない（getter が投げる）ときは版の案内", () => {
     const g = safariTab();
-    const navigator = {};
-    for (const key of ["standalone", "userAgent", "maxTouchPoints"])
-      Object.defineProperty(navigator, key, {
-        get: () => {
-          throw new Error(key);
-        },
-      });
-    g["navigator"] = navigator;
-    Object.defineProperty(g, "matchMedia", {
-      get: () => {
-        throw new Error("matchMedia");
-      },
-    });
+    throwing(g, "PushManager");
     expect(() => unsupportedReason(g)).not.toThrow();
     expect(unsupportedReason(g)).toBe("version");
   });
 
-  it("matchMedia が投げても落ちない", () => {
+  it("navigator.standalone が読めず display-mode も確かめられないときは版の案内", () => {
+    const g = safariTab();
+    const navigator = { ...(g["navigator"] as object) };
+    throwing(navigator, "standalone");
+    g["navigator"] = navigator;
+    expect(standaloneState(g)).toBe("unknown");
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("navigator.standalone が読めなくても display-mode が false なら追加の案内", () => {
+    const g: Record<string, unknown> = { ...safariTab(), matchMedia: () => ({ matches: false }) };
+    const navigator = { ...(g["navigator"] as object) };
+    throwing(navigator, "standalone");
+    g["navigator"] = navigator;
+    expect(standaloneState(g)).toBe("no");
+    expect(unsupportedReason(g)).toBe("install");
+  });
+
+  it("userAgent・maxTouchPoints が読めないときは版の案内", () => {
+    for (const key of ["userAgent", "maxTouchPoints"]) {
+      const g = safariTab(MAC, 5);
+      const navigator = { ...(g["navigator"] as object) };
+      throwing(navigator, key);
+      g["navigator"] = navigator;
+      expect(() => unsupportedReason(g)).not.toThrow();
+      expect(unsupportedReason(g)).toBe("version");
+    }
+  });
+
+  it("matchMedia の getter が投げても、navigator.standalone が false なら追加の案内", () => {
+    const g = safariTab();
+    throwing(g, "matchMedia");
+    expect(unsupportedReason(g)).toBe("install");
+  });
+
+  it("matchMedia の呼び出しが投げても落ちない（navigator.standalone が false なら追加の案内）", () => {
     const g = {
       ...safariTab(),
       matchMedia: () => {
