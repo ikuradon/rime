@@ -88,6 +88,7 @@ const shared =
           console.warn("rime sw", where, error instanceof Error ? error.name : "error");
           observer.report(where, error);
         },
+        ...(observer.stage === undefined ? {} : { stage: observer.stage }),
       })
     : undefined;
 

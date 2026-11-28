@@ -66,6 +66,12 @@ describe("stage notifications from the real Signer", () => {
     ).handleShared(outcome);
     expect(first).toEqual({ kind: "released" });
     expect(closed).toEqual([["released", jobId]]);
+    // 別の端末が lease を持っている（conflict）のは失敗ではない。例外はそのまま出る。
+    const contended: [JobStage, string][] = [];
+    await expect(
+      signer(reply(409, { error: { code: "conflict" } }), 2, contended).handleShared(outcome),
+    ).rejects.toThrow("conflict");
+    expect(contended).toEqual([["released", jobId]]);
     const broken: [JobStage, string][] = [];
     await expect(
       signer(reply(500, { error: { code: "internal" } }), 2, broken).handleShared(outcome),

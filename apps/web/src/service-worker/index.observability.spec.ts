@@ -196,7 +196,8 @@ describe("an observability build", () => {
     vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
     hangObservability = true;
     await boot(true);
-    const [work, observed] = dispatch("push", pushEvent(job));
+    // 登録の順: 観測の待ち（`observed` が先に登録する）、push → tick の鎖（waitForShared）。
+    const [observed, work] = dispatch("push", pushEvent(job));
     const pending = Symbol("pending");
     const soon = (promise: Promise<unknown> | undefined) =>
       Promise.race([

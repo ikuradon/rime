@@ -98,6 +98,9 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
         report: (_where, error) => {
           issues.push(error);
         },
+        stage: (stage, id) => {
+          stages.push([stage, id]);
+        },
         open: (signal, releaseSignal, release) => {
           // oxlint-disable-next-line unicorn/consistent-function-scoping -- fresh transport belongs to each gated session
           const transport: typeof fetch = (input, init) => {
@@ -293,7 +296,15 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(await jobs.outcome(job)).toMatchObject({ state: "completed", session_applied: true });
     // 観測の段階: 承認待ちに入り（deferred）、承認後に再開し、署名・complete まで進んだ。
     expect(
-      inOrder(stagesOf(job), ["claimed", "deferred", "resumed", "signing", "signed", "completed"]),
+      inOrder(stagesOf(job), [
+        "claimed",
+        "deferred",
+        "approval_requested",
+        "resumed",
+        "signing",
+        "signed",
+        "completed",
+      ]),
     ).toBe(true);
     const snapshot = await current(d1.log);
     expect([...(snapshot.shared?.choices.values() ?? [])].map(({ record }) => record)).toEqual([

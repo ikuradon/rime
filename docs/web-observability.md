@@ -57,7 +57,10 @@ SW は更新されるとすぐ有効になる（`skipWaiting`）。ページを�
 `stage` は署名器が値を持たない通知として、claim・承認待ちに入った・承認後の再開・署名・complete・失敗・手放した、を
 legacy と shared の両方の既存の分岐から出す（`signer/stage.ts`）。ロック・通知の処理・API は変えない。shared の
 承認待ち（`deferred`）は、その処理を閉じ、のちの再開の処理（`trigger: resume`）が、同じ SW の稼働中であれば承認待ちの
-時間（`approval_wait_ms`）を測る。SW が間に終了した場合は測らない（値を作らない）。
+時間（`approval_wait_ms`）を測る。SW が間に終了した場合は測らない（値を作らない）。共有ワーカー（`shared-worker.ts`）は、
+承認の通知を実際に出した時点で `approval_requested` を通知する（処理の外なので、`job.approval_requested` の単独のイベント）。
+どの通知も、観測の失敗・遅れでジョブと通知の処理を変えない（例外は握りつぶし、観測の送信の待ちは別の `waitUntil`）。
+署名器の「別の端末が lease を持っている（conflict）」は失敗ではなく `released` として通知する。
 
 `push.received` から `job.timeline` までが出ない場合は、SW がその間に止められたと読める（`push.received` と
 `job.claimed` は処理の途中で先に送る）。クリックは `click.received` の有無で、タップが SW に届いたかを分ける。

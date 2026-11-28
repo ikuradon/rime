@@ -5,6 +5,7 @@
 import type { JobStage } from "../signer/stage.ts";
 import type { WorkerEvent } from "../worker/diagnostics.ts";
 import type { Observer } from "./observer.ts";
+import { gap, remember } from "./timeline-support.ts";
 import { pushKindOf } from "./validate.ts";
 
 const JOB_END: ReadonlySet<WorkerEvent> = new Set(["decided", "expired", "released", "held"]);
@@ -13,7 +14,6 @@ const CLICK_END: ReadonlySet<WorkerEvent> = new Set([
   "click-failed",
   "click-invalid",
 ]);
-const TRACKED_MAX = 64;
 const STEP_MAX = 20;
 
 export interface Run {
@@ -42,18 +42,6 @@ interface Click {
   readonly start: number;
   readonly cold: boolean;
   readonly steps: string[];
-}
-
-function gap(from: number | undefined, to: number | undefined): number | undefined {
-  return from === undefined || to === undefined ? undefined : to - from;
-}
-
-function remember<T>(map: Map<string, T>, key: string, value: T): void {
-  if (map.size >= TRACKED_MAX) {
-    const [oldest] = map.keys();
-    if (oldest !== undefined) map.delete(oldest);
-  }
-  map.set(key, value);
 }
 
 export class WorkerTimeline {
@@ -171,6 +159,11 @@ export class WorkerTimeline {
   stage(stage: JobStage, jobId: string): void {
     const at = this.now();
     let run = this.byJob.get(jobId);
+    if (stage === "approval_requested" && (run === undefined || !this.runs.has(run.id))) {
+      // shared の承認の通知を出した（処理の外。承認待ちを保存した処理はすでに閉じている）。
+      this.observer.emit("job.approval_requested", { attempt: crypto.randomUUID(), cold: false });
+      return;
+    }
     if (run === undefined || !this.runs.has(run.id)) {
       run = this.begin(crypto.randomUUID(), "shared", "resume", false, jobId);
     }

@@ -144,6 +144,26 @@ describe("shared path", () => {
     expect(timelines[1]?.tags).toMatchObject({ outcome: "released", failed: "false" });
   });
 
+  test("the approval notice shown after a deferral is its own event, not a new run", async () => {
+    const { worker, stage, named } = setup();
+    worker.pushReceived(push());
+    await worker.timeShared("job", () => {
+      stage("claimed", JOB);
+      stage("deferred", JOB);
+      return Promise.resolve();
+    });
+    // 共有ワーカーが承認の通知を出した（処理はすでに閉じている）。
+    stage("approval_requested", JOB);
+    expect(await named("job.timeline")).toHaveLength(1);
+    const asked = await named("job.approval_requested");
+    expect(asked).toHaveLength(1);
+    expect(asked[0]?.tags).toMatchObject({ cold: "false" });
+    // 閉じていない処理（開きっぱなしの run）を作らない: 次の再開は新しい run として閉じる。
+    stage("resumed", JOB);
+    stage("completed", JOB);
+    expect(await named("job.timeline")).toHaveLength(2);
+  });
+
   test("a push that never reaches the signer is closed as released when the push returns", async () => {
     const { worker, named } = setup();
     worker.pushReceived(push());

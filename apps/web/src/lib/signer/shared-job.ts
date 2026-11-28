@@ -85,7 +85,8 @@ export async function handleSharedJob(
       notify(options, "released", id);
       return { kind: "released" };
     }
-    notify(options, "failed", id);
+    // 別の端末が lease を持っている（conflict）のは失敗ではない。例外はそのまま投げる。
+    notify(options, isApiError(error, "conflict") ? "released" : "failed", id);
     throw error;
   }
 }
