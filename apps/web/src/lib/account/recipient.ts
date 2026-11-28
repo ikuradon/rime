@@ -181,7 +181,8 @@ export class RecipientEnrollment {
   private async openBundles(): Promise<PairingIdentity> {
     const tasks: readonly KeyPurpose[] = this.pin ? ["signer"] : purposes;
     if (!tasks.every((purpose) => this.opened.has(purpose))) {
-      await this.alive();
+      this.assertOpen();
+      if (this.guard !== undefined) await this.guard();
       if (this.kind === "browser") await rememberDevice(this.db, this.key);
       const { enrollments } = await pendingEnrollments(this.api).catch((error: unknown) => {
         // With a retained A this key is known to the server: "forbidden" means it was revoked.
@@ -190,7 +191,8 @@ export class RecipientEnrollment {
         }
         throw error;
       });
-      await this.alive();
+      this.assertOpen();
+      if (this.guard !== undefined) await this.guard();
       // Open in purpose order. One wasm session pins both boxes and the latest anchor.
       for (const purpose of tasks) {
         // oxlint-disable-next-line eslint/no-await-in-loop
@@ -222,8 +224,13 @@ export class RecipientEnrollment {
    * window has not closed. Throws `TrialClosed` or `enrollment_closed`.
    */
   private async alive(): Promise<void> {
-    if (!this.session || this.lapsed()) throw new ApiFailure("enrollment_closed");
+    this.assertOpen();
     if (this.guard !== undefined) await this.guard();
+  }
+
+  /** Synchronous: the invite session is there and this device's window has not closed. */
+  private assertOpen(): void {
+    if (!this.session || this.lapsed()) throw new ApiFailure("enrollment_closed");
   }
 
   /** SAS: before a step that writes or sends for an opened enrollment. QR keeps its old rules. */
