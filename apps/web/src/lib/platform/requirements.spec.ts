@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   REQUIREMENTS,
   UNSUPPORTED_BODY,
+  isAppleMobile,
   isStandalone,
   missingFeatures,
   unsupportedReason,
@@ -133,8 +134,20 @@ describe("missingFeatures", () => {
 });
 
 // iOS の Safari のタブ: Push と Notification がない。ホーム画面に追加すれば使える。
-const safariTab = (): Record<string, unknown> => {
-  const g = full();
+const IPHONE =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1";
+const MAC =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+const withAgent = (
+  g: Record<string, unknown>,
+  userAgent: string,
+  maxTouchPoints = 0,
+): Record<string, unknown> => ({
+  ...g,
+  navigator: { ...(g["navigator"] as object), userAgent, maxTouchPoints },
+});
+const safariTab = (agent = IPHONE, touch = 5): Record<string, unknown> => {
+  const g = withAgent(full(), agent, touch);
   delete g["PushManager"];
   delete g["PushSubscription"];
   delete g["Notification"];
@@ -173,6 +186,43 @@ describe("unsupportedReason", () => {
   it("PushManager はあってメソッドだけが欠けるのは、タブでも版の問題", () => {
     const g = full();
     g["PushSubscription"] = class {};
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("デスクトップの Safari では、ホーム画面の案内を出さない", () => {
+    const g = safariTab(MAC, 0);
+    expect(isAppleMobile(g)).toBe(false);
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("デスクトップ表示の iPad（Macintosh の UA でタッチ点が 2 以上）は iOS として扱う", () => {
+    const g = safariTab(MAC, 5);
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("install");
+  });
+
+  it("UA が読めなければ版の案内に戻す", () => {
+    const g = safariTab();
+    g["navigator"] = { ...(g["navigator"] as object), userAgent: undefined };
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("読み取りで例外を投げる getter があっても落ちない", () => {
+    const g = safariTab();
+    const navigator = {};
+    for (const key of ["standalone", "userAgent", "maxTouchPoints"])
+      Object.defineProperty(navigator, key, {
+        get: () => {
+          throw new Error(key);
+        },
+      });
+    g["navigator"] = navigator;
+    Object.defineProperty(g, "matchMedia", {
+      get: () => {
+        throw new Error("matchMedia");
+      },
+    });
+    expect(() => unsupportedReason(g)).not.toThrow();
     expect(unsupportedReason(g)).toBe("version");
   });
 

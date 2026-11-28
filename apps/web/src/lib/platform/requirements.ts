@@ -198,31 +198,55 @@ function safe(r: Requirement, g: Bag): boolean {
 /** ページで足りないときの理由。`install` はホーム画面に追加していないだけ、`version` は版が古い（またはほかの不足）。 */
 export type UnsupportedReason = "install" | "version";
 
+/** プロパティの読み取りで例外を投げるホスト環境でも落ちない読み取り。読めなければ undefined。 */
+const read = (value: unknown, key: string): unknown => {
+  try {
+    return member(value, key);
+  } catch {
+    return undefined;
+  }
+};
+
 /** ホーム画面に追加したアプリとして開いているか（iOS の navigator.standalone と display-mode）。 */
 export function isStandalone(g: object): boolean {
   if (!isBag(g)) return false;
-  if (member(nav(g), "standalone") === true) return true;
-  const match = g["matchMedia"];
+  if (read(read(g, "navigator"), "standalone") === true) return true;
+  const match = read(g, "matchMedia");
   if (typeof match !== "function") return false;
   try {
     const result: unknown = Reflect.apply(match, g, ["(display-mode: standalone)"]);
-    return member(result, "matches") === true;
+    return read(result, "matches") === true;
   } catch {
     return false;
   }
 }
 
 /**
- * ページの機能の検査の結果。そろっていれば null。Push の API（PushManager）がなく、足りないのが Push の機能だけで、
- * ホーム画面に追加したアプリとして開いていないときは `install`（版の問題ではない）。それ以外は `version`。
+ * iOS / iPadOS か（ホーム画面に追加する手順が使える環境か）。iPhone・iPad・iPod の UA と、デスクトップ表示の
+ * iPad（UA が Macintosh でタッチ点が 2 以上）。判定できなければ false（版の案内に戻す）。
+ */
+export function isAppleMobile(g: object): boolean {
+  const navigator = read(g, "navigator");
+  const agent = read(navigator, "userAgent");
+  if (typeof agent !== "string") return false;
+  if (/\b(iPhone|iPad|iPod)\b/u.test(agent)) return true;
+  const touch = read(navigator, "maxTouchPoints");
+  return agent.includes("Macintosh") && typeof touch === "number" && touch > 1;
+}
+
+/**
+ * ページの機能の検査の結果。そろっていれば null。iOS / iPadOS で、Push の API（PushManager）がなく、足りないのが
+ * Push の機能だけで、ホーム画面に追加したアプリとして開いていないときは `install`（版の問題ではない）。
+ * それ以外（デスクトップ、判定できないときを含む）は `version`。
  */
 export function unsupportedReason(g: object): UnsupportedReason | null {
   const missing = missingFeatures(g, "page");
   if (missing.length === 0) return null;
   const push = new Set(REQUIREMENTS.filter((r) => r.group === "push").map((r) => r.id));
   // iOS の Safari のタブでは Push の API そのもの（PushManager）がない。API はあってメソッドが欠けるのは版の問題。
-  const pushAbsent = isBag(g) && g["PushManager"] === undefined;
-  if (pushAbsent && !isStandalone(g) && missing.every((id) => push.has(id))) return "install";
+  const pushAbsent = isBag(g) && read(g, "PushManager") === undefined;
+  const onlyPush = missing.every((id) => push.has(id));
+  if (pushAbsent && onlyPush && isAppleMobile(g) && !isStandalone(g)) return "install";
   return "version";
 }
 
