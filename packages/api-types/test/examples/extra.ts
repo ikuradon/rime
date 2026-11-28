@@ -16,9 +16,19 @@ import {
   unsigned,
 } from "./common.ts";
 import { single } from "./single.ts";
+import { unions } from "./unions.ts";
 
 /** Further positive forms of a type, as `<Type>.<case>.json`. */
 export const extra = {
+  PairingEntry: { role: "d2", message: unions.PairingMessage.commit2 } satisfies api.PairingEntry,
+  PairingMessages: {
+    expires_at: 1_790_000_600,
+    messages: [
+      { role: "d2", message: unions.PairingMessage.commit2 },
+      { role: "d1", message: unions.PairingMessage.commit1 },
+      { role: "d1", message: unions.PairingMessage.cancel },
+    ],
+  } satisfies api.PairingMessages,
   "SecurityChange.system_actor": {
     ...securityFact,
     event_kind: "device_revoked",

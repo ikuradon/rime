@@ -21,6 +21,7 @@ pub(super) fn route(
   target: &str,
   body: &[u8],
   origin: &str,
+  signed_at: u64,
 ) -> Result<Option<EnrollmentRoute>, Failure> {
   let from_json = |error| {
     let _: serde_json::Error = error;
@@ -42,6 +43,7 @@ pub(super) fn route(
     (&Method::POST, ["", "v1", "enrollments"]) => EnrollmentRoute::Start(
       serde_json::from_slice(body).map_err(from_json)?,
       operation(),
+      signed_at,
     ),
     (&Method::POST, ["", "v1", "enrollments", id, "messages"]) => EnrollmentRoute::Message(
       parse_id(id)?,

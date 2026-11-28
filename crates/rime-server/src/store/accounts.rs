@@ -40,14 +40,14 @@ pub(crate) struct CreateLimits {
 }
 
 #[derive(Default)]
-pub(super) struct CreationRate {
+pub(crate) struct CreationRate {
   start: Option<u64>,
   total: u32,
   clients: HashMap<IpAddr, u32>,
 }
 
 impl CreationRate {
-  fn admit(&mut self, ip: IpAddr, now: u64, limits: CreateLimits) -> Result<(), u64> {
+  pub(crate) fn admit(&mut self, ip: IpAddr, now: u64, limits: CreateLimits) -> Result<(), u64> {
     if self
       .start
       .is_none_or(|start| now.saturating_sub(start) >= 60)

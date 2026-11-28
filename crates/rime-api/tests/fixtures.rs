@@ -25,12 +25,12 @@ use rime_api::{
   EndSessionRequest, EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart,
   EnrollmentTicket, EpochPart, EpochStaged, EpochWraps, ErrorCode, JobClaim, JobClaimRequest,
   JobCompleted, JobCompletion, JobOutcome, JobOutcomeState, JobRelease, JobStep, JobStepReply,
-  KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingInvite, PendingEnrollments,
-  PublishEpoch, PushMessage, PutPushSubscription, Registration, RevocationNotice,
-  RevokeDeviceResponse, SecurityChange, SecurityChanges, SecurityEventKind, SecurityGapReason,
-  ServerInfo, SessionEnd, StartEnrollmentRequest, StartOutboundRequest, StartSessionRequest,
-  SyncEntry, SyncKeyWraps, SyncRecords, TakeoverRequest, TakeoverTicket, TransferList,
-  TransferState,
+  KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingEntry, PairingInvite, PairingKind,
+  PairingMessage, PairingMessages, PairingRole, PendingEnrollments, PublishEpoch, PushMessage,
+  PutPushSubscription, Registration, RevocationNotice, RevokeDeviceResponse, SecurityChange,
+  SecurityChanges, SecurityEventKind, SecurityGapReason, ServerInfo, SessionEnd,
+  StartEnrollmentRequest, StartOutboundRequest, StartSessionRequest, SyncEntry, SyncKeyWraps,
+  SyncRecords, TakeoverRequest, TakeoverTicket, TransferList, TransferState,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -163,6 +163,8 @@ fn singles(c: &mut Checker) {
   c.single::<RevocationNotice>("RevocationNotice");
   c.single::<StartEnrollmentRequest>("StartEnrollmentRequest.with_op_id");
   c.single::<PairingInvite>("PairingInvite");
+  c.single::<PairingEntry>("PairingEntry");
+  c.single::<PairingMessages>("PairingMessages");
   c.single::<EnrollmentTicket>("EnrollmentTicket");
   c.single::<NewDeviceBundle>("NewDeviceBundle");
   c.single::<PendingEnrollments>("PendingEnrollments");
@@ -203,6 +205,21 @@ fn singles(c: &mut Checker) {
 }
 
 fn unions(c: &mut Checker) {
+  c.union::<PairingMessage>(
+    "PairingMessage",
+    &[
+      "commit1", "commit2", "open1", "open2", "confirm1", "confirm2", "cancel",
+    ],
+    |message| match message.kind {
+      PairingKind::Commit1 => "commit1",
+      PairingKind::Commit2 => "commit2",
+      PairingKind::Open1 => "open1",
+      PairingKind::Open2 => "open2",
+      PairingKind::Confirm1 => "confirm1",
+      PairingKind::Confirm2 => "confirm2",
+      PairingKind::Cancel => "cancel",
+    },
+  );
   let (tags, tag_of) = variants!(EnrollmentSpec {
     Dkg => "dkg",
     Import => "import",
@@ -285,6 +302,19 @@ fn unions(c: &mut Checker) {
 }
 
 fn enums(c: &mut Checker) {
+  c.all(
+    "PairingKind",
+    &every!(PairingKind {
+      Commit1,
+      Commit2,
+      Open1,
+      Open2,
+      Confirm1,
+      Confirm2,
+      Cancel
+    }),
+  );
+  c.all("PairingRole", &every!(PairingRole { D1, D2 }));
   c.all(
     "SecurityEventKind",
     &every!(SecurityEventKind {
@@ -418,6 +448,7 @@ fn every_invalid_fixture_is_refused() {
       "PushMessage" => refused::<PushMessage>(&text),
       "StartEnrollmentRequest" => refused::<StartEnrollmentRequest>(&text),
       "NewDeviceBundle" => refused::<NewDeviceBundle>(&text),
+      "PairingMessage" => refused::<PairingMessage>(&text),
       other => panic!("{name}: no Rust check for {other}"),
     };
     assert!(ok, "{name} was accepted");

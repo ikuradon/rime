@@ -56,7 +56,7 @@ fn reject<T>(code: ErrorCode) -> Result<T> {
 }
 
 pub(crate) enum EnrollmentRoute {
-  Start(StartEnrollmentRequest, Operation),
+  Start(StartEnrollmentRequest, Operation, u64),
   Message(Id, EnrollmentMessage, Operation),
   Bundle(Id),
   Pending,
@@ -350,6 +350,11 @@ impl Database {
     if self.in_safe_mode() {
       return reject(ErrorCode::Unavailable);
     }
+    if let EnrollmentRoute::Start(_, _, signed_at) = &route
+      && !rime_api::auth::is_fresh(*signed_at, now)
+    {
+      return reject(ErrorCode::Unauthorized);
+    }
     self.expire_kit_revocations(now)?;
     if !matches!(
       route,
@@ -376,7 +381,7 @@ impl Database {
       return reject(ErrorCode::Forbidden);
     }
     match route {
-      EnrollmentRoute::Start(request, operation) => self
+      EnrollmentRoute::Start(request, operation, _) => self
         .start_enrollment(key, device, request, &operation, now)
         .map(Reply::Ticket),
       EnrollmentRoute::Message(id, message, operation) => self
