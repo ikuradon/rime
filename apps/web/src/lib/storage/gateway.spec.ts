@@ -8,6 +8,7 @@ import { readShare } from "./share-store.ts";
 import { freshFactory, bytes, hex, tab, rawGet, rawPut, snapshotStorage } from "./test-support.ts";
 import { META_KEYS, STORES } from "./schema.ts";
 import { CURRENT_REVISION } from "./ownership-rows.ts";
+import { limitRegistration } from "./writer-source.ts";
 
 const origin = "https://rime.example";
 
@@ -101,6 +102,31 @@ it.each([
     await expect(store.write(hex(1), bytes(2))).rejects.toMatchObject({ name: "AbortError" });
     expect(await snapshotStorage(db)).toEqual(before);
   } finally {
+    await lease.end();
+    db.close();
+  }
+});
+
+it("does not extend a Writer past its monotonic cutoff when the wall clock rolls back", async () => {
+  const db = tab(freshFactory());
+  const wall = vi.spyOn(Date, "now").mockReturnValue(10_000);
+  const monotonic = vi.spyOn(performance, "now").mockReturnValue(100);
+  const lease = await acquireRegistration(db, { kind: "join", origin });
+  try {
+    limitRegistration(lease.writer, 1000);
+    monotonic.mockReturnValue(1099);
+    await writeShare(lease.writer, hex(1), bytes(1));
+    wall.mockReturnValue(9_000);
+    monotonic.mockReturnValue(1100);
+    await expect(writeShare(lease.writer, hex(2), bytes(2))).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    await lease.end();
+    expect(await readShare(db, hex(1))).toEqual(bytes(1));
+    expect(await readShare(db, hex(2))).toBeNull();
+  } finally {
+    wall.mockRestore();
+    monotonic.mockRestore();
     await lease.end();
     db.close();
   }

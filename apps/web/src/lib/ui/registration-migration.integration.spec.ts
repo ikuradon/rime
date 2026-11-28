@@ -168,21 +168,35 @@ test.skipIf(!available).each(["missing", "mismatch", "multiple"] as const)(
   },
 );
 
+function lostCreateResponse(commit: boolean) {
+  const accounts: string[] = [];
+  const transport: typeof fetch = async (request, options) => {
+    if (options?.method !== "POST" || !requestUrl(request).endsWith("/v1/accounts"))
+      return server.forward(request, options);
+    if (commit) {
+      const response = await server.forward(request, options);
+      const body: unknown = await response.json();
+      if (
+        response.ok &&
+        body !== null &&
+        typeof body === "object" &&
+        "account_id" in body &&
+        typeof body.account_id === "string"
+      )
+        accounts.push(body.account_id);
+    }
+    throw new Error("connection lost");
+  };
+  return { accounts, transport };
+}
+
 test.skipIf(!available).each([false, true])(
   "reuses the v5 reservation after losing the create response (committed: %s)",
   async (committed) => {
     stubStorage();
     const code = server.invite(committed ? 4 : 3);
-    const current = await browser(server, async (request, options) => {
-      if (options?.method === "POST" && requestUrl(request).endsWith("/v1/accounts")) {
-        if (committed) {
-          const response = await server.forward(request, options);
-          await response.body?.cancel();
-        }
-        throw new Error("connection lost");
-      }
-      return server.forward(request, options);
-    });
+    const lost = lostCreateResponse(committed);
+    const current = await browser(server, lost.transport);
     const first = await Registration.start(current, { kind: "dkg", name: "New", invite: code });
     await expect(first.run()).rejects.toMatchObject({ code: "network" });
     await first.free();
@@ -201,6 +215,7 @@ test.skipIf(!available).each([false, true])(
       await expect(resumed.run()).rejects.toBeInstanceOf(RegistrationInviteNeeded);
       const { account } = await resumed.run(undefined, code);
       expect(account.key.publicKey).toBe(interrupted.key.publicKey);
+      expect(lost.accounts).toEqual(committed ? [account.accountId, account.accountId] : []);
       await expect(
         loadRegistrationProgress(rt.db, rt.origin, interrupted.key.publicKey),
       ).resolves.toBeUndefined();
