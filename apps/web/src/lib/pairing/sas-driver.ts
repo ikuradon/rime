@@ -244,8 +244,14 @@ export class SasDriver {
   }
 
   private async step(): Promise<void> {
-    await this.flush();
-    if (this.outcome !== undefined) return;
+    // D2's mailbox does not exist until its commitment is accepted, so that goes first. Otherwise
+    // read and process before sending: a send that keeps failing must not stop us reading the
+    // other device's messages (a one-way cut).
+    if (this.outbox.get("commit2")?.delivered === false) await this.flush();
+    if (this.outcome !== undefined) {
+      await this.flush();
+      return;
+    }
     const view = await this.options.relay.read();
     if (this.options.serverNow() >= view.expiresAt && this.outcome === undefined) {
       this.abort("relay-closed");

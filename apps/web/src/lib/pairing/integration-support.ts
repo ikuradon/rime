@@ -53,10 +53,13 @@ export class FakeClocks implements Clocks {
   }
 }
 
-/** Polling that does not wait: lets the event loop and the I/O run between ticks. */
+/**
+ * Test polling pace. The relay allows 180 requests a minute per source and every test device
+ * shares 127.0.0.1, so each test gets its own server and polls about every 120 ms.
+ */
 export function fastSleep(): Promise<void> {
   return new Promise((done) => {
-    setTimeout(done, 5);
+    setTimeout(done, 120);
   });
 }
 

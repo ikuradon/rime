@@ -4,7 +4,18 @@
   import type { RecipientEnrollment } from "../../lib/account/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import type { Runtime } from "../../lib/ui/runtime.ts";
-  import { pollJoining, startJoining } from "../../lib/ui/device-flow.ts";
+  import {
+    abandonJoining,
+    pollJoining,
+    sasRecipient,
+    startJoining,
+    startSasJoining,
+    type SasJoining,
+  } from "../../lib/ui/device-flow.ts";
+  import { ENROLLMENT_MS } from "../../lib/pairing/deadline.ts";
+  import type { SasView } from "../../lib/pairing/sas-driver.ts";
+  import type { Trial } from "../../lib/pairing/trial.ts";
+  import SasComparison from "../../lib/ui/components/SasComparison.svelte";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { describeError } from "../../lib/ui/messages.ts";
   import { ignore } from "../../lib/ui/time.ts";
@@ -16,13 +27,22 @@
   let error = $state("");
   let done = $state(false);
   let persistent = $state<boolean>();
-  let attempt: RecipientEnrollment | undefined;
+  let attempt = $state.raw<RecipientEnrollment>();
   let stopped = false;
+  // 試行ごとに増やす。古い試行の非同期の応答が、新しい試行の画面や処理に入らないようにする。
+  let epoch = 0;
+  let trial: Trial | undefined;
+  let sas = $state.raw<SasJoining>();
+  let sasView = $state.raw<SasView>();
+  let busy = $state(false);
   // enrollment の知らせで、待ち時間を待たずに次の照会を走らせる。
   let wakeUp: (() => void) | undefined;
   let starting = $state(false);
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
+  const sasRemaining = $derived(
+    (void now, sas === undefined ? 0 : Math.ceil(sas.driver.remainingMs() / 1000)),
+  );
   // 一度期限が来た試行は、端末の時計が戻っても期限切れのまま。「作り直す」でだけ戻る。
   let lapsed = $state(false);
   const expired = $derived(lapsed && !done);
@@ -51,16 +71,97 @@
         error = "この端末はすでにアカウントに入っています。";
         return;
       }
+      epoch += 1;
       attempt = joining.attempt;
+      trial = joining.trial;
       invite = joining.invite;
       until = joining.inviteUntil;
       lapsed = false;
-      void poll(joining.attempt, rt);
+      void poll(joining.attempt, rt, epoch, joining.inviteUntil + 5 * 60_000);
     } catch (cause) {
       error = describeError(cause);
     } finally {
       starting = false;
     }
+  }
+
+  /** 「絵文字で照合する」。同じ画面から選べ、QR と同じ排他・世代・試行枠の管理を通る。 */
+  async function beginSas(): Promise<void> {
+    const rt = app.rt;
+    if (rt === undefined || starting) return;
+    starting = true;
+    error = "";
+    try {
+      const key = app.boot?.kind === "joining" ? app.boot.key : undefined;
+      // 世代の印を先に進める。最初の表示（コード作成中）は開始の途中で届く。
+      epoch += 1;
+      const mine = epoch;
+      const joining = await startSasJoining(rt, key, (view) => {
+        if (epoch === mine) sasView = view;
+      });
+      if (joining === null) {
+        error = "この端末はすでにアカウントに入っています。";
+        return;
+      }
+      sas = joining;
+      trial = joining.trial;
+      void settleSas(joining, rt, mine);
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      starting = false;
+    }
+  }
+
+  async function settleSas(joining: SasJoining, rt: Runtime, mine: number): Promise<void> {
+    const outcome = await joining.driver.result();
+    if (epoch !== mine) return;
+    if (!outcome.ok) {
+      // 終わった試行はロックも手放す。旧登録の片付けは取消・次の開始が行う。
+      await abandonJoining(rt, joining.trial, joining.key, outcome.reason).catch(ignore);
+      return;
+    }
+    try {
+      attempt = sasRecipient(rt, joining, outcome);
+    } catch (cause) {
+      error = describeError(cause);
+      return;
+    }
+    void poll(attempt, rt, mine, Date.now() + ENROLLMENT_MS);
+  }
+
+  /** 取消・切替。まず世代を閉じて表示と送受信を止め、旧登録の状態を片付けてから次を許す。 */
+  async function closeCurrent(reason: string): Promise<void> {
+    const rt = app.rt;
+    const key = sas?.key ?? attempt?.key;
+    const closing = trial;
+    epoch += 1;
+    invite = "";
+    until = 0;
+    lapsed = false;
+    attempt?.free();
+    attempt = undefined;
+    sas = undefined;
+    sasView = undefined;
+    trial = undefined;
+    if (rt === undefined || key === undefined) {
+      await closing?.close(reason);
+      return;
+    }
+    busy = true;
+    try {
+      await abandonJoining(rt, closing, key, reason);
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function switchTo(mode: "qr" | "sas"): Promise<void> {
+    await closeCurrent("switch");
+    if (error !== "") return;
+    await (mode === "sas" ? beginSas() : begin());
   }
 
   /** 2 秒待つ。enrollment の知らせが来たらすぐ戻る。 */
@@ -76,18 +177,24 @@
     });
   }
 
-  async function poll(current: RecipientEnrollment, rt: Runtime): Promise<void> {
+  async function poll(
+    current: RecipientEnrollment,
+    rt: Runtime,
+    mine: number,
+    endAt: number,
+  ): Promise<void> {
     /* oxlint-disable eslint/no-await-in-loop */
     for (;;) {
-      if (stopped || Date.now() > until + 5 * 60_000) return;
+      if (stopped || epoch !== mine || Date.now() > endAt) return;
       try {
         const result = await pollJoining(rt, current);
-        if (result !== null) {
+        if (result !== null && epoch === mine) {
           persistent = result.persistent;
           // 登録できたので、招待（pairing_secret を含む文字列）はもう要らない。
           invite = "";
           await app.adopt(result.account, result.persistent);
           done = true;
+          await trial?.close("done").catch(ignore);
           return;
         }
         error = "";
@@ -111,6 +218,8 @@
       stopped = true;
       clearInterval(timer);
       attempt?.free();
+      // タブを閉じるときも世代を閉じて、ロックを手放す（旧登録は次の開始が片付ける）。
+      void trial?.close("page-closed");
     };
   });
 </script>
@@ -148,6 +257,32 @@
       </p>
     {/if}
     <a class="button" href={resolve("/")}>ホームへ</a>
+  {:else if sas !== undefined && sasView !== undefined}
+    <SasComparison
+      role="d2"
+      view={sasView}
+      remainingSeconds={sasRemaining}
+      {busy}
+      onMatch={() => void sas?.driver.confirm().catch((cause: unknown) => (error = describeError(cause)))}
+      onDifferent={() => {
+        sas?.driver.reject();
+      }}
+      onCancel={() => void closeCurrent("cancelled")}
+    />
+    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if sasView.phase === "aborted"}
+      <div class="actions">
+        <button type="button" onclick={() => void closeCurrent("restart").then(beginSas)}>
+          もう一度やり直す
+        </button>
+      </div>
+    {:else if attempt === undefined && sasView.phase !== "verified"}
+      <div class="actions">
+        <button type="button" class="secondary" disabled={busy} onclick={() => switchTo("qr")}>
+          QR で追加してもらう方法に切り替える
+        </button>
+      </div>
+    {/if}
   {:else if until === 0}
     <p>
       すでに Rime
@@ -158,7 +293,19 @@
       <button type="button" onclick={begin} disabled={starting || app.rt === undefined}>
         招待コードを作る
       </button>
+      <button
+        type="button"
+        class="secondary"
+        onclick={beginSas}
+        disabled={starting || app.rt === undefined}
+      >
+        絵文字で照合する
+      </button>
     </div>
+    <p class="muted">
+      既存の端末のカメラが使えないときは「絵文字で照合する」を選びます。両方の端末の画面に出る 7
+      個の絵文字を見比べて確かめます。
+    </p>
   {:else}
     <section class="card">
       <h2>招待コード</h2>
@@ -184,23 +331,25 @@
       {#if expired}
         <p class="error" role="alert">コードの期限が切れました。もう一度作ってください。</p>
         <div class="actions">
-          <button
-            type="button"
-            onclick={() => {
-              invite = "";
-              until = 0;
-              lapsed = false;
-              attempt?.free();
-              attempt = undefined;
-            }}
-          >
-            作り直す
-          </button>
+          <button type="button" onclick={() => void closeCurrent("expired")}>作り直す</button>
         </div>
       {:else}
         <p role="status">
           追加を待っています… 残り {Math.floor(remaining / 60)} 分 {remaining % 60} 秒
         </p>
+        <div class="actions">
+          <button type="button" class="secondary" disabled={busy} onclick={() => switchTo("sas")}>
+            絵文字で照合する方法に切り替える
+          </button>
+          <button
+            type="button"
+            class="secondary"
+            disabled={busy}
+            onclick={() => void closeCurrent("cancelled")}
+          >
+            取り消す
+          </button>
+        </div>
       {/if}
     </section>
     {#if error}<p class="error" role="alert">{error}</p>{/if}

@@ -1,5 +1,9 @@
 import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
 import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
+import { OfferStopped, OfferWaiting } from "../pairing/offer.ts";
+import { PairingLockError } from "../pairing/lock.ts";
+import { TrialClosed } from "../pairing/trial.ts";
+import { PairingStartError } from "../storage/index.ts";
 
 const texts: Partial<Record<ClientErrorCode, string>> = {
   bad_request: "サーバーが要求を受け付けませんでした。内容を確かめてやり直してください。",
@@ -25,9 +29,43 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
   storage_failed: "このブラウザにデータを保存、または読み出せませんでした。",
 };
 
+function startRefused(error: PairingStartError): string {
+  switch (error.code) {
+    case "budget_exhausted": {
+      const at = error.retryAt === undefined ? "" : `（${new Date(error.retryAt).toLocaleString("ja-JP")} 以降）`;
+      return `絵文字で照合する試行は、24 時間に 3 回までです。上限に達しました。しばらくしてからやり直してください${at}。`;
+    }
+    case "clock_rewound":
+      return "この端末の時計が戻っているため、絵文字での照合を始められません。時計を確かめてください。";
+    case "sid_reused":
+      return "この照合コードはすでに使われています。新しい端末で新しいコードを作ってください。";
+    case "history_full":
+    case "storage_failed":
+      return "このブラウザに試行の記録を残せないため、絵文字での照合を始められません。";
+  }
+}
+
+const OFFER_STOPPED: Record<OfferStopped["reason"], string> = {
+  pending: "相手の端末に、まだ片付いていない登録があります。しばらくしてからやり直してください。",
+  "record-missing": "相手の端末の状態をこの端末の記録と照らせませんでした。新しい端末で最初からやり直してください。",
+  conflicting: "相手の端末の状態が想定と違います。新しい端末で最初からやり直してください。",
+  revoked: "相手の端末はすでに失効しています。",
+};
+
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
   if (error === updateRequired) return permissionLogUpdateMessage;
+  if (error instanceof PairingLockError) {
+    return error.reason === "busy"
+      ? "別のタブで端末を追加しています。そのタブで終えるか、取り消してください。"
+      : "このブラウザでは端末の追加を安全に始められません（タブ間の排他が使えません）。";
+  }
+  if (error instanceof PairingStartError) return startRefused(error);
+  if (error instanceof OfferWaiting) {
+    return "前回の追加の結果がまだ確認できません。最大 16 分ほど待ってから、もう一度試してください。";
+  }
+  if (error instanceof OfferStopped) return OFFER_STOPPED[error.reason];
+  if (error instanceof TrialClosed) return "この試行は閉じられました。最初からやり直してください。";
   if (error instanceof ApiFailure) {
     return texts[error.code] ?? "予期しない問題が起きました。";
   }

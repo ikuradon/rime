@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 import {
   RecipientEnrollment,
   sasTarget,
@@ -26,10 +26,11 @@ import {
 import { COMPARISON_MS } from "./deadline.ts";
 
 let fixture: DeviceServer;
-beforeAll(async () => {
-  if (available) fixture = await launchDeviceServer(12);
+beforeEach(async () => {
+  next = 0;
+  if (available) fixture = await launchDeviceServer(2);
 }, 20_000);
-afterAll(async () => {
+afterEach(async () => {
   if (available) await fixture?.close();
 });
 

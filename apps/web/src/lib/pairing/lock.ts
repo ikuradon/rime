@@ -22,9 +22,9 @@ export function lockName(origin: string): string {
 
 export async function acquirePairingLock(
   origin: string,
-  locks: Pick<LockManager, "request"> | undefined = globalThis.navigator?.locks,
+  locks: Pick<LockManager, "request"> | undefined,
 ): Promise<PairingLock> {
-  if (locks === undefined) throw new PairingLockError("unsupported");
+  if (typeof locks?.request !== "function") throw new PairingLockError("unsupported");
   const held = Promise.withResolvers<PairingLock | undefined>();
   const hold = Promise.withResolvers<void>();
   void locks

@@ -138,6 +138,7 @@ export async function settleStarts(
 
 export interface Offered {
   kind: "started";
+  recipientKey: string;
   purposes: KeyPurpose[];
   pairs: Partial<Record<KeyPurpose, ResharedPair>>;
   /** After the recipient is active: discard retry material and mark the records done. */
@@ -252,6 +253,7 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
   for (const [purpose, pair] of results) pairs[purpose] = pair;
   return {
     kind: "started",
+    recipientKey: k2,
     purposes,
     pairs,
     async finish() {

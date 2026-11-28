@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 import {
   RecipientEnrollment,
   devices,
@@ -16,10 +16,10 @@ import { newOwner } from "./integration-support.ts";
 import { beginD1, beginD2, bothComparing, emojiOf, newRecipient, published, until } from "./sas-support.ts";
 
 let fixture: DeviceServer;
-beforeAll(async () => {
-  if (available) fixture = await launchDeviceServer(8);
+beforeEach(async () => {
+  if (available) fixture = await launchDeviceServer(2);
 }, 20_000);
-afterAll(async () => {
+afterEach(async () => {
   if (available) await fixture?.close();
 });
 

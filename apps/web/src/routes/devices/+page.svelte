@@ -10,7 +10,16 @@
   } from "../../lib/account/index.ts";
   import { kitOrigin } from "../../lib/account/recovery-runtime.ts";
   import QrScanner from "../../lib/ui/components/QrScanner.svelte";
-  import { addDevice } from "../../lib/ui/device-flow.ts";
+  import {
+    addAfterSas,
+    addDevice,
+    startSasAdding,
+    type AddedDevice,
+    type SasAdding,
+  } from "../../lib/ui/device-flow.ts";
+  import type { SasView } from "../../lib/pairing/sas-driver.ts";
+  import { isSid } from "../../lib/storage/index.ts";
+  import SasComparison from "../../lib/ui/components/SasComparison.svelte";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
     KIND_LABELS,
@@ -37,9 +46,21 @@
   let kitJob = $state.raw<KitJob>();
   let waitingForKit = $state(false);
   const pageLifetime = new AbortController();
+  // 絵文字で照合する（SAS）。試行ごとに epoch を進め、古い試行の応答を新しい画面に入れない。
+  let sid = $state("");
+  let sasAdding = $state.raw<SasAdding>();
+  let sasView = $state.raw<SasView>();
+  let sasBusy = $state(false);
+  let currentAdd: AddedDevice | undefined;
+  let epoch = 0;
+  let sasName = "新しい端末";
+  let sasNameInput = $state("");
 
   onDestroy(() => {
     pageLifetime.abort();
+    epoch += 1;
+    void sasAdding?.trial.close("page-closed");
+    void currentAdd?.close("page-closed").catch(ignore);
   });
 
   const list = $derived(app.list);
@@ -49,6 +70,9 @@
   );
   const revoked = $derived(list?.devices.filter((device) => device.state === "revoked") ?? []);
   const self = $derived(app.account?.key.publicKey);
+  const sasRemaining = $derived(
+    (void now, sasAdding === undefined ? 0 : Math.ceil(sasAdding.driver.remainingMs() / 1000)),
+  );
   const pendingPublication = $derived(visible.some((device) => kitPublicationPending(device)));
 
   function kitPublicationPending(device: DeviceInfo): boolean {
@@ -123,6 +147,12 @@
         error = "作成中のキットがあります。キットのページで保存と確認を続けてください。";
         return;
       }
+      if (sasAdding !== undefined) {
+        error = "絵文字での照合が進んでいます。先に中止するか、終えてください。";
+        return;
+      }
+      // 進行中の別の追加があれば、閉じてから新しい方式を始める（切替）。
+      await closeAdd("switch");
       const kitKey =
         kind === "recovery_kit"
           ? pairingInvite(invite.trim(), account.api.origin).device_key
@@ -137,7 +167,8 @@
       name = "";
       if (kitKey === null) {
         notice = "追加の準備ができました。新しい端末の画面で完了を待っています。";
-        void settle(job.finish);
+        currentAdd = job;
+        void settle(job, epoch);
       } else {
         const jobToPublish = { key: kitKey, finish: job.finish };
         kitJob = jobToPublish;
@@ -149,7 +180,7 @@
   }
 
   function startScan(): void {
-    if (busy || scanning) return;
+    if (busy || scanning || sasAdding !== undefined) return;
     error = "";
     scanning = true;
   }
@@ -193,20 +224,100 @@
   }
 
   /** 相手が終えて一覧に現れたら後片付けする。 */
-  async function settle(finish: () => Promise<void>): Promise<void> {
+  async function settle(job: AddedDevice, mine: number): Promise<void> {
     /* oxlint-disable eslint/no-await-in-loop */
     for (let attempt = 0; attempt < 60; attempt += 1) {
       await sleep(3000);
+      if (epoch !== mine) return;
       await app.refresh();
       const before = app.list?.devices.filter((d) => d.state === "active").length ?? 0;
       if (before > 0 && app.list?.devices.every((d) => d.state !== "enrolling")) {
-        await finish().catch(ignore);
+        await job.finish().catch(ignore);
+        if (currentAdd === job) currentAdd = undefined;
         await app.refreshMembership().catch(ignore);
         notice = "端末が追加されました。";
         return;
       }
     }
     /* oxlint-enable eslint/no-await-in-loop */
+    // 時間内に終わらなかった。所有権を手放し、既知の登録は取り消す。
+    if (epoch === mine) await closeAdd("timeout");
+  }
+
+  /** 世代を閉じて（送受信が止まる）から、既知の登録 ID を取り消す。 */
+  async function closeAdd(reason: string): Promise<void> {
+    const job = currentAdd;
+    currentAdd = undefined;
+    epoch += 1;
+    if (job !== undefined) await job.close(reason).catch(ignore);
+  }
+
+  // ---- 絵文字で照合する（SAS） ----
+
+  async function startSas(): Promise<void> {
+    const account = app.account;
+    if (account === undefined || sasBusy) return;
+    error = "";
+    notice = "";
+    const code = sid.trim();
+    if (!isSid(code)) {
+      error = "照合コードは、新しい端末に出る 32 桁の英数字（0-9 と a-f）です。";
+      return;
+    }
+    sasBusy = true;
+    sasName = sasNameInput.trim() === "" ? "新しい端末" : sasNameInput.trim();
+    try {
+      // 進行中の QR での追加があれば先に閉じる（切替）。
+      await closeAdd("switch");
+      // 世代の印を先に進める。最初の表示（コード待ち）は開始の途中で届く。
+      epoch += 1;
+      const mine = epoch;
+      const adding = await startSasAdding(account, code, (view) => {
+        if (epoch === mine) sasView = view;
+      });
+      sasAdding = adding;
+      sid = "";
+      void settleSas(adding, mine);
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      sasBusy = false;
+    }
+  }
+
+  async function settleSas(adding: SasAdding, mine: number): Promise<void> {
+    const account = app.account;
+    const outcome = await adding.driver.result();
+    if (epoch !== mine || account === undefined) return;
+    if (!outcome.ok) {
+      await adding.trial.close(outcome.reason);
+      return;
+    }
+    try {
+      const job = await addAfterSas(account, adding, outcome, sasName);
+      if (epoch !== mine) {
+        await job.close("switch");
+        return;
+      }
+      currentAdd = job;
+      sasAdding = undefined;
+      sasView = undefined;
+      notice = "照合できました。追加の準備ができました。新しい端末の画面で完了を待っています。";
+      void settle(job, mine);
+    } catch (cause) {
+      error = describeError(cause);
+      await adding.trial.close("add-failed");
+      sasAdding = undefined;
+      sasView = undefined;
+    }
+  }
+
+  async function cancelSas(reason: string): Promise<void> {
+    const adding = sasAdding;
+    epoch += 1;
+    sasAdding = undefined;
+    sasView = undefined;
+    await adding?.trial.close(reason);
   }
 
   function revoke(device: DeviceInfo): Promise<void> {
@@ -437,6 +548,70 @@
         <button type="button" disabled={busy} onclick={() => guarded(() => app.refreshDevices())}>
           キットの権限ログの公開を再試行
         </button>
+      {/if}
+    </section>
+
+    <section class="card">
+      <h2>絵文字で照合して追加する</h2>
+      <p class="muted">
+        カメラが使えないときの方法です。新しい端末の「絵文字で照合する」に出る照合コード（32
+        桁）を入力し、両方の画面に出る 7 個の絵文字を見比べます。QR の方法とは同時に使えません。
+      </p>
+      {#if sasAdding !== undefined && sasView !== undefined}
+        <SasComparison
+          role="d1"
+          view={sasView}
+          remainingSeconds={sasRemaining}
+          busy={sasBusy}
+          onMatch={() =>
+            void sasAdding?.driver.confirm().catch((cause: unknown) => (error = describeError(cause)))}
+          onDifferent={() => {
+            sasAdding?.driver.reject();
+          }}
+          onCancel={() => void cancelSas("cancelled")}
+        />
+        {#if sasView.phase === "aborted"}
+          <div class="actions">
+            <button type="button" onclick={() => void cancelSas("restart")}>閉じる</button>
+          </div>
+        {/if}
+      {:else}
+        <form
+          autocomplete="off"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void startSas();
+          }}
+        >
+          <label for="sid">照合コード</label>
+          <input
+            id="sid"
+            type="text"
+            bind:value={sid}
+            maxlength="32"
+            inputmode="text"
+            spellcheck="false"
+            autocapitalize="off"
+            placeholder="32 桁の英数字"
+          />
+          <label for="sasname">名前</label>
+          <input
+            id="sasname"
+            type="text"
+            bind:value={sasNameInput}
+            maxlength="64"
+            placeholder="例: 仕事用のパソコン"
+          />
+          <div class="actions">
+            <button
+              type="submit"
+              class="secondary"
+              disabled={sasBusy || busy || kitJob !== undefined || load?.full === true || sid.trim() === ""}
+            >
+              絵文字で照合する
+            </button>
+          </div>
+        </form>
       {/if}
     </section>
 
