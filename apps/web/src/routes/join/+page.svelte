@@ -6,7 +6,7 @@
   import type { RecipientEnrollment } from "../../lib/account/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import type { Runtime } from "../../lib/ui/runtime.ts";
-  import { pollJoining, startJoining } from "../../lib/ui/device-flow.ts";
+  import { cancelJoining, pollJoining, startJoining } from "../../lib/ui/device-flow.ts";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { describeError } from "../../lib/ui/messages.ts";
   import { ignore } from "../../lib/ui/time.ts";
@@ -30,6 +30,9 @@
   // enrollment の知らせで、待ち時間を待たずに次の照会を走らせる。
   let wakeUp: (() => void) | undefined;
   let starting = $state(false);
+  let cancelling = $state(false);
+  let reserved = $state<string>();
+  let polling: Promise<void> | undefined;
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
   // 一度期限が来た試行は、端末の時計が戻っても期限切れのまま。「作り直す」でだけ戻る。
@@ -61,14 +64,43 @@
         return;
       }
       attempt = joining.attempt;
+      reserved = joining.attempt.key.publicKey;
       invite = joining.invite;
       until = joining.inviteUntil;
       lapsed = false;
-      void poll(joining.attempt, rt);
+      polling = poll(joining.attempt, rt);
     } catch (cause) {
       error = describeError(cause);
     } finally {
       starting = false;
+    }
+  }
+
+  async function cancel(): Promise<void> {
+    const rt = app.rt;
+    const boot = app.boot;
+    const key = reserved ?? (boot?.kind === "joining" ? boot.key.publicKey : undefined);
+    if (!rt || key === undefined || starting || cancelling) return;
+    cancelling = true;
+    const previous = attempt;
+    attempt = undefined;
+    invite = "";
+    until = 0;
+    error = "追加の状態を確認中です。";
+    try {
+      await previous?.releaseLease();
+      wakeUp?.();
+      await polling;
+      if (
+        (await cancelJoining(rt, key, pageLifetime.signal)) === "cancelled" &&
+        !pageLifetime.signal.aborted
+      )
+        location.assign(resolve("/"));
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      previous?.free();
+      cancelling = false;
     }
   }
 
@@ -88,9 +120,10 @@
   async function poll(current: RecipientEnrollment, rt: Runtime): Promise<void> {
     /* oxlint-disable eslint/no-await-in-loop */
     for (;;) {
-      if (stopped || Date.now() > until + 5 * 60_000) return;
+      if (stopped || current !== attempt || Date.now() > until + 5 * 60_000) return;
       try {
         const result = await pollJoining(rt, current);
+        if (current !== attempt || stopped) return;
         if (result !== null) {
           persistent = result.persistent;
           // 登録できたので、招待（pairing_secret を含む文字列）はもう要らない。
@@ -101,6 +134,7 @@
         }
         error = "";
       } catch (cause) {
+        if (current !== attempt || stopped) return;
         error = describeError(cause);
       }
       await pause();
@@ -164,9 +198,18 @@
     </p>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     <div class="actions">
-      <button type="button" onclick={begin} disabled={starting || app.rt === undefined}>
+      <button
+        type="button"
+        onclick={begin}
+        disabled={starting || cancelling || app.rt === undefined}
+      >
         招待コードを作る
       </button>
+      {#if reserved || app.boot?.kind === "joining"}
+        <button type="button" class="secondary" onclick={cancel} disabled={starting || cancelling}>
+          追加を中止
+        </button>
+      {/if}
     </div>
   {:else}
     {#if !expired}
@@ -237,6 +280,9 @@
         </p>
       {/if}
     </section>
+    <button type="button" class="secondary" onclick={cancel} disabled={cancelling}>
+      追加を中止
+    </button>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
   {/if}
 </main>

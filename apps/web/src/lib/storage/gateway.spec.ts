@@ -2,7 +2,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { ApiClient } from "../api/client.ts";
 import { registrationClient } from "../account/writer-client.ts";
 import { createShareStore, writeShare } from "./share-store.ts";
-import { acquireRegistration } from "./ownership.ts";
+import { acquireRegistration, RegistrationBusy } from "./ownership.ts";
 import { saveDeviceKey } from "./device-keys.ts";
 import { readShare } from "./share-store.ts";
 import { freshFactory, bytes, hex, tab, rawGet, rawPut, snapshotStorage } from "./test-support.ts";
@@ -11,6 +11,27 @@ import { CURRENT_REVISION } from "./ownership-rows.ts";
 import { limitRegistration } from "./writer-source.ts";
 
 const origin = "https://rime.example";
+
+it.each([
+  ["kit-receive", "kit-offer"],
+  ["kit-offer", "kit-receive"],
+] as const)("%s excludes %s on the kit origin", async (first, second) => {
+  const factory = freshFactory();
+  const left = tab(factory, undefined, { name: "rime-kit" });
+  const right = tab(factory, undefined, { name: "rime-kit" });
+  const lease = await acquireRegistration(left, { kind: first, origin, expected: null });
+  try {
+    const before = await snapshotStorage(left);
+    await expect(
+      acquireRegistration(right, { kind: second, origin, expected: null }),
+    ).rejects.toBeInstanceOf(RegistrationBusy);
+    expect(await snapshotStorage(right)).toEqual(before);
+  } finally {
+    await lease.end();
+    left.close();
+    right.close();
+  }
+});
 
 function blockOwnerRelease() {
   // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted object store

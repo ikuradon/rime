@@ -48,6 +48,7 @@ const storesByOperation = {
   "device-account": [STORES.deviceKeys, STORES.deviceAccounts],
   "registration-owner": [STORES.meta],
   "registration-progress": [STORES.meta],
+  "registration-cancel": [STORES.meta, STORES.deviceKeys, STORES.deviceAccounts, STORES.ops],
   enrollment: [STORES.enrollments],
   "known-share": [STORES.knownShares],
   "registration-known-share": [STORES.knownShares],
@@ -72,6 +73,7 @@ const suppliers = ["offer", "recover", "kit-offer"] as const;
 const registrationOperations: Partial<Record<WriteOperation, readonly RegistrationKind[]>> = {
   "device-key": receivers,
   "registration-progress": ["account"],
+  "registration-cancel": ["account", "join"],
   "device-account": receivers,
   pairing: receivers,
   share: receivers,
@@ -143,7 +145,10 @@ function writeOwned<T>(
   const signal = extra === undefined ? state.signal : AbortSignal.any([state.signal, extra]);
   const stores = [...new Set([STORES.meta, ...storesByOperation[operation]])];
   const changesCurrent =
-    operation === "device-key" || operation === "device-account" || operation === "pairing";
+    operation === "device-key" ||
+    operation === "device-account" ||
+    operation === "pairing" ||
+    operation === "registration-cancel";
   return pendingWrite(state, async () => {
     checkWriter(state);
     let next = state.current;

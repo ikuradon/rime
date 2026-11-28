@@ -182,14 +182,26 @@
   }
 
   async function abandon(): Promise<void> {
-    busy = true;
-    try {
-      await registration?.abandon();
-    } catch {
-      // サーバ側の未完了の登録は期限で消える。
+    if (busy) return;
+    const rt = app.rt;
+    const boot = app.boot;
+    if (registration === undefined && rt && boot?.kind === "registering") {
+      registration = Registration.resume(rt, boot.key, boot.saved, pageLifetime.signal);
     }
-    registration = undefined;
-    location.assign(resolve("/"));
+    if (registration === undefined) return;
+    busy = true;
+    error = "登録の状態を確認中です。";
+    try {
+      if ((await registration.abandon()) === "cancelled") {
+        pageLifetime.signal.throwIfAborted();
+        registration = undefined;
+        location.assign(resolve("/"));
+      }
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      busy = false;
+    }
   }
 
   // enrollment の知らせ（rime-account）で、この画面の既存の状態の照会を走らせる。ポーリングは別にある。

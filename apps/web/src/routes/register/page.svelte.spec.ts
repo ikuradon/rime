@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   start: vi.fn<(rt: unknown, input: { kind: string }) => Promise<unknown>>(),
   resume: vi.fn<(...args: unknown[]) => unknown>(),
   adopt: vi.fn<() => Promise<void>>(),
+  abandon: vi.fn<() => Promise<string>>(),
   resuming: false,
 }));
 
@@ -43,7 +44,12 @@ const { default: Page } = await import("./+page.svelte");
 beforeEach(() => {
   mocks.run.mockResolvedValue({ account: {}, persistent: true });
   mocks.start.mockResolvedValue({ kind: "import", step: "user", run: mocks.run });
-  mocks.resume.mockReturnValue({ kind: "dkg", step: "account", run: mocks.run });
+  mocks.resume.mockReturnValue({
+    kind: "dkg",
+    step: "account",
+    run: mocks.run,
+    abandon: mocks.abandon,
+  });
 });
 afterEach(() => {
   cleanup();
@@ -86,6 +92,16 @@ test("an unverifiable reservation shows a stop message without asking for an inv
   await userEvent.setup().click(screen.getByRole("button", { name: "続ける" }));
   expect((await screen.findByRole("alert")).textContent).toContain("処理を停止しました");
   expect(screen.queryByLabelText("招待コード")).toBeNull();
+  expect(mocks.start).not.toHaveBeenCalled();
+});
+
+test("start over reports checking when the previous creation has an uncertain result", async () => {
+  mocks.resuming = true;
+  mocks.abandon.mockResolvedValue("checking");
+  render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "最初からやり直す" }));
+  expect(mocks.abandon).toHaveBeenCalledOnce();
+  expect((await screen.findByRole("alert")).textContent).toContain("確認中");
   expect(mocks.start).not.toHaveBeenCalled();
 });
 

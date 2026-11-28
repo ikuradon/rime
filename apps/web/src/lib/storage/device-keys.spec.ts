@@ -10,7 +10,7 @@ import {
   loadCurrentDeviceKey,
   saveDeviceKey,
 } from "./device-keys.ts";
-import { rawDb, rawGet, bytes, freshFactory, hex, tab } from "./test-support.ts";
+import { rawCommit, rawDb, rawGet, bytes, freshFactory, hex, tab } from "./test-support.ts";
 
 const origin = "https://rime.example";
 const accountWriter = <T>(
@@ -70,6 +70,19 @@ describe("device keys", () => {
 
 describe("device key pointer", () => {
   const key = hex(0x11);
+
+  it("refuses to bind even the current key when its key row is missing", async () => {
+    const account = hex(0x22);
+    const connection = tab(freshFactory());
+    await accountWriter(connection, async (writer) => {
+      await saveDeviceKey(writer, key, bytes(1));
+      await rawCommit(connection, [STORES.deviceKeys], (tx) => {
+        tx.objectStore(STORES.deviceKeys).delete(key);
+      });
+      await expect(bindDeviceKeyToAccount(writer, key, account)).rejects.toThrow(/no such/u);
+      expect(await accountOfDeviceKey(connection, key)).toBeNull();
+    });
+  });
 
   it("two recovery tabs can reserve just one device and its matching recovery metadata", async () => {
     const factory = freshFactory();

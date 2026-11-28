@@ -167,7 +167,9 @@ export function seedShare(db: Connection, pair: string, material: Uint8Array): P
 }
 
 /** Read all stores at the same point in time, including keys of out-of-line rows. */
-export async function snapshotStorage(connection: Connection): Promise<unknown[]> {
+export async function snapshotStorage(
+  connection: Connection,
+): Promise<[string, IDBValidKey[], unknown[]][]> {
   const db = await rawDb(connection);
   const names = [...db.objectStoreNames];
   return new Promise((resolve, reject) => {

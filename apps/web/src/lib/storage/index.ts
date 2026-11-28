@@ -88,7 +88,19 @@ export {
   type RegistrationLease,
 } from "./ownership.ts";
 export { checkRegistration } from "./db.ts";
-export { limitRegistration, type Writer } from "./writer-source.ts";
+export {
+  canCancelRegistration,
+  cancellationEnrollmentIds,
+  completeRegistrationCancellation,
+  discardRejectedAccountOp,
+  inspectRegistrationCancellation,
+} from "./registration-cancel.ts";
+export {
+  limitRegistration,
+  QR_LIFETIME_MS,
+  setRecipientDeadline,
+  type Writer,
+} from "./writer-source.ts";
 export {
   loadRegistrationProgress,
   parseRegistrationProgress,

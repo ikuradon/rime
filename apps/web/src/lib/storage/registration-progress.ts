@@ -20,7 +20,7 @@ interface ProgressRow {
   progress: RegistrationProgress;
 }
 
-const PROGRESS = "account-registration";
+export const PROGRESS = "account-registration";
 
 export class RegistrationProgressConflict extends Error {
   constructor() {
@@ -79,7 +79,7 @@ export function parseRegistrationProgress(value: unknown): RegistrationProgress 
   };
 }
 
-function progressRow(value: unknown): ProgressRow | undefined {
+export function progressRow(value: unknown): ProgressRow | undefined {
   if (value === undefined) return undefined;
   if (
     !record(value) ||

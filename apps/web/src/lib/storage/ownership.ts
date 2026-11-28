@@ -12,9 +12,13 @@ import {
 import { STORES } from "./schema.ts";
 import {
   backingConnection,
+  canReceiveBundle,
   checkWriter,
   issueWriter,
   writerState,
+  scheduleWriterDeadline,
+  MAX_REGISTRATION_MS,
+  QR_LIFETIME_MS,
   type Current,
   type RegistrationKind,
   type Writer,
@@ -22,7 +26,6 @@ import {
 } from "./writer-source.ts";
 
 export const DEVICE_WRITE_LOCK = "rime:device-write";
-const MAX_OPERATION_MS = 15 * 60_000;
 
 export class RegistrationBusy extends Error {
   constructor() {
@@ -119,12 +122,13 @@ function release(db: DbSource, owner: Owner): Promise<void> {
 
 function writerLifetime(db: DbSource, options: RegistrationOptions) {
   const control = new AbortController();
-  const wallDeadline = Date.now() + MAX_OPERATION_MS;
-  const monotonicDeadline = performance.now() + MAX_OPERATION_MS;
+  const wallDeadline = Date.now() + MAX_REGISTRATION_MS;
+  const monotonicDeadline = performance.now() + MAX_REGISTRATION_MS;
+  const maximum = MAX_REGISTRATION_MS + (canReceiveBundle(options.kind) ? QR_LIFETIME_MS : 0);
   const signals = [
     control.signal,
     connectionState(backingConnection(db)).lifetime(),
-    AbortSignal.timeout(MAX_OPERATION_MS),
+    AbortSignal.timeout(maximum),
   ];
   if (options.signal !== undefined) signals.push(options.signal);
   const signal = AbortSignal.any(signals);
@@ -144,6 +148,7 @@ function writerLifetime(db: DbSource, options: RegistrationOptions) {
   };
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- The lock and the published lease have a shared lifetime.
 async function holdRegistration(
   db: DbSource,
   options: RegistrationOptions,
@@ -152,7 +157,11 @@ async function holdRegistration(
   released: Promise<void>,
 ): Promise<void> {
   const { signal, control, wallDeadline, monotonicDeadline } = lifetime;
-  const { owner, current } = await claim(db, options, signal);
+  const { owner, current } = await claim(
+    db,
+    options,
+    AbortSignal.any([signal, AbortSignal.timeout(MAX_REGISTRATION_MS)]),
+  );
   const state: WriterState = {
     connection: backingConnection(db),
     owner: owner.id,
@@ -174,6 +183,7 @@ async function holdRegistration(
   signal.addEventListener("abort", wake, { once: true });
   try {
     checkWriter(state);
+    scheduleWriterDeadline(state);
     ready.resolve({
       writer,
       signal,

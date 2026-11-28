@@ -1,6 +1,7 @@
 import { findVariable, getStaticValue } from "@eslint-community/eslint-utils";
 
 const globalNames = new Set(["globalThis", "window", "self"]);
+const reflectors = new Set(["Reflect.get", "Object.getOwnPropertyDescriptor"]);
 const expressionWrappers = new Set([
   "ChainExpression",
   "TSAsExpression",
@@ -10,39 +11,92 @@ const expressionWrappers = new Set([
   "TSTypeAssertion",
 ]);
 
+/** @param {unknown} node @returns {node is Record<string, unknown> & {type: string}} */
+function expression(node) {
+  return (
+    typeof node === "object" && node !== null && "type" in node && typeof node.type === "string"
+  );
+}
+
+/** @param {unknown} node @returns {node is Extract<import("eslint").Rule.Node, {type: "MemberExpression"}>} */
+function memberExpression(node) {
+  return (
+    expression(node) &&
+    node.type === "MemberExpression" &&
+    expression(node["object"]) &&
+    expression(node["property"])
+  );
+}
+
+/** @param {Extract<import("eslint").Rule.Node, {type: "MemberExpression"}>} member @param {import("eslint").Scope.Scope} scope */
+function propertyName(member, scope) {
+  const { property, computed } = member;
+  if (!computed) return property.type === "Identifier" ? property.name : null;
+  const result = getStaticValue(property, scope);
+  return typeof result?.value === "string" ? result.value : null;
+}
+
+/** @param {string} base @param {string} field */
+function memberNames(base, field) {
+  if (
+    globalNames.has(base) &&
+    (globalNames.has(field) || field === "Reflect" || field === "Object")
+  )
+    return [field];
+  const name = `${base}.${field}`;
+  if (reflectors.has(name) || (reflectors.has(base) && (field === "call" || field === "apply")))
+    return [name];
+  return [];
+}
+
+/**
+ * @param {string} name
+ * @param {import("eslint").Scope.Scope} scope
+ * @param {Set<import("eslint").Scope.Variable>} seen
+ * @returns {string[]}
+ */
+function variableNames(name, scope, seen) {
+  const variable = findVariable(scope, name);
+  if (variable === null || variable.defs.length === 0) return [name];
+  if (seen.has(variable)) return [];
+  const visited = new Set(seen).add(variable);
+  const [definition] = variable.defs;
+  if (definition?.type !== "Variable" || definition.node.id.type !== "Identifier") return [];
+  return [
+    ...referencedNames(definition.node.init, variable.scope, visited),
+    ...variable.references.flatMap((ref) => referencedNames(ref.writeExpr, ref.from, visited)),
+  ];
+}
+
 /**
  * @param {unknown} node
  * @param {import("eslint").Scope.Scope} scope
  * @param {Set<import("eslint").Scope.Variable>} seen
- * @returns {string | null}
+ * @returns {string[]}
  */
-function referencedName(node, scope, seen = new Set()) {
-  if (typeof node !== "object" || node === null || !("type" in node)) return null;
-  if (typeof node.type === "string" && expressionWrappers.has(node.type) && "expression" in node) {
-    return referencedName(node.expression, scope, seen);
+function referencedNames(node, scope, seen = new Set()) {
+  if (!expression(node)) return [];
+  if (expressionWrappers.has(node.type)) return referencedNames(node["expression"], scope, seen);
+  if (node.type === "Identifier" && typeof node["name"] === "string")
+    return variableNames(node["name"], scope, seen);
+  if (node.type === "SequenceExpression" && Array.isArray(node["expressions"]))
+    return referencedNames(node["expressions"].at(-1), scope, seen);
+  if (node.type === "ConditionalExpression")
+    return [
+      ...referencedNames(node["consequent"], scope, seen),
+      ...referencedNames(node["alternate"], scope, seen),
+    ];
+  if (memberExpression(node)) {
+    const field = propertyName(node, scope);
+    if (field !== null)
+      return referencedNames(node.object, scope, seen).flatMap((base) => memberNames(base, field));
   }
-  if (node.type !== "Identifier" || !("name" in node) || typeof node.name !== "string") return null;
-  const variable = findVariable(scope, node.name);
-  if (variable === null || variable.defs.length === 0) return node.name;
-  if (seen.has(variable)) return null;
-  seen.add(variable);
-  const [definition] = variable.defs;
-  if (
-    definition?.type === "Variable" &&
-    definition.node.id.type === "Identifier" &&
-    definition.node.init !== null
-  )
-    return referencedName(definition.node.init, variable.scope, seen);
-  return null;
+  return [];
 }
 
-/**
- * @param {import("eslint").JSSyntaxElement} node
- * @param {import("eslint").Scope.Scope} scope
- */
+/** @param {unknown} node @param {import("eslint").Scope.Scope} scope */
 function refersToGlobal(node, scope) {
-  const name = referencedName(node, scope);
-  return name !== null && globalNames.has(name);
+  return referencedNames(node, scope).some((name) => globalNames.has(name));
 }
 
 /**
@@ -67,19 +121,30 @@ export function checkComputed(context, node, rawIndexedDb) {
 }
 
 /**
+ * @param {string} name
+ * @param {Extract<import("eslint").Rule.Node, {type: "CallExpression"}>["arguments"]} args
+ * @param {import("eslint").Scope.Scope} scope
+ */
+function reflectsGlobal(name, args, scope) {
+  const [first, second, third] = args;
+  if (reflectors.has(name)) return second?.type !== "Literal" && refersToGlobal(first, scope);
+  if (name.endsWith(".call")) return third?.type !== "Literal" && refersToGlobal(second, scope);
+  if (name.endsWith(".apply")) {
+    if (second?.type !== "ArrayExpression") return second !== undefined;
+    const [target, key] = second.elements;
+    return key?.type !== "Literal" && refersToGlobal(target, scope);
+  }
+  return false;
+}
+
+/**
  * @param {import("eslint").Rule.RuleContext} context
  * @param {Extract<import("eslint").Rule.Node, {type: "CallExpression"}>} node
  */
 export function checkReflect(context, node) {
-  const [target, key] = node.arguments;
-  const { callee } = node;
-  if (target === undefined || key === undefined || callee.type !== "MemberExpression") return;
   const scope = context.sourceCode.getScope(node);
-  if (referencedName(callee.object, scope) !== "Reflect" || !refersToGlobal(target, scope)) return;
-  const method = callee.computed
-    ? getStaticValue(callee.property, scope)?.value
-    : callee.property.type === "Identifier"
-      ? callee.property.name
-      : undefined;
-  if (method === "get" && key.type !== "Literal") context.report({ node, messageId: "raw" });
+  if (
+    referencedNames(node.callee, scope).some((name) => reflectsGlobal(name, node.arguments, scope))
+  )
+    context.report({ node, messageId: "raw" });
 }

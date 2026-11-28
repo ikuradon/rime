@@ -170,12 +170,13 @@ export class RecoveryKit {
     if (previous) await this.clean(previous, retainedUser);
   }
 
-  async revokeLostBrowser(key: string): Promise<boolean> {
+  async revokeLostBrowser(key: string, signal?: AbortSignal): Promise<boolean> {
     if (this.lease !== undefined) failure();
     this.lease = await acquireRegistration(this.connection, {
       kind: "kit-offer",
       origin: this.client.origin,
       expected: null,
+      ...(signal === undefined ? {} : { signal }),
     });
     try {
       return await this.capacity.revokeLostBrowser(this.api, key);

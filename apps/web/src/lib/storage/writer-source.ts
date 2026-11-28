@@ -31,6 +31,14 @@ export interface WriterState {
   wallDeadline: number;
   monotonicDeadline: number;
   pending: Set<Promise<unknown>>;
+  recipientDeadline?: true;
+}
+
+export const MAX_REGISTRATION_MS = 15 * 60_000;
+export const QR_LIFETIME_MS = 10 * 60_000;
+
+export function canReceiveBundle(kind: RegistrationKind): boolean {
+  return kind === "join" || kind === "recover" || kind === "kit-receive";
 }
 
 const writers = new WeakMap<object, WriterState>();
@@ -63,18 +71,46 @@ export function checkWriter(state: WriterState): void {
 }
 
 export function limitRegistration(source: Writer | Connection, ms: number): void {
+  setRegistrationDeadline(source, ms, false);
+}
+
+/** After a legacy box is authenticated, its ticket replaces the invitation waiting phase. */
+export function setRecipientDeadline(source: Writer | Connection, ms: number): void {
+  setRegistrationDeadline(
+    source,
+    Number.isFinite(ms) ? Math.min(ms, MAX_REGISTRATION_MS) : ms,
+    true,
+  );
+}
+
+function setRegistrationDeadline(
+  source: Writer | Connection,
+  ms: number,
+  recipient: boolean,
+): void {
   const state = writerState(source);
   if (state === undefined) throw new TypeError("registration Writer required");
   checkWriter(state);
+  if (recipient && !canReceiveBundle(state.kind)) throw new TypeError("recipient Writer required");
   if (!Number.isFinite(ms) || ms <= 0) {
     state.expire.abort(new DOMException("registration expired", "AbortError"));
     state.signal.throwIfAborted();
   }
   const wallDeadline = Date.now() + ms;
   const monotonicDeadline = performance.now() + ms;
-  if (wallDeadline >= state.wallDeadline && monotonicDeadline >= state.monotonicDeadline) return;
-  state.wallDeadline = Math.min(state.wallDeadline, wallDeadline);
-  state.monotonicDeadline = Math.min(state.monotonicDeadline, monotonicDeadline);
+  if (recipient && state.recipientDeadline !== true) {
+    state.recipientDeadline = true;
+    state.wallDeadline = wallDeadline;
+    state.monotonicDeadline = monotonicDeadline;
+  } else {
+    if (wallDeadline >= state.wallDeadline && monotonicDeadline >= state.monotonicDeadline) return;
+    state.wallDeadline = Math.min(state.wallDeadline, wallDeadline);
+    state.monotonicDeadline = Math.min(state.monotonicDeadline, monotonicDeadline);
+  }
+  scheduleWriterDeadline(state);
+}
+
+export function scheduleWriterDeadline(state: WriterState): void {
   clearTimeout(state.timer);
   state.timer = setTimeout(
     () => {

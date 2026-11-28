@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
+  import { beforeNavigate } from "$app/navigation";
   import {
     type BrowserSlotsFull,
     type RecoveryKit,
@@ -19,14 +21,19 @@
   let confirmed = $state(false);
   let busy = $state(false);
   let error = $state("");
+  const lifetime = new AbortController();
+  beforeNavigate(({ from, to }) => {
+    if (from?.route.id !== to?.route.id) lifetime.abort();
+  });
+  onDestroy(() => lifetime.abort());
 
   async function revoke() {
     if (busy || !confirmed || !selected) return;
     busy = true;
     error = "";
     try {
-      await kit.revokeLostBrowser(selected);
-      onready();
+      await kit.revokeLostBrowser(selected, lifetime.signal);
+      if (!lifetime.signal.aborted) onready();
     } catch (cause) {
       error = recoveryError(cause);
     } finally {

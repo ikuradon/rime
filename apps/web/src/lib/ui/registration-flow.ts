@@ -1,5 +1,9 @@
 // oxlint-disable eslint/max-lines -- The account registration owns its enrollment and lease states.
 import { registrationClient } from "../account/writer-client.ts";
+import {
+  cancelRegistration,
+  type RegistrationCancellationResult,
+} from "../account/cancel-registration.ts";
 import type { TransferInfo } from "@rime/api-types";
 import {
   accountReady,
@@ -18,6 +22,7 @@ import {
   accountOfDeviceKey,
   acquireRegistration,
   completeRegistration,
+  discardRejectedAccountOp,
   listOps,
   loadRegistrationProgress,
   saveRegistrationProgress,
@@ -124,12 +129,28 @@ export class Registration {
 
   private async enter(): Promise<void> {
     this.signal?.throwIfAborted();
+    if (this.lease?.signal.aborted === true) {
+      this.resetAttempts();
+      await this.leave();
+    }
     this.lease ??= await acquireRegistration(this.rt.db, {
       kind: "account",
       origin: this.rt.origin,
       expected: this.key.publicKey,
       ...(this.signal === undefined ? {} : { signal: this.signal }),
     });
+  }
+
+  private resetAttempts(): void {
+    this.user?.free();
+    this.signer?.free();
+    this.user = undefined;
+    this.signer = undefined;
+    this.accountId = null;
+    this.done.user = false;
+    this.done.signer = false;
+    this.reloaded.add("user");
+    this.reloaded.add("signer");
   }
 
   private async leave(): Promise<void> {
@@ -228,7 +249,16 @@ export class Registration {
         this.saved.ops.account,
         this.saved.name,
         code,
-      ));
+      ).catch(async (error: unknown) => {
+        if (error instanceof ApiFailure && error.code === "invite_invalid") {
+          delete this.initialInvite;
+          if (await discardRejectedAccountOp(db, this.saved.ops.account)) {
+            await this.leave();
+            throw new RegistrationInviteNeeded();
+          }
+        }
+        throw error;
+      }));
     delete this.initialInvite;
     this.accountId = accountId;
     return accountId;
@@ -383,12 +413,14 @@ export class Registration {
     }
   }
 
-  async abandon(): Promise<void> {
+  async abandon(): Promise<RegistrationCancellationResult> {
     await this.enter();
     try {
-      await this.user?.abandon();
-      await this.signer?.abandon();
+      const result = await cancelRegistration(this.writer, this.api);
+      if (result === "cancelled") delete this.initialInvite;
+      return result;
     } finally {
+      this.resetAttempts();
       await this.leave();
     }
   }

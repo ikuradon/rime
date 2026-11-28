@@ -1,4 +1,8 @@
 import { registrationClient } from "../account/writer-client.ts";
+import {
+  cancelRegistration,
+  type RegistrationCancellationResult,
+} from "../account/cancel-registration.ts";
 import type { DeviceKind } from "@rime/api-types";
 import {
   finishReshare,
@@ -107,6 +111,33 @@ export async function pollJoining(
     )
       return null;
     throw error;
+  }
+}
+
+/** Close the saved legacy QR procedure before permitting a different registration. */
+export async function cancelJoining(
+  rt: Runtime,
+  expected: string,
+  signal?: AbortSignal,
+): Promise<RegistrationCancellationResult> {
+  const lease = await acquireRegistration(rt.db, {
+    kind: "join",
+    origin: rt.origin,
+    expected,
+    ...(signal === undefined ? {} : { signal }),
+  });
+  try {
+    const key = await openCurrentDevice(rt.wasm, lease.writer);
+    try {
+      return await cancelRegistration(
+        lease.writer,
+        registrationClient(apiFor(rt, key), lease.writer),
+      );
+    } finally {
+      key.free();
+    }
+  } finally {
+    await lease.end();
   }
 }
 

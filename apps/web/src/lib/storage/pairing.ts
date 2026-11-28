@@ -19,7 +19,7 @@ export interface PairingIdentity {
   signer: PairingPair;
 }
 
-function key(origin: string, deviceKey: string): string {
+export function pairingKey(origin: string, deviceKey: string): string {
   assertHex32(deviceKey, "device key");
   return `pairing:${origin}:${deviceKey}`;
 }
@@ -41,7 +41,7 @@ function isPair(value: unknown): value is PairingPair {
   );
 }
 
-function isIdentity(value: unknown): value is PairingIdentity {
+export function isIdentity(value: unknown): value is PairingIdentity {
   return (
     value !== null &&
     typeof value === "object" &&
@@ -65,7 +65,7 @@ export function savePairingIdentity(
   deviceKey: string,
   identity: PairingIdentity,
 ): Promise<void> {
-  const id = key(origin, deviceKey);
+  const id = pairingKey(origin, deviceKey);
   if (!isIdentity(identity)) throw new TypeError("invalid pairing identity");
   return commit(source, "pairing", (tx, fail, advance, current) => {
     if (current?.key !== deviceKey || writerState(source)?.origin !== origin) {
@@ -96,7 +96,7 @@ export function loadPairingIdentity(
   origin: string,
   deviceKey: string,
 ): Promise<PairingIdentity | undefined> {
-  const id = key(origin, deviceKey);
+  const id = pairingKey(origin, deviceKey);
   return transact<PairingIdentity | undefined>(
     source,
     [STORES.meta],
@@ -117,7 +117,7 @@ export function clearPairingIdentity(
   origin: string,
   deviceKey: string,
 ): Promise<void> {
-  const id = key(origin, deviceKey);
+  const id = pairingKey(origin, deviceKey);
   return commit(source, "pairing", (tx, fail, advance, current) => {
     if (current?.key !== deviceKey || writerState(source)?.origin !== origin) {
       fail(new Error("pairing identity does not match current registration"));
@@ -144,7 +144,7 @@ export function completeRegistration(
       return;
     }
     const meta = tx.objectStore(STORES.meta);
-    onSuccess(meta.count(key(origin, deviceKey)), (identity) => {
+    onSuccess(meta.count(pairingKey(origin, deviceKey)), (identity) => {
       if (identity === 0) {
         fail(new Error("pairing identity missing"));
         return;

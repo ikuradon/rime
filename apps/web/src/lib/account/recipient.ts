@@ -7,8 +7,8 @@ import {
   completeRegistration,
   type RegistrationLease,
   clearPairingIdentity,
-  limitRegistration,
-  registrationSignal,
+  QR_LIFETIME_MS,
+  setRecipientDeadline,
   savePairingIdentity,
   type PairingIdentity,
   type DbSource,
@@ -46,7 +46,8 @@ function pairOf({ pending, result }: Opened): PairingIdentity["user"] {
 
 /** Recipient-side pairing. Keep this instance alive to retry either storage confirmation. */
 export class RecipientEnrollment {
-  readonly inviteUntil = Date.now() + 10 * 60 * 1000;
+  readonly inviteUntil = Date.now() + QR_LIFETIME_MS;
+  private readonly inviteMonotonicDeadline = performance.now() + QR_LIFETIME_MS;
   private session: PairingSession | undefined;
   private readonly opened = new Map<KeyPurpose, Opened>();
   private readonly requests: DurableRequests;
@@ -69,15 +70,18 @@ export class RecipientEnrollment {
     private readonly kind: "browser" | "recovery_kit",
   ) {
     if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
-    if (registrationSignal(db) !== undefined) limitRegistration(db, this.inviteUntil - Date.now());
     this.session = wasmCall(() => wasm.PairingSession.create(key));
     this.requests = new DurableRequests(db, api);
   }
 
   invite(): string {
-    if (!this.session || Date.now() >= this.inviteUntil) throw new ApiFailure("enrollment_closed");
+    if (!this.session || this.inviteExpired()) throw new ApiFailure("enrollment_closed");
     const session = this.session;
     return wasmCall(() => session.invite(this.api.origin));
+  }
+
+  private inviteExpired(): boolean {
+    return Date.now() >= this.inviteUntil || performance.now() >= this.inviteMonotonicDeadline;
   }
 
   /** Recovers a partial pairing, starts a fresh pairing, or reports an already active browser. */
@@ -113,8 +117,7 @@ export class RecipientEnrollment {
   private async openBundles(): Promise<PairingIdentity> {
     const tasks: readonly KeyPurpose[] = this.pin ? ["signer"] : purposes;
     if (!tasks.every((purpose) => this.opened.has(purpose))) {
-      if (!this.session || Date.now() >= this.inviteUntil)
-        throw new ApiFailure("enrollment_closed");
+      if (!this.session || this.inviteExpired()) throw new ApiFailure("enrollment_closed");
       if (this.kind === "browser") await rememberDevice(this.db, this.key);
       const { enrollments } = await pendingEnrollments(this.api);
       // Open in purpose order. One wasm session pins both boxes and the latest anchor.
@@ -160,12 +163,13 @@ export class RecipientEnrollment {
     ) {
       invalidReply();
     }
-    limitRegistration(this.db, this.api.millisecondsUntil(pending.expires_at));
     const id = pending.enrollment_id;
     const bundle = checked(
       await this.api.request("GET", `/v1/enrollments/${id}/new-device`),
       isBundle,
     );
+    if (this.inviteExpired() || this.api.millisecondsUntil(pending.expires_at) <= 0)
+      throw new ApiFailure("enrollment_closed");
     const result = wasmCall(() => session.openBundle(id, purpose, bundle), "invalid_response");
     if (
       this.pin &&
@@ -176,7 +180,13 @@ export class RecipientEnrollment {
       result.free();
       invalidReply();
     }
-    this.opened.set(purpose, { pending, result, check: new StorageCheck() });
+    try {
+      setRecipientDeadline(this.db, this.api.millisecondsUntil(pending.expires_at));
+      this.opened.set(purpose, { pending, result, check: new StorageCheck() });
+    } catch (error) {
+      result.free();
+      throw error;
+    }
   }
 
   kitGeneration(): number {
@@ -255,7 +265,7 @@ export class RecipientEnrollment {
    * 開封の最中は、その呼び出しが同じセッションを使っているので触らない（呼び出し側が後でもう一度呼ぶ）。
    */
   expireInvite(): void {
-    if (this.session === undefined || this.preparing || Date.now() < this.inviteUntil) return;
+    if (this.session === undefined || this.preparing || !this.inviteExpired()) return;
     this.dropInvite();
   }
 
