@@ -2,6 +2,7 @@ import type { JobOutcome } from "@rime/api-types";
 import { isRecord } from "../api/error.ts";
 import { hex32, counter } from "../signer/jobs.ts";
 import { validSelection, type SharedSelection } from "../signer/shared-proposal.ts";
+import { isTemplate } from "../signer/templates.ts";
 import { STORES, transact, type DbSource } from "../storage/index.ts";
 import { onSuccess } from "../storage/db.ts";
 import type { ApprovalDisplay, ApprovalPending } from "../sync/shared-types.ts";
@@ -94,7 +95,10 @@ function selectionFrom(value: unknown): SharedSelection | undefined {
   if (!isRecord(value)) return undefined;
   if (value["action"] === "deny") return { action: "deny" };
   if (value["action"] === "once")
-    return { action: "once", ...(value["template"] === "minimal" ? { template: "minimal" } : {}) };
+    return {
+      action: "once",
+      ...(isTemplate(value["template"]) ? { template: value["template"] } : {}),
+    };
   if (value["action"] === "always")
     return {
       action: "always",

@@ -12,6 +12,8 @@ import type {
   SessionTarget,
 } from "./shared-types.ts";
 import type { CryptoMethod, PermissionsV2, RequestIdentity } from "./types.ts";
+import { displayScopeMatches, matchesSignDetail, sameScope } from "./policy-display.ts";
+import { isScope } from "./scope.ts";
 
 const encoder = new TextEncoder();
 const cryptoMethods = new Set(["nip04_decrypt", "nip04_encrypt", "nip44_decrypt", "nip44_encrypt"]);
@@ -144,11 +146,12 @@ export function isDisplay(x: unknown, version: number): x is ApprovalDisplay {
       x,
       version < 3
         ? "appName method eventKind summary peer recipient requestedPermissions"
-        : "appName method eventKind summary peer recipient requestedPermissions clientMetadata",
+        : "appName method eventKind summary peer recipient requestedPermissions clientMetadata signDetail signingEventId burst scope",
     )
   )
     return false;
   const { method, eventKind, summary, peer, recipient, requestedPermissions, clientMetadata } = x;
+  if (!validSigningDisplay(x)) return false;
   if (
     method === "sign_event"
       ? !kind(eventKind) || !safeText(summary)
@@ -176,6 +179,26 @@ export function isDisplay(x: unknown, version: number): x is ApprovalDisplay {
   )
     return false;
   return encoder.encode(canonicalDisplay(x)).length <= 4096;
+}
+
+function validSigningDisplay(x: Record<string, unknown>): boolean {
+  const { method, eventKind, signDetail, signingEventId, burst, scope } = x;
+  if (
+    signDetail === undefined &&
+    signingEventId === undefined &&
+    burst === undefined &&
+    scope === undefined
+  )
+    return true;
+  return (
+    method === "sign_event" &&
+    hex(signingEventId) &&
+    (signDetail === undefined || matchesSignDetail(signDetail, eventKind)) &&
+    (burst === undefined || burst === true) &&
+    (scope === undefined ||
+      (matchesSignDetail(signDetail, eventKind) &&
+        displayScopeMatches(scope, { signDetail, ...(burst === true ? { burst } : {}) })))
+  );
 }
 
 function canonicalDisplay(record: Record<string, unknown>): string {
@@ -251,7 +274,9 @@ export function isApprovalRecord(
         binding(x, version) &&
         only(
           x,
-          "kind jobId approvalFence client requestId requestHash displayHash pendingSeq pendingAuthor action template peerWarningAccepted sessionBinding",
+          version === 2
+            ? "kind jobId approvalFence client requestId requestHash displayHash pendingSeq pendingAuthor action template peerWarningAccepted sessionBinding"
+            : "kind jobId approvalFence client requestId requestHash displayHash pendingSeq pendingAuthor action template peerWarningAccepted sessionBinding scope",
         )
       );
     case "approval_once": {
@@ -292,19 +317,22 @@ export function isApprovalRecord(
 }
 
 function validChoice(x: Record<string, unknown>): boolean {
-  const { action, template, peerWarningAccepted } = x;
+  const { action, template, peerWarningAccepted, scope } = x;
   return (
     (action === "once" || action === "always" || action === "deny") &&
     (template === undefined ||
       (action !== "deny" &&
         (template === "minimal" || template === "basic" || template === "broad"))) &&
-    (peerWarningAccepted === undefined || (action === "always" && peerWarningAccepted === true))
+    (peerWarningAccepted === undefined || (action === "always" && peerWarningAccepted === true)) &&
+    (scope === undefined || (action === "always" && isScope(scope)))
   );
 }
 
 export function choiceMatchesDisplay(choice: ApprovalChoice, display: ApprovalDisplay): boolean {
   return (
     (choice.template === undefined || display.method === "connect") &&
+    (choice.action !== "always" ||
+      (display.burst !== true && sameScope(choice.scope, display.scope))) &&
     (display.recipient !== "other" ||
       choice.action !== "always" ||
       choice.peerWarningAccepted === true)

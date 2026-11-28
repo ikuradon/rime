@@ -10,6 +10,7 @@ import { requestUrl } from "../../../apps/web/src/lib/account/integration-suppor
 import { devices } from "../../../apps/web/src/lib/account/index.ts";
 import { ApiClient } from "../../../apps/web/src/lib/api/index.ts";
 import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
+import { burstWarning, validSelection } from "../../../apps/web/src/lib/signer/shared-proposal.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
@@ -565,7 +566,12 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     ).toBe(job);
     const retryDevice = generateSecretKey();
     lostDeferReplies = 2;
-    const interrupted = await inbound("lost-claim", "connect", [signerKey], retryDevice);
+    const interrupted = await inbound(
+      "lost-claim",
+      "connect",
+      [signerKey, "", "sign_event:1"],
+      retryDevice,
+    );
     const defers = observed.filter(
       ({ target, body }) =>
         target === `/v1/jobs/${interrupted}/steps` &&
@@ -584,7 +590,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     });
     if (projected === undefined) throw new Error("Missing interrupted wait");
     await expect(
-      d1Box.submit(projected, { action: "once", template: "minimal" }, pageApi.now()),
+      d1Box.submit(projected, { action: "once", template: "broad" }, pageApi.now()),
     ).resolves.toBe(true);
     dropResumeClaim = true;
     stallNotifications = true;
@@ -624,6 +630,19 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     expect(
       observed.filter(({ target }) => target === `/v1/jobs/${interrupted}/complete`),
     ).toHaveLength(1);
+
+    if (!verifyReplayHistory) {
+      await verifyBurst({
+        send: (id, draft) => inbound(id, "sign_event", [draft], retryDevice),
+        jobs,
+        account: d1.account,
+        device: d1.key.publicKey,
+        worker,
+        mailbox: d1Box,
+        log: d1.log,
+        client: getPublicKey(retryDevice),
+      });
+    }
   } finally {
     pool.destroy();
     await server.close();
@@ -632,8 +651,63 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
   }
 }
 
+// oxlint-disable-next-line vitest/no-conditional-expect -- this shared-flow phase runs once
+async function verifyBurst({
+  send,
+  jobs,
+  account,
+  device,
+  worker,
+  mailbox,
+  log,
+  client,
+}: {
+  send: (id: string, draft: string) => Promise<string>;
+  jobs: Jobs;
+  account: string;
+  device: string;
+  worker: SharedWorker;
+  mailbox: SharedMailbox;
+  log: Parameters<typeof current>[0];
+  client: string;
+}) {
+  function draft(index: number, kind = 1) {
+    return JSON.stringify({
+      kind,
+      created_at: jobs.api.now(),
+      content: `request ${index}`,
+      tags: [],
+    });
+  }
+  expect((await current(log)).permissionsV2?.(client)?.signKinds).toEqual([1]);
+  /* oxlint-disable eslint/no-await-in-loop -- the 11th request follows ten completed reservations */
+  for (let index = 0; index < 10; index += 1) {
+    const job = await send(`burst-${index}`, draft(index));
+    expect(await jobs.outcome(job)).toMatchObject({ state: "completed" });
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  const exact = draft(10);
+  const manual = await send("burst-manual", exact);
+  const form = await mailbox.read({ account, device, job: manual });
+  if (form === undefined) throw new Error("Missing burst approval");
+  expect(form.display.summary).toContain(burstWarning);
+  expect(validSelection(form.display, { action: "always" })).toBe(false);
+  expect(await mailbox.submit(form, { action: "once" }, jobs.api.now())).toBe(true);
+  await worker.resume(account, manual);
+  expect(await jobs.outcome(manual)).toMatchObject({ state: "completed" });
+  const retry = await send("burst-retry", exact);
+  expect(await jobs.outcome(retry)).toMatchObject({ state: "completed" });
+  expect(
+    (await current(log)).currentRequest(client, "burst-retry")?.original.onceSource?.jobId,
+  ).toBe(manual);
+  const distinct = await send("burst-distinct", draft(11));
+  expect(await jobs.outcome(distinct)).toMatchObject({ state: "awaiting_approval" });
+  const outside = await send("outside-template", draft(1, 20));
+  expect(await jobs.outcome(outside)).toMatchObject({ state: "awaiting_approval" });
+}
+
 test.skipIf(!e2eEnabled)(
-  "G1 U1–U7 U9–U11 U15–U17 U19 U20: shared connect survives worker recreation and competing choices",
+  "G1 U1–U7 U9–U11 U15–U17 U19 U20: shared approval, template intersection and burst retries",
   () => sharedFlow(false),
   60_000,
 );

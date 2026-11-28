@@ -28,6 +28,10 @@ export class ClockedApi extends ApiClient {
     return this.clock.now();
   }
 
+  override hasServerTime(): boolean {
+    return this.clock.known;
+  }
+
   override async request<T>(
     method: Parameters<ApiClient["request"]>[0],
     target: string,

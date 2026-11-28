@@ -3,7 +3,7 @@ import type { JobClaim, JobOutcome, Lease } from "@rime/api-types";
 import type { DeviceShare } from "../account/wasm.ts";
 import { approvalKey, onceSeconds } from "../sync/shared-state.ts";
 import type { ApprovalDisplay, ApprovalRecord, ApprovalSource } from "../sync/shared-types.ts";
-import { displayHash } from "../sync/shared-wire.ts";
+import { displayHash, isDisplay } from "../sync/shared-wire.ts";
 import type { PermissionLog, PermissionSnapshot, RequestIdentity } from "../sync/types.ts";
 import type { Nip46Request } from "../policy/index.ts";
 import {
@@ -27,11 +27,14 @@ import {
 } from "./shared-ledger.ts";
 import { signingParts, type SignerConversation } from "./wasm.ts";
 import {
+  burstWarning,
   sharedProposal,
   displayFor,
   validSelection,
   type SharedSelection,
 } from "./shared-proposal.ts";
+import { expandTemplate } from "./templates.ts";
+import { reserveLocalSignature } from "./auto-sign.ts";
 
 // The caller owns the job Web Lock throughout this operation.
 // oxlint-disable-next-line eslint/max-lines-per-function -- claim, run and release with the stage notifications
@@ -307,14 +310,39 @@ async function proposedDecision(
     if (permit.kind === "allow")
       return { ...base, decision: { kind: "allow" }, onceSource: permit.source };
   }
-  const evaluated = sharedProposal(snapshot, identity.client, options.signerKey, parsed.request);
+  if (request?.method === "sign_event" && !jobs.api.hasServerTime())
+    await jobs.api.server().catch(() => null);
+  const now = jobs.api.hasServerTime() ? jobs.api.now() : Number.NaN;
+  const evaluated = sharedProposal(snapshot, identity.client, options.signerKey, parsed.request, {
+    now,
+    userKey: options.userKey,
+    relays: job.request.relays,
+  });
   if (evaluated.kind === "deny") return { ...base, decision: evaluated };
+  if (evaluated.detail !== undefined && request?.method === "sign_event") {
+    input.display = displayFor(
+      identity.client,
+      options.userKey,
+      request,
+      options.wasm.eventId(request.event),
+      evaluated.detail,
+    );
+    if (!isDisplay(withBurstWarning(input.display), 2)) {
+      input.display = display;
+      return { ...base, decision: { kind: "deny", reason: "invalid_request" } };
+    }
+  }
   if (wait !== undefined) {
+    const pending = snapshot.shared?.pendingApprovals.get(
+      approvalKey({ jobId: job.job_id, approvalFence: wait.fence }),
+    );
+    const warned = withBurstWarning(input.display);
+    if (pending?.record.displayHash === displayHash(warned)) input.display = warned;
     const choice = sharedChoice(
       snapshot,
       identity,
       outcome,
-      displayHash(display),
+      displayHash(input.display),
       { version: 2 },
       jobs.api.now(),
     );
@@ -322,7 +350,11 @@ async function proposedDecision(
     if (choice.kind === "reconfirm") return "ask";
     return adopt(input, snapshot, choice.action, choice.source);
   }
-  if (request !== undefined && evaluated.kind === "ask" && request.method !== "connect") {
+  if (
+    request !== undefined &&
+    request.method !== "connect" &&
+    (evaluated.kind === "ask" || request.method === "sign_event")
+  ) {
     const permit = await matchShortPermit(
       snapshot,
       jobs,
@@ -343,11 +375,29 @@ async function proposedDecision(
       return { ...base, decision: { kind: "allow" }, onceSource: permit.source };
   }
   if (evaluated.kind === "ask") return "ask";
+  if (
+    request?.method === "sign_event" &&
+    !(await reserveLocalSignature(
+      options.db,
+      [jobs.api.origin, options.accountId, jobs.api.signer?.publicKey ?? ""],
+      { client: identity.client, eventKind: request.event.kind, job: job.job_id },
+      now,
+    ))
+  ) {
+    input.display = withBurstWarning(input.display);
+    return "ask";
+  }
   return {
     ...base,
     decision: { kind: "allow" },
     ...(request?.method === "logout" ? { effect: { kind: "logout" } } : {}),
   };
+}
+
+function withBurstWarning(display: ApprovalDisplay): ApprovalDisplay {
+  return display.summary === undefined
+    ? display
+    : { ...display, summary: `${display.summary} · ${burstWarning}` };
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- validate and adopt a single verified choice
@@ -356,7 +406,7 @@ async function adopt(
   snapshot: PermissionSnapshot,
   action: SharedSelection["action"],
   source: ApprovalSource,
-): Promise<DecisionRecord> {
+): Promise<DecisionRecord | "ask"> {
   const {
     identity,
     context: { jobs },
@@ -372,12 +422,15 @@ async function adopt(
   if (choice === undefined) throw new NoReply();
   const selected: SharedSelection =
     choice.record.action === "once"
-      ? { action: "once", ...(choice.record.template === "minimal" ? { template: "minimal" } : {}) }
+      ? {
+          action: "once",
+          ...(choice.record.template === undefined ? {} : { template: choice.record.template }),
+        }
       : {
           action: "always",
           ...(choice.record.peerWarningAccepted === true ? { peerWarningAccepted: true } : {}),
         };
-  if (!validSelection(input.display, selected)) throw new NoReply();
+  if (!validSelection(input.display, selected)) return "ask";
   if (action === "once" && snapshot.shared?.once.has(approvalKey(source)) !== true) {
     await appendApproval(options.log, snapshot, {
       ...source,
@@ -407,7 +460,13 @@ async function adopt(
     decision: { kind: "allow" },
     ...(request.method === "connect"
       ? {
-          effect: { kind: "connect", permissionsV2: { signKinds: [], crypto: [] } },
+          effect: {
+            kind: "connect",
+            permissionsV2: expandTemplate(
+              choice.record.template ?? "minimal",
+              request.requestedPermissions,
+            ),
+          },
           ...(request.secret === null ? {} : { consumeSecret: request.secret }),
         }
       : action === "always"
@@ -536,7 +595,12 @@ async function execute(input: Inbound, record: DecisionRecord): Promise<PushResu
   notify(input.options, "completed", job.job_id);
   if (record.effect?.kind === "connect" || record.effect?.kind === "grant")
     await finalize(log, context.jobs, job.job_id);
-  return { ...result, display, automatic: record.approvalSource === undefined };
+  return {
+    ...result,
+    client: identity.client,
+    display,
+    automatic: record.approvalSource === undefined,
+  };
 }
 
 async function authorizeLatest({ options: { log }, context: { jobs }, job, identity }: Inbound) {

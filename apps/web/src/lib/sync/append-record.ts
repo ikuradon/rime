@@ -3,6 +3,7 @@ import { applyRecord, recordTags, type State } from "./state.ts";
 import type { VerifiedEntry } from "./store.ts";
 import type { Collision, CurrentRequest, LogRecord } from "./types.ts";
 import { encodeLogRecord, InvalidLog, type LogVersion } from "./wire.ts";
+import { isProvisional } from "./scope.ts";
 
 export function collisionAt(entry: VerifiedEntry, tags: string[]): Collision | undefined {
   if (entry.kind === "record") {
@@ -66,8 +67,7 @@ export function validAppend(
 ): boolean {
   const provisional =
     decision.kind === "approve_session" ||
-    (decision.kind === "decision" &&
-      (decision.effect?.kind === "connect" || decision.effect?.kind === "grant"));
+    (decision.kind === "decision" && isProvisional(decision));
   requireRequest(size <= (provisional ? 4096 : 32 * 1024), "size");
   return (
     decision.kind !== "decision" ||

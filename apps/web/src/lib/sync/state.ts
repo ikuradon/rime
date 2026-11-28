@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines -- permission state folds a closed set of signed record variants
+// oxlint-disable eslint/max-lines, import/max-dependencies -- permission state folds a closed set of signed record variants
 import type { ClientRecord } from "../policy/index.ts";
 import type {
   CurrentRequest,
@@ -32,6 +32,9 @@ import {
   sameIdentity,
 } from "./shared-state.ts";
 import { matchingSession } from "./shared-wire.ts";
+import { applyScopeDecision, finishScopeDecision, isProvisional, policyScopeOf } from "./scope.ts";
+import { canReserveSignature, inSigningWindow } from "./sign-window.ts";
+import { sameScope } from "./policy-display.ts";
 import { invariant, type LogVersion } from "./wire.ts";
 
 export type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
@@ -177,17 +180,29 @@ export function resolve(
   } else {
     invariant(activation === undefined);
   }
-  if (
+  const applies =
     confirm &&
     mayActivate &&
-    effect !== undefined &&
     ((pending.version === 3 && connects) ||
       pending.version === undefined ||
       restriction === undefined ||
-      lastNarrowing(restriction) <= basis)
-  ) {
+      lastNarrowing(restriction) <= basis);
+  if (pending.record.kind === "decision" && state.shared?.policy !== undefined) {
+    const policy = state.shared.policy;
+    const binding = pending.record.sessionBinding;
+    const active =
+      binding === undefined ? undefined : policy.active.get(sessionKey(binding.signerKey, client));
+    finishScopeDecision(
+      policy,
+      pending.record,
+      confirm,
+      applies && binding !== undefined && matchingSession(active, binding),
+    );
+  }
+  if (applies && effect !== undefined && policyScopeOf(effect) === undefined) {
     applyEffect(state, client, effect, pending.originSeq);
     if (pending.version === 3 && connects) {
+      state.shared?.policy?.scopes.delete(client);
       const applied = state.clients.get(client);
       if (applied !== undefined) applied.clientMetadata = pending.record.clientMetadata ?? null;
     }
@@ -301,6 +316,11 @@ function applyNarrowing(state: State, client: string, effect: Narrowing, seq: nu
         if (active.client === client) policy.active.delete(key);
       }
   }
+  const scopes = state.shared?.policy?.scopes;
+  if (effect.kind === "block" || effect.kind === "logout" || effect.kind === "revoke")
+    scopes?.delete(client);
+  const scope = policyScopeOf(effect);
+  if (scope !== undefined) scopes?.get(client)?.delete(scope);
   applyEffect(state, client, effect, seq);
 }
 
@@ -325,6 +345,22 @@ function applyDecision(
         matchesSource(record.approvalSource, pending, choice) &&
         (choice.record.action !== "deny" || record.decision.kind === "deny"),
     );
+    if (version === 3) {
+      if (record.effect?.kind === "grant" && "scope" in record.effect)
+        invariant(
+          choice.record.action === "always" && sameScope(choice.record.scope, record.effect.scope),
+        );
+      if (record.appDataBinding !== undefined) {
+        const { signingEventId, signDetail } = pending.record.display;
+        invariant(
+          choice.record.action !== "deny" &&
+            signingEventId === record.appDataBinding.eventId &&
+            signDetail?.type === "appData" &&
+            signDetail.conflict !== true &&
+            signDetail.d === record.appDataBinding.d,
+        );
+      }
+    }
   }
   if (record.onceSource !== undefined) {
     const source = record.onceSource;
@@ -358,21 +394,38 @@ function applyDecision(
   if (record.consumeSecret !== undefined) invariant(state.secrets.delete(record.consumeSecret));
   const effect = record.effect;
   if (record.autoSign !== undefined) {
-    invariant(record.autoSign.reservedAt === createdAt);
-    policyState(state).autoSign.set(record.jobId, {
+    const policy = policyState(state);
+    invariant(
+      record.autoSign.reservedAt === createdAt &&
+        !policy.autoSign.has(record.jobId) &&
+        canReserveSignature(
+          policy.autoSign.values(),
+          record.client,
+          record.autoSign.kind,
+          createdAt,
+          policy.autoSignHighWater,
+        ),
+    );
+    policy.autoSignHighWater = createdAt;
+    for (const [id, entry] of policy.autoSign) {
+      if (!inSigningWindow(entry, createdAt)) policy.autoSign.delete(id);
+    }
+    policy.autoSign.set(record.jobId, {
       client: record.client,
       eventKind: record.autoSign.kind,
       reservedAt: record.autoSign.reservedAt,
     });
   }
-  if (effect?.kind === "connect" || effect?.kind === "grant") {
+  if (record.appDataBinding !== undefined || policyScopeOf(effect) !== undefined)
+    applyScopeDecision(policyState(state), state.pending.values(), record);
+  if (isProvisional(record)) {
     invariant(!state.pending.has(record.jobId));
     state.pending.set(record.jobId, {
       originSeq: seq,
       record,
       ...(version === 1 ? {} : { version }),
     });
-  } else if (effect !== undefined) {
+  } else if (effect !== undefined && effect.kind !== "connect" && effect.kind !== "grant") {
     applyNarrowing(state, record.client, effect, seq);
   }
 }

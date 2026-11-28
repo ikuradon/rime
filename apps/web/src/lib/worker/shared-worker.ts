@@ -12,11 +12,11 @@ import { approvalKey } from "../sync/shared-state.ts";
 import { openOutcome } from "../sync/reconcile.ts";
 import { isRecord } from "../api/error.ts";
 import { confirmUrl, jobLockName } from "../ui/confirm-contract.ts";
-import { shortKey } from "../ui/client-meta.ts";
 import { notify, type StageNotifier } from "../signer/stage.ts";
 import type { DbSource } from "../storage/index.ts";
 import type { WorkerDeps } from "./handler-types.ts";
-import { jobNotice, jobTag, NOTICE_ASK } from "./notice.ts";
+import { jobNotice, jobTag } from "./notice.ts";
+import { sharedNoticeBody } from "./notice-body.ts";
 import { notificationStamp, type NotificationCleanup } from "./notification-cleanup.ts";
 import { NotificationMailbox, notificationSettings } from "./notification-mailbox.ts";
 import { SharedMailbox } from "./shared-mailbox.ts";
@@ -450,10 +450,7 @@ export class SharedWorker {
         const settings = await notificationSettings(this.options.db, signal);
         if (!settings.automatic) return;
         const spec = jobNotice(session.account, previous.job_id, session.jobs.api.now(), false);
-        spec.options.body =
-          settings.details && result.display !== undefined
-            ? `${result.display.appName} · ${operationLabel(result.display.method)}を自動処理しました`
-            : "要求を自動処理しました";
+        spec.options.body = sharedNoticeBody(settings.details, true, result.client, result.display);
         spec.options.renotify = false;
         spec.options.data = {
           url: confirmUrl(session.account, previous.job_id, session.jobs.api.now()),
@@ -529,9 +526,7 @@ export class SharedWorker {
       }
     } else if (row.approvalNotified === true) return;
     const spec = jobNotice(account, job, deadline, true);
-    spec.options.body = settings.details
-      ? `${shortKey(client)} · ${operationLabel(display.method)}の承認が必要です`
-      : NOTICE_ASK;
+    spec.options.body = sharedNoticeBody(settings.details, false, client, display);
     spec.options.renotify = false;
     spec.options.data = {
       url: confirmUrl(account, job, deadline),
@@ -602,12 +597,4 @@ export class SharedWorker {
       tenure.end();
     }
   }
-}
-
-function operationLabel(method: string): string {
-  if (method === "sign_event") return "署名";
-  if (method.endsWith("_encrypt")) return "暗号化";
-  if (method.endsWith("_decrypt")) return "復号";
-  if (method === "connect") return "接続";
-  return "要求";
 }

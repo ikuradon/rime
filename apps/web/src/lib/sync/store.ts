@@ -88,6 +88,7 @@ export class LogStore {
     store.delete([...this.scope, "log"]);
     store.delete([...this.scope, "rotation"]);
     store.delete([...this.scope, "recovery"]);
+    store.delete([...this.scope, "auto-sign"]);
     store.put(true, [...this.scope, "revoked"]);
   }
 

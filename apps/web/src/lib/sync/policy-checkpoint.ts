@@ -9,6 +9,16 @@ import {
 import type { PolicyState, SessionTarget } from "./shared-types.ts";
 import { hex, isSessionBinding, isSessionTarget, kind, only, u64 } from "./shared-wire.ts";
 import { invariant } from "./wire.ts";
+import {
+  appDataKey,
+  isAppDataBinding,
+  isScope,
+  isWithinScopeBudget,
+  maxAppData,
+  maxScopes,
+  scopeCheckpoint,
+  scopeKey,
+} from "./scope.ts";
 
 export function writePolicyCheckpoint(policy: PolicyState = emptyPolicyState()) {
   return {
@@ -18,6 +28,8 @@ export function writePolicyCheckpoint(policy: PolicyState = emptyPolicyState()) 
     ),
     logout: [...policy.logout],
     autoSign: [...policy.autoSign],
+    autoSignHighWater: policy.autoSignHighWater,
+    ...scopeCheckpoint(policy),
     audit: [...policy.audit.values()],
     gaps: policy.gaps,
     cursor: policy.cursor,
@@ -30,8 +42,25 @@ function position(value: unknown, base: number): value is number {
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- validates the checkpoint sections and their dependencies
 export function readPolicyCheckpoint(value: unknown, base: number): PolicyState {
-  invariant(isRecord(value) && only(value, "active ended logout autoSign audit gaps cursor"));
-  const { active, ended, logout, autoSign, audit, gaps, cursor } = value;
+  invariant(
+    isRecord(value) &&
+      only(
+        value,
+        "active ended logout autoSign autoSignHighWater scopes appData audit gaps cursor",
+      ),
+  );
+  const {
+    active,
+    ended,
+    logout,
+    autoSign,
+    autoSignHighWater,
+    scopes,
+    appData,
+    audit,
+    gaps,
+    cursor,
+  } = value;
   invariant(
     Array.isArray(active) &&
       Array.isArray(ended) &&
@@ -88,9 +117,64 @@ export function readPolicyCheckpoint(value: unknown, base: number): PolicyState 
       eventKind: row["eventKind"],
       reservedAt: row["reservedAt"],
     });
+    policy.autoSignHighWater = Math.max(policy.autoSignHighWater, row["reservedAt"]);
   }
+  if (autoSignHighWater !== undefined) {
+    invariant(u64(autoSignHighWater) && policy.autoSignHighWater <= autoSignHighWater);
+    policy.autoSignHighWater = autoSignHighWater;
+  }
+  readScopes(policy, scopes, appData);
   policy.cursor = cursor;
   return policy;
+}
+
+function readScopes(policy: PolicyState, scopes: unknown, appData: unknown): void {
+  invariant(
+    (scopes === undefined && appData === undefined) ||
+      (Array.isArray(scopes) && Array.isArray(appData)),
+  );
+  if (!Array.isArray(scopes) || !Array.isArray(appData)) return;
+  invariant(appData.length <= maxAppData);
+  let previous = "";
+  for (const row of appData as unknown[]) {
+    invariant(isRecord(row) && only(row, "userKey d eventId client pendingJob"));
+    const { userKey, d, eventId, client, pendingJob } = row;
+    const binding = { userKey, d, eventId };
+    invariant(
+      isAppDataBinding(binding) && hex(client) && (pendingJob === undefined || hex(pendingJob)),
+    );
+    const key = appDataKey(binding);
+    invariant(key > previous);
+    previous = key;
+    policy.appData.set(key, {
+      ...binding,
+      client,
+      ...(pendingJob === undefined ? {} : { pendingJob }),
+    });
+  }
+  for (const pair of scopes as unknown[]) {
+    invariant(Array.isArray(pair) && pair.length === 2);
+    const client: unknown = pair[0];
+    const rows: unknown = pair[1];
+    invariant(
+      hex(client) && !policy.scopes.has(client) && Array.isArray(rows) && rows.length <= maxScopes,
+    );
+    const parsed: PolicyState["scopes"] extends Map<string, infer T> ? T : never = new Map();
+    previous = "";
+    for (const scope of rows as unknown[]) {
+      invariant(isScope(scope));
+      const key = scopeKey(scope);
+      invariant(key > previous);
+      previous = key;
+      if ("appData" in scope) {
+        const binding = policy.appData.get(key);
+        invariant(binding?.client === client && binding.pendingJob === undefined);
+      }
+      parsed.set(key, scope);
+    }
+    policy.scopes.set(client, parsed);
+  }
+  invariant(isWithinScopeBudget(policy));
 }
 
 function readLogout(policy: PolicyState, logout: unknown[], base: number): void {

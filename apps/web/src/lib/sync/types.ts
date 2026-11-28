@@ -3,9 +3,11 @@ import type { ClientRecord, Decision, Permissions } from "../policy/index.ts";
 import type {
   ApprovalRecord,
   ApprovalSource,
+  AppDataBinding,
   ClientMetadata,
   OnceSource,
   PolicyRecord,
+  PolicyScope,
   SessionBinding,
   SessionTarget,
   SharedState,
@@ -26,13 +28,18 @@ export interface PermissionsV2 {
 }
 
 type EncodedPermissions = { permissions: Permissions } | { permissionsV2: PermissionsV2 };
-export type Widening = ({ kind: "connect" } | { kind: "grant" }) & EncodedPermissions;
+export type Widening =
+  | (({ kind: "connect" } | { kind: "grant" }) & EncodedPermissions)
+  | { kind: "grant"; scope: PolicyScope };
 
 export type Narrowing =
   | { kind: "logout"; target?: SessionTarget }
   | { kind: "block" }
   | { kind: "revoke" }
-  | { kind: "revoke_scope"; scope: { signKind: number } | { method: CryptoMethod; peer: string } };
+  | {
+      kind: "revoke_scope";
+      scope: { signKind: number } | { method: CryptoMethod; peer: string } | PolicyScope;
+    };
 
 /** Correlates a settings approval with StartSessionRequest.op_id. */
 export interface SessionApproval {
@@ -55,6 +62,7 @@ export type LogDecision =
       onceSource?: OnceSource;
       sessionBinding?: SessionBinding;
       autoSign?: { kind: number; reservedAt: number };
+      appDataBinding?: AppDataBinding;
       clientMetadata?: SessionApproval["clientMetadata"];
     } & RequestIdentity)
   | ({ kind: "retry"; previousJobId: string } & RequestIdentity)
