@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies, eslint/max-lines -- この画面は QR・SAS・キット・移管の入口を一つにまとめる
   import { onDestroy, onMount, untrack } from "svelte";
   import type { DeviceKind, DeviceInfo, TransferInfo } from "@rime/api-types";
   import {
@@ -564,7 +565,9 @@
           remainingSeconds={sasRemaining}
           busy={sasBusy}
           onMatch={() =>
-            void sasAdding?.driver.confirm().catch((cause: unknown) => (error = describeError(cause)))}
+            void sasAdding?.driver
+              .confirm()
+              .catch((cause: unknown) => (error = describeError(cause)))}
           onDifferent={() => {
             sasAdding?.driver.reject();
           }}
@@ -606,7 +609,11 @@
             <button
               type="submit"
               class="secondary"
-              disabled={sasBusy || busy || kitJob !== undefined || load?.full === true || sid.trim() === ""}
+              disabled={sasBusy ||
+                busy ||
+                kitJob !== undefined ||
+                load?.full === true ||
+                sid.trim() === ""}
             >
               絵文字で照合する
             </button>

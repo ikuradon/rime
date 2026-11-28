@@ -82,11 +82,7 @@ export async function probeUser(requests: DurableRequests, pin: PairingIdentity)
 }
 
 /** A fresh, authenticated observation that the retained A is still active (4.5.3). */
-export async function stillActive(
-  db: DbSource,
-  api: ApiClient,
-  pin: PairingIdentity,
-): Promise<boolean> {
+export function stillActive(db: DbSource, api: ApiClient, pin: PairingIdentity): Promise<boolean> {
   return probeUser(new DurableRequests(db, api), pin);
 }
 

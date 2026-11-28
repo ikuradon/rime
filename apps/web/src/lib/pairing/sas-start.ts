@@ -104,13 +104,7 @@ export async function joinSourceSas(
     await ctx.trial.guard();
     const [attempt, commit1] = wasmCall(
       () =>
-        ctx.wasm.SasAttempt.acceptSource(
-          ctx.key,
-          ctx.api.origin,
-          sid,
-          accountId,
-          commit2.value,
-        ),
+        ctx.wasm.SasAttempt.acceptSource(ctx.key, ctx.api.origin, sid, accountId, commit2.value),
       "invalid_response",
     );
     return driver(ctx, "d1", sid, attempt, commit1, relay);

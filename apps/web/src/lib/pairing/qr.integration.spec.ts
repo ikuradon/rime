@@ -1,3 +1,4 @@
+/* oxlint-disable vitest/no-conditional-in-test, typescript/no-unsafe-type-assertion, eslint/max-lines-per-function, import/max-dependencies -- 実サーバとの結合の試験 */
 import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 import {
   RecipientEnrollment,
@@ -25,7 +26,7 @@ afterEach(async () => {
   if (available) await fixture?.close();
 });
 
-async function qrOffer(
+function qrOffer(
   owner: Awaited<ReturnType<typeof newOwner>>,
   trial: Trial,
   invite: string,
@@ -40,11 +41,7 @@ async function qrOffer(
       trial,
     },
     {
-      target: inviteTarget(
-        fixture.wasm,
-        owner.key,
-        pairingInvite(invite, fixture.publicOrigin),
-      ),
+      target: inviteTarget(fixture.wasm, owner.key, pairingInvite(invite, fixture.publicOrigin)),
       name: "QR phone",
     },
   );
@@ -73,9 +70,9 @@ test.skipIf(!available)(
     const done = await attempt.finishBrowser();
     expect(done.senderKey).toBe(owner.key.publicKey);
     const list = await devices(fixture.signed(owner.key));
-    expect(list.devices.find((device) => device.device_key === recipient.key.publicKey)?.state).toBe(
-      "active",
-    );
+    expect(
+      list.devices.find((device) => device.device_key === recipient.key.publicKey)?.state,
+    ).toBe("active");
     if (offer.kind === "started") await offer.finish();
     await trial1.close("done");
     await trial2.close("done");
@@ -140,28 +137,33 @@ test.skipIf(!available)(
   30_000,
 );
 
-test.skipIf(!available)("a recipient that is already complete is reported, not re-enrolled", async () => {
-  const owner = await newOwner(fixture, 0);
-  const recipient = newRecipient(fixture);
-  const attempt = new RecipientEnrollment(
-    fixture.wasm,
-    recipient.profile.db,
-    fixture.signed(recipient.key),
-    recipient.key,
-    "browser",
-  );
-  const trial = await Trial.acquire(owner.profile.env(), "d1", owner.key.publicKey);
-  await trial.begin("qr");
-  const invite = attempt.invite();
-  await qrOffer(owner, trial, invite);
-  await attempt.finishBrowser();
-  const watch = tap();
-  await trial.close("done");
-  const again = await Trial.acquire(owner.profile.env(), "d1", owner.key.publicKey);
-  await again.begin("qr");
-  // settles the finished records, then finds A and B active
-  await expect(qrOffer(owner, again, invite, watch.fetcher)).resolves.toEqual({ kind: "complete" });
-  expect(enrollmentStarts(watch.seen)).toHaveLength(0);
-  await again.close("done");
-  attempt.free();
-});
+test.skipIf(!available)(
+  "a recipient that is already complete is reported, not re-enrolled",
+  async () => {
+    const owner = await newOwner(fixture, 0);
+    const recipient = newRecipient(fixture);
+    const attempt = new RecipientEnrollment(
+      fixture.wasm,
+      recipient.profile.db,
+      fixture.signed(recipient.key),
+      recipient.key,
+      "browser",
+    );
+    const trial = await Trial.acquire(owner.profile.env(), "d1", owner.key.publicKey);
+    await trial.begin("qr");
+    const invite = attempt.invite();
+    await qrOffer(owner, trial, invite);
+    await attempt.finishBrowser();
+    const watch = tap();
+    await trial.close("done");
+    const again = await Trial.acquire(owner.profile.env(), "d1", owner.key.publicKey);
+    await again.begin("qr");
+    // settles the finished records, then finds A and B active
+    await expect(qrOffer(owner, again, invite, watch.fetcher)).resolves.toEqual({
+      kind: "complete",
+    });
+    expect(enrollmentStarts(watch.seen)).toHaveLength(0);
+    await again.close("done");
+    attempt.free();
+  },
+);

@@ -25,21 +25,25 @@ export async function acquirePairingLock(
   locks: Pick<LockManager, "request"> | undefined,
 ): Promise<PairingLock> {
   if (typeof locks?.request !== "function") throw new PairingLockError("unsupported");
-  const held = Promise.withResolvers<PairingLock | undefined>();
+  const held = Promise.withResolvers<PairingLock | null>();
   const hold = Promise.withResolvers<void>();
-  void locks
+  locks
     .request(lockName(origin), { mode: "exclusive", ifAvailable: true }, (lock) => {
       if (lock === null) {
-        held.resolve(undefined);
-        return undefined;
+        held.resolve(null);
+        return Promise.resolve();
       }
-      held.resolve({ release: () => hold.resolve() });
+      held.resolve({
+        release: () => {
+          hold.resolve();
+        },
+      });
       return hold.promise;
     })
     .catch(() => {
-      held.resolve(undefined);
+      held.resolve(null);
     });
   const lock = await held.promise;
-  if (lock === undefined) throw new PairingLockError("busy");
+  if (lock === null) throw new PairingLockError("busy");
   return lock;
 }

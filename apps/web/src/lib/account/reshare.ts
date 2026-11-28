@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- offer targets (QR, SAS) live beside the reshare flow they seal for
 import {
   PAIRING_URI_PREFIX,
   type DeviceKind,
@@ -64,7 +65,11 @@ export interface OfferTarget {
   seal(forNewDevice: Uint8Array, anchor: Uint8Array, retainedUserPairId?: string): SealedBox;
 }
 
-export function inviteTarget(wasm: AccountWasm, key: DeviceKey, invite: PairingInvite): OfferTarget {
+export function inviteTarget(
+  wasm: AccountWasm,
+  key: DeviceKey,
+  invite: PairingInvite,
+): OfferTarget {
   return {
     deviceKey: invite.device_key,
     seal(forNewDevice, anchor, retained) {
@@ -267,6 +272,7 @@ async function startReshare(
 }
 
 /** D1 (also the recovery kit). Use the same operation IDs until the enrollment ends. */
+// oxlint-disable-next-line eslint/max-lines-per-function -- start, ticket, seal and contribution share one share handle
 export async function offerReshare(
   wasm: AccountWasm,
   db: DbSource,

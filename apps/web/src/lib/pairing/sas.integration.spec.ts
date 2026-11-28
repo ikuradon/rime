@@ -1,3 +1,4 @@
+/* oxlint-disable vitest/no-conditional-in-test, typescript/no-unsafe-type-assertion, eslint/max-lines-per-function, import/max-dependencies -- 実サーバとの結合の試験 */
 import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 import {
   RecipientEnrollment,
@@ -13,7 +14,15 @@ import {
 } from "../account/integration-support.ts";
 import { offerToRecipient } from "./offer.ts";
 import { newOwner } from "./integration-support.ts";
-import { beginD1, beginD2, bothComparing, emojiOf, newRecipient, published, until } from "./sas-support.ts";
+import {
+  beginD1,
+  beginD2,
+  bothComparing,
+  emojiOf,
+  newRecipient,
+  published,
+  until,
+} from "./sas-support.ts";
 
 let fixture: DeviceServer;
 beforeEach(async () => {
@@ -63,9 +72,9 @@ test.skipIf(!available)(
     expect(identity.accountId).toBe(owner.accountId);
     expect(identity.senderKey).toBe(owner.key.publicKey);
     const list = await devices(fixture.signed(owner.key));
-    expect(list.devices.find((device) => device.device_key === recipient.key.publicKey)?.state).toBe(
-      "active",
-    );
+    expect(
+      list.devices.find((device) => device.device_key === recipient.key.publicKey)?.state,
+    ).toBe("active");
     if (offer.kind === "started") await offer.finish();
     await until(() => d1.last()?.phase === "verified", "verified");
     await d1.trial.close("done");

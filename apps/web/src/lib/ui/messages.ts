@@ -32,7 +32,10 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
 function startRefused(error: PairingStartError): string {
   switch (error.code) {
     case "budget_exhausted": {
-      const at = error.retryAt === undefined ? "" : `（${new Date(error.retryAt).toLocaleString("ja-JP")} 以降）`;
+      const at =
+        error.retryAt === undefined
+          ? ""
+          : `（${new Date(error.retryAt).toLocaleString("ja-JP")} 以降）`;
       return `絵文字で照合する試行は、24 時間に 3 回までです。上限に達しました。しばらくしてからやり直してください${at}。`;
     }
     case "clock_rewound":
@@ -41,13 +44,15 @@ function startRefused(error: PairingStartError): string {
       return "この照合コードはすでに使われています。新しい端末で新しいコードを作ってください。";
     case "history_full":
     case "storage_failed":
-      return "このブラウザに試行の記録を残せないため、絵文字での照合を始められません。";
+      break;
   }
+  return "このブラウザに試行の記録を残せないため、絵文字での照合を始められません。";
 }
 
 const OFFER_STOPPED: Record<OfferStopped["reason"], string> = {
   pending: "相手の端末に、まだ片付いていない登録があります。しばらくしてからやり直してください。",
-  "record-missing": "相手の端末の状態をこの端末の記録と照らせませんでした。新しい端末で最初からやり直してください。",
+  "record-missing":
+    "相手の端末の状態をこの端末の記録と照らせませんでした。新しい端末で最初からやり直してください。",
   conflicting: "相手の端末の状態が想定と違います。新しい端末で最初からやり直してください。",
   revoked: "相手の端末はすでに失効しています。",
 };

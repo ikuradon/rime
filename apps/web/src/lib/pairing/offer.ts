@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-classes-per-file -- the two refusals are part of this module's contract
 import type { DeviceList, KeyPurpose } from "@rime/api-types";
 import {
   cancelEnrollment,
@@ -57,7 +58,7 @@ export function planOffer(list: DeviceList, k2: string, records: readonly StartR
   if (a.length === 1 && b.length === 1) return { kind: "complete" };
   if (a.length === 0 && b.length === 0) return { kind: "fresh" };
   const retained = a[0];
-  if (a.length !== 1 || b.length !== 0 || retained === undefined) {
+  if (a.length !== 1 || b.length > 0 || retained === undefined) {
     throw new OfferStopped("conflicting");
   }
   const known = records.find(
@@ -98,7 +99,14 @@ export async function settleStarts(
     // oxlint-disable-next-line eslint/no-await-in-loop
     await env.guard?.();
     const id = record.enrollmentId;
-    if (id !== null) {
+    if (id === null) {
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      const { server_time: serverNow } = await api.server();
+      const settled = record.lastTs + SKEW_SECONDS + ENROLLMENT_SECONDS;
+      if (serverNow <= settled) throw new OfferWaiting(settled);
+      // oxlint-disable-next-line eslint/no-await-in-loop
+      await requests.complete(record.startOp);
+    } else {
       try {
         // oxlint-disable-next-line eslint/no-await-in-loop
         await cancelEnrollment(api, id);
@@ -120,13 +128,6 @@ export async function settleStarts(
       await requests.complete(record.startOp);
       // oxlint-disable-next-line eslint/no-await-in-loop
       await deleteEnrollment(db, id);
-    } else {
-      // oxlint-disable-next-line eslint/no-await-in-loop
-      const { server_time: serverNow } = await api.server();
-      const settled = record.lastTs + SKEW_SECONDS + ENROLLMENT_SECONDS;
-      if (serverNow <= settled) throw new OfferWaiting(settled);
-      // oxlint-disable-next-line eslint/no-await-in-loop
-      await requests.complete(record.startOp);
     }
     // oxlint-disable-next-line eslint/no-await-in-loop
     await updateStartRecord(db, api.origin, k2, record.generation, record.purpose, (value) => ({
@@ -169,6 +170,7 @@ export async function offerToRecipient(env: OfferEnv, request: OfferRequest): Pr
   }
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- the start records, recording transport and hooks share one generation
 async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult> {
   const { wasm, db, api, source, trial } = env;
   const k2 = request.target.deviceKey;
@@ -198,10 +200,10 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
       const ts = /ts=(\d+)/u.exec(new Headers(init.headers).get("authorization") ?? "")?.[1];
       const body: unknown =
         init.body instanceof Uint8Array ? JSON.parse(new TextDecoder().decode(init.body)) : null;
+      const spec: unknown =
+        typeof body === "object" && body !== null && "spec" in body ? body.spec : undefined;
       const purpose =
-        typeof body === "object" && body !== null && "spec" in body
-          ? (body.spec as { purpose?: unknown }).purpose
-          : undefined;
+        typeof spec === "object" && spec !== null && "purpose" in spec ? spec.purpose : undefined;
       if (ts === undefined || (purpose !== "user" && purpose !== "signer")) {
         throw new Error("unrecorded start");
       }
@@ -214,9 +216,10 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
     }
     return inner(input, init);
   });
-  const operations = Object.fromEntries(
-    purposes.map((purpose) => [purpose, reshareOperation()]),
-  ) as Record<KeyPurpose, ReshareOperation>;
+  const operations: Record<KeyPurpose, ReshareOperation> = {
+    user: reshareOperation(),
+    signer: reshareOperation(),
+  };
   const start = (purpose: KeyPurpose) =>
     offerReshare(
       wasm,
@@ -249,8 +252,15 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
       },
     );
   const pairs: Partial<Record<KeyPurpose, ResharedPair>> = {};
-  const results = await Promise.all(purposes.map(async (purpose) => [purpose, await start(purpose)] as const));
-  for (const [purpose, pair] of results) pairs[purpose] = pair;
+  // Wait for both starts to settle even when one fails, so nothing keeps sending in the
+  // background after this call has reported its error.
+  const settled = await Promise.allSettled(
+    purposes.map(async (purpose) => [purpose, await start(purpose)] as const),
+  );
+  for (const result of settled) {
+    if (result.status === "rejected") throw result.reason;
+    pairs[result.value[0]] = result.value[1];
+  }
   return {
     kind: "started",
     recipientKey: k2,

@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- QR と SAS の二つの追加方式を一つの画面で選ぶ
   import { onMount } from "svelte";
   import { resolve } from "$app/paths";
   import type { RecipientEnrollment } from "../../lib/account/index.ts";
@@ -263,7 +264,8 @@
       view={sasView}
       remainingSeconds={sasRemaining}
       {busy}
-      onMatch={() => void sas?.driver.confirm().catch((cause: unknown) => (error = describeError(cause)))}
+      onMatch={() =>
+        void sas?.driver.confirm().catch((cause: unknown) => (error = describeError(cause)))}
       onDifferent={() => {
         sas?.driver.reject();
       }}

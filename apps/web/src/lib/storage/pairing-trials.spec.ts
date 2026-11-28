@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/no-await-in-loop, promise/always-return, vitest/require-to-throw-message -- 開始の順序を保つ試験 */
 import { expect, test } from "vite-plus/test";
 import { freshFactory, hex, tab } from "./test-support.ts";
 import {
@@ -28,11 +29,11 @@ const sas = (now: number, n: number, role: "d1" | "d2" = "d2") => ({
 
 async function rejection(promise: Promise<unknown>): Promise<PairingStartError> {
   const error: unknown = await promise.then(
-    () => undefined,
+    () => {},
     (cause: unknown) => cause,
   );
   expect(error).toBeInstanceOf(PairingStartError);
-  if (!(error instanceof PairingStartError)) throw new Error("unreachable");
+  if (!(error instanceof PairingStartError)) throw new TypeError("unreachable");
   return error;
 }
 
@@ -47,7 +48,10 @@ test("generations advance in one transaction and never repeat", async () => {
   // closing a stale generation leaves the newer one alone
   const third = await beginTrial(db, { origin, role: "d2", mode: "qr", deviceKey: key, now: 30 });
   await closeTrial(db, origin, "d2", 2, "late");
-  expect(await loadTrial(db, origin, "d2")).toMatchObject({ generation: third.generation, open: true });
+  expect(await loadTrial(db, origin, "d2")).toMatchObject({
+    generation: third.generation,
+    open: true,
+  });
   db.close();
 });
 
@@ -93,9 +97,7 @@ test("failure, cancellation and success all keep the slot spent, across reload a
   const other = tab(factory);
   expect((await rejection(beginTrial(other, sas(4000, 4)))).code).toBe("budget_exhausted");
   // changing mode, key or sid does not return slots
-  await rejection(
-    beginTrial(other, { ...sas(4000, 9), deviceKey: hex(8) }),
-  );
+  await rejection(beginTrial(other, { ...sas(4000, 9), deviceKey: hex(8) }));
   reloaded.close();
   other.close();
 });
@@ -179,8 +181,8 @@ test("start records are keyed by K2 and kept as first written", async () => {
     [1, "user", 200],
   ]);
   expect(listed[1]?.startOp).toBe(hex(11));
-  await expect(
-    updateStartRecord(db, origin, hex(2), 7, "user", (value) => value),
-  ).rejects.toThrow("missing start record");
+  await expect(updateStartRecord(db, origin, hex(2), 7, "user", (value) => value)).rejects.toThrow(
+    "missing start record",
+  );
   db.close();
 });

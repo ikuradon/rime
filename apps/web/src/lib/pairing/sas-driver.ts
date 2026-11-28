@@ -1,3 +1,4 @@
+// oxlint-disable eslint/no-await-in-loop, eslint/max-lines -- one polling loop owns the attempt from commitment to verification
 import type { PairingKind } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import type {
@@ -33,14 +34,20 @@ export type SasPhase =
   | "verified"
   | "aborted";
 
+/**
+ * Why an attempt ended. `cancelled`: this user said no or cancelled. `mismatch`: a verification,
+ * order or retransmission check failed. `expired`: the 10-minute local limit. `relay-closed`: the
+ * relay's mailbox ended or never existed. `closed`: this tab's generation closed (switch, cancel
+ * elsewhere, reload).
+ */
 export type AbortReason =
-  | "cancelled" // this user said no or cancelled
+  | "cancelled"
   | "peer-cancelled"
-  | "mismatch" // a verification, order or retransmission check failed
-  | "expired" // the 10-minute local limit
-  | "relay-closed" // the relay's mailbox ended or never existed
+  | "mismatch"
+  | "expired"
+  | "relay-closed"
   | "relay-rejected"
-  | "closed"; // this tab's generation closed (switch, cancel elsewhere, reload)
+  | "closed";
 
 export interface SasView {
   phase: SasPhase;
@@ -189,7 +196,7 @@ export class SasDriver {
     this.phase = "waiting-mac";
     this.emit();
     this.tryFinish();
-    await this.flush().catch(() => undefined);
+    await this.flush().catch(() => {});
   }
 
   /** The user says they do not match. */
@@ -285,7 +292,8 @@ export class SasDriver {
   private process(messages: RelayMessage[]): void {
     const peer = PEER[this.options.role];
     for (const message of messages) {
-      if (message.role !== peer || this.outcome !== undefined || this.attempt === undefined) continue;
+      if (message.role !== peer || this.outcome !== undefined || this.attempt === undefined)
+        continue;
       if (message.kind === "cancel") {
         this.abort("peer-cancelled");
         return;
@@ -313,7 +321,8 @@ export class SasDriver {
     try {
       this.emoji = shownEmoji(this.attempt.emojiIndices());
     } catch {
-      return; // the peer's opening has not been verified yet
+      // The peer's opening has not been verified yet.
+      return;
     }
     this.phase = "comparing";
     this.emit();
@@ -366,7 +375,7 @@ export class SasDriver {
     this.finish({ ok: false, reason });
     if (notify) {
       // Best effort: nothing else depends on this arriving.
-      void this.options.relay.post("cancel", new Uint8Array()).catch(() => undefined);
+      this.options.relay.post("cancel", new Uint8Array()).catch(() => {});
     }
   }
 
@@ -376,27 +385,24 @@ export class SasDriver {
       this.abort("mismatch");
       return undefined;
     }
-    switch (error.code) {
-      case "rate_limited":
-        return Math.min(Math.max(error.retry_after_ms ?? delay, POLL_MS), 60_000);
-      case "network":
-      case "unavailable":
-      case "internal":
-      case "invalid_response":
-        return Math.min(delay * 2, MAX_BACKOFF_MS);
-      case "not_found":
-        if (this.outcome === undefined) this.abort("relay-closed");
-        return undefined;
-      case "conflict":
-        // The other device may have cancelled; the next read shows it. A second conflict ends it.
-        this.conflicts += 1;
-        if (this.conflicts < 2) return POLL_MS;
-        this.abort("relay-rejected");
-        return undefined;
-      default:
-        if (this.outcome === undefined) this.abort("relay-rejected");
-        return undefined;
+    const code = error.code;
+    if (code === "rate_limited") {
+      return Math.min(Math.max(error.retry_after_ms ?? delay, POLL_MS), 60_000);
     }
+    if (["network", "unavailable", "internal", "invalid_response"].includes(code)) {
+      return Math.min(delay * 2, MAX_BACKOFF_MS);
+    }
+    if (code === "conflict") {
+      // The other device may have cancelled; the next read shows it. A second conflict ends it.
+      this.conflicts += 1;
+      if (this.conflicts < 2) return POLL_MS;
+      this.abort("relay-rejected");
+      return undefined;
+    }
+    // not_found: the mailbox ended or was never ours. Anything else: the relay refused us.
+    if (this.outcome === undefined)
+      this.abort(code === "not_found" ? "relay-closed" : "relay-rejected");
+    return undefined;
   }
 }
 

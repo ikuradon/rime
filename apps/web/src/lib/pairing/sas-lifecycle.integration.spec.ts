@@ -1,3 +1,4 @@
+/* oxlint-disable vitest/no-conditional-in-test, typescript/no-unsafe-type-assertion, eslint/max-lines, eslint/max-lines-per-function, import/max-dependencies, eslint/no-await-in-loop -- 実サーバとの結合の試験。状態ごとの手順を一つずつ並べる */
 import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 import {
   RecipientEnrollment,
@@ -122,7 +123,12 @@ test.skipIf(!available)(
           trial: d1.trial,
         },
         {
-          target: { deviceKey: recipient.key.publicKey, seal: () => { throw new ApiFailure("invalid_request"); } },
+          target: {
+            deviceKey: recipient.key.publicKey,
+            seal: () => {
+              throw new ApiFailure("invalid_request");
+            },
+          },
           name: "Old",
         },
       ),
@@ -134,7 +140,6 @@ test.skipIf(!available)(
 );
 
 // ---- A saved, then interrupted: B-only retry (architecture 4.5.3) ----
-
 
 async function verify(
   d1: Awaited<ReturnType<typeof beginD1>>,
@@ -187,7 +192,13 @@ test.skipIf(!available)(
     expect(starts(d1Tap.seen)).toHaveLength(2);
 
     // reload: D2 learns its A is still active and keeps it; the pending B is cancelled
-    const state = await restartPairingState(fixture.wasm, recipient.profile.db, api2, recipient.key, true);
+    const state = await restartPairingState(
+      fixture.wasm,
+      recipient.profile.db,
+      api2,
+      recipient.key,
+      true,
+    );
     if (state.status !== "pairing" || state.pin === undefined) throw new Error("expected a kept A");
     const pin = await retainedPin(fixture.wasm, recipient.profile.db, recipient.key, state.pin);
     const d2b = await beginD2(fixture, recipient, undefined, pin);
@@ -200,7 +211,9 @@ test.skipIf(!available)(
     });
     expect(retry).toMatchObject({ kind: "started", purposes: ["signer"] });
     // two starts before, one more now (signer): D1 never posts another A
-    const all = starts(d1Tap.seen).map((request) => JSON.parse(request.body ?? "{}").spec.purpose);
+    const all = starts(d1Tap.seen).map(
+      (request) => (JSON.parse(request.body ?? "{}") as { spec: { purpose: string } }).spec.purpose,
+    );
     expect(all.filter((purpose: string) => purpose === "user")).toHaveLength(1);
     expect(all.filter((purpose: string) => purpose === "signer")).toHaveLength(2);
     const attempt = RecipientEnrollment.fromSas(
@@ -214,15 +227,19 @@ test.skipIf(!available)(
     const done = await attempt.finishBrowser();
     expect(done.user.pairId).toBe(state.pin.user.pairId);
     const list = await devices(fixture.signed(d1Owner.key));
-    expect(list.devices.find((device) => device.device_key === recipient.key.publicKey)?.state).toBe(
-      "active",
-    );
+    expect(
+      list.devices.find((device) => device.device_key === recipient.key.publicKey)?.state,
+    ).toBe("active");
     attempt.free();
     await d1b.trial.close("done");
     await d2b.trial.close("done");
     // the retained identity is cleared once B is confirmed and the device is active
     expect(
-      await loadPairingIdentity(recipient.profile.db, fixture.publicOrigin, recipient.key.publicKey),
+      await loadPairingIdentity(
+        recipient.profile.db,
+        fixture.publicOrigin,
+        recipient.key.publicKey,
+      ),
     ).toBeUndefined();
   },
   40_000,
@@ -247,15 +264,34 @@ test.skipIf(!available)(
       },
       { target: sasTarget(o1.handle as SasSource), name: "X", until: o1.enrollment },
     );
-    const half = RecipientEnrollment.fromSas(fixture.wasm, recipient.profile.db, api2, recipient.key, o2.handle as SasRecipient, { until: o2.enrollment });
+    const half = RecipientEnrollment.fromSas(
+      fixture.wasm,
+      recipient.profile.db,
+      api2,
+      recipient.key,
+      o2.handle as SasRecipient,
+      { until: o2.enrollment },
+    );
     await half.confirmBrowser("user");
     half.free();
     await d1.trial.close("x");
     await d2.trial.close("x");
-    const state = await restartPairingState(fixture.wasm, recipient.profile.db, api2, recipient.key, true);
+    const state = await restartPairingState(
+      fixture.wasm,
+      recipient.profile.db,
+      api2,
+      recipient.key,
+      true,
+    );
     if (state.status !== "pairing" || state.pin === undefined) throw new Error("expected a kept A");
     // a QR session pinned to A, and D1 (wrongly) sends an ordinary B box
-    const pinned = await RecipientEnrollment.withPin(fixture.wasm, recipient.profile.db, api2, recipient.key, state.pin);
+    const pinned = await RecipientEnrollment.withPin(
+      fixture.wasm,
+      recipient.profile.db,
+      api2,
+      recipient.key,
+      state.pin,
+    );
     await offerReshare(
       fixture.wasm,
       d1Owner.profile.db,
@@ -282,12 +318,13 @@ test.skipIf(!available)(
     const d1 = await beginD1(fixture, d1Owner, await published(d2));
     const { o1 } = await verify(d1, d2);
     // every start reaches the server but its answer is lost: the enrollment ID stays unknown
-    const lost = tapFetch(async (request, send) => {
-      if (request.method === "POST" && request.path === "/v1/enrollments") {
-        await send();
-        throw new TypeError("answer lost");
+    const lost = tapFetch((request, send) => {
+      if (request.method !== "POST" || request.path !== "/v1/enrollments") {
+        return Promise.resolve(null);
       }
-      return undefined;
+      return send().then(() => {
+        throw new TypeError("answer lost");
+      });
     });
     const env = (trial: typeof d1.trial, fetcher: typeof fetch) => ({
       wasm: fixture.wasm,
@@ -305,14 +342,23 @@ test.skipIf(!available)(
     ).rejects.toBeDefined();
     const sent = starts(lost.seen);
     expect(sent.length).toBeGreaterThanOrEqual(2);
-    const records = await listStartRecords(d1Owner.profile.db, fixture.publicOrigin, recipient.key.publicKey);
+    const records = await listStartRecords(
+      d1Owner.profile.db,
+      fixture.publicOrigin,
+      recipient.key.publicKey,
+    );
     expect(records.every((record) => !record.resolved && record.enrollmentId === null)).toBe(true);
-    // the durable record holds at least the largest ts that was actually signed and sent
+    // for each purpose the durable record holds at least the largest ts actually signed and sent
     for (const record of records) {
       const sentTs = sent
-        .map((request) => Number(/ts=(\d+)/u.exec(request.authorization ?? "")?.[1]))
-        .filter((ts) => ts > 0);
-      expect(record.lastTs).toBeGreaterThanOrEqual(Math.max(...sentTs));
+        .filter(
+          (request) =>
+            (JSON.parse(request.body ?? "{}") as { spec: { purpose: string } }).spec.purpose ===
+            record.purpose,
+        )
+        .map((request) => Number(/ts=(\d+)/u.exec(request.authorization ?? "")?.[1]));
+      expect(sentTs.length).toBeGreaterThanOrEqual(2);
+      expect(record.lastTs).toBe(Math.max(...sentTs));
     }
     await d1.trial.close("closed");
     await d2.trial.close("closed");
@@ -353,7 +399,9 @@ test.skipIf(!available)(
         key: recipient.key,
         trial,
         clocks: recipient.profile.clocks,
-        onView: (view) => views.push(view),
+        onView: (view) => {
+          views.push(view);
+        },
       });
       return { trial, driver, views };
     };
@@ -367,7 +415,10 @@ test.skipIf(!available)(
     }
     await expect(start()).rejects.toMatchObject({ code: "budget_exhausted" });
     // After a reload (a new connection to the same database and a fresh lock manager):
-    const reloaded = { ...recipient, profile: { ...recipient.profile, db: tab(recipient.profile.factory) } };
+    const reloaded = {
+      ...recipient,
+      profile: { ...recipient.profile, db: tab(recipient.profile.factory) },
+    };
     reloaded.profile.env = () => ({
       db: reloaded.profile.db,
       origin: fixture.publicOrigin,
@@ -377,7 +428,7 @@ test.skipIf(!available)(
     await expect(
       Trial.acquire(reloaded.profile.env(), "d2", recipient.key.publicKey).then(async (trial) => {
         try {
-          await startRecipientSas({
+          return await startRecipientSas({
             wasm: fixture.wasm,
             api: fixture.signed(recipient.key, watch.fetcher),
             key: recipient.key,
@@ -405,23 +456,30 @@ test.skipIf(!available)(
   },
 );
 
-test.skipIf(!available)("only one tab owns a trial; a second tab is told and nothing changes", async () => {
-  const d1Owner = await owner();
-  const one = await Trial.acquire(d1Owner.profile.env(), "d1", d1Owner.key.publicKey);
-  await one.begin("qr");
-  await expect(
-    Trial.acquire(d1Owner.profile.env(), "d1", d1Owner.key.publicKey),
-  ).rejects.toMatchObject({ reason: "busy" });
-  await one.guard();
-  await one.close("done");
-  const two = await Trial.acquire(d1Owner.profile.env(), "d1", d1Owner.key.publicKey);
-  await two.begin("qr");
-  // the first tab's old generation can no longer act
-  await expect(one.guard()).rejects.toBeInstanceOf(TrialClosed);
-  expect(two.generation).toBe(2);
-  await two.close("done");
-  // without Web Locks nothing starts
-  await expect(
-    Trial.acquire({ ...d1Owner.profile.env(), locks: { request: undefined as never } }, "d1", d1Owner.key.publicKey),
-  ).rejects.toBeDefined();
-});
+test.skipIf(!available)(
+  "only one tab owns a trial; a second tab is told and nothing changes",
+  async () => {
+    const d1Owner = await owner();
+    const one = await Trial.acquire(d1Owner.profile.env(), "d1", d1Owner.key.publicKey);
+    await one.begin("qr");
+    await expect(
+      Trial.acquire(d1Owner.profile.env(), "d1", d1Owner.key.publicKey),
+    ).rejects.toMatchObject({ reason: "busy" });
+    await one.guard();
+    await one.close("done");
+    const two = await Trial.acquire(d1Owner.profile.env(), "d1", d1Owner.key.publicKey);
+    await two.begin("qr");
+    // the first tab's old generation can no longer act
+    await expect(one.guard()).rejects.toBeInstanceOf(TrialClosed);
+    expect(two.generation).toBe(2);
+    await two.close("done");
+    // without Web Locks nothing starts
+    await expect(
+      Trial.acquire(
+        { ...d1Owner.profile.env(), locks: { request: undefined as never } },
+        "d1",
+        d1Owner.key.publicKey,
+      ),
+    ).rejects.toBeDefined();
+  },
+);

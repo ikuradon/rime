@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- both pairing roles and both modes meet in one flow module
 import type { DeviceKind } from "@rime/api-types";
 import {
   finishReshare,
@@ -270,7 +271,7 @@ function added(account: Account, trial: Trial, result: OfferResult): AddedDevice
       await trial.close(reason);
       if (result.kind === "started") {
         await settleStarts({ api: account.api, db: account.rt.db }, result.recipientKey).catch(
-          () => undefined,
+          () => {},
         );
       }
     },
@@ -290,11 +291,7 @@ export async function startSasAdding(
 ): Promise<SasAdding> {
   const { rt, api, key, accountId } = account;
   const trial = await Trial.acquire(trialEnv(rt, api.origin), "d1", key.publicKey);
-  const driver = await joinSourceSas(
-    { wasm: rt.wasm, api, key, trial, onView },
-    sid,
-    accountId,
-  );
+  const driver = await joinSourceSas({ wasm: rt.wasm, api, key, trial, onView }, sid, accountId);
   trial.onClose(() => {
     driver.stop();
   });
@@ -324,6 +321,9 @@ export async function addAfterSas(
 }
 
 /** 保存済みの識別（A の pin）。画面が B のやり直しを案内するのに使う。 */
-export function retainedIdentity(rt: Runtime, key: DeviceKey): Promise<PairingIdentity | undefined> {
+export function retainedIdentity(
+  rt: Runtime,
+  key: DeviceKey,
+): Promise<PairingIdentity | undefined> {
   return loadPairingIdentity(rt.db, rt.origin, key.publicKey);
 }

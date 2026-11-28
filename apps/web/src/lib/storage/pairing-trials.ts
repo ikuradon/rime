@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines, eslint/max-lines-per-function -- trials, budget, sid history and start records share one transaction discipline
 import { commit, onSuccess, transact, type DbSource } from "./db.ts";
 import { STORES } from "./schema.ts";
 
@@ -130,10 +131,7 @@ function planSas(
   if (!Number.isFinite(now) || now < newest) throw new PairingStartError("clock_rewound");
   const live = previous.starts.filter((start) => now - start < SAS_START_WINDOW_MS);
   if (live.length >= SAS_START_LIMIT) {
-    throw new PairingStartError(
-      "budget_exhausted",
-      Math.min(...live) + SAS_START_WINDOW_MS,
-    );
+    throw new PairingStartError("budget_exhausted", Math.min(...live) + SAS_START_WINDOW_MS);
   }
   const used = sids ?? [];
   if (used.includes(sid)) throw new PairingStartError("sid_reused");
@@ -240,9 +238,8 @@ export function loadTrial(
     undefined,
     (tx, done, fail) => {
       onSuccess(tx.objectStore(STORES.meta).get(trialKey(origin, role)), (value) => {
-        if (value === undefined) done(undefined);
-        else if (isTrial(value)) done(value);
-        else fail(new Error("invalid pairing trial"));
+        if (isTrial(value)) done(value);
+        else if (value !== undefined) fail(new Error("invalid pairing trial"));
       });
     },
   );
@@ -283,9 +280,8 @@ export function loadSasBudget(
     undefined,
     (tx, done, fail) => {
       onSuccess(tx.objectStore(STORES.meta).get(budgetKey(origin, role)), (value) => {
-        if (value === undefined) done(undefined);
-        else if (isBudget(value)) done(value);
-        else fail(new Error("invalid sas budget"));
+        if (isBudget(value)) done(value);
+        else if (value !== undefined) fail(new Error("invalid sas budget"));
       });
     },
   );

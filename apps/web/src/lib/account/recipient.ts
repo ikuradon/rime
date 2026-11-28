@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- one recipient class owns both invite and SAS handoff paths
 import type { KeyPurpose, PendingEnrollment } from "@rime/api-types";
 import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
 import {

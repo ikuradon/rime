@@ -1,3 +1,4 @@
+/* oxlint-disable vitest/no-conditional-in-test, typescript/no-unsafe-type-assertion, eslint/max-lines-per-function, eslint/max-lines, import/max-dependencies -- 実サーバとの結合の試験。負の試験を一つずつ並べる */
 import { afterEach, beforeEach, expect, test } from "vite-plus/test";
 import {
   RecipientEnrollment,
@@ -52,34 +53,37 @@ function rewriteMessages(edit: (messages: Record<string, unknown>[]) => void): t
   }).fetcher;
 }
 
-test.skipIf(!available)("a changed opening is a mismatch: both sides end, nothing is reused", async () => {
-  const d1Owner = await owner();
-  const recipient = newRecipient(fixture);
-  const d2 = await beginD2(fixture, recipient);
-  const sid = await published(d2);
-  const d1Tap = tap();
-  const d1 = await beginD1(
-    fixture,
-    d1Owner,
-    sid,
-    rewriteMessages((messages) => {
-      for (const entry of messages) {
-        const message = entry["message"] as { kind: string; value: string };
-        if (message.kind === "open2") message.value = flipFirstChar(message.value);
-      }
-    }),
-  );
-  void d1Tap;
-  const [o1, o2] = await Promise.all([d1.driver.result(), d2.driver.result()]);
-  expect(o1).toEqual({ ok: false, reason: "mismatch" });
-  expect(o2).toEqual({ ok: false, reason: "peer-cancelled" });
-  expect(d1.last()?.emoji).toBeUndefined();
-  // after the abort the same driver does nothing more, even if asked to confirm
-  await d1.driver.confirm();
-  expect(d1.last()?.phase).toBe("aborted");
-  await d1.trial.close("done");
-  await d2.trial.close("done");
-});
+test.skipIf(!available)(
+  "a changed opening is a mismatch: both sides end, nothing is reused",
+  async () => {
+    const d1Owner = await owner();
+    const recipient = newRecipient(fixture);
+    const d2 = await beginD2(fixture, recipient);
+    const sid = await published(d2);
+    const d1Tap = tap();
+    const d1 = await beginD1(
+      fixture,
+      d1Owner,
+      sid,
+      rewriteMessages((messages) => {
+        for (const entry of messages) {
+          const message = entry["message"] as { kind: string; value: string };
+          if (message.kind === "open2") message.value = flipFirstChar(message.value);
+        }
+      }),
+    );
+    void d1Tap;
+    const [o1, o2] = await Promise.all([d1.driver.result(), d2.driver.result()]);
+    expect(o1).toEqual({ ok: false, reason: "mismatch" });
+    expect(o2).toEqual({ ok: false, reason: "peer-cancelled" });
+    expect(d1.last()?.emoji).toBeUndefined();
+    // after the abort the same driver does nothing more, even if asked to confirm
+    await d1.driver.confirm();
+    expect(d1.last()?.phase).toBe("aborted");
+    await d1.trial.close("done");
+    await d2.trial.close("done");
+  },
+);
 
 test.skipIf(!available)("a message out of order closes the attempt", async () => {
   const d1Owner = await owner();
@@ -117,7 +121,9 @@ test.skipIf(!available)(
     await d1.driver.confirm();
     // D1's MAC is on the relay but D2 has not said anything: D2 stays comparing, unverified
     await until(() => posted(d1Tap.seen, "confirm1").length > 0, "D1's confirmation");
-    await new Promise((done) => setTimeout(done, 100));
+    await new Promise<void>((done) => {
+      setTimeout(done, 100);
+    });
     expect(d2.last()?.phase).toBe("comparing");
     d2.driver.reject();
     expect(await d2.driver.result()).toEqual({ ok: false, reason: "cancelled" });
@@ -134,13 +140,12 @@ test.skipIf(!available)(
     const d1Owner = await owner();
     const recipient = newRecipient(fixture);
     let lost = false;
-    const d2Tap = tap(async (request, send) => {
-      if (!lost && posted([request], "confirm2").length === 1) {
-        lost = true;
-        await send();
+    const d2Tap = tap((request, send) => {
+      if (lost || posted([request], "confirm2").length !== 1) return Promise.resolve(null);
+      lost = true;
+      return send().then(() => {
         throw new TypeError("reply lost after commit");
-      }
-      return undefined;
+      });
     });
     const d2 = await beginD2(fixture, recipient, d2Tap.fetcher);
     const d1 = await beginD1(fixture, d1Owner, await published(d2));
@@ -168,9 +173,7 @@ test.skipIf(!available)(
       fixture,
       recipient,
       tap((request) =>
-        posted([request], "confirm2").length === 1
-          ? Promise.reject(new TypeError("cut"))
-          : undefined,
+        posted([request], "confirm2").length === 1 ? Promise.reject(new TypeError("cut")) : null,
       ).fetcher,
     );
     const d1 = await beginD1(fixture, d1Owner, await published(d2), d1Tap.fetcher);
@@ -268,4 +271,3 @@ test.skipIf(!available)(
     await d2.trial.close("done");
   },
 );
-

@@ -1,3 +1,4 @@
+/* oxlint-disable typescript/no-unsafe-type-assertion, eslint/no-inline-comments, eslint/max-lines-per-function -- 偽の device-flow で画面を動かす */
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { SAS_EMOJI } from "../../lib/pairing/emoji-table.ts";
@@ -47,7 +48,7 @@ function driver() {
     reject: vi.fn<() => void>(),
     stop: vi.fn<() => void>(),
     remainingMs: () => 540_000,
-    result: () => new Promise<never>(() => undefined),
+    result: () => new Promise<never>(() => {}),
   };
 }
 
@@ -89,7 +90,9 @@ test("a code of the wrong shape is refused before anything is recorded or sent",
   expect((await screen.findByRole("alert")).textContent).toContain("32 桁");
   expect(mocks.startSasAdding).not.toHaveBeenCalled();
   // upper case and spaces are not normalized into a different sid either
-  await fireEvent.input(screen.getByLabelText("照合コード"), { target: { value: SID.toUpperCase() } });
+  await fireEvent.input(screen.getByLabelText("照合コード"), {
+    target: { value: SID.toUpperCase() },
+  });
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
   expect(mocks.startSasAdding).not.toHaveBeenCalled();
 });
@@ -126,7 +129,12 @@ test("'different' stops the attempt and 'same' confirms exactly once", async () 
 });
 
 test("cancelling closes the generation first", async () => {
-  const { trial } = await begin({ phase: "waiting", sid: SID, emoji: undefined, reason: undefined });
+  const { trial } = await begin({
+    phase: "waiting",
+    sid: SID,
+    emoji: undefined,
+    reason: undefined,
+  });
   await fireEvent.click(await screen.findByRole("button", { name: "中止する" }));
   await waitFor(() => {
     expect(trial.close).toHaveBeenCalledWith("cancelled");
@@ -140,7 +148,9 @@ test("an ended attempt shows why in plain words", async () => {
 
 test("a start the storage refuses (budget) shows the limit and starts nothing else", async () => {
   const { PairingStartError } = await import("../../lib/storage/index.ts");
-  mocks.startSasAdding.mockRejectedValue(new PairingStartError("budget_exhausted", Date.now() + 3600_000));
+  mocks.startSasAdding.mockRejectedValue(
+    new PairingStartError("budget_exhausted", Date.now() + 3600_000),
+  );
   render(Page);
   await fireEvent.input(screen.getByLabelText("照合コード"), { target: { value: SID } });
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));

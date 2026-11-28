@@ -71,7 +71,11 @@ export class PairingRelay {
 
   /** D2: PUT commit2. */
   async create(commit2: Uint8Array): Promise<void> {
-    await this.api.request<undefined>("PUT", `/v1/pairings/${this.sid}`, relayBody("commit2", commit2));
+    await this.api.request<undefined>(
+      "PUT",
+      `/v1/pairings/${this.sid}`,
+      relayBody("commit2", commit2),
+    );
   }
 
   async post(kind: PairingKind, value: Uint8Array): Promise<void> {
@@ -83,8 +87,6 @@ export class PairingRelay {
   }
 
   async read(): Promise<RelayView> {
-    return relayView(
-      await this.api.request<unknown>("GET", `/v1/pairings/${this.sid}/messages`),
-    );
+    return relayView(await this.api.request<unknown>("GET", `/v1/pairings/${this.sid}/messages`));
   }
 }

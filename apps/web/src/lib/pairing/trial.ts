@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-classes-per-file -- the trial and the error its guard throws belong together
 import {
   beginTrial,
   closeTrial,

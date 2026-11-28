@@ -1,4 +1,6 @@
-import { SasDriver, type SasView } from "./sas-driver.ts";
+/* oxlint-disable eslint/no-promise-executor-return, typescript/no-unsafe-type-assertion, import/max-dependencies -- 試験の環境（二つの端末を一つのプロセスでつなぐ） */
+import type { SasDriver } from "./sas-driver.ts";
+import { type SasView } from "./sas-driver.ts";
 import { joinSourceSas, startRecipientSas } from "./sas-start.ts";
 import { Trial } from "./trial.ts";
 import type { DeviceKey, PairingPin } from "../account/index.ts";
@@ -10,7 +12,9 @@ export async function until(check: () => boolean, what: string, timeoutMs = 8000
   while (!check()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
     // oxlint-disable-next-line eslint/no-await-in-loop
-    await new Promise((done) => setTimeout(done, 5));
+    await new Promise<void>((done) => {
+      setTimeout(done, 5);
+    });
   }
 }
 
@@ -21,7 +25,7 @@ export interface Side {
   last(): SasView | undefined;
 }
 
-function side(trial: Trial, driver: SasDriver, views: SasView[]): Side {
+function sideOf(trial: Trial, driver: SasDriver, views: SasView[]): Side {
   return { trial, driver, views, last: () => views.at(-1) };
 }
 
@@ -56,10 +60,12 @@ export async function beginD2(
     clocks: profile.clocks,
     sleep: fastSleep,
     ...(pin === undefined ? {} : { pin }),
-    onView: (view) => views.push(view),
+    onView: (view) => {
+      views.push(view);
+    },
   });
   driver.start();
-  return side(trial, driver, views);
+  return sideOf(trial, driver, views);
 }
 
 export async function beginD1(
@@ -78,13 +84,15 @@ export async function beginD1(
       trial,
       clocks: owner.profile.clocks,
       sleep: fastSleep,
-      onView: (view) => views.push(view),
+      onView: (view) => {
+        views.push(view);
+      },
     },
     sid,
     owner.accountId,
   );
   driver.start();
-  return side(trial, driver, views);
+  return sideOf(trial, driver, views);
 }
 
 export function sidOf(d2: Side): string {
@@ -129,10 +137,7 @@ export interface Tap {
 
 /** A fetch that records every request and lets a test replace or fail some of them. */
 export function tap(
-  handler?: (
-    request: Seen,
-    send: () => Promise<Response>,
-  ) => Promise<Response | undefined> | undefined,
+  handler?: (request: Seen, send: () => Promise<Response>) => Promise<Response | null> | null,
 ): Tap {
   const seen: Seen[] = [];
   const fetcher: typeof fetch = async (input, init) => {

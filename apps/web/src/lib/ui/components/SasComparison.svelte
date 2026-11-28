@@ -42,8 +42,9 @@
   {:else if view.phase === "waiting" && view.emoji === undefined}
     {#if role === "d2"}
       <p>
-        すでに Rime を使っている端末の「端末」のページで、次の照合コードを入力してください。このコードは
-        10 分で使えなくなります。
+        すでに Rime
+        を使っている端末の「端末」のページで、次の照合コードを入力してください。このコードは 10
+        分で使えなくなります。
       </p>
       <CopyBox label="照合コード" value={view.sid} />
     {/if}
@@ -72,9 +73,7 @@
         </button>
       </div>
     {:else}
-      <p role="status">
-        この端末では「同じ」を選びました。相手の端末の確認を待っています…
-      </p>
+      <p role="status">この端末では「同じ」を選びました。相手の端末の確認を待っています…</p>
       <div class="actions">
         <button type="button" class="danger" disabled={busy} onclick={onCancel}>中止する</button>
       </div>

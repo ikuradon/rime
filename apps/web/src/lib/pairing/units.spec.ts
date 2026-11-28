@@ -1,3 +1,4 @@
+/* oxlint-disable vitest/no-conditional-in-test, typescript/no-unsafe-type-assertion, eslint/max-lines-per-function, vitest/require-to-throw-message, import/max-dependencies -- 小さな部品の試験 */
 import { expect, test, vi } from "vite-plus/test";
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
@@ -17,7 +18,7 @@ test("the emoji table is the Matrix v1.13 table: 64 entries, in order, with name
   expect(SAS_EMOJI[4]?.name).toBe("Unicorn");
   expect(SAS_EMOJI[29]?.name).toBe("Heart");
   expect(SAS_EMOJI[36]?.name).toBe("Thumbs Up");
-  expect(SAS_EMOJI[63]).toMatchObject({ name: "Pin", emoji: "\u{1f4cc}" });
+  expect(SAS_EMOJI[63]).toMatchObject({ name: "Pin", emoji: "\u{1F4CC}" });
   expect(new Set(SAS_EMOJI.map((entry) => entry.emoji)).size).toBe(64);
   expect(new Set(SAS_EMOJI.map((entry) => entry.name)).size).toBe(64);
 });
@@ -66,7 +67,8 @@ test("the exclusive lock is taken once, released on demand, and absent locks mea
   });
   const again = await acquirePairingLock("https://rime.example", locksOf(locks));
   again.release();
-  await expect(acquirePairingLock("https://rime.example", undefined)).rejects.toBeInstanceOf(
+  const none = new Map<string, Pick<LockManager, "request">>().get("none");
+  await expect(acquirePairingLock("https://rime.example", none)).rejects.toBeInstanceOf(
     PairingLockError,
   );
 });
@@ -77,8 +79,10 @@ test("relay answers are validated before anything is processed", () => {
     messages: [{ role: "d2", message: { kind: "commit2", value: "AAAA" } }],
   });
   expect(good.messages[0]).toMatchObject({ role: "d2", kind: "commit2" });
-  expect(relayView({ expires_at: 1, messages: [{ role: "d1", message: { kind: "cancel", value: "" } }] })
-    .messages[0]?.value).toHaveLength(0);
+  expect(
+    relayView({ expires_at: 1, messages: [{ role: "d1", message: { kind: "cancel", value: "" } }] })
+      .messages[0]?.value,
+  ).toHaveLength(0);
   for (const bad of [
     null,
     { expires_at: "1", messages: [] },
@@ -91,7 +95,10 @@ test("relay answers are validated before anything is processed", () => {
   ]) {
     expect(() => relayView(bad)).toThrow(ApiFailure);
   }
-  expect(relayBody("commit1", Uint8Array.from([251, 255]))).toEqual({ kind: "commit1", value: "-_8" });
+  expect(relayBody("commit1", Uint8Array.from([251, 255]))).toEqual({
+    kind: "commit1",
+    value: "-_8",
+  });
   expect(relayBody("cancel", new Uint8Array())).toEqual({ kind: "cancel", value: "" });
 });
 
@@ -155,9 +162,9 @@ test("the 4.5.3 table: fresh, B-only, complete, and the stops", () => {
   expect(() => planOffer(listOf([{ pairs: [a] }]), k2, [])).toThrow(OfferStopped);
   // a B without an A, a pending pair, or a revoked device
   expect(() => planOffer(listOf([{ pairs: [b] }]), k2, [])).toThrow(OfferStopped);
-  expect(() =>
-    planOffer(listOf([{ pairs: [pair("signer", "pending", "b2")] }]), k2, []),
-  ).toThrow(OfferStopped);
+  expect(() => planOffer(listOf([{ pairs: [pair("signer", "pending", "b2")] }]), k2, [])).toThrow(
+    OfferStopped,
+  );
   expect(() => planOffer(listOf([{ state: "revoked" }]), k2, [])).toThrow(OfferStopped);
 });
 
@@ -185,8 +192,8 @@ test("polling stays well under the relay limit: each device reads about once per
     const driver = new SasDriver({
       role: "d2",
       sid: relay.sid,
-      attempt: { free: () => undefined } as never,
-      first: { kind: "commit2", value: new Uint8Array(32), free: () => undefined } as never,
+      attempt: { free: () => {} } as never,
+      first: { kind: "commit2", value: new Uint8Array(32), free: () => {} } as never,
       relay: relay as never,
       deadline: new Deadline(COMPARISON_MS),
       guard: () => Promise.resolve(),

@@ -1,5 +1,11 @@
+/* oxlint-disable typescript/no-unsafe-type-assertion, eslint/max-classes-per-file, import/max-dependencies -- 試験の環境（偽のロックと時計） */
 import { opId } from "../api/index.ts";
-import { createAccount, storedSource, type DeviceKey, type ReshareSource } from "../account/index.ts";
+import {
+  createAccount,
+  storedSource,
+  type DeviceKey,
+  type ReshareSource,
+} from "../account/index.ts";
 import { initial, type DeviceServer } from "../account/integration-support.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import type { Connection } from "../storage/index.ts";
@@ -13,7 +19,7 @@ export class FakeLocks {
   request(
     name: string,
     options: LockOptions,
-    callback: (lock: Lock | null) => Promise<unknown> | unknown,
+    callback: (lock: Lock | null) => Promise<unknown>,
   ): Promise<unknown> {
     if (this.held.has(name)) {
       if (options.ifAvailable === true) return Promise.resolve(callback(null));
@@ -98,7 +104,14 @@ export async function newOwner(server: DeviceServer, index: number): Promise<Own
   const profile = newProfile(server.publicOrigin);
   const key = wasm.DeviceKey.generate();
   const api = signed(key);
-  const accountId = await createAccount(profile.db, api, key, opId(), "Owner", server.invite(index));
+  const accountId = await createAccount(
+    profile.db,
+    api,
+    key,
+    opId(),
+    "Owner",
+    server.invite(index),
+  );
   await initial(server, key, profile.db, accountId);
   const anchor = wasm.TrustAnchor.first(accountId, key.publicKey);
   const source = storedSource(wasm, profile.db, key, accountId, anchor.toBytes());
