@@ -602,7 +602,7 @@ fn restoring_older_main_without_transfer_receipt_keeps_both_sides_closed() {
     scenario.files.restore();
     let mut db = scenario.files.open();
     assert!(db.in_safe_mode());
-    assert!(db.confirm_restore().unwrap());
+    assert!(db.confirm_restore(AT).unwrap());
     for subject in [ACCOUNT, NEW_ACCOUNT] {
       assert!(
         db.scopes_closed(&[Scope {

@@ -1,0 +1,7 @@
+{
+  "kind": "gap",
+  "from_seq": 5,
+  "through_seq": 6,
+  "reason": "unresolved_restore",
+  "target": "1111111111111111111111111111111111111111111111111111111111111111"
+}

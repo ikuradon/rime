@@ -26,6 +26,7 @@
 //! must never be logged.
 
 mod account;
+mod audit;
 pub mod auth;
 mod encoding;
 mod enrollment;
@@ -41,6 +42,10 @@ mod sync;
 pub use account::{
   CreateAccountRequest, CreateAccountResponse, DeviceInfo, DeviceKind, DeviceList, DeviceState,
   KeyPurpose, PairInfo, PairState, RevocationNotice, RevokeDeviceResponse,
+};
+pub use audit::{
+  MAX_SECURITY_CHANGES, MAX_SECURITY_SEQ, SecurityChange, SecurityChanges, SecurityCursor,
+  SecurityEventKind, SecurityGapReason,
 };
 pub use encoding::{B64, EncodingError, Hex, Hex32, Hex33, Hex64, no_null};
 pub use enrollment::{

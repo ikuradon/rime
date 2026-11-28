@@ -1,0 +1,22 @@
+{
+  "entries": [
+    {
+      "kind": "fact",
+      "seq": 4,
+      "source_id": "4444444444444444444444444444444444444444444444444444444444444444",
+      "event_kind": "device_added",
+      "occurred_at": 1790000000,
+      "actor": "1111111111111111111111111111111111111111111111111111111111111111",
+      "target": "2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    {
+      "kind": "gap",
+      "from_seq": 5,
+      "through_seq": 6,
+      "reason": "unresolved_restore"
+    }
+  ],
+  "end_cursor": "abababababababababababababababababababababababababababababababababababababababab",
+  "end_seq": 6,
+  "oldest_available_seq": 4
+}

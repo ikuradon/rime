@@ -423,14 +423,14 @@ impl Database {
   }
 
   pub(in crate::store) fn maintain_enrollment_state(&mut self, now: u64) -> Result<()> {
+    self.prune_audit(now)?;
     if self.in_safe_mode() {
       return Ok(());
     }
     self.reconcile_intents()?;
     self.expire_kit_revocations(now)?;
     self.expire_enrollments(now)?;
-    self.maintain_transfers(now)?;
-    self.prune_audit(now)
+    self.maintain_transfers(now)
   }
 
   pub(in crate::store) fn expire_enrollments(&mut self, now: u64) -> Result<()> {

@@ -87,9 +87,14 @@ fn shared_binding_intent_crash_latches_legacy_and_blocks_a_second_owner() {
     .err()
     .unwrap();
   assert!(error.to_string().contains("shared state exists"));
-  let mut db =
-    Database::open_with_job_protocol(&files.directory(), &files.key(), JobProtocol::Shared, 300)
-      .unwrap();
+  let mut db = Database::open_with_job_protocol(
+    &files.directory(),
+    &files.key(),
+    JobProtocol::Shared,
+    300,
+    &FixedClock,
+  )
+  .unwrap();
   assert_eq!(count(&db.local, "job_binding_intents"), 1);
   assert_eq!(count(&db.main, "job_request_bindings"), 0);
   let mut diagnostics = Vec::new();

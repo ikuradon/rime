@@ -441,7 +441,8 @@ impl Database {
     Ok(())
   }
 
-  pub(super) fn reconcile(&mut self) -> Result<()> {
+  pub(super) fn reconcile(&mut self, now: u64) -> Result<()> {
+    super::audit::prune_gaps(&self.local, now)?;
     let missing_tombstones = self.pending_tombstones()?;
     let snapshot = self
       .main
@@ -513,7 +514,7 @@ impl Database {
       self.prune_nonces()?;
     }
     self.reconcile_intents()?;
-    self.mark_unresolved_audit()?;
+    self.mark_unresolved_audit(now)?;
     if self.safe_mode {
       if self.retry_tombstones().is_err() {
         tracing::warn!("pending revocation could not be applied during restore");
@@ -733,10 +734,11 @@ impl Database {
     result.and_then(|()| Ok(removed?))
   }
 
-  pub(super) fn confirm_restore(&mut self) -> Result<bool> {
+  pub(super) fn confirm_restore(&mut self, now: u64) -> Result<bool> {
     if !self.safe_mode {
       return Ok(false);
     }
+    super::audit::prune_gaps(&self.local, now)?;
     self.retry_tombstones()?;
     self.reconcile_intents()?;
     self.rewrap_envelopes()?;
