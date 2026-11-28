@@ -74,8 +74,8 @@ struct RetryEntry {
 
 #[derive(Clone, Copy, Debug)]
 struct Reservation {
-  started: Instant,
-  backoff: Duration,
+  next: Instant,
+  following: Duration,
 }
 
 impl RetryBudget {
@@ -88,22 +88,7 @@ impl RetryBudget {
     }
   }
 
-  fn defer(&mut self, url: &str, now: Instant, next: Instant, backoff: Duration) -> bool {
-    self.prune(now);
-    if self.entries.len() >= RETRY_SLOTS && !self.entries.contains_key(url) {
-      return false;
-    }
-    let entry = self
-      .entries
-      .entry(url.to_owned())
-      .or_insert(RetryEntry { next, backoff });
-    if next >= entry.next {
-      *entry = RetryEntry { next, backoff };
-    }
-    true
-  }
-
-  fn reserve(&mut self, url: &str, now: Instant) -> Result<Reservation, Instant> {
+  fn reserve(&mut self, url: &str, now: Instant, jitter: u32) -> Result<Reservation, Instant> {
     self.prune(now);
     let mut backoff = RETRY_INTERVAL;
     if let Some(entry) = self.entries.get(url) {
@@ -114,13 +99,21 @@ impl RetryBudget {
         backoff = entry.backoff;
       }
     }
-    if !self.defer(url, now, now + RETRY_INTERVAL, backoff) {
+    if self.entries.len() >= RETRY_SLOTS && !self.entries.contains_key(url) {
       return Err(now + Duration::from_secs(1));
     }
-    Ok(Reservation {
-      started: now,
-      backoff,
-    })
+    // Record the full retry delay before dialing. Dropping the peer can cancel
+    // the connect future without running any of the disconnect handling.
+    let next = now + reconnect_delay(backoff, jitter);
+    let following = (backoff * 2).min(MAX_RETRY_INTERVAL);
+    self.entries.insert(
+      url.to_owned(),
+      RetryEntry {
+        next,
+        backoff: following,
+      },
+    );
+    Ok(Reservation { next, following })
   }
 
   fn disconnected(
@@ -130,21 +123,31 @@ impl RetryBudget {
     reservation: Reservation,
     uptime: Duration,
     invalid_events: bool,
-    jitter: u32,
   ) -> Instant {
-    let Reservation { started, backoff } = reservation;
-    let (delay, following) = if uptime >= STABLE_CONNECTION {
-      (RETRY_INTERVAL, RETRY_INTERVAL)
-    } else {
-      (backoff, (backoff * 2).min(MAX_RETRY_INTERVAL))
-    };
+    let stable = uptime >= STABLE_CONNECTION;
     let cooldown = if invalid_events {
       INVALID_EVENT_COOLDOWN
     } else {
       Duration::ZERO
     };
-    let next = (started + reconnect_delay(delay, jitter)).max(now + cooldown);
-    self.defer(url, now, next, following);
+    let (next, backoff) = if stable {
+      (now + cooldown, RETRY_INTERVAL)
+    } else {
+      (reservation.next.max(now + cooldown), reservation.following)
+    };
+    // Only the attempt that scheduled a deadline may reset or extend it.
+    if stable || invalid_events {
+      self.prune(now);
+      if let Some(entry) = self.entries.get_mut(url) {
+        if entry.next == reservation.next {
+          *entry = RetryEntry { next, backoff };
+        }
+      } else if self.entries.len() < RETRY_SLOTS {
+        self
+          .entries
+          .insert(url.to_owned(), RetryEntry { next, backoff });
+      }
+    }
     next
   }
 }
@@ -407,11 +410,12 @@ impl Transport {
     let mut consecutive_failures = 0;
     loop {
       let started = Instant::now();
+      let jitter = crate::kms::random().map_or(0, u32::from_ne_bytes);
       let reservation = self
         .retries
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .reserve(url, started);
+        .reserve(url, started, jitter);
       let reservation = match reservation {
         Ok(reservation) => reservation,
         Err(next) => {
@@ -453,14 +457,7 @@ impl Transport {
         .retries
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .disconnected(
-          url,
-          Instant::now(),
-          reservation,
-          uptime,
-          invalid_events,
-          crate::kms::random().map_or(0, u32::from_ne_bytes),
-        );
+        .disconnected(url, Instant::now(), reservation, uptime, invalid_events);
       if invalid_events {
         sleep_until(next).await;
         set_readiness(&desired, Readiness::Pending);
@@ -894,6 +891,12 @@ fn token(raw: &RawValue, token: &str) -> bool {
 mod tests {
   use std::collections::BTreeSet;
 
+  use futures_util::FutureExt as _;
+  use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
+  use tokio::{io::AsyncReadExt as _, net::TcpListener, time::advance};
+  use tokio_rustls::TlsAcceptor;
+  use tokio_tungstenite::accept_async;
+
   use crate::relay::RelayConfig;
 
   use super::*;
@@ -920,26 +923,26 @@ mod tests {
     let now = Instant::now();
     let mut retries = RetryBudget::default();
     let url = "wss://a.example";
-    assert!(retries.reserve(url, now).is_ok());
+    assert!(retries.reserve(url, now, 0).is_ok());
     assert_eq!(
       retries
-        .reserve(url, now + Duration::from_secs(4))
+        .reserve(url, now + Duration::from_secs(4), 0)
         .unwrap_err(),
       now + RETRY_INTERVAL
     );
-    assert!(retries.reserve(url, now + RETRY_INTERVAL).is_ok());
+    assert!(retries.reserve(url, now + RETRY_INTERVAL, 0).is_ok());
     assert_eq!(
       retries
-        .reserve(url, now + Duration::from_secs(9))
+        .reserve(url, now + Duration::from_secs(9), 0)
         .unwrap_err(),
-      now + RETRY_INTERVAL * 2
+      now + RETRY_INTERVAL * 3
     );
     assert!(
       retries
-        .reserve("wss://b.example", now + Duration::from_secs(9))
+        .reserve("wss://b.example", now + Duration::from_secs(9), 0)
         .is_ok()
     );
-    assert!(retries.reserve(url, now + RETRY_INTERVAL * 2).is_ok());
+    assert!(retries.reserve(url, now + RETRY_INTERVAL * 3, 0).is_ok());
   }
 
   #[test]
@@ -947,52 +950,177 @@ mod tests {
     let mut retries = RetryBudget::default();
     let url = "wss://relay.test";
     let now = Instant::now();
-    let reservation = retries.reserve(url, now).unwrap();
+    let reservation = retries.reserve(url, now, 0).unwrap();
     let disconnected = now + Duration::from_secs(10);
-    let next = retries.disconnected(url, disconnected, reservation, disconnected - now, true, 0);
+    let next = retries.disconnected(url, disconnected, reservation, disconnected - now, true);
     assert_eq!(next, disconnected + INVALID_EVENT_COOLDOWN);
     assert_eq!(
       retries
-        .reserve(url, disconnected + RETRY_INTERVAL)
+        .reserve(url, disconnected + RETRY_INTERVAL, 0)
         .unwrap_err(),
       next
     );
     assert_eq!(
-      retries.reserve(url, next).unwrap().backoff,
-      RETRY_INTERVAL * 2
+      retries.reserve(url, next, 0).unwrap().next,
+      next + RETRY_INTERVAL * 2
     );
   }
 
   #[test]
-  fn retries_share_the_backoff_by_url_and_reset_after_stability_or_inactivity() {
+  fn retry_budget_forgets_inactive_destinations() {
     let mut retries = RetryBudget::default();
     let url = "wss://relay.test";
-    let mut now = Instant::now();
-    for seconds in [5, 10, 20, 40, 80, 160, 240, 240] {
-      let attempt = retries.reserve(url, now).unwrap();
-      let next = retries.disconnected(url, now, attempt, Duration::ZERO, false, 0);
-      assert_eq!(next - now, Duration::from_secs(seconds));
-      assert_eq!(
-        retries
-          .reserve(url, next - Duration::from_millis(1))
-          .unwrap_err(),
-        next
-      );
-      now = next;
+    let first = retries.reserve(url, Instant::now(), 0).unwrap();
+    assert_eq!(
+      retries
+        .reserve(url, first.next + RETRY_MEMORY, 0)
+        .unwrap()
+        .next,
+      first.next + RETRY_MEMORY + RETRY_INTERVAL
+    );
+  }
+
+  fn hold_clock() -> std::sync::mpsc::Sender<()> {
+    // Keep paused Tokio time from advancing while the kernel is servicing the
+    // loopback sockets. If the test stalls, a real-time deadline re-enables it.
+    let (done, barrier) = std::sync::mpsc::channel();
+    tokio::task::spawn_blocking(move || barrier.recv_timeout(Duration::from_secs(10)));
+    done
+  }
+
+  async fn accept_attempt(listener: &TcpListener) -> TcpStream {
+    timeout(Duration::from_secs(1), listener.accept())
+      .await
+      .unwrap()
+      .unwrap()
+      .0
+  }
+
+  async fn accept_retry(
+    pool: &Pool,
+    url: &str,
+    listener: &TcpListener,
+    bounds: std::ops::RangeInclusive<Duration>,
+  ) -> TcpStream {
+    let now = Instant::now();
+    let next = pool.transport.retries.lock().unwrap().entries[url].next;
+    assert!(
+      bounds.contains(&(next - now)),
+      "retry scheduled after {:?}",
+      next - now
+    );
+    let tick = Duration::from_millis(1);
+    advance((next - now).checked_sub(tick).unwrap()).await;
+    assert!(listener.accept().now_or_never().is_none());
+    // Tokio rounds timer deadlines up to its millisecond resolution.
+    advance(tick * 2).await;
+    let socket = accept_attempt(listener).await;
+    assert_eq!(Instant::now(), next + tick);
+    socket
+  }
+
+  fn loopback_pool(
+    listener: &TcpListener,
+    cert: rustls::pki_types::CertificateDer<'static>,
+  ) -> (Pool, String) {
+    let mut policy = RelayDestinationPolicy::default();
+    policy.loopback_ca = Some(cert);
+    let relay = Arc::new(Relay::new(
+      RelayConfig::default(),
+      Arc::new(BTreeSet::new()),
+      None,
+    ));
+    let url = format!("wss://{}/relay", listener.local_addr().unwrap());
+    (Pool::new(relay, policy).unwrap(), url)
+  }
+
+  #[tokio::test]
+  async fn live_reconnects_back_off_to_the_cap_and_reset_after_a_stable_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (root, acceptor) = relay_tls("127.0.0.1");
+    let (pool, url) = loopback_pool(&listener, root);
+    tokio::time::pause();
+    let _clock = hold_clock();
+    let peer = pool.start(&Handle::current(), url.clone());
+    let signer = nostr::prelude::Keys::generate().public_key();
+    let mut ready = peer.add(signer, WatchId(1), 0).unwrap();
+    let mut socket = accept_attempt(&listener).await;
+    for floor in [5, 10, 20, 40, 80, 160, 240, 240] {
+      drop(socket);
+      let floor = Duration::from_secs(floor);
+      socket = accept_retry(&pool, &url, &listener, floor..=floor * 5 / 4).await;
     }
-    let attempt = retries.reserve(url, now).unwrap();
-    now += STABLE_CONNECTION;
+    let tls = timeout(CONNECT_TIMEOUT, acceptor.accept(socket))
+      .await
+      .unwrap()
+      .unwrap();
+    let mut socket = timeout(CONNECT_TIMEOUT, accept_async(tls))
+      .await
+      .unwrap()
+      .unwrap();
+    let request = timeout(CONNECT_TIMEOUT, socket.next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+    let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+    assert_eq!(request[0], "REQ");
+    socket
+      .send(Message::Text(
+        json!(["EOSE", request[1]]).to_string().into(),
+      ))
+      .await
+      .unwrap();
+    timeout(
+      CONNECT_TIMEOUT,
+      ready.wait_for(|state| matches!(state, Readiness::Ready(_))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    advance(STABLE_CONNECTION).await;
+    let closed_at = Instant::now();
+    socket.close(None).await.unwrap();
+    drop(socket);
+    drop(accept_attempt(&listener).await);
     assert_eq!(
-      retries.disconnected(url, now, attempt, STABLE_CONNECTION, false, 0),
-      now
+      Instant::now(),
+      closed_at,
+      "a stable socket should reconnect immediately"
     );
-    let attempt = retries.reserve(url, now).unwrap();
-    assert_eq!(attempt.backoff, RETRY_INTERVAL);
-    let next = retries.disconnected(url, now, attempt, Duration::ZERO, false, 0);
-    assert_eq!(
-      retries.reserve(url, next + RETRY_MEMORY).unwrap().backoff,
-      RETRY_INTERVAL
+    drop(
+      accept_retry(
+        &pool,
+        &url,
+        &listener,
+        RETRY_INTERVAL..=RETRY_INTERVAL * 5 / 4,
+      )
+      .await,
     );
+  }
+
+  #[tokio::test]
+  async fn dropping_a_peer_during_tls_keeps_backing_off_for_the_same_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (root, _) = relay_tls("127.0.0.1");
+    let (pool, url) = loopback_pool(&listener, root);
+    tokio::time::pause();
+    let _clock = hold_clock();
+    let mut peer = pool.start(&Handle::current(), url.clone());
+    let mut socket = accept_attempt(&listener).await;
+    for floor in [5, 10, 20] {
+      // Hold the remote end open until the worker is cancelled during its
+      // handshake. EOF arrives from the abort, before CONNECT_TIMEOUT.
+      drop(peer);
+      timeout(CONNECT_TIMEOUT, socket.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap()
+        .unwrap();
+      peer = pool.start(&Handle::current(), url.clone());
+      let floor = Duration::from_secs(floor);
+      socket = accept_retry(&pool, &url, &listener, floor..=floor * 5 / 4).await;
+    }
   }
 
   #[tokio::test]
@@ -1015,17 +1143,9 @@ mod tests {
     );
   }
 
-  #[tokio::test]
-  async fn transport_dials_the_checked_loopback_address_and_keeps_the_tls_name() {
-    use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
-    use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
-    use tokio_tungstenite::accept_async;
-
-    let listener = TcpListener::bind("127.0.0.2:0").await.unwrap();
-    let checked = listener.local_addr().unwrap();
+  fn relay_tls(name: &str) -> (rustls::pki_types::CertificateDer<'static>, TlsAcceptor) {
     let rcgen::CertifiedKey { cert, signing_key } =
-      rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+      rcgen::generate_simple_self_signed(vec![name.to_owned()]).unwrap();
     let cert = cert.der().clone();
     let server =
       ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -1037,12 +1157,17 @@ mod tests {
           PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
         )
         .unwrap();
+    (cert, TlsAcceptor::from(Arc::new(server)))
+  }
+
+  #[tokio::test]
+  async fn transport_dials_the_checked_loopback_address_and_keeps_the_tls_name() {
+    let listener = TcpListener::bind("127.0.0.2:0").await.unwrap();
+    let checked = listener.local_addr().unwrap();
+    let (cert, acceptor) = relay_tls("localhost");
     let receiving = tokio::spawn(async move {
       let (socket, _) = listener.accept().await.unwrap();
-      let tls = TlsAcceptor::from(Arc::new(server))
-        .accept(socket)
-        .await
-        .unwrap();
+      let tls = acceptor.accept(socket).await.unwrap();
       accept_async(tls).await.unwrap();
     });
     let mut policy = RelayDestinationPolicy::default();

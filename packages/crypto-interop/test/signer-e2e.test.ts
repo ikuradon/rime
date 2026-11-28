@@ -584,9 +584,11 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
 
   test("nostr-tools switches relay immediately after nostrconnect and accepts a client connect", async () => {
     const secret = generateSecretKey();
+    const old = fixture.outbound;
+    const prior = old.subscriptions();
     const uri = createNostrConnectURI({
       clientPubkey: getPublicKey(secret),
-      relays: [fixture.external],
+      relays: [old.url],
       secret: opId(),
     });
     const readyPool = new ReadyPool();
@@ -611,7 +613,11 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
         await expect
           .poll(() => readyPool.synced.has(fixture.switched), { timeout: 5_000 })
           .toBe(true);
-        readyPool.close([fixture.external]);
+        // Client and server each received EOSE on the old relay. Once the
+        // client leaves, the server must also release its superseded watch.
+        expect(old.subscriptions()).toBeGreaterThanOrEqual(prior + 2);
+        readyPool.close([old.url]);
+        await expect.poll(old.connections, { timeout: 5_000 }).toBe(0);
         expect(await client.getPublicKey()).toBe(userKey);
         expect(await client.sendRequest("connect", [signerKey])).toBe("ack");
       } finally {
@@ -658,15 +664,18 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
   );
 
   test("rust-nostr switches relay immediately after nostrconnect and reconnects on the returned relay", async () => {
-    const prior = fixture.subscriptions();
+    const old = fixture.outbound;
+    const prior = old.subscriptions();
     candidates = [fixture.switched];
-    const run = rustClient("outbound", fixture.external, userKey, fixture.caFile, fixture.switched);
+    const run = rustClient("outbound", old.url, userKey, fixture.caFile, fixture.switched);
     void run.done.catch(() => {});
     try {
       const line = await run.firstLine;
-      await expect.poll(fixture.subscriptions, { timeout: 5_000 }).toBeGreaterThan(prior);
+      await expect.poll(old.subscriptions, { timeout: 5_000 }).toBeGreaterThan(prior);
       expect((await primary.connectOutbound(line, permissions)).kind).toBe("completed");
       expect(await run.done).toBe(true);
+      expect(old.subscriptions()).toBeGreaterThanOrEqual(prior + 2);
+      await expect.poll(old.connections, { timeout: 5_000 }).toBe(0);
     } finally {
       run.child.kill();
       candidates = [];

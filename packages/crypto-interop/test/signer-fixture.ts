@@ -86,6 +86,7 @@ function forwardTls(key: Buffer, cert: Buffer, port: () => number) {
   return {
     server,
     subscriptions: () => subscriptions,
+    connections: () => connections.size,
     destroy() {
       for (const socket of connections) socket.destroy();
       server.close();
@@ -293,9 +294,15 @@ export async function launchSignerFixture(
       stops.push(() => {
         tls.destroy();
       });
-      return { url: secureOrigin(await listen(tls.server)), subscriptions: tls.subscriptions };
+      return {
+        url: secureOrigin(await listen(tls.server)),
+        subscriptions: tls.subscriptions,
+        connections: tls.connections,
+      };
     };
     const external = await externalRelay();
+    // Give the outbound cases a route with no watches owned by earlier cases.
+    const outbound = await externalRelay();
     const switched = await externalRelay();
     let apiPort = 0;
     const builtinTls = forwardTls(key, cert, () => apiPort);
@@ -329,10 +336,10 @@ export async function launchSignerFixture(
       push,
       builtin,
       external: external.url,
+      outbound,
       switched: switched.url,
       ca,
       caFile,
-      subscriptions: external.subscriptions,
     };
   } catch (error) {
     await close();

@@ -54,6 +54,30 @@ describe("requested permissions", () => {
 const client = "ab".repeat(32);
 const base = `nostrconnect://${client}?relay=wss%3A%2F%2Frelay.example&secret=s`;
 
+test("explicit empty claims suppress metadata fallback for name, URL and permissions", () => {
+  const metadata = encodeURIComponent(
+    JSON.stringify({ name: "App", url: "https://app.example", perms: "sign_event:1" }),
+  );
+  expect(readNostrConnect(`${base}&metadata=${metadata}&name=&url=&perms=`)).toMatchObject({
+    meta: { name: null, host: null },
+    requested: { methods: [], kinds: [] },
+  });
+});
+
+test("drops isolated surrogates in URI metadata while retaining a valid host", () => {
+  const metadata = encodeURIComponent(
+    JSON.stringify({
+      name: "\uD800",
+      url: "https://app.example/path",
+      perms: "sign_event:1,nip44_encrypt:\uDC00",
+    }),
+  );
+  expect(readNostrConnect(`${base}&metadata=${metadata}`)).toMatchObject({
+    meta: { name: null, host: "app.example" },
+    requested: { methods: [], kinds: [] },
+  });
+});
+
 describe("nostrconnect:// preview", () => {
   test("shows the self-declared name and requested permissions", () => {
     const uri = `nostrconnect://${client}?relay=wss%3A%2F%2Frelay.example&secret=s&name=App&perms=sign_event%3A1`;
