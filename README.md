@@ -5,6 +5,15 @@ NIP-46 remote signer with per-device 2-of-2 FROST shares and Web Push.
 各端末とサーバが FROST 2-of-2 の持ち分を持つ NIP-46 リモート署名器。サーバは Web Push で
 WebApp（PWA）を起こし、WebApp の Service Worker が自動で署名する。
 
+> **注意 / Notice**
+>
+> Rime は設計検証と実装を進めている実験的プロジェクトです。Rime 自体の独立したセキュリティ監査は未実施です。
+> 本番環境や実際に使用する Nostr アカウント・復旧鍵には使わず、破棄できるテスト鍵と環境で試してください。
+>
+> Rime is an experimental project: its design is still being validated and implemented. Rime itself has not
+> had an independent security audit. Do not use it in production or with a Nostr account or recovery key you
+> actually use; try it only with disposable test keys and environments.
+
 ## 構成
 
 ```
@@ -61,3 +70,13 @@ mise の環境でビルドすると、sccache が Rust のコンパイル結果�
 - Svelte: Oxfmt と Oxlint は `.svelte` のテンプレートを扱わないため、`.svelte` に限って
   Prettier（prettier-plugin-svelte）と ESLint（eslint-plugin-svelte）を使う。型は
   svelte-check で検査する。
+
+## ライセンス / License
+
+MIT OR Apache-2.0（[LICENSE-MIT](LICENSE-MIT)、[LICENSE-APACHE](LICENSE-APACHE)）のどちらかを選んで使える。
+明示しない限り、Rime に貢献された成果物は、追加の条件なしに同じ MIT OR Apache-2.0 で提供されるものとする。
+第三者のコードとデータの表示は [THIRD_PARTY.md](THIRD_PARTY.md)。セキュリティの報告は [SECURITY.md](SECURITY.md)。
+
+Licensed under either of MIT or Apache-2.0 at your option. Unless you explicitly state otherwise, any
+contribution intentionally submitted for inclusion in Rime shall be dual licensed as above, without any
+additional terms or conditions.

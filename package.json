@@ -1,6 +1,7 @@
 {
   "name": "rime",
   "private": true,
+  "license": "(MIT OR Apache-2.0)",
   "type": "module",
   "scripts": {
     "check": "vp check && eslint && prettier --check \"apps/**/*.svelte\" && vp run --filter './apps/*' --filter './packages/*' check && vp run --filter './apps/*' --filter './packages/*' test",
