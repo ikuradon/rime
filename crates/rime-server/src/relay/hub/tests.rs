@@ -1,6 +1,6 @@
 use std::{future::Future, net::SocketAddr, time::Duration};
 
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _};
 use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Tag, Timestamp};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer};
@@ -219,6 +219,74 @@ async fn a_publish_can_open_its_own_connection_and_outlives_its_result_receiver(
   let mut remote = deadline(socket).await.unwrap();
   assert_eq!(recv(&mut remote).await, json!(["EVENT", &*response]));
   send(&mut remote, json!(["OK", response.id, true, ""])).await;
+}
+
+async fn accept_subscribed_relay(
+  listener: &TcpListener,
+  tls: &TlsAcceptor,
+) -> WebSocketStream<TlsStream<TcpStream>> {
+  let (tcp, _) = deadline(listener.accept()).await.unwrap();
+  let tls = deadline(tls.accept(tcp)).await.unwrap();
+  let mut socket = deadline(accept_async(tls)).await.unwrap();
+  let req = recv(&mut socket).await;
+  assert_eq!(req[0], "REQ");
+  send(&mut socket, json!(["EOSE", req[1]])).await;
+  socket
+}
+
+#[tokio::test]
+async fn last_watch_removed_after_stability_resets_reconnect_delay() {
+  let mut fixture = Fixture::new(8);
+  let listener = fixture.listeners.pop().unwrap();
+  let url = format!("wss://{}", listener.local_addr().unwrap());
+  let watch = watch(Keys::generate().public_key(), vec![url.clone()], 0);
+  tokio::time::pause();
+  // Keep the virtual clock fixed during TCP and TLS I/O.
+  let (done, barrier) = std::sync::mpsc::channel();
+  let hold_clock =
+    tokio::task::spawn_blocking(move || barrier.recv_timeout(Duration::from_secs(10)));
+
+  let (original, _) = fixture.hub.watch(watch.clone());
+  for seconds in [7, 13, 26] {
+    // Fail three TLS handshakes so the eventual socket owns a reservation
+    // beyond the 30 seconds needed to become stable.
+    drop(deadline(listener.accept()).await.unwrap());
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+  }
+  let mut remote = Box::pin(accept_subscribed_relay(&listener, &fixture.tls)).await;
+  // Prepare again on the same peer after the initial preparation window has
+  // elapsed and the recovered socket has received its EOSE.
+  let (stable, prepared) = fixture.hub.watch(watch.clone());
+  fixture.hub.unwatch(original);
+  assert_eq!(deadline(prepared).await.unwrap()[1], ready(&url, true));
+
+  tokio::time::advance(Duration::from_secs(30)).await;
+  let renewed_at = Instant::now();
+  fixture.hub.unwatch(stable);
+  let (_, prepared) = fixture.hub.watch(watch);
+  let mut renewed = Box::pin(accept_subscribed_relay(&listener, &fixture.tls)).await;
+  assert_eq!(Instant::now(), renewed_at);
+  assert_eq!(deadline(prepared).await.unwrap()[1], ready(&url, true));
+
+  // The only previous watch was released and its socket closed.
+  deadline(async {
+    while let Some(Ok(frame)) = remote.next().await {
+      if frame.is_close() {
+        break;
+      }
+    }
+  })
+  .await;
+  renewed.close(None).await.unwrap();
+  drop(renewed);
+  tokio::time::advance(Duration::from_millis(4_999)).await;
+  assert!(listener.accept().now_or_never().is_none());
+  tokio::time::advance(Duration::from_millis(1_252)).await;
+  let _ = deadline(listener.accept()).await.unwrap();
+  assert_eq!(Instant::now(), renewed_at + Duration::from_millis(6_251));
+
+  done.send(()).unwrap();
+  hold_clock.await.unwrap().unwrap();
 }
 
 #[tokio::test]

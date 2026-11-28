@@ -1,7 +1,7 @@
 use std::{
   collections::{BTreeMap, BTreeSet, HashMap},
   net::IpAddr,
-  sync::{Arc, Mutex, PoisonError},
+  sync::{Arc, Mutex, MutexGuard, PoisonError},
   time::Duration,
 };
 
@@ -199,17 +199,23 @@ impl Pool {
     let slots = self.slots.clone();
     let (desired, subscriptions) = watch::channel(Desired::new());
     let (publish, commands) = mpsc::channel(PUBLISH_SLOTS);
-    let transport = self.transport.clone();
+    let connection = Arc::new(PeerConnection {
+      transport: self.transport.clone(),
+      url,
+      activity: Mutex::new(PeerActivity::Unconnected),
+    });
+    let active = connection.clone();
     let worker = runtime.spawn(async move {
       let Ok(_slot) = slots.acquire_owned().await else {
         return;
       };
-      transport.run(&url, subscriptions, commands).await;
+      active.transport.run(&active, subscriptions, commands).await;
     });
     Arc::new(Peer {
       desired,
       publish,
       publish_slots: Arc::new(Semaphore::new(PUBLISH_SLOTS)),
+      connection,
       worker,
     })
   }
@@ -236,12 +242,63 @@ pub(super) struct Peer {
   desired: watch::Sender<Desired>,
   publish: mpsc::Sender<Publish>,
   publish_slots: Arc<Semaphore>,
+  connection: Arc<PeerConnection>,
   worker: JoinHandle<()>,
 }
 
 impl Drop for Peer {
   fn drop(&mut self) {
+    // Finish the reservation before the hub can start a replacement peer.
+    // Aborting the task alone does not run the socket's disconnect path.
+    self.connection.finish(PeerActivity::Stopped, false);
     self.worker.abort();
+  }
+}
+
+struct PeerConnection {
+  transport: Arc<Transport>,
+  url: String,
+  activity: Mutex<PeerActivity>,
+}
+
+enum PeerActivity {
+  Unconnected,
+  Connected {
+    since: Instant,
+    reservation: Reservation,
+  },
+  Stopped,
+}
+
+impl PeerConnection {
+  fn activity(&self) -> MutexGuard<'_, PeerActivity> {
+    self.activity.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  fn finish(&self, state: PeerActivity, invalid_events: bool) -> Option<Instant> {
+    let mut activity = self.activity();
+    if matches!(*activity, PeerActivity::Stopped) {
+      return None;
+    }
+    let PeerActivity::Connected { since, reservation } = std::mem::replace(&mut *activity, state)
+    else {
+      return None;
+    };
+    let now = Instant::now();
+    Some(
+      self
+        .transport
+        .retries
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .disconnected(
+          &self.url,
+          now,
+          reservation,
+          now.duration_since(since),
+          invalid_events,
+        ),
+    )
   }
 }
 
@@ -402,20 +459,26 @@ impl Transport {
 
   async fn run(
     &self,
-    url: &str,
+    peer: &PeerConnection,
     mut desired: watch::Receiver<Desired>,
     mut commands: mpsc::Receiver<Publish>,
   ) {
+    let url = &peer.url;
     let mut attempt = 0;
     let mut consecutive_failures = 0;
     loop {
-      let started = Instant::now();
       let jitter = crate::kms::random().map_or(0, u32::from_ne_bytes);
-      let reservation = self
-        .retries
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .reserve(url, started, jitter);
+      let reservation = {
+        let activity = peer.activity();
+        if matches!(*activity, PeerActivity::Stopped) {
+          return;
+        }
+        self
+          .retries
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+          .reserve(url, Instant::now(), jitter)
+      };
       let reservation = match reservation {
         Ok(reservation) => reservation,
         Err(next) => {
@@ -423,24 +486,33 @@ impl Transport {
           continue;
         }
       };
-      let mut uptime = Duration::ZERO;
-      let mut invalid_events = false;
       if let Ok(Ok((socket, ip))) = timeout(CONNECT_TIMEOUT, self.connect(url, attempt)).await {
         consecutive_failures = 0;
-        let connected = Instant::now();
-        invalid_events = {
+        {
+          let mut activity = peer.activity();
+          if matches!(*activity, PeerActivity::Stopped) {
+            return;
+          }
+          *activity = PeerActivity::Connected {
+            since: Instant::now(),
+            reservation,
+          };
+        }
+        let invalid_events = {
           let _connected =
             crate::observability::relay_connected(crate::observability::RelayDirection::Outbound);
           Connection::new(socket, ip, &self.relay.config)
             .run(self, url, &mut desired, &mut commands)
             .await
         };
-        uptime = connected.elapsed();
+        let Some(next) = peer.finish(PeerActivity::Unconnected, invalid_events) else {
+          return;
+        };
         if invalid_events {
           set_readiness(&desired, Readiness::Failed);
-        } else {
-          set_readiness(&desired, Readiness::Pending);
+          sleep_until(next).await;
         }
+        set_readiness(&desired, Readiness::Pending);
       } else {
         crate::observability::report(crate::observability::ErrorType::RelayConnect);
         while let Ok(command) = commands.try_recv() {
@@ -452,15 +524,6 @@ impl Transport {
         if consecutive_failures >= 2 {
           set_readiness(&desired, Readiness::Failed);
         }
-      }
-      let next = self
-        .retries
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .disconnected(url, Instant::now(), reservation, uptime, invalid_events);
-      if invalid_events {
-        sleep_until(next).await;
-        set_readiness(&desired, Readiness::Pending);
       }
       attempt = attempt.wrapping_add(1);
     }
