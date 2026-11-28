@@ -76,7 +76,9 @@ export class NotificationCleanup {
   async closeCurrent(tag: string, signal: AbortSignal): Promise<void> {
     const shown = await this.current(tag);
     signal.throwIfAborted();
-    await Promise.all(shown.map((notification) => this.dismiss(notification, signal)));
+    // The snapshot belongs to this lock tenure. Its instance IDs are safe to
+    // journal even if the lock is released while the cache write is pending.
+    await Promise.all(shown.map((notification) => this.dismiss(notification)));
   }
 
   close = async (tag: string, instance: string): Promise<void> => {
@@ -84,21 +86,20 @@ export class NotificationCleanup {
     const target = notifications.find((notification) => stamp(notification)?.instance === instance);
     if (target === undefined) {
       // 確認通知の表示が進行中でも、push の存続中にこの個体を予約しておく。
-      await this.remember(instance);
+      await this.reserve(instance);
     } else {
       await this.dismiss(target);
     }
   };
 
-  async dismiss(notification: Displayed, signal?: AbortSignal): Promise<void> {
+  async dismiss(notification: Displayed): Promise<void> {
     const entry = stamp(notification);
     if (entry === null) {
       // 更新前の通知は後で照合できないので、このオブジェクトだけを閉じる。
       notification.close();
       return;
     }
-    await this.remember(entry.instance, signal);
-    signal?.throwIfAborted();
+    await this.reserve(entry.instance);
     if (Date.now() - entry.shownAt >= MINIMUM_AGE_MS) notification.close();
   }
 
@@ -125,9 +126,8 @@ export class NotificationCleanup {
     );
   }
 
-  private async remember(instance: string, signal?: AbortSignal): Promise<void> {
+  async reserve(instance: string): Promise<void> {
     const cache = await this.storage.open(CACHE);
-    signal?.throwIfAborted();
     const expires = String(Date.now() + KEEP_UNDISPLAYED_MS);
     await cache.put(
       this.key(instance),

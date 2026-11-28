@@ -45,7 +45,7 @@ export interface WorkerDeps {
   /** 端末がアカウントに入っていなければ null。 */
   open(hooks: SessionHooks): Promise<WorkerSession | null>;
   notifier: Notifier;
-  temporaryUpdates?: boolean;
+  reserveUpdate?(instance: string): Promise<void>;
   onRevoked?(account: string): Promise<void>;
   approvalChannel: Outbox;
   approvalMailbox?: ApprovalMailbox;

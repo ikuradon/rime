@@ -28,7 +28,7 @@ export function setup(
     /** 確認の通知（requireInteraction）の表示だけを、この Promise が解けるまで止める。 */
     holdAsk?: Promise<void>;
     mailbox?: WorkerDeps["approvalMailbox"];
-    temporaryUpdates?: boolean;
+    reserveUpdate?: WorkerDeps["reserveUpdate"];
   } = {},
 ) {
   const log: string[] = [];
@@ -43,7 +43,7 @@ export function setup(
   let hooks: SessionHooks | undefined;
   const deps: WorkerDeps = {
     ...(options.mailbox === undefined ? {} : { approvalMailbox: options.mailbox }),
-    temporaryUpdates: options.temporaryUpdates === true,
+    ...(options.reserveUpdate === undefined ? {} : { reserveUpdate: options.reserveUpdate }),
     open: (given) => {
       hooks = given;
       log.push("open");

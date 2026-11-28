@@ -12,6 +12,7 @@ import { ApiClient } from "../../../apps/web/src/lib/api/index.ts";
 import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
+import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
 import {
   owner,
   pair,
@@ -23,9 +24,10 @@ import {
 import { SharedWorker } from "../../../apps/web/src/lib/worker/shared-worker.ts";
 import { SharedMailbox } from "../../../apps/web/src/lib/worker/shared-mailbox.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
-import type { NotificationCleanup } from "../../../apps/web/src/lib/worker/notification-cleanup.ts";
+import { NotificationCleanup } from "../../../apps/web/src/lib/worker/notification-cleanup.ts";
 import { parsePushMessage } from "../../../apps/web/src/lib/worker/payload.ts";
 import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
+import { historyFromOutcome } from "../../../apps/web/src/lib/sync/shared-state.ts";
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
@@ -45,23 +47,42 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
   let dropResumeClaim = false;
   let lostDeferReplies = 0;
   let interruptOrdinary: "stop" | "release" | undefined;
+  let interruptReplay = false;
+  let stoppedReplay: string | undefined;
+  let stallNotifications = false;
 
   try {
     await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
     const { signer_key: signerKey, user_key: userKey } = await devices(server.signed(d1.key));
     const wasm = await wasmForSync();
     const primaryLocks = new SharedLocks();
+    const stalledLookup = Promise.withResolvers<[]>().promise;
+    const journal = new Map<string, Response>();
+    const notifier = new NotificationCleanup(
+      {
+        getNotifications: () => (stallNotifications ? stalledLookup : Promise.resolve([])),
+        showNotification: () => Promise.resolve(),
+      },
+      {
+        has: () => Promise.resolve(journal.size > 0),
+        open: () =>
+          Promise.resolve({
+            keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
+            match: (url) => Promise.resolve(journal.get(url)),
+            put: (url, response) => {
+              journal.set(url, response);
+              return Promise.resolve();
+            },
+            delete: (url) => Promise.resolve(journal.delete(url)),
+          }),
+      },
+      server.publicOrigin,
+    );
     const makeWorker = (device: typeof local) =>
       new SharedWorker({
         db: device.db,
         locks: device === d1 ? primaryLocks : new SharedLocks(),
-        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- notification-only fixture
-        notifier: {
-          current: () => Promise.resolve([]),
-          show: () => Promise.resolve(),
-          close: () => Promise.resolve(),
-          closeCurrent: () => Promise.resolve(),
-        } as unknown as NotificationCleanup,
+        notifier,
         syncClock: () => Promise.resolve(true),
         changed: () => Promise.resolve(),
         report: (_where, error) => {
@@ -76,6 +97,8 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
                 ? JSON.parse(new TextDecoder().decode(init.body))
                 : undefined;
             observed.push({ target, method: init?.method ?? "GET", body });
+            if (stoppedReplay !== undefined && target.startsWith(stoppedReplay))
+              return Promise.reject(new Error("worker stopped after republish"));
             if (interruptOrdinary !== undefined && target.endsWith("/complete")) {
               // A signature share was produced locally, but the response was never sent.
               return Promise.resolve(
@@ -117,7 +140,13 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
               body.step === "republish"
             ) {
               return response.then(async (reply) => {
-                if (reply.ok) replayReplies.set(target, await reply.clone().json());
+                if (reply.ok) {
+                  replayReplies.set(target, await reply.clone().json());
+                  if (interruptReplay) {
+                    stoppedReplay = target.slice(0, -"/steps".length);
+                    throw new Error("worker stopped after republish");
+                  }
+                }
                 return reply;
               });
             }
@@ -275,6 +304,129 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       ),
     ).toEqual([]);
     await expect(d2Box.list(d1.account, local.key.publicKey)).resolves.toEqual([]);
+    const deniedSecret = generateSecretKey();
+    const denied = await inbound("refuse", "connect", [signerKey], deniedSecret);
+    await backup.tick(d1.account);
+    const deniedForm = await d1Box.read({
+      account: d1.account,
+      device: d1.key.publicKey,
+      job: denied,
+    });
+    const staleForm = await d2Box.read({
+      account: d1.account,
+      device: local.key.publicKey,
+      job: denied,
+    });
+    if (deniedForm === undefined || staleForm === undefined) throw new Error("Missing denial form");
+    await expect(d1Box.submit(deniedForm, { action: "deny" }, pageApi.now())).resolves.toBe(true);
+    await expect(
+      d2Box.submit(staleForm, { action: "once", template: "minimal" }, pageApi.now()),
+    ).resolves.toBe(true);
+    const listening = Promise.withResolvers<void>();
+    const received = Promise.withResolvers<NonNullable<Awaited<ReturnType<typeof pool.get>>>>();
+    const subscription = pool.subscribeMany(
+      [fixture.builtin],
+      { kinds: [24133], authors: [signerKey], "#p": [getPublicKey(deniedSecret)] },
+      {
+        oneose: () => {
+          listening.resolve();
+        },
+        onevent: received.resolve,
+        maxWait: 5000,
+      },
+    );
+    await listening.promise;
+    await worker.resume(d1.account, denied);
+    const denial = await jobs.outcome(denied);
+    expect(denial).toMatchObject({ state: "completed", session_applied: false });
+    if (denial.response_event_id === undefined) throw new Error("Missing denial response");
+    const reply = await Promise.race([received.promise, delay(5000, null, { ref: false })]);
+    subscription.close();
+    if (reply === null) throw new Error("Missing denial on relay");
+    expect(reply.id).toBe(denial.response_event_id);
+    const answer: unknown = JSON.parse(
+      nip44.decrypt(reply.content, nip44.utils.getConversationKey(deniedSecret, signerKey)),
+    );
+    expect(answer).toMatchObject({ id: "refuse", error: "approval_denied" });
+
+    // U16: restart the backup with an older submitted form and no knowledge of the denial.
+    const beforeRestore = observed.length;
+    const restored = makeWorker(local);
+    await restored.tick(d1.account);
+    await restored.resume(d1.account, denied);
+    await expect(d2Box.read(staleForm)).resolves.toBeUndefined();
+    const restoredCalls = observed.slice(beforeRestore);
+    expect(restoredCalls).toContainEqual({
+      target: `/v1/jobs/${denied}/outcome`,
+      method: "GET",
+      body: undefined,
+    });
+    expect(restoredCalls.some(({ target }) => target.startsWith("/v1/sync/records/after/"))).toBe(
+      true,
+    );
+    expect(restoredCalls.filter(({ method }) => method === "POST")).toEqual([]);
+    expect(await jobs.outcome(denied)).toEqual(denial);
+    expect(observed.filter(({ target }) => target === `/v1/jobs/${denied}/complete`)).toHaveLength(
+      1,
+    );
+    expect(
+      [...((await current(local.log)).shared?.choices.values() ?? [])]
+        .filter(({ record }) => record.jobId === denied)
+        .map(({ record }) => record),
+    ).toEqual([expect.objectContaining({ action: "deny", approvalFence: deniedForm.fence })]);
+
+    const deniedArrival = arrivals.get(denied);
+    if (deniedArrival === undefined) throw new Error("Missing denied delivery");
+    const legacyRequests: { target: string; status: number }[] = [];
+    const legacyApi = new ApiClient(
+      server.publicOrigin,
+      local.key,
+      async (input, init) => {
+        const response = await fetch(input, init);
+        legacyRequests.push({
+          target: new URL(requestUrl(input)).pathname,
+          status: response.status,
+        });
+        return response;
+      },
+      server.address,
+      1,
+    );
+    const legacySigner = new Signer({
+      api: legacyApi,
+      accountId: d1.account,
+      userKey,
+      signerKey,
+      db: local.db,
+      wasm: fixture.wasm,
+      log: local.log,
+    });
+    const legacyErrors: unknown[] = [];
+    const legacy = new PushHandler({
+      notifier,
+      locks: new SharedLocks(),
+      syncClock: () => Promise.resolve(true),
+      now: () => legacyApi.now(),
+      approvalChannel: { postMessage() {} },
+      accountChannel: { postMessage() {} },
+      report: (_where, error) => {
+        legacyErrors.push(error);
+      },
+      open: () =>
+        Promise.resolve({
+          handlePush: (message) => legacySigner.handlePush(message),
+          jobEnded: () => false,
+          claimHeld: () => false,
+          outcome: () => Promise.resolve("unknown"),
+          applyRevoked: () => Promise.resolve("ignored"),
+          refreshDevices: () => Promise.resolve(),
+          close() {},
+        }),
+    });
+    await legacy.handle(deniedArrival.push);
+    expect(legacyRequests).toEqual([{ target: `/v1/jobs/${denied}/claim`, status: 503 }]);
+    expect(legacyErrors).toEqual([expect.objectContaining({ code: "unavailable" })]);
+    expect(await jobs.outcome(denied)).toEqual(denial);
     const ping = await inbound("ping", "ping", []);
     expect((await jobs.outcome(ping)).state).toBe("completed");
     const unsupported = await inbound("unknown", "future_method", []);
@@ -282,6 +434,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     // oxlint-disable eslint/no-await-in-loop -- each real-server round is isolated before switching the transport fault
     for (const mode of ["stop", "release"] as const) {
       interruptOrdinary = mode;
+      stallNotifications = true;
       const ordinary = await inbound(`ordinary-${mode}`, "ping", []);
       interruptOrdinary = undefined;
       const arrival = arrivals.get(ordinary);
@@ -295,6 +448,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       await expect(d1Box.read(ids)).resolves.toBeUndefined();
       worker = makeWorker(d1);
       await worker.push(arrival.push);
+      stallNotifications = false;
       expect(await jobs.outcome(ordinary)).toMatchObject({ state: "completed", response_fence: 2 });
       const attempts = observed.filter(({ target }) => target === `/v1/jobs/${ordinary}/complete`);
       expect(attempts).toHaveLength(2);
@@ -316,22 +470,51 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       await expect(d1Box.read(ids)).resolves.toBeUndefined();
     }
     // oxlint-enable eslint/no-await-in-loop
+    interruptReplay = verifyReplayHistory;
     const replay = await inbound("shared-connect", "connect", [signerKey]);
+    interruptReplay = false;
     expect(replayReplies.get(`/v1/jobs/${replay}/steps`)).toMatchObject({
       step: "republished",
       event_id: (await jobs.outcome(job)).response_event_id,
     });
     if (verifyReplayHistory) {
-      const third = await pair(server, d1.account, d1, (await current(d1.log)).anchor);
+      // oxlint-disable-next-line vitest/no-conditional-expect -- replay interruption is exercised by the F2 test
+      expect(stoppedReplay).toBe(`/v1/jobs/${replay}`);
+      stoppedReplay = undefined;
+      worker = makeWorker(d1);
+      await worker.resume(d1.account, replay);
+      const follower = await jobs.outcome(replay);
+      const restoredLog = await current(d1.log);
+      const candidate = [...(restoredLog.shared?.historyCandidates.values() ?? [])].find(
+        ({ record }) => record.jobId === replay,
+      );
+      if (candidate === undefined) throw new Error("Missing replay candidate");
+      const evidence = {
+        record: {
+          mode: "replay",
+          jobId: replay,
+          executionFence: candidate.record.executionFence,
+          responseEventId: (await jobs.outcome(job)).response_event_id,
+        },
+        sessionApplied: false,
+      };
+      // oxlint-disable vitest/no-conditional-expect -- replay history assertions are exercised by the F2 test
+      expect(follower).toMatchObject({
+        state: "completed",
+        response_event_id: evidence.record.responseEventId,
+        response_fence: candidate.record.executionFence,
+        session_applied: false,
+      });
+      expect(historyFromOutcome(candidate, follower)).toMatchObject(evidence);
+      const third = await pair(server, d1.account, d1, restoredLog.anchor);
       try {
-        worker = makeWorker(d1);
         await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
         const history = (await current(third.log)).shared?.history.get(replay);
-        // oxlint-disable-next-line vitest/no-conditional-expect -- the F2 test alone enables this assertion
-        expect(history?.record).toMatchObject({ mode: "replay", jobId: replay });
+        expect(history).toMatchObject(evidence);
       } finally {
         dispose(third);
       }
+      // oxlint-enable vitest/no-conditional-expect
     }
     const mismatch = await inbound("shared-connect", "ping", []);
     expect(await jobs.outcome(mismatch)).toMatchObject({ state: "closed" });
@@ -366,6 +549,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       d1Box.submit(projected, { action: "once", template: "minimal" }, pageApi.now()),
     ).resolves.toBe(true);
     dropResumeClaim = true;
+    stallNotifications = true;
     await worker.resume(d1.account, interrupted);
     expect(await jobs.outcome(interrupted)).toMatchObject({
       state: "open",
@@ -375,6 +559,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     const beforeRestart = observed.length;
     const previousIssues = issues.length;
     await worker.resume(d1.account, interrupted);
+    stallNotifications = false;
     expect(
       issues.slice(previousIssues).map((e) => (e instanceof Error ? e.message : "unknown")),
     ).toEqual([]);
@@ -410,15 +595,12 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
 }
 
 test.skipIf(!e2eEnabled)(
-  "U1 U2 U3 U4 U5 U6 U7 U9 U10 U11 U15 U17 U19 U20: shared connect survives worker recreation and two competing choices",
+  "G1 U1–U7 U9–U11 U15–U17 U19 U20: shared connect survives worker recreation and competing choices",
   () => sharedFlow(false),
   60_000,
 );
 
-// After F2 (PR #61) lands, replace skip with skipIf(!e2eEnabled). The follower
-// outcome must be completed, with the leader's event ID, its own fence and session_applied=false.
-// oxlint-disable-next-line vitest/no-disabled-tests -- F2 supplies the outcome evidence this assertion requires
-test.skip(
+test.skipIf(!e2eEnabled)(
   "F2 U18/U20: a stopped follower's replay history is confirmed from outcome across rotation",
   () => sharedFlow(true),
   90_000,

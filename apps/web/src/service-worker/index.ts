@@ -45,8 +45,10 @@ const handler = new PushHandler({
   open: openWorkerSession(self.location.origin, clock),
   syncClock: syncClock(self.location.origin, clock),
   notifier,
-  temporaryUpdates: jobProtocol === 2,
-  onRevoked: (account) => notifier.closeAccount(account),
+  ...(jobProtocol === 2 && {
+    reserveUpdate: (instance: string) => notifier.reserve(instance),
+    onRevoked: (account: string) => notifier.closeAccount(account),
+  }),
   approvalChannel,
   approvalMailbox: new ApprovalMailbox(db),
   diagnostics,
@@ -108,16 +110,19 @@ function payload(event: PushEvent): unknown {
 self.addEventListener("push", (event) => {
   const data = payload(event);
   const message = shared === undefined ? null : parsePushMessage(data);
+  const keepAlive = (cleanup: Promise<void>) => {
+    event.waitUntil(cleanup);
+  };
   if (shared !== undefined && message?.type === "job") {
     event.waitUntil(
       shared
-        .push(message)
+        .push(message, keepAlive)
         .catch(() => {})
         .then(() => shared.tick(message.account_id)),
     );
   } else if (shared !== undefined && message?.type === "sync") {
-    event.waitUntil(handler.handle(data).then(() => shared.tick(message.account_id)));
-  } else event.waitUntil(handler.handle(data));
+    event.waitUntil(handler.handle(data, keepAlive).then(() => shared.tick(message.account_id)));
+  } else event.waitUntil(handler.handle(data, keepAlive));
   event.waitUntil(collect());
 });
 

@@ -15,7 +15,7 @@ import { freshFactory, hex, tab } from "../storage/test-support.ts";
 import { SharedLocks } from "./handoff-e2e-locks.ts";
 import { SharedMailbox, clearSharedMailboxIn } from "./shared-mailbox.ts";
 import { SharedWorker } from "./shared-worker.ts";
-import type { NotificationCleanup } from "./notification-cleanup.ts";
+import { NotificationCleanup } from "./notification-cleanup.ts";
 import { jobLockName } from "../ui/confirm-contract.ts";
 import { jobTag, NOTICE_ASK, NOTICE_JOB, type NoticeSpec } from "./notice.ts";
 
@@ -64,9 +64,10 @@ function rig() {
   let now = 100;
   const run = vi.fn<() => Promise<PushResult>>(() => Promise.resolve({ kind: "ignored" }));
   const show = vi.fn<(spec: NoticeSpec, instance?: string) => Promise<void>>(noOp);
-  const close = vi.fn<(tag: string, instance: string) => Promise<void>>(noOp);
+  const reserve = vi.fn<NotificationCleanup["reserve"]>(noOp);
   const current = vi.fn<NotificationCleanup["current"]>(() => Promise.resolve([]));
   const closeCurrent = vi.fn<typeof noOp>(noOp);
+  const syncClock = vi.fn<() => Promise<boolean>>(() => Promise.resolve(true));
   const changed = vi.fn<typeof noOp>(noOp);
   const report = vi.fn<(where: string, error: unknown) => void>();
   const inspect = vi.fn<() => Promise<JobOutcome>>(() => Promise.resolve(outcome));
@@ -85,19 +86,21 @@ function rig() {
         pending: new Map(),
       } as unknown as PermissionSnapshot,
     });
-  const make = () =>
+  const make = (notifier?: NotificationCleanup) =>
     new SharedWorker({
       db,
       locks,
       changed,
       report,
-      syncClock: () => Promise.resolve(true),
-      notifier: {
-        current,
-        show,
-        close,
-        closeCurrent,
-      } as unknown as NotificationCleanup,
+      syncClock,
+      notifier:
+        notifier ??
+        ({
+          current,
+          show,
+          reserve,
+          closeCurrent,
+        } as unknown as NotificationCleanup),
       open: () =>
         Promise.resolve({
           account,
@@ -114,8 +117,9 @@ function rig() {
     locks,
     run,
     show,
-    close,
+    reserve,
     closeCurrent,
+    syncClock,
     changed,
     report,
     inspect,
@@ -170,7 +174,7 @@ test("R2: a push waits briefly for the job lock and publishes the approval notic
     { ifAvailable: true },
     () => release.promise,
   );
-  r.close.mockImplementationOnce(() => {
+  r.reserve.mockImplementationOnce(() => {
     general.resolve();
     return noOp();
   });
@@ -203,6 +207,82 @@ test("a late push restores a still-visible approval with the same tag and no ren
     renotify: false,
     data: { approvalFence: 1 },
   });
+});
+
+test("G2: tick restores the visible approval after all push lock attempts fail", async () => {
+  const r = rig();
+  const tag = jobTag(account, job);
+  let visible: Awaited<ReturnType<NotificationCleanup["current"]>>[number] | undefined;
+  const shown: unknown[] = [];
+  const journal = new Map<string, Response>();
+  const notifier = new NotificationCleanup(
+    {
+      getNotifications: () => Promise.resolve(visible === undefined ? [] : [visible]),
+      showNotification: (_title, options) => {
+        const data: unknown = options?.data;
+        const next = {
+          data,
+          tag: options?.tag ?? "",
+          close: () => {
+            if (visible === next) visible = undefined;
+          },
+        };
+        visible = next;
+        shown.push(data);
+        return noOp();
+      },
+    },
+    {
+      has: () => Promise.resolve(journal.size > 0),
+      open: () =>
+        Promise.resolve({
+          keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
+          match: (url) => Promise.resolve(journal.get(url)),
+          put: (url, response) => {
+            journal.set(url, response);
+            return noOp();
+          },
+          delete: (url) => Promise.resolve(journal.delete(url)),
+        }),
+    },
+    "https://rime.example",
+  );
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const sw = r.make(notifier);
+    await sw.tick(account);
+    expect(visible).toMatchObject({ tag, data: { approvalFence: 1 } });
+    const release = Promise.withResolvers<void>();
+    const locked = r.locks.request(
+      jobLockName(account, job),
+      { ifAvailable: true },
+      () => release.promise,
+    );
+    const delivery = sw.push(push);
+    await vi.advanceTimersByTimeAsync(300);
+    await delivery;
+    await sw.tick(account);
+    expect(r.inspect).toHaveBeenCalledOnce();
+    expect(shown).toHaveLength(2);
+    expect(visible?.data).not.toHaveProperty("approvalFence");
+    expect(journal.size).toBe(1);
+
+    release.resolve();
+    await locked;
+    await sw.tick(account);
+    await sw.resume(account, job);
+    expect(shown).toHaveLength(3);
+    expect(visible).toMatchObject({ tag, data: { approvalFence: 1 } });
+    await vi.advanceTimersByTimeAsync(31_000);
+    await notifier.collect();
+    expect(visible).toMatchObject({ tag, data: { approvalFence: 1 } });
+    expect(await r.mailbox.read({ account, device, job })).toMatchObject({ phase: "ready" });
+    visible?.close();
+    await sw.resume(account, job);
+    expect(shown).toHaveLength(3);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("a tick retries a failed approval display and uses generic text when details are off", async () => {
@@ -241,18 +321,34 @@ test("repeated notification failures report each error name once per worker", as
   ]);
 });
 
-test("R5: a stalled getNotifications cannot postpone the first display past 250 ms", async () => {
+test("G1/R5: a stalled notification lookup and journal cannot block claim or resume", async () => {
   const r = rig();
-  r.current.mockReturnValueOnce(Promise.withResolvers<[]>().promise);
+  r.current.mockReturnValue(Promise.withResolvers<[]>().promise);
+  r.reserve.mockReturnValue(Promise.withResolvers<void>().promise);
+  r.closeCurrent.mockReturnValue(Promise.withResolvers<void>().promise);
   r.outcome({ job_id: job, state: "open", session_applied: false });
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   try {
-    const delivery = r.make().push(push);
+    const sw = r.make();
+    const delivery = sw.push(push);
     await vi.advanceTimersByTimeAsync(249);
     expect(r.show).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await delivery;
     expect(r.show.mock.lastCall?.[0].options.body).toBe(NOTICE_JOB);
+    expect(r.syncClock).toHaveBeenCalledOnce();
+    expect(r.run).toHaveBeenCalledOnce();
+    expect(r.reserve).toHaveBeenCalledWith(r.show.mock.lastCall?.[1]);
+
+    r.outcome(wait);
+    await sw.tick(account);
+    const row = await r.mailbox.read({ account, device, job });
+    if (row === undefined) throw new Error("missing projected form");
+    await r.mailbox.submit(row, { action: "deny" }, 100);
+    await sw.resume(account, job);
+    expect(r.closeCurrent).toHaveBeenCalledOnce();
+    expect(r.changed).toHaveBeenCalledTimes(2);
+    expect(r.run).toHaveBeenCalledTimes(2);
   } finally {
     vi.useRealTimers();
   }
