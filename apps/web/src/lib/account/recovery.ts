@@ -24,7 +24,12 @@ import {
 } from "./index.ts";
 import type { KitWasm, RecoveryRecipient } from "./recovery-kit.ts";
 import { rememberDevice } from "./registration.ts";
-import { dropMeta, failure, getMeta, putMeta } from "./recovery-state.ts";
+import {
+  removeRecoveryState,
+  failure,
+  getRecoveryState,
+  saveRecoveryState,
+} from "./recovery-state.ts";
 
 interface ReplacementOffer {
   enrollmentId: string;
@@ -64,7 +69,7 @@ export class RecoveryBrowser {
     const slot = `recovery-browser:${origin}`;
     const [current, own] = await Promise.all([
       currentDevicePublicKey(db),
-      getMeta<{ deviceKey: string }>(db, slot),
+      getRecoveryState<{ deviceKey: string }>(db, { kind: "recovery-browser", origin }),
     ]);
     if (current === null ? !canStart : own?.deviceKey !== current) failure();
     const key = current === null ? wasm.DeviceKey.generate() : await openCurrentDevice(wasm, db);
@@ -155,15 +160,20 @@ export class RecoveryBrowser {
       "recovery_kit",
       ops,
     );
-    await putMeta(db, this.replacementSlot(recipient), [
+    await saveRecoveryState(db, this.replacementSlot(recipient), [
       { enrollmentId: offered.user.enrollmentId, operation: ops.user },
       { enrollmentId: offered.signer.enrollmentId, operation: ops.signer },
     ] satisfies ReplacementOffer[]);
     return () => this.publishReplacement(recipient);
   }
 
-  private replacementSlot(recipient: string): string {
-    return `replacement-kit:${this.api.origin}:${this.key.publicKey}:${recipient}`;
+  private replacementSlot(recipient: string) {
+    return {
+      kind: "replacement-kit",
+      origin: this.api.origin,
+      source: this.key.publicKey,
+      recipient,
+    } as const;
   }
 
   async publishReplacement(recipient: string): Promise<void> {
@@ -183,14 +193,14 @@ export class RecoveryBrowser {
       failure();
     await publishMembership(log);
     const slot = this.replacementSlot(recipient);
-    const offers = await getMeta<ReplacementOffer[]>(db, slot);
+    const offers = await getRecoveryState<ReplacementOffer[]>(db, slot);
     if (offers) {
       await Promise.all(
         offers.map(({ enrollmentId, operation }) =>
           finishReshare(db, api, enrollmentId, operation),
         ),
       );
-      await dropMeta(db, slot);
+      await removeRecoveryState(db, slot);
     }
   }
 

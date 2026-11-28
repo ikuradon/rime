@@ -14,7 +14,7 @@ export async function appendKnownShare(
 ): Promise<void> {
   assertHex32(accountId, "account id");
   assertHex33(verifyingShare, "verifying share");
-  await commit(source, [STORES.knownShares], (tx) => {
+  await commit(source, "known-share", (tx) => {
     const store = tx.objectStore(STORES.knownShares);
     onSuccess(store.count([accountId, verifyingShare]), (count) => {
       if (count === 0) {

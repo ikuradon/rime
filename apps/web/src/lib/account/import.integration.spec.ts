@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { opId } from "../api/index.ts";
-import { listOps, STORES, transact, type DbSource } from "../storage/index.ts";
-import { onSuccess } from "../storage/db.ts";
+import { listOps, STORES, type DbSource } from "../storage/index.ts";
+import { onSuccess, transact } from "../storage/db.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import { nsecOf } from "../storage/wasm-support.ts";
 import {

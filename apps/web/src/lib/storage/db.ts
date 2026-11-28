@@ -1,9 +1,9 @@
-import type { StoreName } from "./schema.ts";
+import { STORES, type StoreName } from "./schema.ts";
 
-/** Something that hands out an open database; `Connection` is the real one. */
-export interface DbSource {
-  db(): Promise<IDBDatabase>;
-}
+import type { Connection } from "./connection.ts";
+import { connectionState } from "./connection-state.ts";
+
+export type DbSource = Connection;
 
 type Body<T> = (
   tx: IDBTransaction,
@@ -32,7 +32,7 @@ function asError(error: unknown, fallback: string): Error {
  * durability.
  */
 // oxlint-disable-next-line eslint/max-lines-per-function -- Transaction, cancellation and completion must share one lifetime.
-export async function transact<T>(
+async function runTransaction<T>(
   source: DbSource,
   stores: readonly StoreName[],
   mode: IDBTransactionMode,
@@ -90,7 +90,8 @@ export async function transact<T>(
 }
 
 async function open(source: DbSource, signal?: AbortSignal): Promise<IDBDatabase> {
-  if (signal === undefined) return source.db();
+  const { open: acquire } = connectionState(source);
+  if (signal === undefined) return acquire();
   signal.throwIfAborted();
   const cancelled = Promise.withResolvers<never>();
   const abort = (): void => {
@@ -98,24 +99,69 @@ async function open(source: DbSource, signal?: AbortSignal): Promise<IDBDatabase
   };
   signal.addEventListener("abort", abort, { once: true });
   try {
-    return await Promise.race([source.db(), cancelled.promise]);
+    return await Promise.race([acquire(), cancelled.promise]);
   } finally {
     signal.removeEventListener("abort", abort);
   }
 }
 
-/** `transact` for a body that returns nothing: resolves after the commit. */
-export async function commit(
+/** Read-only transactions are private to storage. */
+export function transact<T>(
   source: DbSource,
   stores: readonly StoreName[],
+  mode: "readonly",
+  initial: T,
+  body: Body<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (mode !== "readonly") throw new TypeError("read-only storage mode required");
+  return runTransaction(source, stores, mode, initial, body, signal);
+}
+
+const revocationStores = [STORES.meta, STORES.deviceAccounts, STORES.shares] as const;
+const storesByOperation = {
+  "device-key": [STORES.deviceKeys, STORES.meta],
+  "device-account": [STORES.deviceKeys, STORES.deviceAccounts],
+  enrollment: [STORES.enrollments],
+  "known-share": [STORES.knownShares],
+  operation: [STORES.ops],
+  pairing: [STORES.meta],
+  "recovery-state": [STORES.meta],
+  share: [STORES.shares],
+  quarantine: [STORES.shares, STORES.quarantine],
+  revocation: revocationStores,
+  "worker-revocation": [...revocationStores, STORES.permissionLog, STORES.approvalMailbox],
+  "permission-log": [STORES.permissionLog],
+  approval: [STORES.approvalMailbox],
+  "approval-with-revocation-check": [STORES.approvalMailbox, STORES.permissionLog],
+  diagnostics: [STORES.workerDiagnostics],
+} as const satisfies Record<string, readonly StoreName[]>;
+
+type WriteOperation = keyof typeof storesByOperation;
+
+/** The operation determines the write transaction's scope. */
+export function write<T>(
+  source: DbSource,
+  operation: WriteOperation,
+  initial: T,
+  body: Body<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!Object.hasOwn(storesByOperation, operation))
+    throw new TypeError("unknown storage operation");
+  return runTransaction(source, storesByOperation[operation], "readwrite", initial, body, signal);
+}
+
+export function commit(
+  source: DbSource,
+  operation: WriteOperation,
   body: (tx: IDBTransaction, fail: (error: unknown) => void) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  await transact<null>(
+  return write(
     source,
-    stores,
-    "readwrite",
-    null,
+    operation,
+    undefined,
     (tx, _done, fail) => {
       body(tx, fail);
     },

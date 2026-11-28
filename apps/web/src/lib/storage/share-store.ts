@@ -1,5 +1,5 @@
 import { assertBytes, assertHex32, copyBytes, sameBytes } from "./bytes.ts";
-import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { commit, onSuccess, transact, write, type DbSource } from "./db.ts";
 import { isQuarantineRecord, isShareRecord, row } from "./records.ts";
 import {
   STORES,
@@ -63,7 +63,7 @@ export async function writeShare(
   assertHex32(pairIdHex, "pairId");
   assertBytes(bytes, "share bytes");
   const own = copyBytes(bytes);
-  await commit(source, [STORES.shares], (tx, fail) => {
+  await commit(source, "share", (tx, fail) => {
     const store = tx.objectStore(STORES.shares);
     onSuccess(store.get(pairIdHex), (value) => {
       try {
@@ -106,26 +106,20 @@ export async function deleteRemnantIfUnchanged(
   assertHex32(pairIdHex, "pairId");
   assertBytes(inspected, "inspected bytes");
   const expected = copyBytes(inspected);
-  const outcome = await transact<boolean>(
-    source,
-    [STORES.shares],
-    "readwrite",
-    false,
-    (tx, done, fail) => {
-      const store = tx.objectStore(STORES.shares);
-      onSuccess(store.get(pairIdHex), (value) => {
-        try {
-          const existing = row(value, isShareRecord, "share");
-          if (existing !== undefined && sameBytes(existing.bytes, expected)) {
-            store.delete(pairIdHex);
-            done(true);
-          }
-        } catch (error) {
-          fail(error);
+  const outcome = await write<boolean>(source, "share", false, (tx, done, fail) => {
+    const store = tx.objectStore(STORES.shares);
+    onSuccess(store.get(pairIdHex), (value) => {
+      try {
+        const existing = row(value, isShareRecord, "share");
+        if (existing !== undefined && sameBytes(existing.bytes, expected)) {
+          store.delete(pairIdHex);
+          done(true);
         }
-      });
-    },
-  );
+      } catch (error) {
+        fail(error);
+      }
+    });
+  });
   return outcome;
 }
 
@@ -144,35 +138,29 @@ export async function quarantineShare(
   assertHex32(pairIdHex, "pairId");
   assertBytes(inspected, "inspected bytes");
   const expected = copyBytes(inspected);
-  const outcome = await transact<boolean>(
-    source,
-    [STORES.shares, STORES.quarantine],
-    "readwrite",
-    false,
-    (tx, done, fail) => {
-      const shares = tx.objectStore(STORES.shares);
-      onSuccess(shares.get(pairIdHex), (value) => {
-        try {
-          const existing = row(value, isShareRecord, "share");
-          if (existing === undefined || !sameBytes(existing.bytes, expected)) {
-            return;
-          }
-          const entry: QuarantineRecord = {
-            pairId: pairIdHex,
-            bytes: copyBytes(existing.bytes),
-            reason,
-            quarantinedAt: Date.now(),
-          };
-          // Both requests are in this transaction: either both commit or neither.
-          tx.objectStore(STORES.quarantine).add(entry);
-          shares.delete(pairIdHex);
-          done(true);
-        } catch (error) {
-          fail(error);
+  const outcome = await write<boolean>(source, "quarantine", false, (tx, done, fail) => {
+    const shares = tx.objectStore(STORES.shares);
+    onSuccess(shares.get(pairIdHex), (value) => {
+      try {
+        const existing = row(value, isShareRecord, "share");
+        if (existing === undefined || !sameBytes(existing.bytes, expected)) {
+          return;
         }
-      });
-    },
-  );
+        const entry: QuarantineRecord = {
+          pairId: pairIdHex,
+          bytes: copyBytes(existing.bytes),
+          reason,
+          quarantinedAt: Date.now(),
+        };
+        // Both requests are in this transaction: either both commit or neither.
+        tx.objectStore(STORES.quarantine).add(entry);
+        shares.delete(pairIdHex);
+        done(true);
+      } catch (error) {
+        fail(error);
+      }
+    });
+  });
   return outcome;
 }
 

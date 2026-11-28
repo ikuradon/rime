@@ -20,7 +20,12 @@ import {
   type ReshareSource,
   type SaveAndReadKit,
 } from "./index.ts";
-import { dropMeta, failure, getMeta, putMeta } from "./recovery-state.ts";
+import {
+  removeRecoveryState,
+  failure,
+  getRecoveryState,
+  saveRecoveryState,
+} from "./recovery-state.ts";
 import { RecoveryCapacity } from "./recovery-capacity.ts";
 
 export type KitWasm = AccountWasm & RecoveryWasm;
@@ -79,15 +84,20 @@ export class RecoveryKit {
     };
   }
 
-  private slot(recipient: string): string {
-    return `kit-recovery:${this.api.origin}:${this.source.key.publicKey}:${recipient}`;
+  private slot(recipient: string) {
+    return {
+      kind: "kit-recovery",
+      origin: this.api.origin,
+      source: this.source.key.publicKey,
+      recipient,
+    } as const;
   }
 
   async offer({ deviceKey, invite, retainedUser }: RecoveryRecipient): Promise<void> {
     if (this.recipient !== undefined) failure();
     const { wasm, db, api, source } = this;
     const slot = this.slot(deviceKey);
-    const previous = await getMeta<Offers>(db, slot);
+    const previous = await getRecoveryState<Offers>(db, slot);
     if (invite === null) {
       if (!previous || retainedUser !== null) failure();
       this.recipient = deviceKey;
@@ -119,7 +129,7 @@ export class RecoveryKit {
       user = previous.pairs.user;
     }
     const pairs = { user, signer: await offer("signer") };
-    await putMeta(db, slot, { pairs, ops });
+    await saveRecoveryState(db, slot, { pairs, ops });
     this.recipient = deviceKey;
     if (previous) await this.clean(previous, retainedUser);
   }
@@ -141,7 +151,7 @@ export class RecoveryKit {
     if (recipient === undefined) failure();
     const list = await devices(this.api);
     const device = list.devices.find((entry) => entry.device_key === recipient);
-    const offer = await getMeta<Offers>(this.db, this.slot(recipient));
+    const offer = await getRecoveryState<Offers>(this.db, this.slot(recipient));
     if (!offer || device?.kind !== "browser" || device.state !== "active") failure();
     for (const purpose of ["user", "signer"] as const) {
       if (
@@ -163,7 +173,7 @@ export class RecoveryKit {
     const recipient = this.recipient;
     if (recipient === undefined || !this.handedOff || !sameHead(head, this.handedOff)) failure();
     const slot = this.slot(recipient);
-    const offer = await getMeta<Offers>(this.db, slot);
+    const offer = await getRecoveryState<Offers>(this.db, slot);
     if (!offer) failure();
     // The handoff already verified this head. Check for any newer record
     // immediately before revocation, without reading the whole log again.
@@ -173,7 +183,7 @@ export class RecoveryKit {
     const result = await revokeDevice(this.api, this.source.key.publicKey);
     if (result.state !== "revoked") failure();
     await this.clean(offer);
-    await dropMeta(this.db, slot);
+    await removeRecoveryState(this.db, slot);
   }
 
   free(): void {

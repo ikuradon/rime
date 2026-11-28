@@ -1,6 +1,6 @@
 export { Connection, type ConnectionOptions } from "./connection.ts";
 export { SchemaOutdatedError } from "./schema-errors.ts";
-export { transact, type DbSource } from "./db.ts";
+export type { DbSource } from "./db.ts";
 export {
   accountOfDeviceKey,
   bindDeviceKeyToAccount,
@@ -47,3 +47,39 @@ export {
   writeShare,
   type JsShareStore,
 } from "./share-store.ts";
+export {
+  type VerifiedEntry,
+  type LocalLog,
+  type Candidate,
+  type CandidateLog,
+  type PermissionLogScope,
+  forgetPermissionLog,
+  LogStore,
+} from "./permission-store.ts";
+export { reserveLocalSignature } from "./auto-sign.ts";
+export {
+  BrowserSlotsFull,
+  failure,
+  getRecoveryState,
+  saveRecoveryState,
+  removeRecoveryState,
+} from "./recovery-state.ts";
+export { type ApprovalIds, MAILBOX_IO_MS, ApprovalMailbox } from "./approval-mailbox.ts";
+export {
+  SHARED_APPROVAL_CHANNEL,
+  type SharedApprovalRow,
+  sharedHint,
+  SharedMailbox,
+} from "./shared-mailbox.ts";
+export {
+  type CleanupIntent,
+  NotificationMailbox,
+  notificationSettings,
+} from "./notification-mailbox.ts";
+export {
+  type WorkerEvent,
+  type LocalEvent,
+  type Diagnostic,
+  DIAGNOSTIC_LIMIT,
+  WorkerDiagnostics,
+} from "./diagnostics.ts";

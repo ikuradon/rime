@@ -2,11 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
 import { jobTag } from "../lib/worker/notice.ts";
-import { freshFactory } from "../lib/storage/test-support.ts";
+import { rawCommit, freshFactory } from "../lib/storage/test-support.ts";
 import { Connection } from "../lib/storage/connection.ts";
 import { STORES } from "../lib/storage/schema.ts";
-import { commit } from "../lib/storage/db.ts";
-import { recordCleanup } from "../lib/worker/notification-mailbox.ts";
+import { recordCleanup } from "../lib/storage/notification-mailbox.ts";
 import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
 
 // 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
@@ -186,7 +185,7 @@ describe("service worker wiring", () => {
     vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const db = new Connection();
-    await commit(db, [STORES.approvalMailbox], (tx) => {
+    await rawCommit(db, [STORES.approvalMailbox], (tx) => {
       recordCleanup(tx, { account: accountId, job: jobId });
     });
     const tag = jobTag(accountId, jobId);

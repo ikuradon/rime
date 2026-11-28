@@ -5,10 +5,9 @@ import type { ApiClient } from "../api/index.ts";
 import { bindDeviceKeyToAccount, saveDeviceKey } from "../storage/device-keys.ts";
 import { readShare, writeShare } from "../storage/share-store.ts";
 import { STORES } from "../storage/schema.ts";
-import { bytes, freshFactory, hex, tab } from "../storage/test-support.ts";
+import { rawCommit, rawDb, bytes, freshFactory, hex, tab } from "../storage/test-support.ts";
 import type { PairingIdentity } from "../storage/index.ts";
 import { handleRevoked, type RevokedEnv } from "./revoked.ts";
-import { commit } from "../storage/db.ts";
 
 const key = hex(0x11);
 const account = hex(0x22);
@@ -68,7 +67,7 @@ const origin = "https://rime.example";
 
 /** この端末の権限ログの墓標が立っているか（取引の外から読む）。 */
 async function tombstoned(db: ReturnType<typeof tab>): Promise<boolean> {
-  const idb = await db.db();
+  const idb = await rawDb(db);
   return new Promise((resolve, reject) => {
     const request = idb
       .transaction(STORES.permissionLog)
@@ -89,12 +88,12 @@ describe("revoked push", () => {
     const otherKey = hex(0x77);
     const entry = ["shared", account, key, hex(0x66)];
     const otherEntry = ["shared", account, otherKey, hex(0x66)];
-    await commit(e.db, [STORES.approvalMailbox], (tx) => {
+    await rawCommit(e.db, [STORES.approvalMailbox], (tx) => {
       const store = tx.objectStore(STORES.approvalMailbox);
       store.put("revoked device", entry);
       store.put("other device", otherEntry);
     });
-    const idb = await e.db.db();
+    const idb = await rawDb(e.db);
     const transactions = vi.spyOn(idb, "transaction");
     await expect(handleRevoked(e.value, message)).resolves.toBe("handled");
     const writes = transactions.mock.calls.filter(([, mode]) => mode === "readwrite");

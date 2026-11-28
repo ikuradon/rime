@@ -1,0 +1,75 @@
+import type { Connection } from "./connection.ts";
+import { SchemaOutdatedError } from "./schema-errors.ts";
+import { upgrade } from "./schema.ts";
+
+interface ConnectionState {
+  open(this: void): Promise<IDBDatabase>;
+  close(this: void): void;
+}
+
+const states = new WeakMap<Connection, ConnectionState>();
+
+export function installConnection(connection: Connection, state: ConnectionState): void {
+  states.set(connection, state);
+}
+
+export function connectionState(connection: Connection): ConnectionState {
+  const state = states.get(connection);
+  if (state === undefined) throw new TypeError("invalid storage connection");
+  return state;
+}
+
+function closeDatabase(db: IDBDatabase): void {
+  db.close();
+}
+
+/** Cache one native connection and drop it on version change or browser close. */
+export function connect(
+  requestOpen: () => IDBOpenDBRequest,
+  onBlocked?: () => void,
+): ConnectionState {
+  let opened: Promise<IDBDatabase> | undefined;
+  function open(): Promise<IDBDatabase> {
+    if (opened !== undefined) return opened;
+    const pending = new Promise<IDBDatabase>((resolve, reject) => {
+      const request = requestOpen();
+      request.addEventListener("upgradeneeded", (event) => {
+        if (request.transaction) upgrade(request.result, request.transaction, event.oldVersion);
+      });
+      request.addEventListener("success", () => {
+        const db = request.result;
+        const drop = (): void => {
+          if (opened === pending) opened = undefined;
+          db.close();
+        };
+        db.addEventListener("versionchange", drop);
+        db.addEventListener("close", drop);
+        resolve(db);
+      });
+      request.addEventListener("blocked", () => {
+        onBlocked?.();
+      });
+      request.addEventListener("error", () => {
+        const { error } = request;
+        reject(
+          error?.name === "VersionError"
+            ? new SchemaOutdatedError()
+            : (error ?? new Error("could not open the database")),
+        );
+      });
+    });
+    opened = pending;
+    void pending.catch(() => {
+      if (opened === pending) opened = undefined;
+    });
+    return pending;
+  }
+  return {
+    open,
+    close() {
+      const pending = opened;
+      opened = undefined;
+      void pending?.then(closeDatabase, () => {});
+    },
+  };
+}

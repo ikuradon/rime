@@ -8,7 +8,7 @@ import {
   loadCurrentDeviceKey,
   saveDeviceKey,
 } from "./device-keys.ts";
-import { bytes, freshFactory, hex, tab } from "./test-support.ts";
+import { rawDb, bytes, freshFactory, hex, tab } from "./test-support.ts";
 
 describe("device keys", () => {
   const key = hex(0x11);
@@ -82,7 +82,7 @@ describe("device key pointer", () => {
     ]);
     expect(results.map(({ status }) => status).toSorted()).toEqual(["fulfilled", "rejected"]);
     const current = await currentDevicePublicKey(tabA);
-    const db = await tabA.db();
+    const db = await rawDb(tabA);
     const get = db.transaction("meta").objectStore("meta").get(slot);
     const metadata = await new Promise<unknown>((resolve, reject) => {
       get.addEventListener("success", () => {

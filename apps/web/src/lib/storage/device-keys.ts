@@ -33,7 +33,7 @@ export async function saveDeviceKey(
   assertHex32(publicKeyHex, "device public key");
   assertBytes(exported, "device key bytes");
   const own = copyBytes(exported);
-  await commit(source, [STORES.deviceKeys, STORES.meta], (tx, fail) => {
+  await commit(source, "device-key", (tx, fail) => {
     const keys = tx.objectStore(STORES.deviceKeys);
     const meta = tx.objectStore(STORES.meta);
     const record: DeviceKeyRecord = { publicKey: publicKeyHex, bytes: own, createdAt: Date.now() };
@@ -121,7 +121,7 @@ export async function bindDeviceKeyToAccount(
 ): Promise<void> {
   assertHex32(publicKeyHex, "device public key");
   assertHex32(accountId, "account id");
-  await commit(source, [STORES.deviceKeys, STORES.deviceAccounts], (tx, fail) => {
+  await commit(source, "device-account", (tx, fail) => {
     onSuccess(tx.objectStore(STORES.deviceKeys).count(publicKeyHex), (count) => {
       if (count === 0) {
         fail(new Error("no such device key"));

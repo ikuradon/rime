@@ -63,7 +63,7 @@ export function savePairingIdentity(
   identity: PairingIdentity,
 ): Promise<void> {
   const id = key(origin, deviceKey);
-  return commit(source, [STORES.meta], (tx) => {
+  return commit(source, "pairing", (tx) => {
     tx.objectStore(STORES.meta).put(identity, id);
   });
 }
@@ -95,7 +95,7 @@ export function clearPairingIdentity(
   deviceKey: string,
 ): Promise<void> {
   const id = key(origin, deviceKey);
-  return commit(source, [STORES.meta], (tx) => {
+  return commit(source, "pairing", (tx) => {
     tx.objectStore(STORES.meta).delete(id);
   });
 }

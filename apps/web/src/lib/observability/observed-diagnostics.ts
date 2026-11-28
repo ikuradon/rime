@@ -1,4 +1,4 @@
-import type { DbSource } from "../storage/db.ts";
+import type { DbSource } from "../storage/index.ts";
 import { WorkerDiagnostics, type WorkerEvent } from "../worker/diagnostics.ts";
 import type { WorkerTimeline } from "./timeline.ts";
 

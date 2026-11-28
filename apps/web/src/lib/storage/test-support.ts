@@ -2,15 +2,39 @@
 import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 
-import { Connection } from "./connection.ts";
+import { Connection, type ConnectionOptions } from "./connection.ts";
+import { DB_NAME, SCHEMA_VERSION } from "./schema.ts";
+import { connect, connectionState, installConnection } from "./connection-state.ts";
 
 /** A fresh, empty IndexedDB; each connection from it is one "tab". */
 export function freshFactory(): IDBFactory {
   return new IDBFactory();
 }
 
-export function tab(factory: IDBFactory, version?: number): Connection {
-  return new Connection(version === undefined ? { factory } : { factory, version });
+export function tab(
+  factory: IDBFactory,
+  version?: number,
+  options?: ConnectionOptions,
+): Connection {
+  const connection = new Connection(options);
+  installConnection(
+    connection,
+    connect(
+      () => factory.open(options?.name ?? DB_NAME, version ?? SCHEMA_VERSION),
+      options?.onBlocked,
+    ),
+  );
+  return connection;
+}
+
+export function rawDb(connection: Connection): Promise<IDBDatabase> {
+  return connectionState(connection).open();
+}
+
+export function mockConnection(open: () => Promise<IDBDatabase>): Connection {
+  const connection = new Connection();
+  installConnection(connection, { open, close: () => {} });
+  return connection;
 }
 
 export function hex(byte: number, length = 32): string {
@@ -42,22 +66,53 @@ export async function withPatchedStore(
   }
 }
 
-/** Reads and writes a row behind the module's back (to simulate another writer). */
-export async function rawPut(
+export async function rawCommit(
+  connection: Connection,
+  stores: string[],
+  body: (tx: IDBTransaction) => void,
+): Promise<void> {
+  const db = await rawDb(connection);
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(stores, "readwrite");
+    tx.addEventListener("complete", () => {
+      resolve();
+    });
+    tx.addEventListener("abort", () => {
+      reject(tx.error ?? new Error("raw write aborted"));
+    });
+    try {
+      body(tx);
+    } catch (error) {
+      tx.abort();
+      reject(error instanceof Error ? error : new Error("raw write failed"));
+    }
+  });
+}
+
+export function rawPut(
   connection: Connection,
   store: string,
   key: IDBValidKey,
   value: unknown,
 ): Promise<void> {
-  const db = await connection.db();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(store, "readwrite");
+  return rawCommit(connection, [store], (tx) => {
     tx.objectStore(store).put(value, key);
-    tx.addEventListener("complete", () => {
-      resolve();
+  });
+}
+
+export async function rawGet(
+  connection: Connection,
+  store: string,
+  key: IDBValidKey,
+): Promise<unknown> {
+  const db = await rawDb(connection);
+  return new Promise((resolve, reject) => {
+    const request = db.transaction(store).objectStore(store).get(key);
+    request.addEventListener("success", () => {
+      resolve(request.result);
     });
-    tx.addEventListener("error", () => {
-      reject(tx.error ?? new Error("raw put failed"));
+    request.addEventListener("error", () => {
+      reject(request.error ?? new Error("raw read failed"));
     });
   });
 }

@@ -1,14 +1,129 @@
-// ESLint runs only on `.svelte` files.
-//
-// Oxlint (via `vp check`) lints every .ts/.js file and the <script> blocks of
-// .svelte files, but it cannot see Svelte templates. eslint-plugin-svelte
-// fills that gap (e.g. `{@html}` XSS, invalid bindings, unused
-// svelte-ignore comments). JS/TS rules stay with Oxlint so the two linters do
-// not report the same problem twice.
+// Oxlint handles general TS/JS rules. ESLint applies the storage boundary to
+// product scripts and also checks Svelte templates.
+import { dirname, resolve } from "node:path";
 import svelte from "eslint-plugin-svelte";
 import { defineConfig } from "eslint/config";
 import globals from "globals";
 import ts from "typescript-eslint";
+
+const sourceFiles = ["apps/{web,kit}/src/**/*.{ts,js,svelte}", "packages/*/src/**/*.{ts,js}"];
+const helperNames = [
+  "clients-logout-test-support",
+  "confirm-support",
+  "flow-support",
+  "handler-support",
+  "handoff-e2e-locks",
+  "handoff-e2e-server",
+  "handoff-e2e-support",
+  "integration-support",
+  "recovery.integration-support",
+  "recovery-assertions",
+  "session-support",
+  "signed-record-support",
+  "test-support",
+  "wasm-support",
+];
+const testFiles = ["**/*.spec.*", ...helperNames.map((name) => `**/${name}.ts`)];
+const storagePath = "/apps/web/src/lib/storage/";
+const publicStorage = new Set(["index.ts", "connection.ts", "bytes.ts"]);
+const rawMembers = new Set([
+  "indexedDB",
+  "transaction",
+  "objectStore",
+  "openCursor",
+  "openKeyCursor",
+]);
+const webLib = resolve(import.meta.dirname, "apps/web/src/lib");
+
+/** @param {string} name */
+function rawIndexedDb(name) {
+  return rawMembers.has(name) || /^IDB[A-Z]/u.test(name);
+}
+
+/**
+ * @param {string} filename
+ * @param {string} specifier
+ * @returns {"test" | "internal" | null}
+ */
+function blockedImport(filename, specifier) {
+  if (
+    specifier.startsWith("fake-indexeddb") ||
+    helperNames.some(
+      (name) => specifier.endsWith(`/${name}.ts`) || specifier.endsWith(`/${name}`),
+    ) ||
+    /\.spec\./u.test(specifier)
+  ) {
+    return "test";
+  }
+  const resolved = resolve(
+    dirname(filename),
+    specifier.replace(/^(?:\$lib|#lib)\//u, webLib + "/"),
+  );
+  const marker = resolved.indexOf(storagePath);
+  if (marker === -1 || filename.includes(storagePath)) return null;
+  const target = resolved.slice(marker + storagePath.length);
+  return publicStorage.has(target) ? null : "internal";
+}
+
+/** @type {import("eslint").Rule.RuleModule} */
+const storageBoundary = {
+  meta: {
+    messages: {
+      internal: "Import the public storage API.",
+      test: "Test helpers cannot be imported by product code.",
+      raw: "Use a typed storage operation for IndexedDB access.",
+      dynamic: "Use a static import so the storage boundary can be checked.",
+    },
+    schema: [],
+  },
+  create(context) {
+    const file = context.filename;
+
+    /** @param {import("eslint").Rule.Node | null | undefined} source */
+    function checkImport(source) {
+      if (source === null || source === undefined) return;
+      if (source.type !== "Literal" || typeof source.value !== "string") {
+        context.report({ node: source, messageId: "dynamic" });
+        return;
+      }
+      const messageId = blockedImport(file, source.value);
+      if (messageId !== null) context.report({ node: source, messageId });
+    }
+
+    /**
+     * @param {import("eslint").Rule.Node} node
+     * @param {unknown} name
+     */
+    function checkRaw(node, name) {
+      if (file.includes(storagePath) || typeof name !== "string" || !rawIndexedDb(name)) return;
+      context.report({ node, messageId: "raw" });
+    }
+
+    return {
+      ImportDeclaration: (node) => {
+        checkImport(node.source);
+      },
+      ExportNamedDeclaration: (node) => {
+        checkImport(node.source);
+      },
+      ExportAllDeclaration: (node) => {
+        checkImport(node.source);
+      },
+      ImportExpression: (node) => {
+        checkImport(node.source);
+      },
+      Identifier: (node) => {
+        checkRaw(node, node.name);
+      },
+      Literal: (node) => {
+        checkRaw(node, node.value);
+      },
+      TemplateElement: (node) => {
+        checkRaw(node, node.value.cooked);
+      },
+    };
+  },
+};
 
 export default defineConfig(
   {
@@ -108,5 +223,16 @@ export default defineConfig(
       "svelte/require-each-key": "error",
       "svelte/valid-each-key": "error",
     },
+  },
+  {
+    files: sourceFiles,
+    ignores: testFiles,
+    plugins: { rime: { rules: { "storage-boundary": storageBoundary } } },
+    rules: { "rime/storage-boundary": "error" },
+  },
+  {
+    files: ["apps/{web,kit}/src/**/*.{ts,js}", "packages/*/src/**/*.{ts,js}"],
+    ignores: testFiles,
+    languageOptions: { parser: ts.parser },
   },
 );

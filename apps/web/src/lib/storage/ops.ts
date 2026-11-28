@@ -1,5 +1,5 @@
 import { assertHex32, copyBytes } from "./bytes.ts";
-import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { commit, onSuccess, transact, write, type DbSource } from "./db.ts";
 import { isOpRecord, row } from "./records.ts";
 import { STORES, type OpRecord } from "./schema.ts";
 
@@ -24,27 +24,21 @@ export async function saveOp(
     detail: info.detail === undefined || info.detail === null ? null : copyBytes(info.detail),
     createdAt: Date.now(),
   };
-  const stored = await transact<OpRecord>(
-    source,
-    [STORES.ops],
-    "readwrite",
-    fresh,
-    (tx, done, fail) => {
-      const store = tx.objectStore(STORES.ops);
-      onSuccess(store.get(opId), (value) => {
-        try {
-          const existing = row(value, isOpRecord, "op");
-          if (existing === undefined) {
-            store.put(fresh, opId);
-          } else {
-            done(existing);
-          }
-        } catch (error) {
-          fail(error);
+  const stored = await write<OpRecord>(source, "operation", fresh, (tx, done, fail) => {
+    const store = tx.objectStore(STORES.ops);
+    onSuccess(store.get(opId), (value) => {
+      try {
+        const existing = row(value, isOpRecord, "op");
+        if (existing === undefined) {
+          store.put(fresh, opId);
+        } else {
+          done(existing);
         }
-      });
-    },
-  );
+      } catch (error) {
+        fail(error);
+      }
+    });
+  });
   return clone(stored);
 }
 
@@ -94,7 +88,7 @@ export async function listOps(source: DbSource): Promise<OpRecord[]> {
  */
 export async function completeOp(source: DbSource, opId: string): Promise<void> {
   assertHex32(opId, "op id");
-  await commit(source, [STORES.ops], (tx) => {
+  await commit(source, "operation", (tx) => {
     tx.objectStore(STORES.ops).delete(opId);
   });
 }
