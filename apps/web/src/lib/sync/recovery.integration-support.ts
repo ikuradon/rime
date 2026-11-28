@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines -- the shared recovery test rig */
 import type { DeviceList } from "@rime/api-types";
 import { expect } from "vite-plus/test";
 import {
@@ -10,7 +11,7 @@ import {
 import type { DeviceServer } from "../account/integration-support.ts";
 import { RecoveryKit, activateReplacementKit, type KitWasm } from "../account/recovery-kit.ts";
 import { RecoveryBrowser } from "../account/recovery.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, tab, testWriter } from "../storage/test-support.ts";
 import { publishMembership } from "./membership.ts";
 import type { owner } from "./integration-support.ts";
 import { wasmForSync } from "./signed-record-support.ts";
@@ -21,6 +22,7 @@ export function wasmOf(): Promise<KitWasm> {
   return wasmForSync();
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- one kit from offer to file
 export async function createKit(
   server: DeviceServer,
   ownerDevice: Awaited<ReturnType<typeof owner>>,
@@ -31,14 +33,29 @@ export async function createKit(
   const source = storedSource(wasm, db, ownerDevice.key, account, anchor);
   const kitKey = wasm.DeviceKey.generate();
   const kitDb = emptyDb();
-  const recipient = new RecipientEnrollment(wasm, kitDb, signed(kitKey), kitKey, "recovery_kit");
+  const recipient = new RecipientEnrollment(
+    wasm,
+    testWriter(kitDb),
+    signed(kitKey),
+    kitKey,
+    "recovery_kit",
+  );
   const kit = new KitEnrollment(recipient);
   const api = signed(source.key);
   try {
-    await offerDevice(wasm, db, api, source, recipient.invite(), "Kit", "recovery_kit", {
-      user: reshareOperation(),
-      signer: reshareOperation(),
-    });
+    await offerDevice(
+      wasm,
+      testWriter(db),
+      api,
+      source,
+      recipient.invite(),
+      "Kit",
+      "recovery_kit",
+      {
+        user: reshareOperation(),
+        signer: reshareOperation(),
+      },
+    );
     let file = new Uint8Array();
     await activateReplacementKit(
       wasm,
@@ -106,7 +123,13 @@ export async function replaceKit(
   const { wasm, browser, web } = attempt;
   const key = wasm.DeviceKey.generate();
   const db = emptyDb();
-  const recipient = new RecipientEnrollment(wasm, db, server.signed(key), key, "recovery_kit");
+  const recipient = new RecipientEnrollment(
+    wasm,
+    testWriter(db),
+    server.signed(key),
+    key,
+    "recovery_kit",
+  );
   const enrollment = new KitEnrollment(recipient);
   try {
     await browser.offerReplacement(recipient.invite());

@@ -22,6 +22,7 @@ vi.mock("./recovery-runtime.ts", () => ({
   loadKitWasm: () =>
     Promise.resolve({ DeviceKey: { generate: () => ({ publicKey: "kit", free: mocks.freeKey }) } }),
   recoveryError: () => "復旧エラー",
+  recoveryWriter: () => ({}),
 }));
 vi.mock("./index.ts", () => ({
   MAX_KIT_BYTES: 64 * 1024,

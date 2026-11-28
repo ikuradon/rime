@@ -18,7 +18,7 @@ import {
   type DeviceServer,
 } from "../account/integration-support.ts";
 import { listStartRecords, loadEnrollment, updateStartRecord } from "../storage/index.ts";
-import { OfferStopped, OfferWaiting, offerToRecipient } from "./offer.ts";
+import { OfferStopped, OfferWaiting, offerToRecipient, settleStarts } from "./offer.ts";
 import { newOwner } from "./integration-support.ts";
 import {
   beginD1,
@@ -31,7 +31,7 @@ import {
 } from "./sas-support.ts";
 import { COMPARISON_MS, ENROLLMENT_MS } from "./deadline.ts";
 import { Trial, TrialClosed } from "./trial.ts";
-import { rawPut, withPatchedStore } from "../storage/test-support.ts";
+import { rawPut, withPatchedStore, testWriter } from "../storage/test-support.ts";
 
 let fixture: DeviceServer;
 beforeEach(async () => {
@@ -189,7 +189,7 @@ test.skipIf(!available)(
     await expect(
       offerReshare(
         fixture.wasm,
-        owner.profile.db,
+        testWriter(owner.profile.db),
         fixture.signed(owner.key, cut.fetcher),
         owner.source,
         target,
@@ -213,7 +213,7 @@ test.skipIf(!available)(
     await expect(
       offerReshare(
         fixture.wasm,
-        owner.profile.db,
+        testWriter(owner.profile.db),
         fixture.signed(owner.key, retry.fetcher),
         owner.source,
         target,
@@ -275,7 +275,7 @@ test.skipIf(!available)(
     });
     const attempt = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key, slow.fetcher),
       recipient.key,
       o2.handle as SasRecipient,
@@ -303,7 +303,7 @@ test.skipIf(!available)(
     const watch = tap();
     const attempt = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key, watch.fetcher),
       recipient.key,
       o2.handle as SasRecipient,
@@ -344,7 +344,7 @@ async function keptA() {
   const api2 = fixture.signed(recipient.key);
   const half = RecipientEnrollment.fromSas(
     fixture.wasm,
-    recipient.profile.db,
+    testWriter(recipient.profile.db),
     api2,
     recipient.key,
     o2.handle as SasRecipient,
@@ -356,7 +356,7 @@ async function keptA() {
   await d2.trial.close("tab closed");
   const state = await restartPairingState(
     fixture.wasm,
-    recipient.profile.db,
+    testWriter(recipient.profile.db),
     api2,
     recipient.key,
     true,
@@ -406,7 +406,7 @@ test.skipIf(!available)(
     );
     const offline = new RecipientEnrollment(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key, unreachable.fetcher),
       recipient.key,
       "browser",
@@ -418,7 +418,7 @@ test.skipIf(!available)(
     await revokeDevice(owner.api, recipient.key.publicKey);
     const online = new RecipientEnrollment(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       "browser",
@@ -451,7 +451,7 @@ test.skipIf(!available)(
     });
     const attempt = new RecipientEnrollment(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key, closing.fetcher),
       recipient.key,
       "browser",
@@ -480,20 +480,30 @@ test.skipIf(!available)(
   "a ticket that arrives after the generation closed is recorded and its enrollment cancelled",
   async () => {
     const { owner, recipient, d1, d2, o1 } = await pair();
+    // As the flow does it: the close waits for the start in flight, records its ticket, settles.
+    const started: { offering?: Promise<unknown> } = {};
+    d1.trial.setCleanup(async () => {
+      await started.offering?.catch(() => {});
+      await settleStarts(
+        { api: d1.trial.ownerApi(fixture.signed(owner.key)), owner: d1.trial.ownerWriter() },
+        recipient.key.publicKey,
+      );
+    });
     const late = tap(async (request, send) => {
       const response = await send();
       if (request.method === "POST" && request.path === "/v1/enrollments") {
-        await d1.trial.close("switch");
+        void d1.trial.closeSettled("switch");
       }
       return response;
     });
-    await expect(
-      offerToRecipient(env(owner, d1.trial, late.fetcher), {
-        target: sasTarget(o1.handle as SasSource),
-        name: "Late ticket",
-        until: o1.enrollment,
-      }),
-    ).rejects.toBeInstanceOf(TrialClosed);
+    const offering = offerToRecipient(env(owner, d1.trial, late.fetcher), {
+      target: sasTarget(o1.handle as SasSource),
+      name: "Late ticket",
+      until: o1.enrollment,
+    });
+    started.offering = offering;
+    await expect(offering).rejects.toBeInstanceOf(TrialClosed);
+    await d1.trial.closeSettled("switch");
     const records = await listStartRecords(
       owner.profile.db,
       fixture.publicOrigin,
@@ -545,7 +555,7 @@ test.skipIf(!available)(
       );
       for (const record of records.filter((entry) => !entry.resolved)) {
         await updateStartRecord(
-          owner.profile.db,
+          testWriter(owner.profile.db),
           fixture.publicOrigin,
           recipient.key.publicKey,
           record.generation,

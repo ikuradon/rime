@@ -18,11 +18,6 @@ import { Trial } from "./trial.ts";
 const origin = "https://rime.example";
 const key = hex(7);
 
-/** The gate of the open generation, built from what the trial exposes. */
-function gateOf(trial: Trial) {
-  return { origin, role: "d2" as const, generation: trial.generation };
-}
-
 async function open() {
   const profile = newProfile(origin);
   const trial = await Trial.acquire(profile.env(), "d2", key);
@@ -41,7 +36,7 @@ async function refused(promise: Promise<unknown>): Promise<void> {
 // R2: the real writes carry the generation, and the check and the write are one transaction.
 test("the share write of a closed generation is refused inside its own transaction", async () => {
   const { profile, trial } = await open();
-  const store = createShareStore(profile.db, gateOf(trial));
+  const store = createShareStore(trial.writer());
   await store.write(hex(1), Uint8Array.from([1, 2, 3]));
   expect(await readShare(profile.db, hex(1))).toEqual(Uint8Array.from([1, 2, 3]));
   await trial.close("switch");
@@ -51,23 +46,23 @@ test("the share write of a closed generation is refused inside its own transacti
 
 test("a durable operation is saved only while its generation is open", async () => {
   const { profile, trial } = await open();
-  const gate = gateOf(trial);
-  await saveOp(profile.db, hex(3), { kind: "k", detail: Uint8Array.from([1]) }, gate);
+  const writer = trial.writer();
+  await saveOp(writer, hex(3), { kind: "k", detail: Uint8Array.from([1]) });
   expect(await loadOp(profile.db, hex(3))).not.toBeNull();
   await trial.close("switch");
-  await refused(saveOp(profile.db, hex(4), { kind: "k", detail: Uint8Array.from([2]) }, gate));
+  await refused(saveOp(writer, hex(4), { kind: "k", detail: Uint8Array.from([2]) }));
   expect(await loadOp(profile.db, hex(4))).toBeNull();
 });
 
 test("the sealed contribution and the start record are written only while the generation is open", async () => {
   const { profile, trial } = await open();
-  const gate = gateOf(trial);
+  const writer = trial.writer();
   const record = (id: number): StartRecord => ({
     origin,
     k1: hex(1),
     k2: hex(2),
     accountId: hex(3),
-    generation: gate.generation,
+    generation: trial.generation,
     purpose: id === 1 ? "user" : "signer",
     startOp: hex(10 + id),
     lastTs: 1,
@@ -76,22 +71,18 @@ test("the sealed contribution and the start record are written only while the ge
     pairId: null,
     resolved: false,
   });
-  await saveStartRecord(profile.db, record(1), gate);
-  await saveEnrollmentSealed(
-    profile.db,
-    hex(5),
-    { forServer: Uint8Array.from([1]), envelope: Uint8Array.from([2]) },
-    gate,
-  );
+  await saveStartRecord(writer, record(1));
+  await saveEnrollmentSealed(writer, hex(5), {
+    forServer: Uint8Array.from([1]),
+    envelope: Uint8Array.from([2]),
+  });
   await trial.close("switch");
-  await refused(saveStartRecord(profile.db, record(2), gate));
+  await refused(saveStartRecord(writer, record(2)));
   await refused(
-    saveEnrollmentSealed(
-      profile.db,
-      hex(6),
-      { forServer: Uint8Array.from([1]), envelope: Uint8Array.from([2]) },
-      gate,
-    ),
+    saveEnrollmentSealed(writer, hex(6), {
+      forServer: Uint8Array.from([1]),
+      envelope: Uint8Array.from([2]),
+    }),
   );
   expect(
     (await listStartRecords(profile.db, origin, hex(2))).map((entry) => entry.purpose),
@@ -102,12 +93,12 @@ test("the sealed contribution and the start record are written only while the ge
 
 test("a newer generation is not written to by an older gate", async () => {
   const { profile, trial } = await open();
-  const old = gateOf(trial);
+  const old = trial.writer();
   await trial.close("switch");
   const next = await Trial.acquire(profile.env(), "d2", key);
   await next.begin("qr");
-  await refused(saveOp(profile.db, hex(8), { kind: "k" }, old));
-  await saveOp(profile.db, hex(8), { kind: "k" }, gateOf(next));
+  await refused(saveOp(old, hex(8), { kind: "k" }));
+  await saveOp(next.writer(), hex(8), { kind: "k" });
   expect(await loadOp(profile.db, hex(8))).not.toBeNull();
 });
 

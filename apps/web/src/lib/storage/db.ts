@@ -1,4 +1,4 @@
-import type { StoreName } from "./schema.ts";
+import type { FreeStoreName, StoreName } from "./schema.ts";
 
 /** Something that hands out an open database; `Connection` is the real one. */
 export interface DbSource {
@@ -31,8 +31,50 @@ function asError(error: unknown, fallback: string): Error {
  * `QuotaExceededError` rejection. Readwrite transactions ask for strict
  * durability.
  */
+export function transact<T>(
+  source: DbSource,
+  stores: readonly StoreName[],
+  mode: "readonly",
+  initial: T,
+  body: Body<T>,
+  signal?: AbortSignal,
+): Promise<T>;
+/** A readwrite transaction is only for the stores of `FreeStoreName`; the others use the gateway. */
+export function transact<T>(
+  source: DbSource,
+  stores: readonly FreeStoreName[],
+  mode: "readwrite",
+  initial: T,
+  body: Body<T>,
+  signal?: AbortSignal,
+): Promise<T>;
+export function transact<T>(
+  source: DbSource,
+  stores: readonly StoreName[],
+  mode: IDBTransactionMode,
+  initial: T,
+  body: Body<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return run(source, stores, mode, initial, body, signal);
+}
+
+/**
+ * A readwrite transaction on any store. Only `gateway.ts` may use it (an ESLint rule enforces
+ * that): it is what lets the gateway check the owner and the generation in the same transaction.
+ */
+export function transactGuarded<T>(
+  source: DbSource,
+  stores: readonly StoreName[],
+  initial: T,
+  body: Body<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  return run(source, stores, "readwrite", initial, body, signal);
+}
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- Transaction, cancellation and completion must share one lifetime.
-export async function transact<T>(
+async function run<T>(
   source: DbSource,
   stores: readonly StoreName[],
   mode: IDBTransactionMode,
@@ -107,7 +149,7 @@ async function open(source: DbSource, signal?: AbortSignal): Promise<IDBDatabase
 /** `transact` for a body that returns nothing: resolves after the commit. */
 export async function commit(
   source: DbSource,
-  stores: readonly StoreName[],
+  stores: readonly FreeStoreName[],
   body: (tx: IDBTransaction, fail: (error: unknown) => void) => void,
   signal?: AbortSignal,
 ): Promise<void> {

@@ -1,9 +1,10 @@
 import type { RevocationNotice } from "@rime/api-types";
 
 import { assertHex32, sameBytes } from "./bytes.ts";
-import { onSuccess, transact, type DbSource } from "./db.ts";
+import { onSuccess, type DbSource } from "./db.ts";
+import { guardedTransact, type GuardedTx, type Writer } from "./gateway.ts";
 import { isDeviceAccountRecord, isShareRecord, row } from "./records.ts";
-import { META_KEYS, STORES, type ShareRecord, type StoreName } from "./schema.ts";
+import { META_KEYS, STORES, type FreeStoreName, type ShareRecord } from "./schema.ts";
 import { readShare } from "./share-store.ts";
 
 export type RevocationOutcome =
@@ -21,7 +22,7 @@ const NOT_CURRENT: RevocationOutcome = { applied: false, reason: "not-current-de
  * label, a malformed row) is kept.
  */
 function deleteVerifiedSlots(
-  shares: IDBObjectStore,
+  w: GuardedTx,
   pairs: readonly string[],
   verified: ReadonlyMap<string, Uint8Array>,
   finish: (deleted: string[], kept: string[]) => void,
@@ -39,7 +40,7 @@ function deleteVerifiedSlots(
     finish(deleted, kept);
   }
   for (const pair of pairs) {
-    onSuccess(shares.get(pair), (slot) => {
+    onSuccess(w.read(STORES.shares).get(pair), (slot) => {
       const expected = verified.get(pair);
       let found: ShareRecord | undefined;
       let readable = true;
@@ -49,7 +50,7 @@ function deleteVerifiedSlots(
         readable = false;
       }
       if (found !== undefined && expected !== undefined && sameBytes(found.bytes, expected)) {
-        shares.delete(pair);
+        w.remove(STORES.shares, pair);
         deleted.push(pair);
       } else if (found !== undefined || !readable) {
         kept.push(pair);
@@ -125,7 +126,7 @@ function checkedPairs(pushDeviceKey: string, notice: RevocationNotice): string[]
  * cannot slip in between.
  */
 export async function applyRevocationNotice(
-  source: DbSource,
+  writer: Writer,
   pushDeviceKey: string,
   notice: RevocationNotice,
   verify: VerifySlot,
@@ -133,21 +134,20 @@ export async function applyRevocationNotice(
    * Extra writes that must commit with the deletion or not at all (the SW forgets the permission log here).
    * Called inside the same readwrite transaction, only when the notice is applied. Its store must be listed.
    */
-  also?: { stores: readonly StoreName[]; write(tx: IDBTransaction): void },
+  also?: { stores: readonly FreeStoreName[]; write(tx: IDBTransaction): void },
 ): Promise<RevocationOutcome> {
   const pairs = checkedPairs(pushDeviceKey, notice);
-  const verified = await verifyCandidates(source, pairs, verify);
-  return transact<RevocationOutcome>(
-    source,
+  const verified = await verifyCandidates(writer, pairs, verify);
+  return guardedTransact<RevocationOutcome>(
+    writer,
     [STORES.meta, STORES.deviceAccounts, STORES.shares, ...(also?.stores ?? [])],
-    "readwrite",
     NOT_CURRENT,
-    (tx, done, fail) => {
-      onSuccess(tx.objectStore(STORES.meta).get(META_KEYS.currentDeviceKey), (current) => {
+    (w, done, fail) => {
+      onSuccess(w.read(STORES.meta).get(META_KEYS.currentDeviceKey), (current) => {
         if (current !== pushDeviceKey || notice.device_key !== pushDeviceKey) {
           return;
         }
-        onSuccess(tx.objectStore(STORES.deviceAccounts).get(pushDeviceKey), (value) => {
+        onSuccess(w.read(STORES.deviceAccounts).get(pushDeviceKey), (value) => {
           try {
             const account = row(value, isDeviceAccountRecord, "device account");
             if (account !== undefined && account.accountId !== notice.account_id) {
@@ -156,13 +156,13 @@ export async function applyRevocationNotice(
             }
             const finish = (deleted: string[], kept: string[]): void => {
               try {
-                also?.write(tx);
+                also?.write(w.alongside());
                 done({ applied: true, deleted, kept });
               } catch (error) {
                 fail(error);
               }
             };
-            deleteVerifiedSlots(tx.objectStore(STORES.shares), pairs, verified, finish);
+            deleteVerifiedSlots(w, pairs, verified, finish);
           } catch (error) {
             fail(error);
           }

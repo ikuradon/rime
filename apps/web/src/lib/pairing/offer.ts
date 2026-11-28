@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-classes-per-file, eslint/max-lines -- the two refusals, the plan and the cleanup are one module's contract
+// oxlint-disable eslint/max-classes-per-file, eslint/max-lines, import/max-dependencies -- the two refusals, the plan and the cleanup are one module's contract
 import type { DeviceList, KeyPurpose } from "@rime/api-types";
 import {
   cancelEnrollment,
@@ -20,6 +20,7 @@ import {
   updateStartRecord,
   type DbSource,
   type StartRecord,
+  type Writer,
 } from "../storage/index.ts";
 import { TrialClosed, type Trial } from "./trial.ts";
 
@@ -97,10 +98,15 @@ function requestUrl(input: string | URL | Request): string {
  */
 // oxlint-disable-next-line eslint/max-lines-per-function -- known IDs, unknown IDs and the wait share one pass
 export async function settleStarts(
-  env: Pick<OfferEnv, "api" | "db"> & { guard?: () => Promise<void> },
+  env: {
+    api: ApiClient;
+    /** The owner's writer (the lease alone): settling an old start is not tied to one generation. */
+    owner: Writer;
+    guard?: () => Promise<void>;
+  },
   k2: string,
 ): Promise<void> {
-  const { api, db } = env;
+  const { api, owner: db } = env;
   const records = await listStartRecords(db, api.origin, k2);
   const requests = new DurableRequests(db, api);
   // Known enrollment IDs first: one start of unknown result must not keep a known one waiting.
@@ -202,7 +208,10 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
   const k2 = request.target.deviceKey;
   // Reads and the cancels of old registrations stop with the generation.
   const readApi = api.withSignal(trial.signal);
-  await settleStarts({ api: readApi, db, guard: () => trial.guard() }, k2);
+  await settleStarts(
+    { api: trial.ownerApi(readApi), owner: trial.ownerWriter(), guard: () => trial.guard() },
+    k2,
+  );
   await trial.guard();
   const before = await listStartRecords(db, api.origin, k2);
   const plan = planOffer(await devices(readApi), k2, before);
@@ -231,10 +240,11 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
     user: reshareOperation(),
     signer: reshareOperation(),
   };
+  // oxlint-disable-next-line eslint/max-lines-per-function -- the hooks of one start share its record, ts and ticket
   const start = (purpose: KeyPurpose) =>
     offerReshare(
       wasm,
-      db,
+      trial.writer(),
       recording,
       source,
       request.target,
@@ -244,28 +254,43 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
       operations[purpose],
       {
         guard: () => trial.guard(),
-        gate: trial.gate(),
         ...(request.until === undefined ? {} : { until: request.until }),
         ...(plan.kind === "b-only" ? { retainedUserPairId: plan.retainedUserPairId } : {}),
         hooks: {
           beforeStart: async () => {
             // B only: the retained A must still be there right before B is started (4.5.3).
             if (plan.kind === "b-only") await retainedStillActive(api, k2, plan.retainedUserPairId);
-            await saveStartRecord(db, record(purpose, operations[purpose].startId), trial.gate());
+            await saveStartRecord(trial.writer(), record(purpose, operations[purpose].startId));
           },
+          // A ticket or an acceptance may come back after the generation closed: it is still
+          // written, into the record of its own generation, while this tab owns the lease.
           ticket: (enrollmentId, expiresAt) => {
             windows.set(enrollmentId, expiresAt);
-            return updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
-              ...value,
-              enrollmentId,
-              expiresAt,
-            }));
+            return updateStartRecord(
+              trial.ownerWriter(),
+              api.origin,
+              k2,
+              generation,
+              purpose,
+              (value) => ({
+                ...value,
+                enrollmentId,
+                expiresAt,
+              }),
+            );
           },
           accepted: (pairId) =>
-            updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
-              ...value,
-              pairId,
-            })),
+            updateStartRecord(
+              trial.ownerWriter(),
+              api.origin,
+              k2,
+              generation,
+              purpose,
+              (value) => ({
+                ...value,
+                pairId,
+              }),
+            ),
         },
       },
     );
@@ -278,7 +303,9 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
   const failed = settled.find((result) => result.status === "rejected");
   if (failed?.status === "rejected") {
     // One start may have a ticket and an accepted contribution: cancel what is known at once.
-    await settleStarts({ api, db }, k2).catch(() => {});
+    await settleStarts({ api: trial.ownerApi(api), owner: trial.ownerWriter() }, k2).catch(
+      () => {},
+    );
     throw failed.reason;
   }
   for (const result of settled) {
@@ -298,12 +325,19 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
         const pair = pairs[purpose];
         if (pair === undefined) continue;
         // oxlint-disable-next-line eslint/no-await-in-loop
-        await finishReshare(db, api, pair.enrollmentId, operations[purpose]);
+        await finishReshare(trial.ownerWriter(), api, pair.enrollmentId, operations[purpose]);
         // oxlint-disable-next-line eslint/no-await-in-loop
-        await updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
-          ...value,
-          resolved: true,
-        }));
+        await updateStartRecord(
+          trial.ownerWriter(),
+          api.origin,
+          k2,
+          generation,
+          purpose,
+          (value) => ({
+            ...value,
+            resolved: true,
+          }),
+        );
       }
     },
   };
@@ -336,7 +370,7 @@ function recordingApi(
   until: OfferRequest["until"],
   windows: ReadonlyMap<string, number>,
 ): ApiClient {
-  const { db, api, trial } = env;
+  const { api, trial } = env;
   // The device's window and the enrollment's own expiry are checked last, as the request leaves.
   const timely = (path: string): void => {
     if (until?.expired() === true) throw new ApiFailure("enrollment_closed");
@@ -371,7 +405,7 @@ function recordingApi(
         if (ts === undefined || (purpose !== "user" && purpose !== "signer")) {
           throw new Error("unrecorded start");
         }
-        await updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
+        await updateStartRecord(trial.writer(), api.origin, k2, generation, purpose, (value) => ({
           ...value,
           lastTs: Math.max(value.lastTs, Number(ts)),
         }));

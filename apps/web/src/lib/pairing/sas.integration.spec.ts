@@ -23,6 +23,7 @@ import {
   published,
   until,
 } from "./sas-support.ts";
+import { testWriter } from "../storage/test-support.ts";
 
 let fixture: DeviceServer;
 beforeEach(async () => {
@@ -62,7 +63,7 @@ test.skipIf(!available)(
     expect(offer.kind).toBe("started");
     const attempt = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key),
       recipient.key,
       o2.handle as SasRecipient,

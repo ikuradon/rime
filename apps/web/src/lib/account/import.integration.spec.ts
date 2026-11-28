@@ -2,7 +2,7 @@ import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { listOps, STORES, transact, type DbSource } from "../storage/index.ts";
 import { onSuccess } from "../storage/db.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, tab, testWriter } from "../storage/test-support.ts";
 import { nsecOf } from "../storage/wasm-support.ts";
 import {
   cancelTransfer,
@@ -55,8 +55,23 @@ async function importer(index: number, capture?: (db: DbSource) => typeof fetch)
   const db = tab(freshFactory());
   const key = wasm.DeviceKey.generate();
   const api = signed(key, capture?.(db));
-  const account = await createAccount(db, api, key, opId(), "Import", fixture.invite(index));
-  const attempt = new InitialEnrollment(wasm, db, api, account, "user", opId(), "import");
+  const account = await createAccount(
+    testWriter(db),
+    api,
+    key,
+    opId(),
+    "Import",
+    fixture.invite(index),
+  );
+  const attempt = new InitialEnrollment(
+    wasm,
+    testWriter(db),
+    api,
+    account,
+    "user",
+    opId(),
+    "import",
+  );
   return {
     account,
     attempt,
@@ -64,7 +79,7 @@ async function importer(index: number, capture?: (db: DbSource) => typeof fetch)
     api,
     key,
     async signer() {
-      const signer = new InitialEnrollment(wasm, db, api, account, "signer", opId());
+      const signer = new InitialEnrollment(wasm, testWriter(db), api, account, "signer", opId());
       try {
         await signer.activate();
       } finally {
@@ -124,7 +139,7 @@ test.skipIf(!available)(
       await assertNoPrivateImport(failed.db);
       const reopened = new InitialEnrollment(
         fixture.wasm,
-        failed.db,
+        testWriter(failed.db),
         failed.api,
         failed.account,
         "user",

@@ -43,6 +43,27 @@ export const STORES = {
 
 export type StoreName = (typeof STORES)[keyof typeof STORES];
 
+/**
+ * The stores the pairing and account state lives in. A write to one of them goes through the
+ * write gateway (`gateway.ts`), which checks who owns the profile's pairing and which generation
+ * is open inside the same transaction. `db.ts` refuses a readwrite transaction on these names
+ * (a type error), so there is no other way to write them.
+ */
+export const GUARDED_STORES = [
+  STORES.shares,
+  STORES.deviceKeys,
+  STORES.deviceAccounts,
+  STORES.enrollments,
+  STORES.knownShares,
+  STORES.ops,
+  STORES.quarantine,
+  STORES.meta,
+] as const;
+
+export type GuardedStoreName = (typeof GUARDED_STORES)[number];
+/** The stores that other parts of the app (sync, the service worker, observability) own. */
+export type FreeStoreName = Exclude<StoreName, GuardedStoreName>;
+
 export const META_KEYS = {
   /** The public key hex of the device key this browser currently acts as. */
   currentDeviceKey: "current_device_key",

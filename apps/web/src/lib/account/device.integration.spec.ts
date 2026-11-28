@@ -1,7 +1,8 @@
+/* oxlint-disable eslint/max-lines -- 実サーバでの端末の追加と復旧を一続きで確かめる試験 */
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { readShare } from "../storage/index.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, tab, testWriter } from "../storage/test-support.ts";
 import { NSEC } from "../storage/wasm-support.ts";
 import {
   accountReady,
@@ -52,7 +53,7 @@ async function createOwner() {
   const sent: { authorization: string | null; body: unknown }[] = [];
   const accountOp = opId();
   const account = await createAccount(
-    ownerDb,
+    testWriter(ownerDb),
     signed(owner, loseFirstAccountReply(sent)),
     owner,
     accountOp,
@@ -84,11 +85,17 @@ async function exerciseBrowser({ ownerDb, ownerApi, source }: Owner): Promise<vo
   const secondary = wasm.DeviceKey.generate();
   const secondaryDb = db();
   const secondaryApi = signed(secondary);
-  const pairing = new RecipientEnrollment(wasm, secondaryDb, secondaryApi, secondary, "browser");
+  const pairing = new RecipientEnrollment(
+    wasm,
+    testWriter(secondaryDb),
+    secondaryApi,
+    secondary,
+    "browser",
+  );
   const add = operations();
   const offered = await offerDevice(
     wasm,
-    ownerDb,
+    testWriter(ownerDb),
     ownerApi,
     source,
     pairing.invite(),
@@ -99,8 +106,8 @@ async function exerciseBrowser({ ownerDb, ownerApi, source }: Owner): Promise<vo
   const paired = await pairing.finishBrowser(persist);
   expect(paired.user.pairId).toBe(offered.user.pairId);
   expect(paired.signer.pairId).toBe(offered.signer.pairId);
-  await finishReshare(ownerDb, ownerApi, offered.user.enrollmentId, add.user);
-  await finishReshare(ownerDb, ownerApi, offered.signer.enrollmentId, add.signer);
+  await finishReshare(testWriter(ownerDb), ownerApi, offered.user.enrollmentId, add.user);
+  await finishReshare(testWriter(ownerDb), ownerApi, offered.signer.enrollmentId, add.signer);
   const beforeRevoke = await devices(ownerApi);
   expect(await revokeDevice(ownerApi, secondary.publicKey)).toMatchObject({ state: "revoked" });
   await expect(devices(secondaryApi)).rejects.toMatchObject({ code: "forbidden", status: 403 });
@@ -122,12 +129,18 @@ async function kitFrom(
 ) {
   const { wasm, signed } = fixture;
   const key = wasm.DeviceKey.generate();
-  const recipient = new RecipientEnrollment(wasm, db(), signed(key), key, "recovery_kit");
+  const recipient = new RecipientEnrollment(
+    wasm,
+    testWriter(db()),
+    signed(key),
+    key,
+    "recovery_kit",
+  );
   const attempt = new KitEnrollment(recipient);
   const ops = operations();
   const offeredKit = await offerDevice(
     wasm,
-    storage,
+    testWriter(storage),
     api,
     d1,
     recipient.invite(),
@@ -143,8 +156,8 @@ async function kitFrom(
       ?.state,
   ).toBe("enrolling");
   const bytes = await attempt.activate((data) => fixture.saveKit(`kit-${key.publicKey}`, data));
-  await finishReshare(storage, api, offeredKit.user.enrollmentId, ops.user);
-  await finishReshare(storage, api, offeredKit.signer.enrollmentId, ops.signer);
+  await finishReshare(testWriter(storage), api, offeredKit.user.enrollmentId, ops.user);
+  await finishReshare(testWriter(storage), api, offeredKit.signer.enrollmentId, ops.signer);
   const generation = recipient.kitGeneration();
   const id = key.publicKey;
   attempt.free();
@@ -186,12 +199,18 @@ async function startRecovery(kit: Awaited<ReturnType<typeof recoverySource>>) {
   const factory = freshFactory();
   const previous = tab(factory);
   const newKey = wasm.DeviceKey.generate();
-  const newPairing = new RecipientEnrollment(wasm, previous, signed(newKey), newKey, "browser");
+  const newPairing = new RecipientEnrollment(
+    wasm,
+    testWriter(previous),
+    signed(newKey),
+    newKey,
+    "browser",
+  );
   const recoveryDb = db();
   const originalOps = operations();
   const original = await offerDevice(
     wasm,
-    recoveryDb,
+    testWriter(recoveryDb),
     kit.api,
     kit.source,
     newPairing.invite(),
@@ -207,18 +226,24 @@ async function startRecovery(kit: Awaited<ReturnType<typeof recoverySource>>) {
   return { factory, recoveryDb, original, originalOps };
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- 再読込の前後の二つの端末を一続きで確かめる
 async function recoverAfterReload(kit: Awaited<ReturnType<typeof recoverySource>>, kitId: string) {
   const { wasm, signed } = fixture;
   const { factory, recoveryDb, original, originalOps } = await startRecovery(kit);
   const reopened = tab(factory);
   const sameKey = await openCurrentDevice(wasm, reopened);
-  const restart = await RecipientEnrollment.restartSigner(wasm, reopened, signed(sameKey), sameKey);
+  const restart = await RecipientEnrollment.restartSigner(
+    wasm,
+    testWriter(reopened),
+    signed(sameKey),
+    sameKey,
+  );
   if (restart.status !== "pairing") throw new Error("Expected partial pairing");
   const restarted = restart.attempt;
   const newOp = reshareOperation();
   const replacement = await offerReshare(
     wasm,
-    recoveryDb,
+    testWriter(recoveryDb),
     kit.api,
     kit.source,
     restarted.invite(),
@@ -237,9 +262,19 @@ async function recoverAfterReload(kit: Awaited<ReturnType<typeof recoverySource>
     )?.state,
   ).toBe("active");
   const revocation = await revokeDevice(kit.api, kitId);
-  await finishReshare(recoveryDb, kit.api, original.user.enrollmentId, originalOps.user);
-  await finishReshare(recoveryDb, kit.api, original.signer.enrollmentId, originalOps.signer);
-  await finishReshare(recoveryDb, kit.api, replacement.enrollmentId, newOp);
+  await finishReshare(
+    testWriter(recoveryDb),
+    kit.api,
+    original.user.enrollmentId,
+    originalOps.user,
+  );
+  await finishReshare(
+    testWriter(recoveryDb),
+    kit.api,
+    original.signer.enrollmentId,
+    originalOps.signer,
+  );
+  await finishReshare(testWriter(recoveryDb), kit.api, replacement.enrollmentId, newOp);
   restarted.free();
   sameKey.free();
   kit.source.key.free();
@@ -267,10 +302,10 @@ test.skipIf(!available)(
     const { wasm, signed } = fixture;
     const denied = wasm.DeviceKey.generate();
     await expect(
-      createAccount(db(), signed(denied), denied, opId(), "No invite"),
+      createAccount(testWriter(db()), signed(denied), denied, opId(), "No invite"),
     ).rejects.toMatchObject({ code: "registration_closed", status: 403 });
     await expect(
-      createAccount(db(), signed(denied), denied, opId(), "Wrong invite", "invalid"),
+      createAccount(testWriter(db()), signed(denied), denied, opId(), "Wrong invite", "invalid"),
     ).rejects.toMatchObject({ code: "invite_invalid", status: 403 });
     await expect(
       signed(denied).request("POST", "/v1/accounts", { bytes: "X".repeat(65_536) }),
@@ -282,7 +317,7 @@ test.skipIf(!available)(
     const key = wasm.DeviceKey.generate();
     const storage = db();
     const id = await createAccount(
-      storage,
+      testWriter(storage),
       signed(key),
       key,
       opId(),

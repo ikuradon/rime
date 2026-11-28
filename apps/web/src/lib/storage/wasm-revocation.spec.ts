@@ -4,7 +4,7 @@ import { bindDeviceKeyToAccount, saveDeviceKey } from "./device-keys.ts";
 import { applyRevocationNotice } from "./revocation.ts";
 import { STORES } from "./schema.ts";
 import { createShareStore } from "./share-store.ts";
-import { freshFactory, hex, rawPut, tab } from "./test-support.ts";
+import { freshFactory, hex, rawPut, tab, testWriter } from "./test-support.ts";
 import { ACCOUNT, ENROLLMENT, EXPIRES, load, nsecOf, ORIGIN, present } from "./wasm-support.ts";
 
 describe.skipIf(!present)("revocation with the real rime-wasm package", () => {
@@ -23,9 +23,9 @@ describe.skipIf(!present)("revocation with the real rime-wasm package", () => {
     expect(b.pairId).not.toBe(a.pairId);
     const connection = tab(freshFactory());
     const key = hex(0x11);
-    await saveDeviceKey(connection, key, new Uint8Array([1]));
-    await bindDeviceKeyToAccount(connection, key, ACCOUNT);
-    const store = createShareStore(connection);
+    await saveDeviceKey(testWriter(connection), key, new Uint8Array([1]));
+    await bindDeviceKeyToAccount(testWriter(connection), key, ACCOUNT);
+    const store = createShareStore(testWriter(connection));
     await store.write(b.pairId, b.export());
     await rawPut(connection, STORES.shares, a.pairId, {
       pairId: a.pairId,
@@ -40,7 +40,7 @@ describe.skipIf(!present)("revocation with the real rime-wasm package", () => {
       revoked_pairs: [a.pairId],
       revoked_at: 1,
     };
-    const outcome = await applyRevocationNotice(connection, key, notice, verifyAsA);
+    const outcome = await applyRevocationNotice(testWriter(connection), key, notice, verifyAsA);
     expect(outcome).toEqual({ applied: true, deleted: [], kept: [a.pairId] });
     expect(await store.read(a.pairId)).toEqual(b.export());
     expect(await store.read(b.pairId)).toEqual(b.export());
@@ -50,7 +50,7 @@ describe.skipIf(!present)("revocation with the real rime-wasm package", () => {
       bytes: a.export(),
       writtenAt: 0,
     });
-    const again = await applyRevocationNotice(connection, key, notice, verifyAsA);
+    const again = await applyRevocationNotice(testWriter(connection), key, notice, verifyAsA);
     expect(again).toEqual({ applied: true, deleted: [a.pairId], kept: [] });
     expect(await store.read(a.pairId)).toBeNull();
     expect(await store.read(b.pairId)).toEqual(b.export());

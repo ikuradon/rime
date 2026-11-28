@@ -1,6 +1,6 @@
 import { assertHex32, copyBytes } from "./bytes.ts";
-import { commit, onSuccess, transact, type DbSource } from "./db.ts";
-import { withGate, type TrialGate } from "./pairing-trials.ts";
+import { onSuccess, transact, type DbSource } from "./db.ts";
+import { guardedCommit, guardedTransact, type Writer } from "./gateway.ts";
 import { isOpRecord, row } from "./records.ts";
 import { STORES, type OpRecord } from "./schema.ts";
 
@@ -14,10 +14,9 @@ function clone(record: OpRecord): OpRecord {
  * tab reuses the same id and `kind`/`detail`. Resolves after the commit.
  */
 export async function saveOp(
-  source: DbSource,
+  writer: Writer,
   opId: string,
   info: { kind: string; detail?: Uint8Array | null },
-  gate?: TrialGate,
 ): Promise<OpRecord> {
   assertHex32(opId, "op id");
   const fresh: OpRecord = {
@@ -26,29 +25,20 @@ export async function saveOp(
     detail: info.detail === undefined || info.detail === null ? null : copyBytes(info.detail),
     createdAt: Date.now(),
   };
-  const stored = await transact<OpRecord>(
-    source,
-    gate === undefined ? [STORES.ops] : [STORES.ops, STORES.meta],
-    "readwrite",
-    fresh,
-    (tx, done, fail) => {
-      const store = tx.objectStore(STORES.ops);
-      withGate(tx, gate, fail, () => {
-        onSuccess(store.get(opId), (value) => {
-          try {
-            const existing = row(value, isOpRecord, "op");
-            if (existing === undefined) {
-              store.put(fresh, opId);
-            } else {
-              done(existing);
-            }
-          } catch (error) {
-            fail(error);
-          }
-        });
-      });
-    },
-  );
+  const stored = await guardedTransact<OpRecord>(writer, [STORES.ops], fresh, (w, done, fail) => {
+    onSuccess(w.read(STORES.ops).get(opId), (value) => {
+      try {
+        const existing = row(value, isOpRecord, "op");
+        if (existing === undefined) {
+          w.write(STORES.ops, fresh, opId);
+        } else {
+          done(existing);
+        }
+      } catch (error) {
+        fail(error);
+      }
+    });
+  });
   return clone(stored);
 }
 
@@ -96,9 +86,9 @@ export async function listOps(source: DbSource): Promise<OpRecord[]> {
  * Forgets the `op_id`. Call it only after the response has been received
  * **and saved**; before that the id must stay so a retry reuses it.
  */
-export async function completeOp(source: DbSource, opId: string): Promise<void> {
+export async function completeOp(writer: Writer, opId: string): Promise<void> {
   assertHex32(opId, "op id");
-  await commit(source, [STORES.ops], (tx) => {
-    tx.objectStore(STORES.ops).delete(opId);
+  await guardedCommit(writer, [STORES.ops], (w) => {
+    w.remove(STORES.ops, opId);
   });
 }

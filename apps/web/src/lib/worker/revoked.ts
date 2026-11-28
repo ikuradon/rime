@@ -5,6 +5,7 @@ import type { ApiClient } from "../api/index.ts";
 import {
   applyRevocationNotice,
   currentDevicePublicKey,
+  standaloneWriter,
   STORES,
   type DbSource,
   type PairingIdentity,
@@ -66,7 +67,7 @@ export async function handleRevoked(
     return "ignored";
   }
   const outcome = await applyRevocationNotice(
-    db,
+    standaloneWriter(db, "revocation"),
     env.deviceKey,
     notice,
     slotVerifier(wasm, identity),

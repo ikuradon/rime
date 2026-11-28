@@ -1,3 +1,4 @@
+import { standaloneWriter, type DbSource, type Writer } from "../storage/index.ts";
 import type { KitWasm } from "./recovery-kit.ts";
 import { ApiFailure } from "../api/index.ts";
 import type { ClientErrorCode } from "../api/error.ts";
@@ -7,6 +8,11 @@ import { RecoveryInProgress } from "./recovery-lock.ts";
 
 declare const RIME_WEB_ORIGIN: string;
 declare const RIME_KIT_ORIGIN: string;
+
+/** The recovery kit page and the recovered browser are not pairing trials: they write standalone. */
+export function recoveryWriter(db: DbSource): Writer {
+  return standaloneWriter(db, "recovery");
+}
 
 export const webOrigin = RIME_WEB_ORIGIN;
 export const kitOrigin = RIME_KIT_ORIGIN;

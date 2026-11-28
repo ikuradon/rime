@@ -1,11 +1,11 @@
 import type { CreateAccountRequest, CreateAccountResponse } from "@rime/api-types";
 import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
-import { bindDeviceKeyToAccount, saveDeviceKey, type DbSource } from "../storage/index.ts";
+import { bindDeviceKeyToAccount, saveDeviceKey, type Writer } from "../storage/index.ts";
 import { invalidReply } from "./protocol.ts";
 import { wasmCall, type DeviceKey } from "./wasm.ts";
 
 export async function rememberDevice(
-  source: DbSource,
+  source: Writer,
   key: DeviceKey,
   recoverySlot?: string,
 ): Promise<void> {
@@ -18,7 +18,7 @@ export async function rememberDevice(
 }
 
 export async function createAccount(
-  source: DbSource,
+  source: Writer,
   api: ApiClient,
   key: DeviceKey,
   operation: string,

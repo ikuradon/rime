@@ -8,7 +8,14 @@ import { loadEnrollment, saveEnrollmentContribution } from "./enrollments.ts";
 import { SCHEMA_VERSION, STORES } from "./schema.ts";
 import { listOps, saveOp } from "./ops.ts";
 import { readShare, writeShare } from "./share-store.ts";
-import { bytes, freshFactory, hex, openIgnoringVersionChange, tab } from "./test-support.ts";
+import {
+  bytes,
+  freshFactory,
+  hex,
+  openIgnoringVersionChange,
+  tab,
+  testWriter,
+} from "./test-support.ts";
 
 describe("schema", () => {
   it("creates every store on first open", async () => {
@@ -19,9 +26,12 @@ describe("schema", () => {
   it("keeps shares, device keys and enrollments across a later schema version", async () => {
     const factory = freshFactory();
     const v1 = tab(factory);
-    await writeShare(v1, hex(1), bytes(1, 2));
-    await saveDeviceKey(v1, hex(2), bytes(3));
-    await saveEnrollmentContribution(v1, hex(3), { forServer: bytes(4), forNewDevice: bytes(5) });
+    await writeShare(testWriter(v1), hex(1), bytes(1, 2));
+    await saveDeviceKey(testWriter(v1), hex(2), bytes(3));
+    await saveEnrollmentContribution(testWriter(v1), hex(3), {
+      forServer: bytes(4),
+      forNewDevice: bytes(5),
+    });
     v1.close();
     const next = tab(factory, SCHEMA_VERSION + 1);
     expect(await readShare(next, hex(1))).toEqual(bytes(1, 2));
@@ -32,7 +42,7 @@ describe("schema", () => {
   it("does not block another tab's upgrade: an open connection lets go", async () => {
     const factory = freshFactory();
     const old = tab(factory);
-    await writeShare(old, hex(1), bytes(1));
+    await writeShare(testWriter(old), hex(1), bytes(1));
     const upgraded = await tab(factory, SCHEMA_VERSION + 1).db();
     expect(upgraded.version).toBe(SCHEMA_VERSION + 1);
   });
@@ -70,23 +80,23 @@ it("scrubs only private draft request bodies from v1 operation storage", async (
   const old = tab(factory, 1);
   const prefix = `https://rime.example ${hex(1)} POST`;
   const target = `${prefix} /v1/enrollments/${hex(2)}/messages`;
-  await saveOp(old, hex(3), {
+  await saveOp(testWriter(old), hex(3), {
     kind: target,
     detail: encodeDraft({ step: "import_shares", for_server: "marker" }),
   });
-  await saveOp(old, hex(4), {
+  await saveOp(testWriter(old), hex(4), {
     kind: target,
     detail: encodeDraft({ step: "dkg_round2", device_package: "marker" }),
   });
-  await saveOp(old, hex(5), {
+  await saveOp(testWriter(old), hex(5), {
     kind: `${prefix} /v1/accounts`,
     detail: encodeDraft({ invite_code: "marker" }),
   });
-  await saveOp(old, hex(6), {
+  await saveOp(testWriter(old), hex(6), {
     kind: target,
     detail: encodeDraft({ step: "storage_challenge", op_id: hex(6) }),
   });
-  await saveOp(old, hex(7), { kind: "other", detail: bytes(7) });
+  await saveOp(testWriter(old), hex(7), { kind: "other", detail: bytes(7) });
   old.close();
   const next = tab(factory);
   expect((await listOps(next)).map((op) => op.opId).toSorted()).toEqual([hex(6), hex(7)]);
@@ -98,9 +108,12 @@ it("adds the permission log in v2→v3 and preserves the existing stores and dat
   const v2 = await old.db();
   const names = [...v2.objectStoreNames].toSorted();
   expect(names).not.toContain(STORES.permissionLog);
-  await writeShare(old, hex(1), bytes(1, 2));
-  await saveDeviceKey(old, hex(2), bytes(3));
-  await saveEnrollmentContribution(old, hex(3), { forServer: bytes(4), forNewDevice: bytes(5) });
+  await writeShare(testWriter(old), hex(1), bytes(1, 2));
+  await saveDeviceKey(testWriter(old), hex(2), bytes(3));
+  await saveEnrollmentContribution(testWriter(old), hex(3), {
+    forServer: bytes(4),
+    forNewDevice: bytes(5),
+  });
   old.close();
 
   const upgraded = tab(factory, 3);
@@ -124,8 +137,8 @@ it("preserves v3 secrets and permission log when adding the two v4 stores", asyn
   const logKey = ["https://rime.example", hex(1), hex(2), "log"];
   const log = { head: { seq: 3, hash: hex(4) }, anchor: bytes(5, 6) };
   try {
-    await writeShare(old, hex(1), bytes(1, 2));
-    await saveDeviceKey(old, hex(2), bytes(3, 4));
+    await writeShare(testWriter(old), hex(1), bytes(1, 2));
+    await saveDeviceKey(testWriter(old), hex(2), bytes(3, 4));
     await commit(old, [STORES.permissionLog], (tx) => {
       tx.objectStore(STORES.permissionLog).put(log, logKey);
     });

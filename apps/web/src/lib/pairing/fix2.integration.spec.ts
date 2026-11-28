@@ -26,6 +26,7 @@ import {
   verifiedPair,
 } from "./sas-support.ts";
 import type { Trial } from "./trial.ts";
+import { testWriter } from "../storage/test-support.ts";
 
 let fixture: DeviceServer;
 beforeEach(async () => {
@@ -138,7 +139,7 @@ test.skipIf(!available)(
     const watch = tap();
     const attempt = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key, watch.fetcher),
       recipient.key,
       o2.handle as SasRecipient,

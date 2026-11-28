@@ -12,7 +12,7 @@ import { approvalKey, emptySharedState } from "../sync/shared-state.ts";
 import { displayHash } from "../sync/shared-wire.ts";
 import { STORES } from "../storage/index.ts";
 import { commit } from "../storage/db.ts";
-import { freshFactory, hex, tab } from "../storage/test-support.ts";
+import { freshFactory, hex, rawPut, tab } from "../storage/test-support.ts";
 import { SharedLocks } from "./handoff-e2e-locks.ts";
 import { SharedMailbox, clearSharedMailboxIn } from "./shared-mailbox.ts";
 import { SharedWorker } from "./shared-worker.ts";
@@ -650,9 +650,7 @@ test("N2: terminal cleanup closes the fallback and preserves an automatic result
   const sw = r.make(notifier);
   const tag = jobTag(account, job);
   const eventId = hex(7);
-  await commit(r.db, [STORES.meta], (tx) => {
-    tx.objectStore(STORES.meta).put({ automatic: true }, "notification_settings");
-  });
+  await rawPut(r.db, STORES.meta, "notification_settings", { automatic: true });
   r.inspect.mockResolvedValueOnce({ job_id: job, state: "open", session_applied: false });
   r.outcome({
     job_id: job,
@@ -682,9 +680,7 @@ test("N2: terminal cleanup closes the fallback and preserves an automatic result
 
 test("a tick retries a failed approval display and uses generic text when details are off", async () => {
   const r = rig();
-  await commit(r.db, [STORES.meta], (tx) => {
-    tx.objectStore(STORES.meta).put({ details: false }, "notification_settings");
-  });
+  await rawPut(r.db, STORES.meta, "notification_settings", { details: false });
   r.show.mockRejectedValueOnce(new Error("unavailable"));
   await r.make().tick(account);
   expect((await r.mailbox.read({ account, device, job }))?.approvalNotified).toBeUndefined();
@@ -758,9 +754,7 @@ test.each([
   async ({ enabled, details, sameEvent, body }) => {
     const r = rig();
     const eventId = hex(7);
-    await commit(r.db, [STORES.meta], (tx) => {
-      tx.objectStore(STORES.meta).put({ automatic: enabled, details }, "notification_settings");
-    });
+    await rawPut(r.db, STORES.meta, "notification_settings", { automatic: enabled, details });
     r.inspect.mockResolvedValueOnce({ job_id: job, state: "open", session_applied: false });
     r.outcome({
       job_id: job,

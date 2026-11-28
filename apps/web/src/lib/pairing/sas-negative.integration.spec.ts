@@ -25,6 +25,7 @@ import {
   until,
 } from "./sas-support.ts";
 import { COMPARISON_MS } from "./deadline.ts";
+import { testWriter } from "../storage/test-support.ts";
 
 let fixture: DeviceServer;
 beforeEach(async () => {
@@ -190,7 +191,7 @@ test.skipIf(!available)(
     // D2 has nothing to open: D1 never registered anything
     const attempt = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key),
       recipient.key,
       (o2 as { handle: SasRecipient }).handle,
@@ -239,7 +240,7 @@ test.skipIf(!available)(
     expect(offer.kind).toBe("started");
     const attempt = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key),
       recipient.key,
       o2.handle as SasRecipient,

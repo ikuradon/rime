@@ -1,6 +1,6 @@
 import type { EnrollmentTicket, KeyPurpose, TakeoverTicket } from "@rime/api-types";
 import { ApiFailure, DurableRequests, jsonBytes, opId, type ApiClient } from "../api/index.ts";
-import { createShareStore, type DbSource } from "../storage/index.ts";
+import { createShareStore, type Writer } from "../storage/index.ts";
 import {
   decode,
   encode,
@@ -42,7 +42,7 @@ export class InitialEnrollment {
 
   constructor(
     private readonly wasm: AccountWasm,
-    private readonly source: DbSource,
+    private readonly source: Writer,
     private readonly api: ApiClient,
     private readonly accountId: string,
     private readonly purpose: KeyPurpose,

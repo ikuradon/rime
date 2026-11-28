@@ -1,5 +1,6 @@
 import { assertHex32, assertHex33 } from "./bytes.ts";
-import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { onSuccess, transact, type DbSource } from "./db.ts";
+import { guardedCommit, type Writer } from "./gateway.ts";
 import { STORES, type KnownShareRecord } from "./schema.ts";
 
 /**
@@ -8,18 +9,17 @@ import { STORES, type KnownShareRecord } from "./schema.ts";
  * no-op that keeps the first `recordedAt`.
  */
 export async function appendKnownShare(
-  source: DbSource,
+  writer: Writer,
   accountId: string,
   verifyingShare: string,
 ): Promise<void> {
   assertHex32(accountId, "account id");
   assertHex33(verifyingShare, "verifying share");
-  await commit(source, [STORES.knownShares], (tx) => {
-    const store = tx.objectStore(STORES.knownShares);
-    onSuccess(store.count([accountId, verifyingShare]), (count) => {
+  await guardedCommit(writer, [STORES.knownShares], (w) => {
+    onSuccess(w.read(STORES.knownShares).count([accountId, verifyingShare]), (count) => {
       if (count === 0) {
         const record: KnownShareRecord = { accountId, verifyingShare, recordedAt: Date.now() };
-        store.put(record);
+        w.write(STORES.knownShares, record);
       }
     });
   });

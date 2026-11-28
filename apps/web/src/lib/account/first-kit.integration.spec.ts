@@ -1,7 +1,7 @@
 /* oxlint-disable import/max-dependencies -- exercises the normal UI, account, and recovery flows together */
 import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { readShare, loadCurrentDeviceKey, loadPairingIdentity } from "../storage/index.ts";
-import { must } from "../storage/test-support.ts";
+import { must, testWriter } from "../storage/test-support.ts";
 import { sameBytes } from "../storage/bytes.ts";
 import { append, current } from "../sync/integration-support.ts";
 import { wasmForSync } from "../sync/signed-record-support.ts";
@@ -55,7 +55,7 @@ async function offerKit(owner: Owner, generation: number) {
   const key = wasm.DeviceKey.generate();
   const recipient = new RecipientEnrollment(
     wasm,
-    db,
+    testWriter(db),
     new ApiClient(server.publicOrigin, key, fetcher),
     key,
     "recovery_kit",

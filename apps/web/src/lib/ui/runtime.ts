@@ -22,6 +22,8 @@ export interface Runtime {
   protocol?: 1 | 2;
   /** 試験用: 端末の追加の排他ロックの管理者を差し替える。画面では navigator.locks を使う。 */
   locks?: Pick<LockManager, "request">;
+  /** 試験用: 端末の追加の片付けと、送信中の開始の待ちの上限を縮める。 */
+  pairingTiming?: { cleanupLimitMs?: number; inflightWaitMs?: number };
 }
 
 /** 端末鍵で署名する API クライアント。本番では署名するオリジンと送信先は同じ。 */

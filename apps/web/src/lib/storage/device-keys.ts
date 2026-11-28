@@ -1,5 +1,6 @@
 import { assertBytes, assertHex32, copyBytes, sameBytes } from "./bytes.ts";
-import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { onSuccess, transact, type DbSource } from "./db.ts";
+import { guardedCommit, type Writer } from "./gateway.ts";
 import { isDeviceAccountRecord, isDeviceKeyRecord, row } from "./records.ts";
 import { META_KEYS, STORES, type DeviceAccountRecord, type DeviceKeyRecord } from "./schema.ts";
 
@@ -25,7 +26,7 @@ export interface StoredDeviceKey {
  * A recovery slot reserves an empty browser and records the new key atomically.
  */
 export async function saveDeviceKey(
-  source: DbSource,
+  writer: Writer,
   publicKeyHex: string,
   exported: Uint8Array,
   recoverySlot?: string,
@@ -33,9 +34,9 @@ export async function saveDeviceKey(
   assertHex32(publicKeyHex, "device public key");
   assertBytes(exported, "device key bytes");
   const own = copyBytes(exported);
-  await commit(source, [STORES.deviceKeys, STORES.meta], (tx, fail) => {
-    const keys = tx.objectStore(STORES.deviceKeys);
-    const meta = tx.objectStore(STORES.meta);
+  await guardedCommit(writer, [STORES.deviceKeys, STORES.meta], (w, fail) => {
+    const keys = w.read(STORES.deviceKeys);
+    const meta = w.read(STORES.meta);
     const record: DeviceKeyRecord = { publicKey: publicKeyHex, bytes: own, createdAt: Date.now() };
     if (recoverySlot !== undefined) {
       onSuccess(meta.count(META_KEYS.currentDeviceKey), (count) => {
@@ -43,9 +44,9 @@ export async function saveDeviceKey(
           fail(new DeviceKeyConflictError());
           return;
         }
-        keys.add(record, publicKeyHex);
-        meta.put(publicKeyHex, META_KEYS.currentDeviceKey);
-        meta.put({ deviceKey: publicKeyHex }, recoverySlot);
+        w.insert(STORES.deviceKeys, record, publicKeyHex);
+        w.write(STORES.meta, publicKeyHex, META_KEYS.currentDeviceKey);
+        w.write(STORES.meta, { deviceKey: publicKeyHex }, recoverySlot);
       });
       return;
     }
@@ -53,16 +54,16 @@ export async function saveDeviceKey(
       try {
         const existing = row(value, isDeviceKeyRecord, "device key");
         if (existing === undefined) {
-          keys.put(record, publicKeyHex);
+          w.write(STORES.deviceKeys, record, publicKeyHex);
           // A new key becomes the current one.
-          meta.put(publicKeyHex, META_KEYS.currentDeviceKey);
+          w.write(STORES.meta, publicKeyHex, META_KEYS.currentDeviceKey);
         } else if (sameBytes(existing.bytes, own)) {
           // A retry of a key that is already stored must not move the pointer
           // (another tab may have saved a newer key meanwhile). It only
           // restores a missing pointer.
           onSuccess(meta.count(META_KEYS.currentDeviceKey), (count) => {
             if (count === 0) {
-              meta.put(publicKeyHex, META_KEYS.currentDeviceKey);
+              w.write(STORES.meta, publicKeyHex, META_KEYS.currentDeviceKey);
             }
           });
         } else {
@@ -115,20 +116,19 @@ export async function currentDevicePublicKey(source: DbSource): Promise<string |
  * is rejected.
  */
 export async function bindDeviceKeyToAccount(
-  source: DbSource,
+  writer: Writer,
   publicKeyHex: string,
   accountId: string,
 ): Promise<void> {
   assertHex32(publicKeyHex, "device public key");
   assertHex32(accountId, "account id");
-  await commit(source, [STORES.deviceKeys, STORES.deviceAccounts], (tx, fail) => {
-    onSuccess(tx.objectStore(STORES.deviceKeys).count(publicKeyHex), (count) => {
+  await guardedCommit(writer, [STORES.deviceKeys, STORES.deviceAccounts], (w, fail) => {
+    onSuccess(w.read(STORES.deviceKeys).count(publicKeyHex), (count) => {
       if (count === 0) {
         fail(new Error("no such device key"));
         return;
       }
-      const accounts = tx.objectStore(STORES.deviceAccounts);
-      onSuccess(accounts.get(publicKeyHex), (value) => {
+      onSuccess(w.read(STORES.deviceAccounts).get(publicKeyHex), (value) => {
         try {
           const existing = row(value, isDeviceAccountRecord, "device account");
           if (existing === undefined) {
@@ -137,7 +137,7 @@ export async function bindDeviceKeyToAccount(
               accountId,
               boundAt: Date.now(),
             };
-            accounts.put(record, publicKeyHex);
+            w.write(STORES.deviceAccounts, record, publicKeyHex);
           } else if (existing.accountId !== accountId) {
             fail(new Error("this device key already belongs to another account"));
           }

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { listOps, loadPairingIdentity } from "../storage/index.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, tab, testWriter } from "../storage/test-support.ts";
 import {
   createAccount,
   devices,
@@ -37,7 +37,14 @@ async function account(index: number, transport?: typeof fetch) {
   const db = tab(freshFactory());
   const key = wasm.DeviceKey.generate();
   const api = signed(key, transport);
-  const id = await createAccount(db, api, key, opId(), "Browser", fixture.invite(index));
+  const id = await createAccount(
+    testWriter(db),
+    api,
+    key,
+    opId(),
+    "Browser",
+    fixture.invite(index),
+  );
   return { db, key, api, id };
 }
 
@@ -62,7 +69,7 @@ test.skipIf(!available)(
         dropReplies("storage_challenge", challenges, 1, dropReplies("storage_check", checks, 2)),
       ),
     );
-    const attempt = new InitialEnrollment(fixture.wasm, db, api, id, "user", opId());
+    const attempt = new InitialEnrollment(fixture.wasm, testWriter(db), api, id, "user", opId());
     try {
       await expect(attempt.activate()).rejects.toMatchObject({ code: "network" });
       await expect(attempt.activate()).rejects.toMatchObject({ code: "network" });
@@ -82,15 +89,29 @@ test.skipIf(!available)(
   async () => {
     const { db, key, api, id } = await account(1, dropReplies("dkg_round1", [], 2));
     const operation = opId();
-    const first = new InitialEnrollment(fixture.wasm, db, api, id, "user", operation);
+    const first = new InitialEnrollment(fixture.wasm, testWriter(db), api, id, "user", operation);
     await expect(first.activate()).rejects.toMatchObject({ code: "network" });
     const enrollmentId = first.enrollmentId;
     first.free();
-    const reopened = new InitialEnrollment(fixture.wasm, db, api, id, "user", operation);
+    const reopened = new InitialEnrollment(
+      fixture.wasm,
+      testWriter(db),
+      api,
+      id,
+      "user",
+      operation,
+    );
     expect(await reopened.resume()).toMatchObject({ enrollment_id: enrollmentId });
     await reopened.abandon();
     expect(await listOps(db)).toHaveLength(0);
-    const replacement = new InitialEnrollment(fixture.wasm, db, api, id, "user", opId());
+    const replacement = new InitialEnrollment(
+      fixture.wasm,
+      testWriter(db),
+      api,
+      id,
+      "user",
+      opId(),
+    );
     try {
       await replacement.activate();
       expect(replacement.enrollmentId).not.toBe(enrollmentId);
@@ -114,7 +135,7 @@ test.skipIf(!available).each([
     });
     const transport = observePost("storage_check", rejectOnce(code, status), challenge);
     const { db, key, api, id } = await account(index, transport);
-    const attempt = new InitialEnrollment(fixture.wasm, db, api, id, "user", opId());
+    const attempt = new InitialEnrollment(fixture.wasm, testWriter(db), api, id, "user", opId());
     try {
       await expect(attempt.activate()).rejects.toMatchObject({ code });
       await attempt.activate();
@@ -145,7 +166,7 @@ test.skipIf(!available)(
     const recipientKey = wasm.DeviceKey.generate();
     const recipient = new RecipientEnrollment(
       wasm,
-      tab(freshFactory()),
+      testWriter(tab(freshFactory())),
       signed(recipientKey),
       recipientKey,
       "browser",
@@ -157,7 +178,7 @@ test.skipIf(!available)(
     const offer = () =>
       offerReshare(
         wasm,
-        owner.db,
+        testWriter(owner.db),
         api,
         owner.source,
         invite,
@@ -195,12 +216,12 @@ test.skipIf(!available)(
         rejectOnce("check_failed", 422, ({ url }) => url.endsWith(bUrl)),
       ),
     );
-    const recipient = new RecipientEnrollment(wasm, db, api, key, "recovery_kit");
+    const recipient = new RecipientEnrollment(wasm, testWriter(db), api, key, "recovery_kit");
     const attempt = new KitEnrollment(recipient);
     try {
       const offer = await offerDevice(
         wasm,
-        owner.db,
+        testWriter(owner.db),
         owner.api,
         owner.source,
         recipient.invite(),

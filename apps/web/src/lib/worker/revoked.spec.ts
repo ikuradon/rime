@@ -5,7 +5,7 @@ import type { ApiClient } from "../api/index.ts";
 import { bindDeviceKeyToAccount, saveDeviceKey } from "../storage/device-keys.ts";
 import { readShare, writeShare } from "../storage/share-store.ts";
 import { STORES } from "../storage/schema.ts";
-import { bytes, freshFactory, hex, tab } from "../storage/test-support.ts";
+import { bytes, freshFactory, hex, tab, testWriter } from "../storage/test-support.ts";
 import type { PairingIdentity } from "../storage/index.ts";
 import { handleRevoked, type RevokedEnv } from "./revoked.ts";
 import { commit } from "../storage/db.ts";
@@ -26,11 +26,11 @@ const identity: PairingIdentity = {
 
 async function env(notice: Partial<RevocationNotice> = {}) {
   const db = tab(freshFactory());
-  await saveDeviceKey(db, key, bytes(1));
-  await bindDeviceKeyToAccount(db, key, account);
-  await writeShare(db, userPair, bytes(1));
-  await writeShare(db, signerPair, bytes(2));
-  await writeShare(db, other, bytes(3));
+  await saveDeviceKey(testWriter(db), key, bytes(1));
+  await bindDeviceKeyToAccount(testWriter(db), key, account);
+  await writeShare(testWriter(db), userPair, bytes(1));
+  await writeShare(testWriter(db), signerPair, bytes(2));
+  await writeShare(testWriter(db), other, bytes(3));
   const request = vi.fn<(method: string, path: string) => Promise<unknown>>(() =>
     Promise.resolve({
       account_id: account,
@@ -145,7 +145,7 @@ describe("revoked push", () => {
 
   it("ignores a push when the browser has enrolled with a newer key since", async () => {
     const e = await env();
-    await saveDeviceKey(e.db, hex(0x12), bytes(2));
+    await saveDeviceKey(testWriter(e.db), hex(0x12), bytes(2));
     await expect(handleRevoked(e.value, message)).resolves.toBe("ignored");
     expect(e.request).not.toHaveBeenCalled();
     expect(await readShare(e.db, userPair)).toEqual(bytes(1));

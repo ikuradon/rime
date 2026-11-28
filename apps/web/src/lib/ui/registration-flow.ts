@@ -15,12 +15,19 @@ import {
   accountOfDeviceKey,
   bindDeviceKeyToAccount,
   savePairingIdentity,
+  standaloneWriter,
   type PairingIdentity,
+  type Writer,
 } from "../storage/index.ts";
 import { openAccount, type Account, type SavedRegistration } from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
 
 const REGISTRATION_KEY = "rime.registration";
+
+/** 最初のアカウントの作成は端末の追加の試行ではない（排他ロックも世代も持たない）。 */
+function accountWriter(rt: Runtime): Writer {
+  return standaloneWriter(rt.db, "account-creation");
+}
 
 function writeSaved(saved: SavedRegistration): void {
   localStorage.setItem(REGISTRATION_KEY, JSON.stringify(saved));
@@ -69,7 +76,7 @@ export class Registration {
     };
     writeSaved(saved);
     // アカウントの作成より前に端末鍵を保存する（再読み込みで失わない）。
-    await rememberDevice(rt.db, key);
+    await rememberDevice(accountWriter(rt), key);
     return new Registration(rt, key, saved, false);
   }
 
@@ -105,19 +112,20 @@ export class Registration {
   private async ensureAccount(): Promise<string> {
     if (this.accountId !== null) return this.accountId;
     const { db } = this.rt;
+    const writer = accountWriter(this.rt);
     await this.api.server();
     const known = await accountOfDeviceKey(db, this.key.publicKey);
     const accountId =
       known ??
       (await createAccount(
-        db,
+        writer,
         this.api,
         this.key,
         this.saved.ops.account,
         this.saved.name,
         this.saved.invite ?? undefined,
       ));
-    await bindDeviceKeyToAccount(db, this.key.publicKey, accountId);
+    await bindDeviceKeyToAccount(writer, this.key.publicKey, accountId);
     this.accountId = accountId;
     return accountId;
   }
@@ -141,11 +149,11 @@ export class Registration {
       this.reloaded.delete(purpose);
     }
     if (enrollment === undefined) {
-      const { wasm, db } = this.rt;
+      const { wasm } = this.rt;
       const { ops, kind } = this.saved;
       enrollment = new InitialEnrollment(
         wasm,
-        db,
+        accountWriter(this.rt),
         this.api,
         accountId,
         purpose,
@@ -175,10 +183,10 @@ export class Registration {
    * - 移管の確定待ちは取り消さない（状態の確認に戻す）。
    */
   private async reconcile(accountId: string, purpose: "user" | "signer"): Promise<boolean> {
-    const { wasm, db } = this.rt;
+    const { wasm } = this.rt;
     const probe = new InitialEnrollment(
       wasm,
-      db,
+      accountWriter(this.rt),
       this.api,
       accountId,
       purpose,
@@ -236,7 +244,12 @@ export class Registration {
         user: pair("user"),
         signer: pair("signer"),
       };
-      await savePairingIdentity(this.rt.db, this.rt.origin, this.key.publicKey, identity);
+      await savePairingIdentity(
+        accountWriter(this.rt),
+        this.rt.origin,
+        this.key.publicKey,
+        identity,
+      );
       return identity;
     } finally {
       anchor.free();

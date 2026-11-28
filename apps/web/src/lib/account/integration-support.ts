@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies -- the shared test server and its helpers
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, promises } from "node:fs";
@@ -7,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { ApiClient, opId } from "../api/index.ts";
 import type { DbSource } from "../storage/index.ts";
+import { testWriter } from "../storage/test-support.ts";
 import { InitialEnrollment, type AccountWasm, type DeviceKey } from "./index.ts";
 
 const root = fileURLToPath(new URL("../../../../../", import.meta.url));
@@ -219,14 +221,14 @@ export async function initial(
   const api = signed(key);
   const user = new InitialEnrollment(
     wasm,
-    storage,
+    testWriter(storage),
     api,
     id,
     "user",
     opId(),
     nsec === undefined ? "dkg" : "import",
   );
-  const signer = new InitialEnrollment(wasm, storage, api, id, "signer", opId());
+  const signer = new InitialEnrollment(wasm, testWriter(storage), api, id, "signer", opId());
   try {
     return { user: await user.activate(nsec), signer: await signer.activate() };
   } finally {

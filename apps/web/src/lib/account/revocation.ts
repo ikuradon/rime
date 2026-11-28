@@ -1,6 +1,11 @@
 import type { DeviceList, RevokeDeviceResponse } from "@rime/api-types";
 import type { ApiClient } from "../api/index.ts";
-import { applyRevocationNotice, type DbSource, type RevocationOutcome } from "../storage/index.ts";
+import {
+  applyRevocationNotice,
+  standaloneWriter,
+  type DbSource,
+  type RevocationOutcome,
+} from "../storage/index.ts";
 import { checked, isNotice, isRevoke } from "./responses.ts";
 import { wasmCall, type AccountWasm } from "./wasm.ts";
 
@@ -25,7 +30,7 @@ export async function applyOwnRevocation(
   const notice = checked(await api.request("GET", "/v1/devices/self/revocation"), isNotice);
   const pairs = known.devices.find((device) => device.device_key === api.signer?.publicKey)?.pairs;
   return applyRevocationNotice(
-    source,
+    standaloneWriter(source, "revocation"),
     api.signer?.publicKey ?? notice.device_key,
     notice,
     (id, bytes) => {

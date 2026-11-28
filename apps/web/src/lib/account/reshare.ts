@@ -18,7 +18,7 @@ import {
   readShare,
   saveEnrollmentSealed,
   type DbSource,
-  type TrialGate,
+  type Writer,
 } from "../storage/index.ts";
 import { devices, knownSharesForReshare } from "./devices.ts";
 import { decode, encode, invalidReply, messages, start, text, utf8 } from "./protocol.ts";
@@ -116,8 +116,6 @@ export interface OfferOptions {
   /** Checks the trial's ownership and generation just before each step. */
   guard?: () => Promise<void>;
   hooks?: StartHooks;
-  /** The open generation: the durable operations and the sealed record commit only while it is. */
-  gate?: TrialGate;
 }
 
 export interface ReshareSource {
@@ -202,7 +200,7 @@ function envelopeOf(bytes: Uint8Array): SealedBox {
 
 async function contribution(
   wasm: AccountWasm,
-  db: DbSource,
+  db: Writer,
   offer: ReshareSource,
   target: OfferTarget,
   share: DeviceShare,
@@ -211,7 +209,6 @@ async function contribution(
   known: string[],
   retained: string | undefined,
   live: () => Promise<void>,
-  gate: TrialGate | undefined,
 ): Promise<EnrollmentMessage> {
   const id = ticket.enrollment_id;
   let saved = await loadEnrollment(db, id);
@@ -232,12 +229,10 @@ async function contribution(
       // Sealed in memory; only the server's part and the sealed box are written.
       const box = target.seal(result.forNewDevice, offer.anchor, retained);
       await live();
-      saved = await saveEnrollmentSealed(
-        db,
-        id,
-        { forServer: result.forServer, envelope: utf8.encode(JSON.stringify(box)) },
-        gate,
-      );
+      saved = await saveEnrollmentSealed(db, id, {
+        forServer: result.forServer,
+        envelope: utf8.encode(JSON.stringify(box)),
+      });
     } finally {
       result.free();
     }
@@ -290,7 +285,7 @@ async function startReshare(
 // oxlint-disable-next-line eslint/max-lines-per-function -- start, ticket, seal and contribution share one share handle
 export async function offerReshare(
   wasm: AccountWasm,
-  db: DbSource,
+  db: Writer,
   api: ApiClient,
   source: ReshareSource,
   recipient: string | OfferTarget,
@@ -319,7 +314,7 @@ export async function offerReshare(
   const list = await devices(api);
   const known = await knownSharesForReshare(db, list, source.accountId, purpose);
   const digest = wasmCall(() => wasm.knownSharesDigest(known));
-  const requests = new DurableRequests(db, api, options.gate);
+  const requests = new DurableRequests(db, api);
   const share = await source.share(purpose, list);
   try {
     await live();
@@ -355,7 +350,6 @@ export async function offerReshare(
       known,
       options.retainedUserPairId,
       live,
-      options.gate,
     );
     await live();
     const accepted = expectStep(
@@ -371,7 +365,7 @@ export async function offerReshare(
 
 /** Discard retry material after the recipient activates or the enrollment closes. */
 export async function finishReshare(
-  db: DbSource,
+  db: Writer,
   api: ApiClient,
   enrollment: string,
   operation: ReshareOperation,
@@ -384,7 +378,7 @@ export async function finishReshare(
 
 export async function offerDevice(
   wasm: AccountWasm,
-  db: DbSource,
+  db: Writer,
   api: ApiClient,
   source: ReshareSource,
   inviteUri: string,

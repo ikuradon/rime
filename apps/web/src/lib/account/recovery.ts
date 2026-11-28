@@ -4,8 +4,10 @@ import {
   currentDevicePublicKey,
   DeviceKeyConflictError,
   loadPairingIdentity,
+  standaloneWriter,
   type DbSource,
   type PersistentStorage,
+  type Writer,
 } from "../storage/index.ts";
 import type { PermissionLogOptions } from "../sync/log.ts";
 import { publishMembership } from "../sync/membership.ts";
@@ -31,7 +33,7 @@ interface ReplacementOffer {
   operation: ReshareOperation;
 }
 
-async function resumeRecipient(wasm: KitWasm, db: DbSource, api: ApiClient, key: DeviceKey) {
+async function resumeRecipient(wasm: KitWasm, db: Writer, api: ApiClient, key: DeviceKey) {
   try {
     const resumed = await RecipientEnrollment.restartSigner(wasm, db, api, key, true);
     return resumed.status === "active" ? undefined : resumed.attempt;
@@ -52,7 +54,12 @@ export class RecoveryBrowser {
     private readonly api: ApiClient,
     private readonly key: DeviceKey,
     private readonly attempt?: RecipientEnrollment,
-  ) {}
+  ) {
+    this.writer = standaloneWriter(db, "recovery");
+  }
+
+  /** The recovered browser is not a pairing trial: it writes as a standalone flow. */
+  private readonly writer: Writer;
 
   static async open(
     wasm: KitWasm,
@@ -68,21 +75,22 @@ export class RecoveryBrowser {
     ]);
     if (current === null ? !canStart : own?.deviceKey !== current) failure();
     const key = current === null ? wasm.DeviceKey.generate() : await openCurrentDevice(wasm, db);
+    const writer = standaloneWriter(db, "recovery");
     try {
       const api = new ApiClient(origin, key, fetcher);
       await api.server();
       if (current === null) {
-        await rememberDevice(db, key, slot);
+        await rememberDevice(writer, key, slot);
         return new RecoveryBrowser(
           wasm,
           db,
           api,
           key,
-          new RecipientEnrollment(wasm, db, api, key, "browser"),
+          new RecipientEnrollment(wasm, writer, api, key, "browser"),
         );
       }
       if (!canStart) return new RecoveryBrowser(wasm, db, api, key);
-      const attempt = await resumeRecipient(wasm, db, api, key);
+      const attempt = await resumeRecipient(wasm, writer, api, key);
       return new RecoveryBrowser(wasm, db, api, key, attempt);
     } catch (error) {
       key.free();
@@ -147,7 +155,7 @@ export class RecoveryBrowser {
     const source = storedSource(wasm, db, key, log.accountId, log.anchor);
     const offered = await offerDevice(
       wasm,
-      db,
+      this.writer,
       api,
       source,
       invite,
@@ -155,7 +163,7 @@ export class RecoveryBrowser {
       "recovery_kit",
       ops,
     );
-    await putMeta(db, this.replacementSlot(recipient), [
+    await putMeta(this.writer, this.replacementSlot(recipient), [
       { enrollmentId: offered.user.enrollmentId, operation: ops.user },
       { enrollmentId: offered.signer.enrollmentId, operation: ops.signer },
     ] satisfies ReplacementOffer[]);
@@ -187,10 +195,10 @@ export class RecoveryBrowser {
     if (offers) {
       await Promise.all(
         offers.map(({ enrollmentId, operation }) =>
-          finishReshare(db, api, enrollmentId, operation),
+          finishReshare(this.writer, api, enrollmentId, operation),
         ),
       );
-      await dropMeta(db, slot);
+      await dropMeta(this.writer, slot);
     }
   }
 

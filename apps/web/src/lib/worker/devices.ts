@@ -1,6 +1,6 @@
 import { devices, knownSharesForReshare } from "../account/devices.ts";
 import type { ApiClient } from "../api/index.ts";
-import type { DbSource } from "../storage/index.ts";
+import { standaloneWriter, type DbSource } from "../storage/index.ts";
 
 /**
  * devices_changed の push: GET /v1/devices を認証つきで取り直し、自分がこのアカウントの現役の端末であることを
@@ -16,5 +16,10 @@ export async function refreshDeviceList(env: {
   const list = await devices(env.api);
   const self = list.devices.find((device) => device.device_key === env.deviceKey);
   if (list.account_id !== env.accountId || self?.state !== "active") return;
-  await knownSharesForReshare(env.db, list, env.accountId, "user");
+  await knownSharesForReshare(
+    standaloneWriter(env.db, "worker-housekeeping"),
+    list,
+    env.accountId,
+    "user",
+  );
 }

@@ -4,8 +4,8 @@ import {
   appendKnownShare,
   listKnownShares,
   requestPersistentStorage,
-  type DbSource,
   type PersistentStorage,
+  type Writer,
 } from "../storage/index.ts";
 import { invalidReply } from "./protocol.ts";
 import { checked, isDeviceList } from "./responses.ts";
@@ -32,7 +32,7 @@ export async function devices(api: ApiClient): Promise<DeviceList> {
 }
 
 export async function knownSharesForReshare(
-  db: DbSource,
+  db: Writer,
   list: DeviceList,
   accountId: string,
   purpose: KeyPurpose,

@@ -11,7 +11,7 @@ import {
 import { initial, type DeviceServer } from "../account/integration-support.ts";
 import type { DeviceKey } from "../account/wasm.ts";
 import { opId } from "../api/index.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, tab, testWriter } from "../storage/test-support.ts";
 import type { Connection } from "../storage/index.ts";
 import type { Nip46Request, Permissions } from "../policy/index.ts";
 import {
@@ -40,7 +40,14 @@ export async function owner(
   const { wasm, signed } = server;
   const key = wasm.DeviceKey.generate();
   const db = tab(freshFactory());
-  const account = await createAccount(db, signed(key), key, opId(), "Owner", server.invite(index));
+  const account = await createAccount(
+    testWriter(db),
+    signed(key),
+    key,
+    opId(),
+    "Owner",
+    server.invite(index),
+  );
   await initial(server, key, db, account);
   const trusted = wasm.TrustAnchor.first(account, key.publicKey);
   const anchor = trusted.toBytes();
@@ -78,11 +85,11 @@ export async function pair(
   const { wasm, signed } = server;
   const key = wasm.DeviceKey.generate();
   const db = tab(freshFactory());
-  const pairing = new RecipientEnrollment(wasm, db, signed(key), key, kind);
+  const pairing = new RecipientEnrollment(wasm, testWriter(db), signed(key), key, kind);
   try {
     await offerDevice(
       wasm,
-      source.db,
+      testWriter(source.db),
       signed(source.key),
       storedSource(wasm, source.db, source.key, account, trusted),
       pairing.invite(),

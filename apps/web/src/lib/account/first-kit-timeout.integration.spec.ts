@@ -16,6 +16,7 @@ import {
   type DeviceServer,
 } from "./integration-support.ts";
 import { verifySavedKit } from "./recovery-kit.ts";
+import { testWriter } from "../storage/test-support.ts";
 
 interface Scenario {
   name: string;
@@ -103,7 +104,13 @@ async function activateKit(owner: Account) {
   const wasm = await wasmOf();
   const db = emptyDb();
   const key = wasm.DeviceKey.generate();
-  const recipient = new RecipientEnrollment(wasm, db, server.signed(key), key, "recovery_kit");
+  const recipient = new RecipientEnrollment(
+    wasm,
+    testWriter(db),
+    server.signed(key),
+    key,
+    "recovery_kit",
+  );
   const enrollment = new KitEnrollment(recipient);
   try {
     await addDevice(owner, recipient.invite(), "Timeout test kit", "recovery_kit");

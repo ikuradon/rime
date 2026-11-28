@@ -2,6 +2,17 @@ export { Connection, type ConnectionOptions } from "./connection.ts";
 export { SchemaOutdatedError } from "./schema-errors.ts";
 export { transact, type DbSource } from "./db.ts";
 export {
+  GateClosedError,
+  guardedCommit,
+  guardedTransact,
+  PairingLease,
+  standaloneWriter,
+  Writer,
+  type GateFailure,
+  type GuardedTx,
+  type StandaloneReason,
+} from "./gateway.ts";
+export {
   accountOfDeviceKey,
   bindDeviceKeyToAccount,
   currentDevicePublicKey,
@@ -33,24 +44,21 @@ export {
   loadSasBudget,
   loadTrial,
   loadUsedSids,
-  GateClosedError,
   PairingStartError,
   saveStartRecord,
   SAS_START_LIMIT,
   SAS_START_WINDOW_MS,
   updateStartRecord,
-  withGate,
   type BeginInput,
   type PairingRole,
   type PairingStartCode,
   type StartRecord,
-  type TrialGate,
   type TrialMode,
   type TrialRecord,
 } from "./pairing-trials.ts";
 export { requestPersistentStorage, type PersistentStorage } from "./persist.ts";
 export { applyRevocationNotice, type RevocationOutcome, type VerifySlot } from "./revocation.ts";
-export { DB_NAME, SCHEMA_VERSION, STORES } from "./schema.ts";
+export { DB_NAME, GUARDED_STORES, SCHEMA_VERSION, STORES } from "./schema.ts";
 export type {
   DeviceAccountRecord,
   DeviceKeyRecord,

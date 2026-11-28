@@ -2,7 +2,7 @@
 import { expect, test, vi } from "vite-plus/test";
 import { ApiFailure, DurableRequests } from "../api/index.ts";
 import { StorageCheck } from "../account/protocol.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, tab, testWriter } from "../storage/test-support.ts";
 import { COMPARISON_MS, Deadline } from "./deadline.ts";
 import { FakeClocks, FakeLocks, locksOf, newProfile } from "./integration-support.ts";
 import { lockName } from "./lock.ts";
@@ -180,7 +180,7 @@ test("H2: a challenge that arrives after the generation closed writes no share a
       return { step: "active", pair_id: "dd".repeat(32) };
     },
   };
-  const requests = new DurableRequests(db, api as never);
+  const requests = new DurableRequests(testWriter(db), api as never);
   const storeAndRespond = vi.fn<() => Promise<Uint8Array>>(() =>
     Promise.resolve(new Uint8Array(1)),
   );

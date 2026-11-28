@@ -1,7 +1,7 @@
 import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { KeyPurpose, SyncHead, SyncRecords } from "@rime/api-types";
 import type { ApiClient } from "../api/index.ts";
-import type { DbSource } from "../storage/index.ts";
+import { standaloneWriter, type DbSource, type Writer } from "../storage/index.ts";
 import { exportRecovery, readKitLog } from "../sync/recovery.ts";
 import { sameHead } from "../sync/read.ts";
 import type { RecoveryWasm } from "../sync/wasm.ts";
@@ -42,6 +42,8 @@ export class RecoveryKit {
   private recipient?: string;
   private handedOff?: SyncHead;
   private readonly capacity: RecoveryCapacity;
+  /** The kit is not a pairing trial: it writes as a standalone flow (no lock, no generation). */
+  private readonly writer: Writer;
 
   private constructor(
     private readonly wasm: KitWasm,
@@ -49,6 +51,7 @@ export class RecoveryKit {
     private readonly api: ApiClient,
     private readonly source: ReshareSource,
   ) {
+    this.writer = standaloneWriter(db, "recovery");
     this.capacity = new RecoveryCapacity(api, source.accountId, source.key.publicKey);
   }
 
@@ -98,7 +101,7 @@ export class RecoveryKit {
     const offer = (purpose: KeyPurpose) =>
       offerReshare(
         wasm,
-        db,
+        this.writer,
         api,
         source,
         invite,
@@ -119,7 +122,7 @@ export class RecoveryKit {
       user = previous.pairs.user;
     }
     const pairs = { user, signer: await offer("signer") };
-    await putMeta(db, slot, { pairs, ops });
+    await putMeta(this.writer, slot, { pairs, ops });
     this.recipient = deviceKey;
     if (previous) await this.clean(previous, retainedUser);
   }
@@ -132,7 +135,7 @@ export class RecoveryKit {
     const clean = (purpose: KeyPurpose) =>
       pairs[purpose].pairId === keep
         ? Promise.resolve()
-        : finishReshare(this.db, this.api, pairs[purpose].enrollmentId, ops[purpose]);
+        : finishReshare(this.writer, this.api, pairs[purpose].enrollmentId, ops[purpose]);
     await Promise.all([clean("user"), clean("signer")]);
   }
 
@@ -173,7 +176,7 @@ export class RecoveryKit {
     const result = await revokeDevice(this.api, this.source.key.publicKey);
     if (result.state !== "revoked") failure();
     await this.clean(offer);
-    await dropMeta(this.db, slot);
+    await dropMeta(this.writer, slot);
   }
 
   free(): void {

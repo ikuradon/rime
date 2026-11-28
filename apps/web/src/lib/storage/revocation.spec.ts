@@ -5,7 +5,7 @@ import type { RevocationNotice } from "@rime/api-types";
 import { bindDeviceKeyToAccount, saveDeviceKey } from "./device-keys.ts";
 import { applyRevocationNotice } from "./revocation.ts";
 import { readShare, writeShare } from "./share-store.ts";
-import { rawPut } from "./test-support.ts";
+import { rawPut, testWriter } from "./test-support.ts";
 import { STORES } from "./schema.ts";
 import { bytes, freshFactory, hex, tab } from "./test-support.ts";
 
@@ -17,11 +17,11 @@ const survivor = hex(0xa3);
 
 async function enrolled(): Promise<ReturnType<typeof tab>> {
   const connection = tab(freshFactory());
-  await saveDeviceKey(connection, key, bytes(1));
-  await bindDeviceKeyToAccount(connection, key, account);
-  await writeShare(connection, pairA, bytes(1));
-  await writeShare(connection, pairB, bytes(2));
-  await writeShare(connection, survivor, bytes(3));
+  await saveDeviceKey(testWriter(connection), key, bytes(1));
+  await bindDeviceKeyToAccount(testWriter(connection), key, account);
+  await writeShare(testWriter(connection), pairA, bytes(1));
+  await writeShare(testWriter(connection), pairB, bytes(2));
+  await writeShare(testWriter(connection), survivor, bytes(3));
   return connection;
 }
 
@@ -48,7 +48,7 @@ const notice = (overrides: Partial<RevocationNotice> = {}): RevocationNotice => 
 describe("revocation notice: applied", () => {
   it("deletes exactly the listed pairs when the push and notice name this device's key", async () => {
     const connection = await enrolled();
-    const outcome = await applyRevocationNotice(connection, key, notice(), accept);
+    const outcome = await applyRevocationNotice(testWriter(connection), key, notice(), accept);
     expect(outcome).toEqual({ applied: true, deleted: [pairA, pairB], kept: [] });
     expect(await readShare(connection, pairA)).toBeNull();
     expect(await readShare(connection, pairB)).toBeNull();
@@ -59,7 +59,7 @@ describe("revocation notice: applied", () => {
 describe("revocation notice: verify input", () => {
   it("gives verify a copy, so it cannot alter the bytes that are then compared", async () => {
     const connection = await enrolled();
-    const outcome = await applyRevocationNotice(connection, key, notice(), tamper);
+    const outcome = await applyRevocationNotice(testWriter(connection), key, notice(), tamper);
     expect(outcome).toEqual({ applied: true, deleted: [pairA, pairB], kept: [] });
   });
 });
@@ -78,7 +78,7 @@ const boom = (): never => {
 describe("revocation notice: extra writes in the same commit", () => {
   it("commits the extra write together with the deletion", async () => {
     const connection = await enrolled();
-    await applyRevocationNotice(connection, key, notice(), accept, also(marker));
+    await applyRevocationNotice(testWriter(connection), key, notice(), accept, also(marker));
     expect(await readShare(connection, pairA)).toBeNull();
     const idb = await connection.db();
     const found = await new Promise<unknown>((resolve) => {
@@ -96,11 +96,17 @@ describe("revocation notice: extra writes in the same commit", () => {
   it("an extra write that fails rolls the deletion back, and a retry completes", async () => {
     const connection = await enrolled();
     await expect(
-      applyRevocationNotice(connection, key, notice(), accept, also(boom)),
+      applyRevocationNotice(testWriter(connection), key, notice(), accept, also(boom)),
     ).rejects.toThrow(/interrupted/u);
     expect(await readShare(connection, pairA)).toEqual(bytes(1));
     expect(await readShare(connection, pairB)).toEqual(bytes(2));
-    const outcome = await applyRevocationNotice(connection, key, notice(), accept, also(marker));
+    const outcome = await applyRevocationNotice(
+      testWriter(connection),
+      key,
+      notice(),
+      accept,
+      also(marker),
+    );
     expect(outcome).toEqual({ applied: true, deleted: [pairA, pairB], kept: [] });
   });
 
@@ -109,7 +115,7 @@ describe("revocation notice: extra writes in the same commit", () => {
     const stranger = hex(0x99);
     const spy = vi.fn<(tx: IDBTransaction) => void>();
     await applyRevocationNotice(
-      connection,
+      testWriter(connection),
       stranger,
       notice({ device_key: stranger }),
       accept,
@@ -124,7 +130,7 @@ describe("revocation notice: ignored", () => {
     const connection = await enrolled();
     const stranger = hex(0x99);
     const outcome = await applyRevocationNotice(
-      connection,
+      testWriter(connection),
       stranger,
       notice({ device_key: stranger }),
       accept,
@@ -135,11 +141,11 @@ describe("revocation notice: ignored", () => {
 
   it("ignores an old notice after the browser enrolled again with a new key", async () => {
     const connection = await enrolled();
-    await saveDeviceKey(connection, hex(0x12), bytes(2));
+    await saveDeviceKey(testWriter(connection), hex(0x12), bytes(2));
     const fresh = hex(0xb1);
-    await writeShare(connection, fresh, bytes(4));
+    await writeShare(testWriter(connection), fresh, bytes(4));
     const outcome = await applyRevocationNotice(
-      connection,
+      testWriter(connection),
       key,
       notice({ revoked_pairs: [pairA, fresh] }),
       accept,
@@ -152,13 +158,23 @@ describe("revocation notice: ignored", () => {
   it("ignores a notice whose key or account differs from the push or this device", async () => {
     const connection = await enrolled();
     expect(
-      await applyRevocationNotice(connection, key, notice({ device_key: hex(0x99) }), accept),
+      await applyRevocationNotice(
+        testWriter(connection),
+        key,
+        notice({ device_key: hex(0x99) }),
+        accept,
+      ),
     ).toEqual({
       applied: false,
       reason: "not-current-device-key",
     });
     expect(
-      await applyRevocationNotice(connection, key, notice({ account_id: hex(0x98) }), accept),
+      await applyRevocationNotice(
+        testWriter(connection),
+        key,
+        notice({ account_id: hex(0x98) }),
+        accept,
+      ),
     ).toEqual({
       applied: false,
       reason: "notice-mismatch",
@@ -170,14 +186,16 @@ describe("revocation notice: ignored", () => {
 describe("revocation notice: repeats and empty state", () => {
   it("applies the same notice twice without error", async () => {
     const connection = await enrolled();
-    await applyRevocationNotice(connection, key, notice(), accept);
-    expect((await applyRevocationNotice(connection, key, notice(), accept)).applied).toBe(true);
+    await applyRevocationNotice(testWriter(connection), key, notice(), accept);
+    expect(
+      (await applyRevocationNotice(testWriter(connection), key, notice(), accept)).applied,
+    ).toBe(true);
     expect(await readShare(connection, survivor)).toEqual(bytes(3));
   });
 
   it("does nothing before this browser has a device key", async () => {
     const connection = tab(freshFactory());
-    expect(await applyRevocationNotice(connection, key, notice(), accept)).toEqual({
+    expect(await applyRevocationNotice(testWriter(connection), key, notice(), accept)).toEqual({
       applied: false,
       reason: "not-current-device-key",
     });
@@ -192,7 +210,7 @@ describe("revocation notice: compare-and-delete", () => {
       bytes: bytes(9),
       writtenAt: 0,
     });
-    const outcome = await applyRevocationNotice(connection, key, notice(), accept);
+    const outcome = await applyRevocationNotice(testWriter(connection), key, notice(), accept);
     expect(outcome).toEqual({ applied: true, deleted: [pairB], kept: [pairA] });
     expect(await readShare(connection, pairA)).toEqual(bytes(9));
     expect(await readShare(connection, pairB)).toBeNull();
@@ -201,7 +219,7 @@ describe("revocation notice: compare-and-delete", () => {
   it("keeps a row that is not a share record at all", async () => {
     const connection = await enrolled();
     await rawPut(connection, STORES.shares, pairA, "garbage");
-    const outcome = await applyRevocationNotice(connection, key, notice(), accept);
+    const outcome = await applyRevocationNotice(testWriter(connection), key, notice(), accept);
     expect(outcome).toEqual({ applied: true, deleted: [pairB], kept: [pairA] });
   });
 });
@@ -214,7 +232,7 @@ describe("revocation notice: verified bytes", () => {
       bytes: bytes(9),
       writtenAt: 0,
     });
-    const outcome = await applyRevocationNotice(connection, key, notice(), accept);
+    const outcome = await applyRevocationNotice(testWriter(connection), key, notice(), accept);
     expect(outcome).toEqual({ applied: true, deleted: [pairB], kept: [pairA] });
     expect(await readShare(connection, pairA)).toEqual(bytes(9));
   });
@@ -230,14 +248,14 @@ describe("revocation notice: verified bytes", () => {
       return true;
     };
     const only = notice({ revoked_pairs: [pairA] });
-    const outcome = await applyRevocationNotice(connection, key, only, swapAfterVerify);
+    const outcome = await applyRevocationNotice(testWriter(connection), key, only, swapAfterVerify);
     expect(outcome).toEqual({ applied: true, deleted: [], kept: [pairA] });
     expect(await readShare(connection, pairA)).toEqual(bytes(7));
   });
 
   it("deletes nothing when the verifier throws", async () => {
     const connection = await enrolled();
-    const outcome = await applyRevocationNotice(connection, key, notice(), broken);
+    const outcome = await applyRevocationNotice(testWriter(connection), key, notice(), broken);
     expect(outcome).toEqual({ applied: true, deleted: [], kept: [pairA, pairB] });
   });
 });

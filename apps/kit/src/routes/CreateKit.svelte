@@ -6,7 +6,11 @@
   } from "../../../web/src/lib/account/index.ts";
   import { ApiClient, ApiFailure } from "../../../web/src/lib/api/index.ts";
   import { Connection } from "../../../web/src/lib/storage/index.ts";
-  import { webOrigin, loadKitWasm } from "../../../web/src/lib/account/recovery-runtime.ts";
+  import {
+    webOrigin,
+    loadKitWasm,
+    recoveryWriter,
+  } from "../../../web/src/lib/account/recovery-runtime.ts";
 
   export interface KitAttempt {
     key: DeviceKey;
@@ -23,7 +27,7 @@
     try {
       const recipient = new RecipientEnrollment(
         wasm,
-        storage,
+        recoveryWriter(storage),
         new ApiClient(webOrigin, key, fetcher),
         key,
         "recovery_kit",

@@ -3,6 +3,8 @@ import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 
 import { Connection } from "./connection.ts";
+import type { DbSource } from "./db.ts";
+import { standaloneWriter, type Writer } from "./gateway.ts";
 
 /** A fresh, empty IndexedDB; each connection from it is one "tab". */
 export function freshFactory(): IDBFactory {
@@ -11,6 +13,11 @@ export function freshFactory(): IDBFactory {
 
 export function tab(factory: IDBFactory, version?: number): Connection {
   return new Connection(version === undefined ? { factory } : { factory, version });
+}
+
+/** A writer that needs no pairing lease, for the tests that exercise a store directly. */
+export function testWriter(db: DbSource): Writer {
+  return standaloneWriter(db, "test");
 }
 
 export function hex(byte: number, length = 32): string {

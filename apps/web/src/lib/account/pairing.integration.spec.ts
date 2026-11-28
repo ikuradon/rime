@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { loadPairingIdentity } from "../storage/index.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, tab, testWriter } from "../storage/test-support.ts";
 import {
   createAccount,
   offerDevice,
@@ -39,7 +39,14 @@ async function owner(server: DeviceServer, index: number) {
   const key = wasm.DeviceKey.generate();
   const storage = db();
   const api = signed(key);
-  const account = await createAccount(storage, api, key, opId(), "Owner", server.invite(index));
+  const account = await createAccount(
+    testWriter(storage),
+    api,
+    key,
+    opId(),
+    "Owner",
+    server.invite(index),
+  );
   await initial(server, key, storage, account);
   const anchor = wasm.TrustAnchor.first(account, key.publicKey);
   const source = storedSource(wasm, storage, key, account, anchor.toBytes());
@@ -50,7 +57,7 @@ async function owner(server: DeviceServer, index: number) {
 test.skipIf(!available)("expired and foreign-origin invites are rejected", () => {
   const { wasm, signed } = fixture;
   const key = wasm.DeviceKey.generate();
-  const pairing = new RecipientEnrollment(wasm, db(), signed(key), key, "browser");
+  const pairing = new RecipientEnrollment(wasm, testWriter(db()), signed(key), key, "browser");
   try {
     const invite = pairing.invite();
     expect(() => pairingInvite(invite, "https://another.example")).toThrow("invalid_request");
@@ -74,11 +81,17 @@ async function prepareAbandonedBrowser(
   const transport = observePost("storage_check", () =>
     Promise.resolve(replyError("check_failed", 422)),
   );
-  const recipient = new RecipientEnrollment(wasm, storage, signed(key, transport), key, "browser");
+  const recipient = new RecipientEnrollment(
+    wasm,
+    testWriter(storage),
+    signed(key, transport),
+    key,
+    "browser",
+  );
   try {
     const original = await offerDevice(
       wasm,
-      source.storage,
+      testWriter(source.storage),
       source.api,
       source.source,
       recipient.invite(),
@@ -111,13 +124,13 @@ test.skipIf(!available)(
     const storage = tab(factory);
     const key = await openCurrentDevice(wasm, storage);
     const api = signed(key);
-    const restart = await RecipientEnrollment.restartSigner(wasm, storage, api, key);
+    const restart = await RecipientEnrollment.restartSigner(wasm, testWriter(storage), api, key);
     const attempt = pairingAttempt(restart);
     try {
       expect((await pendingEnrollments(api)).enrollments).toHaveLength(0);
       const replacement = await offerDevice(
         wasm,
-        d1.storage,
+        testWriter(d1.storage),
         d1.api,
         d1.source,
         attempt.invite(),
@@ -129,7 +142,7 @@ test.skipIf(!available)(
       expect(replacement.signer.enrollmentId).not.toBe(original.signer.enrollmentId);
       expect((await attempt.finishBrowser()).user.pairId).toBe(replacement.user.pairId);
       expect(await loadPairingIdentity(storage, api.origin, key.publicKey)).toBeUndefined();
-      expect(await RecipientEnrollment.restartSigner(wasm, storage, api, key)).toEqual({
+      expect(await RecipientEnrollment.restartSigner(wasm, testWriter(storage), api, key)).toEqual({
         status: "active",
       });
     } finally {
@@ -170,7 +183,7 @@ function offerTestBundle(
 ) {
   return offerReshare(
     wasm,
-    source.storage,
+    testWriter(source.storage),
     source.api,
     source.source,
     invite,
@@ -190,7 +203,7 @@ test.skipIf(!available)(
     let transport: typeof fetch = fetch;
     const pairing = new RecipientEnrollment(
       wasm,
-      db(),
+      testWriter(db()),
       signed(key, (input, options) => transport(input, options)),
       key,
       "browser",

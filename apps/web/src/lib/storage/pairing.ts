@@ -1,5 +1,6 @@
 import { assertHex32 } from "./bytes.ts";
-import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { onSuccess, transact, type DbSource } from "./db.ts";
+import { guardedCommit, type Writer } from "./gateway.ts";
 import { STORES } from "./schema.ts";
 
 interface PairingPair {
@@ -57,14 +58,14 @@ function isIdentity(value: unknown): value is PairingIdentity {
 }
 
 export function savePairingIdentity(
-  source: DbSource,
+  writer: Writer,
   origin: string,
   deviceKey: string,
   identity: PairingIdentity,
 ): Promise<void> {
   const id = key(origin, deviceKey);
-  return commit(source, [STORES.meta], (tx) => {
-    tx.objectStore(STORES.meta).put(identity, id);
+  return guardedCommit(writer, [STORES.meta], (w) => {
+    w.write(STORES.meta, identity, id);
   });
 }
 
@@ -90,12 +91,12 @@ export function loadPairingIdentity(
 }
 
 export function clearPairingIdentity(
-  source: DbSource,
+  writer: Writer,
   origin: string,
   deviceKey: string,
 ): Promise<void> {
   const id = key(origin, deviceKey);
-  return commit(source, [STORES.meta], (tx) => {
-    tx.objectStore(STORES.meta).delete(id);
+  return guardedCommit(writer, [STORES.meta], (w) => {
+    w.remove(STORES.meta, id);
   });
 }

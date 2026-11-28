@@ -1,7 +1,7 @@
 import type { DeviceInfo } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
-import { STORES, transact, type DbSource } from "../storage/index.ts";
-import { commit, onSuccess } from "../storage/db.ts";
+import { guardedCommit, STORES, transact, type DbSource, type Writer } from "../storage/index.ts";
+import { onSuccess } from "../storage/db.ts";
 
 export class BrowserSlotsFull extends ApiFailure {
   constructor(readonly browsers: DeviceInfo[]) {
@@ -21,14 +21,14 @@ export function getMeta<T>(db: DbSource, key: string): Promise<T | undefined> {
   });
 }
 
-export function putMeta(db: DbSource, key: string, value: object): Promise<void> {
-  return commit(db, [STORES.meta], (tx) => {
-    tx.objectStore(STORES.meta).put(value, key);
+export function putMeta(db: Writer, key: string, value: object): Promise<void> {
+  return guardedCommit(db, [STORES.meta], (w) => {
+    w.write(STORES.meta, value, key);
   });
 }
 
-export function dropMeta(db: DbSource, key: string): Promise<void> {
-  return commit(db, [STORES.meta], (tx) => {
-    tx.objectStore(STORES.meta).delete(key);
+export function dropMeta(db: Writer, key: string): Promise<void> {
+  return guardedCommit(db, [STORES.meta], (w) => {
+    w.remove(STORES.meta, key);
   });
 }

@@ -16,6 +16,7 @@ import { offerToRecipient } from "./offer.ts";
 import { newOwner } from "./integration-support.ts";
 import { enrollmentStarts, newRecipient, tap } from "./sas-support.ts";
 import { Trial } from "./trial.ts";
+import { testWriter } from "../storage/test-support.ts";
 
 let fixture: DeviceServer;
 
@@ -57,7 +58,7 @@ test.skipIf(!available)(
     await trial2.begin("qr");
     const attempt = new RecipientEnrollment(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       "browser",
@@ -94,7 +95,7 @@ test.skipIf(!available)(
     const watch = tap();
     const first = new RecipientEnrollment(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       "browser",
@@ -108,7 +109,7 @@ test.skipIf(!available)(
 
     const state = await restartPairingState(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       true,
@@ -116,7 +117,7 @@ test.skipIf(!available)(
     if (state.status !== "pairing" || state.pin === undefined) throw new Error("expected kept A");
     const pinned = await RecipientEnrollment.withPin(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       state.pin,
@@ -144,7 +145,7 @@ test.skipIf(!available)(
     const recipient = newRecipient(fixture);
     const attempt = new RecipientEnrollment(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key),
       recipient.key,
       "browser",
@@ -177,7 +178,7 @@ test.skipIf(!available)(
     const api2 = fixture.signed(recipient.key);
     const first = new RecipientEnrollment(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       "browser",
@@ -190,7 +191,7 @@ test.skipIf(!available)(
     await trial1.close("tab closed");
     const state = await restartPairingState(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       true,
@@ -198,7 +199,7 @@ test.skipIf(!available)(
     if (state.status !== "pairing" || state.pin === undefined) throw new Error("expected kept A");
     const pinned = await RecipientEnrollment.withPin(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       state.pin,

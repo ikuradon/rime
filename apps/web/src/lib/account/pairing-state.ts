@@ -7,7 +7,7 @@ import {
   readShare,
   type DbSource,
   type PairingIdentity,
-  type TrialGate,
+  type Writer,
 } from "../storage/index.ts";
 import { cancelEnrollment, type ActivePair } from "./initial.ts";
 import { devices } from "./devices.ts";
@@ -87,13 +87,12 @@ export async function probeUser(requests: DurableRequests, pin: PairingIdentity)
  * server answered that it is not. A network or server failure is thrown: A is then kept.
  */
 export async function retainedStatus(
-  db: DbSource,
+  writer: Writer,
   api: ApiClient,
   pin: PairingIdentity,
-  gate?: TrialGate,
 ): Promise<"active" | "lost"> {
   try {
-    return (await probeUser(new DurableRequests(db, api, gate), pin)) ? "active" : "lost";
+    return (await probeUser(new DurableRequests(writer, api), pin)) ? "active" : "lost";
   } catch (error) {
     // The server answered that this device may not ask: A is lost. Anything else is not an answer.
     if (error instanceof ApiFailure && error.code === "forbidden") return "lost";
@@ -143,7 +142,7 @@ export async function retainedPin(
 
 export async function restartPairingState(
   wasm: AccountWasm,
-  db: DbSource,
+  db: Writer,
   api: ApiClient,
   key: DeviceKey,
   keepIdentity = false,

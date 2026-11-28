@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines, eslint/max-classes-per-file -- one recipient class owns the invite and SAS paths; RetainedLost is its error
+// oxlint-disable eslint/max-lines, eslint/max-classes-per-file, import/max-dependencies -- one recipient class owns the invite and SAS paths; RetainedLost is its error
 import type { KeyPurpose, PendingEnrollment } from "@rime/api-types";
 import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
 import {
@@ -8,10 +8,11 @@ import {
   clearPairingIdentity,
   savePairingIdentity,
   type PairingIdentity,
-  type DbSource,
   type JsShareStore,
   type PersistentStorage,
+  type Writer,
 } from "../storage/index.ts";
+import type { Timely } from "../pairing/guarded-api.ts";
 import { accountReady } from "./devices.ts";
 import { rememberDevice } from "./registration.ts";
 import { invalidReply, purposes, StorageCheck } from "./protocol.ts";
@@ -23,7 +24,6 @@ import {
 } from "./pairing-state.ts";
 import { checked, isBundle } from "./responses.ts";
 import { sameBytes } from "../storage/bytes.ts";
-import type { TrialGate } from "../storage/index.ts";
 export type { PairingIdentity } from "../storage/index.ts";
 import {
   wasmCall,
@@ -53,10 +53,11 @@ export interface RecipientOptions {
   /** A retained A (architecture 4.5.3): only B is accepted. */
   pin?: PairingIdentity;
   /**
-   * The open generation, for the writes of this enrollment (the share, the durable operations):
-   * each commits only while that generation is still the open one, checked in its own transaction.
+   * Binds the enrollment's requests to the open generation: it returns `api` with the generation
+   * check first and `timely` (the window checks) last, as one transport, so that nothing
+   * asynchronous sits between the deadline check and the send. Used for SAS and for QR alike.
    */
-  gate?: TrialGate;
+  guardTransport?: (api: ApiClient, timely: Timely | undefined) => ApiClient;
 }
 
 /** The retained A is gone for good (the server said so). B-only retry cannot go on (4.5.3). */
@@ -92,7 +93,8 @@ export class RecipientEnrollment {
   private session: (Opener & Partial<Pick<PairingSession, "invite">>) | undefined;
   private readonly until: RecipientOptions["until"];
   private readonly guard: RecipientOptions["guard"];
-  private readonly gate: TrialGate | undefined;
+  /** The writer of this enrollment: with SAS, it also stops at this device's own window. */
+  private readonly db: Writer;
   private readonly opened = new Map<KeyPurpose, Opened>();
   private readonly requests: DurableRequests;
   private readonly activating = new Set<KeyPurpose>();
@@ -101,7 +103,7 @@ export class RecipientEnrollment {
 
   constructor(
     private readonly wasm: AccountWasm,
-    private readonly db: DbSource,
+    db: Writer,
     readonly api: ApiClient,
     readonly key: DeviceKey,
     private readonly kind: "browser" | "recovery_kit",
@@ -109,31 +111,43 @@ export class RecipientEnrollment {
   ) {
     if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
     this.session = options.opener ?? wasmCall(() => wasm.PairingSession.create(key));
-    this.until = options.until;
+    const { until } = options;
+    this.until = until;
     this.guard = options.guard;
-    this.gate = options.gate;
     this.pin = options.pin;
+    // SAS: nothing is written after this device's window, in the write's own transaction.
+    this.db = until === undefined ? db : db.within(() => until.expired());
     // SAS: nothing is sent after this device's window, nor for an enrollment past its own expiry,
-    // whatever the delay since the last check (a durable operation, a re-signed retry).
+    // whatever the delay since the last check (a durable operation, a re-signed retry). The
+    // check is the last one before the send, after the generation's.
+    const timely: Timely | undefined =
+      until === undefined
+        ? undefined
+        : (path, method) => {
+            this.assertSendable(path, method);
+          };
     const bound =
-      options.until === undefined
-        ? api
-        : api.withTransport((inner) => (input, init) => {
-            this.assertSendable(new URL(requestUrl(input)).pathname, init?.method);
-            return inner(input, init);
-          });
+      options.guardTransport === undefined
+        ? timely === undefined
+          ? api
+          : api.withTransport((inner) => (input, init) => {
+              timely(new URL(requestUrl(input)).pathname, init?.method);
+              return inner(input, init);
+            })
+        : options.guardTransport(api, timely);
     this.api = bound;
-    this.requests = new DurableRequests(db, bound, options.gate);
+    // Finished operations are forgotten even after this device's window: only saving is limited.
+    this.requests = new DurableRequests(this.db, bound, db);
   }
 
   /** SAS: D2 holds the verified handle; there is no QR invite and no secret to show. */
   static fromSas(
     wasm: AccountWasm,
-    db: DbSource,
+    db: Writer,
     api: ApiClient,
     key: DeviceKey,
     handle: SasRecipient,
-    options: Pick<RecipientOptions, "until" | "guard" | "pin" | "gate"> = {},
+    options: Pick<RecipientOptions, "until" | "guard" | "pin" | "guardTransport"> = {},
   ): RecipientEnrollment {
     return new RecipientEnrollment(wasm, db, api, key, "browser", { ...options, opener: handle });
   }
@@ -141,11 +155,11 @@ export class RecipientEnrollment {
   /** A QR session that accepts only B for the retained A. */
   static async withPin(
     wasm: AccountWasm,
-    db: DbSource,
+    db: Writer,
     api: ApiClient,
     key: DeviceKey,
     pin: PairingIdentity,
-    options: Pick<RecipientOptions, "guard" | "gate"> = {},
+    options: Pick<RecipientOptions, "guard" | "guardTransport"> = {},
   ): Promise<RecipientEnrollment> {
     const verified = await retainedPin(wasm, db, key, pin);
     const session = wasmCall(() => wasm.PairingSession.createWithPin(key, verified));
@@ -173,7 +187,7 @@ export class RecipientEnrollment {
   /** Recovers a partial pairing, starts a fresh pairing, or reports an already active browser. */
   static async restartSigner(
     wasm: AccountWasm,
-    db: DbSource,
+    db: Writer,
     api: ApiClient,
     key: DeviceKey,
     keepIdentity = false,
@@ -268,7 +282,7 @@ export class RecipientEnrollment {
 
   private async retainedLost(): Promise<boolean> {
     if (this.pin === undefined) return false;
-    const lost = (await retainedStatus(this.db, this.api, this.pin, this.gate)) === "lost";
+    const lost = (await retainedStatus(this.db, this.api, this.pin)) === "lost";
     if (this.guard !== undefined) await this.guard();
     return lost;
   }
@@ -349,15 +363,19 @@ export class RecipientEnrollment {
     // A retained A must still be active right before B is confirmed (4.5.3). A definite loss
     // ends this B-only attempt; an unreachable server does not.
     if (this.pin && purpose === "signer") {
-      if ((await retainedStatus(this.db, this.api, this.pin, this.gate)) === "lost")
-        throw new RetainedLost();
+      if ((await retainedStatus(this.db, this.api, this.pin)) === "lost") throw new RetainedLost();
       await this.aliveFor(opened.pending);
     }
     await bindDeviceKeyToAccount(this.db, this.key.publicKey, identity.accountId);
     await this.aliveFor(opened.pending);
     await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
     await this.aliveFor(opened.pending);
-    const pairId = await this.confirm(purpose, createShareStore(this.db, this.gate));
+    // The share is written only while the generation is open, this device's window and this
+    // enrollment's own expiry have not passed, all checked in the write's own transaction.
+    const expiry = opened.pending.expires_at;
+    const writer =
+      this.until === undefined ? this.db : this.db.within(() => this.api.now() >= expiry);
+    const pairId = await this.confirm(purpose, createShareStore(writer));
     const share = opened.result.share;
     try {
       await this.aliveFor(opened.pending);

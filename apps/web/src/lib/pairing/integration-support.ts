@@ -7,7 +7,7 @@ import {
   type ReshareSource,
 } from "../account/index.ts";
 import { initial, type DeviceServer } from "../account/integration-support.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, tab, testWriter } from "../storage/test-support.ts";
 import type { Connection } from "../storage/index.ts";
 import type { Clocks } from "./deadline.ts";
 import type { TrialEnv } from "./trial.ts";
@@ -105,7 +105,7 @@ export async function newOwner(server: DeviceServer, index: number): Promise<Own
   const key = wasm.DeviceKey.generate();
   const api = signed(key);
   const accountId = await createAccount(
-    profile.db,
+    testWriter(profile.db),
     api,
     key,
     opId(),

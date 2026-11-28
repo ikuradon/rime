@@ -17,7 +17,7 @@ import {
   type DeviceServer,
 } from "../account/integration-support.ts";
 import { listStartRecords, loadPairingIdentity } from "../storage/index.ts";
-import { tab } from "../storage/test-support.ts";
+import { tab, testWriter } from "../storage/test-support.ts";
 import { ApiFailure } from "../api/index.ts";
 import { ENROLLMENT_MS } from "./deadline.ts";
 import { FakeLocks, locksOf, newOwner } from "./integration-support.ts";
@@ -85,7 +85,7 @@ test.skipIf(!available)(
     expect(enrollmentStarts(d1Tap.seen)).toHaveLength(0);
     const attempt = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key),
       recipient.key,
       o2.handle as SasRecipient,
@@ -179,7 +179,7 @@ test.skipIf(!available)(
     const api2 = fixture.signed(recipient.key);
     const half = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       o2.handle as SasRecipient,
@@ -194,7 +194,7 @@ test.skipIf(!available)(
     // reload: D2 learns its A is still active and keeps it; the pending B is cancelled
     const state = await restartPairingState(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       true,
@@ -218,7 +218,7 @@ test.skipIf(!available)(
     expect(all.filter((purpose: string) => purpose === "signer")).toHaveLength(2);
     const attempt = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       second.o2.handle as SasRecipient,
@@ -266,7 +266,7 @@ test.skipIf(!available)(
     );
     const half = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       o2.handle as SasRecipient,
@@ -278,7 +278,7 @@ test.skipIf(!available)(
     await d2.trial.close("x");
     const state = await restartPairingState(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       true,
@@ -287,14 +287,14 @@ test.skipIf(!available)(
     // a QR session pinned to A, and D1 (wrongly) sends an ordinary B box
     const pinned = await RecipientEnrollment.withPin(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       api2,
       recipient.key,
       state.pin,
     );
     await offerReshare(
       fixture.wasm,
-      d1Owner.profile.db,
+      testWriter(d1Owner.profile.db),
       fixture.signed(d1Owner.key),
       d1Owner.source,
       pinned.invite(),
@@ -508,7 +508,7 @@ test.skipIf(!available)(
       fixture.expireRecoveryEnrollment(pair.enrollmentId, 1);
     const attempt = RecipientEnrollment.fromSas(
       fixture.wasm,
-      recipient.profile.db,
+      testWriter(recipient.profile.db),
       fixture.signed(recipient.key),
       recipient.key,
       o2.handle as SasRecipient,
