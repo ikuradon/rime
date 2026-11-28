@@ -6,6 +6,7 @@ import { STORES, transact, type DbSource } from "../storage/index.ts";
 import { onSuccess } from "../storage/db.ts";
 import type { ApprovalDisplay, ApprovalPending } from "../sync/shared-types.ts";
 import { isDisplay } from "../sync/shared-wire.ts";
+import { clearNotificationMailboxIn, recordCleanup } from "./notification-mailbox.ts";
 
 const storeName = STORES.approvalMailbox;
 const prefix = "shared";
@@ -169,7 +170,6 @@ export class SharedMailbox {
         const same = old?.fence === wait.fence && old.digest === pending.displayHash;
         if (
           same &&
-          old.fence === wait.fence &&
           old.deadline === wait.deadline &&
           (acceptedBy === undefined || old.phase === "accepted")
         )
@@ -197,6 +197,7 @@ export class SharedMailbox {
       },
       signal,
       origin,
+      pending === undefined || acceptedBy !== undefined ? { fence: wait?.fence } : undefined,
     );
   }
 
@@ -239,6 +240,7 @@ export class SharedMailbox {
     change: (old: SharedApprovalRow | undefined) => SharedApprovalRow | undefined | false,
     signal?: AbortSignal,
     origin?: string,
+    cleanup?: { fence: number | undefined },
   ): Promise<boolean> {
     const stores = origin === undefined ? [storeName] : [storeName, STORES.permissionLog];
     return transact(
@@ -250,6 +252,7 @@ export class SharedMailbox {
         const store = tx.objectStore(storeName);
         const id = key(ids);
         const update = () => {
+          if (cleanup !== undefined) recordCleanup(tx, ids, cleanup.fence);
           onSuccess<unknown>(store.get(id), (value) => {
             const next = change(rowFrom(value));
             if (next === false) return;
@@ -278,20 +281,5 @@ export function clearSharedMailboxIn(tx: IDBTransaction, account: string, device
   tx.objectStore(storeName).delete(
     IDBKeyRange.bound([prefix, account, device], [prefix, account, device, []]),
   );
-}
-
-export function notificationSettings(db: DbSource, signal: AbortSignal) {
-  return transact(
-    db,
-    [STORES.meta],
-    "readonly",
-    { details: true, automatic: false },
-    (tx, done) => {
-      onSuccess<unknown>(tx.objectStore(STORES.meta).get("notification_settings"), (data) => {
-        if (isRecord(data))
-          done({ details: data["details"] !== false, automatic: data["automatic"] === true });
-      });
-    },
-    signal,
-  );
+  clearNotificationMailboxIn(tx, account);
 }

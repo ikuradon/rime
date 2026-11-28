@@ -3,6 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
 import { jobTag } from "../lib/worker/notice.ts";
 import { freshFactory } from "../lib/storage/test-support.ts";
+import { Connection } from "../lib/storage/connection.ts";
+import { STORES } from "../lib/storage/schema.ts";
+import { commit } from "../lib/storage/db.ts";
+import { recordCleanup } from "../lib/worker/notification-mailbox.ts";
 
 // 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
 const accountId = "aa".repeat(32);
@@ -14,7 +18,9 @@ const shown: { title: string; options: NotificationOptions }[] = [];
 const hasCache = vi.fn<(name: string) => Promise<boolean>>(() => Promise.resolve(false));
 const getNotifications =
   vi.fn<
-    (filter?: GetNotificationOptions) => Promise<readonly Pick<Notification, "tag" | "close">[]>
+    (
+      filter?: GetNotificationOptions,
+    ) => Promise<readonly (Pick<Notification, "tag" | "close"> & { data?: unknown })[]>
   >();
 const channels = new Map<string, { posted: unknown[]; listener?: Listener }>();
 const opened: string[] = [];
@@ -22,12 +28,16 @@ const focused: string[] = [];
 let permission = true;
 let windows: string[] = [];
 let opener: () => Promise<unknown> = () => Promise.resolve(null);
+const openShared = vi.fn<() => Promise<null>>(() => Promise.resolve(null));
 
 vi.mock("../lib/worker/session.ts", () => ({
   openWorkerSession: () => () => opener(),
 }));
 vi.mock("../lib/worker/session-runtime.ts", () => ({
   syncClock: () => () => Promise.resolve(true),
+}));
+vi.mock("../lib/worker/shared-session.ts", () => ({
+  openSharedSession: () => openShared,
 }));
 
 class FakeChannel {
@@ -112,6 +122,7 @@ beforeEach(async () => {
   permission = true;
   windows = [];
   opener = () => Promise.resolve(null);
+  openShared.mockClear();
   vi.resetModules();
   install();
   await import("./index.ts");
@@ -153,6 +164,28 @@ describe("service worker wiring", () => {
     expect(pending).toHaveLength(1);
     await Promise.all(pending);
     expect(hasCache).toHaveBeenCalledOnce();
+  });
+
+  it("replays a recorded cleanup on activation without opening a job session", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const db = new Connection();
+    await commit(db, [STORES.approvalMailbox], (tx) => {
+      recordCleanup(tx, { account: accountId, job: jobId });
+    });
+    const tag = jobTag(accountId, jobId);
+    const close = vi.fn<() => void>();
+    getNotifications.mockResolvedValue([
+      { tag, data: { instance: "old", shownAt: Date.now() - 31_000 }, close },
+    ]);
+    vi.resetModules();
+    await import("./index.ts");
+    await Promise.all(dispatch("activate", {}));
+    expect(close).toHaveBeenCalledOnce();
+    expect(openShared).not.toHaveBeenCalled();
+    expect(shown).toEqual([]);
+    await Promise.all(dispatch("activate", {}));
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it("survives a payload that is not JSON and a missing notification permission", async () => {

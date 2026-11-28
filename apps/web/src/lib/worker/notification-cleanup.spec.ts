@@ -101,7 +101,7 @@ it("remembers an ask notice whose display is still pending when the job finishes
   expect(env.closed).toMatchObject([{ instance: "late-ask" }]);
 });
 
-it("closeCurrent scopes cleanup to the job and closeAccount scopes it to the account", async () => {
+it("close scopes cleanup to the individual and closeAccount scopes it to the account", async () => {
   const env = fixture();
   const worker = env.make();
   const account = "a".repeat(64);
@@ -109,7 +109,7 @@ it("closeCurrent scopes cleanup to the job and closeAccount scopes it to the acc
   await worker.show(jobNotice(account, "c".repeat(64), 2000, false), "other-job");
   await worker.show(jobNotice("d".repeat(64), "b".repeat(64), 2000, false), "other-account");
   vi.setSystemTime(32_000);
-  await worker.closeCurrent(tag, new AbortController().signal);
+  await worker.close(tag, "current");
   expect(env.closed).toMatchObject([{ instance: "current" }]);
   await worker.closeAccount(account);
   expect(env.closed).toMatchObject([{ instance: "current" }, { instance: "other-job" }]);

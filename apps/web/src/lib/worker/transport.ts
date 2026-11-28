@@ -1,5 +1,5 @@
 /** どちらかが abort したら abort する signal（AbortSignal.any は iOS 17.4 以降なので自前で組む）。 */
-function either(first: AbortSignal, second: AbortSignal): AbortSignal {
+export function either(first: AbortSignal, second: AbortSignal): AbortSignal {
   const controller = new AbortController();
   for (const source of [first, second]) {
     if (source.aborted) controller.abort(source.reason);
