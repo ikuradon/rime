@@ -7,6 +7,8 @@ const client = "ab".repeat(32);
 const mocks = vi.hoisted(() => ({
   listClients: vi.fn<() => Promise<unknown[]>>(),
   resumeApprovals: vi.fn<() => Promise<number>>(),
+  resumeLogouts: vi.fn<() => Promise<number>>(),
+  logoutClient: vi.fn<(s: unknown, row: unknown) => Promise<void>>(),
   restrictClient: vi.fn<(s: unknown, c: string, e: string, g: number) => Promise<void>>(),
   approveClient:
     vi.fn<
@@ -41,6 +43,7 @@ const row = (blocked: boolean) => ({
 
 beforeEach(() => {
   mocks.resumeApprovals.mockResolvedValue(0);
+  mocks.resumeLogouts.mockResolvedValue(0);
   mocks.listClients.mockResolvedValue([row(false)]);
 });
 afterEach(() => {
@@ -85,13 +88,46 @@ test("blocks with the server's generation, then lifts the block with chosen perm
 });
 
 test("a generation conflict reloads the list and tells the user", async () => {
-  mocks.restrictClient.mockRejectedValueOnce(new ApiFailure("conflict", 409));
+  mocks.logoutClient.mockRejectedValueOnce(new ApiFailure("conflict", 409));
   render(Page);
   await userEvent.setup().click(await screen.findByRole("button", { name: "ログアウトさせる" }));
   await waitFor(() => {
     expect(mocks.listClients).toHaveBeenCalledTimes(2);
   });
-  expect(screen.getByRole("alert").textContent).toContain("別の端末が先に");
+  expect(screen.getByRole("alert").textContent).toContain("別の操作と重なりました");
+});
+
+test("shows progress and lets the user retry a logout before showing completion", async () => {
+  const action = Promise.withResolvers<void>();
+  mocks.logoutClient.mockReturnValueOnce(action.promise).mockResolvedValueOnce();
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "ログアウトさせる" }));
+  expect(screen.getByText("ログアウト中")).toBeTruthy();
+  expect(screen.queryByText("ログアウト済み")).toBeNull();
+  expect(screen.queryByText("ログアウトしました。")).toBeNull();
+
+  mocks.listClients.mockResolvedValue([{ ...row(false), connected: false, logoutPending: true }]);
+  action.reject(new ApiFailure("network"));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "ログアウトを完了できませんでした",
+  );
+  const retry = await screen.findByRole("button", { name: "ログアウトを再試行する" });
+  expect(screen.queryByText("ログアウト済み")).toBeNull();
+  mocks.listClients.mockResolvedValue([
+    { ...row(false), connected: false, session: { generation: 4, state: "logged_out" } },
+  ]);
+  await user.click(retry);
+  expect(await screen.findByText("ログアウト済み")).toBeTruthy();
+  expect(screen.getByText("ログアウトしました。")).toBeTruthy();
+});
+
+test("a server-known row with no log permission can still be logged out", async () => {
+  mocks.listClients.mockResolvedValue([{ ...row(false), connected: false }]);
+  render(Page);
+  expect(await screen.findByText("同期中")).toBeTruthy();
+  expect(screen.queryByText("ログアウト済み")).toBeNull();
+  expect(screen.getByRole("button", { name: "ログアウトさせる" })).toBeTruthy();
 });
 
 test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {
@@ -108,7 +144,7 @@ test("an unblock form stays bound to the generation it showed and closes on a co
   await waitFor(() => {
     expect(mocks.approveClient.mock.calls[0]?.[4]).toBe(3);
   });
-  expect(await screen.findByText(/別の端末が先に/u)).toBeTruthy();
+  expect(await screen.findByText(/別の操作と重なりました/u)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "解除して承認する" })).toBeNull();
   expect(screen.getByRole("button", { name: "ブロックを解除する" })).toBeTruthy();
 });
