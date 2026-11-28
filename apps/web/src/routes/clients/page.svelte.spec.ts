@@ -1,6 +1,8 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { ApiFailure } from "../../lib/api/error.ts";
+import { LogoutStopped } from "../../lib/ui/client-logout.ts";
+import { ACCOUNT_CHANNEL } from "../../lib/ui/confirm-contract.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 
 const client = "ab".repeat(32);
@@ -49,6 +51,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.restoreAllMocks();
 });
 
 test("edits a connected client's permissions and re-approves with the new set", async () => {
@@ -124,10 +127,73 @@ test("shows progress and lets the user retry a logout before showing completion"
 
 test("a server-known row with no log permission can still be logged out", async () => {
   mocks.listClients.mockResolvedValue([{ ...row(false), connected: false }]);
+  mocks.logoutClient.mockResolvedValueOnce();
   render(Page);
   expect(await screen.findByText("同期中")).toBeTruthy();
   expect(screen.queryByText("ログアウト済み")).toBeNull();
-  expect(screen.getByRole("button", { name: "ログアウトさせる" })).toBeTruthy();
+  await userEvent.setup().click(screen.getByRole("button", { name: "ログアウトさせる" }));
+  expect(mocks.logoutClient).toHaveBeenCalledWith(
+    expect.anything(),
+    expect.objectContaining({ client, connected: false }),
+  );
+});
+
+const refreshButton = () =>
+  screen.getByRole<HTMLButtonElement>("button", { name: "一覧を更新する" });
+
+test("resumes pending logouts on mount, foreground return, and a sync notification", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  render(Page);
+  await screen.findByText("接続中");
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  expect(mocks.resumeLogouts).toHaveBeenCalledTimes(1);
+
+  visibility.mockReturnValue("visible");
+  document.dispatchEvent(new Event("visibilitychange"));
+  await waitFor(() => {
+    expect(mocks.resumeLogouts).toHaveBeenCalledTimes(2);
+  });
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+
+  const channel = new BroadcastChannel(ACCOUNT_CHANNEL);
+  try {
+    mocks.resumeLogouts.mockResolvedValueOnce(1);
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel is same-origin
+    channel.postMessage({ type: "sync" });
+    expect(await screen.findByText("中断していたログアウトを完了しました。")).toBeTruthy();
+    expect(mocks.resumeLogouts).toHaveBeenCalledTimes(3);
+  } finally {
+    channel.close();
+  }
+});
+
+test("a definitive failure keeps the reason and offers a manual retry after a foreground refresh", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  mocks.resumeLogouts.mockRejectedValueOnce(
+    new LogoutStopped(client, new ApiFailure("forbidden", 403)),
+  );
+  mocks.listClients.mockResolvedValue([{ ...row(false), connected: false, logoutPending: false }]);
+  render(Page);
+  await screen.findByRole("button", { name: "ログアウトを再試行する" });
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  expect(screen.getByRole("alert").textContent).toContain("この操作は許されていません");
+  expect(screen.getByRole("alert").textContent).toContain("接続アプリ側");
+
+  document.dispatchEvent(new Event("visibilitychange"));
+  await waitFor(() => {
+    expect(mocks.listClients).toHaveBeenCalledTimes(2);
+  });
+  expect(screen.getByRole("alert").textContent).toContain("この操作は許されていません");
+  expect(screen.queryByText("ログアウト中")).toBeNull();
+  mocks.logoutClient.mockResolvedValueOnce();
+  await userEvent.setup().click(screen.getByRole("button", { name: "ログアウトを再試行する" }));
+  expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
 });
 
 test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {

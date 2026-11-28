@@ -17,53 +17,18 @@ import {
   restrictClient,
   type ClientSettings,
 } from "./clients.ts";
-import { browser, required, stubStorage } from "./flow-support.ts";
-import { syncMembership } from "./membership.ts";
-import { Registration } from "./registration-flow.ts";
-import { settingsOf } from "./session-support.ts";
-
-const permission = { methods: ["sign_event"] as const, kinds: [{ from: 1, to: 1 }] };
+import {
+  connected,
+  permission,
+  simultaneousPosts,
+  tabStorage,
+} from "./clients-logout-test-support.ts";
+import { required, stubStorage } from "./flow-support.ts";
 
 beforeEach(stubStorage);
 afterEach(() => {
   vi.unstubAllGlobals();
 });
-
-async function connected(server: DeviceServer, protocol: 1 | 2) {
-  const runtime = { ...(await browser(server)), protocol };
-  const registration = await Registration.start(runtime, {
-    kind: "dkg",
-    name: "Phone",
-    invite: server.invite(0),
-  });
-  const { account } = await registration.run();
-  await syncMembership(account);
-  const key = runtime.wasm.DeviceKey.generate();
-  const client = key.publicKey;
-  key.free();
-  const settings = settingsOf(account);
-  const operationId = opId();
-  await append(settings, {
-    kind: "approve_session",
-    client,
-    operationId,
-    expectedGeneration: 0,
-    effect: {
-      kind: "reauthorize",
-      ...(protocol === 2
-        ? { permissionsV2: { signKinds: [1], crypto: [] } }
-        : { permissions: permission }),
-    },
-  });
-  await settings.api.request("POST", "/v1/sessions", {
-    op_id: operationId,
-    account_id: settings.accountId,
-    client_key: client,
-    expected_generation: 0,
-  });
-  await append(settings, { kind: "confirm_session", operationId });
-  return { settings, client };
-}
 
 async function rowOf(settings: ClientSettings, client: string) {
   return required(
@@ -72,26 +37,32 @@ async function rowOf(settings: ClientSettings, client: string) {
   );
 }
 
-function droppingEnd(settings: ClientSettings, server: DeviceServer, sent: Uint8Array[]) {
+function withEndTransport(settings: ClientSettings, server: DeviceServer, transport: typeof fetch) {
   const api = new ApiClient(
     settings.api.origin,
     settings.api.signer,
-    async (input, options) => {
-      if (!requestUrl(input).endsWith("/v1/sessions/end")) return server.forward(input, options);
-      const body = options?.body;
-      if (body instanceof Uint8Array) sent.push(new Uint8Array(body));
-      if (sent.length === 1) throw new Error("connection lost before session end");
-      const response = await server.forward(input, options);
-      if (sent.length === 2) {
-        await response.body?.cancel();
-        throw new Error("session end committed but its reply was lost");
-      }
-      return response;
-    },
+    (input, options) =>
+      requestUrl(input).endsWith("/v1/sessions/end")
+        ? transport(input, options)
+        : server.forward(input, options),
     server.address,
     settings.api.protocol,
   );
   return { ...settings, api };
+}
+
+function droppingEnd(settings: ClientSettings, server: DeviceServer, sent: Uint8Array[]) {
+  return withEndTransport(settings, server, async (input, options) => {
+    const body = options?.body;
+    if (body instanceof Uint8Array) sent.push(new Uint8Array(body));
+    if (sent.length === 1) throw new Error("connection lost before session end");
+    const response = await server.forward(input, options);
+    if (sent.length === 2) {
+      await response.body?.cancel();
+      throw new Error("session end committed but its reply was lost");
+    }
+    return response;
+  });
 }
 
 const protocols = [
@@ -99,6 +70,11 @@ const protocols = [
   { protocol: 2, mode: "shared" },
 ] as const;
 const logHead = async (log: PermissionLog) => (await snapshotOf(log)).head;
+const confirmedEnd = {
+  connected: false,
+  logoutPending: false,
+  session: { state: "logged_out", generation: 2 },
+};
 
 test.skipIf(!available).each(protocols)(
   "$mode keeps logout pending after a dropped POST, then reconciles a lost reply",
@@ -127,14 +103,116 @@ test.skipIf(!available).each(protocols)(
         session: { state: "logged_out", generation: 2 },
       });
       expect(await resumeLogouts(lossy)).toBe(1);
-      expect(await rowOf(settings, client)).toMatchObject({
-        connected: false,
-        logoutPending: false,
-        session: { state: "logged_out", generation: 2 },
-      });
+      expect(await rowOf(settings, client)).toMatchObject(confirmedEnd);
       expect(sent).toHaveLength(2);
       expect(expectSameBytes(sent)).toBe(true);
       expect(await logHead(settings.log)).toEqual(afterLogout);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "two tabs resume the same saved logout concurrently",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client } = await connected(server, 1);
+      const lossy = droppingEnd(settings, server, []);
+      await expect(logoutClient(lossy, await rowOf(settings, client))).rejects.toMatchObject({
+        code: "network",
+      });
+      const head = await logHead(settings.log);
+      const requests = simultaneousPosts(server);
+      const tab = withEndTransport(settings, server, requests.transport);
+      expect(await Promise.all([resumeLogouts(tab), resumeLogouts({ ...tab })])).toEqual([1, 1]);
+      expect(await rowOf(settings, client)).toMatchObject(confirmedEnd);
+      expect(requests.status).toEqual([200, 200]);
+      expect(expectSameBytes(requests.sent)).toBe(true);
+      expect(await logHead(settings.log)).toEqual(head);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "a 409 from simultaneous independent logouts is reconciled without reloading",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client } = await connected(server, 1);
+      const requests = simultaneousPosts(server);
+      const tab = withEndTransport(settings, server, requests.transport);
+      // 両方が別々の操作 ID を作った場合を再現する。
+      const other = { ...tab, pending: tabStorage() };
+      const row = await rowOf(settings, client);
+      await Promise.all([logoutClient(tab, row), logoutClient(other, row)]);
+      expect(requests.status.toSorted((a, b) => a - b)).toEqual([200, 409]);
+      expect(expectSameBytes(requests.sent)).toBe(false);
+      expect(await rowOf(tab, client)).toMatchObject(confirmedEnd);
+      expect(await rowOf(other, client)).toMatchObject(confirmedEnd);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "a definitive refusal stops automatic retries, but a user can try again",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client } = await connected(server, 1);
+      const refuse = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(Response.json({ error: { code: "forbidden" } }, { status: 403 }));
+      const rejected = withEndTransport(settings, server, refuse);
+      await expect(logoutClient(rejected, await rowOf(settings, client))).rejects.toMatchObject({
+        code: "forbidden",
+        client,
+      });
+      expect(await resumeLogouts(rejected)).toBe(0);
+      expect(refuse).toHaveBeenCalledTimes(1);
+      const remaining = await rowOf(settings, client);
+      expect(remaining).toMatchObject({
+        connected: false,
+        logoutPending: false,
+        session: { state: "known", generation: 1 },
+      });
+      await logoutClient(settings, remaining);
+      expect(await rowOf(settings, client)).toMatchObject(confirmedEnd);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "the settings action logs out a previously interrupted known row",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client } = await connected(server, 1);
+      await append(settings, {
+        kind: "restrict",
+        client,
+        operationId: opId(),
+        effect: { kind: "logout" },
+      });
+      const row = await rowOf(settings, client);
+      expect(row).toMatchObject({
+        connected: false,
+        logoutPending: false,
+        session: { state: "known", generation: 1 },
+      });
+      await logoutClient(settings, row);
+      expect(await rowOf(settings, client)).toMatchObject(confirmedEnd);
     } finally {
       await server.close();
     }

@@ -2,6 +2,7 @@
   import { untrack } from "svelte";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
+  import { LogoutStopped } from "../../lib/ui/client-logout.ts";
   import {
     approveClient,
     listClients,
@@ -23,6 +24,7 @@
   let notice = $state("");
   let busy = $state(false);
   let ending = $state<string>();
+  let stopped = $state<{ client: string; message: string }>();
   // 開いたフォームは、利用者に見せた行の世代に束縛する。
   let editing = $state<
     { client: string; kind: "unblock" | "reauthorize"; generation: number } | undefined
@@ -42,6 +44,8 @@
   async function readRows(current: ClientSettings): Promise<void> {
     try {
       rows = await listClients(current);
+      const settled = rows.find((row) => row.client === stopped?.client)?.session?.state;
+      if (settled === "logged_out" || settled === "blocked") stopped = undefined;
     } catch (cause) {
       error ||= describeError(cause);
     } finally {
@@ -57,6 +61,20 @@
     }
   }
 
+  function showLogoutFailure(cause: unknown): void {
+    const message = `ログアウトを完了できませんでした。${describeError(cause)}`;
+    if (cause instanceof LogoutStopped && cause.code !== "conflict") {
+      stopped = {
+        client: cause.client,
+        message:
+          message +
+          " 一覧から再試行できます。接続アプリ側に切断操作があれば、そちらからも切断できます。",
+      };
+    } else {
+      error = message;
+    }
+  }
+
   async function reload(): Promise<void> {
     const current = settings();
     if (current === undefined || busy) return;
@@ -67,7 +85,7 @@
       try {
         if ((await resumeLogouts(current)) > 0) notice = "中断していたログアウトを完了しました。";
       } catch (cause) {
-        error = `ログアウトを完了できませんでした。${describeError(cause)}`;
+        showLogoutFailure(cause);
       }
       await readRows(current);
     } finally {
@@ -98,6 +116,7 @@
     if (current === undefined || busy) return;
     busy = true;
     ending = logout;
+    if (logout !== undefined && logout === stopped?.client) stopped = undefined;
     error = "";
     notice = "";
     try {
@@ -109,10 +128,9 @@
       if (failureCode(cause) === "conflict") {
         editing = undefined;
         error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
-      } else {
-        error =
-          (logout === undefined ? "" : "ログアウトを完了できませんでした。") + describeError(cause);
-      }
+      } else if (logout === undefined) {
+        error = describeError(cause);
+      } else showLogoutFailure(cause);
     } finally {
       if (logout === undefined) await continueApprovals(current);
       await readRows(current);
@@ -157,7 +175,7 @@
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
     <p class="muted">この署名器につないだことのある Nostr クライアントです。</p>
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if error || stopped}<p class="error" role="alert">{error || stopped?.message}</p>{/if}
     {#if notice}<p class="success" role="status">{notice}</p>{/if}
     <div class="actions">
       <button type="button" class="secondary" onclick={reload} disabled={busy}>
@@ -259,7 +277,9 @@
                     disabled={busy}
                     onclick={() => logout(row)}
                   >
-                    {row.logoutPending ? "ログアウトを再試行する" : "ログアウトさせる"}
+                    {row.logoutPending || stopped?.client === row.client
+                      ? "ログアウトを再試行する"
+                      : "ログアウトさせる"}
                   </button>
                 {/if}
                 <button

@@ -15,6 +15,25 @@ interface PendingLogout {
   connectionSeq: number;
 }
 
+// conflict はログの head 競合でも生じる。終了 API の 409 だけを一覧で調停する。
+const RETRYABLE = new Set([
+  "network",
+  "unavailable",
+  "internal",
+  "invalid_response",
+  "rate_limited",
+  "conflict",
+]);
+
+export class LogoutStopped extends ApiFailure {
+  constructor(
+    readonly client: string,
+    failure: ApiFailure,
+  ) {
+    super(failure.code, failure.status, failure.retry_after_ms);
+  }
+}
+
 function logoutPrefix(settings: ClientSettings): string {
   return `rime.pending-logout:${settings.accountId}:${settings.signerKey}:`;
 }
@@ -67,15 +86,31 @@ function ended(row: ClientSession | undefined, op: PendingLogout): boolean {
 async function finishLogout(settings: ClientSettings, op: PendingLogout): Promise<void> {
   const storage = pendingStorage(settings);
   const key = logoutPrefix(settings) + op.operationId;
+  try {
+    await applyLogout(settings, op);
+  } catch (cause) {
+    if (cause instanceof LogoutStopped) storage.removeItem(key);
+    else if (cause instanceof ApiFailure && !RETRYABLE.has(cause.code)) {
+      storage.removeItem(key);
+      throw new LogoutStopped(op.client, cause);
+    }
+    throw cause;
+  }
+  storage.removeItem(key);
+}
+
+async function applyLogout(settings: ClientSettings, op: PendingLogout): Promise<void> {
   const api = settings.api.withRequestTimeout(10_000);
   const latest = async () =>
     (await api.request<ClientSessionList>("GET", "/v1/sessions")).sessions.find(
       (row) => row.signer_key === settings.signerKey && row.client_key === op.client,
     );
   const superseded = (): never => {
-    storage.removeItem(key);
-    throw new ApiFailure("conflict");
+    throw new LogoutStopped(op.client, new ApiFailure("conflict"));
   };
+  const current = await latest();
+  if (ended(current, op)) return;
+  if (!matchesLogout(current, op)) superseded();
   const decision: LogDecision = {
     kind: "restrict",
     client: op.client,
@@ -93,8 +128,19 @@ async function finishLogout(settings: ClientSettings, op: PendingLogout): Promis
   });
   const after = await snapshotOf(settings.log);
   const ready = await latest();
-  if (!ended(ready, op)) {
-    if (!matchesLogout(ready, op) || after.clients.get(op.client)?.connected === true) superseded();
+  if (ended(ready, op)) return;
+  if (!matchesLogout(ready, op) || after.clients.get(op.client)?.connected === true) superseded();
+  await postEnd(settings, api, op, latest);
+}
+
+async function postEnd(
+  settings: ClientSettings,
+  api: ClientSettings["api"],
+  op: PendingLogout,
+  latest: () => Promise<ClientSession | undefined>,
+): Promise<void> {
+  let conflict: ApiFailure | undefined;
+  try {
     await api.request("POST", "/v1/sessions/end", {
       op_id: op.operationId,
       account_id: settings.accountId,
@@ -102,13 +148,16 @@ async function finishLogout(settings: ClientSettings, op: PendingLogout): Promis
       end: "logout",
       expected_generation: op.generation,
     });
-    const confirmed = await latest();
-    if (!ended(confirmed, op)) {
-      if (matchesLogout(confirmed, op)) throw new ApiFailure("unavailable");
-      superseded();
-    }
+  } catch (cause) {
+    if (!(cause instanceof ApiFailure) || cause.code !== "conflict") throw cause;
+    conflict = cause;
   }
-  storage.removeItem(key);
+  // 別のタブが先に切断していた場合も、一覧で確定を確認できれば完了とする。
+  const confirmed = await latest();
+  if (ended(confirmed, op)) return;
+  if (conflict !== undefined || !matchesLogout(confirmed, op))
+    throw new LogoutStopped(op.client, conflict ?? new ApiFailure("conflict"));
+  throw new ApiFailure("unavailable");
 }
 
 export async function logoutClient(settings: ClientSettings, row: ClientRow): Promise<void> {
