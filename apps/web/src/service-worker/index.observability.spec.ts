@@ -39,6 +39,7 @@ class FakeChannel {
 }
 
 function install(enabled: boolean): void {
+  const cached = new Map<string, Response>();
   vi.stubGlobal("RIME_OBS_BUILD", enabled);
   vi.stubGlobal("RIME_OBS_DSN", DSN);
   vi.stubGlobal("indexedDB", freshFactory());
@@ -78,7 +79,14 @@ function install(enabled: boolean): void {
         cacheChecks += 1;
         return Promise.resolve(false);
       },
-      open: () => Promise.resolve({ put: () => Promise.resolve() }),
+      open: () =>
+        Promise.resolve({
+          match: (url: string) => Promise.resolve(cached.get(url)?.clone()),
+          put: (url: string, response: Response) => {
+            cached.set(url, response);
+            return Promise.resolve();
+          },
+        }),
     },
     clients: {
       claim: () => Promise.resolve(),

@@ -57,6 +57,7 @@ class FakeChannel {
 let removed: Record<string, unknown> = {};
 
 function install(): void {
+  const cached = new Map<string, Response>();
   vi.stubGlobal("indexedDB", freshFactory());
   vi.stubGlobal("BroadcastChannel", FakeChannel);
   vi.stubGlobal("navigator", {
@@ -82,7 +83,16 @@ function install(): void {
     skipWaiting: () => Promise.resolve(),
     caches: {
       has: hasCache,
-      open: () => Promise.resolve({ put: () => Promise.resolve() }),
+      open: () =>
+        Promise.resolve({
+          keys: () => Promise.resolve([...cached.keys()].map((url) => new Request(url))),
+          match: (url: string) => Promise.resolve(cached.get(url)?.clone()),
+          put: (url: string, response: Response) => {
+            cached.set(url, response);
+            return Promise.resolve();
+          },
+          delete: (url: string) => Promise.resolve(cached.delete(url)),
+        }),
     },
     clients: {
       claim: () => Promise.resolve(),
