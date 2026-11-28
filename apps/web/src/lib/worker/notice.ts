@@ -6,6 +6,7 @@ import { confirmUrl } from "../ui/confirm-contract.ts";
  */
 export const NOTICE_TITLE = "Rime";
 export const NOTICE_JOB = "署名の要求があります";
+export const NOTICE_SHARED_JOB = "新しい要求があります";
 export const NOTICE_ASK = "確認が必要な要求があります。開いて内容を確かめてください";
 export const NOTICE_UPDATE = "アカウントの更新があります";
 

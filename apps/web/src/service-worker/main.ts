@@ -7,10 +7,14 @@
 import {
   APPROVAL_CHANNEL,
   ACCOUNT_CHANNEL,
+  CONFIRM_CLICK_CHANNEL,
+  confirmationWakeAttempt,
   confirmationTarget,
   parseConfirmQuery,
 } from "../lib/ui/confirm-contract.ts";
 import { openNotificationTarget } from "../lib/worker/click.ts";
+import { currentConfirmationRoute } from "../lib/worker/confirmation-window.ts";
+import { ConfirmationClickHints } from "../lib/worker/confirmation-click-hints.ts";
 import { approvalDelivery } from "../lib/worker/approval-delivery.ts";
 import { PushHandler } from "../lib/worker/handler.ts";
 import { CLEANUP_NOTIFICATIONS, NotificationCleanup } from "../lib/worker/notification-cleanup.ts";
@@ -50,6 +54,10 @@ export function start(): void {
   const diagnostics = observer.diagnostics(db);
   const sharedChannel =
     jobProtocol === 2 ? new BroadcastChannel(SHARED_APPROVAL_CHANNEL) : undefined;
+  const clickHints =
+    jobProtocol === 2
+      ? new ConfirmationClickHints(new BroadcastChannel(CONFIRM_CLICK_CHANNEL))
+      : undefined;
   const sharedStage: StageNotifier = (stage, job) => {
     const event = {
       claimed: "claim",
@@ -100,8 +108,8 @@ export function start(): void {
             observer.report(where, error);
           },
           stage: sharedStage,
-          diagnostic: (event, job) => {
-            diagnostics.local(event, { job });
+          diagnostic: (event, job, details) => {
+            diagnostics.local(event, { ...details, job });
           },
         })
       : undefined;
@@ -165,8 +173,7 @@ export function start(): void {
     if (shared === undefined) {
       event.waitUntil(observed(event, handler.handle(data, keepAlive)));
     } else {
-      if (message?.type === "job") diagnostics.local("push-received", { job: message.job_id, at });
-      else if (message === null) diagnostics.local("push-unrecognized", { at });
+      if (message === null) diagnostics.local("push-unrecognized", { at });
       const work =
         message?.type === "job"
           ? observer.timeShared(message.type, () => shared.push(message, keepAlive)).catch(() => {})
@@ -197,6 +204,12 @@ export function start(): void {
       new URL(event.source.url).origin !== self.location.origin
     )
       return;
+    const attempt = confirmationWakeAttempt(event.data);
+    const port = event.ports?.[0];
+    if (port !== undefined && attempt !== undefined) {
+      clickHints?.reply(event.source.id, attempt, port);
+      return;
+    }
     const hint = sharedHint(event.data);
     if (hint?.type === "approval.tick")
       waitForShared(event, observed(event, shared.tick(hint.account)), collectShared);
@@ -241,6 +254,10 @@ export function start(): void {
           },
           {
             shared: shared !== undefined,
+            ...(shared !== undefined && { currentRoute: currentConfirmationRoute }),
+            ...(clickHints !== undefined && {
+              broadcast: (clientId, hint) => clickHints.wake(clientId, hint),
+            }),
             ...(local && {
               localTrace: (step, count) => {
                 diagnostics.local(step, {

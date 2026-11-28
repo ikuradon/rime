@@ -323,9 +323,20 @@ describe("service worker wiring", () => {
     try {
       const diagnostics = await new WorkerDiagnostics(db).read();
       expect(diagnostics[0]).toMatchObject({ event: "push-received", job: jobId });
-      expect(diagnostics[1]).toMatchObject({ event: "click" });
       expect(diagnostics).toEqual(
         expect.arrayContaining([
+          expect.objectContaining({
+            event: "notice-lookup-ok",
+            job: jobId,
+            attempt: diagnostics[0]?.attempt,
+            count: 0,
+          }),
+          expect.objectContaining({
+            event: "notice-general",
+            job: jobId,
+            attempt: diagnostics[0]?.attempt,
+          }),
+          expect.objectContaining({ event: "click" }),
           expect.objectContaining({ event: "click-dismiss-failed" }),
           expect.objectContaining({ event: "click-clients", count: 0, job: jobId }),
           expect.objectContaining({ event: "click-open-ok", job: jobId }),

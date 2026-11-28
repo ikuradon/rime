@@ -130,3 +130,16 @@ it.each([
     expect(env.closed).toMatchObject(closed);
   },
 );
+
+it("retries a scheduled sweep when an automatic-off push was displayed after reserving cleanup", async () => {
+  const env = fixture();
+  const worker = env.make(true);
+  await worker.reserve("automatic-off");
+  await vi.advanceTimersByTimeAsync(500);
+  await worker.show(spec, "automatic-off");
+  await vi.advanceTimersByTimeAsync(30_500);
+  expect(env.current()?.data).toMatchObject({ instance: "automatic-off" });
+  await vi.advanceTimersByTimeAsync(500);
+  expect(env.closed).toMatchObject([{ instance: "automatic-off" }]);
+  expect(env.current()).toBeUndefined();
+});

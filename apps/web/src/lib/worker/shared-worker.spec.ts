@@ -20,7 +20,7 @@ import { approvalDelivery } from "./approval-delivery.ts";
 import { NotificationCleanup } from "./notification-cleanup.ts";
 import { NotificationMailbox, recordCleanup } from "./notification-mailbox.ts";
 import { jobLockName } from "../ui/confirm-contract.ts";
-import { jobNotice, jobTag, NOTICE_ASK, NOTICE_JOB, type NoticeSpec } from "./notice.ts";
+import { jobNotice, jobTag, NOTICE_ASK, NOTICE_SHARED_JOB, type NoticeSpec } from "./notice.ts";
 
 const account = hex(1);
 const device = hex(2);
@@ -92,6 +92,7 @@ function rig() {
   const make = (
     notifier?: NotificationCleanup,
     deliver: ReturnType<typeof approvalDelivery> = changed,
+    diagnostic?: ConstructorParameters<typeof SharedWorker>[0]["diagnostic"],
   ) =>
     new SharedWorker({
       db,
@@ -99,6 +100,7 @@ function rig() {
       changed: deliver,
       report,
       stage,
+      ...(diagnostic === undefined ? {} : { diagnostic }),
       syncClock,
       notifier:
         notifier ??
@@ -215,7 +217,7 @@ test("R2: a previously projected wait still gets an approval notice, only once a
   await r.mailbox.project(account, device, wait, pending, undefined, stop);
   await r.make().push(push);
   expect(r.show.mock.calls.map(([spec]) => spec.options.body)).toEqual([
-    NOTICE_JOB,
+    NOTICE_SHARED_JOB,
     "04040404…040404 · 接続の承認が必要です",
   ]);
   expect(r.show.mock.calls[1]?.[0].options).toMatchObject({
@@ -231,9 +233,9 @@ test("R2: a previously projected wait still gets an approval notice, only once a
   await restarted.resume(account, job);
   await restarted.push(push);
   expect(r.show.mock.calls.map(([spec]) => spec.options.body)).toEqual([
-    NOTICE_JOB,
+    NOTICE_SHARED_JOB,
     "04040404…040404 · 接続の承認が必要です",
-    NOTICE_JOB,
+    NOTICE_SHARED_JOB,
   ]);
 });
 
@@ -452,7 +454,9 @@ test.each(["read error", "read timeout", "write error", "write timeout"])(
     const r = rig();
     const tag = jobTag(account, job);
     const { notifier, displayed, optionsShown } = notificationRig();
-    const sw = r.make(notifier);
+    const diagnostic =
+      vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+    const sw = r.make(notifier, undefined, diagnostic);
     await sw.tick(account);
     const approval = displayed.get(tag);
     r.outcome({ job_id: job, state: "open", session_applied: false });
@@ -481,12 +485,26 @@ test.each(["read error", "read timeout", "write error", "write timeout"])(
           expect(optionsShown).toHaveLength(count + 1);
         }, 500);
         await delivery;
-        expect(optionsShown.at(-1)).toMatchObject({ body: NOTICE_JOB, tag: `${tag}:temporary` });
+        expect(optionsShown.at(-1)).toMatchObject({
+          body: NOTICE_SHARED_JOB,
+          tag: `${tag}:temporary`,
+        });
         expect(displayed.get(tag)).toBe(approval);
         expect(displayed.size).toBe(2);
       };
       await deliver(1);
       await deliver(2);
+      const attempts = diagnostic.mock.calls
+        .filter(([event]) => event === "push-received")
+        .map(([, , details]) => details);
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0]).not.toEqual(attempts[1]);
+      expect(diagnostic).toHaveBeenCalledWith(
+        failure.endsWith("timeout") ? "notice-storage-timeout" : "notice-storage-failed",
+        job,
+        attempts[0],
+      );
+      expect(diagnostic).toHaveBeenCalledWith("notice-temporary", job, attempts[0]);
       expect(receivedSignals.map((signal) => signal?.aborted)).toEqual(
         failure.endsWith("timeout") ? [true, true] : [],
       );
@@ -661,7 +679,7 @@ test("t105: delivery displays the generic notice without Promise.withResolvers",
     read.mockRestore();
   }
   expect(r.show.mock.lastCall?.[0].options).toMatchObject({
-    body: NOTICE_JOB,
+    body: NOTICE_SHARED_JOB,
     tag: jobTag(account, job),
   });
   expect(r.run).toHaveBeenCalledOnce();
@@ -798,7 +816,7 @@ test("G1/R5: a stalled notification lookup and journal cannot block claim or res
     expect(r.show).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     await delivery;
-    expect(r.show.mock.lastCall?.[0].options.body).toBe(NOTICE_JOB);
+    expect(r.show.mock.lastCall?.[0].options.body).toBe(NOTICE_SHARED_JOB);
     expect(r.syncClock).toHaveBeenCalledOnce();
     expect(r.run).toHaveBeenCalledOnce();
     expect(r.reserve).toHaveBeenCalledWith(r.show.mock.lastCall?.[1]);
@@ -853,7 +871,7 @@ test.each([
     expect(r.show).toHaveBeenCalledTimes(body === undefined ? 1 : 2);
     expect(r.show.mock.lastCall?.[0].options).toMatchObject(
       body === undefined
-        ? { body: NOTICE_JOB }
+        ? { body: NOTICE_SHARED_JOB }
         : { body, renotify: false, tag: jobTag(account, job) },
     );
   },

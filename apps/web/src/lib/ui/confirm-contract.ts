@@ -67,6 +67,26 @@ export function parseConfirmQuery(
 }
 
 export const CONFIRM_NAVIGATION = "rime.navigate";
+export const CONFIRM_ROUTE = "rime.confirm-route";
+export const CONFIRM_WAKE = "rime.confirm-wake";
+export const CONFIRM_CLICK_CHANNEL = "rime-confirm-click";
+
+export interface ConfirmationClickMessage {
+  type: typeof CONFIRM_NAVIGATION;
+  url: string;
+  attempt: string;
+}
+
+export function confirmationWakeAttempt(data: unknown): string | undefined {
+  return data !== null &&
+    typeof data === "object" &&
+    "type" in data &&
+    data.type === CONFIRM_WAKE &&
+    "attempt" in data &&
+    typeof data.attempt === "string"
+    ? data.attempt
+    : undefined;
+}
 
 /** 通知と SW のメッセージからは、同じオリジンの確認リンクだけを受け付ける。 */
 export function confirmationTarget(path: unknown, origin: string): URL | null {
