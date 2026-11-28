@@ -90,6 +90,9 @@ export interface Fixtures {
   offline: boolean;
   /** true の間、端末のログの読み取り（catch-up）が失敗する。 */
   catchUpFails: boolean;
+  /** 設定すると、端末のログの読み取りの代わりに呼ばれる（遅延を制御する試験用）。 */
+  catchUpHook: (() => Promise<unknown>) | undefined;
+  catchUpCalls: number;
 }
 
 export function resetFixtures(fixtures: Fixtures): void {
@@ -99,6 +102,8 @@ export function resetFixtures(fixtures: Fixtures): void {
   fixtures.shared = shared();
   fixtures.offline = false;
   fixtures.catchUpFails = false;
+  fixtures.catchUpHook = undefined;
+  fixtures.catchUpCalls = 0;
   let index = 0;
   Object.assign(fixtures.app, {
     phase: "ready",
@@ -121,12 +126,15 @@ export function resetFixtures(fixtures: Fixtures): void {
         },
       },
       log: {
-        catchUp: () =>
-          Promise.resolve(
+        catchUp: () => {
+          fixtures.catchUpCalls += 1;
+          if (fixtures.catchUpHook !== undefined) return fixtures.catchUpHook();
+          return Promise.resolve(
             fixtures.catchUpFails
               ? { result: "unavailable" }
               : { result: "current", snapshot: { shared: fixtures.shared } },
-          ),
+          );
+        },
       },
     },
   });

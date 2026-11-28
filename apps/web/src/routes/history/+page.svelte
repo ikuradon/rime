@@ -32,8 +32,13 @@
   let signLoad: Promise<void> | undefined;
   const ensureSign = (): Promise<void> => (signLoad ??= readSign());
 
-  /** 端末の記録の読み直し（失敗したあとの再試行）。 */
+  // 読み取りは同時に 1 件だけ（`signBusy` の間は読み直さない）。世代の番号で、古い要求の結果が新しい結果を上書きしない。
+  let signGeneration = 0;
+  let signBusy = $state(false);
+
+  /** 端末の記録の読み直し（失敗したあとの再試行）。読み取り中は何もしない。 */
   function retrySign(): void {
+    if (signBusy) return;
     signLoad = undefined;
     void ensureSign();
   }
@@ -41,13 +46,23 @@
   async function readSign(): Promise<void> {
     const account = app.account;
     if (account === undefined) return;
+    signGeneration += 1;
+    const generation = signGeneration;
+    signBusy = true;
     try {
-      loaded = await loadHistory(account);
+      const result = await loadHistory(account);
+      if (generation !== signGeneration) return;
+      loaded = result;
       loadFailure = "";
     } catch (cause) {
+      if (generation !== signGeneration) return;
       loadFailure = describeError(cause);
+    } finally {
+      if (generation === signGeneration) {
+        signBusy = false;
+        now = account.api.now();
+      }
     }
-    now = account.api.now();
   }
 
   async function readSecurity(): Promise<void> {
@@ -120,7 +135,7 @@
         {#if loadFailure !== ""}
           <p class="error" role="alert">{loadFailure}</p>
           <div class="actions">
-            <button type="button" class="secondary" onclick={retrySign}>
+            <button type="button" class="secondary" onclick={retrySign} disabled={signBusy}>
               端末の記録を読み直す
             </button>
           </div>
@@ -150,6 +165,7 @@
             failure={feedFailure}
             heldFailure={loadFailure}
             onRetry={retrySign}
+            retrying={signBusy}
           />
         {/if}
       </div>

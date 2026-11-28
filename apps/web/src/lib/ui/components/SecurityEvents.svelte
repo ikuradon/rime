@@ -12,6 +12,7 @@
     failure = "",
     heldFailure = "",
     onRetry,
+    retrying = false,
   }: {
     /** サーバのフィード。読めなかったときは undefined（端末が持つ記録だけを出す）。 */
     feed: AuditFeed | undefined;
@@ -24,6 +25,8 @@
     heldFailure?: string;
     /** 端末の記録を読み直す。 */
     onRetry?: () => void;
+    /** 読み直している間は、ボタンを押せない。 */
+    retrying?: boolean;
   } = $props();
 
   const rows = $derived(
@@ -42,7 +45,9 @@
   </p>
   {#if onRetry !== undefined}
     <div class="actions">
-      <button type="button" class="secondary" onclick={onRetry}>端末の記録を読み直す</button>
+      <button type="button" class="secondary" onclick={onRetry} disabled={retrying}>
+        端末の記録を読み直す
+      </button>
     </div>
   {/if}
 {/if}

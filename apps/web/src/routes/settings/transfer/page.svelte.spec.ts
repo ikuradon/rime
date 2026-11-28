@@ -31,13 +31,29 @@ test("separates the wait, the server's confirmation and finishing the import on 
   ).toEqual(["証明を送る（申請）", "待つ", "サーバで確定する", "この端末で取り込みを終える"]);
   expect(steps[0]?.textContent).toContain("nsec そのものはサーバに送りません");
   expect(steps[0]?.textContent).toContain("まだ移管は終わっていません");
-  // 待機期間は、元のアカウントに使える端末があるときだけ
-  expect(steps[1]?.textContent).toContain("使える端末があるときは、申請から 72 時間待ちます");
-  expect(steps[1]?.textContent).toContain("元の端末から取り消せます");
-  expect(steps[1]?.textContent).toContain("使える端末がないときは、待機期間はありません");
-  // サーバでの確定は条件つき
-  expect(steps[2]?.textContent).toContain("条件");
-  expect(steps[2]?.textContent).toContain("24 時間以内に確定できなかったときは期限切れ");
+  // 取り消しの条件と期限は同じ場所に書く
+  const wait = steps[1]?.textContent;
+  expect(wait).toContain(
+    "使える端末があるときは、申請から 72 時間（確定の予定の時刻まで）待ちます",
+  );
+  expect(wait).toContain("確定の予定の時刻より前なら、元の端末から取り消せます");
+  expect(wait).toContain("予定の時刻を過ぎると、まだ確定していなくても取り消せません");
+  expect(wait).toContain("使える端末がないときは、待機期間がなく、取り消せません");
+  // 「確定していないあいだは取り消せる」とは書かない
+  expect(document.body.textContent).not.toMatch(/まだ確定していない(?:あいだ|間)は取り消せ/u);
+  expect(document.body.textContent).not.toContain("効く前に取り消せます");
+  const start = document.body.textContent.replaceAll(/\s+/gu, " ");
+  expect(start).toContain(
+    "確定の予定の時刻より前なら取り消せます（予定の時刻を過ぎると取り消せません）",
+  );
+  // サーバでの確定は条件つきで、予定の時刻ちょうどとは約束しない
+  const confirm = steps[2]?.textContent;
+  expect(confirm).toContain("確定の予定の時刻のあと");
+  expect(confirm).toContain(
+    "鍵の持ち主が途中で変わっておらず、取り込みの準備が整っているなどの条件を満たせば",
+  );
+  expect(confirm).toContain("予定の時刻ちょうどに確定するとは限りません");
+  expect(confirm).toContain("24 時間以内に確定できなかったときは期限切れ");
   // 確定のあと、この端末で nsec を入れ直す
   expect(steps[3]?.textContent).toContain("nsec をもう一度入力して、取り込みを完了します");
   expect(steps[3]?.textContent).toContain("完了するまで、この端末ではこの鍵を使えません");
@@ -67,8 +83,20 @@ test("says the architecture's sentence about what an nsec can and cannot bring b
 test("warns that anyone who knows the nsec can ask, and that the first holder keeps signing", () => {
   render(Transfer);
   expect(screen.getByText("nsec を知っている人は、だれでも移管を求められます")).toBeTruthy();
-  expect(screen.getByText(/取り消せる 72 時間が、唯一の防御です/u)).toBeTruthy();
-  expect(screen.getByText(/新しい鍵への乗り換えをおすすめします/u)).toBeTruthy();
+  // 唯一の防御は、元のアカウントに使える端末がある場合の話。ない場合は取り消せない
+  const danger = screen.getByText("nsec を知っている人は、だれでも移管を求められます").closest("p");
+  expect(danger?.textContent).toContain(
+    "元のアカウントに使える端末があるときは、確定の予定の時刻より前に",
+  );
+  expect(danger?.textContent).toContain("使える端末がないときは、待機期間がなく、取り消せません");
+  expect(document.body.textContent).not.toContain("唯一の防御");
+  // 第三者が知っている場合に限る。同じ本人の正当な再登録には当てはめない
+  expect(
+    screen.getByText(
+      /ほかの人もこの nsec を知っている場合は、新しい鍵への乗り換えを検討してください/u,
+    ),
+  ).toBeTruthy();
+  expect(document.body.textContent).not.toContain("鍵はすでに漏れています");
   expect(
     screen.getByText("取り込む前の nsec を知っている人は、そのあとも署名できます"),
   ).toBeTruthy();
