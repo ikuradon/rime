@@ -1,10 +1,16 @@
 import { getStaticValue } from "@eslint-community/eslint-utils";
-import { dirname, resolve } from "node:path";
+import { statSync } from "node:fs";
+import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
 
-export const sourceFiles = [
-  "apps/{web,kit}/src/**/*.{ts,js,svelte}",
-  "packages/*/src/**/*.{ts,js}",
-];
+const root = resolve(import.meta.dirname, "..");
+const appNames = ["web", "kit"];
+const sourceRoots = [...appNames.map((name) => `apps/${name}/src`), "packages/*/src"];
+const scriptExtensions = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+const extensions = [...scriptExtensions, "svelte"];
+const generatedDirs = new Set(["node_modules", "build", ".svelte-kit"]);
+
+export const sourceFiles = sourceRoots.map((dir) => `${dir}/**/*.{${extensions.join(",")}}`);
+export const scriptFiles = sourceRoots.map((dir) => `${dir}/**/*.{${scriptExtensions.join(",")}}`);
 const helperNames = [
   "clients-logout-test-support",
   "confirm-support",
@@ -21,7 +27,10 @@ const helperNames = [
   "test-support",
   "wasm-support",
 ];
-export const testFiles = ["**/*.spec.*", ...helperNames.map((name) => `**/${name}.ts`)];
+export const testFiles = [
+  "**/*.spec.*",
+  ...helperNames.map((name) => `**/${name}.{${extensions.join(",")}}`),
+];
 const storagePath = "/apps/web/src/lib/storage/";
 const publicStorage = new Set(["index.ts", "connection.ts", "bytes.ts"]);
 const rawMembers = new Set([
@@ -31,8 +40,8 @@ const rawMembers = new Set([
   "openCursor",
   "openKeyCursor",
 ]);
-const webLib = resolve(import.meta.dirname, "../apps/web/src/lib");
-const wasmEntry = resolve(import.meta.dirname, "../crates/rime-wasm/pkg/rime_wasm.js");
+const webLib = resolve(root, "apps/web/src/lib");
+const wasmEntry = resolve(root, "crates/rime-wasm/pkg/rime_wasm.js");
 const globalNames = new Set(["globalThis", "window", "self"]);
 
 /** @param {string} name */
@@ -40,25 +49,66 @@ function rawIndexedDb(name) {
   return rawMembers.has(name) || /^IDB[A-Z]/u.test(name);
 }
 
+/** @param {string} filename */
+function applicationRoot(filename) {
+  const [area, app] = relative(root, filename).split(sep);
+  return area === "apps" && app !== undefined && appNames.includes(app)
+    ? resolve(root, "apps", app)
+    : root;
+}
+
+/** @param {string} filename @param {string} path */
+function localImport(filename, path) {
+  const appRoot = applicationRoot(filename);
+  if (path.startsWith("/")) return resolve(appRoot, `.${path}`);
+  if (path.startsWith("#lib/")) return resolve(webLib, path.slice(5));
+  if (path.startsWith("$lib/")) return resolve(appRoot, "src/lib", path.slice(5));
+  if (path.startsWith(".")) return resolve(dirname(filename), path);
+  return null;
+}
+
+/** @param {string} filename */
+function inSourceTree(filename) {
+  const path = relative(root, filename);
+  const [area, name, directory, ...parts] = path.split(sep);
+  const extension = extname(filename).slice(1);
+  // SvelteKit provides the only extensionless local imports used by pages.
+  return (
+    !isAbsolute(path) &&
+    directory === "src" &&
+    name !== undefined &&
+    (area === "packages" || (area === "apps" && appNames.includes(name))) &&
+    !parts.some((part) => generatedDirs.has(part)) &&
+    (extensions.includes(extension) ||
+      extension === "css" ||
+      (parts[0] === "routes" && parts.at(-1) === "$types"))
+  );
+}
+
+/** @param {string} path */
+function isTestImport(path) {
+  const filename = basename(path);
+  const ext = extname(filename);
+  const stem = extensions.includes(ext.slice(1)) ? filename.slice(0, -ext.length) : filename;
+  return helperNames.includes(stem) || /\.spec(?:\.|$)/u.test(filename);
+}
+
 /**
  * @param {string} filename
  * @param {string} specifier
- * @returns {"test" | "internal" | null}
+ * @returns {"test" | "internal" | "outside" | null}
  */
 function blockedImport(filename, specifier) {
-  const path = specifier.replace(/[?#].*$/u, "");
-  const stem = path.replace(/\.(?:js|ts|mjs)$/u, "");
+  const importPath = specifier.replace(/\?.*$|(?<=.)#.*$/u, "");
+  if (importPath.startsWith("fake-indexeddb") || isTestImport(importPath)) return "test";
+  const resolved = localImport(filename, importPath);
+  if (resolved === null || resolved === wasmEntry) return null;
+  if (isTestImport(resolved)) return "test";
   if (
-    path.startsWith("fake-indexeddb") ||
-    helperNames.some((name) => stem.endsWith(`/${name}`)) ||
-    /\.spec\./u.test(path)
-  ) {
-    return "test";
-  }
-  const resolved = resolve(
-    dirname(filename),
-    specifier.replace(/^(?:\$lib|#lib)\//u, webLib + "/"),
-  );
+    !inSourceTree(resolved) ||
+    statSync(resolved, { throwIfNoEntry: false })?.isDirectory() === true
+  )
+    return "outside";
   const marker = resolved.indexOf(storagePath);
   if (marker === -1 || filename.includes(storagePath)) return null;
   const target = resolved.slice(marker + storagePath.length);
@@ -146,6 +196,7 @@ export const storageBoundary = {
       test: "Test helpers cannot be imported by product code.",
       raw: "Use a typed storage operation for IndexedDB access.",
       dynamic: "Use a static import so the storage boundary can be checked.",
+      outside: "Local imports must stay within a storage-boundary source tree.",
     },
     schema: [],
   },
@@ -163,7 +214,11 @@ export const storageBoundary = {
 
     return {
       CallExpression: (node) => {
-        checkGlob(context, node);
+        if (node.callee.type === "Identifier" && node.callee.name === "require") {
+          checkImport(context, node.arguments[0]);
+        } else {
+          checkGlob(context, node);
+        }
       },
       MemberExpression: (node) => {
         checkComputed(context, node);
@@ -179,6 +234,10 @@ export const storageBoundary = {
       },
       ImportExpression: (node) => {
         checkImport(context, node.source);
+      },
+      /** @param {import("eslint").Rule.Node} node */
+      "TSExternalModuleReference > Literal": (node) => {
+        checkImport(context, node);
       },
       Identifier: (node) => {
         checkRaw(node, node.name);

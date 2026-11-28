@@ -3,12 +3,19 @@ import { globSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ESLint } from "eslint";
+import { sourceFiles } from "../../../../../scripts/eslint-storage-boundary.js";
 import { Connection } from "./connection.ts";
 import { transact, write } from "./db.ts";
 import { STORES } from "./schema.ts";
-import { expect, it } from "vite-plus/test";
+import { beforeAll, expect, it } from "vite-plus/test";
 
 const root = fileURLToPath(new URL("../../../../../", import.meta.url));
+const eslint = new ESLint({ cwd: root });
+const eslintTimeout = 30_000;
+
+beforeAll(async () => {
+  await eslint.calculateConfigForFile("apps/web/src/lib/boundary-probe.ts");
+}, eslintTimeout);
 
 const examples = [
   'import { runTransaction } from "./storage/db.ts";',
@@ -37,11 +44,74 @@ const examples = [
 ];
 
 it.each(examples)("rejects a raw storage entry in a product file (%s)", async (snippet) => {
-  const lint = new ESLint({ cwd: root });
-  const result = await lint.lintText(snippet, { filePath: "apps/web/src/lib/boundary-probe.ts" });
+  const result = await eslint.lintText(snippet, { filePath: "apps/web/src/lib/boundary-probe.ts" });
   expect(result[0]?.messages.some((message) => message.ruleId === "rime/storage-boundary")).toBe(
     true,
   );
+});
+
+it.each([
+  ["mjs", 'export { onSuccess } from "./storage/db.ts";'],
+  ["cjs", 'module.exports = require("./storage/db.ts");'],
+  ["mts", 'export { onSuccess } from "./storage/db.ts";'],
+  ["cts", 'import storage = require("./storage/db.ts"); export = storage;'],
+])("rejects an internal re-export through a .%s dependency", async (extension, intermediary) => {
+  const importer = await eslint.lintText(`import "./boundary-proxy.${extension}";`, {
+    filePath: "apps/web/src/lib/boundary-probe.ts",
+  });
+  expect(importer[0]?.messages).toEqual([]);
+  const dependency = await eslint.lintText(intermediary, {
+    filePath: `apps/web/src/lib/boundary-proxy.${extension}`,
+  });
+  expect(dependency[0]?.messages).toEqual([
+    expect.objectContaining({
+      ruleId: "rime/storage-boundary",
+      messageId: "internal",
+      severity: 2,
+    }),
+  ]);
+});
+
+it("rejects the entry to a transitive import outside src", async () => {
+  const result = await eslint.lintText('import "../../boundary-proxy.ts";', {
+    filePath: "apps/web/src/lib/boundary-probe.ts",
+  });
+  expect(result[0]?.messages).toEqual([
+    expect.objectContaining({ ruleId: "rime/storage-boundary", messageId: "outside", severity: 2 }),
+  ]);
+});
+
+it("rejects a directory entry whose package metadata could route outside src", async () => {
+  const result = await eslint.lintText('import "./boundary-proxy";', {
+    filePath: "apps/web/src/lib/boundary-probe.ts",
+  });
+  expect(result[0]?.messages).toEqual([
+    expect.objectContaining({ ruleId: "rime/storage-boundary", messageId: "outside", severity: 2 }),
+  ]);
+});
+
+it.each([
+  'import "/src/lib/storage/db.ts";',
+  'export * from "/src/lib/storage/connection-state.ts?raw";',
+])("rejects Vite-root-relative access to internal storage (%s)", async (source) => {
+  const result = await eslint.lintText(source, { filePath: "apps/web/src/lib/boundary-probe.ts" });
+  expect(result[0]?.messages).toEqual([
+    expect.objectContaining({
+      ruleId: "rime/storage-boundary",
+      messageId: "internal",
+      severity: 2,
+    }),
+  ]);
+});
+
+it("accepts a static import of the generated WASM binding", async () => {
+  const result = await eslint.lintText(
+    'import "../../../../../crates/rime-wasm/pkg/rime_wasm.js";',
+    {
+      filePath: "apps/web/src/lib/ui/runtime.ts",
+    },
+  );
+  expect(result[0]?.messages).toEqual([]);
 });
 
 const directives = [
@@ -54,8 +124,7 @@ const directives = [
 ] as const;
 
 it.each(directives)("rejects storage boundary suppression (%s)", async (snippet, rule) => {
-  const lint = new ESLint({ cwd: root });
-  const result = await lint.lintText(snippet, { filePath: "apps/web/src/lib/boundary-probe.ts" });
+  const result = await eslint.lintText(snippet, { filePath: "apps/web/src/lib/boundary-probe.ts" });
   expect(result[0]?.messages).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ ruleId: `eslint-comments/${rule}`, severity: 2 }),
@@ -66,8 +135,7 @@ it.each(directives)("rejects storage boundary suppression (%s)", async (snippet,
 it.each(["ui/runtime.ts", "account/recovery-runtime.ts"])(
   "accepts the generated WASM glob in %s",
   async (file) => {
-    const lint = new ESLint({ cwd: root });
-    const result = await lint.lintFiles(`apps/web/src/lib/${file}`);
+    const result = await eslint.lintFiles(`apps/web/src/lib/${file}`);
     expect(result[0]?.messages).toEqual([]);
   },
 );
@@ -116,28 +184,27 @@ async function inspectDirectives(lint: ESLint, file: string) {
 }
 
 it("keeps every configured product file free of boundary-disabling directives", async () => {
-  const lint = new ESLint({ cwd: root });
-  const files = globSync(["apps/web/src/**/*", "apps/kit/src/**/*", "packages/*/src/**/*"], {
-    cwd: root,
-  }).filter((file) => /\.(?:ts|js|svelte)$/u.test(file));
-  const audited = await Promise.all(files.map((file) => inspectDirectives(lint, file)));
+  const files = globSync(sourceFiles, { cwd: root });
+  const audited = await Promise.all(files.map((file) => inspectDirectives(eslint, file)));
   expect(audited.flat()).toEqual([]);
 });
 
-it("rejects internal imports and raw transaction access in a kit component", async () => {
-  const lint = new ESLint({ cwd: root });
-  const result = await lint.lintText(
-    '<script lang="ts">import { rawGet } from "../../../web/src/lib/storage/test-support.ts"; const source = window["indexedDB"];</script>',
-    { filePath: "apps/kit/src/routes/CreateKit.svelte" },
-  );
-  expect(
-    result[0]?.messages.filter((message) => message.ruleId === "rime/storage-boundary"),
-  ).toHaveLength(2);
-});
+it(
+  "rejects internal imports and raw transaction access in a kit component",
+  async () => {
+    const result = await eslint.lintText(
+      '<script lang="ts">import { rawGet } from "../../../web/src/lib/storage/test-support.ts"; const source = window["indexedDB"];</script>',
+      { filePath: "apps/kit/src/routes/CreateKit.svelte" },
+    );
+    expect(
+      result[0]?.messages.filter((message) => message.ruleId === "rime/storage-boundary"),
+    ).toHaveLength(2);
+  },
+  eslintTimeout,
+);
 
 it("accepts the service worker's public storage API", async () => {
-  const lint = new ESLint({ cwd: root });
-  const result = await lint.lintText(
+  const result = await eslint.lintText(
     'import { Connection } from "../lib/storage/index.ts"; export const db = new Connection();',
     { filePath: "apps/web/src/service-worker/boundary-probe.ts" },
   );

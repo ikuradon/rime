@@ -6,7 +6,12 @@ import { defineConfig } from "eslint/config";
 import globals from "globals";
 import ts from "typescript-eslint";
 
-import { sourceFiles, storageBoundary, testFiles } from "./scripts/eslint-storage-boundary.js";
+import {
+  scriptFiles,
+  sourceFiles,
+  storageBoundary,
+  testFiles,
+} from "./scripts/eslint-storage-boundary.js";
 
 export default defineConfig(
   {
@@ -125,7 +130,7 @@ export default defineConfig(
     },
   },
   {
-    files: ["apps/{web,kit}/src/**/*.{ts,js}", "packages/*/src/**/*.{ts,js}"],
+    files: scriptFiles,
     ignores: testFiles,
     languageOptions: { parser: ts.parser },
   },
