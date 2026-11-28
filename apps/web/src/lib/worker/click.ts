@@ -19,6 +19,19 @@ interface WindowLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
 }
 
+type RouteLookup = (client: WindowLike) => Promise<string | undefined>;
+
+async function observeRoute(lookup: RouteLookup | undefined, client: WindowLike, origin: string) {
+  try {
+    const href = await lookup?.(client);
+    if (href === undefined) return null;
+    const route = new URL(href);
+    return route.origin === origin ? route.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface ClientsLike {
   matchAll(options: { type: "window"; includeUncontrolled: true }): Promise<readonly WindowLike[]>;
   openWindow(url: string): Promise<unknown>;
@@ -42,7 +55,7 @@ export async function openNotificationTarget(
   }: {
     shared?: boolean;
     localTrace?: (event: LocalEvent, count?: number) => void;
-    currentRoute?: (client: WindowLike) => Promise<string | undefined>;
+    currentRoute?: RouteLookup;
     broadcast?: (clientId: string, message: ConfirmationClickMessage) => Promise<boolean>;
   } = {},
 ): Promise<void> {
@@ -90,17 +103,9 @@ export async function openNotificationTarget(
   const matches = (href: string): boolean => {
     return href.split("#")[0] === target.href || (shared && sameSharedConfirmation(href, target));
   };
-  const routes =
-    sharedConfirmation && currentRoute !== undefined
-      ? await Promise.all(
-          local.map((client) =>
-            currentRoute(client).then(
-              (href) => href ?? null,
-              () => null,
-            ),
-          ),
-        )
-      : local.map(({ url }) => url);
+  const routes = sharedConfirmation
+    ? await Promise.all(local.map((client) => observeRoute(currentRoute, client, origin)))
+    : local.map(({ url }) => url);
   const known = routes.findIndex((href) => href !== null && matches(href));
   const possible = local.findIndex(
     (client, index) => routes[index] === null && matches(client.url),
@@ -138,37 +143,46 @@ export async function openNotificationTarget(
       return false;
     }
   };
-  let atTarget = selected === known || selected === possible;
-  if (sharedConfirmation) {
-    const hint = { ...message, attempt: crypto.randomUUID() };
-    const sent = deliver(existing, hint);
-    const heard =
-      existing.id !== undefined && broadcast !== undefined
-        ? await broadcast(existing.id, hint)
-        : false;
-    if (focused || sent || heard || atTarget) {
-      trace("click-done");
-      return;
-    }
-  }
-
-  let recipient = existing;
-  if (!atTarget) {
+  const navigate = async (): Promise<WindowLike | null> => {
     trace("click-navigate");
     try {
       const navigated = await existing.navigate(target.href);
       if (navigated === null) trace("click-navigate-failed");
-      else {
-        recipient = navigated;
-        atTarget = true;
-        localTrace?.("click-navigate-ok");
-      }
+      else localTrace?.("click-navigate-ok");
+      return navigated;
     } catch {
       trace("click-navigate-failed");
-      // navigate が失敗しても、アプリ側の受信処理に任せる。
+      return null;
     }
+  };
+  if (sharedConfirmation) {
+    const hint = { ...message, attempt: crypto.randomUUID() };
+    const sent = deliver(existing, hint);
+    let heard = false;
+    try {
+      if (existing.id !== undefined && broadcast !== undefined)
+        heard = await broadcast(existing.id, hint);
+    } catch {
+      // A failed broadcast is handled like an unanswered one.
+    }
+    const route = routes[selected];
+    if (sent || heard || (selected === known && focused)) {
+      trace("click-done");
+    } else if (
+      route !== null &&
+      route !== undefined &&
+      selected !== known &&
+      (await observeRoute(currentRoute, existing, origin)) === route
+    ) {
+      trace((await navigate()) === null ? "click-failed" : "click-done");
+    } else {
+      // An unknown or changed route may now be displaying a form in the same document.
+      trace("click-failed");
+    }
+    return;
   }
-  // A shared confirmation already received both hints before falling back to navigation.
-  const sent = !sharedConfirmation && deliver(recipient, message);
-  trace(sent || atTarget || (await openTarget()) ? "click-done" : "click-failed");
+
+  const navigated = selected === known ? existing : await navigate();
+  const sent = deliver(navigated ?? existing, message);
+  trace(sent || navigated !== null || (await openTarget()) ? "click-done" : "click-failed");
 }

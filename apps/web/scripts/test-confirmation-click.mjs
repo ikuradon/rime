@@ -1,4 +1,5 @@
 // Run against a VITE_RIME_JOB_PROTOCOL=2 static build with Node 26 and Chromium.
+/* oxlint-disable eslint/max-lines -- Each failure mode shares the same browser and SW fixture. */
 /* oxlint-disable typescript/no-unsafe-argument, typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-member-access, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/restrict-plus-operands -- The web workspace has no Node or DevTools Protocol types. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -9,6 +10,10 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const root = resolvePath(process.argv[2] ?? "apps/web/build");
 const mode = process.argv[3];
+const allHintsFail = mode === "--all-hints-fail";
+const focusOnly = mode === "--focus-only";
+const routeTimeout = mode === "--route-timeout" || mode === "--broadcast-only" || allHintsFail;
+const directFails = mode === "--broadcast-only" || allHintsFail || focusOnly;
 const types = {
   ".js": "text/javascript",
   ".html": "text/html",
@@ -147,14 +152,15 @@ try {
   const confirmation = "/confirm?" + new URLSearchParams({ account, job });
   const current = confirmation + "&deadline=3000";
   const clicked = confirmation + "&deadline=2000";
+  const start = focusOnly ? "/diagnostics" : current;
   await evaluate(`(async () => {
     window.confirmationDocument = crypto.randomUUID();
     const { [${JSON.stringify(gotoExport)}]: goto } = await import(${JSON.stringify(gotoUrl)});
-    await goto(${JSON.stringify(current)});
+    await goto(${JSON.stringify(start)});
   })()`);
   const documentId = await evaluate("window.confirmationDocument");
   assert.ok(documentId, "goto kept the original document");
-  assert.equal(await evaluate("location.pathname + location.search"), current);
+  assert.equal(await evaluate("location.pathname + location.search"), start);
 
   const workerTarget = await wait(
     async () =>
@@ -171,16 +177,26 @@ try {
   );
   assert.deepEqual(clientUrls, [origin + "/"], "Chromium still reports the loaded document URL");
 
-  if (mode === "--route-timeout" || mode === "--broadcast-only") {
+  if (routeTimeout || focusOnly) {
     await evaluate(
       `(() => {
       const original = WindowClient.prototype.postMessage;
       WindowClient.prototype.postMessage = function (message, ...rest) {
-        if (message.type === "rime.confirm-route") return;
-        if (${mode === "--broadcast-only"} && message.type === "rime.navigate")
+        if (${routeTimeout} && message.type === "rime.confirm-route") return;
+        if (${directFails} && message.type === "rime.navigate")
           throw new Error("direct message unavailable");
         return original.call(this, message, ...rest);
       };
+      if (${allHintsFail || focusOnly}) {
+        const post = BroadcastChannel.prototype.postMessage;
+        BroadcastChannel.prototype.postMessage = function (message) {
+          if (message.type === "rime.confirm-wake") throw new Error("broadcast unavailable");
+          return post.call(this, message);
+        };
+        WindowClient.prototype.focus = function () {
+          return ${focusOnly} ? Promise.resolve(this) : Promise.reject(new Error("focus unavailable"));
+        };
+      }
     })()`,
       worker,
     );
@@ -208,8 +224,12 @@ try {
     );
   };
   await clickNotification();
-  assert.equal(await evaluate("location.pathname + location.search"), current);
-  assert.equal(await evaluate("window.confirmationDocument"), documentId);
+  assert.equal(
+    await evaluate("location.pathname + location.search"),
+    focusOnly ? clicked : current,
+  );
+  if (focusOnly) assert.equal(await evaluate("window.confirmationDocument"), undefined);
+  else assert.equal(await evaluate("window.confirmationDocument"), documentId);
   assert.equal(
     (await send("Target.getTargets")).targetInfos.filter(({ type }) => type === "page").length,
     1,
@@ -217,13 +237,29 @@ try {
   await send("Page.navigate", { url: origin + "/diagnostics" }, page);
   const trace = await wait(async () => {
     const content = await evaluate('document.querySelector("pre")?.textContent');
-    return content?.includes("click-page-received job=") ? content : null;
-  }, "the shared confirmation acknowledgment");
+    const expected = allHintsFail
+      ? "click-failed"
+      : focusOnly
+        ? "click-navigate-ok"
+        : "click-page-received job=";
+    return content?.includes(expected) ? content : null;
+  }, "the notification click outcome");
   assert.match(trace, /click-clients[^\n]* count=1/u);
-  assert.match(trace, /click-done/u);
-  assert.doesNotMatch(trace, /click-navigate|click-open/u);
+  assert.doesNotMatch(trace, /click-open/u);
+  if (allHintsFail) {
+    assert.match(trace, /click-focus-failed[\s\S]*click-message-failed[\s\S]*click-failed/u);
+    assert.doesNotMatch(trace, /click-navigate|click-done/u);
+  } else if (focusOnly) {
+    assert.match(
+      trace,
+      /click-focus-ok[\s\S]*click-message-failed[\s\S]*click-navigate-ok[\s\S]*click-done/u,
+    );
+  } else {
+    assert.match(trace, /click-done/u);
+    assert.doesNotMatch(trace, /click-navigate/u);
+  }
   // oxlint-disable-next-line eslint/no-console -- output the diagnostic evidence for the browser run
-  console.log("Same job via SvelteKit goto, different notice deadline:", trace);
+  console.log(mode ?? "same job via SvelteKit goto", trace);
   if (mode === "--route-timeout" || mode === "--broadcast-only") {
     await clickNotification();
     await wait(

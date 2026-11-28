@@ -1,7 +1,7 @@
 // oxlint-disable eslint/max-lines -- exercise the worker and page sides with the same browser fixture
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { openNotificationTarget, type ClientsLike } from "./click.ts";
-import { CONFIRM_ROUTE, confirmUrl } from "../ui/confirm-contract.ts";
+import { CONFIRM_ROUTE, CONFIRM_WAKE, confirmUrl } from "../ui/confirm-contract.ts";
 import { listenForConfirmationNavigation } from "../ui/confirm-navigation.ts";
 import { currentConfirmationRoute } from "./confirmation-window.ts";
 
@@ -172,7 +172,10 @@ it("reuses a shared client when focus fails but navigation succeeds", async () =
     messageFails: true,
   });
   const trace = vi.fn<(event: string) => void>();
-  await openNotificationTarget(env.api, origin, { url: path }, trace, sharedClick);
+  await openNotificationTarget(env.api, origin, { url: path }, trace, {
+    ...sharedClick,
+    currentRoute: () => Promise.resolve(`${origin}/devices`),
+  });
   expect(env.navigated).toEqual([`${origin}${path}`]);
   expect(env.opened).toEqual([]);
   expect(trace).toHaveBeenCalledWith("click-focus-failed");
@@ -293,23 +296,107 @@ it("uses a stale matching document only to select a window after the route looku
 });
 
 it.each([
-  { heard: false, expected: [`${origin}${path}`] },
-  { heard: true, expected: [] },
+  { heard: false, status: "click-failed" },
+  { heard: true, status: "click-done" },
 ])(
-  "falls back only when focus and both hints fail (broadcast received: $heard)",
-  async ({ heard, expected }) => {
-    const env = clients([`${origin}/devices`], undefined, {
+  "preserves the document after a route timeout and failed focus and direct hint (broadcast received: $heard)",
+  async ({ heard, status }) => {
+    vi.useFakeTimers();
+    const env = clients([`${origin}/`], `${origin}${confirmUrl(account, job, 3000)}`, {
       focusFails: true,
       messageFails: true,
+      navigateWorks: true,
       shared: true,
     });
-    await openNotificationTarget(env.api, origin, { url: path }, undefined, {
+    const trace = vi.fn<(event: string) => void>();
+    const localTrace = vi.fn<(event: string) => void>();
+    const broadcast = vi.fn<() => Promise<boolean>>(() => Promise.resolve(heard));
+    const click = openNotificationTarget(env.api, origin, { url: path }, trace, {
       ...sharedClick,
-      currentRoute: unknownRoute,
-      broadcast: () => Promise.resolve(heard),
+      localTrace,
+      currentRoute: currentConfirmationRoute,
+      broadcast,
     });
-    expect(env.navigated).toEqual(expected);
-    expect(env.opened).toEqual(expected);
+    await vi.advanceTimersByTimeAsync(250);
+    await click;
+    expect(env.navigated).toEqual([]);
+    expect(env.opened).toEqual([]);
+    expect(env.assigned).toEqual([]);
+    expect(trace).toHaveBeenCalledWith("click-focus-failed");
+    expect(localTrace).toHaveBeenCalledWith("click-message-failed");
+    expect(broadcast).toHaveBeenCalledOnce();
+    expect(trace).toHaveBeenLastCalledWith(status);
+    env.stop();
+  },
+);
+
+it("keeps a known other window and records completion only after the fallback navigation", async () => {
+  const href = `${origin}/diagnostics`;
+  const env = clients([`${origin}/`], href, { messageFails: true, shared: true });
+  const [client] = await env.api.matchAll();
+  // oxlint-disable-next-line vitest/no-conditional-in-test -- The fixture must provide the selected client.
+  if (client === undefined) throw new Error("missing test window");
+  const started = Promise.withResolvers<string>();
+  const moved = Promise.withResolvers<typeof client | null>();
+  const trace = vi.fn<(event: string) => void>();
+  const currentRoute = vi.fn<() => Promise<string>>(() => Promise.resolve(href));
+  const click = openNotificationTarget(
+    {
+      ...env.api,
+      matchAll: () =>
+        Promise.resolve([
+          {
+            ...client,
+            navigate: (target) => {
+              started.resolve(target);
+              return moved.promise;
+            },
+          },
+        ]),
+    },
+    origin,
+    { url: path },
+    trace,
+    {
+      ...sharedClick,
+      currentRoute,
+      broadcast: () => Promise.reject(new Error("broadcast unavailable")),
+    },
+  );
+  await expect(started.promise).resolves.toBe(`${origin}${path}`);
+  expect(env.focused).toEqual([`${origin}/`]);
+  expect(currentRoute).toHaveBeenCalledTimes(2);
+  expect(trace).not.toHaveBeenCalledWith("click-done");
+  moved.resolve(client);
+  await click;
+  expect(trace).toHaveBeenLastCalledWith("click-done");
+  expect(env.opened).toEqual([]);
+  env.stop();
+});
+
+it.each([
+  { second: () => Promise.resolve(`${origin}${confirmUrl(account, job, 3000)}`) },
+  { second: () => Promise.resolve(`${origin}/devices`) },
+  { second: unknownRoute },
+])(
+  "keeps the document if the fallback's route check changes or is unanswered (%#)",
+  async ({ second }) => {
+    const href = `${origin}/diagnostics`;
+    const env = clients([`${origin}/`], href, { messageFails: true, shared: true });
+    const trace = vi.fn<(event: string) => void>();
+    const currentRoute = vi
+      .fn<() => Promise<string | undefined>>()
+      .mockResolvedValueOnce(href)
+      .mockImplementationOnce(second);
+    await openNotificationTarget(env.api, origin, { url: path }, trace, {
+      ...sharedClick,
+      currentRoute,
+      broadcast: () => Promise.resolve(false),
+    });
+    expect(currentRoute).toHaveBeenCalledTimes(2);
+    expect(env.navigated).toEqual([]);
+    expect(env.opened).toEqual([]);
+    expect(trace).toHaveBeenLastCalledWith("click-failed");
     env.stop();
   },
 );
@@ -378,6 +465,100 @@ it("applies a shared navigation attempt once even when the page receives it twic
   expect(env.assigned).toEqual([`${origin}${path}`]);
   env.stop();
 });
+
+function wakePage() {
+  const events = new EventTarget();
+  vi.stubGlobal(
+    "BroadcastChannel",
+    class {
+      addEventListener(...args: Parameters<EventTarget["addEventListener"]>): void {
+        events.addEventListener(...args);
+      }
+      close(): void {}
+    },
+  );
+  const env = clients([], `${origin}/devices`, { shared: true });
+  const reply = Promise.withResolvers<MessagePort>();
+  const postMessage = vi.fn<(hint: unknown, ports: MessagePort[]) => void>((_, [port]) => {
+    if (port !== undefined) reply.resolve(port);
+  });
+  Object.assign(env.expected, { postMessage });
+  const wake = { type: CONFIRM_WAKE, attempt: "tap" };
+  const broadcast = (senderOrigin: string, trusted: boolean) => {
+    const event = new MessageEvent("message", { data: wake, origin: senderOrigin });
+    Object.defineProperty(event, "isTrusted", { value: trusted });
+    events.dispatchEvent(event);
+  };
+  return { ...env, wake, broadcast, reply, postMessage };
+}
+
+it("gets the notification target from the registered worker after a same-origin wake", async () => {
+  const env = wakePage();
+  env.broadcast(origin, true);
+  const reply = await env.reply.promise;
+  try {
+    expect(env.postMessage).toHaveBeenCalledExactlyOnceWith(env.wake, [reply]);
+    expect(env.assigned).toEqual([]);
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Private MessagePort.
+    reply.postMessage({ ...data, attempt: env.wake.attempt });
+    await vi.waitFor(() => {
+      expect(env.assigned).toEqual([`${origin}${path}`]);
+    });
+  } finally {
+    env.stop();
+    reply.close();
+  }
+});
+
+it.each([
+  { senderOrigin: origin, trusted: false },
+  { senderOrigin: "https://other.example", trusted: true },
+])(
+  "ignores an untrusted or foreign broadcast ($senderOrigin, trusted: $trusted)",
+  async ({ senderOrigin, trusted }) => {
+    const env = wakePage();
+    env.broadcast(senderOrigin, trusted);
+    await Promise.resolve();
+    expect(env.postMessage).not.toHaveBeenCalled();
+    expect(env.assigned).toEqual([]);
+    env.stop();
+  },
+);
+
+it.each([
+  { attempt: "other-tap", replaceController: () => {} },
+  {
+    attempt: "tap",
+    replaceController: ({ messages }: ReturnType<typeof wakePage>) => {
+      messages.controller = appWorker();
+    },
+  },
+])(
+  "ignores a reply for another attempt or from a replaced controller (%#)",
+  async ({ attempt, replaceController }) => {
+    const env = wakePage();
+    env.broadcast(origin, true);
+    const reply = await env.reply.promise;
+    try {
+      const closed = Promise.withResolvers<void>();
+      reply.addEventListener(
+        "close",
+        () => {
+          closed.resolve();
+        },
+        { once: true },
+      );
+      replaceController(env);
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Private MessagePort.
+      reply.postMessage({ ...data, attempt });
+      await closed.promise;
+      expect(env.assigned).toEqual([]);
+    } finally {
+      env.stop();
+      reply.close();
+    }
+  },
+);
 
 it.each([confirmUrl("c".repeat(64), job, 3000), confirmUrl(account, "c".repeat(64), 3000)])(
   "lets a shared page displaying another account or job navigate (%s)",
