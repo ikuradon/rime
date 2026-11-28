@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Types shared between the Rime WebApp and rime-server.",
+  "license": "(MIT OR Apache-2.0)",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"

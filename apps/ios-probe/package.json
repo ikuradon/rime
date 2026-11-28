@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Throwaway PWA that checks, on a real iPhone, what a Service Worker can do on a Web Push while the screen is locked. Test-only: never ship or reuse any of it.",
+  "license": "(MIT OR Apache-2.0)",
   "type": "module",
   "scripts": {
     "build": "vp build && vp build --config vite.sw.config.ts",

@@ -14,7 +14,7 @@ Rime の前提を iPhone の実機で確かめるための、**使い捨ての**
 | 3   | ロック中に、その値で BIP-340 署名を完了し、結果を `fetch` でサーバに返せるか。かかった時間                           | `sign-plain`、`sign-decrypted`、`result`  |
 | 4   | 結果をページに出し、サーバにもログとして残す（いつ送り、いつ届き、どの段階で失敗したか）                             | ページの Server log、`.data/log.jsonl`    |
 
-オーナーのメモでは、ロック中は「読めるが復号できない」。`read-encrypted` / `read-cryptokey` は通るのに `decrypt`
+事前の想定では、ロック中は「読めるが復号できない」。`read-encrypted` / `read-cryptokey` は通るのに `decrypt`
 だけ失敗する、という形で現れるはず。それを確かめる。
 
 ## 作ったもの
@@ -114,7 +114,7 @@ iOS で Web Push が使えるのは **iOS / iPadOS 16.4 以降**で、**ホー�
 | ngrok                           | 要（authtoken）                 | 無料枠で固定ドメインが 1 つ                 | 動くが、アカウントが要るうえ Funnel より利点がない。無料枠は初回アクセスに警告ページを挟む場合がある。                                      |
 | localtunnel                     | 不要                            | 変わる                                      | 不安定で、初回に確認ページを挟むため、PWA のインストールや SW に向かない。                                                                  |
 
-**推奨**: すでに Tailscale を使っている（この PC には入っている）なら **Tailscale Funnel**。URL が固定なので、
+**推奨**: すでに Tailscale を使っている（手元の PC に入っている）なら **Tailscale Funnel**。URL が固定なので、
 ロック試験を何度やり直してもホーム画面のアイコンと購読が生きる。アカウントを作りたくない・1 回だけ試したい
 なら **cloudflared の quick tunnel**。
 
@@ -198,7 +198,7 @@ URL は無効になる。
 | `sw-received` か `sw-stage` はあるが `result` が来ない                   | SW が起動したが、途中で止められた、または結果の `fetch` が失敗した。段階順で最後の `sw-stage` が、最後に観測できた段階（`received` だけが失われた場合も SW 起動済みとして扱う）。ページの Resend で再送を試す                                                  |
 | `fail`（`timed out after 8000 ms`）の段階                                | その段階が 8 秒で決着しなかった（ロック中に IndexedDB や WebCrypto が保留されるとこうなりうる）                                                                                                                                                                |
 | `result` で `idb-open` が `fail`                                         | ロック中は IndexedDB 自体が開けない                                                                                                                                                                                                                            |
-| `read-plain` が `ok`、`decrypt` が `fail`（`read-cryptokey` は `ok`）    | 「読めるが復号できない」。オーナーのメモと一致                                                                                                                                                                                                                 |
+| `read-plain` が `ok`、`decrypt` が `fail`（`read-cryptokey` は `ok`）    | 「読めるが復号できない」。事前の想定と一致                                                                                                                                                                                                                     |
 | すべて `ok`                                                              | ロック中でも平文・暗号化とも使える。`sign-*` の ms が署名にかかった時間                                                                                                                                                                                        |
 | `sentAt` から `result` までの差                                          | Push 送信から結果が届くまでの時間（どちらもサーバの時計なので端末との時計ずれの影響がない）                                                                                                                                                                    |
 
@@ -213,6 +213,11 @@ URL は無効になる。
 - rime-wasm / rime-core での署名（上記の通り noble で代用）。
 
 ## 注意
+
+- 実機でこの確認を行ったあとは、`push` コマンドで作った購読をサーバのデータごと消し、ローカルの `.data/` と
+  `packages/crypto-interop/.probe/`（NIP-46 の試験接続を使った場合は、そのクライアント鍵が入る）を消す。NIP-46 の接続を
+  試したなら、接続側（Rime の「クライアント」）でも失効させる。`.probe/` と `.data/` は `.gitignore` 済みだが、
+  `git stash -u` やフォルダのバックアップには含まれるので、失効前の状態を残さない。
 
 - テスト用の鍵（IndexedDB に置く秘密鍵、VAPID 鍵）は使い捨て。`.data/vapid.json` の VAPID 秘密鍵は、消せば
   次回に作り直される（購読は無効になるので、ページで購読し直す）。本番の鍵と混ぜない。
