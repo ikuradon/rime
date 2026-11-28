@@ -23,6 +23,7 @@ import {
 } from "./pairing-state.ts";
 import { checked, isBundle } from "./responses.ts";
 import { sameBytes } from "../storage/bytes.ts";
+import type { TrialGate } from "../storage/index.ts";
 export type { PairingIdentity } from "../storage/index.ts";
 import {
   wasmCall,
@@ -51,9 +52,18 @@ export interface RecipientOptions {
   guard?: () => Promise<void>;
   /** A retained A (architecture 4.5.3): only B is accepted. */
   pin?: PairingIdentity;
+  /**
+   * The open generation, for the writes of this enrollment (the share, the durable operations):
+   * each commits only while that generation is still the open one, checked in its own transaction.
+   */
+  gate?: TrialGate;
 }
 
 /** The retained A is gone for good (the server said so). B-only retry cannot go on (4.5.3). */
+function requestUrl(input: string | URL | Request): string {
+  return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+}
+
 export class RetainedLost extends Error {
   constructor() {
     super("retained_a_lost");
@@ -82,6 +92,7 @@ export class RecipientEnrollment {
   private session: (Opener & Partial<Pick<PairingSession, "invite">>) | undefined;
   private readonly until: RecipientOptions["until"];
   private readonly guard: RecipientOptions["guard"];
+  private readonly gate: TrialGate | undefined;
   private readonly opened = new Map<KeyPurpose, Opened>();
   private readonly requests: DurableRequests;
   private readonly activating = new Set<KeyPurpose>();
@@ -100,8 +111,19 @@ export class RecipientEnrollment {
     this.session = options.opener ?? wasmCall(() => wasm.PairingSession.create(key));
     this.until = options.until;
     this.guard = options.guard;
+    this.gate = options.gate;
     this.pin = options.pin;
-    this.requests = new DurableRequests(db, api);
+    // SAS: nothing is sent after this device's window, nor for an enrollment past its own expiry,
+    // whatever the delay since the last check (a durable operation, a re-signed retry).
+    const bound =
+      options.until === undefined
+        ? api
+        : api.withTransport((inner) => async (input, init) => {
+            this.assertSendable(new URL(requestUrl(input)).pathname, init?.method);
+            return inner(input, init);
+          });
+    this.api = bound;
+    this.requests = new DurableRequests(db, bound, options.gate);
   }
 
   /** SAS: D2 holds the verified handle; there is no QR invite and no secret to show. */
@@ -111,7 +133,7 @@ export class RecipientEnrollment {
     api: ApiClient,
     key: DeviceKey,
     handle: SasRecipient,
-    options: Pick<RecipientOptions, "until" | "guard" | "pin"> = {},
+    options: Pick<RecipientOptions, "until" | "guard" | "pin" | "gate"> = {},
   ): RecipientEnrollment {
     return new RecipientEnrollment(wasm, db, api, key, "browser", { ...options, opener: handle });
   }
@@ -123,7 +145,7 @@ export class RecipientEnrollment {
     api: ApiClient,
     key: DeviceKey,
     pin: PairingIdentity,
-    options: Pick<RecipientOptions, "guard"> = {},
+    options: Pick<RecipientOptions, "guard" | "gate"> = {},
   ): Promise<RecipientEnrollment> {
     const verified = await retainedPin(wasm, db, key, pin);
     const session = wasmCall(() => wasm.PairingSession.createWithPin(key, verified));
@@ -228,9 +250,27 @@ export class RecipientEnrollment {
     if (this.guard !== undefined) await this.guard();
   }
 
+  private assertSendable(path: string, method: string | undefined): void {
+    if (this.until?.expired() === true) throw new ApiFailure("enrollment_closed");
+    const id = /^\/v1\/enrollments\/([0-9a-f]{64})\/messages$/u.exec(path)?.[1];
+    if (method !== "POST" || id === undefined) return;
+    for (const { pending } of this.opened.values()) {
+      if (pending.enrollment_id === id && this.api.now() >= pending.expires_at) {
+        throw new ApiFailure("enrollment_closed");
+      }
+    }
+  }
+
   /** Synchronous: the invite session is there and this device's window has not closed. */
   private assertOpen(): void {
     if (!this.session || this.lapsed()) throw new ApiFailure("enrollment_closed");
+  }
+
+  private async retainedLost(): Promise<boolean> {
+    if (this.pin === undefined) return false;
+    const lost = (await retainedStatus(this.db, this.api, this.pin, this.gate)) === "lost";
+    if (this.guard !== undefined) await this.guard();
+    return lost;
   }
 
   /** SAS: before a step that writes or sends for an opened enrollment. QR keeps its old rules. */
@@ -248,7 +288,11 @@ export class RecipientEnrollment {
     if (this.opened.has(purpose)) return;
     const matching = enrollments.filter((entry) => entry.purpose === purpose);
     const pending = matching[0];
-    if (matching.length !== 1 || pending?.bundle_ready !== true) throw new ApiFailure("not_found");
+    if (matching.length !== 1 || pending?.bundle_ready !== true) {
+      // While B has not come, a retained A that is gone for good must still end this attempt.
+      if (this.pin && purpose === "signer" && (await this.retainedLost())) throw new RetainedLost();
+      throw new ApiFailure("not_found");
+    }
     // SAS: the enrollment's own expiry also closes opening, even inside our 15 minutes.
     if (this.until !== undefined && this.api.now() >= pending.expires_at) {
       throw new ApiFailure("enrollment_closed");
@@ -305,14 +349,15 @@ export class RecipientEnrollment {
     // A retained A must still be active right before B is confirmed (4.5.3). A definite loss
     // ends this B-only attempt; an unreachable server does not.
     if (this.pin && purpose === "signer") {
-      if ((await retainedStatus(this.db, this.api, this.pin)) === "lost") throw new RetainedLost();
+      if ((await retainedStatus(this.db, this.api, this.pin, this.gate)) === "lost")
+        throw new RetainedLost();
       await this.aliveFor(opened.pending);
     }
     await bindDeviceKeyToAccount(this.db, this.key.publicKey, identity.accountId);
     await this.aliveFor(opened.pending);
     await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
     await this.aliveFor(opened.pending);
-    const pairId = await this.confirm(purpose, createShareStore(this.db));
+    const pairId = await this.confirm(purpose, createShareStore(this.db, this.gate));
     const share = opened.result.share;
     try {
       await this.aliveFor(opened.pending);
@@ -350,6 +395,10 @@ export class RecipientEnrollment {
         store,
         () => this.aliveFor(opened.pending),
       );
+    } catch (error) {
+      // A refused write of a closed generation surfaces as a storage failure: report what it is.
+      await this.aliveFor(opened.pending);
+      throw error;
     } finally {
       binding.free();
       share.free();

@@ -7,6 +7,7 @@ import {
   readShare,
   type DbSource,
   type PairingIdentity,
+  type TrialGate,
 } from "../storage/index.ts";
 import { cancelEnrollment, type ActivePair } from "./initial.ts";
 import { devices } from "./devices.ts";
@@ -89,9 +90,10 @@ export async function retainedStatus(
   db: DbSource,
   api: ApiClient,
   pin: PairingIdentity,
+  gate?: TrialGate,
 ): Promise<"active" | "lost"> {
   try {
-    return (await probeUser(new DurableRequests(db, api), pin)) ? "active" : "lost";
+    return (await probeUser(new DurableRequests(db, api, gate), pin)) ? "active" : "lost";
   } catch (error) {
     // The server answered that this device may not ask: A is lost. Anything else is not an answer.
     if (error instanceof ApiFailure && error.code === "forbidden") return "lost";

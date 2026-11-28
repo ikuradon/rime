@@ -92,7 +92,9 @@ export async function startRecipientSas(ctx: SasStartContext): Promise<SasDriver
     throw error instanceof Error ? error : new ApiFailure("invalid_request");
   }
   const sid = commit2.sid;
-  const api = guardedApi(ctx.api, ctx.trial);
+  const api = guardedApi(ctx.api, ctx.trial, () => {
+    if (deadline.expired()) throw new ApiFailure("enrollment_closed");
+  });
   return driver(ctx, "d2", sid, attempt, commit2, new PairingRelay(api, sid), deadline, pin);
 }
 
@@ -113,10 +115,14 @@ export async function joinSourceSas(
   const deadline = new Deadline(COMPARISON_MS, ctx.clocks ?? systemClocks);
   await ctx.trial.begin("sas", sid);
   try {
-    const api = guardedApi(ctx.api, ctx.trial);
+    const api = guardedApi(ctx.api, ctx.trial, () => {
+      if (deadline.expired()) throw new ApiFailure("enrollment_closed");
+    });
     const relay = new PairingRelay(api, sid);
     const view = await readFirst(relay);
     await ctx.trial.guard();
+    // The first answer may come back after this device's 10 minutes: no commitment is made then.
+    if (deadline.expired()) throw new ApiFailure("enrollment_closed");
     if (ctx.api.now() >= view.expiresAt) throw new ApiFailure("not_found");
     const commit2 = view.messages.find((entry) => entry.role === "d2" && entry.kind === "commit2");
     if (commit2 === undefined) throw new ApiFailure("not_found");

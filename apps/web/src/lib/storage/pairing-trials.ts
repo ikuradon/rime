@@ -42,6 +42,21 @@ export class PairingStartError extends Error {
   }
 }
 
+/** Names one generation. A write that carries a gate commits only while that generation is open. */
+export interface TrialGate {
+  origin: string;
+  role: PairingRole;
+  generation: number;
+}
+
+/** The generation named by a gate is no longer the open one. Nothing was written. */
+export class GateClosedError extends Error {
+  constructor() {
+    super("pairing_gate_closed");
+    this.name = "GateClosedError";
+  }
+}
+
 export interface TrialRecord {
   generation: number;
   role: PairingRole;
@@ -226,6 +241,27 @@ function checkSids(value: unknown): string[] {
   return value;
 }
 
+/**
+ * Inside a readwrite transaction that includes the `meta` store: reads the trial row and calls
+ * `proceed` only if the gate's generation is still the open one. The check and the writes that
+ * follow share one transaction, so a close cannot come between them.
+ */
+export function withGate(
+  tx: IDBTransaction,
+  gate: TrialGate | undefined,
+  fail: (error: unknown) => void,
+  proceed: () => void,
+): void {
+  if (gate === undefined) {
+    proceed();
+    return;
+  }
+  onSuccess(tx.objectStore(STORES.meta).get(trialKey(gate.origin, gate.role)), (value) => {
+    if (isTrial(value) && value.open && value.generation === gate.generation) proceed();
+    else fail(new GateClosedError());
+  });
+}
+
 export function loadTrial(
   source: DbSource,
   origin: string,
@@ -345,13 +381,19 @@ function isStart(value: unknown): value is StartRecord {
 }
 
 /** Writes before the first start POST is sent. An existing record is kept as it is. */
-export function saveStartRecord(source: DbSource, record: StartRecord): Promise<void> {
+export function saveStartRecord(
+  source: DbSource,
+  record: StartRecord,
+  gate?: TrialGate,
+): Promise<void> {
   return commit(source, [STORES.meta], (tx, fail) => {
     const meta = tx.objectStore(STORES.meta);
     const key = startKey(record.origin, record.k2, record.generation, record.purpose);
-    onSuccess(meta.get(key), (value) => {
-      if (value === undefined) meta.put(record, key);
-      else if (!isStart(value)) fail(new Error("invalid start record"));
+    withGate(tx, gate, fail, () => {
+      onSuccess(meta.get(key), (value) => {
+        if (value === undefined) meta.put(record, key);
+        else if (!isStart(value)) fail(new Error("invalid start record"));
+      });
     });
   });
 }

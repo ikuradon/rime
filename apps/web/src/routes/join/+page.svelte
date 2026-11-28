@@ -15,7 +15,7 @@
     type SasJoining,
   } from "../../lib/ui/device-flow.ts";
   import { RetainedLost } from "../../lib/account/recipient.ts";
-  import { ENROLLMENT_MS } from "../../lib/pairing/deadline.ts";
+  import { Deadline, ENROLLMENT_MS } from "../../lib/pairing/deadline.ts";
   import type { SasView } from "../../lib/pairing/sas-driver.ts";
   import type { Trial } from "../../lib/pairing/trial.ts";
   import SasComparison from "../../lib/ui/components/SasComparison.svelte";
@@ -32,6 +32,10 @@
   let persistent = $state<boolean>();
   let attempt = $state.raw<RecipientEnrollment>();
   let stopped = false;
+  // 画面の寿命。終わると、開始の途中の試行も照合・送信・待機を止めてロックを手放す。
+  const lifetime = new AbortController();
+  // 登録の期限（単調時計と壁時計の早い方）。ポーリングとは独立に、1 秒ごとの刻みで見る。
+  let registration: Deadline | undefined;
   // 試行ごとに増やす。古い試行の非同期の応答が、新しい試行の画面や処理に入らないようにする。
   let epoch = 0;
   let trial: Trial | undefined;
@@ -68,7 +72,7 @@
     starting = true;
     error = "";
     try {
-      const joining = await startJoining(rt);
+      const joining = await startJoining(rt, lifetime.signal);
       if (joining === null) {
         error = "この端末はすでにアカウントに入っています。";
         return;
@@ -84,7 +88,8 @@
       invite = joining.invite;
       until = joining.inviteUntil;
       lapsed = false;
-      void poll(joining.attempt, rt, epoch, joining.inviteUntil + 5 * 60_000);
+      registration = new Deadline(ENROLLMENT_MS);
+      void poll(joining.attempt, rt, epoch);
     } catch (cause) {
       error = describeError(cause);
     } finally {
@@ -102,9 +107,13 @@
       // 世代の印を先に進める。最初の表示（コード作成中）は開始の途中で届く。
       epoch += 1;
       const mine = epoch;
-      const joining = await startSasJoining(rt, (view) => {
-        if (epoch === mine) sasView = view;
-      });
+      const joining = await startSasJoining(
+        rt,
+        (view) => {
+          if (epoch === mine) sasView = view;
+        },
+        lifetime.signal,
+      );
       if (joining === null) {
         error = "この端末はすでにアカウントに入っています。";
         return;
@@ -143,7 +152,8 @@
       error = describeError(cause);
       return;
     }
-    void poll(attempt, rt, mine, Date.now() + ENROLLMENT_MS);
+    registration = outcome.enrollment;
+    void poll(attempt, rt, mine);
   }
 
   /** 取消・切替。まず世代を閉じて表示と送受信を止め、旧登録の状態を片付けてから次を許す。 */
@@ -152,6 +162,7 @@
     const key = sas?.key ?? attempt?.key;
     const closing = trial;
     epoch += 1;
+    registration = undefined;
     invite = "";
     until = 0;
     lapsed = false;
@@ -193,37 +204,38 @@
     });
   }
 
-  async function poll(
-    current: RecipientEnrollment,
-    rt: Runtime,
-    mine: number,
-    endAt: number,
-  ): Promise<void> {
+  /** 登録の期限が来た。世代・ロック・開封のハンドルを手放し、旧登録を片付ける。 */
+  async function expireRegistration(): Promise<void> {
+    registration = undefined;
+    await closeCurrent("expired");
+    error = "時間内に追加が完了しませんでした。最初からやり直してください。";
+  }
+
+  async function poll(current: RecipientEnrollment, rt: Runtime, mine: number): Promise<void> {
+    const mineTrial = trial;
     /* oxlint-disable eslint/no-await-in-loop */
     for (;;) {
       if (stopped || epoch !== mine) return;
-      if (Date.now() > endAt) {
-        // 時間内に終わらなかった。世代・ロック・開封のハンドルを手放し、旧登録を片付ける。
-        await closeCurrent("expired");
-        error = "時間内に追加が完了しませんでした。最初からやり直してください。";
-        return;
-      }
       try {
         const result = await pollJoining(rt, current);
-        if (result !== null && epoch === mine) {
+        if (epoch !== mine) return;
+        if (result !== null) {
           persistent = result.persistent;
           // 登録できたので、招待（pairing_secret を含む文字列）はもう要らない。
           invite = "";
           await app.adopt(result.account, result.persistent);
           done = true;
-          await trial?.close("done").catch(ignore);
+          registration = undefined;
+          await mineTrial?.close("done").catch(ignore);
           return;
         }
         error = "";
       } catch (cause) {
+        // 切替・取消のあとに届いた古い試行の失敗は、新しい試行の画面にも世代にも触れない。
+        if (epoch !== mine) return;
         if (cause instanceof RetainedLost) {
           // 保持した A は失効した。B 専用の試行を閉じて未完の B を片付け、新しい試行へ戻す。
-          await retainedLost(rt, current);
+          await retainedLost(rt, current, mineTrial);
           return;
         }
         error = describeError(cause);
@@ -244,10 +256,14 @@
     sas = undefined;
     sasView = undefined;
     trial = undefined;
+    registration = undefined;
   }
 
-  async function retainedLost(rt: Runtime, current: RecipientEnrollment): Promise<void> {
-    const closing = trial;
+  async function retainedLost(
+    rt: Runtime,
+    current: RecipientEnrollment,
+    closing: Trial | undefined,
+  ): Promise<void> {
     const key = current.key;
     resetView();
     try {
@@ -262,6 +278,7 @@
   onMount(() => {
     const timer = setInterval(() => {
       now = Date.now();
+      if (registration?.expired() === true && !done) void expireRegistration();
     }, 1000);
     const unlisten = listenAccount(["enrollment"], () => {
       wakeUp?.();
@@ -269,6 +286,7 @@
     return () => {
       unlisten();
       stopped = true;
+      lifetime.abort();
       clearInterval(timer);
       attempt?.free();
       // 画面を離れるときも世代を閉じ、ロックの中で旧登録を片付けてから手放す。

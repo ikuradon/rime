@@ -33,6 +33,10 @@ import {
 } from "../storage/index.ts";
 import { openAccount, type Account } from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
+import { sleep } from "./time.ts";
+
+/** 閉じるときに、送信中の開始の結果を待つ上限。 */
+const INFLIGHT_WAIT_MS = 10_000;
 
 function trialEnv(rt: Runtime, origin: string): TrialEnv {
   return { db: rt.db, origin, locks: rt.locks };
@@ -65,39 +69,48 @@ async function resolveDeviceKey(rt: Runtime): Promise<{ key: DeviceKey; existed:
 
 /**
  * 招待（rime-pair:…）を作る。すでにアカウントに入っていれば null。
- * 排他ロックを先に取り、旧登録の片付けを済ませ、世代を進めてから QR セッションを作る（設計 4.5.2）。
+ * 排他ロックを先に取り、世代を進め、旧登録の片付けを済ませてから QR セッションを作る（設計 4.5.2）。
+ * `lifetime`（画面の寿命）が終わると、開始の途中でも照合・送信・待機が止まり、ロックを手放す。
  */
-export async function startJoining(rt: Runtime): Promise<Joining | null> {
+export async function startJoining(rt: Runtime, lifetime?: AbortSignal): Promise<Joining | null> {
   const trial = await Trial.acquire(trialEnv(rt, rt.origin), "d2");
+  trial.bindLifetime(lifetime);
+  let settled: DeviceKey | undefined;
   try {
     const { key, existed } = await resolveDeviceKey(rt);
+    settled = key;
     trial.bindKey(key.publicKey);
-    const plain = apiFor(rt, key);
-    await plain.server();
-    const prepared = await prepareRecipient(rt, plain, key, existed);
+    await trial.begin("qr");
+    const api = guardedApi(apiFor(rt, key), trial);
+    await api.server();
+    const prepared = await prepareRecipient(rt, api, key, existed);
     if (prepared === null) {
       await trial.close("already-active");
       return null;
     }
-    await trial.begin("qr");
-    const api = guardedApi(plain, trial);
-    const guard = () => trial.guard();
+    await trial.guard();
+    const options = { guard: () => trial.guard(), gate: trial.gate() };
     const attempt =
       prepared.pin === undefined
-        ? new RecipientEnrollment(rt.wasm, rt.db, api, key, "browser", { guard })
-        : await RecipientEnrollment.withPin(rt.wasm, rt.db, api, key, prepared.pin, { guard });
+        ? new RecipientEnrollment(rt.wasm, rt.db, api, key, "browser", options)
+        : await RecipientEnrollment.withPin(rt.wasm, rt.db, api, key, prepared.pin, options);
     trial.onClose(() => {
       attempt.free();
     });
     return { attempt, invite: attempt.invite(), inviteUntil: attempt.inviteUntil, trial };
   } catch (error) {
-    await trial.close("start-failed");
+    await trial
+      .close("start-failed", () =>
+        settled === undefined ? Promise.resolve() : settleRecipient(rt, settled),
+      )
+      .catch(() => {});
     throw error;
   }
 }
 
 /**
  * 旧登録の状態を調べて片付ける。すでに有効なら null。保持できる A があればその pin を返す。
+ * 取消のあとで pending を取り直し、放棄した登録が残っていれば開始を保留する（設計 4.5.3）。
  * サーバがこの鍵をまだ知らないとき（unauthorized/forbidden）は最初から。
  */
 async function prepareRecipient(
@@ -107,14 +120,33 @@ async function prepareRecipient(
   resuming: boolean,
 ): Promise<{ pin: PairingIdentity | undefined } | null> {
   if (!resuming) return { pin: undefined };
+  let pin: PairingIdentity | undefined;
   try {
     const state = await restartPairingState(rt.wasm, rt.db, api, key, true);
-    return state.status === "active" ? null : { pin: state.pin };
+    if (state.status === "active") return null;
+    pin = state.pin;
   } catch (error) {
-    if (error instanceof ApiFailure && ["unauthorized", "forbidden"].includes(error.code)) {
-      return { pin: undefined };
+    // サーバがこの鍵をまだ知らないときは最初から（ただし下の二度目の確認は行う）。
+    if (!(error instanceof ApiFailure && ["unauthorized", "forbidden"].includes(error.code))) {
+      throw error;
     }
-    throw error;
+  }
+  try {
+    // 取消のあとの二度目の確認。一度目の直後に旧登録の開始が成立していれば、ここで見つかる。
+    await assertNoStrays(api, pin);
+  } catch (error) {
+    if (!(error instanceof ApiFailure && ["unauthorized", "forbidden"].includes(error.code))) {
+      throw error;
+    }
+  }
+  return { pin };
+}
+
+/** 取消のあとで一覧を取り直し、放棄した登録（保持する A 以外）が残っていないことを確かめる。 */
+async function assertNoStrays(api: ApiClient, pin: PairingIdentity | undefined): Promise<void> {
+  const { enrollments } = await pendingEnrollments(api);
+  if (enrollments.some((entry) => pin === undefined || entry.purpose === "signer")) {
+    throw new ApiFailure("conflict");
   }
 }
 
@@ -131,15 +163,19 @@ class AlreadyActive extends Error {}
 
 /**
  * 「絵文字で照合する」（D2）。ロック → 鍵 → 試行枠の消費と sid の記録 → その後で通信（時計合わせ、
- * 旧登録の片付け）→ 秘密の生成、の順。null はすでに有効。
+ * 旧登録の片付け）→ 秘密の生成、の順。null はすでに有効。`lifetime` が終わると開始の途中でも止まる。
  */
 export async function startSasJoining(
   rt: Runtime,
   onView: (view: SasView) => void,
+  lifetime?: AbortSignal,
 ): Promise<SasJoining | null> {
   const trial = await Trial.acquire(trialEnv(rt, rt.origin), "d2");
+  trial.bindLifetime(lifetime);
+  let settled: DeviceKey | undefined;
   try {
     const { key, existed } = await resolveDeviceKey(rt);
+    settled = key;
     trial.bindKey(key.publicKey);
     const api = apiFor(rt, key);
     let kept: PairingIdentity | undefined;
@@ -150,8 +186,9 @@ export async function startSasJoining(
       trial,
       onView,
       afterRecord: async () => {
-        await api.server();
-        const prepared = await prepareRecipient(rt, api, key, existed);
+        const guarded = guardedApi(api, trial);
+        await guarded.server();
+        const prepared = await prepareRecipient(rt, guarded, key, existed);
         if (prepared === null) throw new AlreadyActive();
         kept = prepared.pin;
         return prepared.pin === undefined
@@ -165,7 +202,11 @@ export async function startSasJoining(
     driver.start();
     return { trial, driver, key, api: guardedApi(api, trial), pin: kept };
   } catch (error) {
-    await trial.close("start-failed");
+    await trial
+      .close("start-failed", () =>
+        settled === undefined ? Promise.resolve() : settleRecipient(rt, settled),
+      )
+      .catch(() => {});
     if (error instanceof AlreadyActive) return null;
     throw error;
   }
@@ -187,6 +228,7 @@ export function sasRecipient(
     {
       until: outcome.enrollment,
       guard: () => joining.trial.guard(),
+      gate: joining.trial.gate(),
       ...(joining.pin === undefined ? {} : { pin: joining.pin }),
     },
   );
@@ -217,12 +259,7 @@ async function settleRecipient(rt: Runtime, key: DeviceKey): Promise<void> {
   try {
     const state = await restartPairingState(rt.wasm, rt.db, api, key, true);
     if (state.status !== "pairing") return;
-    // 取消のあとで一覧を取り直し、放棄した登録が残っていないことを確かめる。
-    const { enrollments } = await pendingEnrollments(api);
-    const left = enrollments.filter(
-      (entry) => state.pin === undefined || entry.purpose === "signer",
-    );
-    if (left.length > 0) throw new ApiFailure("conflict");
+    await assertNoStrays(api, state.pin);
   } catch (error) {
     // サーバがまだこの鍵を知らなければ、片付ける登録もない。
     if (!(error instanceof ApiFailure && ["unauthorized", "forbidden"].includes(error.code))) {
@@ -297,6 +334,7 @@ export async function addDevice(
   inviteUri: string,
   name: string,
   kind: DeviceKind,
+  lifetime?: AbortSignal,
 ): Promise<AddedDevice> {
   const { rt, api, key, accountId, identity } = account;
   const source = storedSource(rt.wasm, rt.db, key, accountId, identity.anchor);
@@ -316,6 +354,7 @@ export async function addDevice(
   // 招待の検査を先に済ませる（検査に失敗する間は排他ロックも取らない）。
   const invite = pairingInvite(inviteUri, api.origin);
   const trial = await Trial.acquire(trialEnv(rt, api.origin), "d1", key.publicKey);
+  trial.bindLifetime(lifetime);
   try {
     await trial.begin("qr");
     const result = await offerToRecipient(
@@ -339,7 +378,11 @@ async function closeWithCleanup(
 ): Promise<void> {
   await trial.close(reason, async () => {
     // 送信中の開始があれば、その結果（遅れて届くチケット）を記録してから片付ける。
-    await inflight?.()?.catch(() => {});
+    // 待つ時間には上限がある。間に合わなかった開始は結果不明として残り、次の開始が待つ（4.5.3）。
+    const pending = inflight?.();
+    if (pending !== undefined) {
+      await Promise.race([pending.catch(() => undefined), sleep(INFLIGHT_WAIT_MS)]);
+    }
     if (recipientKey !== undefined) {
       await settleStarts({ api: account.api, db: account.rt.db }, recipientKey).catch(() => {});
     }
@@ -355,7 +398,6 @@ function added(
   return {
     recipientKey,
     async confirmed() {
-      if (result.kind === "complete") return true;
       const list = await devices(account.api);
       const device = list.devices.find((entry) => entry.device_key === result.recipientKey);
       if (device?.state !== "active") return false;
@@ -396,9 +438,11 @@ export async function startSasAdding(
   account: Account,
   sid: string,
   onView: (view: SasView) => void,
+  lifetime?: AbortSignal,
 ): Promise<SasAdding> {
   const { rt, api, key, accountId } = account;
   const trial = await Trial.acquire(trialEnv(rt, api.origin), "d1", key.publicKey);
+  trial.bindLifetime(lifetime);
   const driver = await joinSourceSas({ wasm: rt.wasm, api, key, trial, onView }, sid, accountId);
   trial.onClose(() => {
     driver.stop();

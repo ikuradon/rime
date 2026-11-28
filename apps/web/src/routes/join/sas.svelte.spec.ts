@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   startSasJoining: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   abandonJoining: vi.fn<(...args: unknown[]) => Promise<void>>(() => Promise.resolve()),
   sasRecipient: vi.fn<(...args: unknown[]) => unknown>(),
+  releaseRetained: vi.fn<(...args: unknown[]) => Promise<void>>(() => Promise.resolve()),
 }));
 
 class FakeBroadcast {
@@ -32,6 +33,7 @@ vi.mock("../../lib/ui/device-flow.ts", () => ({
   startSasJoining: (...args: unknown[]) => mocks.startSasJoining(...args),
   abandonJoining: (...args: unknown[]) => mocks.abandonJoining(...args),
   sasRecipient: (...args: unknown[]) => mocks.sasRecipient(...args),
+  releaseRetained: (...args: unknown[]) => mocks.releaseRetained(...args),
 }));
 
 const { default: Page } = await import("./+page.svelte");
@@ -164,24 +166,23 @@ test("H3: leaving the page while the SAS start is pending closes what the start 
   });
 });
 
-test("H3: a SAS enrollment that does not finish in time releases the generation and says so", async () => {
+test("R1: a registration deadline closes the attempt even while a poll never returns", async () => {
   const { driver, trial } = sasJoining(waiting);
-  const outcome = { ok: true, handle: {}, enrollment: { expired: () => false } };
+  let over = false;
+  const outcome = { ok: true, handle: {}, enrollment: { expired: () => over } };
   driver.result = () => Promise.resolve(outcome) as never;
   mocks.sasRecipient.mockReturnValue({
     free: vi.fn<() => void>(),
     key: { publicKey: "aa".repeat(32) },
   });
-  // the poll never completes, and the 15 minutes pass
-  const start = Date.now();
-  let skew = 0;
-  vi.spyOn(Date, "now").mockImplementation(() => start + skew);
-  mocks.pollJoining.mockImplementation(() => {
-    skew = 16 * 60 * 1000;
-    return Promise.resolve(null);
-  });
+  // the request hangs: the poll loop never gets to look at a clock
+  mocks.pollJoining.mockImplementation(() => new Promise<never>(() => undefined));
   render(Page);
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
+  await waitFor(() => {
+    expect(mocks.pollJoining).toHaveBeenCalled();
+  });
+  over = true;
   await waitFor(
     () => {
       expect(mocks.abandonJoining).toHaveBeenCalledWith(
@@ -191,7 +192,41 @@ test("H3: a SAS enrollment that does not finish in time releases the generation 
         "expired",
       );
     },
-    { timeout: 6000 },
+    { timeout: 4000 },
   );
   expect((await screen.findByRole("alert")).textContent).toContain("時間内に");
+});
+
+test("R2: a retained-A failure that arrives after a switch does not touch the new attempt", async () => {
+  const first = sasJoining(waiting);
+  const outcome = { ok: true, handle: {}, enrollment: { expired: () => false } };
+  first.driver.result = () => Promise.resolve(outcome) as never;
+  mocks.sasRecipient.mockReturnValue({
+    free: vi.fn<() => void>(),
+    key: { publicKey: "aa".repeat(32) },
+  });
+  const late = Promise.withResolvers<never>();
+  mocks.pollJoining.mockImplementation(() => late.promise);
+  render(Page);
+  await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
+  await waitFor(() => {
+    expect(mocks.pollJoining).toHaveBeenCalledTimes(1);
+  });
+  // the user cancels (and starts again) while the old poll still waits
+  await fireEvent.click(await screen.findByRole("button", { name: "中止する" }));
+  await waitFor(() => {
+    expect(mocks.abandonJoining).toHaveBeenCalledWith(
+      expect.anything(),
+      first.trial,
+      expect.anything(),
+      "cancelled",
+    );
+  });
+  const { RetainedLost } = await import("../../lib/account/recipient.ts");
+  late.reject(new RetainedLost());
+  await new Promise<void>((done) => {
+    setTimeout(done, 100);
+  });
+  expect(mocks.releaseRetained).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).toBeNull();
 });

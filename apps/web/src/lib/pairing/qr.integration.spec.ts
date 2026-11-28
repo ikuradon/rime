@@ -159,8 +159,9 @@ test.skipIf(!available)(
     const again = await Trial.acquire(owner.profile.env(), "d1", owner.key.publicKey);
     await again.begin("qr");
     // settles the finished records, then finds A and B active
-    await expect(qrOffer(owner, again, invite, watch.fetcher)).resolves.toEqual({
+    await expect(qrOffer(owner, again, invite, watch.fetcher)).resolves.toMatchObject({
       kind: "complete",
+      recipientKey: recipient.key.publicKey,
     });
     expect(enrollmentStarts(watch.seen)).toHaveLength(0);
     await again.close("done");

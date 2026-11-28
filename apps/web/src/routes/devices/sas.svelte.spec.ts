@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   addAfterSas: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   addDevice: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   views: [] as ((view: SasView) => void)[],
+  list: { devices: [] as unknown[], account_id: "aa".repeat(32) } as unknown,
 }));
 
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
@@ -20,7 +21,9 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
       api: { now: () => 2_000_000, origin: "https://rime.example" },
       key: { publicKey: "22".repeat(32) },
     },
-    list: { devices: [], account_id: "aa".repeat(32) },
+    get list() {
+      return mocks.list;
+    },
     publishedMembers: undefined,
     refreshDevices: () => Promise.resolve(),
     refresh: () => Promise.resolve(),
@@ -180,3 +183,47 @@ test("H3: leaving the page while the SAS start is pending closes what the start 
   });
   expect(d.stop).toHaveBeenCalled();
 });
+
+test("R5: 'added' is shown only once the device itself is confirmed, not when the list merely looks done", async () => {
+  // the list already has an active device and nobody enrolling: the old rule would say "done"
+  mocks.list = {
+    devices: [
+      {
+        device_key: "22".repeat(32),
+        name: "Mine",
+        kind: "browser",
+        state: "active",
+        created_at: 0,
+        pairs: [],
+      },
+    ],
+    account_id: "aa".repeat(32),
+  };
+  let confirmed = false;
+  const finish = vi.fn<() => Promise<void>>(() => Promise.resolve());
+  mocks.addDevice.mockResolvedValue({
+    recipientKey: "33".repeat(32),
+    confirmed: () => Promise.resolve(confirmed),
+    finish,
+    close: vi.fn<(reason: string) => Promise<void>>(() => Promise.resolve()),
+  });
+  render(Page);
+  await fireEvent.input(screen.getByLabelText("招待コード"), { target: { value: "rime-pair:x" } });
+  await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
+  await waitFor(() => {
+    expect(mocks.addDevice).toHaveBeenCalled();
+  });
+  await new Promise<void>((done) => {
+    setTimeout(done, 3600);
+  });
+  expect(finish).not.toHaveBeenCalled();
+  expect(screen.queryByText("端末が追加されました。")).toBeNull();
+  confirmed = true;
+  await waitFor(
+    () => {
+      expect(finish).toHaveBeenCalledTimes(1);
+    },
+    { timeout: 5000 },
+  );
+  expect(await screen.findByText("端末が追加されました。")).toBeTruthy();
+}, 20_000);

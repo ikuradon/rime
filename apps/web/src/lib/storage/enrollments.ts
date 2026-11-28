@@ -1,5 +1,6 @@
 import { assertBytes, assertHex32, copyBytes } from "./bytes.ts";
 import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { withGate, type TrialGate } from "./pairing-trials.ts";
 import { isEnrollmentRecord, row } from "./records.ts";
 import { STORES, type EnrollmentRecord } from "./schema.ts";
 
@@ -67,6 +68,7 @@ export async function saveEnrollmentSealed(
   source: DbSource,
   enrollmentId: string,
   sealed: { forServer: Uint8Array; envelope: Uint8Array },
+  gate?: TrialGate,
 ): Promise<EnrollmentRecord> {
   assertHex32(enrollmentId, "enrollment id");
   assertBytes(sealed.forServer, "forServer");
@@ -80,19 +82,21 @@ export async function saveEnrollmentSealed(
   };
   const stored = await transact<EnrollmentRecord>(
     source,
-    [STORES.enrollments],
+    gate === undefined ? [STORES.enrollments] : [STORES.enrollments, STORES.meta],
     "readwrite",
     fresh,
     (tx, done, fail) => {
       const store = tx.objectStore(STORES.enrollments);
-      onSuccess(store.get(enrollmentId), (value) => {
-        try {
-          const existing = row(value, isEnrollmentRecord, "enrollment");
-          if (existing === undefined) store.put(fresh, enrollmentId);
-          else done(existing);
-        } catch (error) {
-          fail(error);
-        }
+      withGate(tx, gate, fail, () => {
+        onSuccess(store.get(enrollmentId), (value) => {
+          try {
+            const existing = row(value, isEnrollmentRecord, "enrollment");
+            if (existing === undefined) store.put(fresh, enrollmentId);
+            else done(existing);
+          } catch (error) {
+            fail(error);
+          }
+        });
       });
     },
   );

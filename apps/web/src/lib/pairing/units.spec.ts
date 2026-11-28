@@ -154,6 +154,7 @@ test("the 4.5.3 table: fresh, B-only, complete, and the stops", () => {
   });
   expect(planOffer(listOf([{ pairs: [a, b], state: "active" }]), k2, [])).toEqual({
     kind: "complete",
+    pairIds: [a.pair_id, b.pair_id],
   });
   // an A the old generation's record does not name, or no record at all
   expect(() => planOffer(listOf([{ pairs: [a] }]), k2, [record("ff".repeat(32))])).toThrow(

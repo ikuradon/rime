@@ -1,5 +1,6 @@
 import { assertBytes, assertHex32, copyBytes, sameBytes } from "./bytes.ts";
 import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { withGate, type TrialGate } from "./pairing-trials.ts";
 import { isQuarantineRecord, isShareRecord, row } from "./records.ts";
 import {
   STORES,
@@ -59,33 +60,44 @@ export async function writeShare(
   source: DbSource,
   pairIdHex: string,
   bytes: Uint8Array,
+  gate?: TrialGate,
 ): Promise<void> {
   assertHex32(pairIdHex, "pairId");
   assertBytes(bytes, "share bytes");
   const own = copyBytes(bytes);
-  await commit(source, [STORES.shares], (tx, fail) => {
-    const store = tx.objectStore(STORES.shares);
-    onSuccess(store.get(pairIdHex), (value) => {
-      try {
-        const existing = row(value, isShareRecord, "share");
-        if (existing === undefined) {
-          const record: ShareRecord = { pairId: pairIdHex, bytes: own, writtenAt: Date.now() };
-          store.put(record, pairIdHex);
-        } else if (!sameBytes(existing.bytes, own)) {
-          fail(new ShareSlotOccupiedError());
-        }
-        // Same bytes: an idempotent retry; the commit still has to happen.
-      } catch (error) {
-        fail(error);
-      }
-    });
-  });
+  // With a gate, the generation check and the put are one transaction (it also reads `meta`).
+  await commit(
+    source,
+    gate === undefined ? [STORES.shares] : [STORES.shares, STORES.meta],
+    (tx, fail) => {
+      const store = tx.objectStore(STORES.shares);
+      withGate(tx, gate, fail, () => {
+        onSuccess(store.get(pairIdHex), (value) => {
+          try {
+            const existing = row(value, isShareRecord, "share");
+            if (existing === undefined) {
+              const record: ShareRecord = { pairId: pairIdHex, bytes: own, writtenAt: Date.now() };
+              store.put(record, pairIdHex);
+            } else if (!sameBytes(existing.bytes, own)) {
+              fail(new ShareSlotOccupiedError());
+            }
+            // Same bytes: an idempotent retry; the commit still has to happen.
+          } catch (error) {
+            fail(error);
+          }
+        });
+      });
+    },
+  );
 }
 
-/** The `JsShareStore` over IndexedDB, for `storeAndRespond`. */
-export function createShareStore(source: DbSource): JsShareStore {
+/**
+ * The `JsShareStore` over IndexedDB, for `storeAndRespond`. A gate binds every write to one open
+ * pairing generation: after it closes, the write is refused inside its own transaction.
+ */
+export function createShareStore(source: DbSource, gate?: TrialGate): JsShareStore {
   return {
-    write: (pairIdHex, bytes) => writeShare(source, pairIdHex, bytes),
+    write: (pairIdHex, bytes) => writeShare(source, pairIdHex, bytes, gate),
     read: (pairIdHex) => readShare(source, pairIdHex),
   };
 }

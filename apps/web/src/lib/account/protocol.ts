@@ -125,6 +125,8 @@ export class StorageCheck {
       enrollment,
       this.answer,
       async () => {
+        // The answer is made from a fresh read of the open generation, right before it writes.
+        if (guard !== undefined) await guard();
         const check = await respond(wasm, share, store, binding, decode(challenge.challenge));
         if (guard !== undefined) await guard();
         return { step: "storage_check", challenge_id: challenge.challenge_id, check };

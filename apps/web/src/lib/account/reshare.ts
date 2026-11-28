@@ -18,6 +18,7 @@ import {
   readShare,
   saveEnrollmentSealed,
   type DbSource,
+  type TrialGate,
 } from "../storage/index.ts";
 import { devices, knownSharesForReshare } from "./devices.ts";
 import { decode, encode, invalidReply, messages, start, text, utf8 } from "./protocol.ts";
@@ -115,6 +116,8 @@ export interface OfferOptions {
   /** Checks the trial's ownership and generation just before each step. */
   guard?: () => Promise<void>;
   hooks?: StartHooks;
+  /** The open generation: the durable operations and the sealed record commit only while it is. */
+  gate?: TrialGate;
 }
 
 export interface ReshareSource {
@@ -208,6 +211,7 @@ async function contribution(
   known: string[],
   retained: string | undefined,
   live: () => Promise<void>,
+  gate: TrialGate | undefined,
 ): Promise<EnrollmentMessage> {
   const id = ticket.enrollment_id;
   let saved = await loadEnrollment(db, id);
@@ -228,10 +232,12 @@ async function contribution(
       // Sealed in memory; only the server's part and the sealed box are written.
       const box = target.seal(result.forNewDevice, offer.anchor, retained);
       await live();
-      saved = await saveEnrollmentSealed(db, id, {
-        forServer: result.forServer,
-        envelope: utf8.encode(JSON.stringify(box)),
-      });
+      saved = await saveEnrollmentSealed(
+        db,
+        id,
+        { forServer: result.forServer, envelope: utf8.encode(JSON.stringify(box)) },
+        gate,
+      );
     } finally {
       result.free();
     }
@@ -313,7 +319,7 @@ export async function offerReshare(
   const list = await devices(api);
   const known = await knownSharesForReshare(db, list, source.accountId, purpose);
   const digest = wasmCall(() => wasm.knownSharesDigest(known));
-  const requests = new DurableRequests(db, api);
+  const requests = new DurableRequests(db, api, options.gate);
   const share = await source.share(purpose, list);
   try {
     await live();
@@ -349,6 +355,7 @@ export async function offerReshare(
       known,
       options.retainedUserPairId,
       live,
+      options.gate,
     );
     await live();
     const accepted = expectStep(

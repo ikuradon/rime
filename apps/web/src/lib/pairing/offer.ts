@@ -46,7 +46,8 @@ export class OfferStopped extends Error {
 export type Plan =
   | { kind: "fresh" }
   | { kind: "b-only"; retainedUserPairId: string }
-  | { kind: "complete" };
+  /** Both pairs are active; their IDs are what `confirmed` checks again later. */
+  | { kind: "complete"; pairIds: string[] };
 
 /** The "D1 が確認した状態" table of architecture 4.5.3. */
 export function planOffer(list: DeviceList, k2: string, records: readonly StartRecord[]): Plan {
@@ -57,7 +58,11 @@ export function planOffer(list: DeviceList, k2: string, records: readonly StartR
   if (live.some((pair) => pair.state === "pending")) throw new OfferStopped("pending");
   const a = live.filter((pair) => pair.purpose === "user");
   const b = live.filter((pair) => pair.purpose === "signer");
-  if (a.length === 1 && b.length === 1) return { kind: "complete" };
+  const [first] = a;
+  const [second] = b;
+  if (first !== undefined && second !== undefined && a.length === 1 && b.length === 1) {
+    return { kind: "complete", pairIds: [first.pair_id, second.pair_id] };
+  }
   if (a.length === 0 && b.length === 0) return { kind: "fresh" };
   const retained = a[0];
   if (a.length !== 1 || b.length > 0 || retained === undefined) {
@@ -160,7 +165,14 @@ export interface Offered {
   finish(): Promise<void>;
 }
 
-export type OfferResult = Offered | { kind: "complete" };
+/** The recipient was already complete when we looked; `confirmed` still checks again. */
+export interface AlreadyComplete {
+  kind: "complete";
+  recipientKey: string;
+  expectedPairIds: string[];
+}
+
+export type OfferResult = Offered | AlreadyComplete;
 
 export interface OfferRequest {
   target: OfferTarget;
@@ -188,11 +200,15 @@ export async function offerToRecipient(env: OfferEnv, request: OfferRequest): Pr
 async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult> {
   const { wasm, db, api, source, trial } = env;
   const k2 = request.target.deviceKey;
-  await settleStarts({ api, db, guard: () => trial.guard() }, k2);
+  // Reads and the cancels of old registrations stop with the generation.
+  const readApi = api.withSignal(trial.signal);
+  await settleStarts({ api: readApi, db, guard: () => trial.guard() }, k2);
   await trial.guard();
   const before = await listStartRecords(db, api.origin, k2);
-  const plan = planOffer(await devices(api), k2, before);
-  if (plan.kind === "complete") return { kind: "complete" };
+  const plan = planOffer(await devices(readApi), k2, before);
+  if (plan.kind === "complete") {
+    return { kind: "complete", recipientKey: k2, expectedPairIds: plan.pairIds };
+  }
   const purposes: KeyPurpose[] = plan.kind === "fresh" ? ["user", "signer"] : ["signer"];
   const generation = trial.generation;
   const record = (purpose: KeyPurpose, startOp: string): StartRecord => ({
@@ -209,7 +225,8 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
     pairId: null,
     resolved: false,
   });
-  const recording = recordingApi(env, k2, generation, request.until);
+  const windows = new Map<string, number>();
+  const recording = recordingApi(env, k2, generation, request.until, windows);
   const operations: Record<KeyPurpose, ReshareOperation> = {
     user: reshareOperation(),
     signer: reshareOperation(),
@@ -227,20 +244,23 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
       operations[purpose],
       {
         guard: () => trial.guard(),
+        gate: trial.gate(),
         ...(request.until === undefined ? {} : { until: request.until }),
         ...(plan.kind === "b-only" ? { retainedUserPairId: plan.retainedUserPairId } : {}),
         hooks: {
           beforeStart: async () => {
             // B only: the retained A must still be there right before B is started (4.5.3).
             if (plan.kind === "b-only") await retainedStillActive(api, k2, plan.retainedUserPairId);
-            await saveStartRecord(db, record(purpose, operations[purpose].startId));
+            await saveStartRecord(db, record(purpose, operations[purpose].startId), trial.gate());
           },
-          ticket: (enrollmentId, expiresAt) =>
-            updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
+          ticket: (enrollmentId, expiresAt) => {
+            windows.set(enrollmentId, expiresAt);
+            return updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
               ...value,
               enrollmentId,
               expiresAt,
-            })),
+            }));
+          },
           accepted: (pairId) =>
             updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
               ...value,
@@ -313,16 +333,32 @@ function recordingApi(
   k2: string,
   generation: number,
   until: OfferRequest["until"],
+  windows: ReadonlyMap<string, number>,
 ): ApiClient {
   const { db, api, trial } = env;
-  const check = async (): Promise<void> => {
-    await trial.guard();
+  // The device's window and the enrollment's own expiry are checked last, as the request leaves.
+  const timely = (path: string): void => {
     if (until?.expired() === true) throw new ApiFailure("enrollment_closed");
+    const id = /^\/v1\/enrollments\/([0-9a-f]{64})\/messages$/u.exec(path)?.[1];
+    const expiry = id === undefined ? undefined : windows.get(id);
+    if (expiry !== undefined && api.now() >= expiry) throw new ApiFailure("enrollment_closed");
+  };
+  const check = async (path: string): Promise<void> => {
+    await trial.guard();
+    timely(path);
   };
   return api.withTransport((inner) => async (input, init) => {
     const path = new URL(requestUrl(input)).pathname;
+    // A read stops with the generation; a start or contribution is never cut off in flight, so
+    // that a ticket that comes late can still be recorded and cancelled.
+    if (init?.method === undefined || init.method === "GET") {
+      return inner(input, {
+        ...init,
+        signal: AbortSignal.any([trial.signal, ...(init?.signal ? [init.signal] : [])]),
+      });
+    }
     if (init?.method === "POST" && (path === "/v1/enrollments" || ENROLLMENT_MESSAGES.test(path))) {
-      await check();
+      await check(path);
       if (path === "/v1/enrollments") {
         const ts = /ts=(\d+)/u.exec(new Headers(init.headers).get("authorization") ?? "")?.[1];
         const body: unknown =
@@ -339,7 +375,7 @@ function recordingApi(
           lastTs: Math.max(value.lastTs, Number(ts)),
         }));
         // The tab may have been closed while the ts was being made durable.
-        await check();
+        await check(path);
       }
     }
     return inner(input, init);

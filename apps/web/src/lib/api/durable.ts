@@ -1,5 +1,12 @@
 import type { EnrollmentMessage, StartEnrollmentRequest } from "@rime/api-types";
-import { completeOp, listOps, loadOp, saveOp, type DbSource } from "../storage/index.ts";
+import {
+  completeOp,
+  listOps,
+  loadOp,
+  saveOp,
+  type DbSource,
+  type TrialGate,
+} from "../storage/index.ts";
 import { sameBytes } from "../storage/bytes.ts";
 import { jsonBytes, type ApiClient } from "./client.ts";
 import { ApiFailure } from "./error.ts";
@@ -15,9 +22,11 @@ export type PublicOperation =
 
 /** Replays the saved bytes with fresh request authentication. */
 export class DurableRequests {
+  /** With a gate, saving a new operation commits only while that pairing generation is open. */
   constructor(
     private readonly source: DbSource,
     readonly client: ApiClient,
+    private readonly gate?: TrialGate,
   ) {}
 
   private operationKind(target: string): string {
@@ -33,7 +42,7 @@ export class DurableRequests {
     const kind = this.operationKind(target);
     const stored =
       (await loadOp(this.source, id)) ??
-      (await saveOp(this.source, id, { kind, detail: jsonBytes(await body()) }));
+      (await saveOp(this.source, id, { kind, detail: jsonBytes(await body()) }, this.gate));
     if (stored.kind !== kind || stored.detail === null) throw new ApiFailure("storage_failed");
     return retryPost(this.client, target, stored.detail);
   }
@@ -44,7 +53,7 @@ export class DurableRequests {
     try {
       const kind = this.operationKind(target);
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-      const stored = await saveOp(this.source, id, { kind, detail: digest });
+      const stored = await saveOp(this.source, id, { kind, detail: digest }, this.gate);
       if (stored.kind !== kind || stored.detail === null || !sameBytes(stored.detail, digest)) {
         throw new ApiFailure("conflict");
       }

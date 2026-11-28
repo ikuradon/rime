@@ -6,16 +6,22 @@ import {
   type DbSource,
   type PairingRole,
   type TrialMode,
+  type TrialGate,
   type TrialRecord,
 } from "../storage/index.ts";
 import { systemClocks, type Clocks } from "./deadline.ts";
 import { acquirePairingLock, type PairingLock } from "./lock.ts";
+
+/** The settling of an old registration may not hold the lock longer than this. */
+export const CLEANUP_LIMIT_MS = 20_000;
 
 export interface TrialEnv {
   db: DbSource;
   origin: string;
   locks?: Pick<LockManager, "request"> | undefined;
   clocks?: Clocks;
+  /** How long a cleanup may hold the lock (tests shorten it). */
+  cleanupLimitMs?: number;
 }
 
 /** The generation this tab owned is closed, replaced, or its lock is gone. */
@@ -36,6 +42,7 @@ export class Trial {
   private closing: Promise<void> | undefined;
   private readonly disposers: (() => void)[] = [];
   private readonly stop = new AbortController();
+  private cancelled: string | undefined;
 
   private constructor(
     private readonly env: TrialEnv,
@@ -71,24 +78,54 @@ export class Trial {
     return this.record?.startedAt;
   }
 
+  /** This generation's name, for writes that must commit only while it is open. */
+  gate(): TrialGate {
+    return { origin: this.env.origin, role: this.role, generation: this.generation };
+  }
+
+  /**
+   * Stops everything tied to this trial at once (guards fail, requests abort) without letting go
+   * of the lock: the owner still has to `close` it, with its cleanup. Used when the page's own
+   * lifetime ends while a start is still going on.
+   */
+  cancel(reason: string): void {
+    this.cancelled ??= reason;
+    this.stop.abort(new TrialClosed(reason));
+  }
+
+  /** Link this trial to a page's lifetime: its end cancels the trial. */
+  bindLifetime(lifetime: AbortSignal | undefined): void {
+    if (lifetime === undefined) return;
+    if (lifetime.aborted) this.cancel("page-closed");
+    else
+      lifetime.addEventListener(
+        "abort",
+        () => {
+          this.cancel("page-closed");
+        },
+        { once: true },
+      );
+  }
+
   /** Aborted as soon as the generation is closed. */
   get signal(): AbortSignal {
     return this.stop.signal;
   }
 
   get closed(): boolean {
-    return this.closing !== undefined;
+    return this.closing !== undefined || this.cancelled !== undefined;
   }
 
   /** Runs when the generation closes (free handles here). Runs at once if it already has. */
   onClose(dispose: () => void): void {
-    if (this.closed) dispose();
-    else this.disposers.push(dispose);
+    if (this.closing === undefined) {this.disposers.push(dispose);}
+    else {dispose();}
   }
 
   /** The single transaction that makes this a new generation. Spend happens inside it for SAS. */
   async begin(mode: TrialMode, sid?: string): Promise<TrialRecord> {
-    if (this.closed || this.record !== undefined || this.deviceKey === undefined) {
+    if (this.cancelled !== undefined) throw new TrialClosed(this.cancelled);
+    if (this.closing !== undefined || this.record !== undefined || this.deviceKey === undefined) {
       throw new TrialClosed("not-fresh");
     }
     const clocks = this.env.clocks ?? systemClocks;
@@ -110,9 +147,10 @@ export class Trial {
 
   /** Throws `TrialClosed` unless this tab still owns the current, open generation. */
   async guard(): Promise<void> {
+    if (this.cancelled !== undefined) throw new TrialClosed(this.cancelled);
     if (this.closed || this.record === undefined) throw new TrialClosed("closed");
     const stored = await loadTrial(this.env.db, this.env.origin, this.role);
-    if (this.closed) throw new TrialClosed("closed");
+    if (this.closed || this.cancelled !== undefined) throw new TrialClosed("closed");
     if (stored?.generation !== this.record.generation || !stored.open) {
       throw new TrialClosed("superseded");
     }
@@ -147,7 +185,9 @@ export class Trial {
         }
       }
       try {
-        if (cleanup !== undefined) await cleanup();
+        // Bounded: a cleanup that cannot finish must not keep the lock for ever. What it could not
+        // settle stays in the start records, and the next owner settles it under its own lock.
+        if (cleanup !== undefined) await boundedCleanup(cleanup, this.env.cleanupLimitMs);
       } catch (error) {
         failure = { error };
       } finally {
@@ -155,5 +195,20 @@ export class Trial {
       }
     }
     if (failure !== undefined) throw failure.error;
+  }
+}
+
+async function boundedCleanup(
+  cleanup: () => Promise<void>,
+  limitMs = CLEANUP_LIMIT_MS,
+): Promise<void> {
+  const limit = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    limit.reject(new Error("pairing_cleanup_timeout"));
+  }, limitMs);
+  try {
+    await Promise.race([cleanup(), limit.promise]);
+  } finally {
+    clearTimeout(timer);
   }
 }

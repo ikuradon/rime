@@ -173,6 +173,7 @@
         invite.trim(),
         name.trim() === "" ? "新しい端末" : name.trim(),
         kind,
+        pageLifetime.signal,
       );
       if (pageLifetime.signal.aborted) {
         // 追加を始める間に画面を離れた。返ってきた登録は、ここで取り消して手放す。
@@ -290,9 +291,14 @@
       // 世代の印を先に進める。最初の表示（コード待ち）は開始の途中で届く。
       epoch += 1;
       const mine = epoch;
-      const adding = await startSasAdding(account, code, (view) => {
-        if (epoch === mine) sasView = view;
-      });
+      const adding = await startSasAdding(
+        account,
+        code,
+        (view) => {
+          if (epoch === mine) sasView = view;
+        },
+        pageLifetime.signal,
+      );
       if (pageLifetime.signal.aborted || epoch !== mine) {
         // 開始を待つ間に画面を離れた（または切り替えた）。返ってきた試行はここで閉じる。
         adding.driver.stop();

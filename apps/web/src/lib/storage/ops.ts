@@ -1,5 +1,6 @@
 import { assertHex32, copyBytes } from "./bytes.ts";
 import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { withGate, type TrialGate } from "./pairing-trials.ts";
 import { isOpRecord, row } from "./records.ts";
 import { STORES, type OpRecord } from "./schema.ts";
 
@@ -16,6 +17,7 @@ export async function saveOp(
   source: DbSource,
   opId: string,
   info: { kind: string; detail?: Uint8Array | null },
+  gate?: TrialGate,
 ): Promise<OpRecord> {
   assertHex32(opId, "op id");
   const fresh: OpRecord = {
@@ -26,22 +28,24 @@ export async function saveOp(
   };
   const stored = await transact<OpRecord>(
     source,
-    [STORES.ops],
+    gate === undefined ? [STORES.ops] : [STORES.ops, STORES.meta],
     "readwrite",
     fresh,
     (tx, done, fail) => {
       const store = tx.objectStore(STORES.ops);
-      onSuccess(store.get(opId), (value) => {
-        try {
-          const existing = row(value, isOpRecord, "op");
-          if (existing === undefined) {
-            store.put(fresh, opId);
-          } else {
-            done(existing);
+      withGate(tx, gate, fail, () => {
+        onSuccess(store.get(opId), (value) => {
+          try {
+            const existing = row(value, isOpRecord, "op");
+            if (existing === undefined) {
+              store.put(fresh, opId);
+            } else {
+              done(existing);
+            }
+          } catch (error) {
+            fail(error);
           }
-        } catch (error) {
-          fail(error);
-        }
+        });
       });
     },
   );
