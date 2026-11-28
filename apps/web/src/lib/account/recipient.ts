@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines -- one recipient class owns both invite and SAS handoff paths
+// oxlint-disable eslint/max-lines, eslint/max-classes-per-file -- one recipient class owns the invite and SAS paths; RetainedLost is its error
 import type { KeyPurpose, PendingEnrollment } from "@rime/api-types";
 import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
 import {
@@ -19,7 +19,7 @@ import {
   pendingEnrollments,
   restartPairingState,
   retainedPin,
-  stillActive,
+  retainedStatus,
 } from "./pairing-state.ts";
 import { checked, isBundle } from "./responses.ts";
 import { sameBytes } from "../storage/bytes.ts";
@@ -51,6 +51,14 @@ export interface RecipientOptions {
   guard?: () => Promise<void>;
   /** A retained A (architecture 4.5.3): only B is accepted. */
   pin?: PairingIdentity;
+}
+
+/** The retained A is gone for good (the server said so). B-only retry cannot go on (4.5.3). */
+export class RetainedLost extends Error {
+  constructor() {
+    super("retained_a_lost");
+    this.name = "RetainedLost";
+  }
 }
 
 interface Opened {
@@ -173,14 +181,20 @@ export class RecipientEnrollment {
   private async openBundles(): Promise<PairingIdentity> {
     const tasks: readonly KeyPurpose[] = this.pin ? ["signer"] : purposes;
     if (!tasks.every((purpose) => this.opened.has(purpose))) {
-      if (!this.session || this.lapsed()) throw new ApiFailure("enrollment_closed");
-      if (this.guard !== undefined) await this.guard();
+      await this.alive();
       if (this.kind === "browser") await rememberDevice(this.db, this.key);
-      const { enrollments } = await pendingEnrollments(this.api);
+      const { enrollments } = await pendingEnrollments(this.api).catch((error: unknown) => {
+        // With a retained A this key is known to the server: "forbidden" means it was revoked.
+        if (this.pin && error instanceof ApiFailure && error.code === "forbidden") {
+          throw new RetainedLost();
+        }
+        throw error;
+      });
+      await this.alive();
       // Open in purpose order. One wasm session pins both boxes and the latest anchor.
       for (const purpose of tasks) {
         // oxlint-disable-next-line eslint/no-await-in-loop
-        await this.openBundle(this.session, purpose, enrollments);
+        await this.openBundle(purpose, enrollments);
       }
     }
     const signer = this.required("signer");
@@ -203,11 +217,27 @@ export class RecipientEnrollment {
     };
   }
 
-  private async openBundle(
-    session: Opener,
-    purpose: KeyPurpose,
-    enrollments: PendingEnrollment[],
-  ): Promise<void> {
+  /**
+   * Called before each step that acts: the generation is still ours, and (opening) this device's
+   * window has not closed. Throws `TrialClosed` or `enrollment_closed`.
+   */
+  private async alive(): Promise<void> {
+    if (!this.session || this.lapsed()) throw new ApiFailure("enrollment_closed");
+    if (this.guard !== undefined) await this.guard();
+  }
+
+  /** SAS: before a step that writes or sends for an opened enrollment. QR keeps its old rules. */
+  private async aliveFor(pending: PendingEnrollment): Promise<void> {
+    if (this.guard !== undefined) await this.guard();
+    if (
+      this.until !== undefined &&
+      (this.until.expired() || this.api.now() >= pending.expires_at)
+    ) {
+      throw new ApiFailure("enrollment_closed");
+    }
+  }
+
+  private async openBundle(purpose: KeyPurpose, enrollments: PendingEnrollment[]): Promise<void> {
     if (this.opened.has(purpose)) return;
     const matching = enrollments.filter((entry) => entry.purpose === purpose);
     const pending = matching[0];
@@ -216,7 +246,7 @@ export class RecipientEnrollment {
     if (this.until !== undefined && this.api.now() >= pending.expires_at) {
       throw new ApiFailure("enrollment_closed");
     }
-    if (this.guard !== undefined) await this.guard();
+    await this.alive();
     const generation = pending.kit_generation;
     if (
       this.kind === "browser"
@@ -230,6 +260,11 @@ export class RecipientEnrollment {
       await this.api.request("GET", `/v1/enrollments/${id}/new-device`),
       isBundle,
     );
+    // The answer may come back after the generation closed or the window ended: do not open it then.
+    await this.alive();
+    if (this.until !== undefined) await this.aliveFor(pending);
+    const session = this.session;
+    if (session === undefined) throw new ApiFailure("enrollment_closed");
     const result = wasmCall(() => session.openBundle(id, purpose, bundle), "invalid_response");
     if (
       this.pin &&
@@ -258,18 +293,22 @@ export class RecipientEnrollment {
   async confirmBrowser(purpose: KeyPurpose): Promise<string> {
     if (this.kind !== "browser") throw new ApiFailure("invalid_request");
     const identity = await this.prepare();
-    if (this.guard !== undefined) await this.guard();
-    if (this.lapsed()) throw new ApiFailure("enrollment_closed");
-    // A retained A must still be active right before B is confirmed (4.5.3).
-    if (this.pin && purpose === "signer" && !(await stillActive(this.db, this.api, this.pin))) {
-      throw new ApiFailure("enrollment_closed");
+    const opened = this.required(purpose);
+    await this.aliveFor(opened.pending);
+    // A retained A must still be active right before B is confirmed (4.5.3). A definite loss
+    // ends this B-only attempt; an unreachable server does not.
+    if (this.pin && purpose === "signer") {
+      if ((await retainedStatus(this.db, this.api, this.pin)) === "lost") throw new RetainedLost();
+      await this.aliveFor(opened.pending);
     }
     await bindDeviceKeyToAccount(this.db, this.key.publicKey, identity.accountId);
+    await this.aliveFor(opened.pending);
     await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
-    const opened = this.required(purpose);
+    await this.aliveFor(opened.pending);
     const pairId = await this.confirm(purpose, createShareStore(this.db));
     const share = opened.result.share;
     try {
+      await this.aliveFor(opened.pending);
       await appendKnownShare(this.db, identity.accountId, share.verifyingShare());
     } finally {
       share.free();
@@ -302,6 +341,7 @@ export class RecipientEnrollment {
         opened.pending.enrollment_id,
         { share, binding },
         store,
+        () => this.aliveFor(opened.pending),
       );
     } finally {
       binding.free();

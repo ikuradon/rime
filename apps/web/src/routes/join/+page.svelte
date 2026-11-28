@@ -8,11 +8,13 @@
   import {
     abandonJoining,
     pollJoining,
+    releaseRetained,
     sasRecipient,
     startJoining,
     startSasJoining,
     type SasJoining,
   } from "../../lib/ui/device-flow.ts";
+  import { RetainedLost } from "../../lib/account/recipient.ts";
   import { ENROLLMENT_MS } from "../../lib/pairing/deadline.ts";
   import type { SasView } from "../../lib/pairing/sas-driver.ts";
   import type { Trial } from "../../lib/pairing/trial.ts";
@@ -66,10 +68,14 @@
     starting = true;
     error = "";
     try {
-      const key = app.boot?.kind === "joining" ? app.boot.key : undefined;
-      const joining = await startJoining(rt, key);
+      const joining = await startJoining(rt);
       if (joining === null) {
         error = "この端末はすでにアカウントに入っています。";
+        return;
+      }
+      if (stopped) {
+        // 開始を待つ間に画面を離れた。返ってきた試行は、ここで閉じて旧登録を片付ける。
+        await abandonJoining(rt, joining.trial, joining.attempt.key, "page-closed").catch(ignore);
         return;
       }
       epoch += 1;
@@ -93,15 +99,24 @@
     starting = true;
     error = "";
     try {
-      const key = app.boot?.kind === "joining" ? app.boot.key : undefined;
       // 世代の印を先に進める。最初の表示（コード作成中）は開始の途中で届く。
       epoch += 1;
       const mine = epoch;
-      const joining = await startSasJoining(rt, key, (view) => {
+      const joining = await startSasJoining(rt, (view) => {
         if (epoch === mine) sasView = view;
       });
       if (joining === null) {
         error = "この端末はすでにアカウントに入っています。";
+        return;
+      }
+      if (stopped || epoch !== mine) {
+        // 開始を待つ間に画面を離れた（または切り替えた）。返ってきた試行はここで閉じる。
+        await abandonJoining(
+          rt,
+          joining.trial,
+          joining.key,
+          stopped ? "page-closed" : "switch",
+        ).catch(ignore);
         return;
       }
       sas = joining;
@@ -186,7 +201,13 @@
   ): Promise<void> {
     /* oxlint-disable eslint/no-await-in-loop */
     for (;;) {
-      if (stopped || epoch !== mine || Date.now() > endAt) return;
+      if (stopped || epoch !== mine) return;
+      if (Date.now() > endAt) {
+        // 時間内に終わらなかった。世代・ロック・開封のハンドルを手放し、旧登録を片付ける。
+        await closeCurrent("expired");
+        error = "時間内に追加が完了しませんでした。最初からやり直してください。";
+        return;
+      }
       try {
         const result = await pollJoining(rt, current);
         if (result !== null && epoch === mine) {
@@ -200,11 +221,42 @@
         }
         error = "";
       } catch (cause) {
+        if (cause instanceof RetainedLost) {
+          // 保持した A は失効した。B 専用の試行を閉じて未完の B を片付け、新しい試行へ戻す。
+          await retainedLost(rt, current);
+          return;
+        }
         error = describeError(cause);
       }
       await pause();
     }
     /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  /** 画面と試行の状態を、最初の選択に戻す。 */
+  function resetView(): void {
+    epoch += 1;
+    invite = "";
+    until = 0;
+    lapsed = false;
+    attempt?.free();
+    attempt = undefined;
+    sas = undefined;
+    sasView = undefined;
+    trial = undefined;
+  }
+
+  async function retainedLost(rt: Runtime, current: RecipientEnrollment): Promise<void> {
+    const closing = trial;
+    const key = current.key;
+    resetView();
+    try {
+      await releaseRetained(rt, closing, key);
+    } catch (cause) {
+      error = describeError(cause);
+      return;
+    }
+    error = describeError(new RetainedLost());
   }
 
   onMount(() => {
@@ -219,8 +271,12 @@
       stopped = true;
       clearInterval(timer);
       attempt?.free();
-      // タブを閉じるときも世代を閉じて、ロックを手放す（旧登録は次の開始が片付ける）。
-      void trial?.close("page-closed");
+      // 画面を離れるときも世代を閉じ、ロックの中で旧登録を片付けてから手放す。
+      const rt = app.rt;
+      const key = sas?.key ?? attempt?.key;
+      if (rt !== undefined && key !== undefined)
+        void abandonJoining(rt, trial, key, "page-closed").catch(ignore);
+      else void trial?.close("page-closed");
     };
   });
 </script>

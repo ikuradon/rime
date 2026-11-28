@@ -14,6 +14,7 @@
   import {
     addAfterSas,
     addDevice,
+    closeAdding,
     startSasAdding,
     type AddedDevice,
     type SasAdding,
@@ -60,7 +61,16 @@
   onDestroy(() => {
     pageLifetime.abort();
     epoch += 1;
-    void sasAdding?.trial.close("page-closed");
+    // 画面を離れるときも世代を閉じ、ロックの中で既知の登録を取り消してから手放す。
+    const account = app.account;
+    if (sasAdding !== undefined) {
+      sasAdding.driver.stop();
+      if (account === undefined) {
+        void sasAdding.trial.close("page-closed");
+      } else {
+        void closeAdding(account, sasAdding, "page-closed").catch(ignore);
+      }
+    }
     void currentAdd?.close("page-closed").catch(ignore);
   });
 
@@ -164,6 +174,11 @@
         name.trim() === "" ? "新しい端末" : name.trim(),
         kind,
       );
+      if (pageLifetime.signal.aborted) {
+        // 追加を始める間に画面を離れた。返ってきた登録は、ここで取り消して手放す。
+        await job.close("page-closed").catch(ignore);
+        return;
+      }
       invite = "";
       name = "";
       if (kitKey === null) {
@@ -231,8 +246,10 @@
       await sleep(3000);
       if (epoch !== mine) return;
       await app.refresh();
-      const before = app.list?.devices.filter((d) => d.state === "active").length ?? 0;
-      if (before > 0 && app.list?.devices.every((d) => d.state !== "enrolling")) {
+      // 対象の端末の A/B が有効になったことを、新鮮な一覧で確かめてから完了にする。
+      const confirmed = await job.confirmed().catch(() => false);
+      if (epoch !== mine) return;
+      if (confirmed) {
         await job.finish().catch(ignore);
         if (currentAdd === job) currentAdd = undefined;
         await app.refreshMembership().catch(ignore);
@@ -276,6 +293,16 @@
       const adding = await startSasAdding(account, code, (view) => {
         if (epoch === mine) sasView = view;
       });
+      if (pageLifetime.signal.aborted || epoch !== mine) {
+        // 開始を待つ間に画面を離れた（または切り替えた）。返ってきた試行はここで閉じる。
+        adding.driver.stop();
+        await closeAdding(
+          account,
+          adding,
+          pageLifetime.signal.aborted ? "page-closed" : "switch",
+        ).catch(ignore);
+        return;
+      }
       sasAdding = adding;
       sid = "";
       void settleSas(adding, mine);
@@ -291,7 +318,7 @@
     const outcome = await adding.driver.result();
     if (epoch !== mine || account === undefined) return;
     if (!outcome.ok) {
-      await adding.trial.close(outcome.reason);
+      await closeAdding(account, adding, outcome.reason).catch(ignore);
       return;
     }
     try {
@@ -307,7 +334,7 @@
       void settle(job, mine);
     } catch (cause) {
       error = describeError(cause);
-      await adding.trial.close("add-failed");
+      await closeAdding(account, adding, "add-failed").catch(ignore);
       sasAdding = undefined;
       sasView = undefined;
     }
@@ -315,10 +342,14 @@
 
   async function cancelSas(reason: string): Promise<void> {
     const adding = sasAdding;
+    const account = app.account;
     epoch += 1;
     sasAdding = undefined;
     sasView = undefined;
-    await adding?.trial.close(reason);
+    if (adding === undefined) return;
+    adding.driver.stop();
+    if (account === undefined) await adding.trial.close(reason);
+    else await closeAdding(account, adding, reason).catch(ignore);
   }
 
   function revoke(device: DeviceInfo): Promise<void> {

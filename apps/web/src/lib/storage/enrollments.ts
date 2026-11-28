@@ -59,6 +59,47 @@ export async function saveEnrollmentContribution(
 }
 
 /**
+ * Saves D1's contribution in its sendable form: the server's part and the box that is already
+ * sealed for the new device. The plaintext of the box (secret share material) is never stored.
+ * The first writer wins, as for `saveEnrollmentContribution`.
+ */
+export async function saveEnrollmentSealed(
+  source: DbSource,
+  enrollmentId: string,
+  sealed: { forServer: Uint8Array; envelope: Uint8Array },
+): Promise<EnrollmentRecord> {
+  assertHex32(enrollmentId, "enrollment id");
+  assertBytes(sealed.forServer, "forServer");
+  assertBytes(sealed.envelope, "envelope");
+  const fresh: EnrollmentRecord = {
+    enrollmentId,
+    forServer: copyBytes(sealed.forServer),
+    forNewDevice: new Uint8Array(0),
+    envelope: copyBytes(sealed.envelope),
+    createdAt: Date.now(),
+  };
+  const stored = await transact<EnrollmentRecord>(
+    source,
+    [STORES.enrollments],
+    "readwrite",
+    fresh,
+    (tx, done, fail) => {
+      const store = tx.objectStore(STORES.enrollments);
+      onSuccess(store.get(enrollmentId), (value) => {
+        try {
+          const existing = row(value, isEnrollmentRecord, "enrollment");
+          if (existing === undefined) store.put(fresh, enrollmentId);
+          else done(existing);
+        } catch (error) {
+          fail(error);
+        }
+      });
+    },
+  );
+  return clone(stored);
+}
+
+/**
  * Saves the sealed bundle for the new device and returns the stored envelope
  * (the first one saved; a retry re-sends it unchanged).
  */

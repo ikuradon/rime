@@ -7,7 +7,7 @@ export {
   pendingEnrollments,
   restartPairingState,
   retainedPin,
-  stillActive,
+  retainedStatus,
 } from "./pairing-state.ts";
 export * from "./recipient.ts";
 export * from "./reshare.ts";

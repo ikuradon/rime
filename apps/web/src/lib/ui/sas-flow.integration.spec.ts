@@ -38,7 +38,7 @@ test.skipIf(!available)(
     const second = await browser(server);
     const views: { d1?: SasView; d2?: SasView } = {};
     const joining = required(
-      await startSasJoining(second, undefined, (view) => {
+      await startSasJoining(second, (view) => {
         views.d2 = view;
       }),
       "a SAS joining",
@@ -75,12 +75,12 @@ test.skipIf(!available)(
   async () => {
     const rt = await browser(server);
     const first = required(await startJoining(rt), "a QR attempt");
-    await expect(startSasJoining(rt, undefined, () => {})).rejects.toMatchObject({
+    await expect(startSasJoining(rt, () => {})).rejects.toMatchObject({
       reason: "busy",
     });
     // switching: close the first generation, then the other mode may start
     await first.trial?.close("switch");
-    const sas = required(await startSasJoining(rt, undefined, () => {}), "SAS after QR");
+    const sas = required(await startSasJoining(rt, () => {}), "SAS after QR");
     await sas.trial.close("cancelled");
     sas.driver.stop();
   },

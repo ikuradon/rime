@@ -66,9 +66,18 @@ export class StorageCheck {
     enrollment: string,
     { share, binding }: EnrollmentMaterial,
     store: JsShareStore,
+    guard?: () => Promise<void>,
   ): Promise<string> {
     try {
-      const active = await this.answerChallenge(wasm, requests, enrollment, share, binding, store);
+      const active = await this.answerChallenge(
+        wasm,
+        requests,
+        enrollment,
+        share,
+        binding,
+        store,
+        guard,
+      );
       if (active.pair_id !== share.pairId) invalidReply();
       await this.clear(requests);
       return share.pairId;
@@ -89,8 +98,10 @@ export class StorageCheck {
     share: EnrollmentMaterial["share"],
     binding: EnrollmentMaterial["binding"],
     store: JsShareStore,
+    guard: (() => Promise<void>) | undefined,
   ): Promise<Extract<EnrollmentReply, { step: "active" }>> {
     if (await requests.has(this.answer)) {
+      if (guard !== undefined) await guard();
       return message(requests, enrollment, this.answer, invalidReply, "active");
     }
     const challenge = checked(
@@ -107,15 +118,17 @@ export class StorageCheck {
     );
     if (challenge.step === "active") return challenge;
     if (challenge.step !== "storage_challenge") invalidReply();
+    // The challenge may arrive after the generation closed: nothing is written or posted then.
+    if (guard !== undefined) await guard();
     return message(
       requests,
       enrollment,
       this.answer,
-      async () => ({
-        step: "storage_check",
-        challenge_id: challenge.challenge_id,
-        check: await respond(wasm, share, store, binding, decode(challenge.challenge)),
-      }),
+      async () => {
+        const check = await respond(wasm, share, store, binding, decode(challenge.challenge));
+        if (guard !== undefined) await guard();
+        return { step: "storage_check", challenge_id: challenge.challenge_id, check };
+      },
       "active",
     );
   }

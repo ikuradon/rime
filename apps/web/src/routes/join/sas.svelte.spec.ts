@@ -55,7 +55,7 @@ function sasJoining(initial: SasView) {
     result: () => new Promise<never>(() => {}),
   };
   const trial = { close: vi.fn<(reason: string) => Promise<void>>(() => Promise.resolve()) };
-  mocks.startSasJoining.mockImplementation((_rt, _key, onView) => {
+  mocks.startSasJoining.mockImplementation((_rt, onView) => {
     (onView as (view: SasView) => void)(initial);
     return Promise.resolve({ trial, driver, key: { publicKey: "aa".repeat(32) }, pin: undefined });
   });
@@ -140,4 +140,58 @@ test("an ended attempt shows its reason and can be started again", async () => {
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
   expect((await screen.findByRole("alert")).textContent).toContain("相手の端末で中止されました");
   expect(screen.getByRole("button", { name: "もう一度やり直す" })).toBeTruthy();
+});
+
+test("H3: leaving the page while the SAS start is pending closes what the start returns", async () => {
+  const gate = Promise.withResolvers<unknown>();
+  mocks.startSasJoining.mockImplementation(() => gate.promise);
+  const view = render(Page);
+  await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
+  await waitFor(() => {
+    expect(mocks.startSasJoining).toHaveBeenCalled();
+  });
+  view.unmount();
+  const trial = { close: vi.fn<(reason: string) => Promise<void>>(() => Promise.resolve()) };
+  const key = { publicKey: "aa".repeat(32) };
+  gate.resolve({
+    trial,
+    driver: { stop: vi.fn<() => void>(), result: () => new Promise<never>(() => {}) },
+    key,
+    pin: undefined,
+  });
+  await waitFor(() => {
+    expect(mocks.abandonJoining).toHaveBeenCalledWith(expect.anything(), trial, key, "page-closed");
+  });
+});
+
+test("H3: a SAS enrollment that does not finish in time releases the generation and says so", async () => {
+  const { driver, trial } = sasJoining(waiting);
+  const outcome = { ok: true, handle: {}, enrollment: { expired: () => false } };
+  driver.result = () => Promise.resolve(outcome) as never;
+  mocks.sasRecipient.mockReturnValue({
+    free: vi.fn<() => void>(),
+    key: { publicKey: "aa".repeat(32) },
+  });
+  // the poll never completes, and the 15 minutes pass
+  const start = Date.now();
+  let skew = 0;
+  vi.spyOn(Date, "now").mockImplementation(() => start + skew);
+  mocks.pollJoining.mockImplementation(() => {
+    skew = 16 * 60 * 1000;
+    return Promise.resolve(null);
+  });
+  render(Page);
+  await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
+  await waitFor(
+    () => {
+      expect(mocks.abandonJoining).toHaveBeenCalledWith(
+        expect.anything(),
+        trial,
+        expect.anything(),
+        "expired",
+      );
+    },
+    { timeout: 6000 },
+  );
+  expect((await screen.findByRole("alert")).textContent).toContain("時間内に");
 });

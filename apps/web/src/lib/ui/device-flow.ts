@@ -1,10 +1,13 @@
-// oxlint-disable eslint/max-lines -- both pairing roles and both modes meet in one flow module
+// oxlint-disable eslint/max-lines, import/max-dependencies -- both pairing roles and both modes meet in one flow module
 import type { DeviceKind } from "@rime/api-types";
 import {
+  devices,
   finishReshare,
   inviteTarget,
   offerDevice,
+  openCurrentDevice,
   pairingInvite,
+  pendingEnrollments,
   RecipientEnrollment,
   rememberDevice,
   reshareOperation,
@@ -19,9 +22,15 @@ import {
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { offerToRecipient, settleStarts, type OfferResult } from "../pairing/offer.ts";
 import type { SasDriver, SasOutcome, SasView } from "../pairing/sas-driver.ts";
+import { guardedApi } from "../pairing/guarded-api.ts";
 import { joinSourceSas, startRecipientSas } from "../pairing/sas-start.ts";
 import { Trial, type TrialEnv } from "../pairing/trial.ts";
-import { loadPairingIdentity, type PairingIdentity } from "../storage/index.ts";
+import {
+  clearPairingIdentity,
+  loadCurrentDeviceKey,
+  loadPairingIdentity,
+  type PairingIdentity,
+} from "../storage/index.ts";
 import { openAccount, type Account } from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
 
@@ -40,30 +49,43 @@ export interface Joining {
 }
 
 /**
- * 招待（rime-pair:…）を作る。すでにアカウントに入っていれば null。
- * 排他ロックと世代を先に取り、旧登録の片付けを済ませてから QR セッションを作る（設計 4.5.2）。
+ * 排他ロックを取ってから、この端末の鍵を決める。すでに保存された現行の鍵があればそれを使い、
+ * なければ作って保存する。ロックを取れなかったタブは、鍵を読みも書きもしない（設計 4.5.2）。
  */
-export async function startJoining(rt: Runtime, key?: DeviceKey): Promise<Joining | null> {
-  const deviceKey = key ?? rt.wasm.DeviceKey.generate();
-  if (key === undefined) await rememberDevice(rt.db, deviceKey);
-  const api = apiFor(rt, deviceKey);
-  await api.server();
-  const trial = await Trial.acquire(trialEnv(rt, api.origin), "d2", deviceKey.publicKey);
+async function resolveDeviceKey(rt: Runtime): Promise<{ key: DeviceKey; existed: boolean }> {
+  const stored = await loadCurrentDeviceKey(rt.db);
+  if (stored !== null) {
+    stored.bytes.fill(0);
+    return { key: await openCurrentDevice(rt.wasm, rt.db), existed: true };
+  }
+  const key = rt.wasm.DeviceKey.generate();
+  await rememberDevice(rt.db, key);
+  return { key, existed: false };
+}
+
+/**
+ * 招待（rime-pair:…）を作る。すでにアカウントに入っていれば null。
+ * 排他ロックを先に取り、旧登録の片付けを済ませ、世代を進めてから QR セッションを作る（設計 4.5.2）。
+ */
+export async function startJoining(rt: Runtime): Promise<Joining | null> {
+  const trial = await Trial.acquire(trialEnv(rt, rt.origin), "d2");
   try {
-    const prepared = await prepareRecipient(rt, api, deviceKey, key !== undefined);
+    const { key, existed } = await resolveDeviceKey(rt);
+    trial.bindKey(key.publicKey);
+    const plain = apiFor(rt, key);
+    await plain.server();
+    const prepared = await prepareRecipient(rt, plain, key, existed);
     if (prepared === null) {
       await trial.close("already-active");
       return null;
     }
     await trial.begin("qr");
+    const api = guardedApi(plain, trial);
+    const guard = () => trial.guard();
     const attempt =
       prepared.pin === undefined
-        ? new RecipientEnrollment(rt.wasm, rt.db, api, deviceKey, "browser", {
-            guard: () => trial.guard(),
-          })
-        : await RecipientEnrollment.withPin(rt.wasm, rt.db, api, deviceKey, prepared.pin, {
-            guard: () => trial.guard(),
-          });
+        ? new RecipientEnrollment(rt.wasm, rt.db, api, key, "browser", { guard })
+        : await RecipientEnrollment.withPin(rt.wasm, rt.db, api, key, prepared.pin, { guard });
     trial.onClose(() => {
       attempt.free();
     });
@@ -104,42 +126,47 @@ export interface SasJoining {
   pin: PairingIdentity | undefined;
 }
 
-/** 「絵文字で照合する」（D2）。sid は記録と試行枠の消費のあとで作られる。null はすでに有効。 */
+/** この端末はすでにアカウントに入っている。 */
+class AlreadyActive extends Error {}
+
+/**
+ * 「絵文字で照合する」（D2）。ロック → 鍵 → 試行枠の消費と sid の記録 → その後で通信（時計合わせ、
+ * 旧登録の片付け）→ 秘密の生成、の順。null はすでに有効。
+ */
 export async function startSasJoining(
   rt: Runtime,
-  key: DeviceKey | undefined,
   onView: (view: SasView) => void,
 ): Promise<SasJoining | null> {
-  const deviceKey = key ?? rt.wasm.DeviceKey.generate();
-  if (key === undefined) await rememberDevice(rt.db, deviceKey);
-  const api = apiFor(rt, deviceKey);
-  await api.server();
-  const trial = await Trial.acquire(trialEnv(rt, api.origin), "d2", deviceKey.publicKey);
+  const trial = await Trial.acquire(trialEnv(rt, rt.origin), "d2");
   try {
-    const prepared = await prepareRecipient(rt, api, deviceKey, key !== undefined);
-    if (prepared === null) {
-      await trial.close("already-active");
-      return null;
-    }
-    const pin =
-      prepared.pin === undefined
-        ? undefined
-        : await retainedPin(rt.wasm, rt.db, deviceKey, prepared.pin);
+    const { key, existed } = await resolveDeviceKey(rt);
+    trial.bindKey(key.publicKey);
+    const api = apiFor(rt, key);
+    let kept: PairingIdentity | undefined;
     const driver = await startRecipientSas({
       wasm: rt.wasm,
       api,
-      key: deviceKey,
+      key,
       trial,
       onView,
-      ...(pin === undefined ? {} : { pin }),
+      afterRecord: async () => {
+        await api.server();
+        const prepared = await prepareRecipient(rt, api, key, existed);
+        if (prepared === null) throw new AlreadyActive();
+        kept = prepared.pin;
+        return prepared.pin === undefined
+          ? undefined
+          : retainedPin(rt.wasm, rt.db, key, prepared.pin);
+      },
     });
     trial.onClose(() => {
       driver.stop();
     });
     driver.start();
-    return { trial, driver, key: deviceKey, api, pin: prepared.pin };
+    return { trial, driver, key, api: guardedApi(api, trial), pin: kept };
   } catch (error) {
     await trial.close("start-failed");
+    if (error instanceof AlreadyActive) return null;
     throw error;
   }
 }
@@ -170,8 +197,9 @@ export function sasRecipient(
 }
 
 /**
- * D2 の切替・取消。まず世代を閉じ（送受信と表示が止まる）、そのあと自鍵の状態を照会して、
- * 放棄した pending の登録を取り消す。保持中の A は残す（設計 4.5.3）。
+ * D2 の切替・取消・時間切れ。まず世代を閉じ（送受信と表示が止まる）、ロックを持ったまま自鍵の状態を
+ * 照会して放棄した pending の登録を取り消し、閉じたことを確かめてからロックを手放す。
+ * 保持中の A は残す（設計 4.5.3）。
  */
 export async function abandonJoining(
   rt: Runtime,
@@ -179,16 +207,51 @@ export async function abandonJoining(
   key: DeviceKey,
   reason: string,
 ): Promise<void> {
-  await trial?.close(reason);
+  const cleanup = (): Promise<void> => settleRecipient(rt, key);
+  if (trial === undefined) await cleanup();
+  else await trial.close(reason, cleanup);
+}
+
+async function settleRecipient(rt: Runtime, key: DeviceKey): Promise<void> {
   const api = apiFor(rt, key);
   try {
-    await restartPairingState(rt.wasm, rt.db, api, key, true);
+    const state = await restartPairingState(rt.wasm, rt.db, api, key, true);
+    if (state.status !== "pairing") return;
+    // 取消のあとで一覧を取り直し、放棄した登録が残っていないことを確かめる。
+    const { enrollments } = await pendingEnrollments(api);
+    const left = enrollments.filter(
+      (entry) => state.pin === undefined || entry.purpose === "signer",
+    );
+    if (left.length > 0) throw new ApiFailure("conflict");
   } catch (error) {
     // サーバがまだこの鍵を知らなければ、片付ける登録もない。
     if (!(error instanceof ApiFailure && ["unauthorized", "forbidden"].includes(error.code))) {
       throw error;
     }
   }
+}
+
+/**
+ * 保持した A が失効したとき（設計 4.5.3）: 試行を閉じて未完の B を片付け、失効した pin を外す。
+ * 端末の鍵そのものが失効していれば、新しい鍵を作って現行にする（新規 A/B から始められる）。
+ */
+export async function releaseRetained(
+  rt: Runtime,
+  trial: Trial | undefined,
+  key: DeviceKey,
+): Promise<void> {
+  const cleanup = async (): Promise<void> => {
+    await settleRecipient(rt, key).catch(() => {});
+    await clearPairingIdentity(rt.db, rt.origin, key.publicKey);
+    const api = apiFor(rt, key);
+    const revoked = await devices(api).then(
+      () => false,
+      (error: unknown) => error instanceof ApiFailure && error.code === "forbidden",
+    );
+    if (revoked) await rememberDevice(rt.db, rt.wasm.DeviceKey.generate());
+  };
+  if (trial === undefined) await cleanup();
+  else await trial.close("retained-lost", cleanup);
 }
 
 /** 既存の端末が追加を終えたか確かめる。まだなら null（呼び出し側が間をおいて繰り返す）。 */
@@ -215,9 +278,16 @@ export async function pollJoining(
 // ---- 既存の端末から追加する（D1） ----
 
 export interface AddedDevice {
+  /** 追加した相手の端末の鍵。 */
+  recipientKey: string;
+  /**
+   * 新鮮な一覧で、対象の端末が有効で、この追加が期待する A/B の組がすべて有効かを確かめる。
+   * 画面は、これが true になってから「追加されました」と出す。
+   */
+  confirmed(): Promise<boolean>;
   /** 相手が有効になったあとの後片付け。試行の所有権も手放す。 */
   finish(): Promise<void>;
-  /** 途中で手放すとき（時間切れ・取消）。 */
+  /** 途中で手放すとき（時間切れ・取消・離脱）。世代を閉じ、ロックの中で既知の登録を取り消す。 */
   close(reason: string): Promise<void>;
 }
 
@@ -234,6 +304,8 @@ export async function addDevice(
     const operations = { user: reshareOperation(), signer: reshareOperation() };
     const pairs = await offerDevice(rt.wasm, rt.db, api, source, inviteUri, name, kind, operations);
     return {
+      recipientKey: pairingInvite(inviteUri, api.origin).device_key,
+      confirmed: () => Promise.resolve(true),
       async finish() {
         await finishReshare(rt.db, api, pairs.user.enrollmentId, operations.user);
         await finishReshare(rt.db, api, pairs.signer.enrollmentId, operations.signer);
@@ -250,15 +322,55 @@ export async function addDevice(
       { wasm: rt.wasm, db: rt.db, api, source, trial },
       { target: inviteTarget(rt.wasm, key, invite), name },
     );
-    return added(account, trial, result);
+    return added(account, trial, result, invite.device_key);
   } catch (error) {
-    await trial.close("add-failed");
+    await closeWithCleanup(account, trial, "add-failed", invite.device_key);
     throw error;
   }
 }
 
-function added(account: Account, trial: Trial, result: OfferResult): AddedDevice {
+/** 世代を閉じ、ロックを持ったまま、この K2 の既知の登録 ID を取り消してから手放す。 */
+async function closeWithCleanup(
+  account: Account,
+  trial: Trial,
+  reason: string,
+  recipientKey: string | undefined,
+  inflight?: () => Promise<unknown> | undefined,
+): Promise<void> {
+  await trial.close(reason, async () => {
+    // 送信中の開始があれば、その結果（遅れて届くチケット）を記録してから片付ける。
+    await inflight?.()?.catch(() => {});
+    if (recipientKey !== undefined) {
+      await settleStarts({ api: account.api, db: account.rt.db }, recipientKey).catch(() => {});
+    }
+  });
+}
+
+function added(
+  account: Account,
+  trial: Trial,
+  result: OfferResult,
+  recipientKey: string,
+): AddedDevice {
   return {
+    recipientKey,
+    async confirmed() {
+      if (result.kind === "complete") return true;
+      const list = await devices(account.api);
+      const device = list.devices.find((entry) => entry.device_key === result.recipientKey);
+      if (device?.state !== "active") return false;
+      const active = new Set(
+        device.pairs.filter((pair) => pair.state === "active").map((pair) => pair.pair_id),
+      );
+      const purposes = new Set(
+        device.pairs.filter((pair) => pair.state === "active").map((pair) => pair.purpose),
+      );
+      return (
+        purposes.has("user") &&
+        purposes.has("signer") &&
+        result.expectedPairIds.every((id) => active.has(id))
+      );
+    },
     async finish() {
       try {
         if (result.kind === "started") await result.finish();
@@ -266,21 +378,17 @@ function added(account: Account, trial: Trial, result: OfferResult): AddedDevice
         await trial.close("done");
       }
     },
-    /** 世代を閉じてから、既知の登録 ID を取り消す。結果が不明な開始は次の開始が待つ（4.5.3）。 */
-    async close(reason) {
-      await trial.close(reason);
-      if (result.kind === "started") {
-        await settleStarts({ api: account.api, db: account.rt.db }, result.recipientKey).catch(
-          () => {},
-        );
-      }
-    },
+    close: (reason) => closeWithCleanup(account, trial, reason, recipientKey),
   };
 }
 
 export interface SasAdding {
   trial: Trial;
   driver: SasDriver;
+  /** 照合が成立したあとの、相手の端末の鍵。 */
+  recipientKey?: string;
+  /** 登録の開始が進行中ならその Promise（閉じるときに結果を待ってから片付ける）。 */
+  offering?: Promise<unknown>;
 }
 
 /** 「絵文字で照合する」（D1）。入力した sid の記録と試行枠の消費が、通信より先。 */
@@ -299,7 +407,7 @@ export async function startSasAdding(
   return { trial, driver };
 }
 
-/** 照合が済んだら、固定された相手の鍵と account だけに A/B（または B だけ）を始める。 */
+/** 照合が成立した相手に A/B（または B だけ）を始める。固定された K2・account_id にだけ封をする。 */
 export async function addAfterSas(
   account: Account,
   adding: SasAdding,
@@ -308,16 +416,31 @@ export async function addAfterSas(
 ): Promise<AddedDevice> {
   const { rt, api, key, accountId, identity } = account;
   const source = storedSource(rt.wasm, rt.db, key, accountId, identity.anchor);
-  const result = await offerToRecipient(
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- D1 の finish は SasSource を返す
+  const handle = outcome.handle as SasSource;
+  adding.recipientKey = handle.recipientKey;
+  // 使い終えた（または閉じた）試行のハンドルは解放する。
+  adding.trial.onClose(() => {
+    handle.free();
+  });
+  const offering = offerToRecipient(
     { wasm: rt.wasm, db: rt.db, api, source, trial: adding.trial },
-    {
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- D1 の finish は SasSource を返す
-      target: sasTarget(outcome.handle as SasSource),
-      name,
-      until: outcome.enrollment,
-    },
+    { target: sasTarget(handle), name, until: outcome.enrollment },
   );
-  return added(account, adding.trial, result);
+  adding.offering = offering;
+  const result = await offering;
+  return added(account, adding.trial, result, handle.recipientKey);
+}
+
+/** 照合中・登録中の取消。世代を閉じ、既知の登録を取り消してからロックを手放す。 */
+export function closeAdding(account: Account, adding: SasAdding, reason: string): Promise<void> {
+  return closeWithCleanup(
+    account,
+    adding.trial,
+    reason,
+    adding.recipientKey,
+    () => adding.offering,
+  );
 }
 
 /** 保存済みの識別（A の pin）。画面が B のやり直しを案内するのに使う。 */

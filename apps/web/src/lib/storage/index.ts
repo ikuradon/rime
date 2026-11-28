@@ -15,6 +15,7 @@ export {
   loadEnrollment,
   saveEnrollmentContribution,
   saveEnrollmentEnvelope,
+  saveEnrollmentSealed,
 } from "./enrollments.ts";
 export { appendKnownShare, listKnownShares } from "./known-shares.ts";
 export { completeOp, listOps, loadOp, saveOp } from "./ops.ts";

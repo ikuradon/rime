@@ -81,6 +81,9 @@
     <p class="muted">残り {minutes} 分 {seconds} 秒</p>
   {:else if view.phase === "verified"}
     <p class="success" role="status">照合できました。端末の追加を続けています…</p>
+    <div class="actions">
+      <button type="button" class="secondary" disabled={busy} onclick={onCancel}>中止する</button>
+    </div>
   {:else if view.phase === "aborted"}
     <p class="error" role="alert">{reasons[view.reason ?? "closed"]}</p>
   {/if}

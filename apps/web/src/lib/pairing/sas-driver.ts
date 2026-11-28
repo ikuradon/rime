@@ -127,7 +127,6 @@ export class SasDriver {
   private settled = Promise.withResolvers<SasOutcome>();
   private stopped = false;
   private readonly halt = new AbortController();
-  private drain: Deadline | undefined;
   private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
 
   constructor(private readonly options: DriverOptions) {
@@ -233,7 +232,7 @@ export class SasDriver {
         if (next === undefined) break;
         delay = next;
       }
-      if (this.outcome !== undefined && (this.allDelivered() || this.drain?.expired() === true)) {
+      if (this.outcome !== undefined && (this.allDelivered() || this.options.deadline.expired())) {
         break;
       }
       const signal = AbortSignal.any([this.options.signal, this.halt.signal]);
@@ -260,6 +259,12 @@ export class SasDriver {
       return;
     }
     const view = await this.options.relay.read();
+    // The answer may come back after the generation closed or the 10 minutes ended.
+    await this.options.guard();
+    if (this.outcome === undefined && this.options.deadline.expired()) {
+      this.abort("expired", true);
+      return;
+    }
     if (this.options.serverNow() >= view.expiresAt && this.outcome === undefined) {
       this.abort("relay-closed");
       return;
@@ -272,6 +277,8 @@ export class SasDriver {
   private async flush(): Promise<void> {
     for (const pending of this.outbox.values()) {
       if (pending.delivered) continue;
+      // Nothing is sent once this device's 10 minutes are over, not even a retransmission.
+      if (this.options.deadline.expired()) return;
       // oxlint-disable-next-line eslint/no-await-in-loop
       await this.options.guard();
       if (pending.kind === "commit2") {
@@ -348,8 +355,8 @@ export class SasDriver {
     try {
       const handle = pin === undefined ? attempt.finish() : attempt.finishWithPin(pin);
       this.phase = "verified";
-      this.drain = new Deadline(ENROLLMENT_MS, this.options.clocks ?? systemClocks);
-      this.finish({ ok: true, handle, enrollment: this.drain });
+      const enrollment = new Deadline(ENROLLMENT_MS, this.options.clocks ?? systemClocks);
+      this.finish({ ok: true, handle, enrollment });
     } catch {
       this.abort("mismatch");
     }

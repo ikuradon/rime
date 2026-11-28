@@ -1,5 +1,6 @@
 import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
 import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
+import { RetainedLost } from "../account/recipient.ts";
 import { OfferStopped, OfferWaiting } from "../pairing/offer.ts";
 import { PairingLockError } from "../pairing/lock.ts";
 import { TrialClosed } from "../pairing/trial.ts";
@@ -55,6 +56,8 @@ const OFFER_STOPPED: Record<OfferStopped["reason"], string> = {
     "相手の端末の状態をこの端末の記録と照らせませんでした。新しい端末で最初からやり直してください。",
   conflicting: "相手の端末の状態が想定と違います。新しい端末で最初からやり直してください。",
   revoked: "相手の端末はすでに失効しています。",
+  "retained-lost":
+    "先に保存した署名の鍵（A）が使えなくなりました。新しい端末で最初からやり直してください。",
 };
 
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
@@ -70,6 +73,9 @@ export function describeError(error: unknown): string {
     return "前回の追加の結果がまだ確認できません。最大 16 分ほど待ってから、もう一度試してください。";
   }
   if (error instanceof OfferStopped) return OFFER_STOPPED[error.reason];
+  if (error instanceof RetainedLost) {
+    return "先に保存した署名の鍵（A）が使えなくなりました。この追加は終了しました。最初からやり直してください。";
+  }
   if (error instanceof TrialClosed) return "この試行は閉じられました。最初からやり直してください。";
   if (error instanceof ApiFailure) {
     return texts[error.code] ?? "予期しない問題が起きました。";

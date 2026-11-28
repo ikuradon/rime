@@ -81,9 +81,22 @@ export async function probeUser(requests: DurableRequests, pin: PairingIdentity)
   }
 }
 
-/** A fresh, authenticated observation that the retained A is still active (4.5.3). */
-export function stillActive(db: DbSource, api: ApiClient, pin: PairingIdentity): Promise<boolean> {
-  return probeUser(new DurableRequests(db, api), pin);
+/**
+ * A fresh, authenticated observation of the retained A (4.5.3): `active`, or `lost` when the
+ * server answered that it is not. A network or server failure is thrown: A is then kept.
+ */
+export async function retainedStatus(
+  db: DbSource,
+  api: ApiClient,
+  pin: PairingIdentity,
+): Promise<"active" | "lost"> {
+  try {
+    return (await probeUser(new DurableRequests(db, api), pin)) ? "active" : "lost";
+  } catch (error) {
+    // The server answered that this device may not ask: A is lost. Anything else is not an answer.
+    if (error instanceof ApiFailure && error.code === "forbidden") return "lost";
+    throw error;
+  }
 }
 
 /** The wasm pin for a retained A: the stored share read back, plus a fresh active observation. */

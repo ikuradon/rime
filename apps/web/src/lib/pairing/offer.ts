@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-classes-per-file -- the two refusals are part of this module's contract
+// oxlint-disable eslint/max-classes-per-file, eslint/max-lines -- the two refusals, the plan and the cleanup are one module's contract
 import type { DeviceList, KeyPurpose } from "@rime/api-types";
 import {
   cancelEnrollment,
@@ -35,7 +35,9 @@ export class OfferWaiting extends Error {
 
 /** The recipient's state does not match any row of the 4.5.3 table. Nothing was started. */
 export class OfferStopped extends Error {
-  constructor(readonly reason: "pending" | "record-missing" | "conflicting" | "revoked") {
+  constructor(
+    readonly reason: "pending" | "record-missing" | "conflicting" | "revoked" | "retained-lost",
+  ) {
     super(`offer_stopped_${reason}`);
     this.name = "OfferStopped";
   }
@@ -88,6 +90,7 @@ function requestUrl(input: string | URL | Request): string {
  * enrollment ID is cancelled; an unknown one is waited out until its last signature can no
  * longer have created an enrollment, judged by a fresh server time.
  */
+// oxlint-disable-next-line eslint/max-lines-per-function -- known IDs, unknown IDs and the wait share one pass
 export async function settleStarts(
   env: Pick<OfferEnv, "api" | "db"> & { guard?: () => Promise<void> },
   k2: string,
@@ -95,7 +98,12 @@ export async function settleStarts(
   const { api, db } = env;
   const records = await listStartRecords(db, api.origin, k2);
   const requests = new DurableRequests(db, api);
-  for (const record of records.filter((entry) => !entry.resolved)) {
+  // Known enrollment IDs first: one start of unknown result must not keep a known one waiting.
+  const open = records
+    .filter((entry) => !entry.resolved)
+    .toSorted((a, b) => Number(a.enrollmentId === null) - Number(b.enrollmentId === null));
+  let waiting: number | undefined;
+  for (const record of open) {
     // oxlint-disable-next-line eslint/no-await-in-loop
     await env.guard?.();
     const id = record.enrollmentId;
@@ -103,7 +111,10 @@ export async function settleStarts(
       // oxlint-disable-next-line eslint/no-await-in-loop
       const { server_time: serverNow } = await api.server();
       const settled = record.lastTs + SKEW_SECONDS + ENROLLMENT_SECONDS;
-      if (serverNow <= settled) throw new OfferWaiting(settled);
+      if (serverNow <= settled) {
+        waiting = Math.max(waiting ?? 0, settled);
+        continue;
+      }
       // oxlint-disable-next-line eslint/no-await-in-loop
       await requests.complete(record.startOp);
     } else {
@@ -112,7 +123,7 @@ export async function settleStarts(
         await cancelEnrollment(api, id);
       } catch (error) {
         // Closed already is as good as cancelled. An active one (conflict) is judged by the
-        // device list below, never cancelled.
+        // device list, never cancelled.
         if (
           !(
             error instanceof ApiFailure &&
@@ -135,6 +146,7 @@ export async function settleStarts(
       resolved: true,
     }));
   }
+  if (waiting !== undefined) throw new OfferWaiting(waiting);
 }
 
 export interface Offered {
@@ -142,6 +154,8 @@ export interface Offered {
   recipientKey: string;
   purposes: KeyPurpose[];
   pairs: Partial<Record<KeyPurpose, ResharedPair>>;
+  /** The pair IDs this offer is expected to turn active (the retained A included for B only). */
+  expectedPairIds: string[];
   /** After the recipient is active: discard retry material and mark the records done. */
   finish(): Promise<void>;
 }
@@ -195,27 +209,7 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
     pairId: null,
     resolved: false,
   });
-  const recording = api.withTransport((inner) => async (input, init) => {
-    if (init?.method === "POST" && new URL(requestUrl(input)).pathname === "/v1/enrollments") {
-      const ts = /ts=(\d+)/u.exec(new Headers(init.headers).get("authorization") ?? "")?.[1];
-      const body: unknown =
-        init.body instanceof Uint8Array ? JSON.parse(new TextDecoder().decode(init.body)) : null;
-      const spec: unknown =
-        typeof body === "object" && body !== null && "spec" in body ? body.spec : undefined;
-      const purpose =
-        typeof spec === "object" && spec !== null && "purpose" in spec ? spec.purpose : undefined;
-      if (ts === undefined || (purpose !== "user" && purpose !== "signer")) {
-        throw new Error("unrecorded start");
-      }
-      // The generation must still be open, and the largest ts must be durable before it is sent.
-      await trial.guard();
-      await updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
-        ...value,
-        lastTs: Math.max(value.lastTs, Number(ts)),
-      }));
-    }
-    return inner(input, init);
-  });
+  const recording = recordingApi(env, k2, generation, request.until);
   const operations: Record<KeyPurpose, ReshareOperation> = {
     user: reshareOperation(),
     signer: reshareOperation(),
@@ -236,7 +230,11 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
         ...(request.until === undefined ? {} : { until: request.until }),
         ...(plan.kind === "b-only" ? { retainedUserPairId: plan.retainedUserPairId } : {}),
         hooks: {
-          beforeStart: () => saveStartRecord(db, record(purpose, operations[purpose].startId)),
+          beforeStart: async () => {
+            // B only: the retained A must still be there right before B is started (4.5.3).
+            if (plan.kind === "b-only") await retainedStillActive(api, k2, plan.retainedUserPairId);
+            await saveStartRecord(db, record(purpose, operations[purpose].startId));
+          },
           ticket: (enrollmentId, expiresAt) =>
             updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
               ...value,
@@ -257,15 +255,24 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
   const settled = await Promise.allSettled(
     purposes.map(async (purpose) => [purpose, await start(purpose)] as const),
   );
+  const failed = settled.find((result) => result.status === "rejected");
+  if (failed?.status === "rejected") {
+    // One start may have a ticket and an accepted contribution: cancel what is known at once.
+    await settleStarts({ api, db }, k2).catch(() => {});
+    throw failed.reason;
+  }
   for (const result of settled) {
-    if (result.status === "rejected") throw result.reason;
-    pairs[result.value[0]] = result.value[1];
+    if (result.status === "fulfilled") pairs[result.value[0]] = result.value[1];
   }
   return {
     kind: "started",
     recipientKey: k2,
     purposes,
     pairs,
+    expectedPairIds: [
+      ...(plan.kind === "b-only" ? [plan.retainedUserPairId] : []),
+      ...Object.values(pairs).map((pair) => pair.pairId),
+    ],
     async finish() {
       for (const purpose of purposes) {
         const pair = pairs[purpose];
@@ -280,4 +287,61 @@ async function offer(env: OfferEnv, request: OfferRequest): Promise<OfferResult>
       }
     },
   };
+}
+
+/** B only: A under the recipient's key is still active and is the one we recorded. */
+async function retainedStillActive(api: ApiClient, k2: string, retained: string): Promise<void> {
+  const list = await devices(api);
+  const device = list.devices.find((entry) => entry.device_key === k2);
+  const active = device?.pairs.some(
+    (pair) => pair.purpose === "user" && pair.state === "active" && pair.pair_id === retained,
+  );
+  if (device === undefined || device.state === "revoked" || active !== true) {
+    throw new OfferStopped("retained-lost");
+  }
+}
+
+const ENROLLMENT_MESSAGES = /^\/v1\/enrollments\/[0-9a-f]{64}\/messages$/u;
+
+/**
+ * The client that sends this generation's start and contribution requests. Each of them, and each
+ * re-signed retry, first checks the open generation and this device's window; a start also makes
+ * the largest `ts` it may carry durable, and checks again before it goes out.
+ */
+function recordingApi(
+  env: OfferEnv,
+  k2: string,
+  generation: number,
+  until: OfferRequest["until"],
+): ApiClient {
+  const { db, api, trial } = env;
+  const check = async (): Promise<void> => {
+    await trial.guard();
+    if (until?.expired() === true) throw new ApiFailure("enrollment_closed");
+  };
+  return api.withTransport((inner) => async (input, init) => {
+    const path = new URL(requestUrl(input)).pathname;
+    if (init?.method === "POST" && (path === "/v1/enrollments" || ENROLLMENT_MESSAGES.test(path))) {
+      await check();
+      if (path === "/v1/enrollments") {
+        const ts = /ts=(\d+)/u.exec(new Headers(init.headers).get("authorization") ?? "")?.[1];
+        const body: unknown =
+          init.body instanceof Uint8Array ? JSON.parse(new TextDecoder().decode(init.body)) : null;
+        const spec: unknown =
+          typeof body === "object" && body !== null && "spec" in body ? body.spec : undefined;
+        const purpose =
+          typeof spec === "object" && spec !== null && "purpose" in spec ? spec.purpose : undefined;
+        if (ts === undefined || (purpose !== "user" && purpose !== "signer")) {
+          throw new Error("unrecorded start");
+        }
+        await updateStartRecord(db, api.origin, k2, generation, purpose, (value) => ({
+          ...value,
+          lastTs: Math.max(value.lastTs, Number(ts)),
+        }));
+        // The tab may have been closed while the ts was being made durable.
+        await check();
+      }
+    }
+    return inner(input, init);
+  });
 }

@@ -40,14 +40,22 @@ export class Trial {
   private constructor(
     private readonly env: TrialEnv,
     readonly role: PairingRole,
-    private readonly deviceKey: string,
+    private deviceKey: string | undefined,
     private readonly lock: PairingLock,
   ) {}
 
-  /** Throws `PairingLockError` ("busy" or "unsupported") when this tab cannot own a trial. */
-  static async acquire(env: TrialEnv, role: PairingRole, deviceKey: string): Promise<Trial> {
+  /**
+   * Throws `PairingLockError` ("busy" or "unsupported") when this tab cannot own a trial. The
+   * lock comes first: the device key may be chosen only after it is held (`bindKey`).
+   */
+  static async acquire(env: TrialEnv, role: PairingRole, deviceKey?: string): Promise<Trial> {
     const lock = await acquirePairingLock(env.origin, env.locks ?? globalThis.navigator?.locks);
     return new Trial(env, role, deviceKey, lock);
+  }
+
+  /** Fixes the device key of this trial, once it is known under the lock. */
+  bindKey(deviceKey: string): void {
+    this.deviceKey ??= deviceKey;
   }
 
   get generation(): number {
@@ -80,7 +88,9 @@ export class Trial {
 
   /** The single transaction that makes this a new generation. Spend happens inside it for SAS. */
   async begin(mode: TrialMode, sid?: string): Promise<TrialRecord> {
-    if (this.closed || this.record !== undefined) throw new TrialClosed("not-fresh");
+    if (this.closed || this.record !== undefined || this.deviceKey === undefined) {
+      throw new TrialClosed("not-fresh");
+    }
     const clocks = this.env.clocks ?? systemClocks;
     try {
       this.record = await beginTrial(this.env.db, {
@@ -108,14 +118,19 @@ export class Trial {
     }
   }
 
-  /** Closes the generation first, then stops everything tied to it, then lets go of the lock. */
-  close(reason: string): Promise<void> {
-    this.closing ??= this.shutdown(reason);
+  /**
+   * Closes the generation first, then stops everything tied to it, runs `cleanup` (the settling of
+   * an old registration) while the lock is still held, and only then lets go of the lock. A failed
+   * cleanup still releases the lock and is reported to the caller. Only the first call counts.
+   */
+  close(reason: string, cleanup?: () => Promise<void>): Promise<void> {
+    this.closing ??= this.shutdown(reason, cleanup);
     return this.closing;
   }
 
-  private async shutdown(reason: string): Promise<void> {
+  private async shutdown(reason: string, cleanup?: () => Promise<void>): Promise<void> {
     const record = this.record;
+    let failure: { error: unknown } | undefined;
     try {
       if (record !== undefined) {
         await closeTrial(this.env.db, this.env.origin, this.role, record.generation, reason);
@@ -131,7 +146,14 @@ export class Trial {
           // a handle that is already gone
         }
       }
-      this.lock.release();
+      try {
+        if (cleanup !== undefined) await cleanup();
+      } catch (error) {
+        failure = { error };
+      } finally {
+        this.lock.release();
+      }
     }
+    if (failure !== undefined) throw failure.error;
   }
 }

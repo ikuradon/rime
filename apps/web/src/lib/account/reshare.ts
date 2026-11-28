@@ -16,8 +16,7 @@ import {
   deleteEnrollment,
   loadEnrollment,
   readShare,
-  saveEnrollmentContribution,
-  saveEnrollmentEnvelope,
+  saveEnrollmentSealed,
   type DbSource,
 } from "../storage/index.ts";
 import { devices, knownSharesForReshare } from "./devices.ts";
@@ -208,30 +207,40 @@ async function contribution(
   context: Uint8Array,
   known: string[],
   retained: string | undefined,
+  live: () => Promise<void>,
 ): Promise<EnrollmentMessage> {
   const id = ticket.enrollment_id;
   let saved = await loadEnrollment(db, id);
-  if (!saved) {
+  // An older version kept the plaintext of the box (secret share material) and sealed it later.
+  // Such a record is wiped and never resumed: the enrollment ends instead.
+  if (saved && (saved.forNewDevice.length > 0 || saved.envelope === null)) {
+    await deleteEnrollment(db, id);
+    throw new ApiFailure("conflict");
+  }
+  if (saved === null) {
     const commitment = decode(ticket.start.server_commitment);
+    await live();
     const result = wasmCall(
       () => wasm.reshareStart(share, context, commitment, known),
       "invalid_response",
     );
     try {
-      saved = await saveEnrollmentContribution(db, id, result);
+      // Sealed in memory; only the server's part and the sealed box are written.
+      const box = target.seal(result.forNewDevice, offer.anchor, retained);
+      await live();
+      saved = await saveEnrollmentSealed(db, id, {
+        forServer: result.forServer,
+        envelope: utf8.encode(JSON.stringify(box)),
+      });
     } finally {
       result.free();
     }
   }
-  let envelope = saved.envelope;
-  if (!envelope) {
-    const box = target.seal(saved.forNewDevice, offer.anchor, retained);
-    envelope = await saveEnrollmentEnvelope(db, id, utf8.encode(JSON.stringify(box)));
-  }
+  if (saved?.envelope === null || saved === null) throw new ApiFailure("storage_failed");
   return {
     step: "reshare_contribution",
     for_server: encode(saved.forServer),
-    sealed_for_new_device: envelopeOf(envelope),
+    sealed_for_new_device: envelopeOf(saved.envelope),
   };
 }
 
@@ -291,16 +300,26 @@ export async function offerReshare(
       ? inviteTarget(wasm, source.key, pairingInvite(recipient, api.origin))
       : recipient;
   const { guard, hooks, until } = options;
+  // Checked before each step that acts: this generation is still open, this device's window and
+  // the enrollment's own expiry have not passed.
+  let expiry: number | undefined;
+  const live = async (): Promise<void> => {
+    await guard?.();
+    if (until?.expired() === true || (expiry !== undefined && api.now() >= expiry)) {
+      throw new ApiFailure("enrollment_closed");
+    }
+  };
+  await live();
   const list = await devices(api);
   const known = await knownSharesForReshare(db, list, source.accountId, purpose);
   const digest = wasmCall(() => wasm.knownSharesDigest(known));
   const requests = new DurableRequests(db, api);
   const share = await source.share(purpose, list);
   try {
-    await guard?.();
-    if (until?.expired() === true) throw new ApiFailure("enrollment_closed");
+    await live();
     // The record that lets a later generation clean this start up goes down before any send.
     await hooks?.beforeStart?.();
+    await live();
     const ticket = await startReshare(
       wasm,
       requests,
@@ -312,12 +331,10 @@ export async function offerReshare(
       digest,
     );
     const id = ticket.enrollment_id;
+    expiry = ticket.expires_at;
+    // A ticket that arrives late is still recorded, so that its enrollment can be cancelled.
     await hooks?.ticket?.(id, ticket.expires_at);
-    // Sealing and sending stop at the earlier of this device's 15 minutes and the ticket's expiry.
-    await guard?.();
-    if (until?.expired() === true || api.now() >= ticket.expires_at) {
-      throw new ApiFailure("enrollment_closed");
-    }
+    await live();
     const context = wasmCall(() =>
       wasm.reshareContext(share, source.accountId, id, target.deviceKey, known),
     );
@@ -331,7 +348,9 @@ export async function offerReshare(
       context,
       known,
       options.retainedUserPairId,
+      live,
     );
+    await live();
     const accepted = expectStep(
       await requests.postPrivate(operation.contributionId, messages(id), body),
       "accepted",

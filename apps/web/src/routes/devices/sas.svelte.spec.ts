@@ -38,6 +38,11 @@ vi.mock("../../lib/ui/device-flow.ts", () => ({
   addDevice: (...args: unknown[]) => mocks.addDevice(...args),
   startSasAdding: (...args: unknown[]) => mocks.startSasAdding(...args),
   addAfterSas: (...args: unknown[]) => mocks.addAfterSas(...args),
+  closeAdding: (
+    _account: unknown,
+    adding: { trial: { close(reason: string): Promise<void> } },
+    reason: string,
+  ) => adding.trial.close(reason),
 }));
 
 const { default: Page } = await import("./+page.svelte");
@@ -155,4 +160,23 @@ test("a start the storage refuses (budget) shows the limit and starts nothing el
   await fireEvent.input(screen.getByLabelText("照合コード"), { target: { value: SID } });
   await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
   expect((await screen.findByRole("alert")).textContent).toContain("24 時間に 3 回まで");
+});
+
+test("H3: leaving the page while the SAS start is pending closes what the start returns", async () => {
+  const gate = Promise.withResolvers<unknown>();
+  mocks.startSasAdding.mockImplementation(() => gate.promise);
+  const view = render(Page);
+  await fireEvent.input(screen.getByLabelText("照合コード"), { target: { value: SID } });
+  await fireEvent.click(screen.getByRole("button", { name: "絵文字で照合する" }));
+  await waitFor(() => {
+    expect(mocks.startSasAdding).toHaveBeenCalled();
+  });
+  view.unmount();
+  const trial = { close: vi.fn<(reason: string) => Promise<void>>(() => Promise.resolve()) };
+  const d = driver();
+  gate.resolve({ trial, driver: d });
+  await waitFor(() => {
+    expect(trial.close).toHaveBeenCalledWith("page-closed");
+  });
+  expect(d.stop).toHaveBeenCalled();
 });

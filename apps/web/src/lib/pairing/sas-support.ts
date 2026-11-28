@@ -168,3 +168,13 @@ export function posted(seen: readonly Seen[], kind: string): Seen[] {
 export function enrollmentStarts(seen: readonly Seen[]): Seen[] {
   return seen.filter((request) => request.method === "POST" && request.path === "/v1/enrollments");
 }
+
+/** Both users say "same"; resolves with both verified outcomes. */
+export async function verifiedPair(d1: Side, d2: Side) {
+  await bothComparing(d1, d2);
+  await d1.driver.confirm();
+  await d2.driver.confirm();
+  const [o1, o2] = await Promise.all([d1.driver.result(), d2.driver.result()]);
+  if (!o1.ok || !o2.ok) throw new Error("expected both to verify");
+  return { o1, o2 };
+}
