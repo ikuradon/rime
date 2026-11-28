@@ -1,12 +1,20 @@
 import type { JobOutcome } from "@rime/api-types";
 import { Jobs } from "../signer/jobs.ts";
 import { SharedMailbox, sharedHint, type SharedApprovalRow } from "../worker/shared-mailbox.ts";
-import { confirmUrl } from "./confirm-contract.ts";
+import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 
 type Hint = NonNullable<ReturnType<typeof sharedHint>>;
-const protectedRoutes = new Set(["confirm", "recover", "join", "devices", "diagnostics"]);
+const protectedRoutes = new Set([
+  "confirm",
+  "recover",
+  "join",
+  "devices",
+  "diagnostics",
+  "connect",
+]);
 const visitKey = ({ job, fence }: SharedApprovalRow) => `${job}:${fence}`;
+type PageUrl = Pick<Location, "pathname" | "search">;
 
 async function expectedWorker(): Promise<ServiceWorker | null> {
   const container = navigator.serviceWorker;
@@ -60,18 +68,42 @@ export function watchSharedApprovals(
   account: Account,
   navigate: (url: string) => void,
   updateBanner: (count: number, url: string | undefined) => void,
-): () => void {
+) {
   const { accountId, key, rt, api } = account;
   const mailbox = new SharedMailbox(rt.db);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   const visited = new Set<string>();
+  const opening = new Set<string>();
   let running = false;
   let next = false;
   let retry = 5000;
   const visible = () => !stopped && document.visibilityState === "visible";
   const canNavigate = () =>
     visible() && !protectedRoutes.has(location.pathname.split("/")[1] ?? "");
+
+  function confirmationJob(url: PageUrl): string | undefined {
+    if (url.pathname !== "/confirm") return undefined;
+    const query = parseConfirmQuery(new URLSearchParams(url.search));
+    return query?.accountId === accountId ? query.jobId : undefined;
+  }
+
+  async function recordConfirmation(url: PageUrl): Promise<void> {
+    const job = confirmationJob(url);
+    if (stopped || job === undefined || opening.has(job)) return;
+    opening.add(job);
+    try {
+      const row = await mailbox.read(
+        { account: accountId, device: key.publicKey, job },
+        AbortSignal.timeout(2000),
+      );
+      if (row?.phase === "ready" && row.deadline > api.now()) visited.add(visitKey(row));
+    } catch {
+      // The next check can record the visit while the confirmation is open.
+    } finally {
+      opening.delete(job);
+    }
+  }
 
   async function check(wake: boolean): Promise<void> {
     clearTimeout(timer);
@@ -91,6 +123,9 @@ export function watchSharedApprovals(
       const active = ordered.filter((row) => row.deadline > api.now());
       if (!visible()) return;
       const ready = active.filter((row) => row.phase === "ready");
+      const currentJob = confirmationJob(location);
+      const viewed = ready.find((row) => row.job === currentJob);
+      if (viewed !== undefined) visited.add(visitKey(viewed));
       const first = ready[0];
       updateBanner(
         ready.length,
@@ -111,7 +146,9 @@ export function watchSharedApprovals(
             canNavigate() &&
             latest?.phase === "ready" &&
             latest.fence === probe.fence &&
-            latest.digest === probe.digest
+            latest.digest === probe.digest &&
+            !visited.has(visitKey(probe)) &&
+            !opening.has(probe.job)
           ) {
             visited.add(visitKey(probe));
             navigate(confirmUrl(accountId, probe.job, probe.deadline));
@@ -146,13 +183,15 @@ export function watchSharedApprovals(
   globalThis.addEventListener("pageshow", wake);
   navigator.serviceWorker?.addEventListener("controllerchange", wake);
   navigator.serviceWorker?.addEventListener("message", changed);
+  void recordConfirmation(location);
   wake();
-  return () => {
+  function stop(): void {
     stopped = true;
     clearTimeout(timer);
     document.removeEventListener("visibilitychange", wake);
     globalThis.removeEventListener("pageshow", wake);
     navigator.serviceWorker?.removeEventListener("controllerchange", wake);
     navigator.serviceWorker?.removeEventListener("message", changed);
-  };
+  }
+  return { stop, recordConfirmation };
 }

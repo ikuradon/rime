@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { page } from "$app/state";
-  import { goto } from "$app/navigation";
+  import { afterNavigate, goto } from "$app/navigation";
   import { resolve } from "$app/paths";
   import { APP_NAME } from "#lib";
   // oxlint-disable-next-line import/no-unassigned-import -- 共通の CSS（副作用だけの読み込み）
@@ -14,6 +14,11 @@
 
   let { children }: LayoutProps = $props();
   let approvalBanner = $state<{ count: number; query: string }>();
+  let approvalWatcher: ReturnType<typeof watchSharedApprovals> | undefined;
+
+  afterNavigate(({ to }) => {
+    if (to !== null) void approvalWatcher?.recordConfirmation(to.url);
+  });
 
   const links = [
     { href: "/", label: "ホーム" },
@@ -29,7 +34,7 @@
 
   $effect(() => {
     const account = app.account;
-    const stop =
+    approvalWatcher =
       app.phase === "ready" && account?.api.protocol === 2
         ? watchSharedApprovals(
             account,
@@ -48,7 +53,8 @@
           )
         : undefined;
     return () => {
-      stop?.();
+      approvalWatcher?.stop();
+      approvalWatcher = undefined;
       approvalBanner = undefined;
     };
   });

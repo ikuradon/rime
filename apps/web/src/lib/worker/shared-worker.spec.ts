@@ -222,6 +222,25 @@ test("a tick retries a failed approval display and uses generic text when detail
   expect(r.show).toHaveBeenCalledTimes(2);
 });
 
+test("repeated notification failures report each error name once per worker", async () => {
+  const r = rig();
+  const sw = r.make();
+  const denied = new TypeError("permission denied");
+  const aborted = new DOMException("temporarily unavailable", "AbortError");
+  r.show
+    .mockRejectedValueOnce(denied)
+    .mockRejectedValueOnce(new TypeError("still denied"))
+    .mockRejectedValueOnce(aborted);
+  await sw.tick(account);
+  await sw.tick(account);
+  await sw.tick(account);
+  expect(r.show).toHaveBeenCalledTimes(3);
+  expect(r.report.mock.calls).toEqual([
+    ["notification", denied],
+    ["notification", aborted],
+  ]);
+});
+
 test("R5: a stalled getNotifications cannot postpone the first display past 250 ms", async () => {
   const r = rig();
   r.current.mockReturnValueOnce(Promise.withResolvers<[]>().promise);

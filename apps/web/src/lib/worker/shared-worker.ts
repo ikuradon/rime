@@ -52,6 +52,7 @@ interface SharedWorkerOptions {
 
 export class SharedWorker {
   private readonly mailbox: SharedMailbox;
+  private readonly notificationFailures = new Set<string>();
   private readonly ticks = new Map<string, Promise<void>>();
   private readonly held = new Map<string, number>();
 
@@ -389,7 +390,12 @@ export class SharedWorker {
       await this.options.notifier.show(spec, instance);
       return true;
     } catch (error) {
-      this.options.report?.("notification", error);
+      // Keep retrying display, but report each failure name only once per worker.
+      const name = error instanceof Error ? error.name : "error";
+      if (!this.notificationFailures.has(name)) {
+        this.notificationFailures.add(name);
+        this.options.report?.("notification", error);
+      }
       return false;
     }
   }

@@ -32,7 +32,7 @@ function setup() {
   let rows = [row()];
   const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
   const page = new EventTarget();
-  const location = { origin, pathname: "/" };
+  const location = { origin, pathname: "/", search: "" };
   const postMessage = vi.fn<(hint: unknown) => void>();
   const controller = { scriptURL: `${origin}/service-worker.js`, postMessage };
   const serviceWorker = Object.assign(new EventTarget(), {
@@ -60,8 +60,10 @@ function setup() {
       session_applied: false,
     });
   });
-  const navigate = vi.fn<(url: string) => void>(() => {
-    location.pathname = "/confirm";
+  const navigate = vi.fn<(url: string) => void>((url) => {
+    const target = new URL(url, origin);
+    location.pathname = target.pathname;
+    location.search = target.search;
   });
   const banner = vi.fn<(count: number, url: string | undefined) => void>();
   const start = () =>
@@ -108,7 +110,7 @@ test("visible checks offer the earliest ready deadline without replacing an open
   const early = row("f".repeat(64), 1100);
   r.setRows([row(), early, { ...row("1".repeat(64), 1050), phase: "submitted" }]);
   r.doc.visibilityState = "hidden";
-  const stop = r.start();
+  const { stop } = r.start();
   await r.check();
   expect(r.list).not.toHaveBeenCalled();
   r.doc.visibilityState = "visible";
@@ -125,7 +127,7 @@ test("visible checks offer the earliest ready deadline without replacing an open
 
 test("each job fence auto-navigates once while the home banner remains available", async () => {
   const r = setup();
-  const stop = r.start();
+  const { stop } = r.start();
   await vi.advanceTimersByTimeAsync(0);
   expect(r.navigate).toHaveBeenCalledOnce();
   r.location.pathname = "/";
@@ -141,12 +143,42 @@ test("each job fence auto-navigates once while the home banner remains available
   stop();
 });
 
-test.each(["/confirm", "/recover", "/join", "/devices", "/diagnostics"])(
+test("leaving a manually opened confirmation does not auto-navigate back to its fence", async () => {
+  const r = setup();
+  r.location.pathname = "/confirm";
+  r.location.search = new URL(confirmUrl(account, job, 2000), origin).search;
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.location.pathname = "/";
+  r.location.search = "";
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(r.navigate).not.toHaveBeenCalled();
+  expect(r.banner).toHaveBeenLastCalledWith(1, confirmUrl(account, job, 2000));
+  r.setRows([row(job, 1900, 2)]);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(confirmUrl(account, job, 1900));
+  stop();
+});
+
+test("an in-app confirmation visit between ticks marks only the job opened", async () => {
+  const r = setup();
+  const { stop, recordConfirmation } = r.start();
+  const other = row("f".repeat(64), 2100);
+  r.setRows([row(), other]);
+  void recordConfirmation(new URL(confirmUrl(account, job, 2000), origin));
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(
+    confirmUrl(account, other.job, other.deadline),
+  );
+  stop();
+});
+
+test.each(["/confirm", "/recover", "/join", "/devices", "/diagnostics", "/connect"])(
   "automatic navigation stays off on %s",
   async (pathname) => {
     const r = setup();
     r.location.pathname = pathname;
-    const stop = r.start();
+    const { stop } = r.start();
     await vi.advanceTimersByTimeAsync(0);
     expect(r.navigate).not.toHaveBeenCalled();
     stop();
@@ -156,7 +188,7 @@ test.each(["/confirm", "/recover", "/join", "/devices", "/diagnostics"])(
 test("approval.changed only wakes the check for a trusted message from the expected worker", async () => {
   const r = setup();
   r.setRows([]);
-  const stop = r.start();
+  const { stop } = r.start();
   await vi.advanceTimersByTimeAsync(0);
   r.list.mockClear();
   const send = (source: object, accountId: string, isTrusted: boolean) => {
