@@ -149,7 +149,7 @@ export class SharedWorker {
           );
     if (
       replaced === null ||
-      !(await this.clearForDisplay(shown, tag, job, { instance, protectApproval: replaced }))
+      !(await this.clearForDisplay(shown, tag, job, { instance, protectExisting: true }))
     ) {
       await this.showQuiet(job, delivery);
       return;
@@ -219,12 +219,12 @@ export class SharedWorker {
       instance,
       signal,
       keep,
-      protectApproval,
+      protectExisting,
     }: {
       instance?: string | undefined;
       signal?: AbortSignal;
       keep?: Displayed[number];
-      protectApproval?: boolean;
+      protectExisting?: boolean;
     } = {},
   ): Promise<boolean> {
     if (shown.length === 0) return true;
@@ -253,8 +253,8 @@ export class SharedWorker {
         ...(instance === undefined ? {} : { attempt: instance }),
         count: remainingCount,
       });
-    // An unconfirmed push can leave the existing approval actionable when close is refused.
-    if (protectApproval === true && preserved === undefined && remainingCount > 0) return false;
+    // Leave room for a confirmed result if the OS is still showing an existing notice.
+    if (protectExisting === true && preserved === undefined && remainingCount > 0) return false;
     if (remainingCount > 0) {
       const reserved = await this.reserveRetired(retiring);
       if (reserved === null) return false;
@@ -803,7 +803,11 @@ export class SharedWorker {
       });
     return (
       delivery?.shown !== "general" ||
-      shown.some((notice) => notificationStamp(notice)?.instance === delivery.instance)
+      shown.some((notice) => {
+        const stamp = notificationStamp(notice);
+        // Another push may have closed and replaced this push's still-visible generic notice.
+        return stamp !== null && stamp.fence === undefined && !stamp.automatic;
+      })
     );
   }
 

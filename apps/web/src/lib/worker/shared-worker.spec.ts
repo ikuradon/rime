@@ -416,6 +416,42 @@ test.each([false, true])(
   },
 );
 
+test.each([false, true])(
+  "R2: another push while the original generic waits leaves room for the approval (OS refuses: %s)",
+  async (refuseEarlyClose) => {
+    const r = rig();
+    const tag = jobTag(account, job);
+    const platform = notificationRig({ replaceByTag: false, refuseEarlyClose });
+    const sw = r.make(platform.notifier);
+    const outcome = Promise.withResolvers<JobOutcome>();
+    r.inspect.mockReturnValueOnce(outcome.promise);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const first = sw.push(push);
+      await vi.waitFor(() => {
+        expect(platform.optionsShown).toHaveLength(1);
+      }, 2000);
+      const second = sw.push(push);
+      await vi.waitFor(() => {
+        expect(platform.optionsShown).toHaveLength(2);
+      });
+      await second;
+      expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(1);
+      outcome.resolve(wait);
+      await first;
+      expect(platform.optionsShown.at(-1)).toMatchObject({ data: { approvalFence: 1 } });
+      expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(
+        refuseEarlyClose ? 2 : 1,
+      );
+      await vi.advanceTimersByTimeAsync(31_000);
+      await platform.notifier.collect();
+      expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual([1]);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
 test("R2: lock contention still shows a notice and an exception does not skip delivery", async () => {
   const r = rig();
   const release = Promise.withResolvers<void>();
