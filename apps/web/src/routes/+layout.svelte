@@ -75,6 +75,8 @@
     if (unsupported) return;
     observer = startPageObserver();
     const worker = navigator.serviceWorker;
+    // SvelteKit の自動登録は使わない（機能の検査の前に登録されるため）。検査を通ったあとだけ登録する。
+    void worker.register("/service-worker.js", { type: "module" }).catch(() => {});
     const stop = worker ? listenForConfirmationNavigation(worker, window.location) : undefined;
     const clean = (): void => {
       if (document.visibilityState === "visible") {

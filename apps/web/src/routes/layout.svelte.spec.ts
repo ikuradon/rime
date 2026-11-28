@@ -3,6 +3,9 @@ import { cleanup, render, screen } from "@testing-library/svelte";
 import { createRawSnippet } from "svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 
+const register = vi.hoisted(() =>
+  vi.fn<(url: string, options: unknown) => Promise<void>>(() => Promise.resolve()),
+);
 const init = vi.hoisted(() => vi.fn<() => Promise<void>>(() => Promise.resolve()));
 vi.mock("../lib/ui/app.svelte.ts", () => ({
   app: { phase: "loading", init, close: () => {} },
@@ -17,6 +20,7 @@ const children = createRawSnippet(() => ({ render: () => "<p>本体の画面</p>
 
 beforeEach(() => {
   init.mockClear();
+  register.mockClear();
 });
 afterEach(() => {
   cleanup();
@@ -26,11 +30,16 @@ afterEach(() => {
 function stubFull(): void {
   vi.stubGlobal("PushManager", class {});
   vi.stubGlobal("Notification", class {});
-  vi.stubGlobal("indexedDB", {});
+  vi.stubGlobal("indexedDB", { open: () => null });
   vi.stubGlobal("BroadcastChannel", class {});
   vi.stubGlobal("navigator", {
-    serviceWorker: { addEventListener: () => {}, removeEventListener: () => {}, controller: null },
-    locks: {},
+    serviceWorker: {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      controller: null,
+      register,
+    },
+    locks: { request: () => null },
   });
   vi.stubGlobal("crypto", { subtle: {}, randomUUID: () => "x" });
 }
@@ -43,6 +52,7 @@ test("機能が足りなければ専用の画面を出し、起動も本体の�
   expect(screen.getByRole("alert").textContent).toContain("17.4");
   expect(screen.queryByText("本体の画面")).toBeNull();
   expect(init).not.toHaveBeenCalled();
+  expect(register).not.toHaveBeenCalled();
 });
 
 test("全部そろっていれば今までどおり起動して本体を出す", () => {
@@ -50,4 +60,6 @@ test("全部そろっていれば今までどおり起動して本体を出す",
   render(Layout, { children, params: {}, data: {} });
   expect(screen.getByText("本体の画面")).toBeTruthy();
   expect(init).toHaveBeenCalledOnce();
+  expect(register).toHaveBeenCalledOnce();
+  expect(register.mock.calls[0]?.[0]).toBe("/service-worker.js");
 });

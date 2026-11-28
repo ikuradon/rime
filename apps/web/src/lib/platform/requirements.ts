@@ -22,6 +22,8 @@ const isBag = (value: unknown): value is Bag =>
   (typeof value === "object" && value !== null) || typeof value === "function";
 const obj = (value: unknown): boolean => typeof value === "object" && value !== null;
 const member = (value: unknown, key: string): unknown => (isBag(value) ? value[key] : undefined);
+const proto = (g: Bag, name: string, method: string): boolean =>
+  fn(member(member(g[name], "prototype"), method));
 const nav = (g: Bag): unknown => g["navigator"];
 
 export const REQUIREMENTS: readonly Requirement[] = [
@@ -46,12 +48,35 @@ export const REQUIREMENTS: readonly Requirement[] = [
     has: (g) => fn(member(g["AbortSignal"], "timeout")),
   },
   {
+    id: "Array.toSorted",
+    where: "ui/clients.ts, sync/read.ts, worker/shared-worker.ts ほか多数",
+    scopes: ["page", "worker"],
+    has: (g) => proto(g, "Array", "toSorted"),
+  },
+  {
+    id: "Array.findLast",
+    where: "worker/handler-support.ts",
+    scopes: ["page", "worker"],
+    has: (g) => proto(g, "Array", "findLast"),
+  },
+  {
+    id: "String.isWellFormed",
+    where: "ui/client-meta.ts",
+    scopes: ["page", "worker"],
+    has: (g) => proto(g, "String", "isWellFormed"),
+  },
+  {
+    id: "AbortSignal.throwIfAborted",
+    where: "storage/db.ts, storage/connection.ts, worker/shared-worker.ts ほか多数",
+    scopes: ["page", "worker"],
+    has: (g) => proto(g, "AbortSignal", "throwIfAborted"),
+  },
+  {
     id: "Service Worker",
     where: "service-worker/index.ts, ui/push.ts",
     scopes: ["page"],
     has: (g) => {
-      const n = nav(g);
-      return isBag(n) && "serviceWorker" in n;
+      return fn(member(member(nav(g), "serviceWorker"), "register"));
     },
   },
   {
@@ -76,13 +101,13 @@ export const REQUIREMENTS: readonly Requirement[] = [
     id: "IndexedDB",
     where: "storage/db.ts, storage/connection.ts",
     scopes: ["page", "worker"],
-    has: (g) => obj(g["indexedDB"]),
+    has: (g) => fn(member(g["indexedDB"], "open")),
   },
   {
     id: "Web Locks",
     where: "worker/handler.ts, worker/shared-worker.ts, ui/runtime.ts",
     scopes: ["page", "worker"],
-    has: (g) => obj(member(nav(g), "locks")),
+    has: (g) => fn(member(member(nav(g), "locks"), "request")),
   },
   {
     id: "BroadcastChannel",
@@ -120,5 +145,5 @@ function safe(r: Requirement, g: Bag): boolean {
 
 /** 利用者向けの文言（平易に。秘密・要求の中身は入れない）。 */
 export const UNSUPPORTED_TITLE = "この iOS では使えません";
-export const UNSUPPORTED_BODY = `Rime は iOS / iPadOS ${MIN_IOS} 以降（Safari ${MIN_IOS} 以降）が必要です。iOS を更新してから、Safari で開いて「ホーム画面に追加」したアイコンから開き直してください。`;
+export const UNSUPPORTED_BODY = `Rime は iOS / iPadOS ${MIN_IOS} 以降（Safari ${MIN_IOS} 以降）が必要です。iOS が ${MIN_IOS} より前のときは、iOS を更新してください。${MIN_IOS} 以降のときは、Safari で開いて「ホーム画面に追加」したアイコンから開き直してください。`;
 export const UNSUPPORTED_NOTICE = `この iOS では使えません。iOS ${MIN_IOS} 以降に更新してください`;

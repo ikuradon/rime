@@ -68,6 +68,8 @@ function install(): void {
   vi.stubGlobal("self", {
     Promise,
     AbortSignal,
+    Array,
+    String,
     WebAssembly,
     crypto,
     indexedDB: globalThis.indexedDB,
@@ -306,6 +308,14 @@ describe("service worker without a required feature", () => {
     ["BroadcastChannel", { BroadcastChannel: undefined }],
     ["WebAssembly", { WebAssembly: undefined }],
     ["crypto.subtle", { crypto: {} }],
+    ["Array.toSorted", { Array: { prototype: {} } }],
+    ["String.isWellFormed", { String: { prototype: {} } }],
+    [
+      "AbortSignal.throwIfAborted",
+      { AbortSignal: { any: () => 0, timeout: () => 0, prototype: {} } },
+    ],
+    ["indexedDB.open", { indexedDB: {} }],
+    ["locks.request", { navigator: { locks: {} } }],
   ];
 
   it.each(drops)("%s が無ければ、ジョブを処理せず一般の通知だけを出す", async (_name, gone) => {
@@ -337,5 +347,36 @@ describe("service worker without a required feature", () => {
       },
     ]);
     expect(openShared).not.toHaveBeenCalled();
+  });
+
+  it("通知 API（showNotification）が無くても、push・クリックで同期の例外を出さず何も始めない", async () => {
+    listeners.clear();
+    shown.length = 0;
+    vi.resetModules();
+    install();
+    const self = globalThis.self as unknown as { registration: Record<string, unknown> };
+    self.registration = {};
+    await import("./index.ts");
+    expect(() => dispatch("push", pushEvent({ type: "job", job_id: jobId }))).not.toThrow();
+    await Promise.all(dispatch("push", pushEvent({ type: "job", job_id: jobId })));
+    expect(() =>
+      dispatch("notificationclick", { notification: { close: () => {} } }),
+    ).not.toThrow();
+    expect(shown).toEqual([]);
+    expect(openShared).not.toHaveBeenCalled();
+  });
+
+  it("別の機能だけが無く通知は出せるとき、続けて受けた push のすべてに一般通知を出す", async () => {
+    listeners.clear();
+    shown.length = 0;
+    removed = { WebAssembly: undefined };
+    vi.resetModules();
+    install();
+    await import("./index.ts");
+    await Promise.all(
+      [0, 1, 2].flatMap(() => dispatch("push", pushEvent({ type: "sync", account_id: accountId }))),
+    );
+    expect(shown).toHaveLength(3);
+    expect(shown.every((n) => n.title === "Rime")).toBe(true);
   });
 });

@@ -88,6 +88,8 @@ export default defineConfig(({ command }) => ({
         },
         // SPA: every route falls back to index.html (see src/routes/+layout.ts).
         adapter: adapter({ fallback: "index.html" }),
+        // 自動登録は使わない。機能の検査を通ったあとに routes/+layout.svelte が登録する。
+        serviceWorker: { register: false },
         // 開発サーバーは Vite が style を差し込むので、CSP は作ったものにだけ付ける。
         ...(command === "build" ? { csp: { mode: "hash" as const, directives } } : {}),
       }),
