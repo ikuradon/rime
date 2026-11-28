@@ -133,7 +133,11 @@ async fn serve() -> anyhow::Result<()> {
   let listener = tokio::net::TcpListener::bind(addr)
     .await
     .with_context(|| format!("failed to bind {addr}"))?;
-  tracing::info!(name: "rime.server_listening", "rime-server listening");
+  observability::server_listening(
+    listener
+      .local_addr()
+      .context("failed to read bound address")?,
+  );
 
   let server = axum::serve(
     listener,

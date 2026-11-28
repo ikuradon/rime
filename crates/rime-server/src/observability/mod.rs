@@ -264,6 +264,34 @@ fn scrub_sentry(event: &Event<'_>) -> Option<Event<'static>> {
 }
 
 const REPORT_TARGET: &str = "rime_server::observability::report";
+const LISTENING_EVENT: &str = "rime.server_listening";
+
+/// Reports the address obtained from the server's own listener.
+pub fn server_listening(addr: SocketAddr) {
+  tracing::info!(name: LISTENING_EVENT, target: "rime_server", addr = addr.to_string().as_str());
+}
+
+fn listener_addr(event: &tracing::Event<'_>) -> Option<SocketAddr> {
+  #[derive(Default)]
+  struct ListenerAddr(Option<SocketAddr>);
+  impl tracing::field::Visit for ListenerAddr {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+      if field.name() == "addr" {
+        self.0 = value.parse().ok();
+      }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+  }
+
+  let meta = event.metadata();
+  if meta.name() != LISTENING_EVENT || meta.module_path() != Some(module_path!()) {
+    return None;
+  }
+  let mut field = ListenerAddr::default();
+  event.record(&mut field);
+  field.0
+}
 
 /// Records a failure without formatting the underlying error or its cause chain.
 pub fn report(kind: ErrorType) {
@@ -334,6 +362,8 @@ struct LogLine<'a> {
   #[serde(skip_serializing_if = "Option::is_none")]
   event: Option<&'a str>,
   #[serde(skip_serializing_if = "Option::is_none")]
+  addr: Option<SocketAddr>,
+  #[serde(skip_serializing_if = "Option::is_none")]
   error_type: Option<&'static str>,
 }
 
@@ -355,6 +385,7 @@ impl<S: Subscriber, W: Write, F: Fn() -> W + 'static> Layer<S> for LogLayer<F> {
       module: meta.module_path().unwrap_or("rime_server"),
       line: meta.line(),
       event: meta.name().strip_prefix("rime."),
+      addr: listener_addr(event),
       error_type: event_error(event).map(ErrorType::as_str),
     };
     // Serialize first and write the complete line in one operation.
@@ -364,6 +395,11 @@ impl<S: Subscriber, W: Write, F: Fn() -> W + 'static> Layer<S> for LogLayer<F> {
       };
       output.push('\n');
       output
+    } else if let Some(addr) = line.addr {
+      format!(
+        "{} {} rime_server: rime-server listening addr={addr}\n",
+        line.timestamp_unix_ms, line.level
+      )
     } else {
       format!(
         "{} {} {}:{} {}\n",

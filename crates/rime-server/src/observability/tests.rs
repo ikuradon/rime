@@ -16,7 +16,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use super::metrics::{JobMode, Metrics};
 use super::{Config, ErrorType, LogLayer, ReportLayer, install_panic_hook, sentry_event};
 
-const PROHIBITED: [&str; 18] = [
+const PROHIBITED: [&str; 20] = [
   "device-share-fixture",
   "device-key-fixture",
   "nsec1fixture",
@@ -35,6 +35,8 @@ const PROHIBITED: [&str; 18] = [
   "https://push.example.invalid/endpoint-fixture",
   "endpoint-fixture",
   "203.0.113.42",
+  "198.51.100.9",
+  "2001:db8::1",
 ];
 const PUSH_KEYS: [&str; 2] = ["push-auth-key-fixture", "push-p256dh-key-fixture"];
 
@@ -145,7 +147,12 @@ fn sentry_before_send_rebuilds_envelopes_without_untrusted_data() {
         .parse()
         .unwrap(),
     ),
-    headers: [("x-session".into(), secrets.clone())].into(),
+    headers: [
+      ("x-session".into(), secrets.clone()),
+      ("X-Forwarded-For".into(), "198.51.100.9".into()),
+      ("Forwarded".into(), "for=\"[2001:db8::1]\"".into()),
+    ]
+    .into(),
     ..Request::default()
   });
   event
@@ -184,6 +191,44 @@ impl Write for LogBuffer {
 
   fn flush(&mut self) -> std::io::Result<()> {
     Ok(())
+  }
+}
+
+#[test]
+fn startup_logs_retain_only_the_listener_address() {
+  let addr = "127.0.0.1:12345";
+  for json in [false, true] {
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::registry().with(LogLayer {
+      json,
+      write: {
+        let logs = logs.clone();
+        move || logs.clone()
+      },
+    });
+    tracing::subscriber::with_default(subscriber, || {
+      super::server_listening(addr.parse().unwrap());
+      tracing::info!(
+        name: "rime.server_listening",
+        addr = "203.0.113.42:31337",
+        tcp_peer = "203.0.113.42:31337",
+        x_forwarded_for = "198.51.100.9",
+        relay_peer = "[2001:db8::1]:443",
+      );
+    });
+    let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert_scrubbed(&output);
+    if json {
+      let mut lines = output
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap());
+      assert_eq!(lines.next().unwrap()["addr"], addr);
+      assert!(lines.next().unwrap().get("addr").is_none());
+      assert!(lines.next().is_none());
+    } else {
+      assert!(output.contains("rime-server listening addr=127.0.0.1:12345"));
+      assert_eq!(output.matches("addr=").count(), 1);
+    }
   }
 }
 

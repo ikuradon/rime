@@ -1,11 +1,11 @@
 # 開発・検証用のサーバー観測
 
-| 環境変数 | 既定 | 設定 |
-| --- | --- | --- |
-| `RIME_METRICS` | 無効 | `1` で `GET /metrics` 専用リスナーを起動。空欄または `0` で無効。 |
-| `RIME_METRICS_ADDR` | `127.0.0.1:9090` | メトリクス有効時の待ち受け。IPv4 または IPv6 のループバックアドレスとポートのみを指定。 |
-| `RIME_JSON_LOGS` | 無効（テキストログ） | `1` で標準出力を JSON Lines に変更。空欄または `0` でテキスト。 |
-| `RIME_SENTRY_DSN` | 未設定（送信無効） | HTTPS の Sentry DSN。空欄で無効。 |
+| 環境変数            | 既定                 | 設定                                                                                    |
+| ------------------- | -------------------- | --------------------------------------------------------------------------------------- |
+| `RIME_METRICS`      | 無効                 | `1` で `GET /metrics` 専用リスナーを起動。空欄または `0` で無効。                       |
+| `RIME_METRICS_ADDR` | `127.0.0.1:9090`     | メトリクス有効時の待ち受け。IPv4 または IPv6 のループバックアドレスとポートのみを指定。 |
+| `RIME_JSON_LOGS`    | 無効（テキストログ） | `1` で標準出力を JSON Lines に変更。空欄または `0` でテキスト。                         |
+| `RIME_SENTRY_DSN`   | 未設定（送信無効）   | HTTPS の Sentry DSN。空欄で無効。                                                       |
 
 公開リスナー `RIME_ADDR` に `/metrics` のルートはない。Alloy はサーバーと同じネットワーク名前空間でループバックをスクレイプし、
 公開プロキシにはメトリクス専用ポートを登録しない。
@@ -28,18 +28,18 @@ RIME_METRICS=1 RIME_JSON_LOGS=1 just serve > rime-data/server-observability.json
 Prometheus text 0.0.4 形式。ヒストグラムには `le` の固定バケットラベル（1、2、5、10、30、60、120、300、
 600、3600、+Inf 秒）と `_sum`、`_count` が付く。
 
-| メトリクス | 種類 | 追加ラベル | 計測点 |
-| --- | --- | --- | --- |
-| `rime_job_push_to_claim_seconds` | ヒストグラム | なし | ジョブの最初の Web Push POST 開始から、その後最初に確定した lease まで。 |
-| `rime_job_claim_to_publish_seconds` | ヒストグラム | なし | Push 後の最初の lease から、Relay が受理し outbox の削除が確定するまで。 |
-| `rime_job_push_to_publish_seconds` | ヒストグラム | なし | ジョブの最初の Web Push POST 開始から最初の公開確認まで。 |
-| `rime_job_automatic_wait_seconds` | ヒストグラム | なし | 承認待ちを経ずに完了した shared ジョブの最初の Web Push POST 開始から最初の lease まで。 |
-| `rime_job_approval_wait_seconds` | ヒストグラム | なし | 保存された承認待ちの開始から完了・期限切れ・取り消しまで。再度待ち状態を保存した場合は最後の開始時刻を使う。 |
-| `rime_job_approval_waits_started_total` | カウンター | なし | 初めて承認待ちに入ったジョブの累計。 |
-| `rime_jobs_completed_total` | カウンター | `mode="automatic"`、`"approval"`、`"legacy"` | 応答を確定した受信ジョブの累計。shared では承認待ちを経由したかどうかで分類。legacy では端末側の承認を分類できない。 |
-| `rime_job_leases_expired_total` | カウンター | なし | 失効した lease を保守・別 claim などで閉じた回数。 |
-| `rime_relay_connections` | ゲージ | `direction="inbound"` または `"outbound"` | 接続中の内蔵 Relay の WebSocket と外部 Relay への WebSocket の本数。 |
-| `rime_errors_total` | カウンター | `type` | 固定種別は `api_unavailable`、`api_internal`、`job_storage`、`job_publish`、`push_delivery`、`relay_connect`、`server`、`panic`、`other`。 |
+| メトリクス                              | 種類         | 追加ラベル                                   | 計測点                                                                                                                                     |
+| --------------------------------------- | ------------ | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `rime_job_push_to_claim_seconds`        | ヒストグラム | なし                                         | ジョブの最初の Web Push POST 開始から、その後最初に確定した lease まで。                                                                   |
+| `rime_job_claim_to_publish_seconds`     | ヒストグラム | なし                                         | Push 後の最初の lease から、Relay が受理し outbox の削除が確定するまで。                                                                   |
+| `rime_job_push_to_publish_seconds`      | ヒストグラム | なし                                         | ジョブの最初の Web Push POST 開始から最初の公開確認まで。                                                                                  |
+| `rime_job_automatic_wait_seconds`       | ヒストグラム | なし                                         | 承認待ちを経ずに完了した shared ジョブの最初の Web Push POST 開始から最初の lease まで。                                                   |
+| `rime_job_approval_wait_seconds`        | ヒストグラム | なし                                         | 保存された承認待ちの開始から完了・期限切れ・取り消しまで。再度待ち状態を保存した場合は最後の開始時刻を使う。                               |
+| `rime_job_approval_waits_started_total` | カウンター   | なし                                         | 初めて承認待ちに入ったジョブの累計。                                                                                                       |
+| `rime_jobs_completed_total`             | カウンター   | `mode="automatic"`、`"approval"`、`"legacy"` | 応答を確定した受信ジョブの累計。shared では承認待ちを経由したかどうかで分類。legacy では端末側の承認を分類できない。                       |
+| `rime_job_leases_expired_total`         | カウンター   | なし                                         | 失効した lease を保守・別 claim などで閉じた回数。                                                                                         |
+| `rime_relay_connections`                | ゲージ       | `direction="inbound"` または `"outbound"`    | 接続中の内蔵 Relay の WebSocket と外部 Relay への WebSocket の本数。                                                                       |
+| `rime_errors_total`                     | カウンター   | `type`                                       | 固定種別は `api_unavailable`、`api_internal`、`job_storage`、`job_publish`、`push_delivery`、`relay_connect`、`server`、`panic`、`other`。 |
 
 Push から公開までの相関はプロセス内で、ジョブ単位・単調時計で測る。最初に専用の HTTP 接続へ
 POST を渡した時点を使うため、Push サービスの受理・端末の受信時刻とは異なる。複数端末、再送、
@@ -52,11 +52,20 @@ ID・入力・ネットワークアドレスはスクレイプに含まれない
 サーバーのログは `RUST_LOG`（既定 `info`）でレベルを選ぶ。構造化ログの例を示す。
 
 ```json
-{"timestamp_unix_ms":1780000000000,"level":"INFO","module":"rime_server","line":128,"event":"server_listening"}
+{
+  "timestamp_unix_ms": 1780000000000,
+  "level": "INFO",
+  "module": "rime_server::observability",
+  "line": 271,
+  "event": "server_listening",
+  "addr": "127.0.0.1:8080"
+}
 ```
 
 実行時のメッセージ・フィールド・スパンを整形せず、時刻、レベル、Rust モジュールと行番号、
 定義済みの `event` または `error_type` からログ行を生成する。テキストログにも同じ除去を適用する。
+起動通知の `addr` は、サーバー自身のリスナーから取得した実際の待ち受けアドレス。テキスト形式では
+`rime-server listening addr=127.0.0.1:8080` と出力する。クライアントの接続元 IP や転送ヘッダーは出力しない。
 Sentry はアプリケーションの失敗と Rust のパニックを、固定の例外型だけで分類する。パニックフックは
 元のパニック文字列を出力しない。ログレベルの設定と Sentry へのエラー送信は独立している。
 
@@ -68,7 +77,7 @@ Sentry の自動連携と `send_default_pii` は無効。Sentry の独立した 
 
 端末の持ち分・鍵、`nsec`、復旧キット、nonce、イベントの中身や `content`、
 NIP-44/04 の平文や暗号文、bunker URI の secret、招待コード、セッショントークン、
-Push 購読の endpoint や鍵、IP は 3 つの出力に含めない。招待を作成する管理コマンドなどの
+Push 購読の endpoint や鍵、クライアントの接続元 IP は 3 つの出力に含めない。招待を作成する管理コマンドなどの
 標準出力はオペレーター向けなので、収集対象はデーモンの標準出力だけにする。
 
 ## Alloy で Mimir と Loki に送る
