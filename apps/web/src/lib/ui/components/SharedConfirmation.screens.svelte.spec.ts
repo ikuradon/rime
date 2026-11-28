@@ -144,6 +144,10 @@ test("connect: the cards follow what the app asked for, and the unverified clien
   expect(grants[0]).toBe("自動で署名: なし");
   expect(grants[1]).toBe("自動で署名: ノート（投稿）、リアクション（kind 1、7）");
   expect(grants[2]).toBe(grants[1]);
+  // カード全体の文面が、実際の付与（expandTemplate）と一致する。静的な例示（リポスト・画像など）は出さない。
+  const cardText = [...document.querySelectorAll(".choice")].map((node) => node.textContent);
+  expect(cardText.join("\n")).not.toMatch(/リポスト|コメント|画像|動画|ファイル情報|長文/u);
+  expect(cardText[1]).toContain("申告された操作のうち、次の種類を確認なしで署名します。");
   // 求めた操作（自己申告）と、初回確認の暗号メソッド
   expect(screen.getByText("署名 kind 1、7")).toBeTruthy();
   expect(screen.getByText("復号する（NIP-44）（初回確認）")).toBeTruthy();
@@ -195,7 +199,7 @@ test("DM to another person: strong warning, 今後自動 stays disabled until th
     }),
   );
   expect(always.disabled).toBe(false);
-  expect(always.textContent).toContain("この相手・DM の暗号化だけ");
+  expect(always.textContent).toContain("この相手・DM の暗号化（NIP-44）だけ");
   await user.click(always);
   await vi.waitFor(async () => {
     expect((await mailbox.read(ids))?.selection).toEqual({
@@ -224,7 +228,7 @@ test("decrypting data addressed to me: warning is shown, no checkbox, 今後自�
   expect(screen.queryByRole("checkbox")).toBeNull();
   const always = await button(/^今後自動/u);
   expect(always.disabled).toBe(false);
-  expect(always.textContent).toContain("このアプリの復号だけ");
+  expect(always.textContent).toContain("このアプリの復号（NIP-44・自分宛て）だけ");
 });
 
 test("encrypting data addressed to me needs no strong warning", async () => {
@@ -282,9 +286,21 @@ test("accepted is not complete: steps show 受け付けました done and 完了
   expect(screen.queryByRole("button")).toBeNull();
 });
 
-test("accepted by another device says so", async () => {
+test("accepted by another device says so and never claims this device saved the choice", async () => {
   await setup(sign(7), { acceptedBy: hex(9) });
   expect(await screen.findByText("別の端末で受け付けました。", { selector: "span" })).toBeTruthy();
+  const steps = screen.getByRole("list", { name: "判断の進み具合" });
+  const items = within(steps).getAllByRole("listitem");
+  expect(items[0]?.textContent).toContain("判断が確定しています。");
+  expect(steps.textContent).not.toContain("この端末");
+});
+
+test("accepted from this device's own choice still says it was saved on this device", async () => {
+  await setup(sign(7), { acceptedBy: device });
+  const steps = await screen.findByRole("list", { name: "判断の進み具合" });
+  expect(within(steps).getAllByRole("listitem")[0]?.textContent).toContain(
+    "この端末に保存しました。",
+  );
 });
 
 test("completed: every step is done", async () => {
@@ -298,6 +314,11 @@ test("completed: every step is done", async () => {
       .map((item) => item.className),
   ).toEqual(["step done", "step done", "step done"]);
   expect(screen.getByText("処理済み")).toBeTruthy();
+  // 完了後に初めて開いた（この端末の送信を確かめていない）ので、端末は言わない。
+  expect(steps.textContent).not.toContain("この端末");
+  expect(within(steps).getAllByRole("listitem")[0]?.textContent).toContain(
+    "判断が確定しています。",
+  );
 });
 
 // ───── 残り時間（棒＋あと N 秒） ─────
@@ -316,4 +337,117 @@ test("the countdown shows a bar and 'あと N 秒', and the bar shrinks as time 
   expect(timer.querySelector("progress")?.getAttribute("max")).toBe("1000");
   expect(timer.querySelector("progress")?.getAttribute("value")).toBe("10");
   expect(timer.className).toContain("low");
+});
+
+// ───── 他人宛ての DM: キーボード・fence の更新・期限・二重押し ─────
+
+test("DM to another person by keyboard: Tab to the checkbox, Space ticks it, Enter on 今後自動 submits once", async () => {
+  const mailbox = await setup(crypto("nip44_encrypt", "other"));
+  const always = await button(/^今後自動/u);
+  const check = screen.getByRole<HTMLInputElement>("checkbox");
+  const user = userEvent.setup();
+  // 先頭から Tab で進むと、本文の鍵の展開のあと、帯のボタンより前にチェックへ着く。
+  await user.tab();
+  expect(document.activeElement?.tagName).toBe("SUMMARY");
+  await user.tab();
+  expect(document.activeElement).toBe(check);
+  await user.keyboard("[Enter]");
+  expect(check.checked).toBe(false);
+  expect(always.disabled).toBe(true);
+  await user.keyboard(" ");
+  expect(check.checked).toBe(true);
+  expect(always.disabled).toBe(false);
+  await user.tab();
+  expect(document.activeElement).toBe(await button("今回だけ"));
+  await user.tab();
+  expect(document.activeElement).toBe(always);
+  // Enter を続けて二度押しても、送信は一度だけ。
+  await user.keyboard("[Enter][Enter]");
+  await vi.waitFor(async () => {
+    expect((await mailbox.read(ids))?.selection).toEqual({
+      action: "always",
+      peerWarningAccepted: true,
+    });
+  });
+  expect(mocks.wake).toHaveBeenCalledTimes(1);
+});
+
+test("double-clicking 今後自動 after the checkbox submits once", async () => {
+  const mailbox = await setup(crypto("nip44_encrypt", "other"));
+  const user = userEvent.setup();
+  await user.click(
+    await screen.findByRole("checkbox", {
+      name: "この相手との内容がアプリに渡り得ることを確認しました。",
+    }),
+  );
+  await user.dblClick(await button(/^今後自動/u));
+  await vi.waitFor(async () => {
+    expect((await mailbox.read(ids))?.phase).toBe("submitted");
+  });
+  expect(mocks.wake).toHaveBeenCalledTimes(1);
+});
+
+test("a new fence clears the ticked checkbox and 今後自動 is disabled again", async () => {
+  const mailbox = await setup(crypto("nip44_encrypt", "other"));
+  const user = userEvent.setup();
+  const check = await screen.findByRole<HTMLInputElement>("checkbox");
+  await user.click(check);
+  expect(check.checked).toBe(true);
+  // サーバが承認待ちを作り直した（fence 2）。端末の行も同じ fence に更新される。
+  const display = crypto("nip44_encrypt", "other");
+  const second: JobOutcome = { ...wait, approval: { fence: 2, deadline } };
+  mocks.outcome.mockResolvedValue(second);
+  await mailbox.project(
+    accountId,
+    device,
+    second,
+    {
+      kind: "approval_pending",
+      jobId: job,
+      approvalFence: 2,
+      display,
+      displayHash: displayHash(display),
+      client,
+      requestId: "request",
+      requestHash: hex(5),
+      expiryResponseEventId: hex(6),
+      validUntilMax: 3000,
+    },
+    undefined,
+    new AbortController().signal,
+  );
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.waitFor(() => {
+    expect(screen.getByRole<HTMLInputElement>("checkbox").checked).toBe(false);
+  });
+  expect((await button(/^今後自動/u)).disabled).toBe(true);
+  await user.click(await button(/^今後自動/u));
+  expect((await mailbox.read(ids))?.phase).toBe("ready");
+});
+
+test("right after the deadline no choice can be made even with the checkbox ticked", async () => {
+  let now = 1000;
+  const mailbox = await setup(crypto("nip44_encrypt", "other"), { now: () => now });
+  await userEvent.setup().click(await screen.findByRole("checkbox"));
+  now = deadline;
+  expect(
+    await screen.findByText(
+      "受付期限を過ぎました。要求の状態を確認しています。",
+      {},
+      { timeout: 2500 },
+    ),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button")).toBeNull();
+  expect((await mailbox.read(ids))?.phase).toBe("ready");
+  expect(mocks.wake).not.toHaveBeenCalled();
+});
+
+// ───── 操作の帯が本文を隠さない（文面の順序） ─────
+
+test("the re-send note and a save failure come before the action bar, never after it", async () => {
+  await setup(sign(7));
+  const bar = (await screen.findByRole("button", { name: "今回だけ" })).closest(".actionbar");
+  const note = screen.getByText(/依頼元が先に時間切れになった場合/u);
+  expect(bar).not.toBeNull();
+  expect(note.compareDocumentPosition(bar as Node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });

@@ -1,6 +1,11 @@
 import { alwaysConfirm } from "../signer/sign-rules.ts";
 import { burstWarning } from "../signer/shared-proposal.ts";
-import { expandTemplate, knownKinds, type PermissionTemplate } from "../signer/templates.ts";
+import {
+  expandTemplate,
+  knownKinds,
+  parsePermissionClaims,
+  type PermissionTemplate,
+} from "../signer/templates.ts";
 import type { ApprovalDisplay } from "../sync/shared-types.ts";
 import { kindName, TEMPLATE_CARDS, TEMPLATE_ORDER, kindLabel } from "./kinds.ts";
 
@@ -70,7 +75,10 @@ function cryptoView(display: ApprovalDisplay): ConfirmView {
     ...(warning === undefined ? {} : { warning }),
     alwaysConfirm: false,
     burst: false,
-    alwaysNote: other ? `この相手・${action}だけ` : `このアプリの${action}だけ`,
+    // 付与の範囲（アプリ × メソッド × 相手の鍵）をそのまま言う。自分宛てであることも明記する。
+    alwaysNote: other
+      ? `この相手・${action}（${protocol}）だけ`
+      : `このアプリの${action}（${protocol}・自分宛て）だけ`,
   };
 }
 
@@ -111,14 +119,23 @@ export interface TemplateCard {
   grants: string;
 }
 
+/** 説明文は、実際に付与される kind の数と申告の有無だけから作る（kind の例示は `grants` に出す）。 */
+function summaryOf(id: PermissionTemplate, count: number, declared: boolean): string {
+  if (id === "minimal") return "まずは様子を見たいとき。署名のたびに確認します。";
+  if (count === 0)
+    return "この申告には、自動で署名できる種類がありません。署名のたびに確認します。";
+  return `${declared ? "申告された操作のうち、" : ""}次の種類を確認なしで署名します。ほかは署名のたびに確認します。`;
+}
+
 /** 接続のテンプレートのカード。付与される kind は `expandTemplate` から作る（表示と付与を同じ定義にする）。 */
 export function templateCards(requested: string | null | undefined): TemplateCard[] {
+  const { declared } = parsePermissionClaims(requested ?? null);
   return TEMPLATE_ORDER.map((id) => {
     const kinds = expandTemplate(id, requested ?? null).signKinds;
     return {
       id,
       label: TEMPLATE_CARDS[id].label,
-      summary: TEMPLATE_CARDS[id].summary,
+      summary: summaryOf(id, kinds.length, declared),
       recommended: TEMPLATE_CARDS[id].recommended === true,
       kinds,
       grants:

@@ -53,6 +53,52 @@ test("the card text names each granted kind with its number", () => {
   ]);
 });
 
+test("the whole card text is built from the real grant: narrow, empty and wide requests", () => {
+  const narrow = templateCards("sign_event:1,sign_event:7,nip44_decrypt");
+  expect(narrow.map((card) => [card.summary, card.grants])).toEqual([
+    ["まずは様子を見たいとき。署名のたびに確認します。", "自動で署名: なし"],
+    [
+      "申告された操作のうち、次の種類を確認なしで署名します。ほかは署名のたびに確認します。",
+      "自動で署名: ノート（投稿）、リアクション（kind 1、7）",
+    ],
+    [
+      "申告された操作のうち、次の種類を確認なしで署名します。ほかは署名のたびに確認します。",
+      "自動で署名: ノート（投稿）、リアクション（kind 1、7）",
+    ],
+  ]);
+  // 暗号だけの申告: どのカードも「署名はなし」で、自動で署名すると言わない。
+  const cryptoOnly = templateCards("nip44_decrypt,nip04_encrypt");
+  expect(cryptoOnly.map((card) => card.grants)).toEqual([
+    "自動で署名: なし",
+    "自動で署名: なし",
+    "自動で署名: なし",
+  ]);
+  expect(cryptoOnly[1]?.summary).toBe(
+    "この申告には、自動で署名できる種類がありません。署名のたびに確認します。",
+  );
+  expect(cryptoOnly[2]?.summary).toBe(cryptoOnly[1]?.summary);
+  expect(cryptoOnly.flatMap((card) => card.kinds)).toEqual([]);
+  // 毎回確認の kind だけの申告も空集合。
+  expect(templateCards("sign_event:3,sign_event:22242").flatMap((card) => card.kinds)).toEqual([]);
+  // 広い申告: 広めは申告の kind のうち広めの範囲を、基本は基本の範囲を言う。
+  const wide = templateCards(
+    "sign_event:1,sign_event:6,sign_event:7,sign_event:16,sign_event:20,sign_event:30023",
+  );
+  expect(wide[1]?.grants).toBe(
+    "自動で署名: ノート（投稿）、リポスト、リアクション、汎用リポスト（kind 1、6、7、16）",
+  );
+  expect(wide[2]?.grants).toBe(
+    "自動で署名: ノート（投稿）、リポスト、リアクション、汎用リポスト、画像、長文記事（kind 1、6、7、16、20、30023）",
+  );
+  // 申告なしは、テンプレート全体。説明に「申告された操作のうち」とは言わない。
+  expect(templateCards(null)[1]?.summary).toBe(
+    "次の種類を確認なしで署名します。ほかは署名のたびに確認します。",
+  );
+  // どの説明にも、付与と無関係な静的な例示（リポスト・画像など）は入らない。
+  const prose = [...narrow, ...cryptoOnly, ...wide].map((card) => card.summary).join("");
+  expect(prose).not.toMatch(/リポスト|コメント|画像|動画|ファイル情報|長文/u);
+});
+
 test("the three templates are shown in the order minimal, basic, broad with minimal recommended", () => {
   expect(TEMPLATE_ORDER).toEqual(ids);
   expect([...TEMPLATE_ORDER].toSorted()).toEqual(Object.keys(templates).toSorted());

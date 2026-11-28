@@ -45,23 +45,16 @@ export function kindLabel(kind: number): string {
   return knownKinds.has(kind) ? `${kindName(kind)} · kind ${kind}` : `未登録の種類 (kind ${kind})`;
 }
 
-/** 接続のテンプレートのカードに出す文（表示だけ）。付与する kind の一覧は含めず、定義（templates）から別に作る。 */
+/**
+ * 接続のテンプレートのカードの名前（表示だけ）。説明文は付与される kind から `templateCards` が作る。
+ * ここに「リポストを含む」のような静的な例示を置かない（申告で絞ると、実際の付与とずれるため）。
+ */
 export const TEMPLATE_CARDS: Readonly<
-  Record<PermissionTemplate, { label: string; summary: string; recommended?: true }>
+  Record<PermissionTemplate, { label: string; recommended?: true }>
 > = {
-  minimal: {
-    label: "最小",
-    summary: "まずは様子を見たいとき。署名のたびに確認します。",
-    recommended: true,
-  },
-  basic: {
-    label: "基本",
-    summary: "投稿・リポスト・リアクション・コメントなどを、確認なしで署名します。",
-  },
-  broad: {
-    label: "広め",
-    summary: "基本に加えて、画像・動画・ファイル情報・長文なども、確認なしで署名します。",
-  },
+  minimal: { label: "最小", recommended: true },
+  basic: { label: "基本" },
+  broad: { label: "広め" },
 };
 
 /** カードを並べる順（最小・基本・広め）。`templates` のすべてを含むことは試験で確かめる。 */

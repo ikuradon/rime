@@ -151,7 +151,14 @@
 
   function steps(stage: "submitted" | "accepted", other: boolean): Step[] {
     return [
-      { title: "選びました", detail: "この端末に保存しました。", state: "done" },
+      // 「この端末」と言うのは、この端末からの送信を確かめられたときだけ（送信済み、または自分の判断が採用された）。
+      // 別の端末で採用された場合は、端末を言わずに判断が確定したことを伝える。
+      {
+        title: "選びました",
+        detail:
+          stage === "accepted" && other ? "判断が確定しています。" : "この端末に保存しました。",
+        state: "done",
+      },
       stage === "submitted"
         ? { title: "受け付けました", detail: "共有の確認を待っています。", state: "now" }
         : {
@@ -177,7 +184,7 @@
     <Steps
       label="判断の進み具合"
       steps={[
-        { title: "選びました", detail: "この端末に保存しました。", state: "done" },
+        { title: "選びました", detail: "判断が確定しています。", state: "done" },
         { title: "受け付けました", detail: "判断が確定しました。", state: "done" },
         { title: "完了", detail: "アプリへの応答を、サーバが確かめました。", state: "done" },
       ]}
@@ -331,6 +338,18 @@
       </div>
     {/if}
   {/if}
+  <!-- 再送の案内と保存の失敗は、操作の帯の手前に置く（帯が本文に重ならない）。 -->
+  {#if row.phase !== "ready"}
+    <p class="notice vio">
+      処理が完了していない場合は、期限までにいずれかの端末で Rime を開いてください。
+    </p>
+  {/if}
+  <p class="muted small">
+    依頼元が先に時間切れになった場合、承認後に依頼元で同じ操作を送り直してください。
+  </p>
+  {#if failure}
+    <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
+  {/if}
   {#if row.phase === "ready" && remaining > 0}
     {#if row.display.method !== "connect"}
       <h2 class="section">どうしますか</h2>
@@ -402,16 +421,8 @@
       </div>
     </div>
   {/if}
-  {#if row.phase !== "ready"}
-    <p class="notice vio">
-      処理が完了していない場合は、期限までにいずれかの端末で Rime を開いてください。
-    </p>
-  {/if}
-  <p class="muted small">
-    依頼元が先に時間切れになった場合、承認後に依頼元で同じ操作を送り直してください。
-  </p>
 {/if}
-{#if failure}
+{#if failure && row === undefined}
   <p class="error" role="alert">判断を保存できませんでした。もう一度お試しください。</p>
 {/if}
 <p><a href={resolve("/")}>ホームへ</a></p>

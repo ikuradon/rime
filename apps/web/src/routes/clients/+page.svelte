@@ -171,6 +171,11 @@
     );
   }
 
+  // 共有（API 版 2）か、従来（版 1。既定）か。判断の仕組みが違うので、説明も分ける。
+  const shared = $derived(app.account?.api.protocol === 2);
+  const SHARED_NOTICE =
+    "ここで保存されるのは「イベントに署名する」と kind の範囲だけです。適用すると、このアプリですでに「今後自動」にした相手ごとの暗号の許可は消え、次に頼まれたときにまた確認します（暗号のスイッチは、相手ごとの自動許可にはなりません）。";
+
   function short(key: string): string {
     return `${key.slice(0, 8)}…${key.slice(-6)}`;
   }
@@ -248,6 +253,7 @@
                 : MINIMAL_PERMISSIONS}
               submitLabel={editing.kind === "unblock" ? "解除して承認する" : "この権限にする"}
               {busy}
+              notice={shared ? SHARED_NOTICE : undefined}
               onsubmit={approve}
               oncancel={() => {
                 editing = undefined;
@@ -318,18 +324,26 @@
         </li>
       {/each}
     </ul>
-    <h2 class="section">どのアプリでも、いつも毎回確認する種類</h2>
-    <p class="muted small">
-      次の種類は、権限を変えても「今後自動」にはできません。署名のたびに確認します。
-    </p>
-    <ul class="list" aria-label="いつも毎回確認する種類の一覧">
-      {#each alwaysConfirmKinds() as kind (kind)}
-        <li class="locked">
-          <span class="tx"><b>{kindLabel(kind)}</b></span>
-          <span class="chip warn">毎回確認</span>
-        </li>
-      {/each}
-    </ul>
+    {#if shared}
+      <h2 class="section">どのアプリでも、いつも毎回確認する種類</h2>
+      <p class="muted small">
+        次の種類は、権限を変えても「今後自動」にはできません。署名のたびに確認します。
+      </p>
+      <ul class="list" aria-label="いつも毎回確認する種類の一覧">
+        {#each alwaysConfirmKinds() as kind (kind)}
+          <li class="locked">
+            <span class="tx"><b>{kindLabel(kind)}</b></span>
+            <span class="chip warn">毎回確認</span>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="notice" data-testid="legacy-note">
+        この署名器は従来の方式（版 1）です。ここで選んだメソッドと kind
+        の範囲は、そのまま確認なしで許可されます（プロフィール・フォローなどの kind
+        も、範囲に入れれば確認なしで署名します）。
+      </p>
+    {/if}
     <h2 class="section">常に拒否</h2>
     <ul class="list" aria-label="常に拒否する種類の一覧">
       <li>
