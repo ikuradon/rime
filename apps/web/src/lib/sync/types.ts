@@ -107,6 +107,8 @@ export interface PermissionSnapshot {
   readonly memberVersion?: number;
   readonly members?: readonly string[];
   lastNarrowing?(client: string): number;
+  /** Position of the last connection, logout or block in the verified log. */
+  connectionSeq?(client: string): number;
   /** The verified request and its current job at this snapshot's head. */
   currentRequest(
     client: string,

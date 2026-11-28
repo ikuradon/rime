@@ -86,6 +86,9 @@ class DevicePermissionLog implements PermissionLog {
           const entry = state.clients.get(client);
           return entry === undefined ? 0 : lastNarrowing(entry);
         },
+        connectionSeq(client) {
+          return state.clients.get(client)?.connectionSeq ?? 0;
+        },
         currentRequest(client, requestId) {
           const request = currentRequest(state, { client, requestId });
           return request === undefined

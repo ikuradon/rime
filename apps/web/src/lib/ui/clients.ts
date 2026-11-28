@@ -1,59 +1,22 @@
 import type { ClientSession, ClientSessionList } from "@rime/api-types";
-import { ApiFailure, opId, type ApiClient } from "../api/index.ts";
+import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
-import type { Collision, LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
+import { loadLogouts } from "./client-logout.ts";
+import { append, pendingStorage, snapshotOf, type ClientSettings } from "./client-settings.ts";
 
-/** 設定画面から行うクライアントの操作（設計書 4.4.5〜4.4.7）。 */
-export interface ClientSettings {
-  api: ApiClient;
-  log: PermissionLog;
-  accountId: string;
-  signerKey: string;
-  /** 中断した承認を残す保存先。画面では localStorage。 */
-  pending?: Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
-}
+export { logoutClient, resumeLogouts } from "./client-logout.ts";
+export type { ClientSettings } from "./client-settings.ts";
 
 export interface ClientRow {
   client: string;
-  /** 権限ログの畳み込みの結果。サーバの行しか無いとき（ログ未反映）は undefined。 */
+  /** 権限ログで有効な接続があるか。 */
   connected: boolean;
   blocked: boolean;
   permissions: Permissions | undefined;
-  /** サーバの行。世代は block の解除と承認のし直しで使う。 */
+  /** 状態の確認と世代付きの設定操作に使うサーバの行。 */
   session: ClientSession | undefined;
-}
-
-const MAX_ATTEMPTS = 4;
-
-/** 権限ログへの追記。head が進んでいたら（behind）読み直して数回やり直す。 */
-async function append(settings: ClientSettings, decision: LogDecision): Promise<void> {
-  /* oxlint-disable eslint/no-await-in-loop */
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-    const reply = await settings.log.appendDecision(await snapshotOf(settings.log), decision);
-    if (reply.result === "appended") return;
-    // 同じ内容の記録がすでに確定している（確定のあとで中断した）なら、完了として扱う。別の内容は衝突のまま。
-    if (reply.result === "tag_taken" && sameDecision(reply.collision, decision)) return;
-    if (reply.result !== "behind") break;
-  }
-  /* oxlint-enable eslint/no-await-in-loop */
-  throw new ApiFailure("conflict");
-}
-
-function sameDecision(collision: Collision, decision: LogDecision): boolean {
-  const taken = collision.kind === "record" ? collision.record : undefined;
-  return (
-    taken !== undefined &&
-    "operationId" in taken &&
-    "operationId" in decision &&
-    taken.kind === decision.kind &&
-    taken.operationId === decision.operationId
-  );
-}
-
-async function snapshotOf(log: PermissionLog): Promise<PermissionSnapshot> {
-  const result = await log.catchUp();
-  if (result.result !== "current") throw new ApiFailure("unavailable");
-  return result.snapshot;
+  connectionSeq: number;
+  logoutPending: boolean;
 }
 
 /** 一覧: 権限ログの状態（端末が判断した正）とサーバの行（世代）を合わせる。 */
@@ -62,6 +25,7 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
     snapshotOf(settings.log),
     settings.api.request<ClientSessionList>("GET", "/v1/sessions"),
   ]);
+  const pending = new Set(loadLogouts(settings).map((op) => op.client));
   const sessions = new Map(
     list.sessions
       .filter((row) => row.signer_key === settings.signerKey)
@@ -69,12 +33,15 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
   );
   const rows = new Map<string, ClientRow>();
   for (const [client, state] of snapshot.clients) {
+    const session = sessions.get(client);
     rows.set(client, {
       client,
       connected: state.connected,
-      blocked: state.blocked,
+      blocked: state.blocked || session?.state === "blocked",
       permissions: state.permissions,
-      session: sessions.get(client),
+      session,
+      connectionSeq: snapshot.connectionSeq?.(client) ?? 0,
+      logoutPending: pending.has(client),
     });
   }
   for (const [client, session] of sessions) {
@@ -85,17 +52,19 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
         blocked: session.state === "blocked",
         permissions: undefined,
         session,
+        connectionSeq: 0,
+        logoutPending: pending.has(client),
       });
     }
   }
   return [...rows.values()].toSorted((a, b) => a.client.localeCompare(b.client));
 }
 
-/** logout・block・権限の取り消し。狭める変更は記録した時点で効くので、先にログに書く。 */
+/** block・権限の取り消し。狭める変更は記録した時点で効くので、先にログに書く。 */
 export async function restrictClient(
   settings: ClientSettings,
   client: string,
-  effect: "logout" | "block" | "revoke",
+  effect: "block" | "revoke",
   generation: number,
 ): Promise<void> {
   const operationId = opId();
@@ -125,15 +94,9 @@ export interface PendingApproval {
   stage: "http" | "confirm";
 }
 
-type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
-
 // 操作 ID ごとに別のキーへ保存する。別のタブの操作を上書き・削除しない。
 function pendingPrefix(settings: ClientSettings): string {
   return `rime.pending-approval:${settings.accountId}:`;
-}
-
-function pendingStorage(settings: ClientSettings): PendingStorage {
-  return settings.pending ?? localStorage;
 }
 
 function parsePending(text: string | null): PendingApproval | undefined {

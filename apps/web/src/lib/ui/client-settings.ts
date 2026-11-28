@@ -1,0 +1,62 @@
+import { ApiFailure, type ApiClient } from "../api/index.ts";
+import type { Collision, LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
+
+type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
+
+/** 設定画面から行うクライアントの操作（設計書 4.4.5〜4.4.7）。 */
+export interface ClientSettings {
+  api: ApiClient;
+  log: PermissionLog;
+  accountId: string;
+  signerKey: string;
+  /** 中断した設定操作を残す保存先。画面では localStorage。 */
+  pending?: PendingStorage;
+}
+
+const MAX_ATTEMPTS = 4;
+
+/** 権限ログへの追記。head が進んでいたら（behind）読み直して数回やり直す。 */
+export async function append(
+  settings: ClientSettings,
+  decision: LogDecision,
+  shouldAppend?: (snapshot: PermissionSnapshot) => Promise<boolean>,
+): Promise<void> {
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    const snapshot = await snapshotOf(settings.log);
+    if (shouldAppend !== undefined && !(await shouldAppend(snapshot))) return;
+    const reply = await settings.log.appendDecision(snapshot, decision);
+    if (reply.result === "appended") return;
+    // 同じ内容の記録がすでに確定している（確定のあとで中断した）なら、完了として扱う。別の内容は衝突のまま。
+    if (reply.result === "tag_taken" && sameDecision(reply.collision, decision)) return;
+    if (reply.result === "unavailable") throw new ApiFailure("unavailable");
+    if (reply.result !== "behind") break;
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  throw new ApiFailure("conflict");
+}
+
+function sameDecision(collision: Collision, decision: LogDecision): boolean {
+  const taken = collision.kind === "record" ? collision.record : undefined;
+  if (
+    taken === undefined ||
+    !("operationId" in taken) ||
+    !("operationId" in decision) ||
+    taken.kind !== decision.kind ||
+    taken.operationId !== decision.operationId
+  )
+    return false;
+  if (taken.kind === "restrict" && decision.kind === "restrict")
+    return taken.client === decision.client && taken.effect.kind === decision.effect.kind;
+  return true;
+}
+
+export async function snapshotOf(log: PermissionLog): Promise<PermissionSnapshot> {
+  const result = await log.catchUp();
+  if (result.result !== "current") throw new ApiFailure("unavailable");
+  return result.snapshot;
+}
+
+export function pendingStorage(settings: ClientSettings): PendingStorage {
+  return settings.pending ?? localStorage;
+}
