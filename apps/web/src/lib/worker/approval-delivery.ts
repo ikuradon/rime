@@ -15,7 +15,7 @@ export function approvalDelivery(
   clients: ApprovalClients,
   origin: string,
   channel: Pick<BroadcastChannel, "postMessage"> | undefined,
-  diagnostics: Pick<WorkerDiagnostics, "local">,
+  diagnostics: Pick<WorkerDiagnostics<"worker">, "local">,
 ): (account: string, job: string, signal: AbortSignal) => Promise<void> {
   return async (account, job, signal) => {
     const hint = { type: "approval.changed", account, job };

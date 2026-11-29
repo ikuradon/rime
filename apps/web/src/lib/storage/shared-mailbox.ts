@@ -199,59 +199,65 @@ export class SharedMailbox {
     const ref = writer === undefined ? undefined : jobDevice(writer);
     if (ref === undefined || ref.account !== account || ref.key !== device || ref.origin !== origin)
       return false;
-    const expected = await this.read(ids, signal);
+    let concurrentlyChanged = false;
     const wait = outcome.approval;
-    return this.update(
-      ids,
-      (old) => {
-        if (
-          JSON.stringify(old) !== JSON.stringify(expected) ||
-          (old?.revision === ref.revision && wait !== undefined && old.fence > wait.fence)
-        )
-          return false;
-        if (wait === undefined || pending === undefined || wait.fence !== pending.approvalFence)
-          return old === undefined ? intentOnly : undefined;
-        const same =
-          old?.revision === ref.revision &&
-          old.fence === wait.fence &&
-          old.digest === pending.displayHash;
-        if (
-          same &&
-          old.deadline === wait.deadline &&
-          (acceptedBy === undefined || old.phase === "accepted")
-        )
-          return acceptedBy === undefined ? false : intentOnly;
-        return {
-          ...ids,
-          fence: wait.fence,
-          revision: ref.revision,
-          origin: ref.origin,
-          digest: pending.displayHash,
-          deadline: wait.deadline,
-          display: pending.display,
-          client: pending.client,
-          phase:
-            acceptedBy === undefined
-              ? same && old?.phase === "submitted"
-                ? "submitted"
-                : "ready"
-              : "accepted",
-          ...(acceptedBy !== undefined && acceptedBy !== device ? { other: true } : {}),
-          ...(same && old?.approvalNotified === true ? { approvalNotified: true } : {}),
-          ...(same && old?.notificationInstance !== undefined
-            ? { notificationInstance: old.notificationInstance }
-            : {}),
-          ...(acceptedBy === undefined && same && old?.selection !== undefined
-            ? { selection: old.selection }
-            : {}),
-          expiresAt: Date.now() + 48 * 60 * 60 * 1000,
-        };
-      },
-      signal,
-      ref,
-      writer,
-      pending === undefined || acceptedBy !== undefined ? { fence: wait?.fence } : undefined,
-    );
+    // oxlint-disable-next-line eslint/max-lines-per-function -- Compare and construct the projected form in one transaction.
+    const apply = (expected: SharedApprovalRow | undefined) =>
+      this.update(
+        ids,
+        (old) => {
+          if (JSON.stringify(old) !== JSON.stringify(expected)) {
+            concurrentlyChanged = true;
+            return false;
+          }
+          if (old?.revision === ref.revision && wait !== undefined && old.fence > wait.fence)
+            return false;
+          if (wait === undefined || pending === undefined || wait.fence !== pending.approvalFence)
+            return old === undefined ? intentOnly : undefined;
+          const same =
+            old?.revision === ref.revision &&
+            old.fence === wait.fence &&
+            old.digest === pending.displayHash;
+          if (
+            same &&
+            old.deadline === wait.deadline &&
+            (acceptedBy === undefined || old.phase === "accepted")
+          )
+            return acceptedBy === undefined ? false : intentOnly;
+          return {
+            ...ids,
+            fence: wait.fence,
+            revision: ref.revision,
+            origin: ref.origin,
+            digest: pending.displayHash,
+            deadline: wait.deadline,
+            display: pending.display,
+            client: pending.client,
+            phase:
+              acceptedBy === undefined
+                ? same && old?.phase === "submitted"
+                  ? "submitted"
+                  : "ready"
+                : "accepted",
+            ...(acceptedBy !== undefined && acceptedBy !== device ? { other: true } : {}),
+            ...(same && old?.approvalNotified === true ? { approvalNotified: true } : {}),
+            ...(same && old?.notificationInstance !== undefined
+              ? { notificationInstance: old.notificationInstance }
+              : {}),
+            ...(acceptedBy === undefined && same && old?.selection !== undefined
+              ? { selection: old.selection }
+              : {}),
+            expiresAt: Date.now() + 48 * 60 * 60 * 1000,
+          };
+        },
+        signal,
+        ref,
+        writer,
+        pending === undefined || acceptedBy !== undefined ? { fence: wait?.fence } : undefined,
+      );
+    const applied = await apply(await this.read(ids, signal));
+    // A page can submit while this job owns its lock. Reevaluate once from the latest row.
+    return concurrentlyChanged ? apply(await this.read(ids, signal)) : applied;
   }
 
   markApprovalNotified(

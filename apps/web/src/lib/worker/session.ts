@@ -18,6 +18,7 @@ function sessionOf(
   found: NonNullable<Ready>,
   hooks: SessionHooks,
   stage?: SignerOptions["stage"],
+  report?: WorkerDeps["report"],
 ): WorkerSession {
   const { key, accountId, identity, current } = found;
   // 通信はジョブの締め切りで打ち切る（待ちが止まってもロックを持ち続けない）。
@@ -69,7 +70,14 @@ function sessionOf(
         message,
       ),
     refreshDevices: () =>
-      refreshDeviceList({ api, db: rt.db, accountId, deviceKey: key.publicKey, wasm }),
+      refreshDeviceList({
+        api,
+        db: rt.db,
+        accountId,
+        deviceKey: key.publicKey,
+        wasm,
+        ...(report === undefined ? {} : { report }),
+      }),
     close: () => {
       key.free();
     },
@@ -84,6 +92,7 @@ export function openWorkerSession(
   origin: string,
   clock: ServerClock,
   stage?: SignerOptions["stage"],
+  report?: WorkerDeps["report"],
 ): WorkerDeps["open"] {
   return async (hooks) => {
     const rt = await runtime(origin);
@@ -97,7 +106,7 @@ export function openWorkerSession(
         found.key.free();
         return null;
       }
-      return sessionOf(rt, clock, found, hooks, stage);
+      return sessionOf(rt, clock, found, hooks, stage, report);
     } catch (error) {
       found.key.free();
       throw error;

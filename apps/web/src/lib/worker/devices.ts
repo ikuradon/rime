@@ -3,6 +3,7 @@ import { confirmRevokedPairs } from "../account/revocation.ts";
 import type { AccountWasm } from "../account/wasm.ts";
 import type { ApiClient } from "../api/index.ts";
 import { observeCurrentDevice, type DbSource } from "../storage/index.ts";
+import type { WorkerDeps } from "./handler-types.ts";
 
 /**
  * devices_changed の push: GET /v1/devices を認証つきで取り直し、自分がこのアカウントの現役の端末であることを
@@ -15,6 +16,7 @@ export async function refreshDeviceList(env: {
   accountId: string;
   deviceKey: string;
   wasm?: Pick<AccountWasm, "DeviceShare">;
+  report?: WorkerDeps["report"];
 }): Promise<void> {
   const current = await observeCurrentDevice(env.db, env.api.origin, {
     key: env.deviceKey,
@@ -23,7 +25,10 @@ export async function refreshDeviceList(env: {
   if (current === undefined) return;
   const list = await devices(env.api);
   const self = list.devices.find((device) => device.device_key === env.deviceKey);
-  if (env.wasm !== undefined) await confirmRevokedPairs(env.wasm, env.db, current, list);
+  if (env.wasm !== undefined)
+    await confirmRevokedPairs(env.wasm, env.db, current, list).catch((error: unknown) => {
+      env.report?.("devices.revoked-pairs", error);
+    });
   if (list.account_id !== env.accountId || self?.state !== "active") return;
   await knownSharesForReshare(env.db, list, env.accountId, "user", current);
 }

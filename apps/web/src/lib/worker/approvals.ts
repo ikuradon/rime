@@ -65,7 +65,7 @@ export class ApprovalHub {
     private readonly channel: Outbox,
     private readonly now: () => number,
     private readonly mailbox?: ApprovalMailbox,
-    private readonly diagnostics?: WorkerDiagnostics,
+    private readonly diagnostics?: WorkerDiagnostics<"worker">,
   ) {}
 
   /**

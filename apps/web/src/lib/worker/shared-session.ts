@@ -6,7 +6,7 @@ import { jobProtocol } from "../ui/runtime.ts";
 import { ClockedApi } from "./clocked-api.ts";
 import type { ServerClock } from "./clock.ts";
 import { ready, runtime } from "./session-runtime.ts";
-import type { SharedSession } from "./shared-worker.ts";
+import { jobFenceRejected, type SharedSession } from "./shared-worker.ts";
 import { gatedFetch } from "./transport.ts";
 
 // oxlint-disable eslint/max-lines-per-function -- a scoped signer owns one WASM key and one transport
@@ -28,10 +28,8 @@ export function openSharedSession(
     const { key, accountId, identity, current } = found;
     try {
       signal.throwIfAborted();
-      if (writer !== undefined && !(await fenceJob(rt.db, writer, current, signal))) {
-        key.free();
-        return null;
-      }
+      if (writer !== undefined && !(await fenceJob(rt.db, writer, current, signal)))
+        throw jobFenceRejected;
       const api = new ClockedApi(
         clock,
         rt.origin,
@@ -65,7 +63,6 @@ export function openSharedSession(
         wasm,
         log,
         ...(writer === undefined ? {} : { jobWriter: writer }),
-        ...(writer === undefined ? {} : { writer }),
         ...(stage === undefined ? {} : { stage }),
       });
       return {
@@ -73,6 +70,7 @@ export function openSharedSession(
         device: key.publicKey,
         jobs: new Jobs(api),
         log,
+        ...(writer === undefined ? {} : { writer }),
         run: (outcome) => signer.handleShared(outcome),
         close: () => {
           key.free();

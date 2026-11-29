@@ -70,6 +70,8 @@ export interface SharedSession {
   close(): void;
 }
 
+export const jobFenceRejected = new Error("job_fence_rejected");
+
 type OpenShared = (
   signal: AbortSignal,
   releaseSignal: AbortSignal,
@@ -576,7 +578,7 @@ export class SharedWorker {
                 signal,
               );
               if (ref === undefined || !(await fenceJob(this.options.db, writer, ref, signal)))
-                return;
+                throw jobFenceRejected;
               session.writer = writer;
             }
             const outcome = await session.jobs.outcome(job);
@@ -589,8 +591,11 @@ export class SharedWorker {
       }
       // oxlint-enable eslint/no-await-in-loop
     } catch (error) {
-      this.options.diagnostic?.("job-failed", job);
-      this.options.report?.("approval.job", error);
+      if (error === jobFenceRejected) this.options.diagnostic?.("job-fence-rejected", job);
+      else {
+        this.options.diagnostic?.("job-failed", job);
+        this.options.report?.("approval.job", error);
+      }
     }
   }
 

@@ -264,6 +264,26 @@ test("R2: a pending approval is the first notice and a later push only needs a c
   expect(r.show.mock.lastCall?.[0].options.silent).toBe(true);
 });
 
+test("a rejected job fence emits a fixed diagnostic and skips the outcome request", async () => {
+  const r = await rig();
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  try {
+    await rawCommit(r.db, [STORES.deviceAccounts], (tx) => {
+      tx.objectStore(STORES.deviceAccounts).clear();
+    });
+    await r.make(undefined, undefined, diagnostic).resume(account, job);
+    expect(diagnostic.mock.calls).toEqual([
+      ["resume", job],
+      ["job-fence-rejected", job],
+    ]);
+    expect(r.inspect).not.toHaveBeenCalled();
+    expect(r.report).not.toHaveBeenCalled();
+  } finally {
+    r.db.close();
+  }
+});
+
 test("R2: a push waits briefly for the job lock and publishes the approval notice", async () => {
   const r = await rig();
   const release = Promise.withResolvers<void>();

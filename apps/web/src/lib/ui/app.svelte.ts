@@ -88,7 +88,9 @@ export class AppState {
       const list = await devices(
         account.api.withSignal(AbortSignal.timeout(DEVICE_REFRESH_TIMEOUT_MS)),
       );
-      await confirmRevokedPairs(rt.wasm, rt.db, ref, list);
+      await confirmRevokedPairs(rt.wasm, rt.db, ref, list).catch(() => {
+        console.warn("Could not save revoked device pairs");
+      });
       if (this.account !== account) return undefined;
       this.list = list;
       return list;

@@ -209,43 +209,58 @@ test("a job capability loses its authority when the lock callback returns", asyn
   }
 });
 
-test("projection leaves a row that changes between observation and the write untouched", async () => {
-  const { db, other, mailbox } = await fixture();
-  try {
-    await runTestJob(db, origin, account, job, async (writer) => {
-      await mailbox.project(account, device, wait, pending, undefined, signal(), origin, writer);
-      const original = await mailbox.read(ids);
-      if (original === undefined) throw new Error("missing original approval");
-      const newer = { ...original, phase: "submitted", selection: { action: "deny" } } as const;
-      let expected: Awaited<ReturnType<typeof snapshotStorage>> | undefined;
-      const replaced = vi.spyOn(mailbox, "read").mockImplementationOnce(async () => {
-        await rawPut(other, STORES.approvalMailbox, ["shared", account, device, job], newer);
-        expected = await snapshotStorage(other);
-        return original;
+test.each(["submitted", "newer fence"])(
+  "projection rereads a concurrently changed row (%s)",
+  async (change) => {
+    const { db, other, mailbox } = await fixture();
+    try {
+      await runTestJob(db, origin, account, job, async (writer) => {
+        await mailbox.project(account, device, wait, pending, undefined, signal(), origin, writer);
+        const original = await mailbox.read(ids);
+        if (original === undefined) throw new Error("missing original approval");
+        const submitted = {
+          ...original,
+          phase: "submitted",
+          selection: { action: "deny" },
+        } as const;
+        const newer =
+          change === "submitted" ? submitted : { ...submitted, fence: original.fence + 1 };
+        let expected: Awaited<ReturnType<typeof snapshotStorage>> | undefined;
+        const replaced = vi.spyOn(mailbox, "read").mockImplementationOnce(async () => {
+          await rawPut(other, STORES.approvalMailbox, ["shared", account, device, job], newer);
+          expected = await snapshotStorage(other);
+          return original;
+        });
+        try {
+          expect(
+            await mailbox.project(
+              account,
+              device,
+              wait,
+              undefined,
+              undefined,
+              signal(),
+              origin,
+              writer,
+            ),
+          ).toBe(change === "submitted");
+          expect(replaced).toHaveBeenCalledTimes(2);
+          if (change === "submitted") {
+            await expect(mailbox.read(ids)).resolves.toBeUndefined();
+            await expect(new NotificationMailbox(other).cleanups()).resolves.toMatchObject([
+              { account, job, fence: original.fence, device, revision: original.revision },
+            ]);
+          } else expect(await snapshotStorage(other)).toEqual(expected);
+        } finally {
+          replaced.mockRestore();
+        }
       });
-      try {
-        expect(
-          await mailbox.project(
-            account,
-            device,
-            wait,
-            undefined,
-            undefined,
-            signal(),
-            origin,
-            writer,
-          ),
-        ).toBe(false);
-        expect(await snapshotStorage(other)).toEqual(expected);
-      } finally {
-        replaced.mockRestore();
-      }
-    });
-  } finally {
-    db.close();
-    other.close();
-  }
-});
+    } finally {
+      db.close();
+      other.close();
+    }
+  },
+);
 
 test("a partial revocation fences only the listed share and preserves the log and approval", async () => {
   const { db, other, ref, mailbox } = await fixture();

@@ -53,6 +53,7 @@ const localEvents = [
   "ask-stored",
   "pending-cleared",
   "choice-accepted",
+  "job-fence-rejected",
   "job-failed",
   "click-dismiss-failed",
   "click-clients",
@@ -112,6 +113,7 @@ const pageProbeEvents = [
   "probe-close-failed",
   "probe-landed",
 ] as const satisfies readonly ProbeEvent[];
+type PageEvent = (typeof pageEvents)[number] | (typeof pageProbeEvents)[number];
 export type Diagnostic = {
   at: number;
   event: WorkerEvent | LocalEvent;
@@ -137,21 +139,24 @@ function workerRealm(): boolean {
   );
 }
 
-export class WorkerDiagnostics {
+export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   private readonly writes = new Set<Promise<void>>();
 
-  constructor(private readonly db: Connection) {
+  constructor(
+    private readonly db: Connection,
+    private readonly mode?: Mode,
+  ) {
     connectionState(db);
   }
 
-  record(event: WorkerEvent, attempt: string): void {
+  record(event: Mode extends "worker" ? WorkerEvent : never, attempt: string): void {
     if (!events.includes(event) || typeof attempt !== "string" || !uuid.test(attempt)) return;
     this.enqueue({ at: Date.now(), event, attempt });
   }
 
   /** Local only. Never copy arbitrary data, URLs or exception text into the ring. */
   local(
-    event: Diagnostic["event"],
+    event: Mode extends "worker" ? Diagnostic["event"] : PageEvent,
     details: {
       attempt?: string;
       job?: string;
@@ -186,7 +191,8 @@ export class WorkerDiagnostics {
 
   private enqueue(entry: Diagnostic): void {
     const pageProbe = RIME_NOTIFICATION_PROBE && allowedPageProbeEvents.has(entry.event);
-    if (!workerRealm() && !allowedPageEvents.has(entry.event) && !pageProbe) return;
+    const workerAllowed = this.mode === "worker" && workerRealm();
+    if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe) return;
     const pending = this.write(entry);
     this.writes.add(pending);
     void pending

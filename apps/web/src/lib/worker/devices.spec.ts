@@ -1,6 +1,7 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- 試験の差し替え（fake） */
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { DeviceList } from "@rime/api-types";
+import type { AccountWasm } from "../account/wasm.ts";
 import type { ApiClient } from "../api/index.ts";
 import { listKnownShares, STORES } from "../storage/index.ts";
 import {
@@ -10,6 +11,7 @@ import {
   rawPut,
   snapshotStorage,
   tab,
+  withPatchedStore,
 } from "../storage/test-support.ts";
 import { seedCurrentAccount } from "../storage/test-job-support.ts";
 import { refreshDeviceList } from "./devices.ts";
@@ -18,7 +20,11 @@ const account = hex(0x22);
 const self = hex(0x11);
 const share = (byte: number): string => `02${hex(byte)}`;
 
-function list(overrides: Partial<DeviceList> = {}, state = "active"): DeviceList {
+function list(
+  overrides: Partial<DeviceList> = {},
+  state = "active",
+  userPairState = "active",
+): DeviceList {
   return {
     account_id: account,
     user_key: hex(0x51),
@@ -31,7 +37,7 @@ function list(overrides: Partial<DeviceList> = {}, state = "active"): DeviceList
         state,
         created_at: 0,
         pairs: [
-          { pair_id: hex(0xa1), purpose: "user", state: "active", device_share: share(0x61) },
+          { pair_id: hex(0xa1), purpose: "user", state: userPairState, device_share: share(0x61) },
           { pair_id: hex(0xa2), purpose: "signer", state: "active", device_share: share(0x62) },
         ],
       },
@@ -88,6 +94,30 @@ describe("devices_changed: refresh of the device list", () => {
     );
     await expect(refreshDeviceList(e.value)).rejects.toThrow(/invalid_response|ApiFailure/u);
   });
+});
+
+it("reports a pair tombstone write failure and still records the authenticated roster", async () => {
+  const e = await env(list({}, "active", "revoked"));
+  const report = vi.fn<(where: string, error: unknown) => void>();
+  const open = vi.fn<() => never>();
+  const wasm = { DeviceShare: { open } } as Pick<AccountWasm, "DeviceShare">;
+  try {
+    await withPatchedStore(
+      "put",
+      () => {
+        throw new DOMException("test failure", "QuotaExceededError");
+      },
+      async () => {
+        await refreshDeviceList({ ...e.value, wasm, report });
+      },
+    );
+    expect(e.request).toHaveBeenCalledExactlyOnceWith("GET", "/v1/devices");
+    expect(report).toHaveBeenCalledExactlyOnceWith("devices.revoked-pairs", expect.any(Error));
+    expect(open).not.toHaveBeenCalled();
+    expect(await listKnownShares(e.db, account)).toEqual([share(0x61), share(0x62)]);
+  } finally {
+    e.db.close();
+  }
 });
 
 it.each(["a newer current revision", "a newer known share"] as const)(

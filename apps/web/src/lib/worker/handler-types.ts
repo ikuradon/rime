@@ -52,7 +52,7 @@ export interface WorkerDeps {
   revokeCurrent?(message: Extract<PushMessage, { type: "revoked" }>): Promise<boolean>;
   approvalChannel: Outbox;
   approvalMailbox?: ApprovalMailbox;
-  diagnostics?: WorkerDiagnostics;
+  diagnostics?: WorkerDiagnostics<"worker">;
   accountChannel: { postMessage(message: AccountMessage): void };
   locks: {
     request<T>(

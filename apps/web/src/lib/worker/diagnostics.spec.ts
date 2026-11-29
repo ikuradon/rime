@@ -18,11 +18,17 @@ test("a page can record its notification events but cannot append worker events"
   try {
     const diagnostics = new WorkerDiagnostics(db);
     const attempt = crypto.randomUUID();
+    // @ts-expect-error Page writers cannot record worker milestones.
     diagnostics.record("claim", attempt);
+    // @ts-expect-error Page writers cannot record worker notification events.
     diagnostics.local("notice-approval", { attempt });
+    const workerMode = new WorkerDiagnostics(db, "worker");
+    workerMode.record("claim", attempt);
+    workerMode.local("job-fence-rejected", { attempt });
     diagnostics.local("click-page-received", { attempt });
     diagnostics.local("approval-message-ignored", { attempt });
     await diagnostics.flush();
+    await workerMode.flush();
     expect((await diagnostics.read()).map(({ event }) => event)).toEqual([
       "click-page-received",
       "approval-message-ignored",
@@ -37,7 +43,7 @@ test("the ring stores only timestamps, fixed event names and random attempt IDs"
   const sw = tab(factory);
   const page = tab(factory);
   try {
-    const logger = new WorkerDiagnostics(sw);
+    const logger = new WorkerDiagnostics(sw, "worker");
     const sentinel = "test-only secret marker";
     const record = logger.record.bind(logger);
     Reflect.apply(record, logger, [sentinel, crypto.randomUUID()]);
@@ -75,7 +81,7 @@ test("the ring stores only timestamps, fixed event names and random attempt IDs"
 test("repeated renewals keep the earlier milestones and occupy one row per attempt", async () => {
   const connection = tab(freshFactory());
   try {
-    const logger = new WorkerDiagnostics(connection);
+    const logger = new WorkerDiagnostics(connection, "worker");
     const first = crypto.randomUUID();
     const second = crypto.randomUUID();
     logger.record("push", first);
@@ -100,7 +106,7 @@ test("repeated renewals keep the earlier milestones and occupy one row per attem
 test("local rows preserve the push receipt time and allow a job ID without copying input fields", async () => {
   const connection = tab(freshFactory());
   try {
-    const logger = new WorkerDiagnostics(connection);
+    const logger = new WorkerDiagnostics(connection, "worker");
     const job = "a".repeat(64);
     const attempt = crypto.randomUUID();
     const at = 23;
