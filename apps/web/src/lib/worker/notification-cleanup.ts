@@ -1,5 +1,5 @@
 // oxlint-disable eslint/max-lines -- scoped reservations and cleanup share a single Cache
-import type { NoticeSpec } from "./notice.ts";
+import { noticeNavigation, type NoticeSpec } from "./notice.ts";
 
 export const CLEANUP_NOTIFICATIONS = "rime.cleanup-notifications";
 const CACHE = "rime-notification-cleanup";
@@ -66,19 +66,19 @@ export class NotificationCleanup {
     private readonly slotAvailable?: (tag: string) => Promise<void>,
   ) {}
 
-  show = (
-    { title, options }: NoticeSpec,
-    instance: string = crypto.randomUUID(),
-  ): Promise<void> => {
+  show = (notice: NoticeSpec, instance: string = crypto.randomUUID()): Promise<void> => {
+    const { title, options } = notice;
     const data: unknown = options.data;
-    return this.registration.showNotification(title, {
+    const display = {
       ...options,
+      navigate: noticeNavigation(notice, this.origin),
       data: {
         ...(typeof data === "object" && data !== null ? data : {}),
         instance,
         shownAt: Date.now(),
       },
-    });
+    };
+    return this.registration.showNotification(title, display);
   };
 
   current(tag?: string): Promise<readonly Displayed[]> {

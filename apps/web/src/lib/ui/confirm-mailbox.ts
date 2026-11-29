@@ -1,13 +1,14 @@
 import type { DbSource } from "../storage/index.ts";
 import { ApprovalMailbox, type ApprovalIds } from "../worker/approval-mailbox.ts";
 import type { ApprovalMessage } from "./confirm-contract.ts";
-import type { ConfirmDeps } from "./confirm-types.ts";
+import type { ConfirmDeps, SavedApproval } from "./confirm-types.ts";
 
 /** The page reads the mailbox directly, even when its SW has no in-memory ask. */
 export function openApprovalMailbox(db: DbSource, ids: ApprovalIds): ConfirmDeps["channel"] {
   const mailbox = new ApprovalMailbox(db);
   let ticket: number | undefined;
   let listener: ((event: MessageEvent<unknown>) => void) | undefined;
+  let restore: ((saved: SavedApproval) => void) | undefined;
   let reading = false;
   let shown = false;
 
@@ -15,12 +16,16 @@ export function openApprovalMailbox(db: DbSource, ids: ApprovalIds): ConfirmDeps
     if (reading || listener === undefined) return;
     reading = true;
     try {
-      if (ticket === undefined || (get && shown)) {
+      if (get && (ticket === undefined || shown)) {
         ticket = await mailbox.get(ids);
         shown = false;
       }
-      const reply = await mailbox.read(ids, ticket);
+      const reply = await mailbox.readForPage(ids, ticket);
       if (reply === null) return;
+      if ("phase" in reply) {
+        restore?.(reply);
+        return;
+      }
       if (reply.type === "approval.pending") shown = true;
       listener?.(new MessageEvent("message", { data: reply }));
     } catch {
@@ -38,11 +43,13 @@ export function openApprovalMailbox(db: DbSource, ids: ApprovalIds): ConfirmDeps
     poll: () => {
       void poll(false);
     },
-    addEventListener(_type, receive) {
+    addEventListener(_type, receive, restoreSaved) {
       listener = receive;
+      restore = restoreSaved;
     },
     close() {
       listener = undefined;
+      restore = undefined;
     },
   };
 }

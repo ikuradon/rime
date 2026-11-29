@@ -1,10 +1,11 @@
-// oxlint-disable import/max-dependencies -- exercise real worker, page controller and saved mailbox together
+// oxlint-disable import/max-dependencies, vitest/no-conditional-in-test -- exercise real worker, page controller and saved mailbox together
 import { expect, test, vi } from "vite-plus/test";
 import { legacyApprovalFixture, seedCurrentAccount } from "../storage/test-job-support.ts";
-import { freshFactory, hex, tab } from "../storage/test-support.ts";
+import { freshFactory, hex, rawCommit, tab } from "../storage/test-support.ts";
 import { onSuccess, transact } from "../storage/db.ts";
 import { STORES } from "../storage/schema.ts";
 import { ids, request } from "../ui/confirm-support.ts";
+import { ConfirmController, type OutcomeState } from "../ui/confirm.ts";
 import { openApprovalMailbox } from "../ui/confirm-mailbox.ts";
 import { jobLockName } from "../ui/confirm-contract.ts";
 import { ApprovalMailbox } from "./approval-mailbox.ts";
@@ -115,6 +116,7 @@ test("a cold get needs the live owner and decisions cannot cross attempt boundar
     await page.decide(decision);
     expect(await sw.take(ids, "second")).toBeNull();
     expect(await page.read(ids, ticket)).toEqual(second);
+    expect(await page.readForPage(ids, ticket)).toEqual(second);
   } finally {
     a.close();
     b.close();
@@ -171,6 +173,89 @@ test.each([
     expect(await page.read(ids, ticket)).toEqual(reply);
     expect(await sw.take(ids, "first")).toBeNull();
   } finally {
+    db.close();
+  }
+});
+
+const savedForm = { request, attempt: message.attempt };
+const accepted = { type: "approval.accepted", ...ids, attempt: message.attempt } as const;
+const completedMail = { type: "approval.closed", ...ids, reason: "decided" } as const;
+
+test.each([
+  ["submitted", null, "open", 1000, { ...savedForm }, 0],
+  ["accepted", accepted, "open", 1000, { ...savedForm }, 0],
+  ["done", completedMail, "open", 1000, {}, 0],
+  ["done", completedMail, "open", 2001, {}, 1],
+  ["done", null, "completed", 2001, {}, 1],
+  ["closed", null, "open", 2001, {}, 1],
+  ["closed", completedMail, "closed", 2001, {}, 1],
+] as const)(
+  "reopens a legacy mailbox as %s (saved %j, outcome %s, clock %s)",
+  async (phase, reply, outcome, now, details, outcomeChecks) => {
+    const db = tab(freshFactory());
+    await seedCurrentAccount(db, hex(7), ids.accountId);
+    const sw = legacyApprovalFixture(db, ids.accountId, ids.jobId);
+    const page = new ApprovalMailbox(db);
+    const send = vi.spyOn(ApprovalMailbox.prototype, "decide");
+    const api = vi.fn<() => Promise<OutcomeState>>(() => Promise.resolve(outcome));
+    const controller = new ConfirmController(
+      { ...ids, deadline: 2000 },
+      { channel: openApprovalMailbox(db, ids), now: () => now, outcome: api, pollMs: 5 },
+      () => {},
+    );
+    try {
+      await sw.publish(message);
+      await page.decide(deny);
+      if (reply !== null) await sw.end(reply, message.attempt);
+      send.mockClear();
+      controller.start();
+      await vi.waitFor(() => {
+        expect(controller.state).toMatchObject({ phase, ...details });
+        expect(api.mock.calls.length).toBeGreaterThanOrEqual(outcomeChecks);
+      });
+      controller.decide({ kind: "deny" });
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      controller.stop();
+      send.mockRestore();
+      db.close();
+    }
+  },
+);
+
+test("a legacy accepted row without a saved form still restores the receipt", async () => {
+  const db = tab(freshFactory());
+  await seedCurrentAccount(db, hex(7), ids.accountId);
+  const sw = legacyApprovalFixture(db, ids.accountId, ids.jobId);
+  const controller = new ConfirmController(
+    { ...ids, deadline: 2000 },
+    {
+      channel: openApprovalMailbox(db, ids),
+      now: () => 1000,
+      outcome: () => Promise.resolve("open"),
+      pollMs: 5,
+    },
+    () => {},
+  );
+  try {
+    await sw.publish(message);
+    await sw.end(accepted, message.attempt);
+    await rawCommit(db, [STORES.approvalMailbox], (tx) => {
+      const store = tx.objectStore(STORES.approvalMailbox);
+      const key = [ids.accountId, ids.jobId];
+      onSuccess<unknown>(store.get(key), (row) => {
+        if (row === null || typeof row !== "object" || !("acceptedPending" in row))
+          throw new Error("accepted row missing");
+        delete row.acceptedPending;
+        store.put(row, key);
+      });
+    });
+    controller.start();
+    await vi.waitFor(() => {
+      expect(controller.state).toEqual({ phase: "accepted", attempt: message.attempt });
+    });
+  } finally {
+    controller.stop();
     db.close();
   }
 });

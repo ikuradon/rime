@@ -94,6 +94,7 @@ const probeEvents = [
   "probe-close-failed",
   "probe-landed",
 ] as const;
+export type DiagnosticProbeVariant = PushProbeVariant | "v6a";
 type ProbeEvent = (typeof probeEvents)[number];
 export type LocalEvent = (typeof localEvents)[number] | ProbeEvent;
 const pageEvents = [
@@ -127,7 +128,8 @@ export type Diagnostic = {
   attempt: string;
   job?: string;
   count?: number;
-  probeVariant?: PushProbeVariant;
+  probeVariant?: DiagnosticProbeVariant;
+  probeLanding?: "load" | "hashchange";
 };
 export const DIAGNOSTIC_LIMIT = 128;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -168,7 +170,8 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       job?: string;
       count?: number;
       at?: number;
-      probeVariant?: PushProbeVariant;
+      probeVariant?: DiagnosticProbeVariant;
+      probeLanding?: "load" | "hashchange";
     } = {},
   ): void {
     const { attempt = crypto.randomUUID(), at = Date.now(), job, count } = details;
@@ -189,8 +192,14 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       ...(count !== undefined && Number.isSafeInteger(count) && { count }),
       ...(RIME_NOTIFICATION_PROBE &&
         details.probeVariant !== undefined &&
-        PUSH_PROBE_VARIANTS.includes(details.probeVariant) && {
+        (details.probeVariant === "v6a" || PUSH_PROBE_VARIANTS.includes(details.probeVariant)) && {
           probeVariant: details.probeVariant,
+        }),
+      ...(RIME_NOTIFICATION_PROBE &&
+        event === "probe-landed" &&
+        details.probeVariant === "v6a" &&
+        (details.probeLanding === "load" || details.probeLanding === "hashchange") && {
+          probeLanding: details.probeLanding,
         }),
     });
   }
@@ -258,7 +267,7 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
 }
 
 function eventsFromStore(value: unknown): Diagnostic[] {
-  // This store has one key, written exclusively by WorkerDiagnostics.write.
+  // Only WorkerDiagnostics.write updates the events key.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- local diagnostic row schema
   return Array.isArray(value) ? (value as Diagnostic[]) : [];
 }

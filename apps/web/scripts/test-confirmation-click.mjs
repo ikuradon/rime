@@ -15,6 +15,7 @@ const mode = process.argv[3];
 const allHintsFail = mode === "--all-hints-fail";
 const concurrentTaps = mode === "--concurrent-taps";
 const moveDuringRequery = mode === "--move-during-requery";
+const anchorLanding = mode === "--anchor-landing";
 const pushNotices = mode === "--push-notices";
 const pushApprovalNotices = mode === "--push-approval-notices";
 const focusOnly = mode === "--focus-only" || concurrentTaps || moveDuringRequery;
@@ -67,9 +68,18 @@ async function buildApprovalWorker() {
   return entry.code;
 }
 
+function holdLandingGoto(source) {
+  const call = /[\w$]+\([\w$]+,\{replace:!0\}\)(?=\.catch)/gu;
+  assert.equal([...source.matchAll(call)].length, 1, "compiled landing goto call");
+  return source.replaceAll(call, "(globalThis.rimeTestLanding?.(()=>$&)??$&)");
+}
+
 const approvalWorker = pushApprovalNotices ? await buildApprovalWorker() : undefined;
+const documentRequests = [];
 const server = createServer((req, res) => {
-  const path = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const { pathname: path } = url;
+  if (req.headers["sec-fetch-dest"] === "document") documentRequests.push(path + url.search);
   if (path === "/service-worker.js" && approvalWorker !== undefined) {
     res.writeHead(200, { "Content-Type": "text/javascript" });
     res.end(approvalWorker);
@@ -79,7 +89,8 @@ const server = createServer((req, res) => {
   void readFile(join(root, file)).then(
     (data) => {
       res.writeHead(200, { "Content-Type": types[extname(file)] ?? "application/octet-stream" });
-      return res.end(data);
+      const hold = anchorLanding && /^\/_app\/immutable\/nodes\/0\.[\w-]+\.js$/u.test(path);
+      return res.end(hold ? holdLandingGoto(data.toString()) : data);
     },
     () => res.writeHead(404).end(),
   );
@@ -193,7 +204,7 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
       const show = self.registration.showNotification;
       const list = self.registration.getNotifications;
       self.registration.showNotification = async function (title, options) {
-        calls.push({ tag: options?.tag, silent: options?.silent ?? false, body: options?.body });
+        calls.push({ tag: options?.tag, silent: options?.silent ?? false, body: options?.body, navigate: options?.navigate });
         await show.call(this, title, options);
       };
       if (${unavailable}) self.registration.getNotifications = () => Promise.reject(Error("fixture lookup unavailable"));
@@ -220,11 +231,23 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
   const first = await dispatch(job);
   assert.ok(first.elapsed < 1500, `resolved approval push exceeded budget: ${first.elapsed} ms`);
   assert.deepEqual(first.calls, [
-    { tag: scoped, silent: false, body: "aaaaaaaa…aaaaaa · 接続の承認が必要です" },
+    {
+      tag: scoped,
+      silent: false,
+      body: "aaaaaaaa…aaaaaa · 接続の承認が必要です",
+      navigate: origin + "/#approve&" + new URLSearchParams({ account, job, deadline }),
+    },
   ]);
   assert.equal(first.current.find(({ tag }) => tag === scoped)?.fence, 1, JSON.stringify(first));
   const repeat = await dispatch(job);
-  const common = [{ tag: "rime-update", silent: true, body: "承認を待っている要求があります" }];
+  const common = [
+    {
+      tag: "rime-update",
+      silent: true,
+      body: "承認を待っている要求があります",
+      navigate: origin + "/",
+    },
+  ];
   assert.deepEqual(repeat.calls, common);
   assert.deepEqual(repeat.current.find(({ tag }) => tag === "rime-update")?.keys, [
     "instance",
@@ -256,6 +279,116 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
   assert.equal(unknown.current.filter(({ tag }) => tag === scoped).length, 1);
   // oxlint-disable-next-line eslint/no-console -- browser test evidence
   console.log("--push-approval-notices", JSON.stringify({ first, repeat, foreground, unknown }));
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- All three browser events share the same routing assertions.
+async function checkAnchorLanding(evaluate, open, gotoUrl, gotoExport, tap) {
+  const account = "a".repeat(64);
+  const job = "b".repeat(64);
+  const params = new URLSearchParams({ account, job, deadline: "2000" });
+  const fragment = "#approve&" + params;
+  const target = "/confirm?" + params;
+  for (const source of ["load", "hashchange", "pageshow"]) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Each case starts in a fresh document.
+    await open(source === "load" ? "/" + fragment : "/");
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Loading the module waits for the client router.
+    await wait(
+      () =>
+        evaluate(
+          `import(${JSON.stringify(gotoUrl)}).then(m => typeof m[${JSON.stringify(gotoExport)}] === "function" && !!document.querySelector(".shell"))`,
+        ),
+      "anchor-ready document",
+    );
+    if (source !== "load") {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Observe the actual window location and history API.
+      await evaluate(`(() => {
+        window.anchorDocument = true;
+        const fragment = ${JSON.stringify(fragment)};
+        if (${source === "hashchange"}) location.hash = fragment;
+        else {
+          history.replaceState(history.state, "", "/" + fragment);
+          dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+        }
+      })()`);
+    }
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Wait for the client-side route to commit.
+    await wait(
+      () =>
+        evaluate(
+          `location.pathname + location.search + location.hash === ${JSON.stringify(target)}`,
+        ),
+      source + " confirmation",
+    );
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Check the actual browser after routing.
+    assert.equal(await evaluate("Boolean(window.anchorDocument)"), source !== "load");
+    // oxlint-disable-next-line eslint/no-await-in-loop -- The worker click arrives on the same document.
+    await tap();
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Observe the document and URL after the fallback click.
+    assert.equal(await evaluate("location.pathname + location.search + location.hash"), target);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- A redundant document load clears this stamp.
+    assert.equal(await evaluate("Boolean(window.anchorDocument)"), source !== "load");
+    assert.ok(
+      !documentRequests.some((path) => path.includes(job)),
+      "the anchor has no job ID in document requests",
+    );
+  }
+  // oxlint-disable-next-line eslint/no-console -- print evidence for the browser run
+  console.log(
+    "--anchor-landing: load, hashchange and pageshow routed without an extra document request",
+  );
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- Both outcomes share the suspended browser navigation fixture.
+async function checkPendingLanding(evaluate, open, tap, target) {
+  const atTarget = `location.pathname + location.search + location.hash === ${JSON.stringify(target)}`;
+  const start = async () => {
+    await open("/");
+    await wait(
+      () => evaluate('location.pathname === "/" && Boolean(document.querySelector(".shell"))'),
+      "home layout",
+    );
+    await evaluate(`(() => {
+      window.anchorDocument = true;
+      window.rimeTestLanding = go => new Promise((resolve, reject) => {
+        window.rimeTestRelease = () => resolve(go());
+        window.rimeTestReject = () => reject(Error("fixture goto failure"));
+      });
+      location.hash = ${JSON.stringify("#approve&" + target.slice("/confirm?".length))};
+    })()`);
+    await wait(
+      () => evaluate("Boolean(window.rimeTestRelease) && !location.hash"),
+      "pending landing after fragment removal",
+    );
+  };
+
+  await start();
+  await tap();
+  assert.equal(
+    await evaluate("location.pathname"),
+    "/",
+    "the late click leaves the pending landing in charge",
+  );
+  assert.equal(await evaluate("window.anchorDocument"), true);
+  await evaluate("window.rimeTestRelease()");
+  await wait(() => evaluate(atTarget), "released client-side landing");
+  assert.equal(await evaluate("window.anchorDocument"), true);
+  assert.ok(!documentRequests.includes(target), "the pending landing must not load a document");
+
+  await start();
+  await evaluate("window.rimeTestReject()");
+  await wait(
+    () => evaluate(`${atTarget} && Boolean(document.querySelector(".shell"))`),
+    "document fallback after goto rejection",
+  );
+  assert.equal(await evaluate("window.anchorDocument"), undefined);
+  assert.ok(
+    documentRequests.includes(target),
+    "the fallback loads the validated confirmation route",
+  );
+  // oxlint-disable-next-line eslint/no-console -- evidence from the browser and local HTTP server
+  console.log(
+    "--anchor-landing: click deduplicated while goto was pending; rejected goto fell back to a document load",
+  );
 }
 
 let socket;
@@ -421,13 +554,14 @@ try {
     );
   }
 
-  const clickNotification = async () => {
+  const clickNotification = async (withNavigate = false) => {
     const targets = concurrentTaps ? [clicked, later] : [clicked];
     await evaluate(`(async () => {
       const registration = await navigator.serviceWorker.ready;
       await Promise.all(${JSON.stringify(targets)}.map((url, index) =>
         registration.showNotification("Rime local regression", {
-          tag: "rime-local-same-job-" + index, data: { url }
+          tag: "rime-local-same-job-" + index, data: { url },
+          ...(${withNavigate} ? { navigate: location.origin + "/#approve&" + new URL(url, location.origin).search.slice(1) } : {})
         })));
     })()`);
     await evaluate(
@@ -437,6 +571,7 @@ try {
       const pending = [];
       for (const [notice] of notices) {
         if (!notice) throw Error("Expected a real notification");
+        if (${withNavigate} && notice.navigate) throw Error("This Chromium did not ignore navigate");
         const event = new Event("notificationclick");
         Object.defineProperty(event, "notification", { value: notice });
         event.waitUntil = promise => pending.push(promise);
@@ -518,6 +653,27 @@ try {
       return content?.match(/ click-done$/gmu)?.length === 2 ? content : null;
     }, "both processed clicks");
     assert.doesNotMatch(secondTrace, /click-navigate|click-open/u);
+  }
+
+  if (anchorLanding) {
+    await checkAnchorLanding(
+      evaluate,
+      (route) => send("Page.navigate", { url: origin + route }, page),
+      gotoUrl,
+      gotoExport,
+      () => clickNotification(true),
+    );
+    await checkPendingLanding(
+      evaluate,
+      (route) => send("Page.navigate", { url: origin + route }, page),
+      () => clickNotification(true),
+      clicked,
+    );
+    await send("Page.navigate", { url: origin + "/diagnostics" }, page);
+    await wait(
+      () => evaluate('Boolean(document.querySelector("pre"))'),
+      "diagnostics after landing cases",
+    );
   }
 
   // With no registered account, a job push can display only the method-neutral fallback.

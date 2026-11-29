@@ -10,7 +10,7 @@
     type PutPushProbe,
   } from "@rime/api-types";
   import { ApiFailure, type ApiClient } from "../../lib/api/index.ts";
-  import { Connection } from "../../lib/storage/connection.ts";
+  import { Connection, isAnchorProbe, rememberAnchorProbe } from "../../lib/storage/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
   import { parseProbe, probeTrace, runProbe } from "../../lib/worker/notification-probe.ts";
@@ -21,16 +21,24 @@
   let showing = $state(false);
   let busy = $state(false);
   let delay = $state<PutPushProbe["delay_minutes"]>(0);
-  let variant = $state<PutPushProbe["variant"]>("v0");
+  type Variant = PutPushProbe["variant"] | "v6a";
+  let variant = $state<Variant>("v0");
   let reservation = $state<PushProbeReservation>();
+  let reservationVariant = $state<Variant>();
   let status = $state("");
   const arrived = $derived(page.url.searchParams.get("tap") === "1");
   const canShowFromPage = $derived(["v0", "v1", "v2", "v3", "v4", "v8"].includes(variant));
   const path = "/v1/devices/self/push/probe";
   const delays = [0, 1, 5, 15] as const;
-  const variants = ["v6", "v7", "v8", ...PUSH_PROBE_VARIANTS.filter((v) => v < "v6")] as const;
+  const variants = [
+    "v6",
+    "v6a",
+    "v7",
+    "v8",
+    ...PUSH_PROBE_VARIANTS.filter((v) => v < "v6"),
+  ] as const;
 
-  function label(value: PutPushProbe["variant"]): string {
+  function label(value: Variant): string {
     const [name, seconds] = value.split("_");
     return seconds === undefined ? value.toUpperCase() : `${name?.toUpperCase()}（${seconds} 秒）`;
   }
@@ -81,17 +89,28 @@
   async function update(): Promise<void> {
     await change(async (api) => {
       ({ reservation } = await api.request<PushProbeStatus>("GET", path));
+      reservationVariant =
+        reservation?.variant === "v6" && (await isAnchorProbe(db, reservation.reservation_id))
+          ? "v6a"
+          : reservation?.variant;
     });
   }
 
   async function schedule(): Promise<void> {
     await change(async (api) => {
-      const request = { variant, delay_minutes: delay } satisfies PutPushProbe;
+      const selected = variant;
+      const request = {
+        variant: selected === "v6a" ? "v6" : selected,
+        delay_minutes: delay,
+      } satisfies PutPushProbe;
+      if (selected === "v6a" && delay === 0) return;
       const pending = await api.request<PushProbeReservation>("PUT", path, request);
       reservation = pending;
+      if (selected === "v6a") await rememberAnchorProbe(db, pending.reservation_id);
+      reservationVariant = selected;
       diagnostics.local("probe-reserved", {
         attempt: pending.reservation_id,
-        probeVariant: pending.variant,
+        probeVariant: selected,
         at: pending.reserved_at * 1000,
       });
       await diagnostics.flush();
@@ -183,7 +202,11 @@
       {/each}
     </select>
   </label>
-  <button type="button" onclick={schedule} disabled={busy || app.account === undefined}>
+  <button
+    type="button"
+    onclick={schedule}
+    disabled={busy || app.account === undefined || (variant === "v6a" && delay === 0)}
+  >
     {delay} 分後に試験通知を送る
   </button>
   <button type="button" onclick={cancel} disabled={busy || reservation === undefined}>
@@ -197,8 +220,10 @@
       {status}
     {:else if app.account === undefined}
       予約には登録済みの端末が必要です。
+    {:else if variant === "v6a" && delay === 0}
+      V6a は送信まで 1 分以上を選んでください。
     {:else if reservation !== undefined}
-      予約中 {reservation.variant.toUpperCase()}
+      予約中 {(reservationVariant ?? reservation.variant).toUpperCase()}
       {reservation.reservation_id}<br />
       予約時刻 {new Date(reservation.reserved_at * 1000).toISOString()}<br />
       送信予定 {new Date(reservation.send_at * 1000).toISOString()}

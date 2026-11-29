@@ -132,6 +132,18 @@ test("past the deadline it says the request is over", async () => {
   expect(await screen.findByText(/受付は終わりました/u)).toBeTruthy();
 });
 
+test("reopening a completed legacy job after its deadline shows the server result without inputs", async () => {
+  mocks.now = deadline + 1;
+  const result = Promise.withResolvers<{ state: string }>();
+  mocks.request.mockReturnValue(result.promise);
+  render(Page);
+  expect(await screen.findByText(/受付は終わりました/u)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "承認する" })).toBeNull();
+  result.resolve({ state: "completed" });
+  expect(await screen.findByText(/完了しました/u)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "承認する" })).toBeNull();
+});
+
 test("the remaining time is a bar plus 'あと N 秒' on the waiting and the deciding screens", async () => {
   mocks.now = deadline - 90;
   render(Page);

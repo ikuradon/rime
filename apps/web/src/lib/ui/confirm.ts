@@ -1,5 +1,5 @@
 import { parseApprovalMessage, type Approval, type ApprovalMessage } from "./confirm-contract.ts";
-import type { ConfirmDeps, ConfirmState } from "./confirm-types.ts";
+import type { ConfirmDeps, ConfirmState, SavedApproval } from "./confirm-types.ts";
 
 export type { ConfirmDeps, ConfirmState, OutcomeState } from "./confirm-types.ts";
 
@@ -13,6 +13,8 @@ export class ConfirmController {
   private stopped = false;
   private timer: ReturnType<typeof setInterval> | undefined;
   private submittedAt = 0;
+  private submittedAttempt: string | undefined;
+  private expiry: "outcome" | "mail" | undefined;
   private lastOutcome = Number.NEGATIVE_INFINITY;
   private checking = false;
   private shownBefore = false;
@@ -49,13 +51,20 @@ export class ConfirmController {
 
   /** U2: 開いたら get を送り、締め切りまで受け続ける。 */
   start(): void {
-    if (this.deps.now() >= this.query.deadline) {
-      this.set({ phase: "closed", reason: "expired" });
+    this.deps.channel.addEventListener(
+      "message",
+      (event) => {
+        this.receive(event.data);
+      },
+      (saved) => {
+        this.restore(saved);
+      },
+    );
+    const now = this.deps.now();
+    if (now >= this.query.deadline) {
+      this.expire(now);
       return;
     }
-    this.deps.channel.addEventListener("message", (event) => {
-      this.receive(event.data);
-    });
     this.send({ type: "approval.get", ...this.ids() });
     this.timer = setInterval(() => {
       this.tick();
@@ -69,12 +78,18 @@ export class ConfirmController {
     this.deps.channel.close();
   }
 
+  private expire(now: number): void {
+    this.expiry = "outcome";
+    this.set({ phase: "closed", reason: "expired" });
+    void this.checkOutcome(now);
+  }
+
   private tick(): void {
     if (this.stopped || this.finished()) return;
     const now = this.deps.now();
     if (now >= this.query.deadline) {
-      // U10: 補正した時刻でジョブの締め切りに達した。受信と照会をやめる。
-      this.set({ phase: "closed", reason: "expired" });
+      // U10: 締め切りで入力を閉じ、確定済みの結果を最後に照会する。
+      this.expire(now);
       return;
     }
     if (this.state.phase === "waiting") this.send({ type: "approval.get", ...this.ids() });
@@ -97,19 +112,64 @@ export class ConfirmController {
     this.lastOutcome = now;
     try {
       const outcome = await this.deps.outcome();
-      if (this.stopped || this.finished() || outcome === "open") return;
+      if (this.stopped || (this.finished() && this.expiry === undefined) || outcome === "open")
+        return;
+      this.expiry = undefined;
       if (outcome === "completed") this.set({ phase: "done" });
       else this.set({ phase: "closed", reason: "expired" });
     } catch {
-      // 照会に失敗しても、次の周期でやり直す。
+      // 受付中は次の周期でやり直す。期限後は保存された完了の記録を読む。
     } finally {
       this.checking = false;
+      if (this.expiry === "outcome" && !this.stopped) {
+        if (now < this.query.deadline) {
+          // 締め切り前に始めた照会だけが進行中だった場合は、締め切り後にも照会する。
+          void this.checkOutcome(Math.max(this.query.deadline, this.deps.now()));
+        } else {
+          this.expiry = "mail";
+          this.deps.channel.poll?.();
+        }
+      }
     }
+  }
+
+  private restore(saved: SavedApproval): void {
+    if (this.stopped || this.finished() || this.deps.now() >= this.query.deadline) return;
+    const current = this.state;
+    if (current.phase === "accepted" && current.attempt === saved.attempt) return;
+    if (saved.phase === "submitted") {
+      if (this.submittedAttempt === saved.attempt) return;
+      this.submittedAt = this.deps.now();
+      this.submittedAttempt = saved.attempt;
+      this.set(saved);
+    } else {
+      const request =
+        saved.request ??
+        ("attempt" in current && current.attempt === saved.attempt ? current.request : undefined);
+      this.set({ ...saved, ...(request === undefined ? {} : { request }) });
+    }
+    this.shownBefore = true;
   }
 
   private receive(data: unknown): void {
     const message = parseApprovalMessage(data, this.ids());
-    if (message === null || this.stopped || this.finished()) return;
+    if (message === null || this.stopped) return;
+    if (this.finished()) {
+      if (
+        this.expiry === "mail" &&
+        message.type === "approval.closed" &&
+        message.reason === "decided"
+      ) {
+        this.expiry = undefined;
+        this.set({ phase: "done" });
+      }
+      return;
+    }
+    const now = this.deps.now();
+    if (now >= this.query.deadline) {
+      this.expire(now);
+      return;
+    }
     const current = "attempt" in this.state ? this.state.attempt : undefined;
     if (message.type === "approval.pending") {
       // 新しい pending は新しいフォーム（再配送でも同じ画面のまま判断し直せる）。同じ試行の重複は無視する。
@@ -140,11 +200,13 @@ export class ConfirmController {
   decide(approval: Approval): void {
     if (this.state.phase !== "ready") return;
     const { request, attempt } = this.state;
-    if (this.deps.now() >= this.query.deadline) {
-      this.set({ phase: "closed", reason: "expired" });
+    const now = this.deps.now();
+    if (now >= this.query.deadline) {
+      this.expire(now);
       return;
     }
-    this.submittedAt = this.deps.now();
+    this.submittedAt = now;
+    this.submittedAttempt = attempt;
     this.set({ phase: "submitted", request, attempt });
     this.send({ type: "approval.decide", ...this.ids(), attempt, approval });
   }

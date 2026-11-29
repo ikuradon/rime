@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/no-extraneous-class, eslint/max-classes-per-file, eslint/max-lines-per-function, typescript/strict-void-return, typescript/no-unsafe-type-assertion -- 環境の差し替え（fake） */
+/* oxlint-disable eslint/max-lines, typescript/no-extraneous-class, eslint/max-classes-per-file, eslint/max-lines-per-function, typescript/strict-void-return, typescript/no-unsafe-type-assertion -- 環境の差し替え（fake） */
 import { describe, expect, it } from "vite-plus/test";
 import {
   REQUIREMENTS,
@@ -32,7 +32,10 @@ const full = (): Record<string, unknown> => ({
       return null;
     }
   },
-  Notification: Object.assign(() => null, { requestPermission: () => null }),
+  Notification: Object.assign(() => null, {
+    prototype: { navigate: "" },
+    requestPermission: () => null,
+  }),
   indexedDB: { open: () => null },
   BroadcastChannel: class {},
   WebAssembly: { instantiate: () => null, Module: () => null, Instance: () => null },
@@ -87,6 +90,7 @@ describe("missingFeatures", () => {
               return null;
             }
           }),
+        "Notification.navigate": () => (g["Notification"] = {}),
         "Notification.requestPermission": () => (g["Notification"] = class {}),
         structuredClone: () => delete g["structuredClone"],
         showNotification: () => (g["registration"] = {}),
@@ -127,9 +131,9 @@ describe("missingFeatures", () => {
   });
 
   it("文言に版を書く", () => {
-    expect(UNSUPPORTED_BODY).toContain("17.4");
+    expect(UNSUPPORTED_BODY).toContain("18.5");
     // 対応済みの版でも出うる（Safari のタブなど）ので、更新と、ホーム画面からの起動を分けて案内する。
-    expect(UNSUPPORTED_BODY).toContain("17.4 より前");
+    expect(UNSUPPORTED_BODY).toContain("18.5 より前");
     expect(UNSUPPORTED_BODY).toContain("ホーム画面");
   });
 });
@@ -138,7 +142,8 @@ describe("missingFeatures", () => {
 const IPHONE =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1";
 const MAC =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
+const IPAD_DESKTOP_UNKNOWN_VERSION = MAC.replace("Version/18.5 ", "");
 const withAgent = (
   g: Record<string, unknown>,
   userAgent: string,
@@ -170,6 +175,70 @@ const throwing = (target: object, key: string): void => {
 };
 
 describe("unsupportedReason", () => {
+  it.each([
+    ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X)", "version"],
+    ["Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X)", null],
+    [IPHONE, null],
+    [MAC.replace("18.5", "18.4"), "version"],
+    [MAC, null],
+    ["Mozilla/5.0 Chrome/149.0.0.0 Safari/537.36", null],
+    ["Mozilla/5.0 HeadlessChrome/149.0.0.0 Safari/537.36", null],
+    ["Mozilla/5.0 (iPad) AppleWebKit/605.1.15", "version"],
+  ] as const)("falls back to the platform version for %s", (agent, expected) => {
+    const notification = Object.assign(() => null, { requestPermission: () => null });
+    expect(unsupportedReason(withAgent({ ...full(), Notification: notification }, agent))).toBe(
+      expected,
+    );
+  });
+
+  it("uses the exposed WebKit capability if the version is unavailable", () => {
+    expect(
+      unsupportedReason(withAgent(full(), "Mozilla/5.0 (iPad) AppleWebKit/605.1.15")),
+    ).toBeNull();
+  });
+
+  it("rejects an iPad with a known version below the minimum even when navigate is exposed", () => {
+    const g = standalone(withAgent(full(), MAC.replace("18.5", "18.4"), 5));
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("detects navigate on an iPad with a desktop UA and no version", () => {
+    const g = standalone(withAgent(full(), IPAD_DESKTOP_UNKNOWN_VERSION, 5));
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBeNull();
+  });
+
+  it("shows the version guidance when an iPad has no version and navigate is absent", () => {
+    const notification = Object.assign(() => null, { requestPermission: () => null });
+    const g = standalone(
+      withAgent({ ...full(), Notification: notification }, IPAD_DESKTOP_UNKNOWN_VERSION, 5),
+    );
+    expect(isAppleMobile(g)).toBe(true);
+    expect(missingFeatures(g, "page")).toEqual(["Notification.navigate"]);
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("shows the version guidance when the iPad's version and navigate cannot be read", () => {
+    const g = standalone(withAgent(full(), IPAD_DESKTOP_UNKNOWN_VERSION, 5));
+    throwing(g, "Notification");
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("prompts an iPad tab to install when navigate is exposed without a version and only Push is missing", () => {
+    const g = safariTab(IPAD_DESKTOP_UNKNOWN_VERSION, 5);
+    g["Notification"] = { prototype: { navigate: "" } };
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("install");
+  });
+
+  it("uses version guidance in an iPad tab when the version and Notification are both unavailable", () => {
+    const g = safariTab(IPAD_DESKTOP_UNKNOWN_VERSION, 5);
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
   it("そろっていれば null", () => {
     expect(unsupportedReason(full())).toBeNull();
   });

@@ -35,6 +35,9 @@ docs/                   設計メモ（部品の境目: architecture.md、暗号
 
 ## 必要なもの
 
+iPhone・iPad では iOS / iPadOS 18.5 以降（Safari 18.5 以降）が必要です。Safari で Rime をホーム画面に追加し、
+追加したアイコンから開いてください。
+
 [mise](https://mise.jdx.dev/) で Node.js・pnpm・just・Rust・wasm-pack を揃える（版は
 `mise.toml`、Rust のコンポーネントと wasm32 ターゲットは `rust-toolchain.toml`）。Rust の
 ビルドには C コンパイラ（`cc`）も要る。

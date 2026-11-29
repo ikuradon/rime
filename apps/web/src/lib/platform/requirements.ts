@@ -2,10 +2,9 @@ import { hasIndexedDb } from "../storage/connection.ts";
 
 /**
  * Rime が前提にしているブラウザ機能の一覧（唯一の場所）。足りなければ先へ進まない。
- * 最低は iOS / iPadOS 17.4（Safari 17.4）。理由: Promise.withResolvers・AbortSignal.any は
- * Safari 17.4 で追加された。コードの前提の場所は各 `where` を参照。
+ * 最低は iOS / iPadOS 18.5（Safari 18.5）。版が分からなければ通知の navigate を確認する。
  */
-export const MIN_IOS = "17.4";
+export const MIN_IOS = "18.5";
 
 export type Scope = "page" | "worker";
 
@@ -84,6 +83,12 @@ export const REQUIREMENTS: readonly Requirement[] = [
     where: "worker/notification-cleanup.ts, worker/handler.ts",
     scopes: ["worker"],
     has: (g) => fn(member(g["registration"], "showNotification")),
+  },
+  {
+    id: "Notification.navigate",
+    where: "worker/notification-cleanup.ts",
+    scopes: ["page", "worker"],
+    has: supportsNotificationNavigation,
   },
   {
     id: "IndexedDB",
@@ -212,10 +217,7 @@ const read = (value: unknown, key: string): unknown => {
   }
 };
 
-/**
- * ホーム画面に追加したアプリとして開いているか。`yes`・`no` は確かめられたとき、`unknown` は確かめられないとき。
- * iOS の Safari は navigator.standalone を true／false で出す。無ければ display-mode の照会の結果を使う。
- */
+/** iOS の navigator.standalone または display-mode でホーム画面からの起動を判定する。 */
 export function standaloneState(g: object): "yes" | "no" | "unknown" {
   if (!isBag(g)) return "unknown";
   const flag = read(read(g, "navigator"), "standalone");
@@ -254,17 +256,33 @@ export function isAppleMobile(g: object): boolean {
   return agent.includes("Macintosh") && typeof touch === "number" && touch > 1;
 }
 
-/**
- * ページの機能の検査の結果。そろっていれば null。iOS / iPadOS で、Push の API（PushManager）がなく、足りないのが
- * Push の機能だけで、ホーム画面に追加したアプリとして開いていないと確かめられたときは `install`（版の問題ではない）。
- * それ以外（デスクトップ、読み取りの例外などで判定できないときを含む）は `version`。
- */
+const [minMajor = 0, minMinor = 0] = MIN_IOS.split(".").map(Number);
+
+function supportsNotificationNavigation(g: Bag): boolean {
+  const prototype = read(read(g, "Notification"), "prototype");
+  const exposed = isBag(prototype) && "navigate" in prototype;
+  const agent = read(read(g, "navigator"), "userAgent");
+  if (typeof agent !== "string") return exposed;
+
+  const mobile = isAppleMobile(g);
+  // These engines can use the existing notificationclick route.
+  if (!mobile && /\b(?:Chromium|(?:Headless)?Chrome|Firefox)\//u.test(agent)) return true;
+  if (!mobile && !/\bSafari\//u.test(agent)) return exposed;
+
+  // A known version decides first: the property can exist below the minimum.
+  // When the UA omits the version, use the exposed property.
+  const version =
+    /\bVersion\/(\d+)\.(\d+)/u.exec(agent) ?? (mobile ? /\bOS (\d+)_(\d+)/u.exec(agent) : null);
+  if (version === null) return exposed;
+  const major = Number(version[1]);
+  return major > minMajor || (major === minMajor && Number(version[2]) >= minMinor);
+}
+
+/** Push API が無い Safari のタブでは、他の要件を満たす場合だけ追加を案内する。 */
 export function unsupportedReason(g: object): UnsupportedReason | null {
   const missing = missingFeatures(g, "page");
   if (missing.length === 0) return null;
   const push = new Set(REQUIREMENTS.filter((r) => r.group === "push").map((r) => r.id));
-  // iOS の Safari のタブでは Push の API そのもの（PushManager）がない。API はあってメソッドが欠けるのは版の問題。
-  // 読み取りの例外は『無い』と区別する（確かめられないときは版の案内）。
   const pushAbsent = isBag(g) && read(g, "PushManager") === undefined;
   const onlyPush = missing.every((id) => push.has(id));
   if (pushAbsent && onlyPush && isAppleMobile(g) && standaloneState(g) === "no") return "install";

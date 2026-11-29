@@ -1,3 +1,4 @@
+import { confirmationFromFragment } from "./confirm-fragment.ts";
 import {
   CONFIRM_NAVIGATION,
   CONFIRM_CLICK_CHANNEL,
@@ -23,6 +24,7 @@ interface NavigationWorkerContainer extends Pick<
 
 interface ConfirmationNavigationOptions {
   shared?: boolean;
+  pendingLanding?: () => URL | undefined;
   report?: (valid: boolean, job: string | undefined) => void;
 }
 
@@ -82,7 +84,7 @@ function observeHistory(location: Pick<Location, "href">) {
 export function listenForConfirmationNavigation(
   serviceWorker: NavigationWorkerContainer,
   location: Pick<Location, "origin" | "href" | "assign">,
-  { shared = false, report }: ConfirmationNavigationOptions = {},
+  { shared = false, pendingLanding, report }: ConfirmationNavigationOptions = {},
 ): () => void {
   const scope = `${location.origin}/`;
   const script = `${scope}service-worker.js`;
@@ -92,7 +94,15 @@ export function listenForConfirmationNavigation(
   let lastAttempt: string | undefined;
 
   function move(target: URL, data: object): void {
-    if (location.href === target.href || (shared && sameSharedConfirmation(location.href, target)))
+    const pending =
+      pendingLanding?.() ?? confirmationFromFragment(new URL(location.href), location.origin);
+    if (
+      [location.href, pending?.href].some(
+        (href) =>
+          href === target.href ||
+          (shared && href !== undefined && sameSharedConfirmation(href, target)),
+      )
+    )
       return;
     if (shared && "attempt" in data && typeof data.attempt === "string") {
       if (lastAttempt === data.attempt) return;
@@ -119,7 +129,11 @@ export function listenForConfirmationNavigation(
         const worker = await expectedWorker(serviceWorker, scope);
         if (!stopped && worker === source && worker.scriptURL === script) {
           const { pathname, search } = new URL(location.href);
-          const route = confirmationTarget(pathname + search, location.origin)?.href ?? scope;
+          const route =
+            pendingLanding?.()?.href ??
+            confirmationFromFragment(new URL(location.href), location.origin)?.href ??
+            confirmationTarget(pathname + search, location.origin)?.href ??
+            scope;
           // The existing reply is an absolute URL string. Its fragment carries only the version.
           port.postMessage(`${route}#${history.stamp()}`);
         }

@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { NotificationCleanup } from "./notification-cleanup.ts";
-import { jobNotice } from "./notice.ts";
+import { jobNotice, updateNotice } from "./notice.ts";
 
 const spec = jobNotice("a".repeat(64), "b".repeat(64), 2000, false);
 const tag = spec.options.tag ?? "";
@@ -18,6 +18,7 @@ function fixture() {
     },
     delete: (url: string) => Promise.resolve(journal.delete(url)),
   };
+  const optionsShown: NotificationOptions[] = [];
   const registration = {
     getNotifications: (filter?: GetNotificationOptions) =>
       Promise.resolve(
@@ -26,6 +27,7 @@ function fixture() {
         ),
       ),
     showNotification: (_title: string, options?: NotificationOptions) => {
+      if (options !== undefined) optionsShown.push(options);
       const data: unknown = options?.data;
       const notification = {
         tag: options?.tag ?? "",
@@ -51,11 +53,27 @@ function fixture() {
     );
   vi.useFakeTimers();
   vi.setSystemTime(1_000);
-  return { make, closed, journal, current: () => displayed.get(tag) };
+  return { make, closed, journal, optionsShown, current: () => displayed.get(tag) };
 }
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+it("uses a fragment for the legacy approval and the origin root for general notifications", async () => {
+  const { make, optionsShown } = fixture();
+  const account = "a".repeat(64);
+  const job = "b".repeat(64);
+  const worker = make();
+  await worker.show(jobNotice(account, job, 2000, true));
+  await worker.show(jobNotice(account, job, 2000, false));
+  await worker.show(updateNotice());
+  const params = `account=${account}&job=${job}&deadline=2000`;
+  expect(optionsShown).toMatchObject([
+    { navigate: `https://rime.example/#approve&${params}`, data: { url: `/confirm?${params}` } },
+    { navigate: "https://rime.example/", data: { url: `/confirm?${params}` } },
+    { navigate: "https://rime.example/", data: { url: "/" } },
+  ]);
 });
 
 it("keeps the notification visible, then cleans the recorded instance on the next eligible event after a worker restart", async () => {

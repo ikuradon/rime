@@ -147,3 +147,5 @@ export {
   type OutboundResultRow,
   type OutboundSessionStatus,
 } from "./outbound-result.ts";
+
+export { isAnchorProbe, rememberAnchorProbe, probeReservationId } from "./notification-probe.ts";

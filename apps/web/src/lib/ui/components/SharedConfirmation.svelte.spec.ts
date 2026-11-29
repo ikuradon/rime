@@ -78,8 +78,8 @@ async function setup(catchUp?: () => Promise<CatchUpResult>, now = () => 1000) {
     api: { now },
     log: { catchUp },
   } as unknown as Account;
-  render(SharedConfirmation, { account, job });
-  return mailbox;
+  const open = () => render(SharedConfirmation, { account, job });
+  return { mailbox, open, screen: open() };
 }
 
 test.each([
@@ -142,7 +142,10 @@ test.each([
   "an old confirmation link for %s renders %s without a submit control",
   async (state, label) => {
     mocks.outcome.mockResolvedValue({ job_id: job, state, session_applied: false });
-    const mailbox = await setup();
+    const { mailbox, open, screen: initial } = await setup();
+    expect(await screen.findByText(label)).toBeTruthy();
+    initial.unmount();
+    open();
     expect(await screen.findByText(label)).toBeTruthy();
     expect(screen.queryByRole("button")).toBeNull();
     expect(mocks.wake).not.toHaveBeenCalled();
@@ -150,12 +153,40 @@ test.each([
   },
 );
 
+test("a reopened waiting form requires the same persisted fence and deadline", async () => {
+  mocks.outcome.mockResolvedValue(wait);
+  const { open, screen: initial } = await setup();
+  expect(await screen.findByRole("button", { name: "拒否" })).toBeTruthy();
+  initial.unmount();
+  const reopened = open();
+  expect(await screen.findByRole("button", { name: "拒否" })).toBeTruthy();
+  reopened.unmount();
+  mocks.outcome.mockResolvedValue({ ...wait, approval: { fence: 2, deadline } });
+  open();
+  await screen.findByRole("status");
+  expect(screen.queryByRole("button", { name: "拒否" })).toBeNull();
+});
+
+test("a saved decision returns to the submitted state after reopening", async () => {
+  mocks.outcome.mockResolvedValue(wait);
+  const { open, mailbox, screen: initial } = await setup();
+  await userEvent.setup().click(await screen.findByRole("button", { name: "拒否" }));
+  const label = "判断を保存しました。共有の確認を待っています。";
+  expect(await screen.findByText(label)).toBeTruthy();
+  initial.unmount();
+  open();
+  expect(await screen.findByText(label)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "拒否" })).toBeNull();
+  expect((await mailbox.read({ account: accountId, device, job }))?.phase).toBe("submitted");
+  expect(mocks.wake).toHaveBeenCalledOnce();
+});
+
 test("submit refuses a choice when the server has replaced the fence since render", async () => {
   mocks.outcome.mockResolvedValueOnce(wait).mockResolvedValue({
     ...wait,
     approval: { fence: 2, deadline },
   });
-  const mailbox = await setup();
+  const { mailbox } = await setup();
   const button = await screen.findByRole("button", { name: "拒否" });
   await userEvent.setup().click(button);
   expect(mocks.outcome).toHaveBeenCalledTimes(2);
@@ -166,7 +197,10 @@ test("submit refuses a choice when the server has replaced the fence since rende
 test("the displayed countdown follows the corrected clock and disables expired decisions", async () => {
   mocks.outcome.mockResolvedValue(wait);
   let now = deadline - 1;
-  await setup(undefined, () => now);
+  const { open, screen: initial } = await setup(undefined, () => now);
+  expect(await screen.findByText("あと 1 秒")).toBeTruthy();
+  initial.unmount();
+  const reopened = open();
   expect(await screen.findByText("あと 1 秒")).toBeTruthy();
   now = deadline;
   expect(
@@ -175,6 +209,12 @@ test("the displayed countdown follows the corrected clock and disables expired d
       {},
       { timeout: 2500 },
     ),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button")).toBeNull();
+  reopened.unmount();
+  open();
+  expect(
+    await screen.findByText("受付期限を過ぎました。要求の状態を確認しています。"),
   ).toBeTruthy();
   expect(screen.queryByRole("button")).toBeNull();
 });
