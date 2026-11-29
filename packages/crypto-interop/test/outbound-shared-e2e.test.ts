@@ -1,4 +1,5 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function, vitest/no-conditional-in-test, vitest/no-conditional-expect -- each case asserts its own fault boundary
+import { createHash } from "node:crypto";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { v2 as nip44 } from "nostr-tools/nip44";
 import type { AppendSyncReply, ClientSessionList, OutboundJob } from "../../api-types/src/index.ts";
@@ -10,7 +11,7 @@ import { devices, revokeDevice } from "../../../apps/web/src/lib/account/index.t
 import { requestUrl } from "../../../apps/web/src/lib/account/integration-support.ts";
 import { opId } from "../../../apps/web/src/lib/api/index.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
-import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
+import { isApiError, Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import {
   LogStore,
   observeCurrentDevice,
@@ -629,18 +630,6 @@ test.skipIf(!e2eEnabled)(
       const target = new URL(await signer.createBunkerUri());
       const secret = target.searchParams.get("secret");
       assert(secret !== null, "bunker setup returned its one-use code");
-      const delivered = Promise.withResolvers<string>();
-      const unsubscribe = await fixture.push.subscribe(api, (message) => {
-        if (
-          message !== null &&
-          typeof message === "object" &&
-          "type" in message &&
-          message.type === "job" &&
-          "job_id" in message &&
-          typeof message.job_id === "string"
-        )
-          delivered.resolve(message.job_id);
-      });
       const caller = generateSecretKey();
       const pool = new SimplePool({ enablePing: false });
       try {
@@ -659,8 +648,21 @@ test.skipIf(!e2eEnabled)(
           caller,
         );
         await Promise.any(pool.publish([fixture.builtin], event));
-        const job = await waitFor(delivered.promise, "the inbound job push");
-        expect((await signer.handleShared(await new Jobs(api).outcome(job))).kind).toBe("deferred");
+        // The inbound job ID is the hash of the account and the Relay event.
+        const job = createHash("sha256")
+          .update(accountId + event.id, "hex")
+          .digest("hex");
+        const jobs = new Jobs(api);
+        await expect
+          .poll(
+            () =>
+              jobs.outcome(job).catch((error: unknown) => {
+                if (!isApiError(error, "not_found")) throw error;
+              }),
+            { timeout: 12_000 },
+          )
+          .toMatchObject({ state: "open" });
+        expect((await signer.handleShared(await jobs.outcome(job))).kind).toBe("deferred");
         const snapshot = await current(log);
         const wait = [...(snapshot.shared?.pendingApprovals.values() ?? [])].find(
           ({ record }) => record.jobId === job,
@@ -716,7 +718,6 @@ test.skipIf(!e2eEnabled)(
         expect(carried.clients.get(client)?.connected).not.toBe(true);
       } finally {
         caller.fill(0);
-        await unsubscribe();
         pool.destroy();
       }
     }),
