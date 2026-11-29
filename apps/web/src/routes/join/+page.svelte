@@ -4,6 +4,7 @@
   import { beforeNavigate, goto } from "$app/navigation";
   import { resolve } from "$app/paths";
   import type { RecipientEnrollment } from "../../lib/account/index.ts";
+  import { QrChecking } from "../../lib/account/qr-cleanup.ts";
   import { QrRetainedClosed } from "../../lib/account/qr-pin.ts";
   import { loadRecipientReservation, type RecipientReservation } from "../../lib/storage/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
@@ -40,10 +41,9 @@
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
   // 一度期限が来た試行は、端末の時計が戻っても期限切れのまま。「作り直す」でだけ戻る。
-  let lapsed = $state(false);
+  let inviteEnd = $state<"expired" | "retained-closed" | "unconfirmed">();
   let retryingSigner = $state(false);
-  let retainedClosed = $state(false);
-  const expired = $derived(lapsed && !done);
+  const needsInvitation = $derived(inviteEnd !== undefined && !done);
 
   $effect(() => {
     if (
@@ -78,8 +78,8 @@
   $effect(() => {
     void now;
     if (until === 0) return;
-    if (remaining === 0) lapsed = true;
-    if (!lapsed) return;
+    if (remaining === 0) inviteEnd ??= "expired";
+    if (inviteEnd === undefined) return;
     invite = "";
     attempt?.expireInvite();
   });
@@ -101,8 +101,7 @@
       reserved = joining.reservation;
       invite = joining.invite;
       until = joining.inviteUntil;
-      lapsed = false;
-      retainedClosed = false;
+      inviteEnd = undefined;
       retryingSigner = joining.retryingSigner === true;
       polling = poll(joining.attempt, rt);
     } catch (cause) {
@@ -179,17 +178,20 @@
           return;
         }
         if (cause instanceof QrRetainedClosed) {
-          retainedClosed = true;
-          lapsed = true;
+          inviteEnd = "retained-closed";
           invite = "";
+          error = "";
           return;
         }
         if (cause instanceof DOMException && ["AbortError", "TimeoutError"].includes(cause.name)) {
-          lapsed = true;
-          error = "追加の時間が切れました。招待コードを作り直してください。";
+          inviteEnd ??= Date.now() >= until ? "expired" : "unconfirmed";
+          error = "";
           return;
         }
-        error = describeError(cause);
+        error =
+          cause instanceof QrChecking
+            ? "追加の状態を確認できていません。確認を続けています。"
+            : describeError(cause);
       }
       await pause();
     }
@@ -210,8 +212,7 @@
       previous?.free();
       invite = "";
       until = 0;
-      lapsed = false;
-      retainedClosed = false;
+      inviteEnd = undefined;
       retryingSigner = false;
       starting = false;
     }
@@ -287,7 +288,7 @@
       {/if}
     </div>
   {:else}
-    {#if !expired}
+    {#if !needsInvitation}
       <section class="card" aria-label="追加の進み具合">
         <Steps
           label="この端末を追加してもらう手順"
@@ -318,7 +319,7 @@
         既存の端末の「端末」のページにある「端末を追加する」へ、このコードを貼り付けてください。このコードは
         10 分で使えなくなります。
       </p>
-      {#if !expired}
+      {#if !needsInvitation}
         <p class="muted">既存の端末のカメラで、この QR コードを読み取ることもできます。</p>
         <InviteQr value={invite} />
         <textarea readonly rows="4" spellcheck="false" value={invite} aria-label="招待コード"
@@ -333,11 +334,15 @@
           </button>
         </div>
       {/if}
-      {#if expired}
+      {#if needsInvitation}
         <p class="error" role="alert">
-          {retainedClosed
-            ? "前の追加で保存した A の登録が終了しました。状態を確認して招待コードを作り直してください。"
-            : "コードの期限が切れました。もう一度作ってください。"}
+          {#if inviteEnd === "retained-closed"}
+            前の追加で済んでいた登録が終了しました。招待コードを作り直してください。
+          {:else if inviteEnd === "expired"}
+            コードの期限が切れました。もう一度作ってください。
+          {:else}
+            追加の結果を確認できていません。招待コードを作り直してください。
+          {/if}
         </p>
         <div class="actions">
           <button type="button" onclick={clearExpiredInvitation} disabled={starting || cancelling}>
@@ -346,7 +351,7 @@
         </div>
       {:else}
         <p role="status">
-          {retryingSigner ? "B の追加を待っています…" : "追加を待っています…"} 残り
+          {retryingSigner ? "残りの追加を待っています…" : "追加を待っています…"} 残り
           {Math.floor(remaining / 60)} 分 {remaining % 60} 秒
         </p>
       {/if}

@@ -92,7 +92,10 @@ export class RecipientEnrollment {
     private readonly kind: "browser" | "recovery_kit",
     retained?: { candidate: PairingIdentity; pin: PairingPin },
   ) {
-    if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
+    if (api.signer?.publicKey !== key.publicKey) {
+      retained?.pin.free();
+      throw new ApiFailure("invalid_request");
+    }
     this.session = wasmCall(() =>
       retained === undefined
         ? wasm.PairingSession.create(key)

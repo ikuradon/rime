@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { sleep } from "../../lib/ui/time.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import type { RecipientReservation } from "../../lib/storage/index.ts";
+import { QrChecking } from "../../lib/account/qr-cleanup.ts";
 
 const mocks = vi.hoisted(() => ({
   startJoining: vi.fn<() => Promise<unknown>>(),
@@ -98,6 +99,33 @@ test("D: an enrollment notice runs the next poll at once instead of waiting for 
 });
 
 const INVITE = "rime-pair:SECRETSECRETSECRET";
+
+test("an unconfirmed retry reports ongoing checks and completes on a later notification", async () => {
+  mocks.startJoining.mockResolvedValue({
+    attempt: {
+      free: vi.fn<() => void>(),
+      expireInvite: vi.fn<() => void>(),
+    },
+    invite: "rime-pair:xyz",
+    inviteUntil: Date.now() + 600_000,
+    reservation: null,
+    retryingSigner: true,
+  });
+  mocks.pollJoining
+    .mockRejectedValueOnce(new QrChecking("saved"))
+    .mockResolvedValueOnce({ account: {}, persistent: true });
+  render(Page);
+  await userEvent.setup().click(screen.getByRole("button", { name: "招待コードを作る" }));
+  const notice = await screen.findByRole("alert");
+  expect(notice.textContent).toBe("追加の状態を確認できていません。確認を続けています。");
+  expect(mocks.pollJoining).toHaveBeenCalledTimes(1);
+  for (const listener of mocks.listeners) {
+    listener(new MessageEvent("message", { data: { type: "enrollment" } }));
+  }
+  await screen.findByText("追加されました。この端末でも署名の要求を受けられます。");
+  expect(mocks.pollJoining).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
 
 test("stopping hides the QR, releases the receiver and checks the registration while staying on the page", async () => {
   mocks.releaseLease.mockRejectedValueOnce(new Error("cleanup failed"));

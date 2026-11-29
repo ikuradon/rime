@@ -79,6 +79,7 @@ export async function probeQrUser(
       return "closed";
     throw error;
   } finally {
+    // A later observation uses a new op. Even an unknown response ends this lookup.
     await clearQrProbes(writer, scope, candidate, [op], id);
   }
 }

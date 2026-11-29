@@ -4,7 +4,7 @@ import { qrPrefix, type QrRecord } from "./qr-trials.ts";
 import { pruneQrHistory } from "./qr-history.ts";
 import { STORES } from "./schema.ts";
 import { seedCurrentAccount } from "./test-job-support.ts";
-import { freshFactory, hex, rawGet, rawPut, tab } from "./test-support.ts";
+import { bytes, freshFactory, hex, rawGet, rawPut, seedDevice, tab } from "./test-support.ts";
 
 test("QR history compares expired settled rows across peers and keeps clocks needed for unresolved starts", async () => {
   const db = tab(freshFactory());
@@ -47,6 +47,48 @@ test("QR history compares expired settled rows across peers and keeps clocks nee
     }
   } finally {
     await donor.end();
+    db.close();
+  }
+});
+
+test("receiver history keeps candidate evidence and settled tickets through their expiry second", async () => {
+  const db = tab(freshFactory());
+  const scope = { origin: "https://rime.example", key: hex(1) };
+  await seedDevice(db, scope.key, bytes(1));
+  const lease = await acquireRegistration(db, { ...scope, kind: "join", expected: scope.key });
+  const prefix = qrPrefix(scope);
+  const protectedId = hex(10);
+  const expired = hex(11);
+  const atDeadline = hex(12);
+  const future = hex(13);
+  const seed = (id: string, expiresAt: number) =>
+    rawPut(db, STORES.meta, prefix + id, {
+      v: 5,
+      owner: "old",
+      generation: 1,
+      purpose: "signer",
+      id,
+      result: "closed",
+      ticket: { id, expiresAt },
+    });
+  try {
+    await Promise.all([
+      seed(protectedId, 9),
+      seed(expired, 9),
+      seed(atDeadline, 10),
+      seed(future, 11),
+    ]);
+    await pruneQrHistory(lease.writer, scope, 10, { enrollments: [protectedId] });
+    expect(await rawGet(db, STORES.meta, prefix + expired)).toBeUndefined();
+    expect(await rawGet(db, STORES.meta, prefix + protectedId)).toBeDefined();
+    expect(await rawGet(db, STORES.meta, prefix + atDeadline)).toBeDefined();
+    expect(await rawGet(db, STORES.meta, prefix + future)).toBeDefined();
+    await pruneQrHistory(lease.writer, scope, 11);
+    expect(await rawGet(db, STORES.meta, prefix + protectedId)).toBeUndefined();
+    expect(await rawGet(db, STORES.meta, prefix + atDeadline)).toBeUndefined();
+    expect(await rawGet(db, STORES.meta, prefix + future)).toBeDefined();
+  } finally {
+    await lease.end();
     db.close();
   }
 });

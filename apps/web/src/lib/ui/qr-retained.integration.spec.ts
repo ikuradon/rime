@@ -9,15 +9,30 @@ import {
   requestUrl,
 } from "../account/integration-support.ts";
 import { QrRetainedClosed } from "../account/qr-pin.ts";
-import { listOps, loadPairingIdentity, readShare, RegistrationBusy } from "../storage/index.ts";
-import { blockOwnerRelease, freshFactory, snapshotStorage, tab } from "../storage/test-support.ts";
+import {
+  acquireRegistration,
+  listOps,
+  loadPairingIdentity,
+  readShare,
+  RegistrationBusy,
+  STORES,
+} from "../storage/index.ts";
+import {
+  blockOwnerRelease,
+  freshFactory,
+  rawGet,
+  rawPut,
+  snapshotStorage,
+  tab,
+} from "../storage/test-support.ts";
+import { pairingKey } from "../storage/pairing.ts";
 import { boot } from "./account-flow.ts";
 import { addDevice, pollJoining, startJoining } from "./device-flow.ts";
 import { browser, registerOwner, required, stubStorage } from "./flow-support.ts";
 
 let server: Awaited<ReturnType<typeof launchDeviceServer>>;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(4);
+  if (available) server = await launchDeviceServer(7);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -77,6 +92,39 @@ async function partial(index: number) {
     },
   };
 }
+
+test.skipIf(!available)(
+  "boot resumes a legacy QR candidate and reports an unconfirmed denial on an unreserved account",
+  async () => {
+    const fixture = await partial(4);
+    const { rt, key, candidate, owner } = fixture;
+    try {
+      await rawPut(rt.db, STORES.meta, pairingKey(rt.origin, key.publicKey), candidate);
+      const observed = vi.fn<typeof fetch>(server.forward);
+      const resumed = await boot({ ...rt, transport: observed });
+      expect(resumed.kind).toBe("joining");
+      if (resumed.kind === "joining") resumed.key.free();
+      expect(observed.mock.calls.some(([input]) => requestUrl(input).endsWith("/v1/devices"))).toBe(
+        true,
+      );
+      expect(
+        observed.mock.calls.some(([input]) => requestUrl(input).endsWith("/self/revocation")),
+      ).toBe(true);
+
+      const deny: typeof fetch = (input, options) =>
+        requestUrl(input).endsWith("/v1/devices")
+          ? Promise.resolve(Response.json({ error: { code: "unauthorized" } }, { status: 401 }))
+          : server.forward(input, options);
+      await expect(boot({ ...owner.rt, transport: deny })).rejects.toMatchObject({
+        status: 401,
+        code: "unauthorized",
+      });
+    } finally {
+      fixture.close();
+    }
+  },
+  25_000,
+);
 
 test.skipIf(!available)(
   "the ordinary QR entry points adopt A after a lost confirmation and start and contribute B once",
@@ -299,6 +347,146 @@ test.skipIf(!available).each([2, 3])(
       late.resolve();
       screen.abort();
       other.close();
+      fixture.close();
+    }
+  },
+  25_000,
+);
+
+test.skipIf(!available)(
+  "a B-only donor with a failed persistent release cannot send after closing",
+  async () => {
+    const fixture = await partial(5);
+    const { owner, rt, key, donorFactory } = fixture;
+    const nextTab = tab(donorFactory);
+    const transport = vi.fn<typeof fetch>(server.forward);
+    const donor = {
+      ...owner,
+      api: server.signed(owner.key, transport),
+      rt: { ...owner.rt, transport },
+    };
+    const retry = required(await startJoining(rt, key), "retained invite");
+    const offer = await addDevice(donor, retry.invite, "B only", "browser");
+    try {
+      expect(offer.retryingSigner).toBe(true);
+      const block = blockOwnerRelease();
+      try {
+        await expect(offer.finish()).rejects.toBeInstanceOf(Error);
+      } finally {
+        block.mockRestore();
+      }
+      expect(await rawGet(nextTab, STORES.meta, "registration-owner")).toMatchObject({
+        held: true,
+        cleanup: true,
+      });
+      const expectClosed = async () => {
+        const before = await snapshotStorage(nextTab);
+        transport.mockClear();
+        await expect(offer.completed()).rejects.toMatchObject({ name: "AbortError" });
+        expect(transport).not.toHaveBeenCalled();
+        expect(isDeepStrictEqual(await snapshotStorage(nextTab), before)).toBe(true);
+      };
+      await expectClosed();
+      const next = await acquireRegistration(nextTab, {
+        origin: rt.origin,
+        expected: owner.key.publicKey,
+        kind: "offer",
+      });
+      try {
+        await expectClosed();
+      } finally {
+        await next.end();
+      }
+    } finally {
+      await retry.attempt.releaseLease();
+      retry.attempt.free();
+      nextTab.close();
+      fixture.close();
+    }
+  },
+  25_000,
+);
+
+test.skipIf(!available)(
+  "destroying a B-only donor with a late contribution cannot change the successor's storage",
+  async () => {
+    const fixture = await partial(6);
+    const { owner, rt, key, candidate, donorFactory } = fixture;
+    const nextTab = tab(donorFactory);
+    const page = new AbortController();
+    const reached = Promise.withResolvers<void>();
+    const returned = Promise.withResolvers<void>();
+    const unblocked = Promise.withResolvers<void>();
+    let hold = true;
+    const transport = vi.fn<typeof fetch>(
+      observePost(
+        "reshare_contribution",
+        async ({ send }) => {
+          const response = await send();
+          expect(response.ok).toBe(true);
+          if (hold) {
+            reached.resolve();
+            await returned.promise;
+            unblocked.resolve();
+          }
+          return response;
+        },
+        server.forward,
+      ),
+    );
+    const donor = {
+      ...owner,
+      api: server.signed(owner.key, transport),
+      rt: { ...owner.rt, transport },
+    };
+    const retry = required(await startJoining(rt, key), "retained invite");
+    const pending = addDevice(donor, retry.invite, "Old B", "browser", page.signal).then(
+      () => "unexpected success",
+      (error: unknown) => error,
+    );
+    try {
+      await Promise.race([
+        reached.promise,
+        pending.then(() => {
+          throw new Error("The contribution did not reach the server");
+        }),
+      ]);
+      page.abort();
+      expect(await pending).toMatchObject({ name: "AbortError" });
+      await retry.attempt.releaseLease();
+      const fresh = required(await startJoining(rt, key), "new retained invite");
+      hold = false;
+      try {
+        const successor = await addDevice(
+          { ...donor, rt: { ...donor.rt, db: nextTab } },
+          fresh.invite,
+          "New B",
+          "browser",
+        );
+        try {
+          expect(successor.retryingSigner).toBe(true);
+          const before = await snapshotStorage(nextTab);
+          const calls = transport.mock.calls.length;
+          returned.resolve();
+          await unblocked.promise;
+          expect(isDeepStrictEqual(await snapshotStorage(nextTab), before)).toBe(true);
+          expect(transport.mock.calls).toHaveLength(calls);
+          const joined = required(await pollJoining(rt, fresh.attempt), "active account");
+          expect(joined.account.identity.user.pairId === candidate.user.pairId).toBe(true);
+        } finally {
+          await successor.finish();
+        }
+      } finally {
+        await fresh.attempt.releaseLease();
+        fresh.attempt.free();
+      }
+    } finally {
+      page.abort();
+      returned.resolve();
+      await pending;
+      await retry.attempt.releaseLease();
+      retry.attempt.free();
+      nextTab.close();
       fixture.close();
     }
   },
