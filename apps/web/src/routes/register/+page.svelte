@@ -5,6 +5,7 @@
   import { app } from "../../lib/ui/app.svelte.ts";
   import { Registration, type RegistrationInput } from "../../lib/ui/registration-flow.ts";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
+  import InviteCodeField from "../../lib/ui/components/InviteCodeField.svelte";
   import NsecInput from "../../lib/ui/components/NsecInput.svelte";
   import { RegistrationInviteNeeded } from "../../lib/ui/registration-invite-needed.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
@@ -22,6 +23,8 @@
   let kind = $state<"dkg" | "import">("dkg");
   let name = $state("このブラウザ");
   let invite = $state("");
+  // 招待コードの QR を読み取っている間は true。この間は登録も再開も始めない。
+  let scanningInvite = $state(false);
   let resumeInvite = $state(false);
   let nsec = $state("");
   let understood = $state(false);
@@ -53,7 +56,7 @@
 
   async function begin(): Promise<void> {
     const rt = app.rt;
-    if (rt === undefined || busy || app.phase === "failed") return;
+    if (rt === undefined || busy || scanningInvite || app.phase === "failed") return;
     busy = true;
     error = "";
     // 入力欄の値は、使う前に取り出して欄から消す（失敗しても画面の状態に残さない）。
@@ -122,7 +125,7 @@
   }
 
   async function retry(): Promise<void> {
-    if (busy) return;
+    if (busy || scanningInvite) return;
     busy = true;
     error = "";
     stage = "working";
@@ -335,16 +338,7 @@
       <p role="status">進めています。このページを閉じないでください。</p>
     {:else}
       {#if resumeInvite}
-        <label for="invite">招待コード</label>
-        <input
-          id="invite"
-          type="text"
-          bind:value={invite}
-          required
-          autocomplete="off"
-          spellcheck="false"
-        />
-        <p class="muted">このサーバーは招待制です。管理者から受け取ったコードを入れてください。</p>
+        <InviteCodeField bind:value={invite} bind:scanning={scanningInvite} disabled={busy} />
       {/if}
       {#if savedKind() === "import" && (step === "user" || step === "account")}
         <label for="resume-nsec">nsec をもう一度入力してください</label>
@@ -354,7 +348,7 @@
         <button
           type="button"
           onclick={resuming && registration === undefined ? begin : retry}
-          disabled={resumeInvite && invite.trim() === ""}
+          disabled={scanningInvite || (resumeInvite && invite.trim() === "")}
         >
           {step === "signer" ? "B をやり直す" : "続ける"}
         </button>
@@ -416,16 +410,7 @@
       <input id="device-name" type="text" bind:value={name} maxlength="64" autocomplete="off" />
 
       {#if needsInvite}
-        <label for="invite">招待コード</label>
-        <input
-          id="invite"
-          type="text"
-          bind:value={invite}
-          required
-          autocomplete="off"
-          spellcheck="false"
-        />
-        <p class="muted">このサーバーは招待制です。管理者から受け取ったコードを入れてください。</p>
+        <InviteCodeField bind:value={invite} bind:scanning={scanningInvite} disabled={busy} />
       {/if}
 
       {#if importing}
@@ -438,6 +423,7 @@
         <button
           type="submit"
           disabled={busy ||
+            scanningInvite ||
             app.rt === undefined ||
             (importing && (!understood || nsec.trim() === "")) ||
             (needsInvite && invite.trim() === "")}
