@@ -1163,11 +1163,39 @@ test("R2d keeps an existing approval and does not issue a second U after late ve
   expect(run.trace.filter(({ effect }) => effect.type === "r2d-late")).toHaveLength(1);
 });
 
+const inheritedSeed = [oldT, legacy, { ...legacy, id: "legacy-2" }];
+const inheritedReplacement = approval(0, "safe-replacement");
+
+test("F1 replaces a safe T when inherited excess prevents U", () => {
+  const run = simulate({
+    ...migration,
+    inputs: [fallback(1500, true), candidate(2000, inheritedReplacement)],
+    candidates: [inheritedReplacement],
+    outcomes: success,
+    closeDelay: undefined,
+    seed: inheritedSeed,
+  });
+  expect(run.waits).toEqual([{ push: "0", at: 2000, status: "shown", count: 1 }]);
+  expect(run.max).toBe(3);
+});
+
+test.each([1949, 1950, 1951])("F4 issues U when E1 becomes eligible at %i", (e1At) => {
+  const run = simulate({
+    ...migration,
+    inputs: [candidate(e1At - 600, general)],
+    candidates: [general],
+    outcomes: { T: ["pending"], U: [shown()] },
+    closeDelay: undefined,
+  });
+  expect(run.waits).toEqual([{ push: "0", at: Math.max(e1At, 1950), status: "shown", count: 1 }]);
+  expect(run.max).toBe(3);
+});
+
 test("migration does not add a fourth to inherited excess when close is unavailable", () => {
   const run = simulate({
     ...migration,
     closeDelay: undefined,
-    seed: [oldT, legacy, { ...legacy, id: "legacy-2" }],
+    seed: inheritedSeed,
   });
   expect(run.max).toBe(3);
   expect(run.requests).toHaveLength(0);
