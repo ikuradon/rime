@@ -1,7 +1,7 @@
 import { expect, test, vi } from "vite-plus/test";
 import { available, launchDeviceServer } from "../account/integration-support.ts";
 import { ApiFailure } from "../api/index.ts";
-import { WorkerDiagnostics } from "../storage/diagnostics.ts";
+import { WorkerDiagnostics } from "../storage/index.ts";
 import { browser, registerOwner, stubStorage } from "./flow-support.ts";
 import { syncMembership } from "./membership.ts";
 

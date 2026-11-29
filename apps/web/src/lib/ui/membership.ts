@@ -1,6 +1,6 @@
 import { publishMembership } from "../sync/membership.ts";
 import { ApiFailure } from "../api/index.ts";
-import { WorkerDiagnostics } from "../storage/diagnostics.ts";
+import { WorkerDiagnostics } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import type { DeviceList } from "@rime/api-types";
 
