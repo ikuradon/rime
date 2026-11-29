@@ -10,8 +10,8 @@ import type { PermissionLog, PermissionSnapshot } from "../sync/types.ts";
 import type { ApprovalPending } from "../sync/shared-types.ts";
 import { approvalKey, emptySharedState } from "../sync/shared-state.ts";
 import { displayHash } from "../sync/shared-wire.ts";
-import { STORES, observeCurrentDevice } from "../storage/index.ts";
-import { rawCommit, rawPut, freshFactory, hex, tab } from "../storage/test-support.ts";
+import { STORES, observeCurrentDevice, saveNotificationSetting } from "../storage/index.ts";
+import { rawCommit, rawPut, freshFactory, hex, must, tab } from "../storage/test-support.ts";
 import { SharedLocks } from "./handoff-e2e-locks.ts";
 import {
   approvalFixture,
@@ -65,7 +65,8 @@ const push = { type: "job", account_id: account, job_id: job, deadline } as cons
 const noOp = () => Promise.resolve();
 
 async function rig() {
-  const db = tab(freshFactory());
+  const factory = freshFactory();
+  const db = tab(factory);
   await seedCurrentAccount(db, device, account);
   const mailbox = approvalFixture(db);
   const locks = new SharedLocks();
@@ -152,6 +153,7 @@ async function rig() {
     });
   return {
     db,
+    pageDb: () => tab(factory),
     mailbox,
     locks,
     run,
@@ -179,6 +181,21 @@ async function rig() {
       afterOpen = next;
     },
   };
+}
+
+async function savePreferences(
+  db: Parameters<typeof saveNotificationSetting>[0],
+  details: boolean,
+  automatic: boolean,
+): Promise<void> {
+  const current = must(await observeCurrentDevice(db, approvalFixtureOrigin, { account }));
+  await saveNotificationSetting(db, current, "details", !details);
+  await saveNotificationSetting(db, current, "automatic", !automatic);
+  await saveNotificationSetting(db, current, "details", details);
+  expect(await saveNotificationSetting(db, current, "automatic", automatic)).toEqual({
+    details,
+    automatic,
+  });
 }
 
 test("a stuck direct-delivery lookup leaves the approval notice and job lock available", async () => {
@@ -1531,9 +1548,7 @@ test("N2: terminal cleanup closes the fallback and preserves an automatic result
 
 test("a tick retries a failed approval display and uses generic text when details are off", async () => {
   const r = await rig();
-  await rawCommit(r.db, [STORES.meta], (tx) => {
-    tx.objectStore(STORES.meta).put({ details: false }, "notification_settings");
-  });
+  await savePreferences(r.pageDb(), false, false);
   r.show.mockRejectedValueOnce(new Error("unavailable"));
   await r.make().tick(account);
   expect((await r.mailbox.read({ account, device, job }))?.approvalNotified).toBeUndefined();
@@ -1624,9 +1639,8 @@ test.each([
   async ({ enabled, details, sameEvent, body }) => {
     const r = await rig();
     const eventId = hex(7);
-    await rawCommit(r.db, [STORES.meta], (tx) => {
-      tx.objectStore(STORES.meta).put({ automatic: enabled, details }, "notification_settings");
-    });
+    const sw = r.make();
+    await savePreferences(r.pageDb(), details, enabled);
     r.inspect.mockResolvedValueOnce({ job_id: job, state: "open", session_applied: false });
     r.outcome({
       job_id: job,
@@ -1641,7 +1655,7 @@ test.each([
       client,
       display: { appName: "safe", method: "sign_event" },
     });
-    await r.make().push(push);
+    await sw.push(push);
     expect(r.show).toHaveBeenCalledOnce();
     expect(r.show.mock.lastCall?.[0].options).toMatchObject(
       body === undefined

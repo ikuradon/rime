@@ -93,6 +93,8 @@ export interface Fixtures {
   /** 設定すると、端末のログの読み取りの代わりに呼ばれる（遅延を制御する試験用）。 */
   catchUpHook: (() => Promise<unknown>) | undefined;
   catchUpCalls: number;
+  clock?: () => number;
+  feedHook?: () => Promise<unknown>;
 }
 
 export function resetFixtures(fixtures: Fixtures): void {
@@ -104,6 +106,8 @@ export function resetFixtures(fixtures: Fixtures): void {
   fixtures.catchUpFails = false;
   fixtures.catchUpHook = undefined;
   fixtures.catchUpCalls = 0;
+  delete fixtures.clock;
+  delete fixtures.feedHook;
   let index = 0;
   Object.assign(fixtures.app, {
     phase: "ready",
@@ -116,10 +120,11 @@ export function resetFixtures(fixtures: Fixtures): void {
       key: { publicKey: SELF },
       api: {
         protocol: 2,
-        now: () => NOW,
+        now: () => fixtures.clock?.() ?? NOW,
         request: (_method: string, target: string) => {
           fixtures.requests.push(target);
           if (fixtures.offline) return Promise.reject(new Error("offline"));
+          if (fixtures.feedHook !== undefined) return fixtures.feedHook();
           const value = fixtures.pages[Math.min(index, fixtures.pages.length - 1)];
           index += 1;
           return Promise.resolve(value);

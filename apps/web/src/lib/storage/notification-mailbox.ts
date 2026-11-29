@@ -1,9 +1,9 @@
 // oxlint-disable eslint/max-lines -- Replacement observations, terminal intents and expiry each use their own transaction.
 import { STORES } from "./schema.ts";
-import { transact, type DbSource } from "./db.ts";
-import { commit, onSuccess, write } from "./db.ts";
+import { commit, onSuccess, transact, write, type DbSource } from "./db.ts";
 import { isRecord } from "../api/error.ts";
 import { observeCurrentDevice, sameActiveDevice, type CurrentDeviceRef } from "./current-device.ts";
+import type { Connection } from "./connection.ts";
 
 const store = STORES.approvalMailbox;
 const replacement = "approval-notification-replacement";
@@ -306,16 +306,58 @@ export class NotificationMailbox {
   }
 }
 
-export function notificationSettings(db: DbSource, signal: AbortSignal) {
+export interface NotificationSettings {
+  details: boolean;
+  automatic: boolean;
+}
+
+const settingsKey = "notification_settings";
+
+function readSettings(value: unknown): NotificationSettings {
+  return {
+    details: !isRecord(value) || value["details"] !== false,
+    automatic: isRecord(value) && value["automatic"] === true,
+  };
+}
+
+export function notificationSettings(
+  db: DbSource,
+  signal: AbortSignal,
+): Promise<NotificationSettings> {
   return transact(
     db,
     [STORES.meta],
     "readonly",
-    { details: true, automatic: false },
+    readSettings(null),
     (tx, done) => {
-      onSuccess<unknown>(tx.objectStore(STORES.meta).get("notification_settings"), (data) => {
-        if (isRecord(data))
-          done({ details: data["details"] !== false, automatic: data["automatic"] === true });
+      onSuccess<unknown>(tx.objectStore(STORES.meta).get(settingsKey), (value) => {
+        done(readSettings(value));
+      });
+    },
+    signal,
+  );
+}
+
+/** Merge only the changed switch. For the same switch the last committed write wins. */
+export function saveNotificationSetting(
+  db: Connection,
+  current: CurrentDeviceRef,
+  setting: keyof NotificationSettings,
+  enabled: boolean,
+  signal?: AbortSignal,
+): Promise<NotificationSettings | undefined> {
+  return write<NotificationSettings | undefined>(
+    db,
+    "notification-settings",
+    undefined,
+    (tx, done) => {
+      sameActiveDevice(tx, db, current, () => {
+        const meta = tx.objectStore(STORES.meta);
+        onSuccess<unknown>(meta.get(settingsKey), (value) => {
+          const settings = { ...readSettings(value), [setting]: enabled };
+          meta.put(settings, settingsKey);
+          done(settings);
+        });
       });
     },
     signal,

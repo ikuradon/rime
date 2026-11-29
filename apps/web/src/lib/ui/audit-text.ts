@@ -134,11 +134,11 @@ export interface AuditGroup {
   rows: AuditRow[];
 }
 
-const DAY = 24 * 60 * 60;
-
-function dayStart(seconds: number): number {
+function dayStart(seconds: number, dayOffset = 0): number {
   const date = new Date(seconds * 1000);
-  return Math.floor(new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime() / 1000);
+  if (dayOffset !== 0) date.setDate(date.getDate() + dayOffset);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime() / 1000;
 }
 
 /** `Date` で表せる時刻か（範囲外・非数は「不明」と表示する）。 */
@@ -156,7 +156,7 @@ export function dayLabel(at: number, now: number): string {
   if (!showableTime(at)) return "日時不明";
   const today = dayStart(now);
   if (at >= today) return "きょう";
-  if (at >= today - DAY) return "きのう";
+  if (at >= dayStart(now, -1)) return "きのう";
   if (at >= now - RETENTION_SECONDS) return "過去 30 日";
   return "30 日より前";
 }
@@ -180,13 +180,14 @@ export function groupRows(rows: readonly AuditRow[], now: number): AuditGroup[] 
 
 const pad = (n: number): string => String(n).padStart(2, "0");
 
-/** 「21:02」（きょう）、「きのう 18:20」、「11-24」（それより前）。 */
+/** 「21:02」（きょう）、「きのう 18:20」、「2026-11-24」（それより前か別の年）。 */
 export function whenText(at: number, now: number): string {
   if (!showableTime(at)) return "不明";
   const date = new Date(at * 1000);
   const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
-  const today = dayStart(now);
-  if (at >= today) return time;
-  if (at >= today - DAY) return `きのう ${time}`;
-  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  if (date.getFullYear() === new Date(now * 1000).getFullYear()) {
+    if (at >= dayStart(now)) return time;
+    if (at >= dayStart(now, -1)) return `きのう ${time}`;
+  }
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }

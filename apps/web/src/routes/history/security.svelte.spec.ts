@@ -132,6 +132,57 @@ test("when the server cannot be read, the facts this device already holds are st
   expect(screen.getByText("nsec を取り込みました")).toBeTruthy();
 });
 
+test("N4: a failed feed can be retried once at a time across tab changes", async () => {
+  fixtures.offline = true;
+  render(History);
+  const user = userEvent.setup();
+  const security = screen.getByRole("tab", { name: "セキュリティ" });
+  const sign = screen.getByRole("tab", { name: "署名・暗号" });
+  await user.click(security);
+  const retry = await screen.findByRole("button", { name: "サーバの記録を読み直す" });
+  expect(fixtures.requests).toEqual(["/v1/security-changes/after/0"]);
+
+  const first = Promise.withResolvers<unknown>();
+  fixtures.offline = false;
+  fixtures.feedHook = () => first.promise;
+  await user.click(retry);
+  expect(retry).toHaveProperty("disabled", true);
+  await user.click(retry);
+  await user.click(sign);
+  await user.click(security);
+  expect(fixtures.requests).toEqual([
+    "/v1/security-changes/after/0",
+    "/v1/security-changes/after/0",
+  ]);
+  delete fixtures.feedHook;
+  fixtures.pages = [feedPage([], 1)];
+  first.resolve(feedPage([fact(1, "device_added")], 1));
+  expect(await screen.findByText("端末を追加しました")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "サーバの記録を読み直す" })).toBeNull();
+  expect(fixtures.requests).toEqual([
+    "/v1/security-changes/after/0",
+    "/v1/security-changes/after/0",
+    `/v1/security-changes/after/${cursor(1)}`,
+  ]);
+});
+
+test("N4: opening the security tab again during the initial read shares that read", async () => {
+  const first = Promise.withResolvers<unknown>();
+  fixtures.feedHook = () => first.promise;
+  render(History);
+  const user = userEvent.setup();
+  const security = screen.getByRole("tab", { name: "セキュリティ" });
+  await user.click(security);
+  await waitFor(() => {
+    expect(fixtures.requests).toHaveLength(1);
+  });
+  await user.click(screen.getByRole("tab", { name: "署名・暗号" }));
+  await user.click(security);
+  expect(fixtures.requests).toEqual(["/v1/security-changes/after/0"]);
+  first.resolve(feedPage([], 0));
+  expect(await screen.findByText("まだ出来事はありません")).toBeTruthy();
+});
+
 test("an empty security list says so", async () => {
   render(History);
   await userEvent.setup().click(await screen.findByRole("tab", { name: "セキュリティ" }));

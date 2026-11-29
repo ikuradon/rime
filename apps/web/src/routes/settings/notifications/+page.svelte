@@ -1,19 +1,98 @@
 <script lang="ts">
   import { asset, resolve } from "$app/paths";
+  import {
+    notificationSettings,
+    saveNotificationSetting,
+    type NotificationSettings,
+  } from "../../../lib/storage/index.ts";
+  import type { Account } from "../../../lib/ui/account-flow.ts";
   import { app } from "../../../lib/ui/app.svelte.ts";
   import Icon from "../../../lib/ui/components/Icon.svelte";
+  import { describeError } from "../../../lib/ui/messages.ts";
   import {
     IOS_PREVIEW,
-    NOTIFICATION_DEFAULTS,
     noticePreview,
     pushState,
     v1Notices,
   } from "../../../lib/ui/notification-settings.ts";
   import { jobProtocol } from "../../../lib/ui/runtime.ts";
+  import {
+    NOTICE_APPROVAL_FALLBACK,
+    NOTICE_SHARED_JOB,
+    NOTICE_UPDATE,
+  } from "../../../lib/worker/notice.ts";
 
   const push = $derived(pushState(app.push));
   const withDetails = noticePreview(true, false);
   const withoutDetails = noticePreview(false, false);
+
+  let settings = $state.raw<NotificationSettings>();
+  let saving = $state(false);
+  let loadFailure = $state("");
+  let saveFailure = $state("");
+  let stale = $state(false);
+  let lifetime: AbortSignal | undefined;
+
+  async function load(account: Account, signal: AbortSignal): Promise<void> {
+    loadFailure = "";
+    try {
+      const stored = await notificationSettings(account.rt.db, signal);
+      if (!signal.aborted) settings = stored;
+    } catch (cause) {
+      if (!signal.aborted) loadFailure = describeError(cause);
+    }
+  }
+
+  $effect(() => {
+    if (jobProtocol !== 2 || app.phase !== "ready" || app.account === undefined) return;
+    const controller = new AbortController();
+    lifetime = controller.signal;
+    settings = undefined;
+    saving = false;
+    saveFailure = "";
+    stale = false;
+    void load(app.account, controller.signal);
+    return () => {
+      controller.abort();
+    };
+  });
+
+  function retryLoad(): void {
+    if (app.account !== undefined && lifetime !== undefined && !lifetime.aborted)
+      void load(app.account, lifetime);
+  }
+
+  async function change(event: Event, setting: keyof NotificationSettings): Promise<void> {
+    const input = event.currentTarget;
+    const account = app.account;
+    const signal = lifetime;
+    if (!(input instanceof HTMLInputElement) || settings === undefined) return;
+    const enabled = input.checked;
+    input.checked = settings[setting];
+    if (account === undefined || signal === undefined || signal.aborted || saving) return;
+    saving = true;
+    saveFailure = "";
+    try {
+      const saved = await saveNotificationSetting(
+        account.rt.db,
+        account.current,
+        setting,
+        enabled,
+        signal,
+      );
+      if (signal.aborted) return;
+      if (saved === undefined) {
+        settings = undefined;
+        stale = true;
+      } else {
+        settings = saved;
+      }
+    } catch (cause) {
+      if (!signal.aborted) saveFailure = describeError(cause);
+    } finally {
+      if (!signal.aborted) saving = false;
+    }
+  }
 </script>
 
 <svelte:head>
@@ -41,14 +120,14 @@
           <span class={push.chip}>{push.label}</span>
         {/if}
       </li>
-      {#if jobProtocol === 2}
+      {#if jobProtocol === 2 && settings !== undefined}
         <li class="setting">
           <label for="notify-details">
             <span class="ic"><Icon name="info" /></span>
             <span class="tx">
               <b>通知に詳細を出す</b>
               <span id="notify-details-help">
-                アプリ名と、署名・暗号化・復号のどれかを出します。オフにすると「確認が必要な要求があります」だけになります。
+                承認や自動処理の通知に、アプリ名と操作（署名・暗号化・復号）を表示します。
               </span>
             </span>
             <input
@@ -56,9 +135,10 @@
               class="sw"
               type="checkbox"
               role="switch"
-              checked={NOTIFICATION_DEFAULTS.details}
-              disabled
-              aria-describedby="notify-details-help notify-fixed"
+              checked={settings.details}
+              disabled={saving}
+              onchange={(event) => change(event, "details")}
+              aria-describedby="notify-details-help"
             />
           </label>
         </li>
@@ -67,26 +147,39 @@
             <span class="ic"><Icon name="pulse" /></span>
             <span class="tx">
               <b>自動処理を通知する</b>
-              <span id="notify-automatic-help">確認なしで署名したときにも、知らせます。</span>
+              <span id="notify-automatic-help">確認なしで処理したときにも、結果を知らせます。</span>
             </span>
             <input
               id="notify-automatic"
               class="sw"
               type="checkbox"
               role="switch"
-              checked={NOTIFICATION_DEFAULTS.automatic}
-              disabled
-              aria-describedby="notify-automatic-help notify-fixed"
+              checked={settings.automatic}
+              disabled={saving}
+              onchange={(event) => change(event, "automatic")}
+              aria-describedby="notify-automatic-help"
             />
           </label>
         </li>
       {/if}
     </ul>
     {#if jobProtocol === 2}
-      <p class="muted small" id="notify-fixed">
-        この 2
-        つの設定は、いまは変えられません。この端末では、詳細を出す（オン）・自動処理を通知しない（オフ）の既定のまま動いています。
-        画面から変える機能は、保存の仕組みの更新のあとに加えます。
+      {#if stale}
+        <p class="error" role="alert">
+          端末の登録状態が変わりました。ページを再読み込みしてください。
+        </p>
+      {:else if loadFailure !== ""}
+        <p class="error" role="alert">通知の設定を読み込めませんでした。{loadFailure}</p>
+        <button type="button" class="secondary" onclick={retryLoad}>設定を読み直す</button>
+      {:else if settings === undefined}
+        <p role="status">通知の設定を読み込んでいます…</p>
+      {:else if saveFailure !== ""}
+        <p class="error" role="alert">通知の設定を保存できませんでした。{saveFailure}</p>
+      {/if}
+      <p class="muted small">
+        要求を受け取った直後は、設定にかかわらず「{NOTICE_SHARED_JOB}」と表示することがあります。
+        承認待ちの詳細をすぐに表示できないときは、「{NOTICE_APPROVAL_FALLBACK}」と知らせます。
+        自動処理の通知をオフにしていても、「{NOTICE_UPDATE}」という音の鳴らない一時通知が出ることがあります。
       </p>
 
       <h2 class="section">ロック画面での見え方（例）</h2>

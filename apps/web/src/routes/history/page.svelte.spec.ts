@@ -1,7 +1,7 @@
 import { cleanup, render, screen, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
-import { job, NOW, resetFixtures, shared, type Fixtures } from "./test-support.ts";
+import { id, job, NOW, resetFixtures, shared, type Fixtures } from "./test-support.ts";
 
 const fixtures = vi.hoisted((): Fixtures => ({
   app: {},
@@ -73,6 +73,37 @@ test("an account without shared records says so instead of showing an empty hist
   fixtures.shared = undefined;
   render(History);
   expect(await screen.findByText("この形式のアカウントでは、署名の履歴を出せません")).toBeTruthy();
+});
+
+test("N5: approval countdown follows the server clock and removes the expired row", async () => {
+  let now = NOW;
+  fixtures.clock = () => now;
+  const snapshot = shared();
+  snapshot.pendingApprovals.set("waiting", {
+    record: {
+      jobId: id(5),
+      client: id(6),
+      display: { method: "sign_event" },
+      validUntilMax: NOW + 2,
+    },
+  });
+  fixtures.shared = snapshot;
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    render(History);
+    expect(await screen.findByText("あと 2 秒")).toBeTruthy();
+    now += 1;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(screen.getByText("あと 1 秒")).toBeTruthy();
+    now += 1;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(screen.queryByRole("list", { name: "承認待ち" })).toBeNull();
+    expect(screen.getByText("まだ記録がありません")).toBeTruthy();
+    expect(fixtures.catchUpCalls).toBe(1);
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
 });
 
 test("a device that has not registered gets the usual notice", () => {
