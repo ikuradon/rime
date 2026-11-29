@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { ApiFailure } from "../../lib/api/error.ts";
 import { LogoutStopped, type LogoutResumeResult } from "../../lib/ui/client-logout.ts";
 import type * as ClientPermissions from "../../lib/ui/client-permissions.ts";
+import type { PendingApproval } from "../../lib/ui/client-pending.ts";
 import type * as ClientReapproval from "../../lib/ui/client-reapproval.ts";
 import { required } from "../../lib/ui/flow-support.ts";
 import { ACCOUNT_CHANNEL } from "../../lib/ui/confirm-contract.ts";
@@ -22,9 +23,11 @@ const mocks = vi.hoisted(() => ({
         ) => void,
       ) => Promise<number>
     >(),
-  reapprovalStatus:
-    vi.fn<(s: unknown, c: string, at: number) => Promise<"provisional" | "unconfirmed" | "none">>(),
-  savedNarrowings: vi.fn<(s: unknown) => { client: string; narrowedAt: number }[]>(),
+  reapprovalOutcome:
+    vi.fn<
+      (s: unknown, op: unknown, failure?: unknown) => Promise<ClientReapproval.ReapprovalState>
+    >(),
+  savedNarrowings: vi.fn<(s: unknown) => PendingApproval[]>(),
   resumeLogouts: vi.fn<() => Promise<LogoutResumeResult[]>>(),
   logoutClient: vi.fn<(s: unknown, row: unknown) => Promise<void>>(),
   restrictClient: vi.fn<(s: unknown, c: string, e: string, g: number) => Promise<void>>(),
@@ -685,15 +688,31 @@ const wideRow = {
 // 2 段の縮小の 1 段目のあと（許可は空）の行。古い一覧として画面に残り得る。
 const emptiedRow = { ...row(false), permissionsV2: { signKinds: [], crypto: [] } };
 const narrowedAt = 42;
-const mine = { client, shown: { narrowedAt } };
+// 手元の操作（operationId・provisionalSeq・表示の時点）。保存と、再開の報告と、NarrowedOnly が同じものを持つ。
+const mine: PendingApproval = {
+  operationId: "op",
+  client,
+  expectedGeneration: 3,
+  kind: "reauthorize",
+  permissions: { signKinds: [1], crypto: [] },
+  shown: { permissions: { signKinds: [], crypto: [] }, connectionSeq: 0, narrowedAt },
+  provisionalSeq: 43,
+  stage: "confirm",
+};
 
 const phase = (): string | undefined => screen.queryByTestId("narrowing")?.dataset["phase"];
 const narrowingText = (): string => screen.getByTestId("narrowing").textContent;
+/** 一覧の「確認なしで署名」の値（許可の今の効力）。 */
+async function currentEffect(): Promise<string> {
+  return (await screen.findByText("確認なしで署名")).nextElementSibling?.textContent ?? "";
+}
 
-/** 保存した承認し直し（この端末の localStorage）と、検証できたその状態。 */
+/** 保存した承認し直し（この端末の localStorage）の有無と、手元の操作の照合の結果（`reapprovalOutcome`）。 */
 function saved(status: "provisional" | "unconfirmed" | "none"): void {
-  mocks.reapprovalStatus.mockResolvedValue(status);
-  mocks.savedNarrowings.mockReturnValue(status === "none" ? [] : [{ client, narrowedAt }]);
+  mocks.reapprovalOutcome.mockResolvedValue(
+    status === "provisional" ? "paused" : status === "unconfirmed" ? "unconfirmed" : "unknown",
+  );
+  mocks.savedNarrowings.mockReturnValue(status === "none" ? [] : [mine]);
 }
 
 async function revokeWide(user: ReturnType<typeof userEvent.setup>): Promise<void> {
@@ -724,7 +743,7 @@ test("N2: a re-approval resumed in place is shown as done even when the list fet
   protocol.value = 2;
   mocks.listClients.mockResolvedValueOnce([wideRow]).mockResolvedValue([emptiedRow]);
   mocks.revokeRange.mockRejectedValueOnce(
-    new NarrowedOnly(new ApiFailure("unavailable"), client, narrowedAt, "paused"),
+    new NarrowedOnly(new ApiFailure("unavailable"), client, narrowedAt, "paused", mine),
   );
   // 操作のあとの自動の再開でも終わらない（仮の記録だけと確かめた保存のまま）。
   saved("provisional");
@@ -766,7 +785,7 @@ test("M1: when the confirmation's reply and its check are both lost, the screen 
     .mockRejectedValue(new ApiFailure("unavailable"));
   // 確定を書いたが結果を照合できず、保存は残る（仮の記録だけとは確かめられない）。
   mocks.revokeRange.mockRejectedValueOnce(
-    new NarrowedOnly(new ApiFailure("unavailable"), client, narrowedAt, "unconfirmed"),
+    new NarrowedOnly(new ApiFailure("unavailable"), client, narrowedAt, "unconfirmed", mine),
   );
   saved("unconfirmed");
   mocks.resumeApprovals.mockResolvedValueOnce(0).mockImplementation((_, settled) => {
@@ -799,7 +818,7 @@ test("N2: refreshing the list settles a saved re-approval from the resume's resu
   protocol.value = 2;
   mocks.listClients.mockResolvedValueOnce([wideRow]).mockResolvedValue([emptiedRow]);
   mocks.revokeRange.mockRejectedValueOnce(
-    new NarrowedOnly(new ApiFailure("unavailable"), client, narrowedAt, "paused"),
+    new NarrowedOnly(new ApiFailure("unavailable"), client, narrowedAt, "paused", mine),
   );
   saved("provisional");
   mocks.resumeApprovals.mockResolvedValueOnce(0).mockResolvedValueOnce(0);
@@ -835,16 +854,16 @@ test("N2: a re-approval stopped by a later revoke says so and never claims every
   await waitFor(() => {
     expect(phase()).toBe("stopped");
   });
-  expect(narrowingText()).toContain("残す許可は承認し直していません");
+  expect(narrowingText()).toContain("残す許可を承認し直していません");
   expect(narrowingText()).not.toMatch(/すべて取り消/u);
   expect(screen.queryByRole("button", { name: "承認し直しを続ける" })).toBeNull();
 });
 
-test("N2: a saved re-approval that disappears without this screen's resume is shown as unconfirmed", async () => {
+test("M2a: when another tab finished the same operation and cleared the saved data, the screen verifies it instead of claiming it stopped", async () => {
   protocol.value = 2;
   mocks.listClients.mockResolvedValueOnce([wideRow]).mockResolvedValue([emptiedRow]);
   mocks.revokeRange.mockRejectedValueOnce(
-    new NarrowedOnly(new ApiFailure("unavailable"), client, narrowedAt, "paused"),
+    new NarrowedOnly(new ApiFailure("unavailable"), client, narrowedAt, "paused", mine),
   );
   saved("provisional");
   render(Page);
@@ -853,14 +872,60 @@ test("N2: a saved re-approval that disappears without this screen's resume is sh
   await waitFor(() => {
     expect(phase()).toBe("paused");
   });
-  // 別のタブが同じ保存を片付けた（この画面の再開は何も報告しない）。
-  saved("none");
+  // 別のタブが同じ操作を終えて保存を消した（この画面の再開は何も報告しない）。保存が無いことは根拠にしない:
+  // 手元の操作で照合し、この操作の確定を確かめた。
+  mocks.savedNarrowings.mockReturnValue([]);
+  mocks.reapprovalOutcome.mockResolvedValue("reapproved");
   await user.click(screen.getByRole("button", { name: "一覧を更新する" }));
   await waitFor(() => {
-    expect(phase()).toBe("unknown");
+    expect(phase()).toBe("reapproved");
   });
-  expect(narrowingText()).toContain("確認できていません");
-  expect(narrowingText()).not.toMatch(/すべて取り消/u);
+  expect(mocks.reapprovalOutcome).toHaveBeenLastCalledWith(expect.anything(), mine);
+  expect(narrowingText()).not.toContain("承認し直していません");
+});
+
+test("M2a: an ambiguous failure reported by the resume is classified by the same check, not by the saved data", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([emptiedRow]);
+  saved("unconfirmed");
+  const lost = new ApiFailure("unavailable");
+  mocks.resumeApprovals.mockImplementationOnce((_, settled) => {
+    settled?.(mine, lost);
+    mocks.savedNarrowings.mockReturnValue([]);
+    return Promise.reject(lost);
+  });
+  mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
+  render(Page);
+  await waitFor(() => {
+    expect(mocks.reapprovalOutcome).toHaveBeenCalledWith(expect.anything(), mine, lost);
+  });
+  await waitFor(() => {
+    expect(phase()).toBe("unconfirmed");
+  });
+  expect(narrowingText()).not.toContain("承認し直していません");
+  expect(screen.getByRole("button", { name: "承認し直しを続ける" })).toBeTruthy();
+});
+
+test("M1a: an unconfirmed re-approval does not say the kept grants are paused; the current effect is the list's value", async () => {
+  protocol.value = 2;
+  // 別のタブの kind ON が確定し、一覧（検証済み）では kind 6 が確認なしで署名する。
+  const turnedOn = { ...row(false), permissionsV2: { signKinds: [6], crypto: [] } };
+  mocks.listClients.mockResolvedValue([turnedOn]);
+  saved("unconfirmed");
+  const lost = new ApiFailure("unavailable");
+  mocks.resumeApprovals.mockImplementation((_, settled) => {
+    settled?.(mine, lost);
+    return Promise.reject(lost);
+  });
+  render(Page);
+  await waitFor(() => {
+    expect(phase()).toBe("unconfirmed");
+  });
+  expect(narrowingText()).toContain("未確定");
+  expect(narrowingText()).not.toContain("止まっています");
+  expect(screen.getByRole("button", { name: "承認し直しを続ける" })).toBeTruthy();
+  // 許可の今の効力は、一覧の実際の値（kind 6 は確認なしで署名）で示す。
+  expect(await currentEffect()).not.toContain("なし（署名のたびに確認）");
 });
 
 test("M2: a resume that cannot verify this operation's confirmation is not shown as re-approved", async () => {

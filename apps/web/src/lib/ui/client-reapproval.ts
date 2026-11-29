@@ -1,69 +1,24 @@
+// oxlint-disable eslint/max-classes-per-file -- この操作の結果の二つの種類（未確認・停止）を、同じ規則の隣に置く
+import { ApiFailure } from "../api/index.ts";
 import type { PermissionSnapshot } from "../sync/index.ts";
-import { loadPending, type PendingApproval } from "./client-pending.ts";
+import { clearPending, loadPending, savePending, type PendingApproval } from "./client-pending.ts";
 import { snapshotOf, type ClientSettings } from "./client-settings.ts";
+import { unchangedSince } from "./kind-grants.ts";
 
 /*
- * 2 段の縮小の承認し直し（I3b-2t）の、保存と結果の確かめ方。画面は、自分の操作について検証できた事実だけを言い切る:
- * 検証できないときは「確認できていない」と言い、続ける操作を残す。ほかの操作の結果（いまの権限の集合）で穴埋めしない。
+ * 2 段の縮小の承認し直し（I3b-2t）の、保存と結果の確かめ方。画面は「この操作の結果」と「この許可の今の効力」を分け、
+ * どちらも検証できた根拠からだけ言い切る。記録や保存が「無い」ことを、未適用・停止の根拠にしない。
+ * ほかの操作の結果（いまの権限の集合）で穴埋めしない。
  */
 
-/**
- * 2 段の縮小の承認し直し（自分の revoke の確定位置 `narrowedAt` に結び付いた保留）が、再開を待っているか。
- * 同じアプリの別の承認し直しとは、`narrowedAt` で見分ける。
- */
-export function reapprovalPending(
-  settings: ClientSettings,
-  client: string,
-  narrowedAt: number,
-): boolean {
-  return savedReapproval(settings, client, narrowedAt) !== undefined;
-}
-
-function savedReapproval(
-  settings: ClientSettings,
-  client: string,
-  narrowedAt: number,
-): PendingApproval | undefined {
-  return loadPending(settings).find(
-    (op) => op.client === client && op.shown?.narrowedAt === narrowedAt,
-  );
-}
-
-/** 保存してある 2 段の縮小の承認し直し（開き直したページが、どのアプリの操作かを復元する、M3）。 */
-export function savedNarrowings(
-  settings: ClientSettings,
-): { client: string; narrowedAt: number }[] {
-  return loadPending(settings).flatMap((op) =>
-    op.shown?.narrowedAt === undefined
-      ? []
-      : [{ client: op.client, narrowedAt: op.shown.narrowedAt }],
-  );
-}
-
-/**
- * 保存してある承認し直しの、いまの状態（M1）。言い切れるのは検証できたことだけ:
- * - provisional: 最新の検証済みログに、この操作の仮の記録が未解決のまま残る（確定していない＝残す許可は止まっている）。
- * - unconfirmed: 保存はあるが、仮の記録だけとは確かめられない（確定を書いたが結果を照合できなかった、ログを読めない）。
- * - none: 保存が無い。
- */
-export async function reapprovalStatus(
-  settings: ClientSettings,
-  client: string,
-  narrowedAt: number,
-): Promise<"provisional" | "unconfirmed" | "none"> {
-  const op = savedReapproval(settings, client, narrowedAt);
-  if (op === undefined) return "none";
-  try {
-    const snapshot = await snapshotOf(settings.log);
-    return snapshot.pending.has(op.operationId) ? "provisional" : "unconfirmed";
-  } catch {
-    return "unconfirmed";
-  }
+/** 保存してある 2 段の縮小の承認し直し（開き直したページが、どの操作かを復元する、M3）。 */
+export function savedNarrowings(settings: ClientSettings): PendingApproval[] {
+  return loadPending(settings).filter((op) => op.shown?.narrowedAt !== undefined);
 }
 
 /**
  * 承認し直しの結果を、この操作の記録から確かめられなかった（M2）。成功とも取り消しとも言わない。
- * 仮の記録はもう解決しているので、保存は消す（再開しても同じ照合しかできない）。
+ * 仮の記録はもう解決していて、そのあとに別の接続などがあったので、再開しても同じ照合しかできない。
  */
 export class ApprovalUnconfirmed extends Error {
   constructor(readonly operationId: string) {
@@ -72,12 +27,18 @@ export class ApprovalUnconfirmed extends Error {
 }
 
 /**
- * 仮の記録がもう解決していた（自分の確定の応答や照合を失った、別のタブが同じ保留を片付けた）ときの結果（M2）。
- * confirmed と言えるのは、この操作の確定を検証済みのログで確かめたときだけ: 接続の位置がこの操作の仮の記録の位置
- * （その位置で接続を書くのは、この operationId の confirm_session で投影が付与を適用したときだけ）で、2 段の縮小なら
- * 自分の revoke の位置（narrowedAt）より新しい狭める記録も無い。いまの権限の集合との一致では confirmed にしない。
- * 接続の位置がそれより前なら、この操作は効いていない（取り消し・不適用）＝ not_applied。後なら（別の接続・切断・
- * block）、あるいは位置を持たない古い保存なら、もう確かめられない＝ unconfirmed。
+ * この操作の承認し直しは効いていない、と明示的に確かめた（M2a）: 自分で取り消し（cancel_session）を書いた、
+ * 接続の位置からこの操作が適用されていないと確かめた、サーバが StartSessionRequest をはっきり拒否した。
+ * 停止を言い切ってよいのは、これだけ。code はそのまま（画面の文言は従来どおり conflict などで出す）。
+ */
+export class ApprovalStopped extends ApiFailure {}
+
+/**
+ * 仮の記録がもう解決していたときの結果（M2）。confirmed と言えるのは、この操作の確定を検証済みのログで確かめたときだけ:
+ * 接続の位置がこの操作の仮の記録の位置（その位置で接続を書くのは、この operationId の confirm_session で投影が付与を
+ * 適用したときだけ）で、2 段の縮小なら自分の revoke の位置（narrowedAt）より新しい狭める記録も無い。
+ * 接続の位置がそれより前なら、この操作は効いていない＝ not_applied。後なら（別の接続・切断・block）、
+ * あるいは位置を持たない古い保存なら、もう確かめられない＝ unconfirmed。
  */
 export function resolvedOutcome(
   snapshot: PermissionSnapshot,
@@ -92,4 +53,49 @@ export function resolvedOutcome(
     (narrowedAt === undefined || (snapshot.lastNarrowing?.(op.client) ?? 0) <= narrowedAt)
     ? "confirmed"
     : "unconfirmed";
+}
+
+/**
+ * 2 段の縮小の承認し直しの結果（この操作について）:
+ * - reapproved: この操作の確定を、検証済みのログで確かめた。
+ * - paused: 同じ検証済みのスナップショットで、この操作の仮の記録が未解決で、かつ自分の revoke のあとの空の許可と
+ *   同じ接続の位置が保たれていると確かめた（残す許可は、いまも止まっている）。続けられる。
+ * - unconfirmed: この操作の承認し直しは未確定、または結果を確かめられない（許可の今の効力は一覧で見る）。続けられる。
+ * - stopped: この操作は効いていないと明示的に確かめた（`ApprovalStopped`）。
+ * - unknown: 仮の記録は解決したが、この操作の確定かを、もう確かめられない（続けても同じ照合しかできない）。
+ */
+export type ReapprovalState = "reapproved" | "paused" | "unconfirmed" | "stopped" | "unknown";
+
+/**
+ * 手元の操作（operationId・provisionalSeq・表示の時点）と、確定の失敗から、この操作の結果を決める（M1a・M2a）。
+ * 保存（localStorage）の有無は根拠にしない: 別のタブが同じ操作を終えて保存を消していても、この操作の確定を
+ * 検証できれば reapproved。確かめ直せる結果（未解決・照合できない）なら、保存を戻して再開の手段を残す。
+ */
+export async function reapprovalOutcome(
+  settings: ClientSettings,
+  op: PendingApproval,
+  failure?: unknown,
+): Promise<ReapprovalState> {
+  if (failure instanceof ApprovalStopped) return "stopped";
+  const keep = (state: "paused" | "unconfirmed"): ReapprovalState => {
+    if (!loadPending(settings).some((saved) => saved.operationId === op.operationId))
+      savePending(settings, op);
+    return state;
+  };
+  let snapshot: PermissionSnapshot;
+  try {
+    snapshot = await snapshotOf(settings.log);
+  } catch {
+    return keep("unconfirmed");
+  }
+  if (snapshot.pending.has(op.operationId))
+    return keep(
+      op.shown !== undefined && unchangedSince(snapshot, op.client, op.shown)
+        ? "paused"
+        : "unconfirmed",
+    );
+  const outcome = resolvedOutcome(snapshot, op);
+  clearPending(settings, op.operationId);
+  if (outcome === "confirmed") return "reapproved";
+  return outcome === "not_applied" ? "stopped" : "unknown";
 }

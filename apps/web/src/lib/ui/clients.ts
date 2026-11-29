@@ -7,16 +7,11 @@ import { lastUsedOf, type LastUsed } from "./client-usage.ts";
 import { isV2, unchangedSince, type ShownGrant } from "./kind-grants.ts";
 import { append, snapshotOf, type ClientSettings } from "./client-settings.ts";
 import { clearPending, loadPending, savePending, type PendingApproval } from "./client-pending.ts";
-import { ApprovalUnconfirmed, resolvedOutcome } from "./client-reapproval.ts";
+import { ApprovalStopped, ApprovalUnconfirmed, resolvedOutcome } from "./client-reapproval.ts";
 
 export { logoutClient, resumeLogouts } from "./client-logout.ts";
 export { loadPending, type PendingApproval } from "./client-pending.ts";
-export {
-  ApprovalUnconfirmed,
-  reapprovalPending,
-  reapprovalStatus,
-  savedNarrowings,
-} from "./client-reapproval.ts";
+export { ApprovalUnconfirmed, reapprovalOutcome, savedNarrowings } from "./client-reapproval.ts";
 
 export type { ClientSettings } from "./client-settings.ts";
 
@@ -102,8 +97,7 @@ export async function restrictClient(
   });
 }
 
-/** 結果が分からない（サーバ側で適用済みかもしれない）失敗の種類。 */
-// 2xx の本文を読めない invalid_response も、サーバが適用したかどうか分からない。
+/** 結果が分からない（サーバ側で適用済みかもしれない。2xx の本文を読めない invalid_response も）失敗の種類。 */
 const UNKNOWN_OUTCOME = new Set(["network", "unavailable", "internal", "invalid_response"]);
 
 /**
@@ -158,6 +152,8 @@ async function finishApproval(
         await record(settings, { kind: "cancel_session", operationId: op.operationId }).catch(
           () => null,
         );
+        // サーバがはっきり拒否した（同じ op_id ではもう受理されない）＝この操作は効かない。
+        throw new ApprovalStopped(error.code, error.status);
       }
       throw error;
     }
@@ -174,8 +170,8 @@ async function finishApproval(
  * - 画面に出した権限と接続の位置のまま（仮の記録のあとの取り消し、先に確定した別の承認し直し）。
  * - 仮の記録より後に狭める記録が無い（R2a。投影は `lastNarrowing > 仮の記録の位置` のとき付与を適用しないので、
  *   効果が同じ重複の取り消しでも、確定すると「成功したのに付与されない」になる）。
- * 保留を消すのは、解決を確かめたときだけ（R2b）: 確定・取り消しを書けた、または別のタブの解決を確かめた。
- * head の競合が続いて書けなかったときは confirm の段階のまま残し、再開で同じ照合をやり直す。
+ * 保留を消すのは解決を確かめたときだけ（R2b）。head の競合が続いたら confirm の段階のまま残し、再開で照合し直す。
+ * 停止を言い切る（`ApprovalStopped`）のは、取り消しを書けた・未適用を確かめたときだけ（M2a）。
  */
 async function confirmApproval(settings: ClientSettings, op: PendingApproval): Promise<void> {
   const { shown } = op;
@@ -208,11 +204,12 @@ async function confirmApproval(settings: ClientSettings, op: PendingApproval): P
     if (!(error instanceof ConfirmStop)) throw error;
     if (error.resolved) {
       clearPending(settings, op.operationId);
-      throw new ApiFailure("conflict");
+      throw new ApprovalStopped("conflict");
     }
+    // 取り消しの追記が失敗したら、その失敗のまま返す（停止を言い切らない。保存は残る）。
     await record(settings, { kind: "cancel_session", operationId: op.operationId });
     clearPending(settings, op.operationId);
-    throw new ApiFailure("conflict");
+    throw new ApprovalStopped("conflict");
   }
 }
 
@@ -222,6 +219,7 @@ async function confirmApproval(settings: ClientSettings, op: PendingApproval): P
  * 版 1 は Permissions、版 2 は PermissionsV2 を記録する（権限ログの版が受け付ける形）。
  * `shown`（画面に出した権限と接続の位置）を渡すと、仮の記録と確定のそれぞれの追記の直前に最新ログと照合し、
  * 変わっていれば（別の端末・タブの取り消しなど、サーバの世代には現れない変更）conflict で止める。
+ * `recorded` には仮の記録を書いた操作を渡す（確定の結果があいまいなとき、保存の有無に依らず照合できる、M2a）。
  */
 export async function approveClient(
   settings: ClientSettings,
@@ -230,6 +228,7 @@ export async function approveClient(
   permissions: Permissions | PermissionsV2,
   expectedGeneration: number,
   shown?: ShownGrant,
+  recorded?: (op: PendingApproval) => void,
 ): Promise<ClientSession | undefined> {
   const operationId = opId();
   const provisionalSeq = await append(
@@ -258,6 +257,7 @@ export async function approveClient(
     ...(provisionalSeq === undefined ? {} : { provisionalSeq }),
     stage: "http",
   };
+  recorded?.(op);
   return finishApproval(settings, op);
 }
 

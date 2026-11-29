@@ -2,7 +2,9 @@ import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import type { CryptoMethod, PermissionsV2 } from "../sync/types.ts";
 import { append, type ClientSettings } from "./client-settings.ts";
-import { ApprovalUnconfirmed, approveClient, reapprovalStatus, type ClientRow } from "./clients.ts";
+import type { PendingApproval } from "./client-pending.ts";
+import { approveClient, reapprovalOutcome, type ClientRow } from "./clients.ts";
+import type { ReapprovalState } from "./client-reapproval.ts";
 import { isV2, nothingLeft, reduces, unchangedSince, withKindV2 } from "./kind-grants.ts";
 
 /*
@@ -26,42 +28,25 @@ type Row = Pick<
 >;
 
 /**
- * 2 段の縮小の、承認し直しがこの操作の中で終わらなかったときの様子。言い切るのは検証できたことだけ（M1）:
- * - paused: 承認し直しは保存してあり、最新のログで仮の記録だけと確かめた（残す許可は止まっている）。続けられる。
- * - unconfirmed: 承認し直しは保存してあるが、確定したかを確かめられない（確定の応答や照合を失った）。続けられる。
- * - stopped: 承認し直しは止まった（確定を書いていない、または取り消した）。この操作のあと、許可は取り消したまま。
- * - unknown: 承認し直しはもう解決していたが、この操作の確定かを確かめられない（M2）。
- */
-export type ReapprovalState = "paused" | "unconfirmed" | "stopped" | "unknown";
-
-/**
- * 2 段の縮小で、狭める記録（restrict revoke）は確定したが、残す許可の承認し直しがこの操作の中では終わらなかった。
- * `narrowedAt` は自分の revoke の確定位置で、この承認し直しの保留（`shown.narrowedAt`）を見分ける。
+ * 2 段の縮小で、狭める記録（restrict revoke）は確定したが、残す許可の承認し直しを、この操作の中では確定と確かめられなかった。
+ * `state` は、この操作について検証できたこと（`reapprovalOutcome`）。`op` は手元の操作（無ければ仮の記録を書く前に止まった）。
+ * `narrowedAt` は自分の revoke の確定位置。
  */
 export class NarrowedOnly extends Error {
   constructor(
     readonly reason: unknown,
     readonly client: string,
     readonly narrowedAt: number,
-    readonly state: ReapprovalState,
+    readonly state: Exclude<ReapprovalState, "reapproved">,
+    readonly op?: PendingApproval,
   ) {
     super("narrowed but not re-approved");
   }
 
-  /** 承認し直しが保存されていて、再開できるか。 */
+  /** 続ける操作（再開）で、確かめ直せるか。 */
   get pending(): boolean {
     return this.state === "paused" || this.state === "unconfirmed";
   }
-}
-
-/** 保存の状態と、止まった理由から、承認し直しの様子を決める（ほかの操作の結果では埋めない）。 */
-export function reapprovalState(
-  saved: "provisional" | "unconfirmed" | "none",
-  reason: unknown,
-): ReapprovalState {
-  if (saved === "provisional") return "paused";
-  if (saved === "unconfirmed") return "unconfirmed";
-  return reason instanceof ApprovalUnconfirmed ? "unknown" : "stopped";
 }
 
 /** 2 段の縮小の結果（自分の記録から）。revoked: 残す許可が無く、取り消しだけ。reapproved: 残す許可を確定した。 */
@@ -93,17 +78,28 @@ export async function narrowTo(
   if (narrowedAt === undefined) throw new ApiFailure("conflict");
   if (nothingLeft(next)) return "revoked";
   const empty = isV2(next) ? { signKinds: [], crypto: [] } : { methods: [], kinds: [] };
+  let op: PendingApproval | undefined;
   try {
     // 承認し直しの基準は、自分の revoke の確定位置（最新の head から推定しない）。
     // 仮の記録・確定のどちらの追記でも、これより新しい狭める記録があれば止める（N1）。
-    await approveClient(settings, row.client, "reauthorize", next, row.session?.generation ?? 0, {
-      permissions: empty,
-      connectionSeq: row.connectionSeq,
-      narrowedAt,
-    });
+    await approveClient(
+      settings,
+      row.client,
+      "reauthorize",
+      next,
+      row.session?.generation ?? 0,
+      { permissions: empty, connectionSeq: row.connectionSeq, narrowedAt },
+      (recorded) => {
+        op = recorded;
+      },
+    );
   } catch (error) {
-    const saved = await reapprovalStatus(settings, row.client, narrowedAt);
-    throw new NarrowedOnly(error, row.client, narrowedAt, reapprovalState(saved, error));
+    // 仮の記録を書く前に止まった: この操作の operationId はどこにも渡っていないので、誰も確定できない。
+    if (op === undefined) throw new NarrowedOnly(error, row.client, narrowedAt, "stopped");
+    // 手元の操作で、この操作の結果を確かめる（保存の有無は根拠にしない、M2a）。
+    const state = await reapprovalOutcome(settings, op, error);
+    if (state === "reapproved") return "reapproved";
+    throw new NarrowedOnly(error, row.client, narrowedAt, state, op);
   }
   return "reapproved";
 }
