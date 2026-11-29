@@ -219,7 +219,9 @@ function simulate(script: Script, choices: readonly number[] = []) {
         case "close-legacy": {
           const delay = script.closeDelay;
           const targets = visible.filter((v) => v.slot === "legacy" && v.job === "job");
-          if (delay !== undefined && now + delay < effect.by) {
+          // The cutoff releases U. A later safe collection can still remove
+          // the legacy instance and report the resulting physical list.
+          if (delay !== undefined) {
             schedule(now + delay, () => {
               for (const target of targets) close(target.id);
               const sameJob = visible.filter((v) => v.job === "job");
@@ -340,9 +342,25 @@ const migrationSlowSuccess: Script = {
   outcomes: { U: [shown(500)], T: [] },
 };
 
+const migrationCutoff = 1950;
+
 test("L87 P-lo: reserve time for U even when legacy close succeeds at 2200", () => {
   const run = simulate(migrationSlowSuccess);
-  expect(run.waits[0]).toMatchObject({ count: 1, status: "shown" });
+  expect(describeRequests(run.requests)).toEqual([["0:U:1", migrationCutoff, "shown"]]);
+  expect(run.waits).toEqual([{ push: "0", at: 2450, count: 1, status: "shown" }]);
+  expect(run.max).toBe(2);
+});
+
+test.each([
+  { closeAt: 1949, issueAt: 1949, peak: 2, exception: false },
+  { closeAt: 1950, issueAt: 1950, peak: 2, exception: false },
+  { closeAt: 1951, issueAt: 1950, peak: 3, exception: true },
+  { closeAt: 2200, issueAt: 1950, peak: 3, exception: true },
+])("L87 P-hi: immediate U with close at $closeAt", ({ closeAt, issueAt, peak, exception }) => {
+  const run = simulate({ ...migration, closeDelay: closeAt - 1850 });
+  expect(describeRequests(run.requests)).toEqual([["0:U:1", issueAt, "shown"]]);
+  expect({ max: run.max, exception: run.exception }).toEqual({ max: peak, exception });
+  expect(diagnose(run)).toBe(true);
 });
 
 test("t213-4 migration: bounded close must precede a show that would make three", () => {
@@ -589,9 +607,19 @@ const regressions: readonly Regression[] = [
   },
   { name: "t213-4 / migration close completes", script: migration, requests: [["0:U:1", 1950]] },
   {
+    name: "L87 / close at 2200, slow U success",
+    script: migrationSlowSuccess,
+    requests: [["0:U:1", migrationCutoff]],
+  },
+  {
+    name: "L87 / close at 2200, immediate U success",
+    script: { ...migration, closeDelay: 350 },
+    requests: [["0:U:1", migrationCutoff]],
+  },
+  {
     name: "L85 / migration close times out",
     script: { ...migration, closeDelay: undefined },
-    requests: [["0:U:1", 2300]],
+    requests: [["0:U:1", migrationCutoff]],
   },
   {
     name: "L85 / inherited excess, recover before U",
@@ -725,15 +753,42 @@ function diagnose(run: ReturnType<typeof simulate>) {
   );
 }
 
-// Independent of the arbiter's state and timer flags. The next scripted
-// attempt is an opportunity only after all earlier attempts were rejected.
-// A success in the script cannot excuse a zero just because A7 closed D.
+// Check opportunities under the specified policy, independently of the
+// arbiter's timers. The OS reply is read only to score a permitted attempt,
+// not to choose an earlier policy with knowledge of a future reply.
+function missedMigrationSuccess(script: Script, by: number) {
+  if (
+    script.seed?.length !== 2 ||
+    !script.seed.some(({ slot }) => slot === "legacy") ||
+    script.starts !== undefined ||
+    script.candidates !== undefined
+  )
+    return false;
+  const start = script.inputs.find(({ event }) => event.type === "fallback")?.at;
+  const reply = script.outcomes.U[0];
+  if (
+    start === undefined ||
+    reply === undefined ||
+    reply === "pending" ||
+    reply.result !== "shown"
+  ) {
+    return false;
+  }
+  const available = start + 350;
+  const confirmation = available + (script.closeDelay ?? Infinity);
+  const issueAt = Math.max(available, Math.min(confirmation, available + 500, migrationCutoff));
+  return issueAt + reply.delay < by;
+}
+
+// The next scripted attempt is an opportunity only after earlier attempts
+// were rejected. Closing D cannot excuse a missed success.
 function missingSuccess(
   script: Script,
   run: ReturnType<typeof simulate>,
   push: string,
   by: number,
 ): Slot | null {
+  if (missedMigrationSuccess(script, by)) return "U";
   const startsAt = script.starts?.[Number(push)] ?? 0;
   const inputs = script.inputs.filter((entry) => String(entry.push ?? 0) === push);
   const outcomes = push === "1" ? (script.secondOutcomes ?? script.outcomes) : script.outcomes;
@@ -782,7 +837,7 @@ function missingSuccess(
   return null;
 }
 
-const edges = [350, 600, 700, 1500, 1850, 2100, 2300, 2500];
+const edges = [350, 600, 700, 1500, 1850, migrationCutoff, 2100, 2300, 2500];
 const times = [
   ...new Set([
     ...Array.from({ length: 61 }, (_, index) => index * 50),
@@ -817,6 +872,22 @@ function* timingGrid(): Generator<Script> {
     yield { ...lateRetry, inputs: [fallback(1500, true), candidate(at, lateApproval)] };
   }
 }
+
+function* migrationTimingGrid(): Generator<Script> {
+  for (const closeAt of [1949, 1950, 1951, 2200]) {
+    for (const delay of [...times, 549, 551]) {
+      yield { ...migration, closeDelay: closeAt - 1850, outcomes: { U: [shown(delay)], T: [] } };
+    }
+  }
+}
+
+test("L87 at the cutoff explores both confirmation-first and timer-first orders", () => {
+  const runs = [...allOrders({ ...migration, inputs: [fallback(1499, true)], closeDelay: 101 })];
+  expect(new Set(runs.map((run) => run.max))).toEqual(new Set([2, 3]));
+  expect(new Set(runs.map((run) => run.requests[0]?.at))).toEqual(new Set([migrationCutoff]));
+  expect(runs.map((run) => run.invalidIncrease)).not.toContain(true);
+  expect(runs.map((run) => diagnose(run))).not.toContain(false);
+});
 
 function outcomeWords(delay: number): Reply[][] {
   const replies: Reply[] = [shown(delay), reject(delay), "pending"];
@@ -956,7 +1027,7 @@ function runGrid() {
   let migrations = 0;
   const grids =
     periodic === undefined
-      ? [timingGrid(), outcomeGrid(false, 0), trafficGrid()]
+      ? [timingGrid(), migrationTimingGrid(), outcomeGrid(false, 0), trafficGrid()]
       : [outcomeGrid(true, shard), independentOutcomes(shard)];
   for (const grid of grids) {
     for (const script of grid) {

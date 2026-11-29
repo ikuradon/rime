@@ -4,7 +4,10 @@
 export const NOTICE_BUDGET = 1500;
 export const NOTICE_DEADLINE = 2500;
 const FALLBACK_DELAY = 350;
+const RESPONSE_WINDOW = 200;
 const ATTEMPT_LIMIT = 3;
+// Reserve a fallback turn plus the response window already used by E1.
+const MIGRATION_RESPONSE_RESERVE = FALLBACK_DELAY + RESPONSE_WINDOW;
 // Two bounded reads, before the close and to confirm its result.
 const MIGRATION_CLOSE_BUDGET = 500;
 
@@ -381,13 +384,16 @@ export class NotificationArbiter {
   }
 
   #e1At(request: Request) {
-    const normal = Math.min(request.at + 600, Math.max(request.at + 200, this.deadline - 200));
+    const normal = Math.min(
+      request.at + 600,
+      Math.max(request.at + RESPONSE_WINDOW, this.deadline - RESPONSE_WINDOW),
+    );
     const other = this.#last(request.slot === "T" ? "U" : "T");
     if (other?.result === "rejected") {
       // After an explicit rejection we already gave the other slot priority.
       // Leave a new in-flight request a turn to settle, and preserve time for
       // the retry if the remaining window has no room for the usual hold.
-      return Math.min(normal, Math.max(request.at + 1, this.deadline - 200));
+      return Math.min(normal, Math.max(request.at + 1, this.deadline - RESPONSE_WINDOW));
     }
     return normal;
   }
@@ -397,7 +403,7 @@ export class NotificationArbiter {
       this.#migration = "closing";
       this.#migrationBy = Math.min(
         now + MIGRATION_CLOSE_BUDGET,
-        Math.max(now, this.deadline - 200),
+        Math.max(now, this.deadline - MIGRATION_RESPONSE_RESERVE),
       );
       this.#effects.push({ type: "close-legacy", by: this.#migrationBy });
       if (this.#migrationBy > now) return;
