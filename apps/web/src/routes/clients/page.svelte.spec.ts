@@ -12,7 +12,6 @@ const mocks = vi.hoisted(() => ({
   listClients: vi.fn<() => Promise<unknown[]>>(),
   resumeApprovals: vi.fn<() => Promise<number>>(),
   resumeLogouts: vi.fn<() => Promise<LogoutResumeResult[]>>(),
-  hasPendingApproval: vi.fn<(s: unknown, c: string) => boolean>(() => false),
   logoutClient: vi.fn<(s: unknown, row: unknown) => Promise<void>>(),
   restrictClient: vi.fn<(s: unknown, c: string, e: string, g: number) => Promise<void>>(),
   approveClient:
@@ -21,8 +20,6 @@ const mocks = vi.hoisted(() => ({
     >(),
   setSignKind: vi.fn<(s: unknown, row: unknown, kind: number, on: boolean) => Promise<void>>(),
   revokeScope: vi.fn<(s: unknown, c: string, scope: unknown) => Promise<void>>(),
-  revokeRange: vi.fn<(s: unknown, row: unknown, range: unknown) => Promise<void>>(),
-  saveGrant: vi.fn<(s: unknown, row: unknown, next: unknown) => Promise<void>>(),
 }));
 
 const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2 }));
@@ -47,8 +44,6 @@ vi.mock("../../lib/ui/client-permissions.ts", async (original) => ({
   ...(await original<typeof ClientPermissions>()),
   setSignKind: mocks.setSignKind,
   revokeScope: mocks.revokeScope,
-  revokeRange: mocks.revokeRange,
-  saveGrant: mocks.saveGrant,
 }));
 
 const { default: Page } = await import("./+page.svelte");
@@ -82,15 +77,16 @@ test("edits a connected client's permissions and re-approves with the new set", 
   await user.click(screen.getByRole("button", { name: "詳しく設定する" }));
   await user.click(screen.getByLabelText("暗号化する（NIP-44）"));
   await user.click(screen.getByRole("button", { name: "この権限にする" }));
-  // 承認し直しは、フォームを開いたときの行（世代と接続の位置）に束縛して保存する。
+  // 版 1 の編集は、この PR の前と同じ（表示した世代で承認し直す）。
   await waitFor(() => {
-    expect(mocks.saveGrant).toHaveBeenCalledWith(
+    expect(mocks.approveClient).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ client, session: { generation: 3, state: "known" } }),
+      client,
+      "reauthorize",
       { methods: ["get_public_key", "sign_event", "nip44_encrypt"], kinds: [{ from: 1, to: 1 }] },
+      3,
     );
   });
-  expect(mocks.approveClient).not.toHaveBeenCalled();
 });
 
 test("blocks with the server's generation, then lifts the block with chosen permissions", async () => {
@@ -436,7 +432,7 @@ test("shared (API 2): unblocking chooses a template card and grants its expansio
   });
 });
 
-test("legacy (API 1, the default): no always-confirm promise, the legacy rule is explained, kind switches save through the legacy range", async () => {
+test("legacy (API 1, the default): no always-confirm promise, the legacy rule is explained, kinds are listed read-only", async () => {
   const { decide } = await import("../../lib/policy/index.ts");
   // 従来の判断では、範囲に入れた kind 3 は確認なしで許可される。画面の説明はこれに合わせる。
   const connected = {
@@ -457,17 +453,13 @@ test("legacy (API 1, the default): no always-confirm promise, the legacy rule is
   ).toBeTruthy();
   expect(screen.queryByTestId("shared-note")).toBeNull();
   expect(screen.queryByText(/最後の利用/u)).toBeNull();
-  expect(screen.getByRole<HTMLInputElement>("switch", { name: /kind 1 /u }).checked).toBe(true);
-  expect(screen.getByRole<HTMLInputElement>("switch", { name: /kind 6 /u }).checked).toBe(false);
-  await user.click(screen.getByRole("switch", { name: /kind 1 /u }));
-  await waitFor(() => {
-    expect(mocks.setSignKind).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ client }),
-      1,
-      false,
-    );
-  });
+  // 版 1 はスイッチを出さない（2 段の縮小はこの PR では扱わない）。変えるのは「詳しく設定する」。
+  expect(screen.queryByRole("switch")).toBeNull();
+  const listed = screen.getByRole("list", { name: "確認なしで署名する種類の一覧" });
+  expect(within(listed).getByText(/kind 1$/u)).toBeTruthy();
+  expect(within(listed).queryByText(/kind 6$/u)).toBeNull();
+  expect(screen.getByRole("button", { name: "詳しく設定する" })).toBeTruthy();
+  expect(mocks.setSignKind).not.toHaveBeenCalled();
 });
 
 test("each state is named in words, and ended connections are kept apart", async () => {
@@ -585,22 +577,19 @@ test("shared (API 2): kinds carried in a small legacy range get their own switch
   });
 });
 
-test("legacy (API 1): a kind the range allows (kind 3) is listed and can be switched off", async () => {
+test("legacy (API 1): a kind the range allows (kind 3) is listed (read-only)", async () => {
   mocks.listClients.mockResolvedValue([
     { ...row(false), permissions: { methods: ["sign_event"], kinds: [{ from: 1, to: 5 }] } },
   ]);
   render(Page);
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "権限" }));
-  const follow = screen.getByRole<HTMLInputElement>("switch", { name: /フォロー · kind 3/u });
-  expect(follow.checked).toBe(true);
-  await user.click(follow);
-  await waitFor(() => {
-    expect(mocks.setSignKind).toHaveBeenCalledWith(expect.anything(), expect.anything(), 3, false);
-  });
+  const listed = screen.getByRole("list", { name: "確認なしで署名する種類の一覧" });
+  expect(within(listed).getByText("フォロー · kind 3")).toBeTruthy();
+  expect(screen.queryByRole("switch")).toBeNull();
 });
 
-test("shared (API 2): a large legacy range is summarised and can be revoked as a whole", async () => {
+test("shared (API 2): a large legacy range is summarised; there is no revoke-the-whole-range action", async () => {
   protocol.value = 2;
   const wide = {
     ...row(false),
@@ -615,14 +604,9 @@ test("shared (API 2): a large legacy range is summarised and can be revoked as a
   expect(within(summary).getByText(/ほかに \d+ 種類、確認なしで署名します/u)).toBeTruthy();
   // 名前のある通常の種類だけを展開し、6 万の種類を一つずつ並べない。
   expect(screen.getAllByRole("switch").length).toBeLessThan(40);
-  await user.click(within(summary).getByRole("button", { name: "範囲をまとめて取り消す" }));
-  await waitFor(() => {
-    expect(mocks.revokeRange).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ client }),
-      expect.objectContaining({ from: 0, to: 65_535 }),
-    );
-  });
+  // 範囲をまとめて取り消す 2 段の操作は、この PR から外した。
+  expect(within(summary).queryByRole("button")).toBeNull();
+  expect(screen.queryByRole("button", { name: /まとめて取り消す/u })).toBeNull();
 });
 
 test("R4b: the same large range saved twice opens without a duplicate-key error and is summarised once", async () => {
@@ -643,113 +627,4 @@ test("R4b: the same large range saved twice opens without a duplicate-key error 
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "権限" }));
   expect(screen.getAllByRole("list", { name: "旧版の大きな範囲" })).toHaveLength(1);
-  const summary = screen.getByRole("list", { name: "旧版の大きな範囲" });
-  await user.click(within(summary).getByRole("button", { name: "範囲をまとめて取り消す" }));
-  await waitFor(() => {
-    expect(mocks.revokeRange).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.anything(),
-      expect.objectContaining({ from: 0, to: 65_535 }),
-    );
-  });
-});
-
-// ───── 2 段の縮小の様子を区別して伝える（N2） ─────
-
-const wideRow = {
-  ...row(false),
-  permissionsV2: { signKinds: [1], legacyKindRanges: [{ from: 0, to: 65_535 }], crypto: [] },
-};
-const revokedRow = {
-  ...row(false),
-  permissions: { methods: [], kinds: [] },
-  permissionsV2: { signKinds: [], crypto: [] },
-};
-
-test("N2: while narrowing, the row says the remaining grants are paused; success clears it", async () => {
-  protocol.value = 2;
-  const action = Promise.withResolvers<void>();
-  mocks.listClients.mockResolvedValue([wideRow]);
-  mocks.revokeRange.mockReturnValueOnce(action.promise);
-  render(Page);
-  const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "権限" }));
-  await user.click(screen.getByRole("button", { name: "範囲をまとめて取り消す" }));
-  const progress = await screen.findByTestId("narrowing");
-  expect(progress.dataset["phase"]).toBe("narrowing");
-  expect(progress.textContent).toContain("残す許可も一時的に止まります");
-  expect(document.body.textContent).not.toContain("すべて取り消した");
-  action.resolve();
-  expect(await screen.findByText("旧版の範囲 kind 0-65535 を取り消しました。")).toBeTruthy();
-  expect(screen.queryByTestId("narrowing")).toBeNull();
-});
-
-test("N2: a pending re-approval is shown as pending (not as all revoked) and can be resumed on the spot", async () => {
-  const { NarrowedOnly } = await import("../../lib/ui/client-permissions.ts");
-  protocol.value = 2;
-  mocks.listClients.mockResolvedValue([wideRow]);
-  mocks.revokeRange.mockRejectedValueOnce(
-    new NarrowedOnly(new ApiFailure("conflict", 409), client),
-  );
-  // 承認し直しは保存され、自動の再開でもまだ終わらない（保留中のまま）。
-  mocks.hasPendingApproval.mockReturnValue(true);
-  render(Page);
-  const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "権限" }));
-  await user.click(screen.getByRole("button", { name: "範囲をまとめて取り消す" }));
-  await waitFor(() => {
-    expect(screen.getByTestId("narrowing").dataset["phase"]).toBe("pending");
-  });
-  expect(screen.getByTestId("narrowing").textContent).toContain("承認し直しが保留中です");
-  expect(document.body.textContent).not.toContain("すべて取り消した");
-  // その場で続ける: 再開が確定し、一覧は残す許可を持つ。
-  mocks.hasPendingApproval.mockReturnValue(false);
-  mocks.resumeApprovals.mockResolvedValueOnce(1);
-  mocks.listClients.mockResolvedValue([
-    { ...wideRow, permissionsV2: { signKinds: [1], crypto: [] } },
-  ]);
-  const calls = mocks.resumeApprovals.mock.calls.length;
-  await user.click(screen.getByRole("button", { name: "承認し直しを続ける" }));
-  await waitFor(() => {
-    expect(screen.getByTestId("narrowing").dataset["phase"]).toBe("reapproved");
-  });
-  expect(mocks.resumeApprovals.mock.calls.length).toBe(calls + 1);
-  expect(screen.getByText("残す許可を承認し直しました。")).toBeTruthy();
-  expect(document.body.textContent).not.toContain("すべて取り消した");
-});
-
-test("N2: all revoked is said only when the list confirms nothing is left", async () => {
-  const { NarrowedOnly } = await import("../../lib/ui/client-permissions.ts");
-  protocol.value = 2;
-  mocks.listClients.mockResolvedValue([wideRow]);
-  mocks.revokeRange.mockImplementationOnce(() => {
-    mocks.listClients.mockResolvedValue([revokedRow]);
-    return Promise.reject(new NarrowedOnly(new ApiFailure("conflict", 409), client));
-  });
-  render(Page);
-  const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "権限" }));
-  await user.click(screen.getByRole("button", { name: "範囲をまとめて取り消す" }));
-  await waitFor(() => {
-    expect(screen.getByTestId("narrowing").dataset["phase"]).toBe("revoked");
-  });
-  expect(screen.getByRole("alert").textContent).toContain("すべて取り消した状態です");
-});
-
-test("N2: when the list still shows grants after a failed re-approval, it does not claim all revoked", async () => {
-  const { NarrowedOnly } = await import("../../lib/ui/client-permissions.ts");
-  protocol.value = 2;
-  mocks.listClients.mockResolvedValue([wideRow]);
-  mocks.revokeRange.mockRejectedValueOnce(
-    new NarrowedOnly(new ApiFailure("conflict", 409), client),
-  );
-  render(Page);
-  const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "権限" }));
-  await user.click(screen.getByRole("button", { name: "範囲をまとめて取り消す" }));
-  await waitFor(() => {
-    expect(screen.getByTestId("narrowing").dataset["phase"]).toBe("unknown");
-  });
-  expect(document.body.textContent).not.toContain("すべて取り消した");
-  expect(screen.getByTestId("narrowing").textContent).toContain("一覧で確かめてください");
 });

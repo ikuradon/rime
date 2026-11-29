@@ -7,7 +7,6 @@
   import { LogoutStopped } from "../../lib/ui/client-logout.ts";
   import {
     approveClient,
-    hasPendingApproval,
     listClients,
     logoutClient,
     resumeApprovals,
@@ -17,13 +16,7 @@
     type ClientSettings,
   } from "../../lib/ui/clients.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
-  import {
-    NarrowedOnly,
-    revokeRange,
-    revokeScope,
-    saveGrant,
-    setSignKind,
-  } from "../../lib/ui/client-permissions.ts";
+  import { revokeScope, setSignKind } from "../../lib/ui/client-permissions.ts";
   import {
     clientStatus,
     cryptoGrants,
@@ -32,10 +25,8 @@
     SHARED_GRANT_NOTE,
     SHARED_KIND_NOTE,
     type CryptoGrant,
-    allRevoked,
     kindShortName,
     largeRanges,
-    type RangeSummary,
   } from "../../lib/ui/client-view.ts";
   import Icon from "../../lib/ui/components/Icon.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
@@ -50,7 +41,6 @@
   } from "../../lib/ui/permissions.ts";
   import { expandTemplate, type PermissionTemplate } from "../../lib/signer/templates.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
-  import { reduces } from "../../lib/ui/kind-grants.ts";
 
   let rows = $state<ClientRow[]>([]);
   let loaded = $state(false);
@@ -68,8 +58,6 @@
         client: string;
         kind: "unblock" | "reauthorize";
         generation: number;
-        /** 承認し直しのフォームを開いたときの行（権限と接続の位置の照合に使う）。 */
-        row?: ClientRow;
       }
     | undefined
   >();
@@ -77,31 +65,7 @@
   let open = $state<string>();
   // 切断の確認は、開いた時点の行（サーバの行の世代とログ上の接続の位置）に固定する（5.6）。
   let confirming = $state<ClientRow>();
-  /**
-   * 2 段の縮小（取り消し → 残す許可の承認し直し）の様子（N2）。縮小中・承認し直しの保留中・承認し直し済み・
-   * すべて取り消した（一覧で確かめたときだけ）・確かめられない、を区別して伝える。
-   */
-  let narrowing = $state<{
-    client: string;
-    phase: "narrowing" | "pending" | "reapproved" | "revoked" | "unknown";
-  }>();
 
-  /** 操作と再開のあとの一覧から、縮小のあとの状態を決める（保留が残っていれば保留中）。 */
-  function settleNarrowing(current: ClientSettings): void {
-    const target = narrowing;
-    if (target === undefined || target.phase === "narrowing") return;
-    if (hasPendingApproval(current, target.client)) {
-      narrowing = { client: target.client, phase: "pending" };
-      return;
-    }
-    if (target.phase === "pending" || target.phase === "reapproved") {
-      const row = rows.find((item) => item.client === target.client);
-      narrowing = { client: target.client, phase: allRevoked(row) ? "revoked" : "reapproved" };
-      return;
-    }
-    const row = rows.find((item) => item.client === target.client);
-    narrowing = { client: target.client, phase: allRevoked(row) ? "revoked" : "unknown" };
-  }
   // 版 2 の解除で選ぶテンプレート（既定は最小）。
   let template = $state<PermissionTemplate>("minimal");
   let now = $state(0);
@@ -215,12 +179,10 @@
     action: (current: ClientSettings) => Promise<void>,
     done: string,
     logout?: string,
-    narrows?: string,
   ): Promise<void> {
     const current = settings();
     if (current === undefined || busy) return;
     busy = true;
-    narrowing = narrows === undefined ? undefined : { client: narrows, phase: "narrowing" };
     ending = logout;
     // 確認（切断）は押した時点で使い終わる。失敗したら、一覧の再試行から操作し直す。
     confirming = undefined;
@@ -231,17 +193,9 @@
       await action(current);
       notice = done;
       editing = undefined;
-      narrowing = undefined;
     } catch (cause) {
       // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
-      if (cause instanceof NarrowedOnly) {
-        // 取り消しは書けた。承認し直しが保留か、取り消したままかは、再開と一覧のあとで決める。
-        editing = undefined;
-        narrowing = {
-          client: cause.client,
-          phase: hasPendingApproval(current, cause.client) ? "pending" : "unknown",
-        };
-      } else if (failureCode(cause) === "conflict") {
+      if (failureCode(cause) === "conflict") {
         editing = undefined;
         error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
       } else if (logout === undefined) {
@@ -250,26 +204,7 @@
     } finally {
       if (logout === undefined) await continueApprovals(current);
       await readRows(current);
-      settleNarrowing(current);
       ending = undefined;
-      busy = false;
-    }
-  }
-
-  /** 保留中の承認し直しを、その場で続ける（N2）。 */
-  async function resumeReapproval(): Promise<void> {
-    const current = settings();
-    if (current === undefined || busy) return;
-    busy = true;
-    error = "";
-    notice = "";
-    try {
-      await resumeApprovals(current);
-    } catch (cause) {
-      error = `承認し直しを続けられませんでした。${describeError(cause)}`;
-    } finally {
-      await readRows(current);
-      settleNarrowing(current);
       busy = false;
     }
   }
@@ -286,22 +221,11 @@
   function approve(permissions: Permissions): void {
     const target = editing;
     if (target === undefined) return;
-    // 承認し直しは、フォームを開いたときの行に束縛する（合計が減るなら狭める記録を先に書く）。
-    const shown = target.row;
     void run(
       async (current) => {
-        if (target.kind === "reauthorize" && shown !== undefined)
-          await saveGrant(current, shown, permissions);
-        else
-          await approveClient(current, target.client, target.kind, permissions, target.generation);
+        await approveClient(current, target.client, target.kind, permissions, target.generation);
       },
       target.kind === "unblock" ? "ブロックを解除しました。" : "権限を設定し直しました。",
-      undefined,
-      target.kind === "reauthorize" &&
-        shown !== undefined &&
-        reduces(shown.permissionsV2 ?? shown.permissions ?? { methods: [], kinds: [] }, permissions)
-        ? target.client
-        : undefined,
     );
   }
 
@@ -326,21 +250,7 @@
       (current) => setSignKind(current, row, kind, on),
       on
         ? `「${kindName(kind)}」を確認なしで署名するようにしました。`
-        : shared
-          ? `「${kindName(kind)}」を、署名のたびに確認するようにしました。`
-          : `「${kindName(kind)}」は、署名しないようにしました（従来の方式では拒否します）。`,
-      undefined,
-      // 版 1 の OFF は 2 段の縮小（取り消し → 残す許可の承認し直し）。
-      !on && !shared ? row.client : undefined,
-    );
-  }
-
-  function revokeWholeRange(row: ClientRow, range: RangeSummary): void {
-    void run(
-      (current) => revokeRange(current, row, range),
-      `旧版の範囲 kind ${range.from}-${range.to} を取り消しました。`,
-      undefined,
-      row.client,
+        : `「${kindName(kind)}」を、署名のたびに確認するようにしました。`,
     );
   }
 
@@ -434,34 +344,6 @@
               <span class="kv-val">{describePermissions(row.permissions)}</span>
             </p>
           {/if}
-        {/if}
-        {#if narrowing?.client === row.client}
-          <div data-testid="narrowing" data-phase={narrowing.phase}>
-            {#if narrowing.phase === "narrowing"}
-              <p class="notice" role="status">
-                許可を取り消してから、残す許可を承認し直しています。その間は、残す許可も一時的に止まります。
-              </p>
-            {:else if narrowing.phase === "pending"}
-              <p class="warning" role="status">
-                許可は取り消しました。残す許可の承認し直しが保留中です（その間、残す許可は止まっています）。
-              </p>
-              <div class="actions">
-                <button type="button" disabled={busy} onclick={resumeReapproval}>
-                  承認し直しを続ける
-                </button>
-              </div>
-            {:else if narrowing.phase === "reapproved"}
-              <p class="success" role="status">残す許可を承認し直しました。</p>
-            {:else if narrowing.phase === "revoked"}
-              <p class="error" role="alert">
-                このアプリの許可は、すべて取り消した状態です。必要な許可を、あらためて設定してください。
-              </p>
-            {:else}
-              <p class="warning" role="alert">
-                許可は取り消しましたが、残す許可を承認し直せませんでした（別の操作と重なった可能性があります）。いまの許可を一覧で確かめてください。
-              </p>
-            {/if}
-          </div>
         {/if}
         {#if stopped.has(row.client)}
           <p class="error" role="alert">{stopped.get(row.client)}</p>
@@ -581,35 +463,41 @@
         {#if open === row.client && status.id === "connected" && editing === undefined && confirming?.client !== row.client}
           <section class="perm-panel" id={`perm-${row.client}`} aria-label="このアプリの権限">
             <h3 class="section">確認なしで署名する種類</h3>
-            <div class="list switches">
-              {#each switches as item (item.kind)}
-                <label class="inline switch-row">
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    class="sw"
-                    checked={item.on}
-                    disabled={busy}
-                    onchange={(event) => {
-                      // 表示は保存した結果（取り直した一覧）に従う。押した時点では元に戻し、確定後に反映する。
-                      const on = event.currentTarget.checked;
-                      event.currentTarget.checked = item.on;
-                      setKind(row, item.kind, on);
-                    }}
-                  />
-                  <span class="tx">
-                    <b>{item.label}</b>
-                    <span>
-                      {item.on
-                        ? "確認なしで署名"
-                        : shared
-                          ? "署名のたびに確認"
-                          : "署名しない（拒否）"}
+            {#if shared}
+              <div class="list switches">
+                {#each switches as item (item.kind)}
+                  <label class="inline switch-row">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      class="sw"
+                      checked={item.on}
+                      disabled={busy}
+                      onchange={(event) => {
+                        // 表示は保存した結果（取り直した一覧）に従う。押した時点では元に戻し、確定後に反映する。
+                        const on = event.currentTarget.checked;
+                        event.currentTarget.checked = item.on;
+                        setKind(row, item.kind, on);
+                      }}
+                    />
+                    <span class="tx">
+                      <b>{item.label}</b>
+                      <span>{item.on ? "確認なしで署名" : "署名のたびに確認"}</span>
                     </span>
-                  </span>
-                </label>
-              {/each}
-            </div>
+                  </label>
+                {/each}
+              </div>
+            {:else}
+              <!-- 版 1 は表示だけ。変えるときは「詳しく設定する」（従来の編集）。 -->
+              {@const granted = switches.filter((item) => item.on)}
+              <ul class="list" aria-label="確認なしで署名する種類の一覧">
+                {#each granted as item (item.kind)}
+                  <li><span class="tx"><b>{item.label}</b></span></li>
+                {:else}
+                  <li><span class="tx"><span>ありません。</span></span></li>
+                {/each}
+              </ul>
+            {/if}
             {#each largeRanges(row) as range (`${range.from}-${range.to}`)}
               <ul class="list" aria-label="旧版の大きな範囲">
                 <li>
@@ -619,14 +507,6 @@
                       上に出ていない通常の種類も、ほかに {range.hidden} 種類、確認なしで署名します。
                     </span>
                   </span>
-                  <button
-                    type="button"
-                    class="secondary small"
-                    disabled={busy}
-                    onclick={() => revokeWholeRange(row, range)}
-                  >
-                    範囲をまとめて取り消す
-                  </button>
                 </li>
               </ul>
             {/each}
@@ -638,7 +518,7 @@
                   旧版で許可した範囲: kind {formatKindRanges(
                     row.permissionsV2?.legacyKindRanges ?? [],
                   )}。
-                  範囲の中の通常の種類は確認なしで署名します。上のスイッチで一つずつ切れます（大きな範囲は下でまとめて取り消せます）。
+                  範囲の中の通常の種類は確認なしで署名します。上のスイッチで一つずつ切れます。範囲をまとめて取り消す操作はまだありません（すべての許可を取り消すか、ブロックできます）。
                 </p>
               {/if}
               <h3 class="section">「今後自動」にした個別の許可</h3>
@@ -669,7 +549,7 @@
               {/if}
             {:else}
               <p class="muted small">
-                オフの種類は確認なしでは署名しません（従来の方式では拒否します）。メソッドや範囲は「詳しく設定する」で変えられます。
+                ここに無い種類は確認なしでは署名しません（従来の方式では拒否します）。メソッドや範囲は「詳しく設定する」で変えられます。
               </p>
               <div class="actions">
                 <button
@@ -681,7 +561,6 @@
                       client: row.client,
                       kind: "reauthorize",
                       generation: row.session?.generation ?? 0,
-                      row: $state.snapshot(row),
                     })}
                 >
                   詳しく設定する

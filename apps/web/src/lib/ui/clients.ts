@@ -10,11 +10,6 @@ import { clearPending, loadPending, savePending, type PendingApproval } from "./
 
 export { logoutClient, resumeLogouts } from "./client-logout.ts";
 export { loadPending, type PendingApproval } from "./client-pending.ts";
-
-/** このアプリの承認し直しが、保存されて再開を待っているか（画面の「再承認の保留中」）。 */
-export function hasPendingApproval(settings: ClientSettings, client: string): boolean {
-  return loadPending(settings).some((op) => op.client === client);
-}
 export type { ClientSettings } from "./client-settings.ts";
 
 export interface ClientRow {

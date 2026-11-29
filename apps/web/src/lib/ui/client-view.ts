@@ -240,16 +240,3 @@ export const SHARED_GRANT_NOTE =
 export function kindShortName(kind: number): string {
   return knownKinds.has(kind) ? kindName(kind) : kindLabel(kind);
 }
-
-/** このアプリの許可が、ログ上ですべて取り消されているか（「すべて取り消した」と言ってよいか、N2）。 */
-export function allRevoked(row: ClientRow | undefined): boolean {
-  if (row === undefined) return false;
-  const v2 = row.permissionsV2;
-  if (v2 !== undefined)
-    return (
-      v2.signKinds.length === 0 &&
-      v2.crypto.length === 0 &&
-      (v2.legacyKindRanges ?? []).length === 0
-    );
-  return (row.permissions?.methods.length ?? 0) === 0;
-}
