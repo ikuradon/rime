@@ -183,6 +183,17 @@ function fixture(
       if (result.changes !== 1) throw new Error("No such pending kit");
     },
     ...outboundDatabase(directory),
+    /**
+     * 受付の行（`job_client_sessions`）の最後の変更を、サーバの今の時刻から `secondsAgo` 秒前にする（30 日の整理の境界の
+     * 試験。サーバは 1 秒ごとの保守で、`logged_out` かつ `changed_at <= 今 − 30 日` の行を消す）。
+     */
+    ageClientSession(client: string, secondsAgo: number): void {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const result = db
+        .prepare("UPDATE job_client_sessions SET changed_at = unixepoch() - ? WHERE client_key = ?")
+        .run(secondsAgo, Buffer.from(client, "hex"));
+      if (result.changes !== 1) throw new Error("No client session for fixture");
+    },
     async close(): Promise<void> {
       await stop(server);
       await rm(directory, { recursive: true, force: true });
