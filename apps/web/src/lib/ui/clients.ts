@@ -98,8 +98,15 @@ export async function restrictClient(
 // 2xx の本文を読めない invalid_response も、サーバが適用したかどうか分からない。
 const UNKNOWN_OUTCOME = new Set(["network", "unavailable", "internal", "invalid_response"]);
 
-/** 確定の直前に、画面に出したときから権限・接続が変わっていた。 */
-class StaleApproval extends Error {}
+/**
+ * 確定を書かずに止める理由。`resolved`: 別のタブ・端末がこの承認をすでに取り消していた（解決済みと確かめた競合）。
+ * そうでなければ、画面に出したときから権限・接続・狭める位置が変わっていた（この端末が取り消す）。
+ */
+class ConfirmStop extends Error {
+  constructor(readonly resolved: boolean) {
+    super("confirmation stopped");
+  }
+}
 
 /** StartSessionRequest。結果が分からないときは同じ op_id で数回送り直す（サーバは受理済みなら同じ応答を返す）。 */
 async function startSession(settings: ClientSettings, op: PendingApproval): Promise<ClientSession> {
@@ -154,10 +161,13 @@ async function finishApproval(
 }
 
 /**
- * 確定（confirm_session）も条件付きで追記する（L68 の R2）。画面に出した権限・接続から変わっていれば
- * （仮の記録のあとの取り消し、先に確定した別の承認し直し）、確定せずに仮の記録を取り消して conflict を返す。
- * 版 1・2 の known→known はサーバの世代を進めないので、ここで止めればサーバの行は元のまま。
- * すでに別のタブが解決していたら、追記しない（確定済みで結果が同じなら成功、取り消し済みなら conflict）。
+ * 確定（confirm_session）も条件付きで追記する（L68 の R2）。最新のログで次を照合し、どれかが崩れていれば
+ * 確定せずに仮の記録を取り消して conflict を返す（版 1・2 の known→known はサーバの世代を進めないので、サーバの行は元のまま）。
+ * - 画面に出した権限と接続の位置のまま（仮の記録のあとの取り消し、先に確定した別の承認し直し）。
+ * - 仮の記録より後に狭める記録が無い（R2a。投影は `lastNarrowing > 仮の記録の位置` のとき付与を適用しないので、
+ *   効果が同じ重複の取り消しでも、確定すると「成功したのに付与されない」になる）。
+ * 保留を消すのは、解決を確かめたときだけ（R2b）: 確定・取り消しを書けた、または別のタブの解決を確かめた。
+ * head の競合が続いて書けなかったときは confirm の段階のまま残し、再開で同じ照合をやり直す。
  */
 async function confirmApproval(settings: ClientSettings, op: PendingApproval): Promise<void> {
   const { shown } = op;
@@ -167,19 +177,21 @@ async function confirmApproval(settings: ClientSettings, op: PendingApproval): P
   }
   try {
     await append(settings, { kind: "confirm_session", operationId: op.operationId }, (snapshot) => {
-      if (!snapshot.pending.has(op.operationId))
+      const provisional = snapshot.pending.get(op.operationId);
+      if (provisional === undefined)
         return grantedNow(snapshot, op.client, op.permissions)
           ? Promise.resolve(false)
-          : Promise.reject(new ApiFailure("conflict"));
-      return unchangedSince(snapshot, op.client, shown)
+          : Promise.reject(new ConfirmStop(true));
+      const narrowed = (snapshot.lastNarrowing?.(op.client) ?? 0) > provisional.originSeq;
+      return !narrowed && unchangedSince(snapshot, op.client, shown)
         ? Promise.resolve(true)
-        : Promise.reject(new StaleApproval());
+        : Promise.reject(new ConfirmStop(false));
     });
   } catch (error) {
-    if (!(error instanceof StaleApproval)) {
-      if (error instanceof ApiFailure && error.code === "conflict")
-        clearPending(settings, op.operationId);
-      throw error;
+    if (!(error instanceof ConfirmStop)) throw error;
+    if (error.resolved) {
+      clearPending(settings, op.operationId);
+      throw new ApiFailure("conflict");
     }
     await record(settings, { kind: "cancel_session", operationId: op.operationId });
     clearPending(settings, op.operationId);

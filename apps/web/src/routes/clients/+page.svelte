@@ -16,7 +16,13 @@
     type ClientSettings,
   } from "../../lib/ui/clients.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
-  import { revokeRange, revokeScope, setSignKind } from "../../lib/ui/client-permissions.ts";
+  import {
+    NarrowedOnly,
+    revokeRange,
+    revokeScope,
+    saveGrant,
+    setSignKind,
+  } from "../../lib/ui/client-permissions.ts";
   import {
     clientStatus,
     cryptoGrants,
@@ -55,7 +61,14 @@
   );
   // 開いたフォームは、利用者に見せた行の世代に束縛する。
   let editing = $state<
-    { client: string; kind: "unblock" | "reauthorize"; generation: number } | undefined
+    | {
+        client: string;
+        kind: "unblock" | "reauthorize";
+        generation: number;
+        /** 承認し直しのフォームを開いたときの行（権限と接続の位置の照合に使う）。 */
+        row?: ClientRow;
+      }
+    | undefined
   >();
   // 権限の欄を開いているアプリ、切断の確認を出しているアプリ。
   let open = $state<string>();
@@ -190,7 +203,11 @@
       editing = undefined;
     } catch (cause) {
       // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
-      if (failureCode(cause) === "conflict") {
+      if (cause instanceof NarrowedOnly) {
+        editing = undefined;
+        error =
+          "許可を取り消しましたが、残す許可の設定が終わりませんでした。いまは、このアプリの許可はすべて取り消した状態です。必要な許可を、あらためて設定してください。";
+      } else if (failureCode(cause) === "conflict") {
         editing = undefined;
         error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
       } else if (logout === undefined) {
@@ -216,9 +233,14 @@
   function approve(permissions: Permissions): void {
     const target = editing;
     if (target === undefined) return;
+    // 承認し直しは、フォームを開いたときの行に束縛する（合計が減るなら狭める記録を先に書く）。
+    const shown = target.row;
     void run(
       async (current) => {
-        await approveClient(current, target.client, target.kind, permissions, target.generation);
+        if (target.kind === "reauthorize" && shown !== undefined)
+          await saveGrant(current, shown, permissions);
+        else
+          await approveClient(current, target.client, target.kind, permissions, target.generation);
       },
       target.kind === "unblock" ? "ブロックを解除しました。" : "権限を設定し直しました。",
     );
@@ -245,7 +267,9 @@
       (current) => setSignKind(current, row, kind, on),
       on
         ? `「${kindName(kind)}」を確認なしで署名するようにしました。`
-        : `「${kindName(kind)}」を、署名のたびに確認するようにしました。`,
+        : shared
+          ? `「${kindName(kind)}」を、署名のたびに確認するようにしました。`
+          : `「${kindName(kind)}」は、署名しないようにしました（従来の方式では拒否します）。`,
     );
   }
 
@@ -483,7 +507,13 @@
                   />
                   <span class="tx">
                     <b>{item.label}</b>
-                    <span>{item.on ? "確認なしで署名" : "署名のたびに確認"}</span>
+                    <span>
+                      {item.on
+                        ? "確認なしで署名"
+                        : shared
+                          ? "署名のたびに確認"
+                          : "署名しない（拒否）"}
+                    </span>
                   </span>
                 </label>
               {/each}
@@ -559,6 +589,7 @@
                       client: row.client,
                       kind: "reauthorize",
                       generation: row.session?.generation ?? 0,
+                      row: $state.snapshot(row),
                     })}
                 >
                   詳しく設定する

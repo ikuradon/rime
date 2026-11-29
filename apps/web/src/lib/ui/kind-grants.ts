@@ -102,3 +102,37 @@ export function unchangedSince(
     (snapshot.connectionSeq?.(client) ?? 0) === shown.connectionSeq
   );
 }
+
+/** 確認なしで署名される kind の集合（範囲と個別の kind）。0〜65535 の印。 */
+function signCoverage(grant: Permissions | PermissionsV2): Uint8Array {
+  const covered = new Uint8Array(65_536);
+  const ranges = isV2(grant)
+    ? [
+        ...(grant.legacyKindRanges ?? []),
+        ...grant.signKinds.map((kind) => ({ from: kind, to: kind })),
+      ]
+    : grant.methods.includes("sign_event")
+      ? grant.kinds
+      : [];
+  for (const { from, to } of ranges) covered.fill(1, from, to + 1);
+  return covered;
+}
+
+/** `next` が `shown` より、どれか一つでも許可を減らすか（合計の許可が減る変更か）。 */
+export function reduces(
+  shown: Permissions | PermissionsV2,
+  next: Permissions | PermissionsV2,
+): boolean {
+  const before = signCoverage(shown);
+  const after = signCoverage(next);
+  if (before.some((on, kind) => on === 1 && after[kind] !== 1)) return true;
+  if (isV2(shown))
+    return (
+      !isV2(next) ||
+      shown.crypto.some(
+        ({ method, peer }) =>
+          !next.crypto.some((item) => item.method === method && item.peer === peer),
+      )
+    );
+  return isV2(next) || shown.methods.some((method) => !next.methods.includes(method));
+}

@@ -3,6 +3,7 @@ import { cleanup, render, screen, waitFor, within } from "@testing-library/svelt
 import userEvent from "@testing-library/user-event";
 import { ApiFailure } from "../../lib/api/error.ts";
 import { LogoutStopped, type LogoutResumeResult } from "../../lib/ui/client-logout.ts";
+import type * as ClientPermissions from "../../lib/ui/client-permissions.ts";
 import { ACCOUNT_CHANNEL } from "../../lib/ui/confirm-contract.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 
@@ -20,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   setSignKind: vi.fn<(s: unknown, row: unknown, kind: number, on: boolean) => Promise<void>>(),
   revokeScope: vi.fn<(s: unknown, c: string, scope: unknown) => Promise<void>>(),
   revokeRange: vi.fn<(s: unknown, row: unknown, range: unknown) => Promise<void>>(),
+  saveGrant: vi.fn<(s: unknown, row: unknown, next: unknown) => Promise<void>>(),
 }));
 
 const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2 }));
@@ -40,10 +42,12 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
   },
 }));
 vi.mock("../../lib/ui/clients.ts", () => mocks);
-vi.mock("../../lib/ui/client-permissions.ts", () => ({
+vi.mock("../../lib/ui/client-permissions.ts", async (original) => ({
+  ...(await original<typeof ClientPermissions>()),
   setSignKind: mocks.setSignKind,
   revokeScope: mocks.revokeScope,
   revokeRange: mocks.revokeRange,
+  saveGrant: mocks.saveGrant,
 }));
 
 const { default: Page } = await import("./+page.svelte");
@@ -77,15 +81,15 @@ test("edits a connected client's permissions and re-approves with the new set", 
   await user.click(screen.getByRole("button", { name: "詳しく設定する" }));
   await user.click(screen.getByLabelText("暗号化する（NIP-44）"));
   await user.click(screen.getByRole("button", { name: "この権限にする" }));
+  // 承認し直しは、フォームを開いたときの行（世代と接続の位置）に束縛して保存する。
   await waitFor(() => {
-    expect(mocks.approveClient).toHaveBeenCalledWith(
+    expect(mocks.saveGrant).toHaveBeenCalledWith(
       expect.anything(),
-      client,
-      "reauthorize",
+      expect.objectContaining({ client, session: { generation: 3, state: "known" } }),
       { methods: ["get_public_key", "sign_event", "nip44_encrypt"], kinds: [{ from: 1, to: 1 }] },
-      3,
     );
   });
+  expect(mocks.approveClient).not.toHaveBeenCalled();
 });
 
 test("blocks with the server's generation, then lifts the block with chosen permissions", async () => {
@@ -618,4 +622,51 @@ test("shared (API 2): a large legacy range is summarised and can be revoked as a
       expect.objectContaining({ from: 0, to: 65_535 }),
     );
   });
+});
+
+test("R4b: the same large range saved twice opens without a duplicate-key error and is summarised once", async () => {
+  protocol.value = 2;
+  const twice = {
+    ...row(false),
+    permissionsV2: {
+      signKinds: [],
+      legacyKindRanges: [
+        { from: 0, to: 65_535 },
+        { from: 0, to: 65_535 },
+      ],
+      crypto: [],
+    },
+  };
+  mocks.listClients.mockResolvedValue([twice]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  expect(screen.getAllByRole("list", { name: "旧版の大きな範囲" })).toHaveLength(1);
+  const summary = screen.getByRole("list", { name: "旧版の大きな範囲" });
+  await user.click(within(summary).getByRole("button", { name: "範囲をまとめて取り消す" }));
+  await waitFor(() => {
+    expect(mocks.revokeRange).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ from: 0, to: 65_535 }),
+    );
+  });
+});
+
+test("R4a: when narrowing succeeded but re-approving the rest did not, the page says everything is revoked", async () => {
+  const { NarrowedOnly } = await import("../../lib/ui/client-permissions.ts");
+  protocol.value = 2;
+  const wide = {
+    ...row(false),
+    permissionsV2: { signKinds: [1], legacyKindRanges: [{ from: 0, to: 65_535 }], crypto: [] },
+  };
+  mocks.listClients.mockResolvedValue([wide]);
+  mocks.revokeRange.mockRejectedValueOnce(new NarrowedOnly(new Error("lost")));
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(screen.getByRole("button", { name: "範囲をまとめて取り消す" }));
+  expect((await screen.findByRole("alert")).textContent).toContain(
+    "このアプリの許可はすべて取り消した状態です",
+  );
 });

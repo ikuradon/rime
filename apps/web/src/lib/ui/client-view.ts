@@ -126,8 +126,16 @@ function autoInRange(v2: boolean): (kind: number) => boolean {
 
 /** 旧版（版 1）の範囲。版 2 は持ち越した `legacyKindRanges`、版 1 は「イベントに署名する」の範囲。 */
 function rangesOf(row: ClientRow): readonly KindRange[] {
-  if (row.permissionsV2 !== undefined) return row.permissionsV2.legacyKindRanges ?? [];
-  return row.permissions?.methods.includes("sign_event") === true ? row.permissions.kinds : [];
+  const saved =
+    row.permissionsV2 === undefined
+      ? row.permissions?.methods.includes("sign_event") === true
+        ? row.permissions.kinds
+        : []
+      : (row.permissionsV2.legacyKindRanges ?? []);
+  // 同じ範囲が重複して保存されていても（版 1 の入力・版 2 の型は受け付ける）、表示では一件にする（R4b）。
+  // 取り消しは同じ端点の範囲をまとめて除くので、表示の一件と操作が対応する。
+  const unique = new Map(saved.map((range) => [`${range.from}-${range.to}`, range]));
+  return [...unique.values()];
 }
 
 /** 小さな範囲は全部、大きな範囲は名前のある種類だけを、実際に確認なしで署名される種類として展開する。 */
@@ -175,13 +183,19 @@ export interface RangeSummary extends KindRange {
 /** 一つずつには展開しない大きな旧版の範囲（まとめて示し、まとめて取り消せるようにする）。 */
 export function largeRanges(row: ClientRow): RangeSummary[] {
   const auto = autoInRange(row.permissionsV2 !== undefined);
+  // 「ほかに N 種類」は、範囲の中で確認なしで署名される種類のうち、実際にスイッチ（ON）として描画しない数（R4c）。
+  const shownOn = new Set(
+    kindSwitches(row)
+      .filter((item) => item.on)
+      .map((item) => item.kind),
+  );
   return rangesOf(row)
     .filter(({ from, to }) => to - from + 1 > EXPAND_LIMIT)
     .map(({ from, to }) => {
-      let autoCount = 0;
-      for (let kind = from; kind <= to; kind += 1) if (auto(kind)) autoCount += 1;
-      const shown = expandRanges([{ from, to }], auto).length;
-      return { from, to, hidden: autoCount - shown };
+      let hidden = 0;
+      for (let kind = from; kind <= to; kind += 1)
+        if (auto(kind) && !shownOn.has(kind)) hidden += 1;
+      return { from, to, hidden };
     });
 }
 

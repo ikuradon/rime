@@ -8,6 +8,7 @@ import {
 } from "../account/integration-support.ts";
 import { ApiClient } from "../api/index.ts";
 import { decide, type Nip46Request } from "../policy/index.ts";
+import { sharedEffect } from "../signer/shared-ledger.ts";
 import { sharedProposal } from "../signer/shared-proposal.ts";
 import { expandTemplate } from "../signer/templates.ts";
 import { snapshotOf } from "./client-settings.ts";
@@ -21,6 +22,7 @@ import {
   type ClientSettings,
 } from "./clients.ts";
 import { connected } from "./clients-logout-test-support.ts";
+import { logFailingConfirm } from "./session-support.ts";
 import { required, stubStorage } from "./flow-support.ts";
 
 beforeEach(stubStorage);
@@ -383,6 +385,146 @@ test.skipIf(!available)(
       expect(await decision(settings, client, sign(45_000))).toBe("ask");
       expect(await decision(settings, client, sign(20))).toBe("allow");
       expect(await decision(settings, client, sign(1))).toBe("allow");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+// ───── 差し戻し 2（R4a・R2a・R2b） ─────
+
+const narrowingOf = (snapshot: { lastNarrowing?(client: string): number }, client: string) =>
+  snapshot.lastNarrowing?.(client) ?? 0;
+
+const request = (client: string) => ({
+  client,
+  requestId: "ab".repeat(32),
+  requestHash: "cd".repeat(32),
+  jobId: "ef".repeat(32),
+});
+
+test.skipIf(!available)(
+  "R4a: revoking a whole legacy range is a narrowing (L17): an approval decided before it can no longer be reused",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      let row = await rowOf(settings, client);
+      await approveClient(
+        settings,
+        client,
+        "reauthorize",
+        {
+          signKinds: [1],
+          legacyKindRanges: [{ from: 40_000, to: 50_000 }],
+          crypto: [{ method: "nip44_encrypt", peer }],
+        },
+        generation(row),
+        { permissions: required(row.permissionsV2, "v2"), connectionSeq: row.connectionSeq },
+      );
+      // 範囲の許可で進んでいる要求（共有の承認・確定した応答の再利用の基準になる判断）。
+      const identity = request(client);
+      const before = await snapshotOf(settings.log);
+      const appended = await settings.log.appendDecision(before, {
+        kind: "decision",
+        ...identity,
+        decision: { kind: "allow" },
+      });
+      expect(appended.result).toBe("appended");
+      const decided = await snapshotOf(settings.log);
+      expect(decided.currentRequest(client, identity.requestId)?.narrowed).toBe(false);
+      expect(sharedEffect(decided, identity, { version: 2 }, settings.api.now()).kind).toBe(
+        "allow",
+      );
+      const narrowingBefore = narrowingOf(decided, client);
+
+      row = await rowOf(settings, client);
+      await revokeRange(settings, row, { from: 40_000, to: 50_000 });
+
+      const after = await snapshotOf(settings.log);
+      // 狭める位置が進み、前の判断は L17 で失効する（再利用・認可を止める）。
+      expect(narrowingOf(after, client)).toBeGreaterThan(narrowingBefore);
+      expect(after.currentRequest(client, identity.requestId)?.narrowed).toBe(true);
+      expect(sharedEffect(after, identity, { version: 2 }, settings.api.now())).toEqual({
+        kind: "deny",
+        reason: "permission_changed",
+      });
+      // 範囲だけが消え、個別の kind と暗号の許可、接続は残る。
+      expect(after.permissionsV2?.(client)).toEqual({
+        signKinds: [1],
+        crypto: [{ method: "nip44_encrypt", peer }],
+      });
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+      expect(await decision(settings, client, sign(1))).toBe("allow");
+      expect(await decision(settings, client, encrypt)).toBe("allow");
+      expect((await rowOf(settings, client)).connected).toBe(true);
+      expect(loadPending(settings)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "R2a: a same-effect narrowing after the provisional record (a duplicate OFF from an old list) cancels the ON with conflict",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      const shown = await rowOf(settings, client);
+      // 古い一覧から、すでに無い kind を OFF にする（権限は変わらないが、狭める位置は進む）。
+      const racing = beforeStartSession(settings, server, () =>
+        revokeScope(settings, client, { signKind: 99 }),
+      );
+      await expect(setSignKind(racing, shown, 6, true)).rejects.toMatchObject({
+        code: "conflict",
+      });
+      const snapshot = await snapshotOf(settings.log);
+      expect([...snapshot.pending.values()].map(({ record }) => record.kind)).not.toContain(
+        "approve_session",
+      );
+      expect(loadPending(settings)).toEqual([]);
+      expect(snapshot.permissionsV2?.(client)).toEqual({ signKinds: [1], crypto: [] });
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "R2b: when the confirmation keeps losing the head race, the saved approval stays at the confirm stage and resumes",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      const shown = await rowOf(settings, client);
+      const losing = { ...settings, log: logFailingConfirm(settings.log) };
+      await expect(setSignKind(losing, shown, 6, true)).rejects.toMatchObject({
+        code: "conflict",
+      });
+      // 確定も取り消しも書けていない。保留は confirm の段階で、表示の時点の値と一緒に残る。
+      const saved = loadPending(settings);
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({
+        stage: "confirm",
+        shown: { connectionSeq: shown.connectionSeq },
+      });
+      expect(
+        [...(await snapshotOf(settings.log)).pending.values()].map(({ record }) => record.kind),
+      ).toContain("approve_session");
+      // 再開で同じ照合をして確定する。
+      const { resumeApprovals } = await import("./clients.ts");
+      await expect(resumeApprovals(settings)).resolves.toBe(1);
+      expect(loadPending(settings)).toEqual([]);
+      expect((await rowOf(settings, client)).permissionsV2).toEqual({
+        signKinds: [1, 6],
+        crypto: [],
+      });
+      expect(await decision(settings, client, sign(6))).toBe("allow");
     } finally {
       await server.close();
     }

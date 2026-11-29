@@ -57,7 +57,9 @@
           <span class="tx">
             {#if legacy}
               <b>{METHOD_LABELS[method]}（許可しません）</b>
-              <span>従来の方式では、テンプレートで選んだ署名のほかは断ります</span>
+              <span>
+                従来の方式では、暗号化・復号は許可しません（許可するのは、公開鍵を教えることと、テンプレートで選んだ署名だけです）
+              </span>
             {:else}
               <b>{METHOD_LABELS[method]}（初回確認）</b>
               <span>初めて使うときに、あらためて確認します</span>

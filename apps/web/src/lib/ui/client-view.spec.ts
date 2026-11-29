@@ -87,3 +87,40 @@ test("last used is labelled by what was done", () => {
     /（復号（NIP-44））$/u,
   );
 });
+
+/** 範囲の中で、共有の判断が確認なしで署名する種類のうち、ON のスイッチに出していない数（独立に数える）。 */
+function hiddenIn(
+  { from, to }: { from: number; to: number },
+  permissions: PermissionsV2,
+  renderedOn: ReadonlySet<number>,
+): number {
+  let count = 0;
+  for (let kind = from; kind <= to; kind += 1)
+    if (autoSigned(permissions, kind) && !renderedOn.has(kind)) count += 1;
+  return count;
+}
+
+test("R4b/R4c: duplicated and overlapping ranges are summarised once, and N counts exactly the auto kinds not rendered as ON switches", () => {
+  const permissions = {
+    signKinds: [40, 9802],
+    legacyKindRanges: [
+      { from: 0, to: 32 },
+      { from: 0, to: 32 },
+      { from: 10, to: 60 },
+    ],
+    crypto: [],
+  };
+  const row = v2(permissions);
+  const switches = kindSwitches(row);
+  // スイッチは kind ごとに一つ（重複・重なりがあっても）。
+  expect(new Set(switches.map((item) => item.kind)).size).toBe(switches.length);
+  const renderedOn = new Set(switches.filter((item) => item.on).map((item) => item.kind));
+  const summaries = largeRanges(row);
+  expect(summaries.map(({ from, to }) => `${from}-${to}`)).toEqual(["0-32", "10-60"]);
+  expect(summaries.map(({ hidden }) => hidden)).toEqual(
+    summaries.map((range) => hiddenIn(range, permissions, renderedOn)),
+  );
+  // 範囲 0-32 では、表示されない自動署名の種類は 22（レビューの実測と同じ）。個別の kind 40 は 10-60 から除く。
+  expect(summaries[0]?.hidden).toBe(22);
+  expect(renderedOn.has(40)).toBe(true);
+});
