@@ -1,7 +1,14 @@
 import { findVariable, getStaticValue } from "@eslint-community/eslint-utils";
 
 const globalNames = new Set(["globalThis", "window", "self"]);
-const reflectors = new Set(["Reflect.get", "Object.getOwnPropertyDescriptor"]);
+const reflectors = new Set([
+  "Reflect.get",
+  "Reflect.getOwnPropertyDescriptor",
+  "Object.getOwnPropertyDescriptor",
+]);
+const enumerators = new Set(["Object.entries", "Object.getOwnPropertyDescriptors"]);
+const callThrough = "Function.prototype.call.call";
+const functionMembers = new Set(["Function.prototype", "Function.prototype.call", callThrough]);
 const expressionWrappers = new Set([
   "ChainExpression",
   "TSAsExpression",
@@ -28,23 +35,36 @@ function memberExpression(node) {
   );
 }
 
-/** @param {Extract<import("eslint").Rule.Node, {type: "MemberExpression"}>} member @param {import("eslint").Scope.Scope} scope */
-function propertyName(member, scope) {
-  const { property, computed } = member;
-  if (!computed) return property.type === "Identifier" ? property.name : null;
-  const result = getStaticValue(property, scope);
-  return typeof result?.value === "string" ? result.value : null;
+/** @param {unknown} node @returns {node is Extract<import("eslint").Rule.Node, {type: "Property"}>} */
+function propertyNode(node) {
+  return expression(node) && node.type === "Property";
+}
+
+/**
+ * @param {Extract<import("eslint").Rule.Node, {type: "MemberExpression"}>["property"] | Extract<import("eslint").Rule.Node, {type: "Property"}>["key"]} key
+ * @param {boolean} computed
+ * @param {import("eslint").Scope.Scope} scope
+ */
+function propertyName(key, computed, scope) {
+  if (!computed && key.type === "Identifier") return key.name;
+  const value = getStaticValue(key, scope)?.value;
+  return typeof value === "string" || typeof value === "number" ? String(value) : null;
 }
 
 /** @param {string} base @param {string} field */
 function memberNames(base, field) {
   if (
     globalNames.has(base) &&
-    (globalNames.has(field) || field === "Reflect" || field === "Object")
+    (globalNames.has(field) || field === "Reflect" || field === "Object" || field === "Function")
   )
     return [field];
   const name = `${base}.${field}`;
-  if (reflectors.has(name) || (reflectors.has(base) && (field === "call" || field === "apply")))
+  if (
+    reflectors.has(name) ||
+    enumerators.has(name) ||
+    functionMembers.has(name) ||
+    ((reflectors.has(base) || enumerators.has(base)) && (field === "call" || field === "apply"))
+  )
     return [name];
   return [];
 }
@@ -61,11 +81,63 @@ function variableNames(name, scope, seen) {
   if (seen.has(variable)) return [];
   const visited = new Set(seen).add(variable);
   const [definition] = variable.defs;
-  if (definition?.type !== "Variable" || definition.node.id.type !== "Identifier") return [];
+  if (definition?.type !== "Variable") return [];
+  const { id, init } = definition.node;
+  if (id.type === "ObjectPattern") {
+    const property = id.properties.find(
+      (entry) => entry.type === "Property" && entry.value === definition.name,
+    );
+    const field =
+      property?.type === "Property"
+        ? propertyName(property.key, property.computed, variable.scope)
+        : null;
+    if (field === null) return [];
+    return referencedMemberNames(init, field, variable.scope, visited);
+  }
+  if (id.type !== "Identifier") return [];
   return [
-    ...referencedNames(definition.node.init, variable.scope, visited),
+    ...referencedNames(init, variable.scope, visited),
     ...variable.references.flatMap((ref) => referencedNames(ref.writeExpr, ref.from, visited)),
   ];
+}
+
+/**
+ * @param {unknown} object
+ * @param {string} field
+ * @param {import("eslint").Scope.Scope} scope
+ * @param {Set<import("eslint").Scope.Variable>} seen
+ */
+function referencedMemberNames(object, field, scope, seen) {
+  if (expression(object)) {
+    if (
+      object.type === "ArrayExpression" &&
+      Array.isArray(object["elements"]) &&
+      /^(?:0|[1-9]\d*)$/u.test(field)
+    ) {
+      /** @type {unknown[]} */
+      const elements = object["elements"];
+      const index = Number(field);
+      const spread = elements.findIndex(
+        (element) => expression(element) && element.type === "SpreadElement",
+      );
+      if (spread !== -1 && index >= spread) return [];
+      return referencedNames(elements[index], scope, seen);
+    }
+    if (object.type === "ObjectExpression" && Array.isArray(object["properties"])) {
+      /** @type {unknown[]} */
+      const properties = object["properties"];
+      for (let index = properties.length - 1; index >= 0; index--) {
+        const property = properties[index];
+        if (
+          propertyNode(property) &&
+          propertyName(property.key, property.computed, scope) === field
+        )
+          return referencedNames(property.value, scope, seen);
+      }
+      return [];
+    }
+  }
+  return referencedNames(object, scope, seen).flatMap((base) => memberNames(base, field));
 }
 
 /**
@@ -87,9 +159,8 @@ function referencedNames(node, scope, seen = new Set()) {
       ...referencedNames(node["alternate"], scope, seen),
     ];
   if (memberExpression(node)) {
-    const field = propertyName(node, scope);
-    if (field !== null)
-      return referencedNames(node.object, scope, seen).flatMap((base) => memberNames(base, field));
+    const field = propertyName(node.property, node.computed, scope);
+    if (field !== null) return referencedMemberNames(node.object, field, scope, seen);
   }
   return [];
 }
@@ -124,15 +195,28 @@ export function checkComputed(context, node, rawIndexedDb) {
  * @param {string} name
  * @param {Extract<import("eslint").Rule.Node, {type: "CallExpression"}>["arguments"]} args
  * @param {import("eslint").Scope.Scope} scope
+ * @returns {boolean}
  */
 function reflectsGlobal(name, args, scope) {
   const [first, second, third] = args;
+  if (name === callThrough)
+    return referencedNames(first, scope).some(
+      (target) =>
+        (reflectors.has(target) || enumerators.has(target)) &&
+        reflectsGlobal(target, args.slice(2), scope),
+    );
+  if (enumerators.has(name)) return refersToGlobal(first, scope);
   if (reflectors.has(name)) return second?.type !== "Literal" && refersToGlobal(first, scope);
-  if (name.endsWith(".call")) return third?.type !== "Literal" && refersToGlobal(second, scope);
+  if (name.endsWith(".call"))
+    return (
+      (enumerators.has(name.slice(0, -5)) || third?.type !== "Literal") &&
+      refersToGlobal(second, scope)
+    );
   if (name.endsWith(".apply")) {
-    if (second?.type !== "ArrayExpression") return second !== undefined;
+    const enumerates = enumerators.has(name.slice(0, -6));
+    if (second?.type !== "ArrayExpression") return !enumerates && second !== undefined;
     const [target, key] = second.elements;
-    return key?.type !== "Literal" && refersToGlobal(target, scope);
+    return (enumerates || key?.type !== "Literal") && refersToGlobal(target, scope);
   }
   return false;
 }

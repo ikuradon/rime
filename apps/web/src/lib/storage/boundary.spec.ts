@@ -52,6 +52,17 @@ const examples = [
   "const get = Reflect.get; get(globalThis, field);",
   "Reflect.get.call(null, globalThis, field);",
   "Reflect.get.apply(null, [globalThis, field]);",
+  "const { get } = Reflect; get(globalThis, field);",
+  "Reflect.getOwnPropertyDescriptor(globalThis, field);",
+  "Object.getOwnPropertyDescriptors(globalThis)[field];",
+  "[globalThis][0][field];",
+  "({ g: globalThis }).g[field];",
+  "Object.entries(globalThis);",
+  "Function.prototype.call.call(Reflect.get, null, globalThis, field);",
+  "Object.entries.apply(null, [globalThis]);",
+  "Object.getOwnPropertyDescriptors.apply(null, [globalThis]);",
+  "Reflect.get.apply(null, args);",
+  "[globalThis, ...items][0][field];",
   'import { browser } from "./ui/flow-support.js";',
   'import * as helper from "./worker/handler-support.js?raw";',
   'export * from "./sync/integration-support.mjs?fixture";',
@@ -62,6 +73,19 @@ it.each(examples)("rejects a raw storage entry in a product file (%s)", async (s
   expect(result[0]?.messages.some((message) => message.ruleId === "rime/storage-boundary")).toBe(
     true,
   );
+});
+
+it.each([
+  `Object.entries(ordinary);
+  Object.getOwnPropertyDescriptors(ordinary)[field];
+  Reflect.getOwnPropertyDescriptor(globalThis, "navigator");
+  Function.prototype.call.call(Reflect.get, null, globalThis, "navigator");`,
+  "const args = [{ a: 1 }]; Object.entries.apply(null, args);",
+  "const args = [{ a: 1 }]; Object.getOwnPropertyDescriptors.apply(null, args);",
+  'const field = "a"; [...[{ a: 1 }, { a: 2 }], globalThis][1][field];',
+])("allows ordinary reflection or property access in a product file (%s)", async (snippet) => {
+  const result = await eslint.lintText(snippet, { filePath: "apps/web/src/lib/boundary-probe.ts" });
+  expect(result[0]?.messages).toEqual([]);
 });
 
 it.each([
