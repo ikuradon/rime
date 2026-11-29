@@ -406,7 +406,8 @@ describe("service worker wiring", () => {
 
   it.each([
     { protocol: undefined, queries: 0, closed: 0 },
-    { protocol: "2", queries: 1, closed: 1 },
+    // Account revocation has its own lookup, then the shared cleanup checks late replacements.
+    { protocol: "2", queries: 2, closed: 1 },
   ])(
     "cleans the account's job notices after verified revocation only in protocol 2 ($protocol)",
     async ({ protocol, queries, closed }) => {

@@ -47,6 +47,7 @@ const COMMON_ATTEMPT_MS = 200;
 const COMMON_ATTEMPTS = 3;
 const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
+const REPLACEMENT_TAG = /^rime-job:([0-9a-f]{64}):([0-9a-f]{64})$/u;
 const temporaryTag = (tag: string) => `${tag}:temporary`;
 type Displayed = Awaited<ReturnType<NotificationCleanup["current"]>>;
 
@@ -175,23 +176,44 @@ export class SharedWorker {
     spec.options.body = NOTICE_SHARED_JOB;
     spec.options.renotify = false;
     const attempt = { attempt: instance };
-    const shown = await this.jobNotices(tag, job, instance);
+    const initial = await this.jobNotices(tag, job, instance);
     if (delivery.shown !== undefined || Date.now() >= delivery.until) return;
-    if (shown === null) return this.showCommon(job, delivery);
+    if (initial === null) return this.showCommon(job, delivery);
     const ids = { account, job };
     if (await delivery.confirming) {
       const replaced = await this.replacementFor(ids);
       return this.showCommon(job, delivery, replaced !== null);
     }
-    if (shown.some((notice) => notificationStamp(notice)?.automatic === true))
+    if (initial.some((notice) => notificationStamp(notice)?.automatic === true))
       return this.showCommon(job, delivery);
-    const replaced =
-      shown.length === 1
+    let replaced =
+      initial.length === 1
         ? await this.withNotificationStorage(
-            (signal) => this.recordReplacement(ids, shown, instance, signal),
+            (signal) => this.recordReplacement(ids, initial, instance, signal),
             (event) => this.options.diagnostic?.(event, job, attempt),
           )
         : "unneeded";
+    if (delivery.shown !== undefined || Date.now() >= delivery.until) return;
+    let shown = initial;
+    if (replaced === "recorded") {
+      const [observed] = initial;
+      const target = observed === undefined ? null : notificationStamp(observed);
+      const verified = await this.jobNotices(tag, job, instance);
+      if (verified === null) return this.showCommon(job, delivery);
+      if (
+        target === null ||
+        !verified.some((notice) => notificationStamp(notice)?.instance === target.instance)
+      ) {
+        const forgotten = await this.withNotificationStorage((signal) =>
+          this.notifications.forgetReplacement(ids, instance, signal),
+        );
+        if (forgotten === null || verified.length > 0) return this.showCommon(job, delivery);
+        replaced = "unneeded";
+      } else if (verified.length > 1) {
+        return this.showCommon(job, delivery);
+      }
+      shown = verified;
+    }
     if (delivery.shown !== undefined || Date.now() >= delivery.until) return;
     if (
       replaced === null ||
@@ -202,6 +224,10 @@ export class SharedWorker {
       return;
     }
     if (delivery.shown !== undefined) return;
+    if (replaced === "recorded") {
+      // A later SW can check this exact display even if the immediate journal read fails.
+      spec.options.data = { url: confirmUrl(account, job, deadline), approvalReplacement: true };
+    }
     const reserve = () => this.options.notifier.reserve(instance).catch(() => {});
     if (!(await this.showJob(spec, tag, job, "general", instance, undefined, delivery))) {
       await this.showCommon(job, delivery);
@@ -210,10 +236,9 @@ export class SharedWorker {
     // A terminal projection can invalidate the record while the OS displays the replacement.
     const cleanup =
       replaced === "recorded"
-        ? this.withNotificationStorage(
-            async (signal) =>
-              (await this.notifications.replacementFor(ids, signal))?.instance === instance,
-          ).then((stillCurrent) => (stillCurrent === false ? reserve() : undefined))
+        ? this.replacementLive(ids, instance).then((live) =>
+            live === false ? reserve() : undefined,
+          )
         : reserve();
     keepAlive?.(cleanup);
   }
@@ -432,6 +457,12 @@ export class SharedWorker {
     );
   }
 
+  private async replacementLive(ids: { account: string; job: string }, instance: string) {
+    const entry = await this.replacementFor(ids);
+    if (entry === null) return null;
+    return entry?.instance === instance || entry?.previous === instance;
+  }
+
   private async withNotificationStorage<T>(
     action: (signal: AbortSignal) => Promise<T>,
     trace?: (event: "notice-storage-timeout" | "notice-storage-failed") => void,
@@ -489,9 +520,9 @@ export class SharedWorker {
   async cleanup(): Promise<void> {
     try {
       const intents = await this.notifications.cleanups();
-      if (intents.length === 0) return;
       const shown = await this.currentNotice();
       if (shown === null) return;
+      const retiring = new Set<Displayed[number]>();
       await Promise.all(
         intents.map(async (intent) => {
           const tag = jobTag(intent.account, intent.job);
@@ -509,14 +540,32 @@ export class SharedWorker {
                     stamp.fence <= intent.fence)
                 );
               })
-              .map((notice) => this.options.notifier.dismiss(notice, false)),
+              .map((notice) => {
+                retiring.add(notice);
+                return this.options.notifier.dismiss(notice, false);
+              }),
           );
           await this.notifications.finishCleanup(intent);
         }),
       );
+      await Promise.all(
+        shown
+          .filter((notice) => !retiring.has(notice))
+          .map((notice) => this.cleanupReplacement(notice)),
+      );
     } catch (error) {
       this.options.report?.("notification.cleanup", error);
     }
+  }
+
+  private async cleanupReplacement(notice: Displayed[number]): Promise<void> {
+    const stamp = notificationStamp(notice);
+    if (stamp?.approvalReplacement !== true) return;
+    const [, account, job] = REPLACEMENT_TAG.exec(notice.tag) ?? [];
+    if (account === undefined || job === undefined) return;
+    // An unknown read leaves the generic available for approval restoration.
+    if ((await this.replacementLive({ account, job }, stamp.instance)) === false)
+      await this.options.notifier.dismiss(notice, false);
   }
 
   tick(account: string): Promise<void> {

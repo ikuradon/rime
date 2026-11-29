@@ -1180,6 +1180,58 @@ test.each([false, true])(
   },
 );
 
+test.each(["dismissed", "unknown"])(
+  "I3d G2: rechecks the approval after the journal write (%s)",
+  async (visibility) => {
+    const r = await rig();
+    const tag = jobTag(account, job);
+    const { notifier, current, displayed, optionsShown, restart } = notificationRig();
+    const sw = r.make(notifier);
+    await sw.tick(account);
+    expect(await r.mailbox.read({ account, device, job })).toMatchObject({
+      approvalNotified: true,
+    });
+    const entries = new NotificationMailbox(r.db);
+    // oxlint-disable-next-line typescript/unbound-method -- call below uses the worker mailbox that issued the observation token
+    const save = NotificationMailbox.prototype.replace;
+    const afterWrite = Promise.withResolvers<{ saved: boolean; remaining: number }>();
+    const approval = displayed.get(tag);
+    const replace = vi.spyOn(NotificationMailbox.prototype, "replace");
+    replace.mockImplementationOnce(async function (this: NotificationMailbox, ...args) {
+      const saved = await save.call(this, ...args);
+      if (visibility === "dismissed") approval?.close();
+      else current.mockRejectedValueOnce(new Error("visibility after writing journal"));
+      afterWrite.resolve({ saved, remaining: displayed.size });
+      return saved;
+    });
+    try {
+      r.outcome({ job_id: job, state: "open", session_applied: false });
+      await sw.push(push);
+      expect(replace).toHaveBeenCalledOnce();
+      expect(await afterWrite.promise).toEqual({
+        saved: true,
+        remaining: visibility === "dismissed" ? 0 : 1,
+      });
+      expect(optionsShown).toHaveLength(2);
+      expect(optionsShown.at(-1)).toMatchObject(
+        visibility === "dismissed"
+          ? { tag, body: NOTICE_SHARED_JOB }
+          : { tag: UPDATE_TAG, body: NOTICE_APPROVAL_FALLBACK, navigate: "https://rime.example/" },
+      );
+      expect(displayed.get(tag) === approval).toBe(visibility === "unknown");
+      expect((await entries.replacementFor({ account, job })) !== undefined).toBe(
+        visibility === "unknown",
+      );
+      r.outcome(wait);
+      await r.make(restart()).tick(account);
+      expect(optionsShown).toHaveLength(2);
+      expect(await entries.replacementFor({ account, job })).toBeUndefined();
+    } finally {
+      replace.mockRestore();
+    }
+  },
+);
+
 test.each(["timeout", "error", "throw"])(
   "G2: an unknown lookup (%s) leaves the approval in place and coalesces temporary notices",
   async (failure) => {
@@ -1370,6 +1422,89 @@ test("t105: a terminal outcome during replacement display reserves the late gene
     vi.useRealTimers();
   }
 });
+
+/* oxlint-disable vitest/no-conditional-expect -- assert terminal cleanup and waiting restoration at their own synchronization points */
+test.each([true, false])(
+  "I3d N2: a failed read after display leaves cleanup recoverable (terminal: %s)",
+  async (terminal) => {
+    const r = await rig();
+    const tag = jobTag(account, job);
+    const ids = { account, job };
+    const { notifier, displayed, optionsShown, restart } = notificationRig();
+    const sw = r.make(notifier);
+    const entries = new NotificationMailbox(r.db);
+    const show = notifier.show;
+    const clock = Promise.withResolvers<boolean>();
+    const release = Promise.withResolvers<void>();
+    let locked: Promise<void> | undefined;
+    const operations: Promise<void>[] = [];
+    const read = vi.spyOn(NotificationMailbox.prototype, "replacementFor");
+    await sw.tick(account);
+    r.outcome({ job_id: job, state: "open", session_applied: false });
+    r.syncClock.mockReturnValueOnce(clock.promise);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.spyOn(notifier, "show").mockImplementationOnce(async (spec, instance) => {
+        expect((await entries.replacementFor(ids))?.instance).toBe(instance);
+        if (terminal) {
+          r.outcome({ job_id: job, state: "closed", session_applied: false });
+          await sw.resume(account, job);
+          expect(await entries.cleanups()).toHaveLength(1);
+          await sw.cleanup();
+          expect(await entries.cleanups()).toEqual([]);
+          expect(await r.mailbox.read({ ...ids, device })).toBeUndefined();
+          r.shared.pendingApprovals.clear();
+        }
+        locked = r.locks.request(jobLockName(account, job), { ifAvailable: true }, async (lock) => {
+          expect(lock).not.toBeNull();
+          await release.promise;
+        });
+        expect(r.locks.free).toBe(false);
+        vi.setSystemTime(Date.now() + 1);
+        await show(spec, instance);
+        read.mockRejectedValueOnce(new Error("reading journal after display"));
+        clock.resolve(true);
+      });
+      await sw.push(push, (operation) => {
+        operations.push(operation);
+      });
+      await Promise.all(operations);
+      expect(operations).toHaveLength(1);
+      expect(optionsShown).toHaveLength(2);
+      expect(displayed.get(tag)?.data).not.toHaveProperty("approvalFence");
+      expect(r.inspect).toHaveBeenCalledTimes(terminal ? 2 : 1);
+      expect(r.run).not.toHaveBeenCalled();
+      release.resolve();
+      await locked;
+
+      vi.setSystemTime(Date.now() + 31_000);
+      const freshNotifier = restart();
+      const freshWorker = r.make(freshNotifier);
+      if (terminal) await freshWorker.tick(account);
+      read.mockRejectedValueOnce(new Error("reading journal during the first sweep"));
+      await freshWorker.cleanup();
+      await freshNotifier.collect();
+      expect(displayed.size).toBe(1);
+      await freshWorker.cleanup();
+      await freshNotifier.collect();
+      expect(displayed.size).toBe(terminal ? 0 : 1);
+      if (!terminal) {
+        r.outcome(wait);
+        await freshWorker.tick(account);
+        expect(displayed.get(tag)?.data).toMatchObject({ approvalFence: 1 });
+      }
+      expect(await entries.cleanups()).toEqual([]);
+      expect(await entries.replacementFor(ids)).toBeUndefined();
+    } finally {
+      clock.resolve(true);
+      release.resolve();
+      await locked;
+      read.mockRestore();
+      vi.useRealTimers();
+    }
+  },
+);
+/* oxlint-enable vitest/no-conditional-expect */
 
 test.each(["time", "fence"])(
   "t105: cleanup leaves the notification with a newer %s",
