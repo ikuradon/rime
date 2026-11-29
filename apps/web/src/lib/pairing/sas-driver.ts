@@ -11,6 +11,7 @@ import type {
 import { Deadline, ENROLLMENT_MS } from "./deadline.ts";
 import { shownEmoji, type ShownEmoji } from "./emoji.ts";
 import { ClockFailure } from "./clock-failure.ts";
+import { CreateIncomplete } from "./create-incomplete.ts";
 import { CreateUnconfirmed } from "./create-unconfirmed.ts";
 import type { PairingRelay, RelayMessage } from "./relay.ts";
 
@@ -46,6 +47,7 @@ export type SasPhase =
  * `publish-unconfirmed`: the create may have been sent; no answer could be verified.
  * `exchange-unconfirmed`: a later request ended without an answer that could be verified.
  * `clock-failed`: the clock sync that a 401 starts failed (not the mailbox's state).
+ * `publish-incomplete`: the create ended with an exception whose source this device cannot tell.
  * `publish-rate-limited`, `relay-rejected`: the relay answered with that error.
  * `closed`: this tab's generation closed (switch, cancel elsewhere, reload).
  */
@@ -61,6 +63,7 @@ export type AbortReason =
   | "publish-unconfirmed"
   | "exchange-unconfirmed"
   | "clock-failed"
+  | "publish-incomplete"
   | "publish-rate-limited"
   | "relay-rejected"
   | "closed";
@@ -441,6 +444,7 @@ export class SasDriver {
     // The create's publication was recorded and its PUT may have gone out. The record keeps
     // counting it for the wait before the next create.
     if (error instanceof CreateUnconfirmed) return "publish-unconfirmed";
+    if (error instanceof CreateIncomplete) return "publish-incomplete";
     // While publishing, the create wraps every exception after its record, so this one came
     // before anything was sent (the record's transaction, a check). Later, a time limit or
     // another exception leaves the request's outcome unknown.
@@ -465,7 +469,7 @@ export class SasDriver {
     if (
       this.phase === "publishing" &&
       this.options.relay.createUnconfirmed &&
-      (clock || reason === "local-preparation-failed")
+      (clock || reason === "local-preparation-failed" || reason === "publish-incomplete")
     )
       this.abort("publish-unconfirmed");
     else this.abort(clock ? "clock-failed" : reason);

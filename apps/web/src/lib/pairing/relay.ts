@@ -3,6 +3,7 @@ import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { isRecord } from "../api/error.ts";
 import { decode, encode } from "../account/protocol.ts";
 import { ClockFailure } from "./clock-failure.ts";
+import { CreateIncomplete } from "./create-incomplete.ts";
 import { CreateUnconfirmed } from "./create-unconfirmed.ts";
 
 const KINDS: readonly PairingKind[] = [
@@ -133,8 +134,11 @@ export class PairingRelay {
    * D2: PUT commit2. A failure before the publication is recorded is thrown as is: nothing was
    * sent. After it, an `ApiFailure` is a relay answer, a lost connection (retried with the same
    * bytes) or this device's own check before transport, and is thrown as is. A time limit, another
-   * exception or an unreadable answer becomes `CreateUnconfirmed`. A failure of the clock sync
-   * that a 401 starts becomes `ClockFailure`.
+   * exception or an unreadable answer becomes `CreateUnconfirmed`. A failure in the HTTP exchange
+   * of the clock sync that a 401 starts becomes `ClockFailure`. The watch runs after the client's
+   * other checks, so an exception while it still marks the clock sync may be that sync's time
+   * limit or a check before the re-sent PUT: it becomes `CreateIncomplete`, which names neither.
+   * A typed failure of such a check is this device's own and is thrown as is.
    */
   async create(commit2: Uint8Array): Promise<void> {
     const record = this.recordCreate;
@@ -162,8 +166,8 @@ export class PairingRelay {
       if (recorded && !settled(error)) this.sent = true;
       if (recorded && (!(error instanceof ApiFailure) || error.code === "invalid_response"))
         throw new CreateUnconfirmed(error);
-      if (clock && (!(error instanceof ApiFailure) || exchanged(error)))
-        throw new ClockFailure(error);
+      if (clock && error instanceof ApiFailure && exchanged(error)) throw new ClockFailure(error);
+      if (clock && !(error instanceof ApiFailure)) throw new CreateIncomplete(error);
       throw error;
     }
   }
