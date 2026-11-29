@@ -334,18 +334,17 @@ try {
       page.eval(`location.pathname === "/" && !!document.querySelector("#hero-title") &&
         !!navigator.serviceWorker.controller`),
     );
-    // Start the push from an idle home in both modes. In restore, freezing a page
-    // midway through startup can leave a browser lock held until it is resumed.
+    if (scenario === "restore") {
+      await control.send("Page.bringToFront");
+      await until("home tab hidden", () => page.eval(`document.visibilityState === "hidden"`));
+    }
+    // Freeze a background tab only after in-flight startup work has released its locks.
     await until("home startup locks finished", () =>
       page.eval(
         "(async () => { const {held, pending} = await navigator.locks.query(); return held.length === 0 && pending.length === 0; })()",
       ),
     );
-    if (scenario === "restore") {
-      await page.eval(`Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
-      navigator.serviceWorker.addEventListener("message", event => event.stopImmediatePropagation(), {capture: true}); true`);
-      await page.send("Page.setWebLifecycleState", { state: "frozen" });
-    }
+    if (scenario === "restore") await page.send("Page.setWebLifecycleState", { state: "frozen" });
   }
   await browserCDP.send("Browser.grantPermissions", { origin, permissions: ["notifications"] });
   const probe = launch(
@@ -411,10 +410,10 @@ try {
         await openColdConfirmation(viewing, job, deferred.fence);
       } else if (scenario === "restore") {
         await page.send("Page.setWebLifecycleState", { state: "active" });
-        await page.send("Page.bringToFront");
         assert.equal(await page.eval("location.pathname"), "/");
-        await page.eval(
-          'Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" }); document.dispatchEvent(new Event("visibilitychange")); true',
+        await page.send("Page.bringToFront");
+        await until("home tab returned to foreground", () =>
+          page.eval(`document.visibilityState === "visible"`),
         );
       }
       try {
@@ -639,7 +638,7 @@ try {
   // Browser protocol and subprocess errors may contain data from the private fixture.
   console.error(
     (error instanceof Error && /^(?:Timed out:|CDP failed:)/u.test(error.message)) ||
-      (error instanceof assert.AssertionError && error.generatedMessage === false)
+      (error instanceof assert.AssertionError && Object.is(error.generatedMessage, false))
       ? error.message
       : "Local Chromium handoff check failed. Verify the build and Chromium executable.",
   );
