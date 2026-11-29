@@ -37,18 +37,37 @@ export interface Joining {
   reservation: RecipientReservation | null;
 }
 
+/**
+ * A resumed key is checked before the registration lock, so another holder cannot delay its revocation.
+ * Without a key argument, the reserved join key of this origin is the one being resumed.
+ * Returns the checked key; throws SelfRevoked only when the revocation was confirmed and applied.
+ */
+async function checkResumedRevocation(
+  rt: Runtime,
+  key: DeviceKey | undefined,
+  signal: AbortSignal | undefined,
+): Promise<string | null> {
+  const resumed =
+    key?.publicKey ??
+    (await loadRecipientReservation(rt.db, rt.origin).then(
+      (reserved) => (reserved?.kind === "join" ? reserved.key : null),
+      () => null,
+    ));
+  if (
+    resumed !== null &&
+    (await checkSavedDeviceRevocation(rt, resumed, signal).catch(() => false))
+  )
+    throw new SelfRevoked();
+  return resumed;
+}
+
 /** 招待（rime-pair:…）を作る。すでにアカウントに入っていれば null。 */
 export async function startJoining(
   rt: Runtime,
   key?: DeviceKey,
   signal?: AbortSignal,
 ): Promise<Joining | null> {
-  // A resumed key is checked before the registration lock, so another holder cannot delay its revocation.
-  if (
-    key !== undefined &&
-    (await checkSavedDeviceRevocation(rt, key.publicKey, signal).catch(() => false))
-  )
-    throw new SelfRevoked();
+  const resumed = await checkResumedRevocation(rt, key, signal);
   const lease = await acquireRegistration(rt.db, {
     kind: "join",
     origin: rt.origin,
@@ -65,7 +84,7 @@ export async function startJoining(
         : await openCurrentDevice(rt.wasm, lease.writer);
     if (current === null) await rememberDevice(lease.writer, deviceKey);
     else if (
-      key === undefined &&
+      current !== resumed &&
       (await checkSavedDeviceRevocation(rt, current, signal).catch(() => false))
     )
       throw new SelfRevoked();

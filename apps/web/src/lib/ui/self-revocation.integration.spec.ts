@@ -15,7 +15,7 @@ import * as pageRuntime from "./runtime.ts";
 
 let server: Awaited<ReturnType<typeof launchDeviceServer>>;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(6);
+  if (available) server = await launchDeviceServer(7);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -28,6 +28,7 @@ test.skipIf(!available).each([
   { entry: "visibilitychange", invite: 3 },
   { entry: "pageshow", invite: 4 },
   { entry: "resume", invite: 5 },
+  { entry: "resume-reserved", invite: 6 },
 ] as const)(
   "$entry closes the still-held reservation of an unbound revoked device and permits a new key",
   async ({ entry, invite }) => {
@@ -65,9 +66,12 @@ test.skipIf(!available).each([
           await expect.poll(() => foreground.app.phase).toBe("revoked");
         } else if (entry === "poll")
           await expect(pollJoining(rt, joining.attempt)).rejects.toBeInstanceOf(SelfRevoked);
-        else if (entry === "resume") {
-          // Another join page resumes the saved key while the first attempt still holds the registration lock.
-          await expect(startJoining(rt, joining.attempt.key)).rejects.toBeInstanceOf(SelfRevoked);
+        else if (entry === "resume" || entry === "resume-reserved") {
+          // Another join page resumes while the first attempt still holds the registration lock:
+          // with the saved key, or with only the reservation in the database.
+          const resumed =
+            entry === "resume" ? startJoining(rt, joining.attempt.key) : startJoining(rt);
+          await expect(resumed).rejects.toBeInstanceOf(SelfRevoked);
         } else expect(await boot(rt)).toEqual({ kind: "revoked" });
         const verifiedRequests = [
           ...(entry === "poll" ? ["GET /v1/devices/self/enrollments"] : []),
