@@ -1,4 +1,6 @@
+// oxlint-disable eslint/max-lines -- The device route tests share the account, SAS and camera fixtures.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
 
@@ -11,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   list: undefined as unknown,
   invite: vi.fn<(uri: string, origin: string) => unknown>(() => ({ device_key: "11".repeat(32) })),
   addDevice: vi.fn<(...args: unknown[]) => Promise<{ finish: () => Promise<void> }>>(),
+  offerSas: vi.fn<(...args: unknown[]) => Promise<never>>(),
 }));
 
 const kit = (state: "revocation_pending" | "active", at: number) => ({
@@ -50,6 +53,10 @@ vi.mock("../../lib/account/index.ts", () => ({
 }));
 vi.mock("../../lib/ui/device-flow.ts", () => ({
   addDevice: (...args: unknown[]) => mocks.addDevice(...args),
+}));
+vi.mock("../../lib/ui/sas-flow.ts", async (original) => ({
+  ...(await original()),
+  offerSas: (...args: unknown[]) => mocks.offerSas(...args),
 }));
 
 let camera = fakeCamera();
@@ -181,15 +188,38 @@ test("a QR for another purpose is refused without filling the field or echoing i
   expect(camera.allStopped()).toBe(true);
 });
 
-test("a refused camera explains and leaves the paste field usable (no SAS entry yet)", async () => {
+test("a refused camera leaves QR paste and explicit SAS selection available", async () => {
   mocks.list = listWith(kit("active", 0));
   camera.deny("NotAllowedError");
   render(Page);
   await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("カメラの使用が許可されませんでした");
-  expect(screen.queryByText(/絵文字/u)).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" }).disabled).toBe(
+    true,
+  );
+  expect(screen.getByLabelText<HTMLInputElement>("照合コード（カメラなし）").disabled).toBe(false);
   expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").disabled).toBe(false);
+});
+
+test("SAS accepts a pasted upper-case code with surrounding spaces and submits lower-case hex", async () => {
+  mocks.list = listWith(kit("active", 0));
+  mocks.offerSas.mockRejectedValue(new Error("test offer stopped"));
+  render(Page);
+  const code = screen.getByLabelText<HTMLInputElement>("照合コード（カメラなし）");
+  const submit = screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" });
+  expect(code.getAttribute("autocapitalize")).toBe("off");
+  expect(code.getAttribute("autocorrect")).toBe("off");
+  const user = userEvent.setup();
+  await user.click(code);
+  await user.paste(`  ${"AB".repeat(16)}  `);
+  expect(code.value).toBe(`  ${"AB".repeat(16)}  `);
+  expect(submit.disabled).toBe(false);
+  expect(mocks.offerSas).not.toHaveBeenCalled();
+  await fireEvent.click(submit);
+  await waitFor(() => {
+    expect(mocks.offerSas.mock.calls[0]?.[1]).toBe("ab".repeat(16));
+  });
 });
 
 test("leaving the page while the permission prompt is open stops the late stream", async () => {

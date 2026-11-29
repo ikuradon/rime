@@ -13,7 +13,9 @@
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { describeError } from "../../lib/ui/messages.ts";
   import { SelfRevoked } from "../../lib/ui/self-revocation.ts";
-  import { ignore } from "../../lib/ui/time.ts";
+  import { ignore, sleep } from "../../lib/ui/time.ts";
+  import { joinSas, sasRecipientWaiting, type SasUi } from "../../lib/ui/sas-flow.ts";
+  import SasSession from "../../lib/ui/components/SasSession.svelte";
   import InviteQr from "../../lib/ui/components/InviteQr.svelte";
   import Steps from "../../lib/ui/components/Steps.svelte";
 
@@ -38,6 +40,7 @@
   let reserved = $state<RecipientReservation | null>(null);
   const cancelLabel = $derived(reserved?.kind === "recover" ? "復旧を中止" : "追加を中止");
   let polling: Promise<void> | undefined;
+  let comparing = $state(false);
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
   // 一度期限が来た試行は、端末の時計が戻っても期限切れのまま。「作り直す」でだけ戻る。
@@ -48,7 +51,7 @@
   $effect(() => {
     if (
       app.phase !== "revoked" ||
-      !untrack(() => starting || attempt !== undefined || reserved !== null)
+      !untrack(() => starting || comparing || attempt !== undefined || reserved !== null)
     )
       return;
     pageLifetime.abort();
@@ -64,7 +67,8 @@
     let visible = true;
     const restore = async () => {
       const saved = await loadRecipientReservation(rt.db, rt.origin);
-      if (visible && !starting && !cancelling && attempt === undefined) reserved = saved;
+      if (visible && !starting && !cancelling && !comparing && attempt === undefined)
+        reserved = saved;
     };
     void restore().catch(ignore);
     return () => {
@@ -110,6 +114,66 @@
     } finally {
       starting = false;
     }
+  }
+
+  async function runSas(ui: SasUi, signal: AbortSignal): Promise<void> {
+    const rt = app.rt;
+    if (!rt) return;
+    const key = app.boot?.kind === "joining" ? app.boot.key : undefined;
+    const joining = await joinSas(rt, ui, key, signal).catch((cause: unknown) => {
+      if (!(cause instanceof SelfRevoked)) throw cause;
+      app.markRevoked();
+      return null;
+    });
+    if (joining === null) {
+      if (!signal.aborted && app.phase !== "revoked") location.reload();
+      return;
+    }
+    reserved = joining.reservation;
+    const current = joining.attempt;
+    let keyHandedOff = false;
+    try {
+      while (!signal.aborted) {
+        try {
+          // oxlint-disable-next-line eslint/no-await-in-loop
+          const result = await pollJoining(rt, current, signal);
+          signal.throwIfAborted();
+          if (result !== null) {
+            persistent = result.persistent;
+            // adopt can retain the account before its devices request finishes.
+            keyHandedOff = true;
+            // oxlint-disable-next-line eslint/no-await-in-loop
+            await app.adopt(result.account, result.persistent);
+            done = true;
+            return;
+          }
+        } catch (cause) {
+          if (!sasRecipientWaiting(cause)) throw cause;
+        }
+        // oxlint-disable-next-line eslint/no-await-in-loop
+        await sleep(2000, signal);
+      }
+      signal.throwIfAborted();
+    } catch (cause) {
+      if (cause instanceof SelfRevoked) app.markRevoked();
+      else throw cause;
+    } finally {
+      await current.releaseLease().catch(ignore);
+      current.free();
+      if (key === undefined && !keyHandedOff) current.key.free();
+    }
+  }
+
+  async function closeSas(): Promise<void> {
+    const rt = app.rt;
+    if (rt) {
+      try {
+        reserved = await loadRecipientReservation(rt.db, rt.origin);
+      } catch (cause) {
+        error = describeError(cause);
+      }
+    }
+    comparing = false;
   }
 
   async function cancel(): Promise<void> {
@@ -267,6 +331,8 @@
       </p>
     {/if}
     <a class="button" href={resolve("/")}>ホームへ</a>
+  {:else if comparing}
+    <SasSession role="d2" page={pageLifetime.signal} run={runSas} close={closeSas} />
   {:else if until === 0}
     <p>
       すでに Rime
@@ -280,6 +346,17 @@
         disabled={starting || cancelling || app.rt === undefined || reserved?.kind === "recover"}
       >
         招待コードを作る
+      </button>
+      <button
+        type="button"
+        class="secondary"
+        onclick={() => {
+          error = "";
+          comparing = true;
+        }}
+        disabled={starting || cancelling || app.rt === undefined || reserved?.kind === "recover"}
+      >
+        カメラを使わず絵文字で照合する
       </button>
       {#if reserved !== null}
         <button type="button" class="secondary" onclick={cancel} disabled={starting || cancelling}>

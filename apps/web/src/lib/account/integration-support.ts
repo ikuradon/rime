@@ -166,6 +166,13 @@ function fixture(
         .run(at, Buffer.from(id, "hex"));
       if (result.changes !== 1) throw new Error("No such enrollment");
     },
+    expirePairing(sid: string): void {
+      using db = new DatabaseSync(join(directory, "data", "local.db"), { timeout: 5000 });
+      const result = db
+        .prepare("UPDATE pairings SET expires_at = unixepoch() WHERE sid = ?")
+        .run(Buffer.from(sid, "hex"));
+      if (result.changes !== 1) throw new Error("No SAS mailbox for this fixture");
+    },
     expireKit(key: string, at: number): void {
       using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
       const result = db

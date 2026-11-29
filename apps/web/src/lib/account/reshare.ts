@@ -134,12 +134,37 @@ function envelopeOf(bytes: Uint8Array): SealedBox {
   return { v: 1, ciphertext: value["ciphertext"], sender_key: value["sender_key"] };
 }
 
+export interface ReshareChannel {
+  recipientKey: string;
+  seal(bundle: Uint8Array, anchor: Uint8Array, retainedUser?: string): SealedBox;
+}
+
+export function qrChannel(
+  wasm: AccountWasm,
+  key: DeviceKey,
+  invite: PairingInvite,
+): ReshareChannel {
+  return {
+    recipientKey: invite.device_key,
+    seal(bundle, anchor, retainedUser) {
+      const secret = decode(invite.pairing_secret);
+      try {
+        return retainedUser === undefined
+          ? wasm.sealBundle(key, invite.device_key, secret, bundle, anchor)
+          : wasm.sealBundleB(key, invite.device_key, secret, bundle, anchor, retainedUser);
+      } finally {
+        secret.fill(0);
+      }
+    },
+  };
+}
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- Keep the short-lived sealing material within one cleanup scope.
 async function contribution(
   wasm: AccountWasm,
   db: DbSource,
   offer: ReshareSource,
-  invite: PairingInvite,
+  channel: ReshareChannel,
   share: DeviceShare,
   ticket: EnrollmentTicket & { start: Extract<EnrollmentStart, { kind: "reshare" }> },
   context: Uint8Array,
@@ -150,39 +175,23 @@ async function contribution(
   let saved = await loadEnrollment(db, id);
   if (!saved) {
     const commitment = decode(ticket.start.server_commitment);
-    const secret = decode(invite.pairing_secret);
+    const result = wasmCall(
+      () => wasm.reshareStart(share, context, commitment, known),
+      "invalid_response",
+    );
     try {
-      const result = wasmCall(
-        () => wasm.reshareStart(share, context, commitment, known),
-        "invalid_response",
-      );
+      const recipientBytes = result.forNewDevice;
       try {
-        const recipientBytes = result.forNewDevice;
-        try {
-          const args: Parameters<AccountWasm["sealBundle"]> = [
-            offer.key,
-            invite.device_key,
-            secret,
-            recipientBytes,
-            offer.anchor,
-          ];
-          const box = wasmCall(() =>
-            retainedUser === undefined
-              ? wasm.sealBundle(...args)
-              : wasm.sealBundleB(...args, retainedUser),
-          );
-          saved = await saveEnrollmentContribution(db, id, {
-            forServer: result.forServer,
-            envelope: utf8.encode(JSON.stringify(box)),
-          });
-        } finally {
-          recipientBytes.fill(0);
-        }
+        const box = wasmCall(() => channel.seal(recipientBytes, offer.anchor, retainedUser));
+        saved = await saveEnrollmentContribution(db, id, {
+          forServer: result.forServer,
+          envelope: utf8.encode(JSON.stringify(box)),
+        });
       } finally {
-        result.free();
+        recipientBytes.fill(0);
       }
     } finally {
-      secret.fill(0);
+      result.free();
     }
   }
   return {
@@ -197,7 +206,7 @@ async function startReshare(
   requests: DurableRequests,
   operation: ReshareOperation,
   source: ReshareSource,
-  invite: PairingInvite,
+  channel: ReshareChannel,
   share: DeviceShare,
   to: { name: string; kind: DeviceKind; purpose: KeyPurpose },
   digest: string,
@@ -206,7 +215,7 @@ async function startReshare(
     kind: "reshare",
     purpose: to.purpose,
     source_pair: share.pairId,
-    new_device_key: invite.device_key,
+    new_device_key: channel.recipientKey,
     new_device_name: to.name,
     new_device_kind: to.kind,
     known_shares_digest: digest,
@@ -229,7 +238,7 @@ async function startReshare(
 }
 
 /** D1 (also the recovery kit). Use the same operation IDs until the enrollment ends. */
-// oxlint-disable-next-line eslint/max-lines-per-function -- The share stays open through start, sealing and contribution.
+// oxlint-disable-next-line eslint/require-await -- Invalid QR input is reported as a rejected promise.
 export async function offerReshare(
   wasm: AccountWasm,
   db: DbSource,
@@ -243,10 +252,38 @@ export async function offerReshare(
   tracking?: ReshareTracking,
   retainedUser?: string,
 ): Promise<ResharedPair> {
+  return offerReshareOn(
+    wasm,
+    db,
+    api,
+    source,
+    qrChannel(wasm, source.key, pairingInvite(inviteUri, api.origin)),
+    name,
+    kind,
+    purpose,
+    operation,
+    tracking,
+    retainedUser,
+  );
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- The share stays open through start, sealing and contribution.
+export async function offerReshareOn(
+  wasm: AccountWasm,
+  db: DbSource,
+  api: ApiClient,
+  source: ReshareSource,
+  channel: ReshareChannel,
+  name: string,
+  kind: DeviceKind,
+  purpose: KeyPurpose,
+  operation: ReshareOperation,
+  tracking?: ReshareTracking,
+  retainedUser?: string,
+): Promise<ResharedPair> {
   if (api.signer?.publicKey !== source.key.publicKey) throw new ApiFailure("invalid_request");
   if (retainedUser !== undefined && (purpose !== "signer" || kind !== "browser"))
     throw new ApiFailure("invalid_request");
-  const invite = pairingInvite(inviteUri, api.origin);
   const list = await devices(api);
   tracking?.validate?.(list);
   const known = await knownSharesForReshare(db, list, source.accountId, purpose);
@@ -264,7 +301,7 @@ export async function offerReshare(
           ),
       operation,
       source,
-      invite,
+      channel,
       share,
       { name, kind, purpose },
       digest,
@@ -273,13 +310,13 @@ export async function offerReshare(
     limitRegistration(db, api.millisecondsUntil(ticket.expires_at));
     const id = ticket.enrollment_id;
     const context = wasmCall(() =>
-      wasm.reshareContext(share, source.accountId, id, invite.device_key, known),
+      wasm.reshareContext(share, source.accountId, id, channel.recipientKey, known),
     );
     const body = await contribution(
       wasm,
       db,
       source,
-      invite,
+      channel,
       share,
       ticket,
       context,

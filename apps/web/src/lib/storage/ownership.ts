@@ -44,6 +44,7 @@ interface RegistrationOptions {
   /** An implicit resume may only use a key already reserved for this procedure. */
   resumeReserved?: boolean;
   signal?: AbortSignal;
+  mode?: "sas";
   cleanupQr?: (writer: Writer) => Promise<void>;
 }
 
@@ -143,7 +144,9 @@ function writerLifetime(db: DbSource, options: RegistrationOptions) {
   const control = new AbortController();
   const wallDeadline = Date.now() + MAX_REGISTRATION_MS;
   const monotonicDeadline = performance.now() + MAX_REGISTRATION_MS;
-  const maximum = MAX_REGISTRATION_MS + (canReceiveBundle(options.kind) ? QR_LIFETIME_MS : 0);
+  const maximum =
+    MAX_REGISTRATION_MS +
+    (canReceiveBundle(options.kind) || options.mode === "sas" ? QR_LIFETIME_MS : 0);
   const signals = [
     control.signal,
     connectionState(backingConnection(db)).lifetime(),
@@ -194,6 +197,7 @@ async function holdRegistration(
     wallDeadline,
     monotonicDeadline,
     pending: new Set(),
+    ...(options.mode === "sas" && { sas: "selected" }),
   };
   const writer = issueWriter(state);
   const ended = Promise.withResolvers<void>();
@@ -240,6 +244,8 @@ export function acquireRegistration(
     return Promise.reject(new TypeError("registration already held"));
   if (options.cleanupQr !== undefined && options.kind !== "join" && options.kind !== "offer")
     return Promise.reject(new TypeError("QR registration required"));
+  if (options.mode === "sas" && options.kind !== "join" && options.kind !== "offer")
+    return Promise.reject(new TypeError("browser pairing required"));
 
   const ready = Promise.withResolvers<RegistrationLease>();
   const released = Promise.withResolvers<void>();

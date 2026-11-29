@@ -109,6 +109,13 @@ export {
   type RegistrationLease,
 } from "./ownership.ts";
 export { checkRegistration } from "./db.ts";
+export {
+  beginSasEnrollment,
+  isSid,
+  recordSasPublishing,
+  recordSasStart,
+  SasStartRejected,
+} from "./sas-trials.ts";
 export { loadRecipientReservation, type RecipientReservation } from "./recipient-reservation.ts";
 export {
   canCancelRegistration,

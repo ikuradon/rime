@@ -1,0 +1,117 @@
+<script lang="ts">
+  import { spokenEmoji } from "../../pairing/emoji.ts";
+  import type { AbortReason, SasView } from "../../pairing/sas-driver.ts";
+  import CopyBox from "./CopyBox.svelte";
+
+  const reasons: Record<AbortReason, string> = {
+    cancelled: "この端末で中止しました。",
+    "peer-cancelled": "中継で相手側の中止通知を受け取りました。",
+    mismatch: "照合に失敗しました。途中の値が合いませんでした。最初からやり直してください。",
+    expired: "10 分が過ぎました。最初からやり直してください。",
+    "relay-closed": "中継の受け渡しが終わりました（時間切れ、または見つかりません）。",
+    "local-preparation-failed":
+      "この端末で照合の準備を終えられませんでした。照合画面を閉じて、新しい照合コードを作ってください。",
+    "publish-rate-limited":
+      "中継が照合コードの作成を制限しました。時間をおいて照合コードを作るか、照合画面を閉じて QR の招待コードで追加してください。",
+    "relay-rejected": "中継に受け付けられませんでした。最初からやり直してください。",
+    closed: "この試行は閉じられました。",
+  };
+
+  let {
+    role,
+    view,
+    remainingSeconds,
+    onMatch,
+    onDifferent,
+    onCancel,
+  }: {
+    role: "d1" | "d2";
+    view: SasView;
+    remainingSeconds: number;
+    onMatch: () => void;
+    onDifferent: () => void;
+    onCancel: () => void;
+  } = $props();
+
+  const minutes = $derived(Math.floor(remainingSeconds / 60));
+  const seconds = $derived(remainingSeconds % 60);
+</script>
+
+<section class="card" aria-label="絵文字で照合する">
+  <h2>絵文字で照合する</h2>
+  {#if view.phase === "publishing"}
+    <p role="status">照合コードを作っています…</p>
+  {:else if view.phase === "waiting" && view.emoji === undefined}
+    {#if role === "d2"}
+      <p>
+        すでに Rime
+        を使っている端末の「端末」のページで、次の照合コードを入力してください。このコードは 10
+        分で使えなくなります。
+      </p>
+      <CopyBox label="照合コード" value={view.sid} />
+    {/if}
+    <p role="status">相手の端末の応答を待っています…</p>
+  {:else if view.phase === "comparing" || view.phase === "waiting-mac"}
+    <p>
+      <strong>2 つの画面を並べて、7 個の絵文字が同じ順で同じか、1 つずつ確かめてください。</strong>
+      1 つでも違えば「違う」を押してください。
+    </p>
+    <ol class="emoji" aria-label={view.emoji ? spokenEmoji(view.emoji) : ""}>
+      {#each view.emoji ?? [] as item (item.position)}
+        <li>
+          <span class="glyph" aria-hidden="true">{item.emoji}</span>
+          <span class="muted">{item.position}番目・{item.number}</span>
+          <span>{item.ja}（{item.name}）</span>
+        </li>
+      {/each}
+    </ol>
+    {#if view.phase === "comparing"}
+      <div class="actions">
+        <button type="button" class="danger" onclick={onDifferent}> 違う・中止 </button>
+        <button type="button" class="secondary" onclick={onMatch}> 7 個とも同じ順で同じ </button>
+      </div>
+    {:else}
+      <p role="status">この端末では「同じ」を選びました。相手の端末の確認を待っています…</p>
+      <div class="actions">
+        <button type="button" class="danger" onclick={onCancel}>中止する</button>
+      </div>
+    {/if}
+    <p class="muted">残り {minutes} 分 {seconds} 秒</p>
+  {:else if view.phase === "verified"}
+    <p role="status">この端末で絵文字の照合を確認しました。端末の追加を続けています…</p>
+    <div class="actions">
+      <button type="button" class="secondary" onclick={onCancel}>中止する</button>
+    </div>
+  {:else if view.phase === "aborted"}
+    <p class="error" role="alert">{reasons[view.reason ?? "closed"]}</p>
+  {/if}
+  {#if view.phase === "publishing" || (view.phase === "waiting" && view.emoji === undefined)}
+    <div class="actions">
+      <button type="button" class="secondary" onclick={onCancel}>中止する</button>
+    </div>
+  {/if}
+</section>
+
+<style>
+  .emoji {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+    gap: 0.5rem;
+    list-style: none;
+    padding: 0;
+    margin: 1rem 0;
+  }
+  .emoji li {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.15rem;
+    border: 1px solid var(--border, #ccd);
+    border-radius: 0.5rem;
+    padding: 0.5rem;
+  }
+  .glyph {
+    font-size: 2.5rem;
+    line-height: 1.1;
+  }
+</style>

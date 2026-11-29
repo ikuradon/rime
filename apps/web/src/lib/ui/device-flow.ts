@@ -1,28 +1,32 @@
+// oxlint-disable import/max-dependencies -- Both browser entry points share key selection and the registration lease.
 import {
   cancelRegistration,
   type RegistrationCancellationResult,
 } from "../account/cancel-registration.ts";
-import { cancelQrJoin, newAttempt, cleanupRecipient } from "./qr-recipient.ts";
+import { cancelQrJoin, selectRecipient, cleanupRecipient } from "./qr-recipient.ts";
 import type { DeviceKind } from "@rime/api-types";
 import { addQrDevice } from "./qr-offer.ts";
 import { addKit } from "./kit-offer.ts";
 import {
   registrationClient,
   openCurrentDevice,
-  type RecipientEnrollment,
+  RecipientEnrollment,
   rememberDevice,
   unavailableRevocation,
   type DeviceKey,
 } from "../account/index.ts";
 import {
   acquireRegistration,
+  checkRegistration,
   currentDevicePublicKey,
   loadRecipientReservation,
   type RecipientReservation,
+  type RegistrationLease,
 } from "../storage/index.ts";
 import { openAccount, type Account } from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
 import { checkSavedDeviceRevocation, SelfRevoked } from "./self-revocation.ts";
+import type { ApiClient } from "../api/index.ts";
 
 // ---- 新しい端末として加わる（D2） ----
 
@@ -59,13 +63,42 @@ async function checkResumedRevocation(
 }
 
 /** 招待（rime-pair:…）を作る。すでにアカウントに入っていれば null。 */
-// oxlint-disable-next-line eslint/max-lines-per-function -- The lease guards key selection and invitation publication.
-export async function startJoining(
+export function startJoining(
   rt: Runtime,
   key?: DeviceKey,
   signal?: AbortSignal,
 ): Promise<Joining | null> {
-  const resumed = await checkResumedRevocation(rt, key, signal);
+  return startBrowserJoining(
+    rt,
+    async ({ api, key: device, lease, resuming }) => {
+      const { server_time: serverTime } = await api.server();
+      const retained = await selectRecipient(rt, api, device, resuming, lease, serverTime);
+      return retained === null
+        ? null
+        : new RecipientEnrollment(rt.wasm, lease.writer, api, device, "browser", retained);
+    },
+    key,
+    signal,
+  );
+}
+
+interface JoinSelection {
+  api: ApiClient;
+  key: DeviceKey;
+  lease: RegistrationLease;
+  resuming: boolean;
+}
+
+/** Select the recipient session under the same lease used for both modes' enrollment. */
+// oxlint-disable-next-line eslint/max-lines-per-function -- Key selection and registration share the lease.
+export async function startBrowserJoining(
+  rt: Runtime,
+  select: (setup: JoinSelection) => Promise<RecipientEnrollment | null>,
+  key?: DeviceKey,
+  signal?: AbortSignal,
+  mode?: "sas",
+): Promise<Joining | null> {
+  const resumed = mode === "sas" ? null : await checkResumedRevocation(rt, key, signal);
   let receiving = false;
   let checking = false;
   const lease = await acquireRegistration(rt.db, {
@@ -73,6 +106,7 @@ export async function startJoining(
     origin: rt.origin,
     ...(key === undefined ? { resumeReserved: true } : { expected: key.publicKey }),
     ...(signal === undefined ? {} : { signal }),
+    ...(mode === undefined ? {} : { mode }),
     async cleanupQr(writer) {
       if (!receiving && !checking) return;
       await cleanupRecipient(rt, writer, receiving, attempt?.closedQrUser());
@@ -89,21 +123,22 @@ export async function startJoining(
         : await openCurrentDevice(rt.wasm, lease.writer);
     if (current === null) await rememberDevice(lease.writer, deviceKey);
     else if (
+      mode !== "sas" &&
       current !== resumed &&
       (await checkSavedDeviceRevocation(rt, current, signal).catch(() => false))
     )
       throw new SelfRevoked();
     const api = registrationClient(apiFor(rt, deviceKey).interruptOnAbort(), lease.writer);
-    const { server_time: serverTime } = await api.server();
     const reservation = await loadRecipientReservation(lease.writer, rt.origin);
     checking = current !== null;
-    attempt = await newAttempt(rt, api, deviceKey, current !== null, lease, serverTime);
+    attempt = await select({ api, key: deviceKey, lease, resuming: current !== null });
     checking = false;
     if (attempt === null) {
       await lease.end();
       if (key === undefined) deviceKey.free();
       return null;
     }
+    await checkRegistration(lease.writer);
     receiving = true;
     attempt.trackQr(lease.writer, () => {
       receiving = false;
@@ -111,7 +146,7 @@ export async function startJoining(
     attempt.retainLease(lease);
     return {
       attempt,
-      invite: attempt.invite(),
+      invite: mode === "sas" ? "" : attempt.invite(),
       inviteUntil: attempt.inviteUntil,
       reservation,
       ...(attempt.retainedUserPair() !== undefined && { retryingSigner: true }),

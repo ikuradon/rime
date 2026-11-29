@@ -4,6 +4,7 @@ import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
 import {
   appendKnownShare,
   bindDeviceKeyToAccount,
+  checkRegistration,
   createShareStore,
   createQrShareStore,
   completeRegistration,
@@ -38,6 +39,7 @@ import {
   type PairingResult,
   type PairingSession,
   type PairingPin,
+  type SasRecipient,
 } from "./wasm.ts";
 
 interface Opened {
@@ -59,7 +61,7 @@ function pairOf({ pending, result }: Pick<Opened, "pending" | "result">): Pairin
 export class RecipientEnrollment {
   readonly inviteUntil = Date.now() + QR_LIFETIME_MS;
   private readonly inviteMonotonicDeadline = performance.now() + QR_LIFETIME_MS;
-  private session: PairingSession | undefined;
+  private session: PairingSession | SasRecipient | undefined;
   private readonly opened = new Map<KeyPurpose, Opened>();
   private readonly requests: DurableRequests;
   private readonly activating = new Set<KeyPurpose>();
@@ -75,7 +77,7 @@ export class RecipientEnrollment {
     if (writer !== this.db || this.kind !== "browser") throw new TypeError("invalid QR Writer");
     this.qrWriter = writer;
     this.qrCompleted = complete;
-    limitRegistration(writer, this.inviteUntil - Date.now());
+    if (!this.sas) limitRegistration(writer, this.inviteUntil - Date.now());
   }
 
   retainLease(lease: RegistrationLease): void {
@@ -90,29 +92,39 @@ export class RecipientEnrollment {
     readonly api: ApiClient,
     readonly key: DeviceKey,
     private readonly kind: "browser" | "recovery_kit",
-    retained?: { candidate: PairingIdentity; pin: PairingPin },
+    retained?: { candidate: PairingIdentity; pin: PairingPin } | { candidate: PairingIdentity },
+    private readonly sas?: SasRecipient,
   ) {
     if (api.signer?.publicKey !== key.publicKey) {
-      retained?.pin.free();
+      if (retained !== undefined && "pin" in retained) retained.pin.free();
+      sas?.free();
       throw new ApiFailure("invalid_request");
     }
-    this.session = wasmCall(() =>
-      retained === undefined
-        ? wasm.PairingSession.create(key)
-        : wasm.PairingSession.createWithPin(key, retained.pin),
-    );
+    this.session =
+      sas ??
+      wasmCall(() =>
+        retained === undefined
+          ? wasm.PairingSession.create(key)
+          : "pin" in retained
+            ? wasm.PairingSession.createWithPin(key, retained.pin)
+            : invalidReply(),
+      );
     this.pin = retained?.candidate;
     this.requests = new DurableRequests(db, api);
   }
 
   invite(): string {
-    if (!this.session || this.inviteExpired()) throw new ApiFailure("enrollment_closed");
+    if (!this.session || !("invite" in this.session) || this.inviteExpired())
+      throw new ApiFailure("enrollment_closed");
     const session = this.session;
     return wasmCall(() => session.invite(this.api.origin));
   }
 
   private inviteExpired(): boolean {
-    return Date.now() >= this.inviteUntil || performance.now() >= this.inviteMonotonicDeadline;
+    return (
+      this.sas === undefined &&
+      (Date.now() >= this.inviteUntil || performance.now() >= this.inviteMonotonicDeadline)
+    );
   }
 
   /** Recovers a partial pairing, starts a fresh pairing, or reports an already active browser. */
@@ -156,6 +168,11 @@ export class RecipientEnrollment {
       if (this.kind === "browser") await rememberDevice(this.db, this.key);
       const { enrollments } = await pendingEnrollments(this.api);
       if (
+        this.sas !== undefined &&
+        tasks.some((purpose) => enrollments.filter((item) => item.purpose === purpose).length > 1)
+      )
+        invalidReply();
+      if (
         this.qrWriter !== undefined &&
         this.pin !== undefined &&
         !enrollments.some((item) => item.purpose === "signer" && item.bundle_ready)
@@ -188,7 +205,7 @@ export class RecipientEnrollment {
   }
 
   private async openBundle(
-    session: PairingSession,
+    session: PairingSession | SasRecipient,
     purpose: KeyPurpose,
     enrollments: PendingEnrollment[],
   ): Promise<void> {
@@ -209,8 +226,12 @@ export class RecipientEnrollment {
       await this.api.request("GET", `/v1/enrollments/${id}/new-device`),
       isBundle,
     );
+    if (this.sas !== undefined && this.qrWriter !== undefined)
+      await checkRegistration(this.qrWriter);
     if (this.inviteExpired() || this.api.millisecondsUntil(pending.expires_at) <= 0)
       throw new ApiFailure("enrollment_closed");
+    if (this.sas !== undefined)
+      setRecipientDeadline(this.db, this.api.millisecondsUntil(pending.expires_at));
     const result = wasmCall(() => session.openBundle(id, purpose, bundle), "invalid_response");
     if (
       this.pin &&
@@ -223,7 +244,8 @@ export class RecipientEnrollment {
     }
     try {
       await this.recordBundle(purpose, pending, result);
-      setRecipientDeadline(this.db, this.api.millisecondsUntil(pending.expires_at));
+      if (this.sas === undefined)
+        setRecipientDeadline(this.db, this.api.millisecondsUntil(pending.expires_at));
       this.opened.set(purpose, { pending, result, check: new StorageCheck() });
     } catch (error) {
       result.free();
