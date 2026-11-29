@@ -142,22 +142,29 @@ function notices(cdp) {
   })()`);
 }
 
+/** @returns {{kind: "general" | "closed" | "displayed", tag: string, origin: string}[]} */
 function notificationEvents(cdp) {
   return cdp.events
     .filter(({ method }) => method === "BackgroundService.backgroundServiceEventReceived")
     .flatMap(({ params }) => {
-      const { eventName, eventMetadata } = params.backgroundServiceEvent;
-      if (eventName === "Notification closed") return ["closed"];
+      const {
+        eventName,
+        eventMetadata,
+        instanceId,
+        origin: eventOrigin,
+      } = params.backgroundServiceEvent;
+      const identity = { tag: instanceId, origin: eventOrigin };
+      if (eventName === "Notification closed") return [{ ...identity, kind: "closed" }];
       if (eventName !== "Notification displayed") return [];
       const general = eventMetadata.some(
         ({ key, value }) => key === "Body" && value === "新しい要求があります",
       );
-      return [general === true ? "general" : "displayed"];
+      return [{ ...identity, kind: general === true ? "general" : "displayed" }];
     });
 }
 
 function displays(cdp) {
-  return notificationEvents(cdp).filter((event) => event !== "closed").length;
+  return notificationEvents(cdp).filter(({ kind }) => kind !== "closed").length;
 }
 
 /** @param {string} output */
@@ -408,14 +415,23 @@ try {
     if (shared) {
       await until("durable approval wait", () => row()?.state === "awaiting_approval");
       await until("first push displayed its approval", () =>
-        notificationEvents(control).includes("displayed"),
+        notificationEvents(control).some(({ kind }) => kind === "displayed"),
       );
-      // The 1.5 s budget can show a generic notice, which must close before the approval appears.
+      const tag = "rime-job:" + job.account + ":" + job.job;
+      // Chromium uses one persistent notification slot per origin and tag. CDP does
+      // not always log a close for a same-tag replacement after the 1.5 s budget.
       const initial = notificationEvents(control);
+      assert.ok(
+        initial.every((entry) => new URL(entry.origin).origin === origin && entry.tag === tag),
+        "the initial push used only the current job's notification slot",
+      );
+      const sequence = initial.map(({ kind }) => kind);
       assert.deepEqual(
-        initial,
-        initial[0] === "general" ? ["general", "closed", "displayed"] : ["displayed"],
-        "the initial push displayed at most one notification at a time",
+        sequence,
+        sequence[0] === "general"
+          ? ["general", ...(sequence.includes("closed") ? ["closed"] : []), "displayed"]
+          : ["displayed"],
+        "the initial push showed an approval, optionally after a generic notice",
       );
       const initialDisplays = displays(control);
       const deferred = row();
@@ -464,7 +480,6 @@ try {
           ),
         );
       }
-      const tag = "rime-job:" + job.account + ":" + job.job;
       const initialNotices = await notices(viewing);
       assert.equal(initialNotices.length, 1, "only the approval remains after the initial push");
       assert.ok(
