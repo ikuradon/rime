@@ -32,27 +32,33 @@
   let now = $state(0);
   let deadline = $state(0);
   let controller: ConfirmController | undefined;
-  let started = false;
 
   const left = $derived(Math.max(0, deadline - now));
 
-  function start(): void {
+  $effect(() => {
     const account = app.account;
-    if (started || account === undefined || account.api.protocol === 2 || query === null) return;
-    started = true;
-    if (account.accountId !== query.accountId) return;
+    const target = query;
+    if (
+      app.phase !== "ready" ||
+      account === undefined ||
+      account.api.protocol === 2 ||
+      target === null ||
+      account.accountId !== target.accountId
+    )
+      return;
     now = account.api.now();
-    deadline = query.deadline;
-    controller = new ConfirmController(
-      query,
+    deadline = target.deadline;
+    view = { phase: "waiting" };
+    const opened = new ConfirmController(
+      target,
       {
-        channel: openApprovalMailbox(account.rt.db, query),
+        channel: openApprovalMailbox(account.rt.db, target),
         now: () => account.api.now(),
         // ページがジョブについてサーバに送るのは、状態を見る outcome の照会だけ（手順は SW だけが送る）。
         outcome: async () => {
           const reply = await account.api.request<{ state: OutcomeState }>(
             "GET",
-            `/v1/jobs/${query.jobId}/outcome`,
+            `/v1/jobs/${target.jobId}/outcome`,
           );
           return reply.state;
         },
@@ -61,11 +67,12 @@
         view = next;
       },
     );
-    controller.start();
-  }
-
-  $effect(() => {
-    if (app.phase === "ready") start();
+    controller = opened;
+    opened.start();
+    return () => {
+      opened.stop();
+      controller = undefined;
+    };
   });
 
   onMount(() => {
@@ -74,7 +81,6 @@
     }, 1000);
     return () => {
       clearInterval(timer);
-      controller?.stop();
     };
   });
 
@@ -120,36 +126,38 @@
         端末が確認をやり直しました。もう一度、内容を確かめて判断してください。
       </p>
     {/if}
-    <section class="card">
-      <h2>クライアントが接続を求めています</h2>
-      <p>
-        名前: <strong>{request.request.metadata?.name ?? "（名前なし）"}</strong>
-      </p>
-      {#if request.request.metadata?.url}
-        <p class="muted">サイト: {request.request.metadata.url}</p>
-      {/if}
-      <p class="muted">クライアントの鍵:</p>
-      <p class="keybox">{request.client}</p>
-      <p>
-        クライアントが求めている内容:
-        <strong>
-          {describeRequested(parseRequestedPermissions(request.request.requestedPermissions))}
-        </strong>
-      </p>
-      <p class="muted">
-        求めている内容は自己申告です。許可は、下で選んだものだけになります（初めは公開鍵を教えることだけ）。
-      </p>
-      <p class="muted">
-        名前やサイトはクライアントが自分で名乗った値で、確かめられていません。心当たりがなければ拒否してください。
-      </p>
-    </section>
+    {#if request !== undefined}
+      <section class="card">
+        <h2>クライアントが接続を求めています</h2>
+        <p>
+          名前: <strong>{request.request.metadata?.name ?? "（名前なし）"}</strong>
+        </p>
+        {#if request.request.metadata?.url}
+          <p class="muted">サイト: {request.request.metadata.url}</p>
+        {/if}
+        <p class="muted">クライアントの鍵:</p>
+        <p class="keybox">{request.client}</p>
+        <p>
+          クライアントが求めている内容:
+          <strong>
+            {describeRequested(parseRequestedPermissions(request.request.requestedPermissions))}
+          </strong>
+        </p>
+        <p class="muted">
+          求めている内容は自己申告です。許可は、下で選んだものだけになります（初めは公開鍵を教えることだけ）。
+        </p>
+        <p class="muted">
+          名前やサイトはクライアントが自分で名乗った値で、確かめられていません。心当たりがなければ拒否してください。
+        </p>
+      </section>
+    {/if}
     {#if view.phase === "submitted"}
       <p role="status">判断を送っています…</p>
     {:else if view.phase === "accepted"}
       <p role="status">
         受け付けました。端末が処理を終えるまでお待ちください（処理の途中で確認し直しになることがあります）…
       </p>
-    {:else}
+    {:else if left > 0}
       {#key view.attempt}
         <PermissionEditor initial={MINIMAL_PERMISSIONS} submitLabel="承認する" onsubmit={allow} />
         <div class="actions">

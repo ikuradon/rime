@@ -2,6 +2,7 @@ import { describe, expect, test } from "vite-plus/test";
 import { accountId, jobId, request } from "./confirm-support.ts";
 import {
   confirmUrl,
+  confirmationTarget,
   parseAccountMessage,
   parseApprovalMessage,
   parseConfirmQuery,
@@ -23,6 +24,14 @@ describe("the notification URL", () => {
     expect(parseConfirmQuery(url.searchParams)).toEqual({ accountId, jobId, deadline: 2000 });
     expect(parseConfirmQuery(new URLSearchParams({ account: "x", job: jobId }))).toBeNull();
   });
+
+  test.each(["2000%EF%BB%BF", "2000%0A", "0x10", "2e3", "0", "9007199254740992"])(
+    "rejects a non-decimal or invalid deadline in a confirmation link (%s)",
+    (deadline) => {
+      const path = `/confirm?account=${accountId}&job=${jobId}&deadline=${deadline}`;
+      expect(confirmationTarget(path, "https://rime.example")).toBeNull();
+    },
+  );
 });
 
 describe("approval messages from the SW", () => {

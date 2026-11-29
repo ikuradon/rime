@@ -56,7 +56,9 @@ export function parseConfirmQuery(
 ): { accountId: string; jobId: string; deadline: number } | null {
   const accountId = query.get("account") ?? "";
   const jobId = query.get("job") ?? "";
-  const deadline = Number(query.get("deadline"));
+  const digits = query.get("deadline");
+  if (digits === null || /[^0-9]/u.test(digits)) return null;
+  const deadline = Number(digits);
   const hex32 = /^[0-9a-f]{64}$/u;
   return hex32.test(accountId) &&
     hex32.test(jobId) &&

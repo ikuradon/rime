@@ -157,6 +157,28 @@ it.each([false, true])(
   },
 );
 
+it.each([
+  [true, "landing"],
+  [false, "other"],
+] as const)(
+  "uses the protocol's deadline comparison when the fragment route does not reply (shared: %s)",
+  async (shared, chosen) => {
+    const other = origin + "/devices";
+    const landing = anchor.replace("deadline=2000", "deadline=2001");
+    const windows = { other, landing };
+    const env = clients([other, landing], landing, { shared });
+    try {
+      await openNotificationTarget(env.api, origin, { url: path }, undefined, {
+        shared,
+        currentRoute: unknownRoute,
+      });
+      expect(env.focused).toEqual([windows[chosen]]);
+    } finally {
+      env.stop();
+    }
+  },
+);
+
 it("opens a new window when no same-origin window exists", async () => {
   const env = clients(["https://other.example/"]);
   await openNotificationTarget(env.api, origin, { url: path });

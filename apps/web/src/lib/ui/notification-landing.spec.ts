@@ -58,6 +58,7 @@ it.each([
   ["/", hash.replace(job, job + "%E2%80%8B")],
   ["/settings", hash],
   ["/", hash.replace("deadline=2000", "deadline=NaN")],
+  ["/", hash + "%EF%BB%BF"],
 ])("clears a rejected notification fragment on %s without navigating", (path, anchor) => {
   history.replaceState({}, "", path + anchor);
   const navigate = vi.fn<(target: URL) => void>();

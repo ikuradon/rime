@@ -116,7 +116,8 @@ export async function openNotificationTarget(
     }
   };
   const sharedConfirmation = shared && target.pathname === CONFIRM_PATH;
-  const matches = (href: string): boolean => {
+  const matches = (href: string | null | undefined): boolean => {
+    if (href === null || href === undefined) return false;
     return href.split("#")[0] === target.href || (shared && sameSharedConfirmation(href, target));
   };
   const routes = sharedConfirmation
@@ -124,9 +125,9 @@ export async function openNotificationTarget(
     : local.map(({ url }) => url);
   const known = routes.findIndex(
     (href, index) =>
-      (href !== null && matches(href)) ||
+      matches(href) ||
       (local[index] !== undefined &&
-        confirmationFromFragment(new URL(local[index].url), origin)?.href === target.href),
+        matches(confirmationFromFragment(new URL(local[index].url), origin)?.href)),
   );
   const possible = local.findIndex(
     (client, index) => routes[index] === null && matches(client.url),

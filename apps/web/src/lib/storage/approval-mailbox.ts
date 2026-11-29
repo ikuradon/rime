@@ -10,6 +10,8 @@ import {
   type ApprovalMessage,
 } from "../ui/confirm-contract.ts";
 
+import type { SavedApproval } from "../ui/confirm-types.ts";
+
 export type ApprovalIds = { accountId: string; jobId: string };
 type Pending = Extract<ApprovalMessage, { type: "approval.pending" }>;
 type Decision = Extract<ApprovalMessage, { type: "approval.decide" }>;
@@ -21,6 +23,7 @@ interface Mail {
   answered: number;
   reply?: Reply;
   decision?: Decision;
+  acceptedPending?: Pending;
   device?: string;
   revision?: number;
 }
@@ -158,7 +161,47 @@ export class ApprovalMailbox {
     );
   }
 
-  async read(ids: ApprovalIds, ticket: number): Promise<Reply | null> {
+  read(ids: ApprovalIds, ticket: number): Promise<Reply | null> {
+    return this.readCurrent(ids, (mail) => {
+      const reply = parseApprovalMessage(mail.reply, ids);
+      return reply?.type === "approval.pending" && (mail.answered < ticket || mail.decision)
+        ? null
+        : reply;
+    });
+  }
+
+  readForPage(ids: ApprovalIds, ticket: number | undefined): Promise<Reply | SavedApproval | null> {
+    return this.readCurrent(ids, (mail) => {
+      const reply = parseApprovalMessage(mail.reply, ids);
+      if (reply?.type === "approval.pending") {
+        const saved = mail.decision;
+        if (saved === undefined)
+          return ticket !== undefined && mail.answered >= ticket ? reply : null;
+        return saved.type === "approval.decide" &&
+          saved.accountId === ids.accountId &&
+          saved.jobId === ids.jobId &&
+          saved.attempt === reply.attempt &&
+          parseApproval(saved.approval) !== null
+          ? { phase: "submitted", request: reply.request, attempt: reply.attempt }
+          : null;
+      }
+      if (reply?.type === "approval.accepted") {
+        const pending = parseApprovalMessage(mail.acceptedPending, ids);
+        return {
+          phase: "accepted",
+          attempt: reply.attempt,
+          ...(pending?.type === "approval.pending" &&
+            pending.attempt === reply.attempt && { request: pending.request }),
+        };
+      }
+      return reply;
+    });
+  }
+
+  private async readCurrent<T>(
+    ids: ApprovalIds,
+    select: (mail: Mail) => T | null,
+  ): Promise<T | null> {
     const signal = timeout();
     const ref = await observeCurrentDevice(
       this.db,
@@ -167,7 +210,7 @@ export class ApprovalMailbox {
       signal,
     );
     if (ref === undefined) return null;
-    return transact<Reply | null>(
+    return transact<T | null>(
       this.db,
       [...currentStores, storeName, STORES.permissionLog],
       "readonly",
@@ -185,10 +228,7 @@ export class ApprovalMailbox {
                 mail.expiresAt <= Date.now()
               )
                 return;
-              const reply = parseApprovalMessage(mail.reply, ids);
-              if (reply?.type === "approval.pending" && (mail.answered < ticket || mail.decision))
-                return;
-              done(reply);
+              done(select(mail));
             },
           );
         });
@@ -212,6 +252,7 @@ export class ApprovalMailbox {
           mail.reply = reply;
           mail.answered = mail.requested;
           delete mail.decision;
+          delete mail.acceptedPending;
           save();
         },
         signal,
@@ -285,6 +326,8 @@ export class ApprovalMailbox {
               mail.reply.attempt !== attempt)
           )
             return;
+          if (reply.type !== "approval.accepted") delete mail.acceptedPending;
+          else if (mail.reply?.type === "approval.pending") mail.acceptedPending = mail.reply;
           mail.reply = reply;
           delete mail.decision;
           save();

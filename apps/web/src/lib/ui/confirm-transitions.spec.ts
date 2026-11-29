@@ -194,6 +194,34 @@ describe("U10・U11・U12: deadline, late notices, leaving", () => {
   });
 });
 
+test("the deadline closes inputs and an earlier pending outcome cannot hide completion", async () => {
+  const clock = { now: 1999 };
+  const first = Promise.withResolvers<"open">();
+  const outcome = vi.fn<() => Promise<"open" | "completed">>(() => Promise.resolve("completed"));
+  outcome.mockReturnValueOnce(first.promise);
+  const { channel, controller } = setup({ now: () => clock.now, outcome });
+  try {
+    controller.start();
+    await vi.waitFor(() => {
+      expect(outcome).toHaveBeenCalledTimes(1);
+    });
+    clock.now = 2000;
+    await vi.waitFor(() => {
+      expect(phase(controller)).toBe("closed");
+    });
+    channel.emit(pending("late"));
+    controller.decide(allow);
+    expect(channel.count("approval.decide")).toBe(0);
+    first.resolve("open");
+    await vi.waitFor(() => {
+      expect(phase(controller)).toBe("done");
+    });
+    expect(outcome).toHaveBeenCalledTimes(2);
+  } finally {
+    controller.stop();
+  }
+});
+
 describe("U11・U12: late notices and leaving", () => {
   test("U11: after the end, late pending / released / accepted change nothing", () => {
     const { channel, controller } = setup();
