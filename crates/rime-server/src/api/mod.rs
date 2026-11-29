@@ -6,6 +6,7 @@ mod enrollment;
 mod error;
 mod jobs;
 mod pairings;
+mod push_probe;
 mod sessions;
 mod sync;
 
@@ -52,6 +53,7 @@ pub struct Api {
   kit_origin: Option<axum::http::HeaderValue>,
   push_destinations: PushDestinations,
   push_sender: Option<Arc<dyn PushSender>>,
+  notification_probe: bool,
   job_operations: jobs::JobOperations,
   job_relays: Option<Arc<JobRelays>>,
   pairing_sources: pairings::Sources,
@@ -109,6 +111,7 @@ impl Api {
       kit_origin: None,
       push_destinations: PushDestinations::default(),
       push_sender: None,
+      notification_probe: false,
       job_operations: jobs::JobOperations::default(),
       job_relays: None,
       pairing_sources: pairings::Sources::default(),
@@ -145,6 +148,13 @@ impl Api {
     self
   }
 
+  /// Exposes the development-only test push scheduler when explicitly enabled.
+  #[must_use]
+  pub fn with_notification_probe(mut self, enabled: bool) -> Self {
+    self.notification_probe = enabled;
+    self
+  }
+
   /// Allows API requests from the configured recovery-kit origin.
   ///
   /// # Errors
@@ -167,7 +177,10 @@ impl Api {
           .fallback(fallback)
           .with_state(self.clone()),
       )
-      .layer(middleware::from_fn_with_state(self.store, restore_gate))
+      .layer(middleware::from_fn_with_state(
+        (self.store, self.notification_probe),
+        restore_gate,
+      ))
       .layer(middleware::from_fn_with_state(
         Arc::new(pairings::Guard::new(self.pairing_sources)),
         pairings::guard,
@@ -195,10 +208,13 @@ async fn fallback(State(api): State<Api>, request: Request) -> Failure {
 }
 
 async fn restore_gate(
-  State(store): State<Store>,
+  State((store, notification_probe)): State<(Store, bool)>,
   request: Request,
   next: Next,
 ) -> Result<Response, Failure> {
+  if !notification_probe && request.uri().path() == push_probe::PATH {
+    return Err(ErrorCode::NotFound.into());
+  }
   let public =
     request.method() == Method::GET && matches!(request.uri().path(), "/healthz" | "/v1/server");
   if !public
@@ -262,6 +278,9 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   .await?;
   if pairings::path(target) {
     return pairings::handle(&api, key, header.ts, &parts, target, &body).await;
+  }
+  if target == push_probe::PATH {
+    return push_probe::handle(&api, key, &parts.method, &body, now).await;
   }
 
   if parts.method == Method::POST && target == "/v1/accounts" {

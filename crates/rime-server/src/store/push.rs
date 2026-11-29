@@ -11,6 +11,11 @@ const RETENTION: u64 = 24 * 3600;
 const RETRY: u64 = 30;
 const BATCH: u32 = 16;
 
+pub(crate) enum PushGuard {
+  Job(Id, bool),
+  Probe(String),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PushDelivery {
   // For a revocation the device key identifies the source; for account-wide
@@ -80,6 +85,9 @@ impl PushDelivery {
           params![self.account, self.source],
         )?;
       }
+      "probe" => {
+        tx.execute("DELETE FROM push_probes WHERE source = ?1", [self.source])?;
+      }
       _ => anyhow::bail!("invalid push source"),
     }
     Ok(())
@@ -111,7 +119,7 @@ impl Store {
     key: Id,
     version: u64,
     active_only: bool,
-    job: Option<(Id, bool)>,
+    guard: Option<PushGuard>,
     clock: std::sync::Arc<dyn super::Clock>,
     start: impl FnOnce(u64) -> Option<T> + Send + 'static,
   ) -> Result<Option<T>> {
@@ -122,14 +130,24 @@ impl Store {
           return Ok(None);
         };
         ensure!(current == version, "push subscription changed before POST");
-        if let Some((job, approval)) = job
-          && !db.check_job_push(job, key, version, approval, now)?
-        {
+        let ready = match &guard {
+          Some(PushGuard::Job(job, approval)) => {
+            db.check_job_push(*job, key, version, *approval, now)?
+          }
+          Some(PushGuard::Probe(id)) => db.main.query_row(
+            "SELECT EXISTS (SELECT 1 FROM push_probes
+             WHERE device_key = ?1 AND reservation_id = ?2)",
+            params![key, id],
+            |row| row.get(0),
+          )?,
+          None => true,
+        };
+        if !ready {
           return Ok(None);
         }
         let started = start(now);
-        if let (Some(_), Some((job, _)), Some(metrics)) =
-          (&started, job, crate::observability::metrics())
+        if let (Some(_), Some(PushGuard::Job(job, _)), Some(metrics)) =
+          (&started, guard, crate::observability::metrics())
         {
           metrics.push_started(job, std::time::Instant::now());
         }
@@ -152,14 +170,14 @@ impl Store {
       .await
   }
 
-  pub(crate) async fn due_push(&self, now: u64) -> Result<Vec<PushDelivery>> {
-    self.run(move |db| db.due_push(now)).await
+  pub(crate) async fn due_push(&self, now: u64, probes: bool) -> Result<Vec<PushDelivery>> {
+    self.run(move |db| db.due_push(now, probes)).await
   }
 
   pub(crate) async fn push_payload(
     &self,
     delivery: PushDelivery,
-  ) -> Result<(PushTarget, PushMessage)> {
+  ) -> Result<Option<(PushTarget, PushMessage)>> {
     self
       .run(move |db| {
         ensure!(!db.in_safe_mode(), "push unavailable during restore");
@@ -174,7 +192,7 @@ impl Store {
               |row| row.get(0),
             )?;
             let bytes = secrets::get(&db.main, &db.keys, &delivery.device, REVOKE_PUSH)?;
-            Ok((
+            Ok(Some((
               PushTarget::Snapshot {
                 device_key: device.clone(),
                 subscription_version: version,
@@ -184,14 +202,14 @@ impl Store {
                 account_id: account,
                 device_key: device,
               },
-            ))
+            )))
           }
-          "devices" => Ok((
+          "devices" => Ok(Some((
             target,
             PushMessage::DevicesChanged {
               account_id: account,
             },
-          )),
+          ))),
           "sync" => {
             ensure!(
               !db.scopes_closed(&[Scope {
@@ -205,7 +223,27 @@ impl Store {
               params![delivery.account, delivery.source],
               |row| row.get(0),
             )?;
-            Ok((target, serde_json::from_slice(&message)?))
+            Ok(Some((target, serde_json::from_slice(&message)?)))
+          }
+          "probe" => {
+            let row = db
+              .main
+              .query_row(
+                "SELECT reservation_id, variant FROM push_probes WHERE source = ?1",
+                [delivery.source],
+                |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+              )
+              .optional()?;
+            let Some((reservation_id, variant)) = row else {
+              return Ok(None);
+            };
+            Ok(Some((
+              target,
+              PushMessage::NotificationProbe {
+                reservation_id,
+                variant: serde_json::from_str(&variant)?,
+              },
+            )))
           }
           _ => anyhow::bail!("invalid push source"),
         }
@@ -240,7 +278,12 @@ pub(super) fn subscription_version(main: &Connection, key: &Id) -> Result<Option
 }
 
 impl Database {
-  fn eligible_push_version(&self, key: &Id, now: u64, active_only: bool) -> Result<Option<u64>> {
+  pub(super) fn eligible_push_version(
+    &self,
+    key: &Id,
+    now: u64,
+    active_only: bool,
+  ) -> Result<Option<u64>> {
     ensure!(!self.in_safe_mode(), "push unavailable during restore");
     let device = self.device(key, now)?;
     if matches!(device, Device::Revoked | Device::Unknown)
@@ -280,16 +323,20 @@ impl Database {
     )
   }
 
-  fn due_push(&mut self, now: u64) -> Result<Vec<PushDelivery>> {
+  fn due_push(&mut self, now: u64, probes: bool) -> Result<Vec<PushDelivery>> {
     if self.in_safe_mode() {
       return Ok(Vec::new());
     }
     let tx = self.main.transaction()?;
     seed_deliveries(&tx, now)?;
-    let due = tx.prepare(
-      "SELECT kind, account_id, source, device_key, expires_at FROM push_deliveries
-       WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at, kind, account_id, source, device_key LIMIT ?2",
-    )?.query_map(params![now, BATCH], PushDelivery::read)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let due = tx
+      .prepare(
+        "SELECT kind, account_id, source, device_key, expires_at FROM push_deliveries
+       WHERE next_attempt_at <= ?1 AND (?3 OR kind <> 'probe' OR expires_at <= ?1)
+       ORDER BY next_attempt_at, kind, account_id, source, device_key LIMIT ?2",
+      )?
+      .query_map(params![now, BATCH, probes], PushDelivery::read)?
+      .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut pending = Vec::new();
     for delivery in due {
       if delivery.expires <= now {

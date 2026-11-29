@@ -18,7 +18,9 @@ function count(value: unknown): value is number {
  * 復号済みの Web Push の本文を PushMessage に作り直す。形が違うものは null（SW は無視する）。
  * push は起こすための目印だけで、ここで取り出す値も ID と数だけ。
  */
-export function parsePushMessage(data: unknown): PushMessage | null {
+export type OperationalPush = Exclude<PushMessage, { type: "notification_probe" }>;
+
+export function parsePushMessage(data: unknown): OperationalPush | null {
   if (!record(data)) return null;
   switch (data["type"]) {
     case "job":

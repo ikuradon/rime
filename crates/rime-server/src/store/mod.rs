@@ -6,12 +6,13 @@ mod enrollments;
 pub mod jobs;
 pub(crate) mod pairings;
 mod push;
+mod push_probe;
 mod recovery;
 mod secrets;
 pub(crate) mod sessions;
 mod sync;
 
-pub(crate) use push::PushDelivery;
+pub(crate) use push::{PushDelivery, PushGuard};
 pub(crate) use sync::SyncRequest;
 
 use std::{
@@ -288,6 +289,7 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (501, include_str!("migrations/0501-main.sql")),
   (600, include_str!("migrations/0600-main.sql")),
   (602, include_str!("migrations/0602-main.sql")),
+  (603, include_str!("migrations/0603-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),

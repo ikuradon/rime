@@ -1,5 +1,170 @@
+import { PUSH_PROBE_VARIANTS, type PushMessage, type PushProbeVariant } from "@rime/api-types";
+import type { Diagnostic, WorkerDiagnostics } from "./diagnostics.ts";
+
 export const probePath = "/diagnostics?tap=1";
 
 export function probeTarget(url: unknown, origin: string): URL | null {
   return url === probePath ? new URL(probePath, origin) : null;
+}
+
+type Probe = Extract<PushMessage, { type: "notification_probe" }>;
+type ProbeTrace = (event: Diagnostic["event"], count?: number) => void;
+type ProbeRegistration = Pick<ServiceWorkerRegistration, "showNotification"> & {
+  getNotifications(): Promise<readonly Pick<Notification, "title" | "close">[]>;
+};
+type ProbeOptions = NotificationOptions & { navigate?: string; renotify?: boolean };
+type Step =
+  | { show: (probe: Probe, origin: string) => ProbeOptions | null }
+  | { delay: number }
+  | { close: true };
+
+const baseline = { show: () => null };
+const replacement = { show: (probe: Probe) => ({ tag: `rime-probe:${probe.reservation_id}` }) };
+const approval = {
+  show: (probe: Probe) => ({
+    body: "試験",
+    tag: `rime-probe:${probe.reservation_id}`,
+    requireInteraction: true,
+    renotify: false,
+    data: { url: probePath, approvalFence: 1, instance: probe.reservation_id, shownAt: Date.now() },
+  }),
+};
+const navigable = {
+  show: (probe: Probe, origin: string) => ({ navigate: probeNavigation(probe, origin) }),
+};
+
+const probeVariants: Record<PushProbeVariant, readonly Step[]> = {
+  v0: [baseline],
+  v1: [{ show: () => ({ requireInteraction: true }) }],
+  v2: [replacement, replacement],
+  v3: [baseline, { close: true }, replacement],
+  v4: [approval],
+  v5_1: [{ delay: 1000 }, baseline],
+  v5_3: [{ delay: 3000 }, baseline],
+  v5_5: [{ delay: 5000 }, baseline],
+  v6: [navigable],
+  v7: [navigable],
+  v8: [approval],
+};
+
+const titlePrefix = "Rime 試験通知";
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+export function parseProbe(data: unknown): Probe | null {
+  if (
+    data === null ||
+    typeof data !== "object" ||
+    !("type" in data) ||
+    data.type !== "notification_probe" ||
+    !("variant" in data) ||
+    !("reservation_id" in data) ||
+    typeof data.reservation_id !== "string" ||
+    !uuid.test(data.reservation_id)
+  )
+    return null;
+  const variant = PUSH_PROBE_VARIANTS.find((entry) => entry === data.variant);
+  return variant === undefined
+    ? null
+    : { type: "notification_probe", variant, reservation_id: data.reservation_id };
+}
+
+export function probeFromTitle(title: unknown): Probe | null {
+  if (typeof title !== "string") return null;
+  const [prefix, variant, reservation_id, extra] = title.split(" / ");
+  return prefix === titlePrefix && extra === undefined
+    ? parseProbe({ type: "notification_probe", variant, reservation_id })
+    : null;
+}
+
+export function probeNavigation(probe: Probe, origin: string): string {
+  return new URL(`${probePath}&variant=${probe.variant}&probe=${probe.reservation_id}`, origin)
+    .href;
+}
+
+export function declarativeProbe(notification: unknown, origin: string): Probe | null {
+  if (
+    notification === null ||
+    typeof notification !== "object" ||
+    !("title" in notification) ||
+    !("navigate" in notification)
+  )
+    return null;
+  const probe = probeFromTitle(notification.title);
+  return probe?.variant === "v7" && notification.navigate === probeNavigation(probe, origin)
+    ? probe
+    : null;
+}
+
+export function declarativeProbePayload(payload: unknown, origin: string): Probe | null {
+  return payload !== null &&
+    typeof payload === "object" &&
+    "web_push" in payload &&
+    payload.web_push === 8030 &&
+    "mutable" in payload &&
+    payload.mutable === true &&
+    "notification" in payload
+    ? declarativeProbe(payload.notification, origin)
+    : null;
+}
+
+export function probeTrace(diagnostics: WorkerDiagnostics, probe: Probe): ProbeTrace {
+  return (event, count) => {
+    diagnostics.local(event, {
+      attempt: probe.reservation_id,
+      probeVariant: probe.variant,
+      ...(count === undefined ? {} : { count }),
+    });
+  };
+}
+
+async function closeProbe(registration: ProbeRegistration, title: string, trace: ProbeTrace) {
+  try {
+    const previous = (await registration.getNotifications()).find(
+      (notification) => notification.title === title,
+    );
+    previous?.close();
+    trace(previous === undefined ? "probe-close-missing" : "probe-close");
+  } catch {
+    trace("probe-close-failed");
+  }
+}
+
+async function showProbe(
+  registration: ProbeRegistration,
+  title: string,
+  options: ProbeOptions | null,
+  trace: ProbeTrace,
+) {
+  trace("probe-showing");
+  try {
+    await (options === null
+      ? registration.showNotification(title)
+      : registration.showNotification(title, options));
+    trace("probe-shown");
+  } catch {
+    trace("probe-show-failed");
+  }
+}
+
+export async function runProbe(
+  registration: ProbeRegistration,
+  probe: Probe,
+  origin: string,
+  trace: ProbeTrace,
+): Promise<void> {
+  // The title keeps correlation across SW restarts without introducing data or a tag in V0.
+  const title = `${titlePrefix} / ${probe.variant} / ${probe.reservation_id}`;
+  // oxlint-disable eslint/no-await-in-loop -- The experiment measures ordered display operations.
+  for (const step of probeVariants[probe.variant]) {
+    if ("delay" in step) {
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, step.delay);
+      });
+    } else if ("close" in step) {
+      await closeProbe(registration, title, trace);
+    } else {
+      await showProbe(registration, title, step.show(probe, origin), trace);
+    }
+  }
+  // oxlint-enable eslint/no-await-in-loop
 }

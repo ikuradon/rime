@@ -1,32 +1,57 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
+  import { replaceState } from "$app/navigation";
+  import { resolve } from "$app/paths";
   import { page } from "$app/state";
+  import {
+    PUSH_PROBE_VARIANTS,
+    type PushProbeReservation,
+    type PushProbeStatus,
+    type PutPushProbe,
+  } from "@rime/api-types";
+  import { ApiFailure, type ApiClient } from "../../lib/api/index.ts";
   import { Connection } from "../../lib/storage/connection.ts";
+  import { app } from "../../lib/ui/app.svelte.ts";
   import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
-  import { probePath } from "../../lib/worker/notification-probe.ts";
+  import { parseProbe, probeTrace, runProbe } from "../../lib/worker/notification-probe.ts";
 
   let { refresh }: { refresh: () => Promise<void> } = $props();
   const db = new Connection();
   const diagnostics = new WorkerDiagnostics(db);
   let showing = $state(false);
+  let busy = $state(false);
+  let delay = $state<PutPushProbe["delay_minutes"]>(0);
+  let variant = $state<PutPushProbe["variant"]>("v0");
+  let reservation = $state<PushProbeReservation>();
+  let status = $state("");
   const arrived = $derived(page.url.searchParams.get("tap") === "1");
+  const canShowFromPage = $derived(["v0", "v1", "v2", "v3", "v4", "v8"].includes(variant));
+  const path = "/v1/devices/self/push/probe";
+  const delays = [0, 1, 5, 15] as const;
+  const variants = ["v6", "v7", "v8", ...PUSH_PROBE_VARIANTS.filter((v) => v < "v6")] as const;
+
+  function label(value: PutPushProbe["variant"]): string {
+    const [name, seconds] = value.split("_");
+    return seconds === undefined ? value.toUpperCase() : `${name?.toUpperCase()}（${seconds} 秒）`;
+  }
 
   async function showProbe(): Promise<void> {
     if (showing) return;
     showing = true;
+    const probe = {
+      type: "notification_probe",
+      variant,
+      reservation_id: crypto.randomUUID(),
+    } as const;
+    const trace = probeTrace(diagnostics, probe);
     try {
       if (Notification.permission === "default") await Notification.requestPermission();
       const registration = await navigator.serviceWorker.getRegistration("/");
       if (registration?.active === null || registration?.active === undefined)
         throw new Error("inactive");
-      await registration.showNotification("Rime 通知テスト", {
-        body: "タップすると通知の診断を開きます。",
-        tag: "rime-diagnostics-probe",
-        data: { url: probePath },
-      });
-      diagnostics.local("probe-shown");
+      await runProbe(registration, probe, location.origin, trace);
     } catch {
-      diagnostics.local("probe-show-failed");
+      trace("probe-show-failed");
     } finally {
       await diagnostics.flush();
       await refresh();
@@ -34,20 +59,154 @@
     }
   }
 
+  async function change(action: (api: ApiClient) => Promise<void>): Promise<void> {
+    const api = app.account?.api;
+    if (api === undefined || busy) return;
+    busy = true;
+    status = "";
+    try {
+      await action(api.withRequestTimeout(5000));
+    } catch (error) {
+      status =
+        error instanceof ApiFailure && error.code === "not_found"
+          ? "このサーバーでは試験通知の予約を利用できません。"
+          : error instanceof ApiFailure && error.code === "conflict"
+            ? "この端末でプッシュ通知を有効にしてください。"
+            : "試験通知の予約を確認または変更できませんでした。";
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function update(): Promise<void> {
+    await change(async (api) => {
+      ({ reservation } = await api.request<PushProbeStatus>("GET", path));
+    });
+  }
+
+  async function schedule(): Promise<void> {
+    await change(async (api) => {
+      const request = { variant, delay_minutes: delay } satisfies PutPushProbe;
+      const pending = await api.request<PushProbeReservation>("PUT", path, request);
+      reservation = pending;
+      diagnostics.local("probe-reserved", {
+        attempt: pending.reservation_id,
+        probeVariant: pending.variant,
+        at: pending.reserved_at * 1000,
+      });
+      await diagnostics.flush();
+      await refresh();
+    });
+  }
+
+  async function cancel(): Promise<void> {
+    await change(async (api) => {
+      await api.request("DELETE", path);
+      reservation = undefined;
+      status = "予約を取り消しました。";
+    });
+  }
+
+  function active(): void {
+    void refresh();
+    void update();
+  }
+
+  async function landed(href: string): Promise<void> {
+    const url = new URL(href);
+    const probe = parseProbe({
+      type: "notification_probe",
+      variant: url.searchParams.get("variant"),
+      reservation_id: url.searchParams.get("probe"),
+    });
+    if (probe?.variant === "v6" || probe?.variant === "v7") {
+      probeTrace(diagnostics, probe)("probe-landed");
+      await diagnostics.flush();
+      if (page.url.href === href) {
+        url.searchParams.delete("variant");
+        url.searchParams.delete("probe");
+        replaceState(resolve(`/diagnostics?${url.searchParams.toString()}${url.hash}`), page.state);
+      }
+    }
+    active();
+  }
+
+  function visible(): void {
+    if (document.visibilityState === "visible") active();
+  }
+
   onMount(() => {
-    window.addEventListener("pageshow", refresh);
+    window.addEventListener("pageshow", active);
+    document.addEventListener("visibilitychange", visible);
     return () => {
-      window.removeEventListener("pageshow", refresh);
+      window.removeEventListener("pageshow", active);
+      document.removeEventListener("visibilitychange", visible);
       db.close();
     };
   });
 
   $effect(() => {
-    if (arrived) void refresh();
+    if (arrived) {
+      const href = page.url.href;
+      untrack(() => {
+        void landed(href);
+      });
+    }
+  });
+
+  $effect(() => {
+    if (app.account !== undefined) {
+      untrack(() => {
+        void update();
+      });
+    }
   });
 </script>
 
-<button type="button" onclick={showProbe} disabled={showing}>試験通知を出す</button>
+<label>
+  変種
+  <select bind:value={variant}>
+    {#each variants as option (option)}
+      <option value={option}>{label(option)}</option>
+    {/each}
+  </select>
+</label>
+<button type="button" onclick={showProbe} disabled={showing || !canShowFromPage}>
+  試験通知を出す
+</button>
+<div>
+  <label>
+    送信までの時間
+    <select bind:value={delay}>
+      {#each delays as minutes (minutes)}
+        <option value={minutes}>{minutes} 分</option>
+      {/each}
+    </select>
+  </label>
+  <button type="button" onclick={schedule} disabled={busy || app.account === undefined}>
+    {delay} 分後に試験通知を送る
+  </button>
+  <button type="button" onclick={cancel} disabled={busy || reservation === undefined}>
+    予約を取り消す
+  </button>
+  <button type="button" onclick={update} disabled={busy || app.account === undefined}>
+    予約状況を更新
+  </button>
+  <p role="status">
+    {#if status}
+      {status}
+    {:else if app.account === undefined}
+      予約には登録済みの端末が必要です。
+    {:else if reservation !== undefined}
+      予約中 {reservation.variant.toUpperCase()}
+      {reservation.reservation_id}<br />
+      予約時刻 {new Date(reservation.reserved_at * 1000).toISOString()}<br />
+      送信予定 {new Date(reservation.send_at * 1000).toISOString()}
+    {:else}
+      配送待ちの予約はありません。
+    {/if}
+  </p>
+</div>
 {#if arrived}
   <p role="status">試験通知から開きました。</p>
 {/if}

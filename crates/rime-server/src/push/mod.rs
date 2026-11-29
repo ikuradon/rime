@@ -19,7 +19,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::join_all;
-use rime_api::{Hex32, PushMessage, WebPushSubscription};
+use rime_api::{Hex32, PushMessage, PushProbeVariant, WebPushSubscription};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
@@ -27,7 +27,7 @@ use tokio::time::Instant;
 use crate::{
   observability::{ErrorType, report},
   ports::{PushOutcome, PushSender, PushTarget},
-  store::{Clock, Id, PushDelivery, Store, jobs::ApprovalPush},
+  store::{Clock, Id, PushDelivery, PushGuard, Store, jobs::ApprovalPush},
 };
 
 use self::{destination::DestinationError, http::Http, vapid::Vapid};
@@ -47,6 +47,7 @@ struct Inner {
   store: Store,
   clock: Arc<dyn Clock>,
   vapid: Vapid,
+  origin: String,
   destinations: PushDestinations,
   http: Http,
   connections: Semaphore,
@@ -127,6 +128,7 @@ impl WebPush {
       store,
       clock,
       vapid,
+      origin: origin.into(),
       destinations,
       http,
       connections: Semaphore::new(32),
@@ -135,13 +137,13 @@ impl WebPush {
   }
 
   /// Starts delivery immediately and checks for work at regular intervals.
-  pub async fn maintain(&self) {
+  pub async fn maintain(&self, notification_probe: bool) {
     let mut interval = tokio::time::interval(QUEUE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_warning: Option<Instant> = None;
     loop {
       interval.tick().await;
-      if self.drain_once().await.is_err() {
+      if self.drain_once(notification_probe).await.is_err() {
         report(ErrorType::PushDelivery);
         if last_warning.is_none_or(|last| last.elapsed() >= WARNING_INTERVAL) {
           tracing::warn!("Web Push queue could not complete");
@@ -151,8 +153,12 @@ impl WebPush {
     }
   }
 
-  async fn drain_once(&self) -> Result<()> {
-    let due = self.0.store.due_push(self.0.clock.now()).await?;
+  async fn drain_once(&self, notification_probe: bool) -> Result<()> {
+    let due = self
+      .0
+      .store
+      .due_push(self.0.clock.now(), notification_probe)
+      .await?;
     let approvals = self.0.store.due_approval_pushes(self.0.clock.now()).await?;
     let (notifications, approvals) = tokio::join!(
       join_all(
@@ -191,7 +197,9 @@ impl WebPush {
   }
 
   async fn deliver_queued(&self, work: PushDelivery) -> Result<()> {
-    let (target, message) = self.0.store.push_payload(work.clone()).await?;
+    let Some((target, message)) = self.0.store.push_payload(work.clone()).await? else {
+      return Ok(());
+    };
     if self.attempt(target, &message, Some(work.expires())).await != Delivery::Retry {
       self.0.store.finish_push(work).await?;
     }
@@ -212,7 +220,7 @@ impl WebPush {
     target: PushTarget,
     message: &PushMessage,
     expires: Option<u64>,
-    approval_version: Option<u64>,
+    expected_version: Option<u64>,
   ) -> Delivery {
     let (device, version, subscription, active_only) = match target {
       PushTarget::Device(key) => {
@@ -243,7 +251,7 @@ impl WebPush {
         None,
       ),
     };
-    if approval_version.is_some_and(|expected| expected != version) {
+    if expected_version.is_some_and(|expected| expected != version) {
       return Delivery::Failed;
     }
 
@@ -255,7 +263,7 @@ impl WebPush {
         message,
         expires,
         active_only.map(|active_only| (device, active_only)),
-        approval_version.is_some(),
+        expected_version.is_some(),
       ),
     )
     .await
@@ -323,8 +331,11 @@ impl WebPush {
     let start = async |post: http::Post| {
       let enqueue = move |now| post.start(now, deadline);
       if let Some((device, active_only)) = live_device {
-        let job = match message {
-          PushMessage::Job { job_id, .. } => Some((job_id.to_bytes(), approval)),
+        let guard = match message {
+          PushMessage::Job { job_id, .. } => Some(PushGuard::Job(job_id.to_bytes(), approval)),
+          PushMessage::NotificationProbe { reservation_id, .. } => {
+            Some(PushGuard::Probe(reservation_id.clone()))
+          }
           _ => None,
         };
         self
@@ -334,7 +345,7 @@ impl WebPush {
             device,
             version,
             active_only,
-            job,
+            guard,
             self.0.clock.clone(),
             enqueue,
           )
@@ -393,10 +404,23 @@ impl Inner {
     if let Some(topic) = headers.topic {
       request = request.header("topic", topic);
     }
-    Ok(request.body(Body::from(crypto::encrypt(
-      keys,
-      &serde_json::to_vec(message)?,
-    )?))?)
+    let payload = match message {
+      PushMessage::NotificationProbe {
+        variant: PushProbeVariant::V7,
+        reservation_id,
+      } => serde_json::to_vec(&serde_json::json!({
+        "web_push": 8030,
+        "notification": {
+          "title": format!("Rime 試験通知 / v7 / {reservation_id}"),
+          "navigate": format!("{}/diagnostics?tap=1&variant=v7&probe={reservation_id}", self.origin),
+            // Older WebKit also requires the flag inside the notification (296770).
+            "mutable": true,
+        },
+        "mutable": true
+      }))?,
+      _ => serde_json::to_vec(message)?,
+    };
+    Ok(request.body(Body::from(crypto::encrypt(keys, &payload)?))?)
   }
 }
 
@@ -432,6 +456,7 @@ impl DeliveryHeaders {
         )
       }
       PushMessage::Enrollment { .. } => (300, "normal", None),
+      PushMessage::NotificationProbe { .. } => (300, "high", None),
       PushMessage::DevicesChanged { .. } | PushMessage::Sync { .. } => (3600, "normal", None),
       PushMessage::Revoked { .. } => (24 * 3600, "high", None),
     };

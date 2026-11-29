@@ -1,3 +1,4 @@
+import { PUSH_PROBE_VARIANTS, type PushProbeVariant } from "@rime/api-types";
 import { onSuccess, transact, write, type DbSource } from "./db.ts";
 import { STORES } from "./schema.ts";
 
@@ -74,13 +75,28 @@ const localEvents = [
   "click-page-received",
   "click-page-ignored",
 ] as const;
-export type LocalEvent = (typeof localEvents)[number] | "probe-shown" | "probe-show-failed";
+const probeEvents = [
+  "probe-reserved",
+  "probe-received",
+  "probe-declarative-native",
+  "probe-declarative-json",
+  "probe-declarative-fallback",
+  "probe-showing",
+  "probe-shown",
+  "probe-show-failed",
+  "probe-close",
+  "probe-close-missing",
+  "probe-close-failed",
+  "probe-landed",
+] as const;
+export type LocalEvent = (typeof localEvents)[number] | (typeof probeEvents)[number];
 export type Diagnostic = {
   at: number;
   event: WorkerEvent | LocalEvent;
   attempt: string;
   job?: string;
   count?: number;
+  probeVariant?: PushProbeVariant;
 };
 export const DIAGNOSTIC_LIMIT = 128;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -100,13 +116,18 @@ export class WorkerDiagnostics {
   /** Local only. Never copy arbitrary data, URLs or exception text into the ring. */
   local(
     event: Diagnostic["event"],
-    details: { attempt?: string; job?: string; count?: number; at?: number } = {},
+    details: {
+      attempt?: string;
+      job?: string;
+      count?: number;
+      at?: number;
+      probeVariant?: PushProbeVariant;
+    } = {},
   ): void {
     const { attempt = crypto.randomUUID(), at = Date.now(), job, count } = details;
-    const probeEvent =
-      RIME_NOTIFICATION_PROBE && (event === "probe-shown" || event === "probe-show-failed");
+    const probeEvent = RIME_NOTIFICATION_PROBE && probeEvents.some((allowed) => allowed === event);
     if (
-      (!probeEvent && !knownEvents.has(event)) ||
+      (!knownEvents.has(event) && !probeEvent) ||
       typeof attempt !== "string" ||
       !uuid.test(attempt)
     )
@@ -117,6 +138,11 @@ export class WorkerDiagnostics {
       attempt,
       ...(job !== undefined && /^[0-9a-f]{64}$/u.test(job) && { job }),
       ...(count !== undefined && Number.isSafeInteger(count) && { count }),
+      ...(RIME_NOTIFICATION_PROBE &&
+        details.probeVariant !== undefined &&
+        PUSH_PROBE_VARIANTS.includes(details.probeVariant) && {
+          probeVariant: details.probeVariant,
+        }),
     });
   }
 

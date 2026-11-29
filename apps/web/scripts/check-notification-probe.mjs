@@ -1,16 +1,17 @@
-/* oxlint-disable typescript/no-unsafe-argument, typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-member-access, typescript/strict-boolean-expressions -- apps/web に Node の型がないビルド後の検査スクリプト */
+/* oxlint-disable typescript/no-unsafe-argument, typescript/no-unsafe-assignment, typescript/no-unsafe-call, typescript/no-unsafe-member-access, typescript/no-unsafe-return, typescript/strict-boolean-expressions -- apps/web に Node の型がないビルド後の検査スクリプト */
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const out = new URL("../build/", import.meta.url).pathname;
 const enabled = process.env.VITE_RIME_NOTIFICATION_PROBE === "1";
 const target = "/diagnostics?tap=1";
+const declarativeFallback = "probe-declarative-fallback";
 const labels = [
   "試験通知を出す",
   "試験通知から開きました",
-  "Rime 通知テスト",
-  "タップすると通知の診断を開きます",
-  "rime-diagnostics-probe",
+  "Rime 試験通知",
+  "分後に試験通知を送る",
+  "/v1/devices/self/push/probe",
   "probe-shown",
   "probe-show-failed",
 ];
@@ -28,10 +29,31 @@ if (enabled) {
     if (!browser.some(([, body]) => body.includes(marker)))
       throw new Error(`check-notification-probe: probe page is missing ${marker}`);
   }
-  if (!worker.includes(target))
-    throw new Error("check-notification-probe: the worker has no probe destination");
+  for (const marker of [
+    target,
+    "notification_probe",
+    "probe-received",
+    "probe-showing",
+    declarativeFallback,
+  ]) {
+    if (!worker.includes(marker))
+      throw new Error(`check-notification-probe: worker is missing ${marker}`);
+  }
 } else {
-  const markers = [...labels, target, "NotificationProbe"];
+  const markers = [
+    ...labels,
+    target,
+    "NotificationProbe",
+    "notification_probe",
+    "probeVariant",
+    "probe-reserved",
+    "probe-received",
+    "probe-showing",
+    "probe-declarative-native",
+    declarativeFallback,
+    "probe-close",
+    "probe-landed",
+  ];
   for (const [path, body] of contents) {
     const marker = markers.find((value) => body.includes(value));
     if (marker !== undefined)

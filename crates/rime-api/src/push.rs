@@ -38,10 +38,87 @@ pub struct PutPushSubscription {
   pub subscription: WebPushSubscription,
 }
 
+/// Experiment selected by the development-only notification scheduler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PushProbeVariant {
+  /// Display directly from the push event, with no notification options.
+  V0,
+  /// Request an interactive notification.
+  V1,
+  /// Display twice using the same tag.
+  V2,
+  /// Close the first notification and display another.
+  V3,
+  /// Display using the approval notification options.
+  V4,
+  /// Wait one second before displaying.
+  #[serde(rename = "v5_1")]
+  V5One,
+  /// Wait three seconds before displaying.
+  #[serde(rename = "v5_3")]
+  V5Three,
+  /// Wait five seconds before displaying.
+  #[serde(rename = "v5_5")]
+  V5Five,
+  /// Set the notification's default navigation URL.
+  V6,
+  /// Deliver a mutable declarative push.
+  V7,
+  /// Compare the approval options between push and page.
+  V8,
+}
+
+/// `PUT /v1/devices/self/push/probe`: replace this device's test reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutPushProbe {
+  /// Delay in minutes. The server accepts only 0, 1, 5 and 15.
+  pub delay_minutes: u8,
+  /// Notification experiment to run.
+  pub variant: PushProbeVariant,
+}
+
+/// Pending reservation, returned by the development-only GET and PUT route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushProbeReservation {
+  /// Opaque UUID v4 used to correlate the local diagnostic records.
+  pub reservation_id: String,
+  /// Notification experiment to run.
+  pub variant: PushProbeVariant,
+  /// When the reservation was made.
+  pub reserved_at: u64,
+  /// Earliest delivery time.
+  pub send_at: u64,
+  /// Latest delivery time, exclusive.
+  pub expires_at: u64,
+}
+
+/// `GET /v1/devices/self/push/probe`. An empty object means no pending reservation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushProbeStatus {
+  /// The current reservation, if present.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::encoding::no_null"
+  )]
+  pub reservation: Option<PushProbeReservation>,
+}
+
 /// Payload of a Web Push message (JSON, encrypted by RFC 8291).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PushMessage {
+  /// A development-only notification experiment. Contains no job or account data.
+  NotificationProbe {
+    /// The scheduled experiment.
+    variant: PushProbeVariant,
+    /// The reservation's opaque UUID v4.
+    reservation_id: String,
+  },
   /// A NIP-46 request is waiting: claim it.
   Job {
     /// The job.

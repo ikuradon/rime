@@ -91,6 +91,8 @@ async fn serve(scrub: bool) -> anyhow::Result<()> {
     let store = open_store(job_protocol)?;
     let clock = Arc::new(SystemClock);
     let destinations = PushDestinations::from_env()?;
+    let notification_probe =
+      std::env::var("RIME_NOTIFICATION_PROBE").is_ok_and(|value| value == "1");
     let vapid_path = vapid_key_path()?;
     let push = WebPush::new(
       store.clone(),
@@ -109,6 +111,7 @@ async fn serve(scrub: bool) -> anyhow::Result<()> {
       relay_url.clone(),
     )?
     .with_push(destinations, Some(Arc::new(push.clone())))
+    .with_notification_probe(notification_probe)
     .with_pairing_proxy_config(&config.relay);
     let api = match std::env::var(KIT_ORIGIN_ENV) {
       Ok(value) => api.with_kit_origin(&value)?,
@@ -125,7 +128,7 @@ async fn serve(scrub: bool) -> anyhow::Result<()> {
     .await?;
     let router = api.with_job_relays(relays).attach(router);
     let maintenance = tokio::spawn(async move { store.maintain_enrollments(clock).await });
-    let delivery = tokio::spawn(async move { push.maintain().await });
+    let delivery = tokio::spawn(async move { push.maintain(notification_probe).await });
     (router, Some(maintenance), Some(delivery), Some(nip46))
   } else {
     if matches!(config.relay.policy, RelayPolicy::SignersOnly) && config.signer_keys.is_empty() {
