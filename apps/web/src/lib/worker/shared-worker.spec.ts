@@ -397,7 +397,11 @@ test("G2: does not restore an approval that expires during the visibility check"
   expect(await new NotificationMailbox(r.db).replacementFor({ account, job })).toBeUndefined();
 });
 
-function notificationRig({ replaceByTag = true, refuseEarlyClose = false } = {}) {
+function notificationRig({
+  replaceByTag = true,
+  refuseEarlyClose = false,
+  closeByTag = false,
+} = {}) {
   const displayed = new Map<string, Awaited<ReturnType<NotificationCleanup["current"]>>[number]>();
   const instances = new Set<Awaited<ReturnType<NotificationCleanup["current"]>>[number]>();
   const listing = () => (replaceByTag ? [...displayed.values()] : [...instances]);
@@ -422,11 +426,13 @@ function notificationRig({ replaceByTag = true, refuseEarlyClose = false } = {})
             data,
             tag: options?.tag ?? "",
             close: () => {
-              const stamp = notificationStamp(next);
+              const target = closeByTag ? displayed.get(next.tag) : next;
+              if (target === undefined) return;
+              const stamp = notificationStamp(target);
               if (refuseEarlyClose && stamp !== null && Date.now() - stamp.shownAt < 31_000) return;
               sequence.push(`close ${next.tag}`);
-              instances.delete(next);
-              if (displayed.get(next.tag) === next) displayed.delete(next.tag);
+              instances.delete(target);
+              if (displayed.get(next.tag) === target) displayed.delete(next.tag);
             },
           };
           displayed.set(next.tag, next);
@@ -1505,6 +1511,60 @@ test.each([true, false])(
   },
 );
 /* oxlint-enable vitest/no-conditional-expect */
+
+test("I3d rework: cleanup preserves the approval restored while reading a replacement", async () => {
+  const r = await rig();
+  const ids = { account, job };
+  const tag = jobTag(account, job);
+  const { notifier, displayed } = notificationRig({ closeByTag: true });
+  const sw = r.make(notifier);
+  const entries = new NotificationMailbox(r.db);
+  const readReplacement = entries.replacementFor.bind(entries);
+  const readStarted = Promise.withResolvers<void>();
+  const finishRead = Promise.withResolvers<void>();
+  const cleanupWork: Promise<void>[] = [];
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const read = vi.spyOn(NotificationMailbox.prototype, "replacementFor");
+  try {
+    await sw.tick(account);
+    const original = displayed.get(tag);
+    r.outcome({ job_id: job, state: "open", session_applied: false });
+    await sw.push(push, (work) => {
+      cleanupWork.push(work);
+    });
+    await Promise.all(cleanupWork);
+    const generic = displayed.get(tag);
+    expect(generic?.data).toMatchObject({ approvalReplacement: true });
+    expect((await readReplacement(ids))?.instance).toBe(
+      generic === undefined ? undefined : notificationStamp(generic)?.instance,
+    );
+
+    vi.setSystemTime(Date.now() + 31_000);
+    read.mockImplementationOnce(async (key, signal) => {
+      readStarted.resolve();
+      await finishRead.promise;
+      return readReplacement(key, signal);
+    });
+    const cleaning = sw.cleanup();
+    await readStarted.promise;
+    r.outcome(wait);
+    await sw.tick(account);
+    const restored = displayed.get(tag);
+    expect(restored).not.toBe(original);
+    expect(restored?.data).toMatchObject({ approvalFence: 1 });
+    expect(await readReplacement(ids)).toBeUndefined();
+
+    finishRead.resolve();
+    await cleaning;
+    await notifier.collect();
+    await sw.tick(account);
+    expect(displayed.get(tag)).toBe(restored);
+  } finally {
+    finishRead.resolve();
+    read.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 test.each(["time", "fence"])(
   "t105: cleanup leaves the notification with a newer %s",
