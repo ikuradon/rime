@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
+  import { replaceState } from "$app/navigation";
+  import { resolve } from "$app/paths";
   import { page } from "$app/state";
   import {
     PUSH_PROBE_VARIANTS,
@@ -111,15 +113,21 @@
     void update();
   }
 
-  async function landed(params: Pick<URLSearchParams, "get">): Promise<void> {
+  async function landed(href: string): Promise<void> {
+    const url = new URL(href);
     const probe = parseProbe({
       type: "notification_probe",
-      variant: params.get("variant"),
-      reservation_id: params.get("probe"),
+      variant: url.searchParams.get("variant"),
+      reservation_id: url.searchParams.get("probe"),
     });
     if (probe?.variant === "v6" || probe?.variant === "v7") {
       probeTrace(diagnostics, probe)("probe-landed");
       await diagnostics.flush();
+      if (page.url.href === href) {
+        url.searchParams.delete("variant");
+        url.searchParams.delete("probe");
+        replaceState(resolve(`/diagnostics?${url.searchParams.toString()}${url.hash}`), page.state);
+      }
     }
     active();
   }
@@ -140,9 +148,9 @@
 
   $effect(() => {
     if (arrived) {
-      const params = page.url.searchParams;
+      const href = page.url.href;
       untrack(() => {
-        void landed(params);
+        void landed(href);
       });
     }
   });

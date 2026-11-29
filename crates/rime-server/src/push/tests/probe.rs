@@ -62,6 +62,29 @@ async fn json<T: serde::de::DeserializeOwned>(response: Response<Body>) -> T {
 }
 
 #[tokio::test]
+async fn a_revoked_device_cannot_schedule_a_probe() {
+  let files = Files::new();
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  let revoked = DeviceKey::generate(&mut OsRng);
+  let device = revoked.public_key().to_bytes();
+  files.seed_devices(&[FIRST, device]);
+  store
+    .enroll(FIRST, EnrollmentRoute::Revoke(device), clock.clone())
+    .await
+    .unwrap();
+  let enabled = api(&files, &store, &clock, true);
+  let schedule = br#"{"delay_minutes":0,"variant":"v0"}"#;
+  assert_eq!(
+    request(&enabled, Some(&revoked), "PUT", schedule, NOW)
+      .await
+      .status(),
+    StatusCode::FORBIDDEN
+  );
+  assert_eq!(files.count("push_probes"), 0);
+}
+
+#[tokio::test]
 async fn route_is_opt_in_and_accepts_one_pending_reservation_per_own_device() {
   let files = Files::new();
   let mock = MockPush::start(&files).await;
@@ -191,6 +214,7 @@ async fn probe_survives_restart_and_posts_only_the_selected_wire_shape() {
         "notification": {
           "title": format!("Rime 試験通知 / v7 / {id}"),
           "navigate": format!("{ORIGIN}/diagnostics?tap=1&variant=v7&probe={id}"),
+          "mutable": true,
         },
         "mutable": true,
       })

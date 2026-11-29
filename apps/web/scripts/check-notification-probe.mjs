@@ -5,6 +5,7 @@ import { join } from "node:path";
 const out = new URL("../build/", import.meta.url).pathname;
 const enabled = process.env.VITE_RIME_NOTIFICATION_PROBE === "1";
 const target = "/diagnostics?tap=1";
+const declarativeFallback = "probe-declarative-fallback";
 const labels = [
   "試験通知を出す",
   "試験通知から開きました",
@@ -28,7 +29,13 @@ if (enabled) {
     if (!browser.some(([, body]) => body.includes(marker)))
       throw new Error(`check-notification-probe: probe page is missing ${marker}`);
   }
-  for (const marker of [target, "notification_probe", "probe-received", "probe-showing"]) {
+  for (const marker of [
+    target,
+    "notification_probe",
+    "probe-received",
+    "probe-showing",
+    declarativeFallback,
+  ]) {
     if (!worker.includes(marker))
       throw new Error(`check-notification-probe: worker is missing ${marker}`);
   }
@@ -43,6 +50,7 @@ if (enabled) {
     "probe-received",
     "probe-showing",
     "probe-declarative-native",
+    declarativeFallback,
     "probe-close",
     "probe-landed",
   ];

@@ -236,7 +236,7 @@ describe("service worker wiring", () => {
   const v7Title = `Rime 試験通知 / v7 / ${probe.reservation_id}`;
   const v7Navigate = `https://rime.example/diagnostics?tap=1&variant=v7&probe=${probe.reservation_id}`;
   const proposed = { title: v7Title, navigate: v7Navigate };
-  const envelope = { web_push: 8030, notification: proposed, mutable: true };
+  const envelope = { web_push: 8030, notification: { ...proposed, mutable: true }, mutable: true };
 
   it.each([
     [{ notification: proposed }, "probe-declarative-native"],
@@ -257,8 +257,28 @@ describe("service worker wiring", () => {
     ).toEqual(new Set([`${probe.reservation_id}:v7`]));
   });
 
-  it("replaces a declarative proposal with the general notice in a default build", async () => {
-    await Promise.all(dispatch("push", { notification: proposed }));
+  it.each([undefined, "2"])(
+    "keeps the standard push path in default builds when notification is populated (%s)",
+    async (protocol) => {
+      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
+      vi.resetModules();
+      await import("./index.ts");
+      await Promise.all(
+        dispatch("push", {
+          ...pushEvent({ type: "enrollment", enrollment_id: jobId }),
+          notification: proposed,
+        }),
+      );
+      expect(channels.get("rime-account")?.posted).toEqual([{ type: "enrollment" }]);
+      expect(shown).toHaveLength(1);
+      expect(shown[0]?.options).toMatchObject({ body: NOTICE_UPDATE, tag: UPDATE_TAG });
+      expect(shown[0]?.options).not.toHaveProperty("navigate");
+    },
+  );
+
+  it("records the declarative fallback in a probe build", async () => {
+    vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
+    await Promise.all(dispatch("push", { notification: { ...proposed, title: "unrecognized" } }));
     expect(shown).toEqual([
       {
         title: "Rime",
@@ -270,6 +290,9 @@ describe("service worker wiring", () => {
         },
       },
     ]);
+    expect(
+      (await new WorkerDiagnostics(new Connection()).read()).map(({ event }) => event),
+    ).toEqual(["probe-declarative-fallback"]);
   });
 
   it("records a V6 click on browsers that dispatch it without masking the direct navigation result", async () => {

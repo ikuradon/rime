@@ -80,6 +80,7 @@ const probeEvents = [
   "probe-received",
   "probe-declarative-native",
   "probe-declarative-json",
+  "probe-declarative-fallback",
   "probe-showing",
   "probe-shown",
   "probe-show-failed",

@@ -206,30 +206,31 @@ export function start(): void {
   self.addEventListener("push", (event) => {
     const at = Date.now();
     const data = payload(event);
-    const proposed = "notification" in event ? event.notification : null;
     if (RIME_NOTIFICATION_PROBE) {
+      const proposed = "notification" in event ? event.notification : null;
       const origin = self.location.origin;
-      const probe =
-        declarativeProbe(proposed, origin) ??
-        declarativeProbePayload(data, origin) ??
-        parseProbe(data);
+      const nativeProbe = declarativeProbe(proposed, origin);
+      const probe = nativeProbe ?? declarativeProbePayload(data, origin) ?? parseProbe(data);
       if (probe !== null) {
         const trace = probeTrace(diagnostics, probe);
         trace("probe-received");
         if (probe.variant === "v7") {
-          trace(proposed === null ? "probe-declarative-json" : "probe-declarative-native");
+          trace(nativeProbe === null ? "probe-declarative-json" : "probe-declarative-native");
         }
         event.waitUntil(finishDiagnostics(runProbe(self.registration, probe, origin, trace)));
         return;
       }
-    }
-    // Declarative events require a navigation URL on a replacement. Use the
-    // regular update notice and its home destination when there is no experiment.
-    if (proposed !== null && proposed !== undefined) {
-      const { title, options } = updateNotice();
-      const general = { ...options, navigate: self.location.origin + "/" };
-      event.waitUntil(self.registration.showNotification(title, general).catch(() => {}));
-      return;
+      // A declarative replacement requires a navigation URL. Keep the
+      // fallback isolated to the test build and preserve recognized push traffic.
+      if (proposed !== null && proposed !== undefined && parsePushMessage(data) === null) {
+        diagnostics.local("probe-declarative-fallback");
+        const { title, options } = updateNotice();
+        const general = { ...options, navigate: origin + "/" };
+        event.waitUntil(
+          finishDiagnostics(self.registration.showNotification(title, general).catch(() => {})),
+        );
+        return;
+      }
     }
     observer.pushReceived(data);
     const message = shared === undefined ? null : parsePushMessage(data);

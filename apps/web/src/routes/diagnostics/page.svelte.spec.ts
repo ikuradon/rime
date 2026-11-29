@@ -2,7 +2,11 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { freshFactory } from "../../lib/storage/test-support.ts";
 
-const page = vi.hoisted(() => ({ url: new URL("https://rime.example/diagnostics?tap=1") }));
+const page = vi.hoisted(() => ({
+  url: new URL("https://rime.example/diagnostics?tap=1"),
+  state: { preserved: true },
+}));
+const replaceState = vi.hoisted(() => vi.fn<(url: string, state: typeof page.state) => void>());
 const { app, request, withRequestTimeout } = vi.hoisted(() => {
   const send = vi.fn<(method: string, path: string, body?: unknown) => Promise<unknown>>();
   const timed = vi.fn<() => { request: typeof send }>(() => ({ request: send }));
@@ -10,6 +14,8 @@ const { app, request, withRequestTimeout } = vi.hoisted(() => {
   return { app: state, request: send, withRequestTimeout: timed };
 });
 vi.mock("$app/state", () => ({ page }));
+vi.mock("$app/navigation", () => ({ replaceState }));
+vi.mock("$app/paths", () => ({ resolve: (url: string) => url }));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({ app }));
 
 const showNotification = vi.fn<(title: string, options?: NotificationOptions) => Promise<void>>(
@@ -19,6 +25,8 @@ const showNotification = vi.fn<(title: string, options?: NotificationOptions) =>
 beforeEach(() => {
   showNotification.mockClear();
   request.mockReset();
+  replaceState.mockClear();
+  page.url = new URL("https://rime.example/diagnostics?tap=1");
   delete app.account;
   vi.stubGlobal("indexedDB", freshFactory());
   vi.stubGlobal("Notification", { permission: "granted" });
@@ -59,6 +67,33 @@ test("the probe build shows the landing marker and posts the fixed test notifica
     expect(screen.getByText(/probe-shown/u)).toBeTruthy();
   });
 });
+
+test.each(["v6", "v7"])(
+  "clears %s landing parameters after recording, so reload does not duplicate it",
+  async (variant) => {
+    vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
+    const id = "b5529ad7-c06f-46c8-8db4-3f4779c1321c";
+    const clean = new URL("https://rime.example/diagnostics?tap=1&other=1#kept");
+    page.url = new URL(clean);
+    page.url.searchParams.set("variant", variant);
+    page.url.searchParams.set("probe", id);
+    const { default: Diagnostics } = await import("./+page.svelte");
+    render(Diagnostics);
+    const line = new RegExp(`${id} probe-landed variant=${variant.toUpperCase()}`, "u");
+    await screen.findByText(line);
+    expect(replaceState).toHaveBeenCalledExactlyOnceWith(
+      clean.pathname + clean.search + clean.hash,
+      page.state,
+    );
+
+    cleanup();
+    page.url = clean;
+    render(Diagnostics);
+    const log = await screen.findByText(line);
+    expect(log.textContent?.match(/probe-landed/gu)).toEqual(["probe-landed"]);
+    expect(replaceState).toHaveBeenCalledTimes(1);
+  },
+);
 
 test("schedules the selected variant and delay, shows its ID, and cancels it", async () => {
   vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);

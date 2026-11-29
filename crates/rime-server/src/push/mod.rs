@@ -413,6 +413,8 @@ impl Inner {
         "notification": {
           "title": format!("Rime 試験通知 / v7 / {reservation_id}"),
           "navigate": format!("{}/diagnostics?tap=1&variant=v7&probe={reservation_id}", self.origin),
+            // Older WebKit also requires the flag inside the notification (296770).
+            "mutable": true,
         },
         "mutable": true
       }))?,
