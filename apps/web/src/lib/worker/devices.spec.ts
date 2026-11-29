@@ -2,8 +2,16 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { DeviceList } from "@rime/api-types";
 import type { ApiClient } from "../api/index.ts";
-import { listKnownShares } from "../storage/index.ts";
-import { freshFactory, hex, tab } from "../storage/test-support.ts";
+import { listKnownShares, STORES } from "../storage/index.ts";
+import {
+  freshFactory,
+  hex,
+  rawCommit,
+  rawPut,
+  snapshotStorage,
+  tab,
+} from "../storage/test-support.ts";
+import { seedCurrentAccount } from "../storage/test-job-support.ts";
 import { refreshDeviceList } from "./devices.ts";
 
 const account = hex(0x22);
@@ -32,38 +40,46 @@ function list(overrides: Partial<DeviceList> = {}, state = "active"): DeviceList
   } as DeviceList;
 }
 
-function env(reply: unknown) {
+async function env(reply: unknown) {
   const db = tab(freshFactory());
+  await seedCurrentAccount(db, self, account);
   const request = vi.fn<(method: string, path: string) => Promise<unknown>>(() =>
     Promise.resolve(reply),
   );
   return {
     db,
     request,
-    value: { api: { request } as unknown as ApiClient, db, accountId: account, deviceKey: self },
+    value: {
+      api: { request, origin: "https://rime.example" } as unknown as ApiClient,
+      db,
+      accountId: account,
+      deviceKey: self,
+    },
   };
 }
 
 describe("devices_changed: refresh of the device list", () => {
   it("fetches GET /v1/devices (authenticated) and records the shares it sees", async () => {
-    const e = env(list());
+    const e = await env(list());
     await refreshDeviceList(e.value);
     expect(e.request).toHaveBeenCalledWith("GET", "/v1/devices");
     expect(await listKnownShares(e.db, account)).toEqual([share(0x61), share(0x62)]);
   });
 
   it("records nothing for another account or when this device is not active", async () => {
-    const other = env(list({ account_id: hex(0x23) }));
+    const other = await env(list({ account_id: hex(0x23) }));
     await refreshDeviceList(other.value);
     expect(await listKnownShares(other.db, account)).toEqual([]);
-    const inactive = env(list({}, "revoked"));
+    const inactive = await env(list({}, "revoked"));
     await refreshDeviceList(inactive.value);
     expect(await listKnownShares(inactive.db, account)).toEqual([]);
   });
 
   it("rejects a malformed reply and a list in which a known share vanished", async () => {
-    await expect(refreshDeviceList(env({ nope: 1 }).value)).rejects.toThrow(/invalid_response/u);
-    const e = env(list());
+    await expect(refreshDeviceList((await env({ nope: 1 })).value)).rejects.toThrow(
+      /invalid_response/u,
+    );
+    const e = await env(list());
     await refreshDeviceList(e.value);
     e.request.mockResolvedValueOnce(
       list({
@@ -73,3 +89,34 @@ describe("devices_changed: refresh of the device list", () => {
     await expect(refreshDeviceList(e.value)).rejects.toThrow(/invalid_response|ApiFailure/u);
   });
 });
+
+it.each(["a newer current revision", "a newer known share"] as const)(
+  "rejects an in-flight device list after %s",
+  async (change) => {
+    const e = await env(list());
+    const reply = Promise.withResolvers<DeviceList>();
+    e.request.mockReturnValueOnce(reply.promise);
+    const refreshing = refreshDeviceList(e.value);
+    await vi.waitFor(() => {
+      expect(e.request).toHaveBeenCalledOnce();
+    });
+    const changes = {
+      "a newer current revision": () =>
+        rawPut(e.db, STORES.meta, "current-device-revision", { v: 5, revision: 1 }),
+      "a newer known share": () =>
+        rawCommit(e.db, [STORES.knownShares], (tx) => {
+          tx.objectStore(STORES.knownShares).put({
+            accountId: account,
+            verifyingShare: share(0x64),
+            recordedAt: 1,
+          });
+        }),
+    };
+    await changes[change]();
+    const before = await snapshotStorage(e.db);
+    reply.resolve(list());
+    await expect(refreshing).rejects.toThrow(/invalid_response|ApiFailure/u);
+    expect(await snapshotStorage(e.db)).toEqual(before);
+    e.db.close();
+  },
+);

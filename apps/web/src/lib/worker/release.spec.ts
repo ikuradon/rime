@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies -- verify release across transport, worker and durable mailbox
 /* oxlint-disable vitest/no-conditional-in-test, eslint/max-lines-per-function -- 後始末の release の試験 */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { ServerClock } from "./clock.ts";
@@ -5,7 +6,8 @@ import { ClockedApi } from "./clocked-api.ts";
 import { job, jobId, setup } from "./handler-support.ts";
 import { RELEASE_MS, gatedFetch } from "./transport.ts";
 import { ApprovalMailbox } from "./approval-mailbox.ts";
-import { mockConnection, freshFactory, tab } from "../storage/test-support.ts";
+import { mockConnection, freshFactory, hex, tab } from "../storage/test-support.ts";
+import { seedCurrentAccount } from "../storage/test-job-support.ts";
 import { openApprovalMailbox } from "../ui/confirm-mailbox.ts";
 import { ConfirmController } from "../ui/confirm.ts";
 import { ids, request } from "../ui/confirm-support.ts";
@@ -210,12 +212,14 @@ it("U6: a release that starts first and times out closes the durable form before
   const factory = freshFactory();
   const workerDb = tab(factory);
   const pageDb = tab(factory);
+  await seedCurrentAccount(workerDb, hex(7), ids.accountId);
   const mailbox = new ApprovalMailbox(workerDb);
   const pageMailbox = new ApprovalMailbox(pageDb);
   const allowRelease = Promise.withResolvers<void>();
   const ask = new AbortController();
   const env = setup({
     mailbox,
+    bindMailbox: true,
     session: (hooks) => ({
       handlePush: async () => {
         void hooks.approve(request, ask.signal);
@@ -253,7 +257,14 @@ it("U6: a release that starts first and times out closes the durable form before
       expect(page.state.phase).toBe("ready");
     });
     allowRelease.resolve();
-    await vi.advanceTimersByTimeAsync(RELEASE_MS + 1);
+    await vi.advanceTimersByTimeAsync(RELEASE_MS - 2000 + 1);
+    await vi.waitFor(
+      () => {
+        expect(env.log).toContain("mailbox:released");
+      },
+      { interval: 10 },
+    );
+    await vi.advanceTimersByTimeAsync(2000);
     await running;
     const released = await pageMailbox.read(ids, 0);
     expect(released?.type).toBe("approval.released");

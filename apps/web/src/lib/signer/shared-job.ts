@@ -387,6 +387,7 @@ function reserveSignature(
     [jobs.api.origin, options.accountId, jobs.api.signer?.publicKey ?? ""],
     { client: identity.client, eventKind, job: job.job_id },
     now,
+    options.jobWriter,
   );
 }
 

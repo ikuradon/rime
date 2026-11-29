@@ -23,12 +23,14 @@ import { PushHandler } from "../lib/worker/handler.ts";
 import { CLEANUP_NOTIFICATIONS, NotificationCleanup } from "../lib/worker/notification-cleanup.ts";
 import { ServerClock } from "../lib/worker/clock.ts";
 import { openWorkerSession } from "../lib/worker/session.ts";
-import { syncClock } from "../lib/worker/session-runtime.ts";
-import { Connection } from "../lib/storage/connection.ts";
+import { runtime, syncClock, useWorkerConnection } from "../lib/worker/session-runtime.ts";
+import { revokeCurrent } from "../lib/worker/revoked.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
+import { Connection } from "../lib/storage/connection.ts";
 import { createWorkerObserver } from "../lib/observability/worker.ts";
 
 import { jobProtocol } from "../lib/ui/runtime.ts";
+import { webOrigin } from "../lib/account/recovery-runtime.ts";
 import { parsePushMessage } from "../lib/worker/payload.ts";
 import { SharedWorker } from "../lib/worker/shared-worker.ts";
 import { openSharedSession } from "../lib/worker/shared-session.ts";
@@ -51,6 +53,7 @@ declare const RIME_NOTIFICATION_PROBE: boolean;
 /** 機能がそろっているときだけ呼ぶ（index.ts が検査する）。 */
 export function start(): void {
   const db = new Connection();
+  useWorkerConnection(db);
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
   const observer = createWorkerObserver();
   const diagnostics = observer.diagnostics(db);
@@ -106,6 +109,7 @@ export function start(): void {
   };
   const handler = new PushHandler({
     open: openWorkerSession(self.location.origin, clock, observer.stage),
+    revokeCurrent: async (message) => revokeCurrent(await runtime(self.location.origin), message),
     syncClock: syncClock(self.location.origin, clock),
     notifier,
     ...(jobProtocol === 2 && {
@@ -129,6 +133,8 @@ export function start(): void {
     jobProtocol === 2
       ? new SharedWorker({
           db,
+          origin: self.location.origin.startsWith("http:") ? webOrigin : self.location.origin,
+          now: () => clock.now(),
           locks: navigator.locks,
           notifier,
           syncClock: syncClock(self.location.origin, clock),

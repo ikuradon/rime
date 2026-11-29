@@ -90,6 +90,7 @@ test.skipIf(!available)(
     const initial = required(await boot(rt), "starting registration");
     expect(initial.kind).toBe("registering");
     const key = required(initial.kind === "registering" ? initial.key : undefined, "reserved key");
+    observed.calls.length = 0;
     const before = await unchangedRows(rt.db, [lifecycle]);
     try {
       await expect(registration.run()).rejects.toBeInstanceOf(RegistrationInviteNeeded);
@@ -120,6 +121,7 @@ test.skipIf(!available)(
     const first = await Registration.start(rt, { kind: "dkg", name: "Abandoned" });
     const state = await boot(rt);
     const key = required(state.kind === "registering" ? state.key : undefined, "abandoned key");
+    observed.calls.length = 0;
     const omitted = [...cancelled, [STORES.deviceKeys, key.publicKey] as const];
     const before = await unchangedRows(rt.db, omitted);
     try {

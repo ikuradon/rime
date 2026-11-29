@@ -6,7 +6,7 @@ import { KitEnrollment, recoverySource, reshareOperation, storedSource } from ".
 import { initial, type DeviceServer } from "../account/integration-support.ts";
 import type { DeviceKey } from "../account/wasm.ts";
 import { opId } from "../api/index.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, seedDevice, seedAccount, tab } from "../storage/test-support.ts";
 import type { Connection } from "../storage/index.ts";
 import type { Nip46Request, Permissions } from "../policy/index.ts";
 import {
@@ -118,6 +118,8 @@ async function readSavedKit(
         server.forward,
       );
       pairing.key.free();
+      await seedDevice(db, source.key.publicKey, source.key.export());
+      await seedAccount(db, source.key.publicKey, source.accountId);
       return await bind(server, source.key, db, source.accountId, source.anchor);
     } finally {
       file.fill(0);

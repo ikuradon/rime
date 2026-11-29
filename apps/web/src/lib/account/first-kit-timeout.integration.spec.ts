@@ -2,6 +2,7 @@ import { fixtureRecipient } from "./integration-support.ts";
 /* oxlint-disable import/max-dependencies -- exercises real HTTP, Wasm, storage, and UI sync together */
 import { createServer, request, type Server } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
+import { seedDevice, seedAccount } from "../storage/test-support.ts";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vite-plus/test";
 import { append } from "../sync/integration-support.ts";
 import { emptyDb, wasmOf } from "../sync/recovery.integration-support.ts";
@@ -191,6 +192,8 @@ test.skipIf(!available).each(cases.map((scenario, invite) => ({ scenario, invite
 async function appendHistory(owner: Account) {
   // Write from an independent cache so the publishing tab has to catch up.
   const db = emptyDb();
+  await seedDevice(db, owner.key.publicKey, owner.key.export());
+  await seedAccount(db, owner.key.publicKey, owner.accountId);
   const writer = openAccount({ ...owner.rt, db }, owner.key, owner.accountId, owner.identity);
   try {
     for (let i = 1; i <= 257; i += 1) {

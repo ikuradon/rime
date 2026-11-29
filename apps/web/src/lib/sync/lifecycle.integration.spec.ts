@@ -1,12 +1,14 @@
 import { appendRaw } from "./signed-record-support.ts";
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
-import { revokeDevice } from "../account/index.ts";
+import { applyOwnRevocation, devices, revokeDevice } from "../account/index.ts";
 import {
   available,
   launchDeviceServer,
   type DeviceServer,
 } from "../account/integration-support.ts";
-import { forgetPermissionLog, type PermissionLog } from "./index.ts";
+import type { PermissionLog } from "./index.ts";
+import { rawGet } from "../storage/test-support.ts";
+import { STORES } from "../storage/index.ts";
 import {
   current,
   decision,
@@ -81,17 +83,29 @@ test.skipIf(!available)(
       expect((await row.read())?.state?.secrets.size).toBe(1);
       const remaining = await current(d2.log);
 
+      const known = await devices(server.signed(d1.key));
       const { pending, release } = await pauseCatchUp(d1);
       try {
         await revokeDevice(server.signed(d2.key), d1.key.publicKey);
-        await forgetPermissionLog(scope(d1));
-        await forgetPermissionLog(scope(d1));
+        const apply = () => applyOwnRevocation(server.wasm, d1.db, server.signed(d1.key), known);
+        expect((await apply()).applied).toBe(true);
+        expect((await apply()).applied).toBe(true);
       } finally {
         release();
       }
       expect(await pending).toEqual({ result: "unavailable", reason: "revoked" });
-      expect(await row.read()).toBeUndefined();
-      expect(await row.readCandidate()).toBeUndefined();
+      await Promise.all(
+        ["log", "rotation"].map((slot) =>
+          expect(
+            rawGet(d1.db, STORES.permissionLog, [
+              scope(d1).origin,
+              d1.account,
+              d1.key.publicKey,
+              slot,
+            ]),
+          ).resolves.toBeUndefined(),
+        ),
+      );
       expect(
         await d1.log.appendDecision(before, decision(d1.key.publicKey, "after-revoked")),
       ).toEqual({ result: "unavailable", reason: "revoked" });

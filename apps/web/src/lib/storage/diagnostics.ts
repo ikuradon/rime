@@ -1,5 +1,7 @@
 import { PUSH_PROBE_VARIANTS, type PushProbeVariant } from "@rime/api-types";
-import { onSuccess, transact, write, type DbSource } from "./db.ts";
+import { onSuccess, transact, write } from "./db.ts";
+import { connectionState } from "./connection-state.ts";
+import type { Connection } from "./connection.ts";
 import { STORES } from "./schema.ts";
 
 declare const RIME_NOTIFICATION_PROBE: boolean;
@@ -89,7 +91,27 @@ const probeEvents = [
   "probe-close-failed",
   "probe-landed",
 ] as const;
-export type LocalEvent = (typeof localEvents)[number] | (typeof probeEvents)[number];
+type ProbeEvent = (typeof probeEvents)[number];
+export type LocalEvent = (typeof localEvents)[number] | ProbeEvent;
+const pageEvents = [
+  "approval-message-received",
+  "approval-message-ignored",
+  "approval-broadcast-received",
+  "approval-broadcast-ignored",
+  "click-page-received",
+  "click-page-ignored",
+] as const satisfies readonly LocalEvent[];
+/** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
+const pageProbeEvents = [
+  "probe-reserved",
+  "probe-showing",
+  "probe-shown",
+  "probe-show-failed",
+  "probe-close",
+  "probe-close-missing",
+  "probe-close-failed",
+  "probe-landed",
+] as const satisfies readonly ProbeEvent[];
 export type Diagnostic = {
   at: number;
   event: WorkerEvent | LocalEvent;
@@ -102,11 +124,24 @@ export const DIAGNOSTIC_LIMIT = 128;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 const knownEvents: ReadonlySet<Diagnostic["event"]> = new Set([...events, ...localEvents]);
+const allowedPageEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageEvents);
+const allowedPageProbeEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageProbeEvents);
+
+function workerRealm(): boolean {
+  if ("document" in globalThis) return false;
+  return (
+    "ServiceWorkerGlobalScope" in globalThis &&
+    typeof globalThis.ServiceWorkerGlobalScope === "function" &&
+    globalThis instanceof globalThis.ServiceWorkerGlobalScope
+  );
+}
 
 export class WorkerDiagnostics {
   private readonly writes = new Set<Promise<void>>();
 
-  constructor(private readonly db: DbSource) {}
+  constructor(private readonly db: Connection) {
+    connectionState(db);
+  }
 
   record(event: WorkerEvent, attempt: string): void {
     if (!events.includes(event) || typeof attempt !== "string" || !uuid.test(attempt)) return;
@@ -128,6 +163,8 @@ export class WorkerDiagnostics {
     const probeEvent = RIME_NOTIFICATION_PROBE && probeEvents.some((allowed) => allowed === event);
     if (
       (!knownEvents.has(event) && !probeEvent) ||
+      !Number.isSafeInteger(at) ||
+      at < 0 ||
       typeof attempt !== "string" ||
       !uuid.test(attempt)
     )
@@ -147,6 +184,8 @@ export class WorkerDiagnostics {
   }
 
   private enqueue(entry: Diagnostic): void {
+    const pageProbe = RIME_NOTIFICATION_PROBE && allowedPageProbeEvents.has(entry.event);
+    if (!workerRealm() && !allowedPageEvents.has(entry.event) && !pageProbe) return;
     const pending = this.write(entry);
     this.writes.add(pending);
     void pending

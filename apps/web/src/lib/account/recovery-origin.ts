@@ -1,4 +1,4 @@
-export function recoveryOrigins(web: string | undefined, kit: string | undefined) {
+export function recoveryOrigins(web?: string, kit?: string) {
   const webOrigin = origin(web ?? "https://localhost:8443");
   const kitOrigin = origin(kit ?? "http://localhost:5174");
   if (webOrigin === kitOrigin) throw new Error("The recovery and WebApp origins must differ");

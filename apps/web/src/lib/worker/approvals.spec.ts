@@ -6,7 +6,8 @@ import {
   type ApprovalMessage,
   type ApprovalRequest,
 } from "../ui/confirm-contract.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { legacyApprovalFixture, seedCurrentAccount } from "../storage/test-job-support.ts";
+import { freshFactory, hex, tab } from "../storage/test-support.ts";
 import { ApprovalMailbox } from "./approval-mailbox.ts";
 import { ApprovalHub } from "./approvals.ts";
 
@@ -186,6 +187,7 @@ describe("approval hub", () => {
 
 it("the live owner refuses a stored decision delivered at the ask deadline", async () => {
   const db = tab(freshFactory());
+  await seedCurrentAccount(db, hex(7), accountId);
   const mailbox = new ApprovalMailbox(db);
   const sent: string[] = [];
   const wait = new AbortController();
@@ -209,20 +211,22 @@ it("the live owner refuses a stored decision delivered at the ask deadline", asy
     approval: { kind: "deny" },
   } as const;
   try {
-    const token = owner.begin(accountId, jobId, "first");
-    void owner.approve(request, wait.signal, token);
-    await vi.waitFor(async () => {
-      expect(await mailbox.read(ids, 0)).toEqual(message);
+    await legacyApprovalFixture(db, accountId, jobId).run(async (writer) => {
+      const token = owner.begin(accountId, jobId, "first", undefined, writer);
+      void owner.approve(request, wait.signal, token);
+      await vi.waitFor(async () => {
+        expect(await mailbox.read(ids, 0)).toEqual(message);
+      });
+      now = request.deadline;
+      await mailbox.decide(deny);
+      await vi.waitFor(
+        () => {
+          expect(receive).toHaveBeenCalledWith(deny);
+        },
+        { timeout: 2000 },
+      );
+      expect(sent).toEqual(["approval.pending"]);
     });
-    now = request.deadline;
-    await mailbox.decide(deny);
-    await vi.waitFor(
-      () => {
-        expect(receive).toHaveBeenCalledWith(deny);
-      },
-      { timeout: 2000 },
-    );
-    expect(sent).toEqual(["approval.pending"]);
   } finally {
     wait.abort();
     db.close();

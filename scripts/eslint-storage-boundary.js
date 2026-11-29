@@ -25,6 +25,7 @@ const helperNames = [
   "session-support",
   "signed-record-support",
   "test-support",
+  "test-job-support",
   "wasm-support",
 ];
 export const testFiles = [

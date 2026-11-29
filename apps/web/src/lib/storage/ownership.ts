@@ -1,4 +1,5 @@
 import { connectionState } from "./connection-state.ts";
+import { revokedKey } from "./current-device.ts";
 import { onSuccess, write, type DbSource } from "./db.ts";
 import {
   incrementRevision,
@@ -55,9 +56,9 @@ function claim(
   db: DbSource,
   { kind, origin, expected, resumeReserved }: RegistrationOptions,
   signal: AbortSignal,
-): Promise<{ owner: Owner; current: Current }> {
+): Promise<{ owner: Owner; current: Current; replacement?: string }> {
   const id = crypto.randomUUID();
-  return write<{ owner: Owner; current: Current } | undefined>(
+  return write<{ owner: Owner; current: Current; replacement?: string } | undefined>(
     db,
     "registration-owner",
     undefined,
@@ -66,33 +67,45 @@ function claim(
       onSuccess<unknown>(meta.get(OWNER), (value) => {
         const previous = parseOwner(value);
         readCurrent(meta, (current) => {
-          if (expected !== undefined && current.key !== expected) {
-            fail(new Error("registration current device changed"));
-            return;
-          }
-          onSuccess<unknown>(meta.get(RESERVATION), (saved) => {
-            const reservation = parseReservation(saved);
-            if (
-              reservation === undefined
-                ? resumeReserved === true && current.key !== null
-                : reservation.key !== current.key ||
-                  reservation.origin !== origin ||
-                  reservation.kind !== kind
-            ) {
-              fail(new Error("another registration is reserved"));
+          const install = (replacement?: string): void => {
+            if (expected !== undefined && current.key !== expected && replacement === undefined) {
+              fail(new Error("registration current device changed"));
               return;
             }
-            const owner: Owner = {
-              v: 5,
-              id,
-              generation: incrementRevision(previous?.generation ?? 0),
-              held: true,
-              kind,
-              origin,
-            };
-            meta.put(owner, OWNER);
-            done({ owner, current });
-          });
+            onSuccess<unknown>(meta.get(RESERVATION), (saved) => {
+              const reservation = parseReservation(saved);
+              if (
+                reservation === undefined
+                  ? resumeReserved === true && current.key !== null && replacement === undefined
+                  : reservation.key !== current.key ||
+                    reservation.origin !== origin ||
+                    reservation.kind !== kind
+              ) {
+                fail(new Error("another registration is reserved"));
+                return;
+              }
+              const owner: Owner = {
+                v: 5,
+                id,
+                generation: incrementRevision(previous?.generation ?? 0),
+                held: true,
+                kind,
+                origin,
+              };
+              meta.put(owner, OWNER);
+              done({ owner, current, ...(replacement === undefined ? {} : { replacement }) });
+            });
+          };
+          if (current.key === null) install();
+          else {
+            const key = current.key;
+            onSuccess(meta.count(revokedKey(origin, key)), (count) => {
+              if (count === 0) install();
+              else if (canReceiveReplacement(kind) && (expected === null || expected === undefined))
+                install(key);
+              else fail(new Error("registration current device revoked"));
+            });
+          }
         });
       });
     },
@@ -101,6 +114,10 @@ function claim(
     if (claimed === undefined) throw new Error("registration ownership missing");
     return claimed;
   });
+}
+
+function canReceiveReplacement(kind: RegistrationKind): boolean {
+  return kind === "account" || kind === "join" || kind === "recover";
 }
 
 function release(db: DbSource, owner: Owner): Promise<void> {
@@ -157,7 +174,7 @@ async function holdRegistration(
   released: Promise<void>,
 ): Promise<void> {
   const { signal, control, wallDeadline, monotonicDeadline } = lifetime;
-  const { owner, current } = await claim(
+  const { owner, current, replacement } = await claim(
     db,
     options,
     AbortSignal.any([signal, AbortSignal.timeout(MAX_REGISTRATION_MS)]),
@@ -169,6 +186,7 @@ async function holdRegistration(
     kind: owner.kind,
     origin: owner.origin,
     current,
+    ...(replacement === undefined ? {} : { replacement }),
     signal,
     expire: control,
     wallDeadline,

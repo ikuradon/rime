@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies, eslint/max-lines -- mailbox parsing and compare-and-update rules are shared by the worker and confirmation page
 import type { JobOutcome } from "@rime/api-types";
 import { isRecord } from "../api/error.ts";
 import { hex32, counter } from "../signer/jobs.ts";
@@ -9,9 +10,12 @@ import { onSuccess, write } from "./db.ts";
 import type { ApprovalDisplay, ApprovalPending } from "../sync/shared-types.ts";
 import { isDisplay } from "../sync/shared-wire.ts";
 import { clearNotificationMailboxIn, recordCleanup } from "./notification-mailbox.ts";
+import { observeCurrentDevice, sameActiveDevice, type CurrentDeviceRef } from "./current-device.ts";
+import { jobDevice, jobSignal, sameJob, type JobWriter } from "./job-writer.ts";
 
 const storeName = STORES.approvalMailbox;
 const prefix = "shared";
+const intentOnly = Symbol("notification cleanup only");
 export const SHARED_APPROVAL_CHANNEL = "rime-shared-approval";
 
 export interface SharedApprovalRow {
@@ -27,6 +31,9 @@ export interface SharedApprovalRow {
   selection?: SharedSelection;
   other?: boolean;
   approvalNotified?: true;
+  notificationInstance?: string;
+  revision?: number;
+  origin?: string;
   expiresAt: number;
 }
 
@@ -43,6 +50,7 @@ function key({ account, device, job }: Pick<SharedApprovalRow, "account" | "devi
   return [prefix, account, device, job];
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- Decode the persisted form and validate its display and decision together.
 function rowFrom(value: unknown): SharedApprovalRow | undefined {
   if (!isRecord(value)) return undefined;
   const {
@@ -59,6 +67,9 @@ function rowFrom(value: unknown): SharedApprovalRow | undefined {
     selection,
     other,
     approvalNotified,
+    notificationInstance,
+    revision,
+    origin,
   } = value;
   if (
     !hex32(account) ||
@@ -90,6 +101,9 @@ function rowFrom(value: unknown): SharedApprovalRow | undefined {
     ...(choice !== undefined && validSelection(display, choice) ? { selection: choice } : {}),
     ...(other === true ? { other } : {}),
     ...(approvalNotified === true ? { approvalNotified } : {}),
+    ...(typeof notificationInstance === "string" ? { notificationInstance } : {}),
+    ...(counter(revision) ? { revision } : {}),
+    ...(typeof origin === "string" ? { origin } : {}),
   };
 }
 
@@ -157,7 +171,21 @@ export class SharedMailbox {
     );
   }
 
-  project(
+  async readForJob(
+    ids: Pick<SharedApprovalRow, "account" | "device" | "job">,
+    writer: JobWriter | undefined,
+    signal: AbortSignal,
+  ): Promise<SharedApprovalRow | undefined> {
+    if (writer === undefined) return undefined;
+    const ref = jobDevice(writer);
+    const row = await this.read(ids, jobSignal(writer, signal));
+    return ref !== undefined && row?.revision === ref.revision && row.origin === ref.origin
+      ? row
+      : undefined;
+  }
+
+  // oxlint-disable-next-line eslint/max-lines-per-function -- The verified outcome and observed row govern one projection.
+  async project(
     account: string,
     device: string,
     outcome: JobOutcome,
@@ -165,24 +193,39 @@ export class SharedMailbox {
     acceptedBy: string | undefined,
     signal: AbortSignal,
     origin?: string,
+    writer?: JobWriter,
   ): Promise<boolean> {
     const ids = { account, device, job: outcome.job_id };
+    const ref = writer === undefined ? undefined : jobDevice(writer);
+    if (ref === undefined || ref.account !== account || ref.key !== device || ref.origin !== origin)
+      return false;
+    const expected = await this.read(ids, signal);
     const wait = outcome.approval;
     return this.update(
       ids,
       (old) => {
+        if (
+          JSON.stringify(old) !== JSON.stringify(expected) ||
+          (old?.revision === ref.revision && wait !== undefined && old.fence > wait.fence)
+        )
+          return false;
         if (wait === undefined || pending === undefined || wait.fence !== pending.approvalFence)
-          return old === undefined ? false : undefined;
-        const same = old?.fence === wait.fence && old.digest === pending.displayHash;
+          return old === undefined ? intentOnly : undefined;
+        const same =
+          old?.revision === ref.revision &&
+          old.fence === wait.fence &&
+          old.digest === pending.displayHash;
         if (
           same &&
           old.deadline === wait.deadline &&
           (acceptedBy === undefined || old.phase === "accepted")
         )
-          return false;
+          return acceptedBy === undefined ? false : intentOnly;
         return {
           ...ids,
           fence: wait.fence,
+          revision: ref.revision,
+          origin: ref.origin,
           digest: pending.displayHash,
           deadline: wait.deadline,
           display: pending.display,
@@ -195,6 +238,9 @@ export class SharedMailbox {
               : "accepted",
           ...(acceptedBy !== undefined && acceptedBy !== device ? { other: true } : {}),
           ...(same && old?.approvalNotified === true ? { approvalNotified: true } : {}),
+          ...(same && old?.notificationInstance !== undefined
+            ? { notificationInstance: old.notificationInstance }
+            : {}),
           ...(acceptedBy === undefined && same && old?.selection !== undefined
             ? { selection: old.selection }
             : {}),
@@ -202,33 +248,66 @@ export class SharedMailbox {
         };
       },
       signal,
-      origin,
+      ref,
+      writer,
       pending === undefined || acceptedBy !== undefined ? { fence: wait?.fence } : undefined,
     );
   }
 
-  markApprovalNotified(form: SharedApprovalRow, signal: AbortSignal): Promise<boolean> {
+  markApprovalNotified(
+    form: SharedApprovalRow,
+    signal: AbortSignal,
+    writer?: JobWriter,
+    instance?: string,
+  ): Promise<boolean> {
+    const ref = writer === undefined ? undefined : jobDevice(writer);
+    if (
+      ref === undefined ||
+      ref.account !== form.account ||
+      ref.key !== form.device ||
+      ref.revision !== form.revision
+    )
+      return Promise.resolve(false);
     return this.update(
       form,
       (old) =>
-        old?.fence === form.fence && old.digest === form.digest && old.approvalNotified !== true
-          ? { ...old, approvalNotified: true }
+        JSON.stringify(old) === JSON.stringify(form) &&
+        old !== undefined &&
+        (old.approvalNotified !== true ||
+          (instance !== undefined && old.notificationInstance !== instance))
+          ? {
+              ...old,
+              approvalNotified: true,
+              ...(instance === undefined ? {} : { notificationInstance: instance }),
+            }
           : false,
       signal,
+      ref,
+      writer,
     );
   }
 
-  submit(
+  async submit(
     form: SharedApprovalRow,
     selection: SharedSelection,
     now: number,
     signal?: AbortSignal,
   ): Promise<boolean> {
+    if (form.origin === undefined) return false;
+    const ref = await observeCurrentDevice(
+      this.db,
+      form.origin,
+      { account: form.account, key: form.device },
+      signal,
+    );
+    if (ref === undefined || ref.revision !== form.revision) return false;
     return this.update(
       form,
       (old) => {
         if (
           old?.phase !== "ready" ||
+          old.revision !== form.revision ||
+          old.origin !== form.origin ||
           old.fence !== form.fence ||
           old.digest !== form.digest ||
           old.deadline <= now ||
@@ -238,45 +317,45 @@ export class SharedMailbox {
         return { ...old, phase: "submitted", selection };
       },
       signal,
+      ref,
     );
   }
 
   private update(
     ids: Pick<SharedApprovalRow, "account" | "device" | "job">,
-    change: (old: SharedApprovalRow | undefined) => SharedApprovalRow | undefined | false,
+    change: (
+      old: SharedApprovalRow | undefined,
+    ) => SharedApprovalRow | undefined | false | typeof intentOnly,
     signal?: AbortSignal,
-    origin?: string,
+    ref?: CurrentDeviceRef,
+    writer?: JobWriter,
     cleanup?: { fence: number | undefined },
   ): Promise<boolean> {
     return write(
       this.db,
-      origin === undefined ? "approval" : "approval-with-revocation-check",
+      "approval-with-revocation-check",
       false,
       (tx, done) => {
         const store = tx.objectStore(storeName);
         const id = key(ids);
         const update = () => {
-          if (cleanup !== undefined) recordCleanup(tx, ids, cleanup.fence);
           onSuccess<unknown>(store.get(id), (value) => {
             const next = change(rowFrom(value));
             if (next === false) return;
+            if (cleanup !== undefined) recordCleanup(tx, ids, cleanup.fence, ref);
+            if (next === intentOnly) return;
             if (next === undefined) store.delete(id);
             else store.put(next, id);
             done(true);
           });
         };
-        if (origin === undefined) update();
-        else
-          onSuccess(
-            tx
-              .objectStore(STORES.permissionLog)
-              .count([origin, ids.account, ids.device, "revoked"]),
-            (count) => {
-              if (count === 0) update();
-            },
-          );
+        if (ref === undefined) return;
+        sameActiveDevice(tx, this.db, ref, () => {
+          if (writer === undefined) update();
+          else sameJob(tx, writer, ref, ids.job, update);
+        });
       },
-      signal,
+      writer === undefined ? signal : jobSignal(writer, signal),
     );
   }
 }
@@ -285,5 +364,5 @@ export function clearSharedMailboxIn(tx: IDBTransaction, account: string, device
   tx.objectStore(storeName).delete(
     IDBKeyRange.bound([prefix, account, device], [prefix, account, device, []]),
   );
-  clearNotificationMailboxIn(tx, account);
+  clearNotificationMailboxIn(tx, account, device);
 }

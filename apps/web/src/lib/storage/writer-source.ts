@@ -28,6 +28,7 @@ export interface WriterState {
   expire: AbortController;
   timer?: ReturnType<typeof setTimeout>;
   current: Current;
+  replacement?: string;
   wallDeadline: number;
   monotonicDeadline: number;
   pending: Set<Promise<unknown>>;

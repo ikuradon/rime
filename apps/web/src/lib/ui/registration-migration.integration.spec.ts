@@ -134,6 +134,7 @@ test.skipIf(!available)("v5 stops before opening an unverified account reservati
   await first.free();
   const state = await boot(rt);
   const pending = required(state.kind === "registering" ? state : undefined, "v5 reservation");
+  requests.length = 0;
   await rawPut(rt.db, STORES.meta, "registration-reservation", {
     v: 5,
     kind: "account",

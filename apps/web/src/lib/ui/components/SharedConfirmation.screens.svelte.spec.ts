@@ -6,7 +6,7 @@ import { cleanup, render, screen, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { freshFactory, hex, tab } from "../../storage/test-support.ts";
-import { SharedMailbox } from "../../worker/shared-mailbox.ts";
+import { approvalFixture, seedCurrentAccount } from "../../storage/test-job-support.ts";
 import { displayHash } from "../../sync/shared-wire.ts";
 import type { ApprovalDisplay } from "../../sync/shared-types.ts";
 import type { Account } from "../account-flow.ts";
@@ -53,9 +53,10 @@ const ids = { account: accountId, device, job };
 async function setup(
   display: ApprovalDisplay,
   options: { now?: () => number; acceptedBy?: string } = {},
-): Promise<SharedMailbox> {
+): Promise<ReturnType<typeof approvalFixture>> {
   const db = tab(freshFactory());
-  const mailbox = new SharedMailbox(db);
+  await seedCurrentAccount(db, device, accountId);
+  const mailbox = approvalFixture(db);
   await mailbox.project(
     accountId,
     device,

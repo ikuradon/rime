@@ -1,7 +1,7 @@
 // Service Worker の観測。既存の処理（push・notificationclick）の中身には手を入れず、
 // WorkerDiagnostics が記録する段階の印（push → claim → 承認 → 終了、クリックの各段階）を時間と件数に変えて送る。
 // 無効のビルドでは何もしない（この関数は pass-through を返し、以降のコードはバンドルから消える）。
-import type { DbSource } from "../storage/index.ts";
+import type { Connection } from "../storage/index.ts";
 import type { StageNotifier } from "../signer/stage.ts";
 import { WorkerDiagnostics } from "../worker/diagnostics.ts";
 import { loadSink } from "./loader.ts";
@@ -17,7 +17,7 @@ declare const RIME_OBS_BUILD: boolean;
 
 export interface WorkerObserver {
   /** push と notificationclick の段階を記録する WorkerDiagnostics。 */
-  diagnostics(db: DbSource): WorkerDiagnostics;
+  diagnostics(db: Connection): WorkerDiagnostics;
   /** 署名器の段階の通知（claim・承認待ち・再開・署名・complete・失敗）。無効のときは undefined。 */
   readonly stage: StageNotifier | undefined;
   /** push イベントの本文（種類とジョブの対応だけを読む）。diagnostics の `push` の直前に呼ぶ。 */
@@ -73,7 +73,7 @@ export class ActiveWorkerObserver implements WorkerObserver {
   }
 
   // 観測のどの失敗（同期・非同期）も、SW のリスナーとジョブ・通知の処理へ伝えない。
-  diagnostics(db: DbSource): WorkerDiagnostics {
+  diagnostics(db: Connection): WorkerDiagnostics {
     try {
       return new ObservedDiagnostics(db, this.timeline);
     } catch {

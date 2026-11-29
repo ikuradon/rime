@@ -76,7 +76,7 @@ export async function publishMembership(
   if (!(await store.save(previous === undefined ? undefined : before, row))) {
     throw new ApiFailure("conflict");
   }
-  if (capsule) await store.clearRecovery();
+  if (capsule) await store.clearRecovery(capsule);
   return { head: row.head, members: row.members };
 }
 

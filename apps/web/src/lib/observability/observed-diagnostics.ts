@@ -1,4 +1,4 @@
-import type { DbSource } from "../storage/index.ts";
+import type { Connection } from "../storage/index.ts";
 import { WorkerDiagnostics, type WorkerEvent } from "../worker/diagnostics.ts";
 import type { WorkerTimeline } from "./timeline.ts";
 
@@ -8,7 +8,7 @@ import type { WorkerTimeline } from "./timeline.ts";
  */
 export class ObservedDiagnostics extends WorkerDiagnostics {
   constructor(
-    db: DbSource,
+    db: Connection,
     private readonly timeline: WorkerTimeline,
   ) {
     super(db);

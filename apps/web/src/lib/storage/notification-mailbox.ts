@@ -1,7 +1,9 @@
+// oxlint-disable eslint/max-lines -- Replacement observations, terminal intents and expiry each use their own transaction.
 import { STORES } from "./schema.ts";
 import { transact, type DbSource } from "./db.ts";
-import { commit, onSuccess } from "./db.ts";
+import { commit, onSuccess, write } from "./db.ts";
 import { isRecord } from "../api/error.ts";
+import { observeCurrentDevice, sameActiveDevice, type CurrentDeviceRef } from "./current-device.ts";
 
 const store = STORES.approvalMailbox;
 const replacement = "approval-notification-replacement";
@@ -19,6 +21,68 @@ interface ApprovalReplacement {
   previous?: string;
   fence: number;
   expiresAt: number;
+  device?: string;
+  revision?: number;
+}
+
+declare const observation: unique symbol;
+interface ReplacementObservation {
+  readonly [observation]: true;
+}
+
+interface ReplacementSnapshot extends Job {
+  current: CurrentDeviceRef;
+  approval: unknown;
+  previous: unknown;
+  cleanup: unknown;
+}
+
+function readReplacement(
+  mailbox: IDBObjectStore,
+  ids: Job,
+  current: CurrentDeviceRef,
+  visit: (observed: ReplacementSnapshot) => void,
+): void {
+  const { account, job } = ids;
+  onSuccess<unknown>(mailbox.get(["shared", account, current.key, job]), (approval) => {
+    onSuccess<unknown>(mailbox.get([replacement, account, job]), (previous) => {
+      onSuccess<unknown>(mailbox.get([cleanup, account, job]), (entry) => {
+        visit({ account, job, current, approval, previous, cleanup: entry });
+      });
+    });
+  });
+}
+
+function matchesReplacement(
+  observed: ReplacementSnapshot,
+  entry: Pick<ApprovalReplacement, "original" | "fence" | "previous">,
+  now: number,
+): boolean {
+  const { current, approval, previous, cleanup: intent } = observed;
+  if (
+    intent !== undefined ||
+    !isRecord(approval) ||
+    approval["job"] !== observed.job ||
+    approval["account"] !== observed.account ||
+    approval["device"] !== current.key ||
+    approval["phase"] !== "ready" ||
+    approval["origin"] !== current.origin ||
+    approval["revision"] !== current.revision ||
+    approval["fence"] !== entry.fence ||
+    approval["notificationInstance"] !== entry.original ||
+    typeof approval["deadline"] !== "number" ||
+    approval["deadline"] <= now
+  )
+    return false;
+  if (entry.previous === undefined) return true;
+  return (
+    isReplacement(previous) &&
+    previous.device === current.key &&
+    previous.revision === current.revision &&
+    previous.fence === entry.fence &&
+    previous.original === entry.original &&
+    (previous.instance === entry.previous || previous.previous === entry.previous)
+  );
 }
 
 export interface CleanupIntent extends Job {
@@ -26,6 +90,8 @@ export interface CleanupIntent extends Job {
   through: number;
   fence?: number;
   expiresAt: number;
+  device?: string;
+  revision?: number;
 }
 
 function isReplacement(value: unknown): value is ApprovalReplacement {
@@ -51,7 +117,12 @@ function isCleanup(value: unknown): value is CleanupIntent {
   );
 }
 
-export function recordCleanup(tx: IDBTransaction, { account, job }: Job, fence?: number): void {
+export function recordCleanup(
+  tx: IDBTransaction,
+  { account, job }: Job,
+  fence?: number,
+  ref?: CurrentDeviceRef,
+): void {
   const through = Date.now();
   const intent: CleanupIntent = {
     account,
@@ -59,20 +130,46 @@ export function recordCleanup(tx: IDBTransaction, { account, job }: Job, fence?:
     id: crypto.randomUUID(),
     through,
     ...(fence === undefined ? {} : { fence }),
+    ...(ref === undefined ? {} : { device: ref.key, revision: ref.revision }),
     expiresAt: through + keepMs,
   };
   const mailbox = tx.objectStore(store);
   mailbox.put(intent, [cleanup, account, job]);
-  mailbox.delete([replacement, account, job]);
+  const entryKey = [replacement, account, job];
+  onSuccess<unknown>(mailbox.get(entryKey), (entry) => {
+    if (
+      !isReplacement(entry) ||
+      entry.device === undefined ||
+      ref === undefined ||
+      entry.device === ref.key
+    )
+      mailbox.delete(entryKey);
+  });
 }
 
-export function clearNotificationMailboxIn(tx: IDBTransaction, account: string): void {
+export function clearNotificationMailboxIn(
+  tx: IDBTransaction,
+  account: string,
+  device: string,
+): void {
   const mailbox = tx.objectStore(store);
-  mailbox.delete(IDBKeyRange.bound([replacement, account], [replacement, account, []]));
-  mailbox.delete(IDBKeyRange.bound([cleanup, account], [cleanup, account, []]));
+  for (const prefix of [replacement, cleanup]) {
+    onSuccess(
+      mailbox.openCursor(IDBKeyRange.bound([prefix, account], [prefix, account, []])),
+      (cursor) => {
+        if (cursor === null) return;
+        const entry: unknown = cursor.value;
+        if (!isRecord(entry) || entry["device"] === undefined || entry["device"] === device)
+          cursor.delete();
+        cursor.continue();
+      },
+    );
+  }
 }
 
 export class NotificationMailbox {
+  private readonly observed = new WeakMap<ReplacementObservation, ReplacementSnapshot>();
+
   constructor(private readonly db: DbSource) {}
 
   replacementFor(
@@ -93,20 +190,78 @@ export class NotificationMailbox {
     );
   }
 
+  async observeReplacement(
+    ids: Job,
+    origin: string,
+    signal: AbortSignal,
+  ): Promise<ReplacementObservation | undefined> {
+    const current = await observeCurrentDevice(this.db, origin, { account: ids.account }, signal);
+    if (current === undefined) return undefined;
+    return transact<ReplacementObservation | undefined>(
+      this.db,
+      [store],
+      "readonly",
+      undefined,
+      (tx, done) => {
+        readReplacement(tx.objectStore(store), ids, current, (observed) => {
+          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Only storage issues observation tokens.
+          const token = Object.freeze({}) as ReplacementObservation;
+          this.observed.set(token, observed);
+          done(token);
+        });
+      },
+      signal,
+    );
+  }
+
+  // oxlint-disable-next-line eslint/max-lines-per-function -- The same transaction compares all observed rows before writing the replacement.
   replace(
     { account, job }: Job,
     entry: Omit<ApprovalReplacement, "expiresAt">,
     signal?: AbortSignal,
-  ): Promise<void> {
-    return commit(
+    observationToken?: ReplacementObservation,
+    now = () => Date.now() / 1000,
+  ): Promise<boolean> {
+    const observed =
+      observationToken === undefined ? undefined : this.observed.get(observationToken);
+    if (observationToken !== undefined) this.observed.delete(observationToken);
+    if (
+      observed === undefined ||
+      observed.account !== account ||
+      observed.job !== job ||
+      !matchesReplacement(observed, entry, now())
+    )
+      return Promise.resolve(false);
+    return write(
       this.db,
-      "approval",
-      (tx) => {
-        tx.objectStore(store).put({ ...entry, expiresAt: Date.now() + keepMs }, [
-          replacement,
-          account,
-          job,
-        ]);
+      "approval-with-revocation-check",
+      false,
+      (tx, done) => {
+        const mailbox = tx.objectStore(store);
+        const { current } = observed;
+        sameActiveDevice(tx, this.db, current, () => {
+          readReplacement(mailbox, { account, job }, current, (actual) => {
+            if (
+              JSON.stringify(actual) !== JSON.stringify(observed) ||
+              !matchesReplacement(actual, entry, now())
+            )
+              return;
+            const { original, instance, previous, fence } = entry;
+            mailbox.put(
+              {
+                original,
+                instance,
+                ...(previous === undefined ? {} : { previous }),
+                fence,
+                device: current.key,
+                revision: current.revision,
+                expiresAt: Date.now() + keepMs,
+              },
+              [replacement, account, job],
+            );
+            done(true);
+          });
+        });
       },
       signal,
     );

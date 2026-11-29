@@ -1,3 +1,4 @@
+import { freshFactory, tab } from "../storage/test-support.ts";
 /* oxlint-disable typescript/no-unsafe-type-assertion -- minimal verified-account and SW fixtures */
 import type { JobOutcome } from "@rime/api-types";
 import { afterEach, expect, test, vi } from "vite-plus/test";
@@ -93,7 +94,7 @@ function setup() {
   const verified = {
     accountId: account,
     key: { publicKey: device },
-    rt: { db: {} },
+    rt: { db: tab(freshFactory()) },
     api: { now: () => 1000, withSignal: () => ({ protocol: 2, request }) },
   } as unknown as Account;
   const start = () => watchSharedApprovals(verified, navigate, banner);

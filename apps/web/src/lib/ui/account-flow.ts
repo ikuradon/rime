@@ -1,5 +1,10 @@
 import type { DeviceList } from "@rime/api-types";
-import { devices, openCurrentDevice, type DeviceKey } from "../account/index.ts";
+import {
+  checkOwnRevocation,
+  devices,
+  openCurrentDevice,
+  type DeviceKey,
+} from "../account/index.ts";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import {
   accountOfDeviceKey,
@@ -9,6 +14,8 @@ import {
   RegistrationProgressConflict,
   type RegistrationProgress,
   loadPairingIdentity,
+  observeCurrentDevice,
+  isCurrentDeviceRevoked,
   type PairingIdentity,
 } from "../storage/index.ts";
 import { openPermissionLog, type PermissionLog } from "../sync/index.ts";
@@ -73,6 +80,7 @@ export function openAccount(
 }
 
 /** 起動時に、この端末がどの段階かを調べる。 */
+// oxlint-disable-next-line eslint/max-lines-per-function -- Boot owns the saved key through the revocation and ready checks.
 export async function boot(rt: Runtime): Promise<Boot> {
   const stored = await loadCurrentDeviceKey(rt.db);
   if (stored === null) return { kind: "none" };
@@ -85,9 +93,28 @@ export async function boot(rt: Runtime): Promise<Boot> {
       if (error instanceof RegistrationProgressConflict) throw new RegistrationUnverified();
       throw error;
     });
-  if (saved !== undefined) return { kind: "registering", key, saved };
+  const ref = await observeCurrentDevice(rt.db, rt.origin, { key: key.publicKey });
+  if (ref !== undefined && (await isCurrentDeviceRevoked(rt.db, ref))) {
+    key.free();
+    return { kind: "revoked" };
+  }
   const accountId = await accountOfDeviceKey(rt.db, key.publicKey);
   const identity = await loadPairingIdentity(rt.db, rt.origin, key.publicKey);
+  if (saved !== undefined || accountId === null || identity === undefined) {
+    if (
+      ref &&
+      (await checkOwnRevocation(
+        rt.wasm,
+        rt.db,
+        apiFor(rt, key).withSignal(AbortSignal.timeout(3000)),
+        ref,
+      ).catch(() => false))
+    ) {
+      key.free();
+      return { kind: "revoked" };
+    }
+    if (saved !== undefined) return { kind: "registering", key, saved };
+  }
   if (accountId === null || identity === undefined) return { kind: "joining", key };
   const account = openAccount(rt, key, accountId, identity);
   try {
@@ -98,7 +125,18 @@ export async function boot(rt: Runtime): Promise<Boot> {
     if (self?.state !== "active") return { kind: "joining", key };
     return { kind: "ready", account, list };
   } catch (error) {
-    if (revokedFailure(error)) return { kind: "revoked" };
+    if (revokedFailure(error)) {
+      if (ref)
+        await checkOwnRevocation(
+          rt.wasm,
+          rt.db,
+          account.api.withSignal(AbortSignal.timeout(3000)),
+          ref,
+        ).catch(() => false);
+      key.free();
+      return { kind: "revoked" };
+    }
+    key.free();
     throw error;
   }
 }

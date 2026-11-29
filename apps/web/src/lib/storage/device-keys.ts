@@ -77,7 +77,13 @@ export async function saveDeviceKey(
   const own = copyBytes(exported);
   try {
     await commit(source, "device-key", (tx, fail, advance, current) => {
-      if (current === undefined || (current.key !== null && current.key !== publicKeyHex)) {
+      const writer = writerState(source);
+      if (
+        current === undefined ||
+        writer === undefined ||
+        writer.replacement === publicKeyHex ||
+        (current.key !== null && current.key !== publicKeyHex && current.key !== writer.replacement)
+      ) {
         fail(new DeviceKeyConflictError());
         return;
       }
@@ -96,8 +102,10 @@ export async function saveDeviceKey(
           if (existing === undefined) fail(new DeviceKeyConflictError());
           return;
         }
-        const writer = writerState(source);
-        if (writer === undefined) throw new Error("registration Writer required");
+        if (existing !== undefined && current.key === writer.replacement) {
+          fail(new DeviceKeyConflictError());
+          return;
+        }
         if (existing === undefined) {
           const record: DeviceKeyRecord = {
             publicKey: publicKeyHex,
@@ -145,6 +153,8 @@ export async function loadCurrentDeviceKey(source: DbSource): Promise<StoredDevi
 
 /** The current device key's public key hex, or `null`. */
 export async function currentDevicePublicKey(source: DbSource): Promise<string | null> {
+  const writer = writerState(source);
+  if (writer?.replacement !== undefined && writer.current.key === writer.replacement) return null;
   const key = await loadCurrentDeviceKey(source);
   return key === null ? null : key.publicKey;
 }

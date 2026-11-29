@@ -1,6 +1,7 @@
 import { Jobs } from "../signer/jobs.ts";
 import { Signer, type SignerOptions } from "../signer/index.ts";
 import { openPermissionLog } from "../sync/index.ts";
+import { fenceJob, type JobWriter } from "../storage/index.ts";
 import { jobProtocol } from "../ui/runtime.ts";
 import { ClockedApi } from "./clocked-api.ts";
 import type { ServerClock } from "./clock.ts";
@@ -18,14 +19,19 @@ export function openSharedSession(
     signal: AbortSignal,
     releaseSignal: AbortSignal,
     startRelease: () => void,
+    writer?: JobWriter,
   ): Promise<SharedSession | null> => {
     const rt = await runtime(origin);
     signal.throwIfAborted();
     const found = await ready(rt);
     if (found === null) return null;
-    const { key, accountId, identity } = found;
+    const { key, accountId, identity, current } = found;
     try {
       signal.throwIfAborted();
+      if (writer !== undefined && !(await fenceJob(rt.db, writer, current, signal))) {
+        key.free();
+        return null;
+      }
       const api = new ClockedApi(
         clock,
         rt.origin,
@@ -46,6 +52,8 @@ export function openSharedSession(
         anchor: identity.anchor,
         api,
         signerKey,
+        current,
+        ...(writer === undefined ? {} : { jobWriter: writer }),
         signal,
       });
       const signer = new Signer({
@@ -56,6 +64,8 @@ export function openSharedSession(
         db,
         wasm,
         log,
+        ...(writer === undefined ? {} : { jobWriter: writer }),
+        ...(writer === undefined ? {} : { writer }),
         ...(stage === undefined ? {} : { stage }),
       });
       return {

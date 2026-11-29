@@ -6,6 +6,7 @@ import {
 } from "../ui/confirm-contract.ts";
 import type { ApprovalMailbox } from "./approval-mailbox.ts";
 import type { WorkerDiagnostics } from "./diagnostics.ts";
+import type { JobWriter } from "../storage/index.ts";
 
 export type OutMessage = ApprovalMessage;
 
@@ -39,6 +40,7 @@ interface Processing {
   signal: AbortSignal | undefined;
   activity: AbortController;
   write?: Promise<void>;
+  writer: JobWriter | undefined;
 }
 
 function key(accountId: string, jobId: string): string {
@@ -75,6 +77,7 @@ export class ApprovalHub {
     jobId: string,
     attempt: string = crypto.randomUUID(),
     signal?: AbortSignal,
+    writer?: JobWriter,
   ): symbol {
     const token = Symbol("attempt");
     this.processing.set(key(accountId, jobId), {
@@ -82,6 +85,7 @@ export class ApprovalHub {
       attempt,
       signal,
       activity: new AbortController(),
+      writer,
     });
     return token;
   }
@@ -110,7 +114,7 @@ export class ApprovalHub {
         ? ({ type: "approval.released", accountId, jobId, attempt: current.attempt } as const)
         : ({ type: "approval.closed", accountId, jobId, reason: ending } as const);
     this.send(reply);
-    return this.mailbox?.end(reply, current.attempt, current.signal).catch(() => {
+    return this.mailbox?.end(reply, current.attempt, current.signal, current.writer).catch(() => {
       this.diagnostics?.record("mailbox-failed", current.attempt);
     });
   }
@@ -144,7 +148,7 @@ export class ApprovalHub {
     return current.write;
   }
 
-  private listen(id: string, entry: Pending, signal?: AbortSignal): void {
+  private listen(id: string, entry: Pending, signal?: AbortSignal, writer?: JobWriter): void {
     const mailbox = this.mailbox;
     if (mailbox === undefined) return;
     let reading = false;
@@ -152,7 +156,7 @@ export class ApprovalHub {
       if (reading || this.pending.get(id) !== entry) return;
       reading = true;
       try {
-        const decision = await mailbox.take(entry.request, entry.attempt, signal);
+        const decision = await mailbox.take(entry.request, entry.attempt, signal, writer);
         if (decision !== null && this.pending.get(id) === entry) this.receive(decision);
       } catch {
         if (signal?.aborted !== true) this.diagnostics?.record("mailbox-failed", entry.attempt);
@@ -177,7 +181,7 @@ export class ApprovalHub {
     } as const;
     this.send(reply);
     void this.save(current, async (mailbox) => {
-      await mailbox.publish(reply, current.activity.signal);
+      await mailbox.publish(reply, current.activity.signal, current.writer);
       this.diagnostics?.record("pending", entry.attempt);
     });
   }
@@ -207,7 +211,7 @@ export class ApprovalHub {
     };
     this.pending.set(id, entry);
     this.publish(current, entry);
-    this.listen(id, entry, current.activity.signal);
+    this.listen(id, entry, current.activity.signal, current.writer);
     signal.addEventListener(
       "abort",
       () => {
@@ -229,7 +233,7 @@ export class ApprovalHub {
         } as const;
         this.send(accepted);
         void this.save(current, (mailbox) =>
-          mailbox.end(accepted, entry.attempt, current.activity.signal),
+          mailbox.end(accepted, entry.attempt, current.activity.signal, current.writer),
         );
       }
       return approval;

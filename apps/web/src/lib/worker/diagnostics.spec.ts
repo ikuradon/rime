@@ -1,6 +1,36 @@
-import { expect, test } from "vite-plus/test";
+import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import { DIAGNOSTIC_LIMIT, WorkerDiagnostics } from "./diagnostics.ts";
+
+beforeEach(() => {
+  const scope = Object.defineProperty(function SimulatedServiceWorker() {}, Symbol.hasInstance, {
+    value: (target: unknown) => target === globalThis,
+  });
+  vi.stubGlobal("ServiceWorkerGlobalScope", scope);
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+test("a page can record its notification events but cannot append worker events", async () => {
+  vi.stubGlobal("document", {});
+  const db = tab(freshFactory());
+  try {
+    const diagnostics = new WorkerDiagnostics(db);
+    const attempt = crypto.randomUUID();
+    diagnostics.record("claim", attempt);
+    diagnostics.local("notice-approval", { attempt });
+    diagnostics.local("click-page-received", { attempt });
+    diagnostics.local("approval-message-ignored", { attempt });
+    await diagnostics.flush();
+    expect((await diagnostics.read()).map(({ event }) => event)).toEqual([
+      "click-page-received",
+      "approval-message-ignored",
+    ]);
+  } finally {
+    db.close();
+  }
+});
 
 test("the ring stores only timestamps, fixed event names and random attempt IDs", async () => {
   const factory = freshFactory();

@@ -5,12 +5,17 @@ import {
   Connection,
   loadCurrentDeviceKey,
   loadPairingIdentity,
+  observeCurrentDevice,
 } from "../storage/index.ts";
 import { jobProtocol, loadWasm, type Runtime } from "../ui/runtime.ts";
 import { boundedSync } from "./clock-sync.ts";
 import type { ServerClock } from "./clock.ts";
 
 let shared: Runtime | undefined;
+let connection: Connection | undefined;
+export function useWorkerConnection(db: Connection): void {
+  connection = db;
+}
 
 /** SW に一つだけ。画面と違って window がないので、オリジンは SW 自身の場所から取る。 */
 export async function runtime(origin: string): Promise<Runtime> {
@@ -20,7 +25,7 @@ export async function runtime(origin: string): Promise<Runtime> {
   shared ??= {
     wasm,
     protocol: jobProtocol,
-    db: new Connection(),
+    db: (connection ??= new Connection()),
     origin: dev ? webOrigin : origin,
     ...(dev ? { requestOrigin: origin } : {}),
   };
@@ -38,7 +43,14 @@ export async function ready(rt: Runtime) {
   try {
     const accountId = await accountOfDeviceKey(rt.db, key.publicKey);
     const identity = await loadPairingIdentity(rt.db, rt.origin, key.publicKey);
-    if (accountId !== null && identity !== undefined) return { key, accountId, identity };
+    if (accountId !== null && identity?.accountId === accountId) {
+      const current = await observeCurrentDevice(rt.db, rt.origin, {
+        key: key.publicKey,
+        account: accountId,
+      });
+      if (current !== undefined && current.revokedAccount === undefined)
+        return { key, accountId, identity, current };
+    }
   } catch (error) {
     key.free();
     throw error;

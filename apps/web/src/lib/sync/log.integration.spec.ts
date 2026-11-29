@@ -6,7 +6,7 @@ import {
 } from "../account/integration-support.ts";
 import { revokeDevice } from "../account/index.ts";
 import { decide } from "../policy/index.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, seedDevice, seedAccount, tab } from "../storage/test-support.ts";
 import {
   append,
   current,
@@ -177,6 +177,8 @@ test.skipIf(!available)(
         await rotate(d2.log, await rotationVersion(d2.log, client));
         const { seq } = await append(d2.log, decision(client, "kit-logout", { kind: "logout" }));
         const cleanDb = tab(freshFactory());
+        await seedDevice(cleanDb, kit.key.publicKey, kit.key.export());
+        await seedAccount(cleanDb, kit.key.publicKey, d1.account);
         try {
           const recovered = await current(kit.reopen(undefined, cleanDb), seq);
           expect(decide(recovered.clients.get(client), signRequest)).toMatchObject({

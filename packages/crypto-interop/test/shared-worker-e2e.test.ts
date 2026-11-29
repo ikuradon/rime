@@ -33,7 +33,7 @@ import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
 import { historyFromOutcome } from "../../../apps/web/src/lib/sync/shared-state.ts";
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
-import { STORES } from "../../../apps/web/src/lib/storage/index.ts";
+import { STORES, fenceJob, observeCurrentDevice } from "../../../apps/web/src/lib/storage/index.ts";
 import { hex, rawPut } from "../../../apps/web/src/lib/storage/test-support.ts";
 import { e2eEnabled, launchSignerFixture, rustClient } from "./signer-fixture.ts";
 
@@ -101,6 +101,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     const makeWorker = (device: typeof local) =>
       new SharedWorker({
         db: device.db,
+        origin: server.publicOrigin,
         locks: device === d1 ? primaryLocks : new SharedLocks(),
         notifier,
         syncClock: () => Promise.resolve(true),
@@ -111,7 +112,18 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
         stage: (stage, id) => {
           stages.push([stage, id]);
         },
-        open: (signal, releaseSignal, release) => {
+        open: async (signal, releaseSignal, release, writer) => {
+          const ref = await observeCurrentDevice(
+            device.db,
+            server.publicOrigin,
+            { key: device.key.publicKey, account: d1.account },
+            signal,
+          );
+          if (
+            ref === undefined ||
+            (writer !== undefined && !(await fenceJob(device.db, writer, ref, signal)))
+          )
+            return null;
           // oxlint-disable-next-line unicorn/consistent-function-scoping -- fresh transport belongs to each gated session
           const transport: typeof fetch = (input, init) => {
             const target = new URL(requestUrl(input)).pathname;
@@ -205,6 +217,8 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
             key: device.key,
             anchor: device.anchor,
             signal,
+            current: ref,
+            ...(writer === undefined ? {} : { jobWriter: writer }),
           });
           const signer = new Signer({
             api,
@@ -214,18 +228,20 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
             db: device.db,
             wasm: fixture.wasm,
             log,
+            ...(writer === undefined ? {} : { jobWriter: writer }),
             stage: (stage, id) => {
               stages.push([stage, id]);
             },
           });
-          return Promise.resolve({
+          return {
             account: d1.account,
             device: device.key.publicKey,
             jobs: new Jobs(api),
             log,
+            ...(writer === undefined ? {} : { writer }),
             run: (outcome) => signer.handleShared(outcome),
             close() {},
-          });
+          };
         },
       });
     let worker = makeWorker(d1);
@@ -321,7 +337,10 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       "expiresAt",
       "fence",
       "job",
+      "notificationInstance",
+      "origin",
       "phase",
+      "revision",
     ]);
     const beforeChoice = observed.length;
     await expect(

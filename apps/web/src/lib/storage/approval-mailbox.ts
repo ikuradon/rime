@@ -1,5 +1,9 @@
+// oxlint-disable eslint/max-lines -- the legacy mailbox owns its ticket, attempt and job lifetime
 import { commit, onSuccess, transact, write, type DbSource } from "./db.ts";
 import { STORES } from "./schema.ts";
+import { currentStores, observeCurrentDevice, sameActiveDevice } from "./current-device.ts";
+import { fenceJob, jobDevice, jobSignal, sameJob, type JobWriter } from "./job-writer.ts";
+import { recoveryOrigins } from "../account/recovery-origin.ts";
 import {
   parseApproval,
   parseApprovalMessage,
@@ -17,6 +21,8 @@ interface Mail {
   answered: number;
   reply?: Reply;
   decision?: Decision;
+  device?: string;
+  revision?: number;
 }
 
 function fromStore(value: unknown): Mail | undefined {
@@ -30,6 +36,25 @@ const KEEP_MS = 5 * 60_000;
 const storeName = STORES.approvalMailbox;
 export const MAILBOX_IO_MS = 2000;
 const timeout = () => AbortSignal.timeout(MAILBOX_IO_MS);
+declare const RIME_WEB_ORIGIN: string;
+
+function mailboxOrigin(): string {
+  const here = globalThis.location?.origin;
+  if (here?.startsWith("https:")) return here;
+  return typeof RIME_WEB_ORIGIN === "string" ? RIME_WEB_ORIGIN : recoveryOrigins().webOrigin;
+}
+
+export function clearLegacyMailboxIn(tx: IDBTransaction, account: string, device: string): void {
+  const mailbox = tx.objectStore(storeName);
+  const rows = mailbox.openCursor(IDBKeyRange.bound([account], [account, []]));
+  onSuccess(rows, function sweep(cursor) {
+    if (cursor === null) return;
+    const stored: unknown = cursor.value;
+    const row = fromStore(stored);
+    if (row?.device === undefined || row.device === device) cursor.delete();
+    cursor.continue();
+  });
+}
 
 // AbortSignal.any is unavailable in the older Safari versions that support Web Push.
 async function within<T>(
@@ -55,36 +80,66 @@ async function within<T>(
 }
 
 export class ApprovalMailbox {
-  constructor(private readonly db: DbSource) {}
+  constructor(
+    private readonly db: DbSource,
+    private readonly origin = mailboxOrigin(),
+  ) {}
 
-  private update<T>(
+  async bindJob(writer: JobWriter, account: string, signal: AbortSignal): Promise<boolean> {
+    const ref = await observeCurrentDevice(this.db, this.origin, { account }, signal);
+    return ref !== undefined && (await fenceJob(this.db, writer, ref, signal));
+  }
+
+  // oxlint-disable-next-line eslint/max-lines-per-function -- Current device, job and mailbox row are checked in one write.
+  private async update<T>(
     ids: ApprovalIds,
     initial: T,
     change: (mail: Mail, save: () => void) => T,
     signal = timeout(),
+    writer?: JobWriter,
   ): Promise<T> {
     const key = [ids.accountId, ids.jobId];
+    const ref =
+      writer === undefined
+        ? await observeCurrentDevice(this.db, this.origin, { account: ids.accountId }, signal)
+        : jobDevice(writer);
+    if (ref === undefined || ref.account !== ids.accountId) return initial;
     return write(
       this.db,
-      "approval",
+      "approval-with-revocation-check",
       initial,
       (tx, done) => {
-        const store = tx.objectStore(storeName);
-        const now = Date.now();
-        onSuccess<unknown>(store.get(key), (stored) => {
-          const value = fromStore(stored);
-          const mail =
-            value !== undefined && value.expiresAt > now
-              ? value
-              : { requested: 0, answered: 0, expiresAt: now + KEEP_MS };
-          done(
-            change(mail, () => {
-              store.put(mail, key);
-            }),
-          );
+        const perform = () => {
+          const store = tx.objectStore(storeName);
+          const now = Date.now();
+          onSuccess<unknown>(store.get(key), (stored) => {
+            const value = fromStore(stored);
+            const mail =
+              value !== undefined &&
+              value.device === ref.key &&
+              value.revision === ref.revision &&
+              value.expiresAt > now
+                ? value
+                : {
+                    requested: 0,
+                    answered: 0,
+                    expiresAt: now + KEEP_MS,
+                    device: ref.key,
+                    revision: ref.revision,
+                  };
+            done(
+              change(mail, () => {
+                store.put(mail, key);
+              }),
+            );
+          });
+        };
+        sameActiveDevice(tx, this.db, ref, () => {
+          if (writer === undefined) perform();
+          else sameJob(tx, writer, ref, ids.jobId, perform);
         });
       },
-      signal,
+      writer === undefined ? signal : jobSignal(writer, signal),
     );
   }
 
@@ -103,27 +158,47 @@ export class ApprovalMailbox {
     );
   }
 
-  read(ids: ApprovalIds, ticket: number): Promise<Reply | null> {
+  async read(ids: ApprovalIds, ticket: number): Promise<Reply | null> {
+    const signal = timeout();
+    const ref = await observeCurrentDevice(
+      this.db,
+      this.origin,
+      { account: ids.accountId },
+      signal,
+    );
+    if (ref === undefined) return null;
     return transact<Reply | null>(
       this.db,
-      [storeName],
+      [...currentStores, storeName, STORES.permissionLog],
       "readonly",
       null,
       (tx, done) => {
-        onSuccess<unknown>(tx.objectStore(storeName).get([ids.accountId, ids.jobId]), (stored) => {
-          const mail = fromStore(stored);
-          if (mail === undefined || mail.expiresAt <= Date.now()) return;
-          const reply = parseApprovalMessage(mail.reply, ids);
-          if (reply?.type === "approval.pending" && (mail.answered < ticket || mail.decision))
-            return;
-          done(reply);
+        sameActiveDevice(tx, this.db, ref, () => {
+          onSuccess<unknown>(
+            tx.objectStore(storeName).get([ids.accountId, ids.jobId]),
+            (stored) => {
+              const mail = fromStore(stored);
+              if (
+                mail === undefined ||
+                mail.device !== ref.key ||
+                mail.revision !== ref.revision ||
+                mail.expiresAt <= Date.now()
+              )
+                return;
+              const reply = parseApprovalMessage(mail.reply, ids);
+              if (reply?.type === "approval.pending" && (mail.answered < ticket || mail.decision))
+                return;
+              done(reply);
+            },
+          );
         });
       },
-      timeout(),
+      signal,
     );
   }
 
-  async publish(message: Pending, owner?: AbortSignal): Promise<void> {
+  async publish(message: Pending, owner?: AbortSignal, writer?: JobWriter): Promise<void> {
+    if (writer === undefined) return;
     const { request } = message;
     const reply = parseApprovalMessage(message, request);
     if (reply === null) throw new Error("invalid approval pending");
@@ -140,12 +215,19 @@ export class ApprovalMailbox {
           save();
         },
         signal,
+        writer,
       );
     });
   }
 
   /** Only the worker holding this attempt calls this, during its ask wait. */
-  take(ids: ApprovalIds, attempt: string, owner?: AbortSignal): Promise<Decision | null> {
+  take(
+    ids: ApprovalIds,
+    attempt: string,
+    owner?: AbortSignal,
+    writer?: JobWriter,
+  ): Promise<Decision | null> {
+    if (writer === undefined) return Promise.resolve(null);
     return within(owner, (signal) =>
       this.update<Decision | null>(
         ids,
@@ -160,6 +242,7 @@ export class ApprovalMailbox {
           return mail.decision ?? null;
         },
         signal,
+        writer,
       ),
     );
   }
@@ -180,7 +263,13 @@ export class ApprovalMailbox {
     });
   }
 
-  async end(reply: Exclude<Reply, Pending>, attempt: string, owner?: AbortSignal): Promise<void> {
+  async end(
+    reply: Exclude<Reply, Pending>,
+    attempt: string,
+    owner?: AbortSignal,
+    writer?: JobWriter,
+  ): Promise<void> {
+    if (writer === undefined) return;
     await within(owner, (signal) =>
       this.update(
         reply,
@@ -188,6 +277,7 @@ export class ApprovalMailbox {
         (mail, save) => {
           // An automatic job with no waiting page needs no mailbox entry.
           if (mail.requested === 0 && mail.reply === undefined) return;
+          if (mail.reply && "attempt" in mail.reply && mail.reply.attempt !== attempt) return;
           if (
             reply.type !== "approval.closed" &&
             (mail.reply === undefined ||
@@ -200,6 +290,7 @@ export class ApprovalMailbox {
           save();
         },
         signal,
+        writer,
       ),
     );
   }
