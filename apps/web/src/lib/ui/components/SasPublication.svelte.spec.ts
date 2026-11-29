@@ -1,18 +1,20 @@
-// oxlint-disable import/max-dependencies -- Exercise the receiver, signed send hook, Writer and UI together.
 import { locks } from "node:worker_threads";
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeAll, expect, test, vi } from "vite-plus/test";
-import type { AccountWasm, DeviceKey, SasAttempt, SasMessage } from "../../account/wasm.ts";
-import { registrationClient } from "../../account/writer-client.ts";
-import { ApiClient, ApiFailure } from "../../api/index.ts";
-import { startRecipientSas } from "../../pairing/sas-start.ts";
-import {
-  acquireRegistration,
-  saveDeviceKey,
-  type recordSasPublishing,
-} from "../../storage/index.ts";
+import type { DeviceKey } from "../../account/wasm.ts";
+import { ApiFailure } from "../../api/index.ts";
 import { freshFactory, tab } from "../../storage/test-support.ts";
-import { SasEnded, type SasUi } from "../sas-flow.ts";
+import type { recordSasPublishing } from "../../storage/index.ts";
+import type { SasUi } from "../sas-flow.ts";
+import {
+  attemptOverrides,
+  key,
+  never,
+  puts,
+  runRecipient,
+  shortRequestTimeout,
+  shown,
+} from "./session-support.ts";
 import SasSession from "./SasSession.svelte";
 
 const recordPublishing = vi.hoisted(() => vi.fn<typeof recordSasPublishing>());
@@ -28,71 +30,8 @@ afterEach(() => {
   cleanup();
   recordPublishing.mockReset();
   vi.restoreAllMocks();
+  attemptOverrides.current = {};
 });
-
-const sid = "01".repeat(16);
-const origin = "https://rime.example";
-const key: DeviceKey = {
-  publicKey: "ab".repeat(32),
-  export: () => Uint8Array.of(1),
-  signRequest: () => "fixture signature",
-  free() {},
-};
-
-// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Only the SAS start runs in this fixture.
-const wasm = {
-  SasAttempt: {
-    async startRecipientRecorded(
-      _key: DeviceKey,
-      _origin: string,
-      record: (id: string) => Promise<void>,
-    ): Promise<[SasAttempt, SasMessage]> {
-      await record(sid);
-      const attempt: SasAttempt = {
-        receive: vi.fn<SasAttempt["receive"]>(),
-        emojiIndices: vi.fn<SasAttempt["emojiIndices"]>(),
-        confirmLocal: vi.fn<SasAttempt["confirmLocal"]>(),
-        finish: vi.fn<SasAttempt["finish"]>(),
-        finishWithPin: vi.fn<SasAttempt["finishWithPin"]>(),
-        free() {},
-      };
-      return [attempt, { sid, kind: "commit2", value: new Uint8Array(32), free() {} }];
-    },
-  },
-} as AccountWasm;
-
-async function runRecipient(
-  db: ReturnType<typeof tab>,
-  transport: typeof fetch,
-  ui: SasUi,
-  signal: AbortSignal,
-  signer: DeviceKey = key,
-) {
-  const lease = await acquireRegistration(db, { origin, kind: "join", mode: "sas", signal });
-  try {
-    await saveDeviceKey(lease.writer, signer.publicKey, signer.export());
-    // As in the D2 flow (device-flow.ts): an aborted request ends without waiting for transport.
-    const api = registrationClient(
-      new ApiClient(origin, signer, transport).interruptOnAbort(),
-      lease.writer,
-    );
-    const driver = await startRecipientSas({
-      wasm,
-      api,
-      key: signer,
-      lease,
-      onView(view) {
-        ui.onView(view);
-      },
-    });
-    driver.start();
-    const outcome = await driver.result();
-    if (!outcome.ok) throw new SasEnded(outcome.reason);
-    outcome.handle.free();
-  } finally {
-    await lease.end();
-  }
-}
 
 test.each([
   ["typed storage failure", new ApiFailure("storage_failed")],
@@ -132,47 +71,10 @@ test.each([
   10_000,
 );
 
-/** Shortens the comparison's 8-second request limit so a request without an answer times out. */
-function shortRequestTimeout(): void {
-  const timeout = AbortSignal.timeout.bind(AbortSignal);
-  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(ms === 8000 ? 30 : ms));
-}
-
-function never(_input: RequestInfo | URL, options?: RequestInit): Promise<Response> {
-  return new Promise((_resolve, fail) => {
-    options?.signal?.addEventListener("abort", () => {
-      fail(new DOMException("fixture aborted", "AbortError"));
-    });
-  });
-}
-
-async function shown(transport: typeof fetch, signer: DeviceKey = key) {
-  const db = tab(freshFactory());
-  const close = vi.fn<() => void>();
-  try {
-    render(SasSession, {
-      role: "d2",
-      page: new AbortController().signal,
-      run: (ui: SasUi, signal: AbortSignal) => runRecipient(db, transport, ui, signal, signer),
-      close,
-    });
-    const alert = await screen.findByRole("alert");
-    await fireEvent.click(await screen.findByRole("button", { name: "照合画面を閉じる" }));
-    expect(close).toHaveBeenCalledTimes(1);
-    return alert.textContent ?? "";
-  } finally {
-    db.close();
-  }
-}
-
 /** The create is accepted; every later request goes unanswered. */
 function createdThenSilent(input: RequestInfo | URL, options?: RequestInit): Promise<Response> {
   if (options?.method === "PUT") return Promise.resolve(new Response(null, { status: 204 }));
   return never(input, options);
-}
-
-function puts(transport: ReturnType<typeof vi.fn<typeof fetch>>): number {
-  return transport.mock.calls.filter(([, options]) => options?.method === "PUT").length;
 }
 
 test("a sent create that times out says its result is unconfirmed (N1)", async () => {
@@ -211,7 +113,7 @@ test("a signing failure sends nothing and says this device could not prepare (N2
       throw new Error("fixture signer failure");
     },
   };
-  const text = await shown(transport, broken);
+  const text = await shown(transport, { signer: broken });
   expect(recordPublishing).not.toHaveBeenCalled();
   expect(transport).not.toHaveBeenCalled();
   expect(text).toContain("この端末で照合の準備を終えられませんでした");
