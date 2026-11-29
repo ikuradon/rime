@@ -113,8 +113,16 @@ function referencedMemberNames(object, field, scope, seen) {
       object.type === "ArrayExpression" &&
       Array.isArray(object["elements"]) &&
       /^(?:0|[1-9]\d*)$/u.test(field)
-    )
-      return referencedNames(object["elements"][Number(field)], scope, seen);
+    ) {
+      /** @type {unknown[]} */
+      const elements = object["elements"];
+      const index = Number(field);
+      const spread = elements.findIndex(
+        (element) => expression(element) && element.type === "SpreadElement",
+      );
+      if (spread !== -1 && index >= spread) return [];
+      return referencedNames(elements[index], scope, seen);
+    }
     if (object.type === "ObjectExpression" && Array.isArray(object["properties"])) {
       /** @type {unknown[]} */
       const properties = object["properties"];
@@ -205,12 +213,10 @@ function reflectsGlobal(name, args, scope) {
       refersToGlobal(second, scope)
     );
   if (name.endsWith(".apply")) {
-    if (second?.type !== "ArrayExpression") return second !== undefined;
+    const enumerates = enumerators.has(name.slice(0, -6));
+    if (second?.type !== "ArrayExpression") return !enumerates && second !== undefined;
     const [target, key] = second.elements;
-    return (
-      (enumerators.has(name.slice(0, -6)) || key?.type !== "Literal") &&
-      refersToGlobal(target, scope)
-    );
+    return (enumerates || key?.type !== "Literal") && refersToGlobal(target, scope);
   }
   return false;
 }
