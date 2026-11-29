@@ -1171,7 +1171,7 @@ test("t198-2 N3: a stopped re-approval whose cancellation is not yet written kee
   // 承認の停止（この操作の結果）と、取り消しの後始末（残っている作業）は別に言う。
   expect(narrowingText()).toContain("この操作は、残す許可を承認し直さずに止まりました");
   expect(screen.getByTestId("cleanup").textContent).toContain(
-    "取り消し（後始末）が、まだ終わっていません",
+    "仮の記録の取り消しが完了したか、まだ確認できていません",
   );
   expect(screen.getByTestId("cleanup").textContent).toContain("ページを閉じると");
   expect(mocks.resumeApprovals).toHaveBeenLastCalledWith(expect.anything(), expect.any(Function), [
@@ -1183,5 +1183,68 @@ test("t198-2 N3: a stopped re-approval whose cancellation is not yet written kee
     expect(mocks.resumeApprovals).toHaveBeenCalledWith(expect.anything(), expect.any(Function), [
       leftover,
     ]);
+  });
+});
+
+/** 取り消しを確かめられなかった（CancelPending）2 段の縮小を、画面から起こす。 */
+function stoppedWithCleanup(): PendingApproval {
+  const leftover: PendingApproval = {
+    ...mine,
+    stage: "cancel",
+    rejected: { code: "conflict", status: 409 },
+  };
+  mocks.revokeRange.mockRejectedValueOnce(
+    new NarrowedOnly(
+      new CancelPending("conflict", 409, leftover),
+      client,
+      narrowedAt,
+      "stopped",
+      mine,
+    ),
+  );
+  mocks.reapprovalOutcome.mockResolvedValue("stopped");
+  return leftover;
+}
+
+test("t198-3 stale stage: a cleanup whose cancel stage could not be saved over an older saved stage of the same operation is retried as the cancel, and closing the page loses it", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([wideRow]);
+  const leftover = stoppedWithCleanup();
+  // 保存には、同じ操作の古い段階（http）だけが残っている（取消の段階への更新が書けなかった）。
+  mocks.savedNarrowings.mockReturnValue([{ ...mine, stage: "http" }]);
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  await waitFor(() => {
+    expect(phase()).toBe("stopped");
+  });
+  // 再開には、メモリの取消の段階を渡す（保存の古い段階から、開始の要求に戻さない）。
+  const held = mocks.resumeApprovals.mock.lastCall?.[2] ?? [];
+  expect(held).toContainEqual(leftover);
+  // 引き継げるかは、同じ操作の取消の段階が保存できたかで決める。
+  expect(screen.getByTestId("cleanup").textContent).toContain("ページを閉じると");
+});
+
+test("t198-3 same client: the next narrowing of the same app, even when it stops on a conflict, keeps the unconfirmed cleanup and its retry", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([wideRow]);
+  const leftover = stoppedWithCleanup();
+  mocks.savedNarrowings.mockReturnValue([]);
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  await waitFor(() => {
+    expect(phase()).toBe("stopped");
+  });
+  expect(screen.getByTestId("cleanup")).toBeTruthy();
+  // 同じアプリで次の縮小を始め、それが競合で止まる。
+  mocks.revokeRange.mockRejectedValueOnce(new ApiFailure("conflict", 409));
+  await user.click(screen.getByRole("button", { name: "範囲をまとめて取り消す" }));
+  expect(await screen.findByText(/別の操作と重なりました/u)).toBeTruthy();
+  expect(screen.getByTestId("cleanup").textContent).toContain("ページを閉じると");
+  mocks.resumeApprovals.mockClear();
+  await user.click(screen.getByRole("button", { name: "後始末を続ける" }));
+  await waitFor(() => {
+    expect(mocks.resumeApprovals.mock.lastCall?.[2] ?? []).toContainEqual(leftover);
   });
 });

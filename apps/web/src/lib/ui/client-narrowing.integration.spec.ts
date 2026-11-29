@@ -1421,3 +1421,84 @@ for (const [label, tabOf, extra, moveHead] of unprovable) {
     60_000,
   );
 }
+
+// ───── 差し戻し 3（t198-3）: 同じ操作では、メモリの取消の段階を保存の古い段階より優先する ─────
+
+/** 承認の保存のうち、取消の段階（stage: cancel）の書き込みだけが失敗する（それより前の段階は書ける）。 */
+function failingCancelStageStorage(): NonNullable<ClientSettings["pending"]> {
+  return {
+    getItem: (key) => localStorage.getItem(key),
+    removeItem: (key) => {
+      localStorage.removeItem(key);
+    },
+    key: (index) => localStorage.key(index),
+    get length() {
+      return localStorage.length;
+    },
+    setItem: (key, value) => {
+      if (key.startsWith("rime.pending-approval:") && value.includes('"stage":"cancel"'))
+        throw new Error("QuotaExceededError");
+      localStorage.setItem(key, value);
+    },
+  };
+}
+
+/** StartSessionRequest（POST /v1/sessions）を数える。 */
+function countingSessions(
+  settings: ClientSettings,
+  server: DeviceServer,
+): ClientSettings & { sessions: number[] } {
+  const sessions: number[] = [];
+  const api = new ApiClient(
+    settings.api.origin,
+    settings.api.signer,
+    (input, options) => {
+      const path = new URL(requestUrl(input)).pathname;
+      if (path === "/v1/sessions" && options?.method === "POST") sessions.push(sessions.length);
+      return server.forward(input, options);
+    },
+    server.address,
+    settings.api.protocol,
+  );
+  return { ...settings, api, sessions };
+}
+
+test.skipIf(!available)(
+  "t198-3 N3: when only the cancel stage could not be saved over the older http stage, the in-page retry cancels and never returns to the start request",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const storage = failingCancelStageStorage();
+      const stale = {
+        ...row,
+        session: { ...required(row.session, "server row"), generation: generation(row) + 9 },
+      };
+      const failure = await revokeRange({ ...refusingCancel(settings), pending: storage }, stale, {
+        from: 40_000,
+        to: 50_000,
+      }).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ state: "stopped" });
+      const { op } = cancelPending(narrowedOnly(failure).reason);
+      // 保存には、同じ操作の古い段階（http）だけが残る。
+      expect(loadPending(settings)).toMatchObject([{ operationId: op.operationId, stage: "http" }]);
+      expect(await pendingKinds(settings)).toContain("approve_session");
+      // ページの中の再試行（ログは取消を受け付けるようになった。取消の段階はまだ保存できない）。
+      const retrying = countingSessions({ ...settings, pending: storage }, server);
+      const resumed = await resumeApprovals(retrying, undefined, [op]).catch(
+        (error: unknown) => error,
+      );
+      expect(resumed).toBeInstanceOf(ApprovalStopped);
+      expect(resumed).not.toBeInstanceOf(CancelPending);
+      // 開始の要求に戻らない（再付与の経路を通らない）。仮の記録は取り消され、許可は戻らない。
+      expect(retrying.sessions).toEqual([]);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      expect(await decision(settings, client, encrypt)).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
