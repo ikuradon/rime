@@ -1209,7 +1209,7 @@ test.skipIf(!available)(
         permissions: { ...shown.permissions, signKinds: [1, 6, 7] },
         shown,
         sentAfter: sent.head.seq,
-        sentMemberVersion: memberVersionOf(sent),
+        sentHead: sent.head,
         stage: "provisional",
       };
       savePending(settings, saved);
@@ -1220,7 +1220,7 @@ test.skipIf(!available)(
       expect(await pendingKinds(settings)).not.toContain("approve_session");
       // ログの世代が交代する（端末が加わる）。解決した操作の一意のタグは、新しい世代に持ち越されない。
       await secondDevice(server, account, 2);
-      expect(memberVersionOf(await snapshotOf(settings.log))).not.toBe(saved.sentMemberVersion);
+      expect(memberVersionOf(await snapshotOf(settings.log))).not.toBe(memberVersionOf(sent));
       // A タブが、読み込み済みの同じ保存を続ける: 元の記録の有無を確かめられないので、新しい位置に書かない。
       savePending(settings, readByA);
       const tabA = countingProvisional(settings);
@@ -1277,7 +1277,7 @@ test.skipIf(!available)(
       // 承認は止まったが、仮の記録の取り消し（後始末）は残っている。保存には無い。
       const cleanup = narrowedOnly(failure).reason;
       expect(cleanup).toBeInstanceOf(CancelPending);
-      const op = required((cleanup as Partial<CancelPending>).op, "the cleanup held in memory");
+      const { op } = cancelPending(cleanup);
       expect(op).toMatchObject({ stage: "cancel", client });
       expect(loadPending(settings)).toEqual([]);
       expect(await pendingKinds(settings)).toContain("approve_session");
@@ -1352,11 +1352,24 @@ function hidingMemberVersion(settings: ClientSettings): ClientSettings {
 
 type Sent = Awaited<ReturnType<typeof snapshotOf>>;
 
+/** 関係の無い記録（bunker の秘密の発行）で head を進める（move が false なら何もしない）。 */
+async function moveHeadIf(settings: ClientSettings, move: boolean): Promise<string> {
+  if (!move) return "appended";
+  return (await settings.log.issueBunkerSecret(await snapshotOf(settings.log))).result;
+}
+
+function cancelPending(error: unknown): CancelPending {
+  if (!(error instanceof CancelPending)) throw new TypeError("expected CancelPending");
+  return error;
+}
+/** 差し戻し 1 の形の保存（送った時点の memberVersion だけを持ち、head を持たない）も作れる。 */
+type SavedFields = Partial<PendingApproval> & { sentMemberVersion?: number | null };
+
 /** 同じ位置と証明できない再開の 3 つの場合: [名前, 再開するタブ, 保存の項目, 関係の無い記録で head を進めるか]。 */
 const unprovable: [
   string,
   (settings: ClientSettings) => ClientSettings,
-  (sent: Sent) => Partial<PendingApproval>,
+  (sent: Sent) => SavedFields,
   boolean,
 ][] = [
   // 同じメンバー版のまま head が進む（同じメンバー版の次の正規のチェックポイントでも、こうなり得る。タグの鍵は変わる）。
@@ -1393,10 +1406,7 @@ for (const [label, tabOf, extra, moveHead] of unprovable) {
         const sent = await snapshotOf(tab.log);
         savePending(settings, savedKindOn(sent, client, row, extra(sent)));
         // 関係の無い記録（このアプリの狭める記録・接続は変わらない）で head を進める。
-        const moved = moveHead
-          ? await settings.log.issueBunkerSecret(await snapshotOf(settings.log))
-          : { result: "appended" };
-        expect(moved.result).toBe("appended");
+        expect(await moveHeadIf(settings, moveHead)).toBe("appended");
         const counting = countingProvisional(tab);
         const resumed = await resumeApprovals(counting).catch((error: unknown) => error);
         expect(counting.results).toEqual([]);

@@ -1146,14 +1146,14 @@ test("t198-2: an unconfirmed re-approval that could not be saved keeps its resum
 test("t198-2 N3: a stopped re-approval whose cancellation is not yet written keeps the cleanup apart from the stop, retries it in the page and says closing the page loses it", async () => {
   protocol.value = 2;
   mocks.listClients.mockResolvedValue([wideRow]);
-  const cleanup: PendingApproval = {
+  const leftover: PendingApproval = {
     ...mine,
     stage: "cancel",
     rejected: { code: "conflict", status: 409 },
   };
   mocks.revokeRange.mockRejectedValueOnce(
     new NarrowedOnly(
-      new CancelPending("conflict", 409, cleanup),
+      new CancelPending("conflict", 409, leftover),
       client,
       narrowedAt,
       "stopped",
@@ -1175,13 +1175,13 @@ test("t198-2 N3: a stopped re-approval whose cancellation is not yet written kee
   );
   expect(screen.getByTestId("cleanup").textContent).toContain("ページを閉じると");
   expect(mocks.resumeApprovals).toHaveBeenLastCalledWith(expect.anything(), expect.any(Function), [
-    cleanup,
+    leftover,
   ]);
   mocks.resumeApprovals.mockClear();
   await user.click(screen.getByRole("button", { name: "後始末を続ける" }));
   await waitFor(() => {
     expect(mocks.resumeApprovals).toHaveBeenCalledWith(expect.anything(), expect.any(Function), [
-      cleanup,
+      leftover,
     ]);
   });
 });

@@ -40,6 +40,21 @@ export class ApprovalUnconfirmed extends Error {
 export class ApprovalStopped extends ApiFailure {}
 
 /**
+ * サーバがはっきり拒否した（この操作は効かない＝停止）が、仮の記録の取り消し（cancel_session）をまだ確かめていない
+ * （N3、t198-2）。`op` は取り消しの段階の操作で、確かめるまでメモリにも持ち、再試行に渡す（保存が書けなくても続けられる）。
+ * 承認の停止（この操作の結果）と、後始末が残っていること（残った作業）は別のこと。
+ */
+export class CancelPending extends ApprovalStopped {
+  constructor(
+    code: ApiFailure["code"],
+    status: number | undefined,
+    readonly op: PendingApproval,
+  ) {
+    super(code, status);
+  }
+}
+
+/**
  * この操作の仮の記録（approve_session）は書かれていない、とログで確かめた（L-a）: 追記の結果が分からなかったが、
  * 同じ記録の送り直しで、タグが無く head が進んでいる（元の追記は確定し得ない）と確かめた。
  * この操作の承認し直しは行われていない。code は conflict（その間に別の記録が先に書かれた）。
@@ -162,30 +177,22 @@ function guardOf(
 }
 
 /**
- * 未解決の仮の記録が無いとき、同じ記録を新しい位置に書いてよいか（t198）。送った時点（`sentAfter`）の判断の基準が、
- * 最新のログでも保たれているときだけ:
- * - そのあと、このアプリに狭める記録が無い（後から来た取り消しを越えて付与しない。2 段の縮小以外の入口、
- *   kind の ON・解除・版 1 の編集でも同じ。解除のように表示の時点の照合が無い操作も、これで止める）。
- * - そのあと、このアプリの接続・切断・block が無い（この操作の確定も、ここに現れる）。
- * - ログの世代が送った時点と同じ（世代が変わると、解決済みの操作の一意のタグは持ち越されず、元の記録の有無を
- *   タグで確かめられない）。世代が分からない古い保存も、書かない。
+ * 未解決の仮の記録が無いとき、同じ記録を書いてよいか（t198・t198-2）。最新のログの head が、送った時点の検証済みの
+ * head（位置と hash）と同じときだけ: ログに何も足されていないので、位置・判断の基準・世代は元の追記と同じ（次の世代の
+ * チェックポイントも head を進める）。元の記録が確定していれば、一意のタグで同じ位置が返る。head が進んでいれば
+ * 書かない（再判断を求める）。境目は検証済みの世代（epoch）を示さず、memberVersion は同じメンバー版の次の世代を
+ * 区別できない（不明どうしも一致する）ので、同じ世代と証明できない。送った時点の head の無い旧い保存も、書かない。
  */
 function mayWriteAgain(snapshot: PermissionSnapshot, op: PendingApproval): boolean {
-  const at = op.sentAfter;
-  return (
-    at !== undefined &&
-    (snapshot.lastNarrowing?.(op.client) ?? 0) <= at &&
-    (snapshot.connectionSeq?.(op.client) ?? 0) <= at &&
-    op.sentMemberVersion !== undefined &&
-    (snapshot.memberVersion ?? null) === op.sentMemberVersion
-  );
+  const sent = op.sentHead;
+  return sent !== undefined && snapshot.head.seq === sent.seq && snapshot.head.hash === sent.hash;
 }
 
 /**
  * 仮の記録の追記の結果が分からなかった操作（provisional の段階、L-a）を続ける。最新のログで:
  * - この操作の仮の記録が未解決で残っている: その位置で、通常どおり StartSessionRequest へ進む。
- * - 無い: 送った時点の基準（`mayWriteAgain`）と表示の時点の照合（狭める位置を含む）が保たれていれば、同じ記録
- *   （同じ operationId）を書く。同じ世代ですでに確定していれば、一意のタグで同じ位置が返る（二重にはならない）。
+ * - 無い: 送った時点から head が動いておらず（`mayWriteAgain`）、表示の時点の照合も保たれていれば、同じ記録
+ *   （同じ operationId）を元と同じ位置に書く。すでに確定していれば、一意のタグで同じ位置が返る（二重にはならない）。
  *   どちらかが崩れていれば書かない（再判断を求める）。そのとき接続の位置が送った時点の head 以前なら、この操作は
  *   効いていない（停止）。後なら、確かめられない。
  * ログを読めない・届かないときは、保存を残したまま失敗を返す。
@@ -247,7 +254,7 @@ export async function writeProvisional(
     const unsettled: PendingApproval = {
       ...op,
       sentAfter: error.sent.head.seq,
-      sentMemberVersion: error.sent.memberVersion ?? null,
+      sentHead: { seq: error.sent.head.seq, hash: error.sent.head.hash },
       stage: "provisional",
     };
     // 手元の操作を先にメモリへ渡す。保存（写し）が書けなくても、未確定とページの中の再試行を保つ（t198-2）。
@@ -259,7 +266,8 @@ export async function writeProvisional(
 
 /**
  * サーバがはっきり拒否した操作（cancel の段階。`refusal` はその拒否）の、仮の記録を取り消す（N3）。取り消しを書けた（または、もう解決して
- * いた）と確かめてから保存を消す。書けなければ保存を残し、再開で書き直す。どちらでも、この操作は効かない（停止）。
+ * いた）と確かめてから保存を消す。書けなければ保存を残し、`CancelPending`（後始末の操作を持つ）で返して、再開で
+ * 書き直す。どちらでも、この操作は効かない（停止）。
  */
 export async function cancelRejected(
   settings: ClientSettings,
@@ -285,7 +293,7 @@ export async function cancelRejected(
       Promise.resolve(snapshot.pending.has(op.operationId)),
     );
   } catch {
-    throw stopped;
+    throw new CancelPending(stopped.code, stopped.status, op);
   }
   clearPending(settings, op.operationId);
   throw stopped;

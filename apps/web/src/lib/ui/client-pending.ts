@@ -26,10 +26,10 @@ export interface PendingApproval {
    */
   sentAfter?: number;
   /**
-   * 仮の記録を送った時点のログの世代（スナップショットの memberVersion。無ければ null）。世代が変わると、解決済みの
-   * 操作の一意のタグは新しい世代に持ち越されないので、新しい位置に書き直さない（t198-3）。無い保存は、世代が分からない。
+   * 仮の記録を送った時点の、検証済みの head（位置と hash）。再開が同じ記録を書いてよいのは、最新のログの head が
+   * これと同じとき（同じ位置・同じログ・同じ世代）だけ（t198-2）。無い保存（旧い形）は、同じ位置と証明できない。
    */
-  sentMemberVersion?: number | null;
+  sentHead?: { seq: number; hash: string };
   /** サーバが StartSessionRequest をはっきり拒否したときの理由（cancel の段階で、停止として伝える、N3）。 */
   rejected?: { code: ClientErrorCode; status?: number };
   /**
