@@ -1,4 +1,5 @@
 // Positive examples: maximal (every optional field) and minimal forms.
+// oxlint-disable eslint/max-lines -- The wire records are kept together with their typed examples.
 import type * as api from "../../src/index.ts";
 
 import {
@@ -252,6 +253,15 @@ export const single = {
       keys: { p256dh: blob, auth: blob },
     },
   } satisfies api.PutPushSubscription,
+  PutPushProbe: { delay_minutes: 5, variant: "v0" } satisfies api.PutPushProbe,
+  PushProbeReservation: {
+    reservation_id: "b5529ad7-c06f-46c8-8db4-3f4779c1321c",
+    variant: "v0",
+    reserved_at: 1_790_000_000,
+    send_at: 1_790_000_300,
+    expires_at: 1_790_000_600,
+  } satisfies api.PushProbeReservation,
+  PushProbeStatus: {} satisfies api.PushProbeStatus,
 };
 
 export const minimal = {

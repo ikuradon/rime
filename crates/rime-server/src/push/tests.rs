@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+mod probe;
+
 use std::{
   fs::{self, OpenOptions},
   io::Write as _,
@@ -260,7 +262,7 @@ async fn revocation_during_tls_prevents_device_post_but_snapshot_still_sends() {
   assert_eq!(normal.await.unwrap(), Delivery::Failed);
   assert!(mock.requests.try_recv().is_err());
 
-  let drain = tokio::spawn(async move { sender.drain_once().await.unwrap() });
+  let drain = tokio::spawn(async move { sender.drain_once(false).await.unwrap() });
   let (request, reply) = mock.next().await;
   assert_eq!(request.uri(), "/device");
   assert_eq!(
@@ -322,6 +324,10 @@ fn receiver_key() -> SecretKey {
 
 // The receiving side derives keys from the wire header and its own ECDH key.
 fn decrypt(body: &[u8]) -> PushMessage {
+  serde_json::from_slice(&decrypt_payload(body)).unwrap()
+}
+
+fn decrypt_payload(body: &[u8]) -> Vec<u8> {
   assert_eq!(&body[16..21], &[0, 0, 16, 0, 65]);
   let private = receiver_key();
   let public = private.public_key().to_encoded_point(false);
@@ -353,7 +359,7 @@ fn decrypt(body: &[u8]) -> PushMessage {
     .decrypt(Nonce::from_slice(&nonce), &body[86..])
     .unwrap();
   assert_eq!(decoded.pop(), Some(2));
-  serde_json::from_slice(&decoded).unwrap()
+  decoded
 }
 
 async fn put(store: &Store, clock: &Arc<MockClock>, device: Id, subscription: WebPushSubscription) {
@@ -595,7 +601,7 @@ async fn three_outboxes_resume_only_unfinished_device_deliveries_after_restart()
     .unwrap();
 
   let sender = files.sender(&store, clock.clone());
-  let drain = tokio::spawn(async move { sender.drain_once().await.unwrap() });
+  let drain = tokio::spawn(async move { sender.drain_once(false).await.unwrap() });
   let mut accepted = 0;
   for _ in 0..5 {
     let (request, status) = mock.next().await;
@@ -641,10 +647,10 @@ async fn three_outboxes_resume_only_unfinished_device_deliveries_after_restart()
 
   let store = files.store();
   let sender = files.sender(&store, clock.clone());
-  sender.drain_once().await.unwrap();
+  sender.drain_once(false).await.unwrap();
   assert!(mock.requests.try_recv().is_err());
   clock.0.store(NOW + 30, Ordering::Relaxed);
-  let drain = tokio::spawn(async move { sender.drain_once().await.unwrap() });
+  let drain = tokio::spawn(async move { sender.drain_once(false).await.unwrap() });
   let (request, status) = mock.next().await;
   assert_eq!(request.uri(), "/second");
   assert_eq!(decrypt(request.body()), sync);
@@ -669,7 +675,7 @@ async fn expired_outbox_entries_are_discarded_without_sending() {
       params![ACCOUNT, NOW - 24 * 3600],
     )
     .unwrap();
-  files.sender(&store, clock).drain_once().await.unwrap();
+  files.sender(&store, clock).drain_once(false).await.unwrap();
   assert!(mock.requests.try_recv().is_err());
   assert_eq!(files.count("devices_changed"), 0);
 }
@@ -692,7 +698,7 @@ async fn restored_safe_mode_does_not_seed_consume_or_reschedule_pushes() {
       .unwrap();
   };
   enqueue();
-  assert_eq!(store.due_push(NOW).await.unwrap().len(), 1);
+  assert_eq!(store.due_push(NOW, false).await.unwrap().len(), 1);
   enqueue();
   let backup = files.root.join("backup.db");
   store.backup(backup.clone(), NOW).await.unwrap();
@@ -702,7 +708,7 @@ async fn restored_safe_mode_does_not_seed_consume_or_reschedule_pushes() {
   let store = files.store();
   assert!(store.run(|db| Ok(db.in_safe_mode())).await.unwrap());
   clock.0.store(NOW + 30, Ordering::Relaxed);
-  files.sender(&store, clock).drain_once().await.unwrap();
+  files.sender(&store, clock).drain_once(false).await.unwrap();
 
   assert!(mock.requests.try_recv().is_err());
   assert_eq!(files.count("devices_changed"), 2);

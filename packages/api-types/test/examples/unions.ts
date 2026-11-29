@@ -187,6 +187,11 @@ export const unions = {
     rotation_required: { result: "rotation_required", member_version: 7 },
   } satisfies Variants<api.AppendSyncReply, "result">,
   PushMessage: {
+    notification_probe: {
+      type: "notification_probe",
+      variant: "v0",
+      reservation_id: "b5529ad7-c06f-46c8-8db4-3f4779c1321c",
+    },
     job: { type: "job", job_id: id, account_id: id, deadline: 1_790_000_120 },
     enrollment: { type: "enrollment", enrollment_id: id },
     devices_changed: { type: "devices_changed", account_id: id },
@@ -196,6 +201,19 @@ export const unions = {
 };
 
 export const enums = {
+  PushProbeVariant: {
+    v0: true,
+    v1: true,
+    v2: true,
+    v3: true,
+    v4: true,
+    v5_1: true,
+    v5_3: true,
+    v5_5: true,
+    v6: true,
+    v7: true,
+    v8: true,
+  } satisfies All<api.PushProbeVariant>,
   PairingKind: {
     commit1: true,
     commit2: true,

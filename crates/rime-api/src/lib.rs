@@ -65,7 +65,10 @@ pub use pairing::{
   PAIRING_URI_PREFIX, PairingEntry, PairingInvite, PairingKind, PairingMessage, PairingMessages,
   PairingRole, SealedBox,
 };
-pub use push::{PushKeys, PushMessage, PutPushSubscription, WebPushSubscription};
+pub use push::{
+  PushKeys, PushMessage, PushProbeReservation, PushProbeStatus, PushProbeVariant, PutPushProbe,
+  PutPushSubscription, WebPushSubscription,
+};
 pub use server::{Registration, ServerInfo};
 pub use session::{
   ClientSession, ClientSessionList, ClientState, EndSessionRequest, StartSessionRequest,

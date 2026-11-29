@@ -58,8 +58,8 @@
         ...registration,
         "",
         ...events.map(
-          ({ at, event, attempt, job, count }) =>
-            `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}`,
+          ({ at, event, attempt, job, count, probeVariant }) =>
+            `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${RIME_NOTIFICATION_PROBE && probeVariant !== undefined ? ` variant=${probeVariant.toUpperCase()}` : ""}`,
         ),
       ].join("\n");
       status = events.length === 0 ? "この端末に記録はありません。" : "";

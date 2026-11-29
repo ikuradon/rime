@@ -1,7 +1,7 @@
 /* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
-import { jobTag } from "../lib/worker/notice.ts";
+import { jobTag, NOTICE_UPDATE, UPDATE_TAG } from "../lib/worker/notice.ts";
 import { rawCommit, freshFactory } from "../lib/storage/test-support.ts";
 import { Connection } from "../lib/storage/connection.ts";
 import { STORES } from "../lib/storage/schema.ts";
@@ -11,6 +11,11 @@ import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
 // 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
 const accountId = "aa".repeat(32);
 const jobId = "bb".repeat(32);
+const probe = {
+  type: "notification_probe",
+  variant: "v0",
+  reservation_id: "b5529ad7-c06f-46c8-8db4-3f4779c1321c",
+};
 
 type Listener = (event: unknown) => void;
 const listeners = new Map<string, Listener>();
@@ -180,6 +185,105 @@ describe("service worker wiring", () => {
     expect(shown).toHaveLength(1);
     expect(shown[0]?.options.tag).toBe(`rime-job:${accountId}:${jobId}`);
     expect(hasCache).toHaveBeenCalledOnce();
+  });
+
+  it.each([undefined, "2"])(
+    "shows the general notification for a probe in default builds (%s)",
+    async (protocol) => {
+      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
+      vi.resetModules();
+      await import("./index.ts");
+      await Promise.all(dispatch("push", pushEvent(probe)));
+      expect(shown).toHaveLength(1);
+      expect(shown[0]?.options).toMatchObject({ tag: UPDATE_TAG, body: NOTICE_UPDATE });
+      expect(await new WorkerDiagnostics(new Connection()).read()).not.toContainEqual(
+        expect.objectContaining({ attempt: probe.reservation_id }),
+      );
+    },
+  );
+
+  it("displays V0 with no options and correlates push, show and click after a restart", async () => {
+    vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
+    await Promise.all(dispatch("push", pushEvent(probe)));
+    expect(shown).toEqual([
+      {
+        title: `Rime 試験通知 / v0 / ${probe.reservation_id}`,
+        options: undefined,
+      },
+    ]);
+    vi.resetModules();
+    await import("./index.ts");
+    const close = vi.fn<() => void>();
+    await Promise.all(dispatch("notificationclick", { notification: { ...shown[0], close } }));
+    expect(close).toHaveBeenCalledOnce();
+    expect(opened).toEqual(["https://rime.example/diagnostics?tap=1"]);
+    const events = await new WorkerDiagnostics(new Connection()).read();
+    expect(events.map((row) => row.event)).toEqual([
+      "probe-received",
+      "probe-showing",
+      "probe-shown",
+      "click",
+      "click-clients",
+      "click-open",
+      "click-open-ok",
+      "click-done",
+    ]);
+    expect(
+      new Set(events.map(({ attempt, probeVariant }) => `${attempt}:${probeVariant}`)),
+    ).toEqual(new Set([`${probe.reservation_id}:v0`]));
+  });
+
+  const v7Title = `Rime 試験通知 / v7 / ${probe.reservation_id}`;
+  const v7Navigate = `https://rime.example/diagnostics?tap=1&variant=v7&probe=${probe.reservation_id}`;
+  const proposed = { title: v7Title, navigate: v7Navigate };
+  const envelope = { web_push: 8030, notification: proposed, mutable: true };
+
+  it.each([
+    [{ notification: proposed }, "probe-declarative-native"],
+    [pushEvent(envelope), "probe-declarative-json"],
+  ] as const)("runs the V7 handler for a declarative push (%j)", async (event, source) => {
+    vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
+    await Promise.all(dispatch("push", event));
+    expect(shown).toEqual([{ title: v7Title, options: { navigate: v7Navigate } }]);
+    const records = await new WorkerDiagnostics(new Connection()).read();
+    expect(records.map((row) => row.event)).toEqual([
+      "probe-received",
+      source,
+      "probe-showing",
+      "probe-shown",
+    ]);
+    expect(
+      new Set(records.map(({ attempt, probeVariant }) => `${attempt}:${probeVariant}`)),
+    ).toEqual(new Set([`${probe.reservation_id}:v7`]));
+  });
+
+  it("replaces a declarative proposal with the general notice in a default build", async () => {
+    await Promise.all(dispatch("push", { notification: proposed }));
+    expect(shown).toEqual([
+      {
+        title: "Rime",
+        options: {
+          body: NOTICE_UPDATE,
+          tag: UPDATE_TAG,
+          data: { url: "/" },
+          navigate: "https://rime.example/",
+        },
+      },
+    ]);
+  });
+
+  it("records a V6 click on browsers that dispatch it without masking the direct navigation result", async () => {
+    vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
+    const title = `Rime 試験通知 / v6 / ${probe.reservation_id}`;
+    await Promise.all(dispatch("notificationclick", { notification: { title, close: () => {} } }));
+    expect(opened).toEqual([]);
+    expect(await new WorkerDiagnostics(new Connection()).read()).toEqual([
+      expect.objectContaining({
+        event: "click",
+        attempt: probe.reservation_id,
+        probeVariant: "v6",
+      }),
+    ]);
   });
 
   it("uses waitUntil to collect notifications for browser cleanup messages", async () => {

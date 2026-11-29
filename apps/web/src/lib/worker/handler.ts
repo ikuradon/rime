@@ -10,7 +10,7 @@ import { ApprovalHub, type Ending } from "./approvals.ts";
 import type { WorkerDeps, WorkerSession } from "./handler-types.ts";
 import { jobNotice, jobTag, updateNotice, type NoticeSpec } from "./notice.ts";
 import { afterError, ending } from "./ending.ts";
-import { parsePushMessage } from "./payload.ts";
+import { parsePushMessage, type OperationalPush } from "./payload.ts";
 import { Tenure } from "./tenure.ts";
 import { MAILBOX_IO_MS } from "./approval-mailbox.ts";
 import type { WorkerEvent } from "./diagnostics.ts";
@@ -307,7 +307,7 @@ export class PushHandler {
   }
 
   private async other(
-    message: Exclude<PushMessage, JobMessage>,
+    message: Exclude<OperationalPush, JobMessage>,
     keepAlive?: (cleanup: Promise<void>) => void,
   ): Promise<void> {
     const instance = crypto.randomUUID();
@@ -331,7 +331,7 @@ export class PushHandler {
 
   /** sync・devices_changed・revoked: 取りに行く側。画面に知らせてよいときだけ true。 */
   private async withSession(
-    message: Exclude<PushMessage, JobMessage | { type: "enrollment" }>,
+    message: Exclude<OperationalPush, JobMessage | { type: "enrollment" }>,
   ): Promise<boolean> {
     let session: WorkerSession | null = null;
     try {

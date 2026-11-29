@@ -34,6 +34,16 @@ import { SharedWorker } from "../lib/worker/shared-worker.ts";
 import { openSharedSession } from "../lib/worker/shared-session.ts";
 import { SHARED_APPROVAL_CHANNEL, sharedHint } from "../lib/worker/shared-mailbox.ts";
 import type { StageNotifier } from "../lib/signer/stage.ts";
+import {
+  parseProbe,
+  declarativeProbe,
+  declarativeProbePayload,
+  probeFromTitle,
+  probePath,
+  probeTrace,
+  runProbe,
+} from "../lib/worker/notification-probe.ts";
+import { updateNotice } from "../lib/worker/notice.ts";
 
 declare const self: ServiceWorkerGlobalScope;
 declare const RIME_NOTIFICATION_PROBE: boolean;
@@ -185,9 +195,42 @@ export function start(): void {
     }
   }
 
+  async function finishDiagnostics(work: Promise<unknown>): Promise<void> {
+    try {
+      await work;
+    } finally {
+      await diagnostics.flush();
+    }
+  }
+
   self.addEventListener("push", (event) => {
     const at = Date.now();
     const data = payload(event);
+    const proposed = "notification" in event ? event.notification : null;
+    if (RIME_NOTIFICATION_PROBE) {
+      const origin = self.location.origin;
+      const probe =
+        declarativeProbe(proposed, origin) ??
+        declarativeProbePayload(data, origin) ??
+        parseProbe(data);
+      if (probe !== null) {
+        const trace = probeTrace(diagnostics, probe);
+        trace("probe-received");
+        if (probe.variant === "v7") {
+          trace(proposed === null ? "probe-declarative-json" : "probe-declarative-native");
+        }
+        event.waitUntil(finishDiagnostics(runProbe(self.registration, probe, origin, trace)));
+        return;
+      }
+    }
+    // Declarative events require a navigation URL on a replacement. Use the
+    // regular update notice and its home destination when there is no experiment.
+    if (proposed !== null && proposed !== undefined) {
+      const { title, options } = updateNotice();
+      const general = { ...options, navigate: self.location.origin + "/" };
+      event.waitUntil(self.registration.showNotification(title, general).catch(() => {}));
+      return;
+    }
     observer.pushReceived(data);
     const message = shared === undefined ? null : parsePushMessage(data);
     const keepAlive = (pending: Promise<void>) => {
@@ -248,6 +291,37 @@ export function start(): void {
   });
 
   self.addEventListener("notificationclick", (event) => {
+    if (RIME_NOTIFICATION_PROBE) {
+      const probe = probeFromTitle(event.notification.title);
+      if (probe !== null) {
+        const trace = probeTrace(diagnostics, probe);
+        trace("click");
+        event.waitUntil(diagnostics.flush());
+        event.waitUntil(
+          finishDiagnostics(
+            notifier.dismiss(event.notification).catch(() => {
+              trace("click-dismiss-failed");
+            }),
+          ),
+        );
+        if (probe.variant !== "v6" && probe.variant !== "v7") {
+          event.waitUntil(
+            finishDiagnostics(
+              openNotificationTarget(
+                self.clients,
+                self.location.origin,
+                { url: probePath },
+                trace,
+                { localTrace: trace },
+              ).catch(() => {
+                trace("click-failed");
+              }),
+            ),
+          );
+        }
+        return;
+      }
+    }
     const attempt = crypto.randomUUID();
     diagnostics.record("click", attempt);
     event.waitUntil(diagnostics.flush());

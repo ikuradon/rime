@@ -201,6 +201,9 @@ fn singles(c: &mut Checker) {
   c.single::<JobCompleted>("JobCompleted");
   c.single::<JobRelease>("JobRelease");
   c.single::<PutPushSubscription>("PutPushSubscription");
+  c.single::<rime_api::PutPushProbe>("PutPushProbe");
+  c.single::<rime_api::PushProbeReservation>("PushProbeReservation");
+  c.single::<rime_api::PushProbeStatus>("PushProbeStatus");
 }
 
 fn unions(c: &mut Checker) {
@@ -276,6 +279,7 @@ fn unions(c: &mut Checker) {
   c.union("SecurityChange", tags, tag_of);
   c.parse::<SecurityChange>("SecurityChange.system_actor.json");
   let (tags, tag_of) = variants!(PushMessage {
+    NotificationProbe => "notification_probe",
     Job => "job",
     Enrollment => "enrollment",
     DevicesChanged => "devices_changed",
@@ -318,7 +322,28 @@ fn pairings(c: &mut Checker) {
   c.all("PairingRole", &every!(PairingRole { D1, D2 }));
 }
 
+fn probe_variants(c: &mut Checker) {
+  use rime_api::PushProbeVariant;
+  c.all(
+    "PushProbeVariant",
+    &every!(PushProbeVariant {
+      V0,
+      V1,
+      V2,
+      V3,
+      V4,
+      V5One,
+      V5Three,
+      V5Five,
+      V6,
+      V7,
+      V8
+    }),
+  );
+}
+
 fn enums(c: &mut Checker) {
+  probe_variants(c);
   c.all(
     "SecurityEventKind",
     &every!(SecurityEventKind {
