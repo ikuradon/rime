@@ -153,12 +153,19 @@ function displays(cdp) {
 /** @param {string} output */
 function approvalAttempts(output) {
   // The diagnostics view prints a registration summary before the allowlisted event rows.
-  const rows = output.split("\n").flatMap((line) => {
-    const match = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z ([0-9a-f-]{36}) ([a-z-]+)(?: |$)/u.exec(
-      line,
-    );
-    return match === null ? [] : [{ attempt: match[1], event: match[2] }];
-  });
+  const [, events] = output.split("\n\n", 2);
+  assert.ok(events, "diagnostics contains event rows");
+  const rows = events
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const match =
+        /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z ([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}) ([a-z-]+)(?: job=[0-9a-f]{64})?(?: count=\d+)?$/u.exec(
+          line,
+        );
+      assert.ok(match, "diagnostic event row uses allowed fields");
+      return { attempt: match[1], event: match[2] };
+    });
   const groups = Map.groupBy(rows, ({ attempt }) => attempt);
   return [...groups.values()]
     .filter((group) => group.some(({ event }) => event === "push") === true)
@@ -327,13 +334,14 @@ try {
       page.eval(`location.pathname === "/" && !!document.querySelector("#hero-title") &&
         !!navigator.serviceWorker.controller`),
     );
+    // Start the push from an idle home in both modes. In restore, freezing a page
+    // midway through startup can leave a browser lock held until it is resumed.
+    await until("home startup locks finished", () =>
+      page.eval(
+        "(async () => { const {held, pending} = await navigator.locks.query(); return held.length === 0 && pending.length === 0; })()",
+      ),
+    );
     if (scenario === "restore") {
-      // Freeze the already initialized app at rest, outside any browser lock held by the page.
-      await until("page ready to freeze", () =>
-        page.eval(
-          "(async () => { const {held, pending} = await navigator.locks.query(); return held.length === 0 && pending.length === 0; })()",
-        ),
-      );
       await page.eval(`Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
       navigator.serviceWorker.addEventListener("message", event => event.stopImmediatePropagation(), {capture: true}); true`);
       await page.send("Page.setWebLifecycleState", { state: "frozen" });
@@ -426,6 +434,7 @@ try {
         throw error;
       }
       assert.equal(await viewing.eval("location.hash"), "");
+      assert.equal(await viewing.eval('new URLSearchParams(location.search).get("job")'), job.job);
       if (scenario === "cold") {
         assert.ok(
           !viewing.events.some(
@@ -436,11 +445,14 @@ try {
           ),
         );
       }
-      assert.equal(displays(control), 1);
+      assert.equal(displays(control), 1, "initial push displayed one notification");
       if (scenario === "foreground") {
         const tag = "rime-job:" + job.account + ":" + job.job;
-        const original = (await notices(viewing)).find((notice) => notice.tag === tag);
-        assert.equal(original?.fence, deferred.fence);
+        const original = await until("original approval notification stored", async () =>
+          (await notices(viewing))?.find(
+            (notice) => notice.tag === tag && notice.fence === deferred.fence,
+          ),
+        );
         await sendPush();
         await until("quiet notification for the visible confirmation", async () =>
           (await notices(viewing))?.some(
@@ -456,7 +468,9 @@ try {
           (await notices(viewing)).filter((notice) => notice.tag === tag),
           [original],
         );
-        assert.equal(displays(control), 2);
+        // BackgroundService and Runtime reports arrive over separate DevTools sockets.
+        await until("redelivery displayed a notification", () => displays(control) >= 2);
+        assert.equal(displays(control), 2, "redelivery displayed one notification");
         assert.equal(entries(), before + 1);
         console.log("Redelivery kept the approval and displayed one silent temporary notification");
       }
@@ -487,7 +501,7 @@ try {
       // One pending approval, choice, connect decision, response history and finalization.
       // Connect stores its template in the decision and needs no separate approval_once record.
       await until("connect finalization saved", () => entries() === before + 5);
-      assert.equal(displays(control), scenario === "foreground" ? 2 : 1);
+      assert.equal(displays(control), scenario === "foreground" ? 2 : 1, "notification count");
       assert.equal(
         apiCalls.filter((line) => line === "req POST /v1/jobs/<hex>/complete 200").length,
         1,
@@ -624,7 +638,8 @@ try {
 } catch (error) {
   // Browser protocol and subprocess errors may contain data from the private fixture.
   console.error(
-    error instanceof Error && /^(?:Timed out:|CDP failed:)/u.test(error.message)
+    (error instanceof Error && /^(?:Timed out:|CDP failed:)/u.test(error.message)) ||
+      (error instanceof assert.AssertionError && error.generatedMessage === false)
       ? error.message
       : "Local Chromium handoff check failed. Verify the build and Chromium executable.",
   );
