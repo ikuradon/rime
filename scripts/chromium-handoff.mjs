@@ -130,10 +130,46 @@ function click(cdp, text) {
     `[...document.querySelectorAll("button")].find(b => !b.disabled && b.textContent.trim() === ${JSON.stringify(text)})?.click()`,
   );
 }
-function clickPrefix(cdp, text) {
-  return cdp.eval(
-    `[...document.querySelectorAll("button")].find(b => !b.disabled && b.textContent.trim().startsWith(${JSON.stringify(text)}))?.click()`,
-  );
+const minimalButton = `[...document.querySelectorAll("main button:enabled")]
+  .find(button => button.querySelector("span")?.textContent.trim() === "つなぐ（最小）")`;
+
+function notices(cdp) {
+  return cdp.eval(`(async () => {
+    const registration = await navigator.serviceWorker.getRegistration("/");
+    return (await registration?.getNotifications())?.map(({tag, body, silent, data, navigate}) => ({
+      tag, body, silent, url: data?.url, fence: data?.approvalFence, instance: data?.instance, navigate,
+    }));
+  })()`);
+}
+
+function displays(cdp) {
+  return cdp.events.filter(
+    ({ method, params }) =>
+      method === "BackgroundService.backgroundServiceEventReceived" &&
+      params.backgroundServiceEvent.eventName === "Notification displayed",
+  ).length;
+}
+
+/** @param {string} output */
+function approvalAttempts(output) {
+  // The diagnostics view prints a registration summary before the allowlisted event rows.
+  const [, events] = output.split("\n\n", 2);
+  assert.ok(events, "diagnostics contains event rows");
+  const rows = events
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const match =
+        /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z ([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}) ([a-z-]+)(?: job=[0-9a-f]{64})?(?: count=\d+)?$/u.exec(
+          line,
+        );
+      assert.ok(match, "diagnostic event row uses allowed fields");
+      return { attempt: match[1], event: match[2] };
+    });
+  const groups = Map.groupBy(rows, ({ attempt }) => attempt);
+  return [...groups.values()]
+    .filter((group) => group.some(({ event }) => event === "push") === true)
+    .map((group) => group.map(({ event }) => event).filter((event) => event !== "lease-renew"));
 }
 function active(cdp) {
   return cdp.events
@@ -147,6 +183,25 @@ async function stopSharedWorker(control) {
     await control.send("ServiceWorker.stopWorker", { versionId: owner.versionId });
   await until("first worker stopped", () => active(control)?.runningStatus === "stopped");
 }
+
+async function openColdConfirmation(viewing, job, fence) {
+  // Read the persisted notification without loading the app. CDP delivers pushes but
+  // cannot tap a platform notification, so reproduce the R1c landing in the new tab.
+  await viewing.send("Page.navigate", { url: origin + "/healthz" });
+  const shown = await until("persisted approval notification", async () =>
+    (await notices(viewing))?.find((notice) => notice.fence === fence),
+  );
+  const target = new URL(shown.url, origin);
+  assert.equal(target.origin, origin);
+  assert.equal(target.pathname, "/confirm");
+  assert.equal(target.searchParams.get("account"), job.account);
+  assert.equal(target.searchParams.get("job"), job.job);
+  const landing = new URL("/", origin);
+  landing.hash = "approve&" + target.searchParams.toString();
+  if (shown.navigate !== undefined) assert.equal(shown.navigate, landing.href);
+  await viewing.send("Page.navigate", { url: landing.href });
+}
+
 try {
   const data = join(run, "data");
   const master = join(run, "master.key");
@@ -225,6 +280,13 @@ try {
   const blank = (await targets()).find((t) => t.type === "page");
   const control = await CDP.open(blank.webSocketDebuggerUrl);
   await control.send("ServiceWorker.enable");
+  if (shared) {
+    await control.send("BackgroundService.startObserving", { service: "notifications" });
+    await control.send("BackgroundService.setRecording", {
+      service: "notifications",
+      shouldRecord: true,
+    });
+  }
   const tab = async () => {
     const { targetId } = await browserCDP.send("Target.createTarget", { url: "about:blank" });
     const target = await until("new Chrome tab", async () =>
@@ -267,17 +329,22 @@ try {
   const page = !shared || scenario === "cold" ? null : first.cdp;
   if (page === null) await browserCDP.send("Target.closeTarget", { targetId: first.targetId });
   else {
-    await page.send("Page.navigate", { url: origin + "/" });
-    await until("home diagnostics link", () =>
-      page.eval(
-        `document.querySelector('main a[href="/diagnostics"]')?.textContent.trim() === "通知の診断"`,
-      ),
+    await page.eval(`document.querySelector('nav a[href="/"]').click()`);
+    await until("registered home controlled by SW", () =>
+      page.eval(`location.pathname === "/" && !!document.querySelector("#hero-title") &&
+        !!navigator.serviceWorker.controller`),
     );
     if (scenario === "restore") {
-      await page.eval(`Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
-      navigator.serviceWorker.addEventListener("message", event => event.stopImmediatePropagation(), {capture: true}); true`);
-      await page.send("Page.setWebLifecycleState", { state: "frozen" });
+      await control.send("Page.bringToFront");
+      await until("home tab hidden", () => page.eval(`document.visibilityState === "hidden"`));
     }
+    // Freeze a background tab only after in-flight startup work has released its locks.
+    await until("home startup locks finished", () =>
+      page.eval(
+        "(async () => { const {held, pending} = await navigator.locks.query(); return held.length === 0 && pending.length === 0; })()",
+      ),
+    );
+    if (scenario === "restore") await page.send("Page.setWebLifecycleState", { state: "frozen" });
   }
   await browserCDP.send("Browser.grantPermissions", { origin, permissions: ["notifications"] });
   const probe = launch(
@@ -330,6 +397,7 @@ try {
     await sendPush();
     if (shared) {
       await until("durable approval wait", () => row()?.state === "awaiting_approval");
+      await until("first push displayed a notification", () => displays(control) > 0);
       const deferred = row();
       assert.equal(deferred.fence, 1);
       assert.equal(deferred.lease_expires_at, null);
@@ -339,43 +407,100 @@ try {
         await stopSharedWorker(control);
         const reopened = await tab();
         viewing = reopened.cdp;
-        // Opening the home page discovers the pending row and navigates without a click event.
-        await viewing.send("Page.navigate", { url: origin + "/" });
+        await openColdConfirmation(viewing, job, deferred.fence);
       } else if (scenario === "restore") {
         await page.send("Page.setWebLifecycleState", { state: "active" });
-        await page.send("Page.bringToFront");
         assert.equal(await page.eval("location.pathname"), "/");
-        await page.eval(
-          'Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" }); document.dispatchEvent(new Event("visibilitychange")); true',
+        await page.send("Page.bringToFront");
+        await until("home tab returned to foreground", () =>
+          page.eval(`document.visibilityState === "visible"`),
         );
       }
-      // 接続の確認は、テンプレートのカードの「最小」を選んだまま（既定）押す。ボタンには付与の説明の小さな文字が続く。
-      const accept = "つなぐ（最小）";
       try {
-        await until("the first form", () => pageText(viewing, accept), 15_000);
+        await until("minimal connect button enabled", () =>
+          viewing.eval(`location.pathname === "/confirm" && Boolean(${minimalButton})`),
+        );
       } catch (error) {
         const state = await viewing.eval(
           "({ route: location.pathname, visible: document.visibilityState, controller: Boolean(navigator.serviceWorker?.controller) })",
         );
         console.log(
-          "Cold boot state:",
+          "Confirmation page state:",
           JSON.stringify(state),
           "HTTP statuses:",
           JSON.stringify(apiCalls.slice(-20)),
         );
         throw error;
       }
-      assert.equal(await viewing.eval("location.pathname"), "/confirm");
+      assert.equal(await viewing.eval("location.hash"), "");
+      assert.equal(await viewing.eval('new URLSearchParams(location.search).get("job")'), job.job);
+      if (scenario === "cold") {
+        assert.ok(
+          !viewing.events.some(
+            ({ method, params }) =>
+              method === "Network.requestWillBeSent" &&
+              params.type === "Document" &&
+              new URL(params.request.url).pathname === "/confirm",
+          ),
+        );
+      }
+      assert.equal(displays(control), 1, "initial push displayed one notification");
+      if (scenario === "foreground") {
+        const tag = "rime-job:" + job.account + ":" + job.job;
+        const original = await until("original approval notification stored", async () =>
+          (await notices(viewing))?.find(
+            (notice) => notice.tag === tag && notice.fence === deferred.fence,
+          ),
+        );
+        await sendPush();
+        await until("quiet notification for the visible confirmation", async () =>
+          (await notices(viewing))?.some(
+            ({ tag: noticeTag, body, silent, url, fence }) =>
+              noticeTag === "rime-update" &&
+              body === "承認を待っている要求があります" &&
+              silent === true &&
+              url === "/" &&
+              fence === undefined,
+          ),
+        );
+        assert.deepEqual(
+          (await notices(viewing)).filter((notice) => notice.tag === tag),
+          [original],
+        );
+        // BackgroundService and Runtime reports arrive over separate DevTools sockets.
+        await until("redelivery displayed a notification", () => displays(control) >= 2);
+        assert.equal(displays(control), 2, "redelivery displayed one notification");
+        assert.equal(entries(), before + 1);
+        console.log("Redelivery kept the approval and displayed one silent temporary notification");
+      }
       assert.equal(row().state, "awaiting_approval");
       assert.equal(row().fence, 1);
       const t = performance.now();
-      await clickPrefix(viewing, accept);
-      await until("complete", () => pageText(viewing, "処理済み"), 18_000);
+      assert.equal(
+        await viewing.eval(`(() => {
+          const button = ${minimalButton};
+          if (!button) return false;
+          button.click();
+          return true;
+        })()`),
+        true,
+      );
+      await until(
+        "completed confirmation",
+        () =>
+          viewing.eval(
+            `document.querySelector('main p[role="status"].success')?.textContent.trim() === "処理済み"`,
+          ),
+        18_000,
+      );
       assert.equal((await Promise.race([probeDone, sleep(15000).then(() => [-1])]))[0], 0);
       assert.equal(row().state, "completed");
       assert.equal(row().session_applied, 1);
       assert.equal(row().fence, 2);
-      await until("final policy confirmation saved", () => entries() === before + 6);
+      // One pending approval, choice, connect decision, response history and finalization.
+      // Connect stores its template in the decision and needs no separate approval_once record.
+      await until("connect finalization saved", () => entries() === before + 5);
+      assert.equal(displays(control), scenario === "foreground" ? 2 : 1, "notification count");
       assert.equal(
         apiCalls.filter((line) => line === "req POST /v1/jobs/<hex>/complete 200").length,
         1,
@@ -478,15 +603,7 @@ try {
       await reopened.cdp.send("Page.navigate", { url: origin + "/diagnostics" });
       await until("diagnostics view", () => pageText(reopened.cdp, "decided"));
       const events = await reopened.cdp.eval('document.querySelector("main pre").innerText');
-      const grouped = Map.groupBy(
-        events
-          .trim()
-          .split("\n")
-          .map((line) => line.split(" ")),
-        (entry) => entry[1],
-      );
-      assert.equal(grouped.size, 2);
-      const names = [...grouped.values()].map((group) => group.map((entry) => entry[2]));
+      const names = approvalAttempts(events);
       assert.deepEqual(names, [
         ["push", "claim", "ask", "pending", "decide"],
         ["push", "claim", "ask", "pending", "decide", "decided"],
@@ -520,7 +637,8 @@ try {
 } catch (error) {
   // Browser protocol and subprocess errors may contain data from the private fixture.
   console.error(
-    error instanceof Error && /^(?:Timed out:|CDP failed:)/u.test(error.message)
+    (error instanceof Error && /^(?:Timed out:|CDP failed:)/u.test(error.message)) ||
+      (error instanceof assert.AssertionError && Object.is(error.generatedMessage, false))
       ? error.message
       : "Local Chromium handoff check failed. Verify the build and Chromium executable.",
   );
