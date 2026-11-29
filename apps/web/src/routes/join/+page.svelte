@@ -182,7 +182,7 @@
   <h1>この端末を追加してもらう</h1>
 
   {#if app.phase === "loading"}
-    <p role="status">読み込んでいます…</p>
+    <p role="status">{app.loadingMessage}</p>
   {:else if app.phase === "ready" && !done}
     <p class="notice">この端末はすでに登録されています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>

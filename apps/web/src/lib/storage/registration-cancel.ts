@@ -1,13 +1,13 @@
 import { sameBytes } from "./bytes.ts";
 import { onSuccess, transact, write } from "./db.ts";
-import { parseReservation, RESERVATION } from "./ownership-rows.ts";
+import { parseReservation, readCurrent, RESERVATION } from "./ownership-rows.ts";
 import { isIdentity, pairingKey, type PairingIdentity } from "./pairing.ts";
 import { isDeviceAccountRecord, isDeviceKeyRecord, isOpRecord, row } from "./records.ts";
 import { PROGRESS, progressRow, type RegistrationProgress } from "./registration-progress.ts";
 import { META_KEYS, STORES, type OpRecord } from "./schema.ts";
 import { writerState, type Writer } from "./writer-source.ts";
 import {
-  readRecoveryBrowser,
+  readRecoveryReservation,
   recoveryBrowserKey,
   type RecipientReservation,
 } from "./recipient-reservation.ts";
@@ -18,12 +18,14 @@ export interface RegistrationCancellation {
   key: string;
   origin: string;
   kind: "account" | RecipientReservation["kind"];
+  migratedRecovery?: true;
   progress?: RegistrationProgress;
   account?: string;
   identity?: PairingIdentity;
   operations: OpRecord[];
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- Compare the reservation, progress and recovery proof in one transaction.
 function readCancellation(
   tx: IDBTransaction,
   source: Writer,
@@ -44,7 +46,10 @@ function readCancellation(
   const meta = tx.objectStore(STORES.meta);
   onSuccess<unknown>(meta.get(RESERVATION), (saved) => {
     const reservation = parseReservation(saved);
-    if (reservation?.key !== key || reservation.origin !== origin || reservation.kind !== kind) {
+    if (
+      (reservation !== undefined || kind !== "recover") &&
+      (reservation?.key !== key || reservation.origin !== origin || reservation.kind !== kind)
+    ) {
       visit(null);
       return;
     }
@@ -55,7 +60,7 @@ function readCancellation(
           ? !progress ||
             progress.key !== key ||
             progress.origin !== origin ||
-            progress.progress.ops.account !== reservation.accountOp
+            progress.progress.ops.account !== reservation?.accountOp
           : progress !== undefined
       ) {
         visit(null);
@@ -63,9 +68,14 @@ function readCancellation(
       }
       const target = { origin, key, kind, progress: progress?.progress };
       if (kind === "recover") {
-        readRecoveryBrowser(meta, origin, key, (matches) => {
-          if (matches) readReferences(tx, target, visit);
-          else visit(null);
+        readRecoveryReservation(tx, origin, writer.current, reservation, (proof) => {
+          if (proof === null) visit(null);
+          else
+            readReferences(
+              tx,
+              { ...target, ...(proof === "migrated" && { migratedRecovery: true }) },
+              visit,
+            );
         });
       } else {
         readReferences(tx, target, visit);
@@ -74,13 +84,16 @@ function readCancellation(
   });
 }
 
-type RegistrationTarget = Pick<RegistrationCancellation, "origin" | "key" | "kind"> & {
+type RegistrationTarget = Pick<
+  RegistrationCancellation,
+  "origin" | "key" | "kind" | "migratedRecovery"
+> & {
   progress: RegistrationProgress | undefined;
 };
 
 function readReferences(
   tx: IDBTransaction,
-  { origin, key, kind, progress }: RegistrationTarget,
+  { origin, key, kind, progress, migratedRecovery }: RegistrationTarget,
   visit: (snapshot: RegistrationCancellation | null) => void,
 ): void {
   const meta = tx.objectStore(STORES.meta);
@@ -104,6 +117,7 @@ function readReferences(
             key,
             kind,
             operations,
+            ...(migratedRecovery && { migratedRecovery }),
             ...(progress && { progress }),
             ...(account && { account: account.accountId }),
             ...(identity && { identity }),
@@ -142,7 +156,11 @@ export function inspectRegistrationCancellation(
   source: Writer,
 ): Promise<RegistrationCancellation | null> {
   return transact<RegistrationCancellation | null>(source, scope, "readonly", null, (tx, done) => {
-    readCancellation(tx, source, done);
+    const expected = writerState(source)?.current;
+    readCurrent(tx.objectStore(STORES.meta), (current) => {
+      if (expected?.key === current.key && expected.revision === current.revision)
+        readCancellation(tx, source, done);
+    });
   });
 }
 

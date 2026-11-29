@@ -9,6 +9,7 @@
     kitOrigin,
     loadKitWasm,
     recoveryError,
+    storageBlockedMessage,
     webOrigin,
   } from "../../lib/account/recovery-runtime.ts";
   import {
@@ -64,7 +65,11 @@
 
   async function recover(peer: RecoveryChannel | undefined, replacement: boolean) {
     if (disposed || peer?.signal.aborted) return;
-    const db = new Connection();
+    const db = new Connection({
+      onBlocked: () => {
+        status = storageBlockedMessage;
+      },
+    });
     let recipient: RecoveryBrowser | undefined;
     try {
       const wasm = await loadKitWasm();
@@ -79,6 +84,7 @@
           ? pageLifetime.signal
           : AbortSignal.any([pageLifetime.signal, peer.signal]),
       );
+      status = "復旧端末を確認しています。";
       done = await recipient.completeIfRevoked();
       needsKit = !peer && !done;
       if (peer && replacement && done) {

@@ -55,7 +55,11 @@
 
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
-  import { kitOrigin, recoveryError } from "../../../web/src/lib/account/recovery-runtime.ts";
+  import {
+    kitOrigin,
+    recoveryError,
+    storageBlockedMessage,
+  } from "../../../web/src/lib/account/recovery-runtime.ts";
   import { waitForSavedKit } from "./kit-verification.ts";
   import SaveKit from "./SaveKit.svelte";
 
@@ -88,7 +92,12 @@
         throw new Error("kit_origin");
       const wasm = await loadKitWasm();
       if (disposed) return;
-      db ??= new Connection({ name: "rime-kit" });
+      db ??= new Connection({
+        name: "rime-kit",
+        onBlocked: () => {
+          status = storageBlockedMessage;
+        },
+      });
       pairing = await newAttempt(wasm, db, kitFetch, pairingLifetime.signal);
       invite = pairing.recipient.invite();
       status = "";

@@ -5,13 +5,14 @@ import { RecoveryBrowser } from "../account/recovery.ts";
 import { loadRecipientReservation, STORES } from "../storage/index.ts";
 import {
   bytes,
+  freshFactory,
   hex,
   rawGet,
   rawPut,
   seedAccount,
   seedDevice,
   snapshotStorage,
-  type tab,
+  tab,
 } from "../storage/test-support.ts";
 import { wasmForSync } from "../sync/signed-record-support.ts";
 import { boot } from "./account-flow.ts";
@@ -22,7 +23,7 @@ import type { Runtime } from "./runtime.ts";
 
 let server: Awaited<ReturnType<typeof launchDeviceServer>>;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(2);
+  if (available) server = await launchDeviceServer(3);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -68,13 +69,17 @@ async function startThenLeave(rt: Runtime): Promise<string> {
   }
 }
 
-async function startNext(kind: "account" | "join" | "recover", rt: Runtime): Promise<string> {
+async function startNext(
+  kind: "account" | "join" | "recover",
+  rt: Runtime,
+  invite = 0,
+): Promise<string> {
   if (kind === "recover") return startThenLeave(rt);
   if (kind === "account") {
     const registration = await Registration.start(rt, {
       kind: "dkg",
       name: "After recovery",
-      invite: server.invite(0),
+      invite: server.invite(invite),
     });
     try {
       const { account } = await registration.run();
@@ -93,6 +98,97 @@ async function startNext(kind: "account" | "join" | "recover", rt: Runtime): Pro
   joining.attempt.key.free();
   return key;
 }
+
+async function legacyRecovery() {
+  stubStorage();
+  const observed = observe();
+  const fixture = await browser(server, observed.transport);
+  const factory = freshFactory();
+  const old = tab(factory, 4);
+  const rt = { ...fixture, db: tab(factory) };
+  const device = rt.wasm.DeviceKey.generate();
+  try {
+    await seedDevice(old, device.publicKey, device.export());
+    return { old, rt, key: device.publicKey, calls: observed.calls };
+  } finally {
+    device.free();
+  }
+}
+
+test.skipIf(!available)(
+  "cancelling a v4 recovery after migration allows fresh registration",
+  async () => {
+    const { old, rt, key, calls } = await legacyRecovery();
+    await rawPut(old, STORES.meta, marker(rt.origin), { deviceKey: key });
+    await rawPut(old, STORES.meta, marker("https://other.example"), { deviceKey: hex(7) });
+    old.close();
+    // The first v5 boot sees the v4 key before any supply has been sent.
+    const state = await boot(rt);
+    try {
+      expect(state.kind).toBe("joining");
+      expect(calls).toEqual([]);
+      expect(await loadRecipientReservation(rt.db, rt.origin)).toEqual({ kind: "recover", key });
+      const omitted = [owner, marker(rt.origin), "current-device-revision", "current_device_key"];
+      const before = await unchangedRows(rt.db, omitted, key);
+      await expect(cancelJoining(rt, key, undefined, "recover")).resolves.toBe("cancelled");
+      expect(await unchangedRows(rt.db, omitted, key)).toEqual(before);
+      expect(await rawGet(rt.db, STORES.meta, marker(rt.origin))).toBeUndefined();
+      expect(await rawGet(rt.db, STORES.deviceKeys, key)).toBeUndefined();
+      expect(await rawGet(rt.db, STORES.meta, "current-device-revision")).toEqual({
+        v: 5,
+        revision: 1,
+      });
+      expect(await boot(rt)).toEqual({ kind: "none" });
+      expect(calls).toEqual([...endpoints, ...endpoints, endpoints[1], ...endpoints]);
+      calls.length = 0;
+      expect(await startNext("account", rt, 2)).not.toBe(key);
+      expect(calls.filter((call) => call === "POST /v1/accounts")).toHaveLength(1);
+    } finally {
+      // oxlint-disable-next-line vitest/no-conditional-in-test -- Free the key even when a later assertion fails.
+      if (state.kind === "joining") state.key.free();
+      rt.db.close();
+    }
+  },
+  30_000,
+);
+
+// oxlint-disable vitest/no-conditional-in-test -- The inputs and outcomes are fixed by the parameter for each case.
+test
+  .skipIf(!available)
+  .each(["mismatch", "unknown", "other origin", "uncertain op", "bound"] as const)(
+  "migrated recovery preserves all data with %s",
+  async (mode) => {
+    const { old, rt, key, calls } = await legacyRecovery();
+    const origin = mode === "other origin" ? "https://other.example" : rt.origin;
+    await rawPut(old, STORES.meta, marker(origin), {
+      deviceKey: mode === "mismatch" ? hex(9) : key,
+      ...(mode === "unknown" && { v: 99 }),
+    });
+    const id = hex(3);
+    const uncertain = mode === "uncertain op";
+    if (mode === "bound") await seedAccount(old, key, hex(8));
+    if (uncertain)
+      await rawPut(old, STORES.ops, id, {
+        opId: id,
+        kind: `${rt.origin} ${key} POST /v1/enrollments`,
+        detail: bytes(1),
+        createdAt: 0,
+      });
+    old.close();
+    const before = await unchangedRows(rt.db, [owner]);
+    try {
+      expect(await loadRecipientReservation(rt.db, rt.origin)).toEqual(
+        uncertain ? { kind: "recover", key } : null,
+      );
+      await expect(cancelJoining(rt, key, undefined, "recover")).resolves.toBe("checking");
+      expect(await unchangedRows(rt.db, [owner])).toEqual(before);
+      expect(calls).toEqual(uncertain ? [...endpoints, ...endpoints] : []);
+    } finally {
+      rt.db.close();
+    }
+  },
+);
+// oxlint-enable vitest/no-conditional-in-test
 
 test.skipIf(!available).each(["account", "join", "recover"] as const)(
   "cancelling an interrupted recovery allows a fresh %s",
@@ -230,18 +326,24 @@ test.skipIf(!available)(
   },
 );
 
-test.skipIf(!available)(
-  "a recovery marker changed during cancellation is preserved by the final transaction",
-  async () => {
+// oxlint-disable vitest/no-conditional-in-test -- Run the same race against the v4 and v5 fixtures and inject the edit at a fixed request.
+test.skipIf(!available).each([false, true])(
+  "a recovery marker changed during cancellation survives the final transaction (migrated: %s)",
+  async (migrated) => {
     const observed = observe();
-    const rt = await browser(server, async (request, options) => {
+    const legacy = migrated ? await legacyRecovery() : undefined;
+    const rt = legacy?.rt ?? (await browser(server));
+    rt.transport = async (request, options) => {
       const response = await observed.transport(request, options);
-      // oxlint-disable-next-line vitest/no-conditional-in-test -- Inject the change between the snapshot and final transaction.
       if (observed.calls.length === 5)
         await rawPut(rt.db, STORES.meta, marker(rt.origin), { deviceKey: hex(9) });
       return response;
-    });
-    const key = await startThenLeave(rt);
+    };
+    const key = legacy?.key ?? (await startThenLeave(rt));
+    if (legacy !== undefined) {
+      await rawPut(legacy.old, STORES.meta, marker(rt.origin), { deviceKey: key });
+      legacy.old.close();
+    }
     const before = await unchangedRows(rt.db, [owner, marker(rt.origin)]);
     observed.calls.length = 0;
     try {
@@ -254,6 +356,7 @@ test.skipIf(!available)(
     }
   },
 );
+// oxlint-enable vitest/no-conditional-in-test
 
 test.skipIf(!available)(
   "a bound incomplete device has no recipient reservation to cancel",

@@ -1,5 +1,6 @@
 import type { DeviceList, ServerInfo } from "@rime/api-types";
 import { devices } from "../account/index.ts";
+import { storageBlockedMessage } from "../account/recovery-runtime.ts";
 import { ACCOUNT_CHANNEL, parseAccountMessage } from "./confirm-contract.ts";
 import { boot, type Account, type Boot } from "./account-flow.ts";
 import { describeError } from "./messages.ts";
@@ -15,6 +16,7 @@ const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
 /** 画面が共有する状態。重い部品は lib/ の呼び出しだけで、画面はここを読む。 */
 export class AppState {
   phase = $state<Phase>("loading");
+  loadingMessage = $state("読み込んでいます…");
   failure = $state("");
   info = $state.raw<ServerInfo>();
   account = $state.raw<Account>();
@@ -36,7 +38,7 @@ export class AppState {
     this.started = true;
     try {
       const rt = await runtime(() => {
-        this.failure = "ほかの Rime のタブを閉じてから、もう一度開いてください。";
+        this.loadingMessage = storageBlockedMessage;
       });
       this.rt = rt;
       const info = await apiFor(rt)

@@ -241,7 +241,7 @@
   <h1>アカウントの登録</h1>
 
   {#if app.phase === "loading"}
-    <p role="status">読み込んでいます…</p>
+    <p role="status">{app.loadingMessage}</p>
   {:else if app.phase === "ready" && stage !== "done"}
     <p class="notice">この端末はすでに登録されています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>
