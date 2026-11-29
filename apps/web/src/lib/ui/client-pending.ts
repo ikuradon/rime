@@ -25,6 +25,11 @@ export interface PendingApproval {
    * この操作の仮の記録が確定し得るのは、この位置より後だけ（追記は送った時点の head に条件付き）。
    */
   sentAfter?: number;
+  /**
+   * 仮の記録を送った時点のログの世代（スナップショットの memberVersion。無ければ null）。世代が変わると、解決済みの
+   * 操作の一意のタグは新しい世代に持ち越されないので、新しい位置に書き直さない（t198-3）。無い保存は、世代が分からない。
+   */
+  sentMemberVersion?: number | null;
   /** サーバが StartSessionRequest をはっきり拒否したときの理由（cancel の段階で、停止として伝える、N3）。 */
   rejected?: { code: ClientErrorCode; status?: number };
   /**
@@ -71,11 +76,32 @@ export function loadPending(settings: ClientSettings): PendingApproval[] {
     .filter((entry): entry is PendingApproval => entry !== undefined);
 }
 
-export function savePending(settings: ClientSettings, pending: PendingApproval): void {
-  pendingStorage(settings).setItem(
-    pendingPrefix(settings) + pending.operationId,
-    JSON.stringify(pending),
-  );
+/** 保存してある操作と、保存に無い手元の操作（保存が書けなかった、t198-2）。同じ操作は保存のほうを使う。 */
+export function pendingWith(
+  settings: ClientSettings,
+  held: readonly PendingApproval[],
+): PendingApproval[] {
+  const saved = loadPending(settings);
+  return [
+    ...saved,
+    ...held.filter((op) => !saved.some((entry) => entry.operationId === op.operationId)),
+  ];
+}
+
+/**
+ * 保存する。書けなかった（容量超過など）ら false。保存は再開のための写しで、書けなくても操作は続ける
+ * （手元の操作はメモリに持つ。画面は、再読み込みで引き継げないことを伝える、t198-2）。
+ */
+export function savePending(settings: ClientSettings, pending: PendingApproval): boolean {
+  try {
+    pendingStorage(settings).setItem(
+      pendingPrefix(settings) + pending.operationId,
+      JSON.stringify(pending),
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 自分の操作だけを消す。 */

@@ -6,7 +6,7 @@ import { loadLogouts } from "./client-logout.ts";
 import { lastUsedOf, type LastUsed } from "./client-usage.ts";
 import { unchangedSince, type ShownGrant } from "./kind-grants.ts";
 import { append, snapshotOf, type ClientSettings } from "./client-settings.ts";
-import { clearPending, loadPending, savePending, type PendingApproval } from "./client-pending.ts";
+import { clearPending, pendingWith, savePending, type PendingApproval } from "./client-pending.ts";
 import {
   ApprovalStopped,
   ApprovalUnconfirmed,
@@ -235,8 +235,7 @@ async function confirmApproval(settings: ClientSettings, op: PendingApproval): P
  * `shown`（画面に出した権限と接続の位置）を渡すと、仮の記録と確定のそれぞれの追記の直前に最新ログと照合し、
  * 変わっていれば（別の端末・タブの取り消しなど、サーバの世代には現れない変更）conflict で止める。
  * `recorded` には仮の記録を書いた操作を渡す（確定の結果があいまいなとき、保存の有無に依らず照合できる、M2a）。
- * 仮の記録の追記の結果が分からないときは、ログで照合する（L-a、`recheck`）: あれば続け、無いと確かめたら
- * `ApprovalNotRecorded`、照合できなければ provisional の段階で保存して `recorded` に渡し、その失敗を返す。
+ * 仮の記録の追記の結果が分からないときは、ログで照合する（L-a、`writeProvisional`）。
  */
 export async function approveClient(
   settings: ClientSettings,
@@ -257,10 +256,7 @@ export async function approveClient(
     stage: "http",
   };
   const provisionalSeq = await writeProvisional(settings, op, recorded);
-  const written: PendingApproval = {
-    ...op,
-    ...(provisionalSeq === undefined ? {} : { provisionalSeq }),
-  };
+  const written = { ...op, ...(provisionalSeq === undefined ? {} : { provisionalSeq }) };
   recorded?.(written);
   return finishApproval(settings, written);
 }
@@ -269,15 +265,17 @@ export async function approveClient(
  * 中断した承認があれば、同じ操作を引き継いで完了させる。引き継いだ件数を返す。
  * 一件が失敗しても残りを続け、最初のエラーを最後に投げる（保存した操作は残る）。
  * `settled` には、一件ごとの結果（確定した＝error なし）を、この再開が書いた記録から伝える（画面の N2 の状態）。
+ * `held` は、保存に無い手元の操作（ページが持つ。保存が書けなかったとき）。
  */
 export async function resumeApprovals(
   settings: ClientSettings,
   settled?: (op: PendingApproval, error?: unknown) => void,
+  held: readonly PendingApproval[] = [],
 ): Promise<number> {
   let first: Error | undefined;
   let done = 0;
   /* oxlint-disable eslint/no-await-in-loop */
-  for (const pending of loadPending(settings)) {
+  for (const pending of pendingWith(settings, held)) {
     try {
       await finishApproval(settings, pending);
       done += 1;

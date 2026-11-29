@@ -162,11 +162,32 @@ function guardOf(
 }
 
 /**
+ * 未解決の仮の記録が無いとき、同じ記録を新しい位置に書いてよいか（t198）。送った時点（`sentAfter`）の判断の基準が、
+ * 最新のログでも保たれているときだけ:
+ * - そのあと、このアプリに狭める記録が無い（後から来た取り消しを越えて付与しない。2 段の縮小以外の入口、
+ *   kind の ON・解除・版 1 の編集でも同じ。解除のように表示の時点の照合が無い操作も、これで止める）。
+ * - そのあと、このアプリの接続・切断・block が無い（この操作の確定も、ここに現れる）。
+ * - ログの世代が送った時点と同じ（世代が変わると、解決済みの操作の一意のタグは持ち越されず、元の記録の有無を
+ *   タグで確かめられない）。世代が分からない古い保存も、書かない。
+ */
+function mayWriteAgain(snapshot: PermissionSnapshot, op: PendingApproval): boolean {
+  const at = op.sentAfter;
+  return (
+    at !== undefined &&
+    (snapshot.lastNarrowing?.(op.client) ?? 0) <= at &&
+    (snapshot.connectionSeq?.(op.client) ?? 0) <= at &&
+    op.sentMemberVersion !== undefined &&
+    (snapshot.memberVersion ?? null) === op.sentMemberVersion
+  );
+}
+
+/**
  * 仮の記録の追記の結果が分からなかった操作（provisional の段階、L-a）を続ける。最新のログで:
  * - この操作の仮の記録が未解決で残っている: その位置で、通常どおり StartSessionRequest へ進む。
- * - 無い: 表示の時点の照合（狭める位置を含む）が保たれていれば、同じ記録（同じ operationId）を書く。すでに確定して
- *   いれば一意のタグで同じ位置が返る（二重にはならない）。照合が崩れていれば書かない。そのとき接続の位置が送った時点の
- *   head 以前なら、この操作は効いていない（停止）。後なら、確かめられない。
+ * - 無い: 送った時点の基準（`mayWriteAgain`）と表示の時点の照合（狭める位置を含む）が保たれていれば、同じ記録
+ *   （同じ operationId）を書く。同じ世代ですでに確定していれば、一意のタグで同じ位置が返る（二重にはならない）。
+ *   どちらかが崩れていれば書かない（再判断を求める）。そのとき接続の位置が送った時点の head 以前なら、この操作は
+ *   効いていない（停止）。後なら、確かめられない。
  * ログを読めない・届かないときは、保存を残したまま失敗を返す。
  */
 export async function settleProvisional(
@@ -183,6 +204,7 @@ export async function settleProvisional(
       found = snapshot.pending.get(op.operationId)?.originSeq;
       if (found !== undefined) return false;
       try {
+        if (!mayWriteAgain(snapshot, op)) throw new ApiFailure("conflict");
         return guard === undefined || (await guard(snapshot));
       } catch (error) {
         refused = snapshot;
@@ -206,7 +228,8 @@ export async function settleProvisional(
 /**
  * この操作の仮の記録を、表示の時点の照合つきで書く。確定した位置を返す（照合が書かないと決めたら undefined）。
  * 送ったが結果が分からないときは、ログで照合する: あれば、その位置。無いと確かめたら `ApprovalNotRecorded`。
- * 照合できなければ、送った時点の head とともに provisional の段階で保存して `recorded` に渡し、その失敗を返す。
+ * 照合できなければ、送った時点の head と世代とともに provisional の段階の操作を `recorded` に渡してから保存し、
+ * その失敗を返す（保存が書けなくても、`recorded` の操作で続けられる）。
  */
 export async function writeProvisional(
   settings: ClientSettings,
@@ -224,10 +247,12 @@ export async function writeProvisional(
     const unsettled: PendingApproval = {
       ...op,
       sentAfter: error.sent.head.seq,
+      sentMemberVersion: error.sent.memberVersion ?? null,
       stage: "provisional",
     };
-    savePending(settings, unsettled);
+    // 手元の操作を先にメモリへ渡す。保存（写し）が書けなくても、未確定とページの中の再試行を保つ（t198-2）。
     recorded?.(unsettled);
+    savePending(settings, unsettled);
     throw error;
   }
 }

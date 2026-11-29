@@ -94,7 +94,13 @@
   /** `narrowedAt`: 自分の revoke の確定位置。`op`: 承認し直しの手元の操作（保存が消えても、同じ操作を照合できる）。 */
   const narrowings = new SvelteMap<
     string,
-    { phase: NarrowingPhase; narrowedAt?: number; op?: PendingApproval }
+    {
+      phase: NarrowingPhase;
+      narrowedAt?: number;
+      op?: PendingApproval;
+      /** 続けられる操作が、保存（この端末の localStorage）に無い（書けなかった）。再読み込みでは引き継げない（t198-2）。 */
+      unsaved?: boolean;
+    }
   >();
   const SAVED_PHASES: ReadonlySet<NarrowingPhase> = new Set(["paused", "unconfirmed"]);
   const narrowingsWithoutRow = $derived(
@@ -177,14 +183,23 @@
     const outcomes = new Map<string, { op: PendingApproval; failure: unknown }>();
     let others = 0;
     let otherFailure: unknown;
+    // 保存に無い手元の操作（保存が書けなかった）も、ページの中で続ける（t198-2）。
+    const saved = new Set(savedNarrowings(current).map((op) => op.operationId));
+    const held = [...narrowings.values()].flatMap(({ phase, op }) =>
+      op !== undefined && SAVED_PHASES.has(phase) && !saved.has(op.operationId) ? [op] : [],
+    );
     try {
-      await resumeApprovals(current, (op, failure) => {
-        const at = op.shown?.narrowedAt;
-        if (at !== undefined && narrowings.get(op.client)?.narrowedAt === at) {
-          outcomes.set(outcomeKey(op.client, at), { op, failure: failure ?? null });
-        } else if (failure === undefined) others += 1;
-        else otherFailure ??= failure;
-      });
+      await resumeApprovals(
+        current,
+        (op, failure) => {
+          const at = op.shown?.narrowedAt;
+          if (at !== undefined && narrowings.get(op.client)?.narrowedAt === at) {
+            outcomes.set(outcomeKey(op.client, at), { op, failure: failure ?? null });
+          } else if (failure === undefined) others += 1;
+          else otherFailure ??= failure;
+        },
+        held,
+      );
     } catch (cause) {
       if (![...outcomes.values()].some(({ failure }) => failure === cause)) otherFailure ??= cause;
     }
@@ -192,6 +207,17 @@
     if (otherFailure !== undefined)
       error ||= `中断していた承認を完了できませんでした。${describeError(otherFailure)}`;
     await settleNarrowings(current, outcomes);
+    markUnsaved(current);
+  }
+
+  /** 続けられる操作のうち、保存に無いもの（再読み込みでは引き継げない）に印を付ける。 */
+  function markUnsaved(current: ClientSettings): void {
+    const saved = new Set(savedNarrowings(current).map((op) => op.operationId));
+    for (const [client, entry] of narrowings) {
+      const unsaved =
+        SAVED_PHASES.has(entry.phase) && entry.op !== undefined && !saved.has(entry.op.operationId);
+      if (unsaved !== (entry.unsaved ?? false)) narrowings.set(client, { ...entry, unsaved });
+    }
   }
 
   /**
@@ -488,6 +514,11 @@
         {:else}
           <p class="warning" role="alert">
             {name}この操作の承認し直しの結果は、そのあとの別の操作のため確認できていません。
+          </p>
+        {/if}
+        {#if (phase === "paused" || phase === "unconfirmed") && narrowings.get(client)?.unsaved}
+          <p class="muted small" data-testid="not-saved">
+            この操作をこの端末に保存できなかったため、ページを再読み込みすると、この操作は続けられません。このページの「承認し直しを続ける」で続けてください。
           </p>
         {/if}
         {#if phase === "paused" || phase === "unconfirmed"}

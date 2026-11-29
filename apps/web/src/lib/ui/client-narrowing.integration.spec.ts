@@ -1097,6 +1097,10 @@ function failingPendingStorage(): NonNullable<ClientSettings["pending"]> {
   };
 }
 
+/** スナップショットのログの世代（memberVersion。無ければ null）。 */
+const memberVersionOf = (snapshot: { memberVersion?: number }): number | null =>
+  snapshot.memberVersion ?? null;
+
 /** approve_session の追記の結果（appended などの result）を集める。 */
 function countingProvisional(settings: ClientSettings): ClientSettings & { results: string[] } {
   const { log } = settings;
@@ -1150,7 +1154,7 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
-  "t198-2: when the reply is lost, the check cannot run and the saved data cannot be written, the re-approval is unconfirmed (not 'not written') and resumable in the page",
+  "t198-2: when the reply is lost, the check cannot run and the saved data cannot be written, the re-approval is held and resumable in the page, never 'not written'",
   async () => {
     const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
     try {
@@ -1166,7 +1170,8 @@ test.skipIf(!available)(
       // 仮の記録はログにある。修正の前は、保存の例外で op が無いまま not_applied（書かれていない）だった。
       expect(await pendingKinds(settings)).toContain("approve_session");
       expect(failure).toBeInstanceOf(NarrowedOnly);
-      expect(failure).toMatchObject({ state: "unconfirmed", pending: true });
+      // 手元の操作で照合する: ログは読めて、この操作の仮の記録が未解決で残る（照合済みの「保留」）。
+      expect(failure).toMatchObject({ state: "paused", pending: true });
       const op = required(narrowedOnly(failure).op, "the operation held in memory");
       expect(op).toMatchObject({ stage: "provisional", client });
       // 保存はできていない（再読み込みでは引き継げない）。
@@ -1204,7 +1209,7 @@ test.skipIf(!available)(
         permissions: { ...shown.permissions, signKinds: [1, 6, 7] },
         shown,
         sentAfter: sent.head.seq,
-        sentMemberVersion: sent.memberVersion ?? null,
+        sentMemberVersion: memberVersionOf(sent),
         stage: "provisional",
       };
       savePending(settings, saved);
@@ -1215,9 +1220,7 @@ test.skipIf(!available)(
       expect(await pendingKinds(settings)).not.toContain("approve_session");
       // ログの世代が交代する（端末が加わる）。解決した操作の一意のタグは、新しい世代に持ち越されない。
       await secondDevice(server, account, 2);
-      expect((await snapshotOf(settings.log)).memberVersion ?? null).not.toBe(
-        saved.sentMemberVersion,
-      );
+      expect(memberVersionOf(await snapshotOf(settings.log))).not.toBe(saved.sentMemberVersion);
       // A タブが、読み込み済みの同じ保存を続ける: 元の記録の有無を確かめられないので、新しい位置に書かない。
       savePending(settings, readByA);
       const tabA = countingProvisional(settings);
