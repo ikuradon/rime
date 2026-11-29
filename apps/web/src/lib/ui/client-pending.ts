@@ -14,6 +14,11 @@ export interface PendingApproval {
   permissions: Permissions | PermissionsV2;
   /** 画面に出したときの権限と接続の位置。あれば、仮の記録と確定の両方の追記で照合する。 */
   shown?: ShownGrant;
+  /**
+   * この操作の仮の記録（approve_session）が確定した位置。確定したかを、ほかの操作の結果（いまの権限の集合）では
+   * なく、この位置で確かめる（M2。確定でだけ、接続の位置がこの位置になる）。
+   */
+  provisionalSeq?: number;
   /** http: StartSessionRequest の結果が未確定。confirm: サーバは受理済みで、ログの確定だけが残る。 */
   stage: "http" | "confirm";
 }

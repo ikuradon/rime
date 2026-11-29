@@ -53,5 +53,5 @@ export async function connected(server: DeviceServer, protocol: 1 | 2) {
     expected_generation: 0,
   });
   await append(settings, { kind: "confirm_session", operationId });
-  return { settings, client };
+  return { settings, client, account };
 }

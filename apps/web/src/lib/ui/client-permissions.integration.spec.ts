@@ -283,7 +283,7 @@ const request = (client: string) => ({
 });
 
 test.skipIf(!available)(
-  "shared (API 2): kinds carried in legacy ranges are listed and switched off one by one (a one-step narrowing, L17); a large range is only summarised",
+  "shared (API 2): kinds carried in legacy ranges are listed and switched off one by one (a one-step narrowing, L17); a large range is summarised",
   async () => {
     const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
     try {
@@ -340,7 +340,7 @@ test.skipIf(!available)(
         kind: "deny",
         reason: "permission_changed",
       });
-      // 大きな範囲は要約だけ（まとめて取り消す操作は、この PR には無い）。範囲はそのまま。
+      // 大きな範囲は一つずつには展開しない（要約。まとめての取り消しは client-narrowing の試験）。範囲はそのまま。
       expect(largeRanges(row).map(({ from, to }) => [from, to])).toEqual([[40_000, 50_000]]);
       expect(await decision(settings, client, sign(45_000))).toBe("allow");
     } finally {
