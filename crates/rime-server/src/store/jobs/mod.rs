@@ -464,6 +464,7 @@ impl Store {
   }
 
   /// Returns the outcome to an active device of the owning account.
+  /// Shared outbound permits other devices to read a restricted outcome.
   /// # Errors
   /// Rejects stale authority, an unknown job or storage failure.
   pub async fn job_outcome(
@@ -477,7 +478,12 @@ impl Store {
       .job_work(clock, move |db, now| {
         db.check_job_device(account, device, now)?;
         let job = JobRow::load(&db.main, id, account)?;
-        job.check_audience(device)?;
+        let shared_reader = job.shared && job.outbound_device.is_some_and(|owner| owner != device);
+        if shared_reader {
+          db.check_job_scope(account, CounterKind::LogHead)?;
+        } else {
+          job.check_audience(device)?;
+        }
         db.check_job_journal(&job)?;
         let republication = db.follower_republication(&job)?;
         let approval = if job.closed(now) {
@@ -506,6 +512,7 @@ impl Store {
           .map_or((job.response, job.response_fence), |(event, fence)| {
             (Some(event), Some(fence))
           });
+        let disclose_response = !shared_reader || state == JobOutcomeState::Completed;
         Ok(JobOutcome {
           job_id: Hex32::from_bytes(&id),
           state,
@@ -513,13 +520,15 @@ impl Store {
             .lease
             .filter(|lease| state == JobOutcomeState::Open && lease.expires_at > now)
             .map(|lease| lease.expires_at),
-          approval,
-          approval_deadline: (state == JobOutcomeState::ExpiredWithResponse)
+          approval: approval.filter(|_| !shared_reader),
+          approval_deadline: (!shared_reader && state == JobOutcomeState::ExpiredWithResponse)
             .then_some(job.approval_deadline)
             .flatten(),
-          response_fence,
-          user_signature: job.progress.user_signature,
-          response_event_id: response.map(|id| Hex32::from_bytes(&id)),
+          response_fence: response_fence.filter(|_| disclose_response),
+          user_signature: job.progress.user_signature.filter(|_| !shared_reader),
+          response_event_id: response
+            .filter(|_| disclose_response)
+            .map(|id| Hex32::from_bytes(&id)),
           session_applied: job.session_applied,
         })
       })

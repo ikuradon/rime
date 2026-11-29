@@ -63,6 +63,8 @@ impl Store {
           return Err(JobError::Conflict);
         }
         db.check_authorization_head(&job, &head, member_version, valid_before, now)?;
+        // current_lease already checked the fence for this lease ID. Keep the
+        // row for an exact outbound replay so an in-flight T2 can still use it.
         let authorization_id: Id = random()?;
         db.main.execute(
           "INSERT INTO job_authorizations
@@ -71,7 +73,12 @@ impl Store {
          ON CONFLICT (job_id) DO UPDATE SET lease_id = excluded.lease_id,
            head_seq = excluded.head_seq, head_hash = excluded.head_hash,
            member_version = excluded.member_version, valid_before = excluded.valid_before,
-           authorization_id = excluded.authorization_id",
+           authorization_id = excluded.authorization_id
+         WHERE NOT (?8 AND job_authorizations.lease_id = excluded.lease_id
+           AND job_authorizations.head_seq = excluded.head_seq
+           AND job_authorizations.head_hash = excluded.head_hash
+           AND job_authorizations.member_version = excluded.member_version
+           AND job_authorizations.valid_before IS excluded.valid_before)",
           params![
             job.id,
             lease.id,
@@ -79,7 +86,8 @@ impl Store {
             head.hash.to_bytes(),
             member_version,
             valid_before,
-            authorization_id
+            authorization_id,
+            job.outbound_device.is_some(),
           ],
         )?;
         Ok(JobStepReply::Authorized {})
