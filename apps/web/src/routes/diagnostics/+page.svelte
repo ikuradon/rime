@@ -57,10 +57,14 @@
       output = [
         ...registration,
         "",
-        ...events.map(
-          ({ at, event, attempt, job, count, probeVariant }) =>
-            `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${RIME_NOTIFICATION_PROBE && probeVariant !== undefined ? ` variant=${probeVariant.toUpperCase()}` : ""}`,
-        ),
+        ...events.map((row) => {
+          const { at, event, attempt, job, count } = row;
+          const variant =
+            RIME_NOTIFICATION_PROBE && row.probeVariant !== undefined
+              ? ` variant=${row.probeVariant.toUpperCase()}`
+              : "";
+          return `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${variant}`;
+        }),
       ].join("\n");
       status = events.length === 0 ? "この端末に記録はありません。" : "";
     } catch {

@@ -38,8 +38,13 @@ if (enabled) {
     target,
     "NotificationProbe",
     "notification_probe",
+    "probeVariant",
+    "probe-reserved",
     "probe-received",
     "probe-showing",
+    "probe-declarative-native",
+    "probe-close",
+    "probe-landed",
   ];
   for (const [path, body] of contents) {
     const marker = markers.find((value) => body.includes(value));

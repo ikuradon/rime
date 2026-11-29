@@ -123,7 +123,7 @@ export class WorkerDiagnostics {
       probeVariant?: PushProbeVariant;
     } = {},
   ): void {
-    const { attempt = crypto.randomUUID(), at = Date.now(), job, count, probeVariant } = details;
+    const { attempt = crypto.randomUUID(), at = Date.now(), job, count } = details;
     const probeEvent = RIME_NOTIFICATION_PROBE && probeEvents.some((allowed) => allowed === event);
     if (
       (!knownEvents.has(event) && !probeEvent) ||
@@ -138,8 +138,10 @@ export class WorkerDiagnostics {
       ...(job !== undefined && /^[0-9a-f]{64}$/u.test(job) && { job }),
       ...(count !== undefined && Number.isSafeInteger(count) && { count }),
       ...(RIME_NOTIFICATION_PROBE &&
-        probeVariant !== undefined &&
-        PUSH_PROBE_VARIANTS.includes(probeVariant) && { probeVariant }),
+        details.probeVariant !== undefined &&
+        PUSH_PROBE_VARIANTS.includes(details.probeVariant) && {
+          probeVariant: details.probeVariant,
+        }),
     });
   }
 
