@@ -420,11 +420,11 @@ export class SasDriver {
       return undefined;
     }
     const code = error.code;
+    if (this.phase === "publishing" && (error.status === 429 || code === "rate_limited")) {
+      this.abort("publish-rate-limited");
+      return undefined;
+    }
     if (code === "rate_limited") {
-      if (this.phase === "publishing") {
-        this.abort("publish-rate-limited");
-        return undefined;
-      }
       return Math.min(Math.max(error.retry_after_ms ?? delay, POLL_MS), 60_000);
     }
     if (["network", "unavailable", "internal"].includes(code)) {

@@ -1,4 +1,4 @@
-// oxlint-disable import/max-dependencies, vitest/no-conditional-in-test -- The real relay fixture intercepts specific HTTP methods and messages.
+// oxlint-disable import/max-dependencies, eslint/max-lines, vitest/no-conditional-in-test -- The scenarios share one real relay and intercept specific HTTP messages.
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from "vite-plus/test";
 import { available, launchDeviceServer, requestUrl } from "../account/integration-support.ts";
 import { devices } from "../account/index.ts";
@@ -202,22 +202,21 @@ test.skipIf(!available)(
       const join = joinSas(rt, second.ui, undefined, control.signal);
       void join.catch(() => {});
       const first = comparison();
-      const offer = offerSas(
-        owner,
-        await second.code,
-        "Late confirmation",
-        first.ui,
-        control.signal,
-      );
+      const sid = await second.code;
+      const offer = offerSas(owner, sid, "Late confirmation", first.ui, control.signal);
       void offer.catch(() => {});
       await Promise.all([first.ready, second.ready]);
       const now = performance.now.bind(performance);
       const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + 601_000);
       const clicks = await Promise.allSettled([first.confirm(), second.confirm()]);
-      for (const click of clicks) {
-        // The relay loop can close the lease before the click's async guard returns.
-        if (click.status === "rejected") expect(click.reason).toMatchObject({ name: "AbortError" });
-      }
+      // The relay loop can close the lease before the click's async guard returns.
+      expect(
+        clicks.map(
+          (click) =>
+            click.status === "fulfilled" ||
+            (click.reason instanceof DOMException && click.reason.name === "AbortError"),
+        ),
+      ).toEqual([true, true]);
       await expect(join).rejects.toMatchObject({ reason: "expired" });
       await expect(offer).rejects.toMatchObject({ reason: "expired" });
       expect(macs).toBe(0);
