@@ -56,7 +56,7 @@ test-web-wasm:
 
 # Legacy C2 and shared I3a need the built server, Rust client and wasm package.
 test-signer-e2e:
-  RIME_REQUIRE_E2E=1 pnpm --filter @rime/crypto-interop test test/signer-e2e.test.ts test/shared-worker-e2e.test.ts --testTimeout=45000 --reporter=verbose
+  RIME_REQUIRE_E2E=1 pnpm --filter @rime/crypto-interop test test/signer-e2e.test.ts test/shared-worker-e2e.test.ts test/outbound-shared-e2e.test.ts --testTimeout=45000 --reporter=verbose
 
 # Run rime-server locally (RIME_ADDR defaults to 127.0.0.1:8080).
 serve:

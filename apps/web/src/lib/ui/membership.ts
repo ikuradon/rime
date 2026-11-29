@@ -1,5 +1,6 @@
 import { publishMembership } from "../sync/membership.ts";
 import { ApiFailure } from "../api/index.ts";
+import { WorkerDiagnostics } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import type { DeviceList } from "@rime/api-types";
 
@@ -43,13 +44,26 @@ async function publish(account: Account, roster?: DeviceList): Promise<ReadonlyS
     ...(roster === undefined ? {} : { roster }),
   };
   // Another tab or device can publish first. Read its checkpoint before retrying.
+  let published: Awaited<ReturnType<typeof publishMembership>>;
   for (let attempt = 0; ; attempt += 1) {
     try {
       // oxlint-disable-next-line eslint/no-await-in-loop
-      const { members } = await publishMembership(options);
-      return new Set(members);
+      published = await publishMembership(options);
+      break;
     } catch (cause) {
       if (attempt === 2 || !(cause instanceof ApiFailure) || cause.code !== "conflict") throw cause;
     }
   }
+  if (!published.rotated) {
+    await Promise.resolve()
+      .then(() => account.log.reconcileOutbound?.())
+      .catch(() => {
+        try {
+          new WorkerDiagnostics(rt.db).local("outbound-reconcile-failed");
+        } catch {
+          console.warn("Could not record outbound reconciliation failure");
+        }
+      });
+  }
+  return new Set(published.members);
 }

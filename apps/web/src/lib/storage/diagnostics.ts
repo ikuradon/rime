@@ -78,6 +78,7 @@ const localEvents = [
   "approval-broadcast-ignored",
   "click-page-received",
   "click-page-ignored",
+  "outbound-reconcile-failed",
 ] as const;
 const probeEvents = [
   "probe-reserved",
@@ -102,6 +103,7 @@ const pageEvents = [
   "approval-broadcast-ignored",
   "click-page-received",
   "click-page-ignored",
+  "outbound-reconcile-failed",
 ] as const satisfies readonly LocalEvent[];
 /** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
 const pageProbeEvents = [

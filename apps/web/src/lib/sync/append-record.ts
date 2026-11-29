@@ -42,7 +42,7 @@ export function suppressPush(record: LogRecord): boolean {
     record.kind === "approval_choice" ||
     record.kind === "approval_once" ||
     record.kind === "job_history" ||
-    (record.kind === "decision" && record.effect === undefined)
+    (record.kind === "decision" && (record.effect === undefined || record.outbound !== undefined))
   );
 }
 

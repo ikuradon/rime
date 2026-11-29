@@ -1,21 +1,63 @@
+// oxlint-disable import/max-dependencies -- terminal lookup is shared by rotation, confirmation and page sync
 import type { JobOutcome } from "@rime/api-types";
-import { isApiError, Jobs } from "../signer/jobs.ts";
+import { Jobs } from "../signer/jobs.ts";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { historyFromOutcome, historyRetention, outcomeRetention } from "./shared-state.ts";
 import type { SharedState } from "./shared-types.ts";
 import { resolve, type State } from "./state.ts";
 import { invariant } from "./wire.ts";
 import { inSigningWindow } from "./sign-window.ts";
+import { outboundResolution } from "./outbound-outcome.ts";
+import type { LocalLog } from "./store.ts";
+import type { AppendResult, LogDecision } from "./types.ts";
 
 type ReadOutcome = (id: string) => Promise<JobOutcome>;
 
-async function lookup(outcome: ReadOutcome, id: string, deadline: number, now: number) {
+async function lookupOutcome(outcome: ReadOutcome, id: string, deadline: number, now: number) {
   try {
-    return await outcome(id);
+    const result = await outcome(id);
+    return result.job_id === id ? result : undefined;
   } catch (error) {
-    if (isApiError(error, "not_found") && now > deadline + outcomeRetention) return null;
-    throw error;
+    if (!(error instanceof ApiFailure)) throw error;
+    return error.code === "not_found" && error.status === 404 && now > deadline + outcomeRetention
+      ? null
+      : undefined;
   }
+}
+
+export async function reconcileAtHead(
+  api: ApiClient,
+  refresh: () => Promise<LocalLog>,
+  append: (row: LocalLog, decision: LogDecision) => Promise<AppendResult>,
+): Promise<void> {
+  if (api.protocol !== 2) return;
+  let row = await refresh();
+  const ids = [...(row.state?.pending.keys() ?? [])];
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (const id of ids) {
+    const state = row.state;
+    const pending = state?.pending.get(id);
+    if (
+      state === undefined ||
+      pending?.version !== 2 ||
+      pending.record.kind !== "decision" ||
+      pending.record.outbound === undefined
+    )
+      continue;
+    const jobs = new Jobs(api.withSignal(AbortSignal.timeout(4000)));
+    const outcome = await lookupOutcome(
+      (job) => jobs.outcome(job),
+      id,
+      pending.record.outbound.jobDeadline,
+      api.now(),
+    );
+    const decision = outboundResolution(state, pending, outcome, api.now());
+    if (decision !== "confirm" && decision !== "cancel") continue;
+    const reply = await append(row, { kind: decision, jobId: id });
+    row = await refresh();
+    if (reply.result !== "appended") break;
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
 }
 
 export function openOutcome(outcome: JobOutcome | null | undefined): boolean {
@@ -69,22 +111,37 @@ export async function reconcileForCheckpoint(
   }
 
   const deadlines = new Map<string, number>();
+  const outboundJobs = new Set<string>();
+  for (const [id, { record, version }] of state.pending) {
+    if (record.kind === "decision" && record.outbound !== undefined && version === 2) {
+      outboundJobs.add(id);
+      deadlines.set(id, record.outbound.jobDeadline);
+    }
+  }
   for (const { record } of shared.pendingApprovals.values()) {
+    if (outboundJobs.has(record.jobId)) continue;
     deadlines.set(record.jobId, Math.max(deadlines.get(record.jobId) ?? 0, record.validUntilMax));
   }
   for (const { record } of shared.historyCandidates.values()) {
+    if (outboundJobs.has(record.jobId)) continue;
     deadlines.set(record.jobId, Math.max(deadlines.get(record.jobId) ?? 0, record.jobDeadline));
   }
   const outcomes = new Map<string, JobOutcome | null | undefined>();
-  // Bound in-flight calls under rotation and leave the whole candidate untouched on errors.
+  shared.unreconciled = new Set();
+  // Bound in-flight calls under rotation. A failed lookup preserves this job's evidence.
   /* oxlint-disable eslint/no-await-in-loop */
   for (const [job, deadline] of deadlines) {
-    if (!shared.history.has(job))
-      outcomes.set(job, await lookup((id) => jobs.outcome(id), job, deadline, now));
+    if (outboundJobs.has(job) || !shared.history.has(job)) {
+      const outcome = await lookupOutcome((id) => jobs.outcome(id), job, deadline, now);
+      outcomes.set(job, outcome);
+      if (outcome === undefined) shared.unreconciled.add(job);
+    }
   }
   /* oxlint-enable eslint/no-await-in-loop */
   for (const [key, candidate] of shared.historyCandidates) {
-    const outcome = outcomes.get(candidate.record.jobId);
+    const { jobId } = candidate.record;
+    if (outboundJobs.has(jobId) || shared.unreconciled.has(jobId)) continue;
+    const outcome = outcomes.get(jobId);
     if (openOutcome(outcome)) continue;
     const summary =
       outcome === null || outcome === undefined
@@ -95,6 +152,7 @@ export async function reconcileForCheckpoint(
   }
   for (const [key, pending] of shared.pendingApprovals) {
     const { jobId, approvalFence } = pending.record;
+    if (shared.unreconciled.has(jobId) || outboundJobs.has(jobId)) continue;
     const outcome = outcomes.get(jobId);
     const summary =
       outcome === null || outcome === undefined ? undefined : historyFromOutcome(pending, outcome);
@@ -115,6 +173,14 @@ export async function reconcileForCheckpoint(
   }
   for (const [id, pending] of state.pending) {
     if (pending.record.kind !== "decision") continue;
+    if (outboundJobs.has(id)) {
+      const result = outboundResolution(state, pending, outcomes.get(id), now);
+      if (result === "unreconciled") shared.unreconciled.add(id);
+      if (result === "confirm" || result === "cancel")
+        resolve(state, id, "decision", result === "confirm");
+      continue;
+    }
+    if (shared.unreconciled.has(id) || pending.record.outbound !== undefined) continue;
     const history = shared.history.get(id);
     if (history !== undefined) {
       const confirm =

@@ -167,6 +167,10 @@ function openOrdinary(
         record.header.author_key,
         version,
       );
+      if (plain.kind === "confirm") {
+        const history = state.shared?.history.get(plain.jobId);
+        if (history !== undefined) (row.history ??= new Map()).set(plain.jobId, history);
+      }
       row.entries.set(record.header.seq, { kind: "record", record: plain, tags });
       row.plaintextVersion = Math.max(row.plaintextVersion ?? 1, version);
     } finally {
