@@ -41,10 +41,12 @@
     if (cause instanceof Error && cause.message === "recovery_lock_unavailable")
       return "このブラウザでは端末を安全に追加するための機能が利用できません。";
     if (cause instanceof SasStartRejected) {
+      const minutes = Math.ceil((cause.retryAfterMs ?? 0) / 60_000);
       const messages = {
         budget: "このブラウザでの照合は 24 時間に 3 回までです。時間をおいてお試しください。",
         used: "使用済みの照合コードです。新しい端末でコードを作り直してください。",
         clock: "試行の記録より端末の時計が戻っています。日時を確認してください。",
+        mailboxes: `この端末に最近の照合の開始記録が 2 件以上あります。前の画面が開いていれば、そこで続けるか中止できます。新しく始める場合は、約 ${minutes} 分待ってから照合コードを作ってください。`,
       };
       return messages[cause.reason];
     }

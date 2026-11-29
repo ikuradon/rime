@@ -40,6 +40,9 @@ test("SAS slot and sid survive close and reload, clock rollback cannot return a 
     first.close();
     await expect(start(1)).rejects.toMatchObject({ reason: "used" });
     await start(2);
+    clock.mockReturnValue(now + 719_999);
+    await expect(start(3)).rejects.toMatchObject({ reason: "mailboxes", retryAfterMs: 1 });
+    clock.mockReturnValue(now + 720_000);
     await start(3);
     await expect(start(4)).rejects.toMatchObject({ reason: "budget" });
     clock.mockReturnValue(now - 1);

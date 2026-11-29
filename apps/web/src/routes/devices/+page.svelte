@@ -46,6 +46,7 @@
   let qrStarting = $state.raw<AbortController>();
   let waitingForKit = $state(false);
   let sid = $state("");
+  const normalizedSid = $derived(sid.trim().toLowerCase());
   let comparing = $state(false);
   const pageLifetime = new AbortController();
 
@@ -199,7 +200,7 @@
   async function runSas(ui: SasUi, signal: AbortSignal): Promise<void> {
     const account = app.account;
     if (!account) return;
-    const job = await offerSas(account, sid.trim(), name.trim() || "新しい端末", ui, signal);
+    const job = await offerSas(account, normalizedSid, name.trim() || "新しい端末", ui, signal);
     try {
       /* oxlint-disable eslint/no-await-in-loop -- Poll this attempt's account and exact device. */
       while (!signal.aborted) {
@@ -545,7 +546,7 @@
             autocomplete="off"
             onsubmit={(event) => {
               event.preventDefault();
-              if (!busy && isSid(sid.trim())) {
+              if (!busy && isSid(normalizedSid)) {
                 error = "";
                 notice = "";
                 comparing = true;
@@ -553,12 +554,19 @@
             }}
           >
             <label for="sas-code">照合コード（カメラなし）</label>
-            <input id="sas-code" bind:value={sid} maxlength="32" spellcheck="false" />
+            <input
+              id="sas-code"
+              bind:value={sid}
+              maxlength="32"
+              spellcheck="false"
+              autocapitalize="off"
+              autocorrect="off"
+            />
             <p class="muted">追加する端末の画面に表示された 32 桁のコードを入力してください。</p>
             <button
               type="submit"
               class="secondary"
-              disabled={busy || !isSid(sid.trim()) || load?.full === true}
+              disabled={busy || !isSid(normalizedSid) || load?.full === true}
             >
               絵文字で照合する
             </button>

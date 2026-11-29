@@ -1,4 +1,4 @@
-import { ApiFailure } from "../api/error.ts";
+import { ApiFailure, isRecord } from "../api/error.ts";
 import { onSuccess, write } from "./db.ts";
 import { STORES } from "./schema.ts";
 import {
@@ -11,6 +11,9 @@ import {
 
 const DAY = 86_400_000;
 const STARTS = 3;
+// The server keeps cancelled mailboxes too. Include its two authentication skew windows.
+const MAILBOX_WINDOW = 12 * 60_000;
+const LIVE_PER_D2 = 2;
 
 export function isSid(sid: string): boolean {
   return /^[a-f0-9]{32}$/u.test(sid) && sid !== "0".repeat(32);
@@ -18,22 +21,28 @@ export function isSid(sid: string): boolean {
 
 /** Spend a slot and claim a previously unused sid before generating a commitment. */
 export class SasStartRejected extends Error {
-  constructor(readonly reason: "used" | "budget" | "clock") {
+  constructor(
+    readonly reason: "used" | "budget" | "clock" | "mailboxes",
+    readonly retryAfterMs?: number,
+  ) {
     super("SAS start rejected");
   }
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- The SID, budget and mailbox checks share a transaction.
 export async function recordSasStart(writer: Writer, sid: string): Promise<void> {
   const state = writerState(writer);
   if (state?.sas !== "selected" || state.current.key === null || !isSid(sid))
     throw new ApiFailure("invalid_request");
   const key = state.current.key;
-  const prefix = "sas:" + state.origin;
-  const budget = prefix + ":starts";
+  const prefix = "sas:" + state.origin + ":";
+  const budget = prefix + "starts";
+  const sidPrefix = prefix + "sid:";
+  const sidKey = sidPrefix + sid;
+  const role = state.kind === "offer" ? "d1" : "d2";
   await write(writer, "sas-start", undefined, (tx, _done, fail) => {
     if (state.sas !== "selected") throw new ApiFailure("invalid_request");
     const meta = tx.objectStore(STORES.meta);
-    const sidKey = prefix + ":sid:" + sid;
     onSuccess(meta.count(sidKey), (count) => {
       if (count !== 0) {
         fail(new SasStartRejected("used"));
@@ -49,24 +58,49 @@ export async function recordSasStart(writer: Writer, sid: string): Promise<void>
           fail(error);
           return;
         }
-        meta.put([...starts, now], budget);
-        meta.add(
-          {
-            v: 5,
-            mode: "sas",
-            role: state.kind === "offer" ? "d1" : "d2",
-            generation: state.generation,
-            owner: state.owner,
-            key,
-            startedAt: now,
-            sid,
-          },
-          sidKey,
-        );
+        const spend = () => {
+          meta.put([...starts, now], budget);
+          meta.add(
+            {
+              v: 5,
+              mode: "sas",
+              role,
+              generation: state.generation,
+              owner: state.owner,
+              key,
+              startedAt: now,
+              sid,
+            },
+            sidKey,
+          );
+        };
+        if (role === "d1" || starts.length < LIVE_PER_D2) {
+          spend();
+          return;
+        }
+        const range = IDBKeyRange.bound(sidPrefix, sidPrefix + "\uFFFF");
+        onSuccess<unknown[]>(meta.getAll(range), (rows) => {
+          const wait = mailboxWait(rows, key, now);
+          if (wait > 0) {
+            fail(new SasStartRejected("mailboxes", wait));
+            return;
+          }
+          spend();
+        });
       });
     });
   });
   state.sas = "comparison";
+}
+
+function mailboxWait(rows: unknown[], key: string, now: number): number {
+  const recent = rows.flatMap((row) => {
+    if (!isRecord(row) || row["role"] !== "d2" || row["key"] !== key) return [];
+    const start = row["startedAt"];
+    return typeof start === "number" && now - start < MAILBOX_WINDOW ? [start] : [];
+  });
+  const threshold = recent.toSorted((a, b) => b - a)[LIVE_PER_D2 - 1];
+  return threshold === undefined ? 0 : threshold + MAILBOX_WINDOW - now;
 }
 
 function readBudget(saved: unknown, now: number): number[] {

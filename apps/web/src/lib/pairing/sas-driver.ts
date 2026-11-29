@@ -45,6 +45,7 @@ export type AbortReason =
   | "mismatch"
   | "expired"
   | "relay-closed"
+  | "publish-rate-limited"
   | "relay-rejected"
   | "closed";
 
@@ -420,6 +421,10 @@ export class SasDriver {
     }
     const code = error.code;
     if (code === "rate_limited") {
+      if (this.phase === "publishing") {
+        this.abort("publish-rate-limited");
+        return undefined;
+      }
       return Math.min(Math.max(error.retry_after_ms ?? delay, POLL_MS), 60_000);
     }
     if (["network", "unavailable", "internal"].includes(code)) {
