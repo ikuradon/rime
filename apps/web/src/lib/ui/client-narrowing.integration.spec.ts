@@ -26,6 +26,7 @@ import type { PendingApproval } from "./client-pending.ts";
 import { largeRanges } from "./client-view.ts";
 import { savePending } from "./client-pending.ts";
 import {
+  ApprovalPending,
   ApprovalUnconfirmed,
   approveClient,
   listClients,
@@ -1501,4 +1502,146 @@ test.skipIf(!available)(
     }
   },
   60_000,
+);
+
+// ───── 差し戻し 4（t198-4）: 送り直しても受理されないと証明できる拒否だけを終端にする ─────
+
+type SessionFailure = { status: number; code: string } | "sign";
+
+/**
+ * StartSessionRequest（POST /v1/sessions）を、`failing.now` が有るあいだ失敗させる（サーバには届かないか、拒否を
+ * 記録しない一時的な失敗）。"sign" は端末の要求の署名の失敗（送る前に止まる）。
+ */
+function failingSessions(
+  settings: ClientSettings,
+  server: DeviceServer,
+  failing: { now: SessionFailure | undefined },
+): ClientSettings {
+  const { signer } = settings.api;
+  const api = new ApiClient(
+    settings.api.origin,
+    signer === undefined
+      ? signer
+      : {
+          publicKey: signer.publicKey,
+          signRequest: (request) => {
+            if (failing.now === "sign" && request.target === "/v1/sessions")
+              throw new Error("signing failed");
+            return signer.signRequest(request);
+          },
+        },
+    (input, options) => {
+      const path = new URL(requestUrl(input)).pathname;
+      const failure = failing.now;
+      if (
+        path !== "/v1/sessions" ||
+        options?.method !== "POST" ||
+        failure === undefined ||
+        failure === "sign"
+      )
+        return server.forward(input, options);
+      return Promise.resolve(
+        new Response(JSON.stringify({ error: { code: failure.code } }), {
+          status: failure.status,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    },
+    server.address,
+    settings.api.protocol,
+  );
+  return { ...settings, api };
+}
+
+test.skipIf(!available)(
+  "t198-4: after a transient refusal whose cancellation could not be written, the page does not say stopped; another tab completes it with only the kept grants",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const failing: { now: SessionFailure | undefined } = {
+        now: { status: 429, code: "rate_limited" },
+      };
+      // 開始の要求が一時的に断られ（サーバは拒否を記録しない）、取消の追記と取消の段階の保存も書けない。
+      const tab = {
+        ...failingSessions(refusingCancel(settings), server, failing),
+        pending: failingCancelStageStorage(),
+      };
+      const failure = await revokeRange(tab, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      failing.now = undefined;
+      expect(failure).toBeInstanceOf(NarrowedOnly);
+      // 修正の前は stopped（「この操作で許可が付与されることはありません」）と言い切った。
+      expect(failure).not.toMatchObject({ state: "stopped" });
+      expect(failure).toMatchObject({ pending: true });
+      expect(narrowedOnly(failure).reason).toBeInstanceOf(ApprovalPending);
+      expect(loadPending(settings)).toMatchObject([{ stage: "http", client }]);
+      // 別のタブ（または古いコピー）が保存から再開して、操作を完了する。
+      await expect(resumeApprovals(settings)).resolves.toBe(1);
+      expect(loadPending(settings)).toEqual([]);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      // 付与されるのは、利用者が残すと決めた範囲だけ。取り消した範囲は戻らない。
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, encrypt)).toBe("allow");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+      expect((await snapshotOf(settings.log)).permissionsV2?.(client)).toEqual({
+        signKinds: [1, 6],
+        crypto: [{ method: "nip44_encrypt", peer }],
+      });
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "t198-4: only a refusal proven never to be accepted on a resend (a generation conflict) ends the operation; transient failures keep it saved and resumable",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await sharedWithRange(server);
+      const transient: [number, SessionFailure][] = [
+        [7, { status: 429, code: "rate_limited" }],
+        [8, { status: 403, code: "forbidden" }],
+        [9, { status: 400, code: "bad_request" }],
+        [10, { status: 401, code: "unauthorized" }],
+        [11, "sign"],
+      ];
+      /* oxlint-disable eslint/no-await-in-loop -- one kind at a time */
+      for (const [kind, reason] of transient) {
+        const failing: { now: SessionFailure | undefined } = { now: reason };
+        const row = await rowOf(settings, client);
+        const failure = await setSignKind(
+          failingSessions(settings, server, failing),
+          row,
+          kind,
+          true,
+        ).catch((error: unknown) => error);
+        failing.now = undefined;
+        // 終端（止まった・付与されない）とは言わない。保存した操作から続けられる。
+        expect([kind, failure instanceof ApprovalStopped]).toEqual([kind, false]);
+        expect([kind, failure]).toEqual([kind, expect.any(ApprovalPending)]);
+        expect(loadPending(settings)).toMatchObject([{ stage: "http", client }]);
+        await expect(resumeApprovals(settings)).resolves.toBe(1);
+        expect(await decision(settings, client, sign(kind))).toBe("allow");
+      }
+      /* oxlint-enable eslint/no-await-in-loop */
+      // 世代の不一致（サーバの世代は単調に増える）は、送り直しても受理されない: 終端。
+      const row = await rowOf(settings, client);
+      const stale = {
+        ...row,
+        session: { ...required(row.session, "server row"), generation: generation(row) + 9 },
+      };
+      const refused = await setSignKind(settings, stale, 12, true).catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(ApprovalStopped);
+      expect(refused).toMatchObject({ code: "conflict" });
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(12))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
 );
