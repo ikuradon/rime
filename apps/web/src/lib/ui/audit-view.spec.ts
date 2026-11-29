@@ -231,8 +231,11 @@ test("labels days and times in the viewer's local time", () => {
   expect(dayLabel(midnight - 40 * 86_400, midnight + 3600)).toBe("30 日より前");
   const at = new Date(2026, 10, 24, 18, 20).getTime() / 1000;
   const later = new Date(2026, 10, 29, 9, 0).getTime() / 1000;
-  expect(whenText(at, later)).toBe("11-24");
+  expect(whenText(at, later)).toBe("2026-11-24");
   expect(whenText(later - 60, later)).toBe("08:59");
+  expect(whenText(later - 86_400, later)).toBe("きのう 09:00");
+  const yearEnd = new Date(2026, 11, 31, 23, 58).getTime() / 1000;
+  expect(whenText(yearEnd, yearEnd + 180)).toBe("2026-12-31");
 });
 
 test("F1: groups carry their own keys, so the same day can appear twice without a clash", () => {

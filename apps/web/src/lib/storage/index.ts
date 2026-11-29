@@ -83,6 +83,8 @@ export {
   type CleanupIntent,
   NotificationMailbox,
   notificationSettings,
+  type NotificationSettings,
+  saveNotificationSetting,
 } from "./notification-mailbox.ts";
 export {
   type WorkerEvent,

@@ -16,9 +16,6 @@ export function pushState(status: PushStatus | undefined): {
   return { text: "まだ許可していません", label: "未許可", chip: "chip warn" };
 }
 
-/** この端末の通知の既定値（SW が設定を読めないときの値と同じ。`lib/worker/notification-mailbox.ts`）。 */
-export const NOTIFICATION_DEFAULTS = { details: true, automatic: false } as const;
-
 /** 実際の通知を作る関数で、ロック画面の見え方の例を作る。鍵・名前は例の値。 */
 const EXAMPLE_CLIENT = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 

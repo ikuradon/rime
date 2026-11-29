@@ -1,12 +1,30 @@
-import { cleanup, render, screen } from "@testing-library/svelte";
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import {
+  notificationSettings,
+  observeCurrentDevice,
+  type Connection,
+  type CurrentDeviceRef,
+} from "../../../lib/storage/index.ts";
+import {
+  freshFactory,
+  hex,
+  must,
+  tab,
+  withPatchedStore,
+} from "../../../lib/storage/test-support.ts";
+import {
+  approvalFixtureOrigin,
+  seedCurrentAccount,
+} from "../../../lib/storage/test-job-support.ts";
 
 const turnOnPush = vi.hoisted(() => vi.fn<() => Promise<void>>(() => Promise.resolve()));
 const app = vi.hoisted(() => ({
   phase: "ready",
   push: "granted" as string | undefined,
   turnOnPush,
+  account: undefined as { rt: { db: Connection }; current: CurrentDeviceRef } | undefined,
 }));
 const runtime = vi.hoisted(() => ({ protocol: 1 as 1 | 2 }));
 vi.mock("../../../lib/ui/app.svelte.ts", () => ({ app }));
@@ -21,11 +39,13 @@ vi.mock("$app/paths", () => ({
 }));
 
 const { default: Notifications } = await import("./+page.svelte");
-const { NOTICE_ASK, NOTICE_JOB } = await import("../../../lib/worker/notice.ts");
+const { NOTICE_APPROVAL_FALLBACK, NOTICE_ASK, NOTICE_JOB, NOTICE_SHARED_JOB, NOTICE_UPDATE } =
+  await import("../../../lib/worker/notice.ts");
 
 beforeEach(() => {
   app.phase = "ready";
   app.push = "granted";
+  app.account = undefined;
   runtime.protocol = 1;
 });
 afterEach(() => {
@@ -35,9 +55,22 @@ afterEach(() => {
 
 const examples = () => [...document.querySelectorAll(".lockview .noti")];
 const flat = (text: string | null | undefined) => (text ?? "").replaceAll(/\s+/gu, " ");
+const detailsSwitch = () => screen.findByRole("switch", { name: /通知に詳細を出す/u });
+const automaticSwitch = () => screen.findByRole("switch", { name: /自動処理を通知する/u });
 
-test("version 1 (the default build): general wording only, no settings, and the pre-processing notice", () => {
+async function openSettings(protocol: 1 | 2 = 2): Promise<Connection> {
+  runtime.protocol = protocol;
+  const factory = freshFactory();
+  const db = tab(factory);
+  await seedCurrentAccount(db, hex(1), hex(2));
+  const current = must(await observeCurrentDevice(db, approvalFixtureOrigin, { account: hex(2) }));
+  app.account = { rt: { db }, current };
   render(Notifications);
+  return tab(factory);
+}
+
+test("version 1 (the default build): general wording only, no settings, and the pre-processing notice", async () => {
+  await openSettings(1);
   expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("通知");
   expect(screen.getByText("いまの状態: オン")).toBeTruthy();
   // この版の SW は設定を読まないので、効かないスイッチを出さない
@@ -55,17 +88,18 @@ test("version 1 (the default build): general wording only, no settings, and the 
   expect(document.body.textContent).not.toContain("未検証のアプリ");
 });
 
-test("version 2: the two switches stay disabled at the SW's defaults, with the version 2 previews", () => {
-  runtime.protocol = 2;
-  render(Notifications);
-  const details = screen.getByRole("switch", { name: /通知に詳細を出す/u });
-  const automatic = screen.getByRole("switch", { name: /自動処理を通知する/u });
+test("version 2: defaults, previews and the general notifications around delivery", async () => {
+  await openSettings();
+  const details = await detailsSwitch();
+  const automatic = await automaticSwitch();
   expect(details).toHaveProperty("checked", true);
   expect(automatic).toHaveProperty("checked", false);
-  expect(details).toHaveProperty("disabled", true);
-  expect(automatic).toHaveProperty("disabled", true);
-  expect(details.getAttribute("aria-describedby")).toContain("notify-fixed");
-  expect(screen.getByText(/いまは変えられません/u)).toBeTruthy();
+  expect(details).toHaveProperty("disabled", false);
+  expect(automatic).toHaveProperty("disabled", false);
+  const delivery = flat(screen.getByText(/要求を受け取った直後/u).textContent);
+  expect(delivery).toContain(`「${NOTICE_SHARED_JOB}」`);
+  expect(delivery).toContain(`「${NOTICE_APPROVAL_FALLBACK}」`);
+  expect(delivery).toContain(`「${NOTICE_UPDATE}」という音の鳴らない一時通知`);
   const shown = examples().map((example) => flat(example.textContent));
   expect(shown).toHaveLength(2);
   expect(shown[0]).toContain("未検証のアプリ");
@@ -73,6 +107,66 @@ test("version 2: the two switches stay disabled at the SW's defaults, with the v
   expect(shown[0]).toContain("Example Notes");
   expect(shown[1]).toContain(NOTICE_ASK);
   expect(screen.queryByText("この版では、通知の内容は変えられません")).toBeNull();
+});
+
+test("version 2 saves each switch through storage and reopens with the saved settings", async () => {
+  const reader = await openSettings();
+  const signal = new AbortController().signal;
+  const user = userEvent.setup();
+  await user.click(await detailsSwitch());
+  await waitFor(async () => {
+    expect(await detailsSwitch()).toHaveProperty("checked", false);
+    expect(await notificationSettings(reader, signal)).toEqual({
+      details: false,
+      automatic: false,
+    });
+  });
+  await user.click(await automaticSwitch());
+  await waitFor(async () => {
+    expect(await automaticSwitch()).toHaveProperty("checked", true);
+    expect(await notificationSettings(reader, signal)).toEqual({ details: false, automatic: true });
+  });
+  cleanup();
+  render(Notifications);
+  expect(await detailsSwitch()).toHaveProperty("checked", false);
+  expect(await automaticSwitch()).toHaveProperty("checked", true);
+  await user.click(await automaticSwitch());
+  await waitFor(async () => {
+    expect(await automaticSwitch()).toHaveProperty("checked", false);
+    expect(await notificationSettings(reader, signal)).toEqual({
+      details: false,
+      automatic: false,
+    });
+  });
+  await user.click(await detailsSwitch());
+  await waitFor(async () => {
+    expect(await detailsSwitch()).toHaveProperty("checked", true);
+    expect(await notificationSettings(reader, signal)).toEqual({ details: true, automatic: false });
+  });
+});
+
+test("a failed write keeps the last committed switch value and can be retried", async () => {
+  await openSettings();
+  const user = userEvent.setup();
+  const automatic = await automaticSwitch();
+  await withPatchedStore(
+    "put",
+    () => {
+      throw new DOMException("write failed", "QuotaExceededError");
+    },
+    async () => {
+      await user.click(automatic);
+      expect((await screen.findByRole("alert")).textContent).toContain(
+        "通知の設定を保存できませんでした",
+      );
+      expect(automatic).toHaveProperty("checked", false);
+    },
+  );
+  await user.click(automatic);
+  await waitFor(() => {
+    expect(automatic).toHaveProperty("checked", true);
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 test.each([1, 2] as const)(

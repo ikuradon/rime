@@ -23,6 +23,7 @@
   let filter = $state<Filter>("all");
   const rows = $derived(view.rows.filter((row) => filter === "all" || row.kind === filter));
   const groups = $derived(groupLabelFor(rows, now));
+  const pending = $derived(view.pending.filter((wait) => wait.deadline > now));
 
   const ICON: Record<HistoryKind, IconName> = {
     automatic: "pulse",
@@ -34,10 +35,10 @@
   };
 </script>
 
-{#if view.pending.length > 0}
+{#if pending.length > 0}
   <h2 class="section">承認待ち</h2>
   <ul class="list" aria-label="承認待ち">
-    {#each view.pending as wait (wait.id)}
+    {#each pending as wait (wait.id)}
       <li>
         <span class="ic"><Icon name="hourglass" /></span>
         <span class="tx">
@@ -50,7 +51,7 @@
           <span>まだ結果が出ていません。成功には数えません。</span>
         </span>
         <span class="meta">
-          <span class="chip warn">あと {Math.max(0, wait.deadline - now)} 秒</span>
+          <span class="chip warn">あと {wait.deadline - now} 秒</span>
         </span>
       </li>
     {/each}
@@ -89,7 +90,7 @@
     {/each}
   </ul>
 {:else}
-  {#if view.pending.length === 0}
+  {#if pending.length === 0}
     <section class="card">
       <h2>まだ記録がありません</h2>
       <p class="muted">

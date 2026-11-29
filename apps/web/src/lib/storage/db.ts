@@ -63,6 +63,7 @@ const storesByOperation = {
   "recovery-log": [STORES.permissionLog],
   approval: [STORES.approvalMailbox],
   "approval-with-revocation-check": [...currentScope, STORES.approvalMailbox, STORES.permissionLog],
+  "notification-settings": [...currentScope, STORES.permissionLog],
   diagnostics: [STORES.workerDiagnostics],
 } as const satisfies Record<string, readonly StoreName[]>;
 

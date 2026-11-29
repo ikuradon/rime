@@ -21,6 +21,7 @@
   let feed = $state.raw<AuditFeed>();
   let feedFailure = $state("");
   let feedDone = $state(false);
+  let feedBusy = $state(false);
   let now = $state(0);
 
   const held = $derived<HeldSecurity>(loaded?.held ?? NO_HELD);
@@ -67,18 +68,20 @@
 
   async function readSecurity(): Promise<void> {
     const account = app.account;
-    if (account === undefined) return;
-    feedDone = false;
-    await ensureSign();
+    if (account === undefined || feedBusy) return;
+    feedBusy = true;
     try {
+      await ensureSign();
       feed = await loadSecurityFeed(account);
       feedFailure = "";
     } catch (cause) {
       feed = undefined;
       feedFailure = describeError(cause);
+    } finally {
+      feedDone = true;
+      feedBusy = false;
+      now = account.api.now();
     }
-    feedDone = true;
-    now = account.api.now();
   }
 
   $effect(() => {
@@ -95,6 +98,18 @@
         void readSecurity();
       });
     }
+  });
+
+  $effect(() => {
+    const account = app.account;
+    if (app.phase !== "ready" || view !== "sign" || !loaded?.recorded || account === undefined)
+      return;
+    const update = () => {
+      now = account.api.now();
+    };
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
   });
 </script>
 
@@ -166,6 +181,8 @@
             heldFailure={loadFailure}
             onRetry={retrySign}
             retrying={signBusy}
+            onRetryFeed={() => void readSecurity()}
+            retryingFeed={feedBusy}
           />
         {/if}
       </div>
