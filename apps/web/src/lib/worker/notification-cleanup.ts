@@ -49,6 +49,7 @@ export function notificationStamp(notification: Displayed) {
         ? data.approvalFence
         : undefined,
     automatic: "automatic" in data && data.automatic === true,
+    approvalReplacement: "approvalReplacement" in data && data.approvalReplacement === true,
   };
 }
 

@@ -155,10 +155,10 @@ export function start(): void {
         })
       : undefined;
 
-  const cleanup = async () => {
+  const collectShared = async () => {
     await shared?.cleanup();
+    await collect();
   };
-  const collectShared = () => cleanup().then(collect);
 
   // 観測の送信の完了は、処理の Promise とは別に waitUntil へ登録する（処理は観測先の遅れを待たない）。
   function observed<T>(event: ExtendableEvent, work: Promise<T>): Promise<T> {
@@ -268,7 +268,7 @@ export function start(): void {
             ? work.then(() => shared.tick(message.account_id))
             : work,
         ),
-        cleanup,
+        collectShared,
       );
     }
     event.waitUntil(collect());
@@ -407,7 +407,7 @@ export function start(): void {
             observer.report("approval.resume", error);
           }),
         ),
-        cleanup,
+        collectShared,
       );
   });
 }
