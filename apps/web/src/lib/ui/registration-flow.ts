@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines -- The account registration owns its enrollment and lease states.
+// oxlint-disable eslint/max-lines, import/max-dependencies -- The account registration owns its enrollment and lease states.
 import { registrationClient } from "../account/writer-client.ts";
 import {
   cancelRegistration,
@@ -15,6 +15,7 @@ import {
   pendingEnrollments,
   rememberDevice,
   transferStatus,
+  unavailableRevocation,
   type DeviceKey,
 } from "../account/index.ts";
 import { ApiFailure, opId, type ApiClient } from "../api/index.ts";
@@ -41,6 +42,7 @@ import { apiFor, type Runtime } from "./runtime.ts";
 
 import { RegistrationUnverified } from "./registration-unverified.ts";
 import { RegistrationInviteNeeded } from "./registration-invite-needed.ts";
+import { checkSavedDeviceRevocation, SelfRevoked } from "./self-revocation.ts";
 
 export interface RegistrationInput {
   kind: "dkg" | "import";
@@ -58,6 +60,7 @@ export class Registration {
   private readonly done = { user: false, signer: false };
   private readonly baseApi: ApiClient;
   private lease: RegistrationLease | undefined;
+  private resuming: boolean;
 
   private get api(): ApiClient {
     return this.lease === undefined
@@ -83,6 +86,7 @@ export class Registration {
   ) {
     this.baseApi = apiFor(rt, key);
     this.reloaded = new Set(reloaded ? ["user", "signer"] : []);
+    this.resuming = reloaded;
   }
 
   static async start(
@@ -174,7 +178,42 @@ export class Registration {
 
   /** 次の段階まで進める。nsec は取り込みの A のときだけ、渡した場面でだけ使う。 */
   async run(nsec?: string, invite?: string): Promise<{ account: Account; persistent: boolean }> {
-    await this.enter();
+    const resuming = this.resuming;
+    this.resuming = true;
+    // The saved key's own lookup runs before the registration lock: another holder must not delay it.
+    if (resuming) await this.checkRevocation();
+    try {
+      await this.enter();
+    } catch (error) {
+      // A tombstone already applied by the SW refuses the ownership claim for this key.
+      await this.checkRevocation();
+      throw error;
+    }
+    try {
+      return await this.finish(nsec, invite);
+    } catch (error) {
+      if (unavailableRevocation(error)) await this.checkRevocation();
+      throw error;
+    }
+  }
+
+  private async checkRevocation(): Promise<void> {
+    if (
+      !(await checkSavedDeviceRevocation(this.rt, this.key.publicKey, this.signal).catch(
+        () => false,
+      ))
+    )
+      return;
+    this.resetAttempts();
+    delete this.initialInvite;
+    await this.leave();
+    throw new SelfRevoked();
+  }
+
+  private async finish(
+    nsec?: string,
+    invite?: string,
+  ): Promise<{ account: Account; persistent: boolean }> {
     const accountId = await this.ensureAccount(invite).catch(async (error: unknown) => {
       if (error instanceof RegistrationProgressConflict) {
         await this.leave();
@@ -187,11 +226,11 @@ export class Registration {
     await this.activate(accountId, "signer");
     this.step = "finish";
     const persistent = await accountReady(this.api, accountId, navigator.storage);
-    const identity = await this.save(accountId);
+    await this.save(accountId);
     await completeRegistration(this.writer, this.rt.origin, this.key.publicKey);
     await this.leave();
     this.signal?.throwIfAborted();
-    return { account: openAccount(this.rt, this.key, accountId, identity), persistent };
+    return { account: await openAccount(this.rt, this.key, accountId), persistent };
   }
 
   private async saveProgress(): Promise<void> {
@@ -404,6 +443,7 @@ export class Registration {
   async checkTransfer(): Promise<TransferInfo> {
     const id = this.user?.enrollmentId ?? this.saved.transfer?.enrollmentId;
     if (id === undefined) throw new ApiFailure("invalid_request");
+    await this.checkRevocation();
     await this.enter();
     try {
       await transferStatus(this.api, id);

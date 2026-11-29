@@ -1,12 +1,6 @@
 import { openCurrentDevice } from "../account/index.ts";
 import { webOrigin } from "../account/recovery-runtime.ts";
-import {
-  accountOfDeviceKey,
-  Connection,
-  loadCurrentDeviceKey,
-  loadPairingIdentity,
-  observeCurrentDevice,
-} from "../storage/index.ts";
+import { Connection, loadCurrentDeviceKey, observeCurrentPairing } from "../storage/index.ts";
 import { jobProtocol, loadWasm, type Runtime } from "../ui/runtime.ts";
 import { boundedSync } from "./clock-sync.ts";
 import type { ServerClock } from "./clock.ts";
@@ -35,21 +29,25 @@ export async function runtime(origin: string): Promise<Runtime> {
 export type Ready = Awaited<ReturnType<typeof ready>>;
 
 /** 端末鍵・アカウント・本人確認の材料がそろっていれば、署名器に要るものを返す。なければ null。 */
-export async function ready(rt: Runtime) {
+export async function ready(rt: Runtime, rejected?: () => void) {
   const stored = await loadCurrentDeviceKey(rt.db);
   if (stored === null) return null;
   stored.bytes.fill(0);
   const key = await openCurrentDevice(rt.wasm, rt.db);
   try {
-    const accountId = await accountOfDeviceKey(rt.db, key.publicKey);
-    const identity = await loadPairingIdentity(rt.db, rt.origin, key.publicKey);
-    if (accountId !== null && identity?.accountId === accountId) {
-      const current = await observeCurrentDevice(rt.db, rt.origin, {
-        key: key.publicKey,
-        account: accountId,
-      });
-      if (current !== undefined && current.revokedAccount === undefined)
+    const selection = await observeCurrentPairing(rt.db, rt.origin, { key: key.publicKey });
+    if (
+      stored.publicKey !== key.publicKey ||
+      selection === undefined ||
+      selection.current.revokedAccount !== undefined
+    ) {
+      rejected?.();
+    } else if (selection.identity !== undefined) {
+      const { current, identity } = selection;
+      const accountId = current.account;
+      if (accountId !== undefined && identity.accountId === accountId)
         return { key, accountId, identity, current };
+      if (accountId !== undefined) rejected?.();
     }
   } catch (error) {
     key.free();

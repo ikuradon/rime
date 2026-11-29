@@ -7,6 +7,7 @@ import type { ApiClient } from "../api/index.ts";
 import {
   applyRevocationNotice,
   observeCurrentDevice,
+  type CurrentDeviceRef,
   type DbSource,
   type PairingIdentity,
 } from "../storage/index.ts";
@@ -20,6 +21,7 @@ export interface RevokedEnv {
   origin: string;
   deviceKey: string;
   identity: PairingIdentity;
+  current: CurrentDeviceRef;
 }
 
 /**
@@ -64,12 +66,17 @@ export async function handleRevoked(
     key: env.deviceKey,
     account: identity.accountId,
   });
-  if (ref === undefined) return "ignored";
+  if (ref?.revision !== env.current.revision) return "ignored";
   const notice = checked(await api.request("GET", "/v1/devices/self/revocation"), isNotice);
   if (notice.device_key !== env.deviceKey || notice.account_id !== identity.accountId) {
     return "ignored";
   }
-  const outcome = await applyRevocationNotice(db, ref, notice, slotVerifier(wasm, identity));
+  const outcome = await applyRevocationNotice(
+    db,
+    env.current,
+    notice,
+    slotVerifier(wasm, identity),
+  );
   return outcome.applied ? "handled" : "ignored";
 }
 

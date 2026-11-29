@@ -15,8 +15,8 @@ import { confirmUrl } from "../ui/confirm-contract.ts";
 import { notify, type StageNotifier } from "../signer/stage.ts";
 import {
   fenceJob,
-  observeCurrentDevice,
   withJobWriter,
+  type CurrentDeviceRef,
   type DbSource,
   type JobWriter,
 } from "../storage/index.ts";
@@ -65,6 +65,8 @@ export interface SharedSession {
   device: string;
   jobs: Jobs;
   log: PermissionLog;
+  /** Observed with the pairing identity that opened `log`; a later job fence must use the same reference. */
+  current?: CurrentDeviceRef;
   writer?: JobWriter;
   run: Signer["handleShared"];
   close(): void;
@@ -571,12 +573,7 @@ export class SharedWorker {
           await this.bounded(async (session, signal) => {
             if (session.account !== account) return;
             if (session.writer === undefined) {
-              const ref = await observeCurrentDevice(
-                this.options.db,
-                session.jobs.api.origin,
-                { key: session.device, account },
-                signal,
-              );
+              const ref = session.current;
               if (ref === undefined || !(await fenceJob(this.options.db, writer, ref, signal)))
                 throw jobFenceRejected;
               session.writer = writer;

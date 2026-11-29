@@ -10,6 +10,7 @@ import { refreshDeviceList } from "./devices.ts";
 import { handleRevoked } from "./revoked.ts";
 import { ready, runtime, type Ready } from "./session-runtime.ts";
 import { gatedFetch } from "./transport.ts";
+import type { WorkerEvent } from "./diagnostics.ts";
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- one session wires the api, log and signer
 function sessionOf(
@@ -66,7 +67,15 @@ function sessionOf(
       hooks.jobId === undefined ? Promise.resolve("unknown") : api.outcome(hooks.jobId),
     applyRevoked: (message) =>
       handleRevoked(
-        { db: rt.db, wasm: rt.wasm, api, origin: rt.origin, deviceKey: key.publicKey, identity },
+        {
+          db: rt.db,
+          wasm: rt.wasm,
+          api,
+          origin: rt.origin,
+          deviceKey: key.publicKey,
+          identity,
+          current,
+        },
         message,
       ),
     refreshDevices: () =>
@@ -93,16 +102,19 @@ export function openWorkerSession(
   clock: ServerClock,
   stage?: SignerOptions["stage"],
   report?: WorkerDeps["report"],
+  trace?: (event: WorkerEvent) => void,
 ): WorkerDeps["open"] {
   return async (hooks) => {
     const rt = await runtime(origin);
-    const found = await ready(rt);
+    const rejected = () => (hooks.trace ?? trace)?.("session-current-rejected");
+    const found = await ready(rt, rejected);
     if (found === null) return null;
     try {
       if (
         hooks.writer !== undefined &&
         !(await fenceJob(rt.db, hooks.writer, found.current, hooks.signal))
       ) {
+        rejected();
         found.key.free();
         return null;
       }

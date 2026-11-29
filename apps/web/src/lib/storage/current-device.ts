@@ -2,6 +2,7 @@ import { connectionState } from "./connection-state.ts";
 import type { Connection } from "./connection.ts";
 import { onSuccess, transact, type DbSource } from "./db.ts";
 import { parseReservation, readCurrent, RESERVATION } from "./ownership-rows.ts";
+import { readPairingIdentity, type PairingIdentity } from "./pairing.ts";
 import { isDeviceAccountRecord, row } from "./records.ts";
 import { readRecoveryReservation } from "./recipient-reservation.ts";
 import { STORES } from "./schema.ts";
@@ -100,9 +101,35 @@ export function observeCurrentDevice(
   expected?: { key?: string; account?: string },
   signal?: AbortSignal,
 ): Promise<CurrentDeviceRef | undefined> {
+  return captureCurrent(source, origin, expected, signal, (_tx, ref, done) => {
+    done(ref);
+  });
+}
+
+/** The same transaction couples the identity to the revision and binding that authorize its use. */
+export function observeCurrentPairing(
+  source: DbSource,
+  origin: string,
+  expected?: { key?: string; account?: string },
+  signal?: AbortSignal,
+): Promise<{ current: CurrentDeviceRef; identity: PairingIdentity | undefined } | undefined> {
+  return captureCurrent(source, origin, expected, signal, (tx, current, done) => {
+    readPairingIdentity(tx, origin, current.key, (identity) => {
+      done({ current, identity });
+    });
+  });
+}
+
+function captureCurrent<T>(
+  source: DbSource,
+  origin: string,
+  expected: { key?: string; account?: string } | undefined,
+  signal: AbortSignal | undefined,
+  capture: (tx: IDBTransaction, ref: CurrentDeviceRef, done: (result: T) => void) => void,
+): Promise<T | undefined> {
   const db = backingConnection(source);
   const lifetime = connectionState(db).lifetime();
-  return transact<CurrentDeviceRef | undefined>(
+  return transact<T | undefined>(
     source,
     currentStores,
     "readonly",
@@ -113,7 +140,7 @@ export function observeCurrentDevice(
         if (expected?.account !== undefined && expected.account !== ref.account) return;
         const frozen = Object.freeze(ref);
         issued.set(frozen, { db, lifetime, reservation });
-        done(frozen);
+        capture(tx, frozen, done);
       });
     },
     signal === undefined ? lifetime : either(lifetime, signal),

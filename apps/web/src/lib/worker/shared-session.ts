@@ -70,6 +70,7 @@ export function openSharedSession(
         device: key.publicKey,
         jobs: new Jobs(api),
         log,
+        current,
         ...(writer === undefined ? {} : { writer }),
         run: (outcome) => signer.handleShared(outcome),
         close: () => {

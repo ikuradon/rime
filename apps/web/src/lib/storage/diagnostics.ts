@@ -12,6 +12,7 @@ const events = [
   "replayed",
   "claim",
   "claim-failed",
+  "session-current-rejected",
   "ask",
   "pending",
   "decide",

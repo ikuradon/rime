@@ -10,7 +10,7 @@ import type { PermissionLog, PermissionSnapshot } from "../sync/types.ts";
 import type { ApprovalPending } from "../sync/shared-types.ts";
 import { approvalKey, emptySharedState } from "../sync/shared-state.ts";
 import { displayHash } from "../sync/shared-wire.ts";
-import { STORES } from "../storage/index.ts";
+import { STORES, observeCurrentDevice } from "../storage/index.ts";
 import { rawCommit, rawPut, freshFactory, hex, tab } from "../storage/test-support.ts";
 import { SharedLocks } from "./handoff-e2e-locks.ts";
 import {
@@ -78,6 +78,7 @@ async function rig() {
     record: pending,
   });
   let outcome = wait;
+  let afterOpen: (() => Promise<void>) | undefined;
   let narrowing = 0;
   let now = 100;
   const run = vi.fn<() => Promise<PushResult>>(() => Promise.resolve({ kind: "ignored" }));
@@ -131,10 +132,14 @@ async function rig() {
           beginJobDisplay: () => Promise.resolve(true),
           finishJobDisplay: noOp,
         } as unknown as NotificationCleanup),
-      open: () =>
-        Promise.resolve({
+      open: async () => {
+        // Like the product session, capture the reference when the session's log is opened.
+        const opened = await observeCurrentDevice(db, approvalFixtureOrigin, { key: device });
+        await afterOpen?.();
+        return {
           account,
           device,
+          ...(opened === undefined ? {} : { current: opened }),
           jobs: {
             api: { now: () => now, origin: approvalFixtureOrigin },
             outcome: inspect,
@@ -142,7 +147,8 @@ async function rig() {
           log: { catchUp, appendApproval: written } as unknown as PermissionLog,
           run,
           close() {},
-        }),
+        };
+      },
     });
   return {
     db,
@@ -168,6 +174,9 @@ async function rig() {
     },
     time(value: number) {
       now = value;
+    },
+    afterOpen(next: () => Promise<void>) {
+      afterOpen = next;
     },
   };
 }
@@ -272,6 +281,29 @@ test("a rejected job fence emits a fixed diagnostic and skips the outcome reques
     await rawCommit(r.db, [STORES.deviceAccounts], (tx) => {
       tx.objectStore(STORES.deviceAccounts).clear();
     });
+    await r.make(undefined, undefined, diagnostic).resume(account, job);
+    expect(diagnostic.mock.calls).toEqual([
+      ["resume", job],
+      ["job-fence-rejected", job],
+    ]);
+    expect(r.inspect).not.toHaveBeenCalled();
+    expect(r.report).not.toHaveBeenCalled();
+  } finally {
+    r.db.close();
+  }
+});
+
+test("a session opened before a pin change cannot fence the job with the later revision", async () => {
+  const r = await rig();
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  try {
+    // A registration Writer replaces or clears the pin after the session read it: the revision moves on.
+    r.afterOpen(() =>
+      rawCommit(r.db, [STORES.meta], (tx) => {
+        tx.objectStore(STORES.meta).put({ v: 5, revision: 7 }, "current-device-revision");
+      }),
+    );
     await r.make(undefined, undefined, diagnostic).resume(account, job);
     expect(diagnostic.mock.calls).toEqual([
       ["resume", job],

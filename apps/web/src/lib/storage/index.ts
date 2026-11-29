@@ -29,6 +29,7 @@ export {
 } from "./revocation.ts";
 export {
   observeCurrentDevice,
+  observeCurrentPairing,
   isCurrentDeviceRevoked,
   type CurrentDeviceRef,
 } from "./current-device.ts";

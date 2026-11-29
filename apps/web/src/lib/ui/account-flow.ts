@@ -7,16 +7,15 @@ import {
 } from "../account/index.ts";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import {
-  accountOfDeviceKey,
   loadCurrentDeviceKey,
   loadRegistrationProgress,
   parseRegistrationProgress,
   RegistrationProgressConflict,
   type RegistrationProgress,
-  loadPairingIdentity,
-  observeCurrentDevice,
+  observeCurrentPairing,
   isCurrentDeviceRevoked,
   type PairingIdentity,
+  type CurrentDeviceRef,
 } from "../storage/index.ts";
 import { openPermissionLog, type PermissionLog } from "../sync/index.ts";
 import { RegistrationUnverified } from "./registration-unverified.ts";
@@ -29,6 +28,7 @@ export interface Account {
   api: ApiClient;
   accountId: string;
   identity: PairingIdentity;
+  current: CurrentDeviceRef;
   log: PermissionLog;
 }
 
@@ -60,12 +60,27 @@ function revokedFailure(error: unknown): boolean {
   return error instanceof ApiFailure && ["forbidden", "unauthorized"].includes(error.code);
 }
 
-export function openAccount(
+export async function openAccount(
   rt: Runtime,
   key: DeviceKey,
   accountId: string,
+): Promise<Account> {
+  const selected = await observeCurrentPairing(rt.db, rt.origin, {
+    key: key.publicKey,
+    account: accountId,
+  });
+  if (selected?.current.revokedAccount === undefined && selected?.identity?.accountId === accountId)
+    return accountFromPairing(rt, key, selected.identity, selected.current);
+  throw new ApiFailure("storage_failed");
+}
+
+function accountFromPairing(
+  rt: Runtime,
+  key: DeviceKey,
   identity: PairingIdentity,
+  current: CurrentDeviceRef,
 ): Account {
+  const { accountId } = identity;
   const api = apiFor(rt, key);
   const log = openPermissionLog({
     wasm: rt.wasm,
@@ -75,8 +90,9 @@ export function openAccount(
     anchor: identity.anchor,
     signerKey: identity.signer.groupKey,
     api,
+    current,
   });
-  return { rt, key, api, accountId, identity, log };
+  return { rt, key, api, accountId, identity, current, log };
 }
 
 /** 起動時に、この端末がどの段階かを調べる。 */
@@ -93,14 +109,15 @@ export async function boot(rt: Runtime): Promise<Boot> {
       if (error instanceof RegistrationProgressConflict) throw new RegistrationUnverified();
       throw error;
     });
-  const ref = await observeCurrentDevice(rt.db, rt.origin, { key: key.publicKey });
+  const selection = await observeCurrentPairing(rt.db, rt.origin, { key: key.publicKey });
+  const ref = selection?.current;
   if (ref !== undefined && (await isCurrentDeviceRevoked(rt.db, ref))) {
     key.free();
     return { kind: "revoked" };
   }
-  const accountId = await accountOfDeviceKey(rt.db, key.publicKey);
-  const identity = await loadPairingIdentity(rt.db, rt.origin, key.publicKey);
-  if (saved !== undefined || accountId === null || identity === undefined) {
+  const identity = selection?.identity;
+  const paired = ref?.account !== undefined && identity?.accountId === ref.account;
+  if (saved !== undefined || !paired) {
     if (
       ref &&
       (await checkOwnRevocation(
@@ -115,8 +132,8 @@ export async function boot(rt: Runtime): Promise<Boot> {
     }
     if (saved !== undefined) return { kind: "registering", key, saved };
   }
-  if (accountId === null || identity === undefined) return { kind: "joining", key };
-  const account = openAccount(rt, key, accountId, identity);
+  if (!paired) return { kind: "joining", key };
+  const account = accountFromPairing(rt, key, identity, ref);
   try {
     // 確認ページやキットの期限の判断に使う時計を、このアカウントの API で補正しておく。
     await account.api.server();
@@ -126,13 +143,12 @@ export async function boot(rt: Runtime): Promise<Boot> {
     return { kind: "ready", account, list };
   } catch (error) {
     if (revokedFailure(error)) {
-      if (ref)
-        await checkOwnRevocation(
-          rt.wasm,
-          rt.db,
-          account.api.withSignal(AbortSignal.timeout(3000)),
-          ref,
-        ).catch(() => false);
+      await checkOwnRevocation(
+        rt.wasm,
+        rt.db,
+        account.api.withSignal(AbortSignal.timeout(3000)),
+        ref,
+      ).catch(() => false);
       key.free();
       return { kind: "revoked" };
     }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { resolve } from "$app/paths";
   import { beforeNavigate, goto } from "$app/navigation";
   import { app } from "../../lib/ui/app.svelte.ts";
@@ -8,6 +8,7 @@
   import NsecInput from "../../lib/ui/components/NsecInput.svelte";
   import { RegistrationInviteNeeded } from "../../lib/ui/registration-invite-needed.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
+  import { SelfRevoked } from "../../lib/ui/self-revocation.ts";
 
   type Stage = "form" | "working" | "takeover" | "done";
 
@@ -102,6 +103,10 @@
   }
 
   function fail(cause: unknown): void {
+    if (cause instanceof SelfRevoked) {
+      app.markRevoked();
+      return;
+    }
     if (cause instanceof RegistrationInviteNeeded) {
       resumeInvite = true;
       error = "招待コードをもう一度入れてください。";
@@ -226,6 +231,14 @@
     registration = Registration.resume(rt, boot.key, boot.saved, pageLifetime.signal);
     stage = "takeover";
     transferAt = -1;
+  });
+
+  $effect(() => {
+    if (app.phase !== "revoked" || !untrack(() => busy || registration !== undefined)) return;
+    pageLifetime.abort();
+    nsec = "";
+    invite = "";
+    void goto(resolve("/")).catch(() => {});
   });
 
   function when(seconds: number): string {

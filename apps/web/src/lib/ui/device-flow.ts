@@ -12,18 +12,21 @@ import {
   rememberDevice,
   reshareOperation,
   storedSource,
+  unavailableRevocation,
   type DeviceKey,
 } from "../account/index.ts";
 import {
   acquireRegistration,
   currentDevicePublicKey,
   loadRecipientReservation,
+  observeCurrentPairing,
   type RecipientReservation,
   type RegistrationLease,
 } from "../storage/index.ts";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { openAccount, type Account } from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
+import { checkSavedDeviceRevocation, SelfRevoked } from "./self-revocation.ts";
 
 // ---- 新しい端末として加わる（D2） ----
 
@@ -40,6 +43,12 @@ export async function startJoining(
   key?: DeviceKey,
   signal?: AbortSignal,
 ): Promise<Joining | null> {
+  // A resumed key is checked before the registration lock, so another holder cannot delay its revocation.
+  if (
+    key !== undefined &&
+    (await checkSavedDeviceRevocation(rt, key.publicKey, signal).catch(() => false))
+  )
+    throw new SelfRevoked();
   const lease = await acquireRegistration(rt.db, {
     kind: "join",
     origin: rt.origin,
@@ -55,6 +64,11 @@ export async function startJoining(
         ? rt.wasm.DeviceKey.generate()
         : await openCurrentDevice(rt.wasm, lease.writer);
     if (current === null) await rememberDevice(lease.writer, deviceKey);
+    else if (
+      key === undefined &&
+      (await checkSavedDeviceRevocation(rt, current, signal).catch(() => false))
+    )
+      throw new SelfRevoked();
     const api = registrationClient(apiFor(rt, deviceKey), lease.writer);
     await api.server();
     const reservation = await loadRecipientReservation(lease.writer, rt.origin);
@@ -101,19 +115,24 @@ async function newAttempt(
 export async function pollJoining(
   rt: Runtime,
   attempt: RecipientEnrollment,
+  signal?: AbortSignal,
 ): Promise<{ account: Account; persistent: boolean } | null> {
   try {
     const identity = await attempt.finishBrowser(navigator.storage, true);
-    const { persistent, ...pin } = identity;
-    return { account: openAccount(rt, attempt.key, identity.accountId, pin), persistent };
+    return {
+      account: await openAccount(rt, attempt.key, identity.accountId),
+      persistent: identity.persistent,
+    };
   } catch (error) {
     // 既存の端末がまだ追加を始めていない間は、サーバがこの鍵を知らない（unauthorized/forbidden）。
     // 待っている状態なので、エラーにしない。
-    if (
-      error instanceof ApiFailure &&
-      ["not_found", "unauthorized", "forbidden"].includes(error.code)
-    )
+    if (unavailableRevocation(error)) {
+      if (await checkSavedDeviceRevocation(rt, attempt.key.publicKey, signal).catch(() => false)) {
+        await attempt.releaseLease();
+        throw new SelfRevoked();
+      }
       return null;
+    }
     throw error;
   }
 }
@@ -155,7 +174,7 @@ export async function addDevice(
   kind: DeviceKind,
   signal?: AbortSignal,
 ): Promise<{ finish(): Promise<void> }> {
-  const { rt, key, accountId, identity } = account;
+  const { rt, key, accountId } = account;
   const lease = await acquireRegistration(rt.db, {
     kind: "offer",
     origin: rt.origin,
@@ -164,6 +183,12 @@ export async function addDevice(
   });
   const api = registrationClient(account.api, lease.writer);
   try {
+    const selected = await observeCurrentPairing(lease.writer, rt.origin, {
+      key: key.publicKey,
+      account: accountId,
+    });
+    const identity = selected?.identity;
+    if (identity?.accountId !== accountId) throw new ApiFailure("storage_failed");
     const source = storedSource(rt.wasm, lease.writer, key, accountId, identity.anchor);
     const operations = { user: reshareOperation(), signer: reshareOperation() };
     const pairs = await offerDevice(

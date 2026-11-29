@@ -113,7 +113,9 @@ export function start(): void {
     observer.report(where, error);
   };
   const handler = new PushHandler({
-    open: openWorkerSession(self.location.origin, clock, observer.stage, report),
+    open: openWorkerSession(self.location.origin, clock, observer.stage, report, (event) => {
+      diagnostics.local(event);
+    }),
     revokeCurrent: async (message) => revokeCurrent(await runtime(self.location.origin), message),
     syncClock: syncClock(self.location.origin, clock),
     notifier,

@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { seedDevice, seedAccount } from "../storage/test-support.ts";
 import { afterAll, afterEach, beforeAll, expect, test, vi } from "vite-plus/test";
 import { append } from "../sync/integration-support.ts";
+import { openPermissionLog } from "../sync/index.ts";
 import { emptyDb, wasmOf } from "../sync/recovery.integration-support.ts";
 import { openAccount, type Account } from "../ui/account-flow.ts";
 import { AppState } from "../ui/app.svelte.ts";
@@ -160,7 +161,7 @@ test.skipIf(!available).each(cases.map((scenario, invite) => ({ scenario, invite
     const rt = { ...owner.rt, transport: proxy.transport };
     const storage = emptyDb();
     try {
-      await app.adopt(openAccount(rt, owner.key, owner.accountId, owner.identity), true);
+      await app.adopt(await openAccount(rt, owner.key, owner.accountId), true);
       shortenMembershipRequestTimeouts();
       await Promise.all([
         expect(app.refreshDevices()).rejects.toMatchObject({ code: "network" }),
@@ -194,11 +195,19 @@ async function appendHistory(owner: Account) {
   const db = emptyDb();
   await seedDevice(db, owner.key.publicKey, owner.key.export());
   await seedAccount(db, owner.key.publicKey, owner.accountId);
-  const writer = openAccount({ ...owner.rt, db }, owner.key, owner.accountId, owner.identity);
+  const log = openPermissionLog({
+    db,
+    api: owner.api,
+    key: owner.key,
+    wasm: owner.rt.wasm,
+    accountId: owner.accountId,
+    anchor: owner.identity.anchor,
+    signerKey: owner.identity.signer.groupKey,
+  });
   try {
     for (let i = 1; i <= 257; i += 1) {
       // oxlint-disable-next-line eslint/no-await-in-loop -- each signed entry extends the previous head
-      await append(writer.log, {
+      await append(log, {
         kind: "restrict",
         client: owner.key.publicKey,
         operationId: i.toString(16).padStart(64, "0"),
@@ -240,12 +249,7 @@ test.skipIf(!available)(
       try {
         const { transport, elapsed, pages } = slowHistory();
         const app = new AppState();
-        app.account = openAccount(
-          { ...owner.rt, transport },
-          owner.key,
-          owner.accountId,
-          owner.identity,
-        );
+        app.account = await openAccount({ ...owner.rt, transport }, owner.key, owner.accountId);
         await app.refreshDevices();
         expect(pages).toEqual([1, 257]);
         expect(elapsed()).toBeGreaterThan(20_000);

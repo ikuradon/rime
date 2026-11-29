@@ -96,20 +96,30 @@ export function loadPairingIdentity(
   origin: string,
   deviceKey: string,
 ): Promise<PairingIdentity | undefined> {
-  const id = pairingKey(origin, deviceKey);
   return transact<PairingIdentity | undefined>(
     source,
     [STORES.meta],
     "readonly",
     undefined,
-    (tx, done, fail) => {
-      const request: IDBRequest<unknown> = tx.objectStore(STORES.meta).get(id);
-      onSuccess(request, (value) => {
-        if (isIdentity(value)) done(value);
-        else if (value !== undefined) fail(new Error("invalid pairing identity"));
-      });
+    (tx, done) => {
+      readPairingIdentity(tx, origin, deviceKey, done);
     },
   );
+}
+
+export function readPairingIdentity(
+  tx: IDBTransaction,
+  origin: string,
+  deviceKey: string,
+  done: (identity: PairingIdentity | undefined) => void,
+): void {
+  const request: IDBRequest<unknown> = tx
+    .objectStore(STORES.meta)
+    .get(pairingKey(origin, deviceKey));
+  onSuccess(request, (value) => {
+    if (value === undefined || isIdentity(value)) done(value);
+    else throw new Error("invalid pairing identity");
+  });
 }
 
 export function clearPairingIdentity(

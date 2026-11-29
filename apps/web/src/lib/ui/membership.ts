@@ -29,7 +29,7 @@ export function syncMembership(
 }
 
 async function publish(account: Account, roster?: DeviceList): Promise<ReadonlySet<string>> {
-  const { rt, api, key, accountId, identity } = account;
+  const { rt, api, key, accountId, identity, current } = account;
   // Catch-up can span many pages. Bound the wait for each reply.
   const options = {
     wasm: rt.wasm,
@@ -39,6 +39,7 @@ async function publish(account: Account, roster?: DeviceList): Promise<ReadonlyS
     db: rt.db,
     anchor: identity.anchor,
     signerKey: identity.signer.groupKey,
+    current,
     ...(roster === undefined ? {} : { roster }),
   };
   // Another tab or device can publish first. Read its checkpoint before retrying.
