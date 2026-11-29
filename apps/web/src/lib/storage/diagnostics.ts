@@ -128,11 +128,12 @@ const allowedPageEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageEvents);
 const allowedPageProbeEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageProbeEvents);
 
 function workerRealm(): boolean {
-  if ("document" in globalThis) return false;
+  const realm: unknown = globalThis;
+  if (typeof realm !== "object" || realm === null || "document" in realm) return false;
   return (
-    "ServiceWorkerGlobalScope" in globalThis &&
-    typeof globalThis.ServiceWorkerGlobalScope === "function" &&
-    globalThis instanceof globalThis.ServiceWorkerGlobalScope
+    "ServiceWorkerGlobalScope" in realm &&
+    typeof realm.ServiceWorkerGlobalScope === "function" &&
+    realm instanceof realm.ServiceWorkerGlobalScope
   );
 }
 
