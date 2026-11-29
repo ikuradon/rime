@@ -645,25 +645,31 @@ shared では承認待ちの期限が既定 300 秒（`RIME_JOB_APPROVAL_TIMEOUT
 
 SAS（絵文字での照合）は Web がまだ `main` にない（下の「`main` が進んだときに見直す所」）。
 
-**PC のループバック再試験**（実機の代わりではない。コードの回帰を見る。Apple Push とトンネルは使わない）:
+**PC のループバック再試験**。リポジトリのルートで、Node、Chromium または Chrome、手順 1 のビルド依存を用意する。
+合成 Push を使うため、実機での Apple Push と通知タップは別途確認する。WebApp はローカル検証用のオリジンでビルドし、
+試験の版と `VITE_RIME_JOB_PROTOCOL` をそろえる。
 
 ```sh
-node scripts/chromium-handoff.mjs --shared --scenario cold      # 冷たい起動。--scenario restore で前面への復帰
+export PUBLIC_RIME_WEB_ORIGIN=https://localhost:8443
+VITE_RIME_JOB_PROTOCOL=1 just build &&
+  node scripts/chromium-handoff.mjs &&
+  VITE_RIME_JOB_PROTOCOL=2 pnpm --filter @rime/web build &&
+  node scripts/chromium-handoff.mjs --shared --scenario cold &&
+  node scripts/chromium-handoff.mjs --shared --scenario foreground &&
+  node scripts/chromium-handoff.mjs --shared --scenario restore
 ```
 
-legacy の冷たい起動と SW の停止の再現は、リポジトリのルートで、Node、Chromium または Chrome、手順 1 のビルド依存を用意して実行する。
-WebApp はローカル検証用のオリジンでビルドする。
+`--chromium /path/to/chromium` で実行ファイルを指定できる。既定は PATH 上の `chromium`。通常はブラウザのサンドボックスを使う。
+サンドボックスを確保できない隔離済みの検証環境でのみ、必要に応じて `--no-sandbox` を付ける。
+Unix ソケットのパスが長すぎる環境では `TMPDIR=/tmp` で実行する。
 
-```sh
-PUBLIC_RIME_WEB_ORIGIN=https://localhost:8443 just build
-node scripts/chromium-handoff.mjs --chromium /path/to/chromium
-```
+- 版 1 は、閉じた WebApp に合成 Push を届けて確認ページを開き、ログ追記を保留した状態で判断の受理を確かめて SW を停止する。
+  リース満了後の再配送で同じ画面から再承認し、クライアントの接続、判断記録、1 回の complete、両試行の診断を検証する。
+- 版 2 の `cold` は、SW を停止した後に通知の `#approve` 付き URL で開く動作を再現する。`foreground` はホームからの遷移と、
+  確認中の再配送で静かな一時通知が 1 件だけ表示されることを検証する。`restore` は背景で停止していたホームを前面に戻す。
+  各モードで「つなぐ（最小）」から進み、クライアントの接続、判断と応答履歴の記録、1 回の complete を確かめる。
 
-`--chromium` の既定は PATH 上の `chromium`。通常はブラウザのサンドボックスを使う。サンドボックスを確保できない隔離済みの
-検証環境でのみ、必要に応じて `--no-sandbox` を付ける。Unix ソケットのパスが長すぎる環境では `TMPDIR=/tmp` で実行する。
-閉じた WebApp に合成 Push を届けて冷たい確認ページを開き、中継でログ追記を保留して判断の受理を確かめ、CDP で SW を停止する。
-リース満了後の再配送で同じ画面から再承認し、クライアントの接続、判断記録、1 回の complete、両試行の診断を検証する。使い捨ての鍵、
-サーバーデータ、Chromium プロファイルは実行後に消える。
+使い捨ての鍵、サーバーデータ、Chromium プロファイルは実行後に消える。
 
 C6 の目的は BUG-1 と承認待ちなので、手順 6〜7（署名の基準値とロック中の署名）は、必要なら T4〜T5 のあとに条件 A・D だけ行えばよい。
 
