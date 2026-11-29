@@ -296,7 +296,8 @@ test.skipIf(!available)(
         return snapshot.filter(([name]) => name === STORES.ops || name === STORES.enrollments);
       };
       const before = await retryRows();
-      expect(before.map(([, entries]) => entries.length).sort()).toEqual([2, 4]);
+      expect(before.find(([store]) => store === STORES.ops)?.[1].length).toBe(4);
+      expect(before.find(([store]) => store === STORES.enrollments)?.[1].length).toBe(2);
       const joined = required(await pollJoining(receiver, joining.attempt), "recipient activated");
       joined.account.key.free();
       controller.abort();
