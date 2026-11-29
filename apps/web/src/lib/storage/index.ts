@@ -138,3 +138,11 @@ export {
   type QrRecord,
   type QrScope,
 } from "./qr-trials.ts";
+export {
+  activeOutboundDevice,
+  outboundResults,
+  saveOutboundResult,
+  type OutboundReservation,
+  type OutboundResultRow,
+  type OutboundSessionStatus,
+} from "./outbound-result.ts";

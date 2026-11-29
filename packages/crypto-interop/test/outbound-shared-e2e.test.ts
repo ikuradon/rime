@@ -1,0 +1,705 @@
+// oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function, vitest/no-conditional-in-test, vitest/no-conditional-expect -- each case asserts its own fault boundary
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
+import { v2 as nip44 } from "nostr-tools/nip44";
+import type { AppendSyncReply, ClientSessionList, OutboundJob } from "../../api-types/src/index.ts";
+import { createNostrConnectURI } from "nostr-tools/nip46";
+import { SimplePool } from "nostr-tools/pool";
+import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
+import { assert, expect, test, vi } from "vite-plus/test";
+import { devices, revokeDevice } from "../../../apps/web/src/lib/account/index.ts";
+import { requestUrl } from "../../../apps/web/src/lib/account/integration-support.ts";
+import { opId } from "../../../apps/web/src/lib/api/index.ts";
+import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
+import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
+import {
+  LogStore,
+  observeCurrentDevice,
+  observeCurrentPairing,
+  outboundResults,
+  saveOutboundResult,
+} from "../../../apps/web/src/lib/storage/index.ts";
+import {
+  append,
+  current,
+  dispose,
+  owner,
+  pair,
+  rotate,
+  rotationVersion,
+} from "../../../apps/web/src/lib/sync/integration-support.ts";
+import type * as DecisionWire from "../../../apps/web/src/lib/sync/decision-wire.ts";
+import type { LogDecision, PermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
+import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
+import { syncMembership } from "../../../apps/web/src/lib/ui/membership.ts";
+import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
+import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
+
+const legacyReader = vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_SHARED_OUTBOUND", "1");
+  return { enabled: false };
+});
+
+vi.mock("../../../apps/web/src/lib/sync/decision-wire.ts", async (load) => {
+  const wire = await load<typeof DecisionWire>();
+  const isDecision: typeof wire.isDecision = (value, version): value is LogDecision =>
+    // The predecessor's v2 decision allowlist was exhaustive and omitted outbound.
+    !(
+      legacyReader.enabled &&
+      value !== null &&
+      typeof value === "object" &&
+      Object.hasOwn(value, "outbound")
+    ) && wire.isDecision(value, version);
+  return { ...wire, isDecision };
+});
+
+type Fixture = Awaited<ReturnType<typeof launchSignerFixture>>;
+type Device = Awaited<ReturnType<typeof pair>>;
+type Fault =
+  | "success"
+  | "no_reserve_reply"
+  | "no_complete_reply"
+  | "no_complete_send"
+  | "no_log_reply"
+  | "release_before"
+  | "release_after"
+  | "open_before"
+  | "open_after";
+
+async function foregroundSync(
+  { server, wasm }: Fixture,
+  device: Device,
+  accountId: string,
+  log: PermissionLog,
+  transport?: typeof fetch,
+) {
+  const binding = await observeCurrentPairing(device.db, server.publicOrigin, {
+    account: accountId,
+    key: device.key.publicKey,
+  });
+  assert(binding?.identity !== undefined, "the foreground browser has its verified pairing");
+  const api = server.signed(device.key, transport);
+  return syncMembership(
+    {
+      accountId,
+      api,
+      key: device.key,
+      log,
+      identity: binding.identity,
+      current: binding.current,
+      rt: {
+        wasm: { ...wasm, ...(await wasmForSync()) },
+        db: device.db,
+        origin: server.publicOrigin,
+        requestOrigin: server.address,
+        protocol: 2,
+        ...(transport === undefined ? {} : { transport }),
+      },
+    },
+    await devices(api),
+  );
+}
+
+function jsonBody(init: RequestInit | undefined): Record<string, unknown> {
+  if (!(init?.body instanceof Uint8Array)) return {};
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- observes API requests emitted by the fixture signer
+  return JSON.parse(new TextDecoder().decode(init.body)) as Record<string, unknown>;
+}
+
+async function scenario(
+  exercise: (fixture: Fixture, a: Device, b: Device, accountId: string) => Promise<void>,
+): Promise<void> {
+  const fixture = await launchSignerFixture(true, "shared");
+  const trusted = getCACertificates("default");
+  setDefaultCACertificates([...trusted, fixture.ca]);
+  vi.stubGlobal("navigator", { locks: new SharedLocks() });
+  const opened: Device[] = [];
+  try {
+    const b = await owner(fixture.server, 0);
+    opened.push(b);
+    await rotate(b.log, await rotationVersion(b.log, b.key.publicKey));
+    const a = await pair(fixture.server, b.account, b, (await current(b.log)).anchor);
+    opened.push(a);
+    await rotate(b.log, await rotationVersion(b.log, b.key.publicKey));
+    await exercise(fixture, a, b, b.account);
+  } finally {
+    dispose(...opened);
+    await fixture.server.close();
+    vi.unstubAllGlobals();
+    setDefaultCACertificates(trusted);
+  }
+}
+
+async function source(fixture: Fixture, a: Device, accountId: string, initialFault: Fault) {
+  const { server } = fixture;
+  const client = getPublicKey(generateSecretKey());
+  const uri = createNostrConnectURI({
+    clientPubkey: client,
+    relays: [initialFault.endsWith("_before") ? "wss://127.0.0.1:1/relay" : fixture.outbound.url],
+    secret: opId(),
+    perms: ["sign_event:1"],
+  });
+  const trace: string[] = [];
+  const reservations: string[] = [];
+  const auth: ({ head: number; id: string } | undefined)[] = [];
+  let lease: OutboundJob | undefined;
+  let dropOutcome = false;
+  let fault = initialFault;
+  let putComplete = 0;
+  let authorizations = 0;
+  let lostAppends = 0;
+  const enteredRelay = Promise.withResolvers<void>();
+  const finishRelay = Promise.withResolvers<void>();
+  let holdRelay = false;
+  const fetcher: typeof fetch = async (input, init) => {
+    const path = new URL(requestUrl(input)).pathname;
+    const body = jsonBody(init);
+    if (fault === "no_log_reply" && path === "/v1/sync/records" && init?.method === "POST") {
+      const reply = await fetch(input, init);
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- real append response
+      if (reply.ok && ((await reply.clone().json()) as AppendSyncReply).result === "appended") {
+        lostAppends += 1;
+        throw new TypeError("fixture lost the append reply");
+      }
+      return reply;
+    }
+    if (path === "/v1/outbound") {
+      reservations.push(String(body["op_id"]));
+      const reply = await fetch(input, init);
+      if (reply.ok) {
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- real server reply
+        lease = (await reply.clone().json()) as OutboundJob;
+      }
+      if (fault === "no_reserve_reply") throw new TypeError("fixture lost reservation reply");
+      return reply;
+    }
+    if (path.endsWith("/outcome") && dropOutcome) throw new TypeError("fixture offline");
+    if (path.endsWith("/steps") && body["step"] === "authorize") {
+      authorizations += 1;
+      trace.push("authorize");
+      if ((fault === "release_after" || fault === "open_after") && authorizations === 2)
+        return Response.json({ error: { code: "conflict" } }, { status: 409 });
+      const first = await fetch(input, init);
+      if (first.ok && lease !== undefined) {
+        auth.push(server.outboundAuthorization(lease.job_id));
+        await server.signed(a.key).request("POST", path, body);
+        auth.push(server.outboundAuthorization(lease.job_id));
+      }
+      return first;
+    }
+    if (body["step"] === "prepare_relays") {
+      trace.push("prepare_relays");
+      if (holdRelay) {
+        enteredRelay.resolve();
+        await finishRelay.promise;
+      }
+    }
+    if (path.endsWith("/release") && (fault === "open_before" || fault === "open_after"))
+      throw new TypeError("fixture stopped before release");
+    if (path.endsWith("/complete")) {
+      trace.push("complete");
+      putComplete += 1;
+      if (fault === "no_complete_send")
+        throw new TypeError("fixture stopped before sending complete");
+      const reply = await fetch(input, init);
+      if (fault === "no_complete_reply") {
+        assert(reply.ok, "complete or exact replay must succeed");
+        throw new TypeError("fixture lost complete reply");
+      }
+      return reply;
+    }
+    return fetch(input, init);
+  };
+  const api = server.signed(a.key, fetcher);
+  const ref = await observeCurrentDevice(a.db, api.origin, {
+    account: accountId,
+    key: a.key.publicKey,
+  });
+  assert(ref !== undefined, "paired browser has active storage identity");
+  const { signer_key: signerKey, user_key: userKey } = await devices(api);
+  const log = a.reopen(fetcher);
+  // A stops after it learns the server result, before it can append confirm or cancel.
+  vi.spyOn(log, "reconcileOutbound").mockResolvedValue();
+  const signer = new Signer({
+    api,
+    accountId,
+    userKey,
+    signerKey,
+    db: a.db,
+    wasm: fixture.wasm,
+    log,
+    current: ref,
+  });
+
+  return {
+    client,
+    signerKey,
+    signer,
+    ref,
+    api,
+    log,
+    trace,
+    reservations,
+    auth,
+    uri,
+    journal: signer.sharedOutbound,
+    reopen: () =>
+      new Signer({
+        api,
+        accountId,
+        userKey,
+        signerKey,
+        db: a.db,
+        wasm: fixture.wasm,
+        log,
+        current: ref,
+      }).sharedOutbound,
+    attempts: () => putComplete,
+    lostAppends: () => lostAppends,
+    job: () => {
+      assert(lease !== undefined, "expected one server reservation");
+      return lease;
+    },
+    fault: (value: Fault) => {
+      fault = value;
+    },
+    muteOutcome: (value: boolean) => {
+      dropOutcome = value;
+    },
+    holdRelay: () => {
+      holdRelay = true;
+      return { ready: enteredRelay.promise, resume: finishRelay.resolve };
+    },
+  };
+}
+
+async function positions(b: Device, client: string, job: string, candidateCount: number) {
+  const snapshot = await current(b.log);
+  const pending = snapshot.pending.get(job);
+  assert(pending, "expected the provisional decision before confirmation");
+  const candidates = [...(snapshot.shared?.historyCandidates.values() ?? [])].filter(
+    ({ record }) => record.jobId === job,
+  );
+  expect(candidates).toHaveLength(candidateCount);
+  expect(snapshot.clients.get(client)?.connected).not.toBe(true);
+  return pending.originSeq;
+}
+
+test.skipIf(!e2eEnabled).each(["active", "revoked", "journal", "network"] as const)(
+  "B restores A's one outbound response and original grant after %s",
+  (interruption) =>
+    scenario(async (fixture, a, b, accountId) => {
+      const { server } = fixture;
+      const signer = await source(fixture, a, accountId, "success");
+      const pool = new SimplePool({ enablePing: false });
+      const ready = Promise.withResolvers<void>();
+      const arrival = Promise.withResolvers<string>();
+      const subscription = pool.subscribeMany(
+        [fixture.outbound.url],
+        { kinds: [24133], authors: [signer.signerKey], "#p": [signer.client] },
+        {
+          oneose: ready.resolve,
+          onevent: ({ id }) => {
+            arrival.resolve(id);
+          },
+          maxWait: 5000,
+        },
+      );
+      await ready.promise;
+      const relay = signer.holdRelay();
+      const connecting = signer.journal.connect(signer.uri, "minimal");
+      await relay.ready;
+      try {
+        expect((await signer.reopen().connect(signer.uri, "minimal")).kind).toBe("busy");
+      } finally {
+        relay.resume();
+      }
+      expect((await connecting).kind).toBe("completed");
+      const job = signer.job();
+      const origin = await positions(b, signer.client, job.job_id, 1);
+      expect(signer.reservations).toHaveLength(1);
+      expect(signer.trace).toEqual(["authorize", "prepare_relays", "authorize", "complete"]);
+      expect(signer.auth[0]).toEqual(signer.auth[1]);
+      expect(signer.auth[2]).toEqual(signer.auth[3]);
+      expect(signer.auth[2]?.head).toBeGreaterThan(signer.auth[0]?.head ?? 0);
+      expect(signer.auth[2]?.id).not.toBe(signer.auth[0]?.id);
+      const api = server.signed(b.key);
+      const response = await new Jobs(api).outcome(job.job_id);
+      assert(response.response_event_id !== undefined, "server selected the response");
+      let extra: Device | undefined;
+      try {
+        if (interruption === "active")
+          extra = await pair(server, accountId, b, (await current(b.log)).anchor);
+        else await revokeDevice(api, a.key.publicKey);
+        if (interruption === "journal") server.divergeOutboundJournal(job.job_id, true);
+        let offline = interruption === "network";
+        let lookups = 0;
+        const fetcher: typeof fetch = (input, init) => {
+          if (new URL(requestUrl(input)).pathname.endsWith("/outcome")) {
+            lookups += 1;
+            if (offline) return Promise.reject(new TypeError("fixture offline"));
+          }
+          return fetch(input, init);
+        };
+        const log = b.reopen(fetcher);
+        await rotate(log, await rotationVersion(log, b.key.publicKey));
+        const rotated = await current(log);
+        expect(lookups).toBe(1);
+        if (interruption === "journal" || interruption === "network") {
+          expect(rotated.pending.get(job.job_id)?.originSeq).toBe(origin);
+          expect(rotated.shared?.historyCandidates.size).toBe(1);
+          expect(rotated.shared?.unreconciled?.has(job.job_id)).toBe(true);
+          expect(rotated.clients.get(signer.client)?.connected).not.toBe(true);
+          if (interruption === "journal") server.divergeOutboundJournal(job.job_id, false);
+          offline = false;
+          await foregroundSync(fixture, b, accountId, log, fetcher);
+          expect(lookups).toBe(2);
+          expect((await current(log)).memberVersion).toBe(rotated.memberVersion);
+        }
+        const settled = await current(log);
+        expect(settled.connectionSeq?.(signer.client)).toBe(origin);
+        expect(settled.pending.has(job.job_id)).toBe(false);
+        expect(settled.shared?.history.get(job.job_id)?.sessionApplied).toBe(true);
+        expect(server.outboundResponseCount(job.job_id)).toBe(1);
+        const { sessions } = await api.request<ClientSessionList>("GET", "/v1/sessions");
+        expect(sessions.find(({ client_key }) => client_key === signer.client)?.generation).toBe(1);
+        expect((await arrival.promise) === response.response_event_id).toBe(true);
+      } finally {
+        subscription.close();
+        pool.destroy();
+        if (extra !== undefined) dispose(extra);
+      }
+    }),
+);
+
+test
+  .skipIf(!e2eEnabled)
+  .each(["release_before", "release_after", "open_before", "open_after"] as const)(
+  "%s preserves only the evidence the job can still settle",
+  (fault) =>
+    scenario(async (fixture, a, b, accountId) => {
+      const signer = await source(fixture, a, accountId, fault);
+      const open = fault.startsWith("open");
+      expect((await signer.journal.connect(signer.uri, "minimal")).kind).toBe(
+        open ? "checking" : "released",
+      );
+      const job = signer.job();
+      const origin = await positions(b, signer.client, job.job_id, fault.endsWith("after") ? 1 : 0);
+      const api = fixture.server.signed(b.key);
+      await revokeDevice(api, a.key.publicKey);
+      await rotate(b.log, await rotationVersion(b.log, b.key.publicKey));
+      const rotated = await current(b.log);
+      expect(rotated.pending.get(job.job_id)?.originSeq).toBe(open ? origin : undefined);
+      if (open) {
+        fixture.server.expireOutboundJob(job.job_id, api.now() - 1);
+        await foregroundSync(fixture, b, accountId, b.log);
+      }
+      const closed = await current(b.log);
+      expect(closed.clients.get(signer.client)?.connected).not.toBe(true);
+      expect(closed.pending.has(job.job_id)).toBe(false);
+      expect(closed.shared?.historyCandidates.size).toBe(0);
+      expect(closed.memberVersion).toBe(rotated.memberVersion);
+    }),
+);
+
+test.skipIf(!e2eEnabled)("a lost reservation reply reopens the same operation", () =>
+  scenario(async (fixture, a, _b, accountId) => {
+    const signer = await source(fixture, a, accountId, "no_reserve_reply");
+    expect((await signer.journal.connect(signer.uri, "minimal")).kind).toBe("checking");
+    const initial = signer.job().job_id;
+    signer.fault("success");
+    const newTab = signer.reopen();
+    expect((await newTab.check(signer.client)).kind).toBe("needs_input");
+    expect(signer.job().job_id === initial).toBe(true);
+    expect((await newTab.connect(signer.uri, "minimal")).kind).toBe("completed");
+    expect(new Set(signer.reservations).size).toBe(1);
+    expect(signer.attempts()).toBe(1);
+  }),
+);
+
+test.skipIf(!e2eEnabled)("lost append replies reuse the same decision and candidate", () =>
+  scenario(async (fixture, a, b, accountId) => {
+    const writer = await source(fixture, a, accountId, "no_log_reply");
+    const base = (await current(b.log)).head.seq;
+    expect((await writer.journal.connect(writer.uri, "minimal")).kind).toBe("completed");
+    expect(writer.lostAppends()).toBe(2);
+    expect(writer.reservations).toHaveLength(1);
+    expect((await current(b.log)).head.seq).toBe(base + 2);
+    await positions(b, writer.client, writer.job().job_id, 1);
+    expect(writer.attempts()).toBe(1);
+  }),
+);
+
+test.skipIf(!e2eEnabled).each([true, false])(
+  "complete retry with outcome interrupted=%s",
+  (offline) =>
+    scenario(async (fixture, a, b, accountId) => {
+      const signer = await source(fixture, a, accountId, "no_complete_reply");
+      signer.muteOutcome(offline);
+      expect((await signer.journal.connect(signer.uri, "minimal")).kind).toBe(
+        offline ? "checking" : "completed",
+      );
+      expect(signer.attempts()).toBe(2);
+      const job = signer.job();
+      await positions(b, signer.client, job.job_id, 1);
+      if (offline) {
+        const other = signer.reopen();
+        expect((await other.connect(signer.uri, "minimal")).kind).toBe("checking");
+        const clock = vi.spyOn(signer.api, "now").mockReturnValue(job.deadline + 1);
+        try {
+          expect((await other.check(signer.client)).kind).toBe("unknown");
+          expect((await other.connect(signer.uri, "minimal")).kind).toBe("unknown");
+          expect(signer.reservations).toHaveLength(1);
+        } finally {
+          clock.mockRestore();
+        }
+        signer.muteOutcome(false);
+        expect((await other.check(signer.client, true)).kind).toBe("completed");
+      }
+      expect(fixture.server.outboundResponseCount(job.job_id)).toBe(1);
+    }),
+);
+
+test.skipIf(!e2eEnabled).each(["logout", "block"] as const)(
+  "late reconciliation preserves a subsequent %s",
+  (kind) =>
+    scenario(async (fixture, a, b, accountId) => {
+      const signer = await source(fixture, a, accountId, "success");
+      expect((await signer.journal.connect(signer.uri, "minimal")).kind).toBe("completed");
+      await append(b.log, {
+        kind: "restrict",
+        client: signer.client,
+        operationId: opId(),
+        effect: { kind },
+      });
+      await b.log.reconcileOutbound?.();
+      const snapshot = await current(b.log);
+      expect(snapshot.clients.get(signer.client)?.connected).toBe(false);
+      expect(snapshot.shared?.history.has(signer.job().job_id)).toBe(true);
+    }),
+);
+
+test.skipIf(!e2eEnabled)(
+  "an unresolved attempt cannot reserve again until an explicit review",
+  () =>
+    scenario(async (fixture, a, b, accountId) => {
+      const signer = await source(fixture, a, accountId, "no_complete_send");
+      signer.muteOutcome(true);
+      expect((await signer.journal.connect(signer.uri, "minimal")).kind).toBe("checking");
+      const original = signer.job();
+      expect(signer.attempts()).toBe(2);
+      expect(fixture.server.outboundResponseCount(original.job_id)).toBe(0);
+      fixture.server.expireOutboundJob(original.job_id, signer.api.now() - 1);
+      const old = (await outboundResults(a.db, signer.ref, signer.signerKey))?.[0];
+      assert(old?.phase === "checking");
+      const other = signer.reopen();
+      const clock = vi.spyOn(signer.api, "now").mockReturnValue(original.deadline + 1);
+      try {
+        expect((await other.connect(signer.uri, "minimal")).kind).toBe("unknown");
+        expect(signer.reservations).toHaveLength(1);
+        const reviewed = await other.review(signer.client);
+        assert(reviewed?.state === "absent", "confirmed current list for the same client");
+        signer.fault("success");
+        expect((await other.connect(signer.uri, "minimal", reviewed)).kind).not.toBe("completed");
+        expect(new Set(signer.reservations).size).toBe(2);
+        expect(signer.job().job_id !== original.job_id).toBe(true);
+        expect(signer.trace.slice(5)).toEqual([
+          "authorize",
+          "prepare_relays",
+          "authorize",
+          "complete",
+        ]);
+      } finally {
+        clock.mockRestore();
+      }
+      signer.muteOutcome(false);
+      // A delayed result may settle the original operation but can never update the replacement.
+      expect(await saveOutboundResult(a.db, signer.ref, old, { ...old, phase: "closed" })).toBe(
+        true,
+      );
+      expect(await saveOutboundResult(a.db, signer.ref, old, { ...old, phase: "closed" })).toBe(
+        false,
+      );
+      expect((await other.check(signer.client, true)).kind).toBe("completed");
+      await b.log.reconcileOutbound?.();
+      const final = await current(b.log);
+      expect(final.pending.has(original.job_id)).toBe(false);
+      expect(final.clients.get(signer.client)?.connected).toBe(true);
+    }),
+);
+
+test.skipIf(!e2eEnabled)(
+  "the old v2 decision allowlist stops page and worker catch-up until update",
+  () =>
+    scenario(async (fixture, a, b, accountId) => {
+      const sourceA = await source(fixture, a, accountId, "success");
+      const before = await current(b.log);
+      expect((await sourceA.journal.connect(sourceA.uri, "minimal")).kind).toBe("completed");
+      const after = await current(sourceA.log);
+      const api = fixture.server.signed(b.key);
+      const { signer_key: signerKey, user_key: userKey } = await devices(api);
+      const store = new LogStore({
+        db: b.db,
+        origin: api.origin,
+        accountId,
+        deviceKey: b.key.publicKey,
+      });
+      const worker = new Signer({
+        api,
+        accountId,
+        signerKey,
+        userKey,
+        db: b.db,
+        wasm: fixture.wasm,
+        log: b.reopen(),
+      });
+      legacyReader.enabled = true;
+      try {
+        expect(await b.log.catchUp()).toEqual({ result: "unavailable", reason: "verification" });
+        await expect(
+          worker.handlePush({ type: "sync", account_id: accountId, head: after.head.seq }),
+        ).rejects.toThrow("unavailable");
+        expect((await store.read())?.head).toEqual(before.head);
+      } finally {
+        legacyReader.enabled = false;
+      }
+      expect((await current(b.reopen())).head).toEqual(after.head);
+      await expect(
+        worker.handlePush({ type: "sync", account_id: accountId, head: after.head.seq }),
+      ).resolves.toEqual({ kind: "handled" });
+    }),
+);
+
+test.skipIf(!e2eEnabled)(
+  "two outbound candidates remain unresolved in the published checkpoint",
+  () =>
+    scenario(async (fixture, a, b, accountId) => {
+      const signer = await source(fixture, a, accountId, "success");
+      expect((await signer.journal.connect(signer.uri, "minimal")).kind).toBe("completed");
+      const { job_id: job } = signer.job();
+      const initial = await current(signer.log);
+      const original = [...(initial.shared?.historyCandidates.values() ?? [])].find(
+        ({ record }) => record.jobId === job,
+      );
+      assert(original !== undefined);
+      expect(
+        (
+          await signer.log.appendApproval?.(initial, {
+            ...original.record,
+            responseEventId: opId(),
+          })
+        )?.result,
+      ).toBe("appended");
+      await revokeDevice(fixture.server.signed(b.key), a.key.publicKey);
+      await rotate(b.log, await rotationVersion(b.log, b.key.publicKey));
+      const before = await current(b.log);
+      expect(before.pending.get(job)?.originSeq).toBe(initial.pending.get(job)?.originSeq);
+      expect(before.shared?.unreconciled?.has(job)).toBe(true);
+      expect(before.shared?.historyCandidates.size).toBe(2);
+      expect(before.shared?.history.has(job)).toBe(false);
+      expect(before.clients.get(signer.client)?.connected).not.toBe(true);
+      await b.log.reconcileOutbound?.();
+      expect((await current(b.log)).head).toEqual(before.head);
+    }),
+);
+
+test.skipIf(!e2eEnabled)(
+  "inbound waiting evidence can be carried when the author is revoked during an outage",
+  () =>
+    scenario(async (fixture, a, b, accountId) => {
+      const sourceA = await source(fixture, a, accountId, "success");
+      const { signer, api, log, signerKey } = sourceA;
+      const target = new URL(await signer.createBunkerUri());
+      const secret = target.searchParams.get("secret");
+      assert(secret !== null, "bunker setup returned its one-use code");
+      const delivered = Promise.withResolvers<string>();
+      const unsubscribe = await fixture.push.subscribe(api, (message) => {
+        if (
+          message !== null &&
+          typeof message === "object" &&
+          "type" in message &&
+          message.type === "job" &&
+          "job_id" in message &&
+          typeof message.job_id === "string"
+        )
+          delivered.resolve(message.job_id);
+      });
+      const caller = generateSecretKey();
+      const pool = new SimplePool({ enablePing: false });
+      try {
+        const client = getPublicKey(caller);
+        const content = nip44.encrypt(
+          JSON.stringify({ id: opId(), method: "connect", params: [signerKey, secret] }),
+          nip44.utils.getConversationKey(caller, signerKey),
+        );
+        const event = finalizeEvent(
+          {
+            kind: 24133,
+            tags: [["p", signerKey]],
+            content,
+            created_at: api.now(),
+          },
+          caller,
+        );
+        await Promise.any(pool.publish([fixture.builtin], event));
+        const job = await delivered.promise;
+        expect((await signer.handleShared(await new Jobs(api).outcome(job))).kind).toBe("deferred");
+        const snapshot = await current(log);
+        const wait = [...(snapshot.shared?.pendingApprovals.values() ?? [])].find(
+          ({ record }) => record.jobId === job,
+        );
+        assert(wait !== undefined);
+        const { jobId, requestId, requestHash, approvalFence, displayHash, validUntilMax } =
+          wait.record;
+        expect(
+          (
+            await log.appendApproval?.(snapshot, {
+              kind: "approval_choice",
+              jobId,
+              client,
+              requestId,
+              requestHash,
+              approvalFence,
+              displayHash,
+              pendingSeq: wait.originSeq,
+              pendingAuthor: wait.author,
+              action: "always",
+              template: "minimal",
+            })
+          )?.result,
+        ).toBe("appended");
+        expect(
+          (
+            await log.appendApproval?.(await current(log), {
+              kind: "job_history",
+              jobId,
+              client,
+              executionFence: approvalFence,
+              responseEventId: opId(),
+              jobDeadline: validUntilMax,
+              display: wait.record.display,
+              mode: "manual",
+              result: "ok",
+            })
+          )?.result,
+        ).toBe("appended");
+        const known = await current(b.log);
+        await revokeDevice(fixture.server.signed(b.key), a.key.publicKey);
+        const reader = b.reopen((input, init) =>
+          new URL(requestUrl(input)).pathname.endsWith("/outcome")
+            ? Promise.resolve(Response.json({ error: { code: "unavailable" } }, { status: 503 }))
+            : fetch(input, init),
+        );
+        await rotate(reader, await rotationVersion(reader, b.key.publicKey));
+        const carried = await current(reader);
+        expect(carried.shared?.pendingApprovals).toEqual(known.shared?.pendingApprovals);
+        expect(carried.shared?.choices).toEqual(known.shared?.choices);
+        expect(carried.shared?.historyCandidates).toEqual(known.shared?.historyCandidates);
+        expect(carried.shared?.unreconciled?.has(job)).toBe(true);
+        expect(carried.clients.get(client)?.connected).not.toBe(true);
+      } finally {
+        caller.fill(0);
+        await unsubscribe();
+        pool.destroy();
+      }
+    }),
+);

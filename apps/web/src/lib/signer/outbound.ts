@@ -9,6 +9,8 @@ import { consistentEnvelope, hex32, type Jobs } from "./jobs.ts";
 import { permissionsFor, finalize, type DecisionRecord } from "./ledger.ts";
 import { digest, NoReply } from "./request.ts";
 
+export const sharedOutboundEnabled = import.meta.env["VITE_RIME_SHARED_OUTBOUND"] === "1";
+
 export async function connectOutbound(
   context: ConversationContext,
   accountId: string,

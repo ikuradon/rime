@@ -6,7 +6,7 @@ export function pageSigner(
   account: Account,
   approve?: (notice: ApprovalRequest, signal: AbortSignal) => Promise<Approval>,
 ): Signer {
-  const { api, accountId, identity, rt, log } = account;
+  const { api, accountId, identity, rt, log, current } = account;
   return new Signer({
     api,
     accountId,
@@ -15,6 +15,7 @@ export function pageSigner(
     db: rt.db,
     wasm: rt.wasm,
     log,
+    current,
     ...(approve === undefined ? {} : { approve }),
   });
 }

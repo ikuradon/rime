@@ -54,6 +54,7 @@ const storesByOperation = {
   "known-share": [...currentScope, STORES.knownShares, STORES.permissionLog],
   "registration-known-share": [STORES.knownShares],
   operation: [STORES.ops],
+  "outbound-result": [...currentScope, STORES.permissionLog, STORES.ops],
   pairing: [STORES.meta],
   "qr-record": [STORES.meta],
   "qr-cleanup": [STORES.meta, STORES.enrollments, STORES.ops, STORES.shares],

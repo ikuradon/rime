@@ -89,7 +89,48 @@ function seedBrowsers(directory: string, account: string, keys: string[]): void 
   db.exec("COMMIT");
 }
 
+function outboundDatabase(directory: string) {
+  return {
+    outboundAuthorization(job: string): { head: number; id: string } | undefined {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const value = db
+        .prepare(
+          "SELECT head_seq AS head, lower(hex(authorization_id)) AS id FROM job_authorizations WHERE job_id = ?",
+        )
+        .get(Buffer.from(job, "hex"));
+      if (typeof value?.["head"] !== "number" || typeof value["id"] !== "string") return undefined;
+      return { head: value["head"], id: value["id"] };
+    },
+    outboundResponseCount(job: string): number {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const result = db
+        .prepare(
+          "SELECT count(*) AS n FROM job_responses WHERE event_id = (SELECT response_id FROM jobs WHERE id = ?)",
+        )
+        .get(Buffer.from(job, "hex"));
+      return Number(result?.["n"]);
+    },
+    divergeOutboundJournal(job: string, diverged: boolean): void {
+      using db = new DatabaseSync(join(directory, "data", "local.db"), { timeout: 5000 });
+      const result = db
+        .prepare("UPDATE job_terminal_intents SET state = ? WHERE job_id = ?")
+        .run(diverged ? "test_diverged" : "completed", Buffer.from(job, "hex"));
+      if (result.changes !== 1) throw new Error("No terminal intent for fixture");
+    },
+    expireOutboundJob(job: string, at: number): void {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const result = db
+        .prepare(
+          "UPDATE jobs SET deadline = ?1, lease_expires_at = min(lease_expires_at, ?1) WHERE id = ?2",
+        )
+        .run(at, Buffer.from(job, "hex"));
+      if (result.changes !== 1) throw new Error("No outbound job for fixture");
+    },
+  };
+}
+
 // The real server listener receives the same bytes through this test proxy.
+// oxlint-disable-next-line eslint/max-lines-per-function -- one server fixture owns the matching database helpers
 function fixture(
   wasm: AccountWasm,
   directory: string,
@@ -134,6 +175,7 @@ function fixture(
         .run(at, Buffer.from(key, "hex"));
       if (result.changes !== 1) throw new Error("No such pending kit");
     },
+    ...outboundDatabase(directory),
     async close(): Promise<void> {
       await stop(server);
       await rm(directory, { recursive: true, force: true });

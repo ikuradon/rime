@@ -6,14 +6,31 @@ import { fakeCamera } from "../../lib/camera/fake-camera.ts";
 
 const mocks = vi.hoisted(() => ({
   connectOutbound: vi.fn<(uri: string, permissions: Permissions) => Promise<{ kind: string }>>(),
+  sharedOutbound: {
+    list: vi.fn<() => Promise<string[]>>(),
+    check: vi.fn<(client: string, manual?: boolean) => Promise<OutboundStatus>>(),
+    review: vi.fn<(client: string) => Promise<ReviewedConnection | undefined>>(),
+    connect:
+      vi.fn<
+        (uri: string, template: string, reviewed?: ReviewedConnection) => Promise<OutboundStatus>
+      >(),
+  },
 }));
-const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2 }));
+const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2, outbound: false }));
+
+vi.mock("../../lib/signer/outbound.ts", async (original) => ({
+  ...(await original()),
+  get sharedOutboundEnabled() {
+    return protocol.outbound;
+  },
+}));
 
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
     phase: "ready",
     account: {
       api: {
+        now: () => 200,
         get protocol() {
           return protocol.value;
         },
@@ -24,6 +41,7 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
 vi.mock("../../lib/ui/signer.ts", () => ({
   pageSigner: () => ({
     connectOutbound: mocks.connectOutbound,
+    sharedOutbound: mocks.sharedOutbound,
     createBunkerUri: vi.fn<() => Promise<string>>(),
   }),
 }));
@@ -35,6 +53,7 @@ vi.mock("../../lib/camera/scanner.ts", async (original) => ({
 
 import { decide, type Permissions } from "../../lib/policy/index.ts";
 import { parseUri } from "../../lib/signer/outbound.ts";
+import type { OutboundStatus, ReviewedConnection } from "../../lib/signer/outbound-results.ts";
 import { expandTemplate, templates } from "../../lib/signer/templates.ts";
 import { sleep } from "../../lib/ui/time.ts";
 
@@ -47,8 +66,63 @@ const legacyMethods = (call: number) => mocks.connectOutbound.mock.calls[call]?.
 
 beforeEach(() => {
   protocol.value = 1;
+  protocol.outbound = false;
+  mocks.sharedOutbound.list.mockResolvedValue([]);
   camera = fakeCamera();
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+});
+
+test.each([
+  ["paste", openByPaste],
+  ["scan", scan],
+])("an enabled v2 %s starts once after an explicit approval", async (_input, open) => {
+  protocol.value = 2;
+  protocol.outbound = true;
+  mocks.sharedOutbound.check.mockResolvedValue({ kind: "missing" });
+  mocks.sharedOutbound.connect.mockResolvedValue({ kind: "checking", deadline: 220 });
+  render(Page);
+  await open(uriFor("e"));
+  const approve = await screen.findByRole<HTMLButtonElement>("button", {
+    name: /^つなぐ（最小）/u,
+  });
+  await waitFor(() => {
+    expect(approve.disabled).toBe(false);
+  });
+  expect(mocks.sharedOutbound.connect).not.toHaveBeenCalled();
+  void fireEvent.click(approve);
+  void fireEvent.click(approve);
+  await screen.findByText(/接続の結果を確認中/u);
+  expect(mocks.sharedOutbound.connect).toHaveBeenCalledTimes(1);
+  expect(mocks.connectOutbound).not.toHaveBeenCalled();
+});
+
+test("an expired attempt needs an authenticated current state and another approval", async () => {
+  protocol.value = 2;
+  protocol.outbound = true;
+  mocks.sharedOutbound.check.mockResolvedValue({ kind: "unknown", deadline: 199 });
+  mocks.sharedOutbound.review.mockRejectedValueOnce(new Error("unavailable"));
+  const review: ReviewedConnection = {
+    state: "logged_out",
+    generation: 2,
+    client: "e".repeat(64),
+    operationId: "f".repeat(64),
+  };
+  mocks.sharedOutbound.review.mockResolvedValue(review);
+  mocks.sharedOutbound.connect.mockResolvedValue({ kind: "checking", deadline: 220 });
+  render(Page);
+  await openByPaste(uriFor("e"));
+  const check = await screen.findByRole("button", { name: "接続一覧から今の状態を確認" });
+  expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
+  await fireEvent.click(check);
+  expect(await screen.findByText("現在の接続状態を確認できません。")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
+  await fireEvent.click(check);
+  expect(await screen.findByText("接続一覧ではログアウト済みです。")).toBeTruthy();
+  expect(mocks.sharedOutbound.connect).not.toHaveBeenCalled();
+  await fireEvent.click(screen.getByRole("button", { name: /^新しい接続を承認/u }));
+  await waitFor(() => {
+    expect(mocks.sharedOutbound.connect).toHaveBeenCalledTimes(1);
+  });
 });
 
 afterEach(() => {

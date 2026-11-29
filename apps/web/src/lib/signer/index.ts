@@ -2,7 +2,7 @@
 import type { JobClaim, JobOutcome, PushMessage } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import type { Nip46Request, Permissions } from "../policy/index.ts";
-import type { DbSource, JobWriter } from "../storage/index.ts";
+import type { CurrentDeviceRef, DbSource, JobWriter } from "../storage/index.ts";
 import type { PermissionLog, RequestIdentity } from "../sync/index.ts";
 import { ask } from "./approval.ts";
 import { complete, withConversation, type ConversationContext } from "./conversation.ts";
@@ -19,6 +19,7 @@ import type { ApprovalDisplay } from "../sync/shared-types.ts";
 import { handleSharedJob } from "./shared-job.ts";
 import { notify, type StageNotifier } from "./stage.ts";
 import { connectOutbound } from "./outbound.ts";
+import { SharedOutbound } from "./outbound-results.ts";
 import { perform, type Answer } from "./methods.ts";
 import { activeSession, confirmsSession } from "./reconnect.ts";
 import {
@@ -41,6 +42,7 @@ export interface SignerOptions {
   userKey: string;
   signerKey: string;
   db: DbSource;
+  current?: CurrentDeviceRef;
   jobWriter?: JobWriter;
   wasm: SignerWasm;
   log: PermissionLog;
@@ -279,6 +281,11 @@ export class Signer {
   /** Starts an already user-approved, device-initiated connection. */
   connectOutbound(uri: string, permissions: Permissions): Promise<PushResult> {
     const { accountId, log } = this.options;
+    if (this.options.api.protocol !== 1) throw new ApiFailure("unavailable");
     return connectOutbound(this.methods, accountId, log, uri, permissions);
+  }
+
+  get sharedOutbound(): SharedOutbound {
+    return new SharedOutbound(this.methods, this.options.log, this.options.current);
   }
 }
