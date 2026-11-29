@@ -16,7 +16,7 @@
     type ClientSettings,
   } from "../../lib/ui/clients.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
-  import { revokeScope, setSignKind } from "../../lib/ui/client-permissions.ts";
+  import { revokeRange, revokeScope, setSignKind } from "../../lib/ui/client-permissions.ts";
   import {
     clientStatus,
     cryptoGrants,
@@ -25,6 +25,9 @@
     SHARED_GRANT_NOTE,
     SHARED_KIND_NOTE,
     type CryptoGrant,
+    kindShortName,
+    largeRanges,
+    type RangeSummary,
   } from "../../lib/ui/client-view.ts";
   import Icon from "../../lib/ui/components/Icon.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
@@ -56,7 +59,8 @@
   >();
   // 権限の欄を開いているアプリ、切断の確認を出しているアプリ。
   let open = $state<string>();
-  let confirming = $state<string>();
+  // 切断の確認は、開いた時点の行（サーバの行の世代とログ上の接続の位置）に固定する（5.6）。
+  let confirming = $state<ClientRow>();
   // 版 2 の解除で選ぶテンプレート（既定は最小）。
   let template = $state<PermissionTemplate>("minimal");
   let now = $state(0);
@@ -78,6 +82,7 @@
     try {
       rows = await listClients(current);
       now = current.api.now();
+      closeStaleConfirmation();
       for (const row of rows) {
         if (row.session?.state === "logged_out" || row.session?.state === "blocked")
           stopped.delete(row.client);
@@ -87,6 +92,24 @@
     } finally {
       loaded = true;
     }
+  }
+
+  /** 確認を開いたあとで、同じアプリの接続が変わっていたら（切断・再接続・block など）確認を閉じる。 */
+  function closeStaleConfirmation(): void {
+    const shown = confirming;
+    if (shown === undefined) return;
+    const latest = rows.find((row) => row.client === shown.client);
+    if (
+      latest?.session?.generation === shown.session?.generation &&
+      latest?.session?.state === shown.session?.state &&
+      latest?.connectionSeq === shown.connectionSeq &&
+      latest?.blocked === shown.blocked
+    )
+      return;
+    confirming = undefined;
+    notice = "";
+    error ||=
+      "このアプリの接続が変わったため、切断の確認を閉じました。一覧を確かめてから、もう一度操作してください。";
   }
 
   async function continueApprovals(current: ClientSettings): Promise<void> {
@@ -226,6 +249,13 @@
     );
   }
 
+  function revokeWholeRange(row: ClientRow, range: RangeSummary): void {
+    void run(
+      (current) => revokeRange(current, row, range),
+      `旧版の範囲 kind ${range.from}-${range.to} を取り消しました。`,
+    );
+  }
+
   function revokeGrant(row: ClientRow, grant: CryptoGrant): void {
     void run(
       (current) => revokeScope(current, row.client, { method: grant.method, peer: grant.peer }),
@@ -298,16 +328,16 @@
         {#if status.id === "connected"}
           {#if shared}
             <p class="kv">
-              <span class="kv-key">最後の利用</span>
+              <span class="kv-key">この端末で確認できた最後の利用</span>
               <span class="kv-val" data-testid="last-used">{lastUsedText(row, now)}</span>
             </p>
             <p class="kv">
               <span class="kv-key">確認なしで署名</span>
               <span class="kv-val">
-                {switches
-                  .filter((item) => item.on)
-                  .map((item) => kindName(item.kind))
-                  .join("、") || "なし（署名のたびに確認）"}
+                {[
+                  ...switches.filter((item) => item.on).map((item) => kindShortName(item.kind)),
+                  ...largeRanges(row).map(({ from, to }) => `旧版の範囲 kind ${from}-${to}`),
+                ].join("、") || "なし（署名のたびに確認）"}
               </span>
             </p>
           {:else if row.permissions !== undefined}
@@ -355,17 +385,19 @@
               editing = undefined;
             }}
           />
-        {:else if confirming === row.client}
+        {:else if confirming?.client === row.client}
+          {@const target = confirming}
           <div class="strong" role="group" aria-labelledby={`end-${row.client}`}>
             <p class="hd" id={`end-${row.client}`}>
               <Icon name="unlink" />このアプリを切断しますか？
             </p>
             <p>
-              署名が止まります。アプリにはログアウトを伝えます。つなぎ直すには、あらためて承認が必要です。
+              このアプリからの署名の依頼を止め、サーバの記録も切断にします。つなぎ直すには、あらためて承認が必要です。
             </p>
           </div>
           <div class="actions">
-            <button type="button" class="danger" disabled={busy} onclick={() => logout(row)}>
+            <!-- 確認を開いたときの行を渡す（更新で新しい接続に変わっていても、その接続は切らない）。 -->
+            <button type="button" class="danger" disabled={busy} onclick={() => logout(target)}>
               切断する
             </button>
             <button type="button" class="secondary" onclick={() => (confirming = undefined)}>
@@ -411,7 +443,7 @@
                   type="button"
                   class="danger"
                   disabled={busy}
-                  onclick={() => (confirming = row.client)}
+                  onclick={() => (confirming = $state.snapshot(row))}
                 >
                   切断
                 </button>
@@ -430,7 +462,7 @@
           </div>
         {/if}
 
-        {#if open === row.client && status.id === "connected" && editing === undefined && confirming !== row.client}
+        {#if open === row.client && status.id === "connected" && editing === undefined && confirming?.client !== row.client}
           <section class="perm-panel" id={`perm-${row.client}`} aria-label="このアプリの権限">
             <h3 class="section">確認なしで署名する種類</h3>
             <div class="list switches">
@@ -456,6 +488,26 @@
                 </label>
               {/each}
             </div>
+            {#each largeRanges(row) as range (`${range.from}-${range.to}`)}
+              <ul class="list" aria-label="旧版の大きな範囲">
+                <li>
+                  <span class="tx">
+                    <b>旧版の範囲 kind {range.from}-{range.to}</b>
+                    <span>
+                      上に出ていない通常の種類も、ほかに {range.hidden} 種類、確認なしで署名します。
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    class="secondary small"
+                    disabled={busy}
+                    onclick={() => revokeWholeRange(row, range)}
+                  >
+                    範囲をまとめて取り消す
+                  </button>
+                </li>
+              </ul>
+            {/each}
             {#if shared}
               <p class="muted small" data-testid="shared-note">{SHARED_KIND_NOTE}</p>
               <p class="muted small">{SHARED_GRANT_NOTE}</p>
@@ -464,7 +516,7 @@
                   旧版で許可した範囲: kind {formatKindRanges(
                     row.permissionsV2?.legacyKindRanges ?? [],
                   )}。
-                  範囲の中の通常の種類は確認なしで署名します。種類ごとに、上のスイッチで切れます。
+                  範囲の中の通常の種類は確認なしで署名します。上のスイッチで一つずつ切れます（大きな範囲は下でまとめて取り消せます）。
                 </p>
               {/if}
               <h3 class="section">「今後自動」にした個別の許可</h3>

@@ -1,4 +1,5 @@
 import { parseUri } from "../signer/outbound.ts";
+import { expandTemplate, type PermissionTemplate } from "../signer/templates.ts";
 import type { ClientMeta } from "./client-meta.ts";
 import type { Nip46Method, Permissions } from "../policy/index.ts";
 
@@ -134,4 +135,21 @@ export function readNostrConnect(uri: string): NostrConnectInfo | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * 従来の方式（版 1）で、テンプレートのカードを付与に写す。署名の kind はカードと同じ `expandTemplate` の結果を
+ * 一つずつの範囲にし、公開鍵を教えることは最小と同じく含める。これ以外（暗号など）は付与しない。
+ */
+export function templatePermissions(
+  template: PermissionTemplate,
+  requested: string | null,
+): Permissions {
+  const kinds = expandTemplate(template, requested).signKinds;
+  return kinds.length === 0
+    ? MINIMAL_PERMISSIONS
+    : {
+        methods: ["get_public_key", "sign_event"],
+        kinds: kinds.map((kind) => ({ from: kind, to: kind })),
+      };
 }

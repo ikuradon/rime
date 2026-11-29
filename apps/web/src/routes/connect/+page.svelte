@@ -3,18 +3,16 @@
   import { app } from "../../lib/ui/app.svelte.ts";
   import CopyBox from "../../lib/ui/components/CopyBox.svelte";
   import ConnectPreview from "../../lib/ui/components/ConnectPreview.svelte";
-  import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import QrScanner from "../../lib/ui/components/QrScanner.svelte";
   import TemplateChoice from "../../lib/ui/components/TemplateChoice.svelte";
   import { templateCards } from "../../lib/ui/confirm-view.ts";
   import { describeError } from "../../lib/ui/messages.ts";
   import {
-    MINIMAL_PERMISSIONS,
     readNostrConnect,
+    templatePermissions,
     type NostrConnectInfo,
   } from "../../lib/ui/permissions.ts";
   import { pageSigner } from "../../lib/ui/signer.ts";
-  import type { OutboundGrant } from "../../lib/signer/index.ts";
   import type { PermissionTemplate } from "../../lib/signer/templates.ts";
 
   let bunker = $state("");
@@ -27,8 +25,8 @@
   // `id` は確認ごとに変わり、権限の編集状態を確認の対象に結び付ける。
   let confirmed = $state<{ id: number; uri: string; info: NostrConnectInfo } | undefined>();
   let confirmations = 0;
-  // 共有（API 版 2）は、カードを選んでから「つなぐ」（付与は署名器が同じテンプレートを展開する）。
-  // 従来（版 1）は、今までどおりメソッドと kind の範囲を選ぶ。
+  // 従来（版 1）は、カードを選んでから「つなぐ」（付与はカードと同じ展開を、版 1 の権限に写したもの）。
+  // 共有（API 版 2）の QR・貼り付けでの接続はまだ使えない（L68: 接続元以外の端末の照合の設計が要る。I3b-2s）。
   const shared = $derived(app.account?.api.protocol === 2);
   let template = $state<PermissionTemplate>("minimal");
   const chosen = $derived(
@@ -95,16 +93,17 @@
     confirm(text, info);
   }
 
-  async function connect(grant: OutboundGrant): Promise<void> {
+  async function connect(): Promise<void> {
     const account = app.account;
     const target = confirmed;
-    if (account === undefined || target === undefined || busy) return;
+    if (account === undefined || target === undefined || busy || shared) return;
+    const permissions = templatePermissions(template, target.info.requestedRaw);
     // 承認は送信の開始時に消費する。失敗の後は改めて内容を確認してから承認する。
     confirmed = undefined;
     busy = true;
     error = "";
     try {
-      const result = await pageSigner(account).connectOutbound(target.uri, grant);
+      const result = await pageSigner(account).connectOutbound(target.uri, permissions);
       if (result.kind === "completed") {
         notice = "つながりました。クライアントの画面で確かめてください。";
         pasted = "";
@@ -150,56 +149,61 @@
 
     <section class="card">
       <h2>クライアントのコード（nostrconnect://）でつなぐ</h2>
-      <p class="muted">
-        クライアントが出した nostrconnect:// を貼り付けると、この端末から接続を始めます。
-      </p>
-      <label for="nc">nostrconnect://</label>
-      <textarea
-        id="nc"
-        bind:value={pasted}
-        oninput={() => {
-          confirmed = undefined;
-        }}
-        spellcheck="false"
-        rows="3"
-        disabled={scanning}
-        placeholder="nostrconnect://…"></textarea>
-      {#if scanning}
-        <QrScanner
-          onText={scanned}
-          pasteHint="下の欄にコードを貼り付けてください。"
-          onFailure={(message) => {
-            scanning = false;
-            error = message;
+      {#if shared}
+        <p class="notice" data-testid="outbound-unavailable">
+          この版では、QR・貼り付けでの接続はまだ使えません。アプリの「リモート署名器でログイン」に、上で作った
+          bunker URI を貼り付けてつないでください。
+        </p>
+      {:else}
+        <p class="muted">
+          クライアントが出した nostrconnect:// を貼り付けると、この端末から接続を始めます。
+        </p>
+        <label for="nc">nostrconnect://</label>
+        <textarea
+          id="nc"
+          bind:value={pasted}
+          oninput={() => {
+            confirmed = undefined;
           }}
-          onCancel={() => {
-            scanning = false;
-          }}
-        />
-      {/if}
-      <div class="actions">
-        <button type="button" class="secondary" onclick={startScan} disabled={busy || scanning}>
-          QR を読み取る
-        </button>
-        <button
-          type="button"
-          class="secondary"
-          onclick={inspect}
-          disabled={busy || scanning || pasted.trim() === ""}
-        >
-          内容を確かめる
-        </button>
-      </div>
-      {#if confirmed !== undefined}
-        {@const info = confirmed.info}
-        <ConnectPreview {info} legacy={!shared} />
-        {#if shared}
+          spellcheck="false"
+          rows="3"
+          disabled={scanning}
+          placeholder="nostrconnect://…"></textarea>
+        {#if scanning}
+          <QrScanner
+            onText={scanned}
+            pasteHint="下の欄にコードを貼り付けてください。"
+            onFailure={(message) => {
+              scanning = false;
+              error = message;
+            }}
+            onCancel={() => {
+              scanning = false;
+            }}
+          />
+        {/if}
+        <div class="actions">
+          <button type="button" class="secondary" onclick={startScan} disabled={busy || scanning}>
+            QR を読み取る
+          </button>
+          <button
+            type="button"
+            class="secondary"
+            onclick={inspect}
+            disabled={busy || scanning || pasted.trim() === ""}
+          >
+            内容を確かめる
+          </button>
+        </div>
+        {#if confirmed !== undefined}
+          {@const info = confirmed.info}
+          <ConnectPreview {info} />
           <!-- 読み取り・貼り付けだけでは接続しない。カードを選んでから「つなぐ」（5.5、オーナーの決定 3）。 -->
           {#key confirmed.id}
-            <TemplateChoice requested={info.requestedRaw} bind:template />
+            <TemplateChoice requested={info.requestedRaw} legacy bind:template />
           {/key}
           <div class="actions stack">
-            <button type="button" class="two" disabled={busy} onclick={() => connect({ template })}>
+            <button type="button" class="two" disabled={busy} onclick={connect}>
               <span>つなぐ（{chosen?.label}）</span>
               <small>{chosen?.grants}</small>
             </button>
@@ -214,16 +218,6 @@
               やめる
             </button>
           </div>
-        {:else}
-          <!-- 確認の対象が変わったら権限の編集状態を捨てて既定に戻す。 -->
-          {#key confirmed.id}
-            <PermissionEditor
-              initial={MINIMAL_PERMISSIONS}
-              submitLabel="承認してつなぐ"
-              {busy}
-              onsubmit={(permissions) => connect({ permissions })}
-            />
-          {/key}
         {/if}
       {/if}
     </section>

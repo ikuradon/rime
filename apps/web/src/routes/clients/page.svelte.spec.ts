@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
     >(),
   setSignKind: vi.fn<(s: unknown, row: unknown, kind: number, on: boolean) => Promise<void>>(),
   revokeScope: vi.fn<(s: unknown, c: string, scope: unknown) => Promise<void>>(),
+  revokeRange: vi.fn<(s: unknown, row: unknown, range: unknown) => Promise<void>>(),
 }));
 
 const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2 }));
@@ -42,6 +43,7 @@ vi.mock("../../lib/ui/clients.ts", () => mocks);
 vi.mock("../../lib/ui/client-permissions.ts", () => ({
   setSignKind: mocks.setSignKind,
   revokeScope: mocks.revokeScope,
+  revokeRange: mocks.revokeRange,
 }));
 
 const { default: Page } = await import("./+page.svelte");
@@ -305,7 +307,8 @@ test("shared (API 2): lists what is always confirmed and always denied, and expl
   expect(screen.queryByTestId("legacy-note")).toBeNull();
   const denied = screen.getByRole("list", { name: "常に拒否する種類の一覧" });
   expect(within(denied).getByText(/kind 24133/u)).toBeTruthy();
-  // 一覧の行: 最後の利用（履歴から）と、確認なしで署名する種類。
+  // 一覧の行: この端末で確認できた最後の利用（範囲を明記）と、確認なしで署名する種類。
+  expect(screen.getByText("この端末で確認できた最後の利用")).toBeTruthy();
   expect(screen.getByTestId("last-used").textContent).toMatch(/（署名 · リアクション）$/u);
   expect(open.getAttribute("aria-expanded")).toBe("false");
   await userEvent.setup().click(open);
@@ -448,7 +451,7 @@ test("legacy (API 1, the default): no always-confirm promise, the legacy rule is
     within(screen.getByRole("list", { name: "常に拒否する種類の一覧" })).getByText(/kind 24133/u),
   ).toBeTruthy();
   expect(screen.queryByTestId("shared-note")).toBeNull();
-  expect(screen.queryByText("最後の利用")).toBeNull();
+  expect(screen.queryByText(/最後の利用/u)).toBeNull();
   expect(screen.getByRole<HTMLInputElement>("switch", { name: /kind 1 /u }).checked).toBe(true);
   expect(screen.getByRole<HTMLInputElement>("switch", { name: /kind 6 /u }).checked).toBe(false);
   await user.click(screen.getByRole("switch", { name: /kind 1 /u }));
@@ -494,4 +497,125 @@ test("each state is named in words, and ended connections are kept apart", async
   expect(clientCard(key(3)).queryByRole("button", { name: "切断" })).toBeNull();
   expect(clientCard(key(2)).queryByRole("button", { name: "切断" })).toBeNull();
   expect(clientCard(key(6)).getByRole("button", { name: "切断を再試行する" })).toBeTruthy();
+});
+
+// ───── 切断の確認は、開いた時点の接続に固定する（5.6、R3） ─────
+
+test("the disconnect confirmation logs out the connection that was shown when it opened", async () => {
+  mocks.listClients.mockResolvedValue([{ ...row(false), connectionSeq: 7 }]);
+  mocks.logoutClient.mockResolvedValueOnce();
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "切断" }));
+  expect(screen.getByText(/このアプリからの署名の依頼を止め/u)).toBeTruthy();
+  // 同じ接続のまま一覧を取り直しても、確認は開いたまま。
+  await user.click(screen.getByRole("button", { name: "一覧を更新する" }));
+  await waitFor(() => {
+    expect(mocks.listClients).toHaveBeenCalledTimes(2);
+  });
+  await user.click(screen.getByRole("button", { name: "切断する" }));
+  await waitFor(() => {
+    expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
+  });
+  expect(mocks.logoutClient.mock.calls[0]?.[1]).toMatchObject({
+    client,
+    connectionSeq: 7,
+    session: { generation: 3, state: "known" },
+  });
+});
+
+test("a refresh that shows a different connection closes the disconnect confirmation", async () => {
+  mocks.listClients.mockResolvedValue([{ ...row(false), connectionSeq: 7 }]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "切断" }));
+  expect(screen.getByRole("button", { name: "切断する" })).toBeTruthy();
+  // 別の端末が切断して、同じアプリがつなぎ直した（新しい世代と接続の位置）。
+  mocks.listClients.mockResolvedValue([
+    { ...row(false), connectionSeq: 12, session: { generation: 5, state: "known" } },
+  ]);
+  await user.click(screen.getByRole("button", { name: "一覧を更新する" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("切断の確認を閉じました");
+  expect(screen.queryByRole("button", { name: "切断する" })).toBeNull();
+  expect(mocks.logoutClient).not.toHaveBeenCalled();
+  // 新しい接続を切るには、あらためて確認を開く。
+  await user.click(screen.getByRole("button", { name: "切断" }));
+  mocks.logoutClient.mockResolvedValueOnce();
+  await user.click(screen.getByRole("button", { name: "切断する" }));
+  await waitFor(() => {
+    expect(mocks.logoutClient.mock.calls[0]?.[1]).toMatchObject({
+      connectionSeq: 12,
+      session: { generation: 5 },
+    });
+  });
+});
+
+// ───── 旧版から持ち越した範囲の種類も、一覧に出して取り消せる（R4） ─────
+
+test("shared (API 2): kinds carried in a small legacy range get their own switch and are revoked one by one", async () => {
+  protocol.value = 2;
+  const carried = {
+    ...row(false),
+    permissionsV2: { signKinds: [], legacyKindRanges: [{ from: 15, to: 25 }], crypto: [] },
+  };
+  mocks.listClients.mockResolvedValue([carried]);
+  render(Page);
+  const user = userEvent.setup();
+  // 一覧の要約にも出る（実際に確認なしで署名される種類）。
+  expect(await screen.findByText(/未登録の種類 \(kind 19\)/u)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "権限" }));
+  const kind19 = screen.getByRole<HTMLInputElement>("switch", { name: /kind 19\)/u });
+  expect(kind19.checked).toBe(true);
+  // 範囲の中でも、版 2 で自動にならない種類（毎回確認など）は出さない。
+  expect(screen.getByRole<HTMLInputElement>("switch", { name: /kind 20 /u }).checked).toBe(true);
+  expect(screen.queryByRole("switch", { name: /kind 24242/u })).toBeNull();
+  await user.click(kind19);
+  await waitFor(() => {
+    expect(mocks.setSignKind).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ client }),
+      19,
+      false,
+    );
+  });
+});
+
+test("legacy (API 1): a kind the range allows (kind 3) is listed and can be switched off", async () => {
+  mocks.listClients.mockResolvedValue([
+    { ...row(false), permissions: { methods: ["sign_event"], kinds: [{ from: 1, to: 5 }] } },
+  ]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  const follow = screen.getByRole<HTMLInputElement>("switch", { name: /フォロー · kind 3/u });
+  expect(follow.checked).toBe(true);
+  await user.click(follow);
+  await waitFor(() => {
+    expect(mocks.setSignKind).toHaveBeenCalledWith(expect.anything(), expect.anything(), 3, false);
+  });
+});
+
+test("shared (API 2): a large legacy range is summarised and can be revoked as a whole", async () => {
+  protocol.value = 2;
+  const wide = {
+    ...row(false),
+    permissionsV2: { signKinds: [], legacyKindRanges: [{ from: 0, to: 65_535 }], crypto: [] },
+  };
+  mocks.listClients.mockResolvedValue([wide]);
+  render(Page);
+  const user = userEvent.setup();
+  expect(await screen.findByText(/旧版の範囲 kind 0-65535/u)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "権限" }));
+  const summary = screen.getByRole("list", { name: "旧版の大きな範囲" });
+  expect(within(summary).getByText(/ほかに \d+ 種類、確認なしで署名します/u)).toBeTruthy();
+  // 名前のある通常の種類だけを展開し、6 万の種類を一つずつ並べない。
+  expect(screen.getAllByRole("switch").length).toBeLessThan(40);
+  await user.click(within(summary).getByRole("button", { name: "範囲をまとめて取り消す" }));
+  await waitFor(() => {
+    expect(mocks.revokeRange).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ client }),
+      expect.objectContaining({ from: 0, to: 65_535 }),
+    );
+  });
 });

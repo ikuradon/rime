@@ -4,9 +4,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
 
-type Grant = { permissions: { methods: string[] } } | { template: string };
 const mocks = vi.hoisted(() => ({
-  connectOutbound: vi.fn<(uri: string, grant: Grant) => Promise<{ kind: string }>>(),
+  connectOutbound: vi.fn<(uri: string, permissions: Permissions) => Promise<{ kind: string }>>(),
 }));
 const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2 }));
 
@@ -34,8 +33,9 @@ vi.mock("../../lib/camera/scanner.ts", async (original) => ({
   browserDeps: () => camera.deps,
 }));
 
+import { decide, type Permissions } from "../../lib/policy/index.ts";
 import { parseUri } from "../../lib/signer/outbound.ts";
-import { expandTemplate } from "../../lib/signer/templates.ts";
+import { expandTemplate, templates } from "../../lib/signer/templates.ts";
 import { sleep } from "../../lib/ui/time.ts";
 
 const { default: Page } = await import("./+page.svelte");
@@ -43,10 +43,7 @@ const { default: Page } = await import("./+page.svelte");
 const uri = (key: string, name: string) =>
   `nostrconnect://${key.repeat(64)}?relay=wss%3A%2F%2Frelay.example&secret=s-${name}&name=${name}`;
 
-const legacyMethods = (call: number) => {
-  const grant = mocks.connectOutbound.mock.calls[call]?.[1];
-  return grant !== undefined && "permissions" in grant ? grant.permissions.methods : undefined;
-};
+const legacyMethods = (call: number) => mocks.connectOutbound.mock.calls[call]?.[1].methods;
 
 beforeEach(() => {
   protocol.value = 1;
@@ -72,10 +69,10 @@ test("editing the pasted code discards the confirmation so a different client ne
   await user.paste(uri("b", "Second"));
   // 差し替えたので、1 件目の表示と承認ボタンは消える。
   expect(screen.queryByText(/First/u)).toBeNull();
-  expect(screen.queryByRole("button", { name: "承認してつなぐ" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
   await user.click(screen.getByRole("button", { name: "内容を確かめる" }));
   expect(await screen.findByText(/Second/u)).toBeTruthy();
-  await user.click(screen.getByRole("button", { name: "承認してつなぐ" }));
+  await user.click(screen.getByRole("button", { name: /^つなぐ（最小）/u }));
   await waitFor(() => {
     expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
   });
@@ -150,7 +147,7 @@ test("a QR for another purpose is refused, the camera stops and the text is not 
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("接続用の QR コード");
   expect(document.body.textContent).not.toContain("not-a-connect-code");
-  expect(screen.queryByRole("button", { name: "承認してつなぐ" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
   expect(camera.allStopped()).toBe(true);
 });
 
@@ -172,7 +169,7 @@ test("a double detection and a double tap start one outbound only after approval
   render(Page);
   await scan(text);
   camera.workers[0]?.detect(text);
-  const approve = await screen.findByRole("button", { name: "承認してつなぐ" });
+  const approve = await screen.findByRole("button", { name: /^つなぐ（最小）/u });
   expect(mocks.connectOutbound).not.toHaveBeenCalled();
   await fireEvent.click(approve);
   await fireEvent.click(approve);
@@ -205,13 +202,16 @@ test("a scan after a pasted confirmation resets the permission choice to the def
   await user.click(screen.getByLabelText("nostrconnect://"));
   await user.paste(uriFor("a"));
   await user.click(screen.getByRole("button", { name: "内容を確かめる" }));
-  const box = await screen.findByLabelText("イベントに署名する");
-  await user.click(box);
-  expect(screen.getByLabelText<HTMLInputElement>("イベントに署名する").checked).toBe(true);
+  await user.click(await screen.findByRole("radio", { name: /^基本/u }));
+  expect(screen.getByRole<HTMLInputElement>("radio", { name: /^基本/u }).checked).toBe(true);
   await scan(uriFor("b"));
   await screen.findByText(/Appb/u);
-  expect(screen.getByLabelText<HTMLInputElement>("イベントに署名する").checked).toBe(false);
-  await user.click(screen.getByRole("button", { name: "承認してつなぐ" }));
+  expect(screen.getAllByRole<HTMLInputElement>("radio").map((radio) => radio.checked)).toEqual([
+    true,
+    false,
+    false,
+  ]);
+  await user.click(screen.getByRole("button", { name: /^つなぐ（最小）/u }));
   await waitFor(() => {
     expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
   });
@@ -249,17 +249,17 @@ describe.each([
       arrange();
       render(Page);
       await open(uriFor("f"));
-      const approve = await screen.findByRole("button", { name: "承認してつなぐ" });
+      const approve = await screen.findByRole("button", { name: /^つなぐ（最小）/u });
       void fireEvent.click(approve);
       void fireEvent.click(approve);
       await screen.findByRole("alert");
       void fireEvent.click(approve);
       expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
       // 承認は消費済み。確かめ直すまで承認のボタンは出ない。
-      expect(screen.queryByRole("button", { name: "承認してつなぐ" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /^つなぐ（最小）/u })).toBeNull();
       const user = userEvent.setup();
       await user.click(screen.getByRole("button", { name: "内容を確かめる" }));
-      await user.click(await screen.findByRole("button", { name: "承認してつなぐ" }));
+      await user.click(await screen.findByRole("button", { name: /^つなぐ（最小）/u }));
       await waitFor(() => {
         expect(mocks.connectOutbound).toHaveBeenCalledTimes(2);
       });
@@ -267,7 +267,7 @@ describe.each([
   );
 });
 
-// ───── 共有（API 版 2）: カードを選んでから「つなぐ」 ─────
+// ───── カードを選んでから「つなぐ」（従来の方式。付与はカードと同じ展開） ─────
 
 const withPerms = (key: string, perms?: string) =>
   `${uriFor(key)}${perms === undefined ? "" : `&perms=${encodeURIComponent(perms)}`}`;
@@ -277,6 +277,11 @@ const kindsIn = (text: string | null | undefined) =>
   [...(text ?? "").matchAll(/kind ([0-9、]+)）/gu)].flatMap((match) =>
     (match[1] ?? "").split("、").map(Number),
   );
+const signEvent = (kind: number) => ({
+  id: `k${kind}`,
+  method: "sign_event" as const,
+  event: { kind, created_at: 1, tags: [], content: "", pubkey: "" },
+});
 
 test.each([
   ["no declaration (the whole template)", undefined],
@@ -286,9 +291,14 @@ test.each([
     "sign_event:1,sign_event:6,sign_event:7,sign_event:16,sign_event:20,sign_event:21,sign_event:22,sign_event:1063,sign_event:1111,sign_event:30023",
   ],
   ["an empty-intersection declaration", "sign_event:0,sign_event:3,nip04_encrypt"],
-])("shared (API 2) %s: what the cards show is what the signer expands", async (_name, perms) => {
-  protocol.value = 2;
-  mocks.connectOutbound.mockResolvedValue({ kind: "completed" });
+])("%s: what the cards show is exactly what the legacy grant allows", async (_name, perms) => {
+  let granted: Permissions = { methods: [], kinds: [] };
+  let sent = "";
+  mocks.connectOutbound.mockImplementation((target, permissions) => {
+    sent = target;
+    granted = permissions;
+    return Promise.resolve({ kind: "completed" });
+  });
   render(Page);
   const text = withPerms("a", perms);
   await openByPaste(text);
@@ -297,8 +307,8 @@ test.each([
   expect(mocks.connectOutbound).not.toHaveBeenCalled();
   const radios = screen.getAllByRole<HTMLInputElement>("radio");
   expect(radios.map((radio) => radio.checked)).toEqual([true, false, false]);
-  expect(screen.queryByLabelText("イベントに署名する")).toBeNull();
-  // 署名器が付与に使う原文（parseUri）で展開した kind と、カードの表示が一致する。
+  expect(screen.getByTestId("legacy-template-note").textContent).toContain("断ります");
+  // 署名器と同じ原文（parseUri）で展開した kind と、カードの表示が一致する。
   const raw = parseUri(text).requestedPermissions;
   const shown = grantsShown();
   for (const [index, id] of (["minimal", "basic", "broad"] as const).entries())
@@ -306,17 +316,27 @@ test.each([
   const user = userEvent.setup();
   await user.click(screen.getByRole("radio", { name: /^広め/u }));
   const connect = await screen.findByRole("button", { name: /^つなぐ（広め）/u });
-  expect(kindsIn(connect.textContent)).toEqual(expandTemplate("broad", raw).signKinds);
+  const kinds = kindsIn(connect.textContent);
+  expect(kinds).toEqual(expandTemplate("broad", raw).signKinds);
   await user.click(connect);
   await waitFor(() => {
     expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
   });
-  expect(mocks.connectOutbound.mock.calls[0]).toEqual([text, { template: "broad" }]);
+  expect(sent).toBe(text);
+  // 付与（版 1 の権限）で確認なしに許されるのは、カードの kind だけ。
+  const client = { connected: true, blocked: false, permissions: granted };
+  const allowed = [...templates.broad, 0, 3, 5, 9734, 30078].filter(
+    (kind) => decide(client, signEvent(kind)).kind === "allow",
+  );
+  expect(allowed.toSorted((a, b) => a - b)).toEqual(kinds);
+  expect(decide(client, { id: "pk", method: "get_public_key" }).kind).toBe("allow");
+  expect(
+    decide(client, { id: "c", method: "nip44_decrypt", peer: "aa", ciphertext: "x" }).kind,
+  ).toBe("deny");
   await screen.findByText(/つながりました/u);
 });
 
-test("shared (API 2): an undeclared app is described plainly, not as 申告なし", async () => {
-  protocol.value = 2;
+test("an undeclared app is described plainly, not as 申告なし", async () => {
   render(Page);
   await openByPaste(withPerms("a"));
   const note = await screen.findByTestId("no-claims");
@@ -324,35 +344,27 @@ test("shared (API 2): an undeclared app is described plainly, not as 申告な�
   expect(document.body.textContent).not.toMatch(/申告なし/u);
 });
 
-test("shared (API 2): a new confirmation (scan after paste) resets the card to minimal, and やめる discards it", async () => {
-  protocol.value = 2;
-  mocks.connectOutbound.mockResolvedValue({ kind: "completed" });
+test("やめる discards the confirmation without connecting", async () => {
   render(Page);
   const user = userEvent.setup();
   await openByPaste(withPerms("a"));
-  await user.click(await screen.findByRole("radio", { name: /^基本/u }));
-  expect(await screen.findByRole("button", { name: /^つなぐ（基本）/u })).toBeTruthy();
-  await scan(withPerms("b"));
-  await screen.findByText(/Appb/u);
-  expect(screen.getAllByRole<HTMLInputElement>("radio").map((radio) => radio.checked)).toEqual([
-    true,
-    false,
-    false,
-  ]);
-  await user.click(screen.getByRole("button", { name: "やめる" }));
+  await user.click(await screen.findByRole("button", { name: "やめる" }));
   expect(screen.queryByRole("button", { name: /^つなぐ/u })).toBeNull();
   expect(mocks.connectOutbound).not.toHaveBeenCalled();
 });
 
-test("shared (API 2): a double tap starts one outbound, and a retry needs a new confirmation", async () => {
+// ───── 共有（API 版 2）: QR・貼り付けでの接続はまだ使えない（L68、I3b-2s） ─────
+
+test("shared (API 2): no outbound connect is offered; the bunker URI is suggested instead", () => {
   protocol.value = 2;
-  mocks.connectOutbound.mockResolvedValue({ kind: "released" });
   render(Page);
-  await openByPaste(withPerms("f"));
-  const connect = await screen.findByRole("button", { name: /^つなぐ（最小）/u });
-  void fireEvent.click(connect);
-  void fireEvent.click(connect);
-  await screen.findByRole("alert");
-  expect(mocks.connectOutbound).toHaveBeenCalledTimes(1);
+  const note = screen.getByTestId("outbound-unavailable");
+  expect(note.textContent).toContain("この版では、QR・貼り付けでの接続はまだ使えません");
+  expect(note.textContent).toContain("bunker URI");
+  expect(screen.queryByLabelText("nostrconnect://")).toBeNull();
+  expect(screen.queryByRole("button", { name: "QR を読み取る" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "内容を確かめる" })).toBeNull();
   expect(screen.queryByRole("button", { name: /^つなぐ/u })).toBeNull();
+  expect(screen.getByRole("button", { name: "bunker URI を作る" })).toBeTruthy();
+  expect(mocks.connectOutbound).not.toHaveBeenCalled();
 });

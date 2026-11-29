@@ -70,14 +70,35 @@ function canonical(grant: Permissions | PermissionsV2): string {
   });
 }
 
-/** 追記する時点の最新ログで、このアプリの権限が画面に出した集合のままか。 */
-export function unchangedSince(
+/** 画面に出した時点の、このアプリの権限と、ログ上の接続の位置（5.6 の接続の識別）。 */
+export interface ShownGrant {
+  permissions: Permissions | PermissionsV2;
+  connectionSeq: number;
+}
+
+/** 最新のログで、このアプリの（確定済みの）権限が `permissions` と同じか。接続・block も見る。 */
+export function grantedNow(
   snapshot: PermissionSnapshot,
   client: string,
-  shown: Permissions | PermissionsV2,
+  permissions: Permissions | PermissionsV2,
 ): boolean {
   const row = snapshot.clients.get(client);
   if (row === undefined || row.blocked || !row.connected) return false;
-  const latest = isV2(shown) ? snapshot.permissionsV2?.(client) : row.permissions;
-  return latest !== undefined && canonical(latest) === canonical(shown);
+  const latest = isV2(permissions) ? snapshot.permissionsV2?.(client) : row.permissions;
+  return latest !== undefined && canonical(latest) === canonical(permissions);
+}
+
+/**
+ * 追記する時点の最新ログで、このアプリの権限と接続が、画面に出したときのままか。
+ * 別のタブ・端末の取り消し（revoke_scope）や、先に確定した別の承認し直しは、サーバの世代に現れないため、ここで見る。
+ */
+export function unchangedSince(
+  snapshot: PermissionSnapshot,
+  client: string,
+  shown: ShownGrant,
+): boolean {
+  return (
+    grantedNow(snapshot, client, shown.permissions) &&
+    (snapshot.connectionSeq?.(client) ?? 0) === shown.connectionSeq
+  );
 }

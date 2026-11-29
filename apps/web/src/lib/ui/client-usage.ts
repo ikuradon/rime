@@ -1,4 +1,4 @@
-import type { PermissionSnapshot } from "../sync/index.ts";
+import type { ConfirmedHistory } from "../sync/shared-types.ts";
 
 /** 「最後に使った日時」（5.6）。この端末が照合した履歴の中で、成功した新規の署名・暗号の最大時刻と、そのメソッド。 */
 export interface LastUsed {
@@ -7,15 +7,29 @@ export interface LastUsed {
   eventKind?: number;
 }
 
-/** 接続・再公開・拒否・失敗を除く。履歴の表示期間より前の利用はまだ持ち越さない（記録なし）。 */
-export function lastUsedOf(snapshot: PermissionSnapshot): Map<string, LastUsed> {
+/** 数える操作（5.6: 署名・暗号化・復号）。connect・ping・get_public_key・switch_relays などの制御は数えない。 */
+const USES = new Set([
+  "sign_event",
+  "nip44_encrypt",
+  "nip44_decrypt",
+  "nip04_encrypt",
+  "nip04_decrypt",
+]);
+
+/**
+ * この端末の検証済みの履歴（`shared.history`）で確認できた範囲だけ。再公開・拒否・失敗を除く。
+ * まだ候補のまま（outcome と照合していない）の操作と、履歴の表示期間より前の利用は数えない（画面に注記する）。
+ */
+export function lastUsedOf(
+  history: ReadonlyMap<string, ConfirmedHistory> | undefined,
+): Map<string, LastUsed> {
   const last = new Map<string, LastUsed>();
-  for (const { record: entry, occurredAt } of snapshot.shared?.history.values() ?? []) {
+  for (const { record: entry, occurredAt } of history?.values() ?? []) {
     if (
       entry.kind !== "job_history" ||
       entry.result !== "ok" ||
       entry.mode === "replay" ||
-      entry.display.method === "connect"
+      !USES.has(entry.display.method)
     )
       continue;
     const previous = last.get(entry.client);

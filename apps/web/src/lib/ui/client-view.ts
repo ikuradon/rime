@@ -1,12 +1,12 @@
 import { alwaysConfirm, scopedOrConditional } from "../signer/sign-rules.ts";
-import { templates } from "../signer/templates.ts";
+import { knownKinds, templates } from "../signer/templates.ts";
 import { isCryptoMethod } from "../sync/shared-wire.ts";
 import type { CryptoMethod } from "../sync/types.ts";
 import { whenText } from "./audit-text.ts";
 import { shortKey } from "./client-meta.ts";
 import type { ClientRow } from "./clients.ts";
 import { coversKind } from "./kind-grants.ts";
-import { kindLabel, kindName } from "./kinds.ts";
+import { KIND_NAMES, kindLabel, kindName } from "./kinds.ts";
 
 /**
  * 接続アプリの一覧の表示（表示だけ）。状態の判断・付与は `clients.ts` と署名器が行い、ここでは変えない。
@@ -114,25 +114,75 @@ export function ordinaryKind(kind: number): boolean {
   return !alwaysConfirm.has(kind) && !scopedOrConditional.has(kind) && kind !== 24133;
 }
 
+/** これより大きい旧版の範囲は、一つずつには展開しない（名前のある種類だけ出し、範囲はまとめて示す）。 */
+export const EXPAND_LIMIT = 32;
+
+type KindRange = { from: number; to: number };
+
+/** この版の判断で、範囲の中で実際に確認なしで署名される種類か（版 2 は通常の種類だけ、版 1 は 24133 以外）。 */
+function autoInRange(v2: boolean): (kind: number) => boolean {
+  return v2 ? ordinaryKind : (kind) => kind !== 24133;
+}
+
+/** 旧版（版 1）の範囲。版 2 は持ち越した `legacyKindRanges`、版 1 は「イベントに署名する」の範囲。 */
+function rangesOf(row: ClientRow): readonly KindRange[] {
+  if (row.permissionsV2 !== undefined) return row.permissionsV2.legacyKindRanges ?? [];
+  return row.permissions?.methods.includes("sign_event") === true ? row.permissions.kinds : [];
+}
+
+/** 小さな範囲は全部、大きな範囲は名前のある種類だけを、実際に確認なしで署名される種類として展開する。 */
+function expandRanges(ranges: readonly KindRange[], auto: (kind: number) => boolean): number[] {
+  const named = [...knownKinds, ...Object.keys(KIND_NAMES).map(Number)];
+  return ranges.flatMap(({ from, to }) =>
+    to - from + 1 <= EXPAND_LIMIT
+      ? Array.from({ length: to - from + 1 }, (_, index) => from + index).filter((kind) =>
+          auto(kind),
+        )
+      : named.filter((kind) => from <= kind && kind <= to && auto(kind)),
+  );
+}
+
 /**
- * 「確認なしで署名する種類」のスイッチ。テンプレート（広め）の種類に、すでに許可している通常の種類を足す。
- * 版 2 は個別の kind と旧版の範囲、版 1 は「イベントに署名する」と範囲から ON・OFF を出す（判断と同じ条件）。
+ * 「確認なしで署名する種類」のスイッチ。テンプレート（広め）の種類に、すでに許可している通常の種類と、
+ * 旧版から持ち越した範囲の中で実際に確認なしで署名される種類を足す（R4）。判断と同じ条件で ON・OFF を出す。
  */
 export function kindSwitches(row: ClientRow): KindSwitch[] {
   const v2 = row.permissionsV2;
-  const signs = row.permissions?.methods.includes("sign_event") === true;
+  const auto = autoInRange(v2 !== undefined);
+  const ranges = rangesOf(row);
   const on = (kind: number): boolean =>
-    v2 === undefined
-      ? signs && coversKind(row.permissions?.kinds ?? [], kind)
-      : v2.signKinds.includes(kind) || coversKind(v2.legacyKindRanges ?? [], kind);
-  const extra = (v2?.signKinds ?? []).filter(
-    (kind) => ordinaryKind(kind) && !(templates.broad as readonly number[]).includes(kind),
+    (v2?.signKinds.includes(kind) === true && ordinaryKind(kind)) ||
+    (coversKind(ranges, kind) && auto(kind));
+  const broad: readonly number[] = templates.broad;
+  const extra = new Set(
+    [
+      ...(v2?.signKinds ?? []).filter((kind) => ordinaryKind(kind)),
+      ...expandRanges(ranges, auto),
+    ].filter((kind) => !broad.includes(kind)),
   );
-  return [...templates.broad, ...extra.toSorted((a, b) => a - b)].map((kind) => ({
+  return [...broad, ...[...extra].toSorted((a, b) => a - b)].map((kind) => ({
     kind,
     label: kindLabel(kind),
     on: on(kind),
   }));
+}
+
+export interface RangeSummary extends KindRange {
+  /** 範囲の中で確認なしで署名される種類のうち、スイッチに出していない数。 */
+  hidden: number;
+}
+
+/** 一つずつには展開しない大きな旧版の範囲（まとめて示し、まとめて取り消せるようにする）。 */
+export function largeRanges(row: ClientRow): RangeSummary[] {
+  const auto = autoInRange(row.permissionsV2 !== undefined);
+  return rangesOf(row)
+    .filter(({ from, to }) => to - from + 1 > EXPAND_LIMIT)
+    .map(({ from, to }) => {
+      let autoCount = 0;
+      for (let kind = from; kind <= to; kind += 1) if (auto(kind)) autoCount += 1;
+      const shown = expandRanges([{ from, to }], auto).length;
+      return { from, to, hidden: autoCount - shown };
+    });
 }
 
 export interface CryptoGrant {
@@ -166,8 +216,13 @@ export function cryptoGrants(row: ClientRow, userKey: string): CryptoGrant[] {
 
 /** 版 2 の注意（G1 を含む）。範囲や許可に入れても自動にならない種類を、判断の表と同じ内容で伝える。 */
 export const SHARED_KIND_NOTE =
-  "オフの種類は、署名のたびに確認します。ほかの種類（未登録の種類など）も確認です。Relay 認証・HTTP 認証・Zap の依頼・アプリのデータ（kind 22242・27235・9734・30078）は、旧版の範囲に入っていても自動では署名せず、確認します。Blossom（kind 24242）は、許可に関係なく短期の取得・保存・一覧だけを自動にし、それ以外は確認します。";
+  "オフの種類と、ここに出ていない種類は、署名のたびに確認します（ただし、下に出ている旧版の大きな範囲の中の通常の種類は、確認なしで署名します）。Relay 認証・HTTP 認証・Zap の依頼・アプリのデータ（kind 22242・27235・9734・30078）は、旧版の範囲に入っていても自動では署名せず、確認します。Blossom（kind 24242）は、許可に関係なく短期の取得・保存・一覧だけを自動にし、それ以外は確認します。";
 
 /** 版 2 のスイッチを入れるときの説明（承認し直すこと、残るもの）。 */
 export const SHARED_GRANT_NOTE =
   "スイッチを入れると、このアプリの接続を承認し直します（相手ごとの暗号の許可と、旧版の範囲はそのまま残ります）。切るのは、その種類の取り消しだけで、すぐに効きます。";
+
+/** 一覧の要約に出す短い名前（未登録の種類は kind の番号つき）。 */
+export function kindShortName(kind: number): string {
+  return knownKinds.has(kind) ? kindName(kind) : kindLabel(kind);
+}

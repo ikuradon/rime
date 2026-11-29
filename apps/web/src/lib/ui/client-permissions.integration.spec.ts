@@ -1,12 +1,25 @@
-/* oxlint-disable eslint/max-lines-per-function -- each case walks a real server through display, save and decision */
+/* oxlint-disable eslint/max-lines-per-function, eslint/max-lines, import/max-dependencies -- each case walks a real server through display, save and decision */
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
-import { available, launchDeviceServer } from "../account/integration-support.ts";
+import {
+  available,
+  launchDeviceServer,
+  requestUrl,
+  type DeviceServer,
+} from "../account/integration-support.ts";
+import { ApiClient } from "../api/index.ts";
 import { decide, type Nip46Request } from "../policy/index.ts";
 import { sharedProposal } from "../signer/shared-proposal.ts";
 import { expandTemplate } from "../signer/templates.ts";
 import { snapshotOf } from "./client-settings.ts";
-import { revokeScope, setSignKind } from "./client-permissions.ts";
-import { approveClient, listClients, restrictClient, type ClientSettings } from "./clients.ts";
+import { revokeRange, revokeScope, setSignKind } from "./client-permissions.ts";
+import { kindSwitches, largeRanges } from "./client-view.ts";
+import {
+  approveClient,
+  listClients,
+  loadPending,
+  restrictClient,
+  type ClientSettings,
+} from "./clients.ts";
 import { connected } from "./clients-logout-test-support.ts";
 import { required, stubStorage } from "./flow-support.ts";
 
@@ -21,6 +34,29 @@ const peer = "12".repeat(32);
 /** 画面に出した行の世代（行がまだ無ければ 0。設定の新規作成と同じ）。 */
 const generation = (row: { session?: { generation: number } | undefined }): number =>
   row.session?.generation ?? 0;
+
+/** StartSessionRequest（仮の記録のあと、確定の前）が届く直前に、別のタブの操作を一度だけ挟む設定。 */
+function beforeStartSession(
+  settings: ClientSettings,
+  server: DeviceServer,
+  between: () => Promise<void>,
+): ClientSettings {
+  let pending: (() => Promise<void>) | undefined = between;
+  const api = new ApiClient(
+    settings.api.origin,
+    settings.api.signer,
+    async (input, options) => {
+      const path = new URL(requestUrl(input)).pathname;
+      const run = path === "/v1/sessions" && options?.method === "POST" ? pending : undefined;
+      pending = undefined;
+      await run?.();
+      return server.forward(input, options);
+    },
+    server.address,
+    settings.api.protocol,
+  );
+  return { ...settings, api };
+}
 
 async function rowOf(settings: ClientSettings, client: string) {
   return required(
@@ -85,7 +121,10 @@ test.skipIf(!available)(
         "reauthorize",
         { signKinds: [1, 6], crypto: [{ method: "nip44_encrypt", peer }] },
         generation(row),
-        row.permissionsV2,
+        {
+          permissions: required(row.permissionsV2, "v2 permissions"),
+          connectionSeq: row.connectionSeq,
+        },
       );
       row = await rowOf(settings, client);
       expect(await decision(settings, client, encrypt)).toBe("allow");
@@ -193,7 +232,7 @@ test.skipIf(!available)(
         "reauthorize",
         { methods: ["get_public_key", "sign_event"], kinds: [{ from: 1, to: 10 }] },
         generation(row),
-        row.permissions,
+        { permissions: required(row.permissions, "permissions"), connectionSeq: row.connectionSeq },
       );
       row = await rowOf(settings, client);
       await setSignKind(settings, row, 3, false);
@@ -220,4 +259,133 @@ test.skipIf(!available)(
     }
   },
   90_000,
+);
+
+test.skipIf(!available)(
+  "shared (API 2): a revoke after the provisional record and before the confirmation cancels the ON with conflict",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      const shown = await rowOf(settings, client);
+      // ON の仮の記録のあと、確定の前に、別のタブが kind 1 を取り消す。
+      const racing = beforeStartSession(settings, server, () =>
+        revokeScope(settings, client, { signKind: 1 }),
+      );
+      await expect(setSignKind(racing, shown, 6, true)).rejects.toMatchObject({
+        code: "conflict",
+      });
+      // 仮の記録は取り消され、保留も残らない。取り消しは保たれ、ON は効かない。
+      const snapshot = await snapshotOf(settings.log);
+      expect([...snapshot.pending.values()].map(({ record }) => record.kind)).not.toContain(
+        "approve_session",
+      );
+      expect(loadPending(settings)).toEqual([]);
+      expect(snapshot.permissionsV2?.(client)).toEqual({ signKinds: [], crypto: [] });
+      expect(await decision(settings, client, sign(1))).toBe("ask");
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      expect((await rowOf(settings, client)).connected).toBe(true);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "shared (API 2): of two ONs shown from the same list, the one confirmed later fails with conflict instead of dropping the other",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      const shown = await rowOf(settings, client);
+      // タブ A（kind 6）の仮の記録のあと、確定の前に、同じ一覧を見ていたタブ B（kind 7）が最後まで進む。
+      const tabA = beforeStartSession(settings, server, () =>
+        setSignKind(settings, shown, 7, true),
+      );
+      await expect(setSignKind(tabA, shown, 6, true)).rejects.toMatchObject({ code: "conflict" });
+      const row = await rowOf(settings, client);
+      // B の kind 7 は残り、A の古い集合（{1, 6}）で上書きされない。A の保留も残らない。
+      expect(row.permissionsV2).toEqual({ signKinds: [1, 7], crypto: [] });
+      expect(await decision(settings, client, sign(7))).toBe("allow");
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      expect(loadPending(settings)).toEqual([]);
+      const snapshot = await snapshotOf(settings.log);
+      expect([...snapshot.pending.values()].map(({ record }) => record.kind)).not.toContain(
+        "approve_session",
+      );
+      // 取り直した一覧からなら、A の ON も保存できる。
+      await setSignKind(settings, row, 6, true);
+      expect((await rowOf(settings, client)).permissionsV2).toEqual({
+        signKinds: [1, 6, 7],
+        crypto: [],
+      });
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "shared (API 2): kinds carried in legacy ranges are listed and revoked from the list, one by one or a large range at once",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      let row = await rowOf(settings, client);
+      // 旧版（版 1）から持ち越した範囲（小さい範囲と大きな範囲）。
+      await approveClient(
+        settings,
+        client,
+        "reauthorize",
+        {
+          signKinds: [1],
+          legacyKindRanges: [
+            { from: 15, to: 25 },
+            { from: 40_000, to: 50_000 },
+          ],
+          crypto: [],
+        },
+        generation(row),
+        { permissions: required(row.permissionsV2, "v2"), connectionSeq: row.connectionSeq },
+      );
+      row = await rowOf(settings, client);
+      expect(await decision(settings, client, sign(19))).toBe("allow");
+      expect(await decision(settings, client, sign(45_000))).toBe("allow");
+      // 一覧のスイッチ（画面と同じ組み立て）から kind 19 を切る。
+      const kind19 = required(
+        kindSwitches(row).find((item) => item.kind === 19),
+        "switch for kind 19",
+      );
+      expect(kind19.on).toBe(true);
+      await setSignKind(settings, row, kind19.kind, false);
+      row = await rowOf(settings, client);
+      expect(row.permissionsV2?.legacyKindRanges).toEqual([
+        { from: 15, to: 18 },
+        { from: 20, to: 25 },
+        { from: 40_000, to: 50_000 },
+      ]);
+      expect(await decision(settings, client, sign(19))).toBe("ask");
+      expect(await decision(settings, client, sign(20))).toBe("allow");
+      // 大きな範囲は、一覧の要約からまとめて取り消す。ほかの許可は残る。
+      const [wide] = largeRanges(row);
+      await revokeRange(settings, row, required(wide, "large range"));
+      row = await rowOf(settings, client);
+      expect(row.permissionsV2).toEqual({
+        signKinds: [1],
+        legacyKindRanges: [
+          { from: 15, to: 18 },
+          { from: 20, to: 25 },
+        ],
+        crypto: [],
+      });
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+      expect(await decision(settings, client, sign(20))).toBe("allow");
+      expect(await decision(settings, client, sign(1))).toBe("allow");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
 );

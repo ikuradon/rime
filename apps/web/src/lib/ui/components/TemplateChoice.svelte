@@ -13,12 +13,15 @@
     requested,
     template = $bindable(),
     showClaims = true,
+    legacy = false,
   }: {
     /** アプリの申告（`perms`）。無ければ null。 */
     requested: string | null | undefined;
     template: PermissionTemplate;
     /** 「アプリが求めた操作」の欄を出すか。 */
     showClaims?: boolean;
+    /** 従来の方式（版 1）。選んだ種類のほかは確認ではなく拒否になるので、説明を変える。 */
+    legacy?: boolean;
   } = $props();
 
   const claims = $derived(parsePermissionClaims(requested ?? null));
@@ -52,8 +55,13 @@
         <li>
           <span class="ic"><Icon name="key" /></span>
           <span class="tx">
-            <b>{METHOD_LABELS[method]}（初回確認）</b>
-            <span>初めて使うときに、あらためて確認します</span>
+            {#if legacy}
+              <b>{METHOD_LABELS[method]}（許可しません）</b>
+              <span>従来の方式では、テンプレートで選んだ署名のほかは断ります</span>
+            {:else}
+              <b>{METHOD_LABELS[method]}（初回確認）</b>
+              <span>初めて使うときに、あらためて確認します</span>
+            {/if}
           </span>
         </li>
       {/each}
@@ -80,8 +88,16 @@
     </label>
   {/each}
 </fieldset>
-<p class="muted small">
-  どのテンプレートでも、プロフィール・フォロー・削除・Relay 一覧・ウォレットなどは<strong>
-    毎回確認
-  </strong>します。許可は、あとから「アプリ」で変えられます。
-</p>
+{#if legacy}
+  <p class="muted small" data-testid="legacy-template-note">
+    従来の方式（版 1）です。選んだテンプレートの種類だけを確認なしで署名し、ほかの種類は<strong>
+      断ります
+    </strong>。許可は、あとから「アプリ」で変えられます。
+  </p>
+{:else}
+  <p class="muted small">
+    どのテンプレートでも、プロフィール・フォロー・削除・Relay 一覧・ウォレットなどは<strong>
+      毎回確認
+    </strong>します。許可は、あとから「アプリ」で変えられます。
+  </p>
+{/if}

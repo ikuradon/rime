@@ -17,7 +17,7 @@ import { withKindV1, withKindV2, withoutKindV1 } from "./kind-grants.ts";
  */
 export async function setSignKind(
   settings: ClientSettings,
-  row: Pick<ClientRow, "client" | "permissions" | "permissionsV2" | "session">,
+  row: Pick<ClientRow, "client" | "permissions" | "permissionsV2" | "session" | "connectionSeq">,
   kind: number,
   on: boolean,
 ): Promise<void> {
@@ -30,7 +30,7 @@ export async function setSignKind(
         "reauthorize",
         withKindV2(row.permissionsV2, kind),
         generation,
-        row.permissionsV2,
+        { permissions: row.permissionsV2, connectionSeq: row.connectionSeq },
       );
     } else {
       await revokeScope(settings, row.client, { signKind: kind });
@@ -44,7 +44,7 @@ export async function setSignKind(
     "reauthorize",
     on ? withKindV1(shown, kind) : withoutKindV1(shown, kind),
     generation,
-    shown,
+    { permissions: shown, connectionSeq: row.connectionSeq },
   );
 }
 
@@ -60,4 +60,43 @@ export async function revokeScope(
     effect: { kind: "revoke_scope", scope },
     operationId: opId(),
   });
+}
+
+/**
+ * 旧版から持ち越した大きな範囲を、まとめて取り消す（R4。一つずつには展開しない範囲のため）。
+ * 範囲を除いた集合で承認し直す（画面に出した集合と接続の位置の照合つき）。暗号の許可や個別の kind は残す。
+ */
+export async function revokeRange(
+  settings: ClientSettings,
+  row: Pick<ClientRow, "client" | "permissions" | "permissionsV2" | "session" | "connectionSeq">,
+  range: { from: number; to: number },
+): Promise<void> {
+  const generation = row.session?.generation ?? 0;
+  const other = ({ from, to }: { from: number; to: number }) =>
+    from !== range.from || to !== range.to;
+  if (row.permissionsV2 !== undefined) {
+    const { legacyKindRanges, ...rest } = row.permissionsV2;
+    const kept = (legacyKindRanges ?? []).filter((item) => other(item));
+    await approveClient(
+      settings,
+      row.client,
+      "reauthorize",
+      kept.length === 0 ? rest : { ...rest, legacyKindRanges: kept },
+      generation,
+      { permissions: row.permissionsV2, connectionSeq: row.connectionSeq },
+    );
+    return;
+  }
+  const shown = row.permissions ?? { methods: [], kinds: [] };
+  const kinds = shown.kinds.filter((item) => other(item));
+  await approveClient(
+    settings,
+    row.client,
+    "reauthorize",
+    kinds.length === 0
+      ? { methods: shown.methods.filter((method) => method !== "sign_event"), kinds: [] }
+      : { methods: shown.methods, kinds },
+    generation,
+    { permissions: shown, connectionSeq: row.connectionSeq },
+  );
 }
