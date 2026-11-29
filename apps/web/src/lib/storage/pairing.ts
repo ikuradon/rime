@@ -17,6 +17,7 @@ export interface PairingIdentity {
   anchor: Uint8Array;
   user: PairingPair;
   signer: PairingPair;
+  qr?: { owner: string; generation: number; retained: boolean };
 }
 
 export function pairingKey(origin: string, deviceKey: string): string {
@@ -55,7 +56,40 @@ export function isIdentity(value: unknown): value is PairingIdentity {
     "user" in value &&
     isPair(value.user) &&
     "signer" in value &&
-    isPair(value.signer)
+    isPair(value.signer) &&
+    (!("qr" in value) || isQrCandidate(value.qr))
+  );
+}
+
+function isQrCandidate(value: unknown): value is NonNullable<PairingIdentity["qr"]> {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "owner" in value &&
+    typeof value.owner === "string" &&
+    "generation" in value &&
+    typeof value.generation === "number" &&
+    Number.isSafeInteger(value.generation) &&
+    value.generation >= 0 &&
+    "retained" in value &&
+    typeof value.retained === "boolean"
+  );
+}
+
+export function samePairingIdentity(left: PairingIdentity, right: PairingIdentity): boolean {
+  return (
+    left.accountId === right.accountId &&
+    left.senderKey === right.senderKey &&
+    sameBytes(left.anchor, right.anchor) &&
+    (["user", "signer"] as const).every(
+      (purpose) =>
+        left[purpose].enrollmentId === right[purpose].enrollmentId &&
+        left[purpose].pairId === right[purpose].pairId &&
+        left[purpose].groupKey === right[purpose].groupKey,
+    ) &&
+    left.qr?.owner === right.qr?.owner &&
+    left.qr?.generation === right.qr?.generation &&
+    left.qr?.retained === right.qr?.retained
   );
 }
 
@@ -76,15 +110,7 @@ export function savePairingIdentity(
     onSuccess<unknown>(meta.get(id), (value) => {
       if (value !== undefined && !isIdentity(value))
         throw new TypeError("invalid pairing identity");
-      if (
-        value !== undefined &&
-        value.accountId === identity.accountId &&
-        value.senderKey === identity.senderKey &&
-        sameBytes(value.anchor, identity.anchor) &&
-        value.user.pairId === identity.user.pairId &&
-        value.signer.pairId === identity.signer.pairId
-      )
-        return;
+      if (value !== undefined && samePairingIdentity(value, identity)) return;
       meta.put(identity, id);
       advance(deviceKey);
     });

@@ -15,6 +15,13 @@ export interface QrScope {
   account?: string;
 }
 
+// A start can be accepted 60 seconds after signing, then live for another 900.
+export const qrStartWindow = 60 + 900;
+
+export function qrPrefix(scope: QrScope): string {
+  return `qr:${JSON.stringify([scope.origin, scope.key, scope.account, scope.peer])}:`;
+}
+
 export interface QrTicket {
   id: string;
   expiresAt: number;
@@ -38,11 +45,11 @@ function hex(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/u.test(value);
 }
 
-function second(value: unknown): value is number {
+export function second(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isQrRecord(value: unknown): value is QrRecord {
+export function isQrRecord(value: unknown): value is QrRecord {
   return (
     isRecord(value) &&
     value["v"] === 5 &&
@@ -63,7 +70,7 @@ function isQrRecord(value: unknown): value is QrRecord {
   );
 }
 
-function scopeFor(writer: Writer, scope: QrScope) {
+export function scopeFor(writer: Writer, scope: QrScope) {
   const state = writerState(writer);
   if (
     !state ||
@@ -76,7 +83,7 @@ function scopeFor(writer: Writer, scope: QrScope) {
     throw new TypeError("QR trial scope mismatch");
   return {
     state,
-    prefix: `qr:${JSON.stringify([scope.origin, scope.key, scope.account, scope.peer])}:`,
+    prefix: qrPrefix(scope),
   };
 }
 
@@ -116,7 +123,7 @@ export function checkQrShare(
   tx: IDBTransaction,
   writer: Writer,
   scope: QrScope,
-  expected: { id: string; purpose: KeyPurpose; pair: string },
+  expected: { id: string; purpose: KeyPurpose; pair: string; group?: string },
   accept: () => void,
 ): void {
   const { state, prefix } = scopeFor(writer, scope);
@@ -129,6 +136,7 @@ export function checkQrShare(
       record.ticket?.id !== expected.id ||
       record.purpose !== expected.purpose ||
       record.pair !== expected.pair ||
+      (expected.group !== undefined && record.group !== expected.group) ||
       record.result !== undefined
     )
       throw new Error("QR share evidence changed");
@@ -190,6 +198,7 @@ export function settleQrRecord(
   record: QrRecord,
   result: NonNullable<QrRecord["result"]>,
   remnants: QrRemnants,
+  activePair?: string,
 ): Promise<void> {
   const { prefix, state } = scopeFor(writer, scope);
   if (
@@ -197,6 +206,14 @@ export function settleQrRecord(
     (state.cleanup ? record.generation > state.generation : record.generation >= state.generation)
   )
     throw new Error("expected a closed QR generation");
+  if (
+    activePair !== undefined &&
+    (scope.peer === undefined ||
+      !hex(activePair) ||
+      result !== "active" ||
+      !compatible(record.pair, activePair))
+  )
+    throw new TypeError("invalid active QR pair");
   const key = prefix + record.id;
   return commit(writer, "qr-cleanup", (tx) => {
     const meta = tx.objectStore(STORES.meta);
@@ -233,7 +250,7 @@ export function settleQrRecord(
         scope.peer === undefined
       )
         compareShare(tx, record.pair, remnants.share);
-      meta.put({ ...record, result }, key);
+      meta.put({ ...record, ...(activePair !== undefined && { pair: activePair }), result }, key);
     });
   });
 }

@@ -4,6 +4,7 @@
   import { beforeNavigate, goto } from "$app/navigation";
   import { resolve } from "$app/paths";
   import type { RecipientEnrollment } from "../../lib/account/index.ts";
+  import { QrRetainedClosed } from "../../lib/account/qr-pin.ts";
   import { loadRecipientReservation, type RecipientReservation } from "../../lib/storage/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import type { Runtime } from "../../lib/ui/runtime.ts";
@@ -40,6 +41,8 @@
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
   // 一度期限が来た試行は、端末の時計が戻っても期限切れのまま。「作り直す」でだけ戻る。
   let lapsed = $state(false);
+  let retryingSigner = $state(false);
+  let retainedClosed = $state(false);
   const expired = $derived(lapsed && !done);
 
   $effect(() => {
@@ -91,6 +94,7 @@
       const joining = await startJoining(rt, key, pageLifetime.signal);
       if (joining === null) {
         error = "この端末はすでにアカウントに入っています。";
+        if (app.phase === "joining") location.reload();
         return;
       }
       attempt = joining.attempt;
@@ -98,6 +102,8 @@
       invite = joining.invite;
       until = joining.inviteUntil;
       lapsed = false;
+      retainedClosed = false;
+      retryingSigner = joining.retryingSigner === true;
       polling = poll(joining.attempt, rt);
     } catch (cause) {
       if (cause instanceof SelfRevoked) app.markRevoked();
@@ -172,6 +178,12 @@
           app.markRevoked();
           return;
         }
+        if (cause instanceof QrRetainedClosed) {
+          retainedClosed = true;
+          lapsed = true;
+          invite = "";
+          return;
+        }
         if (cause instanceof DOMException && ["AbortError", "TimeoutError"].includes(cause.name)) {
           lapsed = true;
           error = "追加の時間が切れました。招待コードを作り直してください。";
@@ -199,6 +211,8 @@
       invite = "";
       until = 0;
       lapsed = false;
+      retainedClosed = false;
+      retryingSigner = false;
       starting = false;
     }
   }
@@ -320,7 +334,11 @@
         </div>
       {/if}
       {#if expired}
-        <p class="error" role="alert">コードの期限が切れました。もう一度作ってください。</p>
+        <p class="error" role="alert">
+          {retainedClosed
+            ? "前の追加で保存した A の登録が終了しました。状態を確認して招待コードを作り直してください。"
+            : "コードの期限が切れました。もう一度作ってください。"}
+        </p>
         <div class="actions">
           <button type="button" onclick={clearExpiredInvitation} disabled={starting || cancelling}>
             作り直す
@@ -328,7 +346,8 @@
         </div>
       {:else}
         <p role="status">
-          追加を待っています… 残り {Math.floor(remaining / 60)} 分 {remaining % 60} 秒
+          {retryingSigner ? "B の追加を待っています…" : "追加を待っています…"} 残り
+          {Math.floor(remaining / 60)} 分 {remaining % 60} 秒
         </p>
       {/if}
     </section>

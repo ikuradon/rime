@@ -100,6 +100,8 @@ export function compareDeleteOp(store: IDBObjectStore, expected: OpRecord): void
       saved?.opId === expected.opId &&
       saved.kind === expected.kind &&
       saved.createdAt === expected.createdAt &&
+      saved.qrProbe?.owner === expected.qrProbe?.owner &&
+      saved.qrProbe?.generation === expected.qrProbe?.generation &&
       (saved.detail === null || expected.detail === null
         ? saved.detail === expected.detail
         : sameBytes(saved.detail, expected.detail))

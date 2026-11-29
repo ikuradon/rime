@@ -87,6 +87,7 @@ export interface KnownShareRecord {
 
 export interface OpRecord {
   opId: string;
+  qrProbe?: { owner: string; generation: number };
   /** What the operation is (free text for the caller, e.g. "create_account"). */
   kind: string;
   /** Anything the caller needs to re-send the same request (e.g. a body hash). */

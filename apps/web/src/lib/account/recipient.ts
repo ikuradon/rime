@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines -- The invitation, opened bundles, and storage checks share one lifetime.
+// oxlint-disable eslint/max-lines, import/max-dependencies -- The invitation, opened bundles, and storage checks share one lifetime.
 import type { KeyPurpose, PendingEnrollment } from "@rime/api-types";
 import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
 import {
@@ -15,16 +15,21 @@ import {
   limitRegistration,
   setRecipientDeadline,
   savePairingIdentity,
+  saveQrCandidate,
+  loadPairingIdentity,
+  requestPersistentStorage,
   type PairingIdentity,
   type DbSource,
   type JsShareStore,
   type PersistentStorage,
 } from "../storage/index.ts";
-import { accountReady } from "./devices.ts";
+import { accountReady, devices } from "./devices.ts";
 import { rememberDevice } from "./registration.ts";
 import { invalidReply, purposes, StorageCheck } from "./protocol.ts";
 import { pendingEnrollments, restartPairingState } from "./pairing-state.ts";
 import { checked, isBundle } from "./responses.ts";
+import { probeQrUser, QrRetainedClosed, confirmQrCompletion, verifyQrUser } from "./qr-pin.ts";
+import { QrChecking } from "./qr-cleanup.ts";
 export type { PairingIdentity } from "../storage/index.ts";
 import {
   wasmCall,
@@ -32,6 +37,7 @@ import {
   type DeviceKey,
   type PairingResult,
   type PairingSession,
+  type PairingPin,
 } from "./wasm.ts";
 
 interface Opened {
@@ -62,6 +68,8 @@ export class RecipientEnrollment {
   private lease?: RegistrationLease;
   private qrWriter?: Writer;
   private qrCompleted?: () => void;
+  private closedRetained?: PairingIdentity;
+  private checkingRetained = false;
 
   trackQr(writer: Writer, complete: () => void): void {
     if (writer !== this.db || this.kind !== "browser") throw new TypeError("invalid QR Writer");
@@ -82,9 +90,15 @@ export class RecipientEnrollment {
     readonly api: ApiClient,
     readonly key: DeviceKey,
     private readonly kind: "browser" | "recovery_kit",
+    retained?: { candidate: PairingIdentity; pin: PairingPin },
   ) {
     if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
-    this.session = wasmCall(() => wasm.PairingSession.create(key));
+    this.session = wasmCall(() =>
+      retained === undefined
+        ? wasm.PairingSession.create(key)
+        : wasm.PairingSession.createWithPin(key, retained.pin),
+    );
+    this.pin = retained?.candidate;
     this.requests = new DurableRequests(db, api);
   }
 
@@ -118,6 +132,10 @@ export class RecipientEnrollment {
     return this.pin?.user.pairId;
   }
 
+  closedQrUser(): PairingIdentity | undefined {
+    return this.closedRetained;
+  }
+
   async prepare(): Promise<PairingIdentity> {
     if (this.preparing) throw new ApiFailure("conflict");
     this.preparing = true;
@@ -134,6 +152,12 @@ export class RecipientEnrollment {
       if (!this.session || this.inviteExpired()) throw new ApiFailure("enrollment_closed");
       if (this.kind === "browser") await rememberDevice(this.db, this.key);
       const { enrollments } = await pendingEnrollments(this.api);
+      if (
+        this.qrWriter !== undefined &&
+        this.pin !== undefined &&
+        !enrollments.some((item) => item.purpose === "signer" && item.bundle_ready)
+      )
+        await this.checkRetained();
       // Open in purpose order. One wasm session pins both boxes and the latest anchor.
       for (const purpose of tasks) {
         // oxlint-disable-next-line eslint/no-await-in-loop
@@ -224,6 +248,28 @@ export class RecipientEnrollment {
     return { origin: this.api.origin, key: this.key.publicKey };
   }
 
+  private async checkRetained(): Promise<void> {
+    const writer = this.qrWriter;
+    if (writer === undefined || this.pin === undefined) return;
+    if (this.checkingRetained) throw new ApiFailure("conflict");
+    this.checkingRetained = true;
+    try {
+      const scope = this.qrScope();
+      const candidate = await loadPairingIdentity(writer, scope.origin, scope.key);
+      if (candidate?.qr?.retained !== true) throw new QrChecking("saved");
+      const status = await probeQrUser(writer, this.api, scope, candidate);
+      if (status === "closed") {
+        this.closedRetained = candidate;
+        await this.releaseLease();
+        throw new QrRetainedClosed();
+      }
+      if (status !== "active") throw new QrChecking("saved");
+      (await verifyQrUser(this.wasm, writer, this.key, candidate)).free();
+    } finally {
+      this.checkingRetained = false;
+    }
+  }
+
   kitGeneration(): number {
     const generation = this.required("signer").pending.kit_generation;
     if (this.kind !== "recovery_kit" || generation === undefined)
@@ -235,7 +281,9 @@ export class RecipientEnrollment {
     if (this.kind !== "browser") throw new ApiFailure("invalid_request");
     const identity = await this.prepare();
     await bindDeviceKeyToAccount(this.db, this.key.publicKey, identity.accountId);
-    await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
+    if (this.qrWriter === undefined)
+      await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
+    else await saveQrCandidate(this.qrWriter, this.qrScope(), identity);
     const opened = this.required(purpose);
     const pair = identity[purpose];
     const store =
@@ -246,6 +294,7 @@ export class RecipientEnrollment {
             purpose,
             pair: pair.pairId,
           });
+    if (purpose === "signer") await this.checkRetained();
     const pairId = await this.confirm(purpose, store);
     const share = opened.result.share;
     try {
@@ -264,13 +313,26 @@ export class RecipientEnrollment {
     const identity = await this.prepare();
     if (!this.pin) await this.confirmBrowser("user");
     await this.confirmBrowser("signer");
-    const persistent = await accountReady(this.api, identity.accountId, storage);
-    if (finishRegistration)
-      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
-    if (!keepIdentity) await clearPairingIdentity(this.db, this.api.origin, this.key.publicKey);
+    const persistent =
+      this.qrWriter === undefined
+        ? await accountReady(this.api, identity.accountId, storage)
+        : await this.completeQr(this.qrWriter, storage);
+    if (this.qrWriter === undefined) {
+      if (finishRegistration)
+        await completeRegistration(this.db, this.api.origin, this.key.publicKey);
+      if (!keepIdentity) await clearPairingIdentity(this.db, this.api.origin, this.key.publicKey);
+    }
     this.qrCompleted?.();
     await this.lease?.end();
     return { ...identity, persistent };
+  }
+
+  private async completeQr(writer: Writer, storage?: PersistentStorage): Promise<boolean> {
+    const scope = this.qrScope();
+    const candidate = await loadPairingIdentity(writer, scope.origin, scope.key);
+    if (candidate?.qr === undefined) throw new QrChecking("saved");
+    await confirmQrCompletion(this.wasm, writer, scope, candidate, await devices(this.api));
+    return requestPersistentStorage(storage);
   }
 
   async confirm(purpose: KeyPurpose, store: JsShareStore): Promise<string> {

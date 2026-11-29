@@ -3,6 +3,8 @@ import {
   listOps,
   acceptQrTime,
   loadEnrollment,
+  pruneQrHistory,
+  qrStartWindow,
   readQrRecords,
   readShare,
   settleQrRecord,
@@ -19,7 +21,6 @@ import { wasmCall, type AccountWasm } from "./wasm.ts";
 
 // Authentication can accept a start 60 seconds after its last signature,
 // and enrollment is then live for at most another 900 seconds.
-const START_WINDOW = 60 + 900;
 
 export class QrChecking extends Error {
   constructor(readonly reason: "pending" | "saved") {
@@ -57,9 +58,13 @@ function activePair(
 }
 
 export async function donorTarget(api: ApiClient, scope: QrScope) {
+  return (await donorRoster(api, scope)).devices.find((device) => device.device_key === scope.peer);
+}
+
+async function donorRoster(api: ApiClient, scope: QrScope) {
   const list = await devices(api);
   if (list.account_id !== scope.account) throw new ApiFailure("invalid_response");
-  return list.devices.find((device) => device.device_key === scope.peer);
+  return list;
 }
 
 async function recoveredPair(api: ApiClient, id: string): Promise<string | undefined> {
@@ -73,6 +78,29 @@ async function recoveredPair(api: ApiClient, id: string): Promise<string | undef
   }
 }
 
+/** Older settled rows may have kept the ticket without its recovered pair ID. */
+export async function hasRetainedDonorEvidence(
+  writer: Writer,
+  api: ApiClient,
+  scope: QrScope,
+  pairId: string,
+): Promise<boolean> {
+  const records = (await readQrRecords(writer, scope)).filter(
+    (record) => record.purpose === "user" && record.result === "active",
+  );
+  if (records.some((record) => record.pair === pairId)) return true;
+  for (const record of records) {
+    if (
+      record.pair === undefined &&
+      record.ticket !== undefined &&
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Stop at the first authenticated match.
+      (await recoveredPair(api, record.ticket.id)) === pairId
+    )
+      return true;
+  }
+  return false;
+}
+
 async function settleDonorRecord(
   writer: Writer,
   api: ApiClient,
@@ -82,13 +110,14 @@ async function settleDonorRecord(
   serverTime: number,
 ): Promise<boolean> {
   const id = record.ticket?.id;
-  let active = activePair(record.pair, record.purpose, target);
-  const noIdResolved = record.ts === undefined || serverTime > record.ts + START_WINDOW;
+  let pair = record.pair;
+  let active = activePair(pair, record.purpose, target);
+  const noIdResolved = record.ts === undefined || serverTime > record.ts + qrStartWindow;
   if (!active && id === undefined && !noIdResolved) return false;
   if (!active && id !== undefined && !(await cancelKnown(api, id))) {
     // Cancellation can race with activation. Bind the ticket to a pair before
     // checking a fresh roster for the original recipient and purpose.
-    const pair = record.pair ?? (await recoveredPair(api, id));
+    pair ??= await recoveredPair(api, id);
     active = pair !== undefined && activePair(pair, record.purpose, await donorTarget(api, scope));
     if (!active) return false;
   }
@@ -114,6 +143,7 @@ async function settleDonorRecord(
       enrollment: id === undefined ? null : await loadEnrollment(writer, id),
       share: null,
     },
+    active ? pair : undefined,
   );
   return true;
 }
@@ -128,14 +158,25 @@ export async function settleDonor(
   const unresolved = (await readQrRecords(writer, scope)).filter((row) => !row.result);
   const { server_time: serverTime } = await api.server();
   if (!(await acceptQrTime(writer, scope, serverTime))) throw new QrChecking("pending");
-  const target = await donorTarget(api, scope);
+  let list = await donorRoster(api, scope);
+  const find = () => list.devices.find((device) => device.device_key === scope.peer);
+  const target = find();
   let waiting = false;
   for (const record of unresolved) {
     // oxlint-disable-next-line eslint/no-await-in-loop -- Closure and its durable result are ordered.
     if (!(await settleDonorRecord(writer, api, scope, record, target, serverTime))) waiting = true;
   }
   if (waiting) throw new QrChecking("pending");
-  return refreshAfterClosure && unresolved.length > 0 ? donorTarget(api, scope) : target;
+  if (refreshAfterClosure && unresolved.length > 0) list = await donorRoster(api, scope);
+  const peers = list.devices
+    .filter(
+      (device) =>
+        device.state === "enrolling" &&
+        device.pairs.some((pair) => pair.state === "active" && pair.purpose === "user"),
+    )
+    .map((device) => device.device_key);
+  await pruneQrHistory(writer, scope, serverTime, { peers });
+  return find();
 }
 
 async function verifyRemnant(wasm: AccountWasm, writer: Writer, record: QrRecord) {
@@ -157,7 +198,7 @@ async function verifyRemnant(wasm: AccountWasm, writer: Writer, record: QrRecord
   throw new ApiFailure("storage_failed");
 }
 
-async function settleRecipientRecord(
+export async function settleRecipientRecord(
   wasm: AccountWasm,
   writer: Writer,
   scope: QrScope,
@@ -182,9 +223,10 @@ export async function settleRecipient(
   api: ApiClient,
   scope: QrScope,
   recheck: boolean,
+  protectedUser?: string,
 ): Promise<"clear" | "unknown"> {
   const records = await readQrRecords(writer, scope);
-  const unresolved = records.filter((row) => !row.result);
+  const unresolved = records.filter((row) => !row.result && row.ticket?.id !== protectedUser);
   if (!recheck && unresolved.length === 0) return "clear";
   try {
     const before = await pendingEnrollments(api);

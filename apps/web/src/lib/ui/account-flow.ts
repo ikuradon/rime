@@ -69,7 +69,11 @@ export async function openAccount(
     key: key.publicKey,
     account: accountId,
   });
-  if (selected?.current.revokedAccount === undefined && selected?.identity?.accountId === accountId)
+  if (
+    selected?.current.revokedAccount === undefined &&
+    selected?.identity?.accountId === accountId &&
+    selected.identity.qr === undefined
+  )
     return accountFromPairing(rt, key, selected.identity, selected.current);
   throw new ApiFailure("storage_failed");
 }
@@ -116,7 +120,8 @@ export async function boot(rt: Runtime): Promise<Boot> {
     return { kind: "revoked" };
   }
   const identity = selection?.identity;
-  const paired = ref?.account !== undefined && identity?.accountId === ref.account;
+  const paired =
+    ref?.account !== undefined && identity?.accountId === ref.account && identity.qr === undefined;
   if (saved !== undefined || !paired) {
     if (
       ref &&
@@ -143,14 +148,18 @@ export async function boot(rt: Runtime): Promise<Boot> {
     return { kind: "ready", account, list };
   } catch (error) {
     if (revokedFailure(error)) {
-      await checkOwnRevocation(
-        rt.wasm,
-        rt.db,
-        account.api.withSignal(AbortSignal.timeout(3000)),
-        ref,
-      ).catch(() => false);
-      key.free();
-      return { kind: "revoked" };
+      if (
+        await checkOwnRevocation(
+          rt.wasm,
+          rt.db,
+          account.api.withSignal(AbortSignal.timeout(3000)),
+          ref,
+        ).catch(() => false)
+      ) {
+        key.free();
+        return { kind: "revoked" };
+      }
+      if (ref.reserved) return { kind: "joining", key };
     }
     key.free();
     throw error;

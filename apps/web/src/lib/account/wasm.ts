@@ -50,6 +50,17 @@ export interface PairingSession extends Handle {
   openBundle(id: string, purpose: KeyPurpose, bundle: NewDeviceBundle): PairingResult;
 }
 
+export interface PairingPin extends Handle {}
+
+interface PairingPinData {
+  accountId: string;
+  senderKey: string;
+  userEnrollmentId: string;
+  userPairId: string;
+  userGroupKey: string;
+  signerGroupKey: string;
+}
+
 export interface AccountWasm {
   DeviceKey: { generate(): DeviceKey; open(bytes: Uint8Array): DeviceKey };
   DeviceShare: { open(bytes: Uint8Array, purpose: KeyPurpose, key: string): DeviceShare };
@@ -64,7 +75,18 @@ export interface AccountWasm {
       finish(package2: Uint8Array): EnrollmentResult;
     };
   };
-  PairingSession: { create(key: DeviceKey): PairingSession };
+  PairingPin: {
+    verify(
+      key: DeviceKey,
+      saved: PairingPinData,
+      share: DeviceShare,
+      active: { enrollmentId: string; pairId: string },
+    ): PairingPin;
+  };
+  PairingSession: {
+    create(key: DeviceKey): PairingSession;
+    createWithPin(key: DeviceKey, pin: PairingPin): PairingSession;
+  };
   TrustAnchor: { first(account: string, key: string): Handle & { toBytes(): Uint8Array } };
   importNsec(
     nsec: string,
@@ -99,5 +121,13 @@ export interface AccountWasm {
     secret: Uint8Array,
     forNewDevice: Uint8Array,
     anchor: Uint8Array,
+  ): SealedBox;
+  sealBundleB(
+    key: DeviceKey,
+    recipient: string,
+    secret: Uint8Array,
+    forNewDevice: Uint8Array,
+    anchor: Uint8Array,
+    userPairId: string,
   ): SealedBox;
 }

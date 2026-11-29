@@ -171,7 +171,9 @@
       name = "";
       if (kitKey === null) {
         qrJob = job;
-        notice = "追加の準備ができました。新しい端末の画面で完了を待っています。";
+        notice = job.retryingSigner
+          ? "B の追加の準備ができました。新しい端末の画面で完了を待っています。"
+          : "追加の準備ができました。新しい端末の画面で完了を待っています。";
         void settle(job);
       } else {
         const jobToPublish = { key: kitKey, finish: job.finish };
