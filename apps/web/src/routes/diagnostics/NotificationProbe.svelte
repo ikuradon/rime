@@ -9,8 +9,7 @@
     type PushProbeStatus,
     type PutPushProbe,
   } from "@rime/api-types";
-  import type { ApiClient } from "../../lib/api/client.ts";
-  import { ApiFailure } from "../../lib/api/index.ts";
+  import { ApiFailure, type ApiClient } from "../../lib/api/index.ts";
   import { Connection } from "../../lib/storage/connection.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
