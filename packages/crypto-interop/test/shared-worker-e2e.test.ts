@@ -3,16 +3,23 @@
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, test, vi } from "vite-plus/test";
-import { BunkerSigner } from "nostr-tools/nip46";
+import { BunkerSigner, createNostrConnectURI } from "nostr-tools/nip46";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { v2 as nip44 } from "nostr-tools/nip44";
-import { SimplePool } from "nostr-tools/pool";
+import { SimplePool, type SubscribeManyParams } from "nostr-tools/pool";
 import { requestUrl } from "../../../apps/web/src/lib/account/integration-support.ts";
 import { devices } from "../../../apps/web/src/lib/account/index.ts";
 import { ApiClient, opId } from "../../../apps/web/src/lib/api/index.ts";
 import type { ClientSessionList } from "../../api-types/src/index.ts";
 import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
-import { burstWarning, validSelection } from "../../../apps/web/src/lib/signer/shared-proposal.ts";
+import {
+  burstWarning,
+  sharedProposal,
+  validSelection,
+} from "../../../apps/web/src/lib/signer/shared-proposal.ts";
+import { expandTemplate } from "../../../apps/web/src/lib/signer/templates.ts";
+import { shortKey } from "../../../apps/web/src/lib/ui/client-meta.ts";
+import { templateCards } from "../../../apps/web/src/lib/ui/confirm-view.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
@@ -1253,4 +1260,177 @@ test.skipIf(!e2eEnabled)(
   "F2 U18/U20: a stopped follower's replay history is confirmed from outcome across rotation",
   () => sharedFlow(true),
   90_000,
+);
+
+/** EOSE を受けたら、クライアントが待ち受けを始めたと分かる pool。 */
+class ReadyPool extends SimplePool {
+  ready = Promise.withResolvers<void>();
+
+  override subscribe(...args: Parameters<SimplePool["subscribe"]>) {
+    const [relays, filter, params] = args;
+    const wrapped: SubscribeManyParams = {
+      ...params,
+      oneose: () => {
+        params.oneose?.();
+        this.ready.resolve();
+      },
+    };
+    return super.subscribe(relays, filter, wrapped);
+  }
+}
+
+test.skipIf(!e2eEnabled)(
+  "I3b-2a L51: shared outbound grants the chosen card, records one history candidate and confirms the connection",
+  async () => {
+    const fixture = await launchSignerFixture(true, "shared");
+    const trusted = getCACertificates("default");
+    setDefaultCACertificates([...trusted, fixture.ca]);
+    const { server } = fixture;
+    const device = await owner(server, 0);
+    const pools: SimplePool[] = [];
+    try {
+      await rotate(device.log, await rotationVersion(device.log, device.key.publicKey));
+      const api = server.signed(device.key);
+      expect(api.protocol).toBe(2);
+      const { signer_key: signerKey, user_key: userKey } = await devices(api);
+      const signerFor = (transport?: typeof fetch) =>
+        new Signer({
+          api: transport === undefined ? api : server.signed(device.key, transport),
+          accountId: device.account,
+          userKey,
+          signerKey,
+          db: device.db,
+          wasm: fixture.wasm,
+          log: device.log,
+        });
+      const jobs = new Jobs(api);
+      const decisionFor = async (client: string, kind: number) =>
+        sharedProposal(
+          await current(device.log),
+          client,
+          signerKey,
+          {
+            id: `k${kind}`,
+            method: "sign_event",
+            event: { kind, created_at: api.now(), tags: [], content: "", pubkey: userKey },
+          },
+          { now: api.now(), userKey, relays: [] },
+        ).kind;
+      const nostrconnect = (perms: string[]) => {
+        const secret = generateSecretKey();
+        const uri = createNostrConnectURI({
+          clientPubkey: getPublicKey(secret),
+          relays: [fixture.outbound.url],
+          secret: opId(),
+          perms,
+          name: "Example <b>Reader</b>",
+        });
+        return { secret, uri, client: getPublicKey(secret) };
+      };
+      const jobsOf = async (client: string) => {
+        const snapshot = await current(device.log);
+        const shared = snapshot.shared;
+        return [
+          ...(shared?.historyCandidates.values() ?? []),
+          ...(shared?.history.values() ?? []),
+        ].filter(({ record }) => record.kind === "job_history" && record.client === client);
+      };
+
+      // 1) 狭い申告 × 基本: 付与は、画面のカードと同じ expandTemplate の結果（kind 1・7）。
+      const perms = ["sign_event:1", "sign_event:7", "nip44_decrypt"];
+      const first = nostrconnect(perms);
+      const shown = templateCards(perms.join(",")).find((card) => card.id === "basic");
+      expect(shown?.kinds).toEqual([1, 7]);
+      const readyPool = new ReadyPool({ enablePing: false });
+      pools.push(readyPool);
+      const waiting = BunkerSigner.fromURI(first.secret, first.uri, { pool: readyPool }, 15_000);
+      void waiting.catch(() => {});
+      await readyPool.ready.promise;
+      const result = await signerFor().connectOutbound(first.uri, { template: "basic" });
+      expect(result.kind).toBe("completed");
+      const client = await waiting;
+      try {
+        expect(client.bp.pubkey).toBe(signerKey);
+        const snapshot = await current(device.log);
+        expect(snapshot.clients.get(first.client)).toMatchObject({ connected: true });
+        expect(snapshot.permissionsV2?.(first.client)).toEqual({
+          signKinds: shown?.kinds,
+          crypto: [],
+        });
+        expect(snapshot.permissionsV2?.(first.client)).toEqual(
+          expandTemplate("basic", perms.join(",")),
+        );
+        expect([...snapshot.pending.values()].map(({ record }) => record.kind)).not.toContain(
+          "decision",
+        );
+        expect(await decisionFor(first.client, 1)).toBe("allow");
+        expect(await decisionFor(first.client, 7)).toBe("allow");
+        expect(await decisionFor(first.client, 6)).toBe("ask");
+        // 履歴の候補は、この接続で一つだけ。名前は申告値ではなく C の短縮鍵、申告は正規形だけ。
+        const histories = await jobsOf(first.client);
+        expect(histories).toHaveLength(1);
+        const [history] = histories;
+        if (history?.record.kind !== "job_history") throw new Error("missing outbound history");
+        expect(history.record).toMatchObject({
+          mode: "manual",
+          result: "ok",
+          display: {
+            appName: shortKey(first.client),
+            method: "connect",
+            requestedPermissions: "sign_event:1,sign_event:7,nip44_decrypt",
+          },
+        });
+        expect(JSON.stringify(history.record)).not.toContain("Reader");
+        // 同じ応答の候補は二度書けない（一回性。ジョブ・fence・応答 ID の一意タグ）。
+        const again = await device.log.appendApproval?.(await current(device.log), history.record);
+        expect(again?.result).toBe("tag_taken");
+        expect(await jobsOf(first.client)).toHaveLength(1);
+        // サーバの行も、この接続で known になっている（ジョブの完了で session_applied）。
+        expect(await jobs.outcome(history.record.jobId)).toMatchObject({
+          state: "completed",
+          session_applied: true,
+        });
+        const { sessions } = await api.request<ClientSessionList>("GET", "/v1/sessions");
+        expect(sessions.find((row) => row.client_key === first.client)?.state).toBe("known");
+      } finally {
+        await client.close();
+      }
+
+      // 2) 失敗: 完了の送信が届かない。接続は確定せず、確定した履歴も残らない。
+      const failing = nostrconnect([]);
+      const seenJobs: string[] = [];
+      const transport: typeof fetch = (input, options) => {
+        const path = new URL(requestUrl(input)).pathname;
+        if (!path.endsWith("/complete")) return server.forward(input, options);
+        seenJobs.push(path.split("/")[3] ?? "");
+        return Promise.reject(new TypeError("connection lost before completion"));
+      };
+      expect(
+        (await signerFor(transport).connectOutbound(failing.uri, { template: "broad" })).kind,
+      ).toBe("released");
+      const [failedJob] = seenJobs;
+      if (failedJob === undefined) throw new Error("completion was never attempted");
+      const after = await current(device.log);
+      expect(after.clients.get(failing.client)?.connected ?? false).toBe(false);
+      expect(after.permissionsV2?.(failing.client)?.signKinds ?? []).toEqual([]);
+      expect(after.shared?.history.has(failedJob)).toBe(false);
+      const outcome = await jobs.outcome(failedJob);
+      expect(outcome.state).not.toBe("completed");
+      // 書いた候補は、サーバの完了と照合できないので、履歴にも接続の確定にも使えない。
+      const written = [...(after.shared?.historyCandidates.values() ?? [])].filter(
+        (candidate) => candidate.record.jobId === failedJob,
+      );
+      expect(written.length).toBeLessThanOrEqual(1);
+      expect(
+        written.every((candidate) => historyFromOutcome(candidate, outcome) === undefined),
+      ).toBe(true);
+      expect(await decisionFor(failing.client, 1)).toBe("deny");
+    } finally {
+      for (const pool of pools) pool.destroy();
+      dispose(device);
+      await server.close();
+      setDefaultCACertificates(trusted);
+    }
+  },
+  45_000,
 );

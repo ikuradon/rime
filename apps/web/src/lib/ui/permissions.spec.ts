@@ -29,7 +29,9 @@ describe("requested permissions", () => {
   test("a bare sign_event asks for every kind; none asked gives no kinds", () => {
     expect(parseRequestedPermissions("sign_event").kinds).toEqual([{ from: 0, to: 65_535 }]);
     expect(parseRequestedPermissions(null)).toEqual({ methods: [], kinds: [] });
-    expect(describeRequested(parseRequestedPermissions(null))).toBe("申告なし");
+    expect(describeRequested(parseRequestedPermissions(null))).toBe(
+      "アプリは、求める操作を申告していません",
+    );
   });
 
   test("rejects malformed kind ranges", () => {
@@ -124,18 +126,22 @@ describe("nostrconnect:// metadata", () => {
       relays: ["wss://relay.example"],
       meta: { name: "App", host: "json.example:8443" },
       requested: { methods: ["sign_event"], kinds: [{ from: 7, to: 7 }] },
+      // カードと付与の展開に渡す原文は、署名器の parseUri が選んだものと同じ（JSON から補った値）。
+      requestedRaw: "sign_event:7",
     });
     expect(
       readNostrConnect(`${base}&metadata=${metadata}&url=https://top.example/&perms=nip44_encrypt`),
     ).toMatchObject({
       meta: { name: "JSON name", host: "top.example" },
       requested: { methods: ["nip44_encrypt"], kinds: [] },
+      requestedRaw: "nip44_encrypt",
     });
     expect(
       readNostrConnect(`${base}&metadata=${metadata}&name=A&name=B&perms=x&perms=y`),
     ).toMatchObject({
       meta: { name: null, host: "json.example:8443" },
       requested: { methods: [], kinds: [] },
+      requestedRaw: null,
     });
   });
 
@@ -147,6 +153,7 @@ describe("nostrconnect:// metadata", () => {
         relays: ["wss://relay.example"],
         meta: { name: null, host: null },
         requested: { methods: [], kinds: [] },
+        requestedRaw: null,
       });
     },
   );

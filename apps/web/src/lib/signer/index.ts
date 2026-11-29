@@ -1,7 +1,7 @@
 // oxlint-disable import/max-dependencies -- public workflow wires the isolated protocol components
 import type { JobClaim, JobOutcome, PushMessage } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
-import type { Nip46Request, Permissions } from "../policy/index.ts";
+import type { Nip46Request } from "../policy/index.ts";
 import type { DbSource, JobWriter } from "../storage/index.ts";
 import type { PermissionLog, RequestIdentity } from "../sync/index.ts";
 import { ask } from "./approval.ts";
@@ -18,7 +18,7 @@ import {
 import type { ApprovalDisplay } from "../sync/shared-types.ts";
 import { handleSharedJob } from "./shared-job.ts";
 import { notify, type StageNotifier } from "./stage.ts";
-import { connectOutbound } from "./outbound.ts";
+import { connectOutbound, type OutboundGrant } from "./outbound.ts";
 import { perform, type Answer } from "./methods.ts";
 import { activeSession, confirmsSession } from "./reconnect.ts";
 import {
@@ -33,6 +33,7 @@ import type { DecodedRequest, SignerWasm } from "./wasm.ts";
 
 export type { Approval, ApprovalRequest } from "./request.ts";
 export type { SignerWasm } from "./wasm.ts";
+export type { OutboundGrant } from "./outbound.ts";
 
 export interface SignerOptions {
   api: ApiClient;
@@ -276,9 +277,12 @@ export class Signer {
     throw new ApiFailure("unavailable");
   }
 
-  /** Starts an already user-approved, device-initiated connection. */
-  connectOutbound(uri: string, permissions: Permissions): Promise<PushResult> {
+  /**
+   * Starts an already user-approved, device-initiated connection. Legacy grants the chosen
+   * permissions; shared (API 2) expands the chosen template like an incoming connect.
+   */
+  connectOutbound(uri: string, grant: OutboundGrant): Promise<PushResult> {
     const { accountId, log } = this.options;
-    return connectOutbound(this.methods, accountId, log, uri, permissions);
+    return connectOutbound(this.methods, accountId, log, uri, grant);
   }
 }

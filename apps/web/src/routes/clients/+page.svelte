@@ -15,10 +15,29 @@
     type ClientRow,
     type ClientSettings,
   } from "../../lib/ui/clients.ts";
+  import { NO_META } from "../../lib/ui/client-meta.ts";
+  import { revokeScope, setSignKind } from "../../lib/ui/client-permissions.ts";
+  import {
+    clientStatus,
+    cryptoGrants,
+    kindSwitches,
+    lastUsedText,
+    SHARED_GRANT_NOTE,
+    SHARED_KIND_NOTE,
+    type CryptoGrant,
+  } from "../../lib/ui/client-view.ts";
+  import Icon from "../../lib/ui/components/Icon.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
-  import { alwaysConfirmKinds, kindLabel } from "../../lib/ui/kinds.ts";
+  import TemplateChoice from "../../lib/ui/components/TemplateChoice.svelte";
+  import UnverifiedClient from "../../lib/ui/components/UnverifiedClient.svelte";
+  import { alwaysConfirmKinds, kindLabel, kindName } from "../../lib/ui/kinds.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
-  import { describePermissions, MINIMAL_PERMISSIONS } from "../../lib/ui/permissions.ts";
+  import {
+    describePermissions,
+    formatKindRanges,
+    MINIMAL_PERMISSIONS,
+  } from "../../lib/ui/permissions.ts";
+  import { expandTemplate, type PermissionTemplate } from "../../lib/signer/templates.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
 
   let rows = $state<ClientRow[]>([]);
@@ -35,6 +54,14 @@
   let editing = $state<
     { client: string; kind: "unblock" | "reauthorize"; generation: number } | undefined
   >();
+  // 権限の欄を開いているアプリ、切断の確認を出しているアプリ。
+  let open = $state<string>();
+  let confirming = $state<string>();
+  // 版 2 の解除で選ぶテンプレート（既定は最小）。
+  let template = $state<PermissionTemplate>("minimal");
+  let now = $state(0);
+  const active = $derived(rows.filter((row) => !clientStatus(row, false).ended));
+  const ended = $derived(rows.filter((row) => clientStatus(row, false).ended));
 
   function settings(): ClientSettings | undefined {
     const account = app.account;
@@ -50,6 +77,7 @@
   async function readRows(current: ClientSettings): Promise<void> {
     try {
       rows = await listClients(current);
+      now = current.api.now();
       for (const row of rows) {
         if (row.session?.state === "logged_out" || row.session?.state === "blocked")
           stopped.delete(row.client);
@@ -128,6 +156,8 @@
     if (current === undefined || busy) return;
     busy = true;
     ending = logout;
+    // 確認（切断）は押した時点で使い終わる。失敗したら、一覧の再試行から操作し直す。
+    confirming = undefined;
     if (logout !== undefined) stopped.delete(logout);
     error = "";
     notice = "";
@@ -171,10 +201,41 @@
     );
   }
 
+  /** 版 2 の解除: 選んだテンプレートを、接続と同じ `expandTemplate` で展開して承認し直す。 */
+  function unblockShared(): void {
+    const target = editing;
+    if (target === undefined) return;
+    const chosen = template;
+    void run(async (current) => {
+      await approveClient(
+        current,
+        target.client,
+        "unblock",
+        expandTemplate(chosen, null),
+        target.generation,
+      );
+    }, "ブロックを解除しました。");
+  }
+
+  function setKind(row: ClientRow, kind: number, on: boolean): void {
+    void run(
+      (current) => setSignKind(current, row, kind, on),
+      on
+        ? `「${kindName(kind)}」を確認なしで署名するようにしました。`
+        : `「${kindName(kind)}」を、署名のたびに確認するようにしました。`,
+    );
+  }
+
+  function revokeGrant(row: ClientRow, grant: CryptoGrant): void {
+    void run(
+      (current) => revokeScope(current, row.client, { method: grant.method, peer: grant.peer }),
+      `「${grant.title}」の許可を取り消しました。次に頼まれたときに、また確認します。`,
+    );
+  }
+
   // 共有（API 版 2）か、従来（版 1。既定）か。判断の仕組みが違うので、説明も分ける。
   const shared = $derived(app.account?.api.protocol === 2);
-  const SHARED_NOTICE =
-    "版 2 の自動署名に反映されるのは、「イベントに署名する」と kind の範囲だけです。暗号などのほかのスイッチは反映されません。適用すると、このアプリですでに「今後自動」にした相手ごとの暗号の許可は消え、次に頼まれたときにまた確認します。";
+  const userKey = $derived(app.account?.identity.user.groupKey ?? "");
 
   function short(key: string): string {
     return `${key.slice(0, 8)}…${key.slice(-6)}`;
@@ -186,14 +247,14 @@
 </svelte:head>
 
 <main>
-  <h1>アプリ</h1>
+  <h1>接続アプリ</h1>
 
   {#if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
     <p class="lead">
-      この署名器につないだことのある Nostr
-      クライアント（アプリ）です。権限をここで確かめ、変えられます。
+      あなたの署名を使えるアプリ（Nostr
+      クライアント）です。名前やサイトはアプリの申告で、確かめられていません。
     </p>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     {#each stoppedWithoutRow as [client, message] (client)}
@@ -215,101 +276,147 @@
       </p>
     {/if}
 
-    <ul class="plain">
-      {#each rows as row (row.client)}
-        <li class="card">
-          <div class="row">
-            <div>
-              <span class="mono" title={row.client}>{short(row.client)}</span>
-              {#if row.blocked}
-                <span class="badge bad">ブロック中</span>
-              {:else if ending === row.client || row.logoutPending}
-                <span class="badge" role="status">ログアウト中</span>
-              {:else if row.session?.state === "logged_out"}
-                <span class="badge">ログアウト済み</span>
-              {:else if row.connected && row.session?.state === "known"}
-                <span class="badge ok">接続中</span>
-              {:else}
-                <span class="badge">同期中</span>
-              {/if}
-              <div class="muted">
-                {#if row.blocked}
-                  イベントは受け付けません。解除するには、権限を選んで承認し直します。
-                {:else if row.permissions !== undefined && row.connected}
-                  {describePermissions(row.permissions)}
-                {:else}
-                  許可はありません。
-                {/if}
-              </div>
-            </div>
-          </div>
-          {#if stopped.has(row.client)}
-            <p class="error" role="alert">{stopped.get(row.client)}</p>
+    {#snippet appCard(row: ClientRow)}
+      {@const status = clientStatus(row, ending === row.client)}
+      {@const switches = kindSwitches(row)}
+      <li class="card app-card" data-status={status.id}>
+        <UnverifiedClient meta={NO_META} client={row.client} />
+        <div class="legend app-states">
+          <span class={`badge ${status.tone}`} data-testid="status">
+            {#if status.id === "blocked"}<Icon name="x" size="s" />
+            {:else if status.id === "connected"}<Icon name="check" size="s" />
+            {:else if status.id === "reauthorize"}<Icon name="warn" size="s" />
+            {:else if status.id === "syncing" || status.id === "logging_out"}<Icon
+                name="refresh"
+                size="s"
+              />
+            {/if}
+            {status.label}
+          </span>
+        </div>
+        {#if status.detail !== ""}<p class="muted small">{status.detail}</p>{/if}
+        {#if status.id === "connected"}
+          {#if shared}
+            <p class="kv">
+              <span class="kv-key">最後の利用</span>
+              <span class="kv-val" data-testid="last-used">{lastUsedText(row, now)}</span>
+            </p>
+            <p class="kv">
+              <span class="kv-key">確認なしで署名</span>
+              <span class="kv-val">
+                {switches
+                  .filter((item) => item.on)
+                  .map((item) => kindName(item.kind))
+                  .join("、") || "なし（署名のたびに確認）"}
+              </span>
+            </p>
+          {:else if row.permissions !== undefined}
+            <p class="kv">
+              <span class="kv-key">確認なしで許すこと</span>
+              <span class="kv-val">{describePermissions(row.permissions)}</span>
+            </p>
           {/if}
-          {#if editing?.client === row.client}
+        {/if}
+        {#if stopped.has(row.client)}
+          <p class="error" role="alert">{stopped.get(row.client)}</p>
+        {/if}
+
+        {#if editing?.client === row.client && editing.kind === "unblock"}
+          {#if shared}
+            <TemplateChoice requested={null} showClaims={false} bind:template />
+            <div class="actions">
+              <button type="button" disabled={busy} onclick={unblockShared}>
+                解除して承認する
+              </button>
+              <button type="button" class="secondary" onclick={() => (editing = undefined)}>
+                やめる
+              </button>
+            </div>
+          {:else}
             <PermissionEditor
-              initial={row.permissions !== undefined && row.permissions.methods.length > 0
-                ? row.permissions
-                : MINIMAL_PERMISSIONS}
-              submitLabel={editing.kind === "unblock" ? "解除して承認する" : "この権限にする"}
+              initial={MINIMAL_PERMISSIONS}
+              submitLabel="解除して承認する"
               {busy}
-              notice={shared ? SHARED_NOTICE : undefined}
               onsubmit={approve}
               oncancel={() => {
                 editing = undefined;
               }}
             />
-          {:else}
-            <div class="actions">
-              {#if row.blocked}
+          {/if}
+        {:else if editing?.client === row.client}
+          <PermissionEditor
+            initial={row.permissions !== undefined && row.permissions.methods.length > 0
+              ? row.permissions
+              : MINIMAL_PERMISSIONS}
+            submitLabel="この権限にする"
+            {busy}
+            onsubmit={approve}
+            oncancel={() => {
+              editing = undefined;
+            }}
+          />
+        {:else if confirming === row.client}
+          <div class="strong" role="group" aria-labelledby={`end-${row.client}`}>
+            <p class="hd" id={`end-${row.client}`}>
+              <Icon name="unlink" />このアプリを切断しますか？
+            </p>
+            <p>
+              署名が止まります。アプリにはログアウトを伝えます。つなぎ直すには、あらためて承認が必要です。
+            </p>
+          </div>
+          <div class="actions">
+            <button type="button" class="danger" disabled={busy} onclick={() => logout(row)}>
+              切断する
+            </button>
+            <button type="button" class="secondary" onclick={() => (confirming = undefined)}>
+              やめる
+            </button>
+          </div>
+        {:else}
+          <div class="actions">
+            {#if row.blocked}
+              <button
+                type="button"
+                disabled={busy}
+                onclick={() => {
+                  template = "minimal";
+                  editing = {
+                    client: row.client,
+                    kind: "unblock",
+                    generation: row.session?.generation ?? 0,
+                  };
+                }}
+              >
+                ブロックを解除する
+              </button>
+            {:else}
+              {#if status.id === "connected"}
                 <button
                   type="button"
+                  class="secondary"
+                  aria-expanded={open === row.client}
+                  aria-controls={`perm-${row.client}`}
                   disabled={busy}
-                  onclick={() =>
-                    (editing = {
-                      client: row.client,
-                      kind: "unblock",
-                      generation: row.session?.generation ?? 0,
-                    })}
+                  onclick={() => (open = open === row.client ? undefined : row.client)}
                 >
-                  ブロックを解除する
+                  権限
                 </button>
-              {:else}
-                {#if row.connected && row.session?.state === "known" && !row.logoutPending}
-                  <button
-                    type="button"
-                    class="secondary"
-                    disabled={busy}
-                    onclick={() =>
-                      (editing = {
-                        client: row.client,
-                        kind: "reauthorize",
-                        generation: row.session?.generation ?? 0,
-                      })}
-                  >
-                    権限を変える
-                  </button>
-                  <button
-                    type="button"
-                    class="secondary"
-                    disabled={busy}
-                    onclick={() => restrict(row, "revoke", "権限を取り消しました。")}
-                  >
-                    権限を取り消す
-                  </button>
-                {/if}
-                {#if row.logoutPending || row.session?.state === "known"}
-                  <button
-                    type="button"
-                    class="secondary"
-                    disabled={busy}
-                    onclick={() => logout(row)}
-                  >
-                    {row.logoutPending || stopped.has(row.client)
-                      ? "ログアウトを再試行する"
-                      : "ログアウトさせる"}
-                  </button>
-                {/if}
+              {/if}
+              {#if row.logoutPending || stopped.has(row.client)}
+                <button type="button" class="secondary" disabled={busy} onclick={() => logout(row)}>
+                  切断を再試行する
+                </button>
+              {:else if row.session?.state === "known" && status.id !== "logging_out"}
+                <button
+                  type="button"
+                  class="danger"
+                  disabled={busy}
+                  onclick={() => (confirming = row.client)}
+                >
+                  切断
+                </button>
+              {/if}
+              {#if status.id !== "connected"}
                 <button
                   type="button"
                   class="danger"
@@ -319,11 +426,135 @@
                   ブロックする
                 </button>
               {/if}
+            {/if}
+          </div>
+        {/if}
+
+        {#if open === row.client && status.id === "connected" && editing === undefined && confirming !== row.client}
+          <section class="perm-panel" id={`perm-${row.client}`} aria-label="このアプリの権限">
+            <h3 class="section">確認なしで署名する種類</h3>
+            <div class="list switches">
+              {#each switches as item (item.kind)}
+                <label class="inline switch-row">
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    class="sw"
+                    checked={item.on}
+                    disabled={busy}
+                    onchange={(event) => {
+                      // 表示は保存した結果（取り直した一覧）に従う。押した時点では元に戻し、確定後に反映する。
+                      const on = event.currentTarget.checked;
+                      event.currentTarget.checked = item.on;
+                      setKind(row, item.kind, on);
+                    }}
+                  />
+                  <span class="tx">
+                    <b>{item.label}</b>
+                    <span>{item.on ? "確認なしで署名" : "署名のたびに確認"}</span>
+                  </span>
+                </label>
+              {/each}
             </div>
-          {/if}
-        </li>
+            {#if shared}
+              <p class="muted small" data-testid="shared-note">{SHARED_KIND_NOTE}</p>
+              <p class="muted small">{SHARED_GRANT_NOTE}</p>
+              {#if (row.permissionsV2?.legacyKindRanges ?? []).length > 0}
+                <p class="notice" data-testid="legacy-ranges">
+                  旧版で許可した範囲: kind {formatKindRanges(
+                    row.permissionsV2?.legacyKindRanges ?? [],
+                  )}。
+                  範囲の中の通常の種類は確認なしで署名します。種類ごとに、上のスイッチで切れます。
+                </p>
+              {/if}
+              <h3 class="section">「今後自動」にした個別の許可</h3>
+              {@const grants = cryptoGrants(row, userKey)}
+              {#if grants.length === 0}
+                <p class="muted small">ありません。</p>
+              {:else}
+                <ul class="list" aria-label="個別の許可の一覧">
+                  {#each grants as grant (`${grant.method}:${grant.peer}`)}
+                    <li>
+                      <span class="ic"><Icon name="key" /></span>
+                      <span class="tx">
+                        <b>{grant.title}</b>
+                        <span class={grant.warning ? "warn-text" : ""}>{grant.note}</span>
+                      </span>
+                      <button
+                        type="button"
+                        class="secondary small"
+                        disabled={busy}
+                        aria-label={`「${grant.title}」を取り消す`}
+                        onclick={() => revokeGrant(row, grant)}
+                      >
+                        取り消す
+                      </button>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            {:else}
+              <p class="muted small">
+                オフの種類は確認なしでは署名しません（従来の方式では拒否します）。メソッドや範囲は「詳しく設定する」で変えられます。
+              </p>
+              <div class="actions">
+                <button
+                  type="button"
+                  class="secondary"
+                  disabled={busy}
+                  onclick={() =>
+                    (editing = {
+                      client: row.client,
+                      kind: "reauthorize",
+                      generation: row.session?.generation ?? 0,
+                    })}
+                >
+                  詳しく設定する
+                </button>
+              </div>
+            {/if}
+            <div class="actions">
+              <button
+                type="button"
+                class="secondary"
+                disabled={busy}
+                onclick={() => restrict(row, "revoke", "権限を取り消しました。")}
+              >
+                すべての許可を取り消す
+              </button>
+              <button
+                type="button"
+                class="danger"
+                disabled={busy}
+                onclick={() => restrict(row, "block", "ブロックしました。")}
+              >
+                ブロックする
+              </button>
+            </div>
+          </section>
+        {/if}
+      </li>
+    {/snippet}
+
+    <ul class="plain app-list" aria-label="接続アプリの一覧">
+      {#each active as row (row.client)}
+        {@render appCard(row)}
       {/each}
     </ul>
+    {#if ended.length > 0}
+      <details class="ended-apps">
+        <summary>終了した接続（{ended.length}）</summary>
+        <p class="muted small">
+          ログアウト済みなど、いまは署名を頼めない接続です。ログアウト済みの記録は、30
+          日を過ぎるとサーバが自動で整理します。
+        </p>
+        <ul class="plain app-list" aria-label="終了した接続の一覧">
+          {#each ended as row (row.client)}
+            {@render appCard(row)}
+          {/each}
+        </ul>
+      </details>
+    {/if}
     {#if shared}
       <h2 class="section">どのアプリでも、いつも毎回確認する種類</h2>
       <p class="muted small">

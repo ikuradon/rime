@@ -1,7 +1,10 @@
 import type { ClientSession, ClientSessionList } from "@rime/api-types";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
+import type { PermissionsV2 } from "../sync/types.ts";
 import { loadLogouts } from "./client-logout.ts";
+import { lastUsedOf, type LastUsed } from "./client-usage.ts";
+import { isV2, unchangedSince } from "./kind-grants.ts";
 import { append, pendingStorage, snapshotOf, type ClientSettings } from "./client-settings.ts";
 
 export { logoutClient, resumeLogouts } from "./client-logout.ts";
@@ -17,6 +20,10 @@ export interface ClientRow {
   session: ClientSession | undefined;
   connectionSeq: number;
   logoutPending: boolean;
+  /** 版 2（共有）の、端末の判断が使う権限（署名の kind・旧版の範囲・相手ごとの暗号）。版 1 では undefined。 */
+  permissionsV2?: PermissionsV2;
+  /** 版 2 の検証済みの履歴から: このアプリの成功した署名・暗号の最後の時刻（接続・再公開・拒否・失敗を除く）。 */
+  lastUsed?: LastUsed;
 }
 
 /** 一覧: 権限ログの状態（端末が判断した正）とサーバの行（世代）を合わせる。 */
@@ -31,9 +38,13 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
       .filter((row) => row.signer_key === settings.signerKey)
       .map((row) => [row.client_key, row] as const),
   );
+  const shared = settings.api.protocol === 2;
+  const used = lastUsedOf(snapshot);
   const rows = new Map<string, ClientRow>();
   for (const [client, state] of snapshot.clients) {
     const session = sessions.get(client);
+    const v2 = shared ? snapshot.permissionsV2?.(client) : undefined;
+    const lastUsed = used.get(client);
     rows.set(client, {
       client,
       connected: state.connected,
@@ -42,6 +53,8 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
       session,
       connectionSeq: snapshot.connectionSeq?.(client) ?? 0,
       logoutPending: pending.has(client),
+      ...(v2 === undefined ? {} : { permissionsV2: v2 }),
+      ...(lastUsed === undefined ? {} : { lastUsed }),
     });
   }
   for (const [client, session] of sessions) {
@@ -89,7 +102,7 @@ export interface PendingApproval {
   client: string;
   expectedGeneration: number;
   kind: "unblock" | "reauthorize";
-  permissions: Permissions;
+  permissions: Permissions | PermissionsV2;
   /** http: StartSessionRequest の結果が未確定。confirm: サーバは受理済みで、ログの確定だけが残る。 */
   stage: "http" | "confirm";
 }
@@ -197,13 +210,17 @@ async function finishApproval(
 /**
  * block の解除と、承認のし直し。広げる変更なので仮の記録 → StartSessionRequest → 確定の順。
  * `expectedGeneration` は利用者に見せた行の世代。サーバが 409 を返したら、取り直して再判断してもらう。
+ * 版 1 は Permissions、版 2 は PermissionsV2 を記録する（権限ログの版が受け付ける形）。
+ * `shown` を渡すと、追記の直前の最新ログでこのアプリの権限が `shown` から変わっていれば（別の端末・タブの取り消し
+ * など、サーバの世代には現れない変更）、何も書かずに conflict で止める。
  */
 export async function approveClient(
   settings: ClientSettings,
   client: string,
   kind: "unblock" | "reauthorize",
-  permissions: Permissions,
+  permissions: Permissions | PermissionsV2,
   expectedGeneration: number,
+  shown?: Permissions | PermissionsV2,
 ): Promise<ClientSession | undefined> {
   const op: PendingApproval = {
     operationId: opId(),
@@ -213,13 +230,22 @@ export async function approveClient(
     permissions,
     stage: "http",
   };
-  await append(settings, {
-    kind: "approve_session",
-    client,
-    operationId: op.operationId,
-    expectedGeneration,
-    effect: { kind, permissions },
-  });
+  await append(
+    settings,
+    {
+      kind: "approve_session",
+      client,
+      operationId: op.operationId,
+      expectedGeneration,
+      effect: isV2(permissions) ? { kind, permissionsV2: permissions } : { kind, permissions },
+    },
+    shown === undefined
+      ? undefined
+      : (snapshot) =>
+          unchangedSince(snapshot, client, shown)
+            ? Promise.resolve(true)
+            : Promise.reject(new ApiFailure("conflict")),
+  );
   return finishApproval(settings, op);
 }
 

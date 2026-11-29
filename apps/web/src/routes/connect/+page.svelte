@@ -1,9 +1,12 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- 接続の画面の配線の入口。読み取り・確認・両方の版の付与の部品の import がある
   import { app } from "../../lib/ui/app.svelte.ts";
   import CopyBox from "../../lib/ui/components/CopyBox.svelte";
   import ConnectPreview from "../../lib/ui/components/ConnectPreview.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import QrScanner from "../../lib/ui/components/QrScanner.svelte";
+  import TemplateChoice from "../../lib/ui/components/TemplateChoice.svelte";
+  import { templateCards } from "../../lib/ui/confirm-view.ts";
   import { describeError } from "../../lib/ui/messages.ts";
   import {
     MINIMAL_PERMISSIONS,
@@ -11,7 +14,8 @@
     type NostrConnectInfo,
   } from "../../lib/ui/permissions.ts";
   import { pageSigner } from "../../lib/ui/signer.ts";
-  import type { Permissions } from "../../lib/policy/index.ts";
+  import type { OutboundGrant } from "../../lib/signer/index.ts";
+  import type { PermissionTemplate } from "../../lib/signer/templates.ts";
 
   let bunker = $state("");
   let error = $state("");
@@ -23,6 +27,21 @@
   // `id` は確認ごとに変わり、権限の編集状態を確認の対象に結び付ける。
   let confirmed = $state<{ id: number; uri: string; info: NostrConnectInfo } | undefined>();
   let confirmations = 0;
+  // 共有（API 版 2）は、カードを選んでから「つなぐ」（付与は署名器が同じテンプレートを展開する）。
+  // 従来（版 1）は、今までどおりメソッドと kind の範囲を選ぶ。
+  const shared = $derived(app.account?.api.protocol === 2);
+  let template = $state<PermissionTemplate>("minimal");
+  const chosen = $derived(
+    confirmed === undefined
+      ? undefined
+      : templateCards(confirmed.info.requestedRaw).find((card) => card.id === template),
+  );
+
+  function confirm(uri: string, info: NostrConnectInfo): void {
+    // 確認の対象が変わったら、テンプレートの選択も既定（最小）に戻す。
+    template = "minimal";
+    confirmed = { id: (confirmations += 1), uri, info };
+  }
 
   async function makeBunker(): Promise<void> {
     const account = app.account;
@@ -46,7 +65,8 @@
     notice = "";
     const uri = pasted.trim();
     const info = readNostrConnect(uri);
-    confirmed = info === null ? undefined : { id: (confirmations += 1), uri, info };
+    if (info === null) confirmed = undefined;
+    else confirm(uri, info);
     if (info === null) {
       error =
         "nostrconnect:// の形式ではありません。クライアントが出したコードをそのまま貼ってください。";
@@ -72,10 +92,10 @@
       return;
     }
     pasted = text;
-    confirmed = { id: (confirmations += 1), uri: text, info };
+    confirm(text, info);
   }
 
-  async function connect(permissions: Permissions): Promise<void> {
+  async function connect(grant: OutboundGrant): Promise<void> {
     const account = app.account;
     const target = confirmed;
     if (account === undefined || target === undefined || busy) return;
@@ -84,7 +104,7 @@
     busy = true;
     error = "";
     try {
-      const result = await pageSigner(account).connectOutbound(target.uri, permissions);
+      const result = await pageSigner(account).connectOutbound(target.uri, grant);
       if (result.kind === "completed") {
         notice = "つながりました。クライアントの画面で確かめてください。";
         pasted = "";
@@ -172,16 +192,39 @@
       </div>
       {#if confirmed !== undefined}
         {@const info = confirmed.info}
-        <ConnectPreview {info} />
-        <!-- 確認の対象が変わったら権限の編集状態を捨てて既定に戻す。 -->
-        {#key confirmed.id}
-          <PermissionEditor
-            initial={MINIMAL_PERMISSIONS}
-            submitLabel="承認してつなぐ"
-            {busy}
-            onsubmit={connect}
-          />
-        {/key}
+        <ConnectPreview {info} legacy={!shared} />
+        {#if shared}
+          <!-- 読み取り・貼り付けだけでは接続しない。カードを選んでから「つなぐ」（5.5、オーナーの決定 3）。 -->
+          {#key confirmed.id}
+            <TemplateChoice requested={info.requestedRaw} bind:template />
+          {/key}
+          <div class="actions stack">
+            <button type="button" class="two" disabled={busy} onclick={() => connect({ template })}>
+              <span>つなぐ（{chosen?.label}）</span>
+              <small>{chosen?.grants}</small>
+            </button>
+            <button
+              type="button"
+              class="secondary"
+              disabled={busy}
+              onclick={() => {
+                confirmed = undefined;
+              }}
+            >
+              やめる
+            </button>
+          </div>
+        {:else}
+          <!-- 確認の対象が変わったら権限の編集状態を捨てて既定に戻す。 -->
+          {#key confirmed.id}
+            <PermissionEditor
+              initial={MINIMAL_PERMISSIONS}
+              submitLabel="承認してつなぐ"
+              {busy}
+              onsubmit={(permissions) => connect({ permissions })}
+            />
+          {/key}
+        {/if}
       {/if}
     </section>
   {/if}

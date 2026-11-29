@@ -717,7 +717,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     candidates = [fixture.switched];
     try {
       await readyPool.ready.promise;
-      expect((await primary.connectOutbound(uri, permissions)).kind).toBe("completed");
+      expect((await primary.connectOutbound(uri, { permissions })).kind).toBe("completed");
       const client = await waiting;
       try {
         expect(client.bp.pubkey).toBe(signerKey);
@@ -784,7 +784,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     try {
       const line = await run.firstLine;
       await expect.poll(old.subscriptions, { timeout: 5_000 }).toBeGreaterThan(prior);
-      expect((await primary.connectOutbound(line, permissions)).kind).toBe("completed");
+      expect((await primary.connectOutbound(line, { permissions })).kind).toBe("completed");
       expect(await run.done).toBe(true);
       expect(old.subscriptions()).toBeGreaterThanOrEqual(prior + 2);
       await expect.poll(old.connections, { timeout: 5_000 }).toBe(0);
@@ -1283,7 +1283,7 @@ describe.skipIf(!e2eEnabled)("development Relay CA", () => {
         relays: [fixture.external],
         secret: opId(),
       });
-      expect(await signer.connectOutbound(uri, permissions)).toEqual({ kind: "released" });
+      expect(await signer.connectOutbound(uri, { permissions })).toEqual({ kind: "released" });
     } finally {
       dispose(d1);
       await fixture.server.close();

@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines -- one page: list states, logout, legacy and shared permission panels */
 import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { ApiFailure } from "../../lib/api/error.ts";
@@ -16,6 +17,8 @@ const mocks = vi.hoisted(() => ({
     vi.fn<
       (s: unknown, c: string, k: string, p: { methods: string[] }, g: number) => Promise<void>
     >(),
+  setSignKind: vi.fn<(s: unknown, row: unknown, kind: number, on: boolean) => Promise<void>>(),
+  revokeScope: vi.fn<(s: unknown, c: string, scope: unknown) => Promise<void>>(),
 }));
 
 const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2 }));
@@ -27,14 +30,19 @@ vi.mock("../../lib/ui/app.svelte.ts", () => ({
         get protocol() {
           return protocol.value;
         },
+        now: () => 1_800_000_000,
       },
       log: {},
       accountId: "aa".repeat(32),
-      identity: { signer: { groupKey: "cc".repeat(32) } },
+      identity: { signer: { groupKey: "cc".repeat(32) }, user: { groupKey: "ee".repeat(32) } },
     },
   },
 }));
 vi.mock("../../lib/ui/clients.ts", () => mocks);
+vi.mock("../../lib/ui/client-permissions.ts", () => ({
+  setSignKind: mocks.setSignKind,
+  revokeScope: mocks.revokeScope,
+}));
 
 const { default: Page } = await import("./+page.svelte");
 
@@ -63,7 +71,8 @@ afterEach(() => {
 test("edits a connected client's permissions and re-approves with the new set", async () => {
   render(Page);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "権限を変える" }));
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(screen.getByRole("button", { name: "詳しく設定する" }));
   await user.click(screen.getByLabelText("暗号化する（NIP-44）"));
   await user.click(screen.getByRole("button", { name: "この権限にする" }));
   await waitFor(() => {
@@ -80,7 +89,8 @@ test("edits a connected client's permissions and re-approves with the new set", 
 test("blocks with the server's generation, then lifts the block with chosen permissions", async () => {
   render(Page);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "ブロックする" }));
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(screen.getByRole("button", { name: "ブロックする" }));
   await waitFor(() => {
     expect(mocks.restrictClient).toHaveBeenCalledWith(expect.anything(), client, "block", 3);
   });
@@ -99,7 +109,9 @@ test("blocks with the server's generation, then lifts the block with chosen perm
 test("a generation conflict reloads the list and tells the user", async () => {
   mocks.logoutClient.mockRejectedValueOnce(new ApiFailure("conflict", 409));
   render(Page);
-  await userEvent.setup().click(await screen.findByRole("button", { name: "ログアウトさせる" }));
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "切断" }));
+  await user.click(screen.getByRole("button", { name: "切断する" }));
   await waitFor(() => {
     expect(mocks.listClients).toHaveBeenCalledTimes(2);
   });
@@ -111,7 +123,8 @@ test("shows progress and lets the user retry a logout before showing completion"
   mocks.logoutClient.mockReturnValueOnce(action.promise).mockResolvedValueOnce();
   render(Page);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "ログアウトさせる" }));
+  await user.click(await screen.findByRole("button", { name: "切断" }));
+  await user.click(screen.getByRole("button", { name: "切断する" }));
   expect(screen.getByText("ログアウト中")).toBeTruthy();
   expect(screen.queryByText("ログアウト済み")).toBeNull();
   expect(screen.queryByText("ログアウトしました。")).toBeNull();
@@ -121,7 +134,7 @@ test("shows progress and lets the user retry a logout before showing completion"
   expect((await screen.findByRole("alert")).textContent).toContain(
     "ログアウトを完了できませんでした",
   );
-  const retry = await screen.findByRole("button", { name: "ログアウトを再試行する" });
+  const retry = await screen.findByRole("button", { name: "切断を再試行する" });
   expect(screen.queryByText("ログアウト済み")).toBeNull();
   mocks.listClients.mockResolvedValue([
     { ...row(false), connected: false, session: { generation: 4, state: "logged_out" } },
@@ -131,13 +144,16 @@ test("shows progress and lets the user retry a logout before showing completion"
   expect(screen.getByText("ログアウトしました。")).toBeTruthy();
 });
 
-test("a server-known row with no log permission can still be logged out", async () => {
+test("a server-known row with no log permission is shown as needing re-approval and can still be logged out", async () => {
   mocks.listClients.mockResolvedValue([{ ...row(false), connected: false }]);
   mocks.logoutClient.mockResolvedValueOnce();
   render(Page);
-  expect(await screen.findByText("同期中")).toBeTruthy();
+  expect(await screen.findByText("再承認が必要")).toBeTruthy();
+  expect(screen.getByText(/署名はしません/u)).toBeTruthy();
   expect(screen.queryByText("ログアウト済み")).toBeNull();
-  await userEvent.setup().click(screen.getByRole("button", { name: "ログアウトさせる" }));
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "切断" }));
+  await user.click(screen.getByRole("button", { name: "切断する" }));
   expect(mocks.logoutClient).toHaveBeenCalledWith(
     expect.anything(),
     expect.objectContaining({ client, connected: false }),
@@ -178,7 +194,7 @@ test("resumes pending logouts on mount, foreground return, and a sync notificati
 });
 
 function clientCard(key: string) {
-  const card = screen.getByTitle(key).closest("li");
+  const card = screen.getByText(key).closest("li");
   if (card === null) throw new Error("missing client row");
   return within(card);
 }
@@ -202,7 +218,7 @@ test("shows all definitive failures by row even after a transient failure and a 
   const disconnected = { ...row(false), connected: false, logoutPending: false };
   mocks.listClients.mockResolvedValue([disconnected, { ...disconnected, client: other }]);
   render(Page);
-  await screen.findAllByRole("button", { name: "ログアウトを再試行する" });
+  await screen.findAllByRole("button", { name: "切断を再試行する" });
   await waitFor(() => {
     expect(refreshButton().disabled).toBe(false);
   });
@@ -220,10 +236,10 @@ test("shows all definitive failures by row even after a transient failure and a 
   mocks.logoutClient.mockResolvedValueOnce();
   await userEvent
     .setup()
-    .click(clientCard(client).getByRole("button", { name: "ログアウトを再試行する" }));
+    .click(clientCard(client).getByRole("button", { name: "切断を再試行する" }));
   expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
   expect(clientCard(client).queryByRole("alert")).toBeNull();
-  expect(clientCard(other).getByRole("button", { name: "ログアウトを再試行する" })).toBeTruthy();
+  expect(clientCard(other).getByRole("button", { name: "切断を再試行する" })).toBeTruthy();
 });
 
 test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {
@@ -252,12 +268,35 @@ test("a failing resume of a saved approval is shown, not swallowed", async () =>
   expect(await screen.findByText("接続中")).toBeTruthy();
 });
 
-test("shared (API 2): lists what is always confirmed and always denied, and warns before applying an edit", async () => {
+const peer = "12".repeat(32);
+const self = "ee".repeat(32);
+const sharedRow = {
+  ...row(false),
+  permissions: {
+    methods: ["sign_event"],
+    kinds: [
+      { from: 1, to: 1 },
+      { from: 7, to: 7 },
+    ],
+  },
+  permissionsV2: {
+    signKinds: [1, 7, 9802],
+    legacyKindRanges: [{ from: 20, to: 22 }],
+    crypto: [
+      { method: "nip44_encrypt", peer },
+      { method: "nip44_decrypt", peer: self },
+    ],
+  },
+  lastUsed: { at: 1_800_000_000 - 60, method: "sign_event", eventKind: 7 },
+};
+
+test("shared (API 2): lists what is always confirmed and always denied, and explains what stays manual (G1)", async () => {
   protocol.value = 2;
+  mocks.listClients.mockResolvedValue([sharedRow]);
   const { alwaysConfirm } = await import("../../lib/signer/sign-rules.ts");
   render(Page);
-  await screen.findByRole("button", { name: "権限を変える" });
-  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("アプリ");
+  const open = await screen.findByRole("button", { name: "権限" });
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("接続アプリ");
   const confirm = screen.getByRole("list", { name: "いつも毎回確認する種類の一覧" });
   expect(within(confirm).getAllByRole("listitem")).toHaveLength(alwaysConfirm.size);
   expect(within(confirm).getByText("プロフィール · kind 0")).toBeTruthy();
@@ -266,18 +305,130 @@ test("shared (API 2): lists what is always confirmed and always denied, and warn
   expect(screen.queryByTestId("legacy-note")).toBeNull();
   const denied = screen.getByRole("list", { name: "常に拒否する種類の一覧" });
   expect(within(denied).getByText(/kind 24133/u)).toBeTruthy();
-  // 権限のスイッチは checkbox のまま、状態を role=switch で伝える。適用の前に、保存される範囲と消える許可を伝える。
-  await userEvent.setup().click(screen.getByRole("button", { name: "権限を変える" }));
-  expect(screen.getAllByRole("switch")).toHaveLength(7);
-  const notice = screen.getByTestId("editor-notice").textContent;
-  expect(notice).toContain(
-    "版 2 の自動署名に反映されるのは、「イベントに署名する」と kind の範囲だけ",
-  );
-  expect(notice).toContain("暗号などのほかのスイッチは反映されません");
-  expect(notice).toContain("相手ごとの暗号の許可は消え");
+  // 一覧の行: 最後の利用（履歴から）と、確認なしで署名する種類。
+  expect(screen.getByTestId("last-used").textContent).toMatch(/（署名 · リアクション）$/u);
+  expect(open.getAttribute("aria-expanded")).toBe("false");
+  await userEvent.setup().click(open);
+  expect(open.getAttribute("aria-expanded")).toBe("true");
+  // 範囲のテキストの入力やメソッドのスイッチは出さない（5.1: 数字入力・範囲編集の UI は設けない）。
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByLabelText("暗号化する（NIP-44）")).toBeNull();
+  const note = screen.getByTestId("shared-note").textContent;
+  // G1: 範囲の中でも、限定の kind は自動で署名しない。
+  expect(note).toContain("kind 22242・27235・9734・30078");
+  expect(note).toContain("自動では署名せず、確認します");
+  expect(note).toContain("Blossom（kind 24242）");
+  // 以前の注意（暗号の許可が消える）は、事実でなくなったので出さない。
+  expect(document.body.textContent).not.toContain("相手ごとの暗号の許可は消え");
+  expect(screen.getByText(/相手ごとの暗号の許可と、旧版の範囲はそのまま残ります/u)).toBeTruthy();
+  expect(screen.getByTestId("legacy-ranges").textContent).toContain("kind 20-22");
 });
 
-test("legacy (API 1, the default): no always-confirm promise, the legacy rule is explained, no shared warning", async () => {
+const state = (name: RegExp) => screen.getByRole<HTMLInputElement>("switch", { name }).checked;
+const key = (n: number) => n.toString(16).padStart(2, "0").repeat(32);
+
+test("shared (API 2): one switch per kind reflects the grant and saves only that kind", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([sharedRow]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  const switches = screen.getAllByRole<HTMLInputElement>("switch");
+  // テンプレート（広め）の 10 種類と、すでに許可している通常の種類（9802）。
+  expect(switches).toHaveLength(11);
+  expect(state(/kind 1 /u)).toBe(true);
+  expect(state(/kind 7 /u)).toBe(true);
+  expect(state(/kind 6 /u)).toBe(false);
+  // 旧版の範囲（20-22）に入る種類も ON に見える（判断と同じ条件）。
+  expect(state(/kind 21 /u)).toBe(true);
+  expect(state(/kind 9802/u)).toBe(true);
+  await user.click(screen.getByRole("switch", { name: /kind 6 /u }));
+  await waitFor(() => {
+    expect(mocks.setSignKind).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ client, permissionsV2: sharedRow.permissionsV2 }),
+      6,
+      true,
+    );
+  });
+  expect(await screen.findByText("「リポスト」を確認なしで署名するようにしました。")).toBeTruthy();
+  // 保存のあとも欄は開いたまま。表示は取り直した一覧（判断に使う最新の権限）に従う。
+  expect(screen.getByRole<HTMLInputElement>("switch", { name: /kind 6 /u }).checked).toBe(false);
+  await user.click(screen.getByRole("switch", { name: /kind 7 /u }));
+  await waitFor(() => {
+    expect(mocks.setSignKind).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.anything(),
+      7,
+      false,
+    );
+  });
+});
+
+test("shared (API 2): each 今後自動 crypto grant is listed with its warning and revoked one by one", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([sharedRow]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  const grants = screen.getByRole("list", { name: "個別の許可の一覧" });
+  const items = within(grants).getAllByRole("listitem");
+  expect(items).toHaveLength(2);
+  expect(items[0]?.textContent).toContain("暗号化（NIP-44）・相手 12121212…121212");
+  expect(items[0]?.textContent).toContain("この相手との内容が、このアプリに渡り得ます");
+  expect(items[1]?.textContent).toContain("復号（NIP-44）・自分宛て");
+  expect(items[1]?.textContent).toContain("ほかの自分宛てのデータも");
+  // ボタンの名前は、どの許可を取り消すかまで言う（同じ「取り消す」が並ぶため）。
+  await user.click(
+    within(grants).getByRole("button", {
+      name: "「暗号化（NIP-44）・相手 12121212…121212」を取り消す",
+    }),
+  );
+  await waitFor(() => {
+    expect(mocks.revokeScope).toHaveBeenCalledWith(expect.anything(), client, {
+      method: "nip44_encrypt",
+      peer,
+    });
+  });
+  expect(mocks.approveClient).not.toHaveBeenCalled();
+});
+
+test("shared (API 2): a conflicting concurrent change closes the panel and asks to re-check", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([sharedRow]);
+  mocks.setSignKind.mockRejectedValueOnce(new ApiFailure("conflict", 409));
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(screen.getByRole("switch", { name: /kind 6 /u }));
+  expect((await screen.findByRole("alert")).textContent).toContain("別の操作と重なりました");
+  await waitFor(() => {
+    expect(mocks.listClients).toHaveBeenCalledTimes(2);
+  });
+});
+
+test("shared (API 2): unblocking chooses a template card and grants its expansion", async () => {
+  protocol.value = 2;
+  const { expandTemplate } = await import("../../lib/signer/templates.ts");
+  mocks.listClients.mockResolvedValue([row(true)]);
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "ブロックを解除する" }));
+  expect(screen.queryByRole("switch")).toBeNull();
+  await user.click(screen.getByRole("radio", { name: /^基本/u }));
+  await user.click(screen.getByRole("button", { name: "解除して承認する" }));
+  await waitFor(() => {
+    expect(mocks.approveClient).toHaveBeenCalledWith(
+      expect.anything(),
+      client,
+      "unblock",
+      expandTemplate("basic", null),
+      3,
+    );
+  });
+});
+
+test("legacy (API 1, the default): no always-confirm promise, the legacy rule is explained, kind switches save through the legacy range", async () => {
   const { decide } = await import("../../lib/policy/index.ts");
   // 従来の判断では、範囲に入れた kind 3 は確認なしで許可される。画面の説明はこれに合わせる。
   const connected = {
@@ -288,13 +439,59 @@ test("legacy (API 1, the default): no always-confirm promise, the legacy rule is
   const event = { kind: 3, created_at: 1, tags: [], content: "", pubkey: "" };
   expect(decide(connected, { id: "r", method: "sign_event", event }).kind).toBe("allow");
   render(Page);
-  await screen.findByRole("button", { name: "権限を変える" });
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
   expect(screen.queryByRole("list", { name: "いつも毎回確認する種類の一覧" })).toBeNull();
   expect(screen.queryByText(/「今後自動」にはできません/u)).toBeNull();
   expect(screen.getByTestId("legacy-note").textContent).toContain("従来の方式（版 1）");
   expect(
     within(screen.getByRole("list", { name: "常に拒否する種類の一覧" })).getByText(/kind 24133/u),
   ).toBeTruthy();
-  await userEvent.setup().click(screen.getByRole("button", { name: "権限を変える" }));
-  expect(screen.queryByTestId("editor-notice")).toBeNull();
+  expect(screen.queryByTestId("shared-note")).toBeNull();
+  expect(screen.queryByText("最後の利用")).toBeNull();
+  expect(screen.getByRole<HTMLInputElement>("switch", { name: /kind 1 /u }).checked).toBe(true);
+  expect(screen.getByRole<HTMLInputElement>("switch", { name: /kind 6 /u }).checked).toBe(false);
+  await user.click(screen.getByRole("switch", { name: /kind 1 /u }));
+  await waitFor(() => {
+    expect(mocks.setSignKind).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ client }),
+      1,
+      false,
+    );
+  });
+});
+
+test("each state is named in words, and ended connections are kept apart", async () => {
+  mocks.listClients.mockResolvedValue([
+    { ...row(false), client: key(1) },
+    { ...row(true), client: key(2) },
+    {
+      ...row(false),
+      client: key(3),
+      connected: false,
+      session: { generation: 2, state: "logged_out" },
+    },
+    { ...row(false), client: key(4), session: undefined },
+    { ...row(false), client: key(5), connected: false },
+    { ...row(false), client: key(6), logoutPending: true },
+  ]);
+  render(Page);
+  await screen.findByText("接続中");
+  const label = (n: number) => clientCard(key(n)).getByTestId("status").textContent?.trim();
+  expect(label(1)).toBe("接続中");
+  expect(label(2)).toBe("ブロック中");
+  expect(label(3)).toBe("ログアウト済み");
+  expect(label(4)).toBe("同期中");
+  expect(label(5)).toBe("再承認が必要");
+  expect(label(6)).toBe("ログアウト中");
+  expect(clientCard(key(2)).getByText(/新しい依頼も届きません/u)).toBeTruthy();
+  expect(clientCard(key(3)).getByText(/アプリ側でつなぎ直してください/u)).toBeTruthy();
+  // ログアウト済みは「終了した接続」に分け、署名の操作を出さない。
+  const endedList = screen.getByRole("list", { name: "終了した接続の一覧" });
+  expect(within(endedList).getAllByRole("listitem")).toHaveLength(1);
+  expect(clientCard(key(3)).queryByRole("button", { name: "権限" })).toBeNull();
+  expect(clientCard(key(3)).queryByRole("button", { name: "切断" })).toBeNull();
+  expect(clientCard(key(2)).queryByRole("button", { name: "切断" })).toBeNull();
+  expect(clientCard(key(6)).getByRole("button", { name: "切断を再試行する" })).toBeTruthy();
 });
