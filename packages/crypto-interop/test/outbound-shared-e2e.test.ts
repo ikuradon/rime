@@ -14,6 +14,7 @@ import { opId } from "../../../apps/web/src/lib/api/index.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { isApiError, Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import {
+  deleteSettledOutboundResults,
   LogStore,
   observeCurrentDevice,
   observeCurrentPairing,
@@ -31,6 +32,7 @@ import {
 } from "../../../apps/web/src/lib/sync/integration-support.ts";
 import type * as DecisionWire from "../../../apps/web/src/lib/sync/decision-wire.ts";
 import type { LogDecision, PermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
+import { outcomeRetention } from "../../../apps/web/src/lib/sync/shared-state.ts";
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import { syncMembership } from "../../../apps/web/src/lib/ui/membership.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
@@ -619,6 +621,73 @@ test.skipIf(!e2eEnabled)(
       expect(before.clients.get(signer.client)?.connected).not.toBe(true);
       await b.log.reconcileOutbound?.();
       expect((await current(b.log)).head).toEqual(before.head);
+    }),
+);
+
+test.skipIf(!e2eEnabled)(
+  "the result journal prunes superseded settlements while expired uncertainty remains fenced",
+  () =>
+    scenario(async (fixture, a, _b, accountId) => {
+      const writer = await source(fixture, a, accountId, "success");
+      const { client, ref, signerKey, journal, api } = writer;
+      const save = saveOutboundResult.bind(undefined, a.db, ref);
+      const read = () => outboundResults(a.db, ref, signerKey);
+      const start = api.now() - outcomeRetention - 130;
+      const makeReservation = async (at: number) => {
+        const sending = {
+          phase: "reserving",
+          body: { op_id: opId(), account_id: accountId, client_key: client },
+          owner: ref.key,
+          origin: ref.origin,
+          signer: signerKey,
+          startedAt: at * 1000,
+        } as const;
+        const reserved = {
+          ...sending,
+          phase: "reserved",
+          jobId: opId(),
+          fence: 1,
+          deadline: at + 120,
+          started: true,
+        } as const;
+        expect(await save(undefined, sending)).toBe(true);
+        expect(await save(sending, reserved)).toBe(true);
+        return reserved;
+      };
+      const closed = { ...(await makeReservation(start)), phase: "closed" } as const;
+      const older = await makeReservation(start + 1);
+      const newest = await makeReservation(start + 2);
+      const rows = await read();
+      const sameJob = rows?.find(({ body }) => body.op_id === closed.body.op_id);
+      assert(sameJob?.phase === "reserved");
+      expect(await save(sameJob, closed)).toBe(true);
+
+      await deleteSettledOutboundResults(a.db, ref, signerKey, [{ ...closed, fence: 2 }]);
+      expect((await read())?.map(({ phase }) => phase)).toEqual(["reserved", "reserved", "closed"]);
+
+      const lookup = vi.spyOn(Jobs.prototype, "outcome");
+      const clock = vi.spyOn(api, "now").mockReturnValue(newest.deadline + outcomeRetention);
+      try {
+        await expect(journal.check(client, true)).resolves.toMatchObject({ kind: "unknown" });
+        expect(lookup).toHaveBeenCalledExactlyOnceWith(newest.jobId);
+        lookup.mockClear();
+        clock.mockReturnValue(newest.deadline + outcomeRetention + 1);
+
+        expect(await journal.list()).toHaveLength(1);
+        await expect(journal.check(client, true)).resolves.toMatchObject({ kind: "unknown" });
+        expect(lookup).not.toHaveBeenCalled();
+        expect((await read())?.map(({ body }) => body.op_id)).toEqual([
+          newest.body.op_id,
+          older.body.op_id,
+        ]);
+        await expect(journal.connect(writer.uri, "minimal")).resolves.toMatchObject({
+          kind: "unknown",
+        });
+        expect(writer.reservations).toHaveLength(0);
+      } finally {
+        clock.mockRestore();
+        lookup.mockRestore();
+      }
     }),
 );
 

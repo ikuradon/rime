@@ -1,6 +1,7 @@
 import type { StartOutboundRequest } from "@rime/api-types";
 import { currentStores, sameActiveDevice, type CurrentDeviceRef } from "./current-device.ts";
 import { onSuccess, transact, write, type DbSource } from "./db.ts";
+import { compareDeleteOp } from "./ops.ts";
 import { isOpRecord, row } from "./records.ts";
 import { STORES, type OpRecord } from "./schema.ts";
 
@@ -120,6 +121,15 @@ function scopeMatches(result: OutboundResultRow, ref: CurrentDeviceRef, signer: 
   );
 }
 
+function encode(result: OutboundResultRow): OpRecord {
+  return {
+    opId: result.body.op_id,
+    kind,
+    detail: new TextEncoder().encode(JSON.stringify(result)),
+    createdAt: result.startedAt,
+  };
+}
+
 export function outboundResults(
   db: DbSource,
   ref: CurrentDeviceRef,
@@ -195,15 +205,31 @@ export function saveOutboundResult(
             : saved === undefined || JSON.stringify(saved) !== JSON.stringify(expected)
         )
           return;
-        const operation: OpRecord = {
-          opId: next.body.op_id,
-          kind,
-          detail: new TextEncoder().encode(JSON.stringify(next)),
-          createdAt: next.startedAt,
-        };
+        const operation = encode(next);
         store.put(operation, operation.opId);
         done(true);
       });
+    });
+  });
+}
+
+/** Collect settled attempts using the same scope and snapshot checks as updates. */
+export function deleteSettledOutboundResults(
+  db: DbSource,
+  ref: CurrentDeviceRef,
+  signer: string,
+  expected: readonly OutboundResultRow[],
+): Promise<void> {
+  const settled = expected.filter(
+    (result) =>
+      (result.phase === "completed" || result.phase === "closed") &&
+      scopeMatches(result, ref, signer),
+  );
+  if (settled.length === 0) return Promise.resolve();
+  return write(db, kind, undefined, (tx) => {
+    sameActiveDevice(tx, db, ref, () => {
+      const store = tx.objectStore(STORES.ops);
+      for (const result of settled) compareDeleteOp(store, encode(result));
     });
   });
 }

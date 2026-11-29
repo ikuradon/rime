@@ -59,11 +59,13 @@ export function checkpointState(
   version: 2 | 3 | 4 = 2,
 ): Uint8Array {
   invariant(version >= 3 || state.shared === undefined);
-  const outboundAuthors = [...state.pending.values()].flatMap(({ record, author }) => {
-    if (record.kind !== "decision" || record.outbound === undefined) return [];
-    invariant(version >= 3 && hex(author));
-    return [[record.jobId, author]];
-  });
+  const outboundAuthors = [...state.pending.values()]
+    .flatMap(({ record, author }) => {
+      if (record.kind !== "decision" || record.outbound === undefined) return [];
+      invariant(version >= 3 && hex(author));
+      return [[record.jobId, author] as const];
+    })
+    .toSorted(([left], [right]) => left.localeCompare(right));
   const unreconciled = [...(state.shared?.unreconciled ?? [])].toSorted();
   return encode({
     version,

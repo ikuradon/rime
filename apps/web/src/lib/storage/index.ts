@@ -140,6 +140,7 @@ export {
 } from "./qr-trials.ts";
 export {
   activeOutboundDevice,
+  deleteSettledOutboundResults,
   outboundResults,
   saveOutboundResult,
   type OutboundReservation,

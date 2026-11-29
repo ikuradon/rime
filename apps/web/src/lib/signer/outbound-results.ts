@@ -3,6 +3,7 @@ import type { OutboundJob } from "@rime/api-types";
 import { ApiFailure, opId } from "../api/index.ts";
 import {
   activeOutboundDevice,
+  deleteSettledOutboundResults,
   outboundResults,
   saveOutboundResult,
   type CurrentDeviceRef,
@@ -11,6 +12,7 @@ import {
 } from "../storage/index.ts";
 import type { PermissionLog } from "../sync/index.ts";
 import { closedOutbound } from "../sync/outbound-outcome.ts";
+import { outcomeRetention } from "../sync/shared-state.ts";
 import type { ConversationContext } from "./conversation.ts";
 import { consistentEnvelope, isApiError, Jobs } from "./jobs.ts";
 import { sharedOutboundEnabled, parseUri } from "./outbound.ts";
@@ -38,12 +40,23 @@ export class SharedOutbound {
   ) {}
 
   async list(): Promise<string[]> {
+    const ref = this.ref;
+    if (ref === undefined) throw new ApiFailure("storage_failed");
     const results = await this.results();
     const latest = new Map<string, OutboundResultRow>();
+    const expired: OutboundResultRow[] = [];
+    const now = this.context.jobs.api.now();
     for (const row of results) {
       const client = row.body.client_key;
       if (!latest.has(client)) latest.set(client, row);
+      else if (
+        (row.phase === "closed" || row.phase === "completed") &&
+        now > this.deadline(row) + outcomeRetention
+      )
+        expired.push(row);
     }
+    // Keep the newest operation for each client, including the fence on new attempts.
+    await deleteSettledOutboundResults(this.context.db, ref, this.context.signerKey, expired);
     return [...latest.values()]
       .filter(
         (row) => row.phase !== "closed" && (row.phase !== "completed" || this.beforeDeadline(row)),
@@ -60,7 +73,11 @@ export class SharedOutbound {
       if (manual) {
         /* oxlint-disable eslint/no-await-in-loop */
         for (const open of earlier) {
-          if (open.phase === "checking" || open.phase === "reserved") await this.observe(open);
+          if (
+            (open.phase === "checking" || open.phase === "reserved") &&
+            this.withinOutcomeRetention(open)
+          )
+            await this.observe(open);
         }
         /* oxlint-enable eslint/no-await-in-loop */
       }
@@ -201,6 +218,7 @@ export class SharedOutbound {
     uri: string,
     template: PermissionTemplate,
   ): Promise<OutboundStatus> {
+    const { started: _started, ...reservation } = row;
     let persisted: OutboundResultRow = { ...row, started: true };
     await this.save(row, persisted);
     try {
@@ -219,7 +237,7 @@ export class SharedOutbound {
         ...(row.reviewed === undefined ? {} : { observed: row.reviewed }),
         ...(row.replacesJobId === undefined ? {} : { replacesJobId: row.replacesJobId }),
         beforeComplete: async (eventId) => {
-          const checking = { ...row, phase: "checking", eventId } as const;
+          const checking = { ...reservation, phase: "checking", eventId } as const;
           await this.save(persisted, checking);
           persisted = checking;
         },
@@ -235,7 +253,12 @@ export class SharedOutbound {
   }
 
   private async observe(row: OutboundResultRow): Promise<OutboundStatus> {
-    if (row.phase === "reserving" || row.phase === "completed" || row.phase === "closed")
+    if (
+      row.phase === "reserving" ||
+      row.phase === "completed" ||
+      row.phase === "closed" ||
+      !this.withinOutcomeRetention(row)
+    )
       return this.status(row);
     const outcome = await this.jobs()
       .outcome(row.jobId)
@@ -286,6 +309,10 @@ export class SharedOutbound {
 
   private beforeDeadline(row: OutboundResultRow): boolean {
     return this.context.jobs.api.now() < this.deadline(row);
+  }
+
+  private withinOutcomeRetention(row: OutboundResultRow): boolean {
+    return this.context.jobs.api.now() <= this.deadline(row) + outcomeRetention;
   }
 
   private authority(): CurrentDeviceRef & { account: string } {
