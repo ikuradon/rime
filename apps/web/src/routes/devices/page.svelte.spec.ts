@@ -1,5 +1,6 @@
 // oxlint-disable eslint/max-lines -- The device route tests share the account, SAS and camera fixtures.
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
 
@@ -201,7 +202,7 @@ test("a refused camera leaves QR paste and explicit SAS selection available", as
   expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").disabled).toBe(false);
 });
 
-test("SAS accepts an upper-case code and submits lower-case hex with keyboard corrections off", async () => {
+test("SAS accepts a pasted upper-case code with surrounding spaces and submits lower-case hex", async () => {
   mocks.list = listWith(kit("active", 0));
   mocks.offerSas.mockRejectedValue(new Error("test offer stopped"));
   render(Page);
@@ -209,7 +210,10 @@ test("SAS accepts an upper-case code and submits lower-case hex with keyboard co
   const submit = screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" });
   expect(code.getAttribute("autocapitalize")).toBe("off");
   expect(code.getAttribute("autocorrect")).toBe("off");
-  await fireEvent.input(code, { target: { value: "AB".repeat(16) } });
+  const user = userEvent.setup();
+  await user.click(code);
+  await user.paste(`  ${"AB".repeat(16)}  `);
+  expect(code.value).toBe(`  ${"AB".repeat(16)}  `);
   expect(submit.disabled).toBe(false);
   expect(mocks.offerSas).not.toHaveBeenCalled();
   await fireEvent.click(submit);
