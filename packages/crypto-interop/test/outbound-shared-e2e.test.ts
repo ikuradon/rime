@@ -105,6 +105,18 @@ function jsonBody(init: RequestInit | undefined): Record<string, unknown> {
   return JSON.parse(new TextDecoder().decode(init.body)) as Record<string, unknown>;
 }
 
+async function waitFor<T>(work: Promise<T>, stage: string): Promise<T> {
+  const expired = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    expired.reject(new Error(`Fixture timed out waiting for ${stage}`));
+  }, 12_000);
+  try {
+    return await Promise.race([work, expired.promise]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function scenario(
   exercise: (fixture: Fixture, a: Device, b: Device, accountId: string) => Promise<void>,
 ): Promise<void> {
@@ -304,29 +316,33 @@ test.skipIf(!e2eEnabled).each(["active", "revoked", "journal", "network"] as con
           maxWait: 5000,
         },
       );
-      await ready.promise;
-      const relay = signer.holdRelay();
-      const connecting = signer.journal.connect(signer.uri, "minimal");
-      await relay.ready;
-      try {
-        expect((await signer.reopen().connect(signer.uri, "minimal")).kind).toBe("busy");
-      } finally {
-        relay.resume();
-      }
-      expect((await connecting).kind).toBe("completed");
-      const job = signer.job();
-      const origin = await positions(b, signer.client, job.job_id, 1);
-      expect(signer.reservations).toHaveLength(1);
-      expect(signer.trace).toEqual(["authorize", "prepare_relays", "authorize", "complete"]);
-      expect(signer.auth[0]).toEqual(signer.auth[1]);
-      expect(signer.auth[2]).toEqual(signer.auth[3]);
-      expect(signer.auth[2]?.head).toBeGreaterThan(signer.auth[0]?.head ?? 0);
-      expect(signer.auth[2]?.id).not.toBe(signer.auth[0]?.id);
-      const api = server.signed(b.key);
-      const response = await new Jobs(api).outcome(job.job_id);
-      assert(response.response_event_id !== undefined, "server selected the response");
       let extra: Device | undefined;
       try {
+        await waitFor(ready.promise, "external Relay subscription");
+        const relay = signer.holdRelay();
+        const connecting = signer.journal.connect(signer.uri, "minimal");
+        try {
+          const preparing = await waitFor(
+            Promise.race([relay.ready.then(() => true), connecting.then(() => false)]),
+            "the prepare_relays request",
+          );
+          assert(preparing, "the connection must reach Relay preparation");
+          expect((await signer.reopen().connect(signer.uri, "minimal")).kind).toBe("busy");
+        } finally {
+          relay.resume();
+        }
+        expect((await connecting).kind).toBe("completed");
+        const job = signer.job();
+        const origin = await positions(b, signer.client, job.job_id, 1);
+        expect(signer.reservations).toHaveLength(1);
+        expect(signer.trace).toEqual(["authorize", "prepare_relays", "authorize", "complete"]);
+        expect(signer.auth[0]).toEqual(signer.auth[1]);
+        expect(signer.auth[2]).toEqual(signer.auth[3]);
+        expect(signer.auth[2]?.head).toBeGreaterThan(signer.auth[0]?.head ?? 0);
+        expect(signer.auth[2]?.id).not.toBe(signer.auth[0]?.id);
+        const api = server.signed(b.key);
+        const response = await new Jobs(api).outcome(job.job_id);
+        assert(response.response_event_id !== undefined, "server selected the response");
         if (interruption === "active")
           extra = await pair(server, accountId, b, (await current(b.log)).anchor);
         else await revokeDevice(api, a.key.publicKey);
@@ -362,7 +378,9 @@ test.skipIf(!e2eEnabled).each(["active", "revoked", "journal", "network"] as con
         expect(server.outboundResponseCount(job.job_id)).toBe(1);
         const { sessions } = await api.request<ClientSessionList>("GET", "/v1/sessions");
         expect(sessions.find(({ client_key }) => client_key === signer.client)?.generation).toBe(1);
-        expect((await arrival.promise) === response.response_event_id).toBe(true);
+        expect(
+          (await waitFor(arrival.promise, "the Relay response")) === response.response_event_id,
+        ).toBe(true);
       } finally {
         subscription.close();
         pool.destroy();
@@ -641,7 +659,7 @@ test.skipIf(!e2eEnabled)(
           caller,
         );
         await Promise.any(pool.publish([fixture.builtin], event));
-        const job = await delivered.promise;
+        const job = await waitFor(delivered.promise, "the inbound job push");
         expect((await signer.handleShared(await new Jobs(api).outcome(job))).kind).toBe("deferred");
         const snapshot = await current(log);
         const wait = [...(snapshot.shared?.pendingApprovals.values() ?? [])].find(
