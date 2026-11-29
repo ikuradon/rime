@@ -200,7 +200,13 @@ test.skipIf(!available).each([
 
 async function verified(owner: Account, rt: Runtime, control: AbortController) {
   const { second, join } = startReceiver(rt, control);
-  const { first, offer } = startDonor(owner, await second.code, control);
+  const code = await Promise.race([
+    second.code,
+    join.then(() => {
+      throw new Error("receiver ended before publication");
+    }),
+  ]);
+  const { first, offer } = startDonor(owner, code, control);
   await Promise.all([first.ready, second.ready]);
   await Promise.all([first.confirm(), second.confirm()]);
   const [job, joining] = await Promise.all([offer, join]);
@@ -280,6 +286,11 @@ test.skipIf(!available)(
       expect(share !== null).toBe(true);
       share?.fill(0);
 
+      await expect(joinSas(rt, comparison().ui, undefined, control.signal)).rejects.toMatchObject({
+        reason: "mailboxes",
+      });
+      const now = Date.now.bind(Date);
+      vi.spyOn(Date, "now").mockImplementation(() => now() + 720_000);
       retesting = true;
       const retry = await verified(owner, rt, control);
       try {
