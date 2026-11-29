@@ -1029,6 +1029,93 @@ test("G3: dismissing the first generic does not suppress the first approval", as
   }
 });
 
+test("I3d rollback: fixed lookup delays leave one or two visible notices", async () => {
+  const r = await rig();
+  const { notifier, current, displayed, listing } = notificationRig();
+  const sw = r.make(notifier);
+  await sw.tick(account);
+  const approval = displayed.get(jobTag(account, job));
+  const delays = [120, 120, 160];
+  let lookups = 0;
+  current.mockImplementation(async () => {
+    const delay = delays[lookups++] ?? 0;
+    if (delay > 0)
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delay);
+      });
+    return listing();
+  });
+  const commonWork: Promise<void>[] = [];
+  const show = notifier.show;
+  vi.spyOn(notifier, "show").mockImplementation(async (spec, instance) => {
+    if (spec.options.tag !== UPDATE_TAG) return show(spec, instance);
+    const operation = new Promise<void>((resolve) => {
+      setTimeout(resolve, 150);
+    }).then(() => show(spec, instance));
+    commonWork.push(operation);
+    await operation;
+  });
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  await sw.push(push);
+  const visibleAtPushEnd = listing();
+  expect(visibleAtPushEnd.filter((notice) => notice !== approval).length).toBeGreaterThanOrEqual(1);
+  expect(visibleAtPushEnd.length).toBeLessThanOrEqual(2);
+  await Promise.all(commonWork);
+  expect(listing().length).toBeLessThanOrEqual(2);
+});
+
+test("I3d rollback: a pending common notice during recheck leaves one or two visible notices", async () => {
+  const r = await rig();
+  const tag = jobTag(account, job);
+  const { notifier, current, displayed, listing } = notificationRig();
+  const sw = r.make(notifier);
+  await sw.tick(account);
+  const approval = displayed.get(tag);
+  current.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 160);
+    });
+    return listing();
+  });
+  const commonStarted = Promise.withResolvers<void>();
+  const commonWork: Promise<void>[] = [];
+  const show = notifier.show;
+  // oxlint-disable-next-line typescript/unbound-method -- call below preserves the mailbox that owns the observation
+  const save = NotificationMailbox.prototype.replace;
+  const replace = vi.spyOn(NotificationMailbox.prototype, "replace");
+  replace.mockImplementationOnce(async function (this: NotificationMailbox, ...args) {
+    const saved = await save.call(this, ...args);
+    current.mockImplementationOnce(async () => {
+      if (displayed.get(tag) === approval) await commonStarted.promise;
+      return listing();
+    });
+    return saved;
+  });
+  vi.spyOn(notifier, "show").mockImplementation(async (spec, instance) => {
+    if (spec.options.tag !== UPDATE_TAG) return show(spec, instance);
+    commonStarted.resolve();
+    const operation = new Promise<void>((resolve) => {
+      setTimeout(resolve, 150);
+    }).then(() => show(spec, instance));
+    commonWork.push(operation);
+    await operation;
+  });
+  try {
+    r.outcome({ job_id: job, state: "open", session_applied: false });
+    await sw.push(push);
+    const visibleAtPushEnd = listing();
+    expect(visibleAtPushEnd.filter((notice) => notice !== approval).length).toBeGreaterThanOrEqual(
+      1,
+    );
+    expect(visibleAtPushEnd.length).toBeLessThanOrEqual(2);
+    await Promise.all(commonWork);
+    expect(listing().length).toBeLessThanOrEqual(2);
+  } finally {
+    commonStarted.resolve();
+    replace.mockRestore();
+  }
+});
+
 test("G4: a push retries when the first two OS displays fail", async () => {
   const r = await rig();
   const platform = notificationRig();
@@ -2070,4 +2157,147 @@ test("observability: a throwing observer or a missing one never changes the noti
   expect(r.show).toHaveBeenCalledOnce();
   expect(await r.mailbox.read({ account, device, job })).toMatchObject({ approvalNotified: true });
   expect(r.report).not.toHaveBeenCalled();
+});
+
+test.each([
+  { order: "all requests reject after the preparation limit", rejectAt: 1080, fastRetries: false },
+  { order: "one request rejects after two quick rejections", rejectAt: 1500, fastRetries: true },
+])("I3d rollback: delivers the common notice before push ends ($order)", async (scenario) => {
+  const r = await rig();
+  const tag = jobTag(account, job);
+  const { notifier, current, displayed, listing, optionsShown } = notificationRig();
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  const sw = r.make(notifier, undefined, diagnostic);
+  await sw.tick(account);
+  expect(listing()).toHaveLength(1);
+  const approval = displayed.get(tag);
+
+  const delays = [100, 100, 240];
+  let lookups = 0;
+  current.mockImplementation(async () => {
+    const delay = delays[lookups++] ?? 0;
+    if (delay > 0)
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delay);
+      });
+    return listing();
+  });
+  const show = notifier.show;
+  let scopedAttempts = 0;
+  const observations = { pushDone: false, commonAfterPush: false };
+  let start = 0;
+  vi.spyOn(notifier, "show").mockImplementation(async (spec, instance) => {
+    if (spec.options.tag !== tag) {
+      observations.commonAfterPush ||= observations.pushDone;
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 1);
+      });
+      return show(spec, instance);
+    }
+    scopedAttempts++;
+    if (scenario.fastRetries && scopedAttempts > 1) throw new Error("rejected immediately");
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, Math.max(0, start + scenario.rejectAt - Date.now()));
+    });
+    throw new Error("rejected after waiting");
+  });
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    start = Date.now();
+    const delivery = sw.push(push).then(() => {
+      observations.pushDone = true;
+      return listing()
+        .filter((notice) => notice !== approval)
+        .map(({ tag: shownTag }) => shownTag);
+    });
+    /* oxlint-disable eslint/no-await-in-loop -- let native IDB work settle between timer advances */
+    for (let i = 0; i < 500 && !observations.pushDone; i++) {
+      await vi.advanceTimersByTimeAsync(5);
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+    }
+    const visibleAtPushEnd = await delivery;
+    for (let i = 0; i < 100; i++) {
+      await vi.advanceTimersByTimeAsync(10);
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+    expect({
+      visibleAtPushEnd,
+      shown: optionsShown.slice(1).map(({ tag: shownTag }) => shownTag),
+      commonAfterPush: observations.commonAfterPush,
+      unshown: diagnostic.mock.calls.some(([event]) => event === "notice-push-unshown"),
+    }).toEqual({
+      visibleAtPushEnd: [UPDATE_TAG],
+      shown: [UPDATE_TAG],
+      commonAfterPush: false,
+      unshown: false,
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("I3d rollback: an automatic result is visible by push end when common displays all reject", async () => {
+  const r = await rig();
+  await savePreferences(r.pageDb(), false, true);
+  const { notifier, current, listing } = notificationRig();
+  const show = notifier.show;
+  const eventId = hex(7);
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  const sw = r.make(notifier, undefined, diagnostic);
+  current.mockRejectedValueOnce(new Error("first list unavailable"));
+  r.inspect.mockResolvedValueOnce({ job_id: job, state: "open", session_applied: false });
+  r.outcome({
+    job_id: job,
+    state: "completed",
+    session_applied: false,
+    response_event_id: eventId,
+  });
+  const automatic = Promise.withResolvers<Awaited<ReturnType<typeof r.run>>>();
+  r.run.mockReturnValueOnce(automatic.promise);
+  const firstCommon = Promise.withResolvers<void>();
+  let commonAttempts = 0;
+  vi.spyOn(notifier, "show").mockImplementation(async (spec, instance) => {
+    if (spec.options.tag !== UPDATE_TAG) return show(spec, instance);
+    commonAttempts++;
+    if (commonAttempts === 1) await firstCommon.promise;
+    throw new Error("common notification explicitly rejected");
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const start = Date.now();
+    const delivery = sw.push(push).then(() => listing());
+    const advanceTo = async (target: number) => {
+      /* oxlint-disable eslint/no-await-in-loop -- let native IDB work settle between timer advances */
+      while (Date.now() - start < target) {
+        await vi.advanceTimersByTimeAsync(5);
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+      }
+      /* oxlint-enable eslint/no-await-in-loop */
+    };
+    await advanceTo(1800);
+    expect(commonAttempts).toBe(3);
+    automatic.resolve({ kind: "completed", eventId, automatic: true });
+    await advanceTo(1900);
+    firstCommon.resolve();
+    await advanceTo(2510);
+
+    const visibleAtPushEnd = await delivery;
+    expect(visibleAtPushEnd).toHaveLength(1);
+    expect(visibleAtPushEnd[0]?.tag).toBe(jobTag(account, job));
+    expect(visibleAtPushEnd[0]?.data).toMatchObject({ automatic: true });
+    expect(diagnostic.mock.calls.some(([event]) => event === "notice-push-unshown")).toBe(false);
+  } finally {
+    firstCommon.resolve();
+    vi.useRealTimers();
+  }
 });
