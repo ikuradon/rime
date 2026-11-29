@@ -29,7 +29,9 @@ export async function addQrDevice(
     ...(signal !== undefined && { signal }),
     async cleanupQr(writer) {
       if (!started) return;
-      await withCleanupKey(rt, writer, scope, (api) => settleDonor(writer, api, scope));
+      await withCleanupKey(rt, writer, scope, async (api) => {
+        await settleDonor(writer, api, scope);
+      });
     },
   });
   const { writer } = lease;
@@ -41,8 +43,7 @@ export async function addQrDevice(
     });
     if (selected?.identity?.accountId !== accountId) throw new ApiFailure("storage_failed");
     const check = api.withSignal(AbortSignal.timeout(20_000));
-    await settleDonor(writer, check, scope);
-    const target = await donorTarget(check, scope);
+    const target = await settleDonor(writer, check, scope, true);
     if (target?.pairs.some((pair) => pair.state === "active") === true)
       throw new QrChecking("saved");
     if (target?.state === "revoked") throw new ApiFailure("enrollment_closed");

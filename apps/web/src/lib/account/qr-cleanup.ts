@@ -97,7 +97,12 @@ async function settleDonorRecord(
 }
 
 /** Only recorded starts contribute IDs. A list is evidence of status, never ownership. */
-export async function settleDonor(writer: Writer, api: ApiClient, scope: QrScope): Promise<void> {
+export async function settleDonor(
+  writer: Writer,
+  api: ApiClient,
+  scope: QrScope,
+  refreshAfterClosure = false,
+) {
   const unresolved = (await readQrRecords(writer, scope)).filter((row) => !row.result);
   const { server_time: serverTime } = await api.server();
   if (!(await acceptQrTime(writer, scope, serverTime))) throw new QrChecking("pending");
@@ -108,6 +113,7 @@ export async function settleDonor(writer: Writer, api: ApiClient, scope: QrScope
     if (!(await settleDonorRecord(writer, api, scope, record, target, serverTime))) waiting = true;
   }
   if (waiting) throw new QrChecking("pending");
+  return refreshAfterClosure && unresolved.length > 0 ? donorTarget(api, scope) : target;
 }
 
 async function verifyRemnant(wasm: AccountWasm, writer: Writer, record: QrRecord) {

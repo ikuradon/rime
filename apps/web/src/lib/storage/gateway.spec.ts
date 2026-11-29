@@ -6,6 +6,7 @@ import { createShareStore, readShare, writeShare } from "./share-store.ts";
 import { acquireRegistration, RegistrationBusy } from "./ownership.ts";
 import { saveDeviceKey } from "./device-keys.ts";
 import {
+  blockOwnerRelease,
   freshFactory,
   bytes,
   hex,
@@ -42,26 +43,6 @@ it.each([
     right.close();
   }
 });
-
-function blockOwnerRelease() {
-  // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted object store
-  const put = IDBObjectStore.prototype.put;
-  return vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
-    this: IDBObjectStore,
-    value: unknown,
-    key,
-  ) {
-    if (
-      key === "registration-owner" &&
-      typeof value === "object" &&
-      value !== null &&
-      "held" in value &&
-      value.held === false
-    )
-      throw new Error("persistent release interrupted");
-    return put.call(this, value, key);
-  });
-}
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- Assert all three capabilities before and after acquiring a new owner.
 it("invalidates the writer, QR cleanup and WASM store even when release leaves the owner row held", async () => {

@@ -1,3 +1,4 @@
+import { vi } from "vite-plus/test";
 // oxlint-disable-next-line import/no-unassigned-import -- installs the IndexedDB globals
 import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
@@ -184,5 +185,26 @@ export async function snapshotStorage(
     tx.addEventListener("abort", () => {
       reject(tx.error ?? new Error("fixture snapshot aborted"));
     });
+  });
+}
+
+export function blockOwnerRelease() {
+  // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted object store
+  const put = IDBObjectStore.prototype.put;
+  return vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+    this: IDBObjectStore,
+    value: unknown,
+    key,
+  ) {
+    if (
+      this.name === STORES.meta &&
+      key === "registration-owner" &&
+      typeof value === "object" &&
+      value !== null &&
+      "held" in value &&
+      value.held === false
+    )
+      throw new Error("persistent release interrupted");
+    return put.call(this, value, key);
   });
 }
