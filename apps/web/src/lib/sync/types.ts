@@ -60,6 +60,7 @@ export type LogDecision =
       consumeSecret?: string;
       approvalSource?: ApprovalSource;
       onceSource?: OnceSource;
+      outbound?: { executionFence: number; jobDeadline: number };
       sessionBinding?: SessionBinding;
       autoSign?: { kind: number; reservedAt: number };
       appDataBinding?: AppDataBinding;
@@ -171,6 +172,7 @@ export type RotateResult =
 /** An append must use the exact head at which its decision was made. */
 export interface PermissionLog {
   catchUp(minimumSeq?: number): Promise<CatchUpResult>;
+  reconcileOutbound?(): Promise<void>;
   appendDecision(after: PermissionSnapshot, decision: LogDecision): Promise<AppendResult>;
   appendApproval?(after: PermissionSnapshot, record: ApprovalRecord): Promise<AppendResult>;
   issueBunkerSecret(after: PermissionSnapshot): Promise<IssueSecretResult>;

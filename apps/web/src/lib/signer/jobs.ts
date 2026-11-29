@@ -122,6 +122,7 @@ export class Jobs {
   async outcome(id: string): Promise<JobOutcome> {
     const outcome = await this.api.request<JobOutcome>("GET", this.target(id, "outcome"));
     if (
+      !isRecord(outcome) ||
       outcome.job_id !== id ||
       (!["open", "closed", "completed"].includes(outcome.state) &&
         (this.api.protocol !== 2 ||

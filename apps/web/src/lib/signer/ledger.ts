@@ -228,6 +228,7 @@ export async function permissionsFor(
     for (const { record } of snapshot.pending.values()) {
       if (
         record.kind !== "decision" ||
+        record.outbound !== undefined ||
         record.client !== identity.client ||
         sameRequest(record, identity)
       )

@@ -46,7 +46,9 @@ async function publish(account: Account, roster?: DeviceList): Promise<ReadonlyS
   for (let attempt = 0; ; attempt += 1) {
     try {
       // oxlint-disable-next-line eslint/no-await-in-loop
-      const { members } = await publishMembership(options);
+      const { members, rotated } = await publishMembership(options);
+      // oxlint-disable-next-line eslint/no-await-in-loop -- reconcile only the successfully verified generation
+      if (!rotated) await account.log.reconcileOutbound?.();
       return new Set(members);
     } catch (cause) {
       if (attempt === 2 || !(cause instanceof ApiFailure) || cause.code !== "conflict") throw cause;

@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- validates versioned decision variants together
 import { isRecord } from "../api/error.ts";
 import type { Nip46Method, Permissions } from "../policy/index.ts";
 import type { LogDecision, Narrowing, Widening } from "./types.ts";
@@ -259,10 +260,11 @@ function isRequestDecision(x: Record<string, unknown>, version: LogVersion): boo
     !isRecord(decision) ||
     !only(
       x,
-      "kind client requestId requestHash jobId decision effect consumeSecret approvalSource onceSource sessionBinding autoSign appDataBinding clientMetadata",
+      "kind client requestId requestHash jobId decision effect consumeSecret approvalSource onceSource sessionBinding autoSign appDataBinding clientMetadata outbound",
     ) ||
     !validSources(x, version) ||
-    !validDecisionPolicy(x, version)
+    !validDecisionPolicy(x, version) ||
+    !validOutbound(x, version)
   )
     return false;
   if (decision["kind"] === "deny") {
@@ -282,3 +284,29 @@ function isRequestDecision(x: Record<string, unknown>, version: LogVersion): boo
     (secret === undefined || (isRecord(effect) && effect["kind"] === "connect" && hex(secret)))
   );
 }
+
+function validOutbound(x: RequestIdentityRecord, version: LogVersion): boolean {
+  const { outbound, decision, effect, sessionBinding } = x;
+  if (outbound === undefined) return true;
+  return (
+    version >= 2 &&
+    x.requestId === x.jobId &&
+    isRecord(decision) &&
+    decision["kind"] === "allow" &&
+    isRecord(effect) &&
+    effect["kind"] === "connect" &&
+    isPermissionsV2(effect["permissionsV2"]) &&
+    x["consumeSecret"] === undefined &&
+    x["approvalSource"] === undefined &&
+    x["onceSource"] === undefined &&
+    (version === 2 || (isSessionBinding(sessionBinding) && sessionBinding.kind === "begin")) &&
+    isRecord(outbound) &&
+    only(outbound, "executionFence jobDeadline") &&
+    u64(outbound["executionFence"]) &&
+    outbound["executionFence"] > 0 &&
+    u64(outbound["jobDeadline"]) &&
+    outbound["jobDeadline"] > 0
+  );
+}
+
+type RequestIdentityRecord = Record<string, unknown> & { requestId: string; jobId: string };

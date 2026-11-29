@@ -1,11 +1,11 @@
-// oxlint-disable import/max-dependencies -- the log coordinates storage, server transport, and verification
+// oxlint-disable import/max-dependencies, eslint/max-lines -- the log coordinates storage, server transport, and verification
 import type { AppendSyncRecord, AppendSyncReply } from "@rime/api-types";
 import { ApiFailure } from "../api/error.ts";
 import { failure, noKeys, requireRequest } from "./failure.ts";
 import { collisionAt, payload, suppressPush, validAppend, validateFold } from "./append-record.ts";
 import type { CurrentDeviceRef, DbSource, JobWriter } from "../storage/index.ts";
 import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
-import { confirmSharedGrant } from "./reconcile.ts";
+import { confirmSharedGrant, reconcileAtHead } from "./reconcile.ts";
 import { rotate } from "./rotate.ts";
 import {
   clientView,
@@ -121,6 +121,10 @@ class DevicePermissionLog implements PermissionLog {
         isDecision(decision, this.options.api.protocol) && !Object.hasOwn(decision, "v"),
         "decision",
       );
+      if (decision.kind === "confirm" || decision.kind === "cancel") {
+        const pending = this.snapshots.get(after)?.state?.pending.get(decision.jobId)?.record;
+        requireRequest(pending?.kind !== "decision" || pending.outbound === undefined, "decision");
+      }
       if (decision.kind === "confirm" && this.options.api.protocol === 2) {
         await this.store.assertActive();
         await confirmSharedGrant(
@@ -133,6 +137,14 @@ class DevicePermissionLog implements PermissionLog {
     } catch (error) {
       return failure(error);
     }
+  }
+
+  reconcileOutbound(): Promise<void> {
+    return reconcileAtHead(
+      this.options.api,
+      () => this.refresh(0),
+      (row, decision) => this.appendRow(row, decision),
+    );
   }
 
   async appendApproval(
@@ -193,10 +205,15 @@ class DevicePermissionLog implements PermissionLog {
     throw new ApiFailure("storage_failed");
   }
 
-  private async append(after: PermissionSnapshot, decision: LogRecord): Promise<AppendResult> {
-    await this.store.assertActive();
+  private append(after: PermissionSnapshot, decision: LogRecord): Promise<AppendResult> {
     const row = this.snapshots.get(after);
     requireRequest(row?.state !== undefined, "snapshot");
+    return this.appendRow(row, decision);
+  }
+
+  private async appendRow(row: LocalLog, decision: LogRecord): Promise<AppendResult> {
+    await this.store.assertActive();
+    requireRequest(row.state !== undefined, "snapshot");
     if ((row.plaintextVersion ?? 1) > this.options.api.protocol) throw updateRequired;
     const prepared = this.prepareAppend(row, row.state, decision);
     if (!prepared) return { result: "invalid_secret" };

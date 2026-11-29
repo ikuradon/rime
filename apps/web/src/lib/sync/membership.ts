@@ -42,7 +42,7 @@ async function membership({ wasm, api, key, accountId }: Reader, row: LocalLog):
 /** Publish the current membership. With a staged transfer, K must already be revoked. */
 export async function publishMembership(
   options: PermissionLogOptions & { roster?: DeviceList },
-): Promise<{ head: SyncHead; members: readonly string[] }> {
+): Promise<{ head: SyncHead; members: readonly string[]; rotated: boolean }> {
   const store = new LogStore(scope(options));
   await store.assertActive();
   const previous = await store.read();
@@ -61,7 +61,8 @@ export async function publishMembership(
   const probe = known === undefined ? await confirmMembership(options, row) : undefined;
   const version = known ?? probe?.version;
   invariant(version !== undefined);
-  if (row.memberVersion !== version) {
+  const rotated = row.memberVersion !== version;
+  if (rotated) {
     const result = await rotate(options, store, row, version, grant);
     if (result.result !== "published") throw new ApiFailure("conflict");
     await readLatest(options, row, result.head.seq);
@@ -77,7 +78,7 @@ export async function publishMembership(
     throw new ApiFailure("conflict");
   }
   if (capsule) await store.clearRecovery(capsule);
-  return { head: row.head, members: row.members };
+  return { head: row.head, members: row.members, rotated };
 }
 
 async function confirmMembership(options: Reader & { roster?: DeviceList }, row: LocalLog) {

@@ -159,6 +159,7 @@ export interface SharedState {
   once: Map<string, Positioned<ApprovalOnce>>;
   historyCandidates: Map<string, Positioned<HistoryCandidate>>;
   history: Map<string, ConfirmedHistory>;
+  unreconciled?: Set<string>;
   policy?: PolicyState;
 }
 

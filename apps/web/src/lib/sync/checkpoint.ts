@@ -59,6 +59,12 @@ export function checkpointState(
   version: 2 | 3 | 4 = 2,
 ): Uint8Array {
   invariant(version >= 3 || state.shared === undefined);
+  const outboundAuthors = [...state.pending.values()].flatMap(({ record, author }) => {
+    if (record.kind !== "decision" || record.outbound === undefined) return [];
+    invariant(version >= 3 && hex(author));
+    return [[record.jobId, author]];
+  });
+  const unreconciled = [...(state.shared?.unreconciled ?? [])].toSorted();
   return encode({
     version,
     clients: [...state.clients].map(([key, client]) => [
@@ -77,6 +83,8 @@ export function checkpointState(
     ]),
     secrets: [...state.secrets],
     requests,
+    ...(outboundAuthors.length === 0 ? {} : { outboundAuthors }),
+    ...(unreconciled.length === 0 ? {} : { unreconciled }),
     ...(version >= 3 ? { shared: writeSharedCheckpoint(state.shared, version === 4 ? 3 : 2) } : {}),
   });
 }
@@ -118,9 +126,21 @@ export function readCheckpoint(
   if (version >= 3)
     state.shared = readSharedCheckpoint(raw["shared"], base.seq, version === 3 ? 2 : 3);
   else invariant(raw["shared"] === undefined);
-  readProvisional(state, opened, base.seq, version, signerKey);
+  const outboundAuthors = readOutboundAuthors(raw["outboundAuthors"], version);
+  readProvisional(state, opened, base.seq, version, outboundAuthors, signerKey);
+  invariant(outboundAuthors.size === 0);
+  readUnreconciled(state, raw["unreconciled"]);
   assertScopeReservations(state.shared?.policy, state.pending);
   return state;
+}
+
+function readUnreconciled(state: State, value: unknown): void {
+  if (value === undefined) return;
+  invariant(
+    state.shared !== undefined && Array.isArray(value) && value.every((id: unknown) => hex(id)),
+  );
+  state.shared.unreconciled = new Set(value);
+  invariant(state.shared.unreconciled.size === value.length);
 }
 
 function readProvisional(
@@ -128,6 +148,7 @@ function readProvisional(
   opened: Pick<OpenedCheckpoint, "provisionalCount" | "provisionalAt">,
   baseSeq: number,
   checkpointVersion: number,
+  outboundAuthors: Map<string, string>,
   signerKey?: string,
 ): void {
   const positions = new Set<number>();
@@ -148,11 +169,35 @@ function readProvisional(
           !state.pending.has(piece.jobId),
       );
       positions.add(originSeq);
-      state.pending.set(piece.jobId, { originSeq, record, ...(version === 1 ? {} : { version }) });
+      const author = outboundAuthors.get(piece.jobId);
+      invariant(
+        (record.kind === "decision" && record.outbound !== undefined) === (author !== undefined),
+      );
+      outboundAuthors.delete(piece.jobId);
+      state.pending.set(piece.jobId, {
+        originSeq,
+        record,
+        ...(author === undefined ? {} : { author }),
+        ...(version === 1 ? {} : { version }),
+      });
     } finally {
       piece.free();
     }
   }
+}
+
+function readOutboundAuthors(value: unknown, version: number): Map<string, string> {
+  const authors = new Map<string, string>();
+  if (value === undefined) return authors;
+  invariant(version >= 3 && Array.isArray(value));
+  for (const entry of value as unknown[]) {
+    invariant(Array.isArray(entry) && entry.length === 2);
+    const id: unknown = entry[0];
+    const author: unknown = entry[1];
+    invariant(hex(id) && hex(author) && !authors.has(id));
+    authors.set(id, author);
+  }
+  return authors;
 }
 
 function readClient(value: unknown, base: number, version: number): ClientState {

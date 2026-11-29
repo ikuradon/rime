@@ -36,6 +36,7 @@ import { applyScopeDecision, finishScopeDecision, isProvisional, policyScopeOf }
 import { canReserveSignature, inSigningWindow } from "./sign-window.ts";
 import { sameScope } from "./policy-display.ts";
 import { invariant, type LogVersion } from "./wire.ts";
+import { settleOutbound } from "./outbound-outcome.ts";
 
 export type DecisionRecord = Extract<LogDecision, { kind: "decision" }>;
 
@@ -43,6 +44,7 @@ export type ProvisionalRecord = DecisionRecord | SessionApproval;
 
 export interface PendingDecision {
   originSeq: number;
+  author?: string;
   record: ProvisionalRecord;
   version?: LogVersion;
 }
@@ -126,6 +128,8 @@ export function resolve(
     return;
   }
   const { effect, client } = pending.record;
+  if (pending.record.kind === "decision" && pending.record.outbound !== undefined)
+    settleOutbound(state, pending, confirm);
   const restriction = state.clients.get(client);
   const basis =
     pending.record.kind === "decision"
@@ -225,7 +229,7 @@ export function applyRecord(
       state.secrets.add(record.secret);
       break;
     case "decision":
-      applyDecision(state, record, seq, createdAt, version);
+      applyDecision(state, record, seq, createdAt, version, author);
       break;
     case "retry": {
       const key = requestKey(record);
@@ -331,6 +335,7 @@ function applyDecision(
   seq: number,
   createdAt: number,
   version: LogVersion,
+  author?: string,
 ): void {
   const key = requestKey(record);
   invariant(!state.requests.has(key));
@@ -420,9 +425,14 @@ function applyDecision(
     applyScopeDecision(policyState(state), state.pending.values(), record);
   if (isProvisional(record)) {
     invariant(!state.pending.has(record.jobId));
+    if (record.outbound !== undefined) {
+      invariant(author !== undefined);
+      state.shared ??= emptySharedState();
+    }
     state.pending.set(record.jobId, {
       originSeq: seq,
       record,
+      ...(record.outbound === undefined || author === undefined ? {} : { author }),
       ...(version === 1 ? {} : { version }),
     });
   } else if (effect !== undefined && effect.kind !== "connect" && effect.kind !== "grant") {
