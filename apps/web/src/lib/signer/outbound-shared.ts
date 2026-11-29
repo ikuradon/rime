@@ -1,7 +1,7 @@
 // oxlint-disable import/max-dependencies -- the shared outbound writer binds the log, session and leased response
 import type { ClientSessionList, OutboundJob } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
-import type { OutboundSessionStatus } from "../storage/index.ts";
+import type { OutboundReservation, OutboundSessionStatus } from "../storage/index.ts";
 import type { PermissionLog, PermissionSnapshot } from "../sync/index.ts";
 import type { HistoryCandidate } from "../sync/shared-types.ts";
 import { shortKey } from "../ui/client-meta.ts";
@@ -51,7 +51,7 @@ interface SharedInput {
   uri: string;
   template: PermissionTemplate;
   observed?: OutboundSessionStatus;
-  replacesJobId?: string;
+  replacements: OutboundReservation[];
   beforeComplete: (eventId: string) => Promise<void>;
 }
 
@@ -63,7 +63,7 @@ export async function writeSharedOutbound({
   uri,
   template,
   observed,
-  replacesJobId,
+  replacements,
   beforeComplete,
 }: SharedInput): Promise<void> {
   const target = parseUri(uri);
@@ -81,20 +81,28 @@ export async function writeSharedOutbound({
     effect: { kind: "connect", permissionsV2: expandTemplate(template, requestedPermissions) },
     outbound: { executionFence: job.lease.fence, jobDeadline: job.deadline },
   };
+  const replaced = new Map(replacements.map((entry) => [entry.jobId, entry]));
   const check = async (latest: PermissionSnapshot): Promise<void> => {
     const session = await outboundSession(context, client);
     if (
       latest.members?.includes(context.jobs.api.signer?.publicKey ?? "") !== true ||
       latest.connectionSeq?.(client) !== connectionSeq ||
       latest.clients.get(client)?.blocked === true ||
-      [...latest.pending.values()].some(
-        ({ record: pending }) =>
-          pending.kind === "decision" &&
-          pending.client === client &&
-          pending.jobId !== job.job_id &&
-          pending.effect?.kind === "connect" &&
-          (pending.outbound === undefined || pending.jobId !== replacesJobId),
-      ) ||
+      [...latest.pending.values()].some(({ record: pending }) => {
+        if (
+          pending.kind !== "decision" ||
+          pending.client !== client ||
+          pending.jobId === job.job_id ||
+          pending.effect?.kind !== "connect"
+        )
+          return false;
+        const prior = replaced.get(pending.jobId);
+        return (
+          prior === undefined ||
+          pending.outbound?.executionFence !== prior.fence ||
+          pending.outbound.jobDeadline !== prior.deadline
+        );
+      }) ||
       session.generation !== job.client_generation ||
       session.state === "blocked" ||
       (observed !== undefined &&

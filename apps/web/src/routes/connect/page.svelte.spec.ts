@@ -125,6 +125,32 @@ test("an expired attempt needs an authenticated current state and another approv
   });
 });
 
+test.each([
+  [
+    "completed",
+    { kind: "completed", eventId: "a".repeat(64), deadline: 199 },
+    /接続の応答を確認しました/u,
+  ],
+  ["released", { kind: "released" }, /この接続の試行は終了しました/u],
+] satisfies [string, OutboundStatus, RegExp][])(
+  "explicit outcome check updates the expired attempt to %s",
+  async (_kind, settled, text) => {
+    protocol.value = 2;
+    protocol.outbound = true;
+    const client = "e".repeat(64);
+    mocks.sharedOutbound.check.mockResolvedValue({ kind: "unknown", deadline: 199 });
+    render(Page);
+    await openByPaste(uriFor("e"));
+    await screen.findByText(/接続の結果を確認できません/u);
+    expect(screen.queryByText(text)).toBeNull();
+    mocks.sharedOutbound.check.mockResolvedValueOnce(settled);
+    await fireEvent.click(screen.getByRole("button", { name: "結果をもう一度確認" }));
+    await screen.findByText(text);
+    expect(mocks.sharedOutbound.check).toHaveBeenCalledWith(client, true);
+    expect(mocks.sharedOutbound.connect).not.toHaveBeenCalled();
+  },
+);
+
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();

@@ -3,7 +3,12 @@ import { createHash } from "node:crypto";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { v2 as nip44 } from "nostr-tools/nip44";
-import type { AppendSyncReply, ClientSessionList, OutboundJob } from "../../api-types/src/index.ts";
+import type {
+  AppendSyncReply,
+  ClientSessionList,
+  JobOutcome,
+  OutboundJob,
+} from "../../api-types/src/index.ts";
 import { createNostrConnectURI } from "nostr-tools/nip46";
 import { SimplePool } from "nostr-tools/pool";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
@@ -35,6 +40,7 @@ import type { LogDecision, PermissionLog } from "../../../apps/web/src/lib/sync/
 import { outcomeRetention } from "../../../apps/web/src/lib/sync/shared-state.ts";
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import { syncMembership } from "../../../apps/web/src/lib/ui/membership.ts";
+import { readNostrConnect } from "../../../apps/web/src/lib/ui/permissions.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
 
@@ -159,6 +165,7 @@ async function source(fixture: Fixture, a: Device, accountId: string, initialFau
   const auth: ({ head: number; id: string } | undefined)[] = [];
   let lease: OutboundJob | undefined;
   let dropOutcome = false;
+  let replaceOutcome: ((outcome: JobOutcome) => Response | undefined) | undefined;
   let fault = initialFault;
   let putComplete = 0;
   let authorizations = 0;
@@ -166,6 +173,13 @@ async function source(fixture: Fixture, a: Device, accountId: string, initialFau
   const enteredRelay = Promise.withResolvers<void>();
   const finishRelay = Promise.withResolvers<void>();
   let holdRelay = false;
+  const outcomeTransport: typeof fetch = async (input, init) => {
+    const reply = await fetch(input, init);
+    if (replaceOutcome === undefined || !reply.ok || !requestUrl(input).endsWith("/outcome"))
+      return reply;
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- real server outcome
+    return replaceOutcome((await reply.clone().json()) as JobOutcome) ?? reply;
+  };
   const fetcher: typeof fetch = async (input, init) => {
     const path = new URL(requestUrl(input)).pathname;
     const body = jsonBody(init);
@@ -223,7 +237,7 @@ async function source(fixture: Fixture, a: Device, accountId: string, initialFau
       }
       return reply;
     }
-    return fetch(input, init);
+    return outcomeTransport(input, init);
   };
   const api = server.signed(a.key, fetcher);
   const ref = await observeCurrentDevice(a.db, api.origin, {
@@ -281,6 +295,10 @@ async function source(fixture: Fixture, a: Device, accountId: string, initialFau
     muteOutcome: (value: boolean) => {
       dropOutcome = value;
     },
+    replaceOutcome: (transform?: (outcome: JobOutcome) => Response | undefined) => {
+      replaceOutcome = transform;
+    },
+    outcomeTransport,
     holdRelay: () => {
       holdRelay = true;
       return { ready: enteredRelay.promise, resume: finishRelay.resolve };
@@ -451,6 +469,101 @@ test.skipIf(!e2eEnabled)("lost append replies reuse the same decision and candid
   }),
 );
 
+test.skipIf(!e2eEnabled)("QR and paste each make one reservation and write two records", () =>
+  scenario(async (fixture, a, b, accountId) => {
+    /* oxlint-disable eslint/no-await-in-loop -- both inputs use one server and Relay */
+    for (const input of ["qr", "paste"]) {
+      const writer = await source(fixture, a, accountId, "success");
+      const uri = input === "qr" ? writer.uri : ` \n${writer.uri}\n `.trim();
+      const info = readNostrConnect(uri);
+      expect(info).toMatchObject({ client: writer.client, relays: [fixture.outbound.url] });
+      assert(info !== null, "the connection card accepts the parsed input");
+      const base = (await current(b.log)).head.seq;
+      expect((await writer.journal.check(info.client)).kind).toBe("missing");
+      expect(writer.reservations).toHaveLength(0);
+
+      const relay = writer.holdRelay();
+      const connecting = writer.journal.connect(uri, "minimal");
+      try {
+        await waitFor(relay.ready, "prepare_relays after approving the parsed input");
+        expect((await writer.reopen().connect(uri, "minimal")).kind).toBe("busy");
+      } finally {
+        relay.resume();
+      }
+      expect((await connecting).kind).toBe("completed");
+      const jobId = writer.job().job_id;
+      const snapshot = await current(b.log);
+      expect(snapshot.head.seq - base).toBe(2);
+      expect(
+        [...snapshot.pending.values()].filter(
+          ({ record }) => record.kind === "decision" && record.client === info.client,
+        ),
+      ).toHaveLength(1);
+      expect(await positions(b, info.client, jobId, 1)).toBe(base + 1);
+      expect(writer.reservations).toHaveLength(1);
+      expect(fixture.server.outboundResponseCount(jobId)).toBe(1);
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+  }),
+);
+
+test
+  .skipIf(!e2eEnabled)
+  .each(["response_event_id", "response_fence", "session_applied", "404"] as const)(
+  "an unknown complete remains provisional with outcome %s and recovers",
+  (field) =>
+    scenario(async (fixture, a, b, accountId) => {
+      const writer = await source(fixture, a, accountId, "no_complete_reply");
+      writer.replaceOutcome((outcome) => {
+        assert(outcome.state === "completed", "the server actually completed the job");
+        if (field === "404")
+          return Response.json({ error: { code: "not_found" } }, { status: 404 });
+        const wrong = {
+          response_event_id: opId(),
+          response_fence: (outcome.response_fence ?? 0) + 1,
+          session_applied: false,
+        };
+        return Response.json({ ...outcome, [field]: wrong[field] });
+      });
+      expect((await writer.journal.connect(writer.uri, "minimal")).kind).toBe("checking");
+      expect(writer.attempts()).toBe(2);
+      const job = writer.job();
+      expect(writer.api.now()).toBeLessThan(job.deadline);
+      const read = () => outboundResults(a.db, writer.ref, writer.signerKey);
+      const rows = await read();
+      assert(rows?.length === 1 && rows[0]?.phase === "checking");
+      const row = rows[0];
+      expect(row.jobId).toBe(job.job_id);
+      expect(row.fence).toBe(job.lease.fence);
+      expect((await writer.reopen().check(writer.client, true)).kind).toBe("checking");
+      expect(await read()).toEqual(rows);
+
+      const origin = await positions(b, writer.client, job.job_id, 1);
+      const proxy = b.reopen(writer.outcomeTransport);
+      const before = await current(proxy);
+      await foregroundSync(fixture, b, accountId, proxy, writer.outcomeTransport);
+      const waiting = await current(proxy);
+      expect(waiting.head).toEqual(before.head);
+      expect(waiting.pending.has(job.job_id)).toBe(true);
+      expect(waiting.shared?.history.has(job.job_id)).toBe(false);
+
+      writer.replaceOutcome();
+      expect(await writer.reopen().check(writer.client, true)).toMatchObject({
+        kind: "completed",
+        eventId: row.eventId,
+      });
+      expect(await read()).toEqual([{ ...row, phase: "completed" }]);
+      await foregroundSync(fixture, b, accountId, proxy, writer.outcomeTransport);
+      const restored = await current(proxy);
+      expect(restored.memberVersion).toBe(before.memberVersion);
+      expect(restored.connectionSeq?.(writer.client)).toBe(origin);
+      expect(restored.pending.has(job.job_id)).toBe(false);
+      expect(restored.shared?.history.get(job.job_id)?.sessionApplied).toBe(true);
+      expect(fixture.server.outboundResponseCount(job.job_id)).toBe(1);
+      expect(writer.reservations).toHaveLength(1);
+    }),
+);
+
 test.skipIf(!e2eEnabled).each([true, false])(
   "complete retry with outcome interrupted=%s",
   (offline) =>
@@ -550,6 +663,59 @@ test.skipIf(!e2eEnabled)(
 );
 
 test.skipIf(!e2eEnabled)(
+  "reapproval keeps the earlier reviewed job across a closed replacement",
+  () =>
+    scenario(async (fixture, a, b, accountId) => {
+      const writer = await source(fixture, a, accountId, "no_complete_send");
+      expect((await writer.journal.connect(writer.uri, "minimal")).kind).toBe("checking");
+      const first = writer.job();
+      writer.replaceOutcome((outcome) =>
+        outcome.job_id === first.job_id
+          ? Response.json({ error: { code: "unavailable" } }, { status: 503 })
+          : undefined,
+      );
+      fixture.server.expireOutboundJob(first.job_id, writer.api.now() - 1);
+      const clock = vi.spyOn(writer.api, "now").mockReturnValue(first.deadline + 1);
+      const read = () => outboundResults(a.db, writer.ref, writer.signerKey);
+      try {
+        const journal = writer.reopen();
+        const review = await journal.review(writer.client);
+        assert(
+          review?.state === "absent",
+          "the user can review the current session before reapproving",
+        );
+        const unreachable = new URL(writer.uri);
+        unreachable.searchParams.set("relay", "wss://127.0.0.1:1/relay");
+        writer.fault("success");
+        expect((await journal.connect(unreachable.toString(), "minimal", review)).kind).toBe(
+          "released",
+        );
+        const second = writer.job();
+        expect(second.job_id === first.job_id).toBe(false);
+        expect(writer.trace.filter((step) => step === "prepare_relays")).toHaveLength(2);
+        expect((await read())?.map(({ phase }) => phase)).toEqual(["closed", "checking"]);
+
+        const reopened = writer.reopen();
+        expect((await reopened.check(writer.client, true)).kind).toBe("released");
+        const result = await reopened.connect(writer.uri, "minimal");
+        const third = writer.job();
+        expect(fixture.server.outboundResponseCount(third.job_id)).toBe(1);
+        expect((await read())?.map(({ phase }) => phase)).toEqual([
+          "completed",
+          "closed",
+          "checking",
+        ]);
+        expect(result.kind).toBe("completed");
+        expect(new Set(writer.reservations).size).toBe(3);
+        expect((await current(b.log)).pending.has(first.job_id)).toBe(true);
+        await positions(b, writer.client, third.job_id, 1);
+      } finally {
+        clock.mockRestore();
+      }
+    }),
+);
+
+test.skipIf(!e2eEnabled)(
   "the old v2 decision allowlist stops page and worker catch-up until update",
   () =>
     scenario(async (fixture, a, b, accountId) => {
@@ -624,6 +790,47 @@ test.skipIf(!e2eEnabled)(
     }),
 );
 
+test.skipIf(!e2eEnabled).each(["completed", "closed"] as const)(
+  "a manual check can read retained %s just past the minimum retention",
+  (phase) =>
+    scenario(async (fixture, a, _b, accountId) => {
+      const writer = await source(
+        fixture,
+        a,
+        accountId,
+        phase === "completed" ? "no_complete_reply" : "no_complete_send",
+      );
+      writer.muteOutcome(true);
+      expect((await writer.journal.connect(writer.uri, "minimal")).kind).toBe("checking");
+      const job = writer.job();
+      if (phase === "closed") fixture.server.expireOutboundJob(job.job_id, writer.api.now() - 1);
+      const journal = writer.reopen();
+      const read = () => outboundResults(a.db, writer.ref, writer.signerKey);
+      const checking = await read();
+      expect(checking?.map((row) => row.phase)).toEqual(["checking"]);
+      const clock = vi
+        .spyOn(writer.api, "now")
+        .mockReturnValue(job.deadline + outcomeRetention + 1);
+      const lookup = vi.spyOn(Jobs.prototype, "outcome");
+      try {
+        expect((await journal.check(writer.client)).kind).toBe("unknown");
+        expect(lookup).not.toHaveBeenCalled();
+        expect((await journal.check(writer.client, true)).kind).toBe("unknown");
+        expect(await read()).toEqual(checking);
+        writer.muteOutcome(false);
+        expect((await journal.check(writer.client, true)).kind).toBe(
+          phase === "closed" ? "released" : "completed",
+        );
+        expect(lookup.mock.calls).toEqual([[job.job_id], [job.job_id]]);
+        expect((await read())?.map((row) => row.phase)).toEqual([phase]);
+        expect(writer.reservations).toHaveLength(1);
+      } finally {
+        clock.mockRestore();
+        lookup.mockRestore();
+      }
+    }),
+);
+
 test.skipIf(!e2eEnabled)(
   "the result journal prunes superseded settlements while expired uncertainty remains fenced",
   () =>
@@ -675,7 +882,7 @@ test.skipIf(!e2eEnabled)(
 
         expect(await journal.list()).toHaveLength(1);
         await expect(journal.check(client, true)).resolves.toMatchObject({ kind: "unknown" });
-        expect(lookup).not.toHaveBeenCalled();
+        expect(lookup).toHaveBeenCalledExactlyOnceWith(newest.jobId);
         expect((await read())?.map(({ body }) => body.op_id)).toEqual([
           newest.body.op_id,
           older.body.op_id,

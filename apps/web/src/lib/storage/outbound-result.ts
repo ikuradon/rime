@@ -12,6 +12,8 @@ interface OutboundOperation {
   signer: string;
   startedAt: number;
   reviewed?: OutboundSessionStatus;
+  replacedJobs?: OutboundReservation[];
+  /** Legacy rows saved only the immediately preceding job. */
   replacesJobId?: string;
 }
 
@@ -50,6 +52,12 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object";
 }
 
+function validReservation(value: unknown): value is OutboundReservation {
+  return (
+    record(value) && hex(value["jobId"]) && counter(value["fence"]) && counter(value["deadline"])
+  );
+}
+
 function valid(value: unknown): value is OutboundResultRow {
   if (!record(value)) return false;
   const {
@@ -60,11 +68,10 @@ function valid(value: unknown): value is OutboundResultRow {
     startedAt,
     phase,
     jobId,
-    fence,
-    deadline,
     started,
     eventId,
     reviewed,
+    replacedJobs,
     replacesJobId,
   } = value;
   if (
@@ -77,7 +84,9 @@ function valid(value: unknown): value is OutboundResultRow {
     !hex(owner) ||
     !hex(signer) ||
     !counter(startedAt) ||
-    (replacesJobId !== undefined && !hex(replacesJobId))
+    (replacesJobId !== undefined && !hex(replacesJobId)) ||
+    (replacedJobs !== undefined &&
+      (!Array.isArray(replacedJobs) || !replacedJobs.every((job) => validReservation(job))))
   )
     return false;
   if (
@@ -90,7 +99,7 @@ function valid(value: unknown): value is OutboundResultRow {
   )
     return false;
   if (phase === "reserving" || (phase === "closed" && jobId === undefined)) return true;
-  if (!hex(jobId) || !counter(fence) || !counter(deadline)) return false;
+  if (!validReservation(value)) return false;
   if (phase === "reserved") return typeof started === "boolean";
   return phase === "closed" || ((phase === "checking" || phase === "completed") && hex(eventId));
 }
@@ -190,6 +199,7 @@ export function saveOutboundResult(
         expected.owner !== next.owner ||
         expected.startedAt !== next.startedAt ||
         expected.replacesJobId !== next.replacesJobId ||
+        JSON.stringify(expected.replacedJobs) !== JSON.stringify(next.replacedJobs) ||
         JSON.stringify(expected.reviewed) !== JSON.stringify(next.reviewed) ||
         !mayAdvance(expected, next))
   )

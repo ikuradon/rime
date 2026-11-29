@@ -7,6 +7,7 @@ import {
   outboundResults,
   saveOutboundResult,
   type CurrentDeviceRef,
+  type OutboundReservation,
   type OutboundResultRow,
   type OutboundSessionStatus,
 } from "../storage/index.ts";
@@ -30,6 +31,35 @@ export type OutboundStatus =
 export interface ReviewedConnection extends OutboundSessionStatus {
   client: string;
   operationId: string;
+}
+
+function savedReservation(row: OutboundResultRow): OutboundReservation | undefined {
+  if (row.phase === "reserving") return undefined;
+  const { jobId, fence, deadline } = row;
+  if (jobId === undefined || fence === undefined || deadline === undefined) return undefined;
+  return { jobId, fence, deadline };
+}
+
+/** Both the operation and the older rows are already scoped to the same account, signer and client. */
+function replacedJobs(row: OutboundResultRow, earlier: OutboundResultRow[]): OutboundReservation[] {
+  if (row.replacedJobs !== undefined) return row.replacedJobs;
+  const jobs: OutboundReservation[] = [];
+  let successor = row;
+  for (const previous of earlier) {
+    if (successor.replacesJobId === undefined) break;
+    if (previous.owner !== row.owner || previous.startedAt >= successor.startedAt) continue;
+    const job = savedReservation(previous);
+    if (job?.jobId !== successor.replacesJobId) continue;
+    if (
+      previous.phase !== "closed" &&
+      (successor.reviewed === undefined || successor.startedAt < job.deadline * 1000)
+    )
+      break;
+    jobs.push(job);
+    if (previous.replacedJobs !== undefined) return [...jobs, ...previous.replacedJobs];
+    successor = previous;
+  }
+  return jobs;
 }
 
 export class SharedOutbound {
@@ -85,7 +115,7 @@ export class SharedOutbound {
         const { row: saved } = await this.reserve(row);
         return this.status(saved);
       }
-      if (manual || this.beforeDeadline(row)) return this.observe(row);
+      if (manual || this.beforeDeadline(row)) return this.observe(row, manual);
       return this.status(row);
     });
   }
@@ -108,38 +138,37 @@ export class SharedOutbound {
     if (!isTemplate(template)) throw new ApiFailure("invalid_request");
     const { client } = parseUri(uri);
     return this.lock(client, async () => {
-      const previous = await this.latest(client);
-      const row = await this.select(client, previous, reviewed);
+      const [previous, ...earlier] = (await this.results()).filter(
+        ({ body }) => body.client_key === client,
+      );
+      const row = await this.select(client, previous, earlier, reviewed);
       if (row === undefined) {
         if (previous === undefined) throw new ApiFailure("storage_failed");
         return this.observe(previous);
       }
       const { row: reserved, job } = await this.reserve(row);
       if (job === undefined || reserved.phase !== "reserved") return this.status(reserved);
-      return this.execute(reserved, job, uri, template);
+      return this.execute(reserved, job, uri, template, replacedJobs(row, earlier));
     });
   }
 
   private async select(
     client: string,
     previous: OutboundResultRow | undefined,
+    earlier: OutboundResultRow[],
     reviewed: ReviewedConnection | undefined,
   ): Promise<OutboundResultRow | undefined> {
     const ref = this.authority();
     let observed: OutboundResultRow["reviewed"];
-    let replacesJobId = previous?.phase === "closed" ? previous.jobId : undefined;
     if (previous !== undefined && previous.phase !== "closed") {
+      const active = this.beforeDeadline(previous);
       if (
-        this.beforeDeadline(previous) &&
+        active &&
         previous.owner === ref.key &&
         (previous.phase === "reserving" || (previous.phase === "reserved" && !previous.started))
       )
         return previous;
-      if (
-        this.beforeDeadline(previous) ||
-        reviewed?.client !== client ||
-        reviewed.operationId !== previous.body.op_id
-      )
+      if (active || reviewed?.client !== client || reviewed.operationId !== previous.body.op_id)
         return undefined;
       const confirmed = await this.observe(previous);
       if (confirmed.kind !== "released") {
@@ -152,7 +181,13 @@ export class SharedOutbound {
           return undefined;
         observed = current;
       }
-      if (previous.phase !== "reserving") replacesJobId = previous.jobId;
+    }
+    const replacements: OutboundReservation[] = [];
+    if (previous?.owner === ref.key) {
+      // The preceding operation is closed or has just met the deadline and review checks.
+      const replaced = savedReservation(previous);
+      if (replaced !== undefined) replacements.push(replaced);
+      replacements.push(...replacedJobs(previous, earlier));
     }
     const row: OutboundResultRow = {
       body: { op_id: opId(), account_id: ref.account, client_key: client },
@@ -162,7 +197,7 @@ export class SharedOutbound {
       startedAt: Math.max(this.context.jobs.api.now() * 1000, (previous?.startedAt ?? 0) + 1),
       phase: "reserving",
       ...(observed === undefined ? {} : { reviewed: observed }),
-      ...(replacesJobId === undefined ? {} : { replacesJobId }),
+      ...(replacements.length === 0 ? {} : { replacedJobs: replacements }),
     };
     await this.save(undefined, row);
     return row;
@@ -217,6 +252,7 @@ export class SharedOutbound {
     job: OutboundJob,
     uri: string,
     template: PermissionTemplate,
+    replacements: OutboundReservation[],
   ): Promise<OutboundStatus> {
     const { started: _started, ...reservation } = row;
     let persisted: OutboundResultRow = { ...row, started: true };
@@ -235,7 +271,7 @@ export class SharedOutbound {
         uri,
         template,
         ...(row.reviewed === undefined ? {} : { observed: row.reviewed }),
-        ...(row.replacesJobId === undefined ? {} : { replacesJobId: row.replacesJobId }),
+        replacements,
         beforeComplete: async (eventId) => {
           const checking = { ...reservation, phase: "checking", eventId } as const;
           await this.save(persisted, checking);
@@ -252,12 +288,12 @@ export class SharedOutbound {
     return status;
   }
 
-  private async observe(row: OutboundResultRow): Promise<OutboundStatus> {
+  private async observe(row: OutboundResultRow, manual = false): Promise<OutboundStatus> {
     if (
       row.phase === "reserving" ||
       row.phase === "completed" ||
       row.phase === "closed" ||
-      !this.withinOutcomeRetention(row)
+      (!manual && !this.withinOutcomeRetention(row))
     )
       return this.status(row);
     const outcome = await this.jobs()
