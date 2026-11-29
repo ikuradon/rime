@@ -47,6 +47,7 @@ export type {
 } from "./schema.ts";
 export {
   createShareStore,
+  createQrShareStore,
   deleteRemnantIfUnchanged,
   listQuarantine,
   quarantineShare,
@@ -96,6 +97,7 @@ export {
 } from "./diagnostics.ts";
 export {
   acquireRegistration,
+  isQrCleanupWriter,
   duringRegistration,
   RegistrationBusy,
   registrationSignal,
@@ -123,3 +125,11 @@ export {
   saveRegistrationProgress,
   type RegistrationProgress,
 } from "./registration-progress.ts";
+export {
+  acceptQrTime,
+  readQrRecords,
+  recordQr,
+  settleQrRecord,
+  type QrRecord,
+  type QrScope,
+} from "./qr-trials.ts";

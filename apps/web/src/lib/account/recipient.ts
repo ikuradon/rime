@@ -1,13 +1,18 @@
+// oxlint-disable eslint/max-lines -- The invitation, opened bundles, and storage checks share one lifetime.
 import type { KeyPurpose, PendingEnrollment } from "@rime/api-types";
 import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
 import {
   appendKnownShare,
   bindDeviceKeyToAccount,
   createShareStore,
+  createQrShareStore,
   completeRegistration,
   type RegistrationLease,
+  recordQr,
+  type Writer,
   clearPairingIdentity,
   QR_LIFETIME_MS,
+  limitRegistration,
   setRecipientDeadline,
   savePairingIdentity,
   type PairingIdentity,
@@ -35,7 +40,7 @@ interface Opened {
   check: StorageCheck;
 }
 
-function pairOf({ pending, result }: Opened): PairingIdentity["user"] {
+function pairOf({ pending, result }: Pick<Opened, "pending" | "result">): PairingIdentity["user"] {
   const share = result.share;
   try {
     return { enrollmentId: pending.enrollment_id, pairId: share.pairId, groupKey: share.publicKey };
@@ -55,6 +60,15 @@ export class RecipientEnrollment {
   private preparing = false;
   private pin: PairingIdentity | undefined;
   private lease?: RegistrationLease;
+  private qrWriter?: Writer;
+  private qrCompleted?: () => void;
+
+  trackQr(writer: Writer, complete: () => void): void {
+    if (writer !== this.db || this.kind !== "browser") throw new TypeError("invalid QR Writer");
+    this.qrWriter = writer;
+    this.qrCompleted = complete;
+    limitRegistration(writer, this.inviteUntil - Date.now());
+  }
 
   retainLease(lease: RegistrationLease): void {
     if (this.lease !== undefined || this.db !== lease.writer)
@@ -181,12 +195,33 @@ export class RecipientEnrollment {
       invalidReply();
     }
     try {
+      await this.recordBundle(purpose, pending, result);
       setRecipientDeadline(this.db, this.api.millisecondsUntil(pending.expires_at));
       this.opened.set(purpose, { pending, result, check: new StorageCheck() });
     } catch (error) {
       result.free();
       throw error;
     }
+  }
+
+  private async recordBundle(
+    purpose: KeyPurpose,
+    pending: PendingEnrollment,
+    result: PairingResult,
+  ) {
+    if (this.qrWriter === undefined) return;
+    const { enrollmentId: id, pairId: pair, groupKey: group } = pairOf({ pending, result });
+    await recordQr(this.qrWriter, this.qrScope(), {
+      id,
+      purpose,
+      ticket: { id, expiresAt: pending.expires_at },
+      pair,
+      group,
+    });
+  }
+
+  private qrScope() {
+    return { origin: this.api.origin, key: this.key.publicKey };
   }
 
   kitGeneration(): number {
@@ -202,7 +237,16 @@ export class RecipientEnrollment {
     await bindDeviceKeyToAccount(this.db, this.key.publicKey, identity.accountId);
     await savePairingIdentity(this.db, this.api.origin, this.key.publicKey, identity);
     const opened = this.required(purpose);
-    const pairId = await this.confirm(purpose, createShareStore(this.db));
+    const pair = identity[purpose];
+    const store =
+      this.qrWriter === undefined
+        ? createShareStore(this.db)
+        : createQrShareStore(this.qrWriter, this.qrScope(), {
+            id: pair.enrollmentId,
+            purpose,
+            pair: pair.pairId,
+          });
+    const pairId = await this.confirm(purpose, store);
     const share = opened.result.share;
     try {
       await appendKnownShare(this.db, identity.accountId, share.verifyingShare());
@@ -224,6 +268,7 @@ export class RecipientEnrollment {
     if (finishRegistration)
       await completeRegistration(this.db, this.api.origin, this.key.publicKey);
     if (!keepIdentity) await clearPairingIdentity(this.db, this.api.origin, this.key.publicKey);
+    this.qrCompleted?.();
     await this.lease?.end();
     return { ...identity, persistent };
   }

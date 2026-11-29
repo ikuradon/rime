@@ -1,3 +1,4 @@
+import { cleanupQr } from "./qr-cleanup-writer.ts";
 import { connectionState } from "./connection-state.ts";
 import { revokedKey } from "./current-device.ts";
 import { onSuccess, write, type DbSource } from "./db.ts";
@@ -43,6 +44,7 @@ interface RegistrationOptions {
   /** An implicit resume may only use a key already reserved for this procedure. */
   resumeReserved?: boolean;
   signal?: AbortSignal;
+  cleanupQr?: (writer: Writer) => Promise<void>;
 }
 
 export interface RegistrationLease {
@@ -216,7 +218,11 @@ async function holdRegistration(
     clearTimeout(state.timer);
     signal.removeEventListener("abort", wake);
     await Promise.allSettled(state.pending);
-    await release(db, owner);
+    try {
+      if (options.cleanupQr !== undefined) await cleanupQr(db, owner, state, options.cleanupQr);
+    } finally {
+      await release(db, owner);
+    }
   }
 }
 
@@ -229,6 +235,8 @@ export function acquireRegistration(
   if (locks === undefined) return Promise.reject(new Error("recovery_lock_unavailable"));
   if (writerState(db) !== undefined)
     return Promise.reject(new TypeError("registration already held"));
+  if (options.cleanupQr !== undefined && options.kind !== "join" && options.kind !== "offer")
+    return Promise.reject(new TypeError("QR registration required"));
 
   const ready = Promise.withResolvers<RegistrationLease>();
   const released = Promise.withResolvers<void>();
@@ -274,4 +282,8 @@ export function registrationSignal(source: DbSource): AbortSignal | undefined {
   const state = writerState(source);
   if (state !== undefined) checkWriter(state);
   return state?.signal;
+}
+
+export function isQrCleanupWriter(source: Writer): boolean {
+  return writerState(source)?.cleanup === true;
 }

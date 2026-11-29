@@ -54,6 +54,8 @@ const storesByOperation = {
   "registration-known-share": [STORES.knownShares],
   operation: [STORES.ops],
   pairing: [STORES.meta],
+  "qr-record": [STORES.meta],
+  "qr-cleanup": [STORES.meta, STORES.enrollments, STORES.ops, STORES.shares],
   "recovery-state": [STORES.meta],
   share: [STORES.shares],
   quarantine: [STORES.shares, STORES.quarantine],
@@ -77,6 +79,8 @@ const registrationOperations: Partial<Record<WriteOperation, readonly Registrati
   "registration-cancel": ["account", "join", "recover"],
   "device-account": receivers,
   pairing: receivers,
+  "qr-record": ["offer", "join"],
+  "qr-cleanup": ["offer", "join"],
   share: receivers,
   quarantine: receivers,
   enrollment: suppliers,
@@ -109,7 +113,8 @@ function checkOwner(
       !owner.held ||
       owner.generation !== state.generation ||
       owner.kind !== state.kind ||
-      owner.origin !== state.origin
+      owner.origin !== state.origin ||
+      owner.cleanup !== state.cleanup
     )
       throw new Error("registration ownership changed");
     readCurrent(meta, (current) => {
@@ -232,6 +237,8 @@ export function write<T>(
     return Promise.reject(new TypeError("registration Writer required"));
   }
   if (state !== undefined) {
+    if (state.cleanup && operation !== "qr-cleanup")
+      throw new TypeError("QR cleanup Writer required a cleanup operation");
     if (operation === "registration-owner")
       throw new TypeError("registration owner operation is internal");
     return writeOwned(source, operation, state, initial, body, signal);

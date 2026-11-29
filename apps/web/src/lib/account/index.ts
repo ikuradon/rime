@@ -8,3 +8,5 @@ export * from "./reshare.ts";
 export * from "./revocation.ts";
 export type { AccountWasm, DeviceKey, DeviceShare } from "./wasm.ts";
 export * from "./transfer.ts";
+
+export { registrationClient } from "./writer-client.ts";

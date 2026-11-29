@@ -1,6 +1,7 @@
 import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
 import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RegistrationUnverified } from "./registration-unverified.ts";
+import { QrChecking } from "../account/qr-cleanup.ts";
 
 const registrationStopped = "保存した登録を確認できないため、処理を停止しました。";
 
@@ -30,6 +31,11 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
 
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
+  if (error instanceof QrChecking) {
+    return error.reason === "saved"
+      ? "前の追加で保存した情報が残っている可能性があります。追加を止めました。時間をおいて、もう一度状態を確認してください。"
+      : "前の追加がまだ終わっていません。時間をおいて、もう一度状態を確認してください。";
+  }
   if (error === updateRequired) return permissionLogUpdateMessage;
   if (error instanceof RegistrationUnverified) return registrationStopped;
   if (error instanceof ApiFailure) {
