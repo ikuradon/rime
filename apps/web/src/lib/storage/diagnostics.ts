@@ -115,6 +115,10 @@ const pageProbeEvents = [
   "probe-landed",
 ] as const satisfies readonly ProbeEvent[];
 type PageEvent = (typeof pageEvents)[number] | (typeof pageProbeEvents)[number];
+/** The events a diagnostics instance of this mode may write. */
+export type DiagnosticEventFor<Mode extends "page" | "worker"> = Mode extends "worker"
+  ? Diagnostic["event"]
+  : PageEvent;
 export type Diagnostic = {
   at: number;
   event: WorkerEvent | LocalEvent;
@@ -128,7 +132,6 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 
 const knownEvents: ReadonlySet<Diagnostic["event"]> = new Set([...events, ...localEvents]);
 const allowedPageEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageEvents);
-const allowedPageProbeEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageProbeEvents);
 
 function workerRealm(): boolean {
   const realm: unknown = globalThis;
@@ -157,7 +160,7 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
 
   /** Local only. Never copy arbitrary data, URLs or exception text into the ring. */
   local(
-    event: Mode extends "worker" ? Diagnostic["event"] : PageEvent,
+    event: DiagnosticEventFor<Mode>,
     details: {
       attempt?: string;
       job?: string;
@@ -191,7 +194,9 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   }
 
   private enqueue(entry: Diagnostic): void {
-    const pageProbe = RIME_NOTIFICATION_PROBE && allowedPageProbeEvents.has(entry.event);
+    // Inline like `probeEvents` so the default build drops both lists.
+    const pageProbe =
+      RIME_NOTIFICATION_PROBE && pageProbeEvents.some((allowed) => allowed === entry.event);
     const workerAllowed = this.mode === "worker" && workerRealm();
     if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe) return;
     const pending = this.write(entry);

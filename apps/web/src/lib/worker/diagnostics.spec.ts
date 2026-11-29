@@ -123,3 +123,101 @@ test("local rows preserve the push receipt time and allow a job ID without copyi
     connection.close();
   }
 });
+
+const pageProbeEvents = [
+  "probe-reserved",
+  "probe-showing",
+  "probe-shown",
+  "probe-show-failed",
+  "probe-close",
+  "probe-close-missing",
+  "probe-close-failed",
+  "probe-landed",
+] as const;
+const workerProbeEvents = [
+  "probe-received",
+  "probe-declarative-native",
+  "probe-declarative-json",
+  "probe-declarative-fallback",
+] as const;
+
+async function written(probeBuild: boolean, realm: "page" | "worker"): Promise<string[]> {
+  vi.stubGlobal("RIME_NOTIFICATION_PROBE", probeBuild);
+  if (realm === "page") vi.stubGlobal("document", {});
+  const db = tab(freshFactory());
+  try {
+    const diagnostics =
+      realm === "page" ? new WorkerDiagnostics(db) : new WorkerDiagnostics(db, "worker");
+    const local = diagnostics.local.bind(diagnostics);
+    const attempt = crypto.randomUUID();
+    // The page type admits only its own probe events, so the SW-only names are passed untyped.
+    for (const event of [...pageProbeEvents, ...workerProbeEvents, "click-page-received"])
+      Reflect.apply(local, diagnostics, [event, { attempt, probeVariant: "v0" }]);
+    await diagnostics.flush();
+    return (await diagnostics.read()).map(({ event }) => event);
+  } finally {
+    db.close();
+  }
+}
+
+test.each([
+  { build: "default", probeBuild: false, realm: "page", expected: ["click-page-received"] },
+  { build: "default", probeBuild: false, realm: "worker", expected: ["click-page-received"] },
+  {
+    build: "probe",
+    probeBuild: true,
+    realm: "page",
+    expected: [...pageProbeEvents, "click-page-received"],
+  },
+  {
+    build: "probe",
+    probeBuild: true,
+    realm: "worker",
+    expected: [...pageProbeEvents, ...workerProbeEvents, "click-page-received"],
+  },
+] as const)("the $build build lets the $realm record $expected.length events", async (row) => {
+  expect(await written(row.probeBuild, row.realm)).toEqual(row.expected);
+});
+
+test("a probe-build page still cannot record worker or SW-only probe events", async () => {
+  vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
+  vi.stubGlobal("document", {});
+  const db = tab(freshFactory());
+  try {
+    const diagnostics = new WorkerDiagnostics(db);
+    const attempt = crypto.randomUUID();
+    // @ts-expect-error Only the SW records the declarative probe outcome.
+    diagnostics.local("probe-declarative-fallback", { attempt });
+    // @ts-expect-error Page writers cannot record worker notification events.
+    diagnostics.local("notice-approval", { attempt });
+    diagnostics.local("probe-landed", { attempt, probeVariant: "v6" });
+    await diagnostics.flush();
+    expect(await diagnostics.read()).toMatchObject([
+      { event: "probe-landed", attempt, probeVariant: "v6" },
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
+test("rows with an unsafe or negative time are dropped in either build", async () => {
+  for (const probeBuild of [false, true]) {
+    vi.stubGlobal("RIME_NOTIFICATION_PROBE", probeBuild);
+    const db = tab(freshFactory());
+    try {
+      const logger = new WorkerDiagnostics(db, "worker");
+      const attempt = crypto.randomUUID();
+      // oxlint-disable-next-line eslint/no-loss-of-precision -- an unsafe integer on purpose
+      for (const at of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, Number.NaN])
+        logger.local("push-received", { attempt, at });
+      logger.local("probe-received", { attempt, at: -1 });
+      logger.local("push-received", { attempt, at: 7 });
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each build state is checked in turn
+      await logger.flush();
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each build state is checked in turn
+      expect(await logger.read()).toEqual([{ event: "push-received", attempt, at: 7 }]);
+    } finally {
+      db.close();
+    }
+  }
+});

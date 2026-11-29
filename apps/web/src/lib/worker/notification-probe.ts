@@ -1,5 +1,5 @@
 import { PUSH_PROBE_VARIANTS, type PushMessage, type PushProbeVariant } from "@rime/api-types";
-import type { Diagnostic, WorkerDiagnostics } from "./diagnostics.ts";
+import type { DiagnosticEventFor, WorkerDiagnostics } from "./diagnostics.ts";
 
 export const probePath = "/diagnostics?tap=1";
 
@@ -8,7 +8,22 @@ export function probeTarget(url: unknown, origin: string): URL | null {
 }
 
 type Probe = Extract<PushMessage, { type: "notification_probe" }>;
-type ProbeTrace = (event: Diagnostic["event"], count?: number) => void;
+/** A page trace accepts only the page's probe events; a SW trace accepts every event. */
+type ProbeTrace<Mode extends "page" | "worker" = "page"> = (
+  event: DiagnosticEventFor<Mode>,
+  count?: number,
+) => void;
+/** Showing and closing run from both the page and the SW. */
+type RunTrace = (
+  event:
+    | "probe-showing"
+    | "probe-shown"
+    | "probe-show-failed"
+    | "probe-close"
+    | "probe-close-missing"
+    | "probe-close-failed",
+  count?: number,
+) => void;
 type ProbeRegistration = Pick<ServiceWorkerRegistration, "showNotification"> & {
   getNotifications(): Promise<readonly Pick<Notification, "title" | "close">[]>;
 };
@@ -107,7 +122,10 @@ export function declarativeProbePayload(payload: unknown, origin: string): Probe
     : null;
 }
 
-export function probeTrace(diagnostics: WorkerDiagnostics, probe: Probe): ProbeTrace {
+export function probeTrace<Mode extends "page" | "worker">(
+  diagnostics: WorkerDiagnostics<Mode>,
+  probe: Probe,
+): ProbeTrace<Mode> {
   return (event, count) => {
     diagnostics.local(event, {
       attempt: probe.reservation_id,
@@ -117,7 +135,7 @@ export function probeTrace(diagnostics: WorkerDiagnostics, probe: Probe): ProbeT
   };
 }
 
-async function closeProbe(registration: ProbeRegistration, title: string, trace: ProbeTrace) {
+async function closeProbe(registration: ProbeRegistration, title: string, trace: RunTrace) {
   try {
     const previous = (await registration.getNotifications()).find(
       (notification) => notification.title === title,
@@ -133,7 +151,7 @@ async function showProbe(
   registration: ProbeRegistration,
   title: string,
   options: ProbeOptions | null,
-  trace: ProbeTrace,
+  trace: RunTrace,
 ) {
   trace("probe-showing");
   try {
@@ -150,7 +168,7 @@ export async function runProbe(
   registration: ProbeRegistration,
   probe: Probe,
   origin: string,
-  trace: ProbeTrace,
+  trace: RunTrace,
 ): Promise<void> {
   // The title keeps correlation across SW restarts without introducing data or a tag in V0.
   const title = `${titlePrefix} / ${probe.variant} / ${probe.reservation_id}`;

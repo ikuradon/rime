@@ -373,8 +373,9 @@ WebApp の `rime` とキットの別オリジンの `rime-kit` は同じスキ�
 Web Push の購読や他端末の失効要求はサーバへの操作で、上表のローカル鍵を書き換える権限を持たない。
 比較結果をキャッシュして使う場合も書き込み時には取り直す。永続化の許可は端末の有効化直後に `navigator.storage.persist()` で求める。
 ページで書ける診断は `click-page-received`、`click-page-ignored`、`approval-message-received`、`approval-message-ignored`、
-`approval-broadcast-received`、`approval-broadcast-ignored`、診断 probe を有効にしたビルドの `probe-shown`、`probe-show-failed` に限る。
-許可されないイベントは保存入口で拒否する。
+`approval-broadcast-received`、`approval-broadcast-ignored` と、診断 probe を有効にしたビルドの画面の probe
+（`probe-reserved`、`probe-showing`、`probe-shown`、`probe-show-failed`、`probe-close`、`probe-close-missing`、`probe-close-failed`、`probe-landed`）に限る。
+SW だけが書く `probe-received` と `probe-declarative-*` は画面に許さない。許可されないイベントと、時刻が安全な非負の整数でない行は保存入口で拒否する。
 
 ### 3.3 競合、終了と引継ぎ
 
