@@ -16,6 +16,7 @@ import {
   savePairingIdentity,
 } from "../src/lib/storage/index.ts";
 import { webOrigin } from "../src/lib/account/recovery-runtime.ts";
+import { runtime } from "../src/lib/worker/session-runtime.ts";
 
 const account = "c".repeat(64);
 const device = "e".repeat(64);
@@ -91,9 +92,14 @@ export function openSharedSession(here: string) {
   const snapshot = { shared, members: [device], lastNarrowing: () => 0, pending: new Map() };
   return async (): Promise<SharedSession> => {
     await (seeded ??= seedCurrent(origin));
+    // Like the product session, the reference observed on the worker's connection at open is the
+    // one a later job fence uses.
+    const rt = await runtime(here);
+    const current = await observeCurrentDevice(rt.db, rt.origin, { key: device, account });
     return {
       account,
       device,
+      ...(current === undefined ? {} : { current }),
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- this fixture only reads the job outcome
       jobs: { api: { origin, now }, outcome } as unknown as Jobs,
       log: {
