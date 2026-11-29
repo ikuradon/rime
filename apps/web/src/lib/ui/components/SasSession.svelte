@@ -81,6 +81,11 @@
   function match(): void {
     void controls?.confirm().catch(() => local.abort());
   }
+
+  function cancel(): void {
+    if (controls !== undefined && view?.phase !== "verified") controls.reject();
+    else local.abort();
+  }
 </script>
 
 {#if view && (pending || view.phase === "aborted")}
@@ -90,7 +95,7 @@
     remainingSeconds={remaining}
     onMatch={match}
     onDifferent={() => controls?.reject()}
-    onCancel={() => local.abort()}
+    onCancel={cancel}
   />
 {:else if pending}
   <p role="status">照合の準備中です。</p>

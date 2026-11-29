@@ -131,6 +131,7 @@
     }
     reserved = joining.reservation;
     const current = joining.attempt;
+    let keyHandedOff = false;
     try {
       while (!signal.aborted) {
         try {
@@ -139,6 +140,8 @@
           signal.throwIfAborted();
           if (result !== null) {
             persistent = result.persistent;
+            // adopt can retain the account before its devices request finishes.
+            keyHandedOff = true;
             // oxlint-disable-next-line eslint/no-await-in-loop
             await app.adopt(result.account, result.persistent);
             done = true;
@@ -157,7 +160,7 @@
     } finally {
       await current.releaseLease().catch(ignore);
       current.free();
-      if (key === undefined && !done) current.key.free();
+      if (key === undefined && !keyHandedOff) current.key.free();
     }
   }
 
