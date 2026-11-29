@@ -213,7 +213,11 @@ test.skipIf(!available)(
       await Promise.all([first.ready, second.ready]);
       const now = performance.now.bind(performance);
       const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + 601_000);
-      await Promise.all([first.confirm(), second.confirm()]);
+      const clicks = await Promise.allSettled([first.confirm(), second.confirm()]);
+      for (const click of clicks) {
+        // The relay loop can close the lease before the click's async guard returns.
+        if (click.status === "rejected") expect(click.reason).toMatchObject({ name: "AbortError" });
+      }
       await expect(join).rejects.toMatchObject({ reason: "expired" });
       await expect(offer).rejects.toMatchObject({ reason: "expired" });
       expect(macs).toBe(0);
