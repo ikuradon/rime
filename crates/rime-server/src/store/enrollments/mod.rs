@@ -46,6 +46,10 @@ const TRANSFER_RECORD: &str = "transfer-active";
 const TRANSFER_SHARE: &str = "transfer-share";
 const LOAD: &str = "SELECT id, account_id, initiator, recipient, purpose, kind, phase,
   expires_at, source_pair, list_version, pair_id, challenge_id, step_hash, failures FROM enrollments";
+const DONOR_STATUS: &str =
+  "SELECT recipient, pair_id FROM enrollments INDEXED BY active_reshares_by_donor
+  WHERE initiator = ?1 AND account_id = ?2 AND id = ?3
+    AND kind = 'reshare' AND phase = 'active' AND pair_id IS NOT NULL";
 
 #[derive(Debug, thiserror::Error)]
 #[error("enrollment or device operation rejected")]
@@ -59,6 +63,7 @@ pub(crate) enum EnrollmentRoute {
   Start(StartEnrollmentRequest, Operation, u64),
   Message(Id, EnrollmentMessage, Operation),
   Bundle(Id),
+  Status(Id),
   Pending,
   Devices,
   Revoke(Id),
@@ -350,6 +355,9 @@ impl Database {
     if self.in_safe_mode() {
       return reject(ErrorCode::Unavailable);
     }
+    if let EnrollmentRoute::Status(id) = route {
+      return self.enrollment_status(&key, &id, now).map(Reply::Message);
+    }
     if let EnrollmentRoute::Start(_, _, signed_at) = &route
       && !rime_api::auth::is_fresh(*signed_at, now)
     {
@@ -424,6 +432,42 @@ impl Database {
         .enrollment_transfer(&key, &id, now, true)
         .map(Reply::Transfer),
       _ => reject(ErrorCode::Forbidden),
+    }
+  }
+
+  fn enrollment_status(&self, key: &Id, id: &Id, now: u64) -> Result<EnrollmentReply> {
+    if self.device(key, now)? != Device::Active {
+      return reject(ErrorCode::NotFound);
+    }
+    let account = account(&self.main, key)?;
+    let scopes = [
+      CounterKind::Account,
+      CounterKind::DeviceList,
+      CounterKind::Ownership,
+    ]
+    .map(|kind| Scope {
+      subject: account,
+      kind,
+    });
+    if self.scopes_closed(&scopes)? {
+      return reject(ErrorCode::Unavailable);
+    }
+    // Seek only within the caller's active reshares. A foreign ID and an
+    // absent ID both miss in this covering index, without reading enrollments.
+    let row: Option<(Id, Id)> = self
+      .main
+      .query_row(DONOR_STATUS, params![key, account, id], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+      })
+      .optional()?;
+    // Every lookup takes both read paths. On a miss, use the caller's existing
+    // device row and a placeholder pair, then require a matching enrollment.
+    let (recipient, pair) = row.unwrap_or((*key, [0; 32]));
+    let browser = kits::generation(&self.main, &recipient)?.is_none();
+    let revoked = self.pair_revoked(&account, &recipient, &pair)?;
+    match (row, browser, revoked) {
+      (Some((_, pair)), true, false) => Ok(EnrollmentReply::Active { pair_id: hex(pair) }),
+      _ => reject(ErrorCode::NotFound),
     }
   }
 

@@ -364,16 +364,17 @@ fn request(
 }
 
 async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Vec<u8>) {
-  let response = app.clone().oneshot(request).await.unwrap();
-  let status = response.status();
-  let body = response
-    .into_body()
-    .collect()
-    .await
-    .unwrap()
-    .to_bytes()
-    .to_vec();
+  let (status, _, body) = send_with_headers(app, request).await;
   (status, body)
+}
+
+async fn send_with_headers(
+  app: &Router,
+  request: Request<Body>,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+  let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+  let body = body.collect().await.unwrap().to_bytes().to_vec();
+  (parts.status, parts.headers, body)
 }
 
 fn failure(response: &(StatusCode, Vec<u8>), status: StatusCode, code: ErrorCode) {

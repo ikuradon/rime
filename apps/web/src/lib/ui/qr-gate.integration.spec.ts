@@ -225,7 +225,7 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
-  "I4d-2a+ limitation: a lost contribution reply leaves an active recipient and intact, unresolved donor records",
+  "a lost contribution reply is reconciled after the recipient activates",
   async () => {
     const owner = await registerOwner(server, 2);
     const receiver = await browser(server);
@@ -235,6 +235,9 @@ test.skipIf(!available)(
     const bothAccepted = Promise.withResolvers<void>();
     const deliver = Promise.withResolvers<void>();
     let holdContribution = true;
+    let statusUnavailable = true;
+    let statusNotFoundOnce = false;
+    let wrongPair: string | undefined;
     let contributions = 0;
     let starts = 0;
     let rosters = 0;
@@ -242,6 +245,26 @@ test.skipIf(!available)(
       const url = requestUrl(input);
       if (url.endsWith("/v1/enrollments") && options?.method === "POST") starts += 1;
       if (url.endsWith("/v1/devices")) rosters += 1;
+      if (url.endsWith("/status")) {
+        if (statusUnavailable)
+          return Promise.resolve(
+            Response.json(
+              { error: { code: "unavailable", message: "service unavailable" } },
+              { status: 503 },
+            ),
+          );
+        if (statusNotFoundOnce) {
+          statusNotFoundOnce = false;
+          return Promise.resolve(
+            Response.json(
+              { error: { code: "not_found", message: "resource not found" } },
+              { status: 404 },
+            ),
+          );
+        }
+        if (wrongPair !== undefined)
+          return Promise.resolve(Response.json({ step: "active", pair_id: wrongPair }));
+      }
       return server.forward(input, options);
     };
     const transport = observePost(
@@ -283,16 +306,42 @@ test.skipIf(!available)(
         return snapshot.filter(([name]) => name === STORES.ops || name === STORES.enrollments);
       };
       const before = await retryRows();
+      expect(before.find(([store]) => store === STORES.ops)?.[1].length).toBe(4);
+      expect(before.find(([store]) => store === STORES.enrollments)?.[1].length).toBe(2);
       const joined = required(await pollJoining(receiver, joining.attempt), "recipient activated");
       joined.account.key.free();
       controller.abort();
       expect(await attempt).toMatchObject({ name: "AbortError" });
       holdContribution = false;
       deliver.resolve();
-      // The roster contains both active pairs, but it cannot bind them to the known tickets.
+      await expect(
+        addDevice(donor, joining.invite, "Check again", "browser"),
+      ).rejects.toMatchObject({ code: "unavailable" });
+      expect(isDeepStrictEqual(await retryRows(), before)).toBe(true);
+
+      statusUnavailable = false;
+      const roster = await devices(owner.api);
+      wrongPair = required(
+        roster.devices.find((entry) => entry.device_key === owner.key.publicKey)?.pairs[0]?.pair_id,
+        "donor's active pair",
+      );
       await expect(
         addDevice(donor, joining.invite, "Check again", "browser"),
       ).rejects.toMatchObject({ reason: "pending" });
+      expect(isDeepStrictEqual(await retryRows(), before)).toBe(true);
+
+      // One lookup returns 404. The other ticket still has mismatched evidence.
+      statusNotFoundOnce = true;
+      await expect(
+        addDevice(donor, joining.invite, "Check again", "browser"),
+      ).rejects.toMatchObject({ reason: "pending" });
+      expect(statusNotFoundOnce).toBe(false);
+      expect(isDeepStrictEqual(await retryRows(), before)).toBe(true);
+
+      wrongPair = undefined;
+      await expect(
+        addDevice(donor, joining.invite, "Check again", "browser"),
+      ).rejects.toMatchObject({ reason: "saved" });
       expect(starts).toBe(2);
       expect(contributions).toBe(2);
       const rows = await retryRows();
@@ -300,8 +349,7 @@ test.skipIf(!available)(
         [STORES.ops, STORES.enrollments].map(
           (name) => rows.find(([store]) => store === name)?.[1].length,
         ),
-      ).toEqual([4, 2]);
-      expect(isDeepStrictEqual(rows, before)).toBe(true);
+      ).toEqual([0, 0]);
       const target = (await devices(owner.api)).devices.find((entry) => entry.device_key === peer);
       expect(target?.state).toBe("active");
       expect(target?.pairs.filter((pair) => pair.state === "active")).toHaveLength(2);

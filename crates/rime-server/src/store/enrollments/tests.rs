@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use nostr::nips::nip19::ToBech32 as _;
 use rime_core::device::{
@@ -11,6 +11,7 @@ use crate::store::{Tombstone, secrets, tests::Files};
 use rime_api::{TakeoverRequest, TransferState};
 use rime_core::device::DeviceKey;
 use rime_core::sync::PublishRegistry as _;
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
 const AT: u64 = 1_790_000_000;
 const ACCOUNT: Id = [21; 32];
@@ -39,6 +40,122 @@ fn fixture() -> (Files, Database) {
     )
     .unwrap();
   (files, db)
+}
+
+#[test]
+fn donor_status_seeks_by_donor_account_and_id_without_loading_enrollment_rows() {
+  let (_files, db) = fixture();
+  let mut statement = db
+    .main
+    .prepare(&format!("EXPLAIN QUERY PLAN {DONOR_STATUS}"))
+    .unwrap();
+  let plan = statement
+    .query_map(params![DEVICE, ACCOUNT, [0_u8; 32]], |row| {
+      row.get::<_, String>(3)
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .unwrap();
+  assert_eq!(
+    plan,
+    [
+      "SEARCH enrollments USING COVERING INDEX active_reshares_by_donor (initiator=? AND account_id=? AND id=?)"
+    ]
+  );
+}
+
+#[test]
+fn donor_status_runs_the_same_queries_for_ineligible_and_absent_enrollments() {
+  thread_local! {
+    static QUERIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+  }
+  fn record(event: TraceEvent<'_>) {
+    if let TraceEvent::Stmt(stmt, _) = event {
+      // Keep the SQL templates without their parameter values.
+      QUERIES.with_borrow_mut(|queries| queries.push(stmt.sql().into_owned()));
+    }
+  }
+
+  let (_files, db) = fixture();
+  let kit: Id = [32; 32];
+  let browser: Id = [33; 32];
+  let other_donor: Id = [34; 32];
+  let kit_id: Id = [35; 32];
+  let revoked_id: Id = [36; 32];
+  let foreign_id: Id = [37; 32];
+  let active_id: Id = [38; 32];
+  let revoked_pair: Id = [39; 32];
+  let active_pair: Id = [40; 32];
+  db.main
+    .execute(
+      "UPDATE devices SET state = 'active' WHERE device_key = ?1",
+      [DEVICE],
+    )
+    .unwrap();
+  db.main.execute(
+    "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state, kit_generation)
+     VALUES (?1, ?4, 'kit', ?5, 0, 'active', 1),
+            (?2, ?4, 'browser', ?5, 0, 'active', NULL),
+            (?3, ?4, 'other donor', ?5, 0, 'active', NULL)",
+    params![kit, browser, other_donor, ACCOUNT, AT],
+  ).unwrap();
+  for (id, donor, recipient, purpose, pair) in [
+    (kit_id, DEVICE, kit, "user", [42; 32]),
+    (revoked_id, DEVICE, browser, "user", revoked_pair),
+    (foreign_id, other_donor, DEVICE, "signer", [43; 32]),
+    (active_id, DEVICE, browser, "signer", active_pair),
+  ] {
+    db.main
+      .execute(
+        "INSERT INTO enrollments (id, account_id, initiator, recipient, purpose, kind, phase,
+         expires_at, source_pair, list_version, pair_id, ticket)
+       VALUES (?1, ?2, ?3, ?4, ?5, 'reshare', 'active', ?6, ?7, 1, ?8, X'')",
+        params![
+          id,
+          ACCOUNT,
+          donor,
+          recipient,
+          purpose,
+          AT + LIFETIME,
+          [41_u8; 32],
+          pair
+        ],
+      )
+      .unwrap();
+  }
+  // A committed local revocation can precede the corresponding main update.
+  db.local
+    .execute(
+      "INSERT INTO tombstones (op_uuid, account_id, device_key, pair_id, revoked_at)
+     VALUES (?1, ?2, ?3, ?4, ?5)",
+      params![[44_u8; 32], ACCOUNT, browser, revoked_pair, AT],
+    )
+    .unwrap();
+
+  for connection in [&db.main, &db.local] {
+    connection.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record));
+  }
+  failure(
+    db.enrollment_status(&DEVICE, &[45; 32], AT),
+    ErrorCode::NotFound,
+  );
+  let absent = QUERIES.take();
+  assert!(absent.iter().any(|sql| sql == DONOR_STATUS));
+  for (case, id) in [
+    ("kit", kit_id),
+    ("revoked pair", revoked_id),
+    ("foreign donor", foreign_id),
+  ] {
+    failure(db.enrollment_status(&DEVICE, &id, AT), ErrorCode::NotFound);
+    assert_eq!(QUERIES.take(), absent, "query path for {case}");
+  }
+  assert_eq!(
+    db.enrollment_status(&DEVICE, &active_id, AT).unwrap(),
+    EnrollmentReply::Active {
+      pair_id: hex(active_pair)
+    }
+  );
+  assert_eq!(QUERIES.take(), absent, "query path for eligible browser");
 }
 
 fn start(db: &mut Database, spec: EnrollmentSpec, op_id: u8) -> Enrollment {

@@ -33,6 +33,8 @@ mod kits;
 mod pairings;
 #[path = "enrollment/push.rs"]
 mod push;
+#[path = "enrollment/status_migration.rs"]
+mod status_migration;
 #[path = "enrollment/transfers.rs"]
 mod transfers;
 
@@ -863,6 +865,131 @@ fn phase(files: &Files, ticket: &EnrollmentTicket) -> String {
 
 fn row_count(db: &Connection, select: &str) -> i64 {
   db.query_row(select, [], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn browser_reshare_status_is_scoped_to_the_original_active_donor() {
+  use rime_server::config::JobProtocol;
+
+  for (protocol, version) in [(JobProtocol::Legacy, 1), (JobProtocol::Shared, 2)] {
+    let files = Files::new();
+    let store = Store::open_with_job_protocol(&files.data(), &files.key(), protocol, 300).unwrap();
+    let app = files.app(store, ORIGIN, Registration::Open);
+    let info: ServerInfo = ok(&send(&app, request("GET", "/v1/server", None, vec![], 1)).await);
+    assert_eq!(info.api_version, version);
+    check_reshare_status(&files, &app).await;
+  }
+}
+
+async fn check_reshare_status(files: &Files, app: &Router) {
+  let donor = DeviceKey::generate(&mut OsRng);
+  let receiver = DeviceKey::generate(&mut OsRng);
+  let outsider = DeviceKey::generate(&mut OsRng);
+  let (a, b) = activate_account(app, &donor).await;
+  activate_account(app, &outsider).await;
+  let share_a = reshare(
+    start(
+      app,
+      &donor,
+      reshare_spec(&receiver, &a, KeyPurpose::User, &known(&a)),
+    )
+    .await,
+    &donor,
+    &receiver,
+    &a,
+  );
+  let share_b = reshare(
+    start(
+      app,
+      &donor,
+      reshare_spec(&receiver, &b, KeyPurpose::Signer, &known(&b)),
+    )
+    .await,
+    &donor,
+    &receiver,
+    &b,
+  );
+  let abandoned = DeviceKey::generate(&mut OsRng);
+  let closed = start(
+    app,
+    &donor,
+    reshare_spec(&abandoned, &a, KeyPurpose::User, &known(&a)),
+  )
+  .await;
+  assert_eq!(
+    ok::<Reply>(&message(app, &donor, &closed, &Message::Cancel {}).await),
+    Reply::Cancelled {}
+  );
+  assert_eq!(phase(files, &closed), "closed");
+
+  let missing = op();
+  let target = &share_a.ticket.enrollment_id;
+  let denied = donor_status(app, &donor, &missing).await;
+  failure(
+    &(denied.0, denied.2.clone()),
+    StatusCode::NOT_FOUND,
+    ErrorCode::NotFound,
+  );
+  assert_eq!(denied.1["cache-control"], "private, no-store");
+  assert_eq!(denied.1["content-type"], "application/json");
+  assert_eq!(
+    donor_status(app, &donor, &closed.enrollment_id).await,
+    denied
+  );
+  assert_eq!(donor_status(app, &donor, target).await, denied);
+  let new_a = contribute(app, &donor, &receiver, &share_a).await;
+  let new_b = contribute(app, &donor, &receiver, &share_b).await;
+  assert_eq!(donor_status(app, &donor, target).await, denied);
+
+  activate(app, &receiver, &share_a.ticket, &new_a).await;
+  activate(app, &receiver, &share_b.ticket, &new_b).await;
+  let active = Reply::Active {
+    pair_id: Hex32::from_bytes(&new_a.share.pair_id().to_bytes()),
+  };
+  assert_eq!(
+    signed(app, &donor, "GET", &status_path(target), vec![]).await,
+    (StatusCode::OK, json(&active))
+  );
+  for other in [&receiver, &outsider] {
+    assert_eq!(donor_status(app, other, target).await, denied);
+    assert_eq!(donor_status(app, other, &missing).await, denied);
+  }
+
+  let kit = DeviceKey::generate(&mut OsRng);
+  let (kit_a, _) = kits::add(app, &donor, &kit, &(a, b), DeviceKind::RecoveryKit, Some(1)).await;
+  let kit_id = active_enrollment(files, &kit_a);
+  assert_eq!(donor_status(app, &donor, &kit_id).await, denied);
+
+  let _: RevokeDeviceResponse =
+    ok(&signed(app, &receiver, "POST", &revoke_path(&donor), b"{}".to_vec()).await);
+  assert_eq!(phase(files, &share_a.ticket), "active");
+  assert_eq!(donor_status(app, &donor, target).await, denied);
+  assert_eq!(donor_status(app, &donor, &missing).await, denied);
+}
+
+fn status_path(id: &Hex32) -> String {
+  format!("{START}/{}/status", id.as_str())
+}
+
+async fn donor_status(
+  app: &Router,
+  donor: &DeviceKey,
+  id: &Hex32,
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+  let path = status_path(id);
+  let header = sign(donor, "GET", &path, &[], NOW).to_header();
+  send_with_headers(app, request("GET", &path, Some(&header), vec![], 1)).await
+}
+
+fn active_enrollment(files: &Files, pair: &DeviceDkg) -> Hex32 {
+  let id: [u8; 32] = sql(files)
+    .query_row(
+      "SELECT id FROM enrollments WHERE pair_id = ?1 AND phase = 'active'",
+      [pair.share.pair_id().to_bytes()],
+      |row| row.get(0),
+    )
+    .unwrap();
+  Hex32::from_bytes(&id)
 }
 
 #[tokio::test]

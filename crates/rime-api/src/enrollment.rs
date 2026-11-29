@@ -179,6 +179,9 @@ pub enum EnrollmentReply {
   },
   /// The pair is active (also the answer to a repeated check after the
   /// device lost the first answer; no secret is sent either way).
+  /// `GET /v1/enrollments/{enrollment_id}/status` returns this variant only
+  /// for an active browser reshare signed by its original active donor.
+  /// The request has no body. An ineligible or absent enrollment returns `not_found`.
   Active {
     /// The new pair.
     pair_id: Hex32,
