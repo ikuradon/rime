@@ -40,10 +40,13 @@ function propertyNode(node) {
   return expression(node) && node.type === "Property";
 }
 
-/** @param {Extract<import("eslint").Rule.Node, {type: "MemberExpression" | "Property"}>} member @param {import("eslint").Scope.Scope} scope */
-function propertyName(member, scope) {
-  const key = member.type === "MemberExpression" ? member.property : member.key;
-  if (!member.computed && key.type === "Identifier") return key.name;
+/**
+ * @param {Extract<import("eslint").Rule.Node, {type: "MemberExpression"}>["property"] | Extract<import("eslint").Rule.Node, {type: "Property"}>["key"]} key
+ * @param {boolean} computed
+ * @param {import("eslint").Scope.Scope} scope
+ */
+function propertyName(key, computed, scope) {
+  if (!computed && key.type === "Identifier") return key.name;
   const value = getStaticValue(key, scope)?.value;
   return typeof value === "string" || typeof value === "number" ? String(value) : null;
 }
@@ -84,7 +87,10 @@ function variableNames(name, scope, seen) {
     const property = id.properties.find(
       (entry) => entry.type === "Property" && entry.value === definition.name,
     );
-    const field = property?.type === "Property" ? propertyName(property, variable.scope) : null;
+    const field =
+      property?.type === "Property"
+        ? propertyName(property.key, property.computed, variable.scope)
+        : null;
     if (field === null) return [];
     return referencedMemberNames(init, field, variable.scope, visited);
   }
@@ -114,7 +120,10 @@ function referencedMemberNames(object, field, scope, seen) {
       const properties = object["properties"];
       for (let index = properties.length - 1; index >= 0; index--) {
         const property = properties[index];
-        if (propertyNode(property) && propertyName(property, scope) === field)
+        if (
+          propertyNode(property) &&
+          propertyName(property.key, property.computed, scope) === field
+        )
           return referencedNames(property.value, scope, seen);
       }
       return [];
@@ -142,7 +151,7 @@ function referencedNames(node, scope, seen = new Set()) {
       ...referencedNames(node["alternate"], scope, seen),
     ];
   if (memberExpression(node)) {
-    const field = propertyName(node, scope);
+    const field = propertyName(node.property, node.computed, scope);
     if (field !== null) return referencedMemberNames(node.object, field, scope, seen);
   }
   return [];
