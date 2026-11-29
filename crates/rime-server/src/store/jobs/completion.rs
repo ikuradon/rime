@@ -670,8 +670,11 @@ impl Database {
     )?;
     // A republish can extend response retention past the original close.
     // Keep the representative available for both bind and republish checks.
+    // A shared outbound reader can reconcile through the job deadline plus retention.
     tx.execute(
-      "DELETE FROM jobs WHERE closed_at <= ?1 AND NOT (shared AND response_id IS NOT NULL
+      "DELETE FROM jobs WHERE closed_at <= ?1
+       AND (NOT shared OR outbound_device IS NULL OR deadline <= ?1)
+       AND NOT (shared AND response_id IS NOT NULL
        AND EXISTS (SELECT 1 FROM job_responses r WHERE r.event_id = jobs.response_id))",
       [cutoff],
     )?;
