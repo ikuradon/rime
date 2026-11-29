@@ -334,6 +334,17 @@ const migration: Script = {
   seed: [oldT, legacy],
 };
 
+const migrationSlowSuccess: Script = {
+  ...migration,
+  closeDelay: 350,
+  outcomes: { U: [shown(500)], T: [] },
+};
+
+test("L87 P-lo: reserve time for U even when legacy close succeeds at 2200", () => {
+  const run = simulate(migrationSlowSuccess);
+  expect(run.waits[0]).toMatchObject({ count: 1, status: "shown" });
+});
+
 test("t213-4 migration: bounded close must precede a show that would make three", () => {
   const run = simulate(migration);
   expect(run.maxWithoutException).toBe(2);
