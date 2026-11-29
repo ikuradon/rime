@@ -236,6 +236,7 @@ test.skipIf(!available)(
     const deliver = Promise.withResolvers<void>();
     let holdContribution = true;
     let statusUnavailable = true;
+    let statusNotFoundOnce = false;
     let wrongPair: string | undefined;
     let contributions = 0;
     let starts = 0;
@@ -252,6 +253,15 @@ test.skipIf(!available)(
               { status: 503 },
             ),
           );
+        if (statusNotFoundOnce) {
+          statusNotFoundOnce = false;
+          return Promise.resolve(
+            Response.json(
+              { error: { code: "not_found", message: "resource not found" } },
+              { status: 404 },
+            ),
+          );
+        }
         if (wrongPair !== undefined)
           return Promise.resolve(Response.json({ step: "active", pair_id: wrongPair }));
       }
@@ -318,6 +328,14 @@ test.skipIf(!available)(
       await expect(
         addDevice(donor, joining.invite, "Check again", "browser"),
       ).rejects.toMatchObject({ reason: "pending" });
+      expect(isDeepStrictEqual(await retryRows(), before)).toBe(true);
+
+      // One lookup returns 404. The other ticket still has mismatched evidence.
+      statusNotFoundOnce = true;
+      await expect(
+        addDevice(donor, joining.invite, "Check again", "browser"),
+      ).rejects.toMatchObject({ reason: "pending" });
+      expect(statusNotFoundOnce).toBe(false);
       expect(isDeepStrictEqual(await retryRows(), before)).toBe(true);
 
       wrongPair = undefined;

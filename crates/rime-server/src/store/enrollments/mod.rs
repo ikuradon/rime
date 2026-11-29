@@ -460,15 +460,15 @@ impl Database {
         Ok((row.get(0)?, row.get(1)?))
       })
       .optional()?;
-    let Some((recipient, pair)) = row else {
-      return reject(ErrorCode::NotFound);
-    };
-    if kits::generation(&self.main, &recipient)?.is_some()
-      || self.pair_revoked(&account, &recipient, &pair)?
-    {
-      return reject(ErrorCode::NotFound);
+    // Every lookup takes both read paths. On a miss, use the caller's existing
+    // device row and a placeholder pair, then require a matching enrollment.
+    let (recipient, pair) = row.unwrap_or((*key, [0; 32]));
+    let browser = kits::generation(&self.main, &recipient)?.is_none();
+    let revoked = self.pair_revoked(&account, &recipient, &pair)?;
+    match (row, browser, revoked) {
+      (Some((_, pair)), true, false) => Ok(EnrollmentReply::Active { pair_id: hex(pair) }),
+      _ => reject(ErrorCode::NotFound),
     }
-    Ok(EnrollmentReply::Active { pair_id: hex(pair) })
   }
 
   pub(in crate::store) fn maintain_enrollment_state(&mut self, now: u64) -> Result<()> {
