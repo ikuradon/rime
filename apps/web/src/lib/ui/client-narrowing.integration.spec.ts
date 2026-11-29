@@ -6,7 +6,7 @@ import {
   requestUrl,
   type DeviceServer,
 } from "../account/integration-support.ts";
-import { ApiClient } from "../api/index.ts";
+import { ApiClient, opId } from "../api/index.ts";
 import { decide, type Nip46Request } from "../policy/index.ts";
 import { checkInherited } from "../signer/ledger.ts";
 import { sharedEffect } from "../signer/shared-ledger.ts";
@@ -837,11 +837,12 @@ async function appendedOrThrow(
  * - lost: 最初の一回だけ、サーバには届いて確定し、応答（と追記のあとの照合）を失う。
  * - unsent: 最初の一回だけ、届かない。失敗を返す前に `between`（別のタブの操作。head が進む）を挟む。
  * - down: この kind の追記は、ずっと届かない（あとの照合の送り直しも）。
+ * - lostThenDown: 最初の一回はサーバに届いて確定し、応答を失う。そのあとの送り直し（照合）は、ずっと届かない。
  */
 function ambiguousAppend(
   settings: ClientSettings,
   kind: "restrict" | "approve_session",
-  mode: "lost" | "unsent" | "down",
+  mode: "lost" | "unsent" | "down" | "lostThenDown",
   between?: () => Promise<unknown>,
 ): ClientSettings & { failed: number[] } {
   const { log } = settings;
@@ -855,10 +856,12 @@ function ambiguousAppend(
       issueBunkerSecret: log.issueBunkerSecret.bind(log),
       rotateEpoch: log.rotateEpoch.bind(log),
       async appendDecision(after, entry) {
-        if (entry.kind !== kind || (mode !== "down" && failed.length > 0))
+        const always = mode === "down" || mode === "lostThenDown";
+        if (entry.kind !== kind || (!always && failed.length > 0))
           return log.appendDecision(after, entry);
         failed.push(after.head.seq);
-        if (mode === "lost") await appendedOrThrow(log, after, entry);
+        if (mode === "lost" || (mode === "lostThenDown" && failed.length === 1))
+          await appendedOrThrow(log, after, entry);
         else await between?.();
         return { result: "unavailable", reason: "transport" } as const;
       },
@@ -1072,4 +1075,161 @@ test.skipIf(!available)(
     }
   },
   60_000,
+);
+
+// ───── 差し戻し 1（t198）: 新しい位置に仮記録を書く再開の条件、保存の障害、世代の交代 ─────
+
+/** この端末の保存（localStorage）のうち、承認の保存だけが書けない（容量超過などを模す）。 */
+function failingPendingStorage(): NonNullable<ClientSettings["pending"]> {
+  return {
+    getItem: (key) => localStorage.getItem(key),
+    removeItem: (key) => {
+      localStorage.removeItem(key);
+    },
+    key: (index) => localStorage.key(index),
+    get length() {
+      return localStorage.length;
+    },
+    setItem: (key, value) => {
+      if (key.startsWith("rime.pending-approval:")) throw new Error("QuotaExceededError");
+      localStorage.setItem(key, value);
+    },
+  };
+}
+
+/** approve_session の追記の結果（appended などの result）を集める。 */
+function countingProvisional(settings: ClientSettings): ClientSettings & { results: string[] } {
+  const { log } = settings;
+  const results: string[] = [];
+  return {
+    ...settings,
+    results,
+    log: {
+      ...log,
+      catchUp: log.catchUp.bind(log),
+      issueBunkerSecret: log.issueBunkerSecret.bind(log),
+      rotateEpoch: log.rotateEpoch.bind(log),
+      async appendDecision(after, entry) {
+        const reply = await log.appendDecision(after, entry);
+        if (entry.kind === "approve_session") results.push(reply.result);
+        return reply;
+      },
+    },
+  };
+}
+
+test.skipIf(!available)(
+  "t198-1 shared (API 2): a kind ON whose provisional record could not be checked is not resumed past a later revoke of the same kind",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      expect(await decision(settings, client, sign(7))).toBe("ask");
+      // kind 7 の ON: 仮の記録が届かず、照合もできない（provisional で保存する）。
+      const down = ambiguousAppend(settings, "approve_session", "down");
+      await expect(setSignKind(down, row, 7, true)).rejects.toMatchObject({ code: "unavailable" });
+      expect(loadPending(settings)).toMatchObject([{ stage: "provisional", client }]);
+      // 別の端末（タブ）が、まだ OFF の kind 7 を取り消す。表示した許可の集合と接続の位置は同じで、狭める位置だけが進む。
+      const before = await snapshotOf(settings.log);
+      await revokeScope(settings, client, { signKind: 7 });
+      const after = await snapshotOf(settings.log);
+      expect(narrowingOf(after, client)).toBeGreaterThan(narrowingOf(before, client));
+      expect(after.permissionsV2?.(client)).toEqual(before.permissionsV2?.(client));
+      expect(after.connectionSeq?.(client)).toBe(before.connectionSeq?.(client));
+      // 再開（ページを開いたときの自動の再開と同じ）は、後から来た取り消しを越えて書かない。
+      const resumed = await resumeApprovals(settings).catch((error: unknown) => error);
+      expect(resumed).toBeInstanceOf(ApprovalStopped);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(7))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "t198-2: when the reply is lost, the check cannot run and the saved data cannot be written, the re-approval is unconfirmed (not 'not written') and resumable in the page",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const storage = failingPendingStorage();
+      const lossy = {
+        ...ambiguousAppend(settings, "approve_session", "lostThenDown"),
+        pending: storage,
+      };
+      const failure = await revokeRange(lossy, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      // 仮の記録はログにある。修正の前は、保存の例外で op が無いまま not_applied（書かれていない）だった。
+      expect(await pendingKinds(settings)).toContain("approve_session");
+      expect(failure).toBeInstanceOf(NarrowedOnly);
+      expect(failure).toMatchObject({ state: "unconfirmed", pending: true });
+      const op = required(narrowedOnly(failure).op, "the operation held in memory");
+      expect(op).toMatchObject({ stage: "provisional", client });
+      // 保存はできていない（再読み込みでは引き継げない）。
+      expect(loadPending(settings)).toEqual([]);
+      // ページの中の再試行: 手元の操作を渡して続ける（保存はまだ書けない）。
+      const retrying = { ...settings, pending: storage };
+      await expect(resumeApprovals(retrying, undefined, [op])).resolves.toBe(1);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "t198-3: a provisional record another tab resolved is not written again by a tab that read the same saved operation, after the log's epoch changed",
+  async () => {
+    const server = await launchDeviceServer(2, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, account, row } = await sharedWithRange(server);
+      const sent = await snapshotOf(settings.log);
+      const shown = {
+        permissions: required(row.permissionsV2, "v2"),
+        connectionSeq: row.connectionSeq,
+      };
+      // 送ったが確かめられなかった kind 7 の ON（サーバの世代は古く、StartSessionRequest は拒否される）。
+      const saved: PendingApproval = {
+        operationId: opId(),
+        client,
+        expectedGeneration: generation(row) + 9,
+        kind: "reauthorize",
+        permissions: { ...shown.permissions, signKinds: [1, 6, 7] },
+        shown,
+        sentAfter: sent.head.seq,
+        sentMemberVersion: sent.memberVersion ?? null,
+        stage: "provisional",
+      };
+      savePending(settings, saved);
+      const readByA = required(loadPending(settings)[0], "the saved operation");
+      // B タブの再開: 仮の記録を書き、サーバが拒否し、取り消して解決する。
+      await expect(resumeApprovals(settings)).rejects.toBeInstanceOf(ApprovalStopped);
+      expect(loadPending(settings)).toEqual([]);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      // ログの世代が交代する（端末が加わる）。解決した操作の一意のタグは、新しい世代に持ち越されない。
+      await secondDevice(server, account, 2);
+      expect((await snapshotOf(settings.log)).memberVersion ?? null).not.toBe(
+        saved.sentMemberVersion,
+      );
+      // A タブが、読み込み済みの同じ保存を続ける: 元の記録の有無を確かめられないので、新しい位置に書かない。
+      savePending(settings, readByA);
+      const tabA = countingProvisional(settings);
+      const resumed = await resumeApprovals(tabA).catch((error: unknown) => error);
+      expect(tabA.results).not.toContain("appended");
+      expect(resumed).toBeInstanceOf(ApprovalStopped);
+      expect(loadPending(settings)).toEqual([]);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(await decision(settings, client, sign(7))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
 );

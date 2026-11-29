@@ -1109,3 +1109,36 @@ test("L-c: a first-step revoke verified unwritten says nothing changed; one that
   expect(unknown).not.toMatch(EFFECT_CLAIM);
   expect(phase()).toBeUndefined();
 });
+
+test("t198-2: an unconfirmed re-approval that could not be saved keeps its resume button, retries in the page and says a reload cannot continue it", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([wideRow]);
+  const lost = new ApiFailure("unavailable");
+  mocks.revokeRange.mockRejectedValueOnce(
+    new NarrowedOnly(lost, client, narrowedAt, "unconfirmed", mine),
+  );
+  // 保存には無い（書けなかった）。手元の操作の照合は、未確定のまま。
+  mocks.savedNarrowings.mockReturnValue([]);
+  mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  await waitFor(() => {
+    expect(phase()).toBe("unconfirmed");
+  });
+  expect(narrowingText()).toContain("この操作の承認し直しは未確定です");
+  expect(screen.getByTestId("not-saved").textContent).toContain(
+    "ページを再読み込みすると、この操作は続けられません",
+  );
+  // 操作のあとの再開には、保存に無い手元の操作も渡す（ページの中の再試行）。
+  expect(mocks.resumeApprovals).toHaveBeenLastCalledWith(expect.anything(), expect.any(Function), [
+    mine,
+  ]);
+  mocks.resumeApprovals.mockClear();
+  await user.click(screen.getByRole("button", { name: "承認し直しを続ける" }));
+  await waitFor(() => {
+    expect(mocks.resumeApprovals).toHaveBeenCalledWith(expect.anything(), expect.any(Function), [
+      mine,
+    ]);
+  });
+});

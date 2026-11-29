@@ -8,6 +8,7 @@ import {
   approveClient,
   listClients,
   loadPending,
+  restrictClient,
   resumeApprovals,
   type ClientSettings,
 } from "./clients.ts";
@@ -43,6 +44,18 @@ function logFailingCancel(log: ClientSettings["log"]): ClientSettings["log"] {
     catchUp: log.catchUp.bind(log),
     appendDecision: (after, entry) =>
       entry.kind === "cancel_session"
+        ? Promise.resolve({ result: "unavailable", reason: "transport" } as const)
+        : log.appendDecision(after, entry),
+  };
+}
+
+/** 仮の記録（approve_session）の追記が、ずっと届かない（照合の送り直しも）。 */
+function logProvisionalDown(log: ClientSettings["log"]): ClientSettings["log"] {
+  return {
+    ...log,
+    catchUp: log.catchUp.bind(log),
+    appendDecision: (after, entry) =>
+      entry.kind === "approve_session"
         ? Promise.resolve({ result: "unavailable", reason: "transport" } as const)
         : log.appendDecision(after, entry),
   };
@@ -188,6 +201,24 @@ test.skipIf(!available)(
     expect(await provisional()).toEqual([]);
     expect(loadPending(settings)).toEqual([]);
     expect(await stateOf(settings, client)).toMatchObject({ blocked: false, connected: true });
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "t198-1: an unblock whose provisional record could not be checked is not resumed past a later revoke of the same client",
+  async () => {
+    const { owner, settings, client, generation } = await blockedClient(server, 7);
+    const down = { ...settings, log: logProvisionalDown(owner.log) };
+    await expect(approveClient(down, client, "unblock", minimal, generation)).rejects.toMatchObject(
+      { code: "unavailable" },
+    );
+    expect(loadPending(settings)).toMatchObject([{ stage: "provisional", kind: "unblock" }]);
+    // 送ったあとで、別の端末が同じアプリの許可を取り消す（サーバの世代は進まない）。
+    await restrictClient(settings, client, "revoke", generation);
+    await expect(resumeApprovals(settings)).rejects.toBeInstanceOf(ApprovalStopped);
+    expect(loadPending(settings)).toEqual([]);
+    expect(await stateOf(settings, client)).toMatchObject({ blocked: true });
   },
   90_000,
 );
