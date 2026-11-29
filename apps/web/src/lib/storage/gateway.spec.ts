@@ -105,18 +105,22 @@ it("invalidates the writer, QR cleanup and WASM store even when release leaves t
   });
   const oldCleanup = await cleanup.promise;
   const tryCleanup = () =>
-    settleQrRecord(oldCleanup, scope, record, "closed", {
-      enrollment: null,
-      operations: [],
-      share: null,
-    });
+    Promise.resolve().then(() =>
+      settleQrRecord(oldCleanup, scope, record, "closed", {
+        enrollment: null,
+        operations: [],
+        share: null,
+      }),
+    );
   const before = await snapshotStorage(first);
   await expect(writeShare(lease.writer, pair, bytes(3))).rejects.toMatchObject({
     name: "AbortError",
   });
   await expect(share.write(pair, bytes(4))).rejects.toMatchObject({ name: "AbortError" });
   await expect(api.server()).rejects.toMatchObject({ name: "AbortError" });
-  await expect(recordQr(lease.writer, scope, evidence)).rejects.toMatchObject({
+  await expect(
+    Promise.resolve().then(() => recordQr(lease.writer, scope, evidence)),
+  ).rejects.toMatchObject({
     name: "AbortError",
   });
   await expect(tryCleanup()).rejects.toMatchObject({ name: "AbortError" });

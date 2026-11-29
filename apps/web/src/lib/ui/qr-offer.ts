@@ -36,7 +36,7 @@ export async function addQrDevice(
     },
   });
   const { writer } = lease;
-  const api = registrationClient(account.api, writer);
+  const api = registrationClient(account.api.interruptOnAbort(), writer);
   try {
     const selected = await observeCurrentPairing(writer, rt.origin, {
       key: key.publicKey,

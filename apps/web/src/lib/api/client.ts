@@ -58,6 +58,7 @@ export class ApiClient {
   private requestGuard: RequestGuard | undefined;
   private requestSignal: (() => AbortSignal) | undefined;
   private beforeSignedSend?: (ts: number) => Promise<void>;
+  private interruptTransport = false;
 
   constructor(
     readonly origin: string,
@@ -118,6 +119,12 @@ export class ApiClient {
     return client;
   }
 
+  interruptOnAbort(): ApiClient {
+    const client = this.copy();
+    client.interruptTransport = true;
+    return client;
+  }
+
   private copy(): ApiClient {
     const client = new ApiClient(
       this.origin,
@@ -130,6 +137,7 @@ export class ApiClient {
     client.requestGuard = this.requestGuard;
     client.requestSignal = this.requestSignal;
     if (this.beforeSignedSend) client.beforeSignedSend = this.beforeSignedSend;
+    client.interruptTransport = this.interruptTransport;
     return client;
   }
 
@@ -217,27 +225,29 @@ export class ApiClient {
     let response: Response;
     try {
       signal?.throwIfAborted();
-      response = await abortable(
-        this.transport(this.requestOrigin + target, {
-          method,
-          headers,
-          ...(bytes.length > 0 && { body: bytes }),
-          ...(signal === undefined ? {} : { signal }),
-          credentials: "omit",
-          redirect: "error",
-          cache: "no-store",
-        }),
-        signal,
-      );
+      const received = this.transport(this.requestOrigin + target, {
+        method,
+        headers,
+        ...(bytes.length > 0 && { body: bytes }),
+        ...(signal === undefined ? {} : { signal }),
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store",
+      });
+      response = await (this.interruptTransport ? abortable(received, signal) : received);
     } catch {
-      signal?.throwIfAborted();
+      if (this.interruptTransport) signal?.throwIfAborted();
       throw new ApiFailure("network");
     }
     let json: unknown;
     try {
-      if (response.status !== 204) json = await abortable(response.json(), signal);
+      if (response.status !== 204) {
+        const decoded: Promise<unknown> = response.json();
+        json = await (this.interruptTransport ? abortable(decoded, signal) : decoded);
+      }
     } catch {
-      signal?.throwIfAborted();
+      if (this.interruptTransport) signal?.throwIfAborted();
+      if (signal?.aborted === true) throw new ApiFailure("network");
       throw new ApiFailure("invalid_response", response.status);
     }
     signal?.throwIfAborted();

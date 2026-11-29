@@ -108,7 +108,7 @@ test("stopping hides the QR, releases the receiver and checks the registration w
   expect(mocks.releaseLease).toHaveBeenCalledOnce();
   expect(mocks.cancelJoining).toHaveBeenCalledOnce();
   expect(screen.queryByLabelText("招待コード")).toBeNull();
-  expect((await screen.findByRole("alert")).textContent).toContain("確認中");
+  expect((await screen.findByRole("alert")).textContent).toContain("終了を確認できませんでした");
 });
 
 test("a previously bound incomplete device with no reservation has no stop button", async () => {

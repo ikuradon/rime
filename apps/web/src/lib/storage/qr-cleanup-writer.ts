@@ -1,6 +1,6 @@
 import { connectionState } from "./connection-state.ts";
 import { onSuccess, write, type DbSource } from "./db.ts";
-import { OWNER, parseOwner, type Owner } from "./ownership-rows.ts";
+import { OWNER, parseOwner, readCurrent, type Owner } from "./ownership-rows.ts";
 import { STORES } from "./schema.ts";
 import {
   backingConnection,
@@ -24,21 +24,27 @@ export async function cleanupQr(
     connectionState(backingConnection(db)).lifetime(),
     AbortSignal.timeout(20_000),
   ]);
-  await write(
+  const closedGeneration = await write(
     db,
     "registration-owner",
-    undefined,
-    (tx) => {
+    false,
+    (tx, done) => {
       const meta = tx.objectStore(STORES.meta);
       onSuccess<unknown>(meta.get(OWNER), (raw) => {
         const current = parseOwner(raw);
         if (current?.id !== owner.id || !current.held || current.generation !== owner.generation)
-          throw new Error("registration ownership changed");
-        meta.put({ ...owner, cleanup: true }, OWNER);
+          return;
+        readCurrent(meta, (device) => {
+          if (device.key !== previous.current.key || device.revision !== previous.current.revision)
+            return;
+          meta.put({ ...owner, cleanup: true }, OWNER);
+          done(true);
+        });
       });
     },
     signal,
   );
+  if (!closedGeneration) return;
   const state: WriterState = {
     ...previous,
     cleanup: true,

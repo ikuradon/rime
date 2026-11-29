@@ -17,7 +17,7 @@ export async function withCleanupKey(
 ): Promise<void> {
   const key = await openCurrentDevice(rt.wasm, writer);
   try {
-    await work(registrationClient(apiFor(rt, key), writer, scope));
+    await work(registrationClient(apiFor(rt, key).interruptOnAbort(), writer, scope));
   } finally {
     key.free();
   }

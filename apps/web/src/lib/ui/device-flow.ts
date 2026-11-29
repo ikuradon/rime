@@ -89,7 +89,7 @@ export async function startJoining(
       (await checkSavedDeviceRevocation(rt, current, signal).catch(() => false))
     )
       throw new SelfRevoked();
-    const api = registrationClient(apiFor(rt, deviceKey), lease.writer);
+    const api = registrationClient(apiFor(rt, deviceKey).interruptOnAbort(), lease.writer);
     await api.server();
     const reservation = await loadRecipientReservation(lease.writer, rt.origin);
     attempt = await newAttempt(rt, api, deviceKey, current !== null, lease);
@@ -160,7 +160,7 @@ export async function cancelJoining(
     try {
       const api = registrationClient(apiFor(rt, key), lease.writer);
       return await (kind === "join"
-        ? cancelQrJoin(rt, lease.writer, api, expected)
+        ? cancelQrJoin(rt, lease.writer, api.interruptOnAbort(), expected)
         : cancelRegistration(lease.writer, api));
     } finally {
       key.free();
