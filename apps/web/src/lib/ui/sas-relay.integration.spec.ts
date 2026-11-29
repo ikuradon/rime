@@ -67,6 +67,38 @@ async function publishAndClose(rt: Runtime): Promise<string> {
 }
 
 test.skipIf(!available)(
+  "two failures before PUT leave the third attempt able to publish on the real relay",
+  async () => {
+    const relay = await launchDeviceServer(0);
+    let failClock = true;
+    let puts = 0;
+    const rt = await browser(relay, (input, options) => {
+      const url = requestUrl(input);
+      if (failClock && url.endsWith("/v1/server"))
+        return Promise.reject(new Error("clock request lost before publication"));
+      if (options?.method === "PUT" && url.includes("/v1/pairings/")) puts += 1;
+      return relay.forward(input, options);
+    });
+    try {
+      await expect(joinSas(rt, comparison().ui)).rejects.toMatchObject({ code: "network" });
+      await expect(joinSas(rt, comparison().ui)).rejects.toMatchObject({ code: "network" });
+      expect(puts).toBe(0);
+      const budget = `sas:${rt.origin}:starts`;
+      expect(await rawGet(rt.db, "meta", budget)).toHaveLength(2);
+
+      failClock = false;
+      await expect(publishAndClose(rt)).resolves.toMatch(/^[a-f0-9]{32}$/u);
+      expect(puts).toBe(1);
+      expect(await rawGet(rt.db, "meta", budget)).toHaveLength(3);
+    } finally {
+      rt.db.close();
+      await relay.close();
+    }
+  },
+  15_000,
+);
+
+test.skipIf(!available)(
   "two recent D2 mailboxes block a third attempt before any request or publishing view",
   async () => {
     let requests = 0;
