@@ -4,10 +4,15 @@ import { ApiFailure, type ApiClient } from "../api/index.ts";
 import {
   accountOfDeviceKey,
   loadCurrentDeviceKey,
+  loadRegistrationProgress,
+  parseRegistrationProgress,
+  RegistrationProgressConflict,
+  type RegistrationProgress,
   loadPairingIdentity,
   type PairingIdentity,
 } from "../storage/index.ts";
 import { openPermissionLog, type PermissionLog } from "../sync/index.ts";
+import { RegistrationUnverified } from "./registration-unverified.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
 
 /** 準備ができた端末。画面はこれを通して lib を呼ぶ。 */
@@ -29,40 +34,19 @@ export type Boot =
   | { kind: "revoked" }
   | { kind: "ready"; account: Account; list: DeviceList };
 
-// 登録の再開に要る操作 ID と入力。秘密ではない（nsec と持ち分は保存しない）。
-export interface SavedRegistration {
-  v: 1;
-  kind: "dkg" | "import";
-  name: string;
-  invite: string | null;
-  ops: { account: string; user: string; signer: string };
-  /** 移管を申請したときの、登録の ID（秘密ではない）。再読み込み後に状態を取り直すのに使う。 */
-  transfer?: { enrollmentId: string };
-  /** 有効になった用途ごとの登録の ID。 */
-  enrollments?: { user?: string | undefined; signer?: string | undefined };
-}
+export type SavedRegistration = RegistrationProgress;
+export const LEGACY_REGISTRATION = "rime.registration";
 
-const REGISTRATION_KEY = "rime.registration";
-
-export function readSaved(): SavedRegistration | undefined {
+function readLegacy(): SavedRegistration | undefined {
+  const stored = localStorage.getItem(LEGACY_REGISTRATION);
+  if (stored === null) return undefined;
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(REGISTRATION_KEY) ?? "null");
-    if (
-      value !== null &&
-      typeof value === "object" &&
-      "v" in value &&
-      value.v === 1 &&
-      "ops" in value &&
-      "kind" in value &&
-      "name" in value
-    ) {
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- 自分で書いた形を検査済み
-      return value as SavedRegistration;
-    }
+    const progress = parseRegistrationProgress(JSON.parse(stored));
+    if (progress !== undefined) return progress;
   } catch {
-    // 壊れた記録は無いものとして扱う
+    // Keep the old record so the owner can investigate or recover it.
   }
-  return undefined;
+  throw new RegistrationUnverified();
 }
 
 function revokedFailure(error: unknown): boolean {
@@ -94,7 +78,13 @@ export async function boot(rt: Runtime): Promise<Boot> {
   if (stored === null) return { kind: "none" };
   stored.bytes.fill(0);
   const key = await openCurrentDevice(rt.wasm, rt.db);
-  const saved = readSaved();
+  const saved = await loadRegistrationProgress(rt.db, rt.origin, key.publicKey)
+    .then((row) => row?.progress ?? readLegacy())
+    .catch((error: unknown) => {
+      key.free();
+      if (error instanceof RegistrationProgressConflict) throw new RegistrationUnverified();
+      throw error;
+    });
   if (saved !== undefined) return { kind: "registering", key, saved };
   const accountId = await accountOfDeviceKey(rt.db, key.publicKey);
   const identity = await loadPairingIdentity(rt.db, rt.origin, key.publicKey);

@@ -1,9 +1,11 @@
+import { seedShare } from "../storage/test-support.ts";
+import { seedAccount } from "../storage/test-support.ts";
+import { seedDevice } from "../storage/test-support.ts";
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
 import { describe, expect, it, vi } from "vite-plus/test";
 import type { RevocationNotice } from "@rime/api-types";
 import type { ApiClient } from "../api/index.ts";
-import { bindDeviceKeyToAccount, saveDeviceKey } from "../storage/device-keys.ts";
-import { readShare, writeShare } from "../storage/share-store.ts";
+import { readShare } from "../storage/share-store.ts";
 import { STORES } from "../storage/schema.ts";
 import { rawCommit, rawDb, bytes, freshFactory, hex, tab } from "../storage/test-support.ts";
 import type { PairingIdentity } from "../storage/index.ts";
@@ -25,11 +27,11 @@ const identity: PairingIdentity = {
 
 async function env(notice: Partial<RevocationNotice> = {}) {
   const db = tab(freshFactory());
-  await saveDeviceKey(db, key, bytes(1));
-  await bindDeviceKeyToAccount(db, key, account);
-  await writeShare(db, userPair, bytes(1));
-  await writeShare(db, signerPair, bytes(2));
-  await writeShare(db, other, bytes(3));
+  await seedDevice(db, key, bytes(1));
+  await seedAccount(db, key, account);
+  await seedShare(db, userPair, bytes(1));
+  await seedShare(db, signerPair, bytes(2));
+  await seedShare(db, other, bytes(3));
   const request = vi.fn<(method: string, path: string) => Promise<unknown>>(() =>
     Promise.resolve({
       account_id: account,
@@ -144,7 +146,7 @@ describe("revoked push", () => {
 
   it("ignores a push when the browser has enrolled with a newer key since", async () => {
     const e = await env();
-    await saveDeviceKey(e.db, hex(0x12), bytes(2));
+    await seedDevice(e.db, hex(0x12), bytes(2));
     await expect(handleRevoked(e.value, message)).resolves.toBe("ignored");
     expect(e.request).not.toHaveBeenCalled();
     expect(await readShare(e.db, userPair)).toEqual(bytes(1));

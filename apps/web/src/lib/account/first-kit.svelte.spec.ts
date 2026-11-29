@@ -26,7 +26,7 @@ vi.mock("./recovery-runtime.ts", () => ({
 vi.mock("./index.ts", () => ({
   MAX_KIT_BYTES: 64 * 1024,
   RecipientEnrollment: function () {
-    return { invite: mocks.start, free() {} };
+    return { invite: mocks.start, free() {}, retainLease() {} };
   },
   KitEnrollment: class {
     async activate(saveAndRead: (bytes: Uint8Array, generation: number) => Promise<Uint8Array>) {
@@ -37,7 +37,11 @@ vi.mock("./index.ts", () => ({
   },
 }));
 vi.mock("./recovery-kit.ts", () => ({ verifySavedKit: mocks.verify }));
+vi.mock("./writer-client.ts", () => ({
+  registrationClient: (api: unknown) => api,
+}));
 vi.mock("../storage/index.ts", () => ({
+  acquireRegistration: () => Promise.resolve({ writer: {}, end: () => Promise.resolve() }),
   Connection: function () {
     return { close() {} };
   },

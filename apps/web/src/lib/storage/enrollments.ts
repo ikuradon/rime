@@ -7,8 +7,7 @@ function clone(record: EnrollmentRecord): EnrollmentRecord {
   return {
     ...record,
     forServer: copyBytes(record.forServer),
-    forNewDevice: copyBytes(record.forNewDevice),
-    envelope: record.envelope === null ? null : copyBytes(record.envelope),
+    envelope: copyBytes(record.envelope),
   };
 }
 
@@ -22,16 +21,16 @@ function clone(record: EnrollmentRecord): EnrollmentRecord {
 export async function saveEnrollmentContribution(
   source: DbSource,
   enrollmentId: string,
-  contribution: { forServer: Uint8Array; forNewDevice: Uint8Array },
+  contribution: { forServer: Uint8Array; envelope: Uint8Array },
 ): Promise<EnrollmentRecord> {
   assertHex32(enrollmentId, "enrollment id");
   assertBytes(contribution.forServer, "forServer");
-  assertBytes(contribution.forNewDevice, "forNewDevice");
+  assertBytes(contribution.envelope, "sealed envelope");
   const fresh: EnrollmentRecord = {
+    v: 5,
     enrollmentId,
     forServer: copyBytes(contribution.forServer),
-    forNewDevice: copyBytes(contribution.forNewDevice),
-    envelope: null,
+    envelope: copyBytes(contribution.envelope),
     createdAt: Date.now(),
   };
   const stored = await write<EnrollmentRecord>(source, "enrollment", fresh, (tx, done, fail) => {
@@ -50,38 +49,6 @@ export async function saveEnrollmentContribution(
     });
   });
   return clone(stored);
-}
-
-/**
- * Saves the sealed bundle for the new device and returns the stored envelope
- * (the first one saved; a retry re-sends it unchanged).
- */
-export async function saveEnrollmentEnvelope(
-  source: DbSource,
-  enrollmentId: string,
-  envelope: Uint8Array,
-): Promise<Uint8Array> {
-  assertHex32(enrollmentId, "enrollment id");
-  assertBytes(envelope, "envelope");
-  const own = copyBytes(envelope);
-  const stored = await write<Uint8Array>(source, "enrollment", own, (tx, done, fail) => {
-    const store = tx.objectStore(STORES.enrollments);
-    onSuccess(store.get(enrollmentId), (value) => {
-      try {
-        const existing = row(value, isEnrollmentRecord, "enrollment");
-        if (existing === undefined) {
-          fail(new Error("no such enrollment"));
-        } else if (existing.envelope === null) {
-          store.put({ ...existing, envelope: own }, enrollmentId);
-        } else {
-          done(existing.envelope);
-        }
-      } catch (error) {
-        fail(error);
-      }
-    });
-  });
-  return copyBytes(stored);
 }
 
 export async function loadEnrollment(

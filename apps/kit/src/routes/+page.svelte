@@ -10,6 +10,7 @@
     kitOrigin,
     loadKitWasm,
     recoveryError,
+    storageBlockedMessage,
     webOrigin,
   } from "../../../web/src/lib/account/recovery-runtime.ts";
   import {
@@ -38,6 +39,10 @@
   let creating = $state(false);
   let saveKit: SaveKit | undefined;
 
+  function onStorageBlocked() {
+    status = storageBlockedMessage;
+  }
+
   const progress: Record<RecoveryStep, string> = {
     offering: "A と B の持ち分を新しい端末に再共有しています。",
     saving: "新しい端末に持ち分を保存しています。",
@@ -65,7 +70,7 @@
         status = "";
         return;
       }
-      db ??= new Connection({ name: "rime-kit" });
+      db ??= new Connection({ name: "rime-kit", onBlocked: onStorageBlocked });
       const bytes = await readFile(file);
       try {
         const opened = await RecoveryKit.open(await loadKitWasm(), db, webOrigin, bytes);
@@ -138,7 +143,7 @@
   function startReplacement() {
     const peer = openPopup("replace");
     if (!peer) return;
-    db ??= new Connection({ name: "rime-kit" });
+    db ??= new Connection({ name: "rime-kit", onBlocked: onStorageBlocked });
     void makeReplacement(db, peer);
   }
 
@@ -149,7 +154,8 @@
         peer,
         async () => {
           const wasm = await loadKitWasm();
-          replacement ??= { ...newAttempt(wasm, storage), offered: false };
+          replacement ??= { ...(await newAttempt(wasm, storage)), offered: false };
+          status = "復旧済みの WebApp 端末を確認しています。";
           return {
             invite: replacement.offered ? null : replacement.recipient.invite(),
             deviceKey: replacement.key.publicKey,

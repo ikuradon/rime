@@ -10,6 +10,7 @@ declare const RIME_KIT_ORIGIN: string;
 
 export const webOrigin = RIME_WEB_ORIGIN;
 export const kitOrigin = RIME_KIT_ORIGIN;
+export const storageBlockedMessage = "更新を続けるため、このサイトの古いタブを閉じてください。";
 
 const bindings = import.meta.glob("../../../../../crates/rime-wasm/pkg/rime_wasm.js");
 let initializing: Promise<KitWasm> | undefined;

@@ -138,7 +138,7 @@ export class LogStore {
   }
 
   async clearRecovery(): Promise<void> {
-    await write(this.db, "permission-log", undefined, (tx) => {
+    await write(this.db, "recovery-log", undefined, (tx) => {
       tx.objectStore(STORES.permissionLog).delete([...this.scope, "recovery"]);
     });
   }
@@ -185,7 +185,7 @@ export class LogStore {
   ): Promise<boolean> {
     return write(
       this.db,
-      "permission-log",
+      slot === "recovery" ? "recovery-log" : "permission-log",
       false,
       (tx, done, fail) => {
         const store = tx.objectStore(STORES.permissionLog);

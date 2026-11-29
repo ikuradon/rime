@@ -89,6 +89,7 @@ test.skipIf(!available).each([
         try {
           await assertChoices(kit, browser, lost, file.key);
         } finally {
+          await browser.release();
           browser.free();
         }
         expect(device(await devices(ownerApi), lost)?.state).toBe("active");

@@ -1,3 +1,4 @@
+import { fixtureCreateAccount } from "./integration-support.ts";
 import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { listOps, STORES, type DbSource } from "../storage/index.ts";
@@ -7,7 +8,6 @@ import { nsecOf } from "../storage/wasm-support.ts";
 import {
   cancelTransfer,
   completeTransfer,
-  createAccount,
   devices,
   InitialEnrollment,
   transfers,
@@ -17,6 +17,7 @@ import {
   available,
   dropReplies,
   expectSameBytes,
+  fixtureAccountWriter,
   launchDeviceServer,
   observePost,
   replyError,
@@ -50,28 +51,57 @@ async function assertNoPrivateImport(db: DbSource): Promise<void> {
   expect(count).toBe(0);
 }
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- Keep fixture enrollment and its replacement lease together.
 async function importer(index: number, capture?: (db: DbSource) => typeof fetch) {
   const { wasm, signed } = fixture;
   const db = tab(freshFactory());
   const key = wasm.DeviceKey.generate();
-  const api = signed(key, capture?.(db));
-  const account = await createAccount(db, api, key, opId(), "Import", fixture.invite(index));
-  const attempt = new InitialEnrollment(wasm, db, api, account, "user", opId(), "import");
+  const client = signed(key, capture?.(db));
+  const account = await fixtureCreateAccount(
+    db,
+    client,
+    key,
+    opId(),
+    "Import",
+    fixture.invite(index),
+  );
+  let { lease, api } = await fixtureAccountWriter(db, client, key);
+  let attempt = new InitialEnrollment(wasm, lease.writer, api, account, "user", opId(), "import");
   return {
     account,
-    attempt,
+    get attempt() {
+      return attempt;
+    },
     db,
-    api,
+    get api() {
+      return api;
+    },
+    async reopen() {
+      const operation = attempt.operation;
+      attempt.free();
+      await lease.end();
+      ({ lease, api } = await fixtureAccountWriter(db, client, key));
+      attempt = new InitialEnrollment(
+        wasm,
+        lease.writer,
+        api,
+        account,
+        "user",
+        operation,
+        "import",
+      );
+    },
     key,
     async signer() {
-      const signer = new InitialEnrollment(wasm, db, api, account, "signer", opId());
+      const signer = new InitialEnrollment(wasm, lease.writer, api, account, "signer", opId());
       try {
         await signer.activate();
       } finally {
         signer.free();
       }
     },
-    close() {
+    async close() {
+      await lease.end();
       attempt.free();
       key.free();
       db.close();
@@ -101,7 +131,7 @@ test.skipIf(!available)(
       await assertNoPrivateImport(owner.db);
     } finally {
       for (const bytes of sent) bytes.fill(0);
-      owner.close();
+      await owner.close();
     }
   },
 );
@@ -120,21 +150,12 @@ test.skipIf(!available)(
         code: "check_failed",
       });
       // Abandon the page with a pending server record.
-      failed.attempt.free();
+      await failed.reopen();
       await assertNoPrivateImport(failed.db);
-      const reopened = new InitialEnrollment(
-        fixture.wasm,
-        failed.db,
-        failed.api,
-        failed.account,
-        "user",
-        failed.attempt.operation,
-        "import",
-      );
-      await reopened.abandon();
+      await failed.attempt.abandon();
       await assertNoPrivateImport(failed.db);
     } finally {
-      failed.close();
+      await failed.close();
     }
     const cancelled = await importer(2, (db) =>
       observePost("storage_challenge", async () => {
@@ -147,7 +168,7 @@ test.skipIf(!available)(
       await cancelled.attempt.cancel();
       await assertNoPrivateImport(cancelled.db);
     } finally {
-      cancelled.close();
+      await cancelled.close();
     }
   },
 );
@@ -204,7 +225,7 @@ test.skipIf(!available)(
       expect(copies).toHaveLength(2);
     } finally {
       calls.mockRestore();
-      owner.close();
+      await owner.close();
     }
   },
 );
@@ -237,8 +258,8 @@ test.skipIf(!available)(
       expect((await devices(owner.api)).user_key).toBe(a.groupKey);
       await assertNoPrivateImport(next.db);
     } finally {
-      owner.close();
-      next.close();
+      await owner.close();
+      await next.close();
     }
   },
 );
@@ -269,8 +290,8 @@ test.skipIf(!available)(
       expect(ticket.enrollment_id).toBe(id);
       await assertNoPrivateImport(next.db);
     } finally {
-      previous.close();
-      next.close();
+      await previous.close();
+      await next.close();
     }
   },
 );

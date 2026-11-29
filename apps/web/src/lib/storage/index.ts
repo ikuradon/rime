@@ -10,16 +10,12 @@ export {
   saveDeviceKey,
   type StoredDeviceKey,
 } from "./device-keys.ts";
-export {
-  deleteEnrollment,
-  loadEnrollment,
-  saveEnrollmentContribution,
-  saveEnrollmentEnvelope,
-} from "./enrollments.ts";
+export { deleteEnrollment, loadEnrollment, saveEnrollmentContribution } from "./enrollments.ts";
 export { appendKnownShare, listKnownShares } from "./known-shares.ts";
 export { completeOp, listOps, loadOp, saveOp } from "./ops.ts";
 export {
   clearPairingIdentity,
+  completeRegistration,
   loadPairingIdentity,
   savePairingIdentity,
   type PairingIdentity,
@@ -84,3 +80,32 @@ export {
   DIAGNOSTIC_LIMIT,
   WorkerDiagnostics,
 } from "./diagnostics.ts";
+export {
+  acquireRegistration,
+  duringRegistration,
+  RegistrationBusy,
+  registrationSignal,
+  type RegistrationLease,
+} from "./ownership.ts";
+export { checkRegistration } from "./db.ts";
+export { loadRecipientReservation, type RecipientReservation } from "./recipient-reservation.ts";
+export {
+  canCancelRegistration,
+  cancellationEnrollmentIds,
+  completeRegistrationCancellation,
+  discardRejectedAccountOp,
+  inspectRegistrationCancellation,
+} from "./registration-cancel.ts";
+export {
+  limitRegistration,
+  QR_LIFETIME_MS,
+  setRecipientDeadline,
+  type Writer,
+} from "./writer-source.ts";
+export {
+  loadRegistrationProgress,
+  parseRegistrationProgress,
+  RegistrationProgressConflict,
+  saveRegistrationProgress,
+  type RegistrationProgress,
+} from "./registration-progress.ts";

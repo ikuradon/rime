@@ -119,6 +119,7 @@ test.skipIf(!available)(
         code: "conflict",
       });
       expect(device(await devices(api), file.key)?.state).toBe("active");
+      await Promise.all([kit.release(), browser.release()]);
       const resumedKit = await RecoveryKit.open(wasm, kitDb, api.origin, file.file, server.forward);
       try {
         await resumeWithLatest(attempt, resumedKit, (await current(original.log)).head);
@@ -181,7 +182,7 @@ test.skipIf(!available)(
     const old = await recoverySource(wasm, api.origin, first.file, server.forward);
     try {
       await stageAndRetire(attempt, api, first.key);
-      browser.free();
+      await browser.release();
       // A fresh receiver can finish publication from its staged transfer after K is gone.
       const reopened = await RecoveryBrowser.open(wasm, web, api.origin, false, server.forward);
       try {

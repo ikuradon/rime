@@ -1,13 +1,26 @@
+import { registrationClient } from "../account/writer-client.ts";
+import {
+  cancelRegistration,
+  type RegistrationCancellationResult,
+} from "../account/cancel-registration.ts";
 import type { DeviceKind } from "@rime/api-types";
 import {
   finishReshare,
   offerDevice,
+  openCurrentDevice,
   RecipientEnrollment,
   rememberDevice,
   reshareOperation,
   storedSource,
   type DeviceKey,
 } from "../account/index.ts";
+import {
+  acquireRegistration,
+  currentDevicePublicKey,
+  loadRecipientReservation,
+  type RecipientReservation,
+  type RegistrationLease,
+} from "../storage/index.ts";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { openAccount, type Account } from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
@@ -18,17 +31,46 @@ export interface Joining {
   attempt: RecipientEnrollment;
   invite: string;
   inviteUntil: number;
+  reservation: RecipientReservation | null;
 }
 
 /** 招待（rime-pair:…）を作る。すでにアカウントに入っていれば null。 */
-export async function startJoining(rt: Runtime, key?: DeviceKey): Promise<Joining | null> {
-  const deviceKey = key ?? rt.wasm.DeviceKey.generate();
-  if (key === undefined) await rememberDevice(rt.db, deviceKey);
-  const api = apiFor(rt, deviceKey);
-  await api.server();
-  const attempt = await newAttempt(rt, api, deviceKey, key !== undefined);
-  if (attempt === null) return null;
-  return { attempt, invite: attempt.invite(), inviteUntil: attempt.inviteUntil };
+export async function startJoining(
+  rt: Runtime,
+  key?: DeviceKey,
+  signal?: AbortSignal,
+): Promise<Joining | null> {
+  const lease = await acquireRegistration(rt.db, {
+    kind: "join",
+    origin: rt.origin,
+    ...(key === undefined ? { resumeReserved: true } : { expected: key.publicKey }),
+    ...(signal === undefined ? {} : { signal }),
+  });
+  let deviceKey = key;
+  try {
+    const current = await currentDevicePublicKey(lease.writer);
+    lease.signal.throwIfAborted();
+    deviceKey ??=
+      current === null
+        ? rt.wasm.DeviceKey.generate()
+        : await openCurrentDevice(rt.wasm, lease.writer);
+    if (current === null) await rememberDevice(lease.writer, deviceKey);
+    const api = registrationClient(apiFor(rt, deviceKey), lease.writer);
+    await api.server();
+    const reservation = await loadRecipientReservation(lease.writer, rt.origin);
+    const attempt = await newAttempt(rt, api, deviceKey, current !== null, lease);
+    if (attempt === null) {
+      await lease.end();
+      if (key === undefined) deviceKey.free();
+      return null;
+    }
+    attempt.retainLease(lease);
+    return { attempt, invite: attempt.invite(), inviteUntil: attempt.inviteUntil, reservation };
+  } catch (error) {
+    if (key === undefined) deviceKey?.free();
+    await lease.end();
+    throw error;
+  }
 }
 
 /**
@@ -40,12 +82,13 @@ async function newAttempt(
   api: ApiClient,
   key: DeviceKey,
   resuming: boolean,
+  lease: RegistrationLease,
 ): Promise<RecipientEnrollment | null> {
   const fresh = (): RecipientEnrollment =>
-    new RecipientEnrollment(rt.wasm, rt.db, api, key, "browser");
+    new RecipientEnrollment(rt.wasm, lease.writer, api, key, "browser");
   if (!resuming) return fresh();
   try {
-    const state = await RecipientEnrollment.restartSigner(rt.wasm, rt.db, api, key, true);
+    const state = await RecipientEnrollment.restartSigner(rt.wasm, lease.writer, api, key, true);
     return state.status === "active" ? null : state.attempt;
   } catch (error) {
     if (error instanceof ApiFailure && ["unauthorized", "forbidden"].includes(error.code))
@@ -75,6 +118,34 @@ export async function pollJoining(
   }
 }
 
+/** Close the saved recipient procedure before permitting a different registration. */
+export async function cancelJoining(
+  rt: Runtime,
+  expected: string,
+  signal?: AbortSignal,
+  kind: RecipientReservation["kind"] = "join",
+): Promise<RegistrationCancellationResult> {
+  const lease = await acquireRegistration(rt.db, {
+    kind,
+    origin: rt.origin,
+    expected,
+    ...(signal === undefined ? {} : { signal }),
+  });
+  try {
+    const key = await openCurrentDevice(rt.wasm, lease.writer);
+    try {
+      return await cancelRegistration(
+        lease.writer,
+        registrationClient(apiFor(rt, key), lease.writer),
+      );
+    } finally {
+      key.free();
+    }
+  } finally {
+    await lease.end();
+  }
+}
+
 // ---- 既存の端末から追加する（D1） ----
 
 export async function addDevice(
@@ -82,15 +153,41 @@ export async function addDevice(
   inviteUri: string,
   name: string,
   kind: DeviceKind,
+  signal?: AbortSignal,
 ): Promise<{ finish(): Promise<void> }> {
-  const { rt, api, key, accountId, identity } = account;
-  const source = storedSource(rt.wasm, rt.db, key, accountId, identity.anchor);
-  const operations = { user: reshareOperation(), signer: reshareOperation() };
-  const pairs = await offerDevice(rt.wasm, rt.db, api, source, inviteUri, name, kind, operations);
-  return {
-    async finish() {
-      await finishReshare(rt.db, api, pairs.user.enrollmentId, operations.user);
-      await finishReshare(rt.db, api, pairs.signer.enrollmentId, operations.signer);
-    },
-  };
+  const { rt, key, accountId, identity } = account;
+  const lease = await acquireRegistration(rt.db, {
+    kind: "offer",
+    origin: rt.origin,
+    expected: key.publicKey,
+    ...(signal === undefined ? {} : { signal }),
+  });
+  const api = registrationClient(account.api, lease.writer);
+  try {
+    const source = storedSource(rt.wasm, lease.writer, key, accountId, identity.anchor);
+    const operations = { user: reshareOperation(), signer: reshareOperation() };
+    const pairs = await offerDevice(
+      rt.wasm,
+      lease.writer,
+      api,
+      source,
+      inviteUri,
+      name,
+      kind,
+      operations,
+    );
+    return {
+      async finish() {
+        try {
+          await finishReshare(lease.writer, api, pairs.user.enrollmentId, operations.user);
+          await finishReshare(lease.writer, api, pairs.signer.enrollmentId, operations.signer);
+        } finally {
+          await lease.end();
+        }
+      },
+    };
+  } catch (error) {
+    await lease.end();
+    throw error;
+  }
 }

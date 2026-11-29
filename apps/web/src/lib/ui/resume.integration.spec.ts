@@ -52,7 +52,7 @@ test.skipIf(!available)(
       invite: server.invite(0),
     });
     await expect(registration.run()).rejects.toMatchObject({ code: "conflict" });
-    registration.free();
+    await registration.free();
     const { resumed } = await reload(rt);
     const { account } = await resumed.run();
     const list = await devices(account.api);
@@ -92,7 +92,7 @@ test.skipIf(!available)(
       invite: server.invite(1),
     });
     await expect(registration.run()).rejects.toMatchObject({ code: "conflict" });
-    registration.free();
+    await registration.free();
     const { resumed, saved } = await reload(rt);
     const before = saved.ops.signer;
     const { account } = await resumed.run();
@@ -121,8 +121,8 @@ test.skipIf(!available)(
     });
     await expect(registration.run(nsec)).rejects.toMatchObject({ code: "key_in_use" });
     await registration.requestTakeover();
-    expect(storage.get("rime.registration")).toContain("transfer");
-    registration.free();
+    expect(storage.has("rime.registration")).toBe(false);
+    await registration.free();
 
     const { resumed } = await reload(rt);
     expect(resumed.transferRequested).toBe(true);

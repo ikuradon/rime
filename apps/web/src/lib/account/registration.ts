@@ -2,28 +2,32 @@ import type { CreateAccountRequest, CreateAccountResponse } from "@rime/api-type
 import { ApiFailure, DurableRequests, type ApiClient } from "../api/index.ts";
 import {
   bindDeviceKeyToAccount,
-  saveDeviceKey,
   type DbSource,
-  type RecoveryBrowserStateKey,
+  registrationSignal,
+  saveDeviceKey,
+  type Writer,
+  type RegistrationProgress,
 } from "../storage/index.ts";
 import { invalidReply } from "./protocol.ts";
 import { wasmCall, type DeviceKey } from "./wasm.ts";
+import { registrationClient } from "./writer-client.ts";
 
 export async function rememberDevice(
   source: DbSource,
   key: DeviceKey,
-  recoverySlot?: RecoveryBrowserStateKey,
+  progress?: RegistrationProgress,
 ): Promise<void> {
+  if (registrationSignal(source) === undefined) throw new TypeError("registration Writer required");
   const bytes = wasmCall(() => key.export(), "storage_failed");
   try {
-    await saveDeviceKey(source, key.publicKey, bytes, recoverySlot);
+    await saveDeviceKey(source, key.publicKey, bytes, progress);
   } finally {
     bytes.fill(0);
   }
 }
 
 export async function createAccount(
-  source: DbSource,
+  source: Writer,
   api: ApiClient,
   key: DeviceKey,
   operation: string,
@@ -32,7 +36,7 @@ export async function createAccount(
 ): Promise<string> {
   if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
   await rememberDevice(source, key);
-  const requests = new DurableRequests(source, api);
+  const requests = new DurableRequests(source, registrationClient(api, source));
   const reply = await requests.postPrivate<CreateAccountResponse>(operation, "/v1/accounts", {
     op_id: operation,
     device_key: key.publicKey,

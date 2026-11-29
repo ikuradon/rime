@@ -1,129 +1,57 @@
 import { STORES, type StoreName } from "./schema.ts";
 
 import type { Connection } from "./connection.ts";
-import { connectionState } from "./connection-state.ts";
+import { runTransaction } from "./transaction.ts";
 
-export type DbSource = Connection;
+import {
+  advanceCurrent,
+  incrementRevision,
+  OWNER,
+  parseOwner,
+  readCurrent,
+} from "./ownership-rows.ts";
+import {
+  checkWriter,
+  writerState,
+  type Current,
+  type RegistrationKind,
+  type Writer,
+  type WriterState,
+} from "./writer-source.ts";
 
-type Body<T> = (
-  tx: IDBTransaction,
-  done: (value: T) => void,
-  fail: (error: unknown) => void,
-) => void;
+export type DbSource = Connection | Writer;
 
-function asError(error: unknown, fallback: string): Error {
-  if (error instanceof Error) {
-    return error;
-  }
-  return new Error(fallback);
-}
-
-/**
- * Runs `body` inside one transaction and resolves when the transaction has
- * **committed** (`complete`), with the last value `body` passed to `done`
- * (`initial` if it never did).
- *
- * `body` must be synchronous and may only chain IndexedDB requests through
- * their callbacks: awaiting anything else would let the transaction
- * auto-commit between a read and the write that depends on it. `fail` aborts
- * the transaction (nothing is written) and rejects with the given error.
- * A quota error at commit surfaces as the transaction's own
- * `QuotaExceededError` rejection. Readwrite transactions ask for strict
- * durability.
- */
-// oxlint-disable-next-line eslint/max-lines-per-function -- Transaction, cancellation and completion must share one lifetime.
-async function runTransaction<T>(
-  source: DbSource,
-  stores: readonly StoreName[],
-  mode: IDBTransactionMode,
-  initial: T,
-  body: Body<T>,
-  signal?: AbortSignal,
-): Promise<T> {
-  const db = await open(source, signal);
-  signal?.throwIfAborted();
-  return new Promise<T>((resolve, reject) => {
-    let tx: IDBTransaction;
-    try {
-      tx =
-        mode === "readwrite"
-          ? db.transaction([...stores], mode, { durability: "strict" })
-          : db.transaction([...stores], mode);
-    } catch (error) {
-      reject(asError(error, "could not start a transaction"));
-      return;
-    }
-    let result = initial;
-    let failure: Error | undefined;
-    const fail = (error: unknown): void => {
-      failure ??= asError(error, "storage failure");
-      try {
-        tx.abort();
-      } catch {
-        // already finished
-      }
-    };
-    const abort = (): void => {
-      fail(signal?.reason);
-    };
-    signal?.addEventListener("abort", abort, { once: true });
-    tx.addEventListener("complete", () => {
-      signal?.removeEventListener("abort", abort);
-      resolve(result);
-    });
-    tx.addEventListener("abort", () => {
-      signal?.removeEventListener("abort", abort);
-      reject(failure ?? tx.error ?? new DOMException("aborted", "AbortError"));
-    });
-    try {
-      body(
-        tx,
-        (value) => {
-          result = value;
-        },
-        fail,
-      );
-    } catch (error) {
-      fail(error);
-    }
-  });
-}
-
-async function open(source: DbSource, signal?: AbortSignal): Promise<IDBDatabase> {
-  const { open: acquire } = connectionState(source);
-  if (signal === undefined) return acquire();
-  signal.throwIfAborted();
-  const cancelled = Promise.withResolvers<never>();
-  const abort = (): void => {
-    cancelled.reject(signal.reason);
-  };
-  signal.addEventListener("abort", abort, { once: true });
-  try {
-    return await Promise.race([acquire(), cancelled.promise]);
-  } finally {
-    signal.removeEventListener("abort", abort);
-  }
-}
-
+type AdvanceCurrent = (key: string | null) => void;
 /** Read-only transactions are private to storage. */
 export function transact<T>(
   source: DbSource,
   stores: readonly StoreName[],
   mode: "readonly",
   initial: T,
-  body: Body<T>,
+  body: (tx: IDBTransaction, done: (value: T) => void, fail: (error: unknown) => void) => void,
   signal?: AbortSignal,
 ): Promise<T> {
   if (mode !== "readonly") throw new TypeError("read-only storage mode required");
-  return runTransaction(source, stores, mode, initial, body, signal);
+  const state = writerState(source);
+  if (state === undefined) return runTransaction(source, stores, mode, initial, body, signal);
+  checkWriter(state);
+  const lifetime = signal === undefined ? state.signal : AbortSignal.any([state.signal, signal]);
+  return runTransaction(source, stores, mode, initial, body, lifetime).then((result) => {
+    checkWriter(state);
+    return result;
+  });
 }
 
 const revocationStores = [STORES.meta, STORES.deviceAccounts, STORES.shares] as const;
 const storesByOperation = {
   "device-key": [STORES.deviceKeys, STORES.meta],
   "device-account": [STORES.deviceKeys, STORES.deviceAccounts],
+  "registration-owner": [STORES.meta],
+  "registration-progress": [STORES.meta],
+  "registration-cancel": [STORES.meta, STORES.deviceKeys, STORES.deviceAccounts, STORES.ops],
   enrollment: [STORES.enrollments],
   "known-share": [STORES.knownShares],
+  "registration-known-share": [STORES.knownShares],
   operation: [STORES.ops],
   pairing: [STORES.meta],
   "recovery-state": [STORES.meta],
@@ -132,6 +60,7 @@ const storesByOperation = {
   revocation: revocationStores,
   "worker-revocation": [...revocationStores, STORES.permissionLog, STORES.approvalMailbox],
   "permission-log": [STORES.permissionLog],
+  "recovery-log": [STORES.permissionLog],
   approval: [STORES.approvalMailbox],
   "approval-with-revocation-check": [STORES.approvalMailbox, STORES.permissionLog],
   diagnostics: [STORES.workerDiagnostics],
@@ -139,31 +68,202 @@ const storesByOperation = {
 
 type WriteOperation = keyof typeof storesByOperation;
 
-/** The operation determines the write transaction's scope. */
+const receivers = ["account", "join", "recover"] as const;
+const suppliers = ["offer", "recover", "kit-offer"] as const;
+const registrationOperations: Partial<Record<WriteOperation, readonly RegistrationKind[]>> = {
+  "device-key": receivers,
+  "registration-progress": ["account"],
+  "registration-cancel": ["account", "join", "recover"],
+  "device-account": receivers,
+  pairing: receivers,
+  share: receivers,
+  quarantine: receivers,
+  enrollment: suppliers,
+  "recovery-state": ["recover", "kit-offer"],
+  "recovery-log": ["recover"],
+  operation: [...receivers, ...suppliers, "kit-receive"],
+  "registration-known-share": [...receivers, ...suppliers],
+};
+
+type OwnedBody<T> = (
+  tx: IDBTransaction,
+  done: (value: T) => void,
+  fail: (error: unknown) => void,
+  advance: AdvanceCurrent,
+  current?: Current,
+) => void;
+
+const lastWrite = new WeakMap<WriterState, Promise<unknown>>();
+
+function checkOwner(
+  tx: IDBTransaction,
+  state: WriterState,
+  visit: (current: Current) => void,
+): void {
+  const meta = tx.objectStore(STORES.meta);
+  onSuccess<unknown>(meta.get(OWNER), (value) => {
+    const owner = parseOwner(value);
+    if (
+      owner?.id !== state.owner ||
+      !owner.held ||
+      owner.generation !== state.generation ||
+      owner.kind !== state.kind ||
+      owner.origin !== state.origin
+    )
+      throw new Error("registration ownership changed");
+    readCurrent(meta, (current) => {
+      checkWriter(state);
+      if (current.revision !== state.current.revision || current.key !== state.current.key)
+        throw new Error("current device changed");
+      visit(current);
+    });
+  });
+}
+
+function pendingWrite<T>(state: WriterState, work: () => Promise<T>): Promise<T> {
+  checkWriter(state);
+  const previous = lastWrite.get(state);
+  const promise = Promise.resolve(previous?.catch(() => {})).then(work);
+  lastWrite.set(state, promise);
+  state.pending.add(promise);
+  const settled = (): void => {
+    state.pending.delete(promise);
+  };
+  void promise.then(settled, settled);
+  return promise;
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- Ownership, revision and writes share one transaction.
+function writeOwned<T>(
+  source: DbSource,
+  operation: WriteOperation,
+  state: WriterState,
+  initial: T,
+  body: OwnedBody<T>,
+  extra?: AbortSignal,
+): Promise<T> {
+  const signal = extra === undefined ? state.signal : AbortSignal.any([state.signal, extra]);
+  const stores = [...new Set([STORES.meta, ...storesByOperation[operation]])];
+  const changesCurrent =
+    operation === "device-key" ||
+    operation === "device-account" ||
+    operation === "pairing" ||
+    operation === "registration-cancel";
+  return pendingWrite(state, async () => {
+    checkWriter(state);
+    let next = state.current;
+    const result = await runTransaction(
+      source,
+      stores,
+      "readwrite",
+      initial,
+      (tx, done, fail) => {
+        tx.addEventListener(
+          "success",
+          () => {
+            try {
+              checkWriter(state);
+            } catch (error) {
+              fail(error);
+            }
+          },
+          { capture: true },
+        );
+        checkOwner(tx, state, (current) => {
+          body(
+            tx,
+            done,
+            fail,
+            (key) => {
+              checkWriter(state);
+              if (!changesCurrent || next !== state.current)
+                throw new TypeError("invalid key revision change");
+              advanceCurrent(tx.objectStore(STORES.meta), current);
+              next = { key, revision: incrementRevision(current.revision) };
+            },
+            current,
+          );
+        });
+      },
+      signal,
+    );
+    state.current = next;
+    checkWriter(state);
+    return result;
+  });
+}
+
+export async function checkRegistration(source: Writer): Promise<void> {
+  const state = writerState(source);
+  if (state === undefined) throw new TypeError("registration Writer required");
+  await pendingWrite(state, () =>
+    runTransaction(
+      source,
+      [STORES.meta],
+      "readonly",
+      undefined,
+      (tx) => {
+        checkOwner(tx, state, () => {});
+      },
+      state.signal,
+    ),
+  );
+  checkWriter(state);
+}
+
+function disallowCurrentChange(): never {
+  throw new TypeError("invalid key revision change");
+}
+
+/** The operation determines the scope and whether a live registration is required. */
 export function write<T>(
   source: DbSource,
   operation: WriteOperation,
   initial: T,
-  body: Body<T>,
+  body: OwnedBody<T>,
   signal?: AbortSignal,
 ): Promise<T> {
   if (!Object.hasOwn(storesByOperation, operation))
     throw new TypeError("unknown storage operation");
-  return runTransaction(source, storesByOperation[operation], "readwrite", initial, body, signal);
+  const required = registrationOperations[operation];
+  const state = writerState(source);
+  if (required !== undefined && (state === undefined || !required.includes(state.kind))) {
+    return Promise.reject(new TypeError("registration Writer required"));
+  }
+  if (state !== undefined) {
+    if (operation === "registration-owner")
+      throw new TypeError("registration owner operation is internal");
+    return writeOwned(source, operation, state, initial, body, signal);
+  }
+  return runTransaction(
+    source,
+    storesByOperation[operation],
+    "readwrite",
+    initial,
+    (tx, done, fail) => {
+      body(tx, done, fail, disallowCurrentChange);
+    },
+    signal,
+  );
 }
 
 export function commit(
   source: DbSource,
   operation: WriteOperation,
-  body: (tx: IDBTransaction, fail: (error: unknown) => void) => void,
+  body: (
+    tx: IDBTransaction,
+    fail: (error: unknown) => void,
+    advance: AdvanceCurrent,
+    current?: Current,
+  ) => void,
   signal?: AbortSignal,
 ): Promise<void> {
   return write(
     source,
     operation,
     undefined,
-    (tx, _done, fail) => {
-      body(tx, fail);
+    (tx, _done, fail, advance, current) => {
+      body(tx, fail, advance, current);
     },
     signal,
   );

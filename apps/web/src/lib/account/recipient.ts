@@ -4,7 +4,11 @@ import {
   appendKnownShare,
   bindDeviceKeyToAccount,
   createShareStore,
+  completeRegistration,
+  type RegistrationLease,
   clearPairingIdentity,
+  QR_LIFETIME_MS,
+  setRecipientDeadline,
   savePairingIdentity,
   type PairingIdentity,
   type DbSource,
@@ -42,13 +46,21 @@ function pairOf({ pending, result }: Opened): PairingIdentity["user"] {
 
 /** Recipient-side pairing. Keep this instance alive to retry either storage confirmation. */
 export class RecipientEnrollment {
-  readonly inviteUntil = Date.now() + 10 * 60 * 1000;
+  readonly inviteUntil = Date.now() + QR_LIFETIME_MS;
+  private readonly inviteMonotonicDeadline = performance.now() + QR_LIFETIME_MS;
   private session: PairingSession | undefined;
   private readonly opened = new Map<KeyPurpose, Opened>();
   private readonly requests: DurableRequests;
   private readonly activating = new Set<KeyPurpose>();
   private preparing = false;
   private pin: PairingIdentity | undefined;
+  private lease?: RegistrationLease;
+
+  retainLease(lease: RegistrationLease): void {
+    if (this.lease !== undefined || this.db !== lease.writer)
+      throw new TypeError("recipient storage lease mismatch");
+    this.lease = lease;
+  }
 
   constructor(
     private readonly wasm: AccountWasm,
@@ -63,9 +75,13 @@ export class RecipientEnrollment {
   }
 
   invite(): string {
-    if (!this.session || Date.now() >= this.inviteUntil) throw new ApiFailure("enrollment_closed");
+    if (!this.session || this.inviteExpired()) throw new ApiFailure("enrollment_closed");
     const session = this.session;
     return wasmCall(() => session.invite(this.api.origin));
+  }
+
+  private inviteExpired(): boolean {
+    return Date.now() >= this.inviteUntil || performance.now() >= this.inviteMonotonicDeadline;
   }
 
   /** Recovers a partial pairing, starts a fresh pairing, or reports an already active browser. */
@@ -101,8 +117,7 @@ export class RecipientEnrollment {
   private async openBundles(): Promise<PairingIdentity> {
     const tasks: readonly KeyPurpose[] = this.pin ? ["signer"] : purposes;
     if (!tasks.every((purpose) => this.opened.has(purpose))) {
-      if (!this.session || Date.now() >= this.inviteUntil)
-        throw new ApiFailure("enrollment_closed");
+      if (!this.session || this.inviteExpired()) throw new ApiFailure("enrollment_closed");
       if (this.kind === "browser") await rememberDevice(this.db, this.key);
       const { enrollments } = await pendingEnrollments(this.api);
       // Open in purpose order. One wasm session pins both boxes and the latest anchor.
@@ -153,6 +168,8 @@ export class RecipientEnrollment {
       await this.api.request("GET", `/v1/enrollments/${id}/new-device`),
       isBundle,
     );
+    if (this.inviteExpired() || this.api.millisecondsUntil(pending.expires_at) <= 0)
+      throw new ApiFailure("enrollment_closed");
     const result = wasmCall(() => session.openBundle(id, purpose, bundle), "invalid_response");
     if (
       this.pin &&
@@ -163,7 +180,13 @@ export class RecipientEnrollment {
       result.free();
       invalidReply();
     }
-    this.opened.set(purpose, { pending, result, check: new StorageCheck() });
+    try {
+      setRecipientDeadline(this.db, this.api.millisecondsUntil(pending.expires_at));
+      this.opened.set(purpose, { pending, result, check: new StorageCheck() });
+    } catch (error) {
+      result.free();
+      throw error;
+    }
   }
 
   kitGeneration(): number {
@@ -192,12 +215,16 @@ export class RecipientEnrollment {
   async finishBrowser(
     storage?: PersistentStorage,
     keepIdentity = false,
+    finishRegistration = true,
   ): Promise<PairingIdentity & { persistent: boolean }> {
     const identity = await this.prepare();
     if (!this.pin) await this.confirmBrowser("user");
     await this.confirmBrowser("signer");
     const persistent = await accountReady(this.api, identity.accountId, storage);
+    if (finishRegistration)
+      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
     if (!keepIdentity) await clearPairingIdentity(this.db, this.api.origin, this.key.publicKey);
+    await this.lease?.end();
     return { ...identity, persistent };
   }
 
@@ -238,11 +265,16 @@ export class RecipientEnrollment {
    * 開封の最中は、その呼び出しが同じセッションを使っているので触らない（呼び出し側が後でもう一度呼ぶ）。
    */
   expireInvite(): void {
-    if (this.session === undefined || this.preparing || Date.now() < this.inviteUntil) return;
+    if (this.session === undefined || this.preparing || !this.inviteExpired()) return;
     this.dropInvite();
   }
 
+  async releaseLease(): Promise<void> {
+    await this.lease?.end();
+  }
+
   free(): void {
+    void this.releaseLease().catch(() => {});
     this.dropInvite();
     for (const { result } of this.opened.values()) result.free();
     this.opened.clear();

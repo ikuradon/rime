@@ -28,7 +28,7 @@
   <h1>{app.phase === "ready" ? "ホーム" : APP_NAME}</h1>
 
   {#if app.phase === "loading"}
-    <p role="status">読み込んでいます…</p>
+    <p role="status">{app.loadingMessage}</p>
   {:else if app.phase === "failed"}
     <p class="error" role="alert">{app.failure}</p>
   {:else if app.phase === "none"}

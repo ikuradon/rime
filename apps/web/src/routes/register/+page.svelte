@@ -1,23 +1,27 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { resolve } from "$app/paths";
-  import { goto } from "$app/navigation";
+  import { beforeNavigate, goto } from "$app/navigation";
   import { app } from "../../lib/ui/app.svelte.ts";
-  import {
-    forgetRegistration,
-    Registration,
-    type RegistrationInput,
-  } from "../../lib/ui/registration-flow.ts";
+  import { Registration, type RegistrationInput } from "../../lib/ui/registration-flow.ts";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import NsecInput from "../../lib/ui/components/NsecInput.svelte";
+  import { RegistrationInviteNeeded } from "../../lib/ui/registration-invite-needed.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
 
   type Stage = "form" | "working" | "takeover" | "done";
+
+  const pageLifetime = new AbortController();
+  beforeNavigate(({ from, to }) => {
+    if (from?.route.id !== to?.route.id) pageLifetime.abort();
+  });
+  onDestroy(() => pageLifetime.abort());
 
   let stage = $state<Stage>("form");
   let kind = $state<"dkg" | "import">("dkg");
   let name = $state("このブラウザ");
   let invite = $state("");
+  let resumeInvite = $state(false);
   let nsec = $state("");
   let understood = $state(false);
   let error = $state("");
@@ -48,7 +52,7 @@
 
   async function begin(): Promise<void> {
     const rt = app.rt;
-    if (rt === undefined || busy) return;
+    if (rt === undefined || busy || app.phase === "failed") return;
     busy = true;
     error = "";
     // 入力欄の値は、使う前に取り出して欄から消す（失敗しても画面の状態に残さない）。
@@ -57,18 +61,18 @@
     try {
       if (registration === undefined) {
         if (app.boot?.kind === "registering") {
-          registration = Registration.resume(rt, app.boot.key, app.boot.saved);
+          registration = Registration.resume(rt, app.boot.key, app.boot.saved, pageLifetime.signal);
         } else {
           const input: RegistrationInput = {
             kind,
             name: name.trim() === "" ? "このブラウザ" : name.trim(),
-            ...(needsInvite ? { invite: invite.trim() } : {}),
+            ...(needsInvite ? { invite: takeInvite() } : {}),
           };
-          registration = await Registration.start(rt, input);
+          registration = await Registration.start(rt, input, pageLifetime.signal);
         }
       }
       stage = "working";
-      await proceed(secret);
+      await proceed(secret, resumeInvite ? takeInvite() : undefined);
     } catch (cause) {
       fail(cause);
     } finally {
@@ -76,11 +80,19 @@
     }
   }
 
-  async function proceed(secret: string): Promise<void> {
+  function takeInvite(): string {
+    const value = invite.trim();
+    invite = "";
+    return value;
+  }
+
+  async function proceed(secret: string, code?: string): Promise<void> {
     const current = registration;
     if (current === undefined) return;
     try {
-      const result = await current.run(current.kind === "import" ? secret : undefined);
+      const secretInput = current.kind === "import" ? secret : undefined;
+      const result =
+        code === undefined ? await current.run(secretInput) : await current.run(secretInput, code);
       persistent = result.persistent;
       await app.adopt(result.account, result.persistent, true);
       stage = "done";
@@ -90,6 +102,11 @@
   }
 
   function fail(cause: unknown): void {
+    if (cause instanceof RegistrationInviteNeeded) {
+      resumeInvite = true;
+      error = "招待コードをもう一度入れてください。";
+      return;
+    }
     error = describeError(cause);
     step = registration?.step ?? step;
     if (failureCode(cause) === "key_in_use" && savedKind() === "import") {
@@ -107,7 +124,7 @@
     const secret = nsec.trim();
     nsec = "";
     try {
-      await proceed(secret);
+      await proceed(secret, resumeInvite ? takeInvite() : undefined);
     } catch (cause) {
       fail(cause);
     } finally {
@@ -165,15 +182,28 @@
   }
 
   async function abandon(): Promise<void> {
-    busy = true;
-    try {
-      await registration?.abandon();
-    } catch {
-      // サーバ側の未完了の登録は期限で消える。
+    if (busy) return;
+    const rt = app.rt;
+    const boot = app.boot;
+    if (registration === undefined && rt && boot?.kind === "registering") {
+      registration = Registration.resume(rt, boot.key, boot.saved, pageLifetime.signal);
     }
-    forgetRegistration();
-    registration = undefined;
-    location.assign(resolve("/"));
+    if (registration === undefined) return;
+    busy = true;
+    error = "登録の状態を確認中です。";
+    try {
+      if ((await registration.abandon()) === "cancelled") {
+        pageLifetime.signal.throwIfAborted();
+        registration = undefined;
+        location.assign(resolve("/"));
+      } else if (stage !== "takeover" && step === "account") {
+        error = "登録の状態を確認中です。確認のため「続ける」を押してください。";
+      }
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      busy = false;
+    }
   }
 
   // enrollment の知らせ（rime-account）で、この画面の既存の状態の照会を走らせる。ポーリングは別にある。
@@ -189,10 +219,11 @@
   $effect(() => {
     const boot = app.boot;
     const rt = app.rt;
+    if (app.phase === "failed") error = app.failure;
     if (boot?.kind !== "registering" || rt === undefined || boot.saved.transfer === undefined)
       return;
     if (registration !== undefined) return;
-    registration = Registration.resume(rt, boot.key, boot.saved);
+    registration = Registration.resume(rt, boot.key, boot.saved, pageLifetime.signal);
     stage = "takeover";
     transferAt = -1;
   });
@@ -210,7 +241,7 @@
   <h1>アカウントの登録</h1>
 
   {#if app.phase === "loading"}
-    <p role="status">読み込んでいます…</p>
+    <p role="status">{app.loadingMessage}</p>
   {:else if app.phase === "ready" && stage !== "done"}
     <p class="notice">この端末はすでに登録されています。</p>
     <a class="button" href={resolve("/")}>ホームへ</a>
@@ -240,7 +271,7 @@
       <h2>この鍵は別のアカウントにあります</h2>
       <p>
         あなたがこの nsec の持ち主なら、そのアカウントから移管を申請できます。移管は申請の 72
-        時間後に効きます（古いアカウントに現役の端末がなければすぐ）。古いアカウントの端末から、効く前に取り消せます。
+        時間後に効きます（古いアカウントに現役の端末がなければすぐ）。元のアカウントに使える端末があるときだけ、確定の予定の時刻より前に元の端末から取り消せます。
       </p>
       {#if transferAt === 0}
         <div class="actions">
@@ -290,12 +321,28 @@
     {#if busy}
       <p role="status">進めています。このページを閉じないでください。</p>
     {:else}
+      {#if resumeInvite}
+        <label for="invite">招待コード</label>
+        <input
+          id="invite"
+          type="text"
+          bind:value={invite}
+          required
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <p class="muted">このサーバーは招待制です。管理者から受け取ったコードを入れてください。</p>
+      {/if}
       {#if savedKind() === "import" && (step === "user" || step === "account")}
         <label for="resume-nsec">nsec をもう一度入力してください</label>
         <NsecInput id="resume-nsec" bind:value={nsec} />
       {/if}
       <div class="actions">
-        <button type="button" onclick={resuming && registration === undefined ? begin : retry}>
+        <button
+          type="button"
+          onclick={resuming && registration === undefined ? begin : retry}
+          disabled={resumeInvite && invite.trim() === ""}
+        >
           {step === "signer" ? "B をやり直す" : "続ける"}
         </button>
         <button type="button" class="secondary" onclick={abandon}>最初からやり直す</button>

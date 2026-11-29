@@ -21,7 +21,10 @@ class FakeBroadcast {
   }
 }
 
-vi.mock("$app/navigation", () => ({ goto: vi.fn<() => void>() }));
+vi.mock("$app/navigation", () => ({
+  beforeNavigate: vi.fn<() => void>(),
+  goto: vi.fn<() => void>(),
+}));
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 vi.mock("../../lib/ui/app.svelte.ts", () => ({
   app: {
@@ -44,7 +47,6 @@ vi.mock("../../lib/ui/registration-flow.ts", () => ({
       }),
     resume: vi.fn<() => void>(),
   },
-  forgetRegistration: vi.fn<() => void>(),
 }));
 
 const { default: Page } = await import("./+page.svelte");

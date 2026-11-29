@@ -1,3 +1,9 @@
+// oxlint-disable eslint/max-lines -- The account registration owns its enrollment and lease states.
+import { registrationClient } from "../account/writer-client.ts";
+import {
+  cancelRegistration,
+  type RegistrationCancellationResult,
+} from "../account/cancel-registration.ts";
 import type { TransferInfo } from "@rime/api-types";
 import {
   accountReady,
@@ -6,6 +12,7 @@ import {
   createAccount,
   devices,
   InitialEnrollment,
+  pendingEnrollments,
   rememberDevice,
   transferStatus,
   type DeviceKey,
@@ -13,22 +20,27 @@ import {
 import { ApiFailure, opId, type ApiClient } from "../api/index.ts";
 import {
   accountOfDeviceKey,
-  bindDeviceKeyToAccount,
+  acquireRegistration,
+  completeRegistration,
+  discardRejectedAccountOp,
+  listOps,
+  loadRegistrationProgress,
+  saveRegistrationProgress,
+  RegistrationProgressConflict,
+  type RegistrationLease,
   savePairingIdentity,
   type PairingIdentity,
 } from "../storage/index.ts";
-import { openAccount, type Account, type SavedRegistration } from "./account-flow.ts";
+import {
+  LEGACY_REGISTRATION,
+  openAccount,
+  type Account,
+  type SavedRegistration,
+} from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
 
-const REGISTRATION_KEY = "rime.registration";
-
-function writeSaved(saved: SavedRegistration): void {
-  localStorage.setItem(REGISTRATION_KEY, JSON.stringify(saved));
-}
-
-function clearSaved(): void {
-  localStorage.removeItem(REGISTRATION_KEY);
-}
+import { RegistrationUnverified } from "./registration-unverified.ts";
+import { RegistrationInviteNeeded } from "./registration-invite-needed.ts";
 
 export interface RegistrationInput {
   kind: "dkg" | "import";
@@ -44,7 +56,20 @@ export class Registration {
   private user: InitialEnrollment | undefined;
   private signer: InitialEnrollment | undefined;
   private readonly done = { user: false, signer: false };
-  private readonly api: ApiClient;
+  private readonly baseApi: ApiClient;
+  private lease: RegistrationLease | undefined;
+
+  private get api(): ApiClient {
+    return this.lease === undefined
+      ? this.baseApi
+      : registrationClient(this.baseApi, this.lease.writer);
+  }
+
+  private get writer() {
+    if (this.lease === undefined) throw new Error("registration is closed");
+    this.lease.signal.throwIfAborted();
+    return this.lease.writer;
+  }
   /** 再読み込み後の新しい実体か。DKG の途中の状態は失われているので、用途ごとに状態を見分けてから始める。 */
   private readonly reloaded: Set<"user" | "signer">;
 
@@ -53,28 +78,85 @@ export class Registration {
     private readonly key: DeviceKey,
     private readonly saved: SavedRegistration,
     reloaded: boolean,
+    private readonly signal?: AbortSignal,
+    private initialInvite?: string,
   ) {
-    this.api = apiFor(rt, key);
+    this.baseApi = apiFor(rt, key);
     this.reloaded = new Set(reloaded ? ["user", "signer"] : []);
   }
 
-  static async start(rt: Runtime, input: RegistrationInput): Promise<Registration> {
-    const key = rt.wasm.DeviceKey.generate();
-    const saved: SavedRegistration = {
-      v: 1,
-      kind: input.kind,
-      name: input.name,
-      invite: input.invite ?? null,
-      ops: { account: opId(), user: opId(), signer: opId() },
-    };
-    writeSaved(saved);
-    // アカウントの作成より前に端末鍵を保存する（再読み込みで失わない）。
-    await rememberDevice(rt.db, key);
-    return new Registration(rt, key, saved, false);
+  static async start(
+    rt: Runtime,
+    input: RegistrationInput,
+    signal?: AbortSignal,
+  ): Promise<Registration> {
+    const lease = await acquireRegistration(rt.db, {
+      kind: "account",
+      origin: rt.origin,
+      expected: null,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    let key: DeviceKey | undefined;
+    try {
+      lease.signal.throwIfAborted();
+      key = rt.wasm.DeviceKey.generate();
+      const saved: SavedRegistration = {
+        v: 1,
+        kind: input.kind,
+        name: input.name,
+        ops: { account: opId(), user: opId(), signer: opId() },
+      };
+      await rememberDevice(lease.writer, key, saved);
+      lease.signal.throwIfAborted();
+      const registration = new Registration(rt, key, saved, false, signal, input.invite);
+      registration.lease = lease;
+      return registration;
+    } catch (error) {
+      key?.free();
+      await lease.end();
+      throw error;
+    }
   }
 
-  static resume(rt: Runtime, key: DeviceKey, saved: SavedRegistration): Registration {
-    return new Registration(rt, key, saved, true);
+  static resume(
+    rt: Runtime,
+    key: DeviceKey,
+    saved: SavedRegistration,
+    signal?: AbortSignal,
+  ): Registration {
+    return new Registration(rt, key, saved, true, signal);
+  }
+
+  private async enter(): Promise<void> {
+    this.signal?.throwIfAborted();
+    if (this.lease?.signal.aborted === true) {
+      this.resetAttempts();
+      await this.leave();
+    }
+    this.lease ??= await acquireRegistration(this.rt.db, {
+      kind: "account",
+      origin: this.rt.origin,
+      expected: this.key.publicKey,
+      ...(this.signal === undefined ? {} : { signal: this.signal }),
+    });
+  }
+
+  private resetAttempts(): void {
+    this.user?.free();
+    this.signer?.free();
+    this.user = undefined;
+    this.signer = undefined;
+    this.accountId = null;
+    this.done.user = false;
+    this.done.signer = false;
+    this.reloaded.add("user");
+    this.reloaded.add("signer");
+  }
+
+  private async leave(): Promise<void> {
+    const lease = this.lease;
+    this.lease = undefined;
+    await lease?.end();
   }
 
   get kind(): "dkg" | "import" {
@@ -91,33 +173,93 @@ export class Registration {
   }
 
   /** 次の段階まで進める。nsec は取り込みの A のときだけ、渡した場面でだけ使う。 */
-  async run(nsec?: string): Promise<{ account: Account; persistent: boolean }> {
-    const accountId = await this.ensureAccount();
+  async run(nsec?: string, invite?: string): Promise<{ account: Account; persistent: boolean }> {
+    await this.enter();
+    const accountId = await this.ensureAccount(invite).catch(async (error: unknown) => {
+      if (error instanceof RegistrationProgressConflict) {
+        await this.leave();
+        throw new RegistrationUnverified();
+      }
+      if (error instanceof RegistrationUnverified) await this.leave();
+      throw error;
+    });
     await this.activate(accountId, "user", nsec);
     await this.activate(accountId, "signer");
     this.step = "finish";
     const persistent = await accountReady(this.api, accountId, navigator.storage);
     const identity = await this.save(accountId);
-    clearSaved();
+    await completeRegistration(this.writer, this.rt.origin, this.key.publicKey);
+    await this.leave();
+    this.signal?.throwIfAborted();
     return { account: openAccount(this.rt, this.key, accountId, identity), persistent };
   }
 
-  private async ensureAccount(): Promise<string> {
+  private async saveProgress(): Promise<void> {
+    await saveRegistrationProgress(this.writer, this.rt.origin, this.key.publicKey, this.saved);
+  }
+
+  private async verifyLegacy(known: string | null): Promise<void> {
+    const api = this.api;
+    const ops = await listOps(this.writer);
+    const creates = ops.filter(
+      ({ kind }) => kind === `${api.origin} ${this.key.publicKey} POST /v1/accounts`,
+    );
+    const exact = creates.length === 1 && creates[0]?.opId === this.saved.ops.account;
+    if (
+      (known === null && !exact) ||
+      (creates.length > 0 && !exact) ||
+      localStorage.getItem(LEGACY_REGISTRATION) === null
+    )
+      throw new RegistrationUnverified();
+    try {
+      await pendingEnrollments(api);
+    } catch (error) {
+      if (known !== null || !(error instanceof ApiFailure && error.code === "unauthorized"))
+        throw error;
+      // An authenticated read may still see an unknown key before the old create commits.
+    }
+    await saveRegistrationProgress(this.writer, api.origin, this.key.publicKey, this.saved, true);
+    localStorage.removeItem(LEGACY_REGISTRATION);
+  }
+
+  private async ensureAccount(invite?: string): Promise<string> {
     if (this.accountId !== null) return this.accountId;
-    const { db } = this.rt;
-    await this.api.server();
+    const db = this.writer;
+    const api = this.api;
     const known = await accountOfDeviceKey(db, this.key.publicKey);
+    let progress = await loadRegistrationProgress(db, api.origin, this.key.publicKey);
+    if (progress === undefined) {
+      await this.verifyLegacy(known);
+      progress = await loadRegistrationProgress(db, api.origin, this.key.publicKey);
+    }
+    if (progress === undefined || progress.progress.ops.account !== this.saved.ops.account)
+      throw new RegistrationUnverified();
+    const info = await api.server();
+    const code = invite === undefined || invite === "" ? this.initialInvite : invite;
+    if (known === null && info.registration === "invite" && code === undefined) {
+      await this.leave();
+      throw new RegistrationInviteNeeded();
+    }
     const accountId =
       known ??
       (await createAccount(
         db,
-        this.api,
+        this.baseApi,
         this.key,
         this.saved.ops.account,
         this.saved.name,
-        this.saved.invite ?? undefined,
-      ));
-    await bindDeviceKeyToAccount(db, this.key.publicKey, accountId);
+        code,
+      ).catch(async (error: unknown) => {
+        if (error instanceof ApiFailure && error.code === "invite_invalid") {
+          delete this.initialInvite;
+          if (await discardRejectedAccountOp(db, this.saved.ops.account)) {
+            await this.leave();
+            throw new RegistrationInviteNeeded();
+          }
+        }
+        throw error;
+      }));
+    delete this.initialInvite;
     this.accountId = accountId;
     return accountId;
   }
@@ -141,7 +283,8 @@ export class Registration {
       this.reloaded.delete(purpose);
     }
     if (enrollment === undefined) {
-      const { wasm, db } = this.rt;
+      const { wasm } = this.rt;
+      const db = this.writer;
       const { ops, kind } = this.saved;
       enrollment = new InitialEnrollment(
         wasm,
@@ -156,15 +299,15 @@ export class Registration {
       else this.signer = enrollment;
     }
     // 始めた時点で登録の ID を保存する。再読み込みのあと、この ID で状態を取り直す。
-    this.remember(purpose, (await enrollment.begin()).enrollment_id);
+    await this.remember(purpose, (await enrollment.begin()).enrollment_id);
     await enrollment.activate(purpose === "user" ? nsec : undefined);
     enrollment.free();
     this.done[purpose] = true;
   }
 
-  private remember(purpose: "user" | "signer", id: string): void {
+  private async remember(purpose: "user" | "signer", id: string): Promise<void> {
     this.saved.enrollments = { ...this.saved.enrollments, [purpose]: id };
-    writeSaved(this.saved);
+    await this.saveProgress();
   }
 
   /**
@@ -175,7 +318,8 @@ export class Registration {
    * - 移管の確定待ちは取り消さない（状態の確認に戻す）。
    */
   private async reconcile(accountId: string, purpose: "user" | "signer"): Promise<boolean> {
-    const { wasm, db } = this.rt;
+    const { wasm } = this.rt;
+    const db = this.writer;
     const probe = new InitialEnrollment(
       wasm,
       db,
@@ -204,7 +348,7 @@ export class Registration {
       await probe.abandon();
       this.saved.ops[purpose] = opId();
       this.saved.enrollments = { ...this.saved.enrollments, [purpose]: undefined };
-      writeSaved(this.saved);
+      await this.saveProgress();
       return false;
     } finally {
       probe.free();
@@ -236,7 +380,7 @@ export class Registration {
         user: pair("user"),
         signer: pair("signer"),
       };
-      await savePairingIdentity(this.rt.db, this.rt.origin, this.key.publicKey, identity);
+      await savePairingIdentity(this.writer, this.rt.origin, this.key.publicKey, identity);
       return identity;
     } finally {
       anchor.free();
@@ -248,7 +392,11 @@ export class Registration {
     if (this.user === undefined) throw new ApiFailure("invalid_request");
     const ticket = await this.user.requestTakeover();
     this.saved.transfer = { enrollmentId: ticket.enrollment_id };
-    writeSaved(this.saved);
+    await this.saveProgress();
+    this.user.free();
+    this.user = undefined;
+    this.reloaded.add("user");
+    await this.leave();
     return ticket.transfer;
   }
 
@@ -256,23 +404,31 @@ export class Registration {
   async checkTransfer(): Promise<TransferInfo> {
     const id = this.user?.enrollmentId ?? this.saved.transfer?.enrollmentId;
     if (id === undefined) throw new ApiFailure("invalid_request");
-    await transferStatus(this.api, id);
-    return completeTransfer(this.api, id);
+    await this.enter();
+    try {
+      await transferStatus(this.api, id);
+      return await completeTransfer(this.api, id);
+    } finally {
+      await this.leave();
+    }
   }
 
-  async abandon(): Promise<void> {
-    await this.user?.abandon();
-    await this.signer?.abandon();
-    clearSaved();
+  async abandon(): Promise<RegistrationCancellationResult> {
+    await this.enter();
+    try {
+      const result = await cancelRegistration(this.writer, this.api);
+      if (result === "cancelled") delete this.initialInvite;
+      return result;
+    } finally {
+      this.resetAttempts();
+      await this.leave();
+    }
   }
 
-  free(): void {
+  async free(): Promise<void> {
+    delete this.initialInvite;
     this.user?.free();
     this.signer?.free();
+    await this.leave();
   }
-}
-
-/** 登録の再開を諦めて記録を消す（サーバ側の未完了の登録は期限で消える）。 */
-export function forgetRegistration(): void {
-  clearSaved();
 }

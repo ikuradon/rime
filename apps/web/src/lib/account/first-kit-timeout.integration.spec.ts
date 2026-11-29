@@ -1,3 +1,4 @@
+import { fixtureRecipient } from "./integration-support.ts";
 /* oxlint-disable import/max-dependencies -- exercises real HTTP, Wasm, storage, and UI sync together */
 import { createServer, request, type Server } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
@@ -8,7 +9,7 @@ import { openAccount, type Account } from "../ui/account-flow.ts";
 import { AppState } from "../ui/app.svelte.ts";
 import { addDevice } from "../ui/device-flow.ts";
 import { registerOwner, stubStorage } from "../ui/flow-support.ts";
-import { KitEnrollment, RecipientEnrollment } from "./index.ts";
+import { KitEnrollment } from "./index.ts";
 import {
   available,
   launchDeviceServer,
@@ -103,7 +104,7 @@ async function activateKit(owner: Account) {
   const wasm = await wasmOf();
   const db = emptyDb();
   const key = wasm.DeviceKey.generate();
-  const recipient = new RecipientEnrollment(wasm, db, server.signed(key), key, "recovery_kit");
+  const recipient = await fixtureRecipient(wasm, db, server.signed(key), key, "recovery_kit");
   const enrollment = new KitEnrollment(recipient);
   try {
     await addDevice(owner, recipient.invite(), "Timeout test kit", "recovery_kit");

@@ -4,8 +4,9 @@
     RecipientEnrollment,
     type DeviceKey,
   } from "../../../web/src/lib/account/index.ts";
+  import { registrationClient } from "../../../web/src/lib/account/writer-client.ts";
   import { ApiClient, ApiFailure } from "../../../web/src/lib/api/index.ts";
-  import { Connection } from "../../../web/src/lib/storage/index.ts";
+  import { acquireRegistration, Connection } from "../../../web/src/lib/storage/index.ts";
   import { webOrigin, loadKitWasm } from "../../../web/src/lib/account/recovery-runtime.ts";
 
   export interface KitAttempt {
@@ -14,23 +15,33 @@
     enrollment: KitEnrollment;
   }
 
-  export function newAttempt(
+  export async function newAttempt(
     wasm: Awaited<ReturnType<typeof loadKitWasm>>,
     storage: Connection,
     fetcher?: typeof fetch,
-  ): KitAttempt {
-    const key = wasm.DeviceKey.generate();
+    signal?: AbortSignal,
+  ): Promise<KitAttempt> {
+    const lease = await acquireRegistration(storage, {
+      kind: "kit-receive",
+      origin: webOrigin,
+      expected: null,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    let key: DeviceKey | undefined;
     try {
+      key = wasm.DeviceKey.generate();
       const recipient = new RecipientEnrollment(
         wasm,
-        storage,
-        new ApiClient(webOrigin, key, fetcher),
+        lease.writer,
+        registrationClient(new ApiClient(webOrigin, key, fetcher), lease.writer),
         key,
         "recovery_kit",
       );
+      recipient.retainLease(lease);
       return { key, recipient, enrollment: new KitEnrollment(recipient) };
     } catch (cause) {
-      key.free();
+      key?.free();
+      await lease.end();
       throw cause;
     }
   }
@@ -44,7 +55,11 @@
 
 <script lang="ts">
   import { onMount, onDestroy } from "svelte";
-  import { kitOrigin, recoveryError } from "../../../web/src/lib/account/recovery-runtime.ts";
+  import {
+    kitOrigin,
+    recoveryError,
+    storageBlockedMessage,
+  } from "../../../web/src/lib/account/recovery-runtime.ts";
   import { waitForSavedKit } from "./kit-verification.ts";
   import SaveKit from "./SaveKit.svelte";
 
@@ -77,8 +92,13 @@
         throw new Error("kit_origin");
       const wasm = await loadKitWasm();
       if (disposed) return;
-      db ??= new Connection({ name: "rime-kit" });
-      pairing = newAttempt(wasm, db, kitFetch);
+      db ??= new Connection({
+        name: "rime-kit",
+        onBlocked: () => {
+          status = storageBlockedMessage;
+        },
+      });
+      pairing = await newAttempt(wasm, db, kitFetch, pairingLifetime.signal);
       invite = pairing.recipient.invite();
       status = "";
     } catch (cause) {

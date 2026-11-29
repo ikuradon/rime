@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { replaceState } from "$app/navigation";
+  import { beforeNavigate, replaceState } from "$app/navigation";
   import { resolve } from "$app/paths";
   import { RecoveryBrowser } from "../../lib/account/recovery.ts";
   import { RecoveryChannel, recoveryNonce } from "../../lib/account/recovery-channel.ts";
@@ -9,6 +9,7 @@
     kitOrigin,
     loadKitWasm,
     recoveryError,
+    storageBlockedMessage,
     webOrigin,
   } from "../../lib/account/recovery-runtime.ts";
   import {
@@ -27,6 +28,10 @@
   let framed = $state(false);
   let channel: RecoveryChannel | undefined;
   let disposed = false;
+  const pageLifetime = new AbortController();
+  beforeNavigate(({ from, to }) => {
+    if (from?.route.id !== to?.route.id) pageLifetime.abort();
+  });
 
   const progress: Record<RecoveryStep, string> = {
     offering: "キットからの再共有を待っています。",
@@ -60,7 +65,11 @@
 
   async function recover(peer: RecoveryChannel | undefined, replacement: boolean) {
     if (disposed || peer?.signal.aborted) return;
-    const db = new Connection();
+    const db = new Connection({
+      onBlocked: () => {
+        status = storageBlockedMessage;
+      },
+    });
     let recipient: RecoveryBrowser | undefined;
     try {
       const wasm = await loadKitWasm();
@@ -70,7 +79,12 @@
         db,
         webOrigin,
         peer !== undefined && !replacement,
+        undefined,
+        peer === undefined
+          ? pageLifetime.signal
+          : AbortSignal.any([pageLifetime.signal, peer.signal]),
       );
+      status = "復旧端末を確認しています。";
       done = await recipient.completeIfRevoked();
       needsKit = !peer && !done;
       if (peer && replacement && done) {
@@ -117,6 +131,7 @@
     }
     return () => {
       disposed = true;
+      pageLifetime.abort();
       channel?.send("failure", null);
       channel?.close();
     };

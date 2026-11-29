@@ -1,5 +1,6 @@
 import { assertHex32, assertHex33 } from "./bytes.ts";
 import { commit, onSuccess, transact, type DbSource } from "./db.ts";
+import { writerState } from "./writer-source.ts";
 import { STORES, type KnownShareRecord } from "./schema.ts";
 
 /**
@@ -14,15 +15,19 @@ export async function appendKnownShare(
 ): Promise<void> {
   assertHex32(accountId, "account id");
   assertHex33(verifyingShare, "verifying share");
-  await commit(source, "known-share", (tx) => {
-    const store = tx.objectStore(STORES.knownShares);
-    onSuccess(store.count([accountId, verifyingShare]), (count) => {
-      if (count === 0) {
-        const record: KnownShareRecord = { accountId, verifyingShare, recordedAt: Date.now() };
-        store.put(record);
-      }
-    });
-  });
+  await commit(
+    source,
+    writerState(source) === undefined ? "known-share" : "registration-known-share",
+    (tx) => {
+      const store = tx.objectStore(STORES.knownShares);
+      onSuccess(store.count([accountId, verifyingShare]), (count) => {
+        if (count === 0) {
+          const record: KnownShareRecord = { accountId, verifyingShare, recordedAt: Date.now() };
+          store.put(record);
+        }
+      });
+    },
+  );
 }
 
 /** Every verifying share recorded for the account, in a stable (sorted) order. */

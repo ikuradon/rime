@@ -1,10 +1,12 @@
+import { seedShare } from "./test-support.ts";
+import { seedAccount } from "./test-support.ts";
+import { seedDevice } from "./test-support.ts";
 /* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験の差し替え（fake）と、describe の長さ */
 import { describe, expect, it } from "vite-plus/test";
 import type { RevocationNotice } from "@rime/api-types";
 
-import { bindDeviceKeyToAccount, saveDeviceKey } from "./device-keys.ts";
 import { applyRevocationNotice } from "./revocation.ts";
-import { readShare, writeShare } from "./share-store.ts";
+import { readShare } from "./share-store.ts";
 import { rawGet, withPatchedStore, rawPut } from "./test-support.ts";
 import { STORES } from "./schema.ts";
 import { bytes, freshFactory, hex, tab } from "./test-support.ts";
@@ -17,11 +19,11 @@ const survivor = hex(0xa3);
 
 async function enrolled(): Promise<ReturnType<typeof tab>> {
   const connection = tab(freshFactory());
-  await saveDeviceKey(connection, key, bytes(1));
-  await bindDeviceKeyToAccount(connection, key, account);
-  await writeShare(connection, pairA, bytes(1));
-  await writeShare(connection, pairB, bytes(2));
-  await writeShare(connection, survivor, bytes(3));
+  await seedDevice(connection, key, bytes(1));
+  await seedAccount(connection, key, account);
+  await seedShare(connection, pairA, bytes(1));
+  await seedShare(connection, pairB, bytes(2));
+  await seedShare(connection, survivor, bytes(3));
   return connection;
 }
 
@@ -127,9 +129,9 @@ describe("revocation notice: ignored", () => {
 
   it("ignores an old notice after the browser enrolled again with a new key", async () => {
     const connection = await enrolled();
-    await saveDeviceKey(connection, hex(0x12), bytes(2));
+    await seedDevice(connection, hex(0x12), bytes(2));
     const fresh = hex(0xb1);
-    await writeShare(connection, fresh, bytes(4));
+    await seedShare(connection, fresh, bytes(4));
     const outcome = await applyRevocationNotice(
       connection,
       key,
