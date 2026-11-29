@@ -1,18 +1,20 @@
-// oxlint-disable import/max-dependencies -- Exercise the receiver, signed send hook, Writer and UI together.
 import { locks } from "node:worker_threads";
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeAll, expect, test, vi } from "vite-plus/test";
-import type { AccountWasm, DeviceKey, SasAttempt, SasMessage } from "../../account/wasm.ts";
-import { registrationClient } from "../../account/writer-client.ts";
-import { ApiClient, ApiFailure } from "../../api/index.ts";
-import { startRecipientSas } from "../../pairing/sas-start.ts";
-import {
-  acquireRegistration,
-  saveDeviceKey,
-  type recordSasPublishing,
-} from "../../storage/index.ts";
+import type { DeviceKey } from "../../account/wasm.ts";
+import { ApiFailure } from "../../api/index.ts";
 import { freshFactory, tab } from "../../storage/test-support.ts";
-import { SasEnded, type SasUi } from "../sas-flow.ts";
+import type { recordSasPublishing } from "../../storage/index.ts";
+import type { SasUi } from "../sas-flow.ts";
+import {
+  attemptOverrides,
+  key,
+  never,
+  puts,
+  runRecipient,
+  shortRequestTimeout,
+  shown,
+} from "./session-support.ts";
 import SasSession from "./SasSession.svelte";
 
 const recordPublishing = vi.hoisted(() => vi.fn<typeof recordSasPublishing>());
@@ -27,66 +29,9 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   recordPublishing.mockReset();
+  vi.restoreAllMocks();
+  attemptOverrides.current = {};
 });
-
-const sid = "01".repeat(16);
-const origin = "https://rime.example";
-const key: DeviceKey = {
-  publicKey: "ab".repeat(32),
-  export: () => Uint8Array.of(1),
-  signRequest: () => "fixture signature",
-  free() {},
-};
-
-// oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Only the SAS start runs in this fixture.
-const wasm = {
-  SasAttempt: {
-    async startRecipientRecorded(
-      _key: DeviceKey,
-      _origin: string,
-      record: (id: string) => Promise<void>,
-    ): Promise<[SasAttempt, SasMessage]> {
-      await record(sid);
-      const attempt: SasAttempt = {
-        receive: vi.fn<SasAttempt["receive"]>(),
-        emojiIndices: vi.fn<SasAttempt["emojiIndices"]>(),
-        confirmLocal: vi.fn<SasAttempt["confirmLocal"]>(),
-        finish: vi.fn<SasAttempt["finish"]>(),
-        finishWithPin: vi.fn<SasAttempt["finishWithPin"]>(),
-        free() {},
-      };
-      return [attempt, { sid, kind: "commit2", value: new Uint8Array(32), free() {} }];
-    },
-  },
-} as AccountWasm;
-
-async function runRecipient(
-  db: ReturnType<typeof tab>,
-  transport: typeof fetch,
-  ui: SasUi,
-  signal: AbortSignal,
-) {
-  const lease = await acquireRegistration(db, { origin, kind: "join", mode: "sas", signal });
-  try {
-    await saveDeviceKey(lease.writer, key.publicKey, key.export());
-    const api = registrationClient(new ApiClient(origin, key, transport), lease.writer);
-    const driver = await startRecipientSas({
-      wasm,
-      api,
-      key,
-      lease,
-      onView(view) {
-        ui.onView(view);
-      },
-    });
-    driver.start();
-    const outcome = await driver.result();
-    if (!outcome.ok) throw new SasEnded(outcome.reason);
-    outcome.handle.free();
-  } finally {
-    await lease.end();
-  }
-}
 
 test.each([
   ["typed storage failure", new ApiFailure("storage_failed")],
@@ -125,3 +70,63 @@ test.each([
   },
   10_000,
 );
+
+/** The create is accepted; every later request goes unanswered. */
+function createdThenSilent(input: RequestInfo | URL, options?: RequestInit): Promise<Response> {
+  if (options?.method === "PUT") return Promise.resolve(new Response(null, { status: 204 }));
+  return never(input, options);
+}
+
+test("a sent create that times out says its result is unconfirmed (N1)", async () => {
+  shortRequestTimeout();
+  const transport = vi.fn<typeof fetch>().mockImplementation(never);
+  const text = await shown(transport);
+  expect(recordPublishing).toHaveBeenCalledTimes(1);
+  expect(puts(transport)).toBe(1);
+  expect(text).toContain("確認できませんでした");
+  expect(text).toContain("QR の招待コード");
+  expect(text).not.toMatch(/準備を終えられません|中継に受け付けられません|途中の値が合いません/u);
+}, 10_000);
+
+test("a create answered with an unreadable body does not claim a rejection", async () => {
+  const transport = vi
+    .fn<typeof fetch>()
+    .mockImplementation(() =>
+      Promise.resolve(new Response("<html>bad gateway</html>", { status: 502 })),
+    );
+  const text = await shown(transport);
+  expect(recordPublishing).toHaveBeenCalledTimes(1);
+  expect(puts(transport)).toBe(1);
+  expect(text).toContain("確認できませんでした");
+  expect(text).not.toMatch(/準備を終えられません|中継に受け付けられません|途中の値が合いません/u);
+}, 10_000);
+
+test("a signing failure sends nothing and says this device could not prepare (N2)", async () => {
+  const transport = vi
+    .fn<typeof fetch>()
+    .mockImplementation(() =>
+      Promise.resolve(Response.json({ error: { code: "rate_limited" } }, { status: 429 })),
+    );
+  const broken: DeviceKey = {
+    ...key,
+    signRequest: () => {
+      throw new Error("fixture signer failure");
+    },
+  };
+  const text = await shown(transport, { signer: broken });
+  expect(recordPublishing).not.toHaveBeenCalled();
+  expect(transport).not.toHaveBeenCalled();
+  expect(text).toContain("この端末で照合の準備を終えられませんでした");
+  expect(text).toContain("新しい照合コード");
+  expect(text).not.toMatch(/中継に受け付けられません|途中の値が合いません|作成を制限/u);
+}, 10_000);
+
+test("a read that times out after the create does not claim a mismatch", async () => {
+  shortRequestTimeout();
+  const transport = vi.fn<typeof fetch>().mockImplementation(createdThenSilent);
+  const text = await shown(transport);
+  expect(puts(transport)).toBe(1);
+  expect(transport.mock.calls.some(([, options]) => options?.method === "GET")).toBe(true);
+  expect(text).toContain("確認できませんでした");
+  expect(text).not.toMatch(/途中の値が合いません|中継に受け付けられません|準備を終えられません/u);
+}, 10_000);
