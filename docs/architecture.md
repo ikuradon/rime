@@ -706,6 +706,7 @@ API の一覧:
 | `POST /v1/enrollments`                         | 端末（D1・最初の端末）                                                 | `StartEnrollmentRequest` → `EnrollmentTicket`    |
 | `POST /v1/enrollments/{id}/messages`           | 端末                                                                   | `EnrollmentMessage` → `EnrollmentReply`          |
 | `GET /v1/enrollments/{id}/new-device`          | 新しい端末（D2）                                                       | → `NewDeviceBundle`                              |
+| `GET /v1/enrollments/{id}/status`              | 元の現役の供与端末（D1）の鍵で署名                                     | → 既存の `Active`（active のみ、読取専用）       |
 | `POST /v1/jobs/{job_id}/claim`                 | 端末                                                                   | `JobClaimRequest` → `JobClaim`                   |
 | `POST /v1/jobs/{job_id}/steps`                 | リースを持つ端末                                                       | `JobStep` → `JobStepReply`                       |
 | `POST /v1/jobs/{job_id}/complete`              | リースを持つ端末                                                       | `JobCompletion` → `JobCompleted`                 |
@@ -729,6 +730,8 @@ API の一覧:
 | `POST /v1/sync/epochs/{epoch}/wraps`           | 現役の端末                                                             | `EpochWraps` → `EpochStaged`                     |
 | `GET /v1/jobs/{job_id}/outcome`                | ジョブのアカウントの現役の端末                                         | → `JobOutcome`                                   |
 | `GET /relay`（WebSocket）                      | Nostr クライアント                                                     | NIP-01（kind 24133 のみ）                        |
+
+登録の状態照会はブラウザ向け再配布が対象。対象外と不在は同じ `not_found`（404）を返す。
 
 ### 4.2 アカウント作成と最初の鍵
 
