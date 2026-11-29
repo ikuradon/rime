@@ -34,6 +34,7 @@
   let starting = $state(false);
   let cancelling = $state(false);
   let reserved = $state<RecipientReservation | null>(null);
+  const cancelLabel = $derived(reserved?.kind === "recover" ? "復旧を中止" : "追加を中止");
   let polling: Promise<void> | undefined;
 
   const remaining = $derived(Math.max(0, Math.ceil((until - now) / 1000)));
@@ -242,7 +243,7 @@
       </button>
       {#if reserved !== null}
         <button type="button" class="secondary" onclick={cancel} disabled={starting || cancelling}>
-          追加を中止
+          {cancelLabel}
         </button>
       {/if}
     </div>
@@ -317,7 +318,7 @@
     </section>
     {#if reserved !== null}
       <button type="button" class="secondary" onclick={cancel} disabled={cancelling}>
-        追加を中止
+        {cancelLabel}
       </button>
     {/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}

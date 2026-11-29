@@ -118,29 +118,30 @@ test("a previously bound incomplete device with no reservation has no stop butto
     expect(mocks.loadReservation).toHaveBeenCalledOnce();
   });
   expect(screen.queryByRole("button", { name: "追加を中止" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "復旧を中止" })).toBeNull();
 });
 
-test.each(["join", "recover"] as const)(
-  "stops the saved %s reservation and returns home",
-  async (kind) => {
-    const key = "11".repeat(32);
-    const assign = vi.fn<(path: string) => void>();
-    vi.stubGlobal("location", { assign });
-    mocks.resumed = true;
-    mocks.loadReservation.mockResolvedValue({ kind, key });
-    mocks.cancelJoining.mockResolvedValue("cancelled");
-    render(Page);
-    await userEvent.setup().click(await screen.findByRole("button", { name: "追加を中止" }));
-    expect(mocks.cancelJoining).toHaveBeenCalledExactlyOnceWith(
-      {},
-      key,
-      expect.any(AbortSignal),
-      kind,
-    );
-    expect(mocks.releaseLease).not.toHaveBeenCalled();
-    expect(assign).toHaveBeenCalledExactlyOnceWith("/");
-  },
-);
+test.each([
+  { kind: "join", name: "追加を中止" },
+  { kind: "recover", name: "復旧を中止" },
+] as const)("stops the saved $kind reservation and returns home", async ({ kind, name }) => {
+  const key = "11".repeat(32);
+  const assign = vi.fn<(path: string) => void>();
+  vi.stubGlobal("location", { assign });
+  mocks.resumed = true;
+  mocks.loadReservation.mockResolvedValue({ kind, key });
+  mocks.cancelJoining.mockResolvedValue("cancelled");
+  render(Page);
+  await userEvent.setup().click(await screen.findByRole("button", { name }));
+  expect(mocks.cancelJoining).toHaveBeenCalledExactlyOnceWith(
+    {},
+    key,
+    expect.any(AbortSignal),
+    kind,
+  );
+  expect(mocks.releaseLease).not.toHaveBeenCalled();
+  expect(assign).toHaveBeenCalledExactlyOnceWith("/");
+});
 
 test("the invite is shown as a QR plus the text, and the secret is only in the pixels and the text box", async () => {
   mocks.startJoining.mockResolvedValue({

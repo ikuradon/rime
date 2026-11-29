@@ -6,12 +6,15 @@ import { RegistrationInviteNeeded } from "../../lib/ui/registration-invite-neede
 
 const CODE = "0123456789abcdef".repeat(4);
 
+const listening = () => vi.spyOn(BroadcastChannel.prototype, "addEventListener");
+
 const mocks = vi.hoisted(() => ({
   run: vi.fn<(nsec?: string, invite?: string) => Promise<unknown>>(),
   start: vi.fn<(rt: unknown, input: { kind: string; invite?: string }) => Promise<unknown>>(),
-  resume: vi.fn<(...args: unknown[]) => unknown>(),
+  resume: vi.fn<() => unknown>(),
   adopt: vi.fn<() => Promise<void>>(),
   resuming: false,
+  step: "account" as "account" | "user",
 }));
 
 vi.mock("$app/navigation", () => ({
@@ -50,11 +53,18 @@ let fetchSpy = vi.spyOn(globalThis, "fetch");
 
 beforeEach(() => {
   camera = fakeCamera();
+  mocks.step = "account";
   fetchSpy = vi.spyOn(globalThis, "fetch");
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
   mocks.run.mockResolvedValue({ account: {}, persistent: true });
   mocks.start.mockResolvedValue({ kind: "dkg", step: "account", run: mocks.run });
-  mocks.resume.mockReturnValue({ kind: "dkg", step: "account", run: mocks.run });
+  mocks.resume.mockReturnValue({
+    kind: "dkg",
+    get step() {
+      return mocks.step;
+    },
+    run: mocks.run,
+  });
 });
 
 afterEach(() => {
@@ -275,14 +285,20 @@ test("the invite asked for again after a verified registration can also be scann
 });
 
 // enrollment の知らせ（rime-account）を送り、画面に届くまで待つ。
-async function notifyEnrollment(): Promise<void> {
+async function notifyEnrollment(listener: ReturnType<typeof listening>): Promise<void> {
+  const recipient = listener.mock.contexts.find(
+    (channel): channel is BroadcastChannel =>
+      channel instanceof BroadcastChannel && channel.name === "rime-account",
+  );
+  if (recipient === undefined) throw new Error("The page did not subscribe to enrollment notices");
+  const delivered = new Promise<Event>((resolve) => {
+    recipient.addEventListener("message", resolve, { once: true });
+  });
   const sender = new BroadcastChannel("rime-account");
   try {
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel is same-origin
     sender.postMessage({ type: "enrollment" });
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 150);
-    });
+    await delivered;
   } finally {
     sender.close();
   }
@@ -297,13 +313,14 @@ async function askForInviteAgain(): Promise<void> {
 }
 
 test("an enrollment notice does not rerun the registration with a scanned invite before 続ける", async () => {
+  const listener = listening();
   await askForInviteAgain();
   await openCamera();
   camera.workers[0]?.detect(CODE);
   await waitFor(() => {
     expect(field().value).toBe(CODE);
   });
-  await notifyEnrollment();
+  await notifyEnrollment(listener);
   expect(mocks.run).toHaveBeenCalledTimes(1);
   expect(field().value).toBe(CODE);
   expect(fetchSpy).not.toHaveBeenCalled();
@@ -314,13 +331,57 @@ test("an enrollment notice does not rerun the registration with a scanned invite
 });
 
 test("an enrollment notice does not rerun the registration with a typed invite before 続ける", async () => {
+  const listener = listening();
   await askForInviteAgain();
   await fireEvent.input(field(), { target: { value: "typed-code" } });
-  await notifyEnrollment();
+  await notifyEnrollment(listener);
   expect(mocks.run).toHaveBeenCalledTimes(1);
   expect(field().value).toBe("typed-code");
   expect(fetchSpy).not.toHaveBeenCalled();
   await fireEvent.click(screen.getByRole("button", { name: "続ける" }));
   await screen.findByText(/復旧キットを作って安全な場所/u);
   expect(mocks.run).toHaveBeenLastCalledWith(undefined, "typed-code");
+});
+
+test.each([
+  {
+    trigger: "button",
+    retry: () => fireEvent.click(screen.getByRole("button", { name: "続ける" })),
+  },
+  { trigger: "enrollment notice", retry: notifyEnrollment },
+])(
+  "after accepting a reentered invite, the next failed step can be retried by $trigger",
+  async ({ retry }) => {
+    const listener = listening();
+    await askForInviteAgain();
+    await fireEvent.input(field(), { target: { value: "typed-code" } });
+    mocks.run.mockImplementationOnce(() => {
+      mocks.step = "user";
+      return Promise.reject(new Error("temporary failure"));
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "続ける" }));
+    await waitFor(() => {
+      expect(screen.queryByLabelText("招待コード")).toBeNull();
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "続ける" }).disabled).toBe(
+        false,
+      );
+    });
+    await retry(listener);
+    await screen.findByText(/復旧キットを作って安全な場所/u);
+    expect(mocks.run).toHaveBeenCalledTimes(3);
+    expect(mocks.run.mock.lastCall).toEqual([undefined]);
+  },
+);
+
+test("an enrollment notice retries a failed DKG registration outside invite reentry", async () => {
+  const listener = listening();
+  mocks.resuming = true;
+  mocks.run.mockRejectedValueOnce(new Error("temporary failure"));
+  render(Page);
+  await fireEvent.click(screen.getByRole("button", { name: "続ける" }));
+  await screen.findByRole("alert");
+  await notifyEnrollment(listener);
+  await screen.findByText(/復旧キットを作って安全な場所/u);
+  expect(mocks.run).toHaveBeenCalledTimes(2);
+  expect(mocks.run.mock.lastCall).toEqual([undefined]);
 });

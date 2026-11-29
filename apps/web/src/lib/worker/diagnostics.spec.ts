@@ -141,7 +141,7 @@ const workerProbeEvents = [
   "probe-declarative-fallback",
 ] as const;
 
-async function written(probeBuild: boolean, realm: "page" | "worker"): Promise<string[]> {
+async function written(probeBuild: boolean, realm: "page" | "worker", attempt: string) {
   vi.stubGlobal("RIME_NOTIFICATION_PROBE", probeBuild);
   if (realm === "page") vi.stubGlobal("document", {});
   const db = tab(freshFactory());
@@ -149,34 +149,56 @@ async function written(probeBuild: boolean, realm: "page" | "worker"): Promise<s
     const diagnostics =
       realm === "page" ? new WorkerDiagnostics(db) : new WorkerDiagnostics(db, "worker");
     const local = diagnostics.local.bind(diagnostics);
-    const attempt = crypto.randomUUID();
     // The page type admits only its own probe events, so the SW-only names are passed untyped.
     for (const event of [...pageProbeEvents, ...workerProbeEvents, "click-page-received"])
-      Reflect.apply(local, diagnostics, [event, { attempt, probeVariant: "v0" }]);
+      Reflect.apply(local, diagnostics, [event, { at: 7, attempt, probeVariant: "v0" }]);
     await diagnostics.flush();
-    return (await diagnostics.read()).map(({ event }) => event);
+    return await diagnostics.read();
   } finally {
     db.close();
   }
 }
 
 test.each([
-  { build: "default", probeBuild: false, realm: "page", expected: ["click-page-received"] },
-  { build: "default", probeBuild: false, realm: "worker", expected: ["click-page-received"] },
+  {
+    build: "default",
+    probeBuild: false,
+    realm: "page",
+    expected: ["click-page-received"],
+    details: {},
+  },
+  {
+    build: "default",
+    probeBuild: false,
+    realm: "worker",
+    expected: ["click-page-received"],
+    details: {},
+  },
   {
     build: "probe",
     probeBuild: true,
     realm: "page",
     expected: [...pageProbeEvents, "click-page-received"],
+    details: { probeVariant: "v0" },
   },
   {
     build: "probe",
     probeBuild: true,
     realm: "worker",
     expected: [...pageProbeEvents, ...workerProbeEvents, "click-page-received"],
+    details: { probeVariant: "v0" },
   },
 ] as const)("the $build build lets the $realm record $expected.length events", async (row) => {
-  expect(await written(row.probeBuild, row.realm)).toEqual(row.expected);
+  const attempt = crypto.randomUUID();
+  const diagnostics = await written(row.probeBuild, row.realm, attempt);
+  expect(diagnostics).toStrictEqual(
+    row.expected.map((event) => ({
+      event,
+      at: 7,
+      attempt,
+      ...row.details,
+    })),
+  );
 });
 
 test("a probe-build page still cannot record worker or SW-only probe events", async () => {

@@ -101,6 +101,7 @@
       stage = "done";
     } finally {
       step = current.step;
+      if (step !== "account") resumeInvite = false;
     }
   }
 
