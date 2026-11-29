@@ -10,6 +10,7 @@ import type {
 } from "../account/wasm.ts";
 import { Deadline, ENROLLMENT_MS } from "./deadline.ts";
 import { shownEmoji, type ShownEmoji } from "./emoji.ts";
+import { CreateUnconfirmed } from "./create-unconfirmed.ts";
 import type { PairingRelay, RelayMessage } from "./relay.ts";
 
 /**
@@ -34,10 +35,16 @@ export type SasPhase =
   | "aborted";
 
 /**
- * Why an attempt ended. `cancelled`: this user said no or cancelled. `mismatch`: a verification,
- * order or retransmission check failed. `expired`: the 10-minute local limit. `relay-closed`: the
- * relay's mailbox ended or never existed. `closed`: this tab's generation closed (switch, cancel
- * elsewhere, reload).
+ * Why an attempt ended. Each names only what this device verified (architecture 5, L73).
+ * `cancelled`: this user said no or cancelled. `mismatch`: a verification, order or
+ * retransmission check of the other device's values failed. `expired`: the 10-minute local limit.
+ * `relay-closed`: the relay answered that the mailbox ended or never existed.
+ * `local-preparation-failed`: before the create was sent, this device could not finish it
+ * (record, signing, a check). `local-failed`: the same for a later request.
+ * `publish-unconfirmed`: the create may have been sent; no answer could be verified.
+ * `exchange-unconfirmed`: a later request ended without an answer that could be verified.
+ * `publish-rate-limited`, `relay-rejected`: the relay answered with that error.
+ * `closed`: this tab's generation closed (switch, cancel elsewhere, reload).
  */
 export type AbortReason =
   | "cancelled"
@@ -46,6 +53,9 @@ export type AbortReason =
   | "expired"
   | "relay-closed"
   | "local-preparation-failed"
+  | "local-failed"
+  | "publish-unconfirmed"
+  | "exchange-unconfirmed"
   | "publish-rate-limited"
   | "relay-rejected"
   | "closed";
@@ -414,23 +424,39 @@ export class SasDriver {
     }
   }
 
+  /**
+   * The reason for a failure without a relay answer this device could verify, or undefined for a
+   * relay answer or a lost connection.
+   */
+  private unanswered(error: unknown): AbortReason | undefined {
+    const publishing = this.phase === "publishing";
+    // The create's publication was recorded and its PUT may have gone out. The record keeps
+    // counting it for the wait before the next create.
+    if (error instanceof CreateUnconfirmed) return "publish-unconfirmed";
+    // While publishing, the create wraps every exception after its record, so this one came
+    // before anything was sent (the record's transaction, a check). Later, a time limit or
+    // another exception leaves the request's outcome unknown.
+    if (!(error instanceof ApiFailure))
+      return publishing ? "local-preparation-failed" : "exchange-unconfirmed";
+    // An answer this device could not read is not a refusal.
+    if (error.code === "invalid_response")
+      return publishing ? "publish-unconfirmed" : "exchange-unconfirmed";
+    if (error.status !== undefined || error.code === "network") return undefined;
+    // This device's own check before transport: signing, the record, the generation, the 10 minutes.
+    if (this.options.deadline.expired()) return "expired";
+    return publishing ? "local-preparation-failed" : "local-failed";
+  }
+
   /** Returns the next delay, or undefined when the loop must end. */
   private classify(error: unknown, delay: number): number | undefined {
-    // The signed create records its publication before transport. The store can
-    // reject with its own error or with a transaction exception.
-    if (
-      this.phase === "publishing" &&
-      (!(error instanceof ApiFailure) || error.code === "storage_failed")
-    ) {
-      this.abort("local-preparation-failed");
-      return undefined;
-    }
-    if (!(error instanceof ApiFailure)) {
-      this.abort("mismatch");
+    const unanswered = this.unanswered(error);
+    if (unanswered !== undefined || !(error instanceof ApiFailure)) {
+      this.abort(unanswered ?? "exchange-unconfirmed");
       return undefined;
     }
     const code = error.code;
-    if (this.phase === "publishing" && (error.status === 429 || code === "rate_limited")) {
+    const publishing = this.phase === "publishing";
+    if (publishing && (error.status === 429 || code === "rate_limited")) {
       this.abort("publish-rate-limited");
       return undefined;
     }

@@ -2,6 +2,7 @@ import type { PairingKind, PairingMessage, PairingRole } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { isRecord } from "../api/error.ts";
 import { decode, encode } from "../account/protocol.ts";
+import { CreateUnconfirmed } from "./create-unconfirmed.ts";
 
 const KINDS: readonly PairingKind[] = [
   "commit1",
@@ -88,12 +89,29 @@ export class PairingRelay {
     private readonly recordCreate?: () => Promise<void>,
   ) {}
 
-  /** D2: PUT commit2. */
+  /**
+   * D2: PUT commit2. A failure before the publication is recorded is thrown as is: nothing was
+   * sent. After it, an `ApiFailure` is a relay answer, a lost connection (retried with the same
+   * bytes) or this device's own check before transport, and is thrown as is. A time limit, another
+   * exception or an unreadable answer becomes `CreateUnconfirmed`.
+   */
   async create(commit2: Uint8Array): Promise<void> {
-    if (!this.recordCreate) throw new ApiFailure("invalid_request");
-    await this.api
-      .recordSignedSend(this.recordCreate)
-      .request<undefined>("PUT", `/v1/pairings/${this.sid}`, relayBody("commit2", commit2));
+    const record = this.recordCreate;
+    if (!record) throw new ApiFailure("invalid_request");
+    let recorded = false;
+    try {
+      await this.api
+        .recordSignedSend(async () => {
+          recorded = false;
+          await record();
+          recorded = true;
+        })
+        .request<undefined>("PUT", `/v1/pairings/${this.sid}`, relayBody("commit2", commit2));
+    } catch (error) {
+      if (recorded && (!(error instanceof ApiFailure) || error.code === "invalid_response"))
+        throw new CreateUnconfirmed(error);
+      throw error;
+    }
   }
 
   async post(kind: PairingKind, value: Uint8Array): Promise<void> {
