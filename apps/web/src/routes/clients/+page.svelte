@@ -9,6 +9,7 @@
     approveClient,
     listClients,
     logoutClient,
+    reapprovalPending,
     resumeApprovals,
     resumeLogouts,
     restrictClient,
@@ -16,7 +17,14 @@
     type ClientSettings,
   } from "../../lib/ui/clients.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
-  import { revokeScope, setSignKind } from "../../lib/ui/client-permissions.ts";
+  import {
+    NarrowedOnly,
+    revokeRange,
+    revokeScope,
+    saveGrant,
+    setSignKind,
+    type NarrowResult,
+  } from "../../lib/ui/client-permissions.ts";
   import {
     clientStatus,
     cryptoGrants,
@@ -27,6 +35,7 @@
     type CryptoGrant,
     kindShortName,
     largeRanges,
+    type RangeSummary,
   } from "../../lib/ui/client-view.ts";
   import Icon from "../../lib/ui/components/Icon.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
@@ -41,6 +50,7 @@
   } from "../../lib/ui/permissions.ts";
   import { expandTemplate, type PermissionTemplate } from "../../lib/signer/templates.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
+  import { reduces } from "../../lib/ui/kind-grants.ts";
 
   let rows = $state<ClientRow[]>([]);
   let loaded = $state(false);
@@ -58,6 +68,8 @@
         client: string;
         kind: "unblock" | "reauthorize";
         generation: number;
+        /** 承認し直しのフォームを開いたときの行（権限と接続の位置の照合、減らす編集の判定に使う）。 */
+        row?: ClientRow;
       }
     | undefined
   >();
@@ -65,6 +77,21 @@
   let open = $state<string>();
   // 切断の確認は、開いた時点の行（サーバの行の世代とログ上の接続の位置）に固定する（5.6）。
   let confirming = $state<ClientRow>();
+  /**
+   * 2 段の縮小（取り消し → 残す許可の承認し直し）の様子（N2）。一覧ではなく、自分の操作と再開の結果（書いた記録）で決める:
+   * narrowing: 操作中。revoked: 残す許可が無く、取り消しだけ。reapproved: 残す許可を確定した。
+   * pending: 承認し直しが保存されていて再開できる。stopped: 承認し直しは止まった（取り消したまま）。
+   * unknown: 保存した承認し直しが、この画面の知らないところで片付いた（結果を確かめられない）。
+   * 一覧の取得の失敗では変えず、「確かめられない」として別に出す（`listFailed`）。
+   */
+  let narrowing = $state<{
+    client: string;
+    phase: "narrowing" | "revoked" | "reapproved" | "pending" | "stopped" | "unknown";
+    /** 自分の revoke の確定位置（承認し直しの保留を見分ける）。 */
+    narrowedAt?: number;
+  }>();
+  // 最後の一覧の取得に失敗した（表示している行は古いかもしれない）。
+  let listFailed = $state(false);
 
   // 版 2 の解除で選ぶテンプレート（既定は最小）。
   let template = $state<PermissionTemplate>("minimal");
@@ -86,6 +113,7 @@
   async function readRows(current: ClientSettings): Promise<void> {
     try {
       rows = await listClients(current);
+      listFailed = false;
       now = current.api.now();
       closeStaleConfirmation();
       for (const row of rows) {
@@ -93,6 +121,7 @@
           stopped.delete(row.client);
       }
     } catch (cause) {
+      listFailed = true;
       error ||= describeError(cause);
     } finally {
       loaded = true;
@@ -117,12 +146,48 @@
       "このアプリの接続が変わったため、切断の確認を閉じました。一覧を確かめてから、もう一度操作してください。";
   }
 
+  /**
+   * 中断した承認を再開する（操作のあと・一覧の更新・同期・「承認し直しを続ける」のすべての入口）。
+   * 2 段の縮小の承認し直し（`narrowing.narrowedAt` に結び付いた保留）の結果は、縮小の様子に反映する。
+   */
   async function continueApprovals(current: ClientSettings): Promise<void> {
+    const target = narrowing?.narrowedAt === undefined ? undefined : { ...narrowing };
+    let outcome: "done" | "failed" | undefined;
+    let mine: unknown;
+    const ours = (op: { client: string; shown?: { narrowedAt?: number } }) =>
+      target !== undefined &&
+      op.client === target.client &&
+      op.shown?.narrowedAt === target.narrowedAt;
     try {
-      if ((await resumeApprovals(current)) > 0) notice ||= "中断していた承認を完了しました。";
+      const done = await resumeApprovals(current, (op, failure) => {
+        if (!ours(op)) return;
+        outcome = failure === undefined ? "done" : "failed";
+        mine = failure;
+      });
+      if (done - (outcome === "done" ? 1 : 0) > 0) notice ||= "中断していた承認を完了しました。";
     } catch (cause) {
-      error ||= `中断していた承認を完了できませんでした。${describeError(cause)}`;
+      if (cause !== mine)
+        error ||= `中断していた承認を完了できませんでした。${describeError(cause)}`;
+    } finally {
+      settleNarrowing(current, target, outcome);
     }
+  }
+
+  /** 再開の結果（自分の記録）と、保留が残っているかから、縮小のあとの様子を決め直す。一覧は見ない。 */
+  function settleNarrowing(
+    current: ClientSettings,
+    target: typeof narrowing,
+    outcome: "done" | "failed" | undefined,
+  ): void {
+    const at = target?.narrowedAt;
+    if (target === undefined || at === undefined) return;
+    // その間に別の操作を始めていたら、古い様子で上書きしない。
+    if (narrowing?.client !== target.client || narrowing.narrowedAt !== at) return;
+    if (outcome === "done") narrowing = { ...target, phase: "reapproved" };
+    else if (reapprovalPending(current, target.client, at))
+      narrowing = { ...target, phase: "pending" };
+    else if (outcome === "failed") narrowing = { ...target, phase: "stopped" };
+    else if (target.phase === "pending") narrowing = { ...target, phase: "unknown" };
   }
 
   function showLogoutFailure(cause: unknown): void {
@@ -179,10 +244,12 @@
     action: (current: ClientSettings) => Promise<void>,
     done: string,
     logout?: string,
+    narrows?: string,
   ): Promise<void> {
     const current = settings();
     if (current === undefined || busy) return;
     busy = true;
+    narrowing = narrows === undefined ? undefined : { client: narrows, phase: "narrowing" };
     ending = logout;
     // 確認（切断）は押した時点で使い終わる。失敗したら、一覧の再試行から操作し直す。
     confirming = undefined;
@@ -193,9 +260,20 @@
       await action(current);
       notice = done;
       editing = undefined;
+      // 縮小の結果は action が決める（`narrowed`）。決めなかったら、縮小中の表示を消す。
+      if (narrowing?.phase === "narrowing") narrowing = undefined;
     } catch (cause) {
+      if (narrowing?.phase === "narrowing") narrowing = undefined;
       // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
-      if (failureCode(cause) === "conflict") {
+      if (cause instanceof NarrowedOnly) {
+        // 取り消しは確定した。承認し直しが保留か、止まったかは、自分の操作の結果から決める（一覧は見ない）。
+        editing = undefined;
+        narrowing = {
+          client: cause.client,
+          phase: cause.pending ? "pending" : "stopped",
+          narrowedAt: cause.narrowedAt,
+        };
+      } else if (failureCode(cause) === "conflict") {
         editing = undefined;
         error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
       } else if (logout === undefined) {
@@ -218,15 +296,56 @@
   const logout = (row: ClientRow) =>
     run((current) => logoutClient(current, row), "ログアウトしました。", row.client);
 
+  /** 2 段の縮小の結果（自分の記録）を、縮小の様子にする。 */
+  function narrowed(client: string, result: NarrowResult | "widened"): void {
+    if (result !== "widened") narrowing = { client, phase: result };
+  }
+
   function approve(permissions: Permissions): void {
     const target = editing;
     if (target === undefined) return;
+    // 承認し直しは、フォームを開いたときの行に束縛する（合計が減るなら狭める記録を先に書く、I3b-2t）。
+    const shown = target.row;
+    const narrows =
+      target.kind === "reauthorize" &&
+      shown !== undefined &&
+      reduces(shown.permissionsV2 ?? shown.permissions ?? { methods: [], kinds: [] }, permissions);
     void run(
       async (current) => {
-        await approveClient(current, target.client, target.kind, permissions, target.generation);
+        if (target.kind === "reauthorize" && shown !== undefined)
+          narrowed(target.client, await saveGrant(current, shown, permissions));
+        else
+          await approveClient(current, target.client, target.kind, permissions, target.generation);
       },
       target.kind === "unblock" ? "ブロックを解除しました。" : "権限を設定し直しました。",
+      undefined,
+      narrows ? target.client : undefined,
     );
+  }
+
+  /** 版 2: 旧版の大きな範囲をまとめて取り消す（2 段の縮小）。 */
+  function revokeWholeRange(row: ClientRow, range: RangeSummary): void {
+    void run(
+      async (current) => narrowed(row.client, await revokeRange(current, row, range)),
+      `旧版の範囲 kind ${range.from}-${range.to} を取り消しました。`,
+      undefined,
+      row.client,
+    );
+  }
+
+  /** 保留中の承認し直しを、その場で続ける（N2）。結果は再開が書いた記録から決める。 */
+  async function resumeReapproval(): Promise<void> {
+    const current = settings();
+    if (current === undefined || busy) return;
+    busy = true;
+    error = "";
+    notice = "";
+    try {
+      await continueApprovals(current);
+      await readRows(current);
+    } finally {
+      busy = false;
+    }
   }
 
   /** 版 2 の解除: 選んだテンプレートを、接続と同じ `expandTemplate` で展開して承認し直す。 */
@@ -344,6 +463,43 @@
               <span class="kv-val">{describePermissions(row.permissions)}</span>
             </p>
           {/if}
+        {/if}
+        {#if narrowing?.client === row.client}
+          <div data-testid="narrowing" data-phase={narrowing.phase}>
+            {#if narrowing.phase === "narrowing"}
+              <p class="notice" role="status">
+                許可を取り消してから、残す許可を承認し直しています。その間は、残す許可も一時的に止まります。
+              </p>
+            {:else if narrowing.phase === "revoked"}
+              <p class="success" role="status">
+                残す許可は無いので、このアプリの許可を取り消しました。
+              </p>
+            {:else if narrowing.phase === "reapproved"}
+              <p class="success" role="status">許可を取り消し、残す許可を承認し直しました。</p>
+            {:else if narrowing.phase === "pending"}
+              <p class="warning" role="status">
+                許可は取り消しました。残す許可の承認し直しが保留中です（その間、残す許可は止まっています）。
+              </p>
+              <div class="actions">
+                <button type="button" disabled={busy} onclick={resumeReapproval}>
+                  承認し直しを続ける
+                </button>
+              </div>
+            {:else if narrowing.phase === "stopped"}
+              <p class="warning" role="alert">
+                許可は取り消しましたが、残す許可は承認し直していません（別の操作と重なったなどの理由で止めました）。必要な許可を、あらためて設定してください。
+              </p>
+            {:else}
+              <p class="warning" role="alert">
+                許可は取り消しました。残す許可の承認し直しは、この画面の外で片付いたため、結果をここでは確かめられません。いまの許可を一覧で確かめてください。
+              </p>
+            {/if}
+            {#if listFailed && narrowing.phase !== "narrowing"}
+              <p class="muted small" data-testid="list-unconfirmed">
+                いまの一覧を取得できなかったため、下の許可の表示は古いかもしれません（確かめられていません）。
+              </p>
+            {/if}
+          </div>
         {/if}
         {#if stopped.has(row.client)}
           <p class="error" role="alert">{stopped.get(row.client)}</p>
@@ -507,6 +663,16 @@
                       上に出ていない通常の種類も、ほかに {range.hidden} 種類、確認なしで署名します。
                     </span>
                   </span>
+                  {#if shared}
+                    <button
+                      type="button"
+                      class="secondary small"
+                      disabled={busy}
+                      onclick={() => revokeWholeRange(row, range)}
+                    >
+                      範囲をまとめて取り消す
+                    </button>
+                  {/if}
                 </li>
               </ul>
             {/each}
@@ -518,7 +684,7 @@
                   旧版で許可した範囲: kind {formatKindRanges(
                     row.permissionsV2?.legacyKindRanges ?? [],
                   )}。
-                  範囲の中の通常の種類は確認なしで署名します。上のスイッチで一つずつ切れます。範囲をまとめて取り消す操作はまだありません（すべての許可を取り消すか、ブロックできます）。
+                  範囲の中の通常の種類は確認なしで署名します。上のスイッチで一つずつ切れます（大きな範囲は、上の「範囲をまとめて取り消す」で取り消せます）。
                 </p>
               {/if}
               <h3 class="section">「今後自動」にした個別の許可</h3>
@@ -561,6 +727,7 @@
                       client: row.client,
                       kind: "reauthorize",
                       generation: row.session?.generation ?? 0,
+                      row: $state.snapshot(row),
                     })}
                 >
                   詳しく設定する

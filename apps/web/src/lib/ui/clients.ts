@@ -10,6 +10,20 @@ import { clearPending, loadPending, savePending, type PendingApproval } from "./
 
 export { logoutClient, resumeLogouts } from "./client-logout.ts";
 export { loadPending, type PendingApproval } from "./client-pending.ts";
+
+/**
+ * 2 段の縮小の承認し直し（自分の revoke の確定位置 `narrowedAt` に結び付いた保留）が、再開を待っているか。
+ * 同じアプリの別の承認し直しとは、`narrowedAt` で見分ける。
+ */
+export function reapprovalPending(
+  settings: ClientSettings,
+  client: string,
+  narrowedAt: number,
+): boolean {
+  return loadPending(settings).some(
+    (op) => op.client === client && op.shown?.narrowedAt === narrowedAt,
+  );
+}
 export type { ClientSettings } from "./client-settings.ts";
 
 export interface ClientRow {
@@ -245,8 +259,12 @@ export async function approveClient(
 /**
  * 中断した承認があれば、同じ操作を引き継いで完了させる。引き継いだ件数を返す。
  * 一件が失敗しても残りを続け、最初のエラーを最後に投げる（保存した操作は残る）。
+ * `settled` には、一件ごとの結果（確定した＝error なし）を、この再開が書いた記録から伝える（画面の N2 の状態）。
  */
-export async function resumeApprovals(settings: ClientSettings): Promise<number> {
+export async function resumeApprovals(
+  settings: ClientSettings,
+  settled?: (op: PendingApproval, error?: unknown) => void,
+): Promise<number> {
   let first: Error | undefined;
   let done = 0;
   /* oxlint-disable eslint/no-await-in-loop */
@@ -254,8 +272,10 @@ export async function resumeApprovals(settings: ClientSettings): Promise<number>
     try {
       await finishApproval(settings, pending);
       done += 1;
+      settled?.(pending);
     } catch (error) {
       first ??= error instanceof Error ? error : new ApiFailure("unavailable");
+      settled?.(pending, error);
     }
   }
   /* oxlint-enable eslint/no-await-in-loop */

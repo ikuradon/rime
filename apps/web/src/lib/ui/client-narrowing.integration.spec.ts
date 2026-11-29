@@ -1,0 +1,483 @@
+/* oxlint-disable eslint/max-lines-per-function, eslint/max-lines, import/max-dependencies -- each case walks a real server through display, two-step narrowing and decision */
+import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import {
+  available,
+  launchDeviceServer,
+  requestUrl,
+  type DeviceServer,
+} from "../account/integration-support.ts";
+import { ApiClient } from "../api/index.ts";
+import { decide, type Nip46Request } from "../policy/index.ts";
+import { checkInherited } from "../signer/ledger.ts";
+import { sharedEffect } from "../signer/shared-ledger.ts";
+import { sharedProposal } from "../signer/shared-proposal.ts";
+import type { Account } from "./account-flow.ts";
+import { snapshotOf } from "./client-settings.ts";
+import { NarrowedOnly, revokeRange, revokeScope, saveGrant } from "./client-permissions.ts";
+import { largeRanges } from "./client-view.ts";
+import {
+  approveClient,
+  listClients,
+  loadPending,
+  restrictClient,
+  resumeApprovals,
+  type ClientSettings,
+} from "./clients.ts";
+import { connected } from "./clients-logout-test-support.ts";
+import { addDevice, pollJoining, startJoining } from "./device-flow.ts";
+import { browser, required, stubStorage } from "./flow-support.ts";
+import { syncMembership } from "./membership.ts";
+import { logFailingConfirm, settingsOf } from "./session-support.ts";
+
+/*
+ * I3b-2t: 合計の許可が減る操作（版 2 の範囲のまとめての取り消し、版 1 の狭める編集）は 2 段の縮小
+ * （restrict revoke → 残す許可の reauthorize）。実サーバで、
+ * - L17: 狭める位置が進み、前の判断（処理中の承認・成功した応答の再利用）が止まる。
+ * - N1: 2 段の間（revoke と仮の記録の間、仮の記録と確定の間）に、別のタブ・別の端末の取り消しが入ると、取り消しが勝つ。
+ */
+
+beforeEach(stubStorage);
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const userKey = "ee".repeat(32);
+const peer = "12".repeat(32);
+
+const generation = (row: { session?: { generation: number } | undefined }): number =>
+  row.session?.generation ?? 0;
+
+async function rowOf(settings: ClientSettings, client: string) {
+  return required(
+    (await listClients(settings)).find((row) => row.client === client),
+    "client row",
+  );
+}
+
+const sign = (kind: number): Nip46Request => ({
+  id: `sign-${kind}`,
+  method: "sign_event",
+  event: { kind, created_at: 1, tags: [], content: "", pubkey: userKey },
+});
+const encrypt: Nip46Request = { id: "enc", method: "nip44_encrypt", peer, plaintext: "x" };
+
+async function decision(settings: ClientSettings, client: string, request: Nip46Request) {
+  const snapshot = await snapshotOf(settings.log);
+  return settings.api.protocol === 2
+    ? sharedProposal(snapshot, client, settings.signerKey, request, {
+        now: settings.api.now(),
+        userKey,
+        relays: [],
+      }).kind
+    : decide(snapshot.clients.get(client), request).kind;
+}
+
+const narrowingOf = (snapshot: { lastNarrowing?(client: string): number }, client: string) =>
+  snapshot.lastNarrowing?.(client) ?? 0;
+
+const identityOf = (client: string) => ({
+  client,
+  requestId: "ab".repeat(32),
+  requestHash: "cd".repeat(32),
+  jobId: "ef".repeat(32),
+});
+
+/** いまの許可で決まった、処理中の要求の判断（L17 の基準）を書く。 */
+async function decideAllow(settings: ClientSettings, client: string) {
+  const record = { kind: "decision", ...identityOf(client), decision: { kind: "allow" } } as const;
+  const appended = await settings.log.appendDecision(await snapshotOf(settings.log), record);
+  expect(appended.result).toBe("appended");
+  return record;
+}
+
+async function pendingKinds(settings: ClientSettings): Promise<string[]> {
+  return [...(await snapshotOf(settings.log)).pending.values()].map(({ record }) => record.kind);
+}
+
+/**
+ * 別のタブ: 自分の restrict revoke が確定したあと、承認し直しの仮の記録（approve_session）を書く直前に、
+ * 一度だけ別の操作を割り込ませる（同じアカウントの同じログへ、別の設定から追記する）。
+ * `seen` には割り込みの時点の未解決の仮の記録の数（0 なら、自分の revoke のあと・仮の記録の前）を入れる。
+ */
+function beforeReapproval(
+  settings: ClientSettings,
+  between: () => Promise<unknown>,
+  seen: number[],
+): ClientSettings {
+  let pending: (() => Promise<unknown>) | undefined = between;
+  const { log } = settings;
+  return {
+    ...settings,
+    log: {
+      ...log,
+      catchUp: log.catchUp.bind(log),
+      issueBunkerSecret: log.issueBunkerSecret.bind(log),
+      rotateEpoch: log.rotateEpoch.bind(log),
+      async appendDecision(after, entry) {
+        const run = entry.kind === "approve_session" ? pending : undefined;
+        if (run !== undefined) {
+          pending = undefined;
+          seen.push((await snapshotOf(log)).pending.size);
+          await run();
+        }
+        return log.appendDecision(after, entry);
+      },
+    },
+  };
+}
+
+/** StartSessionRequest（仮の記録のあと、確定の前）の直前に、別の操作を一度だけ挟む。 */
+function beforeStartSession(
+  settings: ClientSettings,
+  server: DeviceServer,
+  between: () => Promise<unknown>,
+): ClientSettings {
+  let pending: (() => Promise<unknown>) | undefined = between;
+  const api = new ApiClient(
+    settings.api.origin,
+    settings.api.signer,
+    async (input, options) => {
+      const path = new URL(requestUrl(input)).pathname;
+      const run = path === "/v1/sessions" && options?.method === "POST" ? pending : undefined;
+      pending = undefined;
+      await run?.();
+      return server.forward(input, options);
+    },
+    server.address,
+    settings.api.protocol,
+  );
+  return { ...settings, api };
+}
+
+/** 同じアカウントの 2 台目の端末（別の IndexedDB と端末鍵。ペアリングで加わる）。 */
+async function secondDevice(
+  server: DeviceServer,
+  owner: Account,
+  protocol: 1 | 2,
+): Promise<ClientSettings> {
+  const runtime = { ...(await browser(server)), protocol };
+  const joining = required(await startJoining(runtime), "a pairing attempt");
+  const offered = await addDevice(owner, joining.invite, "Tablet", "browser");
+  const joined = required(await pollJoining(runtime, joining.attempt), "an active second device");
+  await offered.finish();
+  await syncMembership(owner);
+  return settingsOf(joined.account);
+}
+
+function narrowedOnly(error: unknown): NarrowedOnly {
+  if (!(error instanceof NarrowedOnly)) throw new TypeError("expected NarrowedOnly");
+  return error;
+}
+
+const v2Wide = {
+  signKinds: [1, 6],
+  legacyKindRanges: [{ from: 40_000, to: 50_000 }],
+  crypto: [{ method: "nip44_encrypt" as const, peer }],
+};
+const v1Wide = {
+  methods: ["get_public_key" as const, "sign_event" as const],
+  kinds: [{ from: 1, to: 10 }],
+};
+const v1Kept = {
+  methods: ["get_public_key" as const, "sign_event" as const],
+  kinds: [{ from: 1, to: 5 }],
+};
+
+async function sharedWithRange(server: DeviceServer) {
+  const { settings, client, account } = await connected(server, 2);
+  const row = await rowOf(settings, client);
+  await approveClient(settings, client, "reauthorize", v2Wide, generation(row), {
+    permissions: required(row.permissionsV2, "v2"),
+    connectionSeq: row.connectionSeq,
+  });
+  return { settings, client, account, row: await rowOf(settings, client) };
+}
+
+async function legacyWithRange(server: DeviceServer) {
+  const { settings, client, account } = await connected(server, 1);
+  const row = await rowOf(settings, client);
+  await approveClient(settings, client, "reauthorize", v1Wide, generation(row), {
+    permissions: required(row.permissions, "permissions"),
+    connectionSeq: row.connectionSeq,
+  });
+  return { settings, client, account, row: await rowOf(settings, client) };
+}
+
+// ───── L17: 2 段の縮小は狭める位置を進め、前の判断の再利用を止める ─────
+
+test.skipIf(!available)(
+  "L17 shared (API 2): revoking a whole legacy range from the list summary stops the reuse of an earlier approval; the other grants stay",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      expect(await decision(settings, client, sign(45_000))).toBe("allow");
+      const identity = await decideAllow(settings, client);
+      const decided = await snapshotOf(settings.log);
+      expect(decided.currentRequest(client, identity.requestId)?.narrowed).toBe(false);
+      expect(sharedEffect(decided, identity, { version: 2 }, settings.api.now()).kind).toBe(
+        "allow",
+      );
+      const before = narrowingOf(decided, client);
+
+      // 画面と同じ組み立て（一覧の要約）から、範囲をまとめて取り消す。
+      const [wide] = largeRanges(row);
+      await expect(revokeRange(settings, row, required(wide, "large range"))).resolves.toBe(
+        "reapproved",
+      );
+
+      const after = await snapshotOf(settings.log);
+      expect(narrowingOf(after, client)).toBeGreaterThan(before);
+      // 古い承認・成功の応答の再利用は L17 で止まる。
+      expect(after.currentRequest(client, identity.requestId)?.narrowed).toBe(true);
+      expect(sharedEffect(after, identity, { version: 2 }, settings.api.now())).toEqual({
+        kind: "deny",
+        reason: "permission_changed",
+      });
+      // 範囲だけが消え、個別の kind・暗号の許可・接続は残る。保留も残らない。
+      expect(after.permissionsV2?.(client)).toEqual({
+        signKinds: [1, 6],
+        crypto: [{ method: "nip44_encrypt", peer }],
+      });
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, encrypt)).toBe("allow");
+      expect((await rowOf(settings, client)).connected).toBe(true);
+      expect(loadPending(settings)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "L17 legacy (API 1): a narrowing edit advances the narrowing and stops the reuse of an earlier approval; a widening edit does not",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client, row } = await legacyWithRange(server);
+      const identity = await decideAllow(settings, client);
+      const republish = { kind: "republish", eventId: "aa".repeat(32), record: identity } as const;
+      expect(await checkInherited(settings.log, republish, sign(3))).toEqual(republish);
+      const before = narrowingOf(await snapshotOf(settings.log), client);
+
+      // 「詳しく設定する」で範囲を 1-10 から 1-5 に狭める。
+      await expect(saveGrant(settings, row, v1Kept)).resolves.toBe("reapproved");
+
+      const after = await snapshotOf(settings.log);
+      expect(narrowingOf(after, client)).toBeGreaterThan(before);
+      expect(after.currentRequest(client, identity.requestId)?.narrowed).toBe(true);
+      // 版 1 の署名器は、狭める変更より前の判断で、成功の応答を再公開しない。
+      expect(await checkInherited(settings.log, republish, sign(3))).toEqual({
+        kind: "deny",
+        reason: "permissions_changed",
+      });
+      const narrowed = await rowOf(settings, client);
+      expect(narrowed.permissions).toEqual(v1Kept);
+      expect(narrowed.connected).toBe(true);
+      expect(await decision(settings, client, sign(3))).toBe("allow");
+      expect(await decision(settings, client, sign(7))).toBe("deny");
+      expect(loadPending(settings)).toEqual([]);
+
+      // 広げる編集は承認し直しだけで、狭める位置を進めない。
+      const position = narrowingOf(await snapshotOf(settings.log), client);
+      await expect(saveGrant(settings, narrowed, v1Wide)).resolves.toBe("widened");
+      expect(narrowingOf(await snapshotOf(settings.log), client)).toBe(position);
+      expect(await decision(settings, client, sign(7))).toBe("allow");
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+// ───── N1: 2 段の間の、別のタブ・別の端末の取り消しが勝つ ─────
+
+test.skipIf(!available)(
+  "N1 shared (API 2): another tab's revoke between my revoke and the re-approval wins; nothing it revoked comes back",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      const seen: number[] = [];
+      const racing = beforeReapproval(
+        settings,
+        () => revokeScope(settings, client, { signKind: 6 }),
+        seen,
+      );
+      const failure = await revokeRange(racing, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(NarrowedOnly);
+      expect(failure).toMatchObject({ pending: false, client });
+      // 割り込みは、自分の revoke の確定のあと・承認し直しの仮の記録の前に入った。
+      expect(seen).toEqual([0]);
+      // 承認し直しは書かれず、許可は取り消したまま（kind 6 は戻らない）。
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      expect(await decision(settings, client, sign(1))).toBe("ask");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+      expect(await decision(settings, client, encrypt)).toBe("ask");
+      expect((await rowOf(settings, client)).connected).toBe(true);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "N1 shared (API 2): another device's revoke between the re-approval's provisional record and its confirmation wins",
+  async () => {
+    const server = await launchDeviceServer(2, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, account, row } = await sharedWithRange(server);
+      const other = await secondDevice(server, account, 2);
+      const shown = await rowOf(settings, client);
+      expect(shown.permissionsV2).toEqual(row.permissionsV2);
+      // 承認し直しの仮の記録のあと、確定の前に、2 台目の端末が kind 6 を取り消す。
+      const racing = beforeStartSession(settings, server, async () => {
+        expect(await pendingKinds(other)).toContain("approve_session");
+        await revokeScope(other, client, { signKind: 6 });
+      });
+      const failure = await revokeRange(racing, shown, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(NarrowedOnly);
+      expect(failure).toMatchObject({ pending: false, reason: { code: "conflict" } });
+      // 確定は書かれず、仮の記録は取り消された。どちらの端末でも、kind 6 も残す許可も戻らない。
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(loadPending(settings)).toEqual([]);
+      for (const device of [settings, other]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- two devices, in order
+        expect(await decision(device, client, sign(6))).toBe("ask");
+        // oxlint-disable-next-line eslint/no-await-in-loop -- two devices, in order
+        expect(await decision(device, client, sign(1))).toBe("ask");
+        // oxlint-disable-next-line eslint/no-await-in-loop -- two devices, in order
+        expect(await decision(device, client, encrypt)).toBe("ask");
+      }
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "N1 legacy (API 1): another tab's revoke between my revoke and the re-approval wins; the kept range does not come back",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client, row } = await legacyWithRange(server);
+      expect(await decision(settings, client, sign(4))).toBe("allow");
+      const seen: number[] = [];
+      const racing = beforeReapproval(
+        settings,
+        () => restrictClient(settings, client, "revoke", generation(row)),
+        seen,
+      );
+      const failure = await saveGrant(racing, row, v1Kept).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(NarrowedOnly);
+      expect(failure).toMatchObject({ pending: false });
+      expect(seen).toEqual([0]);
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(4))).toBe("deny");
+      expect(await decision(settings, client, sign(1))).toBe("deny");
+      expect((await rowOf(settings, client)).permissions).toEqual({ methods: [], kinds: [] });
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "N1 legacy (API 1): another device's narrowing between the re-approval's provisional record and its confirmation wins",
+  async () => {
+    const server = await launchDeviceServer(2);
+    try {
+      const { settings, client, account } = await legacyWithRange(server);
+      const other = await secondDevice(server, account, 1);
+      const shown = await rowOf(settings, client);
+      const racing = beforeStartSession(settings, server, async () => {
+        expect(await pendingKinds(other)).toContain("approve_session");
+        await restrictClient(other, client, "revoke", generation(shown));
+      });
+      const failure = await saveGrant(racing, shown, v1Kept).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(NarrowedOnly);
+      expect(failure).toMatchObject({ pending: false, reason: { code: "conflict" } });
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(loadPending(settings)).toEqual([]);
+      for (const device of [settings, other]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- two devices, in order
+        expect(await decision(device, client, sign(3))).toBe("deny");
+      }
+      expect((await rowOf(settings, client)).permissions).toEqual({ methods: [], kinds: [] });
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+// ───── 保留の再開: 自分の revoke の位置に結び付いた承認し直し ─────
+
+test.skipIf(!available)(
+  "a re-approval left at the confirm stage is pending, keeps my revoke's position, and resumes only while no newer narrowing exists",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const losing = { ...settings, log: logFailingConfirm(settings.log) };
+      const failure = await revokeRange(losing, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(NarrowedOnly);
+      const { narrowedAt } = narrowedOnly(failure);
+      expect(failure).toMatchObject({ pending: true });
+      expect(loadPending(settings)).toMatchObject([{ stage: "confirm", shown: { narrowedAt } }]);
+      // その間、残す許可も止まっている（安全側）。
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      // 再開で同じ照合をして確定し、結果を一件ずつ伝える。
+      const settled: [number | undefined, unknown][] = [];
+      await expect(
+        resumeApprovals(settings, (op, error) => {
+          settled.push([op.shown?.narrowedAt, error]);
+        }),
+      ).resolves.toBe(1);
+      expect(settled).toEqual([[narrowedAt, undefined]]);
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+
+      // 保留のあいだに別のタブが取り消したら、再開は取り消しに負けて止まる（保留も消える）。
+      const again = await rowOf(settings, client);
+      await approveClient(settings, client, "reauthorize", v2Wide, generation(again), {
+        permissions: required(again.permissionsV2, "v2"),
+        connectionSeq: again.connectionSeq,
+      });
+      const failed = await revokeRange(losing, await rowOf(settings, client), {
+        from: 40_000,
+        to: 50_000,
+      }).catch((error: unknown) => error);
+      expect(failed).toMatchObject({ pending: true });
+      await revokeScope(settings, client, { signKind: 6 });
+      const stopped: unknown[] = [];
+      await expect(
+        resumeApprovals(settings, (_, error) => {
+          stopped.push(error);
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect(stopped).toMatchObject([{ code: "conflict" }]);
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      expect(await decision(settings, client, sign(1))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
