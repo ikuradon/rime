@@ -41,8 +41,12 @@ import { historyFromOutcome } from "../../../apps/web/src/lib/sync/shared-state.
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { STORES, fenceJob, observeCurrentDevice } from "../../../apps/web/src/lib/storage/index.ts";
-import { hex, rawPut } from "../../../apps/web/src/lib/storage/test-support.ts";
+import { hex, rawGet, rawPut } from "../../../apps/web/src/lib/storage/test-support.ts";
 import { e2eEnabled, launchSignerFixture, rustClient } from "./signer-fixture.ts";
+
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+});
 
 /** `seen` が `expected` を、この順序で（間に別の段階があってよい）含むか。 */
 function inOrder(seen: string[], expected: string[]): boolean {
@@ -1100,7 +1104,7 @@ async function verifyBurst({
 }
 
 test.skipIf(!e2eEnabled)(
-  "production shared session defers, resumes and completes a job",
+  "production shared session completes an approval and automatically signs the next request",
   async () => {
     const fixture = await launchSignerFixture(true, "shared");
     const trusted = getCACertificates("default");
@@ -1153,38 +1157,38 @@ test.skipIf(!e2eEnabled)(
           failures.push(error);
         },
       });
-      const delivered = Promise.withResolvers<string>();
+      let delivered = Promise.withResolvers<string>();
+      const seen = new Set<string>();
       await fixture.push.subscribe(api, async (value) => {
         const push = parsePushMessage(value);
-        if (push?.type !== "job") return;
+        if (push?.type !== "job" || seen.has(push.job_id)) return;
+        seen.add(push.job_id);
+        const receipt = delivered;
         await worker.push(push);
-        delivered.resolve(push.job_id);
+        receipt.resolve(push.job_id);
       });
       await delay(1100);
       const client = generateSecretKey();
-      const content = nip44.encrypt(
-        JSON.stringify({
-          id: "production-connect",
-          method: "connect",
-          params: [signerKey, issued.secret],
-        }),
-        nip44.utils.getConversationKey(client, signerKey),
-      );
-      await Promise.any(
-        pool.publish(
-          [fixture.builtin],
-          finalizeEvent(
-            {
-              kind: 24133,
-              tags: [["p", signerKey]],
-              created_at: api.now(),
-              content,
-            },
-            client,
+      const conversation = nip44.utils.getConversationKey(client, signerKey);
+      const request = async (id: string, method: string, params: string[]): Promise<string> => {
+        delivered = Promise.withResolvers<string>();
+        const content = nip44.encrypt(JSON.stringify({ id, method, params }), conversation);
+        await Promise.any(
+          pool.publish(
+            [fixture.builtin],
+            finalizeEvent(
+              { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content },
+              client,
+            ),
           ),
-        ),
-      );
-      const job = await delivered.promise;
+        );
+        return delivered.promise;
+      };
+      const job = await request("production-connect", "connect", [
+        signerKey,
+        issued.secret,
+        "sign_event:1",
+      ]);
       expect(failures).toEqual([]);
       const jobs = new Jobs(api);
       expect(await jobs.outcome(job)).toMatchObject({ state: "awaiting_approval" });
@@ -1202,12 +1206,33 @@ test.skipIf(!e2eEnabled)(
         }),
       ).toBe(true);
       await expect(
-        mailbox.submit(row, { action: "once", template: "minimal" }, api.now()),
+        mailbox.submit(row, { action: "once", template: "broad" }, api.now()),
       ).resolves.toBe(true);
       await worker.resume(device.account, job);
       expect(failures).toEqual([]);
       expect(await jobs.outcome(job)).toMatchObject({ state: "completed", session_applied: true });
       await expect(mailbox.read(row)).resolves.toBeUndefined();
+      const sign = await request("production-sign", "sign_event", [
+        JSON.stringify({
+          kind: 1,
+          content: "production runtime auto-sign",
+          tags: [],
+          created_at: api.now(),
+        }),
+      ]);
+      expect(failures).toEqual([]);
+      expect(await jobs.outcome(sign)).toMatchObject({ state: "completed" });
+      await expect(mailbox.read({ ...row, job: sign })).resolves.toBeUndefined();
+      expect(
+        await rawGet(device.db, STORES.permissionLog, [
+          server.publicOrigin,
+          device.account,
+          device.key.publicKey,
+          "auto-sign",
+        ]),
+      ).toMatchObject({
+        entries: [{ job: sign, eventKind: 1, client: getPublicKey(client) }],
+      });
     } finally {
       pool.destroy();
       dispose(device);
