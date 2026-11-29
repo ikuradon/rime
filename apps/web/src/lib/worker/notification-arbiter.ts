@@ -5,6 +5,8 @@ export const NOTICE_BUDGET = 1500;
 export const NOTICE_DEADLINE = 2500;
 const FALLBACK_DELAY = 350;
 const ATTEMPT_LIMIT = 3;
+// Two bounded reads, before the close and to confirm its result.
+const MIGRATION_CLOSE_BUDGET = 500;
 
 export type Slot = "T" | "U";
 export type CommonReason =
@@ -393,7 +395,10 @@ export class NotificationArbiter {
   #offerU(now: number, reason: CommonReason, overlap?: "E1") {
     if (this.#migration === "needs-close") {
       this.#migration = "closing";
-      this.#migrationBy = Math.min(now + 250, Math.max(now, this.deadline - 200));
+      this.#migrationBy = Math.min(
+        now + MIGRATION_CLOSE_BUDGET,
+        Math.max(now, this.deadline - 200),
+      );
       this.#effects.push({ type: "close-legacy", by: this.#migrationBy });
       if (this.#migrationBy > now) return;
       this.#migration = "cannot-close";

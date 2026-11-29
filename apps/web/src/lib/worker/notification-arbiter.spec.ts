@@ -81,6 +81,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
   let invalidIncrease = false;
   const work: Task[] = [];
   const initial = (script.seed ?? []).filter((v) => v.job === "job").length;
+  let inheritedLimit = Math.max(initial, 2);
   const visible = [...(script.seed ?? [])];
   const overlaps: NoticeOverlap[] = [];
   let active: NoticeOverlap | undefined;
@@ -96,7 +97,11 @@ function simulate(script: Script, choices: readonly number[] = []) {
 
   function observe() {
     const ownJob = visible.filter((v) => v.job === "job");
-    if (ownJob.length > Math.max(initial, exception ? 3 : 2)) invalidIncrease = true;
+    const hasLegacy = ownJob.some(({ slot }) => slot === "legacy");
+    if (ownJob.length > Math.max(inheritedLimit, exception && hasLegacy ? 3 : 2)) {
+      invalidIncrease = true;
+    }
+    inheritedLimit = Math.min(inheritedLimit, Math.max(2, ownJob.length));
     max = Math.max(max, ownJob.length);
     if (!exception) maxWithoutException = Math.max(maxWithoutException, ownJob.length);
     for (const [i, arbiter] of arbiters.entries()) {
@@ -575,7 +580,7 @@ const regressions: readonly Regression[] = [
   {
     name: "L85 / migration close times out",
     script: { ...migration, closeDelay: undefined },
-    requests: [["0:U:1", 2100]],
+    requests: [["0:U:1", 2300]],
   },
   {
     name: "L85 / inherited excess, recover before U",
