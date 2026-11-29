@@ -107,10 +107,13 @@ export function start(): void {
     if (event[stage] !== undefined) diagnostics.local(event[stage], { job });
     observer.stage?.(stage, job);
   };
+  const report = (where: string, error: unknown) => {
+    // 秘密を含めないよう、場所と例外の名前だけ。
+    console.warn("rime sw", where, error instanceof Error ? error.name : "error");
+    observer.report(where, error);
+  };
   const handler = new PushHandler({
-    open: openWorkerSession(self.location.origin, clock, observer.stage, (where, error) => {
-      observer.report(where, error);
-    }),
+    open: openWorkerSession(self.location.origin, clock, observer.stage, report),
     revokeCurrent: async (message) => revokeCurrent(await runtime(self.location.origin), message),
     syncClock: syncClock(self.location.origin, clock),
     notifier,
@@ -124,11 +127,7 @@ export function start(): void {
     accountChannel: new BroadcastChannel(ACCOUNT_CHANNEL),
     locks: navigator.locks,
     now: () => clock.now(),
-    report: (where, error) => {
-      // 秘密を含めないよう、場所と例外の名前だけ。
-      console.warn("rime sw", where, error instanceof Error ? error.name : "error");
-      observer.report(where, error);
-    },
+    report,
   });
 
   const shared =
@@ -144,10 +143,7 @@ export function start(): void {
           changed: approvalDelivery(self.clients, self.location.origin, sharedChannel, diagnostics),
           confirming: (account, job) =>
             hasVisibleConfirmation(self.clients, self.location.origin, account, job),
-          report: (where, error) => {
-            console.warn("rime sw", where, error instanceof Error ? error.name : "error");
-            observer.report(where, error);
-          },
+          report,
           stage: sharedStage,
           diagnostic: (event, job, details) => {
             diagnostics.local(event, { ...details, job });
