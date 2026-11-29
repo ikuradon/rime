@@ -7,9 +7,8 @@
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import InviteCodeField from "../../lib/ui/components/InviteCodeField.svelte";
   import NsecInput from "../../lib/ui/components/NsecInput.svelte";
-  import { RegistrationInviteNeeded } from "../../lib/ui/registration-invite-needed.ts";
+  import { RegistrationInviteNeeded, SelfRevoked } from "../../lib/ui/registration-errors.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
-  import { SelfRevoked } from "../../lib/ui/self-revocation.ts";
 
   type Stage = "form" | "working" | "takeover" | "done";
 
