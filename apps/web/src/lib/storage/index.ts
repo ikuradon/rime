@@ -10,7 +10,12 @@ export {
   saveDeviceKey,
   type StoredDeviceKey,
 } from "./device-keys.ts";
-export { deleteEnrollment, loadEnrollment, saveEnrollmentContribution } from "./enrollments.ts";
+export {
+  deleteEnrollment,
+  finishOfferedReshare,
+  loadEnrollment,
+  saveEnrollmentContribution,
+} from "./enrollments.ts";
 export { appendKnownShare, listKnownShares, recordKnownShares } from "./known-shares.ts";
 export { completeOp, listOps, loadOp, saveOp } from "./ops.ts";
 export {

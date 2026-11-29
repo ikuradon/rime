@@ -17,14 +17,14 @@ import {
   type Writer,
 } from "../storage/index.ts";
 import type { Runtime } from "./runtime.ts";
-import { ignoreChecking, withCleanupKey } from "./qr-cleanup-key.ts";
+import { withCleanupKey } from "./qr-cleanup-key.ts";
 
 export async function cleanupRecipient(rt: Runtime, writer: Writer) {
   const key = await currentDevicePublicKey(writer);
   if (key === null) return;
   const scope = { origin: rt.origin, key };
   await withCleanupKey(rt, writer, scope, async (api) => {
-    await settleRecipient(rt.wasm, writer, api, scope, false).catch(ignoreChecking);
+    await settleRecipient(rt.wasm, writer, api, scope, false);
   });
 }
 
@@ -93,9 +93,8 @@ export async function cancelQrJoin(
     const before = await inspectRegistrationCancellation(writer);
     if (before === null) return "checking";
     if (before.identity) await requireClosedIdentity(writer, scope, before.identity);
-    // A lost start can still be in flight when the server first sees this key.
-    // Authentication failure alone is not proof that it never registered.
-    if (state === "unknown") return "checking";
+    // An unrecognized key with no QR history can be discarded if it was never bound.
+    if (state === "unknown" && before.account !== undefined) return "checking";
     const ids = cancellationEnrollmentIds(before);
     if (!canCancelRegistration(before, ids)) return "checking";
     if ((await settleRecipient(rt.wasm, writer, api, scope, true)) !== state) return "checking";

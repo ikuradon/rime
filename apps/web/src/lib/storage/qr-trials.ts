@@ -2,7 +2,9 @@ import type { KeyPurpose } from "@rime/api-types";
 import { isRecord } from "../api/error.ts";
 import { sameBytes } from "./bytes.ts";
 import { commit, onSuccess, transact, write } from "./db.ts";
-import { isEnrollmentRecord, isOpRecord, isShareRecord, row } from "./records.ts";
+import { compareDeleteEnrollment } from "./enrollments.ts";
+import { compareDeleteOp } from "./ops.ts";
+import { isShareRecord, row } from "./records.ts";
 import { STORES, type EnrollmentRecord, type OpRecord } from "./schema.ts";
 import { writerState, type Writer } from "./writer-source.ts";
 
@@ -202,8 +204,12 @@ export function settleQrRecord(
       const current = row(raw, isQrRecord, "QR record");
       if (JSON.stringify(current) !== JSON.stringify(record)) throw new Error("QR record changed");
       const id = record.ticket?.id;
-      if (remnants.enrollment !== null && id !== undefined && scope.peer !== undefined)
-        compareEnrollment(tx, id, remnants.enrollment);
+      if (
+        remnants.enrollment !== null &&
+        id === remnants.enrollment.enrollmentId &&
+        scope.peer !== undefined
+      )
+        compareDeleteEnrollment(tx.objectStore(STORES.enrollments), remnants.enrollment);
       const ops = tx.objectStore(STORES.ops);
       for (const op of remnants.operations) {
         const opPrefix = `${scope.origin} ${scope.key} POST `;
@@ -218,15 +224,7 @@ export function settleQrRecord(
           )
         )
           throw new TypeError("QR operation scope mismatch");
-        onSuccess<unknown>(ops.get(op.opId), (candidate) => {
-          const saved = row(candidate, isOpRecord, "op");
-          if (
-            saved?.kind === op.kind &&
-            saved.createdAt === op.createdAt &&
-            equal(saved.detail, op.detail)
-          )
-            ops.delete(op.opId);
-        });
+        compareDeleteOp(ops, op);
       }
       if (
         result === "closed" &&
@@ -237,24 +235,6 @@ export function settleQrRecord(
         compareShare(tx, record.pair, remnants.share);
       meta.put({ ...record, result }, key);
     });
-  });
-}
-
-function equal(left: Uint8Array | null, right: Uint8Array | null): boolean {
-  return left === null || right === null ? left === right : sameBytes(left, right);
-}
-
-function compareEnrollment(tx: IDBTransaction, id: string, expected: EnrollmentRecord): void {
-  const store = tx.objectStore(STORES.enrollments);
-  onSuccess<unknown>(store.get(id), (raw) => {
-    const saved = row(raw, isEnrollmentRecord, "enrollment");
-    if (
-      saved?.enrollmentId === expected.enrollmentId &&
-      saved.createdAt === expected.createdAt &&
-      sameBytes(saved.forServer, expected.forServer) &&
-      sameBytes(saved.envelope, expected.envelope)
-    )
-      store.delete(id);
   });
 }
 

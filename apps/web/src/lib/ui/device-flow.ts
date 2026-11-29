@@ -3,7 +3,9 @@ import {
   type RegistrationCancellationResult,
 } from "../account/cancel-registration.ts";
 import { cancelQrJoin, newAttempt, cleanupRecipient } from "./qr-recipient.ts";
-export { addQrDevice as addDevice } from "./qr-offer.ts";
+import type { DeviceKind } from "@rime/api-types";
+import { addQrDevice } from "./qr-offer.ts";
+import { addKit } from "./kit-offer.ts";
 import {
   registrationClient,
   openCurrentDevice,
@@ -168,4 +170,15 @@ export async function cancelJoining(
   } finally {
     await lease.end();
   }
+}
+export function addDevice(
+  account: Account,
+  inviteUri: string,
+  name: string,
+  kind: DeviceKind,
+  signal?: AbortSignal,
+): ReturnType<typeof addQrDevice> {
+  return kind === "recovery_kit"
+    ? addKit(account, inviteUri, name, signal)
+    : addQrDevice(account, inviteUri, name, signal);
 }

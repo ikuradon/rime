@@ -67,16 +67,9 @@ async function settleDonorRecord(
   serverTime: number,
 ): Promise<boolean> {
   const id = record.ticket?.id;
-  if (activePair(record, target)) {
-    await settleQrRecord(writer, scope, record, "active", {
-      operations: [],
-      enrollment: null,
-      share: null,
-    });
-    return true;
-  }
+  const active = activePair(record, target);
   const noIdResolved = record.ts === undefined || serverTime > record.ts + START_WINDOW;
-  if (id === undefined ? !noIdResolved : !(await cancelKnown(api, id))) return false;
+  if (!active && (id === undefined ? !noIdResolved : !(await cancelKnown(api, id)))) return false;
   const prefix = `${scope.origin} ${scope.key} POST `;
   const operations = (await listOps(writer)).filter(
     (op) =>
@@ -87,7 +80,13 @@ async function settleDonorRecord(
     writer,
     scope,
     record,
-    id === undefined ? (record.ts === undefined ? "unsent" : "expired") : "closed",
+    active
+      ? "active"
+      : id === undefined
+        ? record.ts === undefined
+          ? "unsent"
+          : "expired"
+        : "closed",
     {
       operations,
       enrollment: id === undefined ? null : await loadEnrollment(writer, id),
@@ -156,7 +155,8 @@ export async function settleRecipient(
   scope: QrScope,
   recheck: boolean,
 ): Promise<"clear" | "unknown"> {
-  const unresolved = (await readQrRecords(writer, scope)).filter((row) => !row.result);
+  const records = await readQrRecords(writer, scope);
+  const unresolved = records.filter((row) => !row.result);
   if (!recheck && unresolved.length === 0) return "clear";
   try {
     const before = await pendingEnrollments(api);
@@ -178,7 +178,7 @@ export async function settleRecipient(
     if (enrollments.length > 0) throw new QrChecking("pending");
     return "clear";
   } catch (error) {
-    if (unresolved.length === 0 && unknownRecipient(error)) return "unknown";
+    if (records.length === 0 && unknownRecipient(error)) return "unknown";
     throw error;
   }
 }

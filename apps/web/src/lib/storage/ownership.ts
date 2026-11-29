@@ -219,7 +219,10 @@ async function holdRegistration(
     signal.removeEventListener("abort", wake);
     await Promise.allSettled(state.pending);
     try {
-      if (options.cleanupQr !== undefined) await cleanupQr(db, owner, state, options.cleanupQr);
+      if (options.cleanupQr !== undefined) {
+        // Failed reconciliation leaves evidence for the next owner to check.
+        await cleanupQr(db, owner, state, options.cleanupQr).catch(() => {});
+      }
     } finally {
       await release(db, owner);
     }

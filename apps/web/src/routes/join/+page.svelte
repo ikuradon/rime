@@ -119,7 +119,7 @@
     error =
       reservation.kind === "recover" ? "復旧の状態を確認中です。" : "追加の状態を確認中です。";
     try {
-      await previous?.releaseLease();
+      await previous?.releaseLease().catch(ignore);
       wakeUp?.();
       await polling;
       if (

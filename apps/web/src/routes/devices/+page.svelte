@@ -235,7 +235,7 @@
         await sleep(3000);
         if (qrJob !== job || pageLifetime.signal.aborted) return;
         if ((await job.completed()) && qrJob === job) {
-          await job.finish();
+          await job.finish().catch(ignore);
           await app.refreshMembership().catch(ignore);
           if (qrJob === job) notice = "端末が追加されました。";
           return;

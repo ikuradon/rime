@@ -4,14 +4,13 @@ import { offerReshare, pairingInvite, reshareOperation, storedSource } from "../
 import { registrationClient } from "../account/writer-client.ts";
 import { acquireRegistration, observeCurrentPairing, recordQr } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
-import { ignoreChecking, withCleanupKey } from "./qr-cleanup-key.ts";
+import { withCleanupKey } from "./qr-cleanup-key.ts";
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- The lease owns both starts and the callback for cleanup.
 export async function addQrDevice(
   account: Account,
   inviteUri: string,
   name: string,
-  kind: DeviceKind,
   signal?: AbortSignal,
 ): Promise<{ finish(): Promise<void>; completed(): Promise<boolean> }> {
   const { rt, key, accountId } = account;
@@ -30,9 +29,7 @@ export async function addQrDevice(
     ...(signal !== undefined && { signal }),
     async cleanupQr(writer) {
       if (!started) return;
-      await withCleanupKey(rt, writer, scope, (api) =>
-        settleDonor(writer, api, scope).catch(ignoreChecking),
-      );
+      await withCleanupKey(rt, writer, scope, (api) => settleDonor(writer, api, scope));
     },
   });
   const { writer } = lease;
@@ -55,12 +52,23 @@ export async function addQrDevice(
       const operation = reshareOperation();
       const evidence = { id: operation.startId, purpose, contribution: operation.contributionId };
       await recordQr(writer, scope, evidence);
-      return offerReshare(rt.wasm, writer, api, source, inviteUri, name, kind, purpose, operation, {
-        beforeSend: (ts) => recordQr(writer, scope, { ...evidence, ts }),
-        ticket: (id, expiresAt) =>
-          recordQr(writer, scope, { ...evidence, ticket: { id, expiresAt } }),
-        accepted: (pair) => recordQr(writer, scope, { ...evidence, pair }),
-      });
+      return offerReshare(
+        rt.wasm,
+        writer,
+        api,
+        source,
+        inviteUri,
+        name,
+        "browser",
+        purpose,
+        operation,
+        {
+          beforeSend: (ts) => recordQr(writer, scope, { ...evidence, ts }),
+          ticket: (id, expiresAt) =>
+            recordQr(writer, scope, { ...evidence, ticket: { id, expiresAt } }),
+          accepted: (pair) => recordQr(writer, scope, { ...evidence, pair }),
+        },
+      );
     };
     const [user, signer] = await Promise.all([offer("user"), offer("signer")]);
     return {
@@ -87,4 +95,3 @@ export async function addQrDevice(
     throw error;
   }
 }
-import type { DeviceKind } from "@rime/api-types";

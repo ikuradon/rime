@@ -1,6 +1,8 @@
 // oxlint-disable eslint/max-lines, import/max-dependencies, vitest/no-conditional-in-test -- Real-server fixtures inspect variant setup and persisted state.
 import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { available, launchDeviceServer, requestUrl } from "../account/integration-support.ts";
+import { RecoveryBrowser } from "../account/recovery.ts";
+import { wasmForSync } from "../sync/signed-record-support.ts";
 import { STORES, loadRegistrationProgress, readShare } from "../storage/index.ts";
 import { snapshotStorage, type tab } from "../storage/test-support.ts";
 import { boot } from "./account-flow.ts";
@@ -190,23 +192,34 @@ test.skipIf(!available).each([
   },
 );
 
-test.skipIf(!available)("an unrecognized QR key cannot prove that a start is absent", async () => {
+test.skipIf(!available)("an explicitly stopped QR with no offer permits recovery", async () => {
   stubStorage();
   const observed = observe();
   const rt = await browser(server, observed.transport);
   const joining = required(await startJoining(rt), "QR");
   try {
     await joining.attempt.releaseLease();
-    const omitted = [lifecycle];
+    const omitted = [...cancelled, [STORES.deviceKeys, joining.attempt.key.publicKey] as const];
     const before = await unchangedRows(rt.db, omitted);
     observed.calls.length = 0;
-    await expect(cancelJoining(rt, joining.attempt.key.publicKey)).resolves.toBe("checking");
+    await expect(cancelJoining(rt, joining.attempt.key.publicKey)).resolves.toBe("cancelled");
     expect(await unchangedRows(rt.db, omitted)).toEqual(before);
-    const saved = await boot(rt);
-    expect(saved.kind).toBe("joining");
-    if (saved.kind === "joining") saved.key.free();
+    expect(await boot(rt)).toEqual({ kind: "none" });
     expect(observed.calls).toContain("GET /v1/devices/self/enrollments");
     expect(observed.calls.filter((call) => call.startsWith("POST"))).toEqual([]);
+    const recovered = await RecoveryBrowser.open(
+      await wasmForSync(),
+      rt.db,
+      rt.origin,
+      true,
+      observed.transport,
+    );
+    try {
+      expect(recovered.recipient().deviceKey).not.toBe(joining.attempt.key.publicKey);
+    } finally {
+      await recovered.release();
+      recovered.free();
+    }
   } finally {
     joining.attempt.free();
     joining.attempt.key.free();

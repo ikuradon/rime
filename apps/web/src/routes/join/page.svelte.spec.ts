@@ -100,6 +100,7 @@ test("D: an enrollment notice runs the next poll at once instead of waiting for 
 const INVITE = "rime-pair:SECRETSECRETSECRET";
 
 test("stopping hides the QR, releases the receiver and checks the registration while staying on the page", async () => {
+  mocks.releaseLease.mockRejectedValueOnce(new Error("cleanup failed"));
   mocks.cancelJoining.mockResolvedValue("checking");
   render(Page);
   const user = userEvent.setup();
