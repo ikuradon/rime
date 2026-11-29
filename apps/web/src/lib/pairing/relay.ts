@@ -162,7 +162,8 @@ export class PairingRelay {
       if (recorded && !settled(error)) this.sent = true;
       if (recorded && (!(error instanceof ApiFailure) || error.code === "invalid_response"))
         throw new CreateUnconfirmed(error);
-      if (clock && error instanceof ApiFailure && exchanged(error)) throw new ClockFailure(error);
+      if (clock && (!(error instanceof ApiFailure) || exchanged(error)))
+        throw new ClockFailure(error);
       throw error;
     }
   }
