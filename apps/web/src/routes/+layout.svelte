@@ -108,7 +108,9 @@
         ? resolve("/diagnostics?tap=1")
         : resolve(`/confirm?${target.searchParams.toString()}`);
     void goto(path, { replace: true })
-      .catch(() => {})
+      .catch(() => {
+        if (pendingLanding === target) window.location.replace(path);
+      })
       .finally(() => {
         if (pendingLanding === target) pendingLanding = undefined;
       });

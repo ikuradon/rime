@@ -267,7 +267,7 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
 }
 
 function eventsFromStore(value: unknown): Diagnostic[] {
-  // This store has one key, written exclusively by WorkerDiagnostics.write.
+  // Only WorkerDiagnostics.write updates the events key.
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- local diagnostic row schema
   return Array.isArray(value) ? (value as Diagnostic[]) : [];
 }

@@ -8,6 +8,9 @@ const register = vi.hoisted(() =>
   vi.fn<(url: string, options: unknown) => Promise<void>>(() => Promise.resolve()),
 );
 const init = vi.hoisted(() => vi.fn<() => Promise<void>>(() => Promise.resolve()));
+const goto = vi.hoisted(() =>
+  vi.fn<(url: string, opts?: { replace?: boolean }) => Promise<void>>(() => Promise.resolve()),
+);
 const fixtures = vi.hoisted(() => ({
   app: {
     phase: "loading",
@@ -15,6 +18,7 @@ const fixtures = vi.hoisted(() => ({
   },
   page: { url: new URL("https://rime.example/register"), route: { id: "/register" } },
   pending: undefined as string | undefined,
+  autoNavigate: undefined as ((path: string) => void) | undefined,
 }));
 vi.mock("../lib/ui/app.svelte.ts", () => ({
   app: Object.assign(fixtures.app, { init, close: () => {} }),
@@ -23,14 +27,15 @@ vi.mock("$app/state", () => ({ page: fixtures.page }));
 vi.mock("../lib/ui/shared-navigation.ts", () => ({
   watchSharedApprovals: (
     _account: unknown,
-    _navigate: unknown,
+    navigate: (path: string) => void,
     banner: (count: number, url: string | undefined) => void,
   ) => {
+    fixtures.autoNavigate = navigate;
     banner(2, fixtures.pending);
     return { stop() {} };
   },
 }));
-vi.mock("$app/navigation", () => ({ afterNavigate: () => {}, goto: () => Promise.resolve() }));
+vi.mock("$app/navigation", () => ({ afterNavigate: () => {}, goto }));
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path, asset: (path: string) => path }));
 
 import Layout from "./+layout.svelte";
@@ -40,6 +45,8 @@ const children = createRawSnippet(() => ({ render: () => "<p>本体の画面</p>
 beforeEach(() => {
   init.mockClear();
   register.mockClear();
+  goto.mockReset();
+  fixtures.autoNavigate = undefined;
   fixtures.app.phase = "loading";
   fixtures.app.account = undefined;
   fixtures.page.url = new URL("https://rime.example/register");
@@ -47,6 +54,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  history.replaceState({}, "", "/");
   vi.unstubAllGlobals();
 });
 
@@ -203,6 +211,27 @@ test.each([
     .getAllByRole("link")
     .filter((link) => link.getAttribute("aria-current") === "page");
   expect(current.map((link) => link.textContent.trim())).toEqual([label]);
+});
+
+test("an automatic move waits until the notification landing finishes", async () => {
+  const target = confirmUrl("a".repeat(64), "b".repeat(64), 2000);
+  const automatic = confirmUrl("a".repeat(64), "c".repeat(64), 2000);
+  const landing = Promise.withResolvers<void>();
+  goto.mockReturnValueOnce(landing.promise);
+  history.replaceState({}, "", "/#approve&" + target.slice("/confirm?".length));
+  renderReady("/");
+  expect(location.hash).toBe("");
+  expect(goto).toHaveBeenCalledExactlyOnceWith(target, { replace: true });
+
+  expect(fixtures.autoNavigate).toBeDefined();
+  fixtures.autoNavigate?.(automatic);
+  expect(goto).toHaveBeenCalledTimes(1);
+
+  landing.resolve();
+  await landing.promise;
+  await Promise.resolve();
+  fixtures.autoNavigate?.(automatic);
+  expect(goto).toHaveBeenLastCalledWith(automatic);
 });
 
 test("the confirmation page is a focused screen without the menu", () => {

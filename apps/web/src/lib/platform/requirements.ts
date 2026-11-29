@@ -2,8 +2,7 @@ import { hasIndexedDb } from "../storage/connection.ts";
 
 /**
  * Rime が前提にしているブラウザ機能の一覧（唯一の場所）。足りなければ先へ進まない。
- * 最低は iOS / iPadOS 18.5（Safari 18.5）。通知の直接遷移に使う navigate を確認する。
- * コードの前提の場所は各 `where` を参照。
+ * 最低は iOS / iPadOS 18.5（Safari 18.5）。版が分からなければ通知の navigate を確認する。
  */
 export const MIN_IOS = "18.5";
 
@@ -270,7 +269,8 @@ function supportsNotificationNavigation(g: Bag): boolean {
   if (!mobile && /\b(?:Chromium|(?:Headless)?Chrome|Firefox)\//u.test(agent)) return true;
   if (!mobile && !/\bSafari\//u.test(agent)) return exposed;
 
-  // Home Screen apps can omit Version/. An iPad presenting a desktop UA uses Version/.
+  // A known version decides first: the property can exist below the minimum.
+  // When the UA omits the version, use the exposed property.
   const version =
     /\bVersion\/(\d+)\.(\d+)/u.exec(agent) ?? (mobile ? /\bOS (\d+)_(\d+)/u.exec(agent) : null);
   if (version === null) return exposed;

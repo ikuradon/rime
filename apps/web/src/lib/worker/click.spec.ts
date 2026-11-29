@@ -9,6 +9,7 @@ const origin = "https://rime.example";
 const account = "a".repeat(64);
 const job = "b".repeat(64);
 const path = confirmUrl(account, job, 2000);
+const anchor = origin + "/#approve&" + path.slice("/confirm?".length);
 const data = { type: "rime.navigate", url: path };
 const sharedClick = { shared: true, localTrace: () => {} };
 const stamped = (href: string, revision = 0) =>
@@ -54,7 +55,19 @@ function browserMessages() {
 function clients(
   urls: string[],
   href = `${origin}/`,
-  { focusFails = false, navigateWorks = false, messageFails = false, shared = false } = {},
+  {
+    focusFails = false,
+    navigateWorks = false,
+    messageFails = false,
+    shared = false,
+    pendingLanding,
+  }: {
+    focusFails?: boolean;
+    navigateWorks?: boolean;
+    messageFails?: boolean;
+    shared?: boolean;
+    pendingLanding?: () => URL | undefined;
+  } = {},
 ) {
   const focused: string[] = [];
   const opened: string[] = [];
@@ -70,7 +83,7 @@ function clients(
         assigned.push(String(url));
       },
     },
-    { shared },
+    { shared, ...(pendingLanding === undefined ? {} : { pendingLanding }) },
   );
   return {
     focused,
@@ -123,6 +136,26 @@ it("focuses the running PWA, tries navigation and sends a message that opens the
   expect(env.opened).toEqual([]);
   env.stop();
 });
+
+it.each([false, true])(
+  "focuses a client at the matching approval fragment (shared: %s)",
+  async (shared) => {
+    const env = clients([`${origin}/devices`, anchor], anchor, { shared });
+    const trace = vi.fn<(event: string) => void>();
+    try {
+      await openNotificationTarget(env.api, origin, { url: path }, trace, {
+        shared,
+        currentRoute: () => Promise.resolve(stamped(`${origin}/`)),
+      });
+      expect(env.focused).toEqual([anchor]);
+      expect(trace).toHaveBeenCalledWith("click-message");
+      expect(env.navigated).toEqual([]);
+      expect(env.opened).toEqual([]);
+    } finally {
+      env.stop();
+    }
+  },
+);
 
 it("opens a new window when no same-origin window exists", async () => {
   const env = clients(["https://other.example/"]);
@@ -481,6 +514,45 @@ it.each([
     expect(String(answered).split("#")[0]).toBe(reply);
   } finally {
     channel.port1.close();
+    env.stop();
+  }
+});
+
+it.each([
+  {
+    stage: "before consuming the fragment",
+    href: anchor,
+    pendingLanding: vi.fn<() => URL | undefined>(),
+  },
+  {
+    stage: "after consuming the fragment",
+    href: `${origin}/`,
+    pendingLanding: () => new URL(path, origin),
+  },
+])("reuses the landing for a late click $stage", async ({ href, pendingLanding }) => {
+  const env = clients([], href, { shared: true, pendingLanding });
+  try {
+    const route = await currentConfirmationRoute({
+      postMessage(message, transfer) {
+        env.receive(
+          message,
+          env.expected,
+          true,
+          transfer.filter((item) => item instanceof MessagePort),
+        );
+      },
+    });
+    expect(route?.split("#")[0]).toBe(origin + path);
+
+    env.receive({ ...data, attempt: "tap" });
+    await Promise.resolve();
+    expect(env.assigned).toEqual([]);
+
+    const other = confirmUrl(account, "c".repeat(64), 2000);
+    env.receive({ ...data, url: other, attempt: "other-tap" });
+    await Promise.resolve();
+    expect(env.assigned).toEqual([origin + other]);
+  } finally {
     env.stop();
   }
 });

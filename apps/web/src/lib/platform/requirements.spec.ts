@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/no-extraneous-class, eslint/max-classes-per-file, eslint/max-lines-per-function, typescript/strict-void-return, typescript/no-unsafe-type-assertion -- 環境の差し替え（fake） */
+/* oxlint-disable eslint/max-lines, typescript/no-extraneous-class, eslint/max-classes-per-file, eslint/max-lines-per-function, typescript/strict-void-return, typescript/no-unsafe-type-assertion -- 環境の差し替え（fake） */
 import { describe, expect, it } from "vite-plus/test";
 import {
   REQUIREMENTS,
@@ -143,6 +143,7 @@ const IPHONE =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 27_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3 Mobile/15E148 Safari/604.1";
 const MAC =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
+const IPAD_DESKTOP_UNKNOWN_VERSION = MAC.replace("Version/18.5 ", "");
 const withAgent = (
   g: Record<string, unknown>,
   userAgent: string,
@@ -194,7 +195,48 @@ describe("unsupportedReason", () => {
     expect(
       unsupportedReason(withAgent(full(), "Mozilla/5.0 (iPad) AppleWebKit/605.1.15")),
     ).toBeNull();
-    expect(unsupportedReason(withAgent(full(), IPHONE.replaceAll("27", "17")))).toBe("version");
+  });
+
+  it("rejects an iPad with a known version below the minimum even when navigate is exposed", () => {
+    const g = standalone(withAgent(full(), MAC.replace("18.5", "18.4"), 5));
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("detects navigate on an iPad with a desktop UA and no version", () => {
+    const g = standalone(withAgent(full(), IPAD_DESKTOP_UNKNOWN_VERSION, 5));
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBeNull();
+  });
+
+  it("shows the version guidance when an iPad has no version and navigate is absent", () => {
+    const notification = Object.assign(() => null, { requestPermission: () => null });
+    const g = standalone(
+      withAgent({ ...full(), Notification: notification }, IPAD_DESKTOP_UNKNOWN_VERSION, 5),
+    );
+    expect(isAppleMobile(g)).toBe(true);
+    expect(missingFeatures(g, "page")).toEqual(["Notification.navigate"]);
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("shows the version guidance when the iPad's version and navigate cannot be read", () => {
+    const g = standalone(withAgent(full(), IPAD_DESKTOP_UNKNOWN_VERSION, 5));
+    throwing(g, "Notification");
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("version");
+  });
+
+  it("prompts an iPad tab to install when navigate is exposed without a version and only Push is missing", () => {
+    const g = safariTab(IPAD_DESKTOP_UNKNOWN_VERSION, 5);
+    g["Notification"] = { prototype: { navigate: "" } };
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("install");
+  });
+
+  it("uses version guidance in an iPad tab when the version and Notification are both unavailable", () => {
+    const g = safariTab(IPAD_DESKTOP_UNKNOWN_VERSION, 5);
+    expect(isAppleMobile(g)).toBe(true);
+    expect(unsupportedReason(g)).toBe("version");
   });
 
   it("そろっていれば null", () => {

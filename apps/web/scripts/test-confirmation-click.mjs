@@ -68,6 +68,12 @@ async function buildApprovalWorker() {
   return entry.code;
 }
 
+function holdLandingGoto(source) {
+  const call = /[\w$]+\([\w$]+,\{replace:!0\}\)(?=\.catch)/gu;
+  assert.equal([...source.matchAll(call)].length, 1, "compiled landing goto call");
+  return source.replaceAll(call, "(globalThis.rimeTestLanding?.(()=>$&)??$&)");
+}
+
 const approvalWorker = pushApprovalNotices ? await buildApprovalWorker() : undefined;
 const documentRequests = [];
 const server = createServer((req, res) => {
@@ -83,7 +89,8 @@ const server = createServer((req, res) => {
   void readFile(join(root, file)).then(
     (data) => {
       res.writeHead(200, { "Content-Type": types[extname(file)] ?? "application/octet-stream" });
-      return res.end(data);
+      const hold = anchorLanding && /^\/_app\/immutable\/nodes\/0\.[\w-]+\.js$/u.test(path);
+      return res.end(hold ? holdLandingGoto(data.toString()) : data);
     },
     () => res.writeHead(404).end(),
   );
@@ -328,6 +335,59 @@ async function checkAnchorLanding(evaluate, open, gotoUrl, gotoExport, tap) {
   // oxlint-disable-next-line eslint/no-console -- print evidence for the browser run
   console.log(
     "--anchor-landing: load, hashchange and pageshow routed without an extra document request",
+  );
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- Both outcomes share the suspended browser navigation fixture.
+async function checkPendingLanding(evaluate, open, tap, target) {
+  const atTarget = `location.pathname + location.search + location.hash === ${JSON.stringify(target)}`;
+  const start = async () => {
+    await open("/");
+    await wait(
+      () => evaluate('location.pathname === "/" && Boolean(document.querySelector(".shell"))'),
+      "home layout",
+    );
+    await evaluate(`(() => {
+      window.anchorDocument = true;
+      window.rimeTestLanding = go => new Promise((resolve, reject) => {
+        window.rimeTestRelease = () => resolve(go());
+        window.rimeTestReject = () => reject(Error("fixture goto failure"));
+      });
+      location.hash = ${JSON.stringify("#approve&" + target.slice("/confirm?".length))};
+    })()`);
+    await wait(
+      () => evaluate("Boolean(window.rimeTestRelease) && !location.hash"),
+      "pending landing after fragment removal",
+    );
+  };
+
+  await start();
+  await tap();
+  assert.equal(
+    await evaluate("location.pathname"),
+    "/",
+    "the late click leaves the pending landing in charge",
+  );
+  assert.equal(await evaluate("window.anchorDocument"), true);
+  await evaluate("window.rimeTestRelease()");
+  await wait(() => evaluate(atTarget), "released client-side landing");
+  assert.equal(await evaluate("window.anchorDocument"), true);
+  assert.ok(!documentRequests.includes(target), "the pending landing must not load a document");
+
+  await start();
+  await evaluate("window.rimeTestReject()");
+  await wait(
+    () => evaluate(`${atTarget} && Boolean(document.querySelector(".shell"))`),
+    "document fallback after goto rejection",
+  );
+  assert.equal(await evaluate("window.anchorDocument"), undefined);
+  assert.ok(
+    documentRequests.includes(target),
+    "the fallback loads the validated confirmation route",
+  );
+  // oxlint-disable-next-line eslint/no-console -- evidence from the browser and local HTTP server
+  console.log(
+    "--anchor-landing: click deduplicated while goto was pending; rejected goto fell back to a document load",
   );
 }
 
@@ -602,6 +662,12 @@ try {
       gotoUrl,
       gotoExport,
       () => clickNotification(true),
+    );
+    await checkPendingLanding(
+      evaluate,
+      (route) => send("Page.navigate", { url: origin + route }, page),
+      () => clickNotification(true),
+      clicked,
     );
     await send("Page.navigate", { url: origin + "/diagnostics" }, page);
     await wait(
