@@ -36,6 +36,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** 取り消し（cancel_session）の追記だけが一時的に失敗する（ログは読める）。 */
+function logFailingCancel(log: ClientSettings["log"]): ClientSettings["log"] {
+  return {
+    ...log,
+    catchUp: log.catchUp.bind(log),
+    appendDecision: (after, entry) =>
+      entry.kind === "cancel_session"
+        ? Promise.resolve({ result: "unavailable", reason: "transport" } as const)
+        : log.appendDecision(after, entry),
+  };
+}
+
 const stateOf = async (settings: ClientSettings, client: string) =>
   (await listClients(settings)).find((row) => row.client === client);
 
@@ -150,17 +162,7 @@ test.skipIf(!available)(
     const { owner, settings, client, generation } = await blockedClient(server, 6);
     await approveClient(settings, client, "unblock", minimal, generation);
     // 取り消し（cancel_session）の追記だけが一時的に失敗する。
-    const failing = {
-      ...settings,
-      log: {
-        ...owner.log,
-        catchUp: owner.log.catchUp.bind(owner.log),
-        appendDecision: (after: Parameters<typeof owner.log.appendDecision>[0], entry: Parameters<typeof owner.log.appendDecision>[1]) =>
-          entry.kind === "cancel_session"
-            ? Promise.resolve({ result: "unavailable", reason: "transport" } as const)
-            : owner.log.appendDecision(after, entry),
-      },
-    };
+    const failing = { ...settings, log: logFailingCancel(owner.log) };
     // 古い世代のフォーム: サーバがはっきり拒否する（この操作は効かない）。
     const refused = await approveClient(failing, client, "unblock", minimal, generation).catch(
       (error: unknown) => error,

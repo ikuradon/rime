@@ -4,14 +4,26 @@ import type { Permissions } from "../policy/index.ts";
 import type { PermissionsV2 } from "../sync/types.ts";
 import { loadLogouts } from "./client-logout.ts";
 import { lastUsedOf, type LastUsed } from "./client-usage.ts";
-import { isV2, unchangedSince, type ShownGrant } from "./kind-grants.ts";
+import { unchangedSince, type ShownGrant } from "./kind-grants.ts";
 import { append, snapshotOf, type ClientSettings } from "./client-settings.ts";
 import { clearPending, loadPending, savePending, type PendingApproval } from "./client-pending.ts";
-import { ApprovalStopped, ApprovalUnconfirmed, resolvedOutcome } from "./client-reapproval.ts";
+import {
+  ApprovalStopped,
+  ApprovalUnconfirmed,
+  cancelRejected,
+  resolvedOutcome,
+  settleProvisional,
+  writeProvisional,
+} from "./client-reapproval.ts";
 
 export { logoutClient, resumeLogouts } from "./client-logout.ts";
 export { loadPending, type PendingApproval } from "./client-pending.ts";
-export { ApprovalUnconfirmed, reapprovalOutcome, savedNarrowings } from "./client-reapproval.ts";
+export {
+  ApprovalNotRecorded,
+  ApprovalUnconfirmed,
+  reapprovalOutcome,
+  savedNarrowings,
+} from "./client-reapproval.ts";
 
 export type { ClientSettings } from "./client-settings.ts";
 
@@ -133,27 +145,30 @@ async function startSession(settings: ClientSettings, op: PendingApproval): Prom
 
 /**
  * HTTP の確定とログの追記を分けて進める。
- * - サーバが拒否した（世代の不一致など）: 仮の記録を取り消す。
+ * - 仮の記録の結果が分からない（provisional）: ログで照合してから進める（`settleProvisional`）。
+ * - サーバが拒否した（世代の不一致など）: 仮の記録を取り消す。取り消しを書くまで保存を残す（cancel の段階、N3）。
  * - 結果が分からない: 同じ op_id で再送し、それでも分からなければ保存した操作を残して利用者に伝える。
  * - 受理済み: ログの確定だけを再試行する。確定できなくても取り消さない（操作は保存して引き継ぐ）。
  */
 async function finishApproval(
   settings: ClientSettings,
-  op: PendingApproval,
+  saved: PendingApproval,
 ): Promise<ClientSession | undefined> {
+  let op = saved;
   savePending(settings, op);
+  if (op.stage === "cancel") return cancelRejected(settings, op);
+  if (op.stage === "provisional") {
+    op = await settleProvisional(settings, op);
+    savePending(settings, op);
+  }
   let row: ClientSession | undefined;
   if (op.stage === "http") {
     try {
       row = await startSession(settings, op);
     } catch (error) {
       if (error instanceof ApiFailure && !UNKNOWN_OUTCOME.has(error.code)) {
-        clearPending(settings, op.operationId);
-        await record(settings, { kind: "cancel_session", operationId: op.operationId }).catch(
-          () => null,
-        );
         // サーバがはっきり拒否した（同じ op_id ではもう受理されない）＝この操作は効かない。
-        throw new ApprovalStopped(error.code, error.status);
+        return cancelRejected(settings, op, error);
       }
       throw error;
     }
@@ -220,6 +235,8 @@ async function confirmApproval(settings: ClientSettings, op: PendingApproval): P
  * `shown`（画面に出した権限と接続の位置）を渡すと、仮の記録と確定のそれぞれの追記の直前に最新ログと照合し、
  * 変わっていれば（別の端末・タブの取り消しなど、サーバの世代には現れない変更）conflict で止める。
  * `recorded` には仮の記録を書いた操作を渡す（確定の結果があいまいなとき、保存の有無に依らず照合できる、M2a）。
+ * 仮の記録の追記の結果が分からないときは、ログで照合する（L-a、`recheck`）: あれば続け、無いと確かめたら
+ * `ApprovalNotRecorded`、照合できなければ provisional の段階で保存して `recorded` に渡し、その失敗を返す。
  */
 export async function approveClient(
   settings: ClientSettings,
@@ -230,35 +247,22 @@ export async function approveClient(
   shown?: ShownGrant,
   recorded?: (op: PendingApproval) => void,
 ): Promise<ClientSession | undefined> {
-  const operationId = opId();
-  const provisionalSeq = await append(
-    settings,
-    {
-      kind: "approve_session",
-      client,
-      operationId,
-      expectedGeneration,
-      effect: isV2(permissions) ? { kind, permissionsV2: permissions } : { kind, permissions },
-    },
-    shown === undefined
-      ? undefined
-      : (snapshot) =>
-          unchangedSince(snapshot, client, shown)
-            ? Promise.resolve(true)
-            : Promise.reject(new ApiFailure("conflict")),
-  );
   const op: PendingApproval = {
-    operationId,
+    operationId: opId(),
     client,
     expectedGeneration,
     kind,
     permissions,
     ...(shown === undefined ? {} : { shown }),
-    ...(provisionalSeq === undefined ? {} : { provisionalSeq }),
     stage: "http",
   };
-  recorded?.(op);
-  return finishApproval(settings, op);
+  const provisionalSeq = await writeProvisional(settings, op, recorded);
+  const written: PendingApproval = {
+    ...op,
+    ...(provisionalSeq === undefined ? {} : { provisionalSeq }),
+  };
+  recorded?.(written);
+  return finishApproval(settings, written);
 }
 
 /**

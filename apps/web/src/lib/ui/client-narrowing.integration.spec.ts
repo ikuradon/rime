@@ -822,6 +822,16 @@ test.skipIf(!available)(
 
 // ───── I3b-2t+（t189 L-a・L-c）: 追記があいまいに失敗したら、この操作の記録の有無をログで照合する ─────
 
+/** 実際に追記する（あとで応答だけを失う）。確定しなければ試験の前提が崩れている。 */
+async function appendedOrThrow(
+  log: ClientSettings["log"],
+  after: Parameters<ClientSettings["log"]["appendDecision"]>[0],
+  entry: Parameters<ClientSettings["log"]["appendDecision"]>[1],
+): Promise<void> {
+  const reply = await log.appendDecision(after, entry);
+  if (reply.result !== "appended") throw new Error(`expected appended, got ${reply.result}`);
+}
+
 /**
  * `kind` の追記の結果を、あいまいにする（appendDecision が unavailable を返す）。
  * - lost: 最初の一回だけ、サーバには届いて確定し、応答（と追記のあとの照合）を失う。
@@ -848,10 +858,8 @@ function ambiguousAppend(
         if (entry.kind !== kind || (mode !== "down" && failed.length > 0))
           return log.appendDecision(after, entry);
         failed.push(after.head.seq);
-        if (mode === "lost") {
-          const reply = await log.appendDecision(after, entry);
-          expect(reply.result).toBe("appended");
-        } else await between?.();
+        if (mode === "lost") await appendedOrThrow(log, after, entry);
+        else await between?.();
         return { result: "unavailable", reason: "transport" } as const;
       },
     },

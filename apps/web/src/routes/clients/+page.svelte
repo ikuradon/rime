@@ -20,6 +20,7 @@
   import { NO_META } from "../../lib/ui/client-meta.ts";
   import {
     NarrowedOnly,
+    RevokeUnsettled,
     revokeRange,
     revokeScope,
     saveGrant,
@@ -273,6 +274,31 @@
     };
   });
 
+  /** 操作の失敗を、検証できたことだけで伝える（L73）。 */
+  function showFailure(cause: unknown, logout: string | undefined): void {
+    // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
+    if (cause instanceof NarrowedOnly) {
+      // 取り消しは確定した。承認し直しが保留か、止まったかは、自分の操作の結果から決める（一覧は見ない）。
+      editing = undefined;
+      narrowings.set(cause.client, {
+        phase: cause.state,
+        narrowedAt: cause.narrowedAt,
+        ...(cause.op === undefined ? {} : { op: cause.op }),
+      });
+    } else if (cause instanceof RevokeUnsettled) {
+      // 1 段目の取り消しの結果をログで照合した（L-c）。検証できたことだけを言い、今の効力は一覧に任せる（L73）。
+      error =
+        cause.recorded === false
+          ? "この操作の取り消しは記録されていないと確かめました。この操作では、何も変わっていません。もう一度操作できます。"
+          : "この操作の取り消しが記録されたか、確かめられていません（未確定）。いまの許可は一覧で確かめ、必要なら許可し直してください。";
+    } else if (failureCode(cause) === "conflict") {
+      editing = undefined;
+      error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
+    } else if (logout === undefined) {
+      error = describeError(cause);
+    } else showLogoutFailure(cause);
+  }
+
   async function run(
     action: (current: ClientSettings) => Promise<void>,
     done: string,
@@ -300,21 +326,7 @@
       clearProgress(narrows);
     } catch (cause) {
       clearProgress(narrows);
-      // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
-      if (cause instanceof NarrowedOnly) {
-        // 取り消しは確定した。承認し直しが保留か、止まったかは、自分の操作の結果から決める（一覧は見ない）。
-        editing = undefined;
-        narrowings.set(cause.client, {
-          phase: cause.state,
-          narrowedAt: cause.narrowedAt,
-          ...(cause.op === undefined ? {} : { op: cause.op }),
-        });
-      } else if (failureCode(cause) === "conflict") {
-        editing = undefined;
-        error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
-      } else if (logout === undefined) {
-        error = describeError(cause);
-      } else showLogoutFailure(cause);
+      showFailure(cause, logout);
     } finally {
       if (logout === undefined) await continueApprovals(current);
       await readRows(current);
@@ -467,6 +479,11 @@
         {:else if phase === "stopped"}
           <p class="warning" role="alert">
             {name}この操作は、残す許可を承認し直さずに止まりました（別の操作と重なったなどの理由で止めたと確かめました）。
+          </p>
+        {:else if phase === "not_applied"}
+          <!-- 送る前に止まった、または送った仮の記録が無いとログで確かめた（L-a）。今の効力は言わない（L73）。 -->
+          <p class="warning" role="alert">
+            {name}この操作は、残す許可を承認し直さずに止まりました（この操作の承認し直しの記録が書かれていないことを確かめました）。
           </p>
         {:else}
           <p class="warning" role="alert">

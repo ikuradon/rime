@@ -74,7 +74,7 @@ vi.mock("../../lib/ui/client-permissions.ts", async (original) => ({
 const { ApprovalUnconfirmed } = await vi.importActual<typeof ClientReapproval>(
   "../../lib/ui/client-reapproval.ts",
 );
-const { NarrowedOnly } = await vi.importActual<typeof ClientPermissions>(
+const { NarrowedOnly, RevokeUnsettled } = await vi.importActual<typeof ClientPermissions>(
   "../../lib/ui/client-permissions.ts",
 );
 
@@ -1065,4 +1065,47 @@ test("L73: a pause verified before another tab's ON is not stated as the current
   expect(narrowingText()).toContain("この操作の承認し直しは未確定です");
   expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
   expect(screen.getByRole("button", { name: "承認し直しを続ける" })).toBeTruthy();
+});
+
+test("L-a: a re-approval whose provisional record is verified unwritten says only that this operation stopped, not that a conflict stopped it", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValueOnce([wideRow]).mockResolvedValue([emptiedRow]);
+  mocks.revokeRange.mockRejectedValueOnce(
+    new NarrowedOnly(new ApiFailure("conflict", 409), client, narrowedAt, "not_applied"),
+  );
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  await waitFor(() => {
+    expect(phase()).toBe("not_applied");
+  });
+  expect(narrowingText()).toContain("この操作は、残す許可を承認し直さずに止まりました");
+  expect(narrowingText()).toContain("この操作の承認し直しの記録が書かれていないことを確かめました");
+  // 照合で止めたとは言わない（検証したのは、この操作の記録が無いことだけ）。今の効力も言わない（L73）。
+  expect(narrowingText()).not.toMatch(/止めたと確かめました|重なった/u);
+  expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
+  expect(screen.queryByRole("button", { name: "承認し直しを続ける" })).toBeNull();
+});
+
+test("L-c: a first-step revoke verified unwritten says nothing changed; one that cannot be checked is unconfirmed, without claiming the current effect", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([wideRow]);
+  mocks.revokeRange.mockRejectedValueOnce(new RevokeUnsettled(client, false));
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  const absent = await screen.findByRole("alert");
+  expect(absent.textContent).toContain("この操作の取り消しは記録されていないと確かめました");
+  expect(absent.textContent).toContain("何も変わっていません");
+  expect(phase()).toBeUndefined();
+
+  mocks.revokeRange.mockRejectedValueOnce(new RevokeUnsettled(client, undefined));
+  await user.click(screen.getByRole("button", { name: "範囲をまとめて取り消す" }));
+  await waitFor(() => {
+    expect(screen.getByRole("alert").textContent).toContain("確かめられていません（未確定）");
+  });
+  const unknown = screen.getByRole("alert").textContent;
+  expect(unknown).not.toMatch(/何も変わって|取り消しました/u);
+  expect(unknown).not.toMatch(EFFECT_CLAIM);
+  expect(phase()).toBeUndefined();
 });

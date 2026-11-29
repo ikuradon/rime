@@ -1,3 +1,4 @@
+import type { ClientErrorCode } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import type { PermissionsV2 } from "../sync/types.ts";
 import { pendingStorage, type ClientSettings } from "./client-settings.ts";
@@ -19,8 +20,19 @@ export interface PendingApproval {
    * なく、この位置で確かめる（M2。確定でだけ、接続の位置がこの位置になる）。
    */
   provisionalSeq?: number;
-  /** http: StartSessionRequest の結果が未確定。confirm: サーバは受理済みで、ログの確定だけが残る。 */
-  stage: "http" | "confirm";
+  /**
+   * 仮の記録（approve_session）を送ったが、確定したかをログで確かめられなかった（L-a）ときの、送った時点の head の位置。
+   * この操作の仮の記録が確定し得るのは、この位置より後だけ（追記は送った時点の head に条件付き）。
+   */
+  sentAfter?: number;
+  /** サーバが StartSessionRequest をはっきり拒否したときの理由（cancel の段階で、停止として伝える、N3）。 */
+  rejected?: { code: ClientErrorCode; status?: number };
+  /**
+   * provisional: 仮の記録の追記の結果が分からない（再開で、ログの照合から決める）。
+   * http: StartSessionRequest の結果が未確定。confirm: サーバは受理済みで、ログの確定だけが残る。
+   * cancel: サーバがはっきり拒否した（この操作は効かない）。仮の記録の取り消し（cancel_session）だけが残る。
+   */
+  stage: "provisional" | "http" | "confirm" | "cancel";
 }
 
 // 操作 ID ごとに別のキーへ保存する。別のタブの操作を上書き・削除しない。

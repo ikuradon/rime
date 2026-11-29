@@ -1,10 +1,11 @@
+// oxlint-disable eslint/max-classes-per-file -- 2 段の縮小の、1 段目と 2 段目の結果の種類を、同じ操作の隣に置く
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import type { CryptoMethod, PermissionsV2 } from "../sync/types.ts";
-import { append, type ClientSettings } from "./client-settings.ts";
+import { append, AppendUnknown, recheck, type ClientSettings } from "./client-settings.ts";
 import type { PendingApproval } from "./client-pending.ts";
 import { approveClient, reapprovalOutcome, type ClientRow } from "./clients.ts";
-import type { ReapprovalState } from "./client-reapproval.ts";
+import { ApprovalNotRecorded, type ReapprovalState } from "./client-reapproval.ts";
 import { isV2, nothingLeft, reduces, unchangedSince, withKindV2 } from "./kind-grants.ts";
 
 /*
@@ -49,6 +50,21 @@ export class NarrowedOnly extends Error {
   }
 }
 
+/**
+ * 2 段の縮小の 1 段目（restrict revoke）を送ったが、結果が分からなかった（L-c）。ログで照合した結果:
+ * `recorded: false` は、この操作の取り消しは書かれていない（この操作は何も変えていない）と確かめた。
+ * `recorded: undefined` は、確かめられない（未確定。許可の今の効力は一覧で見る）。
+ * 書かれていたと確かめたときは、これを投げずに承認し直しへ進む（自分の revoke の確定位置を基準に）。
+ */
+export class RevokeUnsettled extends Error {
+  constructor(
+    readonly client: string,
+    readonly recorded: false | undefined,
+  ) {
+    super("revoke outcome unsettled");
+  }
+}
+
 /** 2 段の縮小の結果（自分の記録から）。revoked: 残す許可が無く、取り消しだけ。reapproved: 残す許可を確定した。 */
 export type NarrowResult = "revoked" | "reapproved";
 
@@ -57,25 +73,46 @@ function shownOf(row: Row): Permissions | PermissionsV2 {
 }
 
 /**
+ * 2 段の縮小の 1 段目: 画面に出した権限・接続のままなら restrict の revoke を書き、その確定位置を返す。
+ * 送ったが結果が分からなければ、ログで照合する（L-c）: 書かれていればその位置、そうでなければ `RevokeUnsettled`。
+ */
+async function revokeFirst(settings: ClientSettings, row: Row): Promise<number> {
+  const shown = { permissions: shownOf(row), connectionSeq: row.connectionSeq };
+  const revoke = {
+    kind: "restrict",
+    client: row.client,
+    effect: { kind: "revoke" },
+    operationId: opId(),
+  } as const;
+  let narrowedAt: number | undefined;
+  try {
+    narrowedAt = await append(settings, revoke, (snapshot) =>
+      unchangedSince(snapshot, row.client, shown)
+        ? Promise.resolve(true)
+        : Promise.reject(new ApiFailure("conflict")),
+    );
+  } catch (error) {
+    if (!(error instanceof AppendUnknown)) throw error;
+    const checked = await recheck(settings, error, revoke);
+    if (checked?.recorded !== true) throw new RevokeUnsettled(row.client, checked?.recorded);
+    narrowedAt = checked.seq;
+  }
+  if (narrowedAt === undefined) throw new ApiFailure("conflict");
+  return narrowedAt;
+}
+
+/**
  * 合計の許可が減る変更を保存する。1) 画面に出した権限・接続のままなら restrict の revoke を書く（狭める位置が進む）。
  * 2) 残す許可があれば、取り消したあとの状態（空）と自分の revoke の確定位置を基準に、reauthorize で承認し直す。
  * 2 が終わらなければ `NarrowedOnly`（安全側: 許可は取り消したまま。保留があれば再開できる）。
+ * 1 の結果が分からなければ、ログで照合する（L-c）: 書かれていれば 2 へ進み、そうでなければ `RevokeUnsettled`。
  */
 export async function narrowTo(
   settings: ClientSettings,
   row: Row,
   next: Permissions | PermissionsV2,
 ): Promise<NarrowResult> {
-  const shown = { permissions: shownOf(row), connectionSeq: row.connectionSeq };
-  const narrowedAt = await append(
-    settings,
-    { kind: "restrict", client: row.client, effect: { kind: "revoke" }, operationId: opId() },
-    (snapshot) =>
-      unchangedSince(snapshot, row.client, shown)
-        ? Promise.resolve(true)
-        : Promise.reject(new ApiFailure("conflict")),
-  );
-  if (narrowedAt === undefined) throw new ApiFailure("conflict");
+  const narrowedAt = await revokeFirst(settings, row);
   if (nothingLeft(next)) return "revoked";
   const empty = isV2(next) ? { signKinds: [], crypto: [] } : { methods: [], kinds: [] };
   let op: PendingApproval | undefined;
@@ -94,8 +131,19 @@ export async function narrowTo(
       },
     );
   } catch (error) {
-    // 仮の記録を書く前に止まった: この操作の operationId はどこにも渡っていないので、誰も確定できない。
-    if (op === undefined) throw new NarrowedOnly(error, row.client, narrowedAt, "stopped");
+    // 仮の記録が書かれていない: この操作の operationId はどこにも渡っていないので、誰も確定できない。
+    // 照合で止めた（conflict）なら stopped。送る前に止まった・送ったが無いとログで確かめた（L-a）なら not_applied。
+    if (op === undefined)
+      throw new NarrowedOnly(
+        error,
+        row.client,
+        narrowedAt,
+        error instanceof ApiFailure &&
+          error.code === "conflict" &&
+          !(error instanceof ApprovalNotRecorded)
+          ? "stopped"
+          : "not_applied",
+      );
     // 手元の操作で、この操作の結果を確かめる（保存の有無は根拠にしない、M2a）。
     const state = await reapprovalOutcome(settings, op, error);
     if (state === "reapproved") return "reapproved";
