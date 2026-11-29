@@ -1,6 +1,7 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function, vitest/no-conditional-in-test, vitest/no-conditional-expect -- each case asserts its own fault boundary
 import { createHash } from "node:crypto";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
+import { setTimeout as delay } from "node:timers/promises";
 import { v2 as nip44 } from "nostr-tools/nip44";
 import type { AppendSyncReply, ClientSessionList, OutboundJob } from "../../api-types/src/index.ts";
 import { createNostrConnectURI } from "nostr-tools/nip46";
@@ -627,6 +628,8 @@ test.skipIf(!e2eEnabled)(
     scenario(async (fixture, a, b, accountId) => {
       const sourceA = await source(fixture, a, accountId, "success");
       const { signer, api, log, signerKey } = sourceA;
+      // The intake service refreshes its signer watches on a one-second tick.
+      await delay(1100);
       const target = new URL(await signer.createBunkerUri());
       const secret = target.searchParams.get("secret");
       assert(secret !== null, "bunker setup returned its one-use code");
