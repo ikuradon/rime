@@ -1,19 +1,31 @@
+// oxlint-disable import/max-dependencies -- Exercise the receiver, signed send hook, Writer, clock sync and UI together.
 import { locks } from "node:worker_threads";
+import { API_VERSION } from "@rime/api-types";
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeAll, expect, test, vi } from "vite-plus/test";
 import type { DeviceKey, SasMessage } from "../../account/wasm.ts";
 import { relayBody } from "../../pairing/relay.ts";
 import { freshFactory, tab } from "../../storage/test-support.ts";
-import type { recordSasPublishing } from "../../storage/index.ts";
+import type * as Storage from "../../storage/index.ts";
 import type { SasUi } from "../sas-flow.ts";
 import { attemptOverrides, key, puts, quick, runRecipient, shown, sid } from "./session-support.ts";
 import SasSession from "./SasSession.svelte";
 
-const recordPublishing = vi.hoisted(() => vi.fn<typeof recordSasPublishing>());
-vi.mock("../../storage/index.ts", async (original) => ({
-  ...(await original()),
-  recordSasPublishing: recordPublishing,
-}));
+const recordPublishing = vi.hoisted(() => vi.fn<typeof Storage.recordSasPublishing>());
+/** Once set, the registration check before each request throws as a failed IndexedDB read. */
+const registrationRead = vi.hoisted(() => ({ fails: false }));
+vi.mock("../../storage/index.ts", async (original) => {
+  const actual = await original<typeof Storage>();
+  return {
+    ...actual,
+    recordSasPublishing: recordPublishing,
+    checkRegistration: (writer: Parameters<typeof actual.checkRegistration>[0]) => {
+      if (registrationRead.fails)
+        return Promise.reject(new DOMException("fixture read failed", "UnknownError"));
+      return actual.checkRegistration(writer);
+    },
+  };
+});
 
 beforeAll(() => {
   Object.defineProperty(navigator, "locks", { configurable: true, value: locks });
@@ -23,6 +35,7 @@ afterEach(() => {
   recordPublishing.mockReset();
   vi.restoreAllMocks();
   attemptOverrides.current = {};
+  registrationRead.fails = false;
 });
 
 /** Signs the first request; every later signature fails. */
@@ -129,3 +142,36 @@ test.each([
   },
   10_000,
 );
+
+/**
+ * The signed PUT is unauthorized and the clock sync it starts succeeds. Every check after that
+ * answer fails, so the re-sent PUT stops before it is signed.
+ */
+function clockSyncedThenReadFails(input: RequestInfo | URL): Promise<Response> {
+  if (!target(input).endsWith("/v1/server"))
+    return Promise.resolve(Response.json({ error: { code: "unauthorized" } }, { status: 401 }));
+  registrationRead.fails = true;
+  return Promise.resolve(
+    Response.json({
+      api_version: API_VERSION,
+      server_time: Math.floor(Date.now() / 1000),
+      server_version: "fixture",
+      vapid_public_key: "fixture",
+      relay_url: "wss://relay.example",
+      registration: "open",
+    }),
+  );
+}
+
+test("a check that fails after a successful clock sync is not shown as the sync failing", async () => {
+  const transport = vi.fn<typeof fetch>().mockImplementation(clockSyncedThenReadFails);
+  const text = await shown(transport, { sleep: quick });
+  expect(recordPublishing).toHaveBeenCalledTimes(1);
+  expect(puts(transport)).toBe(1);
+  expect(
+    transport.mock.calls.filter(([input]) => target(input).endsWith("/v1/server")),
+  ).toHaveLength(1);
+  expect(transport).toHaveBeenCalledTimes(2);
+  expect(text).toContain("完了できませんでした");
+  expect(text).not.toMatch(/時刻合わせ|受け渡しが終わりました|中継に受け付けられません|途中の値/u);
+}, 10_000);
