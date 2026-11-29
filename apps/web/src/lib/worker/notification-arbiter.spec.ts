@@ -1,9 +1,12 @@
+/* oxlint-disable eslint/max-lines, eslint/max-lines-per-function -- share the virtual OS, fixtures and grid */
 import { expect, test } from "vite-plus/test";
 import {
   NotificationArbiter,
+  observeNoticeOverlap,
   type Candidate,
   type Effect,
   type Event,
+  type NoticeOverlap,
   type Request,
   type Slot,
 } from "./notification-arbiter";
@@ -14,39 +17,35 @@ const reject = (delay = 0): Reply => ({ result: "rejected", delay });
 
 interface Individual extends Candidate {
   delay: number;
+  preparationDelays?: readonly number[];
   abandon?: "unknown" | "unsafe" | "blocked";
 }
 
 interface Input {
   at: number;
-  push?: number;
+  push?: number | undefined;
   event: Event;
 }
 
 interface Visible {
   slot: Slot | "legacy";
   id: string;
-  push?: string;
+  push?: string | undefined;
   job: string;
-}
-
-interface Overlap {
-  ids: string[];
-  pushes: string[];
-  start: number;
-  end?: number;
-  legacy: boolean;
 }
 
 interface Script {
   inputs: readonly Input[];
   outcomes: Readonly<Record<Slot, readonly Reply[]>>;
   candidates?: readonly Individual[];
-  closeDelay?: number;
+  closeDelay?: number | undefined;
   reservation?: "stored" | "rejected" | "timeout";
   seed?: readonly Visible[];
   starts?: readonly number[];
+  generations?: readonly number[];
+  secondOutcomes?: Script["outcomes"];
   wakes?: readonly { at: number; action: "approval" | "close"; job?: string }[];
+  staleClose?: { at: number; slot: Slot; generation: number };
   horizon?: number;
 }
 
@@ -68,7 +67,8 @@ const fallback = (at: number, preparing: boolean): Input =>
 interface Task {
   at: number;
   run: () => void;
-  timer?: number;
+  timer?: number | undefined;
+  passive?: boolean | undefined;
 }
 
 // A callback is queued only after its cause. Sorting by virtual time and
@@ -78,10 +78,13 @@ function simulate(script: Script, choices: readonly number[] = []) {
   let max = 0;
   let maxWithoutException = 0;
   let exception = false;
+  let invalidIncrease = false;
   const work: Task[] = [];
   const initial = (script.seed ?? []).filter((v) => v.job === "job").length;
   const visible = [...(script.seed ?? [])];
-  const overlaps: Overlap[] = [];
+  const overlaps: NoticeOverlap[] = [];
+  let active: NoticeOverlap | undefined;
+  const observed: { at: number; ids: string[] }[] = [];
   const waits: { push: string; at: number; count: number; status: string }[] = [];
   const trace: { push: number; at: number; effect: Effect }[] = [];
   const arbiters = (script.starts ?? [0]).map(
@@ -89,28 +92,20 @@ function simulate(script: Script, choices: readonly number[] = []) {
   );
   const ties: number[] = [];
   const maxOwn = arbiters.map(() => 0);
+  const preparations = new Map<string, number>();
 
   function observe() {
     const ownJob = visible.filter((v) => v.job === "job");
+    if (ownJob.length > Math.max(initial, exception ? 3 : 2)) invalidIncrease = true;
     max = Math.max(max, ownJob.length);
     if (!exception) maxWithoutException = Math.max(maxWithoutException, ownJob.length);
     for (const [i, arbiter] of arbiters.entries()) {
       maxOwn[i] = Math.max(maxOwn[i] ?? 0, visible.filter((v) => v.push === arbiter.push).length);
     }
-    const ids = ownJob.map((v) => v.id).sort();
-    const previous = overlaps.at(-1);
-    if (previous && previous.end === undefined) {
-      if (ids.join() === previous.ids.join()) return;
-      previous.end = now;
-    }
-    if (ids.length >= 2) {
-      overlaps.push({
-        ids,
-        start: now,
-        legacy: ownJob.some((v) => v.slot === "legacy"),
-        pushes: ownJob.flatMap((v) => (v.push === undefined ? [] : [v.push])),
-      });
-    }
+    observed.push({ at: now, ids: ownJob.map((v) => v.id) });
+    const transition = observeNoticeOverlap(active, now, ownJob);
+    active = transition.active;
+    overlaps.push(...transition.records);
   }
 
   function show(instance: Visible) {
@@ -128,8 +123,8 @@ function simulate(script: Script, choices: readonly number[] = []) {
     observe();
   }
 
-  function schedule(at: number, run: () => void, timer?: number) {
-    work.push({ at, run, timer });
+  function schedule(at: number, run: () => void, timer?: number, passive?: boolean) {
+    work.push({ at, run, timer, passive });
   }
 
   function send(push: number, event: Event) {
@@ -141,7 +136,9 @@ function simulate(script: Script, choices: readonly number[] = []) {
         case "show": {
           const request = effect.request;
           const attempt = arbiter.requests.filter((r) => r.slot === request.slot).length;
-          const reply = script.outcomes[request.slot][attempt - 1] ?? "pending";
+          const outcomes =
+            push === 1 ? (script.secondOutcomes ?? script.outcomes) : script.outcomes;
+          const reply = outcomes[request.slot][attempt - 1] ?? "pending";
           if (reply === "pending") break;
           schedule(now + reply.delay, () => {
             if (reply.result === "shown")
@@ -153,22 +150,44 @@ function simulate(script: Script, choices: readonly number[] = []) {
         case "prepare": {
           const item = script.candidates?.find((c) => c.id === effect.candidate.id);
           if (item) {
-            schedule(now + item.delay, () =>
+            const key = `${push}:${item.id}`;
+            const number = preparations.get(key) ?? 0;
+            preparations.set(key, number + 1);
+            schedule(now + (item.preparationDelays?.[number] ?? item.delay), () => {
+              const generation = script.generations?.[push] ?? 0;
+              const pending = arbiters.some(
+                (peer, index) =>
+                  index !== push &&
+                  (script.generations?.[index] ?? 0) === generation &&
+                  peer.requests.some(
+                    (r) =>
+                      r.slot === "T" && r.result === "pending" && r.candidate?.kind !== item.kind,
+                  ),
+              );
               send(
                 push,
-                item.abandon
-                  ? { type: "abandon", generation: effect.generation, reason: item.abandon }
+                item.abandon || pending
+                  ? {
+                      type: "abandon",
+                      generation: effect.generation,
+                      reason: item.abandon ?? "blocked",
+                    }
                   : { type: "prepared", generation: effect.generation },
-              ),
-            );
+              );
+            });
           }
           break;
         }
         case "reserve": {
           const result = script.reservation ?? "stored";
-          schedule(result === "timeout" ? effect.by : now, () => {
-            send(push, { type: "reservation", id: effect.request.id, result });
-          });
+          schedule(
+            result === "timeout" ? effect.by : now,
+            () => {
+              send(push, { type: "reservation", id: effect.request.id, result });
+            },
+            undefined,
+            true,
+          );
           break;
         }
         case "wait-over":
@@ -183,23 +202,39 @@ function simulate(script: Script, choices: readonly number[] = []) {
           const old = work.findIndex((task) => task.timer === push);
           if (old !== -1) work.splice(old, 1);
           if (effect.at !== undefined)
-            schedule(effect.at, () => send(push, { type: "timer" }), push);
+            schedule(
+              effect.at,
+              () => {
+                send(push, { type: "timer" });
+              },
+              push,
+            );
           break;
         }
         case "close-legacy": {
           const delay = script.closeDelay;
-          const target = visible.find((v) => v.slot === "legacy" && v.job === "job");
+          const targets = visible.filter((v) => v.slot === "legacy" && v.job === "job");
           if (delay !== undefined && now + delay < effect.by) {
             schedule(now + delay, () => {
-              if (target) close(target.id);
-              const count = visible.filter((v) => v.job === "job").length;
-              send(push, { type: "migration-close", cleared: count < 2 });
+              for (const target of targets) close(target.id);
+              const sameJob = visible.filter((v) => v.job === "job");
+              const cleared =
+                sameJob.length < 2 ||
+                sameJob.some((v) => v.slot === "U") ||
+                sameJob.every((v) => v.slot !== "legacy");
+              send(push, { type: "migration-close", cleared });
             });
           }
           break;
         }
         case "legacy-exception":
           exception = true;
+          break;
+        case "discard":
+        case "r2d-late":
+        case "release":
+        case "reservation":
+        case "shown":
           break;
       }
     }
@@ -208,13 +243,18 @@ function simulate(script: Script, choices: readonly number[] = []) {
   observe();
   for (const [push, arbiter] of arbiters.entries()) {
     schedule(arbiter.startedAt, () => {
+      const count = visible.filter((v) => v.job === "job").length;
       const wouldAddThird =
-        visible.filter((v) => v.job === "job").length >= 2 &&
-        visible.some((v) => v.slot === "legacy" && v.job === "job");
-      send(push, { type: "migration", wouldAddThird });
+        count >= 2 &&
+        visible.some((v) => v.slot === "legacy" && v.job === "job") &&
+        !visible.some((v) => v.slot === "U");
+      send(push, { type: "migration", wouldAddThird, inheritedExcess: count >= 3 });
     });
   }
-  for (const { at, push = 0, event } of script.inputs) schedule(at, () => send(push, event));
+  for (const { at, push = 0, event } of script.inputs)
+    schedule(at, () => {
+      send(push, event);
+    });
   for (const wake of script.wakes ?? []) {
     schedule(wake.at, () => {
       const job = wake.job ?? "job";
@@ -226,18 +266,37 @@ function simulate(script: Script, choices: readonly number[] = []) {
       }
     });
   }
+  if (script.staleClose) {
+    const { at, slot, generation } = script.staleClose;
+    schedule(at, () => {
+      const unresolved = arbiters.some(
+        (arbiter, index) =>
+          (script.generations?.[index] ?? 0) === generation &&
+          arbiter.requests.some((r) => r.slot === slot && r.result === "pending"),
+      );
+      if (unresolved) return;
+      const current = visible.find((v) => v.slot === slot && v.job === "job");
+      if (current) close(current.id);
+    });
+  }
 
   for (;;) {
     const at = Math.min(...work.map((task) => task.at));
     if (at > (script.horizon ?? 3000)) break;
     now = at;
-    const indices = work.flatMap((task, index) => (task.at === now ? [index] : []));
+    const passive = work.findIndex((task) => task.at === at && task.passive === true);
+    // Reservation results only emit a record, so their order commutes with
+    // arbitration and visibility. Run one canonical order for those events.
+    const indices =
+      passive === -1 ? work.flatMap((task, index) => (task.at === at ? [index] : [])) : [passive];
     const choice = indices.length > 1 ? (choices[ties.push(indices.length) - 1] ?? 0) : 0;
     const [task] = work.splice(indices[choice] ?? -1, 1);
     if (!task) throw new Error("missing scheduled event");
     task.run();
   }
   return {
+    invalidIncrease,
+    observed,
     max,
     maxWithoutException,
     initial,
@@ -278,15 +337,752 @@ test("t213-4 migration: bounded close must precede a show that would make three"
 
 test("t213-4 late T: lend at 2290, issue at 2330, and still try U #2 before D", () => {
   const run = simulate(lateRetry);
-  expect(run.trace).toContainEqual({
-    push: 0,
-    at: 2290,
-    effect: expect.objectContaining({ type: "prepare" }),
-  });
+  const leases = run.trace.filter(({ effect }) => effect.type === "prepare");
+  expect(leases.map(({ push, at }) => [push, at])).toEqual([[0, 2290]]);
   expect(describeRequests(run.requests).slice(0, 2)).toEqual([
     ["0:T:1", 2330, "pending"],
     ["0:U:1", 1850, "rejected"],
   ]);
   expect(run.waits[0]).toMatchObject({ count: 1, status: "shown" });
   expect(run.requests.find((r) => r.id === "0:U:2")?.at).toBeLessThan(2500);
+});
+
+const general: Individual = { id: "general", kind: "general", preparation: 700, delay: 0 };
+const automatic: Individual = {
+  ...approval(0, "automatic"),
+  kind: "automatic",
+  eligibleAfterCommon: true,
+};
+const cRetry: Individual = { ...approval(40), preparationDelays: [350, 40] };
+const w1: Individual = { ...general, delay: 120 + 120 + 160 };
+const w2: Individual = { ...general, delay: 50 };
+const success = { T: [shown()], U: [shown()] };
+const rejectAll = [reject(), reject(), reject()];
+const latePrepared = { ...lateRetry, outcomes: { ...lateRetry.outcomes, T: [shown()] } };
+
+interface Regression {
+  name: string;
+  script: Script;
+  requests?: readonly [string, number][];
+  late?: boolean;
+}
+
+const regressions: readonly Regression[] = [
+  {
+    name: "Z1",
+    script: {
+      inputs: [candidate(240, general)],
+      candidates: [general],
+      outcomes: { T: [reject(840)], U: [shown()] },
+    },
+    requests: [
+      ["0:T:1", 240],
+      ["0:U:1", 840],
+    ],
+  },
+  {
+    name: "Z2",
+    script: {
+      inputs: [candidate(240, general)],
+      candidates: [general],
+      outcomes: { T: [reject(1260), reject(), reject()], U: [shown()] },
+    },
+    requests: [
+      ["0:T:1", 240],
+      ["0:U:1", 840],
+    ],
+  },
+  {
+    name: "Z3",
+    script: {
+      inputs: [common(1500), candidate(1800, automatic)],
+      candidates: [automatic],
+      outcomes: { T: [shown()], U: [reject(400), reject(), reject()] },
+    },
+    requests: [
+      ["0:U:1", 1500],
+      ["0:T:1", 1900],
+    ],
+  },
+  {
+    name: "W1 / inside lease (120 + 120 + 160)",
+    script: {
+      inputs: [fallback(0, true), candidate(0, w1)],
+      candidates: [w1],
+      seed: [oldT],
+      outcomes: { T: [shown()], U: [shown(150)] },
+    },
+    requests: [["0:T:1", 400]],
+  },
+  {
+    name: "W1 / outside lease",
+    script: {
+      inputs: [fallback(0, true), candidate(400, w1)],
+      candidates: [w1],
+      seed: [oldT],
+      outcomes: { T: [shown()], U: [shown(150)] },
+    },
+    requests: [["0:U:1", 350]],
+  },
+  {
+    name: "W2 / before lease",
+    script: {
+      inputs: [fallback(0, true), candidate(351, w2)],
+      candidates: [w2],
+      seed: [oldT],
+      outcomes: { T: [shown()], U: [shown(150)] },
+    },
+    requests: [["0:U:1", 350]],
+  },
+  {
+    name: "W2 / inside lease",
+    script: {
+      inputs: [fallback(0, true), candidate(349, w2)],
+      candidates: [w2],
+      seed: [oldT],
+      outcomes: { T: [shown()], U: [shown(150)] },
+    },
+    requests: [["0:T:1", 399]],
+  },
+  ...[2150, 2310].map((at) => ({
+    name: `A / ${at}`,
+    script: {
+      inputs: [common(1500), candidate(at, automatic)],
+      candidates: [automatic],
+      outcomes: { T: [shown()], U: [reject(1100), reject(), reject()] },
+    },
+  })),
+  {
+    name: "B",
+    script: {
+      inputs: [candidate(1500, general)],
+      candidates: [general],
+      outcomes: { T: [reject(1010), reject(), reject()], U: [reject(), shown()] },
+    },
+    requests: [
+      ["0:T:1", 1500],
+      ["0:U:1", 2100],
+      ["0:U:2", 2100],
+    ],
+  },
+  {
+    name: "C / fresh lease after U exhaustion",
+    script: {
+      inputs: [common(1500), candidate(1900, cRetry)],
+      candidates: [cRetry],
+      outcomes: { T: [shown()], U: rejectAll },
+    },
+    requests: [
+      ["0:U:1", 1500],
+      ["0:U:2", 1500],
+      ["0:U:3", 1500],
+      ["0:T:1", 2290],
+    ],
+  },
+  {
+    name: "H2 / general must settle before a final show",
+    script: {
+      inputs: [candidate(900, general), candidate(1100, automatic)],
+      candidates: [general, automatic],
+      outcomes: { T: [shown(300), shown()], U: [shown()] },
+    },
+    requests: [
+      ["0:T:1", 900],
+      ["0:T:2", 1200],
+    ],
+  },
+  {
+    name: "H3 / one generation, two pushes",
+    script: {
+      inputs: [
+        candidate(900, general),
+        input(1050, { type: "candidate", candidate: automatic }, 1),
+      ],
+      candidates: [general, automatic],
+      starts: [0, 1000],
+      generations: [0, 0],
+      outcomes: { T: [shown(500)], U: [shown()] },
+    },
+    requests: [
+      ["0:T:1", 900],
+      ["1:U:1", 1050],
+    ],
+  },
+  ...(["rejected", "timeout"] as const).map((reservation) => ({
+    name: `t213-2 / reservation ${reservation}`,
+    script: { inputs: [common(1500)], reservation, outcomes: success },
+  })),
+  {
+    name: "t213-2 / U bypasses blocked T queue",
+    script: {
+      inputs: [input(1499, { type: "blocked", value: true }), common(1500)],
+      outcomes: success,
+    },
+    requests: [["0:U:1", 1499]],
+  },
+  {
+    name: "t213-2 / 2310 + 40",
+    script: {
+      inputs: [fallback(1500, true), candidate(2310, lateApproval)],
+      candidates: [lateApproval],
+      outcomes: { T: [shown()], U: ["pending"] },
+    },
+    requests: [
+      ["0:U:1", 1850],
+      ["0:T:1", 2350],
+    ],
+  },
+  {
+    name: "t213-2 / revoke pending lease when U succeeds",
+    script: {
+      inputs: [fallback(1500, true), candidate(2310, lateApproval)],
+      candidates: [lateApproval],
+      outcomes: { T: [shown()], U: [shown(475)] },
+    },
+    requests: [["0:U:1", 1850]],
+  },
+  {
+    name: "t213-2 / 2510 candidate, 2520 rejection",
+    script: {
+      inputs: [fallback(1500, true), candidate(2510, lateApproval)],
+      candidates: [lateApproval],
+      outcomes: { T: [shown()], U: [reject(670)] },
+    },
+    late: true,
+    requests: [
+      ["0:U:1", 1850],
+      ["0:T:1", 2560],
+    ],
+  },
+  {
+    name: "t213-3 / 2330 successful T, U #2 remains unused",
+    script: latePrepared,
+    requests: [
+      ["0:U:1", 1850],
+      ["0:T:1", 2330],
+    ],
+  },
+  {
+    name: "t213-4 / 2330 pending T",
+    script: lateRetry,
+    requests: [
+      ["0:U:1", 1850],
+      ["0:T:1", 2330],
+      ["0:U:2", 2331],
+    ],
+  },
+  { name: "t213-4 / migration close completes", script: migration, requests: [["0:U:1", 1950]] },
+  {
+    name: "L85 / migration close times out",
+    script: { ...migration, closeDelay: undefined },
+    requests: [["0:U:1", 2100]],
+  },
+  {
+    name: "L85 / inherited excess, recover before U",
+    script: {
+      ...migration,
+      seed: [
+        oldT,
+        legacy,
+        { ...legacy, id: "old-temporary-2" },
+        { ...legacy, id: "old-temporary-3" },
+      ],
+    },
+    requests: [["0:U:1", 1950]],
+  },
+  {
+    name: "D7 / tick followed by cleanup wake",
+    script: {
+      inputs: [common(1500)],
+      wakes: [
+        { at: 1501, action: "approval" },
+        { at: 32501, action: "close" },
+      ],
+      horizon: 32501,
+      outcomes: success,
+    },
+  },
+  {
+    name: "D7 / later wake followed by cleanup",
+    script: {
+      inputs: [common(1500)],
+      wakes: [
+        { at: 30000, action: "approval" },
+        { at: 33000, action: "close" },
+      ],
+      horizon: 33000,
+      outcomes: success,
+    },
+  },
+];
+
+// oxlint-disable-next-line vitest/no-conditional-in-test, vitest/no-conditional-expect -- checks are selected by the fixed script
+/* oxlint-disable vitest/no-conditional-in-test, vitest/no-conditional-expect -- per-script assertions */
+test.each(regressions)("$name", ({ name, script, requests, late }) => {
+  const run = simulate(script);
+  expect(run.invalidIncrease).toBe(false);
+  expect(
+    run.requests
+      .map(({ id, at }) => [id, at])
+      .toSorted((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+  ).toEqual(
+    requests
+      ? [...requests].toSorted((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+      : expect.arrayContaining([
+          [
+            name.startsWith("A /") ? "0:T:1" : "0:U:1",
+            name.startsWith("A /") ? script.inputs[1]?.at : 1500,
+          ],
+        ]),
+  );
+  if (late === true)
+    expect(run.trace.some(({ effect }) => effect.type === "shown" && effect.late)).toBe(true);
+  else expect(run.waits.every((wait) => wait.count >= 1)).toBe(true);
+  if (name.startsWith("W")) expect(run.maxOwn).toEqual([1]);
+  if (name.startsWith("D7")) {
+    expect(run.overlaps.at(-1)).toMatchObject({
+      code: "notice-overlap",
+      start: script.wakes?.[0]?.at,
+      end: script.wakes?.[1]?.at,
+    });
+  }
+  if (name.includes("times out")) expect(run.max).toBe(3);
+  if (name.startsWith("C ")) {
+    expect(run.trace.filter(({ effect }) => effect.type === "prepare").map(({ at }) => at)).toEqual(
+      [1900, 2250],
+    );
+    expect(run.trace.filter(({ effect }) => effect.type === "release")).toHaveLength(1);
+  }
+});
+
+/* oxlint-enable vitest/no-conditional-in-test, vitest/no-conditional-expect */
+function* allOrders(
+  script: Script,
+  choices: readonly number[] = [],
+): Generator<ReturnType<typeof simulate>> {
+  const run = simulate(script, choices);
+  const next = run.ties[choices.length];
+  if (next === undefined) {
+    yield run;
+    return;
+  }
+  for (let option = 0; option < next; option++) {
+    yield* allOrders(script, [...choices, option]);
+  }
+}
+
+function diagnose(run: ReturnType<typeof simulate>) {
+  // Compare the reducer's output to the observations from the fake OS. A
+  // changed pair is still one continuous episode until the count is <= 1.
+  let episode: { start: number; ids: Set<string> } | undefined;
+  for (const { at, ids } of run.observed) {
+    if (ids.length >= 2) {
+      episode ??= { start: at, ids: new Set() };
+      for (const id of ids) episode.ids.add(id);
+    } else if (episode) {
+      const { start, ids: members } = episode;
+      const record = run.overlaps.find(
+        (entry) =>
+          entry.start === start &&
+          entry.end === at &&
+          [...members].every((id) => entry.instances.some((item) => item.id === id)),
+      );
+      if (!record) return false;
+      if (
+        record.instances.some(
+          (item) => item.push !== undefined && !run.waits.some((wait) => wait.push === item.push),
+        )
+      ) {
+        return false;
+      }
+      episode = undefined;
+    }
+  }
+  return (
+    !episode ||
+    run.overlaps.some(
+      (entry) =>
+        entry.start === episode?.start &&
+        entry.end === undefined &&
+        [...(episode?.ids ?? [])].every((id) => entry.instances.some((item) => item.id === id)),
+    )
+  );
+}
+
+// Independent of the arbiter's state and timer flags. The next scripted
+// attempt is an opportunity only after all earlier attempts were rejected.
+// A success in the script cannot excuse a zero just because A7 closed D.
+function missingSuccess(
+  script: Script,
+  run: ReturnType<typeof simulate>,
+  push: string,
+  by: number,
+): Slot | null {
+  const startsAt = script.starts?.[Number(push)] ?? 0;
+  const inputs = script.inputs.filter((entry) => String(entry.push ?? 0) === push);
+  const outcomes = push === "1" ? (script.secondOutcomes ?? script.outcomes) : script.outcomes;
+  for (const slot of ["U", "T"] as const) {
+    const attempts = run.requests.filter((r) => r.slot === slot && r.push === push);
+    if (attempts.some((r) => r.result !== "rejected")) continue;
+    const next = outcomes[slot][attempts.length];
+    if (next === undefined || next === "pending" || next.result !== "shown") continue;
+    const rejectedAt = attempts.reduce((last, r, index) => {
+      const reply = outcomes[slot][index];
+      return reply !== undefined && reply !== "pending" ? Math.max(last, r.at + reply.delay) : last;
+    }, startsAt);
+    if (slot === "U") {
+      const explicit = inputs.find(({ event }) => event.type === "common");
+      const fallbackInput = inputs.find(({ event }) => event.type === "fallback");
+      const available = explicit?.at ?? (fallbackInput ? fallbackInput.at + 350 : startsAt + 1850);
+      if (Math.max(rejectedAt, available) + next.delay < by) return "U";
+    } else {
+      const arrival = inputs.find(({ event }) => event.type === "candidate");
+      if (arrival?.event.type !== "candidate") continue;
+      const target = arrival.event.candidate.id;
+      const item = script.candidates?.find(({ id }) => id === target);
+      if (
+        !item ||
+        item.abandon ||
+        inputs.some(
+          ({ event }) =>
+            event.type === "blocked" || event.type === "foreground" || event.type === "invalid",
+        )
+      )
+        continue;
+      const u = run.requests.findLast((r) => r.slot === "U" && r.push === push);
+      const uAttempts = run.requests.filter((r) => r.slot === "U" && r.push === push).length;
+      const uReply = outcomes.U[uAttempts - 1];
+      const inFlight =
+        u !== undefined &&
+        (u.result === "pending" ||
+          (uReply !== undefined && uReply !== "pending" && u.at + uReply.delay >= by));
+      const alternativeAt = inFlight
+        ? Math.min(u.at + 600, Math.max(u.at + 200, by - 200))
+        : startsAt;
+      if (Math.max(rejectedAt, arrival.at, alternativeAt) + item.delay + next.delay < by)
+        return "T";
+    }
+  }
+  return null;
+}
+
+const edges = [350, 600, 700, 1500, 1850, 2100, 2300, 2500];
+const times = [
+  ...new Set([
+    ...Array.from({ length: 61 }, (_, index) => index * 50),
+    ...edges.flatMap((edge) => [edge - 1, edge, edge + 1]),
+  ]),
+].toSorted((a, b) => a - b);
+
+function* timingGrid(): Generator<Script> {
+  for (const at of times) {
+    const item = approval(0);
+    yield {
+      inputs: [fallback(1500, true), candidate(at, item)],
+      candidates: [item],
+      outcomes: { T: [shown()], U: ["pending"] },
+    };
+    yield {
+      inputs: [candidate(240, general)],
+      candidates: [general],
+      outcomes: { T: [reject(at)], U: [shown()] },
+    };
+    yield {
+      inputs: [common(1500), candidate(1800, automatic)],
+      candidates: [automatic],
+      outcomes: { T: [shown()], U: [reject(at)] },
+    };
+    yield {
+      inputs: [common(1500), candidate(at, automatic)],
+      candidates: [automatic],
+      outcomes: { T: [shown()], U: [reject(1100), reject(), reject()] },
+    };
+    yield { ...migration, closeDelay: at };
+    yield { ...lateRetry, inputs: [fallback(1500, true), candidate(at, lateApproval)] };
+  }
+}
+
+function outcomeWords(delay: number): Reply[][] {
+  const replies: Reply[] = [shown(delay), reject(delay), "pending"];
+  return triples(replies);
+}
+
+function triples(replies: readonly Reply[]): Reply[][] {
+  return replies.flatMap((a) => replies.flatMap((b) => replies.map((c) => [a, b, c])));
+}
+
+function* outcomeGrid(full: boolean, shard: number): Generator<Script> {
+  const publicationTimes = full ? times : [1000, 1500, 2100];
+  const delays = full ? times : [0, 50, 200];
+  let index = 0;
+  for (const at of publicationTimes) {
+    for (const delay of delays) {
+      const outcomes = outcomeWords(delay);
+      for (const T of outcomes) {
+        for (const U of outcomes) {
+          // oxlint-disable-next-line eslint/max-depth -- the dimensions form a Cartesian product
+          if (full && index++ % 16 !== shard) continue;
+          yield { inputs: [candidate(at, general)], candidates: [general], outcomes: { T, U } };
+        }
+      }
+    }
+  }
+}
+
+function* independentOutcomes(shard: number): Generator<Script> {
+  const words = triples([
+    "pending",
+    shown(),
+    shown(50),
+    shown(200),
+    reject(),
+    reject(50),
+    reject(200),
+  ]);
+  let index = 0;
+  for (const at of [1000, 1500, 2050]) {
+    for (const T of words) {
+      for (const U of words) {
+        if (index++ % 16 === shard) {
+          yield { inputs: [candidate(at, general)], candidates: [general], outcomes: { T, U } };
+        }
+      }
+    }
+  }
+}
+
+// oxlint-disable-next-line eslint/max-depth -- cartesian product of bounded traffic dimensions
+function* trafficGrid(): Generator<Script> {
+  for (const seedCount of [0, 1, 2, 3]) {
+    const seed = [
+      oldT,
+      ...Array.from({ length: seedCount }, (_, index) => ({
+        ...legacy,
+        id: `old-temporary-${index}`,
+      })),
+    ];
+    for (const pushes of [1, 2]) {
+      for (const generations of pushes === 1
+        ? [[0]]
+        : [
+            [0, 0],
+            [0, 1],
+          ]) {
+        for (const wakeCount of [0, 1, 2]) {
+          // oxlint-disable-next-line eslint/max-depth -- the dimensions form a Cartesian product
+          for (const stagger of [0, 50, 150]) {
+            const starts = pushes === 1 ? [0] : [0, stagger];
+            yield {
+              inputs: starts.map((at, push) =>
+                input(at + 1500, { type: "common", reason: "unknown" }, push),
+              ),
+              starts,
+              generations,
+              seed,
+              closeDelay: 100,
+              wakes: [
+                { at: 1800, action: "approval" as const },
+                { at: 1850, action: "close" as const },
+              ].slice(0, wakeCount),
+              outcomes: success,
+            };
+          }
+        }
+      }
+    }
+  }
+}
+
+function issuedTrace(run: ReturnType<typeof simulate>) {
+  return JSON.stringify(
+    run.trace.flatMap(({ at, effect }) =>
+      effect.type === "show" ? [[at, effect.request.id, effect.request.candidate?.kind]] : [],
+    ),
+  );
+}
+
+function scriptKey(script: Script) {
+  return JSON.stringify([
+    script.inputs,
+    script.outcomes.T,
+    script.outcomes.U,
+    script.candidates,
+    script.closeDelay,
+    script.reservation,
+    script.seed,
+    script.starts,
+    script.generations,
+    script.secondOutcomes,
+    script.wakes,
+    script.horizon,
+    script.staleClose,
+  ]);
+}
+
+/* oxlint-disable eslint/max-depth -- check each push within each interleaving of each script */
+function runGrid() {
+  const periodic = process.env["RIME_NOTICE_GRID_SHARD"];
+  const shard = Number(periodic);
+  if (periodic !== undefined && (!Number.isInteger(shard) || shard < 0 || shard >= 16)) {
+    throw new Error("RIME_NOTICE_GRID_SHARD must be an integer from 0 to 15");
+  }
+  const start = performance.now();
+  const targets = regressions.map(({ name, script }) => ({
+    name,
+    trace: issuedTrace(simulate(script)),
+    script: scriptKey(script),
+  }));
+  const matchedIssueTrace = new Set<string>();
+  const matchedScript = new Set<string>();
+  let scripts = 0;
+  let schedules = 0;
+  let osLimited = 0;
+  let migrations = 0;
+  const grids =
+    periodic === undefined
+      ? [timingGrid(), outcomeGrid(false, 0), trafficGrid()]
+      : [outcomeGrid(true, shard), independentOutcomes(shard)];
+  for (const grid of grids) {
+    for (const script of grid) {
+      scripts++;
+      const key = scriptKey(script);
+      for (const target of targets) if (target.script === key) matchedScript.add(target.name);
+      for (const run of allOrders(script)) {
+        schedules++;
+        if (run.exception) migrations++;
+        if (run.invalidIncrease || !diagnose(run)) {
+          throw new Error(
+            JSON.stringify({ script, property: run.invalidIncrease ? "P-hi" : "P-diag", run }),
+          );
+        }
+        for (const wait of run.waits) {
+          if (wait.count >= 1) continue;
+          const missing = missingSuccess(script, run, wait.push, wait.at);
+          if (missing)
+            throw new Error(JSON.stringify({ script, property: "P-lo", missing, wait, run }));
+          osLimited++;
+        }
+        const trace = issuedTrace(run);
+        for (const target of targets)
+          if (target.trace === trace) matchedIssueTrace.add(target.name);
+      }
+    }
+  }
+  return {
+    periodic: periodic ?? "CI",
+    scripts,
+    schedules,
+    osLimited,
+    migrations,
+    elapsedMs: Math.round(performance.now() - start),
+    matchedIssueTrace: [...matchedIssueTrace],
+    matchedScript: [...matchedScript],
+  };
+}
+/* oxlint-enable eslint/max-depth */
+
+test("model grid: visibility, physical peak, and overlap diagnostics", () => {
+  const report = runGrid();
+  // oxlint-disable-next-line eslint/no-console -- model-checking coverage and timing evidence
+  console.info(JSON.stringify(report));
+  expect(report.schedules).toBeGreaterThan(0);
+}, 900_000);
+
+test("S7 preserves one last turn for U when a late preparation overruns", () => {
+  const slow = approval(300);
+  const run = simulate({
+    ...lateRetry,
+    inputs: [fallback(1500, true), candidate(2289, slow)],
+    candidates: [slow],
+  });
+  expect(describeRequests(run.requests)).toEqual([
+    ["0:U:1", 1850, "rejected"],
+    ["0:U:2", 2499, "shown"],
+  ]);
+  expect(run.waits).toEqual([{ push: "0", at: 2499, count: 1, status: "shown" }]);
+});
+
+test("C8 defers the stale close during a new U in the same generation", () => {
+  const run = simulate({
+    inputs: [common(1500)],
+    outcomes: { T: [], U: [shown(100)] },
+    seed: [{ ...oldT, slot: "U", id: "old-common" }],
+    staleClose: { at: 1550, slot: "U", generation: 0 },
+  });
+  expect(describeRequests(run.requests)).toEqual([["0:U:1", 1500, "shown"]]);
+  expect(run.observed).toEqual([
+    { at: 0, ids: ["old-common"] },
+    { at: 1600, ids: ["0:U:1"] },
+  ]);
+});
+
+test("K3a models independent preparation across two SW generations", () => {
+  const run = simulate({
+    inputs: [candidate(1500, general), input(1500, { type: "candidate", candidate: automatic }, 1)],
+    starts: [0, 0],
+    generations: [0, 1],
+    candidates: [general, automatic],
+    outcomes: { T: [shown(50)], U: ["pending"] },
+  });
+  expect(describeRequests(run.requests)).toEqual([
+    ["0:T:1", 1500, "shown"],
+    ["1:T:1", 1500, "shown"],
+  ]);
+  expect(run.max).toBe(1);
+});
+
+test("K3b records the allowed disappearance after a stale close from another generation", () => {
+  const run = simulate({
+    inputs: [candidate(1500, automatic)],
+    candidates: [automatic],
+    seed: [oldT],
+    generations: [1],
+    outcomes: { T: [shown()], U: [] },
+    staleClose: { at: 1501, slot: "T", generation: 0 },
+  });
+  expect(run.waits).toEqual([{ push: "0", at: 1500, count: 1, status: "shown" }]);
+  expect(run.visible).toEqual([]);
+});
+
+test("S29 denies an otherwise ready late final candidate after abort", () => {
+  const run = simulate({
+    inputs: [fallback(1500, true), candidate(2510, lateApproval), input(2540, { type: "invalid" })],
+    candidates: [lateApproval],
+    outcomes: { T: [shown()], U: [reject(670)] },
+  });
+  expect(describeRequests(run.requests)).toEqual([["0:U:1", 1850, "rejected"]]);
+  expect(run.trace.find(({ effect }) => effect.type === "release")?.at).toBe(2540);
+});
+
+test("E2 issues a verified final once and links the two successful slots", () => {
+  const run = simulate({
+    inputs: [common(1500), candidate(1700, automatic)],
+    candidates: [automatic],
+    outcomes: success,
+  });
+  expect(run.requests.find(({ slot }) => slot === "T")?.overlap).toBe("E2");
+  expect(run.maxOwn).toEqual([2]);
+  expect(diagnose(run)).toBe(true);
+});
+
+test("R2d keeps an existing approval and does not issue a second U after late verification", () => {
+  const run = simulate({
+    inputs: [common(100), input(200, { type: "foreground" }), candidate(250, automatic)],
+    candidates: [automatic],
+    outcomes: success,
+    seed: [oldT],
+  });
+  expect(run.visible.map(({ id }) => id)).toEqual(["old-approval", "0:U:1"]);
+  expect(run.trace.filter(({ effect }) => effect.type === "r2d-late")).toHaveLength(1);
+});
+
+test("migration does not add a fourth to inherited excess when close is unavailable", () => {
+  const run = simulate({
+    ...migration,
+    closeDelay: undefined,
+    seed: [oldT, legacy, { ...legacy, id: "legacy-2" }],
+  });
+  expect(run.max).toBe(3);
+  expect(run.requests).toHaveLength(0);
+  expect(run.waits[0]?.status).toBe("unshown");
 });

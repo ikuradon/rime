@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines -- keep arbitration rules and effect contracts together */
 // This module never starts I/O. The caller serializes events for one push,
 // executes effects outside the transition, and feeds results back with their IDs.
 export const NOTICE_BUDGET = 1500;
@@ -29,9 +30,9 @@ export interface Request {
   push: string;
   slot: Slot;
   at: number;
-  candidate?: Candidate;
-  reason?: CommonReason;
-  overlap?: "E1" | "E2";
+  candidate?: Candidate | undefined;
+  reason?: CommonReason | undefined;
+  overlap?: "E1" | "E2" | undefined;
   result: "pending" | "shown" | "rejected";
 }
 
@@ -45,7 +46,7 @@ export type Event =
   | { type: "blocked"; value: boolean }
   | { type: "reservation"; id: string; result: "stored" | "rejected" | "timeout" }
   | { type: "result"; id: string; result: "shown" | "rejected" }
-  | { type: "migration"; wouldAddThird: boolean }
+  | { type: "migration"; wouldAddThird: boolean; inheritedExcess?: boolean }
   | { type: "migration-close"; cleared: boolean }
   | { type: "invalid" | "end" | "timer" };
 
@@ -67,7 +68,7 @@ interface Lease {
   candidate: Candidate;
   generation: number;
   by: number;
-  overlap?: "E1" | "E2";
+  overlap?: "E1" | "E2" | undefined;
 }
 
 export class NotificationArbiter {
@@ -75,12 +76,12 @@ export class NotificationArbiter {
   readonly #budget: number;
   readonly #requests: Record<Slot, Request[]> = { T: [], U: [] };
   #effects: Effect[] = [];
-  #general?: Candidate;
-  #final?: Candidate;
-  #lease?: Lease;
+  #general: Candidate | undefined;
+  #final: Candidate | undefined;
+  #lease: Lease | undefined;
   #generation = 0;
-  #common?: CommonReason;
-  #fallbackAt?: number;
+  #common: CommonReason | undefined;
+  #fallbackAt: number | undefined;
   #preparing = false;
   #blocked = false;
   #foreground = false;
@@ -90,7 +91,10 @@ export class NotificationArbiter {
   #usedE1 = false;
   #overlapping = false;
   #usedE2 = false;
+  #lastRejected: Slot | undefined;
   #migration: "clear" | "needs-close" | "closing" | "cannot-close" = "clear";
+  #migrationBy: number | undefined;
+  #inheritedExcess = false;
 
   constructor(
     readonly push: string,
@@ -102,7 +106,7 @@ export class NotificationArbiter {
   }
 
   get requests(): readonly Readonly<Request>[] {
-    return [...this.#requests.T, ...this.#requests.U].map((request) => ({ ...request }));
+    return [...this.#requests.T, ...this.#requests.U].map((request) => Object.assign({}, request));
   }
 
   // Check immediately before irreversible preparation steps. A queued task can
@@ -118,11 +122,11 @@ export class NotificationArbiter {
     );
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- handle every event before choosing another owner
   dispatch(now: number, event: Event): readonly Effect[] {
     this.#effects = [];
     if (this.#ended) return this.#effects;
 
-    let rejected: Slot | undefined;
     switch (event.type) {
       case "fallback":
         this.#startFallback(now, event.preparing);
@@ -182,7 +186,7 @@ export class NotificationArbiter {
         break;
       case "reservation":
         this.#effects.push(event);
-        break;
+        return this.#effects;
       case "result": {
         const request = [...this.#requests.T, ...this.#requests.U].find((r) => r.id === event.id);
         if (request?.result !== "pending") break;
@@ -196,7 +200,7 @@ export class NotificationArbiter {
           if (request.slot === "U") this.#release();
           this.#finishWait("shown");
         } else {
-          rejected = request.slot;
+          this.#lastRejected = request.slot;
         }
         break;
       }
@@ -213,10 +217,19 @@ export class NotificationArbiter {
         this.#effects.push({ type: "recheck", at: undefined });
         return this.#effects;
       case "migration":
-        this.#migration = event.wouldAddThird ? "needs-close" : "clear";
+        if (event.wouldAddThird) {
+          if (this.#migration === "clear") this.#migration = "needs-close";
+        } else {
+          this.#migration = "clear";
+          this.#migrationBy = undefined;
+        }
+        this.#inheritedExcess = event.inheritedExcess === true;
         break;
       case "migration-close":
-        this.#migration = event.cleared ? "clear" : "cannot-close";
+        if (event.cleared || this.#migration === "closing") {
+          this.#migration = event.cleared ? "clear" : "cannot-close";
+          this.#migrationBy = undefined;
+        }
         break;
       case "timer":
         break;
@@ -230,7 +243,11 @@ export class NotificationArbiter {
       if (!this.#last("U")) this.#common = "lease-expired";
     }
 
-    this.#choose(now, rejected);
+    if (this.#migrationBy !== undefined && now >= this.#migrationBy) {
+      this.#migration = "cannot-close";
+      this.#migrationBy = undefined;
+    }
+    this.#choose(now, this.#lastRejected);
     if (now >= this.deadline) {
       this.#finishWait(this.#pending("T") || this.#pending("U") ? "pending" : "unshown");
     }
@@ -256,7 +273,7 @@ export class NotificationArbiter {
     return this.#requests[slot].find((request) => request.result === "shown");
   }
 
-  #eligibleT(now: number) {
+  #eligibleT(now: number): Candidate | undefined {
     if (
       !this.#valid ||
       this.#blocked ||
@@ -265,15 +282,15 @@ export class NotificationArbiter {
       this.#requests.T.length === ATTEMPT_LIMIT ||
       now >= this.jobEndsAt
     )
-      return;
+      return undefined;
 
     const candidate = this.#final ?? (now < this.deadline ? this.#general : undefined);
     if (
       !candidate ||
       this.#requests.T.some((r) => r.result === "shown" && r.candidate?.id === candidate.id)
     )
-      return;
-    if (candidate.kind === "general" && this.#success("T")) return;
+      return undefined;
+    if (candidate.kind === "general" && this.#success("T")) return undefined;
     return candidate;
   }
 
@@ -288,17 +305,23 @@ export class NotificationArbiter {
 
   #leaseUntil(now: number, candidate: Candidate) {
     const beforeDeadline = now < this.deadline;
-    const cap = beforeDeadline ? this.deadline - (this.#last("U") ? 0 : 400) : this.jobEndsAt;
-    return Math.min(cap, now + candidate.preparation);
+    let cap = this.jobEndsAt;
+    if (beforeDeadline) {
+      cap = this.deadline;
+      if (!this.#last("U")) cap -= 400;
+      else if (this.#last("U")?.result === "rejected" && this.#eligibleU(now)) cap -= 1;
+    }
+    return Math.min(cap, this.jobEndsAt, now + candidate.preparation);
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- keep slot priority visible in one decision
   #choose(now: number, rejected?: Slot) {
     const pendingT = this.#pending("T");
     const pendingU = this.#pending("U");
     const shownT = this.#success("T");
     const shownU = this.#success("U");
     const candidate = this.#eligibleT(now);
-    const canPrepare = candidate && this.#leaseUntil(now, candidate) > now;
+    const canPrepare = candidate !== undefined && this.#leaseUntil(now, candidate) > now;
 
     if (shownT || shownU) {
       if (shownT && !shownU && !pendingU && canPrepare && !this.#lease) {
@@ -310,7 +333,7 @@ export class NotificationArbiter {
         !this.#usedE2 &&
         canPrepare &&
         candidate.kind !== "general" &&
-        candidate.eligibleAfterCommon &&
+        candidate.eligibleAfterCommon === true &&
         (shownU.reason === "unknown" || shownU.reason === "blocked") &&
         !this.#lease
       ) {
@@ -356,13 +379,30 @@ export class NotificationArbiter {
   }
 
   #e1At(request: Request) {
-    return Math.min(request.at + 600, Math.max(request.at + 200, this.deadline - 200));
+    const normal = Math.min(request.at + 600, Math.max(request.at + 200, this.deadline - 200));
+    const other = this.#last(request.slot === "T" ? "U" : "T");
+    if (other?.result === "rejected") {
+      // After an explicit rejection we already gave the other slot priority.
+      // Leave a new in-flight request a turn to settle, and preserve time for
+      // the retry if the remaining window has no room for the usual hold.
+      return Math.min(normal, Math.max(request.at + 1, this.deadline - 200));
+    }
+    return normal;
   }
 
   #offerU(now: number, reason: CommonReason, overlap?: "E1") {
     if (this.#migration === "needs-close") {
       this.#migration = "closing";
-      this.#effects.push({ type: "close-legacy", by: this.deadline });
+      this.#migrationBy = Math.min(now + 250, Math.max(now, this.deadline - 200));
+      this.#effects.push({ type: "close-legacy", by: this.#migrationBy });
+      if (this.#migrationBy > now) return;
+      this.#migration = "cannot-close";
+      this.#migrationBy = undefined;
+    }
+    if (this.#migration === "closing") return;
+    if (this.#migration === "cannot-close") {
+      if (this.#inheritedExcess) return;
+      this.#effects.push({ type: "legacy-exception" });
     }
     this.#show(now, "U", undefined, reason, overlap);
   }
@@ -413,6 +453,7 @@ export class NotificationArbiter {
     }
     if (overlap === "E2") this.#usedE2 = true;
     requests.push(request);
+    this.#lastRejected = undefined;
     this.#effects.push({ type: "show", request: { ...request } });
     if (slot === "U" || candidate?.kind === "general") {
       this.#effects.push({ type: "reserve", request: { ...request }, by: now + 100 });
@@ -438,10 +479,52 @@ export class NotificationArbiter {
     const e1 = pending && !this.#usedE1 ? this.#e1At(pending) : undefined;
     const q = this.#fallbackAt === undefined ? undefined : this.#fallbackAt + FALLBACK_DELAY;
     const next = Math.min(
-      ...[this.#budget, q, e1, this.#lease?.by, this.deadline].filter(
+      ...[this.#budget, q, e1, this.#lease?.by, this.#migrationBy, this.deadline].filter(
         (at): at is number => at !== undefined && at > now,
       ),
     );
     return Number.isFinite(next) ? next : undefined;
   }
+}
+
+export interface NoticeInstance {
+  id: string;
+  push?: string | undefined;
+  slot: Slot | "legacy";
+}
+
+export interface NoticeOverlap {
+  code: "notice-overlap" | "notice-legacy-overlap";
+  instances: readonly NoticeInstance[];
+  start: number;
+  end?: number;
+}
+
+// Feed this reducer observations for a single job, including legacy IDs.
+// The caller resolves ownership from the push ledger before reporting an
+// observation and persists active across push, tick, and later SW wakes.
+export function observeNoticeOverlap(
+  active: NoticeOverlap | undefined,
+  now: number,
+  visible: readonly NoticeInstance[],
+): { active: NoticeOverlap | undefined; records: readonly NoticeOverlap[] } {
+  if (visible.length < 2) {
+    return { active: undefined, records: active ? [{ ...active, end: now }] : [] };
+  }
+  const fresh = visible.filter(
+    ({ id }) => active?.instances.some((instance) => instance.id === id) !== true,
+  );
+  if (active && fresh.length === 0) return { active, records: [] };
+  const next: NoticeOverlap = {
+    code:
+      active?.code === "notice-legacy-overlap" || visible.some(({ slot }) => slot === "legacy")
+        ? "notice-legacy-overlap"
+        : "notice-overlap",
+    instances: [
+      ...(active?.instances ?? []),
+      ...fresh.map(({ id, slot, push }) => ({ id, slot, push })),
+    ],
+    start: active?.start ?? now,
+  };
+  return { active: next, records: [next] };
 }
