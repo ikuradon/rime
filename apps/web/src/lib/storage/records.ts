@@ -57,11 +57,18 @@ export function isEnrollmentRecord(value: unknown): value is EnrollmentRecord {
 }
 
 export function isOpRecord(value: unknown): value is OpRecord {
+  if (!isObject(value)) return false;
+  const probe = value["qrProbe"];
   return (
-    isObject(value) &&
     typeof value["opId"] === "string" &&
     typeof value["kind"] === "string" &&
-    isNullableBytes(value["detail"])
+    isNullableBytes(value["detail"]) &&
+    (probe === undefined ||
+      (isObject(probe) &&
+        typeof probe["owner"] === "string" &&
+        typeof probe["generation"] === "number" &&
+        Number.isSafeInteger(probe["generation"]) &&
+        probe["generation"] >= 0))
   );
 }
 

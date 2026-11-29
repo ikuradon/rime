@@ -222,6 +222,8 @@ function sameOperations(left: OpRecord[], right: OpRecord[]): boolean {
         op.opId === other.opId &&
         op.kind === other.kind &&
         op.createdAt === other.createdAt &&
+        op.qrProbe?.owner === other.qrProbe?.owner &&
+        op.qrProbe?.generation === other.qrProbe?.generation &&
         (op.detail === null || other.detail === null
           ? op.detail === other.detail
           : sameBytes(op.detail, other.detail))

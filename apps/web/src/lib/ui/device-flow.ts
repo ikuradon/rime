@@ -31,6 +31,7 @@ export interface Joining {
   invite: string;
   inviteUntil: number;
   reservation: RecipientReservation | null;
+  retryingSigner?: true;
 }
 
 /**
@@ -66,14 +67,15 @@ export async function startJoining(
 ): Promise<Joining | null> {
   const resumed = await checkResumedRevocation(rt, key, signal);
   let receiving = false;
+  let checking = false;
   const lease = await acquireRegistration(rt.db, {
     kind: "join",
     origin: rt.origin,
     ...(key === undefined ? { resumeReserved: true } : { expected: key.publicKey }),
     ...(signal === undefined ? {} : { signal }),
     async cleanupQr(writer) {
-      if (!receiving) return;
-      await cleanupRecipient(rt, writer);
+      if (!receiving && !checking) return;
+      await cleanupRecipient(rt, writer, receiving, attempt?.closedQrUser());
     },
   });
   let deviceKey = key;
@@ -92,9 +94,11 @@ export async function startJoining(
     )
       throw new SelfRevoked();
     const api = registrationClient(apiFor(rt, deviceKey).interruptOnAbort(), lease.writer);
-    await api.server();
+    const { server_time: serverTime } = await api.server();
     const reservation = await loadRecipientReservation(lease.writer, rt.origin);
-    attempt = await newAttempt(rt, api, deviceKey, current !== null, lease);
+    checking = current !== null;
+    attempt = await newAttempt(rt, api, deviceKey, current !== null, lease, serverTime);
+    checking = false;
     if (attempt === null) {
       await lease.end();
       if (key === undefined) deviceKey.free();
@@ -105,7 +109,13 @@ export async function startJoining(
       receiving = false;
     });
     attempt.retainLease(lease);
-    return { attempt, invite: attempt.invite(), inviteUntil: attempt.inviteUntil, reservation };
+    return {
+      attempt,
+      invite: attempt.invite(),
+      inviteUntil: attempt.inviteUntil,
+      reservation,
+      ...(attempt.retainedUserPair() !== undefined && { retryingSigner: true }),
+    };
   } catch (error) {
     attempt?.free();
     if (key === undefined) deviceKey?.free();

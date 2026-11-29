@@ -133,6 +133,7 @@ export {
 export {
   acceptQrTime,
   readQrRecords,
+  qrStartWindow,
   recordQr,
   settleQrRecord,
   type QrRecord,
@@ -147,5 +148,14 @@ export {
   type OutboundResultRow,
   type OutboundSessionStatus,
 } from "./outbound-result.ts";
+export {
+  clearClosedQrCandidate,
+  clearQrProbes,
+  finishQrPairing,
+  retainQrCandidate,
+  saveQrCandidate,
+  saveQrProbe,
+} from "./qr-pairing.ts";
+export { pruneQrHistory } from "./qr-history.ts";
 
 export { isAnchorProbe, rememberAnchorProbe, probeReservationId } from "./notification-probe.ts";

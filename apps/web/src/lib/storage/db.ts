@@ -57,6 +57,7 @@ const storesByOperation = {
   "outbound-result": [...currentScope, STORES.permissionLog, STORES.ops],
   pairing: [STORES.meta],
   "qr-record": [STORES.meta],
+  "qr-pairing": [STORES.meta, STORES.ops, STORES.shares],
   "qr-cleanup": [STORES.meta, STORES.enrollments, STORES.ops, STORES.shares],
   "recovery-state": [STORES.meta],
   share: [STORES.shares],
@@ -82,6 +83,7 @@ const registrationOperations: Partial<Record<WriteOperation, readonly Registrati
   "device-account": receivers,
   pairing: receivers,
   "qr-record": ["offer", "join"],
+  "qr-pairing": ["join"],
   "qr-cleanup": ["offer", "join"],
   share: receivers,
   quarantine: receivers,
@@ -157,6 +159,7 @@ function writeOwned<T>(
     operation === "device-key" ||
     operation === "device-account" ||
     operation === "pairing" ||
+    operation === "qr-pairing" ||
     operation === "registration-cancel";
   return pendingWrite(state, async () => {
     checkWriter(state);

@@ -300,11 +300,11 @@ test.skipIf(!available)(
       expect(
         observed.calls.filter((call) => call.startsWith("POST /v1/enrollments/")),
       ).toHaveLength(1);
-      const restarted = await startJoining(rt).then(
-        () => "started",
-        (error: unknown) => (error instanceof Error && "reason" in error ? error.reason : "failed"),
-      );
-      expect(restarted).toBe("saved");
+      const restarted = required(await startJoining(rt), "retained A retry");
+      expect(restarted.attempt.retainedUserPair() === active).toBe(true);
+      await restarted.attempt.releaseLease();
+      restarted.attempt.free();
+      restarted.attempt.key.free();
       expect(await readShare(rt.db, active)).not.toBeNull();
     } finally {
       await offered.finish();
