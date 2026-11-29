@@ -71,7 +71,7 @@ vi.mock("../../lib/ui/client-permissions.ts", async (original) => ({
   saveGrant: mocks.saveGrant,
   revokeRange: mocks.revokeRange,
 }));
-const { ApprovalUnconfirmed } = await vi.importActual<typeof ClientReapproval>(
+const { ApprovalUnconfirmed, CancelPending } = await vi.importActual<typeof ClientReapproval>(
   "../../lib/ui/client-reapproval.ts",
 );
 const { NarrowedOnly, RevokeUnsettled } = await vi.importActual<typeof ClientPermissions>(
@@ -1139,6 +1139,49 @@ test("t198-2: an unconfirmed re-approval that could not be saved keeps its resum
   await waitFor(() => {
     expect(mocks.resumeApprovals).toHaveBeenCalledWith(expect.anything(), expect.any(Function), [
       mine,
+    ]);
+  });
+});
+
+test("t198-2 N3: a stopped re-approval whose cancellation is not yet written keeps the cleanup apart from the stop, retries it in the page and says closing the page loses it", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([wideRow]);
+  const cleanup: PendingApproval = {
+    ...mine,
+    stage: "cancel",
+    rejected: { code: "conflict", status: 409 },
+  };
+  mocks.revokeRange.mockRejectedValueOnce(
+    new NarrowedOnly(
+      new CancelPending("conflict", 409, cleanup),
+      client,
+      narrowedAt,
+      "stopped",
+      mine,
+    ),
+  );
+  mocks.savedNarrowings.mockReturnValue([]);
+  mocks.reapprovalOutcome.mockResolvedValue("stopped");
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  await waitFor(() => {
+    expect(phase()).toBe("stopped");
+  });
+  // 承認の停止（この操作の結果）と、取り消しの後始末（残っている作業）は別に言う。
+  expect(narrowingText()).toContain("この操作は、残す許可を承認し直さずに止まりました");
+  expect(screen.getByTestId("cleanup").textContent).toContain(
+    "取り消し（後始末）が、まだ終わっていません",
+  );
+  expect(screen.getByTestId("cleanup").textContent).toContain("ページを閉じると");
+  expect(mocks.resumeApprovals).toHaveBeenLastCalledWith(expect.anything(), expect.any(Function), [
+    cleanup,
+  ]);
+  mocks.resumeApprovals.mockClear();
+  await user.click(screen.getByRole("button", { name: "後始末を続ける" }));
+  await waitFor(() => {
+    expect(mocks.resumeApprovals).toHaveBeenCalledWith(expect.anything(), expect.any(Function), [
+      cleanup,
     ]);
   });
 });

@@ -21,7 +21,7 @@ import {
   saveGrant,
   setSignKind,
 } from "./client-permissions.ts";
-import { ApprovalStopped } from "./client-reapproval.ts";
+import { ApprovalStopped, CancelPending, cancelRejected } from "./client-reapproval.ts";
 import type { PendingApproval } from "./client-pending.ts";
 import { largeRanges } from "./client-view.ts";
 import { savePending } from "./client-pending.ts";
@@ -1236,3 +1236,178 @@ test.skipIf(!available)(
   },
   90_000,
 );
+
+// ───── 差し戻し 2（t198-2）: 取消の後始末をメモリで引き継ぐ、同じ位置と証明できない再開は書かない ─────
+
+/** 取り消し（cancel_session）の追記を受け付けないログ（ほかは通す）。 */
+function refusingCancel(settings: ClientSettings): ClientSettings {
+  const { log } = settings;
+  return {
+    ...settings,
+    log: {
+      ...log,
+      catchUp: log.catchUp.bind(log),
+      issueBunkerSecret: log.issueBunkerSecret.bind(log),
+      rotateEpoch: log.rotateEpoch.bind(log),
+      appendDecision: (after, entry) =>
+        entry.kind === "cancel_session"
+          ? Promise.resolve({ result: "unavailable", reason: "transport" } as const)
+          : log.appendDecision(after, entry),
+    },
+  };
+}
+
+test.skipIf(!available)(
+  "t198-2 N3: when the saved data cannot be written and the log refuses the cancellation after a server refusal, the cleanup stays in memory and can be retried",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const storage = failingPendingStorage();
+      // 表示した行のサーバの世代が古い: StartSessionRequest ははっきり拒否される（この操作は効かない）。
+      const stale = {
+        ...row,
+        session: { ...required(row.session, "server row"), generation: generation(row) + 9 },
+      };
+      const blocked = { ...refusingCancel(settings), pending: storage };
+      const failure = await revokeRange(blocked, stale, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({ state: "stopped" });
+      // 承認は止まったが、仮の記録の取り消し（後始末）は残っている。保存には無い。
+      const cleanup = narrowedOnly(failure).reason;
+      expect(cleanup).toBeInstanceOf(CancelPending);
+      const op = required((cleanup as Partial<CancelPending>).op, "the cleanup held in memory");
+      expect(op).toMatchObject({ stage: "cancel", client });
+      expect(loadPending(settings)).toEqual([]);
+      expect(await pendingKinds(settings)).toContain("approve_session");
+      // 同じ順序で、手元の操作から: 取り消しはまだ受け付けられない（後始末は残る）。
+      await expect(cancelRejected(blocked, op)).rejects.toBeInstanceOf(CancelPending);
+      await expect(reapprovalOutcome(blocked, op, cleanup)).resolves.toBe("stopped");
+      // ログが受け付けるようになったら、ページの中の再試行で取り消しを書く（保存はまだ書けない）。
+      const retrying = { ...settings, pending: storage };
+      const settled: unknown[] = [];
+      const resumed = await resumeApprovals(
+        retrying,
+        (_, error) => {
+          settled.push(error);
+        },
+        [op],
+      ).catch((error: unknown) => error);
+      expect(resumed).toBeInstanceOf(ApprovalStopped);
+      expect(resumed).not.toBeInstanceOf(CancelPending);
+      expect(settled).toHaveLength(1);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+/** 送ったが確かめられなかった kind 7 の ON（サーバの世代は今のまま）。`extra` で保存の項目を変える。 */
+function savedKindOn(
+  sent: Awaited<ReturnType<typeof snapshotOf>>,
+  client: string,
+  row: Awaited<ReturnType<typeof rowOf>>,
+  extra: Partial<PendingApproval>,
+): PendingApproval {
+  const shown = {
+    permissions: required(row.permissionsV2, "v2"),
+    connectionSeq: row.connectionSeq,
+  };
+  return {
+    operationId: opId(),
+    client,
+    expectedGeneration: generation(row),
+    kind: "reauthorize",
+    permissions: { ...shown.permissions, signKinds: [1, 6, 7] },
+    shown,
+    sentAfter: sent.head.seq,
+    stage: "provisional",
+    ...extra,
+  };
+}
+
+/** スナップショットからログの世代の手がかり（memberVersion）を隠す（両時点で不明を模す）。 */
+function hidingMemberVersion(settings: ClientSettings): ClientSettings {
+  const { log } = settings;
+  return {
+    ...settings,
+    log: {
+      ...log,
+      async catchUp(minimumSeq) {
+        const result = await log.catchUp(minimumSeq);
+        if (result.result === "current")
+          delete (result.snapshot as { memberVersion?: number }).memberVersion;
+        return result;
+      },
+      appendDecision: log.appendDecision.bind(log),
+      issueBunkerSecret: log.issueBunkerSecret.bind(log),
+      rotateEpoch: log.rotateEpoch.bind(log),
+    },
+  };
+}
+
+type Sent = Awaited<ReturnType<typeof snapshotOf>>;
+
+/** 同じ位置と証明できない再開の 3 つの場合: [名前, 再開するタブ, 保存の項目, 関係の無い記録で head を進めるか]。 */
+const unprovable: [
+  string,
+  (settings: ClientSettings) => ClientSettings,
+  (sent: Sent) => Partial<PendingApproval>,
+  boolean,
+][] = [
+  // 同じメンバー版のまま head が進む（同じメンバー版の次の正規のチェックポイントでも、こうなり得る。タグの鍵は変わる）。
+  [
+    "the same member version after the head moved",
+    (settings) => settings,
+    (sent) => ({ sentMemberVersion: memberVersionOf(sent), sentHead: sent.head }),
+    true,
+  ],
+  // 送った時点も再開の時点も、世代が分からない。
+  [
+    "an unknown epoch on both sides",
+    hidingMemberVersion,
+    () => ({ sentMemberVersion: null }),
+    true,
+  ],
+  // 旧い保存（送った時点の head が無い）。head が動いていなくても、同じ位置と証明できない。
+  [
+    "an old save",
+    (settings) => settings,
+    (sent) => ({ sentMemberVersion: memberVersionOf(sent) }),
+    false,
+  ],
+];
+
+for (const [label, tabOf, extra, moveHead] of unprovable) {
+  test.skipIf(!available)(
+    `t198-2 epoch: with ${label}, a resume cannot prove the same log epoch and writes nothing at a new position`,
+    async () => {
+      const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+      try {
+        const { settings, client, row } = await sharedWithRange(server);
+        const tab = tabOf(settings);
+        const sent = await snapshotOf(tab.log);
+        savePending(settings, savedKindOn(sent, client, row, extra(sent)));
+        // 関係の無い記録（このアプリの狭める記録・接続は変わらない）で head を進める。
+        const moved = moveHead
+          ? await settings.log.issueBunkerSecret(await snapshotOf(settings.log))
+          : { result: "appended" };
+        expect(moved.result).toBe("appended");
+        const counting = countingProvisional(tab);
+        const resumed = await resumeApprovals(counting).catch((error: unknown) => error);
+        expect(counting.results).toEqual([]);
+        expect(resumed).toBeInstanceOf(ApprovalStopped);
+        expect(loadPending(settings)).toEqual([]);
+        expect(await pendingKinds(settings)).not.toContain("approve_session");
+        expect(await decision(settings, client, sign(7))).toBe("ask");
+      } finally {
+        await server.close();
+      }
+    },
+    60_000,
+  );
+}
