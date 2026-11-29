@@ -7,8 +7,11 @@
   import { LogoutStopped } from "../../lib/ui/client-logout.ts";
   import {
     approveClient,
+    CancelPending,
+    continueApproval,
     listClients,
     logoutClient,
+    newerOperations,
     reapprovalOutcome,
     resumeApprovals,
     savedNarrowings,
@@ -17,6 +20,15 @@
     type ClientRow,
     type ClientSettings,
   } from "../../lib/ui/clients.ts";
+  import {
+    approvalFailureText,
+    cancelText,
+    LEGACY_IN_FLIGHT,
+    NEWER_COPY,
+    RESIDUE,
+    STOPPED,
+    UNKNOWN_OUTCOME,
+  } from "../../lib/ui/client-approval-text.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
   import {
     NarrowedOnly,
@@ -51,8 +63,8 @@
   } from "../../lib/ui/permissions.ts";
   import { expandTemplate, type PermissionTemplate } from "../../lib/signer/templates.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
-  import type { PendingApproval } from "../../lib/ui/client-pending.ts";
-  import type { ReapprovalState } from "../../lib/ui/client-reapproval.ts";
+  import type { CancelReason, PendingApproval } from "../../lib/ui/client-pending.ts";
+  import { RESUMABLE, type ReapprovalState } from "../../lib/ui/client-reapproval.ts";
   import { reduces } from "../../lib/ui/kind-grants.ts";
 
   let rows = $state<ClientRow[]>([]);
@@ -71,6 +83,8 @@
         client: string;
         kind: "unblock" | "reauthorize";
         generation: number;
+        /** 開始の要求の期限の基準 B（R3。フォームを開いたときの一覧の応答から。開いているあいだは更新しない）。 */
+        basis: number;
         /** 承認し直しのフォームを開いたときの行（権限と接続の位置の照合、減らす編集の判定に使う）。 */
         row?: ClientRow;
       }
@@ -82,20 +96,31 @@
   let confirming = $state<ClientRow>();
   /**
    * 2 段の縮小（取り消し → 残す許可の承認し直し）の様子（N2）。アプリごと。「この操作の結果」を、自分の操作と再開の
-   * 結果と、手元の操作（operationId・provisionalSeq）の照合（`reapprovalOutcome`）から決め、検証できたことだけを言う。
+   * 結果と、手元の操作（operationId・provisionalSeq）の照合（`reapprovalOutcome`）から決め、検証できたことだけを言う
+   * （設計 5.1.1 の表。「止まった」は R1 の証拠があるときだけ）。
    * 「この許可の今の効力」は通知では言わず、一覧（検証済みのスナップショット）の値だけで示す（L73）。保存が無いことは、
    * 停止の根拠にしない。
    * narrowing: 操作中。revoked: 残す許可が無く、取り消しだけ。ほかは `ReapprovalState`。
-   * 続けられる様子（paused・unconfirmed）は、開き直したページでも保存から復元し、ほかのアプリの操作では消さない（M3）。
+   * 続けられる様子（paused・unconfirmed・cancelling・expired）は、開き直したページでも保存から復元し、ほかのアプリの
+   * 操作では消さない（M3）。`reason` は cancel の段階の理由、`residue` は古い写しが残り得ること、`detail` は未確定の理由。
    * 一覧の取得の失敗では変えず、「確かめられない」として別に出す（`listFailed`）。
    */
   type NarrowingPhase = "narrowing" | "revoked" | ReapprovalState;
   /** `narrowedAt`: 自分の revoke の確定位置。`op`: 承認し直しの手元の操作（保存が消えても、同じ操作を照合できる）。 */
   const narrowings = new SvelteMap<
     string,
-    { phase: NarrowingPhase; narrowedAt?: number; op?: PendingApproval }
+    {
+      phase: NarrowingPhase;
+      narrowedAt?: number;
+      op?: PendingApproval;
+      reason?: CancelReason;
+      residue?: boolean;
+      detail?: string;
+    }
   >();
-  const SAVED_PHASES: ReadonlySet<NarrowingPhase> = new Set(["paused", "unconfirmed"]);
+  const SAVED_PHASES: ReadonlySet<NarrowingPhase> = RESUMABLE;
+  // この読み手の知らない新しい版の写しがある（触らない）。
+  let newer = $state(0);
   const narrowingsWithoutRow = $derived(
     [...narrowings].filter(([client]) => !rows.some((row) => row.client === client)),
   );
@@ -168,9 +193,15 @@
       if (narrowedAt === undefined) continue;
       const known = narrowings.get(op.client);
       if (known === undefined || known.narrowedAt !== narrowedAt)
-        narrowings.set(op.client, { phase: "unconfirmed", narrowedAt, op });
+        narrowings.set(op.client, {
+          phase: op.stage === "cancel" ? (op.cancelReason === "expired" ? "expired" : "cancelling") : "unconfirmed",
+          narrowedAt,
+          op,
+          ...(op.cancelReason === undefined ? {} : { reason: op.cancelReason }),
+        });
       else if (known.op === undefined) narrowings.set(op.client, { ...known, op });
     }
+    newer = newerOperations(current).length;
     // 自分の承認し直しの、再開の一件ごとの結果（null は確定を確かめた）。ほかの承認は、従来どおり一つの通知にまとめる。
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- この呼び出しの中だけの集計で、描画に使わない
     const outcomes = new Map<string, { op: PendingApproval; failure: unknown }>();
@@ -189,7 +220,7 @@
     }
     if (others > 0) notice ||= "中断していた承認を完了しました。";
     if (otherFailure !== undefined)
-      error ||= `中断していた承認を完了できませんでした。${describeError(otherFailure)}`;
+      error ||= `中断していた承認を完了できませんでした。${approvalFailureText(otherFailure, !shared) ?? describeError(otherFailure)}`;
     await settleNarrowings(current, outcomes);
   }
 
@@ -207,20 +238,42 @@
       if (at === undefined || entry.phase === "narrowing") continue;
       const outcome = outcomes.get(outcomeKey(client, at));
       let phase: NarrowingPhase | undefined;
+      let failure: unknown = outcome?.failure ?? null;
+      let op = outcome?.op ?? entry.op;
       if (outcome?.failure === null) phase = "reapproved";
       else if (outcome !== undefined)
         phase = await reapprovalOutcome(current, outcome.op, outcome.failure);
-      else if (SAVED_PHASES.has(entry.phase) && entry.op !== undefined)
+      else if (SAVED_PHASES.has(entry.phase) && entry.op?.stage === "cancel") {
+        // 保存に写しが無い（書けなかった）取り消しも、メモリの cancel の写しで続ける（R5）。
+        failure = await continueApproval(current, entry.op).then(
+          () => null,
+          (cause: unknown) => cause,
+        );
+        phase = failure === null ? "reapproved" : await reapprovalOutcome(current, entry.op, failure);
+      } else if (SAVED_PHASES.has(entry.phase) && entry.op !== undefined)
         phase = await reapprovalOutcome(current, entry.op);
+      if (failure instanceof CancelPending) op = failure.op;
       // その間に別の操作を始めていたら、古い様子で上書きしない。
       if (phase !== undefined && narrowings.get(client)?.narrowedAt === at)
         narrowings.set(client, {
           ...entry,
-          ...(outcome === undefined ? {} : { op: outcome.op }),
+          ...(op === undefined ? {} : { op }),
+          ...failureDetail(failure, entry.residue),
           phase,
         });
     }
     /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  /** 失敗から、cancel の段階の理由・古い写しの残り・未確定の理由（画面の文）を取り出す。 */
+  function failureDetail(
+    failure: unknown,
+    residue = false,
+  ): { reason?: CancelReason; residue?: boolean; detail?: string } {
+    if (failure instanceof CancelPending)
+      return { reason: failure.reason, residue: residue || failure.residue };
+    if (failure === null || failure === undefined) return { residue };
+    return { residue, detail: describeError(failure) };
   }
 
   function showLogoutFailure(cause: unknown): void {
@@ -308,7 +361,11 @@
           phase: cause.state,
           narrowedAt: cause.narrowedAt,
           ...(cause.op === undefined ? {} : { op: cause.op }),
+          ...failureDetail(cause.reason),
         });
+      } else if (approvalFailureText(cause, !shared) !== undefined) {
+        editing = undefined;
+        error = approvalFailureText(cause, !shared) ?? "";
       } else if (failureCode(cause) === "conflict") {
         editing = undefined;
         error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
@@ -323,10 +380,11 @@
     }
   }
 
+  // 版 1 では、block・取り消しの確定に、確定の前に許可した処理が終わりうることを添える（5.1.1 の既知の制限）。
   const restrict = (row: ClientRow, effect: "block" | "revoke", done: string) =>
     run(
       (current) => restrictClient(current, row.client, effect, row.session?.generation ?? 0),
-      done,
+      shared ? done : `${done}${LEGACY_IN_FLIGHT}`,
     );
 
   const logout = (row: ClientRow) =>
@@ -356,7 +414,10 @@
         if (target.kind === "reauthorize" && shown !== undefined)
           narrowed(target.client, await saveGrant(current, shown, permissions));
         else
-          await approveClient(current, target.client, target.kind, permissions, target.generation);
+          await approveClient(current, target.client, target.kind, permissions, {
+            generation: target.generation,
+            basis: target.basis,
+          });
       },
       target.kind === "unblock" ? "ブロックを解除しました。" : "権限を設定し直しました。",
       undefined,
@@ -395,13 +456,10 @@
     if (target === undefined) return;
     const chosen = template;
     void run(async (current) => {
-      await approveClient(
-        current,
-        target.client,
-        "unblock",
-        expandTemplate(chosen, null),
-        target.generation,
-      );
+      await approveClient(current, target.client, "unblock", expandTemplate(chosen, null), {
+        generation: target.generation,
+        basis: target.basis,
+      });
     }, "ブロックを解除しました。");
   }
 
@@ -446,8 +504,11 @@
     </p>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     {#snippet narrowingNotice(client: string, withName: boolean)}
-      {@const phase = narrowings.get(client)?.phase}
+      {@const entry = narrowings.get(client)}
+      {@const phase = entry?.phase}
       {@const name = withName ? `${short(client)} ` : ""}
+      <!-- 版 1 では、取り消しの確定と「止まった」に、確定の前に許可した処理が終わりうることを添える（版 2 では出さない）。 -->
+      {@const legacy = shared ? "" : LEGACY_IN_FLIGHT}
       <div data-testid="narrowing" data-phase={phase} data-client={client}>
         {#if phase === "narrowing"}
           <p class="notice" role="status">
@@ -455,28 +516,47 @@
           </p>
         {:else if phase === "revoked"}
           <p class="success" role="status">
-            {name}残す許可は無いので、このアプリの許可を取り消しました。
+            {name}残す許可は無いので、このアプリの許可を取り消しました。{legacy}
           </p>
         {:else if phase === "reapproved"}
           <p class="success" role="status">
-            {name}許可を取り消し、残す許可を承認し直しました。
-          </p>
-        {:else if phase === "paused" || phase === "unconfirmed"}
-          <!-- この操作の結果だけを言う。許可の今の効力は言わず、一覧（検証済み）の表示に任せる（L73）。 -->
-          <p class="warning" role="status">{name}この操作の承認し直しは未確定です。</p>
-        {:else if phase === "stopped"}
-          <p class="warning" role="alert">
-            {name}この操作は、残す許可を承認し直さずに止まりました（別の操作と重なったなどの理由で止めたと確かめました）。
+            {name}許可を取り消し、残す許可を承認し直しました。{legacy}
           </p>
         {:else}
-          <p class="warning" role="alert">
-            {name}この操作の承認し直しの結果は、そのあとの別の操作のため確認できていません。
-          </p>
+          <!-- 1 段目（自分の revoke）は確かめた。2 段目は、この操作について確かめたことだけを言う（L73）。 -->
+          <p class="notice" role="status">{name}取り消しは確定しました。{legacy}</p>
+          {#if phase === "paused" || phase === "unconfirmed"}
+            <!-- 許可の今の効力は言わず、一覧（検証済み）の表示に任せる。 -->
+            <p class="warning" role="status">
+              残す許可の承認し直しは、まだ確定していません{entry?.detail ? `（${entry.detail}）` : ""}。
+            </p>
+          {:else if phase === "cancelling" || phase === "expired"}
+            <p class="warning" role="status">
+              {cancelText(entry?.reason ?? (phase === "expired" ? "expired" : "conflict"))}
+            </p>
+          {:else if phase === "stopped"}
+            <p class="warning" role="alert">{STOPPED}{legacy}</p>
+          {:else if phase === "not_written"}
+            <p class="warning" role="alert">この操作は承認し直しをしていません。</p>
+          {:else if phase === "newer"}
+            <p class="warning" role="alert">{NEWER_COPY}</p>
+          {:else}
+            <p class="warning" role="alert">{UNKNOWN_OUTCOME}</p>
+          {/if}
+        {/if}
+        {#if entry?.residue === true && phase !== "stopped" && phase !== "reapproved"}
+          <p class="warning" role="alert" data-testid="residue">{RESIDUE}</p>
         {/if}
         {#if phase === "paused" || phase === "unconfirmed"}
           <div class="actions">
             <button type="button" disabled={busy} onclick={resumeReapproval}>
               承認し直しを続ける
+            </button>
+          </div>
+        {:else if phase === "cancelling" || phase === "expired"}
+          <div class="actions">
+            <button type="button" disabled={busy} onclick={resumeReapproval}>
+              取り消しを続ける
             </button>
           </div>
         {/if}
@@ -493,6 +573,7 @@
     {#each stoppedWithoutRow as [client, message] (client)}
       <p class="error" role="alert">{short(client)} {message}</p>
     {/each}
+    {#if newer > 0}<p class="warning" role="status" data-testid="newer-copies">{NEWER_COPY}</p>{/if}
     {#if notice}<p class="success" role="status">{notice}</p>{/if}
     <div class="actions">
       <button type="button" class="secondary" onclick={reload} disabled={busy}>
@@ -622,6 +703,7 @@
                     client: row.client,
                     kind: "unblock",
                     generation: row.session?.generation ?? 0,
+                    basis: row.startBasis,
                   };
                 }}
               >
@@ -779,6 +861,7 @@
                       client: row.client,
                       kind: "reauthorize",
                       generation: row.session?.generation ?? 0,
+                      basis: row.startBasis,
                       row: $state.snapshot(row),
                     })}
                 >
