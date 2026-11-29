@@ -76,14 +76,20 @@ export function loadPending(settings: ClientSettings): PendingApproval[] {
     .filter((entry): entry is PendingApproval => entry !== undefined);
 }
 
-/** 保存してある操作と、保存に無い手元の操作（保存が書けなかった、t198-2）。同じ操作は保存のほうを使う。 */
+/**
+ * 保存してある操作と、保存に無い手元の操作（保存が書けなかった、t198-2）。同じ操作は保存のほうを使う。ただし手元の
+ * 取消の段階（cancel）は、保存の古い段階より優先する（取消の段階への更新だけが書けなかったとき、開始の要求に戻さない、t198-3）。
+ */
 export function pendingWith(
   settings: ClientSettings,
   held: readonly PendingApproval[],
 ): PendingApproval[] {
   const saved = loadPending(settings);
+  const cancels = new Map(
+    held.filter((op) => op.stage === "cancel").map((op) => [op.operationId, op] as const),
+  );
   return [
-    ...saved,
+    ...saved.map((op) => cancels.get(op.operationId) ?? op),
     ...held.filter((op) => !saved.some((entry) => entry.operationId === op.operationId)),
   ];
 }

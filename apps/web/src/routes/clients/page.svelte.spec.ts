@@ -1219,8 +1219,11 @@ test("t198-3 stale stage: a cleanup whose cancel stage could not be saved over a
     expect(phase()).toBe("stopped");
   });
   // 再開には、メモリの取消の段階を渡す（保存の古い段階から、開始の要求に戻さない）。
-  const held = mocks.resumeApprovals.mock.lastCall?.[2] ?? [];
-  expect(held).toContainEqual(leftover);
+  expect(mocks.resumeApprovals).toHaveBeenLastCalledWith(
+    expect.anything(),
+    expect.any(Function),
+    expect.arrayContaining([leftover]),
+  );
   // 引き継げるかは、同じ操作の取消の段階が保存できたかで決める。
   expect(screen.getByTestId("cleanup").textContent).toContain("ページを閉じると");
 });
@@ -1245,6 +1248,10 @@ test("t198-3 same client: the next narrowing of the same app, even when it stops
   mocks.resumeApprovals.mockClear();
   await user.click(screen.getByRole("button", { name: "後始末を続ける" }));
   await waitFor(() => {
-    expect(mocks.resumeApprovals.mock.lastCall?.[2] ?? []).toContainEqual(leftover);
+    expect(mocks.resumeApprovals).toHaveBeenLastCalledWith(
+      expect.anything(),
+      expect.any(Function),
+      expect.arrayContaining([leftover]),
+    );
   });
 });

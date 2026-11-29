@@ -53,7 +53,11 @@
   import { expandTemplate, type PermissionTemplate } from "../../lib/signer/templates.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
   import type { PendingApproval } from "../../lib/ui/client-pending.ts";
-  import { CancelPending, type ReapprovalState } from "../../lib/ui/client-reapproval.ts";
+  import {
+    ApprovalStopped,
+    CancelPending,
+    type ReapprovalState,
+  } from "../../lib/ui/client-reapproval.ts";
   import { reduces } from "../../lib/ui/kind-grants.ts";
 
   let rows = $state<ClientRow[]>([]);
@@ -98,21 +102,26 @@
       phase: NarrowingPhase;
       narrowedAt?: number;
       op?: PendingApproval;
-      /**
-       * 仮の記録の取り消し（後始末）が、まだ確かめられていない取り消しの段階の操作（N3、t198-2）。承認の停止（phase）とは
-       * 別に持ち、確かめるまで再試行に渡す。
-       */
-      cleanup?: PendingApproval;
-      /** 引き継ぐ操作（続けられる操作か、後始末）が、保存（この端末の localStorage）に無い（書けなかった）。 */
+      /** 続けられる操作が、保存（この端末の localStorage）に無い（書けなかった）。 */
       unsaved?: boolean;
     }
   >();
-  /** この様子のアプリで、続ける（引き継ぐ）手元の操作。後始末があればそれ、続けられる様子なら承認し直しの操作。 */
-  const carried = (entry: {
-    phase: NarrowingPhase;
-    op?: PendingApproval;
-    cleanup?: PendingApproval;
-  }) => entry.cleanup ?? (SAVED_PHASES.has(entry.phase) ? entry.op : undefined);
+  /** この様子のアプリで、続ける（引き継ぐ）手元の操作（続けられる様子の承認し直し）。 */
+  const carried = (entry: { phase: NarrowingPhase; op?: PendingApproval }) =>
+    SAVED_PHASES.has(entry.phase) ? entry.op : undefined;
+  /**
+   * 仮の記録の取り消し（後始末）を、まだ確かめられていない取り消しの段階の操作（N3、t198-2・t198-3）。operationId ごとに、
+   * 縮小の様子（承認の停止）とは別に持つ。同じアプリの次の縮小が始まっても止まっても残し、取消を確かめたものだけを消す。
+   * `saved`: 同じ操作の取消の段階が保存（この端末の localStorage）にある（ページを閉じても引き継げる）。
+   */
+  const cleanups = new SvelteMap<string, { op: PendingApproval; saved: boolean }>();
+  const cleanupOf = (client: string) =>
+    [...cleanups.values()].filter((entry) => entry.op.client === client);
+  const cleanupsWithoutRow = $derived(
+    [...new Set([...cleanups.values()].map((entry) => entry.op.client))].filter(
+      (client) => !rows.some((row) => row.client === client),
+    ),
+  );
   const SAVED_PHASES: ReadonlySet<NarrowingPhase> = new Set(["paused", "unconfirmed"]);
   const narrowingsWithoutRow = $derived(
     [...narrowings].filter(([client]) => !rows.some((row) => row.client === client)),
@@ -195,18 +204,25 @@
     let others = 0;
     let otherFailure: unknown;
     // 保存に無い手元の操作（保存が書けなかった）も、ページの中で続ける（t198-2）。
+    // 未確認の取消は、保存の有無に依らず渡す（同じ操作では、保存の古い段階より取消の段階を優先する、t198-3）。
     const saved = new Set(savedNarrowings(current).map((op) => op.operationId));
-    const held = [...narrowings.values()].flatMap((entry) => {
-      const op = carried(entry);
-      return op !== undefined && !saved.has(op.operationId) ? [op] : [];
-    });
+    const held = [
+      ...[...narrowings.values()].flatMap((entry) => {
+        const op = carried(entry);
+        return op !== undefined && !saved.has(op.operationId) ? [op] : [];
+      }),
+      ...[...cleanups.values()].map((entry) => entry.op),
+    ];
     try {
       await resumeApprovals(
         current,
         (op, failure) => {
+          const cleaning = noteCleanup(op, failure);
           const at = op.shown?.narrowedAt;
           if (at !== undefined && narrowings.get(op.client)?.narrowedAt === at) {
             outcomes.set(outcomeKey(op.client, at), { op, failure: failure ?? null });
+          } else if (cleaning) {
+            // 承認の停止はもう伝えた。後始末の結果だけを反映する（noteCleanup）。
           } else if (failure === undefined) others += 1;
           else otherFailure ??= failure;
         },
@@ -222,14 +238,37 @@
     markUnsaved(current);
   }
 
-  /** 続けられる操作のうち、保存に無いもの（再読み込みでは引き継げない）に印を付ける。 */
+  /** 続けられる操作のうち、保存に無いもの（再読み込みでは引き継げない）に印を付ける。後始末も同じく。 */
   function markUnsaved(current: ClientSettings): void {
-    const saved = new Set(savedNarrowings(current).map((op) => op.operationId));
+    const stored = savedNarrowings(current);
+    const saved = new Set(stored.map((op) => op.operationId));
     for (const [client, entry] of narrowings) {
       const op = carried(entry);
       const unsaved = op !== undefined && !saved.has(op.operationId);
       if (unsaved !== (entry.unsaved ?? false)) narrowings.set(client, { ...entry, unsaved });
     }
+    // 後始末を引き継げるのは、同じ操作の取消の段階が保存できたときだけ（古い段階の保存では引き継げない）。
+    for (const [id, entry] of cleanups) {
+      const cancelSaved = stored.some((op) => op.operationId === id && op.stage === "cancel");
+      if (cancelSaved !== entry.saved) cleanups.set(id, { ...entry, saved: cancelSaved });
+    }
+  }
+
+  /**
+   * 再開の一件の結果から、後始末（未確認の取消）を決め直す。取消を確かめられなければ（CancelPending）残し、
+   * 取消を確かめた（ふつうの ApprovalStopped）ものだけを消す。後始末にかかわる結果なら true。
+   */
+  function noteCleanup(op: PendingApproval, failure: unknown): boolean {
+    if (failure instanceof CancelPending) {
+      cleanups.set(op.operationId, {
+        op: failure.op,
+        saved: cleanups.get(op.operationId)?.saved ?? false,
+      });
+      return true;
+    }
+    if (!cleanups.has(op.operationId)) return false;
+    if (failure instanceof ApprovalStopped) cleanups.delete(op.operationId);
+    return true;
   }
 
   /**
@@ -252,24 +291,14 @@
       else if (SAVED_PHASES.has(entry.phase) && entry.op !== undefined)
         phase = await reapprovalOutcome(current, entry.op);
       // その間に別の操作を始めていたら、古い様子で上書きしない。
-      if (phase !== undefined && narrowings.get(client)?.narrowedAt === at) {
-        const { cleanup, ...rest } = entry;
-        // 再開の結果で、後始末が残っているかを決め直す（結果が無ければ、前のまま）。
-        const left = outcome === undefined ? cleanup : leftCleanup(outcome.failure);
+      if (phase !== undefined && narrowings.get(client)?.narrowedAt === at)
         narrowings.set(client, {
-          ...rest,
+          ...entry,
           ...(outcome === undefined ? {} : { op: outcome.op }),
-          ...(left === undefined ? {} : { cleanup: left }),
           phase,
         });
-      }
     }
     /* oxlint-enable eslint/no-await-in-loop */
-  }
-
-  /** 取り消しを確かめられなかった（後始末が残る）ときの、取り消しの段階の操作。 */
-  function leftCleanup(failure: unknown): PendingApproval | undefined {
-    return failure instanceof CancelPending ? failure.op : undefined;
   }
 
   function showLogoutFailure(cause: unknown): void {
@@ -332,8 +361,9 @@
         phase: cause.state,
         narrowedAt: cause.narrowedAt,
         ...(cause.op === undefined ? {} : { op: cause.op }),
-        ...(cause.reason instanceof CancelPending ? { cleanup: cause.reason.op } : {}),
       });
+      if (cause.reason instanceof CancelPending)
+        cleanups.set(cause.reason.op.operationId, { op: cause.reason.op, saved: false });
     } else if (cause instanceof RevokeUnsettled) {
       // 1 段目の取り消しの結果をログで照合した（L-c）。検証できたことだけを言い、今の効力は一覧に任せる（L73）。
       error =
@@ -551,20 +581,6 @@
             </button>
           </div>
         {/if}
-        {#if narrowings.get(client)?.cleanup !== undefined}
-          <!-- 承認の停止（この操作の結果）とは別に、残っている後始末だけを言う（L73）。 -->
-          <p class="muted small" data-testid="cleanup">
-            この操作で書いた仮の記録の取り消し（後始末）が、まだ終わっていません（この操作で許可が付与されることはありません）。
-            {#if narrowings.get(client)?.unsaved}
-              この端末に保存できなかったため、ページを閉じると、この後始末は引き継げません。
-            {/if}
-          </p>
-          <div class="actions">
-            <button type="button" class="secondary" disabled={busy} onclick={resumeReapproval}>
-              後始末を続ける
-            </button>
-          </div>
-        {/if}
         {#if listFailed && phase !== "narrowing"}
           <p class="muted small" data-testid="list-unconfirmed">
             いまの一覧を取得できなかったため、許可の表示は古いかもしれません（確かめられていません）。
@@ -572,8 +588,26 @@
         {/if}
       </div>
     {/snippet}
+    {#snippet cleanupNotice(client: string, withName: boolean)}
+      {@const name = withName ? `${short(client)} ` : ""}
+      <!-- 承認の停止（この操作の結果）とは別に、確かめられていない後始末だけを言う（L73）。 -->
+      <p class="muted small" data-testid="cleanup" data-client={client}>
+        {name}この操作で書いた仮の記録の取り消しが完了したか、まだ確認できていません（この操作で許可が付与されることはありません）。
+        {#if cleanupOf(client).some((entry) => !entry.saved)}
+          取り消しの段階をこの端末に保存できなかったため、ページを閉じると、この後始末は引き継げません。
+        {/if}
+      </p>
+      <div class="actions">
+        <button type="button" class="secondary" disabled={busy} onclick={resumeReapproval}>
+          後始末を続ける
+        </button>
+      </div>
+    {/snippet}
     {#each narrowingsWithoutRow as [client] (client)}
       {@render narrowingNotice(client, true)}
+    {/each}
+    {#each cleanupsWithoutRow as client (client)}
+      {@render cleanupNotice(client, true)}
     {/each}
     {#each stoppedWithoutRow as [client, message] (client)}
       <p class="error" role="alert">{short(client)} {message}</p>
@@ -637,6 +671,9 @@
         {/if}
         {#if narrowings.has(row.client)}
           {@render narrowingNotice(row.client, false)}
+        {/if}
+        {#if cleanupOf(row.client).length > 0}
+          {@render cleanupNotice(row.client, false)}
         {/if}
         {#if stopped.has(row.client)}
           <p class="error" role="alert">{stopped.get(row.client)}</p>
