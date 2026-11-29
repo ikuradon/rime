@@ -12,6 +12,8 @@ import {
   type ClientSettings,
 } from "./clients.ts";
 import { stubStorage } from "./flow-support.ts";
+import { snapshotOf } from "./client-settings.ts";
+import { ApprovalStopped } from "./client-reapproval.ts";
 import {
   blockedClient,
   blockedKeys,
@@ -138,6 +140,52 @@ test.skipIf(!available)(
     expect(await resumeApprovals(settings)).toBe(1);
     expect(loadPending(settings)).toEqual([]);
     expect((await stateOf(settings, first.key))?.blocked).toBe(false);
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "N3: when the server refuses and the cancellation cannot be written, the saved operation is kept until the cancellation is",
+  async () => {
+    const { owner, settings, client, generation } = await blockedClient(server, 6);
+    await approveClient(settings, client, "unblock", minimal, generation);
+    // 取り消し（cancel_session）の追記だけが一時的に失敗する。
+    const failing = {
+      ...settings,
+      log: {
+        ...owner.log,
+        catchUp: owner.log.catchUp.bind(owner.log),
+        appendDecision: (after: Parameters<typeof owner.log.appendDecision>[0], entry: Parameters<typeof owner.log.appendDecision>[1]) =>
+          entry.kind === "cancel_session"
+            ? Promise.resolve({ result: "unavailable", reason: "transport" } as const)
+            : owner.log.appendDecision(after, entry),
+      },
+    };
+    // 古い世代のフォーム: サーバがはっきり拒否する（この操作は効かない）。
+    const refused = await approveClient(failing, client, "unblock", minimal, generation).catch(
+      (error: unknown) => error,
+    );
+    expect(refused).toBeInstanceOf(ApprovalStopped);
+    expect(refused).toMatchObject({ code: "conflict" });
+    // 仮の記録は残っている。取り消しを書くまで、再開の情報（取り消しの段階）を消さない。
+    const provisional = async () =>
+      [...(await snapshotOf(settings.log)).pending.values()].filter(
+        ({ record }) => record.kind === "approve_session",
+      );
+    expect(await provisional()).toHaveLength(1);
+    expect(loadPending(settings)).toMatchObject([{ stage: "cancel", client }]);
+    // 再開: 取り消しを書いて保存を消す。結果は停止のまま（承認し直しとは数えない）。
+    const settled: unknown[] = [];
+    await expect(
+      resumeApprovals(settings, (_, error) => {
+        settled.push(error);
+      }),
+    ).rejects.toBeInstanceOf(ApprovalStopped);
+    expect(settled).toHaveLength(1);
+    expect(settled[0]).toBeInstanceOf(ApprovalStopped);
+    expect(await provisional()).toEqual([]);
+    expect(loadPending(settings)).toEqual([]);
+    expect(await stateOf(settings, client)).toMatchObject({ blocked: false, connected: true });
   },
   90_000,
 );

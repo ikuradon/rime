@@ -15,6 +15,7 @@ import type { Account } from "./account-flow.ts";
 import { snapshotOf } from "./client-settings.ts";
 import {
   NarrowedOnly,
+  RevokeUnsettled,
   revokeRange,
   revokeScope,
   saveGrant,
@@ -812,6 +813,252 @@ test.skipIf(!available)(
       expect(await decision(settings, client, sign(6))).toBe("allow");
       expect(await decision(settings, client, encrypt)).toBe("allow");
       expect(await decision(settings, client, sign(45_000))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+// ───── I3b-2t+（t189 L-a・L-c）: 追記があいまいに失敗したら、この操作の記録の有無をログで照合する ─────
+
+/**
+ * `kind` の追記の結果を、あいまいにする（appendDecision が unavailable を返す）。
+ * - lost: 最初の一回だけ、サーバには届いて確定し、応答（と追記のあとの照合）を失う。
+ * - unsent: 最初の一回だけ、届かない。失敗を返す前に `between`（別のタブの操作。head が進む）を挟む。
+ * - down: この kind の追記は、ずっと届かない（あとの照合の送り直しも）。
+ */
+function ambiguousAppend(
+  settings: ClientSettings,
+  kind: "restrict" | "approve_session",
+  mode: "lost" | "unsent" | "down",
+  between?: () => Promise<unknown>,
+): ClientSettings & { failed: number[] } {
+  const { log } = settings;
+  const failed: number[] = [];
+  return {
+    ...settings,
+    failed,
+    log: {
+      ...log,
+      catchUp: log.catchUp.bind(log),
+      issueBunkerSecret: log.issueBunkerSecret.bind(log),
+      rotateEpoch: log.rotateEpoch.bind(log),
+      async appendDecision(after, entry) {
+        if (entry.kind !== kind || (mode !== "down" && failed.length > 0))
+          return log.appendDecision(after, entry);
+        failed.push(after.head.seq);
+        if (mode === "lost") {
+          const reply = await log.appendDecision(after, entry);
+          expect(reply.result).toBe("appended");
+        } else await between?.();
+        return { result: "unavailable", reason: "transport" } as const;
+      },
+    },
+  };
+}
+
+test.skipIf(!available)(
+  "L-a shared (API 2): the re-approval's provisional record reached the server but its reply was lost; the operation is not reported as stopped and goes on to re-approve",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const lossy = ambiguousAppend(settings, "approve_session", "lost");
+      const result = await revokeRange(lossy, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(lossy.failed).toHaveLength(1);
+      // 修正の前は、仮の記録がログにあるのに state: "stopped"（画面は「止めたと確かめました」）だった。
+      expect(result).not.toMatchObject({ state: "stopped" });
+      // 仮の記録があると確かめたので、通常どおり StartSessionRequest と確定へ進む。
+      expect(result).toBe("reapproved");
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, encrypt)).toBe("allow");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "L-a legacy (API 1): a lost reply of the provisional record is checked against the log, not reported as stopped",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client, row } = await legacyWithRange(server);
+      const lossy = ambiguousAppend(settings, "approve_session", "lost");
+      const result = await saveGrant(lossy, row, v1Kept).catch((error: unknown) => error);
+      expect(result).not.toMatchObject({ state: "stopped" });
+      expect(result).toBe("reapproved");
+      expect(await decision(settings, client, sign(3))).toBe("allow");
+      expect(await decision(settings, client, sign(7))).toBe("deny");
+      expect(loadPending(settings)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "L-a: a provisional record that never reached the server, verified absent after the head moved, is reported as not applied (not 'stopped by a conflict')",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      // 届かなかった間に、別のタブが kind 1 を取り消す（head が進む）。
+      const lossy = ambiguousAppend(settings, "approve_session", "unsent", () =>
+        revokeScope(settings, client, { signKind: 1 }),
+      );
+      const failure = await revokeRange(lossy, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(NarrowedOnly);
+      expect(failure).toMatchObject({ state: "not_applied", pending: false, client });
+      expect(narrowedOnly(failure).op).toBeUndefined();
+      // この操作の仮の記録は無く、保存も残らない。許可は取り消したまま。
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      expect(await decision(settings, client, encrypt)).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "L-a: when the provisional record cannot be checked, the re-approval is unconfirmed and resumable; resuming verifies or writes it and confirms",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const down = ambiguousAppend(settings, "approve_session", "down");
+      const failure = await revokeRange(down, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(NarrowedOnly);
+      const { narrowedAt } = narrowedOnly(failure);
+      // 照合（同じ記録の送り直し）も届かない: 止まったとも、保留とも言わない。続けられる。
+      expect(failure).toMatchObject({ state: "unconfirmed", pending: true });
+      expect(down.failed.length).toBeGreaterThanOrEqual(2);
+      expect(loadPending(settings)).toMatchObject([
+        { stage: "provisional", client, shown: { narrowedAt } },
+      ]);
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      // 続ける（ログに届くようになった）: 仮の記録を確かめて（無ければ同じ照合で書いて）、確定まで進める。
+      const settled: unknown[] = [];
+      await expect(
+        resumeApprovals(settings, (_, error) => {
+          settled.push(error);
+        }),
+      ).resolves.toBe(1);
+      expect(settled).toEqual([undefined]);
+      expect(loadPending(settings)).toEqual([]);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "L-a: a resumable provisional record that another tab's revoke overtook is resumed as stopped; nothing it revoked comes back",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const down = ambiguousAppend(settings, "approve_session", "down");
+      const failure = await revokeRange(down, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({ state: "unconfirmed", pending: true });
+      // 保留のあいだに、別のタブが同じアプリを取り消す（後から来た取り消しが勝つ）。
+      await revokeScope(settings, client, { signKind: 6 });
+      const stopped: unknown[] = [];
+      await expect(
+        resumeApprovals(settings, (_, error) => {
+          stopped.push(error);
+        }),
+      ).rejects.toBeInstanceOf(ApprovalStopped);
+      expect(stopped).toHaveLength(1);
+      await expect(
+        reapprovalOutcome(settings, required(narrowedOnly(failure).op, "my operation"), stopped[0]),
+      ).resolves.toBe("stopped");
+      expect(loadPending(settings)).toEqual([]);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      expect(await decision(settings, client, sign(1))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "L-c shared (API 2): the first step's revoke reached the server but its reply was lost; it is verified and the kept grants are re-approved, not silently lost",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const before = narrowingOf(await snapshotOf(settings.log), client);
+      const lossy = ambiguousAppend(settings, "restrict", "lost");
+      // 修正の前は、汎用のエラー（unavailable）だけで、残す許可は取り消されたまま黙って失われた。
+      await expect(revokeRange(lossy, row, { from: 40_000, to: 50_000 })).resolves.toBe(
+        "reapproved",
+      );
+      expect(lossy.failed).toHaveLength(1);
+      expect(narrowingOf(await snapshotOf(settings.log), client)).toBeGreaterThan(before);
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, encrypt)).toBe("allow");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+      expect(loadPending(settings)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "L-c: a revoke that never reached the server, verified absent, changed nothing; one that cannot be checked is unconfirmed",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      // 届かなかった間に、別のタブが別のアプリの許可を変える代わりに、同じアプリの kind 1 を取り消す（head が進む）。
+      const unsent = ambiguousAppend(settings, "restrict", "unsent", () =>
+        revokeScope(settings, client, { signKind: 1 }),
+      );
+      const absent = await revokeRange(unsent, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(absent).toBeInstanceOf(RevokeUnsettled);
+      expect(absent).toMatchObject({ client, recorded: false });
+      // この操作は何も変えていない: 範囲と kind 6・暗号は残る（kind 1 は別のタブの取り消し）。
+      expect(await decision(settings, client, sign(45_000))).toBe("allow");
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, sign(1))).toBe("ask");
+      expect(loadPending(settings)).toEqual([]);
+
+      const shown = await rowOf(settings, client);
+      const down = ambiguousAppend(settings, "restrict", "down");
+      const unknown = await revokeRange(down, shown, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(unknown).toBeInstanceOf(RevokeUnsettled);
+      expect(unknown).toMatchObject({ client, recorded: undefined });
+      expect(loadPending(settings)).toEqual([]);
     } finally {
       await server.close();
     }
