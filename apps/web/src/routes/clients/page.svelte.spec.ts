@@ -6,7 +6,6 @@ import { LogoutStopped, type LogoutResumeResult } from "../../lib/ui/client-logo
 import type * as ClientPermissions from "../../lib/ui/client-permissions.ts";
 import type { PendingApproval } from "../../lib/ui/client-pending.ts";
 import type * as ClientReapproval from "../../lib/ui/client-reapproval.ts";
-import type * as Clients from "../../lib/ui/clients.ts";
 import { required } from "../../lib/ui/flow-support.ts";
 import { ACCOUNT_CHANNEL } from "../../lib/ui/confirm-contract.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
@@ -64,7 +63,8 @@ vi.mock("../../lib/ui/clients.ts", async (original) => ({
   ApprovalUnconfirmed: (
     await vi.importActual<typeof ClientReapproval>("../../lib/ui/client-reapproval.ts")
   ).ApprovalUnconfirmed,
-  ApprovalPending: (await original<typeof Clients>()).ApprovalPending,
+  // 実物のクラス（まだ受理されていない失敗）。ApiFailure と同じ形の構築子。
+  ApprovalPending: (await original<{ ApprovalPending: typeof ApiFailure }>()).ApprovalPending,
 }));
 vi.mock("../../lib/ui/client-permissions.ts", async (original) => ({
   ...(await original<typeof ClientPermissions>()),
@@ -1260,7 +1260,9 @@ test("t198-3 same client: the next narrowing of the same app, even when it stops
 
 test("t198-4: a single-step change refused only transiently says it is not settled yet and how to continue, never that it stopped or grants nothing", async () => {
   protocol.value = 2;
-  const { ApprovalPending } = await vi.importActual<typeof Clients>("../../lib/ui/clients.ts");
+  const { ApprovalPending } = await vi.importActual<{ ApprovalPending: typeof ApiFailure }>(
+    "../../lib/ui/clients.ts",
+  );
   mocks.listClients.mockResolvedValue([
     { ...row(false), permissionsV2: { signKinds: [], crypto: [] } },
   ]);
@@ -1268,7 +1270,7 @@ test("t198-4: a single-step change refused only transiently says it is not settl
   render(Page);
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "権限" }));
-  await user.click(screen.getAllByRole("switch")[0] ?? screen.getByRole("switch"));
+  await user.click(required(screen.getAllByRole("switch")[0], "a kind switch"));
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("この操作は、まだ確定していません");
   expect(alert.textContent).toContain("一覧を更新する");

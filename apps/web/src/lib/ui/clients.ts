@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-classes-per-file -- 確定の停止の理由と、まだ受理されていない失敗を、同じ流れの隣に置く
 import type { ClientSession, ClientSessionList } from "@rime/api-types";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
@@ -111,11 +112,15 @@ export async function restrictClient(
 
 /** 結果が分からない（サーバ側で適用済みかもしれない。2xx の本文を読めない invalid_response も）失敗の種類。 */
 const UNKNOWN_OUTCOME = new Set(["network", "unavailable", "internal", "invalid_response"]);
-
 /**
- * 確定を書かずに止める理由。`resolved`: 別のタブ・端末がこの承認をすでに取り消していた（解決済みと確かめた競合）。
- * そうでなければ、画面に出したときから権限・接続・狭める位置が変わっていた（この端末が取り消す）。
+ * 送り直しても受理されないと証明できる拒否は conflict だけ（世代は単調に増える。rime-server の change_session）。ほかの
+ * 拒否は記録されず、別のタブ・古いコピーの送り直しが受理され得るので終端にしない（`ApprovalPending`、t198-4）。
  */
+const PROVEN_REFUSAL = new Set(["conflict"]);
+/** サーバがまだ受理していない（拒否は証明されていない）。保存を残し、再開で送り直す。停止とは言わない。 */
+export class ApprovalPending extends ApiFailure {}
+
+/** 確定を書かずに止める理由。`resolved`: 別のタブ・端末が取り消し済み。そうでなければ表示から変わった（取り消す）。 */
 class ConfirmStop extends Error {
   constructor(readonly resolved: boolean) {
     super("confirmation stopped");
@@ -146,7 +151,7 @@ async function startSession(settings: ClientSettings, op: PendingApproval): Prom
 /**
  * HTTP の確定とログの追記を分けて進める。
  * - 仮の記録の結果が分からない（provisional）: ログで照合してから進める（`settleProvisional`）。
- * - サーバが拒否した（世代の不一致など）: 仮の記録を取り消す。取り消しを書くまで保存を残す（cancel の段階、N3）。
+ * - 送り直しても受理されない拒否: 仮の記録を取り消す（N3）。ほかの拒否は保存を残して `ApprovalPending`。
  * - 結果が分からない: 同じ op_id で再送し、それでも分からなければ保存した操作を残して利用者に伝える。
  * - 受理済み: ログの確定だけを再試行する。確定できなくても取り消さない（操作は保存して引き継ぐ）。
  */
@@ -166,11 +171,10 @@ async function finishApproval(
     try {
       row = await startSession(settings, op);
     } catch (error) {
-      if (error instanceof ApiFailure && !UNKNOWN_OUTCOME.has(error.code)) {
-        // サーバがはっきり拒否した（同じ op_id ではもう受理されない）＝この操作は効かない。
-        return cancelRejected(settings, op, error);
-      }
-      throw error;
+      if (!(error instanceof ApiFailure) || UNKNOWN_OUTCOME.has(error.code)) throw error;
+      // 送り直しても受理されないと証明できる拒否だけが、この操作の終わり（仮の記録を取り消す）。
+      if (PROVEN_REFUSAL.has(error.code)) return cancelRejected(settings, op, error);
+      throw new ApprovalPending(error.code, error.status, error.retry_after_ms);
     }
     savePending(settings, { ...op, stage: "confirm" });
   }
@@ -230,12 +234,10 @@ async function confirmApproval(settings: ClientSettings, op: PendingApproval): P
 
 /**
  * block の解除と、承認のし直し。広げる変更なので仮の記録 → StartSessionRequest → 確定の順。
- * `expectedGeneration` は利用者に見せた行の世代。サーバが 409 を返したら、取り直して再判断してもらう。
- * 版 1 は Permissions、版 2 は PermissionsV2 を記録する（権限ログの版が受け付ける形）。
- * `shown`（画面に出した権限と接続の位置）を渡すと、仮の記録と確定のそれぞれの追記の直前に最新ログと照合し、
- * 変わっていれば（別の端末・タブの取り消しなど、サーバの世代には現れない変更）conflict で止める。
- * `recorded` には仮の記録を書いた操作を渡す（確定の結果があいまいなとき、保存の有無に依らず照合できる、M2a）。
- * 仮の記録の追記の結果が分からないときは、ログで照合する（L-a、`writeProvisional`）。
+ * `expectedGeneration` は利用者に見せた行の世代（409 なら取り直して再判断）。版 1 は Permissions、版 2 は PermissionsV2。
+ * `shown`（画面に出した権限と接続の位置）を渡すと、仮の記録と確定の追記の直前に最新ログと照合し、変わっていれば
+ * （サーバの世代に現れない別の端末・タブの取り消しなど）conflict で止める。`recorded` には仮の記録を書いた操作を
+ * 渡す（M2a）。仮の記録の追記の結果が分からないときは、ログで照合する（L-a、`writeProvisional`）。
  */
 export async function approveClient(
   settings: ClientSettings,

@@ -6,6 +6,7 @@
   import { app } from "../../lib/ui/app.svelte.ts";
   import { LogoutStopped } from "../../lib/ui/client-logout.ts";
   import {
+    ApprovalPending,
     approveClient,
     listClients,
     logoutClient,
@@ -232,8 +233,7 @@
       if (![...outcomes.values()].some(({ failure }) => failure === cause)) otherFailure ??= cause;
     }
     if (others > 0) notice ||= "中断していた承認を完了しました。";
-    if (otherFailure !== undefined)
-      error ||= `中断していた承認を完了できませんでした。${describeError(otherFailure)}`;
+    if (otherFailure !== undefined) error ||= resumedFailureText(otherFailure);
     await settleNarrowings(current, outcomes);
     markUnsaved(current);
   }
@@ -351,6 +351,18 @@
     };
   });
 
+  /** 再開した承認の失敗の文。まだ受理されていないだけなら、終端とは言わない。 */
+  function resumedFailureText(cause: unknown): string {
+    return cause instanceof ApprovalPending
+      ? pendingText(cause)
+      : `中断していた承認を完了できませんでした。${describeError(cause)}`;
+  }
+
+  /** まだ受理されていない（終端ではない）操作の文。 */
+  function pendingText(cause: ApprovalPending): string {
+    return `この操作は、まだ確定していません（${describeError(cause)}）。この端末に保存した操作は、「一覧を更新する」で続けられます。`;
+  }
+
   /** 操作の失敗を、検証できたことだけで伝える（L73）。 */
   function showFailure(cause: unknown, logout: string | undefined): void {
     // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
@@ -370,6 +382,9 @@
         cause.recorded === false
           ? "この操作の取り消しは記録されていないと確かめました。この操作では、何も変わっていません。もう一度操作できます。"
           : "この操作の取り消しが記録されたか、確かめられていません（未確定）。いまの許可は一覧で確かめ、必要なら許可し直してください。";
+    } else if (cause instanceof ApprovalPending) {
+      // サーバがまだ受理していない（拒否は証明されていない）。止まったとも、付与されないとも言わない（L73、t198-4）。
+      error = pendingText(cause);
     } else if (failureCode(cause) === "conflict") {
       editing = undefined;
       error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
