@@ -1,4 +1,5 @@
 import { parseUri } from "../signer/outbound.ts";
+import { expandTemplate, type PermissionTemplate } from "../signer/templates.ts";
 import type { ClientMeta } from "./client-meta.ts";
 import type { Nip46Method, Permissions } from "../policy/index.ts";
 
@@ -81,9 +82,12 @@ export function formatKindRanges(ranges: readonly { from: number; to: number }[]
   return ranges.map(({ from, to }) => (from === to ? `${from}` : `${from}-${to}`)).join(", ");
 }
 
+/** 申告が無いときの文。「申告なし」の一語だと「何も求めていない」「許可なし」とも読めるので、主語を付ける。 */
+export const NO_CLAIMS = "アプリは、求める操作を申告していません";
+
 /** 要求の表示。クライアントが何も申告していなければ、その旨を出す（既定の許可とは別）。 */
 export function describeRequested(permissions: Permissions): string {
-  return permissions.methods.length === 0 ? "申告なし" : describePermissions(permissions);
+  return permissions.methods.length === 0 ? NO_CLAIMS : describePermissions(permissions);
 }
 
 export function describePermissions(permissions: Permissions): string {
@@ -112,6 +116,8 @@ export interface NostrConnectInfo {
   /** 申告値は無害化済み。画像は読まない。常に「未検証」と一緒に出す（5.5）。 */
   meta: ClientMeta;
   requested: Permissions;
+  /** `perms` の原文（無害化前）。カードと付与の展開（`expandTemplate`）にだけ渡す。表示しない。 */
+  requestedRaw: string | null;
 }
 
 /** 画面の確認用に nostrconnect:// の中身を読む。検査は署名器の `parseUri` と同じ。形が違えば null。 */
@@ -124,8 +130,26 @@ export function readNostrConnect(uri: string): NostrConnectInfo | null {
       relays,
       meta,
       requested: parseRequestedPermissions(requestedPermissions),
+      requestedRaw: requestedPermissions,
     };
   } catch {
     return null;
   }
+}
+
+/**
+ * 従来の方式（版 1）で、テンプレートのカードを付与に写す。署名の kind はカードと同じ `expandTemplate` の結果を
+ * 一つずつの範囲にし、公開鍵を教えることは最小と同じく含める。これ以外（暗号など）は付与しない。
+ */
+export function templatePermissions(
+  template: PermissionTemplate,
+  requested: string | null,
+): Permissions {
+  const kinds = expandTemplate(template, requested).signKinds;
+  return kinds.length === 0
+    ? MINIMAL_PERMISSIONS
+    : {
+        methods: ["get_public_key", "sign_event"],
+        kinds: kinds.map((kind) => ({ from: kind, to: kind })),
+      };
 }

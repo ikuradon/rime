@@ -14,20 +14,19 @@
     validSelection,
     type SharedSelection,
   } from "../../signer/shared-proposal.ts";
-  import { parsePermissionClaims, type PermissionTemplate } from "../../signer/templates.ts";
+  import type { PermissionTemplate } from "../../signer/templates.ts";
   import { NO_META } from "../client-meta.ts";
   import { confirmView, templateCards } from "../confirm-view.ts";
   import { alwaysConfirmKinds, kindLabel } from "../kinds.ts";
-  import { METHOD_LABELS } from "../permissions.ts";
   import type { Account } from "../account-flow.ts";
   import Countdown from "./Countdown.svelte";
   import Icon from "./Icon.svelte";
   import Steps, { type Step } from "./Steps.svelte";
+  import TemplateChoice from "./TemplateChoice.svelte";
   import UnverifiedClient from "./UnverifiedClient.svelte";
 
   let { account, job }: { account: Account; job: string } = $props();
   let row = $state<SharedApprovalRow>();
-  const claims = $derived(parsePermissionClaims(row?.display.requestedPermissions ?? null));
   let phase = $state<
     "waiting" | "completed" | "signature_expired" | "expired_with_response" | "closed"
   >("waiting");
@@ -247,54 +246,7 @@
       <span class="note-title">名前とサイトは、アプリが自分で名乗った値です</span>
       確かめられていません。心当たりがなければ「拒否」を選んでください。
     </div>
-    <h2 class="section">アプリが求めた操作（自己申告）</h2>
-    <ul class="list">
-      {#if !claims.declared}
-        <li><span class="tx"><b>申告なし</b></span></li>
-      {:else if claims.signKinds.length === 0 && claims.crypto.length === 0}
-        <li><span class="tx"><b>認識できる申告なし</b></span></li>
-      {:else}
-        {#if claims.signKinds.length > 0}
-          <li>
-            <span class="ic"><Icon name="note" /></span>
-            <span class="tx">
-              <b>署名 kind {claims.signKinds.join("、")}</b>
-              <span>{claims.signKinds.map(kindLabel).join("、")}</span>
-            </span>
-          </li>
-        {/if}
-        {#each claims.crypto as method (method)}
-          <li>
-            <span class="ic"><Icon name="key" /></span>
-            <span class="tx">
-              <b>{METHOD_LABELS[method]}（初回確認）</b>
-              <span>初めて使うときに、あらためて確認します</span>
-            </span>
-          </li>
-        {/each}
-      {/if}
-    </ul>
-    <fieldset class="choices">
-      <legend>つなぐ範囲を選ぶ</legend>
-      {#each cards as card (card.id)}
-        <label class="choice">
-          <input type="radio" name="template" value={card.id} bind:group={template} />
-          <span class="tx">
-            <b>
-              {card.label}
-              {#if card.recommended}<span class="chip vio">おすすめ</span>{/if}
-            </b>
-            <span>{card.summary}</span>
-            <span class="grants">{card.grants}</span>
-          </span>
-        </label>
-      {/each}
-    </fieldset>
-    <p class="muted small">
-      どのテンプレートでも、プロフィール・フォロー・削除・Relay 一覧・ウォレットなどは<strong>
-        毎回確認
-      </strong>します。許可は、あとから「アプリ」で変えられます。
-    </p>
+    <TemplateChoice requested={row.display.requestedPermissions} bind:template />
   {:else}
     {#if view.alwaysConfirm}
       <h2 class="section">いつも毎回確認する種類</h2>

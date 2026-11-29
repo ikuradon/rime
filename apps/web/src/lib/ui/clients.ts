@@ -1,10 +1,15 @@
 import type { ClientSession, ClientSessionList } from "@rime/api-types";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
+import type { PermissionsV2 } from "../sync/types.ts";
 import { loadLogouts } from "./client-logout.ts";
-import { append, pendingStorage, snapshotOf, type ClientSettings } from "./client-settings.ts";
+import { lastUsedOf, type LastUsed } from "./client-usage.ts";
+import { grantedNow, isV2, unchangedSince, type ShownGrant } from "./kind-grants.ts";
+import { append, snapshotOf, type ClientSettings } from "./client-settings.ts";
+import { clearPending, loadPending, savePending, type PendingApproval } from "./client-pending.ts";
 
 export { logoutClient, resumeLogouts } from "./client-logout.ts";
+export { loadPending, type PendingApproval } from "./client-pending.ts";
 export type { ClientSettings } from "./client-settings.ts";
 
 export interface ClientRow {
@@ -17,6 +22,10 @@ export interface ClientRow {
   session: ClientSession | undefined;
   connectionSeq: number;
   logoutPending: boolean;
+  /** 版 2（共有）の、端末の判断が使う権限（署名の kind・旧版の範囲・相手ごとの暗号）。版 1 では undefined。 */
+  permissionsV2?: PermissionsV2;
+  /** 版 2 の検証済みの履歴から: このアプリの成功した署名・暗号の最後の時刻（接続・再公開・拒否・失敗を除く）。 */
+  lastUsed?: LastUsed;
 }
 
 /** 一覧: 権限ログの状態（端末が判断した正）とサーバの行（世代）を合わせる。 */
@@ -31,9 +40,13 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
       .filter((row) => row.signer_key === settings.signerKey)
       .map((row) => [row.client_key, row] as const),
   );
+  const shared = settings.api.protocol === 2;
+  const used = lastUsedOf(snapshot.shared?.history);
   const rows = new Map<string, ClientRow>();
   for (const [client, state] of snapshot.clients) {
     const session = sessions.get(client);
+    const v2 = shared ? snapshot.permissionsV2?.(client) : undefined;
+    const lastUsed = used.get(client);
     rows.set(client, {
       client,
       connected: state.connected,
@@ -42,6 +55,8 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
       session,
       connectionSeq: snapshot.connectionSeq?.(client) ?? 0,
       logoutPending: pending.has(client),
+      ...(v2 === undefined ? {} : { permissionsV2: v2 }),
+      ...(lastUsed === undefined ? {} : { lastUsed }),
     });
   }
   for (const [client, session] of sessions) {
@@ -83,63 +98,14 @@ export async function restrictClient(
 // 2xx の本文を読めない invalid_response も、サーバが適用したかどうか分からない。
 const UNKNOWN_OUTCOME = new Set(["network", "unavailable", "internal", "invalid_response"]);
 
-/** 中断しても引き継げるように、非秘密の操作だけを保存する。 */
-export interface PendingApproval {
-  operationId: string;
-  client: string;
-  expectedGeneration: number;
-  kind: "unblock" | "reauthorize";
-  permissions: Permissions;
-  /** http: StartSessionRequest の結果が未確定。confirm: サーバは受理済みで、ログの確定だけが残る。 */
-  stage: "http" | "confirm";
-}
-
-// 操作 ID ごとに別のキーへ保存する。別のタブの操作を上書き・削除しない。
-function pendingPrefix(settings: ClientSettings): string {
-  return `rime.pending-approval:${settings.accountId}:`;
-}
-
-function parsePending(text: string | null): PendingApproval | undefined {
-  try {
-    const value: unknown = JSON.parse(text ?? "null");
-    if (
-      value !== null &&
-      typeof value === "object" &&
-      "operationId" in value &&
-      "stage" in value &&
-      "client" in value
-    ) {
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- 自分で書いた形を検査済み
-      return value as PendingApproval;
-    }
-  } catch {
-    // 壊れた記録は無いものとして扱う
+/**
+ * 確定を書かずに止める理由。`resolved`: 別のタブ・端末がこの承認をすでに取り消していた（解決済みと確かめた競合）。
+ * そうでなければ、画面に出したときから権限・接続・狭める位置が変わっていた（この端末が取り消す）。
+ */
+class ConfirmStop extends Error {
+  constructor(readonly resolved: boolean) {
+    super("confirmation stopped");
   }
-  return undefined;
-}
-
-/** 保存してある中断中の承認すべて。 */
-export function loadPending(settings: ClientSettings): PendingApproval[] {
-  const storage = pendingStorage(settings);
-  const prefix = pendingPrefix(settings);
-  const keys = Array.from({ length: storage.length }, (_, index) => storage.key(index)).filter(
-    (key): key is string => key?.startsWith(prefix) === true,
-  );
-  return keys
-    .map((key) => parsePending(storage.getItem(key)))
-    .filter((entry): entry is PendingApproval => entry !== undefined);
-}
-
-function savePending(settings: ClientSettings, pending: PendingApproval): void {
-  pendingStorage(settings).setItem(
-    pendingPrefix(settings) + pending.operationId,
-    JSON.stringify(pending),
-  );
-}
-
-/** 自分の操作だけを消す。 */
-function clearPending(settings: ClientSettings, operationId: string): void {
-  pendingStorage(settings).removeItem(pendingPrefix(settings) + operationId);
 }
 
 /** StartSessionRequest。結果が分からないときは同じ op_id で数回送り直す（サーバは受理済みなら同じ応答を返す）。 */
@@ -189,21 +155,64 @@ async function finishApproval(
     }
     savePending(settings, { ...op, stage: "confirm" });
   }
-  await record(settings, { kind: "confirm_session", operationId: op.operationId });
+  await confirmApproval(settings, op);
   clearPending(settings, op.operationId);
   return row;
 }
 
 /**
+ * 確定（confirm_session）も条件付きで追記する（L68 の R2）。最新のログで次を照合し、どれかが崩れていれば
+ * 確定せずに仮の記録を取り消して conflict を返す（版 1・2 の known→known はサーバの世代を進めないので、サーバの行は元のまま）。
+ * - 画面に出した権限と接続の位置のまま（仮の記録のあとの取り消し、先に確定した別の承認し直し）。
+ * - 仮の記録より後に狭める記録が無い（R2a。投影は `lastNarrowing > 仮の記録の位置` のとき付与を適用しないので、
+ *   効果が同じ重複の取り消しでも、確定すると「成功したのに付与されない」になる）。
+ * 保留を消すのは、解決を確かめたときだけ（R2b）: 確定・取り消しを書けた、または別のタブの解決を確かめた。
+ * head の競合が続いて書けなかったときは confirm の段階のまま残し、再開で同じ照合をやり直す。
+ */
+async function confirmApproval(settings: ClientSettings, op: PendingApproval): Promise<void> {
+  const { shown } = op;
+  if (shown === undefined) {
+    await record(settings, { kind: "confirm_session", operationId: op.operationId });
+    return;
+  }
+  try {
+    await append(settings, { kind: "confirm_session", operationId: op.operationId }, (snapshot) => {
+      const provisional = snapshot.pending.get(op.operationId);
+      if (provisional === undefined)
+        return grantedNow(snapshot, op.client, op.permissions)
+          ? Promise.resolve(false)
+          : Promise.reject(new ConfirmStop(true));
+      const narrowed = (snapshot.lastNarrowing?.(op.client) ?? 0) > provisional.originSeq;
+      return !narrowed && unchangedSince(snapshot, op.client, shown)
+        ? Promise.resolve(true)
+        : Promise.reject(new ConfirmStop(false));
+    });
+  } catch (error) {
+    if (!(error instanceof ConfirmStop)) throw error;
+    if (error.resolved) {
+      clearPending(settings, op.operationId);
+      throw new ApiFailure("conflict");
+    }
+    await record(settings, { kind: "cancel_session", operationId: op.operationId });
+    clearPending(settings, op.operationId);
+    throw new ApiFailure("conflict");
+  }
+}
+
+/**
  * block の解除と、承認のし直し。広げる変更なので仮の記録 → StartSessionRequest → 確定の順。
  * `expectedGeneration` は利用者に見せた行の世代。サーバが 409 を返したら、取り直して再判断してもらう。
+ * 版 1 は Permissions、版 2 は PermissionsV2 を記録する（権限ログの版が受け付ける形）。
+ * `shown`（画面に出した権限と接続の位置）を渡すと、仮の記録と確定のそれぞれの追記の直前に最新ログと照合し、
+ * 変わっていれば（別の端末・タブの取り消しなど、サーバの世代には現れない変更）conflict で止める。
  */
 export async function approveClient(
   settings: ClientSettings,
   client: string,
   kind: "unblock" | "reauthorize",
-  permissions: Permissions,
+  permissions: Permissions | PermissionsV2,
   expectedGeneration: number,
+  shown?: ShownGrant,
 ): Promise<ClientSession | undefined> {
   const op: PendingApproval = {
     operationId: opId(),
@@ -211,15 +220,25 @@ export async function approveClient(
     expectedGeneration,
     kind,
     permissions,
+    ...(shown === undefined ? {} : { shown }),
     stage: "http",
   };
-  await append(settings, {
-    kind: "approve_session",
-    client,
-    operationId: op.operationId,
-    expectedGeneration,
-    effect: { kind, permissions },
-  });
+  await append(
+    settings,
+    {
+      kind: "approve_session",
+      client,
+      operationId: op.operationId,
+      expectedGeneration,
+      effect: isV2(permissions) ? { kind, permissionsV2: permissions } : { kind, permissions },
+    },
+    shown === undefined
+      ? undefined
+      : (snapshot) =>
+          unchangedSince(snapshot, client, shown)
+            ? Promise.resolve(true)
+            : Promise.reject(new ApiFailure("conflict")),
+  );
   return finishApproval(settings, op);
 }
 
@@ -244,9 +263,9 @@ export async function resumeApprovals(settings: ClientSettings): Promise<number>
   return done;
 }
 
-function record(
+async function record(
   settings: ClientSettings,
   decision: { kind: "confirm_session" | "cancel_session"; operationId: string },
 ): Promise<void> {
-  return append(settings, decision);
+  await append(settings, decision);
 }

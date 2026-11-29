@@ -1023,11 +1023,59 @@ ol.steps {
   outline-offset: 2px;
 }
 
-.choice input {
-  width: 1.3rem;
-  height: 1.3rem;
-  margin: 0.15rem 0 0;
+.choice:has(input:checked) .tx b {
+  color: var(--fg);
+}
+
+/*
+ * ラジオの丸は自前で描く（iOS の Safari は、暗い color-scheme で未選択の丸を黒く塗るため、選択と見分けにくい）。
+ * 未選択: 中が空の輪。選択: 輪＋中の点（形で区別する）。focus: 太い外枠。カードの「選択中」の文字でも示す。
+ */
+.choice input[type="radio"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 1.4rem;
+  height: 1.4rem;
+  margin: 0.1rem 0 0;
   flex: none;
+  border: 2px solid var(--muted);
+  border-radius: 50%;
+  background: transparent;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.choice input[type="radio"]::before {
+  content: "";
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 50%;
+  background: var(--ice);
+  transform: scale(0);
+}
+
+.choice input[type="radio"]:checked {
+  border-color: var(--ice);
+}
+
+.choice input[type="radio"]:checked::before {
+  transform: scale(1);
+}
+
+.choice input[type="radio"]:focus-visible {
+  outline: 3px solid var(--ice);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  .choice input[type="radio"] {
+    border-color: CanvasText;
+  }
+
+  .choice input[type="radio"]::before {
+    background: CanvasText;
+  }
 }
 
 .choice .tx {
@@ -1051,6 +1099,21 @@ ol.steps {
 .choice .tx .grants {
   color: var(--ice);
   margin-top: 0.25rem;
+}
+
+/* カードの見出しのチップ（おすすめ・選択中）は、説明文の色を継がない */
+.choice .tx b .chip {
+  display: inline-flex;
+  font-size: 0.78rem;
+  line-height: 1;
+}
+
+.choice .tx b .chip.ok {
+  color: var(--ok);
+}
+
+.choice .tx b .chip.vio {
+  color: var(--ice);
 }
 
 /* スイッチ（権限の設定）。状態は文字でも出す */
@@ -1360,4 +1423,72 @@ html {
 
 .list > li.setting label .tx {
   flex: 1;
+}
+
+/* ───── 接続アプリの一覧 ───── */
+ul.app-list > li.app-card {
+  margin: 0 0 0.75rem;
+}
+
+.app-card .app-states {
+  margin: 0.6rem 0 0.2rem;
+}
+
+.app-card .kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.8rem;
+  margin: 0.45rem 0 0;
+  font-size: 0.92rem;
+}
+
+.app-card .kv .kv-key {
+  color: var(--muted);
+  flex: none;
+}
+
+.app-card .kv .kv-val {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.app-card .perm-panel {
+  border-top: 1px solid var(--rule);
+  margin-top: 0.9rem;
+  padding-top: 0.2rem;
+}
+
+.app-card .perm-panel h3.section {
+  font-size: 0.95rem;
+  margin: 1rem 0.1rem 0.5rem;
+}
+
+.list.switches label.switch-row .tx {
+  flex: 1;
+  min-width: 0;
+}
+
+.list.switches label.switch-row .tx b {
+  display: block;
+  font-weight: 600;
+}
+
+.list.switches label.switch-row .tx span {
+  display: block;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.warn-text {
+  color: var(--danger) !important;
+}
+
+details.ended-apps {
+  margin: 1rem 0;
+}
+
+details.ended-apps > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 0.5rem 0.25rem;
 }

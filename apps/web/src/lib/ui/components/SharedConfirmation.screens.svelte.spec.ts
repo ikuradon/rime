@@ -162,6 +162,38 @@ test("connect: the cards follow what the app asked for, and the unverified clien
   expect(screen.getByText(client)).toBeTruthy();
 });
 
+test("connect without a declaration: a plain sentence instead of 申告なし (iPhone 2026-11-29, bug 1)", async () => {
+  await setup(connect());
+  const note = await screen.findByTestId("no-claims");
+  expect(note.textContent).toContain("このアプリは、求める操作を申告していません");
+  expect(note.textContent).toContain("テンプレートの範囲をそのまま使います");
+  expect(document.body.textContent).not.toMatch(/申告なし/u);
+});
+
+test("connect with a declaration Rime cannot automate says so, not 申告なし", async () => {
+  await setup(connect(","));
+  const note = await screen.findByTestId("no-claims");
+  // 整形で改行が入っても、表示は一つの空白になる。
+  expect(note.textContent?.replaceAll(/\s+/gu, " ")).toContain(
+    "Rime が自動にできる操作は含まれていません",
+  );
+  expect(document.body.textContent).not.toMatch(/申告なし/u);
+});
+
+const picked = () =>
+  [...document.querySelectorAll(".choice")].map((card) => card.querySelector(".picked") !== null);
+
+test("the chosen card is named in words, not only by colour (bug 2)", async () => {
+  await setup(connect());
+  await screen.findByText("アプリがつなぐことを求めています");
+  expect(picked()).toEqual([true, false, false]);
+  await userEvent.setup().click(screen.getByRole("radio", { name: /^基本/u }));
+  expect(picked()).toEqual([false, true, false]);
+  // 文字の「選択中」は読み上げに重ねない（ラジオの checked が状態を伝える）。
+  expect(document.querySelector(".picked")?.getAttribute("aria-hidden")).toBe("true");
+  expect(screen.getByRole<HTMLInputElement>("radio", { name: /^基本/u }).checked).toBe(true);
+});
+
 // ───── 署名の初めての種類 ─────
 
 test("first-time signing kind: once / always / deny, no checkbox, plain explanation", async () => {
