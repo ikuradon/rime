@@ -27,9 +27,15 @@ type Row = Pick<
   "client" | "permissions" | "permissionsV2" | "session" | "connectionSeq"
 >;
 
-/** 狭める記録は書けたが、残す許可の承認し直しが終わらなかった（許可はすべて取り消した状態）。 */
+/**
+ * 狭める記録は書けたが、残す許可の承認し直しがこの操作の中では終わらなかった。
+ * 承認し直しが保存されて再開を待っているか（`pending`）、取り消したままか（画面が一覧で確かめて伝える）。
+ */
 export class NarrowedOnly extends Error {
-  constructor(readonly reason: unknown) {
+  constructor(
+    readonly reason: unknown,
+    readonly client: string,
+  ) {
     super("narrowed but not re-approved");
   }
 }
@@ -57,7 +63,7 @@ export async function narrowTo(
   next: Permissions | PermissionsV2,
 ): Promise<void> {
   const shown = { permissions: shownOf(row), connectionSeq: row.connectionSeq };
-  await append(
+  const narrowedAt = await append(
     settings,
     { kind: "restrict", client: row.client, effect: { kind: "revoke" }, operationId: opId() },
     (snapshot) =>
@@ -65,15 +71,18 @@ export async function narrowTo(
         ? Promise.resolve(true)
         : Promise.reject(new ApiFailure("conflict")),
   );
-  if (nothingLeft(next)) return;
+  if (nothingLeft(next) || narrowedAt === undefined) return;
   const empty = isV2(next) ? { signKinds: [], crypto: [] } : { methods: [], kinds: [] };
   try {
+    // 承認し直しの基準は、自分の revoke の確定位置（最新の head から推定しない）。
+    // 仮の記録・確定のどちらの追記でも、これより新しい狭める記録があれば止める（N1）。
     await approveClient(settings, row.client, "reauthorize", next, row.session?.generation ?? 0, {
       permissions: empty,
       connectionSeq: row.connectionSeq,
+      narrowedAt,
     });
   } catch (error) {
-    throw new NarrowedOnly(error);
+    throw new NarrowedOnly(error, row.client);
   }
 }
 

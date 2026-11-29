@@ -12,7 +12,7 @@ import { sharedEffect } from "../signer/shared-ledger.ts";
 import { sharedProposal } from "../signer/shared-proposal.ts";
 import { expandTemplate } from "../signer/templates.ts";
 import { snapshotOf } from "./client-settings.ts";
-import { revokeRange, revokeScope, setSignKind } from "./client-permissions.ts";
+import { NarrowedOnly, revokeRange, revokeScope, setSignKind } from "./client-permissions.ts";
 import { kindSwitches, largeRanges } from "./client-view.ts";
 import {
   approveClient,
@@ -525,6 +525,127 @@ test.skipIf(!available)(
         crypto: [],
       });
       expect(await decision(settings, client, sign(6))).toBe("allow");
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+// ───── 差し戻し 3（N1）: 2 段の縮小の間の、別のタブの取り消しが勝つ ─────
+
+/**
+ * 別のタブ: 自分の restrict revoke が確定したあと、承認し直しの仮の記録（approve_session）を書く直前に、
+ * 同じアプリへの取り消しを一度だけ割り込ませる（同じアカウントの同じログを、別の設定から追記する）。
+ */
+function beforeReapproval(
+  settings: ClientSettings,
+  between: () => Promise<void>,
+  seen: number[],
+): ClientSettings {
+  let pending: (() => Promise<void>) | undefined = between;
+  const { log } = settings;
+  return {
+    ...settings,
+    log: {
+      ...log,
+      catchUp: log.catchUp.bind(log),
+      issueBunkerSecret: log.issueBunkerSecret.bind(log),
+      rotateEpoch: log.rotateEpoch.bind(log),
+      async appendDecision(after, entry) {
+        const run = entry.kind === "approve_session" ? pending : undefined;
+        if (run !== undefined) {
+          pending = undefined;
+          // 割り込む時点で、自分の revoke が確定済み（仮の記録が無い）ことを記録しておく。
+          seen.push((await snapshotOf(log)).pending.size);
+          await run();
+        }
+        return log.appendDecision(after, entry);
+      },
+    },
+  };
+}
+
+test.skipIf(!available)(
+  "N1 shared (API 2): another tab's revoke between my revoke and the re-approval wins; nothing it revoked comes back",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      let row = await rowOf(settings, client);
+      await approveClient(
+        settings,
+        client,
+        "reauthorize",
+        {
+          signKinds: [1, 6],
+          legacyKindRanges: [{ from: 40_000, to: 50_000 }],
+          crypto: [{ method: "nip44_encrypt", peer }],
+        },
+        generation(row),
+        { permissions: required(row.permissionsV2, "v2"), connectionSeq: row.connectionSeq },
+      );
+      row = await rowOf(settings, client);
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      // この端末は範囲を取り消す（revoke → 残す {1, 6, 暗号} を承認し直す）。その間に、別のタブが kind 6 を取り消す。
+      const seen: number[] = [];
+      const racing = beforeReapproval(
+        settings,
+        () => revokeScope(settings, client, { signKind: 6 }),
+        seen,
+      );
+      await expect(revokeRange(racing, row, { from: 40_000, to: 50_000 })).rejects.toBeInstanceOf(
+        NarrowedOnly,
+      );
+      // 割り込みは、自分の revoke の確定のあと・承認し直しの仮の記録の前に入った。
+      expect(seen).toEqual([0]);
+      // 後から来た取り消しが勝つ: kind 6 は戻らない（承認し直しは書かれず、許可は取り消したまま）。
+      const snapshot = await snapshotOf(settings.log);
+      expect([...snapshot.pending.values()].map(({ record }) => record.kind)).not.toContain(
+        "approve_session",
+      );
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(6))).toBe("ask");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+      expect(await decision(settings, client, encrypt)).toBe("ask");
+      expect((await rowOf(settings, client)).connected).toBe(true);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "N1 legacy (API 1): another tab's revoke between my revoke and the re-approval wins; the kept range does not come back",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client } = await connected(server, 1);
+      let row = await rowOf(settings, client);
+      await approveClient(
+        settings,
+        client,
+        "reauthorize",
+        { methods: ["get_public_key", "sign_event"], kinds: [{ from: 1, to: 10 }] },
+        generation(row),
+        { permissions: required(row.permissions, "permissions"), connectionSeq: row.connectionSeq },
+      );
+      row = await rowOf(settings, client);
+      expect(await decision(settings, client, sign(4))).toBe("allow");
+      // この端末は kind 3 を OFF（revoke → 1-2・4-10 を承認し直す）。その間に、別のタブがこのアプリの許可を取り消す。
+      const seen: number[] = [];
+      const racing = beforeReapproval(
+        settings,
+        () => restrictClient(settings, client, "revoke", generation(row)),
+        seen,
+      );
+      await expect(setSignKind(racing, row, 3, false)).rejects.toBeInstanceOf(NarrowedOnly);
+      expect(seen).toEqual([0]);
+      expect(loadPending(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(4))).toBe("deny");
+      expect(await decision(settings, client, sign(1))).toBe("deny");
+      expect((await rowOf(settings, client)).permissions).toEqual({ methods: [], kinds: [] });
     } finally {
       await server.close();
     }

@@ -74,6 +74,11 @@ function canonical(grant: Permissions | PermissionsV2): string {
 export interface ShownGrant {
   permissions: Permissions | PermissionsV2;
   connectionSeq: number;
+  /**
+   * 2 段の縮小の承認し直しでは、自分が書いた restrict revoke の確定位置（N1）。これより新しい狭める記録が
+   * 同じアプリにあれば（その間に別のタブ・端末が取り消した）、承認し直しを止める（後から来た取り消しが勝つ、L17）。
+   */
+  narrowedAt?: number;
 }
 
 /** 最新のログで、このアプリの（確定済みの）権限が `permissions` と同じか。接続・block も見る。 */
@@ -99,7 +104,8 @@ export function unchangedSince(
 ): boolean {
   return (
     grantedNow(snapshot, client, shown.permissions) &&
-    (snapshot.connectionSeq?.(client) ?? 0) === shown.connectionSeq
+    (snapshot.connectionSeq?.(client) ?? 0) === shown.connectionSeq &&
+    (shown.narrowedAt === undefined || (snapshot.lastNarrowing?.(client) ?? 0) <= shown.narrowedAt)
   );
 }
 

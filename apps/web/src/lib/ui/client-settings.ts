@@ -15,20 +15,23 @@ export interface ClientSettings {
 
 const MAX_ATTEMPTS = 4;
 
-/** 権限ログへの追記。head が進んでいたら（behind）読み直して数回やり直す。 */
+/**
+ * 権限ログへの追記。head が進んでいたら（behind）読み直して数回やり直す。
+ * 返り値は、この記録が確定した位置（seq）。`shouldAppend` が書かないと決めたときは undefined。
+ */
 export async function append(
   settings: ClientSettings,
   decision: LogDecision,
   shouldAppend?: (snapshot: PermissionSnapshot) => Promise<boolean>,
-): Promise<void> {
+): Promise<number | undefined> {
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     const snapshot = await snapshotOf(settings.log);
-    if (shouldAppend !== undefined && !(await shouldAppend(snapshot))) return;
+    if (shouldAppend !== undefined && !(await shouldAppend(snapshot))) return undefined;
     const reply = await settings.log.appendDecision(snapshot, decision);
-    if (reply.result === "appended") return;
+    if (reply.result === "appended") return reply.seq;
     // 同じ内容の記録がすでに確定している（確定のあとで中断した）なら、完了として扱う。別の内容は衝突のまま。
-    if (reply.result === "tag_taken" && sameDecision(reply.collision, decision)) return;
+    if (reply.result === "tag_taken" && sameDecision(reply.collision, decision)) return reply.seq;
     if (reply.result === "unavailable") throw new ApiFailure("unavailable");
     if (reply.result !== "behind") break;
   }
