@@ -6,9 +6,23 @@ import {
   QrChecking,
   settleDonor,
 } from "../account/qr-cleanup.ts";
-import { offerReshare, pairingInvite, reshareOperation, storedSource } from "../account/reshare.ts";
+import {
+  offerReshareOn,
+  pairingInvite,
+  qrChannel,
+  reshareOperation,
+  storedSource,
+  type ReshareChannel,
+} from "../account/reshare.ts";
+import type { ApiClient } from "../api/index.ts";
 import { registrationClient } from "../account/writer-client.ts";
-import { acquireRegistration, observeCurrentPairing, recordQr } from "../storage/index.ts";
+import {
+  acquireRegistration,
+  observeCurrentPairing,
+  recordQr,
+  type RegistrationLease,
+  type QrScope,
+} from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import { withCleanupKey } from "./qr-cleanup-key.ts";
 
@@ -26,29 +40,47 @@ function validateRetained(list: DeviceList, peer: string, retained: string): voi
     throw new QrChecking("saved");
 }
 
-// oxlint-disable-next-line eslint/max-lines-per-function -- The lease owns both starts and the callback for cleanup.
+export interface BrowserOffer {
+  finish(): Promise<void>;
+  completed(): Promise<boolean>;
+  retryingSigner?: true;
+}
+
+// oxlint-disable-next-line eslint/require-await -- Invalid QR input is reported as a rejected promise.
 export async function addQrDevice(
   account: Account,
   inviteUri: string,
   name: string,
   signal?: AbortSignal,
-): Promise<{ finish(): Promise<void>; completed(): Promise<boolean>; retryingSigner?: true }> {
+): Promise<BrowserOffer> {
+  const invite = pairingInvite(inviteUri, account.rt.origin);
+  return offerBrowser(
+    account,
+    name,
+    () => Promise.resolve(qrChannel(account.rt.wasm, account.key, invite)),
+    signal,
+  );
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- The lease owns both starts and the callback for cleanup.
+export async function offerBrowser(
+  account: Account,
+  name: string,
+  select: (lease: RegistrationLease, api: ApiClient) => Promise<ReshareChannel>,
+  signal?: AbortSignal,
+  mode?: "sas",
+): Promise<BrowserOffer> {
   const { rt, key, accountId } = account;
-  const invite = pairingInvite(inviteUri, rt.origin);
-  const scope = {
-    origin: rt.origin,
-    key: key.publicKey,
-    account: accountId,
-    peer: invite.device_key,
-  };
-  let started = false;
+  let cleanupScope: QrScope | undefined;
   const lease = await acquireRegistration(rt.db, {
     kind: "offer",
     origin: rt.origin,
     expected: key.publicKey,
     ...(signal !== undefined && { signal }),
+    ...(mode !== undefined && { mode }),
     async cleanupQr(writer) {
-      if (!started) return;
+      const scope = cleanupScope;
+      if (scope === undefined) return;
       await withCleanupKey(rt, writer, scope, async (api) => {
         await settleDonor(writer, api, scope);
       });
@@ -62,6 +94,13 @@ export async function addQrDevice(
       account: accountId,
     });
     if (selected?.identity?.accountId !== accountId) throw new ApiFailure("storage_failed");
+    const channel = await select(lease, api);
+    const scope = {
+      origin: rt.origin,
+      key: key.publicKey,
+      account: accountId,
+      peer: channel.recipientKey,
+    };
     const check = api.withSignal(AbortSignal.timeout(20_000));
     const target = await settleDonor(writer, check, scope, true);
     if (target?.state === "revoked") throw new ApiFailure("enrollment_closed");
@@ -79,17 +118,17 @@ export async function addQrDevice(
     if (target?.pairs.some((pair) => pair.state === "pending") === true)
       throw new QrChecking("pending");
     const source = storedSource(rt.wasm, writer, key, accountId, selected.identity.anchor);
-    started = true;
+    cleanupScope = scope;
     const offer = async (purpose: "user" | "signer", userPair?: string) => {
       const operation = reshareOperation();
       const evidence = { id: operation.startId, purpose, contribution: operation.contributionId };
       await recordQr(writer, scope, evidence);
-      return offerReshare(
+      return offerReshareOn(
         rt.wasm,
         writer,
         api,
         source,
-        inviteUri,
+        channel,
         name,
         "browser",
         purpose,

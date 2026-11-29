@@ -50,6 +50,41 @@ export interface PairingSession extends Handle {
   openBundle(id: string, purpose: KeyPurpose, bundle: NewDeviceBundle): PairingResult;
 }
 
+export type SasKind =
+  | "commit1"
+  | "commit2"
+  | "open1"
+  | "open2"
+  | "confirm1"
+  | "confirm2"
+  | "cancel";
+
+export interface SasMessage extends Handle {
+  readonly sid: string;
+  readonly kind: SasKind;
+  readonly value: Uint8Array;
+}
+
+/** D1's verified handle: it can seal the A/B boxes for the verified recipient only. */
+export interface SasSource extends Handle {
+  readonly recipientKey: string;
+  sealBundle(bundle: Uint8Array, anchor: Uint8Array): SealedBox;
+  sealBundleB(bundle: Uint8Array, anchor: Uint8Array, retainedUserPairId: string): SealedBox;
+}
+
+/** D2's verified handle: it can open the boxes of the verified source and account only. */
+export interface SasRecipient extends Handle {
+  openBundle(id: string, purpose: KeyPurpose, bundle: NewDeviceBundle): PairingResult;
+}
+
+export interface SasAttempt extends Handle {
+  receive(sid: string, kind: SasKind, value: Uint8Array): SasMessage | undefined;
+  emojiIndices(): Uint8Array;
+  confirmLocal(): SasMessage;
+  finish(): SasSource | SasRecipient;
+  finishWithPin(pin: PairingPin): SasRecipient;
+}
+
 export interface PairingPin extends Handle {}
 
 interface PairingPinData {
@@ -86,6 +121,20 @@ export interface AccountWasm {
   PairingSession: {
     create(key: DeviceKey): PairingSession;
     createWithPin(key: DeviceKey, pin: PairingPin): PairingSession;
+  };
+  SasAttempt: {
+    startRecipientRecorded(
+      key: DeviceKey,
+      origin: string,
+      record: (sid: string) => Promise<void>,
+    ): Promise<[SasAttempt, SasMessage]>;
+    acceptSource(
+      key: DeviceKey,
+      origin: string,
+      sid: string,
+      account: string,
+      commitment: Uint8Array,
+    ): [SasAttempt, SasMessage];
   };
   TrustAnchor: { first(account: string, key: string): Handle & { toBytes(): Uint8Array } };
   importNsec(

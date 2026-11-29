@@ -1,0 +1,49 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
+import { afterEach, expect, test, vi } from "vite-plus/test";
+import { shownEmoji } from "../../pairing/emoji.ts";
+import type { SasUi } from "../sas-flow.ts";
+import SasSession from "./SasSession.svelte";
+
+afterEach(cleanup);
+
+test("SAS renders the seven numbered emoji and destroys the attempt with the screen", async () => {
+  const confirm = vi.fn<() => Promise<void>>().mockResolvedValue();
+  const reject = vi.fn<() => void>();
+  const disposed = vi.fn<() => void>();
+  const emoji = shownEmoji(Uint8Array.of(3, 4, 3, 9, 21, 34, 2));
+  const run = (ui: SasUi, signal: AbortSignal) => {
+    ui.onControls({ confirm, reject, remainingMs: () => 9000 });
+    ui.onView({ phase: "comparing", sid: "01".repeat(16), emoji, reason: undefined });
+    return new Promise<void>((done) => {
+      signal.addEventListener(
+        "abort",
+        () => {
+          disposed();
+          done();
+        },
+        { once: true },
+      );
+    });
+  };
+  const page = new AbortController();
+  const component = render(SasSession, {
+    role: "d2",
+    page: page.signal,
+    run,
+    close: vi.fn<() => void>(),
+  });
+  const list = await screen.findByRole("list");
+  const displayed = within(list).getAllByRole("listitem");
+  expect(displayed).toHaveLength(7);
+  expect(displayed.map((item) => item.textContent?.trim().replaceAll(/\s+/gu, " "))).toEqual(
+    emoji.map(
+      (item) => `${item.emoji} ${item.position}番目・${item.number} ${item.ja}（${item.name}）`,
+    ),
+  );
+  expect(confirm).not.toHaveBeenCalled();
+  await fireEvent.click(screen.getByRole("button", { name: "7 個とも同じ順で同じ" }));
+  expect(confirm).toHaveBeenCalledTimes(1);
+  expect(reject).not.toHaveBeenCalled();
+  component.unmount();
+  expect(disposed).toHaveBeenCalledTimes(1);
+});

@@ -34,6 +34,7 @@ export interface WriterState {
   pending: Set<Promise<unknown>>;
   recipientDeadline?: true;
   cleanup?: true;
+  sas?: "selected" | "comparison" | "enrollment";
 }
 
 export const MAX_REGISTRATION_MS = 15 * 60_000;

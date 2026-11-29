@@ -181,14 +181,17 @@ test("a QR for another purpose is refused without filling the field or echoing i
   expect(camera.allStopped()).toBe(true);
 });
 
-test("a refused camera explains and leaves the paste field usable (no SAS entry yet)", async () => {
+test("a refused camera leaves QR paste and explicit SAS selection available", async () => {
   mocks.list = listWith(kit("active", 0));
   camera.deny("NotAllowedError");
   render(Page);
   await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("カメラの使用が許可されませんでした");
-  expect(screen.queryByText(/絵文字/u)).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" }).disabled).toBe(
+    true,
+  );
+  expect(screen.getByLabelText<HTMLInputElement>("照合コード（カメラなし）").disabled).toBe(false);
   expect(screen.getByLabelText<HTMLTextAreaElement>("招待コード").disabled).toBe(false);
 });
 

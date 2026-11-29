@@ -1,4 +1,5 @@
-import { devices, RecipientEnrollment, type DeviceKey } from "../account/index.ts";
+import { devices, type DeviceKey } from "../account/index.ts";
+import type { PairingPin } from "../account/wasm.ts";
 import { QrChecking, settleRecipient } from "../account/qr-cleanup.ts";
 import { cancelEnrollment } from "../account/initial.ts";
 import {
@@ -56,18 +57,16 @@ export async function cleanupRecipient(
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- One lease checks completion or selects a new QR session.
-export async function newAttempt(
+export async function selectRecipient(
   rt: Runtime,
   api: ApiClient,
   key: DeviceKey,
   resuming: boolean,
   lease: RegistrationLease,
   serverTime: number,
-): Promise<RecipientEnrollment | null> {
+): Promise<{ candidate: PairingIdentity; pin: PairingPin } | undefined | null> {
   const { writer } = lease;
-  const fresh = (): RecipientEnrollment =>
-    new RecipientEnrollment(rt.wasm, writer, api, key, "browser");
-  if (!resuming) return fresh();
+  if (!resuming) return undefined;
   const checkedApi = api.withSignal(AbortSignal.timeout(20_000));
   const list = await devices(checkedApi).catch((error: unknown) => {
     if (error instanceof ApiFailure && ["unauthorized", "forbidden"].includes(error.code))
@@ -98,7 +97,7 @@ export async function newAttempt(
           enrollments: [retained.user.enrollmentId, retained.signer.enrollmentId],
         },
   );
-  if (retained === undefined) return fresh();
+  if (retained === undefined) return undefined;
   const pin = await verifyQrUser(rt.wasm, writer, key, retained);
   let candidate;
   try {
@@ -107,7 +106,7 @@ export async function newAttempt(
     pin.free();
     throw error;
   }
-  return new RecipientEnrollment(rt.wasm, writer, api, key, "browser", { candidate, pin });
+  return { candidate, pin };
 }
 
 async function reconcileRecipient(

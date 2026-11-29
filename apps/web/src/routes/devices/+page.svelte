@@ -14,6 +14,9 @@
   import { kitOrigin } from "../../lib/account/recovery-runtime.ts";
   import QrScanner from "../../lib/ui/components/QrScanner.svelte";
   import { addDevice } from "../../lib/ui/device-flow.ts";
+  import { offerSas, type SasUi } from "../../lib/ui/sas-flow.ts";
+  import SasSession from "../../lib/ui/components/SasSession.svelte";
+  import { isSid } from "../../lib/storage/index.ts";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
     KIND_LABELS,
@@ -42,6 +45,8 @@
   let qrJob = $state.raw<Awaited<ReturnType<typeof addDevice>>>();
   let qrStarting = $state.raw<AbortController>();
   let waitingForKit = $state(false);
+  let sid = $state("");
+  let comparing = $state(false);
   const pageLifetime = new AbortController();
 
   beforeNavigate(({ from, to }) => {
@@ -131,7 +136,7 @@
     return guarded(async () => {
       const account = app.account;
       if (account === undefined) return;
-      if (qrJob !== undefined) return;
+      if (qrJob !== undefined || comparing) return;
       if (kitJob !== undefined) {
         error = "作成中のキットがあります。キットのページで保存と確認を続けてください。";
         return;
@@ -189,6 +194,28 @@
     if (busy || scanning) return;
     error = "";
     scanning = true;
+  }
+
+  async function runSas(ui: SasUi, signal: AbortSignal): Promise<void> {
+    const account = app.account;
+    if (!account) return;
+    const job = await offerSas(account, sid.trim(), name.trim() || "新しい端末", ui, signal);
+    try {
+      /* oxlint-disable eslint/no-await-in-loop -- Poll this attempt's account and exact device. */
+      while (!signal.aborted) {
+        if (await job.completed()) {
+          signal.throwIfAborted();
+          await app.refreshMembership().catch(ignore);
+          if (!signal.aborted) notice = "端末が追加されました。";
+          return;
+        }
+        await sleep(3000, signal);
+      }
+      /* oxlint-enable eslint/no-await-in-loop */
+      signal.throwIfAborted();
+    } finally {
+      await job.finish().catch(ignore);
+    }
   }
 
   // 検査だけ。承認（「追加する」）まで登録を始めず、読んだ文字列を記録も外部送信もしない。
@@ -437,71 +464,107 @@
         新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。
         復旧キットの場合は、キットのページで「最初のキットを作る・作り直す」を選んでコードを作り、ここで種類を「復旧キット」にしてください。
       </p>
-      <form
-        autocomplete="off"
-        onsubmit={(event) => {
-          event.preventDefault();
-          void add();
-        }}
-      >
-        <label for="invite">招待コード</label>
-        <textarea
-          id="invite"
-          bind:value={invite}
-          required
-          spellcheck="false"
-          rows="3"
-          placeholder="rime-pair:…"></textarea>
-        {#if scanning}
-          <QrScanner
-            onText={scanned}
-            pasteHint="招待コードを貼り付けてください。"
-            onFailure={(message) => {
-              scanning = false;
-              error = message;
-            }}
-            onCancel={() => {
-              scanning = false;
-            }}
-          />
-        {/if}
-        <div class="actions">
-          <button
-            type="button"
-            class="secondary"
-            onclick={startScan}
-            disabled={busy || scanning || kitJob !== undefined}
-          >
-            QR を読み取る
-          </button>
-        </div>
-        <label for="dname">名前</label>
-        <input
-          id="dname"
-          type="text"
-          bind:value={name}
-          maxlength="64"
-          placeholder="例: 仕事用のパソコン"
+      {#if comparing}
+        <SasSession
+          role="d1"
+          page={pageLifetime.signal}
+          run={runSas}
+          close={() => {
+            comparing = false;
+            sid = "";
+          }}
         />
-        <label for="kind">種類</label>
-        <select id="kind" bind:value={kind}>
-          <option value="browser">ブラウザ</option>
-          <option value="recovery_kit">復旧キット</option>
-        </select>
-        <div class="actions">
-          <button
-            type="submit"
-            disabled={busy ||
-              scanning ||
-              kitJob !== undefined ||
-              qrJob !== undefined ||
-              invite.trim() === "" ||
-              load?.full === true}
+      {:else}
+        <form
+          autocomplete="off"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void add();
+          }}
+        >
+          <label for="invite">招待コード</label>
+          <textarea
+            id="invite"
+            bind:value={invite}
+            required
+            spellcheck="false"
+            rows="3"
+            placeholder="rime-pair:…"></textarea>
+          {#if scanning}
+            <QrScanner
+              onText={scanned}
+              pasteHint="招待コードを貼り付けてください。"
+              onFailure={(message) => {
+                scanning = false;
+                error = message;
+              }}
+              onCancel={() => {
+                scanning = false;
+              }}
+            />
+          {/if}
+          <div class="actions">
+            <button
+              type="button"
+              class="secondary"
+              onclick={startScan}
+              disabled={busy || scanning || kitJob !== undefined}
+            >
+              QR を読み取る
+            </button>
+          </div>
+          <label for="dname">名前</label>
+          <input
+            id="dname"
+            type="text"
+            bind:value={name}
+            maxlength="64"
+            placeholder="例: 仕事用のパソコン"
+          />
+          <label for="kind">種類</label>
+          <select id="kind" bind:value={kind}>
+            <option value="browser">ブラウザ</option>
+            <option value="recovery_kit">復旧キット</option>
+          </select>
+          <div class="actions">
+            <button
+              type="submit"
+              disabled={busy ||
+                scanning ||
+                kitJob !== undefined ||
+                qrJob !== undefined ||
+                invite.trim() === "" ||
+                load?.full === true}
+            >
+              追加する
+            </button>
+          </div>
+        </form>
+        {#if kind === "browser" && !scanning && !qrJob && !qrStarting && !kitJob}
+          <form
+            autocomplete="off"
+            onsubmit={(event) => {
+              event.preventDefault();
+              if (!busy && isSid(sid.trim())) {
+                error = "";
+                notice = "";
+                comparing = true;
+              }
+            }}
           >
-            追加する
-          </button>
-        </div>
-      </form>
+            <label for="sas-code">照合コード（カメラなし）</label>
+            <input id="sas-code" bind:value={sid} maxlength="32" spellcheck="false" />
+            <p class="muted">追加する端末の画面に表示された 32 桁のコードを入力してください。</p>
+            <button
+              type="submit"
+              class="secondary"
+              disabled={busy || !isSid(sid.trim()) || load?.full === true}
+            >
+              絵文字で照合する
+            </button>
+          </form>
+        {/if}
+      {/if}
       {#if qrJob || qrStarting}
         <button type="button" class="secondary" onclick={stopAdding}> 追加を中止 </button>
       {/if}
