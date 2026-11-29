@@ -11,6 +11,8 @@ export interface ClientSettings {
   signerKey: string;
   /** 中断した設定操作を残す保存先。画面では localStorage。 */
   pending?: PendingStorage;
+  /** 設定からの承認の写しを進める排他の Web Lock。画面では navigator.locks（試験で、別のロックの範囲を作る）。 */
+  locks?: Pick<LockManager, "request">;
 }
 
 const MAX_ATTEMPTS = 4;
@@ -40,7 +42,7 @@ export async function append(
   throw new ApiFailure("conflict");
 }
 
-function sameDecision(collision: Collision, decision: LogDecision): boolean {
+export function sameDecision(collision: Collision, decision: LogDecision): boolean {
   const taken = collision.kind === "record" ? collision.record : undefined;
   if (
     taken === undefined ||

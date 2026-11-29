@@ -432,7 +432,7 @@ test.skipIf(!available)(
   async () => {
     const server = await launchDeviceServer(1);
     try {
-      const { settings, client, row } = await legacyWide(server);
+      const { settings, row } = await legacyWide(server);
       // 開始の要求の結果が分からない（届かない）まま、http の写しが残る。
       const offline = withTransport(settings, server, (input, options) =>
         isStart(input, options) ? Promise.reject(new Error("offline")) : Promise.resolve(undefined),

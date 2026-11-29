@@ -4,7 +4,13 @@ import type { CryptoMethod, PermissionsV2 } from "../sync/types.ts";
 import { append, type ClientSettings } from "./client-settings.ts";
 import type { PendingApproval } from "./client-pending.ts";
 import { approveClient, reapprovalOutcome, type ClientRow } from "./clients.ts";
-import type { ReapprovalState } from "./client-reapproval.ts";
+import {
+  ApprovalBasisStale,
+  CancelPending,
+  RESUMABLE,
+  type ReapprovalState,
+} from "./client-reapproval.ts";
+import { basisFresh } from "./client-start-deadline.ts";
 import { isV2, nothingLeft, reduces, unchangedSince, withKindV2 } from "./kind-grants.ts";
 
 /*
@@ -24,13 +30,16 @@ import { isV2, nothingLeft, reduces, unchangedSince, withKindV2 } from "./kind-g
 
 type Row = Pick<
   ClientRow,
-  "client" | "permissions" | "permissionsV2" | "session" | "connectionSeq"
+  "client" | "permissions" | "permissionsV2" | "session" | "connectionSeq" | "startBasis"
 >;
+
+/** 見せた行の世代と、開始の要求の期限の基準（R3）。 */
+const shownAt = (row: Row) => ({ generation: row.session?.generation ?? 0, basis: row.startBasis });
 
 /**
  * 2 段の縮小で、狭める記録（restrict revoke）は確定したが、残す許可の承認し直しを、この操作の中では確定と確かめられなかった。
- * `state` は、この操作について検証できたこと（`reapprovalOutcome`）。`op` は手元の操作（無ければ仮の記録を書く前に止まった）。
- * `narrowedAt` は自分の revoke の確定位置。
+ * `state` は、この操作について検証できたこと（`reapprovalOutcome`）。`op` は手元の操作（無ければ仮の記録を書く前に止まった
+ * ＝ not_written。cancel の段階へ進んだなら、cancel の段階のメモリの写し）。`narrowedAt` は自分の revoke の確定位置。
  */
 export class NarrowedOnly extends Error {
   constructor(
@@ -43,9 +52,9 @@ export class NarrowedOnly extends Error {
     super("narrowed but not re-approved");
   }
 
-  /** 続ける操作（再開）で、確かめ直せるか。 */
+  /** 続ける操作（再開・取り消しを続ける）で、確かめ直せるか。 */
   get pending(): boolean {
-    return this.state === "paused" || this.state === "unconfirmed";
+    return RESUMABLE.has(this.state);
   }
 }
 
@@ -67,6 +76,9 @@ export async function narrowTo(
   next: Permissions | PermissionsV2,
 ): Promise<NarrowResult> {
   const shown = { permissions: shownOf(row), connectionSeq: row.connectionSeq };
+  // 期限の見通し（R3）は、1 段目の revoke の前に確かめる（承認し直しが始められないなら、取り消しも書かない）。
+  if (!nothingLeft(next) && !basisFresh(settings.api.now(), row.startBasis))
+    throw new ApprovalBasisStale();
   const narrowedAt = await append(
     settings,
     { kind: "restrict", client: row.client, effect: { kind: "revoke" }, operationId: opId() },
@@ -87,7 +99,7 @@ export async function narrowTo(
       row.client,
       "reauthorize",
       next,
-      row.session?.generation ?? 0,
+      shownAt(row),
       { permissions: empty, connectionSeq: row.connectionSeq, narrowedAt },
       (recorded) => {
         op = recorded;
@@ -95,11 +107,12 @@ export async function narrowTo(
     );
   } catch (error) {
     // 仮の記録を書く前に止まった: この操作の operationId はどこにも渡っていないので、誰も確定できない。
-    if (op === undefined) throw new NarrowedOnly(error, row.client, narrowedAt, "stopped");
-    // 手元の操作で、この操作の結果を確かめる（保存の有無は根拠にしない、M2a）。
-    const state = await reapprovalOutcome(settings, op, error);
+    if (op === undefined) throw new NarrowedOnly(error, row.client, narrowedAt, "not_written");
+    // 手元の操作で、この操作の結果を確かめる（保存の有無は根拠にしない、M2a）。cancel へ進んだら、その写しを持つ。
+    const held = error instanceof CancelPending ? error.op : op;
+    const state = await reapprovalOutcome(settings, held, error);
     if (state === "reapproved") return "reapproved";
-    throw new NarrowedOnly(error, row.client, narrowedAt, state, op);
+    throw new NarrowedOnly(error, row.client, narrowedAt, state, held);
   }
   return "reapproved";
 }
@@ -115,7 +128,7 @@ export async function saveGrant(
 ): Promise<NarrowResult | "widened"> {
   const shown = shownOf(row);
   if (reduces(shown, next)) return narrowTo(settings, row, next);
-  await approveClient(settings, row.client, "reauthorize", next, row.session?.generation ?? 0, {
+  await approveClient(settings, row.client, "reauthorize", next, shownAt(row), {
     permissions: shown,
     connectionSeq: row.connectionSeq,
   });
@@ -138,14 +151,10 @@ export async function setSignKind(
     await revokeScope(settings, row.client, { signKind: kind });
     return;
   }
-  await approveClient(
-    settings,
-    row.client,
-    "reauthorize",
-    withKindV2(shown, kind),
-    row.session?.generation ?? 0,
-    { permissions: shown, connectionSeq: row.connectionSeq },
-  );
+  await approveClient(settings, row.client, "reauthorize", withKindV2(shown, kind), shownAt(row), {
+    permissions: shown,
+    connectionSeq: row.connectionSeq,
+  });
 }
 
 /** 版 2: 一つの許可（署名の kind、またはメソッドと相手の組）だけを取り消す。狭める変更なので先にログに書く。 */

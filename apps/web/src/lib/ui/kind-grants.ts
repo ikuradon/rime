@@ -41,6 +41,11 @@ function canonical(grant: Permissions | PermissionsV2): string {
   });
 }
 
+/** 同じ版の、同じ許可か（順序に依らない）。 */
+export function sameGrant(a: Permissions | PermissionsV2, b: Permissions | PermissionsV2): boolean {
+  return isV2(a) === isV2(b) && canonical(a) === canonical(b);
+}
+
 /** 画面に出した時点の、このアプリの権限と、ログ上の接続の位置（5.6 の接続の識別）。 */
 export interface ShownGrant {
   permissions: Permissions | PermissionsV2;

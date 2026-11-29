@@ -14,6 +14,7 @@ const base: ClientRow = {
   session: undefined,
   connectionSeq: 1,
   logoutPending: false,
+  startBasis: 0,
 };
 const v2 = (permissionsV2: PermissionsV2): ClientRow => ({ ...base, permissionsV2 });
 

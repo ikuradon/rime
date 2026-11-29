@@ -1,3 +1,4 @@
+import { shownAt } from "./session-support.ts";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import {
   available,
@@ -255,12 +256,12 @@ const replacements = [
 ];
 
 async function reapprove(settings: ClientSettings, client: string): Promise<void> {
-  await approveClient(settings, client, "reauthorize", permission, 1);
+  await approveClient(settings, client, "reauthorize", permission, shownAt(settings, 1));
 }
 
 async function blockAndUnblock(settings: ClientSettings, client: string): Promise<void> {
   await restrictClient(settings, client, "block", 1);
-  await approveClient(settings, client, "unblock", permission, 2);
+  await approveClient(settings, client, "unblock", permission, shownAt(settings, 2));
 }
 
 test.skipIf(!available).each(replacements)(

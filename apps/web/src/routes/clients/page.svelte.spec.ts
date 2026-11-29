@@ -690,13 +690,16 @@ const emptiedRow = { ...row(false), permissionsV2: { signKinds: [], crypto: [] }
 const narrowedAt = 42;
 // 手元の操作（operationId・provisionalSeq・表示の時点）。保存と、再開の報告と、NarrowedOnly が同じものを持つ。
 const mine: PendingApproval = {
+  v: 1,
   operationId: "op",
+  accountId: "aa".repeat(32),
   client,
   expectedGeneration: 3,
   kind: "reauthorize",
   permissions: { signKinds: [1], crypto: [] },
   shown: { permissions: { signKinds: [], crypto: [] }, connectionSeq: 0, narrowedAt },
   provisionalSeq: 43,
+  provisionalFrom: "append",
   stage: "confirm",
 };
 

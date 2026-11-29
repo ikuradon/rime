@@ -138,3 +138,23 @@ export function readyAccount(state: Awaited<ReturnType<typeof boot>>): Account {
   if (state.kind !== "ready") throw new Error(`expected ready, got ${state.kind}`);
   return state.account;
 }
+
+/** 試験で、いま取り直した一覧の行として承認に渡す世代と期限の基準（R3 の B: 一覧の署名の時刻 − 60 秒）。 */
+export function shownAt(settings: ClientSettings, generation: number) {
+  return { generation, basis: settings.api.now() - 60 };
+}
+
+/**
+ * 試験の、承認の写しの Web Lock を取らない読み手（同じブラウザで並ぶ別のタブは、ロックで待つので割り込めない。
+ * 割り込みの経路そのものを試すときだけ、別のロックの範囲の読み手として使う）。
+ */
+export function lockFree(settings: ClientSettings): ClientSettings {
+  const request = (_name: string, ...rest: unknown[]) => {
+    const work = rest.at(-1);
+    if (typeof work !== "function") throw new TypeError("lock callback");
+    // oxlint-disable-next-line typescript/no-unsafe-return, typescript/no-unsafe-call -- the lock callback
+    return Promise.resolve(work(null));
+  };
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a test lock manager without exclusion
+  return { ...settings, locks: { request } as unknown as LockManager };
+}

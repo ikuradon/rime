@@ -22,7 +22,7 @@ import {
   type ClientSettings,
 } from "./clients.ts";
 import { connected } from "./clients-logout-test-support.ts";
-import { logFailingConfirm } from "./session-support.ts";
+import { lockFree, logFailingConfirm, shownAt } from "./session-support.ts";
 import { required, stubStorage } from "./flow-support.ts";
 
 beforeEach(stubStorage);
@@ -104,7 +104,7 @@ test.skipIf(!available)(
           client,
           "reauthorize",
           { methods: ["sign_event"], kinds: [{ from: 6, to: 6 }] },
-          generation(row),
+          shownAt(settings, generation(row)),
         ),
       ).rejects.toMatchObject({ code: "conflict" });
 
@@ -122,7 +122,7 @@ test.skipIf(!available)(
         client,
         "reauthorize",
         { signKinds: [1, 6], crypto: [{ method: "nip44_encrypt", peer }] },
-        generation(row),
+        shownAt(settings, generation(row)),
         {
           permissions: required(row.permissionsV2, "v2 permissions"),
           connectionSeq: row.connectionSeq,
@@ -165,7 +165,7 @@ test.skipIf(!available)(
         client,
         "unblock",
         expandTemplate("basic", null),
-        generation(row),
+        shownAt(settings, generation(row)),
       );
       row = await rowOf(settings, client);
       expect(row).toMatchObject({ blocked: false, connected: true });
@@ -245,8 +245,9 @@ test.skipIf(!available)(
       const { settings, client } = await connected(server, 2);
       const shown = await rowOf(settings, client);
       // タブ A（kind 6）の仮の記録のあと、確定の前に、同じ一覧を見ていたタブ B（kind 7）が最後まで進む。
+      // B は同じ保存を見る、別のロックの範囲の読み手（同じブラウザのタブなら、A のロックの解放を待つ）。
       const tabA = beforeStartSession(settings, server, () =>
-        setSignKind(settings, shown, 7, true),
+        setSignKind(lockFree(settings), shown, 7, true),
       );
       await expect(setSignKind(tabA, shown, 6, true)).rejects.toMatchObject({ code: "conflict" });
       const row = await rowOf(settings, client);
@@ -302,7 +303,7 @@ test.skipIf(!available)(
           ],
           crypto: [],
         },
-        generation(row),
+        shownAt(settings, generation(row)),
         { permissions: required(row.permissionsV2, "v2"), connectionSeq: row.connectionSeq },
       );
       row = await rowOf(settings, client);
