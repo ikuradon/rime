@@ -1,6 +1,6 @@
 use axum::{
   Json,
-  http::{Method, StatusCode},
+  http::{Method, StatusCode, header::CACHE_CONTROL},
   response::{IntoResponse as _, Response},
 };
 use rime_api::{ErrorCode, Hex32, PushMessage};
@@ -53,6 +53,9 @@ pub(super) fn route(
     (&Method::GET, ["", "v1", "enrollments", id, "new-device"]) => {
       EnrollmentRoute::Bundle(parse_id(id)?)
     }
+    (&Method::GET, ["", "v1", "enrollments", id, "status"]) => {
+      EnrollmentRoute::Status(parse_id(id)?)
+    }
     (&Method::GET, ["", "v1", "devices", "self", "enrollments"]) => EnrollmentRoute::Pending,
     (&Method::GET, ["", "v1", "devices"]) => EnrollmentRoute::Devices,
     (&Method::POST, ["", "v1", "devices", id, "revoke"]) => {
@@ -101,6 +104,15 @@ pub(super) async fn handle(
   key: Id,
   route: EnrollmentRoute,
 ) -> Result<Response, Failure> {
+  let is_status = matches!(route, EnrollmentRoute::Status(_));
+  let reply = dispatch(api, key, route).await;
+  if is_status {
+    return Ok(([(CACHE_CONTROL, "private, no-store")], reply).into_response());
+  }
+  reply
+}
+
+async fn dispatch(api: &Api, key: Id, route: EnrollmentRoute) -> Result<Response, Failure> {
   if let EnrollmentRoute::SetPush(push) = &route {
     api
       .push_destinations

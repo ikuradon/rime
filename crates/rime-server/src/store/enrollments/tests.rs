@@ -41,6 +41,28 @@ fn fixture() -> (Files, Database) {
   (files, db)
 }
 
+#[test]
+fn donor_status_seeks_by_donor_account_and_id_without_loading_enrollment_rows() {
+  let (_files, db) = fixture();
+  let mut statement = db
+    .main
+    .prepare(&format!("EXPLAIN QUERY PLAN {DONOR_STATUS}"))
+    .unwrap();
+  let plan = statement
+    .query_map(params![DEVICE, ACCOUNT, [0_u8; 32]], |row| {
+      row.get::<_, String>(3)
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<Vec<_>>>()
+    .unwrap();
+  assert_eq!(
+    plan,
+    [
+      "SEARCH enrollments USING COVERING INDEX active_reshares_by_donor (initiator=? AND account_id=? AND id=?)"
+    ]
+  );
+}
+
 fn start(db: &mut Database, spec: EnrollmentSpec, op_id: u8) -> Enrollment {
   let ticket = db
     .start_enrollment(

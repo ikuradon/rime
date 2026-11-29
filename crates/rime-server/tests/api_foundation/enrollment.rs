@@ -866,6 +866,78 @@ fn row_count(db: &Connection, select: &str) -> i64 {
 }
 
 #[tokio::test]
+async fn browser_reshare_status_is_scoped_to_the_original_active_donor() {
+  use rime_server::config::JobProtocol;
+
+  for (protocol, version) in [(JobProtocol::Legacy, 1), (JobProtocol::Shared, 2)] {
+    let files = Files::new();
+    let store = Store::open_with_job_protocol(&files.data(), &files.key(), protocol, 300).unwrap();
+    let app = files.app(store, ORIGIN, Registration::Open);
+    let info: ServerInfo = ok(&send(&app, request("GET", "/v1/server", None, vec![], 1)).await);
+    assert_eq!(info.api_version, version);
+    check_reshare_status(&files, &app).await;
+  }
+}
+
+async fn check_reshare_status(files: &Files, app: &Router) {
+  let donor = DeviceKey::generate(&mut OsRng);
+  let receiver = DeviceKey::generate(&mut OsRng);
+  let outsider = DeviceKey::generate(&mut OsRng);
+  let (a, b) = activate_account(app, &donor).await;
+  activate_account(app, &outsider).await;
+  let share_a = reshare(
+    start(
+      app,
+      &donor,
+      reshare_spec(&receiver, &a, KeyPurpose::User, &known(&a)),
+    )
+    .await,
+    &donor,
+    &receiver,
+    &a,
+  );
+  let share_b = reshare(
+    start(
+      app,
+      &donor,
+      reshare_spec(&receiver, &b, KeyPurpose::Signer, &known(&b)),
+    )
+    .await,
+    &donor,
+    &receiver,
+    &b,
+  );
+  let missing = format!("{START}/{}/status", op().as_str());
+  let target = format!("{START}/{}/status", share_a.ticket.enrollment_id.as_str());
+  let denied = signed(app, &donor, "GET", &missing, vec![]).await;
+  failure(&denied, StatusCode::NOT_FOUND, ErrorCode::NotFound);
+  assert_eq!(signed(app, &donor, "GET", &target, vec![]).await, denied);
+  let new_a = contribute(app, &donor, &receiver, &share_a).await;
+  let new_b = contribute(app, &donor, &receiver, &share_b).await;
+  assert_eq!(signed(app, &donor, "GET", &target, vec![]).await, denied);
+
+  activate(app, &receiver, &share_a.ticket, &new_a).await;
+  activate(app, &receiver, &share_b.ticket, &new_b).await;
+  let active = Reply::Active {
+    pair_id: Hex32::from_bytes(&new_a.share.pair_id().to_bytes()),
+  };
+  assert_eq!(
+    signed(app, &donor, "GET", &target, vec![]).await,
+    (StatusCode::OK, json(&active))
+  );
+  for other in [&receiver, &outsider] {
+    assert_eq!(signed(app, other, "GET", &target, vec![]).await, denied);
+    assert_eq!(signed(app, other, "GET", &missing, vec![]).await, denied);
+  }
+
+  let _: RevokeDeviceResponse =
+    ok(&signed(app, &receiver, "POST", &revoke_path(&donor), b"{}".to_vec()).await);
+  assert_eq!(phase(files, &share_a.ticket), "active");
+  assert_eq!(signed(app, &donor, "GET", &target, vec![]).await, denied);
+  assert_eq!(signed(app, &donor, "GET", &missing, vec![]).await, denied);
+}
+
+#[tokio::test]
 #[allow(
   clippy::too_many_lines,
   reason = "checks one fixture across backup, rewrap, restore and retirement"

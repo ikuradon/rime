@@ -67,6 +67,11 @@ export type EnrollmentReply =
   | { step: "dkg_round2"; server_package: B64 }
   | { step: "accepted"; pair_id: Hex32 }
   | { step: "storage_challenge"; challenge_id: Hex32; challenge: B64 }
+  /**
+   * `GET /v1/enrollments/{enrollment_id}/status` returns this variant for the
+   * original active donor of an active browser reshare. The signed request
+   * has no body. An ineligible or absent enrollment returns `not_found`.
+   */
   | { step: "active"; pair_id: Hex32 }
   | { step: "cancelled" };
 

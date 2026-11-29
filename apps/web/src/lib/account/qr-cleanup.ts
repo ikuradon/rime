@@ -14,6 +14,7 @@ import { devices } from "./devices.ts";
 import { cancelEnrollment } from "./initial.ts";
 import { pendingEnrollments } from "./pairing-state.ts";
 import { messages } from "./protocol.ts";
+import { expectStep } from "./responses.ts";
 import { wasmCall, type AccountWasm } from "./wasm.ts";
 
 // Authentication can accept a start 60 seconds after its last signature,
@@ -43,11 +44,14 @@ async function cancelKnown(api: ApiClient, id: string): Promise<boolean> {
   }
 }
 
-function activePair(record: QrRecord, target: Awaited<ReturnType<typeof donorTarget>>): boolean {
+function activePair(
+  pairId: string | undefined,
+  purpose: QrRecord["purpose"],
+  target: Awaited<ReturnType<typeof donorTarget>>,
+): boolean {
   return (
     target?.pairs.some(
-      (pair) =>
-        pair.state === "active" && pair.purpose === record.purpose && pair.pair_id === record.pair,
+      (pair) => pair.state === "active" && pair.purpose === purpose && pair.pair_id === pairId,
     ) === true
   );
 }
@@ -56,6 +60,17 @@ export async function donorTarget(api: ApiClient, scope: QrScope) {
   const list = await devices(api);
   if (list.account_id !== scope.account) throw new ApiFailure("invalid_response");
   return list.devices.find((device) => device.device_key === scope.peer);
+}
+
+async function recoveredPair(api: ApiClient, id: string): Promise<string | undefined> {
+  try {
+    const reply = await api.request("GET", `/v1/enrollments/${id}/status`);
+    return expectStep(reply, "active").pair_id;
+  } catch (error) {
+    if (error instanceof ApiFailure && error.status === 404 && error.code === "not_found")
+      return undefined;
+    throw error;
+  }
 }
 
 async function settleDonorRecord(
@@ -67,9 +82,16 @@ async function settleDonorRecord(
   serverTime: number,
 ): Promise<boolean> {
   const id = record.ticket?.id;
-  const active = activePair(record, target);
+  let active = activePair(record.pair, record.purpose, target);
   const noIdResolved = record.ts === undefined || serverTime > record.ts + START_WINDOW;
-  if (!active && (id === undefined ? !noIdResolved : !(await cancelKnown(api, id)))) return false;
+  if (!active && id === undefined && !noIdResolved) return false;
+  if (!active && id !== undefined && !(await cancelKnown(api, id))) {
+    // Cancellation can race with activation. Bind the ticket to a pair before
+    // checking a fresh roster for the original recipient and purpose.
+    const pair = record.pair ?? (await recoveredPair(api, id));
+    active = pair !== undefined && activePair(pair, record.purpose, await donorTarget(api, scope));
+    if (!active) return false;
+  }
   const prefix = `${scope.origin} ${scope.key} POST `;
   const operations = (await listOps(writer)).filter(
     (op) =>
