@@ -1,4 +1,5 @@
 import { PUSH_PROBE_VARIANTS, type PushMessage, type PushProbeVariant } from "@rime/api-types";
+import { probeReservationId } from "../storage/index.ts";
 import type { DiagnosticEventFor, WorkerDiagnostics } from "./diagnostics.ts";
 
 export const probePath = "/diagnostics?tap=1";
@@ -7,7 +8,8 @@ export function probeTarget(url: unknown, origin: string): URL | null {
   return url === probePath ? new URL(probePath, origin) : null;
 }
 
-type Probe = Extract<PushMessage, { type: "notification_probe" }>;
+type WireProbe = Extract<PushMessage, { type: "notification_probe" }>;
+type Probe = Omit<WireProbe, "variant"> & { variant: PushProbeVariant | "v6a" };
 /** A page trace accepts only the page's probe events; a SW trace accepts every event. */
 type ProbeTrace<Mode extends "page" | "worker" = "page"> = (
   event: DiagnosticEventFor<Mode>,
@@ -48,7 +50,7 @@ const navigable = {
   show: (probe: Probe, origin: string) => ({ navigate: probeNavigation(probe, origin) }),
 };
 
-const probeVariants: Record<PushProbeVariant, readonly Step[]> = {
+const probeVariants: Record<Probe["variant"], readonly Step[]> = {
   v0: [baseline],
   v1: [{ show: () => ({ requireInteraction: true }) }],
   v2: [replacement, replacement],
@@ -58,14 +60,14 @@ const probeVariants: Record<PushProbeVariant, readonly Step[]> = {
   v5_3: [{ delay: 3000 }, baseline],
   v5_5: [{ delay: 5000 }, baseline],
   v6: [navigable],
+  v6a: [navigable],
   v7: [navigable],
   v8: [approval],
 };
 
 const titlePrefix = "Rime 試験通知";
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
-export function parseProbe(data: unknown): Probe | null {
+export function parseProbe(data: unknown): WireProbe | null {
   if (
     data === null ||
     typeof data !== "object" ||
@@ -74,7 +76,7 @@ export function parseProbe(data: unknown): Probe | null {
     !("variant" in data) ||
     !("reservation_id" in data) ||
     typeof data.reservation_id !== "string" ||
-    !uuid.test(data.reservation_id)
+    !probeReservationId.test(data.reservation_id)
   )
     return null;
   const variant = PUSH_PROBE_VARIANTS.find((entry) => entry === data.variant);
@@ -86,17 +88,34 @@ export function parseProbe(data: unknown): Probe | null {
 export function probeFromTitle(title: unknown): Probe | null {
   if (typeof title !== "string") return null;
   const [prefix, variant, reservation_id, extra] = title.split(" / ");
-  return prefix === titlePrefix && extra === undefined
-    ? parseProbe({ type: "notification_probe", variant, reservation_id })
-    : null;
+  if (prefix !== titlePrefix || extra !== undefined) return null;
+  const probe = parseProbe({
+    type: "notification_probe",
+    variant: variant === "v6a" ? "v6" : variant,
+    reservation_id,
+  });
+  return probe !== null && variant === "v6a" ? { ...probe, variant } : probe;
 }
 
 export function probeNavigation(probe: Probe, origin: string): string {
+  if (probe.variant === "v6a") return new URL(`/#probe=${probe.reservation_id}`, origin).href;
   return new URL(`${probePath}&variant=${probe.variant}&probe=${probe.reservation_id}`, origin)
     .href;
 }
 
-export function declarativeProbe(notification: unknown, origin: string): Probe | null {
+export function probeFromFragment(url: URL, origin: string): string | null {
+  if (
+    url.origin !== origin ||
+    url.pathname !== "/" ||
+    url.search !== "" ||
+    !url.hash.startsWith("#probe=")
+  )
+    return null;
+  const id = url.hash.slice("#probe=".length);
+  return probeReservationId.test(id) ? id : null;
+}
+
+export function declarativeProbe(notification: unknown, origin: string): WireProbe | null {
   if (
     notification === null ||
     typeof notification !== "object" ||
@@ -106,11 +125,11 @@ export function declarativeProbe(notification: unknown, origin: string): Probe |
     return null;
   const probe = probeFromTitle(notification.title);
   return probe?.variant === "v7" && notification.navigate === probeNavigation(probe, origin)
-    ? probe
+    ? { ...probe, variant: "v7" }
     : null;
 }
 
-export function declarativeProbePayload(payload: unknown, origin: string): Probe | null {
+export function declarativeProbePayload(payload: unknown, origin: string): WireProbe | null {
   return payload !== null &&
     typeof payload === "object" &&
     "web_push" in payload &&

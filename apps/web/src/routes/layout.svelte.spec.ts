@@ -68,7 +68,7 @@ function stubFull(
   );
   vi.stubGlobal(
     "Notification",
-    Object.assign(() => null, { requestPermission: () => null }),
+    Object.assign(() => null, { prototype: { navigate: "" }, requestPermission: () => null }),
   );
   vi.stubGlobal("indexedDB", { open: () => null });
   vi.stubGlobal("BroadcastChannel", class {});
@@ -93,7 +93,7 @@ test("機能が足りなければ専用の画面を出し、起動も本体の�
   vi.stubGlobal("AbortSignal", { timeout: () => 0 });
   render(Layout, { children, params: {}, data: {} });
   expect(screen.getByRole("heading").textContent).toBe("この iOS では使えません");
-  expect(screen.getByRole("alert").textContent).toContain("17.4");
+  expect(screen.getByRole("alert").textContent).toContain("18.5");
   expect(screen.queryByText("本体の画面")).toBeNull();
   expect(init).not.toHaveBeenCalled();
   expect(register).not.toHaveBeenCalled();

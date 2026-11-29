@@ -117,13 +117,16 @@ function expired({ record }: NonNullable<ReturnType<typeof historyFromOutcome>>)
   );
 }
 
-export function currentForm(row: SharedApprovalRow, outcome: JobOutcome, now: number): boolean {
+export function matchesApproval(row: SharedApprovalRow, outcome: JobOutcome): boolean {
   return (
     outcome.job_id === row.job &&
     outcome.approval?.fence === row.fence &&
-    outcome.approval.deadline === row.deadline &&
-    now < row.deadline
+    outcome.approval.deadline === row.deadline
   );
+}
+
+export function currentForm(row: SharedApprovalRow, outcome: JobOutcome, now: number): boolean {
+  return matchesApproval(row, outcome) && now < row.deadline;
 }
 
 /** Only a visible page with a verified account wakes the worker or offers a confirmation. */

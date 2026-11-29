@@ -13,6 +13,7 @@
   import "../lib/ui/app.css";
   import { app } from "../lib/ui/app.svelte.ts";
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
+  import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
   import { watchSharedApprovals } from "../lib/ui/shared-navigation.ts";
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
@@ -30,6 +31,7 @@
   const reason = unsupportedReason(globalThis);
   const unsupported = reason !== null;
   let approvalBanner = $state<{ count: number; query: string }>();
+  let pendingLanding: URL | undefined;
   let approvalWatcher: ReturnType<typeof watchSharedApprovals> | undefined;
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
   let observer = $state<PageObserver>();
@@ -78,6 +80,7 @@
         ? watchSharedApprovals(
             account,
             (url) => {
+              if (pendingLanding !== undefined) return;
               const target = new URL(url, window.location.origin);
               void goto(resolve(`/confirm?${target.searchParams.toString()}`)).catch(() =>
                 window.location.assign(url),
@@ -98,6 +101,32 @@
     };
   });
 
+  function navigateLanding(target: URL): void {
+    pendingLanding = target;
+    const path =
+      RIME_NOTIFICATION_PROBE && target.pathname === "/diagnostics"
+        ? resolve("/diagnostics?tap=1")
+        : resolve(`/confirm?${target.searchParams.toString()}`);
+    void goto(path, { replace: true })
+      .catch(() => {})
+      .finally(() => {
+        if (pendingLanding === target) pendingLanding = undefined;
+      });
+  }
+
+  function startLanding(diagnostics: WorkerDiagnostics | undefined): () => void {
+    return listenForNotificationLanding(
+      window,
+      navigateLanding,
+      RIME_NOTIFICATION_PROBE
+        ? (attempt, probeLanding) => {
+            diagnostics?.local("probe-landed", { attempt, probeVariant: "v6a", probeLanding });
+            void diagnostics?.flush();
+          }
+        : undefined,
+    );
+  }
+
   onMount(() => {
     if (unsupported) return;
     observer = startPageObserver();
@@ -111,8 +140,10 @@
     else window.addEventListener("load", register, { once: true });
     const db = jobProtocol === 2 || RIME_NOTIFICATION_PROBE ? new Connection() : undefined;
     const diagnostics = db === undefined ? undefined : new WorkerDiagnostics(db);
+    const stopLanding = startLanding(diagnostics);
     const stop = listenForConfirmationNavigation(worker, window.location, {
       shared: jobProtocol === 2,
+      pendingLanding: () => pendingLanding,
       report: (valid, job) => {
         diagnostics?.local(
           valid ? "click-page-received" : "click-page-ignored",
@@ -137,6 +168,7 @@
       clearInterval(cleanupTimer);
       window.removeEventListener("load", register);
       stop();
+      stopLanding();
       db?.close();
       observer?.stop();
       observer = undefined;

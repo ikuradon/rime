@@ -1,3 +1,4 @@
+import { confirmationFromFragment } from "../ui/confirm-fragment.ts";
 import {
   CONFIRM_NAVIGATION,
   CONFIRM_PATH,
@@ -121,7 +122,12 @@ export async function openNotificationTarget(
   const routes = sharedConfirmation
     ? await Promise.all(local.map((client) => observeRoute(currentRoute, client, origin)))
     : local.map(({ url }) => url);
-  const known = routes.findIndex((href) => href !== null && matches(href));
+  const known = routes.findIndex(
+    (href, index) =>
+      (href !== null && matches(href)) ||
+      (local[index] !== undefined &&
+        confirmationFromFragment(new URL(local[index].url), origin)?.href === target.href),
+  );
   const possible = local.findIndex(
     (client, index) => routes[index] === null && matches(client.url),
   );

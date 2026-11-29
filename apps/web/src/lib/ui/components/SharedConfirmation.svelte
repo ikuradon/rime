@@ -5,6 +5,7 @@
     approvalOutcome,
     currentForm,
     listenForSharedChanges,
+    matchesApproval,
     signatureExpired,
     wakeApproval,
   } from "../shared-navigation.ts";
@@ -74,8 +75,8 @@
           phase = expired ? "signature_expired" : outcome.state;
           return;
         }
-        const current =
-          saved !== undefined && currentForm(saved, outcome, account.api.now()) ? saved : undefined;
+        // A reopened page can still explain an expired form if the same fence is on record.
+        const current = saved !== undefined && matchesApproval(saved, outcome) ? saved : undefined;
         if (current?.fence !== row?.fence) {
           peerWarningAccepted = false;
           template = "minimal";

@@ -1,4 +1,5 @@
 import { confirmUrl } from "../ui/confirm-contract.ts";
+import { confirmationFragment } from "../ui/confirm-fragment.ts";
 
 /**
  * ロック画面に出る通知の文言。一般の文言だけで、クライアント名・内容・権限・auth_url は出さない。
@@ -22,6 +23,7 @@ export const UPDATE_TAG = "rime-update";
 export interface NoticeSpec {
   title: string;
   options: NotificationOptions & { renotify?: boolean };
+  approval?: true;
 }
 
 export function jobNotice(
@@ -32,6 +34,7 @@ export function jobNotice(
 ): NoticeSpec {
   return {
     title: NOTICE_TITLE,
+    ...(asking && { approval: true }),
     options: {
       body: asking ? NOTICE_ASK : NOTICE_JOB,
       tag: jobTag(accountId, jobId),
@@ -47,4 +50,13 @@ export function updateNotice(): NoticeSpec {
     title: NOTICE_TITLE,
     options: { body: NOTICE_UPDATE, tag: UPDATE_TAG, data: { url: "/" } },
   };
+}
+
+export function noticeNavigation(notice: NoticeSpec, origin: string): string {
+  const data: unknown = notice.options.data;
+  const confirmation =
+    notice.approval === true && data !== null && typeof data === "object" && "url" in data
+      ? confirmationFragment(data.url, origin)
+      : null;
+  return confirmation?.href ?? new URL("/", origin).href;
 }

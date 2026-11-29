@@ -1259,6 +1259,7 @@ test.each(["read error", "read timeout", "write error", "write timeout"])(
         expect(optionsShown.at(-1)).toMatchObject({
           body: NOTICE_APPROVAL_FALLBACK,
           tag: UPDATE_TAG,
+          navigate: "https://rime.example/",
         });
         expect(displayed.get(tag)).toBe(approval);
         expect(displayed.size).toBe(2);
@@ -1511,7 +1512,7 @@ test.each([false, true])(
 
 test("N2: terminal cleanup closes the fallback and preserves an automatic result with the job tag", async () => {
   const r = await rig();
-  const { notifier, displayed, current } = notificationRig();
+  const { notifier, displayed, current, optionsShown } = notificationRig();
   const sw = r.make(notifier);
   const tag = jobTag(account, job);
   const eventId = hex(7);
@@ -1533,6 +1534,9 @@ test("N2: terminal cleanup closes the fallback and preserves an automatic result
     expect(displayed.size).toBe(2);
     const result = displayed.get(tag);
     expect(result?.data).toMatchObject({ automatic: true });
+    expect(
+      optionsShown.every((options) => Reflect.get(options, "navigate") === "https://rime.example/"),
+    ).toBe(true);
     vi.setSystemTime(Date.now() + 31_000);
     await r.make(notifier).cleanup();
     await notifier.collect();

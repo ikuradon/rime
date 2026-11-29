@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
 import { jobTag, NOTICE_UPDATE, UPDATE_TAG } from "../lib/worker/notice.ts";
 import { rawCommit, freshFactory } from "../lib/storage/test-support.ts";
+import { rememberAnchorProbe } from "../lib/storage/index.ts";
 import { Connection } from "../lib/storage/connection.ts";
 import { STORES } from "../lib/storage/schema.ts";
 import { recordCleanup } from "../lib/storage/notification-mailbox.ts";
@@ -90,6 +91,7 @@ function install(): void {
     indexedDB: globalThis.indexedDB,
     BroadcastChannel: FakeChannel,
     navigator: globalThis.navigator,
+    Notification: { prototype: { navigate: "" } },
     ...removed,
     location: { origin: "https://rime.example", href: "https://rime.example/sw.js" },
     addEventListener: (type: string, listener: Listener) => void listeners.set(type, listener),
@@ -241,6 +243,28 @@ describe("service worker wiring", () => {
     ).toEqual(new Set([`${probe.reservation_id}:v0`]));
   });
 
+  it.each([
+    ["v6", () => Promise.resolve(), `/diagnostics?tap=1&variant=v6&probe=${probe.reservation_id}`],
+    [
+      "v6a",
+      () => rememberAnchorProbe(new Connection(), probe.reservation_id),
+      `/#probe=${probe.reservation_id}`,
+    ],
+  ] as const)("chooses %s for the delivered V6 reservation", async (variant, prepare, path) => {
+    vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
+    await prepare();
+    await Promise.all(dispatch("push", pushEvent({ ...probe, variant: "v6" })));
+    expect(shown).toEqual([
+      {
+        title: `Rime 試験通知 / ${variant} / ${probe.reservation_id}`,
+        options: { navigate: "https://rime.example" + path },
+      },
+    ]);
+    expect(await new WorkerDiagnostics(new Connection()).read()).toContainEqual(
+      expect.objectContaining({ event: "probe-received", probeVariant: variant }),
+    );
+  });
+
   const v7Title = `Rime 試験通知 / v7 / ${probe.reservation_id}`;
   const v7Navigate = `https://rime.example/diagnostics?tap=1&variant=v7&probe=${probe.reservation_id}`;
   const proposed = { title: v7Title, navigate: v7Navigate };
@@ -280,7 +304,7 @@ describe("service worker wiring", () => {
       expect(channels.get("rime-account")?.posted).toEqual([{ type: "enrollment" }]);
       expect(shown).toHaveLength(1);
       expect(shown[0]?.options).toMatchObject({ body: NOTICE_UPDATE, tag: UPDATE_TAG });
-      expect(shown[0]?.options).not.toHaveProperty("navigate");
+      expect(shown[0]?.options).toHaveProperty("navigate", "https://rime.example/");
     },
   );
 
@@ -415,6 +439,29 @@ describe("service worker wiring", () => {
     expect(opened).toEqual([`https://rime.example${target}`]);
   });
 
+  it.each([undefined, "2"])(
+    "does not navigate twice if the OS owns the target (%s)",
+    async (protocol) => {
+      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
+      vi.resetModules();
+      await import("./index.ts");
+      const params = `account=${accountId}&job=${jobId}&deadline=9`;
+      const close = vi.fn<() => void>();
+      await Promise.all(
+        dispatch("notificationclick", {
+          notification: {
+            close,
+            data: { url: `/confirm?${params}` },
+            navigate: `https://rime.example/#approve&${params}`,
+          },
+        }),
+      );
+      expect(close).toHaveBeenCalledOnce();
+      expect(opened).toEqual([]);
+      expect(focused).toEqual([]);
+    },
+  );
+
   it("focuses an already-open confirm page on click", async () => {
     const target = `/confirm?account=${accountId}&job=${jobId}&deadline=9`;
     windows = [`https://rime.example${target}`];
@@ -539,6 +586,7 @@ describe("service worker without a required feature", () => {
       "AbortSignal.throwIfAborted",
       { AbortSignal: { any: () => 0, timeout: () => 0, prototype: {} } },
     ],
+    ["Notification.navigate", { Notification: { prototype: {} } }],
     ["indexedDB.open", { indexedDB: {} }],
     ["locks.request", { navigator: { locks: {} } }],
   ];
@@ -566,8 +614,9 @@ describe("service worker without a required feature", () => {
       {
         title: "Rime",
         options: {
-          body: "この iOS では使えません。iOS 17.4 以降に更新してください",
+          body: "この iOS では使えません。iOS 18.5 以降に更新してください",
           tag: "rime-unsupported",
+          navigate: "https://rime.example/",
         },
       },
     ]);

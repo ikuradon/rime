@@ -19,17 +19,15 @@ export function startUnsupported(): void {
     event.waitUntil(self.clients.claim());
   });
   self.addEventListener("push", (event) => {
+    const options = {
+      body: UNSUPPORTED_NOTICE,
+      tag: "rime-unsupported",
+      navigate: new URL("/", self.location.origin).href,
+    };
     // 通知 API 自体が無い環境では出せない。例外にせず、ジョブにも入らず終える。
     event.waitUntil(
       Promise.resolve()
-        .then(() =>
-          canNotify()
-            ? self.registration.showNotification("Rime", {
-                body: UNSUPPORTED_NOTICE,
-                tag: "rime-unsupported",
-              })
-            : undefined,
-        )
+        .then(() => (canNotify() ? self.registration.showNotification("Rime", options) : undefined))
         .catch(() => {}),
     );
   });

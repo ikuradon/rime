@@ -4,6 +4,7 @@
 // Service Worker of the Rime WebApp. The logic lives in $lib/worker (A10); this file only wires
 // the worker globals to it: push -> PushHandler, notificationclick -> the confirmation page.
 
+import { confirmationFragment } from "../lib/ui/confirm-fragment.ts";
 import {
   APPROVAL_CHANNEL,
   ACCOUNT_CHANNEL,
@@ -26,6 +27,7 @@ import { openWorkerSession } from "../lib/worker/session.ts";
 import { runtime, syncClock, useWorkerConnection } from "../lib/worker/session-runtime.ts";
 import { revokeCurrent } from "../lib/worker/revoked.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
+import { isAnchorProbe } from "../lib/storage/index.ts";
 import { Connection } from "../lib/storage/connection.ts";
 import { createWorkerObserver } from "../lib/observability/worker.ts";
 
@@ -218,12 +220,19 @@ export function start(): void {
       const nativeProbe = declarativeProbe(proposed, origin);
       const probe = nativeProbe ?? declarativeProbePayload(data, origin) ?? parseProbe(data);
       if (probe !== null) {
-        const trace = probeTrace(diagnostics, probe);
-        trace("probe-received");
-        if (probe.variant === "v7") {
-          trace(nativeProbe === null ? "probe-declarative-json" : "probe-declarative-native");
-        }
-        event.waitUntil(finishDiagnostics(runProbe(self.registration, probe, origin, trace)));
+        const display = async (): Promise<void> => {
+          const selected =
+            probe.variant === "v6" && (await isAnchorProbe(db, probe.reservation_id))
+              ? { ...probe, variant: "v6a" as const }
+              : probe;
+          const trace = probeTrace(diagnostics, selected);
+          trace("probe-received");
+          if (selected.variant === "v7") {
+            trace(nativeProbe === null ? "probe-declarative-json" : "probe-declarative-native");
+          }
+          await runProbe(self.registration, selected, origin, trace);
+        };
+        event.waitUntil(finishDiagnostics(display()));
         return;
       }
       // A declarative replacement requires a navigation URL. Keep the
@@ -311,7 +320,7 @@ export function start(): void {
             }),
           ),
         );
-        if (probe.variant !== "v6" && probe.variant !== "v7") {
+        if (probe.variant !== "v6" && probe.variant !== "v6a" && probe.variant !== "v7") {
           event.waitUntil(
             finishDiagnostics(
               openNotificationTarget(
@@ -345,6 +354,15 @@ export function start(): void {
       data !== null && typeof data === "object" && "url" in data
         ? confirmationTarget(data.url, self.location.origin)
         : null;
+    const origin = self.location.origin;
+    const nativeTarget = "navigate" in event.notification ? event.notification.navigate : undefined;
+    if (
+      nativeTarget === origin + "/" ||
+      (typeof nativeTarget === "string" &&
+        target !== null &&
+        nativeTarget === confirmationFragment(target.pathname + target.search, origin)?.href)
+    )
+      return;
     const query = target === null ? null : parseConfirmQuery(target.searchParams);
     event.waitUntil(
       observed(

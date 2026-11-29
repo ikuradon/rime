@@ -72,6 +72,7 @@ function install(enabled: boolean): void {
     indexedDB: globalThis.indexedDB,
     BroadcastChannel: globalThis.BroadcastChannel,
     navigator: globalThis.navigator,
+    Notification: { prototype: { navigate: "" } },
     location: { origin: "https://rime.example", href: "https://rime.example/sw.js" },
     addEventListener: (type: string, listener: Listener) => void listeners.set(type, listener),
     skipWaiting: () => Promise.resolve(),

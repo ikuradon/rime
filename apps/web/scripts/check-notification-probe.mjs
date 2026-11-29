@@ -6,6 +6,7 @@ const out = new URL("../build/", import.meta.url).pathname;
 const enabled = process.env.VITE_RIME_NOTIFICATION_PROBE === "1";
 const target = "/diagnostics?tap=1";
 const declarativeFallback = "probe-declarative-fallback";
+const anchorMarkers = ["notification-probe-v6a", "#probe="];
 const labels = [
   "試験通知を出す",
   "試験通知から開きました",
@@ -25,12 +26,13 @@ if (!worker || !page) throw new Error("check-notification-probe: build output is
 
 if (enabled) {
   const browser = [...contents].filter(([path]) => path.endsWith(".js") && path.includes("/_app/"));
-  for (const marker of [...labels, target]) {
+  for (const marker of [...labels, ...anchorMarkers, target, "probeLanding"]) {
     if (!browser.some(([, body]) => body.includes(marker)))
       throw new Error(`check-notification-probe: probe page is missing ${marker}`);
   }
   for (const marker of [
     target,
+    ...anchorMarkers,
     "notification_probe",
     "probe-received",
     "probe-showing",
@@ -43,6 +45,9 @@ if (enabled) {
   const markers = [
     ...labels,
     target,
+    ...anchorMarkers,
+    "probeLanding",
+    "v6a",
     "NotificationProbe",
     "notification_probe",
     "probeVariant",

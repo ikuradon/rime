@@ -63,7 +63,11 @@
             RIME_NOTIFICATION_PROBE && row.probeVariant !== undefined
               ? ` variant=${row.probeVariant.toUpperCase()}`
               : "";
-          return `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${variant}`;
+          const landing =
+            RIME_NOTIFICATION_PROBE && row.probeLanding !== undefined
+              ? ` landing=${row.probeLanding}`
+              : "";
+          return `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${variant}${landing}`;
         }),
       ].join("\n");
       status = events.length === 0 ? "この端末に記録はありません。" : "";
