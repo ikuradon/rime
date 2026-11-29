@@ -15,10 +15,13 @@ import type { Account } from "./account-flow.ts";
 import { snapshotOf } from "./client-settings.ts";
 import { NarrowedOnly, revokeRange, revokeScope, saveGrant } from "./client-permissions.ts";
 import { largeRanges } from "./client-view.ts";
+import { savePending } from "./client-pending.ts";
 import {
+  ApprovalUnconfirmed,
   approveClient,
   listClients,
   loadPending,
+  reapprovalStatus,
   restrictClient,
   resumeApprovals,
   type ClientSettings,
@@ -437,7 +440,9 @@ test.skipIf(!available)(
       );
       expect(failure).toBeInstanceOf(NarrowedOnly);
       const { narrowedAt } = narrowedOnly(failure);
-      expect(failure).toMatchObject({ pending: true });
+      // 最新のログで仮の記録だけと確かめたので「止まっている」と言える（M1）。
+      expect(failure).toMatchObject({ pending: true, state: "paused" });
+      await expect(reapprovalStatus(settings, client, narrowedAt)).resolves.toBe("provisional");
       expect(loadPending(settings)).toMatchObject([{ stage: "confirm", shown: { narrowedAt } }]);
       // その間、残す許可も止まっている（安全側）。
       expect(await decision(settings, client, sign(6))).toBe("ask");
@@ -475,6 +480,215 @@ test.skipIf(!available)(
       expect(loadPending(settings)).toEqual([]);
       expect(await decision(settings, client, sign(6))).toBe("ask");
       expect(await decision(settings, client, sign(1))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+// ───── 差し戻し 1（t182）: 自分の操作について検証できた事実だけを言い切る ─────
+
+/**
+ * 確定（confirm_session）の追記はサーバに届いて記録されるが、その応答と、そのあとの照合（ログの読み直し）を失う
+ * （応答の消失・追記のあとの検証の失敗）。
+ */
+function losingConfirmReply(settings: ClientSettings): ClientSettings {
+  const { log } = settings;
+  let lost = false;
+  return {
+    ...settings,
+    log: {
+      ...log,
+      catchUp: () =>
+        lost
+          ? Promise.resolve({ result: "unavailable", reason: "transport" } as const)
+          : log.catchUp(),
+      issueBunkerSecret: log.issueBunkerSecret.bind(log),
+      rotateEpoch: log.rotateEpoch.bind(log),
+      async appendDecision(after, entry) {
+        const reply = await log.appendDecision(after, entry);
+        if (entry.kind !== "confirm_session" || reply.result !== "appended") return reply;
+        lost = true;
+        return { result: "unavailable", reason: "transport" } as const;
+      },
+    },
+  };
+}
+
+test.skipIf(!available)(
+  "M1 shared (API 2): when the confirmation's reply and its check are both lost, the saved re-approval is unconfirmed, not paused; resuming verifies this operation's confirmation",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const failure = await revokeRange(losingConfirmReply(settings), row, {
+        from: 40_000,
+        to: 50_000,
+      }).catch((error: unknown) => error);
+      const { narrowedAt } = narrowedOnly(failure);
+      expect(failure).toMatchObject({ pending: true, state: "unconfirmed" });
+      // サーバには確定が記録され、残す許可はもう有効（「止まっている」と言うと誤り）。
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, encrypt)).toBe("allow");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
+      // 保存は再開用のデータとして残り、仮の記録だけとは言えない。
+      expect(loadPending(settings)).toMatchObject([{ stage: "confirm", shown: { narrowedAt } }]);
+      expect(typeof loadPending(settings)[0]?.provisionalSeq).toBe("number");
+      await expect(reapprovalStatus(settings, client, narrowedAt)).resolves.toBe("unconfirmed");
+      // 続ける: この操作の確定（接続の位置＝この操作の仮の記録の位置）を確かめて成功にする。
+      const settled: unknown[] = [];
+      await expect(
+        resumeApprovals(settings, (_, error) => {
+          settled.push(error);
+        }),
+      ).resolves.toBe(1);
+      expect(settled).toEqual([undefined]);
+      expect(loadPending(settings)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "M1 legacy (API 1): when the confirmation's reply and its check are both lost, the saved re-approval is unconfirmed, not paused",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client, row } = await legacyWithRange(server);
+      const failure = await saveGrant(losingConfirmReply(settings), row, v1Kept).catch(
+        (error: unknown) => error,
+      );
+      const { narrowedAt } = narrowedOnly(failure);
+      expect(failure).toMatchObject({ pending: true, state: "unconfirmed" });
+      expect(await decision(settings, client, sign(3))).toBe("allow");
+      expect(await decision(settings, client, sign(7))).toBe("deny");
+      await expect(reapprovalStatus(settings, client, narrowedAt)).resolves.toBe("unconfirmed");
+      await expect(resumeApprovals(settings)).resolves.toBe(1);
+      expect(loadPending(settings)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "M2: a saved re-approval cancelled by a later revoke is never reported as done, even after another operation re-approves the same set",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await sharedWithRange(server);
+      const losing = { ...settings, log: logFailingConfirm(settings.log) };
+      const failure = await revokeRange(losing, row, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({ state: "paused" });
+      // A タブが保存を読む。
+      const readByA = required(loadPending(settings)[0], "saved re-approval");
+      // 後から同じアプリの取り消しが入り、B タブが同じ保存を再開して conflict（仮の記録を取り消す）。
+      await revokeScope(settings, client, { signKind: 6 });
+      await expect(resumeApprovals(settings)).rejects.toMatchObject({ code: "conflict" });
+      expect(loadPending(settings)).toEqual([]);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+
+      // A が読み取り済みの保存を続ける: 自分の操作は効いていない（取り消し）と確かめて conflict。
+      savePending(settings, readByA);
+      const first: unknown[] = [];
+      await expect(
+        resumeApprovals(settings, (_, error) => {
+          first.push(error);
+        }),
+      ).rejects.toMatchObject({ code: "conflict" });
+      expect(first).toMatchObject([{ code: "conflict" }]);
+
+      // 別の操作で同じ集合を承認し直す（A の操作とは別の確定）。
+      const current = await rowOf(settings, client);
+      await approveClient(
+        settings,
+        client,
+        "reauthorize",
+        readByA.permissions,
+        generation(current),
+        {
+          permissions: required(current.permissionsV2, "v2"),
+          connectionSeq: current.connectionSeq,
+        },
+      );
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      // A がもう一度続けても、いまの権限の集合との一致では成功にしない（この操作の確定は確かめられない）。
+      savePending(settings, readByA);
+      const second: unknown[] = [];
+      const resumed = await resumeApprovals(settings, (_, error) => {
+        second.push(error);
+      }).catch((error: unknown) => error);
+      expect(resumed).toBeInstanceOf(ApprovalUnconfirmed);
+      expect(second).toHaveLength(1);
+      expect(second[0]).toBeInstanceOf(ApprovalUnconfirmed);
+      expect(loadPending(settings)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "N1 shared (API 2): another device's revoke between my revoke and the re-approval's provisional record wins",
+  async () => {
+    const server = await launchDeviceServer(2, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, account } = await sharedWithRange(server);
+      const other = await secondDevice(server, account, 2);
+      const shown = await rowOf(settings, client);
+      const seen: number[] = [];
+      const racing = beforeReapproval(
+        settings,
+        () => revokeScope(other, client, { signKind: 6 }),
+        seen,
+      );
+      const failure = await revokeRange(racing, shown, { from: 40_000, to: 50_000 }).catch(
+        (error: unknown) => error,
+      );
+      expect(failure).toMatchObject({ state: "stopped" });
+      expect(seen).toEqual([0]);
+      expect(await pendingKinds(settings)).not.toContain("approve_session");
+      for (const device of [settings, other]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- two devices, in order
+        expect(await decision(device, client, sign(6))).toBe("ask");
+        // oxlint-disable-next-line eslint/no-await-in-loop -- two devices, in order
+        expect(await decision(device, client, sign(1))).toBe("ask");
+      }
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "N1 legacy (API 1): another device's revoke between my revoke and the re-approval's provisional record wins",
+  async () => {
+    const server = await launchDeviceServer(2);
+    try {
+      const { settings, client, account } = await legacyWithRange(server);
+      const other = await secondDevice(server, account, 1);
+      const shown = await rowOf(settings, client);
+      const seen: number[] = [];
+      const racing = beforeReapproval(
+        settings,
+        () => restrictClient(other, client, "revoke", generation(shown)),
+        seen,
+      );
+      const failure = await saveGrant(racing, shown, v1Kept).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ state: "stopped" });
+      expect(seen).toEqual([0]);
+      for (const device of [settings, other]) {
+        // oxlint-disable-next-line eslint/no-await-in-loop -- two devices, in order
+        expect(await decision(device, client, sign(3))).toBe("deny");
+      }
     } finally {
       await server.close();
     }

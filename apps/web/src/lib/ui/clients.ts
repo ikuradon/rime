@@ -4,26 +4,20 @@ import type { Permissions } from "../policy/index.ts";
 import type { PermissionsV2 } from "../sync/types.ts";
 import { loadLogouts } from "./client-logout.ts";
 import { lastUsedOf, type LastUsed } from "./client-usage.ts";
-import { grantedNow, isV2, unchangedSince, type ShownGrant } from "./kind-grants.ts";
+import { isV2, unchangedSince, type ShownGrant } from "./kind-grants.ts";
 import { append, snapshotOf, type ClientSettings } from "./client-settings.ts";
 import { clearPending, loadPending, savePending, type PendingApproval } from "./client-pending.ts";
+import { ApprovalUnconfirmed, resolvedOutcome } from "./client-reapproval.ts";
 
 export { logoutClient, resumeLogouts } from "./client-logout.ts";
 export { loadPending, type PendingApproval } from "./client-pending.ts";
+export {
+  ApprovalUnconfirmed,
+  reapprovalPending,
+  reapprovalStatus,
+  savedNarrowings,
+} from "./client-reapproval.ts";
 
-/**
- * 2 段の縮小の承認し直し（自分の revoke の確定位置 `narrowedAt` に結び付いた保留）が、再開を待っているか。
- * 同じアプリの別の承認し直しとは、`narrowedAt` で見分ける。
- */
-export function reapprovalPending(
-  settings: ClientSettings,
-  client: string,
-  narrowedAt: number,
-): boolean {
-  return loadPending(settings).some(
-    (op) => op.client === client && op.shown?.narrowedAt === narrowedAt,
-  );
-}
 export type { ClientSettings } from "./client-settings.ts";
 
 export interface ClientRow {
@@ -192,16 +186,25 @@ async function confirmApproval(settings: ClientSettings, op: PendingApproval): P
   try {
     await append(settings, { kind: "confirm_session", operationId: op.operationId }, (snapshot) => {
       const provisional = snapshot.pending.get(op.operationId);
-      if (provisional === undefined)
-        return grantedNow(snapshot, op.client, op.permissions)
-          ? Promise.resolve(false)
-          : Promise.reject(new ConfirmStop(true));
+      if (provisional === undefined) {
+        const outcome = resolvedOutcome(snapshot, op);
+        if (outcome === "confirmed") return Promise.resolve(false);
+        return Promise.reject(
+          outcome === "not_applied"
+            ? new ConfirmStop(true)
+            : new ApprovalUnconfirmed(op.operationId),
+        );
+      }
       const narrowed = (snapshot.lastNarrowing?.(op.client) ?? 0) > provisional.originSeq;
       return !narrowed && unchangedSince(snapshot, op.client, shown)
         ? Promise.resolve(true)
         : Promise.reject(new ConfirmStop(false));
     });
   } catch (error) {
+    if (error instanceof ApprovalUnconfirmed) {
+      clearPending(settings, op.operationId);
+      throw error;
+    }
     if (!(error instanceof ConfirmStop)) throw error;
     if (error.resolved) {
       clearPending(settings, op.operationId);
@@ -228,21 +231,13 @@ export async function approveClient(
   expectedGeneration: number,
   shown?: ShownGrant,
 ): Promise<ClientSession | undefined> {
-  const op: PendingApproval = {
-    operationId: opId(),
-    client,
-    expectedGeneration,
-    kind,
-    permissions,
-    ...(shown === undefined ? {} : { shown }),
-    stage: "http",
-  };
-  await append(
+  const operationId = opId();
+  const provisionalSeq = await append(
     settings,
     {
       kind: "approve_session",
       client,
-      operationId: op.operationId,
+      operationId,
       expectedGeneration,
       effect: isV2(permissions) ? { kind, permissionsV2: permissions } : { kind, permissions },
     },
@@ -253,6 +248,16 @@ export async function approveClient(
             ? Promise.resolve(true)
             : Promise.reject(new ApiFailure("conflict")),
   );
+  const op: PendingApproval = {
+    operationId,
+    client,
+    expectedGeneration,
+    kind,
+    permissions,
+    ...(shown === undefined ? {} : { shown }),
+    ...(provisionalSeq === undefined ? {} : { provisionalSeq }),
+    stage: "http",
+  };
   return finishApproval(settings, op);
 }
 

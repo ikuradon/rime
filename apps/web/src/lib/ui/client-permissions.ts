@@ -2,7 +2,7 @@ import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import type { CryptoMethod, PermissionsV2 } from "../sync/types.ts";
 import { append, type ClientSettings } from "./client-settings.ts";
-import { approveClient, reapprovalPending, type ClientRow } from "./clients.ts";
+import { ApprovalUnconfirmed, approveClient, reapprovalStatus, type ClientRow } from "./clients.ts";
 import { isV2, nothingLeft, reduces, unchangedSince, withKindV2 } from "./kind-grants.ts";
 
 /*
@@ -26,9 +26,16 @@ type Row = Pick<
 >;
 
 /**
+ * 2 段の縮小の、承認し直しがこの操作の中で終わらなかったときの様子。言い切るのは検証できたことだけ（M1）:
+ * - paused: 承認し直しは保存してあり、最新のログで仮の記録だけと確かめた（残す許可は止まっている）。続けられる。
+ * - unconfirmed: 承認し直しは保存してあるが、確定したかを確かめられない（確定の応答や照合を失った）。続けられる。
+ * - stopped: 承認し直しは止まった（確定を書いていない、または取り消した）。この操作のあと、許可は取り消したまま。
+ * - unknown: 承認し直しはもう解決していたが、この操作の確定かを確かめられない（M2）。
+ */
+export type ReapprovalState = "paused" | "unconfirmed" | "stopped" | "unknown";
+
+/**
  * 2 段の縮小で、狭める記録（restrict revoke）は確定したが、残す許可の承認し直しがこの操作の中では終わらなかった。
- * `pending`: 承認し直しが保存されていて再開できる（その間、残す許可は止まっている）。
- * false: 承認し直しは止まった（書かれていない、または取り消した）。この操作のあと、許可は取り消したまま。
  * `narrowedAt` は自分の revoke の確定位置で、この承認し直しの保留（`shown.narrowedAt`）を見分ける。
  */
 export class NarrowedOnly extends Error {
@@ -36,10 +43,25 @@ export class NarrowedOnly extends Error {
     readonly reason: unknown,
     readonly client: string,
     readonly narrowedAt: number,
-    readonly pending: boolean,
+    readonly state: ReapprovalState,
   ) {
     super("narrowed but not re-approved");
   }
+
+  /** 承認し直しが保存されていて、再開できるか。 */
+  get pending(): boolean {
+    return this.state === "paused" || this.state === "unconfirmed";
+  }
+}
+
+/** 保存の状態と、止まった理由から、承認し直しの様子を決める（ほかの操作の結果では埋めない）。 */
+export function reapprovalState(
+  saved: "provisional" | "unconfirmed" | "none",
+  reason: unknown,
+): ReapprovalState {
+  if (saved === "provisional") return "paused";
+  if (saved === "unconfirmed") return "unconfirmed";
+  return reason instanceof ApprovalUnconfirmed ? "unknown" : "stopped";
 }
 
 /** 2 段の縮小の結果（自分の記録から）。revoked: 残す許可が無く、取り消しだけ。reapproved: 残す許可を確定した。 */
@@ -80,12 +102,8 @@ export async function narrowTo(
       narrowedAt,
     });
   } catch (error) {
-    throw new NarrowedOnly(
-      error,
-      row.client,
-      narrowedAt,
-      reapprovalPending(settings, row.client, narrowedAt),
-    );
+    const saved = await reapprovalStatus(settings, row.client, narrowedAt);
+    throw new NarrowedOnly(error, row.client, narrowedAt, reapprovalState(saved, error));
   }
   return "reapproved";
 }
