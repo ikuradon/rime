@@ -83,7 +83,8 @@
   /**
    * 2 段の縮小（取り消し → 残す許可の承認し直し）の様子（N2）。アプリごと。「この操作の結果」を、自分の操作と再開の
    * 結果と、手元の操作（operationId・provisionalSeq）の照合（`reapprovalOutcome`）から決め、検証できたことだけを言う。
-   * 「この許可の今の効力」は一覧（検証済みのスナップショット）の値で示す。保存が無いことは、停止の根拠にしない。
+   * 「この許可の今の効力」は通知では言わず、一覧（検証済みのスナップショット）の値だけで示す（L73）。保存が無いことは、
+   * 停止の根拠にしない。
    * narrowing: 操作中。revoked: 残す許可が無く、取り消しだけ。ほかは `ReapprovalState`。
    * 続けられる様子（paused・unconfirmed）は、開き直したページでも保存から復元し、ほかのアプリの操作では消さない（M3）。
    * 一覧の取得の失敗では変えず、「確かめられない」として別に出す（`listFailed`）。
@@ -450,7 +451,7 @@
       <div data-testid="narrowing" data-phase={phase} data-client={client}>
         {#if phase === "narrowing"}
           <p class="notice" role="status">
-            {name}許可を取り消してから、残す許可を承認し直しています。その間は、残す許可も一時的に止まります。
+            {name}許可の取り消しと、残す許可の承認し直しを進めています。
           </p>
         {:else if phase === "revoked"}
           <p class="success" role="status">
@@ -460,21 +461,16 @@
           <p class="success" role="status">
             {name}許可を取り消し、残す許可を承認し直しました。
           </p>
-        {:else if phase === "paused"}
-          <p class="warning" role="status">
-            {name}許可は取り消しました。この操作の、残す許可の承認し直しは、まだ確定していません。最新の記録では、残す許可も止まっています。
-          </p>
-        {:else if phase === "unconfirmed"}
-          <p class="warning" role="status">
-            {name}許可は取り消しました。この操作の、残す許可の承認し直しは未確定です（結果を、まだ確認できていません）。いまの許可は、一覧の表示で確かめてください。
-          </p>
+        {:else if phase === "paused" || phase === "unconfirmed"}
+          <!-- この操作の結果だけを言う。許可の今の効力は言わず、一覧（検証済み）の表示に任せる（L73）。 -->
+          <p class="warning" role="status">{name}この操作の承認し直しは未確定です。</p>
         {:else if phase === "stopped"}
           <p class="warning" role="alert">
-            {name}許可は取り消しましたが、この操作は、残す許可を承認し直していません（別の操作と重なったなどの理由で止めたと確かめました）。必要な許可は、一覧で確かめて設定してください。
+            {name}この操作は、残す許可を承認し直さずに止まりました（別の操作と重なったなどの理由で止めたと確かめました）。
           </p>
         {:else}
           <p class="warning" role="alert">
-            {name}許可は取り消しました。この操作の、残す許可の承認し直しの結果は、そのあとの別の操作のため確かめられません。いまの許可は、一覧の表示で確かめてください。
+            {name}この操作の承認し直しの結果は、そのあとの別の操作のため確認できていません。
           </p>
         {/if}
         {#if phase === "paused" || phase === "unconfirmed"}

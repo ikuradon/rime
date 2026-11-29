@@ -702,6 +702,8 @@ const mine: PendingApproval = {
 
 const phase = (): string | undefined => screen.queryByTestId("narrowing")?.dataset["phase"];
 const narrowingText = (): string => screen.getByTestId("narrowing").textContent;
+/** 許可の今の効力を言い切る文言（通知では言わない。一覧の値で示す、L73）。 */
+const EFFECT_CLAIM = /止まって|止まります|有効|確認なしで署名/u;
 /** 一覧の「確認なしで署名」の値（許可の今の効力）。 */
 async function currentEffect(): Promise<string> {
   return (await screen.findByText("確認なしで署名")).nextElementSibling?.textContent ?? "";
@@ -731,7 +733,8 @@ test("N2: the narrowing progress is shown while it runs and cleared when the fir
   await waitFor(() => {
     expect(phase()).toBe("narrowing");
   });
-  expect(narrowingText()).toContain("残す許可も一時的に止まります");
+  expect(narrowingText()).toContain("残す許可の承認し直しを進めています");
+  expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
   action.reject(new ApiFailure("conflict", 409));
   expect(await screen.findByText(/別の操作と重なりました/u)).toBeTruthy();
   await waitFor(() => {
@@ -758,7 +761,9 @@ test("N2: a re-approval resumed in place is shown as done even when the list fet
   await waitFor(() => {
     expect(phase()).toBe("paused");
   });
-  expect(narrowingText()).toContain("止まっています");
+  // 仮の記録だけと確かめても、通知は「この操作の結果」だけを言う（許可の今の効力は一覧で示す、L73）。
+  expect(narrowingText()).toContain("この操作の承認し直しは未確定です");
+  expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
 
   // 「承認し直しを続ける」: 再開は確定まで確かめた。その直後の一覧の取得だけが失敗する。
   mocks.resumeApprovals.mockImplementationOnce((_, settled) => {
@@ -799,8 +804,8 @@ test("M1: when the confirmation's reply and its check are both lost, the screen 
   await waitFor(() => {
     expect(phase()).toBe("unconfirmed");
   });
-  expect(narrowingText()).toContain("結果を、まだ確認できていません");
-  expect(narrowingText()).not.toContain("止まっています");
+  expect(narrowingText()).toContain("この操作の承認し直しは未確定です");
+  expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
   expect(narrowingText()).not.toMatch(/すべて取り消/u);
   // 一覧も取れない。続ける操作は残る。
   expect(screen.getByTestId("list-unconfirmed")).toBeTruthy();
@@ -854,7 +859,9 @@ test("N2: a re-approval stopped by a later revoke says so and never claims every
   await waitFor(() => {
     expect(phase()).toBe("stopped");
   });
-  expect(narrowingText()).toContain("残す許可を承認し直していません");
+  // 明示的な停止は、この操作の結果としてだけ言う（許可の今の効力としては言わない）。
+  expect(narrowingText()).toContain("この操作は、残す許可を承認し直さずに止まりました");
+  expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
   expect(narrowingText()).not.toMatch(/すべて取り消/u);
   expect(screen.queryByRole("button", { name: "承認し直しを続ける" })).toBeNull();
 });
@@ -881,7 +888,7 @@ test("M2a: when another tab finished the same operation and cleared the saved da
     expect(phase()).toBe("reapproved");
   });
   expect(mocks.reapprovalOutcome).toHaveBeenLastCalledWith(expect.anything(), mine);
-  expect(narrowingText()).not.toContain("承認し直していません");
+  expect(narrowingText()).not.toContain("止まりました");
 });
 
 test("M2a: an ambiguous failure reported by the resume is classified by the same check, not by the saved data", async () => {
@@ -902,7 +909,7 @@ test("M2a: an ambiguous failure reported by the resume is classified by the same
   await waitFor(() => {
     expect(phase()).toBe("unconfirmed");
   });
-  expect(narrowingText()).not.toContain("承認し直していません");
+  expect(narrowingText()).not.toContain("止まりました");
   expect(screen.getByRole("button", { name: "承認し直しを続ける" })).toBeTruthy();
 });
 
@@ -921,8 +928,8 @@ test("M1a: an unconfirmed re-approval does not say the kept grants are paused; t
   await waitFor(() => {
     expect(phase()).toBe("unconfirmed");
   });
-  expect(narrowingText()).toContain("未確定");
-  expect(narrowingText()).not.toContain("止まっています");
+  expect(narrowingText()).toContain("この操作の承認し直しは未確定です");
+  expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
   expect(screen.getByRole("button", { name: "承認し直しを続ける" })).toBeTruthy();
   // 許可の今の効力は、一覧の実際の値（kind 6 は確認なしで署名）で示す。
   expect(await currentEffect()).not.toContain("なし（署名のたびに確認）");
@@ -1031,4 +1038,31 @@ test("N2 legacy (API 1): a narrowing edit is a two-step narrowing and reports th
   await waitFor(() => {
     expect(phase()).toBe("reapproved");
   });
+});
+
+test("L73: a pause verified before another tab's ON is not stated as the current effect; the newer list shows the kind allowed", async () => {
+  protocol.value = 2;
+  // A の照合（仮の記録だけ・空の許可・同じ接続の位置）は paused。そのあと一覧を取るまでに、B の kind ON が確定する。
+  const turnedOn = { ...row(false), permissionsV2: { signKinds: [6], crypto: [] } };
+  mocks.listClients.mockResolvedValueOnce([emptiedRow]).mockResolvedValue([turnedOn]);
+  saved("provisional");
+  const lost = new ApiFailure("unavailable");
+  mocks.resumeApprovals.mockImplementation((_, settled) => {
+    settled?.(mine, lost);
+    return Promise.reject(lost);
+  });
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "一覧を更新する" }));
+  await waitFor(() => {
+    expect(mocks.listClients).toHaveBeenCalledTimes(2);
+  });
+  await waitFor(() => {
+    expect(phase()).toBe("paused");
+  });
+  expect(await currentEffect()).not.toContain("なし（署名のたびに確認）");
+  // 通知は、この操作の未確定と、続ける操作だけ。許可の今の効力（止まっている）を言わない。
+  expect(narrowingText()).toContain("この操作の承認し直しは未確定です");
+  expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
+  expect(screen.getByRole("button", { name: "承認し直しを続ける" })).toBeTruthy();
 });
