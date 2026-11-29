@@ -1,7 +1,9 @@
-import { assertBytes, assertHex32, copyBytes } from "./bytes.ts";
+import { assertBytes, assertHex32, copyBytes, sameBytes } from "./bytes.ts";
 import { commit, onSuccess, transact, write, type DbSource } from "./db.ts";
 import { isEnrollmentRecord, row } from "./records.ts";
-import { STORES, type EnrollmentRecord } from "./schema.ts";
+import { STORES, type EnrollmentRecord, type OpRecord } from "./schema.ts";
+import { compareDeleteOp } from "./ops.ts";
+import { writerState, type Writer } from "./writer-source.ts";
 
 function clone(record: EnrollmentRecord): EnrollmentRecord {
   return {
@@ -79,5 +81,48 @@ export async function deleteEnrollment(source: DbSource, enrollmentId: string): 
   assertHex32(enrollmentId, "enrollment id");
   await commit(source, "enrollment", (tx) => {
     tx.objectStore(STORES.enrollments).delete(enrollmentId);
+  });
+}
+
+export function compareDeleteEnrollment(store: IDBObjectStore, expected: EnrollmentRecord): void {
+  onSuccess<unknown>(store.get(expected.enrollmentId), (raw) => {
+    const saved = row(raw, isEnrollmentRecord, "enrollment");
+    if (
+      saved?.enrollmentId === expected.enrollmentId &&
+      saved.createdAt === expected.createdAt &&
+      sameBytes(saved.forServer, expected.forServer) &&
+      sameBytes(saved.envelope, expected.envelope)
+    )
+      store.delete(expected.enrollmentId);
+  });
+}
+
+/** Delete only the saved rows of a verified, completed kit reshare. */
+export function finishOfferedReshare(
+  writer: Writer,
+  id: string,
+  expected: {
+    enrollment: EnrollmentRecord | null;
+    start: OpRecord | null;
+    contribution: OpRecord | null;
+  },
+): Promise<void> {
+  const state = writerState(writer);
+  if (state?.kind !== "offer" || state.current.key === null)
+    throw new TypeError("offer Writer required");
+  const prefix = `${state.origin} ${state.current.key} POST `;
+  const { enrollment, start, contribution } = expected;
+  if (
+    (enrollment !== null && enrollment.enrollmentId !== id) ||
+    (start !== null && start.kind !== prefix + "/v1/enrollments") ||
+    (contribution !== null && contribution.kind !== prefix + `/v1/enrollments/${id}/messages`)
+  )
+    throw new TypeError("reshare finish scope mismatch");
+  return commit(writer, "reshare-finish", (tx) => {
+    const ops = tx.objectStore(STORES.ops);
+    if (start !== null) compareDeleteOp(ops, start);
+    if (contribution !== null) compareDeleteOp(ops, contribution);
+    if (enrollment !== null)
+      compareDeleteEnrollment(tx.objectStore(STORES.enrollments), enrollment);
   });
 }

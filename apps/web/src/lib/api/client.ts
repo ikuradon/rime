@@ -1,7 +1,9 @@
+// oxlint-disable eslint/max-lines -- Signing, transport, and clock correction share the request lifetime.
 import { API_VERSION, MAX_BODY_BYTES, type ServerInfo } from "@rime/api-types";
 import { ApiFailure, isRecord, responseFailure } from "./error.ts";
 
 type Method = "GET" | "POST" | "PUT" | "DELETE";
+type RequestGuard = (method: Method, target: string, body: Uint8Array) => Promise<void>;
 export interface RequestSigner {
   readonly publicKey: string;
   signRequest(request: {
@@ -53,8 +55,10 @@ function canonicalOrigin(value: string): boolean {
 /** Device clients use the public origin. A Vite proxy can pass the same target through. */
 export class ApiClient {
   private clockOffset = { ms: 0, synced: false };
-  private requestGuard: (() => Promise<void>) | undefined;
+  private requestGuard: RequestGuard | undefined;
   private requestSignal: (() => AbortSignal) | undefined;
+  private beforeSignedSend?: (ts: number) => Promise<void>;
+  private interruptTransport = false;
 
   constructor(
     readonly origin: string,
@@ -90,15 +94,15 @@ export class ApiClient {
     return this.withRequestSignal(() => signal);
   }
 
-  withGuard(guard: () => Promise<void>): ApiClient {
+  withGuard(guard: RequestGuard): ApiClient {
     const client = this.copy();
     const prior = this.requestGuard;
     client.requestGuard =
       prior === undefined
         ? guard
-        : async () => {
-            await prior();
-            await guard();
+        : async (method, target, body) => {
+            await prior(method, target, body);
+            await guard(method, target, body);
           };
     return client;
   }
@@ -106,6 +110,19 @@ export class ApiClient {
   /** Give each HTTP request, including its response body, a fresh deadline. */
   withRequestTimeout(timeoutMs: number): ApiClient {
     return this.withRequestSignal(() => AbortSignal.timeout(timeoutMs));
+  }
+
+  /** Record authentication evidence for every transmission, including clock correction. */
+  recordSignedSend(record: (ts: number) => Promise<void>): ApiClient {
+    const client = this.copy();
+    client.beforeSignedSend = record;
+    return client;
+  }
+
+  interruptOnAbort(): ApiClient {
+    const client = this.copy();
+    client.interruptTransport = true;
+    return client;
   }
 
   private copy(): ApiClient {
@@ -119,6 +136,8 @@ export class ApiClient {
     client.clockOffset = this.clockOffset;
     client.requestGuard = this.requestGuard;
     client.requestSignal = this.requestSignal;
+    if (this.beforeSignedSend) client.beforeSignedSend = this.beforeSignedSend;
+    client.interruptTransport = this.interruptTransport;
     return client;
   }
 
@@ -177,6 +196,7 @@ export class ApiClient {
     }
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- Send and decode under the same request lifetime.
   private async send<T>(
     method: Method,
     target: string,
@@ -193,13 +213,19 @@ export class ApiClient {
     }
     const signal = this.requestSignal?.();
     signal?.throwIfAborted();
-    if (this.requestGuard !== undefined) await this.requestGuard();
+    if (this.requestGuard !== undefined) await this.requestGuard(method, target, bytes);
     signal?.throwIfAborted();
-    const headers = this.headers(method, target, bytes, signed);
+    const ts = this.now();
+    const headers = this.headers(method, target, bytes, signed, ts);
+    if (signed && this.beforeSignedSend !== undefined) {
+      await this.beforeSignedSend(ts);
+      if (this.requestGuard !== undefined) await this.requestGuard(method, target, bytes);
+      signal?.throwIfAborted();
+    }
     let response: Response;
     try {
       signal?.throwIfAborted();
-      response = await this.transport(this.requestOrigin + target, {
+      const received = this.transport(this.requestOrigin + target, {
         method,
         headers,
         ...(bytes.length > 0 && { body: bytes }),
@@ -208,13 +234,19 @@ export class ApiClient {
         redirect: "error",
         cache: "no-store",
       });
+      response = await (this.interruptTransport ? abortable(received, signal) : received);
     } catch {
+      if (this.interruptTransport) signal?.throwIfAborted();
       throw new ApiFailure("network");
     }
     let json: unknown;
     try {
-      if (response.status !== 204) json = await response.json();
+      if (response.status !== 204) {
+        const decoded: Promise<unknown> = response.json();
+        json = await (this.interruptTransport ? abortable(decoded, signal) : decoded);
+      }
     } catch {
+      if (this.interruptTransport) signal?.throwIfAborted();
       if (signal?.aborted === true) throw new ApiFailure("network");
       throw new ApiFailure("invalid_response", response.status);
     }
@@ -225,7 +257,13 @@ export class ApiClient {
     return json as T;
   }
 
-  private headers(method: Method, target: string, bytes: Uint8Array, signed: boolean): Headers {
+  private headers(
+    method: Method,
+    target: string,
+    bytes: Uint8Array,
+    signed: boolean,
+    ts: number,
+  ): Headers {
     const headers = new Headers();
     if (bytes.length > 0) headers.set("content-type", "application/json");
     if (signed) {
@@ -240,7 +278,7 @@ export class ApiClient {
             target,
             body: bytes,
             key: this.signer.publicKey,
-            ts: BigInt(this.now()),
+            ts: BigInt(ts),
             nonce: randomHex(16),
           }),
         );
@@ -249,6 +287,21 @@ export class ApiClient {
       }
     }
     return headers;
+  }
+}
+
+async function abortable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  const stopped = Promise.withResolvers<never>();
+  const abort = (): void => {
+    stopped.reject(signal.reason);
+  };
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  try {
+    return await Promise.race([work, stopped.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
   }
 }
 

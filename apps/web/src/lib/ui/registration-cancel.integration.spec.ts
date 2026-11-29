@@ -2,9 +2,9 @@
 import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { available, launchDeviceServer, requestUrl } from "../account/integration-support.ts";
 import { RecoveryBrowser } from "../account/recovery.ts";
+import { wasmForSync } from "../sync/signed-record-support.ts";
 import { STORES, loadRegistrationProgress, readShare } from "../storage/index.ts";
 import { snapshotStorage, type tab } from "../storage/test-support.ts";
-import { wasmForSync } from "../sync/signed-record-support.ts";
 import { boot } from "./account-flow.ts";
 import { addDevice, cancelJoining, startJoining } from "./device-flow.ts";
 import { browser, registerOwner, required, stubStorage } from "./flow-support.ts";
@@ -228,7 +228,7 @@ test.skipIf(!available)("an explicitly stopped QR with no offer permits recovery
 });
 
 test.skipIf(!available)(
-  "stopping a QR closes both server enrollments before permitting registration",
+  "stopping a QR closes authenticated server enrollments before permitting registration",
   async () => {
     stubStorage();
     const owner = await registerOwner(server, 3);
@@ -237,7 +237,12 @@ test.skipIf(!available)(
     const joining = required(await startJoining(rt), "QR with offers");
     const offered = await addDevice(owner, joining.invite, "Cancelled", "browser");
     try {
+      await joining.attempt.prepare();
+      observed.calls.length = 0;
       await joining.attempt.releaseLease();
+      expect(
+        observed.calls.filter((call) => call.startsWith("POST /v1/enrollments/")),
+      ).toHaveLength(2);
       const omitted = [...cancelled, [STORES.deviceKeys, joining.attempt.key.publicKey] as const];
       const before = await unchangedRows(rt.db, omitted);
       observed.calls.length = 0;
@@ -247,7 +252,7 @@ test.skipIf(!available)(
         observed.calls.filter((call) =>
           /^POST \/v1\/enrollments\/[a-f0-9]{64}\/messages$/u.test(call),
         ),
-      ).toHaveLength(2);
+      ).toHaveLength(0);
       expect(await boot(rt)).toEqual({ kind: "none" });
       const first = await Registration.start(rt, {
         kind: "dkg",
@@ -287,12 +292,20 @@ test.skipIf(!available)(
       await joining.attempt.releaseLease();
       const before = await unchangedRows(rt.db, [lifecycle]);
       observed.calls.length = 0;
-      await expect(cancelJoining(rt, joining.attempt.key.publicKey)).resolves.toBe("checking");
+      await expect(cancelJoining(rt, joining.attempt.key.publicKey)).rejects.toMatchObject({
+        reason: "saved",
+      });
       expect(await unchangedRows(rt.db, [lifecycle])).toEqual(before);
       expect(await readShare(rt.db, active)).not.toBeNull();
       expect(
         observed.calls.filter((call) => call.startsWith("POST /v1/enrollments/")),
       ).toHaveLength(1);
+      const restarted = await startJoining(rt).then(
+        () => "started",
+        (error: unknown) => (error instanceof Error && "reason" in error ? error.reason : "failed"),
+      );
+      expect(restarted).toBe("saved");
+      expect(await readShare(rt.db, active)).not.toBeNull();
     } finally {
       await offered.finish();
       joining.attempt.free();

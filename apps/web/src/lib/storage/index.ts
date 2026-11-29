@@ -10,7 +10,12 @@ export {
   saveDeviceKey,
   type StoredDeviceKey,
 } from "./device-keys.ts";
-export { deleteEnrollment, loadEnrollment, saveEnrollmentContribution } from "./enrollments.ts";
+export {
+  deleteEnrollment,
+  finishOfferedReshare,
+  loadEnrollment,
+  saveEnrollmentContribution,
+} from "./enrollments.ts";
 export { appendKnownShare, listKnownShares, recordKnownShares } from "./known-shares.ts";
 export { completeOp, listOps, loadOp, saveOp } from "./ops.ts";
 export {
@@ -47,6 +52,7 @@ export type {
 } from "./schema.ts";
 export {
   createShareStore,
+  createQrShareStore,
   deleteRemnantIfUnchanged,
   listQuarantine,
   quarantineShare,
@@ -96,6 +102,7 @@ export {
 } from "./diagnostics.ts";
 export {
   acquireRegistration,
+  isQrCleanupWriter,
   duringRegistration,
   RegistrationBusy,
   registrationSignal,
@@ -123,3 +130,11 @@ export {
   saveRegistrationProgress,
   type RegistrationProgress,
 } from "./registration-progress.ts";
+export {
+  acceptQrTime,
+  readQrRecords,
+  recordQr,
+  settleQrRecord,
+  type QrRecord,
+  type QrScope,
+} from "./qr-trials.ts";

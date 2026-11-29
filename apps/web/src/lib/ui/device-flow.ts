@@ -1,17 +1,16 @@
-import { registrationClient } from "../account/writer-client.ts";
 import {
   cancelRegistration,
   type RegistrationCancellationResult,
 } from "../account/cancel-registration.ts";
+import { cancelQrJoin, newAttempt, cleanupRecipient } from "./qr-recipient.ts";
 import type { DeviceKind } from "@rime/api-types";
+import { addQrDevice } from "./qr-offer.ts";
+import { addKit } from "./kit-offer.ts";
 import {
-  finishReshare,
-  offerDevice,
+  registrationClient,
   openCurrentDevice,
-  RecipientEnrollment,
+  type RecipientEnrollment,
   rememberDevice,
-  reshareOperation,
-  storedSource,
   unavailableRevocation,
   type DeviceKey,
 } from "../account/index.ts";
@@ -19,11 +18,8 @@ import {
   acquireRegistration,
   currentDevicePublicKey,
   loadRecipientReservation,
-  observeCurrentPairing,
   type RecipientReservation,
-  type RegistrationLease,
 } from "../storage/index.ts";
-import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { openAccount, type Account } from "./account-flow.ts";
 import { apiFor, type Runtime } from "./runtime.ts";
 import { checkSavedDeviceRevocation, SelfRevoked } from "./self-revocation.ts";
@@ -62,19 +58,26 @@ async function checkResumedRevocation(
 }
 
 /** 招待（rime-pair:…）を作る。すでにアカウントに入っていれば null。 */
+// oxlint-disable-next-line eslint/max-lines-per-function -- The lease guards key selection and invitation publication.
 export async function startJoining(
   rt: Runtime,
   key?: DeviceKey,
   signal?: AbortSignal,
 ): Promise<Joining | null> {
   const resumed = await checkResumedRevocation(rt, key, signal);
+  let receiving = false;
   const lease = await acquireRegistration(rt.db, {
     kind: "join",
     origin: rt.origin,
     ...(key === undefined ? { resumeReserved: true } : { expected: key.publicKey }),
     ...(signal === undefined ? {} : { signal }),
+    async cleanupQr(writer) {
+      if (!receiving) return;
+      await cleanupRecipient(rt, writer);
+    },
   });
   let deviceKey = key;
+  let attempt: RecipientEnrollment | null = null;
   try {
     const current = await currentDevicePublicKey(lease.writer);
     lease.signal.throwIfAborted();
@@ -88,20 +91,25 @@ export async function startJoining(
       (await checkSavedDeviceRevocation(rt, current, signal).catch(() => false))
     )
       throw new SelfRevoked();
-    const api = registrationClient(apiFor(rt, deviceKey), lease.writer);
+    const api = registrationClient(apiFor(rt, deviceKey).interruptOnAbort(), lease.writer);
     await api.server();
     const reservation = await loadRecipientReservation(lease.writer, rt.origin);
-    const attempt = await newAttempt(rt, api, deviceKey, current !== null, lease);
+    attempt = await newAttempt(rt, api, deviceKey, current !== null, lease);
     if (attempt === null) {
       await lease.end();
       if (key === undefined) deviceKey.free();
       return null;
     }
+    receiving = true;
+    attempt.trackQr(lease.writer, () => {
+      receiving = false;
+    });
     attempt.retainLease(lease);
     return { attempt, invite: attempt.invite(), inviteUntil: attempt.inviteUntil, reservation };
   } catch (error) {
+    attempt?.free();
     if (key === undefined) deviceKey?.free();
-    await lease.end();
+    await lease.end().catch(() => {});
     throw error;
   }
 }
@@ -110,26 +118,6 @@ export async function startJoining(
  * 初めての鍵はサーバがまだ知らないので、そのまま始める。再開のときは、途中まで進んだ状態
  * （すでに有効、または一部だけ確定）を調べてから始める。サーバが鍵をまだ知らなければ最初から。
  */
-async function newAttempt(
-  rt: Runtime,
-  api: ApiClient,
-  key: DeviceKey,
-  resuming: boolean,
-  lease: RegistrationLease,
-): Promise<RecipientEnrollment | null> {
-  const fresh = (): RecipientEnrollment =>
-    new RecipientEnrollment(rt.wasm, lease.writer, api, key, "browser");
-  if (!resuming) return fresh();
-  try {
-    const state = await RecipientEnrollment.restartSigner(rt.wasm, lease.writer, api, key, true);
-    return state.status === "active" ? null : state.attempt;
-  } catch (error) {
-    if (error instanceof ApiFailure && ["unauthorized", "forbidden"].includes(error.code))
-      return fresh();
-    throw error;
-  }
-}
-
 /** 既存の端末が追加を終えたか確かめる。まだなら null（呼び出し側が間をおいて繰り返す）。 */
 export async function pollJoining(
   rt: Runtime,
@@ -172,10 +160,10 @@ export async function cancelJoining(
   try {
     const key = await openCurrentDevice(rt.wasm, lease.writer);
     try {
-      return await cancelRegistration(
-        lease.writer,
-        registrationClient(apiFor(rt, key), lease.writer),
-      );
+      const api = registrationClient(apiFor(rt, key), lease.writer);
+      return await (kind === "join"
+        ? cancelQrJoin(rt, lease.writer, api.interruptOnAbort(), expected)
+        : cancelRegistration(lease.writer, api));
     } finally {
       key.free();
     }
@@ -183,55 +171,14 @@ export async function cancelJoining(
     await lease.end();
   }
 }
-
-// ---- 既存の端末から追加する（D1） ----
-
-export async function addDevice(
+export function addDevice(
   account: Account,
   inviteUri: string,
   name: string,
   kind: DeviceKind,
   signal?: AbortSignal,
-): Promise<{ finish(): Promise<void> }> {
-  const { rt, key, accountId } = account;
-  const lease = await acquireRegistration(rt.db, {
-    kind: "offer",
-    origin: rt.origin,
-    expected: key.publicKey,
-    ...(signal === undefined ? {} : { signal }),
-  });
-  const api = registrationClient(account.api, lease.writer);
-  try {
-    const selected = await observeCurrentPairing(lease.writer, rt.origin, {
-      key: key.publicKey,
-      account: accountId,
-    });
-    const identity = selected?.identity;
-    if (identity?.accountId !== accountId) throw new ApiFailure("storage_failed");
-    const source = storedSource(rt.wasm, lease.writer, key, accountId, identity.anchor);
-    const operations = { user: reshareOperation(), signer: reshareOperation() };
-    const pairs = await offerDevice(
-      rt.wasm,
-      lease.writer,
-      api,
-      source,
-      inviteUri,
-      name,
-      kind,
-      operations,
-    );
-    return {
-      async finish() {
-        try {
-          await finishReshare(lease.writer, api, pairs.user.enrollmentId, operations.user);
-          await finishReshare(lease.writer, api, pairs.signer.enrollmentId, operations.signer);
-        } finally {
-          await lease.end();
-        }
-      },
-    };
-  } catch (error) {
-    await lease.end();
-    throw error;
-  }
+): ReturnType<typeof addQrDevice> {
+  return kind === "recovery_kit"
+    ? addKit(account, inviteUri, name, signal)
+    : addQrDevice(account, inviteUri, name, signal);
 }

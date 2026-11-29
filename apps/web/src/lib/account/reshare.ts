@@ -23,7 +23,6 @@ import { devices, knownSharesForReshare } from "./devices.ts";
 import { decode, encode, invalidReply, messages, start, text, utf8 } from "./protocol.ts";
 import { expectStep } from "./responses.ts";
 import { wasmCall, type AccountWasm, type DeviceKey, type DeviceShare } from "./wasm.ts";
-
 export function pairingInvite(uri: string, origin: string): PairingInvite {
   try {
     if (!uri.startsWith(PAIRING_URI_PREFIX) || uri.length > 1024) throw new Error();
@@ -108,6 +107,12 @@ export interface ResharedPair {
   pairId: string;
   expiresAt: number;
   context: Uint8Array;
+}
+
+export interface ReshareTracking {
+  beforeSend(ts: number): Promise<void>;
+  ticket(id: string, expiresAt: number): Promise<void>;
+  accepted(pairId: string): Promise<void>;
 }
 
 function envelopeOf(bytes: Uint8Array): SealedBox {
@@ -211,6 +216,7 @@ async function startReshare(
 }
 
 /** D1 (also the recovery kit). Use the same operation IDs until the enrollment ends. */
+// oxlint-disable-next-line eslint/max-lines-per-function -- The share stays open through start, sealing and contribution.
 export async function offerReshare(
   wasm: AccountWasm,
   db: DbSource,
@@ -221,6 +227,7 @@ export async function offerReshare(
   kind: DeviceKind,
   purpose: KeyPurpose,
   operation: ReshareOperation,
+  tracking?: ReshareTracking,
 ): Promise<ResharedPair> {
   if (api.signer?.publicKey !== source.key.publicKey) throw new ApiFailure("invalid_request");
   const invite = pairingInvite(inviteUri, api.origin);
@@ -232,7 +239,12 @@ export async function offerReshare(
   try {
     const ticket = await startReshare(
       wasm,
-      requests,
+      tracking === undefined
+        ? requests
+        : new DurableRequests(
+            db,
+            api.recordSignedSend((ts) => tracking.beforeSend(ts)),
+          ),
       operation,
       source,
       invite,
@@ -240,6 +252,7 @@ export async function offerReshare(
       { name, kind, purpose },
       digest,
     );
+    await tracking?.ticket(ticket.enrollment_id, ticket.expires_at);
     limitRegistration(db, api.millisecondsUntil(ticket.expires_at));
     const id = ticket.enrollment_id;
     const context = wasmCall(() =>
@@ -250,6 +263,7 @@ export async function offerReshare(
       await requests.postPrivate(operation.contributionId, messages(id), body),
       "accepted",
     );
+    await tracking?.accepted(accepted.pair_id);
     return { enrollmentId: id, pairId: accepted.pair_id, expiresAt: ticket.expires_at, context };
   } finally {
     share.free();

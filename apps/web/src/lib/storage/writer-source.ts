@@ -33,6 +33,7 @@ export interface WriterState {
   monotonicDeadline: number;
   pending: Set<Promise<unknown>>;
   recipientDeadline?: true;
+  cleanup?: true;
 }
 
 export const MAX_REGISTRATION_MS = 15 * 60_000;

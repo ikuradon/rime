@@ -12,6 +12,7 @@ export interface Owner {
   held: boolean;
   kind: RegistrationKind;
   origin: string;
+  cleanup?: true;
 }
 
 const kinds: ReadonlySet<string> = new Set([
@@ -48,7 +49,8 @@ export function parseOwner(value: unknown): Owner | undefined {
     !("generation" in value) ||
     !revision(value.generation) ||
     !("held" in value) ||
-    typeof value.held !== "boolean"
+    typeof value.held !== "boolean" ||
+    ("cleanup" in value && value.cleanup !== true)
   )
     throw new TypeError("invalid registration ownership");
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- validated the complete row above

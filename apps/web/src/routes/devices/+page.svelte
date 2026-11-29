@@ -1,4 +1,5 @@
 <script lang="ts">
+  /* oxlint-disable eslint/max-lines -- Device enrollment and cancellation share the page lifetime. */
   // oxlint-disable import/max-dependencies -- Route lifecycle, device operations and scanner wiring.
   import { onDestroy, onMount, untrack } from "svelte";
   import { beforeNavigate } from "$app/navigation";
@@ -38,6 +39,8 @@
   // サーバ時刻（API の時刻）で、猶予の期限を判断する。
   let now = $state(0);
   let kitJob = $state.raw<KitJob>();
+  let qrJob = $state.raw<Awaited<ReturnType<typeof addDevice>>>();
+  let qrStarting = $state.raw<AbortController>();
   let waitingForKit = $state(false);
   const pageLifetime = new AbortController();
 
@@ -122,10 +125,13 @@
     }
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- The page owns the offer from submission through cancellation.
   function add(): Promise<void> {
+    // oxlint-disable-next-line eslint/max-lines-per-function -- Keep the start signal and the matching UI state together.
     return guarded(async () => {
       const account = app.account;
       if (account === undefined) return;
+      if (qrJob !== undefined) return;
       if (kitJob !== undefined) {
         error = "作成中のキットがあります。キットのページで保存と確認を続けてください。";
         return;
@@ -134,18 +140,39 @@
         kind === "recovery_kit"
           ? pairingInvite(invite.trim(), account.api.origin).device_key
           : null;
-      const job = await addDevice(
-        account,
-        invite.trim(),
-        name.trim() === "" ? "新しい端末" : name.trim(),
-        kind,
-        pageLifetime.signal,
-      );
+      const starting = kitKey === null ? new AbortController() : undefined;
+      qrStarting = starting;
+      if (starting) notice = "追加の準備中です。";
+      const signal = starting
+        ? AbortSignal.any([pageLifetime.signal, starting.signal])
+        : pageLifetime.signal;
+      let job: Awaited<ReturnType<typeof addDevice>>;
+      try {
+        job = await addDevice(
+          account,
+          invite.trim(),
+          name.trim() === "" ? "新しい端末" : name.trim(),
+          kind,
+          signal,
+        );
+      } catch (cause) {
+        notice = "";
+        if (starting?.signal.aborted === true) {
+          invite = "";
+          notice =
+            "追加の待機を終了しました。やり直すときは新しい端末で招待コードを作ってください。";
+          return;
+        }
+        throw cause;
+      } finally {
+        qrStarting = undefined;
+      }
       invite = "";
       name = "";
       if (kitKey === null) {
+        qrJob = job;
         notice = "追加の準備ができました。新しい端末の画面で完了を待っています。";
-        void settle(job.finish);
+        void settle(job);
       } else {
         const jobToPublish = { key: kitKey, finish: job.finish };
         kitJob = jobToPublish;
@@ -201,20 +228,45 @@
   }
 
   /** 相手が終えて一覧に現れたら後片付けする。 */
-  async function settle(finish: () => Promise<void>): Promise<void> {
+  async function settle(job: NonNullable<typeof qrJob>): Promise<void> {
     /* oxlint-disable eslint/no-await-in-loop */
-    for (let attempt = 0; attempt < 60; attempt += 1) {
-      await sleep(3000);
-      await app.refresh();
-      const before = app.list?.devices.filter((d) => d.state === "active").length ?? 0;
-      if (before > 0 && app.list?.devices.every((d) => d.state !== "enrolling")) {
-        await finish().catch(ignore);
-        await app.refreshMembership().catch(ignore);
-        notice = "端末が追加されました。";
-        return;
+    try {
+      while (!pageLifetime.signal.aborted) {
+        await sleep(3000);
+        if (qrJob !== job || pageLifetime.signal.aborted) return;
+        if ((await job.completed()) && qrJob === job) {
+          await job.finish().catch(ignore);
+          await app.refreshMembership().catch(ignore);
+          if (qrJob === job) notice = "端末が追加されました。";
+          return;
+        }
       }
+    } catch (cause) {
+      if (qrJob !== job || pageLifetime.signal.aborted) return;
+      notice = "";
+      error =
+        cause instanceof DOMException && cause.name === "AbortError"
+          ? "追加の時間が切れました。新しい招待コードでやり直してください。"
+          : describeError(cause);
+    } finally {
+      await job.finish().catch(ignore);
+      if (qrJob === job) qrJob = undefined;
     }
     /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  function stopAdding(): void {
+    if (qrStarting !== undefined) {
+      qrStarting.abort();
+      return;
+    }
+    void guarded(async () => {
+      const job = qrJob;
+      if (job === undefined) return;
+      qrJob = undefined;
+      await job.finish();
+      notice = "追加の待機を終了しました。やり直すときは新しい端末で招待コードを作ってください。";
+    });
   }
 
   function revoke(device: DeviceInfo): Promise<void> {
@@ -440,6 +492,7 @@
             disabled={busy ||
               scanning ||
               kitJob !== undefined ||
+              qrJob !== undefined ||
               invite.trim() === "" ||
               load?.full === true}
           >
@@ -447,6 +500,9 @@
           </button>
         </div>
       </form>
+      {#if qrJob || qrStarting}
+        <button type="button" class="secondary" onclick={stopAdding}> 追加を中止 </button>
+      {/if}
       {#if kitJob && !waitingForKit}
         {@const job = kitJob}
         <button type="button" onclick={() => settleKit(job)}>キットの権限ログの公開を再試行</button>

@@ -1,5 +1,8 @@
 import { assertBytes, assertHex32, copyBytes, sameBytes } from "./bytes.ts";
 import { revokedPairKey } from "./current-device.ts";
+import { checkQrShare, type QrScope } from "./qr-trials.ts";
+import type { KeyPurpose } from "@rime/api-types";
+import type { Writer } from "./writer-source.ts";
 import { commit, onSuccess, transact, write, type DbSource } from "./db.ts";
 import { isQuarantineRecord, isShareRecord, row } from "./records.ts";
 import {
@@ -61,32 +64,64 @@ export async function writeShare(
   pairIdHex: string,
   bytes: Uint8Array,
 ): Promise<void> {
+  await writeShareSlot(source, pairIdHex, bytes);
+}
+
+async function writeShareSlot(
+  source: DbSource,
+  pairIdHex: string,
+  bytes: Uint8Array,
+  authorize?: (tx: IDBTransaction, put: () => void) => void,
+): Promise<void> {
   assertHex32(pairIdHex, "pairId");
   assertBytes(bytes, "share bytes");
   const own = copyBytes(bytes);
   await commit(source, "share", (tx, fail) => {
     const store = tx.objectStore(STORES.shares);
-    onSuccess(tx.objectStore(STORES.meta).count(revokedPairKey(pairIdHex)), (count) => {
-      if (count !== 0) {
-        fail(new Error("share pair revoked"));
-        return;
-      }
-      onSuccess(store.get(pairIdHex), (value) => {
-        try {
-          const existing = row(value, isShareRecord, "share");
-          if (existing === undefined) {
-            const record: ShareRecord = { pairId: pairIdHex, bytes: own, writtenAt: Date.now() };
-            store.put(record, pairIdHex);
-          } else if (!sameBytes(existing.bytes, own)) {
-            fail(new ShareSlotOccupiedError());
-          }
-          // Same bytes: an idempotent retry; the commit still has to happen.
-        } catch (error) {
-          fail(error);
+    const put = () => {
+      onSuccess(tx.objectStore(STORES.meta).count(revokedPairKey(pairIdHex)), (count) => {
+        if (count !== 0) {
+          fail(new Error("share pair revoked"));
+          return;
         }
+        onSuccess(store.get(pairIdHex), (value) => {
+          try {
+            const existing = row(value, isShareRecord, "share");
+            if (existing === undefined) {
+              const record: ShareRecord = { pairId: pairIdHex, bytes: own, writtenAt: Date.now() };
+              store.put(record, pairIdHex);
+            } else if (!sameBytes(existing.bytes, own)) {
+              fail(new ShareSlotOccupiedError());
+            }
+            // Same bytes: an idempotent retry; the commit still has to happen.
+          } catch (error) {
+            fail(error);
+          }
+        });
       });
-    });
+    };
+    if (authorize === undefined) put();
+    else authorize(tx, put);
   });
+}
+
+export function createQrShareStore(
+  writer: Writer,
+  scope: QrScope,
+  expected: { id: string; purpose: KeyPurpose; pair: string },
+): JsShareStore {
+  return {
+    write: async (pair, bytes) => {
+      if (pair !== expected.pair) throw new TypeError("unexpected QR share");
+      await writeShareSlot(writer, pair, bytes, (tx, accept) => {
+        checkQrShare(tx, writer, scope, expected, accept);
+      });
+    },
+    read: (pair) => {
+      if (pair !== expected.pair) return Promise.reject(new TypeError("unexpected QR share"));
+      return readShare(writer, pair);
+    },
+  };
 }
 
 /** The `JsShareStore` over IndexedDB, for `storeAndRespond`. */

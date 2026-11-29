@@ -42,8 +42,12 @@ export async function browser(server: DeviceServer, transport?: typeof fetch): P
   };
 }
 
-export async function registerOwner(server: DeviceServer, invite: number): Promise<Account> {
-  const rt = await browser(server);
+export async function registerOwner(
+  server: DeviceServer,
+  invite: number,
+  runtime?: Runtime,
+): Promise<Account> {
+  const rt = runtime ?? (await browser(server));
   const registration = await Registration.start(rt, {
     kind: "dkg",
     name: "Laptop",

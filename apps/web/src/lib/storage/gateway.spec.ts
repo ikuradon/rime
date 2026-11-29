@@ -1,14 +1,25 @@
+// oxlint-disable import/max-dependencies -- The release test exercises the HTTP, share, and QR boundaries.
 import { expect, it, vi } from "vite-plus/test";
 import { ApiClient } from "../api/client.ts";
 import { registrationClient } from "../account/writer-client.ts";
-import { createShareStore, writeShare } from "./share-store.ts";
+import { createShareStore, readShare, writeShare } from "./share-store.ts";
 import { acquireRegistration, RegistrationBusy } from "./ownership.ts";
 import { saveDeviceKey } from "./device-keys.ts";
-import { readShare } from "./share-store.ts";
-import { freshFactory, bytes, hex, tab, rawGet, rawPut, snapshotStorage } from "./test-support.ts";
+import {
+  blockOwnerRelease,
+  freshFactory,
+  bytes,
+  hex,
+  must,
+  tab,
+  rawGet,
+  rawPut,
+  snapshotStorage,
+} from "./test-support.ts";
 import { META_KEYS, STORES } from "./schema.ts";
 import { CURRENT_REVISION } from "./ownership-rows.ts";
-import { limitRegistration } from "./writer-source.ts";
+import { limitRegistration, type Writer } from "./writer-source.ts";
+import { readQrRecords, recordQr, settleQrRecord } from "./qr-trials.ts";
 
 const origin = "https://rime.example";
 
@@ -33,33 +44,32 @@ it.each([
   }
 });
 
-function blockOwnerRelease() {
-  // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted object store
-  const put = IDBObjectStore.prototype.put;
-  return vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
-    this: IDBObjectStore,
-    value: unknown,
-    key,
-  ) {
-    if (
-      key === "registration-owner" &&
-      typeof value === "object" &&
-      value !== null &&
-      "held" in value &&
-      value.held === false
-    )
-      throw new Error("persistent release interrupted");
-    return put.call(this, value, key);
-  });
-}
-
-it("invalidates the writer and WASM store before releasing the lock even when the owner row remains held", async () => {
+// oxlint-disable-next-line eslint/max-lines-per-function -- Assert all three capabilities before and after acquiring a new owner.
+it("invalidates the writer, QR cleanup and WASM store even when release leaves the owner row held", async () => {
   const factory = freshFactory();
   const first = tab(factory);
   const second = tab(factory);
   const pair = hex(1);
-  const lease = await acquireRegistration(first, { kind: "join", origin, expected: null });
+  const cleanup = Promise.withResolvers<Writer>();
+  const lease = await acquireRegistration(first, {
+    kind: "join",
+    origin,
+    expected: null,
+    cleanupQr: async (writer) => {
+      cleanup.resolve(writer);
+      await expect(writeShare(writer, pair, bytes(8))).rejects.toThrow("cleanup operation");
+    },
+  });
   await saveDeviceKey(lease.writer, hex(2), bytes(2));
+  const scope = { origin, key: hex(2) };
+  const evidence = {
+    id: hex(9),
+    purpose: "user" as const,
+    ticket: { id: hex(9), expiresAt: 1 },
+    pair,
+  };
+  await recordQr(lease.writer, scope, evidence);
+  const record = must((await readQrRecords(lease.writer, scope))[0]);
   const share = createShareStore(lease.writer);
   const transport = vi.fn<typeof fetch>();
   const api = registrationClient(new ApiClient(origin, undefined, transport), lease.writer);
@@ -72,13 +82,29 @@ it("invalidates the writer and WASM store before releasing the lock even when th
   expect(await rawGet(first, STORES.meta, "registration-owner")).toMatchObject({
     held: true,
     generation: 1,
+    cleanup: true,
   });
+  const oldCleanup = await cleanup.promise;
+  const tryCleanup = () =>
+    Promise.resolve().then(() =>
+      settleQrRecord(oldCleanup, scope, record, "closed", {
+        enrollment: null,
+        operations: [],
+        share: null,
+      }),
+    );
   const before = await snapshotStorage(first);
   await expect(writeShare(lease.writer, pair, bytes(3))).rejects.toMatchObject({
     name: "AbortError",
   });
   await expect(share.write(pair, bytes(4))).rejects.toMatchObject({ name: "AbortError" });
   await expect(api.server()).rejects.toMatchObject({ name: "AbortError" });
+  await expect(
+    Promise.resolve().then(() => recordQr(lease.writer, scope, evidence)),
+  ).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  await expect(tryCleanup()).rejects.toMatchObject({ name: "AbortError" });
   expect(transport).not.toHaveBeenCalled();
   expect(await snapshotStorage(second)).toEqual(before);
 
@@ -86,6 +112,7 @@ it("invalidates the writer and WASM store before releasing the lock even when th
   try {
     const claimed = await snapshotStorage(second);
     await expect(share.write(pair, bytes(5))).rejects.toMatchObject({ name: "AbortError" });
+    await expect(tryCleanup()).rejects.toMatchObject({ name: "AbortError" });
     expect(await snapshotStorage(first)).toEqual(claimed);
     expect(await readShare(second, pair)).toBeNull();
     await writeShare(successor.writer, pair, bytes(6));

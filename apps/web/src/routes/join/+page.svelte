@@ -119,7 +119,7 @@
     error =
       reservation.kind === "recover" ? "復旧の状態を確認中です。" : "追加の状態を確認中です。";
     try {
-      await previous?.releaseLease();
+      await previous?.releaseLease().catch(ignore);
       wakeUp?.();
       await polling;
       if (
@@ -128,6 +128,7 @@
         !pageLifetime.signal.aborted
       )
         location.assign(resolve("/"));
+      else error = "前の手続きの終了を確認できませんでした。時間をおいて、もう一度お試しください。";
     } catch (cause) {
       error = describeError(cause);
     } finally {
@@ -152,7 +153,7 @@
   async function poll(current: RecipientEnrollment, rt: Runtime): Promise<void> {
     /* oxlint-disable eslint/no-await-in-loop */
     for (;;) {
-      if (stopped || current !== attempt || Date.now() > until + 5 * 60_000) return;
+      if (stopped || current !== attempt) return;
       try {
         const result = await pollJoining(rt, current, pageLifetime.signal);
         if (current !== attempt || stopped) return;
@@ -171,11 +172,35 @@
           app.markRevoked();
           return;
         }
+        if (cause instanceof DOMException && ["AbortError", "TimeoutError"].includes(cause.name)) {
+          lapsed = true;
+          error = "追加の時間が切れました。招待コードを作り直してください。";
+          return;
+        }
         error = describeError(cause);
       }
       await pause();
     }
     /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  async function clearExpiredInvitation(): Promise<void> {
+    if (starting || cancelling) return;
+    starting = true;
+    const previous = attempt;
+    attempt = undefined;
+    try {
+      wakeUp?.();
+      await previous?.releaseLease();
+    } catch (cause) {
+      error = describeError(cause);
+    } finally {
+      previous?.free();
+      invite = "";
+      until = 0;
+      lapsed = false;
+      starting = false;
+    }
   }
 
   onMount(() => {
@@ -297,16 +322,7 @@
       {#if expired}
         <p class="error" role="alert">コードの期限が切れました。もう一度作ってください。</p>
         <div class="actions">
-          <button
-            type="button"
-            onclick={() => {
-              invite = "";
-              until = 0;
-              lapsed = false;
-              attempt?.free();
-              attempt = undefined;
-            }}
-          >
+          <button type="button" onclick={clearExpiredInvitation} disabled={starting || cancelling}>
             作り直す
           </button>
         </div>

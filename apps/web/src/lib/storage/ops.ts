@@ -1,4 +1,4 @@
-import { assertHex32, copyBytes } from "./bytes.ts";
+import { assertHex32, copyBytes, sameBytes } from "./bytes.ts";
 import { commit, onSuccess, transact, write, type DbSource } from "./db.ts";
 import { isOpRecord, row } from "./records.ts";
 import { STORES, type OpRecord } from "./schema.ts";
@@ -90,5 +90,20 @@ export async function completeOp(source: DbSource, opId: string): Promise<void> 
   assertHex32(opId, "op id");
   await commit(source, "operation", (tx) => {
     tx.objectStore(STORES.ops).delete(opId);
+  });
+}
+
+export function compareDeleteOp(store: IDBObjectStore, expected: OpRecord): void {
+  onSuccess<unknown>(store.get(expected.opId), (raw) => {
+    const saved = row(raw, isOpRecord, "op");
+    if (
+      saved?.opId === expected.opId &&
+      saved.kind === expected.kind &&
+      saved.createdAt === expected.createdAt &&
+      (saved.detail === null || expected.detail === null
+        ? saved.detail === expected.detail
+        : sameBytes(saved.detail, expected.detail))
+    )
+      store.delete(expected.opId);
   });
 }
