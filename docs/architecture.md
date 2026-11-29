@@ -2234,6 +2234,20 @@ IndexedDB の書き込みは 3.2・3.3 に従う。SW のジョブのロック�
   書くのは結果を確定する SW。暗号化した `job_history` とサーバの確定結果の照合は 4.4.5。未処理の待ちは履歴の
   成功に数えない。詳細はアプリ内で確認でき、公開の通知や診断ログには履歴を転記しない。
 
+#### I3f 試験通知（L63・L66）
+
+試験通知の予約と配送は、サーバーが `RIME_NOTIFICATION_PROBE=1` のときだけ有効。既定ではオフで、予約 API は 404 を返す。
+予約 UI は `VITE_RIME_NOTIFICATION_PROBE=1` でビルドした Web の `/diagnostics` にだけ出す。本番サーバーは設定をオフにするため、
+本番では試験通知を配送しない。
+
+試験フラグのない通常ビルドの SW が試験 push を JSON として受けた場合は、一般通知を出す。
+**既知の制限（V7）。** WebKit がネイティブの Declarative Web Push として受けた V7 を通常ビルドの SW に渡すと、
+WebKit は `navigate` を持たない一般通知への置き換えを拒み、payload が宣言した試験通知をそのまま表示する。
+L66 により、t161 の一般通知の条件は、この経路では「可視の通知が出る（宣言の通知）」として扱う。
+宣言の通知が表示されるため、iOS の可視通知の要件を満たす。
+[WebKit の置き換え処理](https://github.com/WebKit/WebKit/blob/bb09dadea639bc4cf5ef573e761c882ca2cfcb7e/Source/WebCore/workers/service/ServiceWorkerRegistration.cpp#L320-L334)、
+[WebKit のフォールバックの説明](https://webkit.org/blog/16535/meet-declarative-web-push/)
+
 ### 5.4 状態表 v3
 
 S0 未処理、S1 初回処理中、S2 共有の承認待ち、S3 判断後の処理中、S4 終了。S1・S3 の実行は SW がロックを持つ。
