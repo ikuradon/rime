@@ -143,6 +143,57 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
+  "a PUT whose response is lost still counts toward the mailbox limit",
+  async () => {
+    const relay = await launchDeviceServer(0);
+    const accepted = Promise.withResolvers<number>();
+    const deliver = Promise.withResolvers<void>();
+    const control = new AbortController();
+    let dropReply = false;
+    let recordedBeforeSend = false;
+    let puts = 0;
+    const rt = await browser(relay, async (input, options) => {
+      const sid = /\/v1\/pairings\/([a-f0-9]{32})$/u.exec(requestUrl(input))?.[1];
+      if (options?.method !== "PUT" || sid === undefined) return relay.forward(input, options);
+      puts += 1;
+      if (!dropReply) return relay.forward(input, options);
+      const row = await rawGet(rt.db, "meta", `sas:${rt.origin}:sid:${sid}`);
+      recordedBeforeSend = isRecord(row) && typeof row["publishingAt"] === "number";
+      const response = await relay.forward(input, options);
+      accepted.resolve(response.status);
+      await deliver.promise;
+      return response;
+    });
+    try {
+      await publishAndClose(rt);
+      dropReply = true;
+      const joining = joinSas(rt, comparison().ui, undefined, control.signal);
+      try {
+        const status = await Promise.race([
+          accepted.promise,
+          joining.then(() => {
+            throw new Error("receiver ended before PUT");
+          }),
+        ]);
+        expect(status).toBe(204);
+        expect(recordedBeforeSend).toBe(true);
+      } finally {
+        control.abort();
+        await expect(joining).rejects.toBeInstanceOf(Error);
+        deliver.resolve();
+      }
+      await expect(joinSas(rt, comparison().ui)).rejects.toMatchObject({ reason: "mailboxes" });
+      expect(puts).toBe(2);
+      expect(await rawGet(rt.db, "meta", `sas:${rt.origin}:starts`)).toHaveLength(2);
+    } finally {
+      rt.db.close();
+      await relay.close();
+    }
+  },
+  15_000,
+);
+
+test.skipIf(!available)(
   "a real PUT 429 ends publication after one request even if the local window has passed",
   async () => {
     let puts = 0;

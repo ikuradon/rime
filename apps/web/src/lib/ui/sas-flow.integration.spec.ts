@@ -286,11 +286,7 @@ test.skipIf(!available)(
       expect(share !== null).toBe(true);
       share?.fill(0);
 
-      await expect(joinSas(rt, comparison().ui, undefined, control.signal)).rejects.toMatchObject({
-        reason: "mailboxes",
-      });
-      const now = Date.now.bind(Date);
-      vi.spyOn(Date, "now").mockImplementation(() => now() + 720_000);
+      // The inconclusive lookup stopped before PUT, so there is room to retry B immediately.
       retesting = true;
       const retry = await verified(owner, rt, control);
       try {

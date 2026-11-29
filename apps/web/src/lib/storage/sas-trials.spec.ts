@@ -1,5 +1,10 @@
 import { afterEach, expect, test, vi } from "vite-plus/test";
-import { acquireRegistration, recordSasStart, saveDeviceKey } from "./index.ts";
+import {
+  acquireRegistration,
+  recordSasPublishing,
+  recordSasStart,
+  saveDeviceKey,
+} from "./index.ts";
 import { blockOwnerRelease, freshFactory, rawGet, tab } from "./test-support.ts";
 import { STORES } from "./schema.ts";
 
@@ -31,6 +36,7 @@ test("SAS slot and sid survive close and reload, clock rollback cannot return a 
     const lease = await acquireRegistration(later, { kind: "join", origin, mode: "sas" });
     try {
       await recordSasStart(lease.writer, sid(n));
+      await recordSasPublishing(lease.writer, sid(n));
     } finally {
       await lease.end();
     }
@@ -58,6 +64,42 @@ test("SAS slot and sid survive close and reload, clock rollback cannot return a 
   } finally {
     first.close();
     later.close();
+  }
+});
+
+test("only the matching SAS generation can mark publication", async () => {
+  const db = tab(freshFactory());
+  const initial = Date.now();
+  const now = vi.spyOn(Date, "now").mockReturnValue(initial);
+  const rowKey = `sas:${origin}:sid:${sid(1)}`;
+  try {
+    await reserve(db);
+    const first = await acquireRegistration(db, { kind: "join", origin, mode: "sas" });
+    try {
+      await recordSasStart(first.writer, sid(1));
+      expect(await rawGet(db, STORES.meta, rowKey)).not.toHaveProperty("publishingAt");
+      await expect(recordSasPublishing(first.writer, sid(2))).rejects.toThrow("storage_failed");
+      now.mockReturnValue(initial + 1000);
+      await recordSasPublishing(first.writer, sid(1));
+      now.mockReturnValue(initial + 2000);
+      await recordSasPublishing(first.writer, sid(1));
+    } finally {
+      await first.end();
+    }
+    const later = await acquireRegistration(db, { kind: "join", origin, mode: "sas" });
+    try {
+      await recordSasStart(later.writer, sid(2));
+      await expect(recordSasPublishing(later.writer, sid(1))).rejects.toThrow("storage_failed");
+      expect(await rawGet(db, STORES.meta, rowKey)).toMatchObject({ publishingAt: initial + 2000 });
+      expect(await rawGet(db, STORES.meta, `sas:${origin}:starts`)).toEqual([
+        initial,
+        initial + 2000,
+      ]);
+    } finally {
+      await later.end();
+    }
+  } finally {
+    db.close();
   }
 });
 

@@ -1,5 +1,5 @@
 import { ApiFailure, isRecord } from "../api/error.ts";
-import { onSuccess, write } from "./db.ts";
+import { commit, onSuccess, write } from "./db.ts";
 import { STORES } from "./schema.ts";
 import {
   checkWriter,
@@ -14,6 +14,10 @@ const STARTS = 3;
 // The server keeps cancelled mailboxes too. Include its two authentication skew windows.
 const MAILBOX_WINDOW = 12 * 60_000;
 const LIVE_PER_D2 = 2;
+
+function sasPrefix(origin: string): string {
+  return `sas:${origin}:`;
+}
 
 export function isSid(sid: string): boolean {
   return /^[a-f0-9]{32}$/u.test(sid) && sid !== "0".repeat(32);
@@ -35,7 +39,7 @@ export async function recordSasStart(writer: Writer, sid: string): Promise<void>
   if (state?.sas !== "selected" || state.current.key === null || !isSid(sid))
     throw new ApiFailure("invalid_request");
   const key = state.current.key;
-  const prefix = "sas:" + state.origin + ":";
+  const prefix = sasPrefix(state.origin);
   const budget = prefix + "starts";
   const sidPrefix = prefix + "sid:";
   const sidKey = sidPrefix + sid;
@@ -96,11 +100,45 @@ export async function recordSasStart(writer: Writer, sid: string): Promise<void>
 function mailboxWait(rows: unknown[], key: string, now: number): number {
   const recent = rows.flatMap((row) => {
     if (!isRecord(row) || row["role"] !== "d2" || row["key"] !== key) return [];
-    const start = row["startedAt"];
-    return typeof start === "number" && now - start < MAILBOX_WINDOW ? [start] : [];
+    const publishing = row["publishingAt"];
+    return isTimestamp(publishing) && now - publishing < MAILBOX_WINDOW ? [publishing] : [];
   });
   const threshold = recent.toSorted((a, b) => b - a)[LIVE_PER_D2 - 1];
   return threshold === undefined ? 0 : threshold + MAILBOX_WINDOW - now;
+}
+
+/** Record a signed create before transport, even when its result will be unknown. */
+export function recordSasPublishing(writer: Writer, sid: string): Promise<void> {
+  const state = writerState(writer);
+  if (state?.kind !== "join" || state.sas !== "comparison" || !isSid(sid))
+    return Promise.reject(new ApiFailure("invalid_request"));
+  const sidKey = sasPrefix(state.origin) + "sid:" + sid;
+  return commit(writer, "sas-start", (tx, fail) => {
+    const meta = tx.objectStore(STORES.meta);
+    onSuccess<unknown>(meta.get(sidKey), (row) => {
+      if (
+        !isRecord(row) ||
+        row["v"] !== 5 ||
+        row["mode"] !== "sas" ||
+        row["role"] !== "d2" ||
+        row["owner"] !== state.owner ||
+        row["generation"] !== state.generation ||
+        row["key"] !== state.current.key ||
+        row["sid"] !== sid ||
+        !isTimestamp(row["startedAt"]) ||
+        (row["publishingAt"] !== undefined && !isTimestamp(row["publishingAt"]))
+      ) {
+        fail(new ApiFailure("storage_failed"));
+        return;
+      }
+      const publishingAt = Math.max(Date.now(), row["startedAt"], row["publishingAt"] ?? 0);
+      meta.put({ ...row, publishingAt }, sidKey);
+    });
+  });
+}
+
+function isTimestamp(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function readBudget(saved: unknown, now: number): number[] {
@@ -108,8 +146,7 @@ function readBudget(saved: unknown, now: number): number[] {
   if (!Array.isArray(saved) || saved.length > STARTS) throw new ApiFailure("storage_failed");
   const starts: number[] = [];
   for (const stamp of saved as unknown[]) {
-    if (typeof stamp !== "number" || !Number.isSafeInteger(stamp) || stamp < 0)
-      throw new ApiFailure("storage_failed");
+    if (!isTimestamp(stamp)) throw new ApiFailure("storage_failed");
     if (stamp > now) throw new SasStartRejected("clock");
     if (now - stamp < DAY) starts.push(stamp);
   }

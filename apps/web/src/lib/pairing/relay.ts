@@ -85,15 +85,15 @@ export class PairingRelay {
   constructor(
     private readonly api: ApiClient,
     readonly sid: string,
+    private readonly recordCreate?: () => Promise<void>,
   ) {}
 
   /** D2: PUT commit2. */
   async create(commit2: Uint8Array): Promise<void> {
-    await this.api.request<undefined>(
-      "PUT",
-      `/v1/pairings/${this.sid}`,
-      relayBody("commit2", commit2),
-    );
+    if (!this.recordCreate) throw new ApiFailure("invalid_request");
+    await this.api
+      .recordSignedSend(this.recordCreate)
+      .request<undefined>("PUT", `/v1/pairings/${this.sid}`, relayBody("commit2", commit2));
   }
 
   async post(kind: PairingKind, value: Uint8Array): Promise<void> {

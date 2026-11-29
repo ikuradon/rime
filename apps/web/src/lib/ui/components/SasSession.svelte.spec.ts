@@ -76,8 +76,9 @@ test("local mailbox history explains the wait and allows the user to leave", asy
     close,
   });
   const alert = await screen.findByRole("alert");
-  expect(alert.textContent).toContain("最近の照合の開始記録");
+  expect(alert.textContent).toContain("最近の照合コードの作成を試みた記録");
   expect(alert.textContent).toContain("約 2 分待って");
+  expect(alert.textContent).toContain("QR の招待コードで追加");
   await fireEvent.click(await screen.findByRole("button", { name: "照合画面を閉じる" }));
   expect(close).toHaveBeenCalledTimes(1);
 });
@@ -99,6 +100,7 @@ test("a relay publication rejection identifies the source of the limit", async (
   });
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("中継が照合コードの作成を制限しました");
-  expect(alert.textContent).toContain("時間をおいて照合コードを作ってください");
+  expect(alert.textContent).toContain("時間をおいて照合コードを作る");
+  expect(alert.textContent).toContain("QR の招待コードで追加");
   expect(await screen.findByRole("button", { name: "照合画面を閉じる" })).toBeTruthy();
 });

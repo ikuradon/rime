@@ -10,6 +10,7 @@ import { ApiFailure, type ApiClient } from "../api/index.ts";
 import {
   checkRegistration,
   isSid,
+  recordSasPublishing,
   recordSasStart,
   type RegistrationLease,
 } from "../storage/index.ts";
@@ -49,7 +50,11 @@ function driver(
     sid,
     attempt,
     first,
-    relay: new PairingRelay(api.withSignal(traffic.signal), sid),
+    relay: new PairingRelay(
+      api.withSignal(traffic.signal),
+      sid,
+      role === "d2" ? () => recordSasPublishing(ctx.lease.writer, sid) : undefined,
+    ),
     cancelRelay: () => cancellation.post("cancel", new Uint8Array()),
     abortTraffic: () => {
       traffic.abort();
