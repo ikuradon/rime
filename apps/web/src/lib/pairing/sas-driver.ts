@@ -45,6 +45,7 @@ export type AbortReason =
   | "mismatch"
   | "expired"
   | "relay-closed"
+  | "local-preparation-failed"
   | "publish-rate-limited"
   | "relay-rejected"
   | "closed";
@@ -415,6 +416,15 @@ export class SasDriver {
 
   /** Returns the next delay, or undefined when the loop must end. */
   private classify(error: unknown, delay: number): number | undefined {
+    // The signed create records its publication before transport. The store can
+    // reject with its own error or with a transaction exception.
+    if (
+      this.phase === "publishing" &&
+      (!(error instanceof ApiFailure) || error.code === "storage_failed")
+    ) {
+      this.abort("local-preparation-failed");
+      return undefined;
+    }
     if (!(error instanceof ApiFailure)) {
       this.abort("mismatch");
       return undefined;

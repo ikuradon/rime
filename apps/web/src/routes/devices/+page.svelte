@@ -557,7 +557,6 @@
             <input
               id="sas-code"
               bind:value={sid}
-              maxlength="32"
               spellcheck="false"
               autocapitalize="off"
               autocorrect="off"
