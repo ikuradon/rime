@@ -142,12 +142,22 @@ function notices(cdp) {
   })()`);
 }
 
+function notificationEvents(cdp) {
+  return cdp.events
+    .filter(({ method }) => method === "BackgroundService.backgroundServiceEventReceived")
+    .flatMap(({ params }) => {
+      const { eventName, eventMetadata } = params.backgroundServiceEvent;
+      if (eventName === "Notification closed") return ["closed"];
+      if (eventName !== "Notification displayed") return [];
+      const general = eventMetadata.some(
+        ({ key, value }) => key === "Body" && value === "新しい要求があります",
+      );
+      return [general === true ? "general" : "displayed"];
+    });
+}
+
 function displays(cdp) {
-  return cdp.events.filter(
-    ({ method, params }) =>
-      method === "BackgroundService.backgroundServiceEventReceived" &&
-      params.backgroundServiceEvent.eventName === "Notification displayed",
-  ).length;
+  return notificationEvents(cdp).filter((event) => event !== "closed").length;
 }
 
 /** @param {string} output */
@@ -397,7 +407,17 @@ try {
     await sendPush();
     if (shared) {
       await until("durable approval wait", () => row()?.state === "awaiting_approval");
-      await until("first push displayed a notification", () => displays(control) > 0);
+      await until("first push displayed its approval", () =>
+        notificationEvents(control).includes("displayed"),
+      );
+      // The 1.5 s budget can show a generic notice, which must close before the approval appears.
+      const initial = notificationEvents(control);
+      assert.deepEqual(
+        initial,
+        initial[0] === "general" ? ["general", "closed", "displayed"] : ["displayed"],
+        "the initial push displayed at most one notification at a time",
+      );
+      const initialDisplays = displays(control);
       const deferred = row();
       assert.equal(deferred.fence, 1);
       assert.equal(deferred.lease_expires_at, null);
@@ -444,14 +464,15 @@ try {
           ),
         );
       }
-      assert.equal(displays(control), 1, "initial push displayed one notification");
+      const tag = "rime-job:" + job.account + ":" + job.job;
+      const initialNotices = await notices(viewing);
+      assert.equal(initialNotices.length, 1, "only the approval remains after the initial push");
+      assert.ok(
+        initialNotices[0].tag === tag && initialNotices[0].fence === deferred.fence,
+        "the remaining notification is the current approval",
+      );
       if (scenario === "foreground") {
-        const tag = "rime-job:" + job.account + ":" + job.job;
-        const original = await until("original approval notification stored", async () =>
-          (await notices(viewing))?.find(
-            (notice) => notice.tag === tag && notice.fence === deferred.fence,
-          ),
-        );
+        const original = initialNotices[0];
         await sendPush();
         await until("quiet notification for the visible confirmation", async () =>
           (await notices(viewing))?.some(
@@ -468,8 +489,15 @@ try {
           [original],
         );
         // BackgroundService and Runtime reports arrive over separate DevTools sockets.
-        await until("redelivery displayed a notification", () => displays(control) >= 2);
-        assert.equal(displays(control), 2, "redelivery displayed one notification");
+        await until(
+          "redelivery displayed a notification",
+          () => displays(control) > initialDisplays,
+        );
+        assert.equal(
+          displays(control),
+          initialDisplays + 1,
+          "redelivery displayed one notification",
+        );
         assert.equal(entries(), before + 1);
         console.log("Redelivery kept the approval and displayed one silent temporary notification");
       }
@@ -500,7 +528,11 @@ try {
       // One pending approval, choice, connect decision, response history and finalization.
       // Connect stores its template in the decision and needs no separate approval_once record.
       await until("connect finalization saved", () => entries() === before + 5);
-      assert.equal(displays(control), scenario === "foreground" ? 2 : 1, "notification count");
+      assert.equal(
+        displays(control),
+        initialDisplays + (scenario === "foreground" ? 1 : 0),
+        "notification count",
+      );
       assert.equal(
         apiCalls.filter((line) => line === "req POST /v1/jobs/<hex>/complete 200").length,
         1,

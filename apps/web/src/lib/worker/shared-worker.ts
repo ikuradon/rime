@@ -564,8 +564,9 @@ export class SharedWorker {
     const [, account, job] = REPLACEMENT_TAG.exec(notice.tag) ?? [];
     if (account === undefined || job === undefined) return;
     // An unknown read leaves the generic available for approval restoration.
-    if ((await this.replacementLive({ account, job }, stamp.instance)) === false)
-      await this.options.notifier.dismiss(notice, false);
+    if ((await this.replacementLive({ account, job }, stamp.instance)) !== false) return;
+    // Re-list before closing: approval restoration can reuse this tag during the read.
+    await this.options.notifier.reserve(stamp.instance);
   }
 
   tick(account: string): Promise<void> {

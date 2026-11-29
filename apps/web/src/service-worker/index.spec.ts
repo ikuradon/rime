@@ -372,6 +372,24 @@ describe("service worker wiring", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("collects the late replacement reserved by the push's shared cleanup", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    vi.resetModules();
+    await import("./index.ts");
+    const close = vi.fn<() => void>();
+    const orphan = {
+      tag: jobTag(accountId, jobId),
+      data: { instance: "late", shownAt: Date.now() - 31_000, approvalReplacement: true },
+      close,
+    };
+    hasCache.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    getNotifications.mockResolvedValueOnce([orphan]).mockResolvedValueOnce([orphan]);
+    await Promise.all(dispatch("push", { data: null }));
+    expect(close).toHaveBeenCalledOnce();
+    expect(hasCache).toHaveBeenCalledTimes(2);
+  });
+
   it("survives a payload that is not JSON and a missing notification permission", async () => {
     permission = false;
     const broken = {
