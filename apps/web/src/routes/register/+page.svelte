@@ -215,11 +215,13 @@
   }
 
   // enrollment の知らせ（rime-account）で、この画面の既存の状態の照会を走らせる。ポーリングは別にある。
+  // 招待コードの再入力を待っている間（resumeInvite）は、欄の値を使う再実行を知らせでは始めない。
+  // 手入力・QR のどちらの値も、利用者が「続ける」を押したときだけ使う。
   onMount(() =>
     listenAccount(["enrollment"], () => {
       if (busy || registration === undefined) return;
       if (stage === "takeover" && transferAt !== 0) void checkTransfer();
-      else if (stage === "working" && registration.kind === "dkg") void retry();
+      else if (stage === "working" && registration.kind === "dkg" && !resumeInvite) void retry();
     }),
   );
 

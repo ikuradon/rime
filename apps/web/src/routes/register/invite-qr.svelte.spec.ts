@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines -- 招待コードの QR の読み取りと、再入力の待ちの試験を同じ画面の mock で続ける */
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
@@ -85,7 +86,7 @@ test("a valid invite QR fills the field, stops the camera and starts no registra
     video: { facingMode: { ideal: "environment" } },
     audio: false,
   });
-  camera.workers[0]?.detect(`  ${CODE}\n`);
+  camera.workers[0]?.detect(`  ${CODE} `);
   await waitFor(() => {
     expect(field().value).toBe(CODE);
   });
@@ -120,7 +121,10 @@ test.each([
   ["a device pairing QR", "rime-pair:secret-pairing-token"],
   ["a web page", "https://example.com/secret-token"],
   ["a code with a line break", `${CODE.slice(0, 32)}\n${CODE.slice(32)}`],
-  ["a code with a zero-width space", `${CODE}​`],
+  ["a code with a zero-width space", `${CODE}${String.fromCodePoint(0x200b)}`],
+  ["a code with a trailing CRLF", `${CODE}\r\n`],
+  ["a code with a trailing tab", `${CODE}\t`],
+  ["a code with a leading BOM", `${String.fromCodePoint(0xfeff)}${CODE}`],
   ["an upper-case code", CODE.toUpperCase()],
   ["a very long string", "ab".repeat(5000)],
 ])("%s is refused with a plain message, nothing is filled or echoed", async (_name, text) => {
@@ -268,4 +272,55 @@ test("the invite asked for again after a verified registration can also be scann
   await screen.findByText(/復旧キットを作って安全な場所/u);
   expect(mocks.run).toHaveBeenLastCalledWith(undefined, CODE);
   expect(fetchSpy).not.toHaveBeenCalled();
+});
+
+// enrollment の知らせ（rime-account）を送り、画面に届くまで待つ。
+async function notifyEnrollment(): Promise<void> {
+  const sender = new BroadcastChannel("rime-account");
+  try {
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel is same-origin
+    sender.postMessage({ type: "enrollment" });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 150);
+    });
+  } finally {
+    sender.close();
+  }
+}
+
+async function askForInviteAgain(): Promise<void> {
+  mocks.resuming = true;
+  mocks.run.mockRejectedValueOnce(new RegistrationInviteNeeded());
+  render(Page);
+  await fireEvent.click(screen.getByRole("button", { name: "続ける" }));
+  await screen.findByLabelText("招待コード");
+}
+
+test("an enrollment notice does not rerun the registration with a scanned invite before 続ける", async () => {
+  await askForInviteAgain();
+  await openCamera();
+  camera.workers[0]?.detect(CODE);
+  await waitFor(() => {
+    expect(field().value).toBe(CODE);
+  });
+  await notifyEnrollment();
+  expect(mocks.run).toHaveBeenCalledTimes(1);
+  expect(field().value).toBe(CODE);
+  expect(fetchSpy).not.toHaveBeenCalled();
+  await fireEvent.click(screen.getByRole("button", { name: "続ける" }));
+  await screen.findByText(/復旧キットを作って安全な場所/u);
+  expect(mocks.run).toHaveBeenCalledTimes(2);
+  expect(mocks.run).toHaveBeenLastCalledWith(undefined, CODE);
+});
+
+test("an enrollment notice does not rerun the registration with a typed invite before 続ける", async () => {
+  await askForInviteAgain();
+  await fireEvent.input(field(), { target: { value: "typed-code" } });
+  await notifyEnrollment();
+  expect(mocks.run).toHaveBeenCalledTimes(1);
+  expect(field().value).toBe("typed-code");
+  expect(fetchSpy).not.toHaveBeenCalled();
+  await fireEvent.click(screen.getByRole("button", { name: "続ける" }));
+  await screen.findByText(/復旧キットを作って安全な場所/u);
+  expect(mocks.run).toHaveBeenLastCalledWith(undefined, "typed-code");
 });
