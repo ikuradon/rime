@@ -1,13 +1,17 @@
 import type { PushMessage } from "@rime/api-types";
 import { wasmCall, type AccountWasm } from "../account/wasm.ts";
 import { checked, isNotice } from "../account/responses.ts";
+import { checkOwnRevocation, unavailableRevocation } from "../account/revocation.ts";
+import { openCurrentDevice } from "../account/index.ts";
 import type { ApiClient } from "../api/index.ts";
 import {
   applyRevocationNotice,
-  currentDevicePublicKey,
+  observeCurrentDevice,
+  type CurrentDeviceRef,
   type DbSource,
   type PairingIdentity,
 } from "../storage/index.ts";
+import { apiFor, type Runtime } from "../ui/runtime.ts";
 
 export interface RevokedEnv {
   db: DbSource;
@@ -17,6 +21,7 @@ export interface RevokedEnv {
   origin: string;
   deviceKey: string;
   identity: PairingIdentity;
+  current: CurrentDeviceRef;
 }
 
 /**
@@ -57,19 +62,40 @@ export async function handleRevoked(
     return "ignored";
   }
   // 起動してから鍵が入れ替わっていないかを、照会の前にもう一度見る（削除の側も同じ鍵を取引内で確かめる）。
-  if ((await currentDevicePublicKey(db)) !== env.deviceKey) return "ignored";
+  const ref = await observeCurrentDevice(db, api.origin, {
+    key: env.deviceKey,
+    account: identity.accountId,
+  });
+  if (ref?.revision !== env.current.revision) return "ignored";
   const notice = checked(await api.request("GET", "/v1/devices/self/revocation"), isNotice);
   if (notice.device_key !== env.deviceKey || notice.account_id !== identity.accountId) {
     return "ignored";
   }
   const outcome = await applyRevocationNotice(
     db,
-    env.deviceKey,
+    env.current,
     notice,
     slotVerifier(wasm, identity),
-    // 持ち分の削除と、この端末の権限ログの消去（墓標）を一つの取引で確定する。途中で止まっても
-    // 半分だけ適用された状態は残らない（コミットされなければどちらも残り、次の照会でやり直せる）。
-    { origin: api.origin },
   );
   return outcome.applied ? "handled" : "ignored";
+}
+
+export async function revokeCurrent(
+  rt: Runtime,
+  message: Extract<PushMessage, { type: "revoked" }>,
+): Promise<boolean> {
+  const signal = AbortSignal.timeout(25_000);
+  const ref = await observeCurrentDevice(rt.db, rt.origin, { key: message.device_key }, signal);
+  if (ref === undefined || (ref.account !== undefined && ref.account !== message.account_id))
+    return false;
+  const key = await openCurrentDevice(rt.wasm, rt.db);
+  try {
+    if (key.publicKey !== ref.key) return false;
+    return await checkOwnRevocation(rt.wasm, rt.db, apiFor(rt, key).withSignal(signal), ref);
+  } catch (error) {
+    if (unavailableRevocation(error)) return false;
+    throw error;
+  } finally {
+    key.free();
+  }
 }

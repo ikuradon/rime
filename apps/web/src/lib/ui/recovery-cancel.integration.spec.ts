@@ -126,7 +126,12 @@ test.skipIf(!available)(
     const state = await boot(rt);
     try {
       expect(state.kind).toBe("joining");
-      expect(calls).toEqual([]);
+      expect(calls).toEqual([
+        "GET /v1/devices/self/revocation",
+        "GET /v1/server",
+        "GET /v1/devices/self/revocation",
+      ]);
+      calls.length = 0;
       expect(await loadRecipientReservation(rt.db, rt.origin)).toEqual({ kind: "recover", key });
       const omitted = [owner, marker(rt.origin), "current-device-revision", "current_device_key"];
       const before = await unchangedRows(rt.db, omitted, key);
@@ -370,7 +375,11 @@ test.skipIf(!available)(
       await seedAccount(rt.db, key.publicKey, hex(8));
       expect(await boot(rt)).toMatchObject({ kind: "joining" });
       expect(await loadRecipientReservation(rt.db, rt.origin)).toBeNull();
-      expect(observed.calls).toEqual([]);
+      expect(observed.calls).toEqual([
+        "GET /v1/devices/self/revocation",
+        "GET /v1/server",
+        "GET /v1/devices/self/revocation",
+      ]);
     } finally {
       key.free();
       rt.db.close();

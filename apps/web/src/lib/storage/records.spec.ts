@@ -71,10 +71,16 @@ describe("known shares", () => {
 
   it("only grows, ignores repeats, and is kept per account", async () => {
     const connection = tab(freshFactory());
-    await appendKnownShare(connection, account, share(2));
-    await appendKnownShare(connection, account, share(1));
-    await appendKnownShare(connection, account, share(2));
-    await appendKnownShare(connection, hex(0x77), share(3));
+    await duringRegistration(
+      connection,
+      { kind: "offer", origin: "https://rime.example" },
+      async (writer) => {
+        await appendKnownShare(writer, account, share(2));
+        await appendKnownShare(writer, account, share(1));
+        await appendKnownShare(writer, account, share(2));
+        await appendKnownShare(writer, hex(0x77), share(3));
+      },
+    );
     expect(await listKnownShares(connection, account)).toEqual([share(1), share(2)]);
     expect(await listKnownShares(connection, hex(0x77))).toEqual([share(3)]);
   });

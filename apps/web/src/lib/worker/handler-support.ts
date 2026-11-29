@@ -28,6 +28,7 @@ export function setup(
     /** 確認の通知（requireInteraction）の表示だけを、この Promise が解けるまで止める。 */
     holdAsk?: Promise<void>;
     mailbox?: WorkerDeps["approvalMailbox"];
+    bindMailbox?: true;
     reserveUpdate?: WorkerDeps["reserveUpdate"];
   } = {},
 ) {
@@ -44,12 +45,14 @@ export function setup(
   const deps: WorkerDeps = {
     ...(options.mailbox === undefined ? {} : { approvalMailbox: options.mailbox }),
     ...(options.reserveUpdate === undefined ? {} : { reserveUpdate: options.reserveUpdate }),
-    open: (given) => {
+    open: async (given) => {
       hooks = given;
       log.push("open");
+      if (options.bindMailbox === true && given.writer !== undefined)
+        await options.mailbox?.bindJob(given.writer, accountId, given.signal);
       const made = options.session === undefined ? {} : options.session(given);
-      if (made === null) return Promise.resolve(null);
-      return Promise.resolve({
+      if (made === null) return null;
+      return {
         handlePush: (): Promise<PushResult> => Promise.resolve({ kind: "handled" }),
         applyRevoked: () => Promise.resolve("handled"),
         refreshDevices: () => Promise.resolve(),
@@ -60,7 +63,7 @@ export function setup(
           log.push("close");
         },
         ...made,
-      });
+      };
     },
     notifier: {
       show: (spec) => {

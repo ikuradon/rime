@@ -1,5 +1,7 @@
+// oxlint-disable import/max-dependencies -- exercise real worker, page controller and saved mailbox together
 import { expect, test, vi } from "vite-plus/test";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { legacyApprovalFixture, seedCurrentAccount } from "../storage/test-job-support.ts";
+import { freshFactory, hex, tab } from "../storage/test-support.ts";
 import { onSuccess, transact } from "../storage/db.ts";
 import { STORES } from "../storage/schema.ts";
 import { ids, request } from "../ui/confirm-support.ts";
@@ -9,9 +11,10 @@ import { ApprovalMailbox } from "./approval-mailbox.ts";
 import { rig } from "./handoff-e2e-support.ts";
 import { accountId, job, jobId } from "./handler-support.ts";
 
-function mailboxRig() {
+async function mailboxRig() {
   const factory = freshFactory();
   const pageDb = tab(factory);
+  await seedCurrentAccount(pageDb, hex(7), accountId);
   const connections = [pageDb];
   const r = rig(
     { askDeadline: 1900 },
@@ -36,7 +39,7 @@ function mailboxRig() {
 
 test("cold page reads a live ask across SW contexts, accepts a fresh attempt after restart, and completes once", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-  const { r, close } = mailboxRig();
+  const { r, close } = await mailboxRig();
   try {
     void r.handler.handle(job);
     const owner = r.handler;
@@ -88,7 +91,8 @@ test("a cold get needs the live owner and decisions cannot cross attempt boundar
   const factory = freshFactory();
   const a = tab(factory);
   const b = tab(factory);
-  const sw = new ApprovalMailbox(a);
+  await seedCurrentAccount(a, hex(7), ids.accountId);
+  const sw = legacyApprovalFixture(a, ids.accountId, ids.jobId);
   const page = new ApprovalMailbox(b);
   const first = { type: "approval.pending", request, attempt: "first" } as const;
   const second = { ...first, attempt: "second" };
@@ -129,7 +133,8 @@ test("only the first decision for an attempt is stored, even across two connecti
   const factory = freshFactory();
   const a = tab(factory);
   const b = tab(factory);
-  const sw = new ApprovalMailbox(a);
+  await seedCurrentAccount(a, hex(7), ids.accountId);
+  const sw = legacyApprovalFixture(a, ids.accountId, ids.jobId);
   const page = new ApprovalMailbox(b);
   try {
     await sw.publish(message);
@@ -155,7 +160,8 @@ test.each([
   { type: "approval.closed", ...ids, reason: "decided" },
 ] as const)("a cold page receives $type and an old decision cannot reopen it", async (reply) => {
   const db = tab(freshFactory());
-  const sw = new ApprovalMailbox(db);
+  await seedCurrentAccount(db, hex(7), ids.accountId);
+  const sw = legacyApprovalFixture(db, ids.accountId, ids.jobId);
   try {
     await sw.publish(message);
     await sw.end(reply, "first");
@@ -171,7 +177,8 @@ test.each([
 
 test("the expired mailbox refuses decisions and the next get removes the row", async () => {
   const db = tab(freshFactory());
-  const box = new ApprovalMailbox(db);
+  await seedCurrentAccount(db, hex(7), ids.accountId);
+  const box = legacyApprovalFixture(db, ids.accountId, ids.jobId);
   const now = vi.spyOn(Date, "now").mockReturnValue(1000);
   try {
     await box.publish(message);

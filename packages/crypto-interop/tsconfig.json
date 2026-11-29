@@ -7,7 +7,7 @@
     "moduleDetection": "force",
     "lib": ["ESNext", "DOM", "DOM.Iterable"],
     "allowImportingTsExtensions": true,
-    "types": ["node"],
+    "types": ["node", "vite-plus/client"],
     "noEmit": true,
     "skipLibCheck": true
   },

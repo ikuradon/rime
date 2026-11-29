@@ -25,6 +25,13 @@ import {
   rotationVersion,
 } from "../../../apps/web/src/lib/sync/integration-support.ts";
 import { SharedWorker } from "../../../apps/web/src/lib/worker/shared-worker.ts";
+import { ServerClock } from "../../../apps/web/src/lib/worker/clock.ts";
+import {
+  runtime,
+  syncClock,
+  useWorkerConnection,
+} from "../../../apps/web/src/lib/worker/session-runtime.ts";
+import { openSharedSession } from "../../../apps/web/src/lib/worker/shared-session.ts";
 import { SharedMailbox } from "../../../apps/web/src/lib/worker/shared-mailbox.ts";
 import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
 import { NotificationCleanup } from "../../../apps/web/src/lib/worker/notification-cleanup.ts";
@@ -33,9 +40,13 @@ import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
 import { historyFromOutcome } from "../../../apps/web/src/lib/sync/shared-state.ts";
 import { wasmForSync } from "../../../apps/web/src/lib/sync/signed-record-support.ts";
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
-import { STORES } from "../../../apps/web/src/lib/storage/index.ts";
-import { hex, rawPut } from "../../../apps/web/src/lib/storage/test-support.ts";
+import { STORES, fenceJob, observeCurrentDevice } from "../../../apps/web/src/lib/storage/index.ts";
+import { hex, rawGet, rawPut } from "../../../apps/web/src/lib/storage/test-support.ts";
 import { e2eEnabled, launchSignerFixture, rustClient } from "./signer-fixture.ts";
+
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+});
 
 /** `seen` が `expected` を、この順序で（間に別の段階があってよい）含むか。 */
 function inOrder(seen: string[], expected: string[]): boolean {
@@ -101,6 +112,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     const makeWorker = (device: typeof local) =>
       new SharedWorker({
         db: device.db,
+        origin: server.publicOrigin,
         locks: device === d1 ? primaryLocks : new SharedLocks(),
         notifier,
         syncClock: () => Promise.resolve(true),
@@ -111,7 +123,18 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
         stage: (stage, id) => {
           stages.push([stage, id]);
         },
-        open: (signal, releaseSignal, release) => {
+        open: async (signal, releaseSignal, release, writer) => {
+          const ref = await observeCurrentDevice(
+            device.db,
+            server.publicOrigin,
+            { key: device.key.publicKey, account: d1.account },
+            signal,
+          );
+          if (
+            ref === undefined ||
+            (writer !== undefined && !(await fenceJob(device.db, writer, ref, signal)))
+          )
+            return null;
           // oxlint-disable-next-line unicorn/consistent-function-scoping -- fresh transport belongs to each gated session
           const transport: typeof fetch = (input, init) => {
             const target = new URL(requestUrl(input)).pathname;
@@ -205,6 +228,8 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
             key: device.key,
             anchor: device.anchor,
             signal,
+            current: ref,
+            ...(writer === undefined ? {} : { jobWriter: writer }),
           });
           const signer = new Signer({
             api,
@@ -214,18 +239,20 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
             db: device.db,
             wasm: fixture.wasm,
             log,
+            ...(writer === undefined ? {} : { jobWriter: writer }),
             stage: (stage, id) => {
               stages.push([stage, id]);
             },
           });
-          return Promise.resolve({
+          return {
             account: d1.account,
             device: device.key.publicKey,
             jobs: new Jobs(api),
             log,
+            ...(writer === undefined ? {} : { writer }),
             run: (outcome) => signer.handleShared(outcome),
             close() {},
-          });
+          };
         },
       });
     let worker = makeWorker(d1);
@@ -321,7 +348,10 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
       "expiresAt",
       "fence",
       "job",
+      "notificationInstance",
+      "origin",
       "phase",
+      "revision",
     ]);
     const beforeChoice = observed.length;
     await expect(
@@ -1072,6 +1102,146 @@ async function verifyBurst({
   const outside = await send("outside-template", draft(1, 20));
   expect(await jobs.outcome(outside)).toMatchObject({ state: "awaiting_approval" });
 }
+
+test.skipIf(!e2eEnabled)(
+  "production shared session completes an approval and automatically signs the next request",
+  async () => {
+    const fixture = await launchSignerFixture(true, "shared");
+    const trusted = getCACertificates("default");
+    setDefaultCACertificates([...trusted, fixture.ca]);
+    const pool = new SimplePool({ enablePing: false });
+    const { server } = fixture;
+    const device = await owner(server, 0);
+    try {
+      await rotate(device.log, await rotationVersion(device.log, device.key.publicKey));
+      const api = server.signed(device.key);
+      const { signer_key: signerKey } = await devices(api);
+      const issued = await device.log.issueBunkerSecret(await current(device.log));
+      if (issued.result !== "appended") throw new Error("Missing bunker secret");
+      const clock = new ServerClock();
+      useWorkerConnection(device.db);
+      expect((await runtime(server.address)).protocol).toBe(2);
+      const failures: unknown[] = [];
+      const journal = new Map<string, Response>();
+      const showNotification = vi.fn<
+        (title: string, options?: NotificationOptions) => Promise<void>
+      >(() => Promise.resolve());
+      const worker = new SharedWorker({
+        db: device.db,
+        origin: server.publicOrigin,
+        open: openSharedSession(server.address, clock),
+        locks: new SharedLocks(),
+        notifier: new NotificationCleanup(
+          {
+            getNotifications: () => Promise.resolve([]),
+            showNotification,
+          },
+          {
+            has: () => Promise.resolve(journal.size > 0),
+            open: () =>
+              Promise.resolve({
+                keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
+                match: (url) => Promise.resolve(journal.get(url)?.clone()),
+                put: (url, response) => {
+                  journal.set(url, response.clone());
+                  return Promise.resolve();
+                },
+                delete: (url) => Promise.resolve(journal.delete(url)),
+              }),
+          },
+          server.publicOrigin,
+        ),
+        syncClock: syncClock(server.address, clock),
+        changed: () => Promise.resolve(),
+        report: (_where, error) => {
+          failures.push(error);
+        },
+      });
+      let delivered = Promise.withResolvers<string>();
+      const seen = new Set<string>();
+      await fixture.push.subscribe(api, async (value) => {
+        const push = parsePushMessage(value);
+        if (push?.type !== "job" || seen.has(push.job_id)) return;
+        seen.add(push.job_id);
+        const receipt = delivered;
+        await worker.push(push);
+        receipt.resolve(push.job_id);
+      });
+      await delay(1100);
+      const client = generateSecretKey();
+      const conversation = nip44.utils.getConversationKey(client, signerKey);
+      const request = async (id: string, method: string, params: string[]): Promise<string> => {
+        delivered = Promise.withResolvers<string>();
+        const content = nip44.encrypt(JSON.stringify({ id, method, params }), conversation);
+        await Promise.any(
+          pool.publish(
+            [fixture.builtin],
+            finalizeEvent(
+              { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content },
+              client,
+            ),
+          ),
+        );
+        return delivered.promise;
+      };
+      const job = await request("production-connect", "connect", [
+        signerKey,
+        issued.secret,
+        "sign_event:1",
+      ]);
+      expect(failures).toEqual([]);
+      const jobs = new Jobs(api);
+      expect(await jobs.outcome(job)).toMatchObject({ state: "awaiting_approval" });
+      const mailbox = new SharedMailbox(device.db);
+      const row = await mailbox.read({
+        account: device.account,
+        device: device.key.publicKey,
+        job,
+      });
+      if (row === undefined) throw new Error("Missing projected approval");
+      expect(
+        showNotification.mock.calls.some(([, options]) => {
+          const data: unknown = options?.data;
+          return isRecord(data) && data["approvalFence"] === row.fence;
+        }),
+      ).toBe(true);
+      await expect(
+        mailbox.submit(row, { action: "once", template: "broad" }, api.now()),
+      ).resolves.toBe(true);
+      await worker.resume(device.account, job);
+      expect(failures).toEqual([]);
+      expect(await jobs.outcome(job)).toMatchObject({ state: "completed", session_applied: true });
+      await expect(mailbox.read(row)).resolves.toBeUndefined();
+      const sign = await request("production-sign", "sign_event", [
+        JSON.stringify({
+          kind: 1,
+          content: "production runtime auto-sign",
+          tags: [],
+          created_at: api.now(),
+        }),
+      ]);
+      expect(failures).toEqual([]);
+      expect(await jobs.outcome(sign)).toMatchObject({ state: "completed" });
+      await expect(mailbox.read({ ...row, job: sign })).resolves.toBeUndefined();
+      expect(
+        await rawGet(device.db, STORES.permissionLog, [
+          server.publicOrigin,
+          device.account,
+          device.key.publicKey,
+          "auto-sign",
+        ]),
+      ).toMatchObject({
+        entries: [{ job: sign, eventKind: 1, client: getPublicKey(client) }],
+      });
+    } finally {
+      pool.destroy();
+      dispose(device);
+      await server.close();
+      setDefaultCACertificates(trusted);
+    }
+  },
+  25_000,
+);
 
 test.skipIf(!e2eEnabled)(
   "G1 U1–U7 U9–U11 U15–U17 U19 U20: shared approval, template intersection and burst retries",

@@ -1,5 +1,7 @@
+// oxlint-disable eslint/max-lines-per-function, vitest/no-conditional-in-test -- Keep the WASM fixture and both compare-and-delete passes together.
 import { expect, it } from "vite-plus/test";
 
+import { observeCurrentDevice } from "./current-device.ts";
 import { bindDeviceKeyToAccount, saveDeviceKey } from "./device-keys.ts";
 import { duringRegistration } from "./ownership.ts";
 import { applyRevocationNotice } from "./revocation.ts";
@@ -44,7 +46,12 @@ it.skipIf(!present)(
       revoked_pairs: [a.pairId],
       revoked_at: 1,
     };
-    const outcome = await applyRevocationNotice(connection, key, notice, verifyAsA);
+    const revoke = async () => {
+      const ref = await observeCurrentDevice(connection, ORIGIN, { key, account: ACCOUNT });
+      if (ref === undefined) throw new Error("missing current device");
+      return applyRevocationNotice(connection, ref, notice, verifyAsA);
+    };
+    const outcome = await revoke();
     expect(outcome).toEqual({ applied: true, deleted: [], kept: [a.pairId] });
     expect(await store.read(a.pairId)).toEqual(b.export());
     expect(await store.read(b.pairId)).toEqual(b.export());
@@ -54,7 +61,7 @@ it.skipIf(!present)(
       bytes: a.export(),
       writtenAt: 0,
     });
-    const again = await applyRevocationNotice(connection, key, notice, verifyAsA);
+    const again = await revoke();
     expect(again).toEqual({ applied: true, deleted: [a.pairId], kept: [] });
     expect(await store.read(a.pairId)).toBeNull();
     expect(await store.read(b.pairId)).toEqual(b.export());

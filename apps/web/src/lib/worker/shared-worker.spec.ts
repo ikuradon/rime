@@ -10,10 +10,14 @@ import type { PermissionLog, PermissionSnapshot } from "../sync/types.ts";
 import type { ApprovalPending } from "../sync/shared-types.ts";
 import { approvalKey, emptySharedState } from "../sync/shared-state.ts";
 import { displayHash } from "../sync/shared-wire.ts";
-import { STORES } from "../storage/index.ts";
-import { rawCommit, freshFactory, hex, tab } from "../storage/test-support.ts";
+import { STORES, observeCurrentDevice } from "../storage/index.ts";
+import { rawCommit, rawPut, freshFactory, hex, tab } from "../storage/test-support.ts";
 import { SharedLocks } from "./handoff-e2e-locks.ts";
-import { SharedMailbox } from "./shared-mailbox.ts";
+import {
+  approvalFixture,
+  approvalFixtureOrigin,
+  seedCurrentAccount,
+} from "../storage/test-job-support.ts";
 import { clearSharedMailboxIn } from "../storage/shared-mailbox.ts";
 import { SharedWorker } from "./shared-worker.ts";
 import { approvalDelivery } from "./approval-delivery.ts";
@@ -60,9 +64,10 @@ const pending: ApprovalPending = {
 const push = { type: "job", account_id: account, job_id: job, deadline } as const;
 const noOp = () => Promise.resolve();
 
-function rig() {
+async function rig() {
   const db = tab(freshFactory());
-  const mailbox = new SharedMailbox(db);
+  await seedCurrentAccount(db, device, account);
+  const mailbox = approvalFixture(db);
   const locks = new SharedLocks();
   const key = approvalKey(pending);
   const shared = emptySharedState();
@@ -73,6 +78,7 @@ function rig() {
     record: pending,
   });
   let outcome = wait;
+  let afterOpen: (() => Promise<void>) | undefined;
   let narrowing = 0;
   let now = 100;
   const run = vi.fn<() => Promise<PushResult>>(() => Promise.resolve({ kind: "ignored" }));
@@ -107,6 +113,8 @@ function rig() {
   ) =>
     new SharedWorker({
       db,
+      origin: approvalFixtureOrigin,
+      now: () => now,
       locks,
       changed: deliver,
       report,
@@ -124,15 +132,23 @@ function rig() {
           beginJobDisplay: () => Promise.resolve(true),
           finishJobDisplay: noOp,
         } as unknown as NotificationCleanup),
-      open: () =>
-        Promise.resolve({
+      open: async () => {
+        // Like the product session, capture the reference when the session's log is opened.
+        const opened = await observeCurrentDevice(db, approvalFixtureOrigin, { key: device });
+        await afterOpen?.();
+        return {
           account,
           device,
-          jobs: { api: { now: () => now }, outcome: inspect } as unknown as Jobs,
+          ...(opened === undefined ? {} : { current: opened }),
+          jobs: {
+            api: { now: () => now, origin: approvalFixtureOrigin },
+            outcome: inspect,
+          } as unknown as Jobs,
           log: { catchUp, appendApproval: written } as unknown as PermissionLog,
           run,
           close() {},
-        }),
+        };
+      },
     });
   return {
     db,
@@ -159,11 +175,14 @@ function rig() {
     time(value: number) {
       now = value;
     },
+    afterOpen(next: () => Promise<void>) {
+      afterOpen = next;
+    },
   };
 }
 
 test("a stuck direct-delivery lookup leaves the approval notice and job lock available", async () => {
-  const r = rig();
+  const r = await rig();
   const origin = "https://rime.example";
   const postMessage = vi.fn<(hint: unknown) => void>();
   const broadcast = vi.fn<(hint: unknown) => void>();
@@ -228,7 +247,7 @@ test("aborting the job releases a pending lookup and prevents direct delivery fr
 });
 
 test("R2: a pending approval is the first notice and a later push only needs a common notice", async () => {
-  const r = rig();
+  const r = await rig();
   await r.mailbox.project(account, device, wait, pending, undefined, stop);
   await r.make().push(push);
   expect(r.show.mock.calls.map(([spec]) => spec.options.body)).toEqual([
@@ -254,8 +273,51 @@ test("R2: a pending approval is the first notice and a later push only needs a c
   expect(r.show.mock.lastCall?.[0].options.silent).toBe(true);
 });
 
+test("a rejected job fence emits a fixed diagnostic and skips the outcome request", async () => {
+  const r = await rig();
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  try {
+    await rawCommit(r.db, [STORES.deviceAccounts], (tx) => {
+      tx.objectStore(STORES.deviceAccounts).clear();
+    });
+    await r.make(undefined, undefined, diagnostic).resume(account, job);
+    expect(diagnostic.mock.calls).toEqual([
+      ["resume", job],
+      ["job-fence-rejected", job],
+    ]);
+    expect(r.inspect).not.toHaveBeenCalled();
+    expect(r.report).not.toHaveBeenCalled();
+  } finally {
+    r.db.close();
+  }
+});
+
+test("a session opened before a pin change cannot fence the job with the later revision", async () => {
+  const r = await rig();
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  try {
+    // A registration Writer replaces or clears the pin after the session read it: the revision moves on.
+    r.afterOpen(() =>
+      rawCommit(r.db, [STORES.meta], (tx) => {
+        tx.objectStore(STORES.meta).put({ v: 5, revision: 7 }, "current-device-revision");
+      }),
+    );
+    await r.make(undefined, undefined, diagnostic).resume(account, job);
+    expect(diagnostic.mock.calls).toEqual([
+      ["resume", job],
+      ["job-fence-rejected", job],
+    ]);
+    expect(r.inspect).not.toHaveBeenCalled();
+    expect(r.report).not.toHaveBeenCalled();
+  } finally {
+    r.db.close();
+  }
+});
+
 test("R2: a push waits briefly for the job lock and publishes the approval notice", async () => {
-  const r = rig();
+  const r = await rig();
   const release = Promise.withResolvers<void>();
   const locked = r.locks.request(
     jobLockName(account, job),
@@ -280,7 +342,7 @@ test("R2: a push waits briefly for the job lock and publishes the approval notic
 });
 
 test("a second push keeps the existing approval and reserves a silent common notice", async () => {
-  const r = rig();
+  const r = await rig();
   const { notifier, displayed, shown, optionsShown } = notificationRig();
   const sw = r.make(notifier);
   await sw.tick(account);
@@ -303,7 +365,7 @@ test("a second push keeps the existing approval and reserves a silent common not
 });
 
 test("G2: does not restore an approval that expires during the visibility check", async () => {
-  const r = rig();
+  const r = await rig();
   const { notifier, displayed, current, shown } = notificationRig();
   const sw = r.make(notifier);
   await sw.tick(account);
@@ -392,7 +454,7 @@ function notificationRig({ replaceByTag = true, refuseEarlyClose = false } = {})
 test.each([false, true])(
   "R2: the budget holds during a slow outcome and replaces the generic by individual close (OS refuses: %s)",
   async (refuseEarlyClose) => {
-    const r = rig();
+    const r = await rig();
     const platform = notificationRig({ replaceByTag: false, refuseEarlyClose });
     const diagnostic =
       vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
@@ -467,7 +529,7 @@ test.each([false, true])(
 test.each([false, true])(
   "R2: another push while the original generic waits leaves room for the approval (OS refuses: %s)",
   async (refuseEarlyClose) => {
-    const r = rig();
+    const r = await rig();
     const tag = jobTag(account, job);
     const platform = notificationRig({ replaceByTag: false, refuseEarlyClose });
     const sw = r.make(platform.notifier);
@@ -501,7 +563,7 @@ test.each([false, true])(
 );
 
 test("R2: lock contention still shows a notice and an exception does not skip delivery", async () => {
-  const r = rig();
+  const r = await rig();
   const release = Promise.withResolvers<void>();
   const locked = r.locks.request(
     jobLockName(account, job),
@@ -535,7 +597,7 @@ test.each([
 ])(
   "L59: lock contention with a visible form when the notification list is $lookup",
   async ({ lookup, silent }) => {
-    const r = rig();
+    const r = await rig();
     if (lookup === "unavailable")
       r.current.mockRejectedValue(new Error("notification lookup unavailable"));
     const confirming = vi.fn<(account: string, job: string) => Promise<boolean>>(() =>
@@ -569,7 +631,7 @@ test.each([
 );
 
 test("R2: the visible form gets a silent common notice without marking approval as displayed", async () => {
-  const r = rig();
+  const r = await rig();
   const confirming = vi.fn<() => Promise<boolean>>(() => Promise.resolve(true));
   const sw = r.make(undefined, undefined, undefined, confirming);
   await sw.push(push);
@@ -589,7 +651,7 @@ test("R2: the visible form gets a silent common notice without marking approval 
 test.each(["lookup failure", "lookup timeout", "journal timeout"])(
   "L59: a missing approval remains pending during %s and displays on recovery",
   async (failure) => {
-    const r = rig();
+    const r = await rig();
     const platform = notificationRig({ replaceByTag: false });
     const read = platform.current.getMockImplementation();
     const journal = vi.spyOn(NotificationMailbox.prototype, "replacementFor");
@@ -623,7 +685,7 @@ test.each(["lookup failure", "lookup timeout", "journal timeout"])(
 );
 
 test("R2 M1: an unknown list still caps job notices across a restart and a fence change", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig({ replaceByTag: false, refuseEarlyClose: true });
   const tag = jobTag(account, job);
   r.outcome({ job_id: job, state: "open", session_applied: false });
@@ -651,7 +713,7 @@ test("R2 M1: an unknown list still caps job notices across a restart and a fence
 });
 
 test("L59: an unavailable list uses the common notice even after the snapshot was initialized", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig();
   await platform.notifier.observeJob(jobTag(account, job), []);
   platform.current.mockRejectedValue(new Error("notification lookup unavailable"));
@@ -664,7 +726,7 @@ test("L59: an unavailable list uses the common notice even after the snapshot wa
 });
 
 test("L59: a pending OS display survives restart and blocks scoped display until it is observed", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig({ replaceByTag: false });
   const tag = jobTag(account, job);
   const held = crypto.randomUUID();
@@ -682,7 +744,7 @@ test("L59: a pending OS display survives restart and blocks scoped display until
 });
 
 test("L59: an unavailable list keeps the common notice audible even with a visible form", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig();
   platform.current.mockRejectedValue(new Error("lookup unavailable"));
   await r.make(platform.notifier, undefined, undefined, () => Promise.resolve(true)).push(push);
@@ -693,7 +755,7 @@ test("L59: an unavailable list keeps the common notice audible even with a visib
 });
 
 test("gate L59: failed verification after closing another notice is audible as on base 18fc06c", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig({ replaceByTag: false });
   const sw = r.make(platform.notifier);
   await sw.tick(account);
@@ -716,7 +778,7 @@ test("gate L59: failed verification after closing another notice is audible as o
 test.each(["failure", "timeout"])(
   "gate L59: early foreground fallback keeps the base 18fc06c sound on replacement lookup %s",
   async (reason) => {
-    const r = rig();
+    const r = await rig();
     const journal = vi.spyOn(NotificationMailbox.prototype, "replacementFor");
     if (reason === "failure") journal.mockRejectedValue(new Error("replacement lookup failed"));
     else journal.mockReturnValue(Promise.withResolvers<undefined>().promise);
@@ -766,7 +828,7 @@ test.each([
 ])(
   "gate L59: a foreground push keeps base 18fc06c content and home link at expiry ($lookup list)",
   async ({ lookup, silent }) => {
-    const r = rig();
+    const r = await rig();
     const platform = notificationRig();
     const listing = platform.current.getMockImplementation();
     if (listing === undefined) throw new Error("missing fixture lookup");
@@ -786,7 +848,7 @@ test.each([
 );
 
 test("gate evidence: a same-fence notice permits silence and repairs the missing I3c flag", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig();
   await r.mailbox.project(account, device, wait, pending, undefined, stop);
   expect(await r.mailbox.read({ account, device, job })).not.toHaveProperty("approvalNotified");
@@ -801,7 +863,7 @@ test("gate evidence: a same-fence notice permits silence and repairs the missing
 });
 
 test("R2 L1: an approval survives cleanup when neither fallback display succeeded", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig();
   const show = vi
     .spyOn(platform.notifier, "show")
@@ -829,7 +891,7 @@ test("R2 L1: an approval survives cleanup when neither fallback display succeede
 });
 
 test("R2 L2: a locked delivery preserves the approval when an unrelated generic is newer", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig({ replaceByTag: false });
   const tag = jobTag(account, job);
   const sw = r.make(platform.notifier);
@@ -855,7 +917,7 @@ test("R2 L2: a locked delivery preserves the approval when an unrelated generic 
 });
 
 test("G1: a verified cleanup persists the remaining approval across a restart", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig({ replaceByTag: false, refuseEarlyClose: true });
   const tag = jobTag(account, job);
   const sw = r.make(platform.notifier);
@@ -894,7 +956,7 @@ test("G1: a verified cleanup persists the remaining approval across a restart", 
 });
 
 test("G2: a worker with no snapshot cannot add a third notice during an upgrade", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig({ replaceByTag: false, refuseEarlyClose: true });
   const tag = jobTag(account, job);
   await platform.notifier.show({
@@ -921,7 +983,7 @@ test("G2: a worker with no snapshot cannot add a third notice during an upgrade"
 });
 
 test("G3: dismissing the first generic does not suppress the first approval", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig();
   const outcome = Promise.withResolvers<JobOutcome>();
   r.inspect.mockReturnValueOnce(outcome.promise);
@@ -945,7 +1007,7 @@ test("G3: dismissing the first generic does not suppress the first approval", as
 });
 
 test("G4: a push retries when the first two OS displays fail", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig();
   const show = vi
     .spyOn(platform.notifier, "show")
@@ -958,7 +1020,7 @@ test("G4: a push retries when the first two OS displays fail", async () => {
 });
 
 test("G4: the worker records a push with no successful OS display", async () => {
-  const r = rig();
+  const r = await rig();
   const diagnostic =
     vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
   r.show.mockRejectedValue(new Error("OS refused every display"));
@@ -973,7 +1035,7 @@ test("G4: the worker records a push with no successful OS display", async () => 
 });
 
 test("G4: a held scoped display does not block either push from displaying", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig();
   const settle = Promise.withResolvers<void>();
   const show = vi.spyOn(platform.notifier, "show").mockReturnValueOnce(settle.promise);
@@ -997,7 +1059,7 @@ test("G4: a held scoped display does not block either push from displaying", asy
 });
 
 test("R2: a failed final notification still tries a visible general notice in the same push", async () => {
-  const r = rig();
+  const r = await rig();
   r.show.mockRejectedValueOnce(new TypeError("temporarily unavailable"));
   await r.make().push(push);
   expect(r.show.mock.calls.map(([spec]) => spec.options.body)).toEqual([
@@ -1007,7 +1069,7 @@ test("R2: a failed final notification still tries a visible general notice in th
 });
 
 test("R2: a closed-page device recovers a missed approval display and displays a later fence", async () => {
-  const r = rig();
+  const r = await rig();
   const platform = notificationRig({ replaceByTag: false });
   const old = r.make(platform.notifier);
   // Simulate defer being committed and the originating SW stopping before projection or display.
@@ -1039,7 +1101,7 @@ test("R2: a closed-page device recovers a missed approval display and displays a
 test.each([false, true])(
   "G2: a recreated SW restores only a still-visible replacement (dismissed: %s)",
   async (dismissed) => {
-    const r = rig();
+    const r = await rig();
     const tag = jobTag(account, job);
     const { notifier, displayed, shown } = notificationRig();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -1067,6 +1129,8 @@ test.each([false, true])(
       const instanceId: unknown = expect.any(String);
       const expiry: unknown = expect.any(Number);
       expect(await entries.replacementFor({ account, job })).toEqual({
+        device,
+        revision: 0,
         original: instanceId,
         instance: instanceId,
         fence: 1,
@@ -1102,7 +1166,7 @@ test.each([false, true])(
 test.each(["timeout", "error", "throw"])(
   "G2: an unknown lookup (%s) leaves the approval in place and coalesces temporary notices",
   async (failure) => {
-    const r = rig();
+    const r = await rig();
     const tag = jobTag(account, job);
     const { notifier, displayed, current, optionsShown } = notificationRig();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -1141,7 +1205,7 @@ test.each(["timeout", "error", "throw"])(
 test.each(["read error", "read timeout", "write error", "write timeout"])(
   "t105: a notification journal %s still delivers one temporary notice and runs the job",
   async (failure) => {
-    const r = rig();
+    const r = await rig();
     const tag = jobTag(account, job);
     const { notifier, displayed, optionsShown } = notificationRig();
     const diagnostic =
@@ -1165,7 +1229,7 @@ test.each(["read error", "read timeout", "write error", "write timeout"])(
       if (failure === "write timeout")
         write.mockImplementation((_job, _entry, signal) => {
           receivedSignals.push(signal);
-          return Promise.withResolvers<void>().promise;
+          return Promise.withResolvers<boolean>().promise;
         });
 
       const deliver = async (count: number) => {
@@ -1211,7 +1275,7 @@ test.each(["read error", "read timeout", "write error", "write timeout"])(
 );
 
 test("t105: a stalled read after display cannot delay a delivered job", async () => {
-  const r = rig();
+  const r = await rig();
   const { notifier } = notificationRig();
   const sw = r.make(notifier);
   await sw.tick(account);
@@ -1242,7 +1306,7 @@ test("t105: a stalled read after display cannot delay a delivered job", async ()
 });
 
 test("t105: a failed notification journal read cannot block a submitted approval", async () => {
-  const r = rig();
+  const r = await rig();
   const sw = r.make();
   await sw.tick(account);
   const row = await r.mailbox.read({ account, device, job });
@@ -1261,7 +1325,7 @@ test("t105: a failed notification journal read cannot block a submitted approval
 });
 
 test("t105: a terminal outcome during replacement display reserves the late generic notice", async () => {
-  const r = rig();
+  const r = await rig();
   const { notifier, displayed } = notificationRig();
   const sw = r.make(notifier);
   const show = notifier.show;
@@ -1292,7 +1356,7 @@ test("t105: a terminal outcome during replacement display reserves the late gene
 test.each(["time", "fence"])(
   "t105: cleanup leaves the notification with a newer %s",
   async (guard) => {
-    const r = rig();
+    const r = await rig();
     const { notifier, displayed } = notificationRig();
     const tag = jobTag(account, job);
     const older = jobNotice(account, job, deadline, false);
@@ -1319,7 +1383,7 @@ test.each(["time", "fence"])(
 );
 
 test("t105: a verified new fence drops the old replacement even when display fails", async () => {
-  const r = rig();
+  const r = await rig();
   const next = { ...pending, approvalFence: 2 };
   r.shared.pendingApprovals.set(approvalKey(next), {
     author: device,
@@ -1329,7 +1393,12 @@ test("t105: a verified new fence drops the old replacement even when display fai
   });
   r.outcome({ ...wait, approval: { fence: 2, deadline } });
   const entries = new NotificationMailbox(r.db);
-  await entries.replace({ account, job }, { original: "old", instance: "replacement", fence: 1 });
+  await rawPut(r.db, STORES.approvalMailbox, ["approval-notification-replacement", account, job], {
+    original: "old",
+    instance: "replacement",
+    fence: 1,
+    expiresAt: Date.now() + 10_000,
+  });
   r.show.mockRejectedValueOnce(new Error("show failed"));
   const any = Object.getOwnPropertyDescriptor(AbortSignal, "any");
   Reflect.deleteProperty(AbortSignal, "any");
@@ -1346,7 +1415,7 @@ test("t105: a verified new fence drops the old replacement even when display fai
 });
 
 test("t105: delivery displays the generic notice without Promise.withResolvers", async () => {
-  const r = rig();
+  const r = await rig();
   r.outcome({ job_id: job, state: "open", session_applied: false });
   // Exercise the delivery timers separately from the existing job tenure and DB helpers.
   const read = vi.spyOn(NotificationMailbox.prototype, "replacementFor").mockResolvedValueOnce({
@@ -1380,7 +1449,7 @@ test("t105: delivery displays the generic notice without Promise.withResolvers",
 test.each([false, true])(
   "N2: terminal cleanup after lock release does no job work (restart: %s)",
   async (restart) => {
-    const r = rig();
+    const r = await rig();
     const { notifier, displayed, current, shown } = notificationRig();
     const sw = r.make(notifier);
     const tag = jobTag(account, job);
@@ -1424,7 +1493,7 @@ test.each([false, true])(
 );
 
 test("N2: terminal cleanup closes the fallback and preserves an automatic result with the job tag", async () => {
-  const r = rig();
+  const r = await rig();
   const { notifier, displayed, current } = notificationRig();
   const sw = r.make(notifier);
   const tag = jobTag(account, job);
@@ -1461,7 +1530,7 @@ test("N2: terminal cleanup closes the fallback and preserves an automatic result
 });
 
 test("a tick retries a failed approval display and uses generic text when details are off", async () => {
-  const r = rig();
+  const r = await rig();
   await rawCommit(r.db, [STORES.meta], (tx) => {
     tx.objectStore(STORES.meta).put({ details: false }, "notification_settings");
   });
@@ -1478,7 +1547,7 @@ test("a tick retries a failed approval display and uses generic text when detail
 });
 
 test("repeated notification failures report each error name once per worker", async () => {
-  const r = rig();
+  const r = await rig();
   const sw = r.make();
   const denied = new TypeError("permission denied");
   const aborted = new DOMException("temporarily unavailable", "AbortError");
@@ -1497,7 +1566,7 @@ test("repeated notification failures report each error name once per worker", as
 });
 
 test("G1/R5: a stalled notification lookup and journal cannot block claim or resume", async () => {
-  const r = rig();
+  const r = await rig();
   r.current.mockReturnValue(Promise.withResolvers<[]>().promise);
   r.reserve.mockReturnValue(Promise.withResolvers<void>().promise);
   r.outcome({ job_id: job, state: "open", session_applied: false });
@@ -1508,6 +1577,13 @@ test("G1/R5: a stalled notification lookup and journal cannot block claim or res
     await vi.advanceTimersByTimeAsync(249);
     expect(r.show).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(
+      () => {
+        expect(r.run).toHaveBeenCalledOnce();
+      },
+      { interval: 10 },
+    );
+    await vi.advanceTimersByTimeAsync(250);
     await delivery;
     expect(r.show.mock.lastCall?.[0].options.tag).toBe(UPDATE_TAG);
     expect(r.syncClock).toHaveBeenCalledOnce();
@@ -1546,7 +1622,7 @@ test.each([
 ])(
   "automatic notification honors settings and the selected response ($enabled, $details, $sameEvent)",
   async ({ enabled, details, sameEvent, body }) => {
-    const r = rig();
+    const r = await rig();
     const eventId = hex(7);
     await rawCommit(r.db, [STORES.meta], (tx) => {
       tx.objectStore(STORES.meta).put({ automatic: enabled, details }, "notification_settings");
@@ -1578,7 +1654,7 @@ test.each([
 );
 
 test("R6: behind refreshes the snapshot and retries the submitted choice once", async () => {
-  const r = rig();
+  const r = await rig();
   const sw = r.make();
   await sw.tick(account);
   const row = await r.mailbox.read({ account, device, job });
@@ -1592,7 +1668,7 @@ test("R6: behind refreshes the snapshot and retries the submitted choice once", 
 });
 
 test("R6: the refreshed head can invalidate a choice before it is retried", async () => {
-  const r = rig();
+  const r = await rig();
   const sw = r.make();
   await sw.tick(account);
   const row = await r.mailbox.read({ account, device, job });
@@ -1609,7 +1685,7 @@ test("R6: the refreshed head can invalidate a choice before it is retried", asyn
 });
 
 test("U4/U5: does not project a pending draft before defer or claim an unchosen wait", async () => {
-  const r = rig();
+  const r = await rig();
   const sw = r.make();
   r.outcome({ job_id: job, state: "open", session_applied: false });
   await sw.tick(account);
@@ -1623,7 +1699,7 @@ test("U4/U5: does not project a pending draft before defer or claim an unchosen 
 });
 
 test("U6/U10: after a restarted worker reads the stored decision, it publishes once and resumes", async () => {
-  const r = rig();
+  const r = await rig();
   await r.make().tick(account);
   const row = await r.mailbox.read({ account, device, job });
   if (row === undefined) throw new Error("missing projected form");
@@ -1647,7 +1723,7 @@ test("U6/U10: after a restarted worker reads the stored decision, it publishes o
 });
 
 test("U8: a narrowing after projection discards the old form and forwards no stale choice", async () => {
-  const r = rig();
+  const r = await rig();
   const sw = r.make();
   await sw.tick(account);
   const row = await r.mailbox.read({ account, device, job });
@@ -1661,7 +1737,7 @@ test("U8: a narrowing after projection discards the old form and forwards no sta
 });
 
 test("U11: conflict backoff reads outcome and resumes promptly when a lease is released", async () => {
-  const r = rig();
+  const r = await rig();
   const sw = r.make();
   await sw.tick(account);
   const row = await r.mailbox.read({ account, device, job });
@@ -1681,7 +1757,7 @@ test("U11: conflict backoff reads outcome and resumes promptly when a lease is r
 test.each(["closed", "expired_with_response", "completed"] as const)(
   "U13/U14: an old notice for a %s job is temporary and the form is removed",
   async (state) => {
-    const r = rig();
+    const r = await rig();
     const sw = r.make();
     await sw.push(push);
     expect(r.show).toHaveBeenCalledOnce();
@@ -1695,7 +1771,7 @@ test.each(["closed", "expired_with_response", "completed"] as const)(
 );
 
 test("U8/U13: approval submit rejects a changed display digest, wrong fence or elapsed deadline", async () => {
-  const r = rig();
+  const r = await rig();
   await r.mailbox.project(account, device, wait, pending, undefined, stop);
   const row = await r.mailbox.read({ account, device, job });
   if (row === undefined) throw new Error("missing projected form");
@@ -1710,7 +1786,7 @@ test("U8/U13: approval submit rejects a changed display digest, wrong fence or e
 });
 
 test("U9/U15: an ordinary delivery that releases leaves the mailbox empty", async () => {
-  const r = rig();
+  const r = await rig();
   r.outcome({ job_id: job, state: "open", session_applied: false });
   r.run.mockResolvedValueOnce({ kind: "released" });
   await r.make().push(push);
@@ -1722,24 +1798,26 @@ test("U9/U15: an ordinary delivery that releases leaves the mailbox empty", asyn
 });
 
 test("U12: verified revocation deletes one device's projection in the same transaction", async () => {
-  const r = rig();
+  const r = await rig();
   const other = hex(33);
   await r.mailbox.project(account, device, wait, pending, undefined, stop);
-  await r.mailbox.project(account, other, wait, pending, undefined, stop);
+  const saved = await r.mailbox.read({ account, device, job });
+  await rawPut(r.db, STORES.approvalMailbox, ["shared", account, other, job], {
+    ...saved,
+    device: other,
+  });
   const origin = "https://rime.example";
   await rawCommit(r.db, [STORES.approvalMailbox, STORES.permissionLog], (tx) => {
     clearSharedMailboxIn(tx, account, device);
     tx.objectStore(STORES.permissionLog).put(true, [origin, account, device, "revoked"]);
   });
-  await expect(
-    r.mailbox.project(account, device, wait, pending, undefined, stop, origin),
-  ).resolves.toBe(false);
+  await expect(r.make().resume(account, job)).resolves.toBeUndefined();
   expect(await r.mailbox.list(account, device)).toHaveLength(0);
   expect(await r.mailbox.list(account, other)).toHaveLength(1);
 });
 
 test("U14: a response that lands after the lock is released cannot claim or publish a form", async () => {
-  const r = rig();
+  const r = await rig();
   vi.useFakeTimers();
   const response = Promise.withResolvers<JobOutcome>();
   r.inspect.mockImplementationOnce(() => response.promise);
@@ -1759,7 +1837,7 @@ test("U14: a response that lands after the lock is released cannot claim or publ
 });
 
 test("observability: the approval stage is notified once, when the notice is really shown, with only the job", async () => {
-  const r = rig();
+  const r = await rig();
   r.show.mockRejectedValueOnce(new Error("unavailable"));
   await r.make().tick(account);
   expect(r.stage).not.toHaveBeenCalled();
@@ -1771,7 +1849,7 @@ test("observability: the approval stage is notified once, when the notice is rea
 });
 
 test("observability: a throwing observer or a missing one never changes the notification flow", async () => {
-  const r = rig();
+  const r = await rig();
   r.stage.mockImplementation(() => {
     throw new Error("observer exploded");
   });

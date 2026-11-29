@@ -2,7 +2,7 @@
 import type { JobClaim, JobOutcome, PushMessage } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import type { Nip46Request, Permissions } from "../policy/index.ts";
-import type { DbSource } from "../storage/index.ts";
+import type { DbSource, JobWriter } from "../storage/index.ts";
 import type { PermissionLog, RequestIdentity } from "../sync/index.ts";
 import { ask } from "./approval.ts";
 import { complete, withConversation, type ConversationContext } from "./conversation.ts";
@@ -41,6 +41,7 @@ export interface SignerOptions {
   userKey: string;
   signerKey: string;
   db: DbSource;
+  jobWriter?: JobWriter;
   wasm: SignerWasm;
   log: PermissionLog;
   /** Resolves when the user decides. The signal closes the prompt when its lease ends. */

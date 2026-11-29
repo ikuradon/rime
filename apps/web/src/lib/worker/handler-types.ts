@@ -5,6 +5,7 @@ import type { Outbox } from "./approvals.ts";
 import type { NoticeSpec } from "./notice.ts";
 import type { ApprovalMailbox } from "./approval-mailbox.ts";
 import type { WorkerDiagnostics, WorkerEvent } from "./diagnostics.ts";
+import type { JobWriter } from "../storage/index.ts";
 
 /** push を受けた SW が一件の処理に使う、この端末のアカウントの窓口。 */
 export interface WorkerSession {
@@ -32,6 +33,7 @@ export interface SessionHooks {
   onRelease?: () => void;
   /** 処理するジョブ（終了の根拠はこのジョブ自身の応答だけ）。 */
   jobId?: string;
+  writer?: JobWriter;
   trace?: (event: WorkerEvent) => void;
 }
 
@@ -47,9 +49,10 @@ export interface WorkerDeps {
   notifier: Notifier;
   reserveUpdate?(instance: string): Promise<void>;
   onRevoked?(account: string): Promise<void>;
+  revokeCurrent?(message: Extract<PushMessage, { type: "revoked" }>): Promise<boolean>;
   approvalChannel: Outbox;
   approvalMailbox?: ApprovalMailbox;
-  diagnostics?: WorkerDiagnostics;
+  diagnostics?: WorkerDiagnostics<"worker">;
   accountChannel: { postMessage(message: AccountMessage): void };
   locks: {
     request<T>(

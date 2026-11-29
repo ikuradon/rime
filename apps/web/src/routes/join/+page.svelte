@@ -1,7 +1,7 @@
 <script lang="ts">
   // oxlint-disable import/max-dependencies -- 追加の待ち受けの配線の入口。
-  import { onDestroy, onMount } from "svelte";
-  import { beforeNavigate } from "$app/navigation";
+  import { onDestroy, onMount, untrack } from "svelte";
+  import { beforeNavigate, goto } from "$app/navigation";
   import { resolve } from "$app/paths";
   import type { RecipientEnrollment } from "../../lib/account/index.ts";
   import { loadRecipientReservation, type RecipientReservation } from "../../lib/storage/index.ts";
@@ -10,6 +10,7 @@
   import { cancelJoining, pollJoining, startJoining } from "../../lib/ui/device-flow.ts";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { describeError } from "../../lib/ui/messages.ts";
+  import { SelfRevoked } from "../../lib/ui/self-revocation.ts";
   import { ignore } from "../../lib/ui/time.ts";
   import InviteQr from "../../lib/ui/components/InviteQr.svelte";
   import Steps from "../../lib/ui/components/Steps.svelte";
@@ -39,6 +40,19 @@
   // 一度期限が来た試行は、端末の時計が戻っても期限切れのまま。「作り直す」でだけ戻る。
   let lapsed = $state(false);
   const expired = $derived(lapsed && !done);
+
+  $effect(() => {
+    if (
+      app.phase !== "revoked" ||
+      !untrack(() => starting || attempt !== undefined || reserved !== null)
+    )
+      return;
+    pageLifetime.abort();
+    stopped = true;
+    invite = "";
+    wakeUp?.();
+    void goto(resolve("/")).catch(ignore);
+  });
 
   $effect(() => {
     const rt = app.rt;
@@ -85,7 +99,8 @@
       lapsed = false;
       polling = poll(joining.attempt, rt);
     } catch (cause) {
-      error = describeError(cause);
+      if (cause instanceof SelfRevoked) app.markRevoked();
+      else error = describeError(cause);
     } finally {
       starting = false;
     }
@@ -138,7 +153,7 @@
     for (;;) {
       if (stopped || current !== attempt || Date.now() > until + 5 * 60_000) return;
       try {
-        const result = await pollJoining(rt, current);
+        const result = await pollJoining(rt, current, pageLifetime.signal);
         if (current !== attempt || stopped) return;
         if (result !== null) {
           persistent = result.persistent;
@@ -151,6 +166,10 @@
         error = "";
       } catch (cause) {
         if (current !== attempt || stopped) return;
+        if (cause instanceof SelfRevoked) {
+          app.markRevoked();
+          return;
+        }
         error = describeError(cause);
       }
       await pause();

@@ -5,7 +5,7 @@ import { cleanup, render, screen } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { freshFactory, hex, tab } from "../../storage/test-support.ts";
-import { SharedMailbox } from "../../worker/shared-mailbox.ts";
+import { approvalFixture, seedCurrentAccount } from "../../storage/test-job-support.ts";
 import { displayHash } from "../../sync/shared-wire.ts";
 import { emptySharedState, historyKey } from "../../sync/shared-state.ts";
 import type { HistoryCandidate } from "../../sync/shared-types.ts";
@@ -50,7 +50,8 @@ afterEach(() => {
 
 async function setup(catchUp?: () => Promise<CatchUpResult>, now = () => 1000) {
   const db = tab(freshFactory());
-  const mailbox = new SharedMailbox(db);
+  await seedCurrentAccount(db, device, accountId);
+  const mailbox = approvalFixture(db);
   await mailbox.project(
     accountId,
     device,

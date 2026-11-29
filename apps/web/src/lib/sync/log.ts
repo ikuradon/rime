@@ -3,7 +3,7 @@ import type { AppendSyncRecord, AppendSyncReply } from "@rime/api-types";
 import { ApiFailure } from "../api/error.ts";
 import { failure, noKeys, requireRequest } from "./failure.ts";
 import { collisionAt, payload, suppressPush, validAppend, validateFold } from "./append-record.ts";
-import type { DbSource } from "../storage/index.ts";
+import type { CurrentDeviceRef, DbSource, JobWriter } from "../storage/index.ts";
 import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
 import { confirmSharedGrant } from "./reconcile.ts";
 import { rotate } from "./rotate.ts";
@@ -33,6 +33,8 @@ import { isApprovalRecord } from "./shared-wire.ts";
 export interface PermissionLogOptions extends Reader {
   db: DbSource;
   signal?: AbortSignal;
+  current?: CurrentDeviceRef;
+  jobWriter?: JobWriter;
   /** Trusted bytes from TrustAnchor.first, a pairing envelope, or a kit. */
   anchor: Uint8Array;
 }
@@ -57,6 +59,8 @@ class DevicePermissionLog implements PermissionLog {
       accountId,
       deviceKey: key.publicKey,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.current === undefined ? {} : { current: options.current }),
+      ...(options.jobWriter === undefined ? {} : { jobWriter: options.jobWriter }),
     });
   }
 
@@ -117,12 +121,14 @@ class DevicePermissionLog implements PermissionLog {
         isDecision(decision, this.options.api.protocol) && !Object.hasOwn(decision, "v"),
         "decision",
       );
-      if (decision.kind === "confirm" && this.options.api.protocol === 2)
+      if (decision.kind === "confirm" && this.options.api.protocol === 2) {
+        await this.store.assertActive();
         await confirmSharedGrant(
           this.options.api,
           this.snapshots.get(after)?.state,
           decision.jobId,
         );
+      }
       return await this.append(after, decision);
     } catch (error) {
       return failure(error);

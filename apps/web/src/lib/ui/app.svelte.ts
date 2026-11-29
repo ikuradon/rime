@@ -1,6 +1,13 @@
+// oxlint-disable import/max-dependencies -- Shared page state coordinates device refresh and revocation.
 import type { DeviceList, ServerInfo } from "@rime/api-types";
-import { devices } from "../account/index.ts";
+import {
+  checkOwnRevocation,
+  confirmRevokedPairs,
+  devices,
+  unavailableRevocation,
+} from "../account/index.ts";
 import { storageBlockedMessage } from "../account/recovery-runtime.ts";
+import { observeCurrentDevice } from "../storage/index.ts";
 import { ACCOUNT_CHANNEL, parseAccountMessage } from "./confirm-contract.ts";
 import { boot, type Account, type Boot } from "./account-flow.ts";
 import { describeError } from "./messages.ts";
@@ -8,6 +15,7 @@ import { syncMembership } from "./membership.ts";
 import { enablePush, startPush, type PushStatus } from "./push.ts";
 import { apiFor, runtime, type Runtime } from "./runtime.ts";
 import { ignore, sleep } from "./time.ts";
+import { checkSavedDeviceRevocation } from "./self-revocation.ts";
 
 export type Phase = "loading" | "failed" | Exclude<Boot["kind"], "ready"> | "ready";
 export type KitJob = { key: string; finish: () => Promise<void> };
@@ -29,6 +37,9 @@ export class AppState {
   rt: Runtime | undefined;
   private channel: BroadcastChannel | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
+  private readonly page = new AbortController();
+  private foregroundCheck: Promise<void> | undefined;
+  private watchingForeground = false;
 
   private started = false;
 
@@ -47,6 +58,7 @@ export class AppState {
       this.info = info ?? undefined;
       const result = await boot(rt);
       this.boot = result;
+      this.watchForeground();
       if (result.kind === "ready") {
         this.account = result.account;
         this.list = result.list;
@@ -71,17 +83,46 @@ export class AppState {
   async refresh(): Promise<DeviceList | undefined> {
     const account = this.account;
     if (account === undefined) return undefined;
+    const { rt, key, accountId } = account;
+    const ref = await observeCurrentDevice(rt.db, rt.origin, {
+      key: key.publicKey,
+      account: accountId,
+    });
+    if (ref === undefined || this.account !== account) return undefined;
     try {
       const list = await devices(
         account.api.withSignal(AbortSignal.timeout(DEVICE_REFRESH_TIMEOUT_MS)),
       );
+      await confirmRevokedPairs(rt.wasm, rt.db, ref, list).catch(() => {
+        console.warn("Could not save revoked device pairs");
+      });
       if (this.account !== account) return undefined;
       this.list = list;
       return list;
     } catch (error) {
+      if (
+        unavailableRevocation(error) &&
+        (await checkOwnRevocation(
+          rt.wasm,
+          rt.db,
+          account.api.withSignal(AbortSignal.timeout(3000)),
+          ref,
+        ).catch(() => false)) &&
+        this.account === account
+      ) {
+        this.markRevoked();
+        return undefined;
+      }
       this.failure = describeError(error);
       return undefined;
     }
+  }
+
+  markRevoked(): void {
+    this.account = undefined;
+    this.list = undefined;
+    this.boot = { kind: "revoked" };
+    this.phase = "revoked";
   }
 
   async refreshMembership(roster?: DeviceList): Promise<ReadonlySet<string> | undefined> {
@@ -162,6 +203,7 @@ export class AppState {
 
   /** SW の知らせ・前面に戻ったとき・30 秒おきに取り直す。 */
   private watch(): void {
+    this.watchForeground();
     if (this.channel !== undefined) return;
     this.channel = new BroadcastChannel(ACCOUNT_CHANNEL);
     this.channel.addEventListener("message", (event: MessageEvent<unknown>) => {
@@ -172,16 +214,41 @@ export class AppState {
     this.timer = setInterval(() => {
       if (document.visibilityState === "visible") void this.refreshDevices(true).catch(ignore);
     }, 30_000);
+  }
+
+  private watchForeground(): void {
+    if (this.watchingForeground || this.page.signal.aborted) return;
+    this.watchingForeground = true;
     document.addEventListener("visibilitychange", this.onVisibility);
+    globalThis.addEventListener?.("pageshow", this.onVisibility);
   }
 
   private readonly onVisibility = (): void => {
-    if (document.visibilityState === "visible") void this.refreshDevices(true).catch(ignore);
+    if (document.visibilityState !== "visible" || this.foregroundCheck !== undefined) return;
+    const work = this.account === undefined ? this.refreshReservation() : this.refreshDevices(true);
+    this.foregroundCheck = work.catch(ignore).finally(() => {
+      this.foregroundCheck = undefined;
+    });
   };
 
+  private async refreshReservation(): Promise<void> {
+    const { rt, boot: startingState, page } = this;
+    if (rt === undefined || page.signal.aborted) return;
+    if (
+      (await checkSavedDeviceRevocation(rt, undefined, page.signal)) &&
+      !page.signal.aborted &&
+      this.boot === startingState &&
+      this.account === undefined
+    )
+      this.markRevoked();
+  }
+
   close(): void {
-    if (this.channel !== undefined)
+    this.page.abort();
+    if (this.watchingForeground) {
       document.removeEventListener("visibilitychange", this.onVisibility);
+      globalThis.removeEventListener?.("pageshow", this.onVisibility);
+    }
     this.channel?.close();
     clearInterval(this.timer);
   }

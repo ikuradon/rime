@@ -1,5 +1,7 @@
 import { PUSH_PROBE_VARIANTS, type PushProbeVariant } from "@rime/api-types";
-import { onSuccess, transact, write, type DbSource } from "./db.ts";
+import { onSuccess, transact, write } from "./db.ts";
+import { connectionState } from "./connection-state.ts";
+import type { Connection } from "./connection.ts";
 import { STORES } from "./schema.ts";
 
 declare const RIME_NOTIFICATION_PROBE: boolean;
@@ -10,6 +12,7 @@ const events = [
   "replayed",
   "claim",
   "claim-failed",
+  "session-current-rejected",
   "ask",
   "pending",
   "decide",
@@ -51,6 +54,7 @@ const localEvents = [
   "ask-stored",
   "pending-cleared",
   "choice-accepted",
+  "job-fence-rejected",
   "job-failed",
   "click-dismiss-failed",
   "click-clients",
@@ -89,7 +93,32 @@ const probeEvents = [
   "probe-close-failed",
   "probe-landed",
 ] as const;
-export type LocalEvent = (typeof localEvents)[number] | (typeof probeEvents)[number];
+type ProbeEvent = (typeof probeEvents)[number];
+export type LocalEvent = (typeof localEvents)[number] | ProbeEvent;
+const pageEvents = [
+  "approval-message-received",
+  "approval-message-ignored",
+  "approval-broadcast-received",
+  "approval-broadcast-ignored",
+  "click-page-received",
+  "click-page-ignored",
+] as const satisfies readonly LocalEvent[];
+/** Written by the diagnostics page, and only in the probe build. The SW alone writes the other probe events. */
+const pageProbeEvents = [
+  "probe-reserved",
+  "probe-showing",
+  "probe-shown",
+  "probe-show-failed",
+  "probe-close",
+  "probe-close-missing",
+  "probe-close-failed",
+  "probe-landed",
+] as const satisfies readonly ProbeEvent[];
+type PageEvent = (typeof pageEvents)[number] | (typeof pageProbeEvents)[number];
+/** The events a diagnostics instance of this mode may write. */
+export type DiagnosticEventFor<Mode extends "page" | "worker"> = Mode extends "worker"
+  ? Diagnostic["event"]
+  : PageEvent;
 export type Diagnostic = {
   at: number;
   event: WorkerEvent | LocalEvent;
@@ -102,20 +131,36 @@ export const DIAGNOSTIC_LIMIT = 128;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 const knownEvents: ReadonlySet<Diagnostic["event"]> = new Set([...events, ...localEvents]);
+const allowedPageEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageEvents);
 
-export class WorkerDiagnostics {
+function workerRealm(): boolean {
+  const realm: unknown = globalThis;
+  if (typeof realm !== "object" || realm === null || "document" in realm) return false;
+  return (
+    "ServiceWorkerGlobalScope" in realm &&
+    typeof realm.ServiceWorkerGlobalScope === "function" &&
+    realm instanceof realm.ServiceWorkerGlobalScope
+  );
+}
+
+export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   private readonly writes = new Set<Promise<void>>();
 
-  constructor(private readonly db: DbSource) {}
+  constructor(
+    private readonly db: Connection,
+    private readonly mode?: Mode,
+  ) {
+    connectionState(db);
+  }
 
-  record(event: WorkerEvent, attempt: string): void {
+  record(event: Mode extends "worker" ? WorkerEvent : never, attempt: string): void {
     if (!events.includes(event) || typeof attempt !== "string" || !uuid.test(attempt)) return;
     this.enqueue({ at: Date.now(), event, attempt });
   }
 
   /** Local only. Never copy arbitrary data, URLs or exception text into the ring. */
   local(
-    event: Diagnostic["event"],
+    event: DiagnosticEventFor<Mode>,
     details: {
       attempt?: string;
       job?: string;
@@ -128,6 +173,8 @@ export class WorkerDiagnostics {
     const probeEvent = RIME_NOTIFICATION_PROBE && probeEvents.some((allowed) => allowed === event);
     if (
       (!knownEvents.has(event) && !probeEvent) ||
+      !Number.isSafeInteger(at) ||
+      at < 0 ||
       typeof attempt !== "string" ||
       !uuid.test(attempt)
     )
@@ -147,6 +194,11 @@ export class WorkerDiagnostics {
   }
 
   private enqueue(entry: Diagnostic): void {
+    // Inline like `probeEvents` so the default build drops both lists.
+    const pageProbe =
+      RIME_NOTIFICATION_PROBE && pageProbeEvents.some((allowed) => allowed === entry.event);
+    const workerAllowed = this.mode === "worker" && workerRealm();
+    if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe) return;
     const pending = this.write(entry);
     this.writes.add(pending);
     void pending

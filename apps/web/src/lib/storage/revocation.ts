@@ -1,9 +1,24 @@
+// oxlint-disable import/max-dependencies -- the revocation transaction updates shares, registration, logs and both mailbox formats
 import type { RevocationNotice } from "@rime/api-types";
 
 import { assertHex32, sameBytes } from "./bytes.ts";
+import { clearLegacyMailboxIn } from "./approval-mailbox.ts";
+import {
+  currentReservation,
+  reservedDevice,
+  revokedKey,
+  revokedPairKey,
+  sameCurrentDevice,
+  type CurrentDeviceRef,
+} from "./current-device.ts";
 import { onSuccess, write, type DbSource } from "./db.ts";
-import { isDeviceAccountRecord, isShareRecord, row } from "./records.ts";
-import { META_KEYS, STORES, type ShareRecord } from "./schema.ts";
+import { closeJobFencesIn } from "./job-writer.ts";
+import { advanceCurrent, OWNER, parseOwner, RESERVATION } from "./ownership-rows.ts";
+import { isIdentity, pairingKey } from "./pairing.ts";
+import { isShareRecord, row } from "./records.ts";
+import { deleteRegistrationProgress, PROGRESS, progressRow } from "./registration-progress.ts";
+import { readRecoveryReservation, recoveryBrowserKey } from "./recipient-reservation.ts";
+import { STORES, type ShareRecord } from "./schema.ts";
 import { readShare } from "./share-store.ts";
 import { clearSharedMailboxIn } from "./shared-mailbox.ts";
 import { forgetPermissionLogIn } from "./permission-store.ts";
@@ -50,7 +65,7 @@ function deleteVerifiedSlots(
       } catch {
         readable = false;
       }
-      if (found !== undefined && expected !== undefined && sameBytes(found.bytes, expected)) {
+      if (found?.pairId === pair && expected !== undefined && sameBytes(found.bytes, expected)) {
         shares.delete(pair);
         deleted.push(pair);
       } else if (found !== undefined || !readable) {
@@ -113,10 +128,90 @@ function cleanupWorkerState(
   notice: RevocationNotice,
 ): void {
   clearSharedMailboxIn(tx, notice.account_id, notice.device_key);
+  clearLegacyMailboxIn(tx, notice.account_id, notice.device_key);
   forgetPermissionLogIn(
     { db: source, origin, accountId: notice.account_id, deviceKey: notice.device_key },
     tx,
   );
+}
+
+function markRevocation(tx: IDBTransaction, ref: CurrentDeviceRef, notice: RevocationNotice): void {
+  const meta = tx.objectStore(STORES.meta);
+  const marker = revokedKey(ref.origin, ref.key);
+  onSuccess(meta.count(marker), (count) => {
+    if (count !== 0) return;
+    meta.put({ account: notice.account_id, at: notice.revoked_at }, marker);
+    closeJobFencesIn(tx, ref, notice.account_id);
+    onSuccess<unknown>(meta.get(OWNER), (value) => {
+      const owner = parseOwner(value);
+      if (owner?.held === true && owner.origin === ref.origin)
+        meta.put({ ...owner, held: false }, OWNER);
+    });
+    if (reservedDevice(ref)) {
+      meta.delete(RESERVATION);
+      onSuccess<unknown>(meta.get(PROGRESS), (value) => {
+        const progress = progressRow(value);
+        if (progress?.origin === ref.origin && progress.key === ref.key)
+          deleteRegistrationProgress(meta);
+      });
+      readRecoveryReservation(
+        tx,
+        ref.origin,
+        { key: ref.key, revision: ref.revision },
+        currentReservation(ref),
+        (proof) => {
+          if (proof !== null) meta.delete(recoveryBrowserKey(ref.origin));
+        },
+      );
+    }
+    const slot = pairingKey(ref.origin, ref.key);
+    onSuccess<unknown>(meta.get(slot), (pin) => {
+      if (isIdentity(pin) && pin.accountId === notice.account_id) meta.delete(slot);
+    });
+    advanceCurrent(meta, { key: ref.key, revision: ref.revision });
+  });
+  for (const pair of notice.revoked_pairs) {
+    const pairMarker = revokedPairKey(pair);
+    onSuccess(meta.count(pairMarker), (count) => {
+      if (count === 0) meta.put(true, pairMarker);
+    });
+  }
+}
+
+/** A verified device list can confirm individual revoked slots independently of the device. */
+export async function applyRevokedPairs(
+  source: DbSource,
+  ref: CurrentDeviceRef,
+  pairs: readonly string[],
+  verify: VerifySlot,
+): Promise<RevocationOutcome> {
+  if (ref.account === undefined || pairs.length === 0) return NOT_CURRENT;
+  for (const pair of pairs) assertHex32(pair, "revoked pair id");
+  const ids = [...new Set(pairs)];
+  const verified = await verifyCandidates(source, ids, verify);
+  return write<RevocationOutcome>(source, "revocation", NOT_CURRENT, (tx, done) => {
+    sameCurrentDevice(tx, source, ref, () => {
+      const meta = tx.objectStore(STORES.meta);
+      for (const pair of ids) meta.put(true, revokedPairKey(pair));
+      if (reservedDevice(ref)) {
+        const slot = pairingKey(ref.origin, ref.key);
+        onSuccess<unknown>(meta.get(slot), (pin) => {
+          if (!isIdentity(pin) || pin.accountId !== ref.account || !ids.includes(pin.user.pairId))
+            return;
+          meta.delete(slot);
+          onSuccess<unknown>(meta.get(OWNER), (value) => {
+            const owner = parseOwner(value);
+            if (owner?.held === true && owner.origin === ref.origin)
+              meta.put({ ...owner, held: false }, OWNER);
+          });
+          advanceCurrent(meta, { key: ref.key, revision: ref.revision });
+        });
+      }
+      deleteVerifiedSlots(tx.objectStore(STORES.shares), ids, verified, (deleted, kept) => {
+        done({ applied: true, deleted, kept });
+      });
+    });
+  });
 }
 
 /**
@@ -141,43 +236,34 @@ function cleanupWorkerState(
  */
 export async function applyRevocationNotice(
   source: DbSource,
-  pushDeviceKey: string,
+  ref: CurrentDeviceRef,
   notice: RevocationNotice,
   verify: VerifySlot,
-  worker?: { origin: string },
 ): Promise<RevocationOutcome> {
-  const pairs = checkedPairs(pushDeviceKey, notice);
+  const pairs = checkedPairs(ref.key, notice);
+  if (ref.key !== notice.device_key) return NOT_CURRENT;
+  const account = ref.account ?? ref.revokedAccount;
+  if (account === undefined ? !reservedDevice(ref) : account !== notice.account_id)
+    return { applied: false, reason: "notice-mismatch" };
   const verified = await verifyCandidates(source, pairs, verify);
-  return write<RevocationOutcome>(
-    source,
-    worker === undefined ? "revocation" : "worker-revocation",
-    NOT_CURRENT,
-    (tx, done, fail) => {
-      onSuccess(tx.objectStore(STORES.meta).get(META_KEYS.currentDeviceKey), (current) => {
-        if (current !== pushDeviceKey || notice.device_key !== pushDeviceKey) {
-          return;
-        }
-        onSuccess(tx.objectStore(STORES.deviceAccounts).get(pushDeviceKey), (value) => {
+  return write<RevocationOutcome>(source, "revocation", NOT_CURRENT, (tx, done, fail) => {
+    sameCurrentDevice(
+      tx,
+      source,
+      ref,
+      () => {
+        const finish = (deleted: string[], kept: string[]): void => {
           try {
-            const account = row(value, isDeviceAccountRecord, "device account");
-            if (account !== undefined && account.accountId !== notice.account_id) {
-              done({ applied: false, reason: "notice-mismatch" });
-              return;
-            }
-            const finish = (deleted: string[], kept: string[]): void => {
-              try {
-                if (worker !== undefined) cleanupWorkerState(tx, source, worker.origin, notice);
-                done({ applied: true, deleted, kept });
-              } catch (error) {
-                fail(error);
-              }
-            };
-            deleteVerifiedSlots(tx.objectStore(STORES.shares), pairs, verified, finish);
+            markRevocation(tx, ref, notice);
+            cleanupWorkerState(tx, source, ref.origin, notice);
+            done({ applied: true, deleted, kept });
           } catch (error) {
             fail(error);
           }
-        });
-      });
-    },
-  );
+        };
+        deleteVerifiedSlots(tx.objectStore(STORES.shares), pairs, verified, finish);
+      },
+      true,
+    );
+  });
 }

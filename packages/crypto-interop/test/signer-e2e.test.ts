@@ -2,7 +2,7 @@
 // oxlint-disable vitest/no-conditional-in-test -- fault injection callbacks select a device and HTTP step
 import { setTimeout as delay } from "node:timers/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
-import { afterAll, beforeAll, describe, expect, test } from "vite-plus/test";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vite-plus/test";
 import { BunkerSigner, createNostrConnectURI, parseBunkerInput } from "nostr-tools/nip46";
 import { SimplePool, type SubscribeManyParams } from "nostr-tools/pool";
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
@@ -40,7 +40,11 @@ import {
   type SignerOptions,
 } from "../../../apps/web/src/lib/signer/index.ts";
 import type { Permissions } from "../../../apps/web/src/lib/policy/index.ts";
-import { loadPairingIdentity } from "../../../apps/web/src/lib/storage/index.ts";
+import {
+  ApprovalMailbox,
+  loadPairingIdentity,
+  withJobWriter,
+} from "../../../apps/web/src/lib/storage/index.ts";
 import { openPermissionLog } from "../../../apps/web/src/lib/sync/index.ts";
 import {
   createKit,
@@ -48,6 +52,20 @@ import {
   recover,
 } from "../../../apps/web/src/lib/sync/recovery.integration-support.ts";
 import { e2eEnabled, launchSignerFixture, rustClient } from "./signer-fixture.ts";
+import { ServerClock } from "../../../apps/web/src/lib/worker/clock.ts";
+import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
+import { SharedLocks } from "../../../apps/web/src/lib/worker/handoff-e2e-locks.ts";
+import { openWorkerSession } from "../../../apps/web/src/lib/worker/session.ts";
+import {
+  runtime,
+  syncClock,
+  useWorkerConnection,
+} from "../../../apps/web/src/lib/worker/session-runtime.ts";
+import type { WorkerEvent } from "../../../apps/web/src/lib/worker/diagnostics.ts";
+
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
 
 const permissions: Permissions = {
   methods: [
@@ -237,6 +255,100 @@ function sendNip46(
     ),
   );
 }
+
+test.skipIf(!e2eEnabled)(
+  "production legacy session completes a relay request through the approval mailbox",
+  async () => {
+    const fixture = await launchSignerFixture();
+    const { server } = fixture;
+    const trusted = getCACertificates("default");
+    setDefaultCACertificates([...trusted, fixture.ca]);
+    const pool = new SimplePool({ enablePing: false });
+    const device = await owner(server, 0);
+    try {
+      await rotate(device.log, await rotationVersion(device.log, device.key.publicKey));
+      const issued = await device.log.issueBunkerSecret(await current(device.log));
+      if (issued.result !== "appended") throw new Error("Missing bunker secret");
+      const api = server.signed(device.key);
+      const { signer_key: signerKey } = await devices(api);
+      const mailbox = new ApprovalMailbox(device.db, server.publicOrigin);
+      const clock = new ServerClock();
+      const locks = new SharedLocks();
+      useWorkerConnection(device.db);
+      expect((await runtime(server.address)).protocol).toBe(1);
+      const failures: unknown[] = [];
+      const open = openWorkerSession(server.address, clock);
+      const worker = new PushHandler({
+        open,
+        locks,
+        notifier: { show: () => Promise.resolve(), close: () => Promise.resolve() },
+        now: () => clock.now(),
+        syncClock: syncClock(server.address, clock),
+        approvalMailbox: mailbox,
+        approvalChannel: { postMessage() {} },
+        accountChannel: { postMessage() {} },
+        report: (_, error) => {
+          failures.push(error);
+        },
+      });
+      const delivered = Promise.withResolvers<{ jobId: string; processed: Promise<void> }>();
+      await fixture.push.subscribe(api, (message) => {
+        if (!isPush(message) || message.type !== "job") return Promise.resolve();
+        const processed = worker.handle(message);
+        delivered.resolve({ jobId: message.job_id, processed });
+        return processed;
+      });
+      await delay(1100);
+      await sendNip46(pool, fixture.builtin, generateSecretKey(), signerKey, {
+        id: "production-legacy-connect",
+        method: "connect",
+        params: [signerKey, issued.secret],
+      });
+      const { jobId, processed } = await delivered.promise;
+      const ids = { accountId: device.account, jobId };
+      const ticket = await mailbox.get(ids);
+      await expect
+        .poll(() => mailbox.read(ids, ticket), { timeout: 8000 })
+        .toMatchObject({ type: "approval.pending" });
+      const pending = await mailbox.read(ids, ticket);
+      if (pending?.type !== "approval.pending") throw new Error("Missing pending approval");
+      await mailbox.decide({
+        type: "approval.decide",
+        ...ids,
+        attempt: pending.attempt,
+        approval: { kind: "allow", permissions },
+      });
+      await processed;
+      expect(failures).toEqual([]);
+      expect(await api.request("GET", `/v1/jobs/${jobId}/outcome`)).toMatchObject({
+        state: "completed",
+      });
+
+      const observed: WorkerEvent[] = [];
+      await withJobWriter(locks, jobId, jobId, async (writer) => {
+        if (writer === null) throw new Error("Missing test job writer");
+        const session = await open({
+          approve: approveAll,
+          signal: new AbortController().signal,
+          releaseSignal: AbortSignal.abort(),
+          writer,
+          trace: (event) => {
+            observed.push(event);
+          },
+        });
+        session?.close();
+        expect(session).toBeNull();
+      });
+      expect(observed).toEqual(["session-current-rejected"]);
+    } finally {
+      pool.destroy();
+      dispose(device);
+      await server.close();
+      setDefaultCACertificates(trusted);
+    }
+  },
+  30_000,
+);
 
 class ReadyPool extends SimplePool {
   ready = Promise.withResolvers<void>();

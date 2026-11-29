@@ -11,9 +11,15 @@ import type { PermissionSnapshot } from "../sync/types.ts";
 import { approvalKey } from "../sync/shared-state.ts";
 import { openOutcome } from "../sync/reconcile.ts";
 import { isRecord } from "../api/error.ts";
-import { confirmUrl, jobLockName } from "../ui/confirm-contract.ts";
+import { confirmUrl } from "../ui/confirm-contract.ts";
 import { notify, type StageNotifier } from "../signer/stage.ts";
-import type { DbSource } from "../storage/index.ts";
+import {
+  fenceJob,
+  withJobWriter,
+  type CurrentDeviceRef,
+  type DbSource,
+  type JobWriter,
+} from "../storage/index.ts";
 import type { WorkerDeps } from "./handler-types.ts";
 import {
   jobNotice,
@@ -59,14 +65,20 @@ export interface SharedSession {
   device: string;
   jobs: Jobs;
   log: PermissionLog;
+  /** Observed with the pairing identity that opened `log`; a later job fence must use the same reference. */
+  current?: CurrentDeviceRef;
+  writer?: JobWriter;
   run: Signer["handleShared"];
   close(): void;
 }
+
+export const jobFenceRejected = new Error("job_fence_rejected");
 
 type OpenShared = (
   signal: AbortSignal,
   releaseSignal: AbortSignal,
   release: () => void,
+  writer?: JobWriter,
 ) => Promise<SharedSession | null>;
 
 interface SharedWorkerOptions {
@@ -75,6 +87,8 @@ interface SharedWorkerOptions {
   locks: WorkerDeps["locks"];
   notifier: NotificationCleanup;
   syncClock: WorkerDeps["syncClock"];
+  origin?: string;
+  now?: () => number;
   changed(account: string, job: string, signal: AbortSignal): Promise<void>;
   confirming?(account: string, job: string): Promise<boolean>;
   report?: WorkerDeps["report"];
@@ -177,10 +191,11 @@ export class SharedWorker {
             (signal) => this.recordReplacement(ids, shown, instance, signal),
             (event) => this.options.diagnostic?.(event, job, attempt),
           )
-        : false;
+        : "unneeded";
     if (delivery.shown !== undefined || Date.now() >= delivery.until) return;
     if (
       replaced === null ||
+      replaced === "blocked" ||
       (await this.clearForDisplay(shown, tag, job, { instance, protectExisting: true })) !== true
     ) {
       await this.showCommon(job, delivery);
@@ -193,12 +208,13 @@ export class SharedWorker {
       return;
     }
     // A terminal projection can invalidate the record while the OS displays the replacement.
-    const cleanup = replaced
-      ? this.withNotificationStorage(
-          async (signal) =>
-            (await this.notifications.replacementFor(ids, signal))?.instance === instance,
-        ).then((stillCurrent) => (stillCurrent === false ? reserve() : undefined))
-      : reserve();
+    const cleanup =
+      replaced === "recorded"
+        ? this.withNotificationStorage(
+            async (signal) =>
+              (await this.notifications.replacementFor(ids, signal))?.instance === instance,
+          ).then((stillCurrent) => (stillCurrent === false ? reserve() : undefined))
+        : reserve();
     keepAlive?.(cleanup);
   }
 
@@ -370,7 +386,7 @@ export class SharedWorker {
     shown: Awaited<ReturnType<NotificationCleanup["current"]>>,
     instance: string,
     signal: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<"unneeded" | "blocked" | "recorded"> {
     const previous = await this.notifications.replacementFor(ids, signal);
     const stamps = shown
       .map((notice) => notificationStamp(notice))
@@ -389,11 +405,20 @@ export class SharedWorker {
         ? { original: previous.original, fence: previous.fence, previous: stamp.instance }
         : undefined;
     const entry = observed ?? carried;
-    if (entry === undefined) return false;
+    if (entry === undefined) return "unneeded";
+    if (this.options.origin === undefined) return "blocked";
+    const journal = await this.notifications.observeReplacement(ids, this.options.origin, signal);
+    if (journal === undefined) return "blocked";
     // Keep the active notice until the replacement is durably recorded.
     signal.throwIfAborted();
-    await this.notifications.replace(ids, { ...entry, instance }, signal);
-    return true;
+    const saved = await this.notifications.replace(
+      ids,
+      { ...entry, instance },
+      signal,
+      journal,
+      this.options.now,
+    );
+    return saved ? "recorded" : "blocked";
   }
 
   private replacementFor(ids: { account: string; job: string }, signal?: AbortSignal) {
@@ -543,26 +568,31 @@ export class SharedWorker {
           await new Promise<void>((resolve) => {
             setTimeout(resolve, PUSH_LOCK_DELAY_MS);
           });
-        const acquired = await this.options.locks.request(
-          jobLockName(account, job),
-          { ifAvailable: true },
-          async (lock) => {
-            if (lock === null) return false;
-            await this.bounded(async (session, signal) => {
-              if (session.account !== account) return;
-              const outcome = await session.jobs.outcome(job);
-              signal.throwIfAborted();
-              await this.process(session, outcome, signal, delivery);
-            });
-            return true;
-          },
-        );
+        const acquired = await withJobWriter(this.options.locks, account, job, async (writer) => {
+          if (writer === null) return false;
+          await this.bounded(async (session, signal) => {
+            if (session.account !== account) return;
+            if (session.writer === undefined) {
+              const ref = session.current;
+              if (ref === undefined || !(await fenceJob(this.options.db, writer, ref, signal)))
+                throw jobFenceRejected;
+              session.writer = writer;
+            }
+            const outcome = await session.jobs.outcome(job);
+            signal.throwIfAborted();
+            await this.process(session, outcome, signal, delivery);
+          }, writer);
+          return true;
+        });
         if (acquired) return;
       }
       // oxlint-enable eslint/no-await-in-loop
     } catch (error) {
-      this.options.diagnostic?.("job-failed", job);
-      this.options.report?.("approval.job", error);
+      if (error === jobFenceRejected) this.options.diagnostic?.("job-fence-rejected", job);
+      else {
+        this.options.diagnostic?.("job-failed", job);
+        this.options.report?.("approval.job", error);
+      }
     }
   }
 
@@ -606,7 +636,7 @@ export class SharedWorker {
       return;
     }
     const key = approvalKey(pending.record);
-    const row = await this.mailbox.read({ account, device, job }, signal);
+    const row = await this.mailbox.readForJob({ account, device, job }, session.writer, signal);
     const select = (from: PermissionSnapshot) =>
       sharedChoice(
         from,
@@ -803,6 +833,7 @@ export class SharedWorker {
       acceptedBy,
       signal,
       session.jobs.api.origin,
+      session.writer,
     );
     if (changed) {
       this.options.diagnostic?.(
@@ -827,7 +858,7 @@ export class SharedWorker {
   ): Promise<void> {
     const { account, device, jobs } = session;
     const job = outcome.job_id;
-    const row = await this.mailbox.read({ account, device, job }, signal);
+    const row = await this.mailbox.readForJob({ account, device, job }, session.writer, signal);
     if (row === undefined || row.phase !== "ready" || row.fence !== outcome.approval?.fence) return;
     const { deadline, fence } = row;
     const settings = await notificationSettings(this.options.db, signal);
@@ -873,6 +904,8 @@ export class SharedWorker {
       }
       const sameFence = shown.filter((notice) => notificationStamp(notice)?.fence === fence);
       const alreadyVisible = this.preferredNotice(sameFence, true);
+      let shownInstance =
+        alreadyVisible === undefined ? undefined : notificationStamp(alreadyVisible)?.instance;
       let verified = true;
       // If the OS kept the original, keep that approval and only retire the generic copy.
       if (alreadyVisible !== undefined)
@@ -902,12 +935,14 @@ export class SharedWorker {
           return;
         signal.throwIfAborted();
         if (deadline <= jobs.api.now()) return expire();
-        if (!(await this.showVerifiedApproval(row, settings.details, signal, delivery))) return;
+        shownInstance = await this.showVerifiedApproval(row, settings.details, signal, delivery);
+        if (shownInstance === undefined) return;
       }
       signal.throwIfAborted();
       if (replaced?.instance !== undefined)
         await this.notifications.forgetReplacement(ids, replaced.instance, signal);
-      if (row.approvalNotified !== true) await this.mailbox.markApprovalNotified(row, signal);
+      if (shownInstance !== undefined && row.notificationInstance !== shownInstance)
+        await this.mailbox.markApprovalNotified(row, signal, session.writer, shownInstance);
       if (delivery !== undefined)
         await this.showCommon(
           job,
@@ -922,25 +957,18 @@ export class SharedWorker {
     details: boolean,
     signal: AbortSignal,
     delivery?: Delivery,
-  ): Promise<boolean> {
+  ): Promise<string | undefined> {
     const spec = jobNotice(account, job, deadline, true);
     spec.options.body = sharedNoticeBody(details, false, client, display);
     spec.options.renotify = false;
     spec.options.data = { url: confirmUrl(account, job, deadline), approvalFence: fence };
+    const instance = this.finalInstance(delivery);
     if (
-      !(await this.showJob(
-        spec,
-        jobTag(account, job),
-        job,
-        "approval",
-        this.finalInstance(delivery),
-        signal,
-        delivery,
-      ))
+      !(await this.showJob(spec, jobTag(account, job), job, "approval", instance, signal, delivery))
     )
-      return false;
+      return undefined;
     notify(this.options, "approval_requested", job);
-    return true;
+    return instance;
   }
 
   private async showJob(
@@ -1011,6 +1039,7 @@ export class SharedWorker {
 
   private async bounded<T>(
     action: (session: SharedSession, signal: AbortSignal) => Promise<T>,
+    writer?: JobWriter,
   ): Promise<T | undefined> {
     const tenure = new Tenure(2000);
     const controller = new AbortController();
@@ -1025,6 +1054,7 @@ export class SharedWorker {
         controller.signal,
         tenure.releaseSignal,
         tenure.startRelease,
+        writer,
       );
       if (session === null) return null;
       try {

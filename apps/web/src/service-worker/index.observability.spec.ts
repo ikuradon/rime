@@ -30,6 +30,7 @@ vi.mock("../lib/worker/shared-session.ts", () => ({
   },
 }));
 vi.mock("../lib/worker/session-runtime.ts", () => ({
+  useWorkerConnection: () => {},
   syncClock: () => () => Promise.resolve(true),
 }));
 

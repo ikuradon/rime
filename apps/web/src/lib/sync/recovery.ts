@@ -177,6 +177,12 @@ function verifyGrant({ wasm, key, api, accountId }: Reader, row: LocalLog, bytes
   }
 }
 
-export function scope({ api, db, accountId, key }: PermissionLogOptions) {
-  return { origin: api.origin, db, accountId, deviceKey: key.publicKey };
+export function scope({ api, db, accountId, key, current }: PermissionLogOptions) {
+  return {
+    origin: api.origin,
+    db,
+    accountId,
+    deviceKey: key.publicKey,
+    ...(current === undefined ? {} : { current }),
+  };
 }

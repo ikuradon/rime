@@ -8,7 +8,7 @@ import type { ApiClient } from "../api/index.ts";
 import { readShare } from "../storage/share-store.ts";
 import { STORES } from "../storage/schema.ts";
 import { rawCommit, rawDb, bytes, freshFactory, hex, tab } from "../storage/test-support.ts";
-import type { PairingIdentity } from "../storage/index.ts";
+import { observeCurrentDevice, type PairingIdentity } from "../storage/index.ts";
 import { handleRevoked, type RevokedEnv } from "./revoked.ts";
 
 const key = hex(0x11);
@@ -42,11 +42,14 @@ async function env(notice: Partial<RevocationNotice> = {}) {
     }),
   );
   const opened: { purpose: string; groupKey: string; copy: Uint8Array }[] = [];
+  const current = await observeCurrentDevice(db, "https://rime.example", { key, account });
+  if (current === undefined) throw new Error("missing fixture device");
   const value: RevokedEnv = {
     db,
     origin: "https://rime.example",
     deviceKey: key,
     identity,
+    current,
     api: { origin: "https://rime.example", request } as unknown as ApiClient,
     wasm: {
       DeviceShare: {

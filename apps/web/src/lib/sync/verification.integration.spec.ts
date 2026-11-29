@@ -14,7 +14,7 @@ import {
   requestUrl,
   type DeviceServer,
 } from "../account/integration-support.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, seedDevice, seedAccount, tab } from "../storage/test-support.ts";
 import {
   append,
   current,
@@ -121,6 +121,8 @@ test.skipIf(!available)(
 
       await rejectTampered(d1, written.seq, changed);
       const cleanStorage = tab(freshFactory());
+      await seedDevice(cleanStorage, d1.key.publicKey, d1.key.export());
+      await seedAccount(cleanStorage, d1.key.publicKey, d1.account);
       expect((await current(d1.reopen(undefined, cleanStorage), written.seq)).head.seq).toBe(
         written.seq,
       );
@@ -141,6 +143,8 @@ test.skipIf(!available)(
   async () => {
     const d1 = await owner(server, 1);
     const storage = tab(freshFactory());
+    await seedDevice(storage, d1.key.publicKey, d1.key.export());
+    await seedAccount(storage, d1.key.publicKey, d1.account);
     try {
       const head = await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
       const api = server.signed(d1.key);
@@ -207,6 +211,8 @@ async function rejectTampered(
   }));
   await Promise.all(
     trials.map(async ({ mode, requested, storage }) => {
+      await seedDevice(storage, d1.key.publicKey, d1.key.export());
+      await seedAccount(storage, d1.key.publicKey, d1.account);
       const log = d1.reopen(
         tamper(mode, requested, mode === "matching-server-root" ? changed : undefined),
         storage,

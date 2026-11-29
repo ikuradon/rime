@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { assert, expect, test } from "vite-plus/test";
 import type { EpochPart, SyncKeyWrap, SyncRecords } from "@rime/api-types";
 import { ApiClient } from "../api/index.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, seedDevice, seedAccount, tab } from "../storage/test-support.ts";
 import { present } from "../storage/wasm-support.ts";
 import { openPermissionLog } from "./index.ts";
 import { initSyncWasm } from "./signed-record-support.ts";
@@ -97,6 +97,8 @@ test.skipIf(!present).each(corruptions)(
     const origin = "https://checkpoint-vector.example";
     const accountId = vector.accountId;
     const anchor = Buffer.from(vector.anchor, "hex");
+    await seedDevice(db, key.publicKey, key.export());
+    await seedAccount(db, key.publicKey, accountId);
     const log = (published: Published) =>
       openPermissionLog({
         wasm,

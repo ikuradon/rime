@@ -42,7 +42,7 @@ export function transact<T>(
   });
 }
 
-const revocationStores = [STORES.meta, STORES.deviceAccounts, STORES.shares] as const;
+const currentScope = [STORES.meta, STORES.deviceAccounts, STORES.deviceKeys] as const;
 const storesByOperation = {
   "device-key": [STORES.deviceKeys, STORES.meta],
   "device-account": [STORES.deviceKeys, STORES.deviceAccounts],
@@ -50,19 +50,19 @@ const storesByOperation = {
   "registration-progress": [STORES.meta],
   "registration-cancel": [STORES.meta, STORES.deviceKeys, STORES.deviceAccounts, STORES.ops],
   enrollment: [STORES.enrollments],
-  "known-share": [STORES.knownShares],
+  "known-share": [...currentScope, STORES.knownShares, STORES.permissionLog],
   "registration-known-share": [STORES.knownShares],
   operation: [STORES.ops],
   pairing: [STORES.meta],
   "recovery-state": [STORES.meta],
   share: [STORES.shares],
   quarantine: [STORES.shares, STORES.quarantine],
-  revocation: revocationStores,
-  "worker-revocation": [...revocationStores, STORES.permissionLog, STORES.approvalMailbox],
-  "permission-log": [STORES.permissionLog],
+  revocation: [...currentScope, STORES.shares, STORES.permissionLog, STORES.approvalMailbox],
+  "permission-log": [...currentScope, STORES.permissionLog],
+  "job-fence": [...currentScope, STORES.permissionLog],
   "recovery-log": [STORES.permissionLog],
   approval: [STORES.approvalMailbox],
-  "approval-with-revocation-check": [STORES.approvalMailbox, STORES.permissionLog],
+  "approval-with-revocation-check": [...currentScope, STORES.approvalMailbox, STORES.permissionLog],
   diagnostics: [STORES.workerDiagnostics],
 } as const satisfies Record<string, readonly StoreName[]>;
 

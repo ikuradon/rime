@@ -11,7 +11,7 @@ export {
   type StoredDeviceKey,
 } from "./device-keys.ts";
 export { deleteEnrollment, loadEnrollment, saveEnrollmentContribution } from "./enrollments.ts";
-export { appendKnownShare, listKnownShares } from "./known-shares.ts";
+export { appendKnownShare, listKnownShares, recordKnownShares } from "./known-shares.ts";
 export { completeOp, listOps, loadOp, saveOp } from "./ops.ts";
 export {
   clearPairingIdentity,
@@ -21,7 +21,19 @@ export {
   type PairingIdentity,
 } from "./pairing.ts";
 export { requestPersistentStorage, type PersistentStorage } from "./persist.ts";
-export { applyRevocationNotice, type RevocationOutcome, type VerifySlot } from "./revocation.ts";
+export {
+  applyRevocationNotice,
+  applyRevokedPairs,
+  type RevocationOutcome,
+  type VerifySlot,
+} from "./revocation.ts";
+export {
+  observeCurrentDevice,
+  observeCurrentPairing,
+  isCurrentDeviceRevoked,
+  type CurrentDeviceRef,
+} from "./current-device.ts";
+export { withJobWriter, fenceJob, type JobWriter } from "./job-writer.ts";
 export { DB_NAME, SCHEMA_VERSION, STORES } from "./schema.ts";
 export type {
   DeviceAccountRecord,
@@ -49,7 +61,6 @@ export {
   type Candidate,
   type CandidateLog,
   type PermissionLogScope,
-  forgetPermissionLog,
   LogStore,
 } from "./permission-store.ts";
 export { reserveLocalSignature } from "./auto-sign.ts";
@@ -76,6 +87,7 @@ export {
 export {
   type WorkerEvent,
   type LocalEvent,
+  type DiagnosticEventFor,
   type Diagnostic,
   DIAGNOSTIC_LIMIT,
   WorkerDiagnostics,

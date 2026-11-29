@@ -1,4 +1,5 @@
 import { assertBytes, assertHex32, copyBytes, sameBytes } from "./bytes.ts";
+import { revokedPairKey } from "./current-device.ts";
 import { commit, onSuccess, transact, write, type DbSource } from "./db.ts";
 import { isQuarantineRecord, isShareRecord, row } from "./records.ts";
 import {
@@ -65,19 +66,25 @@ export async function writeShare(
   const own = copyBytes(bytes);
   await commit(source, "share", (tx, fail) => {
     const store = tx.objectStore(STORES.shares);
-    onSuccess(store.get(pairIdHex), (value) => {
-      try {
-        const existing = row(value, isShareRecord, "share");
-        if (existing === undefined) {
-          const record: ShareRecord = { pairId: pairIdHex, bytes: own, writtenAt: Date.now() };
-          store.put(record, pairIdHex);
-        } else if (!sameBytes(existing.bytes, own)) {
-          fail(new ShareSlotOccupiedError());
-        }
-        // Same bytes: an idempotent retry; the commit still has to happen.
-      } catch (error) {
-        fail(error);
+    onSuccess(tx.objectStore(STORES.meta).count(revokedPairKey(pairIdHex)), (count) => {
+      if (count !== 0) {
+        fail(new Error("share pair revoked"));
+        return;
       }
+      onSuccess(store.get(pairIdHex), (value) => {
+        try {
+          const existing = row(value, isShareRecord, "share");
+          if (existing === undefined) {
+            const record: ShareRecord = { pairId: pairIdHex, bytes: own, writtenAt: Date.now() };
+            store.put(record, pairIdHex);
+          } else if (!sameBytes(existing.bytes, own)) {
+            fail(new ShareSlotOccupiedError());
+          }
+          // Same bytes: an idempotent retry; the commit still has to happen.
+        } catch (error) {
+          fail(error);
+        }
+      });
     });
   });
 }

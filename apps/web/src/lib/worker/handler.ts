@@ -1,7 +1,7 @@
+// oxlint-disable import/max-dependencies -- the push handler ties notification and processing to the lock
 /* oxlint-disable eslint/max-lines -- Keep the push lifecycle and lock ownership in one class. */
 import type { PushMessage } from "@rime/api-types";
 import {
-  jobLockName,
   type AccountMessage,
   type Approval,
   type ApprovalRequest,
@@ -14,6 +14,7 @@ import { parsePushMessage, type OperationalPush } from "./payload.ts";
 import { Tenure } from "./tenure.ts";
 import { MAILBOX_IO_MS } from "./approval-mailbox.ts";
 import type { WorkerEvent } from "./diagnostics.ts";
+import { withJobWriter, type JobWriter } from "../storage/index.ts";
 
 export type { Notifier, SessionHooks, WorkerDeps, WorkerSession } from "./handler-types.ts";
 
@@ -128,12 +129,15 @@ export class PushHandler {
     this.active.set(id, notices);
     let outcome: JobEnding | null;
     try {
-      outcome = await this.deps.locks.request(
-        jobLockName(accountId, jobId),
-        { ifAvailable: true },
+      outcome = await withJobWriter(
+        this.deps.locks,
+        accountId,
+        jobId,
         // ロックが取れない: 同じジョブを SW の別の試行が処理している。何もしない。
-        (lock) =>
-          lock === null ? Promise.resolve(null) : this.locked(message, trusted, attempt, trace),
+        (writer) =>
+          writer === null
+            ? Promise.resolve(null)
+            : this.locked(message, trusted, attempt, trace, writer),
       );
     } finally {
       this.active.delete(id);
@@ -150,13 +154,14 @@ export class PushHandler {
     trusted: boolean,
     attempt: string,
     trace: (event: WorkerEvent) => void,
+    writer: JobWriter,
   ): Promise<JobEnding> {
     const { account_id: accountId, job_id: jobId } = message;
     const tenure = new Tenure(this.deps.approvalMailbox === undefined ? 0 : MAILBOX_IO_MS);
-    const token = this.hub.begin(accountId, jobId, attempt, tenure.mailboxSignal);
+    const token = this.hub.begin(accountId, jobId, attempt, tenure.mailboxSignal, writer);
     let result: JobEnding = "released";
     try {
-      result = await this.process(message, trusted, token, trace, tenure);
+      result = await this.process(message, trusted, token, trace, tenure, writer);
     } catch (error) {
       this.deps.report?.("job", error);
     } finally {
@@ -184,6 +189,7 @@ export class PushHandler {
     token: symbol,
     trace: (event: WorkerEvent) => void,
     tenure: Tenure,
+    writer: JobWriter,
   ): Promise<JobEnding> {
     const controller = new AbortController();
     const cut = Promise.withResolvers<Ending>();
@@ -211,6 +217,7 @@ export class PushHandler {
         releaseSignal: tenure.releaseSignal,
         onRelease: tenure.startRelease,
         trace,
+        writer,
       },
       (until) => {
         // 署名器の ask の期限がジョブの締め切りより早いときは、SW の待ちの終わり（released）。
@@ -251,6 +258,7 @@ export class PushHandler {
       releaseSignal: AbortSignal;
       onRelease: () => void;
       trace: (event: WorkerEvent) => void;
+      writer: JobWriter;
     },
     tighten: (until: number) => void,
   ): Promise<JobEnding> {
@@ -269,6 +277,7 @@ export class PushHandler {
         releaseSignal: gate.releaseSignal,
         onRelease: gate.onRelease,
         jobId: message.job_id,
+        writer: gate.writer,
         trace: gate.trace,
       });
       if (session === null) return "released";
@@ -335,6 +344,8 @@ export class PushHandler {
   ): Promise<boolean> {
     let session: WorkerSession | null = null;
     try {
+      if (message.type === "revoked" && this.deps.revokeCurrent !== undefined)
+        return await this.deps.revokeCurrent(message);
       session = await this.deps.open({
         approve: () => Promise.reject(new Error("no approval for this push")),
         signal: AbortSignal.timeout(25_000),

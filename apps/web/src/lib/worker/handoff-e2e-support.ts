@@ -169,10 +169,13 @@ export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptio
   };
   const swSigner = signerOn(server, sw, swOptions);
   const makeHandler = (): PushHandler => {
+    const mailbox = swOptions.mailbox?.();
     const made = new PushHandler({
-      open: (hooks) => {
+      open: async (hooks) => {
+        if (mailbox !== undefined && hooks.writer !== undefined)
+          await mailbox.bindJob(hooks.writer, accountId, hooks.signal);
         let held = false;
-        return Promise.resolve<WorkerSession>({
+        const session: WorkerSession = {
           handlePush: async () => {
             const result = await swSigner(hooks.approve, hooks.signal);
             held = result === "held";
@@ -186,7 +189,8 @@ export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptio
           applyRevoked: () => Promise.resolve("ignored"),
           refreshDevices: () => Promise.resolve(),
           close: () => {},
-        });
+        };
+        return session;
       },
       notifier: {
         show: (spec) => {
@@ -201,7 +205,7 @@ export function rig(sw: "auto" | { askDeadline: number }, swOptions: SignerOptio
         },
       },
       approvalChannel: channel.sw,
-      ...(swOptions.mailbox === undefined ? {} : { approvalMailbox: swOptions.mailbox() }),
+      ...(mailbox === undefined ? {} : { approvalMailbox: mailbox }),
       accountChannel: { postMessage: () => {} },
       locks,
       now: () => clock.now,

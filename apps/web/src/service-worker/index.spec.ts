@@ -34,13 +34,17 @@ let permission = true;
 let windows: string[] = [];
 let opener: () => Promise<unknown> = () => Promise.resolve(null);
 const openShared = vi.fn<() => Promise<null>>(() => Promise.resolve(null));
+const revoke = vi.fn<() => Promise<boolean>>(() => Promise.resolve(false));
 
 vi.mock("../lib/worker/session.ts", () => ({
   openWorkerSession: () => () => opener(),
 }));
 vi.mock("../lib/worker/session-runtime.ts", () => ({
+  useWorkerConnection: () => {},
+  runtime: () => Promise.resolve({}),
   syncClock: () => () => Promise.resolve(true),
 }));
+vi.mock("../lib/worker/revoked.ts", () => ({ revokeCurrent: () => revoke() }));
 vi.mock("../lib/worker/shared-session.ts", () => ({
   openSharedSession: () => openShared,
 }));
@@ -62,6 +66,10 @@ class FakeChannel {
 let removed: Record<string, unknown> = {};
 
 function install(): void {
+  const scope = Object.defineProperty(function SimulatedServiceWorker() {}, Symbol.hasInstance, {
+    value: (target: unknown) => target === globalThis,
+  });
+  vi.stubGlobal("ServiceWorkerGlobalScope", scope);
   const cached = new Map<string, Response>();
   vi.stubGlobal("indexedDB", freshFactory());
   vi.stubGlobal("BroadcastChannel", FakeChannel);
@@ -382,14 +390,13 @@ describe("service worker wiring", () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       vi.resetModules();
       await import("./index.ts");
-      const applyRevoked = vi.fn<() => Promise<"handled">>(() => Promise.resolve("handled"));
-      opener = () => Promise.resolve({ applyRevoked, close() {} });
+      revoke.mockResolvedValueOnce(true);
       const close = vi.fn<() => void>();
       getNotifications.mockResolvedValueOnce([{ tag: jobTag(accountId, jobId), close }]);
       await Promise.all(
         dispatch("push", pushEvent({ type: "revoked", account_id: accountId, device_key: jobId })),
       );
-      expect(applyRevoked).toHaveBeenCalledOnce();
+      expect(revoke).toHaveBeenCalledOnce();
       expect(channels.get("rime-account")?.posted).toEqual([{ type: "revoked" }]);
       expect(getNotifications).toHaveBeenCalledTimes(queries);
       expect(close).toHaveBeenCalledTimes(closed);
