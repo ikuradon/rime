@@ -153,8 +153,9 @@ test.describe("R1c の着地とハッシュ", () => {
   }) => {
     await page.goto("/ui-harness/other");
     await page.goto(`/?sheet=connect#approve&${confirmQuery}`);
-    // 確認ページへは移らず、ハッシュは消える。試験用のビルドではホームにもシートの制御があり、ホームの表に無い
-    // `sheet=connect` は 3.3 のとおり置き換えで外れる（S3 でホームに接続のシートが入るまで）。
+    // 確認ページへは移らず、ハッシュは消える。ホームの接続のシート（S3 から）は、アカウントが `ready` でない
+    // （この試験は作り物の起動を使わず、未登録）ので、3.3 のとおり置き換えで外れる。`ready` のときは
+    // sheet-connect-entry.spec.ts で見る。
     await expect(page).toHaveURL(/\/$/u);
     await expect(page.getByText("この画面は開けませんでした。")).toBeVisible();
     await page.waitForTimeout(300);

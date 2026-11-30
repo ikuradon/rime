@@ -8,6 +8,8 @@ export interface HarnessApp {
   bootMs?: number;
   hold?: boolean;
   kits?: number;
+  /** 接続のシートの処理を作り物にする（`routes/ui-harness/harness-connect.ts`）。 */
+  connect?: { shared?: boolean };
 }
 
 /** この窓の文書（再読み込みの後も）を、作り物の起動で始める。`page.goto` より前に呼ぶ。 */
@@ -31,6 +33,28 @@ export async function harnessCall(page: Page, name: "revoke" | "recordDiagnostic
     const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => unknown>;
     await hooks[hook]?.();
   }, name);
+}
+
+/** 作り物の接続の送信を終える（`harness-connect.ts`）。 */
+export async function finishConnect(
+  page: Page,
+  kind: "completed" | "released" | "needs_input" | "unknown",
+): Promise<void> {
+  await page.evaluate((value) => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<
+      string,
+      (kind: string) => void
+    >;
+    hooks["finishConnect"]?.(value);
+  }, kind);
+}
+
+/** 作り物の接続の送信を始めた回数。 */
+export function connectCalls(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => number>;
+    return hooks["connectCalls"]?.() ?? 0;
+  });
 }
 
 export function dialog(page: Page, name: string): Locator {

@@ -69,9 +69,9 @@ test("home (card layout): state hero, counts, notification and connect cards", (
   ).toEqual(["1現役のブラウザ", "1復旧キット"]);
   expect(screen.queryByText("復旧キットがまだありません")).toBeNull();
   expect(screen.getByRole("heading", { name: "通知" })).toBeTruthy();
-  expect(screen.getByRole("link", { name: "アプリをつなぐ" }).getAttribute("href")).toBe(
-    "/connect",
-  );
+  // 接続はシート（`/?sheet=connect`。docs/ui-sheets.md 1 章）。古い `/connect` へのリンクは出さない。
+  expect(screen.getByRole("button", { name: "アプリをつなぐ" })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "アプリをつなぐ" })).toBeNull();
   expect(screen.getByRole("link", { name: "つないだアプリを見る" }).getAttribute("href")).toBe(
     "/clients",
   );
