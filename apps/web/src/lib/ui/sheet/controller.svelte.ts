@@ -81,10 +81,7 @@ export interface SheetControllerOptions {
 export const STAGE_CHANGED = "状態が変わりました。もう一度選んでください。";
 export const CANNOT_OPEN = "この画面は開けませんでした。";
 const BACK_TIMEOUT_MS = 1000;
-/**
- * 遷移が始まってから、それが進行中とみなす長さ。文書を離れる遷移（`beforeunload` の後）は、ページから終わりが
- * 見えないため。アプリの中の遷移は終わりが見えるが、終わりが来ないときの上限。
- */
+/** アプリの中の遷移を進行中とみなす上限（終わり〔`complete`〕が来ないとき）。 */
 const NAVIGATION_WINDOW_MS = 10_000;
 
 declare const RIME_NOTIFICATION_PROBE: boolean;
@@ -129,8 +126,12 @@ export class SheetController {
   #confirmed = false;
   #release: (() => void) | undefined;
   #destroyed = false;
-  /** 文書を離れる遷移（R1c の SW の navigate・`location.assign` など）が始まった時刻。 */
-  #leavingAt = Number.NEGATIVE_INFINITY;
+  /**
+   * 文書を離れる遷移（R1c の SW の navigate・`location.assign` など。`beforeunload` の `leave`）が始まった。
+   * ページからは遷移の終わり（応答の待ち・取り消し・204 など）が見えないので、時間では外さない。外すのは、
+   * bfcache から戻った（`pageshow` の `persisted`。前の遷移は終わっていた）ときだけ。
+   */
+  #leaving = false;
   /** 進行中のアプリの中の遷移（`goto`・リンク・R1c の `navigateLanding` など）の数と、最後に始まった時刻。 */
   #navigations = 0;
   #navigationAt = Number.NEGATIVE_INFINITY;
@@ -163,7 +164,12 @@ export class SheetController {
         });
       }
     });
+    const restored = (event: PageTransitionEvent): void => {
+      if (event.persisted) this.#leaving = false;
+    };
+    addEventListener("pageshow", restored);
     onDestroy(() => {
+      removeEventListener("pageshow", restored);
       this.#destroyed = true;
       if (this.#pendingBack !== undefined) clearTimeout(this.#pendingBack.timer);
       this.#pendingBack = undefined;
@@ -464,8 +470,8 @@ export class SheetController {
     if (this.#availability(target, given) !== "missing") return;
     // 先に始まった遷移を優先する（3.4: R1c の着地は止まらない）。アプリの中の遷移の途中は、その遷移が終わる
     // （ルートを離れれば、この制御ごと外れる）のを待ってから照合し直す。文書を離れる遷移（通知の着地の SW の
-    // navigate・`location.assign`）の途中は、履歴を戻ると遷移が取り消されるので、置き換えで閉じる（文書が残った
-    // ときも、シートと `sheet=` は外れる。この場合だけ、同じページの項目が一つ余る）。
+    // navigate・`location.assign`）が始まった後は、履歴を戻ると遷移が取り消されるので、時間に関係なく置き換えで
+    // 閉じる（文書が残ったときも、シートと `sheet=` は外れる。この場合だけ、同じページの項目が一つ余る）。
     const now = performance.now();
     if (this.#navigations > 0 && now - this.#navigationAt < NAVIGATION_WINDOW_MS) {
       setTimeout(() => {
@@ -473,7 +479,7 @@ export class SheetController {
       }, NAVIGATION_WINDOW_MS);
       return;
     }
-    void this.#commitClose(now - this.#leavingAt < NAVIGATION_WINDOW_MS);
+    void this.#commitClose(this.#leaving);
   }
 
   /** アプリの中の遷移を、終わる（確定・取り消し・失敗）まで数える。終わったら照合し直す。 */
@@ -529,7 +535,7 @@ export class SheetController {
         shouldBlockLeave(this.guarded && this.#guard()?.protectLeave === true)
       )
         navigation.cancel();
-      else this.#leavingAt = performance.now();
+      else this.#leaving = true;
       return;
     }
     void this.#track(navigation.complete);
