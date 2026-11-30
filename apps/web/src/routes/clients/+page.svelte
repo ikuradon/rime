@@ -82,6 +82,21 @@
     type ReapprovalState,
   } from "../../lib/ui/client-reapproval.ts";
   import { reduces } from "../../lib/ui/kind-grants.ts";
+  import ConnectPanel from "../../lib/ui/components/ConnectPanel.svelte";
+  import ConnectResults from "../../lib/ui/components/ConnectResults.svelte";
+  import { createConnectFlow } from "../../lib/ui/connect-flow.svelte.ts";
+  import { afterStartup } from "../../lib/ui/sheet/availability.ts";
+  import { createSheetController } from "../../lib/ui/sheet/controller.svelte.ts";
+
+  // 接続のシート（`/clients?sheet=connect`。古い URL の `/connect` もここへ置き換わる。docs/ui-sheets.md 3.5）。
+  // 接続の状態と送信はページが持ち、シートを閉じても結果はこの一覧の上に出る（6.1 の UI-S3）。
+  const connectFlow = createConnectFlow();
+  const sheets = createSheetController({
+    path: "/clients",
+    kinds: { connect: {} },
+    guard: () => (sheets.sheet?.kind === "connect" ? connectFlow.guard : null),
+    available: () => afterStartup(app.phase),
+  });
 
   let rows = $state<ClientRow[]>([]);
   let loaded = $state(false);
@@ -794,6 +809,9 @@
 
 <main>
   <h1>接続アプリ</h1>
+  {#if sheets.pageNotice !== null}
+    <p class="notice" role="status">{sheets.pageNotice}</p>
+  {/if}
 
   {#if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
@@ -970,7 +988,11 @@
     {/each}
     {#if newer > 0}<p class="warning" role="status" data-testid="newer-copies">{NEWER_COPY}</p>{/if}
     {#if notice}<p class="success" role="status">{notice}</p>{/if}
+    {#if sheets.sheet?.kind !== "connect"}
+      <ConnectResults flow={connectFlow} onOpen={() => void sheets.open("connect")} />
+    {/if}
     <div class="actions">
+      <button type="button" onclick={() => void sheets.open("connect")}>アプリをつなぐ</button>
       <button type="button" class="secondary" onclick={reload} disabled={busy}>
         一覧を更新する
       </button>
@@ -1338,3 +1360,13 @@
     </ul>
   {/if}
 </main>
+
+{#if sheets.sheet?.kind === "connect"}
+  <ConnectPanel
+    controller={sheets}
+    flow={connectFlow}
+    onList={() => {
+      sheets.requestClose("close");
+    }}
+  />
+{/if}

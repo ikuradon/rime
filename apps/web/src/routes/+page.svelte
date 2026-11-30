@@ -3,10 +3,14 @@
 </script>
 
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- ホームの入口。復旧キットと接続のシート、試しの入口の import がある
   import { asset, resolve } from "$app/paths";
   import { APP_NAME } from "#lib";
   import { kitOrigin } from "../lib/account/recovery-runtime.ts";
   import { app } from "../lib/ui/app.svelte.ts";
+  import ConnectPanel from "../lib/ui/components/ConnectPanel.svelte";
+  import ConnectResults from "../lib/ui/components/ConnectResults.svelte";
+  import { createConnectFlow } from "../lib/ui/connect-flow.svelte.ts";
   import RecoveryKitSheet from "../lib/ui/components/RecoveryKitSheet.svelte";
   import { countKits, MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
   import { afterStartup } from "../lib/ui/sheet/availability.ts";
@@ -26,13 +30,15 @@
   }
   // oxlint-disable-next-line unicorn/prefer-top-level-await -- 部品の script では、最上位の await を使えない
   void loadHarnessGuard();
-  // ホームのシート（docs/ui-sheets.md 1 章・3.1）: 復旧キット（`/?sheet=kit`）。試験用のビルドだけ、試しのシートも
-  // 同じ制御に載せる（ページ単位の一つの制御。3.2）。
+  // 接続の状態と送信はページが持つ（シートを閉じても残り、結果はこのページに出る。docs/ui-sheets.md 6.1 の UI-S3）。
+  const connect = createConnectFlow();
+  // ホームのシート（docs/ui-sheets.md 1 章・3.1）: 復旧キット（`/?sheet=kit`）と接続（`/?sheet=connect`）。試験用の
+  // ビルドだけ、試しのシートも同じ制御に載せる（ページ単位の一つの制御。3.2）。
   const sheets = createSheetController({
     path: "/",
-    kinds: RIME_UI_HARNESS ? { kit: {}, harness: {} } : { kit: {} },
-    guard: () => harnessGuard?.() ?? null,
-    available: (target) => (target.kind === "kit" ? afterStartup(app.phase) : "ok"),
+    kinds: RIME_UI_HARNESS ? { kit: {}, connect: {}, harness: {} } : { kit: {}, connect: {} },
+    guard: () => (sheets.sheet?.kind === "connect" ? connect.guard : (harnessGuard?.() ?? null)),
+    available: (target) => (target.kind === "harness" ? "ok" : afterStartup(app.phase)),
   });
   const activeBrowsers = $derived(
     app.list?.devices.filter((d) => d.kind === "browser" && d.state === "active").length ?? 0,
@@ -181,8 +187,11 @@
     <section class="card" aria-labelledby="connect-title">
       <h2 id="connect-title">アプリをつなぐ</h2>
       <p class="muted">Nostr クライアントにつなぐための bunker URI を出すか、QR を読み取ります。</p>
+      {#if sheets.sheet?.kind !== "connect"}
+        <ConnectResults flow={connect} onOpen={() => void sheets.open("connect")} />
+      {/if}
       <div class="actions">
-        <a class="button" href={resolve("/connect")}>アプリをつなぐ</a>
+        <button type="button" onclick={() => void sheets.open("connect")}>アプリをつなぐ</button>
         <a class="button secondary" href={resolve("/clients")}>つないだアプリを見る</a>
       </div>
     </section>
@@ -191,6 +200,8 @@
 
 {#if sheets.sheet?.kind === "kit"}
   <RecoveryKitSheet controller={sheets} count={kits} />
+{:else if sheets.sheet?.kind === "connect"}
+  <ConnectPanel controller={sheets} flow={connect} />
 {/if}
 
 {#if homeHarness !== undefined}

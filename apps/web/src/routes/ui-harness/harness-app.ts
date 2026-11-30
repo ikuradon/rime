@@ -14,7 +14,9 @@ import type { DeviceInfo, DeviceList } from "@rime/api-types";
 import { Connection } from "../../lib/storage/connection.ts";
 import type { Account } from "../../lib/ui/account-flow.ts";
 import type { AppState } from "../../lib/ui/app.svelte.ts";
+import { useHarnessConnectEnv } from "../../lib/ui/connect-flow.svelte.ts";
 import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
+import { harnessConnectEnv, type HarnessConnectConfig } from "./harness-connect.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 interface HarnessAppConfig {
@@ -25,6 +27,8 @@ interface HarnessAppConfig {
   hold?: boolean;
   /** 有効な復旧キットの数。 */
   kits?: number;
+  /** 接続のシートの処理を作り物にする（`harness-connect.ts`）。 */
+  connect?: HarnessConnectConfig;
 }
 
 const KEY = "rimeUiHarnessApp";
@@ -83,6 +87,7 @@ function fakeList(kits: number): DeviceList {
 function finish(app: AppState, config: HarnessAppConfig): void {
   if (app.phase !== "loading") return;
   if (config.phase === "ready") {
+    if (config.connect !== undefined) useHarnessConnectEnv(harnessConnectEnv(config.connect));
     const list = fakeList(config.kits ?? 0);
     app.account = fakeAccount();
     app.list = list;
