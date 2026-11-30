@@ -641,11 +641,15 @@ test.each([
   },
 );
 
-test.each([false, true])(
-  "F2 L1: cleanup preserves an approval alongside its general notice (P1: %s)",
-  async (replaceByTag) => {
+test.each([
+  { replaceByTag: true, closeByTag: true },
+  { replaceByTag: false, closeByTag: false },
+  { replaceByTag: false, closeByTag: true },
+])(
+  "F2 L1/M-1: cleanup preserves approval and redelivery fits (P1: $replaceByTag, close by tag: $closeByTag)",
+  async ({ replaceByTag, closeByTag }) => {
     const r = await rig();
-    const platform = notificationRig({ closeByTag: true, replaceByTag });
+    const platform = notificationRig({ closeByTag, replaceByTag });
     const sw = r.make(platform.notifier);
     const outcome = Promise.withResolvers<JobOutcome>();
     r.inspect.mockReturnValueOnce(outcome.promise);
@@ -673,6 +677,13 @@ test.each([false, true])(
         expected,
       );
       expect(platform.peak()).toBe(expected.length);
+      await sw.push(push);
+      expect(platform.peak()).toBeLessThanOrEqual(2);
+      expect(platform.listing().map(({ tag }) => tag)).toEqual([jobTag(account, job), UPDATE_TAG]);
+      expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual([
+        replaceByTag || !closeByTag ? 1 : undefined,
+        undefined,
+      ]);
     } finally {
       vi.useRealTimers();
     }
