@@ -1336,7 +1336,8 @@ html {
   padding: 0;
 }
 
-.list a.rowlink {
+.list a.rowlink,
+.list button.rowlink {
   display: flex;
   align-items: center;
   gap: 0.75rem;
@@ -1347,11 +1348,24 @@ html {
   text-decoration: none;
 }
 
-.list a.rowlink:focus-visible {
+/* 行ぜんたいがシートを開くボタン（右に矢印）。見た目は行のリンクと同じ。 */
+.list button.rowlink {
+  justify-content: flex-start;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-weight: inherit;
+  text-align: left;
+}
+
+.list a.rowlink:focus-visible,
+.list button.rowlink:focus-visible {
   outline-offset: -3px;
 }
 
-.list a.rowlink .go {
+.list a.rowlink .go,
+.list button.rowlink .go {
   margin-left: auto;
   color: var(--dim);
   flex: none;

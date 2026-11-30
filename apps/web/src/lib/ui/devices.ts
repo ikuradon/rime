@@ -53,3 +53,15 @@ export const KIND_LABELS: Record<DeviceInfo["kind"], string> = {
   browser: "ブラウザ",
   recovery_kit: "復旧キット",
 };
+
+/**
+ * ホームの「復旧キット」の数と同じ数え方（有効と、失効の猶予の間）。一覧を読めていなければ `undefined`
+ * （読めていない数を 0 と言わない。L73）。
+ */
+export function countKits(list: DeviceList | undefined): number | undefined {
+  return list?.devices.filter(
+    (device) =>
+      device.kind === "recovery_kit" &&
+      (device.state === "active" || device.state === "revocation_pending"),
+  ).length;
+}

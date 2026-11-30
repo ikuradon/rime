@@ -1,0 +1,97 @@
+/* oxlint-disable typescript/no-unsafe-type-assertion -- Playwright の試験: ブラウザの中の試しの仕掛けを読む */
+// UI-S2 の本物の入口（ホーム・端末・通知の設定・診断）の試験の共通の手順（docs/ui-sheets.md 6.3 の UI-S2 のゲート）。
+// 試験用のビルドの作り物の起動（`routes/ui-harness/harness-app.ts`）を、`sessionStorage` の設定で選ぶ。
+import { expect, type Locator, type Page } from "@playwright/test";
+
+export interface HarnessApp {
+  phase: "ready" | "none" | "failed";
+  bootMs?: number;
+  hold?: boolean;
+  kits?: number;
+}
+
+/** この窓の文書（再読み込みの後も）を、作り物の起動で始める。`page.goto` より前に呼ぶ。 */
+export async function useHarnessApp(page: Page, config: HarnessApp): Promise<void> {
+  await page.addInitScript((value) => {
+    sessionStorage.setItem("rimeUiHarnessApp", value);
+  }, JSON.stringify(config));
+}
+
+/** 起動を待たせている（`hold`）とき、試験から起動を終える。 */
+export async function finishBoot(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => void>;
+    hooks["finishBoot"]?.();
+  });
+}
+
+/** 試験用のビルドの仕掛け（`rimeUiHarness`）を呼ぶ。 */
+export async function harnessCall(page: Page, name: "revoke" | "recordDiagnostic"): Promise<void> {
+  await page.evaluate(async (hook) => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => unknown>;
+    await hooks[hook]?.();
+  }, name);
+}
+
+export function dialog(page: Page, name: string): Locator {
+  return page.getByRole("dialog", { name });
+}
+
+/** 開く動き（アニメーション）が終わるのを待つ。 */
+export async function settled(page: Page): Promise<void> {
+  await page.evaluate(() => Promise.all(document.getAnimations().map((motion) => motion.finished)));
+}
+
+/** 形（2.1）: ボトムシートか中央の窓か。 */
+export async function shape(page: Page): Promise<"bottom" | "center"> {
+  const viewport = page.viewportSize();
+  const box = await page.locator("dialog.sheet").boundingBox();
+  const grabber = await page.locator(".sheet-grabber").isVisible();
+  if (viewport === null || box === null) throw new Error("no layout");
+  const touchesBottom = Math.abs(box.y + box.height - viewport.height) < 1.5;
+  const fullWidth = Math.abs(box.width - viewport.width) < 1.5;
+  if (touchesBottom && fullWidth && grabber) return "bottom";
+  expect(grabber).toBe(false);
+  expect(Math.abs(box.x + box.width / 2 - viewport.width / 2)).toBeLessThan(1.5);
+  expect(Math.abs(box.y + box.height / 2 - viewport.height / 2)).toBeLessThan(1.5);
+  return "center";
+}
+
+export async function dragDown(page: Page, distance: number): Promise<void> {
+  const box = await page.locator(".sheet-grab").boundingBox();
+  if (box === null) throw new Error("no grabber");
+  const x = box.x + box.width / 3;
+  const y = box.y + 6;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + distance / 2);
+  await page.mouse.move(x, y + distance);
+  await page.mouse.up();
+}
+
+export async function expectNoBodyLock(page: Page): Promise<void> {
+  expect(await page.evaluate(() => document.body.getAttribute("style"))).toBeNull();
+}
+
+/** 同じ文書のままか（文書ごとの印を置いて確かめる）。 */
+export async function markDocument(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    Reflect.set(globalThis, "rimeSameDocument", true);
+  });
+}
+
+export function sameDocument(page: Page): Promise<boolean> {
+  return page.evaluate(() => Reflect.get(globalThis, "rimeSameDocument") === true);
+}
+
+/** 診断の記録（`<pre>`）の文。畳んであっても DOM の文を読む。 */
+export async function records(page: Page): Promise<string> {
+  const pre = page.locator("pre[aria-label='サービスワーカーの記録']");
+  await expect(pre).toHaveCount(1);
+  return (await pre.textContent()) ?? "";
+}
+
+export const PROBE_ID = "b5529ad7-c06f-46c8-8db4-3f4779c1321c";
+
+export const iPhone = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
+export const pc = { viewport: { width: 1280, height: 800 }, isMobile: false, hasTouch: false };

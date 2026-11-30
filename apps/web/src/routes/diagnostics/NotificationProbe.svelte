@@ -27,7 +27,9 @@
     wireProbeVariant,
   } from "../../lib/worker/notification-probe.ts";
 
-  let { refresh }: { refresh: () => Promise<void> } = $props();
+  // `landing`: 試験の通知の着地（`tap`・`variant`・`probe`）を読んで消すのは `/diagnostics` のページだけ。通知の
+  // 設定から開くシートでは読まない・消さない（docs/ui-sheets.md 3.5）。
+  let { refresh, landing = true }: { refresh: () => Promise<void>; landing?: boolean } = $props();
   const db = new Connection();
   const diagnostics = new WorkerDiagnostics(db);
   let showing = $state(false);
@@ -38,7 +40,7 @@
   let reservation = $state<PushProbeReservation>();
   let reservationVariant = $state<Variant>();
   let status = $state("");
-  const arrived = $derived(page.url.searchParams.get("tap") === "1");
+  const arrived = $derived(landing && page.url.searchParams.get("tap") === "1");
   const canShowFromPage = $derived(
     isF2ProbeVariant(variant) || ["v0", "v1", "v2", "v3", "v4", "v8"].includes(variant),
   );

@@ -81,6 +81,10 @@ export interface SheetControllerOptions {
 export const STAGE_CHANGED = "状態が変わりました。もう一度選んでください。";
 export const CANNOT_OPEN = "この画面は開けませんでした。";
 const BACK_TIMEOUT_MS = 1000;
+/** アプリの中の遷移を進行中とみなす上限（終わり〔`complete`〕が来ないとき）。 */
+const NAVIGATION_WINDOW_MS = 10_000;
+
+declare const RIME_NOTIFICATION_PROBE: boolean;
 
 /** この文書の起動ごとの id。再読み込みのあとは別の値になる。 */
 const docId = crypto.randomUUID();
@@ -122,6 +126,15 @@ export class SheetController {
   #confirmed = false;
   #release: (() => void) | undefined;
   #destroyed = false;
+  /**
+   * 文書を離れる遷移（R1c の SW の navigate・`location.assign` など。`beforeunload` の `leave`）が始まった。
+   * ページからは遷移の終わり（応答の待ち・取り消し・204 など）が見えないので、時間では外さない。外すのは、
+   * bfcache から戻った（`pageshow` の `persisted`。前の遷移は終わっていた）ときだけ。
+   */
+  #leaving = false;
+  /** 進行中のアプリの中の遷移（`goto`・リンク・R1c の `navigateLanding` など）の数と、最後に始まった時刻。 */
+  #navigations = 0;
+  #navigationAt = Number.NEGATIVE_INFINITY;
 
   constructor(options: SheetControllerOptions) {
     this.#options = options;
@@ -151,7 +164,12 @@ export class SheetController {
         });
       }
     });
+    const restored = (event: PageTransitionEvent): void => {
+      if (event.persisted) this.#leaving = false;
+    };
+    addEventListener("pageshow", restored);
     onDestroy(() => {
+      removeEventListener("pageshow", restored);
       this.#destroyed = true;
       if (this.#pendingBack !== undefined) clearTimeout(this.#pendingBack.timer);
       this.#pendingBack = undefined;
@@ -280,7 +298,17 @@ export class SheetController {
     release?.();
   }
 
-  async #own(url: URL, options: { replace?: boolean; state: App.PageState }): Promise<void> {
+  async #own(target: URL, options: { replace?: boolean; state: App.PageState }): Promise<void> {
+    // 通知の着地の合図（`#approve&…`・`#probe=`）は、着地の側（notification-landing）だけが読んで消す。ページの
+    // 部品の初期化（この制御）は、ルートの `onMount` の着地の読み取りより先に走ることがあるので、合図が残った
+    // URL から作った行き先にそれを書き戻さない（退けた合図が、置き換えの後の URL と履歴に戻らないように。3.4）。
+    // ふつうのアンカーは残す。`#probe=` は検証のビルドだけの合図（既定のビルドでは、ふつうのアンカー）。
+    const url = new URL(target);
+    if (
+      url.hash.startsWith("#approve&") ||
+      (RIME_NOTIFICATION_PROBE && url.hash.startsWith("#probe="))
+    )
+      url.hash = "";
     this.#ownHref = url.href;
     try {
       await goto(url, { shallow: true, replace: options.replace ?? false, state: options.state });
@@ -322,11 +350,12 @@ export class SheetController {
     });
   }
 
-  async #commitClose(): Promise<void> {
+  /** `replace`: 履歴を戻らず、置き換えで閉じる（進行中の文書の遷移を、履歴の移動で取り消さないため）。 */
+  async #commitClose(replace = false): Promise<void> {
     const sheet = this.sheet;
     if (sheet === null) return;
     const url = withoutSheet(new URL(location.href), this.#options.kinds);
-    if (page.state.sheetDoc === docId) {
+    if (!replace && page.state.sheetDoc === docId) {
       // 確定の後の戻る: 想定した戻り先に着いたときだけ、この印で閉じる。
       this.#pendingBack = {
         expected: url.href,
@@ -391,19 +420,13 @@ export class SheetController {
     const url = new URL(location.href);
     if (url.pathname !== this.#options.path) return;
     const target = sheetFromUrl(url, this.#options.kinds);
-    const pending = this.#pendingBack;
-    if (pending !== undefined) {
-      this.#pendingBack = undefined;
-      clearTimeout(pending.timer);
-      if (url.href === pending.expected && target === null) {
-        this.#finishClose();
-        return;
-      }
-      // 別の行き先に着いた（連打で二つ戻ったなど）。印を消して、ふつうに扱う（ガードは確定の後で外れている）。
-    }
     const current = this.sheet;
-    if (current !== null && target !== null && target !== "invalid" && sameTarget(current, target))
+    const showing = current !== null && isOpenTarget(current, target);
+    if (this.#settlePendingBack(url, target, showing)) return;
+    if (showing) {
+      this.#closeIfUnavailable(target, availability);
       return;
+    }
     if (current !== null) {
       if (this.guarded) {
         // 拒否した戻る: 部品・焦点・処理を保ったまま、同じ URL を積み直してから確かめの窓を出す。
@@ -422,9 +445,7 @@ export class SheetController {
       void this.#drop();
       return;
     }
-    const state =
-      availability ??
-      (this.#options.available === undefined ? "ok" : this.#options.available(target));
+    const state = this.#availability(target, availability);
     if (state === "pending") return;
     if (state === "missing") {
       void this.#drop();
@@ -433,6 +454,62 @@ export class SheetController {
     this.pageNotice = null;
     this.#opener = null;
     this.sheet = { ...target, fromUrl: true };
+  }
+
+  #availability(target: SheetTarget, given: Availability | undefined): Availability {
+    return given ?? this.#options.available?.(target) ?? "ok";
+  }
+
+  /**
+   * 開いている対象が使えなくなった（表示中の失効など。3.3 の「開けない」と同じ）。ガードが無ければ、ふつうの
+   * 閉じ方（この文書で積んだ項目なら確定の後の戻る、そうでなければ置き換え）で閉じ、`sheet=` を外す。焦点・
+   * body の固定・自動遷移の止めの片付けは、閉じる確定と同じ。ガード中のシートは、ここでは閉じない。
+   */
+  #closeIfUnavailable(target: SheetTarget | "invalid" | null, given?: Availability): void {
+    if (target === null || target === "invalid" || this.guarded) return;
+    if (this.#availability(target, given) !== "missing") return;
+    // 先に始まった遷移を優先する（3.4: R1c の着地は止まらない）。アプリの中の遷移の途中は、その遷移が終わる
+    // （ルートを離れれば、この制御ごと外れる）のを待ってから照合し直す。文書を離れる遷移（通知の着地の SW の
+    // navigate・`location.assign`）が始まった後は、履歴を戻ると遷移が取り消されるので、時間に関係なく置き換えで
+    // 閉じる（文書が残ったときも、シートと `sheet=` は外れる。この場合だけ、同じページの項目が一つ余る）。
+    const now = performance.now();
+    if (this.#navigations > 0 && now - this.#navigationAt < NAVIGATION_WINDOW_MS) {
+      setTimeout(() => {
+        if (!this.#destroyed) this.#sync();
+      }, NAVIGATION_WINDOW_MS);
+      return;
+    }
+    void this.#commitClose(this.#leaving);
+  }
+
+  /** アプリの中の遷移を、終わる（確定・取り消し・失敗）まで数える。終わったら照合し直す。 */
+  async #track(complete: Promise<unknown>): Promise<void> {
+    this.#navigations += 1;
+    this.#navigationAt = performance.now();
+    try {
+      await complete;
+    } catch {
+      // 取り消された・失敗した遷移。元のページが残っているので、下で照合し直す。
+    } finally {
+      this.#navigations -= 1;
+      if (!this.#destroyed) this.#sync();
+    }
+  }
+
+  /** 確定の後の戻るの印を照合する。`true` なら、この照合はここで終わり。 */
+  #settlePendingBack(url: URL, target: SheetTarget | "invalid" | null, showing: boolean): boolean {
+    const pending = this.#pendingBack;
+    if (pending === undefined) return false;
+    // まだ戻りを待っている（URL は開いているシートのまま）。ほかの値の変化で呼ばれても、印は消さない。
+    if (showing) return true;
+    this.#pendingBack = undefined;
+    clearTimeout(pending.timer);
+    if (url.href === pending.expected && target === null) {
+      this.#finishClose();
+      return true;
+    }
+    // 別の行き先に着いた（連打で二つ戻ったなど）。印を消して、ふつうに扱う（ガードは確定の後で外れている）。
+    return false;
   }
 
   async #restack(current: OpenSheet): Promise<void> {
@@ -458,8 +535,10 @@ export class SheetController {
         shouldBlockLeave(this.guarded && this.#guard()?.protectLeave === true)
       )
         navigation.cancel();
+      else this.#leaving = true;
       return;
     }
+    void this.#track(navigation.complete);
     if (landingInProgress()) return;
     if (this.#allowNext) {
       this.#allowNext = false;
@@ -481,6 +560,11 @@ export class SheetController {
           };
     this.#showConfirm("navigate", guard, retry);
   }
+}
+
+/** URL の対象が、開いているシートと同じ。 */
+function isOpenTarget(current: OpenSheet, target: SheetTarget | "invalid" | null): boolean {
+  return target !== null && target !== "invalid" && sameTarget(current, target);
 }
 
 /** 今の焦点が、シートの本体（確かめの窓の外）にあればその要素。 */

@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- 通知の設定と、そこから開く診断のシートの配線
   import { asset, resolve } from "$app/paths";
   import {
     notificationSettings,
@@ -8,6 +9,7 @@
   import type { Account } from "../../../lib/ui/account-flow.ts";
   import { app } from "../../../lib/ui/app.svelte.ts";
   import Icon from "../../../lib/ui/components/Icon.svelte";
+  import Sheet from "../../../lib/ui/components/Sheet.svelte";
   import { describeError } from "../../../lib/ui/messages.ts";
   import {
     IOS_PREVIEW,
@@ -16,6 +18,9 @@
     v1Notices,
   } from "../../../lib/ui/notification-settings.ts";
   import { jobProtocol } from "../../../lib/ui/runtime.ts";
+  import { afterStartup } from "../../../lib/ui/sheet/availability.ts";
+  import { createSheetController } from "../../../lib/ui/sheet/controller.svelte.ts";
+  import DiagnosticsPanel from "../../diagnostics/DiagnosticsPanel.svelte";
   import {
     NOTICE_APPROVAL_FALLBACK,
     NOTICE_SHARED_JOB,
@@ -23,6 +28,13 @@
   } from "../../../lib/worker/notice.ts";
 
   const push = $derived(pushState(app.push));
+  // 通知の診断のシート（docs/ui-sheets.md 3.5）。通知の設定から開くときだけシート。直リンク・試験の通知の着地・
+  // アカウントが `ready` でないときは `/diagnostics` のページ。起動中は `sheet=` を消さずに待つ（3.3）。
+  const sheets = createSheetController({
+    path: "/settings/notifications",
+    kinds: { diagnostics: {} },
+    available: () => afterStartup(app.phase),
+  });
   const withDetails = noticePreview(true, false);
   const withoutDetails = noticePreview(false, false);
 
@@ -102,8 +114,14 @@
 <main>
   <p class="small"><a href={resolve("/settings")}>‹ 設定</a></p>
   <h1>通知</h1>
-  {#if app.phase !== "ready"}
+  {#if sheets.pageNotice !== null}
+    <p class="notice" role="status">{sheets.pageNotice}</p>
+  {/if}
+  {#if app.phase === "loading"}
+    <p role="status">{app.loadingMessage}</p>
+  {:else if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
+    <p><a href={resolve("/diagnostics")}>通知の診断</a>（この端末の記録を見ます）</p>
   {:else}
     <ul class="list">
       <li>
@@ -237,15 +255,21 @@
 
     <ul class="list">
       <li class="linked">
-        <a class="rowlink" href={resolve("/diagnostics")}>
+        <button type="button" class="rowlink" onclick={() => void sheets.open("diagnostics")}>
           <span class="ic"><Icon name="pulse" /></span>
           <span class="tx">
             <b>通知の診断</b>
             <span>届かないときは、ここで原因を調べます。</span>
           </span>
           <span class="go"><Icon name="chev" /></span>
-        </a>
+        </button>
       </li>
     </ul>
   {/if}
 </main>
+
+{#if sheets.sheet?.kind === "diagnostics"}
+  <Sheet controller={sheets} title="通知の診断">
+    <DiagnosticsPanel sheet />
+  </Sheet>
+{/if}

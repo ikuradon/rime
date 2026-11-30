@@ -197,12 +197,21 @@ test("offers to turn notifications on only when they have not been decided", asy
   expect(screen.getByText("拒否")).toBeTruthy();
 });
 
-test("links back to settings and on to the diagnostics", () => {
+test("links back to settings, and opens the diagnostics as a sheet (docs/ui-sheets.md 3.5)", () => {
   render(Notifications);
   expect(screen.getByRole("link", { name: /設定/u }).getAttribute("href")).toBe("/settings");
-  expect(screen.getByRole("link", { name: /通知の診断/u }).getAttribute("href")).toBe(
+  // 通知の設定からは、シート（`?sheet=diagnostics`）で開く。開閉は Playwright（e2e/sheet-diagnostics.spec.ts）で見る。
+  expect(screen.getByRole("button", { name: /^通知の診断/u })).toBeTruthy();
+  expect(screen.queryByRole("link", { name: /通知の診断/u })).toBeNull();
+});
+
+test("a device that is not ready reaches the diagnostics as the page", () => {
+  app.phase = "none";
+  render(Notifications);
+  expect(screen.getByRole("link", { name: "通知の診断" }).getAttribute("href")).toBe(
     "/diagnostics",
   );
+  expect(screen.queryByRole("button", { name: /^通知の診断/u })).toBeNull();
 });
 
 test("is closed to a device that has not registered", () => {

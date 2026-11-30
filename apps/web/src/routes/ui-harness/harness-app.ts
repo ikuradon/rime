@@ -1,0 +1,133 @@
+/* oxlint-disable typescript/no-unsafe-type-assertion -- 試験用のビルドだけの、作り物のアカウント */
+/**
+ * UI-S2 の本物の入口（ホーム・端末・通知の設定・診断）を、サーバと rime-wasm なしで動かすための作り物の起動
+ * （docs/ui-sheets.md 6.3 の UI-S2 のゲート）。`VITE_RIME_UI_HARNESS=1` のビルドだけに入る。
+ *
+ * 試験が `sessionStorage` の `rimeUiHarnessApp` に設定（JSON）を置いたときだけ、`app.init()` の代わりに、決めた
+ * 段階（`ready`・`none`・`failed`）へ進める。起動中（`loading`）の長さは `bootMs`（既定 0）で決めるか、
+ * `hold: true` で試験が `globalThis.rimeUiHarness.finishBoot()` を呼ぶまで待たせる。設定が無ければ今のまま
+ * `app.init()` を呼ぶ（S1 の試しのページの試験と同じ）。
+ *
+ * 作り物のアカウントは版 1（`protocol: 1`）で、承認の見張り（版 2 だけ）は動かない。API はどれも失敗を返す。
+ */
+import type { DeviceInfo, DeviceList } from "@rime/api-types";
+import { Connection } from "../../lib/storage/connection.ts";
+import type { Account } from "../../lib/ui/account-flow.ts";
+import type { AppState } from "../../lib/ui/app.svelte.ts";
+import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
+import { harnessHooks } from "./harness-state.svelte.ts";
+
+interface HarnessAppConfig {
+  phase: "ready" | "none" | "failed";
+  /** 起動中（`loading`）の長さ（ミリ秒）。 */
+  bootMs?: number;
+  /** 試験が `finishBoot()` を呼ぶまで起動中のまま待つ。 */
+  hold?: boolean;
+  /** 有効な復旧キットの数。 */
+  kits?: number;
+}
+
+const KEY = "rimeUiHarnessApp";
+const self = "1".repeat(64);
+let started = false;
+
+function readConfig(): HarnessAppConfig | undefined {
+  try {
+    const raw = sessionStorage.getItem(KEY);
+    return raw === null ? undefined : (JSON.parse(raw) as HarnessAppConfig);
+  } catch {
+    return undefined;
+  }
+}
+
+function device(key: string, kind: DeviceInfo["kind"], name: string): DeviceInfo {
+  return { device_key: key, name, kind, state: "active", created_at: 1_790_000_000, pairs: [] };
+}
+
+function failing(): Promise<never> {
+  return Promise.reject(new Error("ui-harness: no server"));
+}
+
+function fakeAccount(): Account {
+  const api = {
+    protocol: 1,
+    origin: location.origin,
+    now: () => Math.floor(Date.now() / 1000),
+    request: failing,
+    withRequestTimeout: () => api,
+    withSignal: () => api,
+  };
+  return { accountId: "a".repeat(64), key: { publicKey: self }, api } as unknown as Account;
+}
+
+function fakeList(kits: number): DeviceList {
+  return {
+    account_id: "a".repeat(64),
+    user_key: "b".repeat(64),
+    signer_key: "c".repeat(64),
+    devices: [
+      device(self, "browser", "試しの端末"),
+      ...Array.from({ length: kits }, (_, index) =>
+        device(
+          String(index + 2)
+            .repeat(64)
+            .slice(0, 64),
+          "recovery_kit",
+          `キット ${index + 1}`,
+        ),
+      ),
+    ],
+  };
+}
+
+function finish(app: AppState, config: HarnessAppConfig): void {
+  if (app.phase !== "loading") return;
+  if (config.phase === "ready") {
+    const list = fakeList(config.kits ?? 0);
+    app.account = fakeAccount();
+    app.list = list;
+    app.publishedMembers = new Set(list.devices.map((entry) => entry.device_key));
+    app.persistent = true;
+    app.push = "granted";
+    app.phase = "ready";
+  } else if (config.phase === "failed") {
+    app.failure = "試しの起動の失敗";
+    app.phase = "failed";
+  } else {
+    app.phase = "none";
+  }
+}
+
+/** ルート（`+layout.svelte`）が `app.init()` の代わりに呼ぶ。 */
+export async function startHarnessApp(app: AppState): Promise<void> {
+  const config = readConfig();
+  if (config === undefined) {
+    await app.init();
+    return;
+  }
+  if (started) return;
+  started = true;
+  const hooks = harnessHooks();
+  hooks["finishBoot"] = () => {
+    finish(app, config);
+  };
+  // 表示中の失効（端末の一覧の更新で失効が確定したとき。`app.svelte.ts` の `refresh` と同じ入口）。
+  hooks["revoke"] = () => {
+    app.markRevoked();
+  };
+  // 診断の記録を一件置く（アカウントが使えない端末でも、保存した記録を読めることを確かめる）。
+  hooks["recordDiagnostic"] = async () => {
+    const db = new Connection();
+    try {
+      const diagnostics = new WorkerDiagnostics(db);
+      diagnostics.local("approval-landed", { job: "d".repeat(64) });
+      await diagnostics.flush();
+    } finally {
+      db.close();
+    }
+  };
+  if (config.hold === true) return;
+  setTimeout(() => {
+    finish(app, config);
+  }, config.bootMs ?? 0);
+}

@@ -11,14 +11,18 @@
     revokeDevice,
     transfers,
   } from "../../lib/account/index.ts";
-  import { kitOrigin } from "../../lib/account/recovery-runtime.ts";
   import QrScanner from "../../lib/ui/components/QrScanner.svelte";
   import { addDevice } from "../../lib/ui/device-flow.ts";
   import { offerSas, type SasUi } from "../../lib/ui/sas-flow.ts";
   import SasSession from "../../lib/ui/components/SasSession.svelte";
+  import RecoveryKitSheet from "../../lib/ui/components/RecoveryKitSheet.svelte";
+  import Icon from "../../lib/ui/components/Icon.svelte";
+  import { afterStartup } from "../../lib/ui/sheet/availability.ts";
+  import { createSheetController } from "../../lib/ui/sheet/controller.svelte.ts";
   import { isSid } from "../../lib/storage/index.ts";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
+    countKits,
     KIND_LABELS,
     kitGraceEnded,
     kitGraceMessage,
@@ -49,6 +53,13 @@
   const normalizedSid = $derived(sid.trim().toLowerCase());
   let comparing = $state(false);
   const pageLifetime = new AbortController();
+  // 端末のページのシート（docs/ui-sheets.md 1 章・3.1）: 復旧キット（`/devices?sheet=kit`）。見るだけでガードは無い。
+  // 浅い遷移（シートの開閉）は行き先のルートが同じなので、下の `pageLifetime` の中止は実行されない。
+  const sheets = createSheetController({
+    path: "/devices",
+    kinds: { kit: {} },
+    available: () => afterStartup(app.phase),
+  });
 
   beforeNavigate(({ from, to }) => {
     if (from?.route.id !== to?.route.id) pageLifetime.abort();
@@ -63,6 +74,7 @@
   const visible = $derived(
     list?.devices.filter((device) => device.state !== "revoked" || false) ?? [],
   );
+  const kitCount = $derived(countKits(list));
   const revoked = $derived(list?.devices.filter((device) => device.state === "revoked") ?? []);
   const self = $derived(app.account?.key.publicKey);
   const pendingPublication = $derived(visible.some((device) => kitPublicationPending(device)));
@@ -351,6 +363,9 @@
 <main>
   <h1>端末</h1>
   <p class="lead">あなたの署名を受け持つ端末です。{MAX_BROWSERS_NOTE}</p>
+  {#if sheets.pageNotice !== null}
+    <p class="notice" role="status">{sheets.pageNotice}</p>
+  {/if}
 
   {#if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
@@ -585,21 +600,31 @@
       {/if}
     </section>
 
-    <section class="card">
-      <h2>復旧キット</h2>
-      <p>
-        キットは、全端末を失ったときの最後の手段です。別のオリジンのページでファイルを作り、安全な場所に保管してください。作り直すと、古いキットは
-        72 時間後に失効します。
-      </p>
-      <div class="actions">
-        <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- 別オリジン（復旧キットのページ） -->
-        <a class="button secondary" href={kitOrigin} target="_blank" rel="noopener noreferrer">
-          キットのページを開く
-        </a>
-      </div>
-    </section>
+    <h2 class="section">復旧キット</h2>
+    <ul class="list">
+      <li class="linked">
+        <button type="button" class="rowlink" onclick={() => void sheets.open("kit")}>
+          <span class="ic"><Icon name="key" /></span>
+          <span class="tx">
+            <b>復旧キット</b>
+            <span>
+              {kitCount === undefined
+                ? ""
+                : kitCount === 0
+                  ? "まだありません・"
+                  : `${kitCount} 件・`}全端末を失ったときの最後の手段
+            </span>
+          </span>
+          <span class="go"><Icon name="chev" /></span>
+        </button>
+      </li>
+    </ul>
     {#if incoming.length > 0}
       <p class="muted">この端末から申請した移管があります。</p>
     {/if}
   {/if}
 </main>
+
+{#if sheets.sheet?.kind === "kit"}
+  <RecoveryKitSheet controller={sheets} count={kitCount} onDevicesPage />
+{/if}
