@@ -96,3 +96,27 @@ test("SW の rime.navigate（ページの location.assign）の応答を待つ�
   await workerMessage(worker, `/confirm?${confirmQuery}`);
   await expect(page).toHaveURL(confirmPage, { timeout: 10_000 });
 });
+
+test("遷移が成り立たず（204）元のページが残るときも、失効したシートは閉じて sheet= を外す", async ({
+  page,
+  context,
+}) => {
+  await useHarnessApp(page, { phase: "ready", kits: 0 });
+  const worker = await controlled(page);
+  await openKitFromButton(page);
+  await context.route("**/confirm*", async (route) => {
+    if (!route.request().isNavigationRequest()) return route.continue();
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, HOLD_MS);
+    });
+    return route.fulfill({ status: 204 });
+  });
+  await revokeSoon(page);
+  await workerMessage(worker, `/confirm?${confirmQuery}`);
+  await expect(dialog(page, "復旧キット")).toHaveCount(0);
+  await page.waitForTimeout(HOLD_MS + 300);
+  await expect(page).toHaveURL(/127\.0\.0\.1:\d+\/$/u);
+  await expect(page.getByText(/この端末は失効されています。/u)).toBeVisible();
+  await expect(dialog(page, "復旧キット")).toHaveCount(0);
+  expect(await page.evaluate(() => document.body.getAttribute("style"))).toBeNull();
+});

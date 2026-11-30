@@ -81,6 +81,11 @@ export interface SheetControllerOptions {
 export const STAGE_CHANGED = "状態が変わりました。もう一度選んでください。";
 export const CANNOT_OPEN = "この画面は開けませんでした。";
 const BACK_TIMEOUT_MS = 1000;
+/**
+ * 遷移が始まってから、それが進行中とみなす長さ。文書を離れる遷移（`beforeunload` の後）は、ページから終わりが
+ * 見えないため。アプリの中の遷移は終わりが見えるが、終わりが来ないときの上限。
+ */
+const NAVIGATION_WINDOW_MS = 10_000;
 
 declare const RIME_NOTIFICATION_PROBE: boolean;
 
@@ -124,6 +129,11 @@ export class SheetController {
   #confirmed = false;
   #release: (() => void) | undefined;
   #destroyed = false;
+  /** 文書を離れる遷移（R1c の SW の navigate・`location.assign` など）が始まった時刻。 */
+  #leavingAt = Number.NEGATIVE_INFINITY;
+  /** 進行中のアプリの中の遷移（`goto`・リンク・R1c の `navigateLanding` など）の数と、最後に始まった時刻。 */
+  #navigations = 0;
+  #navigationAt = Number.NEGATIVE_INFINITY;
 
   constructor(options: SheetControllerOptions) {
     this.#options = options;
@@ -334,11 +344,12 @@ export class SheetController {
     });
   }
 
-  async #commitClose(): Promise<void> {
+  /** `replace`: 履歴を戻らず、置き換えで閉じる（進行中の文書の遷移を、履歴の移動で取り消さないため）。 */
+  async #commitClose(replace = false): Promise<void> {
     const sheet = this.sheet;
     if (sheet === null) return;
     const url = withoutSheet(new URL(location.href), this.#options.kinds);
-    if (page.state.sheetDoc === docId) {
+    if (!replace && page.state.sheetDoc === docId) {
       // 確定の後の戻る: 想定した戻り先に着いたときだけ、この印で閉じる。
       this.#pendingBack = {
         expected: url.href,
@@ -450,7 +461,33 @@ export class SheetController {
    */
   #closeIfUnavailable(target: SheetTarget | "invalid" | null, given?: Availability): void {
     if (target === null || target === "invalid" || this.guarded) return;
-    if (this.#availability(target, given) === "missing") void this.#commitClose();
+    if (this.#availability(target, given) !== "missing") return;
+    // 先に始まった遷移を優先する（3.4: R1c の着地は止まらない）。アプリの中の遷移の途中は、その遷移が終わる
+    // （ルートを離れれば、この制御ごと外れる）のを待ってから照合し直す。文書を離れる遷移（通知の着地の SW の
+    // navigate・`location.assign`）の途中は、履歴を戻ると遷移が取り消されるので、置き換えで閉じる（文書が残った
+    // ときも、シートと `sheet=` は外れる。この場合だけ、同じページの項目が一つ余る）。
+    const now = performance.now();
+    if (this.#navigations > 0 && now - this.#navigationAt < NAVIGATION_WINDOW_MS) {
+      setTimeout(() => {
+        if (!this.#destroyed) this.#sync();
+      }, NAVIGATION_WINDOW_MS);
+      return;
+    }
+    void this.#commitClose(now - this.#leavingAt < NAVIGATION_WINDOW_MS);
+  }
+
+  /** アプリの中の遷移を、終わる（確定・取り消し・失敗）まで数える。終わったら照合し直す。 */
+  async #track(complete: Promise<unknown>): Promise<void> {
+    this.#navigations += 1;
+    this.#navigationAt = performance.now();
+    try {
+      await complete;
+    } catch {
+      // 取り消された・失敗した遷移。元のページが残っているので、下で照合し直す。
+    } finally {
+      this.#navigations -= 1;
+      if (!this.#destroyed) this.#sync();
+    }
   }
 
   /** 確定の後の戻るの印を照合する。`true` なら、この照合はここで終わり。 */
@@ -492,8 +529,10 @@ export class SheetController {
         shouldBlockLeave(this.guarded && this.#guard()?.protectLeave === true)
       )
         navigation.cancel();
+      else this.#leavingAt = performance.now();
       return;
     }
+    void this.#track(navigation.complete);
     if (landingInProgress()) return;
     if (this.#allowNext) {
       this.#allowNext = false;
