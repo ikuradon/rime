@@ -1,24 +1,38 @@
 <script lang="ts">
   /* oxlint-disable eslint/max-lines -- Device enrollment and cancellation share the page lifetime. */
-  // oxlint-disable import/max-dependencies -- Route lifecycle, device operations and scanner wiring.
+  // oxlint-disable import/max-dependencies -- Route lifecycle, device operations, sheets and scanner wiring.
   import { onDestroy, onMount, untrack } from "svelte";
-  import { beforeNavigate } from "$app/navigation";
+  import { afterNavigate } from "$app/navigation";
   import type { DeviceKind, DeviceInfo, TransferInfo } from "@rime/api-types";
-  import {
-    cancelRevocation,
-    cancelTransfer,
-    pairingInvite,
-    revokeDevice,
-    transfers,
-  } from "../../lib/account/index.ts";
   import QrScanner from "../../lib/ui/components/QrScanner.svelte";
-  import { addDevice } from "../../lib/ui/device-flow.ts";
-  import { offerSas, type SasUi } from "../../lib/ui/sas-flow.ts";
+  import type { addDevice } from "../../lib/ui/device-flow.ts";
+  import type { SasUi } from "../../lib/ui/sas-flow.ts";
   import SasSession from "../../lib/ui/components/SasSession.svelte";
   import RecoveryKitSheet from "../../lib/ui/components/RecoveryKitSheet.svelte";
+  import DeviceDetailSheet from "../../lib/ui/components/DeviceDetailSheet.svelte";
+  import Sheet from "../../lib/ui/components/Sheet.svelte";
   import Icon from "../../lib/ui/components/Icon.svelte";
   import { afterStartup } from "../../lib/ui/sheet/availability.ts";
-  import { createSheetController } from "../../lib/ui/sheet/controller.svelte.ts";
+  import {
+    createSheetController,
+    type Availability,
+    type SheetGuard,
+  } from "../../lib/ui/sheet/controller.svelte.ts";
+  import type { SheetTarget } from "../../lib/ui/sheet/sheet-url.ts";
+  import {
+    ADD_STARTING_GUARD,
+    ADD_WAITING_GUARD,
+    DEVICE_PARAM,
+    DEVICE_SENDING_GUARD,
+    deviceEnv,
+    devicePrefix,
+    KIT_PREPARING_GUARD,
+    KIT_PUBLISHING_GUARD,
+    KIT_WAITING_NOTICE,
+    revokeQuestion,
+    revokeStage,
+    SAS_HOLD_GUARD,
+  } from "../../lib/ui/device-sheets.ts";
   import { isSid } from "../../lib/storage/index.ts";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
@@ -34,11 +48,24 @@
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
   import { ignore, sleep } from "../../lib/ui/time.ts";
 
+  /**
+   * 操作の結果の文の置き場所（docs/ui-sheets.md 4.1: 一か所だけ）。`add` は端末の追加（シートが開いていればシートの
+   * 中、閉じていれば一覧の上）、`device` は端末の詳細の失効・失効の取り消し（同じく詳細のシートか一覧の上）、
+   * `page` は一覧の上だけの操作（移管の取り消し・公開の再試行）。
+   */
+  type Channel = "add" | "device" | "page";
+
   let invite = $state("");
   let name = $state("");
   let kind = $state<DeviceKind>("browser");
-  let error = $state("");
-  let notice = $state("");
+  const messages = $state<Record<Channel, { error: string; notice: string }>>({
+    add: { error: "", notice: "" },
+    device: { error: "", notice: "" },
+    page: { error: "", notice: "" },
+  });
+  // 追加のシートの中だけの文（読み取りの案内と失敗）。シートを閉じたら消す。
+  let formError = $state("");
+  let formNotice = $state("");
   let busy = $state(false);
   let scanning = $state(false);
   let incoming = $state<TransferInfo[]>([]);
@@ -48,23 +75,23 @@
   let kitJob = $state.raw<KitJob>();
   let qrJob = $state.raw<Awaited<ReturnType<typeof addDevice>>>();
   let qrStarting = $state.raw<AbortController>();
+  // 復旧キットの登録の準備（「追加する」を押してから公開の待ちに入るまで）。
+  let kitPreparing = $state(false);
   let waitingForKit = $state(false);
   let sid = $state("");
   const normalizedSid = $derived(sid.trim().toLowerCase());
   let comparing = $state(false);
+  // 照合の試行（`run`）が終わった。終わるまでは、照合の部品を外さない（シートを閉じない）。
+  let sasDone = $state(false);
+  // 端末の詳細の失効・失効の取り消しの送信中（4.2）。
+  let deviceSending = $state(false);
+
+  // ページの寿命は、実際にルートを離れたときに終える（docs/ui-sheets.md 3.2）。取り消せる通知（`beforeNavigate`）
+  // では終えない: シートのガードがアプリの中の遷移を取り消しても、照合・QR・復旧キットの処理を止めないため。
   const pageLifetime = new AbortController();
-  // 端末のページのシート（docs/ui-sheets.md 1 章・3.1）: 復旧キット（`/devices?sheet=kit`）。見るだけでガードは無い。
-  // 浅い遷移（シートの開閉）は行き先のルートが同じなので、下の `pageLifetime` の中止は実行されない。
-  const sheets = createSheetController({
-    path: "/devices",
-    kinds: { kit: {} },
-    available: () => afterStartup(app.phase),
+  afterNavigate(({ to }) => {
+    if (to !== null && to.route.id !== "/devices") pageLifetime.abort();
   });
-
-  beforeNavigate(({ from, to }) => {
-    if (from?.route.id !== to?.route.id) pageLifetime.abort();
-  });
-
   onDestroy(() => {
     pageLifetime.abort();
   });
@@ -78,6 +105,101 @@
   const revoked = $derived(list?.devices.filter((device) => device.state === "revoked") ?? []);
   const self = $derived(app.account?.key.publicKey);
   const pendingPublication = $derived(visible.some((device) => kitPublicationPending(device)));
+
+  /** 端末の追加の、長い操作の途中で閉じるときの決まり（4.2 の端末の行）。 */
+  const addGuard = $derived.by<SheetGuard | null>(() => {
+    if (comparing && !sasDone) return SAS_HOLD_GUARD;
+    const starting = qrStarting;
+    if (starting !== undefined)
+      return {
+        ...ADD_STARTING_GUARD,
+        stop: () => {
+          starting.abort();
+        },
+      };
+    if (kitPreparing) return KIT_PREPARING_GUARD;
+    if (qrJob !== undefined) return ADD_WAITING_GUARD;
+    if (kitJob !== undefined && waitingForKit) return KIT_PUBLISHING_GUARD;
+    return null;
+  });
+
+  // 端末のページのシート（docs/ui-sheets.md 1 章・3.1）: 復旧キット（見るだけ）、端末の追加（全高）、端末の詳細。
+  // 浅い遷移（シートの開閉）は行き先のルートが同じなので、ページの寿命は終わらない。
+  const sheets = createSheetController({
+    path: "/devices",
+    kinds: { kit: {}, add: {}, device: { params: { d: DEVICE_PARAM } } },
+    guard: () => {
+      const open = sheets.sheet?.kind;
+      if (open === "add") return addGuard;
+      if (open === "device") return deviceSending ? DEVICE_SENDING_GUARD : null;
+      return null;
+    },
+    available: availability,
+  });
+
+  /** URL から開く対象（3.3）。端末の詳細は、読んだ一覧で先頭 16 桁がちょうど一件に合うときだけ。 */
+  function availability(target: SheetTarget): Availability {
+    const started = afterStartup(app.phase);
+    if (started !== "ok" || target.kind !== "device") return started;
+    const devices = app.list?.devices;
+    if (devices === undefined) return "pending";
+    const prefix = target.params["d"] ?? "";
+    return devices.filter((device) => device.device_key.startsWith(prefix)).length === 1
+      ? "ok"
+      : "missing";
+  }
+
+  const selected = $derived.by(() => {
+    const open = sheets.sheet;
+    if (open?.kind !== "device") return;
+    const prefix = open.params["d"] ?? "";
+    const matches = list?.devices.filter((device) => device.device_key.startsWith(prefix)) ?? [];
+    return matches.length === 1 ? matches[0] : undefined;
+  });
+  // 開いている間に一覧から外れた（表示中の失効で一覧が消えたなど）ときも、ガード中は閉じない（3.3）。その間は
+  // 最後に読めた端末の表示のまま保ち、シートの部品を外さない（ガードが外れたら、制御が閉じる）。
+  let lastShown = $state.raw<DeviceInfo>();
+  const detail = $derived.by(() => {
+    if (selected !== undefined) return selected;
+    const open = sheets.sheet;
+    const prefix = open?.kind === "device" ? open.params["d"] : undefined;
+    return prefix !== undefined && lastShown?.device_key.startsWith(prefix) === true
+      ? lastShown
+      : undefined;
+  });
+  const addOpen = $derived(sheets.sheet?.kind === "add");
+  const deviceOpen = $derived(detail !== undefined);
+
+  // 追加のシートを閉じたら、最初の段階に戻す（入力・読み取り・照合の画面）。走っている処理と結果の文は残し、
+  // 一覧の上に出す（4.2）。詳細のシートを別の端末で開いたら、前の端末の結果の文を出さない。
+  let addShown = false;
+  let deviceShown: string | undefined;
+  $effect(() => {
+    const shown = addOpen;
+    const device = selected?.device_key;
+    const current = selected;
+    untrack(() => {
+      if (current !== undefined) lastShown = current;
+      if (addShown && !shown) addSheetClosed();
+      addShown = shown;
+      if (device !== undefined && device !== deviceShown) {
+        messages.device.error = "";
+        messages.device.notice = "";
+      }
+      deviceShown = device;
+    });
+  });
+
+  function addSheetClosed(): void {
+    invite = "";
+    name = "";
+    kind = "browser";
+    sid = "";
+    scanning = false;
+    comparing = false;
+    formError = "";
+    formNotice = "";
+  }
 
   function kitPublicationPending(device: DeviceInfo): boolean {
     return (
@@ -93,7 +215,7 @@
     if (account === undefined) return;
     const refreshing = app.refreshDevices().catch(ignore);
     try {
-      const all = await transfers(account.api);
+      const all = await deviceEnv().transfers(account.api);
       outgoing = all.outgoing.filter((t) => t.state === "pending");
       incoming = all.incoming;
     } catch {
@@ -126,15 +248,20 @@
     };
   });
 
-  async function guarded(action: () => Promise<void>): Promise<void> {
+  async function guarded(action: () => Promise<void>, channel: Channel = "page"): Promise<void> {
     if (busy) return;
     busy = true;
-    error = "";
-    notice = "";
+    const target = messages[channel];
+    target.error = "";
+    target.notice = "";
+    if (channel === "add") {
+      formError = "";
+      formNotice = "";
+    }
     try {
       await action();
     } catch (cause) {
-      error =
+      target.error =
         failureCode(cause) === "conflict" && load?.full === true
           ? `既知の検証点が上限（${MAX_KNOWN_SHARES}）に達しているため、端末を追加できません。`
           : describeError(cause);
@@ -145,28 +272,30 @@
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- The page owns the offer from submission through cancellation.
   function add(): Promise<void> {
-    // oxlint-disable-next-line eslint/max-lines-per-function -- Keep the start signal and the matching UI state together.
+    // oxlint-disable-next-line eslint/max-lines-per-function, eslint/complexity -- Keep the start signal and the matching UI state together.
     return guarded(async () => {
       const account = app.account;
       if (account === undefined) return;
       if (qrJob !== undefined || comparing) return;
       if (kitJob !== undefined) {
-        error = "作成中のキットがあります。キットのページで保存と確認を続けてください。";
+        messages.add.error =
+          "作成中のキットがあります。キットのページで保存と確認を続けてください。";
         return;
       }
       const kitKey =
         kind === "recovery_kit"
-          ? pairingInvite(invite.trim(), account.api.origin).device_key
+          ? deviceEnv().pairingInvite(invite.trim(), account.api.origin).device_key
           : null;
       const starting = kitKey === null ? new AbortController() : undefined;
       qrStarting = starting;
-      if (starting) notice = "追加の準備中です。";
+      kitPreparing = kitKey !== null;
+      if (starting) messages.add.notice = "追加の準備中です。";
       const signal = starting
         ? AbortSignal.any([pageLifetime.signal, starting.signal])
         : pageLifetime.signal;
       let job: Awaited<ReturnType<typeof addDevice>>;
       try {
-        job = await addDevice(
+        job = await deviceEnv().addDevice(
           account,
           invite.trim(),
           name.trim() === "" ? "新しい端末" : name.trim(),
@@ -174,52 +303,58 @@
           signal,
         );
       } catch (cause) {
-        notice = "";
+        messages.add.notice = "";
         if (starting?.signal.aborted === true) {
           invite = "";
-          notice =
+          messages.add.notice =
             "追加の待機を終了しました。やり直すときは新しい端末で招待コードを作ってください。";
           return;
         }
         throw cause;
       } finally {
         qrStarting = undefined;
+        kitPreparing = false;
       }
       invite = "";
       name = "";
       if (kitKey === null) {
         qrJob = job;
-        notice = job.retryingSigner
+        messages.add.notice = job.retryingSigner
           ? "残りの追加の準備ができました。新しい端末の画面で完了を待っています。"
           : "追加の準備ができました。新しい端末の画面で完了を待っています。";
         void settle(job);
       } else {
         const jobToPublish = { key: kitKey, finish: job.finish };
         kitJob = jobToPublish;
-        notice =
-          "キットのページでファイルを保存して読み戻してください。登録が済むと権限ログを公開します。このページを閉じた場合は、開き直すと公開を再開します。";
+        messages.add.notice = KIT_WAITING_NOTICE;
         void settleKit(jobToPublish);
       }
-    });
+    }, "add");
   }
 
   function startScan(): void {
     if (busy || scanning) return;
-    error = "";
+    formError = "";
     scanning = true;
   }
 
   async function runSas(ui: SasUi, signal: AbortSignal): Promise<void> {
     const account = app.account;
     if (!account) return;
-    const job = await offerSas(account, normalizedSid, name.trim() || "新しい端末", ui, signal);
+    const job = await deviceEnv().offerSas(
+      account,
+      normalizedSid,
+      name.trim() || "新しい端末",
+      ui,
+      signal,
+    );
     try {
       /* oxlint-disable eslint/no-await-in-loop -- Poll this attempt's account and exact device. */
       while (!signal.aborted) {
         if (await job.completed()) {
           signal.throwIfAborted();
           await app.refreshMembership().catch(ignore);
-          if (!signal.aborted) notice = "端末が追加されました。";
+          if (!signal.aborted) messages.add.notice = "端末が追加されました。";
           return;
         }
         await sleep(3000, signal);
@@ -231,6 +366,15 @@
     }
   }
 
+  /** 照合の試行が終わるまで、照合の部品を外さない（シートを閉じない）。試行の処理は `runSas` のまま。 */
+  async function runSasInSheet(ui: SasUi, signal: AbortSignal): Promise<void> {
+    try {
+      await runSas(ui, signal);
+    } finally {
+      sasDone = true;
+    }
+  }
+
   // 検査だけ。承認（「追加する」）まで登録を始めず、読んだ文字列を記録も外部送信もしない。
   function scanned(text: string): void {
     if (!scanning) return;
@@ -238,32 +382,34 @@
     const origin = app.account?.api.origin;
     try {
       if (origin === undefined) throw new Error();
-      pairingInvite(text, origin);
+      deviceEnv().pairingInvite(text, origin);
     } catch {
-      error = "端末を追加する QR コードではありません。招待コードを貼り付けてください。";
+      formError = "端末を追加する QR コードではありません。招待コードを貼り付けてください。";
       return;
     }
     invite = text;
-    notice = "招待コードを読み取りました。内容を確かめて「追加する」を押してください。";
+    formNotice = "招待コードを読み取りました。内容を確かめて「追加する」を押してください。";
   }
 
   async function settleKit(job: KitJob): Promise<void> {
     if (waitingForKit || pageLifetime.signal.aborted) return;
     waitingForKit = true;
-    error = "";
+    messages.add.error = "";
     try {
       const result = await app.settleKit(job, pageLifetime.signal);
       if (result === "closed" || pageLifetime.signal.aborted) return;
       kitJob = undefined;
       if (result === "expired") {
-        notice = "";
-        error = "キットの登録を確認できませんでした。キットのページからやり直してください。";
+        messages.add.notice = "";
+        messages.add.error =
+          "キットの登録を確認できませんでした。キットのページからやり直してください。";
       } else {
-        notice = "キットの権限ログを公開しました。キットのページで確認を完了してください。";
+        messages.add.notice =
+          "キットの権限ログを公開しました。キットのページで確認を完了してください。";
       }
     } catch (cause) {
-      notice = "";
-      error = `キットの権限ログを公開できませんでした。${describeError(cause)}`;
+      messages.add.notice = "";
+      messages.add.error = `キットの権限ログを公開できませんでした。${describeError(cause)}`;
     } finally {
       waitingForKit = false;
     }
@@ -279,14 +425,14 @@
         if ((await job.completed()) && qrJob === job) {
           await job.finish().catch(ignore);
           await app.refreshMembership().catch(ignore);
-          if (qrJob === job) notice = "端末が追加されました。";
+          if (qrJob === job) messages.add.notice = "端末が追加されました。";
           return;
         }
       }
     } catch (cause) {
       if (qrJob !== job || pageLifetime.signal.aborted) return;
-      notice = "";
-      error =
+      messages.add.notice = "";
+      messages.add.error =
         cause instanceof DOMException && cause.name === "AbortError"
           ? "追加の時間が切れました。新しい招待コードでやり直してください。"
           : describeError(cause);
@@ -299,7 +445,8 @@
 
   function stopAdding(): void {
     if (qrStarting !== undefined) {
-      qrStarting.abort();
+      // 準備中の中止は、シートの「中止」と同じ確かめの窓を通す（2.3）。
+      sheets.requestClose("stop");
       return;
     }
     void guarded(async () => {
@@ -307,24 +454,41 @@
       if (job === undefined) return;
       qrJob = undefined;
       await job.finish();
-      notice = "追加の待機を終了しました。やり直すときは新しい端末で招待コードを作ってください。";
+      messages.add.notice =
+        "追加の待機を終了しました。やり直すときは新しい端末で招待コードを作ってください。";
+    }, "add");
+  }
+
+  /** 失効は、シートの上の確かめの窓（今の `window.confirm` の文）で確かめてから送る（1 章）。 */
+  function askRevoke(device: DeviceInfo): void {
+    const key = device.device_key;
+    sheets.ask(
+      revokeQuestion(device, self),
+      () => {
+        const current = selected;
+        return current?.device_key === key ? revokeStage(current, self) : null;
+      },
+      () => {
+        void revoke(device);
+      },
+    );
+  }
+
+  function sending(action: () => Promise<void>): Promise<void> {
+    if (busy) return Promise.resolve();
+    deviceSending = true;
+    return guarded(action, "device").finally(() => {
+      deviceSending = false;
     });
   }
 
   function revoke(device: DeviceInfo): Promise<void> {
-    const mine = device.device_key === self;
-    const text = mine
-      ? "この端末自身を失効します。このブラウザでは署名できなくなります。よろしいですか？"
-      : device.kind === "recovery_kit"
-        ? "このキットを失効します。72 時間の猶予のあとに効きます。よろしいですか？"
-        : `「${device.name}」を失効します。すぐ署名できなくなります。よろしいですか？`;
-    if (!confirm(text)) return Promise.resolve();
-    return guarded(async () => {
+    return sending(async () => {
       const account = app.account;
       if (account === undefined) return;
-      const result = await revokeDevice(account.api, device.device_key);
+      const result = await deviceEnv().revokeDevice(account.api, device.device_key);
       await app.refreshDevices().catch(ignore);
-      notice =
+      messages.device.notice =
         result.state === "revocation_pending"
           ? "キットを失効する手続きを始めました。72 時間後に効きます。それまでは取り消せます。"
           : "失効しました。";
@@ -332,11 +496,11 @@
   }
 
   function cancelGrace(device: DeviceInfo): Promise<void> {
-    return guarded(async () => {
+    return sending(async () => {
       const account = app.account;
       if (account === undefined) return;
-      await cancelRevocation(account.api, device.device_key);
-      notice = "キットの失効を取り消しました。";
+      await deviceEnv().cancelRevocation(account.api, device.device_key);
+      messages.device.notice = "キットの失効を取り消しました。";
       await app.refreshDevices().catch(ignore);
     });
   }
@@ -345,8 +509,8 @@
     return guarded(async () => {
       const account = app.account;
       if (account === undefined) return;
-      await cancelTransfer(account.api, id);
-      notice = "移管を取り消しました。";
+      await deviceEnv().cancelTransfer(account.api, id);
+      messages.page.notice = "移管を取り消しました。";
       await load2();
     });
   }
@@ -370,8 +534,32 @@
   {#if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
-    {#if notice}<p class="success" role="status">{notice}</p>{/if}
+    {#if messages.page.error}<p class="error" role="alert">{messages.page.error}</p>{/if}
+    {#if messages.page.notice}<p class="success" role="status">{messages.page.notice}</p>{/if}
+    {#if !deviceOpen}
+      {#if messages.device.error}<p class="error" role="alert">{messages.device.error}</p>{/if}
+      {#if messages.device.notice}
+        <p class="success" role="status">{messages.device.notice}</p>
+      {/if}
+    {/if}
+    {#if !addOpen}
+      <!-- 追加のシートを閉じたあと: 操作の様子と続ける手段を一か所だけ（4.2）。 -->
+      {#if messages.add.error}<p class="error" role="alert">{messages.add.error}</p>{/if}
+      {#if messages.add.notice}<p class="success" role="status">{messages.add.notice}</p>{/if}
+      {#if qrJob || (kitJob && !waitingForKit)}
+        <div class="actions">
+          {#if qrJob}
+            <button type="button" class="secondary" onclick={stopAdding}>追加をやめる</button>
+            <button type="button" onclick={() => void sheets.open("add")}>開く</button>
+          {:else if kitJob}
+            {@const job = kitJob}
+            <button type="button" onclick={() => settleKit(job)}>
+              キットの権限ログの公開を再試行
+            </button>
+          {/if}
+        </div>
+      {/if}
+    {/if}
 
     {#each outgoing as transfer (transfer.transfer_id)}
       <section class="warning" role="alert">
@@ -402,203 +590,72 @@
       </p>
     {/if}
 
-    <section class="card">
-      <h2>一覧</h2>
-      <ul class="plain">
-        {#each visible as device (device.device_key)}
-          {@const grace = kitGraceMessage(device, now)}
-          {@const pending = kitPublicationPending(device)}
-          <li class="card">
-            <div class="row">
-              <div>
-                <strong>{device.name}</strong>
-                {#if device.device_key === self}<span class="badge ok">この端末</span>{/if}
-                <div class="muted">
-                  {KIND_LABELS[device.kind]}・{pending
-                    ? "権限ログの公開待ち"
-                    : STATE_LABELS[device.state]}・追加 {when(device.created_at)}
-                  {#if device.kit_generation !== undefined}
-                    ・世代 {device.kit_generation}{!pending &&
-                    device.kit_generation === list?.current_kit_generation
-                      ? "（最新）"
-                      : ""}
-                  {/if}
-                </div>
-              </div>
-              <div class="actions">
-                {#if device.state === "active" || device.state === "revocation_pending"}
-                  {#if device.state === "revocation_pending" && !kitGraceEnded(device, now)}
-                    <button
-                      type="button"
-                      class="secondary"
-                      disabled={busy}
-                      onclick={() => cancelGrace(device)}
-                    >
-                      失効を取り消す
-                    </button>
-                  {/if}
-                  <button
-                    type="button"
-                    class="danger"
-                    disabled={busy}
-                    onclick={() => revoke(device)}
-                  >
-                    失効する
-                  </button>
-                {/if}
-              </div>
-            </div>
-            {#if grace !== undefined}
-              <p class="warning" role="alert">{grace}</p>
-            {:else if kitGraceEnded(device, now)}
-              <p class="warning" role="status">
-                失効の期限に達しました。もう取り消せません。一覧を更新しています。
-              </p>
-            {/if}
-          </li>
-        {/each}
-      </ul>
-      {#if revoked.length > 0}
-        <details>
-          <summary class="muted">失効済み（{revoked.length}）</summary>
-          <ul class="plain">
-            {#each revoked as device (device.device_key)}
-              <li class="muted">{device.name}（{KIND_LABELS[device.kind]}）</li>
-            {/each}
-          </ul>
-        </details>
-      {/if}
-    </section>
-
-    <section class="card">
-      <h2>端末を追加する</h2>
-      <p class="warning">
-        <span class="note-title">心当たりのある端末だけ追加してください</span>
-        追加した端末は、あなたの署名の持ち分の一部を持ちます。知らない QR は読み取らないでください。
-      </p>
-      <p class="muted">
-        新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。
-        復旧キットの場合は、キットのページで「最初のキットを作る・作り直す」を選んでコードを作り、ここで種類を「復旧キット」にしてください。
-      </p>
-      {#if comparing}
-        <SasSession
-          role="d1"
-          page={pageLifetime.signal}
-          run={runSas}
-          close={() => {
-            comparing = false;
-            sid = "";
-          }}
-        />
-      {:else}
-        <form
-          autocomplete="off"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void add();
-          }}
-        >
-          <label for="invite">招待コード</label>
-          <textarea
-            id="invite"
-            bind:value={invite}
-            required
-            spellcheck="false"
-            rows="3"
-            placeholder="rime-pair:…"></textarea>
-          {#if scanning}
-            <QrScanner
-              onText={scanned}
-              pasteHint="招待コードを貼り付けてください。"
-              onFailure={(message) => {
-                scanning = false;
-                error = message;
-              }}
-              onCancel={() => {
-                scanning = false;
-              }}
-            />
-          {/if}
-          <div class="actions">
-            <button
-              type="button"
-              class="secondary"
-              onclick={startScan}
-              disabled={busy || scanning || kitJob !== undefined}
-            >
-              QR を読み取る
-            </button>
-          </div>
-          <label for="dname">名前</label>
-          <input
-            id="dname"
-            type="text"
-            bind:value={name}
-            maxlength="64"
-            placeholder="例: 仕事用のパソコン"
-          />
-          <label for="kind">種類</label>
-          <select id="kind" bind:value={kind}>
-            <option value="browser">ブラウザ</option>
-            <option value="recovery_kit">復旧キット</option>
-          </select>
-          <div class="actions">
-            <button
-              type="submit"
-              disabled={busy ||
-                scanning ||
-                kitJob !== undefined ||
-                qrJob !== undefined ||
-                invite.trim() === "" ||
-                load?.full === true}
-            >
-              追加する
-            </button>
-          </div>
-        </form>
-        {#if kind === "browser" && !scanning && !qrJob && !qrStarting && !kitJob}
-          <form
-            autocomplete="off"
-            onsubmit={(event) => {
-              event.preventDefault();
-              if (!busy && isSid(normalizedSid)) {
-                error = "";
-                notice = "";
-                comparing = true;
-              }
-            }}
+    <h2 class="section">一覧</h2>
+    <ul class="list devices">
+      {#each visible as device (device.device_key)}
+        {@const grace = kitGraceMessage(device, now)}
+        {@const pending = kitPublicationPending(device)}
+        <li class="linked">
+          <button
+            type="button"
+            class="rowlink"
+            onclick={() => void sheets.open("device", { d: devicePrefix(device) })}
           >
-            <label for="sas-code">照合コード（カメラなし）</label>
-            <input
-              id="sas-code"
-              bind:value={sid}
-              spellcheck="false"
-              autocapitalize="off"
-              autocorrect="off"
-            />
-            <p class="muted">追加する端末の画面に表示された 32 桁のコードを入力してください。</p>
-            <button
-              type="submit"
-              class="secondary"
-              disabled={busy || !isSid(normalizedSid) || load?.full === true}
-            >
-              絵文字で照合する
-            </button>
-          </form>
-        {/if}
-      {/if}
-      {#if qrJob || qrStarting}
-        <button type="button" class="secondary" onclick={stopAdding}> 追加を中止 </button>
-      {/if}
-      {#if kitJob && !waitingForKit}
-        {@const job = kitJob}
-        <button type="button" onclick={() => settleKit(job)}>キットの権限ログの公開を再試行</button>
-      {:else if pendingPublication && !waitingForKit}
+            <span class="ic">
+              <Icon name={device.kind === "recovery_kit" ? "key" : "phone"} />
+            </span>
+            <span class="tx">
+              <b>
+                {device.name}
+                {#if device.device_key === self}<span class="badge ok">この端末</span>{/if}
+              </b>
+              <span>
+                {KIND_LABELS[device.kind]}・{pending
+                  ? "権限ログの公開待ち"
+                  : STATE_LABELS[device.state]}・追加 {when(device.created_at)}
+                {#if device.kit_generation !== undefined}
+                  ・世代 {device.kit_generation}{!pending &&
+                  device.kit_generation === list?.current_kit_generation
+                    ? "（最新）"
+                    : ""}
+                {/if}
+              </span>
+            </span>
+            <span class="go"><Icon name="chev" /></span>
+          </button>
+          {#if grace !== undefined}
+            <p class="warning row-note" role="alert">{grace}</p>
+          {:else if kitGraceEnded(device, now)}
+            <p class="warning row-note" role="status">
+              失効の期限に達しました。もう取り消せません。一覧を更新しています。
+            </p>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+    {#if revoked.length > 0}
+      <details class="revoked">
+        <summary class="muted">失効済み（{revoked.length}）</summary>
+        <ul class="plain">
+          {#each revoked as device (device.device_key)}
+            <li class="muted">{device.name}（{KIND_LABELS[device.kind]}）</li>
+          {/each}
+        </ul>
+      </details>
+    {/if}
+    {#if pendingPublication && !waitingForKit && kitJob === undefined}
+      <div class="actions">
         <button type="button" disabled={busy} onclick={() => guarded(() => app.refreshDevices())}>
           キットの権限ログの公開を再試行
         </button>
-      {/if}
-    </section>
+      </div>
+    {/if}
+
+    <div class="actions">
+      <button type="button" class="add-device" onclick={() => void sheets.open("add")}>
+        <Icon name="plus" /> 端末を追加する
+      </button>
+    </div>
 
     <h2 class="section">復旧キット</h2>
     <ul class="list">
@@ -627,4 +684,188 @@
 
 {#if sheets.sheet?.kind === "kit"}
   <RecoveryKitSheet controller={sheets} count={kitCount} onDevicesPage />
+{:else if sheets.sheet?.kind === "device" && detail !== undefined}
+  {@const device = detail}
+  <DeviceDetailSheet
+    controller={sheets}
+    {device}
+    {self}
+    {now}
+    current={list?.current_kit_generation}
+    pending={kitPublicationPending(device)}
+    {busy}
+    error={messages.device.error}
+    notice={messages.device.notice}
+    onRevoke={() => {
+      askRevoke(device);
+    }}
+    onCancelGrace={() => void cancelGrace(device)}
+  />
+{:else if sheets.sheet?.kind === "add"}
+  <Sheet controller={sheets} title="端末を追加" full>
+    <p class="warning">
+      <span class="note-title">心当たりのある端末だけ追加してください</span>
+      追加した端末は、あなたの署名の持ち分の一部を持ちます。知らない QR は読み取らないでください。
+    </p>
+    {#if messages.add.error}<p class="error" role="alert">{messages.add.error}</p>{/if}
+    {#if formError}<p class="error" role="alert">{formError}</p>{/if}
+    {#if messages.add.notice}<p class="success" role="status">{messages.add.notice}</p>{/if}
+    {#if formNotice}<p class="success" role="status">{formNotice}</p>{/if}
+    <p class="muted">
+      新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。
+      復旧キットの場合は、キットのページで「最初のキットを作る・作り直す」を選んでコードを作り、ここで種類を「復旧キット」にしてください。
+    </p>
+    {#if comparing}
+      <SasSession
+        role="d1"
+        page={pageLifetime.signal}
+        run={runSasInSheet}
+        close={() => {
+          comparing = false;
+          sid = "";
+        }}
+      />
+    {:else}
+      <form
+        autocomplete="off"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void add();
+        }}
+      >
+        <label for="invite">招待コード</label>
+        <textarea
+          id="invite"
+          bind:value={invite}
+          required
+          spellcheck="false"
+          rows="3"
+          placeholder="rime-pair:…"></textarea>
+        {#if scanning}
+          <QrScanner
+            onText={scanned}
+            pasteHint="招待コードを貼り付けてください。"
+            onFailure={(message) => {
+              scanning = false;
+              formError = message;
+            }}
+            onCancel={() => {
+              scanning = false;
+            }}
+          />
+        {/if}
+        <div class="actions">
+          <button
+            type="button"
+            class="secondary"
+            onclick={startScan}
+            disabled={busy || scanning || kitJob !== undefined}
+          >
+            QR を読み取る
+          </button>
+        </div>
+        <label for="dname">名前</label>
+        <input
+          id="dname"
+          type="text"
+          bind:value={name}
+          maxlength="64"
+          placeholder="例: 仕事用のパソコン"
+        />
+        <label for="kind">種類</label>
+        <select id="kind" bind:value={kind}>
+          <option value="browser">ブラウザ</option>
+          <option value="recovery_kit">復旧キット</option>
+        </select>
+        <div class="actions">
+          <button
+            type="submit"
+            disabled={busy ||
+              scanning ||
+              kitJob !== undefined ||
+              qrJob !== undefined ||
+              invite.trim() === "" ||
+              load?.full === true}
+          >
+            追加する
+          </button>
+        </div>
+      </form>
+      {#if kind === "browser" && !scanning && !qrJob && !qrStarting && !kitJob}
+        <form
+          autocomplete="off"
+          onsubmit={(event) => {
+            event.preventDefault();
+            if (!busy && isSid(normalizedSid)) {
+              messages.add.error = "";
+              messages.add.notice = "";
+              formError = "";
+              formNotice = "";
+              sasDone = false;
+              comparing = true;
+            }
+          }}
+        >
+          <label for="sas-code">照合コード（カメラなし）</label>
+          <input
+            id="sas-code"
+            bind:value={sid}
+            spellcheck="false"
+            autocapitalize="off"
+            autocorrect="off"
+          />
+          <p class="muted">追加する端末の画面に表示された 32 桁のコードを入力してください。</p>
+          <button
+            type="submit"
+            class="secondary"
+            disabled={busy || !isSid(normalizedSid) || load?.full === true}
+          >
+            絵文字で照合する
+          </button>
+        </form>
+      {/if}
+    {/if}
+    {#if qrStarting}
+      <button type="button" class="secondary" onclick={stopAdding}>追加を中止</button>
+    {:else if qrJob}
+      <button type="button" class="secondary" onclick={stopAdding}>追加をやめる</button>
+    {/if}
+    {#if kitJob && !waitingForKit}
+      {@const job = kitJob}
+      <button type="button" onclick={() => settleKit(job)}>キットの権限ログの公開を再試行</button>
+    {/if}
+  </Sheet>
 {/if}
+
+<style>
+  .devices > li.linked {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+
+  /* 行の文（`.list .tx span` は段落の形）の中の「この端末」の札は、札の形のまま名前の横に置く。 */
+  .devices .tx b .badge {
+    display: inline-flex;
+    margin-left: 0.4rem;
+    color: var(--ok);
+    font-size: 0.78rem;
+    line-height: 1;
+    vertical-align: middle;
+  }
+
+  .row-note {
+    margin: 0 0.9rem 0.75rem;
+  }
+
+  .revoked {
+    margin: 0 0.25rem 0.8rem;
+  }
+
+  .add-device {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+  }
+</style>

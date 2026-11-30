@@ -3,6 +3,8 @@
 // 開閉・閉じ方・履歴・再読み込み・起動中の扱い・焦点・スクロール・形を確かめる（6.2 の 1〜4・8・9）。
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import {
+  devicesHook,
+  devicesLog,
   dialog,
   dragDown,
   expectNoBodyLock,
@@ -209,17 +211,39 @@ test.describe("復旧キット（iPhone の幅）: 再読み込み・直リン�
     await expect(kit.getByText("まだありません")).toHaveCount(0);
   });
 
-  test("端末のページ: シートの開閉で、ページの部品と入力は外れない（6.2 の 8）", async ({
+  // UI-S4 で端末の追加の欄はシート（`/devices?sheet=add`）に移った。ページに残るのは、追加の待機（ページの部品が
+  // 持つ処理と文）なので、それが復旧キットのシートの開閉で外れないことを見る（6.2 の 8）。
+  test("端末のページ: シートの開閉で、ページの部品と走っている追加の待機は外れない（6.2 の 8）", async ({
     page,
   }) => {
-    await start(page, devicesPage);
-    await page.getByLabel("招待コード").fill("rime-pair:試しの値");
-    await page.getByLabel("名前", { exact: true }).fill("試しの名前");
+    await useHarnessApp(page, { phase: "ready", devices: true });
+    await page.goto("/settings");
+    await page.goto("/devices");
+    await markDocument(page);
+    await page.getByRole("main").getByRole("button", { name: "端末を追加する" }).click();
+    const add = dialog(page, "端末を追加");
+    await add.getByLabel("招待コード").fill("rime-pair:試しの値");
+    await add.getByRole("button", { name: "追加する", exact: true }).click();
+    await devicesHook(page, "ready");
+    await add.getByRole("button", { name: "閉じる…" }).click();
+    await page
+      .getByRole("alertdialog", { name: "閉じますか？" })
+      .getByRole("button", { name: "閉じる", exact: true })
+      .click();
+    await expect(add).toHaveCount(0);
+    const waiting = page
+      .getByRole("main")
+      .getByText("追加の準備ができました。新しい端末の画面で完了を待っています。");
+    await expect(waiting).toBeVisible();
     await openFromPage(page, devicesPage);
     await page.getByRole("button", { name: "閉じる", exact: true }).click();
     await expect(page).toHaveURL(/\/devices$/u);
-    await expect(page.getByLabel("招待コード")).toHaveValue("rime-pair:試しの値");
-    await expect(page.getByLabel("名前", { exact: true })).toHaveValue("試しの名前");
+    await expect(waiting).toBeVisible();
+    await expect(
+      page.getByRole("main").getByRole("button", { name: "追加をやめる" }),
+    ).toBeVisible();
+    expect(await devicesLog(page)).toMatchObject({ addCalls: 1, aborted: 0 });
+    expect(await sameDocument(page)).toBe(true);
     // 入力した値は URL に入らない。
     await openFromPage(page, devicesPage);
     expect(page.url()).not.toContain("rime-pair");

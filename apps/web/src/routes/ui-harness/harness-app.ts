@@ -15,8 +15,10 @@ import { Connection } from "../../lib/storage/connection.ts";
 import type { Account } from "../../lib/ui/account-flow.ts";
 import type { AppState } from "../../lib/ui/app.svelte.ts";
 import { useHarnessConnectEnv } from "../../lib/ui/connect-flow.svelte.ts";
+import { useHarnessDeviceEnv } from "../../lib/ui/device-sheets.ts";
 import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
 import { harnessConnectEnv, type HarnessConnectConfig } from "./harness-connect.ts";
+import { harnessDeviceEnv } from "./harness-devices.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 interface HarnessAppConfig {
@@ -29,6 +31,8 @@ interface HarnessAppConfig {
   kits?: number;
   /** 接続のシートの処理を作り物にする（`harness-connect.ts`）。 */
   connect?: HarnessConnectConfig;
+  /** 端末のシートの処理（追加・照合・失効・復旧キット）を作り物にする（`harness-devices.ts`）。 */
+  devices?: boolean;
 }
 
 const KEY = "rimeUiHarnessApp";
@@ -94,6 +98,7 @@ function finish(app: AppState, config: HarnessAppConfig): void {
     app.publishedMembers = new Set(list.devices.map((entry) => entry.device_key));
     app.persistent = true;
     app.push = "granted";
+    if (config.devices === true) useHarnessDeviceEnv(harnessDeviceEnv(app));
     app.phase = "ready";
   } else if (config.phase === "failed") {
     app.failure = "試しの起動の失敗";

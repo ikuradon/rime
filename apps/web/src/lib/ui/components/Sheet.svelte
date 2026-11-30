@@ -117,7 +117,8 @@
     <div class="sheet-grabber" bind:this={grabber} aria-hidden="true"></div>
     <div class="sheet-head">
       <h2 id={`${id}-title`} tabindex="-1" bind:this={heading}>{title}</h2>
-      {#if guard === null}
+      {#if guard === null || guard.hold === true}
+        <!-- 短い送信の間（`hold`）は「×」のまま。押すと理由の一行だけを出す（4.2）。 -->
         <button
           type="button"
           class="sheet-close"
