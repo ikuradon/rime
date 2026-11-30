@@ -15,13 +15,8 @@
   import { confirmationJob, landingRoute } from "../lib/ui/confirmation-diagnostics.ts";
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
   import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
-  import { watchSharedApprovals } from "../lib/ui/shared-navigation.ts";
-  import {
-    autoNavigationHeld,
-    onAutoNavigationRelease,
-    provideLandingProbe,
-    setPendingApprovals,
-  } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+  import { watchApprovalsForSheets } from "../lib/ui/sheet/approval-watch.ts";
+  import { provideLandingProbe } from "../lib/ui/sheet/auto-navigation.svelte.ts";
   import { leaveFromPage } from "../lib/ui/sheet/leave-guard.ts";
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
@@ -41,7 +36,7 @@
   let approvalBanner = $state<{ count: number; query: string }>();
   let diagnostics: WorkerDiagnostics | undefined;
   let pendingLanding: URL | undefined;
-  let approvalWatcher: ReturnType<typeof watchSharedApprovals> | undefined;
+  let approvalWatcher: ReturnType<typeof watchApprovalsForSheets> | undefined;
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
   let observer = $state<PageObserver>();
 
@@ -95,9 +90,10 @@
 
   $effect(() => {
     const account = app.account;
+    // シートの開き始めから閉じる確定まで自動遷移を止め、閉じる確定で見直す（docs/ui-sheets.md 3.4）。
     approvalWatcher =
       app.phase === "ready" && account?.api.protocol === 2
-        ? watchSharedApprovals(
+        ? watchApprovalsForSheets(
             account,
             (url) => {
               if (pendingLanding !== undefined) return;
@@ -120,23 +116,17 @@
               });
             },
             (count, url) => {
-              const banner =
+              approvalBanner =
                 url === undefined
                   ? undefined
                   : { count, query: new URL(url, location.origin).searchParams.toString() };
-              approvalBanner = banner;
-              // 開いているシートの上の帯（docs/ui-sheets.md 3.4）。数と URL は今のバナーと同じ。
-              setPendingApprovals(banner);
             },
-            // シートの開き始めから閉じる確定まで、自動遷移を止める。
-            { held: autoNavigationHeld },
           )
         : undefined;
     return () => {
       approvalWatcher?.stop();
       approvalWatcher = undefined;
       approvalBanner = undefined;
-      setPendingApprovals(undefined);
     };
   });
 
@@ -194,18 +184,8 @@
     },
   };
 
-  function connectSheets(): () => void {
-    // シートが閉じることを確定したら、外の出来事を待たずに承認待ちを見直す（docs/ui-sheets.md 3.4）。
-    const stopRelease = onAutoNavigationRelease(() => {
-      approvalWatcher?.recheck();
-    });
-    // 通知からの着地（R1c）は、シートのガードを通さない。
-    const stopLandingProbe = provideLandingProbe(() => pendingLanding !== undefined);
-    return () => {
-      stopRelease();
-      stopLandingProbe();
-    };
-  }
+  // 通知からの着地（R1c）は、シートのガードを通さない。
+  onMount(() => provideLandingProbe(() => pendingLanding !== undefined));
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- the app shell owns these listeners and their cleanup
   onMount(() => {
@@ -247,9 +227,7 @@
     document.addEventListener("visibilitychange", clean);
     worker?.addEventListener("controllerchange", clean);
     const cleanupTimer = setInterval(clean, 30_000);
-    const stopSheets = connectSheets();
     return () => {
-      stopSheets();
       document.removeEventListener("visibilitychange", clean);
       worker?.removeEventListener("controllerchange", clean);
       clearInterval(cleanupTimer);

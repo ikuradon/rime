@@ -1,3 +1,7 @@
+<script module lang="ts">
+  declare const RIME_UI_HARNESS: boolean;
+</script>
+
 <script lang="ts">
   import { asset, resolve } from "$app/paths";
   import { APP_NAME } from "#lib";
@@ -15,6 +19,8 @@
         (device.state === "active" || device.state === "revocation_pending"),
     ).length ?? 0,
   );
+  // シートの試しの入口（docs/ui-sheets.md 6.3）。試験用のビルドだけ。製品のビルドには入らない。
+  const homeHarness = RIME_UI_HARNESS ? import("./ui-harness/HomeHarness.svelte") : undefined;
   const activeBrowsers = $derived(
     app.list?.devices.filter((d) => d.kind === "browser" && d.state === "active").length ?? 0,
   );
@@ -160,3 +166,9 @@
     </section>
   {/if}
 </main>
+
+{#if homeHarness !== undefined}
+  {#await homeHarness then { default: HomeHarness }}
+    <HomeHarness />
+  {/await}
+{/if}

@@ -153,13 +153,17 @@ test.describe("R1c の着地とハッシュ", () => {
   }) => {
     await page.goto("/ui-harness/other");
     await page.goto(`/?sheet=connect#approve&${confirmQuery}`);
-    await expect(page).toHaveURL(/\/\?sheet=connect$/u);
+    // 確認ページへは移らず、ハッシュは消える。試験用のビルドではホームにもシートの制御があり、ホームの表に無い
+    // `sheet=connect` は 3.3 のとおり置き換えで外れる（S3 でホームに接続のシートが入るまで）。
+    await expect(page).toHaveURL(/\/$/u);
+    await expect(page.getByText("この画面は開けませんでした。")).toBeVisible();
     await page.waitForTimeout(300);
-    await expect(page).toHaveURL(/\/\?sheet=connect$/u);
+    await expect(page).toHaveURL(/\/$/u);
     await page.goBack();
     await expect(page.getByRole("heading", { name: "別のルート" })).toBeVisible();
     await page.goForward();
-    await expect(page).toHaveURL(/\/\?sheet=connect$/u);
+    await expect(page).toHaveURL(/\/$/u);
+    expect(await page.evaluate(() => location.hash)).toBe("");
   });
 
   test("試しのページの sheet= 付きの URL でも、#approve& は消えて、開閉と戻る・進むで戻ってこない", async ({

@@ -23,6 +23,7 @@ import { shouldBlockLeave } from "./leave-guard.ts";
 import {
   sameTarget,
   sheetFromUrl,
+  validTarget,
   withSheet,
   withoutSheet,
   type SheetKinds,
@@ -171,12 +172,14 @@ export class SheetController {
   /** ページのボタンから開く（通常の push）。 */
   async open(kind: string, params: Readonly<Record<string, string>> = {}): Promise<void> {
     if (this.sheet !== null || this.busy !== "idle" || this.#pendingBack !== undefined) return;
+    const target = { kind, params };
+    // 表に無い種類・定義していない引数・形の違う値は開かない（URL と履歴に書かない。3.1）。
+    if (!validTarget(this.#options.kinds, target)) return;
     this.#hold();
     const active = document.activeElement;
     this.#opener = active instanceof HTMLElement && active !== document.body ? active : null;
     this.pageNotice = null;
     this.notice = null;
-    const target = { kind, params };
     this.sheet = { ...target, fromUrl: false };
     await this.#step("opening", () =>
       this.#own(withSheet(new URL(location.href), this.#options.kinds, target), {
@@ -190,6 +193,7 @@ export class SheetController {
     const current = this.sheet;
     if (current === null || this.busy !== "idle" || this.guarded) return;
     const target = { kind, params };
+    if (!validTarget(this.#options.kinds, target)) return;
     this.notice = null;
     // 今のシートを閉じてから開く（重ねない）。その間に URL の照合が走っても、元のシートを開き直さない。
     await this.#step("opening", async () => {
@@ -299,9 +303,7 @@ export class SheetController {
 
   #showConfirm(source: CloseSource, guard: SheetGuard, retry?: () => void): void {
     if (this.confirming !== null) return;
-    const active = document.activeElement;
-    if (active instanceof HTMLElement && active.closest("dialog.sheet") !== null)
-      this.#returnFocus ??= active;
+    this.#returnFocus ??= sheetFocus();
     this.#retry = retry;
     this.notice = null;
     this.confirming = { source, guard };
@@ -410,7 +412,11 @@ export class SheetController {
       }
       this.#finishClose();
     }
-    if (target === null) return;
+    if (target === null) {
+      // 開いているシートも開く対象も無い（読み込み中の対象を戻るで取り消したなど）。止めを外して見直す。
+      this.#unhold();
+      return;
+    }
     this.#hold();
     if (target === "invalid") {
       void this.#drop();
@@ -430,9 +436,8 @@ export class SheetController {
   }
 
   async #restack(current: OpenSheet): Promise<void> {
-    const active = document.activeElement;
-    if (active instanceof HTMLElement && active.closest("dialog.sheet") !== null)
-      this.#returnFocus = active;
+    // 確かめの窓を出している間は、窓を出す前に覚えた位置をそのまま使う（窓の中のボタンで上書きしない）。
+    if (this.confirming === null) this.#returnFocus = sheetFocus();
     await this.#step("restacking", () =>
       this.#own(withSheet(new URL(location.href), this.#options.kinds, current), {
         state: { sheetDoc: docId, sheetSeq: (sequence += 1) },
@@ -476,6 +481,16 @@ export class SheetController {
           };
     this.#showConfirm("navigate", guard, retry);
   }
+}
+
+/** 今の焦点が、シートの本体（確かめの窓の外）にあればその要素。 */
+function sheetFocus(): HTMLElement | null {
+  const active = document.activeElement;
+  return active instanceof HTMLElement &&
+    active.closest("dialog.sheet") !== null &&
+    active.closest("dialog.confirm-window") === null
+    ? active
+    : null;
 }
 
 /** 描き直しのあとで焦点を動かす。 */

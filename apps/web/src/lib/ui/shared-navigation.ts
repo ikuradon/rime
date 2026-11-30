@@ -170,6 +170,8 @@ export interface SharedApprovalWatchOptions {
    * closing is settled, including a refused back that is being restacked. Read wherever a route is checked.
    */
   held?: () => boolean;
+  /** The mailbox the check reads. Defaults to the account's; the sheet harness passes a fixed one. */
+  mailbox?: Pick<SharedMailbox, "list" | "read">;
 }
 
 /** Only a visible page with a verified account wakes the worker or offers a confirmation. */
@@ -178,10 +180,12 @@ export function watchSharedApprovals(
   account: Account,
   navigate: (url: string) => void,
   updateBanner: (count: number, url: string | undefined) => void,
-  { held = () => false }: SharedApprovalWatchOptions = {},
+  {
+    held = () => false,
+    mailbox = new SharedMailbox(account.rt.db),
+  }: SharedApprovalWatchOptions = {},
 ) {
-  const { accountId, key, rt, api } = account;
-  const mailbox = new SharedMailbox(rt.db);
+  const { accountId, key, api } = account;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   const visited = new Set<string>();

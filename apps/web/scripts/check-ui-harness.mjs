@@ -19,6 +19,9 @@ const harnessMarkers = [
   "1 秒後に段階を進める",
   "ページの寿命の中止",
   "試しの操作を中止しますか？",
+  "ホームのガードのシート",
+  "本物の見張りを始める（試し）",
+  "rimeUiHarness",
 ];
 // leave-guard.ts の、試験用のビルドだけで残る印。
 const leaveMarkers = ["rimeLeaveConfirm", "armed"];

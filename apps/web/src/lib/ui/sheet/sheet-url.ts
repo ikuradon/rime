@@ -16,6 +16,30 @@ export interface SheetTarget {
   params: Readonly<Record<string, string>>;
 }
 
+/** 定義していない種類・引数・形のシートを URL に書こうとした（3.1 の「入れないもの」を守る）。 */
+export class SheetUrlError extends Error {
+  constructor() {
+    super("sheet target is not defined for this page");
+    this.name = "SheetUrlError";
+  }
+}
+
+/** 種類が表にあり、引数がその種類の名前と形にちょうど合う。 */
+export function validTarget(kinds: SheetKinds, target: SheetTarget): boolean {
+  const spec = Object.hasOwn(kinds, target.kind) ? kinds[target.kind] : undefined;
+  if (spec === undefined) return false;
+  const shapes = spec.params ?? {};
+  const names = Object.keys(target.params);
+  return (
+    names.length === Object.keys(shapes).length &&
+    names.every((name) => {
+      const shape = Object.hasOwn(shapes, name) ? shapes[name] : undefined;
+      const value = target.params[name];
+      return shape !== undefined && value !== undefined && shape.test(value);
+    })
+  );
+}
+
 /** `null`: `sheet=` が無い。`"invalid"`: このページで開けない種類、または引数の形が違う。 */
 export function sheetFromUrl(url: URL, kinds: SheetKinds): SheetTarget | "invalid" | null {
   const kind = url.searchParams.get("sheet");
@@ -42,7 +66,9 @@ export function withoutSheet(url: URL, kinds: SheetKinds): URL {
   return next;
 }
 
+/** 書く前に `validTarget` で確かめ、合わなければ `SheetUrlError`（URL にも履歴にも書かない）。 */
 export function withSheet(url: URL, kinds: SheetKinds, target: SheetTarget): URL {
+  if (!validTarget(kinds, target)) throw new SheetUrlError();
   const next = withoutSheet(url, kinds);
   next.searchParams.set("sheet", target.kind);
   for (const [name, value] of Object.entries(target.params)) next.searchParams.set(name, value);

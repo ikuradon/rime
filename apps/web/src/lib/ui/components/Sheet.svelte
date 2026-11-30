@@ -282,7 +282,8 @@
   /* 中央の窓: 幅 40rem 以上かつ高さ 30rem 以上。つまみは出さない。 */
   @media (min-width: 40rem) and (min-height: 30rem) {
     dialog.sheet {
-      inset: 0;
+      /* キーボードが出ている間は、見える領域（visualViewport）の上下の間の中央に置く。 */
+      inset: var(--sheet-vv-top, 0px) 0 var(--sheet-vv-bottom, 0px) 0;
       margin: auto;
       width: min(40rem, 100vw - 2rem);
       height: fit-content;
@@ -292,7 +293,16 @@
     }
 
     dialog.sheet.full {
-      height: min(48rem, 100dvh - 4rem);
+      height: min(48rem, var(--sheet-vv-height, 100dvh) - 4rem);
+    }
+
+    dialog.sheet:global([data-keyboard="open"]) {
+      height: fit-content;
+      max-height: min(48rem, var(--sheet-vv-height, 100dvh) - 1rem);
+    }
+
+    dialog.sheet.full:global([data-keyboard="open"]) {
+      height: min(48rem, var(--sheet-vv-height, 100dvh) - 1rem);
     }
 
     .sheet-grabber {

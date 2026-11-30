@@ -14,6 +14,7 @@
   } from "../../lib/ui/sheet/auto-navigation.svelte.ts";
   import Counted from "./Counted.svelte";
   import { harness } from "./harness-state.svelte.ts";
+  import { startHarnessWatcher, watch } from "./harness-watcher.svelte.ts";
 
   const TARGET = "0123456789abcdef";
   const KNOWN = new Set([TARGET]);
@@ -132,6 +133,11 @@
     },
   });
 
+  let stopWatcher: (() => void) | undefined;
+  onDestroy(() => {
+    stopWatcher?.();
+  });
+
   const filler = Array.from({ length: 40 }, (_, index) => index + 1);
 </script>
 
@@ -183,6 +189,17 @@
       形の違う対象（試し）
     </button>
   </div>
+  <div class="actions">
+    <button
+      type="button"
+      class="secondary"
+      onclick={() => {
+        stopWatcher ??= startHarnessWatcher();
+      }}
+    >
+      本物の見張りを始める（試し）
+    </button>
+  </div>
   <p><a href={resolve("/ui-harness/other")}>別のルートへ</a></p>
   <p>
     <a href={resolve(`/ui-harness?sheet=target&t=${TARGET}`)}>対象のあるシート（URL のリンク）</a>
@@ -203,6 +220,10 @@
     <dd data-testid="ticks">{op?.ticks ?? 0}</dd>
     <dt>自動遷移</dt>
     <dd data-testid="hold">{autoNavigation.holds > 0 ? "止めています" : "止めていません"}</dd>
+    <dt>本物の見張り</dt>
+    <dd data-testid="watcher">{watch.running ? "動いています" : "止まっています"}</dd>
+    <dt>照合の問い合わせ</dt>
+    <dd data-testid="outcome-requests">{watch.requests}</dd>
     <dt>見直し</dt>
     <dd data-testid="rechecks">{harness.rechecks}</dd>
     <dt>制御</dt>

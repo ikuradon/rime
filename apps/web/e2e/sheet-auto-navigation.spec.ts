@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function -- Playwright の試験: 利用者の一つの流れを一つの試験に順に書き、ブラウザ・SW の中の値を読む */
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- Playwright の試験: 利用者の一つの流れを一つの試験に順に書き、ブラウザ・SW の中の値を読む */
 // 自動遷移の通し（6.3 の自動遷移 (a)〜(d)、差し戻し 1 の F5）。本物の見張り（watchSharedApprovals）と、
 // ルートと同じ配線（watchApprovalsForSheets）を、試しのページの承認待ち一件（照合の返事は試験が決める）でつなぐ。
 import { expect, test, type Page } from "@playwright/test";

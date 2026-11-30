@@ -1,0 +1,47 @@
+/**
+ * 承認の見張りと、シートの取り決めの配線（docs/ui-sheets.md 3.4）。ルート（`+layout.svelte`）が使い、
+ * 試しのページも同じ配線を通す。
+ *
+ * - シートの開き始めから閉じる確定まで、自動遷移を止める（`held`）。
+ * - 最後の止めが外れたら、外の出来事を待たずに一度見直す（`recheck`）。
+ * - 承認待ちの件数と確認ページの問い合わせを、シートの上の帯に写す（今のバナーと同じ数と URL）。
+ */
+import type { Account } from "../account-flow.ts";
+import { watchSharedApprovals, type SharedApprovalWatchOptions } from "../shared-navigation.ts";
+import {
+  autoNavigationHeld,
+  onAutoNavigationRelease,
+  setPendingApprovals,
+} from "./auto-navigation.svelte.ts";
+
+export function watchApprovalsForSheets(
+  account: Account,
+  navigate: (url: string) => void,
+  updateBanner: (count: number, url: string | undefined) => void,
+  options: Pick<SharedApprovalWatchOptions, "mailbox"> = {},
+): ReturnType<typeof watchSharedApprovals> {
+  const watcher = watchSharedApprovals(
+    account,
+    navigate,
+    (count, url) => {
+      updateBanner(count, url);
+      setPendingApprovals(
+        url === undefined
+          ? undefined
+          : { count, query: new URL(url, location.origin).searchParams.toString() },
+      );
+    },
+    { ...options, held: autoNavigationHeld },
+  );
+  const stopRelease = onAutoNavigationRelease(() => {
+    watcher.recheck();
+  });
+  return {
+    ...watcher,
+    stop: () => {
+      stopRelease();
+      watcher.stop();
+      setPendingApprovals(undefined);
+    },
+  };
+}

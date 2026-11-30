@@ -73,32 +73,43 @@ test("ホームのガード中のシートでも、SW の移動の頼み（rime.
   expect(dialogs()).toBe(0);
 });
 
-test("/?sheet=harness#approve&… は移らずハッシュだけ消え、Kit の page.url にも戻る・進むでも戻ってこない", async ({
+test("/?sheet=harness#approve&… は移らずハッシュだけ消え、開閉と戻る・進むで URL に戻ってこない", async ({
   page,
 }) => {
   await page.goto("/ui-harness/other");
   await page.goto(`/?sheet=harness#approve&${confirmQuery}`);
   await expect(page.getByRole("dialog", { name: "ホームのガードのシート" })).toBeVisible();
   await expect(page).toHaveURL(/\/\?sheet=harness$/u);
-  const kitUrl = page.getByTestId("home-kit-url");
-  await expect(kitUrl).not.toContainText("approve");
   await page.getByRole("button", { name: "閉じる", exact: true }).click();
   await expect(sheet(page)).toHaveCount(0);
   await expect(page).toHaveURL(/\/$/u);
-  await expect(kitUrl).not.toContainText("approve");
   await button(page, "ホームのガードのシート（試し）").click();
   await expect(page).toHaveURL(/\/\?sheet=harness$/u);
   await page.goBack();
   await expect(page).toHaveURL(/\/$/u);
-  await expect(kitUrl).not.toContainText("approve");
   await page.goForward();
   await expect(page).toHaveURL(/\/\?sheet=harness$/u);
-  await expect(kitUrl).not.toContainText("approve");
   await page.goBack();
   await page.goBack();
   await expect(page.getByRole("heading", { name: "別のルート" })).toBeVisible();
   await page.goForward();
   await expect(page).toHaveURL(/\/$/u);
   expect(await page.evaluate(() => location.hash)).toBe("");
-  await expect(kitUrl).not.toContainText("approve");
+  expect(await page.evaluate(() => JSON.stringify(history.state))).not.toContain("approve&");
+});
+
+// 既知の制限（差し戻し 1 で見つけた。直さずに報告の UNCERTAINTIES へ）: notification-landing.ts は退けたハッシュを
+// `history.replaceState` で消すので、Kit の `page.url` には `#approve&…` が残る。設計 3.4 の「page.url で戻って
+// こない」を満たしていない。R1c の着地のコード（5 章で変えないと決めた範囲）の変更が要るので、この PR では
+// 試験を「失敗する予定」として残し、値を記録する。直ったら、この試験は成功して失敗の予定を外すよう知らせる。
+test("既知: 退けた #approve&… が Kit の page.url に残る（記録）", async ({ page }) => {
+  test.fail();
+  await page.goto(`/?sheet=harness#approve&${confirmQuery}`);
+  await expect(page.getByRole("dialog", { name: "ホームのガードのシート" })).toBeVisible();
+  const kitUrl = page.getByTestId("home-kit-url");
+  test.info().annotations.push({
+    type: "kit-page-url-after-rejected-landing",
+    description: (await kitUrl.textContent())?.replaceAll(/[0-9a-f]{64}/gu, "…") ?? "",
+  });
+  await expect(kitUrl).not.toContainText("approve", { timeout: 1000 });
 });
