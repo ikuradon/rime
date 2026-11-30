@@ -11,8 +11,10 @@
  * 作り物のアカウントは版 1（`protocol: 1`）で、承認の見張り（版 2 だけ）は動かない。API はどれも失敗を返す。
  */
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
+import { Connection } from "../../lib/storage/connection.ts";
 import type { Account } from "../../lib/ui/account-flow.ts";
 import type { AppState } from "../../lib/ui/app.svelte.ts";
+import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 interface HarnessAppConfig {
@@ -105,8 +107,24 @@ export async function startHarnessApp(app: AppState): Promise<void> {
   }
   if (started) return;
   started = true;
-  harnessHooks()["finishBoot"] = () => {
+  const hooks = harnessHooks();
+  hooks["finishBoot"] = () => {
     finish(app, config);
+  };
+  // 表示中の失効（端末の一覧の更新で失効が確定したとき。`app.svelte.ts` の `refresh` と同じ入口）。
+  hooks["revoke"] = () => {
+    app.markRevoked();
+  };
+  // 診断の記録を一件置く（アカウントが使えない端末でも、保存した記録を読めることを確かめる）。
+  hooks["recordDiagnostic"] = async () => {
+    const db = new Connection();
+    try {
+      const diagnostics = new WorkerDiagnostics(db);
+      diagnostics.local("approval-landed", { job: "d".repeat(64) });
+      await diagnostics.flush();
+    } finally {
+      db.close();
+    }
   };
   if (config.hold === true) return;
   setTimeout(() => {

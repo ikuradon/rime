@@ -5,7 +5,10 @@
 //   `/diagnostics` に残る。
 // - シートの形では、これらの問い合わせを読まない・消さない。
 import { expect, test, type Page } from "@playwright/test";
+import { diagnosticsCommon } from "./diagnostics-common.ts";
 import { PROBE_ID, dialog, iPhone, records, useHarnessApp } from "./real-entry.ts";
+
+diagnosticsCommon("検証");
 
 test.use(iPhone);
 

@@ -52,3 +52,10 @@ test("on the devices page with kits: counts them and points at this page's add f
   expect(within(sheet).getByText(/このページの「端末を追加する」/u)).toBeTruthy();
   expect(within(sheet).queryByText(/端末のページの「端末を追加する」/u)).toBeNull();
 });
+
+test("when the kit count cannot be read, says neither 'none yet' nor a count (L73)", () => {
+  render(RecoveryKitSheet, { controller, count: undefined });
+  const sheet = screen.getByRole("dialog", { name: "復旧キット" });
+  expect(within(sheet).queryByText(/まだありません|登録している復旧キット/u)).toBeNull();
+  expect(within(sheet).getByRole("link", { name: "キットのページを開く" })).toBeTruthy();
+});

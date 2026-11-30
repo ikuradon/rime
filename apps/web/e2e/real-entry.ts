@@ -25,6 +25,14 @@ export async function finishBoot(page: Page): Promise<void> {
   });
 }
 
+/** 試験用のビルドの仕掛け（`rimeUiHarness`）を呼ぶ。 */
+export async function harnessCall(page: Page, name: "revoke" | "recordDiagnostic"): Promise<void> {
+  await page.evaluate(async (hook) => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => unknown>;
+    await hooks[hook]?.();
+  }, name);
+}
+
 export function dialog(page: Page, name: string): Locator {
   return page.getByRole("dialog", { name });
 }

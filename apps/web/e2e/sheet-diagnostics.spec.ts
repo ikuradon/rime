@@ -5,6 +5,7 @@
 //   SW と診断の記録を読める。
 // - 試験の通知の操作（NotificationProbe）と、その記録・問い合わせの消費が無い。`#probe=` を着地として扱わない。
 import { expect, test } from "@playwright/test";
+import { diagnosticsCommon } from "./diagnostics-common.ts";
 import {
   PROBE_ID,
   dialog,
@@ -19,6 +20,8 @@ import {
 } from "./real-entry.ts";
 
 const settingsSheet = /\/settings\/notifications\?sheet=diagnostics$/u;
+
+diagnosticsCommon("既定");
 
 for (const [label, device] of [
   ["iPhone の幅", iPhone],
