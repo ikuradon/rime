@@ -194,7 +194,12 @@
       const known = narrowings.get(op.client);
       if (known === undefined || known.narrowedAt !== narrowedAt)
         narrowings.set(op.client, {
-          phase: op.stage === "cancel" ? (op.cancelReason === "expired" ? "expired" : "cancelling") : "unconfirmed",
+          phase:
+            op.stage === "cancel"
+              ? op.cancelReason === "expired"
+                ? "expired"
+                : "cancelling"
+              : "unconfirmed",
           narrowedAt,
           op,
           ...(op.cancelReason === undefined ? {} : { reason: op.cancelReason }),
@@ -249,7 +254,8 @@
           () => null,
           (cause: unknown) => cause,
         );
-        phase = failure === null ? "reapproved" : await reapprovalOutcome(current, entry.op, failure);
+        phase =
+          failure === null ? "reapproved" : await reapprovalOutcome(current, entry.op, failure);
       } else if (SAVED_PHASES.has(entry.phase) && entry.op !== undefined)
         phase = await reapprovalOutcome(current, entry.op);
       if (failure instanceof CancelPending) op = failure.op;
@@ -353,31 +359,37 @@
       clearProgress(narrows);
     } catch (cause) {
       clearProgress(narrows);
-      // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
-      if (cause instanceof NarrowedOnly) {
-        // 取り消しは確定した。承認し直しが保留か、止まったかは、自分の操作の結果から決める（一覧は見ない）。
-        editing = undefined;
-        narrowings.set(cause.client, {
-          phase: cause.state,
-          narrowedAt: cause.narrowedAt,
-          ...(cause.op === undefined ? {} : { op: cause.op }),
-          ...failureDetail(cause.reason),
-        });
-      } else if (approvalFailureText(cause, !shared) !== undefined) {
-        editing = undefined;
-        error = approvalFailureText(cause, !shared) ?? "";
-      } else if (failureCode(cause) === "conflict") {
-        editing = undefined;
-        error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
-      } else if (logout === undefined) {
-        error = describeError(cause);
-      } else showLogoutFailure(cause);
+      showFailure(cause, logout);
     } finally {
       if (logout === undefined) await continueApprovals(current);
       await readRows(current);
       ending = undefined;
       busy = false;
     }
+  }
+
+  /** 操作の失敗を出す。承認の結果の文（5.1.1 の表）は、この操作について確かめたことだけを言う。 */
+  function showFailure(cause: unknown, logout: string | undefined): void {
+    const approval = approvalFailureText(cause, !shared);
+    // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
+    if (cause instanceof NarrowedOnly) {
+      // 取り消しは確定した。承認し直しが保留か、止まったかは、自分の操作の結果から決める（一覧は見ない）。
+      editing = undefined;
+      narrowings.set(cause.client, {
+        phase: cause.state,
+        narrowedAt: cause.narrowedAt,
+        ...(cause.op === undefined ? {} : { op: cause.op }),
+        ...failureDetail(cause.reason),
+      });
+    } else if (approval !== undefined) {
+      editing = undefined;
+      error = approval;
+    } else if (failureCode(cause) === "conflict") {
+      editing = undefined;
+      error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
+    } else if (logout === undefined) {
+      error = describeError(cause);
+    } else showLogoutFailure(cause);
   }
 
   // 版 1 では、block・取り消しの確定に、確定の前に許可した処理が終わりうることを添える（5.1.1 の既知の制限）。
@@ -528,7 +540,9 @@
           {#if phase === "paused" || phase === "unconfirmed"}
             <!-- 許可の今の効力は言わず、一覧（検証済み）の表示に任せる。 -->
             <p class="warning" role="status">
-              残す許可の承認し直しは、まだ確定していません{entry?.detail ? `（${entry.detail}）` : ""}。
+              残す許可の承認し直しは、まだ確定していません{entry?.detail
+                ? `（${entry.detail}）`
+                : ""}。
             </p>
           {:else if phase === "cancelling" || phase === "expired"}
             <p class="warning" role="status">

@@ -83,7 +83,7 @@ function parseJson(text: string | null): unknown {
   try {
     return JSON.parse(text ?? "null");
   } catch {
-    return undefined;
+    return null;
   }
 }
 
@@ -99,7 +99,11 @@ function hasCommon(value: Record<string, unknown>): boolean {
   );
 }
 
-function parseCopy(text: string | null, accountId: string, operationId: string) {
+function parseCopy(
+  text: string | null,
+  accountId: string,
+  operationId: string,
+): PendingApproval | undefined {
   const value = parseJson(text);
   if (
     !isRecord(value) ||

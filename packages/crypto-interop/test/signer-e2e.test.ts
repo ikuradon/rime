@@ -1205,7 +1205,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
       expect(sessions.find((row) => row.client_key === clientKey)?.state).toBe("known");
       // block のあとに新しく判断するジョブは、ログのスナップショットで拒否し、A の署名に至らない。
       const before = signSteps.length;
-      await expect(client.signEvent(draft())).rejects.toThrow();
+      await expect(client.signEvent(draft())).rejects.toThrow("blocked");
       expect(signSteps).toHaveLength(before);
     } finally {
       intercept = forwardJob;

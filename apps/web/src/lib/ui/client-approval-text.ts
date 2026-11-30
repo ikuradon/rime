@@ -32,18 +32,16 @@ export const BASIS_STALE =
 
 const UNSETTLED = "取り消しが確定したか、まだ確認できていません。";
 
+const CANCEL_TEXT: Record<CancelReason, string> = {
+  conflict: `この開始の要求は受け付けられませんでした。${UNSETTLED}`,
+  expired: `期限を過ぎたので、この承認し直しは続けません。${UNSETTLED}`,
+  changed: `画面に出したときから許可や接続が変わったので、この承認し直しは続けません。${UNSETTLED}`,
+  device: `別の端末の鍵で始めた操作なので、この承認し直しは続けません。${UNSETTLED}`,
+};
+
 /** cancel の段階の文（取り消しの確定は未確認）。 */
 export function cancelText(reason: CancelReason): string {
-  switch (reason) {
-    case "conflict":
-      return `この開始の要求は受け付けられませんでした。${UNSETTLED}`;
-    case "expired":
-      return `期限を過ぎたので、この承認し直しは続けません。${UNSETTLED}`;
-    case "changed":
-      return `画面に出したときから許可や接続が変わったので、この承認し直しは続けません。${UNSETTLED}`;
-    default:
-      return `別の端末の鍵で始めた操作なので、この承認し直しは続けません。${UNSETTLED}`;
-  }
+  return CANCEL_TEXT[reason];
 }
 
 /**

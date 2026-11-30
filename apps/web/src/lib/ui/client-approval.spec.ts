@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function, eslint/max-lines, eslint/max-classes-per-file -- one fake log and transport for every rule of the common approval flow */
+/* oxlint-disable eslint/max-lines-per-function, eslint/max-lines, eslint/max-classes-per-file, import/max-dependencies -- one fake log and transport for every rule of the common approval flow */
 // oxlint-disable vitest/no-conditional-in-test -- the fake transport and log select the step
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import type { ClientSession } from "@rime/api-types";
@@ -87,6 +87,7 @@ class FakeLog implements PermissionLog {
       secrets: new Set(),
       connectionSeq: (client) => connection.get(client) ?? 0,
       lastNarrowing: () => 0,
+      // oxlint-disable-next-line unicorn/no-useless-undefined -- 偽のログは、処理中の要求を持たない
       currentRequest: () => undefined,
     };
   }
@@ -193,6 +194,11 @@ async function copyOf(
     stage: "http",
     ...overrides,
   };
+}
+
+function cancelCopyOf(failure: unknown): PendingApproval {
+  if (!(failure instanceof CancelPending)) throw new TypeError("expected CancelPending");
+  return failure.op;
 }
 
 const copyKey = (operationId: string, version = 1) =>
@@ -411,7 +417,8 @@ test("R1(b): a stop needs a P of known origin, a head at or after P, a resolved 
   const { provisionalFrom: _, ...unknownOrigin } = op;
   expect(resolvedOutcome(log.snapshot(), unknownOrigin)).toBe("unconfirmed");
   expect(resolvedOutcome(log.snapshot(), { ...op, provisionalSeq: 11 })).toBe("unconfirmed");
-  const { connectionSeq: _absent, ...withoutConnection } = log.snapshot();
+  const withoutConnection: PermissionSnapshot = { ...log.snapshot() };
+  delete withoutConnection.connectionSeq;
   expect(resolvedOutcome(withoutConnection, op)).toBe("unconfirmed");
   log.connection.set(CLIENT, 10);
   expect(resolvedOutcome(log.snapshot(), op)).toBe("confirmed");
@@ -439,7 +446,9 @@ test("R5: new keys never match the old reader's prefix", async () => {
   writeCopy(settings, op);
   const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index));
   expect(keys).toEqual([copyKey(op.operationId)]);
-  expect(keys.some((key) => key?.startsWith(`rime.pending-approval:${ACCOUNT}:`))).toBe(false);
+  expect(keys.some((key) => key?.startsWith(`rime.pending-approval:${ACCOUNT}:`) === true)).toBe(
+    false,
+  );
 });
 
 test("R5: a copy of a newer version is not touched, and the same operation's version-1 copy is not advanced", async () => {
@@ -525,7 +534,7 @@ test("R5: when the cancel copy cannot be written it is removed; when neither wor
   // 保存には古い http が残る。メモリの cancel の写しで取り消しを続けられる。
   expect(loadPending(stuck).map((op) => op.stage)).toEqual(["http"]);
   log.refuse = undefined;
-  await expect(continueApproval(stuck, (residue as CancelPending).op)).rejects.toBeInstanceOf(
+  await expect(continueApproval(stuck, cancelCopyOf(residue))).rejects.toBeInstanceOf(
     ApprovalStopped,
   );
 });

@@ -103,7 +103,7 @@ beforeEach(() => {
   mocks.resumeLogouts.mockResolvedValue([]);
   mocks.listClients.mockResolvedValue([row(false)]);
   mocks.newerOperations.mockReturnValue([]);
-  mocks.continueApproval.mockResolvedValue(undefined);
+  mocks.continueApproval.mockResolvedValue(null);
   saved("none");
   mocks.saveGrant.mockResolvedValue("widened");
   mocks.revokeRange.mockResolvedValue("reapproved");
@@ -1086,6 +1086,12 @@ test("L73: a pause verified before another tab's ON is not stated as the current
 // ───── I3b-2t PR-1（設計 5.1.1）: 「止まった」は R1 の証拠があるときだけ。それ以外は未確認と、続ける手段 ─────
 
 const cancelCopy: PendingApproval = { ...mine, stage: "cancel", cancelReason: "conflict" };
+
+/** 失敗の種類のとおりの分類（`reapprovalOutcome` の、失敗を渡したときの規則）。 */
+function outcomeOf(cause: unknown): ClientReapproval.ReapprovalState {
+  if (cause instanceof ApprovalStopped) return "stopped";
+  return cause instanceof CancelPending ? "cancelling" : "unknown";
+}
 const LEGACY_NOTE = "取り消しの前に許可した処理が、すぐ後に終わることがあります。";
 
 test("R4: after a conflict whose cancel is not confirmed, the screen says the start was not accepted and offers to continue the cancel, never that it stopped", async () => {
@@ -1098,13 +1104,7 @@ test("R4: after a conflict whose cancel is not confirmed, the screen says the st
   // 取り消しの追記は、まだ確かめられない（続けても同じ）。結果の分類は、失敗の種類のとおり。
   mocks.continueApproval.mockRejectedValue(failure);
   mocks.reapprovalOutcome.mockImplementation((_settings, _op, cause) =>
-    Promise.resolve(
-      cause instanceof ApprovalStopped
-        ? "stopped"
-        : cause instanceof CancelPending
-          ? "cancelling"
-          : "unknown",
-    ),
+    Promise.resolve(outcomeOf(cause)),
   );
   render(Page);
   const user = userEvent.setup();

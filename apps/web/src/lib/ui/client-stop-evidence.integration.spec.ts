@@ -76,7 +76,7 @@ function bodyOf(options?: RequestInit): Record<string, unknown> {
 function withTransport(
   settings: ClientSettings,
   server: DeviceServer,
-  hook: (input: string | URL | Request, options?: RequestInit) => Promise<Response | undefined>,
+  hook: (input: string | URL | Request, options?: RequestInit) => Promise<Response | null>,
 ): ClientSettings {
   const api = new ApiClient(
     settings.api.origin,
@@ -93,7 +93,7 @@ function countingStarts(settings: ClientSettings, server: DeviceServer) {
   const starts: unknown[] = [];
   const tab = withTransport(settings, server, (input, options) => {
     if (isStart(input, options)) starts.push(bodyOf(options)["op_id"]);
-    return Promise.resolve(undefined);
+    return Promise.resolve(null);
   });
   return { tab, starts };
 }
@@ -113,7 +113,8 @@ function failingCancel(log: PermissionLog): PermissionLog {
 }
 
 function narrowedOnly(error: unknown): NarrowedOnly {
-  if (!(error instanceof NarrowedOnly)) throw new TypeError(`expected NarrowedOnly, got ${error}`);
+  if (!(error instanceof NarrowedOnly))
+    throw new TypeError(`expected NarrowedOnly, got ${typeof error}`);
   return error;
 }
 
@@ -148,7 +149,7 @@ test.skipIf(!available)(
       let memory: PendingApproval[] = [];
       let rejected = false;
       const tab1 = withTransport(settings, server, (input, options) => {
-        if (!isStart(input, options) || rejected) return Promise.resolve(undefined);
+        if (!isStart(input, options) || rejected) return Promise.resolve(null);
         rejected = true;
         memory = loadPending(settings);
         // 一時的な拒否（サーバには届いていない）。同じ要求は、あとで受理されうる。
@@ -212,7 +213,7 @@ test.skipIf(!available)(
       };
       let bumped = false;
       const tab1 = withTransport(settings, server, async (input, options) => {
-        if (!isStart(input, options) || bumped) return undefined;
+        if (!isStart(input, options) || bumped) return null;
         bumped = true;
         // 開始の要求の直前に、別の端末がサーバの行を変えた（世代が進む）。
         await settings.api.request("POST", "/v1/sessions/end", {
@@ -222,7 +223,7 @@ test.skipIf(!available)(
           end: "logout",
           expected_generation: shown.generation,
         });
-        return undefined;
+        return null;
       });
       const failure = narrowedOnly(
         await saveGrant(
@@ -262,7 +263,7 @@ test.skipIf(!available)(
       let logout: Record<string, unknown> | undefined;
       let ended: ClientSession | undefined;
       const tab1 = withTransport(settings, server, async (input, options) => {
-        if (!isStart(input, options) || logout !== undefined) return undefined;
+        if (!isStart(input, options) || logout !== undefined) return null;
         memory = loadPending(settings);
         // 別の端末がログアウトした（サーバの行は logged_out、世代 2）。開始の要求は世代の不一致で拒否される。
         logout = {
@@ -273,7 +274,7 @@ test.skipIf(!available)(
           expected_generation: shown.generation,
         };
         ended = await settings.api.request<ClientSession>("POST", "/v1/sessions/end", logout);
-        return undefined;
+        return null;
       });
       const failure = narrowedOnly(
         await saveGrant({ ...tab1, log: failingCancel(settings.log) }, row, v1Kept).catch(
@@ -435,7 +436,7 @@ test.skipIf(!available)(
       const { settings, row } = await legacyWide(server);
       // 開始の要求の結果が分からない（届かない）まま、http の写しが残る。
       const offline = withTransport(settings, server, (input, options) =>
-        isStart(input, options) ? Promise.reject(new Error("offline")) : Promise.resolve(undefined),
+        isStart(input, options) ? Promise.reject(new Error("offline")) : Promise.resolve(null),
       );
       const failure = narrowedOnly(
         await saveGrant(offline, row, v1Kept).catch((error: unknown) => error),

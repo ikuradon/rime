@@ -49,19 +49,25 @@ export interface ClientRow {
   startBasis: number;
 }
 
-/** 一覧: 権限ログの状態（端末が判断した正）とサーバの行（世代）を合わせる。 */
-export async function listClients(settings: ClientSettings): Promise<ClientRow[]> {
-  // B は、世代と行の状態を読んだのと同じ応答の、署名の時刻から決める（時刻を補正して送り直したら、その ts）。
+/** サーバの行の一覧と、その要求の署名の時刻（時刻を補正して送り直したら、その ts）。R3 の B はここから決める。 */
+async function signedList(
+  settings: ClientSettings,
+): Promise<{ list: ClientSessionList; signedAt: number }> {
   let listedAt: number | undefined;
   const api = settings.api.recordSignedSend((ts) => {
     listedAt = ts;
     return Promise.resolve();
   });
-  const [snapshot, list] = await Promise.all([
+  const list = await api.request<ClientSessionList>("GET", "/v1/sessions");
+  return { list, signedAt: listedAt ?? settings.api.now() };
+}
+
+/** 一覧: 権限ログの状態（端末が判断した正）とサーバの行（世代）を合わせる。 */
+export async function listClients(settings: ClientSettings): Promise<ClientRow[]> {
+  const [snapshot, { list, signedAt }] = await Promise.all([
     snapshotOf(settings.log),
-    api.request<ClientSessionList>("GET", "/v1/sessions"),
+    signedList(settings),
   ]);
-  const signedAt = listedAt ?? settings.api.now();
   const pending = new Set(loadLogouts(settings).map((op) => op.client));
   const sessions = new Map(
     list.sessions

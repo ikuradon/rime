@@ -149,12 +149,12 @@ export function shownAt(settings: ClientSettings, generation: number) {
  * 割り込みの経路そのものを試すときだけ、別のロックの範囲の読み手として使う）。
  */
 export function lockFree(settings: ClientSettings): ClientSettings {
-  const request = (_name: string, ...rest: unknown[]) => {
-    const work = rest.at(-1);
-    if (typeof work !== "function") throw new TypeError("lock callback");
-    // oxlint-disable-next-line typescript/no-unsafe-return, typescript/no-unsafe-call -- the lock callback
-    return Promise.resolve(work(null));
-  };
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a test lock manager without exclusion
-  return { ...settings, locks: { request } as unknown as LockManager };
+  return { ...settings, locks: { request: withoutLock } };
+}
+
+function withoutLock(_name: string, ...rest: unknown[]) {
+  const work = rest.at(-1);
+  if (typeof work !== "function") throw new TypeError("lock callback");
+  // oxlint-disable-next-line typescript/no-unsafe-return, typescript/no-unsafe-call -- the lock callback
+  return Promise.resolve(work(null));
 }

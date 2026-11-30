@@ -1282,16 +1282,13 @@ test.skipIf(!e2eEnabled)(
       const outcome = await jobs.outcome(blocked);
       expect(outcome.state).not.toBe("awaiting_approval");
       expect(outcome.user_signature).toBeUndefined();
-      expect(
-        await rawGet(device.db, STORES.permissionLog, [
-          api.origin,
-          device.account,
-          device.key.publicKey,
-          "auto-sign",
-        ]),
-      ).not.toMatchObject({
-        entries: expect.arrayContaining([expect.objectContaining({ job: blocked })]),
-      });
+      const autoSigned: unknown = await rawGet(device.db, STORES.permissionLog, [
+        api.origin,
+        device.account,
+        device.key.publicKey,
+        "auto-sign",
+      ]);
+      expect(JSON.stringify(autoSigned)).not.toContain(blocked);
     }),
   30_000,
 );

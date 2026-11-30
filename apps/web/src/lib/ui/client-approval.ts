@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines -- 承認の共通の流れ（作る・送る・確定・取り消し・旧い写しの引き継ぎ）を、同じ規則の隣に置く
+// oxlint-disable eslint/max-lines, eslint/max-classes-per-file -- 承認の共通の流れ（作る・送る・確定・取り消し・旧い写しの引き継ぎ）を、同じ規則の隣に置く
 import type { ClientSession } from "@rime/api-types";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
@@ -102,6 +102,21 @@ function verifiedFromLog(
   return { ...op, provisionalSeq: pending.originSeq, provisionalFrom: "log" };
 }
 
+/** P の由来の無い写しに、ログの未解決の仮記録（同じ client）の位置を、由来 log として持たせる。 */
+function withLoggedOrigin(
+  op: PendingApproval,
+  provisional: { originSeq: number; record: LogDecision },
+): PendingApproval {
+  const { record } = provisional;
+  if (
+    op.provisionalFrom !== undefined ||
+    record.kind !== "approve_session" ||
+    record.client !== op.client
+  )
+    return op;
+  return { ...op, provisionalSeq: provisional.originSeq, provisionalFrom: "log" };
+}
+
 /** 解決していた X の結果を、写しを片付けてから、結果の種類で返す・投げる（R1(b) と確定の判定）。 */
 function settleResolved(
   settings: ClientSettings,
@@ -183,9 +198,7 @@ async function confirmStage(settings: ClientSettings, start: PendingApproval): P
     return narrowed || changed ? Promise.reject(new ConfirmChanged()) : Promise.resolve(true);
   });
   if (op !== start) writeCopy(settings, op);
-  const snapshot = await snapshotOf(settings.log).catch(() => undefined);
-  if (snapshot === undefined) throw new ApiFailure("unavailable");
-  settleResolved(settings, op, snapshot);
+  settleResolved(settings, op, await snapshotOf(settings.log));
 }
 
 /**
@@ -219,13 +232,7 @@ async function cancelStage(
       return;
     }
     // 旧い写しなどで P の由来が無ければ、X の未解決の仮記録の位置を使う（取り消しは X の識別子だけで当たる）。
-    const { record } = provisional;
-    if (
-      op.provisionalFrom === undefined &&
-      record.kind === "approve_session" &&
-      record.client === op.client
-    )
-      op = { ...op, provisionalSeq: provisional.originSeq, provisionalFrom: "log" };
+    op = withLoggedOrigin(op, provisional);
     const reply = await settings.log.appendDecision(snapshot, decision);
     const at = snapshot.head.seq + 1;
     if (
@@ -259,9 +266,8 @@ async function advance(
   let row: ClientSession | undefined;
   let residue = false;
   try {
-    if (op.stage === "http") {
-      if (writeCopy(settings, op) === "kept") op = pickCopy(op, readCopy(settings, op.operationId));
-    }
+    if (op.stage === "http" && writeCopy(settings, op) === "kept")
+      op = pickCopy(op, readCopy(settings, op.operationId));
     if (op.stage === "http") {
       const started = await sendStart(settings, op);
       if ("cancel" in started) ({ op, residue } = toCancel(settings, op, started.cancel));
@@ -305,7 +311,7 @@ export interface ShownRow {
  * 変わっていれば仮の記録を書かない（conflict）、または確定を書かずに取り消しへ進む。
  * `recorded` には仮の記録を書いた操作を渡す（結果があいまいなとき、保存の有無に依らず照合できる、M2a）。
  */
-export async function approveClient(
+export function approveClient(
   settings: ClientSettings,
   client: string,
   kind: "unblock" | "reauthorize",
@@ -315,48 +321,54 @@ export async function approveClient(
   recorded?: (op: PendingApproval) => void,
 ): Promise<ClientSession | undefined> {
   const createdAt = settings.api.now();
-  if (!basisFresh(createdAt, at.basis)) throw new ApprovalBasisStale();
+  if (!basisFresh(createdAt, at.basis)) return Promise.reject(new ApprovalBasisStale());
   const deviceKey = deviceKeyOf(settings);
-  if (deviceKey === undefined) throw new ApiFailure("signing_failed");
-  return withApprovalLock(settings, client, async () => {
-    const operationId = opId();
-    const provisionalSeq = await append(
-      settings,
-      {
-        kind: "approve_session",
-        client,
-        operationId,
-        expectedGeneration: at.generation,
-        effect: isV2(permissions) ? { kind, permissionsV2: permissions } : { kind, permissions },
-      },
-      shown === undefined
-        ? undefined
-        : (snapshot) =>
-            unchangedSince(snapshot, client, shown)
-              ? Promise.resolve(true)
-              : Promise.reject(new ApiFailure("conflict")),
-    );
-    if (provisionalSeq === undefined) throw new ApiFailure("conflict");
-    const op: PendingApproval = {
-      v: COPY_VERSION,
-      operationId,
-      accountId: settings.accountId,
-      signerKey: settings.signerKey,
-      deviceKey,
+  if (deviceKey === undefined) return Promise.reject(new ApiFailure("signing_failed"));
+  const base = {
+    v: COPY_VERSION,
+    operationId: opId(),
+    accountId: settings.accountId,
+    signerKey: settings.signerKey,
+    deviceKey,
+    client,
+    expectedGeneration: at.generation,
+    kind,
+    permissions,
+    ...(shown === undefined ? {} : { shown }),
+    startBy: startDeadline(createdAt, at.basis),
+    stage: "http",
+  } satisfies Omit<PendingApproval, "provisionalSeq" | "provisionalFrom">;
+  return withApprovalLock(settings, client, () => startApproval(settings, base, recorded));
+}
+
+/** 仮記録を（画面に出したときのままなら）書き、その位置を P（由来 append）として写しに入れて進める。 */
+async function startApproval(
+  settings: ClientSettings,
+  base: Omit<PendingApproval, "provisionalSeq" | "provisionalFrom">,
+  recorded?: (op: PendingApproval) => void,
+): Promise<ClientSession | undefined> {
+  const { client, kind, permissions, shown } = base;
+  const provisionalSeq = await append(
+    settings,
+    {
+      kind: "approve_session",
       client,
-      expectedGeneration: at.generation,
-      kind,
-      permissions,
-      ...(shown === undefined ? {} : { shown }),
-      provisionalSeq,
-      provisionalFrom: "append",
-      startBy: startDeadline(createdAt, at.basis),
-      stage: "http",
-    };
-    writeCopy(settings, op);
-    recorded?.(op);
-    return advance(settings, op);
-  });
+      operationId: base.operationId,
+      expectedGeneration: base.expectedGeneration,
+      effect: isV2(permissions) ? { kind, permissionsV2: permissions } : { kind, permissions },
+    },
+    shown === undefined
+      ? undefined
+      : (snapshot) =>
+          unchangedSince(snapshot, client, shown)
+            ? Promise.resolve(true)
+            : Promise.reject(new ApiFailure("conflict")),
+  );
+  if (provisionalSeq === undefined) throw new ApiFailure("conflict");
+  const op: PendingApproval = { ...base, provisionalSeq, provisionalFrom: "append" };
+  writeCopy(settings, op);
+  recorded?.(op);
+  return advance(settings, op);
 }
 
 /**
@@ -384,16 +396,16 @@ async function migrateLegacy(settings: ClientSettings): Promise<PendingApproval[
       ...(copy.stage === "http" ? { cancelReason: "expired" as const } : {}),
     };
     const next = await withApprovalLock(settings, copy.client, async () => {
-      if (readCopy(settings, copy.operationId) !== undefined) return undefined;
+      if (readCopy(settings, copy.operationId) !== undefined) return null;
       let migrated = base;
       if (base.stage === "confirm") {
-        const snapshot = await snapshotOf(settings.log).catch(() => undefined);
-        migrated = (snapshot && verifiedFromLog(snapshot, base)) ?? base;
+        const snapshot = await snapshotOf(settings.log).catch(() => null);
+        migrated = (snapshot === null ? undefined : verifiedFromLog(snapshot, base)) ?? base;
       }
       if (writeCopy(settings, migrated) === "saved") removeLegacy(settings, key);
       return migrated;
-    }).catch(() => undefined);
-    if (next !== undefined) moved.push(next);
+    }).catch(() => null);
+    if (next !== null) moved.push(next);
   }
   /* oxlint-enable eslint/no-await-in-loop */
   return moved;
