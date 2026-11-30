@@ -1362,5 +1362,11 @@
 </main>
 
 {#if sheets.sheet?.kind === "connect"}
-  <ConnectPanel controller={sheets} flow={connectFlow} />
+  <ConnectPanel
+    controller={sheets}
+    flow={connectFlow}
+    onList={() => {
+      sheets.requestClose("close");
+    }}
+  />
 {/if}

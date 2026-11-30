@@ -48,6 +48,32 @@ function outcome(kind: HarnessConnectResult): OutboundStatus {
   return { kind, deadline };
 }
 
+/** 保存した結果の照会と版 2 の接続。`held` は送信を試験が終えるまで保つ。照会のたびに `counted` を呼ぶ。 */
+function fakeOutbound(
+  held: () => Promise<HarnessConnectResult>,
+  counted: () => void,
+): OutboundPort {
+  return {
+    list: () => {
+      counted();
+      return Promise.resolve(Object.keys(load()));
+    },
+    check: (client) => {
+      counted();
+      return Promise.resolve(load()[client] ?? { kind: "missing" });
+    },
+    // 期限の後の接続一覧の照会は、この試験では使わない（照会できないとして扱う）。
+    // oxlint-disable-next-line unicorn/no-useless-undefined -- 照会の結果が無いことを返す
+    review: () => Promise.resolve(undefined),
+    connect: async (uri) => {
+      const client = clientOf(uri);
+      const result = outcome(await held());
+      save(client, result);
+      return result;
+    },
+  };
+}
+
 export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
   let calls = 0;
   // 保存した結果の照会（`list`・`check`）の回数。本物の `check` は、未確定の予約を送り直すことがある（F4）。
@@ -65,25 +91,9 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
       waiting.push(resolve);
     });
   };
-  const outbound: OutboundPort = {
-    list: () => {
-      checks += 1;
-      return Promise.resolve(Object.keys(load()));
-    },
-    check: (client) => {
-      checks += 1;
-      return Promise.resolve(load()[client] ?? { kind: "missing" });
-    },
-    // 期限の後の接続一覧の照会は、この試験では使わない（照会できないとして扱う）。
-    // oxlint-disable-next-line unicorn/no-useless-undefined -- 照会の結果が無いことを返す
-    review: () => Promise.resolve(undefined),
-    connect: async (uri) => {
-      const client = clientOf(uri);
-      const result = outcome(await held());
-      save(client, result);
-      return result;
-    },
-  };
+  const outbound = fakeOutbound(held, () => {
+    checks += 1;
+  });
   const signer: ConnectSigner = {
     createBunkerUri: () =>
       Promise.resolve(

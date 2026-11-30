@@ -65,17 +65,24 @@ test("F1: 版 1 で送信中にホームから一覧へ移っても、同じ試�
   await page.getByRole("link", { name: "つないだアプリを見る" }).click();
   await expect(page.getByRole("heading", { level: 1, name: "接続アプリ" })).toBeVisible();
   await openFromPage(page);
-  const approve = await confirmCode(page);
-  // 送っている間は「つなぐ」を押せない（今の /connect の一つのページと同じ排他）。
-  await expect(approve).toBeDisabled();
+  const sheet = connectSheet(page);
+  // 送っている間は、どのページのシートからも次の送信へ進めない（今の /connect の一つのページと同じ排他: 確かめる・
+  // 読み取る・bunker URI を作るも押せない）。送っている間の様子が見える。
+  await sheet.getByLabel("nostrconnect://").fill(code);
+  await expect(sheet.getByRole("button", { name: "内容を確かめる" })).toBeDisabled();
+  await expect(sheet.getByRole("button", { name: "QR を読み取る" })).toBeDisabled();
+  await expect(sheet.getByRole("button", { name: "bunker URI を作る" })).toBeDisabled();
+  await expect(sheet.getByRole("button", { name: /^つなぐ/u })).toHaveCount(0);
+  await expect(sheet.getByText("接続を送っています…")).toBeVisible();
+  await expect(sheet.getByRole("button", { name: "閉じる…" })).toBeVisible();
   expect(await connectCalls(page)).toBe(1);
-  // 一覧の上のシートでも、送っている間の様子が見える。
-  await expect(connectSheet(page).getByText("接続を送っています…")).toBeVisible();
   await finishConnect(page, "completed");
   await expect(
-    connectSheet(page).getByText("つながりました。クライアントの画面で確かめてください。"),
+    sheet.getByText("つながりました。クライアントの画面で確かめてください。"),
   ).toBeVisible();
   expect(await connectCalls(page)).toBe(1);
+  // 終わったら、ふだんどおり確かめられる（次の送信は利用者がもう一度承認したときだけ）。
+  await expect(sheet.getByRole("button", { name: "内容を確かめる" })).toBeEnabled();
 });
 
 test("F2: 送信中に失効すると、確かめの窓はこの端末で結果を確かめられないと言い、送信が終わるとシートを閉じる", async ({

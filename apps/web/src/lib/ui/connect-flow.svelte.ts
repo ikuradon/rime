@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines -- 今の /connect の画面の状態と処理（確認・照会・送信・bunker URI）を一つのページ単位の状態に移した */
+/* oxlint-disable eslint/max-lines, import/max-dependencies -- 接続の画面の配線の入口（今の /connect の import を引き継ぐ）。今の /connect の画面の状態と処理（確認・照会・送信・bunker URI）を一つのページ単位の状態に移した */
 /**
  * アプリの接続の状態（docs/ui-sheets.md 1 章・2.3・4.2 の接続の行、6.1 の UI-S3）。
  *
@@ -9,10 +9,14 @@
  * 処理（bunker URI の作成、nostrconnect:// の確認と送信、保存した結果の照会）は、今の `/connect` の画面と同じ。
  * 置き場所と表示だけを変える。
  */
+import { untrack } from "svelte";
 import type { Permissions } from "../policy/index.ts";
 import { sharedOutboundEnabled } from "../signer/outbound.ts";
-import type { SharedOutbound } from "../signer/outbound-results.ts";
-import type { OutboundStatus, ReviewedConnection } from "../signer/outbound-results.ts";
+import type {
+  OutboundStatus,
+  ReviewedConnection,
+  SharedOutbound,
+} from "../signer/outbound-results.ts";
 import type { PermissionTemplate } from "../signer/templates.ts";
 import type { Account } from "./account-flow.ts";
 import { app } from "./app.svelte.ts";
@@ -76,6 +80,47 @@ export const SENDING_GUARD: SheetGuard = {
   leave: "閉じる",
 };
 
+/**
+ * 送信中に、この端末が使えなくなった（表示中の失効）ときの確かめ（差し戻し 1 の F2）。送信は止まらないが、結果は
+ * この端末のページにもう出ない（L73: 確かめられる場所を言わない）。段階を分け、窓を出している間に失効したら選び直す。
+ */
+export const SENDING_UNAVAILABLE_GUARD: SheetGuard = {
+  ...SENDING_GUARD,
+  stage: "connect-sending-unavailable",
+  body: "この接続の試行は、閉じても止まるとは限りません。この端末は使えない状態になったため、結果はこの端末では確かめられません。",
+};
+
+/**
+ * 送信の状態（差し戻し 1 の F1）。同じ文書の中のホームと接続アプリの一覧が分け合う（今の `/connect` の一つの
+ * ページと同じ排他: 送っている間は、どちらのページからも次の送信を始めない）。結果（版 1 の文・版 2 の結果）は
+ * アカウントに結び付け、別のアカウントに替わったら消す。送信中の印は、アカウントによらず送信が終わるまで残す
+ * （失効しても送信は止まらない）。再読み込みで消える（ページのメモリだけ。今と同じ）。
+ */
+const session = $state<{
+  sending: boolean;
+  outcome: ConnectOutcome | undefined;
+  results: Record<string, OutboundStatus>;
+}>({ sending: false, outcome: undefined, results: {} });
+/** 結果の持ち主のアカウント（同じものかを `===` で比べるので、proxy にしない）。 */
+let owner = $state.raw<Account>();
+/** 生きている `ConnectFlow` の数（ホーム・一覧のページ）。 */
+let flows = 0;
+
+/**
+ * どのページも接続の状態を持たなくなり、送ってもいないなら、結果を消す（ホーム・一覧の外へ移ったとき。今の
+ * `/connect` を離れたときと同じ）。ページの入れ替え（ホーム → 一覧）は同じ更新の中で新しいページを作るので、
+ * 一拍おいて数え直す。
+ */
+function released(): void {
+  flows -= 1;
+  queueMicrotask(() => {
+    if (flows > 0 || session.sending) return;
+    owner = undefined;
+    session.outcome = undefined;
+    session.results = {};
+  });
+}
+
 export const CONNECTED = "つながりました。クライアントの画面で確かめてください。";
 export const NOT_CONNECTED =
   "つなげませんでした。クライアントの Relay に届かなかった可能性があります。もう一度試す場合は、内容を確かめ直してから承認してください。";
@@ -86,17 +131,13 @@ export class ConnectFlow {
   bunker = $state("");
   /** シートの中だけの誤り（形式の誤り・読み取りの失敗・bunker URI の作成の失敗）。閉じると消す。 */
   error = $state("");
-  /** 送信の結果（版 1）。閉じたあとはページに出る。 */
-  outcome = $state<ConnectOutcome>();
-  busy = $state(false);
-  /** 「つなぐ」を押したあと、送信が終わるまで（4.2 のガード）。 */
-  sending = $state(false);
+  /** この部品の中の、bunker URI の作成・接続一覧の照会の間。 */
+  #busy = $state(false);
   pasted = $state("");
   scanning = $state(false);
   // 確認した URI と、その表示内容を一緒に持つ。入力を変えたら破棄する。
   // `id` は確認ごとに変わり、権限の編集状態を確認の対象に結び付ける。
   confirmed = $state<{ id: number; uri: string; info: NostrConnectInfo }>();
-  results = $state<Record<string, OutboundStatus>>({});
   reviewed = $state<ReviewedConnection>();
   reviewUnavailable = $state(false);
   template = $state<PermissionTemplate>("minimal");
@@ -120,8 +161,10 @@ export class ConnectFlow {
         this.reviewed.client === this.confirmed?.info.client &&
         this.reviewed.state !== "blocked"),
   );
-  /** 送信中だけのガード。 */
-  readonly guard = $derived<SheetGuard | null>(this.sending ? SENDING_GUARD : null);
+  /** 送信中だけのガード。この端末が使えなくなったら、結果を確かめられる場所を言わない文にする（F2）。 */
+  readonly guard = $derived<SheetGuard | null>(
+    this.sending ? (app.phase === "ready" ? SENDING_GUARD : SENDING_UNAVAILABLE_GUARD) : null,
+  );
   /** 保存した結果のうち、出すもの（`missing` は出さない）。 */
   readonly shownResults = $derived(
     Object.entries(this.results).filter(([, result]) => result.kind !== "missing"),
@@ -132,16 +175,62 @@ export class ConnectFlow {
   #bunkerRun = 0;
 
   constructor() {
+    flows += 1;
+    $effect(() => released);
     $effect(() => {
-      const signer = this.outbound;
-      this.results = {};
-      this.reviewed = undefined;
-      this.reviewUnavailable = false;
-      return signer === undefined ? undefined : this.#watch(signer);
+      const account = app.account;
+      void this.outbound;
+      untrack(() => {
+        // 別のアカウントに替わったら、前のアカウントの結果を出さない。
+        if (account !== undefined && owner !== account) {
+          owner = account;
+          session.outcome = undefined;
+          session.results = {};
+        }
+        this.reviewed = undefined;
+        this.reviewUnavailable = false;
+      });
     });
   }
 
-  /** 保存した結果を、表示中に定期的に照会する（今の `/connect` の画面と同じ間隔と契機）。返した関数で止める。 */
+  /** 「つなぐ」を押したあと、送信が終わるまで（4.2 のガード）。同じ文書のどのページの送信でも。 */
+  get sending(): boolean {
+    return session.sending;
+  }
+
+  /** 何かの処理の間（ボタンを押せない）。送信中は、どのページの送信でも。 */
+  get busy(): boolean {
+    return this.#busy || session.sending;
+  }
+
+  /** 送信の結果（版 1）。閉じたあとはページに出る。 */
+  get outcome(): ConnectOutcome | undefined {
+    return this.#mine() ? session.outcome : undefined;
+  }
+
+  set outcome(value: ConnectOutcome | undefined) {
+    if (this.#mine()) session.outcome = value;
+  }
+
+  /** 保存した結果（版 2）。照会した値と、送信が返した値。 */
+  get results(): Record<string, OutboundStatus> {
+    return this.#mine() ? session.results : {};
+  }
+
+  #mine(): boolean {
+    return app.account !== undefined && owner === app.account;
+  }
+
+  /**
+   * 保存した結果を、接続の画面（シート）を開いている間だけ定期的に照会する（今の `/connect` の画面と同じ間隔と契機。
+   * 差し戻し 1 の F4: 照会は未確定の予約を送り直しうるので、シートを開いていないホーム・一覧では照会しない）。
+   * 部品の `$effect` の中で呼び、返した関数で止める。
+   */
+  watchResults(): () => void {
+    const signer = this.outbound;
+    return signer === undefined ? noop : this.#watch(signer);
+  }
+
   #watch(signer: OutboundPort): () => void {
     let checking = false;
     const refresh = async (): Promise<void> => {
@@ -207,7 +296,7 @@ export class ConnectFlow {
     const signer = this.outbound;
     if (target === undefined || signer === undefined || this.busy) return;
     this.#clearErrors();
-    this.busy = true;
+    this.#busy = true;
     this.reviewed = undefined;
     this.reviewUnavailable = false;
     try {
@@ -223,7 +312,7 @@ export class ConnectFlow {
       if (this.outbound === signer && this.confirmed?.id === target.id)
         this.reviewUnavailable = true;
     } finally {
-      this.busy = false;
+      this.#busy = false;
     }
   }
 
@@ -231,7 +320,7 @@ export class ConnectFlow {
     const account = app.account;
     if (account === undefined || this.busy) return;
     const run = (this.#bunkerRun += 1);
-    this.busy = true;
+    this.#busy = true;
     this.#clearErrors();
     this.bunker = "";
     try {
@@ -240,7 +329,7 @@ export class ConnectFlow {
     } catch (cause) {
       if (run === this.#bunkerRun) this.error = describeError(cause);
     } finally {
-      this.busy = false;
+      this.#busy = false;
     }
   }
 
@@ -305,8 +394,7 @@ export class ConnectFlow {
     // 承認は送信の開始時に消費する。失敗の後は改めて内容を確認してから承認する。
     this.confirmed = undefined;
     this.reviewed = undefined;
-    this.busy = true;
-    this.sending = true;
+    session.sending = true;
     this.#clearErrors();
     try {
       if (this.shared) {
@@ -329,8 +417,7 @@ export class ConnectFlow {
     } catch (cause) {
       this.outcome = { tone: "error", text: describeError(cause) };
     } finally {
-      this.busy = false;
-      this.sending = false;
+      session.sending = false;
     }
   }
 
@@ -362,6 +449,8 @@ export class ConnectFlow {
     if (this.pasted.trim() === uri.trim()) this.pasted = "";
   }
 }
+
+function noop(): void {}
 
 /** ページの部品の初期化の中で呼ぶ（`$effect` を使う）。 */
 export function createConnectFlow(): ConnectFlow {

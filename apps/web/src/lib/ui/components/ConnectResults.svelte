@@ -8,11 +8,23 @@
   let {
     flow,
     onOpen,
+    onList,
   }: {
     flow: ConnectFlow;
     /** ページに出すとき: 接続のシートを開く。シートの中では渡さない。 */
     onOpen?: () => void;
+    /**
+     * 「接続一覧」を押したとき、一覧へ移る代わりにすること（接続アプリの一覧の上のシートを閉じる。同じ一覧へ移ると、
+     * シートの項目が履歴に残るため。差し戻し 1 の F3）。
+     */
+    onList?: () => void;
   } = $props();
+
+  function toList(event: MouseEvent): void {
+    if (onList === undefined) return;
+    event.preventDefault();
+    onList();
+  }
 
   const onPage = $derived(onOpen !== undefined);
   const shown = $derived(
@@ -42,7 +54,7 @@
             <p>元のコードをもう一度入力すると、保存した予約を使って接続を続けられます。</p>
           {:else if result.kind === "unknown"}
             <p>
-              接続の結果を確認できません。<a href={resolve("/clients")}>
+              接続の結果を確認できません。<a href={resolve("/clients")} onclick={toList}>
                 接続一覧
               </a>で状態を確認できます。
             </p>

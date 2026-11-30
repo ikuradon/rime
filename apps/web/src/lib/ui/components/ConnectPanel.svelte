@@ -14,7 +14,16 @@
   import Sheet from "./Sheet.svelte";
   import TemplateChoice from "./TemplateChoice.svelte";
 
-  let { flow, controller }: { flow: ConnectFlow; controller?: SheetController } = $props();
+  let {
+    flow,
+    controller,
+    onList,
+  }: {
+    flow: ConnectFlow;
+    controller?: SheetController;
+    /** 接続アプリの一覧の上のシート: 結果の文の「接続一覧」で、シートを閉じる（一覧へ移らない。差し戻し 1 の F3）。 */
+    onList?: () => void;
+  } = $props();
 
   const sessionText = {
     absent: "一覧にこのアプリの接続はありません。",
@@ -29,6 +38,9 @@
       : templateCards(flow.confirmed.info.requestedRaw).find((card) => card.id === flow.template),
   );
   const ready = $derived(app.phase === "ready");
+
+  // 保存した結果の照会は、この画面を開いている間だけ（今の `/connect` と同じ。差し戻し 1 の F4）。
+  $effect(() => flow.watchResults());
 
   // シートを閉じたら（部品が外れたら）、最初の段階に戻す。送信と結果はページに残る。
   $effect(() => () => {
@@ -87,7 +99,7 @@
           bunker URI を貼り付けてつないでください。
         </p>
       {:else}
-        <ConnectResults {flow} />
+        <ConnectResults {flow} {...onList === undefined ? {} : { onList }} />
         <p class="muted">
           クライアントが出した nostrconnect:// を貼り付けると、この端末から接続を始めます。
         </p>

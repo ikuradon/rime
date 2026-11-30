@@ -272,7 +272,7 @@ test.describe("接続のシート（送信の結果）", () => {
     await expect(page).toHaveURL(pageUrl("/clients"));
   });
 
-  test("版 2: 閉じたあとの保存した結果がページに出て、再読み込みの後も出る。シートは最初の段階で開き直す", async ({
+  test("版 2: 閉じたあとの保存した結果がページに出て、再読み込みの後はシートの中に出る。シートは最初の段階で開き直す", async ({
     page,
   }) => {
     await start(page, clients, true);
@@ -285,10 +285,11 @@ test.describe("接続のシート（送信の結果）", () => {
     const needsInput = "元のコードをもう一度入力すると、保存した予約を使って接続を続けられます。";
     await expect(page.getByTestId("connect-results").getByText(needsInput)).toBeVisible();
 
-    // 再読み込み（ページ）: 保存した結果が、一覧の上に出る。
+    // 再読み込み（ページ）: シートを開かないページは照会しない（差し戻し 1 の F4。sheet-connect-rework.spec.ts）。
+    // 保存した結果は、シートを開くと出る。
     await page.reload();
     await expect(page.getByRole("heading", { level: 1, name: "接続アプリ" })).toBeVisible();
-    await expect(page.getByTestId("connect-results").getByText(needsInput)).toBeVisible();
+    await expect(page.getByTestId("connect-results")).toHaveCount(0);
     await expect(connectSheet(page)).toHaveCount(0);
 
     // 再読み込み（シート）: 最初の段階で開き直し、保存した結果はシートの中に出る。送信は自動で始めない。

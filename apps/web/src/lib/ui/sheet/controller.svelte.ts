@@ -164,6 +164,15 @@ export class SheetController {
         });
       }
     });
+    $effect(() => {
+      // ガードが外れたら（長い操作が終わった）、開いているシートが今も開けるかを照合し直す。ガード中に開けなく
+      // なった（表示中の失効など）シートは、ここで 3.3 のふつうの閉じ方で閉じる（先に始まった遷移を優先する分岐を
+      // 通る）。
+      if ((options.guard?.() ?? null) !== null) return;
+      untrack(() => {
+        if (this.sheet !== null) this.#sync();
+      });
+    });
     const restored = (event: PageTransitionEvent): void => {
       if (event.persisted) this.#leaving = false;
     };
@@ -473,10 +482,12 @@ export class SheetController {
     // navigate・`location.assign`）が始まった後は、履歴を戻ると遷移が取り消されるので、時間に関係なく置き換えで
     // 閉じる（文書が残ったときも、シートと `sheet=` は外れる。この場合だけ、同じページの項目が一つ余る）。
     const now = performance.now();
-    if (this.#navigations > 0 && now - this.#navigationAt < NAVIGATION_WINDOW_MS) {
+    const waited = now - this.#navigationAt;
+    if (this.#navigations > 0 && waited < NAVIGATION_WINDOW_MS) {
+      // 待つのは、最後に始まった遷移から 10 秒まで（残りの時間だけ待ってから照合し直す）。
       setTimeout(() => {
         if (!this.#destroyed) this.#sync();
-      }, NAVIGATION_WINDOW_MS);
+      }, NAVIGATION_WINDOW_MS - waited);
       return;
     }
     void this.#commitClose(this.#leaving);

@@ -298,9 +298,7 @@ test.describe("表示中の失効（接続のシート）", () => {
     await expect(page).toHaveURL(/\/settings$/u);
   });
 
-  test("送信中（ガード中）は閉じない。送信は続き、終わったら「×」で閉じられる", async ({
-    page,
-  }) => {
+  test("送信中（ガード中）は閉じない。送信は続き、終わったら閉じる", async ({ page }) => {
     await useHarnessApp(page, { phase: "ready", connect: {} });
     await page.goto("/");
     await page.getByRole("button", { name: TITLE, exact: true }).click();
@@ -313,8 +311,8 @@ test.describe("表示中の失効（接続のシート）", () => {
     await expect(sheet.getByText("登録済みの端末でだけ使えます。")).toBeVisible();
     await expect(sheet.getByRole("button", { name: "閉じる…" })).toBeVisible();
     await expect(page).toHaveURL(/\/\?sheet=connect$/u);
+    // 送信が終わってガードが外れたら、開けない（失効した）シートは 3.3 のとおり閉じる（差し戻し 1 の F2）。
     await finishConnect(page, "completed");
-    await sheet.getByRole("button", { name: "閉じる", exact: true }).click();
     await expect(sheet).toHaveCount(0);
     await expect(page).toHaveURL(/\/$/u);
     await expectNoBodyLock(page);

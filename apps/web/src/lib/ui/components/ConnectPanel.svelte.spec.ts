@@ -149,3 +149,26 @@ test("ページの結果: 送信中の様子・送信の結果と「開く」。
   expect(screen.queryByRole("button", { name: "開く" })).toBeNull();
   expect(screen.queryByText(/つながりました/u)).toBeNull();
 });
+
+test("同じ文書のホームと一覧の状態は、送信と結果を分け合う（差し戻し 1 の F1）", async () => {
+  let other: ConnectFlow | undefined;
+  const stopOther = $effect.root(() => {
+    other = createConnectFlow();
+  });
+  try {
+    const panel = render(ConnectPanel, { flow, controller });
+    await startSending();
+    panel.unmount();
+    // 別のページの状態からも、送っている間は次の送信へ進めない。
+    expect(other?.sending).toBe(true);
+    expect(other?.busy).toBe(true);
+    expect(other?.guard).toBe(SENDING_GUARD);
+    mocks.finish?.("completed");
+    await waitFor(() => {
+      expect(other?.outcome?.text).toBe("つながりました。クライアントの画面で確かめてください。");
+    });
+    expect(other?.busy).toBe(false);
+  } finally {
+    stopOther();
+  }
+});
