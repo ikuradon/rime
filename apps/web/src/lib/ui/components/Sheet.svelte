@@ -1,0 +1,342 @@
+<script lang="ts">
+  // シート（docs/ui-sheets.md 2 章）。狭い画面はボトムシート、幅 40rem 以上かつ高さ 30rem 以上は中央の窓。
+  // 形は CSS のメディア問い合わせだけで決める（同じ DOM、同じ焦点の動き）。開閉と履歴は SheetController が持つ。
+  import { onMount, type Snippet } from "svelte";
+  import { resolve } from "$app/paths";
+  import type { SheetController } from "../sheet/controller.svelte.ts";
+  import { approvals } from "../sheet/auto-navigation.svelte.ts";
+  import { followKeyboard } from "../sheet/keyboard.ts";
+  import { lockScroll } from "../sheet/scroll-lock.ts";
+  import ConfirmWindow from "./ConfirmWindow.svelte";
+  import Icon from "./Icon.svelte";
+
+  let {
+    controller,
+    title,
+    children,
+    footer,
+    full = false,
+  }: {
+    controller: SheetController;
+    title: string;
+    children: Snippet;
+    footer?: Snippet;
+    /** 全高のシート（端末の追加など）。 */
+    full?: boolean;
+  } = $props();
+
+  const id = $props.id();
+  let dialog: HTMLDialogElement;
+  let heading: HTMLHeadingElement;
+  let grabber: HTMLDivElement;
+  let unmounting = false;
+  let drag: { pointer: number; y: number } | undefined;
+  const DRAG_CLOSE_PX = 72;
+
+  const guard = $derived(controller.guarded ? controller.guard : null);
+
+  onMount(() => {
+    dialog.showModal();
+    heading.focus();
+    const unlock = lockScroll();
+    const stopKeyboard = followKeyboard(dialog);
+    return () => {
+      unmounting = true;
+      stopKeyboard();
+      if (dialog.open) dialog.close();
+      unlock();
+    };
+  });
+
+  function onCancel(event: Event): void {
+    // Esc は制御が決める（ガード中は確かめの窓）。
+    event.preventDefault();
+    controller.requestClose("escape");
+  }
+
+  function onClose(): void {
+    if (unmounting) return;
+    // Chromium は、利用者の操作をはさまずに Esc を続けると cancel を取り消せずに閉じることがある。
+    // 重なった確かめの窓の close が先に届くこともあるので、次の機会にまとめて扱う。
+    setTimeout(() => {
+      if (unmounting) return;
+      controller.dialogClosed(() => {
+        if (!dialog.open) dialog.showModal();
+      });
+    }, 0);
+  }
+
+  function onClick(event: MouseEvent): void {
+    // `::backdrop` を押すと、dialog 自身が target になる（中身は dialog の内側を埋めている）。
+    if (event.target !== dialog) return;
+    const box = dialog.getBoundingClientRect();
+    const inside =
+      event.clientX >= box.left &&
+      event.clientX <= box.right &&
+      event.clientY >= box.top &&
+      event.clientY <= box.bottom;
+    if (!inside) controller.requestClose("backdrop");
+  }
+
+  function dragStart(event: PointerEvent): void {
+    // 下に引いて閉じるのは、ボトムシートのつまみと見出しの帯だけ。中央の窓ではつまみを出さない。
+    if (getComputedStyle(grabber).display === "none") return;
+    if (event.target instanceof Element && event.target.closest("button, a") !== null) return;
+    drag = { pointer: event.pointerId, y: event.clientY };
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+  }
+
+  function dragEnd(event: PointerEvent): void {
+    if (drag?.pointer !== event.pointerId) return;
+    const moved = event.clientY - drag.y;
+    drag = undefined;
+    if (moved >= DRAG_CLOSE_PX) controller.requestClose("drag");
+  }
+
+  function dragCancel(): void {
+    drag = undefined;
+  }
+</script>
+
+<dialog
+  bind:this={dialog}
+  class="sheet"
+  class:full
+  aria-labelledby={`${id}-title`}
+  oncancel={onCancel}
+  onclose={onClose}
+  onclick={onClick}
+>
+  <div
+    class="sheet-grab"
+    role="presentation"
+    onpointerdown={dragStart}
+    onpointerup={dragEnd}
+    onpointercancel={dragCancel}
+  >
+    <div class="sheet-grabber" bind:this={grabber} aria-hidden="true"></div>
+    <div class="sheet-head">
+      <h2 id={`${id}-title`} tabindex="-1" bind:this={heading}>{title}</h2>
+      {#if guard === null}
+        <button
+          type="button"
+          class="sheet-close"
+          aria-label="閉じる"
+          onclick={() => {
+            controller.requestClose("close");
+          }}
+        >
+          <Icon name="x" />
+        </button>
+      {:else}
+        <button
+          type="button"
+          class="sheet-close secondary small"
+          onclick={() => {
+            controller.requestClose("close");
+          }}
+        >
+          {guard.closeLabel}
+        </button>
+      {/if}
+    </div>
+  </div>
+  {#if controller.notice !== null}
+    <p class="sheet-notice" role="status">{controller.notice}</p>
+  {/if}
+  {#if approvals.pending !== undefined}
+    <p class="sheet-approvals">
+      <Icon name="lock" size="s" />
+      <a href={resolve(`/confirm?${approvals.pending.query}`)}>
+        承認待ちが {approvals.pending.count} 件あります
+      </a>
+    </p>
+  {/if}
+  <div class="sheet-body">
+    {@render children()}
+  </div>
+  {#if footer !== undefined}
+    <div class="sheet-foot">
+      {@render footer()}
+    </div>
+  {/if}
+  {#if controller.confirming !== null}
+    <ConfirmWindow {controller} confirming={controller.confirming} />
+  {/if}
+</dialog>
+
+<style>
+  dialog.sheet {
+    /* ボトムシート（既定）。幅いっぱい、上の角だけ丸い。 */
+    position: fixed;
+    inset: auto 0 var(--sheet-vv-bottom, 0) 0;
+    margin: 0;
+    width: 100%;
+    max-width: 100%;
+    max-height: calc(var(--sheet-vv-height, 100dvh) - env(safe-area-inset-top) - 0.75rem);
+    padding: 0;
+    border: 1px solid var(--rule);
+    border-bottom: 0;
+    border-radius: var(--radius) var(--radius) 0 0;
+    color: var(--fg);
+    background: var(--card);
+    overflow: hidden;
+  }
+
+  dialog.sheet[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  dialog.sheet.full,
+  dialog.sheet:global([data-keyboard="open"]) {
+    height: calc(var(--sheet-vv-height, 100dvh) - env(safe-area-inset-top) - 0.75rem);
+  }
+
+  dialog.sheet::backdrop {
+    background: rgba(4, 8, 22, 0.66);
+  }
+
+  .sheet-grab {
+    flex: none;
+    touch-action: none;
+  }
+
+  .sheet-grabber {
+    width: 2.6rem;
+    height: 0.3rem;
+    margin: 0.55rem auto 0;
+    border-radius: 999px;
+    background: var(--rule2);
+  }
+
+  .sheet-head {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.55rem 1rem 0.6rem 1.15rem;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .sheet-head h2 {
+    flex: 1;
+    margin: 0;
+    font-size: 1.1rem;
+  }
+
+  .sheet-head h2:focus {
+    outline: none;
+  }
+
+  .sheet-head h2:focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 3px;
+  }
+
+  .sheet-close {
+    flex: none;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    margin: 0;
+  }
+
+  .sheet-notice,
+  .sheet-approvals {
+    flex: none;
+    margin: 0;
+    padding: 0.5rem 1.15rem;
+    border-bottom: 1px solid var(--rule);
+    font-size: 0.9rem;
+  }
+
+  .sheet-notice {
+    color: var(--warn);
+    background: var(--warn-bg);
+  }
+
+  .sheet-approvals {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    background: var(--violet-bg);
+  }
+
+  .sheet-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 0.9rem 1.15rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .sheet-foot {
+    flex: none;
+    padding: 0.75rem 1.15rem calc(0.75rem + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--rule);
+  }
+
+  dialog.sheet:global([data-keyboard="open"]) .sheet-foot {
+    padding-bottom: 0.75rem;
+  }
+
+  /* 中央の窓: 幅 40rem 以上かつ高さ 30rem 以上。つまみは出さない。 */
+  @media (min-width: 40rem) and (min-height: 30rem) {
+    dialog.sheet {
+      inset: 0;
+      margin: auto;
+      width: min(40rem, 100vw - 2rem);
+      height: fit-content;
+      max-height: min(48rem, var(--sheet-vv-height, 100dvh) - 4rem);
+      border-bottom: 1px solid var(--rule);
+      border-radius: var(--radius);
+    }
+
+    dialog.sheet.full {
+      height: min(48rem, 100dvh - 4rem);
+    }
+
+    .sheet-grabber {
+      display: none;
+    }
+
+    .sheet-head {
+      padding-top: 0.85rem;
+    }
+
+    .sheet-foot {
+      padding-bottom: 0.75rem;
+    }
+  }
+
+  /* 高さが 30rem 未満（iPhone の横向き）は全高のボトムシート。 */
+  @media (max-height: 29.99rem) {
+    dialog.sheet {
+      height: calc(var(--sheet-vv-height, 100dvh) - env(safe-area-inset-top) - 0.75rem);
+    }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    dialog.sheet[open] {
+      animation: sheet-rise 200ms ease-out;
+    }
+
+    @media (min-width: 40rem) and (min-height: 30rem) {
+      dialog.sheet[open] {
+        animation-name: sheet-fade;
+      }
+    }
+  }
+
+  @keyframes sheet-rise {
+    from {
+      transform: translateY(2rem);
+      opacity: 0.4;
+    }
+  }
+
+  @keyframes sheet-fade {
+    from {
+      opacity: 0;
+    }
+  }
+</style>

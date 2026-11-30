@@ -1,0 +1,498 @@
+/* oxlint-disable eslint/max-lines -- 3.2 の表の行（開く・閉じる・戻る・進む・拒否・確定の後の戻る）を一つの制御で扱う */
+/**
+ * ページ単位のシートの制御（docs/ui-sheets.md 2.3・2.5・3.2・3.3・3.4）。
+ *
+ * - 開いているシートの持ち主はこの制御。URL（`sheet=`）はその写しで、制御が確定したときだけ書き換える。
+ *   URL が先に変わったとき（戻る・進む）は、制御が閉じてよいかを決めてから表示を変える。
+ * - 履歴の印: 開くときの `page.state` に、この文書の起動ごとの id（`sheetDoc`）を入れる。今の項目の印が今の文書の
+ *   id と同じなら「この文書で積んだ」項目で、閉じるときは `history.back()` を一回だけ通す（確定の後の戻る）。
+ *   印が無い（直接リンク・古い URL・再読み込みの後）なら、`sheet=` を外した URL への置き換えで閉じる。
+ * - ガード中の同じ文書の中の戻る（浅い popstate）は拒む: 部品を外さずに同じ URL を積み直し、確かめの窓を出す。
+ *   浅くない遷移（リンク・`goto`・別のルートへの popstate）は `beforeNavigate` で取り消して確かめの窓を出す。
+ *   通知からの着地（R1c）は取り消さない。文書を離れる遷移は守らない（L100。試験用のビルドだけ 4.4）。
+ * - 拒んだ遷移では、ページの処理を止めない（止めるのは確かめの窓で決めたときと、ページを実際に離れたとき）。
+ * - 開き始めから閉じる確定まで、承認の自動遷移を止める。閉じる確定で見直しを頼む（3.4）。
+ *
+ * 部品（`Sheet.svelte`）は、`sheet` があるときだけ描き、閉じ方の入力元を `requestClose` に渡す。
+ */
+import { beforeNavigate, goto, type BeforeNavigate } from "$app/navigation";
+import { page } from "$app/state";
+import { onDestroy, tick, untrack } from "svelte";
+import { holdAutoNavigation, landingInProgress } from "./auto-navigation.svelte.ts";
+import { shouldBlockLeave } from "./leave-guard.ts";
+import {
+  sameTarget,
+  sheetFromUrl,
+  withSheet,
+  withoutSheet,
+  type SheetKinds,
+  type SheetTarget,
+} from "./sheet-url.ts";
+
+/** 閉じようとした入力元（2.3）。背景・引くは理由の一行だけ、ほかは確かめの窓。 */
+export type CloseSource = "close" | "escape" | "back" | "backdrop" | "drag" | "stop" | "navigate";
+
+/** 長い操作の途中で閉じない間の決まり（4 章）。ページが、操作の段階から作る。 */
+export interface SheetGuard {
+  /** 確かめの窓の文が属する段階。確かめの窓を出している間に変わったら、窓を閉じて選び直してもらう。 */
+  stage: string;
+  /** 背景を押す・下に引くで閉じないときの一行。 */
+  reason: string;
+  /** 「×」に替える文（「中止」または「閉じる…」。L99）。 */
+  closeLabel: string;
+  title: string;
+  body: string;
+  /** 確かめの窓の「戻る」側（焦点を置く側）。 */
+  stay: string;
+  /** 確かめの窓の「中止して閉じる」「閉じる」。 */
+  leave: string;
+  /** 試験用のビルドだけで、文書を離れる遷移の確かめ（`beforeunload`）を効かせる（4.4）。 */
+  protectLeave?: boolean;
+  /** 「中止して閉じる」を選んだときに操作を止める（止められる操作だけ）。 */
+  stop?: () => void;
+}
+
+export interface OpenSheet extends SheetTarget {
+  /** URL から開いた（ページのボタンからではない）。閉じたときの焦点はページの `h1`。 */
+  fromUrl: boolean;
+}
+
+export interface Confirming {
+  source: CloseSource;
+  guard: SheetGuard;
+}
+
+export type Availability = "pending" | "ok" | "missing";
+
+export interface SheetControllerOptions {
+  /** このページのパス（例: `/devices`）。ほかのパスにいる間は何もしない。 */
+  path: string;
+  kinds: SheetKinds;
+  /** 今のガード。`$derived` などの反応する値から返す。 */
+  guard?: () => SheetGuard | null;
+  /**
+   * URL から開くとき（直接リンク・再読み込み・進む）に、開けるかを決める（3.3）。起動中・一覧の読み込み中は
+   * `"pending"` を返す。その間は `sheet=` を消さない。
+   */
+  available?: (target: SheetTarget) => Availability;
+}
+
+export const STAGE_CHANGED = "状態が変わりました。もう一度選んでください。";
+export const CANNOT_OPEN = "この画面は開けませんでした。";
+const BACK_TIMEOUT_MS = 1000;
+
+/** この文書の起動ごとの id。再読み込みのあとは別の値になる。 */
+const docId = crypto.randomUUID();
+let sequence = 0;
+
+declare global {
+  namespace App {
+    interface PageState {
+      sheetDoc?: string;
+      sheetSeq?: number;
+    }
+  }
+}
+
+type Busy = "idle" | "opening" | "restacking" | "closing";
+
+// oxlint-disable-next-line eslint/max-classes-per-file -- the controller is one class
+export class SheetController {
+  /** 開いているシート。`null` なら閉じている。 */
+  sheet = $state.raw<OpenSheet | null>(null);
+  /** 確かめの窓。 */
+  confirming = $state.raw<Confirming | null>(null);
+  /** シートの上の一行（閉じない理由・状態が変わった）。 */
+  notice = $state<string | null>(null);
+  /** ページの上の一行（「この画面は開けませんでした」）。 */
+  pageNotice = $state<string | null>(null);
+  /** 試験と読み取り用。 */
+  busy = $state<Busy>("idle");
+  /** 確かめの窓を開き直す合図（Esc で閉じられたシートを開き直したとき）。 */
+  raise = $state(0);
+
+  readonly #options: SheetControllerOptions;
+  #opener: HTMLElement | null = null;
+  #returnFocus: HTMLElement | null = null;
+  #retry: (() => void) | undefined;
+  #pendingBack: { expected: string; timer: ReturnType<typeof setTimeout> } | undefined;
+  #ownHref: string | undefined;
+  #allowNext = false;
+  #confirmed = false;
+  #release: (() => void) | undefined;
+  #destroyed = false;
+
+  constructor(options: SheetControllerOptions) {
+    this.#options = options;
+    beforeNavigate((navigation) => {
+      this.#beforeNavigate(navigation);
+    });
+    $effect(() => {
+      // URL と履歴の state の変化（浅い popstate・浅い goto・ふつうの遷移）で、制御と URL を合わせる。
+      void page.url;
+      void page.state;
+      void page.shallow;
+      const target = sheetFromUrl(new URL(location.href), options.kinds);
+      const availability =
+        target === null || target === "invalid" ? "ok" : (options.available?.(target) ?? "ok");
+      untrack(() => {
+        this.#sync(availability);
+      });
+    });
+    $effect(() => {
+      // 確かめの窓を出している間に段階が変わったら、窓を閉じて選び直してもらう（2.3）。
+      const guard = options.guard?.() ?? null;
+      const confirming = this.confirming;
+      if (confirming === null) return;
+      if (guard === null || guard.stage !== confirming.guard.stage) {
+        untrack(() => {
+          this.#dismissConfirm(STAGE_CHANGED);
+        });
+      }
+    });
+    onDestroy(() => {
+      this.#destroyed = true;
+      if (this.#pendingBack !== undefined) clearTimeout(this.#pendingBack.timer);
+      this.#pendingBack = undefined;
+      this.#release?.();
+      this.#release = undefined;
+    });
+  }
+
+  /** ガードがあり、まだ確かめの窓で閉じると決めていない。 */
+  get guarded(): boolean {
+    return !this.#confirmed && this.#guard() !== null;
+  }
+
+  get guard(): SheetGuard | null {
+    return this.#guard();
+  }
+
+  /** ページのボタンから開く（通常の push）。 */
+  async open(kind: string, params: Readonly<Record<string, string>> = {}): Promise<void> {
+    if (this.sheet !== null || this.busy !== "idle" || this.#pendingBack !== undefined) return;
+    this.#hold();
+    const active = document.activeElement;
+    this.#opener = active instanceof HTMLElement && active !== document.body ? active : null;
+    this.pageNotice = null;
+    this.notice = null;
+    const target = { kind, params };
+    this.sheet = { ...target, fromUrl: false };
+    await this.#step("opening", () =>
+      this.#own(withSheet(new URL(location.href), this.#options.kinds, target), {
+        state: { sheetDoc: docId, sheetSeq: (sequence += 1) },
+      }),
+    );
+  }
+
+  /** シートからシートへ（置き換え。印は元の項目のものを引き継ぐ）。ガード中は移れない（2.5）。 */
+  async switchTo(kind: string, params: Readonly<Record<string, string>> = {}): Promise<void> {
+    const current = this.sheet;
+    if (current === null || this.busy !== "idle" || this.guarded) return;
+    const target = { kind, params };
+    this.notice = null;
+    // 今のシートを閉じてから開く（重ねない）。その間に URL の照合が走っても、元のシートを開き直さない。
+    await this.#step("opening", async () => {
+      this.sheet = null;
+      await tick();
+      this.sheet = { ...target, fromUrl: current.fromUrl };
+      await this.#own(withSheet(new URL(location.href), this.#options.kinds, target), {
+        replace: true,
+        state: { ...page.state },
+      });
+    });
+  }
+
+  /** 閉じる（2.3）。ガード中は、入力元しだいで理由の一行か確かめの窓。 */
+  requestClose(source: CloseSource): void {
+    if (this.sheet === null || this.busy !== "idle" || this.#pendingBack !== undefined) return;
+    const guard = this.guarded ? this.#guard() : null;
+    if (guard === null) {
+      void this.#commitClose();
+      return;
+    }
+    if (source === "backdrop" || source === "drag") {
+      this.notice = guard.reason;
+      return;
+    }
+    this.#showConfirm(source, guard);
+  }
+
+  /** 確かめの窓の「戻る」側。シートに戻り、処理はそのまま続く。 */
+  stay(): void {
+    this.#dismissConfirm(null);
+  }
+
+  /** 確かめの窓の「中止して閉じる」「閉じる」。段階が変わっていたら実行しない。 */
+  leave(): void {
+    const confirming = this.confirming;
+    const guard = this.#guard();
+    if (confirming === null) return;
+    if (guard === null || guard.stage !== confirming.guard.stage) {
+      this.#dismissConfirm(STAGE_CHANGED);
+      return;
+    }
+    const retry = this.#retry;
+    this.#retry = undefined;
+    this.confirming = null;
+    this.#confirmed = true;
+    guard.stop?.();
+    if (retry !== undefined) {
+      this.#allowNext = true;
+      retry();
+      return;
+    }
+    void this.#commitClose();
+  }
+
+  /** `<dialog>` がこちらの指示なしに閉じた（Chromium の close watcher で Esc が取り消せなかったなど）。 */
+  dialogClosed(reopen: () => void): void {
+    if (this.sheet === null || this.#destroyed) return;
+    if (this.guarded) {
+      reopen();
+      this.raise += 1;
+      if (this.confirming === null) this.requestClose("escape");
+      return;
+    }
+    this.requestClose("escape");
+  }
+
+  /** 確かめの窓がこちらの指示なしに閉じた（Esc）。「戻る」側と同じ。 */
+  confirmClosed(): void {
+    if (this.confirming !== null) this.stay();
+  }
+
+  #guard(): SheetGuard | null {
+    return this.#options.guard?.() ?? null;
+  }
+
+  #hold(): void {
+    this.#release ??= holdAutoNavigation();
+  }
+
+  #unhold(): void {
+    const release = this.#release;
+    this.#release = undefined;
+    release?.();
+  }
+
+  async #own(url: URL, options: { replace?: boolean; state: App.PageState }): Promise<void> {
+    this.#ownHref = url.href;
+    try {
+      await goto(url, { shallow: true, replace: options.replace ?? false, state: options.state });
+    } finally {
+      this.#ownHref = undefined;
+    }
+  }
+
+  async #step(busy: Busy, run: () => Promise<void>): Promise<void> {
+    this.busy = busy;
+    try {
+      await run();
+    } catch {
+      // `goto` が失敗した・取り消された。下の照合で、URL に合わせる。
+    } finally {
+      this.busy = "idle";
+    }
+    this.#sync();
+  }
+
+  #showConfirm(source: CloseSource, guard: SheetGuard, retry?: () => void): void {
+    if (this.confirming !== null) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest("dialog.sheet") !== null)
+      this.#returnFocus ??= active;
+    this.#retry = retry;
+    this.notice = null;
+    this.confirming = { source, guard };
+  }
+
+  #dismissConfirm(notice: string | null): void {
+    if (this.confirming === null) return;
+    this.confirming = null;
+    this.#retry = undefined;
+    if (notice !== null) this.notice = notice;
+    const target = this.#returnFocus;
+    this.#returnFocus = null;
+    void afterTick(() => {
+      if (target?.isConnected === true) target.focus();
+      else document.querySelector<HTMLElement>("dialog.sheet h2")?.focus();
+    });
+  }
+
+  async #commitClose(): Promise<void> {
+    const sheet = this.sheet;
+    if (sheet === null) return;
+    const url = withoutSheet(new URL(location.href), this.#options.kinds);
+    if (page.state.sheetDoc === docId) {
+      // 確定の後の戻る: 想定した戻り先に着いたときだけ、この印で閉じる。
+      this.#pendingBack = {
+        expected: url.href,
+        timer: setTimeout(() => {
+          this.#backTimedOut();
+        }, BACK_TIMEOUT_MS),
+      };
+      history.back();
+      return;
+    }
+    await this.#step("closing", async () => {
+      await this.#own(url, { replace: true, state: {} });
+      this.#finishClose();
+    });
+  }
+
+  #backTimedOut(): void {
+    if (this.#pendingBack === undefined || this.#destroyed) return;
+    this.#pendingBack = undefined;
+    if (this.sheet === null) return;
+    // 遅れて来た popstate は、印なしのふつうの戻るとして扱う。
+    void this.#step("closing", async () => {
+      await this.#own(withoutSheet(new URL(location.href), this.#options.kinds), {
+        replace: true,
+        state: {},
+      });
+      this.#finishClose();
+    });
+  }
+
+  #finishClose(): void {
+    if (this.sheet === null) return;
+    const opener = this.sheet.fromUrl ? null : this.#opener;
+    this.sheet = null;
+    this.confirming = null;
+    this.notice = null;
+    this.#retry = undefined;
+    this.#returnFocus = null;
+    this.#opener = null;
+    this.#confirmed = false;
+    this.#unhold();
+    void afterTick(() => {
+      if (opener?.isConnected === true) opener.focus();
+      else focusPageHeading();
+    });
+  }
+
+  async #drop(): Promise<void> {
+    this.pageNotice = CANNOT_OPEN;
+    await this.#step("closing", () =>
+      this.#own(withoutSheet(new URL(location.href), this.#options.kinds), {
+        replace: true,
+        state: {},
+      }),
+    );
+    this.#unhold();
+  }
+
+  // oxlint-disable-next-line eslint/complexity -- 3.2 の表の行を一か所で照合する
+  #sync(availability?: Availability): void {
+    if (this.busy !== "idle" || this.#destroyed) return;
+    const url = new URL(location.href);
+    if (url.pathname !== this.#options.path) return;
+    const target = sheetFromUrl(url, this.#options.kinds);
+    const pending = this.#pendingBack;
+    if (pending !== undefined) {
+      this.#pendingBack = undefined;
+      clearTimeout(pending.timer);
+      if (url.href === pending.expected && target === null) {
+        this.#finishClose();
+        return;
+      }
+      // 別の行き先に着いた（連打で二つ戻ったなど）。印を消して、ふつうに扱う（ガードは確定の後で外れている）。
+    }
+    const current = this.sheet;
+    if (current !== null && target !== null && target !== "invalid" && sameTarget(current, target))
+      return;
+    if (current !== null) {
+      if (this.guarded) {
+        // 拒否した戻る: 部品・焦点・処理を保ったまま、同じ URL を積み直してから確かめの窓を出す。
+        void this.#restack(current);
+        return;
+      }
+      this.#finishClose();
+    }
+    if (target === null) return;
+    this.#hold();
+    if (target === "invalid") {
+      void this.#drop();
+      return;
+    }
+    const state =
+      availability ??
+      (this.#options.available === undefined ? "ok" : this.#options.available(target));
+    if (state === "pending") return;
+    if (state === "missing") {
+      void this.#drop();
+      return;
+    }
+    this.pageNotice = null;
+    this.#opener = null;
+    this.sheet = { ...target, fromUrl: true };
+  }
+
+  async #restack(current: OpenSheet): Promise<void> {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest("dialog.sheet") !== null)
+      this.#returnFocus = active;
+    await this.#step("restacking", () =>
+      this.#own(withSheet(new URL(location.href), this.#options.kinds, current), {
+        state: { sheetDoc: docId, sheetSeq: (sequence += 1) },
+      }),
+    );
+    const guard = this.guarded ? this.#guard() : null;
+    if (guard !== null && this.sheet !== null) this.#showConfirm("back", guard);
+  }
+
+  #beforeNavigate(navigation: BeforeNavigate): void {
+    const { type, to, willUnload } = navigation;
+    if (type === "goto" && this.#ownHref !== undefined && to?.url.href === this.#ownHref) return;
+    if (type === "leave" || willUnload) {
+      // 文書を離れる遷移は守らない（L100）。試験用のビルドだけ確かめる（L101）。
+      if (
+        type === "leave" &&
+        this.sheet !== null &&
+        shouldBlockLeave(this.guarded && this.#guard()?.protectLeave === true)
+      )
+        navigation.cancel();
+      return;
+    }
+    if (landingInProgress()) return;
+    if (this.#allowNext) {
+      this.#allowNext = false;
+      return;
+    }
+    if (this.sheet === null || !this.guarded) return;
+    navigation.cancel();
+    if (this.busy !== "idle" || this.confirming !== null) return;
+    const guard = this.#guard();
+    if (guard === null || to === null) return;
+    const destination = to.url;
+    const retry =
+      navigation.type === "popstate"
+        ? () => {
+            history.go(navigation.delta);
+          }
+        : () => {
+            void goto(destination);
+          };
+    this.#showConfirm("navigate", guard, retry);
+  }
+}
+
+/** 描き直しのあとで焦点を動かす。 */
+async function afterTick(run: () => void): Promise<void> {
+  await tick();
+  run();
+}
+
+/** URL から開いたシートを閉じたとき・開いたボタンが無くなったときは、ページの `h1` へ（2.2）。 */
+function focusPageHeading(): void {
+  const heading = document.querySelector<HTMLElement>("main h1") ?? document.querySelector("h1");
+  if (heading === null) return;
+  if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
+  heading.focus();
+}
+
+/** ページの部品の初期化の中で呼ぶ（`beforeNavigate`・`$effect`・`onDestroy` を使う）。 */
+export function createSheetController(options: SheetControllerOptions): SheetController {
+  return new SheetController(options);
+}

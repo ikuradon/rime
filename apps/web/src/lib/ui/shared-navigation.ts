@@ -164,12 +164,21 @@ export function currentForm(row: SharedApprovalRow, outcome: JobOutcome, now: nu
   return matchesApproval(row, outcome) && now < row.deadline;
 }
 
+export interface SharedApprovalWatchOptions {
+  /**
+   * True while a sheet holds automatic navigation (docs/ui-sheets.md 3.4): from the start of opening until
+   * closing is settled, including a refused back that is being restacked. Read wherever a route is checked.
+   */
+  held?: () => boolean;
+}
+
 /** Only a visible page with a verified account wakes the worker or offers a confirmation. */
 // oxlint-disable eslint/max-lines-per-function -- listeners, ordering and timer share the lifetime of this page
 export function watchSharedApprovals(
   account: Account,
   navigate: (url: string) => void,
   updateBanner: (count: number, url: string | undefined) => void,
+  { held = () => false }: SharedApprovalWatchOptions = {},
 ) {
   const { accountId, key, rt, api } = account;
   const mailbox = new SharedMailbox(rt.db);
@@ -182,7 +191,7 @@ export function watchSharedApprovals(
   let retry = 5000;
   const visible = () => !stopped && document.visibilityState === "visible";
   const canNavigate = () =>
-    visible() && !protectedRoutes.has(location.pathname.split("/")[1] ?? "");
+    visible() && !held() && !protectedRoutes.has(location.pathname.split("/")[1] ?? "");
 
   function confirmationJob(url: PageUrl): string | undefined {
     if (url.pathname !== "/confirm") return undefined;
@@ -292,5 +301,9 @@ export function watchSharedApprovals(
     navigator.serviceWorker?.removeEventListener("controllerchange", wake);
     stopChanges();
   }
-  return { stop, recordConfirmation };
+  /** Run the same check as an external wake once, e.g. right after a sheet settles closing. */
+  function recheck(): void {
+    void check(true);
+  }
+  return { stop, recordConfirmation, recheck };
 }

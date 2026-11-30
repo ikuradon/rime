@@ -16,6 +16,13 @@ const observability = observabilityBuild(
   process.env["PUBLIC_RIME_OBS_SENTRY_DSN"],
 );
 
+// シートの部品の試しのページ（`/ui-harness`）と、文書の離脱の確かめ（beforeunload）は、試験用のビルドの印が
+// あるときだけ入れる（docs/ui-sheets.md 4.4・6.1）。製品のビルドに入らないことは scripts/check-ui-harness.mjs が
+// 確かめる。試験用のビルドは別の出力先（`RIME_WEB_BUILD_DIR`）に作り、製品の build/ を上書きしない。
+const uiHarness = process.env["VITE_RIME_UI_HARNESS"] === "1";
+const leaveConfirm = process.env["VITE_RIME_LEAVE_CONFIRM"] === "1";
+const buildDir = process.env["RIME_WEB_BUILD_DIR"] ?? "build";
+
 type Config = NonNullable<Parameters<typeof sveltekit>[0]>;
 type Directives = NonNullable<NonNullable<Config["csp"]>["directives"]>;
 
@@ -67,6 +74,8 @@ export default defineConfig(({ command }) => ({
     RIME_OBS_BUILD: JSON.stringify(observability.enabled),
     RIME_OBS_DSN: JSON.stringify(observability.dsn),
     RIME_NOTIFICATION_PROBE: JSON.stringify(process.env["VITE_RIME_NOTIFICATION_PROBE"] === "1"),
+    RIME_UI_HARNESS: JSON.stringify(uiHarness),
+    RIME_LEAVE_CONFIRM: JSON.stringify(leaveConfirm),
   },
   server: {
     port: 5173,
@@ -88,7 +97,7 @@ export default defineConfig(({ command }) => ({
             filename.split(/[/\\]/u).includes("node_modules") ? undefined : true,
         },
         // SPA: every route falls back to index.html (see src/routes/+layout.ts).
-        adapter: adapter({ fallback: "index.html" }),
+        adapter: adapter({ fallback: "index.html", pages: buildDir, assets: buildDir }),
         // 自動登録は使わない。機能の検査を通ったあとに routes/+layout.svelte が登録する。
         serviceWorker: { register: false },
         // 開発サーバーは Vite が style を差し込むので、CSP は作ったものにだけ付ける。

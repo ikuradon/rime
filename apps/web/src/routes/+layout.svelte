@@ -16,6 +16,13 @@
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
   import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
   import { watchSharedApprovals } from "../lib/ui/shared-navigation.ts";
+  import {
+    autoNavigationHeld,
+    onAutoNavigationRelease,
+    provideLandingProbe,
+    setPendingApprovals,
+  } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+  import { leaveFromPage } from "../lib/ui/sheet/leave-guard.ts";
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import { Connection } from "../lib/storage/connection.ts";
@@ -113,17 +120,23 @@
               });
             },
             (count, url) => {
-              approvalBanner =
+              const banner =
                 url === undefined
                   ? undefined
                   : { count, query: new URL(url, location.origin).searchParams.toString() };
+              approvalBanner = banner;
+              // 開いているシートの上の帯（docs/ui-sheets.md 3.4）。数と URL は今のバナーと同じ。
+              setPendingApprovals(banner);
             },
+            // シートの開き始めから閉じる確定まで、自動遷移を止める。
+            { held: autoNavigationHeld },
           )
         : undefined;
     return () => {
       approvalWatcher?.stop();
       approvalWatcher = undefined;
       approvalBanner = undefined;
+      setPendingApprovals(undefined);
     };
   });
 
@@ -142,7 +155,10 @@
     void goto(path, { replace: true })
       .catch(() => {
         if (job !== undefined) diagnostics?.local("confirmation-route-failed", details);
-        if (pendingLanding === target) window.location.replace(path);
+        if (pendingLanding === target)
+          leaveFromPage(() => {
+            window.location.replace(path);
+          });
       })
       .finally(() => {
         if (pendingLanding === target) pendingLanding = undefined;
@@ -163,6 +179,34 @@
     );
   }
 
+  // ページの側から確認ページへ移る前に、試験用のビルドの離脱の確かめを外す（docs/ui-sheets.md 4.4）。
+  const pageLocation = {
+    get origin() {
+      return window.location.origin;
+    },
+    get href() {
+      return window.location.href;
+    },
+    assign: (url: string | URL) => {
+      leaveFromPage(() => {
+        window.location.assign(url);
+      });
+    },
+  };
+
+  function connectSheets(): () => void {
+    // シートが閉じることを確定したら、外の出来事を待たずに承認待ちを見直す（docs/ui-sheets.md 3.4）。
+    const stopRelease = onAutoNavigationRelease(() => {
+      approvalWatcher?.recheck();
+    });
+    // 通知からの着地（R1c）は、シートのガードを通さない。
+    const stopLandingProbe = provideLandingProbe(() => pendingLanding !== undefined);
+    return () => {
+      stopRelease();
+      stopLandingProbe();
+    };
+  }
+
   // oxlint-disable-next-line eslint/max-lines-per-function -- the app shell owns these listeners and their cleanup
   onMount(() => {
     if (unsupported) return;
@@ -181,7 +225,7 @@
     if (initialJob !== undefined)
       diagnostics.local("confirmation-route-committed", { job: initialJob, source: "load" });
     const stopLanding = startLanding();
-    const stop = listenForConfirmationNavigation(worker, window.location, {
+    const stop = listenForConfirmationNavigation(worker, pageLocation, {
       shared: jobProtocol === 2,
       diagnostics,
       pendingLanding: () => pendingLanding,
@@ -203,7 +247,9 @@
     document.addEventListener("visibilitychange", clean);
     worker?.addEventListener("controllerchange", clean);
     const cleanupTimer = setInterval(clean, 30_000);
+    const stopSheets = connectSheets();
     return () => {
+      stopSheets();
       document.removeEventListener("visibilitychange", clean);
       worker?.removeEventListener("controllerchange", clean);
       clearInterval(cleanupTimer);

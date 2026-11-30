@@ -1,0 +1,34 @@
+// シートの部品の試験（docs/ui-sheets.md 6.3 の UI-S1 のゲート）。Playwright は開発用の依存で、製品には入らない。
+// 試しのページは試験用のビルドだけにあるので、二つのビルドを target/ に作ってから動かす（`pnpm run test:ui`）:
+// - shipping: `VITE_RIME_UI_HARNESS=1` だけ（離脱の確かめは出荷と同じく無効）。
+// - leave: さらに `VITE_RIME_LEAVE_CONFIRM=1`（試験用のビルドの印。4.4）。
+import { defineConfig } from "@playwright/test";
+
+const shipping = "http://127.0.0.1:4310";
+const leave = "http://127.0.0.1:4311";
+
+export default defineConfig({
+  testDir: "e2e",
+  outputDir: "../../target/playwright/results",
+  fullyParallel: true,
+  forbidOnly: true,
+  retries: 0,
+  reporter: [["list"]],
+  use: { browserName: "chromium", trace: "retain-on-failure" },
+  webServer: [
+    {
+      command: "node e2e/serve.mjs ../../target/ui-harness/build 4310",
+      url: `${shipping}/ui-harness`,
+      reuseExistingServer: false,
+    },
+    {
+      command: "node e2e/serve.mjs ../../target/ui-leave/build 4311",
+      url: `${leave}/ui-harness`,
+      reuseExistingServer: false,
+    },
+  ],
+  projects: [
+    { name: "shipping", use: { baseURL: shipping }, testIgnore: /leave-build\.spec\.ts/u },
+    { name: "leave", use: { baseURL: leave }, testMatch: /leave-build\.spec\.ts/u },
+  ],
+});
