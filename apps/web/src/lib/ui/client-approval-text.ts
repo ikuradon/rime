@@ -56,18 +56,19 @@ export const UNSAVED = "この端末に保存できなかったため、ペー�
 export const SAVE_UNKNOWN =
   "この端末の保存を確かめられないため、ページを閉じると続けられないことがあります。";
 
-/** 今続ける手段（このページのメモリの写しで続ける）。 */
-export const CONTINUE_NOW = "このページの「この操作を続ける」で、今続けられます。";
-
-/** 保存の状況の文（保存したと確かめたときは無し）。 */
+/**
+ * 保存の状況の文（保存したと確かめたときは無し）。保存の状況だけを言い、続けるボタンの名前は言わない（ボタンは
+ * 操作ごとの通知に、その通知の名前で出す）。
+ */
 export function savedNote(saved: boolean | undefined): string {
   if (saved === true) return "";
-  return `${saved === false ? UNSAVED : SAVE_UNKNOWN}${CONTINUE_NOW}`;
+  return saved === false ? UNSAVED : SAVE_UNKNOWN;
 }
 
 /**
  * 仮記録の追記の結果が、まだ分からない（provisional）。保存したと確かめたときだけ、一覧の更新で続けると言う。
- * 保存していない・分からないときは、そう言い、閉じると続けられないことと、今続ける手段を出す。
+ * 保存していない・分からないときは、そう言い、閉じると続けられない（ことがある）ことを言う（今続ける手段は、操作ごとの
+ * 通知のボタン）。
  */
 function provisionalText(saved: boolean | undefined): string {
   const head = "この操作は、まだ確定していません（承認の記録を確かめられません）。";

@@ -1554,11 +1554,10 @@ test.each([
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "ブロックを解除する" }));
     await user.click(screen.getByRole("button", { name: "解除して承認する" }));
-    const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain(text);
-    expect(alert.textContent).not.toContain("「一覧を更新する」で続けます");
+    // この操作の様子は、操作に結び付けた通知だけで言う（全体の通知に同じ操作の文を重ねない、差し戻し 2）。
     // 今続ける手段: このページのメモリの写しで続ける。
     const notice = await screen.findByTestId("earlier-narrowing");
+    expect(screen.queryByText(/「一覧を更新する」で続けます/u)).toBeNull();
     expect(notice.textContent).toContain(text);
     expect(notice.textContent).not.toContain("取り消しは確定しました");
     mocks.continueApproval.mockClear();

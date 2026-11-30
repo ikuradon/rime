@@ -343,11 +343,17 @@
       phase = await reapprovalOutcome(current, entry.op);
     if (failure instanceof CancelPending || failure instanceof ProvisionalUnknown) op = failure.op;
     if (phase === undefined) return undefined;
-    const { note: _note, ...rest } = entry;
+    const { note: previous, ...rest } = entry;
+    const detail = failureDetail(failure, entry.residue);
+    // 保存の状況の注意は、写しが保存にあると確かめるか、結果を言い切るまで残す（保存を読めないままの再試行
+    // ＝ storage_failed などでは、まだ分からない）。
+    const savedNow = failure instanceof ProvisionalUnknown && failure.saved === true;
+    const note = detail.note ?? (SAVED_PHASES.has(phase) && !savedNow ? previous : undefined);
     return {
       ...rest,
       ...(op === undefined ? {} : { op }),
-      ...failureDetail(failure, entry.residue),
+      ...detail,
+      ...(note === undefined ? {} : { note }),
       phase,
     };
   }
@@ -477,17 +483,19 @@
         ...(cause.op === undefined ? {} : { op: cause.op }),
         ...failureDetail(cause.reason),
       });
+    } else if (cause instanceof ProvisionalUnknown && cause.saved !== true) {
+      // 単段の操作で、保存に写しが無い・分からない仮記録: このページのメモリの写しを操作ごとに持ち、今続けられるようにする。
+      // この操作の様子は、操作 ID に結び付けた通知だけで出す（同じ操作を再開で確かめたら、その通知が更新される。L73）。
+      editing = undefined;
+      earlier.set(cause.op.operationId, {
+        client: cause.op.client,
+        phase: "unconfirmed",
+        op: cause.op,
+        ...failureDetail(cause),
+      });
     } else if (approval !== undefined) {
       editing = undefined;
       error = approval;
-      // 単段の操作で、保存に写しが無い・分からない仮記録: このページのメモリの写しを操作ごとに持ち、今続けられるようにする。
-      if (cause instanceof ProvisionalUnknown && cause.saved !== true)
-        earlier.set(cause.op.operationId, {
-          client: cause.op.client,
-          phase: "unconfirmed",
-          op: cause.op,
-          ...failureDetail(cause),
-        });
     } else if (failureCode(cause) === "conflict") {
       editing = undefined;
       error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
