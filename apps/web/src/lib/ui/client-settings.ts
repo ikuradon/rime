@@ -17,6 +17,13 @@ export interface ClientSettings {
 
 const MAX_ATTEMPTS = 4;
 
+/** 追記を送ったが、確定したか分からない（code は従来どおり unavailable）。読めずに送らなかったときは使わない。 */
+export class AppendUnknown extends ApiFailure {
+  constructor() {
+    super("unavailable");
+  }
+}
+
 /**
  * 権限ログへの追記。head が進んでいたら（behind）読み直して数回やり直す。
  * 返り値は、この記録が確定した位置（seq。同じ内容がすでに確定していたらその位置）。
@@ -35,7 +42,8 @@ export async function append(
     if (reply.result === "appended") return reply.seq;
     // 同じ内容の記録がすでに確定している（確定のあとで中断した）なら、完了として扱う。別の内容は衝突のまま。
     if (reply.result === "tag_taken" && sameDecision(reply.collision, decision)) return reply.seq;
-    if (reply.result === "unavailable") throw new ApiFailure("unavailable");
+    // 送ったあとの unavailable は、サーバで確定したか分からない（応答や H + 1 の読み直しを失った）。
+    if (reply.result === "unavailable") throw new AppendUnknown();
     if (reply.result !== "behind") break;
   }
   /* oxlint-enable eslint/no-await-in-loop */

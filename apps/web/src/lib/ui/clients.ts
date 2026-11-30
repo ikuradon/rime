@@ -16,6 +16,7 @@ export {
   ApprovalUnconfirmed,
   ApprovalUnverified,
   CancelPending,
+  ProvisionalUnknown,
   reapprovalOutcome,
   savedNarrowings,
 } from "./client-reapproval.ts";

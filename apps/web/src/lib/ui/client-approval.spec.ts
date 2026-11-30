@@ -577,16 +577,17 @@ test("t221-1: a confirm copy made with another device key is not confirmed; it o
 
 test("t221-2: an automatic resend after an unknown outcome checks X again; a cancel in between stops further starts", async () => {
   const log = new FakeLog();
-  let op: PendingApproval | undefined;
+  const held: { op?: PendingApproval } = {};
   const { api, starts } = fakeApi([
     () => {
       // 最初の送信の結果は分からない。そのあいだに、別のロックの範囲で X が取り消された。
-      log.cancelElsewhere(required(op, "op").operationId);
+      log.cancelElsewhere(required(held.op, "op").operationId);
       return new Error("reply lost");
     },
   ]);
   const settings = settingsWith(log, api);
-  op = await copyOf(log);
+  const op = await copyOf(log);
+  held.op = op;
   writeCopy(settings, op);
   const failure = await continueApproval(settings, op).catch((cause: unknown) => cause);
   expect(starts).toHaveLength(1);
@@ -596,15 +597,16 @@ test("t221-2: an automatic resend after an unknown outcome checks X again; a can
 
 test("t221-2: a resend after clock correction checks X again before it is sent", async () => {
   const log = new FakeLog();
-  let op: PendingApproval | undefined;
+  const held: { op?: PendingApproval } = {};
   const { api, starts } = fakeApi([
     () => {
-      log.cancelElsewhere(required(op, "op").operationId);
+      log.cancelElsewhere(required(held.op, "op").operationId);
       return error("unauthorized", 401)();
     },
   ]);
   const settings = settingsWith(log, api);
-  op = await copyOf(log);
+  const op = await copyOf(log);
+  held.op = op;
   writeCopy(settings, op);
   await expect(continueApproval(settings, op)).rejects.toBeInstanceOf(ApprovalStopped);
   expect(starts).toHaveLength(1);

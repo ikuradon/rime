@@ -7,6 +7,7 @@ import { approveClient, reapprovalOutcome, type ClientRow } from "./clients.ts";
 import {
   ApprovalBasisStale,
   CancelPending,
+  ProvisionalUnknown,
   RESUMABLE,
   type ReapprovalState,
 } from "./client-reapproval.ts";
@@ -61,6 +62,11 @@ export class NarrowedOnly extends Error {
 /** 2 段の縮小の結果（自分の記録から）。revoked: 残す許可が無く、取り消しだけ。reapproved: 残す許可を確定した。 */
 export type NarrowResult = "revoked" | "reapproved";
 
+/** 仮の記録を送る前に止めたと分かるときだけ not_written。送ったか分からなければ、確かめられない（L73）。 */
+function unwritten(error: unknown): "unknown" | "not_written" {
+  return error instanceof ProvisionalUnknown ? "unknown" : "not_written";
+}
+
 function shownOf(row: Row): Permissions | PermissionsV2 {
   return row.permissionsV2 ?? row.permissions ?? { methods: [], kinds: [] };
 }
@@ -107,7 +113,7 @@ export async function narrowTo(
     );
   } catch (error) {
     // 仮の記録を書く前に止まった: この操作の operationId はどこにも渡っていないので、誰も確定できない。
-    if (op === undefined) throw new NarrowedOnly(error, row.client, narrowedAt, "not_written");
+    if (op === undefined) throw new NarrowedOnly(error, row.client, narrowedAt, unwritten(error));
     // 手元の操作で、この操作の結果を確かめる（保存の有無は根拠にしない、M2a）。cancel へ進んだら、その写しを持つ。
     const held = error instanceof CancelPending ? error.op : op;
     const state = await reapprovalOutcome(settings, held, error);

@@ -49,6 +49,11 @@ export interface PendingApproval {
   /** http: StartSessionRequest の結果が未確定。confirm: サーバは受理済み。cancel: 取り消しを続ける。 */
   stage: ApprovalStage;
   cancelReason?: CancelReason;
+  /**
+   * 旧い接頭辞（main の版）から引き継いだ写し。端末の鍵が分からないので開始の要求は送らず、confirm はログ専用の移行
+   * （同じログで client・内容・位置を確かめる）だけで進める。今の版の写しは、端末の鍵が今の鍵と同じときだけ確定へ進む。
+   */
+  migrated?: "legacy";
 }
 
 /** main（版の無い旧い接頭辞）の写しの形。 */
@@ -115,6 +120,7 @@ function parseCopy(
     (value["startBy"] !== undefined && !isSeq(value["startBy"])) ||
     (value["signerKey"] !== undefined && !isString(value["signerKey"])) ||
     (value["deviceKey"] !== undefined && !isString(value["deviceKey"])) ||
+    (value["migrated"] !== undefined && value["migrated"] !== "legacy") ||
     (value["provisionalFrom"] !== undefined &&
       value["provisionalFrom"] !== "append" &&
       value["provisionalFrom"] !== "log")

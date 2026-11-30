@@ -77,6 +77,19 @@ export class ApprovalUnverified extends Error {
 }
 
 /**
+ * 仮記録（approve_session）の追記の結果が分からない（送ったが、確定したか確かめられない）。P は分からないので、
+ * 送る前に止めた（not_written）とは言わず、確かめられない（unknown）とする（L73）。仮記録の有無を突き止めるのは PR-2。
+ */
+export class ProvisionalUnknown extends Error {
+  constructor(
+    readonly operationId: string,
+    readonly failure: unknown,
+  ) {
+    super("provisional record outcome unknown");
+  }
+}
+
+/**
  * 安全上限（R3）までの残りが短い行を見せていた。仮記録を書かずに、一覧を取り直して決め直してもらう。
  */
 export class ApprovalBasisStale extends Error {

@@ -26,9 +26,10 @@ import {
   ApprovalUnconfirmed,
   ApprovalUnverified,
   CancelPending,
+  ProvisionalUnknown,
   resolvedOutcome,
 } from "./client-reapproval.ts";
-import { append, sameDecision, snapshotOf, type ClientSettings } from "./client-settings.ts";
+import { append, AppendUnknown, snapshotOf, type ClientSettings } from "./client-settings.ts";
 import { basisFresh, mayStart, startDeadline } from "./client-start-deadline.ts";
 import { isV2, sameGrant, unchangedSince, type ShownGrant } from "./kind-grants.ts";
 
@@ -52,6 +53,13 @@ class StartExpired extends Error {
   }
 }
 
+/** 送る前の照合で、ログを読めなかった（送らない）。 */
+class LogUnreadable extends Error {
+  constructor() {
+    super("permission log unreadable before a start");
+  }
+}
+
 /** 確定を書かずに、cancel の段階へ進む（画面に出したときから権限・接続・狭める位置が変わっていた）。 */
 class ConfirmChanged extends Error {
   constructor() {
@@ -70,6 +78,26 @@ type Started = { row: ClientSession } | { cancel: CancelReason };
 
 function deviceKeyOf(settings: ClientSettings): string | undefined {
   return settings.api.signer?.publicKey;
+}
+
+/** 写しが今の端末の鍵で作られたか（不明は違うとみなす。R2 の結び付き）。 */
+function sameDevice(settings: ClientSettings, op: PendingApproval): boolean {
+  const device = deviceKeyOf(settings);
+  return op.deviceKey !== undefined && device !== undefined && op.deviceKey === device;
+}
+
+/** 保存の写しを読む。読み取り自体が失敗したら "unreadable"（無いこととは分ける）。 */
+function storedCopy(
+  settings: ClientSettings,
+  operationId: string,
+): PendingApproval | undefined | "unreadable" {
+  try {
+    if (hasNewer(settings, operationId)) throw new ApprovalNewer(operationId);
+    return readCopy(settings, operationId);
+  } catch (error) {
+    if (error instanceof ApprovalNewer) throw error;
+    return "unreadable";
+  }
 }
 
 /** 仮記録の内容が、写しと同じか（client・効果・expectedGeneration）。 */
@@ -143,19 +171,34 @@ function toCancel(
 }
 
 /**
+ * cancel の写しを保存に残そうとして、cancel でない古い写しが残り得るか（保存を読めない、書き換えも削除もできない）。
+ * 保存に写しが無ければ、書けなくても古い写しは残らない。
+ */
+function staleRemains(settings: ClientSettings, op: PendingApproval): boolean {
+  const stored = storedCopy(settings, op.operationId);
+  if (stored === "unreadable") return true;
+  if (stored === undefined) {
+    writeCopy(settings, op);
+    return false;
+  }
+  if (stored.stage === "cancel" || writeCopy(settings, op) !== "failed") return false;
+  return !removeCopy(settings, op.operationId);
+}
+
+/**
  * http の段階（R2・R3・R4）。端末の鍵が違う・期限切れなら送らずに cancel へ。ログで X が未解決のときだけ送る。
  */
 async function sendStart(settings: ClientSettings, op: PendingApproval): Promise<Started> {
-  const device = deviceKeyOf(settings);
-  if (op.deviceKey === undefined || device === undefined || op.deviceKey !== device)
-    return { cancel: "device" };
+  if (!sameDevice(settings, op)) return { cancel: "device" };
   if (!mayStart(op.startBy, settings.api.now())) return { cancel: "expired" };
-  const snapshot = await snapshotOf(settings.log);
-  if (!snapshot.pending.has(op.operationId)) throw new Resolved(resolvedOutcome(snapshot, op));
-  const { startBy } = op;
-  const api = settings.api.recordSignedSend((ts) =>
-    mayStart(startBy, ts) ? Promise.resolve() : Promise.reject(new StartExpired()),
-  );
+  // 送るたび（結果の分からない再送、時刻を補正した送り直しも）、その ts の期限と、最新のログで X が未解決かを確かめる。
+  // 解決していれば送らずに、同じスナップショットで判定する（R2。判定は R1 の証拠の条件）。
+  const api = settings.api.recordSignedSend(async (ts) => {
+    if (!mayStart(op.startBy, ts)) throw new StartExpired();
+    const snapshot = await snapshotOf(settings.log).catch(() => null);
+    if (snapshot === null) throw new LogUnreadable();
+    if (!snapshot.pending.has(op.operationId)) throw new Resolved(resolvedOutcome(snapshot, op));
+  });
   let last: unknown;
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -168,6 +211,8 @@ async function sendStart(settings: ClientSettings, op: PendingApproval): Promise
       });
       return { row };
     } catch (error) {
+      if (error instanceof Resolved) throw error;
+      if (error instanceof LogUnreadable) throw new ApiFailure("unavailable");
       if (error instanceof StartExpired) return { cancel: "expired" };
       if (error instanceof ApiFailure && error.code === "conflict") return { cancel: "conflict" };
       if (!(error instanceof ApiFailure) || !UNKNOWN_OUTCOME.has(error.code)) throw error;
@@ -213,10 +258,9 @@ async function cancelStage(
 ): Promise<void> {
   let op = start;
   const reason = op.cancelReason ?? "conflict";
-  const pendingCancel = (cause?: unknown) => {
-    if (readCopy(settings, op.operationId) === undefined) writeCopy(settings, op);
-    return new CancelPending(op, reason, residue, cause);
-  };
+  // 保存の読み書きが失敗しても、cancel のメモリの写しは必ず返す。読めなければ、古い写しが残り得る（residue）。
+  const pendingCancel = (cause?: unknown) =>
+    new CancelPending(op, reason, residue || staleRemains(settings, op), cause);
   const decision = { kind: "cancel_session", operationId: op.operationId } as const;
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -234,11 +278,9 @@ async function cancelStage(
     // 旧い写しなどで P の由来が無ければ、X の未解決の仮記録の位置を使う（取り消しは X の識別子だけで当たる）。
     op = withLoggedOrigin(op, provisional);
     const reply = await settings.log.appendDecision(snapshot, decision);
-    const at = snapshot.head.seq + 1;
-    if (
-      reply.result === "appended" ||
-      (reply.result === "tag_taken" && reply.seq === at && sameDecision(reply.collision, decision))
-    ) {
+    // R1(a) は、この写しの条件つきの追記の確定（log が H + 1 を読み直して同じ内容と確かめた appended）だけ。
+    // tag_taken は、別の写しの取り消しかもしれないので、読み直して (b) で判定する（結果の分からない送り直しは PR-2）。
+    if (reply.result === "appended") {
       removeCopy(settings, op.operationId);
       throw new ApprovalStopped(op.operationId);
     }
@@ -249,6 +291,19 @@ async function cancelStage(
 }
 
 /**
+ * 進める写し。保存を読めないと、ほかのタブが進めた段階（cancel など）が分からないので、cancel のメモリの写しだけ、
+ * ログの取り消しを続ける（ほかの段階は進めない）。
+ */
+function currentOf(
+  memory: PendingApproval,
+  stored: PendingApproval | undefined | "unreadable",
+): PendingApproval {
+  if (stored !== "unreadable") return pickCopy(memory, stored);
+  if (memory.stage !== "cancel") throw new ApiFailure("storage_failed");
+  return memory;
+}
+
+/**
  * 写しを一段ずつ進める（呼び出し元が Web Lock を持つ）。保存を読み直し、段階の進んだほうを使う。
  * 成功（確定を確かめた）なら、受理した行を返す（ほかのタブが確定していたら undefined）。
  */
@@ -256,18 +311,23 @@ async function advance(
   settings: ClientSettings,
   memory: PendingApproval,
 ): Promise<ClientSession | undefined> {
-  if (hasNewer(settings, memory.operationId)) throw new ApprovalNewer(memory.operationId);
-  let op = pickCopy(memory, readCopy(settings, memory.operationId));
+  const stored = storedCopy(settings, memory.operationId);
+  let op = currentOf(memory, stored);
   if (
     op.accountId !== settings.accountId ||
     (op.signerKey ?? settings.signerKey) !== settings.signerKey
   )
     throw new ApiFailure("forbidden");
   let row: ClientSession | undefined;
-  let residue = false;
+  let residue = stored === "unreadable";
   try {
-    if (op.stage === "http" && writeCopy(settings, op) === "kept")
-      op = pickCopy(op, readCopy(settings, op.operationId));
+    // 今の端末の鍵で作っていない写し（旧い写しの引き継ぎを除く）は、確定に進めず、ログの照合と取り消しだけを行う（R2）。
+    if (op.stage === "confirm" && op.migrated !== "legacy" && !sameDevice(settings, op))
+      ({ op, residue } = toCancel(settings, op, "device"));
+    if (op.stage === "http" && writeCopy(settings, op) === "kept") {
+      const again = storedCopy(settings, op.operationId);
+      if (again !== "unreadable") op = pickCopy(op, again);
+    }
     if (op.stage === "http") {
       const started = await sendStart(settings, op);
       if ("cancel" in started) ({ op, residue } = toCancel(settings, op, started.cancel));
@@ -363,7 +423,10 @@ async function startApproval(
           unchangedSince(snapshot, client, shown)
             ? Promise.resolve(true)
             : Promise.reject(new ApiFailure("conflict")),
-  );
+  ).catch((error: unknown) => {
+    // 送ったが確定したか分からない（P も分からない）。送る前の中止（照合の拒否・読めない）とは分ける（L73）。
+    throw error instanceof AppendUnknown ? new ProvisionalUnknown(base.operationId, error) : error;
+  });
   if (provisionalSeq === undefined) throw new ApiFailure("conflict");
   const op: PendingApproval = { ...base, provisionalSeq, provisionalFrom: "append" };
   writeCopy(settings, op);
@@ -393,6 +456,7 @@ async function migrateLegacy(settings: ClientSettings): Promise<PendingApproval[
       ...(copy.shown === undefined ? {} : { shown: copy.shown }),
       ...(copy.provisionalSeq === undefined ? {} : { provisionalSeq: copy.provisionalSeq }),
       stage: copy.stage === "http" ? "cancel" : "confirm",
+      migrated: "legacy",
       ...(copy.stage === "http" ? { cancelReason: "expired" as const } : {}),
     };
     const next = await withApprovalLock(settings, copy.client, async () => {

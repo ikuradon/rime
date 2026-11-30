@@ -77,8 +77,13 @@ vi.mock("../../lib/ui/client-permissions.ts", async (original) => ({
   saveGrant: mocks.saveGrant,
   revokeRange: mocks.revokeRange,
 }));
-const { ApprovalBasisStale, ApprovalStopped, ApprovalUnconfirmed, CancelPending } =
-  await vi.importActual<typeof ClientReapproval>("../../lib/ui/client-reapproval.ts");
+const {
+  ApprovalBasisStale,
+  ApprovalStopped,
+  ApprovalUnconfirmed,
+  CancelPending,
+  ProvisionalUnknown,
+} = await vi.importActual<typeof ClientReapproval>("../../lib/ui/client-reapproval.ts");
 const { NarrowedOnly } = await vi.importActual<typeof ClientPermissions>(
   "../../lib/ui/client-permissions.ts",
 );
@@ -1239,4 +1244,28 @@ test("single-step approvals: a cancel not yet confirmed, an unverified outcome a
   expect(
     await screen.findByText(/表示している一覧が古いため、操作を始めませんでした/u),
   ).toBeTruthy();
+});
+
+test("t221-4: when the provisional record's append result is unknown, the screen says the outcome cannot be verified, not that nothing was sent", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValueOnce([wideRow]).mockResolvedValue([emptiedRow]);
+  mocks.revokeRange.mockRejectedValueOnce(
+    new NarrowedOnly(
+      new ProvisionalUnknown("op", new ApiFailure("unavailable")),
+      client,
+      narrowedAt,
+      "unknown",
+    ),
+  );
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  await waitFor(() => {
+    expect(phase()).toBe("unknown");
+  });
+  expect(narrowingText()).toContain(
+    "この操作の結果を確かめられません。今の許可は一覧で確かめてください。",
+  );
+  expect(narrowingText()).not.toContain("この操作は承認し直しをしていません");
+  expect(screen.getByRole("button", { name: "一覧を更新する" })).toBeTruthy();
 });

@@ -6,6 +6,7 @@ import {
   ApprovalUnconfirmed,
   ApprovalUnverified,
   CancelPending,
+  ProvisionalUnknown,
 } from "./client-reapproval.ts";
 
 /*
@@ -52,7 +53,8 @@ export function approvalFailureText(cause: unknown, legacy: boolean): string | u
   if (cause instanceof CancelPending)
     return `${cancelText(cause.reason)}「一覧を更新する」で取り消しを続けます。${cause.residue ? RESIDUE : ""}`;
   if (cause instanceof ApprovalStopped) return legacy ? `${STOPPED}${LEGACY_IN_FLIGHT}` : STOPPED;
-  if (cause instanceof ApprovalUnconfirmed) return UNKNOWN_OUTCOME;
+  if (cause instanceof ApprovalUnconfirmed || cause instanceof ProvisionalUnknown)
+    return UNKNOWN_OUTCOME;
   if (cause instanceof ApprovalNewer) return NEWER_COPY;
   if (cause instanceof ApprovalBasisStale) return BASIS_STALE;
   if (cause instanceof ApprovalUnverified)
