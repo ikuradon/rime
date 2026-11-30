@@ -288,6 +288,35 @@ fn dkg_packages_are_canonical() {
   ));
 }
 
+/// Issue #125: round 1's coefficient count (postcard varint right after
+/// FROST's 5-byte header) is checked before FROST decodes the blob, so an
+/// input of the right length whose count is not 2 never reaches FROST.
+#[test]
+fn round1_count_is_checked_before_frost_decodes() {
+  let ctx = dkg_context(KeyPurpose::User);
+  let (_state, r1) = dkg::part1(&ctx, Role::Device, &mut OsRng).unwrap();
+  let bytes = r1.to_bytes().unwrap();
+  // Message header, the blob's u16 length, then FROST's header.
+  let count_at = HEADER_LEN + 2 + crate::wire::ROUND1_COUNT_AT;
+  assert_eq!(bytes[count_at], 2, "the count FROST writes for 2-of-2");
+  // 0 and 1: too few; 3: too many; 0x7f: large; 0x80 / 0xff: a varint that
+  // continues (a large or overlong count); 0x82: 2 written overlong.
+  for count in [0u8, 1, 3, 0x7f, 0x80, 0x82, 0xff] {
+    let mut bad = bytes.to_vec();
+    bad[count_at] = count;
+    assert_eq!(bad.len(), bytes.len());
+    assert!(
+      matches!(
+        Round1Package::from_bytes(&bad),
+        Err(Error::Encoding("round 1 coefficient count is not 2"))
+      ),
+      "count byte {count:#04x}"
+    );
+  }
+  // The untouched package still decodes.
+  Round1Package::from_bytes(&bytes).unwrap();
+}
+
 #[test]
 fn commitments_refuse_bad_roles_and_points() {
   let (dev, _) = dkg_pair(KeyPurpose::User);

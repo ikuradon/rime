@@ -384,8 +384,17 @@ fn canonical(got: &[u8], again: &[u8]) -> Result<()> {
 /// Exact length of FROST's encoding of a 2-of-2 round-1 package: FROST's
 /// header (5), the coefficient count (1, = 2), two commitments (2 × 33) and
 /// the proof of knowledge (33 + 32). Checked before FROST decodes it, so
-/// the number of coefficients is bounded before anything is allocated.
+/// FROST never reads past these bytes. The length alone does not fix the
+/// count inside them; [`ROUND1_COUNT_AT`] does.
 pub(crate) const ROUND1_BLOB_LEN: usize = 5 + 1 + 2 * 33 + 33 + 32;
+/// Where the coefficient count sits in that blob: right after FROST's
+/// header (format version, 1, and ciphersuite ID, 4). frost-core 3.0.0
+/// encodes with postcard, which writes a `Vec`'s length as a LEB128 varint,
+/// so the one canonical encoding of 2 is the single byte
+/// [`ROUND1_COUNT`].
+pub(crate) const ROUND1_COUNT_AT: usize = 5;
+/// The coefficient count of a 2-of-2 commitment, as its one varint byte.
+const ROUND1_COUNT: u8 = 2;
 /// Exact length of FROST's encoding of a round-2 package: header and one
 /// scalar.
 pub(crate) const ROUND2_BLOB_LEN: usize = 5 + 32;
@@ -409,7 +418,15 @@ impl Wire for Round1Package {
 
   fn read(r: &mut Reader<'_>) -> Result<Self> {
     let blob = exact_blob(r, ROUND1_BLOB_LEN)?;
+    // The count is ours to check before FROST reads it (issue #125): any
+    // other byte is another count, or a varint that goes on, and FROST is
+    // never handed it.
+    if blob.get(ROUND1_COUNT_AT) != Some(&ROUND1_COUNT) {
+      return Err(Error::Encoding("round 1 coefficient count is not 2"));
+    }
     let package = Self::deserialize(blob)?;
+    // Still checked on what FROST decoded (and the canonical re-encoding
+    // below), in case its encoding moves the count.
     if package.commitment().coefficients().len() != 2 {
       return Err(Error::Encoding("a 2-of-2 commitment has two coefficients"));
     }
