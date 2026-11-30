@@ -2822,3 +2822,27 @@ test("F2: rejected approval replacement leaves the visible general T", async () 
     vi.useRealTimers();
   }
 });
+
+test.each([false, true])(
+  "F3: a readable list and refused legacy close preserve the two notices on tick (restart: %s)",
+  async (restart) => {
+    const r = await rig();
+    const platform = notificationRig({ closeByTag: true, refuseEarlyClose: true });
+    const tag = jobTag(account, job);
+    const old = jobNotice(account, job, deadline, false);
+    const oldTag = `${tag}:temporary`;
+    old.options.tag = oldTag;
+    await platform.notifier.show(old);
+    const sw = r.make(platform.notifier);
+    const after: Promise<void>[] = [];
+    await sw.push(push, (action) => {
+      after.push(action);
+    });
+    expect(platform.listing().map((notice) => notice.tag)).toEqual([oldTag, UPDATE_TAG]);
+    await Promise.all(after);
+    const wake = restart ? r.make(platform.restart()) : sw;
+    await wake.tick(account);
+    expect(Math.max(...platform.counts)).toBeLessThanOrEqual(2);
+    expect(platform.listing().map((notice) => notice.tag)).toEqual([oldTag, UPDATE_TAG]);
+  },
+);

@@ -1,13 +1,22 @@
-/* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
+/* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, import/max-dependencies, typescript/no-unsafe-type-assertion, typescript/no-unsafe-assignment -- 試験の差し替え（fake）と、describe の長さ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
-import { jobTag, NOTICE_UPDATE, UPDATE_TAG } from "../lib/worker/notice.ts";
-import { rawCommit, freshFactory } from "../lib/storage/test-support.ts";
+import { CLEANUP_NOTIFICATIONS, notificationStamp } from "../lib/worker/notification-cleanup.ts";
+import { jobNotice, jobTag, NOTICE_UPDATE, UPDATE_TAG } from "../lib/worker/notice.ts";
+import { rawCommit, freshFactory, hex } from "../lib/storage/test-support.ts";
 import { rememberAnchorProbe } from "../lib/storage/index.ts";
 import { Connection } from "../lib/storage/connection.ts";
 import { STORES } from "../lib/storage/schema.ts";
 import { recordCleanup } from "../lib/storage/notification-mailbox.ts";
 import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
+
+import type { JobOutcome } from "@rime/api-types";
+import type { Jobs } from "../lib/signer/jobs.ts";
+import { approvalKey, emptySharedState } from "../lib/sync/shared-state.ts";
+import type { PermissionLog } from "../lib/sync/types.ts";
+import { displayHash } from "../lib/sync/shared-wire.ts";
+import type { ApprovalPending } from "../lib/sync/shared-types.ts";
+import { seedCurrentAccount } from "../lib/storage/test-job-support.ts";
+import type { SharedSession, SharedWorker as ProductWorker } from "../lib/worker/shared-worker.ts";
 
 // 実際の SW の配線（service-worker/index.ts）を、SW のグローバルを差し替えて試験する。
 const accountId = "aa".repeat(32);
@@ -34,14 +43,18 @@ const focused: string[] = [];
 let permission = true;
 let windows: string[] = [];
 let opener: () => Promise<unknown> = () => Promise.resolve(null);
-const openShared = vi.fn<() => Promise<null>>(() => Promise.resolve(null));
+const openShared = vi.fn<() => Promise<SharedSession | null>>(() => Promise.resolve(null));
+let onDisplay: ((options: NotificationOptions) => void) | undefined;
+let workerDb: Connection | undefined;
 const revoke = vi.fn<() => Promise<boolean>>(() => Promise.resolve(false));
 
 vi.mock("../lib/worker/session.ts", () => ({
   openWorkerSession: () => () => opener(),
 }));
 vi.mock("../lib/worker/session-runtime.ts", () => ({
-  useWorkerConnection: () => {},
+  useWorkerConnection: (db: Connection) => {
+    workerDb = db;
+  },
   runtime: () => Promise.resolve({}),
   syncClock: () => () => Promise.resolve(true),
 }));
@@ -132,6 +145,7 @@ function install(): void {
       showNotification: (title: string, options: NotificationOptions) => {
         if (!permission) return Promise.reject(new TypeError("permission denied"));
         shown.push({ title, options });
+        onDisplay?.(options);
         return Promise.resolve();
       },
     },
@@ -161,7 +175,9 @@ beforeEach(async () => {
   permission = true;
   windows = [];
   opener = () => Promise.resolve(null);
-  openShared.mockClear();
+  openShared.mockReset().mockResolvedValue(null);
+  onDisplay = undefined;
+  workerDb = undefined;
   removed = {};
   vi.resetModules();
   install();
@@ -680,3 +696,196 @@ describe("service worker without a required feature", () => {
     expect(shown.every((n) => n.title === "Rime")).toBe(true);
   });
 });
+
+async function pendingJob(deadline: number) {
+  const origin = "https://rime.example";
+  const db = new Connection();
+  const device = hex(2);
+  await seedCurrentAccount(db, device, accountId);
+  const shared = emptySharedState();
+  const display = { appName: "fixture", method: "connect" };
+  const record: ApprovalPending = {
+    kind: "approval_pending",
+    jobId,
+    approvalFence: 1,
+    client: hex(4),
+    requestId: "r",
+    requestHash: hex(5),
+    display,
+    displayHash: displayHash(display),
+    expiryResponseEventId: hex(6),
+    validUntilMax: deadline,
+  };
+  shared.pendingApprovals.set(approvalKey(record), {
+    author: device,
+    originSeq: 1,
+    createdAt: deadline - 900,
+    record,
+  });
+  const outcome = vi.fn<() => Promise<JobOutcome>>().mockResolvedValue({
+    job_id: jobId,
+    state: "awaiting_approval",
+    approval: { fence: 1, deadline },
+    session_applied: false,
+  });
+  const open = async (): Promise<SharedSession> => {
+    // The production modules issue the device reference for this SW instance.
+    const { observeCurrentDevice } = await import("../lib/storage/index.ts");
+    const runtimeDb = workerDb;
+    if (runtimeDb === undefined) throw new Error("missing SW connection");
+    const current = await observeCurrentDevice(runtimeDb, origin, { key: device });
+    if (current === undefined) throw new Error("missing paired device");
+    return {
+      account: accountId,
+      device,
+      current,
+      jobs: {
+        api: { now: () => Math.floor(Date.now() / 1000), origin },
+        outcome,
+      } as unknown as Jobs,
+      log: {
+        catchUp: () =>
+          Promise.resolve({
+            result: "current",
+            snapshot: { shared, members: [device], lastNarrowing: () => 0 },
+          }),
+      } as unknown as PermissionLog,
+      run: () => Promise.resolve({ kind: "ignored" }),
+      close() {},
+    };
+  };
+  return { open, outcome };
+}
+
+/* oxlint-disable vitest/no-conditional-in-test -- one physical-list fixture dispatches each configured SW entry */
+
+it.each([
+  "job push",
+  "same push event tick",
+  "later tick message",
+  "later sync push tick",
+  "notification tap",
+  "resume message",
+  "cleanup slot resume",
+  "migration exception",
+] as const)("D7: physical job notices stay within the cap at %s", async (entry) => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+  vi.resetModules();
+  const { SharedWorker } = await import("../lib/worker/shared-worker.ts");
+  const deadline = Math.floor(Date.now() / 1000) + 900;
+  const { open, outcome } = await pendingJob(deadline);
+  if (entry === "same push event tick") openShared.mockImplementation(open);
+  openShared.mockImplementationOnce(open);
+  const tag = jobTag(accountId, jobId);
+  const oldTag = `${tag}:temporary`;
+  const legacy = jobNotice(accountId, jobId, deadline, false);
+  const exception = entry === "migration exception";
+  const restored = entry === "cleanup slot resume";
+  const sync = entry === "later sync push tick";
+  const baseTags = exception ? [oldTag, tag, UPDATE_TAG] : [oldTag, UPDATE_TAG];
+  const visible = new Map<string, { tag: string; data: unknown; close(): void }>();
+  // Only this job and, for the sync row, a control U are issued in this fixture.
+  const jobNotices = () =>
+    [...visible.values()]
+      .filter(
+        (notice) =>
+          notice.tag !== UPDATE_TAG || notificationStamp(notice)?.commonReason !== undefined,
+      )
+      .map((notice) => notice.tag)
+      .toSorted();
+  const counts: number[] = [];
+  let reclaimed = false;
+  const old = {
+    tag: oldTag,
+    data: {
+      ...legacy.options.data,
+      shownAt: Date.now(),
+      instance: crypto.randomUUID(),
+      temporary: restored,
+    },
+    close() {
+      if (!reclaimed) return;
+      visible.delete(oldTag);
+      counts.push(jobNotices().length);
+    },
+  };
+  visible.set(oldTag, old);
+  if (exception)
+    visible.set(tag, {
+      tag,
+      data: { shownAt: Date.now(), instance: crypto.randomUUID() },
+      close() {},
+    });
+  counts.push(jobNotices().length);
+  getNotifications.mockImplementation((filter) =>
+    Promise.resolve(
+      [...visible.values()].filter(
+        (notice) => filter?.tag === undefined || filter.tag === notice.tag,
+      ),
+    ),
+  );
+  // P1 applies on both tags. WebKit can refuse every early close.
+  onDisplay = (options) => {
+    const displayedTag = options.tag ?? "";
+    visible.set(displayedTag, { tag: displayedTag, data: options.data, close() {} });
+    counts.push(jobNotices().length);
+  };
+  let pushEnd: string[] = [];
+  // oxlint-disable-next-line typescript/unbound-method -- called with the actual worker as receiver
+  const push = SharedWorker.prototype.push;
+  const observePush = vi.spyOn(SharedWorker.prototype, "push").mockImplementation(async function (
+    this: ProductWorker,
+    ...args
+  ) {
+    await push.call(this, ...args);
+    pushEnd = jobNotices();
+  });
+  try {
+    await import("./index.ts");
+    await Promise.all(
+      dispatch("push", pushEvent({ type: "job", account_id: accountId, job_id: jobId, deadline })),
+    );
+    expect(pushEnd).toEqual(baseTags.toSorted());
+    if (entry !== "job push" && entry !== "same push event tick" && !exception) {
+      vi.resetModules();
+      await import("./index.ts");
+      openShared.mockImplementation(open);
+      const message = (type: "approval.tick" | "approval.resume") =>
+        dispatch("message", {
+          data: { type, account: accountId, job: jobId },
+          isTrusted: true,
+          source: { type: "window", url: "https://rime.example/" },
+        });
+      if (restored) {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(Date.now() + 31_001);
+        reclaimed = true;
+        await Promise.all(
+          dispatch("message", { data: CLEANUP_NOTIFICATIONS, isTrusted: true, source: null }),
+        );
+      } else if (entry === "notification tap")
+        await Promise.all(dispatch("notificationclick", { notification: old }));
+      else if (sync)
+        await Promise.all(
+          dispatch("push", pushEvent({ type: "sync", account_id: accountId, head: 1 })),
+        );
+      else
+        await Promise.all(
+          message(entry === "resume message" ? "approval.resume" : "approval.tick"),
+        );
+    }
+    expect(outcome.mock.calls.length > 1).toBe(entry !== "job push" && !exception);
+    const diagnostics = await new WorkerDiagnostics(new Connection()).read();
+    expect(diagnostics.some((row) => row.reason === "legacy-exception")).toBe(exception);
+    expect(Math.max(...counts)).toBeLessThanOrEqual(exception ? 3 : 2);
+    const finalTags = restored ? [tag, UPDATE_TAG] : baseTags;
+    expect(jobNotices()).toEqual((sync ? [oldTag, tag] : finalTags).toSorted());
+    expect([...visible.keys()].toSorted()).toEqual(
+      (sync ? [oldTag, tag, UPDATE_TAG] : finalTags).toSorted(),
+    );
+  } finally {
+    observePush.mockRestore();
+  }
+});
+
+/* oxlint-enable vitest/no-conditional-in-test */
