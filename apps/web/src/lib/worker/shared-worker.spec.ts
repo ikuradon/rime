@@ -33,6 +33,7 @@ import {
   NOTICE_UPDATE,
   NOTICE_APPROVAL_FALLBACK,
   UPDATE_TAG,
+  updateNotice,
   type NoticeSpec,
 } from "./notice.ts";
 
@@ -473,6 +474,63 @@ function notificationRig({
     cleanupClose,
   };
 }
+
+test("G1: slow common-tag sweeps leave one U by the deadline and no late retries", async () => {
+  const r = await rig();
+  const { notifier, current, optionsShown, displayed, listing } = notificationRig({
+    closeByTag: true,
+  });
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  const sync = Promise.withResolvers<boolean>();
+  r.syncClock.mockReturnValueOnce(sync.promise);
+  const worker = r.make(notifier, undefined, diagnostic, () => Promise.resolve(true));
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    vi.setSystemTime(0);
+    await notifier.show(updateNotice(), "old-common");
+    await notifier.reserve("old-common");
+    vi.setSystemTime(32_000);
+    let first = true;
+    current.mockImplementation((filter) => {
+      if (filter?.tag !== UPDATE_TAG) return Promise.resolve(listing());
+      if (first) {
+        first = false;
+        displayed.delete(UPDATE_TAG);
+      }
+      return new Promise((resolve) => {
+        setTimeout(() => resolve([]), 249);
+      });
+    });
+
+    const pushWork = worker.push(push);
+    await vi.advanceTimersByTimeAsync(1_400);
+    const sweeping = Promise.all(Array.from({ length: 7 }, () => notifier.collect()));
+    await vi.advanceTimersByTimeAsync(1_000);
+    sync.reject(new Error("clock unavailable"));
+    await vi.advanceTimersByTimeAsync(100);
+    await pushWork;
+
+    const byDeadline = optionsShown.slice(1).map(({ tag }) => tag);
+    const visibleAtDeadline = displayed.has(UPDATE_TAG);
+    const unshown = diagnostic.mock.calls.some(([event]) => event === "notice-push-unshown");
+    await vi.advanceTimersByTimeAsync(1_600);
+    await sweeping;
+    expect({
+      byDeadline,
+      visibleAtDeadline,
+      unshown,
+      afterSweeping: optionsShown.slice(1).map(({ tag }) => tag),
+    }).toEqual({
+      byDeadline: [UPDATE_TAG],
+      visibleAtDeadline: true,
+      unshown: false,
+      afterSweeping: [UPDATE_TAG],
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 test.each([false, true])(
   "R2: the budget holds during a slow outcome and replaces the generic by individual close (OS refuses: %s)",

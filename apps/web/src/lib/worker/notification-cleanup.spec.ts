@@ -379,3 +379,38 @@ it("C8 protects the new notice when the OS settles after capturing the close sna
   await worker.close(tag, "old");
   expect(env.current()?.data).toMatchObject({ instance: "new" });
 });
+
+it("L2: a slow revocation lookup leaves account cleanup for the next worker", async () => {
+  const env = fixture(true);
+  const worker = env.make();
+  await worker.show(jobNotice("a".repeat(64), "b".repeat(64), 2000, true), "revoked");
+  await worker.show(jobNotice("d".repeat(64), "b".repeat(64), 2000, true), "other-account");
+  vi.setSystemTime(32_000);
+  const lookup = env.registration.getNotifications.getMockImplementation();
+  // oxlint-disable-next-line vitest/no-conditional-in-test -- fixture invariant
+  if (lookup === undefined) throw new Error("missing notification rig");
+  env.registration.getNotifications.mockImplementationOnce(async (filter) => {
+    const snapshot = await lookup(filter);
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 300);
+    });
+    return snapshot;
+  });
+  const revoke = worker.closeAccount("a".repeat(64));
+  await vi.advanceTimersByTimeAsync(250);
+  await revoke;
+  expect(env.closed).toEqual([]);
+  await vi.advanceTimersByTimeAsync(50);
+  const newNotice = jobNotice("a".repeat(64), "c".repeat(64), 2000, true);
+  await worker.show(newNotice, "registered-again");
+  vi.setSystemTime(64_000);
+
+  const restarted = env.make();
+  await restarted.collect();
+
+  expect(env.closed).toMatchObject([{ instance: "revoked" }]);
+  expect(await restarted.current()).toMatchObject([
+    { data: { instance: "other-account" } },
+    { data: { instance: "registered-again" } },
+  ]);
+});
