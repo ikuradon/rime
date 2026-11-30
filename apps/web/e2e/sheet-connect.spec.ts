@@ -288,8 +288,9 @@ test.describe("接続のシート（送信の結果）", () => {
     await expect(connectSheet(page)).toHaveCount(0);
     await finishConnect(page, "needs_input");
     const needsInput = "元のコードをもう一度入力すると、保存した予約を使って接続を続けられます。";
-    // シートを閉じたページは照会しないので、未確定の結果は最後に確かめた状態として出す（差し戻し 2 の F5）。
-    const lastChecked = /最後に確かめたときは、接続はまだ終わっていませんでした。/u;
+    // シートを閉じたページは照会しないので、未確定の結果は、終わったかはまだ確かめられていないと出す（差し戻し 2 の F5・差し戻し 3）。
+    const lastChecked =
+      "接続が終わったかは、まだ確かめられていません。「開く」で今の状態を確かめられます。";
     await expect(page.getByTestId("connect-results").getByText(lastChecked)).toBeVisible();
 
     // 再読み込み（ページ）: シートを開かないページは照会しない（差し戻し 1 の F4。sheet-connect-rework.spec.ts）。
