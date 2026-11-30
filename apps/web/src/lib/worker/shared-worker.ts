@@ -56,7 +56,7 @@ const REPLACEMENT_TAG = /^rime-job:([0-9a-f]{64}):([0-9a-f]{64})$/u;
 const temporaryTag = (tag: string) => `${tag}:temporary`;
 type Displayed = Awaited<ReturnType<NotificationCleanup["current"]>>;
 type JobNoticeLookup =
-  | { notices: Displayed }
+  | { notices: Displayed; commonVisible: boolean }
   | { reason: "lookup-unavailable" | "storage-unavailable" | "prior-pending" };
 
 interface Delivery {
@@ -379,7 +379,9 @@ export class SharedWorker {
     );
     this.options.diagnostic?.("notice-lookup-ok", job, { ...attempt, count: matching.length });
     if (available === null) return { reason: "storage-unavailable" };
-    return available ? { notices: matching } : { reason: "prior-pending" };
+    return available
+      ? { notices: matching, commonVisible: shown.some((notice) => notice.tag === UPDATE_TAG) }
+      : { reason: "prior-pending" };
   }
 
   /** Return whether another scoped notice fits, or null if verification or reservation fails. */
@@ -1038,7 +1040,21 @@ export class SharedWorker {
             );
           }))
       ) {
+        // The lookup verified C4. Keep this push's visible general T until the
+        // OS replaces it. A lookup that already saw U uses the existing slot
+        // recovery path. If this push started U, it can still settle later.
+        const [only] = shown;
+        const stamp = only === undefined ? null : notificationStamp(only);
+        const replaceGeneral =
+          delivery?.shown === "general" &&
+          delivery.common === undefined &&
+          !lookup.commonVisible &&
+          shown.length === 1 &&
+          only?.tag === tag &&
+          stamp?.attempt === delivery.instance &&
+          (stamp.temporary || stamp.approvalReplacement);
         if (
+          !replaceGeneral &&
           (await this.clearForDisplay(shown, tag, job, {
             instance: delivery?.instance,
             signal,

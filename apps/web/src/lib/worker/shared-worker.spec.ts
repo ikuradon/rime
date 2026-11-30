@@ -406,6 +406,7 @@ function notificationRig({
   const displayed = new Map<string, Awaited<ReturnType<NotificationCleanup["current"]>>[number]>();
   const instances = new Set<Awaited<ReturnType<NotificationCleanup["current"]>>[number]>();
   const listing = () => (replaceByTag ? [...displayed.values()] : [...instances]);
+  let peak = 0;
   const shown: unknown[] = [];
   const optionsShown: NotificationOptions[] = [];
   const sequence: string[] = [];
@@ -438,6 +439,7 @@ function notificationRig({
           };
           displayed.set(next.tag, next);
           instances.add(next);
+          peak = Math.max(peak, replaceByTag ? displayed.size : instances.size);
           sequence.push(`show ${next.tag}`);
           shown.push(data);
           if (options !== undefined) optionsShown.push(options);
@@ -470,6 +472,7 @@ function notificationRig({
     optionsShown,
     current,
     listing,
+    peak: () => peak,
     sequence,
     cleanupClose,
   };
@@ -575,50 +578,65 @@ test.each([
   },
 );
 
-test("F2: rejected approval replacement preserves the visible general T", async () => {
-  const r = await rig();
-  const platform = notificationRig({ closeByTag: true });
-  const { notifier, listing } = platform;
-  const giveOutcome = Promise.withResolvers<JobOutcome>();
-  r.inspect.mockReturnValueOnce(giveOutcome.promise);
-  const show = notifier.show;
-  vi.spyOn(notifier, "show").mockImplementation((spec, id, details) =>
-    spec.approval === true
-      ? Promise.reject(new Error("approval rejected"))
-      : show(spec, id, details),
-  );
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
-  try {
-    const start = Date.now();
-    const work = r
-      .make(notifier)
-      .push(push)
-      .then(() => listing().map(({ tag }) => tag));
-    const advanceTo = async (target: number) => {
-      while (Date.now() - start < target) {
-        await vi.advanceTimersByTimeAsync(5);
-        await new Promise<void>((resolve) => {
-          setImmediate(resolve);
-        });
+test.each([
+  { replaceByTag: true, rejectApproval: true, fences: [undefined] },
+  { replaceByTag: true, rejectApproval: false, fences: [1] },
+  { replaceByTag: false, rejectApproval: false, fences: [undefined, 1] },
+])(
+  "F2: physical listing (P1: $replaceByTag, rejection: $rejectApproval)",
+  async ({ replaceByTag, rejectApproval, fences }) => {
+    const r = await rig();
+    const platform = notificationRig({ closeByTag: true, replaceByTag });
+    const { notifier, listing } = platform;
+    const giveOutcome = Promise.withResolvers<JobOutcome>();
+    r.inspect.mockReturnValueOnce(giveOutcome.promise);
+    const show = notifier.show;
+    let attemptedApproval = false;
+    vi.spyOn(notifier, "show").mockImplementation((spec, id, details) => {
+      if (spec.approval === true) {
+        attemptedApproval = true;
+        if (rejectApproval) return Promise.reject(new Error("approval rejected"));
       }
-    };
-    const tag = jobTag(account, job);
-    await advanceTo(1700);
-    expect(listing().map((notice) => notice.tag)).toEqual([tag]);
-    expect(platform.displayed.get(tag)?.data).not.toHaveProperty("approvalFence");
-    giveOutcome.resolve(wait);
-    await advanceTo(2610);
-    expect(await work).toEqual([tag]);
-  } finally {
-    vi.useRealTimers();
-  }
-});
+      return show(spec, id, details);
+    });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const start = Date.now();
+      const work = r.make(notifier).push(push).then(listing);
+      const advanceTo = async (target: number) => {
+        /* oxlint-disable eslint/no-await-in-loop -- allow fake-indexeddb work between clock advances */
+        while (Date.now() - start < target) {
+          await vi.advanceTimersByTimeAsync(5);
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+        }
+        /* oxlint-enable eslint/no-await-in-loop */
+      };
+      const tag = jobTag(account, job);
+      await advanceTo(1700);
+      expect(listing().map((notice) => notice.tag)).toEqual([tag]);
+      const general = platform.displayed.get(tag);
+      expect(general?.data).not.toHaveProperty("approvalFence");
+      giveOutcome.resolve(wait);
+      await advanceTo(2610);
+      const atPushEnd = await work;
+      expect(attemptedApproval).toBe(true);
+      expect(atPushEnd.map((notice) => notice.tag)).toEqual(fences.map(() => tag));
+      expect(atPushEnd.map((notice) => notificationStamp(notice)?.fence)).toEqual(fences);
+      expect(atPushEnd.some((notice) => notice === general)).toBe(rejectApproval || !replaceByTag);
+      expect(platform.peak()).toBe(fences.length);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 test.each([false, true])(
-  "R2: the budget holds during a slow outcome and replaces the generic by individual close (OS refuses: %s)",
+  "R2: the budget holds during a slow outcome and replaces the generic (OS refuses: %s)",
   async (refuseEarlyClose) => {
     const r = await rig();
-    const platform = notificationRig({ replaceByTag: false, refuseEarlyClose });
+    const platform = notificationRig({ replaceByTag: !refuseEarlyClose, refuseEarlyClose });
     const diagnostic =
       vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
     const sw = r.make(platform.notifier, undefined, diagnostic);
@@ -639,11 +657,7 @@ test.each([false, true])(
       expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(
         refuseEarlyClose ? 2 : 1,
       );
-      expect(platform.sequence.slice(0, 3)).toEqual(
-        refuseEarlyClose
-          ? [`show ${tag}`, `show ${tag}`]
-          : [`show ${tag}`, `close ${tag}`, `show ${tag}`],
-      );
+      expect(platform.sequence).toEqual([`show ${tag}`, `show ${tag}`]);
       await sw.push(push);
       expect(platform.optionsShown.at(-1)).toMatchObject({
         tag: UPDATE_TAG,
@@ -682,7 +696,7 @@ test.each([false, true])(
       expect(platform.cleanupClose).toHaveBeenCalledWith(expect.any(String), UPDATE_TAG);
       expect(
         diagnostic.mock.calls.filter(([event]) => event === "notice-close-pending"),
-      ).toHaveLength(refuseEarlyClose ? 3 : 0);
+      ).toHaveLength(refuseEarlyClose ? 2 : 0);
     } finally {
       vi.useRealTimers();
     }
