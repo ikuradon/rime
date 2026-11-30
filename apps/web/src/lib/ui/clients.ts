@@ -24,6 +24,8 @@ export {
 export {
   approveClient,
   continueApproval,
+  copySaved,
+  discardUnverifiable,
   resumeApprovals,
   type ShownRow,
 } from "./client-approval.ts";

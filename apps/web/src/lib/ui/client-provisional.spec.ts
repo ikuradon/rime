@@ -10,7 +10,7 @@ import type {
   PermissionSnapshot,
   VerifiedSuccessor,
 } from "../sync/index.ts";
-import { continueApproval } from "./client-approval.ts";
+import { continueApproval, discardUnverifiable } from "./client-approval.ts";
 import { loadPending, writeCopy, type PendingApproval } from "./client-pending.ts";
 import { provisionalStatus } from "./client-reapproval.ts";
 import {
@@ -792,4 +792,60 @@ test("t229-3: when the storage cannot be read while settling, the copy is not re
   expect(unreadable).toMatchObject({ op: { operationId: op.operationId } });
   // oxlint-disable-next-line unicorn/no-useless-undefined -- 保存の状況が分からないことを、値 undefined で見る
   expect(unreadable).toHaveProperty("saved", undefined);
+});
+
+// ───── PR-3: 後続を確かめられないまま残る写しを、利用者が明示的に片付ける（権限は変えない） ─────
+
+test("PR-3: a provisional copy whose strict successor cannot be read past sentHead is marked so, and only then is removed on request without writing the log", async () => {
+  const log = new ChainLog();
+  const { api, starts } = fakeApi();
+  const settings = settingsWith(log, api);
+  const { op } = await provisionalCopy(log, settings, "lost");
+  // X は着いて、別の写しの取り消しで解決した。その後続（位置 11）は、この端末のログで読めない。
+  log.elsewhere({ kind: "cancel_session", operationId: op.operationId });
+  log.unreadable.add(11);
+  const failure = await continueApproval(settings, op).catch((cause: unknown) => cause);
+  expect(failure).toBeInstanceOf(ProvisionalUnknown);
+  expect(failure).toMatchObject({ saved: true, stuck: true });
+  const before = log.landed.length;
+  const connection = new Map(log.connection);
+  await expect(discardUnverifiable(settings, op)).resolves.toBe(true);
+  expect(loadPending(settings)).toEqual([]);
+  // ログには何も書かず、許可（接続の位置）も変えない。開始の要求も送らない。
+  expect(log.landed).toHaveLength(before);
+  expect(log.connection).toEqual(connection);
+  expect(starts).toEqual([]);
+});
+
+test("PR-3: a provisional copy is not cleaned up while its successor may still be read, X is unresolved, or the head has not passed sentHead", async () => {
+  // (1) head が sentHead に届いていない古い読み（X が未解決かも分からない）。
+  const log = new ChainLog();
+  const { api } = fakeApi();
+  const settings = settingsWith(log, api);
+  const { op } = await provisionalCopy(log, settings, "drop");
+  const catchUp = log.catchUp.bind(log);
+  log.catchUp = () =>
+    Promise.resolve({
+      result: "current",
+      snapshot: { ...log.snapshot(), head: { seq: 8, hash: hashOf(8) } },
+    } as const);
+  const stale = await continueApproval(settings, op).catch((cause: unknown) => cause);
+  expect(stale).toMatchObject({ stuck: false });
+  await expect(discardUnverifiable(settings, op)).resolves.toBe(false);
+  log.catchUp = catchUp;
+  expect(loadPending(settings)).toHaveLength(1);
+  // (2) head は sentHead のまま（送り直せる）。
+  await expect(discardUnverifiable(settings, op)).resolves.toBe(false);
+  expect(loadPending(settings)).toHaveLength(1);
+  // (3) X は未解決（ログで仮記録が見える）。
+  stubStorage();
+  const other = new ChainLog();
+  const tab = settingsWith(other, fakeApi().api);
+  const pending = await provisionalCopy(other, tab, "lost");
+  await expect(discardUnverifiable(tab, pending.op)).resolves.toBe(false);
+  expect(loadPending(tab)).toHaveLength(1);
+  // (4) 後続を読めるようになった: 片付けず、通常の照合で決める。
+  other.elsewhere({ kind: "cancel_session", operationId: pending.op.operationId });
+  await expect(discardUnverifiable(tab, pending.op)).resolves.toBe(false);
+  await expect(continueApproval(tab, pending.op)).rejects.toBeInstanceOf(ApprovalStopped);
 });
