@@ -71,6 +71,14 @@ export class PushNotice {
     });
   }
 
+  get couldShowCommon(): boolean {
+    const requests = this.#arbiter.requests;
+    return (
+      !requests.some(({ slot, result }) => slot === "T" && result === "shown") ||
+      requests.some(({ slot, result }) => slot === "U" && result === "pending")
+    );
+  }
+
   async settleFinal(): Promise<void> {
     // A U result can start an E2 lease while the push wait is being resolved.
     // oxlint-disable-next-line eslint/no-await-in-loop -- new work can follow settlement

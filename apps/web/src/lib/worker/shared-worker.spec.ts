@@ -578,10 +578,10 @@ test.each([
 );
 
 test.each([false, true])(
-  "R2: the budget holds during a slow outcome and replaces the generic by individual close (OS refuses: %s)",
-  async (refuseEarlyClose) => {
+  "R2: the budget holds during a slow outcome and sends a same-tag replacement (P1: %s)",
+  async (replaceByTag) => {
     const r = await rig();
-    const platform = notificationRig({ replaceByTag: false, refuseEarlyClose });
+    const platform = notificationRig({ replaceByTag, refuseEarlyClose: true });
     const diagnostic =
       vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
     const sw = r.make(platform.notifier, undefined, diagnostic);
@@ -600,23 +600,19 @@ test.each([false, true])(
       outcome.resolve(wait);
       await handling;
       expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(
-        refuseEarlyClose ? 2 : 1,
+        replaceByTag ? 1 : 2,
       );
-      expect(platform.sequence.slice(0, 3)).toEqual(
-        refuseEarlyClose
-          ? [`show ${tag}`, `show ${tag}`]
-          : [`show ${tag}`, `close ${tag}`, `show ${tag}`],
-      );
+      expect(platform.sequence).toEqual([`show ${tag}`, `show ${tag}`]);
       await sw.push(push);
       expect(platform.optionsShown.at(-1)).toMatchObject({
         tag: UPDATE_TAG,
         body: NOTICE_APPROVAL_FALLBACK,
       });
       expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(
-        refuseEarlyClose ? 2 : 1,
+        replaceByTag ? 1 : 2,
       );
       const extraDeliveries: unknown[] = [];
-      if (refuseEarlyClose) {
+      if (!replaceByTag) {
         const release = Promise.withResolvers<void>();
         const locked = r.locks.request(tag, { ifAvailable: true }, () => release.promise);
         try {
@@ -635,9 +631,9 @@ test.each([false, true])(
         }
       }
       expect(extraDeliveries).toEqual(
-        refuseEarlyClose
-          ? [{ tag: UPDATE_TAG, silent: undefined, scoped: 2, replacement: undefined }]
-          : [],
+        replaceByTag
+          ? []
+          : [{ tag: UPDATE_TAG, silent: undefined, scoped: 2, replacement: undefined }],
       );
       await vi.advanceTimersByTimeAsync(31_000);
       await platform.notifier.collect();
@@ -645,7 +641,7 @@ test.each([false, true])(
       expect(platform.cleanupClose).toHaveBeenCalledWith(expect.any(String), UPDATE_TAG);
       expect(
         diagnostic.mock.calls.filter(([event]) => event === "notice-close-pending"),
-      ).toHaveLength(refuseEarlyClose ? 3 : 0);
+      ).toHaveLength(replaceByTag ? 0 : 2);
     } finally {
       vi.useRealTimers();
     }
@@ -653,11 +649,11 @@ test.each([false, true])(
 );
 
 test.each([false, true])(
-  "R2: another push while the original generic waits leaves room for the approval (OS refuses: %s)",
-  async (refuseEarlyClose) => {
+  "R2: another push while the original generic waits leaves room for the approval (P1: %s)",
+  async (replaceByTag) => {
     const r = await rig();
     const tag = jobTag(account, job);
-    const platform = notificationRig({ replaceByTag: false, refuseEarlyClose });
+    const platform = notificationRig({ replaceByTag, refuseEarlyClose: true });
     const sw = r.make(platform.notifier);
     const outcome = Promise.withResolvers<JobOutcome>();
     r.inspect.mockReturnValueOnce(outcome.promise);
@@ -677,7 +673,7 @@ test.each([false, true])(
       await first;
       expect(platform.optionsShown.at(-1)).toMatchObject({ data: { approvalFence: 1 } });
       expect(platform.listing().filter((notice) => notice.tag === tag)).toHaveLength(
-        refuseEarlyClose ? 2 : 1,
+        replaceByTag ? 1 : 2,
       );
       await vi.advanceTimersByTimeAsync(31_000);
       await platform.notifier.collect();
@@ -2769,7 +2765,15 @@ test.each([
       await advanceNoticeClock(start, 2510);
       const atPushEnd = await work;
       expect(Math.max(...platform.counts)).toBeLessThanOrEqual(2);
-      expect(atPushEnd).toEqual([UPDATE_TAG, refuseEarlyClose ? oldTag : tag].toSorted());
+      const scopedTag = refuseEarlyClose ? oldTag : tag;
+      expect(atPushEnd).toEqual(
+        order === "E1 U first" ? [tag] : [UPDATE_TAG, scopedTag].toSorted(),
+      );
+      expect(
+        listing()
+          .map((notice) => notice.tag)
+          .toSorted(),
+      ).toEqual([UPDATE_TAG, scopedTag].toSorted());
       const result = platform.displayed.get(tag);
       expect(result === undefined ? false : notificationStamp(result)?.automatic).toBe(
         !refuseEarlyClose,

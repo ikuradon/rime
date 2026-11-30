@@ -61,8 +61,9 @@ const noticeDeadlinePassed = new Error("notice_deadline_passed");
 const temporaryTag = (tag: string) => `${tag}:temporary`;
 type NoticeOwner = { account: string; job: string };
 type Displayed = Awaited<ReturnType<NotificationCleanup["current"]>>;
+type JobNoticeSnapshot = { notices: Displayed; common: Displayed };
 type JobNoticeLookup =
-  | { notices: Displayed }
+  | JobNoticeSnapshot
   | { reason: "lookup-unavailable" | "storage-unavailable" | "prior-pending" };
 
 interface Delivery {
@@ -626,7 +627,56 @@ export class SharedWorker {
     );
     this.options.diagnostic?.("notice-lookup-ok", job, { ...attempt, count: matching.length });
     if (available === null) return { reason: "storage-unavailable" };
-    return available ? { notices: matching } : { reason: "prior-pending" };
+    return available
+      ? { notices: matching, common: shown.filter((notice) => notice.tag === UPDATE_TAG) }
+      : { reason: "prior-pending" };
+  }
+
+  private async finalFits(
+    ids: NoticeOwner,
+    tag: string,
+    { notices, common }: JobNoticeSnapshot,
+    delivery: Delivery,
+  ): Promise<boolean> {
+    const owned =
+      common.length === 0
+        ? []
+        : await this.withNotificationStorage(() =>
+            Promise.all(common.map((notice) => this.ownsCommon(ids, notice))),
+          );
+    if (owned === null) return false;
+    const adding = notices.some((notice) => notice.tag === tag) ? 0 : 1;
+    // Include the common slot that may settle or be issued in E1.
+    const commonSlots = Math.max(
+      owned.filter(Boolean).length,
+      delivery.arbiter.couldShowCommon ? 1 : 0,
+    );
+    return notices.length + adding + commonSlots <= 2;
+  }
+
+  private async ensureFinalSlot(
+    ids: NoticeOwner,
+    tag: string,
+    lookup: JobNoticeSnapshot,
+    lease: NoticeLease,
+    delivery: Delivery,
+  ): Promise<JobNoticeSnapshot | null> {
+    const legacy = lookup.notices.filter((notice) => notice.tag === temporaryTag(tag));
+    if (legacy.length === 0) return lookup;
+    if (await this.finalFits(ids, tag, lookup, delivery)) return lookup;
+    const retiring = legacy.filter((notice) => notificationStamp(notice) !== null);
+    if (retiring.length === 0) return null;
+    lease.check();
+    await Promise.all(retiring.map((notice) => this.options.notifier.retire(notice, lease)));
+    lease.check();
+    const remaining = await this.jobNotices(tag, ids.job, delivery.instance, delivery.arbiter);
+    if ("reason" in remaining) return null;
+    // retire() rechecks the individual before close. Require an independent
+    // listing afterward so an OS that defers close leaves U as the fallback.
+    const retired = new Set(retiring.map((notice) => notificationStamp(notice)?.instance));
+    if (remaining.notices.some((notice) => retired.has(notificationStamp(notice)?.instance)))
+      return null;
+    return (await this.finalFits(ids, tag, remaining, delivery)) ? remaining : null;
   }
 
   /** Return whether another scoped notice fits, or null if verification or reservation fails. */
@@ -1144,7 +1194,8 @@ export class SharedWorker {
           const lookup = await this.jobNotices(tag, job, delivery.instance, delivery.arbiter);
           lease.check();
           if ("reason" in lookup) return this.substitute(delivery, lookup.reason);
-          if (lookup.notices.filter((notice) => notice.tag !== tag).length >= 2) return "unsafe";
+          if ((await this.ensureFinalSlot({ account, job }, tag, lookup, lease, delivery)) === null)
+            return "unsafe";
           return this.prepareJob(
             spec,
             job,
@@ -1346,8 +1397,29 @@ export class SharedWorker {
       return "intent";
     }
     if (overwritten) this.options.diagnostic?.("notice-overwritten", job);
-    if (shown.length > 0) {
-      const cleared = await this.clearForDisplay(shown, tag, job, { signal, check });
+    // C4 was checked by jobNotices. Let P1 replace a visible general T
+    // so an explicit OS rejection leaves that notice visible.
+    const remaining =
+      delivery === undefined
+        ? lookup
+        : await this.ensureFinalSlot(ids, tag, lookup, lease, delivery);
+    if (remaining === null) return "unsafe";
+    const general = remaining.notices.find((notice) => {
+      const stamp = notificationStamp(notice);
+      return (
+        notice.tag === tag &&
+        stamp !== null &&
+        stamp.fence === undefined &&
+        !stamp.automatic &&
+        (stamp.temporary || stamp.approvalReplacement)
+      );
+    });
+    if (remaining.notices.some((notice) => notice !== general)) {
+      const cleared = await this.clearForDisplay(remaining.notices, tag, job, {
+        signal,
+        check,
+        ...(general !== undefined && { keep: general }),
+      });
       check();
       if (cleared !== true) return "unsafe";
     }
