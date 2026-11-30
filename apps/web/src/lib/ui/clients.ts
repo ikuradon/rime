@@ -12,6 +12,7 @@ export { loadPending, newerOperations, type PendingApproval } from "./client-pen
 export {
   ApprovalBasisStale,
   ApprovalNewer,
+  ApprovalNotRecorded,
   ApprovalStopped,
   ApprovalUnconfirmed,
   ApprovalUnverified,

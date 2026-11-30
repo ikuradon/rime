@@ -1,7 +1,15 @@
+// oxlint-disable eslint/max-classes-per-file, eslint/max-lines -- 2 段の縮小の結果の種類（1 段目・2 段目）と、その確かめ方を、同じ流れの隣に置く
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
+import type { LogDecision } from "../sync/index.ts";
 import type { CryptoMethod, PermissionsV2 } from "../sync/types.ts";
-import { append, type ClientSettings } from "./client-settings.ts";
+import {
+  append,
+  AppendUnknown,
+  sameDecision,
+  snapshotOf,
+  type ClientSettings,
+} from "./client-settings.ts";
 import type { PendingApproval } from "./client-pending.ts";
 import { approveClient, reapprovalOutcome, type ClientRow } from "./clients.ts";
 import {
@@ -62,13 +70,95 @@ export class NarrowedOnly extends Error {
 /** 2 段の縮小の結果（自分の記録から）。revoked: 残す許可が無く、取り消しだけ。reapproved: 残す許可を確定した。 */
 export type NarrowResult = "revoked" | "reapproved";
 
+/**
+ * 2 段の縮小の 1 段目（restrict revoke）の追記の結果が分からなかった（L-c）。`recorded`:
+ * - false: 送った時点の検証済みの head（sentHead）の厳密な後続が別の記録だった。この取り消しは記録されておらず、
+ *   もう記録されない（条件つきの追記は sentHead.seq + 1 にしか着かない）。承認し直しも始めない。
+ * - undefined: 確かめられない（取り消しが記録されたか、まだ確認できていない）。今の許可は一覧で確かめる。
+ */
+export class RevokeUnsettled extends Error {
+  constructor(
+    readonly client: string,
+    readonly recorded: false | undefined,
+    readonly failure?: unknown,
+  ) {
+    super("first-step revoke outcome unsettled");
+  }
+}
+
 /** 仮の記録を送る前に止めたと分かるときだけ not_written。送ったか分からなければ、確かめられない（L73）。 */
 function unwritten(error: unknown): "unknown" | "not_written" {
-  return error instanceof ProvisionalUnknown ? "unknown" : "not_written";
+  return error instanceof ProvisionalUnknown || error instanceof AppendUnknown
+    ? "unknown"
+    : "not_written";
+}
+
+/**
+ * 1 段目の revoke の追記の結果が分からなかったとき、sentHead の厳密な後続で確かめる（L-c）。head が sentHead のまま
+ * なら、同じ条件つきの追記を同じ head に送り直す。確定した位置（narrowedAt）を返す。
+ */
+async function settleRevoke(
+  settings: ClientSettings,
+  decision: Extract<LogDecision, { kind: "restrict" }>,
+  unknown: AppendUnknown,
+): Promise<number> {
+  const sent = unknown.sentHead;
+  let failure: unknown = unknown;
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const snapshot = await snapshotOf(settings.log).catch(() => null);
+    if (snapshot === null) break;
+    if (snapshot.head.seq === sent.seq) {
+      if (snapshot.head.hash !== sent.hash) break;
+      const reply = await settings.log.appendDecision(snapshot, decision);
+      if (
+        reply.result === "appended" ||
+        (reply.result === "tag_taken" && sameDecision(reply.collision, decision))
+      )
+        return reply.seq;
+      failure = reply;
+      if (reply.result === "behind" || reply.result === "tag_taken") continue;
+      break;
+    }
+    const next = snapshot.head.seq > sent.seq ? snapshot.successorOf?.(sent) : undefined;
+    if (next === undefined) break;
+    if (
+      next.kind === "record" &&
+      sameDecision({ kind: "record", record: next.record, matchedTags: [] }, decision)
+    )
+      return next.seq;
+    throw new RevokeUnsettled(decision.client, false);
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  throw new RevokeUnsettled(decision.client, undefined, failure);
 }
 
 function shownOf(row: Row): Permissions | PermissionsV2 {
   return row.permissionsV2 ?? row.permissions ?? { methods: [], kinds: [] };
+}
+
+/**
+ * 1 段目: 画面に出した権限・接続のままなら restrict の revoke を書き、その確定位置を返す。送ったが確定したか分からなければ、
+ * 送った時点の head の厳密な後続で確かめる（L-c）。
+ */
+async function revokeFirst(settings: ClientSettings, row: Row): Promise<number> {
+  const shown = { permissions: shownOf(row), connectionSeq: row.connectionSeq };
+  const revoke = {
+    kind: "restrict",
+    client: row.client,
+    effect: { kind: "revoke" },
+    operationId: opId(),
+  } as const;
+  const narrowedAt = await append(settings, revoke, (snapshot) =>
+    unchangedSince(snapshot, row.client, shown)
+      ? Promise.resolve(true)
+      : Promise.reject(new ApiFailure("conflict")),
+  ).catch((error: unknown) => {
+    if (error instanceof AppendUnknown) return settleRevoke(settings, revoke, error);
+    throw error;
+  });
+  if (narrowedAt === undefined) throw new ApiFailure("conflict");
+  return narrowedAt;
 }
 
 /**
@@ -81,19 +171,10 @@ export async function narrowTo(
   row: Row,
   next: Permissions | PermissionsV2,
 ): Promise<NarrowResult> {
-  const shown = { permissions: shownOf(row), connectionSeq: row.connectionSeq };
   // 期限の見通し（R3）は、1 段目の revoke の前に確かめる（承認し直しが始められないなら、取り消しも書かない）。
   if (!nothingLeft(next) && !basisFresh(settings.api.now(), row.startBasis))
     throw new ApprovalBasisStale();
-  const narrowedAt = await append(
-    settings,
-    { kind: "restrict", client: row.client, effect: { kind: "revoke" }, operationId: opId() },
-    (snapshot) =>
-      unchangedSince(snapshot, row.client, shown)
-        ? Promise.resolve(true)
-        : Promise.reject(new ApiFailure("conflict")),
-  );
-  if (narrowedAt === undefined) throw new ApiFailure("conflict");
+  const narrowedAt = await revokeFirst(settings, row);
   if (nothingLeft(next)) return "revoked";
   const empty = isV2(next) ? { signKinds: [], crypto: [] } : { methods: [], kinds: [] };
   let op: PendingApproval | undefined;
@@ -115,7 +196,9 @@ export async function narrowTo(
     // 仮の記録を書く前に止まった: この操作の operationId はどこにも渡っていないので、誰も確定できない。
     if (op === undefined) throw new NarrowedOnly(error, row.client, narrowedAt, unwritten(error));
     // 手元の操作で、この操作の結果を確かめる（保存の有無は根拠にしない、M2a）。cancel へ進んだら、その写しを持つ。
-    const held = error instanceof CancelPending ? error.op : op;
+    // 仮記録の結果がまだ分からない（provisional）なら、そのメモリの写しを持つ（保存が書けなくても続ける）。
+    const held =
+      error instanceof CancelPending || error instanceof ProvisionalUnknown ? error.op : op;
     const state = await reapprovalOutcome(settings, held, error);
     if (state === "reapproved") return "reapproved";
     throw new NarrowedOnly(error, row.client, narrowedAt, state, held);

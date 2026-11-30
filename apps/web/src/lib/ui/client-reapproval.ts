@@ -1,6 +1,6 @@
-// oxlint-disable eslint/max-classes-per-file -- この操作の結果の種類（未確認・取り消しの途中・停止など）を、同じ規則の隣に置く
+// oxlint-disable eslint/max-classes-per-file, eslint/max-lines -- この操作の結果の種類（未確認・取り消しの途中・停止など）と、その確かめ方を、同じ規則の隣に置く
 import { ApiFailure } from "../api/index.ts";
-import type { PermissionSnapshot } from "../sync/index.ts";
+import type { LogRecord, PermissionSnapshot } from "../sync/index.ts";
 import {
   hasNewer,
   loadPending,
@@ -10,19 +10,24 @@ import {
   withApprovalLock,
   writeCopy,
   type CancelReason,
+  type LegacyApproval,
   type PendingApproval,
 } from "./client-pending.ts";
 import { snapshotOf, type ClientSettings } from "./client-settings.ts";
-import { unchangedSince } from "./kind-grants.ts";
+import { sameGrant, unchangedSince } from "./kind-grants.ts";
 
 /*
  * 設定からの承認の、この操作の結果の確かめ方（設計 5.1.1 の R1。L73）。画面は「この操作の結果」と「この許可の今の
  * 効力」を分け、どちらも検証できた根拠からだけ言い切る。
  * 「止まった」（この操作で許可は付与されない）と言うのは、権限ログで次のどちらかを確かめたときだけ。
- * - (a) この写しが、X が未解決な head H に、cancel_session(X) を条件つきで追記し、その確定（H + 1 の読み直し、または
- *   H + 1 にある同じ内容の tag_taken）を確かめた。
+ * - (a) この写しが、X が未解決な head H に、cancel_session(X) を条件つきで追記し、その確定を確かめた。確かめ方は、
+ *   自分の追記の appended（log が H + 1 を読み直して同じ内容と確かめた）か、結果が分からなかった追記を同じ H に
+ *   送り直して受けた、H + 1 にある同じ内容の tag_taken（`client-approval.ts` の cancelStage）。初回の tag_taken は、
+ *   別の写しの取り消しかもしれないので、読み直して (b) で判定する。
  * - (b) 由来の分かる P について、同じ検証済みのスナップショットで、head が P 以上、X が未解決でない、接続の位置が P より前。
  * サーバの拒否（conflict を含む）、取り消しの追記の失敗、記録や保存が無いこと、欠けた値・読み取りの失敗は根拠にしない。
+ * P が分からない段階（provisional。仮記録の追記の結果が分からない）には R1 を使わず、送った時点の検証済みの head
+ * （sentHead）の厳密な後続（sentHead.seq + 1、親が sentHead）の記録を読んで P を決める（`provisionalStatus`）。
  */
 
 /** 保存してある 2 段の縮小の承認し直し（開き直したページが、どの操作かを復元する、M3）。 */
@@ -77,15 +82,32 @@ export class ApprovalUnverified extends Error {
 }
 
 /**
- * 仮記録（approve_session）の追記の結果が分からない（送ったが、確定したか確かめられない）。P は分からないので、
- * 送る前に止めた（not_written）とは言わず、確かめられない（unknown）とする（L73）。仮記録の有無を突き止めるのは PR-2。
+ * 仮記録（approve_session）の追記の結果が、まだ分からない（provisional の段階。P が分からない）。送る前に止めた
+ * （not_written）とは言わない（L73）。`op` は provisional の段階のメモリの写し（保存が書けなくても、同じ照合を続けられる）。
+ * `saved`: true は保存にこの操作の写しがあると確かめた（「一覧を更新する」で続く）。false は無いと確かめた。undefined は
+ * 保存を読めず分からない。true のときだけ、保存から再開できると案内する。
  */
 export class ProvisionalUnknown extends Error {
   constructor(
-    readonly operationId: string,
-    readonly failure: unknown,
+    readonly op: PendingApproval,
+    readonly saved: boolean | undefined,
+    readonly failure?: unknown,
   ) {
     super("provisional record outcome unknown");
+  }
+
+  get operationId(): string {
+    return this.op.operationId;
+  }
+}
+
+/**
+ * 仮記録は書かれていない（sentHead の厳密な後続が別の記録で、X はそこに無い）。条件つきの追記は sentHead.seq + 1 に
+ * しか着かないので、X はもう書かれない（F3）。この操作は承認し直しの記録を書いていない。
+ */
+export class ApprovalNotRecorded extends Error {
+  constructor(readonly operationId: string) {
+    super("approval provisional record was not written");
   }
 }
 
@@ -96,6 +118,75 @@ export class ApprovalBasisStale extends Error {
   constructor() {
     super("the shown client row is too old to start an approval");
   }
+}
+
+/** 仮記録の内容が、写しと同じか（client・効果・expectedGeneration）。 */
+export function sameProvisional(record: LogRecord, op: PendingApproval | LegacyApproval): boolean {
+  if (record.kind !== "approve_session") return false;
+  if (record.client !== op.client || record.expectedGeneration !== op.expectedGeneration)
+    return false;
+  const { effect } = record;
+  if (effect.kind !== op.kind) return false;
+  const granted = "permissionsV2" in effect ? effect.permissionsV2 : effect.permissions;
+  return granted !== undefined && sameGrant(granted, op.permissions);
+}
+
+/** P を決めた写し（http の段階。sentHead は持たない）。 */
+export function withProvisional(
+  op: PendingApproval,
+  provisionalSeq: number,
+  provisionalFrom: "append" | "log",
+): PendingApproval {
+  const { sentHead: _sent, ...rest } = op;
+  return { ...rest, stage: "http", provisionalSeq, provisionalFrom };
+}
+
+/**
+ * provisional の写し（P が分からない）を、同じ検証済みのスナップショットで確かめる（R1 の「P が分からない段階」）。
+ * - pending: X は未解決（チェックポイントの持ち越しを含む）。P はその位置（由来 log）。内容が写しと違えば matches: false。
+ * - resolved: X は sentHead の厳密な後続（sentHead.seq + 1、親が sentHead）にあり、もう解決した。P はその位置（由来 append）。
+ * - unsent: head が sentHead のまま（位置と hash）。X は書かれていない。同じ条件つきの追記を送り直してよい（F3）。
+ * - not_recorded: 厳密な後続は別の記録（チェックポイントを含む）。X は書かれておらず、もう書かれない。
+ * - unverified: sentHead の厳密な後続を、まだ確かめられない（head が sentHead に届いていない、後続の entry を読めない、
+ *   同じ位置で hash が違う）。X が未解決かどうかも分からないので、写しを消さず、書かずに未確認のまま残す
+ *   （読めるようになったら、同じ写しで照合し直す）。
+ * - unknown: 後続の X の内容が写しと違う。X は未解決でないので、この写しはもう付与しない（確かめられない）。
+ */
+export type ProvisionalStatus =
+  | { kind: "pending"; op: PendingApproval; matches: boolean }
+  | { kind: "resolved"; op: PendingApproval }
+  | { kind: "unsent" }
+  | { kind: "not_recorded" }
+  | { kind: "unverified" }
+  | { kind: "unknown" };
+
+export function provisionalStatus(
+  snapshot: PermissionSnapshot,
+  op: PendingApproval,
+): ProvisionalStatus {
+  const pending = snapshot.pending.get(op.operationId);
+  if (pending !== undefined)
+    return {
+      kind: "pending",
+      op: withProvisional(op, pending.originSeq, "log"),
+      matches: sameProvisional(pending.record, op),
+    };
+  const sent = op.sentHead;
+  if (sent === undefined) return { kind: "unknown" };
+  if (snapshot.head.seq < sent.seq) return { kind: "unverified" };
+  if (snapshot.head.seq === sent.seq)
+    return snapshot.head.hash === sent.hash ? { kind: "unsent" } : { kind: "unverified" };
+  const next = snapshot.successorOf?.(sent);
+  if (next === undefined) return { kind: "unverified" };
+  if (
+    next.kind === "record" &&
+    next.record.kind === "approve_session" &&
+    next.record.operationId === op.operationId
+  )
+    return sameProvisional(next.record, op)
+      ? { kind: "resolved", op: withProvisional(op, next.seq, "append") }
+      : { kind: "unknown" };
+  return { kind: "not_recorded" };
 }
 
 /**
@@ -132,6 +223,8 @@ export function resolvedOutcome(
  * - stopped: R1 の証拠で、この操作は付与しないまま解決したと確かめた。
  * - unknown: 仮の記録は解決したが、この操作の結果を確かめられない。
  * - not_written: 照合で、仮の記録を書く前に止めた（この操作は承認し直しをしていない）。
+ * - not_recorded: 仮の記録の追記の結果が分からなかったが、sentHead の厳密な後続が別の記録だった（書かれておらず、
+ *   もう書かれない）。
  * - newer: 新しい版の写しがある（触らない）。
  */
 export type ReapprovalState =
@@ -143,6 +236,7 @@ export type ReapprovalState =
   | "stopped"
   | "unknown"
   | "not_written"
+  | "not_recorded"
   | "newer";
 
 /** 続ける操作（再開・取り消しを続ける）で、確かめ直せる様子。 */
@@ -169,6 +263,7 @@ export async function reapprovalOutcome(
   if (failure instanceof CancelPending) return cancelState(failure.reason);
   if (failure instanceof ApprovalNewer) return "newer";
   if (failure instanceof ApprovalUnconfirmed) return "unknown";
+  if (failure instanceof ApprovalNotRecorded) return "not_recorded";
   try {
     return await withApprovalLock(settings, op.client, () => checkOutcome(settings, op));
   } catch {
@@ -193,6 +288,7 @@ async function checkOutcome(
   } catch {
     return keep(op.stage === "cancel" ? cancelState(op.cancelReason) : "unconfirmed");
   }
+  if (op.stage === "provisional") return provisionalOutcome(settings, op, snapshot, keep);
   if (snapshot.pending.has(op.operationId)) {
     if (op.stage === "cancel") return keep(cancelState(op.cancelReason));
     return keep(
@@ -205,4 +301,38 @@ async function checkOutcome(
   removeCopy(settings, op.operationId);
   if (outcome === "confirmed") return "reapproved";
   return outcome === "not_applied" ? "stopped" : "unknown";
+}
+
+/** provisional の写しの結果（書かない照合だけ。送り直しは承認の流れの再開が行う）。 */
+function provisionalOutcome(
+  settings: ClientSettings,
+  op: PendingApproval,
+  snapshot: PermissionSnapshot,
+  keep: (state: ReapprovalState) => ReapprovalState,
+): ReapprovalState {
+  const status = provisionalStatus(snapshot, op);
+  switch (status.kind) {
+    case "pending":
+      return keep(
+        status.matches && op.shown !== undefined && unchangedSince(snapshot, op.client, op.shown)
+          ? "paused"
+          : "unconfirmed",
+      );
+    case "unsent":
+    case "unverified":
+      return keep("unconfirmed");
+    case "resolved": {
+      removeCopy(settings, op.operationId);
+      const outcome = resolvedOutcome(snapshot, status.op);
+      if (outcome === "confirmed") return "reapproved";
+      return outcome === "not_applied" ? "stopped" : "unknown";
+    }
+    case "not_recorded":
+      removeCopy(settings, op.operationId);
+      return "not_recorded";
+    case "unknown":
+      break;
+  }
+  removeCopy(settings, op.operationId);
+  return "unknown";
 }

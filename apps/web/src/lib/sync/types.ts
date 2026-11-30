@@ -110,12 +110,23 @@ export interface PermissionSnapshot {
   lastNarrowing?(client: string): number;
   /** Position of the last connection, logout or block in the verified log. */
   connectionSeq?(client: string): number;
+  /**
+   * The verified entry at `head.seq + 1`, only when this log verified it as the strict successor of `head`
+   * (the same position and hash as its parent). A conditional append made after `head` can land nowhere else.
+   * Undefined when that entry is not held (pruned before the last checkpoint, read before parents were kept)
+   * or when its parent is not `head`.
+   */
+  successorOf?(head: SyncHead): VerifiedSuccessor | undefined;
   /** The verified request and its current job at this snapshot's head. */
   currentRequest(
     client: string,
     requestId: string,
   ): (CurrentRequest & { readonly narrowed: boolean }) | undefined;
 }
+
+export type VerifiedSuccessor =
+  | { readonly kind: "record"; readonly seq: number; readonly record: LogRecord }
+  | { readonly kind: "checkpoint"; readonly seq: number };
 
 export type SyncUnavailable = {
   result: "unavailable";

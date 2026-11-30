@@ -1,5 +1,5 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines -- the log coordinates storage, server transport, and verification
-import type { AppendSyncRecord, AppendSyncReply } from "@rime/api-types";
+import type { AppendSyncRecord, AppendSyncReply, SyncHead } from "@rime/api-types";
 import { ApiFailure } from "../api/error.ts";
 import { failure, noKeys, requireRequest } from "./failure.ts";
 import { collisionAt, payload, suppressPush, validAppend, validateFold } from "./append-record.ts";
@@ -26,9 +26,31 @@ import type {
   PermissionLog,
   PermissionSnapshot,
   RotateResult,
+  VerifiedSuccessor,
 } from "./types.ts";
 import { hex, invariant, isDecision, u64, updateRequired } from "./wire.ts";
 import { isApprovalRecord } from "./shared-wire.ts";
+
+/**
+ * 検証済みのログの中で、`after` の厳密な後続（位置 after.seq + 1、親が after と同じ位置と hash）の entry。
+ * 条件つきの追記は、そこにしか着かない（設計 5.1.1 の F3・R1 の「P が分からない段階」）。
+ */
+function successorIn(row: LocalLog, after: SyncHead): VerifiedSuccessor | undefined {
+  if (!u64(after.seq) || row.head.seq <= after.seq) return undefined;
+  const entry = row.entries.get(after.seq + 1);
+  if (entry?.parent === undefined || !sameHead(entry.parent, after)) return undefined;
+  return entry.kind === "record"
+    ? { kind: "record", seq: after.seq + 1, record: structuredClone(entry.record) }
+    : { kind: "checkpoint", seq: after.seq + 1 };
+}
+
+/** 共有の状態の写しに、検証済みの確定の履歴を足す（版 2）。 */
+function sharedWithHistory(row: LocalLog): PermissionSnapshot["shared"] {
+  const shared = structuredClone(row.state?.shared);
+  if (shared !== undefined)
+    for (const [id, entry] of row.history ?? []) shared.history.set(id, structuredClone(entry));
+  return shared;
+}
 
 export interface PermissionLogOptions extends Reader {
   db: DbSource;
@@ -70,9 +92,7 @@ class DevicePermissionLog implements PermissionLog {
       const row = await this.refresh(minimumSeq);
       const { state } = row;
       if (!state) throw noKeys;
-      const shared = structuredClone(state.shared);
-      if (shared !== undefined)
-        for (const [id, entry] of row.history ?? []) shared.history.set(id, structuredClone(entry));
+      const shared = sharedWithHistory(row);
       const snapshot: PermissionSnapshot = {
         head: { ...row.head },
         anchor: row.anchor.slice(),
@@ -93,6 +113,7 @@ class DevicePermissionLog implements PermissionLog {
         connectionSeq(client) {
           return state.clients.get(client)?.connectionSeq ?? 0;
         },
+        successorOf: (after) => successorIn(row, after),
         currentRequest(client, requestId) {
           const request = currentRequest(state, { client, requestId });
           return request === undefined

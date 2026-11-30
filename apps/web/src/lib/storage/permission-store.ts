@@ -18,13 +18,18 @@ import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import { writerState } from "./writer-source.ts";
 import { jobSignal, sameJob, type JobWriter } from "./job-writer.ts";
 
+/**
+ * 検証した位置の記録。`parent` は、この位置を検証したときの直前の検証済みの head（チェックポイントでは base）。
+ * 持たない entry（この項目を足す前に読んだもの）は、厳密な後続の照合に使わない。
+ */
 export type VerifiedEntry =
-  | { kind: "record"; record: LogRecord; tags: string[] }
+  | { kind: "record"; record: LogRecord; tags: string[]; parent?: SyncHead }
   | {
       kind: "checkpoint";
       head: SyncHead;
       requests: Map<string, CurrentRequest>;
       approvalRecords?: Map<string, LogRecord>;
+      parent?: SyncHead;
     };
 
 export interface LocalLog {
