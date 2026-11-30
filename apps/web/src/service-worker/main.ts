@@ -21,7 +21,11 @@ import {
 import { ConfirmationClickHints } from "../lib/worker/confirmation-click-hints.ts";
 import { approvalDelivery } from "../lib/worker/approval-delivery.ts";
 import { PushHandler } from "../lib/worker/handler.ts";
-import { CLEANUP_NOTIFICATIONS, NotificationCleanup } from "../lib/worker/notification-cleanup.ts";
+import {
+  CLEANUP_NOTIFICATIONS,
+  NotificationCleanup,
+  notificationStamp,
+} from "../lib/worker/notification-cleanup.ts";
 import { ServerClock } from "../lib/worker/clock.ts";
 import { openWorkerSession } from "../lib/worker/session.ts";
 import { runtime, syncClock, useWorkerConnection } from "../lib/worker/session-runtime.ts";
@@ -47,6 +51,11 @@ import {
   probeTrace,
   runProbe,
 } from "../lib/worker/notification-probe.ts";
+import {
+  noticeKind,
+  notificationJob,
+  traceWindows,
+} from "../lib/worker/notification-diagnostics.ts";
 import { updateNotice } from "../lib/worker/notice.ts";
 
 declare const self: ServiceWorkerGlobalScope;
@@ -79,6 +88,15 @@ export function start(): void {
           if (account !== undefined && job !== undefined) await shared?.resume(account, job);
         }
       : undefined,
+    (attempt, instance, tag, notice) => {
+      const job = notificationJob(tag);
+      diagnostics.local("notification-issued", {
+        attempt,
+        instance,
+        notice,
+        ...(job !== undefined && { job }),
+      });
+    },
   );
   const collect = async () => {
     await notifier.collect().catch(() => {});
@@ -233,6 +251,13 @@ export function start(): void {
           await runProbe(self.registration, selected, origin, trace);
         };
         event.waitUntil(finishDiagnostics(display()));
+        event.waitUntil(
+          finishDiagnostics(
+            traceWindows(self.clients, diagnostics, "push-windows", probe.reservation_id, {
+              notice: "probe",
+            }),
+          ),
+        );
         return;
       }
       // A declarative replacement requires a navigation URL. Keep the
@@ -248,18 +273,28 @@ export function start(): void {
       }
     }
     observer.pushReceived(data);
-    const message = shared === undefined ? null : parsePushMessage(data);
+    const message = parsePushMessage(data);
+    const attempt = crypto.randomUUID();
+    event.waitUntil(
+      finishDiagnostics(
+        traceWindows(self.clients, diagnostics, "push-windows", attempt, {
+          ...(message?.type === "job" && { job: message.job_id }),
+        }),
+      ),
+    );
     const keepAlive = (pending: Promise<void>) => {
       event.waitUntil(pending);
     };
     if (shared === undefined) {
-      event.waitUntil(observed(event, handler.handle(data, keepAlive)));
+      event.waitUntil(observed(event, handler.handle(data, keepAlive, attempt)));
     } else {
       if (message === null) diagnostics.local("push-unrecognized", { at });
       const work =
         message?.type === "job"
-          ? observer.timeShared(message.type, () => shared.push(message, keepAlive)).catch(() => {})
-          : handler.handle(data, keepAlive);
+          ? observer
+              .timeShared(message.type, () => shared.push(message, keepAlive, attempt))
+              .catch(() => {})
+          : handler.handle(data, keepAlive, attempt);
       waitForShared(
         event,
         observed(
@@ -312,7 +347,13 @@ export function start(): void {
       if (probe !== null) {
         const trace = probeTrace(diagnostics, probe);
         trace("click");
-        event.waitUntil(diagnostics.flush());
+        event.waitUntil(
+          finishDiagnostics(
+            traceWindows(self.clients, diagnostics, "click-windows", probe.reservation_id, {
+              notice: "probe",
+            }),
+          ),
+        );
         event.waitUntil(
           finishDiagnostics(
             notifier.dismiss(event.notification).catch(() => {
@@ -356,6 +397,23 @@ export function start(): void {
         : null;
     const origin = self.location.origin;
     const nativeTarget = "navigate" in event.notification ? event.notification.navigate : undefined;
+    const taggedJob = notificationJob(event.notification.tag);
+    const notice = noticeKind(
+      data,
+      event.notification.tag,
+      (typeof nativeTarget === "string" && nativeTarget.startsWith(origin + "/#approve&")) ||
+        event.notification.requireInteraction,
+    );
+    const stamp = notificationStamp(event.notification);
+    const details = {
+      notice,
+      ...(taggedJob !== undefined && { job: taggedJob }),
+      ...(stamp !== null && { instance: stamp.instance }),
+    };
+    diagnostics.local("notification-tapped", { ...details, attempt: stamp?.attempt ?? attempt });
+    event.waitUntil(
+      finishDiagnostics(traceWindows(self.clients, diagnostics, "click-windows", attempt, details)),
+    );
     if (
       nativeTarget === origin + "/" ||
       (typeof nativeTarget === "string" &&

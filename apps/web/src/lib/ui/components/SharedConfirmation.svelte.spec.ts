@@ -4,6 +4,7 @@ import type { JobOutcome } from "@rime/api-types";
 import { cleanup, render, screen } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
+import { WorkerDiagnostics } from "../../worker/diagnostics.ts";
 import { freshFactory, hex, tab } from "../../storage/test-support.ts";
 import { approvalFixture, seedCurrentAccount } from "../../storage/test-job-support.ts";
 import { displayHash } from "../../sync/shared-wire.ts";
@@ -79,7 +80,7 @@ async function setup(catchUp?: () => Promise<CatchUpResult>, now = () => 1000) {
     log: { catchUp },
   } as unknown as Account;
   const open = () => render(SharedConfirmation, { account, job });
-  return { mailbox, open, screen: open() };
+  return { mailbox, open, screen: open(), db };
 }
 
 test.each([
@@ -217,4 +218,77 @@ test("the displayed countdown follows the corrected clock and disables expired d
     await screen.findByText("受付期限を過ぎました。要求の状態を確認しています。"),
   ).toBeTruthy();
   expect(screen.queryByRole("button")).toBeNull();
+});
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- One pending ledger read spans both stages of the screen.
+test("records a suppressed refresh and the reads that precede completed display", async () => {
+  const ledger = Promise.withResolvers<CatchUpResult>();
+  const catchUp = vi.fn<() => Promise<CatchUpResult>>(() => ledger.promise);
+  mocks.outcome.mockResolvedValue({
+    job_id: job,
+    state: "completed",
+    response_event_id: hex(10),
+    response_fence: 2,
+    session_applied: false,
+  });
+  const { db } = await setup(catchUp);
+  const diagnostics = new WorkerDiagnostics(db);
+  try {
+    await vi.waitFor(() => {
+      expect(catchUp).toHaveBeenCalledTimes(1);
+    });
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("pageshow"));
+    await vi.waitFor(async () => {
+      const rows = await diagnostics.read();
+      expect(rows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ event: "confirmation-stage", job, result: "checking" }),
+          expect.objectContaining({ event: "confirmation-mailbox-started", job }),
+          expect.objectContaining({
+            event: "confirmation-mailbox",
+            job,
+            result: "ok",
+          }),
+          expect.objectContaining({ event: "confirmation-ledger-started", job }),
+          expect.objectContaining({ event: "confirmation-refresh-suppressed", job, count: 2 }),
+        ]),
+      );
+      expect(
+        rows.find((row) => row.event === "confirmation-mailbox")?.durationMs,
+      ).toBeGreaterThanOrEqual(0);
+    });
+    expect(mocks.outcome).toHaveBeenCalledTimes(1);
+    ledger.resolve({
+      result: "current",
+      snapshot: {
+        head: { seq: 1, hash: hex(11) },
+        anchor: new Uint8Array(),
+        clients: new Map(),
+        pending: new Map(),
+        secrets: new Set(),
+        currentRequest() {},
+        shared: emptySharedState(),
+      },
+    });
+    expect(await screen.findByText("処理済み")).toBeTruthy();
+    await vi.waitFor(async () => {
+      const rows = await diagnostics.read();
+      expect(rows).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            event: "confirmation-ledger",
+            job,
+            result: "ok",
+          }),
+          expect.objectContaining({ event: "confirmation-stage", job, result: "completed" }),
+        ]),
+      );
+      expect(
+        rows.find((row) => row.event === "confirmation-ledger")?.durationMs,
+      ).toBeGreaterThanOrEqual(0);
+    });
+  } finally {
+    db.close();
+  }
 });

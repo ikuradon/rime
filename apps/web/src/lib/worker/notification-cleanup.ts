@@ -1,4 +1,6 @@
 // oxlint-disable eslint/max-lines -- scoped reservations and cleanup share a single Cache
+import { noticeKind } from "./notification-diagnostics.ts";
+import type { DiagnosticFields } from "./diagnostics.ts";
 import { isRecord } from "../api/error.ts";
 import { noticeNavigation, type NoticeSpec, UPDATE_TAG } from "./notice.ts";
 
@@ -115,8 +117,15 @@ export class NotificationCleanup {
     private readonly scheduleCleanup = false,
     private readonly traceClose?: (instance: string, tag: string) => void,
     private readonly slotAvailable?: (tag: string) => Promise<void>,
+    private readonly traceIssue?: (
+      attempt: string,
+      instance: string,
+      tag: string,
+      kind: NonNullable<DiagnosticFields["notice"]>,
+    ) => void,
   ) {}
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- keep the display reservation and its cleanup in the same scope
   show = async (
     notice: NoticeSpec,
     instance: string = crypto.randomUUID(),
@@ -153,6 +162,12 @@ export class NotificationCleanup {
       this.issued.set(tag, pending);
       try {
         if (tag === UPDATE_TAG) this.commonGeneration++;
+        this.traceIssue?.(
+          display.data.attempt,
+          instance,
+          tag,
+          noticeKind(display.data, tag, notice.approval === true),
+        );
         return { result: this.registration.showNotification(title, display).finally(settled) };
       } catch (error) {
         settled();

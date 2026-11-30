@@ -12,6 +12,7 @@
   // oxlint-disable-next-line import/no-unassigned-import -- 共通の CSS（副作用だけの読み込み）
   import "../lib/ui/app.css";
   import { app } from "../lib/ui/app.svelte.ts";
+  import { confirmationJob, landingRoute } from "../lib/ui/confirmation-diagnostics.ts";
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
   import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
   import { watchSharedApprovals } from "../lib/ui/shared-navigation.ts";
@@ -31,6 +32,7 @@
   const reason = unsupportedReason(globalThis);
   const unsupported = reason !== null;
   let approvalBanner = $state<{ count: number; query: string }>();
+  let diagnostics: WorkerDiagnostics | undefined;
   let pendingLanding: URL | undefined;
   let approvalWatcher: ReturnType<typeof watchSharedApprovals> | undefined;
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
@@ -40,8 +42,19 @@
     observer?.route(page.route.id);
   });
 
-  afterNavigate(({ to }) => {
-    if (to !== null) void approvalWatcher?.recordConfirmation(to.url);
+  afterNavigate(({ from, to, type }) => {
+    if (to === null) return;
+    void approvalWatcher?.recordConfirmation(to.url);
+    if (type === "enter") return;
+    const job = confirmationJob(to.url);
+    if (job === undefined) return;
+    const native = pendingLanding?.href === to.url.href;
+    diagnostics?.local("confirmation-route-committed", {
+      job,
+      ...(native && { source: "native" }),
+      ...(from !== null && { route: landingRoute(from.url.pathname) }),
+    });
+    if (native) diagnostics?.local("approval-landed", { job });
   });
 
   // 下のタブ（広い画面では左のメニュー）。`match` はそのタブの下にある画面。
@@ -82,9 +95,22 @@
             (url) => {
               if (pendingLanding !== undefined) return;
               const target = new URL(url, window.location.origin);
-              void goto(resolve(`/confirm?${target.searchParams.toString()}`)).catch(() =>
-                window.location.assign(url),
-              );
+              const details = {
+                source: "automatic",
+                route: landingRoute(location.pathname),
+              } as const;
+              const job = confirmationJob(target);
+              diagnostics?.local("confirmation-route-requested", {
+                ...details,
+                ...(job !== undefined && { job }),
+              });
+              void goto(resolve(`/confirm?${target.searchParams.toString()}`)).catch(() => {
+                diagnostics?.local("confirmation-route-failed", {
+                  ...details,
+                  ...(job !== undefined && { job }),
+                });
+                window.location.assign(url);
+              });
             },
             (count, url) => {
               approvalBanner =
@@ -103,12 +129,19 @@
 
   function navigateLanding(target: URL): void {
     pendingLanding = target;
+    const job = confirmationJob(target);
+    const details = {
+      source: "native",
+      route: landingRoute(location.pathname),
+      ...(job !== undefined && { job }),
+    } as const;
     const path =
       RIME_NOTIFICATION_PROBE && target.pathname === "/diagnostics"
         ? resolve("/diagnostics?tap=1")
         : resolve(`/confirm?${target.searchParams.toString()}`);
     void goto(path, { replace: true })
       .catch(() => {
+        if (job !== undefined) diagnostics?.local("confirmation-route-failed", details);
         if (pendingLanding === target) window.location.replace(path);
       })
       .finally(() => {
@@ -116,7 +149,7 @@
       });
   }
 
-  function startLanding(diagnostics: WorkerDiagnostics | undefined): () => void {
+  function startLanding(): () => void {
     return listenForNotificationLanding(
       window,
       navigateLanding,
@@ -126,9 +159,11 @@
             void diagnostics?.flush();
           }
         : undefined,
+      diagnostics,
     );
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- the app shell owns these listeners and their cleanup
   onMount(() => {
     if (unsupported) return;
     observer = startPageObserver();
@@ -140,11 +175,15 @@
     };
     if (document.readyState === "complete") register();
     else window.addEventListener("load", register, { once: true });
-    const db = jobProtocol === 2 || RIME_NOTIFICATION_PROBE ? new Connection() : undefined;
-    const diagnostics = db === undefined ? undefined : new WorkerDiagnostics(db);
-    const stopLanding = startLanding(diagnostics);
+    const db = new Connection();
+    diagnostics = new WorkerDiagnostics(db);
+    const initialJob = confirmationJob(new URL(location.href));
+    if (initialJob !== undefined)
+      diagnostics.local("confirmation-route-committed", { job: initialJob, source: "load" });
+    const stopLanding = startLanding();
     const stop = listenForConfirmationNavigation(worker, window.location, {
       shared: jobProtocol === 2,
+      diagnostics,
       pendingLanding: () => pendingLanding,
       report: (valid, job) => {
         diagnostics?.local(
@@ -171,7 +210,8 @@
       window.removeEventListener("load", register);
       stop();
       stopLanding();
-      db?.close();
+      diagnostics = undefined;
+      db.close();
       observer?.stop();
       observer = undefined;
       app.close();
@@ -194,6 +234,16 @@
         <a
           class="banner"
           href={resolve(`/confirm?${approvalBanner.query}`)}
+          onclick={() => {
+            const job = confirmationJob(
+              new URL(`/confirm?${approvalBanner?.query ?? ""}`, location.origin),
+            );
+            diagnostics?.local("confirmation-route-requested", {
+              source: "banner",
+              route: landingRoute(location.pathname),
+              ...(job !== undefined && { job }),
+            });
+          }}
           aria-label={`承認待ち ${approvalBanner.count} 件`}
         >
           <Icon name="lock" size="l" />

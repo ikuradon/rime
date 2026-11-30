@@ -1,3 +1,4 @@
+export type { DiagnosticFields } from "../storage/diagnostic-fields.ts";
 export {
   type WorkerEvent,
   type LocalEvent,

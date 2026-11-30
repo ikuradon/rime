@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
-import { freshFactory } from "../../lib/storage/test-support.ts";
+import { Connection } from "../../lib/storage/connection.ts";
+import { STORES } from "../../lib/storage/schema.ts";
+import { freshFactory, rawPut } from "../../lib/storage/test-support.ts";
 
 const page = vi.hoisted(() => ({
   url: new URL("https://rime.example/diagnostics?tap=1"),
@@ -130,4 +132,17 @@ test("schedules the selected variant and delay, shows its ID, and cancels it", a
   await fireEvent.click(cancel);
   expect(request).toHaveBeenCalledWith("DELETE", "/v1/devices/self/push/probe");
   await screen.findByText("予約を取り消しました。");
+});
+
+test("shows the ring write failure count in the copied diagnostic record", async () => {
+  const db = new Connection();
+  try {
+    await rawPut(db, STORES.workerDiagnostics, "write-failures", 3);
+    const { default: Diagnostics } = await import("./+page.svelte");
+    render(Diagnostics);
+    const record = await screen.findByLabelText("サービスワーカーの記録");
+    expect(record.textContent).toContain("診断の書き込み失敗 3 件");
+  } finally {
+    db.close();
+  }
 });

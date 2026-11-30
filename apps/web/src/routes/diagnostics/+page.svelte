@@ -48,14 +48,16 @@
   async function refresh(): Promise<void> {
     if (db === undefined) return;
     const id = ++refreshId;
+    const diagnostics = new WorkerDiagnostics(db);
+    const failed = await diagnostics.readFailures();
+    if (id !== refreshId) return;
+    const failures = `診断の書き込み失敗 ${failed} 件`;
     try {
-      const [events, registration] = await Promise.all([
-        new WorkerDiagnostics(db).read(),
-        workers(),
-      ]);
+      const [events, registration] = await Promise.all([diagnostics.read(), workers()]);
       if (id !== refreshId) return;
       output = [
         ...registration,
+        failures,
         "",
         ...events.map((row) => {
           const { at, event, attempt, job, count } = row;
@@ -67,12 +69,28 @@
             RIME_NOTIFICATION_PROBE && row.probeLanding !== undefined
               ? ` landing=${row.probeLanding}`
               : "";
-          return `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${variant}${landing}`;
+          const fields = [
+            ["instance", row.instance],
+            ["source", row.source],
+            ["route", row.route],
+            ["notice", row.notice],
+            ["result", row.result],
+            ["http", row.http],
+            ["durationMs", row.durationMs],
+            ["controlled", row.controlled],
+            ["uncontrolled", row.uncontrolled],
+          ]
+            .flatMap(([key, value]) => (value === undefined ? [] : [` ${key}=${value}`]))
+            .join("");
+          return `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${variant}${landing}${fields}`;
         }),
       ].join("\n");
       status = events.length === 0 ? "この端末に記録はありません。" : "";
     } catch {
-      if (id === refreshId) status = "この端末の記録を読めませんでした。";
+      if (id === refreshId) {
+        output = failures;
+        status = "この端末の記録を読めませんでした。";
+      }
     }
   }
 

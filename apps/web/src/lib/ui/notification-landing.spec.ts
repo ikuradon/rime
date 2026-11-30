@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /* oxlint-disable vitest/no-conditional-in-test -- Use identical assertions for startup and subsequent events. */
 import { afterEach, expect, it, vi } from "vite-plus/test";
+import type { WorkerDiagnostics } from "../worker/diagnostics.ts";
 import { confirmUrl } from "./confirm-contract.ts";
 import { confirmationFragment, confirmationFromFragment } from "./confirm-fragment.ts";
 import { listenForNotificationLanding } from "./notification-landing.ts";
@@ -83,6 +84,26 @@ it.each(["load", "hashchange"] as const)("reports the V6a landing source on %s",
     expect(report).toHaveBeenCalledExactlyOnceWith(id, source);
     expect(navigate).toHaveBeenCalledExactlyOnceWith(new URL("/diagnostics?tap=1", origin));
     expect(location.hash).toBe("");
+  } finally {
+    stop();
+  }
+});
+
+it("distinguishes a restored approval anchor from hashchange without copying its values", () => {
+  const navigate = vi.fn<(target: URL) => void>();
+  const local = vi.fn<WorkerDiagnostics["local"]>();
+  const stop = listenForNotificationLanding(window, navigate, undefined, { local });
+  try {
+    history.replaceState({}, "", "/" + hash + "&secret=private");
+    window.dispatchEvent(new Event("pageshow"));
+    window.dispatchEvent(new Event("hashchange"));
+    expect(local).toHaveBeenCalledExactlyOnceWith("approval-anchor-accepted", {
+      source: "pageshow",
+      route: "home",
+      job,
+    });
+    expect(location.hash).toBe("");
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(new URL(confirm, origin));
   } finally {
     stop();
   }
