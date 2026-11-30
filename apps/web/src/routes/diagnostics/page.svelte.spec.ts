@@ -138,6 +138,7 @@ test("schedules the selected variant and delay, shows its ID, and cancels it", a
 test.each([
   ["f2", "F2（1 秒）"],
   ["f2_5", "F2（5 秒）"],
+  ["f2_10", "F2（10 秒）"],
 ] as const)("remembers %s only for the V3 push with its reservation ID", async (variant, label) => {
   vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
   app.account = { api: { withRequestTimeout } };

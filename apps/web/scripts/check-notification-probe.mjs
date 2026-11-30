@@ -8,6 +8,7 @@ const target = "/diagnostics?tap=1";
 const declarativeFallback = "probe-declarative-fallback";
 const anchorMarkers = ["notification-probe-v6a", "#probe="];
 const f2Markers = [
+  "f2_10",
   "notification-probe-f2",
   "probe-count-shown",
   "probe-count-closed",
@@ -23,6 +24,7 @@ const labels = [
   "probe-show-failed",
   "F2（1 秒）",
   "F2（5 秒）",
+  "F2（10 秒）",
 ];
 const files = readdirSync(out, { recursive: true, withFileTypes: true })
   .filter((entry) => entry.isFile() && /\.(?:m?js|html|json|webmanifest|map)$/u.test(entry.name))

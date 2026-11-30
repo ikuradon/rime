@@ -52,10 +52,12 @@
     "v8",
     "f2",
     "f2_5",
+    "f2_10",
     ...PUSH_PROBE_VARIANTS.filter((v) => v < "v6"),
   ] as const;
 
   function label(value: Variant): string {
+    if (value === "f2_10") return "F2（10 秒）";
     if (isF2ProbeVariant(value)) return value === "f2" ? "F2（1 秒）" : "F2（5 秒）";
     const [name, seconds] = value.split("_");
     return seconds === undefined ? value.toUpperCase() : `${name?.toUpperCase()}（${seconds} 秒）`;

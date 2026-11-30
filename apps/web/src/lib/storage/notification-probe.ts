@@ -6,10 +6,11 @@ const anchorKey = "notification-probe-v6a";
 const f2Key = "notification-probe-f2";
 const limit = 8;
 const lifetime = 30 * 60_000;
-export type F2ProbeVariant = "f2" | "f2_5";
+export const F2_PROBE_DELAYS_MS = { f2: 1000, f2_5: 5000, f2_10: 10_000 } as const;
+export type F2ProbeVariant = keyof typeof F2_PROBE_DELAYS_MS;
 
 export function isF2ProbeVariant(value: unknown): value is F2ProbeVariant {
-  return value === "f2" || value === "f2_5";
+  return typeof value === "string" && Object.hasOwn(F2_PROBE_DELAYS_MS, value);
 }
 export const probeReservationId =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;

@@ -167,6 +167,7 @@ export {
 export { pruneQrHistory } from "./qr-history.ts";
 
 export {
+  F2_PROBE_DELAYS_MS,
   f2ProbeVariant,
   isAnchorProbe,
   isF2ProbeVariant,

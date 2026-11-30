@@ -108,6 +108,7 @@ it.each([
 it.each([
   ["f2", 1000, 1],
   ["f2_5", 5000, 0],
+  ["f2_10", 10_000, 0],
 ] as const)(
   "runs %s without an approval display and counts each stage",
   async (variant, ms, count) => {
@@ -129,8 +130,11 @@ it.each([
     expect(probeFromTitle(title)?.variant).toBe(variant);
     expect(close).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
-    await done;
     expect(close).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(499);
+    expect(trace).toHaveBeenLastCalledWith("probe-count-closed", count);
+    await vi.advanceTimersByTimeAsync(1);
+    await done;
     expect(showNotification).toHaveBeenCalledOnce();
     expect(getNotifications.mock.calls).toEqual(
       Array.from({ length: 4 }, () => [{ tag: notificationTag }]),

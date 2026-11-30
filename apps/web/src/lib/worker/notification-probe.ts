@@ -2,6 +2,7 @@ import { PUSH_PROBE_VARIANTS, type PushMessage } from "@rime/api-types";
 import {
   type Connection,
   type DiagnosticProbeVariant,
+  F2_PROBE_DELAYS_MS,
   f2ProbeVariant,
   isAnchorProbe,
   isF2ProbeVariant,
@@ -241,12 +242,12 @@ async function runF2(
     { tag, body: NOTICE_SHARED_JOB, requireInteraction: false, renotify: false },
     trace,
   );
-  // A short-case proxy for the product's remaining notice budget: 2500 - 1500 ms.
-  // There is no fixed wait from clearForDisplay to the approval display.
-  await Promise.all([wait(variant === "f2" ? 1000 : 5000), count("probe-count-shown")]);
+  // Sample the time from general display to close. In production it depends on the outcome and notice lookups.
+  await Promise.all([wait(F2_PROBE_DELAYS_MS[variant]), count("probe-count-shown")]);
   await closeProbe(registration, title, trace, filter);
   await count("probe-count-closed");
-  // Model the absence of any successful approval display.
+  // Let a delayed close settle before sampling again, without attempting an approval display.
+  await wait(500);
   await count("probe-count-end");
 }
 

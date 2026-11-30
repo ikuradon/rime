@@ -118,9 +118,9 @@ const chrome = spawn(
 );
 
 // oxlint-disable-next-line eslint/no-await-in-loop -- bounded polling for Chromium startup and page readiness
-async function wait(action, label) {
+async function wait(action, label, attempts = 100) {
   // oxlint-disable eslint/no-await-in-loop
-  for (let i = 0; i < 100; i++) {
+  for (let i = 0; i < attempts; i++) {
     try {
       const result = await action();
       if (result) return result;
@@ -480,6 +480,7 @@ async function dispatchF2Probe(evaluate, worker, id, variant) {
   await wait(
     () => evaluate("Promise.race([self.rimeTestF2, Promise.resolve(false)])", worker),
     variant,
+    160,
   );
 }
 
@@ -834,6 +835,7 @@ try {
     const reload = () => send("Page.navigate", { url: origin + "/diagnostics" }, page);
     await checkF2Probe(evaluate, reload, worker, "f2");
     await checkF2Probe(evaluate, reload, worker, "f2_5");
+    await checkF2Probe(evaluate, reload, worker, "f2_10");
   }
 } finally {
   socket?.close();
