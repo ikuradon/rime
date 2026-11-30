@@ -132,6 +132,9 @@ const pageProbeEvents = [
   "probe-close",
   "probe-close-missing",
   "probe-close-failed",
+  "probe-count-shown",
+  "probe-count-closed",
+  "probe-count-end",
   "probe-landed",
 ] as const;
 const workerProbeEvents = [

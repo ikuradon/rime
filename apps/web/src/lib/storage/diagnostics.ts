@@ -6,6 +6,7 @@ import { STORES } from "./schema.ts";
 import { addDiagnostic, eventsFromStore } from "./diagnostic-rows.ts";
 import { readDiagnosticFailures, recordDiagnosticFailure } from "./diagnostic-failures.ts";
 import { diagnosticFields, diagnosticUuid, type DiagnosticFields } from "./diagnostic-fields.ts";
+import { isF2ProbeVariant, type F2ProbeVariant } from "./notification-probe.ts";
 
 declare const RIME_NOTIFICATION_PROBE: boolean;
 const events = [
@@ -115,9 +116,12 @@ const probeEvents = [
   "probe-close",
   "probe-close-missing",
   "probe-close-failed",
+  "probe-count-shown",
+  "probe-count-closed",
+  "probe-count-end",
   "probe-landed",
 ] as const;
-export type DiagnosticProbeVariant = PushProbeVariant | "v6a";
+export type DiagnosticProbeVariant = PushProbeVariant | "v6a" | F2ProbeVariant;
 type ProbeEvent = (typeof probeEvents)[number];
 export type LocalEvent = (typeof localEvents)[number] | ProbeEvent;
 const pageEvents = [
@@ -139,6 +143,9 @@ const pageProbeEvents = [
   "probe-close",
   "probe-close-missing",
   "probe-close-failed",
+  "probe-count-shown",
+  "probe-count-closed",
+  "probe-count-end",
   "probe-landed",
 ] as const satisfies readonly ProbeEvent[];
 type PageEvent = (typeof pageEvents)[number] | (typeof pageProbeEvents)[number];
@@ -219,7 +226,9 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       ...(count !== undefined && Number.isSafeInteger(count) && { count }),
       ...(RIME_NOTIFICATION_PROBE &&
         details.probeVariant !== undefined &&
-        (details.probeVariant === "v6a" || PUSH_PROBE_VARIANTS.includes(details.probeVariant)) && {
+        (details.probeVariant === "v6a" ||
+          isF2ProbeVariant(details.probeVariant) ||
+          PUSH_PROBE_VARIANTS.includes(details.probeVariant)) && {
           probeVariant: details.probeVariant,
         }),
       ...(RIME_NOTIFICATION_PROBE &&

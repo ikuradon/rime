@@ -31,7 +31,6 @@ import { openWorkerSession } from "../lib/worker/session.ts";
 import { runtime, syncClock, useWorkerConnection } from "../lib/worker/session-runtime.ts";
 import { revokeCurrent } from "../lib/worker/revoked.ts";
 import { ApprovalMailbox } from "../lib/worker/approval-mailbox.ts";
-import { isAnchorProbe } from "../lib/storage/index.ts";
 import { Connection } from "../lib/storage/connection.ts";
 import { createWorkerObserver } from "../lib/observability/worker.ts";
 
@@ -46,6 +45,7 @@ import {
   parseProbe,
   declarativeProbe,
   declarativeProbePayload,
+  localProbeVariant,
   probeFromTitle,
   probePath,
   probeTrace,
@@ -239,10 +239,7 @@ export function start(): void {
       const probe = nativeProbe ?? declarativeProbePayload(data, origin) ?? parseProbe(data);
       if (probe !== null) {
         const display = async (): Promise<void> => {
-          const selected =
-            probe.variant === "v6" && (await isAnchorProbe(db, probe.reservation_id))
-              ? { ...probe, variant: "v6a" as const }
-              : probe;
+          const selected = { ...probe, variant: await localProbeVariant(db, probe) };
           const trace = probeTrace(diagnostics, selected);
           trace("probe-received");
           if (selected.variant === "v7") {

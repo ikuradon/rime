@@ -10,10 +10,22 @@
     type PutPushProbe,
   } from "@rime/api-types";
   import { ApiFailure, type ApiClient } from "../../lib/api/index.ts";
-  import { Connection, isAnchorProbe, rememberAnchorProbe } from "../../lib/storage/index.ts";
+  import {
+    Connection,
+    type DiagnosticProbeVariant,
+    isF2ProbeVariant,
+    rememberAnchorProbe,
+    rememberF2Probe,
+    WorkerDiagnostics,
+  } from "../../lib/storage/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
-  import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
-  import { parseProbe, probeTrace, runProbe } from "../../lib/worker/notification-probe.ts";
+  import {
+    localProbeVariant,
+    parseProbe,
+    probeTrace,
+    runProbe,
+    wireProbeVariant,
+  } from "../../lib/worker/notification-probe.ts";
 
   let { refresh }: { refresh: () => Promise<void> } = $props();
   const db = new Connection();
@@ -21,13 +33,16 @@
   let showing = $state(false);
   let busy = $state(false);
   let delay = $state<PutPushProbe["delay_minutes"]>(0);
-  type Variant = PutPushProbe["variant"] | "v6a";
+  type Variant = DiagnosticProbeVariant;
   let variant = $state<Variant>("v0");
   let reservation = $state<PushProbeReservation>();
   let reservationVariant = $state<Variant>();
   let status = $state("");
   const arrived = $derived(page.url.searchParams.get("tap") === "1");
-  const canShowFromPage = $derived(["v0", "v1", "v2", "v3", "v4", "v8"].includes(variant));
+  const canShowFromPage = $derived(
+    isF2ProbeVariant(variant) || ["v0", "v1", "v2", "v3", "v4", "v8"].includes(variant),
+  );
+  const needsDelay = (value: Variant) => value === "v6a" || isF2ProbeVariant(value);
   const path = "/v1/devices/self/push/probe";
   const delays = [0, 1, 5, 15] as const;
   const variants = [
@@ -35,10 +50,15 @@
     "v6a",
     "v7",
     "v8",
+    "f2",
+    "f2_5",
+    "f2_10",
     ...PUSH_PROBE_VARIANTS.filter((v) => v < "v6"),
   ] as const;
 
   function label(value: Variant): string {
+    if (value === "f2_10") return "F2（10 秒）";
+    if (isF2ProbeVariant(value)) return value === "f2" ? "F2（1 秒）" : "F2（5 秒）";
     const [name, seconds] = value.split("_");
     return seconds === undefined ? value.toUpperCase() : `${name?.toUpperCase()}（${seconds} 秒）`;
   }
@@ -90,9 +110,7 @@
     await change(async (api) => {
       ({ reservation } = await api.request<PushProbeStatus>("GET", path));
       reservationVariant =
-        reservation?.variant === "v6" && (await isAnchorProbe(db, reservation.reservation_id))
-          ? "v6a"
-          : reservation?.variant;
+        reservation === undefined ? undefined : await localProbeVariant(db, reservation);
     });
   }
 
@@ -100,13 +118,15 @@
     await change(async (api) => {
       const selected = variant;
       const request = {
-        variant: selected === "v6a" ? "v6" : selected,
+        variant: wireProbeVariant(selected),
         delay_minutes: delay,
       } satisfies PutPushProbe;
-      if (selected === "v6a" && delay === 0) return;
+      if (needsDelay(selected) && delay === 0) return;
       const pending = await api.request<PushProbeReservation>("PUT", path, request);
       reservation = pending;
+      reservationVariant = pending.variant;
       if (selected === "v6a") await rememberAnchorProbe(db, pending.reservation_id);
+      if (isF2ProbeVariant(selected)) await rememberF2Probe(db, pending.reservation_id, selected);
       reservationVariant = selected;
       diagnostics.local("probe-reserved", {
         attempt: pending.reservation_id,
@@ -205,7 +225,7 @@
   <button
     type="button"
     onclick={schedule}
-    disabled={busy || app.account === undefined || (variant === "v6a" && delay === 0)}
+    disabled={busy || app.account === undefined || (needsDelay(variant) && delay === 0)}
   >
     {delay} 分後に試験通知を送る
   </button>
@@ -220,10 +240,11 @@
       {status}
     {:else if app.account === undefined}
       予約には登録済みの端末が必要です。
-    {:else if variant === "v6a" && delay === 0}
-      V6a は送信まで 1 分以上を選んでください。
+    {:else if needsDelay(variant) && delay === 0}
+      {variant === "v6a" ? "V6a" : label(variant)} は送信まで 1 分以上を選んでください。
     {:else if reservation !== undefined}
-      予約中 {(reservationVariant ?? reservation.variant).toUpperCase()}
+      {@const selected = reservationVariant ?? reservation.variant}
+      予約中 {isF2ProbeVariant(selected) ? label(selected) : selected.toUpperCase()}
       {reservation.reservation_id}<br />
       予約時刻 {new Date(reservation.reserved_at * 1000).toISOString()}<br />
       送信予定 {new Date(reservation.send_at * 1000).toISOString()}

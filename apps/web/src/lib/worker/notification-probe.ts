@@ -1,6 +1,16 @@
-import { PUSH_PROBE_VARIANTS, type PushMessage, type PushProbeVariant } from "@rime/api-types";
-import { probeReservationId } from "../storage/index.ts";
+import { PUSH_PROBE_VARIANTS, type PushMessage } from "@rime/api-types";
+import {
+  type Connection,
+  type DiagnosticProbeVariant,
+  F2_PROBE_DELAYS_MS,
+  f2ProbeVariant,
+  isAnchorProbe,
+  isF2ProbeVariant,
+  probeReservationId,
+  type F2ProbeVariant,
+} from "../storage/index.ts";
 import type { DiagnosticEventFor, WorkerDiagnostics } from "./diagnostics.ts";
+import { jobTag, NOTICE_SHARED_JOB } from "./notice.ts";
 
 export const probePath = "/diagnostics?tap=1";
 
@@ -9,7 +19,8 @@ export function probeTarget(url: unknown, origin: string): URL | null {
 }
 
 type WireProbe = Extract<PushMessage, { type: "notification_probe" }>;
-type Probe = Omit<WireProbe, "variant"> & { variant: PushProbeVariant | "v6a" };
+type Probe = Omit<WireProbe, "variant"> & { variant: DiagnosticProbeVariant };
+type CountEvent = "probe-count-shown" | "probe-count-closed" | "probe-count-end";
 /** A page trace accepts only the page's probe events; a SW trace accepts every event. */
 type ProbeTrace<Mode extends "page" | "worker" = "page"> = (
   event: DiagnosticEventFor<Mode>,
@@ -23,11 +34,14 @@ type RunTrace = (
     | "probe-show-failed"
     | "probe-close"
     | "probe-close-missing"
-    | "probe-close-failed",
+    | "probe-close-failed"
+    | CountEvent,
   count?: number,
 ) => void;
 type ProbeRegistration = Pick<ServiceWorkerRegistration, "showNotification"> & {
-  getNotifications(): Promise<readonly Pick<Notification, "title" | "close">[]>;
+  getNotifications(
+    filter?: GetNotificationOptions,
+  ): Promise<readonly Pick<Notification, "title" | "close">[]>;
 };
 type ProbeOptions = NotificationOptions & { navigate?: string; renotify?: boolean };
 type Step =
@@ -50,7 +64,7 @@ const navigable = {
   show: (probe: Probe, origin: string) => ({ navigate: probeNavigation(probe, origin) }),
 };
 
-const probeVariants: Record<Probe["variant"], readonly Step[]> = {
+const probeVariants: Record<Exclude<Probe["variant"], F2ProbeVariant>, readonly Step[]> = {
   v0: [baseline],
   v1: [{ show: () => ({ requireInteraction: true }) }],
   v2: [replacement, replacement],
@@ -66,6 +80,20 @@ const probeVariants: Record<Probe["variant"], readonly Step[]> = {
 };
 
 const titlePrefix = "Rime 試験通知";
+
+export function wireProbeVariant(variant: Probe["variant"]): WireProbe["variant"] {
+  if (variant === "v6a") return "v6";
+  return isF2ProbeVariant(variant) ? "v3" : variant;
+}
+
+export async function localProbeVariant(
+  db: Connection,
+  { variant, reservation_id }: Pick<WireProbe, "variant" | "reservation_id">,
+): Promise<Probe["variant"]> {
+  if (variant === "v6" && (await isAnchorProbe(db, reservation_id))) return "v6a";
+  if (variant === "v3") return (await f2ProbeVariant(db, reservation_id)) ?? variant;
+  return variant;
+}
 
 export function parseProbe(data: unknown): WireProbe | null {
   if (
@@ -89,12 +117,13 @@ export function probeFromTitle(title: unknown): Probe | null {
   if (typeof title !== "string") return null;
   const [prefix, variant, reservation_id, extra] = title.split(" / ");
   if (prefix !== titlePrefix || extra !== undefined) return null;
+  const local = variant === "v6a" || isF2ProbeVariant(variant) ? variant : undefined;
   const probe = parseProbe({
     type: "notification_probe",
-    variant: variant === "v6a" ? "v6" : variant,
+    variant: local === undefined ? variant : wireProbeVariant(local),
     reservation_id,
   });
-  return probe !== null && variant === "v6a" ? { ...probe, variant } : probe;
+  return probe !== null && local !== undefined ? { ...probe, variant: local } : probe;
 }
 
 export function probeNavigation(probe: Probe, origin: string): string {
@@ -154,9 +183,14 @@ export function probeTrace<Mode extends "page" | "worker">(
   };
 }
 
-async function closeProbe(registration: ProbeRegistration, title: string, trace: RunTrace) {
+async function closeProbe(
+  registration: ProbeRegistration,
+  title: string,
+  trace: RunTrace,
+  filter?: GetNotificationOptions,
+) {
   try {
-    const previous = (await registration.getNotifications()).find(
+    const previous = (await registration.getNotifications(filter)).find(
       (notification) => notification.title === title,
     );
     previous?.close();
@@ -183,6 +217,40 @@ async function showProbe(
   }
 }
 
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function runF2(
+  registration: ProbeRegistration,
+  title: string,
+  id: string,
+  variant: F2ProbeVariant,
+  trace: RunTrace,
+): Promise<void> {
+  const tag = jobTag("0".repeat(64), id.replaceAll("-", "").padEnd(64, "0"));
+  const filter = { tag };
+  const count = async (event: CountEvent) => {
+    const notices = await registration.getNotifications(filter).catch(() => null);
+    trace(event, notices?.length);
+  };
+  await showProbe(
+    registration,
+    title,
+    { tag, body: NOTICE_SHARED_JOB, requireInteraction: false, renotify: false },
+    trace,
+  );
+  // Sample the time from general display to close. In production it depends on the outcome and notice lookups.
+  await Promise.all([wait(F2_PROBE_DELAYS_MS[variant]), count("probe-count-shown")]);
+  await closeProbe(registration, title, trace, filter);
+  await count("probe-count-closed");
+  // Let a delayed close settle before sampling again, without attempting an approval display.
+  await wait(500);
+  await count("probe-count-end");
+}
+
 export async function runProbe(
   registration: ProbeRegistration,
   probe: Probe,
@@ -191,12 +259,14 @@ export async function runProbe(
 ): Promise<void> {
   // The title keeps correlation across SW restarts without introducing data or a tag in V0.
   const title = `${titlePrefix} / ${probe.variant} / ${probe.reservation_id}`;
+  if (isF2ProbeVariant(probe.variant)) {
+    await runF2(registration, title, probe.reservation_id, probe.variant, trace);
+    return;
+  }
   // oxlint-disable eslint/no-await-in-loop -- The experiment measures ordered display operations.
   for (const step of probeVariants[probe.variant]) {
     if ("delay" in step) {
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, step.delay);
-      });
+      await wait(step.delay);
     } else if ("close" in step) {
       await closeProbe(registration, title, trace);
     } else {
