@@ -699,3 +699,34 @@ test("t221-5 control: a same-content collision away from H + 1 is judged from th
   // 読み直した (b): X は解決し、接続の位置は P より前（この操作で付与していない）。
   await expect(continueApproval(settings, op)).rejects.toBeInstanceOf(ApprovalStopped);
 });
+
+/** 読み書きのすべてが失敗する保存。 */
+function gone(): never {
+  throw new Error("storage gone");
+}
+
+test("t221-2: while the storage cannot be read, http and confirm copies are not advanced; only a cancel continues", async () => {
+  const log = new FakeLog();
+  const { api, starts } = fakeApi([]);
+  const unreadable = {
+    getItem: gone,
+    key: gone,
+    setItem: gone,
+    removeItem: gone,
+    get length(): number {
+      return gone();
+    },
+  };
+  const settings = settingsWith(log, api, { pending: unreadable });
+  const http = await copyOf(log);
+  await expect(continueApproval(settings, http)).rejects.toMatchObject({ code: "storage_failed" });
+  const confirm = await copyOf(log, { stage: "confirm" });
+  await expect(continueApproval(settings, confirm)).rejects.toMatchObject({
+    code: "storage_failed",
+  });
+  expect(starts).toEqual([]);
+  expect(log.written.map((record) => record.kind)).toEqual(["approve_session", "approve_session"]);
+  const cancel = await copyOf(log, { stage: "cancel", cancelReason: "conflict" });
+  await expect(continueApproval(settings, cancel)).rejects.toBeInstanceOf(ApprovalStopped);
+  expect(log.written.at(-1)).toEqual({ kind: "cancel_session", operationId: cancel.operationId });
+});

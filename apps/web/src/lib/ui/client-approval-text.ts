@@ -28,6 +28,9 @@ export const NEWER_COPY =
 export const RESIDUE =
   "この端末に古い操作が残っているかもしれません。閉じると取り消しを引き継げません。";
 
+export const STORAGE_UNREADABLE =
+  "この端末の保存を読めないため、中断していた承認を確かめられません。取り消しの途中の操作だけを続けます。";
+
 export const BASIS_STALE =
   "表示している一覧が古いため、操作を始めませんでした。一覧を更新してから、もう一度操作してください。";
 

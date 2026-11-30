@@ -27,6 +27,7 @@
     NEWER_COPY,
     RESIDUE,
     STOPPED,
+    STORAGE_UNREADABLE,
     UNKNOWN_OUTCOME,
   } from "../../lib/ui/client-approval-text.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
@@ -188,25 +189,9 @@
    * 同じ操作に結び付けて、縮小の様子に反映する。
    */
   async function continueApprovals(current: ClientSettings): Promise<void> {
-    for (const op of savedNarrowings(current)) {
-      const narrowedAt = op.shown?.narrowedAt;
-      if (narrowedAt === undefined) continue;
-      const known = narrowings.get(op.client);
-      if (known === undefined || known.narrowedAt !== narrowedAt)
-        narrowings.set(op.client, {
-          phase:
-            op.stage === "cancel"
-              ? op.cancelReason === "expired"
-                ? "expired"
-                : "cancelling"
-              : "unconfirmed",
-          narrowedAt,
-          op,
-          ...(op.cancelReason === undefined ? {} : { reason: op.cancelReason }),
-        });
-      else if (known.op === undefined) narrowings.set(op.client, { ...known, op });
-    }
-    newer = newerOperations(current).length;
+    // 保存を読めなくても、メモリの cancel の照合と取り消しへ進む（R5）。保存が分からないあいだ、http・confirm は
+    // 進めない（承認の流れが storage_failed で止める）。
+    if (!restoreSaved(current)) error ||= STORAGE_UNREADABLE;
     // 自分の承認し直しの、再開の一件ごとの結果（null は確定を確かめた）。ほかの承認は、従来どおり一つの通知にまとめる。
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- この呼び出しの中だけの集計で、描画に使わない
     const outcomes = new Map<string, { op: PendingApproval; failure: unknown }>();
@@ -227,6 +212,36 @@
     if (otherFailure !== undefined)
       error ||= `中断していた承認を完了できませんでした。${approvalFailureText(otherFailure, !shared) ?? describeError(otherFailure)}`;
     await settleNarrowings(current, outcomes);
+  }
+
+  /** 保存した 2 段の縮小の承認し直しと、新しい版の写しの数を読む。保存を読めなければ false（何も変えない）。 */
+  function restoreSaved(current: ClientSettings): boolean {
+    let saved: PendingApproval[];
+    try {
+      saved = savedNarrowings(current);
+      newer = newerOperations(current).length;
+    } catch {
+      return false;
+    }
+    for (const op of saved) {
+      const narrowedAt = op.shown?.narrowedAt;
+      if (narrowedAt === undefined) continue;
+      const known = narrowings.get(op.client);
+      if (known === undefined || known.narrowedAt !== narrowedAt)
+        narrowings.set(op.client, {
+          phase:
+            op.stage === "cancel"
+              ? op.cancelReason === "expired"
+                ? "expired"
+                : "cancelling"
+              : "unconfirmed",
+          narrowedAt,
+          op,
+          ...(op.cancelReason === undefined ? {} : { reason: op.cancelReason }),
+        });
+      else if (known.op === undefined) narrowings.set(op.client, { ...known, op });
+    }
+    return true;
   }
 
   /**
@@ -361,10 +376,16 @@
       clearProgress(narrows);
       showFailure(cause, logout);
     } finally {
-      if (logout === undefined) await continueApprovals(current);
-      await readRows(current);
-      ending = undefined;
-      busy = false;
+      // 操作のあとの再開や読み直しが失敗しても、画面の busy は必ず解く（取り消しを続ける・一覧の更新を残す）。
+      try {
+        if (logout === undefined) await continueApprovals(current);
+        await readRows(current);
+      } catch (cause) {
+        error ||= describeError(cause);
+      } finally {
+        ending = undefined;
+        busy = false;
+      }
     }
   }
 
