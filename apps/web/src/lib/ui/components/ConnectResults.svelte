@@ -48,7 +48,13 @@
       {#each flow.shownResults as [client, result] (client)}
         <div class="notice" role="status">
           <strong>{shortKey(client)}</strong>
-          {#if result.kind === "busy" || result.kind === "checking"}
+          {#if onPage && (result.kind === "busy" || result.kind === "checking" || result.kind === "needs_input")}
+            <!-- シートを閉じたページは照会しない（F4）。未確定の結果を今の事実として言わず、予約が使えるとも言わない
+                 （期限を過ぎていることがある。L73。差し戻し 2 の F5）。今の状態はシートを開くと照会する。 -->
+            <p>
+              最後に確かめたときは、接続はまだ終わっていませんでした。今の状態は「開く」で確かめられます。
+            </p>
+          {:else if result.kind === "busy" || result.kind === "checking"}
             <p>接続の結果を確認中です。</p>
           {:else if result.kind === "needs_input"}
             <p>元のコードをもう一度入力すると、保存した予約を使って接続を続けられます。</p>

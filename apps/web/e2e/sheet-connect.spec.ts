@@ -283,7 +283,9 @@ test.describe("接続のシート（送信の結果）", () => {
     await expect(connectSheet(page)).toHaveCount(0);
     await finishConnect(page, "needs_input");
     const needsInput = "元のコードをもう一度入力すると、保存した予約を使って接続を続けられます。";
-    await expect(page.getByTestId("connect-results").getByText(needsInput)).toBeVisible();
+    // シートを閉じたページは照会しないので、未確定の結果は最後に確かめた状態として出す（差し戻し 2 の F5）。
+    const lastChecked = /最後に確かめたときは、接続はまだ終わっていませんでした。/u;
+    await expect(page.getByTestId("connect-results").getByText(lastChecked)).toBeVisible();
 
     // 再読み込み（ページ）: シートを開かないページは照会しない（差し戻し 1 の F4。sheet-connect-rework.spec.ts）。
     // 保存した結果は、シートを開くと出る。
@@ -309,7 +311,7 @@ test.describe("接続のシート（送信の結果）", () => {
     await expect(page).toHaveURL(pageUrl("/clients"));
     expect(await page.evaluate(() => history.length)).toBe(length);
     await expect(page.getByRole("heading", { level: 1, name: "接続アプリ" })).toBeFocused();
-    await expect(page.getByTestId("connect-results").getByText(needsInput)).toBeVisible();
+    await expect(page.getByTestId("connect-results").getByText(lastChecked)).toBeVisible();
   });
 
   test("bunker URI はシートの中だけ。閉じると消え、URL と履歴に secret を入れない", async ({

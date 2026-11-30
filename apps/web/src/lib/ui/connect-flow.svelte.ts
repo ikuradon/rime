@@ -233,12 +233,14 @@ export class ConnectFlow {
 
   #watch(signer: OutboundPort): () => void {
     let checking = false;
+    // 止めた（シートを閉じた）後は、新しい照会を始めない。始めた `check` の通信は取り消さない（差し戻し 2 の F6）。
+    let stopped = false;
     const refresh = async (): Promise<void> => {
-      if (checking || this.busy || document.visibilityState !== "visible") return;
+      if (stopped || checking || this.busy || document.visibilityState !== "visible") return;
       checking = true;
       try {
         const clients = await signer.list();
-        if (this.outbound !== signer) return;
+        if (stopped || this.outbound !== signer) return;
         const selected = this.confirmed?.info.client;
         if (selected !== undefined && !clients.includes(selected)) clients.push(selected);
         await Promise.all(clients.map((client) => this.check(client)));
@@ -254,6 +256,7 @@ export class ConnectFlow {
     window.addEventListener("pageshow", wake);
     const interval = setInterval(wake, 3000);
     return () => {
+      stopped = true;
       clearInterval(interval);
       document.removeEventListener("visibilitychange", wake);
       window.removeEventListener("pageshow", wake);
