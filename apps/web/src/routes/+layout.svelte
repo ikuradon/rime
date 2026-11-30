@@ -15,7 +15,9 @@
   import { confirmationJob, landingRoute } from "../lib/ui/confirmation-diagnostics.ts";
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
   import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
-  import { watchSharedApprovals } from "../lib/ui/shared-navigation.ts";
+  import { watchApprovalsForSheets } from "../lib/ui/sheet/approval-watch.ts";
+  import { provideLandingProbe } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+  import { leaveFromPage } from "../lib/ui/sheet/leave-guard.ts";
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
   import { Connection } from "../lib/storage/connection.ts";
@@ -34,7 +36,7 @@
   let approvalBanner = $state<{ count: number; query: string }>();
   let diagnostics: WorkerDiagnostics | undefined;
   let pendingLanding: URL | undefined;
-  let approvalWatcher: ReturnType<typeof watchSharedApprovals> | undefined;
+  let approvalWatcher: ReturnType<typeof watchApprovalsForSheets> | undefined;
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
   let observer = $state<PageObserver>();
 
@@ -88,9 +90,10 @@
 
   $effect(() => {
     const account = app.account;
+    // シートの開き始めから閉じる確定まで自動遷移を止め、閉じる確定で見直す（docs/ui-sheets.md 3.4）。
     approvalWatcher =
       app.phase === "ready" && account?.api.protocol === 2
-        ? watchSharedApprovals(
+        ? watchApprovalsForSheets(
             account,
             (url) => {
               if (pendingLanding !== undefined) return;
@@ -142,7 +145,10 @@
     void goto(path, { replace: true })
       .catch(() => {
         if (job !== undefined) diagnostics?.local("confirmation-route-failed", details);
-        if (pendingLanding === target) window.location.replace(path);
+        if (pendingLanding === target)
+          leaveFromPage(() => {
+            window.location.replace(path);
+          });
       })
       .finally(() => {
         if (pendingLanding === target) pendingLanding = undefined;
@@ -163,6 +169,24 @@
     );
   }
 
+  // ページの側から確認ページへ移る前に、試験用のビルドの離脱の確かめを外す（docs/ui-sheets.md 4.4）。
+  const pageLocation = {
+    get origin() {
+      return window.location.origin;
+    },
+    get href() {
+      return window.location.href;
+    },
+    assign: (url: string | URL) => {
+      leaveFromPage(() => {
+        window.location.assign(url);
+      });
+    },
+  };
+
+  // 通知からの着地（R1c）は、シートのガードを通さない。
+  onMount(() => provideLandingProbe(() => pendingLanding !== undefined));
+
   // oxlint-disable-next-line eslint/max-lines-per-function -- the app shell owns these listeners and their cleanup
   onMount(() => {
     if (unsupported) return;
@@ -181,7 +205,7 @@
     if (initialJob !== undefined)
       diagnostics.local("confirmation-route-committed", { job: initialJob, source: "load" });
     const stopLanding = startLanding();
-    const stop = listenForConfirmationNavigation(worker, window.location, {
+    const stop = listenForConfirmationNavigation(worker, pageLocation, {
       shared: jobProtocol === 2,
       diagnostics,
       pendingLanding: () => pendingLanding,

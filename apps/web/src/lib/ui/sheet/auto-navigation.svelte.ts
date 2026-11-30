@@ -1,0 +1,64 @@
+/**
+ * シートと承認の自動遷移のあいだの取り決め（docs/ui-sheets.md 3.4）。
+ *
+ * - シートの制御は、開き始め（浅い `goto` の前）から閉じることが確定するまで `holdAutoNavigation()` で止める。
+ *   止めている間の判断は、URL の `sheet=` ではなく、この数で決める。
+ * - 最後の止めが外れたら、見張り（`watchSharedApprovals`）に見直しを一度頼む。
+ * - 承認待ちの件数とリンクは、ルートの配線（`+layout.svelte`）が見張りから受けて、ここに写す。シートは上の帯に出す。
+ * - 通知からの着地（R1c、`navigateLanding`）の最中かを、シートの制御が読む（着地はガードを通さない）。
+ */
+
+export interface PendingApprovals {
+  count: number;
+  /** 確認ページの問い合わせ（`/confirm?<query>`）。今のバナーと同じもの。 */
+  query: string;
+}
+
+const holders = new Set<symbol>();
+const releaseListeners = new Set<() => void>();
+let landing: () => boolean = () => false;
+
+export const approvals = $state<{ pending: PendingApprovals | undefined }>({ pending: undefined });
+/** 止めている数（画面と試験の読み取り用。判断は `autoNavigationHeld()`）。 */
+export const autoNavigation = $state({ holds: 0 });
+
+/** 自動遷移を止める。返した関数で外す（何度呼んでもよい）。 */
+export function holdAutoNavigation(): () => void {
+  const token = Symbol("sheet");
+  holders.add(token);
+  autoNavigation.holds = holders.size;
+  return () => {
+    if (!holders.delete(token)) return;
+    autoNavigation.holds = holders.size;
+    if (holders.size > 0) return;
+    for (const listener of releaseListeners) listener();
+  };
+}
+
+export function autoNavigationHeld(): boolean {
+  return holders.size > 0;
+}
+
+/** 最後の止めが外れたときに呼ぶ（見張りの見直し）。 */
+export function onAutoNavigationRelease(listener: () => void): () => void {
+  releaseListeners.add(listener);
+  return () => {
+    releaseListeners.delete(listener);
+  };
+}
+
+export function setPendingApprovals(pending: PendingApprovals | undefined): void {
+  approvals.pending = pending;
+}
+
+/** ルートの配線が、通知からの着地の最中かを教える。 */
+export function provideLandingProbe(probe: () => boolean): () => void {
+  landing = probe;
+  return () => {
+    if (landing === probe) landing = () => false;
+  };
+}
+
+export function landingInProgress(): boolean {
+  return landing();
+}
