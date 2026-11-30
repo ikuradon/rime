@@ -33,6 +33,7 @@ import {
   NOTICE_UPDATE,
   NOTICE_APPROVAL_FALLBACK,
   UPDATE_TAG,
+  updateNotice,
   type NoticeSpec,
 } from "./notice.ts";
 
@@ -474,6 +475,106 @@ function notificationRig({
   };
 }
 
+test("G1: slow common-tag sweeps leave one U by the deadline and no late retries", async () => {
+  const r = await rig();
+  const { notifier, current, optionsShown, displayed, listing } = notificationRig({
+    closeByTag: true,
+  });
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  const sync = Promise.withResolvers<boolean>();
+  r.syncClock.mockReturnValueOnce(sync.promise);
+  const worker = r.make(notifier, undefined, diagnostic, () => Promise.resolve(true));
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    vi.setSystemTime(0);
+    await notifier.show(updateNotice(), "old-common");
+    await notifier.reserve("old-common");
+    vi.setSystemTime(32_000);
+    let first = true;
+    current.mockImplementation((filter) => {
+      if (filter?.tag !== UPDATE_TAG) return Promise.resolve(listing());
+      if (first) {
+        first = false;
+        displayed.delete(UPDATE_TAG);
+      }
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          resolve([]);
+        }, 249);
+      });
+    });
+
+    const pushWork = worker.push(push);
+    await vi.advanceTimersByTimeAsync(1_400);
+    const sweeping = Promise.all(Array.from({ length: 7 }, () => notifier.collect()));
+    await vi.advanceTimersByTimeAsync(1_000);
+    sync.reject(new Error("clock unavailable"));
+    await vi.advanceTimersByTimeAsync(100);
+    await pushWork;
+
+    const byDeadline = optionsShown.slice(1).map(({ tag }) => tag);
+    const visibleAtDeadline = displayed.has(UPDATE_TAG);
+    const unshown = diagnostic.mock.calls.some(([event]) => event === "notice-push-unshown");
+    await vi.advanceTimersByTimeAsync(1_600);
+    await sweeping;
+    expect({
+      byDeadline,
+      visibleAtDeadline,
+      unshown,
+      afterSweeping: optionsShown.slice(1).map(({ tag }) => tag),
+    }).toEqual({
+      byDeadline: [UPDATE_TAG],
+      visibleAtDeadline: true,
+      unshown: false,
+      afterSweeping: [UPDATE_TAG],
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([
+  { releaseAt: 2300, visible: 1 },
+  { releaseAt: 2500, visible: 0 },
+])(
+  "G1: rechecks permission to issue a delayed U at $releaseAt ms",
+  async ({ releaseAt, visible }) => {
+    const r = await rig();
+    const { notifier, optionsShown } = notificationRig();
+    const sync = Promise.withResolvers<boolean>();
+    const release = Promise.withResolvers<void>();
+    r.syncClock.mockReturnValueOnce(sync.promise);
+    const worker = r.make(notifier, undefined, undefined, () => Promise.resolve(true));
+    const show = notifier.show;
+    const issued: Promise<void>[] = [];
+    const hold = (...args: Parameters<NotificationCleanup["show"]>) => {
+      const work = release.promise.then(() => show(...args));
+      issued.push(work);
+      return work;
+    };
+    // Every U is delayed in the deadline case. Otherwise a later U succeeds while the first waits.
+    const showRequest = vi.spyOn(notifier, "show").mockImplementationOnce(hold);
+    if (visible === 0) showRequest.mockImplementation(hold);
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const work = worker.push(push);
+      await vi.advanceTimersByTimeAsync(releaseAt);
+      expect(optionsShown).toHaveLength(visible);
+      expect(issued.length).toBeGreaterThan(0);
+      release.resolve();
+      sync.reject(new Error("clock unavailable"));
+      await Promise.allSettled(issued);
+      await vi.advanceTimersByTimeAsync(2500 - releaseAt);
+      await work;
+      expect(optionsShown).toHaveLength(visible);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
 test.each([false, true])(
   "R2: the budget holds during a slow outcome and replaces the generic by individual close (OS refuses: %s)",
   async (refuseEarlyClose) => {
@@ -766,6 +867,44 @@ test("L59: a pending OS display survives restart and blocks scoped display until
   expect(await r.mailbox.read({ account, device, job })).toMatchObject({ approvalNotified: true });
 });
 
+test("a pending scoped display leaves subsequent pushes free to request U", async () => {
+  const r = await rig();
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  const { notifier, optionsShown } = notificationRig();
+  const worker = r.make(notifier);
+  const sent = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  vi.spyOn(notifier, "show").mockImplementationOnce(() => {
+    sent.resolve();
+    return held.promise;
+  });
+
+  const first = worker.push(push);
+  await sent.promise;
+  try {
+    await worker.push(push);
+    expect(optionsShown[0]).toMatchObject({
+      tag: UPDATE_TAG,
+      data: { reason: "prior-pending" },
+    });
+  } finally {
+    held.reject(new Error("end held display"));
+    await first;
+  }
+  expect(optionsShown).toHaveLength(2);
+  const stamps = optionsShown.map((option) => {
+    const data: unknown = option.data;
+    return notificationStamp({ data, tag: UPDATE_TAG, close() {} });
+  });
+  expect(stamps.map((stamp) => [typeof stamp?.attempt, typeof stamp?.instance])).toEqual([
+    ["string", "string"],
+    ["string", "string"],
+  ]);
+  expect(stamps[0]?.instance).not.toBe(stamps[1]?.instance);
+  expect(stamps[0]?.attempt).not.toBe(stamps[1]?.attempt);
+  expect(stamps[0]?.attempt).not.toBe(stamps[0]?.instance);
+});
+
 test("L59: an unavailable list keeps the common notice audible even with a visible form", async () => {
   const r = await rig();
   const platform = notificationRig();
@@ -787,6 +926,7 @@ test("gate L59: failed verification after closing another notice is audible as o
   const listing = platform.current.getMockImplementation();
   if (listing === undefined) throw new Error("missing fixture lookup");
   platform.current
+    .mockImplementationOnce(listing)
     .mockImplementationOnce(listing)
     .mockRejectedValueOnce(new Error("lookup failed after close"));
   await sw.push(push);
@@ -1652,6 +1792,42 @@ test("I3d rework: cleanup preserves the approval restored while reading a replac
     vi.useRealTimers();
   }
 });
+
+test.each(["delivery", "terminal cleanup"] as const)(
+  "%s leaves an approval that replaced the instance in a snapshot",
+  async (route) => {
+    const r = await rig();
+    const platform = notificationRig({ closeByTag: true });
+    const { notifier, current, displayed } = platform;
+    const tag = jobTag(account, job);
+    await notifier.show(jobNotice(account, job, deadline, false), "old");
+    if (route === "terminal cleanup") {
+      await rawCommit(r.db, [STORES.approvalMailbox], (tx) => {
+        recordCleanup(tx, { account, job }, 1);
+      });
+    }
+    const approval = jobNotice(account, job, deadline, true);
+    approval.options.data = { approvalFence: 2 };
+    const list = current.getMockImplementation();
+    if (list === undefined) throw new Error("missing notification rig");
+    current.mockImplementationOnce(async (filter) => {
+      const snapshot = await list(filter);
+      await notifier.show(approval, "new");
+      return snapshot;
+    });
+    r.outcome({ job_id: job, state: "open", session_applied: false });
+    const sw = r.make(notifier);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 31_000);
+      if (route === "delivery") await sw.push(push);
+      else await sw.cleanup();
+      expect(displayed.get(tag)?.data).toMatchObject({ instance: "new", approvalFence: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 test.each(["time", "fence"])(
   "t105: cleanup leaves the notification with a newer %s",

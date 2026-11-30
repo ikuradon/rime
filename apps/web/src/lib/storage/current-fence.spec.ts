@@ -146,6 +146,7 @@ test.each(["same key new revision", "revocation", "approval fence", "terminal in
       });
       const journal = new NotificationMailbox(db);
       const observed = await journal.observeReplacement(ids, origin, signal());
+      if (observed === undefined) throw new Error("missing replacement observation");
       const changes = {
         "same key new revision": () =>
           rawPut(other, STORES.meta, "current-device-revision", { v: 5, revision: 1 }),

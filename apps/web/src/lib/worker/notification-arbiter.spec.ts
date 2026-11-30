@@ -105,6 +105,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
   const ties: number[] = [];
   const maxOwn = arbiters.map(() => 0);
   const preparations = new Map<string, number>();
+  const shortenedLeases = new Map<string, number>();
 
   function observe(authorizedBy?: string) {
     const ownJob = visible.filter((v) => v.job === "job");
@@ -187,7 +188,10 @@ function simulate(script: Script, choices: readonly number[] = []) {
             const key = `${push}:${item.id}`;
             const number = preparations.get(key) ?? 0;
             preparations.set(key, number + 1);
-            schedule(now + (item.preparationDelays?.[number] ?? item.delay), () => {
+            const preparedAt = now + (item.preparationDelays?.[number] ?? item.delay);
+            schedule(preparedAt, () => {
+              if (preparedAt >= (shortenedLeases.get(`${push}:${effect.generation}`) ?? Infinity))
+                return;
               const generation = script.generations?.[push] ?? 0;
               const pending = arbiters.some(
                 (peer, index) =>
@@ -267,6 +271,9 @@ function simulate(script: Script, choices: readonly number[] = []) {
           }
           break;
         }
+        case "shorten-lease":
+          shortenedLeases.set(`${push}:${effect.generation}`, effect.by);
+          break;
         case "legacy-exception":
           exception = true;
           break;
@@ -829,6 +836,50 @@ function afterIndividual(
   return settles < overlap ? Infinity : overlap;
 }
 
+// These scripts have one decision before the first request. Derive its
+// ownership from arrival and Q rather than accepting the order in the trace.
+function firstOpportunity(script: Script) {
+  if (
+    script.inputs.length !== 2 ||
+    (script.starts?.length ?? 1) !== 1 ||
+    (script.seed?.length ?? 0) !== 0 ||
+    (script.wakes?.length ?? 0) !== 0
+  )
+    return null;
+  const startsAt = script.starts?.[0] ?? 0;
+  const startFallback = script.inputs.find(({ event }) => event.type === "fallback");
+  const arrival = script.inputs.find(({ event }) => event.type === "candidate");
+  if (startFallback?.event.type !== "fallback" || arrival?.event.type !== "candidate") return null;
+  const candidateId = arrival.event.candidate.id;
+  const item = script.candidates?.find(({ id }) => id === candidateId);
+  if (item === undefined || item.abandon !== undefined || item.preparationDelays !== undefined)
+    return null;
+  const q = Math.min(startsAt + 1500, startFallback.at) + (startFallback.event.preparing ? 350 : 0);
+  const reserve = startsAt + 2100;
+  if (arrival.at === q || arrival.at < startsAt || (script.horizon ?? 3000) <= reserve) return null;
+  if (arrival.at > q) return { slot: "U" as const, at: q };
+  const by = Math.min(arrival.at + item.preparation, reserve);
+  const prepared = arrival.at + item.delay;
+  return prepared < by
+    ? { slot: "T" as const, at: prepared, leaseAt: arrival.at }
+    : { slot: "U" as const, at: by, leaseAt: arrival.at };
+}
+
+function obeysFirstOpportunity(script: Script, run: Run) {
+  const expected = firstOpportunity(script);
+  if (expected === null) return true;
+  const first = run.trace.find(({ effect }) => effect.type === "show");
+  const lease = run.trace.find(({ effect }) => effect.type === "prepare");
+  return (
+    first?.effect.type === "show" &&
+    first.effect.request.slot === expected.slot &&
+    first.at === expected.at &&
+    (expected.leaseAt === undefined
+      ? lease === undefined || lease.at >= first.at
+      : lease?.at === expected.leaseAt)
+  );
+}
+
 function afterMigration(
   script: Script,
   run: Run,
@@ -1307,6 +1358,32 @@ test("S7 preserves one last turn for U when a late preparation overruns", () => 
   expect(run.waits).toEqual([{ push: "0", at: 2499, count: 1, status: "shown" }]);
 });
 
+test("N1: the unowned Q turn offers U before a candidate arriving after Q", () => {
+  const item = approval(40);
+  const script: Script = {
+    inputs: [fallback(1500, true), candidate(1851, item)],
+    candidates: [item],
+    outcomes: { T: ["pending"], U: [shown(649)] },
+  };
+  const run = simulate(script);
+  expect(obeysFirstOpportunity(script, run)).toBe(true);
+  expect(run.waits).toEqual([{ push: "0", at: 2499, count: 1, status: "shown" }]);
+});
+
+test("N2: E1 holds a late T until D minus 200 ms", () => {
+  const item = approval(250);
+  const run = simulate({
+    inputs: [fallback(1500, true), candidate(1800, item)],
+    candidates: [item],
+    outcomes: { T: ["pending"], U: [shown(175)] },
+  });
+  expect(describeRequests(run.requests)).toEqual([
+    ["0:T:1", 2050, "pending"],
+    ["0:U:1", 2300, "shown"],
+  ]);
+  expect(run.waits).toEqual([{ push: "0", at: 2475, count: 1, status: "shown" }]);
+});
+
 test("C8 defers the stale close during a new U in the same generation", () => {
   const run = simulate({
     inputs: [common(1500)],
@@ -1403,6 +1480,24 @@ test.each([50, 100, 300])("G1 recovers the U reserve after a close delayed by %i
   expect(run.waits).toEqual([
     { push: "0", at: Math.max(2100, 1850 + delay), status: "shown", count: 1 },
   ]);
+});
+
+test("N3 delivers the shortened deadline to the preparation owner", () => {
+  const script = inheritedRecovery(150);
+  const run = simulate({
+    ...script,
+    inputs: [fallback(1500, true), candidate(1960, slowReplacement)],
+  });
+  const prepare = run.trace.find(({ effect }) => effect.type === "prepare")?.effect;
+  expect(prepare).toMatchObject({ type: "prepare", by: 2500 });
+  expect(run.trace.find(({ effect }) => effect.type === "shorten-lease")).toMatchObject({
+    at: 2000,
+    effect: {
+      type: "shorten-lease",
+      by: 2100,
+      generation: 1,
+    },
+  });
 });
 
 const lateIssueCases: readonly { name: string; script: Script; lateAt: number }[] = [
