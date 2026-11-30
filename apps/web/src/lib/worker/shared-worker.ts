@@ -395,11 +395,13 @@ export class SharedWorker {
       signal,
       keep,
       protectExisting,
+      preserveApproval = false,
     }: {
       instance?: string | undefined;
       signal?: AbortSignal;
       keep?: Displayed[number];
       protectExisting?: boolean;
+      preserveApproval?: boolean;
     } = {},
   ): Promise<boolean | null> {
     if (shown.length === 0) return true;
@@ -408,8 +410,6 @@ export class SharedWorker {
       (shown.length < 2 ? undefined : this.preferredNotice(shown, protectExisting === true));
     const retiring = shown.filter((notice) => notice !== preserved);
     if (retiring.length === 0) return false;
-    const preserveApproval =
-      preserved !== undefined && notificationStamp(preserved)?.fence !== undefined;
     signal?.throwIfAborted();
     await Promise.all(
       retiring.map((notice) =>
@@ -1032,6 +1032,8 @@ export class SharedWorker {
             instance: delivery?.instance,
             signal,
             keep: alreadyVisible,
+            // A push still needs room for its own visible notification.
+            preserveApproval: delivery === undefined,
           })) !== null;
       else if (
         row.approvalNotified !== true ||
