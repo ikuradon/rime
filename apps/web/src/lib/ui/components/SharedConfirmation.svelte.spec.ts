@@ -244,7 +244,6 @@ test("records a suppressed refresh and the reads that precede completed display"
       expect(rows).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ event: "confirmation-stage", job, result: "checking" }),
-          expect.objectContaining({ event: "confirmation-mailbox-started", job }),
           expect.objectContaining({
             event: "confirmation-mailbox",
             job,

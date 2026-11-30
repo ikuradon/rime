@@ -3,6 +3,7 @@ import { onSuccess, transact, write } from "./db.ts";
 import { connectionState } from "./connection-state.ts";
 import type { Connection } from "./connection.ts";
 import { STORES } from "./schema.ts";
+import { addDiagnostic, eventsFromStore } from "./diagnostic-rows.ts";
 import { readDiagnosticFailures, recordDiagnosticFailure } from "./diagnostic-failures.ts";
 import { diagnosticFields, diagnosticUuid, type DiagnosticFields } from "./diagnostic-fields.ts";
 
@@ -147,6 +148,7 @@ export type DiagnosticEventFor<Mode extends "page" | "worker"> = Mode extends "w
   : PageEvent;
 export type Diagnostic = DiagnosticFields & {
   at: number;
+  lastAt?: number;
   event: WorkerEvent | LocalEvent;
   attempt: string;
   instance?: string;
@@ -155,7 +157,7 @@ export type Diagnostic = DiagnosticFields & {
   probeVariant?: DiagnosticProbeVariant;
   probeLanding?: "load" | "hashchange";
 };
-export const DIAGNOSTIC_LIMIT = 128;
+export { DIAGNOSTIC_LIMIT } from "./diagnostic-rows.ts";
 
 const knownEvents: ReadonlySet<Diagnostic["event"]> = new Set([...events, ...localEvents]);
 const allowedPageEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageEvents);
@@ -273,28 +275,10 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       (tx) => {
         const store = tx.objectStore(STORES.workerDiagnostics);
         onSuccess<unknown>(store.get("events"), (value) => {
-          const rows = eventsFromStore(value);
-          if (entry.event === "lease-renew") {
-            const renew = rows.find(
-              ({ event, attempt }) => event === entry.event && attempt === entry.attempt,
-            );
-            if (renew !== undefined) {
-              renew.count = (renew.count ?? 1) + 1;
-              store.put(rows, "events");
-              return;
-            }
-            entry.count = 1;
-          }
-          store.put([...rows.slice(1 - DIAGNOSTIC_LIMIT), entry], "events");
+          store.put(addDiagnostic(eventsFromStore(value), entry), "events");
         });
       },
       AbortSignal.timeout(2000),
     );
   }
-}
-
-function eventsFromStore(value: unknown): Diagnostic[] {
-  // Only WorkerDiagnostics.write updates the events key.
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- local diagnostic row schema
-  return Array.isArray(value) ? (value as Diagnostic[]) : [];
 }

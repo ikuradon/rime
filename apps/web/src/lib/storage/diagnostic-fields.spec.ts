@@ -21,6 +21,7 @@ test("confirmation diagnostics retain only allowlisted values and typed fields",
         result: url,
         http: url,
         notice: url,
+        lastAt: url,
         instance: url,
         message: url,
         durationMs: -1,
@@ -30,15 +31,17 @@ test("confirmation diagnostics retain only allowlisted values and typed fields",
     ]);
     await logger.flush();
     const rows = await logger.read();
-    expect(rows.map(({ at: _at, ...row }) => row)).toEqual([
+    expect(rows.map(({ at, lastAt, ...row }) => ({ ...row, current: lastAt === at }))).toEqual([
       {
         event: "confirmation-outcome",
         attempt,
         job,
         result: "completed",
         http: "2xx",
+        count: 1,
+        current: true,
       },
-      { event: "approval-anchor-rejected", attempt },
+      { event: "approval-anchor-rejected", attempt, current: false },
     ]);
     expect(JSON.stringify(rows)).not.toContain(url);
   } finally {
@@ -86,3 +89,39 @@ test("failed ring transactions are counted across diagnostic connections", async
 function abortRingWrite(tx: IDBTransaction, key?: IDBValidKey): void {
   if (key === "events") tx.abort();
 }
+
+test("outcome summaries retain each failure and start a new row when the state changes", async () => {
+  const db = tab(freshFactory());
+  const diagnostics = new WorkerDiagnostics(db);
+  const job = "c".repeat(64);
+  const samples = [
+    { at: 1, result: "open" },
+    { at: 2, result: "open" },
+    { at: 3, result: "failed" },
+    { at: 4, result: "failed" },
+    { at: 5, result: "open" },
+    { at: 6, result: "awaiting_approval" },
+    { at: 7, result: "awaiting_approval" },
+  ] as const;
+  try {
+    for (const sample of samples) {
+      const attempt = crypto.randomUUID();
+      diagnostics.local("confirmation-outcome-started", { job, attempt, at: sample.at });
+      diagnostics.local("confirmation-outcome", { ...sample, job, attempt, http: "2xx" });
+    }
+    await diagnostics.flush();
+    const rows = await diagnostics.read();
+    expect(rows.filter(({ result }) => result !== undefined)).toMatchObject([
+      { at: 1, lastAt: 2, count: 2, result: "open" },
+      { at: 3, result: "failed" },
+      { at: 4, result: "failed" },
+      { at: 5, lastAt: 5, count: 1, result: "open" },
+      { at: 6, lastAt: 7, count: 2, result: "awaiting_approval" },
+    ]);
+    expect(
+      rows.filter(({ event }) => event === "confirmation-outcome-started").map(({ at }) => at),
+    ).toEqual([3, 4]);
+  } finally {
+    db.close();
+  }
+});

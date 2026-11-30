@@ -79,6 +79,7 @@
             ["durationMs", row.durationMs],
             ["controlled", row.controlled],
             ["uncontrolled", row.uncontrolled],
+            ["lastAt", row.lastAt === undefined ? undefined : new Date(row.lastAt).toISOString()],
           ]
             .flatMap(([key, value]) => (value === undefined ? [] : [` ${key}=${value}`]))
             .join("");

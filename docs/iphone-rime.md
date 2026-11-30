@@ -483,6 +483,7 @@ UTC で残す。画面の遷移と `click` は独立して記録する。
   同じジョブの `confirmation-outcome-started`／`confirmation-outcome` の state・HTTP の種類・timeout、
   `confirmation-mailbox-started`／`confirmation-mailbox` と `confirmation-ledger-started`／`confirmation-ledger` の
   成否と所要時間（ms）、`confirmation-refresh-suppressed` の件数を控える。
+  同じ照会結果が続いた行は先頭が最初の UTC、`lastAt` が最後の UTC、`count` が回数、`durationMs` が最後の所要時間で、処理中の照会は開始行が見える。
   `completed` を観測した後に読み取りの開始行だけが残る場合は、その読み取りの完了を別に調べる。
   `completed` が観測されなければ同じジョブの `resume`・`choice-accepted`・`pending-cleared` と照合する。
   PC の接続表示も UTC を控え、同じ操作の結果か確認する。リングは直近 128 件なので、再現の直後に記録を保存する。
