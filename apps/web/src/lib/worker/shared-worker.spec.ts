@@ -575,6 +575,45 @@ test.each([
   },
 );
 
+test("F2: rejected approval replacement preserves the visible general T", async () => {
+  const r = await rig();
+  const platform = notificationRig({ closeByTag: true });
+  const { notifier, listing } = platform;
+  const giveOutcome = Promise.withResolvers<JobOutcome>();
+  r.inspect.mockReturnValueOnce(giveOutcome.promise);
+  const show = notifier.show;
+  vi.spyOn(notifier, "show").mockImplementation((spec, id, details) =>
+    spec.approval === true
+      ? Promise.reject(new Error("approval rejected"))
+      : show(spec, id, details),
+  );
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const start = Date.now();
+    const work = r
+      .make(notifier)
+      .push(push)
+      .then(() => listing().map(({ tag }) => tag));
+    const advanceTo = async (target: number) => {
+      while (Date.now() - start < target) {
+        await vi.advanceTimersByTimeAsync(5);
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+      }
+    };
+    const tag = jobTag(account, job);
+    await advanceTo(1700);
+    expect(listing().map((notice) => notice.tag)).toEqual([tag]);
+    expect(platform.displayed.get(tag)?.data).not.toHaveProperty("approvalFence");
+    giveOutcome.resolve(wait);
+    await advanceTo(2610);
+    expect(await work).toEqual([tag]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test.each([false, true])(
   "R2: the budget holds during a slow outcome and replaces the generic by individual close (OS refuses: %s)",
   async (refuseEarlyClose) => {
