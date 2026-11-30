@@ -1653,6 +1653,42 @@ test("I3d rework: cleanup preserves the approval restored while reading a replac
   }
 });
 
+test.each(["delivery", "terminal cleanup"] as const)(
+  "%s leaves an approval that replaced the instance in a snapshot",
+  async (route) => {
+    const r = await rig();
+    const platform = notificationRig({ closeByTag: true });
+    const { notifier, current, displayed } = platform;
+    const tag = jobTag(account, job);
+    await notifier.show(jobNotice(account, job, deadline, false), "old");
+    if (route === "terminal cleanup") {
+      await rawCommit(r.db, [STORES.approvalMailbox], (tx) => {
+        recordCleanup(tx, { account, job }, 1);
+      });
+    }
+    const approval = jobNotice(account, job, deadline, true);
+    approval.options.data = { approvalFence: 2 };
+    const list = current.getMockImplementation();
+    if (list === undefined) throw new Error("missing notification rig");
+    current.mockImplementationOnce(async (filter) => {
+      const snapshot = await list(filter);
+      await notifier.show(approval, "new");
+      return snapshot;
+    });
+    r.outcome({ job_id: job, state: "open", session_applied: false });
+    const sw = r.make(notifier);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 31_000);
+      if (route === "delivery") await sw.push(push);
+      else await sw.cleanup();
+      expect(displayed.get(tag)?.data).toMatchObject({ instance: "new", approvalFence: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
 test.each(["time", "fence"])(
   "t105: cleanup leaves the notification with a newer %s",
   async (guard) => {

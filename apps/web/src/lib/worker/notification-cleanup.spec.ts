@@ -5,7 +5,7 @@ import { jobNotice, updateNotice } from "./notice.ts";
 const spec = jobNotice("a".repeat(64), "b".repeat(64), 2000, false);
 const tag = spec.options.tag ?? "";
 
-function fixture() {
+function fixture(closeByTag = false) {
   const displayed = new Map<string, Pick<Notification, "data" | "tag" | "close">>();
   const closed: unknown[] = [];
   const journal = new Map<string, Response>();
@@ -20,12 +20,13 @@ function fixture() {
   };
   const optionsShown: NotificationOptions[] = [];
   const registration = {
-    getNotifications: (filter?: GetNotificationOptions) =>
+    getNotifications: vi.fn((filter?: GetNotificationOptions) =>
       Promise.resolve(
         [...displayed.values()].filter(
           (notification) => !filter || filter.tag === notification.tag,
         ),
       ),
+    ),
     showNotification: (_title: string, options?: NotificationOptions) => {
       if (options !== undefined) optionsShown.push(options);
       const data: unknown = options?.data;
@@ -34,7 +35,8 @@ function fixture() {
         data,
         close: () => {
           closed.push(data);
-          if (displayed.get(notification.tag) === notification) displayed.delete(notification.tag);
+          if (closeByTag || displayed.get(notification.tag) === notification)
+            displayed.delete(notification.tag);
         },
       };
       displayed.set(notification.tag, notification);
@@ -53,7 +55,7 @@ function fixture() {
     );
   vi.useFakeTimers();
   vi.setSystemTime(1_000);
-  return { make, closed, journal, optionsShown, current: () => displayed.get(tag) };
+  return { make, closed, journal, optionsShown, registration, current: () => displayed.get(tag) };
 }
 
 afterEach(() => {
@@ -161,3 +163,41 @@ it("retries a scheduled sweep when an automatic-off push was displayed after res
   expect(env.closed).toMatchObject([{ instance: "automatic-off" }]);
   expect(env.current()).toBeUndefined();
 });
+
+it.each(["close", "dismiss", "closeAccount", "collect"] as const)(
+  "%s preserves an approval replacing a listed instance in the same worker",
+  async (route) => {
+    const env = fixture(true);
+    const worker = env.make();
+    await worker.show(spec, "listed");
+    await worker.reserve("listed");
+    const [listed] = await worker.current(tag);
+    if (listed === undefined) throw new Error("missing seeded notification");
+    vi.setSystemTime(32_000);
+    const approval = jobNotice("a".repeat(64), "b".repeat(64), 2000, true);
+    const lookup = env.registration.getNotifications.getMockImplementation()!;
+    let replacement: Promise<void> | undefined;
+    env.registration.getNotifications.mockImplementationOnce((filter) => {
+      const snapshot = lookup(filter);
+      replacement = worker.show(approval, "approval");
+      return snapshot;
+    });
+    switch (route) {
+      case "close":
+        await worker.close(tag, "listed");
+        break;
+      case "dismiss":
+        await worker.show(approval, "approval");
+        await worker.dismiss(listed);
+        break;
+      case "closeAccount":
+        await worker.closeAccount("a".repeat(64));
+        break;
+      case "collect":
+        await worker.collect();
+        break;
+    }
+    await replacement;
+    expect(env.current()?.data).toMatchObject({ instance: "approval" });
+  },
+);
