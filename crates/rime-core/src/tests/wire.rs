@@ -300,7 +300,8 @@ fn round1_count_is_checked_before_frost_decodes() {
   let count_at = HEADER_LEN + 2 + crate::wire::ROUND1_COUNT_AT;
   assert_eq!(bytes[count_at], 2, "the count FROST writes for 2-of-2");
   // 0 and 1: too few; 3: too many; 0x7f: large; 0x80 / 0xff: a varint that
-  // continues (a large or overlong count); 0x82: 2 written overlong.
+  // continues (a large or overlong count); 0x82: a continuation byte whose
+  // low 7 bits are 2 (a first byte with the continue bit set is refused).
   for count in [0u8, 1, 3, 0x7f, 0x80, 0x82, 0xff] {
     let mut bad = bytes.to_vec();
     bad[count_at] = count;

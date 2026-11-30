@@ -383,9 +383,10 @@ fn canonical(got: &[u8], again: &[u8]) -> Result<()> {
 
 /// Exact length of FROST's encoding of a 2-of-2 round-1 package: FROST's
 /// header (5), the coefficient count (1, = 2), two commitments (2 × 33) and
-/// the proof of knowledge (33 + 32). Checked before FROST decodes it, so
-/// FROST never reads past these bytes. The length alone does not fix the
-/// count inside them; [`ROUND1_COUNT_AT`] does.
+/// the proof of knowledge (1 + 32 + 32: its length varint, the x-only R and
+/// z). Checked before FROST decodes it, so FROST never reads past these
+/// bytes. The length alone does not fix the count inside them;
+/// [`ROUND1_COUNT_AT`] does.
 pub(crate) const ROUND1_BLOB_LEN: usize = 5 + 1 + 2 * 33 + 33 + 32;
 /// Where the coefficient count sits in that blob: right after FROST's
 /// header (format version, 1, and ciphersuite ID, 4). frost-core 3.0.0
