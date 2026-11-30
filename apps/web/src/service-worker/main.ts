@@ -275,13 +275,6 @@ export function start(): void {
     observer.pushReceived(data);
     const message = parsePushMessage(data);
     const attempt = crypto.randomUUID();
-    event.waitUntil(
-      finishDiagnostics(
-        traceWindows(self.clients, diagnostics, "push-windows", attempt, {
-          ...(message?.type === "job" && { job: message.job_id }),
-        }),
-      ),
-    );
     const keepAlive = (pending: Promise<void>) => {
       event.waitUntil(pending);
     };
@@ -306,6 +299,13 @@ export function start(): void {
         collectShared,
       );
     }
+    event.waitUntil(
+      finishDiagnostics(
+        traceWindows(self.clients, diagnostics, "push-windows", attempt, {
+          ...(message?.type === "job" && { job: message.job_id }),
+        }),
+      ),
+    );
     event.waitUntil(collect());
   });
 
@@ -397,10 +397,11 @@ export function start(): void {
         : null;
     const origin = self.location.origin;
     const nativeTarget = "navigate" in event.notification ? event.notification.navigate : undefined;
-    const taggedJob = notificationJob(event.notification.tag);
+    const tag = event.notification.tag;
+    const taggedJob = notificationJob(tag);
     const notice = noticeKind(
       data,
-      event.notification.tag,
+      tag,
       (typeof nativeTarget === "string" && nativeTarget.startsWith(origin + "/#approve&")) ||
         event.notification.requireInteraction,
     );

@@ -2,7 +2,7 @@ import type { DiagnosticFields, WorkerDiagnostics } from "./diagnostics.ts";
 
 type Notice = NonNullable<DiagnosticFields["notice"]>;
 
-export function noticeKind(data: unknown, tag: string, nativeApproval: boolean): Notice {
+export function noticeKind(data: unknown, tag: unknown, nativeApproval: boolean): Notice {
   if (data !== null && typeof data === "object" && "reason" in data) {
     if (data.reason === "automatic") return "automatic";
     if (data.reason === "general") return "general";
@@ -18,10 +18,11 @@ export function noticeKind(data: unknown, tag: string, nativeApproval: boolean):
       return "temporary";
   }
   if (nativeApproval) return "approval";
-  return tag.startsWith("rime-job:") ? "general" : "unknown";
+  return typeof tag === "string" && tag.startsWith("rime-job:") ? "general" : "unknown";
 }
 
-export function notificationJob(tag: string): string | undefined {
+export function notificationJob(tag: unknown): string | undefined {
+  if (typeof tag !== "string") return undefined;
   return /^rime-job:[0-9a-f]{64}:([0-9a-f]{64})(?::temporary)?$/u.exec(tag)?.[1];
 }
 
