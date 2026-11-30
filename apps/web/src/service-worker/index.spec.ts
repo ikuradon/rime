@@ -377,14 +377,16 @@ describe("service worker wiring", () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     vi.resetModules();
     await import("./index.ts");
-    const close = vi.fn<() => void>();
+    const close = vi.fn<() => void>(() => {
+      getNotifications.mockResolvedValue([]);
+    });
     const orphan = {
       tag: jobTag(accountId, jobId),
       data: { instance: "late", shownAt: Date.now() - 31_000, approvalReplacement: true },
       close,
     };
     hasCache.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    getNotifications.mockResolvedValueOnce([orphan]).mockResolvedValueOnce([orphan]);
+    getNotifications.mockResolvedValue([orphan]);
     await Promise.all(dispatch("push", { data: null }));
     expect(close).toHaveBeenCalledOnce();
     expect(hasCache).toHaveBeenCalledTimes(2);
@@ -423,25 +425,30 @@ describe("service worker wiring", () => {
   });
 
   it.each([
-    { protocol: undefined, queries: 0, closed: 0 },
-    // Account revocation has its own lookup, then the shared cleanup checks late replacements.
-    { protocol: "2", queries: 2, closed: 1 },
+    { protocol: undefined, closed: 0 },
+    { protocol: "2", closed: 1 },
   ])(
     "cleans the account's job notices after verified revocation only in protocol 2 ($protocol)",
-    async ({ protocol, queries, closed }) => {
+    async ({ protocol, closed }) => {
       vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       vi.resetModules();
       await import("./index.ts");
       revoke.mockResolvedValueOnce(true);
-      const close = vi.fn<() => void>();
-      getNotifications.mockResolvedValueOnce([{ tag: jobTag(accountId, jobId), close }]);
+      const tag = jobTag(accountId, jobId);
+      const close = vi.fn<() => void>(() => {
+        getNotifications.mockResolvedValue([]);
+      });
+      const notice = { tag, data: { instance: "revoked", shownAt: Date.now() - 31_000 }, close };
+      getNotifications.mockResolvedValue([notice]);
       await Promise.all(
         dispatch("push", pushEvent({ type: "revoked", account_id: accountId, device_key: jobId })),
       );
       expect(revoke).toHaveBeenCalledOnce();
       expect(channels.get("rime-account")?.posted).toEqual([{ type: "revoked" }]);
-      expect(getNotifications).toHaveBeenCalledTimes(queries);
+      expect(getNotifications.mock.calls.filter(([filter]) => filter?.tag === tag)).toHaveLength(
+        closed * 2,
+      );
       expect(close).toHaveBeenCalledTimes(closed);
     },
   );

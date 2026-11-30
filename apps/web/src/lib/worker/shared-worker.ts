@@ -403,7 +403,7 @@ export class SharedWorker {
     if (retiring.length === 0) return false;
     signal?.throwIfAborted();
     await Promise.all(
-      retiring.map((notice) => this.options.notifier.retire(notice).catch(() => {})),
+      retiring.map((notice) => this.options.notifier.retire(notice, { signal }).catch(() => {})),
     );
     const lookup = await this.jobNotices(tag, job, instance);
     signal?.throwIfAborted();
@@ -1134,6 +1134,7 @@ export class SharedWorker {
         attempt: delivery?.instance ?? instance,
         reason: replacement ? "replacement" : kind,
         temporary: kind === "general" && !replacement,
+        signal,
       }).then(async (shown) => {
         if (shown && delivery !== undefined)
           delivery.shown = kind === "general" ? "general" : "final";

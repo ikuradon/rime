@@ -37,6 +37,13 @@ interface RequestDetails {
   attempt?: string;
   reason?: NoticeReason;
   temporary?: boolean;
+  signal?: AbortSignal | undefined;
+}
+
+interface CloseOptions {
+  minimumAge?: boolean;
+  resume?: boolean;
+  signal?: AbortSignal | undefined;
 }
 
 type Displayed = Pick<Notification, "data" | "tag" | "close">;
@@ -110,11 +117,17 @@ export class NotificationCleanup {
   show = (
     notice: NoticeSpec,
     instance: string = crypto.randomUUID(),
-    { attempt = instance, reason = this.defaultReason(notice), temporary }: RequestDetails = {},
+    {
+      attempt = instance,
+      reason = this.defaultReason(notice),
+      temporary,
+      signal,
+    }: RequestDetails = {},
   ): Promise<void> => {
     if (temporary === true) void this.reserve(instance).catch(() => {});
     const tag = notice.options.tag ?? "";
     return this.inOrder(tag, () => {
+      signal?.throwIfAborted();
       const { title, options } = notice;
       const data: unknown = options.data;
       const display = {
@@ -335,34 +348,37 @@ export class NotificationCleanup {
   };
 
   async dismiss(notification: Displayed, resume = true): Promise<void> {
-    await this.retire(notification, true, resume);
+    await this.retire(notification, { minimumAge: true, resume });
   }
 
   /** A slot check may ask the OS to close early. The OS can refuse. */
-  async retire(notification: Displayed, minimumAge = false, resume = false): Promise<void> {
+  async retire(notification: Displayed, options: CloseOptions = {}): Promise<void> {
     const entry = notificationStamp(notification);
     if (entry === null) {
       // Legacy notifications have no identity to recheck.
       await this.inOrder(notification.tag, () => {
+        options.signal?.throwIfAborted();
         notification.close();
       });
       return;
     }
-    await this.closeInstance(notification.tag, entry.instance, { minimumAge, resume });
+    await this.closeInstance(notification.tag, entry.instance, options);
   }
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- close and its verification have different turn boundaries
   private async closeInstance(
     tag: string,
     instance: string,
-    { minimumAge, resume }: { minimumAge: boolean; resume: boolean },
+    { minimumAge = false, resume = false, signal }: CloseOptions,
   ): Promise<void> {
     const closed = await this.inOrder(tag, async () => {
+      signal?.throwIfAborted();
       this.hasIssued(tag);
       // An OS callback can settle after the list is captured. Keep the
       // in-flight IDs from the start of the lookup until we see them in it.
       const pending = new Set(this.issued.get(tag)?.keys());
       const notifications = await this.lookup(tag);
+      signal?.throwIfAborted();
       if (notifications === null) return false;
       const target = notifications.find(
         (notice) => notice.tag === tag && notificationStamp(notice)?.instance === instance,
@@ -407,9 +423,11 @@ export class NotificationCleanup {
   }
 
   async collect(): Promise<void> {
-    if (!this.scheduleCleanup && !(await this.storage.has(CACHE))) return;
+    const exists = await this.storage.has(CACHE);
+    if (!exists && !this.scheduleCleanup) return;
     const listed = await this.lookup();
     if (listed === null) return;
+    if (!exists && !listed.some((notice) => notificationStamp(notice)?.temporary === true)) return;
     const cache = await this.storage.open(CACHE);
     const pending = await cache.keys();
     const now = Date.now();
