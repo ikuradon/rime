@@ -84,12 +84,13 @@ export class ApprovalUnverified extends Error {
 /**
  * 仮記録（approve_session）の追記の結果が、まだ分からない（provisional の段階。P が分からない）。送る前に止めた
  * （not_written）とは言わない（L73）。`op` は provisional の段階のメモリの写し（保存が書けなくても、同じ照合を続けられる）。
- * `saved`: 保存にも、この操作の写しがある（「一覧を更新する」で続く）。
+ * `saved`: true は保存にこの操作の写しがあると確かめた（「一覧を更新する」で続く）。false は無いと確かめた。undefined は
+ * 保存を読めず分からない。true のときだけ、保存から再開できると案内する。
  */
 export class ProvisionalUnknown extends Error {
   constructor(
     readonly op: PendingApproval,
-    readonly saved: boolean,
+    readonly saved: boolean | undefined,
     readonly failure?: unknown,
   ) {
     super("provisional record outcome unknown");
@@ -146,13 +147,17 @@ export function withProvisional(
  * - resolved: X は sentHead の厳密な後続（sentHead.seq + 1、親が sentHead）にあり、もう解決した。P はその位置（由来 append）。
  * - unsent: head が sentHead のまま（位置と hash）。X は書かれていない。同じ条件つきの追記を送り直してよい（F3）。
  * - not_recorded: 厳密な後続は別の記録（チェックポイントを含む）。X は書かれておらず、もう書かれない。
- * - unknown: 確かめられない（後続を読めない・別のログ・内容が違う）。X は未解決でないので、この写しはもう付与しない。
+ * - unverified: sentHead の厳密な後続を、まだ確かめられない（head が sentHead に届いていない、後続の entry を読めない、
+ *   同じ位置で hash が違う）。X が未解決かどうかも分からないので、写しを消さず、書かずに未確認のまま残す
+ *   （読めるようになったら、同じ写しで照合し直す）。
+ * - unknown: 後続の X の内容が写しと違う。X は未解決でないので、この写しはもう付与しない（確かめられない）。
  */
 export type ProvisionalStatus =
   | { kind: "pending"; op: PendingApproval; matches: boolean }
   | { kind: "resolved"; op: PendingApproval }
   | { kind: "unsent" }
   | { kind: "not_recorded" }
+  | { kind: "unverified" }
   | { kind: "unknown" };
 
 export function provisionalStatus(
@@ -167,11 +172,12 @@ export function provisionalStatus(
       matches: sameProvisional(pending.record, op),
     };
   const sent = op.sentHead;
-  if (sent === undefined || snapshot.head.seq < sent.seq) return { kind: "unknown" };
+  if (sent === undefined) return { kind: "unknown" };
+  if (snapshot.head.seq < sent.seq) return { kind: "unverified" };
   if (snapshot.head.seq === sent.seq)
-    return snapshot.head.hash === sent.hash ? { kind: "unsent" } : { kind: "unknown" };
+    return snapshot.head.hash === sent.hash ? { kind: "unsent" } : { kind: "unverified" };
   const next = snapshot.successorOf?.(sent);
-  if (next === undefined) return { kind: "unknown" };
+  if (next === undefined) return { kind: "unverified" };
   if (
     next.kind === "record" &&
     next.record.kind === "approve_session" &&
@@ -313,6 +319,7 @@ function provisionalOutcome(
           : "unconfirmed",
       );
     case "unsent":
+    case "unverified":
       return keep("unconfirmed");
     case "resolved": {
       removeCopy(settings, op.operationId);

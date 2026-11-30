@@ -113,6 +113,16 @@ function storedCopy(
 }
 
 /**
+ * 保存に、この操作の写しがあると確かめたか（true）、無いと確かめたか（false）、保存を読めず分からないか（undefined）。
+ * 再開できると案内するのは、true のときだけ。
+ */
+function savedState(settings: ClientSettings, operationId: string): boolean | undefined {
+  const stored = storedCopy(settings, operationId);
+  if (stored === "unreadable") return undefined;
+  return stored !== undefined;
+}
+
+/**
  * X が未解決なスナップショットで、P の由来が無い写し（旧い写し）の P を、ログの未解決の仮記録から検証する（R1 の P の由来）。
  * client・内容・位置のどれかが違えば undefined（証明できない）。
  */
@@ -328,7 +338,8 @@ async function resendCancel(
  * provisional の段階（F3、R1 の「P が分からない段階」）。最新のログで、X の仮記録が未解決なら P（由来 log）を持つ
  * http の写しを返す。head が sentHead のままなら、同じ条件つきの追記を同じ head に送り直す。どちらでもなければ、
  * sentHead の厳密な後続を読む: X なら解決済みの結果（R1(b) と確定の判定）、別の記録なら `ApprovalNotRecorded`、
- * 読めなければ `ApprovalUnconfirmed`。ログを読めない・送り直しの結果も分からないときは `ProvisionalUnknown`（写しは残す）。
+ * X の内容が写しと違えば `ApprovalUnconfirmed`。ログを読めない・後続をまだ確かめられない（古い head・後続の欠落・
+ * 同じ位置の別の hash）・送り直しの結果も分からないときは `ProvisionalUnknown`（写しは残し、書かない）。
  */
 async function settleProvisional(
   settings: ClientSettings,
@@ -336,7 +347,7 @@ async function settleProvisional(
 ): Promise<PendingApproval> {
   const record = provisionalRecord(start);
   const pending = (failure?: unknown): ProvisionalUnknown =>
-    new ProvisionalUnknown(start, storedCopy(settings, start.operationId) !== undefined, failure);
+    new ProvisionalUnknown(start, savedState(settings, start.operationId), failure);
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < 4; attempt += 1) {
     let snapshot: PermissionSnapshot;
@@ -363,6 +374,9 @@ async function settleProvisional(
       case "unknown":
         removeCopy(settings, start.operationId);
         throw new ApprovalUnconfirmed(start.operationId);
+      case "unverified":
+        // sentHead の厳密な後続を確かめられない: 書かず、写しを残して未確認のまま（読めるようになったら照合し直す）。
+        throw pending();
       case "unsent": {
         const next = await resendProvisional(settings, snapshot, start, record);
         if (next !== "reread") return next;
@@ -395,7 +409,7 @@ async function resendProvisional(
     return next;
   }
   if (reply.result === "behind" || reply.result === "tag_taken") return "reread";
-  throw new ProvisionalUnknown(start, storedCopy(settings, start.operationId) !== undefined, reply);
+  throw new ProvisionalUnknown(start, savedState(settings, start.operationId), reply);
 }
 
 /**

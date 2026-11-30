@@ -27,6 +27,7 @@
     NEWER_COPY,
     NOT_RECORDED,
     RESIDUE,
+    savedNote,
     STOPPED,
     STORAGE_UNREADABLE,
     UNKNOWN_OUTCOME,
@@ -120,6 +121,8 @@
     reason?: CancelReason;
     residue?: boolean;
     detail?: string;
+    /** 保存に写しが無い・分からない（`savedNote`）。このページのメモリの写しだけで続ける。 */
+    note?: string;
   };
   const narrowings = new SvelteMap<string, NarrowingEntry>();
   /**
@@ -243,7 +246,7 @@
       if (earlier.has(op.operationId)) continue;
       const known = narrowings.get(op.client);
       if (known === undefined || known.narrowedAt !== narrowedAt)
-        narrowings.set(op.client, {
+        setNarrowing(op.client, {
           phase:
             op.stage === "cancel"
               ? op.cancelReason === "expired"
@@ -257,6 +260,22 @@
       else if (known.op === undefined) narrowings.set(op.client, { ...known, op });
     }
     return true;
+  }
+
+  /**
+   * アプリの縮小の様子を差し替える。前の操作がまだ続けられる（メモリにしか写しが無いこともある）なら、差し替える前に
+   * 操作ごとに退けて（`earlier`）、照合と取り消しを続ける。自分のタブで次の操作を始めるときも、別のタブの操作を保存から
+   * 復元するときも、同じ処理を使う。
+   */
+  function setNarrowing(client: string, entry: NarrowingEntry): void {
+    const previous = narrowings.get(client);
+    if (
+      previous?.op !== undefined &&
+      SAVED_PHASES.has(previous.phase) &&
+      previous.op.operationId !== entry.op?.operationId
+    )
+      earlier.set(previous.op.operationId, { ...previous, client });
+    narrowings.set(client, entry);
   }
 
   /**
@@ -324,8 +343,9 @@
       phase = await reapprovalOutcome(current, entry.op);
     if (failure instanceof CancelPending || failure instanceof ProvisionalUnknown) op = failure.op;
     if (phase === undefined) return undefined;
+    const { note: _note, ...rest } = entry;
     return {
-      ...entry,
+      ...rest,
       ...(op === undefined ? {} : { op }),
       ...failureDetail(failure, entry.residue),
       phase,
@@ -336,10 +356,13 @@
   function failureDetail(
     failure: unknown,
     residue = false,
-  ): { reason?: CancelReason; residue?: boolean; detail?: string } {
+  ): { reason?: CancelReason; residue?: boolean; detail?: string; note?: string } {
     if (failure instanceof CancelPending)
       return { reason: failure.reason, residue: residue || failure.residue };
     if (failure === null || failure === undefined) return { residue };
+    // 保存に写しが無い・分からない仮記録は、一覧の更新で続くとは言わない（今続ける手段を出す）。
+    if (failure instanceof ProvisionalUnknown && failure.saved !== true)
+      return { residue, detail: describeError(failure), note: savedNote(failure.saved) };
     return { residue, detail: describeError(failure) };
   }
 
@@ -409,10 +432,7 @@
       if (!SAVED_PHASES.has(entry.phase)) earlier.delete(operationId);
     if (narrows !== undefined) {
       // 同じアプリの前の操作がまだ続けられるなら、操作ごとに退けて、照合と取り消しを続ける（上書きしない）。
-      const previous = narrowings.get(narrows);
-      if (previous?.op !== undefined && SAVED_PHASES.has(previous.phase))
-        earlier.set(previous.op.operationId, { ...previous, client: narrows });
-      narrowings.set(narrows, { phase: "narrowing" });
+      setNarrowing(narrows, { phase: "narrowing" });
     }
     ending = logout;
     // 確認（切断）は押した時点で使い終わる。失敗したら、一覧の再試行から操作し直す。
@@ -460,6 +480,14 @@
     } else if (approval !== undefined) {
       editing = undefined;
       error = approval;
+      // 単段の操作で、保存に写しが無い・分からない仮記録: このページのメモリの写しを操作ごとに持ち、今続けられるようにする。
+      if (cause instanceof ProvisionalUnknown && cause.saved !== true)
+        earlier.set(cause.op.operationId, {
+          client: cause.op.client,
+          phase: "unconfirmed",
+          op: cause.op,
+          ...failureDetail(cause),
+        });
     } else if (failureCode(cause) === "conflict") {
       editing = undefined;
       error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
@@ -646,6 +674,9 @@
         {#if entry?.residue === true && phase !== "stopped" && phase !== "reapproved"}
           <p class="warning" role="alert" data-testid="residue">{RESIDUE}</p>
         {/if}
+        {#if entry?.note !== undefined && (phase === "paused" || phase === "unconfirmed")}
+          <p class="warning" role="status" data-testid="unsaved">{entry.note}</p>
+        {/if}
         {#if phase === "paused" || phase === "unconfirmed"}
           <div class="actions">
             <button type="button" disabled={busy} onclick={resumeReapproval}>
@@ -669,9 +700,57 @@
     {#each narrowingsWithoutRow as [client] (client)}
       {@render narrowingNotice(client, true)}
     {/each}
+    {#snippet singleNotice(client: string, entry: NarrowingEntry)}
+      <!-- 単段の操作（kind の ON・block の解除・広げる編集）の、このページのメモリにしかない写し。取り消しは書いていない。 -->
+      {@const phase = entry.phase}
+      <div data-testid="earlier-narrowing" data-phase={phase} data-client={client}>
+        {#if phase === "paused" || phase === "unconfirmed"}
+          <p class="warning" role="status">
+            {short(client)} この操作は、まだ確定していません{entry.detail
+              ? `（${entry.detail}）`
+              : ""}。{entry.note ?? ""}
+          </p>
+          <div class="actions">
+            <button type="button" disabled={busy} onclick={resumeReapproval}>
+              この操作を続ける
+            </button>
+          </div>
+        {:else if phase === "cancelling" || phase === "expired"}
+          <p class="warning" role="status">
+            {short(client)}
+            {cancelText(entry.reason ?? (phase === "expired" ? "expired" : "conflict"))}
+          </p>
+          <div class="actions">
+            <button type="button" disabled={busy} onclick={resumeReapproval}>
+              取り消しを続ける
+            </button>
+          </div>
+        {:else if phase === "reapproved"}
+          <p class="success" role="status">{short(client)} この操作は確定しました。</p>
+        {:else if phase === "stopped"}
+          <p class="warning" role="status">
+            {short(client)}
+            {STOPPED}{shared ? "" : LEGACY_IN_FLIGHT}
+          </p>
+        {:else if phase === "not_recorded"}
+          <p class="warning" role="status">{short(client)} {NOT_RECORDED}</p>
+        {:else if phase === "newer"}
+          <p class="warning" role="status">{short(client)} {NEWER_COPY}</p>
+        {:else}
+          <p class="warning" role="status">{short(client)} {UNKNOWN_OUTCOME}</p>
+        {/if}
+        {#if entry.residue === true && phase !== "stopped" && phase !== "reapproved"}
+          <p class="warning" role="status" data-testid="residue">{RESIDUE}</p>
+        {/if}
+      </div>
+    {/snippet}
     {#each earlier as [operationId, entry] (operationId)}
-      <!-- 同じアプリの次の操作で退けた、前の操作（操作ごと。まだ続けられる）。 -->
-      {@render narrowingNotice(entry.client, true, entry, "earlier-narrowing")}
+      <!-- 同じアプリの次の操作で退けた、前の操作（操作ごと。まだ続けられる）。単段の操作のメモリの写しも、ここに出す。 -->
+      {#if entry.narrowedAt === undefined}
+        {@render singleNotice(entry.client, entry)}
+      {:else}
+        {@render narrowingNotice(entry.client, true, entry, "earlier-narrowing")}
+      {/if}
     {/each}
     {#each stoppedWithoutRow as [client, message] (client)}
       <p class="error" role="alert">{short(client)} {message}</p>

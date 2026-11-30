@@ -49,11 +49,29 @@ export const REVOKE_UNKNOWN =
 export const REVOKE_NOT_RECORDED =
   "取り消しは記録されていません（この操作では許可を変えていません）。一覧を確かめてから、もう一度操作してください。";
 
-/** 仮記録の追記の結果が、まだ分からない（provisional）。保存できていれば、一覧の更新で続ける。 */
-function provisionalText(saved: boolean): string {
-  return saved
-    ? "この操作は、まだ確定していません（承認の記録を確かめられません）。「一覧を更新する」で続けます。"
-    : "この操作は、まだ確定していません（承認の記録を確かめられません）。この端末に保存できなかったため、閉じると続けられません。今の許可は一覧で確かめてください。";
+/** 保存に写しが無いと確かめた操作（このページのメモリの写しだけ）。 */
+export const UNSAVED = "この端末に保存できなかったため、ページを閉じると続けられません。";
+
+/** 保存を読めず、写しがあるか分からない操作。 */
+export const SAVE_UNKNOWN =
+  "この端末の保存を確かめられないため、ページを閉じると続けられないことがあります。";
+
+/** 今続ける手段（このページのメモリの写しで続ける）。 */
+export const CONTINUE_NOW = "このページの「この操作を続ける」で、今続けられます。";
+
+/** 保存の状況の文（保存したと確かめたときは無し）。 */
+export function savedNote(saved: boolean | undefined): string {
+  if (saved === true) return "";
+  return `${saved === false ? UNSAVED : SAVE_UNKNOWN}${CONTINUE_NOW}`;
+}
+
+/**
+ * 仮記録の追記の結果が、まだ分からない（provisional）。保存したと確かめたときだけ、一覧の更新で続けると言う。
+ * 保存していない・分からないときは、そう言い、閉じると続けられないことと、今続ける手段を出す。
+ */
+function provisionalText(saved: boolean | undefined): string {
+  const head = "この操作は、まだ確定していません（承認の記録を確かめられません）。";
+  return saved === true ? `${head}「一覧を更新する」で続けます。` : `${head}${savedNote(saved)}`;
 }
 
 const CANCEL_TEXT: Record<CancelReason, string> = {

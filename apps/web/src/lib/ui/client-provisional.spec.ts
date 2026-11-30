@@ -20,6 +20,7 @@ import {
   ApprovalUnconfirmed,
   approveClient,
   CancelPending,
+  ProvisionalUnknown,
   reapprovalOutcome,
   resumeApprovals,
   type ClientSettings,
@@ -409,8 +410,13 @@ test("provisional: X at the strict successor, already resolved, is judged by R1(
   await expect(continueApproval(tab, copy.op)).rejects.toBeInstanceOf(ApprovalUnconfirmed);
 });
 
-test("provisional: an unreadable successor, a different hash at sentHead and a different content are unconfirmed, never rewritten", async () => {
-  const cases: ["lost" | "drop", (log: ChainLog, op: PendingApproval) => PendingApproval][] = [
+test("provisional: an unreadable successor or a different hash keeps the copy unconfirmed; a different content is unconfirmed and removed; nothing is rewritten", async () => {
+  // 差し戻し 1（t229-2）: sentHead の厳密な後続を確かめられない場面は、写しを残す（ProvisionalUnknown）。
+  const cases: [
+    "lost" | "drop",
+    (log: ChainLog, op: PendingApproval) => PendingApproval,
+    "kept" | "removed",
+  ][] = [
     // 後続を読めない（チェックポイントより前で消えた、親を持たない entry）。
     [
       "lost",
@@ -419,9 +425,10 @@ test("provisional: an unreadable successor, a different hash at sentHead and a d
         log.unreadable.add(11);
         return op;
       },
+      "kept",
     ],
     // head は同じ位置だが、hash が違う（別のログ）。
-    ["drop", (_, op) => ({ ...op, sentHead: { seq: 10, hash: hashOf(10, "x") } })],
+    ["drop", (_, op) => ({ ...op, sentHead: { seq: 10, hash: hashOf(10, "x") } }), "kept"],
     // head は進み、sentHead の位置の hash が違う（親が一致しない）。
     [
       "drop",
@@ -429,27 +436,38 @@ test("provisional: an unreadable successor, a different hash at sentHead and a d
         log.elsewhere({ kind: "cancel_session", operationId: "z".repeat(32) });
         return { ...op, sentHead: { seq: 10, hash: hashOf(10, "x") } };
       },
+      "kept",
     ],
-    // 後続の X の内容が写しと違う。
+    // 後続の X の内容が写しと違う（X は未解決でなく、この写しはもう付与しない）。
     [
       "lost",
       (log, op) => {
         log.elsewhere({ kind: "cancel_session", operationId: op.operationId });
         return { ...op, expectedGeneration: 9 };
       },
+      "removed",
     ],
   ];
-  for (const [fault, change] of cases) {
+  for (const [fault, change, copy] of cases) {
     stubStorage();
     const log = new ChainLog();
     const { api, starts } = fakeApi();
     const settings = settingsWith(log, api);
     const { op } = await provisionalCopy(log, settings, fault);
-    const copy = change(log, op);
+    const changed = change(log, op);
     // 保存の写しも同じ形にする（保存とメモリの同じ段階の写しは、保存のほうの値を使う）。
-    writeCopy(settings, copy);
+    writeCopy(settings, changed);
     const before = log.landed.length;
-    await expect(continueApproval(settings, copy)).rejects.toBeInstanceOf(ApprovalUnconfirmed);
+    const failure = await continueApproval(settings, changed).catch((cause: unknown) => cause);
+    const outcome =
+      failure instanceof ApprovalUnconfirmed
+        ? "unconfirmed"
+        : failure instanceof ProvisionalUnknown && failure.saved === true
+          ? "pending"
+          : "other";
+    expect({ outcome, copies: loadPending(settings).length }).toEqual(
+      copy === "kept" ? { outcome: "pending", copies: 1 } : { outcome: "unconfirmed", copies: 0 },
+    );
     expect(log.landed).toHaveLength(before);
     expect(starts).toEqual([]);
   }
