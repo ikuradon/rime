@@ -49,6 +49,14 @@ export async function finishConnect(
   }, kind);
 }
 
+/** 作り物の保存した結果の照会（`list`・`check`）の回数。 */
+export function outboundChecks(page: Page): Promise<number> {
+  return page.evaluate(() => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => number>;
+    return hooks["outboundChecks"]?.() ?? 0;
+  });
+}
+
 /** 作り物の接続の送信を始めた回数。 */
 export function connectCalls(page: Page): Promise<number> {
   return page.evaluate(() => {

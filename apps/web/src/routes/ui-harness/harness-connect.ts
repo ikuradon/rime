@@ -50,9 +50,12 @@ function outcome(kind: HarnessConnectResult): OutboundStatus {
 
 export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
   let calls = 0;
+  // 保存した結果の照会（`list`・`check`）の回数。本物の `check` は、未確定の予約を送り直すことがある（F4）。
+  let checks = 0;
   const waiting: ((kind: HarnessConnectResult) => void)[] = [];
   const hooks = harnessHooks();
   hooks["connectCalls"] = () => calls;
+  hooks["outboundChecks"] = () => checks;
   hooks["finishConnect"] = (kind: HarnessConnectResult) => {
     for (const finish of waiting.splice(0)) finish(kind);
   };
@@ -63,8 +66,14 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
     });
   };
   const outbound: OutboundPort = {
-    list: () => Promise.resolve(Object.keys(load())),
-    check: (client) => Promise.resolve(load()[client] ?? { kind: "missing" }),
+    list: () => {
+      checks += 1;
+      return Promise.resolve(Object.keys(load()));
+    },
+    check: (client) => {
+      checks += 1;
+      return Promise.resolve(load()[client] ?? { kind: "missing" });
+    },
     // 期限の後の接続一覧の照会は、この試験では使わない（照会できないとして扱う）。
     // oxlint-disable-next-line unicorn/no-useless-undefined -- 照会の結果が無いことを返す
     review: () => Promise.resolve(undefined),
