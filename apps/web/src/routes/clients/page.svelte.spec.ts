@@ -1669,3 +1669,70 @@ test("t229-2-3: an unsaved two-step provisional note names no button the notice 
   expect(note.textContent).toContain(UNSAVED_TEXT);
   expect(missingButtons(note.textContent, screen.getByTestId("narrowing"))).toEqual([]);
 });
+
+// ───── 差し戻し 3（t229-3）: 取り消しが未確認の段階へ進んでも、保存の状況の注意を出し続ける（L73） ─────
+
+const CLOSE_WARNING = /ページを閉じると続けられない/u;
+
+test("t229-3-1: a single-step unsaved provisional record that moves on to an unconfirmed cancel keeps the note that closing the page may lose it, until the stop is verified", async () => {
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([row(true)]);
+  mocks.approveClient.mockRejectedValueOnce(new ProvisionalUnknown(provisionalCopy, false));
+  // 自動の再開: ログは読めるようになり、開始の要求は conflict。取り消しも写しの保存も、まだ書けない。
+  const cancel: PendingApproval = { ...provisionalCopy, stage: "cancel", cancelReason: "conflict" };
+  mocks.continueApproval.mockRejectedValue(new CancelPending(cancel, "conflict", false));
+  mocks.reapprovalOutcome.mockImplementation((_settings, _op, cause) =>
+    Promise.resolve(outcomeOf(cause)),
+  );
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "ブロックを解除する" }));
+  await user.click(screen.getByRole("button", { name: "解除して承認する" }));
+  await waitFor(() => {
+    expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("cancelling");
+  });
+  const notice = screen.getByTestId("earlier-narrowing");
+  expect(within(notice).getByRole("button", { name: "取り消しを続ける" })).toBeTruthy();
+  expect(notice.textContent).toMatch(CLOSE_WARNING);
+  // 取り消しをログで確かめて止まった: 結果が決まったので、注意は消える。
+  mocks.continueApproval.mockRejectedValue(new ApprovalStopped(cancel.operationId));
+  await user.click(within(notice).getByRole("button", { name: "取り消しを続ける" }));
+  await waitFor(() => {
+    expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("stopped");
+  });
+  expect(screen.getByTestId("earlier-narrowing").textContent).not.toMatch(CLOSE_WARNING);
+});
+
+test("t229-3-2: a two-step unsaved provisional re-approval that moves on to an unconfirmed cancel keeps the note, too", async () => {
+  protocol.value = 2;
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([wideRow]);
+  const memory: PendingApproval = {
+    ...provisionalCopy,
+    shown: { permissions: { signKinds: [], crypto: [] }, connectionSeq: 0, narrowedAt },
+  };
+  mocks.revokeRange.mockRejectedValueOnce(
+    new NarrowedOnly(
+      new ProvisionalUnknown(memory, false),
+      client,
+      narrowedAt,
+      "unconfirmed",
+      memory,
+    ),
+  );
+  const cancel: PendingApproval = { ...memory, stage: "cancel", cancelReason: "conflict" };
+  mocks.continueApproval.mockRejectedValue(new CancelPending(cancel, "conflict", false));
+  mocks.reapprovalOutcome.mockImplementation((_settings, _op, cause) =>
+    Promise.resolve(outcomeOf(cause)),
+  );
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  await waitFor(() => {
+    expect(phase()).toBe("cancelling");
+  });
+  expect(
+    within(screen.getByTestId("narrowing")).getByRole("button", { name: "取り消しを続ける" }),
+  ).toBeTruthy();
+  expect(narrowingText()).toMatch(CLOSE_WARNING);
+});
