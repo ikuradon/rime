@@ -38,7 +38,7 @@ export async function harnessCall(page: Page, name: "revoke" | "recordDiagnostic
 /** 作り物の接続の送信を終える（`harness-connect.ts`）。 */
 export async function finishConnect(
   page: Page,
-  kind: "completed" | "released" | "needs_input" | "unknown",
+  kind: "completed" | "released" | "needs_input" | "unknown" | "checking",
 ): Promise<void> {
   await page.evaluate((value) => {
     const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<
@@ -47,6 +47,17 @@ export async function finishConnect(
     >;
     hooks["finishConnect"]?.(value);
   }, kind);
+}
+
+/** 作り物の接続の仕掛け（引数なし）を呼ぶ。 */
+export async function connectHook(
+  page: Page,
+  name: "holdList" | "releaseList" | "expireOutbound",
+): Promise<void> {
+  await page.evaluate((hook) => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => void>;
+    hooks[hook]?.();
+  }, name);
 }
 
 /** 作り物の保存した結果の照会（`list`・`check`）の回数。 */

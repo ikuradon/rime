@@ -16,7 +16,12 @@ export interface HarnessConnectConfig {
   shared?: boolean;
 }
 
-export type HarnessConnectResult = "completed" | "released" | "needs_input" | "unknown";
+export type HarnessConnectResult =
+  | "completed"
+  | "released"
+  | "needs_input"
+  | "unknown"
+  | "checking";
 
 const STORE = "rimeUiHarnessOutbound";
 export const HARNESS_BUNKER_SECRET = "harness-bunker-secret";
@@ -48,19 +53,46 @@ function outcome(kind: HarnessConnectResult): OutboundStatus {
   return { kind, deadline };
 }
 
-/** 保存した結果の照会と版 2 の接続。`held` は送信を試験が終えるまで保つ。照会のたびに `counted` を呼ぶ。 */
-function fakeOutbound(
-  held: () => Promise<HarnessConnectResult>,
-  counted: () => void,
-): OutboundPort {
+/** 期限を過ぎた未確定の結果は `unknown`（本物の署名器の `status` と同じ分け方。`outbound-results.ts`）。 */
+function current(status: OutboundStatus): OutboundStatus {
+  const pending =
+    status.kind === "checking" || status.kind === "needs_input" || status.kind === "busy";
+  if (!pending || !("deadline" in status)) return status;
+  return Math.floor(Date.now() / 1000) >= status.deadline
+    ? { kind: "unknown", deadline: status.deadline }
+    : status;
+}
+
+/** 保存した結果の期限を過ぎたことにする（試験の時間を進める代わり）。 */
+function expireAll(): void {
+  const past = Math.floor(Date.now() / 1000) - 1;
+  const stored = load();
+  for (const [client, status] of Object.entries(stored))
+    if ("deadline" in status) stored[client] = { ...status, deadline: past };
+  sessionStorage.setItem(STORE, JSON.stringify(stored));
+}
+
+interface FakeOutboundOptions {
+  /** 送信を試験が終えるまで保つ。 */
+  held: () => Promise<HarnessConnectResult>;
+  /** 照会のたびに呼ぶ。 */
+  counted: () => void;
+  /** `list` の答えを、試験が離すまで保つ。 */
+  gate: () => Promise<void>;
+}
+
+/** 保存した結果の照会と版 2 の接続。 */
+function fakeOutbound({ held, counted, gate }: FakeOutboundOptions): OutboundPort {
   return {
-    list: () => {
+    list: async () => {
       counted();
-      return Promise.resolve(Object.keys(load()));
+      await gate();
+      return Object.keys(load());
     },
     check: (client) => {
       counted();
-      return Promise.resolve(load()[client] ?? { kind: "missing" });
+      const status = load()[client];
+      return Promise.resolve(status === undefined ? { kind: "missing" } : current(status));
     },
     // 期限の後の接続一覧の照会は、この試験では使わない（照会できないとして扱う）。
     // oxlint-disable-next-line unicorn/no-useless-undefined -- 照会の結果が無いことを返す
@@ -72,6 +104,19 @@ function fakeOutbound(
       return result;
     },
   };
+}
+
+/** `list` を保つ仕掛け（差し戻し 2 の F6: 一覧の読み取りを待つ間にシートを閉じる）。返した関数を `list` が待つ。 */
+function listGate(hooks: Record<string, unknown>): () => Promise<void> {
+  let gate: PromiseWithResolvers<void> | undefined;
+  hooks["holdList"] = () => {
+    gate = Promise.withResolvers<void>();
+  };
+  hooks["releaseList"] = () => {
+    gate?.resolve();
+    gate = undefined;
+  };
+  return () => gate?.promise ?? Promise.resolve();
 }
 
 export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
@@ -91,8 +136,13 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
       waiting.push(resolve);
     });
   };
-  const outbound = fakeOutbound(held, () => {
-    checks += 1;
+  hooks["expireOutbound"] = expireAll;
+  const outbound = fakeOutbound({
+    held,
+    counted: () => {
+      checks += 1;
+    },
+    gate: listGate(hooks),
   });
   const signer: ConnectSigner = {
     createBunkerUri: () =>
