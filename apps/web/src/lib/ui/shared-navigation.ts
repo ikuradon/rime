@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- the watcher, its R1d diagnostics and the sheet hold (held/recheck, docs/ui-sheets.md 3.4) share one lifetime
 import type { JobOutcome } from "@rime/api-types";
 import { Jobs } from "../signer/jobs.ts";
 import { current } from "../signer/ledger.ts";
