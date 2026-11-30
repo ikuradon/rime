@@ -112,6 +112,18 @@ async function widened(server: DeviceServer, protocol: 1 | 2) {
   return { settings, client, row: await rowOf(settings, client) };
 }
 
+function single(error: unknown): SingleUnsettled {
+  if (!(error instanceof SingleUnsettled))
+    throw new TypeError(`expected SingleUnsettled, got ${String(error)}`);
+  return error;
+}
+
+function cancelPending(error: unknown): CancelPending {
+  if (!(error instanceof CancelPending))
+    throw new TypeError(`expected CancelPending, got ${String(error)}`);
+  return error;
+}
+
 function narrowedOnly(error: unknown): NarrowedOnly {
   if (!(error instanceof NarrowedOnly))
     throw new TypeError(`expected NarrowedOnly, got ${String(error)}`);
@@ -755,7 +767,7 @@ test.skipIf(!available)(
       expect(failure).toBeInstanceOf(CancelPending);
       // main: saved は分からない（undefined）まま。画面は「一覧を更新する」で取り消しを続けると言うが、続かない。
       expect(failure).toMatchObject({ saved: false, residue: false, op: { stage: "cancel" } });
-      const memory = (failure as CancelPending).op;
+      const memory = cancelPending(failure).op;
       expect(starts).toHaveLength(1);
       expect(storage.size).toBe(0);
       expect(await pendingApprovals(settings)).toEqual([memory.operationId]);
@@ -795,7 +807,7 @@ test.skipIf(!available)(
       // main: ApiFailure（network）のまま。手元の操作は画面に渡らず、X はログに未解決で残る。
       expect(failure).toBeInstanceOf(SingleUnsettled);
       expect(failure).toMatchObject({ client, saved: false, op: { stage: "http" } });
-      const memory = (failure as InstanceType<typeof SingleUnsettled>).op;
+      const memory = single(failure).op;
       expect(storage.size).toBe(0);
       expect(await pendingApprovals(settings)).toEqual([memory.operationId]);
       offline = false;

@@ -24,8 +24,9 @@ export const STOPPED = "この操作は止まりました（この操作で許�
 export const UNKNOWN_OUTCOME =
   "この操作の結果を確かめられません。今の許可は一覧で確かめてください。";
 
+/** この読み手の知らない新しい版の写し（新しい版のページが保存した。始めたのは、この版のページかもしれない）。 */
 export const NEWER_COPY =
-  "この操作は新しい版のページで始めたものです。新しい版のページで続けてください。";
+  "これは、新しい版のページが保存した操作です。新しい版のページで続けてください。";
 
 export const RESIDUE =
   "この端末に古い操作が残っているかもしれません。閉じると取り消しを引き継げません。";
@@ -55,6 +56,15 @@ export const UNSAVED = "この端末に保存できなかったため、ペー�
 /** 保存を読めず、写しがあるか分からない操作。 */
 export const SAVE_UNKNOWN =
   "この端末の保存を確かめられないため、ページを閉じると続けられないことがあります。";
+
+/** 保存に写しがあると確かめた単段の操作（保存からの再開＝「一覧を更新する」で続く。PR-3）。 */
+export const SAVED = "この端末に保存したので、ページを閉じても「一覧を更新する」で続けられます。";
+
+/**
+ * 後続を、この端末のログで確かめられないまま残った provisional の写し（PR-3）。片付けは写しを消すだけで、ログに書かない。
+ */
+export const STUCK =
+  "この端末のログでは、この操作の記録をこれ以上確かめられないかもしれません。片付けても、許可は変わりません。";
 
 /**
  * 保存の状況の文（保存したと確かめたときは無し）。保存の状況だけを言い、続けるボタンの名前は言わない（ボタンは
@@ -89,11 +99,18 @@ export function cancelText(reason: CancelReason): string {
 
 /**
  * 単段の操作（kind の ON・block の解除・広げる編集）の失敗のうち、この流れが決める文。ほかの失敗は undefined
- * （呼び出し元が従来どおり出す）。cancel の段階では、続ける手段（一覧の更新で取り消しを続ける）を添える。
+ * （呼び出し元が従来どおり出す）。cancel の段階で、一覧の更新（保存からの再開）で取り消しを続けると言うのは、保存に
+ * cancel の写しがあると確かめたときだけ（PR-3。画面は、続けられる単段の操作を操作ごとの通知で出す）。
  */
 export function approvalFailureText(cause: unknown, legacy: boolean): string | undefined {
   if (cause instanceof CancelPending)
-    return `${cancelText(cause.reason)}「一覧を更新する」で取り消しを続けます。${cause.residue ? RESIDUE : ""}`;
+    return `${cancelText(cause.reason)}${
+      cause.residue
+        ? RESIDUE
+        : cause.saved === true
+          ? "「一覧を更新する」で取り消しを続けます。"
+          : savedNote(cause.saved)
+    }`;
   if (cause instanceof ApprovalStopped) return legacy ? `${STOPPED}${LEGACY_IN_FLIGHT}` : STOPPED;
   if (cause instanceof ApprovalUnconfirmed) return UNKNOWN_OUTCOME;
   if (cause instanceof ProvisionalUnknown) return provisionalText(cause.saved);

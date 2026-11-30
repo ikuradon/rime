@@ -55,6 +55,8 @@ export class ApprovalStopped extends ApiFailure {
 /**
  * cancel の段階で、取り消しの確定をまだ確かめていない（R4・R5）。`op` は cancel の段階のメモリの写し（保存が書けなくても
  * 取り消しを続けられる）。`residue`: 保存の上書きも削除もできず、古い写しが残り得る。
+ * `saved`（PR-3）: true は保存に cancel の写しがあると確かめた（保存からの再開＝「一覧を更新する」で取り消しが続く）。
+ * false は無いと確かめた（このページのメモリの写しだけ）。undefined は保存を読めず分からない。
  */
 export class CancelPending extends Error {
   constructor(
@@ -62,6 +64,7 @@ export class CancelPending extends Error {
     readonly reason: CancelReason,
     readonly residue: boolean,
     readonly failure?: unknown,
+    readonly saved?: boolean | undefined,
   ) {
     super("cancel not yet confirmed");
   }
@@ -86,12 +89,16 @@ export class ApprovalUnverified extends Error {
  * （not_written）とは言わない（L73）。`op` は provisional の段階のメモリの写し（保存が書けなくても、同じ照合を続けられる）。
  * `saved`: true は保存にこの操作の写しがあると確かめた（「一覧を更新する」で続く）。false は無いと確かめた。undefined は
  * 保存を読めず分からない。true のときだけ、保存から再開できると案内する。
+ * `stuck`（PR-3）: 検証済みの head は sentHead より先にあるが、その厳密な後続を、この端末のログで読めない（親を持たない
+ * entry、前のチェックポイントより前で消えた entry）。このときだけ、利用者が明示的に写しを片付けられる
+ * （`discardUnverifiable`。権限ログには書かない）。
  */
 export class ProvisionalUnknown extends Error {
   constructor(
     readonly op: PendingApproval,
     readonly saved: boolean | undefined,
     readonly failure?: unknown,
+    readonly stuck = false,
   ) {
     super("provisional record outcome unknown");
   }

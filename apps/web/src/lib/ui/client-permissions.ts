@@ -11,9 +11,20 @@ import {
   type ClientSettings,
 } from "./client-settings.ts";
 import type { PendingApproval } from "./client-pending.ts";
-import { approveClient, reapprovalOutcome, type ClientRow } from "./clients.ts";
+import {
+  approveClient,
+  copySaved,
+  reapprovalOutcome,
+  type ClientRow,
+  type ShownRow,
+} from "./clients.ts";
 import {
   ApprovalBasisStale,
+  ApprovalNewer,
+  ApprovalNotRecorded,
+  ApprovalStopped,
+  ApprovalUnconfirmed,
+  ApprovalUnverified,
   CancelPending,
   ProvisionalUnknown,
   RESUMABLE,
@@ -65,6 +76,75 @@ export class NarrowedOnly extends Error {
   get pending(): boolean {
     return RESUMABLE.has(this.state);
   }
+}
+
+/**
+ * 単段の操作（kind の ON・block の解除・広げる編集）で、仮記録を書いたあと（手元の操作がある）、この操作の中では確定と
+ * 確かめられなかった（PR-3）。結果の種類（取り消しの途中・未確定の provisional・停止・確かめられない、など）の失敗は
+ * 包まず、そのまま投げる（`CancelPending`・`ProvisionalUnknown` は自分のメモリの写しと保存の状況を持つ）。これは、
+ * それ以外の失敗（開始の要求・確定の結果が分からない、など）のときだけ。
+ * `state` は、この操作について検証できたこと（`reapprovalOutcome`）。`op` は手元の操作（画面は、保存が書けなくても、
+ * この写しで続ける）。`saved` は、保存にこの写しがあると確かめたか（`copySaved`。true のときだけ、一覧の更新で続くと言う）。
+ */
+export class SingleUnsettled extends Error {
+  constructor(
+    readonly reason: unknown,
+    readonly client: string,
+    readonly state: Exclude<ReapprovalState, "reapproved">,
+    readonly op: PendingApproval,
+    readonly saved: boolean | undefined,
+  ) {
+    super("single-step approval not settled");
+  }
+}
+
+/** 承認の流れが結果として決めた失敗（画面は、その文をそのまま出す）。手元の写しを画面に渡し直さない。 */
+function settledFailure(error: unknown): boolean {
+  return (
+    error instanceof CancelPending ||
+    error instanceof ProvisionalUnknown ||
+    error instanceof ApprovalStopped ||
+    error instanceof ApprovalUnconfirmed ||
+    error instanceof ApprovalNotRecorded ||
+    error instanceof ApprovalNewer ||
+    error instanceof ApprovalUnverified ||
+    error instanceof ApprovalBasisStale
+  );
+}
+
+/**
+ * 単段の操作の承認（PR-3）。仮記録を書いた手元の操作を受け取り、承認の流れが結果を決めずに失敗したら、手元の操作で
+ * この操作の結果を確かめて（保存の有無は根拠にしない、M2a）、`SingleUnsettled` にする。確定を確かめたら成功。
+ * 規則（R1〜R5）は承認の共通の流れのままで、ここでは手元の写しを画面に渡すだけ。
+ */
+async function approveSingle(
+  settings: ClientSettings,
+  client: string,
+  start: (recorded: (op: PendingApproval) => void) => Promise<unknown>,
+): Promise<void> {
+  let op: PendingApproval | undefined;
+  try {
+    await start((recorded) => {
+      op = recorded;
+    });
+  } catch (error) {
+    if (op === undefined || settledFailure(error)) throw error;
+    const state = await reapprovalOutcome(settings, op, error);
+    if (state === "reapproved") return;
+    throw new SingleUnsettled(error, client, state, op, copySaved(settings, op));
+  }
+}
+
+/** block の解除（単段の操作）。広げる変更なので、仮の記録 → StartSessionRequest → 確定（`approveClient`）。 */
+export function unblockClient(
+  settings: ClientSettings,
+  client: string,
+  permissions: Permissions | PermissionsV2,
+  at: ShownRow,
+): Promise<void> {
+  return approveSingle(settings, client, (recorded) =>
+    approveClient(settings, client, "unblock", permissions, at, undefined, recorded),
+  );
 }
 
 /** 2 段の縮小の結果（自分の記録から）。revoked: 残す許可が無く、取り消しだけ。reapproved: 残す許可を確定した。 */
@@ -217,10 +297,17 @@ export async function saveGrant(
 ): Promise<NarrowResult | "widened"> {
   const shown = shownOf(row);
   if (reduces(shown, next)) return narrowTo(settings, row, next);
-  await approveClient(settings, row.client, "reauthorize", next, shownAt(row), {
-    permissions: shown,
-    connectionSeq: row.connectionSeq,
-  });
+  await approveSingle(settings, row.client, (recorded) =>
+    approveClient(
+      settings,
+      row.client,
+      "reauthorize",
+      next,
+      shownAt(row),
+      { permissions: shown, connectionSeq: row.connectionSeq },
+      recorded,
+    ),
+  );
   return "widened";
 }
 
@@ -240,10 +327,17 @@ export async function setSignKind(
     await revokeScope(settings, row.client, { signKind: kind });
     return;
   }
-  await approveClient(settings, row.client, "reauthorize", withKindV2(shown, kind), shownAt(row), {
-    permissions: shown,
-    connectionSeq: row.connectionSeq,
-  });
+  await approveSingle(settings, row.client, (recorded) =>
+    approveClient(
+      settings,
+      row.client,
+      "reauthorize",
+      withKindV2(shown, kind),
+      shownAt(row),
+      { permissions: shown, connectionSeq: row.connectionSeq },
+      recorded,
+    ),
+  );
 }
 
 /** 版 2: 一つの許可（署名の kind、またはメソッドと相手の組）だけを取り消す。狭める変更なので先にログに書く。 */

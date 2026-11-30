@@ -389,12 +389,13 @@ test.skipIf(!available)(
       const { settings, client } = await connected(server, 2);
       const shown = await rowOf(settings, client);
       const losing = { ...settings, log: logFailingConfirm(settings.log) };
-      await expect(setSignKind(losing, shown, 6, true)).rejects.toMatchObject({
-        code: "conflict",
-      });
+      // PR-3: 仮記録を書いた単段の操作は、手元の写しと保存の状況を画面に渡す（保存にあるので、一覧の更新で続く）。
+      const failure = await setSignKind(losing, shown, 6, true).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ reason: { code: "conflict" }, state: "paused", saved: true });
       // 確定も取り消しも書けていない。保留は confirm の段階で、表示の時点の値と一緒に残る。
       const saved = loadPending(settings);
       expect(saved).toHaveLength(1);
+      expect(failure).toMatchObject({ op: { operationId: saved[0]?.operationId } });
       expect(saved[0]).toMatchObject({
         stage: "confirm",
         shown: { connectionSeq: shown.connectionSeq },

@@ -9,6 +9,7 @@
     approveClient,
     CancelPending,
     continueApproval,
+    discardUnverifiable,
     listClients,
     logoutClient,
     newerOperations,
@@ -28,9 +29,11 @@
     NOT_RECORDED,
     RESIDUE,
     SAVE_UNKNOWN,
+    SAVED,
     savedNote,
     STOPPED,
     STORAGE_UNREADABLE,
+    STUCK,
     UNKNOWN_OUTCOME,
   } from "../../lib/ui/client-approval-text.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
@@ -40,6 +43,8 @@
     revokeScope,
     saveGrant,
     setSignKind,
+    SingleUnsettled,
+    unblockClient,
     type NarrowResult,
   } from "../../lib/ui/client-permissions.ts";
   import {
@@ -124,12 +129,18 @@
     detail?: string;
     /** 保存に写しが無い・分からない（`savedNote`）。このページのメモリの写しだけで続ける。 */
     note?: string;
+    /** 保存に写しがあると確かめた（単段の操作では、一覧の更新で続くと言う。PR-3）。 */
+    saved?: true;
+    /** 後続を、この端末のログで確かめられないまま残った provisional の写し（利用者が片付けられる。PR-3）。 */
+    stuck?: true;
   };
   const narrowings = new SvelteMap<string, NarrowingEntry>();
   /**
    * 同じアプリで次の 2 段の縮小を始めたときに、まだ続けられる前の操作（取り消しの途中・未確定）の様子と手元の写し
    * （操作ごと。operationId → アプリと様子）。保存に写しを書けなかった操作も、次の操作で失わずに、照合と取り消しを
    * 続ける（設計 5.1.1 の R5 の保存の失敗）。言い切った結果（確かめた・確かめられない）は、次の操作で消す。
+   * 単段の操作（kind の ON・block の解除・広げる編集）の、続けられる様子と手元の写しも、ここに操作ごとに持つ
+   * （narrowedAt を持たない。PR-3）。
    */
   const earlier = new SvelteMap<string, NarrowingEntry & { client: string }>();
   const SAVED_PHASES: ReadonlySet<NarrowingPhase> = RESUMABLE;
@@ -219,6 +230,14 @@
         ) {
           outcomes.set(outcomeKey(op.client, at ?? 0), { op, failure: failure ?? null });
           outcomes.set(op.operationId, { op, failure: failure ?? null });
+        } else if (
+          at === undefined &&
+          (failure instanceof CancelPending || failure instanceof ProvisionalUnknown)
+        ) {
+          // 保存から再開した単段の操作が、まだ続けられる（取り消しの途中・未確定）: 操作ごとの通知で出し、このページの
+          // メモリの写しで今続ける手段を残す（保存を読めない・書けないとき、全体の文だけにしない。PR-3）。
+          earlier.set(op.operationId, { client: op.client, phase: "unconfirmed", op });
+          outcomes.set(op.operationId, { op, failure });
         } else if (failure === undefined) others += 1;
         else otherFailure ??= failure;
       });
@@ -331,9 +350,12 @@
       phase = await reapprovalOutcome(current, outcome.op, outcome.failure);
     else if (
       SAVED_PHASES.has(entry.phase) &&
-      (entry.op?.stage === "cancel" || entry.op?.stage === "provisional")
+      entry.op !== undefined &&
+      (entry.op.stage === "cancel" || entry.op.stage === "provisional" || entry.note !== undefined)
     ) {
       // 保存に写しが無い（書けなかった）取り消しと、仮記録の結果の分からない操作も、メモリの写しで続ける（R5）。
+      // 保存に写しが無い・分からないと伝えた操作（`note`）は、段階に依らず、メモリの写しで続ける（PR-3。「続ける」の
+      // ボタンが、保存からの再開に任せて何もしない、とならないように）。保存を読めなければ、承認の流れが cancel だけ進める。
       const held = entry.op;
       failure = await continueApproval(current, held).then(
         () => null,
@@ -344,38 +366,101 @@
       phase = await reapprovalOutcome(current, entry.op);
     if (failure instanceof CancelPending || failure instanceof ProvisionalUnknown) op = failure.op;
     if (phase === undefined) return undefined;
-    const { note: previous, ...rest } = entry;
+    const { note: _note, saved: _saved, stuck: _stuck, ...rest } = entry;
     const detail = failureDetail(failure, entry.residue);
-    // 保存の状況の注意は、写しが保存にあると確かめるか、結果を言い切るまで残す（保存を読めないままの再試行
-    // ＝ storage_failed などでは、まだ分からない）。
-    // 取り消しが未確認の段階へ進んでも残す。段階が変わって写しの保存を確かめ直していないので、保存不明の文にする。
-    const savedNow = failure instanceof ProvisionalUnknown && failure.saved === true;
-    const kept = SAVED_PHASES.has(phase) && !savedNow ? previous : undefined;
-    const toCancel =
-      (phase === "cancelling" || phase === "expired") &&
-      entry.phase !== "cancelling" &&
-      entry.phase !== "expired";
-    const note = detail.note ?? (kept !== undefined && toCancel ? SAVE_UNKNOWN : kept);
     return {
       ...rest,
       ...(op === undefined ? {} : { op }),
       ...detail,
-      ...(note === undefined ? {} : { note }),
+      ...nextSaving(entry, phase, failure, detail.residue === true, op),
       phase,
     };
+  }
+
+  /**
+   * 決め直した様子の、写しの保存の状況（`note`・`saved`）と片付けの印（`stuck`）。続けられる様子だけが持つ。
+   * 保存の状況は、失敗が伝えたとき（cancel・provisional の写しの保存を読み直した）だけ決め直す。伝えなければ、写しが保存に
+   * あると確かめるか、結果を言い切るまで残す（保存を読めないままの再試行＝ storage_failed などでは、まだ分からない）。
+   * 取り消しが未確認の段階へ進んだのに伝えられなければ、写しの保存を確かめ直していないので、保存不明の文にする。
+   * 古い写しが残り得る（residue）ときは、その文が言う。
+   */
+  function nextSaving(
+    entry: NarrowingEntry,
+    phase: NarrowingPhase,
+    failure: unknown,
+    residue: boolean,
+    op: PendingApproval | undefined,
+  ): { note?: string; saved?: true; stuck?: true } {
+    if (!SAVED_PHASES.has(phase)) return {};
+    const stuck =
+      failure instanceof ProvisionalUnknown
+        ? failure.stuck
+        : entry.stuck === true && op?.stage === "provisional";
+    const marked = stuck ? { stuck: true as const } : {};
+    if (residue) return marked;
+    const reported = savedReport(failure);
+    if (reported !== undefined) return { ...saveState(reported.saved), ...marked };
+    const toCancel =
+      (phase === "cancelling" || phase === "expired") &&
+      entry.phase !== "cancelling" &&
+      entry.phase !== "expired";
+    if (toCancel && (entry.note !== undefined || entry.saved === true))
+      return { note: SAVE_UNKNOWN, ...marked };
+    return {
+      ...(entry.note === undefined ? {} : { note: entry.note }),
+      ...(entry.saved === true ? { saved: true as const } : {}),
+      ...marked,
+    };
+  }
+
+  /** 失敗が伝える、写しの保存の状況（PR-3）。伝えなければ undefined（前の様子を保つ）。 */
+  function savedReport(failure: unknown): { saved: boolean | undefined } | undefined {
+    if (
+      failure instanceof CancelPending ||
+      failure instanceof ProvisionalUnknown ||
+      failure instanceof SingleUnsettled
+    )
+      return { saved: failure.saved };
+    return undefined;
+  }
+
+  /** 保存に写しがあると確かめた印、または保存の状況の注意（保存の状況だけを言い、ボタンの名前は言わない）。 */
+  function saveState(saved: boolean | undefined): { note?: string; saved?: true } {
+    return saved === true ? { saved: true } : { note: savedNote(saved) };
+  }
+
+  /**
+   * 単段の操作の、続けられる様子・言い切った結果を、操作に結び付けた通知（`earlier`）に持つ（PR-3）。全体の通知には
+   * 重ねない（同じ操作を再開で確かめたら、その通知が更新される。L73）。古い写しが残り得る（residue）ときは、その文が言う。
+   */
+  function holdSingle(op: PendingApproval, phase: NarrowingPhase, failure: unknown): void {
+    const detail = failureDetail(failure);
+    const reported = savedReport(failure);
+    const resumable = SAVED_PHASES.has(phase);
+    earlier.set(op.operationId, {
+      client: op.client,
+      phase,
+      ...(resumable ? { op } : {}),
+      ...detail,
+      ...(resumable && detail.residue !== true && reported !== undefined
+        ? saveState(reported.saved)
+        : {}),
+      ...(resumable && failure instanceof ProvisionalUnknown && failure.stuck
+        ? { stuck: true as const }
+        : {}),
+    });
   }
 
   /** 失敗から、cancel の段階の理由・古い写しの残り・未確定の理由（画面の文）を取り出す。 */
   function failureDetail(
     failure: unknown,
     residue = false,
-  ): { reason?: CancelReason; residue?: boolean; detail?: string; note?: string } {
+  ): { reason?: CancelReason; residue?: boolean; detail?: string } {
     if (failure instanceof CancelPending)
       return { reason: failure.reason, residue: residue || failure.residue };
     if (failure === null || failure === undefined) return { residue };
-    // 保存に写しが無い・分からない仮記録は、一覧の更新で続くとは言わない（今続ける手段を出す）。
-    if (failure instanceof ProvisionalUnknown && failure.saved !== true)
-      return { residue, detail: describeError(failure), note: savedNote(failure.saved) };
+    if (failure instanceof SingleUnsettled)
+      return { residue, detail: describeError(failure.reason) };
     return { residue, detail: describeError(failure) };
   }
 
@@ -484,22 +569,37 @@
       // 取り消しは確定した。承認し直しが保留か、止まったかは、自分の操作の結果から決める（一覧は見ない）。
       editing = undefined;
       if (cause.op !== undefined) earlier.delete(cause.op.operationId);
+      const detail = failureDetail(cause.reason);
+      const reported = savedReport(cause.reason);
       narrowings.set(cause.client, {
         phase: cause.state,
         narrowedAt: cause.narrowedAt,
         ...(cause.op === undefined ? {} : { op: cause.op }),
-        ...failureDetail(cause.reason),
+        ...detail,
+        ...(cause.pending && detail.residue !== true && reported !== undefined
+          ? saveState(reported.saved)
+          : {}),
+        ...(cause.pending && cause.reason instanceof ProvisionalUnknown && cause.reason.stuck
+          ? { stuck: true as const }
+          : {}),
       });
-    } else if (cause instanceof ProvisionalUnknown && cause.saved !== true) {
-      // 単段の操作で、保存に写しが無い・分からない仮記録: このページのメモリの写しを操作ごとに持ち、今続けられるようにする。
-      // この操作の様子は、操作 ID に結び付けた通知だけで出す（同じ操作を再開で確かめたら、その通知が更新される。L73）。
+    } else if (cause instanceof SingleUnsettled) {
+      // 単段の操作で、仮記録を書いたあと結果を決められなかった: 手元の写しを操作ごとに持ち、今続けられるようにする（PR-3）。
       editing = undefined;
-      earlier.set(cause.op.operationId, {
-        client: cause.op.client,
-        phase: "unconfirmed",
-        op: cause.op,
-        ...failureDetail(cause),
-      });
+      holdSingle(cause.op, cause.state, cause);
+    } else if (cause instanceof CancelPending || cause instanceof ProvisionalUnknown) {
+      // 単段の操作の、取り消しの途中・仮記録の結果の分からない操作: このページのメモリの写しを操作ごとに持つ。一覧の更新で
+      // 続くと言うのは、保存に写しがあると確かめたときだけ（L73。再開は保存しか読まない）。
+      editing = undefined;
+      holdSingle(
+        cause.op,
+        cause instanceof CancelPending
+          ? cause.reason === "expired"
+            ? "expired"
+            : "cancelling"
+          : "unconfirmed",
+        cause,
+      );
     } else if (approval !== undefined) {
       editing = undefined;
       error = approval;
@@ -544,6 +644,12 @@
       async (current) => {
         if (target.kind === "reauthorize" && shown !== undefined)
           narrowed(target.client, await saveGrant(current, shown, permissions));
+        else if (target.kind === "unblock")
+          // 単段の操作（PR-3）: 仮記録を書いた手元の操作を受け取り、保存を書けなくても、このページで続けられる。
+          await unblockClient(current, target.client, permissions, {
+            generation: target.generation,
+            basis: target.basis,
+          });
         else
           await approveClient(current, target.client, target.kind, permissions, {
             generation: target.generation,
@@ -581,13 +687,40 @@
     }
   }
 
+  /**
+   * 後続を、この端末のログで確かめられないまま残った provisional の写しを、利用者の明示の操作で片付ける（PR-3）。
+   * 権限ログには書かず、許可は変えない。承認の流れが Web Lock の下で読み直し、片付けてよいと確かめたときだけ写しを消す。
+   * 消したら、この操作の結果は「確かめられない」とだけ言う。消さなかったら、同じ照合を続ける。
+   */
+  async function discardCopy(client: string, op: PendingApproval | undefined): Promise<void> {
+    const current = settings();
+    if (current === undefined || op === undefined || busy) return;
+    busy = true;
+    error = "";
+    notice = "";
+    try {
+      if (await discardUnverifiable(current, op)) {
+        const unknown = { phase: "unknown" as const };
+        if (earlier.has(op.operationId)) earlier.set(op.operationId, { ...unknown, client });
+        const shown = narrowings.get(client);
+        if (shown?.op?.operationId === op.operationId) {
+          const { op: _held, note: _note, saved: _saved, stuck: _stuck, ...rest } = shown;
+          narrowings.set(client, { ...rest, ...unknown });
+        }
+      } else await continueApprovals(current);
+      await readRows(current);
+    } finally {
+      busy = false;
+    }
+  }
+
   /** 版 2 の解除: 選んだテンプレートを、接続と同じ `expandTemplate` で展開して承認し直す。 */
   function unblockShared(): void {
     const target = editing;
     if (target === undefined) return;
     const chosen = template;
     void run(async (current) => {
-      await approveClient(current, target.client, "unblock", expandTemplate(chosen, null), {
+      await unblockClient(current, target.client, expandTemplate(chosen, null), {
         generation: target.generation,
         basis: target.basis,
       });
@@ -692,11 +825,24 @@
         {#if entry?.note !== undefined && phase !== undefined && SAVED_PHASES.has(phase)}
           <p class="warning" role="status" data-testid="unsaved">{entry.note}</p>
         {/if}
+        {#if entry?.stuck === true && (phase === "paused" || phase === "unconfirmed")}
+          <p class="muted small" data-testid="stuck">{STUCK}</p>
+        {/if}
         {#if phase === "paused" || phase === "unconfirmed"}
           <div class="actions">
             <button type="button" disabled={busy} onclick={resumeReapproval}>
               承認し直しを続ける
             </button>
+            {#if entry?.stuck === true}
+              <button
+                type="button"
+                class="secondary"
+                disabled={busy}
+                onclick={() => discardCopy(client, entry.op)}
+              >
+                この記録を片付ける
+              </button>
+            {/if}
           </div>
         {:else if phase === "cancelling" || phase === "expired"}
           <div class="actions">
@@ -716,26 +862,40 @@
       {@render narrowingNotice(client, true)}
     {/each}
     {#snippet singleNotice(client: string, entry: NarrowingEntry)}
-      <!-- 単段の操作（kind の ON・block の解除・広げる編集）の、このページのメモリにしかない写し。取り消しは書いていない。 -->
+      <!-- 単段の操作（kind の ON・block の解除・広げる編集）の、操作に結び付けた通知。このページのメモリの写しで続け、
+           保存にもあると確かめたときだけ、一覧の更新（保存からの再開）でも続くと言う（PR-3、L73）。2 段の縮小の
+           取り消し（1 段目）は書いていない。 -->
       {@const phase = entry.phase}
+      {@const saving = entry.saved === true ? SAVED : (entry.note ?? "")}
       <div data-testid="earlier-narrowing" data-phase={phase} data-client={client}>
         {#if phase === "paused" || phase === "unconfirmed"}
           <p class="warning" role="status">
             {short(client)} この操作は、まだ確定していません{entry.detail
               ? `（${entry.detail}）`
-              : ""}。{entry.note ?? ""}
+              : ""}。{saving}
           </p>
+          {#if entry.stuck === true}
+            <p class="muted small" data-testid="stuck">{STUCK}</p>
+          {/if}
           <div class="actions">
             <button type="button" disabled={busy} onclick={resumeReapproval}>
               この操作を続ける
             </button>
+            {#if entry.stuck === true}
+              <button
+                type="button"
+                class="secondary"
+                disabled={busy}
+                onclick={() => discardCopy(client, entry.op)}
+              >
+                この記録を片付ける
+              </button>
+            {/if}
           </div>
         {:else if phase === "cancelling" || phase === "expired"}
           <p class="warning" role="status">
             {short(client)}
-            {cancelText(
-              entry.reason ?? (phase === "expired" ? "expired" : "conflict"),
-            )}{entry.note ?? ""}
+            {cancelText(entry.reason ?? (phase === "expired" ? "expired" : "conflict"))}{saving}
           </p>
           <div class="actions">
             <button type="button" disabled={busy} onclick={resumeReapproval}>

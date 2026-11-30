@@ -791,10 +791,17 @@ test("PR-3: an unconfirmed cancel says whether its cancel copy is in the storage
   expect(unknown).toHaveProperty("saved", undefined);
 });
 
+/** 開始の要求が届かない（結果が分からない）。 */
+const offline = () => new TypeError("fetch failed");
+
+function unsettled(failure: unknown): InstanceType<typeof SingleUnsettled> {
+  if (!(failure instanceof SingleUnsettled)) throw new TypeError("expected SingleUnsettled");
+  return failure;
+}
+
 test("PR-3: a single-step unblock whose start reply never arrives and whose copy cannot be saved returns the memory copy; continuing it grants once", async () => {
   const log = new FakeLog();
-  const network = () => new TypeError("fetch failed");
-  const { api, starts } = fakeApi([network, network, network]);
+  const { api, starts } = fakeApi([offline, offline, offline]);
   const settings = settingsWith(log, api, { pending: unwritable() });
   const failure = await unblockClient(settings, CLIENT, permissions, {
     generation: 1,
@@ -803,7 +810,7 @@ test("PR-3: a single-step unblock whose start reply never arrives and whose copy
   // main: 手元の操作は画面に渡らず（ApiFailure のまま）、X はログに未解決で残る。
   expect(failure).toBeInstanceOf(SingleUnsettled);
   expect(failure).toMatchObject({ client: CLIENT, saved: false, op: { stage: "http" } });
-  const held = (failure as InstanceType<typeof SingleUnsettled>).op;
+  const held = unsettled(failure).op;
   expect(loadPending(settings)).toEqual([]);
   expect(log.pending.has(held.operationId)).toBe(true);
   expect(starts).toHaveLength(3);

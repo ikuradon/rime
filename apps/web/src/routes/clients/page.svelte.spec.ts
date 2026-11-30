@@ -1933,7 +1933,7 @@ test.each([
   ],
 ] as const)(
   "PR-3 (t226 uncertainty): a saved single-step %s copy whose resume cannot verify the storage gets its own notice with a way to continue now, not only a page-wide note",
-  async (_stage, failure, state, button, text) => {
+  async (_stage, failure, expected, button, text) => {
     mocks.continueApproval.mockReset();
     mocks.listClients.mockResolvedValue([row(true)]);
     const cause = failure();
@@ -1942,15 +1942,13 @@ test.each([
       return Promise.reject(cause);
     });
     mocks.continueApproval.mockRejectedValue(cause);
-    mocks.reapprovalOutcome.mockImplementation((_settings, _op, reason) =>
-      Promise.resolve(reason instanceof CancelPending ? "cancelling" : "unconfirmed"),
-    );
+    mocks.reapprovalOutcome.mockResolvedValue(expected);
     render(Page);
     const notice = await screen.findByTestId("earlier-narrowing");
     await waitFor(() => {
-      expect(notice.dataset["phase"]).toBe(state);
+      expect(notice.dataset["phase"]).toBe(expected);
+      expect(notice.textContent).toContain(text);
     });
-    expect(notice.textContent).toContain(text);
     expect(within(notice).getByRole("button", { name: button })).toBeTruthy();
     expect(screen.queryByText(/中断していた承認を完了できませんでした/u)).toBeNull();
     expect(document.body.textContent).not.toMatch(LIST_RESUME);
@@ -2033,11 +2031,16 @@ test("PR-3: a provisional copy whose strict successor this device cannot read is
   );
   expect(screen.queryByRole("button", { name: "この記録を片付ける" })).toBeNull();
   expect(screen.queryByRole("button", { name: "この操作を続ける" })).toBeNull();
-  // 片付けの対象でない（後続をまだ読めないだけの）写しには、片付けを出さない。
-  cleanup();
+});
+
+test("PR-3: a provisional copy whose successor may still be read is never offered a clean-up", async () => {
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([row(true)]);
   mocks.approveClient.mockRejectedValueOnce(new ProvisionalUnknown(singleProvisional, true));
   mocks.continueApproval.mockRejectedValue(new ProvisionalUnknown(singleProvisional, true));
+  mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
   render(Page);
+  const user = userEvent.setup();
   await unblockOnce(user);
   const plain = await screen.findByTestId("earlier-narrowing");
   await waitFor(() => {

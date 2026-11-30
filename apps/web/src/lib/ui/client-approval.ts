@@ -123,6 +123,24 @@ function savedState(settings: ClientSettings, operationId: string): boolean | un
 }
 
 /**
+ * 画面の文のため（PR-3）: 保存に、この写しの段階以上の写しがあると確かめたか（true。保存からの再開＝「一覧を更新する」で
+ * 続く）、無い・古い段階しか無いと確かめたか（false。このページのメモリの写しだけ）、保存を読めず分からないか（undefined）。
+ * 読むだけで、書かない。
+ */
+export function copySaved(settings: ClientSettings, op: PendingApproval): boolean | undefined {
+  let stored: ReturnType<typeof storedCopy>;
+  try {
+    stored = storedCopy(settings, op.operationId);
+  } catch {
+    // 新しい版の写しがある（この読み手は触らない）。保存から続くとは言わない。
+    return undefined;
+  }
+  if (stored === "unreadable") return undefined;
+  if (stored === undefined) return false;
+  return pickCopy(op, stored).stage === stored.stage;
+}
+
+/**
  * X が未解決なスナップショットで、P の由来が無い写し（旧い写し）の P を、ログの未解決の仮記録から検証する（R1 の P の由来）。
  * client・内容・位置のどれかが違えば undefined（証明できない）。
  */
@@ -270,8 +288,11 @@ async function cancelStage(
   let op = start;
   const reason = op.cancelReason ?? "conflict";
   // 保存の読み書きが失敗しても、cancel のメモリの写しは必ず返す。読めなければ、古い写しが残り得る（residue）。
-  const pendingCancel = (cause?: unknown) =>
-    new CancelPending(op, reason, residue || staleRemains(settings, op), cause);
+  // 画面の文のため、cancel の写しが保存にあるかを、読み直して添える（PR-3。書き込みは staleRemains のまま）。
+  const pendingCancel = (cause?: unknown) => {
+    const stale = residue || staleRemains(settings, op);
+    return new CancelPending(op, reason, stale, cause, copySaved(settings, op));
+  };
   const decision = { kind: "cancel_session", operationId: op.operationId } as const;
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -346,8 +367,8 @@ async function settleProvisional(
   start: PendingApproval,
 ): Promise<PendingApproval> {
   const record = provisionalRecord(start);
-  const pending = (failure?: unknown): ProvisionalUnknown =>
-    new ProvisionalUnknown(start, savedState(settings, start.operationId), failure);
+  const pending = (failure?: unknown, stuck = false): ProvisionalUnknown =>
+    new ProvisionalUnknown(start, savedState(settings, start.operationId), failure, stuck);
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < 4; attempt += 1) {
     let snapshot: PermissionSnapshot;
@@ -376,7 +397,8 @@ async function settleProvisional(
         throw new ApprovalUnconfirmed(start.operationId);
       case "unverified":
         // sentHead の厳密な後続を確かめられない: 書かず、写しを残して未確認のまま（読めるようになったら照合し直す）。
-        throw pending();
+        // head が sentHead より先なのに後続を読めないときは、利用者が片付けられることを添える（PR-3）。
+        throw pending(undefined, pastSentHead(snapshot, start));
       case "unsent": {
         const next = await resendProvisional(settings, snapshot, start, record);
         if (next !== "reread") return next;
@@ -385,6 +407,21 @@ async function settleProvisional(
   }
   /* oxlint-enable eslint/no-await-in-loop */
   throw pending();
+}
+
+/**
+ * 検証済みの head が sentHead より先にあり、X が未解決でなく、sentHead の厳密な後続を読めない（PR-3）。このとき、この
+ * provisional の写しは、もう何も付与しない: 仮記録を送り直すのは head が sentHead と同じときだけ（F3）、確定は X が
+ * 未解決のときだけ（F1）。後続は、親を持たない entry や前のチェックポイントより前で消えた entry で、読めないまま残り得る。
+ */
+function pastSentHead(snapshot: PermissionSnapshot, op: PendingApproval): boolean {
+  const sent = op.sentHead;
+  return (
+    sent !== undefined &&
+    !snapshot.pending.has(op.operationId) &&
+    snapshot.head.seq > sent.seq &&
+    snapshot.successorOf?.(sent) === undefined
+  );
 }
 
 /**
@@ -666,6 +703,27 @@ export async function resumeApprovals(
   /* oxlint-enable eslint/no-await-in-loop */
   if (first !== undefined) throw first;
   return done;
+}
+
+/**
+ * 利用者が明示的に、後続を確かめられないまま残った provisional の写しを片付ける（PR-3）。権限ログには何も書かず、許可は
+ * 変えない。Web Lock の下で保存とログを読み直し、`pastSentHead` が成り立つときだけ、この操作の写し（版 1・2）を消す。
+ * 消したら true。成り立たない（後続を読めるようになった、X が未解決、head が sentHead に届いていない・同じ、段階が進んだ、
+ * 保存・ログを読めない）、または消せなかったら false（写しは残り、同じ照合を続ける）。
+ */
+export function discardUnverifiable(
+  settings: ClientSettings,
+  memory: PendingApproval,
+): Promise<boolean> {
+  return withApprovalLock(settings, memory.client, async () => {
+    const stored = storedCopy(settings, memory.operationId);
+    if (stored === "unreadable") return false;
+    const op = pickCopy(memory, stored);
+    if (op.stage !== "provisional") return false;
+    const snapshot = await snapshotOf(settings.log).catch(() => null);
+    if (snapshot === null || !pastSentHead(snapshot, op)) return false;
+    return removeCopy(settings, op.operationId);
+  }).catch(() => false);
 }
 
 /** 手元の一件（保存が書けなかったメモリの写しなど）を、Web Lock の下で進める（取り消しを続ける）。 */
