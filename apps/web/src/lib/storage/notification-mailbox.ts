@@ -8,7 +8,25 @@ import type { Connection } from "./connection.ts";
 const store = STORES.approvalMailbox;
 const replacement = "approval-notification-replacement";
 const cleanup = "job-notification-cleanup";
+const approvalShown = "job-notification-approval";
+const pushPrefix = "push-notification-owner";
+const overlapPrefix = "job-notification-overlap";
+const visiblePrefix = "push-notification-visible";
 const keepMs = 48 * 60 * 60 * 1000;
+
+export interface PresentedNotice {
+  id: string;
+  push?: string | undefined;
+  request?: string | undefined;
+  slot: "T" | "U" | "legacy";
+}
+
+export interface NoticeOverlap {
+  code: "notice-overlap" | "notice-legacy-overlap";
+  instances: readonly PresentedNotice[];
+  start: number;
+  end?: number;
+}
 
 interface Job {
   account: string;
@@ -19,6 +37,7 @@ interface ApprovalReplacement {
   original: string;
   instance: string;
   previous?: string;
+  needsRestore?: true;
   fence: number;
   expiresAt: number;
   device?: string;
@@ -153,7 +172,14 @@ export function clearNotificationMailboxIn(
   device: string,
 ): void {
   const mailbox = tx.objectStore(store);
-  for (const prefix of [replacement, cleanup]) {
+  for (const prefix of [
+    replacement,
+    cleanup,
+    approvalShown,
+    pushPrefix,
+    overlapPrefix,
+    visiblePrefix,
+  ]) {
     onSuccess(
       mailbox.openCursor(IDBKeyRange.bound([prefix, account], [prefix, account, []])),
       (cursor) => {
@@ -261,6 +287,140 @@ export class NotificationMailbox {
             done(true);
           });
         });
+      },
+      signal,
+    );
+  }
+
+  restoreReplacement({ account, job }: Job, instance: string, signal: AbortSignal): Promise<void> {
+    return commit(
+      this.db,
+      "approval",
+      (tx) => {
+        const mailbox = tx.objectStore(store);
+        const key = [replacement, account, job];
+        onSuccess<unknown>(mailbox.get(key), (entry) => {
+          if (isReplacement(entry) && entry.instance === instance)
+            mailbox.put({ ...entry, needsRestore: true }, key);
+        });
+      },
+      signal,
+    );
+  }
+
+  recordApproval({ account, job }: Job, instance: string, at: number, signal: AbortSignal) {
+    return this.put(
+      [approvalShown, account, job, instance],
+      { at, expiresAt: at + keepMs },
+      signal,
+    );
+  }
+
+  async approvalShownAt(
+    { account, job }: Job,
+    instance: string | undefined,
+    signal: AbortSignal,
+  ): Promise<number | undefined> {
+    const value =
+      instance === undefined
+        ? undefined
+        : await this.read([approvalShown, account, job, instance], signal);
+    return isRecord(value) && typeof value["at"] === "number" ? value["at"] : undefined;
+  }
+
+  recordPush({ account, job }: Job, attempt: string, deadline: number) {
+    return this.put([pushPrefix, account, attempt], {
+      job,
+      deadline,
+      expiresAt: deadline + keepMs,
+    });
+  }
+
+  async pushDeadline({ account, job }: Job, attempt: string) {
+    const value = await this.read([pushPrefix, account, attempt]);
+    return isRecord(value) && value["job"] === job && typeof value["deadline"] === "number"
+      ? value["deadline"]
+      : undefined;
+  }
+
+  observeOverlap(
+    { account, job }: Job,
+    at: number,
+    observe: (active: NoticeOverlap | undefined) => {
+      active: NoticeOverlap | undefined;
+      records: readonly NoticeOverlap[];
+    },
+  ): Promise<readonly NoticeOverlap[]> {
+    return write<readonly NoticeOverlap[]>(this.db, "approval", [], (tx, done) => {
+      const mailbox = tx.objectStore(store);
+      const key = [overlapPrefix, account, job];
+      onSuccess<unknown>(mailbox.get(key), (raw) => {
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- this store key is only written below
+        const entry = raw as { at: number; active?: NoticeOverlap } | undefined;
+        if (entry !== undefined && entry.at > at) return;
+        const result = observe(entry?.active);
+        if (entry !== undefined || result.active !== undefined)
+          mailbox.put({ account, job, at, active: result.active, expiresAt: at + keepMs }, key);
+        done(result.records);
+      });
+    });
+  }
+
+  overlapJobs(): Promise<Job[]> {
+    return transact<Job[]>(this.db, [store], "readonly", [], (tx, done) => {
+      onSuccess<unknown[]>(
+        tx.objectStore(store).getAll(IDBKeyRange.bound([overlapPrefix], [overlapPrefix, []])),
+        (values) => {
+          done(
+            values.flatMap((value) =>
+              isRecord(value) &&
+              value["active"] !== undefined &&
+              typeof value["account"] === "string" &&
+              typeof value["job"] === "string"
+                ? [{ account: value["account"], job: value["job"] }]
+                : [],
+            ),
+          );
+        },
+      );
+    });
+  }
+
+  firstVisibility({ account }: Job, instance: string): Promise<boolean> {
+    return write(this.db, "approval", false, (tx, done) => {
+      const mailbox = tx.objectStore(store);
+      const key = [visiblePrefix, account, instance];
+      onSuccess<unknown>(mailbox.get(key), (old) => {
+        if (old !== undefined) return;
+        mailbox.put({ expiresAt: Date.now() + keepMs }, key);
+        done(true);
+      });
+    });
+  }
+
+  private read(key: string[], signal?: AbortSignal) {
+    return transact<unknown>(
+      this.db,
+      [store],
+      "readonly",
+      undefined,
+      (tx, done) => {
+        onSuccess<unknown>(tx.objectStore(store).get(key), done);
+      },
+      signal,
+    );
+  }
+
+  private put(
+    key: string[],
+    value: { expiresAt: number; at?: number; job?: string; deadline?: number },
+    signal?: AbortSignal,
+  ) {
+    return commit(
+      this.db,
+      "approval",
+      (tx) => {
+        tx.objectStore(store).put(value, key);
       },
       signal,
     );

@@ -71,6 +71,7 @@ export function start(): void {
             attempt,
             ...(job === undefined ? {} : { job }),
           });
+          void shared?.observeNotifications();
         }
       : undefined,
     jobProtocol === 2
@@ -158,6 +159,7 @@ export function start(): void {
   const collectShared = async () => {
     await shared?.cleanup();
     await collect();
+    await shared?.observeNotifications();
   };
 
   // 観測の送信の完了は、処理の Promise とは別に waitUntil へ登録する（処理は観測先の遅れを待たない）。
@@ -170,7 +172,8 @@ export function start(): void {
     try {
       await work;
     } finally {
-      await Promise.all([sweep(), diagnostics.flush()]);
+      await sweep();
+      await diagnostics.flush();
     }
   }
 

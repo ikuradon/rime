@@ -460,3 +460,34 @@ it.each(["timeout", "rejection"] as const)(
     ]);
   },
 );
+
+it("L2b: a collect captured before revocation re-lists before consuming the new intent", async () => {
+  const env = fixture(true);
+  const worker = env.make();
+  await worker.show(updateNotice(), "unrelated");
+  await worker.reserve("cache-marker");
+  const lookup = env.registration.getNotifications.getMockImplementation();
+  // oxlint-disable-next-line vitest/no-conditional-in-test -- fixture invariant
+  if (lookup === undefined) throw new Error("missing notification rig");
+  const captured = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  env.registration.getNotifications.mockImplementationOnce(async (filter) => {
+    const snapshot = await lookup(filter);
+    captured.resolve();
+    await release.promise;
+    return snapshot;
+  });
+
+  const collecting = worker.collect();
+  await captured.promise;
+  const account = "a".repeat(64);
+  await worker.show(jobNotice(account, "b".repeat(64), 2000, true), "revoked");
+  vi.setSystemTime(33_000);
+  env.registration.getNotifications.mockRejectedValueOnce(new Error("revocation list unavailable"));
+  await worker.closeAccount(account);
+  release.resolve();
+  await collecting;
+
+  expect(env.closed).toMatchObject([{ instance: "revoked" }]);
+  expect(await worker.current()).toMatchObject([{ tag: UPDATE_TAG }]);
+});

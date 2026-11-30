@@ -1,4 +1,5 @@
 import { PUSH_PROBE_VARIANTS, type PushMessage, type PushProbeVariant } from "@rime/api-types";
+import { jobTag, UPDATE_TAG } from "./notice.ts";
 import { probeReservationId } from "../storage/index.ts";
 import type { DiagnosticEventFor, WorkerDiagnostics } from "./diagnostics.ts";
 
@@ -204,4 +205,36 @@ export async function runProbe(
     }
   }
   // oxlint-enable eslint/no-await-in-loop
+}
+
+/** P1 page-only probe. Keep the old object across both replacements and the minimum close age. */
+export function runTagProbe(registration: ServiceWorkerRegistration): Promise<string[]> {
+  return Promise.all(
+    [true, false].map(async (scoped) => {
+      const id = crypto.randomUUID();
+      const kind = scoped ? "T" : "U";
+      // The account and job are synthetic. The common slot is the real tag
+      // of the isolated test origin so iOS sees the production tag shapes.
+      const synthetic = id.replaceAll("-", "").repeat(2);
+      const tag = scoped ? jobTag(synthetic, synthetic) : UPDATE_TAG;
+      const list = () => registration.getNotifications({ tag });
+      const options: ProbeOptions = {
+        tag,
+        requireInteraction: scoped,
+        renotify: false,
+        navigate: new URL("/", location.origin).href,
+      };
+      const title = `Rime P1 ${kind}`;
+      await registration.showNotification(title, { ...options, body: "X" } satisfies ProbeOptions);
+      const first = await list();
+      await registration.showNotification(title, { ...options, body: "Y" } satisfies ProbeOptions);
+      const replaced = await list();
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 31_000);
+      });
+      first.find(({ body }) => body === "X")?.close();
+      const closed = await list();
+      return `${kind} ${id} X=${first.length} Y=${replaced.length} (${replaced.map(({ body }) => body).join(",")}) close 後=${closed.length} (${closed.map(({ body }) => body).join(",")})`;
+    }),
+  );
 }

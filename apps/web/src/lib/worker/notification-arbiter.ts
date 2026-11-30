@@ -1,4 +1,6 @@
 /* oxlint-disable eslint/max-lines -- keep arbitration rules and effect contracts together */
+import type { NoticeOverlap, PresentedNotice } from "../storage/notification-mailbox.ts";
+
 // This module never starts I/O. The caller serializes events for one push,
 // executes effects outside the transition, and feeds results back with their IDs.
 export const NOTICE_BUDGET = 1500;
@@ -42,12 +44,13 @@ export interface Request {
 }
 
 export type Event =
+  | { type: "preparing" }
   | { type: "fallback"; preparing: boolean }
   | { type: "candidate"; candidate: Candidate }
   | { type: "common"; reason: CommonReason }
   | { type: "foreground" }
   | { type: "prepared"; generation: number }
-  | { type: "abandon"; generation: number; reason: "unknown" | "unsafe" | "blocked" }
+  | { type: "abandon"; generation: number; reason: CommonReason; retry?: boolean }
   | { type: "blocked"; value: boolean }
   | { type: "reservation"; id: string; result: "stored" | "rejected" | "timeout" }
   | { type: "result"; id: string; result: "shown" | "rejected" }
@@ -135,6 +138,9 @@ export class NotificationArbiter {
     if (this.#ended) return this.#effects;
 
     switch (event.type) {
+      case "preparing":
+        this.#preparing = true;
+        break;
       case "fallback":
         this.#startFallback(now, event.preparing);
         break;
@@ -180,7 +186,7 @@ export class NotificationArbiter {
           const candidate = this.#lease.candidate;
           this.#release();
           if (this.#general?.id === candidate.id) this.#general = undefined;
-          if (this.#final?.id === candidate.id) this.#final = undefined;
+          if (event.retry !== true && this.#final?.id === candidate.id) this.#final = undefined;
           this.#common = event.reason;
         }
         break;
@@ -547,18 +553,8 @@ export class NotificationArbiter {
   }
 }
 
-export interface NoticeInstance {
-  id: string;
-  push?: string | undefined;
-  slot: Slot | "legacy";
-}
-
-export interface NoticeOverlap {
-  code: "notice-overlap" | "notice-legacy-overlap";
-  instances: readonly NoticeInstance[];
-  start: number;
-  end?: number;
-}
+export type NoticeInstance = PresentedNotice;
+export type { NoticeOverlap };
 
 // Feed this reducer observations for a single job, including legacy IDs.
 // The caller resolves ownership from the push ledger before reporting an
@@ -580,10 +576,7 @@ export function observeNoticeOverlap(
       active?.code === "notice-legacy-overlap" || visible.some(({ slot }) => slot === "legacy")
         ? "notice-legacy-overlap"
         : "notice-overlap",
-    instances: [
-      ...(active?.instances ?? []),
-      ...fresh.map(({ id, slot, push }) => ({ id, slot, push })),
-    ],
+    instances: [...(active?.instances ?? []), ...fresh],
     start: active?.start ?? now,
   };
   return { active: next, records: [next] };

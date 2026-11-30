@@ -67,7 +67,15 @@
             RIME_NOTIFICATION_PROBE && row.probeLanding !== undefined
               ? ` landing=${row.probeLanding}`
               : "";
-          return `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${variant}${landing}`;
+          const context = [
+            row.instance === undefined ? "" : ` instance=${row.instance}`,
+            row.request === undefined ? "" : ` request=${row.request}`,
+            row.reason === undefined ? "" : ` reason=${row.reason}`,
+            row.overlapStart === undefined
+              ? ""
+              : ` overlapStart=${new Date(row.overlapStart).toISOString()}`,
+          ].join("");
+          return `${new Date(at).toISOString()} ${attempt} ${event}${job === undefined ? "" : ` job=${job}`}${count === undefined ? "" : ` count=${count}`}${variant}${landing}${context}`;
         }),
       ].join("\n");
       status = events.length === 0 ? "この端末に記録はありません。" : "";

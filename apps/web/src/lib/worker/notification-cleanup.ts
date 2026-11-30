@@ -1,5 +1,6 @@
 // oxlint-disable eslint/max-lines -- scoped reservations and cleanup share a single Cache
 import { isRecord } from "../api/error.ts";
+import type { CommonReason } from "./notification-arbiter.ts";
 import { noticeNavigation, type NoticeSpec, UPDATE_TAG } from "./notice.ts";
 
 export const CLEANUP_NOTIFICATIONS = "rime.cleanup-notifications";
@@ -21,6 +22,7 @@ interface JobInstances {
 }
 
 export type NoticeReason =
+  | CommonReason
   | "legacy"
   | "replacement"
   | "general"
@@ -39,12 +41,16 @@ interface RequestDetails {
   temporary?: boolean;
   signal?: AbortSignal | undefined;
   beforeIssue?: () => void;
+  request?: string | undefined;
+  commonReason?: CommonReason | undefined;
+  reservedByCaller?: boolean;
 }
 
 interface CloseOptions {
   minimumAge?: boolean;
   resume?: boolean;
   signal?: AbortSignal | undefined;
+  check?: (() => void) | undefined;
 }
 
 type Displayed = Pick<Notification, "data" | "tag" | "close">;
@@ -84,15 +90,18 @@ export function notificationStamp(notification: Displayed) {
         : undefined,
     automatic: "automatic" in data && data.automatic === true,
     approvalReplacement: "approvalReplacement" in data && data.approvalReplacement === true,
+    request: "request" in data && typeof data.request === "string" ? data.request : undefined,
+    commonReason: "commonReason" in data ? data.commonReason : undefined,
     temporary:
-      "reason" in data &&
-      (data.reason === "general" ||
-        data.reason === "update" ||
-        data.reason === "common" ||
-        data.reason === "lookup-unavailable" ||
-        data.reason === "storage-unavailable" ||
-        data.reason === "prior-pending" ||
-        data.reason === "no-slot"),
+      ("temporary" in data && data.temporary === true) ||
+      ("reason" in data &&
+        (data.reason === "general" ||
+          data.reason === "update" ||
+          data.reason === "common" ||
+          data.reason === "lookup-unavailable" ||
+          data.reason === "storage-unavailable" ||
+          data.reason === "prior-pending" ||
+          data.reason === "no-slot")),
   };
 }
 
@@ -126,7 +135,8 @@ export class NotificationCleanup {
     const issue = () => {
       details.signal?.throwIfAborted();
       details.beforeIssue?.();
-      if (details.temporary === true) void this.reserve(instance).catch(() => {});
+      if (details.temporary === true && details.reservedByCaller !== true)
+        void this.reserve(instance).catch(() => {});
       const { title, options } = notice;
       const data: unknown = options.data;
       const display = {
@@ -138,6 +148,9 @@ export class NotificationCleanup {
           shownAt: Date.now(),
           attempt: details.attempt ?? instance,
           reason: details.reason ?? this.defaultReason(notice),
+          ...(details.temporary === true && { temporary: true }),
+          ...(details.request !== undefined && { request: details.request }),
+          ...(details.commonReason !== undefined && { commonReason: details.commonReason }),
         },
       };
       const pending =
@@ -389,7 +402,8 @@ export class NotificationCleanup {
       // Legacy notifications have no identity to recheck.
       await this.inOrder(notification.tag, () => {
         options.signal?.throwIfAborted();
-        notification.close();
+        options.check?.();
+        if (!this.hasIssued(notification.tag)) notification.close();
       });
       return;
     }
@@ -400,7 +414,7 @@ export class NotificationCleanup {
   private async closeInstance(
     tag: string,
     instance: string,
-    { minimumAge = false, resume = false, signal }: CloseOptions,
+    { minimumAge = false, resume = false, signal, check }: CloseOptions,
   ): Promise<void> {
     const closed = await this.inOrder(tag, async () => {
       signal?.throwIfAborted();
@@ -425,6 +439,7 @@ export class NotificationCleanup {
       if (target === undefined || pending.size > 0) return false;
       const stamp = notificationStamp(target);
       if (minimumAge && stamp !== null && Date.now() - stamp.shownAt < MINIMUM_AGE_MS) return false;
+      check?.();
       try {
         target.close();
         return true;
@@ -508,7 +523,7 @@ export class NotificationCleanup {
         const expires = Number(marker?.headers.get("x-rime-keep-until"));
         if (expires <= now) await cache.delete(url);
         else if (url.startsWith(this.revocationPrefix())) {
-          await this.collectRevocation(cache, url, listed);
+          await this.collectRevocation(cache, url);
         } else if (!url.startsWith(this.jobKey(""))) {
           const due = expires - KEEP_UNDISPLAYED_MS + MINIMUM_AGE_MS;
           if (due > now) this.schedule(due);
@@ -517,11 +532,13 @@ export class NotificationCleanup {
     );
   }
 
-  private async collectRevocation(cache: CleanupCache, url: string, listed: readonly Displayed[]) {
+  private async collectRevocation(cache: CleanupCache, url: string) {
     const [account, cutoff] = url.slice(this.revocationPrefix().length).split("/");
     const through = Number(cutoff);
-    if (account !== undefined && Number.isFinite(through))
-      await this.closeAccountNotices(decodeURIComponent(account), through, listed, false);
+    if (account === undefined || !Number.isFinite(through)) return;
+    const listed = await this.lookup();
+    if (listed === null) return;
+    await this.closeAccountNotices(decodeURIComponent(account), through, listed, false);
     await cache.delete(url);
   }
 

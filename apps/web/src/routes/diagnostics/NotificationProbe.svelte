@@ -13,12 +13,18 @@
   import { Connection, isAnchorProbe, rememberAnchorProbe } from "../../lib/storage/index.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
-  import { parseProbe, probeTrace, runProbe } from "../../lib/worker/notification-probe.ts";
+  import {
+    parseProbe,
+    probeTrace,
+    runProbe,
+    runTagProbe,
+  } from "../../lib/worker/notification-probe.ts";
 
   let { refresh }: { refresh: () => Promise<void> } = $props();
   const db = new Connection();
   const diagnostics = new WorkerDiagnostics(db);
   let showing = $state(false);
+  let tagResult = $state("");
   let busy = $state(false);
   let delay = $state<PutPushProbe["delay_minutes"]>(0);
   type Variant = PutPushProbe["variant"] | "v6a";
@@ -63,6 +69,22 @@
     } finally {
       await diagnostics.flush();
       await refresh();
+      showing = false;
+    }
+  }
+
+  async function showTagProbe(): Promise<void> {
+    if (showing) return;
+    showing = true;
+    tagResult = "T と U を表示しています。";
+    try {
+      const registration = await navigator.serviceWorker.getRegistration("/");
+      if (registration?.active === null || registration?.active === undefined)
+        throw new Error("inactive");
+      tagResult = (await runTagProbe(registration)).join("\n");
+    } catch {
+      tagResult = "P1 の表示または一覧を確認できませんでした。";
+    } finally {
       showing = false;
     }
   }
@@ -193,6 +215,10 @@
 <button type="button" onclick={showProbe} disabled={showing || !canShowFromPage}>
   試験通知を出す
 </button>
+<button type="button" onclick={showTagProbe} disabled={showing}>P1 の tag を確認</button>
+{#if tagResult}
+  <pre role="status">{tagResult}</pre>
+{/if}
 <div>
   <label>
     送信までの時間

@@ -1370,6 +1370,28 @@ test("N1: the unowned Q turn offers U before a candidate arriving after Q", () =
   expect(run.waits).toEqual([{ push: "0", at: 2499, count: 1, status: "shown" }]);
 });
 
+test("N1: the Q turn holds a new lease while the selected U is clearing a legacy slot", () => {
+  const machine = new NotificationArbiter("push", 0, 4000);
+  machine.dispatch(1400, { type: "migration", wouldAddThird: true });
+  machine.dispatch(1500, { type: "fallback", preparing: true });
+  expect(machine.dispatch(1850, { type: "timer" })).toContainEqual({
+    type: "close-legacy",
+    by: 1950,
+  });
+  expect(
+    machine
+      .dispatch(1851, {
+        type: "candidate",
+        candidate: approval(700),
+      })
+      .map(({ type }) => type),
+  ).toEqual(["recheck"]);
+  const clear = machine.dispatch(1920, { type: "migration-close", cleared: true });
+  expect(clear.find(({ type }) => type === "show")).toMatchObject({
+    request: { slot: "U", at: 1920 },
+  });
+});
+
 test("N2: E1 holds a late T until D minus 200 ms", () => {
   const item = approval(250);
   const run = simulate({

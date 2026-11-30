@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- validation and persistence share one fixed diagnostic schema
 import { PUSH_PROBE_VARIANTS, type PushProbeVariant } from "@rime/api-types";
 import { onSuccess, transact, write } from "./db.ts";
 import { connectionState } from "./connection-state.ts";
@@ -47,6 +48,12 @@ const localEvents = [
   "notice-cleanup-close",
   "notice-display-timeout",
   "notice-push-unshown",
+  "notice-push-pending",
+  "notice-shown-late",
+  "notice-r2d-late",
+  "notice-overlap",
+  "notice-legacy-overlap",
+  "notice-overwritten",
   "notice-general",
   "notice-temporary",
   "notice-approval",
@@ -128,6 +135,10 @@ export type Diagnostic = {
   attempt: string;
   job?: string;
   count?: number;
+  instance?: string;
+  request?: string;
+  reason?: string;
+  overlapStart?: number;
   probeVariant?: DiagnosticProbeVariant;
   probeLanding?: "load" | "hashchange";
 };
@@ -163,6 +174,7 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   }
 
   /** Local only. Never copy arbitrary data, URLs or exception text into the ring. */
+  // oxlint-disable-next-line eslint/max-lines-per-function -- validate each optional local field before writing
   local(
     event: DiagnosticEventFor<Mode>,
     details: {
@@ -170,6 +182,10 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       job?: string;
       count?: number;
       at?: number;
+      instance?: string;
+      request?: string;
+      reason?: string;
+      overlapStart?: number;
       probeVariant?: DiagnosticProbeVariant;
       probeLanding?: "load" | "hashchange";
     } = {},
@@ -190,6 +206,47 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       attempt,
       ...(job !== undefined && /^[0-9a-f]{64}$/u.test(job) && { job }),
       ...(count !== undefined && Number.isSafeInteger(count) && { count }),
+      ...(details.instance !== undefined &&
+        uuid.test(details.instance) && {
+          instance: details.instance,
+        }),
+      ...(details.request !== undefined &&
+        details.request.startsWith(attempt + ":") &&
+        /^[TU]:[1-3]$/u.test(details.request.slice(attempt.length + 1)) && {
+          request: details.request,
+        }),
+      ...(details.reason !== undefined &&
+        [
+          "T",
+          "U",
+          "legacy",
+          "legacy-exception",
+          "legacy-excess",
+          "replacement",
+          "general",
+          "approval",
+          "automatic",
+          "update",
+          "common",
+          "storage-unavailable",
+          "prior-pending",
+          "lookup-unavailable",
+          "no-slot",
+          "intent",
+          "unknown",
+          "blocked",
+          "slow",
+          "lease-expired",
+          "unsafe",
+          "rejected",
+          "overlap",
+        ].includes(details.reason) && {
+          reason: details.reason,
+        }),
+      ...(details.overlapStart !== undefined &&
+        Number.isSafeInteger(details.overlapStart) && {
+          overlapStart: details.overlapStart,
+        }),
       ...(RIME_NOTIFICATION_PROBE &&
         details.probeVariant !== undefined &&
         (details.probeVariant === "v6a" || PUSH_PROBE_VARIANTS.includes(details.probeVariant)) && {
