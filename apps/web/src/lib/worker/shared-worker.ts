@@ -487,8 +487,8 @@ export class SharedWorker {
       await Promise.all(
         retiring.map((notice) => this.options.notifier.retire(notice, { signal: active })),
       );
-      // The OS can accept close() yet leave the individual visible. The
-      // wake proceeds either way, and its final listing records the overlap.
+      // The OS can accept close() yet leave the individual visible. The wake
+      // uses its own listing to check capacity and record any overlap.
       await this.options.notifier.current(UPDATE_TAG);
     };
     try {
@@ -636,7 +636,7 @@ export class SharedWorker {
     ids: NoticeOwner,
     tag: string,
     { notices, common }: JobNoticeSnapshot,
-    delivery: Delivery,
+    delivery?: Delivery,
   ): Promise<boolean> {
     const owned =
       common.length === 0
@@ -649,7 +649,7 @@ export class SharedWorker {
     // Include the common slot that may settle or be issued in E1.
     const commonSlots = Math.max(
       owned.filter(Boolean).length,
-      delivery.arbiter.couldShowCommon ? 1 : 0,
+      delivery?.arbiter.couldShowCommon === true ? 1 : 0,
     );
     return notices.length + adding + commonSlots <= 2;
   }
@@ -659,17 +659,32 @@ export class SharedWorker {
     tag: string,
     lookup: JobNoticeSnapshot,
     lease: NoticeLease,
-    delivery: Delivery,
+    delivery?: Delivery,
   ): Promise<JobNoticeSnapshot | null> {
-    const legacy = lookup.notices.filter((notice) => notice.tag === temporaryTag(tag));
-    if (legacy.length === 0) return lookup;
+    const legacy = temporaryTag(tag);
+    if (!lookup.notices.some((notice) => notice.tag === legacy)) return lookup;
     if (await this.finalFits(ids, tag, lookup, delivery)) return lookup;
-    const retiring = legacy.filter((notice) => notificationStamp(notice) !== null);
+
+    let available = lookup;
+    if (delivery === undefined && lookup.common.length > 0) {
+      // A wake can reclaim an owned U. Count it until a fresh list confirms
+      // the close, since the OS can keep the notice after close() returns.
+      lease.check();
+      await this.closeOwnedCommon(ids, lease.signal);
+      lease.check();
+      const refreshed = await this.jobNotices(tag, ids.job);
+      if ("reason" in refreshed) return null;
+      if (await this.finalFits(ids, tag, refreshed)) return refreshed;
+      available = refreshed;
+    }
+    const retiring = available.notices.filter(
+      (notice) => notice.tag === legacy && notificationStamp(notice) !== null,
+    );
     if (retiring.length === 0) return null;
     lease.check();
     await Promise.all(retiring.map((notice) => this.options.notifier.retire(notice, lease)));
     lease.check();
-    const remaining = await this.jobNotices(tag, ids.job, delivery.instance, delivery.arbiter);
+    const remaining = await this.jobNotices(tag, ids.job, delivery?.instance, delivery?.arbiter);
     if ("reason" in remaining) return null;
     // retire() rechecks the individual before close. Require an independent
     // listing afterward so an OS that defers close leaves U as the fallback.
@@ -1399,10 +1414,7 @@ export class SharedWorker {
     if (overwritten) this.options.diagnostic?.("notice-overwritten", job);
     // C4 was checked by jobNotices. Let P1 replace a visible general T
     // so an explicit OS rejection leaves that notice visible.
-    const remaining =
-      delivery === undefined
-        ? lookup
-        : await this.ensureFinalSlot(ids, tag, lookup, lease, delivery);
+    const remaining = await this.ensureFinalSlot(ids, tag, lookup, lease, delivery);
     if (remaining === null) return "unsafe";
     const general = remaining.notices.find((notice) => {
       const stamp = notificationStamp(notice);
