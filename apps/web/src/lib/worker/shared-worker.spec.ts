@@ -2690,3 +2690,131 @@ test("L3: a push cannot close the approval while the previous display journal is
   }
   expect(await r.mailbox.read({ account, device, job })).toHaveProperty("approvalNotified", true);
 });
+
+async function advanceNoticeClock(start: number, target: number): Promise<void> {
+  /* oxlint-disable eslint/no-await-in-loop -- let fake-indexeddb settle between clock advances */
+  while (Date.now() - start < target) {
+    await vi.advanceTimersByTimeAsync(5);
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+}
+
+test.each([
+  { order: "E2", refuseEarlyClose: false },
+  { order: "E2", refuseEarlyClose: true },
+  { order: "E1 U first", refuseEarlyClose: false },
+  { order: "E1 T first", refuseEarlyClose: false },
+])(
+  "F1: $order keeps at most two physical notices (close refused: $refuseEarlyClose)",
+  async ({ order, refuseEarlyClose }) => {
+    const r = await rig();
+    await savePreferences(r.pageDb(), false, true);
+    const platform = notificationRig({ closeByTag: true, refuseEarlyClose });
+    const { notifier, current, listing } = platform;
+    const tag = jobTag(account, job);
+    const legacy = jobNotice(account, job, deadline, false);
+    const oldTag = `${tag}:temporary`;
+    legacy.options.tag = oldTag;
+    await notifier.show(legacy, crypto.randomUUID());
+    const eventId = hex(7);
+    r.inspect.mockResolvedValueOnce({ job_id: job, state: "open", session_applied: false });
+    r.outcome({
+      job_id: job,
+      state: "completed",
+      session_applied: false,
+      response_event_id: eventId,
+    });
+    const automatic = Promise.withResolvers<Awaited<ReturnType<typeof r.run>>>();
+    r.run.mockReturnValueOnce(automatic.promise);
+    const allowDisplay = Promise.withResolvers<void>();
+    const show = notifier.show;
+    const requested: string[] = [];
+    vi.spyOn(notifier, "show").mockImplementation(async (spec, id, details) => {
+      const target = spec.options.tag ?? "";
+      requested.push(target);
+      if (
+        (order === "E1 U first" && target === UPDATE_TAG) ||
+        (order === "E1 T first" && target === tag)
+      )
+        await allowDisplay.promise;
+      await show(spec, id, details);
+    });
+    if (order !== "E1 T first") current.mockRejectedValueOnce(new Error("first list unavailable"));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const start = Date.now();
+      const work = r
+        .make(notifier)
+        .push(push)
+        .then(() =>
+          listing()
+            .map((notice) => notice.tag)
+            .toSorted(),
+        );
+      const ready = { kind: "completed", eventId, automatic: true } as const;
+      const tFirst = order === "E1 T first";
+      if (tFirst) automatic.resolve(ready);
+      await advanceNoticeClock(start, tFirst ? 1000 : 1800);
+      expect(requested).toEqual(tFirst ? [tag, UPDATE_TAG] : [UPDATE_TAG]);
+      expect(listing().some((notice) => notice.tag === UPDATE_TAG)).toBe(order !== "E1 U first");
+      if (!tFirst) {
+        automatic.resolve(ready);
+        await advanceNoticeClock(start, 2250);
+      }
+      const common = platform.displayed.get(UPDATE_TAG);
+      allowDisplay.resolve();
+      await advanceNoticeClock(start, 2510);
+      const atPushEnd = await work;
+      expect(Math.max(...platform.counts)).toBeLessThanOrEqual(2);
+      expect(atPushEnd).toEqual([UPDATE_TAG, refuseEarlyClose ? oldTag : tag].toSorted());
+      const result = platform.displayed.get(tag);
+      expect(result === undefined ? false : notificationStamp(result)?.automatic).toBe(
+        !refuseEarlyClose,
+      );
+      expect(common !== undefined && platform.displayed.get(UPDATE_TAG) !== common).toBe(false);
+    } finally {
+      allowDisplay.resolve();
+      vi.useRealTimers();
+    }
+  },
+);
+
+test("F2: rejected approval replacement leaves the visible general T", async () => {
+  const r = await rig();
+  const platform = notificationRig({ closeByTag: true });
+  const { notifier, listing } = platform;
+  const giveOutcome = Promise.withResolvers<JobOutcome>();
+  r.inspect.mockReturnValueOnce(giveOutcome.promise);
+  const show = notifier.show;
+  const rejected = vi.fn<() => void>();
+  vi.spyOn(notifier, "show").mockImplementation((spec, id, details) => {
+    if (spec.approval !== true) return show(spec, id, details);
+    rejected();
+    return Promise.reject(new Error("approval rejected"));
+  });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const start = Date.now();
+    const work = r
+      .make(notifier)
+      .push(push)
+      .then(() => listing());
+    const tag = jobTag(account, job);
+    await advanceNoticeClock(start, 1700);
+    expect(listing().map((notice) => notice.tag)).toEqual([tag]);
+    const general = listing()[0];
+    expect(general?.data).not.toHaveProperty("approvalFence");
+    giveOutcome.resolve(wait);
+    await advanceNoticeClock(start, 2610);
+    const atPushEnd = await work;
+    expect(rejected).toHaveBeenCalled();
+    expect(Math.max(...platform.counts)).toBe(1);
+    expect(atPushEnd).toHaveLength(1);
+    expect(atPushEnd).toEqual([general]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
