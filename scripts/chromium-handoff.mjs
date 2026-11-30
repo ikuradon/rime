@@ -172,21 +172,43 @@ function approvalAttempts(output) {
   // The diagnostics view prints a registration summary before the allowlisted event rows.
   const [, events] = output.split("\n\n", 2);
   assert.ok(events, "diagnostics contains event rows");
+  const uuid = /[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/u.source;
+  const pattern = new RegExp(
+    [
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z /u.source,
+      `(${uuid}) ([a-z-]+)`,
+      /(?: job=[0-9a-f]{64})?(?: count=\d+)?/u.source,
+      `(?: instance=${uuid})?`,
+      /(?: source=(?:load|hashchange|pageshow|native|worker|banner|automatic))?/u.source,
+      /(?: route=(?:home|connect|other))?/u.source,
+      /(?: notice=(?:general|temporary|approval|automatic|update|probe|unknown))?/u.source,
+      /(?: result=(?:ok|failed|timeout|origin|path|search|query|open|awaiting_approval|completed|expired_with_response|closed|checking|ready|submitted|accepted|signature_expired))?/u
+        .source,
+      /(?: http=(?:2xx|3xx|4xx|5xx|unknown))?(?: durationMs=\d+)?(?: controlled=\d+)?(?: uncontrolled=\d+)?$/u
+        .source,
+    ].join(""),
+    "u",
+  );
   const rows = events
     .trim()
     .split("\n")
     .map((line) => {
-      const match =
-        /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z ([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}) ([a-z-]+)(?: job=[0-9a-f]{64})?(?: count=\d+)?$/u.exec(
-          line,
-        );
+      const match = pattern.exec(line);
       assert.ok(match, "diagnostic event row uses allowed fields");
       return { attempt: match[1], event: match[2] };
     });
+  assert.ok(
+    rows.some(({ event }) => event === "push-windows"),
+    "push window diagnostics exist",
+  );
   const groups = Map.groupBy(rows, ({ attempt }) => attempt);
   return [...groups.values()]
     .filter((group) => group.some(({ event }) => event === "push") === true)
-    .map((group) => group.map(({ event }) => event).filter((event) => event !== "lease-renew"));
+    .map((group) =>
+      group
+        .map(({ event }) => event)
+        .filter((event) => !["lease-renew", "push-windows"].includes(event)),
+    );
 }
 function active(cdp) {
   return cdp.events
