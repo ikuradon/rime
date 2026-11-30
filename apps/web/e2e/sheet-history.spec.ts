@@ -244,6 +244,62 @@ test.describe("再読み込み（3.3）", () => {
     }
   });
 
+  test("G1: 再読み込みの後、戻る → 進むで開き直し（最初の段階）、「×」は置き換えで項目が増えない", async ({
+    page,
+  }) => {
+    await fromOther(page);
+    await openSheet(page, "ふだんのシート", "plain");
+    await page.reload();
+    await expect(page.getByRole("dialog", { name: "ふだんのシート" })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(/\/ui-harness$/u);
+    await expect(sheet(page)).toHaveCount(0);
+    await expect(page.getByTestId("hold")).toHaveText("止めていません");
+    await page.goForward();
+    await expect(page.getByRole("dialog", { name: "ふだんのシート" })).toBeVisible();
+    await expect(page).toHaveURL(/sheet=plain$/u);
+    const length = await historyLength(page);
+    await page.getByRole("button", { name: "閉じる", exact: true }).click();
+    await expect(sheet(page)).toHaveCount(0);
+    await expect(page).toHaveURL(/\/ui-harness$/u);
+    expect(await historyLength(page)).toBe(length);
+    await expect(page.getByTestId("hold")).toHaveText("止めていません");
+  });
+
+  test("G1: 再読み込みの後のガード中の戻る → 確かめて閉じる → 進むで開き直し、「×」は置き換え", async ({
+    page,
+  }) => {
+    await fromOther(page);
+    await openSheet(page, "ガードのシート", "guard");
+    await page.reload();
+    await expect(page.getByRole("dialog", { name: "ガードのシート" })).toBeVisible();
+    await button(page, "始める").click();
+    await markDocument(page);
+    await page.goBack();
+    await page.waitForTimeout(300);
+    const same = await sameDocument(page);
+    test.info().annotations.push({
+      type: "chromium-guarded-back-after-reload (G1)",
+      description: same ? "same-document (beforeNavigate)" : "document load (not guarded, L100)",
+    });
+    if (same) {
+      await expect(confirmWindow(page)).toBeVisible();
+      await button(page, "中止して閉じる").click();
+    }
+    await expect(page).toHaveURL(/\/ui-harness$/u);
+    await expect(sheet(page)).toHaveCount(0);
+    await page.goForward();
+    await expect(page.getByRole("dialog", { name: "ガードのシート" })).toBeVisible();
+    await expect(page).toHaveURL(/sheet=guard$/u);
+    // 開き直したシートは最初の段階から（ガードは無い）。
+    await expect(page.getByRole("button", { name: "閉じる", exact: true })).toBeVisible();
+    const length = await historyLength(page);
+    await page.getByRole("button", { name: "閉じる", exact: true }).click();
+    await expect(sheet(page)).toHaveCount(0);
+    await expect(page).toHaveURL(/\/ui-harness$/u);
+    expect(await historyLength(page)).toBe(length);
+  });
+
   test("起動・一覧の読み込みの間は sheet= を消さず、見つかれば開く", async ({ page }) => {
     await page.goto(`/ui-harness?keep=1&sheet=target&t=${TARGET}#anchor`);
     await expect(page.getByRole("heading", { level: 1, name: "シートの試し" })).toBeVisible();
