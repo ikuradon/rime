@@ -26,9 +26,16 @@ export function notificationJob(tag: unknown): string | undefined {
   return /^rime-job:[0-9a-f]{64}:([0-9a-f]{64})(?::temporary)?$/u.exec(tag)?.[1];
 }
 
+interface DiagnosticClients {
+  matchAll(options: {
+    type: "window";
+    includeUncontrolled?: boolean;
+  }): Promise<readonly { id: string }[]>;
+}
+
 /** This snapshot is independent of the enumeration used to deliver a hint or a click. */
 export async function traceWindows(
-  clients: Clients,
+  clients: DiagnosticClients,
   diagnostics: WorkerDiagnostics<"worker">,
   event: "push-windows" | "click-windows",
   attempt: string,
