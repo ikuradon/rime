@@ -597,20 +597,19 @@ test.skipIf(!available)(
     const server = await launchDeviceServer(1);
     try {
       const { settings, client, row } = await legacyWide(server);
-      const failure = narrowedOnly(
-        await saveGrant(
-          { ...settings, log: losingProvisionalReply(settings.log) },
-          row,
-          v1Kept,
-        ).catch((error: unknown) => error),
-      );
+      const result = await saveGrant(
+        { ...settings, log: losingProvisionalReply(settings.log) },
+        row,
+        v1Kept,
+      ).catch((error: unknown) => error);
       // 仮記録はログにある（送ったか分からない）。「この操作は承認し直しをしていません」とは言わない。
+      // PR-2: P は、ログの未解決の仮記録（sentHead の後続）で決まり、同じ操作のまま確定まで進む（L-a）。
+      expect(result).not.toMatchObject({ state: "not_written" });
+      expect(result).toBe("reapproved");
       expect(
         [...(await snapshotOf(settings.log)).pending.values()].map(({ record }) => record.kind),
-      ).toContain("approve_session");
-      expect(failure.state).not.toBe("not_written");
-      expect(failure.state).toBe("unknown");
-      expect((await rowOf(settings, client)).permissions).toEqual({ methods: [], kinds: [] });
+      ).not.toContain("approve_session");
+      expect((await rowOf(settings, client)).permissions).toEqual(v1Kept);
     } finally {
       await server.close();
     }

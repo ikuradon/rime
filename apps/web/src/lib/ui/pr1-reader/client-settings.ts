@@ -1,0 +1,85 @@
+/*
+ * 試験用の固定の写し: PR-1（PR #108、`d4d84ce`）の読み手（`apps/web/src/lib/ui/client-settings.ts`）。製品からは import しない。
+ * PR-1 と PR-2 の写しの共存（設計 5.1.1 の R5）を、配備済みの旧い読み手の振る舞いで確かめるために、そのまま置く。
+ */
+import { ApiFailure, type ApiClient } from "../../api/index.ts";
+import type {
+  Collision,
+  LogDecision,
+  PermissionLog,
+  PermissionSnapshot,
+} from "../../sync/index.ts";
+
+type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
+
+/** 設定画面から行うクライアントの操作（設計書 4.4.5〜4.4.7）。 */
+export interface ClientSettings {
+  api: ApiClient;
+  log: PermissionLog;
+  accountId: string;
+  signerKey: string;
+  /** 中断した設定操作を残す保存先。画面では localStorage。 */
+  pending?: PendingStorage;
+  /** 設定からの承認の写しを進める排他の Web Lock。画面では navigator.locks（試験で、別のロックの範囲を作る）。 */
+  locks?: Pick<LockManager, "request">;
+}
+
+const MAX_ATTEMPTS = 4;
+
+/** 追記を送ったが、確定したか分からない（code は従来どおり unavailable）。読めずに送らなかったときは使わない。 */
+export class AppendUnknown extends ApiFailure {
+  constructor() {
+    super("unavailable");
+  }
+}
+
+/**
+ * 権限ログへの追記。head が進んでいたら（behind）読み直して数回やり直す。
+ * 返り値は、この記録が確定した位置（seq。同じ内容がすでに確定していたらその位置）。
+ * `shouldAppend` が書かないと決めたときは undefined。
+ */
+export async function append(
+  settings: ClientSettings,
+  decision: LogDecision,
+  shouldAppend?: (snapshot: PermissionSnapshot) => Promise<boolean>,
+): Promise<number | undefined> {
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    const snapshot = await snapshotOf(settings.log);
+    if (shouldAppend !== undefined && !(await shouldAppend(snapshot))) return undefined;
+    const reply = await settings.log.appendDecision(snapshot, decision);
+    if (reply.result === "appended") return reply.seq;
+    // 同じ内容の記録がすでに確定している（確定のあとで中断した）なら、完了として扱う。別の内容は衝突のまま。
+    if (reply.result === "tag_taken" && sameDecision(reply.collision, decision)) return reply.seq;
+    // 送ったあとの unavailable は、サーバで確定したか分からない（応答や H + 1 の読み直しを失った）。
+    if (reply.result === "unavailable") throw new AppendUnknown();
+    if (reply.result !== "behind") break;
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  throw new ApiFailure("conflict");
+}
+
+export function sameDecision(collision: Collision, decision: LogDecision): boolean {
+  const taken = collision.kind === "record" ? collision.record : undefined;
+  if (
+    taken === undefined ||
+    !("operationId" in taken) ||
+    !("operationId" in decision) ||
+    taken.kind !== decision.kind ||
+    taken.operationId !== decision.operationId
+  )
+    return false;
+  if (taken.kind === "restrict" && decision.kind === "restrict")
+    return taken.client === decision.client && taken.effect.kind === decision.effect.kind;
+  return true;
+}
+
+export async function snapshotOf(log: PermissionLog): Promise<PermissionSnapshot> {
+  const result = await log.catchUp();
+  if (result.result !== "current") throw new ApiFailure("unavailable");
+  return result.snapshot;
+}
+
+export function pendingStorage(settings: ClientSettings): PendingStorage {
+  return settings.pending ?? localStorage;
+}

@@ -1111,6 +1111,8 @@ interface ProductionShared {
   jobs: Jobs;
   request: (id: string, method: string, params: string[]) => Promise<string>;
   failures: unknown[];
+  /** この接続への、要求 `id` の応答（kind 24133）を待つ。購読を始めてから解決する（返り値は応答を待つ関数）。 */
+  nextReply: (id: string) => Promise<() => Promise<unknown>>;
 }
 
 /** 本番の共有のセッション: 接続の承認のあと、次の署名を自動で行う。`after` は、そのあとの同じ接続での確かめ。 */
@@ -1245,7 +1247,34 @@ async function productionShared(
       entries: [{ job: sign, eventKind: 1, client: getPublicKey(client) }],
     });
     expect((await jobs.outcome(sign)).user_signature).toBeDefined();
-    await after?.({ api, device, client, jobs, request, failures });
+    const nextReply = async (id: string) => {
+      const listening = Promise.withResolvers<void>();
+      const received = Promise.withResolvers<unknown>();
+      const subscription = pool.subscribeMany(
+        [fixture.builtin],
+        // kind 24133 は保存されない（ephemeral）ので、購読のあとに届く応答だけを受ける。
+        { kinds: [24133], authors: [signerKey], "#p": [getPublicKey(client)] },
+        {
+          oneose: () => {
+            listening.resolve();
+          },
+          onevent: (event) => {
+            // 前の要求の応答が届くこともあるので、要求の id で選ぶ。
+            const answer: unknown = JSON.parse(nip44.decrypt(event.content, conversation));
+            if (isRecord(answer) && answer["id"] === id) received.resolve(answer);
+          },
+          maxWait: 5000,
+        },
+      );
+      await listening.promise;
+      return async (): Promise<unknown> => {
+        const reply = await Promise.race([received.promise, delay(5000, null, { ref: false })]);
+        subscription.close();
+        if (reply === null) throw new Error("Missing reply on relay");
+        return reply;
+      };
+    };
+    await after?.({ api, device, client, jobs, request, failures, nextReply });
   } finally {
     pool.destroy();
     dispose(device);
@@ -1258,7 +1287,7 @@ async function productionShared(
 test.skipIf(!e2eEnabled)(
   "production shared session completes an approval and automatically signs the next request; then, with the server row still known, a block in the permission log stops a new job before A signs (I3b-2t 5.1.1)",
   () =>
-    productionShared(async ({ api, device, client, jobs, request, failures }) => {
+    productionShared(async ({ api, device, client, jobs, request, failures, nextReply }) => {
       const clientKey = getPublicKey(client);
       await append(device.log, {
         kind: "restrict",
@@ -1269,6 +1298,7 @@ test.skipIf(!e2eEnabled)(
       // サーバの受付の行は known のまま（ログの block は、サーバの行を変えない）。サーバは、この行の要求をジョブとして渡す。
       const { sessions } = await api.request<ClientSessionList>("GET", "/v1/sessions");
       expect(sessions.find((row) => row.client_key === clientKey)?.state).toBe("known");
+      const reply = await nextReply("blocked-sign");
       const blocked = await request("blocked-sign", "sign_event", [
         JSON.stringify({
           kind: 1,
@@ -1279,9 +1309,14 @@ test.skipIf(!e2eEnabled)(
       ]);
       expect(failures).toEqual([]);
       // 端末は追随した権限ログで判断し（block なら拒否）、A の署名に至らない。権限はサーバの行の known から決めない。
+      // ジョブは処理されて終わり（open や承認待ちのまま緑にしない）、ユーザーの署名は無い。応答は block の拒否。
       const outcome = await jobs.outcome(blocked);
-      expect(outcome.state).not.toBe("awaiting_approval");
+      expect(outcome).toMatchObject({ state: "completed" });
       expect(outcome.user_signature).toBeUndefined();
+      expect(outcome.response_event_id).toBeDefined();
+      const answer = await reply();
+      expect(answer).toMatchObject({ id: "blocked-sign", error: "blocked" });
+      expect(answer).not.toHaveProperty("result");
       const autoSigned: unknown = await rawGet(device.db, STORES.permissionLog, [
         api.origin,
         device.account,

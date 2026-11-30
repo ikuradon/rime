@@ -222,7 +222,7 @@ function cancelCopyOf(failure: unknown): PendingApproval {
   return failure.op;
 }
 
-const copyKey = (operationId: string, version = 1) =>
+const copyKey = (operationId: string, version = 2) =>
   `rime.settings-approval/${version}/${ACCOUNT}/${operationId}`;
 
 // ───── R3: 期限 ─────
@@ -472,20 +472,21 @@ test("R5: new keys never match the old reader's prefix", async () => {
   );
 });
 
-test("R5: a copy of a newer version is not touched, and the same operation's version-1 copy is not advanced", async () => {
+test("R5: a copy of a newer version is not touched, and the same operation's older copy is not advanced", async () => {
   const log = new FakeLog();
   const { api, starts } = fakeApi([]);
   const settings = settingsWith(log, api);
   const op = await copyOf(log);
   writeCopy(settings, op);
-  const newer = JSON.stringify({ v: 2, stage: "provisional", operationId: op.operationId });
-  localStorage.setItem(copyKey(op.operationId, 2), newer);
+  // この読み手（版 2）の知らない版 3 の写し。
+  const newer = JSON.stringify({ v: 3, stage: "unknown-stage", operationId: op.operationId });
+  localStorage.setItem(copyKey(op.operationId, 3), newer);
   expect(newerOperations(settings)).toEqual([op.operationId]);
   expect(loadPending(settings)).toEqual([]);
   await expect(continueApproval(settings, op)).rejects.toBeInstanceOf(ApprovalNewer);
   expect(await reapprovalOutcome(settings, op)).toBe("newer");
   expect(starts).toEqual([]);
-  expect(localStorage.getItem(copyKey(op.operationId, 2))).toBe(newer);
+  expect(localStorage.getItem(copyKey(op.operationId, 3))).toBe(newer);
   expect(log.pending.has(op.operationId)).toBe(true);
 });
 
