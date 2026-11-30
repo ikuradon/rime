@@ -1,6 +1,14 @@
 // シートの URL（docs/ui-sheets.md 3.1・3.3）。
 import { expect, test } from "vite-plus/test";
-import { sameTarget, sheetFromUrl, withSheet, withoutSheet, type SheetKinds } from "./sheet-url.ts";
+import {
+  sameTarget,
+  SheetUrlError,
+  sheetFromUrl,
+  validTarget,
+  withSheet,
+  withoutSheet,
+  type SheetKinds,
+} from "./sheet-url.ts";
 
 const kinds: SheetKinds = {
   add: {},
@@ -51,4 +59,20 @@ test("compares the kind and every target parameter", () => {
   expect(sameTarget({ kind: "add", params: {} }, { kind: "device", params: { d: key } })).toBe(
     false,
   );
+});
+
+test("F4: refuses to write a kind, a parameter or a shape the page did not define", () => {
+  const page = new URL("https://rime.example/devices");
+  for (const target of [
+    { kind: "connect", params: {} },
+    { kind: "toString", params: {} },
+    { kind: "add", params: { unexpected: "demo-input" } },
+    { kind: "device", params: {} },
+    { kind: "device", params: { d: "nostrconnect://secret" } },
+    { kind: "device", params: { d: key, extra: "1" } },
+  ]) {
+    expect(validTarget(kinds, target)).toBe(false);
+    expect(() => withSheet(page, kinds, target)).toThrow(SheetUrlError);
+  }
+  expect(validTarget(kinds, { kind: "device", params: { d: key } })).toBe(true);
 });

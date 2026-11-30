@@ -96,15 +96,21 @@
 
   // 起動と一覧の読み込みの試し（3.3）: 読み終えるまでは `sheet=target` を消さない。
   let listLoaded = $state(false);
-  onMount(() => {
-    const timer = setTimeout(() => {
+  let listTimer: ReturnType<typeof setTimeout> | undefined;
+  function loadList(delay: number): void {
+    clearTimeout(listTimer);
+    listLoaded = false;
+    listTimer = setTimeout(() => {
       listLoaded = true;
-    }, 600);
+    }, delay);
+  }
+  onMount(() => {
+    loadList(600);
     const stopRecheck = onAutoNavigationRelease(() => {
       harness.rechecks += 1;
     });
     return () => {
-      clearTimeout(timer);
+      clearTimeout(listTimer);
       stopRecheck();
     };
   });
@@ -155,7 +161,32 @@
       承認待ちを置く（試し）
     </button>
   </div>
+  <div class="actions">
+    <button type="button" class="secondary" onclick={() => loadList(3000)}>
+      一覧を読み直す（3 秒）
+    </button>
+    <button
+      type="button"
+      class="secondary"
+      onclick={() => void sheets.open("plain", { unexpected: "demo-input" })}
+    >
+      引数の違うシート（試し）
+    </button>
+    <button type="button" class="secondary" onclick={() => void sheets.open("connect")}>
+      表に無いシート（試し）
+    </button>
+    <button
+      type="button"
+      class="secondary"
+      onclick={() => void sheets.open("target", { t: "secret-value" })}
+    >
+      形の違う対象（試し）
+    </button>
+  </div>
   <p><a href={resolve("/ui-harness/other")}>別のルートへ</a></p>
+  <p>
+    <a href={resolve(`/ui-harness?sheet=target&t=${TARGET}`)}>対象のあるシート（URL のリンク）</a>
+  </p>
   <dl class="harness-status">
     <dt>ページの寿命の中止</dt>
     <dd data-testid="lifetime">{harness.lifetimeAborts}</dd>

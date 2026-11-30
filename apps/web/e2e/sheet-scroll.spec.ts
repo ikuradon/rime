@@ -155,6 +155,32 @@ test.describe("キーボード（visualViewport の差し替え）", () => {
     expect(await dialog.evaluate((element) => element.getAttribute("style"))).toBeNull();
   });
 
+  test.describe("中央の窓（F3）", () => {
+    test.use({ viewport: { width: 844, height: 600 }, isMobile: false, hasTouch: true });
+
+    test("中央の窓でも、焦点のある入力と下のボタンが見える領域に収まる", async ({ page }) => {
+      await openHarness(page);
+      await openSheet(page, "入力のあるシート", "input");
+      expect(await page.locator(".sheet-grabber").isVisible()).toBe(false);
+      await page.getByLabel("名前").focus();
+      await viewport(page, 250, 20, "resize");
+      await expect(sheet(page)).toHaveAttribute("data-keyboard", "open");
+      const box = await sheet(page).boundingBox();
+      expect(box?.y ?? 0).toBeGreaterThanOrEqual(20 - 0.5);
+      expect((box?.y ?? 0) + (box?.height ?? 0)).toBeLessThanOrEqual(270 + 0.5);
+      const submit = await page.getByTestId("input-submit").boundingBox();
+      expect((submit?.y ?? 0) + (submit?.height ?? 0)).toBeLessThanOrEqual(270 + 0.5);
+      const input = await page.getByLabel("名前").boundingBox();
+      expect(input?.y ?? 0).toBeGreaterThanOrEqual(20 - 0.5);
+      expect((input?.y ?? 0) + (input?.height ?? 0)).toBeLessThanOrEqual(270 + 0.5);
+      // キーボードを閉じたら、元の中央の窓へ戻る。
+      await viewport(page, 600, 0, "resize");
+      await expect(sheet(page)).not.toHaveAttribute("data-keyboard", "open");
+      const back = await sheet(page).boundingBox();
+      expect(Math.abs((back?.y ?? 0) + (back?.height ?? 0) / 2 - 300)).toBeLessThan(1.5);
+    });
+  });
+
   test("入力に焦点が無ければ、見える高さが縮んでも変えない（開いた直後にキーボードを出さない）", async ({
     page,
   }) => {

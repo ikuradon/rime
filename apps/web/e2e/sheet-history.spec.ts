@@ -356,3 +356,64 @@ test.describe("連続の操作と確定の後の戻る", () => {
     await expect(page.getByTestId("busy")).toHaveText("idle");
   });
 });
+
+test.describe("差し戻し 1（t252）", () => {
+  test("F1: 読み込み中の対象を戻るで取り消すと、自動遷移の止めが外れて見直す", async ({ page }) => {
+    await openHarness(page);
+    await expect(page.getByTestId("hold")).toHaveText("止めていません");
+    await button(page, "一覧を読み直す（3 秒）").click();
+    await page.getByRole("link", { name: "対象のあるシート（URL のリンク）" }).click();
+    await expect(page).toHaveURL(new RegExp(`sheet=target&t=${TARGET}$`, "u"));
+    await expect(page.getByTestId("hold")).toHaveText("止めています");
+    await expect(sheet(page)).toHaveCount(0);
+    const rechecks = Number(await page.getByTestId("rechecks").textContent());
+    await page.goBack();
+    await expect(page).toHaveURL(/\/ui-harness$/u);
+    await expect(page.getByTestId("hold")).toHaveText("止めていません");
+    await expect(page.getByTestId("rechecks")).toHaveText(String(rechecks + 1));
+    // 一覧を読み終えても、取り消した対象は開かない。
+    await page.waitForTimeout(3300);
+    await expect(sheet(page)).toHaveCount(0);
+    await expect(page.getByTestId("hold")).toHaveText("止めていません");
+  });
+
+  test("F2: 確かめの窓を出したまま戻っても、窓を閉じるとシートの元の焦点へ戻る", async ({
+    page,
+  }) => {
+    await openHarness(page);
+    await openGuarded(page);
+    await button(page, "中止する").click();
+    await expect(button(page, "操作を続ける")).toBeFocused();
+    await page.goBack();
+    await expect(page).toHaveURL(/sheet=guard/u);
+    await expect(page.getByTestId("busy")).toHaveText("idle");
+    await expect(confirmWindow(page)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(confirmWindow(page)).toHaveCount(0);
+    await expect(button(page, "中止する")).toBeFocused();
+    // 「続ける」で閉じても同じ。
+    await button(page, "中止する").click();
+    await page.goBack();
+    await expect(page.getByTestId("busy")).toHaveText("idle");
+    await button(page, "操作を続ける").click();
+    await expect(button(page, "中止する")).toBeFocused();
+  });
+
+  for (const name of [
+    "引数の違うシート（試し）",
+    "表に無いシート（試し）",
+    "形の違う対象（試し）",
+  ]) {
+    test(`F4: ${name}は開かず、URL にも履歴にも書かない`, async ({ page }) => {
+      await openHarness(page);
+      const length = await historyLength(page);
+      await button(page, name).click();
+      await page.waitForTimeout(300);
+      await expect(sheet(page)).toHaveCount(0);
+      await expect(page).toHaveURL(/\/ui-harness$/u);
+      expect(await historyLength(page)).toBe(length);
+      expect(page.url()).not.toMatch(/demo-input|secret|sheet=/u);
+      await expect(page.getByTestId("hold")).toHaveText("止めていません");
+    });
+  }
+});
