@@ -468,22 +468,36 @@ export class SharedWorker {
   }
 
   private async closeOwnedCommon(ids: NoticeOwner, signal: AbortSignal): Promise<void> {
-    const listed = await this.currentNotice(undefined, UPDATE_TAG);
-    if (listed === null) return;
-    await this.within(
-      Promise.all(
-        listed.map(async (notice) => {
-          if (
-            notificationStamp(notice)?.commonReason !== "intent" &&
-            (await this.ownsCommon(ids, notice))
-          ) {
-            signal.throwIfAborted();
-            await this.options.notifier.retire(notice, { signal });
-          }
-        }),
-      ),
-      NOTIFICATION_LOOKUP_MS,
-    );
+    const budget = new AbortController();
+    const active = either(signal, budget.signal);
+    const close = async () => {
+      const listed = await this.options.notifier.current(UPDATE_TAG);
+      const owned = await Promise.all(
+        listed.map(async (notice) =>
+          notificationStamp(notice)?.commonReason !== "intent" &&
+          (await this.ownsCommon(ids, notice))
+            ? notice
+            : undefined,
+        ),
+      );
+      active.throwIfAborted();
+      const retiring = owned.filter((notice) => notice !== undefined);
+      if (retiring.length === 0) return;
+      await Promise.all(
+        retiring.map((notice) => this.options.notifier.retire(notice, { signal: active })),
+      );
+      // The OS can accept close() yet leave the individual visible. The
+      // wake proceeds either way, and its final listing records the overlap.
+      await this.options.notifier.current(UPDATE_TAG);
+    };
+    try {
+      await this.within(
+        close().catch(() => {}),
+        NOTIFICATION_LOOKUP_MS,
+      );
+    } finally {
+      budget.abort();
+    }
   }
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- emit overlap and late visibility from the same OS snapshot
@@ -811,9 +825,9 @@ export class SharedWorker {
 
   async cleanup(): Promise<void> {
     try {
+      const intents = await this.notifications.cleanups();
       const shown = await this.currentNotice();
       if (shown === null) return;
-      const intents = await this.notifications.cleanups();
       const retiring = new Set<Displayed[number]>();
       await Promise.all(
         intents.map(async (intent) => {
