@@ -11,13 +11,23 @@ import { Connection } from "../../lib/storage/connection.ts";
 import type { Account } from "../../lib/ui/account-flow.ts";
 import { watchApprovalsForSheets } from "../../lib/ui/sheet/approval-watch.ts";
 import type { SharedApprovalRow } from "../../lib/worker/shared-mailbox.ts";
+import { harnessHooks } from "./harness-state.svelte.ts";
 
 const accountId = "a".repeat(64);
 const device = "b".repeat(64);
 const job = "c".repeat(64);
 const deadline = 4102444800000;
 
-export const watch = $state({ running: false, requests: 0 });
+/**
+ * `evaluated`: 照合の返事のあと、見張りが結果を評価した時点（`api.now()` を読んだ時点）のシートの制御の状態
+ * （`busy`）。差し戻し 2 で、照合の完了が積み直しの最中（`restacking`）に入ったことを確かめる。
+ */
+export const watch = $state({ running: false, requests: 0, evaluated: "" });
+let busyProbe: () => string = () => "";
+
+export function observeBusy(probe: () => string): void {
+  busyProbe = probe;
+}
 
 const row: SharedApprovalRow = {
   account: accountId,
@@ -40,22 +50,26 @@ const outcome: JobOutcome = {
 
 export function startHarnessWatcher(): () => void {
   const gate = Promise.withResolvers<void>();
-  Reflect.set(globalThis, "rimeUiHarness", {
-    releaseOutcome: () => {
-      gate.resolve();
-    },
-  });
+  let answered = false;
+  harnessHooks()["releaseOutcome"] = () => {
+    gate.resolve();
+  };
   const request = async (): Promise<JobOutcome> => {
     watch.requests += 1;
     await gate.promise;
+    answered = true;
     return outcome;
+  };
+  const now = (): number => {
+    if (answered && watch.evaluated === "") watch.evaluated = busyProbe();
+    return Date.now();
   };
   const db = new Connection();
   const account = {
     accountId,
     key: { publicKey: device },
     rt: { db },
-    api: { now: () => Date.now(), withSignal: () => ({ protocol: 2, request }) },
+    api: { now, withSignal: () => ({ protocol: 2, request }) },
   } as unknown as Account;
   const watcher = watchApprovalsForSheets(
     account,
@@ -72,5 +86,6 @@ export function startHarnessWatcher(): () => void {
     db.close();
     watch.running = false;
     watch.requests = 0;
+    watch.evaluated = "";
   };
 }

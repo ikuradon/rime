@@ -11,3 +11,16 @@ export const harness = $state({
   /** 自動遷移の見直しを頼まれた回数。 */
   rechecks: 0,
 });
+
+/**
+ * 試験が `globalThis.rimeUiHarness` から呼ぶ仕掛け（試しのページだけ）。照合の返事と、拒否した戻るの積み直しの
+ * 一時停止（差し戻し 2: 照合の完了を積み直しの区間に入れる）。
+ */
+const hooks: Record<string, unknown> = {
+  rechecks: () => harness.rechecks,
+};
+
+export function harnessHooks(): Record<string, unknown> {
+  Reflect.set(globalThis, "rimeUiHarness", hooks);
+  return hooks;
+}

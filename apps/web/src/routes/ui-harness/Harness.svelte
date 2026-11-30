@@ -3,7 +3,7 @@
   // ふだんのシート・ガードのシート・入力のあるシート・長い本文のシート・シートからシート・対象のあるシート。
   // ページの寿命は、実際のページと同じく、実際にルートを離れたときだけ終える（3.2）。
   import { onDestroy, onMount } from "svelte";
-  import { afterNavigate } from "$app/navigation";
+  import { afterNavigate, onNavigate } from "$app/navigation";
   import { resolve } from "$app/paths";
   import Sheet from "../../lib/ui/components/Sheet.svelte";
   import { createSheetController, type SheetGuard } from "../../lib/ui/sheet/controller.svelte.ts";
@@ -13,8 +13,8 @@
     setPendingApprovals,
   } from "../../lib/ui/sheet/auto-navigation.svelte.ts";
   import Counted from "./Counted.svelte";
-  import { harness } from "./harness-state.svelte.ts";
-  import { startHarnessWatcher, watch } from "./harness-watcher.svelte.ts";
+  import { harness, harnessHooks } from "./harness-state.svelte.ts";
+  import { observeBusy, startHarnessWatcher, watch } from "./harness-watcher.svelte.ts";
 
   const TARGET = "0123456789abcdef";
   const KNOWN = new Set([TARGET]);
@@ -133,6 +133,26 @@
     },
   });
 
+  observeBusy(() => sheets.busy);
+
+  // 拒否した戻るの積み直し（ガードのシートの URL への浅い goto）を、試験が外すまで止める。止めている間、
+  // 制御は `restacking` のまま（URL はもう積み直してあり、確かめの窓はまだ出ない）。
+  let restackGate: PromiseWithResolvers<void> | undefined;
+  const hooks = harnessHooks();
+  hooks["pauseRestack"] = () => {
+    restackGate = Promise.withResolvers<void>();
+  };
+  hooks["resumeRestack"] = () => {
+    restackGate?.resolve();
+    restackGate = undefined;
+  };
+  onNavigate(async (navigation) => {
+    const gate = restackGate;
+    if (gate === undefined || navigation.type !== "goto") return;
+    if (navigation.to?.url.searchParams.get("sheet") !== "guard") return;
+    await gate.promise;
+  });
+
   let stopWatcher: (() => void) | undefined;
   onDestroy(() => {
     stopWatcher?.();
@@ -224,6 +244,8 @@
     <dd data-testid="watcher">{watch.running ? "動いています" : "止まっています"}</dd>
     <dt>照合の問い合わせ</dt>
     <dd data-testid="outcome-requests">{watch.requests}</dd>
+    <dt>照合を評価したときの制御</dt>
+    <dd data-testid="outcome-evaluated">{watch.evaluated}</dd>
     <dt>見直し</dt>
     <dd data-testid="rechecks">{harness.rechecks}</dd>
     <dt>制御</dt>
