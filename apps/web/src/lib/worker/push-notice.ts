@@ -87,8 +87,10 @@ export class PushNotice {
       .catch(() => {});
   }
 
-  dispatch(event: Event): void {
-    for (const effect of this.#arbiter.dispatch(Date.now(), event)) this.#perform(effect);
+  dispatch(event: Event): readonly Effect[] {
+    const effects = this.#arbiter.dispatch(Date.now(), event);
+    for (const effect of effects) this.#perform(effect);
+    return effects;
   }
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- dispatch each arbiter effect in order
@@ -195,13 +197,16 @@ export class PushNotice {
         abandon(value ?? "unsafe");
         return;
       }
+      let issued = false;
       try {
         check();
         this.#prepared.set(candidate.id, value);
-        this.dispatch({ type: "prepared", generation });
+        issued = this.dispatch({ type: "prepared", generation }).some(
+          (effect) => effect.type === "show" && effect.request.candidate?.id === candidate.id,
+        );
+      } finally {
         this.#prepared.delete(candidate.id);
-      } catch {
-        await value.cancel();
+        if (!issued) await value.cancel();
       }
     } catch {
       abandon("unsafe");
