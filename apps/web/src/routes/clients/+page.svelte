@@ -9,6 +9,7 @@
     approveClient,
     CancelPending,
     continueApproval,
+    copySaved,
     discardUnverifiable,
     listClients,
     logoutClient,
@@ -24,6 +25,7 @@
   import {
     approvalFailureText,
     cancelText,
+    DISCARD_KEPT,
     LEGACY_IN_FLIGHT,
     NEWER_COPY,
     NOT_RECORDED,
@@ -43,6 +45,7 @@
     revokeScope,
     saveGrant,
     setSignKind,
+    settledFailure,
     SingleUnsettled,
     unblockClient,
     type NarrowResult,
@@ -238,6 +241,12 @@
           // メモリの写しで今続ける手段を残す（保存を読めない・書けないとき、全体の文だけにしない。PR-3）。
           earlier.set(op.operationId, { client: op.client, phase: "unconfirmed", op });
           outcomes.set(op.operationId, { op, failure });
+        } else if (at === undefined && failure !== undefined && !settledFailure(failure)) {
+          // 保存から再開した単段の操作の、結果の種類を決めない失敗（進める直前の保存の読み直しの失敗、通信のエラーなど）:
+          // 初回の操作と同じく、手元の操作で結果を照合し、続けられる結果なら写しと保存の状況を操作ごとの通知に持つ
+          // （差し戻し 1。保存を読めないあいだ、承認の流れは cancel 以外を進めない＝ R5 のまま）。
+          earlier.set(op.operationId, { client: op.client, phase: "unconfirmed", op });
+          outcomes.set(op.operationId, { op, failure });
         } else if (failure === undefined) others += 1;
         else otherFailure ??= failure;
       });
@@ -336,6 +345,21 @@
     /* oxlint-enable eslint/no-await-in-loop */
   }
 
+  /**
+   * 再開の報告の無い、続けられる操作を、このページのメモリの写しで続けるか（`continueApproval`）。保存に写しが無い
+   * （書けなかった）取り消しと、仮記録の結果の分からない操作は続ける（R5）。保存に写しが無い・分からないと伝えた操作
+   * （`note`）と、保存の状況を読み直して保存にあると確かめられない単段の操作も、段階に依らず続ける（PR-3・差し戻し 1。
+   * 「続ける」のボタンが、保存からの再開に任せて何もしない、とならないように）。保存を読めなければ、承認の流れが cancel
+   * だけ進める。
+   */
+  function fromMemory(current: ClientSettings, entry: NarrowingEntry): boolean {
+    const held = entry.op;
+    if (held === undefined) return false;
+    if (held.stage === "cancel" || held.stage === "provisional" || entry.note !== undefined)
+      return true;
+    return entry.narrowedAt === undefined && copySaved(current, held) !== true;
+  }
+
   /** 一つの操作の様子を、再開の結果か手元の写しの照合から決め直す（決められなければ undefined）。 */
   async function settleEntry(
     current: ClientSettings,
@@ -344,6 +368,8 @@
   ): Promise<NarrowingEntry | undefined> {
     let phase: NarrowingPhase | undefined;
     let failure: unknown = outcome?.failure ?? null;
+    // 単段の操作（narrowedAt を持たない）は、照合のあとに写しの保存の状況を読み直す（差し戻し 1）。
+    const single = entry.narrowedAt === undefined;
     let op = outcome?.op ?? entry.op;
     if (outcome?.failure === null) phase = "reapproved";
     else if (outcome !== undefined)
@@ -351,11 +377,8 @@
     else if (
       SAVED_PHASES.has(entry.phase) &&
       entry.op !== undefined &&
-      (entry.op.stage === "cancel" || entry.op.stage === "provisional" || entry.note !== undefined)
+      fromMemory(current, entry)
     ) {
-      // 保存に写しが無い（書けなかった）取り消しと、仮記録の結果の分からない操作も、メモリの写しで続ける（R5）。
-      // 保存に写しが無い・分からないと伝えた操作（`note`）は、段階に依らず、メモリの写しで続ける（PR-3。「続ける」の
-      // ボタンが、保存からの再開に任せて何もしない、とならないように）。保存を読めなければ、承認の流れが cancel だけ進める。
       const held = entry.op;
       failure = await continueApproval(current, held).then(
         () => null,
@@ -372,7 +395,14 @@
       ...rest,
       ...(op === undefined ? {} : { op }),
       ...detail,
-      ...nextSaving(entry, phase, failure, detail.residue === true, op),
+      ...nextSaving(
+        entry,
+        phase,
+        failure,
+        detail.residue === true,
+        op,
+        single && op !== undefined ? () => copySaved(current, op) : undefined,
+      ),
       phase,
     };
   }
@@ -390,6 +420,7 @@
     failure: unknown,
     residue: boolean,
     op: PendingApproval | undefined,
+    reread?: () => boolean | undefined,
   ): { note?: string; saved?: true; stuck?: true } {
     if (!SAVED_PHASES.has(phase)) return {};
     const stuck =
@@ -400,6 +431,8 @@
     if (residue) return marked;
     const reported = savedReport(failure);
     if (reported !== undefined) return { ...saveState(reported.saved), ...marked };
+    // 失敗が保存の状況を伝えない単段の操作（通常のエラー、保存のキューに載らなかった）は、照合のあとに読み直す。
+    if (reread !== undefined) return { ...saveState(reread()), ...marked };
     const toCancel =
       (phase === "cancelling" || phase === "expired") &&
       entry.phase !== "cancelling" &&
@@ -690,7 +723,7 @@
   /**
    * 後続を、この端末のログで確かめられないまま残った provisional の写しを、利用者の明示の操作で片付ける（PR-3）。
    * 権限ログには書かず、許可は変えない。承認の流れが Web Lock の下で読み直し、片付けてよいと確かめたときだけ写しを消す。
-   * 消したら、この操作の結果は「確かめられない」とだけ言う。消さなかったら、同じ照合を続ける。
+   * 消したら、この操作の結果は「確かめられない」とだけ言う。消さなかったら、写しを保ち、片付けなかったことだけを言う（承認・取り消しは進めない）。
    */
   async function discardCopy(client: string, op: PendingApproval | undefined): Promise<void> {
     const current = settings();
@@ -707,7 +740,10 @@
           const { op: _held, note: _note, saved: _saved, stuck: _stuck, ...rest } = shown;
           narrowings.set(client, { ...rest, ...unknown });
         }
-      } else await continueApprovals(current);
+      } else {
+        // 片付けを見送った: 写しはそのまま。承認・取り消しの再開はしない（その通知の続ける操作に任せる。差し戻し 1）。
+        notice = DISCARD_KEPT;
+      }
       await readRows(current);
     } finally {
       busy = false;

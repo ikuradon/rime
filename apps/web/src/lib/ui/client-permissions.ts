@@ -99,7 +99,7 @@ export class SingleUnsettled extends Error {
 }
 
 /** 承認の流れが結果として決めた失敗（画面は、その文をそのまま出す）。手元の写しを画面に渡し直さない。 */
-function settledFailure(error: unknown): boolean {
+export function settledFailure(error: unknown): boolean {
   return (
     error instanceof CancelPending ||
     error instanceof ProvisionalUnknown ||

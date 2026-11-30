@@ -1656,8 +1656,10 @@ test("t229-2-2: while the storage still cannot be read, retrying keeps this oper
   mocks.continueApproval.mockReset();
   mocks.listClients.mockResolvedValue([row(true)]);
   mocks.approveClient.mockRejectedValueOnce(new ProvisionalUnknown(provisionalCopy, undefined));
-  // 保存を読めないあいだ、承認の流れは provisional のメモリの写しを進めない（storage_failed）。
+  // 保存を読めないあいだ、承認の流れは provisional のメモリの写しを進めない（storage_failed）。保存の状況も読めない。
   mocks.continueApproval.mockRejectedValue(new ApiFailure("storage_failed"));
+  // oxlint-disable-next-line unicorn/no-useless-undefined -- 保存を読めないことを、値 undefined で表す
+  mocks.copySaved.mockReturnValue(undefined);
   mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
   render(Page);
   const user = userEvent.setup();
@@ -1901,6 +1903,8 @@ test("PR-3: a kind ON (API 2) held after its provisional record is told by its o
   );
   mocks.continueApproval.mockRejectedValue(new ApiFailure("network"));
   mocks.reapprovalOutcome.mockResolvedValue("paused");
+  // 写しは保存にある（照合のあとの読み直しでも、ある）。
+  mocks.copySaved.mockReturnValue(true);
   render(Page);
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "権限" }));
