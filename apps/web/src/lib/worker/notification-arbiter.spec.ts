@@ -6,6 +6,7 @@ import {
   type Candidate,
   type Effect,
   type Event,
+  type NoticeInstance,
   type NoticeOverlap,
   type Request,
   type Slot,
@@ -89,7 +90,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
   const visible = [...(script.seed ?? [])];
   const overlaps: NoticeOverlap[] = [];
   let active: NoticeOverlap | undefined;
-  const observed: { at: number; ids: string[] }[] = [];
+  const observed: { at: number; instances: readonly NoticeInstance[] }[] = [];
   const waits: {
     push: string;
     at: number;
@@ -121,7 +122,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
     for (const [i, arbiter] of arbiters.entries()) {
       maxOwn[i] = Math.max(maxOwn[i] ?? 0, visible.filter((v) => v.push === arbiter.push).length);
     }
-    observed.push({ at: now, ids: ownJob.map((v) => v.id) });
+    observed.push({ at: now, instances: ownJob });
     const transition = observeNoticeOverlap(active, now, ownJob);
     active = transition.active;
     overlaps.push(...transition.records);
@@ -750,42 +751,51 @@ function* allOrders(
   }
 }
 
+function matchesOverlap(
+  record: NoticeOverlap | undefined,
+  start: number,
+  end: number | undefined,
+  members: ReadonlyMap<string, NoticeInstance>,
+) {
+  const code = [...members.values()].some(({ slot }) => slot === "legacy")
+    ? "notice-legacy-overlap"
+    : "notice-overlap";
+  return (
+    record !== undefined &&
+    record.code === code &&
+    record.start === start &&
+    record.end === end &&
+    record.instances.length === members.size &&
+    new Set(record.instances.map(({ id }) => id)).size === members.size &&
+    record.instances.every(({ id, slot, push }) => {
+      const expected = members.get(id);
+      return expected !== undefined && expected.slot === slot && expected.push === push;
+    })
+  );
+}
+
 function diagnose(run: ReturnType<typeof simulate>) {
-  // Compare the reducer's output to the observations from the fake OS. A
-  // changed pair is still one continuous episode until the count is <= 1.
-  let episode: { start: number; ids: Set<string> } | undefined;
-  for (const { at, ids } of run.observed) {
-    if (ids.length >= 2) {
-      episode ??= { start: at, ids: new Set() };
-      for (const id of ids) episode.ids.add(id);
-    } else if (episode) {
-      const { start, ids: members } = episode;
-      const record = run.overlaps.find(
-        (entry) =>
-          entry.start === start &&
-          entry.end === at &&
-          [...members].every((id) => entry.instances.some((item) => item.id === id)),
-      );
-      if (!record) return false;
+  // Derive an episode from physical observations. It stays open across
+  // replacements, and its members retain the ownership observed by the OS.
+  const members = new Map<string, NoticeInstance>();
+  let start = 0;
+  let next = 0;
+  for (const { at, instances } of run.observed) {
+    const previous = members.size;
+    if (instances.length >= 2) {
+      if (previous === 0) start = at;
+      for (const instance of instances) members.set(instance.id, instance);
       if (
-        record.instances.some(
-          (item) => item.push !== undefined && !run.waits.some((wait) => wait.push === item.push),
-        )
-      ) {
+        members.size > previous &&
+        !matchesOverlap(run.overlaps[next++], start, undefined, members)
+      )
         return false;
-      }
-      episode = undefined;
+    } else if (previous > 0) {
+      if (!matchesOverlap(run.overlaps[next++], start, at, members)) return false;
+      members.clear();
     }
   }
-  return (
-    !episode ||
-    run.overlaps.some(
-      (entry) =>
-        entry.start === episode?.start &&
-        entry.end === undefined &&
-        [...(episode?.ids ?? [])].every((id) => entry.instances.some((item) => item.id === id)),
-    )
-  );
+  return next === run.overlaps.length;
 }
 
 // Project the earliest permitted U attempts from the script and the preceding
@@ -1161,7 +1171,27 @@ function scriptKey(script: Script) {
   ]);
 }
 
+function waitEndsOnTime(script: Script, run: Run) {
+  const horizon = script.horizon ?? 3000;
+  for (const [push, startedAt] of (script.starts ?? [0]).entries()) {
+    const end = Math.min(
+      startedAt + 2500,
+      ...script.inputs
+        .filter(({ event, push: owner }) => event.type === "end" && (owner ?? 0) === push)
+        .map(({ at }) => at),
+    );
+    const waits = run.waits.filter((wait) => wait.push === String(push));
+    const wait = waits[0];
+    if (waits.length > 1 || (wait === undefined && end <= horizon)) return false;
+    if (wait !== undefined && (wait.at < startedAt || wait.at > end)) return false;
+  }
+  return true;
+}
+
 function verifyProperties(script: Script, run: ReturnType<typeof simulate>) {
+  if (!waitEndsOnTime(script, run)) {
+    throw new Error(JSON.stringify({ script, property: "P-lo wait-over", waits: run.waits }));
+  }
   if (run.invalidIncrease || !diagnose(run)) {
     throw new Error(
       JSON.stringify({ script, property: run.invalidIncrease ? "P-hi" : "P-diag", run }),
@@ -1285,7 +1315,9 @@ test("C8 defers the stale close during a new U in the same generation", () => {
     staleClose: { at: 1550, slot: "U", generation: 0 },
   });
   expect(describeRequests(run.requests)).toEqual([["0:U:1", 1500, "shown"]]);
-  expect(run.observed).toEqual([
+  expect(
+    run.observed.map(({ at, instances }) => ({ at, ids: instances.map(({ id }) => id) })),
+  ).toEqual([
     { at: 0, ids: ["old-common"] },
     { at: 1600, ids: ["0:U:1"] },
   ]);
