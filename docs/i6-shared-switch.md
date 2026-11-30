@@ -161,8 +161,9 @@ L50 の「表示 v3」は表の表示フィールドを指す。`JobStep`、`Job
 
 ### 6.1 C2 と nokakoi のガイド
 
-PR #77 の 36 件の試験名と断言を起点に、legacy で全部を再実行し、各行に I6 shared の試験名または同等の判定を対応付ける。
-main の追加分も現行の `just test-signer-e2e` で回す。現行の `signer-e2e.test.ts` は legacy の手順と明示的なビルド設定を
+PR #77 の 36 件（legacy の `signer-e2e` と共有の `shared-worker-e2e`）の試験名と断言を起点に、それぞれ元の条件で再実行し、
+各行に I6 shared の試験名または同等の判定を対応付ける。main の追加分も現行の `just test-signer-e2e` で回す。
+現行の `signer-e2e.test.ts` は legacy の手順と明示的なビルド設定を
 含む（`packages/crypto-interop/test/signer-e2e.test.ts:64–76,260–319,389–452`）。サーバ・クライアント・実 SW セッション・
 ログ・outbound の作り方を一つの試験設定で揃え、承認は共有 mailbox と `approval_choice` の経路を通す。
 `launchDeviceServer` と `signed` の既定依存を分け、旧試験は `legacy` と API 1 を明示、比較側は `shared` と API 2 を明示する。
@@ -186,7 +187,10 @@ main の追加分も現行の `just test-signer-e2e` で回す。現行の `sign
 | 外部 Relay バックオフ               | main に指数バックオフ、上限、ジッタ、安定接続後のリセットがある。既存の Rust 試験を回し、shared の WSS が一時切断→再購読され次の要求が通るケースを足す。修正は回帰を再現できた場合に限定。`crates/rime-server/src/relay/external.rs:86–161,968–980,1101–1154`                                                                                                                                                                                                           |
 | `auth_url`                          | brief 初版にはあるが、オーナー決定 Q-a と `docs/architecture.md:1067–1068` は出さない。両クライアントの保留中・応答で `auth_url` が出ないことを確認する案を推奨。正の `auth_url` の結合試験を必須に戻す場合は別設計とオーナーの承認が必要                                                                                                                                                                                                                               |
 
-`ping`、`switch_relays`、`logout` の Rust 側は #77 と同様、公開部品で要求を組み立てて実 Relay に送る。試験は mock の
+`ping`、`switch_relays`、`logout` の Rust 側は #77 と同様、公開部品で要求を組み立てて実 Relay に送る。
+`switch_relays` の成功側には、#77 と同様に明示した試験用 Relay 候補を使う。製品で候補が空の場合は `null` を期待する
+（`apps/web/src/lib/signer/shared-job.ts:608–613`）。60 秒の再送は既存の nostr-tools の実通信ケース
+（`packages/crypto-interop/test/shared-worker-e2e.test.ts:777–844`）を維持し、対応する Rust のケースを足す。試験は mock の
 関数呼出しを成功根拠にしない。元の 36 件とステップの対応、両クライアントのログ、実処理数と期待差（旧実行中署名と
 shared の確定点など）を残し、未実施のケースを通過扱いにしない。ガイドはローカルを基本とし、外部の実アプリでの試験は
 Luca の判断とする。初回を追加で許容する旧形式や既知 C の再接続の意味を拡げない。
