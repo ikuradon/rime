@@ -79,10 +79,12 @@ interface FakeOutboundOptions {
   counted: () => void;
   /** `list` の答えを、試験が離すまで保つ。 */
   gate: () => Promise<void>;
+  /** 真なら `check` は `busy`（本物の署名器が同じ接続先のロックを取れないとき）。 */
+  busy: () => boolean;
 }
 
 /** 保存した結果の照会と版 2 の接続。 */
-function fakeOutbound({ held, counted, gate }: FakeOutboundOptions): OutboundPort {
+function fakeOutbound({ held, counted, gate, busy }: FakeOutboundOptions): OutboundPort {
   return {
     list: async () => {
       counted();
@@ -91,6 +93,7 @@ function fakeOutbound({ held, counted, gate }: FakeOutboundOptions): OutboundPor
     },
     check: (client) => {
       counted();
+      if (busy()) return Promise.resolve({ kind: "busy" });
       const status = load()[client];
       return Promise.resolve(status === undefined ? { kind: "missing" } : current(status));
     },
@@ -104,6 +107,15 @@ function fakeOutbound({ held, counted, gate }: FakeOutboundOptions): OutboundPor
       return result;
     },
   };
+}
+
+/** 照会を `busy` にする仕掛け（差し戻し 3: 完了を出した後の照会がロックを取れない）。 */
+function busyChecks(hooks: Record<string, unknown>): () => boolean {
+  let busy = false;
+  hooks["busyChecks"] = () => {
+    busy = true;
+  };
+  return () => busy;
 }
 
 /** `list` を保つ仕掛け（差し戻し 2 の F6: 一覧の読み取りを待つ間にシートを閉じる）。返した関数を `list` が待つ。 */
@@ -143,6 +155,7 @@ export function harnessConnectEnv(config: HarnessConnectConfig): ConnectEnv {
       checks += 1;
     },
     gate: listGate(hooks),
+    busy: busyChecks(hooks),
   });
   const signer: ConnectSigner = {
     createBunkerUri: () =>

@@ -52,7 +52,7 @@ export async function finishConnect(
 /** 作り物の接続の仕掛け（引数なし）を呼ぶ。 */
 export async function connectHook(
   page: Page,
-  name: "holdList" | "releaseList" | "expireOutbound",
+  name: "holdList" | "releaseList" | "expireOutbound" | "busyChecks",
 ): Promise<void> {
   await page.evaluate((hook) => {
     const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => void>;

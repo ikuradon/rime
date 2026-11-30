@@ -20,6 +20,8 @@ const code = `nostrconnect://${"a".repeat(64)}?relay=wss%3A%2F%2Frelay.example&s
 const NEEDS_INPUT = "元のコードをもう一度入力すると、保存した予約を使って接続を続けられます。";
 const CHECKING = "接続の結果を確認中です。";
 const LAST_CHECKED = /最後に確かめたときは、接続はまだ終わっていませんでした。/u;
+const NOT_YET_CHECKED =
+  "接続が終わったかは、まだ確かめられていません。「開く」で今の状態を確かめられます。";
 
 function connectSheet(page: Page): Locator {
   return dialog(page, TITLE);
@@ -88,4 +90,32 @@ test("F6: 一覧の読み取りを待つ間にシートを閉じたら、閉じ�
   await connectHook(page, "releaseList");
   await page.waitForTimeout(500);
   expect(await outboundChecks(page)).toBe(closed);
+});
+
+// 差し戻し 3（reports/t269-review-ui-s3-3.md）: 完了を出した同じ接続でも、後の照会が `busy`（ロックを取れない）だと、
+// 閉じたページが「接続はまだ終わっていませんでした」と未完了を言い切っていた。終わったかは確かめられていないと言う。
+test("差し戻し 3: 完了を出した後の照会が busy のまま閉じても、閉じたページは未完了とも完了とも言い切らない", async ({
+  page,
+}) => {
+  await useHarnessApp(page, { phase: "ready", connect: { shared: true } });
+  await page.goto("/");
+  await page.getByRole("main").getByRole("button", { name: TITLE, exact: true }).click();
+  const sheet = connectSheet(page);
+  await sheet.getByLabel("nostrconnect://").fill(code);
+  await sheet.getByRole("button", { name: "内容を確かめる" }).click();
+  await sheet.getByRole("button", { name: /^つなぐ（最小）/u }).click();
+  await finishConnect(page, "completed");
+  await expect(
+    sheet.getByText("接続の応答を確認しました。クライアントの画面で確かめてください。"),
+  ).toBeVisible();
+  // 次の照会はロックを取れない（busy）。シートの中は今の文のまま。
+  await connectHook(page, "busyChecks");
+  await expect(sheet.getByText(CHECKING)).toBeVisible({ timeout: 8000 });
+  await sheet.getByRole("button", { name: "閉じる", exact: true }).click();
+  await expect(sheet).toHaveCount(0);
+  const results = page.getByTestId("connect-results");
+  await expect(results).toBeVisible();
+  await expect(results).not.toContainText("接続はまだ終わっていませんでした");
+  await expect(results).not.toContainText(CHECKING);
+  await expect(results).toContainText(NOT_YET_CHECKED);
 });
