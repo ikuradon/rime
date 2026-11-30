@@ -677,3 +677,101 @@ test("coexistence: a copy of a version newer than 2 is not touched by the PR-2 r
   expect(await reapprovalOutcome(settings, op)).toBe("newer");
   expect(starts).toEqual([]);
 });
+
+// ───── 差し戻し 1（t229）: sentHead の厳密な後続を確かめられないときは写しを残す・保存の状況 ─────
+
+test("t229-2: a stale head below sentHead keeps the provisional copy unconfirmed; once the log reads up to it, the same copy goes on", async () => {
+  const log = new ChainLog();
+  const { api, starts } = fakeApi();
+  const settings = settingsWith(log, api);
+  const { op } = await provisionalCopy(log, settings, "drop");
+  const catchUp = log.catchUp.bind(log);
+  // sentHead（位置 10）に届いていない、古い検証済みの head を返す。
+  log.catchUp = () =>
+    Promise.resolve({
+      result: "current",
+      snapshot: { ...log.snapshot(), head: { seq: 8, hash: hashOf(8) } },
+    } as const);
+  const failure = await continueApproval(settings, op).catch((cause: unknown) => cause);
+  expect(failure).not.toBeInstanceOf(ApprovalUnconfirmed);
+  expect(failure).toMatchObject({ op: { operationId: op.operationId } });
+  expect(await reapprovalOutcome(settings, op)).toBe("unconfirmed");
+  expect(loadPending(settings)).toMatchObject([{ stage: "provisional", sentHead: op.sentHead }]);
+  expect(log.landed).toEqual([]);
+  // 読めるようになったら、同じ写しで照合して進める（head は sentHead のまま）。
+  log.catchUp = catchUp;
+  await expect(continueApproval(settings, op)).resolves.toMatchObject({ generation: 2 });
+  expect(log.landed.map((record) => record.kind)).toEqual(["approve_session", "confirm_session"]);
+  expect(starts).toHaveLength(1);
+});
+
+test("t229-2: a successor that cannot be read yet, or a different hash at sentHead, keeps the copy; a readable successor later decides", async () => {
+  const log = new ChainLog();
+  const { api, starts } = fakeApi();
+  const settings = settingsWith(log, api);
+  const { op } = await provisionalCopy(log, settings, "lost");
+  log.elsewhere({ kind: "cancel_session", operationId: op.operationId });
+  log.unreadable.add(11);
+  const failure = await continueApproval(settings, op).catch((cause: unknown) => cause);
+  expect(failure).not.toBeInstanceOf(ApprovalUnconfirmed);
+  expect(await reapprovalOutcome(settings, op)).toBe("unconfirmed");
+  expect(loadPending(settings)).toHaveLength(1);
+  // 後続を読めるようになった: X は sentHead の後続にあり、取り消しで解決している（R1(b) で止まった）。
+  log.unreadable.clear();
+  await expect(continueApproval(settings, op)).rejects.toBeInstanceOf(ApprovalStopped);
+  expect(loadPending(settings)).toEqual([]);
+  expect(starts).toEqual([]);
+
+  // 同じ位置で hash が違う head も、写しを消さない（書き直さない）。
+  stubStorage();
+  const other = new ChainLog();
+  const tab = settingsWith(other, fakeApi().api);
+  const copy = await provisionalCopy(other, tab, "drop");
+  const forked = { ...copy.op, sentHead: { seq: 10, hash: hashOf(10, "x") } };
+  writeCopy(tab, forked);
+  const forkedFailure = await continueApproval(tab, forked).catch((cause: unknown) => cause);
+  expect(forkedFailure).not.toBeInstanceOf(ApprovalUnconfirmed);
+  expect(loadPending(tab)).toHaveLength(1);
+  expect(other.landed).toEqual([]);
+});
+
+test("t229-3: when the storage cannot be read while settling, the copy is not reported as saved; an unwritable storage is reported as unsaved", async () => {
+  const log = new ChainLog();
+  const { api } = fakeApi();
+  let broken = false;
+  let writable = true;
+  const pending: NonNullable<ClientSettings["pending"]> = {
+    getItem(name) {
+      if (broken) throw new Error("storage gone");
+      return storage.get(name) ?? null;
+    },
+    key: (index) => [...storage.keys()][index] ?? null,
+    get length() {
+      return storage.size;
+    },
+    setItem(name, value) {
+      if (!writable) throw new Error("quota");
+      storage.set(name, value);
+    },
+    removeItem(name) {
+      storage.delete(name);
+    },
+  };
+  const settings = { ...settingsWith(log, api), pending };
+  writable = false;
+  const { op, failure } = await provisionalCopy(log, settings, "drop");
+  // 書けなかった（読みは通る）: 保存していないと分かる。
+  expect(storage.size).toBe(0);
+  expect(failure).toMatchObject({ saved: false });
+  // 進め始めた時点では保存を読めた（写しは無い）。ログの取得の失敗の応答のときには、保存も読めない。
+  const catchUp = log.catchUp.bind(log);
+  log.catchUp = () => {
+    broken = true;
+    return Promise.resolve({ result: "unavailable", reason: "transport" } as const);
+  };
+  const unreadable = await continueApproval(settings, op).catch((cause: unknown) => cause);
+  log.catchUp = catchUp;
+  expect(unreadable).toMatchObject({ op: { operationId: op.operationId } });
+  // oxlint-disable-next-line unicorn/no-useless-undefined -- 保存の状況が分からないことを、値 undefined で見る
+  expect(unreadable).toHaveProperty("saved", undefined);
+});

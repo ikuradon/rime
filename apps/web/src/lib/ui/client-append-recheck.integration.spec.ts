@@ -20,6 +20,7 @@ import {
   listClients,
   loadPending,
   reapprovalOutcome,
+  restrictClient,
   resumeApprovals,
   type ClientSettings,
 } from "./clients.ts";
@@ -600,6 +601,125 @@ test.skipIf(!available)(
         methods: ["get_public_key"],
         kinds: [{ from: 1, to: 1 }],
       });
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+// ───── 差し戻し 1（t229）: ページを閉じた後、別のタブに古い有効な写しがある ─────
+
+/** 開始の要求を一度だけ一時的に断る（サーバには届かない）設定。そのときの保存の写しを、別のタブのメモリとして返す。 */
+function refusingOnce(settings: ClientSettings, server: DeviceServer) {
+  let memory: PendingApproval[] = [];
+  let refused = false;
+  const tab = withTransport(settings, server, (input, options) => {
+    if (!isStart(input, options) || refused) return Promise.resolve(null);
+    refused = true;
+    memory = loadPending(settings);
+    return Promise.resolve(rejection("rate_limited", 429));
+  });
+  return { tab, memory: () => memory };
+}
+
+test.skipIf(!available)(
+  "t229 closed page (API 1): after the page closed and its copy was lost, another tab's old valid http copy may resume X; only the kept range is granted, once",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client, row } = await widened(server, 1);
+      const tab1 = refusingOnce(settings, server);
+      const failure = narrowedOnly(
+        await saveGrant(tab1.tab, row, v1Kept).catch((error: unknown) => error),
+      );
+      expect(failure.state).not.toBe("stopped");
+      const [old] = tab1.memory();
+      const mine = required(failure.op, "tab 1's copy");
+      expect(old).toMatchObject({ operationId: mine.operationId, stage: "http" });
+      // タブ 1 は閉じ、この端末の保存からも写しが消えた。X はログに未解決のまま残る。
+      storage.clear();
+      expect(await pendingApprovals(settings)).toEqual([mine.operationId]);
+      // 別のタブ: メモリの古い有効な写しで照合し直し（保存へ書き戻す）、一覧の更新・同期の再開で進める。
+      const { tab: tab2, starts } = countingStarts(settings, server);
+      expect(await reapprovalOutcome(tab2, required(old, "tab 2's copy"))).toBe("paused");
+      await expect(resumeApprovals(tab2)).resolves.toBe(1);
+      expect(starts).toHaveLength(1);
+      // R2: X が未解決で、狭める位置・接続が画面に出したときのままなので確定した。付与は残す範囲だけ、一度だけ。
+      expect(await grantedAt(settings, client, required(mine.provisionalSeq, "P"))).toBe(true);
+      expect((await rowOf(settings, client)).permissions).toEqual(v1Kept);
+      expect(await decision(settings, client, sign(7))).toBe("deny");
+      await expect(resumeApprovals(tab2)).resolves.toBe(0);
+      expect(starts).toHaveLength(1);
+      expect(await reapprovalOutcome(settings, mine)).toBe("reapproved");
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "t229 closed page (API 1): when another revoke came after X, the other tab's old copy resumes X but never confirms it; the revoked range stays revoked",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client, row } = await widened(server, 1);
+      const tab1 = refusingOnce(settings, server);
+      const failure = narrowedOnly(
+        await saveGrant(tab1.tab, row, v1Kept).catch((error: unknown) => error),
+      );
+      const [old] = tab1.memory();
+      const mine = required(failure.op, "tab 1's copy");
+      storage.clear();
+      // ページを閉じたあとで、別の操作が同じアプリを取り消した（X より新しい狭める記録）。
+      await restrictClient(
+        settings,
+        client,
+        "revoke",
+        (await rowOf(settings, client)).session?.generation ?? 0,
+      );
+      const { tab: tab2 } = countingStarts(settings, server);
+      const said = await reapprovalOutcome(tab2, required(old, "tab 2's copy"));
+      expect(said).not.toBe("stopped");
+      await resumeApprovals(tab2).catch(() => null);
+      // R2a: 確定の前の照合が崩れたので確定せず、取り消した。付与は起きない。R1 を確かめてから止まった。
+      expect(await pendingApprovals(settings)).toEqual([]);
+      expect(await grantedAt(settings, client, required(mine.provisionalSeq, "P"))).toBe(false);
+      expect((await rowOf(settings, client)).permissions).toEqual({ methods: [], kinds: [] });
+      expect(await decision(settings, client, sign(3))).not.toBe("allow");
+      expect(await reapprovalOutcome(settings, mine)).toBe("stopped");
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "t229 closed page (API 2): another tab's old provisional copy resumes an unresolved X after the page closed; only the kept range is granted, once",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client, row } = await widened(server, 2);
+      // タブ 1: 仮記録の追記の結果が分からず、照合もできない（provisional の写し）。
+      const down = ambiguousAppend(settings, "approve_session", "down");
+      const failure = narrowedOnly(
+        await revokeRange(down.settings, row, range).catch((error: unknown) => error),
+      );
+      const [old] = loadPending(settings);
+      expect(old).toMatchObject({ stage: "provisional", operationId: failure.op?.operationId });
+      // タブ 1 は閉じ、保存の写しも消えた。別のタブのメモリに、同じ provisional の写しがある。
+      storage.clear();
+      down.up();
+      const { tab, starts } = countingStarts(down.settings, server);
+      await continueApproval(tab, required(old, "tab 2's copy"));
+      await continueApproval(tab, required(old, "tab 2's copy"));
+      expect(down.landed).toHaveLength(1);
+      expect(starts).toHaveLength(1);
+      expect(await pendingApprovals(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, sign(45_000))).toBe("ask");
     } finally {
       await server.close();
     }
