@@ -13,8 +13,8 @@
     onDevicesPage = false,
   }: {
     controller: SheetController;
-    /** 登録している復旧キットの数（有効と、失効の猶予の間）。 */
-    count: number;
+    /** 登録している復旧キットの数（有効と、失効の猶予の間）。一覧を読めていなければ `undefined`。 */
+    count: number | undefined;
     /** 端末のページの上で開いた（端末の追加がこのページにある）。 */
     onDevicesPage?: boolean;
   } = $props();
@@ -26,7 +26,7 @@
       <span class="note-title">まだありません</span>
       全端末を失うと鍵を取り戻せません。
     </p>
-  {:else}
+  {:else if count !== undefined}
     <p class="muted">登録している復旧キット: {count} 件</p>
   {/if}
   <p>

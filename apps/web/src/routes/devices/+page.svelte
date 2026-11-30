@@ -608,7 +608,11 @@
           <span class="tx">
             <b>復旧キット</b>
             <span>
-              {kitCount === 0 ? "まだありません" : `${kitCount} 件`}・全端末を失ったときの最後の手段
+              {kitCount === undefined
+                ? ""
+                : kitCount === 0
+                  ? "まだありません・"
+                  : `${kitCount} 件・`}全端末を失ったときの最後の手段
             </span>
           </span>
           <span class="go"><Icon name="chev" /></span>

@@ -403,19 +403,13 @@ export class SheetController {
     const url = new URL(location.href);
     if (url.pathname !== this.#options.path) return;
     const target = sheetFromUrl(url, this.#options.kinds);
-    const pending = this.#pendingBack;
-    if (pending !== undefined) {
-      this.#pendingBack = undefined;
-      clearTimeout(pending.timer);
-      if (url.href === pending.expected && target === null) {
-        this.#finishClose();
-        return;
-      }
-      // 別の行き先に着いた（連打で二つ戻ったなど）。印を消して、ふつうに扱う（ガードは確定の後で外れている）。
-    }
     const current = this.sheet;
-    if (current !== null && target !== null && target !== "invalid" && sameTarget(current, target))
+    const showing = current !== null && isOpenTarget(current, target);
+    if (this.#settlePendingBack(url, target, showing)) return;
+    if (showing) {
+      this.#closeIfUnavailable(target, availability);
       return;
+    }
     if (current !== null) {
       if (this.guarded) {
         // 拒否した戻る: 部品・焦点・処理を保ったまま、同じ URL を積み直してから確かめの窓を出す。
@@ -434,9 +428,7 @@ export class SheetController {
       void this.#drop();
       return;
     }
-    const state =
-      availability ??
-      (this.#options.available === undefined ? "ok" : this.#options.available(target));
+    const state = this.#availability(target, availability);
     if (state === "pending") return;
     if (state === "missing") {
       void this.#drop();
@@ -445,6 +437,36 @@ export class SheetController {
     this.pageNotice = null;
     this.#opener = null;
     this.sheet = { ...target, fromUrl: true };
+  }
+
+  #availability(target: SheetTarget, given: Availability | undefined): Availability {
+    return given ?? this.#options.available?.(target) ?? "ok";
+  }
+
+  /**
+   * 開いている対象が使えなくなった（表示中の失効など。3.3 の「開けない」と同じ）。ガードが無ければ、ふつうの
+   * 閉じ方（この文書で積んだ項目なら確定の後の戻る、そうでなければ置き換え）で閉じ、`sheet=` を外す。焦点・
+   * body の固定・自動遷移の止めの片付けは、閉じる確定と同じ。ガード中のシートは、ここでは閉じない。
+   */
+  #closeIfUnavailable(target: SheetTarget | "invalid" | null, given?: Availability): void {
+    if (target === null || target === "invalid" || this.guarded) return;
+    if (this.#availability(target, given) === "missing") void this.#commitClose();
+  }
+
+  /** 確定の後の戻るの印を照合する。`true` なら、この照合はここで終わり。 */
+  #settlePendingBack(url: URL, target: SheetTarget | "invalid" | null, showing: boolean): boolean {
+    const pending = this.#pendingBack;
+    if (pending === undefined) return false;
+    // まだ戻りを待っている（URL は開いているシートのまま）。ほかの値の変化で呼ばれても、印は消さない。
+    if (showing) return true;
+    this.#pendingBack = undefined;
+    clearTimeout(pending.timer);
+    if (url.href === pending.expected && target === null) {
+      this.#finishClose();
+      return true;
+    }
+    // 別の行き先に着いた（連打で二つ戻ったなど）。印を消して、ふつうに扱う（ガードは確定の後で外れている）。
+    return false;
   }
 
   async #restack(current: OpenSheet): Promise<void> {
@@ -493,6 +515,11 @@ export class SheetController {
           };
     this.#showConfirm("navigate", guard, retry);
   }
+}
+
+/** URL の対象が、開いているシートと同じ。 */
+function isOpenTarget(current: OpenSheet, target: SheetTarget | "invalid" | null): boolean {
+  return target !== null && target !== "invalid" && sameTarget(current, target);
 }
 
 /** 今の焦点が、シートの本体（確かめの窓の外）にあればその要素。 */

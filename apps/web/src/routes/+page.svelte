@@ -15,7 +15,9 @@
   const self = $derived(
     app.list?.devices.find((device) => device.device_key === app.account?.key.publicKey),
   );
-  const kitCount = $derived(countKits(app.list));
+  // シートには読めた数だけを渡す（L73）。ホームの数と注意は、今までどおり一覧が無ければ 0 として扱う。
+  const kits = $derived(countKits(app.list));
+  const kitCount = $derived(kits ?? 0);
   // シートの試しの入口（docs/ui-sheets.md 6.3）。試験用のビルドだけ。製品のビルドには入らない。
   const homeHarness = RIME_UI_HARNESS ? import("./ui-harness/HomeHarness.svelte") : undefined;
   let harnessGuard = $state<() => SheetGuard | null>();
@@ -188,7 +190,7 @@
 </main>
 
 {#if sheets.sheet?.kind === "kit"}
-  <RecoveryKitSheet controller={sheets} count={kitCount} />
+  <RecoveryKitSheet controller={sheets} count={kits} />
 {/if}
 
 {#if homeHarness !== undefined}
