@@ -8,3 +8,4 @@ Rime の設計メモ置き場。
 - [ios-probe.md](ios-probe.md): iPhone 実機でロック中の Push・IndexedDB・署名を確かめる使い捨ての確認用 PWA と、トンネルの手順
 - [iphone-rime.md](iphone-rime.md): iPhone 実機で Rime 本体（WebApp・rime-server）がロック中の Push から NIP-46 の署名まで完了するかを確かめる手順（PC のクライアント `nip46-probe`、同一オリジンのプロキシ）
 - [web-observability.md](web-observability.md): 開発・検証用の WebApp と Service Worker の Sentry 観測（既定は無効。設定、送るもの、除去、既定のビルドに入らない根拠）
+- [ui-sheets.md](ui-sheets.md): WebApp の画面のシート（iPhone）と中央の窓（PC）の設計（UI-S0。部品・URL・長い操作の途中で閉じるときの文・PR の分け方と受け入れ条件・iPhone の実機の項目）
