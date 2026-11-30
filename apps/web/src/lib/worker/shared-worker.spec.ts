@@ -633,6 +633,44 @@ test.each([
 );
 
 test.each([false, true])(
+  "F2 L1: cleanup preserves an approval alongside its general notice (P1: %s)",
+  async (replaceByTag) => {
+    const r = await rig();
+    const platform = notificationRig({ closeByTag: true, replaceByTag });
+    const sw = r.make(platform.notifier);
+    const outcome = Promise.withResolvers<JobOutcome>();
+    r.inspect.mockReturnValueOnce(outcome.promise);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const work = sw.push(push);
+      await vi.waitFor(() => {
+        expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual([
+          undefined,
+        ]);
+      }, 2000);
+      outcome.resolve(wait);
+      await work;
+      const expected = replaceByTag ? [1] : [undefined, 1];
+      expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual(
+        expected,
+      );
+      await vi.advanceTimersByTimeAsync(40_000);
+      await platform.restart().collect();
+      expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual(
+        expected,
+      );
+      await sw.tick(account);
+      expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual(
+        expected,
+      );
+      expect(platform.peak()).toBe(expected.length);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+test.each([false, true])(
   "R2: the budget holds during a slow outcome and replaces the generic (OS refuses: %s)",
   async (refuseEarlyClose) => {
     const r = await rig();
