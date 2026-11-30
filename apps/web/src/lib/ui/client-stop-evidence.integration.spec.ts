@@ -17,6 +17,7 @@ import {
   listClients,
   loadPending,
   reapprovalOutcome,
+  restrictClient,
   resumeApprovals,
   type ClientSettings,
 } from "./clients.ts";
@@ -505,6 +506,111 @@ test.skipIf(!available)(
       expect(snapshot.pending.has(valid.operationId)).toBe(false);
       expect(snapshot.connectionSeq?.(client)).toBe(valid.provisionalSeq);
       expect(loadPending(settings)).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+// ───── 差し戻し 1（t221）: 実サーバで先に失敗させる試験 ─────
+
+test.skipIf(!available)(
+  "t221-1: a confirm copy whose device key differs is never confirmed; the block stays and the operation is cancelled in the log",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client } = await connected(server, 1);
+      const known = required((await rowOf(settings, client)).session, "server row");
+      await restrictClient(settings, client, "block", known.generation);
+      const blocked = required((await rowOf(settings, client)).session, "blocked row");
+      expect(blocked.state).toBe("blocked");
+      // 前の端末の鍵で、block の解除の仮記録を書き、開始の要求は受理された。確定の前に中断した。
+      const operationId = opId();
+      const provisionalSeq = required(
+        await append(settings, {
+          kind: "approve_session",
+          client,
+          operationId,
+          expectedGeneration: blocked.generation,
+          effect: { kind: "unblock", permissions: v1Kept },
+        }),
+        "the provisional position",
+      );
+      await settings.api.request("POST", "/v1/sessions", {
+        op_id: operationId,
+        account_id: settings.accountId,
+        client_key: client,
+        expected_generation: blocked.generation,
+      });
+      // 同じブラウザで、同じアカウント・signer に新しい端末の鍵が登録された（写しの端末の鍵は今の鍵と違う）。
+      localStorage.setItem(
+        `rime.settings-approval/1/${settings.accountId}/${operationId}`,
+        JSON.stringify({
+          v: 1,
+          operationId,
+          accountId: settings.accountId,
+          signerKey: settings.signerKey,
+          deviceKey: "ee".repeat(32),
+          client,
+          expectedGeneration: blocked.generation,
+          kind: "unblock",
+          permissions: v1Kept,
+          provisionalSeq,
+          provisionalFrom: "append",
+          startBy: settings.api.now() + 3600,
+          stage: "confirm",
+        }),
+      );
+      await resumeApprovals(settings).catch(() => null);
+      const snapshot = await snapshotOf(settings.log);
+      // 違う端末の鍵の写しは、ログの照合と取り消しだけ（確定に進むと block の解除と許可がログに適用される）。
+      expect(snapshot.clients.get(client)?.blocked).toBe(true);
+      expect(snapshot.pending.has(operationId)).toBe(false);
+      expect(snapshot.connectionSeq?.(client)).not.toBe(provisionalSeq);
+    } finally {
+      await server.close();
+    }
+  },
+  60_000,
+);
+
+/** 仮記録（approve_session）の追記はサーバで確定したが、その応答を失うログ。 */
+function losingProvisionalReply(log: PermissionLog): PermissionLog {
+  return {
+    ...log,
+    catchUp: log.catchUp.bind(log),
+    issueBunkerSecret: log.issueBunkerSecret.bind(log),
+    rotateEpoch: log.rotateEpoch.bind(log),
+    async appendDecision(after, decision) {
+      const reply = await log.appendDecision(after, decision);
+      return decision.kind === "approve_session"
+        ? { result: "unavailable", reason: "transport" }
+        : reply;
+    },
+  };
+}
+
+test.skipIf(!available)(
+  "t221-4: when the provisional record's append result is unknown, the screen does not say the operation was stopped before sending",
+  async () => {
+    const server = await launchDeviceServer(1);
+    try {
+      const { settings, client, row } = await legacyWide(server);
+      const failure = narrowedOnly(
+        await saveGrant(
+          { ...settings, log: losingProvisionalReply(settings.log) },
+          row,
+          v1Kept,
+        ).catch((error: unknown) => error),
+      );
+      // 仮記録はログにある（送ったか分からない）。「この操作は承認し直しをしていません」とは言わない。
+      expect(
+        [...(await snapshotOf(settings.log)).pending.values()].map(({ record }) => record.kind),
+      ).toContain("approve_session");
+      expect(failure.state).not.toBe("not_written");
+      expect(failure.state).toBe("unknown");
+      expect((await rowOf(settings, client)).permissions).toEqual({ methods: [], kinds: [] });
     } finally {
       await server.close();
     }

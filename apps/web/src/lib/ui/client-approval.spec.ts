@@ -31,6 +31,7 @@ import {
   ApprovalBasisStale,
   ApprovalNewer,
   ApprovalStopped,
+  ApprovalUnconfirmed,
   approveClient,
   CancelPending,
   listClients,
@@ -38,7 +39,7 @@ import {
   resumeApprovals,
   type ClientSettings,
 } from "./clients.ts";
-import { stubStorage } from "./flow-support.ts";
+import { required, stubStorage } from "./flow-support.ts";
 
 /*
  * I3b-2t PR-1（設計 5.1.1）の承認の共通の流れの規則を、偽のログと通信で細かく確かめる（実サーバの試験は
@@ -70,6 +71,22 @@ class FakeLog implements PermissionLog {
   readonly written: LogDecision[] = [];
   unavailable = false;
   refuse: LogDecision["kind"] | undefined;
+  /** 追記の直前に一度だけ割り込む（別の写しの先着など）。結果を返せば、その結果を返す。 */
+  interfere: ((decision: LogDecision) => AppendResult | undefined) | undefined;
+
+  /** 別の写し（別のブラウザ・鍵）が X を取り消した。 */
+  cancelElsewhere(operationId: string): number {
+    this.seq += 1;
+    this.written.push({ kind: "cancel_session", operationId });
+    this.pending.delete(operationId);
+    return this.seq;
+  }
+
+  /** そのあとの、同じアプリの別の接続（接続の位置が進む）。 */
+  connectElsewhere(client: string): void {
+    this.seq += 1;
+    this.connection.set(client, this.seq);
+  }
 
   catchUp() {
     if (this.unavailable)
@@ -93,6 +110,10 @@ class FakeLog implements PermissionLog {
   }
 
   appendDecision(after: PermissionSnapshot, decision: LogDecision): Promise<AppendResult> {
+    const interfere = this.interfere;
+    this.interfere = undefined;
+    const interfered = interfere?.(decision);
+    if (interfered !== undefined) return Promise.resolve(interfered);
     if (decision.kind === this.refuse)
       return Promise.resolve({ result: "unavailable", reason: "transport" });
     if (after.head.seq !== this.seq) return Promise.resolve({ result: "behind", head: this.seq });
@@ -127,8 +148,8 @@ const accepted = (generation: number): ClientSession => ({
   updated_by: DEVICE,
 });
 
-/** 開始の要求の応答を順に返す通信。送った回数（と署名の時刻）を集める。 */
-function fakeApi(replies: (() => Response)[], serverTime = NOW, device = DEVICE) {
+/** 開始の要求の応答を順に返す通信（Error なら届かない）。送った回数（と署名の時刻）を集める。 */
+function fakeApi(replies: (() => Response | Error)[], serverTime = NOW, device = DEVICE) {
   const starts: number[] = [];
   const transport = vi.fn<typeof fetch>((input, options) => {
     const url = new URL(
@@ -147,8 +168,8 @@ function fakeApi(replies: (() => Response)[], serverTime = NOW, device = DEVICE)
       );
     if (url.pathname === "/v1/sessions" && options?.method === "POST") {
       starts.push(Math.floor(Date.now() / 1000));
-      const reply = replies.shift();
-      return Promise.resolve(reply?.() ?? Response.json(accepted(1)));
+      const reply = replies.shift()?.() ?? Response.json(accepted(1));
+      return reply instanceof Error ? Promise.reject(reply) : Promise.resolve(reply);
     }
     if (url.pathname === "/v1/sessions") return Promise.resolve(Response.json({ sessions: [] }));
     return Promise.reject(new Error(`unexpected ${url.pathname}`));
@@ -537,4 +558,142 @@ test("R5: when the cancel copy cannot be written it is removed; when neither wor
   await expect(continueApproval(stuck, cancelCopyOf(residue))).rejects.toBeInstanceOf(
     ApprovalStopped,
   );
+});
+
+// ───── 差し戻し 1（t221）: 先に失敗させる試験 ─────
+
+test("t221-1: a confirm copy made with another device key is not confirmed; it only checks the log and cancels", async () => {
+  const log = new FakeLog();
+  const { api, starts } = fakeApi([], NOW, "ee".repeat(32));
+  const settings = settingsWith(log, api);
+  // 前の端末の鍵で開始の要求は受理済み。確定の前に中断し、同じブラウザで端末の鍵が変わった。
+  const op = await copyOf(log, { stage: "confirm" });
+  writeCopy(settings, op);
+  await expect(resumeApprovals(settings)).rejects.toBeInstanceOf(ApprovalStopped);
+  expect(starts).toEqual([]);
+  expect(log.written.map((record) => record.kind)).toEqual(["approve_session", "cancel_session"]);
+  expect(log.connection.get(CLIENT)).toBeUndefined();
+});
+
+test("t221-2: an automatic resend after an unknown outcome checks X again; a cancel in between stops further starts", async () => {
+  const log = new FakeLog();
+  let op: PendingApproval | undefined;
+  const { api, starts } = fakeApi([
+    () => {
+      // 最初の送信の結果は分からない。そのあいだに、別のロックの範囲で X が取り消された。
+      log.cancelElsewhere(required(op, "op").operationId);
+      return new Error("reply lost");
+    },
+  ]);
+  const settings = settingsWith(log, api);
+  op = await copyOf(log);
+  writeCopy(settings, op);
+  const failure = await continueApproval(settings, op).catch((cause: unknown) => cause);
+  expect(starts).toHaveLength(1);
+  // 再送の前の照合で X の解決を読み、同じスナップショットで判定する（取り消しの位置は P より後、接続は P より前）。
+  expect(failure).toBeInstanceOf(ApprovalStopped);
+});
+
+test("t221-2: a resend after clock correction checks X again before it is sent", async () => {
+  const log = new FakeLog();
+  let op: PendingApproval | undefined;
+  const { api, starts } = fakeApi([
+    () => {
+      log.cancelElsewhere(required(op, "op").operationId);
+      return error("unauthorized", 401)();
+    },
+  ]);
+  const settings = settingsWith(log, api);
+  op = await copyOf(log);
+  writeCopy(settings, op);
+  await expect(continueApproval(settings, op)).rejects.toBeInstanceOf(ApprovalStopped);
+  expect(starts).toHaveLength(1);
+});
+
+test("t221-3: when the storage cannot even be read, the cancel stage is still returned with its memory copy and the residue", async () => {
+  const log = new FakeLog();
+  log.refuse = "cancel_session";
+  let broken = false;
+  // 開始の要求が conflict を受けた時点から、保存の読み書きのすべてが失敗する。
+  const { api } = fakeApi([
+    () => {
+      broken = true;
+      return error("conflict", 409)();
+    },
+  ]);
+  const base = localStorage;
+  const fail = () => {
+    if (broken) throw new Error("storage gone");
+  };
+  const pending = {
+    getItem(key: string) {
+      fail();
+      return base.getItem(key);
+    },
+    key(index: number) {
+      fail();
+      return base.key(index);
+    },
+    get length() {
+      fail();
+      return base.length;
+    },
+    setItem(key: string, value: string) {
+      fail();
+      base.setItem(key, value);
+    },
+    removeItem(key: string) {
+      fail();
+      base.removeItem(key);
+    },
+  };
+  const settings = settingsWith(log, api, { pending });
+  const op = await copyOf(log);
+  writeCopy(settings, op);
+  const failure = await continueApproval(settings, op).catch((cause: unknown) => cause);
+  expect(failure).toBeInstanceOf(CancelPending);
+  expect(failure).toMatchObject({
+    residue: true,
+    op: { stage: "cancel", operationId: op.operationId },
+  });
+  expect(await reapprovalOutcome(settings, op, failure)).toBe("cancelling");
+});
+
+test("t221-5: a first tag_taken at H + 1 written by another copy is not this copy's stop; the log decides", async () => {
+  const log = new FakeLog();
+  const { api } = fakeApi([]);
+  const settings = settingsWith(log, api);
+  const op = await copyOf(log, { stage: "cancel", cancelReason: "conflict" });
+  // 自分の初回の追記の直前に、別の写しが同じ X の取り消しを H + 1 に書き、そのあと同じアプリが別に接続した。
+  log.interfere = (decision) => {
+    const seq = log.cancelElsewhere(op.operationId);
+    log.connectElsewhere(CLIENT);
+    return {
+      result: "tag_taken",
+      seq,
+      collision: { kind: "record", record: decision, matchedTags: ["t"] },
+    };
+  };
+  const failure = await continueApproval(settings, op).catch((cause: unknown) => cause);
+  // R1(a) は自分の追記の証拠だけ。読み直した (b) は、接続の位置が P より後なので確かめられない。
+  expect(failure).not.toBeInstanceOf(ApprovalStopped);
+  expect(failure).toBeInstanceOf(ApprovalUnconfirmed);
+});
+
+test("t221-5 control: a same-content collision away from H + 1 is judged from the log, too", async () => {
+  const log = new FakeLog();
+  const { api } = fakeApi([]);
+  const settings = settingsWith(log, api);
+  const op = await copyOf(log, { stage: "cancel", cancelReason: "conflict" });
+  log.interfere = (decision) => {
+    log.seq += 1;
+    const seq = log.cancelElsewhere(op.operationId);
+    return {
+      result: "tag_taken",
+      seq,
+      collision: { kind: "record", record: decision, matchedTags: ["t"] },
+    };
+  };
+  // 読み直した (b): X は解決し、接続の位置は P より前（この操作で付与していない）。
+  await expect(continueApproval(settings, op)).rejects.toBeInstanceOf(ApprovalStopped);
 });
