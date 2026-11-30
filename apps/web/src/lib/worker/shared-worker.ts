@@ -408,9 +408,13 @@ export class SharedWorker {
       (shown.length < 2 ? undefined : this.preferredNotice(shown, protectExisting === true));
     const retiring = shown.filter((notice) => notice !== preserved);
     if (retiring.length === 0) return false;
+    const preserveApproval =
+      preserved !== undefined && notificationStamp(preserved)?.fence !== undefined;
     signal?.throwIfAborted();
     await Promise.all(
-      retiring.map((notice) => this.options.notifier.retire(notice, { signal }).catch(() => {})),
+      retiring.map((notice) =>
+        this.options.notifier.retire(notice, { signal, preserveApproval }).catch(() => {}),
+      ),
     );
     const lookup = await this.jobNotices(tag, job, instance);
     signal?.throwIfAborted();
@@ -1021,7 +1025,7 @@ export class SharedWorker {
       let shownInstance =
         alreadyVisible === undefined ? undefined : notificationStamp(alreadyVisible)?.instance;
       let verified = true;
-      // If the OS kept the original, keep that approval and only retire the generic copy.
+      // Keep a visible approval while retiring any copies that can be closed safely.
       if (alreadyVisible !== undefined)
         verified =
           (await this.clearForDisplay(shown, tag, job, {

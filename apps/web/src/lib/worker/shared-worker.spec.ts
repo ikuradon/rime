@@ -402,6 +402,12 @@ function notificationRig({
   replaceByTag = true,
   refuseEarlyClose = false,
   closeByTag = false,
+  delayDisplay,
+}: {
+  replaceByTag?: boolean;
+  refuseEarlyClose?: boolean;
+  closeByTag?: boolean;
+  delayDisplay?: (options: NotificationOptions | undefined) => Promise<void> | undefined;
 } = {}) {
   const displayed = new Map<string, Awaited<ReturnType<NotificationCleanup["current"]>>[number]>();
   const instances = new Set<Awaited<ReturnType<NotificationCleanup["current"]>>[number]>();
@@ -422,7 +428,9 @@ function notificationRig({
     new NotificationCleanup(
       {
         getNotifications: current,
-        showNotification: (_title, options) => {
+        showNotification: async (_title, options) => {
+          const delay = delayDisplay?.(options);
+          if (delay !== undefined) await delay;
           const data: unknown = options?.data;
           const next = {
             data,
@@ -578,6 +586,17 @@ test.each([
   },
 );
 
+async function advanceNoticeClock(start: number, target: number): Promise<void> {
+  /* oxlint-disable eslint/no-await-in-loop -- allow fake-indexeddb work between clock advances */
+  while (Date.now() - start < target) {
+    await vi.advanceTimersByTimeAsync(5);
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+}
+
 test.each([
   { replaceByTag: true, rejectApproval: true, fences: [undefined] },
   { replaceByTag: true, rejectApproval: false, fences: [1] },
@@ -603,23 +622,13 @@ test.each([
     try {
       const start = Date.now();
       const work = r.make(notifier).push(push).then(listing);
-      const advanceTo = async (target: number) => {
-        /* oxlint-disable eslint/no-await-in-loop -- allow fake-indexeddb work between clock advances */
-        while (Date.now() - start < target) {
-          await vi.advanceTimersByTimeAsync(5);
-          await new Promise<void>((resolve) => {
-            setImmediate(resolve);
-          });
-        }
-        /* oxlint-enable eslint/no-await-in-loop */
-      };
       const tag = jobTag(account, job);
-      await advanceTo(1700);
+      await advanceNoticeClock(start, 1700);
       expect(listing().map((notice) => notice.tag)).toEqual([tag]);
       const general = platform.displayed.get(tag);
       expect(general?.data).not.toHaveProperty("approvalFence");
       giveOutcome.resolve(wait);
-      await advanceTo(2610);
+      await advanceNoticeClock(start, 2610);
       const atPushEnd = await work;
       expect(attemptedApproval).toBe(true);
       expect(atPushEnd.map((notice) => notice.tag)).toEqual(fences.map(() => tag));
@@ -669,6 +678,103 @@ test.each([false, true])(
     }
   },
 );
+
+const currentTag = jobTag(account, job);
+const oldTemporaryTag = `${currentTag}:temporary`;
+
+test.each([
+  { scene: "visible common U", remainingTag: UPDATE_TAG, peak: 2 },
+  { scene: "two scoped notices", remainingTag: oldTemporaryTag, peak: 2 },
+  { scene: "only the legacy tag", remainingTag: undefined, peak: 1 },
+] as const)(
+  "F2 L2: $scene uses slot cleanup before the approval",
+  async ({ scene, remainingTag, peak }) => {
+    const r = await rig();
+    const { notifier, listing, peak: peakVisible } = notificationRig({ replaceByTag: false });
+    const outcome = Promise.withResolvers<JobOutcome>();
+    r.inspect.mockReturnValueOnce(outcome.promise);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const start = Date.now();
+      const work = r.make(notifier).push(push);
+      await advanceNoticeClock(start, 1700);
+      const [general] = listing();
+      if (general === undefined) throw new Error("missing general T");
+      expect(listing().map(({ tag }) => tag)).toEqual([currentTag]);
+      if (scene === "visible common U") await notifier.show(updateNotice());
+      else {
+        const legacy = jobNotice(account, job, deadline, false);
+        legacy.options.tag = oldTemporaryTag;
+        const attempt = notificationStamp(general)?.attempt;
+        if (attempt === undefined) throw new Error("missing push attempt");
+        if (scene === "only the legacy tag") general.close();
+        await notifier.show(legacy, undefined, { attempt, reason: "general" });
+      }
+      outcome.resolve(wait);
+      await advanceNoticeClock(start, 2610);
+      await work;
+      const approval = { tag: currentTag, fence: 1 };
+      expect(peakVisible()).toBe(peak);
+      expect(
+        listing().map((notice) => ({
+          tag: notice.tag,
+          fence: notificationStamp(notice)?.fence,
+        })),
+      ).toEqual(
+        remainingTag === undefined
+          ? [approval]
+          : [{ tag: remainingTag, fence: undefined }, approval],
+      );
+    } finally {
+      outcome.resolve(wait);
+      vi.useRealTimers();
+    }
+  },
+);
+
+test("F2 L2: a pending U still reserves room when the general T is visible", async () => {
+  const r = await rig();
+  const outcome = Promise.withResolvers<JobOutcome>();
+  const allowGeneral = Promise.withResolvers<void>();
+  const allowCommon = Promise.withResolvers<void>();
+  let commonPending = false;
+  const platform = notificationRig({
+    replaceByTag: false,
+    delayDisplay: (options) => {
+      if (options?.tag === UPDATE_TAG) {
+        commonPending = true;
+        return allowCommon.promise;
+      }
+      return options?.body === NOTICE_SHARED_JOB ? allowGeneral.promise : undefined;
+    },
+  });
+  const { notifier, listing } = platform;
+  r.inspect.mockReturnValueOnce(outcome.promise);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    const start = Date.now();
+    const work = r.make(notifier).push(push);
+    await advanceNoticeClock(start, 1900);
+    expect(commonPending).toBe(true);
+    allowGeneral.resolve();
+    await advanceNoticeClock(start, 1950);
+    expect(listing().map(({ tag }) => tag)).toEqual([currentTag]);
+    outcome.resolve(wait);
+    await advanceNoticeClock(start, 2020);
+    const beforeCommon = listing().map((notice) => notificationStamp(notice)?.fence);
+    allowCommon.resolve();
+    await advanceNoticeClock(start, 2610);
+    await work;
+    expect(platform.peak()).toBe(2);
+    expect(beforeCommon).toEqual([1]);
+    expect(listing().map(({ tag }) => tag)).toEqual([currentTag, UPDATE_TAG]);
+  } finally {
+    allowGeneral.resolve();
+    allowCommon.resolve();
+    outcome.resolve(wait);
+    vi.useRealTimers();
+  }
+});
 
 test.each([false, true])(
   "R2: the budget holds during a slow outcome and replaces the generic (OS refuses: %s)",
@@ -730,7 +836,9 @@ test.each([false, true])(
       );
       await vi.advanceTimersByTimeAsync(31_000);
       await platform.notifier.collect();
-      expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual([1]);
+      expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual(
+        refuseEarlyClose ? [undefined, 1] : [1],
+      );
       expect(platform.cleanupClose).toHaveBeenCalledWith(expect.any(String), UPDATE_TAG);
       expect(
         diagnostic.mock.calls.filter(([event]) => event === "notice-close-pending"),
@@ -770,7 +878,9 @@ test.each([false, true])(
       );
       await vi.advanceTimersByTimeAsync(31_000);
       await platform.notifier.collect();
-      expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual([1]);
+      expect(platform.listing().map((notice) => notificationStamp(notice)?.fence)).toEqual(
+        refuseEarlyClose ? [undefined, 1] : [1],
+      );
     } finally {
       vi.useRealTimers();
     }

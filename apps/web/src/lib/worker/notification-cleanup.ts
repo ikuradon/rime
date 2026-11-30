@@ -45,6 +45,7 @@ interface CloseOptions {
   minimumAge?: boolean;
   resume?: boolean;
   signal?: AbortSignal | undefined;
+  preserveApproval?: boolean;
 }
 
 type Displayed = Pick<Notification, "data" | "tag" | "close">;
@@ -400,7 +401,7 @@ export class NotificationCleanup {
   private async closeInstance(
     tag: string,
     instance: string,
-    { minimumAge = false, resume = false, signal }: CloseOptions,
+    { minimumAge = false, resume = false, signal, preserveApproval = false }: CloseOptions,
   ): Promise<void> {
     const closed = await this.inOrder(tag, async () => {
       signal?.throwIfAborted();
@@ -425,6 +426,19 @@ export class NotificationCleanup {
       if (target === undefined || pending.size > 0) return false;
       const stamp = notificationStamp(target);
       if (minimumAge && stamp !== null && Date.now() - stamp.shownAt < MINIMUM_AGE_MS) return false;
+      // Some platforms close by tag even when the object still identifies
+      // the general notice. Leave it for a later sweep if its approval is visible.
+      if (
+        preserveApproval &&
+        stamp?.attempt !== undefined &&
+        (stamp.temporary || stamp.approvalReplacement) &&
+        notifications.some((notice) => {
+          if (notice.tag !== tag) return false;
+          const other = notificationStamp(notice);
+          return other?.fence !== undefined && other.attempt === stamp.attempt;
+        })
+      )
+        return null;
       try {
         target.close();
         return true;
@@ -432,6 +446,7 @@ export class NotificationCleanup {
         return false;
       }
     });
+    if (closed === null) return;
     if (!closed) {
       if (minimumAge) await this.reserve(instance);
       else void this.reserve(instance).catch(() => {});
@@ -455,11 +470,19 @@ export class NotificationCleanup {
     if (removed && resume) await this.slotAvailable(jobTag);
   }
 
-  private collectInstance(notification: Displayed, instance: string): Promise<void> {
-    const key = JSON.stringify([notification.tag, instance]);
+  private collectInstance(
+    notification: Displayed,
+    instance: string,
+    preserveApproval = false,
+  ): Promise<void> {
+    const key = JSON.stringify([notification.tag, instance, preserveApproval]);
     const existing = this.collecting.get(key);
     if (existing !== undefined) return existing;
-    const work = this.dismiss(notification).finally(() => {
+    const work = this.closeInstance(notification.tag, instance, {
+      minimumAge: true,
+      resume: true,
+      preserveApproval,
+    }).finally(() => {
       this.collecting.delete(key);
     });
     this.collecting.set(key, work);
@@ -497,7 +520,7 @@ export class NotificationCleanup {
           entry.shownAt + MINIMUM_AGE_MS,
           Number(marker.headers.get("x-rime-close-after")),
         );
-        if (now >= due) await this.collectInstance(notification, entry.instance);
+        if (now >= due) await this.collectInstance(notification, entry.instance, true);
         else this.schedule(due);
       }),
     );
