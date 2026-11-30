@@ -1269,3 +1269,55 @@ test("t221-4: when the provisional record's append result is unknown, the screen
   expect(narrowingText()).not.toContain("この操作は承認し直しをしていません");
   expect(screen.getByRole("button", { name: "一覧を更新する" })).toBeTruthy();
 });
+
+// ───── 差し戻し 2（t221-2）: 保存を読めなくても、メモリの取り消しを同じ画面で続けられる ─────
+
+test.each([
+  ["savedNarrowings", () => mocks.savedNarrowings],
+  ["newerOperations", () => mocks.newerOperations],
+] as const)(
+  "t221-2: when %s cannot read the storage, the screen keeps the cancel in memory, stays usable and continues the cancel",
+  async (_name, broken) => {
+    protocol.value = 2;
+    mocks.listClients.mockResolvedValueOnce([wideRow]).mockResolvedValue([emptiedRow]);
+    const failure = new CancelPending(cancelCopy, "conflict", true);
+    // 開始の要求が conflict を受けた時点から、保存の読み書きが失敗する。最初の取り消しの追記も確かめられない。
+    mocks.revokeRange.mockImplementationOnce(() => {
+      broken().mockImplementation(() => {
+        throw new Error("storage gone");
+      });
+      return Promise.reject(
+        new NarrowedOnly(failure, client, narrowedAt, "cancelling", cancelCopy),
+      );
+    });
+    mocks.continueApproval.mockRejectedValue(failure);
+    mocks.reapprovalOutcome.mockImplementation((_settings, _op, cause) =>
+      Promise.resolve(outcomeOf(cause)),
+    );
+    render(Page);
+    const user = userEvent.setup();
+    await revokeWide(user);
+    await waitFor(() => {
+      expect(phase()).toBe("cancelling");
+    });
+    // 操作のあとの読み直しが失敗しても、画面は使える（busy を解く）。古い写しの警告も残る。
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "取り消しを続ける" })).toHaveProperty(
+        "disabled",
+        false,
+      );
+    });
+    expect(screen.getByRole("button", { name: "一覧を更新する" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+    expect(screen.getByTestId("residue")).toBeTruthy();
+    // 保存を読めないままでも、メモリの cancel の写しで取り消しを続け、ログで確かめてから止まったと言う。
+    mocks.continueApproval.mockRejectedValueOnce(new ApprovalStopped("op"));
+    await user.click(screen.getByRole("button", { name: "取り消しを続ける" }));
+    await waitFor(() => {
+      expect(phase()).toBe("stopped");
+    });
+    expect(mocks.continueApproval).toHaveBeenCalledWith(expect.anything(), cancelCopy);
+  },
+);
