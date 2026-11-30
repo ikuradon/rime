@@ -200,8 +200,12 @@ export class SharedWorker {
     const delivery: Delivery = { instance, until, confirming, arbiter, keep };
     if (remaining <= 0) delivery.fallback = "update";
     this.options.diagnostic?.("push-received", job, { attempt: instance });
-    // Persist push ownership and check the upgrade state without delaying U.
-    keep(this.notifications.recordPush(ids, instance, until));
+    // Start ownership storage now. Register its wait after the SW has
+    // registered its push -> tick chain and the independent telemetry wait.
+    const owner = this.notifications.recordPush(ids, instance, until);
+    queueMicrotask(() => {
+      keep(owner);
+    });
     let fallback: Promise<void> | undefined;
     const ensureNotice = () => (fallback ??= this.ensureDelivery(account, job, deadline, delivery));
     const timer = setTimeout(() => void ensureNotice(), NOTICE_BUDGET);

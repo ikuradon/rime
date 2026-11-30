@@ -409,6 +409,7 @@ function notificationRig({
   const shown: unknown[] = [];
   const optionsShown: NotificationOptions[] = [];
   const sequence: string[] = [];
+  const counts: number[] = [];
   const cleanupClose = vi.fn<(instance: string, tag: string) => void>();
   const journal = new Map<string, Response>();
   const current = vi.fn<ConstructorParameters<typeof NotificationCleanup>[0]["getNotifications"]>(
@@ -434,11 +435,13 @@ function notificationRig({
               sequence.push(`close ${next.tag}`);
               instances.delete(target);
               if (displayed.get(next.tag) === target) displayed.delete(next.tag);
+              counts.push(listing().length);
             },
           };
           displayed.set(next.tag, next);
           instances.add(next);
           sequence.push(`show ${next.tag}`);
+          counts.push(listing().length);
           shown.push(data);
           if (options !== undefined) optionsShown.push(options);
           return noOp();
@@ -471,6 +474,7 @@ function notificationRig({
     current,
     listing,
     sequence,
+    counts,
     cleanupClose,
   };
 }
@@ -2541,9 +2545,14 @@ test.each([
   }
 });
 
-test.each([false, true])(
-  "D7: the wake closes an owned U or measures two notices until cleanup (early close refused: %s)",
-  async (refuseEarlyClose) => {
+test.each([
+  { label: "push tick", restart: false, refuseEarlyClose: false },
+  { label: "push tick with an early close refusal", restart: false, refuseEarlyClose: true },
+  { label: "later wake", restart: true, refuseEarlyClose: false },
+  { label: "later wake with an early close refusal", restart: true, refuseEarlyClose: true },
+])(
+  "D7: the wake closes an owned U or measures two notices until cleanup ($label)",
+  async ({ restart, refuseEarlyClose }) => {
     const r = await rig();
     const ids = { account, job };
     const platform = notificationRig({ closeByTag: true, refuseEarlyClose });
@@ -2566,7 +2575,7 @@ test.each([false, true])(
       const common = notificationStamp(first);
       expect(common?.request).toMatch(/:U:1$/u);
 
-      const restarted = r.make(platform.restart(), undefined, diagnostic);
+      const restarted = restart ? r.make(platform.restart(), undefined, diagnostic) : sw;
       await restarted.tick(account);
       expect(
         platform
@@ -2574,6 +2583,7 @@ test.each([false, true])(
           .map((notice) => notice.tag)
           .toSorted(),
       ).toEqual(refuseEarlyClose ? [tag, UPDATE_TAG].toSorted() : [tag]);
+      expect(Math.max(...platform.counts)).toBe(refuseEarlyClose ? 2 : 1);
       const start = diagnostic.mock.calls.filter(([event]) => event === "notice-overlap");
       expect(start).toHaveLength(refuseEarlyClose ? 2 : 0);
       const expectedCommon = refuseEarlyClose
@@ -2604,6 +2614,22 @@ test.each([false, true])(
     }
   },
 );
+
+test("D7: a wake leaves another job's U visible", async () => {
+  const r = await rig();
+  const platform = notificationRig({ closeByTag: true });
+  const attempt = crypto.randomUUID();
+  const id = crypto.randomUUID();
+  await new NotificationMailbox(r.db).recordPush(
+    { account, job: hex(11) },
+    attempt,
+    Date.now() + 2500,
+  );
+  await platform.notifier.show(updateNotice(), id, { attempt, commonReason: "unknown" });
+  await r.make(platform.notifier).tick(account);
+  expect(platform.displayed.get(UPDATE_TAG)?.data).toMatchObject({ instance: id });
+  expect(platform.displayed.get(jobTag(account, job))?.data).toMatchObject({ approvalFence: 1 });
+});
 
 test("C6: a wake restores an older general notice that overwrote a recorded approval", async () => {
   const r = await rig();
