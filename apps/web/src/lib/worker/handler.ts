@@ -48,8 +48,11 @@ export class PushHandler {
   }
 
   /** push イベントの本文（復号済み・JSON 解析済み）を処理する。例外は投げない。 */
-  async handle(data: unknown, keepAlive?: (cleanup: Promise<void>) => void): Promise<void> {
-    const attempt = crypto.randomUUID();
+  async handle(
+    data: unknown,
+    keepAlive?: (cleanup: Promise<void>) => void,
+    attempt: string = crypto.randomUUID(),
+  ): Promise<void> {
     const trace = (event: WorkerEvent): void => this.deps.diagnostics?.record(event, attempt);
     trace("push");
     try {

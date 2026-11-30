@@ -366,16 +366,30 @@ WebApp の `rime` とキットの別オリジンの `rime-kit` は同じスキ�
 | `permission_log`                                                       | ページ・SW の同期とローテーション、復旧の引継ぎ。ジョブ関連はジョブロック、復旧は登録ロック、それ以外は取引内                 | origin・アカウント・端末鍵と現行の版、失効墓標、既存の head (seq/hash) または rotation 候補の版を比較。復旧の仮置き・消去はキット鍵と引継ぎ head も比較。自己失効時の墓標・消去は上記の失効取引だけ。                                                                                                                                                                                                                                |
 | `approval_mailbox`                                                     | ページの判断、SW の投影・終端・通知個体の記録・掃除。ジョブ処理はジョブロック、判断・差し替え記録・期限掃除・個体掃除は取引内 | 現行のアカウント・端末鍵、墓標、job・approval fence・表示 digest・期限と状態を操作に応じて照合。期限掃除は読んだ版・期限の行だけ。ロック外では 5.2 の差し替え記録の比較 put と、意図 ID または対象 instance の比較削除だけを行う。                                                                                                                                                                                                   |
 | `meta/notification_settings`                                           | 版 2 の通知設定ページ。取引内                                                                                                 | 現行鍵・版・アカウントと全体失効の墓標を照合し、取引内で現在値を読んで指定のスイッチだけを更新する。同じスイッチは最後に確定した値を使う。SW は読み取りのみ。                                                                                                                                                                                                                                                                        |
-| `worker_diagnostics`                                                   | 診断を有効にした SW と、下記の許可リストにあるページの観測。取引内                                                            | 独立した上限付きリングに追記する。イベント名、時刻、UUID、ジョブ ID と件数だけを保持する。現行版・失効墓標の照合は行わず、自己失効後も残す。診断の入口には登録・ジョブ・権限ログ・承認の変更権限を与えない。                                                                                                                                                                                                                         |
+| `worker_diagnostics`                                                   | 診断を有効にした SW と、下記の許可リストにあるページの観測。取引内                                                            | 独立した上限付きリングに追記する。イベント名、時刻、UUID、ジョブ ID、件数・経過時間と下記の固定分類を保持する。現行版・失効墓標の照合は行わず、自己失効後も残す。診断の入口には登録・ジョブ・権限ログ・承認の変更権限を与えない。                                                                                                                                                                                                    |
 | スキーマと移行初期化                                                   | DB の `versionchange` 取引のみ                                                                                                | 3.5 のスキーマ変更・変換だけ。通常入口から実行できる書き込み権限を発行しない。                                                                                                                                                                                                                                                                                                                                                       |
 | `meta` の旧版停止・待機の記録                                          | 更新後の移行確認入口。登録ロック                                                                                              | 3.5 の確認対象 origin・停止確認・サーバ時刻。現行の所有・版と移行状態を取引内で比較し、根拠が揃った場合だけ進める。                                                                                                                                                                                                                                                                                                                  |
 
 Web Push の購読や他端末の失効要求はサーバへの操作で、上表のローカル鍵を書き換える権限を持たない。
 比較結果をキャッシュして使う場合も書き込み時には取り直す。永続化の許可は端末の有効化直後に `navigator.storage.persist()` で求める。
-ページで書ける診断は `click-page-received`、`click-page-ignored`、`approval-message-received`、`approval-message-ignored`、
-`approval-broadcast-received`、`approval-broadcast-ignored` と、診断 probe を有効にしたビルドの画面の probe
-（`probe-reserved`、`probe-showing`、`probe-shown`、`probe-show-failed`、`probe-close`、`probe-close-missing`、`probe-close-failed`、`probe-landed`）に限る。
-SW だけが書く `probe-received` と `probe-declarative-*` は画面に許さない。許可されないイベントと、時刻が安全な非負の整数でない行は保存入口で拒否する。
+ページで書ける診断は次の許可リストに限る。
+
+- `click-page-received`、`click-page-ignored`、`approval-message-received`、`approval-message-ignored`、
+  `approval-broadcast-received`、`approval-broadcast-ignored`、`outbound-reconcile-failed`。
+- `approval-anchor-accepted`、`approval-anchor-rejected`、`approval-landed`、
+  `confirmation-route-requested`、`confirmation-route-committed`、`confirmation-route-failed`。
+  読み取り・遷移の発生源、パスの種類、拒否の分類はそれぞれ固定値だけを保存する。
+- `confirmation-outcome-started`、`confirmation-outcome`、`confirmation-mailbox-started`、`confirmation-mailbox`、
+  `confirmation-ledger-started`、`confirmation-ledger`、`confirmation-refresh-suppressed`、`confirmation-stage`。
+  結果、HTTP の種類と表示段階は固定値。所要時間と抑止回数は数値。
+- 診断 probe を有効にしたビルドの画面の probe
+  （`probe-reserved`、`probe-showing`、`probe-shown`、`probe-show-failed`、`probe-close`、`probe-close-missing`、
+  `probe-close-failed`、`probe-landed`）。
+
+`push-windows`、`click-windows`、`notification-issued`、`notification-tapped`、`probe-received` と
+`probe-declarative-*` は SW の書き込みに限る。診断には任意の URL・本文・例外文字列・資格情報を保存しない。
+許可されないイベントと、時刻が安全な非負の整数でない行は保存入口で拒否する。
+リングへの追記の失敗件数は同じストアの別トランザクションで集計する。
 
 ### 3.3 競合、終了と引継ぎ
 

@@ -1,6 +1,8 @@
 <script lang="ts">
   // oxlint-disable import/max-dependencies -- 確認の部品。判断の入口と、表示の部品・文言の import がある
   import { resolve } from "$app/paths";
+  import { WorkerDiagnostics } from "../../worker/diagnostics.ts";
+  import { measureConfirmationRead } from "../confirmation-diagnostics.ts";
   import {
     approvalOutcome,
     currentForm,
@@ -37,6 +39,12 @@
   let submitting = $state(false);
   let failure = $state(false);
   let now = $state(0);
+  const diagnostics = $derived(new WorkerDiagnostics(account.rt.db));
+  const displayedStage = $derived(phase === "waiting" ? (row?.phase ?? "checking") : phase);
+  $effect(() => {
+    diagnostics.local("confirmation-stage", { job, result: displayedStage });
+  });
+
   const deadline = $derived(row?.deadline);
   const remaining = $derived(deadline === undefined ? 0 : Math.max(0, deadline - now));
 
@@ -54,15 +62,23 @@
     const mailbox = new SharedMailbox(account.rt.db);
     const signal = new AbortController();
     let running = false;
+    let suppressed = 0;
     let delay = 5000;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function refresh(): Promise<void> {
       clearTimeout(timer);
-      if (running || signal.signal.aborted || document.visibilityState !== "visible") return;
+      if (running) {
+        diagnostics.local("confirmation-refresh-suppressed", { job: ids.job, count: ++suppressed });
+        return;
+      }
+      if (signal.signal.aborted || document.visibilityState !== "visible") return;
+      suppressed = 0;
       running = true;
       try {
-        const outcome = await approvalOutcome(account, ids.job);
-        const saved = await mailbox.read(ids, signal.signal);
+        const outcome = await approvalOutcome(account, ids.job, diagnostics);
+        const saved = await measureConfirmationRead(diagnostics, ids.job, "mailbox", () =>
+          mailbox.read(ids, signal.signal),
+        );
         signal.signal.throwIfAborted();
         if (
           outcome.state === "completed" ||
@@ -70,7 +86,7 @@
           outcome.state === "closed"
         ) {
           row = undefined;
-          const expired = await signatureExpired(account, outcome);
+          const expired = await signatureExpired(account, outcome, diagnostics);
           signal.signal.throwIfAborted();
           phase = expired ? "signature_expired" : outcome.state;
           return;
@@ -118,7 +134,7 @@
     failure = false;
     submitting = true;
     try {
-      const observed = await approvalOutcome(account, job);
+      const observed = await approvalOutcome(account, job, diagnostics);
       if (!currentForm(form, observed, account.api.now())) return;
       const mailbox = new SharedMailbox(account.rt.db);
       if (await mailbox.submit(form, selection, account.api.now(), AbortSignal.timeout(2000))) {

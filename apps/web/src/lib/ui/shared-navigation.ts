@@ -10,6 +10,7 @@ import {
   type SharedApprovalRow,
 } from "../worker/shared-mailbox.ts";
 import { WorkerDiagnostics } from "../worker/diagnostics.ts";
+import { measureConfirmationRead, outcomeHttp } from "./confirmation-diagnostics.ts";
 import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 
@@ -88,14 +89,48 @@ export function listenForSharedChanges(
   };
 }
 
-export function approvalOutcome(account: Account, job: string): Promise<JobOutcome> {
-  return new Jobs(account.api.withSignal(AbortSignal.timeout(4000))).outcome(job);
+export function approvalOutcome(
+  account: Account,
+  job: string,
+  diagnostics?: WorkerDiagnostics,
+): Promise<JobOutcome> {
+  const signal = AbortSignal.timeout(4000);
+  const jobs = new Jobs(account.api.withSignal(signal));
+  if (diagnostics === undefined) return jobs.outcome(job);
+  const attempt = crypto.randomUUID();
+  diagnostics.local("confirmation-outcome-started", { job, attempt });
+  return jobs.outcome(job).then(
+    (outcome) => {
+      diagnostics.local("confirmation-outcome", {
+        job,
+        attempt,
+        result: outcome.state,
+        http: "2xx",
+      });
+      return outcome;
+    },
+    (error: unknown) => {
+      diagnostics.local("confirmation-outcome", {
+        job,
+        attempt,
+        result: signal.aborted ? "timeout" : "failed",
+        http: outcomeHttp(error),
+      });
+      throw error;
+    },
+  );
 }
 
 /** Match the encrypted history to the server's selected response before showing its failure. */
-export async function signatureExpired(account: Account, outcome: JobOutcome): Promise<boolean> {
+export async function signatureExpired(
+  account: Account,
+  outcome: JobOutcome,
+  diagnostics?: WorkerDiagnostics,
+): Promise<boolean> {
   if (outcome.state !== "completed" || outcome.response_event_id === undefined) return false;
-  const { shared } = await current(account.log);
+  const { shared } = await (diagnostics === undefined
+    ? current(account.log)
+    : measureConfirmationRead(diagnostics, outcome.job_id, "ledger", () => current(account.log)));
   const saved = shared?.history.get(outcome.job_id);
   if (saved !== undefined) {
     const confirmed = historyFromOutcome(saved, outcome);

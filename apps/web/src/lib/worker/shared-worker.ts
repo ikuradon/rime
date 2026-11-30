@@ -126,9 +126,9 @@ export class SharedWorker {
   async push(
     { account_id: account, job_id: job, deadline }: JobPush,
     keepAlive?: (cleanup: Promise<void>) => void,
+    instance: string = crypto.randomUUID(),
   ): Promise<void> {
     const tag = jobTag(account, job);
-    const instance = crypto.randomUUID();
     const delivery: Delivery = {
       instance,
       confirming: this.confirming(account, job),

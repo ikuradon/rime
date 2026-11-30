@@ -3,9 +3,11 @@ import { onSuccess, transact, write } from "./db.ts";
 import { connectionState } from "./connection-state.ts";
 import type { Connection } from "./connection.ts";
 import { STORES } from "./schema.ts";
+import { addDiagnostic, eventsFromStore } from "./diagnostic-rows.ts";
+import { readDiagnosticFailures, recordDiagnosticFailure } from "./diagnostic-failures.ts";
+import { diagnosticFields, diagnosticUuid, type DiagnosticFields } from "./diagnostic-fields.ts";
 
 declare const RIME_NOTIFICATION_PROBE: boolean;
-
 const events = [
   "push",
   "resume",
@@ -35,7 +37,28 @@ const events = [
   "click-failed",
 ] as const;
 export type WorkerEvent = (typeof events)[number];
+const confirmationEvents = [
+  "approval-anchor-accepted",
+  "approval-anchor-rejected",
+  "approval-landed",
+  "confirmation-route-requested",
+  "confirmation-route-committed",
+  "confirmation-route-failed",
+  "confirmation-outcome-started",
+  "confirmation-outcome",
+  "confirmation-mailbox-started",
+  "confirmation-mailbox",
+  "confirmation-ledger-started",
+  "confirmation-ledger",
+  "confirmation-refresh-suppressed",
+  "confirmation-stage",
+] as const;
 const localEvents = [
+  ...confirmationEvents,
+  "push-windows",
+  "click-windows",
+  "notification-issued",
+  "notification-tapped",
   "push-received",
   "push-unrecognized",
   "notice-lookup-ok",
@@ -98,6 +121,7 @@ export type DiagnosticProbeVariant = PushProbeVariant | "v6a";
 type ProbeEvent = (typeof probeEvents)[number];
 export type LocalEvent = (typeof localEvents)[number] | ProbeEvent;
 const pageEvents = [
+  ...confirmationEvents,
   "approval-message-received",
   "approval-message-ignored",
   "approval-broadcast-received",
@@ -122,21 +146,21 @@ type PageEvent = (typeof pageEvents)[number] | (typeof pageProbeEvents)[number];
 export type DiagnosticEventFor<Mode extends "page" | "worker"> = Mode extends "worker"
   ? Diagnostic["event"]
   : PageEvent;
-export type Diagnostic = {
+export type Diagnostic = DiagnosticFields & {
   at: number;
+  lastAt?: number;
   event: WorkerEvent | LocalEvent;
   attempt: string;
+  instance?: string;
   job?: string;
   count?: number;
   probeVariant?: DiagnosticProbeVariant;
   probeLanding?: "load" | "hashchange";
 };
-export const DIAGNOSTIC_LIMIT = 128;
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+export { DIAGNOSTIC_LIMIT } from "./diagnostic-rows.ts";
 
 const knownEvents: ReadonlySet<Diagnostic["event"]> = new Set([...events, ...localEvents]);
 const allowedPageEvents: ReadonlySet<Diagnostic["event"]> = new Set(pageEvents);
-
 function workerRealm(): boolean {
   const realm: unknown = globalThis;
   if (typeof realm !== "object" || realm === null || "document" in realm) return false;
@@ -149,7 +173,6 @@ function workerRealm(): boolean {
 
 export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   private readonly writes = new Set<Promise<void>>();
-
   constructor(
     private readonly db: Connection,
     private readonly mode?: Mode,
@@ -158,15 +181,17 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
   }
 
   record(event: Mode extends "worker" ? WorkerEvent : never, attempt: string): void {
-    if (!events.includes(event) || typeof attempt !== "string" || !uuid.test(attempt)) return;
+    if (!events.includes(event) || typeof attempt !== "string" || !diagnosticUuid.test(attempt))
+      return;
     this.enqueue({ at: Date.now(), event, attempt });
   }
 
   /** Local only. Never copy arbitrary data, URLs or exception text into the ring. */
   local(
     event: DiagnosticEventFor<Mode>,
-    details: {
+    details: DiagnosticFields & {
       attempt?: string;
+      instance?: string;
       job?: string;
       count?: number;
       at?: number;
@@ -174,21 +199,23 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       probeLanding?: "load" | "hashchange";
     } = {},
   ): void {
-    const { attempt = crypto.randomUUID(), at = Date.now(), job, count } = details;
+    const { attempt = crypto.randomUUID(), at = Date.now(), instance, job, count } = details;
     const probeEvent = RIME_NOTIFICATION_PROBE && probeEvents.some((allowed) => allowed === event);
     if (
       (!knownEvents.has(event) && !probeEvent) ||
       !Number.isSafeInteger(at) ||
       at < 0 ||
       typeof attempt !== "string" ||
-      !uuid.test(attempt)
+      !diagnosticUuid.test(attempt)
     )
       return;
     this.enqueue({
+      ...diagnosticFields(details),
       at,
       event,
       attempt,
-      ...(job !== undefined && /^[0-9a-f]{64}$/u.test(job) && { job }),
+      ...(typeof instance === "string" && diagnosticUuid.test(instance) && { instance }),
+      ...(typeof job === "string" && /^[0-9a-f]{64}$/u.test(job) && { job }),
       ...(count !== undefined && Number.isSafeInteger(count) && { count }),
       ...(RIME_NOTIFICATION_PROBE &&
         details.probeVariant !== undefined &&
@@ -210,13 +237,11 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       RIME_NOTIFICATION_PROBE && pageProbeEvents.some((allowed) => allowed === entry.event);
     const workerAllowed = this.mode === "worker" && workerRealm();
     if (!workerAllowed && !allowedPageEvents.has(entry.event) && !pageProbe) return;
-    const pending = this.write(entry);
+    const pending = this.write(entry).catch(() => recordDiagnosticFailure(this.db));
     this.writes.add(pending);
-    void pending
-      .catch(() => {})
-      .finally(() => {
-        this.writes.delete(pending);
-      });
+    void pending.finally(() => {
+      this.writes.delete(pending);
+    });
   }
 
   async flush(): Promise<void> {
@@ -238,6 +263,10 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
     );
   }
 
+  readFailures(): Promise<number> {
+    return readDiagnosticFailures(this.db);
+  }
+
   private write(entry: Diagnostic): Promise<void> {
     return write(
       this.db,
@@ -246,28 +275,10 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
       (tx) => {
         const store = tx.objectStore(STORES.workerDiagnostics);
         onSuccess<unknown>(store.get("events"), (value) => {
-          const rows = eventsFromStore(value);
-          if (entry.event === "lease-renew") {
-            const renew = rows.find(
-              ({ event, attempt }) => event === entry.event && attempt === entry.attempt,
-            );
-            if (renew !== undefined) {
-              renew.count = (renew.count ?? 1) + 1;
-              store.put(rows, "events");
-              return;
-            }
-            entry.count = 1;
-          }
-          store.put([...rows.slice(1 - DIAGNOSTIC_LIMIT), entry], "events");
+          store.put(addDiagnostic(eventsFromStore(value), entry), "events");
         });
       },
       AbortSignal.timeout(2000),
     );
   }
-}
-
-function eventsFromStore(value: unknown): Diagnostic[] {
-  // Only WorkerDiagnostics.write updates the events key.
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- local diagnostic row schema
-  return Array.isArray(value) ? (value as Diagnostic[]) : [];
 }

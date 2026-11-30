@@ -79,7 +79,7 @@ const documentRequests = [];
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   const { pathname: path } = url;
-  if (req.headers["sec-fetch-dest"] === "document") documentRequests.push(path + url.search);
+  if (req.headers["sec-fetch-dest"] === "document") documentRequests.push(req.url ?? "/");
   if (path === "/service-worker.js" && approvalWorker !== undefined) {
     res.writeHead(200, { "Content-Type": "text/javascript" });
     res.end(approvalWorker);
@@ -336,6 +336,62 @@ async function checkAnchorLanding(evaluate, open, gotoUrl, gotoExport, tap) {
   console.log(
     "--anchor-landing: load, hashchange and pageshow routed without an extra document request",
   );
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- Keep each starting route and its document assertions together.
+async function checkCrossRouteLanding(evaluate, open) {
+  const account = "e".repeat(64);
+  const job = "f".repeat(64);
+  const params = new URLSearchParams({ account, job, deadline: "2000" });
+  const fragment = "#approve&" + params;
+  const target = "/confirm?" + params;
+  for (const start of ["/connect", "/?sheet=connect"]) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Complete each start state before opening the next.
+    await open(start);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- The shell installs the landing listeners.
+    await wait(
+      () =>
+        evaluate(
+          `location.pathname + location.search === ${JSON.stringify(start)} && Boolean(document.querySelector(".shell"))`,
+        ),
+      "start route shell",
+    );
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Exercise the existing document with an invalid attachment.
+    await evaluate(
+      `(() => { window.anchorDocument = true; location.hash = ${JSON.stringify(fragment)}; })()`,
+    );
+    // oxlint-disable-next-line eslint/no-await-in-loop -- The rejected anchor is removed on hashchange.
+    await wait(
+      () =>
+        evaluate(
+          `window.anchorDocument && location.pathname + location.search + location.hash === ${JSON.stringify(start)}`,
+        ),
+      "rejected anchor removed on the start route",
+    );
+    const firstRequest = documentRequests.length;
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Simulate the absolute URL that native navigation supplies.
+    await evaluate(`location.assign(${JSON.stringify("/" + fragment)})`);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- A new document loads the shell before the router commits.
+    await wait(
+      () =>
+        evaluate(
+          `!window.anchorDocument && location.pathname + location.search + location.hash === ${JSON.stringify(target)}`,
+        ),
+      "canonical anchor opens confirmation",
+    );
+    assert.deepEqual(documentRequests.slice(firstRequest), ["/"]);
+  }
+  await open("/diagnostics");
+  const trace = await wait(async () => {
+    const content = await evaluate('document.querySelector("pre")?.textContent');
+    return content?.match(/ approval-landed job=/gu)?.length >= 2 ? content : null;
+  }, "normal approval landing diagnostics");
+  assert.match(trace, /approval-anchor-rejected source=hashchange route=connect result=path/u);
+  assert.match(trace, /approval-anchor-rejected source=hashchange route=home result=search/u);
+  assert.ok(trace.includes(`approval-anchor-accepted job=${job} source=load route=home`));
+  assert.ok(trace.includes(`confirmation-route-committed job=${job} source=native`));
+  assert.ok(trace.includes(`approval-landed job=${job}`));
+  assert.ok(!trace.includes(account) && !trace.includes(fragment) && !trace.includes("?sheet="));
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- Both outcomes share the suspended browser navigation fixture.
@@ -669,10 +725,8 @@ try {
       () => clickNotification(true),
       clicked,
     );
-    await send("Page.navigate", { url: origin + "/diagnostics" }, page);
-    await wait(
-      () => evaluate('Boolean(document.querySelector("pre"))'),
-      "diagnostics after landing cases",
+    await checkCrossRouteLanding(evaluate, (route) =>
+      send("Page.navigate", { url: origin + route }, page),
     );
   }
 
@@ -686,7 +740,7 @@ try {
     self.dispatchEvent(event);
     await Promise.all(pending);
     return (await self.registration.getNotifications({ tag: ${JSON.stringify(`rime-job:${account}:${job}`)} }))
-      .map(({ body, data }) => ({ body, instance: data.instance }));
+      .map(({ body, data }) => ({ body, attempt: data.attempt }));
   })()`,
     worker,
   );
@@ -694,7 +748,7 @@ try {
     notices.map(({ body }) => body),
     ["新しい要求があります"],
   );
-  const attempt = notices[0].instance;
+  const attempt = notices[0].attempt;
   await evaluate(
     `[...document.querySelectorAll("button")].find(b => b.textContent === "更新").click()`,
   );
@@ -702,8 +756,17 @@ try {
     const content = await evaluate('document.querySelector("pre")?.textContent');
     return content?.includes(attempt + " notice-general") ? content : null;
   }, "the displayed general notice diagnostic");
-  for (const event of ["push-received", "notice-lookup-ok", "notice-general"])
+  for (const event of [
+    "push-received",
+    "push-windows",
+    "notice-lookup-ok",
+    "notice-general",
+    "notification-issued",
+  ])
     assert.ok(pushTrace.includes(`${attempt} ${event} job=${job}`));
+  assert.match(pushTrace, /push-windows .* controlled=1 uncontrolled=0/u);
+  assert.match(pushTrace, /notification-issued .* instance=[0-9a-f-]{36} notice=general/u);
+  assert.match(trace, /click-windows .* controlled=1 uncontrolled=0/u);
 } finally {
   socket?.close();
   await new Promise((resolve) => {

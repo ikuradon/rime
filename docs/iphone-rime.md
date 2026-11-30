@@ -461,6 +461,33 @@ UTC で残す。画面の遷移と `click` は独立して記録する。
 6. iOS / iPadOS 18.5 で Safari のタブから開くとホーム画面への追加を案内し、アイコンから開くと起動することを
    確かめる。18.5 未満の端末では更新の案内を確認する。
 
+##### R1d の切り分け（E1/O1 と E2）
+
+- 各回の前に通知センターを空にする。開始画面を同じ手順で開き、一度に一件だけ要求を送る。
+  開始画面は `/`・`/connect`・別のルート（例 `/clients`）。それぞれ前面バナー、ロック画面、背面からの復帰で試す。
+  アイコンで起動してからの試行と、アプリ終了後に通知から起動する試行を分ける。
+  まず V6a、次に版 1・版 2 の本物の詳細付き承認通知で条件をそろえる。
+- 一回ごとに、版とビルド、開始ルートの種類、タップ前の状態、押した通知の種類（詳細付き承認、一般、一時、自動）、
+  到着・タップの UTC、件数と音、遷移先の画面を控える。診断は早めに更新し、controller／scope、書き込み失敗件数、
+  V6a の `probe-received`・`probe-landed`、通常の `push-windows`・`notification-issued` を控える。
+  `notificationclick` が来た回は `click`・`click-windows`・`notification-tapped` と後続の行も採る。
+  画面の移動とクリック配送は別々に記録する。
+- `approval-anchor-accepted`／`approval-anchor-rejected` の `source=load|hashchange|pageshow`、
+  `route` と拒否理由を見る。`route` はアンカーを読んだ文書のパスの種類で、文書をまたいだ場合は手元の開始画面の記録と照合する。
+  `confirmation-route-committed source=native` と `approval-landed` で native のルート確定を確認する。
+  `confirmation-route-requested` は `source=banner|automatic|worker` を照合し、`confirmation-route-failed` があれば
+  その後に確認の文書が開いたかも記録する。通常のタイトルや本文、URL、キー、資格情報は控えず、試行 ID、通知の個体 ID、
+  ジョブ ID、時刻で突き合わせる。
+- E2 は版 2 の再接続を一件送り、判断して確認ページを前面のままにする。画面の短い補足文と
+  `confirmation-stage` の `submitted`・`accepted`・`completed` の UTC を採る。
+  同じジョブの `confirmation-outcome-started`／`confirmation-outcome` の state・HTTP の種類・timeout、
+  `confirmation-mailbox-started`／`confirmation-mailbox` と `confirmation-ledger-started`／`confirmation-ledger` の
+  成否と所要時間（ms）、`confirmation-refresh-suppressed` の件数を控える。
+  同じ照会結果が続いた行は先頭が最初の UTC、`lastAt` が最後の UTC、`count` が回数、`durationMs` が最後の所要時間で、処理中の照会は開始行が見える。
+  `completed` を観測した後に読み取りの開始行だけが残る場合は、その読み取りの完了を別に調べる。
+  `completed` が観測されなければ同じジョブの `resume`・`choice-accepted`・`pending-cleared` と照合する。
+  PC の接続表示も UTC を控え、同じ操作の結果か確認する。リングは直近 128 件なので、再現の直後に記録を保存する。
+
 #### R2 の追加確認
 
 1. 従来の `notificationclick` 経路を使う環境で、ホームから自動で確認へ移るか「承認待ち」のリンクで確認を開く。

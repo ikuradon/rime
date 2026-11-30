@@ -1,3 +1,5 @@
+import { landingRoute } from "./confirmation-diagnostics.ts";
+import type { WorkerDiagnostics } from "../worker/diagnostics.ts";
 import { confirmationFromFragment } from "./confirm-fragment.ts";
 import {
   CONFIRM_NAVIGATION,
@@ -25,6 +27,7 @@ interface NavigationWorkerContainer extends Pick<
 interface ConfirmationNavigationOptions {
   shared?: boolean;
   pendingLanding?: () => URL | undefined;
+  diagnostics?: Pick<WorkerDiagnostics, "local">;
   report?: (valid: boolean, job: string | undefined) => void;
 }
 
@@ -84,7 +87,7 @@ function observeHistory(location: Pick<Location, "href">) {
 export function listenForConfirmationNavigation(
   serviceWorker: NavigationWorkerContainer,
   location: Pick<Location, "origin" | "href" | "assign">,
-  { shared = false, pendingLanding, report }: ConfirmationNavigationOptions = {},
+  { shared = false, pendingLanding, report, diagnostics }: ConfirmationNavigationOptions = {},
 ): () => void {
   const scope = `${location.origin}/`;
   const script = `${scope}service-worker.js`;
@@ -108,7 +111,19 @@ export function listenForConfirmationNavigation(
       if (lastAttempt === data.attempt) return;
       lastAttempt = data.attempt;
     }
-    location.assign(target.href);
+    const job = parseConfirmQuery(target.searchParams)?.jobId;
+    const details = {
+      source: "worker",
+      route: landingRoute(new URL(location.href).pathname),
+      ...(job !== undefined && { job }),
+    } as const;
+    if (job !== undefined) diagnostics?.local("confirmation-route-requested", details);
+    try {
+      location.assign(target.href);
+    } catch (error) {
+      if (job !== undefined) diagnostics?.local("confirmation-route-failed", details);
+      throw error;
+    }
   }
 
   async function navigate(event: MessageEvent<unknown>): Promise<void> {

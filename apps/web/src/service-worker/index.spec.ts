@@ -227,7 +227,20 @@ describe("service worker wiring", () => {
     await Promise.all(dispatch("notificationclick", { notification: { ...shown[0], close } }));
     expect(close).toHaveBeenCalledOnce();
     expect(opened).toEqual(["https://rime.example/diagnostics?tap=1"]);
-    const events = await new WorkerDiagnostics(new Connection()).read();
+    const records = await new WorkerDiagnostics(new Connection()).read();
+    const windowCounts = {
+      attempt: probe.reservation_id,
+      notice: "probe",
+      controlled: 0,
+      uncontrolled: 0,
+    };
+    expect(records).toContainEqual(
+      expect.objectContaining({ event: "push-windows", ...windowCounts }),
+    );
+    expect(records).toContainEqual(
+      expect.objectContaining({ event: "click-windows", ...windowCounts }),
+    );
+    const events = records.filter((row) => !["push-windows", "click-windows"].includes(row.event));
     expect(events.map((row) => row.event)).toEqual([
       "probe-received",
       "probe-showing",
@@ -278,14 +291,24 @@ describe("service worker wiring", () => {
     await Promise.all(dispatch("push", event));
     expect(shown).toEqual([{ title: v7Title, options: { navigate: v7Navigate } }]);
     const records = await new WorkerDiagnostics(new Connection()).read();
-    expect(records.map((row) => row.event)).toEqual([
+    expect(records).toContainEqual(
+      expect.objectContaining({
+        event: "push-windows",
+        attempt: probe.reservation_id,
+        notice: "probe",
+        controlled: 0,
+        uncontrolled: 0,
+      }),
+    );
+    const probeRecords = records.filter((row) => row.event !== "push-windows");
+    expect(probeRecords.map((row) => row.event)).toEqual([
       "probe-received",
       source,
       "probe-showing",
       "probe-shown",
     ]);
     expect(
-      new Set(records.map(({ attempt, probeVariant }) => `${attempt}:${probeVariant}`)),
+      new Set(probeRecords.map(({ attempt, probeVariant }) => `${attempt}:${probeVariant}`)),
     ).toEqual(new Set([`${probe.reservation_id}:v7`]));
   });
 
@@ -337,6 +360,13 @@ describe("service worker wiring", () => {
         event: "click",
         attempt: probe.reservation_id,
         probeVariant: "v6",
+      }),
+      expect.objectContaining({
+        event: "click-windows",
+        attempt: probe.reservation_id,
+        notice: "probe",
+        controlled: 0,
+        uncontrolled: 0,
       }),
     ]);
   });
