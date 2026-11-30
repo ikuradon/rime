@@ -59,6 +59,7 @@ export type Effect =
   | { type: "show"; request: Readonly<Request> }
   | { type: "reserve"; request: Readonly<Request>; by: number }
   | { type: "prepare"; candidate: Candidate; generation: number; by: number }
+  | { type: "shorten-lease"; generation: number; by: number }
   | { type: "release"; candidate: Candidate; generation: number }
   | { type: "discard"; candidate: Candidate }
   | { type: "shown"; request: Readonly<Request>; late: boolean }
@@ -241,7 +242,11 @@ export class NotificationArbiter {
         ) {
           // A late confirmation makes the first U available again. Recheck
           // the existing lease against its reserve before choosing an owner.
-          this.#lease.by = Math.min(this.#lease.by, this.#firstCommonReserve());
+          const by = this.#firstCommonReserve();
+          if (by < this.#lease.by) {
+            this.#lease.by = by;
+            this.#effects.push({ type: "shorten-lease", generation: this.#lease.generation, by });
+          }
         }
         if (event.cleared || this.#migration === "closing") {
           this.#migration = event.cleared ? "clear" : "cannot-close";

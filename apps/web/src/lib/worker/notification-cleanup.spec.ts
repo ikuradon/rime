@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines -- the notification and rollback fixtures share one Cache and OS */
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { NotificationCleanup } from "./notification-cleanup.ts";
 import { jobNotice, updateNotice } from "./notice.ts";
@@ -5,22 +6,25 @@ import { jobNotice, updateNotice } from "./notice.ts";
 const spec = jobNotice("a".repeat(64), "b".repeat(64), 2000, false);
 const tag = spec.options.tag ?? "";
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- registration and Cache share an isolated notification fixture
 function fixture(closeByTag = false) {
   const displayed = new Map<string, Pick<Notification, "data" | "tag" | "close">>();
   const closed: unknown[] = [];
   const journal = new Map<string, Response>();
   const cache = {
     keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
-    match: (url: string) => Promise.resolve(journal.get(url)),
-    put: (url: string, response: Response) => {
+    match: (url: string) => Promise.resolve(journal.get(url)?.clone()),
+    put: vi.fn<(url: string, response: Response) => Promise<void>>((url, response) => {
       journal.set(url, response);
       return Promise.resolve();
-    },
+    }),
     delete: (url: string) => Promise.resolve(journal.delete(url)),
   };
   const optionsShown: NotificationOptions[] = [];
   const registration = {
-    getNotifications: vi.fn((filter?: GetNotificationOptions) =>
+    getNotifications: vi.fn<
+      ConstructorParameters<typeof NotificationCleanup>[0]["getNotifications"]
+    >((filter) =>
       Promise.resolve(
         [...displayed.values()].filter(
           (notification) => !filter || filter.tag === notification.tag,
@@ -55,7 +59,15 @@ function fixture(closeByTag = false) {
     );
   vi.useFakeTimers();
   vi.setSystemTime(1_000);
-  return { make, closed, journal, optionsShown, registration, current: () => displayed.get(tag) };
+  return {
+    make,
+    closed,
+    journal,
+    optionsShown,
+    registration,
+    cache,
+    current: () => displayed.get(tag),
+  };
 }
 
 afterEach(() => {
@@ -164,6 +176,7 @@ it("retries a scheduled sweep when an automatic-off push was displayed after res
   expect(env.current()).toBeUndefined();
 });
 
+/* oxlint-disable vitest/no-conditional-in-test -- route variants share the same physical race and outcome */
 it.each(["close", "dismiss", "closeAccount", "collect"] as const)(
   "%s preserves an approval replacing a listed instance in the same worker",
   async (route) => {
@@ -175,7 +188,9 @@ it.each(["close", "dismiss", "closeAccount", "collect"] as const)(
     if (listed === undefined) throw new Error("missing seeded notification");
     vi.setSystemTime(32_000);
     const approval = jobNotice("a".repeat(64), "b".repeat(64), 2000, true);
-    const lookup = env.registration.getNotifications.getMockImplementation()!;
+    const lookup = env.registration.getNotifications.getMockImplementation();
+    // oxlint-disable-next-line vitest/no-conditional-in-test -- fixture invariant
+    if (lookup === undefined) throw new Error("missing notification rig");
     let replacement: Promise<void> | undefined;
     env.registration.getNotifications.mockImplementationOnce((filter) => {
       const snapshot = lookup(filter);
@@ -201,3 +216,166 @@ it.each(["close", "dismiss", "closeAccount", "collect"] as const)(
     expect(env.current()?.data).toMatchObject({ instance: "approval" });
   },
 );
+/* oxlint-enable vitest/no-conditional-in-test */
+
+it("C8 defers close behind a pending request without holding the tag queue", async () => {
+  const env = fixture(true);
+  const worker = env.make();
+  await worker.show(spec, "old");
+  vi.setSystemTime(32_000);
+  const issued = Promise.withResolvers<void>();
+  const platform = vi.spyOn(env.registration, "showNotification");
+  platform.mockImplementationOnce(() => {
+    issued.resolve();
+    return Promise.withResolvers<void>().promise;
+  });
+  void worker.show(spec, "pending");
+  await issued.promise;
+  vi.setSystemTime(151_999);
+  await worker.close(tag, "old");
+  expect(env.current()?.data).toMatchObject({ instance: "old" });
+  vi.setSystemTime(152_000);
+  await worker.close(tag, "old");
+  expect(env.current()).toBeUndefined();
+  await worker.show(spec, "next");
+  expect(env.current()?.data).toMatchObject({ instance: "next" });
+});
+
+const oldJobKey = `https://rime.example/.rime-notification-cleanup/job/${encodeURIComponent(tag)}`;
+const keepSnapshotMs = 48 * 60 * 60 * 1000;
+const legacySnapshot = (body: unknown) =>
+  new Response(JSON.stringify(body), {
+    headers: { "x-rime-keep-until": String(Date.now() + keepSnapshotMs) },
+  });
+
+// The rollback writer rebuilds visible/pending from its old readJob shape.
+async function rollbackObserve(journal: Map<string, Response>, visible: string[]) {
+  const data: unknown = await journal.get(oldJobKey)?.clone().json();
+  if (
+    typeof data !== "object" ||
+    data === null ||
+    !("visible" in data) ||
+    !Array.isArray(data.visible) ||
+    !data.visible.every((entry) => typeof entry === "string") ||
+    ("pending" in data && typeof data.pending !== "string")
+  )
+    throw new Error("Invalid job notification snapshot");
+  const pending = "pending" in data ? data.pending : undefined;
+  journal.set(
+    oldJobKey,
+    legacySnapshot({ visible, ...(pending === undefined ? {} : { pending }) }),
+  );
+}
+
+it.each([
+  { old: ["visible"], available: true },
+  { old: { visible: ["visible"] }, available: true },
+  { old: { visible: ["visible"], pending: "legacy" }, available: false },
+])(
+  "reads the rollback snapshot $old and expires its pending without losing visible IDs",
+  async ({ old, available }) => {
+    const env = fixture();
+    env.journal.set(oldJobKey, legacySnapshot(old));
+    const worker = env.make();
+    await worker.show(spec, "visible");
+    expect(await worker.knownJobInstances(tag)).toEqual(["visible"]);
+    const listed = await worker.current(tag);
+    expect(await worker.observeJob(tag, listed)).toBe(available);
+    vi.setSystemTime(121_000);
+    expect(await env.make().observeJob(tag, listed)).toBe(true);
+    expect(await env.make().knownJobInstances(tag)).toEqual(["visible"]);
+  },
+);
+
+it("K3a admits two generations and callbacks and rollback only touch their own marks", async () => {
+  const env = fixture(true);
+  const first = env.make();
+  const second = env.make();
+  await first.observeJob(tag, []);
+  const reservations = await Promise.all([
+    first.beginJobDisplay(tag, "first"),
+    second.beginJobDisplay(tag, "second"),
+  ]);
+  expect(reservations).toEqual([true, true]);
+  await first.show(spec, "first");
+  await second.show(spec, "second");
+  expect(await first.current(tag)).toHaveLength(1);
+  await rollbackObserve(env.journal, ["visible"]);
+  const restarted = env.make();
+  await restarted.collect();
+  expect(await restarted.knownJobInstances(tag)).toEqual(["visible"]);
+  await first.finishJobDisplay(tag, "first", false);
+  vi.setSystemTime(120_999);
+  expect(await restarted.beginJobDisplay(tag, "next")).toBe(false);
+  vi.setSystemTime(121_000);
+  expect(await restarted.beginJobDisplay(tag, "next")).toBe(true);
+  await second.finishJobDisplay(tag, "second", true);
+  expect(await restarted.knownJobInstances(tag)).toEqual(["visible"]);
+  expect(await first.beginJobDisplay(tag, "another")).toBe(false);
+});
+
+it("K3b can still close the replacement across independent generations", async () => {
+  const env = fixture(true);
+  const old = env.make();
+  const newer = env.make();
+  await old.show(spec, "listed");
+  vi.setSystemTime(32_000);
+  const lookup = env.registration.getNotifications.getMockImplementation();
+  // oxlint-disable-next-line vitest/no-conditional-in-test -- fixture invariant
+  if (lookup === undefined) throw new Error("missing notification rig");
+  env.registration.getNotifications.mockImplementationOnce(async (filter) => {
+    const snapshot = await lookup(filter);
+    await newer.show(spec, "replacement");
+    return snapshot;
+  });
+  await old.close(tag, "listed");
+  expect(await newer.current(tag)).toEqual([]);
+});
+
+it.each(["reject", "hang"])("still issues U when reservation will %s", async (failure) => {
+  const env = fixture();
+  env.cache.put.mockImplementationOnce(() =>
+    // oxlint-disable-next-line vitest/no-conditional-in-test -- select the injected Cache behavior
+    failure === "reject"
+      ? Promise.reject(new Error("Cache rejected reservation"))
+      : Promise.withResolvers<void>().promise,
+  );
+  const worker = env.make(true);
+  await worker.show(updateNotice(), "temporary", { reason: "common", temporary: true });
+  expect(await worker.current()).toMatchObject([{ data: { instance: "temporary" } }]);
+  vi.setSystemTime(150_000);
+  await worker.collect();
+  expect(await worker.current()).toHaveLength(1);
+  vi.setSystemTime(181_000);
+  await worker.collect();
+  expect(await worker.current()).toEqual([]);
+});
+
+it("C8 protects the new notice when the OS settles after capturing the close snapshot", async () => {
+  const env = fixture(true);
+  const worker = env.make();
+  await worker.show(spec, "old");
+  vi.setSystemTime(32_000);
+  const issued = Promise.withResolvers<void>();
+  const settle = Promise.withResolvers<void>();
+  const platform = vi.spyOn(env.registration, "showNotification");
+  const show = env.registration.showNotification.bind(env.registration);
+  const lookup = env.registration.getNotifications.getMockImplementation();
+  // oxlint-disable-next-line vitest/no-conditional-in-test -- fixture invariant
+  if (lookup === undefined) throw new Error("missing notification rig");
+  platform.mockImplementationOnce(async (title, options) => {
+    issued.resolve();
+    await settle.promise;
+    await show(title, options);
+  });
+  const replacement = worker.show(spec, "new");
+  await issued.promise;
+  env.registration.getNotifications.mockImplementationOnce(async (filter) => {
+    const snapshot = await lookup(filter);
+    settle.resolve();
+    await replacement;
+    return snapshot;
+  });
+  await worker.close(tag, "old");
+  expect(env.current()?.data).toMatchObject({ instance: "new" });
+});

@@ -766,6 +766,44 @@ test("L59: a pending OS display survives restart and blocks scoped display until
   expect(await r.mailbox.read({ account, device, job })).toMatchObject({ approvalNotified: true });
 });
 
+test("a pending scoped display leaves subsequent pushes free to request U", async () => {
+  const r = await rig();
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  const { notifier, optionsShown } = notificationRig();
+  const worker = r.make(notifier);
+  const sent = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  vi.spyOn(notifier, "show").mockImplementationOnce(() => {
+    sent.resolve();
+    return held.promise;
+  });
+
+  const first = worker.push(push);
+  await sent.promise;
+  try {
+    await worker.push(push);
+    expect(optionsShown[0]).toMatchObject({
+      tag: UPDATE_TAG,
+      data: { reason: "prior-pending" },
+    });
+  } finally {
+    held.reject(new Error("end held display"));
+    await first;
+  }
+  expect(optionsShown).toHaveLength(2);
+  const stamps = optionsShown.map((option) => {
+    const data: unknown = option.data;
+    return notificationStamp({ data, tag: UPDATE_TAG, close() {} });
+  });
+  expect(stamps.map((stamp) => [typeof stamp?.attempt, typeof stamp?.instance])).toEqual([
+    ["string", "string"],
+    ["string", "string"],
+  ]);
+  expect(stamps[0]?.instance).not.toBe(stamps[1]?.instance);
+  expect(stamps[0]?.attempt).not.toBe(stamps[1]?.attempt);
+  expect(stamps[0]?.attempt).not.toBe(stamps[0]?.instance);
+});
+
 test("L59: an unavailable list keeps the common notice audible even with a visible form", async () => {
   const r = await rig();
   const platform = notificationRig();
@@ -787,6 +825,7 @@ test("gate L59: failed verification after closing another notice is audible as o
   const listing = platform.current.getMockImplementation();
   if (listing === undefined) throw new Error("missing fixture lookup");
   platform.current
+    .mockImplementationOnce(listing)
     .mockImplementationOnce(listing)
     .mockRejectedValueOnce(new Error("lookup failed after close"));
   await sw.push(push);

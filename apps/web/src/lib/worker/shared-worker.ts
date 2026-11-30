@@ -30,7 +30,11 @@ import {
   updateNotice,
 } from "./notice.ts";
 import { sharedNoticeBody } from "./notice-body.ts";
-import { notificationStamp, type NotificationCleanup } from "./notification-cleanup.ts";
+import {
+  notificationStamp,
+  type NoticeReason,
+  type NotificationCleanup,
+} from "./notification-cleanup.ts";
 import { NotificationMailbox, notificationSettings } from "./notification-mailbox.ts";
 import { SharedMailbox, type SharedApprovalRow } from "./shared-mailbox.ts";
 import { Tenure } from "./tenure.ts";
@@ -50,6 +54,9 @@ const PUSH_LOCK_DELAY_MS = 100;
 const REPLACEMENT_TAG = /^rime-job:([0-9a-f]{64}):([0-9a-f]{64})$/u;
 const temporaryTag = (tag: string) => `${tag}:temporary`;
 type Displayed = Awaited<ReturnType<NotificationCleanup["current"]>>;
+type JobNoticeLookup =
+  | { notices: Displayed }
+  | { reason: "lookup-unavailable" | "storage-unavailable" | "prior-pending" };
 
 interface Delivery {
   instance: string;
@@ -155,9 +162,9 @@ export class SharedWorker {
     delivery: Delivery,
   ): Promise<void> {
     if (delivery.shown !== undefined) return;
-    const queued = this.present(tag, async () => {
+    const queued = this.present(tag, async (release) => {
       if (delivery.shown === undefined && Date.now() < delivery.until)
-        await this.showDelivery(account, job, deadline, delivery);
+        await this.showDelivery(account, job, deadline, delivery, release);
     }).catch(() => {});
     await this.within(queued, FALLBACK_QUEUE_MS);
     if (delivery.shown === undefined) await this.showCommon(job, delivery);
@@ -169,16 +176,19 @@ export class SharedWorker {
     job: string,
     deadline: number,
     delivery: Delivery,
+    release: () => void,
   ): Promise<void> {
-    const { instance, keepAlive } = delivery;
+    const instance = crypto.randomUUID();
+    const { keepAlive } = delivery;
     const tag = jobTag(account, job);
     const spec = jobNotice(account, job, deadline, false);
     spec.options.body = NOTICE_SHARED_JOB;
     spec.options.renotify = false;
-    const attempt = { attempt: instance };
-    const initial = await this.jobNotices(tag, job, instance);
+    const attempt = { attempt: delivery.instance };
+    const lookup = await this.jobNotices(tag, job, delivery.instance);
     if (delivery.shown !== undefined || Date.now() >= delivery.until) return;
-    if (initial === null) return this.showCommon(job, delivery);
+    if ("reason" in lookup) return this.showCommon(job, delivery, false, lookup.reason);
+    const initial = lookup.notices;
     const ids = { account, job };
     if (await delivery.confirming) {
       const replaced = await this.replacementFor(ids);
@@ -198,8 +208,9 @@ export class SharedWorker {
     if (replaced === "recorded") {
       const [observed] = initial;
       const target = observed === undefined ? null : notificationStamp(observed);
-      const verified = await this.jobNotices(tag, job, instance);
-      if (verified === null) return this.showCommon(job, delivery);
+      const recheck = await this.jobNotices(tag, job, delivery.instance);
+      if ("reason" in recheck) return this.showCommon(job, delivery, false, recheck.reason);
+      const verified = recheck.notices;
       if (
         target === null ||
         !verified.some((notice) => notificationStamp(notice)?.instance === target.instance)
@@ -215,32 +226,52 @@ export class SharedWorker {
       shown = verified;
     }
     if (delivery.shown !== undefined || Date.now() >= delivery.until) return;
-    if (
-      replaced === null ||
-      replaced === "blocked" ||
-      (await this.clearForDisplay(shown, tag, job, { instance, protectExisting: true })) !== true
-    ) {
-      await this.showCommon(job, delivery);
-      return;
-    }
+    if (replaced === null || replaced === "blocked") return this.showCommon(job, delivery);
+    const cleared = await this.clearForDisplay(shown, tag, job, {
+      instance: delivery.instance,
+      protectExisting: true,
+    });
+    if (cleared !== true)
+      return this.showCommon(
+        job,
+        delivery,
+        false,
+        cleared === null ? "lookup-unavailable" : "no-slot",
+      );
     if (delivery.shown !== undefined) return;
     if (replaced === "recorded") {
       // A later SW can check this exact display even if the immediate journal read fails.
       spec.options.data = { url: confirmUrl(account, job, deadline), approvalReplacement: true };
     }
-    const reserve = () => this.options.notifier.reserve(instance).catch(() => {});
-    if (!(await this.showJob(spec, tag, job, "general", instance, undefined, delivery))) {
+    const cleanup = (displayed: boolean) => {
+      if (!displayed) return;
+      const reserve = () => this.options.notifier.reserve(instance).catch(() => {});
+      const pending =
+        replaced === "recorded"
+          ? this.replacementLive(ids, instance).then((live) =>
+              live === false ? reserve() : undefined,
+            )
+          : reserve();
+      try {
+        keepAlive?.(pending);
+      } catch {
+        // The platform can settle after the push event has ended.
+      }
+    };
+    if (
+      !(await this.showJob(
+        spec,
+        tag,
+        job,
+        "general",
+        instance,
+        release,
+        undefined,
+        delivery,
+        cleanup,
+      ))
+    )
       await this.showCommon(job, delivery);
-      return;
-    }
-    // A terminal projection can invalidate the record while the OS displays the replacement.
-    const cleanup =
-      replaced === "recorded"
-        ? this.replacementLive(ids, instance).then((live) =>
-            live === false ? reserve() : undefined,
-          )
-        : reserve();
-    keepAlive?.(cleanup);
   }
 
   private async confirming(account: string, job: string): Promise<boolean> {
@@ -251,11 +282,21 @@ export class SharedWorker {
     }
   }
 
-  private showCommon(job: string, delivery: Delivery, silent = false): Promise<void> {
-    return (delivery.common ??= this.retryCommon(job, delivery, silent));
+  private showCommon(
+    job: string,
+    delivery: Delivery,
+    silent = false,
+    reason: NoticeReason = "common",
+  ): Promise<void> {
+    return (delivery.common ??= this.retryCommon(job, delivery, silent, reason));
   }
 
-  private async retryCommon(job: string, delivery: Delivery, silent: boolean): Promise<void> {
+  private async retryCommon(
+    job: string,
+    delivery: Delivery,
+    silent: boolean,
+    reason: NoticeReason,
+  ): Promise<void> {
     const spec = updateNotice();
     if (delivery.fallback === "update") {
       delete spec.options.data;
@@ -270,7 +311,11 @@ export class SharedWorker {
       const remaining = delivery.until - Date.now();
       if (remaining <= 0) return;
       const instance = crypto.randomUUID();
-      const display = this.show(spec, job, "temporary", instance).then((shown) => {
+      const display = this.show(spec, job, "temporary", instance, {
+        attempt: delivery.instance,
+        reason,
+        temporary: true,
+      }).then((shown) => {
         if (shown) {
           delivery.shown ??= "quiet";
           const cleanup = (async () => {
@@ -315,12 +360,12 @@ export class SharedWorker {
     }
   }
 
-  private async jobNotices(tag: string, job: string, instance?: string): Promise<Displayed | null> {
+  private async jobNotices(tag: string, job: string, instance?: string): Promise<JobNoticeLookup> {
     const attempt = instance === undefined ? {} : { attempt: instance };
     const shown = await this.currentNotice((event) =>
       this.options.diagnostic?.(event, job, attempt),
     );
-    if (shown === null) return null;
+    if (shown === null) return { reason: "lookup-unavailable" };
     const matching = shown.filter(
       (notice) => notice.tag === tag || notice.tag === temporaryTag(tag),
     );
@@ -328,7 +373,8 @@ export class SharedWorker {
       this.options.notifier.observeJob(tag, matching),
     );
     this.options.diagnostic?.("notice-lookup-ok", job, { ...attempt, count: matching.length });
-    return available === true ? matching : null;
+    if (available === null) return { reason: "storage-unavailable" };
+    return available ? { notices: matching } : { reason: "prior-pending" };
   }
 
   /** Return whether another scoped notice fits, or null if verification or reservation fails. */
@@ -356,16 +402,15 @@ export class SharedWorker {
     const retiring = shown.filter((notice) => notice !== preserved);
     if (retiring.length === 0) return false;
     signal?.throwIfAborted();
-    for (const notice of retiring) {
-      try {
-        notice.close();
-      } catch {
-        // The follow-up lookup treats a refused close the same as a no-op close.
-      }
-    }
-    const remaining = await this.jobNotices(tag, job, instance);
+    await Promise.all(
+      retiring.map((notice) => this.options.notifier.retire(notice).catch(() => {})),
+    );
+    const lookup = await this.jobNotices(tag, job, instance);
     signal?.throwIfAborted();
-    if (remaining === null) return null;
+    if ("reason" in lookup) return null;
+    const remaining = lookup.notices;
+    const known = new Set(shown.map((notice) => notificationStamp(notice)?.instance));
+    if (remaining.some((notice) => !known.has(notificationStamp(notice)?.instance))) return false;
     const remainingCount = remaining.length - (preserved === undefined ? 0 : 1);
     if (remainingCount > 0)
       this.options.diagnostic?.("notice-close-pending", job, {
@@ -486,15 +531,18 @@ export class SharedWorker {
     }
   }
 
-  private present(tag: string, action: () => Promise<void>): Promise<void> {
-    const operation = (this.presentations.get(tag) ?? Promise.resolve())
-      .catch(() => {})
-      .then(action)
+  private present(tag: string, action: (release: () => void) => Promise<void>): Promise<void> {
+    // Serialize preparation for the existing workflow, then let another
+    // preparation run while the OS owns the issued request.
+    const earlier = this.presentations.get(tag) ?? Promise.resolve();
+    const { promise: turn, resolve: release } = Promise.withResolvers<void>();
+    this.presentations.set(tag, turn);
+    return earlier
+      .then(() => action(release))
       .finally(() => {
-        if (this.presentations.get(tag) === operation) this.presentations.delete(tag);
+        release();
+        if (this.presentations.get(tag) === turn) this.presentations.delete(tag);
       });
-    this.presentations.set(tag, operation);
-    return operation;
   }
 
   private async currentNotice(
@@ -812,6 +860,7 @@ export class SharedWorker {
     }
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- keep the retry lookup with the automatic result
   private async showAutomatic(
     { account, jobs }: SharedSession,
     job: string,
@@ -822,7 +871,7 @@ export class SharedWorker {
     const settings = await notificationSettings(this.options.db, signal);
     const tag = jobTag(account, job);
     delivery.fallback = "update";
-    await this.present(tag, async () => {
+    await this.present(tag, async (release) => {
       signal.throwIfAborted();
       if (!settings.automatic) {
         await this.showCommon(job, delivery);
@@ -832,19 +881,25 @@ export class SharedWorker {
       spec.options.body = sharedNoticeBody(settings.details, true, result.client, result.display);
       spec.options.renotify = false;
       spec.options.data = { url: confirmUrl(account, job, jobs.api.now()), automatic: true };
-      let shown = await this.jobNotices(tag, job, delivery.instance);
+      let lookup = await this.jobNotices(tag, job, delivery.instance);
       signal.throwIfAborted();
-      if (shown === null) {
-        await this.showCommon(job, delivery);
-        shown = await this.jobNotices(tag, job, delivery.instance);
+      if ("reason" in lookup) {
+        await this.showCommon(job, delivery, false, lookup.reason);
+        lookup = await this.jobNotices(tag, job, delivery.instance);
       }
-      if (
-        shown === null ||
-        (await this.clearForDisplay(shown, tag, job, { instance: delivery.instance, signal })) !==
-          true
-      ) {
+      if ("reason" in lookup) return;
+      const cleared = await this.clearForDisplay(lookup.notices, tag, job, {
+        instance: delivery.instance,
+        signal,
+      });
+      if (cleared !== true) {
         signal.throwIfAborted();
-        await this.showCommon(job, delivery);
+        await this.showCommon(
+          job,
+          delivery,
+          false,
+          cleared === null ? "lookup-unavailable" : "no-slot",
+        );
         return;
       }
       signal.throwIfAborted();
@@ -853,17 +908,12 @@ export class SharedWorker {
         tag,
         job,
         "automatic",
-        this.finalInstance(delivery),
+        crypto.randomUUID(),
+        release,
         signal,
         delivery,
       );
     });
-  }
-
-  private finalInstance(delivery?: Delivery): string {
-    return delivery?.shown === undefined && delivery !== undefined
-      ? delivery.instance
-      : crypto.randomUUID();
   }
 
   private async project(
@@ -924,7 +974,7 @@ export class SharedWorker {
       }
     };
     // oxlint-disable-next-line eslint/max-lines-per-function -- keep display and the I3c journal in one presentation turn
-    await this.present(tag, async () => {
+    await this.present(tag, async (release) => {
       signal.throwIfAborted();
       const ids = { account, job };
       if (foreground && delivery !== undefined) {
@@ -932,7 +982,7 @@ export class SharedWorker {
         const common = delivery.common;
         const verified =
           common === undefined &&
-          (await this.jobNotices(tag, job, delivery.instance)) !== null &&
+          "notices" in (await this.jobNotices(tag, job, delivery.instance)) &&
           (await this.replacementFor(ids, signal)) !== null;
         signal.throwIfAborted();
         const notice = common ?? this.showCommon(job, delivery, verified);
@@ -945,13 +995,20 @@ export class SharedWorker {
       }
       const replaced = await this.replacementFor(ids, signal);
       signal.throwIfAborted();
-      const shown = await this.jobNotices(tag, job, delivery?.instance);
+      const lookup = await this.jobNotices(tag, job, delivery?.instance);
       signal.throwIfAborted();
       if (deadline <= jobs.api.now()) return expire();
-      if (shown === null || replaced === null) {
-        if (delivery !== undefined) await this.showCommon(job, delivery);
+      if ("reason" in lookup || replaced === null) {
+        if (delivery !== undefined)
+          await this.showCommon(
+            job,
+            delivery,
+            false,
+            "reason" in lookup ? lookup.reason : "storage-unavailable",
+          );
         return;
       }
+      const shown = lookup.notices;
       const sameFence = shown.filter((notice) => notificationStamp(notice)?.fence === fence);
       const alreadyVisible = this.preferredNotice(sameFence, true);
       let shownInstance =
@@ -985,7 +1042,13 @@ export class SharedWorker {
           return;
         signal.throwIfAborted();
         if (deadline <= jobs.api.now()) return expire();
-        shownInstance = await this.showVerifiedApproval(row, settings.details, signal, delivery);
+        shownInstance = await this.showVerifiedApproval(
+          row,
+          settings.details,
+          release,
+          signal,
+          delivery,
+        );
         if (shownInstance === undefined) return;
       }
       signal.throwIfAborted();
@@ -1005,6 +1068,7 @@ export class SharedWorker {
   private async showVerifiedApproval(
     { account, job, deadline, fence, client, display }: SharedApprovalRow,
     details: boolean,
+    release: () => void,
     signal: AbortSignal,
     delivery?: Delivery,
   ): Promise<string | undefined> {
@@ -1012,23 +1076,35 @@ export class SharedWorker {
     spec.options.body = sharedNoticeBody(details, false, client, display);
     spec.options.renotify = false;
     spec.options.data = { url: confirmUrl(account, job, deadline), approvalFence: fence };
-    const instance = this.finalInstance(delivery);
+    const instance = crypto.randomUUID();
     if (
-      !(await this.showJob(spec, jobTag(account, job), job, "approval", instance, signal, delivery))
+      !(await this.showJob(
+        spec,
+        jobTag(account, job),
+        job,
+        "approval",
+        instance,
+        release,
+        signal,
+        delivery,
+      ))
     )
       return undefined;
     notify(this.options, "approval_requested", job);
     return instance;
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- one reservation is owned by the issue callback or canceled before dispatch
   private async showJob(
     spec: ReturnType<typeof jobNotice>,
     tag: string,
     job: string,
     kind: "general" | "approval" | "automatic",
     instance: string,
+    release: () => void,
     signal?: AbortSignal,
     delivery?: Delivery,
+    settle?: (shown: boolean) => void,
   ): Promise<boolean> {
     signal?.throwIfAborted();
     const reservation = this.options.notifier.beginJobDisplay(tag, instance);
@@ -1042,8 +1118,7 @@ export class SharedWorker {
         void reservation.then((saved) => (saved ? finish(false) : null)).catch(() => {});
       return false;
     }
-    let shown = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let issued = false;
     try {
       signal?.throwIfAborted();
       if (
@@ -1052,16 +1127,29 @@ export class SharedWorker {
         (delivery.shown !== undefined || Date.now() >= delivery.until)
       )
         return false;
-      timer = setTimeout(() => {
-        this.options.diagnostic?.("notice-display-timeout", job, { attempt: instance });
-      }, FALLBACK_QUEUE_MS);
-      shown = await this.show(spec, job, kind, instance);
-      if (shown && delivery !== undefined)
-        delivery.shown = kind === "general" ? "general" : "final";
-      return shown;
+      const replacement =
+        isRecord(spec.options.data) && spec.options.data["approvalReplacement"] === true;
+      issued = true;
+      const display = this.show(spec, job, kind, instance, {
+        attempt: delivery?.instance ?? instance,
+        reason: replacement ? "replacement" : kind,
+        temporary: kind === "general" && !replacement,
+      }).then(async (shown) => {
+        if (shown && delivery !== undefined)
+          delivery.shown = kind === "general" ? "general" : "final";
+        await finish(shown);
+        settle?.(shown);
+        return shown;
+      });
+      release();
+      // The callback owns its reservation even when this presentation moves on.
+      if (delivery === undefined || kind !== "general") return await display;
+      const result = await this.within(display, Math.max(0, delivery.until - Date.now()));
+      if (result === null)
+        this.options.diagnostic?.("notice-display-timeout", job, { attempt: delivery.instance });
+      return result === true;
     } finally {
-      clearTimeout(timer);
-      await finish(shown);
+      if (!issued) await finish(false);
     }
   }
 
@@ -1069,14 +1157,17 @@ export class SharedWorker {
     spec: ReturnType<typeof jobNotice>,
     job: string,
     kind: "general" | "temporary" | "approval" | "automatic",
-    instance: string = crypto.randomUUID(),
+    instance: string,
+    details: NonNullable<Parameters<NotificationCleanup["show"]>[2]>,
   ): Promise<boolean> {
-    this.options.diagnostic?.(`notice-${kind}`, job, { attempt: instance });
+    this.options.diagnostic?.(`notice-${kind}`, job, { attempt: details.attempt ?? instance });
     try {
-      await this.options.notifier.show(spec, instance);
+      await this.options.notifier.show(spec, instance, details);
       return true;
     } catch (error) {
-      this.options.diagnostic?.("notification-failed", job, { attempt: instance });
+      this.options.diagnostic?.("notification-failed", job, {
+        attempt: details.attempt ?? instance,
+      });
       // Keep retrying display, but report each failure name only once per worker.
       const name = error instanceof Error ? error.name : "error";
       if (!this.notificationFailures.has(name)) {

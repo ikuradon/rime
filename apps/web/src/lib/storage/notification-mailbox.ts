@@ -217,14 +217,13 @@ export class NotificationMailbox {
   // oxlint-disable-next-line eslint/max-lines-per-function -- The same transaction compares all observed rows before writing the replacement.
   replace(
     { account, job }: Job,
-    entry: Omit<ApprovalReplacement, "expiresAt">,
-    signal?: AbortSignal,
-    observationToken?: ReplacementObservation,
+    entry: Pick<ApprovalReplacement, "original" | "instance" | "previous" | "fence">,
+    signal: AbortSignal,
+    observationToken: ReplacementObservation,
     now = () => Date.now() / 1000,
   ): Promise<boolean> {
-    const observed =
-      observationToken === undefined ? undefined : this.observed.get(observationToken);
-    if (observationToken !== undefined) this.observed.delete(observationToken);
+    const observed = this.observed.get(observationToken);
+    this.observed.delete(observationToken);
     if (
       observed === undefined ||
       observed.account !== account ||

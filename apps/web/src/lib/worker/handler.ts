@@ -321,11 +321,11 @@ export class PushHandler {
   ): Promise<void> {
     const instance = crypto.randomUUID();
     const notice = updateNotice();
-    await this.show(notice, instance);
     const cleanup = this.deps.reserveUpdate?.(instance).catch((error: unknown) => {
       this.deps.report?.("notification", error);
     });
     if (cleanup !== undefined) keepAlive?.(cleanup);
+    await this.show(notice, instance);
     // enrollment は画面が取り直すための合図だけ（SW は何も取りに行かない）。
     let relevant = message.type === "enrollment";
     if (message.type !== "enrollment") {
