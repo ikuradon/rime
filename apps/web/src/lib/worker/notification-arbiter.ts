@@ -62,10 +62,11 @@ export type Effect =
   | { type: "release"; candidate: Candidate; generation: number }
   | { type: "discard"; candidate: Candidate }
   | { type: "shown"; request: Readonly<Request>; late: boolean }
-  | { type: "wait-over"; status: "shown" | "pending" | "unshown" }
+  | { type: "wait-over"; status: "shown" | "pending" | "unshown"; reason?: "legacy-excess" }
   | { type: "recheck"; at: number | undefined }
   | { type: "close-legacy"; by: number }
   | { type: "legacy-exception" }
+  | { type: "legacy-excess"; code: "notice-legacy-overlap"; push: string; at: number }
   | { type: "reservation"; id: string; result: "stored" | "rejected" | "timeout" }
   | { type: "r2d-late" };
 
@@ -218,7 +219,7 @@ export class NotificationArbiter {
         this.#ended = true;
         this.#release();
         this.#discardCandidates();
-        this.#finishWait(this.#pending("T") || this.#pending("U") ? "pending" : "unshown");
+        this.#finishUnshownWait(now);
         this.#effects.push({ type: "recheck", at: undefined });
         return this.#effects;
       case "migration":
@@ -254,7 +255,7 @@ export class NotificationArbiter {
     }
     this.#choose(now, this.#lastRejected);
     if (now >= this.deadline) {
-      this.#finishWait(this.#pending("T") || this.#pending("U") ? "pending" : "unshown");
+      this.#finishUnshownWait(now);
     }
     this.#effects.push({ type: "recheck", at: this.#nextTimer(now) });
     return this.#effects;
@@ -302,9 +303,16 @@ export class NotificationArbiter {
   #eligibleU(now: number) {
     return (
       now < this.deadline &&
+      !this.#legacyExcessBlocksU() &&
       !this.#pending("U") &&
       !this.#success("U") &&
       this.#requests.U.length < ATTEMPT_LIMIT
+    );
+  }
+
+  #legacyExcessBlocksU() {
+    return (
+      this.#inheritedExcess && (this.#migration === "closing" || this.#migration === "cannot-close")
     );
   }
 
@@ -313,7 +321,7 @@ export class NotificationArbiter {
     let cap = this.jobEndsAt;
     if (beforeDeadline) {
       cap = this.deadline;
-      if (!this.#last("U")) cap -= 400;
+      if (!this.#last("U") && !this.#success("T") && this.#eligibleU(now)) cap -= 400;
       else if (this.#last("U")?.result === "rejected" && this.#eligibleU(now)) cap -= 1;
     }
     return Math.min(cap, this.jobEndsAt, now + candidate.preparation);
@@ -378,6 +386,11 @@ export class NotificationArbiter {
           (!this.#preparing || now >= this.#fallbackAt + FALLBACK_DELAY)))
     ) {
       this.#offerU(now, this.#common ?? (rejected === "T" ? "rejected" : "slow"));
+      // The first attempt to open U can itself discover that this would add
+      // a fourth instance. Re-evaluate the replacement lease with U blocked.
+      if (this.#legacyExcessBlocksU() && candidate && this.#leaseUntil(now, candidate) > now) {
+        this.#lend(now, candidate);
+      }
     } else if (canPrepare) {
       this.#lend(now, candidate);
     }
@@ -483,6 +496,21 @@ export class NotificationArbiter {
     if (this.#waitOver) return;
     this.#waitOver = true;
     this.#effects.push({ type: "wait-over", status });
+  }
+
+  #finishUnshownWait(now: number) {
+    if (this.#waitOver) return;
+    if (this.#pending("T") || this.#pending("U")) {
+      this.#finishWait("pending");
+    } else if (this.#inheritedExcess && this.#migration === "cannot-close") {
+      this.#waitOver = true;
+      this.#effects.push(
+        { type: "legacy-excess", code: "notice-legacy-overlap", push: this.push, at: now },
+        { type: "wait-over", status: "unshown", reason: "legacy-excess" },
+      );
+    } else {
+      this.#finishWait("unshown");
+    }
   }
 
   #nextTimer(now: number) {

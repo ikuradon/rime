@@ -47,6 +47,7 @@ interface Script {
   wakes?: readonly { at: number; action: "approval" | "close"; job?: string }[];
   staleClose?: { at: number; slot: Slot; generation: number };
   horizon?: number;
+  uOpportunity?: { at: number; attempt: number };
 }
 
 const approval = (delay: number, id = "approval"): Individual => ({
@@ -79,14 +80,22 @@ function simulate(script: Script, choices: readonly number[] = []) {
   let maxWithoutException = 0;
   let exception = false;
   let invalidIncrease = false;
+  const closeStarted = new Map<number, number>();
+  const permittedLegacyShows = new Set<string>();
   const work: Task[] = [];
   const initial = (script.seed ?? []).filter((v) => v.job === "job").length;
-  let inheritedLimit = Math.max(initial, 2);
+  let previousCount = initial;
   const visible = [...(script.seed ?? [])];
   const overlaps: NoticeOverlap[] = [];
   let active: NoticeOverlap | undefined;
   const observed: { at: number; ids: string[] }[] = [];
-  const waits: { push: string; at: number; count: number; status: string }[] = [];
+  const waits: {
+    push: string;
+    at: number;
+    count: number;
+    status: string;
+    reason?: "legacy-excess";
+  }[] = [];
   const trace: { push: number; at: number; effect: Effect }[] = [];
   const arbiters = (script.starts ?? [0]).map(
     (at, i) => new NotificationArbiter(String(i), at, at + 12000),
@@ -95,15 +104,19 @@ function simulate(script: Script, choices: readonly number[] = []) {
   const maxOwn = arbiters.map(() => 0);
   const preparations = new Map<string, number>();
 
-  function observe() {
+  function observe(authorizedBy?: string) {
     const ownJob = visible.filter((v) => v.job === "job");
     const hasLegacy = ownJob.some(({ slot }) => slot === "legacy");
-    if (ownJob.length > Math.max(inheritedLimit, exception && hasLegacy ? 3 : 2)) {
+    const allowed =
+      authorizedBy !== undefined && permittedLegacyShows.has(authorizedBy) && hasLegacy;
+    // An existing excess may remain or shrink. Only the authorized U may
+    // raise the count back to three after recovery.
+    if (ownJob.length > Math.max(previousCount, allowed ? 3 : 2)) {
       invalidIncrease = true;
     }
-    inheritedLimit = Math.min(inheritedLimit, Math.max(2, ownJob.length));
+    previousCount = ownJob.length;
     max = Math.max(max, ownJob.length);
-    if (!exception) maxWithoutException = Math.max(maxWithoutException, ownJob.length);
+    if (!allowed) maxWithoutException = Math.max(maxWithoutException, ownJob.length);
     for (const [i, arbiter] of arbiters.entries()) {
       maxOwn[i] = Math.max(maxOwn[i] ?? 0, visible.filter((v) => v.push === arbiter.push).length);
     }
@@ -119,7 +132,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
     );
     if (old !== -1) visible.splice(old, 1);
     visible.push(instance);
-    observe();
+    observe(instance.id);
   }
 
   function close(id: string) {
@@ -135,11 +148,25 @@ function simulate(script: Script, choices: readonly number[] = []) {
   function send(push: number, event: Event) {
     const arbiter = arbiters[push];
     if (!arbiter) throw new Error("unknown push");
-    for (const effect of arbiter.dispatch(now, event)) {
+    const effects = arbiter.dispatch(now, event);
+    for (const effect of effects) {
       trace.push({ push, at: now, effect });
       switch (effect.type) {
         case "show": {
           const request = effect.request;
+          const closeAt = closeStarted.get(push);
+          const sameJob = visible.filter((v) => v.job === "job");
+          if (
+            request.slot === "U" &&
+            closeAt !== undefined &&
+            now >= Math.min(closeAt + 500, arbiter.startedAt + 1950) &&
+            sameJob.length === 2 &&
+            sameJob.some((v) => v.slot === "legacy") &&
+            sameJob.every((v) => v.slot !== "U") &&
+            effects.some((item) => item.type === "legacy-exception")
+          ) {
+            permittedLegacyShows.add(request.id);
+          }
           const attempt = arbiter.requests.filter((r) => r.slot === request.slot).length;
           const outcomes =
             push === 1 ? (script.secondOutcomes ?? script.outcomes) : script.outcomes;
@@ -201,6 +228,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
             at: now,
             status: effect.status,
             count: visible.filter((v) => v.push === arbiter.push).length,
+            ...(effect.reason === undefined ? {} : { reason: effect.reason }),
           });
           break;
         case "recheck": {
@@ -217,6 +245,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
           break;
         }
         case "close-legacy": {
+          closeStarted.set(push, now);
           const delay = script.closeDelay;
           const targets = visible.filter((v) => v.slot === "legacy" && v.job === "job");
           // The cutoff releases U. A later safe collection can still remove
@@ -238,6 +267,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
           exception = true;
           break;
         case "discard":
+        case "legacy-excess":
         case "r2d-late":
         case "release":
         case "reservation":
@@ -664,6 +694,7 @@ const regressions: readonly Regression[] = [
 /* oxlint-disable vitest/no-conditional-in-test, vitest/no-conditional-expect -- per-script assertions */
 test.each(regressions)("$name", ({ name, script, requests, late }) => {
   const run = simulate(script);
+  for (const order of allOrders(script)) verifyProperties(script, order);
   expect(run.invalidIncrease).toBe(false);
   expect(
     run.requests
@@ -792,7 +823,19 @@ function missingSuccess(
   const startsAt = script.starts?.[Number(push)] ?? 0;
   const inputs = script.inputs.filter((entry) => String(entry.push ?? 0) === push);
   const outcomes = push === "1" ? (script.secondOutcomes ?? script.outcomes) : script.outcomes;
+  const opportunity = script.uOpportunity;
+  const planned = opportunity === undefined ? undefined : outcomes.U[opportunity.attempt - 1];
+  if (
+    opportunity !== undefined &&
+    planned !== undefined &&
+    planned !== "pending" &&
+    planned.result === "shown" &&
+    opportunity.at + planned.delay < by
+  )
+    return "U";
+  const inherited = (script.seed ?? []).filter(({ job }) => job === "job").length >= 3;
   for (const slot of ["U", "T"] as const) {
+    if (slot === "U" && inherited && script.closeDelay === undefined) continue;
     const attempts = run.requests.filter((r) => r.slot === slot && r.push === push);
     if (attempts.some((r) => r.result !== "rejected")) continue;
     const next = outcomes[slot][attempts.length];
@@ -879,6 +922,56 @@ function* migrationTimingGrid(): Generator<Script> {
       yield { ...migration, closeDelay: closeAt - 1850, outcomes: { U: [shown(delay)], T: [] } };
     }
   }
+}
+
+function* reviewGrid(): Generator<Script> {
+  // E1 from an early T leaves enough time for a slow OS reply. A late
+  // submission of the very same U attempt would miss the deadline.
+  for (const at of [350, 400, 450]) {
+    yield {
+      inputs: [candidate(at, general)],
+      candidates: [general],
+      outcomes: { T: ["pending"], U: [shown(1400)] },
+      uOpportunity: { at: at + 600, attempt: 1 },
+    };
+  }
+  for (const e1At of [1949, 1950, 1951, 2000]) {
+    for (const closeDelay of [0, 100, undefined]) {
+      yield {
+        ...migration,
+        inputs: [candidate(e1At - 600, general)],
+        candidates: [general],
+        closeDelay,
+        outcomes: { T: ["pending"], U: [reject(), shown()] },
+        uOpportunity: { at: Math.max(e1At, 1950), attempt: 2 },
+      };
+    }
+  }
+  for (const at of [1900, 1950, 2000, 2100]) {
+    yield {
+      ...migration,
+      inputs: [fallback(1500, true), candidate(at, inheritedReplacement)],
+      candidates: [inheritedReplacement],
+      outcomes: success,
+      closeDelay: undefined,
+      seed: inheritedSeed,
+    };
+  }
+  yield { ...migration, closeDelay: undefined, seed: inheritedSeed };
+  yield {
+    ...migration,
+    closeDelay: undefined,
+    starts: [0, 50],
+    generations: [0, 1],
+    inputs: [common(1850), input(1900, { type: "common", reason: "unknown" }, 1)],
+  };
+  const overrun = approval(300);
+  yield {
+    ...lateRetry,
+    inputs: [fallback(1500, true), candidate(2289, overrun)],
+    candidates: [overrun],
+    uOpportunity: { at: 2499, attempt: 2 },
+  };
 }
 
 test("L87 at the cutoff explores both confirmation-first and timer-first orders", () => {
@@ -1003,7 +1096,44 @@ function scriptKey(script: Script) {
     script.wakes,
     script.horizon,
     script.staleClose,
+    script.uOpportunity,
   ]);
+}
+
+function verifyProperties(script: Script, run: ReturnType<typeof simulate>) {
+  if (run.invalidIncrease || !diagnose(run)) {
+    throw new Error(
+      JSON.stringify({ script, property: run.invalidIncrease ? "P-hi" : "P-diag", run }),
+    );
+  }
+  let osLimited = 0;
+  let legacyExcess = 0;
+  for (const wait of run.waits) {
+    if (wait.count >= 1) continue;
+    const missing = missingSuccess(script, run, wait.push, wait.at);
+    if (missing) throw new Error(JSON.stringify({ script, property: "P-lo", missing, wait, run }));
+    if (
+      run.initial >= 3 &&
+      script.closeDelay === undefined &&
+      wait.status === "unshown" &&
+      wait.reason !== "legacy-excess"
+    ) {
+      throw new Error(JSON.stringify({ script, property: "legacy-excess classification", wait }));
+    }
+    if (wait.reason === "legacy-excess") {
+      const diagnostic = run.trace.some(
+        ({ effect }) =>
+          effect.type === "legacy-excess" && effect.push === wait.push && effect.at === wait.at,
+      );
+      if (run.initial < 3 || !diagnostic) {
+        throw new Error(JSON.stringify({ script, property: "legacy-excess", wait, run }));
+      }
+      legacyExcess++;
+    } else {
+      osLimited++;
+    }
+  }
+  return { osLimited, legacyExcess };
 }
 
 /* oxlint-disable eslint/max-depth -- check each push within each interleaving of each script */
@@ -1024,11 +1154,16 @@ function runGrid() {
   let scripts = 0;
   let schedules = 0;
   let osLimited = 0;
+  let legacyExcess = 0;
   let migrations = 0;
   const grids =
     periodic === undefined
-      ? [timingGrid(), migrationTimingGrid(), outcomeGrid(false, 0), trafficGrid()]
-      : [outcomeGrid(true, shard), independentOutcomes(shard)];
+      ? [timingGrid(), migrationTimingGrid(), reviewGrid(), outcomeGrid(false, 0), trafficGrid()]
+      : [
+          outcomeGrid(true, shard),
+          independentOutcomes(shard),
+          [...migrationTimingGrid(), ...reviewGrid()].filter((_, index) => index % 16 === shard),
+        ];
   for (const grid of grids) {
     for (const script of grid) {
       scripts++;
@@ -1037,18 +1172,9 @@ function runGrid() {
       for (const run of allOrders(script)) {
         schedules++;
         if (run.exception) migrations++;
-        if (run.invalidIncrease || !diagnose(run)) {
-          throw new Error(
-            JSON.stringify({ script, property: run.invalidIncrease ? "P-hi" : "P-diag", run }),
-          );
-        }
-        for (const wait of run.waits) {
-          if (wait.count >= 1) continue;
-          const missing = missingSuccess(script, run, wait.push, wait.at);
-          if (missing)
-            throw new Error(JSON.stringify({ script, property: "P-lo", missing, wait, run }));
-          osLimited++;
-        }
+        const limited = verifyProperties(script, run);
+        osLimited += limited.osLimited;
+        legacyExcess += limited.legacyExcess;
         const trace = issuedTrace(run);
         for (const target of targets)
           if (target.trace === trace) matchedIssueTrace.add(target.name);
@@ -1060,6 +1186,7 @@ function runGrid() {
     scripts,
     schedules,
     osLimited,
+    legacyExcess,
     migrations,
     elapsedMs: Math.round(performance.now() - start),
     matchedIssueTrace: [...matchedIssueTrace],
@@ -1191,7 +1318,7 @@ test.each([1949, 1950, 1951])("F4 issues U when E1 becomes eligible at %i", (e1A
   expect(run.max).toBe(3);
 });
 
-test("migration does not add a fourth to inherited excess when close is unavailable", () => {
+test("L88 records the legacy-excess limitation when neither slot is safe", () => {
   const run = simulate({
     ...migration,
     closeDelay: undefined,
@@ -1199,5 +1326,23 @@ test("migration does not add a fourth to inherited excess when close is unavaila
   });
   expect(run.max).toBe(3);
   expect(run.requests).toHaveLength(0);
-  expect(run.waits[0]?.status).toBe("unshown");
+  expect(run.waits[0]?.reason).toBe("legacy-excess");
+  expect(run.trace.map(({ effect }) => effect)).toContainEqual({
+    type: "legacy-excess",
+    code: "notice-legacy-overlap",
+    push: "0",
+    at: 2500,
+  });
+});
+
+test("F5 a successful T can be replaced after the first-U reserve begins", () => {
+  const run = simulate({
+    inputs: [candidate(500, general), candidate(2200, inheritedReplacement)],
+    candidates: [general, inheritedReplacement],
+    outcomes: { T: [shown(), shown()], U: [shown()] },
+  });
+  expect(describeRequests(run.requests)).toEqual([
+    ["0:T:1", 500, "shown"],
+    ["0:T:2", 2200, "shown"],
+  ]);
 });
