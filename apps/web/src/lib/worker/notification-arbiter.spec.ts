@@ -925,6 +925,7 @@ function* migrationTimingGrid(): Generator<Script> {
 }
 
 function* reviewGrid(): Generator<Script> {
+  for (const { script } of lateIssueCases) yield script;
   // E1 from an early T leaves enough time for a slow OS reply. A late
   // submission of the very same U attempt would miss the deadline.
   for (const at of [350, 400, 450]) {
@@ -1292,6 +1293,64 @@ test("R2d keeps an existing approval and does not issue a second U after late ve
 
 const inheritedSeed = [oldT, legacy, { ...legacy, id: "legacy-2" }];
 const inheritedReplacement = approval(0, "safe-replacement");
+const slowReplacement: Individual = { ...approval(800, "slow-replacement"), preparation: 700 };
+
+function inheritedRecovery(closeDelay: number): Script {
+  return {
+    ...migration,
+    inputs: [fallback(1500, true), candidate(1860, slowReplacement)],
+    candidates: [slowReplacement],
+    outcomes: success,
+    closeDelay,
+    seed: inheritedSeed,
+  };
+}
+
+test.each([50, 100, 300])("G1 recovers the U reserve after a close delayed by %i ms", (delay) => {
+  const run = simulate(inheritedRecovery(delay));
+  expect(run.waits).toEqual([
+    { push: "0", at: Math.max(2100, 1850 + delay), status: "shown", count: 1 },
+  ]);
+});
+
+const lateIssueCases: readonly { name: string; script: Script; lateAt: number }[] = [
+  {
+    name: "S9 T rejection",
+    script: {
+      inputs: [candidate(240, general)],
+      candidates: [general],
+      outcomes: { T: [reject(260), "pending"], U: [shown(1500)] },
+    },
+    lateAt: 1100,
+  },
+  {
+    name: "first U reserve",
+    script: {
+      inputs: [fallback(1450, true), candidate(1501, slowReplacement)],
+      candidates: [slowReplacement],
+      outcomes: { T: ["pending"], U: [shown(350)] },
+    },
+    lateAt: 2201,
+  },
+  {
+    name: "migration close budget",
+    script: {
+      ...migration,
+      inputs: [common(1000)],
+      closeDelay: 800,
+      outcomes: { T: [], U: [shown(800)] },
+    },
+    lateAt: 1800,
+  },
+];
+
+test.each(lateIssueCases)("G2 recognizes a late issued U after $name", ({ script, lateAt }) => {
+  const run = simulate(script);
+  const requests = run.requests.map((request) =>
+    request.slot === "U" ? { ...request, at: lateAt } : request,
+  );
+  expect(missingSuccess(script, { ...run, requests }, "0", 2500)).toBe("U");
+});
 
 test("F1 replaces a safe T when inherited excess prevents U", () => {
   const run = simulate({
