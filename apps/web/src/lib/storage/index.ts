@@ -92,6 +92,7 @@ export {
   type NotificationSettings,
   saveNotificationSetting,
 } from "./notification-mailbox.ts";
+export type { DiagnosticFields } from "./diagnostic-fields.ts";
 export {
   type WorkerEvent,
   type LocalEvent,
