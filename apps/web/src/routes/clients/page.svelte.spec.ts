@@ -2048,3 +2048,144 @@ test("PR-3: a provisional copy whose successor may still be read is never offere
   });
   expect(within(plain).queryByRole("button", { name: "この記録を片付ける" })).toBeNull();
 });
+
+// ───── 差し戻し 1（t236）: 片付けは承認を進めない・単段の保存の状況の評価し直し・保存から再開した単段の通知 ─────
+
+test("t236-1: when the clean-up is declined, the page neither resumes nor continues any approval; it keeps the copy and says it was not cleaned up", async () => {
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([row(true)]);
+  const stuck = new ProvisionalUnknown(singleProvisional, true, undefined, true);
+  mocks.approveClient.mockRejectedValueOnce(stuck);
+  mocks.continueApproval.mockRejectedValue(stuck);
+  mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
+  render(Page);
+  const user = userEvent.setup();
+  await unblockOnce(user);
+  const notice = await screen.findByTestId("earlier-narrowing");
+  await waitFor(() => {
+    expect(within(notice).getByRole("button", { name: "この記録を片付ける" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+  });
+  // 片付けの再確認が条件を満たさない（別の未解決の承認が残っていても、それを進めない）。
+  mocks.resumeApprovals.mockClear();
+  mocks.continueApproval.mockClear();
+  mocks.reapprovalOutcome.mockClear();
+  mocks.discardUnverifiable.mockResolvedValueOnce(false);
+  await user.click(within(notice).getByRole("button", { name: "この記録を片付ける" }));
+  await waitFor(() => {
+    expect(mocks.discardUnverifiable).toHaveBeenCalledWith(expect.anything(), singleProvisional);
+  });
+  // 片付けの操作が終わる（画面の busy が解ける）まで待ってから見る。
+  await waitFor(() => {
+    expect(
+      within(screen.getByTestId("earlier-narrowing")).getByRole("button", {
+        name: "この操作を続ける",
+      }),
+    ).toHaveProperty("disabled", false);
+  });
+  expect(mocks.resumeApprovals).not.toHaveBeenCalled();
+  expect(mocks.continueApproval).not.toHaveBeenCalled();
+  expect(screen.getByText(/この操作の記録は片付けませんでした/u)).toBeTruthy();
+  expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("unconfirmed");
+  expect(
+    within(screen.getByTestId("earlier-narrowing")).getByRole("button", {
+      name: "この操作を続ける",
+    }),
+  ).toBeTruthy();
+});
+
+test("t236-2a: a single-step http copy first held only in memory says it is saved once a retry wrote it, even when the start fails again", async () => {
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([row(true)]);
+  mocks.approveClient.mockImplementationOnce((...args) => {
+    args[6]?.(singleHttp);
+    return Promise.reject(new ApiFailure("network"));
+  });
+  mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
+  mocks.copySaved.mockReturnValue(false);
+  mocks.continueApproval.mockRejectedValue(new ApiFailure("network"));
+  render(Page);
+  const user = userEvent.setup();
+  await unblockOnce(user);
+  const notice = await screen.findByTestId("earlier-narrowing");
+  await waitFor(() => {
+    expect(notice.textContent).toContain(UNSAVED_TEXT);
+  });
+  // 保存が直り、続けたときに写しを書けた（開始の要求は、まだ届かない）。
+  mocks.copySaved.mockReturnValue(true);
+  await user.click(within(notice).getByRole("button", { name: "この操作を続ける" }));
+  await waitFor(() => {
+    expect(screen.getByTestId("earlier-narrowing").textContent).toContain(SAVED_TEXT);
+  });
+  expect(screen.getByTestId("earlier-narrowing").textContent).not.toMatch(
+    /ページを閉じると続けられない/u,
+  );
+  expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("unconfirmed");
+});
+
+test("t236-2b: a saved single-step http copy that was lost and cannot be written back stops saying it continues from the list, and is continued from memory", async () => {
+  protocol.value = 2;
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([sharedRow]);
+  const on: PendingApproval = { ...singleHttp, kind: "reauthorize" };
+  mocks.setSignKind.mockRejectedValueOnce(
+    new SingleUnsettled(new ApiFailure("network"), client, "paused", on, true),
+  );
+  mocks.copySaved.mockReturnValue(true);
+  mocks.reapprovalOutcome.mockResolvedValue("paused");
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(screen.getByRole("switch", { name: /kind 6 /u }));
+  const notice = await screen.findByTestId("earlier-narrowing");
+  await waitFor(() => {
+    expect(notice.textContent).toContain(SAVED_TEXT);
+  });
+  // 別のタブが保存の写しを消し、この端末は書き戻せない。
+  mocks.copySaved.mockReturnValue(false);
+  mocks.continueApproval.mockClear();
+  mocks.continueApproval.mockRejectedValue(new ApiFailure("network"));
+  await user.click(within(notice).getByRole("button", { name: "この操作を続ける" }));
+  await waitFor(() => {
+    expect(mocks.continueApproval).toHaveBeenCalledWith(expect.anything(), on);
+  });
+  await waitFor(() => {
+    expect(screen.getByTestId("earlier-narrowing").textContent).toContain(UNSAVED_TEXT);
+  });
+  expect(screen.getByTestId("earlier-narrowing").textContent).not.toContain(SAVED_TEXT);
+});
+
+test.each([
+  [new ApiFailure("storage_failed"), undefined, SAVE_UNKNOWN_TEXT],
+  [new ApiFailure("network"), true, SAVED_TEXT],
+] as const)(
+  "t236-3: a saved single-step http copy whose resume fails with %s keeps its own notice, its memory copy and a way to continue",
+  async (cause, stored, text) => {
+    mocks.continueApproval.mockReset();
+    mocks.listClients.mockResolvedValue([row(true)]);
+    mocks.resumeApprovals.mockImplementation((_settings, settled) => {
+      settled?.(singleHttp, cause);
+      return Promise.reject(cause);
+    });
+    mocks.copySaved.mockReturnValue(stored);
+    mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
+    mocks.continueApproval.mockRejectedValue(cause);
+    render(Page);
+    const notice = await screen.findByTestId("earlier-narrowing");
+    await waitFor(() => {
+      expect(notice.textContent).toContain(text);
+    });
+    expect(notice.dataset["phase"]).toBe("unconfirmed");
+    expect(screen.queryByText(/中断していた承認を完了できませんでした/u)).toBeNull();
+    const user = userEvent.setup();
+    mocks.continueApproval.mockClear();
+    mocks.copySaved.mockReturnValue(false);
+    mocks.resumeApprovals.mockResolvedValue(0);
+    await user.click(within(notice).getByRole("button", { name: "この操作を続ける" }));
+    await waitFor(() => {
+      expect(mocks.continueApproval).toHaveBeenCalledWith(expect.anything(), singleHttp);
+    });
+  },
+);
