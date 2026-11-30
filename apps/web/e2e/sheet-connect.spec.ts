@@ -184,15 +184,20 @@ for (const [label, device] of [
         await window.getByRole("button", { name: "シートに戻る" }).click();
         await expect(window).toHaveCount(0);
         await expect(sheet.getByRole("button", { name: "閉じる…" })).toBeFocused();
-        // Esc は確かめの窓（続けて押しても確かめずに閉じない）。
+        // Esc は確かめの窓。窓の上の Esc は窓だけを閉じ（シートに戻る）、もう一度の Esc でまた確かめの窓。確かめずに
+        // 閉じない。一つずつ状態を待つ（間を置かない Esc の連打は sheet-close.spec.ts で見る。差し戻し 2 の CI で、
+        // 連打の後の窓の有無を一度だけ読んでから押す形が、窓の閉じと競合して不安定だった）。
         await page.keyboard.press("Escape");
         await expect(window).toBeVisible();
         await page.keyboard.press("Escape");
+        await expect(window).toHaveCount(0);
+        await expect(sheet).toBeVisible();
         await page.keyboard.press("Escape");
+        await expect(window).toBeVisible();
         await expect(sheet).toBeVisible();
         await expect(page).toHaveURL(sheetUrl(entry.path));
-        if (await window.isVisible())
-          await window.getByRole("button", { name: "シートに戻る" }).click();
+        await window.getByRole("button", { name: "シートに戻る" }).click();
+        await expect(window).toHaveCount(0);
         // 同じ文書の中の戻る: 拒んで積み直し、確かめの窓。送信は止めない（2.3・6.2 の 8）。
         await page.goBack();
         await expect(window).toBeVisible();
