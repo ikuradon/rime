@@ -232,6 +232,17 @@ export class NotificationArbiter {
         this.#inheritedExcess = event.inheritedExcess === true;
         break;
       case "migration-close":
+        if (
+          event.cleared &&
+          this.#legacyExcessBlocksU() &&
+          this.#lease &&
+          !this.#last("U") &&
+          !this.#success("T")
+        ) {
+          // A late confirmation makes the first U available again. Recheck
+          // the existing lease against its reserve before choosing an owner.
+          this.#lease.by = Math.min(this.#lease.by, this.#firstCommonReserve());
+        }
         if (event.cleared || this.#migration === "closing") {
           this.#migration = event.cleared ? "clear" : "cannot-close";
           this.#migrationBy = undefined;
@@ -321,10 +332,15 @@ export class NotificationArbiter {
     let cap = this.jobEndsAt;
     if (beforeDeadline) {
       cap = this.deadline;
-      if (!this.#last("U") && !this.#success("T") && this.#eligibleU(now)) cap -= 400;
+      const closeFailed = this.#inheritedExcess && this.#migration === "cannot-close";
+      if (!this.#last("U") && !this.#success("T") && !closeFailed) cap = this.#firstCommonReserve();
       else if (this.#last("U")?.result === "rejected" && this.#eligibleU(now)) cap -= 1;
     }
     return Math.min(cap, this.jobEndsAt, now + candidate.preparation);
+  }
+
+  #firstCommonReserve() {
+    return this.deadline - 400;
   }
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- keep slot priority visible in one decision

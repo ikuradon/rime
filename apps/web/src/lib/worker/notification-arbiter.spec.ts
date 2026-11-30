@@ -47,7 +47,6 @@ interface Script {
   wakes?: readonly { at: number; action: "approval" | "close"; job?: string }[];
   staleClose?: { at: number; slot: Slot; generation: number };
   horizon?: number;
-  uOpportunity?: { at: number; attempt: number };
 }
 
 const approval = (delay: number, id = "approval"): Individual => ({
@@ -81,6 +80,8 @@ function simulate(script: Script, choices: readonly number[] = []) {
   let exception = false;
   let invalidIncrease = false;
   const closeStarted = new Map<number, number>();
+  const closeConfirmed = new Set<number>();
+  const closeConfirmedAtWait = new Set<string>();
   const permittedLegacyShows = new Set<string>();
   const work: Task[] = [];
   const initial = (script.seed ?? []).filter((v) => v.job === "job").length;
@@ -223,6 +224,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
           break;
         }
         case "wait-over":
+          if (closeConfirmed.has(push)) closeConfirmedAtWait.add(arbiter.push);
           waits.push({
             push: arbiter.push,
             at: now,
@@ -258,6 +260,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
                 sameJob.length < 2 ||
                 sameJob.some((v) => v.slot === "U") ||
                 sameJob.every((v) => v.slot !== "legacy");
+              if (cleared) closeConfirmed.add(push);
               send(push, { type: "migration-close", cleared });
             });
           }
@@ -337,6 +340,7 @@ function simulate(script: Script, choices: readonly number[] = []) {
     max,
     maxWithoutException,
     initial,
+    closeConfirmedAtWait,
     exception,
     overlaps,
     waits,
@@ -784,98 +788,155 @@ function diagnose(run: ReturnType<typeof simulate>) {
   );
 }
 
-// Check opportunities under the specified policy, independently of the
-// arbiter's timers. The OS reply is read only to score a permitted attempt,
-// not to choose an earlier policy with knowledge of a future reply.
-function missedMigrationSuccess(script: Script, by: number) {
-  if (
-    script.seed?.length !== 2 ||
-    !script.seed.some(({ slot }) => slot === "legacy") ||
-    script.starts !== undefined ||
-    script.candidates !== undefined
-  )
-    return false;
-  const start = script.inputs.find(({ event }) => event.type === "fallback")?.at;
-  const reply = script.outcomes.U[0];
-  if (
-    start === undefined ||
-    reply === undefined ||
-    reply === "pending" ||
-    reply.result !== "shown"
-  ) {
-    return false;
-  }
-  const available = start + 350;
-  const confirmation = available + (script.closeDelay ?? Infinity);
-  const issueAt = Math.max(available, Math.min(confirmation, available + 500, migrationCutoff));
-  return issueAt + reply.delay < by;
+// Project the earliest permitted U attempts from the script and the preceding
+// T ownership history. Lease deadlines, E1 timers and exception effects from
+// the arbiter are not inputs. Score OS replies only at the derived issue time.
+type Run = ReturnType<typeof simulate>;
+
+function commonStart(inputs: readonly Input[], startsAt: number) {
+  const explicit = inputs.find(
+    ({ event }) => event.type === "common" || event.type === "foreground",
+  );
+  const fallbackInput = inputs.find(({ event }) => event.type === "fallback");
+  const byFallback =
+    fallbackInput?.event.type === "fallback"
+      ? fallbackInput.at + (fallbackInput.event.preparing ? 350 : 0)
+      : startsAt + 1850;
+  return Math.min(explicit?.at ?? Infinity, byFallback);
 }
 
-// The next scripted attempt is an opportunity only after earlier attempts
-// were rejected. Closing D cannot excuse a missed success.
-function missingSuccess(
+function afterIndividual(
+  scripted: Reply | undefined,
+  requestAt: number,
+  deadline: number,
+  retry: boolean,
+) {
+  const ordinary = Math.min(requestAt + 600, Math.max(requestAt + 200, deadline - 200));
+  const overlap = retry ? Math.min(ordinary, Math.max(requestAt + 1, deadline - 200)) : ordinary;
+  if (scripted === undefined || scripted === "pending") return overlap;
+  const settles = requestAt + scripted.delay;
+  if (scripted.result === "rejected") return Math.min(settles, overlap);
+  return settles < overlap ? Infinity : overlap;
+}
+
+function afterMigration(
   script: Script,
-  run: ReturnType<typeof simulate>,
+  run: Run,
   push: string,
-  by: number,
-): Slot | null {
-  if (missedMigrationSuccess(script, by)) return "U";
+  startsAt: number,
+  offeredAt: number,
+) {
+  if (run.initial < 2 || script.seed?.some(({ slot }) => slot === "legacy") !== true)
+    return offeredAt;
+  const attempt = run.trace.find(
+    ({ push: owner, effect }) => String(owner) === push && effect.type === "close-legacy",
+  );
+  const confirmedAt = (attempt?.at ?? offeredAt) + (script.closeDelay ?? Infinity);
+  if (run.initial >= 3) return Math.max(offeredAt, confirmedAt);
+  const cutoff = Math.max(offeredAt, Math.min(offeredAt + 500, startsAt + 1950));
+  return Math.max(offeredAt, Math.min(confirmedAt, cutoff));
+}
+
+function timelyCommon(script: Script, run: Run, push: string, by: number) {
   const startsAt = script.starts?.[Number(push)] ?? 0;
   const inputs = script.inputs.filter((entry) => String(entry.push ?? 0) === push);
   const outcomes = push === "1" ? (script.secondOutcomes ?? script.outcomes) : script.outcomes;
-  const opportunity = script.uOpportunity;
-  const planned = opportunity === undefined ? undefined : outcomes.U[opportunity.attempt - 1];
-  if (
-    opportunity !== undefined &&
-    planned !== undefined &&
-    planned !== "pending" &&
-    planned.result === "shown" &&
-    opportunity.at + planned.delay < by
-  )
-    return "U";
-  const inherited = (script.seed ?? []).filter(({ job }) => job === "job").length >= 3;
-  for (const slot of ["U", "T"] as const) {
-    if (slot === "U" && inherited && script.closeDelay === undefined) continue;
-    const attempts = run.requests.filter((r) => r.slot === slot && r.push === push);
-    if (attempts.some((r) => r.result !== "rejected")) continue;
-    const next = outcomes[slot][attempts.length];
-    if (next === undefined || next === "pending" || next.result !== "shown") continue;
-    const rejectedAt = attempts.reduce((last, r, index) => {
-      const reply = outcomes[slot][index];
-      return reply !== undefined && reply !== "pending" ? Math.max(last, r.at + reply.delay) : last;
-    }, startsAt);
-    if (slot === "U") {
-      const explicit = inputs.find(({ event }) => event.type === "common");
-      const fallbackInput = inputs.find(({ event }) => event.type === "fallback");
-      const available = explicit?.at ?? (fallbackInput ? fallbackInput.at + 350 : startsAt + 1850);
-      if (Math.max(rejectedAt, available) + next.delay < by) return "U";
+  const T = run.requests.filter((request) => request.push === push && request.slot === "T");
+  const U = run.requests.filter((request) => request.push === push && request.slot === "U");
+  // Equal timestamps still preserve causal order. A T that preceded a U
+  // cannot delay that U's retry for a second time.
+  const showOrder = new Map(
+    run.trace.flatMap(({ effect }, index) =>
+      effect.type === "show" ? [[effect.request.id, index] as const] : [],
+    ),
+  );
+  let from = commonStart(inputs, startsAt);
+  let previousResult = startsAt;
+  for (const [index, reply] of outcomes.U.entries()) {
+    const actual = U[index];
+    const since = previousResult;
+    const previous = U[index - 1];
+    const before = actual === undefined ? Infinity : (showOrder.get(actual.id) ?? Infinity);
+    const after = previous === undefined ? -Infinity : (showOrder.get(previous.id) ?? -Infinity);
+    const earlierT = T.findIndex((request) => {
+      const order = showOrder.get(request.id) ?? Infinity;
+      return request.at >= since && request.at < by && order > after && order < before;
+    });
+    const request = T[earlierT];
+    if (request === undefined) {
+      const offer = from;
+      const lease = run.trace.find(
+        ({ push: owner, at, effect }) =>
+          String(owner) === push &&
+          effect.type === "prepare" &&
+          at >= since &&
+          at <= offer &&
+          at < by,
+      );
+      if (lease?.effect.type === "prepare") {
+        const reserve = startsAt + (index === 0 ? 2100 : 2499);
+        from = Math.max(from, Math.min(lease.at + lease.effect.candidate.preparation, reserve));
+      }
     } else {
-      const arrival = inputs.find(({ event }) => event.type === "candidate");
-      if (arrival?.event.type !== "candidate") continue;
-      const target = arrival.event.candidate.id;
-      const item = script.candidates?.find(({ id }) => id === target);
-      if (
-        !item ||
-        item.abandon ||
-        inputs.some(
-          ({ event }) =>
-            event.type === "blocked" || event.type === "foreground" || event.type === "invalid",
-        )
-      )
-        continue;
-      const u = run.requests.findLast((r) => r.slot === "U" && r.push === push);
-      const uAttempts = run.requests.filter((r) => r.slot === "U" && r.push === push).length;
-      const uReply = outcomes.U[uAttempts - 1];
-      const inFlight =
-        u !== undefined &&
-        (u.result === "pending" ||
-          (uReply !== undefined && uReply !== "pending" && u.at + uReply.delay >= by));
-      const alternativeAt = inFlight
-        ? Math.min(u.at + 600, Math.max(u.at + 200, by - 200))
-        : startsAt;
-      if (Math.max(rejectedAt, arrival.at, alternativeAt) + item.delay + next.delay < by)
-        return "T";
+      const ready = afterIndividual(outcomes.T[earlierT], request.at, startsAt + 2500, index > 0);
+      from = index === 0 ? ready : Math.max(from, ready);
     }
+    if (index === 0) from = afterMigration(script, run, push, startsAt, from);
+    const earliest = Math.min(actual?.at ?? Infinity, from);
+    if (reply === "pending" || earliest >= by) return false;
+    const resultAt = earliest + reply.delay;
+    if (reply.result === "shown") return resultAt < by;
+    from = resultAt;
+    previousResult = (actual?.at ?? earliest) + reply.delay;
+  }
+  return false;
+}
+
+// Independently scoring the next T attempt also catches a ready candidate
+// discarded while common owns the slot. Earlier T attempts must be rejected.
+function missingSuccess(script: Script, run: Run, push: string, by: number): Slot | null {
+  if (timelyCommon(script, run, push, by)) return "U";
+  const startsAt = script.starts?.[Number(push)] ?? 0;
+  const inputs = script.inputs.filter((entry) => String(entry.push ?? 0) === push);
+  const outcomes = push === "1" ? (script.secondOutcomes ?? script.outcomes) : script.outcomes;
+  const T = run.requests.filter((request) => request.slot === "T" && request.push === push);
+  const U = run.requests.filter((request) => request.slot === "U" && request.push === push);
+  const arrival = inputs.find(({ event }) => event.type === "candidate");
+  if (arrival?.event.type !== "candidate") return null;
+  const target = arrival.event.candidate.id;
+  const item = script.candidates?.find(({ id }) => id === target);
+  if (
+    !item ||
+    item.abandon ||
+    inputs.some(
+      ({ event }) =>
+        event.type === "blocked" || event.type === "foreground" || event.type === "invalid",
+    )
+  )
+    return null;
+  let from = Math.max(startsAt, arrival.at);
+  for (const [index, reply] of outcomes.T.entries()) {
+    if (reply === "pending") return null;
+    const issued = T[index]?.at;
+    const ready = from;
+    const opposite = U.findLastIndex((request) => request.at <= (issued ?? by));
+    const u = U[opposite];
+    if (u !== undefined) {
+      const other = outcomes.U[opposite];
+      const released =
+        other !== undefined && other !== "pending" && other.result === "rejected"
+          ? u.at + other.delay
+          : afterIndividual(other, u.at, startsAt + 2500, index > 0);
+      from = Math.max(ready, released);
+    }
+    const prepared = from + item.delay;
+    const reserve = u === undefined && run.initial < 3 ? startsAt + 2100 : by;
+    const legal = item.delay < item.preparation && prepared < reserve ? prepared : Infinity;
+    const issue = Math.min(issued ?? Infinity, legal);
+    if (issue >= by) return null;
+    const resultAt = issue + reply.delay;
+    if (reply.result === "shown") return resultAt < by ? "T" : null;
+    from = resultAt;
   }
   return null;
 }
@@ -926,6 +987,9 @@ function* migrationTimingGrid(): Generator<Script> {
 
 function* reviewGrid(): Generator<Script> {
   for (const { script } of lateIssueCases) yield script;
+  for (const closeDelay of [50, 99, 100, 101, 249, 250, 251, 300])
+    yield inheritedRecovery(closeDelay);
+  yield { ...migration, closeDelay: 50, seed: inheritedSeed, outcomes: { T: [], U: rejectAll } };
   // E1 from an early T leaves enough time for a slow OS reply. A late
   // submission of the very same U attempt would miss the deadline.
   for (const at of [350, 400, 450]) {
@@ -933,7 +997,6 @@ function* reviewGrid(): Generator<Script> {
       inputs: [candidate(at, general)],
       candidates: [general],
       outcomes: { T: ["pending"], U: [shown(1400)] },
-      uOpportunity: { at: at + 600, attempt: 1 },
     };
   }
   for (const e1At of [1949, 1950, 1951, 2000]) {
@@ -944,7 +1007,6 @@ function* reviewGrid(): Generator<Script> {
         candidates: [general],
         closeDelay,
         outcomes: { T: ["pending"], U: [reject(), shown()] },
-        uOpportunity: { at: Math.max(e1At, 1950), attempt: 2 },
       };
     }
   }
@@ -971,7 +1033,6 @@ function* reviewGrid(): Generator<Script> {
     ...lateRetry,
     inputs: [fallback(1500, true), candidate(2289, overrun)],
     candidates: [overrun],
-    uOpportunity: { at: 2499, attempt: 2 },
   };
 }
 
@@ -1097,7 +1158,6 @@ function scriptKey(script: Script) {
     script.wakes,
     script.horizon,
     script.staleClose,
-    script.uOpportunity,
   ]);
 }
 
@@ -1115,7 +1175,7 @@ function verifyProperties(script: Script, run: ReturnType<typeof simulate>) {
     if (missing) throw new Error(JSON.stringify({ script, property: "P-lo", missing, wait, run }));
     if (
       run.initial >= 3 &&
-      script.closeDelay === undefined &&
+      !run.closeConfirmedAtWait.has(wait.push) &&
       wait.status === "unshown" &&
       wait.reason !== "legacy-excess"
     ) {
@@ -1126,7 +1186,7 @@ function verifyProperties(script: Script, run: ReturnType<typeof simulate>) {
         ({ effect }) =>
           effect.type === "legacy-excess" && effect.push === wait.push && effect.at === wait.at,
       );
-      if (run.initial < 3 || !diagnostic) {
+      if (run.initial < 3 || run.closeConfirmedAtWait.has(wait.push) || !diagnostic) {
         throw new Error(JSON.stringify({ script, property: "legacy-excess", wait, run }));
       }
       legacyExcess++;
@@ -1344,12 +1404,16 @@ const lateIssueCases: readonly { name: string; script: Script; lateAt: number }[
   },
 ];
 
-test.each(lateIssueCases)("G2 recognizes a late issued U after $name", ({ script, lateAt }) => {
+function withLateCommon(script: Script, lateAt: number) {
   const run = simulate(script);
   const requests = run.requests.map((request) =>
     request.slot === "U" ? { ...request, at: lateAt } : request,
   );
-  expect(missingSuccess(script, { ...run, requests }, "0", 2500)).toBe("U");
+  return { ...run, requests };
+}
+
+test.each(lateIssueCases)("G2 recognizes a late issued U after $name", ({ script, lateAt }) => {
+  expect(missingSuccess(script, withLateCommon(script, lateAt), "0", 2500)).toBe("U");
 });
 
 test("F1 replaces a safe T when inherited excess prevents U", () => {
