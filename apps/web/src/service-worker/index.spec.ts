@@ -228,17 +228,19 @@ describe("service worker wiring", () => {
     expect(close).toHaveBeenCalledOnce();
     expect(opened).toEqual(["https://rime.example/diagnostics?tap=1"]);
     const records = await new WorkerDiagnostics(new Connection()).read();
-    const windows = {
+    const windowCounts = {
       attempt: probe.reservation_id,
       notice: "probe",
       controlled: 0,
       uncontrolled: 0,
     };
-    expect(records).toContainEqual(expect.objectContaining({ event: "push-windows", ...windows }));
-    expect(records).toContainEqual(expect.objectContaining({ event: "click-windows", ...windows }));
-    const events = records.filter(
-      ({ event }) => event !== "push-windows" && event !== "click-windows",
+    expect(records).toContainEqual(
+      expect.objectContaining({ event: "push-windows", ...windowCounts }),
     );
+    expect(records).toContainEqual(
+      expect.objectContaining({ event: "click-windows", ...windowCounts }),
+    );
+    const events = records.filter((row) => !["push-windows", "click-windows"].includes(row.event));
     expect(events.map((row) => row.event)).toEqual([
       "probe-received",
       "probe-showing",
@@ -298,7 +300,7 @@ describe("service worker wiring", () => {
         uncontrolled: 0,
       }),
     );
-    const probeRecords = records.filter(({ event }) => event !== "push-windows");
+    const probeRecords = records.filter((row) => row.event !== "push-windows");
     expect(probeRecords.map((row) => row.event)).toEqual([
       "probe-received",
       source,
