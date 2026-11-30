@@ -17,6 +17,7 @@ import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import { PushHandler } from "../../../apps/web/src/lib/worker/handler.ts";
 import {
+  append,
   owner,
   pair,
   current,
@@ -1103,144 +1104,193 @@ async function verifyBurst({
   expect(await jobs.outcome(outside)).toMatchObject({ state: "awaiting_approval" });
 }
 
-test.skipIf(!e2eEnabled)(
-  "production shared session completes an approval and automatically signs the next request",
-  async () => {
-    const fixture = await launchSignerFixture(true, "shared");
-    const trusted = getCACertificates("default");
-    setDefaultCACertificates([...trusted, fixture.ca]);
-    const pool = new SimplePool({ enablePing: false });
-    const { server } = fixture;
-    const device = await owner(server, 0);
-    try {
-      await rotate(device.log, await rotationVersion(device.log, device.key.publicKey));
-      const api = server.signed(device.key);
-      const { signer_key: signerKey } = await devices(api);
-      const issued = await device.log.issueBunkerSecret(await current(device.log));
-      if (issued.result !== "appended") throw new Error("Missing bunker secret");
-      const clock = new ServerClock();
-      useWorkerConnection(device.db);
-      expect((await runtime(server.address)).protocol).toBe(2);
-      const failures: unknown[] = [];
-      const journal = new Map<string, Response>();
-      const showNotification = vi.fn<
-        (title: string, options?: NotificationOptions) => Promise<void>
-      >(() => Promise.resolve());
-      const worker = new SharedWorker({
-        db: device.db,
-        origin: server.publicOrigin,
-        open: openSharedSession(server.address, clock),
-        locks: new SharedLocks(),
-        notifier: new NotificationCleanup(
-          {
-            getNotifications: () => Promise.resolve([]),
-            showNotification,
-          },
-          {
-            has: () => Promise.resolve(journal.size > 0),
-            open: () =>
-              Promise.resolve({
-                keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
-                match: (url) => Promise.resolve(journal.get(url)?.clone()),
-                put: (url, response) => {
-                  journal.set(url, response.clone());
-                  return Promise.resolve();
-                },
-                delete: (url) => Promise.resolve(journal.delete(url)),
-              }),
-          },
-          server.publicOrigin,
-        ),
-        syncClock: syncClock(server.address, clock),
-        changed: () => Promise.resolve(),
-        report: (_where, error) => {
-          failures.push(error);
+interface ProductionShared {
+  api: ApiClient;
+  device: Awaited<ReturnType<typeof owner>>;
+  client: Uint8Array;
+  jobs: Jobs;
+  request: (id: string, method: string, params: string[]) => Promise<string>;
+  failures: unknown[];
+}
+
+/** 本番の共有のセッション: 接続の承認のあと、次の署名を自動で行う。`after` は、そのあとの同じ接続での確かめ。 */
+async function productionShared(
+  after?: (shared: ProductionShared) => Promise<void>,
+): Promise<void> {
+  const fixture = await launchSignerFixture(true, "shared");
+  const trusted = getCACertificates("default");
+  setDefaultCACertificates([...trusted, fixture.ca]);
+  const pool = new SimplePool({ enablePing: false });
+  const { server } = fixture;
+  const device = await owner(server, 0);
+  try {
+    await rotate(device.log, await rotationVersion(device.log, device.key.publicKey));
+    const api = server.signed(device.key);
+    const { signer_key: signerKey } = await devices(api);
+    const issued = await device.log.issueBunkerSecret(await current(device.log));
+    if (issued.result !== "appended") throw new Error("Missing bunker secret");
+    const clock = new ServerClock();
+    useWorkerConnection(device.db);
+    expect((await runtime(server.address)).protocol).toBe(2);
+    const failures: unknown[] = [];
+    const journal = new Map<string, Response>();
+    const showNotification = vi.fn<(title: string, options?: NotificationOptions) => Promise<void>>(
+      () => Promise.resolve(),
+    );
+    const worker = new SharedWorker({
+      db: device.db,
+      origin: server.publicOrigin,
+      open: openSharedSession(server.address, clock),
+      locks: new SharedLocks(),
+      notifier: new NotificationCleanup(
+        {
+          getNotifications: () => Promise.resolve([]),
+          showNotification,
         },
-      });
-      let delivered = Promise.withResolvers<string>();
-      const seen = new Set<string>();
-      await fixture.push.subscribe(api, async (value) => {
-        const push = parsePushMessage(value);
-        if (push?.type !== "job" || seen.has(push.job_id)) return;
-        seen.add(push.job_id);
-        const receipt = delivered;
-        await worker.push(push);
-        receipt.resolve(push.job_id);
-      });
-      await delay(1100);
-      const client = generateSecretKey();
-      const conversation = nip44.utils.getConversationKey(client, signerKey);
-      const request = async (id: string, method: string, params: string[]): Promise<string> => {
-        delivered = Promise.withResolvers<string>();
-        const content = nip44.encrypt(JSON.stringify({ id, method, params }), conversation);
-        await Promise.any(
-          pool.publish(
-            [fixture.builtin],
-            finalizeEvent(
-              { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content },
-              client,
-            ),
+        {
+          has: () => Promise.resolve(journal.size > 0),
+          open: () =>
+            Promise.resolve({
+              keys: () => Promise.resolve([...journal.keys()].map((url) => new Request(url))),
+              match: (url) => Promise.resolve(journal.get(url)?.clone()),
+              put: (url, response) => {
+                journal.set(url, response.clone());
+                return Promise.resolve();
+              },
+              delete: (url) => Promise.resolve(journal.delete(url)),
+            }),
+        },
+        server.publicOrigin,
+      ),
+      syncClock: syncClock(server.address, clock),
+      changed: () => Promise.resolve(),
+      report: (_where, error) => {
+        failures.push(error);
+      },
+    });
+    let delivered = Promise.withResolvers<string>();
+    const seen = new Set<string>();
+    await fixture.push.subscribe(api, async (value) => {
+      const push = parsePushMessage(value);
+      if (push?.type !== "job" || seen.has(push.job_id)) return;
+      seen.add(push.job_id);
+      const receipt = delivered;
+      await worker.push(push);
+      receipt.resolve(push.job_id);
+    });
+    await delay(1100);
+    const client = generateSecretKey();
+    const conversation = nip44.utils.getConversationKey(client, signerKey);
+    const request = async (id: string, method: string, params: string[]): Promise<string> => {
+      delivered = Promise.withResolvers<string>();
+      const content = nip44.encrypt(JSON.stringify({ id, method, params }), conversation);
+      await Promise.any(
+        pool.publish(
+          [fixture.builtin],
+          finalizeEvent(
+            { kind: 24133, tags: [["p", signerKey]], created_at: api.now(), content },
+            client,
           ),
-        );
-        return delivered.promise;
-      };
-      const job = await request("production-connect", "connect", [
-        signerKey,
-        issued.secret,
-        "sign_event:1",
-      ]);
-      expect(failures).toEqual([]);
-      const jobs = new Jobs(api);
-      expect(await jobs.outcome(job)).toMatchObject({ state: "awaiting_approval" });
-      const mailbox = new SharedMailbox(device.db);
-      const row = await mailbox.read({
-        account: device.account,
-        device: device.key.publicKey,
-        job,
+        ),
+      );
+      return delivered.promise;
+    };
+    const job = await request("production-connect", "connect", [
+      signerKey,
+      issued.secret,
+      "sign_event:1",
+    ]);
+    expect(failures).toEqual([]);
+    const jobs = new Jobs(api);
+    expect(await jobs.outcome(job)).toMatchObject({ state: "awaiting_approval" });
+    const mailbox = new SharedMailbox(device.db);
+    const row = await mailbox.read({
+      account: device.account,
+      device: device.key.publicKey,
+      job,
+    });
+    if (row === undefined) throw new Error("Missing projected approval");
+    expect(
+      showNotification.mock.calls.some(([, options]) => {
+        const data: unknown = options?.data;
+        return isRecord(data) && data["approvalFence"] === row.fence;
+      }),
+    ).toBe(true);
+    await expect(
+      mailbox.submit(row, { action: "once", template: "broad" }, api.now()),
+    ).resolves.toBe(true);
+    await worker.resume(device.account, job);
+    expect(failures).toEqual([]);
+    expect(await jobs.outcome(job)).toMatchObject({ state: "completed", session_applied: true });
+    await expect(mailbox.read(row)).resolves.toBeUndefined();
+    const sign = await request("production-sign", "sign_event", [
+      JSON.stringify({
+        kind: 1,
+        content: "production runtime auto-sign",
+        tags: [],
+        created_at: api.now(),
+      }),
+    ]);
+    expect(failures).toEqual([]);
+    expect(await jobs.outcome(sign)).toMatchObject({ state: "completed" });
+    await expect(mailbox.read({ ...row, job: sign })).resolves.toBeUndefined();
+    expect(
+      await rawGet(device.db, STORES.permissionLog, [
+        server.publicOrigin,
+        device.account,
+        device.key.publicKey,
+        "auto-sign",
+      ]),
+    ).toMatchObject({
+      entries: [{ job: sign, eventKind: 1, client: getPublicKey(client) }],
+    });
+    expect((await jobs.outcome(sign)).user_signature).toBeDefined();
+    await after?.({ api, device, client, jobs, request, failures });
+  } finally {
+    pool.destroy();
+    dispose(device);
+    await server.close();
+    setDefaultCACertificates(trusted);
+  }
+}
+
+// 同じファイルで本番の共有のセッションを二度起こすと、ワーカーの接続の状態がモジュールに残るので、一つの試験で続けて確かめる。
+test.skipIf(!e2eEnabled)(
+  "production shared session completes an approval and automatically signs the next request; then, with the server row still known, a block in the permission log stops a new job before A signs (I3b-2t 5.1.1)",
+  () =>
+    productionShared(async ({ api, device, client, jobs, request, failures }) => {
+      const clientKey = getPublicKey(client);
+      await append(device.log, {
+        kind: "restrict",
+        client: clientKey,
+        effect: { kind: "block" },
+        operationId: opId(),
       });
-      if (row === undefined) throw new Error("Missing projected approval");
-      expect(
-        showNotification.mock.calls.some(([, options]) => {
-          const data: unknown = options?.data;
-          return isRecord(data) && data["approvalFence"] === row.fence;
-        }),
-      ).toBe(true);
-      await expect(
-        mailbox.submit(row, { action: "once", template: "broad" }, api.now()),
-      ).resolves.toBe(true);
-      await worker.resume(device.account, job);
-      expect(failures).toEqual([]);
-      expect(await jobs.outcome(job)).toMatchObject({ state: "completed", session_applied: true });
-      await expect(mailbox.read(row)).resolves.toBeUndefined();
-      const sign = await request("production-sign", "sign_event", [
+      // サーバの受付の行は known のまま（ログの block は、サーバの行を変えない）。サーバは、この行の要求をジョブとして渡す。
+      const { sessions } = await api.request<ClientSessionList>("GET", "/v1/sessions");
+      expect(sessions.find((row) => row.client_key === clientKey)?.state).toBe("known");
+      const blocked = await request("blocked-sign", "sign_event", [
         JSON.stringify({
           kind: 1,
-          content: "production runtime auto-sign",
+          content: "after a logged block",
           tags: [],
           created_at: api.now(),
         }),
       ]);
       expect(failures).toEqual([]);
-      expect(await jobs.outcome(sign)).toMatchObject({ state: "completed" });
-      await expect(mailbox.read({ ...row, job: sign })).resolves.toBeUndefined();
-      expect(
-        await rawGet(device.db, STORES.permissionLog, [
-          server.publicOrigin,
-          device.account,
-          device.key.publicKey,
-          "auto-sign",
-        ]),
-      ).toMatchObject({
-        entries: [{ job: sign, eventKind: 1, client: getPublicKey(client) }],
-      });
-    } finally {
-      pool.destroy();
-      dispose(device);
-      await server.close();
-      setDefaultCACertificates(trusted);
-    }
-  },
-  25_000,
+      // 端末は追随した権限ログで判断し（block なら拒否）、A の署名に至らない。権限はサーバの行の known から決めない。
+      const outcome = await jobs.outcome(blocked);
+      expect(outcome.state).not.toBe("awaiting_approval");
+      expect(outcome.user_signature).toBeUndefined();
+      const autoSigned: unknown = await rawGet(device.db, STORES.permissionLog, [
+        api.origin,
+        device.account,
+        device.key.publicKey,
+        "auto-sign",
+      ]);
+      expect(JSON.stringify(autoSigned)).not.toContain(blocked);
+    }),
+  30_000,
 );
 
 test.skipIf(!e2eEnabled)(

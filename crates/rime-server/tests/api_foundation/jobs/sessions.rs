@@ -208,3 +208,104 @@ async fn completing_opaque_replies_does_not_imply_approval_and_late_logout_keeps
     ok(&signed_at(&f.app, &f.device, "GET", SESSIONS, vec![], NOW).await);
   assert_eq!(visible.sessions, vec![block]);
 }
+
+async fn visible(f: &Fixture) -> Vec<ClientSession> {
+  let list: ClientSessionList = ok(
+    &signed_at(
+      &f.app,
+      &f.device,
+      "GET",
+      SESSIONS,
+      vec![],
+      f.files.clock.now(),
+    )
+    .await,
+  );
+  list.sessions
+}
+
+/// I3b-2t 5.1.1 の F4・補題 L1 の前提を固定する（サーバのコードは変えない。前提が変われば、この試験が落ちる）。
+/// - `logged_out` の行は、最後の変更からちょうど 30 日で消せる。1 秒前は消えない。`known`・`blocked` は消えない。
+/// - 消えたあとは世代 0 として扱い、育て直すと、前に世代の不一致（conflict）で拒否した同じ要求を受理する（危うさ）。
+/// - 対照: 成功の結果を保存した操作は、行が消えたあとも保存した結果を返す（拒否は覚えない）。
+#[tokio::test]
+async fn pruned_logouts_reset_the_generation_and_only_saved_successes_replay() {
+  const RETENTION: u64 = 30 * 24 * 60 * 60;
+  let f = Fixture::new().await;
+  let client = Hex32::from_bytes(&f.client_id());
+  let known: ClientSession = ok(&change(&f, &f.device, SESSIONS, &start_request(&f, 0)).await);
+  assert_eq!((known.state, known.generation), (ClientState::Known, 1));
+  let logout = end_request(&f, 1, SessionEnd::Logout);
+  let ended: ClientSession = ok(&change(&f, &f.device, END, &logout).await);
+  assert_eq!(
+    (ended.state, ended.generation, ended.updated_at),
+    (ClientState::LoggedOut, 2, NOW)
+  );
+  // 画面が世代 1 を見て送った開始の要求は、世代の不一致で拒否される（拒否は保存されない）。
+  let stale = start_request(&f, 1);
+  failure(
+    &change(&f, &f.device, SESSIONS, &stale).await,
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
+  // 古い `known`・`blocked` の行は、何日たっても整理しない。
+  let mut db = f.main();
+  let tx = db.transaction().unwrap();
+  for (n, state) in [(1_u8, "known"), (2, "blocked")] {
+    tx.execute(
+      "INSERT INTO job_client_sessions VALUES (?1, ?2, 1, ?3, NULL, ?4, ?5)",
+      params![
+        f.signer(),
+        [n; 32],
+        state,
+        f.device_id(),
+        NOW - 40 * 24 * 60 * 60
+      ],
+    )
+    .unwrap();
+  }
+  tx.commit().unwrap();
+  let others = |rows: &[ClientSession]| {
+    rows
+      .iter()
+      .filter(|row| row.client_key != client)
+      .map(|row| row.state)
+      .collect::<Vec<_>>()
+  };
+
+  // 境界の 1 秒前: 消えない（世代は 2 のまま）。
+  f.files.clock.set(NOW + RETENTION - 1);
+  f.store.maintain_jobs(f.files.clock.clone()).await.unwrap();
+  let before = visible(&f).await;
+  assert!(before.contains(&ended));
+  failure(
+    &change(&f, &f.device, SESSIONS, &stale).await,
+    StatusCode::CONFLICT,
+    ErrorCode::Conflict,
+  );
+
+  // ちょうど 30 日: 消える。`known`・`blocked` は残る。
+  f.files.clock.set(NOW + RETENTION);
+  f.store.maintain_jobs(f.files.clock.clone()).await.unwrap();
+  let after = visible(&f).await;
+  assert!(after.iter().all(|row| row.client_key != client));
+  assert_eq!(
+    others(&after).len(),
+    2,
+    "old known and blocked rows are kept"
+  );
+
+  // 対照: 成功を保存した操作は、行が消えても保存した結果を返す（何も変えない）。
+  let replayed: ClientSession = ok(&change(&f, &f.device, END, &logout).await);
+  assert_eq!(replayed, ended);
+  assert!(visible(&f).await.iter().all(|row| row.client_key != client));
+
+  // 世代 0 から育て直すと、前に conflict で拒否した同じ要求が受理される（R1 がサーバの拒否に依らない理由）。
+  let regrown: ClientSession = ok(&change(&f, &f.device, SESSIONS, &start_request(&f, 0)).await);
+  assert_eq!((regrown.state, regrown.generation), (ClientState::Known, 1));
+  let accepted: ClientSession = ok(&change(&f, &f.device, SESSIONS, &stale).await);
+  assert_eq!(
+    (accepted.state, accepted.generation),
+    (ClientState::Known, 1)
+  );
+}

@@ -1166,6 +1166,53 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     expect(fixture.push.errors).toEqual([]);
   }, 25_000);
 
+  test("I3b-2t (5.1.1): with the server row still known, a block in the permission log stops every newly decided signature; a job decided before the block may finish (known limitation, observed)", async () => {
+    const c = generateSecretKey();
+    const clientKey = getPublicKey(c);
+    const client = await bunker(c);
+    const signSteps: string[] = [];
+    let blockedAt: number | undefined;
+    intercept = async (_device, post) => {
+      if (stepOf(post.body) !== "sign_user_event") return post.send();
+      signSteps.push(post.id);
+      // 版 1 の既知の制限: block の前に許可を決め、リースの有効なあいだに実行を続けるジョブ。署名の直前に、ログで block を確定する。
+      if (blockedAt === undefined) {
+        ({ seq: blockedAt } = await append(d1.log, {
+          kind: "restrict",
+          client: clientKey,
+          effect: { kind: "block" },
+          operationId: opId(),
+        }));
+      }
+      return post.send();
+    };
+    try {
+      const inflight = await client.signEvent(draft()).then(
+        () => "completed",
+        (error: unknown) => (error instanceof Error ? error.message : "failed"),
+      );
+      // 試験の成立: block は、許可を決めたジョブが A の署名の段階に入ったあとで、ログに確定した。
+      expect(blockedAt).toBeDefined();
+      expect(signSteps).toHaveLength(1);
+      // 完了したかを記録する（失敗にしない）。block の前に決めた許可は、ログを読み直さない（inherited: false）。
+      process.stdout.write(
+        `I3b-2t known limitation (API 1): in-flight job after a logged block: ${inflight}\n`,
+      );
+      // サーバの受付の行は known のまま（ログの block は、サーバの行を変えない）。
+      const { sessions } = await fixture.server
+        .signed(d1.key)
+        .request<ClientSessionList>("GET", "/v1/sessions");
+      expect(sessions.find((row) => row.client_key === clientKey)?.state).toBe("known");
+      // block のあとに新しく判断するジョブは、ログのスナップショットで拒否し、A の署名に至らない。
+      const before = signSteps.length;
+      await expect(client.signEvent(draft())).rejects.toThrow("blocked");
+      expect(signSteps).toHaveLength(before);
+    } finally {
+      intercept = forwardJob;
+      await client.close();
+    }
+  });
+
   test("unsupported methods are answered after a verified decision", async () => {
     const client = await bunker();
     await expect(client.sendRequest("unsupported_method", [])).rejects.toThrow("unsupported");

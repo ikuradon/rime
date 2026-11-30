@@ -20,10 +20,10 @@ import {
   saveGrant,
   setSignKind,
 } from "./client-permissions.ts";
-import { ApprovalStopped } from "./client-reapproval.ts";
+import { ApprovalStopped, CancelPending } from "./client-reapproval.ts";
 import type { PendingApproval } from "./client-pending.ts";
 import { largeRanges } from "./client-view.ts";
-import { savePending } from "./client-pending.ts";
+import { writeCopy as savePending } from "./client-pending.ts";
 import {
   ApprovalUnconfirmed,
   approveClient,
@@ -38,7 +38,7 @@ import { connected } from "./clients-logout-test-support.ts";
 import { addDevice, pollJoining, startJoining } from "./device-flow.ts";
 import { browser, required, stubStorage } from "./flow-support.ts";
 import { syncMembership } from "./membership.ts";
-import { logFailingConfirm, settingsOf } from "./session-support.ts";
+import { lockFree, logFailingConfirm, settingsOf, shownAt } from "./session-support.ts";
 
 /*
  * I3b-2t: 合計の許可が減る操作（版 2 の範囲のまとめての取り消し、版 1 の狭める編集）は 2 段の縮小
@@ -197,7 +197,7 @@ const v1Kept = {
 async function sharedWithRange(server: DeviceServer) {
   const { settings, client, account } = await connected(server, 2);
   const row = await rowOf(settings, client);
-  await approveClient(settings, client, "reauthorize", v2Wide, generation(row), {
+  await approveClient(settings, client, "reauthorize", v2Wide, shownAt(settings, generation(row)), {
     permissions: required(row.permissionsV2, "v2"),
     connectionSeq: row.connectionSeq,
   });
@@ -207,7 +207,7 @@ async function sharedWithRange(server: DeviceServer) {
 async function legacyWithRange(server: DeviceServer) {
   const { settings, client, account } = await connected(server, 1);
   const row = await rowOf(settings, client);
-  await approveClient(settings, client, "reauthorize", v1Wide, generation(row), {
+  await approveClient(settings, client, "reauthorize", v1Wide, shownAt(settings, generation(row)), {
     permissions: required(row.permissions, "permissions"),
     connectionSeq: row.connectionSeq,
   });
@@ -322,7 +322,7 @@ test.skipIf(!available)(
         (error: unknown) => error,
       );
       expect(failure).toBeInstanceOf(NarrowedOnly);
-      expect(failure).toMatchObject({ pending: false, client });
+      expect(failure).toMatchObject({ pending: false, client, state: "not_written" });
       // 割り込みは、自分の revoke の確定のあと・承認し直しの仮の記録の前に入った。
       expect(seen).toEqual([0]);
       // 承認し直しは書かれず、許可は取り消したまま（kind 6 は戻らない）。
@@ -471,10 +471,17 @@ test.skipIf(!available)(
 
       // 保留のあいだに別のタブが取り消したら、再開は取り消しに負けて止まる（保留も消える）。
       const again = await rowOf(settings, client);
-      await approveClient(settings, client, "reauthorize", v2Wide, generation(again), {
-        permissions: required(again.permissionsV2, "v2"),
-        connectionSeq: again.connectionSeq,
-      });
+      await approveClient(
+        settings,
+        client,
+        "reauthorize",
+        v2Wide,
+        shownAt(settings, generation(again)),
+        {
+          permissions: required(again.permissionsV2, "v2"),
+          connectionSeq: again.connectionSeq,
+        },
+      );
       const failed = await revokeRange(losing, await rowOf(settings, client), {
         from: 40_000,
         to: 50_000,
@@ -620,7 +627,7 @@ test.skipIf(!available)(
         client,
         "reauthorize",
         readByA.permissions,
-        generation(current),
+        shownAt(settings, generation(current)),
         {
           permissions: required(current.permissionsV2, "v2"),
           connectionSeq: current.connectionSeq,
@@ -661,7 +668,8 @@ test.skipIf(!available)(
       const failure = await revokeRange(racing, shown, { from: 40_000, to: 50_000 }).catch(
         (error: unknown) => error,
       );
-      expect(failure).toMatchObject({ state: "stopped" });
+      // 仮の記録を書く前に照合で止めた（この操作は承認し直しをしていない）。
+      expect(failure).toMatchObject({ state: "not_written" });
       expect(seen).toEqual([0]);
       expect(await pendingKinds(settings)).not.toContain("approve_session");
       for (const device of [settings, other]) {
@@ -692,7 +700,8 @@ test.skipIf(!available)(
         seen,
       );
       const failure = await saveGrant(racing, shown, v1Kept).catch((error: unknown) => error);
-      expect(failure).toMatchObject({ state: "stopped" });
+      // 仮の記録を書く前に照合で止めた（この操作は承認し直しをしていない）。
+      expect(failure).toMatchObject({ state: "not_written" });
       expect(seen).toEqual([0]);
       for (const device of [settings, other]) {
         // oxlint-disable-next-line eslint/no-await-in-loop -- two devices, in order
@@ -746,12 +755,12 @@ test.skipIf(!available)(
         resumeApprovals(failingCancel(settings), (op, error) => {
           settled.push([op, error]);
         }),
-      ).rejects.toMatchObject({ code: "unavailable" });
+      ).rejects.toBeInstanceOf(CancelPending);
       const [[op, error] = []] = settled;
-      // 仮の記録は残るが、許可は B の ON で有効。「止まっています」とは言わない（未確定）。
+      // 仮の記録は残るが、許可は B の ON で有効。「止まっています」とは言わない（取り消しの確定は未確認、R1）。
       expect(await pendingKinds(settings)).toContain("approve_session");
       await expect(reapprovalOutcome(settings, required(op, "my operation"), error)).resolves.toBe(
-        "unconfirmed",
+        "cancelling",
       );
       expect(await decision(settings, client, sign(6))).toBe("allow");
       // 続けると、取り消しを書いて、この操作の停止を明示的に確かめる。B の ON は残る。
@@ -789,7 +798,8 @@ function lostConfirmFinishedElsewhere(
       async appendDecision(after, entry) {
         const reply = await log.appendDecision(after, entry);
         if (entry.kind !== "confirm_session" || reply.result !== "appended") return reply;
-        resumedByB.push(await resumeApprovals(settings));
+        // B は同じ保存を見る、別のロックの範囲の読み手（同じブラウザのタブなら、A のロックの解放を待つ）。
+        resumedByB.push(await resumeApprovals(lockFree(settings)));
         return { result: "unavailable", reason: "transport" } as const;
       },
     },
