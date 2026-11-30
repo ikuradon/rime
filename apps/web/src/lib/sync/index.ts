@@ -14,6 +14,7 @@ export type {
   RotateResult,
   SessionApproval,
   SyncUnavailable,
+  VerifiedSuccessor,
   Widening,
 } from "./types.ts";
 

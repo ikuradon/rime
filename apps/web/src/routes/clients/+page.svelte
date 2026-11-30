@@ -25,6 +25,7 @@
     cancelText,
     LEGACY_IN_FLIGHT,
     NEWER_COPY,
+    NOT_RECORDED,
     RESIDUE,
     STOPPED,
     STORAGE_UNREADABLE,
@@ -65,7 +66,11 @@
   import { expandTemplate, type PermissionTemplate } from "../../lib/signer/templates.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
   import type { CancelReason, PendingApproval } from "../../lib/ui/client-pending.ts";
-  import { RESUMABLE, type ReapprovalState } from "../../lib/ui/client-reapproval.ts";
+  import {
+    ProvisionalUnknown,
+    RESUMABLE,
+    type ReapprovalState,
+  } from "../../lib/ui/client-reapproval.ts";
   import { reduces } from "../../lib/ui/kind-grants.ts";
 
   let rows = $state<ClientRow[]>([]);
@@ -108,17 +113,21 @@
    */
   type NarrowingPhase = "narrowing" | "revoked" | ReapprovalState;
   /** `narrowedAt`: 自分の revoke の確定位置。`op`: 承認し直しの手元の操作（保存が消えても、同じ操作を照合できる）。 */
-  const narrowings = new SvelteMap<
-    string,
-    {
-      phase: NarrowingPhase;
-      narrowedAt?: number;
-      op?: PendingApproval;
-      reason?: CancelReason;
-      residue?: boolean;
-      detail?: string;
-    }
-  >();
+  type NarrowingEntry = {
+    phase: NarrowingPhase;
+    narrowedAt?: number;
+    op?: PendingApproval;
+    reason?: CancelReason;
+    residue?: boolean;
+    detail?: string;
+  };
+  const narrowings = new SvelteMap<string, NarrowingEntry>();
+  /**
+   * 同じアプリで次の 2 段の縮小を始めたときに、まだ続けられる前の操作（取り消しの途中・未確定）の様子と手元の写し
+   * （操作ごと。operationId → アプリと様子）。保存に写しを書けなかった操作も、次の操作で失わずに、照合と取り消しを
+   * 続ける（設計 5.1.1 の R5 の保存の失敗）。言い切った結果（確かめた・確かめられない）は、次の操作で消す。
+   */
+  const earlier = new SvelteMap<string, NarrowingEntry & { client: string }>();
   const SAVED_PHASES: ReadonlySet<NarrowingPhase> = RESUMABLE;
   // この読み手の知らない新しい版の写しがある（触らない）。
   let newer = $state(0);
@@ -200,8 +209,12 @@
     try {
       await resumeApprovals(current, (op, failure) => {
         const at = op.shown?.narrowedAt;
-        if (at !== undefined && narrowings.get(op.client)?.narrowedAt === at) {
-          outcomes.set(outcomeKey(op.client, at), { op, failure: failure ?? null });
+        if (
+          (at !== undefined && narrowings.get(op.client)?.narrowedAt === at) ||
+          earlier.has(op.operationId)
+        ) {
+          outcomes.set(outcomeKey(op.client, at ?? 0), { op, failure: failure ?? null });
+          outcomes.set(op.operationId, { op, failure: failure ?? null });
         } else if (failure === undefined) others += 1;
         else otherFailure ??= failure;
       });
@@ -212,6 +225,7 @@
     if (otherFailure !== undefined)
       error ||= `中断していた承認を完了できませんでした。${approvalFailureText(otherFailure, !shared) ?? describeError(otherFailure)}`;
     await settleNarrowings(current, outcomes);
+    await settleEarlier(current, outcomes);
   }
 
   /** 保存した 2 段の縮小の承認し直しと、新しい版の写しの数を読む。保存を読めなければ false（何も変えない）。 */
@@ -226,6 +240,7 @@
     for (const op of saved) {
       const narrowedAt = op.shown?.narrowedAt;
       if (narrowedAt === undefined) continue;
+      if (earlier.has(op.operationId)) continue;
       const known = narrowings.get(op.client);
       if (known === undefined || known.narrowedAt !== narrowedAt)
         narrowings.set(op.client, {
@@ -246,7 +261,7 @@
 
   /**
    * 再開の結果と、手元の操作の照合から、縮小のあとの様子を決め直す（M1a・M2a）。一覧と、ほかの操作の結果は見ない。
-   * 再開の報告が無い続けられる操作（保存が別のタブで消えた）も、保存の有無ではなく手元の操作で照合する。
+   * 再開の報告が無い続けられる操作（保存が別のタブで消えた、書けなかった）も、保存の有無ではなく手元の操作で照合する。
    */
   async function settleNarrowings(
     current: ClientSettings,
@@ -256,34 +271,65 @@
     for (const [client, entry] of narrowings) {
       const at = entry.narrowedAt;
       if (at === undefined || entry.phase === "narrowing") continue;
-      const outcome = outcomes.get(outcomeKey(client, at));
-      let phase: NarrowingPhase | undefined;
-      let failure: unknown = outcome?.failure ?? null;
-      let op = outcome?.op ?? entry.op;
-      if (outcome?.failure === null) phase = "reapproved";
-      else if (outcome !== undefined)
-        phase = await reapprovalOutcome(current, outcome.op, outcome.failure);
-      else if (SAVED_PHASES.has(entry.phase) && entry.op?.stage === "cancel") {
-        // 保存に写しが無い（書けなかった）取り消しも、メモリの cancel の写しで続ける（R5）。
-        failure = await continueApproval(current, entry.op).then(
-          () => null,
-          (cause: unknown) => cause,
-        );
-        phase =
-          failure === null ? "reapproved" : await reapprovalOutcome(current, entry.op, failure);
-      } else if (SAVED_PHASES.has(entry.phase) && entry.op !== undefined)
-        phase = await reapprovalOutcome(current, entry.op);
-      if (failure instanceof CancelPending) op = failure.op;
+      const next = await settleEntry(current, entry, outcomes.get(outcomeKey(client, at)));
       // その間に別の操作を始めていたら、古い様子で上書きしない。
-      if (phase !== undefined && narrowings.get(client)?.narrowedAt === at)
-        narrowings.set(client, {
-          ...entry,
-          ...(op === undefined ? {} : { op }),
-          ...failureDetail(failure, entry.residue),
-          phase,
-        });
+      if (next !== undefined && narrowings.get(client)?.narrowedAt === at)
+        narrowings.set(client, next);
     }
     /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  /** 前の操作（同じアプリの次の縮小で退けたもの）を、操作ごとに続ける。言い切った結果は、次の操作まで出す。 */
+  async function settleEarlier(
+    current: ClientSettings,
+    outcomes: ReadonlyMap<string, { op: PendingApproval; failure: unknown }>,
+  ): Promise<void> {
+    /* oxlint-disable eslint/no-await-in-loop -- one approval at a time */
+    for (const [operationId, entry] of earlier) {
+      // 今の縮小の様子が同じ操作を持つなら、そちらで続ける（同じ操作を二度出さない）。
+      if ([...narrowings.values()].some(({ op }) => op?.operationId === operationId)) {
+        earlier.delete(operationId);
+        continue;
+      }
+      const next = await settleEntry(current, entry, outcomes.get(operationId));
+      if (next !== undefined) earlier.set(operationId, { ...next, client: entry.client });
+    }
+    /* oxlint-enable eslint/no-await-in-loop */
+  }
+
+  /** 一つの操作の様子を、再開の結果か手元の写しの照合から決め直す（決められなければ undefined）。 */
+  async function settleEntry(
+    current: ClientSettings,
+    entry: NarrowingEntry,
+    outcome: { op: PendingApproval; failure: unknown } | undefined,
+  ): Promise<NarrowingEntry | undefined> {
+    let phase: NarrowingPhase | undefined;
+    let failure: unknown = outcome?.failure ?? null;
+    let op = outcome?.op ?? entry.op;
+    if (outcome?.failure === null) phase = "reapproved";
+    else if (outcome !== undefined)
+      phase = await reapprovalOutcome(current, outcome.op, outcome.failure);
+    else if (
+      SAVED_PHASES.has(entry.phase) &&
+      (entry.op?.stage === "cancel" || entry.op?.stage === "provisional")
+    ) {
+      // 保存に写しが無い（書けなかった）取り消しと、仮記録の結果の分からない操作も、メモリの写しで続ける（R5）。
+      const held = entry.op;
+      failure = await continueApproval(current, held).then(
+        () => null,
+        (cause: unknown) => cause,
+      );
+      phase = failure === null ? "reapproved" : await reapprovalOutcome(current, held, failure);
+    } else if (SAVED_PHASES.has(entry.phase) && entry.op !== undefined)
+      phase = await reapprovalOutcome(current, entry.op);
+    if (failure instanceof CancelPending || failure instanceof ProvisionalUnknown) op = failure.op;
+    if (phase === undefined) return undefined;
+    return {
+      ...entry,
+      ...(op === undefined ? {} : { op }),
+      ...failureDetail(failure, entry.residue),
+      phase,
+    };
   }
 
   /** 失敗から、cancel の段階の理由・古い写しの残り・未確定の理由（画面の文）を取り出す。 */
@@ -359,7 +405,15 @@
     // 前の操作について言い切った様子は、新しい操作で消す。保存した承認し直し（続けられるもの）は残す（M3）。
     for (const [client, entry] of narrowings)
       if (!SAVED_PHASES.has(entry.phase)) narrowings.delete(client);
-    if (narrows !== undefined) narrowings.set(narrows, { phase: "narrowing" });
+    for (const [operationId, entry] of earlier)
+      if (!SAVED_PHASES.has(entry.phase)) earlier.delete(operationId);
+    if (narrows !== undefined) {
+      // 同じアプリの前の操作がまだ続けられるなら、操作ごとに退けて、照合と取り消しを続ける（上書きしない）。
+      const previous = narrowings.get(narrows);
+      if (previous?.op !== undefined && SAVED_PHASES.has(previous.phase))
+        earlier.set(previous.op.operationId, { ...previous, client: narrows });
+      narrowings.set(narrows, { phase: "narrowing" });
+    }
     ending = logout;
     // 確認（切断）は押した時点で使い終わる。失敗したら、一覧の再試行から操作し直す。
     confirming = undefined;
@@ -396,6 +450,7 @@
     if (cause instanceof NarrowedOnly) {
       // 取り消しは確定した。承認し直しが保留か、止まったかは、自分の操作の結果から決める（一覧は見ない）。
       editing = undefined;
+      if (cause.op !== undefined) earlier.delete(cause.op.operationId);
       narrowings.set(cause.client, {
         phase: cause.state,
         narrowedAt: cause.narrowedAt,
@@ -536,13 +591,18 @@
       クライアント）です。名前やサイトはアプリの申告で、確かめられていません。
     </p>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
-    {#snippet narrowingNotice(client: string, withName: boolean)}
-      {@const entry = narrowings.get(client)}
+    {#snippet narrowingNotice(
+      client: string,
+      withName: boolean,
+      entry: NarrowingEntry | undefined = narrowings.get(client),
+      testid = "narrowing",
+    )}
       {@const phase = entry?.phase}
       {@const name = withName ? `${short(client)} ` : ""}
-      <!-- 版 1 では、取り消しの確定と「止まった」に、確定の前に許可した処理が終わりうることを添える（版 2 では出さない）。 -->
+      <!-- 版 1 では、取り消しの確定と「止まった」に、確定の前に許可した処理が終わりうることを添える（版 2 では出さない）。
+           一つの通知に二度は出さない（「止まった」の行に添える）。 -->
       {@const legacy = shared ? "" : LEGACY_IN_FLIGHT}
-      <div data-testid="narrowing" data-phase={phase} data-client={client}>
+      <div data-testid={testid} data-phase={phase} data-client={client}>
         {#if phase === "narrowing"}
           <p class="notice" role="status">
             {name}許可の取り消しと、残す許可の承認し直しを進めています。
@@ -557,7 +617,9 @@
           </p>
         {:else}
           <!-- 1 段目（自分の revoke）は確かめた。2 段目は、この操作について確かめたことだけを言う（L73）。 -->
-          <p class="notice" role="status">{name}取り消しは確定しました。{legacy}</p>
+          <p class="notice" role="status">
+            {name}取り消しは確定しました。{phase === "stopped" ? "" : legacy}
+          </p>
           {#if phase === "paused" || phase === "unconfirmed"}
             <!-- 許可の今の効力は言わず、一覧（検証済み）の表示に任せる。 -->
             <p class="warning" role="status">
@@ -573,6 +635,8 @@
             <p class="warning" role="alert">{STOPPED}{legacy}</p>
           {:else if phase === "not_written"}
             <p class="warning" role="alert">この操作は承認し直しをしていません。</p>
+          {:else if phase === "not_recorded"}
+            <p class="warning" role="alert">{NOT_RECORDED}</p>
           {:else if phase === "newer"}
             <p class="warning" role="alert">{NEWER_COPY}</p>
           {:else}
@@ -604,6 +668,10 @@
     {/snippet}
     {#each narrowingsWithoutRow as [client] (client)}
       {@render narrowingNotice(client, true)}
+    {/each}
+    {#each earlier as [operationId, entry] (operationId)}
+      <!-- 同じアプリの次の操作で退けた、前の操作（操作ごと。まだ続けられる）。 -->
+      {@render narrowingNotice(entry.client, true, entry, "earlier-narrowing")}
     {/each}
     {#each stoppedWithoutRow as [client, message] (client)}
       <p class="error" role="alert">{short(client)} {message}</p>

@@ -1,3 +1,4 @@
+import type { SyncHead } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import type { Collision, LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
 
@@ -17,10 +18,18 @@ export interface ClientSettings {
 
 const MAX_ATTEMPTS = 4;
 
-/** 追記を送ったが、確定したか分からない（code は従来どおり unavailable）。読めずに送らなかったときは使わない。 */
+/**
+ * 追記を送ったが、確定したか分からない（code は従来どおり unavailable）。読めずに送らなかったときは使わない。
+ * `snapshot` は、送ったときの検証済みのスナップショット（その head が sentHead。条件つきの追記が着くのは、その厳密な
+ * 後続 sentHead.seq + 1 だけ。設計 5.1.1 の F3）。
+ */
 export class AppendUnknown extends ApiFailure {
-  constructor() {
+  constructor(readonly snapshot: PermissionSnapshot) {
     super("unavailable");
+  }
+
+  get sentHead(): SyncHead {
+    return { seq: this.snapshot.head.seq, hash: this.snapshot.head.hash };
   }
 }
 
@@ -43,7 +52,7 @@ export async function append(
     // 同じ内容の記録がすでに確定している（確定のあとで中断した）なら、完了として扱う。別の内容は衝突のまま。
     if (reply.result === "tag_taken" && sameDecision(reply.collision, decision)) return reply.seq;
     // 送ったあとの unavailable は、サーバで確定したか分からない（応答や H + 1 の読み直しを失った）。
-    if (reply.result === "unavailable") throw new AppendUnknown();
+    if (reply.result === "unavailable") throw new AppendUnknown(snapshot);
     if (reply.result !== "behind") break;
   }
   /* oxlint-enable eslint/no-await-in-loop */

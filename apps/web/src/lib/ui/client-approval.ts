@@ -16,22 +16,31 @@ import {
   withApprovalLock,
   writeCopy,
   type CancelReason,
-  type LegacyApproval,
   type PendingApproval,
 } from "./client-pending.ts";
 import {
   ApprovalBasisStale,
   ApprovalNewer,
+  ApprovalNotRecorded,
   ApprovalStopped,
   ApprovalUnconfirmed,
   ApprovalUnverified,
   CancelPending,
+  provisionalStatus,
   ProvisionalUnknown,
   resolvedOutcome,
+  sameProvisional,
+  withProvisional,
 } from "./client-reapproval.ts";
-import { append, AppendUnknown, snapshotOf, type ClientSettings } from "./client-settings.ts";
+import {
+  append,
+  AppendUnknown,
+  sameDecision,
+  snapshotOf,
+  type ClientSettings,
+} from "./client-settings.ts";
 import { basisFresh, mayStart, startDeadline } from "./client-start-deadline.ts";
-import { isV2, sameGrant, unchangedSince, type ShownGrant } from "./kind-grants.ts";
+import { isV2, unchangedSince, type ShownGrant } from "./kind-grants.ts";
 
 /*
  * 設定からの承認（approve_session の仮記録 → StartSessionRequest → confirm_session または cancel_session）の共通の流れ
@@ -41,6 +50,9 @@ import { isV2, sameGrant, unchangedSince, type ShownGrant } from "./kind-grants.
  * - R4: conflict（理由を一つに決められない）は、送るのをやめて cancel の段階へ。ほかの拒否と結果の分からない失敗は、
  *   http の段階のまま、期限まで再開で送り直す。「止まった」はサーバの拒否からは言わない（R1 だけ）。
  * - R5: 写しは、アカウント・signer・クライアントごとの Web Lock の下で、保存を読み直してから進める。段階を戻さない。
+ * - F3（PR-2）: 仮記録の追記の結果が分からなければ、provisional の段階の写し（送った時点の検証済みの head、sentHead）に
+ *   する。仮記録を書き直すのは、最新の head が sentHead と同じときだけ（同じ条件つきの追記を送り直す）。それ以外は、
+ *   sentHead の厳密な後続の記録を読んで P を決める（書かれていなければ、もう書かれない）。
  */
 
 /** 結果が分からない（サーバ側で適用済みかもしれない。2xx の本文を読めない invalid_response も）失敗の種類。 */
@@ -98,17 +110,6 @@ function storedCopy(
     if (error instanceof ApprovalNewer) throw error;
     return "unreadable";
   }
-}
-
-/** 仮記録の内容が、写しと同じか（client・効果・expectedGeneration）。 */
-function sameProvisional(record: LogDecision, op: PendingApproval | LegacyApproval): boolean {
-  if (record.kind !== "approve_session") return false;
-  if (record.client !== op.client || record.expectedGeneration !== op.expectedGeneration)
-    return false;
-  const { effect } = record;
-  if (effect.kind !== op.kind) return false;
-  const granted = "permissionsV2" in effect ? effect.permissionsV2 : effect.permissions;
-  return granted !== undefined && sameGrant(granted, op.permissions);
 }
 
 /**
@@ -278,16 +279,159 @@ async function cancelStage(
     // 旧い写しなどで P の由来が無ければ、X の未解決の仮記録の位置を使う（取り消しは X の識別子だけで当たる）。
     op = withLoggedOrigin(op, provisional);
     const reply = await settings.log.appendDecision(snapshot, decision);
-    // R1(a) は、この写しの条件つきの追記の確定（log が H + 1 を読み直して同じ内容と確かめた appended）だけ。
-    // tag_taken は、別の写しの取り消しかもしれないので、読み直して (b) で判定する（結果の分からない送り直しは PR-2）。
-    if (reply.result === "appended") {
+    // R1(a) は、この写しの条件つきの追記の確定（log が H + 1 を読み直して同じ内容と確かめた appended）か、結果の
+    // 分からなかった追記を同じ H に送り直して受けた、H + 1 の同じ内容の tag_taken。初回の tag_taken は、別の写しの
+    // 取り消しかもしれないので、読み直して (b) で判定する。
+    const settled =
+      reply.result === "unavailable"
+        ? await resendCancel(settings, snapshot, decision)
+        : reply.result === "appended";
+    if (settled === true) {
       removeCopy(settings, op.operationId);
       throw new ApprovalStopped(op.operationId);
     }
-    if (reply.result !== "behind" && reply.result !== "tag_taken") throw pendingCancel(reply);
+    if (settled === "unknown") throw pendingCancel(reply);
+    if (settled !== "reread" && reply.result !== "behind" && reply.result !== "tag_taken")
+      throw pendingCancel(reply);
   }
   /* oxlint-enable eslint/no-await-in-loop */
   throw pendingCancel();
+}
+
+/**
+ * 結果の分からなかった取り消しを、同じスナップショット（同じ H）に送り直す（R1(a) の二つ目の確かめ方）。
+ * true: appended、または H + 1 にある同じ内容の tag_taken（この写しの追記の確定）。"reread": 別の結果なので読み直す。
+ * "unknown": 送り直しも結果が分からない。
+ */
+async function resendCancel(
+  settings: ClientSettings,
+  at: PermissionSnapshot,
+  decision: Extract<LogDecision, { kind: "cancel_session" }>,
+): Promise<true | "reread" | "unknown"> {
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const reply = await settings.log.appendDecision(at, decision);
+    if (reply.result === "appended") return true;
+    if (
+      reply.result === "tag_taken" &&
+      reply.seq === at.head.seq + 1 &&
+      sameDecision(reply.collision, decision)
+    )
+      return true;
+    if (reply.result !== "unavailable") return "reread";
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  return "unknown";
+}
+
+/**
+ * provisional の段階（F3、R1 の「P が分からない段階」）。最新のログで、X の仮記録が未解決なら P（由来 log）を持つ
+ * http の写しを返す。head が sentHead のままなら、同じ条件つきの追記を同じ head に送り直す。どちらでもなければ、
+ * sentHead の厳密な後続を読む: X なら解決済みの結果（R1(b) と確定の判定）、別の記録なら `ApprovalNotRecorded`、
+ * 読めなければ `ApprovalUnconfirmed`。ログを読めない・送り直しの結果も分からないときは `ProvisionalUnknown`（写しは残す）。
+ */
+async function settleProvisional(
+  settings: ClientSettings,
+  start: PendingApproval,
+): Promise<PendingApproval> {
+  const record = provisionalRecord(start);
+  const pending = (failure?: unknown): ProvisionalUnknown =>
+    new ProvisionalUnknown(start, storedCopy(settings, start.operationId) !== undefined, failure);
+  /* oxlint-disable eslint/no-await-in-loop */
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    let snapshot: PermissionSnapshot;
+    try {
+      snapshot = await snapshotOf(settings.log);
+    } catch (error) {
+      throw pending(error);
+    }
+    const status = provisionalStatus(snapshot, start);
+    switch (status.kind) {
+      case "pending": {
+        // 内容が写しと違う仮記録は確定へ進めず、取り消す（確定は、ログの仮記録の内容を適用するため）。
+        const next = status.matches
+          ? status.op
+          : { ...status.op, stage: "cancel" as const, cancelReason: "changed" as const };
+        writeCopy(settings, next);
+        return next;
+      }
+      case "resolved":
+        throw new Resolved(resolvedOutcome(snapshot, status.op));
+      case "not_recorded":
+        removeCopy(settings, start.operationId);
+        throw new ApprovalNotRecorded(start.operationId);
+      case "unknown":
+        removeCopy(settings, start.operationId);
+        throw new ApprovalUnconfirmed(start.operationId);
+      case "unsent": {
+        const next = await resendProvisional(settings, snapshot, start, record);
+        if (next !== "reread") return next;
+      }
+    }
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  throw pending();
+}
+
+/**
+ * head は sentHead のまま: 同じ条件つきの追記を、同じ head にもう一度送る（F3）。確定したら P（由来 append）を持つ写し、
+ * head が動いていたら "reread"。今の端末の鍵で作っていない写しは送り直さない（R2 の結び付き。確かめられないとして
+ * 写しを片付ける）。送り直しの結果も分からなければ `ProvisionalUnknown`。
+ */
+async function resendProvisional(
+  settings: ClientSettings,
+  snapshot: PermissionSnapshot,
+  start: PendingApproval,
+  record: LogDecision,
+): Promise<PendingApproval | "reread"> {
+  if (!sameDevice(settings, start)) {
+    removeCopy(settings, start.operationId);
+    throw new ApprovalUnconfirmed(start.operationId);
+  }
+  const reply = await settings.log.appendDecision(snapshot, record);
+  const next = provisionalAt(reply, start, record);
+  if (next !== undefined) {
+    writeCopy(settings, next);
+    return next;
+  }
+  if (reply.result === "behind" || reply.result === "tag_taken") return "reread";
+  throw new ProvisionalUnknown(start, storedCopy(settings, start.operationId) !== undefined, reply);
+}
+
+/**
+ * 送り直した仮記録が確定した（appended、または写しと同じ内容の tag_taken）なら、その位置を P（由来 append）にした写し。
+ */
+function provisionalAt(
+  reply: Awaited<ReturnType<ClientSettings["log"]["appendDecision"]>>,
+  start: PendingApproval,
+  record: LogDecision,
+): PendingApproval | undefined {
+  if (reply.result === "appended") return withProvisional(start, reply.seq, "append");
+  if (
+    reply.result === "tag_taken" &&
+    sameDecision(reply.collision, record) &&
+    reply.collision.kind === "record" &&
+    sameProvisional(reply.collision.record, start)
+  )
+    return withProvisional(start, reply.seq, "append");
+  return undefined;
+}
+
+/** 写しの仮記録（approve_session）。 */
+function provisionalRecord(
+  op: Pick<
+    PendingApproval,
+    "client" | "operationId" | "expectedGeneration" | "kind" | "permissions"
+  >,
+): Extract<LogDecision, { kind: "approve_session" }> {
+  const { client, kind, permissions } = op;
+  return {
+    kind: "approve_session",
+    client,
+    operationId: op.operationId,
+    expectedGeneration: op.expectedGeneration,
+    effect: isV2(permissions) ? { kind, permissionsV2: permissions } : { kind, permissions },
+  };
 }
 
 /**
@@ -321,6 +465,7 @@ async function advance(
   let row: ClientSession | undefined;
   let residue = stored === "unreadable";
   try {
+    if (op.stage === "provisional") op = await settleProvisional(settings, op);
     // 今の端末の鍵で作っていない写し（旧い写しの引き継ぎを除く）は、確定に進めず、ログの照合と取り消しだけを行う（R2）。
     if (op.stage === "confirm" && op.migrated !== "legacy" && !sameDevice(settings, op))
       ({ op, residue } = toCancel(settings, op, "device"));
@@ -401,32 +546,36 @@ export function approveClient(
   return withApprovalLock(settings, client, () => startApproval(settings, base, recorded));
 }
 
-/** 仮記録を（画面に出したときのままなら）書き、その位置を P（由来 append）として写しに入れて進める。 */
+/**
+ * 仮記録を（画面に出したときのままなら）書き、その位置を P（由来 append）として写しに入れて進める。
+ * 送ったが確定したか分からなければ（P が分からない）、送った時点の head（sentHead）を持つ provisional の写しにして、
+ * 同じ照合で進める（送る前の中止＝照合の拒否・読めない、とは分ける。L73）。
+ */
 async function startApproval(
   settings: ClientSettings,
   base: Omit<PendingApproval, "provisionalSeq" | "provisionalFrom">,
   recorded?: (op: PendingApproval) => void,
 ): Promise<ClientSession | undefined> {
-  const { client, kind, permissions, shown } = base;
-  const provisionalSeq = await append(
-    settings,
-    {
-      kind: "approve_session",
-      client,
-      operationId: base.operationId,
-      expectedGeneration: base.expectedGeneration,
-      effect: isV2(permissions) ? { kind, permissionsV2: permissions } : { kind, permissions },
-    },
-    shown === undefined
-      ? undefined
-      : (snapshot) =>
-          unchangedSince(snapshot, client, shown)
-            ? Promise.resolve(true)
-            : Promise.reject(new ApiFailure("conflict")),
-  ).catch((error: unknown) => {
-    // 送ったが確定したか分からない（P も分からない）。送る前の中止（照合の拒否・読めない）とは分ける（L73）。
-    throw error instanceof AppendUnknown ? new ProvisionalUnknown(base.operationId, error) : error;
-  });
+  const { client, shown } = base;
+  let provisionalSeq: number | undefined;
+  try {
+    provisionalSeq = await append(
+      settings,
+      provisionalRecord(base),
+      shown === undefined
+        ? undefined
+        : (snapshot) =>
+            unchangedSince(snapshot, client, shown)
+              ? Promise.resolve(true)
+              : Promise.reject(new ApiFailure("conflict")),
+    );
+  } catch (error) {
+    if (!(error instanceof AppendUnknown)) throw error;
+    const op: PendingApproval = { ...base, stage: "provisional", sentHead: error.sentHead };
+    writeCopy(settings, op);
+    recorded?.(op);
+    return advance(settings, op);
+  }
   if (provisionalSeq === undefined) throw new ApiFailure("conflict");
   const op: PendingApproval = { ...base, provisionalSeq, provisionalFrom: "append" };
   writeCopy(settings, op);

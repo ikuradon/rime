@@ -171,7 +171,12 @@ function openOrdinary(
         const history = state.shared?.history.get(plain.jobId);
         if (history !== undefined) (row.history ??= new Map()).set(plain.jobId, history);
       }
-      row.entries.set(record.header.seq, { kind: "record", record: plain, tags });
+      row.entries.set(record.header.seq, {
+        kind: "record",
+        record: plain,
+        tags,
+        parent: { seq: row.head.seq, hash: row.head.hash },
+      });
       row.plaintextVersion = Math.max(row.plaintextVersion ?? 1, version);
     } finally {
       opened.free();
@@ -205,6 +210,10 @@ async function readEpoch(
       const opened = anchor.open(key, checkpoint);
       try {
         applyCheckpoint(reader, row, checkpoint, wrap, opened);
+        // 厳密な後続の照合のために、チェックポイントの親（base）を持つ。
+        const entry = row.entries.get(header.seq);
+        if (entry?.kind === "checkpoint")
+          entry.parent = { seq: info.base.seq, hash: info.base.hash };
       } finally {
         opened.free();
       }

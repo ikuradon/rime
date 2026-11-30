@@ -1,3 +1,5 @@
+// oxlint-disable eslint/max-lines -- 写しの版（PR-1 の版 1 と版 2）の読み書き・選び方・旧い接頭辞の引き継ぎを、同じ規則の隣に置く
+import type { SyncHead } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import type { PermissionsV2 } from "../sync/types.ts";
@@ -9,21 +11,27 @@ import type { ShownGrant } from "./kind-grants.ts";
  * - 隔離: 新しいキーは `rime.settings-approval/<版>/<アカウント>/<operationId>`。旧い検索
  *   （`rime.pending-approval:<アカウント>:` で始まる）に一致しない。隔離は、旧い読み手が新しい段階を確定へ進めない
  *   ためのもので、取り消しの証明ではない（証明は R1 の権限ログだけ）。
- * - 版: 読み手は自分の版（1）の、知っている段階だけを進める。高い版の写しは触らない。
- * - 段階を戻さない: http < confirm・cancel。confirm と cancel は互いに上書きしない。読み書きと送信は、アカウント・signer・
- *   クライアントごとの Web Lock の下で、保存を読み直してから行う（`withApprovalLock`）。
+ * - 版: この読み手は版 2 を書く。版 2 は、PR-1（版 1）の知らない provisional の段階（仮記録の追記の結果が分からない）を
+ *   持つので、版を一つ上げた。PR-1 の読み手は、版 2 の写しを「新しい版」として触らない。この読み手は、版 1 と版 2 の
+ *   写しを読み、知っている段階だけを進める（書くときは版 2 にして、版 1 のキーを消す）。版 3 以上の写しは触らない。
+ * - 段階を戻さない: provisional < http < confirm・cancel。confirm と cancel は互いに上書きしない。読み書きと送信は、
+ *   アカウント・signer・クライアントごとの Web Lock の下で、保存を読み直してから行う（`withApprovalLock`。PR-1 と同じ名前）。
+ *   同じ操作 ID に版 1 と版 2 の写しがあれば、段階の進んだほうを選び、同じ順位なら版 2（cancel を優先）を選ぶ。
  */
 
-export const COPY_VERSION = 1;
+export const COPY_VERSION = 2;
 
-export type ApprovalStage = "http" | "confirm" | "cancel";
+/** この読み手が読む版（PR-1 の版 1 と、この版）。 */
+const KNOWN_VERSIONS = [1, COPY_VERSION] as const;
+
+export type ApprovalStage = "provisional" | "http" | "confirm" | "cancel";
 
 /** cancel の段階へ進んだ理由（画面の文）。 */
 export type CancelReason = "conflict" | "expired" | "changed" | "device";
 
-/** 中断しても引き継げるように、非秘密の操作だけを保存する（版 1）。 */
+/** 中断しても引き継げるように、非秘密の操作だけを保存する（版 1・版 2。版 1 は provisional を持たない）。 */
 export interface PendingApproval {
-  v: typeof COPY_VERSION;
+  v: (typeof KNOWN_VERSIONS)[number];
   operationId: string;
   accountId: string;
   /** 写しを作った signer。旧い写しの引き継ぎでは不明（今の値と一致するとは推定しない）。 */
@@ -46,8 +54,16 @@ export interface PendingApproval {
   provisionalFrom?: "append" | "log";
   /** 開始の要求を送ってよい期限（サーバの時刻の秒、R3）。無ければ期限切れ。 */
   startBy?: number;
-  /** http: StartSessionRequest の結果が未確定。confirm: サーバは受理済み。cancel: 取り消しを続ける。 */
+  /**
+   * provisional: 仮記録の追記を送ったが、確定したか分からない（P が分からない。版 2）。http: StartSessionRequest の結果が
+   * 未確定。confirm: サーバは受理済み。cancel: 取り消しを続ける。
+   */
   stage: ApprovalStage;
+  /**
+   * provisional の段階で、仮記録の条件つきの追記を送った時点の検証済みの head（位置と hash。F3）。追記が着くのは
+   * その厳密な後続（sentHead.seq + 1、親が sentHead）だけなので、そこを読んで P を決める。
+   */
+  sentHead?: SyncHead;
   cancelReason?: CancelReason;
   /**
    * 旧い接頭辞（main の版）から引き継いだ写し。端末の鍵が分からないので開始の要求は送らず、confirm はログ専用の移行
@@ -83,6 +99,8 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isString = (value: unknown): value is string => typeof value === "string";
 const isSeq = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const isHead = (value: unknown): value is SyncHead =>
+  isRecord(value) && isSeq(value["seq"]) && isString(value["hash"]);
 
 function parseJson(text: string | null): unknown {
   try {
@@ -108,15 +126,19 @@ function parseCopy(
   text: string | null,
   accountId: string,
   operationId: string,
+  version: (typeof KNOWN_VERSIONS)[number],
 ): PendingApproval | undefined {
   const value = parseJson(text);
+  const stages =
+    version === 1 ? ["http", "confirm", "cancel"] : ["provisional", "http", "confirm", "cancel"];
   if (
     !isRecord(value) ||
-    value["v"] !== COPY_VERSION ||
+    value["v"] !== version ||
     !hasCommon(value) ||
     value["operationId"] !== operationId ||
     value["accountId"] !== accountId ||
-    !["http", "confirm", "cancel"].includes(String(value["stage"])) ||
+    !stages.includes(String(value["stage"])) ||
+    (value["stage"] === "provisional") !== isHead(value["sentHead"]) ||
     (value["startBy"] !== undefined && !isSeq(value["startBy"])) ||
     (value["signerKey"] !== undefined && !isString(value["signerKey"])) ||
     (value["deviceKey"] !== undefined && !isString(value["deviceKey"])) ||
@@ -126,11 +148,14 @@ function parseCopy(
       value["provisionalFrom"] !== "log")
   )
     return undefined;
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- 自分で書いた形を検査済み
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- 自分（と PR-1）で書いた形を検査済み
   return value as unknown as PendingApproval;
 }
 
-/** 保存の中の、このアカウントの写し（版ごと）。壊れた記録は無いものとして扱う。 */
+const isKnown = (version: number): version is (typeof KNOWN_VERSIONS)[number] =>
+  version === 1 || version === COPY_VERSION;
+
+/** 保存の中の、このアカウントの写し（版ごと）。壊れた記録は無いものとして扱う。同じ操作の版 1 と版 2 は一つに選ぶ。 */
 function scan(settings: ClientSettings) {
   const storage = pendingStorage(settings);
   const copies = new Map<string, PendingApproval>();
@@ -144,15 +169,15 @@ function scan(settings: ClientSettings) {
     const number = Number(version);
     if (!Number.isSafeInteger(number)) continue;
     if (number > COPY_VERSION) newer.add(operationId);
-    else if (number === COPY_VERSION) {
-      const copy = parseCopy(storage.getItem(key), settings.accountId, operationId);
-      if (copy !== undefined) copies.set(operationId, copy);
+    else if (isKnown(number)) {
+      const copy = parseCopy(storage.getItem(key), settings.accountId, operationId, number);
+      if (copy !== undefined) copies.set(operationId, newestOf(copies.get(operationId), copy));
     }
   }
   return { copies, newer };
 }
 
-/** 保存してある版 1 の写しのうち、新しい版の写しが無い操作のもの。 */
+/** 保存してある版 1・版 2 の写しのうち、この読み手の知らない新しい版の写しが無い操作のもの。 */
 export function loadPending(settings: ClientSettings): PendingApproval[] {
   const { copies, newer } = scan(settings);
   return [...copies.values()].filter((copy) => !newer.has(copy.operationId));
@@ -163,7 +188,7 @@ export function newerOperations(settings: ClientSettings): string[] {
   return [...scan(settings).newer];
 }
 
-/** 同じ操作に、新しい版の写しがあるか。 */
+/** 同じ操作に、この読み手の知らない新しい版の写しがあるか。 */
 export function hasNewer(settings: ClientSettings, operationId: string): boolean {
   const storage = pendingStorage(settings);
   for (let index = 0; index < storage.length; index += 1) {
@@ -176,15 +201,33 @@ export function hasNewer(settings: ClientSettings, operationId: string): boolean
   return false;
 }
 
+/** 保存の写し（版 1 と版 2 から選んだもの）。 */
 export function readCopy(settings: ClientSettings, operationId: string) {
-  return parseCopy(
-    pendingStorage(settings).getItem(copyKey(settings.accountId, operationId)),
-    settings.accountId,
-    operationId,
-  );
+  const storage = pendingStorage(settings);
+  let found: PendingApproval | undefined;
+  for (const version of KNOWN_VERSIONS) {
+    const copy = parseCopy(
+      storage.getItem(copyKey(settings.accountId, operationId, version)),
+      settings.accountId,
+      operationId,
+      version,
+    );
+    if (copy !== undefined) found = newestOf(found, copy);
+  }
+  return found;
 }
 
-const rank = (stage: ApprovalStage) => (stage === "http" ? 1 : 2);
+const RANK: Record<ApprovalStage, number> = { provisional: 0, http: 1, confirm: 2, cancel: 2 };
+const rank = (stage: ApprovalStage) => RANK[stage];
+
+/** 同じ操作の保存の 2 つの写し（版 1 と版 2）から、段階の進んだほうを選ぶ。同じ順位なら cancel、それも同じなら版 2。 */
+function newestOf(known: PendingApproval | undefined, copy: PendingApproval): PendingApproval {
+  if (known === undefined) return copy;
+  if (rank(known.stage) !== rank(copy.stage))
+    return rank(known.stage) > rank(copy.stage) ? known : copy;
+  if (known.stage !== copy.stage) return known.stage === "cancel" ? known : copy;
+  return known.v >= copy.v ? known : copy;
+}
 
 /** 保存にある段階より前の段階で上書きしない。confirm と cancel は互いに上書きしない。 */
 function mayReplace(stored: PendingApproval, next: PendingApproval): boolean {
@@ -207,7 +250,10 @@ export function pickCopy(
   return memory.stage === "cancel" ? memory : stored;
 }
 
-/** 書けたら saved、段階が戻るので書かなかったら kept、保存の失敗は failed。 */
+/**
+ * 写しを版 2 のキーに書く（版 1 の写しを進めたときも版 2 にして、版 1 のキーを消す）。
+ * 書けたら saved、段階が戻るので書かなかったら kept、保存の失敗は failed。
+ */
 export function writeCopy(
   settings: ClientSettings,
   copy: PendingApproval,
@@ -215,24 +261,34 @@ export function writeCopy(
   try {
     const stored = readCopy(settings, copy.operationId);
     if (stored !== undefined && !mayReplace(stored, copy)) return "kept";
-    pendingStorage(settings).setItem(
+    const storage = pendingStorage(settings);
+    storage.setItem(
       copyKey(settings.accountId, copy.operationId),
-      JSON.stringify(copy),
+      JSON.stringify({ ...copy, v: COPY_VERSION }),
     );
+    // 版 1 のキーは、消せなくても版 2 の写しが選ばれる（段階が同じか進んでいる）。
+    try {
+      storage.removeItem(copyKey(settings.accountId, copy.operationId, 1));
+    } catch {
+      // 読むときは newestOf で版 2 を選ぶ。
+    }
     return "saved";
   } catch {
     return "failed";
   }
 }
 
-/** 自分の操作の写しだけを消す。消せなければ false。 */
+/** 自分の操作の写し（版 1 と版 2）だけを消す。どちらかを消せなければ false。 */
 export function removeCopy(settings: ClientSettings, operationId: string): boolean {
-  try {
-    pendingStorage(settings).removeItem(copyKey(settings.accountId, operationId));
-    return true;
-  } catch {
-    return false;
+  let removed = true;
+  for (const version of KNOWN_VERSIONS) {
+    try {
+      pendingStorage(settings).removeItem(copyKey(settings.accountId, operationId, version));
+    } catch {
+      removed = false;
+    }
   }
+  return removed;
 }
 
 /** 旧い接頭辞の写し（main の版）。新しい写しがある操作の旧いキーは、読まずに消し直す（開いている旧い版のページが作り直す）。 */
@@ -246,7 +302,9 @@ export function legacyCopies(settings: ClientSettings): { key: string; copy: Leg
   for (const key of keys) {
     const operationId = key.slice(prefix.length);
     if (
-      storage.getItem(copyKey(settings.accountId, operationId)) !== null ||
+      KNOWN_VERSIONS.some(
+        (version) => storage.getItem(copyKey(settings.accountId, operationId, version)) !== null,
+      ) ||
       hasNewer(settings, operationId)
     ) {
       removeLegacy(settings, key);
