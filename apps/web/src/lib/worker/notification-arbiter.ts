@@ -1,5 +1,5 @@
 /* oxlint-disable eslint/max-lines -- keep arbitration rules and effect contracts together */
-import type { NoticeOverlap, PresentedNotice } from "../storage/notification-mailbox.ts";
+import type { NoticeOverlap, PresentedNotice } from "../storage/index.ts";
 
 // This module never starts I/O. The caller serializes events for one push,
 // executes effects outside the transition, and feeds results back with their IDs.

@@ -88,6 +88,8 @@ export {
 export {
   type CleanupIntent,
   NotificationMailbox,
+  type NoticeOverlap,
+  type PresentedNotice,
   notificationSettings,
   type NotificationSettings,
   saveNotificationSetting,
