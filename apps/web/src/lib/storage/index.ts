@@ -166,4 +166,13 @@ export {
 } from "./qr-pairing.ts";
 export { pruneQrHistory } from "./qr-history.ts";
 
-export { isAnchorProbe, rememberAnchorProbe, probeReservationId } from "./notification-probe.ts";
+export {
+  f2ProbeVariant,
+  isAnchorProbe,
+  isF2ProbeVariant,
+  probeReservationId,
+  rememberAnchorProbe,
+  rememberF2Probe,
+  type F2ProbeVariant,
+} from "./notification-probe.ts";
+export type { DiagnosticProbeVariant } from "./diagnostics.ts";

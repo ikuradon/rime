@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { Connection } from "../../lib/storage/connection.ts";
+import { localProbeVariant } from "../../lib/worker/notification-probe.ts";
 import { STORES } from "../../lib/storage/schema.ts";
 import { freshFactory, rawPut } from "../../lib/storage/test-support.ts";
 
@@ -132,6 +133,46 @@ test("schedules the selected variant and delay, shows its ID, and cancels it", a
   await fireEvent.click(cancel);
   expect(request).toHaveBeenCalledWith("DELETE", "/v1/devices/self/push/probe");
   await screen.findByText("予約を取り消しました。");
+});
+
+test.each([
+  ["f2", "F2（1 秒）"],
+  ["f2_5", "F2（5 秒）"],
+] as const)("remembers %s only for the V3 push with its reservation ID", async (variant, label) => {
+  vi.stubGlobal("RIME_NOTIFICATION_PROBE", true);
+  app.account = { api: { withRequestTimeout } };
+  const reservation = {
+    reservation_id: crypto.randomUUID(),
+    variant: "v3",
+    reserved_at: 1_790_000_000,
+    send_at: 1_790_000_060,
+    expires_at: 1_790_000_360,
+  } as const;
+  request.mockResolvedValueOnce({}).mockResolvedValue(reservation);
+  const { default: Diagnostics } = await import("./+page.svelte");
+  render(Diagnostics);
+  const schedule = await screen.findByRole<HTMLButtonElement>("button", {
+    name: /分後に試験通知を送る/u,
+  });
+  await fireEvent.change(screen.getByLabelText("変種"), { target: { value: variant } });
+  expect(schedule.disabled).toBe(true);
+  await fireEvent.change(screen.getByLabelText("送信までの時間"), { target: { value: "1" } });
+  await fireEvent.click(schedule);
+  expect(request).toHaveBeenCalledWith("PUT", "/v1/devices/self/push/probe", {
+    variant: "v3",
+    delay_minutes: 1,
+  });
+  await screen.findByText(new RegExp(`予約中 ${label}`, "u"));
+  const workerDb = new Connection();
+  try {
+    expect(await localProbeVariant(workerDb, reservation)).toBe(variant);
+    expect(await localProbeVariant(workerDb, { ...reservation, variant: "v0" })).toBe("v0");
+    expect(
+      await localProbeVariant(workerDb, { ...reservation, reservation_id: crypto.randomUUID() }),
+    ).toBe("v3");
+  } finally {
+    workerDb.close();
+  }
 });
 
 test("shows the ring write failure count in the copied diagnostic record", async () => {

@@ -18,6 +18,7 @@ const moveDuringRequery = mode === "--move-during-requery";
 const anchorLanding = mode === "--anchor-landing";
 const pushNotices = mode === "--push-notices";
 const pushApprovalNotices = mode === "--push-approval-notices";
+const probeF2 = mode === "--probe-f2";
 const focusOnly = mode === "--focus-only" || concurrentTaps || moveDuringRequery;
 const routeTimeout = mode === "--route-timeout" || mode === "--broadcast-only" || allHintsFail;
 const directFails = mode === "--broadcast-only" || allHintsFail || focusOnly;
@@ -447,6 +448,68 @@ async function checkPendingLanding(evaluate, open, tap, target) {
   );
 }
 
+async function dispatchF2Probe(evaluate, worker, id, variant) {
+  const payload = { type: "notification_probe", variant: "v3", reservation_id: id };
+  await evaluate(
+    `(async () => {
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open("rime");
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction("worker_diagnostics", "readwrite");
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error);
+          tx.objectStore("worker_diagnostics").put(
+            [{ id: ${JSON.stringify(id)}, expires: Date.now() + 60000, f2: ${JSON.stringify(variant)} }],
+            "notification-probe-f2",
+          );
+        });
+      } finally { db.close(); }
+      const event = new PushEvent("push", { data: ${JSON.stringify(JSON.stringify(payload))} });
+      const pending = [];
+      event.waitUntil = promise => pending.push(promise);
+      self.dispatchEvent(event);
+      self.rimeTestF2 = Promise.all(pending).then(() => true);
+    })()`,
+    worker,
+  );
+  // Runtime.evaluate has a 5 s timeout, so do not await the long variant in a CDP call.
+  await wait(
+    () => evaluate("Promise.race([self.rimeTestF2, Promise.resolve(false)])", worker),
+    variant,
+  );
+}
+
+async function checkF2Probe(evaluate, reloadDiagnostics, worker, variant) {
+  const id = crypto.randomUUID();
+  await dispatchF2Probe(evaluate, worker, id, variant);
+  await reloadDiagnostics();
+  const lines = await wait(async () => {
+    const content = await evaluate('document.querySelector("pre")?.textContent');
+    const matching = content?.split("\n").filter((line) => line.includes(id));
+    return matching?.some((line) => line.includes("probe-count-end")) ? matching : null;
+  }, `${variant} diagnostic counts`);
+  for (const [event, count] of [
+    ["probe-received", ""],
+    ["probe-shown", ""],
+    ["probe-count-shown", " count=1"],
+    ["probe-close", ""],
+    ["probe-count-closed", " count=0"],
+    ["probe-count-end", " count=0"],
+  ])
+    assert.ok(
+      lines.some((line) =>
+        line.endsWith(`${id} ${event}${count} variant=${variant.toUpperCase()}`),
+      ),
+    );
+  assert.equal(lines.filter((line) => line.includes(" probe-showing ")).length, 1);
+  // oxlint-disable-next-line eslint/no-console -- evidence from Chromium and the built SW
+  console.log(lines.join("\n"));
+}
+
 let socket;
 try {
   const [port, path] = await wait(
@@ -767,6 +830,11 @@ try {
   assert.match(pushTrace, /push-windows .* controlled=1 uncontrolled=0/u);
   assert.match(pushTrace, /notification-issued .* instance=[0-9a-f-]{36} notice=general/u);
   assert.match(trace, /click-windows .* controlled=1 uncontrolled=0/u);
+  if (probeF2) {
+    const reload = () => send("Page.navigate", { url: origin + "/diagnostics" }, page);
+    await checkF2Probe(evaluate, reload, worker, "f2");
+    await checkF2Probe(evaluate, reload, worker, "f2_5");
+  }
 } finally {
   socket?.close();
   await new Promise((resolve) => {

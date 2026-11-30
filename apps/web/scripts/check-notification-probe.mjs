@@ -7,6 +7,12 @@ const enabled = process.env.VITE_RIME_NOTIFICATION_PROBE === "1";
 const target = "/diagnostics?tap=1";
 const declarativeFallback = "probe-declarative-fallback";
 const anchorMarkers = ["notification-probe-v6a", "#probe="];
+const f2Markers = [
+  "notification-probe-f2",
+  "probe-count-shown",
+  "probe-count-closed",
+  "probe-count-end",
+];
 const labels = [
   "試験通知を出す",
   "試験通知から開きました",
@@ -15,6 +21,8 @@ const labels = [
   "/v1/devices/self/push/probe",
   "probe-shown",
   "probe-show-failed",
+  "F2（1 秒）",
+  "F2（5 秒）",
 ];
 const files = readdirSync(out, { recursive: true, withFileTypes: true })
   .filter((entry) => entry.isFile() && /\.(?:m?js|html|json|webmanifest|map)$/u.test(entry.name))
@@ -26,13 +34,14 @@ if (!worker || !page) throw new Error("check-notification-probe: build output is
 
 if (enabled) {
   const browser = [...contents].filter(([path]) => path.endsWith(".js") && path.includes("/_app/"));
-  for (const marker of [...labels, ...anchorMarkers, target, "probeLanding"]) {
+  for (const marker of [...labels, ...anchorMarkers, ...f2Markers, target, "probeLanding"]) {
     if (!browser.some(([, body]) => body.includes(marker)))
       throw new Error(`check-notification-probe: probe page is missing ${marker}`);
   }
   for (const marker of [
     target,
     ...anchorMarkers,
+    ...f2Markers,
     "notification_probe",
     "probe-received",
     "probe-showing",
@@ -46,6 +55,7 @@ if (enabled) {
     ...labels,
     target,
     ...anchorMarkers,
+    ...f2Markers,
     "probeLanding",
     "v6a",
     "NotificationProbe",
