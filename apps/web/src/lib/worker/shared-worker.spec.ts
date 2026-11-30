@@ -499,7 +499,9 @@ test("G1: slow common-tag sweeps leave one U by the deadline and no late retries
         displayed.delete(UPDATE_TAG);
       }
       return new Promise((resolve) => {
-        setTimeout(() => resolve([]), 249);
+        setTimeout(() => {
+          resolve([]);
+        }, 249);
       });
     });
 
@@ -531,6 +533,47 @@ test("G1: slow common-tag sweeps leave one U by the deadline and no late retries
     vi.useRealTimers();
   }
 });
+
+test.each([
+  { releaseAt: 2300, visible: 1 },
+  { releaseAt: 2500, visible: 0 },
+])(
+  "G1: rechecks permission to issue a delayed U at $releaseAt ms",
+  async ({ releaseAt, visible }) => {
+    const r = await rig();
+    const { notifier, optionsShown } = notificationRig();
+    const sync = Promise.withResolvers<boolean>();
+    const release = Promise.withResolvers<void>();
+    r.syncClock.mockReturnValueOnce(sync.promise);
+    const worker = r.make(notifier, undefined, undefined, () => Promise.resolve(true));
+    const show = notifier.show;
+    const issued: Promise<void>[] = [];
+    const hold = (...args: Parameters<NotificationCleanup["show"]>) => {
+      const work = release.promise.then(() => show(...args));
+      issued.push(work);
+      return work;
+    };
+    // Every U is delayed in the deadline case. Otherwise a later U succeeds while the first waits.
+    const showRequest = vi.spyOn(notifier, "show").mockImplementationOnce(hold);
+    if (visible === 0) showRequest.mockImplementation(hold);
+
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const work = worker.push(push);
+      await vi.advanceTimersByTimeAsync(releaseAt);
+      expect(optionsShown).toHaveLength(visible);
+      expect(issued.length).toBeGreaterThan(0);
+      release.resolve();
+      sync.reject(new Error("clock unavailable"));
+      await Promise.allSettled(issued);
+      await vi.advanceTimersByTimeAsync(2500 - releaseAt);
+      await work;
+      expect(optionsShown).toHaveLength(visible);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 test.each([false, true])(
   "R2: the budget holds during a slow outcome and replaces the generic by individual close (OS refuses: %s)",

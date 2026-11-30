@@ -38,6 +38,7 @@ interface RequestDetails {
   reason?: NoticeReason;
   temporary?: boolean;
   signal?: AbortSignal | undefined;
+  beforeIssue?: () => void;
 }
 
 interface CloseOptions {
@@ -99,6 +100,8 @@ export function notificationStamp(notification: Displayed) {
 export class NotificationCleanup {
   private sweep: { at: number; timer: ReturnType<typeof setTimeout> } | undefined;
   private readonly turns = new Map<string, Promise<unknown>>();
+  private readonly collecting = new Map<string, Promise<void>>();
+  private commonGeneration = 0;
   private readonly issued = new Map<
     string,
     Map<string, { expires: number; timer: ReturnType<typeof setTimeout> }>
@@ -114,20 +117,16 @@ export class NotificationCleanup {
     private readonly slotAvailable?: (tag: string) => Promise<void>,
   ) {}
 
-  show = (
+  show = async (
     notice: NoticeSpec,
     instance: string = crypto.randomUUID(),
-    {
-      attempt = instance,
-      reason = this.defaultReason(notice),
-      temporary,
-      signal,
-    }: RequestDetails = {},
+    details: RequestDetails = {},
   ): Promise<void> => {
-    if (temporary === true) void this.reserve(instance).catch(() => {});
     const tag = notice.options.tag ?? "";
-    return this.inOrder(tag, () => {
-      signal?.throwIfAborted();
+    const issue = () => {
+      details.signal?.throwIfAborted();
+      details.beforeIssue?.();
+      if (details.temporary === true) void this.reserve(instance).catch(() => {});
       const { title, options } = notice;
       const data: unknown = options.data;
       const display = {
@@ -137,8 +136,8 @@ export class NotificationCleanup {
           ...(typeof data === "object" && data !== null ? data : {}),
           instance,
           shownAt: Date.now(),
-          attempt,
-          reason,
+          attempt: details.attempt ?? instance,
+          reason: details.reason ?? this.defaultReason(notice),
         },
       };
       const pending =
@@ -153,12 +152,16 @@ export class NotificationCleanup {
       });
       this.issued.set(tag, pending);
       try {
+        if (tag === UPDATE_TAG) this.commonGeneration++;
         return { result: this.registration.showNotification(title, display).finally(settled) };
       } catch (error) {
         settled();
         throw error;
       }
-    }).then(({ result }) => result);
+    };
+    // A10: U remains available while cleanup is querying the OS.
+    const { result } = tag === UPDATE_TAG ? issue() : await this.inOrder(tag, issue);
+    await result;
   };
 
   private defaultReason(notice: NoticeSpec): NoticeReason {
@@ -335,11 +338,39 @@ export class NotificationCleanup {
   }
 
   async closeAccount(account: string): Promise<void> {
+    const through = Date.now();
     const displayed = await this.lookup();
+    if (displayed !== null) {
+      await this.closeAccountNotices(account, through, displayed, true);
+      return;
+    }
+    const cache = await this.storage.open(CACHE);
+    await cache.put(
+      `${this.revocationPrefix()}${encodeURIComponent(account)}/${through}`,
+      new Response(null, {
+        headers: { "x-rime-keep-until": String(through + KEEP_JOB_SNAPSHOT_MS) },
+      }),
+    );
+    this.schedule(Date.now() + MINIMUM_AGE_MS);
+  }
+
+  private async closeAccountNotices(
+    account: string,
+    through: number,
+    displayed: readonly Displayed[],
+    includeLegacy: boolean,
+  ): Promise<void> {
     await Promise.all(
       displayed
-        ?.filter(({ tag }) => tag.startsWith(`rime-job:${account}:`))
-        .map((notification) => this.dismiss(notification)) ?? [],
+        .filter(({ tag }) => tag.startsWith(`rime-job:${account}:`))
+        .map(async (notice) => {
+          const stamp = notificationStamp(notice);
+          if (stamp === null) {
+            if (includeLegacy) await this.dismiss(notice);
+          } else if (stamp.shownAt <= through) {
+            await this.collectInstance(notice, stamp.instance);
+          }
+        }),
     );
   }
 
@@ -377,9 +408,11 @@ export class NotificationCleanup {
       // An OS callback can settle after the list is captured. Keep the
       // in-flight IDs from the start of the lookup until we see them in it.
       const pending = new Set(this.issued.get(tag)?.keys());
+      const generation = this.commonGeneration;
       const notifications = await this.lookup(tag);
       signal?.throwIfAborted();
-      if (notifications === null) return false;
+      if (notifications === null || (tag === UPDATE_TAG && generation !== this.commonGeneration))
+        return false;
       const target = notifications.find(
         (notice) => notice.tag === tag && notificationStamp(notice)?.instance === instance,
       );
@@ -422,6 +455,17 @@ export class NotificationCleanup {
     if (removed && resume) await this.slotAvailable(jobTag);
   }
 
+  private collectInstance(notification: Displayed, instance: string): Promise<void> {
+    const key = JSON.stringify([notification.tag, instance]);
+    const existing = this.collecting.get(key);
+    if (existing !== undefined) return existing;
+    const work = this.dismiss(notification).finally(() => {
+      this.collecting.delete(key);
+    });
+    this.collecting.set(key, work);
+    return work;
+  }
+
   async collect(): Promise<void> {
     const exists = await this.storage.has(CACHE);
     if (!exists && !this.scheduleCleanup) return;
@@ -453,7 +497,7 @@ export class NotificationCleanup {
           entry.shownAt + MINIMUM_AGE_MS,
           Number(marker.headers.get("x-rime-close-after")),
         );
-        if (now >= due) await this.dismiss(notification);
+        if (now >= due) await this.collectInstance(notification, entry.instance);
         else this.schedule(due);
       }),
     );
@@ -463,12 +507,26 @@ export class NotificationCleanup {
         const marker = await cache.match(url);
         const expires = Number(marker?.headers.get("x-rime-keep-until"));
         if (expires <= now) await cache.delete(url);
-        else if (!url.startsWith(this.jobKey(""))) {
+        else if (url.startsWith(this.revocationPrefix())) {
+          await this.collectRevocation(cache, url, listed);
+        } else if (!url.startsWith(this.jobKey(""))) {
           const due = expires - KEEP_UNDISPLAYED_MS + MINIMUM_AGE_MS;
           if (due > now) this.schedule(due);
         }
       }),
     );
+  }
+
+  private async collectRevocation(cache: CleanupCache, url: string, listed: readonly Displayed[]) {
+    const [account, cutoff] = url.slice(this.revocationPrefix().length).split("/");
+    const through = Number(cutoff);
+    if (account !== undefined && Number.isFinite(through))
+      await this.closeAccountNotices(decodeURIComponent(account), through, listed, false);
+    await cache.delete(url);
+  }
+
+  private revocationPrefix(): string {
+    return `${this.jobKey("")}revoked/`;
   }
 
   private async lookup(tag?: string): Promise<readonly Displayed[] | null> {

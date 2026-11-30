@@ -1,7 +1,7 @@
 /* oxlint-disable eslint/max-lines -- the notification and rollback fixtures share one Cache and OS */
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { NotificationCleanup } from "./notification-cleanup.ts";
-import { jobNotice, updateNotice } from "./notice.ts";
+import { jobNotice, updateNotice, UPDATE_TAG } from "./notice.ts";
 
 const spec = jobNotice("a".repeat(64), "b".repeat(64), 2000, false);
 const tag = spec.options.tag ?? "";
@@ -380,37 +380,83 @@ it("C8 protects the new notice when the OS settles after capturing the close sna
   expect(env.current()?.data).toMatchObject({ instance: "new" });
 });
 
-it("L2: a slow revocation lookup leaves account cleanup for the next worker", async () => {
+it("G1: issuing U during a shared close lookup invalidates the captured list", async () => {
   const env = fixture(true);
   const worker = env.make();
-  await worker.show(jobNotice("a".repeat(64), "b".repeat(64), 2000, true), "revoked");
-  await worker.show(jobNotice("d".repeat(64), "b".repeat(64), 2000, true), "other-account");
+  await worker.show(updateNotice(), "old-common");
+  await worker.reserve("old-common");
   vi.setSystemTime(32_000);
   const lookup = env.registration.getNotifications.getMockImplementation();
   // oxlint-disable-next-line vitest/no-conditional-in-test -- fixture invariant
   if (lookup === undefined) throw new Error("missing notification rig");
-  env.registration.getNotifications.mockImplementationOnce(async (filter) => {
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  env.registration.getNotifications.mockImplementation(async (filter) => {
     const snapshot = await lookup(filter);
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 300);
-    });
+    // oxlint-disable-next-line vitest/no-conditional-in-test -- pause only the tag-scoped lookup
+    if (filter?.tag === UPDATE_TAG) {
+      started.resolve();
+      await release.promise;
+    }
     return snapshot;
   });
-  const revoke = worker.closeAccount("a".repeat(64));
-  await vi.advanceTimersByTimeAsync(250);
-  await revoke;
+
+  const sweeping = Promise.all(Array.from({ length: 7 }, () => worker.collect()));
+  await started.promise;
+  const observation = { settled: false };
+  const showing = (async () => {
+    await worker.show(updateNotice(), "new-common");
+    observation.settled = true;
+  })();
+  await vi.advanceTimersByTimeAsync(0);
+  const settledBeforeLookup = observation.settled;
+  release.resolve();
+  await Promise.all([sweeping, showing]);
+
+  expect(settledBeforeLookup).toBe(true);
+  expect(
+    env.registration.getNotifications.mock.calls.filter(([filter]) => filter?.tag === UPDATE_TAG),
+  ).toHaveLength(1);
   expect(env.closed).toEqual([]);
-  await vi.advanceTimersByTimeAsync(50);
-  const newNotice = jobNotice("a".repeat(64), "c".repeat(64), 2000, true);
-  await worker.show(newNotice, "registered-again");
-  vi.setSystemTime(64_000);
-
-  const restarted = env.make();
-  await restarted.collect();
-
-  expect(env.closed).toMatchObject([{ instance: "revoked" }]);
-  expect(await restarted.current()).toMatchObject([
-    { data: { instance: "other-account" } },
-    { data: { instance: "registered-again" } },
-  ]);
+  expect(await worker.current(UPDATE_TAG)).toMatchObject([{ data: { instance: "new-common" } }]);
 });
+
+it.each(["timeout", "rejection"] as const)(
+  "L2: a revocation lookup with $0 leaves account cleanup for the next worker",
+  async (failure) => {
+    const env = fixture(true);
+    const worker = env.make();
+    await worker.show(jobNotice("a".repeat(64), "b".repeat(64), 2000, true), "revoked");
+    await worker.show(jobNotice("d".repeat(64), "b".repeat(64), 2000, true), "other-account");
+    vi.setSystemTime(32_000);
+    const lookup = env.registration.getNotifications.getMockImplementation();
+    // oxlint-disable-next-line vitest/no-conditional-in-test -- fixture invariant
+    if (lookup === undefined) throw new Error("missing notification rig");
+    env.registration.getNotifications.mockImplementationOnce(async (filter) => {
+      // oxlint-disable-next-line vitest/no-conditional-in-test -- select the injected lookup failure
+      if (failure === "rejection") throw new Error("lookup unavailable");
+      const snapshot = await lookup(filter);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 300);
+      });
+      return snapshot;
+    });
+    const revoke = worker.closeAccount("a".repeat(64));
+    await vi.advanceTimersByTimeAsync(250);
+    await revoke;
+    expect(env.closed).toEqual([]);
+    await vi.advanceTimersByTimeAsync(50);
+    const newNotice = jobNotice("a".repeat(64), "c".repeat(64), 2000, true);
+    await worker.show(newNotice, "registered-again");
+    vi.setSystemTime(64_000);
+
+    const restarted = env.make();
+    await restarted.collect();
+
+    expect(env.closed).toMatchObject([{ instance: "revoked" }]);
+    expect(await restarted.current()).toMatchObject([
+      { data: { instance: "other-account" } },
+      { data: { instance: "registered-again" } },
+    ]);
+  },
+);

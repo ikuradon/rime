@@ -49,6 +49,7 @@ const PUSH_NOTICE_DEADLINE_MS = 2_500;
 const FALLBACK_QUEUE_MS = 350;
 const COMMON_ATTEMPT_MS = 200;
 const COMMON_ATTEMPTS = 3;
+const commonDisplaySuperseded = new Error("common_display_superseded");
 const PUSH_LOCK_RETRIES = 3;
 const PUSH_LOCK_DELAY_MS = 100;
 const REPLACEMENT_TAG = /^rime-job:([0-9a-f]{64}):([0-9a-f]{64})$/u;
@@ -315,6 +316,10 @@ export class SharedWorker {
         attempt: delivery.instance,
         reason,
         temporary: true,
+        beforeIssue: () => {
+          if (delivery.shown !== undefined || Date.now() >= delivery.until)
+            throw commonDisplaySuperseded;
+        },
       }).then((shown) => {
         if (shown) {
           delivery.shown ??= "quiet";
@@ -1166,6 +1171,7 @@ export class SharedWorker {
       await this.options.notifier.show(spec, instance, details);
       return true;
     } catch (error) {
+      if (error === commonDisplaySuperseded) return false;
       this.options.diagnostic?.("notification-failed", job, {
         attempt: details.attempt ?? instance,
       });
