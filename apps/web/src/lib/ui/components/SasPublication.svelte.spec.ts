@@ -6,15 +6,7 @@ import { ApiFailure } from "../../api/index.ts";
 import { freshFactory, tab } from "../../storage/test-support.ts";
 import type { recordSasPublishing } from "../../storage/index.ts";
 import type { SasUi } from "../sas-flow.ts";
-import {
-  attemptOverrides,
-  key,
-  never,
-  puts,
-  runRecipient,
-  shortRequestTimeout,
-  shown,
-} from "./session-support.ts";
+import { attemptOverrides, key, puts, runRecipient, shown } from "./session-support.ts";
 import SasSession from "./SasSession.svelte";
 
 const recordPublishing = vi.hoisted(() => vi.fn<typeof recordSasPublishing>());
@@ -71,18 +63,32 @@ test.each([
   10_000,
 );
 
-/** The create is accepted; every later request goes unanswered. */
-function createdThenSilent(input: RequestInfo | URL, options?: RequestInit): Promise<Response> {
-  if (options?.method === "PUT") return Promise.resolve(new Response(null, { status: 204 }));
-  return never(input, options);
+/** Expire the request after it reaches the relay fixture. A real timer can fire during
+ * the asynchronous registration checks before fetch, especially under load. */
+function timeoutTransport(method: "PUT" | "GET") {
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  let request: AbortController | undefined;
+  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+    if (ms !== 8000) return timeout(ms);
+    request = new AbortController();
+    return request.signal;
+  });
+  return vi.fn<typeof fetch>().mockImplementation((_input, options) => {
+    if (options?.method !== method) return Promise.resolve(new Response(null, { status: 204 }));
+    const pending = request;
+    if (pending === undefined) throw new Error("missing SAS request timeout");
+    queueMicrotask(() => {
+      pending.abort(new DOMException("fixture request timed out", "TimeoutError"));
+    });
+    return Promise.withResolvers<Response>().promise;
+  });
 }
 
 test("a sent create that times out says its result is unconfirmed (N1)", async () => {
-  shortRequestTimeout();
-  const transport = vi.fn<typeof fetch>().mockImplementation(never);
+  const transport = timeoutTransport("PUT");
   const text = await shown(transport);
   expect(recordPublishing).toHaveBeenCalledTimes(1);
-  expect(puts(transport)).toBe(1);
+  expect(transport.mock.calls.map(([, options]) => options?.method)).toEqual(["PUT"]);
   expect(text).toContain("確認できませんでした");
   expect(text).toContain("QR の招待コード");
   expect(text).not.toMatch(/準備を終えられません|中継に受け付けられません|途中の値が合いません/u);
@@ -122,11 +128,9 @@ test("a signing failure sends nothing and says this device could not prepare (N2
 }, 10_000);
 
 test("a read that times out after the create does not claim a mismatch", async () => {
-  shortRequestTimeout();
-  const transport = vi.fn<typeof fetch>().mockImplementation(createdThenSilent);
+  const transport = timeoutTransport("GET");
   const text = await shown(transport);
-  expect(puts(transport)).toBe(1);
-  expect(transport.mock.calls.some(([, options]) => options?.method === "GET")).toBe(true);
+  expect(transport.mock.calls.map(([, options]) => options?.method)).toEqual(["PUT", "GET"]);
   expect(text).toContain("確認できませんでした");
   expect(text).not.toMatch(/途中の値が合いません|中継に受け付けられません|準備を終えられません/u);
 }, 10_000);

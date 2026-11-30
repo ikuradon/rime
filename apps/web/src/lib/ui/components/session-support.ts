@@ -92,20 +92,6 @@ export async function runRecipient(
   }
 }
 
-/** Shortens the comparison's 8-second request limit so a request without an answer times out. */
-export function shortRequestTimeout(): void {
-  const timeout = AbortSignal.timeout.bind(AbortSignal);
-  vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(ms === 8000 ? 30 : ms));
-}
-
-export function never(_input: RequestInfo | URL, options?: RequestInit): Promise<Response> {
-  return new Promise((_resolve, fail) => {
-    options?.signal?.addEventListener("abort", () => {
-      fail(new DOMException("fixture aborted", "AbortError"));
-    });
-  });
-}
-
 export async function shown(transport: typeof fetch, options: RunOptions = {}) {
   const db = tab(freshFactory());
   const close = vi.fn<() => void>();
