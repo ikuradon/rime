@@ -27,6 +27,7 @@
     NEWER_COPY,
     NOT_RECORDED,
     RESIDUE,
+    SAVE_UNKNOWN,
     savedNote,
     STOPPED,
     STORAGE_UNREADABLE,
@@ -347,8 +348,14 @@
     const detail = failureDetail(failure, entry.residue);
     // 保存の状況の注意は、写しが保存にあると確かめるか、結果を言い切るまで残す（保存を読めないままの再試行
     // ＝ storage_failed などでは、まだ分からない）。
+    // 取り消しが未確認の段階へ進んでも残す。段階が変わって写しの保存を確かめ直していないので、保存不明の文にする。
     const savedNow = failure instanceof ProvisionalUnknown && failure.saved === true;
-    const note = detail.note ?? (SAVED_PHASES.has(phase) && !savedNow ? previous : undefined);
+    const kept = SAVED_PHASES.has(phase) && !savedNow ? previous : undefined;
+    const toCancel =
+      (phase === "cancelling" || phase === "expired") &&
+      entry.phase !== "cancelling" &&
+      entry.phase !== "expired";
+    const note = detail.note ?? (kept !== undefined && toCancel ? SAVE_UNKNOWN : kept);
     return {
       ...rest,
       ...(op === undefined ? {} : { op }),
@@ -682,7 +689,7 @@
         {#if entry?.residue === true && phase !== "stopped" && phase !== "reapproved"}
           <p class="warning" role="alert" data-testid="residue">{RESIDUE}</p>
         {/if}
-        {#if entry?.note !== undefined && (phase === "paused" || phase === "unconfirmed")}
+        {#if entry?.note !== undefined && phase !== undefined && SAVED_PHASES.has(phase)}
           <p class="warning" role="status" data-testid="unsaved">{entry.note}</p>
         {/if}
         {#if phase === "paused" || phase === "unconfirmed"}
@@ -726,7 +733,9 @@
         {:else if phase === "cancelling" || phase === "expired"}
           <p class="warning" role="status">
             {short(client)}
-            {cancelText(entry.reason ?? (phase === "expired" ? "expired" : "conflict"))}
+            {cancelText(
+              entry.reason ?? (phase === "expired" ? "expired" : "conflict"),
+            )}{entry.note ?? ""}
           </p>
           <div class="actions">
             <button type="button" disabled={busy} onclick={resumeReapproval}>
