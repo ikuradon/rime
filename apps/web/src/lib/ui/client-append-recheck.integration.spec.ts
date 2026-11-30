@@ -12,10 +12,19 @@ import { decide, type Nip46Request } from "../policy/index.ts";
 import { sharedProposal } from "../signer/shared-proposal.ts";
 import type { LogDecision, PermissionLog } from "../sync/index.ts";
 import { snapshotOf } from "./client-settings.ts";
-import { NarrowedOnly, revokeRange, revokeScope, saveGrant } from "./client-permissions.ts";
+import {
+  NarrowedOnly,
+  revokeRange,
+  revokeScope,
+  saveGrant,
+  setSignKind,
+  SingleUnsettled,
+} from "./client-permissions.ts";
 import type { PendingApproval } from "./client-pending.ts";
 import {
+  ApprovalStopped,
   approveClient,
+  CancelPending,
   continueApproval,
   listClients,
   loadPending,
@@ -697,7 +706,7 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
-  "t229 closed page (API 2): another tab's old provisional copy resumes an unresolved X after the page closed; only the kept range is granted, once",
+  "t229 closed page (API 2): the page closed while its provisional record had not reached the server; another tab's old provisional copy writes X once, and only the kept range is granted, once",
   async () => {
     const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
     try {
@@ -720,6 +729,85 @@ test.skipIf(!available)(
       expect(await pendingApprovals(settings)).toEqual([]);
       expect(await decision(settings, client, sign(6))).toBe("allow");
       expect(await decision(settings, client, sign(45_000))).toBe("ask");
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+// ───── PR-3: 単段の操作（kind の ON）で、保存を書けないときのメモリの写し ─────
+
+test.skipIf(!available)(
+  "PR-3 single-step lost copy (API 2): a kind ON refused with a conflict whose cancel and copy cannot be written keeps a memory cancel copy known as unsaved; it stops from that copy and grants nothing",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      const row = await rowOf(settings, client);
+      expect(await decision(settings, client, sign(6))).not.toBe("allow");
+      const pending = unwritableStorage();
+      const broken = ambiguousAppend({ ...settings, pending }, "cancel_session", "down");
+      const { tab, starts } = countingStarts(broken.settings, server, () =>
+        rejection("conflict", 409),
+      );
+      const failure = await setSignKind(tab, row, 6, true).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(CancelPending);
+      // main: saved は分からない（undefined）まま。画面は「一覧を更新する」で取り消しを続けると言うが、続かない。
+      expect(failure).toMatchObject({ saved: false, residue: false, op: { stage: "cancel" } });
+      const memory = (failure as CancelPending).op;
+      expect(starts).toHaveLength(1);
+      expect(storage.size).toBe(0);
+      expect(await pendingApprovals(settings)).toEqual([memory.operationId]);
+      // 保存からの再開は、この操作を知らない（続けられるのは、このページのメモリの写しだけ）。
+      await expect(resumeApprovals(broken.settings)).resolves.toBe(0);
+      expect(await pendingApprovals(settings)).toEqual([memory.operationId]);
+      // 取り消しが届くようになったら、メモリの写しで取り消しを確かめて止まる（R1(a)）。
+      broken.up();
+      await expect(continueApproval(broken.settings, memory)).rejects.toBeInstanceOf(
+        ApprovalStopped,
+      );
+      expect(await pendingApprovals(settings)).toEqual([]);
+      expect(await decision(settings, client, sign(6))).not.toBe("allow");
+      expect(starts).toHaveLength(1);
+    } finally {
+      await server.close();
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!available)(
+  "PR-3 single-step lost copy (API 2): a kind ON whose start never reaches the server with an unwritable storage is held as a memory copy and continued once; only that kind is granted, once",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const { settings, client } = await connected(server, 2);
+      const row = await rowOf(settings, client);
+      const pending = unwritableStorage();
+      let offline = true;
+      const tab = withTransport({ ...settings, pending }, server, (input, options) =>
+        offline && isStart(input, options)
+          ? Promise.reject(new TypeError("fetch failed"))
+          : Promise.resolve(null),
+      );
+      const failure = await setSignKind(tab, row, 6, true).catch((error: unknown) => error);
+      // main: ApiFailure（network）のまま。手元の操作は画面に渡らず、X はログに未解決で残る。
+      expect(failure).toBeInstanceOf(SingleUnsettled);
+      expect(failure).toMatchObject({ client, saved: false, op: { stage: "http" } });
+      const memory = (failure as InstanceType<typeof SingleUnsettled>).op;
+      expect(storage.size).toBe(0);
+      expect(await pendingApprovals(settings)).toEqual([memory.operationId]);
+      offline = false;
+      const { tab: again, starts } = countingStarts({ ...settings, pending }, server);
+      await continueApproval(again, memory);
+      // 同じメモリの写しで二度続けても、開始の要求と付与は一度だけ。
+      await continueApproval(again, memory);
+      expect(starts).toHaveLength(1);
+      expect(await pendingApprovals(settings)).toEqual([]);
+      expect(await grantedAt(settings, client, required(memory.provisionalSeq, "P"))).toBe(true);
+      expect(await decision(settings, client, sign(6))).toBe("allow");
+      expect(await decision(settings, client, sign(7))).not.toBe("allow");
     } finally {
       await server.close();
     }

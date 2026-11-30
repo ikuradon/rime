@@ -30,12 +30,22 @@ const mocks = vi.hoisted(() => ({
   savedNarrowings: vi.fn<(s: unknown) => PendingApproval[]>(),
   newerOperations: vi.fn<(s: unknown) => string[]>(() => []),
   continueApproval: vi.fn<(s: unknown, op: PendingApproval) => Promise<unknown>>(),
+  copySaved: vi.fn<(s: unknown, op: PendingApproval) => boolean | undefined>(() => false),
+  discardUnverifiable: vi.fn<(s: unknown, op: PendingApproval) => Promise<boolean>>(),
   resumeLogouts: vi.fn<() => Promise<LogoutResumeResult[]>>(),
   logoutClient: vi.fn<(s: unknown, row: unknown) => Promise<void>>(),
   restrictClient: vi.fn<(s: unknown, c: string, e: string, g: number) => Promise<void>>(),
   approveClient:
     vi.fn<
-      (s: unknown, c: string, k: string, p: { methods: string[] }, g: number) => Promise<void>
+      (
+        s: unknown,
+        c: string,
+        k: string,
+        p: { methods: string[] },
+        g: number,
+        shown?: unknown,
+        recorded?: (op: PendingApproval) => void,
+      ) => Promise<void>
     >(),
   setSignKind: vi.fn<(s: unknown, row: unknown, kind: number, on: boolean) => Promise<void>>(),
   revokeScope: vi.fn<(s: unknown, c: string, scope: unknown) => Promise<void>>(),
@@ -109,6 +119,8 @@ beforeEach(() => {
   mocks.listClients.mockResolvedValue([row(false)]);
   mocks.newerOperations.mockReturnValue([]);
   mocks.continueApproval.mockResolvedValue(null);
+  mocks.copySaved.mockReturnValue(false);
+  mocks.discardUnverifiable.mockResolvedValue(false);
   saved("none");
   mocks.saveGrant.mockResolvedValue("widened");
   mocks.revokeRange.mockResolvedValue("reapproved");
@@ -477,12 +489,15 @@ test("shared (API 2): unblocking chooses a template card and grants its expansio
   await user.click(screen.getByRole("radio", { name: /^基本/u }));
   await user.click(screen.getByRole("button", { name: "解除して承認する" }));
   await waitFor(() => {
+    // 単段の操作は、仮記録を書いた手元の操作を受け取る（保存を書けなくても、このページで続けられる。PR-3）。
     expect(mocks.approveClient).toHaveBeenCalledWith(
       expect.anything(),
       client,
       "unblock",
       expandTemplate("basic", null),
       { generation: 3, basis: 1_799_999_940 },
+      undefined,
+      expect.any(Function),
     );
   });
 });
@@ -1091,6 +1106,8 @@ test("L73: a pause verified before another tab's ON is not stated as the current
 // ───── I3b-2t PR-1（設計 5.1.1）: 「止まった」は R1 の証拠があるときだけ。それ以外は未確認と、続ける手段 ─────
 
 const cancelCopy: PendingApproval = { ...mine, stage: "cancel", cancelReason: "conflict" };
+/** 保存に写しがあると確かめたときだけの文（一覧の更新で続ける、L73）。 */
+const SAVED_TEXT = "この端末に保存したので、ページを閉じても「一覧を更新する」で続けられます。";
 
 /** 失敗の種類のとおりの分類（`reapprovalOutcome` の、失敗を渡したときの規則）。 */
 function outcomeOf(cause: unknown): ClientReapproval.ReapprovalState {
@@ -1224,15 +1241,29 @@ test("single-step approvals: a cancel not yet confirmed, an unverified outcome a
     await user.click(await screen.findByRole("button", { name: "ブロックを解除する" }));
     await user.click(screen.getByRole("button", { name: "解除して承認する" }));
   };
-  mocks.approveClient.mockRejectedValueOnce(
-    new CancelPending({ ...cancelCopy, kind: "unblock" }, "conflict", false),
+  // 保存に cancel の写しがあると確かめた取り消し（PR-3: 操作に結び付けた通知で言い、一覧の更新で続けると言う）。
+  const savedCancel = new CancelPending(
+    { ...cancelCopy, kind: "unblock" },
+    "conflict",
+    false,
+    undefined,
+    true,
+  );
+  mocks.approveClient.mockRejectedValueOnce(savedCancel);
+  mocks.continueApproval.mockRejectedValue(savedCancel);
+  mocks.reapprovalOutcome.mockImplementation((_settings, _op, cause) =>
+    Promise.resolve(outcomeOf(cause)),
   );
   await unblock();
-  expect(
-    await screen.findByText(
-      /この開始の要求は受け付けられませんでした。取り消しが確定したか、まだ確認できていません。「一覧を更新する」で取り消しを続けます。/u,
-    ),
-  ).toBeTruthy();
+  const notice = await screen.findByTestId("earlier-narrowing");
+  await waitFor(() => {
+    expect(notice.dataset["phase"]).toBe("cancelling");
+  });
+  expect(notice.textContent).toContain(
+    "この開始の要求は受け付けられませんでした。取り消しが確定したか、まだ確認できていません。",
+  );
+  expect(notice.textContent).toContain(SAVED_TEXT);
+  expect(within(notice).getByRole("button", { name: "取り消しを続ける" })).toBeTruthy();
   expect(screen.queryByText(/止まりました/u)).toBeNull();
   mocks.approveClient.mockRejectedValueOnce(new ApprovalUnconfirmed("op"));
   await unblock();
@@ -1378,14 +1409,25 @@ test("PR-2: a single-step approval whose provisional record is still unknown say
   };
   mocks.listClients.mockResolvedValue([row(true)]);
   mocks.approveClient.mockRejectedValueOnce(new ProvisionalUnknown(provisional, true));
+  // 操作のあとの自動の再開でも、まだ分からない（写しは保存にある）。
+  mocks.continueApproval.mockImplementation((_settings, op) =>
+    Promise.reject(new ProvisionalUnknown(op, true)),
+  );
+  mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
   render(Page);
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "ブロックを解除する" }));
   await user.click(screen.getByRole("button", { name: "解除して承認する" }));
-  const alert = await screen.findByRole("alert");
-  expect(alert.textContent).toContain("この操作は、まだ確定していません");
-  expect(alert.textContent).toContain("「一覧を更新する」で続けます。");
-  expect(alert.textContent).not.toMatch(/止まりました|付与されません|承認していません/u);
+  // PR-3: 単段の操作も、操作に結び付けた通知で言う（全体の通知に重ねない）。保存を確かめたので、一覧の更新で続くと言う。
+  const notice = await screen.findByTestId("earlier-narrowing");
+  await waitFor(() => {
+    expect(notice.textContent).toContain(SAVED_TEXT);
+  });
+  expect(notice.textContent).toContain("この操作は、まだ確定していません");
+  expect(notice.textContent).not.toMatch(/止まりました|付与されません|承認していません/u);
+  expect(notice.textContent).not.toMatch(/ページを閉じると続けられない/u);
+  expect(within(notice).getByRole("button", { name: "この操作を続ける" })).toBeTruthy();
+  expect(document.querySelector("p.error")).toBeNull();
 });
 
 test("PR-2 R5: the next narrowing of the same app keeps the earlier operation's unsaved cancel copy and goes on cancelling it", async () => {
@@ -1735,4 +1777,271 @@ test("t229-3-2: a two-step unsaved provisional re-approval that moves on to an u
     within(screen.getByTestId("narrowing")).getByRole("button", { name: "取り消しを続ける" }),
   ).toBeTruthy();
   expect(narrowingText()).toMatch(CLOSE_WARNING);
+});
+
+// ───── PR-3（I3b-2t）: 単段の操作の画面の文とメモリの写し（設計 5.1.1 の 3.、L73） ─────
+
+const { SingleUnsettled } = await vi.importActual<typeof ClientPermissions>(
+  "../../lib/ui/client-permissions.ts",
+);
+// 単段の操作（block の解除）の手元の写し。2 段の縮小の narrowedAt を持たない。
+const single: PendingApproval = {
+  ...mine,
+  kind: "unblock",
+  permissions: { methods: [], kinds: [] },
+  operationId: "single",
+};
+const { shown: _narrowing, ...singleBase } = single;
+const singleCancel: PendingApproval = { ...singleBase, stage: "cancel", cancelReason: "conflict" };
+const singleHttp: PendingApproval = { ...singleBase, stage: "http" };
+const singleProvisional: PendingApproval = {
+  ...singleBase,
+  stage: "provisional",
+  sentHead: { seq: 42, hash: "00".repeat(32) },
+};
+const LIST_RESUME = /「一覧を更新する」で(?:取り消しを)?続け/u;
+
+async function unblockOnce(user: ReturnType<typeof userEvent.setup>): Promise<void> {
+  await user.click(await screen.findByRole("button", { name: "ブロックを解除する" }));
+  await user.click(screen.getByRole("button", { name: "解除して承認する" }));
+}
+
+test.each([
+  [false, "この端末に保存できなかったため、ページを閉じると続けられません。"],
+  [undefined, "この端末の保存を確かめられないため、ページを閉じると続けられないことがあります。"],
+] as const)(
+  "PR-3 (PR-1 gate low 3, PR-2 gate low 1): a single-step cancel whose copy is not known to be saved (saved: %s) is never told to continue from the list; its own notice says so and goes on cancelling from the memory copy",
+  async (stored, text) => {
+    mocks.continueApproval.mockReset();
+    mocks.listClients.mockResolvedValue([row(true)]);
+    // conflict のあと、取り消しの追記は確かめられず、cancel の写しも保存に書けない（または保存を読めない）。
+    mocks.approveClient.mockRejectedValueOnce(
+      new CancelPending(singleCancel, "conflict", false, undefined, stored),
+    );
+    mocks.continueApproval.mockImplementation((_settings, op) =>
+      Promise.reject(new CancelPending(op, "conflict", false, undefined, stored)),
+    );
+    mocks.reapprovalOutcome.mockImplementation((_settings, _op, cause) =>
+      Promise.resolve(outcomeOf(cause)),
+    );
+    render(Page);
+    const user = userEvent.setup();
+    await unblockOnce(user);
+    const notice = await screen.findByTestId("earlier-narrowing");
+    await waitFor(() => {
+      expect(notice.dataset["phase"]).toBe("cancelling");
+    });
+    expect(notice.textContent).toContain(
+      "この開始の要求は受け付けられませんでした。取り消しが確定したか、まだ確認できていません。",
+    );
+    expect(notice.textContent).toContain(text);
+    // 保存を確かめていないので、一覧の更新で続くとは、どこにも言わない（再開は保存しか読まない）。
+    expect(document.body.textContent).not.toMatch(LIST_RESUME);
+    expect(document.body.textContent).not.toMatch(/止まりました|付与されません/u);
+    expect(document.querySelector("p.error")).toBeNull();
+    // 今続ける手段: このページのメモリの cancel の写しで取り消しを続け、R1 を確かめてから止まったと言う。
+    mocks.continueApproval.mockClear();
+    mocks.continueApproval.mockRejectedValueOnce(new ApprovalStopped(singleCancel.operationId));
+    await user.click(within(notice).getByRole("button", { name: "取り消しを続ける" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("stopped");
+    });
+    expect(mocks.continueApproval).toHaveBeenCalledWith(expect.anything(), singleCancel);
+    expect(screen.getByTestId("earlier-narrowing").textContent).toContain(
+      "この操作は止まりました（この操作で許可は付与されません）",
+    );
+    expect(screen.getByTestId("earlier-narrowing").textContent).not.toMatch(
+      /ページを閉じると続けられない/u,
+    );
+  },
+);
+
+test("PR-3: a single-step approval that fails after its provisional record with a copy held only in memory gets its own notice and is continued from that copy", async () => {
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([row(true)]);
+  // 仮記録は書いた（手元の操作を受け取る）。開始の要求の結果が分からず、写しは保存に書けなかった。
+  mocks.approveClient.mockImplementationOnce((...args) => {
+    args[6]?.(singleHttp);
+    return Promise.reject(new ApiFailure("network"));
+  });
+  mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
+  mocks.copySaved.mockReturnValue(false);
+  // 操作のあとの自動の再開でも、まだ届かない。
+  mocks.continueApproval.mockRejectedValueOnce(new ApiFailure("network"));
+  render(Page);
+  const user = userEvent.setup();
+  await unblockOnce(user);
+  const notice = await screen.findByTestId("earlier-narrowing");
+  await waitFor(() => {
+    expect(notice.dataset["phase"]).toBe("unconfirmed");
+  });
+  expect(notice.textContent).toContain("この操作は、まだ確定していません");
+  expect(notice.textContent).toContain(UNSAVED_TEXT);
+  expect(document.body.textContent).not.toMatch(LIST_RESUME);
+  // 自動の再開も、保存ではなくメモリの写しで続けた。
+  expect(mocks.continueApproval).toHaveBeenCalledWith(expect.anything(), singleHttp);
+  // 「この操作を続ける」: メモリの写しで続けて確定した。
+  mocks.continueApproval.mockResolvedValueOnce(null);
+  await user.click(within(notice).getByRole("button", { name: "この操作を続ける" }));
+  await waitFor(() => {
+    expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("reapproved");
+  });
+  expect(mocks.continueApproval).toHaveBeenLastCalledWith(expect.anything(), singleHttp);
+  expect(screen.getByTestId("earlier-narrowing").textContent).toContain("この操作は確定しました");
+  expect(screen.queryByText(new RegExp(UNSAVED_TEXT, "u"))).toBeNull();
+});
+
+test("PR-3: a kind ON (API 2) held after its provisional record is told by its own notice, and a saved copy says it continues from the list", async () => {
+  protocol.value = 2;
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([sharedRow]);
+  const on: PendingApproval = { ...singleHttp, kind: "reauthorize" };
+  mocks.setSignKind.mockRejectedValueOnce(
+    new SingleUnsettled(new ApiFailure("network"), client, "paused", on, true),
+  );
+  mocks.continueApproval.mockRejectedValue(new ApiFailure("network"));
+  mocks.reapprovalOutcome.mockResolvedValue("paused");
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(screen.getByRole("switch", { name: /kind 6 /u }));
+  const notice = await screen.findByTestId("earlier-narrowing");
+  await waitFor(() => {
+    expect(notice.dataset["phase"]).toBe("paused");
+  });
+  expect(notice.textContent).toContain("この操作は、まだ確定していません");
+  expect(notice.textContent).toContain(SAVED_TEXT);
+  expect(notice.textContent).not.toMatch(/ページを閉じると続けられない/u);
+  expect(within(notice).getByRole("button", { name: "この操作を続ける" })).toBeTruthy();
+  expect(document.querySelector("p.error")).toBeNull();
+});
+
+test.each([
+  [
+    "provisional",
+    () => new ProvisionalUnknown(singleProvisional, undefined),
+    "unconfirmed",
+    "この操作を続ける",
+    SAVE_UNKNOWN_TEXT,
+  ],
+  [
+    "cancel",
+    () => new CancelPending(singleCancel, "conflict", false, undefined, false),
+    "cancelling",
+    "取り消しを続ける",
+    UNSAVED_TEXT,
+  ],
+] as const)(
+  "PR-3 (t226 uncertainty): a saved single-step %s copy whose resume cannot verify the storage gets its own notice with a way to continue now, not only a page-wide note",
+  async (_stage, failure, state, button, text) => {
+    mocks.continueApproval.mockReset();
+    mocks.listClients.mockResolvedValue([row(true)]);
+    const cause = failure();
+    mocks.resumeApprovals.mockImplementation((_settings, settled) => {
+      settled?.(cause.op, cause);
+      return Promise.reject(cause);
+    });
+    mocks.continueApproval.mockRejectedValue(cause);
+    mocks.reapprovalOutcome.mockImplementation((_settings, _op, reason) =>
+      Promise.resolve(reason instanceof CancelPending ? "cancelling" : "unconfirmed"),
+    );
+    render(Page);
+    const notice = await screen.findByTestId("earlier-narrowing");
+    await waitFor(() => {
+      expect(notice.dataset["phase"]).toBe(state);
+    });
+    expect(notice.textContent).toContain(text);
+    expect(within(notice).getByRole("button", { name: button })).toBeTruthy();
+    expect(screen.queryByText(/中断していた承認を完了できませんでした/u)).toBeNull();
+    expect(document.body.textContent).not.toMatch(LIST_RESUME);
+  },
+);
+
+test("PR-3: a two-step cancel copy that could not be saved says closing the page loses it, under the notice's own button", async () => {
+  protocol.value = 2;
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([wideRow]);
+  const failure = new CancelPending(cancelCopy, "conflict", false, undefined, false);
+  mocks.revokeRange.mockRejectedValueOnce(
+    new NarrowedOnly(failure, client, narrowedAt, "cancelling", cancelCopy),
+  );
+  mocks.continueApproval.mockRejectedValue(failure);
+  mocks.reapprovalOutcome.mockImplementation((_settings, _op, cause) =>
+    Promise.resolve(outcomeOf(cause)),
+  );
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  await waitFor(() => {
+    expect(phase()).toBe("cancelling");
+  });
+  const note = await screen.findByTestId("unsaved");
+  expect(note.textContent).toContain(UNSAVED_TEXT);
+  expect(missingButtons(note.textContent, screen.getByTestId("narrowing"))).toEqual([]);
+  expect(
+    within(screen.getByTestId("narrowing")).getByRole("button", { name: "取り消しを続ける" }),
+  ).toBeTruthy();
+});
+
+test("PR-3 (PR-2 nit): a copy of a newer version is said to be saved by the newer page, not started there", async () => {
+  mocks.newerOperations.mockReturnValue(["op"]);
+  render(Page);
+  const text = (await screen.findByTestId("newer-copies")).textContent;
+  expect(text).toContain("新しい版のページが保存した操作です");
+  expect(text).not.toContain("始めた");
+  expect(text).toContain("新しい版のページで続けてください");
+});
+
+test("PR-3: a provisional copy whose strict successor this device cannot read is cleaned up only when the user asks; the permissions are not changed", async () => {
+  mocks.continueApproval.mockReset();
+  mocks.listClients.mockResolvedValue([row(true)]);
+  // 仮記録の追記の結果が分からない。head は sentHead より先にあるが、厳密な後続を、この端末のログで読めない。
+  const stuck = new ProvisionalUnknown(singleProvisional, true, undefined, true);
+  mocks.approveClient.mockRejectedValueOnce(stuck);
+  mocks.continueApproval.mockRejectedValue(stuck);
+  mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
+  render(Page);
+  const user = userEvent.setup();
+  await unblockOnce(user);
+  const notice = await screen.findByTestId("earlier-narrowing");
+  await waitFor(() => {
+    expect(within(notice).getByRole("button", { name: "この記録を片付ける" })).toBeTruthy();
+  });
+  expect(notice.textContent).toContain("片付けても、許可は変わりません");
+  // 照合がまだ片付けを許さない（後続を読めるようになった、など）: 写しは残し、同じ通知のまま。
+  mocks.discardUnverifiable.mockResolvedValueOnce(false);
+  await user.click(within(notice).getByRole("button", { name: "この記録を片付ける" }));
+  await waitFor(() => {
+    expect(mocks.discardUnverifiable).toHaveBeenCalledWith(expect.anything(), singleProvisional);
+  });
+  expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("unconfirmed");
+  // 片付けた: 結果は確かめられない、とだけ言う（止まった・確定したとは言わない）。
+  mocks.discardUnverifiable.mockResolvedValueOnce(true);
+  await user.click(
+    within(screen.getByTestId("earlier-narrowing")).getByRole("button", {
+      name: "この記録を片付ける",
+    }),
+  );
+  await waitFor(() => {
+    expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("unknown");
+  });
+  expect(screen.getByTestId("earlier-narrowing").textContent).toContain(
+    "この操作の結果を確かめられません。今の許可は一覧で確かめてください。",
+  );
+  expect(screen.getByTestId("earlier-narrowing").textContent).not.toMatch(
+    /止まりました|確定しました/u,
+  );
+  expect(screen.queryByRole("button", { name: "この記録を片付ける" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "この操作を続ける" })).toBeNull();
+  // 片付けの対象でない（後続をまだ読めないだけの）写しには、片付けを出さない。
+  cleanup();
+  mocks.approveClient.mockRejectedValueOnce(new ProvisionalUnknown(singleProvisional, true));
+  mocks.continueApproval.mockRejectedValue(new ProvisionalUnknown(singleProvisional, true));
+  render(Page);
+  await unblockOnce(user);
+  const plain = await screen.findByTestId("earlier-narrowing");
+  await waitFor(() => {
+    expect(within(plain).getByRole("button", { name: "この操作を続ける" })).toBeTruthy();
+  });
+  expect(within(plain).queryByRole("button", { name: "この記録を片付ける" })).toBeNull();
 });

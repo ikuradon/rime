@@ -10,7 +10,7 @@ import type {
   PermissionSnapshot,
 } from "../sync/index.ts";
 import { continueApproval } from "./client-approval.ts";
-import { narrowTo } from "./client-permissions.ts";
+import { narrowTo, setSignKind, SingleUnsettled, unblockClient } from "./client-permissions.ts";
 import {
   loadPending,
   newerOperations,
@@ -730,4 +730,112 @@ test("t221-2: while the storage cannot be read, http and confirm copies are not 
   const cancel = await copyOf(log, { stage: "cancel", cancelReason: "conflict" });
   await expect(continueApproval(settings, cancel)).rejects.toBeInstanceOf(ApprovalStopped);
   expect(log.written.at(-1)).toEqual({ kind: "cancel_session", operationId: cancel.operationId });
+});
+
+// ───── PR-3（I3b-2t）: 単段の操作の写しが保存にあるか、メモリにしかないか ─────
+
+/** 書き込みだけが失敗する保存（`cancel` を含む値だけ失敗させることもできる）。 */
+function unwritable(only?: string): NonNullable<ClientSettings["pending"]> {
+  const base = localStorage;
+  return {
+    getItem: (name) => base.getItem(name),
+    key: (index) => base.key(index),
+    get length() {
+      return base.length;
+    },
+    setItem(name, value) {
+      if (only === undefined || value.includes(only)) throw new Error("quota");
+      base.setItem(name, value);
+    },
+    removeItem: (name) => {
+      base.removeItem(name);
+    },
+  };
+}
+
+test("PR-3: an unconfirmed cancel says whether its cancel copy is in the storage (saved), is not (unsaved), or cannot be told", async () => {
+  // 保存に cancel の写しを書けた: 一覧の更新（保存からの再開）で取り消しを続けられる。
+  const log = new FakeLog();
+  log.refuse = "cancel_session";
+  const { api } = fakeApi([error("conflict", 409), error("conflict", 409)]);
+  const settings = settingsWith(log, api);
+  const op = await copyOf(log);
+  writeCopy(settings, op);
+  const saved = await continueApproval(settings, op).catch((cause: unknown) => cause);
+  expect(saved).toBeInstanceOf(CancelPending);
+  expect(saved).toMatchObject({ residue: false, saved: true, op: { stage: "cancel" } });
+  // cancel の写しを書けず、古い写しは消せた: 保存には無い（このページのメモリの写しだけ）。
+  const lost = settingsWith(log, api, { pending: unwritable('"stage":"cancel"') });
+  const second = await copyOf(log);
+  writeCopy(lost, second);
+  const unsaved = await continueApproval(lost, second).catch((cause: unknown) => cause);
+  expect(unsaved).toMatchObject({ residue: false, saved: false, op: { stage: "cancel" } });
+  expect(loadPending(lost).map((copy) => copy.operationId)).not.toContain(second.operationId);
+  // 保存を読めない（t221-3 と同じ）: 分からない。
+  const unreadable = {
+    getItem: gone,
+    key: gone,
+    setItem: gone,
+    removeItem: gone,
+    get length(): number {
+      return gone();
+    },
+  };
+  const third = await copyOf(log, { stage: "cancel", cancelReason: "conflict" });
+  const unknown = await continueApproval(
+    settingsWith(log, api, { pending: unreadable }),
+    third,
+  ).catch((cause: unknown) => cause);
+  expect(unknown).toMatchObject({ residue: true, op: { stage: "cancel" } });
+  // oxlint-disable-next-line unicorn/no-useless-undefined -- 保存の状況が分からないことを、値 undefined で見る
+  expect(unknown).toHaveProperty("saved", undefined);
+});
+
+test("PR-3: a single-step unblock whose start reply never arrives and whose copy cannot be saved returns the memory copy; continuing it grants once", async () => {
+  const log = new FakeLog();
+  const network = () => new TypeError("fetch failed");
+  const { api, starts } = fakeApi([network, network, network]);
+  const settings = settingsWith(log, api, { pending: unwritable() });
+  const failure = await unblockClient(settings, CLIENT, permissions, {
+    generation: 1,
+    basis: NOW - 60,
+  }).catch((cause: unknown) => cause);
+  // main: 手元の操作は画面に渡らず（ApiFailure のまま）、X はログに未解決で残る。
+  expect(failure).toBeInstanceOf(SingleUnsettled);
+  expect(failure).toMatchObject({ client: CLIENT, saved: false, op: { stage: "http" } });
+  const held = (failure as InstanceType<typeof SingleUnsettled>).op;
+  expect(loadPending(settings)).toEqual([]);
+  expect(log.pending.has(held.operationId)).toBe(true);
+  expect(starts).toHaveLength(3);
+  // このページのメモリの写しで続ける（保存は書けないまま）。開始の要求と付与は一度だけ。
+  await continueApproval(settings, held);
+  expect(log.connection.get(CLIENT)).toBe(held.provisionalSeq);
+  await continueApproval(settings, held);
+  expect(starts).toHaveLength(4);
+  expect(log.written.filter((record) => record.kind === "confirm_session")).toHaveLength(1);
+});
+
+test("PR-3: a single-step approval keeps its definitive results as they are, and a kind OFF is not an approval", async () => {
+  const log = new FakeLog();
+  log.refuse = undefined;
+  const { api } = fakeApi([error("conflict", 409)]);
+  const settings = settingsWith(log, api);
+  // conflict のあと、取り消しをログで確かめた: R1(a) の停止のまま（包まない）。
+  await expect(
+    unblockClient(settings, CLIENT, permissions, { generation: 1, basis: NOW - 60 }),
+  ).rejects.toBeInstanceOf(ApprovalStopped);
+  // 仮記録を書く前の失敗は、手元の操作が無いので、そのまま。
+  await expect(
+    unblockClient(settings, CLIENT, permissions, { generation: 1, basis: NOW - 30 * 86_400 }),
+  ).rejects.toBeInstanceOf(ApprovalBasisStale);
+  const row = {
+    client: CLIENT,
+    permissions: undefined,
+    permissionsV2: { signKinds: [1], crypto: [] },
+    session: undefined,
+    connectionSeq: 0,
+    startBasis: NOW - 60,
+  };
+  await expect(setSignKind(settings, row, 1, false)).resolves.toBeUndefined();
+  expect(log.written.at(-1)).toMatchObject({ kind: "restrict" });
 });
