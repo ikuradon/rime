@@ -14,12 +14,16 @@ const HOLD_MS = 550;
 const REVOKE_AFTER_MS = 250;
 
 /** トップレベルの文書の応答を、決めた行き先だけ保留する（応答を待つ間に失効を起こすため）。 */
-async function holdDocument(context: BrowserContext, match: (url: URL) => boolean): Promise<void> {
+async function holdDocument(
+  context: BrowserContext,
+  match: (url: URL) => boolean,
+  hold = HOLD_MS,
+): Promise<void> {
   await context.route("**/*", async (route) => {
     const request = route.request();
     if (request.isNavigationRequest() && match(new URL(request.url())))
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, HOLD_MS);
+        setTimeout(resolve, hold);
       });
     await route.continue();
   });
@@ -37,13 +41,13 @@ async function openKitFromButton(page: Page): Promise<void> {
 }
 
 /** 遷移を始める前に、元の文書のタイマーで失効を起こす（遷移が始まると evaluate で待てないため）。 */
-async function revokeSoon(page: Page): Promise<void> {
+async function revokeSoon(page: Page, after = REVOKE_AFTER_MS): Promise<void> {
   await page.evaluate((delay) => {
     setTimeout(() => {
       const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, () => void>;
       hooks["revoke"]?.();
     }, delay);
-  }, REVOKE_AFTER_MS);
+  }, after);
 }
 
 async function workerNavigate(worker: Worker, url: string): Promise<void> {
@@ -119,4 +123,38 @@ test("遷移が成り立たず（204）元のページが残るときも、失�
   await expect(page.getByText(/この端末は失効されています。/u)).toBeVisible();
   await expect(dialog(page, "復旧キット")).toHaveCount(0);
   expect(await page.evaluate(() => document.body.getAttribute("style"))).toBeNull();
+});
+
+// 差し戻し 3: 文書の応答の待ちが 10 秒を超えても、失効の自動の閉じは履歴を戻らない（時間で戻りを許さない）。
+const LONG_HOLD_MS = 11_200;
+const LATE_REVOKE_MS = 10_400;
+
+test.describe("応答の待ちが 10 秒を超えるとき", () => {
+  test.setTimeout(45_000);
+
+  test("SW の WindowClient.navigate() の応答を 11 秒待つ間の 10.4 秒の失効でも、確認ページへ着地する", async ({
+    page,
+    context,
+  }) => {
+    await useHarnessApp(page, { phase: "ready", kits: 0 });
+    const worker = await controlled(page);
+    await openKitFromButton(page);
+    await holdDocument(context, (url) => url.pathname === "/" && url.search === "", LONG_HOLD_MS);
+    await revokeSoon(page, LATE_REVOKE_MS);
+    await workerNavigate(worker, `/#approve&${confirmQuery}`);
+    await expect(page).toHaveURL(confirmPage, { timeout: 20_000 });
+  });
+
+  test("SW の rime.navigate の応答を 11 秒待つ間の 10.4 秒の失効でも、確認ページへ着地する", async ({
+    page,
+    context,
+  }) => {
+    await useHarnessApp(page, { phase: "ready", kits: 0 });
+    const worker = await controlled(page);
+    await openKitFromButton(page);
+    await holdDocument(context, (url) => url.pathname === "/confirm", LONG_HOLD_MS);
+    await revokeSoon(page, LATE_REVOKE_MS);
+    await workerMessage(worker, `/confirm?${confirmQuery}`);
+    await expect(page).toHaveURL(confirmPage, { timeout: 20_000 });
+  });
 });
