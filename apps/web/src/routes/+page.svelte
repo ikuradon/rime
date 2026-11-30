@@ -7,20 +7,31 @@
   import { APP_NAME } from "#lib";
   import { kitOrigin } from "../lib/account/recovery-runtime.ts";
   import { app } from "../lib/ui/app.svelte.ts";
-  import { MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
+  import RecoveryKitSheet from "../lib/ui/components/RecoveryKitSheet.svelte";
+  import { countKits, MAX_BROWSERS_NOTE } from "../lib/ui/devices.ts";
+  import { afterStartup } from "../lib/ui/sheet/availability.ts";
+  import { createSheetController, type SheetGuard } from "../lib/ui/sheet/controller.svelte.ts";
 
   const self = $derived(
     app.list?.devices.find((device) => device.device_key === app.account?.key.publicKey),
   );
-  const kitCount = $derived(
-    app.list?.devices.filter(
-      (device) =>
-        device.kind === "recovery_kit" &&
-        (device.state === "active" || device.state === "revocation_pending"),
-    ).length ?? 0,
-  );
+  const kitCount = $derived(countKits(app.list));
   // シートの試しの入口（docs/ui-sheets.md 6.3）。試験用のビルドだけ。製品のビルドには入らない。
   const homeHarness = RIME_UI_HARNESS ? import("./ui-harness/HomeHarness.svelte") : undefined;
+  let harnessGuard = $state<() => SheetGuard | null>();
+  async function loadHarnessGuard(): Promise<void> {
+    if (homeHarness !== undefined) ({ homeGuard: harnessGuard } = await homeHarness);
+  }
+  // oxlint-disable-next-line unicorn/prefer-top-level-await -- 部品の script では、最上位の await を使えない
+  void loadHarnessGuard();
+  // ホームのシート（docs/ui-sheets.md 1 章・3.1）: 復旧キット（`/?sheet=kit`）。試験用のビルドだけ、試しのシートも
+  // 同じ制御に載せる（ページ単位の一つの制御。3.2）。
+  const sheets = createSheetController({
+    path: "/",
+    kinds: RIME_UI_HARNESS ? { kit: {}, harness: {} } : { kit: {} },
+    guard: () => harnessGuard?.() ?? null,
+    available: (target) => (target.kind === "kit" ? afterStartup(app.phase) : "ok"),
+  });
   const activeBrowsers = $derived(
     app.list?.devices.filter((d) => d.kind === "browser" && d.state === "active").length ?? 0,
   );
@@ -32,6 +43,9 @@
 
 <main>
   <h1>{app.phase === "ready" ? "ホーム" : APP_NAME}</h1>
+  {#if sheets.pageNotice !== null}
+    <p class="notice" role="status">{sheets.pageNotice}</p>
+  {/if}
 
   {#if app.phase === "loading"}
     <p role="status">{app.loadingMessage}</p>
@@ -125,11 +139,17 @@
       </li>
     </ul>
     {#if kitCount === 0}
-      <p class="warning">
-        <span class="note-title">復旧キットがまだありません</span>
-        全端末を失うと鍵を取り戻せません。いま作っておくと安心です。
-        <a href={resolve("/devices")}>端末のページ</a>からキットを作ってください。
-      </p>
+      <div class="warning">
+        <p>
+          <span class="note-title">復旧キットがまだありません</span>
+          全端末を失うと鍵を取り戻せません。いま作っておくと安心です。
+        </p>
+        <div class="actions">
+          <button type="button" class="secondary small" onclick={() => void sheets.open("kit")}>
+            復旧キットを作る
+          </button>
+        </div>
+      </div>
     {/if}
     <p class="muted">{MAX_BROWSERS_NOTE}</p>
     <section class="card" aria-labelledby="notify-title">
@@ -167,8 +187,12 @@
   {/if}
 </main>
 
+{#if sheets.sheet?.kind === "kit"}
+  <RecoveryKitSheet controller={sheets} count={kitCount} />
+{/if}
+
 {#if homeHarness !== undefined}
   {#await homeHarness then { default: HomeHarness }}
-    <HomeHarness />
+    <HomeHarness {sheets} />
   {/await}
 {/if}

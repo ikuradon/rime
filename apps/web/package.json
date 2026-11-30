@@ -16,7 +16,7 @@
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings && tsc -p src/service-worker/tsconfig.json",
     "check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
     "test": "vp test",
-    "build:ui-harness": "RIME_WEB_BUILD_DIR=../../target/ui-harness/build VITE_RIME_UI_HARNESS=1 sh -c 'vp build && node scripts/check-ui-harness.mjs' && RIME_WEB_BUILD_DIR=../../target/ui-leave/build VITE_RIME_UI_HARNESS=1 VITE_RIME_LEAVE_CONFIRM=1 sh -c 'vp build && node scripts/check-ui-harness.mjs'",
+    "build:ui-harness": "RIME_WEB_BUILD_DIR=../../target/ui-harness/build VITE_RIME_UI_HARNESS=1 sh -c 'vp build && node scripts/check-ui-harness.mjs' && RIME_WEB_BUILD_DIR=../../target/ui-leave/build VITE_RIME_UI_HARNESS=1 VITE_RIME_LEAVE_CONFIRM=1 sh -c 'vp build && node scripts/check-ui-harness.mjs' && RIME_WEB_BUILD_DIR=../../target/ui-probe/build VITE_RIME_UI_HARNESS=1 VITE_RIME_NOTIFICATION_PROBE=1 sh -c 'vp build && node scripts/check-ui-harness.mjs'",
     "test:ui": "pnpm run build:ui-harness && playwright test"
   },
   "dependencies": {

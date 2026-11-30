@@ -291,6 +291,10 @@ L95・L97 のとおり、**再読み込みでシートを開き直す**。ただ
     だけを消す（`confirm-fragment.ts:17-18`、`notification-landing.ts:20-23`）。シートの側では何もしない。
     退けたハッシュが、SvelteKit の URL（`page.url`）や履歴の戻る・進むで戻ってこないことを試験で確かめる。
   - `#approve&`・`#probe=` 以外のふつうのアンカー（`#…`）は、今のとおり消さない。シートの開閉でも消さない。
+  - 逆に、制御が書く URL（開く・閉じる・外す・積み直し）には、着地の合図（`#approve&…`、検証のビルドの `#probe=`）を
+    入れない。ページの部品の初期化（制御）は、ルートの `onMount` の着地の読み取りより先に走ることがあり、残っていた
+    合図を置き換えの URL に書き戻すと、退けた合図が URL と履歴に戻るため（UI-S2 で見つけた。ホームの
+    `/?sheet=connect#approve&…`）。
 - **自動遷移を、シートの開閉に合わせて止める。** 今の自動遷移は、パスの最初の区切りが `confirm`・`recover`・
   `join`・`devices`・`clients`・`diagnostics`・`connect` のとき止まる（`apps/web/src/lib/ui/shared-navigation.ts:17-25`・
   `:149-150`）。シートはホーム（`/`）や通知の設定にも開くので、このままでは接続の途中のシートが、確認ページへの
@@ -582,6 +586,10 @@ PC（1280×800）、幅の境目（40rem の前後）と高さの境目（30rem 
 - **既定のビルド**（製品）だけ: 試験の通知の操作（`NotificationProbe`）と、その記録・問い合わせの消費が**無い**
   こと。`#probe=` を着地として扱わない（今の `notification-landing.ts:11-27` の条件のまま）。
 - 確認ページの見た目で、今の確認ページと R1c の試験が変えずに通ること。
+- 本物の入口（ホーム・端末・通知の設定・`/diagnostics` のルート）は、試験用のビルドだけの作り物の起動
+  （`apps/web/src/routes/ui-harness/harness-app.ts`。`sessionStorage` の設定で `ready`・`none`・`failed` と起動中の
+  長さを決める。サーバと rime-wasm は使わない）で動かす。検証のビルドの試験は、試験用の三つ目のビルド
+  （`VITE_RIME_UI_HARNESS=1` と `VITE_RIME_NOTIFICATION_PROBE=1`）で行う。
 
 **UI-S3 のゲート。** 接続のシート: 送信中の「閉じますか？」の文（4.2）、閉じたあとホーム・一覧の結果の文、再読み込みで
 保存した結果が出ること、`/connect` の直リンク（3.2 の「古い URL」の行）。今の `connect/page.svelte.spec.ts` が

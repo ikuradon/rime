@@ -1,5 +1,6 @@
 <script module lang="ts">
   declare const RIME_NOTIFICATION_PROBE: boolean;
+  declare const RIME_UI_HARNESS: boolean;
 </script>
 
 <script lang="ts">
@@ -83,9 +84,14 @@
     tabs.some(({ match }) => match.some((path) => path === page.url.pathname)),
   );
 
+  // 試験用のビルドだけ、本物の入口の試験のために作り物の起動を選べる（docs/ui-sheets.md 6.3）。製品には入らない。
+  const harnessApp = RIME_UI_HARNESS ? import("./ui-harness/harness-app.ts") : undefined;
+
   // 復旧ページは自分で IndexedDB とロックを扱うので、そこでは起動しない（出たあとに起動する）。
   $effect(() => {
-    if (!unsupported && page.url.pathname !== "/recover") void app.init();
+    if (unsupported || page.url.pathname === "/recover") return;
+    if (harnessApp === undefined) void app.init();
+    else void harnessApp.then(({ startHarnessApp }) => startHarnessApp(app));
   });
 
   $effect(() => {

@@ -2,10 +2,12 @@
 // 試しのページは試験用のビルドだけにあるので、二つのビルドを target/ に作ってから動かす（`pnpm run test:ui`）:
 // - shipping: `VITE_RIME_UI_HARNESS=1` だけ（離脱の確かめは出荷と同じく無効）。
 // - leave: さらに `VITE_RIME_LEAVE_CONFIRM=1`（試験用のビルドの印。4.4）。
+// - probe: `VITE_RIME_UI_HARNESS=1` と `VITE_RIME_NOTIFICATION_PROBE=1`（通知の診断の検証のビルド。UI-S2 のゲート）。
 import { defineConfig } from "@playwright/test";
 
 const shipping = "http://127.0.0.1:4310";
 const leave = "http://127.0.0.1:4311";
+const probe = "http://127.0.0.1:4312";
 
 export default defineConfig({
   testDir: "e2e",
@@ -26,9 +28,19 @@ export default defineConfig({
       url: `${leave}/ui-harness`,
       reuseExistingServer: false,
     },
+    {
+      command: "node e2e/serve.mjs ../../target/ui-probe/build 4312",
+      url: `${probe}/ui-harness`,
+      reuseExistingServer: false,
+    },
   ],
   projects: [
-    { name: "shipping", use: { baseURL: shipping }, testIgnore: /leave-build\.spec\.ts/u },
+    {
+      name: "shipping",
+      use: { baseURL: shipping },
+      testIgnore: /(?:leave|probe)-build\.spec\.ts/u,
+    },
     { name: "leave", use: { baseURL: leave }, testMatch: /leave-build\.spec\.ts/u },
+    { name: "probe", use: { baseURL: probe }, testMatch: /probe-build\.spec\.ts/u },
   ],
 });

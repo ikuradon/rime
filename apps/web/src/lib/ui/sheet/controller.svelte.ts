@@ -82,6 +82,8 @@ export const STAGE_CHANGED = "状態が変わりました。もう一度選ん�
 export const CANNOT_OPEN = "この画面は開けませんでした。";
 const BACK_TIMEOUT_MS = 1000;
 
+declare const RIME_NOTIFICATION_PROBE: boolean;
+
 /** この文書の起動ごとの id。再読み込みのあとは別の値になる。 */
 const docId = crypto.randomUUID();
 let sequence = 0;
@@ -280,7 +282,17 @@ export class SheetController {
     release?.();
   }
 
-  async #own(url: URL, options: { replace?: boolean; state: App.PageState }): Promise<void> {
+  async #own(target: URL, options: { replace?: boolean; state: App.PageState }): Promise<void> {
+    // 通知の着地の合図（`#approve&…`・`#probe=`）は、着地の側（notification-landing）だけが読んで消す。ページの
+    // 部品の初期化（この制御）は、ルートの `onMount` の着地の読み取りより先に走ることがあるので、合図が残った
+    // URL から作った行き先にそれを書き戻さない（退けた合図が、置き換えの後の URL と履歴に戻らないように。3.4）。
+    // ふつうのアンカーは残す。`#probe=` は検証のビルドだけの合図（既定のビルドでは、ふつうのアンカー）。
+    const url = new URL(target);
+    if (
+      url.hash.startsWith("#approve&") ||
+      (RIME_NOTIFICATION_PROBE && url.hash.startsWith("#probe="))
+    )
+      url.hash = "";
     this.#ownHref = url.href;
     try {
       await goto(url, { shallow: true, replace: options.replace ?? false, state: options.state });

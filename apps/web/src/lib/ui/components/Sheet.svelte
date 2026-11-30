@@ -235,6 +235,8 @@
 
   .sheet-close {
     flex: none;
+    /* 狭い画面の「ボタンは幅いっぱい」（app.css の 30rem 未満）を、見出しの横の閉じるには当てない。 */
+    width: auto;
     min-width: 2.75rem;
     min-height: 2.75rem;
     margin: 0;

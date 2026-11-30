@@ -94,7 +94,7 @@
   <meta name="referrer" content="no-referrer" />
 </svelte:head>
 
-<main>
+<main class="confirm-sheet">
   {#if app.account?.api.protocol !== 2}
     <h1>つなぐ許可の確認</h1>
   {/if}
@@ -178,3 +178,42 @@
   {/if}
   <p class="muted"><a href={resolve("/diagnostics")}>通知の診断</a></p>
 </main>
+
+<style>
+  /*
+   * シート風の見た目（docs/ui-sheets.md 5 章、模型 a14）。URL のあるページのまま、`<dialog>` は使わない。本文を
+   * 上の角の丸い板に入れ、後ろを暗くするだけ。「×」・つまみ・引いて閉じる・背景を押して閉じる、は出さない。
+   * 見出し（h1）・焦点・期限・判断のボタン・文は変えない。
+   */
+  main.confirm-sheet {
+    position: relative;
+    min-height: calc(100dvh - 4rem);
+    margin-top: 0.5rem;
+    padding-top: 1rem;
+    border: 1px solid var(--rule);
+    border-bottom: 0;
+    border-radius: var(--radius) var(--radius) 0 0;
+    background: var(--card);
+    box-shadow: 0 -0.5rem 1.5rem rgba(4, 8, 22, 0.45);
+  }
+
+  main.confirm-sheet::before {
+    /* 後ろ（ページの背景）を暗くする。板と見出しの上には重ねない。 */
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    background: rgba(4, 8, 22, 0.5);
+    pointer-events: none;
+  }
+
+  /* シートと同じ基準（幅 40rem 以上かつ高さ 30rem 以上）では、中央の窓のように四隅の丸い板にする。 */
+  @media (min-width: 40rem) and (min-height: 30rem) {
+    main.confirm-sheet {
+      min-height: 0;
+      margin: 1.5rem auto 2rem;
+      border-bottom: 1px solid var(--rule);
+      border-radius: var(--radius);
+    }
+  }
+</style>
