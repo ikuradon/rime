@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 
-const [root = "", port = "4310"] = process.argv.slice(2);
+// 三つ目の引数 `cache` で、BFCache に入れる配信（`no-store` を付けない）にする（bfcache-build の試験だけ）。
+const [root = "", port = "4310", mode = ""] = process.argv.slice(2);
 const base = resolve(root);
 /** @type {Record<string, string>} */
 const types = {
@@ -39,7 +40,7 @@ createServer((request, response) => {
     const body = await readFile(path);
     response.writeHead(200, {
       "content-type": types[extname(path)] ?? "application/octet-stream",
-      "cache-control": "no-store",
+      "cache-control": mode === "cache" ? "private, max-age=0" : "no-store",
     });
     response.end(body);
   })().catch(() => {

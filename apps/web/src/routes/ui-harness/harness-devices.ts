@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/no-unsafe-type-assertion, eslint/max-lines-per-function -- 試験用のビルドだけの、作り物の端末の処理 */
+/* oxlint-disable typescript/no-unsafe-type-assertion, eslint/max-lines-per-function, eslint/max-lines -- 試験用のビルドだけの、作り物の端末の処理 */
 /**
  * 端末のシートの本物の入口の試験（docs/ui-sheets.md 6.3 の UI-S4 のゲート）で使う、作り物の端末の処理。
  * `VITE_RIME_UI_HARNESS=1` のビルドだけに入る。サーバ・中継・rime-wasm は使わない。
@@ -23,6 +23,7 @@ import { harnessHooks } from "./harness-state.svelte.ts";
 
 export const NEW_DEVICE_KEY = "9".repeat(64);
 export const KIT_KEY = "8".repeat(64);
+const HOLD_REFRESH = "rimeUiHarnessHoldRefresh";
 
 interface Held<T> {
   resolve: (value: T) => void;
@@ -37,6 +38,8 @@ interface DeviceLog {
   /** 渡された signal のうち、今は中止されているものの数。 */
   aborted: () => number;
   finishCalls: number;
+  /** 一覧の読み直し（`app.refresh`・`app.refreshDevices`）の回数。 */
+  refreshCalls: number;
   sasCalls: number;
   revokeCalls: number;
 }
@@ -69,6 +72,7 @@ export function harnessDeviceEnv(app: AppState): DeviceEnv {
     abortedAtStart: 0,
     aborted: () => signals.filter((signal) => signal.aborted).length,
     finishCalls: 0,
+    refreshCalls: 0,
     sasCalls: 0,
     revokeCalls: 0,
   };
@@ -104,9 +108,18 @@ export function harnessDeviceEnv(app: AppState): DeviceEnv {
   };
 
   // 一覧の更新・公開の確かめ・権限ログの公開は、作り物の「サーバ」の一覧を写すだけ。
-  app.refreshDevices = () => {
+  // 一覧の読み直し。`sessionStorage` の `rimeUiHarnessHoldRefresh` が "1" の間は、`devices.releaseRefresh()` まで
+  // 返さない（再読み込みの直後の照合を待たせる。文書をまたいで効くよう、印は sessionStorage に置く）。
+  const refreshes: Held<boolean>[] = [];
+  const refresh = async (): Promise<DeviceList | undefined> => {
+    log.refreshCalls += 1;
+    if (sessionStorage.getItem(HOLD_REFRESH) === "1") await held(undefined, refreshes);
     publish();
-    return Promise.resolve();
+    return server;
+  };
+  app.refresh = refresh;
+  app.refreshDevices = async () => {
+    await refresh();
   };
   app.refreshMembership = () => {
     const members = new Set(server?.devices.map((device) => device.device_key));
@@ -159,6 +172,10 @@ export function harnessDeviceEnv(app: AppState): DeviceEnv {
           : {}),
       });
       publish();
+    },
+    releaseRefresh: () => {
+      sessionStorage.removeItem(HOLD_REFRESH);
+      releaseAll(refreshes, true);
     },
     finishRevoke: () => {
       releaseAll(revokes, true);

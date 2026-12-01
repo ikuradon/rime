@@ -188,15 +188,50 @@ for (const [label, device] of [
       // 拒んだ戻るは積み直し（前の項目の上に一つ）。確定の後の戻るで閉じたので、履歴は余らない。
       expect(await page.evaluate(() => history.length)).toBe(before + 1);
 
-      // 失効の取り消しも同じ送信中の扱い。別の端末の詳細を開いたら、前の結果の文は出さない。
+      // 結果はその端末に結び付く（4.1）。同じ端末を開き直すとシートの中に戻り、一覧の上からは消える。別の端末を開いたら
+      // 切り替える（前の端末の結果の文は、シートにも一覧の上にも出さない）。
+      const same = await openRow(page, KIT, KIT_PREFIX);
+      await expect(same.getByText(KIT_REVOKED)).toBeVisible();
+      await expect(page.getByRole("main").getByText(KIT_REVOKED)).toHaveCount(0);
+      await same.getByRole("button", { name: "閉じる", exact: true }).click();
+      await expect(page.getByRole("main").getByText(KIT_REVOKED)).toHaveCount(1);
+      const other = await openRow(page, SELF, SELF_PREFIX);
+      await expect(other.getByText(KIT_REVOKED)).toHaveCount(0);
+      await other.getByRole("button", { name: "閉じる", exact: true }).click();
+      await expect(page.getByRole("main").getByText(KIT_REVOKED)).toHaveCount(0);
+
+      // 失効の取り消しも同じ送信中の扱い。
       const again = await openRow(page, KIT, KIT_PREFIX);
-      await expect(again.getByText(KIT_REVOKED)).toHaveCount(0);
       await again.getByRole("button", { name: "失効を取り消す" }).click();
       await page.mouse.click(5, 5);
       await expect(again.getByRole("status").filter({ hasText: SENDING })).toBeVisible();
       await devicesHook(page, "finishRevoke");
       await expect(again.getByText("キットの失効を取り消しました。")).toBeVisible();
       await expect(again.getByText("有効", { exact: true })).toBeVisible();
+      // ガードから来た理由の一行（「送っています…」）は、送信が終わったら消す（2.3）。
+      await expect(again.getByText(SENDING)).toHaveCount(0);
+    });
+
+    test("送信中の戻る（hold）の後でも、次に開く失効の確かめを Esc で閉じると焦点は「失効する」へ戻る", async ({
+      page,
+    }) => {
+      await start(page);
+      const sheet = await openRow(page, KIT, KIT_PREFIX);
+      await sheet.getByRole("button", { name: "失効する" }).click();
+      await confirmWindow(page).getByRole("button", { name: "失効する" }).click();
+      const close = sheet.getByRole("button", { name: "閉じる", exact: true });
+      await close.focus();
+      await page.goBack();
+      await expect(sheet.getByText(SENDING)).toBeVisible();
+      await devicesHook(page, "finishRevoke");
+      await expect(sheet.getByRole("button", { name: "失効を取り消す" })).toBeVisible();
+      await expect(sheet.getByText(SENDING)).toHaveCount(0);
+      const revoke = sheet.getByRole("button", { name: "失効する" });
+      await revoke.click();
+      await expect(confirmWindow(page)).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(confirmWindow(page)).toHaveCount(0);
+      await expect(revoke).toBeFocused();
     });
 
     test("この端末の失効の確かめは今の文。窓を出している間に対象の状態が変わったら、選び直してもらう", async ({
@@ -250,6 +285,9 @@ test.describe("端末の詳細の直リンク・再読み込み（3.3）", () =>
     await page.goto(`/devices?sheet=device&d=${KIT_PREFIX}`);
     await page.waitForTimeout(300);
     await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
+    // 起動を待つ間は「読み込んでいます」（3.3）。登録済みでないとは、確定するまで言わない。
+    await expect(page.getByRole("main").getByText("読み込んでいます…")).toBeVisible();
+    await expect(page.getByText("登録済みの端末でだけ使えます。")).toHaveCount(0);
     await finishBoot(page);
     await expect(dialog(page, KIT)).toBeVisible();
   });

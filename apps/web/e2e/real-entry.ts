@@ -147,6 +147,7 @@ export interface DevicesLog {
   abortedAtStart: number;
   aborted: number;
   finishCalls: number;
+  refreshCalls: number;
   sasCalls: number;
   revokeCalls: number;
 }
@@ -160,6 +161,7 @@ export async function devicesHook(
     | "kitReady"
     | "publish"
     | "finishRevoke"
+    | "releaseRefresh"
     | "sasCompare"
     | "sasVerify"
     | "sasFail",
@@ -202,4 +204,11 @@ export async function setDeviceState(page: Page, key: string, state: string): Pr
     },
     [key, state] as const,
   );
+}
+
+/** 一覧の読み直しを、`releaseRefresh` まで待たせる（この窓の文書と、再読み込みの後の文書の両方）。 */
+export async function holdRefresh(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    sessionStorage.setItem("rimeUiHarnessHoldRefresh", "1");
+  });
 }

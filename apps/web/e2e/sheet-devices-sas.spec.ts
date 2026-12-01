@@ -98,8 +98,11 @@ for (const [label, device] of [
       await expect(
         sheet.getByText("この端末では「同じ」を選びました。相手の端末の確認を待っています…"),
       ).toBeVisible();
+      await expect(sheet.getByRole("status").filter({ hasText: HOLD })).toBeVisible();
       await devicesHook(page, "sasVerify");
       await expect(sheet.getByText(ADDED)).toBeVisible();
+      // 照合の試行が終わったら、ガードから来た理由の一行は消す（2.3）。
+      await expect(sheet.getByText(HOLD)).toHaveCount(0);
       await expect(sheet.getByRole("button", { name: "照合画面を閉じる" })).toBeVisible();
       // 照合の段階を進めても、試行は一回のまま（部品を付け直していない）。
       expect(await devicesLog(page)).toMatchObject({ sasCalls: 1, aborted: 0 });
