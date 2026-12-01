@@ -257,10 +257,23 @@ export function outcomeOf(states: readonly AttemptState[]): MarkOutcome {
   return "unknown";
 }
 
+/**
+ * 印の外で、同じ operationId を送り得る操作か。保存した切断は、門を通さず同じ ID で続く（「切断を再試行する」・起動の
+ * 再開。5.2.1 の 1）。その試みは印に書かないので、印の試みがどれも着かなかったと分かっても、操作が記録されなかった
+ * とは言えない（t319 の F1）。
+ */
+function continuedOutsideMarks(decision: Restrict): boolean {
+  return decision.effect.kind === "logout";
+}
+
 /** 印を、保存した応答と（あれば）検証済みのログで評価する。 */
 export function viewMark(mark: ClientMark, snapshot?: PermissionSnapshot | null): MarkView {
   const states = mark.attempts.map((attempt) => attemptState(attempt, mark.decision, snapshot));
-  const outcome = outcomeOf(states);
+  const observed = outcomeOf(states);
+  // 印が覆わない同じ ID の試みを否定できない操作は、「記録なし」を言わず「結果不明」にとどめる。「記録済み」は、検証済みの
+  // 同じ記録（応答か H の厳密な後続）を確かめたときだけ。
+  const outcome =
+    observed === "not_recorded" && continuedOutsideMarks(mark.decision) ? "unknown" : observed;
   // 一つの試みが着いたら、同じ operationId のほかの試みは二つ目の記録にならない（同じ記録の tag_taken）。
   const open =
     outcome !== "recorded" &&
@@ -349,23 +362,36 @@ export function markedLog(
 
 /**
  * (C) の終わりに、この包みが書いた印のうち、着き得る試みが無くなったもの（保存した応答で決まる）を外す。外す書き込みに
- * 失敗したら、印は残る（門は閉じたまま。「確かめる」でやり直す）。
+ * 失敗したら、印は残る（門は閉じたまま。「確かめる」でやり直す）。返り値は、この包みが書いた印のうち、まだ保存に残る
+ * 鍵（読めなければ、書いたすべて）。
  */
-export async function settleTouched(marked: MarkedLog, accountId: string): Promise<void> {
+export async function settleTouched(
+  marked: MarkedLog,
+  accountId: string,
+): Promise<ReadonlySet<string>> {
   const keys = new Set(marked.touched());
-  if (keys.size === 0) return;
+  if (keys.size === 0) return keys;
   let stored: ClientMark[];
   try {
     stored = await knownMarks(accountId);
   } catch {
-    return;
+    return keys;
   }
+  const remaining = new Set<string>();
   /* oxlint-disable eslint/no-await-in-loop -- 一件ずつ外す */
   for (const mark of stored) {
-    if (!keys.has(mark.key) || viewMark(mark).open) continue;
-    await marks.remove(mark).catch(() => {});
+    if (!keys.has(mark.key)) continue;
+    // 保存した印の様子で決める（応答を書けなかった試みは「応答なし」のまま。メモリの応答では外さない）。
+    if (viewMark(mark).open) {
+      remaining.add(mark.key);
+      continue;
+    }
+    await marks.remove(mark).catch(() => {
+      remaining.add(mark.key);
+    });
   }
   /* oxlint-enable eslint/no-await-in-loop */
+  return remaining;
 }
 
 /** 「確かめる」の結果（一つの対象）。 */
@@ -414,7 +440,7 @@ export async function recheckMarks(
 export async function resendMark(
   settings: ClientSettings,
   view: MarkView,
-): Promise<MarkView | undefined> {
+): Promise<ResendResult | undefined> {
   const snapshot = await snapshotOf(settings.log, true).catch(() => null);
   if (snapshot === null) return undefined;
   const reachable = view.mark.attempts.some(
@@ -428,10 +454,18 @@ export async function resendMark(
   const marked = markedLog(settings.log, settings.accountId, [view.mark]);
   marked.arm();
   await marked.log.appendDecision(snapshot, view.mark.decision);
-  await settleTouched(marked, settings.accountId);
-  // 送り直した後の印（保存した応答で決めた様子。着いていれば外してある）。
+  const remaining = await settleTouched(marked, settings.accountId);
+  // 観測した応答で決めた様子と、印が保存に残ったか（t319 の F2）を、別々に返す。
   const after = marked.current().find((mark) => mark.key === view.mark.key);
-  return after === undefined ? undefined : viewMark(after);
+  return after === undefined
+    ? undefined
+    : { view: viewMark(after), kept: remaining.has(view.mark.key) };
+}
+
+/** 「前の操作を続ける」の結果。`view` は観測した応答で決めた様子、`kept` は印が保存に残った（門は閉じたまま）。 */
+export interface ResendResult {
+  view: MarkView;
+  kept: boolean;
 }
 
 // ───── 門（1 と 2 をまとめて、(C) を始める前に照合する） ─────

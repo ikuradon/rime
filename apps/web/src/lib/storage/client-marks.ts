@@ -7,18 +7,6 @@
 const DB_NAME = "rime-client-marks";
 const STORE = "marks";
 
-function request<T>(run: () => IDBRequest<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const req = run();
-    req.addEventListener("success", () => {
-      resolve(req.result);
-    });
-    req.addEventListener("error", () => {
-      reject(req.error ?? new Error("indexeddb"));
-    });
-  });
-}
-
 function openMarks(): Promise<IDBDatabase> {
   const factory = globalThis.indexedDB as IDBFactory | undefined;
   if (factory === undefined) return Promise.reject(new Error("indexeddb unavailable"));
@@ -39,7 +27,12 @@ function openMarks(): Promise<IDBDatabase> {
   });
 }
 
-async function withStore<T>(
+/**
+ * 一つのトランザクションの一つの要求（試験と、この部品の中だけで使う）。要求とトランザクションの両方に、最初から
+ * 拒否の受け手を付けてから待つ（要求のエラーがトランザクションの中断にも伝わるとき、拒否は呼び出し側へ一つだけ届き、
+ * 未処理の拒否を残さない。t319 の F3）。成功は、トランザクションの完了の後にだけ返す（H を書き終えてから送る。2.3 の 2）。
+ */
+export async function withMarkStore<T>(
   mode: IDBTransactionMode,
   run: (store: IDBObjectStore) => IDBRequest<T>,
 ): Promise<T> {
@@ -57,10 +50,18 @@ async function withStore<T>(
         reject(tx.error ?? new Error("indexeddb error"));
       });
     });
-    const result = await request(() => run(tx.objectStore(STORE)));
-    // 書き込みは、トランザクションの完了まで待つ（H を書き終えてから送る。2.3 の 2）。
-    await done;
-    return result;
+    const result = new Promise<T>((resolve, reject) => {
+      const req = run(tx.objectStore(STORE));
+      req.addEventListener("success", () => {
+        resolve(req.result);
+      });
+      req.addEventListener("error", () => {
+        reject(req.error ?? new Error("indexeddb"));
+      });
+    });
+    // どちらの拒否も、ここで受ける（先に拒否したほうを返す。もう一方の拒否も未処理にならない）。
+    const [value] = await Promise.all([result, done]);
+    return value;
   } finally {
     db.close();
   }
@@ -73,11 +74,11 @@ export interface ClientMarkRow {
 
 export const clientMarkStore = {
   /** すべての行（形を照らしていない）。 */
-  all: (): Promise<unknown[]> => withStore<unknown[]>("readonly", (store) => store.getAll()),
+  all: (): Promise<unknown[]> => withMarkStore<unknown[]>("readonly", (store) => store.getAll()),
   put: async (row: ClientMarkRow): Promise<void> => {
-    await withStore("readwrite", (store) => store.put(row));
+    await withMarkStore("readwrite", (store) => store.put(row));
   },
   remove: async (key: string): Promise<void> => {
-    await withStore("readwrite", (store) => store.delete(key));
+    await withMarkStore("readwrite", (store) => store.delete(key));
   },
 };

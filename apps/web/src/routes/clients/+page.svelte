@@ -754,9 +754,16 @@
     try {
       const after = await resendMark(current, view);
       bumpCompletion(targetKey(current.accountId, client));
-      // 送り直しで決まった（着いた・着かなかった）なら、その文を一回。決まらなければ、検証済みのログで決め直す。
-      if (after !== undefined && !after.open) showMarks(current, client, [after.outcome], []);
-      else {
+      // 送り直しで決まった（着いた・着かなかった）なら、その文を一回。印を外せず保存に残ったら、文に「確かめる」を
+      // 添える（印は残る。「確かめる」でやり直す。t319 の F2）。決まらなければ、検証済みのログで決め直す。
+      if (after !== undefined && !after.view.open) {
+        showMarks(current, client, [after.view.outcome], []);
+        if (after.kept)
+          markNotes.set(client, {
+            text: MARK_OUTCOME_TEXT[after.view.outcome],
+            check: true,
+          });
+      } else {
         const result = await recheckMarks(current, client);
         showMarks(current, client, result.settled, result.pending);
       }

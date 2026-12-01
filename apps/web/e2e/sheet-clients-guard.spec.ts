@@ -506,3 +506,56 @@ test.describe("2.3 の 2: 結果不明の印と「確かめる」", () => {
     expect(await callsOf(page, "restrictClient")).toBe(1);
   });
 });
+
+test.describe("直し 1（t319 の F1・F2）", () => {
+  const RECORDED = "前の操作は、権限の記録に書かれました。今の状態は一覧で確かめてください。";
+  const UNKNOWN = "前の操作が記録されたかは確かめられません。今の許可は一覧で確かめてください。";
+  const NOT_RECORDED = /権限の記録に書かれていません/u;
+
+  test("F1: 切断の追記が結果不明 → H が進む → 同じ ID の再試行が後の位置に着く。「確かめる」は「記録なし」と言わず「確かめられません」", async ({
+    page,
+  }) => {
+    await start(page, true);
+    await hook(page, "next", "logoutClient", "append-unknown");
+    const sheet = await openClient(page, CONNECTED);
+    await button(sheet, "切断").click();
+    await confirmIn(page, "このアプリを切断しますか？", "切断する");
+    await idle(page);
+    expect(await markCount(page)).toBe(1);
+    // 別の記録が H + 1 を占める。保存した切断の再試行（同じ ID。門を通さない）は、その後の位置に着く。
+    await hook(page, "logState", "other");
+    await button(sheet, "切断を再試行する").click();
+    await idle(page);
+    const log = await clientsLog(page);
+    expect(log.logoutIds).toEqual(["logout-1", "logout-1"]);
+    expect(log.appends).toEqual(["logout-1 @10 unavailable", "logout-1 @11 appended"]);
+    await expect(sheet.getByText(MARK_PENDING)).toBeVisible();
+    await button(sheet, "確かめる").click();
+    await expect(sheet.getByText(UNKNOWN)).toBeVisible();
+    await expect(sheet.getByText(NOT_RECORDED)).toHaveCount(0);
+  });
+
+  for (const mode of ["remove", "writeAfter"] as const) {
+    test(`F2: 「前の操作を続ける」が確定を観測した後に、印の${mode === "remove" ? "削除" : "応答の保存"}が失敗 → 文と「確かめる」を出し、「確かめる」でやり直せる`, async ({
+      page,
+    }) => {
+      await start(page, true);
+      await hook(page, "next", "restrictClient", "append-unknown");
+      const sheet = await openClient(page, CONNECTED);
+      await block(page, sheet);
+      await idle(page);
+      await button(sheet, "確かめる").click();
+      await expect(button(sheet, "前の操作を続ける")).toBeVisible();
+      await hook(page, "failMarks", mode);
+      await button(sheet, "前の操作を続ける").click();
+      await expect(sheet.getByText(RECORDED)).toBeVisible();
+      expect(await markCount(page)).toBe(1);
+      await expect(button(sheet, "確かめる")).toBeVisible();
+      await hook(page, "failMarks", "none");
+      await button(sheet, "確かめる").click();
+      await expect(sheet.getByText(RECORDED)).toBeVisible();
+      await expect(button(sheet, "確かめる")).toHaveCount(0);
+      expect(await markCount(page)).toBe(0);
+    });
+  }
+});

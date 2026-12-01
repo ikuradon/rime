@@ -454,8 +454,9 @@ describe("「確かめる」と「前の操作を続ける」（4.4 の 26・29�
     );
     const after = await resendMark(settingsWith(inner), view as NonNullable<typeof view>);
     expect(inner.sent).toEqual([H]);
-    expect(after?.open).toBe(false);
-    expect(after?.outcome).toBe("recorded");
+    expect(after?.view.open).toBe(false);
+    expect(after?.kept).toBe(false);
+    expect(after?.view.outcome).toBe("recorded");
     expect(store.rows.size).toBe(0);
   });
 
@@ -468,6 +469,103 @@ describe("「確かめる」と「前の操作を続ける」（4.4 の 26・29�
     );
     expect(await resendMark(settingsWith(moved), view)).toBeUndefined();
     expect(moved.sent).toEqual([]);
+  });
+});
+
+describe("直し 1（t319 の F1・F2）", () => {
+  const logout: Restrict = {
+    kind: "restrict",
+    client: CLIENT,
+    effect: { kind: "logout" },
+    operationId: "logout-1",
+  };
+  const after = { seq: 12, hash: "0c".repeat(32) };
+
+  async function logoutMark(attempts: ClientMark["attempts"]): Promise<void> {
+    await store.put({
+      key: `${ACCOUNT}:${CLIENT}:logout-1`,
+      accountId: ACCOUNT,
+      client: CLIENT,
+      operationId: "logout-1",
+      decision: logout,
+      attempts,
+    });
+  }
+
+  test("F1: 切断の印は、H の後続が別の記録でも「記録なし」と言わない（同じ ID の保存した切断が、印の外で後の位置に着き得る）", async () => {
+    await logoutMark([{ seq: 10, hash: H.hash }]);
+    const other = snapshot(after, { record: { ...block, operationId: "other" }, parent: H.hash });
+    const result = await recheckMarks(settingsWith(fakeLog([], () => other)), CLIENT);
+    expect(result.settled).toEqual(["unknown"]);
+    expect(store.rows.size).toBe(0);
+  });
+
+  test("F1: 着かなかった応答を観測した切断の試みも、印の外の同じ ID の試みを否定できないので「結果不明」", async () => {
+    await logoutMark([{ seq: 10, hash: H.hash, reply: "refused" }]);
+    const result = await recheckMarks(settingsWith(fakeLog([], () => snapshot(after))), CLIENT);
+    expect(result.settled).toEqual(["unknown"]);
+  });
+
+  test("F1: 検証済みの同じ記録を確かめられたときだけ「記録済み」", async () => {
+    await logoutMark([{ seq: 10, hash: H.hash }]);
+    const same = snapshot(after, { record: logout, parent: H.hash });
+    const result = await recheckMarks(settingsWith(fakeLog([], () => same)), CLIENT);
+    expect(result.settled).toEqual(["recorded"]);
+  });
+
+  test("F1: ブロックなど、印の外で同じ ID を送らない操作は、今のとおり「記録なし」を言える", async () => {
+    await store.put({
+      key: `${ACCOUNT}:${CLIENT}:op-1`,
+      accountId: ACCOUNT,
+      client: CLIENT,
+      operationId: "op-1",
+      decision: block,
+      attempts: [{ seq: 10, hash: H.hash }],
+    });
+    const other = snapshot(after, { record: { ...block, operationId: "other" }, parent: H.hash });
+    const result = await recheckMarks(settingsWith(fakeLog([], () => other)), CLIENT);
+    expect(result.settled).toEqual(["not_recorded"]);
+  });
+
+  async function resendWith(fail: () => void): Promise<Awaited<ReturnType<typeof resendMark>>> {
+    await store.put({
+      key: `${ACCOUNT}:${CLIENT}:op-1`,
+      accountId: ACCOUNT,
+      client: CLIENT,
+      operationId: "op-1",
+      decision: block,
+      attempts: [{ seq: 10, hash: H.hash }],
+    });
+    const [view] = (await recheckMarks(settingsWith(fakeLog([], () => snapshot(H))), CLIENT))
+      .pending;
+    fail();
+    const inner = fakeLog([{ result: "appended", seq: 11 }], () => snapshot(H));
+    return resendMark(settingsWith(inner), required(view));
+  }
+
+  test("F2: 再送の確定を観測した後に印を外せない → 記録の結果と、印が残ったことを別々に返す", async () => {
+    const result = await resendWith(() => {
+      store.failRemove = true;
+    });
+    expect(result?.view.outcome).toBe("recorded");
+    expect(result?.kept).toBe(true);
+    expect(store.rows.size).toBe(1);
+  });
+
+  test("F2: 再送の確定を観測した後に応答を書けない → 印は「応答なし」のまま残る", async () => {
+    const result = await resendWith(() => {
+      store.failPut(store.puts + 2);
+    });
+    expect(result?.view.outcome).toBe("recorded");
+    expect(result?.kept).toBe(true);
+    expect(store.rows.size).toBe(1);
+  });
+
+  test("F2: 外せたときは、印は残らない", async () => {
+    const result = await resendWith(() => {});
+    expect(result?.view.outcome).toBe("recorded");
+    expect(result?.kept).toBe(false);
+    expect(store.rows.size).toBe(0);
   });
 });
 
