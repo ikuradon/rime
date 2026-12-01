@@ -101,3 +101,68 @@ test.skipIf(!available)(
   },
   30_000,
 );
+
+/** A transport that answers `/v1/sync/*` with a plain 503 while `fault.refuse` holds. */
+function refusing(fault: { refuse: boolean }, server: { forward: typeof fetch }): typeof fetch {
+  return (input, init) =>
+    fault.refuse && requestUrl(input).includes("/v1/sync/")
+      ? Promise.resolve(Response.json({ error: { code: "unavailable" } }, { status: 503 }))
+      : server.forward(input, init);
+}
+
+test.skipIf(!available)(
+  "a log read refused for a switched API version is diagnosed as an update, not as transport (L118 L3)",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    try {
+      const device = await owner(server, 0);
+      try {
+        const wasm = await wasmForSync();
+        const open = (api: ApiClient) =>
+          openPermissionLog({
+            wasm,
+            api,
+            key: device.key,
+            accountId: device.account,
+            anchor: device.anchor,
+            db: device.db,
+          });
+        const shared = new ApiClient(server.publicOrigin, 2, device.key, server.forward);
+        const saved = await rotate(
+          open(shared),
+          await rotationVersion(open(shared), device.key.publicKey),
+        );
+        // A page or SW built for API 1 that started before the server switched: its log read
+        // never calls GET /v1/server and the server refuses `/v1/sync/*` with `unavailable`.
+        const stale = open(new ApiClient(server.publicOrigin, 1, device.key, server.forward));
+        await expect(stale.catchUp()).resolves.toEqual({
+          result: "unavailable",
+          reason: "update_required",
+        });
+        expect(stale.diagnostic?.()).toMatchObject({
+          protocol: 1,
+          reason: "protocol_mismatch",
+          verifiedHead: saved,
+        });
+        // A plain 503 with a matching server version stays a transport stop.
+        const fault = { refuse: true };
+        const flaky = open(
+          new ApiClient(server.publicOrigin, 2, device.key, refusing(fault, server)),
+        );
+        await expect(flaky.catchUp()).resolves.toEqual({
+          result: "unavailable",
+          reason: "transport",
+        });
+        expect(flaky.diagnostic?.()).toMatchObject({ protocol: 2, reason: "transport" });
+        fault.refuse = false;
+        await expect(flaky.catchUp()).resolves.toMatchObject({ result: "current" });
+        expect(flaky.diagnostic?.()).toBeUndefined();
+      } finally {
+        dispose(device);
+      }
+    } finally {
+      await server.close();
+    }
+  },
+  30_000,
+);

@@ -35,6 +35,8 @@ async function initialize(): Promise<KitWasm> {
 
 const mismatch = "キットと端末一覧が一致しないか、キットが失効しています。";
 const offline = "サーバーに接続できません。接続を確認して再試行してください。";
+const versionMismatch =
+  "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。";
 const unconfirmedHandoff =
   "復旧の引き継ぎをまだ確認できていません。キットを保管して、もう一度お試しください。";
 const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
@@ -47,21 +49,29 @@ const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
   conflict: "別の端末登録と競合したか、既存の端末がこのブラウザに保存されています。",
 };
 
+/** 失効の段の後は、キットが既に失効していても受取側の WebApp で再開できる（L118 の N1）。 */
+const resumeAfterRetire = "使用したキットが失効済みなら WebApp の復旧ページで再開してください。";
+
 export function recoveryError(error: unknown, retiring = false): string {
+  const message = recoveryMessage(error, retiring);
+  return retiring && (message === unconfirmedHandoff || message === versionMismatch)
+    ? `${message}${resumeAfterRetire}`
+    : message;
+}
+
+function recoveryMessage(error: unknown, retiring: boolean): string {
   if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
   if (error === updateRequired) return permissionLogUpdateMessage;
   if (error instanceof StaleRecoveryHead)
     return "復旧中に権限ログが更新されました。復旧キットのページで、同じファイルを選び直して再開してください。";
-  if (error instanceof ApiFailure && error.code === "protocol_mismatch")
-    return "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。";
+  if (error instanceof ApiFailure && error.code === "protocol_mismatch") return versionMismatch;
   if (error instanceof InvalidLog || (error instanceof ApiFailure && error.code === "unavailable"))
     return unconfirmedHandoff;
   if (error instanceof RecoveryInProgress)
     return "別のウィンドウで復旧が進行中です。そのウィンドウで続けるか、閉じてから再試行してください。";
   if (error instanceof Error && error.message === "recovery_lock_unavailable")
     return "このブラウザでは復旧に必要な Web Locks を利用できません。対応ブラウザで開いてください。";
-  if (retiring)
-    return "復旧が中断されました。キットを選び直すか、使用したキットが失効済みなら WebApp の復旧ページで再開してください。";
+  if (retiring) return `復旧が中断されました。キットを選び直すか、${resumeAfterRetire}`;
   if (error instanceof Error && error.message === "recovery_channel")
     return "相手のウィンドウが閉じたか、接続が中断されました。もう一度お試しください。";
   if (!(error instanceof ApiFailure)) return "復旧データの検証を完了できませんでした。";
