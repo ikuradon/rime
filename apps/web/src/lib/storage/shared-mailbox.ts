@@ -123,6 +123,18 @@ function selectionFrom(value: unknown): SharedSelection | undefined {
   return undefined;
 }
 
+/** Diagnostics only (R1d-2): a missing or failing callback never changes what is saved. */
+function reportProjected(
+  projected: ((row: Pick<SharedApprovalRow, "fence" | "phase">) => void) | undefined,
+  { fence, phase }: SharedApprovalRow,
+): void {
+  try {
+    projected?.({ fence, phase });
+  } catch {
+    // The projection continues as if no one listened.
+  }
+}
+
 export class SharedMailbox {
   constructor(private readonly db: DbSource) {}
 
@@ -251,7 +263,7 @@ export class SharedMailbox {
               : {}),
             expiresAt: Date.now() + 48 * 60 * 60 * 1000,
           };
-          projected?.({ fence: next.fence, phase: next.phase });
+          reportProjected(projected, next);
           return next;
         },
         signal,
