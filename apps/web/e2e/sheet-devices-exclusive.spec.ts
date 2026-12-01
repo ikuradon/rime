@@ -23,6 +23,7 @@ const DONE = LOCK.replace("rime-send:", "rime-send-done:");
 const ELSEWHERE =
   "別の画面でこの対象の操作を処理しています。その画面を閉じると、ここで確かめてから続けられます。";
 const CHECKING = "前に送った操作の結果を、一覧で確かめています…";
+const SEND_BUSY = "処理が重なりました。少し待ってから、操作をもう一度選んでください。";
 const UNREADABLE =
   "この端末の保存を読めないため、この端末への操作を止めています。「確かめる」で一覧と保存をもう一度確かめます。";
 const UNWRITABLE =
@@ -30,7 +31,7 @@ const UNWRITABLE =
 
 test.use(iPhone);
 
-async function openKit(page: Page, devices: true | "http" = true): Promise<Locator> {
+async function openKit(page: Page, devices: true | "http" | "fresh-list" = true): Promise<Locator> {
   await useHarnessApp(page, { phase: "ready", kits: 1, devices });
   await page.goto("/devices");
   await page
@@ -85,6 +86,69 @@ async function confirmRevoke(page: Page, sheet: Locator): Promise<void> {
     .getByRole("button", { name: "失効する" })
     .click();
 }
+
+test("M1: 定期更新が新しい一覧を返しても照合中を出さず、開いている確かめから操作を送れる", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.addInitScript((key) => {
+    localStorage.setItem(key, JSON.stringify({ v: 1, id: crypto.randomUUID(), at: Date.now() }));
+  }, DONE);
+  const sheet = await openKit(page, "fresh-list");
+  await expect(sheet.getByRole("button", { name: "失効する" })).toBeEnabled();
+  await sheet.getByRole("button", { name: "失効する" }).click();
+  const confirm = page.getByRole("alertdialog", { name: "失効しますか？" });
+  await expect(confirm).toBeVisible();
+  const before = (await devicesLog(page)).refreshCalls;
+  await page.evaluate((checking) => {
+    const observed = new MutationObserver((changes) => {
+      if (
+        changes.some((change) =>
+          [...change.addedNodes].some((node) => node.textContent?.includes(checking) === true),
+        )
+      ) {
+        sessionStorage.setItem("ordinaryRefreshChecking", "1");
+      }
+    });
+    observed.observe(document.body, { childList: true, subtree: true });
+  }, CHECKING);
+  await page.clock.fastForward(30_000);
+  await expect.poll(async () => (await devicesLog(page)).refreshCalls).toBe(before + 2);
+  expect(await page.evaluate(() => sessionStorage.getItem("ordinaryRefreshChecking"))).toBeNull();
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole("button", { name: "失効する" }).click();
+  await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBe(1);
+  await devicesHook(page, "finishRevoke");
+});
+
+test("L1: 共有の読み取りと押下が重なったら送信ゼロのまま案内し、選び直せる", async ({ page }) => {
+  const sheet = await openKit(page);
+  await expect(sheet.getByRole("button", { name: "失効する" })).toBeEnabled();
+  await page.evaluate(async (name) => {
+    const held = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    addEventListener(
+      "releaseSendLock",
+      () => {
+        released.resolve();
+      },
+      { once: true },
+    );
+    void navigator.locks.request(name, { mode: "shared" }, () => {
+      held.resolve();
+      return released.promise;
+    });
+    await held.promise;
+  }, LOCK);
+  await confirmRevoke(page, sheet);
+  await expect(sheet.getByText(SEND_BUSY)).toBeVisible();
+  await expect(sheet.getByText(ELSEWHERE)).toHaveCount(0);
+  expect((await devicesLog(page)).revokeCalls).toBe(0);
+  await page.evaluate(() => dispatchEvent(new Event("releaseSendLock")));
+  await confirmRevoke(page, sheet);
+  await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBe(1);
+  await devicesHook(page, "finishRevoke");
+});
 
 test("送っている間は、別のタブの同じ端末から送れない。終わったら一覧を読み直してから送れる", async ({
   context,

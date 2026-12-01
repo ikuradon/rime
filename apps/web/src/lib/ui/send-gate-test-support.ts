@@ -6,32 +6,37 @@
 
 /** 一つのブラウザの Web Lock（文書をまたぐ）。`hold` で、ほかの文書が持っていることにする。 */
 export function fakeLocks(): LockManager & { hold: (name: string) => () => void } {
-  const held = new Set<string>();
+  const held = new Set<Lock>();
+  const take = (lock: Lock): (() => void) => {
+    held.add(lock);
+    return () => {
+      held.delete(lock);
+    };
+  };
   return {
-    hold(name: string) {
-      held.add(name);
-      return () => {
-        held.delete(name);
-      };
-    },
+    hold: (name: string) => take({ name, mode: "exclusive" }),
     async request(
       name: string,
       options: LockOptions,
       callback: (lock: Lock | null) => unknown,
     ): Promise<unknown> {
       if (options.ifAvailable !== true) throw new Error("unexpected");
-      if (held.has(name)) return callback(null);
-      held.add(name);
+      const mode = options.mode ?? "exclusive";
+      if (
+        [...held].some(
+          (lock) => lock.name === name && (mode === "exclusive" || lock.mode === "exclusive"),
+        )
+      )
+        return callback(null);
+      const lock = { name, mode };
+      const release = take(lock);
       try {
-        const result = callback({ name, mode: "exclusive" });
-        if (result instanceof Promise) return await result;
-        return result;
+        return await callback(lock);
       } finally {
-        held.delete(name);
+        release();
       }
     },
-    query: () =>
-      Promise.resolve({ held: [...held].map((name) => ({ name, mode: "exclusive" as const })) }),
+    query: () => Promise.resolve({ held: [...held] }),
   } as LockManager & { hold: (name: string) => () => void };
 }
 

@@ -26,13 +26,13 @@ export type SendGateState =
   | "unsupported"
   | "unavailable";
 
-type Evidence = { generation: string | null; list: object | undefined };
+type Evidence = Pick<SendSnapshot, "generation" | "markerRevision"> & { list: object | undefined };
 type Memory = Map<string, Evidence | "observed">;
 
 export interface SendGateOptions {
   /** アカウントと対象の完全な鍵。表示中の対象がなければ undefined。 */
   key: () => string | undefined;
-  /** 検証した一覧を返す。一覧の識別を呼び出し元が管理する場合は true を返せる。 */
+  /** 検証した一覧を返す。list を省略する呼び出し元は true も返せる。 */
   reconcile: () => Promise<object | boolean | undefined>;
   /** 一覧が後から差し替わる画面では、実際に表示している一覧を返す。 */
   list?: () => object | undefined;
@@ -79,6 +79,10 @@ function markerSettled(snapshot: SendSnapshot): boolean {
   );
 }
 
+function needsSettlement(snapshot: SendSnapshot): boolean {
+  return snapshot.legacyCompletion !== null || !markerSettled(snapshot);
+}
+
 export class SendGate {
   state = $state<SendGateState>("idle");
   /** 照合後は操作の確かめを開き直す。 */
@@ -94,6 +98,7 @@ export class SendGate {
   #sending = false;
   #disposed = false;
   #sequence = 0;
+  #reconciling: number | undefined;
   #timer: ReturnType<typeof setInterval> | undefined;
 
   constructor(options: SendGateOptions) {
@@ -107,6 +112,7 @@ export class SendGate {
     $effect(() => {
       const key = options.key();
       untrack(() => {
+        if (this.#key === key) return;
         this.#sequence += 1;
         this.#stopPolling();
         this.#key = key;
@@ -119,9 +125,7 @@ export class SendGate {
       const list = options.list?.();
       if (this.state !== "idle") return;
       untrack(() => {
-        const evidence = this.#key === undefined ? undefined : this.#memory.get(this.#key);
-        if (evidence !== undefined && evidence !== "observed" && evidence.list !== list)
-          void this.#check();
+        this.#checkListChange(list);
       });
     });
     $effect(() => {
@@ -163,10 +167,7 @@ export class SendGate {
       return { sent: false, reason: "unavailable" };
     try {
       return await locks.request(SEND_PREFIX + key, { ifAvailable: true }, (lock) => {
-        if (lock === null) {
-          this.#memory.set(key, "observed");
-          return { sent: false, reason: "busy" };
-        }
+        if (lock === null) return { sent: false, reason: "busy" };
         return this.#sendHolding(key, store, run, stillSelected);
       });
     } finally {
@@ -185,8 +186,11 @@ export class SendGate {
     const snapshot = await store.snapshot(key);
     if (snapshot.kind === "unsupported") return { sent: false, reason: "unavailable" };
     if (snapshot.kind === "unreadable") return { sent: false, reason: "storage" };
-    if (!this.#isSelected(key) || !stillSelected() || this.#needsReconciliation(key, snapshot))
+    if (!this.#isSelected(key) || !stillSelected()) return { sent: false, reason: "unconfirmed" };
+    if (this.#needsReconciliation(key, snapshot)) {
+      if (!this.#isListRefresh(key, snapshot)) this.state = "checking";
       return { sent: false, reason: "unconfirmed" };
+    }
 
     const marker = newMarker("sending");
     if (!(await store.saveMarker(key, marker))) {
@@ -222,12 +226,32 @@ export class SendGate {
     return !this.#disposed && this.#key === key && this.#options.key() === key;
   }
 
+  #checkListChange(list: object | undefined): void {
+    // 自分の照合が更新した一覧は、取得後の鍵の中で照合する。
+    if (this.#key === undefined || this.#reconciling === this.#sequence) return;
+    const evidence = this.#memory.get(this.#key);
+    if (evidence !== undefined && evidence !== "observed" && evidence.list !== list)
+      void this.#check();
+  }
+
   #needsReconciliation(key: string, snapshot: SendSnapshot): boolean {
-    if (snapshot.legacyCompletion !== null || !markerSettled(snapshot)) return true;
+    if (needsSettlement(snapshot)) return true;
     const evidence = this.#memory.get(key);
     if (evidence === undefined) return snapshot.generation !== null;
     if (evidence === "observed") return true;
     return evidence.generation !== snapshot.generation || evidence.list !== this.#options.list?.();
+  }
+
+  #isListRefresh(key: string, snapshot: SendSnapshot): boolean {
+    const evidence = this.#memory.get(key);
+    return (
+      this.state === "idle" &&
+      evidence !== undefined &&
+      evidence !== "observed" &&
+      evidence.generation === snapshot.generation &&
+      evidence.markerRevision === snapshot.markerRevision &&
+      !needsSettlement(snapshot)
+    );
   }
 
   async #check(): Promise<void> {
@@ -240,8 +264,10 @@ export class SendGate {
     const sequence = ++this.#sequence;
     const current = (): boolean =>
       sequence === this.#sequence && this.#isSelected(key) && !this.#sending;
-    const before = await locks.request(SEND_PREFIX + key, { ifAvailable: true }, (lock) =>
-      lock === null || !current() ? null : store.snapshot(key),
+    const before = await locks.request(
+      SEND_PREFIX + key,
+      { ifAvailable: true, mode: "shared" },
+      (lock) => (lock === null || !current() ? null : store.snapshot(key)),
     );
     if (!current()) return;
     if (before === null) {
@@ -254,7 +280,12 @@ export class SendGate {
     } else if (this.#writeFailures.has(key)) {
       this.state = "unwritable";
     } else if (this.#needsReconciliation(key, before)) {
-      await this.#reconcile(key, locks, store, before, current);
+      this.#reconciling = sequence;
+      try {
+        await this.#reconcile(key, locks, store, before, current, this.#isListRefresh(key, before));
+      } finally {
+        if (this.#reconciling === sequence) this.#reconciling = undefined;
+      }
     } else {
       this.state = "idle";
     }
@@ -266,8 +297,9 @@ export class SendGate {
     store: SendGateStore,
     before: SendSnapshot,
     current: () => boolean,
+    background: boolean,
   ): Promise<void> {
-    this.state = "checking";
+    if (!background) this.state = "checking";
     let list: object | boolean | undefined;
     try {
       list = await this.#options.reconcile();
@@ -275,36 +307,63 @@ export class SendGate {
       list = false;
     }
     if (!current()) return;
-    if (list === false || list === undefined) {
-      this.state = "unchecked";
+    if (
+      list === false ||
+      list === undefined ||
+      (list === true && this.#options.list !== undefined)
+    ) {
+      if (!background) this.state = "unchecked";
       return;
     }
-    const evidence = list === true ? undefined : list;
-    const settled = await locks.request(SEND_PREFIX + key, { ifAvailable: true }, async (lock) => {
-      if (lock === null) return "busy";
-      if (!current()) return "changed";
-      const after = await store.snapshot(key);
-      if (
-        !current() ||
-        (this.#options.list !== undefined && this.#options.list() !== evidence) ||
-        after.kind !== "ready" ||
-        after.generation !== before.generation ||
-        after.legacyCompletion !== before.legacyCompletion ||
-        after.markerRevision !== before.markerRevision
-      )
-        return "changed";
-      const generation = await this.#settle(key, store, before, current);
-      if (!current()) return "changed";
-      if (generation === undefined) return "failed";
-      this.#memory.set(key, { generation, list: evidence });
-      this.revision += 1;
-      return "settled";
-    });
+    const evidence = list === true || this.#options.list === undefined ? undefined : list;
+    const writes = needsSettlement(before);
+    const settled = await locks.request(
+      SEND_PREFIX + key,
+      { ifAvailable: true, mode: writes ? "exclusive" : "shared" },
+      (lock) =>
+        lock === null
+          ? "busy"
+          : this.#finishReconciliation(key, store, before, current, evidence, background),
+    );
     if (!current()) return;
-    if (settled === "busy") this.#waitForLock(key);
-    else if (settled === "failed") this.#writeFailed(key);
+    if (settled === "busy") {
+      // 排他での片付けは、別の読み取りと重なることもある。
+      if (writes) this.#startPolling();
+      else this.#waitForLock(key);
+    } else if (settled === "failed") this.#writeFailed(key);
     else if (settled === "settled" && this.#options.list?.() === evidence) this.state = "idle";
     else void this.#check();
+  }
+
+  async #finishReconciliation(
+    key: string,
+    store: SendGateStore,
+    before: SendSnapshot,
+    current: () => boolean,
+    list: object | undefined,
+    background: boolean,
+  ): Promise<"changed" | "failed" | "settled"> {
+    if (!current()) return "changed";
+    const after = await store.snapshot(key);
+    if (
+      !current() ||
+      this.#options.list?.() !== list ||
+      after.kind !== "ready" ||
+      after.generation !== before.generation ||
+      after.legacyCompletion !== before.legacyCompletion ||
+      after.markerRevision !== before.markerRevision
+    )
+      return "changed";
+    const settled = needsSettlement(after) ? await this.#settle(key, store, after, current) : after;
+    if (!current()) return "changed";
+    if (settled === undefined) return "failed";
+    this.#memory.set(key, {
+      generation: settled.generation,
+      markerRevision: settled.markerRevision,
+      list,
+    });
+    if (!background) this.revision += 1;
+    return "settled";
   }
 
   async #settle(
@@ -312,8 +371,7 @@ export class SendGate {
     store: SendGateStore,
     before: SendSnapshot,
     current: () => boolean,
-  ): Promise<string | null | undefined> {
-    if (before.legacyCompletion === null && markerSettled(before)) return before.generation;
+  ): Promise<SendSnapshot | undefined> {
     const saved = before.marker;
     let marker: SendMarker | null = null;
     if (saved !== null && "generation" in saved) {
@@ -324,7 +382,11 @@ export class SendGate {
       if (!current()) return undefined;
     }
     const generation = marker?.generation ?? crypto.randomUUID();
-    return (await store.publish(key, generation, marker, true)) ? generation : undefined;
+    if (!(await store.publish(key, generation, marker, true))) return undefined;
+    const settled = await store.snapshot(key);
+    if (settled.kind === "ready" && settled.generation === generation && !needsSettlement(settled))
+      return settled;
+    return undefined;
   }
 
   #writeFailed(key: string): void {
@@ -335,6 +397,10 @@ export class SendGate {
   #waitForLock(key: string): void {
     this.#memory.set(key, "observed");
     this.state = this.#documentSending.has(key) ? "same-document" : "elsewhere";
+    this.#startPolling();
+  }
+
+  #startPolling(): void {
     this.#timer ??= setInterval(() => void this.#check(), POLL_MS);
   }
 

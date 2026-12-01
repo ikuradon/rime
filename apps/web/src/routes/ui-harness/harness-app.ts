@@ -36,7 +36,7 @@ interface HarnessAppConfig {
   /** 接続のシートの処理を作り物にする（`harness-connect.ts`）。 */
   connect?: HarnessConnectConfig;
   /** 端末のシートの処理（追加・照合・失効・復旧キット）を作り物にする（`harness-devices.ts`）。 */
-  devices?: boolean | "http";
+  devices?: boolean | "http" | "fresh-list";
   /**
    * 接続アプリのページの処理（一覧・承認・縮小・切断・再開）を作り物にする（`harness-clients.ts`）。作り物の
    * アカウントに、ページが読む signer・user の鍵と、`shared` なら版 2 を足す。
@@ -123,8 +123,8 @@ function finish(app: AppState, config: HarnessAppConfig): void {
     app.publishedMembers = new Set(list.devices.map((entry) => entry.device_key));
     app.persistent = true;
     app.push = "granted";
-    if (config.devices === true || config.devices === "http")
-      useHarnessDeviceEnv(harnessDeviceEnv(app, config.devices === "http"));
+    if (config.devices !== undefined && config.devices !== false)
+      useHarnessDeviceEnv(harnessDeviceEnv(app, config.devices));
     app.phase = "ready";
   } else if (config.phase === "failed") {
     app.failure = "試しの起動の失敗";

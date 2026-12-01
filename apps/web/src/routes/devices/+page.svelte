@@ -108,7 +108,10 @@
     pageLifetime.abort();
   }
   function restored(event: PageTransitionEvent): void {
-    if (event.persisted) restart();
+    if (event.persisted) {
+      restart();
+      deviceGate.recheck();
+    }
   }
   onMount(() => {
     addEventListener("pagehide", left);
@@ -548,17 +551,17 @@
   function askRevoke(device: DeviceInfo): void {
     const key = device.device_key;
     const revision = deviceGate.revision;
-    const roster = list;
     sheets.ask(
       revokeQuestion(device, self),
       () => {
         const current = selected;
-        return current?.device_key === key && deviceGate.revision === revision && list === roster
+        return current?.device_key === key && deviceGate.revision === revision
           ? revokeStage(current, self)
           : null;
       },
       () => {
-        void revoke(device);
+        const current = selected;
+        if (current !== undefined) void revoke(current);
       },
     );
   }
@@ -590,7 +593,15 @@
               selected === device &&
               !life.signal.aborted,
           );
-          if (!outcome.sent || life.signal.aborted) return;
+          if (life.signal.aborted) return;
+          if (!outcome.sent) {
+            if (outcome.reason === "busy")
+              messages.device.error =
+                "処理が重なりました。少し待ってから、操作をもう一度選んでください。";
+            if (outcome.reason === "unconfirmed")
+              messages.device.error = "一覧を確かめてから、操作をもう一度選んでください。";
+            return;
+          }
           messages.device.notice = notice(outcome.value);
           // 一覧の反映と公開の確認は外側の鍵を放してから行う。
           await app.refreshDevices().catch(ignore);

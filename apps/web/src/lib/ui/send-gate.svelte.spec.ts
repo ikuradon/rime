@@ -38,6 +38,89 @@ function gate(
 
 const ok = (): Promise<number> => Promise.resolve(1);
 
+test("M1: 世代と印が同じ一覧更新は、照合中も idle のままで確認の版を保つ", async () => {
+  const storage = memoryStorage();
+  storage.setItem(DONE, JSON.stringify({ v: 1, id: "before", at: 1 }));
+  const initial = {};
+  let list = $state.raw<object>(initial);
+  const displayed = (): object => list;
+  const pending = Promise.withResolvers<object>();
+  const read = vi.fn<() => Promise<object>>(() => pending.promise).mockResolvedValueOnce(initial);
+  const memory = new Map();
+  const subject = gate({ locks: fakeLocks(), storage, list: displayed, reconcile: read, memory });
+  await vi.waitFor(() => {
+    expect(subject.state).toBe("idle");
+  });
+  const revision = subject.revision;
+  flushSync(() => {
+    list = {};
+  });
+  try {
+    await vi.waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(2);
+    });
+    expect(subject.state).toBe("idle");
+    expect(subject.revision).toBe(revision);
+    const run = vi.fn<typeof ok>(ok);
+    expect(await subject.send(run)).toMatchObject({ sent: false, reason: "unconfirmed" });
+    expect(run).not.toHaveBeenCalled();
+  } finally {
+    pending.resolve(displayed());
+  }
+  await vi.waitFor(() => {
+    expect(memory.get(KEY)).toMatchObject({ list: displayed() });
+  });
+  expect(subject.revision).toBe(revision);
+});
+
+test("L1: 別文書の読み取り中にも、照合前後の共有読み取りができる", async () => {
+  const storage = memoryStorage();
+  storage.setItem(DONE, JSON.stringify({ v: 1, id: "before", at: 1 }));
+  const locks = fakeLocks();
+  const store = localSendGateStore(storage);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const a = gate({
+    locks,
+    storage,
+    store: {
+      ...store,
+      async snapshot(key) {
+        started.resolve();
+        await release.promise;
+        return store.snapshot(key);
+      },
+    },
+  });
+  await started.promise;
+  const b = gate({ locks, storage });
+  try {
+    await vi.waitFor(() => {
+      expect(b.state).not.toBe("checking");
+    });
+    expect(b.state).toBe("idle");
+    expect(a.state).toBe("checking");
+  } finally {
+    release.resolve();
+  }
+});
+
+test("L2: 一覧の識別を使う照合が true だけを返したら、読み直しを繰り返さず止める", async () => {
+  const storage = memoryStorage();
+  storage.setItem(DONE, "1");
+  const list = {};
+  const reconcile = vi
+    .fn<() => Promise<boolean>>(() => Promise.resolve(false))
+    .mockResolvedValueOnce(true)
+    .mockResolvedValueOnce(true);
+  const subject = gate({ locks: fakeLocks(), storage, list: () => list, reconcile });
+  await vi.waitFor(() => {
+    expect(subject.state).toBe("unchecked");
+  });
+  expect(reconcile).toHaveBeenCalledTimes(1);
+  expect(storage.getItem(DONE)).toBe("1");
+});
+
 function noCompletionWrite(): Storage {
   const storage = memoryStorage();
   const set = storage.setItem.bind(storage);
@@ -556,9 +639,6 @@ test("直し 4: 同じミリ秒に記録された別の完了を、照合済み�
     const locks = fakeLocks();
     const seed = gate({ locks, storage });
     expect(await seed.send(ok)).toEqual({ sent: true, value: 1 });
-    await vi.waitFor(() => {
-      expect(seed.state).toBe("idle");
-    });
     const ready = Promise.withResolvers<void>();
     const response = Promise.withResolvers<boolean>();
     let sendsSeen = 1;
@@ -582,9 +662,6 @@ test("直し 4: 同じミリ秒に記録された別の完了を、照合済み�
       }),
     ).toEqual({ sent: true, value: 1 });
     tick += 1;
-    await vi.waitFor(() => {
-      expect(seed.state).toBe("idle");
-    });
     response.resolve(true);
     await vi.waitFor(() => {
       expect(reader.state).toBe("idle");
@@ -605,9 +682,6 @@ test("直し 4: 照合の後に時計を戻しても、新しい完了は識別�
     const locks = fakeLocks();
     const seed = gate({ locks, storage });
     expect(await seed.send(ok)).toEqual({ sent: true, value: 1 });
-    await vi.waitFor(() => {
-      expect(seed.state).toBe("idle");
-    });
     const reconcile = vi.fn<() => Promise<boolean>>(() => Promise.resolve(true));
     const reader = gate({ locks, storage, reconcile });
     await vi.waitFor(() => {
@@ -619,9 +693,6 @@ test("直し 4: 照合の後に時計を戻しても、新しい完了は識別�
       expect(seed.state).toBe("idle");
     });
     expect(await seed.send(ok)).toEqual({ sent: true, value: 1 });
-    await vi.waitFor(() => {
-      expect(seed.state).toBe("idle");
-    });
     const run = vi.fn<() => Promise<number>>(ok);
     expect(await reader.send(run)).toMatchObject({ sent: false });
     expect(run).not.toHaveBeenCalled();

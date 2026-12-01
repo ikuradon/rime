@@ -68,7 +68,7 @@ function releaseAll<T>(waiting: Held<T>[], value: T): void {
 
 const EMOJI = new Uint8Array([1, 2, 3, 4, 5, 6, 7]);
 
-export function harnessDeviceEnv(app: AppState, useHttp: boolean): DeviceEnv {
+export function harnessDeviceEnv(app: AppState, mode: true | "http" | "fresh-list"): DeviceEnv {
   const hooks = harnessHooks();
   const signals: AbortSignal[] = [];
   const log: DeviceLog = {
@@ -119,6 +119,11 @@ export function harnessDeviceEnv(app: AppState, useHttp: boolean): DeviceEnv {
   const refresh = async (): Promise<DeviceList | undefined> => {
     log.refreshCalls += 1;
     if (sessionStorage.getItem(HOLD_REFRESH) === "1") await held(undefined, refreshes);
+    if (mode === "fresh-list") {
+      const list = structuredClone(server);
+      app.list = list;
+      return list;
+    }
     publish();
     return server;
   };
@@ -126,6 +131,7 @@ export function harnessDeviceEnv(app: AppState, useHttp: boolean): DeviceEnv {
   app.refreshDevices = async () => {
     await refresh();
   };
+  if (mode === "fresh-list") setInterval(() => void app.refreshDevices(true), 30_000);
   app.refreshMembership = () => {
     const members = new Set(server?.devices.map((device) => device.device_key));
     app.publishedMembers = members;
@@ -288,7 +294,7 @@ export function harnessDeviceEnv(app: AppState, useHttp: boolean): DeviceEnv {
     },
     revokeDevice: async (api, key) => {
       log.revokeCalls += 1;
-      if (useHttp) return revokeDevice(api, key);
+      if (mode === "http") return revokeDevice(api, key);
       await held(undefined, revokes);
       const kit = server?.devices.find((device) => device.device_key === key)?.kind;
       const state = kit === "recovery_kit" ? "revocation_pending" : "revoked";
@@ -302,7 +308,7 @@ export function harnessDeviceEnv(app: AppState, useHttp: boolean): DeviceEnv {
     },
     cancelRevocation: async (api, key) => {
       log.cancelCalls += 1;
-      if (useHttp) return cancelRevocation(api, key);
+      if (mode === "http") return cancelRevocation(api, key);
       await held(undefined, revokes);
       change(key, { state: "active" });
     },
