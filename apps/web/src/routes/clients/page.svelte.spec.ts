@@ -202,9 +202,11 @@ test("blocks with the server's generation, then lifts the block with chosen perm
   await waitFor(() => {
     expect(mocks.restrictClient).toHaveBeenCalledWith(expect.anything(), client, "block", 3);
   });
+  await waitForListIdle();
   mocks.listClients.mockResolvedValue([row(true)]);
   await user.click(screen.getByRole("button", { name: "一覧を更新する" }));
   expect(await sheet().findByText("ブロック中")).toBeTruthy();
+  await waitForListIdle();
   await user.click(sheet().getByRole("button", { name: "ブロックを解除する" }));
   await user.click(screen.getByRole("button", { name: "解除して承認する" }));
   await waitFor(() => {
@@ -667,6 +669,7 @@ test("the disconnect confirmation logs out the connection that was shown when it
   await waitFor(() => {
     expect(mocks.listClients).toHaveBeenCalledTimes(2);
   });
+  await waitForListIdle();
   await confirmIn(user, "このアプリを切断しますか？", "切断する");
   await waitFor(() => {
     expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
@@ -1012,6 +1015,7 @@ test("M2a: when another tab finished the same operation and cleared the saved da
   });
   // 別のタブが同じ操作を終えて保存を消した（この画面の再開は何も報告しない）。保存が無いことは根拠にしない:
   // 手元の操作で照合し、この操作の確定を確かめた。
+  await waitForListIdle();
   mocks.savedNarrowings.mockReturnValue([]);
   mocks.reapprovalOutcome.mockResolvedValue("reapproved");
   await user.click(screen.getByRole("button", { name: "一覧を更新する" }));
@@ -2487,6 +2491,7 @@ test("UI-S6b 4.2 の 8: 結果不明の印がある対象は「前の操作の�
     expect(refreshButton().disabled).toBe(false);
   });
   await user.click(sheet().getByRole("button", { name: "すべての許可を取り消す" }));
+  await waitForListIdle();
   await user.click(sheet().getByRole("button", { name: "ブロックする" }));
   await confirmIn(user, "このアプリをブロックしますか？", "ブロックする");
   await waitFor(() => {
