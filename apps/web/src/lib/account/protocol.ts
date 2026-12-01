@@ -1,7 +1,8 @@
 import type { EnrollmentReply, EnrollmentSpec, EnrollmentTicket } from "@rime/api-types";
-import { ApiFailure, opId, type DurableRequests } from "../api/index.ts";
-import type { PublicOperation } from "../api/durable.ts";
-import type { JsShareStore } from "../storage/index.ts";
+import { opId } from "../api/client.ts";
+import type { DurableRequests, PublicOperation } from "../api/durable.ts";
+import { ApiFailure } from "../api/error.ts";
+import type { JsShareStore } from "../storage/share-store.ts";
 import { checked, expectStep, isReply, isTicket } from "./responses.ts";
 import type { AccountWasm, EnrollmentMaterial } from "./wasm.ts";
 

@@ -123,6 +123,18 @@ function selectionFrom(value: unknown): SharedSelection | undefined {
   return undefined;
 }
 
+/** Diagnostics only (R1d-2): a missing or failing callback never changes what is saved. */
+function reportProjected(
+  projected: ((row: Pick<SharedApprovalRow, "fence" | "phase">) => void) | undefined,
+  { fence, phase }: SharedApprovalRow,
+): void {
+  try {
+    projected?.({ fence, phase });
+  } catch {
+    // The projection continues as if no one listened.
+  }
+}
+
 export class SharedMailbox {
   constructor(private readonly db: DbSource) {}
 
@@ -194,6 +206,8 @@ export class SharedMailbox {
     signal: AbortSignal,
     origin?: string,
     writer?: JobWriter,
+    /** Diagnostics only: the row this projection puts (the last one when it is retried). */
+    projected?: (row: Pick<SharedApprovalRow, "fence" | "phase">) => void,
   ): Promise<boolean> {
     const ids = { account, device, job: outcome.job_id };
     const ref = writer === undefined ? undefined : jobDevice(writer);
@@ -224,7 +238,7 @@ export class SharedMailbox {
             (acceptedBy === undefined || old.phase === "accepted")
           )
             return acceptedBy === undefined ? false : intentOnly;
-          return {
+          const next: SharedApprovalRow = {
             ...ids,
             fence: wait.fence,
             revision: ref.revision,
@@ -249,6 +263,8 @@ export class SharedMailbox {
               : {}),
             expiresAt: Date.now() + 48 * 60 * 60 * 1000,
           };
+          reportProjected(projected, next);
+          return next;
         },
         signal,
         ref,

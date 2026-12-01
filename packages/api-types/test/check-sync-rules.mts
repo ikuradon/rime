@@ -81,6 +81,9 @@ function validationFiles(tree: Snapshot) {
     const source = tree.read(file);
     if (source === undefined) continue;
     for (const { fileName } of ts.preProcessFile(source, true, true).importedFiles) {
+      // Reject local aliases before they can hide a dependency from the closure.
+      if (/^(?:#|\$lib(?:\/|$)|\/)/u.test(fileName))
+        throw new Error(`Sync validation requires a relative import in ${file}: ${fileName}`);
       let path;
       if (fileName.startsWith(".")) path = join(dirname(file), fileName);
       else if (fileName.startsWith("@rime/")) {

@@ -17,7 +17,13 @@
   import { listenForConfirmationNavigation } from "../lib/ui/confirm-navigation.ts";
   import { listenForNotificationLanding } from "../lib/ui/notification-landing.ts";
   import { watchApprovalsForSheets } from "../lib/ui/sheet/approval-watch.ts";
-  import { provideLandingProbe } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+  import { autoNavigation, provideLandingProbe } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+  import {
+    pageDocument,
+    reportApprovalSurface,
+    startApprovalPageDiagnostics,
+    type SurfaceHead,
+  } from "../lib/ui/approval-diagnostics.ts";
   import { leaveFromPage } from "../lib/ui/sheet/leave-guard.ts";
   import { startPageObserver, type PageObserver } from "../lib/observability/page.ts";
   import { CLEANUP_NOTIFICATIONS } from "../lib/worker/notification-cleanup.ts";
@@ -35,7 +41,7 @@
   // 必要な機能が足りない環境では、画面・登録・承認・SW の登録のどれも始めない。
   const reason = unsupportedReason(globalThis);
   const unsupported = reason !== null;
-  let approvalBanner = $state<{ count: number; query: string }>();
+  let approvalBanner = $state<{ count: number; query: string; head?: SurfaceHead }>();
   let diagnostics: WorkerDiagnostics | undefined;
   let pendingLanding: URL | undefined;
   let approvalWatcher: ReturnType<typeof watchApprovalsForSheets> | undefined;
@@ -124,11 +130,13 @@
                 window.location.assign(url);
               });
             },
-            (count, url) => {
-              approvalBanner =
-                url === undefined
-                  ? undefined
-                  : { count, query: new URL(url, location.origin).searchParams.toString() };
+            (count, url, head) => {
+              if (url === undefined) {
+                approvalBanner = undefined;
+                return;
+              }
+              const query = new URL(url, location.origin).searchParams.toString();
+              approvalBanner = head === undefined ? { count, query } : { count, query, head };
             },
           )
         : undefined;
@@ -137,6 +145,17 @@
       approvalWatcher = undefined;
       approvalBanner = undefined;
     };
+  });
+
+  // バナーを操作できる間（タブの画面で、シートが開いていない間）だけ、表示の診断に渡す（R1d-2）。
+  $effect(() => {
+    const banner = approvalBanner;
+    reportApprovalSurface(
+      "banner",
+      banner === undefined || !onTab || autoNavigation.holds > 0
+        ? undefined
+        : (banner.head ?? { count: banner.count }),
+    );
   });
 
   function navigateLanding(target: URL): void {
@@ -210,6 +229,9 @@
     else window.addEventListener("load", register, { once: true });
     const db = new Connection();
     diagnostics = new WorkerDiagnostics(db);
+    // 承認待ちの発見と案内の時刻の診断（R1d-2）。版 2 だけ。
+    const stopApprovalDiagnostics =
+      jobProtocol === 2 ? startApprovalPageDiagnostics(diagnostics) : () => {};
     const initialJob = confirmationJob(new URL(location.href));
     if (initialJob !== undefined)
       diagnostics.local("confirmation-route-committed", { job: initialJob, source: "load" });
@@ -243,6 +265,7 @@
       window.removeEventListener("load", register);
       stop();
       stopLanding();
+      stopApprovalDiagnostics();
       diagnostics = undefined;
       db.close();
       observer?.stop();
@@ -298,7 +321,9 @@
             );
             diagnostics?.local("confirmation-route-requested", {
               source: "banner",
+              surface: "banner",
               route: landingRoute(location.pathname),
+              doc: pageDocument,
               ...(job !== undefined && { job }),
             });
           }}

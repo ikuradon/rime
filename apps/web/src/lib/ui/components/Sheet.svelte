@@ -5,6 +5,12 @@
   import { resolve } from "$app/paths";
   import type { SheetController } from "../sheet/controller.svelte.ts";
   import { approvals } from "../sheet/auto-navigation.svelte.ts";
+  import {
+    approvalPageDiagnostics,
+    pageDocument,
+    reportApprovalSurface,
+  } from "../approval-diagnostics.ts";
+  import { confirmationJob, landingRoute } from "../confirmation-diagnostics.ts";
   import { followKeyboard } from "../sheet/keyboard.ts";
   import { lockScroll } from "../sheet/scroll-lock.ts";
   import ConfirmWindow from "./ConfirmWindow.svelte";
@@ -42,11 +48,36 @@
     const stopKeyboard = followKeyboard(dialog);
     return () => {
       unmounting = true;
+      reportApprovalSurface("sheet");
       stopKeyboard();
       if (dialog.open) dialog.close();
       unlock();
     };
   });
+
+  // 帯を操作できる間（確かめの窓が上に無い間）だけ、表示の診断に渡す（R1d-2）。
+  $effect(() => {
+    const pending = approvals.pending;
+    reportApprovalSurface(
+      "sheet",
+      pending === undefined || controller.confirming !== null
+        ? undefined
+        : (pending.head ?? { count: pending.count }),
+    );
+  });
+
+  function requestedFromBand(): void {
+    const query = approvals.pending?.query;
+    if (query === undefined) return;
+    const job = confirmationJob(new URL(`/confirm?${query}`, location.origin));
+    approvalPageDiagnostics()?.local("confirmation-route-requested", {
+      source: "banner",
+      surface: "sheet",
+      route: landingRoute(location.pathname),
+      doc: pageDocument,
+      ...(job !== undefined && { job }),
+    });
+  }
 
   function onCancel(event: Event): void {
     // Esc は制御が決める（ガード中は確かめの窓）。
@@ -148,7 +179,7 @@
   {#if approvals.pending !== undefined}
     <p class="sheet-approvals">
       <Icon name="lock" size="s" />
-      <a href={resolve(`/confirm?${approvals.pending.query}`)}>
+      <a href={resolve(`/confirm?${approvals.pending.query}`)} onclick={requestedFromBand}>
         承認待ちが {approvals.pending.count} 件あります
       </a>
     </p>

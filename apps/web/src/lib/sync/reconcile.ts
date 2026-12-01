@@ -1,7 +1,8 @@
 // oxlint-disable import/max-dependencies -- terminal lookup is shared by rotation, confirmation and page sync
 import type { JobOutcome } from "@rime/api-types";
 import { Jobs } from "../signer/jobs.ts";
-import { ApiFailure, type ApiClient } from "../api/index.ts";
+import type { ApiClient } from "../api/client.ts";
+import { ApiFailure } from "../api/error.ts";
 import { historyFromOutcome, historyRetention, outcomeRetention } from "./shared-state.ts";
 import type { SharedState } from "./shared-types.ts";
 import { resolve, type State } from "./state.ts";
