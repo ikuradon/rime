@@ -164,15 +164,8 @@ for (const [label, device] of [
         await dragDown(page, 140);
         await expect(sheet).toBeVisible();
       }
-      // アプリの中のリンクも取り消して、理由の一行だけ。
-      await page
-        .locator('nav a[href="/history"]')
-        .first()
-        .evaluate((link: HTMLElement) => {
-          link.click();
-        });
-      await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
-      await expect(sheet).toBeVisible();
+      // アプリの中のリンクの取り消しは、次の試験で見る（SvelteKit はリンクの遷移を、画面を描いた後に始める。
+      // 取り消されたことを理由の一行で見てから送信を終えないと、終えた後に遷移が始まってシートごと離れる）。
 
       // 送信は Web Lock を取ってから始まる。始まってから作り物の返答を返す。
       await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
@@ -214,6 +207,37 @@ for (const [label, device] of [
       await expect(again.getByText("有効", { exact: true })).toBeVisible();
       // ガードから来た理由の一行（「送っています…」）は、送信が終わったら消す（2.3）。
       await expect(again.getByText(SENDING)).toHaveCount(0);
+    });
+
+    test("送信中にアプリの中のリンクを押しても遷移せず、理由の一行だけ。送信が終わってもシートは開いたまま", async ({
+      page,
+    }) => {
+      await start(page);
+      const sheet = await openRow(page, KIT, KIT_PREFIX);
+      await sheet.getByRole("button", { name: "失効する" }).click();
+      await confirmWindow(page).getByRole("button", { name: "失効する" }).click();
+      // 送信は Web Lock を取ってから始まる。始まってから、リンクを押す。
+      await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBe(1);
+      const reason = sheet.getByRole("status").filter({ hasText: SENDING });
+      await expect(reason).toHaveCount(0);
+      await page
+        .locator('nav a[href="/history"]')
+        .first()
+        .evaluate((link: HTMLElement) => {
+          link.click();
+        });
+      // SvelteKit はリンクの遷移を、画面を描いた後に始める。取り消された結果（理由の一行）が出るのを見てから、
+      // 送信を終える（ガードが外れた後に遷移が始まると、取り消されずにシートごと離れる）。
+      await expect(reason).toBeVisible();
+      await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
+      await expect(sheet).toBeVisible();
+      await expect(page.getByRole("alertdialog")).toHaveCount(0);
+      await devicesHook(page, "finishRevoke");
+      await expect(sheet.getByText(KIT_REVOKED)).toBeVisible();
+      await expect(sheet).toBeVisible();
+      await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
+      await expect(reason).toHaveCount(0);
+      expect(await sameDocument(page)).toBe(true);
     });
 
     test("送信中の戻る（hold）の後でも、次に開く失効の確かめを Esc で閉じると焦点は「失効する」へ戻る", async ({
@@ -336,12 +360,14 @@ test.describe("端末の詳細を開いている間の失効（3.3 の「開い�
     await sheet.getByRole("button", { name: "失効する" }).click();
     await confirmWindow(page).getByRole("button", { name: "失効する" }).click();
     await expect(sheet.getByRole("button", { name: "失効する" })).toBeDisabled();
+    // 送信は Web Lock を取ってから始まる。始まる前に失効（アカウントが無くなる）を起こすと、送る処理が何もせずに
+    // 終わってガードが外れ、シートが閉じる。送信が始まった（作り物の返答を待っている）のを見てから起こす。
+    await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
     await harnessCall(page, "revoke");
-    await page.waitForTimeout(300);
+    // 失効が画面に届いた（一覧の上は「登録済みの端末でだけ使えます。」）後も、ガード中のシートは閉じない。
+    await expect(page.getByText("登録済みの端末でだけ使えます。")).toBeVisible();
     await expect(sheet).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
-    // 送信は Web Lock を取ってから始まる。始まってから作り物の返答を返す。
-    await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
     await devicesHook(page, "finishRevoke");
     await expect(page.locator("dialog.sheet")).toHaveCount(0);
     await expect(page).toHaveURL(/\/devices$/u);

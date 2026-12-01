@@ -5,12 +5,31 @@
 // - probe: `VITE_RIME_UI_HARNESS=1` と `VITE_RIME_NOTIFICATION_PROBE=1`（通知の診断の検証のビルド。UI-S2 のゲート）。
 // - bfcache: shipping と同じビルドを、BFCache に入れる配信（`no-store` なし）と、BFCache を止めない Chromium で動かす
 //   （文書を実際に離れて戻ったときのページの寿命。UI-S4 のレビュー t279 の F2）。
+// 配信のポートは、`RIME_UI_PORT_BASE` から四つ続ける（既定は 4310: shipping=4310・leave=4311・probe=4312・bfcache=4313）。
+// 並行して動く別の作業の木どうしで、同じポートを取り合わないための指定。CI は指定せず、既定のまま。
 import { defineConfig } from "@playwright/test";
 
-const shipping = "http://127.0.0.1:4310";
-const leave = "http://127.0.0.1:4311";
-const probe = "http://127.0.0.1:4312";
-const bfcache = "http://127.0.0.1:4313";
+const DEFAULT_PORT_BASE = 4310;
+const PORT_COUNT = 4;
+
+/** `RIME_UI_PORT_BASE`（未指定なら既定）。四つ続けて使うので、1024 以上で 65535 に収まる整数だけ受ける。 */
+function portBase(): number {
+  const raw = process.env["RIME_UI_PORT_BASE"];
+  if (raw === undefined || raw === "") return DEFAULT_PORT_BASE;
+  const base = Number(raw);
+  if (!Number.isInteger(base) || base < 1024 || base + PORT_COUNT - 1 > 65_535)
+    throw new Error(
+      `RIME_UI_PORT_BASE must be an integer from 1024 to ${65_535 - PORT_COUNT + 1}: ${raw}`,
+    );
+  return base;
+}
+
+const base = portBase();
+const [shippingPort, leavePort, probePort, bfcachePort] = [base, base + 1, base + 2, base + 3];
+const shipping = `http://127.0.0.1:${shippingPort}`;
+const leave = `http://127.0.0.1:${leavePort}`;
+const probe = `http://127.0.0.1:${probePort}`;
+const bfcache = `http://127.0.0.1:${bfcachePort}`;
 
 export default defineConfig({
   testDir: "e2e",
@@ -22,22 +41,22 @@ export default defineConfig({
   use: { browserName: "chromium", trace: "retain-on-failure" },
   webServer: [
     {
-      command: "node e2e/serve.mjs ../../target/ui-harness/build 4310",
+      command: `node e2e/serve.mjs ../../target/ui-harness/build ${shippingPort}`,
       url: `${shipping}/ui-harness`,
       reuseExistingServer: false,
     },
     {
-      command: "node e2e/serve.mjs ../../target/ui-leave/build 4311",
+      command: `node e2e/serve.mjs ../../target/ui-leave/build ${leavePort}`,
       url: `${leave}/ui-harness`,
       reuseExistingServer: false,
     },
     {
-      command: "node e2e/serve.mjs ../../target/ui-probe/build 4312",
+      command: `node e2e/serve.mjs ../../target/ui-probe/build ${probePort}`,
       url: `${probe}/ui-harness`,
       reuseExistingServer: false,
     },
     {
-      command: "node e2e/serve.mjs ../../target/ui-harness/build 4313 cache",
+      command: `node e2e/serve.mjs ../../target/ui-harness/build ${bfcachePort} cache`,
       url: `${bfcache}/ui-harness`,
       reuseExistingServer: false,
     },
