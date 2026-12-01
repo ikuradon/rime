@@ -82,6 +82,42 @@ void test("CI also checks a dependency removed by the candidate", () => {
   }, /without a new rules_id/u);
 });
 
+void test("CI preserves pre-release history and enforces the immutable repair reread baseline", () => {
+  const spec = "apps/web/src/lib/sync/repair-reread.spec.ts";
+  const alternative = "apps/web/src/lib/sync/other.spec.ts";
+  const files = { [spec]: "", [alternative]: "" };
+  const repair_reread = { decision: "unchanged", test: spec };
+  const start = { ...next, repair_reread_start: true, repair_reread };
+  const successor = { ...next, rules_id: "03".repeat(32) };
+  const compatible = { ...successor, repair_reread };
+  const before = snapshot([original, start], files);
+  const check = (...entries: (typeof original)[]) =>
+    checkRulesChange(before, snapshot(entries, files), [manifestFile]);
+  doesNotThrow(() => check(original, start, compatible));
+  doesNotThrow(() =>
+    check(original, start, {
+      ...successor,
+      series: 2,
+      decision: "incompatible",
+    }),
+  );
+  throws(() => check(original, start, successor), /require the release repair_reread test/u);
+  const invalid = [
+    { ...compatible, repair_reread: { ...repair_reread, decision: "changed" } },
+    { ...compatible, repair_reread: { ...repair_reread, test: "missing.spec.ts" } },
+  ];
+  for (const entry of invalid) {
+    throws(() => check(original, start, entry), /Invalid repair_reread decision or test/u);
+  }
+  const differentTest = { ...compatible, repair_reread: { ...repair_reread, test: alternative } };
+  throws(() => check(original, start, differentTest), /require the release repair_reread test/u);
+  const duplicateStart = { ...compatible, repair_reread_start: true };
+  throws(() => check(original, start, duplicateStart), /Invalid repair_reread_start/u);
+  throws(() => check(original, next, compatible), /append-only/u);
+  const rewrittenStart = { ...start, repair_reread: differentTest.repair_reread };
+  throws(() => check(original, rewrittenStart), /append-only/u);
+});
+
 const repo = new URL("../../../", import.meta.url);
 
 function checkout() {
