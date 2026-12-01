@@ -53,7 +53,7 @@ export function stage(label, action) {
   });
 }
 
-async function jobAfter(server, client, previous) {
+export async function jobAfter(server, client, previous) {
   await expect
     .poll(
       () => {

@@ -1,6 +1,6 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP and SQLite values. */
 import { expect } from "@playwright/test";
-import { requestSignature, stage, test, twoDevices, verifySignature } from "./flow.mjs";
+import { jobAfter, requestSignature, stage, test, twoDevices, verifySignature } from "./flow.mjs";
 import { webOrigin } from "./server.mjs";
 import { createKit, recover, rejectMissingLog } from "./browser.mjs";
 
@@ -32,11 +32,18 @@ async function migration({ world }) {
   const oldKit = server.membership().find(({ kit }) => kit !== null);
   const publicKey = keys.find(({ purpose }) => purpose === "user").key;
   const versions = [first.version(), second.version()];
-  await stage("sign with the legacy client and drain its job", async () => {
-    const { request, job } = await requestSignature(server, client, "C3 legacy signature");
-    await first.deliver(job);
-    await verifySignature(server, client, request, publicKey, owner.key);
-  });
+  const legacy = await stage(
+    "refuse shared startup with a live legacy job and drain it",
+    async () => {
+      const { request, job } = await requestSignature(server, client, "C3 legacy signature");
+      await expect(server.restart("shared")).rejects.toThrow("rime-server exited with code 1");
+      await server.restart("legacy");
+      await client.reconnect();
+      await first.deliver(job);
+      const finished = await verifySignature(server, client, request, publicKey, owner.key);
+      return { request, finished };
+    },
+  );
 
   await stage("refuse mismatched products and then roll back an unmarked store", async () => {
     // Leave the browser profiles and their registrations intact during the restart.
@@ -66,6 +73,17 @@ async function migration({ world }) {
     expect(server.latest(client.key).signed).toBe(1);
     await verifySignature(server, client, request, publicKey, paired.key);
     expect(JSON.stringify(server.keys()) === JSON.stringify(keys)).toBe(true);
+  });
+
+  await stage("verify the old decision is replayed without another A signature", async () => {
+    const previous = server.latest(client.key).job;
+    await client.replay(legacy.request);
+    await second.deliver(await jobAfter(server, client, previous));
+    await expect.poll(() => server.latest(client.key).state).toBe("completed");
+    const replayed = server.latest(client.key);
+    expect(replayed.response === legacy.finished.response).toBe(true);
+    expect(replayed.signed).toBe(0);
+    expect(client.count(legacy.request.id)).toBe(1);
   });
 
   await stage("open the existing file in the updated kit and confirm self-revocation", async () => {

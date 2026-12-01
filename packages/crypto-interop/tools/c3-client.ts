@@ -106,8 +106,7 @@ export async function c3Client(uri: string, relayUrl: string) {
   const replies = new Map<string, Map<string, string>>();
   let transport = await subscribeReplies(relayUrl, signer, key, conversation, replies);
 
-  async function send(method: string, params: string[]) {
-    const id = randomUUID();
+  async function send(method: string, params: string[], id: string = randomUUID()) {
     const content = nip44.encrypt(JSON.stringify({ id, method, params }), conversation);
     await transport.relay.publish(
       finalizeEvent(
@@ -138,6 +137,8 @@ export async function c3Client(uri: string, relayUrl: string) {
       const id = await send("sign_event", [JSON.stringify(draft)]);
       return { id, draft };
     },
+    replay: ({ id, draft }: { id: string; draft: EventTemplate }) =>
+      send("sign_event", [JSON.stringify(draft)], id),
     count: (id: string) => replies.get(id)?.size ?? 0,
     connected: (id: string) => replies.get(id)?.values().next().value === bunkerSecret,
     responseId: (id: string) => replies.get(id)?.keys().next().value,
