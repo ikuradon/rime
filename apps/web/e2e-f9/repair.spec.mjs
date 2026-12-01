@@ -131,21 +131,35 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
     });
 
     await stage(
-      "a kit that cannot read the log during the round shows only the verified count",
+      "L138: a kit never diagnosed before the round reads the chain, sees the round and cancels it",
       async () => {
-        const reader = await world.kitPage();
-        await reader.goto(kitOrigin);
-        await reader.getByLabel("復旧キットのファイル").setInputFiles(first);
+        // 回の前に開いていない、T の外の適格なキット。回の占有中でも公開鎖を読み（L138）、診断し、回を照会して中止する。
+        const fresh = await world.kitPage();
+        await openKit(fresh, first);
+        await status(fresh, "権限ログが最初に読めなくなった位置");
+        await button(fresh, "復旧を始める").click();
         await status(
-          reader,
-          "アカウントの復旧が進行中です。失効対象は 1 件です。記録をまだ確認できないため、署名と設定の変更は止めたままです。",
+          fresh,
+          "別のキットでアカウントの復旧が進行中です。失効対象は端末とキットを合わせて 1 件です。",
         );
-        await shoot(reader, "kit-in-progress", pictures);
+        await shoot(fresh, "kit-occupied-undiagnosed", pictures);
+        await button(fresh, "この復旧を中止する").click();
+        await status(
+          fresh,
+          "この回は終了しました。履歴の確認が終わるまで署名と設定の変更は止めています。",
+        );
       },
     );
 
+    await stage("the second kit begins another round after the cancellation", async () => {
+      await secondKit.reload();
+      await openKit(secondKit, second);
+      await button(secondKit, "復旧を始める").click();
+      await status(secondKit, "一覧の端末とキットを失効させます。");
+    });
+
     await stage(
-      "an eligible kit outside T cancels the round before the publish intent",
+      "an eligible kit diagnosed before the round also cancels the next round before the publish intent",
       async () => {
         await button(firstKit, "復旧を始める").click();
         await status(
