@@ -297,3 +297,24 @@ for (const [kind, text, retry] of [
     ).toHaveCount(retry ? 1 : 0);
   });
 }
+
+test("7 章: 完了待ちの確かめの窓を出している間に成功すると、窓は閉じ、焦点は制御の戻し先ではなく成功の文", async ({
+  page,
+}) => {
+  await start(page);
+  const sheet = await openAdd(page);
+  await begin(page);
+  await advanceTo(page, "V2");
+  await expect.poll(async () => (await sasLog(page)).completedCalls).toBe(1);
+  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
+  await expectWindow(page, "追加の途中で閉じますか？", BODY_VERIFIED, ["シートに戻る", "閉じる"]);
+  await devicesHook(page, "complete");
+  await expect(confirmWindow(page)).toHaveCount(0);
+  const success = sheet.getByRole("region", { name: "絵文字で照合する" }).getByText(TEXT.added);
+  await expect(success).toBeVisible();
+  await expect(success).toBeInViewport();
+  await expect(success).toBeFocused();
+  await page.waitForTimeout(300);
+  await expect(success).toBeFocused();
+  await expect(sheet.getByRole("button", { name: "照合画面を閉じる" })).toHaveCount(0);
+});
