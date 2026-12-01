@@ -1224,9 +1224,8 @@ pub(super) fn verify_range(
 mod registration_tests {
   use super::*;
 
-  #[test]
   #[allow(clippy::unwrap_used, reason = "synthetic registry fixture")]
-  fn recorded_pair_activation_without_membership_is_not_legacy() {
+  fn partial_registration_fixture() -> (Connection, LogRepairRound) {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
       "CREATE TABLE devices (device_key BLOB, state TEXT);
@@ -1264,6 +1263,13 @@ mod registration_tests {
         head: head(3),
       },
     };
+    (db, round)
+  }
+
+  #[test]
+  #[allow(clippy::unwrap_used, reason = "synthetic registry fixture")]
+  fn recorded_pair_activation_without_membership_is_not_legacy() {
+    let (db, round) = partial_registration_fixture();
     assert_eq!(
       registrations(&db, &round).unwrap(),
       [] as [RepairEnrollment; 0]
@@ -1280,5 +1286,20 @@ mod registration_tests {
     db.execute("UPDATE log_repair_evidence_floor SET seq = 3", [])
       .unwrap();
     assert!(registrations(&db, &round).is_err());
+  }
+
+  #[test]
+  #[allow(clippy::unwrap_used, reason = "synthetic registry fixture")]
+  fn recorded_pair_activation_within_migration_range_is_not_legacy() {
+    let (db, round) = partial_registration_fixture();
+    db.execute(
+      "INSERT INTO log_repair_evidence_floor VALUES (zeroblob(32), ?1)",
+      [round.range.head.seq],
+    )
+    .unwrap();
+    assert_eq!(
+      registrations(&db, &round).unwrap(),
+      [] as [RepairEnrollment; 0]
+    );
   }
 }
