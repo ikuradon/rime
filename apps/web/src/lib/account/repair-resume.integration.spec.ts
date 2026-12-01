@@ -234,8 +234,8 @@ test.skipIf(!available)(
         try {
           await kit.offer(n.opened.recipient());
           await n.opened.activateRepair();
-          // 回が始まった後の時刻に予約の期限が来た（期限は元の時刻で墓標になり、K の受信時刻より前でも数える）。
-          world.server.moveKitDeadline(spare, begun.round.expires_at - 30 * 60 + 1);
+          // 回の開始の秒に予約の期限が来た（既に到来済み。期限は元の時刻で墓標になり、K の受信時刻より前でも数える）。
+          world.server.moveKitDeadline(spare, begun.round.expires_at - 30 * 60);
           const capsule = await kit.handoff();
           expect(kit.expiredKits).toEqual([spare]);
           expect(capsule.kits).not.toContain(spare);
@@ -289,7 +289,7 @@ test.skipIf(!available)(
         if (begun.kind !== "own") throw new Error("expected own round");
         expect(kit.targets(await kit.list()).map((entry) => entry.key)).toContain(target);
         // 回の開始の後、同意の前に、対象のキットの予約の期限が来る（サーバはメンバー版を進める）。
-        world.server.moveKitDeadline(target, begun.round.expires_at - 30 * 60 + 1);
+        world.server.moveKitDeadline(target, begun.round.expires_at - 30 * 60);
         await kit.revoke();
         expect(
           (await kit.list()).devices.find((device) => device.device_key === target)?.state,
