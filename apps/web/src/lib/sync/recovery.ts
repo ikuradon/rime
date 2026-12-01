@@ -11,7 +11,7 @@ import { emptyState, provisionalId } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
 import type { RecoveryWasm } from "./wasm.ts";
-import { encodeLogRecord, invariant } from "./wire.ts";
+import { encodeLogRecord, invariant, updateRequired } from "./wire.ts";
 import type { RecoveryCapsule } from "./recovery-capsule.ts";
 
 /** No epoch keys or kit credentials leave this reader. */
@@ -131,6 +131,8 @@ export async function stageRecoveredLog(
   await readLatest(options, row, 0, capsule.head);
   invariant(row.epoch > 0);
   if (row.state !== undefined) writableCheckpointVersion(options.api.protocol, row);
+  // Following an epoch without a wrap drops its state but retains already read versions.
+  else if ((row.plaintextVersion ?? 1) > options.api.protocol) throw updateRequired;
   const state = restore(capsule, options);
   writableCheckpointVersion(options.api.protocol, { state });
   verifyGrant(options, row, capsule.grant);

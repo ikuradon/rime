@@ -14,7 +14,7 @@ import {
 } from "../storage/index.ts";
 import { exportRecovery, readKitLog } from "../sync/recovery.ts";
 import { sameHead } from "../sync/read.ts";
-import { unverifiedLogBasis, type LogBasis } from "../sync/log-basis.ts";
+import { throwLogBasisFailure, unverifiedLogBasis, type LogBasis } from "../sync/log-basis.ts";
 import type { RecoveryWasm } from "../sync/wasm.ts";
 import {
   devices,
@@ -121,7 +121,7 @@ export class RecoveryKit {
       const row = await readKitLog(reader, this.source.anchor, basis?.head);
       this.verifiedHead = row.head;
     } catch (error) {
-      if (this.basis !== undefined) throw unverifiedLogBasis;
+      if (this.basis !== undefined) throwLogBasisFailure(error);
       throw error;
     }
   }

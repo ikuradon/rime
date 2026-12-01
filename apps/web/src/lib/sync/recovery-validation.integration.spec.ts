@@ -1,5 +1,5 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines -- Exercises complete kit and receiver traffic with the signed-log fixture.
-import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+import { afterAll, assert, beforeAll, expect, test } from "vite-plus/test";
 import { cancelRevocation, devices, recoverySource, revokeDevice } from "../account/index.ts";
 import {
   available,
@@ -21,15 +21,16 @@ import type { SyncRecords } from "@rime/api-types";
 import { appendRaw } from "./signed-record-support.ts";
 import { openPermissionLog } from "./log.ts";
 import { publishMembership } from "./membership.ts";
-import { unverifiedLogBasis } from "./log-basis.ts";
+import { unverifiedLogBasis, verifyLogBasis } from "./log-basis.ts";
 import { LogStore } from "./store.ts";
 import type { SessionApproval } from "./types.ts";
-import { encodeLogRecord } from "./wire.ts";
+import { encodeLogRecord, updateRequired } from "./wire.ts";
+import { serverInfo } from "../api/test-support.ts";
 
 const allowedOrigin = "https://kit.rime.example";
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(7, allowedOrigin);
+  if (available) server = await launchDeviceServer(10, allowedOrigin);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -107,10 +108,154 @@ test.skipIf(!available).each([
   30_000,
 );
 
+function switchedProtocol(): typeof fetch {
+  let version: 1 | 2 = 1;
+  return (input, init) => {
+    const path = new URL(requestUrl(input)).pathname;
+    if (path === "/v1/server") {
+      return Promise.resolve(
+        Response.json({ ...serverInfo(version), server_time: Math.floor(Date.now() / 1000) }),
+      );
+    }
+    if (path.startsWith("/v1/sync/records/after/")) {
+      version = 2;
+      return Promise.resolve(Response.json({ error: { code: "unauthorized" } }, { status: 401 }));
+    }
+    return server.forward(input, init);
+  };
+}
+
+test.skipIf(!available)(
+  "keeps the confirmed protocol mismatch on both paths that check a diagnostic head",
+  async () => {
+    const first = await owner(server, 7);
+    const file = await createKit(server, first);
+    const db = emptyDb();
+    try {
+      const wasm = await wasmOf();
+      const { publicOrigin } = server;
+      const basis = { accountId: first.account, head: (await current(first.log)).head };
+      const api = server.signed(first.key, switchedProtocol());
+      const results = await Promise.allSettled([
+        verifyLogBasis(
+          {
+            wasm,
+            api,
+            key: first.key,
+            accountId: first.account,
+            anchor: first.anchor,
+          },
+          basis,
+        ),
+        RecoveryKit.open(wasm, db, publicOrigin, file.file, switchedProtocol(), basis).then(
+          (kit) => {
+            kit.free();
+            return true;
+          },
+        ),
+      ]);
+      expect(results).toMatchObject([
+        { status: "rejected", reason: { code: "protocol_mismatch" } },
+        { status: "rejected", reason: { code: "protocol_mismatch" } },
+      ]);
+    } finally {
+      db.close();
+      file.file.fill(0);
+      dispose(first);
+    }
+  },
+  30_000,
+);
+
+test.skipIf(!available)(
+  "keeps the update reason when the chain extends the diagnostic head with an unknown format",
+  async () => {
+    const first = await owner(server, 8);
+    const file = await createKit(server, first);
+    const db = emptyDb();
+    try {
+      const wasm = await wasmOf();
+      const { publicOrigin, forward } = server;
+      const snapshot = await current(first.log);
+      const basis = { accountId: first.account, head: snapshot.head };
+      expect(
+        await appendRaw(server, first, first.account, snapshot, { ...wrongB, v: 9 }, wrongB),
+      ).toMatchObject({ result: "appended" });
+      const rejected = { status: "rejected", reason: updateRequired };
+      expect(
+        await Promise.allSettled([
+          verifyLogBasis(
+            {
+              wasm,
+              api: server.signed(first.key),
+              key: first.key,
+              accountId: first.account,
+              anchor: first.anchor,
+            },
+            basis,
+          ),
+          RecoveryKit.open(wasm, db, publicOrigin, file.file, forward, basis).then((kit) => {
+            kit.free();
+            return true;
+          }),
+        ]),
+      ).toEqual([rejected, rejected]);
+    } finally {
+      db.close();
+      file.file.fill(0);
+      dispose(first);
+    }
+  },
+  30_000,
+);
+
+test.skipIf(!available)(
+  "refuses a writable capsule when the receiver already observed plaintext beyond its writer limit",
+  async () => {
+    const first = await owner(server, 6);
+    const file = await createKit(server, first);
+    const attempt = await beginRecovery(server, file.file);
+    try {
+      await attempt.browser.activate();
+      const capsule = await attempt.kit.handoff();
+      const scope = { origin: server.publicOrigin, accountId: first.account };
+      await current(first.log);
+      const row = await new LogStore({
+        ...scope,
+        deviceKey: first.key.publicKey,
+        db: first.db,
+      }).read();
+      assert(row !== undefined);
+      const store = new LogStore({ ...scope, deviceKey: attempt.id, db: attempt.web });
+      // A device may have read a newer plaintext before it reached an epoch
+      // for which it has no wrap. The watermark belongs to the verified chain.
+      expect(
+        await store.save(undefined, {
+          ...row,
+          state: undefined,
+          wrap: undefined,
+          plaintextVersion: 3,
+        }),
+      ).toBe(true);
+      await expect(attempt.browser.stage(capsule)).rejects.toBe(updateRequired);
+      expect(await store.readRecovery()).toBeUndefined();
+      expect(device(await devices(server.signed(first.key)), file.key)?.state).toBe("active");
+    } finally {
+      attempt.browser.free();
+      attempt.kit.free();
+      attempt.web.close();
+      attempt.kitDb.close();
+      file.file.fill(0);
+      dispose(first);
+    }
+  },
+  30_000,
+);
+
 test.skipIf(!available)(
   "requires the transferred hash and checks B before staging and self-revocation",
   async () => {
-    const first = await owner(server, 6);
+    const first = await owner(server, 9);
     const file = await createKit(server, first);
     const attempt = await beginRecovery(server, file.file);
     try {

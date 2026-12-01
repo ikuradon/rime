@@ -1,9 +1,16 @@
 import type { SyncHead } from "@rime/api-types";
+import { ApiFailure } from "../api/error.ts";
 import { firstLocalLog, readLatest, type Reader } from "./read.ts";
-import { hex, u64 } from "./wire.ts";
+import { hex, u64, updateRequired } from "./wire.ts";
 
 export const unverifiedLogBasis = new Error("unverified permission log basis");
 export const unverifiedLogBasisMessage = "別の端末でも最新の状態を確認できていません。";
+
+export function throwLogBasisFailure(error: unknown): never {
+  if (error === updateRequired) throw updateRequired;
+  if (error instanceof ApiFailure && error.code === "protocol_mismatch") throw error;
+  throw unverifiedLogBasis;
+}
 
 export interface LogBasis {
   readonly accountId: string;
@@ -39,7 +46,7 @@ export async function verifyLogBasis(
     const row = firstLocalLog(reader.wasm, reader.anchor);
     await readLatest(reader, row, basis.head.seq, undefined, basis.head);
     if (row.state === undefined || row.wrap === undefined) throw unverifiedLogBasis;
-  } catch {
-    throw unverifiedLogBasis;
+  } catch (error) {
+    throwLogBasisFailure(error);
   }
 }
