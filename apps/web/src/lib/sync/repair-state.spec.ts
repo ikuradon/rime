@@ -79,6 +79,6 @@ it("writes a candidate that the ordinary checkpoint reader accepts", () => {
 
 it("stops when P has a policy this client cannot write", () => {
   const source = previous();
-  if (source.shared) source.shared.policy = emptyPolicyState();
+  source.shared = { ...emptySharedState(), policy: emptyPolicyState() };
   expect(() => repairedState(source, new Map(), head)).toThrow(updateRequired);
 });

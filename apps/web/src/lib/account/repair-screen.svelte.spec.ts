@@ -1,3 +1,4 @@
+// oxlint-disable vitest/require-mock-type-parameters, vitest/no-conditional-in-test, vitest/require-to-throw-message -- The fake kit's members keep the screen's call types; defaults are fixture setup.
 // F9 R-b のキットの画面（apps/kit の Repair.svelte）。L73 の文と、同意の前に失効へ進めないこと、
 // 照会した別の回の中止、キット自身が対象のときの表示を確かめる。
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";

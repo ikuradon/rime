@@ -1,3 +1,4 @@
+// oxlint-disable typescript/no-unsafe-type-assertion, typescript/no-base-to-string, vitest/no-conditional-in-test, vitest/require-to-throw-message -- Shared JSON fixtures stand in for the typed wire values; the fake transport answers by call order.
 // F9 の制御の本文と応答（docs/i6-log-repair.md の手順 3）。失効の対象は件数と digest だけを送り、
 // 応答は形を確かめてから使う。
 import { readFileSync } from "node:fs";

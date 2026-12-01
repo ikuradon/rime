@@ -1,5 +1,5 @@
 <script lang="ts">
-  // oxlint-disable import/max-dependencies -- The page coordinates file verification and the recovery popup.
+  // oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function -- The F9 diagnosis joins the file check. The page coordinates file verification and the recovery popup.
   import { onDestroy } from "svelte";
   import {
     activateReplacementKit,

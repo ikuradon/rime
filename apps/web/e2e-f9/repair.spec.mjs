@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright and SQLite values. */
+/* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return, typescript/restrict-template-expressions, typescript/prefer-promise-reject-errors, unicorn/prefer-add-event-listener, eslint/no-await-in-loop -- Standalone Chromium fixture uses Playwright and SQLite values. */
 /* oxlint-disable eslint/max-lines-per-function, eslint/max-statements -- The scenario follows the product workflow from the incident to the new browser. */
 // F9 R-b: 製品の Chromium で、キットの診断 → 回の開始 → 開始の案内（端末一覧）→ 別の適格なキットによる中止 →
 // 自分の回 → 対象の確認と同意 → 失効 → 新しいブラウザへの二用途の再共有 → 公開、を通す。固定の 30 分に収まるかを測る。
@@ -14,8 +14,8 @@ const ROUND_SECONDS = 30 * 60;
 const target = join(process.env["CARGO_TARGET_DIR"] ?? "../../target", "f9-rb");
 const screens = join(target, "screens");
 const sizes = [
-  ["iphone", { width: 390, height: 844 }],
-  ["pc", { width: 1280, height: 900 }],
+  { size: "iphone", viewport: { width: 390, height: 844 } },
+  { size: "pc", viewport: { width: 1280, height: 900 } },
 ];
 
 const button = (page, name) => page.getByRole("button", { name, exact: true });
@@ -25,7 +25,7 @@ const status = (page, text) =>
 async function shoot(page, name, enabled) {
   if (!enabled) return;
   mkdirSync(screens, { recursive: true });
-  for (const [size, viewport] of sizes) {
+  for (const { size, viewport } of sizes) {
     await page.setViewportSize(viewport);
     await page.screenshot({ path: join(screens, `${name}-${size}.png`), fullPage: true });
   }

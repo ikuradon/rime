@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions -- Standalone Node fixture with the generated wasm module and SQLite values. */
+/* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-unsafe-type-assertion, typescript/prefer-promise-reject-errors, typescript/restrict-template-expressions, unicorn/prefer-add-event-listener, eslint/max-lines-per-function -- Standalone Node fixture with the generated wasm module and SQLite values. */
 // 試験だけの書き手（製品のビルドには入らない）。登録した端末の鍵で、現行の規則の印を付けた、公開部は正当で平文の
 // 読めない記録（X）を書く。設計の「試験専用の書き手は製品のビルドに入れない」（docs/i6-log-repair.md）。
 import { randomBytes } from "node:crypto";
