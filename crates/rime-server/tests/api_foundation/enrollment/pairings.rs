@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::StreamExt as _;
 use rime_api::{PairingEntry, PairingKind as Kind, PairingMessage, PairingMessages, PairingRole};
 use rime_core::sas::{SasAttempt, SasKind, SasMessage, SasPairing};
 use rime_server::relay::{ForwardedHeader, RelayConfig};
@@ -495,6 +496,136 @@ async fn request_shape_body_limit_and_signature_bindings_are_enforced() {
   assert_eq!(
     r.append(&app, &d2, &commit2()).await,
     StatusCode::BAD_REQUEST
+  );
+}
+
+fn streamed_request(
+  method: &str,
+  path: &str,
+  header: Option<&str>,
+  chunks: Vec<(u64, Vec<u8>)>,
+) -> Request<Body> {
+  let mut req = request(method, path, header, vec![], 1);
+  let stream = futures_util::stream::iter(chunks).then(|(ms, bytes)| async move {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+    Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(bytes))
+  });
+  *req.body_mut() = Body::from_stream(stream);
+  req
+}
+
+async fn slow_pairing_write(
+  app: &Router,
+  key: &DeviceKey,
+  method: &str,
+  path: &str,
+  body: Vec<u8>,
+) {
+  let header = sign(key, method, path, &body, NOW).to_header();
+  // Both chunks arrive within 10 s of the previous read, but the total is 11 s.
+  let chunks = vec![(6000, body[..1].to_vec()), (5000, body[1..].to_vec())];
+  let started = tokio::time::Instant::now();
+  let (status, headers, body) =
+    send_with_headers(app, streamed_request(method, path, Some(&header), chunks)).await;
+  failure(
+    &(status, body),
+    StatusCode::BAD_REQUEST,
+    ErrorCode::BadRequest,
+  );
+  assert_eq!(
+    headers[axum::http::header::CONTENT_TYPE],
+    "application/json"
+  );
+  assert_eq!(headers[axum::http::header::CACHE_CONTROL], "no-store");
+  assert_eq!(started.elapsed(), Duration::from_secs(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_body_deadline_refuses_slow_put_before_authentication_and_counts_it() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let d2 = DeviceKey::generate(&mut OsRng);
+  let r = Relay::new();
+  slow_pairing_write(&app, &d2, "PUT", &r.create, json(&commit2())).await;
+  assert_eq!(files.replay_count(), 0);
+  assert_eq!(local_rows(&files), 0);
+  for _ in 0..9 {
+    assert_eq!(
+      send(&app, request("PUT", &r.create, None, vec![], 1))
+        .await
+        .0,
+      StatusCode::UNAUTHORIZED
+    );
+  }
+  failure(
+    &send(&app, request("PUT", &r.create, None, vec![], 1)).await,
+    StatusCode::TOO_MANY_REQUESTS,
+    ErrorCode::RateLimited,
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_body_deadline_refuses_slow_post_before_authentication_or_append() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let [d1, d2] = std::array::from_fn(|_| DeviceKey::generate(&mut OsRng));
+  activate_account(&app, &d1).await;
+  let r = Relay::new();
+  assert_eq!(r.put(&app, &d2, &commit2()).await, StatusCode::NO_CONTENT);
+  let before = r.read(&app, &d2).await;
+  let replays = files.replay_count();
+  let first = message(Kind::Commit1, &[1; 32]);
+  slow_pairing_write(&app, &d1, "POST", &r.messages, json(&first)).await;
+  assert_eq!(files.replay_count(), replays);
+  assert_eq!(local_rows(&files), 1);
+  assert_eq!(r.read(&app, &d1).await.messages, before.messages);
+  // The first successful append claims D1, so a different active key must still be able to claim it.
+  let other = DeviceKey::generate(&mut OsRng);
+  activate_account(&app, &other).await;
+  assert_eq!(r.append(&app, &other, &first).await, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_body_deadline_accepts_in_time_at_size_limit_and_is_local_to_pairings() {
+  let files = Files::new();
+  let app = files.app(files.store(), ORIGIN, Registration::Open);
+  let d2 = DeviceKey::generate(&mut OsRng);
+  let r = Relay::new();
+  let mut body = json(&commit2());
+  body.resize(1025, b' ');
+  let header = sign(&d2, "PUT", &r.create, &body, NOW).to_header();
+  failure(
+    &send(
+      &app,
+      streamed_request("PUT", &r.create, Some(&header), vec![(1, body.clone())]),
+    )
+    .await,
+    StatusCode::BAD_REQUEST,
+    ErrorCode::BadRequest,
+  );
+  assert_eq!(local_rows(&files), 0);
+
+  body.truncate(1024);
+  let header = sign(&d2, "PUT", &r.create, &body, NOW).to_header();
+  let chunks = vec![(6000, body[..1].to_vec()), (3990, body[1..].to_vec())];
+  assert_eq!(
+    send(
+      &app,
+      streamed_request("PUT", &r.create, Some(&header), chunks)
+    )
+    .await
+    .0,
+    StatusCode::NO_CONTENT,
+  );
+  assert_eq!(r.read(&app, &d2).await.messages.len(), 1);
+  assert_eq!(
+    send(
+      &app,
+      streamed_request("GET", "/v1/server", None, vec![(11_000, vec![])])
+    )
+    .await
+    .0,
+    StatusCode::OK,
   );
 }
 

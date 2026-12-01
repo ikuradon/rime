@@ -1,6 +1,7 @@
 use std::{
   net::{IpAddr, Ipv4Addr, SocketAddr},
   sync::{Arc, Mutex},
+  time::Duration,
 };
 
 use axum::{
@@ -26,6 +27,7 @@ use crate::{
 };
 
 pub(super) const MAX_BODY: usize = 1024;
+pub(super) const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const CREATE_LIMIT: CreateLimits = CreateLimits {
   total: 120,
   per_ip: 10,
