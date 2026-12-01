@@ -478,6 +478,10 @@ impl Database {
         "UPDATE log_repair_rounds SET ended = 1 WHERE account_id = ?1 AND ended = 0",
         [account],
       )?;
+      local.execute(
+        "DELETE FROM log_repair_kit_deadlines WHERE account_id = ?1",
+        [account],
+      )?;
     }
     local.execute("DELETE FROM intent WHERE op_uuid = ?1", params![operation])?;
     local.commit()?;
@@ -767,12 +771,12 @@ impl Database {
       && repair
     {
       mark_repair_tombstone(&tx, id)?;
+      tx.execute(
+        "INSERT INTO log_repair_kit_deadlines VALUES (?1, ?2, ?3)
+         ON CONFLICT (account_id, device_key) DO NOTHING",
+        params![mark.account, mark.device, mark.at],
+      )?;
     }
-    tx.execute(
-      "INSERT INTO log_repair_kit_deadlines VALUES (?1, ?2, ?3)
-       ON CONFLICT (account_id, device_key) DO NOTHING",
-      params![mark.account, mark.device, mark.at],
-    )?;
     tx.commit()?;
     self.retry_tombstones()
   }

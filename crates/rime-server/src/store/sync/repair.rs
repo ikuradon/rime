@@ -592,6 +592,7 @@ impl Database {
     cancel: Option<(Id, Id, Id)>,
   ) -> Result<()> {
     let id = active.id();
+    let account = active.round.account_id.to_bytes();
     let marks = self.repair_browser_marks(active, now)?;
     self.revoke_repair_targets(&marks, active.kit, |tx| {
       tx.execute(
@@ -604,6 +605,10 @@ impl Database {
           cancel.map(|ids| ids.1),
           cancel.map(|ids| ids.2)
         ],
+      )?;
+      tx.execute(
+        "DELETE FROM log_repair_kit_deadlines WHERE account_id = ?1",
+        [account],
       )?;
       Ok(())
     })
@@ -799,7 +804,9 @@ impl Database {
         // including the round to sign for an explicit cancellation.
         require(self.repair_begin_confirmed(active)?, ErrorCode::Unavailable)?;
         let (_, registrations) = repair_evidence(&self.main, &active.round)?;
-        return self.begin_reply(active, registrations, now);
+        let reply = self.begin_reply(active, registrations, now)?;
+        remember(&self.main, key, op_id, op, &reply)?;
+        return Ok(reply);
       }
       require(replace == Some(&active.round), ErrorCode::Conflict)?;
     } else {
@@ -831,9 +838,11 @@ impl Database {
       return Err(rejection(ErrorCode::Conflict).into());
     };
     if next_generation != generation {
-      return Ok(LogRepairReply::Available {
+      let reply = LogRepairReply::Available {
         generation: next_generation,
-      });
+      };
+      remember(&self.main, key, op_id, op, &reply)?;
+      return Ok(reply);
     }
     let active = OccupiedRound {
       round,
@@ -857,6 +866,10 @@ impl Database {
       None => Vec::new(),
     };
     self.revoke_repair_targets(&marks, key, |tx| {
+      tx.execute(
+        "DELETE FROM log_repair_kit_deadlines WHERE account_id = ?1",
+        [account],
+      )?;
       if let Some(old) = &prior {
         tx.execute(
           "UPDATE log_repair_rounds SET ended = 1 WHERE repair_id = ?1",
@@ -1046,25 +1059,27 @@ pub(super) fn member_version(db: &Connection, account: Id) -> Result<u64> {
 
 fn registrations(db: &Connection, round: &LogRepairRound) -> Result<Vec<RepairEnrollment>> {
   let account = round.account_id.to_bytes();
+  // Pair activation and member formation are separate. Only an activation
+  // without evidence at the migration boundary can make a legacy range ambiguous.
   let legacy = db.query_row(
     "SELECT EXISTS (
       SELECT 1 FROM enrollments e JOIN devices d ON d.device_key = e.recipient
       WHERE e.account_id = ?1 AND e.kind = 'reshare' AND e.log_repair_id IS NULL
-        AND e.member_activation_seq IS NULL
+        AND e.activation_seq IS NULL AND e.member_activation_seq IS NULL
         AND (e.phase = 'active' OR e.revoked_share IS NOT NULL)
         AND d.state IN ('active', 'revocation_pending', 'revoked')
-        AND (e.activation_seq >= ?2 OR EXISTS (
-          SELECT 1 FROM log_repair_evidence_floor WHERE account_id = ?1 AND seq >= ?2
-        ))
+        AND EXISTS (
+          SELECT 1 FROM log_repair_evidence_floor WHERE account_id = ?1 AND seq BETWEEN ?2 AND ?3
+        )
     )",
-    params![account, round.range.failed.seq],
+    params![account, round.range.failed.seq, round.range.head.seq],
     |row| row.get::<_, bool>(0),
   )?;
   require(!legacy, ErrorCode::Conflict)?;
   let mut stmt = db.prepare(
     "SELECT id, purpose, initiator, recipient, member_activation_seq, member_activation_hash,
             member_activation_version FROM enrollments e
-     WHERE account_id = ?1 AND kind = 'reshare' AND member_activation_seq >= ?2
+     WHERE account_id = ?1 AND kind = 'reshare' AND member_activation_seq BETWEEN ?2 AND ?4
        AND member_activation_version <= ?3 AND (
          log_repair_id IS NULL OR EXISTS (
            SELECT 1 FROM log_repair_publications p WHERE p.account_id = e.account_id
@@ -1203,4 +1218,67 @@ pub(super) fn verify_range(
     registrations,
   )
   .map_err(|_| rejection(ErrorCode::Conflict).into())
+}
+
+#[cfg(test)]
+mod registration_tests {
+  use super::*;
+
+  #[test]
+  #[allow(clippy::unwrap_used, reason = "synthetic registry fixture")]
+  fn recorded_pair_activation_without_membership_is_not_legacy() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+      "CREATE TABLE devices (device_key BLOB, state TEXT);
+       CREATE TABLE enrollments (
+         account_id BLOB, id BLOB, purpose TEXT, initiator BLOB, recipient BLOB,
+         kind TEXT, phase TEXT, revoked_share BLOB, log_repair_id BLOB,
+         activation_seq INTEGER, member_activation_seq INTEGER, member_activation_hash BLOB,
+         member_activation_version INTEGER
+       );
+       CREATE TABLE log_repair_evidence_floor (account_id BLOB, seq INTEGER);
+       CREATE TABLE log_repair_publications (account_id BLOB, repair_id BLOB, seq INTEGER);
+       INSERT INTO devices VALUES (zeroblob(32), 'revoked');
+       INSERT INTO enrollments VALUES (
+         zeroblob(32), zeroblob(32), 'user', zeroblob(32), zeroblob(32),
+         'reshare', 'closed', X'01', NULL, 2, NULL, NULL, NULL
+       );",
+    )
+    .unwrap();
+    let zero = Hex32::from_bytes(&[0; 32]);
+    let head = |seq| SyncHead {
+      seq,
+      hash: zero.clone(),
+    };
+    let round = LogRepairRound {
+      store: zero.clone(),
+      account_id: zero.clone(),
+      repair_id: zero.clone(),
+      generation: 1,
+      expires_at: 0,
+      registration_version: 3,
+      range: LogRepairRange {
+        rules_id: zero.clone(),
+        previous: head(1),
+        failed: head(2),
+        head: head(3),
+      },
+    };
+    assert_eq!(
+      registrations(&db, &round).unwrap(),
+      [] as [RepairEnrollment; 0]
+    );
+    db.execute_batch(
+      "UPDATE enrollments SET activation_seq = NULL;
+       INSERT INTO log_repair_evidence_floor VALUES (zeroblob(32), 4);",
+    )
+    .unwrap();
+    assert_eq!(
+      registrations(&db, &round).unwrap(),
+      [] as [RepairEnrollment; 0]
+    );
+    db.execute("UPDATE log_repair_evidence_floor SET seq = 3", [])
+      .unwrap();
+    assert!(registrations(&db, &round).is_err());
+  }
 }

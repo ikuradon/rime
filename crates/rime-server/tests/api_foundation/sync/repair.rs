@@ -6,17 +6,13 @@ use rime_core::sync::{
   check_repair_range, current_sync_rules, grant_log_repair, seal_marked_record,
   seal_repair_checkpoint,
 };
-use rime_server::config::JobProtocol;
+use rime_server::{config::JobProtocol, store::Scope};
 use sha2::{Digest as _, Sha256};
 
 use super::*;
 
 const CONTROL: &str = "/v1/sync/log-repair";
 const GRACE: u64 = 72 * 3600;
-
-fn shared(files: &Files) -> Router {
-  files.app(shared_store(files), ORIGIN, Registration::Open)
-}
 
 fn shared_store(files: &Files) -> Store {
   Store::open_with_job_protocol(&files.data(), &files.key(), JobProtocol::Shared, 300).unwrap()
@@ -130,6 +126,16 @@ struct Incident {
   range: LogRepairRange,
 }
 
+fn ledger(roster: &DeviceList, purpose: KeyPurpose) -> Vec<[u8; 33]> {
+  roster
+    .devices
+    .iter()
+    .flat_map(|entry| &entry.pairs)
+    .filter(|pair| pair.purpose == purpose)
+    .map(|pair| pair.device_share.to_bytes())
+    .collect()
+}
+
 async fn reshare_repair(f: &Incident, recipient: &DeviceKey, now: u64) -> RecoveryEvidence {
   let roster: DeviceList = ok(&signed_at(&f.app, &f.kit, "GET", DEVICES, vec![], now).await);
   let mut enrollments = Vec::new();
@@ -137,13 +143,7 @@ async fn reshare_repair(f: &Incident, recipient: &DeviceKey, now: u64) -> Recove
     (KeyPurpose::User, &f.kit_pairs.0),
     (KeyPurpose::Signer, &f.kit_pairs.1),
   ] {
-    let ledger = roster
-      .devices
-      .iter()
-      .flat_map(|entry| &entry.pairs)
-      .filter(|pair| pair.purpose == purpose)
-      .map(|pair| pair.device_share.to_bytes())
-      .collect::<Vec<_>>();
+    let ledger = ledger(&roster, purpose);
     let ticket: EnrollmentTicket = ok(
       &signed_at(
         &f.app,
@@ -574,6 +574,12 @@ async fn repair_cancel_takeover_expiry_and_operator_isolation() {
     panic!("another eligible kit needs the occupied round")
   };
   assert_eq!(visible, round);
+  assert_eq!(
+    control(&f.app, &f.alternate, &f.revoke(round.clone(), &[]), NOW)
+      .await
+      .0,
+    StatusCode::FORBIDDEN,
+  );
   let mut takeover = begin(&f.account, &f.range, 2);
   let LogRepairControl::Begin { replace, .. } = &mut takeover else {
     unreachable!()
@@ -588,6 +594,12 @@ async fn repair_cancel_takeover_expiry_and_operator_isolation() {
     op_id: op(),
     round: second.clone(),
   };
+  assert_eq!(
+    control(&f.app, &f.kit, &f.revoke(second.clone(), &[]), NOW)
+      .await
+      .0,
+    StatusCode::FORBIDDEN,
+  );
   assert_eq!(
     control(&f.app, &f.kit, &cancel, NOW).await.0,
     StatusCode::FORBIDDEN
@@ -638,6 +650,102 @@ async fn repair_cancel_takeover_expiry_and_operator_isolation() {
     ok(&control(&f.app, &f.kit, &restart, third.expires_at).await),
     LogRepairReply::Begun { .. }
   ));
+}
+
+#[tokio::test]
+async fn repair_rejects_unbound_enrollment_and_kit_recipient() {
+  let f = Incident::new().await;
+  let browser = DeviceKey::generate(&mut OsRng);
+  let roster: DeviceList = ok(&signed(&f.app, &f.honest, "GET", DEVICES, vec![]).await);
+  let spec = reshare_spec(
+    &browser,
+    &f.honest_pairs.0,
+    KeyPurpose::User,
+    &ledger(&roster, KeyPurpose::User),
+  );
+  let ticket = start(&f.app, &f.honest, spec).await;
+
+  let LogRepairReply::Begun { round, .. } =
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), NOW).await)
+  else {
+    panic!("expected an occupied round")
+  };
+  let _: LogRepairReply = ok(&control(&f.app, &f.kit, &f.revoke(round, &[]), NOW).await);
+  failure(
+    &message(&f.app, &f.honest, &ticket, &Message::Cancel {}).await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+  assert_eq!(phase(&f.files, &ticket), "protocol");
+
+  let roster: DeviceList = ok(&signed(&f.app, &f.kit, "GET", DEVICES, vec![]).await);
+  let kit_recipient = DeviceKey::generate(&mut OsRng);
+  let mut spec = reshare_spec(
+    &kit_recipient,
+    &f.kit_pairs.0,
+    KeyPurpose::User,
+    &ledger(&roster, KeyPurpose::User),
+  );
+  let EnrollmentSpec::Reshare {
+    new_device_kind, ..
+  } = &mut spec
+  else {
+    unreachable!()
+  };
+  *new_device_kind = DeviceKind::RecoveryKit;
+  failure(
+    &signed(&f.app, &f.kit, "POST", START, start_body(spec)).await,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+}
+
+#[tokio::test]
+async fn repair_begins_with_recorded_partial_registration_in_range() {
+  let f = Incident::new().await;
+  seed_closed_partial_registration(&f.files, &f.account, &f.honest, &f.range.head, NOW);
+  let LogRepairReply::Begun {
+    registrations,
+    repair_target_count,
+    ..
+  } = ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), NOW).await)
+  else {
+    panic!("expected an occupied round")
+  };
+  assert_eq!(registrations, [] as [rime_api::RepairEnrollment; 0]);
+  assert_eq!(repair_target_count, 1);
+}
+
+#[tokio::test]
+async fn repair_discovery_retries_keep_the_original_receipt() {
+  let f = Incident::new().await;
+  let hint_request = begin(&f.account, &f.range, 0);
+  let hint = control(&f.app, &f.alternate, &hint_request, NOW).await;
+  assert_eq!(
+    ok::<LogRepairReply>(&hint),
+    LogRepairReply::Available { generation: 1 }
+  );
+  let LogRepairReply::Begun { round, .. } =
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), NOW).await)
+  else {
+    panic!("expected an occupied round")
+  };
+  assert_eq!(
+    control(&f.app, &f.alternate, &hint_request, NOW).await,
+    hint
+  );
+  let discovery = begin(&f.account, &f.range, 2);
+  let discovered = control(&f.app, &f.alternate, &discovery, NOW).await;
+  assert!(matches!(ok::<LogRepairReply>(&discovered),
+    LogRepairReply::Begun { round: found, .. } if found == round));
+  let cancel = LogRepairControl::Cancel { op_id: op(), round };
+  let _: LogRepairReply = ok(&control(&f.app, &f.alternate, &cancel, NOW).await);
+  assert_eq!(
+    control(&f.app, &f.alternate, &discovery, NOW).await,
+    discovered
+  );
+  let roster: DeviceList = ok(&signed(&f.app, &f.alternate, "GET", DEVICES, vec![]).await);
+  assert_eq!(roster.repair_target_count, None);
 }
 
 #[tokio::test]
@@ -766,7 +874,7 @@ async fn repair_registration_survives_audit_retention_and_rejects_missing_legacy
   .unwrap();
   db.execute(
     "UPDATE enrollments SET member_activation_seq = NULL, member_activation_hash = NULL,
-       member_activation_version = NULL WHERE recipient = ?1",
+       member_activation_version = NULL, activation_seq = NULL WHERE recipient = ?1",
     [child.public_key().to_bytes()],
   )
   .unwrap();
@@ -777,7 +885,7 @@ async fn repair_registration_survives_audit_retention_and_rejects_missing_legacy
   );
   db.execute(
     "UPDATE enrollments SET member_activation_seq = ?2, member_activation_hash = ?3,
-       member_activation_version = ?4 WHERE recipient = ?1",
+       member_activation_version = ?4, activation_seq = ?2 WHERE recipient = ?1",
     params![
       child.public_key().to_bytes(),
       evidence.0,
@@ -827,6 +935,10 @@ async fn repair_registration_survives_audit_retention_and_rejects_missing_legacy
   assert!(registrations.iter().all(|row| row.head == f.range.failed
     && row.member_version == evidence.2
     && row.recipient == key_id(&child)));
+  assert_eq!(
+    row_count(&local, "SELECT count(*) FROM log_repair_kit_deadlines"),
+    0
+  );
 }
 
 #[tokio::test]
@@ -887,6 +999,7 @@ async fn repair_publish_after_kit_deadline(replacement: bool) {
   assert_eq!(deadline, NOW + GRACE);
   let now = deadline - 60;
   f.files.clock.set(now);
+
   let LogRepairReply::Begun { round, .. } =
     ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), now).await)
   else {
@@ -948,6 +1061,11 @@ async fn repair_publish_after_kit_deadline(replacement: bool) {
   assert_eq!(member_version, version(&f.files, &f.account, 2));
   assert_eq!(expired_kits, [key_id(&f.alternate)]);
   assert_eq!(roster.repair_target_count, Some(1));
+  let local = Connection::open(f.files.data().join("local.db")).unwrap();
+  assert_eq!(
+    row_count(&local, "SELECT count(*) FROM log_repair_kit_deadlines"),
+    1
+  );
   let fresh = f.candidate(&round, &evidence, &recipient, true);
   stage_v2(&f.app, &recipient, &fresh, deadline).await;
   let request = fresh.publish(random());
@@ -972,7 +1090,8 @@ async fn repair_publish_after_kit_deadline(replacement: bool) {
   db.execute_batch("DROP TRIGGER reject_first_repair_publish")
     .unwrap();
   drop((f.app, f.store));
-  let app = shared(&f.files);
+  let store = shared_store(&f.files);
+  let app = f.files.app(store.clone(), ORIGIN, Registration::Open);
   let head: SyncHead = ok(&publish_v2(&app, &recipient, &request, deadline).await);
   assert_eq!(head, head_of(&fresh.header));
   assert_eq!(head.seq, f.range.head.seq + 1);
@@ -987,4 +1106,70 @@ async fn repair_publish_after_kit_deadline(replacement: bool) {
       .state,
     DeviceState::Revoked
   );
+  assert_eq!(
+    row_count(&local, "SELECT count(*) FROM log_repair_kit_deadlines"),
+    0
+  );
+  if !replacement {
+    drop((db, local, app));
+    restore_after_partial_registration(&f.files, store, &f.account, &recipient, &head, deadline)
+      .await;
+  }
+}
+
+async fn restore_after_partial_registration(
+  files: &Files,
+  store: Store,
+  account: &Hex32,
+  owner: &DeviceKey,
+  head: &SyncHead,
+  now: u64,
+) {
+  // This later registry row never formed a member, so the published
+  // repair still has exactly the same evidence after restoring.
+  seed_closed_partial_registration(files, account, owner, head, now);
+  let snapshot = files.root.join("repair-with-later-registration.db");
+  store.backup(snapshot.clone(), now).await.unwrap();
+  drop(store);
+  fs::copy(&snapshot, files.data().join("main.db")).unwrap();
+  let store = shared_store(files);
+  assert!(store.confirm_restore().await.unwrap());
+  assert!(
+    !store
+      .scopes_closed(vec![Scope {
+        subject: account.to_bytes(),
+        kind: CounterKind::LogHead,
+      }])
+      .await
+      .unwrap()
+  );
+  let app = files.app(store, ORIGIN, Registration::Open);
+  let restored: SyncRecords = ok(&at(&app, owner, "GET", AFTER, vec![], now).await);
+  assert_eq!(restored.head, *head);
+}
+
+fn seed_closed_partial_registration(
+  files: &Files,
+  account: &Hex32,
+  donor: &DeviceKey,
+  head: &SyncHead,
+  now: u64,
+) {
+  let db = sql(files);
+  let recipient = random::<32>();
+  db.execute(
+    "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state, revocation_at)
+     VALUES (?1, ?2, 'Fixture', ?3, 0, 'revoked', ?3)",
+    params![recipient, account.to_bytes(), now],
+  ).unwrap();
+  db.execute(
+    "INSERT INTO enrollments (
+       id, account_id, initiator, recipient, purpose, kind, phase, expires_at,
+       list_version, revoked_share, ticket, activation_seq, activation_hash, activation_member_version
+     ) VALUES (?1, ?2, ?3, ?4, 'user', 'reshare', 'closed', ?5, 0, zeroblob(33), X'00', ?6, ?7, ?8)",
+    params![
+      random::<32>(), account.to_bytes(), key_id(donor).to_bytes(), recipient, now,
+      head.seq, head.hash.to_bytes(), version(files, account, 2),
+    ],
+  ).unwrap();
 }

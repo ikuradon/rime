@@ -40,7 +40,7 @@ export const syncRulesManifest = String.raw`{
       "rules_id": "4e56aa2cf581e873b226bf07f856d0dd38718cffee72e006b6383cd8d3e5cdae",
       "series": 1,
       "decision": "compatible",
-      "basis": "F9 R-a2 adds server-side repair controls. The reading rules keep the same acceptance set for published records, checkpoint bodies and permission-state transitions. Verified by compatible_marks_and_repair_grant_vector, api-types sync-rules, and Web/WASM repair-vector and recovery-validation. Historical record and initial checkpoint vectors were identical."
+      "basis": "F9 R-a2 adds server-side repair controls. The reading rules keep the same acceptance set for published records, checkpoint bodies and permission-state transitions. The repair registry distinguishes incomplete pair activation and limits evidence to the pinned range. Verified by compatible_marks_and_repair_grant_vector, api-types sync-rules, and Web/WASM repair-vector and recovery-validation."
     }
   ]
 }
