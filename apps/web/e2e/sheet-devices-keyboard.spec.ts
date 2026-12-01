@@ -48,7 +48,7 @@ test.beforeEach(async ({ page }) => {
 for (const [label, button] of [
   ["招待コード", "追加する"],
   ["名前", "追加する"],
-  ["照合コード（カメラなし）", "絵文字で照合する"],
+  ["照合コード（8 桁の数字）", "絵文字で照合する"],
 ] as const) {
   test(`${label}の欄: キーボードの上に欄が見え、「${button}」へ本文のスクロールで届く。閉じたら戻る`, async ({
     page,
@@ -82,7 +82,7 @@ for (const [label, button] of [
     const shifted = await sheet.boundingBox();
     expect(Math.round((shifted?.y ?? 0) + (shifted?.height ?? 0))).toBe(520);
     await viewport(page, 420, 0, "scroll");
-    await field.fill(label === "照合コード（カメラなし）" ? "ab".repeat(16) : "rime-pair:x");
+    await field.fill(label === "照合コード（8 桁の数字）" ? "01234567" : "rime-pair:x");
     await field.blur();
     await viewport(page, 844, 0, "resize");
     await expect(sheet).not.toHaveAttribute("data-keyboard", "open");

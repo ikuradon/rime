@@ -111,7 +111,7 @@ interface Pending {
   delivered: boolean;
 }
 
-function wait(ms: number, signal: AbortSignal): Promise<void> {
+export function waitForSasPoll(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
   return new Promise<void>((done) => {
     const timer = setTimeout(finish, ms);
@@ -152,7 +152,7 @@ export class SasDriver {
   constructor(private readonly options: DriverOptions) {
     this.attempt = options.attempt;
     this.pin = options.pin;
-    this.sleep = options.sleep ?? wait;
+    this.sleep = options.sleep ?? waitForSasPoll;
     this.phase = options.role === "d1" ? "waiting" : "publishing";
     this.queue(options.first);
     this.emit();

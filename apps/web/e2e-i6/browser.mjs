@@ -116,7 +116,7 @@ export async function pair(first, second) {
   await button(first, "端末を追加する").click();
   const add = first.getByRole("dialog", { name: "端末を追加" });
   await add.getByLabel("名前", { exact: true }).fill("Paired browser");
-  await add.getByLabel("照合コード（カメラなし）").fill(await code.inputValue());
+  await add.getByLabel("照合コード（8 桁の数字）").fill(await code.inputValue());
   await button(add, "絵文字で照合する").click();
   // Compare the accessible values produced by the two implementations. No
   // assumptions about number of symbols, punctuation or the order of UI elements.

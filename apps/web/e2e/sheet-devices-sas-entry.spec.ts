@@ -59,7 +59,7 @@ test("同じ文書の中の戻る: 照合中は確かめの窓で試行は続く
   await expect(page).toHaveURL(/\/devices$/u);
   await page.goForward();
   await expect(addSheet(page)).toBeVisible();
-  await expect(addSheet(page).getByLabel("照合コード（カメラなし）")).toHaveValue("");
+  await expect(addSheet(page).getByLabel("照合コード（8 桁の数字）")).toHaveValue("");
   await expect(addSheet(page).getByRole("region", { name: "絵文字で照合する" })).toHaveCount(0);
   expect(await sameDocument(page)).toBe(true);
 });
@@ -116,7 +116,7 @@ test("再読み込み: 最初の段階から開き直し、記録の確定の後
   const sheet = addSheet(page);
   await expect(sheet).toBeVisible();
   await expect(page).toHaveURL(/\/devices\?sheet=add$/u);
-  await expect(sheet.getByLabel("照合コード（カメラなし）")).toHaveValue("");
+  await expect(sheet.getByLabel("照合コード（8 桁の数字）")).toHaveValue("");
   await expect(sheet.getByRole("region", { name: "絵文字で照合する" })).toHaveCount(0);
   await settled(page);
   await begin(page);
@@ -133,7 +133,7 @@ test("直リンク（/devices?sheet=add）: 入力の段階から。照合を自
   await page.goto("/devices?sheet=add");
   const sheet = addSheet(page);
   await expect(sheet).toBeVisible();
-  await expect(sheet.getByLabel("照合コード（カメラなし）")).toHaveValue("");
+  await expect(sheet.getByLabel("照合コード（8 桁の数字）")).toHaveValue("");
   expect(await devicesLog(page)).toMatchObject({ sasCalls: 0 });
 });
 
