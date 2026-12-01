@@ -54,6 +54,30 @@ export function toMeta(name: unknown, url: unknown): ClientMeta {
   return { name: sanitizeName(name), host: sanitizeHost(url) };
 }
 
+/**
+ * 共有の表示（L50）に載せる正規の形。両方とも値が無ければ undefined（項目を省く）。片方だけなら、もう一方は null。
+ * 両方 null のオブジェクトは作らない（空の申告は、旧い表示と同じ digest になる）。
+ */
+export function claimedMeta(meta: ClientMeta): ClientMeta | undefined {
+  return meta.name === null && meta.host === null
+    ? undefined
+    : { name: meta.name, host: meta.host };
+}
+
+/** 平文 v2 の読取り: `claimedMeta(toMeta(…))` が書く形だけを受ける（無害化の後の値と一字でも違えば拒む）。 */
+export function isClaimedMeta(value: unknown): value is ClientMeta {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== 2 || !keys.includes("name") || !keys.includes("host")) return false;
+  const name: unknown = Reflect.get(value, "name");
+  const host: unknown = Reflect.get(value, "host");
+  if (name === null && host === null) return false;
+  return (
+    (name === null || (typeof name === "string" && sanitizeName(name) === name)) &&
+    (host === null || (typeof host === "string" && sanitizeHost(`https://${host}`) === host))
+  );
+}
+
 /** `connect` の第 4 引数（UTF-8 2 KiB までの JSON オブジェクト）。認識する値は文字列だけ。 */
 export function metaFromJson(text: unknown): ClientMeta {
   const fields = clientMetadataFields(text);

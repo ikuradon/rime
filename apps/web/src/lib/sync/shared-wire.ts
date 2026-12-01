@@ -14,6 +14,7 @@ import type {
 import type { CryptoMethod, PermissionsV2, RequestIdentity } from "./types.ts";
 import { displayScopeMatches, matchesSignDetail, sameScope } from "./policy-display.ts";
 import { isScope } from "./scope.ts";
+import { isClaimedMeta } from "../ui/client-meta.ts";
 
 const encoder = new TextEncoder();
 const cryptoMethods = new Set(["nip04_decrypt", "nip04_encrypt", "nip44_decrypt", "nip44_encrypt"]);
@@ -145,7 +146,7 @@ export function isDisplay(x: unknown, version: number): x is ApprovalDisplay {
     !only(
       x,
       version < 3
-        ? "appName method eventKind summary peer recipient requestedPermissions"
+        ? "appName method eventKind summary peer recipient requestedPermissions clientMetadata"
         : "appName method eventKind summary peer recipient requestedPermissions clientMetadata signDetail signingEventId burst scope",
     )
   )
@@ -169,16 +170,18 @@ export function isDisplay(x: unknown, version: number): x is ApprovalDisplay {
     (method !== "connect" || !safeText(requestedPermissions))
   )
     return false;
-  if (
-    clientMetadata !== undefined &&
-    clientMetadata !== null &&
-    (!isRecord(clientMetadata) ||
-      !only(clientMetadata, "name host") ||
-      !(clientMetadata["name"] === null || safeText(clientMetadata["name"])) ||
-      !(clientMetadata["host"] === null || safeText(clientMetadata["host"])))
-  )
+  if (clientMetadata !== undefined && !validClientMetadata(clientMetadata, method, version))
     return false;
   return encoder.encode(canonicalDisplay(x)).length <= 4096;
+}
+
+/**
+ * L50: the v2 plaintext carries only the sanitized connect claim in its one canonical form
+ * (`claimedMeta`). The field is omitted when both values are empty, so an empty claim keeps the
+ * display and digest of a build that predates the field. Version 3 keeps its existing rule.
+ */
+function validClientMetadata(value: unknown, method: unknown, version: number): boolean {
+  return version < 3 ? method === "connect" && isClaimedMeta(value) : isClientMetadata(value);
 }
 
 function validSigningDisplay(x: Record<string, unknown>): boolean {

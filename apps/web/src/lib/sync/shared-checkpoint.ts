@@ -1,6 +1,6 @@
 import { isRecord } from "../api/error.ts";
 import { approvalKey, applyApprovalRecord, emptySharedState } from "./shared-state.ts";
-import type { SharedState } from "./shared-types.ts";
+import type { ApprovalRecord, SharedState } from "./shared-types.ts";
 import { hex, isApprovalRecord, only, u64 } from "./shared-wire.ts";
 import { invariant } from "./wire.ts";
 import { readPolicyCheckpoint, writePolicyCheckpoint } from "./policy-checkpoint.ts";
@@ -41,7 +41,7 @@ export function readSharedCheckpoint(raw: unknown, base: number, version: 2 | 3)
         hex(author) &&
         u64(createdAt) &&
         isRecord(record) &&
-        isApprovalRecord(record, recordVersion(record, version)),
+        validCarried(record, version),
     );
     applyApprovalRecord(state, record, { originSeq, author, createdAt });
     last = originSeq;
@@ -61,7 +61,7 @@ export function readSharedCheckpoint(raw: unknown, base: number, version: 2 | 3)
         u64(occurredAt) &&
         typeof sessionApplied === "boolean" &&
         isRecord(record) &&
-        isApprovalRecord(record, recordVersion(record, version)),
+        validCarried(record, version),
     );
     invariant(record.kind === "job_history" || record.kind === "approval_pending");
     invariant(
@@ -93,11 +93,18 @@ export function readSharedCheckpoint(raw: unknown, base: number, version: 2 | 3)
   return state;
 }
 
-function recordVersion(record: Record<string, unknown>, version: 2 | 3): 2 | 3 {
-  // Checkpoint v4 can carry decisions and the already-hashed displays from v2.
-  return version === 3 &&
-    (record["sessionBinding"] !== undefined ||
-      (isRecord(record["display"]) && record["display"]["clientMetadata"] !== undefined))
-    ? 3
-    : 2;
+/**
+ * Checkpoint v4 carries v2 records with their already-hashed displays. A wait, choice or short
+ * permit selects its original rule only by its session binding; a display field (L50
+ * `clientMetadata`) never implies version 3. History has no binding and grants nothing, so it
+ * accepts either the v2 or the v3 display.
+ */
+function validCarried(
+  record: Record<string, unknown>,
+  version: 2 | 3,
+): record is Record<string, unknown> & ApprovalRecord {
+  if (version === 2) return isApprovalRecord(record, 2);
+  if (record["kind"] === "job_history")
+    return isApprovalRecord(record, 2) || isApprovalRecord(record, 3);
+  return isApprovalRecord(record, record["sessionBinding"] === undefined ? 2 : 3);
 }

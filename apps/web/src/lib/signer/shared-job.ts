@@ -35,6 +35,11 @@ import {
   validSelection,
   type SharedSelection,
 } from "./shared-proposal.ts";
+import {
+  displayVariants,
+  sharedClientMetadataWriter,
+  withClaimedClient,
+} from "./shared-display.ts";
 import { expandTemplate } from "./templates.ts";
 import { reserveLocalSignature } from "./auto-sign.ts";
 import { signRule } from "./sign-rules.ts";
@@ -129,7 +134,9 @@ function inbound(
     const request = "request" in parsed ? parsed.request : undefined;
     const eventId =
       request?.method === "sign_event" ? options.wasm.eventId(request.event) : undefined;
-    const display = displayFor(identity.client, options.userKey, request, eventId);
+    const plain = displayFor(identity.client, options.userKey, request, eventId);
+    // L50: the writer is off by default; readers accept the field from any build.
+    const display = sharedClientMetadataWriter() ? withClaimedClient(plain, request) : plain;
     const input: Inbound = {
       options,
       context,
@@ -324,8 +331,11 @@ async function proposedDecision(
     const pending = snapshot.shared?.pendingApprovals.get(
       approvalKey({ jobId: job.job_id, approvalFence: wait.fence }),
     );
-    const warned = withBurstWarning(input.display);
-    if (pending?.record.displayHash === displayHash(warned)) input.display = warned;
+    const presented = input.display;
+    // Continue a wait only with the display it recorded (L50: before or after the switch).
+    const recorded =
+      pending === undefined ? undefined : recordedDisplay(input, pending.record.displayHash);
+    if (recorded !== undefined) input.display = recorded.display;
     const choice = sharedChoice(
       snapshot,
       identity,
@@ -335,7 +345,11 @@ async function proposedDecision(
       jobs.api.now(),
     );
     if (choice.kind === "waiting") throw new NoReply();
-    if (choice.kind === "reconfirm") return "ask";
+    if (choice.kind === "reconfirm") {
+      // A new presentation uses this build's display, never an old choice with added values.
+      input.display = recorded?.warned === true ? withBurstWarning(presented) : presented;
+      return "ask";
+    }
     return adopt(input, snapshot, choice.action, choice.source);
   }
   if (
@@ -389,6 +403,18 @@ function reserveSignature(
     now,
     options.jobWriter,
   );
+}
+
+function recordedDisplay(
+  { display, request }: Inbound,
+  digest: string,
+): { display: ApprovalDisplay; warned: boolean } | undefined {
+  for (const variant of displayVariants(display, request)) {
+    if (displayHash(variant) === digest) return { display: variant, warned: false };
+    const warned = withBurstWarning(variant);
+    if (displayHash(warned) === digest) return { display: warned, warned: true };
+  }
+  return undefined;
 }
 
 function withBurstWarning(display: ApprovalDisplay): ApprovalDisplay {
