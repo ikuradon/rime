@@ -319,3 +319,78 @@ test("F1c-2: 書き込みが戻れば、削除の失敗が続いていても「�
   expect(storage.getItem(NAME)).toContain("confirmed");
   expect(await subject.send(ok)).toEqual({ sent: true, value: 1 });
 });
+
+test("直し 4: 同じミリ秒に記録された別の完了を、照合済みと見なさない（照合し直してから送る）", async () => {
+  let tick = 10_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => tick);
+  try {
+    const storage = memoryStorage();
+    const locks = fakeLocks();
+    const seed = gate({ locks, storage });
+    expect(await seed.send(ok)).toEqual({ sent: true, value: 1 });
+    const ready = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<boolean>();
+    let sendsSeen = 1;
+    const snapshots: number[] = [];
+    // A は、最初の完了を読んでから一覧の照合を始める（照合の結果は、始めた時点の送信の数）。
+    const reader = gate({
+      locks,
+      storage,
+      reconcile: () => {
+        snapshots.push(sendsSeen);
+        ready.resolve();
+        return response.promise;
+      },
+    });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    // A の照合の取得の後に、B（seed）が同じミリ秒の中でもう一度送り終える。
+    await seed.send(() => {
+      sendsSeen += 1;
+      return ok();
+    });
+    tick += 1;
+    await ready.promise;
+    response.resolve(true);
+    await vi.waitFor(() => {
+      expect(reader.state).toBe("idle");
+    });
+    // A が送るのは、二回目の送信を含む一覧で照合した後だけ。
+    const outcome = await reader.send(() => Promise.resolve(snapshots.at(-1)));
+    expect(outcome).toEqual({ sent: true, value: sendsSeen });
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test("直し 4: 照合の後に時計を戻しても、新しい完了は識別子で分かり、照合し直してから送る", async () => {
+  let tick = 10_000;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => tick);
+  try {
+    const storage = memoryStorage();
+    const locks = fakeLocks();
+    const seed = gate({ locks, storage });
+    expect(await seed.send(ok)).toEqual({ sent: true, value: 1 });
+    const reconcile = vi.fn<() => Promise<boolean>>(() => Promise.resolve(true));
+    const reader = gate({ locks, storage, reconcile });
+    await vi.waitFor(() => {
+      expect(reader.state).toBe("idle");
+    });
+    const before = reconcile.mock.calls.length;
+    tick = 5_000;
+    await vi.waitFor(() => {
+      expect(seed.state).toBe("idle");
+    });
+    expect(await seed.send(ok)).toEqual({ sent: true, value: 1 });
+    const run = vi.fn<() => Promise<number>>(ok);
+    expect(await reader.send(run)).toMatchObject({ sent: false });
+    expect(run).not.toHaveBeenCalled();
+    await vi.waitFor(() => {
+      expect(reader.state).toBe("idle");
+    });
+    expect(reconcile.mock.calls.length).toBeGreaterThan(before);
+  } finally {
+    clock.mockRestore();
+  }
+});

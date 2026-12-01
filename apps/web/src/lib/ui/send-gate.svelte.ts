@@ -12,10 +12,12 @@
  *    ときだけ消す。応答が分からない例外（既定ではすべての例外）と、結果を受け取らずに文書が終わったときは、印が残る。
  *    印が残る対象は、その印を読んだ後に始めた一覧の照合（`reconcile`）が成り立つまで送らない。照合した印と同じ印だけを
  *    消す（別の送信が作った印は消さない）。消せなければ、同じ鍵の下で「確認済み」に書き換える。
- * 3. **古い一覧のまま送らない。** 送信が終わるたびに、終わった時刻 `rime-send-done:<key>` を保存に書く。`send` は、
- *    この文書が**その時刻を読んだ後に始めた**照合が成り立っていないと送らない（照合の記憶は文書ごと。シートを閉じても
- *    残る。今の時計より未来の時刻の記録も、読んだ後に照合すれば覆う）。ほかの文書が送っているのを見た対象も、その後に
- *    照合するまで送らない。
+ * 3. **古い一覧のまま送らない。** 送信が終わるたびに、完了の記録 `rime-send-done:<key>`（完了ごとのランダムな識別子
+ *    `{ id, at }`）を鍵の下で保存に書く。`send` は、この文書が**その識別子を読んだ後に始めた**照合が成り立っていないと
+ *    送らない（照合の記憶は、照合の前に読んだ識別子。文書ごとで、シートを閉じても残る）。時刻は比べないので、同じ
+ *    ミリ秒の二つの完了も区別し、未来の時刻の記録でも待たない。時刻だけの旧い記録は、最初の照合で覆う（直し 4）。
+ *    この識別子は、L113 の「完了の世代」の第一歩（世代は、識別子の代わりに鍵の下で進める数にする）。ほかの文書が
+ *    送っているのを見た対象も、その後に照合するまで送らない。
  * 4. **読めない・書けないときは止める。** 印や時刻を読めない（`unreadable`）・書けない・消せない（`unwritable`）とき、
  *    印が無いとはみなさず、その対象は送らない。Web Lock か保存が無い環境（`unavailable`）では、直接送らずに
  *    `{ sent: false, reason: "unavailable" }` を返す。どれも `recheck()`（画面の「確かめる」）で、保存と一覧を確かめ直す
@@ -30,13 +32,12 @@
  * - 照合の中身。`reconcile` が「一覧を読み直せた」と返したことを信じる。結果を一覧でどう解釈するか（記録されたか）は
  *   呼び出し元が決める（UI-S6 は、`successorOf`・`head` の照合で印を外す自分の印を別に持つ。2.3 の 3）。
  * - ほかの端末・ほかのブラウザとの排他、ブラウザが保存を消したあとの記憶。
- * - 時計の変更。終わりの時刻は同じ端末の `Date.now()` で比べるので、照合の後に時計を戻すと、ほかの文書の新しい送信の
- *   終わりを、すでに照合したものと見てしまい、古い一覧のまま送れることがある（送りすぎる側に倒れる。main の
- *   ルートの中の `busy` だけの排他より悪くはない）。L113 で、鍵の下で進める完了の世代に置き換える。
- * - 終わりの時刻を書けなかったときに、それを見ていないほかの文書が古い一覧のまま送ること、鍵の問い合わせと保存の
- *   読み取りの間に始まった送信の印を、その送信の途中に始めた照合で消すこと（狭い競合）。どちらも L113 で直す。
+ * - 完了の記録を書けなかったときに、それを見ていないほかの文書が古い一覧のまま送ること、鍵の問い合わせと保存の
+ *   読み取りの間に始まった送信の印を、その送信の途中に始めた照合で消すこと（狭い競合）。どちらも main の
+ *   ルートの中の `busy` だけの排他より悪くはなく、L113 で完了の世代に直す。
+ * - （直し 3 までの「時計の変更」は、直し 4 で照合の要否を識別子で比べるようにしたので、この経路では起きない。）
  *
- * 印と時刻と鍵には、秘密を入れない（アカウントと対象の識別子だけ。docs/ui-sheets.md 3.1 と同じ扱い）。
+ * 印と完了の記録と鍵には、秘密を入れない（アカウントと対象の識別子だけ。docs/ui-sheets.md 3.1 と同じ扱い）。
  */
 import { untrack } from "svelte";
 
@@ -64,7 +65,7 @@ export interface SendGateOptions {
   locks?: LockManager | null;
   storage?: Storage | null;
   /** 試験用: 文書ごとの照合の記憶（既定は、この文書のモジュールの表）。 */
-  memory?: Map<string, number>;
+  memory?: Map<string, string>;
 }
 
 export type SendOutcome<T> =
@@ -76,13 +77,15 @@ const DONE = "rime-send-done:";
 /** ほかの文書が送っている間に見直す間隔（印を消さずに文書が消えたときにも気づく）。 */
 const POLL_MS = 1000;
 /** ほかの文書の送信を見た（その後に照合するまで送らない）。 */
-const OBSERVED = Number.NEGATIVE_INFINITY;
+const OBSERVED = "\u0000observed";
 
 /**
- * この文書の照合の記憶: 鍵ごとに、成り立った照合が覆う時刻（照合を始めた時刻と、照合の前に読んだ終わりの時刻の
- * 遅い方。終わりの時刻が今の時計より未来の記録でも、照合の前に読んだものは覆う）。シートを閉じても残る。
+ * この文書の照合の記憶: 鍵ごとに、成り立った照合が覆う完了の識別子（照合の前に読んだ `rime-send-done:<key>` の
+ * 識別子。直し 4）。保存の完了の識別子がこれと違えば、まだ照合していない完了がある。シートを閉じても残る。
  */
-const documentMemory = new Map<string, number>();
+const documentMemory = new Map<string, string>();
+/** 完了の記録が無い（照合の前に読んだとき、まだ一度も完了していなかった）。 */
+const NO_COMPLETION = "\u0000none";
 
 interface Marker {
   id: string;
@@ -91,7 +94,8 @@ interface Marker {
   state: "sending" | "unknown" | "confirmed";
 }
 
-type Reading = { ok: true; marker: Marker | null; done: number | undefined } | { ok: false };
+/** 完了の識別子（`{ id, at }` の `id`。時刻だけの旧い記録は、その文字列を識別子として読む）。 */
+type Reading = { ok: true; marker: Marker | null; done: string | undefined } | { ok: false };
 
 function parseMarker(raw: string): Marker {
   try {
@@ -112,6 +116,23 @@ function parseMarker(raw: string): Marker {
   }
   // 形の分からない印は、成否が分からない印として扱う（消すときは、同じ文字列かを比べる）。
   return { id: raw, at: 0, state: "unknown" };
+}
+
+/** 完了の記録の識別子。`{ id, at }` の `id`、時刻だけの旧い記録・形の分からない記録は、その文字列（最初の照合で覆う）。 */
+function completionId(raw: string): string {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      "id" in value &&
+      typeof value.id === "string"
+    )
+      return value.id;
+  } catch {
+    // 下で、旧い記録として扱う。
+  }
+  return raw;
 }
 
 function resolveLocks(options: SendGateOptions): LockManager | undefined {
@@ -136,7 +157,7 @@ export class SendGate {
   readonly #options: SendGateOptions;
   readonly #locks: LockManager | undefined;
   readonly #storage: Storage | undefined;
-  readonly #memory: Map<string, number>;
+  readonly #memory: Map<string, string>;
   #key: string | undefined;
   /** 保存に書けなかった。「確かめる」（`recheck`）で実際に要る操作をやり直すまで `unwritable` のまま。 */
   #writeFailed = false;
@@ -233,7 +254,11 @@ export class SendGate {
     }
     const definite = result.ok || (this.#options.definite?.(result.cause) ?? false);
     // 終わった時刻を残す（ほかの文書は、この時刻より後に始めた照合まで送らない）。書けなければ印も残す。
-    const recorded = this.#write(DONE + key, String(Date.now()));
+    // 完了ごとにランダムな識別子を書く（同じミリ秒の二つの完了も区別する。直し 4。L113 の「完了の世代」の第一歩）。
+    const recorded = this.#write(
+      DONE + key,
+      JSON.stringify({ id: crypto.randomUUID(), at: Date.now() }),
+    );
     let kept = true;
     if (recorded && definite) kept = !this.#settle(key, marker.id);
     else if (recorded) this.#write(PREFIX + key, JSON.stringify({ ...marker, state: "unknown" }));
@@ -263,8 +288,7 @@ export class SendGate {
     if (reading.marker !== null && reading.marker.state !== "confirmed") return "marker";
     const verified = this.#memory.get(key);
     if (verified === OBSERVED) return "stale";
-    if (reading.done !== undefined && (verified === undefined || reading.done >= verified))
-      return "stale";
+    if (reading.done !== undefined && reading.done !== verified) return "stale";
     return "ok";
   }
 
@@ -316,7 +340,6 @@ export class SendGate {
     // 照合は、保存を読んだ（`reading`）後に始める。読んだ印・終わりの時刻は、この照合が覆う（時刻で待たない。
     // 直し 3、再レビュー t279-3 の F1b-2: 未来の時刻の記録でも、照合が成り立てば続けられる）。
     this.state = "checking";
-    const started = Date.now();
     let read = false;
     try {
       read = await this.#options.reconcile();
@@ -328,13 +351,12 @@ export class SendGate {
       this.state = "unchecked";
       return;
     }
-    await this.#afterReconcile(key, started, reading, current);
+    await this.#afterReconcile(key, reading, current);
   }
 
   /** 照合が成り立った: 記憶し、照合の前に読んだ印だけを、同じ印なら消す。それから状態を確かめ直す。 */
   async #afterReconcile(
     key: string,
-    started: number,
     before: Extract<Reading, { ok: true }>,
     current: () => boolean,
   ): Promise<void> {
@@ -351,12 +373,10 @@ export class SendGate {
         return;
       }
     }
-    // 照合を記憶する（ほかの文書の送信を見た印 OBSERVED も、ここで外れる）。照合の前に読んだ終わりの時刻は、未来の
-    // 記録でも覆う（`#need` は「終わりの時刻 ≥ 記憶」で照合を求めるので、その時刻の次まで覆う）。
-    const previous = this.#memory.get(key);
-    const covers = Math.max(started, (before.done ?? Number.NEGATIVE_INFINITY) + 1);
-    if (previous === undefined || previous === OBSERVED || previous < covers)
-      this.#memory.set(key, covers);
+    // 照合を記憶する（ほかの文書の送信を見た印 OBSERVED も、ここで外れる）。覆うのは、照合の前に読んだ完了の識別子
+    // だけ（時刻は比べない。未来の時刻の旧い記録も、照合の前に読んだものは覆う）。照合の後に記録された完了は、識別子
+    // が違うので、もう一度照合を求める（直し 4）。
+    this.#memory.set(key, before.done ?? NO_COMPLETION);
     void this.#check();
   }
 
@@ -381,12 +401,10 @@ export class SendGate {
     try {
       const raw = storage.getItem(PREFIX + key);
       const done = storage.getItem(DONE + key);
-      const at = done === null ? undefined : Number(done);
       return {
         ok: true,
         marker: raw === null ? null : parseMarker(raw),
-        // 形の分からない時刻は、今の時刻とみなす（安全側: 照合が要る）。
-        done: at === undefined ? undefined : Number.isFinite(at) ? at : Date.now(),
+        done: done === null ? undefined : completionId(done),
       };
     } catch {
       return { ok: false };
