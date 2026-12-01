@@ -8,7 +8,7 @@
   let { count, mode }: { count: number; mode: "banner" | "list" } = $props();
 </script>
 
-<section class="repair" aria-label="アカウントの復旧">
+<section class="warning repair" aria-label="アカウントの復旧">
   {#if mode === "banner"}
     <p role="status">{repairStarted(count)}</p>
     <p><a href={resolve("/devices")}>端末一覧で復旧の状況を確認する</a></p>
@@ -23,16 +23,16 @@
 </section>
 
 <style>
+  /* 色と枠は app.css の .warning（暗い背景の上での注意の帯）に揃える。 */
   .repair {
-    margin: 0 0 1rem;
-    padding: 0.75rem 1rem;
-    border-radius: 0.6rem;
-    background: #fff8e1;
-    border: 1px solid #f1d58a;
     overflow-wrap: anywhere;
   }
 
   .repair p {
     margin: 0.25rem 0;
+  }
+
+  .repair a {
+    color: inherit;
   }
 </style>
