@@ -29,6 +29,10 @@ const harnessMarkers = [
   // 試しのページの外のシートの積み直しを止める仕掛け（RestackGate.svelte。UI-S5b 直し 1 の P3）。
   "pauseSheetRestack",
 ];
+// SW の push の中の承認の知らせを落とす注入（service-worker/main.ts。R1d-2 本体）。試験用のビルドでも、
+// `VITE_RIME_PUSH_DELIVERY_DROP=1` のときだけ入る。
+const pushDropMarkers = ["rime-test:push-delivery-drop"];
+const pushDrop = harness && process.env.VITE_RIME_PUSH_DELIVERY_DROP === "1";
 // leave-guard.ts の、試験用のビルドだけで残る印。
 const leaveMarkers = ["rimeLeaveConfirm", "armed"];
 const files = readdirSync(out, { recursive: true, withFileTypes: true })
@@ -57,9 +61,11 @@ function expectAbsent(markers, label) {
 
 if (harness) expectPresent(harnessMarkers, "harness");
 else expectAbsent(harnessMarkers, "default");
+if (pushDrop) expectPresent(pushDropMarkers, "push-delivery-drop");
+else expectAbsent(pushDropMarkers, harness ? "harness" : "default");
 if (leave) expectPresent(leaveMarkers, "leave-confirm");
 else expectAbsent(["rimeLeaveConfirm"], "default");
 // oxlint-disable-next-line eslint/no-console -- ビルドの検査結果
 console.log(
-  `check-ui-harness: ok (harness ${harness ? "on" : "off"}, leave-confirm ${leave ? "on" : "off"})`,
+  `check-ui-harness: ok (harness ${harness ? "on" : "off"}, leave-confirm ${leave ? "on" : "off"}, push-delivery-drop ${pushDrop ? "on" : "off"})`,
 );

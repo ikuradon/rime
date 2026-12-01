@@ -5,6 +5,7 @@
  * - シートの開き始めから閉じる確定まで、自動遷移を止める（`held`）。
  * - 最後の止めが外れたら、外の出来事を待たずに一度見直す（`recheck`）。
  * - 承認待ちの件数と確認ページの問い合わせを、シートの上の帯に写す（今のバナーと同じ数と URL）。
+ * - 見張りが動いている間は、シートが帯の枠を先に確保する（`approvals.watching`。R1d-2）。
  */
 import type { Account } from "../account-flow.ts";
 import type { SurfaceHead } from "../approval-diagnostics.ts";
@@ -13,6 +14,7 @@ import {
   autoNavigationHeld,
   onAutoNavigationRelease,
   setPendingApprovals,
+  startWatchingApprovals,
 } from "./auto-navigation.svelte.ts";
 
 export function watchApprovalsForSheets(
@@ -21,6 +23,7 @@ export function watchApprovalsForSheets(
   updateBanner: (count: number, url: string | undefined, head?: SurfaceHead) => void,
   options: Pick<SharedApprovalWatchOptions, "mailbox" | "diagnostics"> = {},
 ): ReturnType<typeof watchSharedApprovals> {
+  const endWatching = startWatchingApprovals();
   const watcher = watchSharedApprovals(
     account,
     navigate,
@@ -47,6 +50,7 @@ export function watchApprovalsForSheets(
       stopRelease();
       watcher.stop();
       setPendingApprovals(undefined);
+      endWatching();
     },
   };
 }

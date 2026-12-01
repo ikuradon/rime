@@ -18,6 +18,8 @@ const moveDuringRequery = mode === "--move-during-requery";
 const anchorLanding = mode === "--anchor-landing";
 const pushNotices = mode === "--push-notices";
 const pushApprovalNotices = mode === "--push-approval-notices";
+// R1d-2 body: the fixture worker built with RIME_PUSH_DELIVERY_DROP drops the approval hints inside a push.
+const pushDropDelivery = mode === "--push-drop-delivery";
 const probeF2 = mode === "--probe-f2";
 const workerRun = mode === "--worker-run";
 const focusOnly = mode === "--focus-only" || concurrentTaps || moveDuringRequery;
@@ -43,6 +45,7 @@ async function buildApprovalWorker() {
       RIME_OBS_BUILD: "false",
       RIME_OBS_DSN: "undefined",
       RIME_NOTIFICATION_PROBE: "false",
+      RIME_PUSH_DELIVERY_DROP: String(pushDropDelivery),
     },
     plugins: [
       {
@@ -67,6 +70,11 @@ async function buildApprovalWorker() {
     entry.code.includes("a waiting approval cannot write to the server"),
     "fixture session is linked",
   );
+  assert.equal(
+    entry.code.includes("rime-test:push-delivery-drop"),
+    pushDropDelivery,
+    "the push delivery drop is linked only when asked",
+  );
   return entry.code;
 }
 
@@ -76,7 +84,8 @@ function holdLandingGoto(source) {
   return source.replaceAll(call, "(globalThis.rimeTestLanding?.(()=>$&)??$&)");
 }
 
-const approvalWorker = pushApprovalNotices ? await buildApprovalWorker() : undefined;
+const approvalWorker =
+  pushApprovalNotices || pushDropDelivery ? await buildApprovalWorker() : undefined;
 const documentRequests = [];
 const server = createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -357,6 +366,95 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
   console.log("--push-approval-notices", JSON.stringify({ first, repeat, foreground, unknown }));
 }
 
+// R1d-2 body: with the drop injected, a real push saves the ready form while no window receives a hint (the iPhone
+// shape: a broadcast with no receiver and 0 windows). The page's own watcher must then find it by reading the
+// mailbox (`e2e/approval-poll.spec.ts`).
+// oxlint-disable-next-line eslint/max-lines-per-function -- one push, its ring rows, the page's receivers and the saved row
+async function checkPushDropDelivery(evaluate, worker) {
+  const account = "c".repeat(64);
+  // The fixture session's device (`test-confirmation-session.ts`).
+  const device = "e".repeat(64);
+  const job = "7".repeat(64);
+  const deadline = Math.floor(Date.now() / 1000) + 300;
+  await evaluate(`(() => {
+    window.rimeHints = [];
+    const record = (transport) => ({ data }) => {
+      if (data?.type === "approval.changed") window.rimeHints.push([transport, data.job]);
+    };
+    window.rimeHintChannel = new BroadcastChannel("rime-shared-approval");
+    window.rimeHintChannel.addEventListener("message", record("broadcast"));
+    navigator.serviceWorker.addEventListener("message", record("message"));
+  })()`);
+  await evaluate(
+    `(async () => {
+      const payload = ${JSON.stringify({ type: "job", account_id: account, job_id: job, deadline })};
+      const pending = [];
+      const event = new PushEvent("push", { data: JSON.stringify(payload) });
+      event.waitUntil = (promise) => pending.push(promise);
+      self.dispatchEvent(event);
+      for (let i = 0; i < pending.length; ++i) await pending[i].catch(() => {});
+    })()`,
+    worker,
+  );
+  const ring = await evaluate(
+    `new Promise((resolve, reject) => {
+      const open = indexedDB.open("rime");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const request = open.result
+          .transaction("worker_diagnostics", "readonly")
+          .objectStore("worker_diagnostics")
+          .get("events");
+        request.onsuccess = () => { open.result.close(); resolve(request.result ?? []); };
+        request.onerror = () => reject(request.error);
+      };
+    })`,
+    worker,
+  );
+  const ofJob = ring.filter((row) => row.job === job);
+  const events = JSON.stringify(ofJob.map(({ event, count }) => [event, count]));
+  assert.deepEqual(
+    ofJob.filter((row) => row.event === "pending").map(({ result }) => result),
+    ["ready"],
+    events,
+  );
+  assert.ok(
+    ofJob.some((row) => row.event === "approval-broadcast-ok"),
+    events,
+  );
+  assert.deepEqual(
+    ofJob.filter((row) => row.event === "approval-message-clients").map(({ count }) => count),
+    [0],
+    events,
+  );
+  assert.ok(!ofJob.some((row) => row.event === "approval-message-ok"), events);
+  // The page really was there: the push itself saw it, but no hint arrived.
+  assert.ok(
+    ofJob.some((row) => row.event === "push-windows" && row.controlled === 1),
+    events,
+  );
+  await delay(500);
+  assert.deepEqual(await evaluate("window.rimeHints"), []);
+  const saved = await evaluate(`new Promise((resolve, reject) => {
+    const open = indexedDB.open("rime");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const request = open.result
+        .transaction("approval_mailbox", "readonly")
+        .objectStore("approval_mailbox")
+        .get(${JSON.stringify(["shared", account, device, job])});
+      request.onsuccess = () => {
+        open.result.close();
+        resolve(request.result && { phase: request.result.phase, fence: request.result.fence });
+      };
+      request.onerror = () => reject(request.error);
+    };
+  })`);
+  assert.deepEqual(saved, { phase: "ready", fence: 1 });
+  // oxlint-disable-next-line eslint/no-console -- browser test evidence
+  console.log("--push-drop-delivery", events, JSON.stringify(saved));
+}
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- All three browser events share the same routing assertions.
 async function checkAnchorLanding(evaluate, open, gotoUrl, gotoExport, tap) {
   const account = "a".repeat(64);
@@ -601,7 +699,7 @@ try {
   const messages = new Map();
   socket.addEventListener("message", ({ data }) => {
     const result = JSON.parse(data);
-    if (pushApprovalNotices && result.method === "Runtime.consoleAPICalled") {
+    if ((pushApprovalNotices || pushDropDelivery) && result.method === "Runtime.consoleAPICalled") {
       // oxlint-disable-next-line eslint/no-console -- fixture warnings help diagnose browser integration failures
       console.warn(
         "fixture worker",
@@ -656,8 +754,9 @@ try {
     "worker target",
   );
   const worker = await attach(workerTarget.targetId);
-  if (pushApprovalNotices) await send("Runtime.enable", {}, worker);
+  if (pushApprovalNotices || pushDropDelivery) await send("Runtime.enable", {}, worker);
   if (pushNotices) await checkPushNotices(evaluate, worker);
+  if (pushDropDelivery) await checkPushDropDelivery(evaluate, worker);
   // Use the same compiled SvelteKit goto export as the application's layout.
   const nodes = join(root, "_app/immutable/nodes");
   const layoutName = (await readdir(nodes)).find((file) => file.startsWith("0."));

@@ -176,7 +176,19 @@
   {#if controller.notice !== null}
     <p class="sheet-notice" role="status">{controller.notice}</p>
   {/if}
-  {#if approvals.pending !== undefined}
+  {#if approvals.watching}
+    <!-- 承認の見張り（版 2）が動いている間は、帯の枠を開いた時から確保する（R1d-2）。帯の表示・件数の更新・消去で
+         本文・フッター・ボタンの位置を動かさない。空の枠は操作も読み上げもされない。件数の変化は polite で知らせ、
+         焦点は動かさない。 -->
+    <div class="sheet-approvals" class:empty={approvals.pending === undefined} aria-live="polite">
+      {#if approvals.pending !== undefined}
+        <Icon name="lock" size="s" />
+        <a href={resolve(`/confirm?${approvals.pending.query}`)} onclick={requestedFromBand}>
+          承認待ちが {approvals.pending.count} 件あります
+        </a>
+      {/if}
+    </div>
+  {:else if approvals.pending !== undefined}
     <p class="sheet-approvals">
       <Icon name="lock" size="s" />
       <a href={resolve(`/confirm?${approvals.pending.query}`)} onclick={requestedFromBand}>
@@ -292,7 +304,22 @@
     display: flex;
     align-items: center;
     gap: 0.4rem;
+    /* 枠の高さは件数・文の長さで変えない（一行。文字の大きさに合わせて rem で決め、これを上限にする）。 */
+    box-sizing: border-box;
+    height: 2.35rem;
+    overflow: hidden;
+    white-space: nowrap;
     background: var(--violet-bg);
+  }
+
+  .sheet-approvals a {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sheet-approvals.empty {
+    border-bottom-color: transparent;
+    background: transparent;
   }
 
   .sheet-body {

@@ -19,7 +19,7 @@ import {
   hasVisibleConfirmation,
 } from "../lib/worker/confirmation-window.ts";
 import { ConfirmationClickHints } from "../lib/worker/confirmation-click-hints.ts";
-import { approvalDelivery } from "../lib/worker/approval-delivery.ts";
+import { approvalDelivery, dropDuringPush } from "../lib/worker/approval-delivery.ts";
 import { PushHandler } from "../lib/worker/handler.ts";
 import {
   CLEANUP_NOTIFICATIONS,
@@ -61,6 +61,7 @@ import { workerRunQuery, workerRunReply } from "../lib/worker/worker-run.ts";
 
 declare const self: ServiceWorkerGlobalScope;
 declare const RIME_NOTIFICATION_PROBE: boolean;
+declare const RIME_PUSH_DELIVERY_DROP: boolean;
 
 /** 機能がそろっているときだけ呼ぶ（index.ts が検査する）。 */
 export function start(): void {
@@ -155,6 +156,33 @@ export function start(): void {
     report,
   });
 
+  const deliveryDiagnostics: Parameters<typeof approvalDelivery>[3] = {
+    local: (event, details) => {
+      diagnostics.local(event, { ...details, run });
+    },
+  };
+  const deliver = approvalDelivery(
+    self.clients,
+    self.location.origin,
+    sharedChannel,
+    deliveryDiagnostics,
+  );
+  // 試験用のビルドだけ（R1d-2 本体の試し。`VITE_RIME_UI_HARNESS=1` と `VITE_RIME_PUSH_DELIVERY_DROP=1`）: push の処理の
+  // 中の承認の知らせを、iPhone で見えた形にする（受け手のいない BroadcastChannel と、配送先の窓 0）。ページ起点の
+  // tick・resume の配送はそのまま。製品のビルドには入らない（`check-ui-harness.mjs`）。
+  const pushDelivery = RIME_PUSH_DELIVERY_DROP
+    ? dropDuringPush(
+        deliver,
+        approvalDelivery(
+          { matchAll: () => Promise.resolve([]) },
+          self.location.origin,
+          // 受け手のいない BroadcastChannel の代わり（名前は製品のビルドに入らないことの検査の印）。
+          Object.assign({ postMessage: () => {} }, { name: "rime-test:push-delivery-drop" }),
+          deliveryDiagnostics,
+        ),
+      )
+    : undefined;
+
   const shared =
     jobProtocol === 2
       ? new SharedWorker({
@@ -165,11 +193,7 @@ export function start(): void {
           notifier,
           syncClock: syncClock(self.location.origin, clock),
           open: openSharedSession(self.location.origin, clock, sharedStage),
-          changed: approvalDelivery(self.clients, self.location.origin, sharedChannel, {
-            local: (event, details) => {
-              diagnostics.local(event, { ...details, run });
-            },
-          }),
+          changed: pushDelivery?.changed ?? deliver,
           confirming: (account, job) =>
             hasVisibleConfirmation(self.clients, self.location.origin, account, job),
           report,
@@ -293,13 +317,17 @@ export function start(): void {
               .timeShared(message.type, () => shared.push(message, keepAlive, attempt))
               .catch(() => {})
           : handler.handle(data, keepAlive, attempt);
+      const followed =
+        message?.type === "job" || message?.type === "sync"
+          ? work.then(() => shared.tick(message.account_id))
+          : work;
       waitForShared(
         event,
         observed(
           event,
-          message?.type === "job" || message?.type === "sync"
-            ? work.then(() => shared.tick(message.account_id))
-            : work,
+          message?.type === "job" && pushDelivery !== undefined
+            ? pushDelivery.during(message.job_id, followed)
+            : followed,
         ),
         collectShared,
       );

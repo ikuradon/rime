@@ -72,3 +72,30 @@ export function approvalDelivery(
     }
   };
 }
+
+type Deliver = ReturnType<typeof approvalDelivery>;
+
+/**
+ * Test builds only (R1d-2 body, `RIME_PUSH_DELIVERY_DROP`): while a push handles `job` (`during`), the approval
+ * hints for that job go to `dropped` instead of `deliver`. Other jobs, and the job once its pushes have finished
+ * (page-started tick, resume and decide), keep `deliver`.
+ */
+export function dropDuringPush(
+  deliver: Deliver,
+  dropped: Deliver,
+): { changed: Deliver; during: (job: string, work: Promise<void>) => Promise<void> } {
+  const pushing = new Map<string, number>();
+  return {
+    changed: (account, job, signal) => (pushing.has(job) ? dropped : deliver)(account, job, signal),
+    during: async (job, work) => {
+      pushing.set(job, (pushing.get(job) ?? 0) + 1);
+      try {
+        await work;
+      } finally {
+        const left = (pushing.get(job) ?? 1) - 1;
+        if (left > 0) pushing.set(job, left);
+        else pushing.delete(job);
+      }
+    },
+  };
+}
