@@ -22,6 +22,7 @@
   import {
     ADD_STARTING_GUARD,
     ADD_WAITING_GUARD,
+    definiteFailure,
     DEVICE_PARAM,
     DEVICE_SENDING_GUARD,
     deviceEnv,
@@ -212,6 +213,7 @@
         : `device:${account.accountId}:${target}`;
     },
     reconcile: async () => (await app.refresh()) !== undefined,
+    definite: definiteFailure,
   });
   const addOpen = $derived(sheets.sheet?.kind === "add");
   const deviceOpen = $derived(detail !== undefined);

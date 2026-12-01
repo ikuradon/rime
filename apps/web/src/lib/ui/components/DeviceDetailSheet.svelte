@@ -45,7 +45,8 @@
   } = $props();
 
   const grace = $derived(kitGraceMessage(device, now));
-  const blocked = $derived(gate === "elsewhere" || gate === "checking" || gate === "unchecked");
+  // 送れないとき（同じ端末への送信の排他。`SendGate` の `blocked` と同じ）。
+  const blocked = $derived(gate !== "idle" && gate !== "sending");
 
   function when(seconds: number): string {
     return new Date(seconds * 1000).toLocaleString("ja-JP");
@@ -92,6 +93,20 @@
     <div class="actions">
       <button type="button" class="secondary" onclick={onRecheck}>もう一度確かめる</button>
     </div>
+  {:else if gate === "unreadable" || gate === "unwritable"}
+    <!-- 保存の障害（再レビュー t279-2 の F1a・F1c）。印が無いとはみなさず、止めた理由と続ける手段を出す（L73）。 -->
+    <p class="warning" role="status">
+      {gate === "unreadable"
+        ? "この端末の保存を読めないため、この端末への操作を止めています。「確かめる」で一覧と保存をもう一度確かめます。"
+        : "この端末の保存に書けないため、この端末への操作を止めています。「確かめる」で一覧と保存をもう一度確かめます。"}
+    </p>
+    <div class="actions">
+      <button type="button" class="secondary" onclick={onRecheck}>確かめる</button>
+    </div>
+  {:else if gate === "unavailable"}
+    <p class="warning" role="status">
+      このブラウザでは、この端末への操作を一回だけ送ることを確かめられないため、送りません。
+    </p>
   {/if}
   {#if device.state === "active" || device.state === "revocation_pending"}
     <div class="actions">

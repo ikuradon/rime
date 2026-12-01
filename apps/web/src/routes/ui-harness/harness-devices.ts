@@ -19,6 +19,7 @@ import { shownEmoji } from "../../lib/pairing/emoji.ts";
 import type { AppState, KitJob } from "../../lib/ui/app.svelte.ts";
 import type { DeviceEnv } from "../../lib/ui/device-sheets.ts";
 import { SasEnded, type SasUi } from "../../lib/ui/sas-flow.ts";
+import { ApiFailure } from "../../lib/api/index.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 export const NEW_DEVICE_KEY = "9".repeat(64);
@@ -179,6 +180,10 @@ export function harnessDeviceEnv(app: AppState): DeviceEnv {
     releaseRefresh: () => {
       sessionStorage.removeItem(HOLD_REFRESH);
       releaseAll(refreshes, true);
+    },
+    /** 失効・取り消しの送信を、その誤りで終える（`network` は応答が分からない、`conflict` は確定した誤り）。 */
+    failRevoke: (code: "network" | "conflict") => {
+      for (const entry of revokes.splice(0)) entry.reject(new ApiFailure(code));
     },
     finishRevoke: () => {
       releaseAll(revokes, true);

@@ -163,6 +163,7 @@ export async function devicesHook(
     | "publish"
     | "finishRevoke"
     | "releaseRefresh"
+    | "failRevoke"
     | "sasCompare"
     | "sasVerify"
     | "sasFail",

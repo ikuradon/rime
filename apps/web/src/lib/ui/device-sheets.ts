@@ -14,6 +14,7 @@ import {
   revokeDevice,
   transfers,
 } from "../account/index.ts";
+import { ApiFailure } from "../api/index.ts";
 import { addDevice } from "./device-flow.ts";
 import { offerSas } from "./sas-flow.ts";
 import type { SheetGuard, SheetQuestion } from "./sheet/controller.svelte.ts";
@@ -159,4 +160,19 @@ export function revokeQuestion(device: DeviceInfo, self: string | undefined): Sh
     stay: "やめる",
     leave: "失効する",
   };
+}
+
+/**
+ * 失効・失効の取り消しの失敗のうち、成否が確定したもの（`SendGate` の `definite`。再レビュー t279-2 の F1d）。サーバが
+ * 誤りの答えを返した（受け付けずに答えた）か、送る前に失敗したものだけ。通信の失敗（`network`）・応答を読めない
+ * （`invalid_response`）・`unavailable`・`internal`・そのほかの例外は、応答が分からない（印を残し、一覧で照合する）。
+ */
+export function definiteFailure(cause: unknown): boolean {
+  return (
+    cause instanceof ApiFailure &&
+    cause.code !== "network" &&
+    cause.code !== "invalid_response" &&
+    cause.code !== "unavailable" &&
+    cause.code !== "internal"
+  );
 }

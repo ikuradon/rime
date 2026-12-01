@@ -1,47 +1,128 @@
+/* oxlint-disable eslint/max-lines -- 共有の部品の約束（コメント）と、状態の照合を一か所に置く */
 /**
- * 同じ対象への送信を、ブラウザの中で一回にする部品（PR #130 のレビュー t279 の F1。端末の失効・失効の取り消しで使い、
- * UI-S6 の権限の操作〔計画 #131 の指摘 1〕でも同じ形で使う）。
+ * 同じ対象への送信を、ブラウザの中で一回にする部品（PR #130 のレビュー t279 の F1、再レビュー t279-2 の F1a〜F1d）。
+ * 端末の失効・失効の取り消しで使い、UI-S6 の権限の操作（計画 #131 の 2.3 の「外側の鍵」）でも同じ形で使う。
  *
- * ルートのインスタンスの中の `busy` だけでは、別のタブ・再読み込みの後の文書から、同じ対象へもう一度送れる。そこで:
- * - 送る間は、対象の鍵（アカウントと対象）の Web Lock を持つ（`ifAvailable`。取れなければ送らない）。ほかのタブ・
- *   ウィンドウの同じ鍵の送信と、同時には送らない。
- * - 送る間は、保存（localStorage）に印を置き、送信が終わったら（成否にかかわらず、この文書が結果を受け取ったら）
- *   消す。送っている文書が結果を受け取らずに消えた（再読み込み・タブを閉じた）ときは、印だけが残る。
- * - 印が残っている（前の送信の成否が分からない）とき、またはほかの文書が送っているのを見た後は、`reconcile`（一覧の
- *   読み直し）が成り立つまで送れない（`checking`）。読み直せなければ `unchecked` のまま（`recheck` でやり直す）。
- *   古い一覧のまま二度目を送らないため。
+ * ## 約束（保証すること）
  *
- * 印と鍵には、秘密を入れない（アカウントと対象の識別子だけ。docs/ui-sheets.md 3.1 と同じ扱い）。Web Lock の無い
- * 環境（jsdom など）では、文書の外の排他をしない（今までの `busy` だけ）。
+ * 1. **同時に一つ。** `send(run)` は、対象の鍵 `rime-send:<key>` の Web Lock を `ifAvailable` で取れたときだけ `run` を
+ *    呼ぶ。同じブラウザのほかの文書（タブ・ウィンドウ・再読み込みの後の文書）の同じ鍵の `run` と重ならない。
+ * 2. **成否が分からないまま送り直さない。** `run` の前に、保存（localStorage）に印 `rime-send:<key>` を書き、書けた
+ *    ときだけ送る。印は、この文書が**確定した結果**（`run` が返った、または `definite(cause)` が真の例外）を受け取った
+ *    ときだけ消す。応答が分からない例外（既定ではすべての例外）と、結果を受け取らずに文書が終わったときは、印が残る。
+ *    印が残る対象は、その印より後に始めた一覧の照合（`reconcile`）が成り立つまで送らない。照合した印と同じ印だけを
+ *    消す（別の送信が作った印は消さない）。消せなければ、同じ鍵の下で「確認済み」に書き換える。
+ * 3. **古い一覧のまま送らない。** 送信が終わるたびに、終わった時刻 `rime-send-done:<key>` を保存に書く。`send` は、
+ *    この文書が**その時刻より後に始めた**照合が成り立っていないと送らない（照合の記憶は文書ごと。シートを閉じても
+ *    残る）。ほかの文書が送っているのを見た対象も、その後に照合するまで送らない。
+ * 4. **読めない・書けないときは止める。** 印や時刻を読めない（`unreadable`）・書けない・消せない（`unwritable`）とき、
+ *    印が無いとはみなさず、その対象は送らない。Web Lock か保存が無い環境（`unavailable`）では、直接送らずに
+ *    `{ sent: false, reason: "unavailable" }` を返す。どれも `recheck()`（画面の「確かめる」）で、保存と一覧を確かめ直す。
+ * 5. 状態（`state`）は画面の表示に使える: `idle`（送れる）・`sending`（この文書が送っている）・`elsewhere`・`checking`・
+ *    `unchecked`（一覧を読めなかった）・`unreadable`・`unwritable`・`unavailable`。`blocked` は `idle`・`sending` 以外。
+ *
+ * ## 保証しないこと
+ *
+ * - サーバでの一回性。消えた文書の要求や、応答の分からない要求が、照合の後にサーバで遅れて効くことはありうる
+ *   （照合は、その時点の一覧で確かめたことだけ）。サーバ側の冪等・条件つきの更新に頼る。
+ * - 照合の中身。`reconcile` が「一覧を読み直せた」と返したことを信じる。結果を一覧でどう解釈するか（記録されたか）は
+ *   呼び出し元が決める（UI-S6 は、`successorOf`・`head` の照合で印を外す自分の印を別に持つ。2.3 の 3）。
+ * - ほかの端末・ほかのブラウザとの排他、ブラウザが保存を消したあとの記憶。
+ * - 時刻の比較は同じ端末の `Date.now()`。端末の時計を大きく戻すと、照合の要否の判断が遅れる（安全側: 照合が増える）。
+ *
+ * 印と時刻と鍵には、秘密を入れない（アカウントと対象の識別子だけ。docs/ui-sheets.md 3.1 と同じ扱い）。
  */
 import { untrack } from "svelte";
 
-/**
- * - `idle`: 送れる。
- * - `sending`: この文書が送っている。
- * - `elsewhere`: ほかの文書（タブ・ウィンドウ）が同じ対象へ送っている。
- * - `checking`: 前の送信の結果を、一覧で確かめている。
- * - `unchecked`: 一覧を読めず、前の送信の結果をまだ確かめられていない。
- */
-export type SendGateState = "idle" | "sending" | "elsewhere" | "checking" | "unchecked";
+export type SendGateState =
+  | "idle"
+  | "sending"
+  | "elsewhere"
+  | "checking"
+  | "unchecked"
+  | "unreadable"
+  | "unwritable"
+  | "unavailable";
 
 export interface SendGateOptions {
-  /** 排他の鍵（アカウントと対象。例: `device:<account>:<device key>`）。`undefined` なら対象が無い。 */
+  /** 排他の鍵（アカウントと対象。例: `device:<account>:<device key>`）。`undefined` なら対象が無い（送らない）。 */
   key: () => string | undefined;
-  /** 前の送信の結果を確かめる（一覧を読み直す）。読めたら `true`。 */
+  /** 一覧を読み直す（前の送信の結果を確かめる）。読めたら `true`。 */
   reconcile: () => Promise<boolean>;
-  /** 試験用の差し替え。 */
-  locks?: LockManager | undefined;
-  storage?: Storage | undefined;
+  /**
+   * `run` が投げた例外が、成否の確定した結果か（サーバが受け付けずに答えた、送る前に失敗した）。既定は、どの例外も
+   * 応答が分からない（印を残し、照合へ進む）。
+   */
+  definite?: (cause: unknown) => boolean;
+  /** 試験用の差し替え。`null` は「無い」。`undefined` なら `navigator.locks`・`localStorage`。 */
+  locks?: LockManager | null;
+  storage?: Storage | null;
+  /** 試験用: 文書ごとの照合の記憶（既定は、この文書のモジュールの表）。 */
+  memory?: Map<string, number>;
 }
 
-export type SendOutcome<T> = { sent: true; value: T } | { sent: false };
+export type SendOutcome<T> =
+  | { sent: true; value: T }
+  | { sent: false; reason: "busy" | "unconfirmed" | "storage" | "unavailable" };
 
 const PREFIX = "rime-send:";
+const DONE = "rime-send-done:";
 /** ほかの文書が送っている間に見直す間隔（印を消さずに文書が消えたときにも気づく）。 */
 const POLL_MS = 1000;
+/** ほかの文書の送信を見た（その後に照合するまで送らない）。 */
+const OBSERVED = Number.NEGATIVE_INFINITY;
 
-function storageOf(options: SendGateOptions): Storage | undefined {
+/** `Date.now()` が `time` を越えるまで待つ（同じミリ秒の前後を区別するため。ふつうは待たない）。 */
+async function afterMillisecond(time: number): Promise<void> {
+  /* oxlint-disable eslint/no-await-in-loop -- 時計が進むまで、短く待つ */
+  while (Date.now() <= time) {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1);
+    });
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+}
+
+/** この文書の照合の記憶: 鍵ごとに、成り立った照合を始めた時刻（`Date.now()`）。シートを閉じても残る。 */
+const documentMemory = new Map<string, number>();
+
+interface Marker {
+  id: string;
+  /** 送信を始めた時刻。 */
+  at: number;
+  state: "sending" | "unknown" | "confirmed";
+}
+
+type Reading = { ok: true; marker: Marker | null; done: number | undefined } | { ok: false };
+
+function parseMarker(raw: string): Marker {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (
+      typeof value === "object" &&
+      value !== null &&
+      "id" in value &&
+      typeof value.id === "string" &&
+      "at" in value &&
+      typeof value.at === "number" &&
+      "state" in value &&
+      (value.state === "sending" || value.state === "unknown" || value.state === "confirmed")
+    )
+      return { id: value.id, at: value.at, state: value.state };
+  } catch {
+    // 下で、分からない印として扱う。
+  }
+  // 形の分からない印は、成否が分からない印として扱う（消すときは、同じ文字列かを比べる）。
+  return { id: raw, at: 0, state: "unknown" };
+}
+
+function resolveLocks(options: SendGateOptions): LockManager | undefined {
+  if (options.locks === null) return undefined;
+  return options.locks ?? globalThis.navigator?.locks;
+}
+
+function resolveStorage(options: SendGateOptions): Storage | undefined {
+  if (options.storage === null) return undefined;
   if (options.storage !== undefined) return options.storage;
   try {
     return globalThis.localStorage;
@@ -57,29 +138,33 @@ export class SendGate {
   readonly #options: SendGateOptions;
   readonly #locks: LockManager | undefined;
   readonly #storage: Storage | undefined;
+  readonly #memory: Map<string, number>;
   #key: string | undefined;
-  /** ほかの文書の送信を見た（終わったら、一覧を読み直してから送れるようにする）。 */
-  #dirty = false;
+  /** 保存に書けなかった。書けると確かめる（試しの書き込みが通る）まで `unwritable` のまま。 */
+  #writeFailed = false;
   #sequence = 0;
   #timer: ReturnType<typeof setInterval> | undefined;
 
   constructor(options: SendGateOptions) {
     this.#options = options;
-    this.#locks = options.locks ?? globalThis.navigator?.locks;
-    this.#storage = storageOf(options);
+    this.#locks = resolveLocks(options);
+    this.#storage = resolveStorage(options);
+    this.#memory = options.memory ?? documentMemory;
     $effect(() => {
       const key = options.key();
       untrack(() => {
         this.#key = key;
-        this.#dirty = false;
-        if (this.state !== "sending") this.state = "idle";
+        if (this.state !== "sending") this.state = this.#preview(key);
         void this.#check();
       });
     });
     $effect(() => {
       const changed = (event: StorageEvent): void => {
         const key = this.#key;
-        if (key !== undefined && (event.key === null || event.key === PREFIX + key))
+        if (
+          key !== undefined &&
+          (event.key === null || event.key === PREFIX + key || event.key === DONE + key)
+        )
           void this.#check();
       };
       addEventListener("storage", changed);
@@ -90,63 +175,146 @@ export class SendGate {
     });
   }
 
-  /** 送れない（ほかの文書の送信中・前の送信の結果を確かめている・確かめられていない）。 */
+  /** 送れない（ほかの文書の送信中・照合の前・照合できない・保存の障害・使えない環境）。 */
   get blocked(): boolean {
-    return this.state === "elsewhere" || this.state === "checking" || this.state === "unchecked";
+    return this.state !== "idle" && this.state !== "sending";
   }
 
-  /** 確かめ直す（`unchecked` の「もう一度確かめる」など）。 */
+  /** 確かめ直す（画面の「確かめる」「もう一度確かめる」）。保存を読み直し、要るなら一覧を照合する。 */
   recheck(): void {
     void this.#check();
   }
 
   /**
-   * 対象の鍵を持って `run` を送る。ほかの文書が送っている・前の送信の印が残っているときは送らず、`{ sent: false }`。
-   * `run` が投げたら、そのまま投げる（印は消す。この文書が結果を受け取ったので）。
+   * 対象の鍵を持って `run` を送る（約束の 1〜4）。送らなかったときは `{ sent: false, reason }`。`run` が投げたら、
+   * 印と時刻を残した上で、そのまま投げる。
    */
   async send<T>(run: () => Promise<T>): Promise<SendOutcome<T>> {
     const key = this.#key;
     const locks = this.#locks;
-    if (key === undefined || locks === undefined) return { sent: true, value: await run() };
-    let outcome: SendOutcome<T> = { sent: false };
-    await locks.request(PREFIX + key, { ifAvailable: true }, async (lock) => {
-      if (lock === null || this.#marked(key)) return;
-      this.#mark(key);
-      this.state = "sending";
-      try {
-        outcome = { sent: true, value: await run() };
-      } finally {
-        this.#unmark(key);
-        if (this.state === "sending") this.state = "idle";
-      }
-    });
-    if (!outcome.sent) void this.#check();
+    if (key === undefined || locks === undefined || this.#storage === undefined)
+      return { sent: false, reason: "unavailable" };
+    let outcome: SendOutcome<T> = { sent: false, reason: "busy" };
+    try {
+      await locks.request(PREFIX + key, { ifAvailable: true }, async (lock) => {
+        if (lock === null) return;
+        outcome = await this.#sendHolding(key, run);
+      });
+    } finally {
+      void this.#check();
+    }
     return outcome;
+  }
+
+  // oxlint-disable-next-line eslint/complexity -- 送る前の照合と、結果ごとの印の扱いを一か所に置く
+  async #sendHolding<T>(key: string, run: () => Promise<T>): Promise<SendOutcome<T>> {
+    if (this.#writeFailed) return { sent: false, reason: "storage" };
+    const reading = this.#read(key);
+    if (!reading.ok) {
+      this.state = "unreadable";
+      return { sent: false, reason: "storage" };
+    }
+    if (this.#need(key, reading) !== "ok") return { sent: false, reason: "unconfirmed" };
+    const marker: Marker = { id: crypto.randomUUID(), at: Date.now(), state: "sending" };
+    if (!this.#write(PREFIX + key, JSON.stringify(marker))) {
+      this.#writeFailed = true;
+      this.state = "unwritable";
+      return { sent: false, reason: "storage" };
+    }
+    this.state = "sending";
+    let result: { ok: true; value: T } | { ok: false; cause: unknown };
+    try {
+      result = { ok: true, value: await run() };
+    } catch (cause) {
+      result = { ok: false, cause };
+    }
+    const definite = result.ok || (this.#options.definite?.(result.cause) ?? false);
+    // 終わった時刻を残す（ほかの文書は、この時刻より後に始めた照合まで送らない）。書けなければ印も残す。
+    const recorded = this.#write(DONE + key, String(Date.now()));
+    let kept = true;
+    if (recorded && definite) kept = !this.#settle(key, marker.id);
+    else if (recorded) this.#write(PREFIX + key, JSON.stringify({ ...marker, state: "unknown" }));
+    // 送った後は、この文書も照合してから送る（`checking`。下の `send` の終わりで確かめ直す）。
+    if (!recorded || (definite && kept)) {
+      this.#writeFailed = true;
+      this.state = "unwritable";
+    } else {
+      this.state = "checking";
+    }
+    if (!result.ok) throw result.cause;
+    return { sent: true, value: result.value };
+  }
+
+  /** 印 `id` を消す（消せなければ「確認済み」に書き換える）。今の印が別のものなら触らない。できたら `true`。 */
+  #settle(key: string, id: string): boolean {
+    const reading = this.#read(key);
+    if (!reading.ok) return false;
+    if (reading.marker === null || reading.marker.state === "confirmed") return true;
+    if (reading.marker.id !== id) return true;
+    if (this.#remove(PREFIX + key)) return true;
+    return this.#write(PREFIX + key, JSON.stringify({ ...reading.marker, state: "confirmed" }));
+  }
+
+  /** 照合が要るか。`marker`: 成否の分からない印がある。`stale`: この文書の照合が、最後の送信より前。 */
+  #need(key: string, reading: Extract<Reading, { ok: true }>): "ok" | "marker" | "stale" {
+    if (reading.marker !== null && reading.marker.state !== "confirmed") return "marker";
+    const verified = this.#memory.get(key);
+    if (verified === OBSERVED) return "stale";
+    if (reading.done !== undefined && (verified === undefined || reading.done >= verified))
+      return "stale";
+    return "ok";
   }
 
   // oxlint-disable-next-line eslint/complexity -- 状態の照合を一か所で行う
   async #check(): Promise<void> {
     const key = this.#key;
     const locks = this.#locks;
-    if (key === undefined || locks === undefined || this.state === "sending") return;
+    if (key === undefined || this.state === "sending") return;
+    if (locks === undefined || this.#storage === undefined) {
+      this.state = "unavailable";
+      return;
+    }
     this.#sequence += 1;
     const sequence = this.#sequence;
     const current = (): boolean =>
       sequence === this.#sequence && this.#key === key && this.state !== "sending";
     if (await this.#held(key)) {
       if (!current()) return;
-      this.#dirty = true;
+      this.#memory.set(key, OBSERVED);
       this.state = "elsewhere";
       this.#startPolling();
       return;
     }
     if (!current()) return;
     this.#stopPolling();
-    if (!this.#dirty && !this.#marked(key)) {
+    if (this.#writeFailed && !this.#probe(key)) {
+      this.state = "unwritable";
+      return;
+    }
+    this.#writeFailed = false;
+    const reading = this.#read(key);
+    if (!reading.ok) {
+      this.state = "unreadable";
+      return;
+    }
+    if (this.#need(key, reading) === "ok") {
       this.state = "idle";
       return;
     }
+    await this.#reconcile(key, reading, current);
+  }
+
+  /** 一覧を照合する（`checking`）。成り立ったら、記憶と印の片付けへ。 */
+  async #reconcile(
+    key: string,
+    reading: Extract<Reading, { ok: true }>,
+    current: () => boolean,
+  ): Promise<void> {
     this.state = "checking";
+    // 照合は、前の送信（印・終わった時刻）より後の時刻に始める（同じミリ秒では、後に始めたと言えない）。
+    await afterMillisecond(Math.max(reading.marker?.at ?? 0, reading.done ?? 0));
+    if (!current()) return;
+    const started = Date.now();
     let read = false;
     try {
       read = await this.#options.reconcile();
@@ -158,19 +326,53 @@ export class SendGate {
       this.state = "unchecked";
       return;
     }
-    // 読み直せた。送っている文書が無ければ（鍵が空いていれば）、残った印を消して送れるようにする。
-    const cleared = await locks.request(PREFIX + key, { ifAvailable: true }, (lock) => {
-      if (lock === null) return false;
-      this.#unmark(key);
-      return true;
-    });
-    if (!current()) return;
-    if (!cleared) {
-      void this.#check();
-      return;
+    await this.#afterReconcile(key, started, reading, current);
+  }
+
+  /** 照合が成り立った: 記憶し、照合より前に始めた送信の印だけを、同じ印なら消す。それから状態を確かめ直す。 */
+  async #afterReconcile(
+    key: string,
+    started: number,
+    before: Extract<Reading, { ok: true }>,
+    current: () => boolean,
+  ): Promise<void> {
+    const marker = before.marker;
+    const covered =
+      marker !== null &&
+      marker.state !== "confirmed" &&
+      started > Math.max(marker.at, before.done ?? 0);
+    if (covered) {
+      const result = await this.#locks?.request(PREFIX + key, { ifAvailable: true }, (lock) =>
+        lock === null ? "busy" : this.#settle(key, marker.id) ? "settled" : "failed",
+      );
+      if (!current()) return;
+      if (result === "failed") {
+        this.#writeFailed = true;
+        this.state = "unwritable";
+        return;
+      }
     }
-    this.#dirty = false;
-    this.state = "idle";
+    // 照合を記憶する（ほかの文書の送信を見た印 OBSERVED も、ここで外れる）。
+    const previous = this.#memory.get(key);
+    if (previous === undefined || previous === OBSERVED || previous < started)
+      this.#memory.set(key, started);
+    void this.#check();
+  }
+
+  /** 鍵を問い合わせる前に、保存だけで分かる今の状態（開いた直後に、送れると見せすぎない）。 */
+  #preview(key: string | undefined): SendGateState {
+    if (key === undefined) return "idle";
+    if (this.#locks === undefined || this.#storage === undefined) return "unavailable";
+    if (this.#writeFailed) return "unwritable";
+    const reading = this.#read(key);
+    if (!reading.ok) return "unreadable";
+    return this.#need(key, reading) === "ok" ? "idle" : "checking";
+  }
+
+  /** 保存に書けるかを、試しの書き込みと消しで確かめる。 */
+  #probe(key: string): boolean {
+    const name = `rime-send-probe:${key}`;
+    return this.#write(name, "1") && this.#remove(name);
   }
 
   async #held(key: string): Promise<boolean> {
@@ -178,28 +380,39 @@ export class SendGate {
     return snapshot?.held?.some((lock) => lock.name === PREFIX + key) === true;
   }
 
-  #marked(key: string): boolean {
+  #read(key: string): Reading {
+    const storage = this.#storage;
+    if (storage === undefined) return { ok: false };
     try {
-      const stored = this.#storage?.getItem(PREFIX + key);
-      return stored !== null && stored !== undefined;
+      const raw = storage.getItem(PREFIX + key);
+      const done = storage.getItem(DONE + key);
+      const at = done === null ? undefined : Number(done);
+      return {
+        ok: true,
+        marker: raw === null ? null : parseMarker(raw),
+        // 形の分からない時刻は、今の時刻とみなす（安全側: 照合が要る）。
+        done: at === undefined ? undefined : Number.isFinite(at) ? at : Date.now(),
+      };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  #write(name: string, value: string): boolean {
+    try {
+      this.#storage?.setItem(name, value);
+      return this.#storage !== undefined;
     } catch {
       return false;
     }
   }
 
-  #mark(key: string): void {
+  #remove(name: string): boolean {
     try {
-      this.#storage?.setItem(PREFIX + key, String(Date.now()));
+      this.#storage?.removeItem(name);
+      return this.#storage !== undefined;
     } catch {
-      // 保存が使えない: 文書の外の再入場は確かめられないが、Web Lock の排他は効く。
-    }
-  }
-
-  #unmark(key: string): void {
-    try {
-      this.#storage?.removeItem(PREFIX + key);
-    } catch {
-      // 同上。
+      return false;
     }
   }
 
