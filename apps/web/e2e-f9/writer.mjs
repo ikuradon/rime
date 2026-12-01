@@ -24,14 +24,22 @@ export function readDeviceSecret(page) {
   return page.evaluate(async () => {
     const db = await new Promise((resolve, reject) => {
       const request = indexedDB.open("rime");
-      request.onsuccess = () =>{  resolve(request.result); };
-      request.onerror = () =>{  reject(request.error); };
+      request.onsuccess = () => {
+        resolve(request.result);
+      };
+      request.onerror = () => {
+        reject(request.error);
+      };
     });
     const get = (store, key) =>
       new Promise((resolve, reject) => {
         const request = db.transaction(store).objectStore(store).get(key);
-        request.onsuccess = () =>{  resolve(request.result); };
-        request.onerror = () =>{  reject(request.error); };
+        request.onsuccess = () => {
+          resolve(request.result);
+        };
+        request.onerror = () => {
+          reject(request.error);
+        };
       });
     try {
       const current = await get("meta", "current_device_key");

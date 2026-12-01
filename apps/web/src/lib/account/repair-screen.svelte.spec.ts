@@ -155,8 +155,8 @@ test("an eligible kit can cancel another kit's round and then begin its own", as
     begin: () =>
       Promise.resolve(
         other
-          ? ({ kind: "other", round, targetCount: 3 })
-          : ({ kind: "own", round, targetCount: 3, expiredKits: [] }),
+          ? { kind: "other", round, targetCount: 3 }
+          : { kind: "own", round, targetCount: 3, expiredKits: [] },
       ),
   });
   render(Repair, { kit: typed });
