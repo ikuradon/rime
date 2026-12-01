@@ -61,6 +61,16 @@ export interface SheetGuard {
   /** 「中止して閉じる」を選んだときに操作を止める（止められる操作だけ）。 */
   stop?: () => void;
   /**
+   * 別のルートへ移るとき（リンク・`goto`・別のルートへの popstate）の確かめの窓の文。無ければ `title`・`body`・`leave`
+   * のまま（docs/ui-s6-plan.md 2.1 の G-send の「離れる文」）。
+   */
+  away?: { title: string; body: string; leave: string };
+  /**
+   * 真なら、このガードの間もシートの中の操作の確かめ（`ask`）を開く（docs/ui-s6-plan.md 2.7 の 1。権限の未確定の間に
+   * 切断・ブロックを選べる）。既定（なし）は、ガードの間は `ask` を開かない。
+   */
+  allowAsk?: boolean;
+  /**
    * 確かめの窓を出さずに閉じない（4.2 の失効の送信中など、短い送信の間）。五つの手段のどれでも閉じず、理由の
    * 一行（`reason`）だけを出す。アプリの中の遷移も取り消して理由の一行を出す（通知の着地は止めない）。
    * `title`・`body`・`stay`・`leave` は使わない。
@@ -78,6 +88,11 @@ export interface SheetQuestion {
   stay: string;
   /** 実行する側。 */
   leave: string;
+  /**
+   * 確かめの窓を出している間に対象と段階が変わったとき、標準の `STAGE_CHANGED` の替わりに出す文（docs/ui-s6-plan.md
+   * 2.7 の 2）。窓を閉じるのも文を出すのも、制御の一か所だけ。
+   */
+  changed?: string;
 }
 
 export interface OpenSheet extends SheetTarget {
@@ -103,6 +118,11 @@ export interface SheetControllerOptions {
    * `"pending"` を返す。その間は `sheet=` を消さない。
    */
   available?: (target: SheetTarget) => Availability;
+  /**
+   * シートの開閉に依らない、ページの単位の、文書を離れる遷移の確かめの条件（docs/ui-s6-plan.md 3 章）。開いている
+   * シートのガードの `protectLeave` との論理和を、一度だけ `shouldBlockLeave` に通す。出荷のビルドでは効かない。
+   */
+  leave?: () => boolean;
 }
 
 export const STAGE_CHANGED = "状態が変わりました。もう一度選んでください。";
@@ -152,8 +172,8 @@ export class SheetController {
    * 別の段階に進んだ）消す。選び直しの文（`STAGE_CHANGED`）は段階に結び付けず、残す（2.3）。
    */
   #reasonStage: string | null = null;
-  /** `ask` の確かめの窓の、今の段階と実行。 */
-  #question: { current: () => string | null; run: () => void } | undefined;
+  /** `ask` の確かめの窓の、今の段階と実行と、段階が変わったときの文。 */
+  #question: { current: () => string | null; run: () => void; changed?: string } | undefined;
   #pendingBack: { expected: string; timer: ReturnType<typeof setTimeout> } | undefined;
   #ownHref: string | undefined;
   #allowNext = false;
@@ -218,7 +238,7 @@ export class SheetController {
       const confirming = this.confirming;
       if (confirming === null || this.#stageMatches(confirming)) return;
       untrack(() => {
-        this.#dismissConfirm(STAGE_CHANGED);
+        this.#dismissConfirm(this.#changedText(confirming));
       });
     });
     $effect(() => {
@@ -300,8 +320,13 @@ export class SheetController {
    */
   ask(question: SheetQuestion, current: () => string | null, run: () => void): void {
     if (this.sheet === null || this.busy !== "idle" || this.confirming !== null) return;
-    if (this.#guard() !== null || current() !== question.stage) return;
-    this.#question = { current, run };
+    const guard = this.#guard();
+    if ((guard !== null && guard.allowAsk !== true) || current() !== question.stage) return;
+    this.#question = {
+      current,
+      run,
+      ...(question.changed === undefined ? {} : { changed: question.changed }),
+    };
     this.#showConfirm("action", {
       stage: question.stage,
       reason: "",
@@ -325,7 +350,7 @@ export class SheetController {
     if (confirming.source === "action") {
       const question = this.#question;
       if (question === undefined || !this.#stageMatches(confirming)) {
-        this.#dismissConfirm(STAGE_CHANGED);
+        this.#dismissConfirm(this.#changedText(confirming));
         return;
       }
       this.#dismissConfirm(null);
@@ -378,6 +403,13 @@ export class SheetController {
 
   #guard(): SheetGuard | null {
     return this.#options.guard?.() ?? null;
+  }
+
+  /** 段階が変わったときの文（操作の確かめに `changed` があればそれ、ほかは標準の文）。 */
+  #changedText(confirming: Confirming): string {
+    return confirming.source === "action"
+      ? (this.#question?.changed ?? STAGE_CHANGED)
+      : STAGE_CHANGED;
   }
 
   #hold(): void {
@@ -650,13 +682,9 @@ export class SheetController {
     const { type, to, willUnload } = navigation;
     if (type === "goto" && this.#ownHref !== undefined && to?.url.href === this.#ownHref) return;
     if (type === "leave" || willUnload) {
-      // 文書を離れる遷移は守らない（L100）。試験用のビルドだけ確かめる（L101）。
-      if (
-        type === "leave" &&
-        this.sheet !== null &&
-        shouldBlockLeave(this.guarded && this.#guard()?.protectLeave === true)
-      )
-        navigation.cancel();
+      // 文書を離れる遷移は守らない（L100）。試験用のビルドだけ確かめる（L101）。ページの条件と、開いているシートの
+      // ガードの `protectLeave` の論理和を、一度だけ確かめる。取り消したときは `#leaving` を立てない（3 章）。
+      if (type === "leave" && shouldBlockLeave(this.#leaveWanted())) navigation.cancel();
       else this.#leaving = true;
       return;
     }
@@ -677,6 +705,11 @@ export class SheetController {
       return;
     }
     const destination = to.url;
+    // 別のルートへ移るときは、離れる文（あれば）で確かめる（2.1 の G-send）。
+    const shown =
+      destination.pathname !== this.#options.path && guard.away !== undefined
+        ? { ...guard, ...guard.away }
+        : guard;
     const retry =
       navigation.type === "popstate"
         ? () => {
@@ -685,7 +718,13 @@ export class SheetController {
         : () => {
             void goto(destination);
           };
-    this.#showConfirm("navigate", guard, retry);
+    this.#showConfirm("navigate", shown, retry);
+  }
+
+  /** 文書を離れる遷移を確かめたい（ページの条件、または開いているシートのガードの `protectLeave`）。 */
+  #leaveWanted(): boolean {
+    if (this.#options.leave?.() === true) return true;
+    return this.sheet !== null && this.guarded && this.#guard()?.protectLeave === true;
   }
 }
 
