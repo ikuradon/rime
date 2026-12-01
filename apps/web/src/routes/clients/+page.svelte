@@ -5,51 +5,29 @@
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import { LogoutStopped } from "../../lib/ui/client-logout.ts";
-  import {
-    approveClient,
-    CancelPending,
-    continueApproval,
-    copySaved,
-    discardUnverifiable,
-    listClients,
-    logoutClient,
-    newerOperations,
-    reapprovalOutcome,
-    resumeApprovals,
-    savedNarrowings,
-    resumeLogouts,
-    restrictClient,
-    type ClientRow,
-    type ClientSettings,
-  } from "../../lib/ui/clients.ts";
+  import { CancelPending, type ClientRow, type ClientSettings } from "../../lib/ui/clients.ts";
   import {
     approvalFailureText,
-    cancelText,
     DISCARD_KEPT,
     LEGACY_IN_FLIGHT,
     NEWER_COPY,
-    NOT_RECORDED,
-    RESIDUE,
     SAVE_UNKNOWN,
-    SAVED,
     savedNote,
-    STOPPED,
     STORAGE_UNREADABLE,
-    STUCK,
-    UNKNOWN_OUTCOME,
   } from "../../lib/ui/client-approval-text.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
   import {
     NarrowedOnly,
-    revokeRange,
-    revokeScope,
-    saveGrant,
-    setSignKind,
     settledFailure,
     SingleUnsettled,
-    unblockClient,
     type NarrowResult,
   } from "../../lib/ui/client-permissions.ts";
+  import {
+    clientEnv,
+    noticeKey,
+    type NarrowingEntry,
+    type NarrowingPhase,
+  } from "../../lib/ui/client-sheets.ts";
   import {
     clientStatus,
     cryptoGrants,
@@ -62,6 +40,7 @@
     largeRanges,
     type RangeSummary,
   } from "../../lib/ui/client-view.ts";
+  import ClientNotices from "../../lib/ui/components/ClientNotices.svelte";
   import Icon from "../../lib/ui/components/Icon.svelte";
   import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
   import TemplateChoice from "../../lib/ui/components/TemplateChoice.svelte";
@@ -76,11 +55,7 @@
   import { expandTemplate, type PermissionTemplate } from "../../lib/signer/templates.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
   import type { CancelReason, PendingApproval } from "../../lib/ui/client-pending.ts";
-  import {
-    ProvisionalUnknown,
-    RESUMABLE,
-    type ReapprovalState,
-  } from "../../lib/ui/client-reapproval.ts";
+  import { ProvisionalUnknown, RESUMABLE } from "../../lib/ui/client-reapproval.ts";
   import { reduces } from "../../lib/ui/kind-grants.ts";
   import ConnectPanel from "../../lib/ui/components/ConnectPanel.svelte";
   import ConnectResults from "../../lib/ui/components/ConnectResults.svelte";
@@ -136,22 +111,6 @@
    * 操作では消さない（M3）。`reason` は cancel の段階の理由、`residue` は古い写しが残り得ること、`detail` は未確定の理由。
    * 一覧の取得の失敗では変えず、「確かめられない」として別に出す（`listFailed`）。
    */
-  type NarrowingPhase = "narrowing" | "revoked" | ReapprovalState;
-  /** `narrowedAt`: 自分の revoke の確定位置。`op`: 承認し直しの手元の操作（保存が消えても、同じ操作を照合できる）。 */
-  type NarrowingEntry = {
-    phase: NarrowingPhase;
-    narrowedAt?: number;
-    op?: PendingApproval;
-    reason?: CancelReason;
-    residue?: boolean;
-    detail?: string;
-    /** 保存に写しが無い・分からない（`savedNote`）。このページのメモリの写しだけで続ける。 */
-    note?: string;
-    /** 保存に写しがあると確かめた（単段の操作では、一覧の更新で続くと言う。PR-3）。 */
-    saved?: true;
-    /** 後続を、この端末のログで確かめられないまま残った provisional の写し（利用者が片付けられる。PR-3）。 */
-    stuck?: true;
-  };
   const narrowings = new SvelteMap<string, NarrowingEntry>();
   /**
    * 同じアプリで次の 2 段の縮小を始めたときに、まだ続けられる前の操作（取り消しの途中・未確定）の様子と手元の写し
@@ -189,7 +148,7 @@
 
   async function readRows(current: ClientSettings): Promise<void> {
     try {
-      rows = await listClients(current);
+      rows = await clientEnv().listClients(current);
       listFailed = false;
       now = current.api.now();
       closeStaleConfirmation();
@@ -240,7 +199,7 @@
     let others = 0;
     let otherFailure: unknown;
     try {
-      await resumeApprovals(current, (op, failure) => {
+      await clientEnv().resumeApprovals(current, (op, failure) => {
         const at = op.shown?.narrowedAt;
         if (
           (at !== undefined && narrowings.get(op.client)?.narrowedAt === at) ||
@@ -279,8 +238,8 @@
   function restoreSaved(current: ClientSettings): boolean {
     let saved: PendingApproval[];
     try {
-      saved = savedNarrowings(current);
-      newer = newerOperations(current).length;
+      saved = clientEnv().savedNarrowings(current);
+      newer = clientEnv().newerOperations(current).length;
     } catch {
       return false;
     }
@@ -372,7 +331,7 @@
     if (held === undefined) return false;
     if (held.stage === "cancel" || held.stage === "provisional" || entry.note !== undefined)
       return true;
-    return entry.narrowedAt === undefined && copySaved(current, held) !== true;
+    return entry.narrowedAt === undefined && clientEnv().copySaved(current, held) !== true;
   }
 
   /** 一つの操作の様子を、再開の結果か手元の写しの照合から決め直す（決められなければ undefined）。 */
@@ -388,20 +347,25 @@
     let op = outcome?.op ?? entry.op;
     if (outcome?.failure === null) phase = "reapproved";
     else if (outcome !== undefined)
-      phase = await reapprovalOutcome(current, outcome.op, outcome.failure);
+      phase = await clientEnv().reapprovalOutcome(current, outcome.op, outcome.failure);
     else if (
       SAVED_PHASES.has(entry.phase) &&
       entry.op !== undefined &&
       fromMemory(current, entry)
     ) {
       const held = entry.op;
-      failure = await continueApproval(current, held).then(
-        () => null,
-        (cause: unknown) => cause,
-      );
-      phase = failure === null ? "reapproved" : await reapprovalOutcome(current, held, failure);
+      failure = await clientEnv()
+        .continueApproval(current, held)
+        .then(
+          () => null,
+          (cause: unknown) => cause,
+        );
+      phase =
+        failure === null
+          ? "reapproved"
+          : await clientEnv().reapprovalOutcome(current, held, failure);
     } else if (SAVED_PHASES.has(entry.phase) && entry.op !== undefined)
-      phase = await reapprovalOutcome(current, entry.op);
+      phase = await clientEnv().reapprovalOutcome(current, entry.op);
     if (failure instanceof CancelPending || failure instanceof ProvisionalUnknown) op = failure.op;
     if (phase === undefined) return undefined;
     const { note: _note, saved: _saved, stuck: _stuck, ...rest } = entry;
@@ -416,7 +380,7 @@
         failure,
         detail.residue === true,
         op,
-        single && op !== undefined ? () => copySaved(current, op) : undefined,
+        single && op !== undefined ? () => clientEnv().copySaved(current, op) : undefined,
       ),
       phase,
     };
@@ -533,7 +497,7 @@
     try {
       await continueApprovals(current);
       try {
-        const results = await resumeLogouts(current);
+        const results = await clientEnv().resumeLogouts(current);
         for (const result of results) {
           if (result.status === "failed") showLogoutFailure(result.cause);
         }
@@ -662,12 +626,13 @@
   // 版 1 では、block・取り消しの確定に、確定の前に許可した処理が終わりうることを添える（5.1.1 の既知の制限）。
   const restrict = (row: ClientRow, effect: "block" | "revoke", done: string) =>
     run(
-      (current) => restrictClient(current, row.client, effect, row.session?.generation ?? 0),
+      (current) =>
+        clientEnv().restrictClient(current, row.client, effect, row.session?.generation ?? 0),
       shared ? done : `${done}${LEGACY_IN_FLIGHT}`,
     );
 
   const logout = (row: ClientRow) =>
-    run((current) => logoutClient(current, row), "ログアウトしました。", row.client);
+    run((current) => clientEnv().logoutClient(current, row), "ログアウトしました。", row.client);
 
   /** 2 段の縮小の結果（自分の記録）を、縮小の様子にする。 */
   function narrowed(client: string, result: NarrowResult | "widened"): void {
@@ -691,15 +656,15 @@
     void run(
       async (current) => {
         if (target.kind === "reauthorize" && shown !== undefined)
-          narrowed(target.client, await saveGrant(current, shown, permissions));
+          narrowed(target.client, await clientEnv().saveGrant(current, shown, permissions));
         else if (target.kind === "unblock")
           // 単段の操作（PR-3）: 仮記録を書いた手元の操作を受け取り、保存を書けなくても、このページで続けられる。
-          await unblockClient(current, target.client, permissions, {
+          await clientEnv().unblockClient(current, target.client, permissions, {
             generation: target.generation,
             basis: target.basis,
           });
         else
-          await approveClient(current, target.client, target.kind, permissions, {
+          await clientEnv().approveClient(current, target.client, target.kind, permissions, {
             generation: target.generation,
             basis: target.basis,
           });
@@ -713,7 +678,7 @@
   /** 版 2: 旧版の大きな範囲をまとめて取り消す（2 段の縮小）。 */
   function revokeWholeRange(row: ClientRow, range: RangeSummary): void {
     void run(
-      async (current) => narrowed(row.client, await revokeRange(current, row, range)),
+      async (current) => narrowed(row.client, await clientEnv().revokeRange(current, row, range)),
       `旧版の範囲 kind ${range.from}-${range.to} を取り消しました。`,
       undefined,
       row.client,
@@ -747,7 +712,7 @@
     error = "";
     notice = "";
     try {
-      if (await discardUnverifiable(current, op)) {
+      if (await clientEnv().discardUnverifiable(current, op)) {
         const unknown = { phase: "unknown" as const };
         if (earlier.has(op.operationId)) earlier.set(op.operationId, { ...unknown, client });
         const shown = narrowings.get(client);
@@ -771,7 +736,7 @@
     if (target === undefined) return;
     const chosen = template;
     void run(async (current) => {
-      await unblockClient(current, target.client, expandTemplate(chosen, null), {
+      await clientEnv().unblockClient(current, target.client, expandTemplate(chosen, null), {
         generation: target.generation,
         basis: target.basis,
       });
@@ -780,7 +745,7 @@
 
   function setKind(row: ClientRow, kind: number, on: boolean): void {
     void run(
-      (current) => setSignKind(current, row, kind, on),
+      (current) => clientEnv().setSignKind(current, row, kind, on),
       on
         ? `「${kindName(kind)}」を確認なしで署名するようにしました。`
         : `「${kindName(kind)}」を、署名のたびに確認するようにしました。`,
@@ -789,7 +754,8 @@
 
   function revokeGrant(row: ClientRow, grant: CryptoGrant): void {
     void run(
-      (current) => revokeScope(current, row.client, { method: grant.method, peer: grant.peer }),
+      (current) =>
+        clientEnv().revokeScope(current, row.client, { method: grant.method, peer: grant.peer }),
       `「${grant.title}」の許可を取り消しました。次に頼まれたときに、また確認します。`,
     );
   }
@@ -797,10 +763,6 @@
   // 共有（API 版 2）か、従来（版 1。既定）か。判断の仕組みが違うので、説明も分ける。
   const shared = $derived(app.account?.api.protocol === 2);
   const userKey = $derived(app.account?.identity.user.groupKey ?? "");
-
-  function short(key: string): string {
-    return `${key.slice(0, 8)}…${key.slice(-6)}`;
-  }
 </script>
 
 <svelte:head>
@@ -821,170 +783,35 @@
       クライアント）です。名前やサイトはアプリの申告で、確かめられていません。
     </p>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
-    {#snippet narrowingNotice(
-      client: string,
-      withName: boolean,
-      entry: NarrowingEntry | undefined = narrowings.get(client),
-      testid = "narrowing",
-    )}
-      {@const phase = entry?.phase}
-      {@const name = withName ? `${short(client)} ` : ""}
-      <!-- 版 1 では、取り消しの確定と「止まった」に、確定の前に許可した処理が終わりうることを添える（版 2 では出さない）。
-           一つの通知に二度は出さない（「止まった」の行に添える）。 -->
-      {@const legacy = shared ? "" : LEGACY_IN_FLIGHT}
-      <div data-testid={testid} data-phase={phase} data-client={client}>
-        {#if phase === "narrowing"}
-          <p class="notice" role="status">
-            {name}許可の取り消しと、残す許可の承認し直しを進めています。
-          </p>
-        {:else if phase === "revoked"}
-          <p class="success" role="status">
-            {name}残す許可は無いので、このアプリの許可を取り消しました。{legacy}
-          </p>
-        {:else if phase === "reapproved"}
-          <p class="success" role="status">
-            {name}許可を取り消し、残す許可を承認し直しました。{legacy}
-          </p>
-        {:else}
-          <!-- 1 段目（自分の revoke）は確かめた。2 段目は、この操作について確かめたことだけを言う（L73）。 -->
-          <p class="notice" role="status">
-            {name}取り消しは確定しました。{phase === "stopped" ? "" : legacy}
-          </p>
-          {#if phase === "paused" || phase === "unconfirmed"}
-            <!-- 許可の今の効力は言わず、一覧（検証済み）の表示に任せる。 -->
-            <p class="warning" role="status">
-              残す許可の承認し直しは、まだ確定していません{entry?.detail
-                ? `（${entry.detail}）`
-                : ""}。
-            </p>
-          {:else if phase === "cancelling" || phase === "expired"}
-            <p class="warning" role="status">
-              {cancelText(entry?.reason ?? (phase === "expired" ? "expired" : "conflict"))}
-            </p>
-          {:else if phase === "stopped"}
-            <p class="warning" role="alert">{STOPPED}{legacy}</p>
-          {:else if phase === "not_written"}
-            <p class="warning" role="alert">この操作は承認し直しをしていません。</p>
-          {:else if phase === "not_recorded"}
-            <p class="warning" role="alert">{NOT_RECORDED}</p>
-          {:else if phase === "newer"}
-            <p class="warning" role="alert">{NEWER_COPY}</p>
-          {:else}
-            <p class="warning" role="alert">{UNKNOWN_OUTCOME}</p>
-          {/if}
-        {/if}
-        {#if entry?.residue === true && phase !== "stopped" && phase !== "reapproved"}
-          <p class="warning" role="alert" data-testid="residue">{RESIDUE}</p>
-        {/if}
-        {#if entry?.note !== undefined && phase !== undefined && SAVED_PHASES.has(phase)}
-          <p class="warning" role="status" data-testid="unsaved">{entry.note}</p>
-        {/if}
-        {#if entry?.stuck === true && (phase === "paused" || phase === "unconfirmed")}
-          <p class="muted small" data-testid="stuck">{STUCK}</p>
-        {/if}
-        {#if phase === "paused" || phase === "unconfirmed"}
-          <div class="actions">
-            <button type="button" disabled={busy} onclick={resumeReapproval}>
-              承認し直しを続ける
-            </button>
-            {#if entry?.stuck === true}
-              <button
-                type="button"
-                class="secondary"
-                disabled={busy}
-                onclick={() => discardCopy(client, entry.op)}
-              >
-                この記録を片付ける
-              </button>
-            {/if}
-          </div>
-        {:else if phase === "cancelling" || phase === "expired"}
-          <div class="actions">
-            <button type="button" disabled={busy} onclick={resumeReapproval}>
-              取り消しを続ける
-            </button>
-          </div>
-        {/if}
-        {#if listFailed && phase !== "narrowing"}
-          <p class="muted small" data-testid="list-unconfirmed">
-            いまの一覧を取得できなかったため、許可の表示は古いかもしれません（確かめられていません）。
-          </p>
-        {/if}
-      </div>
-    {/snippet}
     {#each narrowingsWithoutRow as [client] (client)}
-      {@render narrowingNotice(client, true)}
+      <ClientNotices
+        place="list"
+        {client}
+        entry={narrowings.get(client)}
+        {busy}
+        {shared}
+        {listFailed}
+        onresume={resumeReapproval}
+        ondiscard={discardCopy}
+      />
     {/each}
-    {#snippet singleNotice(client: string, entry: NarrowingEntry)}
-      <!-- 単段の操作（kind の ON・block の解除・広げる編集）の、操作に結び付けた通知。このページのメモリの写しで続け、
-           保存にもあると確かめたときだけ、一覧の更新（保存からの再開）でも続くと言う（PR-3、L73）。2 段の縮小の
-           取り消し（1 段目）は書いていない。 -->
-      {@const phase = entry.phase}
-      {@const saving = entry.saved === true ? SAVED : (entry.note ?? "")}
-      <div data-testid="earlier-narrowing" data-phase={phase} data-client={client}>
-        {#if phase === "paused" || phase === "unconfirmed"}
-          <p class="warning" role="status">
-            {short(client)} この操作は、まだ確定していません{entry.detail
-              ? `（${entry.detail}）`
-              : ""}。{saving}
-          </p>
-          {#if entry.stuck === true}
-            <p class="muted small" data-testid="stuck">{STUCK}</p>
-          {/if}
-          <div class="actions">
-            <button type="button" disabled={busy} onclick={resumeReapproval}>
-              この操作を続ける
-            </button>
-            {#if entry.stuck === true}
-              <button
-                type="button"
-                class="secondary"
-                disabled={busy}
-                onclick={() => discardCopy(client, entry.op)}
-              >
-                この記録を片付ける
-              </button>
-            {/if}
-          </div>
-        {:else if phase === "cancelling" || phase === "expired"}
-          <p class="warning" role="status">
-            {short(client)}
-            {cancelText(entry.reason ?? (phase === "expired" ? "expired" : "conflict"))}{saving}
-          </p>
-          <div class="actions">
-            <button type="button" disabled={busy} onclick={resumeReapproval}>
-              取り消しを続ける
-            </button>
-          </div>
-        {:else if phase === "reapproved"}
-          <p class="success" role="status">{short(client)} この操作は確定しました。</p>
-        {:else if phase === "stopped"}
-          <p class="warning" role="status">
-            {short(client)}
-            {STOPPED}{shared ? "" : LEGACY_IN_FLIGHT}
-          </p>
-        {:else if phase === "not_recorded"}
-          <p class="warning" role="status">{short(client)} {NOT_RECORDED}</p>
-        {:else if phase === "newer"}
-          <p class="warning" role="status">{short(client)} {NEWER_COPY}</p>
-        {:else}
-          <p class="warning" role="status">{short(client)} {UNKNOWN_OUTCOME}</p>
-        {/if}
-        {#if entry.residue === true && phase !== "stopped" && phase !== "reapproved"}
-          <p class="warning" role="status" data-testid="residue">{RESIDUE}</p>
-        {/if}
-      </div>
-    {/snippet}
     {#each earlier as [operationId, entry] (operationId)}
       <!-- 同じアプリの次の操作で退けた、前の操作（操作ごと。まだ続けられる）。単段の操作のメモリの写しも、ここに出す。 -->
-      {#if entry.narrowedAt === undefined}
-        {@render singleNotice(entry.client, entry)}
-      {:else}
-        {@render narrowingNotice(entry.client, true, entry, "earlier-narrowing")}
-      {/if}
+      <ClientNotices
+        place="list"
+        client={entry.client}
+        {entry}
+        single={entry.narrowedAt === undefined}
+        testid="earlier-narrowing"
+        {busy}
+        {shared}
+        {listFailed}
+        onresume={resumeReapproval}
+        ondiscard={discardCopy}
+      />
     {/each}
     {#each stoppedWithoutRow as [client, message] (client)}
-      <p class="error" role="alert">{short(client)} {message}</p>
+      <p class="error" role="alert">{noticeKey(client)} {message}</p>
     {/each}
     {#if newer > 0}<p class="warning" role="status" data-testid="newer-copies">{NEWER_COPY}</p>{/if}
     {#if notice}<p class="success" role="status">{notice}</p>{/if}
@@ -1049,7 +876,16 @@
           {/if}
         {/if}
         {#if narrowings.has(row.client)}
-          {@render narrowingNotice(row.client, false)}
+          <ClientNotices
+            place="card"
+            client={row.client}
+            entry={narrowings.get(row.client)}
+            {busy}
+            {shared}
+            {listFailed}
+            onresume={resumeReapproval}
+            ondiscard={discardCopy}
+          />
         {/if}
         {#if stopped.has(row.client)}
           <p class="error" role="alert">{stopped.get(row.client)}</p>
