@@ -1253,7 +1253,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect.poll(held, { timeout: 15_000 }).toBeDefined();
       const job = required(held(), "held sign job").job;
       const timedOut: unknown = JSON.parse(await run.next());
-      expect(timedOut).toMatchObject({ stage: "timeout", error: "timeout" });
+      expect(timedOut).toMatchObject({ stage: "timeout", kind: "Timeout" });
       expect(isRecord(timedOut) ? timedOut["waited"] : undefined).toBeGreaterThanOrEqual(59);
       expect(await jobOutcome(job)).toMatchObject({ state: "awaiting_approval" });
       const row = required(
@@ -1472,8 +1472,13 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
           // oxlint-disable-next-line eslint/no-await-in-loop -- read each job's outcome
           const result = await jobOutcome(job);
           expect(result).toMatchObject({ state: "completed" });
-          const reply = repliesTo(key).find(({ event }) => event === result.response_event_id);
-          expect(reply).toMatchObject({ error: "permission_changed" });
+          const event = required(result.response_event_id, "selected response");
+          // The test's own relay watch is a separate subscription: it can see the selected response
+          // after the client did, so wait (bounded) for that event before checking its content.
+          const observed = () => repliesTo(key).find((reply) => reply.event === event);
+          // oxlint-disable-next-line eslint/no-await-in-loop -- one selected response per job
+          await expect.poll(observed, { timeout: 10_000 }).toBeDefined();
+          expect(observed()).toMatchObject({ error: "permission_changed" });
           expect(
             jobPosts(job).filter(
               ({ step, status }) =>

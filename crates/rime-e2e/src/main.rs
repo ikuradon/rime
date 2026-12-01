@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt as _;
-use nostr_connect::client::NostrConnect;
+use nostr_connect::{client::NostrConnect, error::ErrorKind};
 use nostr_sdk::prelude::{
   AsyncGetPublicKey as _, AsyncNip04 as _, AsyncNip44 as _, AsyncSignEvent as _, Client,
   ClientNotification, Event, EventBuilder, Filter, FinalizeEvent as _, FinalizeUnsignedEvent as _,
@@ -299,18 +299,20 @@ async fn rust_late_approval(uri: NostrConnectUri, keys: Keys, user: PublicKey) -
   let params = NostrConnectRequest::SignEvent(draft.clone()).params();
   let started = std::time::Instant::now();
   let first = signer.sign_event_async(draft.clone()).await;
-  // The SDK's own wait ran out (its `Timeout` kind), not an error answer from Rime.
+  // The SDK's own wait ran out (its `Timeout` kind). A remote error answer is `Rejected` with the
+  // answer's text, so the kind is compared, not the displayed text.
   let error = first
     .err()
     .context("the first request was answered before approval")?;
   ensure!(
-    error.to_string() == "timeout",
-    "unexpected first error: {error}"
+    error.kind() == ErrorKind::Timeout,
+    "unexpected first error: {:?} {error}",
+    error.kind()
   );
   writeln!(
     io::stdout(),
     "{}",
-    json!({ "stage": "timeout", "error": error.to_string(), "params": params, "waited": started.elapsed().as_secs() })
+    json!({ "stage": "timeout", "kind": format!("{:?}", error.kind()), "params": params, "waited": started.elapsed().as_secs() })
   )?;
   let line = tokio::task::spawn_blocking(|| {
     let mut line = String::new();
