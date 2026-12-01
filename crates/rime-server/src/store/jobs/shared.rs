@@ -128,7 +128,7 @@ impl Database {
         !undrained,
         "legacy job protocol refused: shared work is pending"
       );
-    } else if !irreversible_local && !irreversible_main {
+    } else {
       let undrained = self.main.query_row(
         "SELECT EXISTS (SELECT 1 FROM jobs WHERE NOT shared AND closed_at IS NULL AND deadline > ?1)",
         params![now],
