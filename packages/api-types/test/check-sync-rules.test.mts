@@ -91,31 +91,31 @@ void test("CI preserves pre-release history and enforces the immutable repair re
   const successor = { ...next, rules_id: "03".repeat(32) };
   const compatible = { ...successor, repair_reread };
   const before = snapshot([original, start], files);
-  const check = (...entries: (typeof original)[]) =>
+  const check = (...entries: (typeof original)[]) => {
     checkRulesChange(before, snapshot(entries, files), [manifestFile]);
-  doesNotThrow(() => check(original, start, compatible));
-  doesNotThrow(() =>
-    check(original, start, {
-      ...successor,
-      series: 2,
-      decision: "incompatible",
-    }),
+  };
+  doesNotThrow(check.bind(null, original, start, compatible));
+  doesNotThrow(
+    check.bind(null, original, start, { ...successor, series: 2, decision: "incompatible" }),
   );
-  throws(() => check(original, start, successor), /require the release repair_reread test/u);
+  throws(check.bind(null, original, start, successor), /require the release repair_reread test/u);
   const invalid = [
     { ...compatible, repair_reread: { ...repair_reread, decision: "changed" } },
     { ...compatible, repair_reread: { ...repair_reread, test: "missing.spec.ts" } },
   ];
   for (const entry of invalid) {
-    throws(() => check(original, start, entry), /Invalid repair_reread decision or test/u);
+    throws(check.bind(null, original, start, entry), /Invalid repair_reread decision or test/u);
   }
   const differentTest = { ...compatible, repair_reread: { ...repair_reread, test: alternative } };
-  throws(() => check(original, start, differentTest), /require the release repair_reread test/u);
+  throws(
+    check.bind(null, original, start, differentTest),
+    /require the release repair_reread test/u,
+  );
   const duplicateStart = { ...compatible, repair_reread_start: true };
-  throws(() => check(original, start, duplicateStart), /Invalid repair_reread_start/u);
-  throws(() => check(original, next, compatible), /append-only/u);
+  throws(check.bind(null, original, start, duplicateStart), /Invalid repair_reread_start/u);
+  throws(check.bind(null, original, next, compatible), /append-only/u);
   const rewrittenStart = { ...start, repair_reread: differentTest.repair_reread };
-  throws(() => check(original, rewrittenStart), /append-only/u);
+  throws(check.bind(null, original, rewrittenStart), /append-only/u);
 });
 
 const repo = new URL("../../../", import.meta.url);
