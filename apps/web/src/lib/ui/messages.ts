@@ -2,6 +2,8 @@ import { ApiFailure, type ClientErrorCode } from "../api/index.ts";
 import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RegistrationUnverified } from "./registration-unverified.ts";
 import { QrChecking } from "../account/qr-cleanup.ts";
+import { PermissionLogStopped } from "../sync/failure.ts";
+import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 
 const registrationStopped = "保存した登録を確認できないため、処理を停止しました。";
 
@@ -23,6 +25,7 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
   network: "サーバーに接続できません。接続を確認して、もう一度試してください。",
   internal: "サーバーで問題が起きました。しばらくしてからやり直してください。",
   invalid_response: "サーバーの応答を確認できませんでした。時間をおいてやり直してください。",
+  protocol_mismatch: "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
   invalid_request: "入力の形式が正しくありません。",
   body_too_large: "送る内容が大きすぎます。",
   signing_failed: "要求の署名に失敗しました。",
@@ -31,6 +34,16 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
 
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
+  if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
+  if (error instanceof PermissionLogStopped && error.reason !== "protocol_mismatch") {
+    const stopped = "アプリの許可を確認できなかったため、署名と設定の変更を止めています。";
+    return (
+      stopped +
+      (error.reason === "update_required"
+        ? "アプリを更新して、もう一度お試しください。"
+        : "接続を確認して、もう一度お試しください。")
+    );
+  }
   if (error instanceof QrChecking) {
     return error.reason === "saved"
       ? "前の追加で保存した情報が残っている可能性があります。追加を止めました。時間をおいて、もう一度状態を確認してください。"

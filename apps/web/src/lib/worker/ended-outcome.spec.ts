@@ -15,6 +15,7 @@ function realSigner(transport: typeof fetch, clock: ServerClock) {
   const api = new ClockedApi(
     clock,
     origin,
+    1,
     { publicKey: hex(11), signRequest: () => "test authorization" },
     transport,
     origin,

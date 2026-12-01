@@ -40,7 +40,7 @@ async function sharedLog(
       ? server.forward(input, options)
       : Promise.resolve(Response.json(outcome));
   };
-  const api = new ApiClient(server.publicOrigin, device.key, fetcher, server.publicOrigin, 2);
+  const api = new ApiClient(server.publicOrigin, 2, device.key, fetcher, server.publicOrigin);
   return {
     api,
     log: openPermissionLog({

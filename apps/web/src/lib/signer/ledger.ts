@@ -19,7 +19,8 @@ function sameRequest(left: RequestIdentity, right: RequestIdentity): boolean {
 
 export async function current(log: PermissionLog, minimum?: number): Promise<PermissionSnapshot> {
   const reply = await log.catchUp(minimum);
-  if (reply.result !== "current") throw new ApiFailure("unavailable");
+  if (reply.result !== "current" || reply.snapshot.writeBlocked !== undefined)
+    throw new ApiFailure("unavailable");
   return reply.snapshot;
 }
 

@@ -27,7 +27,7 @@ test.each([
   ["logged out", { ...session, state: "logged_out" }, 3, false],
   ["blocked", { ...session, state: "blocked" }, 3, false],
 ] as const)("checks the account session row for %s", async (_label, row, generation, expected) => {
-  const jobs = new Jobs(new ApiClient("https://rime.example"));
+  const jobs = new Jobs(new ApiClient("https://rime.example", 1));
   vi.spyOn(jobs.api, "request").mockResolvedValue({ sessions: [row] });
   const snapshot = { clients: new Map([[client, connected]]) };
   await expect(
@@ -36,7 +36,7 @@ test.each([
 });
 
 test("rejects a stale claim and requires connected grants", async () => {
-  const jobs = new Jobs(new ApiClient("https://rime.example"));
+  const jobs = new Jobs(new ApiClient("https://rime.example", 1));
   const request = vi.spyOn(jobs.api, "request").mockResolvedValue({ sessions: [session] });
   const job = { client_generation: 2 };
   await expect(
@@ -50,7 +50,7 @@ test("rejects a stale claim and requires connected grants", async () => {
 });
 
 test("a block in the permission log rules out confirmation even with a known server row", async () => {
-  const jobs = new Jobs(new ApiClient("https://rime.example"));
+  const jobs = new Jobs(new ApiClient("https://rime.example", 1));
   const request = vi.spyOn(jobs.api, "request").mockResolvedValue({ sessions: [session] });
   const snapshot = { clients: new Map([[client, { ...connected, blocked: true }]]) };
   await expect(

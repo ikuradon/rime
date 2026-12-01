@@ -14,7 +14,7 @@ test("returns server error codes and retry delays with a fixed error message", a
     publicKey: "00".repeat(32),
     signRequest: () => "test authorization",
   };
-  const api = new ApiClient("https://api.rime.example", signer, limited);
+  const api = new ApiClient("https://api.rime.example", 1, signer, limited);
   await expect(api.request("GET", "/v1/devices")).rejects.toMatchObject({
     code: "rate_limited",
     retry_after_ms: 250,
@@ -53,7 +53,7 @@ function correction(final: () => Response) {
     post += 1;
     return Promise.resolve(post === 1 ? unauthorized() : final());
   });
-  return { api: new ApiClient(origin, signer, transport), signed, transport };
+  return { api: new ApiClient(origin, 1, signer, transport), signed, transport };
 }
 
 afterEach(() => {
@@ -104,7 +104,7 @@ const noContent = () => Promise.resolve(new Response(null, { status: 204 }));
 
 test("sends exactly 64 KiB, accepts 204, and rejects one byte over the limit", async () => {
   const transport = vi.fn<typeof fetch>(noContent);
-  const api = new ApiClient(origin, headerSigner, transport);
+  const api = new ApiClient(origin, 1, headerSigner, transport);
   await expect(
     api.sendBytes("POST", "/v1/enrollments", new Uint8Array(65_536)),
   ).resolves.toBeUndefined();
@@ -121,7 +121,7 @@ test("rejects redirect and network failures without exposing request or signatur
     .fn<typeof fetch>()
     .mockRejectedValueOnce(new TypeError("redirect with test signature and body"))
     .mockRejectedValueOnce(new Error("network with test signature and body"));
-  const api = new ApiClient(origin, headerSigner, transport);
+  const api = new ApiClient(origin, 1, headerSigner, transport);
   const request = () => api.request("POST", "/v1/enrollments", { label: "private body" });
   await expect(request()).rejects.toMatchObject({ code: "network", message: "network" });
   await expect(request()).rejects.toMatchObject({ code: "network", message: "network" });
@@ -136,11 +136,38 @@ test("uses a fixed message when signing throws with private data", async () => {
       throw new Error("private signing text");
     },
   };
-  const api = new ApiClient(origin, signer, noContent);
+  const api = new ApiClient(origin, 1, signer, noContent);
   await expect(
     api.request("POST", "/v1/enrollments", { label: "private body" }),
   ).rejects.toMatchObject({
     code: "signing_failed",
     message: "signing_failed",
   });
+});
+
+test("requires an explicit protocol when constructing a client", () => {
+  const host = origin;
+  const construct = () => {
+    // @ts-expect-error Each entry point must select a concrete API version.
+    return new ApiClient(host);
+  };
+  expect(construct).toThrow("invalid_request");
+  expect(() => {
+    // @ts-expect-error An undefined value would hide a missing selection.
+    return new ApiClient(host, undefined);
+  }).toThrow("invalid_request");
+});
+
+test.each([
+  { protocol: 1, header: null },
+  { protocol: 2, header: "2" },
+] as const)("keeps protocol $protocol through scoped API copies", async ({ protocol, header }) => {
+  const signer = { publicKey: "00".repeat(32), signRequest: () => "test authorization" };
+  const transport = vi.fn<typeof fetch>(() => Promise.resolve(Response.json({ records: [] })));
+  const api = new ApiClient(origin, protocol, signer, transport)
+    .withGuard(() => Promise.resolve())
+    .withSignal(new AbortController().signal)
+    .interruptOnAbort();
+  await api.request("GET", "/v1/sync/records/after/0");
+  expect(new Headers(transport.mock.calls[0]?.[1]?.headers).get("X-Rime-Protocol")).toBe(header);
 });

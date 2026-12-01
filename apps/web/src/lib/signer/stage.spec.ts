@@ -17,10 +17,10 @@ function reply(status: number, body: unknown): typeof fetch {
 function signer(transport: typeof fetch, protocol: 1 | 2, stages: [JobStage, string][]) {
   const api = new ApiClient(
     "https://rime.example",
+    protocol,
     { publicKey: hex(11), signRequest: () => "test authorization" },
     transport,
     "https://rime.example",
-    protocol,
   );
   return new Signer({
     api,
@@ -82,10 +82,10 @@ describe("stage notifications from the real Signer", () => {
   it("a throwing observer never changes the result", async () => {
     const api = new ApiClient(
       "https://rime.example",
+      1,
       { publicKey: hex(11), signRequest: () => "test authorization" },
       reply(409, { error: { code: "conflict" } }),
       "https://rime.example",
-      1,
     );
     const quiet = new Signer({
       api,

@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies, eslint/max-lines -- Recovery owns verification and the kit lease through the handoff.
 import { registrationClient } from "./writer-client.ts";
 import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { KeyPurpose, SyncHead, SyncRecords } from "@rime/api-types";
@@ -13,6 +14,7 @@ import {
 } from "../storage/index.ts";
 import { exportRecovery, readKitLog } from "../sync/recovery.ts";
 import { sameHead } from "../sync/read.ts";
+import { unverifiedLogBasis, type LogBasis } from "../sync/log-basis.ts";
 import type { RecoveryWasm } from "../sync/wasm.ts";
 import {
   devices,
@@ -49,6 +51,7 @@ export interface RecoveryRecipient {
 export class RecoveryKit {
   private recipient?: string;
   private handedOff?: SyncHead;
+  private verifiedHead?: SyncHead;
   private lease: RegistrationLease | undefined;
   private readonly capacity: RecoveryCapacity;
 
@@ -73,6 +76,8 @@ export class RecoveryKit {
     private readonly connection: DbSource,
     private readonly client: ApiClient,
     private readonly source: ReshareSource,
+    private readonly signerKey: string,
+    private readonly basis?: LogBasis,
   ) {
     this.capacity = new RecoveryCapacity(source.accountId, source.key.publicKey);
   }
@@ -83,11 +88,12 @@ export class RecoveryKit {
     origin: string,
     file: Uint8Array,
     fetcher?: typeof fetch,
+    basis?: LogBasis,
   ): Promise<RecoveryKit> {
-    const { api, source } = await recoverySource(wasm, origin, file, fetcher);
-    const kit = new RecoveryKit(wasm, db, api, source);
+    const { api, source, signerKey } = await recoverySource(wasm, origin, file, fetcher);
+    const kit = new RecoveryKit(wasm, db, api, source, signerKey, basis);
     try {
-      await readKitLog(kit.reader(), source.anchor);
+      await kit.checkLog();
       return kit;
     } catch (error) {
       kit.free();
@@ -101,7 +107,23 @@ export class RecoveryKit {
       api: this.api,
       accountId: this.source.accountId,
       key: this.source.key,
+      signerKey: this.signerKey,
     };
+  }
+
+  private async checkLog(): Promise<void> {
+    const reader = this.reader();
+    const previous = this.verifiedHead;
+    const basis =
+      previous === undefined ? this.basis : { accountId: reader.accountId, head: previous };
+    if (basis !== undefined && basis.accountId !== reader.accountId) throw unverifiedLogBasis;
+    try {
+      const row = await readKitLog(reader, this.source.anchor, basis?.head);
+      this.verifiedHead = row.head;
+    } catch (error) {
+      if (this.basis !== undefined) throw unverifiedLogBasis;
+      throw error;
+    }
   }
 
   private slot(recipient: string) {
@@ -131,6 +153,7 @@ export class RecoveryKit {
 
   private async offerOwned({ deviceKey, invite, retainedUser }: RecoveryRecipient): Promise<void> {
     if (this.recipient !== undefined) failure();
+    await this.checkLog();
     const { wasm, db, api, source } = this;
     const slot = this.slot(deviceKey);
     const previous = await getRecoveryState<Offers>(db, slot);
@@ -211,7 +234,14 @@ export class RecoveryKit {
       )
         failure();
     }
-    const capsule = await exportRecovery(this.reader(), this.source, list, offer.pairs);
+    const capsule = await exportRecovery(
+      this.reader(),
+      this.source,
+      list,
+      offer.pairs,
+      this.verifiedHead,
+    );
+    this.verifiedHead = capsule.head;
     this.handedOff = { ...capsule.head };
     return capsule;
   }

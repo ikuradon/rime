@@ -57,7 +57,7 @@ async function offerKit(owner: Owner, generation: number) {
   const recipient = await fixtureRecipient(
     wasm,
     db,
-    new ApiClient(server.publicOrigin, key, fetcher),
+    new ApiClient(server.publicOrigin, 1, key, fetcher),
     key,
     "recovery_kit",
   );

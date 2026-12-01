@@ -257,7 +257,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
         },
       });
     let worker = makeWorker(d1);
-    const pageApi = new ApiClient(server.publicOrigin, d1.key, undefined, server.address, 2);
+    const pageApi = new ApiClient(server.publicOrigin, 2, d1.key, undefined, server.address);
     const jobs = new Jobs(pageApi);
     const d1Box = new SharedMailbox(d1.db);
     const approvalIds = (job: string) => ({ account: d1.account, device: d1.key.publicKey, job });
@@ -496,6 +496,7 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
     const legacyRequests: { target: string; status: number }[] = [];
     const legacyApi = new ApiClient(
       server.publicOrigin,
+      1,
       local.key,
       async (input, init) => {
         const response = await fetch(input, init);
@@ -506,7 +507,6 @@ async function sharedFlow(verifyReplayHistory: boolean): Promise<void> {
         return response;
       },
       server.address,
-      1,
     );
     const legacySigner = new Signer({
       api: legacyApi,

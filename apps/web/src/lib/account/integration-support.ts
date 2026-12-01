@@ -143,7 +143,7 @@ function fixture(
     publicOrigin,
     address,
     signed: (key?: DeviceKey, fetcher?: typeof fetch) =>
-      new ApiClient(publicOrigin, key, fetcher, address),
+      new ApiClient(publicOrigin, 1, key, fetcher, address),
     forward: ((input, options) =>
       fetch(address + new URL(requestUrl(input)).pathname, options)) satisfies typeof fetch,
     seedBrowsers(account: string, keys: string[]): void {

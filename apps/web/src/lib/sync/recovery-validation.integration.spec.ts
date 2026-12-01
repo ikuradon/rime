@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies, eslint/max-lines -- Exercises complete kit and receiver traffic with the signed-log fixture.
 import { afterAll, beforeAll, expect, test } from "vite-plus/test";
 import { cancelRevocation, devices, recoverySource, revokeDevice } from "../account/index.ts";
 import {
@@ -7,18 +8,158 @@ import {
   type DeviceServer,
 } from "../account/integration-support.ts";
 import { RecoveryKit } from "../account/recovery-kit.ts";
-import { dispose, owner } from "./integration-support.ts";
-import { createKit, device, emptyDb, recover, wasmOf } from "./recovery.integration-support.ts";
+import { current, dispose, owner } from "./integration-support.ts";
+import {
+  beginRecovery,
+  createKit,
+  device,
+  emptyDb,
+  recover,
+  wasmOf,
+} from "./recovery.integration-support.ts";
 import type { SyncRecords } from "@rime/api-types";
+import { appendRaw } from "./signed-record-support.ts";
+import { openPermissionLog } from "./log.ts";
+import { publishMembership } from "./membership.ts";
+import { unverifiedLogBasis } from "./log-basis.ts";
+import { LogStore } from "./store.ts";
+import type { SessionApproval } from "./types.ts";
+import { encodeLogRecord } from "./wire.ts";
 
 const allowedOrigin = "https://kit.rime.example";
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(4, allowedOrigin);
+  if (available) server = await launchDeviceServer(7, allowedOrigin);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
 });
+
+const wrongB: SessionApproval = {
+  kind: "approve_session",
+  signerKey: "12".repeat(32),
+  client: "34".repeat(32),
+  operationId: "56".repeat(32),
+  expectedGeneration: 1,
+  effect: { kind: "reauthorize", permissionsV2: { signKinds: [1], crypto: [] } },
+};
+
+test.skipIf(!available).each([
+  {
+    index: 4,
+    value: { ...wrongB, v: 3 },
+    reason: "verification",
+    message: "invalid permission log",
+  },
+  {
+    index: 5,
+    value: { ...wrongB, v: 9 },
+    reason: "update_required",
+    message: "permission log update required",
+  },
+] as const)(
+  "retains the saved head and rejects a signed $reason failure in the browser and kit",
+  async ({ index, value, reason, message }) => {
+    const first = await owner(server, index);
+    const file = await createKit(server, first);
+    const attempt = await beginRecovery(server, file.file);
+    try {
+      await attempt.browser.activate();
+      const api = server.signed(first.key);
+      const { signer_key: signerKey } = await devices(api);
+      const options = {
+        api,
+        signerKey,
+        wasm: attempt.wasm,
+        key: first.key,
+        accountId: first.account,
+        anchor: first.anchor,
+        db: first.db,
+      };
+      const log = openPermissionLog(options);
+      await publishMembership(options);
+      const before = await current(log);
+      expect(await appendRaw(server, first, first.account, before, value, wrongB)).toMatchObject({
+        result: "appended",
+      });
+      await expect(log.catchUp()).resolves.toEqual({ result: "unavailable", reason });
+      await expect(log.rotateEpoch(100)).resolves.toEqual({ result: "unavailable", reason });
+      const store = new LogStore({
+        ...options,
+        origin: api.origin,
+        deviceKey: first.key.publicKey,
+      });
+      expect((await store.read())?.head).toEqual(before.head);
+      await expect(
+        RecoveryKit.open(attempt.wasm, attempt.kitDb, api.origin, file.file, server.forward),
+      ).rejects.toThrow(message);
+      await expect(attempt.kit.handoff()).rejects.toThrow(message);
+      expect(device(await devices(api), file.key)?.state).toBe("active");
+    } finally {
+      attempt.browser.free();
+      attempt.kit.free();
+      attempt.web.close();
+      attempt.kitDb.close();
+      file.file.fill(0);
+      dispose(first);
+    }
+  },
+  30_000,
+);
+
+test.skipIf(!available)(
+  "requires the transferred hash and checks B before staging and self-revocation",
+  async () => {
+    const first = await owner(server, 6);
+    const file = await createKit(server, first);
+    const attempt = await beginRecovery(server, file.file);
+    try {
+      const api = server.signed(first.key);
+      const { kit, browser, wasm, kitDb, web, id } = attempt;
+      const head = (await current(first.log)).head;
+      const open = (hash: string) =>
+        RecoveryKit.open(wasm, kitDb, api.origin, file.file, server.forward, {
+          accountId: first.account,
+          head: { seq: head.seq, hash },
+        });
+      await expect(open("00".repeat(32))).rejects.toBe(unverifiedLogBasis);
+      (await open(head.hash)).free();
+      await browser.activate();
+      const capsule = await kit.handoff();
+      const invalid = {
+        ...capsule,
+        pending: [
+          {
+            seq: capsule.head.seq,
+            id: wrongB.operationId,
+            content: encodeLogRecord(wrongB, 3),
+          },
+        ],
+      };
+      await expect(browser.stage(invalid)).rejects.toThrow("invalid permission log");
+      const store = new LogStore({
+        origin: api.origin,
+        accountId: first.account,
+        deviceKey: id,
+        db: web,
+      });
+      expect(await store.readRecovery()).toBeUndefined();
+      expect(device(await devices(api), file.key)?.state).toBe("active");
+      await browser.stage(capsule);
+      await kit.retire(capsule.head);
+      expect(device(await devices(api), file.key)?.state).toBe("revoked");
+      await expect(browser.complete()).resolves.toBe(true);
+    } finally {
+      attempt.browser.free();
+      attempt.kit.free();
+      attempt.web.close();
+      attempt.kitDb.close();
+      file.file.fill(0);
+      dispose(first);
+    }
+  },
+  30_000,
+);
 
 interface FileShape {
   account_id: string;

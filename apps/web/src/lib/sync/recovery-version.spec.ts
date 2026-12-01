@@ -20,7 +20,7 @@ const approval: SessionApproval = {
 };
 
 function api(protocol: 1 | 2) {
-  return new ApiClient("https://rime.example", undefined, undefined, undefined, protocol);
+  return new ApiClient("https://rime.example", protocol);
 }
 
 function capsule(version: 2 | 3 | 4): RecoveryCapsule {

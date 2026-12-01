@@ -1,4 +1,4 @@
-import { ApiFailure } from "../api/index.ts";
+import { ApiFailure, type ApiClient } from "../api/index.ts";
 import type { DeviceList } from "@rime/api-types";
 import {
   donorTarget,
@@ -14,7 +14,6 @@ import {
   storedSource,
   type ReshareChannel,
 } from "../account/reshare.ts";
-import type { ApiClient } from "../api/index.ts";
 import { registrationClient } from "../account/writer-client.ts";
 import {
   acquireRegistration,
@@ -25,6 +24,7 @@ import {
 } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
 import { withCleanupKey } from "./qr-cleanup-key.ts";
+import { snapshotOf } from "./client-settings.ts";
 
 function validateRetained(list: DeviceList, peer: string, retained: string): void {
   const target = list.devices.find((entry) => entry.device_key === peer);
@@ -89,12 +89,14 @@ export async function offerBrowser(
   const { writer } = lease;
   const api = registrationClient(account.api.interruptOnAbort(), writer);
   try {
+    await snapshotOf(account.log, true);
     const selected = await observeCurrentPairing(writer, rt.origin, {
       key: key.publicKey,
       account: accountId,
     });
     if (selected?.identity?.accountId !== accountId) throw new ApiFailure("storage_failed");
     const channel = await select(lease, api);
+    if (mode === "sas") await snapshotOf(account.log, true);
     const scope = {
       origin: rt.origin,
       key: key.publicKey,

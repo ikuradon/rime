@@ -72,7 +72,7 @@ it("invalidates the writer, QR cleanup and WASM store even when release leaves t
   const record = must((await readQrRecords(lease.writer, scope))[0]);
   const share = createShareStore(lease.writer);
   const transport = vi.fn<typeof fetch>();
-  const api = registrationClient(new ApiClient(origin, undefined, transport), lease.writer);
+  const api = registrationClient(new ApiClient(origin, 1, undefined, transport), lease.writer);
   const spy = blockOwnerRelease();
   try {
     await expect(lease.end()).rejects.toBeInstanceOf(Error);

@@ -6,7 +6,7 @@ import { clientMetadataFields, toMeta } from "../ui/client-meta.ts";
 import { complete, withConversation, type ConversationContext } from "./conversation.ts";
 import type { PushResult } from "./index.ts";
 import { consistentEnvelope, hex32, type Jobs } from "./jobs.ts";
-import { permissionsFor, finalize, type DecisionRecord } from "./ledger.ts";
+import { current, permissionsFor, finalize, type DecisionRecord } from "./ledger.ts";
 import { digest, NoReply } from "./request.ts";
 
 export const sharedOutboundEnabled = import.meta.env["VITE_RIME_SHARED_OUTBOUND"] === "1";
@@ -20,6 +20,7 @@ export async function connectOutbound(
 ): Promise<PushResult> {
   const { client, secret, relays } = parseUri(uri);
   const { jobs } = context;
+  await current(log);
   const job = await jobs.outbound({
     op_id: opId(),
     account_id: accountId,
@@ -35,6 +36,7 @@ export async function connectOutbound(
     if (ready.length === 0) throw new NoReply();
     const record = await outboundDecision(job.job_id, client, uri, permissions);
     await recordApproval(log, jobs, job, record);
+    await current(log);
     const response = await withConversation(context, job, client, (share, key) =>
       complete(
         context,

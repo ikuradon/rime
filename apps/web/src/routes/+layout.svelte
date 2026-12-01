@@ -24,6 +24,7 @@
   import { Connection } from "../lib/storage/connection.ts";
   import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
   import { jobProtocol } from "../lib/ui/runtime.ts";
+  import { formatLogBasis } from "../lib/sync/log-basis.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
   import Icon from "../lib/ui/components/Icon.svelte";
   import type { IconName } from "../lib/ui/icons.ts";
@@ -260,6 +261,31 @@
       </a>
     </header>
     <div class="body">
+      {#if app.phase === "ready" && app.permissionDiagnostic}
+        {@const diagnostic = app.permissionDiagnostic}
+        <section class="notice">
+          <p role="alert">{app.permissionFailure}</p>
+          <button type="button" onclick={() => void app.refreshDevices().catch(() => {})}>
+            もう一度確認する
+          </button>
+          <details>
+            <summary>診断</summary>
+            <p>{diagnostic.origin} · API {diagnostic.protocol} · {diagnostic.reason}</p>
+            <p>{new Date(diagnostic.at).toLocaleString("ja-JP")}</p>
+            {#if diagnostic.verifiedHead}
+              <p>別の端末で追加や復旧を試す場合は、次の照合情報を使います。</p>
+              <textarea
+                readonly
+                rows="3"
+                aria-label="照合情報"
+                value={formatLogBasis({
+                  accountId: diagnostic.accountId,
+                  head: diagnostic.verifiedHead,
+                })}></textarea>
+            {/if}
+          </details>
+        </section>
+      {/if}
       {#if approvalBanner !== undefined && onTab}
         <a
           class="banner"

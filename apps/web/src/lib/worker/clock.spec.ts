@@ -19,6 +19,7 @@ describe("ServerClock", () => {
     const api = new ClockedApi(
       clock,
       "https://rime.example",
+      1,
       undefined,
       undefined,
       "https://rime.example",
@@ -40,6 +41,7 @@ describe("ServerClock", () => {
     const api = new ClockedApi(
       clock,
       "https://rime.example",
+      1,
       undefined,
       () => Promise.resolve(Response.json(reply)),
       "https://rime.example",

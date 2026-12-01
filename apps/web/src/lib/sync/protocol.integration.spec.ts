@@ -32,8 +32,8 @@ test.skipIf(!available)(
         const legacy = server.signed(device.key);
         const posted: unknown[] = [];
         const transport = observeAppend(server.forward, posted);
-        const shared = new ApiClient(server.publicOrigin, device.key, transport, undefined, 2);
-        await expect(legacy.server()).rejects.toMatchObject({ code: "invalid_response" });
+        const shared = new ApiClient(server.publicOrigin, 2, device.key, transport);
+        await expect(legacy.server()).rejects.toMatchObject({ code: "protocol_mismatch" });
         await expect(shared.server()).resolves.toMatchObject({ api_version: 2 });
         const target = "/v1/sync/records/after/0";
         await expect(legacy.request("GET", target)).rejects.toMatchObject({ code: "unavailable" });

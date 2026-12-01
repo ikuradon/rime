@@ -2,8 +2,9 @@ import type { KitWasm } from "./recovery-kit.ts";
 import { ApiFailure } from "../api/index.ts";
 import type { ClientErrorCode } from "../api/error.ts";
 import { StaleRecoveryHead } from "../sync/recovery-capsule.ts";
-import { permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
+import { InvalidLog, permissionLogUpdateMessage, updateRequired } from "../sync/wire.ts";
 import { RecoveryInProgress } from "./recovery-lock.ts";
+import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
 
 declare const RIME_WEB_ORIGIN: string;
 declare const RIME_KIT_ORIGIN: string;
@@ -40,15 +41,19 @@ const recoveryErrors: Partial<Record<ClientErrorCode, string>> = {
   unauthorized: mismatch,
   enrollment_closed: "端末登録の期限が切れました。キットのページからやり直してください。",
   network: offline,
+  protocol_mismatch: "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
   unavailable: offline,
   storage_failed: "このブラウザに復旧データを保存できませんでした。",
   conflict: "別の端末登録と競合したか、既存の端末がこのブラウザに保存されています。",
 };
 
 export function recoveryError(error: unknown, retiring = false): string {
+  if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
   if (error === updateRequired) return permissionLogUpdateMessage;
   if (error instanceof StaleRecoveryHead)
     return "復旧中に権限ログが更新されました。復旧キットのページで、同じファイルを選び直して再開してください。";
+  if (error instanceof InvalidLog)
+    return "復旧の引き継ぎをまだ確認できていません。キットを保管して、もう一度お試しください。";
   if (error instanceof RecoveryInProgress)
     return "別のウィンドウで復旧が進行中です。そのウィンドウで続けるか、閉じてから再試行してください。";
   if (error instanceof Error && error.message === "recovery_lock_unavailable")

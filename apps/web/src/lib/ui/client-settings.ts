@@ -1,6 +1,8 @@
 import type { SyncHead } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import type { Collision, LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
+import { PermissionLogStopped } from "../sync/failure.ts";
+export { PermissionLogStopped };
 
 type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
 
@@ -45,7 +47,7 @@ export async function append(
 ): Promise<number | undefined> {
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
-    const snapshot = await snapshotOf(settings.log);
+    const snapshot = await snapshotOf(settings.log, true);
     if (shouldAppend !== undefined && !(await shouldAppend(snapshot))) return undefined;
     const reply = await settings.log.appendDecision(snapshot, decision);
     if (reply.result === "appended") return reply.seq;
@@ -74,9 +76,16 @@ export function sameDecision(collision: Collision, decision: LogDecision): boole
   return true;
 }
 
-export async function snapshotOf(log: PermissionLog): Promise<PermissionSnapshot> {
+export async function snapshotOf(
+  log: PermissionLog,
+  forWrite = false,
+): Promise<PermissionSnapshot> {
   const result = await log.catchUp();
+  if (result.result === "unavailable")
+    throw new PermissionLogStopped(log.diagnostic?.()?.reason ?? result.reason);
   if (result.result !== "current") throw new ApiFailure("unavailable");
+  if (forWrite && result.snapshot.writeBlocked !== undefined)
+    throw new PermissionLogStopped(result.snapshot.writeBlocked);
   return result.snapshot;
 }
 

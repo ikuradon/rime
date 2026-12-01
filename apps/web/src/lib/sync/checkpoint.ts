@@ -128,12 +128,23 @@ export function readCheckpoint(
   if (version >= 3)
     state.shared = readSharedCheckpoint(raw["shared"], base.seq, version === 3 ? 2 : 3);
   else invariant(raw["shared"] === undefined);
+  verifyPolicySigner(state, signerKey);
   const outboundAuthors = readOutboundAuthors(raw["outboundAuthors"], version);
   readProvisional(state, opened, base.seq, version, outboundAuthors, signerKey);
   invariant(outboundAuthors.size === 0);
   readUnreconciled(state, raw["unreconciled"]);
   assertScopeReservations(state.shared?.policy, state.pending);
   return state;
+}
+
+export function verifyPolicySigner(state: State, signerKey: string | undefined): void {
+  const policy = state.shared?.policy;
+  if (signerKey === undefined || policy === undefined) return;
+  for (const row of policy.active.values()) invariant(row.signerKey === signerKey);
+  for (const rows of policy.ended.values()) {
+    for (const row of rows.values()) invariant(row.target.signerKey === signerKey);
+  }
+  for (const row of policy.logout.values()) invariant(row.target.signerKey === signerKey);
 }
 
 function readUnreconciled(state: State, value: unknown): void {

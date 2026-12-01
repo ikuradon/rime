@@ -13,15 +13,15 @@ export class ClockedApi extends ApiClient {
   constructor(
     private readonly clock: ServerClock,
     origin: string,
+    protocol: 1 | 2,
     signer: RequestSigner | undefined,
     transport: typeof fetch | undefined,
     requestOrigin: string,
     /** 処理中のジョブ。終了の根拠にするのはこのジョブ自身の応答だけ。 */
     private readonly jobId?: string,
     private readonly trace?: (event: WorkerEvent) => void,
-    protocol: 1 | 2 = 1,
   ) {
-    super(origin, signer, transport, requestOrigin, protocol);
+    super(origin, protocol, signer, transport, requestOrigin);
   }
 
   override now(): number {

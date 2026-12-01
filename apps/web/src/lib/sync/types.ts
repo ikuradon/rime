@@ -95,6 +95,7 @@ export interface CurrentRequest {
 
 export interface PermissionSnapshot {
   readonly head: SyncHead;
+  readonly writeBlocked?: "update_required";
   /** Verified starting point to pass to pairing or kit creation. */
   readonly anchor: Uint8Array;
   readonly clients: ReadonlyMap<string, ClientRecord>;
@@ -138,6 +139,15 @@ export type SyncUnavailable = {
     | "update_required"
     | "revoked";
 };
+
+export interface PermissionLogDiagnostic {
+  readonly origin: string;
+  readonly accountId: string;
+  readonly protocol: 1 | 2;
+  readonly reason: SyncUnavailable["reason"] | "protocol_mismatch";
+  readonly at: number;
+  readonly verifiedHead?: SyncHead;
+}
 
 export type InvalidRequest = {
   result: "invalid_request";
@@ -183,6 +193,7 @@ export type RotateResult =
 /** An append must use the exact head at which its decision was made. */
 export interface PermissionLog {
   catchUp(minimumSeq?: number): Promise<CatchUpResult>;
+  diagnostic?(): PermissionLogDiagnostic | undefined;
   reconcileOutbound?(): Promise<void>;
   appendDecision(after: PermissionSnapshot, decision: LogDecision): Promise<AppendResult>;
   appendApproval?(after: PermissionSnapshot, record: ApprovalRecord): Promise<AppendResult>;

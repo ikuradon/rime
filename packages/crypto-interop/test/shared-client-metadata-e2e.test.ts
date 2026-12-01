@@ -169,7 +169,7 @@ test.skipIf(!e2eEnabled)(
       };
       const worker = makeWorker(d1);
       const backup = makeWorker(local);
-      const pageApi = new ApiClient(server.publicOrigin, d1.key, undefined, server.address, 2);
+      const pageApi = new ApiClient(server.publicOrigin, 2, d1.key, undefined, server.address);
       const jobs = new Jobs(pageApi);
       const d1Box = new SharedMailbox(d1.db);
       const d2Box = new SharedMailbox(local.db);

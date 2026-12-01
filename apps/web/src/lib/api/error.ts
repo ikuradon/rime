@@ -21,6 +21,7 @@ const codes = {
 export type ClientErrorCode =
   | ErrorCode
   | "network"
+  | "protocol_mismatch"
   | "invalid_response"
   | "invalid_request"
   | "body_too_large"

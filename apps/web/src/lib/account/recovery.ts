@@ -1,6 +1,6 @@
 import { registrationClient } from "./writer-client.ts";
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
-import { ApiClient, ApiFailure } from "../api/index.ts";
+import { ApiClient, ApiFailure, jobProtocol } from "../api/index.ts";
 import {
   acquireRegistration,
   failure,
@@ -84,10 +84,13 @@ export class RecoveryBrowser {
       ]);
       if (current === null ? !canStart : own?.deviceKey !== current) failure();
       key = current === null ? wasm.DeviceKey.generate() : await openCurrentDevice(wasm, writer);
-      const api = registrationClient(new ApiClient(origin, key, fetcher), lease.writer);
+      const api = registrationClient(
+        new ApiClient(origin, jobProtocol, key, fetcher),
+        lease.writer,
+      );
+      await api.server();
       if (current === null) {
         await rememberDevice(writer, key);
-        await api.server();
         return new RecoveryBrowser(
           wasm,
           writer,
@@ -97,7 +100,6 @@ export class RecoveryBrowser {
           new RecipientEnrollment(wasm, writer, api, key, "browser"),
         );
       }
-      await api.server();
       if (!canStart) return new RecoveryBrowser(wasm, writer, api, key, lease);
       const attempt = await resumeRecipient(wasm, writer, api, key);
       return new RecoveryBrowser(wasm, writer, api, key, lease, attempt);

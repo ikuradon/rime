@@ -1,6 +1,7 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines -- the log coordinates storage, server transport, and verification
 import type { AppendSyncRecord, AppendSyncReply, SyncHead } from "@rime/api-types";
 import { ApiFailure } from "../api/error.ts";
+import { writableCheckpointVersion } from "./checkpoint.ts";
 import { failure, noKeys, requireRequest } from "./failure.ts";
 import { collisionAt, payload, suppressPush, validAppend, validateFold } from "./append-record.ts";
 import type { CurrentDeviceRef, DbSource, JobWriter } from "../storage/index.ts";
@@ -24,6 +25,7 @@ import type {
   LogDecision,
   LogRecord,
   PermissionLog,
+  PermissionLogDiagnostic,
   PermissionSnapshot,
   RotateResult,
   VerifiedSuccessor,
@@ -70,6 +72,8 @@ class DevicePermissionLog implements PermissionLog {
   private readonly store: LogStore;
   private readonly snapshots = new WeakMap<PermissionSnapshot, LocalLog>();
   private readonly anchor: Uint8Array;
+  private stopped: PermissionLogDiagnostic | undefined;
+  private lastSaved: SyncHead | undefined;
 
   constructor(private readonly options: PermissionLogOptions) {
     const { api, accountId, key, db, anchor } = options;
@@ -91,7 +95,7 @@ class DevicePermissionLog implements PermissionLog {
       requireRequest(u64(minimumSeq), "minimum_seq");
       const row = await this.refresh(minimumSeq);
       const { state } = row;
-      if (!state) throw noKeys;
+      invariant(state !== undefined);
       const shared = sharedWithHistory(row);
       const snapshot: PermissionSnapshot = {
         head: { ...row.head },
@@ -99,6 +103,7 @@ class DevicePermissionLog implements PermissionLog {
         clients: clientView(state, this.options.api.protocol === 2),
         pending: structuredClone(state.pending),
         secrets: new Set(state.secrets),
+        ...(this.checkWritable(row) ? {} : { writeBlocked: "update_required" as const }),
         permissionsV2(client) {
           const policy = state.clients.get(client);
           return policy === undefined ? undefined : structuredClone(permissionsForShared(policy));
@@ -134,6 +139,38 @@ class DevicePermissionLog implements PermissionLog {
     } catch (error) {
       return failure(error);
     }
+  }
+
+  diagnostic(): PermissionLogDiagnostic | undefined {
+    return this.stopped === undefined ? undefined : structuredClone(this.stopped);
+  }
+
+  private checkWritable(row: LocalLog): boolean {
+    try {
+      writableCheckpointVersion(this.options.api.protocol, row);
+      return true;
+    } catch (error) {
+      if (error !== updateRequired) throw error;
+      this.recordStop(error);
+      return false;
+    }
+  }
+
+  private recordStop(error: unknown): void {
+    const result = failure(error);
+    if (result.result !== "unavailable") return;
+    const { api, accountId } = this.options;
+    this.stopped = {
+      origin: api.origin,
+      accountId,
+      protocol: api.protocol,
+      reason:
+        error instanceof ApiFailure && error.code === "protocol_mismatch"
+          ? error.code
+          : result.reason,
+      at: Date.now(),
+      ...(this.lastSaved === undefined ? {} : { verifiedHead: { ...this.lastSaved } }),
+    };
   }
 
   async appendDecision(after: PermissionSnapshot, decision: LogDecision): Promise<AppendResult> {
@@ -211,6 +248,17 @@ class DevicePermissionLog implements PermissionLog {
   }
 
   private async refresh(minimumSeq: number): Promise<LocalLog> {
+    try {
+      const row = await this.readAndSave(minimumSeq);
+      this.stopped = undefined;
+      return row;
+    } catch (error) {
+      this.recordStop(error);
+      throw error;
+    }
+  }
+
+  private async readAndSave(minimumSeq: number): Promise<LocalLog> {
     const { store, options } = this;
     await store.assertActive();
     // A service worker and a page can move the same device's head concurrently.
@@ -219,8 +267,13 @@ class DevicePermissionLog implements PermissionLog {
       const previous = await store.read();
       const row = previous ?? firstLocalLog(options.wasm, this.anchor);
       const previousHead = previous?.head;
+      this.lastSaved = previousHead;
       await readLatest(options, row, minimumSeq);
-      if (await store.save(previousHead, row)) return row;
+      if (row.state === undefined) throw noKeys;
+      if (await store.save(previousHead, row)) {
+        this.lastSaved = row.head;
+        return row;
+      }
     }
     /* oxlint-enable eslint/no-await-in-loop */
     throw new ApiFailure("storage_failed");
@@ -235,7 +288,9 @@ class DevicePermissionLog implements PermissionLog {
   private async appendRow(row: LocalLog, decision: LogRecord): Promise<AppendResult> {
     await this.store.assertActive();
     requireRequest(row.state !== undefined, "snapshot");
-    if ((row.plaintextVersion ?? 1) > this.options.api.protocol) throw updateRequired;
+    const latest = await this.refresh(row.head.seq);
+    if (!this.checkWritable(latest)) throw updateRequired;
+    writableCheckpointVersion(this.options.api.protocol, row);
     const prepared = this.prepareAppend(row, row.state, decision);
     if (!prepared) return { result: "invalid_secret" };
     const { body, tags } = prepared;

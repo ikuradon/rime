@@ -106,6 +106,7 @@ test("rejects extra digits and mixtures outside the legacy format", () => {
 test("the API client reads the relay's JSON body-timeout error", async () => {
   const api = new ApiClient(
     "https://rime.example",
+    1,
     { publicKey: "00".repeat(32), signRequest: () => "test signature" },
     () =>
       Promise.resolve(

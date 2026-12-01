@@ -68,6 +68,7 @@ function build(answerRelease: boolean, seen: string[], startCleanup?: Promise<vo
       const api = new ClockedApi(
         clock,
         origin,
+        1,
         { publicKey: "11".repeat(32), signRequest: () => "test authorization" },
         gatedFetch(hooks.signal, hooks.releaseSignal, logged),
         origin,
@@ -153,6 +154,7 @@ describe("the cleanup release after the job signal is aborted (L19, gate 4)", ()
         const api = new ClockedApi(
           clock,
           origin,
+          1,
           { publicKey: "11".repeat(32), signRequest: () => "test authorization" },
           gatedFetch(hooks.signal, hooks.releaseSignal, wire, hooks.onRelease),
           origin,

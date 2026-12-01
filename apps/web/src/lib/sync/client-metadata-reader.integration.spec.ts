@@ -37,8 +37,7 @@ vi.mock("./shared-wire.ts", async (original) => {
 function sharedMode(server: DeviceServer): DeviceServer {
   return {
     ...server,
-    signed: (key, fetcher) =>
-      new ApiClient(server.publicOrigin, key, fetcher ?? server.forward, undefined, 2),
+    signed: (key, fetcher) => new ApiClient(server.publicOrigin, 2, key, fetcher ?? server.forward),
   };
 }
 

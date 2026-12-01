@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- A single fixture covers checkpoint corruption and interrupted catch-up.
 import { wasmForSync } from "./signed-record-support.ts";
 import { createHash } from "node:crypto";
 import { afterAll, assert, beforeAll, expect, test } from "vite-plus/test";
@@ -28,7 +29,7 @@ import { LogStore } from "./store.ts";
 
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(2);
+  if (available) server = await launchDeviceServer(3);
 }, 15000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -39,6 +40,8 @@ type Mode =
   | "chain"
   | "ciphertext"
   | "part"
+  | "missing-part"
+  | "missing-wrap"
   | "wrap"
   | "matching-server-root"
   | "part-count"
@@ -90,6 +93,9 @@ const tamper =
       const part: EpochPart = await response.json();
       return Response.json({ ...part, data: change(part.data) });
     }
+    if (mode === "missing-part" && path.endsWith("/parts/0"))
+      return Response.json({ error: { code: "not_found" } }, { status: 404 });
+    if (mode === "missing-wrap" && path.endsWith("/wraps")) return Response.json({ wraps: [] });
     if ((mode === "wrap" || mode === "matching-server-root") && path.endsWith("/wraps")) {
       // oxlint-disable-next-line typescript/no-unsafe-assignment -- forwarded JSON from the integration server
       const { wraps }: SyncKeyWraps = await response.json();
@@ -198,6 +204,8 @@ async function rejectTampered(
     "chain",
     "ciphertext",
     "part",
+    "missing-part",
+    "missing-wrap",
     "wrap",
     "matching-server-root",
     "part-count",
@@ -235,6 +243,76 @@ async function rejectTampered(
     Array.from({ length: 3 }, () => ["/v1/sync/records/after/0"]),
   );
 }
+
+test.skipIf(!available)(
+  "keeps the saved head, blocks writes on stale and interrupted reads, and resumes the same chain",
+  // oxlint-disable-next-line eslint/max-lines-per-function -- The same client and storage survive all fault stages.
+  async () => {
+    const d1 = await owner(server, 2);
+    const api = server.signed(d1.key);
+    const scope = { origin: api.origin, accountId: d1.account, deviceKey: d1.key.publicKey };
+    const store = new LogStore({ ...scope, db: d1.db });
+    try {
+      await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
+      const before = await current(d1.log);
+      const copy = tab(freshFactory());
+      try {
+        await seedDevice(copy, d1.key.publicKey, d1.key.export());
+        await seedAccount(copy, d1.key.publicKey, d1.account);
+        const changeLog = d1.reopen(undefined, copy);
+        let fault: "stale" | "offline" | "restored" = "restored";
+        const written: string[] = [];
+        // oxlint-disable vitest/no-conditional-in-test -- The wire fixture switches faults without reopening the client.
+        const log = d1.reopen((input, options) => {
+          const path = new URL(requestUrl(input)).pathname;
+          if (options?.method === "POST") written.push(path);
+          if (fault === "offline") return Promise.reject(new TypeError("offline fixture"));
+          if (fault === "stale" && path.includes("/records/after/"))
+            return Promise.resolve(
+              Response.json({ head: { seq: 0, hash: before.head.hash }, records: [] }),
+            );
+          return server.forward(input, options);
+        });
+        // oxlint-enable vitest/no-conditional-in-test
+        // Use a current snapshot from this client's own log for the write guards.
+        const fresh = await current(log);
+        fault = "stale";
+        await expect(log.catchUp()).resolves.toEqual({
+          result: "unavailable",
+          reason: "verification",
+        });
+        await expect(
+          log.appendDecision(fresh, decision(d1.key.publicKey, "stale")),
+        ).resolves.toEqual({ result: "unavailable", reason: "verification" });
+        expect(log.diagnostic?.()).toMatchObject({
+          origin: scope.origin,
+          accountId: scope.accountId,
+          verifiedHead: fresh.head,
+          reason: "verification",
+        });
+        fault = "offline";
+        await expect(log.rotateEpoch(100)).resolves.toEqual({
+          result: "unavailable",
+          reason: "transport",
+        });
+        expect((await store.read())?.head).toEqual(fresh.head);
+        expect(written).toEqual([]);
+        const next = await append(changeLog, decision(d1.key.publicKey, "next"));
+        fault = "restored";
+        expect((await current(log)).head.seq).toBe(next.seq);
+        expect(log.diagnostic?.()).toBeUndefined();
+        expect(await append(log, decision(d1.key.publicKey, "resumed"))).toMatchObject({
+          seq: next.seq + 1,
+        });
+      } finally {
+        copy.close();
+      }
+    } finally {
+      dispose(d1);
+    }
+  },
+  30_000,
+);
 
 function rootForWraps(wraps: SyncKeyWrap[]): string {
   const items = wraps
