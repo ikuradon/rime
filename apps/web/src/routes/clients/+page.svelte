@@ -1,10 +1,12 @@
 <script lang="ts">
   // oxlint-disable import/max-dependencies, eslint/max-lines -- アプリの一覧の配線の入口。操作ごとの部品と文言の import と、縮小・切断の状態がある
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
-  import { LogoutStopped } from "../../lib/ui/client-logout.ts";
+  import { openPermissionLog } from "../../lib/sync/index.ts";
+  import { LogoutStopped, type PendingLogout } from "../../lib/ui/client-logout.ts";
+  import { ClientDeferred } from "../../lib/ui/client-settings.ts";
   import { CancelPending, type ClientRow, type ClientSettings } from "../../lib/ui/clients.ts";
   import {
     approvalFailureText,
@@ -18,22 +20,25 @@
   } from "../../lib/ui/client-approval-text.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
   import {
-    bumpCompletion,
-    completions,
-    completionSnapshot,
-    isRunning,
     markedInMirror,
     MarksUnreadable,
     MarkUnwritable,
-    onceRun,
     OnceRefused,
     readMarks,
-    recheckMarks,
-    resendMark,
-    targetKey,
     type MarkOutcome,
     type MarkView,
   } from "../../lib/ui/client-once.ts";
+  import {
+    clientBasis,
+    clientGateStatus,
+    clientLocksAvailable,
+    clientSectionIsLocal,
+    recheckClient,
+    resumeClientMark,
+    withClientResumes,
+    withClientSection,
+    type ClientBasis,
+  } from "../../lib/ui/client-send-gate.ts";
   import {
     NarrowedOnly,
     settledFailure,
@@ -46,6 +51,7 @@
     clientPrefix,
     clientQuestions,
     leaveWanted,
+    MARK_CHECK_UNSAVED,
     MARK_LATER_UNSENT,
     MARK_LOGOUT_UNSENT,
     MARK_NOT_STARTED,
@@ -113,7 +119,7 @@
     leave: () => leaveWanted([...narrowings.values(), ...earlier.values()]),
   });
 
-  let rows = $state<ClientRow[]>([]);
+  let rows = $state.raw<ClientRow[]>([]);
   let loaded = $state(false);
   let error = $state("");
   let notice = $state("");
@@ -124,6 +130,7 @@
   let noticeFrom = $state<string>();
   let errorFrom = $state<string>();
   let busy = $state(false);
+  let queuedResume = $state<string>();
   /** 利用者の操作の送信中（G-send。一覧の更新の `busy` では立てない。docs/ui-s6-plan.md 2.1）。 */
   let inFlight = $state<{ client: string; seq: number }>();
   let sendSeq = 0;
@@ -142,8 +149,20 @@
     { text: string; check?: true; resend?: MarkView; warning?: true }
   >();
   const ALL_MARKS = "*";
-  /** 成功した一覧の取得の、取得を始めた時点の完了の数（2.3 の 1）。 */
-  let listedAt: ReadonlyMap<string, number> = new Map();
+  let listedAt: ClientBasis | undefined;
+  let readSequence = 0;
+  let disposed = false;
+  onDestroy(() => {
+    disposed = true;
+    readSequence += 1;
+  });
+  const rowBasis = new WeakMap<ClientRow, ClientBasis>();
+  const DEFERRED = "前の操作は保留中です。もう一度続けられます。";
+  const BUSY_TARGET =
+    "この対象の操作または確認が進行中です。終わってから、もう一度お試しください。";
+  const deferredText = { local: ONCE_TEXT.running, other: BUSY_TARGET, stale: BASIS_STALE };
+  const MIXED_VERSION =
+    "複数の画面でこの操作を一回ずつ進めるには、この版以降の画面だけを開いてください。以前の画面が開いている場合は閉じて、開き直してください。";
   // 開いたフォームは、利用者に見せた行の世代に束縛する。
   let editing = $state<
     | {
@@ -152,6 +171,7 @@
         generation: number;
         /** 開始の要求の期限の基準 B（R3。フォームを開いたときの一覧の応答から。開いているあいだは更新しない）。 */
         basis: number;
+        listed: ClientBasis | undefined;
         /** 承認し直しのフォームを開いたときの行（権限と接続の位置の照合、減らす編集の判定に使う）。 */
         row?: ClientRow;
       }
@@ -192,29 +212,58 @@
   function settings(): ClientSettings | undefined {
     const account = app.account;
     if (account === undefined) return undefined;
-    return {
-      api: account.api,
-      log: account.log,
+    const api = account.api.withRequestTimeout?.(10_000).interruptOnAbort?.() ?? account.api;
+    const log =
+      account.rt?.wasm === undefined
+        ? account.log
+        : openPermissionLog({
+            wasm: account.rt.wasm,
+            accountId: account.accountId,
+            key: account.key,
+            db: account.rt.db,
+            anchor: account.identity.anchor,
+            signerKey: account.identity.signer.groupKey,
+            api,
+            current: account.current,
+          });
+    return withClientResumes({
+      api,
+      log,
       accountId: account.accountId,
       signerKey: account.identity.signer.groupKey,
-    };
+      active: () => app.account === account,
+      onDisplacedLogout: (client) => {
+        markNotes.set(client, { text: "前の切断は記録されていません。" });
+      },
+    });
   }
 
-  async function readRows(current: ClientSettings): Promise<void> {
-    // 取得を始めた時点の完了の数（この取得の後に終わった操作の結果は、この一覧に入っていないかもしれない。2.3 の 1）。
-    const basis = completionSnapshot();
+  async function readRows(current: ClientSettings): Promise<boolean> {
+    const request = ++readSequence;
+    const basis = await clientBasis(current.accountId).catch(() => null);
     try {
-      rows = await clientEnv().listClients(current);
-      listedAt = basis;
+      if (current.active?.() === false) return false;
+      const next = await clientEnv().listClients(current);
+      if (disposed || request !== readSequence || current.active?.() === false) return false;
+      listedAt = basis ?? undefined;
+      // oxlint-disable-next-line oxc/no-map-spread -- Bind the basis to this displayed row even if a caller reuses a row object.
+      rows = next.map((row) => {
+        const listed = { ...row };
+        if (basis !== null) rowBasis.set(listed, basis);
+        return listed;
+      });
       listFailed = false;
       now = current.api.now();
       for (const row of rows) {
         if (row.session?.state === "logged_out" || row.session?.state === "blocked")
           stopped.delete(row.client);
       }
+      return true;
     } catch (cause) {
+      if (request !== readSequence) return false;
       listFailed = true;
       globalError(describeError(cause));
+      return false;
     } finally {
       loaded = true;
     }
@@ -241,11 +290,6 @@
   }
 
   /** 表示している一覧が、その対象の今の完了の数より前に始めた取得（2.3 の 1）。 */
-  function staleFor(accountId: string, client: string): boolean {
-    const key = targetKey(accountId, client);
-    return completions(key) > (listedAt.get(key) ?? 0);
-  }
-
   const outcomeKey = (client: string, narrowedAt: number) => `${client}:${narrowedAt}`;
 
   /**
@@ -253,6 +297,7 @@
    * 保存した 2 段の縮小の承認し直しは、保存の client と narrowedAt から対象を復元し（M3）、再開の一件ごとの結果を
    * 同じ操作に結び付けて、縮小の様子に反映する。
    */
+  // oxlint-disable-next-line eslint/max-lines-per-function -- The aggregation follows the existing per-copy notices.
   async function continueApprovals(current: ClientSettings): Promise<void> {
     // 保存を読めなくても、メモリの cancel の照合と取り消しへ進む（R5）。保存が分からないあいだ、http・confirm は
     // 進めない（承認の流れが storage_failed で止める）。
@@ -264,6 +309,15 @@
     let otherFailure: unknown;
     try {
       await clientEnv().resumeApprovals(current, (op, failure) => {
+        if (failure instanceof ClientDeferred || failure instanceof MarkUnwritable) {
+          outcomes.set(op.operationId, { op, failure });
+          outcomes.set(outcomeKey(op.client, op.shown?.narrowedAt ?? 0), { op, failure });
+          markNotes.set(op.client, {
+            text: failure instanceof ClientDeferred ? DEFERRED : MARK_LATER_UNSENT,
+            check: true,
+          });
+          return;
+        }
         const at = op.shown?.narrowedAt;
         if (
           (at !== undefined && narrowings.get(op.client)?.narrowedAt === at) ||
@@ -564,6 +618,11 @@
     error = "";
     errorFrom = undefined;
     try {
+      if (!clientLocksAvailable(current)) {
+        showLocksUnavailable();
+        await readRows(current);
+        return;
+      }
       await continueApprovals(current);
       try {
         const results = await clientEnv().resumeLogouts(current);
@@ -588,14 +647,22 @@
     void untrack(reload);
     // 結果不明の印（2.3 の 2）を、この文書で一度読んでおく（門は、押すたびにこの写しで照合する）。
     const account = untrack(() => app.account?.accountId);
-    if (account !== undefined) void readMarks(account).catch(() => {});
+    if (account !== undefined)
+      void readMarks(account).catch(() => {
+        markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
+      });
     const wake = () => {
       if (document.visibilityState === "visible") void reload();
     };
     const stop = listenAccount(["sync"], wake);
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible" && boundClient !== undefined && !busy)
+        void loadMarks(boundClient);
+    }, 1_000);
     document.addEventListener("visibilitychange", wake);
     return () => {
       stop();
+      clearInterval(timer);
       document.removeEventListener("visibilitychange", wake);
     };
   });
@@ -608,7 +675,11 @@
   // oxlint-disable-next-line eslint/max-lines-per-function -- 今の `run()` に、門と送信中の印と文の起点を足した一か所
   async function run(
     target: string,
-    action: (current: ClientSettings, fresh: () => Promise<void>) => Promise<void>,
+    basis: ClientBasis | undefined,
+    action: (
+      current: ClientSettings,
+      fresh: (retry?: PendingLogout) => Promise<void>,
+    ) => Promise<void>,
     done: string,
     logout?: string,
     narrows?: string,
@@ -616,9 +687,7 @@
     const plain = settings();
     if (plain === undefined || busy) return;
     busy = true;
-    inFlight = { client: target, seq: (sendSeq += 1) };
-    const once = onceRun(plain, target, () => staleFor(plain.accountId, target));
-    const current = once.settings;
+    inFlight = { client: target, seq: ++sendSeq };
     for (const [client, entry] of markNotes)
       if (client === target && entry.check !== true) markNotes.delete(client);
     let refused = false;
@@ -627,23 +696,22 @@
       if (!SAVED_PHASES.has(entry.phase)) narrowings.delete(client);
     for (const [operationId, entry] of earlier)
       if (!SAVED_PHASES.has(entry.phase)) earlier.delete(operationId);
-    if (narrows !== undefined) {
-      // 同じアプリの前の操作がまだ続けられるなら、操作ごとに退けて、照合と取り消しを続ける（上書きしない）。
-      setNarrowing(narrows, { phase: "narrowing" });
-    }
-    ending = logout;
     if (logout !== undefined) stopped.delete(logout);
+    ending = logout;
     clearTexts();
     try {
-      try {
-        // 門は、操作を送る直前に照合する（今の `run()` の、送る前の画面の変化はそのまま）。切断は、新しい ID を作る
-        // 分岐の中で照合する。
-        if (logout === undefined) await once.begin();
-        await action(current, once.begin);
-      } finally {
-        // 門の表から外し、完了の数を進める（この後の一覧の取得は、その数を覚える）。
-        await once.finish();
-      }
+      await withClientSection(plain, target, async (current, begin) => {
+        const fresh = (retry?: PendingLogout) =>
+          begin(
+            basis,
+            async () =>
+              (await clientEnv().listClients(current)).find((row) => row.client === target),
+            retry,
+          );
+        if (logout === undefined) await fresh();
+        if (narrows !== undefined) setNarrowing(narrows, { phase: "narrowing" });
+        await action(current, fresh);
+      });
       notice = done;
       noticeFrom = target;
       editing = undefined;
@@ -654,12 +722,18 @@
       if (cause instanceof OnceRefused) {
         refused = true;
         refuse(cause, target);
+      } else if (cause instanceof ClientDeferred) {
+        refused = true;
+        if (cause.reason === "local") markNotes.delete(target);
+        error = cause.reason === undefined ? DEFERRED : deferredText[cause.reason];
+        errorFrom = target;
       } else showFailure(cause, target, logout);
     } finally {
+      inFlight = undefined;
       // 操作のあとの再開や読み直しが失敗しても、画面の busy は必ず解く（取り消しを続ける・一覧の更新を残す）。
       // 門が送らなかったとき（切断の新しい ID の分岐）は、何も読まない（2.3 の門は一覧を取得しない）。
       try {
-        if (!refused) {
+        if (!refused && plain.active?.() !== false) {
           if (logout === undefined) await continueApprovals(plain);
           await readRows(plain);
         }
@@ -682,6 +756,10 @@
       notice = "";
       return;
     }
+    if (cause.reason === "locks-unavailable") {
+      showLocksUnavailable();
+      return;
+    }
     if (cause.reason === "pending" || cause.reason === "unreadable") {
       markNotes.set(cause.reason === "unreadable" ? ALL_MARKS : target, {
         text: ONCE_TEXT[cause.reason],
@@ -690,8 +768,13 @@
       return;
     }
     error = cause.reason === "stale" ? BASIS_STALE : ONCE_TEXT.running;
+    if (cause.reason === "stale") editing = undefined;
     errorFrom = target;
     notice = "";
+  }
+
+  function showLocksUnavailable(): void {
+    markNotes.set(ALL_MARKS, { text: ONCE_TEXT["locks-unavailable"], warning: true });
   }
 
   /**
@@ -701,23 +784,37 @@
   async function loadMarks(client: string): Promise<void> {
     const current = settings();
     if (current === undefined) return;
-    await readMarks(current.accountId).catch(() => {});
-    showMirrored(client);
+    const status = await clientGateStatus(current, client);
+    if (app.account?.accountId !== current.accountId || boundClient !== client) return;
+    const shown = markNotes.get(client);
+    if (status === "elsewhere") markNotes.set(client, { text: BUSY_TARGET, check: true });
+    else if (status === "sending" && !(errorFrom === client && error === ONCE_TEXT.running))
+      markNotes.set(client, { text: "この画面で前の操作を処理しています。" });
+    else if (status === "locks-unavailable") showLocksUnavailable();
+    else if (status === "unreadable")
+      markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
+    else if (status === "pending" && (shown === undefined || shown.text === BUSY_TARGET))
+      markNotes.set(client, { text: ONCE_TEXT.pending, check: true });
+    else if (
+      status === "ready" &&
+      (shown?.text === BUSY_TARGET || shown?.text === ONCE_TEXT.pending)
+    )
+      markNotes.delete(client);
   }
 
   /** この文書が読んだ印の写しから、そのアプリの門の文を出し直す（IndexedDB は待たない）。 */
   function showMirrored(client: string): void {
     const current = settings();
     if (current === undefined) return;
+    if (clientSectionIsLocal(current.accountId, client)) return;
     const marked = markedInMirror(current.accountId, client);
     if (marked === undefined) return;
     if (marked === "unreadable") {
       markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
       return;
     }
-    markNotes.delete(ALL_MARKS);
     // この文書で走っている (C) の印は、その操作の終わりに片付く（門の文は「まだ送っています」）。
-    const held = marked && !isRunning(targetKey(current.accountId, client));
+    const held = marked;
     const shown = markNotes.get(client);
     if (held) {
       if (shown?.check !== true) markNotes.set(client, { text: ONCE_TEXT.pending, check: true });
@@ -733,13 +830,41 @@
     if (current === undefined || busy) return;
     busy = true;
     try {
-      const result = await recheckMarks(current, client);
+      const result = await recheckClient(current, client, async () =>
+        (await readRows(current)) ? (rows.find((row) => row.client === client) ?? null) : undefined,
+      );
+      if (result.publicationFailed === true) {
+        markNotes.set(client, { text: MARK_CHECK_UNSAVED, check: true, warning: true });
+        return;
+      }
+      const basis = listedAt;
+      if (basis !== undefined && result.state !== undefined && result.competition !== undefined) {
+        const targets = new Map([...basis.targets, [client, result.state]]);
+        listedAt = {
+          ...basis,
+          targets,
+          competition: result.competition,
+        };
+        const row = rows.find((entry) => entry.client === client);
+        if (row !== undefined) rowBasis.set(row, listedAt);
+      }
       markNotes.delete(ALL_MARKS);
-      showMarks(current, client, result.settled, result.pending);
+      showMarks(client, result.settled, result.pending, result.competition !== undefined);
+      if (result.chooseBlockAgain === true && result.pending.length === 0)
+        markNotes.set(client, {
+          text: "権限の記録は確認できました。接続の状態を一覧で確かめて、必要な操作をもう一度選んでください。",
+        });
     } catch (cause) {
-      if (cause instanceof MarksUnreadable)
+      if (cause instanceof OnceRefused && cause.reason === "locks-unavailable")
+        showLocksUnavailable();
+      else if (cause instanceof MarksUnreadable)
         markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
-      else markNotes.set(client, { text: describeError(cause), check: true, warning: true });
+      else
+        markNotes.set(client, {
+          text: cause instanceof ClientDeferred ? DEFERRED : describeError(cause),
+          check: true,
+          warning: true,
+        });
     } finally {
       busy = false;
     }
@@ -752,23 +877,20 @@
     busy = true;
     inFlight = { client, seq: (sendSeq += 1) };
     try {
-      const after = await resendMark(current, view);
-      bumpCompletion(targetKey(current.accountId, client));
-      // 送り直しで決まった（着いた・着かなかった）なら、その文を一回。印を外せず保存に残ったら、文に「確かめる」を
-      // 添える（印は残る。「確かめる」でやり直す。t319 の F2）。決まらなければ、検証済みのログで決め直す。
-      if (after !== undefined && !after.view.open) {
-        showMarks(current, client, [after.view.outcome], []);
-        if (after.kept)
-          markNotes.set(client, {
-            text: MARK_OUTCOME_TEXT[after.view.outcome],
-            check: true,
-          });
+      const after = await resumeClientMark(current, view);
+      if (after === null) {
+        busy = false;
+        await recheck(client);
       } else {
-        const result = await recheckMarks(current, client);
-        showMarks(current, client, result.settled, result.pending);
+        markNotes.set(client, {
+          text: MARK_OUTCOME_TEXT[after.outcome],
+          ...(after.kept ? { check: true as const } : {}),
+        });
       }
     } catch (cause) {
-      if (cause instanceof MarkUnwritable)
+      if (cause instanceof OnceRefused && cause.reason === "locks-unavailable")
+        showLocksUnavailable();
+      else if (cause instanceof MarkUnwritable)
         markNotes.set(client, { text: MARK_LATER_UNSENT, check: true, warning: true });
       else if (cause instanceof MarksUnreadable)
         markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
@@ -780,18 +902,19 @@
   }
 
   function showMarks(
-    current: ClientSettings,
     client: string,
     settled: readonly MarkOutcome[],
     pending: readonly MarkView[],
+    competing = false,
   ): void {
-    if (settled.length > 0) bumpCompletion(targetKey(current.accountId, client));
     if (pending.length > 0) {
       const resend = pending.find((view) => view.resend !== undefined);
       markNotes.set(client, {
-        text: ONCE_TEXT.pending,
+        text: competing
+          ? "前の切断の結果はまだ確かめられていません。更新した一覧から操作を選び直せます。"
+          : ONCE_TEXT.pending,
         check: true,
-        ...(resend === undefined ? {} : { resend }),
+        ...(resend === undefined || competing ? {} : { resend }),
       });
       return;
     }
@@ -874,6 +997,7 @@
   const restrict = (row: ClientRow, effect: "block" | "revoke", done: string) =>
     run(
       row.client,
+      rowBasis.get(row),
       (current) =>
         clientEnv().restrictClient(current, row.client, effect, row.session?.generation ?? 0),
       shared ? done : `${done}${LEGACY_IN_FLIGHT}`,
@@ -883,6 +1007,7 @@
   const logout = (row: ClientRow) =>
     run(
       row.client,
+      rowBasis.get(row),
       (current, fresh) => clientEnv().logoutClient(current, row, fresh),
       "ログアウトしました。",
       row.client,
@@ -909,6 +1034,7 @@
       reduces(shown.permissionsV2 ?? shown.permissions ?? { methods: [], kinds: [] }, permissions);
     void run(
       target.client,
+      target.listed,
       async (current) => {
         if (target.kind === "reauthorize" && shown !== undefined)
           narrowed(target.client, await clientEnv().saveGrant(current, shown, permissions));
@@ -934,6 +1060,7 @@
   function revokeWholeRange(row: ClientRow, range: RangeSummary): void {
     void run(
       row.client,
+      rowBasis.get(row),
       async (current) => narrowed(row.client, await clientEnv().revokeRange(current, row, range)),
       `旧版の範囲 kind ${range.from}-${range.to} を取り消しました。`,
       undefined,
@@ -947,18 +1074,32 @@
    */
   async function resumeReapproval(client: string): Promise<void> {
     const current = settings();
-    if (current === undefined || busy) return;
+    if (current === undefined) return;
+    if (busy) {
+      queuedResume = client;
+      return;
+    }
     busy = true;
     inFlight = { client, seq: (sendSeq += 1) };
     clearTexts();
     try {
       await continueApprovals(current);
       await readRows(current);
+    } catch (cause) {
+      if (!(cause instanceof ClientDeferred)) throw cause;
+      markNotes.set(client, { text: DEFERRED, check: true });
     } finally {
       busy = false;
       inFlight = undefined;
     }
   }
+
+  $effect(() => {
+    if (busy || queuedResume === undefined) return;
+    const client = queuedResume;
+    queuedResume = undefined;
+    void untrack(() => resumeReapproval(client));
+  });
 
   /**
    * 後続を、この端末のログで確かめられないまま残った provisional の写しを、利用者の明示の操作で片付ける（PR-3）。
@@ -999,6 +1140,7 @@
     const chosen = template;
     void run(
       target.client,
+      target.listed,
       async (current) => {
         await clientEnv().unblockClient(current, target.client, expandTemplate(chosen, null), {
           generation: target.generation,
@@ -1012,6 +1154,7 @@
   function setKind(row: ClientRow, kind: number, on: boolean): void {
     void run(
       row.client,
+      rowBasis.get(row),
       (current) => clientEnv().setSignKind(current, row, kind, on),
       on
         ? `「${kindName(kind)}」を確認なしで署名するようにしました。`
@@ -1022,6 +1165,7 @@
   function revokeGrant(row: ClientRow, grant: CryptoGrant): void {
     void run(
       row.client,
+      rowBasis.get(row),
       (current) =>
         clientEnv().revokeScope(current, row.client, { method: grant.method, peer: grant.peer }),
       `「${grant.title}」の許可を取り消しました。次に頼まれたときに、また確認します。`,
@@ -1141,6 +1285,7 @@
       kind: "unblock",
       generation: row.session?.generation ?? 0,
       basis: row.startBasis,
+      listed: rowBasis.get(row),
     };
   }
 
@@ -1150,6 +1295,7 @@
       kind: "reauthorize",
       generation: row.session?.generation ?? 0,
       basis: row.startBasis,
+      listed: rowBasis.get(row),
       row: $state.snapshot(row),
     };
   }
@@ -1163,6 +1309,8 @@
   /** 切断の確かめ（2.7）。窓を開いた時点の行の写しを渡す（更新で新しい接続に変わっていても、その接続は切らない）。 */
   function askLogout(row: ClientRow): void {
     const shown = $state.snapshot(row);
+    const basis = rowBasis.get(row);
+    if (basis !== undefined) rowBasis.set(shown, basis);
     sheets.ask(
       clientQuestions.logout(shown),
       () => currentStage(shown.client),
@@ -1173,6 +1321,8 @@
   /** ブロックの確かめ（2.7・8 章の 2）。 */
   function askBlock(row: ClientRow): void {
     const shown = $state.snapshot(row);
+    const basis = rowBasis.get(row);
+    if (basis !== undefined) rowBasis.set(shown, basis);
     sheets.ask(
       clientQuestions.block(shown, shared),
       () => currentStage(shown.client),
@@ -1202,6 +1352,7 @@
       あなたの署名を使えるアプリ（Nostr
       クライアント）です。名前やサイトはアプリの申告で、確かめられていません。
     </p>
+    <p class="lead">{MIXED_VERSION}</p>
     <!-- 一覧の上（docs/ui-s6-plan.md 1.4）: 全体の文と、シートを開いていないアプリの操作の通知（短い鍵つき）。 -->
     {#if error && placeOf(errorFrom, boundClient) === "list"}
       <p class="error" role="alert">{prefixed(errorFrom, error)}</p>
@@ -1212,7 +1363,7 @@
           place="list"
           {client}
           {entry}
-          {busy}
+          busy={busy && inFlight !== undefined}
           {shared}
           {listFailed}
           onresume={resumeReapproval}
@@ -1229,7 +1380,7 @@
           {entry}
           single={entry.narrowedAt === undefined}
           testid="earlier-narrowing"
-          {busy}
+          busy={busy && inFlight !== undefined}
           {shared}
           {listFailed}
           onresume={resumeReapproval}
@@ -1243,7 +1394,9 @@
       {/if}
     {/each}
     {#each markNotes as [client, note] (client)}
-      {#if client !== ALL_MARKS && placeOf(client, boundClient) === "list"}
+      {#if client === ALL_MARKS && boundClient === undefined && note.text === ONCE_TEXT["locks-unavailable"]}
+        {@render markNote(client, note, false)}
+      {:else if client !== ALL_MARKS && placeOf(client, boundClient) === "list"}
         {@render markNote(client, note, true)}
       {/if}
     {/each}
@@ -1402,12 +1555,12 @@
     <p class={note.warning === true || note.check === true ? "warning" : "notice"} role="status">
       {listed && client !== ALL_MARKS ? `${noticeKey(client)} ${note.text}` : note.text}
     </p>
-    {#if note.check === true}
+    {#if note.check === true && markNotes.get(ALL_MARKS)?.text !== ONCE_TEXT["locks-unavailable"]}
       {@const view = note.resend}
       <div class="actions">
         {#if view !== undefined}
           <button type="button" disabled={busy} onclick={() => void resendPrevious(client, view)}>
-            前の操作を続ける
+            {view.cancelOnly === true ? "取り消しを続ける" : "前の操作を続ける"}
           </button>
         {/if}
         <button
@@ -1483,7 +1636,7 @@
             {entry}
             single={entry.narrowedAt === undefined}
             testid="earlier-narrowing"
-            {busy}
+            busy={busy && inFlight !== undefined}
             {shared}
             {listFailed}
             onresume={resumeReapproval}
@@ -1497,7 +1650,7 @@
           place="sheet"
           client={row.client}
           entry={narrowings.get(row.client)}
-          {busy}
+          busy={busy && inFlight !== undefined}
           {shared}
           {listFailed}
           onresume={resumeReapproval}

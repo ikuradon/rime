@@ -1,15 +1,8 @@
 /* oxlint-disable eslint/max-lines, eslint/max-classes-per-file, eslint/max-lines-per-function -- 2.3 の 1（文書の単位の表）と 2（結果不明の印）と、その失敗の型を一か所で持つ */
 /**
- * 接続アプリの権限の、新しい操作（(C)）の一回性（docs/ui-s6-plan.md 2.3 の 1・2、UI-S6b）。
- *
- * 1. **同じ文書の中の表**: 走っている (C) と、対象（アカウントと完全なクライアント鍵）ごとの完了の数を、この文書の
- *    モジュールの `Map` に持つ。ページの部品を作り直しても（同じ文書の中でルートを移って戻っても）残る。
- * 2. **結果不明の印**（IndexedDB）: (C) の `action` に渡す `ClientSettings.log` を包み、`restrict` の追記の前後に、
- *    試み（送った位置 H と、観測した応答）を書く。応答の無い試みが残る対象には、(C) を送らない（「確かめる」で、検証
- *    済みのログから試みの状態を決め直す）。秘密は入れない（効果と operationId と H だけ）。
- *
- * 流れの本体（`clients.ts`・`client-*.ts`）は変えない。ここは `log` を包むだけで、同じ ID の再開（(A)）には使わない。
- * 別のタブ・文書の終わり・再開との交差は、この部品では防がない（計画 12 章の別の項目）。
+ * 接続アプリの試みの保存と照合（docs/send-once.md §2.2・§3）。`client-send-gate.ts` が、文書をまたぐ対象ごとの鍵の
+ * 下で、新規操作と同じ ID の再開に使う。印には効果、operationId、試みの H と観測した応答を記録する。
+ * UI-S6b の文書内の表と照合入口は、その段階の試験から使う。
  */
 import type { SyncHead } from "@rime/api-types";
 import type {
@@ -19,9 +12,13 @@ import type {
   PermissionSnapshot,
 } from "../sync/index.ts";
 import { clientMarkStore } from "../storage/index.ts";
-import { sameDecision, snapshotOf, type ClientSettings } from "./client-settings.ts";
+import { snapshotOf, type ClientSettings } from "./client-settings.ts";
+import type { PendingLogout } from "./client-logout.ts";
 
-type Restrict = Extract<LogDecision, { kind: "restrict" }>;
+export type SettingsDecision = Extract<
+  LogDecision,
+  { kind: "restrict" | "approve_session" | "confirm_session" | "cancel_session" }
+>;
 
 // ───── 1. 同じ文書の中の表 ─────
 
@@ -78,6 +75,9 @@ export interface MarkAttempt {
   seq: number;
   hash: string;
   reply?: AttemptReply;
+  section?: string;
+  /** §3.1 の試みはこの H から載せ替えない。 */
+  fixed?: true;
 }
 
 export interface ClientMark {
@@ -85,8 +85,10 @@ export interface ClientMark {
   accountId: string;
   client: string;
   operationId: string;
-  decision: Restrict;
+  decision: SettingsDecision;
   attempts: MarkAttempt[];
+  logout?: PendingLogout;
+  provisional?: { originSeq: number; record: Extract<LogDecision, { kind: "approve_session" }> };
 }
 
 /** 試みの状態（2.3 の 2 の表）。 */
@@ -112,6 +114,8 @@ export interface MarkView {
   outcome: MarkOutcome;
   /** 「前の操作を続ける」: 検証済みの head が、応答の無い試みの H のまま。 */
   resend?: PermissionSnapshot;
+  /** 未解決の仮記録の R1 の取り消し専用。 */
+  cancelOnly?: true;
 }
 
 /** IndexedDB を開けない・読めない。 */
@@ -138,18 +142,75 @@ export interface MarkStore {
   all(accountId: string): Promise<ClientMark[]>;
   put(mark: ClientMark): Promise<void>;
   remove(key: string): Promise<void>;
+  beforePublish?(removed: readonly string[]): Promise<void>;
+}
+
+/** A committed outcome applies only to the exact stored attempt it observed. */
+interface PublishedMark {
+  key: string;
+  previous: string;
+  replacement?: ClientMark;
+}
+
+export interface MarkPublication {
+  key: string;
+  published?: PublishedMark[];
+}
+
+function hasKey(row: unknown): row is { key: string } {
+  return typeof row === "object" && row !== null && "key" in row && typeof row.key === "string";
+}
+
+function publication(row: unknown): readonly PublishedMark[] {
+  if (!hasKey(row) || !("published" in row) || !Array.isArray(row.published)) return [];
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Validate the outcome before applying it to the corresponding row.
+  return (row.published as unknown[]).filter(
+    (entry): entry is PublishedMark =>
+      hasKey(entry) && "previous" in entry && typeof entry.previous === "string",
+  );
+}
+
+function isClientMark(row: unknown, accountId: string): row is ClientMark {
+  return (
+    hasKey(row) &&
+    "accountId" in row &&
+    row.accountId === accountId &&
+    "client" in row &&
+    typeof row.client === "string" &&
+    "attempts" in row &&
+    Array.isArray(row.attempts)
+  );
+}
+
+export function effectiveClientMarks(rows: readonly unknown[], accountId: string): ClientMark[] {
+  const current = new Map(
+    rows.filter((row) => isClientMark(row, accountId)).map((mark) => [mark.key, mark]),
+  );
+  for (const row of rows) {
+    if (!hasKey(row) || !row.key.startsWith(`client:${accountId}:`)) continue;
+    for (const outcome of publication(row)) {
+      const mark = current.get(outcome.key);
+      if (
+        mark === undefined ||
+        row.key !== `client:${accountId}:${mark.client}` ||
+        JSON.stringify(mark) !== outcome.previous
+      )
+        continue;
+      if (outcome.replacement === undefined) current.delete(mark.key);
+      else if (
+        isClientMark(outcome.replacement, accountId) &&
+        outcome.replacement.client === mark.client &&
+        outcome.replacement.key === mark.key
+      )
+        current.set(mark.key, outcome.replacement);
+    }
+  }
+  return [...current.values()];
 }
 
 /** 本物の保存先（IndexedDB の別のデータベース。秘密は入れない。`lib/storage/client-marks.ts`）。 */
 export const indexedDbMarks: MarkStore = {
-  all: async (accountId) =>
-    (await clientMarkStore.all()).filter(
-      (row): row is ClientMark =>
-        typeof row === "object" &&
-        row !== null &&
-        (row as Partial<ClientMark>).accountId === accountId &&
-        Array.isArray((row as Partial<ClientMark>).attempts),
-    ),
+  all: async (accountId) => effectiveClientMarks(await clientMarkStore.all(), accountId),
   put: (mark) => clientMarkStore.put(structuredClone(mark)),
   remove: (key) => clientMarkStore.remove(key),
 };
@@ -184,6 +245,56 @@ const marks = {
   },
 };
 
+export const saveClientMark = (mark: ClientMark): Promise<void> => marks.put(mark);
+
+export async function publishClientMarks(
+  accountId: string,
+  row: MarkPublication,
+  removed: readonly ClientMark[],
+  observed: readonly PublishedMark[],
+  isActive?: () => boolean,
+): Promise<void> {
+  await store.beforePublish?.(removed.map((mark) => mark.key));
+  const source = await clientMarkStore.all();
+  const raw = new Map(
+    source.filter((entry) => isClientMark(entry, accountId)).map((mark) => [mark.key, mark]),
+  );
+  const visible = new Map(effectiveClientMarks(source, accountId).map((mark) => [mark.key, mark]));
+  const active = publication(source.find((entry) => hasKey(entry) && entry.key === row.key)).filter(
+    (entry) => JSON.stringify(raw.get(entry.key)) === entry.previous,
+  );
+  const published = new Map(active.map((entry) => [entry.key, entry]));
+  const results = [
+    ...removed.map((mark) => ({ key: mark.key, previous: JSON.stringify(mark) })),
+    ...observed,
+  ];
+  for (const entry of results) {
+    // An older document may write while the new document holds the outer lock.
+    if (entry.previous !== JSON.stringify(visible.get(entry.key))) throw new MarksUnreadable();
+    published.set(entry.key, { ...entry, previous: JSON.stringify(raw.get(entry.key)) });
+  }
+  // One typed put publishes the generation, section marker and all observed outcomes together.
+  const commit = { ...row, published: [...published.values()] };
+  if (isActive?.() === false) throw new MarksUnreadable();
+  await clientMarkStore.put(commit);
+  if (isActive?.() === false) return;
+  // An older document can still rewrite a legacy raw mark. Mask only the observed version.
+  await Promise.all(
+    results.map(async ({ key, replacement }: PublishedMark) => {
+      if (raw.get(key)?.attempts.every((entry) => entry.section !== undefined) !== true) return;
+      await (
+        replacement === undefined ? clientMarkStore.remove(key) : clientMarkStore.put(replacement)
+      ).catch(() => {});
+    }),
+  );
+  const known = mirror.get(accountId);
+  if (known instanceof Map) {
+    for (const mark of removed) known.delete(mark.key);
+    for (const { replacement } of observed)
+      if (replacement !== undefined) known.set(replacement.key, structuredClone(replacement));
+  }
+}
+
 /** そのアカウントの印をすべて読み直す（写しも更新する）。読めなければ `MarksUnreadable`。 */
 export async function readMarks(accountId: string): Promise<ClientMark[]> {
   try {
@@ -214,23 +325,37 @@ export function markedInMirror(
   return [...known.values()].some((mark) => mark.client === client);
 }
 
-function markKey(accountId: string, client: string, operationId: string): string {
+export function markKey(accountId: string, client: string, operationId: string): string {
   return `${accountId}:${client}:${operationId}`;
 }
 
 /** 応答から、その試みの観測を決める（応答が無い・読めない `unavailable` は `none`）。 */
-export function classifyReply(reply: AppendResult, decision: Restrict): AttemptReply | "none" {
+/** ログの試みの照合では、同じタグに加えて記録の全内容を比較する。 */
+export function sameMarkedDecision(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (typeof left !== "object" || typeof right !== "object" || left === null || right === null)
+    return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  const a = Object.entries(left).filter(([, value]) => value !== undefined);
+  const b = new Map(Object.entries(right).filter(([, value]) => value !== undefined));
+  return a.length === b.size && a.every(([key, value]) => sameMarkedDecision(value, b.get(key)));
+}
+
+export function classifyReply(
+  reply: AppendResult,
+  decision: SettingsDecision,
+): AttemptReply | "none" {
   if (reply.result === "unavailable") return "none";
   if (reply.result === "appended") return "landed";
   if (reply.result !== "tag_taken") return "refused";
   if (reply.collision.kind !== "record") return "collided";
-  return sameDecision(reply.collision, decision) ? "landed" : "refused";
+  return sameMarkedDecision(reply.collision.record, decision) ? "landed" : "refused";
 }
 
 /** 試みの状態（`snapshot` が null ならログを読めない。undefined なら保存した応答だけで決める）。 */
 export function attemptState(
   attempt: MarkAttempt,
-  decision: Restrict,
+  decision: SettingsDecision,
   snapshot?: PermissionSnapshot | null,
 ): AttemptState {
   if (attempt.reply === "landed") return "landed";
@@ -244,9 +369,7 @@ export function attemptState(
   const sent: SyncHead = { seq: attempt.seq, hash: attempt.hash };
   const next = snapshot.successorOf?.(sent);
   if (next?.kind === "record")
-    return sameDecision({ kind: "record", record: next.record, matchedTags: [] }, decision)
-      ? "landed"
-      : "not_landed";
+    return sameMarkedDecision(next.record, decision) ? "landed" : "not_landed";
   return "gone";
 }
 
@@ -262,8 +385,12 @@ export function outcomeOf(states: readonly AttemptState[]): MarkOutcome {
  * 再開。5.2.1 の 1）。その試みは印に書かないので、印の試みがどれも着かなかったと分かっても、操作が記録されなかった
  * とは言えない（t319 の F1）。
  */
-function continuedOutsideMarks(decision: Restrict): boolean {
-  return decision.effect.kind === "logout";
+function continuedOutsideMarks(mark: ClientMark): boolean {
+  return (
+    mark.decision.kind === "restrict" &&
+    mark.decision.effect.kind === "logout" &&
+    (mark.logout === undefined || mark.attempts.some((attempt) => attempt.section === undefined))
+  );
 }
 
 /** 印を、保存した応答と（あれば）検証済みのログで評価する。 */
@@ -272,8 +399,7 @@ export function viewMark(mark: ClientMark, snapshot?: PermissionSnapshot | null)
   const observed = outcomeOf(states);
   // 印が覆わない同じ ID の試みを否定できない操作は、「記録なし」を言わず「結果不明」にとどめる。「記録済み」は、検証済みの
   // 同じ記録（応答か H の厳密な後続）を確かめたときだけ。
-  const outcome =
-    observed === "not_recorded" && continuedOutsideMarks(mark.decision) ? "unknown" : observed;
+  const outcome = observed === "not_recorded" && continuedOutsideMarks(mark) ? "unknown" : observed;
   // 一つの試みが着いたら、同じ operationId のほかの試みは二つ目の記録にならない（同じ記録の tag_taken）。
   const open =
     outcome !== "recorded" &&
@@ -471,7 +597,7 @@ export interface ResendResult {
 // ───── 門（1 と 2 をまとめて、(C) を始める前に照合する） ─────
 
 /** (C) を送らなかった理由。`running`: この文書で同じ対象の (C) が走っている。`pending`: 結果不明の印がある。 */
-export type OnceRefusal = "running" | "pending" | "unreadable" | "stale";
+export type OnceRefusal = "running" | "pending" | "unreadable" | "stale" | "locks-unavailable";
 
 /** 門が (C) を送らなかった（何も送っていない。一覧の取得も足さない）。 */
 export class OnceRefused extends Error {
@@ -536,9 +662,4 @@ export function onceRun(settings: ClientSettings, client: string, stale: () => b
       }
     },
   };
-}
-
-/** 印を外した・前の操作を続けたなど、表の外で記録が変わり得たとき、完了の数を進める（一覧を読み直してから送る）。 */
-export function bumpCompletion(key: string): void {
-  completed.set(key, completions(key) + 1);
 }

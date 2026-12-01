@@ -1,9 +1,10 @@
-// oxlint-disable eslint/max-lines, eslint/max-classes-per-file -- 承認の共通の流れ（作る・送る・確定・取り消し・旧い写しの引き継ぎ）を、同じ規則の隣に置く
-import type { ClientSession } from "@rime/api-types";
+// oxlint-disable eslint/max-lines, eslint/max-classes-per-file, import/max-dependencies -- 承認の共通の流れと再開入口を同じ規則の隣に置く
+import type { ClientSession, SyncHead } from "@rime/api-types";
 import { ApiFailure, opId } from "../api/index.ts";
 import type { Permissions } from "../policy/index.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/index.ts";
 import type { PermissionsV2 } from "../sync/types.ts";
+import { MarkUnwritable, type ClientMark } from "./client-once.ts";
 import {
   COPY_VERSION,
   hasNewer,
@@ -35,7 +36,9 @@ import {
 import {
   append,
   AppendUnknown,
+  ClientDeferred,
   PermissionLogStopped,
+  resumeClient,
   sameDecision,
   snapshotOf,
   type ClientSettings,
@@ -218,6 +221,7 @@ function staleRemains(settings: ClientSettings, op: PendingApproval): boolean {
 /**
  * http の段階（R2・R3・R4）。端末の鍵が違う・期限切れなら送らずに cancel へ。ログで X が未解決のときだけ送る。
  */
+// oxlint-disable-next-line eslint/max-lines-per-function -- Keep the R5 guards and retry classification together.
 async function sendStart(settings: ClientSettings, op: PendingApproval): Promise<Started> {
   if (!sameDevice(settings, op) || !mayStart(op.startBy, settings.api.now())) {
     await snapshotOf(settings.log, true);
@@ -240,6 +244,7 @@ async function sendStart(settings: ClientSettings, op: PendingApproval): Promise
       (op.shown !== undefined && !unchangedSince(snapshot, op.client, op.shown))
     )
       throw new ConfirmChanged();
+    await settings.section?.beforeSession(op.client);
   });
   let last: unknown;
   /* oxlint-disable eslint/no-await-in-loop */
@@ -259,8 +264,12 @@ async function sendStart(settings: ClientSettings, op: PendingApproval): Promise
       if (error instanceof ConfirmChanged) return { cancel: "changed" };
       if (error instanceof StartExpired) return { cancel: "expired" };
       if (error instanceof ApiFailure && error.code === "conflict") return { cancel: "conflict" };
-      if (!(error instanceof ApiFailure) || !UNKNOWN_OUTCOME.has(error.code)) throw error;
-      last = error;
+      const failure =
+        error instanceof DOMException && error.name === "TimeoutError"
+          ? new ApiFailure("network")
+          : error;
+      if (!(failure instanceof ApiFailure) || !UNKNOWN_OUTCOME.has(failure.code)) throw failure;
+      last = failure;
     }
   }
   /* oxlint-enable eslint/no-await-in-loop */
@@ -295,6 +304,7 @@ async function confirmStage(settings: ClientSettings, start: PendingApproval): P
  * 「止まった」。解決していれば書かず、R1(b) と確定の判定で決める（別のタブが確定していたら、止まったと言わない）。
  * どれも確かめられなければ `CancelPending`（写しは cancel のまま。保存が無ければ書き戻す）。
  */
+// oxlint-disable-next-line eslint/max-lines-per-function -- Preserve the same R1 evidence and the unfinished cancellation.
 async function cancelStage(
   settings: ClientSettings,
   start: PendingApproval,
@@ -324,13 +334,18 @@ async function cancelStage(
     }
     // 旧い写しなどで P の由来が無ければ、X の未解決の仮記録の位置を使う（取り消しは X の識別子だけで当たる）。
     op = withLoggedOrigin(op, provisional);
-    const reply = await settings.log.appendDecision(snapshot, decision);
+    const retainCopy = (cause: unknown): never => {
+      if (cause instanceof MarkUnwritable || cause instanceof ClientDeferred)
+        throw pendingCancel(cause);
+      throw cause;
+    };
+    const reply = await settings.log.appendDecision(snapshot, decision).catch(retainCopy);
     // R1(a) は、この写しの条件つきの追記の確定（log が H + 1 を読み直して同じ内容と確かめた appended）か、結果の
     // 分からなかった追記を同じ H に送り直して受けた、H + 1 の同じ内容の tag_taken。初回の tag_taken は、別の写しの
     // 取り消しかもしれないので、読み直して (b) で判定する。
     const settled =
       reply.result === "unavailable"
-        ? await resendCancel(settings, snapshot, decision)
+        ? await resendCancel(settings, snapshot, decision).catch(retainCopy)
         : reply.result === "appended";
     if (settled === true) {
       removeCopy(settings, op.operationId);
@@ -526,7 +541,8 @@ async function advance(
   let op = currentOf(memory, stored);
   if (
     op.accountId !== settings.accountId ||
-    (op.signerKey ?? settings.signerKey) !== settings.signerKey
+    (op.signerKey ?? settings.signerKey) !== settings.signerKey ||
+    (settings.section !== undefined && op.client !== settings.section.client)
   )
     throw new ApiFailure("forbidden");
   let row: ClientSession | undefined;
@@ -677,14 +693,25 @@ async function migrateLegacy(settings: ClientSettings): Promise<PendingApproval[
       migrated: "legacy",
       ...(copy.stage === "http" ? { cancelReason: "expired" as const } : {}),
     };
-    const next = await withApprovalLock(settings, copy.client, async () => {
-      if (readCopy(settings, copy.operationId) !== undefined) return null;
-      let migrated = base;
-      const snapshot = await snapshotOf(settings.log, true);
-      if (base.stage === "confirm") migrated = verifiedFromLog(snapshot, base) ?? base;
-      if (writeCopy(settings, migrated) === "saved") removeLegacy(settings, key);
-      return migrated;
-    }).catch(() => null);
+    const next = await resumeClient(settings, copy.client, (current) =>
+      withApprovalLock(current, copy.client, async () => {
+        if (readCopy(current, copy.operationId) !== undefined) return null;
+        if (
+          !legacyCopies(current).some(
+            (entry) =>
+              entry.key === key &&
+              entry.copy.operationId === copy.operationId &&
+              entry.copy.client === copy.client,
+          )
+        )
+          return null;
+        let migrated = base;
+        const snapshot = await snapshotOf(current.log, true);
+        if (base.stage === "confirm") migrated = verifiedFromLog(snapshot, base) ?? base;
+        if (writeCopy(current, migrated) === "saved") removeLegacy(current, key);
+        return migrated;
+      }),
+    ).catch(() => null);
     if (next !== null) moved.push(next);
   }
   /* oxlint-enable eslint/no-await-in-loop */
@@ -708,10 +735,26 @@ export async function resumeApprovals(
   /* oxlint-disable eslint/no-await-in-loop */
   for (const pending of queue.values()) {
     try {
-      await withApprovalLock(settings, pending.client, () => advance(settings, pending));
+      const resumed = await resumeClient(settings, pending.client, (current) =>
+        withApprovalLock(current, pending.client, async () => {
+          if (
+            current.section !== undefined &&
+            !moved.includes(pending) &&
+            storedCopy(current, pending.operationId) === undefined
+          )
+            return false;
+          await advance(current, pending);
+          return true;
+        }),
+      );
+      if (!resumed) continue;
       done += 1;
       settled?.(pending);
     } catch (error) {
+      if (error instanceof ClientDeferred) {
+        settled?.(pending, error);
+        continue;
+      }
       first ??= error instanceof Error ? error : new ApiFailure("unavailable");
       settled?.(pending, error);
     }
@@ -731,15 +774,20 @@ export function discardUnverifiable(
   settings: ClientSettings,
   memory: PendingApproval,
 ): Promise<boolean> {
-  return withApprovalLock(settings, memory.client, async () => {
-    const stored = storedCopy(settings, memory.operationId);
-    if (stored === "unreadable") return false;
-    const op = pickCopy(memory, stored);
-    if (op.stage !== "provisional") return false;
-    const snapshot = await snapshotOf(settings.log).catch(() => null);
-    if (snapshot === null || !pastSentHead(snapshot, op)) return false;
-    return removeCopy(settings, op.operationId);
-  }).catch(() => false);
+  return resumeClient(settings, memory.client, (current) =>
+    withApprovalLock(current, memory.client, async () => {
+      const stored = storedCopy(current, memory.operationId);
+      if (stored === "unreadable") return false;
+      const op = pickCopy(memory, stored);
+      if (op.stage !== "provisional") return false;
+      const snapshot = await snapshotOf(current.log).catch(() => null);
+      if (snapshot === null || !pastSentHead(snapshot, op)) return false;
+      return removeCopy(current, op.operationId);
+    }),
+  ).catch((cause: unknown) => {
+    if (cause instanceof ClientDeferred) throw cause;
+    return false;
+  });
 }
 
 /** 手元の一件（保存が書けなかったメモリの写しなど）を、Web Lock の下で進める（取り消しを続ける）。 */
@@ -747,5 +795,48 @@ export function continueApproval(
   settings: ClientSettings,
   op: PendingApproval,
 ): Promise<ClientSession | undefined> {
-  return withApprovalLock(settings, op.client, () => advance(settings, op));
+  return resumeClient(settings, op.client, (current) =>
+    withApprovalLock(current, op.client, () => advance(current, op)),
+  );
+}
+
+/** 証明した未解決の仮記録を、写しの復元や接続開始をせずに取り消す。 */
+export function cancelMarkedApproval(
+  settings: ClientSettings,
+  client: string,
+  head: SyncHead,
+  origin: NonNullable<ClientMark["provisional"]>,
+): Promise<void> {
+  return resumeClient(settings, client, (current) =>
+    withApprovalLock(current, client, async () => {
+      const snapshot = await snapshotOf(current.log, true);
+      const { record, originSeq } = origin;
+      const pending = snapshot.pending.get(record.operationId);
+      const copy: PendingApproval = {
+        v: COPY_VERSION,
+        operationId: record.operationId,
+        accountId: current.accountId,
+        client,
+        expectedGeneration: record.expectedGeneration,
+        permissions:
+          "permissionsV2" in record.effect
+            ? record.effect.permissionsV2
+            : record.effect.permissions,
+        kind: record.effect.kind,
+        provisionalSeq: originSeq,
+        provisionalFrom: "log",
+        stage: "cancel",
+      };
+      if (
+        record.client !== client ||
+        pending?.originSeq !== originSeq ||
+        !sameProvisional(pending.record, copy) ||
+        snapshot.head.seq !== head.seq ||
+        snapshot.head.hash !== head.hash
+      )
+        throw new ClientDeferred();
+      if (current.section !== undefined) current.section.fixedHead = head;
+      await cancelStage(current, copy, false);
+    }),
+  );
 }

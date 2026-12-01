@@ -73,6 +73,33 @@ test("M1: 世代と印が同じ一覧更新は、照合中も idle のままで�
   expect(subject.revision).toBe(revision);
 });
 
+test("L122: 一覧差し替え後のバックグラウンド照合が失敗したら unchecked にする", async () => {
+  const storage = memoryStorage();
+  storage.setItem(DONE, JSON.stringify({ v: 1, id: "before", at: 1 }));
+  const initial = {};
+  let list = $state.raw<object>(initial);
+  const pending = Promise.withResolvers<false>();
+  const reconcile = vi
+    .fn<() => Promise<object | false>>(() => pending.promise)
+    .mockResolvedValueOnce(initial);
+  const subject = gate({ locks: fakeLocks(), storage, list: () => list, reconcile });
+  await vi.waitFor(() => {
+    expect(subject.state).toBe("idle");
+  });
+
+  flushSync(() => {
+    list = {};
+  });
+  await vi.waitFor(() => {
+    expect(reconcile).toHaveBeenCalledTimes(2);
+  });
+  expect(subject.state).toBe("idle");
+  pending.resolve(false);
+  await vi.waitFor(() => {
+    expect(subject.state).toBe("unchecked");
+  });
+});
+
 test("L1: 別文書の読み取り中にも、照合前後の共有読み取りができる", async () => {
   const storage = memoryStorage();
   storage.setItem(DONE, JSON.stringify({ v: 1, id: "before", at: 1 }));

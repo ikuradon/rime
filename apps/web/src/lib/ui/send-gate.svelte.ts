@@ -312,7 +312,7 @@ export class SendGate {
       list === undefined ||
       (list === true && this.#options.list !== undefined)
     ) {
-      if (!background) this.state = "unchecked";
+      this.state = "unchecked";
       return;
     }
     const evidence = list === true || this.#options.list === undefined ? undefined : list;

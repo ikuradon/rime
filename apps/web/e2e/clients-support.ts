@@ -205,10 +205,26 @@ export function markCount(page: Page): Promise<number> {
         });
         open.addEventListener("success", () => {
           const db = open.result;
-          const count = db.transaction("marks").objectStore("marks").count();
+          const count = db.transaction("marks").objectStore("marks").getAll();
           count.addEventListener("success", () => {
             db.close();
-            resolve(count.result);
+            const rows = count.result as {
+              key: string;
+              attempts?: unknown;
+              published?: { key: string; previous: string; replacement?: unknown }[];
+            }[];
+            const deleted = rows.flatMap((row) =>
+              (row.published ?? []).filter((entry) => entry.replacement === undefined),
+            );
+            resolve(
+              rows.filter(
+                (row) =>
+                  Array.isArray(row.attempts) &&
+                  !deleted.some(
+                    (entry) => entry.key === row.key && entry.previous === JSON.stringify(row),
+                  ),
+              ).length,
+            );
           });
           count.addEventListener("error", () => {
             db.close();
