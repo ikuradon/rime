@@ -8,8 +8,9 @@
  * `hold: true` で試験が `globalThis.rimeUiHarness.finishBoot()` を呼ぶまで待たせる。設定が無ければ今のまま
  * `app.init()` を呼ぶ（S1 の試しのページの試験と同じ）。
  *
- * 作り物のアカウントは版 1（`protocol: 1`）で、承認の見張り（版 2 だけ）は動かない。API はどれも失敗を返す。
+ * 作り物のアカウントは版 1（`protocol: 1`）で、承認の見張り（版 2 だけ）は動かない。
  * `clients.shared` のときだけ版 2 にする（承認の見張りは、空の承認待ちの箱を読むだけ）。
+ * `devices: "http"` は要求の時間切れを試すために `ApiClient` を使う。
  */
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
 import { ApiClient } from "../../lib/api/index.ts";
@@ -80,7 +81,7 @@ function fakeAccount(clients: HarnessClientsConfig | undefined, useHttp: boolean
   const account = {
     accountId: "a".repeat(64),
     key: { publicKey: self },
-    api: useHttp ? new ApiClient(location.origin, signer, undefined, location.origin, protocol) : api,
+    api: useHttp ? new ApiClient(location.origin, protocol, signer) : api,
   };
   if (clients === undefined) return account as unknown as Account;
   // 接続アプリのページの `settings()` が読む鍵と、版 2 の承認の見張りが読む保存（空の承認待ちの箱）。
