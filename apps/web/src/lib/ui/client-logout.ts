@@ -227,14 +227,33 @@ async function postEnd(
   throw new ApiFailure("unavailable");
 }
 
+async function checkFixedLogoutRetry(
+  settings: ClientSettings,
+  row: ClientRow,
+  pending: PendingLogout,
+  fresh?: (retry?: PendingLogout) => Promise<void>,
+): Promise<void> {
+  if (fresh === undefined || pending.fixedHead === undefined || settings.section === undefined)
+    return;
+  const { head } = await snapshotOf(settings.log, true);
+  if (!sameMarkedDecision(head, pending.fixedHead)) return;
+  if (
+    row.logoutOperation !== pending.operationId ||
+    !matchesLogout(row.session, pending) ||
+    row.connectionSeq !== pending.connectionSeq
+  )
+    throw new ClientDeferred("stale");
+  await fresh(pending);
+}
+
 /**
- * `fresh`: 保存した切断が無く、新しい ID を作る分岐だけで、ロックの中で ID を作る前に呼ぶ（画面の新しい操作の門。
- * docs/ui-s6-plan.md 5.2.1 の 1・4）。投げたら、ID も写しも作らない。保存した切断があれば呼ばずに同じ ID で続ける。
+ * `fresh`: 新しい ID を作る前に画面の門を通す。保存した切断の再開は同じ ID を使う。
+ * 固定 H の追記が未確認の場合だけ、利用者が選び直した同じ切断として、もう一度この門を通す（docs/send-once.md §3.1）。
  */
 export function logoutClient(
   settings: ClientSettings,
   row: ClientRow,
-  fresh?: () => Promise<void>,
+  fresh?: (retry?: PendingLogout) => Promise<void>,
 ): Promise<void> {
   return withLogoutLock(settings, row.client, async () => {
     const expectedOperation = row.logoutOperation;
@@ -250,6 +269,7 @@ export function logoutClient(
         !matchesLogout(row.session, pending)
       )
         throw new ClientDeferred("stale");
+      await checkFixedLogoutRetry(settings, row, pending, fresh);
       return finishLogout(settings, pending);
     }
     if (expectedOperation !== undefined || (settings.section !== undefined && row.logoutPending))

@@ -4,7 +4,7 @@ import { ApiFailure } from "../api/index.ts";
 import { clientMarkStore } from "../storage/index.ts";
 import type { LogDecision, PermissionSnapshot } from "../sync/index.ts";
 import { cancelMarkedApproval, continueApproval } from "./client-approval.ts";
-import { loadLogouts, recoverLogout } from "./client-logout.ts";
+import { loadLogouts, recoverLogout, type PendingLogout } from "./client-logout.ts";
 import { loadPending } from "./client-pending.ts";
 import type { ClientRow } from "./clients.ts";
 import {
@@ -113,15 +113,27 @@ function targetState(accountId: string, client: string, basis: ClientBasis): Tar
   return basis.targets.get(client) ?? emptyState(accountId, client);
 }
 
+function clientLocks(settings: ClientSettings): ClientSettings["locks"] {
+  try {
+    const locks = settings.locks ?? globalThis.navigator?.locks;
+    return typeof locks?.request === "function" ? locks : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function clientLocksAvailable(settings: ClientSettings): boolean {
+  return clientLocks(settings) !== undefined;
+}
+
 function takeClientLock<T>(
   settings: ClientSettings,
   client: string,
   mode: LockMode,
   work: () => Promise<T>,
 ): Promise<T> {
-  const locks = settings.locks ?? globalThis.navigator?.locks;
-  if (typeof locks?.request !== "function")
-    return Promise.reject(new OnceRefused("unreadable", client));
+  const locks = clientLocks(settings);
+  if (locks === undefined) return Promise.reject(new OnceRefused("locks-unavailable", client));
   return locks.request(
     SEND_PREFIX + lockName(settings.accountId, client),
     { ifAvailable: true, mode },
@@ -151,6 +163,7 @@ export function clientSectionIsLocal(accountId: string, client: string): boolean
 }
 
 export async function clientGateStatus(settings: ClientSettings, client: string) {
+  if (!clientLocksAvailable(settings)) return "locks-unavailable";
   const name = lockName(settings.accountId, client);
   if (localSections.has(name)) return "sending";
   // This is a display hint. Leave acquisition to the operation or explicit reconciliation.
@@ -263,12 +276,14 @@ class ClientSection {
   async begin(
     basis: ClientBasis | undefined,
     latest?: () => Promise<ClientRow | undefined>,
+    retry?: PendingLogout,
   ): Promise<void> {
     const { client, before } = this;
     if (before === null) throw new OnceRefused("unreadable", client);
     const fixed = basis?.competition;
     const canCompete =
       fixed?.client === client && fixed.revision === revision(before.state, before.marks);
+    if (retry !== undefined && !canCompete) throw new OnceRefused("stale", client);
     if (!canCompete && (before.state.marker !== null || before.marks.length > 0))
       throw new OnceRefused("pending", client);
     if (
@@ -288,10 +303,27 @@ class ClientSection {
         !sameMarkedDecision(snapshot.head, fixed.head)
       )
         throw new OnceRefused("stale", client);
+      if (retry !== undefined) this.verifySelectedLogout(retry, row, before.marks, fixed.head);
       this.context.fixedHead = fixed.head;
       this.competing = true;
     }
     await this.start();
+  }
+
+  private verifySelectedLogout(
+    retry: PendingLogout,
+    row: ClientRow,
+    marks: readonly ClientMark[],
+    head: SyncHead,
+  ): void {
+    const saved = marks.find((mark) => mark.operationId === retry.operationId);
+    if (
+      retry.client !== this.client ||
+      row.logoutOperation !== retry.operationId ||
+      !sameMarkedDecision(retry.fixedHead, head) ||
+      (saved !== undefined && !sameMarkedDecision(saved.logout, retry))
+    )
+      throw new OnceRefused("stale", this.client);
   }
 
   private async start(): Promise<void> {
@@ -442,6 +474,7 @@ export function withClientSection<T>(
     begin: (
       basis: ClientBasis | undefined,
       latest?: () => Promise<ClientRow | undefined>,
+      retry?: PendingLogout,
     ) => Promise<void>,
   ) => Promise<T>,
 ): Promise<T> {
@@ -452,7 +485,9 @@ export function withClientSection<T>(
     const section = new ClientSection(settings, client, before);
     let returned = false;
     try {
-      const result = await work(section.settings, (basis, latest) => section.begin(basis, latest));
+      const result = await work(section.settings, (basis, latest, retry) =>
+        section.begin(basis, latest, retry),
+      );
       returned = true;
       return result;
     } finally {
@@ -505,6 +540,7 @@ export async function recheckClient(
     state?: TargetState;
     competition?: ClientBasis["competition"];
     chooseBlockAgain?: true;
+    publicationFailed?: true;
   }
 > {
   const { accountId } = settings;
@@ -554,7 +590,7 @@ export async function recheckClient(
       return next;
     },
   );
-  if (state === null) return { settled: [], pending: settled };
+  if (state === null) return { settled: [], pending: settled, publicationFailed: true };
   const competition = competitionFor(client, state, pending, snapshot, row);
   const chooseBlockAgain = closed.some(
     ({ mark, outcome }) =>

@@ -597,7 +597,7 @@ export interface ResendResult {
 // ───── 門（1 と 2 をまとめて、(C) を始める前に照合する） ─────
 
 /** (C) を送らなかった理由。`running`: この文書で同じ対象の (C) が走っている。`pending`: 結果不明の印がある。 */
-export type OnceRefusal = "running" | "pending" | "unreadable" | "stale";
+export type OnceRefusal = "running" | "pending" | "unreadable" | "stale" | "locks-unavailable";
 
 /** 門が (C) を送らなかった（何も送っていない。一覧の取得も足さない）。 */
 export class OnceRefused extends Error {

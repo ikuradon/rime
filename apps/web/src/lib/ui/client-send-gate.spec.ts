@@ -10,7 +10,7 @@ import {
   withClientSection,
 } from "./client-send-gate.ts";
 import { indexedDbMarks, MarkUnwritable, readMarks } from "./client-once.ts";
-import { logoutClient, resumeLogouts } from "./client-logout.ts";
+import { loadLogouts, logoutClient, resumeLogouts } from "./client-logout.ts";
 import { resumeApprovals, cancelMarkedApproval } from "./client-approval.ts";
 import { writeCopy } from "./client-pending.ts";
 import { ApprovalStopped } from "./client-reapproval.ts";
@@ -574,4 +574,128 @@ test("切断は最初に列挙した ID だけを再開し、手動再試行で�
   expect(fresh).not.toHaveBeenCalled();
   expect(appendDecision).not.toHaveBeenCalled();
   expect(transport).not.toHaveBeenCalled();
+});
+
+function fixedLogoutDocuments() {
+  const setup = documents();
+  const { b, at } = setup;
+  const pending = savedCopies();
+  let session = required(row.session, "current client's session");
+  const ends = vi.fn<(body: unknown) => void>();
+  const transport = vi.fn<typeof fetch>((url, init) => {
+    if (typeof url !== "string" || !url.endsWith("/v1/sessions/end"))
+      return Promise.resolve(Response.json({ sessions: [session] }));
+    const body = init?.body;
+    if (!(body instanceof Uint8Array)) throw new TypeError("signed request body required");
+    ends(JSON.parse(new TextDecoder().decode(body)));
+    session = { ...session, state: "logged_out", generation: session.generation + 1 };
+    return Promise.resolve(new Response(null, { status: 204 }));
+  });
+  const api = new ApiClient(
+    "https://test.example",
+    1,
+    { publicKey: signerKey, signRequest: () => "test" },
+    transport,
+  );
+  let observedHead: typeof head | undefined;
+  const log: PermissionLog = {
+    ...b.log,
+    catchUp: () =>
+      Promise.resolve({
+        result: "current",
+        snapshot: {
+          ...at(),
+          head: observedHead ?? at().head,
+          connectionSeq: () => row.connectionSeq,
+        },
+      }),
+  };
+  const current = withClientResumes({ ...b, api, log, pending, locks: navigator.locks });
+  const observeHead = (value?: typeof head) => {
+    observedHead = value;
+  };
+  return { ...setup, current, ends, observeHead };
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- All observations follow the same saved ID through interruption, choice, and confirmation.
+test("G1: 同じ H で切断を選び直すまで待ち、同じ ID と今の接続だけを使う", async () => {
+  const { a, current, at, appendDecision, ends, landed, observeHead } = fixedLogoutDocuments();
+  await withClientSection(a, client, async (scoped) => {
+    scoped.section?.logout(logout);
+    await scoped.log.appendDecision(at(), restrict);
+  });
+  const before = await recheckClient(current, client, () => Promise.resolve(row));
+  const basis = {
+    ...(await clientBasis(accountId)),
+    competition: required(before.competition, "old logout competes with this row"),
+  };
+  await expect(
+    withClientSection(current, client, (scoped, begin) =>
+      logoutClient(scoped, row, () => begin(basis, () => Promise.resolve(row))),
+    ),
+  ).rejects.toMatchObject({ code: "unavailable" });
+  expect(appendDecision).toHaveBeenCalledTimes(2);
+  const saved = required(loadLogouts(current)[0], "the fixed logout was saved");
+  const retryId = saved.operationId;
+  expect(retryId).not.toBe(operationId);
+  expect(appendDecision.mock.calls[1]?.[1]).toMatchObject({ operationId: retryId });
+  const retryRow = { ...row, logoutPending: true, logoutOperation: retryId };
+  await expect(resumeLogouts(current)).resolves.toEqual([{ client, status: "deferred" }]);
+  expect(appendDecision).toHaveBeenCalledTimes(2);
+  expect(ends).not.toHaveBeenCalled();
+  const checked = await recheckClient(current, client, () => Promise.resolve(retryRow));
+  expect(checked.competition).toBeDefined();
+  expect(checked.pending.map(({ mark }) => mark.operationId)).toContain(retryId);
+  const retryBasis = {
+    ...(await clientBasis(accountId)),
+    competition: required(checked.competition, "the fixed attempt still competes at H"),
+  };
+  const retry = (latest = retryRow) =>
+    withClientSection(current, client, (scoped, begin) =>
+      logoutClient(scoped, retryRow, (op) => begin(retryBasis, () => Promise.resolve(latest), op)),
+    );
+  await expect(retry({ ...retryRow, logoutOperation: operationId })).rejects.toMatchObject({
+    reason: "stale",
+  });
+  await expect(retry({ ...retryRow, connectionSeq: row.connectionSeq + 1 })).rejects.toMatchObject({
+    reason: "stale",
+  });
+  expect(appendDecision).toHaveBeenCalledTimes(2);
+  await expect(retry()).rejects.toMatchObject({ code: "unavailable" });
+  expect(appendDecision).toHaveBeenCalledTimes(3);
+  expect(appendDecision.mock.calls[2]?.[0].head).toEqual(head);
+  expect(appendDecision.mock.calls[2]?.[1]).toMatchObject({ operationId: retryId });
+  expect(ends).not.toHaveBeenCalled();
+
+  observeHead({ seq: head.seq + 1, hash: "b3".repeat(32) });
+  await expect(retry()).rejects.toBeInstanceOf(ClientDeferred);
+  expect(appendDecision).toHaveBeenCalledTimes(3);
+  expect(ends).not.toHaveBeenCalled();
+  observeHead();
+
+  landed({ ...restrict, operationId: retryId });
+  await recheckClient(current, client, () => Promise.resolve(retryRow));
+  await expect(resumeLogouts(current)).resolves.toEqual([{ client, status: "completed" }]);
+  expect(appendDecision).toHaveBeenCalledTimes(3);
+  expect(ends).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ op_id: retryId, expected_generation: 8 }),
+  );
+});
+
+test("G2: HTTP だけの区間で世代の保存に失敗したら、再照合に必要な印と結果を返す", async () => {
+  const { a, b } = documents();
+  await withClientSection(a, client, async (scoped) => {
+    await scoped.section?.beforeSession(client);
+    throw new Error("simulated unknown HTTP reply");
+  }).catch(() => {});
+  expect(await readMarks(accountId)).toEqual([]);
+  expect((await clientBasis(accountId)).targets.get(client)?.marker).not.toBeNull();
+  const storage = failWrites(publicationWrite);
+  const result = await recheckClient(b, client, () => Promise.resolve(row));
+  expect((await clientBasis(accountId)).targets.get(client)?.marker).not.toBeNull();
+  expect(result).toMatchObject({ settled: [], pending: [], publicationFailed: true });
+  storage.mockRestore();
+  const recovered = await recheckClient(b, client, () => Promise.resolve(row));
+  expect(recovered).not.toHaveProperty("publicationFailed");
+  expect((await clientBasis(accountId)).targets.get(client)?.marker).toBeNull();
 });

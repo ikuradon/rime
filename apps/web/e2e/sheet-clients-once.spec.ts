@@ -3,6 +3,7 @@ import {
   block,
   button,
   callsOf,
+  closeClientSheet,
   CONNECTED,
   held,
   hook,
@@ -11,6 +12,25 @@ import {
   openClient,
   start,
 } from "./clients-support.ts";
+
+test("G3: Web Locks が使えないときは対応ブラウザでの再開を案内する", async ({ page }) => {
+  await start(page, true);
+  const shown = await openClient(page, CONNECTED);
+  await page.evaluate(() => Object.defineProperty(navigator, "locks", { value: undefined }));
+  await button(shown, "すべての許可を取り消す").click();
+  await idle(page);
+  expect(await callsOf(page, "restrictClient")).toBe(0);
+  await expect(shown.getByText(/対応するブラウザ/u)).toBeVisible({ timeout: 2_000 });
+  await expect(shown.getByText(/この端末の記録を読めないため/u)).toHaveCount(0);
+  await expect(button(shown, "確かめる")).toHaveCount(0);
+
+  await closeClientSheet(page);
+  const lists = await callsOf(page, "listClients");
+  await button(page, "一覧を更新する").click();
+  await idle(page);
+  expect(await callsOf(page, "listClients")).toBe(lists + 1);
+  await expect(page.getByText(/対応するブラウザ/u)).toBeVisible();
+});
 
 test("M5: 別タブの正常な完了後は古い一覧から送らない", async ({ page: second, context }) => {
   await start(second, true);
@@ -73,8 +93,8 @@ function saved(page: Page, action: SavedAction, kind?: "approval" | "logout"): P
   );
 }
 
-async function failPublication(page: Page) {
-  await page.evaluate(() => {
+async function failPublication(page: Page, account = "12".repeat(32)) {
+  await page.evaluate((accountId) => {
     // oxlint-disable-next-line typescript/unbound-method -- Apply the original to this store.
     const original = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (value: unknown, key?: IDBValidKey) {
@@ -83,7 +103,7 @@ async function failPublication(page: Page) {
         value !== null &&
         "key" in value &&
         typeof value.key === "string" &&
-        value.key.startsWith(`client:${"12".repeat(32)}:`) &&
+        value.key.startsWith(`client:${accountId}:`) &&
         "marker" in value &&
         value.marker === null
       ) {
@@ -92,8 +112,60 @@ async function failPublication(page: Page) {
       }
       return original.call(this, value, key);
     };
-  });
+  }, account);
 }
+
+async function savedHttpSection(page: Page, account: string): Promise<void> {
+  await page.evaluate(
+    (key) =>
+      new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open("rime-client-marks", 1);
+        open.addEventListener("upgradeneeded", () => {
+          open.result.createObjectStore("marks", { keyPath: "key" });
+        });
+        open.addEventListener("error", () => {
+          reject(open.error ?? new Error("could not open marks"));
+        });
+        open.addEventListener("success", () => {
+          const db = open.result;
+          const tx = db.transaction("marks", "readwrite");
+          tx.addEventListener("complete", () => {
+            db.close();
+            resolve();
+          });
+          tx.addEventListener("abort", () => {
+            db.close();
+            reject(tx.error ?? new Error("could not save marker"));
+          });
+          const generation = crypto.randomUUID();
+          tx.objectStore("marks").put({
+            key,
+            v: 1,
+            generation,
+            marker: { v: 1, id: crypto.randomUUID(), at: Date.now(), state: "unknown", generation },
+          });
+        });
+      }),
+    `client:${account}:${CONNECTED}`,
+  );
+}
+
+test("G2: HTTP の印だけでも完了世代の保存が回復するまで確かめる手段を保つ", async ({ page }) => {
+  await start(page, true);
+  const shown = await openClient(page, CONNECTED);
+  const account = "a".repeat(64);
+  await savedHttpSection(page, account);
+  expect(await markCount(page)).toBe(0);
+  const check = button(shown, "確かめる");
+  await expect(check).toBeVisible();
+  await failPublication(page, account);
+  await check.click();
+  await expect(shown.getByText(/照合結果をこの端末に保存できませんでした/u)).toBeVisible();
+  await check.click();
+  await expect(check).toBeHidden();
+  await expect(shown.getByText(/照合結果をこの端末に保存できませんでした/u)).toHaveCount(0);
+  expect(await callsOf(page, "restrictClient")).toBe(0);
+});
 
 test("保存済みの承認を確定中に閉じ、別タブで完了世代の保存をやり直す", async ({
   page: second,

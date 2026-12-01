@@ -5,7 +5,7 @@
   import { listenAccount } from "../../lib/ui/account-channel.ts";
   import { app } from "../../lib/ui/app.svelte.ts";
   import { openPermissionLog } from "../../lib/sync/index.ts";
-  import { LogoutStopped } from "../../lib/ui/client-logout.ts";
+  import { LogoutStopped, type PendingLogout } from "../../lib/ui/client-logout.ts";
   import { ClientDeferred } from "../../lib/ui/client-settings.ts";
   import { CancelPending, type ClientRow, type ClientSettings } from "../../lib/ui/clients.ts";
   import {
@@ -31,6 +31,7 @@
   import {
     clientBasis,
     clientGateStatus,
+    clientLocksAvailable,
     clientSectionIsLocal,
     recheckClient,
     resumeClientMark,
@@ -50,6 +51,7 @@
     clientPrefix,
     clientQuestions,
     leaveWanted,
+    MARK_CHECK_UNSAVED,
     MARK_LATER_UNSENT,
     MARK_LOGOUT_UNSENT,
     MARK_NOT_STARTED,
@@ -616,6 +618,11 @@
     error = "";
     errorFrom = undefined;
     try {
+      if (!clientLocksAvailable(current)) {
+        showLocksUnavailable();
+        await readRows(current);
+        return;
+      }
       await continueApprovals(current);
       try {
         const results = await clientEnv().resumeLogouts(current);
@@ -669,7 +676,10 @@
   async function run(
     target: string,
     basis: ClientBasis | undefined,
-    action: (current: ClientSettings, fresh: () => Promise<void>) => Promise<void>,
+    action: (
+      current: ClientSettings,
+      fresh: (retry?: PendingLogout) => Promise<void>,
+    ) => Promise<void>,
     done: string,
     logout?: string,
     narrows?: string,
@@ -691,9 +701,12 @@
     clearTexts();
     try {
       await withClientSection(plain, target, async (current, begin) => {
-        const fresh = () =>
-          begin(basis, async () =>
-            (await clientEnv().listClients(current)).find((row) => row.client === target),
+        const fresh = (retry?: PendingLogout) =>
+          begin(
+            basis,
+            async () =>
+              (await clientEnv().listClients(current)).find((row) => row.client === target),
+            retry,
           );
         if (logout === undefined) await fresh();
         if (narrows !== undefined) setNarrowing(narrows, { phase: "narrowing" });
@@ -743,6 +756,10 @@
       notice = "";
       return;
     }
+    if (cause.reason === "locks-unavailable") {
+      showLocksUnavailable();
+      return;
+    }
     if (cause.reason === "pending" || cause.reason === "unreadable") {
       markNotes.set(cause.reason === "unreadable" ? ALL_MARKS : target, {
         text: ONCE_TEXT[cause.reason],
@@ -754,6 +771,10 @@
     if (cause.reason === "stale") editing = undefined;
     errorFrom = target;
     notice = "";
+  }
+
+  function showLocksUnavailable(): void {
+    markNotes.set(ALL_MARKS, { text: ONCE_TEXT["locks-unavailable"], warning: true });
   }
 
   /**
@@ -769,6 +790,7 @@
     if (status === "elsewhere") markNotes.set(client, { text: BUSY_TARGET, check: true });
     else if (status === "sending" && !(errorFrom === client && error === ONCE_TEXT.running))
       markNotes.set(client, { text: "この画面で前の操作を処理しています。" });
+    else if (status === "locks-unavailable") showLocksUnavailable();
     else if (status === "unreadable")
       markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
     else if (status === "pending" && (shown === undefined || shown.text === BUSY_TARGET))
@@ -811,6 +833,10 @@
       const result = await recheckClient(current, client, async () =>
         (await readRows(current)) ? (rows.find((row) => row.client === client) ?? null) : undefined,
       );
+      if (result.publicationFailed === true) {
+        markNotes.set(client, { text: MARK_CHECK_UNSAVED, check: true, warning: true });
+        return;
+      }
       const basis = listedAt;
       if (basis !== undefined && result.state !== undefined && result.competition !== undefined) {
         const targets = new Map([...basis.targets, [client, result.state]]);
@@ -829,7 +855,9 @@
           text: "権限の記録は確認できました。接続の状態を一覧で確かめて、必要な操作をもう一度選んでください。",
         });
     } catch (cause) {
-      if (cause instanceof MarksUnreadable)
+      if (cause instanceof OnceRefused && cause.reason === "locks-unavailable")
+        showLocksUnavailable();
+      else if (cause instanceof MarksUnreadable)
         markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
       else
         markNotes.set(client, {
@@ -860,7 +888,9 @@
         });
       }
     } catch (cause) {
-      if (cause instanceof MarkUnwritable)
+      if (cause instanceof OnceRefused && cause.reason === "locks-unavailable")
+        showLocksUnavailable();
+      else if (cause instanceof MarkUnwritable)
         markNotes.set(client, { text: MARK_LATER_UNSENT, check: true, warning: true });
       else if (cause instanceof MarksUnreadable)
         markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
@@ -1364,7 +1394,9 @@
       {/if}
     {/each}
     {#each markNotes as [client, note] (client)}
-      {#if client !== ALL_MARKS && placeOf(client, boundClient) === "list"}
+      {#if client === ALL_MARKS && boundClient === undefined && note.text === ONCE_TEXT["locks-unavailable"]}
+        {@render markNote(client, note, false)}
+      {:else if client !== ALL_MARKS && placeOf(client, boundClient) === "list"}
         {@render markNote(client, note, true)}
       {/if}
     {/each}
@@ -1523,7 +1555,7 @@
     <p class={note.warning === true || note.check === true ? "warning" : "notice"} role="status">
       {listed && client !== ALL_MARKS ? `${noticeKey(client)} ${note.text}` : note.text}
     </p>
-    {#if note.check === true}
+    {#if note.check === true && markNotes.get(ALL_MARKS)?.text !== ONCE_TEXT["locks-unavailable"]}
       {@const view = note.resend}
       <div class="actions">
         {#if view !== undefined}

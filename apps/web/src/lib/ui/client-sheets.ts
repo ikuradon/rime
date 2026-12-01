@@ -246,6 +246,8 @@ export const ONCE_TEXT: Record<Exclude<OnceRefusal, "stale">, string> = {
   pending: "前の操作の結果をまだ確かめられていません。",
   unreadable:
     "この端末の記録を読めないため、新しい操作を止めています。「確かめる」でもう一度読みます。",
+  "locks-unavailable":
+    "このブラウザでは Web Locks を使えません。対応するブラウザで接続アプリの一覧を開き直し、状態を確認してから操作を再開してください。",
 };
 
 /** 最初の試みの H を書けず、何も送らなかった（操作を始めていない）。 */
@@ -260,6 +262,9 @@ export const MARK_LOGOUT_UNSENT =
 /** 前の試みを送った後、次の試みの H を書けなかった（「始めませんでした」とは言わない）。 */
 export const MARK_LATER_UNSENT =
   "この端末に記録できなかったため、続きの送信をやめました。前の操作が記録されたかは確かめられません。今の許可は一覧で確かめてください。";
+
+export const MARK_CHECK_UNSAVED =
+  "前の操作の照合結果をこの端末に保存できませんでした。「確かめる」で、もう一度保存を試せます。";
 
 /** 「確かめる」で外した印の、操作の状態の文（L73。観測した記録の結果だけを言う）。 */
 export const MARK_OUTCOME_TEXT = {
