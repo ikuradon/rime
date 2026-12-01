@@ -185,12 +185,21 @@ async function postEnd(
   throw new ApiFailure("unavailable");
 }
 
-export function logoutClient(settings: ClientSettings, row: ClientRow): Promise<void> {
+/**
+ * `fresh`: 保存した切断が無く、新しい ID を作る分岐だけで、ロックの中で ID を作る前に呼ぶ（画面の新しい操作の門。
+ * docs/ui-s6-plan.md 5.2.1 の 1・4）。投げたら、ID も写しも作らない。保存した切断があれば呼ばずに同じ ID で続ける。
+ */
+export function logoutClient(
+  settings: ClientSettings,
+  row: ClientRow,
+  fresh?: () => Promise<void>,
+): Promise<void> {
   return withLogoutLock(settings, row.client, async () => {
     const pending = loadLogouts(settings).find((op) => op.client === row.client);
     if (pending !== undefined) return finishLogout(settings, pending);
     const { session } = row;
     if (session?.state !== "known") throw new ApiFailure("conflict");
+    await fresh?.();
     const op: PendingLogout = {
       operationId: opId(),
       client: row.client,
