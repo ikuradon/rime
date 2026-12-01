@@ -33,6 +33,7 @@ import {
   clientSheet,
   clientsLog,
   closeClientSheet,
+  confirmIn,
   confirmLogout,
   CONNECTED,
   ENDING,
@@ -632,7 +633,8 @@ test.describe("5.2.1 の 1 と 4.6 の M6・M9 の足し（UI-S6b）", () => {
     await expect(clientSheet(page).getByText(/権限の記録に書かれていません/u)).toHaveCount(0);
     expect(await markCount(page)).toBe(0);
     // 外した後も、一覧を読み直すまでは送らない（2.3 の 2）。読み直すと、新しい ID で切断できる。
-    await button(clientSheet(page), "切断を再試行する").click();
+    await button(clientSheet(page), "切断").click();
+    await confirmIn(page, "このアプリを切断しますか？", "切断する");
     await expect(
       clientSheet(page).getByText(/表示している一覧が古いため、操作を始めませんでした/u),
     ).toBeVisible();

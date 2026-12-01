@@ -687,6 +687,10 @@ export function harnessClientEnv(config: HarnessClientsConfig): {
           mode === "read" || mode === "remove"
             ? Promise.reject(new Error("harness"))
             : indexedDbMarks.remove(key),
+        beforePublish: (removed) =>
+          (mode === "read" || mode === "remove") && removed.length > 0
+            ? Promise.reject(new Error("harness"))
+            : Promise.resolve(),
       });
     },
   };

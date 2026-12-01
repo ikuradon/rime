@@ -509,10 +509,9 @@ test.describe("2.3 の 2: 結果不明の印と「確かめる」", () => {
 
 test.describe("直し 1（t319 の F1・F2）", () => {
   const RECORDED = "前の操作は、権限の記録に書かれました。今の状態は一覧で確かめてください。";
-  const UNKNOWN = "前の操作が記録されたかは確かめられません。今の許可は一覧で確かめてください。";
   const NOT_RECORDED = /権限の記録に書かれていません/u;
 
-  test("F1: 切断の追記が結果不明 → H が進む → 同じ ID の再試行が後の位置に着く。「確かめる」は「記録なし」と言わず「確かめられません」", async ({
+  test("F1: 切断の追記が結果不明 → H が進む → 同じ ID の再試行の記録と元の接続の終了を確かめる", async ({
     page,
   }) => {
     await start(page, true);
@@ -522,16 +521,15 @@ test.describe("直し 1（t319 の F1・F2）", () => {
     await confirmIn(page, "このアプリを切断しますか？", "切断する");
     await idle(page);
     expect(await markCount(page)).toBe(1);
-    // 別の記録が H + 1 を占める。保存した切断の再試行（同じ ID。門を通さない）は、その後の位置に着く。
+    // 別の記録が H + 1 を占める。切断の再開で記録した試みが、その後の位置に着く。
     await hook(page, "logState", "other");
     await button(sheet, "切断を再試行する").click();
     await idle(page);
     const log = await clientsLog(page);
     expect(log.logoutIds).toEqual(["logout-1", "logout-1"]);
     expect(log.appends).toEqual(["logout-1 @10 unavailable", "logout-1 @11 appended"]);
-    await expect(sheet.getByText(MARK_PENDING)).toBeVisible();
-    await button(sheet, "確かめる").click();
-    await expect(sheet.getByText(UNKNOWN)).toBeVisible();
+    await expect(sheet.getByText("ログアウトしました。")).toBeVisible();
+    expect(await markCount(page)).toBe(0);
     await expect(sheet.getByText(NOT_RECORDED)).toHaveCount(0);
   });
 

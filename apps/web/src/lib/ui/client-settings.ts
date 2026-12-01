@@ -1,7 +1,9 @@
+/* oxlint-disable eslint/max-classes-per-file -- Settings entry points distinguish deferred work from an unknown append. */
 import type { SyncHead } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import type { Collision, LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
 import { PermissionLogStopped } from "../sync/failure.ts";
+import type { PendingLogout } from "./client-logout.ts";
 export { PermissionLogStopped };
 
 type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
@@ -16,6 +18,34 @@ export interface ClientSettings {
   pending?: PendingStorage;
   /** 設定からの承認の写しを進める排他の Web Lock。画面では navigator.locks（試験で、別のロックの範囲を作る）。 */
   locks?: Pick<LockManager, "request">;
+  active?(): boolean;
+  onDisplacedLogout?(client: string): void;
+  /** 保存済みの一件は、写しの鍵より先に対象の鍵を取る。 */
+  resume?<T>(client: string, work: (scoped: ClientSettings) => Promise<T>): Promise<T>;
+  section?: {
+    client: string;
+    fixedHead?: SyncHead;
+    beforeSession(client: string): Promise<void>;
+    logout(op: PendingLogout): void;
+  };
+}
+
+export class ClientDeferred extends Error {
+  constructor(readonly holder?: "local" | "other") {
+    super("client operation deferred");
+  }
+}
+
+export function resumeClient<T>(
+  settings: ClientSettings,
+  client: string,
+  work: (scoped: ClientSettings) => Promise<T>,
+): Promise<T> {
+  if (settings.section !== undefined) {
+    if (settings.section.client !== client) return Promise.reject(new ApiFailure("forbidden"));
+    return work(settings);
+  }
+  return settings.resume === undefined ? work(settings) : settings.resume(client, work);
 }
 
 const MAX_ATTEMPTS = 4;
@@ -48,6 +78,12 @@ export async function append(
   /* oxlint-disable eslint/no-await-in-loop */
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     const snapshot = await snapshotOf(settings.log, true);
+    const fixed = settings.section?.fixedHead;
+    if (
+      fixed !== undefined &&
+      (fixed.seq !== snapshot.head.seq || fixed.hash !== snapshot.head.hash)
+    )
+      break;
     if (shouldAppend !== undefined && !(await shouldAppend(snapshot))) return undefined;
     const reply = await settings.log.appendDecision(snapshot, decision);
     if (reply.result === "appended") return reply.seq;
@@ -55,7 +91,7 @@ export async function append(
     if (reply.result === "tag_taken" && sameDecision(reply.collision, decision)) return reply.seq;
     // 送ったあとの unavailable は、サーバで確定したか分からない（応答や H + 1 の読み直しを失った）。
     if (reply.result === "unavailable") throw new AppendUnknown(snapshot);
-    if (reply.result !== "behind") break;
+    if (reply.result !== "behind" || fixed !== undefined) break;
   }
   /* oxlint-enable eslint/no-await-in-loop */
   throw new ApiFailure("conflict");

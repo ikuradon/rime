@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event";
 import "fake-indexeddb/auto";
 import { IDBFactory } from "fake-indexeddb";
 import { resetOnceTable } from "../../lib/ui/client-once.ts";
+import { fakeLocks } from "../../lib/ui/send-gate-test-support.ts";
 import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
 import { ApiFailure } from "../../lib/api/error.ts";
 import { LogoutStopped, type LogoutResumeResult } from "../../lib/ui/client-logout.ts";
@@ -58,23 +59,35 @@ const mocks = vi.hoisted(() => ({
   revokeRange: vi.fn<(s: unknown, row: unknown, range: unknown) => Promise<string>>(),
 }));
 
-const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2 }));
-vi.mock("../../lib/ui/app.svelte.ts", () => ({
-  app: {
-    phase: "ready",
-    account: {
-      api: {
-        get protocol() {
-          return protocol.value;
-        },
-        now: () => 1_800_000_000,
+const protocol = vi.hoisted(() => ({ value: 1 as 1 | 2, accountEpoch: 0 }));
+vi.mock("../../lib/ui/app.svelte.ts", () => {
+  // oxlint-disable-next-line unicorn/consistent-function-scoping -- Vitest hoists this factory before module declarations.
+  const accountForTest = () => ({
+    api: {
+      get protocol() {
+        return protocol.value;
       },
-      log: {},
-      accountId: "aa".repeat(32),
-      identity: { signer: { groupKey: "cc".repeat(32) }, user: { groupKey: "ee".repeat(32) } },
+      now: () => 1_800_000_000,
     },
-  },
-}));
+    log: {},
+    accountId: "aa".repeat(32),
+    identity: { signer: { groupKey: "cc".repeat(32) }, user: { groupKey: "ee".repeat(32) } },
+  });
+  let epoch = -1;
+  let account = accountForTest();
+  return {
+    app: {
+      phase: "ready",
+      get account() {
+        if (epoch !== protocol.accountEpoch) {
+          epoch = protocol.accountEpoch;
+          account = accountForTest();
+        }
+        return account;
+      },
+    },
+  };
+});
 vi.mock("../../lib/ui/clients.ts", async () => {
   const actual = await vi.importActual<typeof ClientReapproval>(
     "../../lib/ui/client-reapproval.ts",
@@ -132,9 +145,12 @@ const row = (blocked: boolean) => ({
 
 let restoreDialog: () => void = () => {};
 beforeEach(() => {
+  vi.resetAllMocks();
+  protocol.accountEpoch += 1;
   // シートと確かめの窓（jsdom の薄い差し替え）と、試験ごとに空の IndexedDB（UI-S6b）。
   restoreDialog = installDialogShim();
   globalThis.indexedDB = new IDBFactory();
+  vi.stubGlobal("navigator", Object.assign(Object.create(navigator), { locks: fakeLocks() }));
   resetOnceTable();
   protocol.value = 1;
   mocks.resumeApprovals.mockResolvedValue(0);
@@ -153,6 +169,7 @@ afterEach(() => {
   restoreDialog();
   vi.clearAllMocks();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 test("edits a connected client's permissions and re-approves with the new set", async () => {
@@ -221,6 +238,9 @@ test("shows progress and lets the user retry a logout before showing completion"
   expect(sheet().getByText("ログアウト中")).toBeTruthy();
   expect(screen.queryByText("ログアウト済み")).toBeNull();
   expect(screen.queryByText("ログアウトしました。")).toBeNull();
+  await waitFor(() => {
+    expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
+  });
 
   mocks.listClients.mockResolvedValue([{ ...row(false), connected: false, logoutPending: true }]);
   action.reject(new ApiFailure("network"));
@@ -261,6 +281,11 @@ test("a server-known row with no log permission is shown as needing re-approval 
 
 const refreshButton = () =>
   screen.getByRole<HTMLButtonElement>("button", { name: "一覧を更新する" });
+
+const waitForListIdle = () =>
+  waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
 
 test("resumes pending logouts on mount, foreground return, and a sync notification", async () => {
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
@@ -477,6 +502,7 @@ test("shared (API 2): one switch per kind reflects the grant and saves only that
   expect(await screen.findByText("「リポスト」を確認なしで署名するようにしました。")).toBeTruthy();
   // 保存のあとも欄は開いたまま。表示は取り直した一覧（判断に使う最新の権限）に従う。
   expect(screen.getByRole<HTMLInputElement>("switch", { name: /kind 6 /u }).checked).toBe(false);
+  await waitForListIdle();
   await user.click(screen.getByRole("switch", { name: /kind 7 /u }));
   await waitFor(() => {
     expect(mocks.setSignKind).toHaveBeenLastCalledWith(
@@ -869,6 +895,7 @@ test("N2: a re-approval resumed in place is shown as done even when the list fet
   expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
 
   // 「承認し直しを続ける」: 再開は確定まで確かめた。その直後の一覧の取得だけが失敗する。
+  await waitForListIdle();
   mocks.resumeApprovals.mockImplementationOnce((_, settled) => {
     settled?.(mine);
     return Promise.resolve(1);
@@ -911,7 +938,7 @@ test("M1: when the confirmation's reply and its check are both lost, the screen 
   expect(narrowingText()).not.toMatch(EFFECT_CLAIM);
   expect(narrowingText()).not.toMatch(/すべて取り消/u);
   // 一覧も取れない。続ける操作は残る。
-  expect(screen.getByTestId("list-unconfirmed")).toBeTruthy();
+  expect(await screen.findByTestId("list-unconfirmed")).toBeTruthy();
   await user.click(screen.getByRole("button", { name: "承認し直しを続ける" }));
   await waitFor(() => {
     expect(mocks.resumeApprovals).toHaveBeenCalledTimes(3);
@@ -936,6 +963,7 @@ test("N2: refreshing the list settles a saved re-approval from the resume's resu
   await waitFor(() => {
     expect(phase()).toBe("paused");
   });
+  await waitForListIdle();
   mocks.resumeApprovals.mockImplementationOnce((_, settled) => {
     settled?.(mine);
     return Promise.resolve(1);
@@ -1157,13 +1185,15 @@ test("L73: a pause verified before another tab's ON is not stated as the current
   });
   render(Page);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "一覧を更新する" }));
+  await waitForListIdle();
+  await user.click(refreshButton());
   await waitFor(() => {
     expect(mocks.listClients).toHaveBeenCalledTimes(2);
   });
   await waitFor(() => {
     expect(phase()).toBe("paused");
   });
+  await waitForListIdle();
   expect(await currentEffect()).not.toContain("なし（署名のたびに確認）");
   // 通知は、この操作の未確定と、続ける操作だけ。許可の今の効力（止まっている）を言わない。
   expect(narrowingText()).toContain("残す許可の承認し直しは、まだ確定していません");
@@ -1318,6 +1348,7 @@ test("single-step approvals: a cancel not yet confirmed, an unverified outcome a
   const user = userEvent.setup();
   // 二回目からは、開いたままのシートの「ブロックを解除する」で解除の欄を開き直す（カードと同じ名前の二つ目）。
   const unblock = async () => {
+    await waitForListIdle();
     const [opener] = (
       await screen.findAllByRole("button", { name: "ブロックを解除する" })
     ).toReversed();
@@ -1425,10 +1456,7 @@ test.each([
         false,
       );
     });
-    expect(screen.getByRole("button", { name: "一覧を更新する" })).toHaveProperty(
-      "disabled",
-      false,
-    );
+    await waitForListIdle();
     expect(screen.getByTestId("residue")).toBeTruthy();
     // 保存を読めないままでも、メモリの cancel の写しで取り消しを続け、ログで確かめてから止まったと言う。
     mocks.continueApproval.mockRejectedValueOnce(new ApprovalStopped("op"));
@@ -1532,6 +1560,7 @@ test("PR-2 R5: the next narrowing of the same app keeps the earlier operation's 
     expect(phase()).toBe("cancelling");
   });
   // 2 回目: 同じアプリで、別の 2 段の縮小を始める（こちらは確定した）。
+  await waitForListIdle();
   mocks.revokeRange.mockResolvedValueOnce("reapproved");
   mocks.continueApproval.mockClear();
   mocks.continueApproval.mockRejectedValueOnce(new ApprovalStopped(cancelCopy.operationId));
@@ -1540,7 +1569,9 @@ test("PR-2 R5: the next narrowing of the same app keeps the earlier operation's 
     expect(phase()).toBe("reapproved");
   });
   // 前の操作は上書きされず、操作ごとのメモリの写しで取り消しを続け、ログで確かめてから止まったと言う。
-  expect(mocks.continueApproval).toHaveBeenCalledWith(expect.anything(), cancelCopy);
+  await waitFor(() => {
+    expect(mocks.continueApproval).toHaveBeenCalledWith(expect.anything(), cancelCopy);
+  });
   await waitFor(() => {
     expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("stopped");
   });
@@ -1569,6 +1600,7 @@ test("PR-2 R5: an earlier operation still not settled keeps its own notice and b
   await waitFor(() => {
     expect(phase()).toBe("cancelling");
   });
+  await waitForListIdle();
   mocks.revokeRange.mockRejectedValueOnce(new ApiFailure("conflict", 409));
   await user.click(await screen.findByRole("button", { name: "範囲をまとめて取り消す" }));
   const earlierNotice = await screen.findByTestId("earlier-narrowing");
@@ -2094,6 +2126,7 @@ test("PR-3: a provisional copy whose strict successor this device cannot read is
   });
   expect(notice.textContent).toContain("片付けても、許可は変わりません");
   // 照合がまだ片付けを許さない（後続を読めるようになった、など）: 写しは残し、同じ通知のまま。
+  await waitForListIdle();
   mocks.discardUnverifiable.mockResolvedValueOnce(false);
   await user.click(within(notice).getByRole("button", { name: "この記録を片付ける" }));
   await waitFor(() => {
@@ -2101,6 +2134,7 @@ test("PR-3: a provisional copy whose strict successor this device cannot read is
   });
   expect(screen.getByTestId("earlier-narrowing").dataset["phase"]).toBe("unconfirmed");
   // 片付けた: 結果は確かめられない、とだけ言う（止まった・確定したとは言わない）。
+  await waitForListIdle();
   mocks.discardUnverifiable.mockResolvedValueOnce(true);
   await user.click(
     within(screen.getByTestId("earlier-narrowing")).getByRole("button", {
@@ -2156,6 +2190,7 @@ test("t236-1: when the clean-up is declined, the page neither resumes nor contin
     );
   });
   // 片付けの再確認が条件を満たさない（別の未解決の承認が残っていても、それを進めない）。
+  await waitForListIdle();
   mocks.resumeApprovals.mockClear();
   mocks.continueApproval.mockClear();
   mocks.reapprovalOutcome.mockClear();

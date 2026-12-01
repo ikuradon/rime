@@ -42,6 +42,7 @@ export interface ClientRow {
   session: ClientSession | undefined;
   connectionSeq: number;
   logoutPending: boolean;
+  logoutOperation?: string;
   /** 版 2（共有）の、端末の判断が使う権限（署名の kind・旧版の範囲・相手ごとの暗号）。版 1 では undefined。 */
   permissionsV2?: PermissionsV2;
   /** 版 2 の検証済みの履歴から: このアプリの成功した署名・暗号の最後の時刻（接続・再公開・拒否・失敗を除く）。 */
@@ -67,12 +68,17 @@ async function signedList(
 }
 
 /** 一覧: 権限ログの状態（端末が判断した正）とサーバの行（世代）を合わせる。 */
+// oxlint-disable-next-line eslint/max-lines-per-function -- Both kinds of row carry the same logout ID selected from one read.
 export async function listClients(settings: ClientSettings): Promise<ClientRow[]> {
   const [snapshot, { list, signedAt }] = await Promise.all([
     snapshotOf(settings.log),
     signedList(settings),
   ]);
-  const pending = new Set(loadLogouts(settings).map((op) => op.client));
+  const pending = new Map(
+    loadLogouts(settings)
+      .toReversed()
+      .map((op) => [op.client, op.operationId]),
+  );
   const sessions = new Map(
     list.sessions
       .filter((row) => row.signer_key === settings.signerKey)
@@ -82,6 +88,7 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
   const used = lastUsedOf(snapshot.shared?.history);
   const rows = new Map<string, ClientRow>();
   for (const [client, state] of snapshot.clients) {
+    const logoutOperation = pending.get(client);
     const session = sessions.get(client);
     const v2 = shared ? snapshot.permissionsV2?.(client) : undefined;
     const lastUsed = used.get(client);
@@ -93,6 +100,7 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
       session,
       connectionSeq: snapshot.connectionSeq?.(client) ?? 0,
       logoutPending: pending.has(client),
+      ...(logoutOperation === undefined ? {} : { logoutOperation }),
       ...(v2 === undefined ? {} : { permissionsV2: v2 }),
       ...(lastUsed === undefined ? {} : { lastUsed }),
       startBasis: startBasis(session, signedAt),
@@ -100,6 +108,7 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
   }
   for (const [client, session] of sessions) {
     if (!rows.has(client)) {
+      const logoutOperation = pending.get(client);
       rows.set(client, {
         client,
         connected: false,
@@ -108,6 +117,7 @@ export async function listClients(settings: ClientSettings): Promise<ClientRow[]
         session,
         connectionSeq: 0,
         logoutPending: pending.has(client),
+        ...(logoutOperation === undefined ? {} : { logoutOperation }),
         startBasis: startBasis(session, signedAt),
       });
     }
@@ -125,7 +135,13 @@ export async function restrictClient(
   const operationId = opId();
   await append(settings, { kind: "restrict", client, effect: { kind: effect }, operationId });
   if (effect === "revoke") return;
-  await settings.api.request("POST", "/v1/sessions/end", {
+  const api =
+    settings.section === undefined
+      ? settings.api
+      : settings.api.recordSignedSend(
+          () => settings.section?.beforeSession(client) ?? Promise.resolve(),
+        );
+  await api.request("POST", "/v1/sessions/end", {
     op_id: operationId,
     account_id: settings.accountId,
     client_key: client,

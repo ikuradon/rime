@@ -205,10 +205,13 @@ export function markCount(page: Page): Promise<number> {
         });
         open.addEventListener("success", () => {
           const db = open.result;
-          const count = db.transaction("marks").objectStore("marks").count();
+          const count = db.transaction("marks").objectStore("marks").getAll();
           count.addEventListener("success", () => {
             db.close();
-            resolve(count.result);
+            resolve(
+              count.result.filter((row: { attempts?: unknown }) => Array.isArray(row.attempts))
+                .length,
+            );
           });
           count.addEventListener("error", () => {
             db.close();
