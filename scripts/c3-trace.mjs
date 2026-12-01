@@ -1,7 +1,7 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-argument, typescript/no-unsafe-return -- Playwright JSON lines are reduced to a fixed set of fields. */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 
 const diagnostics = resolve("target/i6-c3/diagnostics");
 const raw = resolve("target/i6-c3/results");
@@ -52,7 +52,8 @@ const files = (
 ).filter((entry) => entry.isFile() && entry.name === "trace.zip");
 for (const [index, file] of files.entries()) {
   const source = join(file.parentPath, file.name);
-  const directory = mkdtempSync(join(diagnostics, "trace-"));
+  // Keep intermediate files outside the upload directory on the same filesystem.
+  const directory = mkdtempSync(join(dirname(diagnostics), "trace-"));
   try {
     const entries = execFileSync("unzip", ["-Z1", source], { encoding: "utf8" }).split("\n");
     const traces = entries.filter((name) => /^(?:test|\d+-trace|trace)\.trace$/u.test(name));
@@ -71,9 +72,9 @@ for (const [index, file] of files.entries()) {
       writeFileSync(join(directory, name), sanitized.join("\n") + "\n");
     }
     if (traces.length > 0) {
-      execFileSync("zip", ["-q", join(diagnostics, `trace-${index + 1}.zip`), ...traces], {
-        cwd: directory,
-      });
+      const archive = `trace-${index + 1}.zip`;
+      execFileSync("zip", ["-q", archive, ...traces], { cwd: directory });
+      renameSync(join(directory, archive), join(diagnostics, archive));
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });
