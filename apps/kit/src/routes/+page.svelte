@@ -26,7 +26,7 @@
   import SaveKit, { readFile, MAX_KIT_BYTES } from "./SaveKit.svelte";
   import LostBrowser from "./LostBrowser.svelte";
   import Repair from "./Repair.svelte";
-  import { RepairKit } from "../../../web/src/lib/account/repair-kit.ts";
+  import { RepairKit, repairTargetCount } from "../../../web/src/lib/account/repair-kit.ts";
   import { RepairUnavailable } from "../../../web/src/lib/sync/repair-diagnosis.ts";
   import {
     REPAIR_KIT_TARGET,
@@ -34,6 +34,7 @@
     REPAIR_SERIES,
     REPAIR_STOPPED,
     REPAIR_UNUSABLE,
+    repairInProgress,
   } from "../../../web/src/lib/ui/repair-text.ts";
 
   let kit = $state.raw<RecoveryKit>();
@@ -132,6 +133,14 @@
     cause: unknown,
     basisSeq: number | undefined,
   ): Promise<boolean> {
+    if (cause instanceof ApiFailure && cause.code === "unavailable") {
+      // 別のキットの回の間は、このキットはログを読めない。一覧で照合できた回と件数だけを示す。
+      const count = await repairTargetCount(await loadKitWasm(), webOrigin, bytes).catch(() => {});
+      if (count === undefined) return false;
+      repairNotice = [repairInProgress(count)];
+      status = "";
+      return true;
+    }
     if (cause instanceof ApiFailure) return false;
     status = "権限ログが止まった位置を確かめています。";
     try {
@@ -363,7 +372,7 @@
       />
     {/if}
   {/if}
-  {#if !ready && !creating}
+  {#if !ready && !creating && !repair}
     <h2>復旧キットを作る</h2>
     <p>
       Rime を使っているブラウザがあれば、最初のキットの作成や、すでにあるキットの更新ができます。

@@ -64,6 +64,8 @@ function until(api: ApiClient, previous: SyncHead): ApiClient {
 async function verifiedPrevious(options: Options, capsule: RepairCapsule): Promise<LocalLog> {
   const previous = capsule.round.range.previous;
   const row = firstLocalLog(options.wasm, options.anchor);
+  // 引継ぎのアンカーはキットのファイルのもの（P の recoverer なら P 以前）。P を越えるアンカーからは始めない。
+  if (row.head.seq > previous.seq) throw new ApiFailure("conflict");
   await readLatest({ ...options, api: until(options.api, previous) }, row, 0, undefined, previous);
   invariant(sameHead(row.head, previous));
   return row;

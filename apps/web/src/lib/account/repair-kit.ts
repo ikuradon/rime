@@ -75,6 +75,26 @@ export function pendingKitRevocation(list: DeviceList, key: string, now: number)
     : undefined;
 }
 
+/**
+ * 回の占有中は、占有したキット以外はログを読めない（サーバが 503）。そのとき一覧で回と件数だけを照合する
+ * （L129 の「一覧に件数があり、ログの読取りが 503」）。件数が無ければ undefined。
+ */
+export async function repairTargetCount(
+  wasm: RepairWasm,
+  origin: string,
+  file: Uint8Array,
+  fetcher?: typeof fetch,
+  protocol: 1 | 2 = jobProtocol,
+): Promise<number | undefined> {
+  const { api, source } = await recoverySource(wasm, origin, file, fetcher, protocol);
+  try {
+    const list = await devices(api);
+    return list.account_id === source.accountId ? list.repair_target_count : undefined;
+  } finally {
+    source.key.free();
+  }
+}
+
 export class RepairKit {
   private begun?: Begun;
   private targetKeys?: { authors: string[]; descendants: string[] };
