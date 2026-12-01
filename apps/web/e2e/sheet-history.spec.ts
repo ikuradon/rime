@@ -324,10 +324,15 @@ test.describe("再読み込み（3.3）", () => {
   }
 
   test("見つからない対象も、一覧を読み終えるまでは sheet= を消さない", async ({ page }) => {
+    // 読み込み中の二つの条件を確かめてから、試験用の時計で一覧の完了へ進める。
+    const start = new Date("2026-01-01T00:00:00Z");
+    await page.clock.install({ time: start });
+    await page.clock.pauseAt(start.getTime() + 60_000);
     await page.goto("/ui-harness?sheet=target&t=ffffffffffffffff");
     await expect(page.getByRole("heading", { level: 1, name: "シートの試し" })).toBeVisible();
     await expect(page).toHaveURL(/sheet=target/u);
     await expect(page.getByTestId("hold")).toHaveText("止めています");
+    await page.clock.runFor(600);
     await expect(page).not.toHaveURL(/sheet=/u);
   });
 
