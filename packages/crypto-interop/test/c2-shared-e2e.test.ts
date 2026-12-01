@@ -160,9 +160,8 @@ const primaryOnly: Route = (device) => device === 1;
 const everyDevice: Route = () => true;
 
 /**
- * The pre-signed expiry response. architecture.md:960 and i6-shared-switch.md §6.1 name it `approval_timeout`;
- * the product writes `approval_deadline` (shared-job.ts `defer`, since #60). The C2 asserts what is sent and
- * the mismatch is reported to the leader (I6 3a report, DECISION_NEEDED).
+ * The pre-signed expiry response (shared-job.ts `defer`). The product value is the canonical one
+ * (leader decision for I6 3a); architecture.md:960 and i6-shared-switch.md §6.1 now say the same.
  */
 const EXPIRY_ERROR = "approval_deadline";
 

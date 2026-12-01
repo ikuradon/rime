@@ -959,7 +959,7 @@ sequenceDiagram
   通常 claim と同じ `conflict`。有効なリースがないか、自分の現在の参照と違えば `lease_lost`。同じ旧参照の再送では
   fence は再度進まない。応答喪失後の回復は 5 章。別端末が先着した後は旧端末から変更できない。
 - **承認待ちへの移行**（`POST /v1/jobs/{id}/steps` の `defer`、オーナー判断 `msg_8b835d7b0db0`）:
-  端末は復号した要求 ID に `{"id":…,"error":"approval_timeout"}` を対応させ、B と C の NIP-44 で暗号化する。
+  端末は復号した要求 ID に `{"id":…,"error":"approval_deadline"}` を対応させ、B と C の NIP-44 で暗号化する。
   kind 24133、pubkey B、p タグ C の未署名イベントを `expiry_response` として、現リースの B の nonce commitment から
   作った端末の `device_commitment`・`signature_share` と `lease` を送る。端末が単独で署名済みイベントを預ける形には
   せず、既存の `complete` と同じくサーバが T1/T2 を使って 2-of-2 を集約する。この B の nonce は期限切れ応答のみに
