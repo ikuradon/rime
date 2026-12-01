@@ -637,6 +637,9 @@ function query(nonce: string, url = "https://rime.example/clients", data?: objec
   });
   return { reply, waits };
 }
+function failPort(): never {
+  throw new Error("port closed");
+}
 function abortRingWrite(tx: IDBTransaction, key?: IDBValidKey): void {
   if (key === "events") tx.abort();
 }
@@ -680,6 +683,45 @@ describe("SW run ID (R1d-2 diagnostics)", () => {
       );
     },
   );
+
+  // 直し 2（t339-2 の 1）: only a tick that is valid as a tick (with its account) gets an answer.
+  it.each([
+    [undefined, "no account", {}],
+    [undefined, "a malformed account", { account: "not-an-account" }],
+    ["2", "no account", {}],
+    ["2", "a malformed account", { account: "A".repeat(64) }],
+  ] as const)(
+    "(protocol %s) a tick-shaped question with %s gets no answer and starts no work",
+    async (protocol, _label, account) => {
+      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
+      vi.resetModules();
+      await import("./index.ts");
+      const nonce = crypto.randomUUID();
+      const { reply, waits } = query(nonce, undefined, {
+        type: "approval.tick",
+        run_query: nonce,
+        ...account,
+      });
+      expect(reply).not.toHaveBeenCalled();
+      expect(waits).toEqual([]);
+    },
+  );
+
+  it("a failing answer port does not stop the tick", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    openShared.mockClear();
+    const waits = dispatch("message", {
+      isTrusted: true,
+      data: { type: "approval.tick", account: accountId, run_query: crypto.randomUUID() },
+      source: { url: "https://rime.example/", type: "window", id: "window-1" },
+      ports: [{ postMessage: failPort }],
+    });
+    expect(waits.length).toBeGreaterThan(0);
+    await Promise.all(waits);
+    expect(openShared).toHaveBeenCalled();
+  });
 
   it("a shared tick that carries a question is still handled as the tick", async () => {
     vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");

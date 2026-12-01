@@ -19,6 +19,7 @@ const anchorLanding = mode === "--anchor-landing";
 const pushNotices = mode === "--push-notices";
 const pushApprovalNotices = mode === "--push-approval-notices";
 const probeF2 = mode === "--probe-f2";
+const workerRun = mode === "--worker-run";
 const focusOnly = mode === "--focus-only" || concurrentTaps || moveDuringRequery;
 const routeTimeout = mode === "--route-timeout" || mode === "--broadcast-only" || allHintsFail;
 const directFails = mode === "--broadcast-only" || allHintsFail || focusOnly;
@@ -129,6 +130,42 @@ async function wait(action, label, attempts = 100) {
   }
   // oxlint-enable eslint/no-await-in-loop
   throw new Error(`Timed out waiting for ${label}`);
+}
+
+const invalidRunQuestions = () => [
+  { type: "approval.tick", run_query: crypto.randomUUID() },
+  { type: "approval.tick", account: "not-an-account", run_query: crypto.randomUUID() },
+  { type: "rime.worker-run", nonce: crypto.randomUUID() },
+];
+
+// R1d-2 (t339-2): the real API 2 worker answers a run ID question only on a valid tick (with its account),
+// never on a tick-shaped message without one or on a question alone, also right after the worker was stopped.
+async function checkWorkerRun(evaluate, send, page) {
+  const ask = (data) =>
+    evaluate(`new Promise((resolve) => {
+      const { port1, port2 } = new MessageChannel();
+      const done = (value) => { port1.close(); resolve(value); };
+      setTimeout(() => done(null), 1500);
+      port1.onmessage = ({ data }) => done(data?.nonce === ${JSON.stringify(data.run_query ?? data.nonce)} ? data.run : "wrong nonce");
+      navigator.serviceWorker.controller.postMessage(${JSON.stringify(data)}, [port2]);
+    })`);
+  const account = "c".repeat(64);
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+  const first = await ask({ type: "approval.tick", account, run_query: crypto.randomUUID() });
+  assert.match(first ?? "", uuid, "a valid tick gets the run ID");
+  for (const data of invalidRunQuestions())
+    // oxlint-disable-next-line eslint/no-await-in-loop -- one question at a time, each waits for its own answer
+    assert.equal(await ask(data), null, JSON.stringify(data));
+  await send("ServiceWorker.enable", {}, page);
+  await send("ServiceWorker.stopAllWorkers", {}, page);
+  for (const data of invalidRunQuestions())
+    // oxlint-disable-next-line eslint/no-await-in-loop -- as above
+    assert.equal(await ask(data), null, `after stop: ${JSON.stringify(data)}`);
+  const restarted = await ask({ type: "approval.tick", account, run_query: crypto.randomUUID() });
+  assert.match(restarted ?? "", uuid, "a valid tick after a stop gets the run ID");
+  assert.notEqual(restarted, first, "a new worker global has a new run ID");
+  // oxlint-disable-next-line eslint/no-console -- browser test evidence
+  console.log("--worker-run", JSON.stringify({ first, restarted }));
 }
 
 // Use the built worker and Chromium's real persistent notifications. The page
@@ -271,12 +308,13 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
     delivery.every((row) => row.run === run),
     JSON.stringify(delivery),
   );
-  const asked = ofJob.findIndex((row) => row.event === "ask-stored");
-  assert.ok(asked >= 0, JSON.stringify(ofJob.map(({ event }) => event)));
-  assert.ok(
-    asked < ofJob.findIndex((row) => row.event === "pending"),
-    JSON.stringify(ofJob.map(({ event }) => event)),
-  );
+  // This fixture's first outcome is already awaiting approval: the job is never run, so no `ask-stored`
+  // (deferred) row is written. What happens is the commit of the ready form, then its delivery.
+  const order = JSON.stringify(ofJob.map(({ event }) => event));
+  const committed = ofJob.findIndex((row) => row.event === "pending");
+  const delivered = ofJob.findIndex((row) => row.event.startsWith("approval-"));
+  assert.ok(committed >= 0 && delivered >= 0, order);
+  assert.ok(committed < delivered, order);
   const repeat = await dispatch(job);
   const common = [
     {
@@ -874,6 +912,7 @@ try {
     await checkF2Probe(evaluate, reload, worker, "f2_5");
     await checkF2Probe(evaluate, reload, worker, "f2_10");
   }
+  if (workerRun) await checkWorkerRun(evaluate, send, page);
 } finally {
   socket?.close();
   await new Promise((resolve) => {

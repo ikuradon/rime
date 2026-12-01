@@ -328,17 +328,24 @@ export function start(): void {
     if (!event.isTrusted) return;
     if (event.data === CLEANUP_NOTIFICATIONS)
       event.waitUntil(shared === undefined ? collect() : collectShared());
-    // 実行の場の ID の問い合わせ（R1d-2 の診断）。ページが送る tick に相乗りした nonce にだけ、同じオリジンの窓の
-    // MessagePort へ ID だけを返す。tick そのものは下でいつもどおり扱う（診断だけのメッセージは無い）。
-    const runQuery = workerRunQuery(event.data);
-    if (runQuery !== undefined && sameOriginWindow(event.source))
-      event.ports?.[0]?.postMessage(workerRunReply(runQuery, run));
-    if (
-      shared === undefined ||
-      event.source === null ||
-      !("url" in event.source) ||
-      !sameOriginWindow(event.source)
-    )
+    // 実行の場の ID の問い合わせ（R1d-2 の診断）。同じオリジンの窓からの、tick として有効な（account を含む）
+    // メッセージに相乗りした nonce にだけ、その検証の後で MessagePort へ ID だけを返す。答えの失敗は tick に伝えない。
+    const answer = (): void => {
+      const nonce = workerRunQuery(event.data);
+      if (nonce === undefined) return;
+      try {
+        event.ports?.[0]?.postMessage(workerRunReply(nonce, run));
+      } catch {
+        // 診断だけの失敗。
+      }
+    };
+    if (shared === undefined) {
+      // 版 1 は tick を扱わない。tick として有効な形のときだけ、問い合わせに答える。
+      if (sharedHint(event.data)?.type === "approval.tick" && sameOriginWindow(event.source))
+        answer();
+      return;
+    }
+    if (event.source === null || !("url" in event.source) || !sameOriginWindow(event.source))
       return;
     const attempt = confirmationWakeAttempt(event.data);
     const port = event.ports?.[0];
@@ -347,8 +354,10 @@ export function start(): void {
       return;
     }
     const hint = sharedHint(event.data);
-    if (hint?.type === "approval.tick")
+    if (hint?.type === "approval.tick") {
       waitForShared(event, observed(event, shared.tick(hint.account)), collectShared);
+      answer();
+    }
     if (hint?.type === "approval.resume")
       waitForShared(
         event,
