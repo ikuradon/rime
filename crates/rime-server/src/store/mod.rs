@@ -312,6 +312,7 @@ const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (602, include_str!("migrations/0602-local.sql")),
   (603, include_str!("migrations/0603-local.sql")),
   (604, include_str!("migrations/0604-local.sql")),
+  (605, include_str!("migrations/0605-local.sql")),
 ];
 
 impl Database {
@@ -374,7 +375,6 @@ impl Database {
     db.check_job_protocol()?;
     db.reconcile(clock.now())?;
     if !db.in_safe_mode() {
-      db.resume_log_repair_publications()?;
       db.expire_log_repairs(clock.now())?;
     }
     db.normalize_pairing_sources()?;

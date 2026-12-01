@@ -12,6 +12,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::*;
 
+#[path = "repair/publication.rs"]
+mod publication;
+
 const CONTROL: &str = "/v1/sync/log-repair";
 const GRACE: u64 = 72 * 3600;
 

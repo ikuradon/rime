@@ -254,10 +254,21 @@ async fn administer(command: &[OsString]) -> anyhow::Result<()> {
         .recover_sync_log(account.to_bytes())
         .await?
       {
-        "Permission log verified and reopened.".into()
+        "Permission log verified. Restore isolation released.".into()
       } else {
         "Permission log has no isolation to release.".into()
       }
+    }
+    [verb, action] if verb == "repair" && action == "status" => {
+      open_store(job_protocol)?.repair_status().await?
+    }
+    [verb, action, account] if verb == "repair" && action == "release" => {
+      let account = account.to_str().context("account ID must be hex")?;
+      let account = rime_api::Hex32::try_from(account.to_owned())?;
+      open_store(job_protocol)?
+        .release_repair(account.to_bytes())
+        .await?;
+      "Repair publication verified and reconciled.".into()
     }
     [verb, action] if verb == "vapid" && action == "generate" => {
       push::generate(&vapid_key_path()?)?
@@ -273,7 +284,7 @@ async fn administer(command: &[OsString]) -> anyhow::Result<()> {
       format!("Retired {retired} key version(s).")
     }
     _ => bail!(
-      "usage: rime-server [invite create | backup PATH | restore confirm | restore sync ACCOUNT | keys rotate | keys retire | vapid generate]"
+      "usage: rime-server [invite create | backup PATH | restore confirm | restore sync ACCOUNT | repair status | repair release ACCOUNT | keys rotate | keys retire | vapid generate]"
     ),
   };
   writeln!(std::io::stdout().lock(), "{message}")?;
