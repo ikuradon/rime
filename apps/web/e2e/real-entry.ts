@@ -161,6 +161,10 @@ export interface DevicesLog {
   sasCalls: number;
   revokeCalls: number;
   cancelCalls: number;
+  /** 閉じた後の読み直し（`devices`）の回数（UI-S5b）。 */
+  readCalls: number;
+  /** 表示のための取り直しが別のアカウントで代入されなかった回数（UI-S5b）。 */
+  displayRefused: number;
 }
 
 /** 作り物の端末の処理を進める（`devices.ready()` など）。 */
@@ -177,7 +181,15 @@ export async function devicesHook(
     | "sasCompare"
     | "sasVerify"
     | "sasFail"
-    | "sasAdvance",
+    | "sasAdvance"
+    | "sasHoldPeer"
+    | "sasPeer"
+    | "sasHoldEnd"
+    | "sasReleaseEnd"
+    | "sasRecheck"
+    | "sasReleaseRecheck"
+    | "sasDisplayMismatch"
+    | "sasRaceReject",
   argument?: string,
 ): Promise<void> {
   await page.evaluate(
