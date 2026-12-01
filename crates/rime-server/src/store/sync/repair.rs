@@ -157,37 +157,42 @@ impl Database {
     request: &SyncRequest,
     now: u64,
   ) -> Result<()> {
+    // These routes read only committed entries and their checkpoint pieces.
     let read = matches!(
       request,
       SyncRequest::Records(..) | SyncRequest::ReadPart(..) | SyncRequest::ReadWraps(..)
     );
+    let account = active.round.account_id.to_bytes();
+    require(now < active.round.expires_at, ErrorCode::Unavailable)?;
     let allowed = if active.kit == key {
       read || matches!(request, SyncRequest::SelfKeys)
     } else if read {
-      active.revoked
+      (active.revoked
         && self.main.query_row(
           "SELECT EXISTS (SELECT 1 FROM enrollments WHERE account_id = ?1
            AND log_repair_id = ?2 AND initiator = ?3 AND recipient = ?4 AND phase <> 'closed')",
-          params![
-            active.round.account_id.to_bytes(),
-            active.id(),
-            active.kit,
-            key
-          ],
+          params![account, active.id(), active.kit, key],
           |row| row.get::<_, bool>(0),
-        )?
+        )?)
+        || self.can_read_for_cancel(active, key, now)?
     } else {
       active.revoked
         && self.repair_browser(active, key)?
-        && !self.repair_publish_pending(active.round.account_id.to_bytes())?
+        && !self.repair_publish_pending(account)?
         && matches!(
           request,
           SyncRequest::Publish(..) | SyncRequest::Part(..) | SyncRequest::Wraps(..)
         )
     };
-    require(
-      now < active.round.expires_at && allowed,
-      ErrorCode::Unavailable,
+    require(allowed, ErrorCode::Unavailable)
+  }
+
+  fn can_read_for_cancel(&self, active: &OccupiedRound, key: Id, now: u64) -> Result<bool> {
+    let account = active.round.account_id.to_bytes();
+    Ok(
+      !self.repair_publish_pending(account)?
+        && self.current_repair_kit(account, key, now)?
+        && self.can_cancel_round(active, key)?,
     )
   }
 
@@ -752,14 +757,17 @@ impl Database {
 
   fn check_cancel_kit(&self, session: &Session, active: &OccupiedRound) -> Result<()> {
     require(
-      active.displaced_kit != Some(session.key),
-      ErrorCode::Forbidden,
-    )?;
-    let (verified, _) = repair_evidence(&self.main, &active.round)?;
-    require(
-      verified.is_repair_kit(PublicKey::from_bytes(session.key)?),
+      self.can_cancel_round(active, session.key)?,
       ErrorCode::Forbidden,
     )
+  }
+
+  fn can_cancel_round(&self, active: &OccupiedRound, key: Id) -> Result<bool> {
+    if active.displaced_kit == Some(key) {
+      return Ok(false);
+    }
+    let (verified, _) = repair_evidence(&self.main, &active.round)?;
+    Ok(verified.is_repair_kit(PublicKey::from_bytes(key)?))
   }
 
   pub(super) fn require_round(&self, account: Id, round: &LogRepairRound) -> Result<OccupiedRound> {
