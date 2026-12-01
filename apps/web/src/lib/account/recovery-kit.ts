@@ -2,7 +2,7 @@
 import { registrationClient } from "./writer-client.ts";
 import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { KeyPurpose, SyncHead, SyncRecords } from "@rime/api-types";
-import type { ApiClient } from "../api/index.ts";
+import { ApiFailure, type ApiClient } from "../api/index.ts";
 import {
   acquireRegistration,
   failure,
@@ -121,6 +121,8 @@ export class RecoveryKit {
       const row = await readKitLog(reader, this.source.anchor, basis?.head);
       this.verifiedHead = row.head;
     } catch (error) {
+      if (error instanceof ApiFailure && (error.code === "unavailable" || error.code === "network"))
+        throw error;
       if (this.basis !== undefined) throwLogBasisFailure(error);
       throw error;
     }

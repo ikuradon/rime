@@ -30,7 +30,7 @@ import { serverInfo } from "../api/test-support.ts";
 const allowedOrigin = "https://kit.rime.example";
 let server: DeviceServer;
 beforeAll(async () => {
-  if (available) server = await launchDeviceServer(10, allowedOrigin);
+  if (available) server = await launchDeviceServer(11, allowedOrigin);
 }, 15_000);
 afterAll(async () => {
   if (available) await server?.close();
@@ -124,6 +124,52 @@ function switchedProtocol(): typeof fetch {
     return server.forward(input, init);
   };
 }
+
+function failLogRead(fail: () => Promise<Response>): typeof fetch {
+  return (input, init) =>
+    new URL(requestUrl(input)).pathname.startsWith("/v1/sync/records/after/")
+      ? fail()
+      : server.forward(input, init);
+}
+
+test.skipIf(!available)(
+  "keeps HTTP unavailability distinct from network failure when opening a kit with a diagnostic head",
+  async () => {
+    const first = await owner(server, 10);
+    const file = await createKit(server, first);
+    const db = emptyDb();
+    try {
+      const wasm = await wasmOf();
+      const basis = { accountId: first.account, head: (await current(first.log)).head };
+      const open = async (fail: () => Promise<Response>) => {
+        const kit = await RecoveryKit.open(
+          wasm,
+          db,
+          server.publicOrigin,
+          file.file,
+          failLogRead(fail),
+          basis,
+        );
+        kit.free();
+      };
+      const results = await Promise.allSettled([
+        open(() =>
+          Promise.resolve(Response.json({ error: { code: "unavailable" } }, { status: 503 })),
+        ),
+        open(() => Promise.reject(new TypeError("network fixture"))),
+      ]);
+      expect(results).toMatchObject([
+        { status: "rejected", reason: { code: "unavailable", status: 503 } },
+        { status: "rejected", reason: { code: "network" } },
+      ]);
+    } finally {
+      db.close();
+      file.file.fill(0);
+      dispose(first);
+    }
+  },
+  30_000,
+);
 
 test.skipIf(!available)(
   "keeps the confirmed protocol mismatch on both paths that check a diagnostic head",
