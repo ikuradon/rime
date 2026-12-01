@@ -35,7 +35,21 @@ test("disabled (busy, full, or a stopping attempt) refuses even a direct submit"
   expect(onSubmit).not.toHaveBeenCalled();
 });
 
-test("describes one numeric field and announces completion once without submitting", async () => {
+test("F2: typing a ninth digit preserves the eight digits and the ability to submit", async () => {
+  const onSubmit = vi.fn<(sid: string) => void>();
+  render(SasCodeEntry, { disabled: false, onSubmit });
+  const code = screen.getByRole<HTMLInputElement>("textbox");
+  const button = screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" });
+  const user = userEvent.setup();
+  await user.type(code, "012345678");
+  expect(code.value).toBe("01234567");
+  expect(button.disabled).toBe(false);
+  expect(screen.queryByText("8 桁より多い数字が貼り付けられました。")).toBeNull();
+  await user.click(button);
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith(deriveSasSid("01234567"));
+});
+
+test("F3: describes one field and announces each transition to eight digits", async () => {
   const onSubmit = vi.fn<(sid: string) => void>();
   render(SasCodeEntry, { disabled: false, onSubmit });
   const code = screen.getByRole<HTMLInputElement>("textbox", { name: "照合コード（8 桁の数字）" });
@@ -64,11 +78,16 @@ test("describes one numeric field and announces completion once without submitti
   await user.keyboard("{Backspace}");
   expect(code.value).toBe("0123456");
   expect(button.disabled).toBe(true);
+  expect(announcement.textContent).toBe("");
   await user.keyboard("8");
   expect(screen.getByText("8 桁を入力しました")).toBe(announcement);
   expect(onSubmit).not.toHaveBeenCalled();
   await user.click(button);
   expect(onSubmit).toHaveBeenCalledExactlyOnceWith(deriveSasSid("01234568"));
+  await user.click(
+    screen.getByRole("button", { name: "32 桁の英数字のコードを入力する（古い形）" }),
+  );
+  expect(announcement.textContent).toBe("");
 });
 
 test("handles normalized clipboard and selection, preserves valid digits when rejecting a paste", async () => {

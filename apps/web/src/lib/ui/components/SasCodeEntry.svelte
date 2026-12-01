@@ -14,7 +14,6 @@
   let legacy = $state(false);
   let value = $state("");
   let error = $state("");
-  let announced = $state(false);
   let focused = $state(false);
   let selection = $state({ start: 0, end: 0 });
   const parsed = $derived(normalizeSasCode(value, legacy));
@@ -34,17 +33,29 @@
     };
   }
 
-  function change(raw: string, start: number, end: number, pasted = false): void {
-    const next = normalizeSasCode(raw, legacy && !pasted);
+  function change(
+    raw: string,
+    start: number,
+    end: number,
+    source: "input" | "paste" | "paste-replace" = "input",
+  ): void {
+    const next = normalizeSasCode(raw, legacy && source !== "paste-replace");
     if (next.kind === "invalid") {
       input.value = value;
       input.setSelectionRange(selection.start, selection.end);
+      // Keep a completed numeric code usable if the user types one digit too many.
+      if (next.reason === "too_many_digits" && source === "input") {
+        if (legacy || parsed.kind !== "code") {
+          error = legacy ? "照合コードは 32 桁です。" : "照合コードは 8 桁です。";
+        }
+        return;
+      }
       error = errors[next.reason];
       return;
     }
     error = "";
     if (next.kind === "legacy") legacy = true;
-    if (pasted && next.kind === "code") legacy = false;
+    if (source === "paste-replace" && next.kind === "code") legacy = false;
     value = "sid" in next ? next.sid : next.digits;
     input.value = value;
     input.setSelectionRange(
@@ -52,8 +63,6 @@
       foldSasCode(raw.slice(0, end)).length,
     );
     select();
-    if (!announced && !legacy && next.kind === "code" && deriveSasSid(next.digits) !== null)
-      announced = true;
   }
 
   function paste(event: ClipboardEvent): void {
@@ -63,11 +72,16 @@
     const pasted = event.clipboardData.getData("text");
     const shape = normalizeSasCode(pasted);
     if (shape.kind !== "partial") {
-      change(pasted, pasted.length, pasted.length, true);
+      change(pasted, pasted.length, pasted.length, "paste-replace");
       return;
     }
     const caret = selection.start + pasted.length;
-    change(value.slice(0, selection.start) + pasted + value.slice(selection.end), caret, caret);
+    change(
+      value.slice(0, selection.start) + pasted + value.slice(selection.end),
+      caret,
+      caret,
+      "paste",
+    );
   }
 
   function toggle(): void {
@@ -151,7 +165,9 @@
       : "追加する端末の画面に出ている 8 桁の数字を入力してください。"}
   </p>
   <div aria-live="polite" class:error={error !== ""}>{error}</div>
-  <span aria-live="polite" class="sr-only">{announced ? "8 桁を入力しました" : ""}</span>
+  <span aria-live="polite" class="sr-only">
+    {!legacy && sid !== null ? "8 桁を入力しました" : ""}
+  </span>
   <button type="button" class="secondary" onclick={toggle}>
     {legacy ? "8 桁の数字のコードを入力する" : "32 桁の英数字のコードを入力する（古い形）"}
   </button>

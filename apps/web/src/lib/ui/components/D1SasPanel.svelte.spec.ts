@@ -1,12 +1,14 @@
 /* oxlint-disable typescript/no-unsafe-type-assertion -- the panel reads only part of the attempt's account */
+// oxlint-disable import/max-dependencies -- Exercise the actual attempt, acquisition failure and comparison components.
 // D1 の照合の欄（docs/ui-s5-plan.md 8.2 の 5・15、7 章）。表示だけ: 止めるのは制御の確かめの窓（`requestClose("stop")`）。
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { flushSync } from "svelte";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { shownEmoji } from "../../pairing/emoji.ts";
 import type { SasView } from "../../pairing/sas-driver.ts";
+import { SasFirstFailure } from "../../pairing/sas-start.ts";
 import type { Account } from "../account-flow.ts";
-import { D1SasAttempt } from "../d1-sas-attempt.svelte.ts";
+import { D1SasAttempt, SAS_TEXT } from "../d1-sas-attempt.svelte.ts";
 import { SasEnded, type SasUi } from "../sas-flow.ts";
 import D1SasPanel from "./D1SasPanel.svelte";
 import SasComparison from "./SasComparison.svelte";
@@ -135,5 +137,17 @@ test("R3: after a failure terminal the reason shows, but 照合画面を閉じ�
   expect(t.onReset).toHaveBeenCalledTimes(1);
   await waitFor(() => {
     expect(document.activeElement).toBe(screen.getByRole("alert"));
+  });
+});
+
+test("F4: the focused failure alert includes the confirmed slot return", async () => {
+  const t = make();
+  t.result.reject(new SasFirstFailure("missing", true));
+  await t.attempt.ran;
+  const alert = await screen.findByRole("alert");
+  expect(alert.textContent).toContain("中継でこの照合コードの試行を確認できませんでした。");
+  expect(alert.textContent).toContain(SAS_TEXT.slotReturned);
+  await waitFor(() => {
+    expect(document.activeElement).toBe(alert);
   });
 });

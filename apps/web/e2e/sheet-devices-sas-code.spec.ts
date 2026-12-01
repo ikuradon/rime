@@ -40,11 +40,17 @@ test.describe("iPhone width", () => {
     await field.pressSequentially("7");
     await expect(field).toHaveValue("01234567");
     await expect(form.getByText("8 桁を入力しました")).toHaveAttribute("aria-live", "polite");
+    await field.pressSequentially("8");
+    await expect(field).toHaveValue("01234567");
+    await expect(submit).toBeEnabled();
+    await expect(form.getByText("8 桁より多い数字が貼り付けられました。")).toHaveCount(0);
     await field.press("Backspace");
     await expect(field).toHaveValue("0123456");
     await expect(submit).toBeDisabled();
+    await expect(form.getByText("8 桁を入力しました")).toHaveCount(0);
     await paste(page, "０９８７−６５４３");
     await expect(field).toHaveValue("09876543");
+    await expect(form.getByText("8 桁を入力しました")).toHaveAttribute("aria-live", "polite");
     expect(await field.evaluate((el: HTMLInputElement) => el.selectionStart)).toBe(8);
     await field.press("Shift+ArrowLeft");
     await paste(page, "⑦");
@@ -53,7 +59,7 @@ test.describe("iPhone width", () => {
       "polite",
     );
     await expect(field).toHaveValue("09876543");
-    await paste(page, "123456789");
+    await paste(page, "89");
     await expect(form.getByText("8 桁より多い数字が貼り付けられました。")).toBeVisible();
     await expect(submit).toBeDisabled();
     await field.press("Backspace");
@@ -91,9 +97,11 @@ test("desktop legacy mode accepts typing and paste in both directions", async ({
   await paste(page, "01234567");
   await expect(field).toHaveAttribute("inputmode", "numeric");
   await expect(field).toHaveValue("01234567");
+  await expect(form.getByText("8 桁を入力しました")).toHaveCount(1);
   await paste(page, "１".repeat(32));
   await expect(field).toHaveAttribute("inputmode", "text");
   await expect(field).toHaveValue("1".repeat(32));
+  await expect(form.getByText("8 桁を入力しました")).toHaveCount(0);
   expect(await devicesLog(page)).toMatchObject({ sasCalls: 0 });
   await submit.click();
   await expect.poll(() => sasPoint(page)).toBe("P0");

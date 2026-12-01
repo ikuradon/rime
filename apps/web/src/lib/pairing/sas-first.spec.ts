@@ -162,6 +162,13 @@ test.each([
     code: "rate_limited",
     accepted: false,
   },
+  {
+    name: "F5: two readable 503s",
+    responses: [clock, () => failure(503, "unavailable"), () => failure(503, "unavailable")],
+    sent: [server, get, get],
+    code: "unavailable",
+    accepted: false,
+  },
 ])("$name keeps the slot", async ({ responses, sent, code, accepted }) => {
   const paths: string[] = [];
   const f = await fixture((url) => {
@@ -273,6 +280,31 @@ test.each([undefined, 120_000])(
     }
   },
 );
+
+test("F5: a 401 after the 429 retry takes over when a clock resync cannot fit", async () => {
+  const stamp = Date.now();
+  const time = vi.spyOn(Date, "now").mockReturnValue(stamp);
+  const requests: string[] = [];
+  const sleep = vi.fn<NonNullable<SasStartContext["sleep"]>>(() => Promise.resolve());
+  const f = await fixture((url) => {
+    const path = pathOf(url);
+    requests.push(path);
+    if (path === server) return Promise.resolve(clock());
+    if (requests.length === 2) return Promise.resolve(failure(429, "rate_limited"));
+    time.mockReturnValue(stamp + COMPARISON_MS - 7000);
+    return Promise.resolve(failure(401, "unauthorized"));
+  }, sleep);
+  try {
+    await expect(f.run()).rejects.toMatchObject({ code: "enrollment_closed" });
+    expect(requests).toEqual([server, get, get]);
+    expect(sleep).toHaveBeenCalledExactlyOnceWith(2000, f.lease.signal);
+    expect(await f.row()).toBeDefined();
+    expect(await f.budget()).toHaveLength(1);
+    expect(f.acceptSource).not.toHaveBeenCalled();
+  } finally {
+    await f.close();
+  }
+});
 
 test("429 returns as soon as waiting plus the next request will not fit", async () => {
   const stamp = Date.now();
