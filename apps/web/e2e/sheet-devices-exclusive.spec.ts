@@ -179,8 +179,10 @@ test("F1a: 送信の印を読めないときは止め、理由と「確かめる
   const sheet = await openKit(page);
   await expect(sheet.getByText(UNREADABLE)).toBeVisible();
   await expect(sheet.getByRole("button", { name: "失効する" })).toBeDisabled();
-  await sheet.getByRole("button", { name: "確かめる", exact: true }).click();
-  await expect(sheet.getByText(UNREADABLE)).toBeVisible();
+  // 読めない間に「確かめる」を押しても止めたままなことは、単体の試験（send-gate.svelte.spec.ts）で見る。ここで押すと、
+  // その確かめ直しと保存の回復が競り合うので押さない。開いたときの確かめ（Web Lock の問い合わせの後に保存を読む）が
+  // 済むのを、同じ問い合わせを一回往復させて待ってから、保存を直す。
+  await page.evaluate(() => navigator.locks.query());
   await breakStorage(page, "");
   await sheet.getByRole("button", { name: "確かめる", exact: true }).click();
   await expect(sheet.getByText(UNREADABLE)).toHaveCount(0);
