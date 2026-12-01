@@ -169,38 +169,48 @@ impl Scenario {
   }
 
   fn seal(&self, grant: &RecoveryGrant, roles: &MemberRoles) -> Result<SealedCheckpoint> {
-    let members = sorted_members(roles);
-    seal_repair_checkpoint(
-      &self.replacement,
-      EpochKeys::generate(ACCOUNT, grant.epoch, &mut OsRng),
-      &CheckpointDraft {
-        member_version: grant.repair.as_ref().unwrap().member_version,
-        members: &members,
-        publishers: &roles.browsers,
-        recoverers: &roles.kits,
-        grant: Some(grant),
-        base: &grant.base,
-        candidate: [47; 32],
-        created_at: 102,
-        provisional: &[],
-        state: STATE,
-        carried_tags: &[],
-      },
-      &SALT,
-      &mut OsRng,
-    )
+    seal_repair_for(&self.replacement, grant, roles)
   }
 
   fn resign(&self, grant: &mut RecoveryGrant) {
-    grant.sig = self
-      .kit
-      .sign_digest(
-        &DeviceKeyMessage::recovery_grant(grant.digest().unwrap()),
-        &mut OsRng,
-      )
-      .unwrap();
-    grant.check_signature().unwrap();
+    resign_grant(&self.kit, grant);
   }
+}
+
+fn seal_repair_for(
+  author: &DeviceKey,
+  grant: &RecoveryGrant,
+  roles: &MemberRoles,
+) -> Result<SealedCheckpoint> {
+  seal_repair_checkpoint(
+    author,
+    EpochKeys::generate(ACCOUNT, grant.epoch, &mut OsRng),
+    &CheckpointDraft {
+      member_version: grant.repair.as_ref().unwrap().member_version,
+      members: &sorted_members(roles),
+      publishers: &roles.browsers,
+      recoverers: &roles.kits,
+      grant: Some(grant),
+      base: &grant.base,
+      candidate: [47; 32],
+      created_at: 102,
+      provisional: &[],
+      state: STATE,
+      carried_tags: &[],
+    },
+    &SALT,
+    &mut OsRng,
+  )
+}
+
+fn resign_grant(kit: &DeviceKey, grant: &mut RecoveryGrant) {
+  grant.sig = kit
+    .sign_digest(
+      &DeviceKeyMessage::recovery_grant(grant.digest().unwrap()),
+      &mut OsRng,
+    )
+    .unwrap();
+  grant.check_signature().unwrap();
 }
 
 fn boundary(records: &[&SyncRecord]) -> RepairBoundary {
@@ -904,6 +914,200 @@ fn ordinary_checkpoint(
     &mut OsRng,
   )
   .unwrap()
+}
+
+fn recovery_for(template: &RecoveryEvidence, author: &DeviceKey) -> RecoveryEvidence {
+  let mut evidence = template.clone();
+  evidence.user.new_device_key = author.public_key();
+  evidence.signer.new_device_key = author.public_key();
+  evidence
+}
+
+fn delegated_checkpoint(
+  anchor: &TrustAnchor,
+  kit: &DeviceKey,
+  author: &DeviceKey,
+  template: &RecoveryEvidence,
+  member_version: u64,
+  recoverers: &[PublicKey],
+) -> SealedCheckpoint {
+  let evidence = recovery_for(template, author);
+  let grant = grant_recovery(
+    kit,
+    anchor,
+    (evidence.user.source_pair, evidence.signer.source_pair),
+    &evidence,
+    &mut OsRng,
+  )
+  .unwrap();
+  let publishers = [author.public_key()];
+  let members: Vec<_> = publishers.iter().chain(recoverers).copied().collect();
+  seal_marked_checkpoint(
+    author,
+    EpochKeys::generate(ACCOUNT, grant.epoch, &mut OsRng),
+    &CheckpointDraft {
+      member_version,
+      members: &members,
+      publishers: &publishers,
+      recoverers,
+      grant: Some(&grant),
+      base: anchor.head(),
+      candidate: [55; 32],
+      created_at: 102,
+      provisional: &[],
+      state: STATE,
+      carried_tags: &[],
+    },
+    &mut OsRng,
+  )
+  .unwrap()
+}
+
+#[test]
+#[allow(
+  clippy::too_many_lines,
+  reason = "one signed history and all uses of its author set"
+)]
+fn in_range_checkpoint_grantors_are_excluded_from_repair_roles_and_wraps() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let x = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&x.header);
+  let after_x = previous
+    .extend(std::slice::from_ref(&x.header), None)
+    .unwrap();
+  let delegate = DeviceKey::generate(&mut OsRng);
+  let kit = scenario.kit.public_key();
+  let new_device = scenario.replacement.public_key();
+  let other_kit = scenario.other_kit.public_key();
+
+  // K delegates and leaves the recoverer set. N becomes a recoverer just
+  // long enough to delegate back to the original publisher, restoring K.
+  let first = delegated_checkpoint(
+    &after_x,
+    &scenario.kit,
+    &delegate,
+    &scenario.evidence,
+    2,
+    &[other_kit, new_device],
+  );
+  let last = delegated_checkpoint(
+    &first.anchor(),
+    &scenario.replacement,
+    &scenario.publisher,
+    &scenario.evidence,
+    3,
+    &[kit, other_kit],
+  );
+  let first_info = info(&first);
+  let last_info = info(&last);
+  let entries = [
+    RepairEntry::Record(&x),
+    RepairEntry::Checkpoint(proof(&first, &first_info)),
+    RepairEntry::Checkpoint(proof(&last, &last_info)),
+  ];
+  let boundary = RepairBoundary {
+    failed: failed.clone(),
+    head: head_of(&last.header),
+    registration_version: 3,
+  };
+  let range = check_repair_range(&previous, &boundary, &entries, &[]).unwrap();
+  let clean_author = DeviceKey::generate(&mut OsRng);
+  let clean_evidence = recovery_for(&scenario.evidence, &clean_author);
+  let clean_roles = MemberRoles {
+    browsers: vec![clean_author.public_key()],
+    kits: Vec::new(),
+  };
+  let issue = |issuer: &DeviceKey| {
+    grant_log_repair(
+      issuer,
+      &range,
+      (
+        clean_evidence.user.source_pair,
+        clean_evidence.signer.source_pair,
+      ),
+      &clean_evidence,
+      &RepairGrantDraft {
+        round: &scenario.round,
+        member_version: MEMBER_VERSION,
+        roles: &clean_roles,
+        eligible: &[],
+        expired: &[],
+        salt: &SALT,
+        state: STATE,
+      },
+      &mut OsRng,
+    )
+  };
+  let clean_grant = issue(&scenario.other_kit).unwrap();
+  let clean = seal_repair_for(&clean_author, &clean_grant, &clean_roles).unwrap();
+  previous
+    .follow_repaired(&failed, &entries, proof(&clean, &info(&clean)))
+    .unwrap();
+
+  let authors: BTreeSet<_> = range.authors().map(|key| key.to_bytes()).collect();
+  let expected = [
+    scenario.publisher.public_key(),
+    delegate.public_key(),
+    kit,
+    new_device,
+  ]
+  .into_iter()
+  .map(PublicKey::to_bytes)
+  .collect();
+  let mut missed = Vec::new();
+  if authors != expected {
+    missed.push("include both ordinary grantors in S");
+  }
+  let grant_error = "repair grant does not cover the verified range";
+  if !matches!(issue(&scenario.kit), Err(Error::Sync(reason)) if reason == grant_error) {
+    missed.push("reject issuance by a grantor in S");
+  }
+  for (issuer, author, roles, expected, label) in [
+    (
+      &scenario.kit,
+      &clean_author,
+      clean_roles.clone(),
+      grant_error,
+      "reject K in S",
+    ),
+    (
+      &scenario.other_kit,
+      &scenario.replacement,
+      scenario.roles(),
+      grant_error,
+      "reject N in S",
+    ),
+    (
+      &scenario.other_kit,
+      &clean_author,
+      MemberRoles {
+        kits: vec![kit],
+        ..clean_roles
+      },
+      "repair recipients include a range author",
+      "reject a wrap recipient in S",
+    ),
+  ] {
+    let mut grant = clean_grant.clone();
+    grant.grantor = issuer.public_key();
+    grant.evidence = recovery_for(&scenario.evidence, author);
+    let authority = Authority {
+      publishers: roles.browsers.clone(),
+      recoverers: roles.kits.clone(),
+    };
+    grant.repair.as_mut().unwrap().members =
+      member_commitment(&authority, &sorted_members(&roles)).unwrap();
+    resign_grant(issuer, &mut grant);
+    let candidate = seal_repair_for(author, &grant, &roles).unwrap();
+    if !matches!(
+      previous.follow_repaired(&failed, &entries, proof(&candidate, &info(&candidate))),
+      Err(Error::Sync(reason)) if reason == expected
+    ) {
+      missed.push(label);
+    }
+  }
+  assert!(missed.is_empty(), "missed checks: {missed:?}");
 }
 
 #[test]

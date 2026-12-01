@@ -118,6 +118,42 @@ void test("CI preserves pre-release history and enforces the immutable repair re
   throws(check.bind(null, original, rewrittenStart), /append-only/u);
 });
 
+void test("CI rejects malformed repair reread start markers", () => {
+  const web = "apps/web/src/lib/sync/repair-reread.spec.ts";
+  const wasm = "crates/rime-wasm/tests/check-api.mjs";
+  const files = { [web]: "", [wasm]: "" };
+  const before = snapshot([original], files);
+  const repair_reread = { decision: "unchanged", test: web };
+  const start = { ...next, repair_reread_start: true, repair_reread };
+  const cases = [
+    [
+      "non-Web test",
+      { ...start, repair_reread: { ...repair_reread, test: wasm } },
+      /Web reread test/u,
+    ],
+    [
+      "incompatible release",
+      { ...start, series: 2, decision: "incompatible" },
+      /Invalid repair_reread_start/u,
+    ],
+    [
+      "extra key",
+      { ...start, repair_reread: { ...repair_reread, extra: true } },
+      /Invalid repair_reread decision or test/u,
+    ],
+    ["false marker", { ...start, repair_reread_start: false }, /Invalid repair_reread_start/u],
+  ] as const;
+  for (const [name, entry, expected] of cases) {
+    throws(
+      () => {
+        checkRulesChange(before, snapshot([original, entry], files), [manifestFile]);
+      },
+      expected,
+      name,
+    );
+  }
+});
+
 const repo = new URL("../../../", import.meta.url);
 
 function checkout() {
