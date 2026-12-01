@@ -1668,6 +1668,7 @@ test("t229-1: restoring another tab's narrowing of the same app keeps this tab's
     expect(phase()).toBe("cancelling");
   });
   // 別のタブが、同じアプリの別の 2 段の縮小 Y を残した（保存が使えるようになった）。
+  await waitForListIdle();
   const other: PendingApproval = {
     ...mine,
     operationId: "other",

@@ -18,7 +18,7 @@ export interface ClientSettings {
   pending?: PendingStorage;
   /** 設定からの承認の写しを進める排他の Web Lock。画面では navigator.locks（試験で、別のロックの範囲を作る）。 */
   locks?: Pick<LockManager, "request">;
-  active?(): boolean;
+  active?: () => boolean;
   onDisplacedLogout?(client: string): void;
   /** 保存済みの一件は、写しの鍵より先に対象の鍵を取る。 */
   resume?<T>(client: string, work: (scoped: ClientSettings) => Promise<T>): Promise<T>;

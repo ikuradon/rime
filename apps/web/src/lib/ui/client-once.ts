@@ -18,7 +18,7 @@ import type {
   PermissionLog,
   PermissionSnapshot,
 } from "../sync/index.ts";
-import { clientMarkStore, withMarkStore } from "../storage/client-marks.ts";
+import { clientMarkStore } from "../storage/index.ts";
 import { snapshotOf, type ClientSettings } from "./client-settings.ts";
 import type { PendingLogout } from "./client-logout.ts";
 
@@ -152,16 +152,72 @@ export interface MarkStore {
   beforePublish?(removed: readonly string[]): Promise<void>;
 }
 
+/** A committed outcome applies only to the exact stored attempt it observed. */
+interface PublishedMark {
+  key: string;
+  previous: string;
+  replacement?: ClientMark;
+}
+
+export interface MarkPublication {
+  key: string;
+  published?: PublishedMark[];
+}
+
+function hasKey(row: unknown): row is { key: string } {
+  return typeof row === "object" && row !== null && "key" in row && typeof row.key === "string";
+}
+
+function publication(row: unknown): readonly PublishedMark[] {
+  if (!hasKey(row) || !("published" in row) || !Array.isArray(row.published)) return [];
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Validate the outcome before applying it to the corresponding row.
+  return (row.published as unknown[]).filter(
+    (entry): entry is PublishedMark =>
+      hasKey(entry) && "previous" in entry && typeof entry.previous === "string",
+  );
+}
+
+function isClientMark(row: unknown, accountId: string): row is ClientMark {
+  return (
+    hasKey(row) &&
+    "accountId" in row &&
+    row.accountId === accountId &&
+    "client" in row &&
+    typeof row.client === "string" &&
+    "attempts" in row &&
+    Array.isArray(row.attempts)
+  );
+}
+
+export function effectiveClientMarks(rows: readonly unknown[], accountId: string): ClientMark[] {
+  const current = new Map(
+    rows.filter((row) => isClientMark(row, accountId)).map((mark) => [mark.key, mark]),
+  );
+  for (const row of rows) {
+    if (!hasKey(row) || !row.key.startsWith(`client:${accountId}:`)) continue;
+    for (const outcome of publication(row)) {
+      const mark = current.get(outcome.key);
+      if (
+        mark === undefined ||
+        row.key !== `client:${accountId}:${mark.client}` ||
+        JSON.stringify(mark) !== outcome.previous
+      )
+        continue;
+      if (outcome.replacement === undefined) current.delete(mark.key);
+      else if (
+        isClientMark(outcome.replacement, accountId) &&
+        outcome.replacement.client === mark.client &&
+        outcome.replacement.key === mark.key
+      )
+        current.set(mark.key, outcome.replacement);
+    }
+  }
+  return [...current.values()];
+}
+
 /** 本物の保存先（IndexedDB の別のデータベース。秘密は入れない。`lib/storage/client-marks.ts`）。 */
 export const indexedDbMarks: MarkStore = {
-  all: async (accountId) =>
-    (await clientMarkStore.all()).filter(
-      (row): row is ClientMark =>
-        typeof row === "object" &&
-        row !== null &&
-        (row as Partial<ClientMark>).accountId === accountId &&
-        Array.isArray((row as Partial<ClientMark>).attempts),
-    ),
+  all: async (accountId) => effectiveClientMarks(await clientMarkStore.all(), accountId),
   put: (mark) => clientMarkStore.put(structuredClone(mark)),
   remove: (key) => clientMarkStore.remove(key),
 };
@@ -200,25 +256,49 @@ export const saveClientMark = (mark: ClientMark): Promise<void> => marks.put(mar
 
 export async function publishClientMarks(
   accountId: string,
-  row: { key: string },
-  removed: readonly string[],
-  write: readonly ClientMark[] = [],
+  row: MarkPublication,
+  removed: readonly ClientMark[],
+  observed: readonly PublishedMark[],
+  isActive?: () => boolean,
 ): Promise<void> {
-  await store.beforePublish?.(removed);
-  await withMarkStore("readwrite", (db) => {
-    try {
-      for (const mark of write) db.put(mark);
-      for (const key of removed) db.delete(key);
-      return db.put(row);
-    } catch (cause) {
-      db.transaction.abort();
-      throw cause;
-    }
-  });
+  await store.beforePublish?.(removed.map((mark) => mark.key));
+  const source = await clientMarkStore.all();
+  const raw = new Map(
+    source.filter((entry) => isClientMark(entry, accountId)).map((mark) => [mark.key, mark]),
+  );
+  const visible = new Map(effectiveClientMarks(source, accountId).map((mark) => [mark.key, mark]));
+  const active = publication(source.find((entry) => hasKey(entry) && entry.key === row.key)).filter(
+    (entry) => JSON.stringify(raw.get(entry.key)) === entry.previous,
+  );
+  const published = new Map(active.map((entry) => [entry.key, entry]));
+  const results = [
+    ...removed.map((mark) => ({ key: mark.key, previous: JSON.stringify(mark) })),
+    ...observed,
+  ];
+  for (const entry of results) {
+    // An older document may write while the new document holds the outer lock.
+    if (entry.previous !== JSON.stringify(visible.get(entry.key))) throw new MarksUnreadable();
+    published.set(entry.key, { ...entry, previous: JSON.stringify(raw.get(entry.key)) });
+  }
+  // One typed put publishes the generation, section marker and all observed outcomes together.
+  const commit = { ...row, published: [...published.values()] };
+  if (isActive?.() === false) throw new MarksUnreadable();
+  await clientMarkStore.put(commit);
+  if (isActive?.() === false) return;
+  // An older document can still rewrite a legacy raw mark. Mask only the observed version.
+  await Promise.all(
+    results.map(async ({ key, replacement }: PublishedMark) => {
+      if (raw.get(key)?.attempts.every((entry) => entry.section !== undefined) !== true) return;
+      await (
+        replacement === undefined ? clientMarkStore.remove(key) : clientMarkStore.put(replacement)
+      ).catch(() => {});
+    }),
+  );
   const known = mirror.get(accountId);
   if (known instanceof Map) {
-    for (const key of removed) known.delete(key);
-    for (const mark of write) known.set(mark.key, structuredClone(mark));
+    for (const mark of removed) known.delete(mark.key);
+    for (const { replacement } of observed)
+      if (replacement !== undefined) known.set(replacement.key, structuredClone(replacement));
   }
 }
 

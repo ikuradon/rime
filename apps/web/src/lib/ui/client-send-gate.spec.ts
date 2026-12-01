@@ -160,14 +160,15 @@ test("旧い印を照合して最初の完了世代を発行する", async () =>
   const { b, landed } = documents();
   const stale = await clientBasis(accountId);
   const decision = { ...restrict, effect: { kind: "revoke" } } as const;
-  await indexedDbMarks.put({
+  const legacy = {
     key: `${accountId}:${client}:${operationId}`,
     accountId,
     client,
     operationId,
     decision,
     attempts: [{ ...head }],
-  });
+  };
+  await indexedDbMarks.put(legacy);
   await expect(withClientSection(b, client, (_, begin) => begin(stale))).rejects.toMatchObject({
     reason: "pending",
   });
@@ -178,6 +179,13 @@ test("旧い印を照合して最初の完了世代を発行する", async () =>
   await expect(withClientSection(b, client, (_, begin) => begin(stale))).rejects.toMatchObject({
     reason: "stale",
   });
+  await indexedDbMarks.put({
+    ...legacy,
+    attempts: [...legacy.attempts, { seq: 5, hash: "ab".repeat(32) }],
+  });
+  await expect(readMarks(accountId)).resolves.toMatchObject([
+    { attempts: [{ seq: 4 }, { seq: 5 }] },
+  ]);
 });
 
 test("版 3 の切断は接続の世代も含めて追記の後続と比較する", async () => {

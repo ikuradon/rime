@@ -9,6 +9,7 @@ import { loadPending } from "./client-pending.ts";
 import type { ClientRow } from "./clients.ts";
 import {
   classifyReply,
+  effectiveClientMarks,
   markKey,
   MarksUnreadable,
   MarkUnwritable,
@@ -24,12 +25,13 @@ import {
   type MarkView,
   type RecheckResult,
   type MarkOutcome,
+  type MarkPublication,
 } from "./client-once.ts";
 import { ClientDeferred, snapshotOf, type ClientSettings } from "./client-settings.ts";
 import { SEND_PREFIX, type SendMarker } from "./send-gate-store.ts";
 import { ApprovalStopped } from "./client-reapproval.ts";
 
-interface TargetState {
+interface TargetState extends MarkPublication {
   key: string;
   v: 1;
   generation: string | null;
@@ -88,18 +90,19 @@ export async function clientBasis(accountId: string): Promise<ClientBasis> {
     const targets = new Map(
       rows.filter((row) => stateRow(row, prefix)).map((row) => [row.key.slice(prefix.length), row]),
     );
-    const blocked = new Set(
-      rows.flatMap((row) =>
-        typeof row === "object" &&
-        row !== null &&
-        "accountId" in row &&
-        row.accountId === accountId &&
-        "client" in row &&
-        typeof row.client === "string"
-          ? [row.client]
-          : [],
-      ),
+    const blocked = new Set(effectiveClientMarks(rows, accountId).map((mark) => mark.client));
+    const unreadable = rows.flatMap((row) =>
+      typeof row === "object" &&
+      row !== null &&
+      "accountId" in row &&
+      row.accountId === accountId &&
+      "client" in row &&
+      typeof row.client === "string" &&
+      (!("attempts" in row) || !Array.isArray(row.attempts))
+        ? [row.client]
+        : [],
     );
+    for (const client of unreadable) blocked.add(client);
     return { accountId, targets, blocked };
   } catch {
     throw new MarksUnreadable();
@@ -135,6 +138,10 @@ function takeClientLock<T>(
 interface Evidence {
   state: TargetState;
   marks: ClientMark[];
+}
+
+function revision(state: TargetState, marks: readonly ClientMark[]): string {
+  return JSON.stringify([state.generation, state.marker, marks]);
 }
 
 const localSections = new Set<string>();
@@ -260,7 +267,8 @@ class ClientSection {
     const { client, before } = this;
     if (before === null) throw new OnceRefused("unreadable", client);
     const fixed = basis?.competition;
-    const canCompete = fixed?.client === client && fixed.revision === JSON.stringify(before);
+    const canCompete =
+      fixed?.client === client && fixed.revision === revision(before.state, before.marks);
     if (!canCompete && (before.state.marker !== null || before.marks.length > 0))
       throw new OnceRefused("pending", client);
     if (
@@ -362,6 +370,8 @@ class ClientSection {
       throw new MarkUnwritable(stored.marks.length === 0 && !this.mayHaveSentSession);
     }
     if (this.competing && this.context.fixedHead !== undefined) this.fixedAttemptSent = true;
+    const markedRevision = JSON.stringify(mark);
+    if (this.original.active?.() === false) throw new ClientDeferred();
     const reply = await log.appendDecision(snapshot, decision);
     const observed = classifyReply(reply, decision);
     if (observed !== "none") {
@@ -381,8 +391,9 @@ class ClientSection {
         await publishClientMarks(
           accountId,
           next,
-          displaced.map((old) => old.key),
-          [mark],
+          displaced,
+          [{ key: mark.key, previous: markedRevision, replacement: mark }],
+          this.original.active,
         );
       } catch {
         throw new MarkUnwritable(false);
@@ -402,7 +413,7 @@ class ClientSection {
   }
 
   async finish(returned: boolean): Promise<void> {
-    if (!this.started) return;
+    if (!this.started || this.original.active?.() === false) return;
     const { accountId } = this.original;
     const { state, marks } = await evidence(accountId, this.client);
     if (state.marker?.id !== this.marker.id) return;
@@ -419,11 +430,7 @@ class ClientSection {
       generation: this.marker.generation,
       marker: needsCheck ? { ...this.marker, state: "unknown" } : null,
     };
-    await publishClientMarks(
-      accountId,
-      next,
-      completed.map((mark) => mark.key),
-    );
+    await publishClientMarks(accountId, next, completed, [], this.original.active);
   }
 }
 
@@ -522,7 +529,8 @@ export async function recheckClient(
     writes ? "exclusive" : "shared",
     async () => {
       const current = await evidence(accountId, client);
-      if (JSON.stringify(before) !== JSON.stringify(current)) throw new ClientDeferred();
+      if (revision(before.state, before.marks) !== revision(current.state, current.marks))
+        throw new ClientDeferred();
       if (!writes) return before.state;
       const next = {
         ...before.state,
@@ -536,7 +544,9 @@ export async function recheckClient(
         await publishClientMarks(
           accountId,
           next,
-          closed.map((view) => view.mark.key),
+          closed.map((view) => view.mark),
+          [],
+          settings.active,
         );
       } catch {
         return null;
@@ -598,7 +608,10 @@ function competitionFor(
   return {
     client,
     head: snapshot.head,
-    revision: JSON.stringify({ state, marks: pending.map((view) => view.mark) }),
+    revision: revision(
+      state,
+      pending.map((view) => view.mark),
+    ),
     row: { session: row.session, connectionSeq: row.connectionSeq },
   };
 }

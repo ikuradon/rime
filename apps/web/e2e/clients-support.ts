@@ -208,9 +208,22 @@ export function markCount(page: Page): Promise<number> {
           const count = db.transaction("marks").objectStore("marks").getAll();
           count.addEventListener("success", () => {
             db.close();
+            const rows = count.result as {
+              key: string;
+              attempts?: unknown;
+              published?: { key: string; previous: string; replacement?: unknown }[];
+            }[];
+            const deleted = rows.flatMap((row) =>
+              (row.published ?? []).filter((entry) => entry.replacement === undefined),
+            );
             resolve(
-              count.result.filter((row: { attempts?: unknown }) => Array.isArray(row.attempts))
-                .length,
+              rows.filter(
+                (row) =>
+                  Array.isArray(row.attempts) &&
+                  !deleted.some(
+                    (entry) => entry.key === row.key && entry.previous === JSON.stringify(row),
+                  ),
+              ).length,
             );
           });
           count.addEventListener("error", () => {
