@@ -7,8 +7,14 @@
   import type { ApiClient } from "../../lib/api/index.ts";
   import QrScanner from "../../lib/ui/components/QrScanner.svelte";
   import type { addDevice } from "../../lib/ui/device-flow.ts";
-  import type { SasUi } from "../../lib/ui/sas-flow.ts";
-  import SasSession from "../../lib/ui/components/SasSession.svelte";
+  import {
+    D1SasAttempt,
+    runD1Sas,
+    SAS_TEXT,
+    type AttemptEnv,
+  } from "../../lib/ui/d1-sas-attempt.svelte.ts";
+  import D1SasPanel from "../../lib/ui/components/D1SasPanel.svelte";
+  import SasCodeEntry from "../../lib/ui/components/SasCodeEntry.svelte";
   import RecoveryKitSheet from "../../lib/ui/components/RecoveryKitSheet.svelte";
   import DeviceDetailSheet from "../../lib/ui/components/DeviceDetailSheet.svelte";
   import Sheet from "../../lib/ui/components/Sheet.svelte";
@@ -33,9 +39,8 @@
     KIT_WAITING_NOTICE,
     revokeQuestion,
     revokeStage,
-    SAS_HOLD_GUARD,
+    sasGuard,
   } from "../../lib/ui/device-sheets.ts";
-  import { isSid } from "../../lib/storage/index.ts";
   import { createSendGate } from "../../lib/ui/send-gate.svelte.ts";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
@@ -59,6 +64,9 @@
    * `page` は一覧の上だけの操作（移管の取り消し・公開の再試行）。
    */
   type Channel = "add" | "device" | "page";
+
+  /** 閉じた後の読み直しの時間の上限（今の一覧の更新と同じ。`app.svelte.ts` の `DEVICE_REFRESH_TIMEOUT_MS`）。 */
+  const DEVICE_REFRESH_TIMEOUT_MS = 12_000;
 
   let invite = $state("");
   let logBasis = $state("");
@@ -84,11 +92,23 @@
   // 復旧キットの登録の準備（「追加する」を押してから公開の待ちに入るまで）。
   let kitPreparing = $state(false);
   let waitingForKit = $state(false);
-  let sid = $state("");
-  const normalizedSid = $derived(sid.trim().toLowerCase());
-  let comparing = $state(false);
-  // 照合の試行（`run`）が終わった。終わるまでは、照合の部品を外さない（シートを閉じない）。
-  let sasDone = $state(false);
+  // D1 の照合の試行（docs/ui-s5-plan.md 2.1・2.7）。`shown` は追加のシートの照合の欄に出している試行（ガードの元）、
+  // `settling` はシートを閉じた後に `run` の終わりを待ち、閉じた後の文を一覧の上に出している試行。BFCache から戻った
+  // ときは記録を捨て、返っていない旧 `run` の数（`staleRuns`）だけを残して新しい開始を抑止する。
+  let shown = $state.raw<D1SasAttempt>();
+  let settling = $state.raw<D1SasAttempt>();
+  let staleRuns = $state(0);
+  // 照合コードの欄（`SasCodeEntry`）を作り直す番号。閉じる・「照合画面を閉じる」・BFCache で進める（2.7）。
+  let entryKey = $state(0);
+  /** `run` が返らない試行がある（リースを持っている）間は、新しい開始を抑止する（2.7）。 */
+  const sasPending = $derived(
+    shown?.running === true || settling?.running === true || staleRuns > 0,
+  );
+  const sasWaitLine = $derived(
+    staleRuns === 0 && settling?.running === true && settling.verifiedSeen
+      ? SAS_TEXT.waitAdding
+      : SAS_TEXT.waitStopping,
+  );
   // 端末の詳細の失効・失効の取り消しの送信中（4.2）。
   let deviceSending = $state(false);
 
@@ -122,6 +142,11 @@
     };
   });
 
+  /** BFCache の前の、返っていない旧 `run` が返った（2.7）。 */
+  function staleReturned(): void {
+    staleRuns -= 1;
+  }
+
   /** BFCache から戻った: 前の寿命の試行と入力・文を捨て、新しい寿命で最初の段階から（F2）。 */
   function restart(): void {
     pageLifetime.abort();
@@ -132,7 +157,12 @@
     kitJob = undefined;
     kitPreparing = false;
     waitingForKit = false;
-    sasDone = true;
+    // 照合の試行の表示の記録とガードの元を捨てる（再読み込みと同じ。13 章の 2）。返っていない旧 `run` は数だけ残す。
+    const stale = [shown, settling].filter((attempt) => attempt?.running === true);
+    staleRuns += stale.length;
+    for (const attempt of stale) void attempt?.ran.finally(staleReturned);
+    shown = undefined;
+    settling = undefined;
     messages.add.error = "";
     messages.add.notice = "";
     addSheetClosed();
@@ -150,7 +180,8 @@
 
   /** 端末の追加の、長い操作の途中で閉じるときの決まり（4.2 の端末の行）。 */
   const addGuard = $derived.by<SheetGuard | null>(() => {
-    if (comparing && !sasDone) return SAS_HOLD_GUARD;
+    const sas = sasGuard(shown);
+    if (sas !== null) return sas;
     const starting = qrStarting;
     if (starting !== undefined)
       return {
@@ -233,13 +264,13 @@
   // 詳細の結果の文（`messages.device`）が属する端末（F4）。同じ端末を開き直したら保ち、別の端末を開いたら切り替える。
   let deviceResult = $state<string>();
   $effect(() => {
-    const shown = addOpen;
+    const open = addOpen;
     const device = selected?.device_key;
     const current = selected;
     untrack(() => {
       if (current !== undefined) lastShown = current;
-      if (addShown && !shown) addSheetClosed();
-      addShown = shown;
+      if (addShown && !open) addSheetClosed();
+      addShown = open;
       if (device !== undefined && device !== deviceResult) {
         messages.device.error = "";
         messages.device.notice = "";
@@ -252,11 +283,69 @@
     invite = "";
     name = "";
     kind = "browser";
-    sid = "";
     scanning = false;
-    comparing = false;
     formError = "";
     formNotice = "";
+    entryKey += 1;
+    // 閉じた試行は精算に移り、ガードに戻らない（2.7）。
+    const attempt = shown;
+    if (attempt === undefined) return;
+    shown = undefined;
+    settling = attempt;
+    attempt.markClosed();
+  }
+
+  // 閉じた後の読み直し（2.5）: 試行のアカウントの API で副作用なしに読み、表示のための取り直しは応答のアカウントを
+  // 照合してから代入する。
+  const attemptEnv: AttemptEnv = {
+    read: (account) =>
+      deviceEnv().devices(account.api.withSignal(AbortSignal.timeout(DEVICE_REFRESH_TIMEOUT_MS))),
+    display: async (account) => {
+      const shownList = await app.refresh(account.accountId);
+      if (shownList === undefined) return false;
+      void app.refreshMembership().catch(ignore);
+      return true;
+    },
+    current: () => app.account,
+  };
+
+  /** 「絵文字で照合する」（照合コードの欄の出口。2.1: 走っている試行も、返っていない試行も無いときだけ）。 */
+  function startSas(sid: string): void {
+    const account = app.account;
+    if (account === undefined || busy || shown !== undefined || sasPending) return;
+    if (qrJob !== undefined || qrStarting !== undefined || kitJob !== undefined) return;
+    messages.add.error = "";
+    messages.add.notice = "";
+    formError = "";
+    formNotice = "";
+    // 新しい試行を始めたら、前の試行の閉じた後の文は一覧の上から消す（2.1）。
+    settling = undefined;
+    const attempt = new D1SasAttempt(account, pageLifetime.signal, attemptEnv);
+    shown = attempt;
+    const deviceName = name.trim() || "新しい端末";
+    void attempt.run((ui, signal, offered) =>
+      runD1Sas(
+        account,
+        sid,
+        deviceName,
+        {
+          offerSas: (...args) => deviceEnv().offerSas(...args),
+          before: (wait) => checkLogBasis(account, wait),
+          after: () => app.refreshMembership(),
+          pollMs: 3000,
+        },
+        ui,
+        signal,
+        offered,
+      ),
+    );
+  }
+
+  /** 失敗の後の「照合画面を閉じる」: 入力の段階に戻す（`run` が返った後だけ出る。2.7）。 */
+  function resetSas(): void {
+    if (shown?.running !== false) return;
+    shown = undefined;
+    entryKey += 1;
   }
 
   function kitPublicationPending(device: DeviceInfo): boolean {
@@ -337,7 +426,8 @@
     return guarded(async () => {
       const account = app.account;
       if (account === undefined) return;
-      if (qrJob !== undefined || comparing) return;
+      // 照合の欄を出している間と、返っていない照合の試行がある間は始めない（2.7。ボタンの無効だけに頼らない）。
+      if (qrJob !== undefined || shown !== undefined || sasPending) return;
       if (kitJob !== undefined) {
         messages.add.error =
           "作成中のキットがあります。キットのページで保存と確認を続けてください。";
@@ -420,44 +510,6 @@
         },
         basis,
       );
-  }
-
-  async function runSas(ui: SasUi, signal: AbortSignal): Promise<void> {
-    const account = app.account;
-    if (!account) return;
-    await checkLogBasis(account, signal);
-    const job = await deviceEnv().offerSas(
-      account,
-      normalizedSid,
-      name.trim() || "新しい端末",
-      ui,
-      signal,
-    );
-    try {
-      /* oxlint-disable eslint/no-await-in-loop -- Poll this attempt's account and exact device. */
-      while (!signal.aborted) {
-        if (await job.completed()) {
-          signal.throwIfAborted();
-          await app.refreshMembership().catch(ignore);
-          if (!signal.aborted) messages.add.notice = "端末が追加されました。";
-          return;
-        }
-        await sleep(3000, signal);
-      }
-      /* oxlint-enable eslint/no-await-in-loop */
-      signal.throwIfAborted();
-    } finally {
-      await job.finish().catch(ignore);
-    }
-  }
-
-  /** 照合の試行が終わるまで、照合の部品を外さない（シートを閉じない）。試行の処理は `runSas` のまま。 */
-  async function runSasInSheet(ui: SasUi, signal: AbortSignal): Promise<void> {
-    try {
-      await runSas(ui, signal);
-    } finally {
-      sasDone = true;
-    }
   }
 
   // 検査だけ。承認（「追加する」）まで登録を始めず、読んだ文字列を記録も外部送信もしない。
@@ -679,6 +731,26 @@
       <!-- 追加のシートを閉じたあと: 操作の様子と続ける手段を一か所だけ（4.2）。 -->
       {#if messages.add.error}<p class="error" role="alert">{messages.add.error}</p>{/if}
       {#if messages.add.notice}<p class="success" role="status">{messages.add.notice}</p>{/if}
+      {#if settling?.listLine}
+        <!-- 閉じた照合の試行の文（4.3 の契約 3・4。確かめてから。一か所だけ）。 -->
+        {@const attempt = settling}
+        {@const line = settling.listLine}
+        <p class={line.tone} role={line.tone === "error" ? "alert" : "status"}>{line.text}</p>
+        {#if line.retry}
+          <div class="actions">
+            <button
+              type="button"
+              class="secondary"
+              disabled={attempt.recheck === "checking"}
+              onclick={() => {
+                if (settling === attempt) void attempt.check();
+              }}
+            >
+              もう一度確かめる
+            </button>
+          </div>
+        {/if}
+      {/if}
       {#if qrJob || (kitJob && !waitingForKit)}
         <div class="actions">
           {#if qrJob}
@@ -852,16 +924,8 @@
       新しい端末の「この端末を追加してもらう」に出るコード（rime-pair:…）を貼り付けます。
       復旧キットの場合は、キットのページで「最初のキットを作る・作り直す」を選んでコードを作り、ここで種類を「復旧キット」にしてください。
     </p>
-    {#if comparing}
-      <SasSession
-        role="d1"
-        page={pageLifetime.signal}
-        run={runSasInSheet}
-        close={() => {
-          comparing = false;
-          sid = "";
-        }}
-      />
+    {#if shown !== undefined}
+      <D1SasPanel attempt={shown} controller={sheets} onReset={resetSas} />
     {:else}
       <details>
         <summary>停止した端末からの照合情報</summary>
@@ -926,6 +990,7 @@
               scanning ||
               kitJob !== undefined ||
               qrJob !== undefined ||
+              sasPending ||
               invite.trim() === "" ||
               load?.full === true}
           >
@@ -934,37 +999,13 @@
         </div>
       </form>
       {#if kind === "browser" && !scanning && !qrJob && !qrStarting && !kitJob}
-        <form
-          autocomplete="off"
-          onsubmit={(event) => {
-            event.preventDefault();
-            if (!busy && isSid(normalizedSid)) {
-              messages.add.error = "";
-              messages.add.notice = "";
-              formError = "";
-              formNotice = "";
-              sasDone = false;
-              comparing = true;
-            }
-          }}
-        >
-          <label for="sas-code">照合コード（カメラなし）</label>
-          <input
-            id="sas-code"
-            bind:value={sid}
-            spellcheck="false"
-            autocapitalize="off"
-            autocorrect="off"
-          />
-          <p class="muted">追加する端末の画面に表示された 32 桁のコードを入力してください。</p>
-          <button
-            type="submit"
-            class="secondary"
-            disabled={busy || !isSid(normalizedSid) || load?.full === true}
-          >
-            絵文字で照合する
-          </button>
-        </form>
+        {#if sasPending}
+          <!-- 閉じた試行の `run` が返るまで、新しい開始を抑止する（2.7）。 -->
+          <p class="notice" role="status">{sasWaitLine}</p>
+        {/if}
+        {#key entryKey}
+          <SasCodeEntry disabled={busy || load?.full === true || sasPending} onSubmit={startSas} />
+        {/key}
       {/if}
     {/if}
     {#if qrStarting}

@@ -10,6 +10,7 @@ import type { DeviceInfo } from "@rime/api-types";
 import {
   cancelRevocation,
   cancelTransfer,
+  devices,
   pairingInvite,
   revokeDevice,
   transfers,
@@ -30,6 +31,8 @@ export interface DeviceEnv {
   cancelTransfer: typeof cancelTransfer;
   transfers: typeof transfers;
   pairingInvite: typeof pairingInvite;
+  /** 照合済みで閉じた試行の読み直し（docs/ui-s5-plan.md 2.5。副作用の無い取得）。 */
+  devices: typeof devices;
 }
 
 // 呼ぶときに読む（試験の差し替え〔vi.mock〕も、そのまま効く）。
@@ -41,6 +44,7 @@ const pageEnv: DeviceEnv = {
   cancelTransfer: (...args) => cancelTransfer(...args),
   transfers: (...args) => transfers(...args),
   pairingInvite: (...args) => pairingInvite(...args),
+  devices: (...args) => devices(...args),
 };
 
 let harnessEnv: DeviceEnv | undefined;
@@ -109,21 +113,75 @@ export const KIT_PUBLISHING_GUARD: SheetGuard = {
   leave: "閉じる",
 };
 
+/** D1 の照合の試行の段階（docs/ui-s5-plan.md 2.1）。前にしか進まない。 */
+export type SasStage =
+  | "preparing"
+  | "waiting"
+  | "comparing"
+  | "waiting-mac"
+  | "verified"
+  | "completing"
+  | "ending"
+  | "ended";
+
+/** 照合の前（閉じれば止まる）。「照合を中止しますか？」（L99）。 */
+const SAS_BEFORE = {
+  reason: "照合中は、下に引いても外を押しても閉じません。",
+  closeLabel: "中止",
+  title: "照合を中止しますか？",
+  stay: "照合を続ける",
+  leave: "中止して閉じる",
+} as const;
+
+/** 確かめの窓の本文（docs/ui-sheets.md 4.3 の表）。準備中だけ照合コードの一文を含む。 */
+export const SAS_STOP_BODY = {
+  preparing:
+    "中止すると、この照合は続けられません。この端末からは追加を進めません。入力した照合コードは、もう使えないことがあります。追加し直すときは、新しい照合コードから始めます。",
+  comparing:
+    "中止すると、この照合は続けられません。この端末からは追加を進めません。追加し直すときは、新しい照合コードから始めます。",
+} as const;
+
+/** 照合済み（`verified`・完了待ち）。閉じても追加が止まるとは限らない（「閉じますか？」。L99）。 */
+const SAS_VERIFIED = {
+  reason: "追加を進めている間は、下に引いても外を押しても閉じません。",
+  closeLabel: "閉じる…",
+  title: "追加の途中で閉じますか？",
+  body: "照合は済み、この端末で追加を進めています。閉じると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、閉じたあと一覧を読み直して確かめます。",
+  stay: "シートに戻る",
+  leave: "閉じる",
+  // 照合済みで別のルートへ移るとき（docs/ui-s5-plan.md 4 章・13 章の 5）。
+  away: {
+    title: "この画面を離れますか？",
+    body: "照合は済み、この端末で追加を進めています。離れると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、戻ったあと端末の一覧で確かめてください。",
+    leave: "離れる",
+  },
+} as const;
+
 /**
- * D1 の照合（SAS）の間（UI-S4。S5 の前の形）。今の照合の部品（`SasSession`）は外れると照合を止めるので、照合の
- * 途中はシートを閉じない。止め方は今の照合の画面のボタンのまま（4.3 の確かめの窓と段階ごとの文は S5）。
+ * D1 の照合の試行から作るガード（docs/ui-s5-plan.md 2.2・2.3）。段階の鍵は試行の id と段階なので、確かめの窓の間に
+ * 段階が進む・試行が終わる・別の試行になると、制御が実行せずに選び直させる（4.3 の契約 2）。`ending`・`ended`
+ * （照合前の失敗の終端の後・`run` の後）はガードなし。
  */
-export const SAS_HOLD_GUARD: SheetGuard = {
-  stage: "sas",
-  reason:
-    "照合の途中は、このシートを閉じません。止めるときは、照合の画面の中止のボタンを押してください。",
-  closeLabel: "",
-  title: "",
-  body: "",
-  stay: "",
-  leave: "",
-  hold: true,
-};
+export function sasGuard(
+  attempt: { id: string; stage: SasStage; stop: () => void } | undefined,
+): SheetGuard | null {
+  if (attempt === undefined) return null;
+  const { id, stage } = attempt;
+  const common = {
+    stage: `sas:${id}:${stage}`,
+    protectLeave: true,
+    stop: () => {
+      attempt.stop();
+    },
+  };
+  if (stage === "ending" || stage === "ended") return null;
+  if (stage === "verified" || stage === "completing") return { ...common, ...SAS_VERIFIED };
+  return {
+    ...common,
+    ...SAS_BEFORE,
+    body: stage === "preparing" ? SAS_STOP_BODY.preparing : SAS_STOP_BODY.comparing,
+  };
+}
 
 /** 端末の詳細の失効・失効の取り消しの送信中（4.2: 確かめの窓を出さず、五つの手段のどれでも閉じない）。 */
 export const DEVICE_SENDING_GUARD: SheetGuard = {
