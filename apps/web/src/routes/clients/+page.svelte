@@ -774,7 +774,6 @@
     else if (status === "unreadable")
       markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
     else {
-      markNotes.delete(ALL_MARKS);
       if (status === "pending" && (shown === undefined || shown.text === ELSEWHERE))
         markNotes.set(client, { text: ONCE_TEXT.pending, check: true });
       else if (
@@ -796,7 +795,6 @@
       markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
       return;
     }
-    markNotes.delete(ALL_MARKS);
     // この文書で走っている (C) の印は、その操作の終わりに片付く（門の文は「まだ送っています」）。
     const held = marked;
     const shown = markNotes.get(client);

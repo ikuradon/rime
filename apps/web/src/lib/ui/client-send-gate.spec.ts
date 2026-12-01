@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import type { LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
 import { ApiClient } from "../api/index.ts";
 import { clientBasis, recheckClient, withClientSection } from "./client-send-gate.ts";
-import { readMarks } from "./client-once.ts";
+import { indexedDbMarks, readMarks } from "./client-once.ts";
 import { logoutClient, resumeLogouts } from "./client-logout.ts";
 import { append, ClientDeferred, type ClientSettings } from "./client-settings.ts";
 import { fakeLocks } from "./send-gate-test-support.ts";
@@ -153,6 +153,51 @@ test("保存済みの切断が初めて追記を送る前に、同じ ID と元�
   await expect(recheckClient(b, client, () => Promise.resolve(row))).resolves.toMatchObject({
     pending: [{ outcome: "unknown" }],
     competition: { head, client },
+  });
+});
+
+test("旧い印を照合して最初の完了世代を発行する", async () => {
+  const { b, landed } = documents();
+  const stale = await clientBasis(accountId);
+  const decision = { ...restrict, effect: { kind: "revoke" } } as const;
+  await indexedDbMarks.put({
+    key: `${accountId}:${client}:${operationId}`,
+    accountId,
+    client,
+    operationId,
+    decision,
+    attempts: [{ ...head }],
+  });
+  await expect(withClientSection(b, client, (_, begin) => begin(stale))).rejects.toMatchObject({
+    reason: "pending",
+  });
+  landed(decision);
+  await expect(recheckClient(b, client, () => Promise.resolve(row))).resolves.toMatchObject({
+    state: { generation: expect.any(String) },
+    settled: ["recorded"],
+  });
+  await expect(withClientSection(b, client, (_, begin) => begin(stale))).rejects.toMatchObject({
+    reason: "stale",
+  });
+});
+
+test("版 3 の切断は接続の世代も含めて追記の後続と比較する", async () => {
+  const { a, b, landed, at } = documents();
+  const target = {
+    kind: "active",
+    signerKey,
+    sessionGeneration: 7,
+    activationId: operationId,
+  } as const;
+  const decision = { ...restrict, effect: { kind: "logout", target } } as const;
+  await withClientSection(a, client, async (scoped) => {
+    scoped.section?.logout(logout);
+    await scoped.log.appendDecision(at(), decision);
+  });
+  landed({ ...decision, effect: { kind: "logout", target: { ...target, sessionGeneration: 8 } } });
+  await expect(readMarks(accountId)).resolves.toMatchObject([{ decision, logout }]);
+  await expect(recheckClient(b, client, () => Promise.resolve(row))).resolves.toMatchObject({
+    settled: ["not_recorded"],
   });
 });
 

@@ -909,7 +909,7 @@ test("N2: a re-approval resumed in place is shown as done even when the list fet
   expect(narrowingText()).toContain("残す許可を承認し直しました");
   expect(narrowingText()).not.toMatch(/すべて取り消/u);
   // 一覧は確かめられない（古いかもしれない）と、別に伝える。
-  expect(screen.getByTestId("list-unconfirmed")).toBeTruthy();
+  expect(await screen.findByTestId("list-unconfirmed")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "承認し直しを続ける" })).toBeNull();
 });
 
@@ -1309,6 +1309,7 @@ test("legacy (API 1): a verified stop and a confirmed block carry the note on wo
   expect(narrowingText()).toContain(
     `この操作は止まりました（この操作で許可は付与されません）。${LEGACY_NOTE}`,
   );
+  await waitForListIdle();
   const [block] = await sheet().findAllByRole("button", { name: "ブロックする" });
   await user.click(required(block, "block button"));
   // 版 1 のブロックの確かめの窓も、同じ添え書きを持つ（8 章の 2）。
