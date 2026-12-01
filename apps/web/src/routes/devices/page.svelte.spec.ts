@@ -236,7 +236,8 @@ test("SAS accepts a pasted upper-case code with surrounding spaces and submits l
   const user = userEvent.setup();
   await user.click(code);
   await user.paste(`  ${"AB".repeat(16)}  `);
-  expect(code.value).toBe(`  ${"AB".repeat(16)}  `);
+  expect(code.value).toBe("ab".repeat(16));
+  expect(code.getAttribute("inputmode")).toBe("text");
   expect(submit.disabled).toBe(false);
   expect(mocks.offerSas).not.toHaveBeenCalled();
   await fireEvent.click(submit);

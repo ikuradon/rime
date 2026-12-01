@@ -150,7 +150,7 @@
       ? "追加する端末の画面に出ている 32 桁の英数字を入力してください。"
       : "追加する端末の画面に出ている 8 桁の数字を入力してください。"}
   </p>
-  <div aria-live="polite" class="error">{error}</div>
+  <div aria-live="polite" class:error={error !== ""}>{error}</div>
   <span aria-live="polite" class="sr-only">{announced ? "8 桁を入力しました" : ""}</span>
   <button type="button" class="secondary" onclick={toggle}>
     {legacy ? "8 桁の数字のコードを入力する" : "32 桁の英数字のコードを入力する（古い形）"}
