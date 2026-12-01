@@ -411,6 +411,8 @@ export class ConnectFlow {
       }
       const permissions = templatePermissions(this.template, target.info.requestedRaw);
       const result = await env.signer(account).connectOutbound(target.uri, permissions);
+      // 送っている間に失効して別のアカウントを登録したら、前のアカウントの結果を出さない（版 2 と同じ。L107 の I1）。
+      if (app.account !== account) return;
       if (result.kind === "completed") {
         this.outcome = { tone: "success", text: CONNECTED };
         this.#clearPasted(target.uri);
@@ -418,7 +420,7 @@ export class ConnectFlow {
         this.outcome = { tone: "error", text: NOT_CONNECTED };
       }
     } catch (cause) {
-      this.outcome = { tone: "error", text: describeError(cause) };
+      if (app.account === account) this.outcome = { tone: "error", text: describeError(cause) };
     } finally {
       session.sending = false;
     }

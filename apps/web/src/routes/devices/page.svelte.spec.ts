@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
+import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
 
 const now = 2_000_000;
 const mocks = vi.hoisted(() => ({
@@ -67,6 +68,18 @@ vi.mock("../../lib/camera/scanner.ts", async (original) => ({
 
 const { default: Page } = await import("./+page.svelte");
 
+// UI-S4（docs/ui-sheets.md 1 章）: 端末の追加と、端末の詳細（失効・失効の取り消し）はシートに移った。試験は、
+// 一覧のボタンからシートを開いてから、今までと同じことを確かめる（jsdom の dialog は薄い差し替え）。
+async function openAdd(): Promise<void> {
+  await fireEvent.click(await screen.findByRole("button", { name: "端末を追加する" }));
+}
+
+async function openDevice(name: RegExp): Promise<void> {
+  await fireEvent.click(await screen.findByRole("button", { name }));
+}
+
+let restoreDialog = (): void => {};
+
 const listWith = (device: ReturnType<typeof kit>) => ({
   account_id: "aa".repeat(32),
   user_key: "bb".repeat(32),
@@ -75,6 +88,7 @@ const listWith = (device: ReturnType<typeof kit>) => ({
 });
 
 beforeEach(() => {
+  restoreDialog = installDialogShim();
   camera = fakeCamera();
   mocks.addDevice.mockResolvedValue({ finish: mocks.finish });
   vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
@@ -82,6 +96,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  restoreDialog();
+  document.body.removeAttribute("style");
   mocks.members = undefined;
   vi.clearAllMocks();
 });
@@ -90,6 +106,7 @@ test("a kit in its grace period shows the 4.6 message and can be cancelled", asy
   mocks.list = listWith(kit("revocation_pending", now + 3 * 86_400));
   render(Page);
   expect(await screen.findByText(/キットの失効が 3 日後 に効きます/u)).toBeTruthy();
+  await openDevice(/^Kit/u);
   expect(screen.getByRole("button", { name: "失効を取り消す" })).toBeTruthy();
 });
 
@@ -97,6 +114,7 @@ test("a stale list whose grace already ended shows no cancel button and refreshe
   mocks.list = listWith(kit("revocation_pending", now));
   render(Page);
   expect(await screen.findByText(/失効の期限に達しました/u)).toBeTruthy();
+  await openDevice(/^Kit/u);
   expect(screen.queryByRole("button", { name: "失効を取り消す" })).toBeNull();
   expect(screen.queryByText(/あと 1 時間/u)).toBeNull();
   await waitFor(() => {
@@ -118,6 +136,7 @@ test("a kit's publication failure remains retryable without offering the kit aga
   });
   mocks.finish.mockImplementationOnce(() => Promise.resolve());
   render(Page);
+  await openAdd();
   await fireEvent.input(screen.getByLabelText("招待コード"), {
     target: { value: "rime-pair:test" },
   });
@@ -151,6 +170,7 @@ mocks.list = undefined;
 test("scanning a valid invite fills the field and registers nothing until 追加する", async () => {
   mocks.list = listWith(kit("active", 0));
   render(Page);
+  await openAdd();
   await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
   await waitFor(() => {
     expect(camera.workers[0]?.posted.length).toBeGreaterThan(0);
@@ -176,6 +196,7 @@ test("a QR for another purpose is refused without filling the field or echoing i
     throw new Error("invalid");
   });
   render(Page);
+  await openAdd();
   await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
   await waitFor(() => {
     expect(camera.workers[0]?.posted.length).toBeGreaterThan(0);
@@ -192,6 +213,7 @@ test("a refused camera leaves QR paste and explicit SAS selection available", as
   mocks.list = listWith(kit("active", 0));
   camera.deny("NotAllowedError");
   render(Page);
+  await openAdd();
   await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
   const alert = await screen.findByRole("alert");
   expect(alert.textContent).toContain("カメラの使用が許可されませんでした");
@@ -206,6 +228,7 @@ test("SAS accepts a pasted upper-case code with surrounding spaces and submits l
   mocks.list = listWith(kit("active", 0));
   mocks.offerSas.mockRejectedValue(new Error("test offer stopped"));
   render(Page);
+  await openAdd();
   const code = screen.getByLabelText<HTMLInputElement>("照合コード（カメラなし）");
   const submit = screen.getByRole<HTMLButtonElement>("button", { name: "絵文字で照合する" });
   expect(code.getAttribute("autocapitalize")).toBe("off");
@@ -226,6 +249,7 @@ test("leaving the page while the permission prompt is open stops the late stream
   mocks.list = listWith(kit("active", 0));
   const grant = camera.hold();
   const view = render(Page);
+  await openAdd();
   await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
   await waitFor(() => {
     expect(camera.requests).toHaveLength(1);
@@ -241,6 +265,7 @@ test("leaving the page while the permission prompt is open stops the late stream
 test("cancelling stops every track and the worker", async () => {
   mocks.list = listWith(kit("active", 0));
   render(Page);
+  await openAdd();
   await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
   await waitFor(() => {
     expect(camera.workers).toHaveLength(1);
@@ -253,6 +278,7 @@ test("cancelling stops every track and the worker", async () => {
 test("a double detection fills the field once", async () => {
   mocks.list = listWith(kit("active", 0));
   render(Page);
+  await openAdd();
   await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
   await waitFor(() => {
     expect(camera.workers[0]?.posted.length).toBeGreaterThan(0);
@@ -269,6 +295,7 @@ test("a double detection fills the field once", async () => {
 test("追加する is disabled while the camera is open, so a late detection cannot be wiped by add()", async () => {
   mocks.list = listWith(kit("active", 0));
   render(Page);
+  await openAdd();
   const add = await screen.findByRole<HTMLButtonElement>("button", { name: "追加する" });
   const field = screen.getByLabelText<HTMLTextAreaElement>("招待コード");
   await fireEvent.input(field, { target: { value: INVITE } });
@@ -288,6 +315,7 @@ test("hiding the page or pagehide stops every track and sends the user to the pa
   mocks.list = listWith(kit("active", 0));
   const hidden = vi.spyOn(document, "visibilityState", "get");
   render(Page);
+  await openAdd();
   await fireEvent.click(await screen.findByRole("button", { name: "QR を読み取る" }));
   await waitFor(() => {
     expect(camera.workers[0]?.posted.length).toBeGreaterThan(0);

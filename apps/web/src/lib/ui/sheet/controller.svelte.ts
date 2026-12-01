@@ -31,7 +31,16 @@ import {
 } from "./sheet-url.ts";
 
 /** 閉じようとした入力元（2.3）。背景・引くは理由の一行だけ、ほかは確かめの窓。 */
-export type CloseSource = "close" | "escape" | "back" | "backdrop" | "drag" | "stop" | "navigate";
+export type CloseSource =
+  | "close"
+  | "escape"
+  | "back"
+  | "backdrop"
+  | "drag"
+  | "stop"
+  | "navigate"
+  /** シートの中の明示の操作の確かめ（失効など。`ask`）。シートは閉じない。 */
+  | "action";
 
 /** 長い操作の途中で閉じない間の決まり（4 章）。ページが、操作の段階から作る。 */
 export interface SheetGuard {
@@ -51,6 +60,24 @@ export interface SheetGuard {
   protectLeave?: boolean;
   /** 「中止して閉じる」を選んだときに操作を止める（止められる操作だけ）。 */
   stop?: () => void;
+  /**
+   * 確かめの窓を出さずに閉じない（4.2 の失効の送信中など、短い送信の間）。五つの手段のどれでも閉じず、理由の
+   * 一行（`reason`）だけを出す。アプリの中の遷移も取り消して理由の一行を出す（通知の着地は止めない）。
+   * `title`・`body`・`stay`・`leave` は使わない。
+   */
+  hold?: boolean;
+}
+
+/** シートの中の明示の操作の確かめ（1 章: 端末の失効の `window.confirm` の置き換え）。 */
+export interface SheetQuestion {
+  /** 文が属する対象と段階。確かめの窓を出している間に `current()` と食い違ったら、窓を閉じて選び直してもらう。 */
+  stage: string;
+  title: string;
+  body: string;
+  /** 「戻る」側（焦点を置く側）。 */
+  stay: string;
+  /** 実行する側。 */
+  leave: string;
 }
 
 export interface OpenSheet extends SheetTarget {
@@ -120,6 +147,13 @@ export class SheetController {
   #opener: HTMLElement | null = null;
   #returnFocus: HTMLElement | null = null;
   #retry: (() => void) | undefined;
+  /**
+   * 今の `notice` が、ガードの理由の一行（背景・引く・`hold`）なら、その段階。段階が終わったら（ガードが外れた・
+   * 別の段階に進んだ）消す。選び直しの文（`STAGE_CHANGED`）は段階に結び付けず、残す（2.3）。
+   */
+  #reasonStage: string | null = null;
+  /** `ask` の確かめの窓の、今の段階と実行。 */
+  #question: { current: () => string | null; run: () => void } | undefined;
   #pendingBack: { expected: string; timer: ReturnType<typeof setTimeout> } | undefined;
   #ownHref: string | undefined;
   #allowNext = false;
@@ -153,17 +187,7 @@ export class SheetController {
         this.#sync(availability);
       });
     });
-    $effect(() => {
-      // 確かめの窓を出している間に段階が変わったら、窓を閉じて選び直してもらう（2.3）。
-      const guard = options.guard?.() ?? null;
-      const confirming = this.confirming;
-      if (confirming === null) return;
-      if (guard === null || guard.stage !== confirming.guard.stage) {
-        untrack(() => {
-          this.#dismissConfirm(STAGE_CHANGED);
-        });
-      }
-    });
+    this.#followStages(options);
     $effect(() => {
       // ガードが外れたら（長い操作が終わった）、開いているシートが今も開けるかを照合し直す。ガード中に開けなく
       // なった（表示中の失効など）シートは、ここで 3.3 のふつうの閉じ方で閉じる（先に始まった遷移を優先する分岐を
@@ -187,6 +211,25 @@ export class SheetController {
     });
   }
 
+  /** 段階の変化に、確かめの窓と理由の一行を合わせる（2.3）。 */
+  #followStages(options: SheetControllerOptions): void {
+    $effect(() => {
+      // 確かめの窓を出している間に段階が変わったら、窓を閉じて選び直してもらう。
+      const confirming = this.confirming;
+      if (confirming === null || this.#stageMatches(confirming)) return;
+      untrack(() => {
+        this.#dismissConfirm(STAGE_CHANGED);
+      });
+    });
+    $effect(() => {
+      // ガードの理由の一行は、その段階の間だけ出す（「送っています…」が送信の後に残らない）。
+      const stage = options.guard?.()?.stage ?? null;
+      untrack(() => {
+        this.#expireReason(stage);
+      });
+    });
+  }
+
   /** ガードがあり、まだ確かめの窓で閉じると決めていない。 */
   get guarded(): boolean {
     return !this.#confirmed && this.#guard() !== null;
@@ -207,6 +250,7 @@ export class SheetController {
     this.#opener = active instanceof HTMLElement && active !== document.body ? active : null;
     this.pageNotice = null;
     this.notice = null;
+    this.#reasonStage = null;
     this.sheet = { ...target, fromUrl: false };
     await this.#step("opening", () =>
       this.#own(withSheet(new URL(location.href), this.#options.kinds, target), {
@@ -222,6 +266,7 @@ export class SheetController {
     const target = { kind, params };
     if (!validTarget(this.#options.kinds, target)) return;
     this.notice = null;
+    this.#reasonStage = null;
     // 今のシートを閉じてから開く（重ねない）。その間に URL の照合が走っても、元のシートを開き直さない。
     await this.#step("opening", async () => {
       this.sheet = null;
@@ -242,11 +287,30 @@ export class SheetController {
       void this.#commitClose();
       return;
     }
-    if (source === "backdrop" || source === "drag") {
-      this.notice = guard.reason;
+    if (source === "backdrop" || source === "drag" || guard.hold === true) {
+      this.#showReason(guard);
       return;
     }
     this.#showConfirm(source, guard);
+  }
+
+  /**
+   * シートの中の明示の操作を、確かめの窓で確かめてから行う（1 章: 端末の失効）。シートは閉じない。`current` は
+   * 今の対象と段階（`question.stage` と同じなら、窓の文が今に合っている）。食い違ったら実行せずに選び直してもらう。
+   */
+  ask(question: SheetQuestion, current: () => string | null, run: () => void): void {
+    if (this.sheet === null || this.busy !== "idle" || this.confirming !== null) return;
+    if (this.#guard() !== null || current() !== question.stage) return;
+    this.#question = { current, run };
+    this.#showConfirm("action", {
+      stage: question.stage,
+      reason: "",
+      closeLabel: "",
+      title: question.title,
+      body: question.body,
+      stay: question.stay,
+      leave: question.leave,
+    });
   }
 
   /** 確かめの窓の「戻る」側。シートに戻り、処理はそのまま続く。 */
@@ -257,8 +321,18 @@ export class SheetController {
   /** 確かめの窓の「中止して閉じる」「閉じる」。段階が変わっていたら実行しない。 */
   leave(): void {
     const confirming = this.confirming;
-    const guard = this.#guard();
     if (confirming === null) return;
+    if (confirming.source === "action") {
+      const question = this.#question;
+      if (question === undefined || !this.#stageMatches(confirming)) {
+        this.#dismissConfirm(STAGE_CHANGED);
+        return;
+      }
+      this.#dismissConfirm(null);
+      question.run();
+      return;
+    }
+    const guard = this.#guard();
     if (guard === null || guard.stage !== confirming.guard.stage) {
       this.#dismissConfirm(STAGE_CHANGED);
       return;
@@ -291,6 +365,15 @@ export class SheetController {
   /** 確かめの窓がこちらの指示なしに閉じた（Esc）。「戻る」側と同じ。 */
   confirmClosed(): void {
     if (this.confirming !== null) this.stay();
+  }
+
+  /**
+   * 確かめの窓の文が、今の段階に合っている。閉じるときの窓はガードの段階、シートの中の操作の確かめ（`ask`）は
+   * その対象と段階と比べる（2.3）。
+   */
+  #stageMatches(confirming: Confirming): boolean {
+    if (confirming.source === "action") return this.#question?.current() === confirming.guard.stage;
+    return this.#guard()?.stage === confirming.guard.stage;
   }
 
   #guard(): SheetGuard | null {
@@ -338,11 +421,25 @@ export class SheetController {
     this.#sync();
   }
 
+  /** ガードの段階が変わった（終わった）。その前の段階の理由の一行なら消す（選び直しの文は残す）。 */
+  #expireReason(stage: string | null): void {
+    if (this.#reasonStage === null || this.#reasonStage === stage) return;
+    this.notice = null;
+    this.#reasonStage = null;
+  }
+
+  /** ガードの理由の一行を出す。その段階が終わったら消す。 */
+  #showReason(guard: SheetGuard): void {
+    this.notice = guard.reason;
+    this.#reasonStage = guard.stage;
+  }
+
   #showConfirm(source: CloseSource, guard: SheetGuard, retry?: () => void): void {
     if (this.confirming !== null) return;
     this.#returnFocus ??= sheetFocus();
     this.#retry = retry;
     this.notice = null;
+    this.#reasonStage = null;
     this.confirming = { source, guard };
   }
 
@@ -350,11 +447,16 @@ export class SheetController {
     if (this.confirming === null) return;
     this.confirming = null;
     this.#retry = undefined;
-    if (notice !== null) this.notice = notice;
+    this.#question = undefined;
+    if (notice !== null) {
+      this.notice = notice;
+      this.#reasonStage = null;
+    }
     const target = this.#returnFocus;
     this.#returnFocus = null;
     void afterTick(() => {
-      if (target?.isConnected === true) target.focus();
+      // 元の位置のボタンが押せなくなった（確かめた操作の送信中など）ときは、シートの見出しへ。
+      if (target?.isConnected === true && !target.matches(":disabled")) target.focus();
       else document.querySelector<HTMLElement>("dialog.sheet h2")?.focus();
     });
   }
@@ -401,7 +503,9 @@ export class SheetController {
     this.sheet = null;
     this.confirming = null;
     this.notice = null;
+    this.#reasonStage = null;
     this.#retry = undefined;
+    this.#question = undefined;
     this.#returnFocus = null;
     this.#opener = null;
     this.#confirmed = false;
@@ -524,15 +628,22 @@ export class SheetController {
   }
 
   async #restack(current: OpenSheet): Promise<void> {
-    // 確かめの窓を出している間は、窓を出す前に覚えた位置をそのまま使う（窓の中のボタンで上書きしない）。
-    if (this.confirming === null) this.#returnFocus = sheetFocus();
+    // 確かめの窓を出している間は、窓を出す前に覚えた位置をそのまま使う（窓の中のボタンで上書きしない）。窓を出さない
+    // 積み直し（`hold`）の焦点は、窓の戻り先（`#returnFocus`）に残さない（次に開く窓の戻り先を変えない）。
+    const focus = this.confirming === null ? sheetFocus() : null;
     await this.#step("restacking", () =>
       this.#own(withSheet(new URL(location.href), this.#options.kinds, current), {
         state: { sheetDoc: docId, sheetSeq: (sequence += 1) },
       }),
     );
     const guard = this.guarded ? this.#guard() : null;
-    if (guard !== null && this.sheet !== null) this.#showConfirm("back", guard);
+    if (guard === null || this.sheet === null) return;
+    if (guard.hold === true) {
+      this.#showReason(guard);
+      return;
+    }
+    if (focus !== null) this.#returnFocus = focus;
+    this.#showConfirm("back", guard);
   }
 
   #beforeNavigate(navigation: BeforeNavigate): void {
@@ -560,6 +671,11 @@ export class SheetController {
     if (this.busy !== "idle" || this.confirming !== null) return;
     const guard = this.#guard();
     if (guard === null || to === null) return;
+    if (guard.hold === true) {
+      // 短い送信の間は確かめの窓を出さない。遷移は取り消したまま、理由の一行だけを出す（4.2）。
+      this.#showReason(guard);
+      return;
+    }
     const destination = to.url;
     const retry =
       navigation.type === "popstate"

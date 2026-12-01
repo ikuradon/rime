@@ -11,21 +11,38 @@ import {
   type RegistrationLease,
 } from "../lib/storage/index.ts";
 import { bytes, freshFactory, hex, snapshotStorage, tab } from "../lib/storage/test-support.ts";
+import { installDialogShim } from "../lib/ui/components/dialog-test-support.ts";
 
 // Model the router's beforeNavigate callback for a same-document goto. Assert
 // invalidation before unmount so onDestroy cannot make the assertion pass.
-type Before = (event: { from: { route: { id: string } }; to: { route: { id: string } } }) => void;
+// `/devices` is the exception (docs/ui-sheets.md 3.2, UI-S4): its sheets may cancel the navigation, so
+// its page lifetime ends only when the route is actually left (afterNavigate or onDestroy).
+type Before = (event: {
+  type: "goto";
+  from: { route: { id: string } };
+  to: { route: { id: string }; url: URL };
+  complete: Promise<void>;
+  cancel: () => void;
+}) => void;
 const route = vi.hoisted(() => ({
   before: [] as Before[],
   path: "",
   begin: vi.fn<(signal: AbortSignal) => Promise<never>>(),
+  cancel: vi.fn<() => void>(),
 }));
 
 vi.mock("$app/navigation", () => ({
   beforeNavigate: (before: Before) => route.before.push(before),
+  afterNavigate: vi.fn<() => void>(),
   goto: (path: string) => {
     route.before.forEach((before) => {
-      before({ from: { route: { id: route.path } }, to: { route: { id: path } } });
+      before({
+        type: "goto",
+        from: { route: { id: route.path } },
+        to: { route: { id: path }, url: new URL(path, location.href) },
+        complete: Promise.resolve(),
+        cancel: route.cancel,
+      });
     });
     return Promise.resolve();
   },
@@ -104,12 +121,6 @@ const scenarios = [
     component: () => import("./register/+page.svelte"),
   },
   {
-    path: "/devices",
-    kind: "offer",
-    label: "追加する",
-    component: () => import("./devices/+page.svelte"),
-  },
-  {
     path: "/recover",
     kind: "recover",
     label: "復旧を再開",
@@ -120,11 +131,6 @@ const scenarios = [
 async function start(scenario: (typeof scenarios)[number]) {
   const { default: Page } = await scenario.component();
   render(Page);
-  if (scenario.path === "/devices") {
-    await fireEvent.input(screen.getByLabelText("招待コード"), {
-      target: { value: "rime-pair:fixture" },
-    });
-  }
   await fireEvent.click(screen.getByRole("button", { name: scenario.label }));
 }
 
@@ -168,3 +174,57 @@ test.each(scenarios)(
     db.close();
   },
 );
+
+// UI-S4（docs/ui-sheets.md 3.2）: 端末のページの寿命は、取り消せる通知（beforeNavigate）ではなく、実際にルートを
+// 離れたときに終える。追加のシートのガードがアプリの中の遷移を取り消しても、追加の Writer は無効にしない。実際に
+// 離れた（ルートの部品が外れた）ときは、その場で（同期で）無効にし、遅れた書き込みを受け付けない。
+test("/devices: a cancelled same-document goto keeps the offer Writer; leaving the route invalidates it synchronously", async () => {
+  route.path = "/devices";
+  vi.stubGlobal("navigator", { locks });
+  const restoreDialog = installDialogShim();
+  const db = tab(freshFactory());
+  const entered = Promise.withResolvers<RegistrationLease>();
+  const delayed = Promise.withResolvers<void>();
+  const result = Promise.withResolvers<unknown>();
+  route.begin.mockImplementation(async (signal) => {
+    try {
+      const lease = await acquireRegistration(db, {
+        kind: "offer",
+        origin: "https://rime.example",
+        signal,
+      });
+      entered.resolve(lease);
+      await delayed.promise;
+      await saveOp(lease.writer, hex(1), { kind: "late-callback", detail: bytes(2) });
+      throw new Error("late callback was accepted");
+    } catch (error) {
+      entered.reject(error);
+      result.resolve(error);
+      throw error;
+    }
+  });
+  const { default: Page } = await import("./devices/+page.svelte");
+  const view = render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "端末を追加する" }));
+  await fireEvent.input(screen.getByLabelText("招待コード"), {
+    target: { value: "rime-pair:fixture" },
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "追加する" }));
+  const lease = await entered.promise;
+  // 追加の準備中（ガード中）のシートが、アプリの中の遷移を取り消す。ページの寿命は終えない。
+  await goto("/");
+  expect(route.cancel).toHaveBeenCalled();
+  expect(lease.signal.aborted).toBe(false);
+  expect(() => registrationSignal(lease.writer)).not.toThrow();
+  // 実際にルートを離れた（部品が外れた）ときは、その場で無効にする。
+  view.unmount();
+  expect(lease.signal.aborted).toBe(true);
+  expect(() => registrationSignal(lease.writer)).toThrow(/abort/iu);
+  await lease.end();
+  const afterRelease = await snapshotStorage(db);
+  delayed.resolve();
+  expect(await result.promise).toMatchObject({ name: "AbortError" });
+  expect(await snapshotStorage(db)).toEqual(afterRelease);
+  db.close();
+  restoreDialog();
+});

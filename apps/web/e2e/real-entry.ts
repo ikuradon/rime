@@ -10,6 +10,8 @@ export interface HarnessApp {
   kits?: number;
   /** 接続のシートの処理を作り物にする（`routes/ui-harness/harness-connect.ts`）。 */
   connect?: { shared?: boolean };
+  /** 端末のシートの処理を作り物にする（`routes/ui-harness/harness-devices.ts`）。 */
+  devices?: boolean;
 }
 
 /** この窓の文書（再読み込みの後も）を、作り物の起動で始める。`page.goto` より前に呼ぶ。 */
@@ -138,3 +140,77 @@ export const PROBE_ID = "b5529ad7-c06f-46c8-8db4-3f4779c1321c";
 
 export const iPhone = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 export const pc = { viewport: { width: 1280, height: 800 }, isMobile: false, hasTouch: false };
+
+/** 作り物の端末の処理の記録（`routes/ui-harness/harness-devices.ts`。秘密は入れない）。 */
+export interface DevicesLog {
+  addCalls: number;
+  abortedAtStart: number;
+  aborted: number;
+  finishCalls: number;
+  refreshCalls: number;
+  sasCalls: number;
+  revokeCalls: number;
+  cancelCalls: number;
+}
+
+/** 作り物の端末の処理を進める（`devices.ready()` など）。 */
+export async function devicesHook(
+  page: Page,
+  name:
+    | "ready"
+    | "complete"
+    | "kitReady"
+    | "publish"
+    | "finishRevoke"
+    | "releaseRefresh"
+    | "failRevoke"
+    | "sasCompare"
+    | "sasVerify"
+    | "sasFail",
+  argument?: string,
+): Promise<void> {
+  await page.evaluate(
+    ([hook, value]) => {
+      const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
+      const devices = hooks["devices"] as Record<string, (value?: string) => void>;
+      devices[hook]?.(value);
+    },
+    [name, argument] as const,
+  );
+}
+
+export function devicesLog(page: Page): Promise<DevicesLog> {
+  return page.evaluate(() => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
+    const devices = hooks["devices"] as { log: () => DevicesLog };
+    return devices.log();
+  });
+}
+
+/** 作り物の照合の、今の段階。 */
+export function sasPhase(page: Page): Promise<string | undefined> {
+  return page.evaluate(() => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
+    const devices = hooks["devices"] as { sasPhase: () => string | undefined };
+    return devices.sasPhase();
+  });
+}
+
+/** 一覧の更新で、端末の状態が変わったことにする（作り物の「サーバ」の一覧を変えて写す）。 */
+export async function setDeviceState(page: Page, key: string, state: string): Promise<void> {
+  await page.evaluate(
+    ([device, value]) => {
+      const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
+      const devices = hooks["devices"] as { stateOf: (key: string, state: string) => void };
+      devices.stateOf(device, value);
+    },
+    [key, state] as const,
+  );
+}
+
+/** 一覧の読み直しを、`releaseRefresh` まで待たせる（この窓の文書と、再読み込みの後の文書の両方）。 */
+export async function holdRefresh(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    sessionStorage.setItem("rimeUiHarnessHoldRefresh", "1");
+  });
+}
