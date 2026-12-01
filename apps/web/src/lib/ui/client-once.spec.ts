@@ -17,6 +17,7 @@ import {
   attemptState,
   classifyReply,
   indexedDbMarks,
+  MarkUnwritable,
   outcomeOf,
   readMarks,
   resetOnceTable,
@@ -122,6 +123,11 @@ function failWrites(matches: (value: object) => boolean) {
 /** 世代を発行して印を片付ける書き込み。 */
 function publicationWrite(value: object): boolean {
   return "marker" in value && value.marker === null;
+}
+
+/** 同じ印に二つ目の試み（送り直しの H）を足す書き込み。 */
+function secondAttemptWrite(value: object): boolean {
+  return "attempts" in value && Array.isArray(value.attempts) && value.attempts.length === 2;
 }
 
 /** 試みの応答を足す書き込み。 */
@@ -234,6 +240,36 @@ describe("送る順と保存の失敗（4.4 の 28。`withClientSection`）", ()
     // 区間を通らない追記は、印を書かない（門の入口は `withClientSection` だけ）。
     await inner.appendDecision(snapshot(H), { ...block, operationId: "op-2" });
     expect(await readMarks(ACCOUNT)).toHaveLength(1);
+  });
+
+  test("(b) 1 回目が応答なしで、送り直し（2 回目）の H だけ書けない: 2 回目は送らず、1 回目の印を残す", async () => {
+    // 1 回目: 外側の鍵の下の (C)。追記の応答が無い（H は進まない）。
+    const first = fakeLog([], () => snapshot(H));
+    await expect(sendOnce(first)).resolves.toMatchObject({ result: "unavailable" });
+    expect(first.sent).toEqual([H]);
+    expect(attemptsOf(await readMarks(ACCOUNT))).toEqual([[{ ...H, section: "string" }]]);
+    // 別の文書: 「確かめる」で head が H のまま → 「前の操作を続ける」。その送り直しの H の保存だけが失敗する。
+    resetOnceTable();
+    const [view] = (await recheck(() => snapshot(H))).pending;
+    expect(view?.resend).toBeDefined();
+    const second = fakeLog([{ result: "appended", seq: 11 }], () => snapshot(H));
+    const storage = failWrites(secondAttemptWrite);
+    const failure = await resumeClientMark(settingsWith(second), required(view)).catch(
+      (cause: unknown) => cause,
+    );
+    storage.mockRestore();
+    // 2 回目は送らない。前の試みが送られているので「操作を始めませんでした」の分類（first）にしない。
+    expect(failure).toBeInstanceOf(MarkUnwritable);
+    expect((failure as MarkUnwritable).first).toBe(false);
+    expect(second.sent).toEqual([]);
+    // 区間が終わった後も、着き得る 1 回目の印（同じ H・応答なし）が残り、門は閉じたまま。
+    expect(attemptsOf(await readMarks(ACCOUNT))).toEqual([[{ ...H, section: "string" }]]);
+    await expect(
+      withClientSection(settingsWith(second), CLIENT, (_, begin) =>
+        begin({ accountId: ACCOUNT, targets: new Map(), blocked: new Set<string>() }),
+      ),
+    ).rejects.toMatchObject({ reason: "pending" });
+    expect(second.sent).toEqual([]);
   });
 
   test("(c) 応答の後に応答を書けない: 印の試みは「応答なし」のまま残り、別の文書は「確かめる」で決める", async () => {

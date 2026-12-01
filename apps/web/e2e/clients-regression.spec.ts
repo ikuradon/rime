@@ -635,9 +635,10 @@ test.describe("5.2.1 の 1 と 4.6 の M6・M9 の足し（UI-S6b）", () => {
     ).toBeVisible();
     await expect(clientSheet(page).getByText(/権限の記録に書かれていません/u)).toHaveCount(0);
     expect(await markCount(page)).toBe(0);
-    // 「確かめる」は、印を片付けて世代を発行した後に読んだ一覧を、その世代に結び付ける（docs/send-once.md §1.2 の 3・
-    // §3。L131 F6 の意図した差: 以前は、ここでもう一度「一覧を更新する」を求めた）。一覧を更新せずに、新しい ID で
-    // 一回だけ切断できる。
+    // 「確かめる」は一つ目の鍵で印と世代を読み、ログと一覧を読んでから、二つ目の鍵で同じ印と世代のままと確かめて
+    // 印を片付け、世代を発行する。その照合の中で読んだ一覧は、この世代に結び付く（docs/send-once.md §1.2 の 2・3、§3。
+    // L131 F6 の意図した差: 以前は、ここでもう一度「一覧を更新する」を求めた）。一覧を更新せずに、新しい ID で一回だけ
+    // 切断できる。
     await closeClientSheet(page);
     const done = await step(page, () => confirmLogout(page, CONNECTED), { ids: true });
     expect(done.logoutIds).toEqual(["logout-2"]);

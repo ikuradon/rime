@@ -728,7 +728,7 @@ test("L131 F6: 「確かめる」の中で読んだ一覧は、二つ目の鍵�
   expect(send).toHaveBeenCalledOnce();
 });
 
-test("L131 F6: 世代を保存できなかった・まだ着き得る試みがある「確かめる」は、一覧を結び付けない", async () => {
+test("L131 F6: まだ着き得る試みがあれば、結び付けた一覧でも送らない。世代を保存できなかった「確かめる」は一覧を結び付けない", async () => {
   const { a, b, at, landed } = documents();
   const first = { ...restrict, effect: { kind: "revoke" } } as const;
   await withClientSection(a, client, (scoped) => scoped.log.appendDecision(at(), first));
