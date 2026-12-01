@@ -249,10 +249,10 @@ export class SendGate {
       return;
     }
     this.#stopPolling();
-    if (this.#writeFailures.has(key)) {
-      this.state = "unwritable";
-    } else if (before.kind !== "ready") {
+    if (before.kind !== "ready") {
       this.state = before.kind;
+    } else if (this.#writeFailures.has(key)) {
+      this.state = "unwritable";
     } else if (this.#needsReconciliation(key, before)) {
       await this.#reconcile(key, locks, store, before, current);
     } else {
@@ -293,9 +293,9 @@ export class SendGate {
         after.markerRevision !== before.markerRevision
       )
         return "changed";
-      const generation = await this.#settle(key, store, before);
-      if (generation === undefined) return "failed";
+      const generation = await this.#settle(key, store, before, current);
       if (!current()) return "changed";
+      if (generation === undefined) return "failed";
       this.#memory.set(key, { generation, list: evidence });
       this.revision += 1;
       return "settled";
@@ -311,6 +311,7 @@ export class SendGate {
     key: string,
     store: SendGateStore,
     before: SendSnapshot,
+    current: () => boolean,
   ): Promise<string | null | undefined> {
     if (before.legacyCompletion === null && markerSettled(before)) return before.generation;
     const saved = before.marker;
@@ -320,6 +321,7 @@ export class SendGate {
     } else if (saved !== null) {
       marker = newMarker("unknown");
       if (!(await store.saveMarker(key, marker))) return undefined;
+      if (!current()) return undefined;
     }
     const generation = marker?.generation ?? crypto.randomUUID();
     return (await store.publish(key, generation, marker, true)) ? generation : undefined;

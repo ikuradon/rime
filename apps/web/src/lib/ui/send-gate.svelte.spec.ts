@@ -4,6 +4,7 @@
 import { flushSync } from "svelte";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { createSendGate, type SendGate, type SendGateOptions } from "./send-gate.svelte.ts";
+import { localSendGateStore } from "./send-gate-store.ts";
 import { fakeLocks, memoryStorage } from "./send-gate-test-support.ts";
 
 const KEY = "device:acct:target";
@@ -229,6 +230,38 @@ test.each([NAME, DONE])("将来の版の %s は読み直しても保存を変え
   expect(run).not.toHaveBeenCalled();
   expect(reconcile).not.toHaveBeenCalled();
   expect(storage.getItem(name)).toBe(future);
+});
+
+test("旧い印の移行中に対象が閉じられたら、発行せずに区間印を残す", async () => {
+  const storage = memoryStorage();
+  storage.setItem(NAME, "old");
+  const locks = fakeLocks();
+  const store = localSendGateStore(storage);
+  const staged = Promise.withResolvers<void>();
+  const write = Promise.withResolvers<void>();
+  let target: string | undefined = KEY;
+  gate({
+    locks,
+    storage,
+    key: () => target,
+    store: {
+      ...store,
+      async saveMarker(key, marker) {
+        const written = await store.saveMarker(key, marker);
+        staged.resolve();
+        await write.promise;
+        return written;
+      },
+    },
+  });
+  await staged.promise;
+  target = undefined;
+  write.resolve();
+  await vi.waitFor(async () => {
+    expect((await locks.query()).held).toEqual([]);
+  });
+  expect(storage.getItem(NAME)).toContain('"state":"unknown"');
+  expect(storage.getItem(DONE)).toBeNull();
 });
 
 test("送る間は鍵と印を持つ。確定した結果で印を消し、次は一覧を照合してから送れる", async () => {
