@@ -54,12 +54,16 @@ pub fn known_sync_rules(id: &Hex32) -> Option<&'static SyncRules> {
   MANIFEST.rules.iter().find(|rule| rule.rules_id == *id)
 }
 
-/// Manifest position if the whole interval through `through` is in one series.
-pub(super) fn series_position(id: &Hex32, through: &SyncRules) -> Option<usize> {
-  position_in(&MANIFEST.rules, id, through)
+pub(super) fn history() -> &'static [SyncRules] {
+  &MANIFEST.rules
 }
 
-fn position_in(rules: &[SyncRules], id: &Hex32, through: &SyncRules) -> Option<usize> {
+/// Manifest position if the whole interval through `through` is in one series.
+pub(super) fn series_position(id: &Hex32, through: &SyncRules) -> Option<usize> {
+  position_in(history(), id, through)
+}
+
+pub(super) fn position_in(rules: &[SyncRules], id: &Hex32, through: &SyncRules) -> Option<usize> {
   let from = rules.iter().position(|rule| rule.rules_id == *id)?;
   let end = rules.iter().position(|rule| rule == through)?;
   if from > end {

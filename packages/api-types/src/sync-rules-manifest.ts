@@ -13,6 +13,13 @@ export const syncRulesManifest = String.raw`{
       "series": 1,
       "decision": "compatible",
       "basis": "F9 R-a1 adds signed marks and the repair grant. Legacy header signatures, record fold and checkpoint bodies keep their acceptance."
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "62b01ab03caf5acde93adc48b0206767d5a2d5d697467fd1e51d1f40302bb564",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "F9 R-a1 review allows interleaved same-series release marks during rollout. A diagnosis still covers the newest mark in the range. Legacy acceptance and shared fold decisions are unchanged."
     }
   ]
 }

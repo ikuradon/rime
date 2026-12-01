@@ -293,8 +293,10 @@ function open(
 - **U1-g A のイベント ID への署名**（サーバ側だけ）: `server::sign_event_id` と `ConsumedSignNonce`（2.2 の整理）。
   端末側の `sign_event`（イベント全体から ID と方針の検査）はそのまま。端末に ID だけへの署名の入口は足さない。
 - **U1-h 権限ログの暗号**（`sync`）: 世代の鍵（暗号化・タグ）の生成、端末鍵への封（`SyncKeyWrap`）、記録の暗号化と
-  ヘッダの署名・検証（`rime/sync/v1/header`）、一意タグの鍵付きハッシュ、世代交代のチェックポイント（タグの作り直しと
+  ヘッダの署名・検証（印無しは `rime/sync/v1/header`、印付きは従来の欄の末尾に `rules_id` を加える
+  `rime/sync/v2/header`）、一意タグの鍵付きハッシュ、世代交代のチェックポイント（タグの作り直しと
   状態の引き継ぎ。復号したチェックポイントの先頭に作者の `wraps_root`・メンバーの版・メンバーの鍵の一覧を置く）。
+  チェックポイントの公開部の grant の印は、0 が grant 無し、1 が通常の grant、2 がログ復旧版の grant（[I6](i6-log-repair.md)）。
   JS/WASM だけで動き、WebCrypto を使わない（4.4.5）。
 - **U1 取り込みの移管の証明**（`import::TakeoverProof`）: `import_nsec` が nsec を扱う間に作る、A の秘密鍵の**知識の証明**
   （serai `dleq` の単一生成元の証明。transcript のラベルは `rime/import/v1/takeover`、サーバの origin・移管先のアカウント・

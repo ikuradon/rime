@@ -70,7 +70,7 @@ pub struct VerifiedRepairRange {
   previous: TrustAnchor,
   end: TrustAnchor,
   boundary: RepairBoundary,
-  last_rule_position: usize,
+  max_rule_position: usize,
   authors: BTreeSet<[u8; 32]>,
   descendants: BTreeSet<[u8; 32]>,
   registrations: [u8; 32],
@@ -125,7 +125,7 @@ impl VerifiedRepairRange {
       || grant.base != self.end.head
       || Some(grant.epoch) != self.end.epoch.checked_add(1)
       || (current_only && r.rules_id != rules.rules_id)
-      || diagnosis_position.is_none_or(|position| position < self.last_rule_position)
+      || diagnosis_position.is_none_or(|position| position < self.max_rule_position)
       || r.api_protocol != u64::from(rules.api_protocol)
       || r.series != u64::from(rules.series)
       || r.previous != self.previous.head
@@ -292,10 +292,28 @@ pub fn check_repair_range(
   entries: &[RepairEntry<'_>],
   registrations: &[RepairEnrollment],
 ) -> Result<VerifiedRepairRange> {
+  check_repair_range_in(
+    previous,
+    boundary,
+    entries,
+    registrations,
+    rules::history(),
+    current_sync_rules(),
+  )
+}
+
+fn check_repair_range_in(
+  previous: &TrustAnchor,
+  boundary: &RepairBoundary,
+  entries: &[RepairEntry<'_>],
+  registrations: &[RepairEnrollment],
+  history: &[SyncRules],
+  current: &SyncRules,
+) -> Result<VerifiedRepairRange> {
   let mut anchor = previous.clone();
   let mut authors = BTreeSet::new();
   let mut heads = BTreeMap::new();
-  let mut rule_position = 0;
+  let mut max_rule_position = 0;
   let mut member_version = 0;
   for entry in entries {
     let header = match entry {
@@ -305,12 +323,11 @@ pub fn check_repair_range(
     let position = header
       .rules_id
       .as_ref()
-      .and_then(|id| rules::series_position(id, current_sync_rules()))
-      .filter(|position| *position >= rule_position)
-      .ok_or(Error::Sync(
-        "unmarked, incompatible, or out-of-order repair rules",
-      ))?;
-    rule_position = position;
+      .and_then(|id| rules::position_in(history, id, current))
+      .ok_or(Error::Sync("unmarked or incompatible repair rules"))?;
+    // During a rollout, older writers can append after newer ones. The
+    // diagnosis still has to cover the newest rule used anywhere in the range.
+    max_rule_position = max_rule_position.max(position);
     match entry {
       RepairEntry::Record(record) => {
         let members: Vec<_> = anchor
@@ -371,7 +388,7 @@ pub fn check_repair_range(
     previous: previous.clone(),
     end: anchor,
     boundary: boundary.clone(),
-    last_rule_position: rule_position,
+    max_rule_position,
     authors,
     descendants,
     registrations,
@@ -716,3 +733,7 @@ pub fn grant_log_repair<R: RngCore + CryptoRng>(
   )?;
   Ok(grant)
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/sync_repair_checks.rs"]
+mod checks;
