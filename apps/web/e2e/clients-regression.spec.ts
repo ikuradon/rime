@@ -620,14 +620,16 @@ test.describe("5.2.1 の 1 と 4.6 の M6・M9 の足し（UI-S6b）", () => {
     await button(clientSheet(page), "確かめる").click();
     await expect(button(clientSheet(page), "前の操作を続ける")).toBeVisible();
     expect(await markCount(page)).toBe(1);
-    // H + 1 に別の記録 → 着かなかった。印を外し「記録なし」の文を一回。
+    // H + 1 に別の記録 → この試みは着かなかった。印を外すが、切断は保存した写しで同じ ID が印の外で続き得るので、
+    // 「記録なし」とは言わず「確かめられません」の文を一回（直し 1、t319 の F1）。
     await hook(page, "logState", "other");
     await button(clientSheet(page), "確かめる").click();
     await expect(
       clientSheet(page).getByText(
-        "前の操作は、権限の記録に書かれていません（許可は変えていません）。一覧を確かめてから、もう一度操作してください。",
+        "前の操作が記録されたかは確かめられません。今の許可は一覧で確かめてください。",
       ),
     ).toBeVisible();
+    await expect(clientSheet(page).getByText(/権限の記録に書かれていません/u)).toHaveCount(0);
     expect(await markCount(page)).toBe(0);
     // 外した後も、一覧を読み直すまでは送らない（2.3 の 2）。読み直すと、新しい ID で切断できる。
     await button(clientSheet(page), "切断を再試行する").click();
