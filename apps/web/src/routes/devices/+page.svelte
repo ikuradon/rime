@@ -19,6 +19,7 @@
   import DeviceDetailSheet from "../../lib/ui/components/DeviceDetailSheet.svelte";
   import Sheet from "../../lib/ui/components/Sheet.svelte";
   import Icon from "../../lib/ui/components/Icon.svelte";
+  import RepairStatus from "../../lib/ui/components/RepairStatus.svelte";
   import { afterStartup } from "../../lib/ui/sheet/availability.ts";
   import {
     createSheetController,
@@ -735,6 +736,9 @@
     <p class="lead">
       複数の画面でこの操作を一回ずつ進めるには、この版以降の画面だけを開いてください。以前の画面が開いている場合は閉じて、開き直してください。
     </p>
+    {#if app.list?.repair_target_count !== undefined}
+      <RepairStatus count={app.list.repair_target_count} mode="list" />
+    {/if}
     {#if messages.page.error}<p class="error" role="alert">{messages.page.error}</p>{/if}
     {#if messages.page.notice}<p class="success" role="status">{messages.page.notice}</p>{/if}
     {#if !deviceOpen}

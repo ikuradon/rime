@@ -25,8 +25,20 @@
   import CreateKit, { freeAttempt, newAttempt, type KitAttempt } from "./CreateKit.svelte";
   import SaveKit, { readFile, MAX_KIT_BYTES } from "./SaveKit.svelte";
   import LostBrowser from "./LostBrowser.svelte";
+  import Repair from "./Repair.svelte";
+  import { RepairKit } from "../../../web/src/lib/account/repair-kit.ts";
+  import { RepairUnavailable } from "../../../web/src/lib/sync/repair-diagnosis.ts";
+  import {
+    REPAIR_KIT_TARGET,
+    REPAIR_READABLE,
+    REPAIR_SERIES,
+    REPAIR_STOPPED,
+    REPAIR_UNUSABLE,
+  } from "../../../web/src/lib/ui/repair-text.ts";
 
   let kit = $state.raw<RecoveryKit>();
+  let repair = $state.raw<RepairKit>();
+  let repairNotice = $state<string[]>([]);
   let logBasis = $state("");
   let capacity = $state.raw<BrowserSlotsFull>();
   let db: Connection | undefined;
@@ -62,6 +74,9 @@
     if (!file || busy) return;
     kit?.free();
     kit = undefined;
+    repair?.free();
+    repair = undefined;
+    repairNotice = [];
     error = "";
     status = "端末一覧と権限ログを照合しています。";
     busy = true;
@@ -76,14 +91,14 @@
       db ??= new Connection({ name: "rime-kit", onBlocked: onStorageBlocked });
       const bytes = await readFile(file);
       try {
-        const opened = await RecoveryKit.open(
-          await loadKitWasm(),
-          db,
-          webOrigin,
-          bytes,
-          undefined,
-          parseLogBasis(logBasis),
-        );
+        const basis = parseLogBasis(logBasis);
+        let opened: RecoveryKit;
+        try {
+          opened = await RecoveryKit.open(await loadKitWasm(), db, webOrigin, bytes, undefined, basis);
+        } catch (cause) {
+          if (await diagnoseRepair(db, bytes, cause, basis?.head.seq)) return;
+          throw cause;
+        }
         if (disposed) opened.free();
         else {
           kit = opened;
@@ -97,6 +112,50 @@
       status = "";
     } finally {
       busy = false;
+    }
+  }
+
+  /**
+   * 通常の復旧で読めなかったときだけ、F9 の診断をする（docs/i6-log-repair.md の手順 1）。通信の途絶・版の不一致は
+   * 通常の表示に任せる。扱った場合は true。
+   */
+  async function diagnoseRepair(
+    storage: Connection,
+    bytes: Uint8Array,
+    cause: unknown,
+    basisSeq: number | undefined,
+  ): Promise<boolean> {
+    if (cause instanceof ApiFailure) return false;
+    status = "権限ログが止まった位置を確かめています。";
+    try {
+      const result = await RepairKit.open(await loadKitWasm(), storage, webOrigin, bytes);
+      if (result.kind === "readable") {
+        // 停止した端末より先まで、このリリースの読み手で読めた（最新規則で X が正当）。
+        if (basisSeq === undefined || result.head.seq <= basisSeq) return false;
+        repairNotice = [REPAIR_READABLE];
+        status = "";
+        return true;
+      }
+      if (disposed) result.kit.free();
+      else repair = result.kit;
+      status = "";
+      return true;
+    } catch (failure) {
+      status = "";
+      if (failure instanceof RepairUnavailable) {
+        repairNotice =
+          failure.reason === "rules"
+            ? [REPAIR_SERIES]
+            : failure.reason === "kit"
+              ? [REPAIR_UNUSABLE, REPAIR_KIT_TARGET]
+              : [REPAIR_UNUSABLE];
+        return true;
+      }
+      if (failure instanceof ApiFailure && (failure.code === "network" || failure.code === "unavailable")) {
+        repairNotice = [REPAIR_STOPPED];
+        return true;
+      }
+      return false;
     }
   }
 
@@ -231,6 +290,7 @@
   onDestroy(() => {
     disposed = true;
     kit?.free();
+    repair?.free();
     channel?.close();
     if (!busy) clearReplacement();
     db?.close();
@@ -276,6 +336,12 @@
     <button type="button" disabled={!kit || busy || capacity !== undefined} onclick={start}>
       復旧を開始
     </button>
+    {#if repair}
+      <Repair kit={repair} />
+    {/if}
+    {#each repairNotice as notice (notice)}
+      <p role="status" class="status">{notice}</p>
+    {/each}
     {#if capacity && kit}
       <LostBrowser
         {kit}

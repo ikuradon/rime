@@ -2,7 +2,7 @@ import { registrationClient } from "./writer-client.ts";
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { SyncHead } from "@rime/api-types";
 import type { RepairCapsule } from "../sync/repair-capsule.ts";
-import { publishRepair } from "../sync/repair-publish.ts";
+import { publishRepair, RepairUnconfirmed } from "../sync/repair-publish.ts";
 import { ApiClient, ApiFailure, jobProtocol } from "../api/index.ts";
 import {
   acquireRegistration,
@@ -156,9 +156,18 @@ export class RecoveryBrowser {
   /** F9 の N の公開。範囲と grant を自分で検証してから公開し、新しい世代を保存してから登録を終える。 */
   async publishRepair(capsule: RepairCapsule): Promise<SyncHead> {
     const { log, kitKey } = await this.log();
-    const head = await publishRepair({ ...log, wasm: this.wasm }, kitKey, capsule);
-    await completeRegistration(this.db, this.api.origin, this.key.publicKey);
-    return head;
+    const complete = async (head: SyncHead) => {
+      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
+      return head;
+    };
+    try {
+      return await complete(await publishRepair({ ...log, wasm: this.wasm }, kitKey, capsule));
+    } catch (error) {
+      // 同じ公開の再送で確かめた後も、登録の完了はこのブラウザで行う。
+      if (error instanceof RepairUnconfirmed)
+        throw new RepairUnconfirmed(async () => complete(await error.retry()), error.release);
+      throw error;
+    }
   }
 
   completeIfRevoked(): Promise<boolean> {

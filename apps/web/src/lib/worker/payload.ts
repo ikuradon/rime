@@ -37,9 +37,15 @@ export function parsePushMessage(data: unknown): OperationalPush | null {
         ? { type: "enrollment", enrollment_id: data["enrollment_id"] }
         : null;
     case "devices_changed":
-      return hex(data["account_id"])
-        ? { type: "devices_changed", account_id: data["account_id"] }
-        : null;
+      if (!hex(data["account_id"])) return null;
+      // F9 の開始通知だけが件数を持つ。形が違えば件数は捨て、通常の一覧の更新として扱う。
+      return count(data["repair_target_count"])
+        ? {
+            type: "devices_changed",
+            account_id: data["account_id"],
+            repair_target_count: data["repair_target_count"],
+          }
+        : { type: "devices_changed", account_id: data["account_id"] };
     case "sync":
       return hex(data["account_id"]) && count(data["head"])
         ? { type: "sync", account_id: data["account_id"], head: data["head"] }

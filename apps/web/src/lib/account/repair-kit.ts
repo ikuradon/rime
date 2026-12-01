@@ -82,6 +82,8 @@ export class RepairKit {
   private revokeBody: ReturnType<RepairControl["revokeBody"]> | undefined;
   private recipient?: string;
   private lease: RegistrationLease | undefined;
+  /** 直前の引継ぎで照合した、回の間に予約時刻が来たキット。 */
+  expiredKits: string[] = [];
 
   private constructor(
     private readonly wasm: RepairWasm,
@@ -341,6 +343,7 @@ export class RepairKit {
     }
     const targets = this.targetSet();
     const expired = expiredKits(list, this.roundStart(), now, targets, this.key);
+    this.expiredKits = expired;
     const roles = liveRoles(list, now, targets, this.key);
     if (!roles.browsers.includes(recipient)) roles.browsers.push(recipient);
     const memberVersion =

@@ -21,6 +21,24 @@ import { invariant, u64 } from "./wire.ts";
 
 type Options = PermissionLogOptions & { wasm: LogRepairWasm };
 
+/**
+ * L129: 公開の要求の結果を確かめられない（503・通信の途絶）。同じ公開の本文の再送だけを許し、新しい候補は作らない。
+ * `retry` は同じ本文を送り直し、確定を確かめたら新しい世代を保存する。使わなくなったら `release`。
+ */
+export class RepairUnconfirmed extends ApiFailure {
+  constructor(
+    readonly retry: () => Promise<SyncHead>,
+    readonly release: () => void,
+  ) {
+    super("unavailable");
+    this.name = "RepairUnconfirmed";
+  }
+}
+
+function unconfirmed(error: unknown): boolean {
+  return error instanceof ApiFailure && (error.code === "unavailable" || error.code === "network");
+}
+
 /** 公開の頁を P で切って見せる読み手（P より後を読ませず、P までの公開鎖だけを検証する）。 */
 function until(api: ApiClient, previous: SyncHead): ApiClient {
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- keeps the real client's clock and signer
@@ -57,12 +75,14 @@ function lastEpoch(entries: readonly RangeEntry[]): number {
   return last.kind === "record" ? last.record.header.epoch : last.info.epoch;
 }
 
-async function upload(
+type Publish = ReturnType<ReturnType<LogRepairWasm["sealRepairCheckpoint"]>["publish"]>;
+
+async function stage(
   api: ApiClient,
   epoch: number,
-  publish: ReturnType<ReturnType<LogRepairWasm["sealRepairCheckpoint"]>["publish"]>,
+  publish: Publish,
   sealed: Pick<Checkpoint, "parts" | "wraps">,
-): Promise<SyncHead> {
+): Promise<void> {
   const endpoint = `/v1/sync/epochs/${epoch}`;
   let reply: EpochStaged | undefined;
   for (const part of sealed.parts) {
@@ -85,6 +105,9 @@ async function upload(
       reply.parts_received === sealed.parts.length &&
       reply.wraps_received === sealed.wraps.length,
   );
+}
+
+async function post(api: ApiClient, publish: Publish): Promise<SyncHead> {
   const head = await api.request<SyncHead>("POST", "/v1/sync/epochs", publish);
   invariant(u64(head.seq) && head.seq === publish.checkpoint.seq);
   return head;
@@ -124,6 +147,7 @@ export async function publishRepair(
     repair_id: round.repair_id,
     generation: round.generation,
   };
+  let retained = false;
   try {
     const checked = wasm.RecoveryGrant.fromBytes(capsule.grant);
     try {
@@ -152,10 +176,14 @@ export async function publishRepair(
       wasm.RecoveryGrant.fromBytes(capsule.grant),
       capsule.salt,
     );
+    const release = () => {
+      sealed.free();
+      range.free();
+    };
     try {
       const publish = sealed.publish(wasm.newCandidate());
       const { parts, wraps } = sealed;
-      const published = await upload(api, epoch, publish, { parts, wraps });
+      await stage(api, epoch, publish, { parts, wraps });
       const checkpoint: Checkpoint = {
         header: publish.checkpoint,
         info: {
@@ -170,13 +198,33 @@ export async function publishRepair(
         parts,
         wraps,
       };
-      await saveRepaired(options, range, checkpoint, repairRound);
-      return published;
+      const finish = async () => {
+        const published = await post(api, publish);
+        await saveRepaired(options, range, checkpoint, repairRound);
+        return published;
+      };
+      try {
+        return await finish();
+      } catch (error) {
+        if (!unconfirmed(error)) throw error;
+        retained = true;
+        let released = false;
+        const once = () => {
+          if (released) return;
+          released = true;
+          release();
+        };
+        throw new RepairUnconfirmed(async () => {
+          const head = await finish();
+          once();
+          return head;
+        }, once);
+      }
     } finally {
-      sealed.free();
+      if (!retained) sealed.free();
     }
   } finally {
-    range.free();
+    if (!retained) range.free();
   }
 
   async function saveRepaired(
