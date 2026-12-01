@@ -1,7 +1,5 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP and SQLite values. */
 /* oxlint-disable import/max-dependencies -- The scenario composes the product UI, Relay, and Push fixture. */
-import { appendFileSync } from "node:fs";
-import { join } from "node:path";
 import { expect, test as playwright } from "@playwright/test";
 import { c3Client } from "../../../packages/crypto-interop/tools/c3-client.ts";
 import { button, device, pair, register } from "./browser.mjs";
@@ -44,13 +42,7 @@ export const test = playwright.extend({
 });
 
 export function stage(label, action) {
-  return test.step(label, () => {
-    appendFileSync(
-      join(process.env["CARGO_TARGET_DIR"], "i6-c3/diagnostics/stages.log"),
-      `${new Date().toISOString()} ${test.info().title} | ${label}\n`,
-    );
-    return action();
-  });
+  return test.step(label, action);
 }
 
 export async function jobAfter(server, client, previous) {

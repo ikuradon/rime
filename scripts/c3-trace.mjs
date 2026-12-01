@@ -81,8 +81,3 @@ for (const [index, file] of files.entries()) {
 }
 // This suite only publishes the reduced action trace and fixed stage names.
 rmSync(raw, { recursive: true, force: true });
-const runner = join(diagnostics, "runner.trace");
-if (existsSync(runner)) {
-  execFileSync("zip", ["-q", "trace-deadline.zip", "runner.trace"], { cwd: diagnostics });
-  rmSync(runner);
-}

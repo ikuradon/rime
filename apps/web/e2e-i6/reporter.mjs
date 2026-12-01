@@ -1,6 +1,9 @@
 /* oxlint-disable typescript/no-unsafe-member-access, typescript/no-unsafe-assignment, typescript/no-unsafe-argument, typescript/no-unsafe-call -- Standalone Playwright reporter. */
-import { writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+
+const diagnostics = join(process.env["CARGO_TARGET_DIR"], "i6-c3/diagnostics");
 
 export default class C3Reporter {
   #steps = new Map();
@@ -11,7 +14,7 @@ export default class C3Reporter {
       origin: "testRunner",
       browserName: "chromium",
       options: {},
-      title: "C3 runner deadline",
+      title: "C3 runner stages",
       sdkLanguage: "javascript",
       platform: process.platform,
       monotonicTime: performance.now(),
@@ -19,11 +22,31 @@ export default class C3Reporter {
     },
   ];
 
+  #publishTrace(name) {
+    // Build the ZIP outside the upload directory. If the process is killed
+    // during compression, the previously published snapshot stays readable.
+    const temporary = mkdtempSync(join(dirname(diagnostics), "runner-trace-"));
+    try {
+      writeFileSync(
+        join(temporary, "runner.trace"),
+        this.#trace.map((event) => JSON.stringify(event)).join("\n") + "\n",
+      );
+      execFileSync("zip", ["-q", name, "runner.trace"], { cwd: temporary });
+      renameSync(join(temporary, name), join(diagnostics, name));
+    } finally {
+      rmSync(temporary, { recursive: true, force: true });
+    }
+  }
+
+  onBegin() {
+    this.#publishTrace("trace-runner.zip");
+  }
+
   onTestBegin(test) {
     process.stdout.write(`C3: starting ${test.title}\n`);
   }
 
-  onStepBegin(_test, _result, step) {
+  onStepBegin(test, _result, step) {
     // Only the fixed scenario steps are printed. Playwright action titles and
     // errors can contain pasted values or the contents of network requests.
     if (step.category !== "test.step") return;
@@ -37,6 +60,12 @@ export default class C3Reporter {
       class: "Test",
       method: "step",
     });
+    // Publish the matching trace before making a stage visible to CI or the cancellation test.
+    this.#publishTrace("trace-runner.zip");
+    appendFileSync(
+      join(diagnostics, "stages.log"),
+      `${new Date().toISOString()} ${test.title} | ${step.title}\n`,
+    );
     process.stdout.write(`C3: ${step.title}\n`);
   }
 
@@ -45,6 +74,7 @@ export default class C3Reporter {
     if (callId === undefined) return;
     this.#steps.delete(step);
     this.#trace.push({ type: "after", callId, endTime: performance.now() });
+    this.#publishTrace("trace-runner.zip");
   }
 
   onTestEnd(test, result) {
@@ -66,9 +96,6 @@ export default class C3Reporter {
         error: { name: "TimeoutError", message: "The C3 runner reached its deadline" },
       });
     }
-    writeFileSync(
-      join(process.env["CARGO_TARGET_DIR"], "i6-c3/diagnostics/runner.trace"),
-      this.#trace.map((event) => JSON.stringify(event)).join("\n") + "\n",
-    );
+    this.#publishTrace("trace-deadline.zip");
   }
 }
