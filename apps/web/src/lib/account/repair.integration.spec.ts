@@ -1,4 +1,4 @@
-// oxlint-disable import/max-dependencies, eslint/max-lines-per-function -- The F9 flow composes a real account, kit, incident and new browser.
+// oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function, vitest/no-conditional-in-test -- The F9 flow composes a real account, kit, incident and new browser; narrowing results is a type guard, not a branch.
 // F9 R-b: K の診断・開始・失効・回に結んだ二用途の再共有と、N の検証・公開を本物のサーバで通す。
 // L132: 回の中の N は再共有・保存の確かめ・公開鎖の読取り・候補の staging／公開だけを通り、端末一覧・Push の登録・
 // 自分の封の照会は公開の確定まで 503 になる。
@@ -39,31 +39,41 @@ afterEach(() => {
 function loopbackPushCa(): { file: string; remove(): void } {
   const directory = mkdtempSync(join(tmpdir(), "rime-f9-push-"));
   const pem = join(directory, "ca.pem");
-  execFileSync("openssl", [
-    "req",
-    "-x509",
-    "-newkey",
-    "ec",
-    "-pkeyopt",
-    "ec_paramgen_curve:prime256v1",
-    "-nodes",
-    "-days",
-    "1",
-    "-subj",
-    "/CN=rime-f9",
-    "-keyout",
-    join(directory, "key.pem"),
-    "-out",
-    pem,
-  ], { stdio: "ignore" });
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-days",
+      "1",
+      "-subj",
+      "/CN=rime-f9",
+      "-keyout",
+      join(directory, "key.pem"),
+      "-out",
+      pem,
+    ],
+    { stdio: "ignore" },
+  );
   const file = join(directory, "ca.der");
-  execFileSync("openssl", ["x509", "-in", pem, "-outform", "DER", "-out", file], { stdio: "ignore" });
-  return { file, remove: () => rmSync(directory, { recursive: true, force: true }) };
+  execFileSync("openssl", ["x509", "-in", pem, "-outform", "DER", "-out", file], {
+    stdio: "ignore",
+  });
+  return {
+    file,
+    remove: () => {
+      rmSync(directory, { recursive: true, force: true });
+    },
+  };
 }
 
-async function kitWasm(): Promise<KitWasm> {
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- one generated module with every entry point
-  return (await wasmForSync()) as unknown as KitWasm;
+function kitWasm(): Promise<KitWasm> {
+  return wasmForSync();
 }
 
 const v2 = (server: Server, key: Parameters<Server["signed"]>[0]) =>
@@ -209,7 +219,14 @@ test.skipIf(!available)(
       const h = await headAfter(owner);
 
       const wasm = await kitWasm();
-      const opened = await RepairKit.open(wasm, kitDb, server.publicOrigin, file, server.forward, 2);
+      const opened = await RepairKit.open(
+        wasm,
+        kitDb,
+        server.publicOrigin,
+        file,
+        server.forward,
+        2,
+      );
       if (opened.kind !== "failed") throw new Error("expected a diagnosed failure");
       const kit = opened.kit;
       try {

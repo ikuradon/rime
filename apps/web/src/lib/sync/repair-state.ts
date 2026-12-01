@@ -19,6 +19,23 @@ function blockOf(record: LogRecord): string | undefined {
   return undefined;
 }
 
+/** 開けて読めた記録が block ならその相手。読めない記録は、広げる根拠にも縮める根拠にも使わない。 */
+function readBlock(
+  open: () => ReturnType<SyncWasm["openRecord"]>,
+  signerKey: string | undefined,
+): string | undefined {
+  try {
+    const opened = open();
+    try {
+      return blockOf(readVersionedLogRecord(opened.plaintext, signerKey).record);
+    } finally {
+      opened.free();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
 /** P の世代の鍵で X〜H を一件ずつ開き、読めた block の位置を集める。開けない・読めないものは捨てる。 */
 export function readableBlocks(
   wasm: SyncWasm,
@@ -46,18 +63,8 @@ export function readableBlocks(
       const next = anchor.extend([record.header], members);
       anchor.free();
       anchor = next;
-      try {
-        const opened = wasm.openRecord(keys, after, members, record);
-        try {
-          const { record: plain } = readVersionedLogRecord(opened.plaintext, signerKey);
-          const client = blockOf(plain);
-          if (client !== undefined) blocks.set(client, record.header.seq);
-        } finally {
-          opened.free();
-        }
-      } catch {
-        // 読めない記録は、権限を広げる根拠にも縮める根拠にも使わない。
-      }
+      const client = readBlock(() => wasm.openRecord(keys, after, members, record), signerKey);
+      if (client !== undefined) blocks.set(client, record.header.seq);
     }
   } finally {
     anchor.free();

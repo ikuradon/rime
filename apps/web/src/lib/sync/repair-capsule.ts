@@ -18,12 +18,16 @@ export interface RepairCapsule {
 
 function bytes(value: unknown, length?: number): value is Uint8Array {
   return (
-    value instanceof Uint8Array && value.length > 0 && (length === undefined || value.length === length)
+    value instanceof Uint8Array &&
+    value.length > 0 &&
+    (length === undefined || value.length === length)
   );
 }
 
 function keys(value: unknown): value is string[] {
-  return Array.isArray(value) && value.every(hex) && new Set(value).size === value.length;
+  return (
+    Array.isArray(value) && value.every((key) => hex(key)) && new Set(value).size === value.length
+  );
 }
 
 function head(value: unknown): boolean {

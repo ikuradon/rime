@@ -94,7 +94,14 @@
         const basis = parseLogBasis(logBasis);
         let opened: RecoveryKit;
         try {
-          opened = await RecoveryKit.open(await loadKitWasm(), db, webOrigin, bytes, undefined, basis);
+          opened = await RecoveryKit.open(
+            await loadKitWasm(),
+            db,
+            webOrigin,
+            bytes,
+            undefined,
+            basis,
+          );
         } catch (cause) {
           if (await diagnoseRepair(db, bytes, cause, basis?.head.seq)) return;
           throw cause;
@@ -151,7 +158,10 @@
               : [REPAIR_UNUSABLE];
         return true;
       }
-      if (failure instanceof ApiFailure && (failure.code === "network" || failure.code === "unavailable")) {
+      if (
+        failure instanceof ApiFailure &&
+        (failure.code === "network" || failure.code === "unavailable")
+      ) {
         repairNotice = [REPAIR_STOPPED];
         return true;
       }

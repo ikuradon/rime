@@ -357,7 +357,8 @@ export class RecipientEnrollment {
    * 二用途の保存だけを確かめ、登録の完了は公開の後に回す。識別は公開に使うので残す。
    */
   async finishRepairBrowser(storage?: PersistentStorage): Promise<PairingIdentity> {
-    if (this.qrWriter !== undefined || this.pin !== undefined) throw new ApiFailure("invalid_request");
+    if (this.qrWriter !== undefined || this.pin !== undefined)
+      throw new ApiFailure("invalid_request");
     const identity = await this.prepare();
     await this.confirmBrowser("user");
     await this.confirmBrowser("signer");

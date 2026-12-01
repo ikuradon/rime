@@ -8,7 +8,8 @@ export const REPAIR_OWNER_NOTICE =
   "記録の読み取りを厳しくする更新を出した後は、それより前の記録で止まったアカウントをこの方法では復旧できません。" +
   "その範囲より前に作った別のキットが無いと、そのアカウントを取り戻せないことがあります。";
 
-export const REPAIR_STOPPED = "アプリの許可を確認できなかったため、署名と設定の変更を止めています。";
+export const REPAIR_STOPPED =
+  "アプリの許可を確認できなかったため、署名と設定の変更を止めています。";
 export const REPAIR_UNUSABLE = "このキットや記録では、復旧に必要な条件を確認できていません。";
 export const REPAIR_KIT_TARGET = "このキットは、今回の失効の対象に含まれることを確認しました。";
 export const REPAIR_READABLE =
@@ -23,7 +24,8 @@ export const REPAIR_CONFIRM_FINAL =
   "確定した失効は戻せません。失効させた端末は、後で登録し直せます。";
 export const REPAIR_REVOKED = "一覧の失効を確認しました。復旧の完了はまだ確認できていません。";
 export const REPAIR_REVOKE_UNKNOWN = "失効をまだ確認できていません。";
-export const REPAIR_EXPIRED_KITS = "予約時刻を過ぎたキットは使えなくなりました。同じ復旧を続けます。";
+export const REPAIR_EXPIRED_KITS =
+  "予約時刻を過ぎたキットは使えなくなりました。同じ復旧を続けます。";
 export const REPAIR_ENDED =
   "この回は終了しました。履歴の確認が終わるまで署名と設定の変更は止めています。";
 export const REPAIR_DONE =
@@ -32,7 +34,8 @@ export const REPAIR_DONE =
 export const REPAIR_UNCONFIRMED =
   "復旧の最後の確定を、まだ確認できていません。このブラウザとキットのファイルはそのまま保ってください。しばらく待ってから確認し直してください。";
 /** L129: 上の状態を、その端末が初めて観測してから 30 分以上。 */
-export const REPAIR_OVERDUE = "30 分以上、確定を確認できていません。サーバーの運営者に連絡してください。";
+export const REPAIR_OVERDUE =
+  "30 分以上、確定を確認できていません。サーバーの運営者に連絡してください。";
 /** L129: 上の状態の 30 分（端末自身が測る）。 */
 export const REPAIR_OVERDUE_MS = 30 * 60 * 1000;
 

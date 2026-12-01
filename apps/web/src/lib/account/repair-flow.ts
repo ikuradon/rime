@@ -52,6 +52,7 @@ export async function sendRepair(
     // oxlint-disable-next-line eslint/no-await-in-loop -- see above
     const outcome = await result;
     if (outcome.result === "published") {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- the loop ends here
       await kit.finish().catch(() => {});
       return outcome.head;
     }

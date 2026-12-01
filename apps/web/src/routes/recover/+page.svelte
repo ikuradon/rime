@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- The page receives the 4.7 recovery, the replacement kit and the F9 repair.
   import { onMount } from "svelte";
   import { beforeNavigate, replaceState } from "$app/navigation";
   import { resolve } from "$app/paths";
@@ -101,7 +102,10 @@
       done = true;
     } catch (cause) {
       // 503・通信の途絶は確定を確かめられなかっただけ。同じ表示のまま、もう一度確かめられる。
-      if (!(cause instanceof ApiFailure && (cause.code === "unavailable" || cause.code === "network")))
+      if (!(
+        cause instanceof ApiFailure &&
+        (cause.code === "unavailable" || cause.code === "network")
+      ))
         error = recoveryError(cause);
     } finally {
       status = "";

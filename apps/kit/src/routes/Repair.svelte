@@ -34,14 +34,7 @@
   type DeviceList = Awaited<ReturnType<RepairKit["list"]>>;
 
   type Phase =
-    | "diagnosed"
-    | "own"
-    | "other"
-    | "revoked"
-    | "continuing"
-    | "published"
-    | "ended"
-    | "unusable";
+    "diagnosed" | "own" | "other" | "revoked" | "continuing" | "published" | "ended" | "unusable";
   let phase = $state<Phase>("diagnosed");
   let round = $state.raw<LogRepairRound>();
   let targetCount = $state(0);
@@ -160,7 +153,10 @@
         phase = "revoked";
       } catch (cause) {
         // 応答を失った場合は確定したか分からない。同じ要求の再送で確かめる。
-        if (cause instanceof ApiFailure && (cause.code === "network" || cause.code === "unavailable"))
+        if (
+          cause instanceof ApiFailure &&
+          (cause.code === "network" || cause.code === "unavailable")
+        )
           unknownRevoke = true;
         throw cause;
       } finally {
@@ -300,11 +296,7 @@
     {/if}
     <p>新しいウィンドウで、このブラウザを新しい端末として登録し、同じ復旧を公開まで続けます。</p>
     <p class="actions">
-      <button
-        type="button"
-        disabled={busy || remaining === 0}
-        onclick={continueInBrowser}
-      >
+      <button type="button" disabled={busy || remaining === 0} onclick={continueInBrowser}>
         新しいブラウザで続ける
       </button>
       <button type="button" class="secondary" disabled={busy} onclick={cancel}>中止する</button>
@@ -315,11 +307,17 @@
     </p>
   {:else if phase === "ended"}
     <p role="status">{REPAIR_ENDED}</p>
-    <p><button type="button" disabled={busy} onclick={() => begin()}>このキットで復旧を始める</button></p>
+    <p>
+      <button type="button" disabled={busy} onclick={() => begin()}>
+        このキットで復旧を始める
+      </button>
+    </p>
   {:else if phase === "unusable"}
     <p class="error" role="alert">{REPAIR_UNUSABLE}</p>
     {#if kitIsTarget}<p>{REPAIR_KIT_TARGET}</p>{/if}
-    <p>別の有効なキットを使うか、アプリを更新してからもう一度お試しください。解決しない場合はサポートに連絡してください。</p>
+    <p>
+      別の有効なキットを使うか、アプリを更新してからもう一度お試しください。解決しない場合はサポートに連絡してください。
+    </p>
   {/if}
   {#if status}
     <p role="status" class="status">{status}</p>

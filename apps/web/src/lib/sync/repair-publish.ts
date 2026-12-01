@@ -215,9 +215,9 @@ export async function publishRepair(
           release();
         };
         throw new RepairUnconfirmed(async () => {
-          const head = await finish();
+          const confirmed = await finish();
           once();
-          return head;
+          return confirmed;
         }, once);
       }
     } finally {

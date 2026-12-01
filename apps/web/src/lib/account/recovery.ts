@@ -1,3 +1,4 @@
+// oxlint-disable import/max-dependencies -- The new browser owns both the 4.7 recovery and the F9 repair publication.
 import { registrationClient } from "./writer-client.ts";
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { SyncHead } from "@rime/api-types";
@@ -88,10 +89,7 @@ export class RecoveryBrowser {
       ]);
       if (current === null ? !canStart : own?.deviceKey !== current) failure();
       key = current === null ? wasm.DeviceKey.generate() : await openCurrentDevice(wasm, writer);
-      const api = registrationClient(
-        new ApiClient(origin, protocol, key, fetcher),
-        lease.writer,
-      );
+      const api = registrationClient(new ApiClient(origin, protocol, key, fetcher), lease.writer);
       await api.server();
       if (current === null) {
         await rememberDevice(writer, key);

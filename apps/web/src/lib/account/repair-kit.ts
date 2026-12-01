@@ -1,4 +1,4 @@
-// oxlint-disable import/max-dependencies -- The kit holds diagnosis, the round, the reshare and the grant together.
+// oxlint-disable import/max-dependencies, eslint/max-lines -- The kit holds diagnosis, the round, the reshare and the grant together.
 // F9 の復旧の K（docs/i6-log-repair.md「復旧の順序と確定点」の 1〜5）。キットのオリジンだけが鍵と持ち分を持つ。
 // N は公開の確定まで端末一覧を読めない（RepairBrowser）。新しい世代の役割と期限の墓標は、K が認証済みの一覧から求める。
 import type { DeviceInfo, DeviceList, KeyPurpose, LogRepairRound, SyncHead } from "@rime/api-types";
@@ -320,6 +320,7 @@ export class RepairKit {
    * N の二用途の保存を一覧で確かめてから、作り直した状態と grant を渡す。メンバー版は、失効の確定の応答に
    * N の成立・その後に来た予約の期限・K の自己失効を足したもの。期限の到来で公開が衝突したら、呼び直して作り直す。
    */
+  // oxlint-disable-next-line eslint/max-lines-per-function -- the share and grant handles are released in the same scope
   async handoff(): Promise<RepairCapsule> {
     const begun = this.begun;
     const revoked = this.revoked;
@@ -347,10 +348,7 @@ export class RepairKit {
     const roles = liveRoles(list, now, targets, this.key);
     if (!roles.browsers.includes(recipient)) roles.browsers.push(recipient);
     const memberVersion =
-      revoked.version +
-      1 +
-      expiredKits(list, revoked.at, now, targets, this.key).length +
-      1;
+      revoked.version + 1 + expiredKits(list, revoked.at, now, targets, this.key).length + 1;
     const { previous, entries } = this.diagnosis;
     const state = previous.state;
     if (state === undefined) throw new RepairUnavailable("kit");
