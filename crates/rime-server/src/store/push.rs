@@ -7,6 +7,7 @@ use crate::ports::PushTarget;
 
 pub(super) const PUSH: &str = "device-push";
 pub(super) const REVOKE_PUSH: &str = "device-revoke-push";
+const REPAIR_PUSH: &str = "log-repair-start-push";
 const RETENTION: u64 = 24 * 3600;
 const RETRY: u64 = 30;
 const BATCH: u32 = 16;
@@ -75,6 +76,11 @@ impl PushDelivery {
       }
       "devices" => {
         tx.execute(
+          "DELETE FROM sealed_records WHERE purpose = ?2
+           AND id IN (SELECT snapshot_id FROM repair_push_snapshots WHERE source = ?1)",
+          params![self.source, REPAIR_PUSH],
+        )?;
+        tx.execute(
           "DELETE FROM devices_changed WHERE id = ?1 AND account_id = ?2",
           params![self.source, self.account],
         )?;
@@ -95,6 +101,19 @@ impl PushDelivery {
 }
 
 impl Store {
+  #[cfg(test)]
+  pub(crate) async fn queue_test_repair_start(&self, account: Id, now: u64) -> Result<()> {
+    self
+      .run(move |db| {
+        let snapshots = db.repair_push_snapshots(account, now)?;
+        let tx = db.main.transaction()?;
+        queue_repair_start(&tx, account, 2, now, &snapshots)?;
+        tx.commit()?;
+        Ok(())
+      })
+      .await
+  }
+
   pub(crate) async fn push_subscription(
     &self,
     key: Id,
@@ -204,12 +223,33 @@ impl Store {
               },
             )))
           }
-          "devices" => Ok(Some((
-            target,
-            PushMessage::DevicesChanged {
+          "devices" => {
+            let count = db.main.query_row(
+              "SELECT repair_target_count FROM devices_changed WHERE account_id = ?1 AND id = ?2",
+              params![delivery.account, delivery.source],
+              |row| row.get::<_, Option<u64>>(0),
+            )?;
+            let target = if count.is_some() {
+              db.check_repair_scopes(delivery.account)?;
+              let (version, snapshot_id): (u64, Id) = db.main.query_row(
+                "SELECT version, snapshot_id FROM repair_push_snapshots WHERE source = ?1 AND device_key = ?2",
+                params![delivery.source, delivery.device],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+              )?;
+              let bytes = secrets::get(&db.main, &db.keys, &snapshot_id, REPAIR_PUSH)?;
+              PushTarget::Snapshot {
+                device_key: device,
+                subscription_version: version,
+                subscription: serde_json::from_slice(&bytes)?,
+              }
+            } else {
+              target
+            };
+            Ok(Some((target, PushMessage::DevicesChanged {
               account_id: account,
-            },
-          ))),
+              repair_target_count: count,
+            })))
+          }
           "sync" => {
             ensure!(
               !db.scopes_closed(&[Scope {
@@ -278,6 +318,83 @@ pub(super) fn subscription_version(main: &Connection, key: &Id) -> Result<Option
 }
 
 impl Database {
+  pub(super) fn repair_push_snapshots(
+    &self,
+    account: Id,
+    now: u64,
+  ) -> Result<Vec<RepairPushSnapshot>> {
+    let mut stmt = self.main.prepare(
+      "SELECT d.device_key, s.version FROM devices d JOIN push_subscriptions s USING (device_key)
+       JOIN sealed_records r ON r.id = d.device_key AND r.purpose = ?2
+       WHERE d.account_id = ?1 AND d.state IN ('active', 'revocation_pending')",
+    )?;
+    let mut snapshots = Vec::new();
+    for row in stmt.query_map(params![account, PUSH], |row| {
+      Ok((row.get::<_, Id>(0)?, row.get::<_, u64>(1)?))
+    })? {
+      let (key, version) = row?;
+      if matches!(
+        self.device(&key, now)?,
+        Device::Active | Device::RevocationPending
+      ) {
+        let body = secrets::get(&self.main, &self.keys, &key, PUSH)?;
+        let id = super::random()?;
+        snapshots.push(RepairPushSnapshot {
+          device: key,
+          version,
+          id,
+          envelope: secrets::seal(&self.keys, &id, REPAIR_PUSH, &body)?,
+        });
+      }
+    }
+    Ok(snapshots)
+  }
+}
+
+pub(super) struct RepairPushSnapshot {
+  device: Id,
+  version: u64,
+  id: Id,
+  envelope: Vec<u8>,
+}
+
+pub(super) fn queue_repair_start(
+  tx: &Connection,
+  account: Id,
+  count: u64,
+  now: u64,
+  snapshots: &[RepairPushSnapshot],
+) -> Result<()> {
+  if snapshots.is_empty() {
+    return Ok(());
+  }
+  let source: u64 = tx.query_row(
+    "INSERT INTO devices_changed (account_id, created_at, repair_target_count)
+     VALUES (?1, ?2, ?3) RETURNING id",
+    params![account, now, count],
+    |row| row.get(0),
+  )?;
+  for RepairPushSnapshot {
+    device,
+    version,
+    id,
+    envelope,
+  } in snapshots
+  {
+    secrets::put_envelope(tx, id, REPAIR_PUSH, envelope)?;
+    tx.execute(
+      "INSERT INTO repair_push_snapshots VALUES (?1, ?2, ?3, ?4)",
+      params![source, device, version, id],
+    )?;
+    tx.execute(
+      "INSERT INTO push_deliveries VALUES ('devices', ?1, ?2, ?3, ?4, ?5)",
+      params![account, source, device, now.saturating_add(RETENTION), now],
+    )?;
+  }
+  Ok(())
+}
+
+impl Database {
   pub(super) fn eligible_push_version(
     &self,
     key: &Id,
@@ -286,8 +403,10 @@ impl Database {
   ) -> Result<Option<u64>> {
     ensure!(!self.in_safe_mode(), "push unavailable during restore");
     let device = self.device(key, now)?;
-    if matches!(device, Device::Revoked | Device::Unknown)
-      || active_only && device != Device::Active
+    if matches!(
+      device,
+      Device::Revoked | Device::Unknown | Device::RepairBrowser { .. }
+    ) || active_only && device != Device::Active
     {
       return Ok(None);
     }

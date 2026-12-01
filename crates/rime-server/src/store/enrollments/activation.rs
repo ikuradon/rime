@@ -356,6 +356,7 @@ impl Database {
         return reject(ErrorCode::Unavailable);
       }
       activate_pair(tx, row, id, group, &active, &share, recovered)?;
+      record_activation(tx, row, activates_device)?;
       decide(tx, &id, &hash, "active")?;
       if activates_device {
         kits::activate_member(tx, row, now)?;
@@ -444,6 +445,40 @@ fn activation_facts(
   facts
 }
 
+pub(super) fn record_activation(
+  tx: &Connection,
+  row: &Enrollment,
+  activates_device: bool,
+) -> Result<()> {
+  let head = super::super::sync::head(tx, row.account)?;
+  let member_version = u64::try_from(counter(
+    tx,
+    Scope {
+      subject: row.account,
+      kind: CounterKind::Membership,
+    },
+  )?)?
+    + u64::from(activates_device);
+  tx.execute(
+    "UPDATE enrollments SET activation_seq = ?2, activation_hash = ?3,
+         activation_member_version = ?4 WHERE id = ?1",
+    params![row.id, head.seq, head.hash.to_bytes(), member_version],
+  )?;
+  if activates_device {
+    tx.execute(
+      "UPDATE enrollments SET member_activation_seq = ?2, member_activation_hash = ?3,
+           member_activation_version = ?4 WHERE recipient = ?1 AND phase = 'active'",
+      params![
+        row.recipient,
+        head.seq,
+        head.hash.to_bytes(),
+        member_version
+      ],
+    )?;
+  }
+  Ok(())
+}
+
 fn activate_pair(
   tx: &Connection,
   row: &Enrollment,
@@ -490,6 +525,9 @@ pub(super) fn ensure_current(
   now: u64,
 ) -> Result<()> {
   let row = Enrollment::load(main, enrollment)?.context("activation enrollment is absent")?;
+  if !super::super::sync::repair::enrollment_allowed(main, local, row.account, row.id, now)? {
+    return reject(ErrorCode::Unavailable);
+  }
   let status = Registry {
     local,
     row: &row,

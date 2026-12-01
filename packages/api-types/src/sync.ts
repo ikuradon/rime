@@ -3,6 +3,7 @@
 // The server sees only the header.
 
 import type { B64, Hex32, Hex64 } from "./encoding.ts";
+import type { KeyPurpose } from "./account.ts";
 
 export interface SyncRecordHeader {
   account_id: Hex32;
@@ -46,6 +47,73 @@ export interface SyncHead {
   seq: number;
   hash: Hex32;
 }
+
+export interface LogRepairRange {
+  rules_id: Hex32;
+  previous: SyncHead;
+  failed: SyncHead;
+  head: SyncHead;
+}
+
+export interface LogRepairRound {
+  store: Hex32;
+  account_id: Hex32;
+  repair_id: Hex32;
+  generation: number;
+  expires_at: number;
+  range: LogRepairRange;
+  registration_version: number;
+}
+
+export interface LogRepairTargets {
+  count: number;
+  digest: Hex32;
+}
+
+export interface RepairEnrollment {
+  account_id: Hex32;
+  enrollment_id: Hex32;
+  purpose: KeyPurpose;
+  initiator: Hex32;
+  recipient: Hex32;
+  head: SyncHead;
+  member_version: number;
+}
+
+/** Signed request body for `POST /v1/sync/log-repair`. */
+export type LogRepairControl =
+  | {
+      action: "begin";
+      op_id: Hex32;
+      account_id: Hex32;
+      repair_id: Hex32;
+      generation: number;
+      range: LogRepairRange;
+      replace?: LogRepairRound;
+    }
+  | {
+      action: "revoke";
+      op_id: Hex32;
+      round: LogRepairRound;
+      member_version: number;
+      authors: LogRepairTargets;
+      descendants: LogRepairTargets;
+    }
+  | { action: "cancel"; op_id: Hex32; round: LogRepairRound };
+
+export type LogRepairReply =
+  | { result: "available"; generation: number }
+  | {
+      result: "begun";
+      round: LogRepairRound;
+      kit: Hex32;
+      registrations: RepairEnrollment[];
+      member_version: number;
+      expired_kits: Hex32[];
+      repair_target_count: number;
+    }
+  | { result: "revoked"; member_version: number }
+  | { result: "cancelled" };
 
 /** `GET /v1/sync/records/after/{seq}`. */
 export interface SyncRecords {

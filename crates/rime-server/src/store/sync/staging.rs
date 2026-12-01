@@ -45,7 +45,9 @@ impl<'a> Candidate<'a> {
     require(
       epoch.checked_add(1) == Some(self.epoch)
         && head(db, account)? == *self.base
-        && u64::try_from(counter(db, scope(account, CounterKind::Membership))?)? == self.version,
+        && u64::try_from(counter(db, scope(account, CounterKind::Membership))?)?
+          .checked_add(u64::from(self.session.repair.is_some()))
+          == Some(self.version),
       ErrorCode::Conflict,
     )
   }
@@ -80,7 +82,9 @@ impl<'a> Candidate<'a> {
 
   fn reserve(&self, db: &Connection) -> Result<()> {
     if !self.exists(db)? {
-      let Session { account, key, now } = *self.session;
+      let Session {
+        account, key, now, ..
+      } = *self.session;
       let count: u32 = db.query_row(
         "SELECT count(*) FROM sync_candidates WHERE account_id = ?1 AND author = ?2",
         params![account, key],
@@ -255,9 +259,18 @@ fn decoded_len(value: &str) -> usize {
 impl Database {
   pub(in crate::store) fn prune_sync_candidates(&self, now: u64) -> Result<()> {
     if !self.safe_mode {
-      self
+      let mut stmt = self
         .main
-        .execute("DELETE FROM sync_candidates WHERE expires_at <= ?1", [now])?;
+        .prepare("SELECT DISTINCT account_id FROM sync_candidates WHERE expires_at <= ?1")?;
+      for account in stmt.query_map([now], |row| row.get::<_, Id>(0))? {
+        let account = account?;
+        if !self.repair_publish_pending(account)? {
+          self.main.execute(
+            "DELETE FROM sync_candidates WHERE account_id = ?1 AND expires_at <= ?2",
+            params![account, now],
+          )?;
+        }
+      }
     }
     Ok(())
   }

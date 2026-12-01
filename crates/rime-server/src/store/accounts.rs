@@ -13,6 +13,7 @@ pub(crate) enum Device {
   Unknown,
   Creator,
   Enrolling,
+  RepairBrowser { pairs_ready: bool },
   Active,
   RevocationPending,
   Revoked,
@@ -114,16 +115,30 @@ impl Database {
     if Self::device_revoked_in(local, key)? {
       return Ok(Device::Revoked);
     }
-    let row: Option<(String, bool, Option<u64>)> = main
+    // Both pairs can be ready for the repair checkpoint before the browser
+    // gets ordinary device authority. Only a committed publication releases it.
+    let row: Option<(String, bool, Option<u64>, bool)> = main
       .query_row(
-        "SELECT state, initial_creator, revocation_at FROM devices WHERE device_key = ?1",
+        "SELECT d.state, d.initial_creator, d.revocation_at,
+           CASE WHEN d.state IN ('active', 'enrolling') THEN EXISTS (
+             SELECT 1 FROM enrollments e
+             WHERE e.recipient = d.device_key AND e.account_id = d.account_id
+               AND e.log_repair_id IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM log_repair_publications p
+                 WHERE p.account_id = e.account_id AND p.repair_id = e.log_repair_id
+               )
+           ) ELSE 0 END
+         FROM devices d WHERE d.device_key = ?1",
         params![key],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
       )
       .optional()?;
     Ok(match row {
       None => Device::Unknown,
-      Some((state, creator, until)) => match state.as_str() {
+      Some((state, creator, until, repair_bound)) => match state.as_str() {
+        "enrolling" | "active" if repair_bound => Device::RepairBrowser {
+          pairs_ready: state == "active",
+        },
         "enrolling" if creator => Device::Creator,
         "enrolling" => Device::Enrolling,
         "active" => Device::Active,

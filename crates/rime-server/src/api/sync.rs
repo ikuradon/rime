@@ -26,6 +26,7 @@ pub(super) fn route(
     body_hash: hash(body),
   };
   let request = match (method, rest.as_slice()) {
+    (&Method::POST, ["log-repair"]) => SyncRequest::Repair(parse(body)?, operation()),
     (&Method::POST, ["records"]) => SyncRequest::Append(parse(body)?, operation()),
     (&Method::POST, ["epochs"]) => SyncRequest::Publish(parse(body)?, operation()),
     (&Method::POST, ["epochs", epoch, "parts"]) => SyncRequest::Part(number(epoch)?, parse(body)?),
@@ -45,7 +46,7 @@ pub(super) async fn handle(api: &Api, key: Id, request: SyncRequest) -> Result<R
   let clock = api.clock.clone();
   api
     .store
-    .run(move |db| db.sync_request(key, request, clock.now()))
+    .run(move |db| db.sync_request(key, request, clock.as_ref()))
     .await
     .map(|reply| Json(reply).into_response())
     .map_err(Failure::store)

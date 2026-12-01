@@ -578,10 +578,12 @@ impl Store {
 
 impl Database {
   pub(super) fn check_job_scope(&self, account: Id, kind: CounterKind) -> JobResult<()> {
-    if self.scopes_closed(&[Scope {
-      subject: account,
-      kind,
-    }])? {
+    if self.repair_blocked(account)?
+      || self.scopes_closed(&[Scope {
+        subject: account,
+        kind,
+      }])?
+    {
       return Err(JobError::Unavailable);
     }
     Ok(())
@@ -1148,6 +1150,25 @@ pub(super) fn close_pending_kit_leases(
     [account],
     Some(now),
   )
+}
+
+pub(super) fn close_repair_jobs(tx: &Connection, account: Id, now: u64) -> rusqlite::Result<()> {
+  let mut stmt = tx.prepare(
+    "SELECT id, lease_id FROM jobs WHERE account_id = ?1
+     AND state IN ('queued', 'leased', 'awaiting_approval')",
+  )?;
+  let jobs = stmt
+    .query_map([account], |row| {
+      Ok((row.get::<_, Id>(0)?, row.get::<_, Option<Id>>(1)?))
+    })?
+    .collect::<rusqlite::Result<Vec<_>>>()?;
+  for (id, lease) in jobs {
+    if let Some(lease) = lease {
+      drop_rounds(tx, &lease)?;
+    }
+    clear_lease(tx, id, "cancelled", Some(now))?;
+  }
+  Ok(())
 }
 
 fn clear_matching_leases(

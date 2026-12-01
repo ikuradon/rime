@@ -32,25 +32,7 @@ pub enum RepairEntry<'a> {
   Checkpoint(RepairCheckpoint<'a>),
 }
 
-/// A finalized enrollment from the authenticated registry for this round.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RepairEnrollment {
-  /// Account owning the enrollment.
-  pub account_id: Hex32,
-  /// Enrollment identifier.
-  pub enrollment_id: Hex32,
-  /// Which account key was shared.
-  pub purpose: rime_api::KeyPurpose,
-  /// Authenticated source device key.
-  pub initiator: Hex32,
-  /// Activated recipient device key.
-  pub recipient: Hex32,
-  /// Log head at activation.
-  pub head: SyncHead,
-  /// Member version at activation.
-  pub member_version: u64,
-}
+pub use rime_api::RepairEnrollment;
 
 /// Inputs pinned by the recovery round.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -100,6 +82,49 @@ impl VerifiedRepairRange {
   /// The enrollment descendants (D), sorted and unique.
   pub fn descendants(&self) -> impl Iterator<Item = Hex32> + '_ {
     self.descendants.iter().map(Hex32::from_bytes)
+  }
+
+  /// Whether the key can authorize repair at both pinned endpoints.
+  pub fn is_repair_kit(&self, kit: PublicKey) -> bool {
+    let bytes = kit.to_bytes();
+    self.previous.recoverers().contains(&kit)
+      && self.end.recoverers().contains(&kit)
+      && !self.authors.contains(&bytes)
+      && !self.descendants.contains(&bytes)
+  }
+
+  /// Commitments to the independently derived authors and descendants.
+  ///
+  /// # Errors
+  /// The number of keys cannot be represented by the wire format.
+  pub fn target_commitments(
+    &self,
+  ) -> Result<(rime_api::LogRepairTargets, rime_api::LogRepairTargets)> {
+    fn commitment(set: &BTreeSet<[u8; 32]>) -> Result<rime_api::LogRepairTargets> {
+      let set = set_commitment(set)?;
+      Ok(rime_api::LogRepairTargets {
+        count: set.count,
+        digest: Hex32::from_bytes(&set.digest),
+      })
+    }
+    Ok((commitment(&self.authors)?, commitment(&self.descendants)?))
+  }
+
+  /// Reads the grant only after verifying the candidate against the round and
+  /// public log. The caller must still apply the live registry publish checks.
+  ///
+  /// # Errors
+  /// The candidate is malformed or does not cover this repair round.
+  pub fn candidate_grant(
+    &self,
+    checkpoint: RepairCheckpoint<'_>,
+    round: &RepairRound,
+  ) -> Result<RecoveryGrant> {
+    let (public, _) = self.check_checkpoint(checkpoint, round, true)?;
+    match public.authorization {
+      Authorization::Granted(grant) => Ok(*grant),
+      Authorization::Publisher => Err(Error::Sync("missing repair grant")),
+    }
   }
 
   /// Verify that a grant covers this exact evidence and that its kit was a

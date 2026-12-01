@@ -51,6 +51,7 @@ export interface DeviceInfo {
 
 /** `GET /v1/devices`. */
 export interface DeviceList {
+  repair_target_count?: number;
   account_id: Hex32;
   user_key: Hex32;
   signer_key: Hex32;

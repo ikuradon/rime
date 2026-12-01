@@ -16,11 +16,25 @@ pub(in crate::store) struct SqlPublishRegistry<'a> {
   main: &'a Connection,
   local: &'a Connection,
   now: u64,
+  excluded_kit: Option<Id>,
+  staged_browser: Option<Id>,
 }
 
 impl<'a> SqlPublishRegistry<'a> {
   pub(in crate::store) fn new(main: &'a Connection, local: &'a Connection, now: u64) -> Self {
-    Self { main, local, now }
+    Self {
+      main,
+      local,
+      now,
+      excluded_kit: None,
+      staged_browser: None,
+    }
+  }
+
+  pub(in crate::store) fn for_repair(mut self, kit: Id, browser: Id) -> Self {
+    self.excluded_kit = Some(kit);
+    self.staged_browser = Some(browser);
+    self
   }
 
   fn read_roles(&self, account: &Id, member_version: u64) -> Result<MemberRoles> {
@@ -33,7 +47,9 @@ impl<'a> SqlPublishRegistry<'a> {
       "membership unavailable"
     );
     ensure!(
-      u64::try_from(counter(self.main, scope)?)? == member_version,
+      u64::try_from(counter(self.main, scope)?)?
+        .checked_add(u64::from(self.excluded_kit.is_some()))
+        == Some(member_version),
       "membership version is stale"
     );
     let mut stmt = self.main.prepare(
@@ -44,12 +60,18 @@ impl<'a> SqlPublishRegistry<'a> {
     let mut roles = MemberRoles::default();
     while let Some(row) = rows.next()? {
       let key = row.get(0)?;
+      if self.excluded_kit == Some(key) {
+        continue;
+      }
       let generation: Option<u64> = row.get(1)?;
       match (
         generation,
         Database::device_in(self.main, self.local, &key, self.now)?,
       ) {
         (None, Device::Active) => roles.browsers.push(PublicKey::from_bytes(key)?),
+        (None, Device::RepairBrowser { pairs_ready: true }) if self.staged_browser == Some(key) => {
+          roles.browsers.push(PublicKey::from_bytes(key)?);
+        }
         (Some(_), Device::Active | Device::RevocationPending) => {
           roles.kits.push(PublicKey::from_bytes(key)?);
         }

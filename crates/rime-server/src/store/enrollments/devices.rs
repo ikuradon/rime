@@ -111,7 +111,7 @@ impl Database {
     }))
   }
 
-  pub(super) fn list_devices(&self, key: &Id) -> Result<DeviceList> {
+  pub(super) fn list_devices(&self, key: &Id, now: u64) -> Result<DeviceList> {
     let account = account(&self.main, key)?;
     let scopes = [
       Scope {
@@ -183,6 +183,7 @@ impl Database {
       .filter_map(|d| d.kit_generation)
       .max();
     Ok(DeviceList {
+      repair_target_count: self.repair_target_count(account, now)?,
       account_id: hex(account),
       user_key: hex(user),
       signer_key: hex(signer),
@@ -335,7 +336,7 @@ impl Database {
     self.finish_revocation(&revocation)
   }
 
-  pub(super) fn prepare_revocation(
+  pub(in crate::store) fn prepare_revocation(
     &self,
     mark: Tombstone,
     replacement: Option<&Id>,
@@ -366,7 +367,7 @@ impl Database {
     })
   }
 
-  pub(super) fn finish_revocation(&mut self, revocation: &Revocation) -> Result<()> {
+  pub(in crate::store) fn finish_revocation(&mut self, revocation: &Revocation) -> Result<()> {
     for (id, _, _) in &revocation.affected {
       self.enrollment_rounds.remove(id);
     }
@@ -407,14 +408,14 @@ impl Database {
   }
 }
 
-pub(super) struct Revocation {
-  pub(super) mark: Tombstone,
+pub(in crate::store) struct Revocation {
+  pub(in crate::store) mark: Tombstone,
   affected: Vec<(Id, KeyPurpose, Option<[u8; 33]>)>,
   snapshot: Option<(u64, Vec<u8>)>,
 }
 
 impl Revocation {
-  pub(super) fn apply(&self, tx: &Connection, release: bool) -> Result<()> {
+  pub(in crate::store) fn apply(&self, tx: &Connection, release: bool) -> Result<()> {
     let mark = self.mark;
     let mut changed = [false; 2];
     for (id, purpose, point) in &self.affected {

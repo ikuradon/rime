@@ -55,12 +55,24 @@ impl ActiveReshare {
 }
 
 fn previous_schema(db: &Connection) {
-  // Reconstruct 0603 on a populated, offline database or backup. The index
-  // and migration ledger entry are the only schema differences in 0604.
+  // Reconstruct 0603 on a populated, offline database or backup.
   db.execute_batch(
     "BEGIN;
+     DROP TABLE repair_push_snapshots;
+     ALTER TABLE devices_changed DROP COLUMN repair_target_count;
+     DROP TABLE log_repair_publications;
+     DROP TABLE log_repair_evidence_floor;
+     DROP INDEX repair_enrollment_binding;
+     DROP INDEX repair_enrollment_evidence;
+     ALTER TABLE enrollments DROP COLUMN log_repair_id;
+     ALTER TABLE enrollments DROP COLUMN member_activation_version;
+     ALTER TABLE enrollments DROP COLUMN member_activation_hash;
+     ALTER TABLE enrollments DROP COLUMN member_activation_seq;
+     ALTER TABLE enrollments DROP COLUMN activation_member_version;
+     ALTER TABLE enrollments DROP COLUMN activation_hash;
+     ALTER TABLE enrollments DROP COLUMN activation_seq;
      DROP INDEX active_reshares_by_donor;
-     DELETE FROM schema_migrations WHERE number = 604;
+     DELETE FROM schema_migrations WHERE number IN (604, 605);
      COMMIT;",
   )
   .unwrap();
@@ -75,9 +87,9 @@ fn assert_migrated(files: &Files) {
   assert_eq!(
     row_count(
       &db,
-      "SELECT count(*) FROM schema_migrations WHERE number = 604"
+      "SELECT count(*) FROM schema_migrations WHERE number IN (604, 605)"
     ),
-    1
+    2
   );
   assert_eq!(
     row_count(
@@ -121,12 +133,13 @@ async fn migration_0604_preserves_existing_enrollments_and_devices() {
   let app = files.app(files.store(), ORIGIN, Registration::Open);
   assert_migrated(&files);
   let upgraded = sql(&files);
-  let enrollments_preserved = rows(&upgraded, enrollments_query) == enrollments;
+  let restored = rows(&upgraded, enrollments_query);
+  assert_eq!(restored.len(), enrollments.len());
+  for (old, new) in enrollments.iter().zip(&restored) {
+    assert_eq!(&new[..old.len()], old);
+    assert_eq!(new[old.len()..], [const { Value::Null }; 7]);
+  }
   let devices_preserved = rows(&upgraded, devices_query) == devices;
-  assert!(
-    enrollments_preserved,
-    "enrollment rows changed during migration"
-  );
   assert!(devices_preserved, "device rows changed during migration");
   active.assert_readable(&app).await;
 }

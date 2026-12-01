@@ -1,6 +1,6 @@
 mod activation;
-mod devices;
-mod kits;
+pub(super) mod devices;
+pub(super) mod kits;
 #[allow(dead_code, reason = "the publish transaction is implemented in P4b")]
 pub(in crate::store) mod publish;
 mod rounds;
@@ -234,7 +234,7 @@ impl Enrollment {
   }
 }
 
-fn purpose_name(purpose: KeyPurpose) -> &'static str {
+pub(super) fn purpose_name(purpose: KeyPurpose) -> &'static str {
   match purpose {
     KeyPurpose::User => "user",
     KeyPurpose::Signer => "signer",
@@ -273,7 +273,7 @@ pub(super) fn account(db: &Connection, key: &Id) -> Result<Id> {
   )?)
 }
 
-fn key_for(db: &Connection, account: &Id, purpose: KeyPurpose) -> Result<Option<Id>> {
+pub(super) fn key_for(db: &Connection, account: &Id, purpose: KeyPurpose) -> Result<Option<Id>> {
   Ok(
     db.query_row(
       "SELECT public_key FROM account_keys WHERE account_id = ?1 AND purpose = ?2",
@@ -296,7 +296,12 @@ pub(super) fn counter(db: &Connection, scope: Scope) -> Result<i64> {
   )
 }
 
-fn bump(db: &Connection, subject: Id, kind: CounterKind, value: Vec<u8>) -> Result<CounterUpdate> {
+pub(super) fn bump(
+  db: &Connection,
+  subject: Id,
+  kind: CounterKind,
+  value: Vec<u8>,
+) -> Result<CounterUpdate> {
   let scope = Scope { subject, kind };
   let version = counter(db, scope)?
     .checked_add(1)
@@ -370,21 +375,24 @@ impl Database {
     ) {
       self.expire_enrollments(now)?;
     }
-    let device = self.device(&key, now)?;
-    if device == Device::Unknown {
+    if self.device(&key, now)? == Device::Unknown {
       return reject(ErrorCode::Unauthorized);
     }
+    let account = account(&self.main, &key)?;
+    self.expire_log_repair(account, now)?;
+    let device = self.device(&key, now)?;
     if device == Device::Revoked && !matches!(route, EnrollmentRoute::Revocation) {
       return reject(ErrorCode::Forbidden);
     }
     if !matches!(route, EnrollmentRoute::Revocation)
       && self.scopes_closed(&[Scope {
-        subject: account(&self.main, &key)?,
+        subject: account,
         kind: CounterKind::Account,
       }])?
     {
       return reject(ErrorCode::Unavailable);
     }
+    self.check_enrollment_repair_route(account, device, &route)?;
     if device == Device::RevocationPending && !self.pending_kit_route(key, &route)? {
       return reject(ErrorCode::Forbidden);
     }
@@ -398,7 +406,7 @@ impl Database {
       EnrollmentRoute::Bundle(id) => self.new_device_bundle(key, id, now).map(Reply::Bundle),
       EnrollmentRoute::Pending => self.pending_enrollments(&key, now).map(Reply::Pending),
       EnrollmentRoute::Devices if matches!(device, Device::Active | Device::RevocationPending) => {
-        self.list_devices(&key).map(Reply::Devices)
+        self.list_devices(&key, now).map(Reply::Devices)
       }
       EnrollmentRoute::Revoke(target)
         if device == Device::Active || target == key && device == Device::RevocationPending =>
@@ -435,6 +443,30 @@ impl Database {
     }
   }
 
+  fn check_enrollment_repair_route(
+    &self,
+    account: Id,
+    device: Device,
+    route: &EnrollmentRoute,
+  ) -> Result<()> {
+    let repair = self.repair_blocked(account)?;
+    let bound_enrollment = matches!(
+      route,
+      EnrollmentRoute::Message(..) | EnrollmentRoute::Bundle(..) | EnrollmentRoute::Pending
+    );
+    if matches!(device, Device::RepairBrowser { .. }) && !(repair && bound_enrollment) {
+      return reject(ErrorCode::Unavailable);
+    }
+    if !repair || matches!(route, EnrollmentRoute::Revocation) {
+      return Ok(());
+    }
+    if !bound_enrollment && !matches!(route, EnrollmentRoute::Start(..) | EnrollmentRoute::Devices)
+    {
+      return reject(ErrorCode::Unavailable);
+    }
+    self.check_repair_scopes(account)
+  }
+
   fn enrollment_status(&self, key: &Id, id: &Id, now: u64) -> Result<EnrollmentReply> {
     if self.device(key, now)? != Device::Active {
       return reject(ErrorCode::NotFound);
@@ -465,8 +497,9 @@ impl Database {
     let (recipient, pair) = row.unwrap_or((*key, [0; 32]));
     let browser = kits::generation(&self.main, &recipient)?.is_none();
     let revoked = self.pair_revoked(&account, &recipient, &pair)?;
-    match (row, browser, revoked) {
-      (Some((_, pair)), true, false) => Ok(EnrollmentReply::Active { pair_id: hex(pair) }),
+    let repair_allowed = self.repair_donor_status_allowed(account, *key, *id, now)?;
+    match (row, browser, revoked, repair_allowed) {
+      (Some((_, pair)), true, false, true) => Ok(EnrollmentReply::Active { pair_id: hex(pair) }),
       _ => reject(ErrorCode::NotFound),
     }
   }
@@ -477,7 +510,9 @@ impl Database {
       return Ok(());
     }
     self.reconcile_intents()?;
+    self.resume_log_repair_publications()?;
     self.expire_kit_revocations(now)?;
+    self.expire_log_repairs(now)?;
     self.expire_enrollments(now)?;
     self.maintain_transfers(now)
   }
@@ -550,6 +585,10 @@ impl Database {
     Ok(())
   }
 
+  #[allow(
+    clippy::too_many_lines,
+    reason = "validate and bind the durable enrollment in the same writer turn"
+  )]
   fn start_enrollment(
     &mut self,
     key: Id,
@@ -601,6 +640,7 @@ impl Database {
       step_hash: None,
       failures: 0,
     };
+    let mut binding = None;
     let (start, memory, new_device) = match request.spec {
       EnrollmentSpec::Dkg { purpose } if device == Device::Creator => {
         row.purpose = purpose;
@@ -624,7 +664,20 @@ impl Database {
         row.recipient = new_device_key.to_bytes();
         row.source = Some(source_pair.to_bytes());
         row.version = devices::purpose_version(&self.main, &account, purpose)?;
-        self.validate_recipient(&row, &new_device_name, new_device_kind, now)?;
+        binding = self.repair_enrollment_binding(
+          account,
+          key,
+          row.recipient,
+          new_device_kind == DeviceKind::Browser,
+          now,
+        )?;
+        self.validate_recipient(
+          &row,
+          &new_device_name,
+          new_device_kind,
+          now,
+          binding.is_some(),
+        )?;
         let (start, state) =
           self.begin_reshare(&row, source_pair.to_bytes(), known_shares_digest.to_bytes())?;
         (start, Some(state), Some((new_device_name, new_device_kind)))
@@ -632,6 +685,9 @@ impl Database {
       _ => return reject(ErrorCode::Forbidden),
     };
     if self.scopes_closed(&row.scopes())? {
+      return reject(ErrorCode::Unavailable);
+    }
+    if row.kind != Kind::Reshare && self.repair_blocked(account)? {
       return reject(ErrorCode::Unavailable);
     }
     self.check_purpose_available(&row)?;
@@ -651,6 +707,7 @@ impl Database {
         .as_ref()
         .map(|(name, kind)| (name.as_str(), *kind)),
       now,
+      binding,
     )?;
     if let Some(state) = memory {
       self
@@ -666,6 +723,7 @@ impl Database {
     name: &str,
     kind: DeviceKind,
     now: u64,
+    repair: bool,
   ) -> Result<()> {
     if name.is_empty() || name.len() > 256 {
       return reject(ErrorCode::BadRequest);
@@ -676,8 +734,9 @@ impl Database {
     kits::admit(&self.main, row, kind, now)?;
     match self.device(&row.recipient, now)? {
       Device::Unknown => Ok(()),
-      Device::Enrolling
-        if account(&self.main, &row.recipient)? == row.account
+      device @ (Device::Enrolling | Device::RepairBrowser { pairs_ready: false })
+        if (device == Device::Enrolling || repair)
+          && account(&self.main, &row.recipient)? == row.account
           && kits::kind(&self.main, &row.recipient)? == kind =>
       {
         if kind == DeviceKind::RecoveryKit && self.main.query_row(
@@ -734,6 +793,7 @@ impl Database {
     Ok(())
   }
 
+  #[allow(clippy::too_many_arguments)]
   fn insert_enrollment(
     &mut self,
     row: &Enrollment,
@@ -742,6 +802,7 @@ impl Database {
     operation: &Operation,
     new_device: Option<(&str, DeviceKind)>,
     now: u64,
+    binding: Option<Id>,
   ) -> Result<()> {
     let generation = if matches!(new_device, Some((_, DeviceKind::RecoveryKit)))
       && kits::generation(&self.main, &row.recipient)?.is_none()
@@ -778,9 +839,9 @@ impl Database {
       };
       tx.execute(
       "INSERT INTO enrollments (id, account_id, initiator, recipient, purpose, kind, phase, expires_at,
-       source_pair, list_version, ticket) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'protocol', ?7, ?8, ?9, ?10)",
+       source_pair, list_version, ticket, log_repair_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'protocol', ?7, ?8, ?9, ?10, ?11)",
       params![row.id, row.account, row.initiator, row.recipient, purpose_name(row.purpose),
-        kind, row.expires, row.source, row.version, serde_json::to_vec(ticket)?],
+        kind, row.expires, row.source, row.version, serde_json::to_vec(ticket)?, binding],
     )?;
       remember(tx, &row.initiator, op, operation, &row.id)
     };
@@ -836,6 +897,17 @@ impl Database {
   }
 
   fn enrollment_open(&self, row: &Enrollment, now: u64) -> Result<()> {
+    if !super::sync::repair::enrollment_allowed(&self.main, &self.local, row.account, row.id, now)?
+    {
+      return reject(ErrorCode::Unavailable);
+    }
+    if self.repair_blocked(row.account)? {
+      self.check_repair_scopes(row.account)?;
+    }
+    self.enrollment_registry_open(row, now)
+  }
+
+  fn enrollment_registry_open(&self, row: &Enrollment, now: u64) -> Result<()> {
     if self.scopes_closed(&row.scopes())? {
       return reject(ErrorCode::Unavailable);
     }
@@ -965,7 +1037,9 @@ impl Database {
       return reject(ErrorCode::Forbidden);
     };
     let source = self.find_enrollment(&id)?;
-    self.enrollment_open(&source, 0)?;
+    // The new enrollment has already passed its round gate. The active
+    // source pair predates that round and is checked for its own tombstone.
+    self.enrollment_registry_open(&source, 0)?;
     self.load_active_share(&source)
   }
 

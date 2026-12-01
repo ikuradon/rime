@@ -111,6 +111,153 @@ pub enum AppendSyncReply {
   },
 }
 
+/// A release and the exact public range selected for repair.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogRepairRange {
+  /// Release rule used for the diagnosis.
+  pub rules_id: Hex32,
+  /// Last verified head (P).
+  pub previous: SyncHead,
+  /// First failed head (X).
+  pub failed: SyncHead,
+  /// Expected current head (H).
+  pub head: SyncHead,
+}
+
+/// Identity and fixed inputs for an occupied repair round.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogRepairRound {
+  /// Store identity used by the checkpoint grant.
+  pub store: Hex32,
+  /// Account whose log is frozen.
+  pub account_id: Hex32,
+  /// Unique repair attempt.
+  pub repair_id: Hex32,
+  /// Monotone account generation.
+  pub generation: u64,
+  /// Fixed deadline for publication, in Unix seconds.
+  pub expires_at: u64,
+  /// Public range selected at begin.
+  pub range: LogRepairRange,
+  /// Membership version delimiting registration evidence.
+  pub registration_version: u64,
+}
+
+/// A set of sorted, unique device keys committed with the repair-target domain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogRepairTargets {
+  /// Number of keys.
+  pub count: u64,
+  /// Digest of the count and the keys.
+  pub digest: Hex32,
+}
+
+/// A finalized enrollment from the authenticated registry for this round.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepairEnrollment {
+  /// Account owning the enrollment.
+  pub account_id: Hex32,
+  /// Enrollment identifier.
+  pub enrollment_id: Hex32,
+  /// Which account key was shared.
+  pub purpose: crate::KeyPurpose,
+  /// Authenticated source device key.
+  pub initiator: Hex32,
+  /// Activated recipient device key.
+  pub recipient: Hex32,
+  /// Log head at activation.
+  pub head: SyncHead,
+  /// Member version at activation.
+  pub member_version: u64,
+}
+
+/// Signed request body for `POST /v1/sync/log-repair`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LogRepairControl {
+  /// Occupy the account and return the registration evidence.
+  Begin {
+    /// Idempotency key for the signed request.
+    op_id: Hex32,
+    /// Account whose log is frozen.
+    account_id: Hex32,
+    /// Unique ID for the new round.
+    repair_id: Hex32,
+    /// Expected generation of the new round.
+    generation: u64,
+    /// Proposed public range.
+    range: LogRepairRange,
+    /// Existing round being cancelled and replaced, if applicable.
+    #[serde(
+      default,
+      skip_serializing_if = "Option::is_none",
+      deserialize_with = "crate::no_null"
+    )]
+    replace: Option<LogRepairRound>,
+  },
+  /// Confirm the exact targets of a round.
+  Revoke {
+    /// Idempotency key for the signed request.
+    op_id: Hex32,
+    /// The occupied round.
+    round: LogRepairRound,
+    /// Signed membership version used for consent.
+    member_version: u64,
+    /// Authors and delegators (S).
+    authors: LogRepairTargets,
+    /// Enrollment descendants (D).
+    descendants: LogRepairTargets,
+  },
+  /// End a round before publication intent.
+  Cancel {
+    /// Idempotency key for the signed request.
+    op_id: Hex32,
+    /// The occupied round.
+    round: LogRepairRound,
+  },
+}
+
+/// Authenticated response to a repair control request.
+#[allow(
+  clippy::large_enum_variant,
+  reason = "one reply, consumed immediately by JSON serialization"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LogRepairReply {
+  /// No round could start with the requested generation.
+  Available {
+    /// The generation an eligible kit can use for its next request.
+    generation: u64,
+  },
+  /// The requested round started, or an eligible kit found an occupied round.
+  Begun {
+    /// The occupied round and its deadline.
+    round: LogRepairRound,
+    /// The kit that occupied the round.
+    kit: Hex32,
+    /// Pinned finalized registration evidence.
+    registrations: Vec<RepairEnrollment>,
+    /// Current membership version, including all due revocations.
+    member_version: u64,
+    /// Kits whose existing deadlines took effect during this round.
+    expired_kits: Vec<Hex32>,
+    /// Number of unique targets in S and D combined.
+    repair_target_count: u64,
+  },
+  /// The target tombstones have taken effect.
+  Revoked {
+    /// Membership version after revocation.
+    member_version: u64,
+  },
+  /// The round was cancelled.
+  Cancelled {},
+}
+
 /// `GET /v1/sync/records/after/{seq}`: the entries after `seq`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
