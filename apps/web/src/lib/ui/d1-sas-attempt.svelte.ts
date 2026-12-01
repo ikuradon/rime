@@ -155,9 +155,10 @@ export interface AttemptEnv {
   read(account: Account): Promise<DeviceList>;
   /**
    * 表示のための一覧の更新。応答の `account_id` が試行のアカウントと同じときだけ代入し、真を返す（11.2 の S5b）。
-   * 違う・失敗したら代入せず偽。
+   * 違う・失敗したら代入せず偽。`live` が偽（試行が失効した: 新しい試行・次の追加を始めた、BFCache から戻った、
+   * ページを離れた）なら、応答を一覧に代入しない（直し 1 の F2。代入の直前に確かめる）。
    */
-  display(account: Account): Promise<boolean>;
+  display(account: Account, live: () => boolean): Promise<boolean>;
   /** 今のアカウント（替わったら読み直しは「読めなかった」）。 */
   current(): Account | undefined;
   /** 待ち時間の上限（既定 `SAS_SETTLE_LIMIT_MS`）。 */
@@ -238,6 +239,7 @@ export class D1SasAttempt {
   #within: "abort" | "reject" | undefined;
   #cause: unknown;
   #recheckSequence = 0;
+  #retired = false;
   #timer: ReturnType<typeof setTimeout> | undefined;
   readonly #done = Promise.withResolvers<void>();
 
@@ -343,7 +345,7 @@ export class D1SasAttempt {
 
   /** 照合済みで閉じた試行の読み直し（2.5）。直列で、最後に始めたものだけを採る。 */
   async check(): Promise<void> {
-    if (!this.closed || this.running || !this.verifiedSeen || this.added) return;
+    if (!this.closed || this.running || !this.verifiedSeen || this.added || !this.live) return;
     if (this.recheck === "checking") return;
     const peer = this.peer;
     if (peer === undefined) {
@@ -354,7 +356,20 @@ export class D1SasAttempt {
     const sequence = this.#recheckSequence;
     this.recheck = "checking";
     const result = await this.#read(peer).catch((): RecheckResult => "unreadable");
-    if (sequence === this.#recheckSequence) this.recheck = result;
+    if (sequence === this.#recheckSequence && this.live) this.recheck = result;
+  }
+
+  /**
+   * 試行が今も画面の物か（直し 1 の F2: 試行の世代）。新しい試行・次の追加を始めた（`retire`）、BFCache から戻った・
+   * ページを離れた（ページの寿命が止まった）試行は、読み直しの結果も共有の一覧への書き込みも捨てる。
+   */
+  get live(): boolean {
+    return !this.#retired && !this.#page.aborted;
+  }
+
+  /** この試行を失効させる（ページが、新しい試行・次の追加を始めるときなどに呼ぶ）。 */
+  retire(): void {
+    this.#retired = true;
   }
 
   /** 一覧の上の一行（閉じた後だけ。一か所だけ、docs/ui-sheets.md 4.1）。 */
@@ -388,8 +403,12 @@ export class D1SasAttempt {
     if (this.#env.current() !== account) return "unreadable";
     const found = attemptAdded(list, { account: account.accountId, peer }, this.pairs);
     if (found === "mismatch") return "unreadable";
-    // 表示のための取り直し: 応答のアカウントが違えば代入されず、肯定の文も言わない（11.2 の S5b）。
-    if (!(await this.#env.display(account)) || this.#env.current() !== account) return "unreadable";
+    // 失効した試行は、表示のための取り直しを始めない（直し 1 の F2）。
+    if (!this.live) return "unreadable";
+    // 表示のための取り直し: 応答のアカウントが違えば代入されず、肯定の文も言わない（11.2 の S5b）。代入の直前にも
+    // 試行の失効を確かめる。
+    if (!(await this.#env.display(account, () => this.live)) || this.#env.current() !== account)
+      return "unreadable";
     return found;
   }
 
@@ -476,7 +495,8 @@ export interface D1RunSteps {
 
 /**
  * 試行の処理（今の `runSas` と同じ: `offerSas`、`completed()` の確かめの繰り返し、必ず `finish()`）。止め方と記録
- * だけが変わる（2.1 の最後）。試行の signal が止まったら、成功でも例外で終える（閉じた試行は読み直しで決める）。
+ * だけが変わる（2.1 の最後）。試行の signal が `finish()` の後までに止まったら、成功でも例外で終える（閉じた試行は
+ * 読み直しで決める）。
  */
 export async function runD1Sas(
   account: Account,
@@ -496,14 +516,15 @@ export async function runD1Sas(
       if (await job.completed()) {
         signal.throwIfAborted();
         await steps.after?.().catch(ignore);
-        signal.throwIfAborted();
-        return;
+        break;
       }
       await sleep(steps.pollMs, signal);
     }
     /* oxlint-enable eslint/no-await-in-loop */
-    signal.throwIfAborted();
   } finally {
     await job.finish().catch(ignore);
   }
+  // リースの解放（`finish()`）を待つ間に閉じた（試行の signal が止まった）試行は、解放の前の観測を成功にしない。
+  // 閉じた後の読み直し（2.5）で決める（直し 1 の F1。docs/ui-sheets.md 4.3 の契約 4）。
+  signal.throwIfAborted();
 }

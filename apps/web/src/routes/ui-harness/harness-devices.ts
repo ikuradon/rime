@@ -134,6 +134,10 @@ interface DeviceLog {
   readCalls: number;
   /** 表示のための取り直し（`app.refresh(account)`）が別のアカウントで代入されなかった回数。 */
   displayRefused: number;
+  /** 表示のための取り直しが一覧に代入した回数（UI-S5b 直し 1 の F2）。 */
+  displayApplied: number;
+  /** 表示のための取り直しが、試行の失効で代入しなかった回数（F2）。 */
+  displayStale: number;
 }
 
 function abortError(): DOMException {
@@ -187,6 +191,8 @@ export function harnessDeviceEnv(
     cancelCalls: 0,
     readCalls: 0,
     displayRefused: 0,
+    displayApplied: 0,
+    displayStale: 0,
   };
   const remember = (signal: AbortSignal | undefined): void => {
     if (signal === undefined) return;
@@ -224,7 +230,10 @@ export function harnessDeviceEnv(
   // 返さない（再読み込みの直後の照合を待たせる。文書をまたいで効くよう、印は sessionStorage に置く）。
   const refreshes: Held<boolean>[] = [];
   let displayMismatch = false;
-  const refresh = async (expected?: string): Promise<DeviceList | undefined> => {
+  const refresh = async (
+    expected?: string,
+    live?: () => boolean,
+  ): Promise<DeviceList | undefined> => {
     log.refreshCalls += 1;
     if (sessionStorage.getItem(HOLD_REFRESH) === "1") await held(undefined, refreshes);
     // 表示のための取り直しだけが別のアカウントの一覧を返す（docs/ui-s5-plan.md 11.2 の S5b）: 代入しない。
@@ -232,6 +241,12 @@ export function harnessDeviceEnv(
       log.displayRefused += 1;
       return undefined;
     }
+    // 頼んだ試行が失効していれば代入しない（本物の `app.refresh` と同じ。直し 1 の F2）。
+    if (live?.() === false) {
+      log.displayStale += 1;
+      return undefined;
+    }
+    if (expected !== undefined) log.displayApplied += 1;
     if (mode === "fresh-list") {
       const list = structuredClone(server);
       app.list = list;

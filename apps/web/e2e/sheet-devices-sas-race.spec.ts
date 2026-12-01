@@ -318,3 +318,101 @@ test("7 章: 完了待ちの確かめの窓を出している間に成功する�
   await expect(success).toBeFocused();
   await expect(sheet.getByRole("button", { name: "照合画面を閉じる" })).toHaveCount(0);
 });
+
+// ---- 直し 1（独立レビュー t331 の F1〜F3。どれも L73: 確かめていないことを言わない）----
+
+test("直し 1 F1: 完了の確かめが真になった後、リースの解放の待ちの間に「閉じる」と、解放の後に読み直して確かめた文", async ({
+  page,
+}) => {
+  await start(page);
+  const sheet = await openAdd(page);
+  await begin(page);
+  await advanceTo(page, "V2");
+  await expect.poll(async () => (await sasLog(page)).completedCalls).toBe(1);
+  // 解放（`finish()`）を保留してから、確かめを真で返す。試行はまだ完了待ち（ガードあり）。
+  await devicesHook(page, "sasHoldEnd");
+  await devicesHook(page, "complete");
+  await expect.poll(async () => (await devicesLog(page)).finishCalls).toBe(1);
+  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
+  await expectWindow(page, "追加の途中で閉じますか？", BODY_VERIFIED, ["シートに戻る", "閉じる"]);
+  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  await expect(sheet).toHaveCount(0);
+  await devicesHook(page, "sasRecheck", "absent");
+  await devicesHook(page, "sasReleaseEnd");
+  // 閉じた試行は、解放の前の観測ではなく、解放の後の読み直しで決める（4.3 の契約 4）。
+  await expect(listLine(page, TEXT.absent)).toBeVisible();
+  await expect(listLine(page, TEXT.added)).toHaveCount(0);
+  expect(await devicesLog(page)).toMatchObject({ readCalls: 1 });
+});
+
+test("直し 1 F2: 前の試行の読み直し（副作用の無い取得）の保留中に新しい試行を始めると、前の試行は一覧を更新しない", async ({
+  page,
+}) => {
+  await start(page);
+  const sheet = await openAdd(page);
+  await begin(page);
+  await advanceTo(page, "V0");
+  await devicesHook(page, "sasRecheck", "hold");
+  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
+  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  await expect.poll(async () => (await devicesLog(page)).readCalls).toBe(1);
+  const before = (await devicesLog(page)).refreshCalls;
+  await openAdd(page);
+  await begin(page, "13".repeat(16));
+  await devicesHook(page, "sasReleaseRecheck");
+  await page.waitForTimeout(500);
+  expect(await devicesLog(page)).toMatchObject({ displayApplied: 0, displayStale: 0 });
+  expect((await devicesLog(page)).refreshCalls).toBe(before);
+});
+
+test("直し 1 F2: 前の試行の表示のための取り直しが始まった後に新しい試行を始めると、その応答は一覧に代入しない", async ({
+  page,
+}) => {
+  await start(page);
+  const sheet = await openAdd(page);
+  await begin(page);
+  await advanceTo(page, "V0");
+  await devicesHook(page, "sasRecheck", "added");
+  await sheet.getByRole("button", { name: "閉じる…" }).first().click();
+  await page.evaluate(() => {
+    sessionStorage.setItem("rimeUiHarnessHoldRefresh", "1");
+  });
+  const before = (await devicesLog(page)).refreshCalls;
+  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  await expect.poll(async () => (await devicesLog(page)).refreshCalls).toBe(before + 1);
+  await openAdd(page);
+  await begin(page, "24".repeat(16));
+  await devicesHook(page, "releaseRefresh");
+  await expect.poll(async () => (await devicesLog(page)).displayStale).toBe(1);
+  expect(await devicesLog(page)).toMatchObject({ displayApplied: 0 });
+});
+
+test("直し 1 F3: SAS の成功の後に QR の追加を始めると、前の SAS の「端末が追加されました。」は消える", async ({
+  page,
+}) => {
+  await start(page);
+  const sheet = await openAdd(page);
+  await begin(page);
+  await advanceTo(page, "V2");
+  await expect.poll(async () => (await sasLog(page)).completedCalls).toBe(1);
+  await devicesHook(page, "complete");
+  await sheet
+    .getByRole("region", { name: "絵文字で照合する" })
+    .getByRole("button", { name: "閉じる", exact: true })
+    .click();
+  await expect(listLine(page, TEXT.added)).toHaveCount(1);
+  const add = await openAdd(page);
+  await add.getByLabel("招待コード").fill("rime-pair:harness-invite-value");
+  await add.getByRole("button", { name: "追加する", exact: true }).click();
+  await devicesHook(page, "ready");
+  await add.getByRole("button", { name: "閉じる…" }).click();
+  await confirmWindow(page).getByRole("button", { name: "閉じる" }).click();
+  await expect(add).toHaveCount(0);
+  await expect(
+    page
+      .getByRole("main")
+      .getByText("追加の準備ができました。新しい端末の画面で完了を待っています。"),
+  ).toBeVisible();
+  // 追加はまだ済んでいない。前の SAS の成功の文を、次の追加の待機の間に残さない。
+  await expect(listLine(page, TEXT.added)).toHaveCount(0);
+});

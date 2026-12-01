@@ -165,6 +165,9 @@ export interface DevicesLog {
   readCalls: number;
   /** 表示のための取り直しが別のアカウントで代入されなかった回数（UI-S5b）。 */
   displayRefused: number;
+  /** 表示のための取り直しが一覧に代入した回数・試行の失効で代入しなかった回数（直し 1 の F2）。 */
+  displayApplied: number;
+  displayStale: number;
 }
 
 /** 作り物の端末の処理を進める（`devices.ready()` など）。 */

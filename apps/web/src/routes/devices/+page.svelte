@@ -123,6 +123,8 @@
   });
   onDestroy(() => {
     pageLifetime.abort();
+    shown?.retire();
+    settling?.retire();
   });
   function left(): void {
     pageLifetime.abort();
@@ -158,6 +160,8 @@
     kitPreparing = false;
     waitingForKit = false;
     // 照合の試行の表示の記録とガードの元を捨てる（再読み込みと同じ。13 章の 2）。返っていない旧 `run` は数だけ残す。
+    shown?.retire();
+    settling?.retire();
     const stale = [shown, settling].filter((attempt) => attempt?.running === true);
     staleRuns += stale.length;
     for (const attempt of stale) void attempt?.ran.finally(staleReturned);
@@ -300,9 +304,9 @@
   const attemptEnv: AttemptEnv = {
     read: (account) =>
       deviceEnv().devices(account.api.withSignal(AbortSignal.timeout(DEVICE_REFRESH_TIMEOUT_MS))),
-    display: async (account) => {
-      const shownList = await app.refresh(account.accountId);
-      if (shownList === undefined) return false;
+    display: async (account, live) => {
+      const shownList = await app.refresh(account.accountId, live);
+      if (shownList === undefined || !live()) return false;
       void app.refreshMembership().catch(ignore);
       return true;
     },
@@ -318,8 +322,9 @@
     messages.add.notice = "";
     formError = "";
     formNotice = "";
-    // 新しい試行を始めたら、前の試行の閉じた後の文は一覧の上から消す（2.1）。
-    settling = undefined;
+    // 新しい試行を始めたら、前の試行の閉じた後の文は一覧の上から消し、前の試行の読み直しと一覧の更新も捨てる
+    // （2.1。直し 1 の F2）。
+    retireSettled();
     const attempt = new D1SasAttempt(account, pageLifetime.signal, attemptEnv);
     shown = attempt;
     const deviceName = name.trim() || "新しい端末";
@@ -339,6 +344,12 @@
         offered,
       ),
     );
+  }
+
+  /** 閉じた照合の試行の文を一覧の上から消し、その試行を失効させる（直し 1 の F2・F3）。 */
+  function retireSettled(): void {
+    settling?.retire();
+    settling = undefined;
   }
 
   /** 失敗の後の「照合画面を閉じる」: 入力の段階に戻す（`run` が返った後だけ出る。2.7）。 */
@@ -433,6 +444,8 @@
           "作成中のキットがあります。キットのページで保存と確認を続けてください。";
         return;
       }
+      // 次の追加（QR・貼り付け・復旧キット）を受け付けた: 前の SAS の結果の文を消す（一か所だけ。直し 1 の F3）。
+      retireSettled();
       const kitKey =
         kind === "recovery_kit"
           ? deviceEnv().pairingInvite(invite.trim(), account.api.origin).device_key

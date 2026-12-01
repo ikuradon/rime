@@ -72,3 +72,49 @@ test("the page displays a fetched roster when writing a revoked pair fails", asy
     db.close();
   }
 });
+
+/** 表示のための取り直しの試験（UI-S5b 11.2・直し 1 の F2）: 本物の `AppState.refresh` の、代入の前の照合。 */
+async function refreshing(answer: DeviceList, expected?: string, live?: () => boolean) {
+  const db = tab(freshFactory());
+  const transport = vi.fn<typeof fetch>(() => Promise.resolve(Response.json(answer)));
+  const app = new AppState();
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- only refresh's dependencies are needed
+  app.account = {
+    accountId,
+    key: { publicKey: device },
+    rt: { db, origin, wasm: {} },
+    api: new ApiClient(
+      origin,
+      1,
+      { publicKey: device, signRequest: () => "fixture-signature" },
+      transport,
+    ),
+  } as Account;
+  const kept = { ...roster, devices: [] };
+  app.list = kept;
+  try {
+    await seedCurrentAccount(db, device, accountId);
+    const result = await app.refresh(expected, live);
+    return { result, list: app.list, kept };
+  } finally {
+    db.close();
+  }
+}
+
+test("with an expected account, a roster for another account is not assigned (UI-S5b 11.2)", async () => {
+  const other = { ...roster, account_id: hex(9) };
+  const { result, list, kept } = await refreshing(other, accountId);
+  expect(result).toBeUndefined();
+  expect(list).toBe(kept);
+  // 期待のアカウントを渡さない呼び出しは今のまま代入する。
+  const plain = await refreshing(other);
+  expect(plain.list).toEqual(other);
+});
+
+test("a refresh whose attempt has retired is not assigned (UI-S5b fix 1 F2)", async () => {
+  const { result, list, kept } = await refreshing(roster, accountId, () => false);
+  expect(result).toBeUndefined();
+  expect(list).toBe(kept);
+  const live = await refreshing(roster, accountId, () => true);
+  expect(live.list).toEqual(roster);
+});

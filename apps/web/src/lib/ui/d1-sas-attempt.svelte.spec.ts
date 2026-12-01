@@ -551,3 +551,81 @@ test("runD1Sas: a completed check after the attempt stopped is not a success; fi
   expect(offered).toHaveBeenCalledWith(job);
   expect(finish).toHaveBeenCalledTimes(1);
 });
+
+test("fix 1 F1: closing while the lease is still being released turns an observed completion into the list check", async () => {
+  const controller = new AbortController();
+  const released = Promise.withResolvers<void>();
+  const job: BrowserOffer = {
+    finish: () => released.promise,
+    completed: () => Promise.resolve(true),
+  };
+  const outcome = runD1Sas(
+    { accountId: ACCOUNT } as unknown as Account,
+    "ab".repeat(16),
+    "端末",
+    { offerSas: () => Promise.resolve(job), pollMs: 1 },
+    { onView: () => {}, onControls: () => {} },
+    controller.signal,
+    () => {},
+  );
+  // 確かめは真で、解放（`finish()`）を待っている間に閉じた。
+  await Promise.resolve();
+  await Promise.resolve();
+  controller.abort();
+  released.resolve();
+  await expect(outcome).rejects.toMatchObject({ name: "AbortError" });
+});
+
+test("fix 1 F1: in the attempt, the same order reads the list after the release instead of saying added", async () => {
+  const t = attemptWith();
+  t.controls();
+  t.show("comparing");
+  t.show("waiting-mac");
+  t.verified();
+  t.offered();
+  t.attempt.stop();
+  t.attempt.markClosed();
+  // 解放の前に観測した成功は、閉じた試行の証拠にならない: `run` は例外で返る。
+  t.fail(new DOMException("closed while releasing", "AbortError"));
+  await t.attempt.ran;
+  expect(t.attempt.added).toBe(false);
+  expect(t.env.read).toHaveBeenCalledTimes(1);
+});
+
+test("fix 1 F2: a retired attempt neither starts the display refresh nor keeps its read result", async () => {
+  const t = await closedVerified();
+  t.attempt.retire();
+  t.reads[0]?.resolve(list([device("active")]));
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(t.env.display).not.toHaveBeenCalled();
+  expect(t.attempt.recheck).toBe("checking");
+});
+
+test("fix 1 F2: an attempt retired during the display refresh hands a live check that turns false", async () => {
+  const started = Promise.withResolvers<() => boolean>();
+  const finish = Promise.withResolvers<boolean>();
+  const t = await closedVerified({
+    display: (_account, live) => {
+      started.resolve(live);
+      return finish.promise;
+    },
+  });
+  t.reads[0]?.resolve(list([device("active")]));
+  const live = await started.promise;
+  expect(live()).toBe(true);
+  t.attempt.retire();
+  expect(live()).toBe(false);
+  expect(t.attempt.live).toBe(false);
+  finish.resolve(false);
+  await Promise.resolve();
+  expect(t.attempt.recheck).toBe("checking");
+});
+
+test("fix 1 F2: the page lifetime ending retires the attempt too", () => {
+  const t = attemptWith();
+  expect(t.attempt.live).toBe(true);
+  t.page.abort();
+  expect(t.attempt.live).toBe(false);
+});
