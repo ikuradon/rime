@@ -57,8 +57,57 @@ function hookCall(page: Page, name: string, ...args: unknown[]): Promise<unknown
   );
 }
 
-const put = (page: Page, fence = 1) => hookCall(page, "putApproval", JOB, fence);
-const submit = (page: Page) => hookCall(page, "submitApproval", JOB);
+/**
+ * 承認待ちの箱（IndexedDB の `approval_mailbox`）に、SW の push が保存するのと同じ形の行を書く・消す。
+ * 作り物のアカウントの端末の鍵は `harness-app.ts` の `self`（`1` の 64 桁）。
+ */
+function mailbox(page: Page, job: string, phase: "ready" | "submitted" | "remove"): Promise<void> {
+  return page.evaluate(
+    ([id, account, deadline, kind]) =>
+      new Promise<void>((resolve, reject) => {
+        const device = "1".repeat(64);
+        const key = ["shared", account, device, id];
+        const open = indexedDB.open("rime");
+        open.addEventListener("error", () => {
+          reject(new Error("mailbox unavailable"));
+        });
+        open.addEventListener("success", () => {
+          const db = open.result;
+          const transaction = db.transaction("approval_mailbox", "readwrite");
+          const store = transaction.objectStore("approval_mailbox");
+          if (kind === "remove") store.delete(key);
+          else
+            store.put(
+              {
+                account,
+                device,
+                job: id,
+                fence: 1,
+                deadline,
+                expiresAt: deadline,
+                client: "d".repeat(64),
+                digest: "e".repeat(64),
+                display: { appName: "試しのアプリ", method: "connect" },
+                phase: kind,
+              },
+              key,
+            );
+          transaction.addEventListener("complete", () => {
+            db.close();
+            resolve();
+          });
+          transaction.addEventListener("error", () => {
+            db.close();
+            reject(new Error("mailbox write failed"));
+          });
+        });
+      }),
+    [job, ACCOUNT, DEADLINE, phase] as const,
+  );
+}
+
+const put = (page: Page, job = JOB) => mailbox(page, job, "ready");
+const submit = (page: Page) => mailbox(page, JOB, "submitted");
 const outcomeRequests = async (page: Page) => (await hookCall(page, "outcomeRequests")) as number;
 
 function rows(page: Page): Promise<Row[]> {
@@ -136,12 +185,12 @@ async function bandKeepsLayout(page: Page, targets: Locator[]): Promise<void> {
   await expect(bandLink(page)).toBeVisible({ timeout: SURFACE_MS });
   test.info().annotations.push({ type: "band-ms", description: String(Date.now() - shown) });
   expect(await layout(page, targets)).toEqual(before);
-  await hookCall(page, "putApproval", "f".repeat(64));
+  await put(page, "f".repeat(64));
   await expect(
     page.locator("dialog.sheet").getByRole("link", { name: "承認待ちが 2 件あります" }),
   ).toBeVisible({ timeout: SURFACE_MS });
   expect(await layout(page, targets)).toEqual(before);
-  await hookCall(page, "removeApproval", "f".repeat(64));
+  await mailbox(page, "f".repeat(64), "remove");
   await expect(bandLink(page)).toBeVisible({ timeout: SURFACE_MS });
   await submit(page);
   await expect(band(page)).toHaveText("", { timeout: SURFACE_MS });
