@@ -143,6 +143,27 @@ test.describe("送信中（G-send）", () => {
   });
 });
 
+test("4.4 の 2: 送信中の確かめの窓のまま送信が終わる → 窓が閉じ「状態が変わりました」。次の「閉じる…」は未確定の窓（保存の状況の文つき）", async ({
+  page,
+}) => {
+  await start(page, true);
+  await hook(page, "hold", "revokeRange");
+  const sheet = await openClient(page, CONNECTED);
+  await button(sheet, "範囲をまとめて取り消す").click();
+  await expect.poll(() => held(page)).toBe(1);
+  await button(sheet, "閉じる…").click();
+  await expect(confirmWindow(page, "閉じますか？")).toHaveAccessibleDescription(SHEET_CLOSE);
+  await hook(page, "release", "narrowed-paused-unsaved");
+  await expect(confirmWindow(page)).toHaveCount(0);
+  await expect(sheet.getByText("状態が変わりました。もう一度選んでください。")).toBeVisible();
+  await idle(page);
+  await button(sheet, "閉じる…").click();
+  await expect(confirmWindow(page, "閉じますか？")).toHaveAccessibleDescription(
+    `${PENDING_BODY}${UNSAVED}`,
+  );
+  expect(await callsOf(page, "revokeRange")).toBe(1);
+});
+
 test.describe("未確定（G-pending）", () => {
   for (const [outcome, saving] of [
     ["narrowed-paused-unsaved", UNSAVED],
