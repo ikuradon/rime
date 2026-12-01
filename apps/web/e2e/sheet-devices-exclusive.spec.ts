@@ -83,6 +83,7 @@ test("失効の取り消しも同じ排他（同じ端末の失効と取り消�
   await expect(b.getByText(ELSEWHERE)).toBeVisible();
   await expect(b.getByRole("button", { name: "失効を取り消す" })).toBeDisabled();
   await expect(b.getByRole("button", { name: "失効する" })).toBeDisabled();
+  await expect.poll(async () => (await devicesLog(first)).cancelCalls).toBe(1);
   await devicesHook(first, "finishRevoke");
   await expect(b.getByRole("button", { name: "失効する" })).toBeEnabled();
 });

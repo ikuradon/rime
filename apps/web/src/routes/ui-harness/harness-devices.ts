@@ -42,6 +42,8 @@ interface DeviceLog {
   refreshCalls: number;
   sasCalls: number;
   revokeCalls: number;
+  /** 失効の取り消しの送信を始めた回数（試験が、送信が始まってから終えるため）。 */
+  cancelCalls: number;
 }
 
 function abortError(): DOMException {
@@ -75,6 +77,7 @@ export function harnessDeviceEnv(app: AppState): DeviceEnv {
     refreshCalls: 0,
     sasCalls: 0,
     revokeCalls: 0,
+    cancelCalls: 0,
   };
   const remember = (signal: AbortSignal | undefined): void => {
     if (signal === undefined) return;
@@ -291,6 +294,7 @@ export function harnessDeviceEnv(app: AppState): DeviceEnv {
       return { state, effective_at: 0, revoked_pairs: [] };
     },
     cancelRevocation: async (_api, key) => {
+      log.cancelCalls += 1;
       await held(undefined, revokes);
       change(key, { state: "active" });
     },

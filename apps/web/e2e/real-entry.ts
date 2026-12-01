@@ -150,6 +150,7 @@ export interface DevicesLog {
   refreshCalls: number;
   sasCalls: number;
   revokeCalls: number;
+  cancelCalls: number;
 }
 
 /** 作り物の端末の処理を進める（`devices.ready()` など）。 */

@@ -174,6 +174,8 @@ for (const [label, device] of [
       await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
       await expect(sheet).toBeVisible();
 
+      // 送信は Web Lock を取ってから始まる。始まってから作り物の返答を返す。
+      await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
       await devicesHook(page, "finishRevoke");
       await expect(sheet.getByText(KIT_REVOKED)).toBeVisible();
       await expect(sheet.getByText("失効の猶予中")).toBeVisible();
@@ -205,6 +207,8 @@ for (const [label, device] of [
       await again.getByRole("button", { name: "失効を取り消す" }).click();
       await page.mouse.click(5, 5);
       await expect(again.getByRole("status").filter({ hasText: SENDING })).toBeVisible();
+      // 送信は Web Lock を取ってから始まる。始まってから作り物の返答を返す。
+      await expect.poll(async () => (await devicesLog(page)).cancelCalls).toBeGreaterThan(0);
       await devicesHook(page, "finishRevoke");
       await expect(again.getByText("キットの失効を取り消しました。")).toBeVisible();
       await expect(again.getByText("有効", { exact: true })).toBeVisible();
@@ -223,6 +227,8 @@ for (const [label, device] of [
       await close.focus();
       await page.goBack();
       await expect(sheet.getByText(SENDING)).toBeVisible();
+      // 送信は Web Lock を取ってから始まる。始まってから作り物の返答を返す。
+      await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
       await devicesHook(page, "finishRevoke");
       await expect(sheet.getByRole("button", { name: "失効を取り消す" })).toBeVisible();
       await expect(sheet.getByText(SENDING)).toHaveCount(0);
@@ -334,6 +340,8 @@ test.describe("端末の詳細を開いている間の失効（3.3 の「開い�
     await page.waitForTimeout(300);
     await expect(sheet).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
+    // 送信は Web Lock を取ってから始まる。始まってから作り物の返答を返す。
+    await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBeGreaterThan(0);
     await devicesHook(page, "finishRevoke");
     await expect(page.locator("dialog.sheet")).toHaveCount(0);
     await expect(page).toHaveURL(/\/devices$/u);
