@@ -11,7 +11,6 @@ export interface ClientMeta {
 export const NO_META: ClientMeta = { name: null, host: null };
 
 const MAX_JSON_BYTES = 2048;
-const MAX_URL_BYTES = 512;
 const MAX_NAME_SCALARS = 64;
 const encoder = new TextEncoder();
 
@@ -31,6 +30,29 @@ export function sanitizeName(raw: unknown): string | null {
   return name === "" ? null : name;
 }
 
+/** 申告の URL（入力）の上限。正規化した後のホストの上限とは別に数える。 */
+const MAX_URL_BYTES = 512;
+/** 正規化した（IDNA で ASCII にした）ホスト名の上限。DNS の名前の上限と同じ。 */
+const MAX_HOSTNAME_BYTES = 253;
+
+/**
+ * 解析した URL から、正規のホスト（ASCII のホスト名と実効のポート）を採る。生成（`sanitizeHost`）と
+ * 読取りの検査（`isClaimedMeta`）が同じ規則を使う。正規化した後のホスト名が上限を越えれば null。
+ */
+function canonicalHost(url: URL): string | null {
+  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.hash !== "") {
+    return null;
+  }
+  const { hostname, port } = url;
+  if (
+    hostname === "" ||
+    hostname.length > MAX_HOSTNAME_BYTES ||
+    !/^[\u0021-\u007E]+$/u.test(hostname)
+  )
+    return null;
+  return port === "" ? hostname : `${hostname}:${port}`;
+}
+
 /** 512 バイトまでの絶対 HTTPS URL（ユーザー情報・フラグメントなし）から、ASCII ホストと実効ポートだけを採る。 */
 export function sanitizeHost(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.isWellFormed()) return null;
@@ -43,11 +65,19 @@ export function sanitizeHost(raw: unknown): string | null {
   } catch {
     return null;
   }
-  if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.hash !== "") {
-    return null;
+  return canonicalHost(url);
+}
+
+/** `sanitizeHost` が返しうる値か（入力の URL の上限は掛けず、同じホストの規則で照合する）。 */
+function isCanonicalHost(host: string): boolean {
+  if (/[\p{Cc}\s#]/u.test(host)) return false;
+  let url: URL;
+  try {
+    url = new URL(`https://${host}`);
+  } catch {
+    return false;
   }
-  if (url.hostname === "" || !/^[\u0021-\u007E]+$/u.test(url.hostname)) return null;
-  return url.port === "" ? url.hostname : `${url.hostname}:${url.port}`;
+  return canonicalHost(url) === host;
 }
 
 export function toMeta(name: unknown, url: unknown): ClientMeta {
@@ -74,7 +104,7 @@ export function isClaimedMeta(value: unknown): value is ClientMeta {
   if (name === null && host === null) return false;
   return (
     (name === null || (typeof name === "string" && sanitizeName(name) === name)) &&
-    (host === null || (typeof host === "string" && sanitizeHost(`https://${host}`) === host))
+    (host === null || (typeof host === "string" && isCanonicalHost(host)))
   );
 }
 

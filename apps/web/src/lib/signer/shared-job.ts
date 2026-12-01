@@ -1,7 +1,7 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines -- the shared job mixes a lease, ledger and one in-memory conversation
 import type { JobClaim, JobOutcome, Lease, UnsignedNostrEvent } from "@rime/api-types";
 import type { DeviceShare } from "../account/wasm.ts";
-import { approvalKey, onceSeconds } from "../sync/shared-state.ts";
+import { approvalKey, matchesSource, onceSeconds, sameIdentity } from "../sync/shared-state.ts";
 import type { ApprovalDisplay, ApprovalRecord, ApprovalSource } from "../sync/shared-types.ts";
 import { displayHash, isDisplay, u64 } from "../sync/shared-wire.ts";
 import type { PermissionLog, PermissionSnapshot, RequestIdentity } from "../sync/types.ts";
@@ -246,7 +246,7 @@ async function represent(input: Inbound, legacyHash: string): Promise<PushResult
   const prior = snapshot.currentRequest(identity.client, identity.requestId);
   if (prior !== undefined) {
     if (prior.original.jobId === job.job_id && prior.original.requestHash === identity.requestHash)
-      return execute(input, prior.original);
+      return execute(approvedDisplay(input, snapshot, prior.original), prior.original);
     if (prior.original.requestHash !== legacyHash || prior.narrowed) throw new NoReply();
     const outcome = await jobs.outcome(prior.currentJobId);
     if (outcome.state !== "completed" || !hex32(outcome.response_event_id)) throw new NoReply();
@@ -403,6 +403,33 @@ function reserveSignature(
     now,
     options.jobWriter,
   );
+}
+
+/**
+ * A saved manual decision resumes with the display it approved (L50): the wait and choice named by
+ * its approval source must still verify for the same logical request. The display this build
+ * would derive, with or without the claim, is not used for its history.
+ */
+function approvedDisplay(
+  input: Inbound,
+  snapshot: PermissionSnapshot,
+  record: DecisionRecord,
+): Inbound {
+  const source = record.approvalSource;
+  if (source === undefined) return input;
+  const key = approvalKey(source);
+  const pending = snapshot.shared?.pendingApprovals.get(key);
+  const choice = snapshot.shared?.choices.get(key);
+  if (
+    pending === undefined ||
+    choice === undefined ||
+    source.jobId !== input.job.job_id ||
+    !sameIdentity(input.identity, pending.record) ||
+    !matchesSource(source, pending, choice)
+  )
+    throw new NoReply();
+  input.display = pending.record.display;
+  return input;
 }
 
 function recordedDisplay(

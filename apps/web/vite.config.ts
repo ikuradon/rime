@@ -23,6 +23,11 @@ const uiHarness = process.env["VITE_RIME_UI_HARNESS"] === "1";
 const leaveConfirm = process.env["VITE_RIME_LEAVE_CONFIRM"] === "1";
 const buildDir = process.env["RIME_WEB_BUILD_DIR"] ?? "build";
 
+// L50 の書き手の門（src/lib/signer/client-metadata-gate.ts）は環境変数を読まず、試験は vi.mock で値を注入する。
+// 前の設計の試験用の変数がビルドの環境に残っていても、Vite が import.meta.env の一式として SW に埋め込まない
+// よう、環境を読む前に外す（I6 PR 2、t291 の指摘 3。成果物は scripts/check-client-metadata-gate.mjs が確かめる）。
+delete process.env["VITE_RIME_SHARED_CLIENT_METADATA"];
+
 type Config = NonNullable<Parameters<typeof sveltekit>[0]>;
 type Directives = NonNullable<NonNullable<Config["csp"]>["directives"]>;
 

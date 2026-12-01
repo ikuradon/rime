@@ -17,7 +17,7 @@ import {
   type PermissionTemplate,
 } from "./templates.ts";
 import { canReserveSignature } from "../sync/sign-window.ts";
-import { withClaimedClient } from "./shared-display.ts";
+import { toMeta } from "../ui/client-meta.ts";
 
 export type SharedSelection =
   | { action: "deny" }
@@ -82,11 +82,15 @@ export function displayFor(
     };
   if (request?.method === "connect") {
     const requestedPermissions = canonicalPermissionClaims(request.requestedPermissions);
-    const display = {
+    // The v3 shape is unchanged (it keeps `{ name: null, host: null }`); only the new v2 writer
+    // omits an empty claim (`withClaimedClient`).
+    return {
       ...base,
       ...(requestedPermissions === undefined ? {} : { requestedPermissions }),
+      ...(v3 === undefined
+        ? {}
+        : { clientMetadata: toMeta(request.metadata?.name, request.metadata?.url) }),
     };
-    return v3 === undefined ? display : withClaimedClient(display, request);
   }
   if (request !== undefined && "peer" in request)
     return { ...base, peer: request.peer, recipient: request.peer === userKey ? "self" : "other" };

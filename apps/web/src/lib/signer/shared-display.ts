@@ -1,17 +1,11 @@
 import type { Nip46Request } from "../policy/index.ts";
 import type { ApprovalDisplay } from "../sync/shared-types.ts";
 import { claimedMeta, toMeta } from "../ui/client-meta.ts";
+import { clientMetadataWriterEnabled } from "./client-metadata-gate.ts";
 
-/**
- * L50 の書き手（I6 PR 2）。既定で無効で、API 2 を明示していても有効にならない。製品で有効にするのは PR 4 の切替
- * （設計 §1 の対応版の配布と、旧 API 2 の停止を確かめた後）。隔離した試験だけが
- * `VITE_RIME_SHARED_CLIENT_METADATA=1` で有効にする。製品のビルド（`MODE` が `test` 以外）では、この式は定数の
- * false に畳まれ、有効にする印はビルドに残らない。
- */
+/** L50 の書き手（I6 PR 2）。既定で無効で、API 2 を明示していても有効にならない（門は client-metadata-gate.ts）。 */
 export function sharedClientMetadataWriter(): boolean {
-  return (
-    import.meta.env.MODE === "test" && import.meta.env["VITE_RIME_SHARED_CLIENT_METADATA"] === "1"
-  );
+  return clientMetadataWriterEnabled();
 }
 
 /**

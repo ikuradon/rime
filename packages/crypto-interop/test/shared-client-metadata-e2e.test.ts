@@ -1,4 +1,4 @@
-/* oxlint-disable import/max-dependencies, eslint/max-lines-per-function -- exercises real devices, relay, WASM and push */
+/* oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function -- exercises real devices, relay, WASM and push */
 // oxlint-disable vitest/no-conditional-in-test, vitest/no-conditional-expect -- the session fixture opens conditionally like shared-worker-e2e
 // L50（I6 PR 2、docs/i6-shared-switch.md §3）: 書き手を有効にするのは、この隔離した試験だけ（製品は既定で無効、PR 4 で
 // 有効化）。申告つきの待ちを別の端末が表示・選択し、切替をまたぐ待ちは元の表示で続け、空の申告は旧い digest のまま。
@@ -10,6 +10,8 @@ import { v2 as nip44 } from "nostr-tools/nip44";
 import { SimplePool } from "nostr-tools/pool";
 import { devices } from "../../../apps/web/src/lib/account/index.ts";
 import { ApiClient } from "../../../apps/web/src/lib/api/index.ts";
+import { isRecord } from "../../../apps/web/src/lib/api/error.ts";
+import { requestUrl } from "../../../apps/web/src/lib/account/integration-support.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import { sharedClientMetadataWriter } from "../../../apps/web/src/lib/signer/shared-display.ts";
@@ -35,15 +37,20 @@ import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { fenceJob, observeCurrentDevice } from "../../../apps/web/src/lib/storage/index.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
 
-vi.hoisted(() => {
+const gate = vi.hoisted(() => {
   vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+  return { enabled: false };
 });
+// The writer gate takes no input in a product build; this isolated test injects its value.
+vi.mock("../../../apps/web/src/lib/signer/client-metadata-gate.ts", () => ({
+  clientMetadataWriterEnabled: () => gate.enabled,
+}));
 afterAll(() => {
   vi.unstubAllEnvs();
 });
 
 function useWriter(enabled: boolean): void {
-  vi.stubEnv("VITE_RIME_SHARED_CLIENT_METADATA", enabled ? "1" : "0");
+  gate.enabled = enabled;
   expect(sharedClientMetadataWriter()).toBe(enabled);
 }
 
@@ -61,6 +68,21 @@ test.skipIf(!e2eEnabled)(
     await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
     const local = await pair(server, d1.account, d1, (await current(d1.log)).anchor);
     const issues: unknown[] = [];
+    // Jobs whose next authorize step fails after the decision was appended (finding 1 of t291).
+    const interruptAuthorize = new Set<string>();
+    const transport: typeof fetch = (input, init) => {
+      const target = new URL(requestUrl(input)).pathname;
+      const body: unknown =
+        init?.body instanceof Uint8Array
+          ? JSON.parse(new TextDecoder().decode(init.body))
+          : undefined;
+      const job = [...interruptAuthorize].find((id) => target.includes(id));
+      if (job !== undefined && isRecord(body) && body["step"] === "authorize") {
+        interruptAuthorize.delete(job);
+        return Promise.resolve(Response.json({ error: { code: "lease_lost" } }, { status: 409 }));
+      }
+      return fetch(input, init);
+    };
     try {
       await rotate(d1.log, await rotationVersion(d1.log, d1.key.publicKey));
       const { signer_key: signerKey, user_key: userKey } = await devices(server.signed(d1.key));
@@ -109,7 +131,7 @@ test.skipIf(!e2eEnabled)(
               return null;
             const api = server.signed(
               device.key,
-              gatedFetch(signal, releaseSignal, (input, init) => fetch(input, init), release),
+              gatedFetch(signal, releaseSignal, transport, release),
             );
             const log = openPermissionLog({
               wasm,
@@ -268,6 +290,51 @@ test.skipIf(!e2eEnabled)(
       expect(Object.hasOwn(empty.mine?.display ?? {}, "clientMetadata")).toBe(false);
       expect(empty.theirs?.digest).toBe(displayHash(plain));
 
+      // 4. 決定を追記した後・応答の前に中断し、書き手の設定を切り替えて再開しても、履歴は承認した待ちの表示のまま
+      //    （t291 の指摘 1）。両方向を確かめる。
+      for (const [id, atWait] of [
+        ["interrupted-claimed", true],
+        ["interrupted-plain", false],
+      ] as const) {
+        useWriter(atWait);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- each round uses the head left by the previous one
+        const waiting = await connect(id, { name: "Interrupted App", url: "https://int.example" });
+        const shown: ApprovalDisplay = {
+          appName: shortKey(waiting.app),
+          method: "connect",
+          ...(atWait ? { clientMetadata: { name: "Interrupted App", host: "int.example" } } : {}),
+        };
+        expect(waiting.mine).toMatchObject({ display: shown, digest: displayHash(shown) });
+        if (waiting.mine === undefined) throw new Error("Missing projection");
+        // oxlint-disable-next-line eslint/no-await-in-loop -- sequential rounds
+        await expect(
+          d1Box.submit(waiting.mine, { action: "once", template: "minimal" }, pageApi.now()),
+        ).resolves.toBe(true);
+        interruptAuthorize.add(waiting.job);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- sequential rounds
+        await worker.resume(d1.account, waiting.job);
+        expect(interruptAuthorize.has(waiting.job)).toBe(false);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- sequential rounds
+        const stopped = await current(d1.log);
+        expect(stopped.currentRequest(waiting.app, id)?.original).toMatchObject({
+          jobId: waiting.job,
+          approvalSource: { jobId: waiting.job },
+        });
+        expect(
+          [...(stopped.shared?.historyCandidates.values() ?? [])].filter(
+            ({ record }) => record.jobId === waiting.job,
+          ),
+        ).toEqual([]);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- sequential rounds
+        expect(await jobs.outcome(waiting.job)).toMatchObject({ state: "awaiting_approval" });
+        useWriter(!atWait);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- sequential rounds
+        const resumed = await finish(waiting.job);
+        expect(resumed.outcome).toMatchObject({ state: "completed", session_applied: true });
+        expect(resumed.choice?.record.displayHash).toBe(displayHash(shown));
+        expect(resumed.history.map(({ record }) => record.display)).toEqual([shown]);
+      }
+
       expect(
         issues.filter(
           (error) =>
@@ -275,8 +342,7 @@ test.skipIf(!e2eEnabled)(
         ),
       ).toEqual([]);
     } finally {
-      vi.unstubAllEnvs();
-      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+      gate.enabled = false;
       pool.destroy();
       await server.close();
       dispose(d1, local);

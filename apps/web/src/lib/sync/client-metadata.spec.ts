@@ -143,20 +143,27 @@ test("a v2 display accepts only the canonical connect claim; v3 keeps its readin
   expect(isLogRecord(history({ ...newDisplay, clientMetadata: null }, job), 2)).toBe(false);
 });
 
-test("an empty claim omits the field and keeps the digest of a build before L50", () => {
-  // 旧いビルドが書いた表示と digest（項目そのものが無い）。
+// L50 の前のビルド（e58d6a3）の displayFor が、同じ無申告の connect に書いた digest。
+const legacyV2Digest = "2cb6334ac159742ce55eeb30747c69de489fc17e88a8771ec993ddc71b1dcd38";
+const legacyV3Digest = "36cab4af7020923a2be4450fc9a2223b26972dd636c344a637f866e1acdacd23";
+
+test("an empty claim keeps the digests of the builds before L50 for both v2 and v3", () => {
   const before = displayHash(legacyDisplay);
+  expect(before).toBe(legacyV2Digest);
   for (const request of [
     connect(),
     connect({}),
     connect({ name: "\u200E\n", url: "ftp://notes.example" }),
   ]) {
+    // 新しい v2 の書き手は、空の申告の項目を省く（旧い v2 の表示と digest のまま）。
     const display = withClaimedClient(displayFor(client, client, request), request);
     expect(display).toEqual(legacyDisplay);
     expect(Object.hasOwn(display, "clientMetadata")).toBe(false);
-    expect(displayHash(display)).toBe(before);
-    // v3 の書き手も同じ正規の形（両方 null のオブジェクトを作らない）。
-    expect(displayFor(client, client, request, undefined, undefined, {})).toEqual(legacyDisplay);
+    expect(displayHash(display)).toBe(legacyV2Digest);
+    // 既存の v3 の displayFor は形を変えない（両方 null のオブジェクトを含む）。
+    const v3 = displayFor(client, client, request, undefined, undefined, {});
+    expect(v3).toEqual({ ...legacyDisplay, clientMetadata: { name: null, host: null } });
+    expect(displayHash(v3)).toBe(legacyV3Digest);
   }
   const request = connect({ name: "Example Notes", url: "https://notes.example:8443/app" });
   const display = withClaimedClient(displayFor(client, client, request), request);
@@ -333,4 +340,46 @@ test("a recovery capsule round-trips the claimed displays with their seq and dig
   expect(digests(restored.shared)).toEqual(digests(state.shared));
   // The legacy (API 1) kit refuses to export the v2 records.
   expect(() => writableCheckpointVersion(1, row)).toThrow(updateRequired);
+});
+
+// 入力の URL（512 バイトまで）と、IDNA で ASCII にした後のホスト名（253 バイトまで）の上限は別に数える。
+// 生成した申告は、同じホストの規則で、必ず読み取りの検査を通る。
+function lengthOf(host: string | null): number | null {
+  return host === null ? null : host.length;
+}
+
+function idnaUrl(labels: number, pad: number): string {
+  return `https://${[...Array.from({ length: labels }, () => "a\u00FC"), "b".repeat(pad)].join(".")}/`;
+}
+
+test.each([
+  { label: "253 bytes after IDNA", url: idnaUrl(24, 13), hostLength: 253 },
+  { label: "254 bytes after IDNA", url: idnaUrl(24, 14), hostLength: null },
+  {
+    label: "a short input expanding past the old 504-byte check",
+    url: idnaUrl(120, 3),
+    hostLength: null,
+  },
+  {
+    label: "a port after the longest host",
+    url: idnaUrl(24, 13).replace(/\/$/u, ":8443/"),
+    hostLength: 258,
+  },
+])("a generated claim for $label is readable and keeps the name", ({ url, hostLength }) => {
+  expect(new TextEncoder().encode(url).length).toBeLessThanOrEqual(512);
+  const meta = toMeta("Example Notes", url);
+  expect(meta.name).toBe("Example Notes");
+  expect(lengthOf(meta.host)).toBe(hostLength);
+  const claim = claimedMeta(meta);
+  expect(isClaimedMeta(claim)).toBe(true);
+  expect(isDisplay({ ...legacyDisplay, clientMetadata: claim }, 2)).toBe(true);
+});
+
+test("the reader applies the same host rule without the input URL limit", () => {
+  const longest = toMeta(null, idnaUrl(24, 13)).host;
+  expect(longest?.length).toBe(253);
+  expect(isClaimedMeta({ name: null, host: longest })).toBe(true);
+  expect(isClaimedMeta({ name: null, host: `${longest}b` })).toBe(false);
+  expect(isClaimedMeta({ name: null, host: "a\u00FC.example" })).toBe(false);
+  expect(isClaimedMeta({ name: null, host: "xn--a-eha.example" })).toBe(true);
 });

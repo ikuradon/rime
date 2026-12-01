@@ -2,6 +2,7 @@
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import type { Nip46Request } from "../policy/index.ts";
 import type { PermissionSnapshot } from "../sync/types.ts";
+import { clientMetadataWriterEnabled } from "./client-metadata-gate.ts";
 import { sharedClientMetadataWriter, withClaimedClient } from "./shared-display.ts";
 import { displayFor, sharedProposal, validSelection } from "./shared-proposal.ts";
 
@@ -37,16 +38,13 @@ function snapshot(): PermissionSnapshot {
   };
 }
 
-test("the writer stays disabled by default, even with API 2 set explicitly", () => {
+test("the writer stays disabled by default, even with API 2 and the former test variable set", () => {
   vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
   expect(sharedClientMetadataWriter()).toBe(false);
-  vi.stubEnv("VITE_RIME_SHARED_CLIENT_METADATA", "0");
-  expect(sharedClientMetadataWriter()).toBe(false);
-  // 隔離した試験だけが明示的に有効にする（製品のビルドでは MODE が test にならない）。
+  // 門は環境変数を読まない（旧い試験用の変数が残っていても無効）。
   vi.stubEnv("VITE_RIME_SHARED_CLIENT_METADATA", "1");
-  expect(sharedClientMetadataWriter()).toBe(true);
-  vi.stubEnv("MODE", "production");
   expect(sharedClientMetadataWriter()).toBe(false);
+  expect(clientMetadataWriterEnabled()).toBe(false);
 });
 
 test("the claim changes only the display, never the automatic decision or selections", () => {
