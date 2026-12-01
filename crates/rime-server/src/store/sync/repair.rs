@@ -248,7 +248,10 @@ impl Database {
     require(
       active.revoked
         && self.repair_browser(active, key)?
-        && self.device(&key, now)? == Device::Active
+        && matches!(
+          self.device(&key, now)?,
+          Device::RepairBrowser { pairs_ready: true }
+        )
         && self.device(&active.kit, now)? == Device::Active
         && self.current_repair_kit(account, active.kit, now)?
         && !self.membership_tombstone_pending(account, now)?
@@ -308,7 +311,8 @@ impl Database {
       .into_iter()
       .map(PublicKey::from_bytes)
       .collect::<rime_core::Result<Vec<_>>>()?;
-    let registry = SqlPublishRegistry::new(&self.main, &self.local, now).excluding_kit(active.kit);
+    let registry =
+      SqlPublishRegistry::new(&self.main, &self.local, now).for_repair(active.kit, key);
     let anchor = verified
       .check_publish(checkpoint, &round, &expired, &registry)
       .map_err(|error| {

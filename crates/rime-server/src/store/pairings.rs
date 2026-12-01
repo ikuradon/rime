@@ -115,6 +115,10 @@ impl Database {
     if !rime_api::auth::is_fresh(signed_at, now) {
       return reject(ErrorCode::Unauthorized);
     }
+    let device = self.device(&key, now)?;
+    if matches!(device, Device::RepairBrowser { .. }) {
+      return reject(ErrorCode::NotFound);
+    }
     self.prune_pairings(now)?;
     let mailbox = self
       .local
@@ -151,7 +155,7 @@ impl Database {
         reject(ErrorCode::Conflict)
       };
     }
-    let Some(role) = mailbox.role(key, self.device(&key, now)? == Device::Active) else {
+    let Some(role) = mailbox.role(key, device == Device::Active) else {
       return reject(ErrorCode::NotFound);
     };
     match action {

@@ -16,6 +16,45 @@ use crate::kms::{Binding, KeyProvider, RETENTION_SECONDS, envelope_version, with
 mod audit;
 mod jobs;
 
+#[test]
+fn browser_with_unpublished_repair_binding_has_no_active_device_authority() {
+  let files = Files::new();
+  let db = files.open();
+  let kit = [13_u8; 32];
+  let repair = [14_u8; 32];
+  db.main
+    .execute("INSERT INTO accounts (id) VALUES (?1)", [TARGET])
+    .unwrap();
+  db.main
+    .execute(
+      "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+       VALUES (?1, ?3, 'browser', ?4, 0, 'active'), (?2, ?3, 'kit', ?4, 0, 'active')",
+      params![DEVICE, kit, TARGET, NOW],
+    )
+    .unwrap();
+  db.main
+    .execute(
+      "INSERT INTO enrollments (id, account_id, initiator, recipient, purpose, kind, phase,
+         expires_at, list_version, ticket, log_repair_id)
+       VALUES (?1, ?3, ?4, ?5, 'user', 'reshare', 'active', ?6, 0, X'00', ?7),
+              (?2, ?3, ?4, ?5, 'signer', 'reshare', 'active', ?6, 0, X'00', ?7)",
+      params![[15_u8; 32], [16_u8; 32], TARGET, kit, DEVICE, NOW, repair],
+    )
+    .unwrap();
+  assert_ne!(db.device(&DEVICE, NOW).unwrap(), Device::Active);
+  db.main
+    .execute(
+      "INSERT INTO log_repair_publications VALUES (?1, ?2, 1, X'00')",
+      params![TARGET, [17_u8; 32]],
+    )
+    .unwrap();
+  assert_eq!(
+    db.device(&DEVICE, NOW).unwrap(),
+    Device::RepairBrowser { pairs_ready: true }
+  );
+  assert_eq!(db.device(&kit, NOW).unwrap(), Device::Active);
+}
+
 const TARGET: Id = [11; 32];
 const DEVICE: Id = [12; 32];
 const SECRET: &[u8] = b"synthetic unwrapped server share kept out of SQLite";

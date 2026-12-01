@@ -403,8 +403,10 @@ impl Database {
   ) -> Result<Option<u64>> {
     ensure!(!self.in_safe_mode(), "push unavailable during restore");
     let device = self.device(key, now)?;
-    if matches!(device, Device::Revoked | Device::Unknown)
-      || active_only && device != Device::Active
+    if matches!(
+      device,
+      Device::Revoked | Device::Unknown | Device::RepairBrowser { .. }
+    ) || active_only && device != Device::Active
     {
       return Ok(None);
     }

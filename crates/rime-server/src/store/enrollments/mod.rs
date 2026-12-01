@@ -392,22 +392,7 @@ impl Database {
     {
       return reject(ErrorCode::Unavailable);
     }
-    if self.repair_blocked(account)?
-      && !matches!(
-        route,
-        EnrollmentRoute::Start(..)
-          | EnrollmentRoute::Message(..)
-          | EnrollmentRoute::Bundle(..)
-          | EnrollmentRoute::Devices
-          | EnrollmentRoute::Revocation
-          | EnrollmentRoute::Pending
-      )
-    {
-      return reject(ErrorCode::Unavailable);
-    }
-    if self.repair_blocked(account)? && !matches!(route, EnrollmentRoute::Revocation) {
-      self.check_repair_scopes(account)?;
-    }
+    self.check_enrollment_repair_route(account, device, &route)?;
     if device == Device::RevocationPending && !self.pending_kit_route(key, &route)? {
       return reject(ErrorCode::Forbidden);
     }
@@ -456,6 +441,30 @@ impl Database {
         .map(Reply::Transfer),
       _ => reject(ErrorCode::Forbidden),
     }
+  }
+
+  fn check_enrollment_repair_route(
+    &self,
+    account: Id,
+    device: Device,
+    route: &EnrollmentRoute,
+  ) -> Result<()> {
+    let repair = self.repair_blocked(account)?;
+    let bound_enrollment = matches!(
+      route,
+      EnrollmentRoute::Message(..) | EnrollmentRoute::Bundle(..) | EnrollmentRoute::Pending
+    );
+    if matches!(device, Device::RepairBrowser { .. }) && !(repair && bound_enrollment) {
+      return reject(ErrorCode::Unavailable);
+    }
+    if !repair || matches!(route, EnrollmentRoute::Revocation) {
+      return Ok(());
+    }
+    if !bound_enrollment && !matches!(route, EnrollmentRoute::Start(..) | EnrollmentRoute::Devices)
+    {
+      return reject(ErrorCode::Unavailable);
+    }
+    self.check_repair_scopes(account)
   }
 
   fn enrollment_status(&self, key: &Id, id: &Id, now: u64) -> Result<EnrollmentReply> {
@@ -662,7 +671,13 @@ impl Database {
           new_device_kind == DeviceKind::Browser,
           now,
         )?;
-        self.validate_recipient(&row, &new_device_name, new_device_kind, now)?;
+        self.validate_recipient(
+          &row,
+          &new_device_name,
+          new_device_kind,
+          now,
+          binding.is_some(),
+        )?;
         let (start, state) =
           self.begin_reshare(&row, source_pair.to_bytes(), known_shares_digest.to_bytes())?;
         (start, Some(state), Some((new_device_name, new_device_kind)))
@@ -708,6 +723,7 @@ impl Database {
     name: &str,
     kind: DeviceKind,
     now: u64,
+    repair: bool,
   ) -> Result<()> {
     if name.is_empty() || name.len() > 256 {
       return reject(ErrorCode::BadRequest);
@@ -718,8 +734,9 @@ impl Database {
     kits::admit(&self.main, row, kind, now)?;
     match self.device(&row.recipient, now)? {
       Device::Unknown => Ok(()),
-      Device::Enrolling
-        if account(&self.main, &row.recipient)? == row.account
+      device @ (Device::Enrolling | Device::RepairBrowser { pairs_ready: false })
+        if (device == Device::Enrolling || repair)
+          && account(&self.main, &row.recipient)? == row.account
           && kits::kind(&self.main, &row.recipient)? == kind =>
       {
         if kind == DeviceKind::RecoveryKit && self.main.query_row(

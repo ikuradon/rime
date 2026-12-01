@@ -17,6 +17,7 @@ pub(in crate::store) struct SqlPublishRegistry<'a> {
   local: &'a Connection,
   now: u64,
   excluded_kit: Option<Id>,
+  staged_browser: Option<Id>,
 }
 
 impl<'a> SqlPublishRegistry<'a> {
@@ -26,11 +27,13 @@ impl<'a> SqlPublishRegistry<'a> {
       local,
       now,
       excluded_kit: None,
+      staged_browser: None,
     }
   }
 
-  pub(in crate::store) fn excluding_kit(mut self, key: Id) -> Self {
-    self.excluded_kit = Some(key);
+  pub(in crate::store) fn for_repair(mut self, kit: Id, browser: Id) -> Self {
+    self.excluded_kit = Some(kit);
+    self.staged_browser = Some(browser);
     self
   }
 
@@ -66,6 +69,9 @@ impl<'a> SqlPublishRegistry<'a> {
         Database::device_in(self.main, self.local, &key, self.now)?,
       ) {
         (None, Device::Active) => roles.browsers.push(PublicKey::from_bytes(key)?),
+        (None, Device::RepairBrowser { pairs_ready: true }) if self.staged_browser == Some(key) => {
+          roles.browsers.push(PublicKey::from_bytes(key)?);
+        }
         (Some(_), Device::Active | Device::RevocationPending) => {
           roles.kits.push(PublicKey::from_bytes(key)?);
         }

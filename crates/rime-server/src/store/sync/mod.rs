@@ -72,8 +72,8 @@ impl Database {
         SyncRequest::Records(..) | SyncRequest::ReadPart(..) | SyncRequest::ReadWraps(..)
       );
     match device {
-      Device::Active => {}
-      Device::RevocationPending if !active_only => {}
+      Device::Active | Device::RepairBrowser { pairs_ready: true } => {}
+      Device::RevocationPending | Device::RepairBrowser { pairs_ready: false } if !active_only => {}
       Device::Creator | Device::Enrolling if matches!(request, SyncRequest::SelfKeys) => {}
       Device::Enrolling if repair_read => {}
       Device::Unknown => return Err(rejection(ErrorCode::Unauthorized).into()),
@@ -85,7 +85,10 @@ impl Database {
       }
       self.expire_kit_revocations(now)?;
       require(
-        self.device(&key, now)? == Device::Active,
+        matches!(
+          self.device(&key, now)?,
+          Device::Active | Device::RepairBrowser { pairs_ready: true }
+        ),
         ErrorCode::Forbidden,
       )?;
     }
@@ -100,10 +103,11 @@ impl Database {
       ErrorCode::Forbidden,
     )?;
     let repair = self.occupied_repair(account)?;
-    require(!repair_read || repair.is_some(), ErrorCode::Forbidden)?;
     if let Some(active) = &repair {
       self.check_repair_scopes(account)?;
       self.check_repair_sync_actor(active, key, &request, now)?;
+    } else if repair_read || matches!(device, Device::RepairBrowser { .. }) {
+      return Err(rejection(ErrorCode::Forbidden).into());
     }
     let session = Session {
       account,

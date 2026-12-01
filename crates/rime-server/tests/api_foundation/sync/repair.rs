@@ -1,5 +1,6 @@
 use rime_api::{
-  LogRepairControl, LogRepairRange, LogRepairReply, LogRepairRound, LogRepairTargets,
+  LogRepairControl, LogRepairRange, LogRepairReply, LogRepairRound, LogRepairTargets, PairingKind,
+  PairingMessage,
 };
 use rime_core::sync::{
   MemberRoles, RecoveryEvidence, RepairBoundary, RepairEntry, RepairGrantDraft, RepairRound,
@@ -59,6 +60,63 @@ async fn stage_v2(app: &Router, key: &DeviceKey, checkpoint: &SealedCheckpoint, 
   }
   let path = format!("{EPOCHS}/{}/wraps", checkpoint.header.epoch);
   let _: EpochStaged = ok(&at(app, key, "POST", &path, json(&wraps(checkpoint)), now).await);
+}
+
+async fn d1_test_mailbox(app: &Router, now: u64) -> String {
+  let d2 = DeviceKey::generate(&mut OsRng);
+  let sid = Hex::from_bytes(&random::<16>());
+  let path = format!("/v1/pairings/{}", sid.as_str());
+  let commit = PairingMessage {
+    kind: PairingKind::Commit2,
+    value: URL_SAFE_NO_PAD.encode([2; 32]),
+  };
+  assert_eq!(
+    at(app, &d2, "PUT", &path, json(&commit), now).await.0,
+    StatusCode::NO_CONTENT
+  );
+  format!("{path}/messages")
+}
+
+async fn assert_repair_browser_authority(
+  app: &Router,
+  browser: &DeviceKey,
+  mailbox: &str,
+  now: u64,
+  published: bool,
+) {
+  let audit = at(
+    app,
+    browser,
+    "GET",
+    "/v1/security-changes/after/0",
+    vec![],
+    now,
+  )
+  .await
+  .0;
+  let read = at(app, browser, "GET", mailbox, vec![], now).await.0;
+  let commit = PairingMessage {
+    kind: PairingKind::Commit1,
+    value: URL_SAFE_NO_PAD.encode([1; 32]),
+  };
+  let append = at(app, browser, "POST", mailbox, json(&commit), now)
+    .await
+    .0;
+  if published {
+    assert_eq!(
+      (audit, read, append),
+      (StatusCode::OK, StatusCode::OK, StatusCode::NO_CONTENT)
+    );
+  } else {
+    assert_eq!(
+      (audit, read, append),
+      (
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::NOT_FOUND
+      )
+    );
+  }
 }
 
 fn targets(keys: &[&DeviceKey]) -> LogRepairTargets {
@@ -759,11 +817,14 @@ async fn cancellation_tombstones_bound_browser_before_reopening_account() {
   let _: LogRepairReply = ok(&control(&f.app, &f.kit, &f.revoke(round.clone(), &[]), NOW).await);
   let browser = DeviceKey::generate(&mut OsRng);
   let old = reshare_repair(&f, &browser, NOW).await;
+  let mailbox = d1_test_mailbox(&f.app, NOW).await;
+  assert_repair_browser_authority(&f.app, &browser, &mailbox, NOW, false).await;
   let cancel = LogRepairControl::Cancel { op_id: op(), round };
   assert!(matches!(
     ok(&control(&f.app, &f.alternate, &cancel, NOW).await),
     LogRepairReply::Cancelled {}
   ));
+  assert_repair_browser_authority(&f.app, &browser, &mailbox, NOW, false).await;
   let roster: DeviceList = ok(&signed(&f.app, &f.honest, "GET", DEVICES, vec![]).await);
   assert_eq!(roster.repair_target_count, None);
   assert_eq!(
@@ -1069,6 +1130,7 @@ async fn repair_publish_after_kit_deadline(replacement: bool) {
   let fresh = f.candidate(&round, &evidence, &recipient, true);
   stage_v2(&f.app, &recipient, &fresh, deadline).await;
   let request = fresh.publish(random());
+  let mailbox = d1_test_mailbox(&f.app, deadline).await;
   let db = sql(&f.files);
   db.execute_batch(
     "CREATE TRIGGER reject_first_repair_publish BEFORE INSERT ON log_repair_publications
@@ -1079,6 +1141,7 @@ async fn repair_publish_after_kit_deadline(replacement: bool) {
     publish_v2(&f.app, &recipient, &request, deadline).await.0,
     StatusCode::SERVICE_UNAVAILABLE
   );
+  assert_repair_browser_authority(&f.app, &recipient, &mailbox, deadline, false).await;
   let cancel = LogRepairControl::Cancel {
     op_id: op(),
     round: round.clone(),
@@ -1095,6 +1158,7 @@ async fn repair_publish_after_kit_deadline(replacement: bool) {
   let head: SyncHead = ok(&publish_v2(&app, &recipient, &request, deadline).await);
   assert_eq!(head, head_of(&fresh.header));
   assert_eq!(head.seq, f.range.head.seq + 1);
+  assert_repair_browser_authority(&app, &recipient, &mailbox, deadline, true).await;
   let roster: DeviceList = ok(&signed_at(&app, &recipient, "GET", DEVICES, vec![], deadline).await);
   assert_eq!(roster.repair_target_count, None);
   assert_eq!(
