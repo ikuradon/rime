@@ -245,3 +245,36 @@ test("F1d: 応答が分からない失敗（通信）の後は、一覧を照合
     ),
   ).toBeNull();
 });
+
+test("F1c-2: 書き込みが戻れば、削除の失敗が続いていても「確かめる」で送れるようになる", async ({
+  page,
+}) => {
+  await breakableStorage(page);
+  const sheet = await openKit(page);
+  await confirmRevoke(page, sheet);
+  await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBe(1);
+  await breakStorage(page, "remove,set");
+  await page.reload();
+  const again = dialog(page, KIT);
+  await expect(again.getByText(UNWRITABLE)).toBeVisible();
+  // 書き込みだけが戻った（削除の失敗は続く）。
+  await breakStorage(page, "remove");
+  await again.getByRole("button", { name: "確かめる", exact: true }).click();
+  await expect(again.getByText(UNWRITABLE)).toHaveCount(0);
+  await expect(again.getByRole("button", { name: "失効する" })).toBeEnabled();
+});
+
+test("F1b-2: 保存した完了の時刻が未来でも、開いたら一覧を照合して送れるようになる", async ({
+  page,
+}) => {
+  await page.addInitScript(
+    (key) => {
+      localStorage.setItem(`rime-send-done:${key}`, String(Date.now() + 3_600_000));
+    },
+    `device:${"a".repeat(64)}:${KIT_KEY}`,
+  );
+  const sheet = await openKit(page);
+  await expect(sheet.getByRole("button", { name: "失効する" })).toBeEnabled();
+  await expect(sheet.getByText(CHECKING)).toHaveCount(0);
+  expect((await devicesLog(page)).refreshCalls).toBeGreaterThan(0);
+});

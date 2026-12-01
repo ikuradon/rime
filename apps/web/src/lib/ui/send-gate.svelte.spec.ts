@@ -1,3 +1,4 @@
+/* oxlint-disable eslint/max-lines -- 共有の部品の約束ごとに、再現の試験を一つの表に置く */
 // 同じ対象への送信をブラウザの中で一回にする部品（send-gate.svelte.ts。PR #130 のレビュー t279 の F1 と、再レビュー
 // t279-2 の F1a〜F1d）。Web Lock と保存を差し替え、二つの部品を同じブラウザの二つの文書として動かす。
 import { flushSync } from "svelte";
@@ -275,4 +276,46 @@ test("F1c: 照合している間に別の送信が作った印は消さない", 
   });
   expect(subject.state).toBe("checking");
   expect(storage.getItem(NAME)).toContain("other");
+});
+
+test("F1b-2: 保存した完了の時刻が今の時計より未来でも、照合が始まり、成り立てば送れる", async () => {
+  const storage = memoryStorage();
+  storage.setItem(`rime-send-done:${KEY}`, String(Date.now() + 3_600_000));
+  const reconcile = vi.fn<() => Promise<boolean>>(() => Promise.resolve(true));
+  const subject = gate({ locks: fakeLocks(), storage, reconcile });
+  await vi.waitFor(() => {
+    expect(subject.state).toBe("idle");
+  });
+  expect(reconcile).toHaveBeenCalled();
+  expect(await subject.send(ok)).toEqual({ sent: true, value: 1 });
+});
+
+test("F1b-2: 未来の時刻の印が残っていても、照合が成り立てば片付けて送れる", async () => {
+  const storage = memoryStorage();
+  storage.setItem(NAME, JSON.stringify({ id: "x", at: Date.now() + 3_600_000, state: "unknown" }));
+  storage.setItem(`rime-send-done:${KEY}`, String(Date.now() + 3_600_000));
+  const subject = gate({ locks: fakeLocks(), storage });
+  await vi.waitFor(() => {
+    expect(subject.state).toBe("idle");
+  });
+  expect(storage.getItem(NAME)).toBeNull();
+});
+
+test("F1c-2: 書き込みが戻れば、削除の失敗が続いていても「確かめる」で確認済みに書き換えて進める", async () => {
+  const storage = memoryStorage();
+  storage.setItem(NAME, "1");
+  storage.fail("remove", true);
+  storage.fail("set", true);
+  const subject = gate({ locks: fakeLocks(), storage });
+  await vi.waitFor(() => {
+    expect(subject.state).toBe("unwritable");
+  });
+  // 書き込みだけが戻った（削除の失敗は続く）。
+  storage.fail("set", false);
+  subject.recheck();
+  await vi.waitFor(() => {
+    expect(subject.state).toBe("idle");
+  });
+  expect(storage.getItem(NAME)).toContain("confirmed");
+  expect(await subject.send(ok)).toEqual({ sent: true, value: 1 });
 });

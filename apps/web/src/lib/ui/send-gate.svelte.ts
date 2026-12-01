@@ -10,14 +10,16 @@
  * 2. **成否が分からないまま送り直さない。** `run` の前に、保存（localStorage）に印 `rime-send:<key>` を書き、書けた
  *    ときだけ送る。印は、この文書が**確定した結果**（`run` が返った、または `definite(cause)` が真の例外）を受け取った
  *    ときだけ消す。応答が分からない例外（既定ではすべての例外）と、結果を受け取らずに文書が終わったときは、印が残る。
- *    印が残る対象は、その印より後に始めた一覧の照合（`reconcile`）が成り立つまで送らない。照合した印と同じ印だけを
+ *    印が残る対象は、その印を読んだ後に始めた一覧の照合（`reconcile`）が成り立つまで送らない。照合した印と同じ印だけを
  *    消す（別の送信が作った印は消さない）。消せなければ、同じ鍵の下で「確認済み」に書き換える。
  * 3. **古い一覧のまま送らない。** 送信が終わるたびに、終わった時刻 `rime-send-done:<key>` を保存に書く。`send` は、
- *    この文書が**その時刻より後に始めた**照合が成り立っていないと送らない（照合の記憶は文書ごと。シートを閉じても
- *    残る）。ほかの文書が送っているのを見た対象も、その後に照合するまで送らない。
+ *    この文書が**その時刻を読んだ後に始めた**照合が成り立っていないと送らない（照合の記憶は文書ごと。シートを閉じても
+ *    残る。今の時計より未来の時刻の記録も、読んだ後に照合すれば覆う）。ほかの文書が送っているのを見た対象も、その後に
+ *    照合するまで送らない。
  * 4. **読めない・書けないときは止める。** 印や時刻を読めない（`unreadable`）・書けない・消せない（`unwritable`）とき、
  *    印が無いとはみなさず、その対象は送らない。Web Lock か保存が無い環境（`unavailable`）では、直接送らずに
- *    `{ sent: false, reason: "unavailable" }` を返す。どれも `recheck()`（画面の「確かめる」）で、保存と一覧を確かめ直す。
+ *    `{ sent: false, reason: "unavailable" }` を返す。どれも `recheck()`（画面の「確かめる」）で、保存と一覧を確かめ直す
+ *    （書けなかった後は、実際に要る操作をやり直し、印の削除か「確認済み」の書き込みのどちらかが通れば戻す）。
  * 5. 状態（`state`）は画面の表示に使える: `idle`（送れる）・`sending`（この文書が送っている）・`elsewhere`・`checking`・
  *    `unchecked`（一覧を読めなかった）・`unreadable`・`unwritable`・`unavailable`。`blocked` は `idle`・`sending` 以外。
  *
@@ -28,7 +30,11 @@
  * - 照合の中身。`reconcile` が「一覧を読み直せた」と返したことを信じる。結果を一覧でどう解釈するか（記録されたか）は
  *   呼び出し元が決める（UI-S6 は、`successorOf`・`head` の照合で印を外す自分の印を別に持つ。2.3 の 3）。
  * - ほかの端末・ほかのブラウザとの排他、ブラウザが保存を消したあとの記憶。
- * - 時刻の比較は同じ端末の `Date.now()`。端末の時計を大きく戻すと、照合の要否の判断が遅れる（安全側: 照合が増える）。
+ * - 時計の変更。終わりの時刻は同じ端末の `Date.now()` で比べるので、照合の後に時計を戻すと、ほかの文書の新しい送信の
+ *   終わりを、すでに照合したものと見てしまい、古い一覧のまま送れることがある（送りすぎる側に倒れる。main の
+ *   ルートの中の `busy` だけの排他より悪くはない）。L113 で、鍵の下で進める完了の世代に置き換える。
+ * - 終わりの時刻を書けなかったときに、それを見ていないほかの文書が古い一覧のまま送ること、鍵の問い合わせと保存の
+ *   読み取りの間に始まった送信の印を、その送信の途中に始めた照合で消すこと（狭い競合）。どちらも L113 で直す。
  *
  * 印と時刻と鍵には、秘密を入れない（アカウントと対象の識別子だけ。docs/ui-sheets.md 3.1 と同じ扱い）。
  */
@@ -72,18 +78,10 @@ const POLL_MS = 1000;
 /** ほかの文書の送信を見た（その後に照合するまで送らない）。 */
 const OBSERVED = Number.NEGATIVE_INFINITY;
 
-/** `Date.now()` が `time` を越えるまで待つ（同じミリ秒の前後を区別するため。ふつうは待たない）。 */
-async function afterMillisecond(time: number): Promise<void> {
-  /* oxlint-disable eslint/no-await-in-loop -- 時計が進むまで、短く待つ */
-  while (Date.now() <= time) {
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 1);
-    });
-  }
-  /* oxlint-enable eslint/no-await-in-loop */
-}
-
-/** この文書の照合の記憶: 鍵ごとに、成り立った照合を始めた時刻（`Date.now()`）。シートを閉じても残る。 */
+/**
+ * この文書の照合の記憶: 鍵ごとに、成り立った照合が覆う時刻（照合を始めた時刻と、照合の前に読んだ終わりの時刻の
+ * 遅い方。終わりの時刻が今の時計より未来の記録でも、照合の前に読んだものは覆う）。シートを閉じても残る。
+ */
 const documentMemory = new Map<string, number>();
 
 interface Marker {
@@ -140,7 +138,7 @@ export class SendGate {
   readonly #storage: Storage | undefined;
   readonly #memory: Map<string, number>;
   #key: string | undefined;
-  /** 保存に書けなかった。書けると確かめる（試しの書き込みが通る）まで `unwritable` のまま。 */
+  /** 保存に書けなかった。「確かめる」（`recheck`）で実際に要る操作をやり直すまで `unwritable` のまま。 */
   #writeFailed = false;
   #sequence = 0;
   #timer: ReturnType<typeof setInterval> | undefined;
@@ -180,8 +178,13 @@ export class SendGate {
     return this.state !== "idle" && this.state !== "sending";
   }
 
-  /** 確かめ直す（画面の「確かめる」「もう一度確かめる」）。保存を読み直し、要るなら一覧を照合する。 */
+  /**
+   * 確かめ直す（画面の「確かめる」「もう一度確かめる」）。保存を読み直し、要るなら一覧を照合する。書けなかった
+   * （`unwritable`）後も、試しの書き込みを前提にせず、実際に要る操作（印の片付け・送る前の印）をやり直す（直し 3、
+   * 再レビュー t279-3 の F1c-2）。
+   */
   recheck(): void {
+    this.#writeFailed = false;
     void this.#check();
   }
 
@@ -287,11 +290,11 @@ export class SendGate {
     }
     if (!current()) return;
     this.#stopPolling();
-    if (this.#writeFailed && !this.#probe(key)) {
+    // 書けなかった後は、「確かめる」（`recheck`）までは `unwritable` のまま（自動の確かめ直しでは外さない）。
+    if (this.#writeFailed) {
       this.state = "unwritable";
       return;
     }
-    this.#writeFailed = false;
     const reading = this.#read(key);
     if (!reading.ok) {
       this.state = "unreadable";
@@ -310,10 +313,9 @@ export class SendGate {
     reading: Extract<Reading, { ok: true }>,
     current: () => boolean,
   ): Promise<void> {
+    // 照合は、保存を読んだ（`reading`）後に始める。読んだ印・終わりの時刻は、この照合が覆う（時刻で待たない。
+    // 直し 3、再レビュー t279-3 の F1b-2: 未来の時刻の記録でも、照合が成り立てば続けられる）。
     this.state = "checking";
-    // 照合は、前の送信（印・終わった時刻）より後の時刻に始める（同じミリ秒では、後に始めたと言えない）。
-    await afterMillisecond(Math.max(reading.marker?.at ?? 0, reading.done ?? 0));
-    if (!current()) return;
     const started = Date.now();
     let read = false;
     try {
@@ -329,7 +331,7 @@ export class SendGate {
     await this.#afterReconcile(key, started, reading, current);
   }
 
-  /** 照合が成り立った: 記憶し、照合より前に始めた送信の印だけを、同じ印なら消す。それから状態を確かめ直す。 */
+  /** 照合が成り立った: 記憶し、照合の前に読んだ印だけを、同じ印なら消す。それから状態を確かめ直す。 */
   async #afterReconcile(
     key: string,
     started: number,
@@ -337,10 +339,7 @@ export class SendGate {
     current: () => boolean,
   ): Promise<void> {
     const marker = before.marker;
-    const covered =
-      marker !== null &&
-      marker.state !== "confirmed" &&
-      started > Math.max(marker.at, before.done ?? 0);
+    const covered = marker !== null && marker.state !== "confirmed";
     if (covered) {
       const result = await this.#locks?.request(PREFIX + key, { ifAvailable: true }, (lock) =>
         lock === null ? "busy" : this.#settle(key, marker.id) ? "settled" : "failed",
@@ -352,10 +351,12 @@ export class SendGate {
         return;
       }
     }
-    // 照合を記憶する（ほかの文書の送信を見た印 OBSERVED も、ここで外れる）。
+    // 照合を記憶する（ほかの文書の送信を見た印 OBSERVED も、ここで外れる）。照合の前に読んだ終わりの時刻は、未来の
+    // 記録でも覆う（`#need` は「終わりの時刻 ≥ 記憶」で照合を求めるので、その時刻の次まで覆う）。
     const previous = this.#memory.get(key);
-    if (previous === undefined || previous === OBSERVED || previous < started)
-      this.#memory.set(key, started);
+    const covers = Math.max(started, (before.done ?? Number.NEGATIVE_INFINITY) + 1);
+    if (previous === undefined || previous === OBSERVED || previous < covers)
+      this.#memory.set(key, covers);
     void this.#check();
   }
 
@@ -367,12 +368,6 @@ export class SendGate {
     const reading = this.#read(key);
     if (!reading.ok) return "unreadable";
     return this.#need(key, reading) === "ok" ? "idle" : "checking";
-  }
-
-  /** 保存に書けるかを、試しの書き込みと消しで確かめる。 */
-  #probe(key: string): boolean {
-    const name = `rime-send-probe:${key}`;
-    return this.#write(name, "1") && this.#remove(name);
   }
 
   async #held(key: string): Promise<boolean> {
