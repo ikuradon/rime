@@ -632,6 +632,11 @@ S0 の 7 章の 1・3・4（照合コードの欄）・5・6・9・10・11・13 
   - `playwright test --list --project leave` に `devices-sas-leave-build.spec.ts` が出る。
   - `just check`・`just build`・`test-web-wasm`・`test-signer-e2e`・`test-web-ui` が通る。新しい e2e を ×5 の反復で失敗 0。
   - Codex のレビューとゲート。
+  - **表示に使う応答の account_id の照合（最後の再確認 `t295-planreview-ui-s5-3` の R2 の残り、Luca の了承）。**
+    2.5 の表示のための取り直し（`app.refreshDevices()` など）は、応答を `app.list` に代入する前に、その応答の
+    `account_id` が試行のアカウントと同じことを確かめる。違えば代入せず、一覧を古いままにして、読み直しの照合からやり直す。
+    試験（S5b）: 表示のための取り直しだけが別の `account_id` を返す順で、`app.list` が置き換わらず、「追加された」とも
+    言わないこと。
 - 両方: 根拠の行番号を PR の説明に書く。
 
 ## 12. 残る制限（main と同じ。言い切らない）
