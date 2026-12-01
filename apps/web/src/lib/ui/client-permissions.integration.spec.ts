@@ -46,6 +46,7 @@ function beforeStartSession(
   let pending: (() => Promise<void>) | undefined = between;
   const api = new ApiClient(
     settings.api.origin,
+    settings.api.protocol,
     settings.api.signer,
     async (input, options) => {
       const path = new URL(requestUrl(input)).pathname;
@@ -55,7 +56,6 @@ function beforeStartSession(
       return server.forward(input, options);
     },
     server.address,
-    settings.api.protocol,
   );
   return { ...settings, api };
 }

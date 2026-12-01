@@ -7,6 +7,7 @@ const key = "11".repeat(32);
 function apiWith(reply: object): ApiClient {
   return new ApiClient(
     "https://rime.example",
+    1,
     { publicKey: key, signRequest: () => "test signature" },
     () => Promise.resolve(Response.json(reply)),
   );

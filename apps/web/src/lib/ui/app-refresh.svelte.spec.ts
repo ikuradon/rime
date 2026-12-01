@@ -44,6 +44,7 @@ test("the page displays a fetched roster when writing a revoked pair fails", asy
     rt: { db, origin, wasm: {} },
     api: new ApiClient(
       origin,
+      1,
       { publicKey: device, signRequest: () => "fixture-signature" },
       transport,
     ),

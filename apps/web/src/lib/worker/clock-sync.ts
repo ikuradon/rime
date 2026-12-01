@@ -1,3 +1,4 @@
+import { ApiFailure, jobProtocol } from "../api/index.ts";
 import type { ServerClock } from "./clock.ts";
 import { ClockedApi } from "./clocked-api.ts";
 import { abortableFetch } from "./transport.ts";
@@ -31,16 +32,17 @@ export async function boundedSync(
     const api = new ClockedApi(
       clock,
       rt.origin,
+      rt.protocol ?? jobProtocol,
       undefined,
       abortableFetch(signal, rt.transport),
       rt.requestOrigin ?? rt.origin,
-      undefined,
-      undefined,
-      rt.protocol,
     );
     await api.server();
     return clock.known;
-  })().catch(() => false);
+  })().catch((error: unknown) => {
+    if (error instanceof ApiFailure && error.code === "protocol_mismatch") throw error;
+    return false as const;
+  });
   try {
     return await Promise.race([work, limit]);
   } finally {

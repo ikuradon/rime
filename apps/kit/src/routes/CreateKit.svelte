@@ -1,4 +1,5 @@
 <script lang="ts" module>
+  import { jobProtocol } from "../../../web/src/lib/api/protocol.ts";
   import {
     KitEnrollment,
     RecipientEnrollment,
@@ -30,13 +31,12 @@
     let key: DeviceKey | undefined;
     try {
       key = wasm.DeviceKey.generate();
-      const recipient = new RecipientEnrollment(
-        wasm,
+      const api = registrationClient(
+        new ApiClient(webOrigin, jobProtocol, key, fetcher),
         lease.writer,
-        registrationClient(new ApiClient(webOrigin, key, fetcher), lease.writer),
-        key,
-        "recovery_kit",
       );
+      await api.server();
+      const recipient = new RecipientEnrollment(wasm, lease.writer, api, key, "recovery_kit");
       recipient.retainLease(lease);
       return { key, recipient, enrollment: new KitEnrollment(recipient) };
     } catch (cause) {

@@ -8,6 +8,7 @@ import type { DbSource } from "../lib/storage/index.ts";
 import type * as recoveryRuntime from "../lib/account/recovery-runtime.ts";
 import type * as recoveryKit from "../lib/account/recovery-kit.ts";
 import type * as runtimeModule from "../lib/ui/runtime.ts";
+import { serverInfo } from "../lib/api/test-support.ts";
 
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path }));
 vi.mock("$app/navigation", () => ({ beforeNavigate: () => {}, replaceState: () => {} }));
@@ -138,6 +139,7 @@ test("the kit page shows the blocked upgrade while opening a saved kit", async (
 test("creating a kit shows the blocked upgrade and issues the invitation after it opens", async () => {
   const { default: CreateKit } = await import("../../../kit/src/routes/CreateKit.svelte");
   const { old } = await oldTab("rime-kit");
+  vi.stubGlobal("fetch", () => Promise.resolve(Response.json(serverInfo(1))));
   render(CreateKit, { onreset: () => {} });
   try {
     expect(await screen.findByText(closeOtherTabs)).toBeTruthy();

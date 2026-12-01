@@ -48,6 +48,8 @@
     STATE_LABELS,
   } from "../../lib/ui/devices.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
+  import { parseLogBasis, verifyLogBasis } from "../../lib/sync/log-basis.ts";
+  import type { Account } from "../../lib/ui/account-flow.ts";
   import { ignore, sleep } from "../../lib/ui/time.ts";
 
   /**
@@ -58,6 +60,7 @@
   type Channel = "add" | "device" | "page";
 
   let invite = $state("");
+  let logBasis = $state("");
   let name = $state("");
   let kind = $state<DeviceKind>("browser");
   const messages = $state<Record<Channel, { error: string; notice: string }>>({
@@ -346,6 +349,7 @@
       const signal = starting ? AbortSignal.any([life.signal, starting.signal]) : life.signal;
       let job: Awaited<ReturnType<typeof addDevice>>;
       try {
+        await checkLogBasis(account, signal);
         job = await deviceEnv().addDevice(
           account,
           invite.trim(),
@@ -393,9 +397,29 @@
     scanning = true;
   }
 
+  async function checkLogBasis(
+    { rt, api, key, accountId, identity }: Account,
+    signal: AbortSignal,
+  ) {
+    const basis = parseLogBasis(logBasis);
+    if (basis !== undefined)
+      await verifyLogBasis(
+        {
+          wasm: rt.wasm,
+          api: api.withSignal(signal),
+          key,
+          accountId,
+          anchor: identity.anchor,
+          signerKey: identity.signer.groupKey,
+        },
+        basis,
+      );
+  }
+
   async function runSas(ui: SasUi, signal: AbortSignal): Promise<void> {
     const account = app.account;
     if (!account) return;
+    await checkLogBasis(account, signal);
     const job = await deviceEnv().offerSas(
       account,
       normalizedSid,
@@ -800,6 +824,11 @@
         }}
       />
     {:else}
+      <details>
+        <summary>停止した端末からの照合情報</summary>
+        <label for="add-log-basis">停止した端末の診断に出る照合情報</label>
+        <textarea id="add-log-basis" bind:value={logBasis} spellcheck="false" rows="2"></textarea>
+      </details>
       <form
         autocomplete="off"
         onsubmit={(event) => {

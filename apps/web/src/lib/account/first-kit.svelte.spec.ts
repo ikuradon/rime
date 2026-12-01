@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 
 import { ApiFailure } from "../api/index.ts";
+import { serverInfo } from "../api/test-support.ts";
 
 const fileBytes = Uint8Array.from([1, 2, 3]);
 const mocks = vi.hoisted(() => ({
@@ -53,6 +54,7 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
 });
 
 function file(contents: Uint8Array) {
@@ -62,6 +64,7 @@ function file(contents: Uint8Array) {
 }
 
 function setup() {
+  vi.stubGlobal("fetch", () => Promise.resolve(Response.json(serverInfo(1))));
   vi.spyOn(window, "open").mockImplementation(mocks.open);
   Object.defineProperties(URL, {
     createObjectURL: { value: mocks.createObjectURL, configurable: true },

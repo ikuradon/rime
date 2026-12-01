@@ -106,7 +106,7 @@ test.skipIf(!present).each(corruptions)(
         key,
         accountId,
         anchor,
-        api: new ApiClient(origin, key, replay(published)),
+        api: new ApiClient(origin, 1, key, replay(published)),
       });
     const storage = new LogStore({ db, deviceKey: key.publicKey, accountId, origin });
     try {

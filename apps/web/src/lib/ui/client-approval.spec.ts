@@ -175,7 +175,7 @@ function fakeApi(replies: (() => Response | Error)[], serverTime = NOW, device =
     return Promise.reject(new Error(`unexpected ${url.pathname}`));
   });
   const signer = { publicKey: device, signRequest: () => "Rime test" };
-  const api = new ApiClient("https://rime.example", signer, transport, "https://rime.example");
+  const api = new ApiClient("https://rime.example", 1, signer, transport, "https://rime.example");
   return { api, starts, transport };
 }
 
@@ -845,4 +845,42 @@ test("PR-3: a single-step approval keeps its definitive results as they are, and
   };
   await expect(setSignKind(settings, row, 1, false)).resolves.toBeUndefined();
   expect(log.written.at(-1)).toMatchObject({ kind: "restrict" });
+});
+
+test("retains the same pending start while catch-up fails and rechecks its original generation before retry", async () => {
+  const log = new FakeLog();
+  const operation = await copyOf(log, { v: 2 });
+  const { api, starts } = fakeApi([
+    () => {
+      log.unavailable = true;
+      return new TypeError("lost response");
+    },
+  ]);
+  const settings = settingsWith(log, api);
+  writeCopy(settings, operation);
+  await expect(continueApproval(settings, operation)).rejects.toMatchObject({
+    code: "unavailable",
+  });
+  expect(starts).toHaveLength(1);
+  expect(log.written.map(({ kind }) => kind)).toEqual(["approve_session"]);
+  expect(loadPending(settings)).toEqual([operation]);
+
+  log.unavailable = false;
+  const provisional = log.pending.get(operation.operationId);
+  if (provisional?.record.kind !== "approve_session") throw new Error("missing fixture record");
+  log.pending.set(operation.operationId, {
+    ...provisional,
+    record: { ...provisional.record, expectedGeneration: 2 },
+  });
+  await expect(continueApproval(settings, operation)).rejects.toMatchObject({
+    operationId: operation.operationId,
+  });
+  expect(starts).toHaveLength(1);
+  expect(log.written.map(({ kind }) => kind)).toEqual(["approve_session"]);
+  expect(loadPending(settings)).toEqual([operation]);
+
+  log.pending.set(operation.operationId, provisional);
+  await expect(continueApproval(settings, operation)).resolves.toMatchObject({ state: "known" });
+  expect(starts).toHaveLength(2);
+  expect(loadPending(settings)).toEqual([]);
 });

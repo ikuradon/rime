@@ -2,6 +2,7 @@ import { defineConfig, lazyPlugins } from "vite-plus";
 import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { recoveryOrigins } from "../web/src/lib/account/recovery-origin.ts";
+import { validateJobProtocol } from "../web/src/lib/api/protocol-build.ts";
 
 const { webOrigin, kitOrigin } = recoveryOrigins(
   process.env["PUBLIC_RIME_WEB_ORIGIN"],
@@ -21,8 +22,9 @@ export default defineConfig({
   },
   server: { port: 5174, strictPort: true },
   preview: { port: 5174, strictPort: true },
-  plugins:
-    lazyPlugins(() => [
+  plugins: [
+    validateJobProtocol(),
+    ...(lazyPlugins(() => [
       sveltekit({
         adapter: adapter(),
         csp: {
@@ -38,5 +40,6 @@ export default defineConfig({
           },
         },
       }),
-    ]) ?? [],
+    ]) ?? []),
+  ],
 });

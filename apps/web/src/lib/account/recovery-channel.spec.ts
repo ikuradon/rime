@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- The pinned-window fixture covers transfer, refusal, and replacement.
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import {
@@ -215,6 +216,55 @@ test("runs the page handshake, transfer, retirement and publication through both
     ]);
     expect(events).toEqual(["detach", "offer", "save", "stage", "retire", "publish"]);
     expect(capsule.state).toEqual(new Uint8Array([0]));
+  } finally {
+    kit.close();
+    web.close();
+  }
+});
+
+test("a rejected transfer sends no stored acknowledgement and the kit does not retire", async () => {
+  const { kit, web } = endpoints();
+  const send = vi.spyOn(web, "send");
+  const rejected = new Error("fixture refused the recovery capsule");
+  const capsule: RecoveryCapsule = {
+    kitKey: nonce,
+    head: { seq: 7, hash: nonce },
+    state: Uint8Array.of(1),
+    pending: [],
+    grant: Uint8Array.of(2),
+  };
+  const sender = {
+    offer: () => Promise.resolve(),
+    handoff: () => Promise.resolve(capsule),
+    retire: vi.fn<() => Promise<void>>(),
+  };
+  const receiver = {
+    recipient: () => ({ deviceKey: nonce, invite: "example invite", retainedUser: null }),
+    activate: () => Promise.resolve(),
+    stage: () => Promise.reject(rejected),
+    complete: vi.fn<() => Promise<boolean>>(),
+  };
+  try {
+    const sending = sendRecovery(kit, sender, () => {});
+    const receiving = acceptPopup(web, () => {})
+      .then(() => receiveRecovery(web, receiver, () => {}))
+      .catch((error: unknown) => {
+        // The receiver page reports the error to the sender.
+        web.reportFailure(error);
+        throw error;
+      });
+    await Promise.all([
+      expect(sending).rejects.toThrow("recovery_channel"),
+      expect(receiving).rejects.toBe(rejected),
+    ]);
+    expect(send.mock.calls.map(([kind]) => kind)).toEqual([
+      "ready",
+      "recipient",
+      "active",
+      "failure",
+    ]);
+    expect(sender.retire).not.toHaveBeenCalled();
+    expect(receiver.complete).not.toHaveBeenCalled();
   } finally {
     kit.close();
     web.close();

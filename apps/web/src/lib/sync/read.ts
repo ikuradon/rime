@@ -1,8 +1,8 @@
 // oxlint-disable eslint/max-lines -- public chain, record, and checkpoint verification share the same reader
 import type { EpochPart, SyncEntry, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
 import type { DeviceKey } from "../account/wasm.ts";
-import type { ApiClient } from "../api/index.ts";
-import { readCheckpoint } from "./checkpoint.ts";
+import { ApiFailure, type ApiClient } from "../api/index.ts";
+import { readCheckpoint, verifyPolicySigner } from "./checkpoint.ts";
 import { verifyCiphertext } from "./ciphertext.ts";
 import { StaleRecoveryHead } from "./recovery-capsule.ts";
 import {
@@ -53,9 +53,12 @@ export async function readLatest(
   row: LocalLog,
   minimumSeq: number,
   expectedHead?: SyncHead,
+  requiredHead?: SyncHead,
 ): Promise<void> {
   invariant(u64(minimumSeq));
+  verifyPendingSigner(row, reader.signerKey);
   let advertised = row.head;
+  let proved = requiredHead === undefined || sameHead(row.head, requiredHead);
   for (;;) {
     // Each page is pinned to the verified end of the preceding page.
     /* oxlint-disable eslint/no-await-in-loop */
@@ -75,11 +78,12 @@ export async function readLatest(
     for (const entry of page.records) {
       invariant(row.head.seq < advertised.seq);
       await readEntry(reader, row, entry);
+      if (requiredHead !== undefined && sameHead(row.head, requiredHead)) proved = true;
     }
     if (row.head.seq === advertised.seq) {
       invariant(sameHead(row.head, advertised) && row.head.seq >= minimumSeq);
       if (expectedHead && !sameHead(row.head, expectedHead)) throw new StaleRecoveryHead();
-      verifyPendingSigner(row, reader.signerKey);
+      invariant(proved);
       return;
     }
     invariant(page.records.length > 0);
@@ -89,6 +93,7 @@ export async function readLatest(
 
 function verifyPendingSigner(row: LocalLog, signerKey: string | undefined): void {
   if (signerKey === undefined) return;
+  if (row.state !== undefined) verifyPolicySigner(row.state, signerKey);
   // Check unresolved approvals cached by a reader that did not have B.
   for (const { record, version } of row.state?.pending.values() ?? []) {
     if (version === 3 && record.kind === "approve_session")
@@ -167,6 +172,7 @@ function openOrdinary(
         record.header.author_key,
         version,
       );
+      if (version === 3) verifyPolicySigner(state, signerKey);
       if (plain.kind === "confirm") {
         const history = state.shared?.history.get(plain.jobId);
         if (history !== undefined) (row.history ??= new Map()).set(plain.jobId, history);
@@ -263,16 +269,25 @@ async function fetchCheckpoint(
     parts.push(
       ...(await Promise.all(
         Array.from({ length }, (_, i) =>
-          api.request<EpochPart>("GET", `${endpoint}/parts/${start + i}`),
+          checkpointPiece<EpochPart>(api, `${endpoint}/parts/${start + i}`),
         ),
       )),
     );
   }
   /* oxlint-enable eslint/no-await-in-loop */
-  const { wraps } = await api.request<SyncKeyWraps>("GET", `${endpoint}/wraps`);
+  const { wraps } = await checkpointPiece<SyncKeyWraps>(api, `${endpoint}/wraps`);
   invariant(Array.isArray(wraps) && wraps.length === info.wrap_count);
 
   return { header, info, parts, wraps };
+}
+
+async function checkpointPiece<T>(api: ApiClient, target: string): Promise<T> {
+  try {
+    return await api.request<T>("GET", target);
+  } catch (error) {
+    invariant(!(error instanceof ApiFailure && error.code === "not_found"));
+    throw error;
+  }
 }
 
 function applyCheckpoint(

@@ -164,6 +164,7 @@ export class Signer {
         return { kind: "republished", eventId: response.event_id };
       }
       const answer = await this.answer(job, auth, request);
+      await current(log);
       const response = await complete(this.methods, job, client, parsed.id, answer, share, key);
       notify(this.options, "completed", job.job_id);
       if (
@@ -200,6 +201,7 @@ export class Signer {
         return { error: "permissions_changed" };
     }
     notify(this.options, "signing", job.job_id);
+    await current(this.options.log);
     const answer = await perform(
       this.methods,
       job,

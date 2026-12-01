@@ -1,5 +1,5 @@
 import type { DeviceList, KeyPurpose } from "@rime/api-types";
-import { ApiClient, ApiFailure } from "../api/index.ts";
+import { ApiClient, ApiFailure, jobProtocol } from "../api/index.ts";
 import { isRecord } from "../api/error.ts";
 import { sameBytes } from "../storage/bytes.ts";
 import type { JsShareStore } from "../storage/index.ts";
@@ -250,7 +250,7 @@ export async function recoverySource(
   origin: string,
   bytes: Uint8Array,
   fetcher?: typeof fetch,
-): Promise<{ api: ApiClient; source: ReshareSource }> {
+): Promise<{ api: ApiClient; source: ReshareSource; signerKey: string }> {
   const file = readKitFile(bytes);
   if (file.server !== origin) throw new ApiFailure("invalid_request");
   const secret = decode(file.device_secret);
@@ -262,7 +262,7 @@ export async function recoverySource(
   }
   try {
     if (key.publicKey !== file.device_key) throw new ApiFailure("invalid_request");
-    const api = new ApiClient(origin, key, fetcher);
+    const api = new ApiClient(origin, jobProtocol, key, fetcher);
     const source: ReshareSource = {
       accountId: file.account_id,
       key,
@@ -273,8 +273,12 @@ export async function recoverySource(
     await api.server();
     const list = await devices(api);
     (await source.share("user", list)).free();
-    (await source.share("signer", list)).free();
-    return { api, source };
+    const signer = await source.share("signer", list);
+    try {
+      return { api, source, signerKey: signer.publicKey };
+    } finally {
+      signer.free();
+    }
   } catch (error) {
     key.free();
     throw error;

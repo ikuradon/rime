@@ -32,8 +32,7 @@ function approval(signerKey: string): SessionApproval {
 function sharedMode(server: DeviceServer): DeviceServer {
   return {
     ...server,
-    signed: (key, fetcher) =>
-      new ApiClient(server.publicOrigin, key, fetcher ?? server.forward, undefined, 2),
+    signed: (key, fetcher) => new ApiClient(server.publicOrigin, 2, key, fetcher ?? server.forward),
   };
 }
 
@@ -77,6 +76,11 @@ test.skipIf(!available)(
         ).toMatchObject({ result: "appended", seq: 2 });
         const snapshot = await current(log);
         expect(snapshot.pending.get(record.operationId)?.record).toEqual(record);
+        expect(snapshot.writeBlocked).toBe("update_required");
+        expect(log.diagnostic?.()).toMatchObject({
+          verifiedHead: snapshot.head,
+          reason: "update_required",
+        });
         const second = await pair(server, first.account, first, snapshot.anchor);
         try {
           const store = new LogStore({

@@ -2,6 +2,7 @@ import { defineConfig, lazyPlugins } from "vite-plus";
 import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { recoveryOrigins } from "./src/lib/account/recovery-origin.ts";
+import { validateJobProtocol } from "./src/lib/api/protocol-build.ts";
 import { connectSrc, observabilityBuild } from "./src/lib/observability/build-config.ts";
 
 const { webOrigin, kitOrigin } = recoveryOrigins(
@@ -102,8 +103,9 @@ export default defineConfig(({ command }) => ({
   },
   // `lazyPlugins` returns undefined when Vite+ only lints/formats; `?? []` keeps
   // the type compatible with `exactOptionalPropertyTypes`.
-  plugins:
-    lazyPlugins(() => [
+  plugins: [
+    validateJobProtocol(),
+    ...(lazyPlugins(() => [
       dropRetiredPublicEnv,
       sveltekit({
         compilerOptions: {
@@ -118,6 +120,7 @@ export default defineConfig(({ command }) => ({
         // 開発サーバーは Vite が style を差し込むので、CSP は作ったものにだけ付ける。
         ...(command === "build" ? { csp: { mode: "hash" as const, directives } } : {}),
       }),
-    ]) ?? [],
+    ]) ?? []),
+  ],
   test,
 }));

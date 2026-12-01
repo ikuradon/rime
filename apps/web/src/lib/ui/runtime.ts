@@ -1,3 +1,4 @@
+import { jobProtocol } from "../api/protocol.ts";
 import type { AccountWasm, DeviceKey } from "../account/index.ts";
 import { webOrigin } from "../account/recovery-runtime.ts";
 import { ApiClient } from "../api/index.ts";
@@ -8,7 +9,7 @@ import type { SyncWasm } from "../sync/index.ts";
 /** wasm-pack が作る rime-wasm の、画面が使う部分。 */
 export type AppWasm = AccountWasm & SyncWasm & SignerWasm;
 
-export const jobProtocol: 1 | 2 = import.meta.env["VITE_RIME_JOB_PROTOCOL"] === "2" ? 2 : 1;
+export { jobProtocol };
 
 export interface Runtime {
   wasm: AppWasm;
@@ -26,10 +27,10 @@ export interface Runtime {
 export function apiFor(rt: Runtime, key?: DeviceKey): ApiClient {
   return new ApiClient(
     rt.origin,
+    rt.protocol ?? jobProtocol,
     key,
     rt.transport,
     rt.requestOrigin ?? rt.origin,
-    rt.protocol ?? jobProtocol,
   );
 }
 

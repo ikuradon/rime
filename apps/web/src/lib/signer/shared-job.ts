@@ -689,6 +689,7 @@ async function beforeSign(
     if (rule.mode === "wait") throw new NoReply();
     if (rule.mode === "deny") return rule.reason;
   }
+  await current(input.options.log);
   return null;
 }
 

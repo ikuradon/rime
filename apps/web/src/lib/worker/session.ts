@@ -1,4 +1,5 @@
 // oxlint-disable import/max-dependencies -- a worker session binds the key, transport, storage fence, and signer
+import { jobProtocol } from "../api/protocol.ts";
 import { Signer, type SignerOptions } from "../signer/index.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import { fenceJob } from "../storage/index.ts";
@@ -26,12 +27,12 @@ function sessionOf(
   const api = new ClockedApi(
     clock,
     rt.origin,
+    rt.protocol ?? jobProtocol,
     key,
     gatedFetch(hooks.signal, hooks.releaseSignal, rt.transport, hooks.onRelease),
     rt.requestOrigin ?? rt.origin,
     hooks.jobId,
     hooks.trace,
-    rt.protocol,
   );
   const { wasm, db } = rt;
   const anchor = identity.anchor;

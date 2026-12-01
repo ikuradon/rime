@@ -35,6 +35,7 @@ import {
 import {
   append,
   AppendUnknown,
+  PermissionLogStopped,
   sameDecision,
   snapshotOf,
   type ClientSettings,
@@ -148,7 +149,6 @@ function verifiedFromLog(
   snapshot: PermissionSnapshot,
   op: PendingApproval,
 ): PendingApproval | undefined {
-  if (op.provisionalFrom !== undefined) return op;
   const pending = snapshot.pending.get(op.operationId);
   if (
     pending === undefined ||
@@ -156,6 +156,7 @@ function verifiedFromLog(
     !sameProvisional(pending.record, op)
   )
     return undefined;
+  if (op.provisionalFrom !== undefined) return op;
   return { ...op, provisionalSeq: pending.originSeq, provisionalFrom: "log" };
 }
 
@@ -218,15 +219,27 @@ function staleRemains(settings: ClientSettings, op: PendingApproval): boolean {
  * http の段階（R2・R3・R4）。端末の鍵が違う・期限切れなら送らずに cancel へ。ログで X が未解決のときだけ送る。
  */
 async function sendStart(settings: ClientSettings, op: PendingApproval): Promise<Started> {
-  if (!sameDevice(settings, op)) return { cancel: "device" };
-  if (!mayStart(op.startBy, settings.api.now())) return { cancel: "expired" };
+  if (!sameDevice(settings, op) || !mayStart(op.startBy, settings.api.now())) {
+    await snapshotOf(settings.log, true);
+    return { cancel: sameDevice(settings, op) ? "expired" : "device" };
+  }
   // 送るたび（結果の分からない再送、時刻を補正した送り直しも）、その ts の期限と、最新のログで X が未解決かを確かめる。
   // 解決していれば送らずに、同じスナップショットで判定する（R2。判定は R1 の証拠の条件）。
   const api = settings.api.recordSignedSend(async (ts) => {
     if (!mayStart(op.startBy, ts)) throw new StartExpired();
-    const snapshot = await snapshotOf(settings.log).catch(() => null);
-    if (snapshot === null) throw new LogUnreadable();
-    if (!snapshot.pending.has(op.operationId)) throw new Resolved(resolvedOutcome(snapshot, op));
+    const snapshot = await snapshotOf(settings.log, true).catch((error: unknown) => {
+      if (error instanceof PermissionLogStopped) throw error;
+      throw new LogUnreadable();
+    });
+    const provisional = snapshot.pending.get(op.operationId);
+    if (provisional === undefined) throw new Resolved(resolvedOutcome(snapshot, op));
+    if (provisional.originSeq !== op.provisionalSeq || !sameProvisional(provisional.record, op))
+      throw new ApprovalUnverified(op.operationId);
+    if (
+      (snapshot.lastNarrowing?.(op.client) ?? 0) > provisional.originSeq ||
+      (op.shown !== undefined && !unchangedSince(snapshot, op.client, op.shown))
+    )
+      throw new ConfirmChanged();
   });
   let last: unknown;
   /* oxlint-disable eslint/no-await-in-loop */
@@ -241,7 +254,9 @@ async function sendStart(settings: ClientSettings, op: PendingApproval): Promise
       return { row };
     } catch (error) {
       if (error instanceof Resolved) throw error;
+      if (error instanceof PermissionLogStopped) throw error;
       if (error instanceof LogUnreadable) throw new ApiFailure("unavailable");
+      if (error instanceof ConfirmChanged) return { cancel: "changed" };
       if (error instanceof StartExpired) return { cancel: "expired" };
       if (error instanceof ApiFailure && error.code === "conflict") return { cancel: "conflict" };
       if (!(error instanceof ApiFailure) || !UNKNOWN_OUTCOME.has(error.code)) throw error;
@@ -298,7 +313,7 @@ async function cancelStage(
   for (let attempt = 0; attempt < 4; attempt += 1) {
     let snapshot: PermissionSnapshot;
     try {
-      snapshot = await snapshotOf(settings.log);
+      snapshot = await snapshotOf(settings.log, true);
     } catch (error) {
       throw pendingCancel(error);
     }
@@ -373,7 +388,7 @@ async function settleProvisional(
   for (let attempt = 0; attempt < 4; attempt += 1) {
     let snapshot: PermissionSnapshot;
     try {
-      snapshot = await snapshotOf(settings.log);
+      snapshot = await snapshotOf(settings.log, true);
     } catch (error) {
       throw pending(error);
     }
@@ -502,6 +517,7 @@ function currentOf(
  * 写しを一段ずつ進める（呼び出し元が Web Lock を持つ）。保存を読み直し、段階の進んだほうを使う。
  * 成功（確定を確かめた）なら、受理した行を返す（ほかのタブが確定していたら undefined）。
  */
+// oxlint-disable-next-line eslint/max-lines-per-function -- The lock owns every observed stage change.
 async function advance(
   settings: ClientSettings,
   memory: PendingApproval,
@@ -518,8 +534,10 @@ async function advance(
   try {
     if (op.stage === "provisional") op = await settleProvisional(settings, op);
     // 今の端末の鍵で作っていない写し（旧い写しの引き継ぎを除く）は、確定に進めず、ログの照合と取り消しだけを行う（R2）。
-    if (op.stage === "confirm" && op.migrated !== "legacy" && !sameDevice(settings, op))
+    if (op.stage === "confirm" && op.migrated !== "legacy" && !sameDevice(settings, op)) {
+      await snapshotOf(settings.log, true);
       ({ op, residue } = toCancel(settings, op, "device"));
+    }
     if (op.stage === "http" && writeCopy(settings, op) === "kept") {
       const again = storedCopy(settings, op.operationId);
       if (again !== "unreadable") op = pickCopy(op, again);
@@ -662,10 +680,8 @@ async function migrateLegacy(settings: ClientSettings): Promise<PendingApproval[
     const next = await withApprovalLock(settings, copy.client, async () => {
       if (readCopy(settings, copy.operationId) !== undefined) return null;
       let migrated = base;
-      if (base.stage === "confirm") {
-        const snapshot = await snapshotOf(settings.log).catch(() => null);
-        migrated = (snapshot === null ? undefined : verifiedFromLog(snapshot, base)) ?? base;
-      }
+      const snapshot = await snapshotOf(settings.log, true);
+      if (base.stage === "confirm") migrated = verifiedFromLog(snapshot, base) ?? base;
       if (writeCopy(settings, migrated) === "saved") removeLegacy(settings, key);
       return migrated;
     }).catch(() => null);

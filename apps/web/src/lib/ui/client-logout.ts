@@ -19,6 +19,7 @@ interface PendingLogout {
 const RETRYABLE = new Set([
   "network",
   "unavailable",
+  "protocol_mismatch",
   "internal",
   "invalid_response",
   "rate_limited",
@@ -146,7 +147,7 @@ async function applyLogout(settings: ClientSettings, op: PendingLogout): Promise
     if (snapshot.clients.get(op.client)?.connected === false) return false;
     return superseded();
   });
-  const after = await snapshotOf(settings.log);
+  const after = await snapshotOf(settings.log, true);
   const ready = await latest();
   if (ended(ready, op)) return;
   if (!matchesLogout(ready, op) || after.clients.get(op.client)?.connected === true) superseded();
@@ -161,7 +162,11 @@ async function postEnd(
 ): Promise<void> {
   let conflict: ApiFailure | undefined;
   try {
-    await api.request("POST", "/v1/sessions/end", {
+    const guarded = api.recordSignedSend(async () => {
+      const snapshot = await snapshotOf(settings.log, true);
+      if (snapshot.clients.get(op.client)?.connected === true) throw new ApiFailure("conflict");
+    });
+    await guarded.request("POST", "/v1/sessions/end", {
       op_id: op.operationId,
       account_id: settings.accountId,
       client_key: op.client,

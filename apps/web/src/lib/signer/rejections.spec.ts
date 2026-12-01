@@ -120,6 +120,7 @@ test("decodeSharedRequest binds the exact envelope and hashes the wire method an
 function mockApi(transport: typeof fetch): ApiClient {
   return new ApiClient(
     origin,
+    1,
     { publicKey: hex(11), signRequest: () => "test authorization" },
     transport,
   );

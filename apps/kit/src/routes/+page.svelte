@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- The page coordinates file verification and the recovery popup.
   import { onDestroy } from "svelte";
   import {
     activateReplacementKit,
@@ -20,11 +21,13 @@
   } from "../../../web/src/lib/account/recovery-flow.ts";
   import { ApiFailure, opId } from "../../../web/src/lib/api/index.ts";
   import { Connection } from "../../../web/src/lib/storage/index.ts";
+  import { parseLogBasis } from "../../../web/src/lib/sync/log-basis.ts";
   import CreateKit, { freeAttempt, newAttempt, type KitAttempt } from "./CreateKit.svelte";
   import SaveKit, { readFile, MAX_KIT_BYTES } from "./SaveKit.svelte";
   import LostBrowser from "./LostBrowser.svelte";
 
   let kit = $state.raw<RecoveryKit>();
+  let logBasis = $state("");
   let capacity = $state.raw<BrowserSlotsFull>();
   let db: Connection | undefined;
   let status = $state("");
@@ -73,7 +76,14 @@
       db ??= new Connection({ name: "rime-kit", onBlocked: onStorageBlocked });
       const bytes = await readFile(file);
       try {
-        const opened = await RecoveryKit.open(await loadKitWasm(), db, webOrigin, bytes);
+        const opened = await RecoveryKit.open(
+          await loadKitWasm(),
+          db,
+          webOrigin,
+          bytes,
+          undefined,
+          parseLogBasis(logBasis),
+        );
         if (disposed) opened.free();
         else {
           kit = opened;
@@ -245,6 +255,16 @@
       保存しておいた復旧キットを選んでください。新しいウィンドウで、このブラウザを Rime
       の端末として登録します。
     </p>
+    <details>
+      <summary>停止した端末からの照合情報</summary>
+      <label for="kit-log-basis">停止した端末の診断に出る照合情報</label>
+      <textarea
+        id="kit-log-basis"
+        bind:value={logBasis}
+        disabled={busy || kit !== undefined}
+        spellcheck="false"
+        rows="2"></textarea>
+    </details>
     <label for="kit">復旧キットのファイル</label>
     <input
       id="kit"

@@ -33,12 +33,10 @@ export function openSharedSession(
       const api = new ClockedApi(
         clock,
         rt.origin,
+        rt.protocol ?? jobProtocol,
         key,
         gatedFetch(signal, releaseSignal, rt.transport, startRelease),
         rt.requestOrigin ?? rt.origin,
-        undefined,
-        undefined,
-        rt.protocol ?? jobProtocol,
       );
       const { db, wasm } = rt;
       const signerKey = identity.signer.groupKey;

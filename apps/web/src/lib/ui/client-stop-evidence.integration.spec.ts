@@ -81,10 +81,10 @@ function withTransport(
 ): ClientSettings {
   const api = new ApiClient(
     settings.api.origin,
+    settings.api.protocol,
     settings.api.signer,
     async (input, options) => (await hook(input, options)) ?? server.forward(input, options),
     server.address,
-    settings.api.protocol,
   );
   return { ...settings, api };
 }

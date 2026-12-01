@@ -330,7 +330,7 @@ export async function launchSignerFixture(
           protocol === "legacy"
             ? server.signed
             : (device?: Parameters<typeof server.signed>[0], transport?: typeof fetch) =>
-                new ApiClient(server.publicOrigin, device, transport, server.address, 2),
+                new ApiClient(server.publicOrigin, 2, device, transport, server.address),
       },
       wasm,
       push,

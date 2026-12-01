@@ -14,6 +14,9 @@ import { describeError } from "./messages.ts";
 import { syncMembership } from "./membership.ts";
 import { enablePush, startPush, type PushStatus } from "./push.ts";
 import { apiFor, runtime, type Runtime } from "./runtime.ts";
+import { ApiFailure } from "../api/error.ts";
+import { PermissionLogStopped } from "../sync/failure.ts";
+import type { PermissionLogDiagnostic } from "../sync/types.ts";
 import { ignore, sleep } from "./time.ts";
 import { checkSavedDeviceRevocation } from "./self-revocation.ts";
 
@@ -26,6 +29,12 @@ export class AppState {
   phase = $state<Phase>("loading");
   loadingMessage = $state("読み込んでいます…");
   failure = $state("");
+  permissionDiagnostic = $state.raw<PermissionLogDiagnostic>();
+  permissionFailure = $derived(
+    this.permissionDiagnostic === undefined
+      ? ""
+      : describeError(new PermissionLogStopped(this.permissionDiagnostic.reason)),
+  );
   info = $state.raw<ServerInfo>();
   account = $state.raw<Account>();
   list = $state.raw<DeviceList>();
@@ -54,7 +63,10 @@ export class AppState {
       this.rt = rt;
       const info = await apiFor(rt)
         .server()
-        .catch(() => null);
+        .catch((error: unknown) => {
+          if (error instanceof ApiFailure && error.code === "protocol_mismatch") throw error;
+          return null;
+        });
       this.info = info ?? undefined;
       const result = await boot(rt);
       this.boot = result;
@@ -134,10 +146,19 @@ export class AppState {
       ) !== true
     )
       return undefined;
-    const members = await syncMembership(account, roster);
-    if (this.account !== account) return undefined;
-    this.publishedMembers = members;
-    return members;
+    try {
+      const members = await syncMembership(account, roster);
+      if (this.account !== account) return undefined;
+      this.publishedMembers = members;
+      this.permissionDiagnostic = undefined;
+      return members;
+    } catch (error) {
+      if (account.log.diagnostic !== undefined) {
+        await account.log.catchUp();
+        if (this.account === account) this.permissionDiagnostic = account.log.diagnostic();
+      }
+      throw error;
+    }
   }
 
   /** Visiting the roster also resumes publication from the server's live membership. */

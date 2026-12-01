@@ -164,10 +164,10 @@ function jobsUsing(transport: typeof fetch) {
   return new Jobs(
     new ApiClient(
       "https://rime.example",
+      2,
       { publicKey: author, signRequest: () => "test" },
       transport,
       "https://rime.example",
-      2,
     ),
   );
 }

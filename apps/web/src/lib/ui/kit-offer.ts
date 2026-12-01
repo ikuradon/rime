@@ -10,11 +10,12 @@ import {
   observeCurrentPairing,
 } from "../storage/index.ts";
 import type { Account } from "./account-flow.ts";
+import { snapshotOf } from "./client-settings.ts";
 
 /** The kit keeps its pending enrollment when the donor's page or lease ends. */
 // oxlint-disable-next-line eslint/max-lines-per-function -- Finishing uses the rows observed under the original offer lease.
 export async function addKit(
-  { rt, key, accountId, api: client }: Account,
+  { rt, key, accountId, api: client, log }: Account,
   inviteUri: string,
   name: string,
   signal?: AbortSignal,
@@ -29,6 +30,7 @@ export async function addKit(
   const { writer } = lease;
   const api = registrationClient(client, writer);
   try {
+    await snapshotOf(log, true);
     const selected = await observeCurrentPairing(writer, rt.origin, {
       key: key.publicKey,
       account: accountId,

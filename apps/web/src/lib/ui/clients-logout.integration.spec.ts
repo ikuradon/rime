@@ -41,6 +41,7 @@ function withEndTransport(
 ) {
   const api = new ApiClient(
     settings.api.origin,
+    settings.api.protocol,
     settings.api.signer,
     (input, options) => {
       const path = new URL(requestUrl(input)).pathname;
@@ -49,7 +50,6 @@ function withEndTransport(
       return server.forward(input, options);
     },
     server.address,
-    settings.api.protocol,
   );
   return { ...settings, api };
 }

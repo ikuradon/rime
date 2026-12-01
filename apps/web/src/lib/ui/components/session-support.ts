@@ -63,7 +63,7 @@ export async function runRecipient(
     await saveDeviceKey(lease.writer, signer.publicKey, signer.export());
     // As in the D2 flow (device-flow.ts): an aborted request ends without waiting for transport.
     const api = registrationClient(
-      new ApiClient(origin, signer, transport).interruptOnAbort(),
+      new ApiClient(origin, 1, signer, transport).interruptOnAbort(),
       lease.writer,
     );
     const driver = await startRecipientSas({

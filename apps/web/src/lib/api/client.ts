@@ -1,5 +1,5 @@
 // oxlint-disable eslint/max-lines -- Signing, transport, and clock correction share the request lifetime.
-import { API_VERSION, MAX_BODY_BYTES, type ServerInfo } from "@rime/api-types";
+import { MAX_BODY_BYTES, type ServerInfo } from "@rime/api-types";
 import { ApiFailure, isRecord, responseFailure } from "./error.ts";
 
 type Method = "GET" | "POST" | "PUT" | "DELETE";
@@ -62,12 +62,13 @@ export class ApiClient {
 
   constructor(
     readonly origin: string,
+    readonly protocol: 1 | 2,
     readonly signer?: RequestSigner,
     private readonly transport: typeof fetch = globalThis.fetch.bind(globalThis),
     private readonly requestOrigin = origin,
-    readonly protocol: 1 | 2 = API_VERSION,
   ) {
     if (
+      (protocol !== 1 && protocol !== 2) ||
       !canonicalOrigin(origin) ||
       !canonicalOrigin(requestOrigin) ||
       (requestOrigin !== origin &&
@@ -128,10 +129,10 @@ export class ApiClient {
   private copy(): ApiClient {
     const client = new ApiClient(
       this.origin,
+      this.protocol,
       this.signer,
       this.transport,
       this.requestOrigin,
-      this.protocol,
     );
     client.clockOffset = this.clockOffset;
     client.requestGuard = this.requestGuard;
@@ -152,6 +153,12 @@ export class ApiClient {
   async server(): Promise<ServerInfo> {
     const before = Date.now();
     const info = await this.send<ServerInfo>("GET", "/v1/server", new Uint8Array(), false);
+    if (
+      isRecord(info) &&
+      Number.isSafeInteger(info.api_version) &&
+      info.api_version !== this.protocol
+    )
+      throw new ApiFailure("protocol_mismatch");
     if (
       !isRecord(info) ||
       info.api_version !== this.protocol ||

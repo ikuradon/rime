@@ -229,7 +229,7 @@ function fakeApi(replies: (() => Response)[] = []) {
     return Promise.reject(new Error(`unexpected ${url.pathname}`));
   });
   const signer = { publicKey: DEVICE, signRequest: () => "Rime test" };
-  const api = new ApiClient("https://rime.example", signer, transport, "https://rime.example");
+  const api = new ApiClient("https://rime.example", 1, signer, transport, "https://rime.example");
   return { api, starts };
 }
 

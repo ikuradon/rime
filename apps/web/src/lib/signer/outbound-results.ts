@@ -16,6 +16,7 @@ import { closedOutbound } from "../sync/outbound-outcome.ts";
 import { outcomeRetention } from "../sync/shared-state.ts";
 import type { ConversationContext } from "./conversation.ts";
 import { consistentEnvelope, isApiError, Jobs } from "./jobs.ts";
+import { current as currentPermissions } from "./ledger.ts";
 import { sharedOutboundEnabled, parseUri } from "./outbound.ts";
 import { outboundSession, writeSharedOutbound } from "./outbound-shared.ts";
 import { NoReply } from "./request.ts";
@@ -213,6 +214,7 @@ export class SharedOutbound {
         if (status.state !== row.reviewed.state || status.generation !== row.reviewed.generation)
           return { row };
       }
+      await currentPermissions(this.log);
       const job = await this.jobs().outbound(row.body);
       if (!consistentEnvelope(job)) return { row };
       if (row.phase === "reserved" && !row.started) {

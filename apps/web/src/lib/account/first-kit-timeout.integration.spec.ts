@@ -190,8 +190,9 @@ test.skipIf(!available).each(cases.map((scenario, invite) => ({ scenario, invite
   20_000,
 );
 
-async function appendHistory(owner: Account) {
-  // Write from an independent cache so the publishing tab has to catch up.
+async function activateKitAfterHistory(owner: Account) {
+  // Use an independent cache for the writes and the offer preflight. The
+  // publishing tab must still read the history when its membership changes.
   const db = emptyDb();
   await seedDevice(db, owner.key.publicKey, owner.key.export());
   await seedAccount(db, owner.key.publicKey, owner.accountId);
@@ -214,6 +215,7 @@ async function appendHistory(owner: Account) {
         effect: { kind: "block" },
       });
     }
+    return await activateKit({ ...owner, log });
   } finally {
     db.close();
   }
@@ -244,8 +246,7 @@ test.skipIf(!available)(
     const owner = await registerOwner(server, 2);
     const storage = emptyDb();
     try {
-      await appendHistory(owner);
-      const kit = await activateKit(owner);
+      const kit = await activateKitAfterHistory(owner);
       try {
         const { transport, elapsed, pages } = slowHistory();
         const app = new AppState();

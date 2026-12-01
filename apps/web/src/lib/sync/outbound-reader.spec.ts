@@ -51,7 +51,7 @@ function logState(ambiguous = false) {
 }
 
 function jobs(result: JobOutcome | ApiFailure) {
-  const reader = new Jobs(new ApiClient("https://test.invalid", undefined, fetch, undefined, 2));
+  const reader = new Jobs(new ApiClient("https://test.invalid", 2, undefined, fetch));
   const lookup = vi.spyOn(reader, "outcome");
   if (result instanceof ApiFailure) lookup.mockRejectedValue(result);
   else lookup.mockResolvedValue(result);

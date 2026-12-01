@@ -25,6 +25,7 @@ function waiting(expiresAt: number) {
   );
   const api = new ApiClient(
     "https://rime.example",
+    1,
     { publicKey: leaseId, signRequest: () => "test" },
     transport,
   );

@@ -1,4 +1,4 @@
-import type { DeviceList, SyncKeyWraps } from "@rime/api-types";
+import type { DeviceList, SyncHead, SyncKeyWraps } from "@rime/api-types";
 import type { ResharedPair, ReshareSource } from "../account/reshare.ts";
 import {
   checkpointState,
@@ -11,13 +11,17 @@ import { emptyState, provisionalId } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
 import type { RecoveryWasm } from "./wasm.ts";
-import { encodeLogRecord, invariant } from "./wire.ts";
+import { encodeLogRecord, invariant, updateRequired } from "./wire.ts";
 import type { RecoveryCapsule } from "./recovery-capsule.ts";
 
 /** No epoch keys or kit credentials leave this reader. */
-export async function readKitLog(options: Reader, anchor: Uint8Array): Promise<LocalLog> {
+export async function readKitLog(
+  options: Reader,
+  anchor: Uint8Array,
+  requiredHead?: SyncHead,
+): Promise<LocalLog> {
   const row = firstLocalLog(options.wasm, anchor);
-  await readLatest(options, row, 0);
+  await readLatest(options, row, 0, undefined, requiredHead);
   invariant(row.state !== undefined && row.wrap !== undefined && row.epoch > 0);
   const own = await options.api.request<SyncKeyWraps>("GET", "/v1/sync/keys/self");
   invariant(Array.isArray(own.wraps));
@@ -40,8 +44,9 @@ export async function exportRecovery(
   kit: ReshareSource,
   list: DeviceList,
   offers: { user: ResharedPair; signer: ResharedPair },
+  requiredHead?: SyncHead,
 ): Promise<RecoveryCapsule> {
-  const row = await readKitLog(reader, kit.anchor);
+  const row = await readKitLog(reader, kit.anchor, requiredHead);
   invariant(row.state !== undefined);
   const checkpointVersion = writableCheckpointVersion(reader.api.protocol, row);
   const anchor = reader.wasm.TrustAnchor.fromBytes(row.anchor);
@@ -120,12 +125,18 @@ export async function stageRecoveredLog(
 ): Promise<void> {
   invariant(capsule.kitKey === kitKey);
   const { wasm } = options;
-  const row = firstLocalLog(wasm, options.anchor);
+  const store = new LogStore(scope(options));
+  const row = (await store.read()) ?? firstLocalLog(wasm, options.anchor);
+  invariant(options.signerKey !== undefined);
   await readLatest(options, row, 0, capsule.head);
   invariant(row.epoch > 0);
-  restore(capsule, options);
+  if (row.state !== undefined) writableCheckpointVersion(options.api.protocol, row);
+  // Following an epoch without a wrap drops its state but retains already read versions.
+  else if ((row.plaintextVersion ?? 1) > options.api.protocol) throw updateRequired;
+  const state = restore(capsule, options);
+  writableCheckpointVersion(options.api.protocol, { state });
   verifyGrant(options, row, capsule.grant);
-  await new LogStore(scope(options)).stageRecovery(capsule);
+  await store.stageRecovery(capsule);
 }
 
 function verifyGrant({ wasm, key, api, accountId }: Reader, row: LocalLog, bytes: Uint8Array) {
