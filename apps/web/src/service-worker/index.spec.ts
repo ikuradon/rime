@@ -610,6 +610,198 @@ describe("service worker wiring", () => {
   });
 });
 
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const runTarget = `/confirm?account=${accountId}&job=${jobId}&deadline=4102444800`;
+const click = () =>
+  Promise.all(
+    dispatch("notificationclick", {
+      notification: { close: () => {}, data: { url: runTarget } },
+    }),
+  );
+async function rows() {
+  const db = new Connection();
+  try {
+    return await new WorkerDiagnostics(db).read();
+  } finally {
+    db.close();
+  }
+}
+/** A tick from a page that carries a run ID question (the only way the question is asked). */
+function query(nonce: string, url = "https://rime.example/clients", data?: object) {
+  const reply = vi.fn<(message: unknown) => void>();
+  const waits = dispatch("message", {
+    isTrusted: true,
+    data: data ?? { type: "approval.tick", account: accountId, run_query: nonce },
+    source: { url, type: "window", id: "window-1" },
+    ports: [{ postMessage: reply }],
+  });
+  return { reply, waits };
+}
+function failPort(): never {
+  throw new Error("port closed");
+}
+function abortRingWrite(tx: IDBTransaction, key?: IDBValidKey): void {
+  if (key === "events") tx.abort();
+}
+
+describe("SW run ID (R1d-2 diagnostics)", () => {
+  it.each([undefined, "2"])(
+    "push, click and query share one run ID per SW global, and a restart draws a new one (%s)",
+    async (protocol) => {
+      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
+      vi.resetModules();
+      await import("./index.ts");
+      await Promise.all(
+        dispatch(
+          "push",
+          pushEvent({ type: "job", job_id: jobId, account_id: accountId, deadline: 4102444800 }),
+        ),
+      );
+      await click();
+      const first = await rows();
+      const run = first.find((row) => row.event === "push-windows")?.run;
+      expect(run).toMatch(uuid);
+      expect(first.filter((row) => row.event === "click")).toEqual([
+        expect.objectContaining({ run }),
+      ]);
+      expect(first.find((row) => row.event === "click-windows")?.run).toBe(run);
+      const nonce = crypto.randomUUID();
+      const { reply } = query(nonce);
+      expect(reply).toHaveBeenCalledExactlyOnceWith({ type: "rime.worker-run", nonce, run });
+
+      // A new SW global (the browser stopped and started the worker) answers with a new ID.
+      vi.resetModules();
+      await import("./index.ts");
+      await click();
+      const clicks = (await rows()).filter((row) => row.event === "click");
+      expect(clicks).toHaveLength(2);
+      expect(clicks[1]?.run).toMatch(uuid);
+      expect(clicks[1]?.run).not.toBe(run);
+      const again = query(crypto.randomUUID());
+      expect(again.reply).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ run: clicks[1]?.run }),
+      );
+    },
+  );
+
+  // 直し 2（t339-2 の 1）: only a tick that is valid as a tick (with its account) gets an answer.
+  it.each([
+    [undefined, "no account", {}],
+    [undefined, "a malformed account", { account: "not-an-account" }],
+    ["2", "no account", {}],
+    ["2", "a malformed account", { account: "A".repeat(64) }],
+  ] as const)(
+    "(protocol %s) a tick-shaped question with %s gets no answer and starts no work",
+    async (protocol, _label, account) => {
+      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
+      vi.resetModules();
+      await import("./index.ts");
+      const nonce = crypto.randomUUID();
+      const { reply, waits } = query(nonce, undefined, {
+        type: "approval.tick",
+        run_query: nonce,
+        ...account,
+      });
+      expect(reply).not.toHaveBeenCalled();
+      expect(waits).toEqual([]);
+    },
+  );
+
+  it("a failing answer port does not stop the tick", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    openShared.mockClear();
+    const waits = dispatch("message", {
+      isTrusted: true,
+      data: { type: "approval.tick", account: accountId, run_query: crypto.randomUUID() },
+      source: { url: "https://rime.example/", type: "window", id: "window-1" },
+      ports: [{ postMessage: failPort }],
+    });
+    expect(waits.length).toBeGreaterThan(0);
+    await Promise.all(waits);
+    expect(openShared).toHaveBeenCalled();
+  });
+
+  it("a shared tick that carries a question is still handled as the tick", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    openShared.mockClear();
+    const { reply, waits } = query(crypto.randomUUID());
+    expect(reply).toHaveBeenCalledOnce();
+    expect(waits.length).toBeGreaterThan(0);
+    await Promise.all(waits);
+    expect(openShared).toHaveBeenCalled();
+  });
+
+  it("answers only a same-origin window, with only the type, nonce and run ID", () => {
+    const nonce = crypto.randomUUID();
+    expect(query(nonce, "https://other.example/").reply).not.toHaveBeenCalled();
+    expect(query("not-a-uuid").reply).not.toHaveBeenCalled();
+    const reply = vi.fn<(message: unknown) => void>();
+    expect(
+      dispatch("message", {
+        isTrusted: false,
+        data: { type: "approval.tick", account: accountId, run_query: nonce },
+        source: { url: "https://rime.example/", type: "window", id: "window-1" },
+        ports: [{ postMessage: reply }],
+      }),
+    ).toEqual([]);
+    expect(reply).not.toHaveBeenCalled();
+    // A question on its own (not on a tick) gets no answer: a diagnostic never wakes the worker by itself.
+    expect(
+      query(nonce, undefined, { type: "rime.worker-run", nonce }).reply,
+    ).not.toHaveBeenCalled();
+    const answered = query(nonce);
+    // The question adds no work to the tick (this default build ignores the tick itself).
+    expect(answered.waits).toEqual([]);
+    const message = answered.reply.mock.calls[0]?.[0];
+    expect(Object.keys(message as object).toSorted()).toEqual(["nonce", "run", "type"]);
+    expect(JSON.stringify(message)).not.toContain("rime.example");
+    expect(JSON.stringify(message)).not.toContain("service-worker");
+  });
+
+  it("writes the first click row before landing, and lands even when the row cannot be saved", async () => {
+    await click();
+    const saved = await rows();
+    // The handler's first row is the one `click`, with the run ID.
+    expect(saved.find((row) => row.event.startsWith("click"))).toMatchObject({
+      event: "click",
+      run: expect.stringMatching(uuid),
+    });
+    expect(saved.filter((row) => row.event === "click")).toHaveLength(1);
+
+    opened.length = 0;
+    // oxlint-disable-next-line typescript/unbound-method -- Rebound to the intercepted object store.
+    const put = IDBObjectStore.prototype.put;
+    const fail = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      value: unknown,
+      key,
+    ) {
+      const result = put.call(this, value, key);
+      abortRingWrite(this.transaction, key);
+      return result;
+    });
+    try {
+      await click();
+      expect(opened).toEqual([`https://rime.example${runTarget}`]);
+    } finally {
+      fail.mockRestore();
+    }
+    const db = new Connection();
+    try {
+      const diagnostics = new WorkerDiagnostics(db);
+      expect(await diagnostics.readFailures()).toBeGreaterThan(0);
+      // The failed rows are counted, not written: the ring still holds the first click only.
+      expect((await diagnostics.read()).filter((row) => row.event === "click")).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("service worker without a required feature", () => {
   const drops: [string, Record<string, unknown>][] = [
     [

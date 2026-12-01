@@ -39,7 +39,7 @@ import { NotificationMailbox, notificationSettings } from "./notification-mailbo
 import { SharedMailbox, type SharedApprovalRow } from "./shared-mailbox.ts";
 import { Tenure } from "./tenure.ts";
 import { either } from "./transport.ts";
-import type { LocalEvent, WorkerEvent } from "./diagnostics.ts";
+import type { DiagnosticFields, LocalEvent, WorkerEvent } from "./diagnostics.ts";
 
 type JobPush = Extract<PushMessage, { type: "job" }>;
 const NOTIFICATION_LOOKUP_MS = 250;
@@ -106,7 +106,7 @@ interface SharedWorkerOptions {
   diagnostic?(
     event: LocalEvent | WorkerEvent,
     job: string,
-    details?: { attempt?: string; count?: number },
+    details?: Pick<DiagnosticFields, "fence" | "result"> & { attempt?: string; count?: number },
   ): void;
 }
 
@@ -930,6 +930,7 @@ export class SharedWorker {
   ): Promise<void> {
     const { account, device } = session;
     const pending = snapshot === undefined ? undefined : this.pending(snapshot, outcome);
+    let projected: Pick<SharedApprovalRow, "fence" | "phase"> | undefined;
     const changed = await this.mailbox.project(
       account,
       device,
@@ -939,15 +940,24 @@ export class SharedWorker {
       signal,
       session.jobs.api.origin,
       session.writer,
+      (row) => {
+        projected = row;
+      },
     );
     if (changed) {
-      this.options.diagnostic?.(
+      // `pending` の行は、承認待ちを置いたトランザクションの完了の直後に書く（R1d-2 の保存の時刻）。置いた段階と fence を付ける。
+      const event =
         pending === undefined
           ? "pending-cleared"
           : acceptedBy === undefined
             ? "pending"
-            : "choice-accepted",
+            : "choice-accepted";
+      this.options.diagnostic?.(
+        event,
         outcome.job_id,
+        event === "pending" && projected !== undefined
+          ? { fence: projected.fence, result: projected.phase }
+          : undefined,
       );
       signal.throwIfAborted();
       await this.options.changed(account, outcome.job_id, signal);

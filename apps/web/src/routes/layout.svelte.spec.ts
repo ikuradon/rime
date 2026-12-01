@@ -32,13 +32,21 @@ vi.mock("../lib/ui/shared-navigation.ts", () => ({
   ) => {
     fixtures.autoNavigate = navigate;
     banner(2, fixtures.pending);
-    return { stop() {} };
+    return { stop() {}, recheck() {} };
   },
 }));
 vi.mock("$app/navigation", () => ({ afterNavigate: () => {}, goto }));
+const surfaces = vi.hoisted(() => vi.fn<(surface: string, head: unknown) => void>());
+vi.mock("../lib/ui/approval-diagnostics.ts", async (actual) => ({
+  ...(await actual<object>()),
+  reportApprovalSurface: surfaces,
+}));
 vi.mock("$app/paths", () => ({ resolve: (path: string) => path, asset: (path: string) => path }));
 
 import Layout from "./+layout.svelte";
+import { pageDocument } from "../lib/ui/approval-diagnostics.ts";
+import { holdAutoNavigation } from "../lib/ui/sheet/auto-navigation.svelte.ts";
+import { WorkerDiagnostics } from "../lib/worker/diagnostics.ts";
 
 const children = createRawSnippet(() => ({ render: () => "<p>本体の画面</p>" }));
 
@@ -232,6 +240,35 @@ test("an automatic move waits until the notification landing finishes", async ()
   await Promise.resolve();
   fixtures.autoNavigate?.(automatic);
   expect(goto).toHaveBeenLastCalledWith(automatic);
+});
+
+test("R1d-2: the banner reports its surface only while usable, and its link records surface=banner", async () => {
+  const local = vi.spyOn(WorkerDiagnostics.prototype, "local").mockImplementation(() => {});
+  try {
+    fixtures.pending = confirmUrl("a".repeat(64), "b".repeat(64), 2000);
+    renderReady("/");
+    await Promise.resolve();
+    expect(surfaces).toHaveBeenLastCalledWith("banner", { count: 2 });
+    // A sheet over the banner (its hold) makes the banner unusable.
+    const release = holdAutoNavigation();
+    await Promise.resolve();
+    expect(surfaces.mock.lastCall?.[0]).toBe("banner");
+    expect(surfaces.mock.lastCall?.[1]).toBeUndefined();
+    release();
+    await Promise.resolve();
+    expect(surfaces).toHaveBeenLastCalledWith("banner", { count: 2 });
+    screen.getByRole("link", { name: "承認待ち 2 件" }).click();
+    expect(local).toHaveBeenCalledWith("confirmation-route-requested", {
+      source: "banner",
+      surface: "banner",
+      route: "home",
+      doc: pageDocument,
+      job: "b".repeat(64),
+    });
+  } finally {
+    local.mockRestore();
+    surfaces.mockClear();
+  }
 });
 
 test("the confirmation page is a focused screen without the menu", () => {

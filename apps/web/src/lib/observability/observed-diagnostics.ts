@@ -14,8 +14,8 @@ export class ObservedDiagnostics extends WorkerDiagnostics<"worker"> {
     super(db, "worker");
   }
 
-  override record(event: WorkerEvent, attempt: string): void {
-    super.record(event, attempt);
+  override record(event: WorkerEvent, attempt: string, run?: string): void {
+    super.record(event, attempt, run);
     try {
       this.timeline.diagnostic(event, attempt);
     } catch {

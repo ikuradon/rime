@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- one allowlist of event names per writer (SW, page, probe build) and the ring
 import { PUSH_PROBE_VARIANTS, type PushProbeVariant } from "@rime/api-types";
 import { onSuccess, transact, write } from "./db.ts";
 import { connectionState } from "./connection-state.ts";
@@ -54,8 +55,18 @@ const confirmationEvents = [
   "confirmation-refresh-suppressed",
   "confirmation-stage",
 ] as const;
+/** Page rows that time the discovery of an approval and its surface (R1d-2). Written only on a change. */
+const watchEvents = [
+  "approval-watch-started",
+  "approval-page-visibility",
+  "approval-found",
+  "approval-surface-shown",
+  "approval-surface-hidden",
+  "approval-worker-run",
+] as const;
 const localEvents = [
   ...confirmationEvents,
+  ...watchEvents,
   "push-windows",
   "click-windows",
   "notification-issued",
@@ -126,6 +137,7 @@ type ProbeEvent = (typeof probeEvents)[number];
 export type LocalEvent = (typeof localEvents)[number] | ProbeEvent;
 const pageEvents = [
   ...confirmationEvents,
+  ...watchEvents,
   "approval-message-received",
   "approval-message-ignored",
   "approval-broadcast-received",
@@ -187,10 +199,16 @@ export class WorkerDiagnostics<Mode extends "page" | "worker" = "page"> {
     connectionState(db);
   }
 
-  record(event: Mode extends "worker" ? WorkerEvent : never, attempt: string): void {
+  /** `run` is the random ID of the SW global that writes the row (R1d-2). */
+  record(event: Mode extends "worker" ? WorkerEvent : never, attempt: string, run?: string): void {
     if (!events.includes(event) || typeof attempt !== "string" || !diagnosticUuid.test(attempt))
       return;
-    this.enqueue({ at: Date.now(), event, attempt });
+    this.enqueue({
+      at: Date.now(),
+      event,
+      attempt,
+      ...(run !== undefined && diagnosticFields({ run })),
+    });
   }
 
   /** Local only. Never copy arbitrary data, URLs or exception text into the ring. */

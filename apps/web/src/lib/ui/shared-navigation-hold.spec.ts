@@ -6,6 +6,7 @@ import { afterEach, expect, test, vi } from "vite-plus/test";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import { SharedMailbox, type SharedApprovalRow } from "../worker/shared-mailbox.ts";
 import type { Account } from "./account-flow.ts";
+import type { SurfaceHead } from "./approval-diagnostics.ts";
 import { confirmUrl } from "./confirm-contract.ts";
 import { watchSharedApprovals } from "./shared-navigation.ts";
 import {
@@ -79,7 +80,7 @@ function setup() {
     location.pathname = next.pathname;
     location.search = next.search;
   });
-  const banner = vi.fn<(count: number, target: string | undefined) => void>();
+  const banner = vi.fn<(count: number, target: string | undefined, head?: SurfaceHead) => void>();
   const verified = {
     accountId: account,
     key: { publicKey: device },
@@ -124,7 +125,7 @@ test("(a)(c) while a sheet holds, the banner updates without navigating; releasi
   const release = holdAutoNavigation();
   const r = setup();
   await vi.advanceTimersByTimeAsync(0);
-  expect(r.banner).toHaveBeenLastCalledWith(1, url);
+  expect(r.banner).toHaveBeenLastCalledWith(1, url, { count: 1, job, fence: 1 });
   expect(r.navigate).not.toHaveBeenCalled();
   // 外の出来事（push・visibilitychange・時計）が無いまま閉じる確定。
   const calls = r.request.mock.calls.length;
