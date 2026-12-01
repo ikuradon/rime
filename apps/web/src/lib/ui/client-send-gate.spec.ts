@@ -1,4 +1,4 @@
-// oxlint-disable import/max-dependencies -- The fixtures use the real IndexedDB gate and public logout and settings entry points.
+// oxlint-disable import/max-dependencies, eslint/max-lines -- The fixtures exercise the IndexedDB gate and public logout and settings entry points.
 import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import type { LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
@@ -172,10 +172,9 @@ test("旧い印を照合して最初の完了世代を発行する", async () =>
     reason: "pending",
   });
   landed(decision);
-  await expect(recheckClient(b, client, () => Promise.resolve(row))).resolves.toMatchObject({
-    state: { generation: expect.any(String) },
-    settled: ["recorded"],
-  });
+  const result = await recheckClient(b, client, () => Promise.resolve(row));
+  expect(result.settled).toEqual(["recorded"]);
+  expect(typeof result.state?.generation).toBe("string");
   await expect(withClientSection(b, client, (_, begin) => begin(stale))).rejects.toMatchObject({
     reason: "stale",
   });

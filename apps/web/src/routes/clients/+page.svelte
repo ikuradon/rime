@@ -237,15 +237,16 @@
 
   async function readRows(current: ClientSettings): Promise<boolean> {
     const request = ++readSequence;
-    const basis = await clientBasis(current.accountId).catch(() => undefined);
+    const basis = await clientBasis(current.accountId).catch(() => null);
     try {
       if (current.active?.() === false) return false;
       const next = await clientEnv().listClients(current);
       if (disposed || request !== readSequence || current.active?.() === false) return false;
-      listedAt = basis;
+      listedAt = basis ?? undefined;
+      // oxlint-disable-next-line oxc/no-map-spread -- Bind the basis to this displayed row even if a caller reuses a row object.
       rows = next.map((row) => {
         const listed = { ...row };
-        if (basis !== undefined) rowBasis.set(listed, basis);
+        if (basis !== null) rowBasis.set(listed, basis);
         return listed;
       });
       listFailed = false;
@@ -293,6 +294,7 @@
    * 保存した 2 段の縮小の承認し直しは、保存の client と narrowedAt から対象を復元し（M3）、再開の一件ごとの結果を
    * 同じ操作に結び付けて、縮小の様子に反映する。
    */
+  // oxlint-disable-next-line eslint/max-lines-per-function -- The aggregation follows the existing per-copy notices.
   async function continueApprovals(current: ClientSettings): Promise<void> {
     // 保存を読めなくても、メモリの cancel の照合と取り消しへ進む（R5）。保存が分からないあいだ、http・confirm は
     // 進めない（承認の流れが storage_failed で止める）。
@@ -773,15 +775,10 @@
       markNotes.set(client, { text: "この画面で前の操作を処理しています。" });
     else if (status === "unreadable")
       markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
-    else {
-      if (status === "pending" && (shown === undefined || shown.text === ELSEWHERE))
-        markNotes.set(client, { text: ONCE_TEXT.pending, check: true });
-      else if (
-        status === "ready" &&
-        (shown?.text === ELSEWHERE || shown?.text === ONCE_TEXT.pending)
-      )
-        markNotes.delete(client);
-    }
+    else if (status === "pending" && (shown === undefined || shown.text === ELSEWHERE))
+      markNotes.set(client, { text: ONCE_TEXT.pending, check: true });
+    else if (status === "ready" && (shown?.text === ELSEWHERE || shown?.text === ONCE_TEXT.pending))
+      markNotes.delete(client);
   }
 
   /** この文書が読んだ印の写しから、そのアプリの門の文を出し直す（IndexedDB は待たない）。 */
@@ -817,15 +814,11 @@
       );
       const basis = listedAt;
       if (basis !== undefined && result.state !== undefined && result.competition !== undefined) {
-        const targets = new Map(basis.targets);
-        targets.set(client, result.state);
-        const blocked = new Set(basis.blocked);
-        if (result.pending.length === 0) blocked.delete(client);
+        const targets = new Map([...basis.targets, [client, result.state]]);
         listedAt = {
           ...basis,
           targets,
-          blocked,
-          ...(result.competition === undefined ? {} : { competition: result.competition }),
+          competition: result.competition,
         };
         const row = rows.find((entry) => entry.client === client);
         if (row !== undefined) rowBasis.set(row, listedAt);
@@ -858,14 +851,14 @@
     inFlight = { client, seq: (sendSeq += 1) };
     try {
       const after = await resumeClientMark(current, view);
-      if (after !== null) {
+      if (after === null) {
+        busy = false;
+        await recheck(client);
+      } else {
         markNotes.set(client, {
           text: MARK_OUTCOME_TEXT[after.outcome],
           ...(after.kept ? { check: true as const } : {}),
         });
-      } else {
-        busy = false;
-        await recheck(client);
       }
     } catch (cause) {
       if (cause instanceof MarkUnwritable)
