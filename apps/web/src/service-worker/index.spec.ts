@@ -610,6 +610,139 @@ describe("service worker wiring", () => {
   });
 });
 
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const runTarget = `/confirm?account=${accountId}&job=${jobId}&deadline=4102444800`;
+const click = () =>
+  Promise.all(
+    dispatch("notificationclick", {
+      notification: { close: () => {}, data: { url: runTarget } },
+    }),
+  );
+async function rows() {
+  const db = new Connection();
+  try {
+    return await new WorkerDiagnostics(db).read();
+  } finally {
+    db.close();
+  }
+}
+function query(nonce: string, url = "https://rime.example/clients") {
+  const reply = vi.fn<(message: unknown) => void>();
+  const waits = dispatch("message", {
+    isTrusted: true,
+    data: { type: "rime.worker-run", nonce },
+    source: { url, type: "window", id: "window-1" },
+    ports: [{ postMessage: reply }],
+  });
+  return { reply, waits };
+}
+function abortRingWrite(tx: IDBTransaction, key?: IDBValidKey): void {
+  if (key === "events") tx.abort();
+}
+
+describe("SW run ID (R1d-2 diagnostics)", () => {
+  it.each([undefined, "2"])(
+    "push, click and query share one run ID per SW global, and a restart draws a new one (%s)",
+    async (protocol) => {
+      vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
+      vi.resetModules();
+      await import("./index.ts");
+      await Promise.all(
+        dispatch(
+          "push",
+          pushEvent({ type: "job", job_id: jobId, account_id: accountId, deadline: 4102444800 }),
+        ),
+      );
+      await click();
+      const first = await rows();
+      const run = first.find((row) => row.event === "push-windows")?.run;
+      expect(run).toMatch(uuid);
+      expect(first.filter((row) => row.event === "click")).toEqual([
+        expect.objectContaining({ run }),
+      ]);
+      expect(first.find((row) => row.event === "click-windows")?.run).toBe(run);
+      const nonce = crypto.randomUUID();
+      const { reply } = query(nonce);
+      expect(reply).toHaveBeenCalledExactlyOnceWith({ type: "rime.worker-run", nonce, run });
+
+      // A new SW global (the browser stopped and started the worker) answers with a new ID.
+      vi.resetModules();
+      await import("./index.ts");
+      await click();
+      const clicks = (await rows()).filter((row) => row.event === "click");
+      expect(clicks).toHaveLength(2);
+      expect(clicks[1]?.run).toMatch(uuid);
+      expect(clicks[1]?.run).not.toBe(run);
+      const again = query(crypto.randomUUID());
+      expect(again.reply).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ run: clicks[1]?.run }),
+      );
+    },
+  );
+
+  it("answers only a same-origin window, with only the type, nonce and run ID", () => {
+    const nonce = crypto.randomUUID();
+    expect(query(nonce, "https://other.example/").reply).not.toHaveBeenCalled();
+    expect(query("not-a-uuid").reply).not.toHaveBeenCalled();
+    const reply = vi.fn<(message: unknown) => void>();
+    expect(
+      dispatch("message", {
+        isTrusted: false,
+        data: { type: "rime.worker-run", nonce },
+        source: { url: "https://rime.example/", type: "window", id: "window-1" },
+        ports: [{ postMessage: reply }],
+      }),
+    ).toEqual([]);
+    expect(reply).not.toHaveBeenCalled();
+    const answered = query(nonce);
+    // The query neither wakes a job nor holds the worker: it starts no other work.
+    expect(answered.waits).toEqual([]);
+    const message = answered.reply.mock.calls[0]?.[0];
+    expect(Object.keys(message as object).toSorted()).toEqual(["nonce", "run", "type"]);
+    expect(JSON.stringify(message)).not.toContain("rime.example");
+    expect(JSON.stringify(message)).not.toContain("service-worker");
+  });
+
+  it("writes the first click row before landing, and lands even when the row cannot be saved", async () => {
+    await click();
+    const saved = await rows();
+    // The handler's first row is the one `click`, with the run ID.
+    expect(saved.find((row) => row.event.startsWith("click"))).toMatchObject({
+      event: "click",
+      run: expect.stringMatching(uuid),
+    });
+    expect(saved.filter((row) => row.event === "click")).toHaveLength(1);
+
+    opened.length = 0;
+    // oxlint-disable-next-line typescript/unbound-method -- Rebound to the intercepted object store.
+    const put = IDBObjectStore.prototype.put;
+    const fail = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      value: unknown,
+      key,
+    ) {
+      const result = put.call(this, value, key);
+      abortRingWrite(this.transaction, key);
+      return result;
+    });
+    try {
+      await click();
+      expect(opened).toEqual([`https://rime.example${runTarget}`]);
+    } finally {
+      fail.mockRestore();
+    }
+    const db = new Connection();
+    try {
+      const diagnostics = new WorkerDiagnostics(db);
+      expect(await diagnostics.readFailures()).toBeGreaterThan(0);
+      // The failed rows are counted, not written: the ring still holds the first click only.
+      expect((await diagnostics.read()).filter((row) => row.event === "click")).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("service worker without a required feature", () => {
   const drops: [string, Record<string, unknown>][] = [
     [

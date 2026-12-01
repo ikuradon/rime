@@ -3,13 +3,16 @@
  * 自動遷移の通しの試し（docs/ui-sheets.md 6.3 の (a)〜(d)）。本物の見張り（`watchSharedApprovals`）を、ルートと
  * 同じ配線（`watchApprovalsForSheets`）で動かす。承認待ちは決まった一件、照合（outcome）の返事は試験が
  * `globalThis.rimeUiHarness.releaseOutcome()` で返す。`VITE_RIME_UI_HARNESS=1` のビルドだけに入る。
+ * R1d-2 の診断の行（発見・帯・SW の実行の場の ID）も、本物と同じ部品で書く（`e2e/approval-diagnostics.spec.ts`）。
  */
 import type { JobOutcome } from "@rime/api-types";
 import { goto } from "$app/navigation";
 import { resolve } from "$app/paths";
 import { Connection } from "../../lib/storage/connection.ts";
 import type { Account } from "../../lib/ui/account-flow.ts";
+import { startApprovalPageDiagnostics } from "../../lib/ui/approval-diagnostics.ts";
 import { watchApprovalsForSheets } from "../../lib/ui/sheet/approval-watch.ts";
+import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
 import type { SharedApprovalRow } from "../../lib/worker/shared-mailbox.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
@@ -65,6 +68,9 @@ export function startHarnessWatcher(): () => void {
     return Date.now();
   };
   const db = new Connection();
+  // 帯の表示とリンクの行（R1d-2 の診断）。ルートは版 2 のビルドだけで始めるので、試しの見張りが始める。
+  const diagnostics = new WorkerDiagnostics(db);
+  const stopDiagnostics = startApprovalPageDiagnostics(diagnostics);
   const account = {
     accountId,
     key: { publicKey: device },
@@ -83,7 +89,11 @@ export function startHarnessWatcher(): () => void {
   watch.running = true;
   return () => {
     watcher.stop();
-    db.close();
+    stopDiagnostics();
+    // 帯の表示の終わりの行を書き終えてから閉じる。
+    void diagnostics.flush().finally(() => {
+      db.close();
+    });
     watch.running = false;
     watch.requests = 0;
     watch.evaluated = "";

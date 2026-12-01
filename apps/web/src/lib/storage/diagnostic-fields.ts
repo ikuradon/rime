@@ -38,8 +38,26 @@ const results = [
   "submitted",
   "accepted",
   "signature_expired",
+  "replaced",
+  "uncontrolled",
 ] as const;
 const httpClasses = ["2xx", "3xx", "4xx", "5xx", "unknown"] as const;
+/** What made the approval watcher read, or what changed the page's visibility (R1d-2). */
+const triggers = [
+  "start",
+  "timer",
+  "visible",
+  "pageshow",
+  "focus",
+  "resume",
+  "signal",
+  "controllerchange",
+  "release",
+  "load",
+  "visibilitychange",
+] as const;
+const states = ["visible", "hidden"] as const;
+const surfaces = ["banner", "sheet"] as const;
 
 export interface DiagnosticFields {
   source?: (typeof sources)[number];
@@ -50,6 +68,15 @@ export interface DiagnosticFields {
   durationMs?: number;
   controlled?: number;
   uncontrolled?: number;
+  /** Random ID of one Service Worker global (its run), never a URL or script name. */
+  run?: string;
+  /** Random ID of one page document (lives until the document is discarded). */
+  doc?: string;
+  /** The approval fence counter of the job. */
+  fence?: number;
+  trigger?: (typeof triggers)[number];
+  state?: (typeof states)[number];
+  surface?: (typeof surfaces)[number];
 }
 
 function nonNegativeInteger(value: number | undefined): value is number {
@@ -57,8 +84,10 @@ function nonNegativeInteger(value: number | undefined): value is number {
 }
 
 /** Rebuild the stored row from the allowlist, including when called from plain JS. */
+// oxlint-disable-next-line eslint/complexity -- one allowlist check per stored field
 export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
   const { source, route, notice, result, http, durationMs, controlled, uncontrolled } = fields;
+  const { run, doc, fence, trigger, state, surface } = fields;
   return {
     ...(source !== undefined && sources.includes(source) && { source }),
     ...(route !== undefined && routes.includes(route) && { route }),
@@ -68,5 +97,11 @@ export function diagnosticFields(fields: DiagnosticFields): DiagnosticFields {
     ...(nonNegativeInteger(durationMs) && { durationMs }),
     ...(nonNegativeInteger(controlled) && { controlled }),
     ...(nonNegativeInteger(uncontrolled) && { uncontrolled }),
+    ...(typeof run === "string" && diagnosticUuid.test(run) && { run }),
+    ...(typeof doc === "string" && diagnosticUuid.test(doc) && { doc }),
+    ...(nonNegativeInteger(fence) && fence > 0 && { fence }),
+    ...(trigger !== undefined && triggers.includes(trigger) && { trigger }),
+    ...(state !== undefined && states.includes(state) && { state }),
+    ...(surface !== undefined && surfaces.includes(surface) && { surface }),
   };
 }

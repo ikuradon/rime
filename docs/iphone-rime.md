@@ -569,6 +569,52 @@ outcome の到着と通知の再列挙に依存し、コードから見積もる
   `completed` が観測されなければ同じジョブの `resume`・`choice-accepted`・`pending-cleared` と照合する。
   PC の接続表示も UTC を控え、同じ操作の結果か確認する。リングは直近 128 件なので、再現の直後に記録を保存する。
 
+##### R1d-2 の診断（発見と案内の時刻、SW の実行の場）
+
+計画は `docs/r1d2-plan.md`（PR #151）。この節の行は診断 PR で入り、短い周期の読み直しと帯の枠は本体 PR で入る。
+診断 PR だけの版では、発見の契機は今の合図・復帰・シートの閉じ確定・照合の見直しに限られる。
+
+- 各回の前に通知センターを空にし、V6a と本物の承認必須ジョブを別々に一件ずつ送る。まず `/`・`/clients`・接続シートで
+  ボタンや OS 通知を押さずに前面のまま待つ。次に背面とロック（アイコン復帰、詳細付き通知を押して復帰、冷起動）を分ける。
+  V6a は URL と `click` の観測に、本物のジョブは着地の所要時間に使う（V6a は承認待ちを作らないので帯の所要時間は測れない）。
+- リングは直近 128 件なので、各試行の直後に `/diagnostics` で「更新」「コピー」を押して保存する。
+- 行の意味（すべて UTC。行は変化のときだけ書かれ、空の読み直しや同じ件数の描き直しでは増えない）:
+
+| 行                                                                                                 | 読み方                                                                                                                                                                                                                                                                |
+| -------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pending job=… fence=… result=ready run=…`                                                         | SW が承認待ちを共有の箱に置いたトランザクションの完了の直後（commit）。`result=submitted` は判断済みの行の更新。先行する `ask-stored` は保留の記録                                                                                                                    |
+| `push-windows … run=…`                                                                             | その push を処理した SW のグローバルの ID。`controlled`・`uncontrolled` は窓の数                                                                                                                                                                                      |
+| `approval-message-clients`・`approval-message-ok/failed`・`approval-broadcast-ok/failed` の `run=` | 合図の配送をした SW のグローバル                                                                                                                                                                                                                                      |
+| `click … run=…`                                                                                    | `notificationclick` のハンドラの先頭で書く一行（通常・試験とも一行だけ）。これが無ければ SW に click が来ていない                                                                                                                                                     |
+| `approval-page-visibility doc=… trigger=load\|visibilitychange\|pageshow state=…`                  | 文書の最初の状態（`load`、`durationMs` は文書の開始からの ms）、visible/hidden の変化、BFCache からの復帰                                                                                                                                                             |
+| `approval-watch-started doc=… state=…`                                                             | 見張りの起動（アカウントの準備ができた時刻）                                                                                                                                                                                                                          |
+| `approval-found job=… fence=… trigger=…`                                                           | その前面区間で、期限内の `ready` の job・fence を初めて読んだ時刻と契機（`start`・`timer`・`visible`・`pageshow`・`signal`・`controllerchange`・`release`）                                                                                                           |
+| `approval-surface-shown surface=banner\|sheet count=… job=… fence=…`                               | 操作できるバナー・シートの帯が前面で描かれた時刻（件数か先頭が変わったとき、面の切替、前面への復帰）。確かめの窓やシートに覆われている間は出ない                                                                                                                      |
+| `approval-surface-hidden surface=…`                                                                | その面が消えた・覆われた                                                                                                                                                                                                                                              |
+| `confirmation-route-requested source=banner surface=banner\|sheet`                                 | バナー・帯のリンクを押した時刻。ルートの確定は `confirmation-route-committed`、フォームは `confirmation-stage result=ready`                                                                                                                                           |
+| `approval-worker-run doc=… trigger=… run=… result=…`                                               | ページが controller に問い合わせた実行の場の ID。`job=` の付いた行は発見の後の最初の起こし（今は照合の見直しの約 5 秒後の `trigger=timer`、復帰が先なら `visible` など）に相乗りした問い合わせ。`result=timeout`・`replaced`・`uncontrolled` はその回を判定保留にする |
+
+- 所要時間は次の差で出す。欠けた行は「未判定」と書く。
+  commit → 発見（`pending` → `approval-found`）、visible → 発見（`approval-page-visibility state=visible` →
+  `approval-found`。冷起動は `approval-watch-started` までも併記）、発見 → バナー・帯（`approval-surface-shown`）、
+  起点 → ホームの route 確定（`confirmation-route-committed`）、リンク押下 → route 確定 → フォームの `ready`。
+- **OS 通知のタップの時刻**は、`click` の行があればその UTC を使う。無ければ画面の録画の時刻を使い、出どころ（`click`／録画）を
+  欄に書く。タップから visible までは、その時刻と `approval-page-visibility state=visible` の差。
+- 実行の場の ID の読み方:
+
+| 結果                                                                                      | 読み方                                                                    |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `push-windows` と、その後の `approval-worker-run` の `run` が同じで窓が 0                 | 同じ SW のグローバルの push で `matchAll` が空だった                      |
+| push を挟む前後の `approval-worker-run` が同じ `run` で、`push-windows` の `run` だけ違う | その間の push を別の SW のグローバルが処理した証拠。OS のプロセスは未確認 |
+| 前後の `run` が変わるか、比べる行が欠ける                                                 | 再起動・交換・診断の欠けを含むので、その回は判定保留                      |
+
+| 実機の記録欄 | 控える内容                                                                                                                                                                                           |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 試行の条件   | アプリと SW の rev、端末・OS の正確な版、トンネルの種類、起動方法、開始画面とシート・確かめの窓の状態、前面/背面/ロック、通知の種類                                                                  |
+| 照合の欄     | job・fence、`doc`、push・click・配送と controller の答えの `run`、窓の数、合図の受信、先頭の `click` の行、書き込み失敗件数                                                                          |
+| 時刻（UTC）  | OS 通知の到着・タップ（出どころ）、`ask-stored`、`pending`（commit）、visible、見張りの起動、発見とその契機、バナー・帯の初回表示と面、リンクの押下、route の要求・確定と source、フォームの `ready` |
+| 所要時間     | 上の差。結果は 11/30・12/01 と条件をそろえて比べる                                                                                                                                                   |
+
 #### R2 の追加確認
 
 1. 従来の `notificationclick` 経路を使う環境で、ホームから自動で確認へ移るか「承認待ち」のリンクで確認を開く。

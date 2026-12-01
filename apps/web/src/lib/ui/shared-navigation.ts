@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines -- the watcher, its R1d diagnostics and the sheet hold (held/recheck, docs/ui-sheets.md 3.4) share one lifetime
+// oxlint-disable eslint/max-lines, import/max-dependencies -- the watcher, its R1d diagnostics and the sheet hold (held/recheck, docs/ui-sheets.md 3.4) share one lifetime
 import type { JobOutcome } from "@rime/api-types";
 import { Jobs } from "../signer/jobs.ts";
 import { current } from "../signer/ledger.ts";
@@ -10,8 +10,9 @@ import {
   sharedHint,
   type SharedApprovalRow,
 } from "../worker/shared-mailbox.ts";
-import { WorkerDiagnostics } from "../worker/diagnostics.ts";
+import { WorkerDiagnostics, type DiagnosticFields } from "../worker/diagnostics.ts";
 import { measureConfirmationRead, outcomeHttp } from "./confirmation-diagnostics.ts";
+import { pageDocument, queryWorkerRun, type SurfaceHead } from "./approval-diagnostics.ts";
 import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 
@@ -173,17 +174,29 @@ export interface SharedApprovalWatchOptions {
   held?: () => boolean;
   /** The mailbox the check reads. Defaults to the account's; the sheet harness passes a fixed one. */
   mailbox?: Pick<SharedMailbox, "list" | "read">;
+  /** Where the R1d-2 discovery rows go. Defaults to the account's diagnostics ring. */
+  diagnostics?: Pick<WorkerDiagnostics, "local">;
 }
+
+type CheckTrigger = NonNullable<DiagnosticFields["trigger"]>;
+/** The wakes that also ask the controller for its run ID (docs/r1d2-plan.md 4). */
+const runQueryTriggers: ReadonlySet<CheckTrigger> = new Set([
+  "start",
+  "visible",
+  "pageshow",
+  "controllerchange",
+]);
 
 /** Only a visible page with a verified account wakes the worker or offers a confirmation. */
 // oxlint-disable eslint/max-lines-per-function -- listeners, ordering and timer share the lifetime of this page
 export function watchSharedApprovals(
   account: Account,
   navigate: (url: string) => void,
-  updateBanner: (count: number, url: string | undefined) => void,
+  updateBanner: (count: number, url: string | undefined, head?: SurfaceHead) => void,
   {
     held = () => false,
     mailbox = new SharedMailbox(account.rt.db),
+    diagnostics = new WorkerDiagnostics(account.rt.db),
   }: SharedApprovalWatchOptions = {},
 ) {
   const { accountId, key, api } = account;
@@ -193,7 +206,13 @@ export function watchSharedApprovals(
   const opening = new Set<string>();
   let running = false;
   let next = false;
+  let nextTrigger: CheckTrigger | undefined;
   let retry = 5000;
+  // R1d-2: the ready job/fence pairs already found in this foreground interval. A hidden page ends the interval,
+  // and a read that started in an earlier interval does not count as found.
+  let interval = 0;
+  const found = new Set<string>();
+  let runQuery: { trigger: CheckTrigger; job?: string; fence?: number } | undefined;
   const visible = () => !stopped && document.visibilityState === "visible";
   const canNavigate = () =>
     visible() && !held() && !protectedRoutes.has(location.pathname.split("/")[1] ?? "");
@@ -221,17 +240,28 @@ export function watchSharedApprovals(
     }
   }
 
-  async function check(wake: boolean): Promise<void> {
+  // oxlint-disable-next-line eslint/complexity -- the R1d-2 rows share the read and its foreground checks
+  async function check(wake: boolean, trigger: CheckTrigger): Promise<void> {
     clearTimeout(timer);
     if (!visible()) return;
+    if (runQueryTriggers.has(trigger)) runQuery ??= { trigger };
     if (running) {
       next = true;
+      nextTrigger ??= trigger;
       return;
     }
     running = true;
     let pending = false;
+    const readInterval = interval;
     try {
-      if (wake) await wakeApproval({ type: "approval.tick", account: accountId });
+      if (wake) {
+        await wakeApproval({ type: "approval.tick", account: accountId });
+        // The run ID query rides on this wake only: it never starts the worker on its own.
+        if (runQuery !== undefined && visible()) {
+          queryWorkerRun(diagnostics, { ...runQuery, trigger });
+          runQuery = undefined;
+        }
+      }
       const rows = await mailbox.list(accountId, key.publicKey, AbortSignal.timeout(2000));
       const ordered = rows.toSorted(
         (a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job),
@@ -239,6 +269,19 @@ export function watchSharedApprovals(
       const active = ordered.filter((row) => row.deadline > api.now());
       if (!visible()) return;
       const ready = active.filter((row) => row.phase === "ready");
+      if (readInterval === interval)
+        for (const row of ready) {
+          if (found.has(visitKey(row))) continue;
+          found.add(visitKey(row));
+          diagnostics.local("approval-found", {
+            job: row.job,
+            fence: row.fence,
+            trigger,
+            doc: pageDocument,
+          });
+          // Ask on the next wake (the pending recheck or a return) which SW global answers after this push.
+          runQuery ??= { trigger, job: row.job, fence: row.fence };
+        }
       const currentJob = confirmationJob(location);
       const viewed = ready.find((row) => row.job === currentJob);
       if (viewed !== undefined) visited.add(visitKey(viewed));
@@ -246,6 +289,9 @@ export function watchSharedApprovals(
       updateBanner(
         ready.length,
         first === undefined ? undefined : confirmUrl(accountId, first.job, first.deadline),
+        first === undefined
+          ? undefined
+          : { count: ready.length, job: first.job, fence: first.fence },
       );
       const candidate = canNavigate()
         ? ready.find((row) => !visited.has(visitKey(row)))
@@ -279,36 +325,60 @@ export function watchSharedApprovals(
       running = false;
       if (visible() && (next || pending)) {
         const delay = next ? 0 : retry;
+        const following = next ? (nextTrigger ?? "timer") : "timer";
         next = false;
+        nextTrigger = undefined;
         timer = setTimeout(() => {
-          void check(true);
+          void check(true, following);
         }, delay);
       }
     }
   }
 
-  const wake = () => {
-    void check(true);
+  const onVisibility = () => {
+    if (document.visibilityState !== "visible") {
+      interval += 1;
+      found.clear();
+      runQuery = undefined;
+    }
+    void check(true, "visible");
+  };
+  const onPageShow = () => {
+    void check(true, "pageshow");
+  };
+  const onPageHide = () => {
+    interval += 1;
+    found.clear();
+    runQuery = undefined;
+  };
+  const onControllerChange = () => {
+    void check(true, "controllerchange");
   };
   const stopChanges = listenForSharedChanges(account, () => {
-    void check(false);
+    void check(false, "signal");
   });
-  document.addEventListener("visibilitychange", wake);
-  globalThis.addEventListener("pageshow", wake);
-  navigator.serviceWorker?.addEventListener("controllerchange", wake);
+  document.addEventListener("visibilitychange", onVisibility);
+  globalThis.addEventListener("pageshow", onPageShow);
+  globalThis.addEventListener("pagehide", onPageHide);
+  navigator.serviceWorker?.addEventListener("controllerchange", onControllerChange);
   void recordConfirmation(location);
-  wake();
+  diagnostics.local("approval-watch-started", {
+    doc: pageDocument,
+    state: document.visibilityState === "visible" ? "visible" : "hidden",
+  });
+  void check(true, "start");
   function stop(): void {
     stopped = true;
     clearTimeout(timer);
-    document.removeEventListener("visibilitychange", wake);
-    globalThis.removeEventListener("pageshow", wake);
-    navigator.serviceWorker?.removeEventListener("controllerchange", wake);
+    document.removeEventListener("visibilitychange", onVisibility);
+    globalThis.removeEventListener("pageshow", onPageShow);
+    globalThis.removeEventListener("pagehide", onPageHide);
+    navigator.serviceWorker?.removeEventListener("controllerchange", onControllerChange);
     stopChanges();
   }
   /** Run the same check as an external wake once, e.g. right after a sheet settles closing. */
   function recheck(): void {
-    void check(true);
+    void check(true, "release");
   }
   return { stop, recordConfirmation, recheck };
 }

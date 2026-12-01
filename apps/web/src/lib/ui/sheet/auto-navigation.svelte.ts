@@ -7,11 +7,14 @@
  * - 承認待ちの件数とリンクは、ルートの配線（`+layout.svelte`）が見張りから受けて、ここに写す。シートは上の帯に出す。
  * - 通知からの着地（R1c、`navigateLanding`）の最中かを、シートの制御が読む（着地はガードを通さない）。
  */
+import type { SurfaceHead } from "../approval-diagnostics.ts";
 
 export interface PendingApprovals {
   count: number;
   /** 確認ページの問い合わせ（`/confirm?<query>`）。今のバナーと同じもの。 */
   query: string;
+  /** 先頭の承認待ちのジョブと fence（R1d-2 の帯の表示の診断だけに使う）。 */
+  head?: SurfaceHead;
 }
 
 const holders = new Set<symbol>();

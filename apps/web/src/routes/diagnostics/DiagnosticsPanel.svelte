@@ -75,6 +75,13 @@
       ["controlled", row.controlled],
       ["uncontrolled", row.uncontrolled],
       ["lastAt", row.lastAt === undefined ? undefined : new Date(row.lastAt).toISOString()],
+      // R1d-2: 承認待ちの発見と案内、SW の実行の場。
+      ["fence", row.fence],
+      ["trigger", row.trigger],
+      ["state", row.state],
+      ["surface", row.surface],
+      ["doc", row.doc],
+      ["run", row.run],
     ]
       .flatMap(([key, value]) => (value === undefined ? [] : [` ${key}=${value}`]))
       .join("");

@@ -57,12 +57,15 @@ import {
   traceWindows,
 } from "../lib/worker/notification-diagnostics.ts";
 import { updateNotice } from "../lib/worker/notice.ts";
+import { workerRunQuery, workerRunReply } from "../lib/worker/worker-run.ts";
 
 declare const self: ServiceWorkerGlobalScope;
 declare const RIME_NOTIFICATION_PROBE: boolean;
 
 /** 機能がそろっているときだけ呼ぶ（index.ts が検査する）。 */
 export function start(): void {
+  // この SW のグローバル（実行の場）の乱数 ID（R1d-2 の診断）。push・click・配送の行と、ページの問い合わせの答えに付ける。
+  const run = crypto.randomUUID();
   const db = new Connection();
   useWorkerConnection(db);
   // 開発・検証のビルドで実行時の設定が有効なときだけ送る観測。既定のビルドでは何もしない。
@@ -162,13 +165,17 @@ export function start(): void {
           notifier,
           syncClock: syncClock(self.location.origin, clock),
           open: openSharedSession(self.location.origin, clock, sharedStage),
-          changed: approvalDelivery(self.clients, self.location.origin, sharedChannel, diagnostics),
+          changed: approvalDelivery(self.clients, self.location.origin, sharedChannel, {
+            local: (event, details) => {
+              diagnostics.local(event, { ...details, run });
+            },
+          }),
           confirming: (account, job) =>
             hasVisibleConfirmation(self.clients, self.location.origin, account, job),
           report,
           stage: sharedStage,
           diagnostic: (event, job, details) => {
-            diagnostics.local(event, { ...details, job });
+            diagnostics.local(event, { ...details, job, ...(event === "pending" && { run }) });
           },
         })
       : undefined;
@@ -252,6 +259,7 @@ export function start(): void {
           finishDiagnostics(
             traceWindows(self.clients, diagnostics, "push-windows", probe.reservation_id, {
               notice: "probe",
+              run,
             }),
           ),
         );
@@ -300,22 +308,38 @@ export function start(): void {
       finishDiagnostics(
         traceWindows(self.clients, diagnostics, "push-windows", attempt, {
           ...(message?.type === "job" && { job: message.job_id }),
+          run,
         }),
       ),
     );
     event.waitUntil(collect());
   });
 
+  function sameOriginWindow(source: ExtendableMessageEvent["source"]): boolean {
+    return (
+      source !== null &&
+      "url" in source &&
+      source.type === "window" &&
+      new URL(source.url).origin === self.location.origin
+    );
+  }
+
   self.addEventListener("message", (event) => {
     if (!event.isTrusted) return;
     if (event.data === CLEANUP_NOTIFICATIONS)
       event.waitUntil(shared === undefined ? collect() : collectShared());
+    // 実行の場の ID の問い合わせ（R1d-2 の診断）。同じオリジンの窓の MessagePort にだけ、ID だけを返す。
+    const runQuery = workerRunQuery(event.data);
+    if (runQuery !== undefined) {
+      if (sameOriginWindow(event.source))
+        event.ports?.[0]?.postMessage(workerRunReply(runQuery, run));
+      return;
+    }
     if (
       shared === undefined ||
       event.source === null ||
       !("url" in event.source) ||
-      event.source.type !== "window" ||
-      new URL(event.source.url).origin !== self.location.origin
+      !sameOriginWindow(event.source)
     )
       return;
     const attempt = confirmationWakeAttempt(event.data);
@@ -339,46 +363,44 @@ export function start(): void {
   });
 
   self.addEventListener("notificationclick", (event) => {
-    if (RIME_NOTIFICATION_PROBE) {
-      const probe = probeFromTitle(event.notification.title);
-      if (probe !== null) {
-        const trace = probeTrace(diagnostics, probe);
-        trace("click");
-        event.waitUntil(
-          finishDiagnostics(
-            traceWindows(self.clients, diagnostics, "click-windows", probe.reservation_id, {
-              notice: "probe",
-            }),
-          ),
-        );
-        event.waitUntil(
-          finishDiagnostics(
-            notifier.dismiss(event.notification).catch(() => {
-              trace("click-dismiss-failed");
-            }),
-          ),
-        );
-        if (probe.variant !== "v6" && probe.variant !== "v6a" && probe.variant !== "v7") {
-          event.waitUntil(
-            finishDiagnostics(
-              openNotificationTarget(
-                self.clients,
-                self.location.origin,
-                { url: probePath },
-                trace,
-                { localTrace: trace },
-              ).catch(() => {
-                trace("click-failed");
-              }),
-            ),
-          );
-        }
-        return;
-      }
-    }
-    const attempt = crypto.randomUUID();
-    diagnostics.record("click", attempt);
+    // 通常・試験とも、ハンドラの先頭で実行の場の ID 付きの click を一行だけ書き、書き込みを waitUntil で保つ。
+    // 着地（focus・navigate・open）はこの書き込みの成否を待たない（R1d-2 の診断）。
+    const probe = RIME_NOTIFICATION_PROBE ? probeFromTitle(event.notification.title) : null;
+    const attempt = probe?.reservation_id ?? crypto.randomUUID();
+    if (RIME_NOTIFICATION_PROBE && probe !== null)
+      diagnostics.local("click", { attempt, probeVariant: probe.variant, run });
+    else diagnostics.record("click", attempt, run);
     event.waitUntil(diagnostics.flush());
+    if (RIME_NOTIFICATION_PROBE && probe !== null) {
+      const trace = probeTrace(diagnostics, probe);
+      event.waitUntil(
+        finishDiagnostics(
+          traceWindows(self.clients, diagnostics, "click-windows", probe.reservation_id, {
+            notice: "probe",
+            run,
+          }),
+        ),
+      );
+      event.waitUntil(
+        finishDiagnostics(
+          notifier.dismiss(event.notification).catch(() => {
+            trace("click-dismiss-failed");
+          }),
+        ),
+      );
+      if (probe.variant !== "v6" && probe.variant !== "v6a" && probe.variant !== "v7") {
+        event.waitUntil(
+          finishDiagnostics(
+            openNotificationTarget(self.clients, self.location.origin, { url: probePath }, trace, {
+              localTrace: trace,
+            }).catch(() => {
+              trace("click-failed");
+            }),
+          ),
+        );
+      }
+      return;
+    }
     const local = shared !== undefined || RIME_NOTIFICATION_PROBE;
     event.waitUntil(
       notifier.dismiss(event.notification).catch(() => {
@@ -410,7 +432,9 @@ export function start(): void {
     };
     diagnostics.local("notification-tapped", { ...details, attempt: stamp?.attempt ?? attempt });
     event.waitUntil(
-      finishDiagnostics(traceWindows(self.clients, diagnostics, "click-windows", attempt, details)),
+      finishDiagnostics(
+        traceWindows(self.clients, diagnostics, "click-windows", attempt, { ...details, run }),
+      ),
     );
     if (
       nativeTarget === origin + "/" ||

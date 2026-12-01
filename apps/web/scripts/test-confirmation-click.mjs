@@ -240,6 +240,42 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
     },
   ]);
   assert.equal(first.current.find(({ tag }) => tag === scoped)?.fence, 1, JSON.stringify(first));
+  // R1d-2: the push, the committed ready form and its delivery carry the run ID of this SW global.
+  const ring = await evaluate(
+    `new Promise((resolve, reject) => {
+      const open = indexedDB.open("rime");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const request = open.result
+          .transaction("worker_diagnostics", "readonly")
+          .objectStore("worker_diagnostics")
+          .get("events");
+        request.onsuccess = () => { open.result.close(); resolve(request.result ?? []); };
+        request.onerror = () => reject(request.error);
+      };
+    })`,
+    worker,
+  );
+  const ofJob = ring.filter((row) => row.job === job);
+  const run = ofJob.find((row) => row.event === "push-windows")?.run;
+  assert.match(run ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+  const pending = ofJob.find((row) => row.event === "pending");
+  assert.deepEqual(
+    { fence: pending?.fence, result: pending?.result, run: pending?.run },
+    { fence: 1, result: "ready", run },
+    JSON.stringify(ofJob),
+  );
+  const delivery = ofJob.filter((row) => row.event.startsWith("approval-"));
+  assert.ok(delivery.length > 0, JSON.stringify(ofJob));
+  assert.ok(
+    delivery.every((row) => row.run === run),
+    JSON.stringify(delivery),
+  );
+  assert.ok(
+    ofJob.findIndex((row) => row.event === "ask-stored") <
+      ofJob.findIndex((row) => row.event === "pending"),
+    JSON.stringify(ofJob.map(({ event }) => event)),
+  );
   const repeat = await dispatch(job);
   const common = [
     {

@@ -7,6 +7,7 @@
  * - 承認待ちの件数と確認ページの問い合わせを、シートの上の帯に写す（今のバナーと同じ数と URL）。
  */
 import type { Account } from "../account-flow.ts";
+import type { SurfaceHead } from "../approval-diagnostics.ts";
 import { watchSharedApprovals, type SharedApprovalWatchOptions } from "../shared-navigation.ts";
 import {
   autoNavigationHeld,
@@ -17,18 +18,22 @@ import {
 export function watchApprovalsForSheets(
   account: Account,
   navigate: (url: string) => void,
-  updateBanner: (count: number, url: string | undefined) => void,
-  options: Pick<SharedApprovalWatchOptions, "mailbox"> = {},
+  updateBanner: (count: number, url: string | undefined, head?: SurfaceHead) => void,
+  options: Pick<SharedApprovalWatchOptions, "mailbox" | "diagnostics"> = {},
 ): ReturnType<typeof watchSharedApprovals> {
   const watcher = watchSharedApprovals(
     account,
     navigate,
-    (count, url) => {
-      updateBanner(count, url);
+    (count, url, head) => {
+      updateBanner(count, url, head);
       setPendingApprovals(
         url === undefined
           ? undefined
-          : { count, query: new URL(url, location.origin).searchParams.toString() },
+          : {
+              count,
+              query: new URL(url, location.origin).searchParams.toString(),
+              ...(head !== undefined && { head }),
+            },
       );
     },
     { ...options, held: autoNavigationHeld },

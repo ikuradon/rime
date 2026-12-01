@@ -2174,6 +2174,29 @@ test("U4/U5: does not project a pending draft before defer or claim an unchosen 
   expect(r.changed).toHaveBeenCalledOnce();
 });
 
+test("R1d-2: the pending row follows the committed ready form with its fence, before delivery", async () => {
+  const r = await rig();
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  const order: string[] = [];
+  diagnostic.mockImplementation((event) => {
+    order.push(event);
+  });
+  const deliver = vi.fn<ReturnType<typeof approvalDelivery>>(async () => {
+    order.push("delivered");
+    // The form is already committed when the pending row is written.
+    expect(await r.mailbox.read({ account, device, job })).toMatchObject({ phase: "ready" });
+  });
+  await r.make(undefined, deliver, diagnostic).tick(account);
+  expect(diagnostic.mock.calls.filter(([event]) => event === "pending")).toEqual([
+    ["pending", job, { fence: 1, result: "ready" }],
+  ]);
+  expect(order.indexOf("pending")).toBeLessThan(order.indexOf("delivered"));
+  // An unchanged projection writes no second row.
+  await r.make(undefined, deliver, diagnostic).tick(account);
+  expect(diagnostic.mock.calls.filter(([event]) => event === "pending")).toHaveLength(1);
+});
+
 test("U6/U10: after a restarted worker reads the stored decision, it publishes once and resumes", async () => {
   const r = await rig();
   await r.make().tick(account);
