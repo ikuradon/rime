@@ -5,6 +5,7 @@
   // 操作の処理と結果の文はページが持ち、シートが開いている間はシートの中にだけ出す（4.1）。
   import type { DeviceInfo } from "@rime/api-types";
   import type { SheetController } from "../sheet/controller.svelte.ts";
+  import type { SendGateState } from "../send-gate.svelte.ts";
   import { KIND_LABELS, kitGraceEnded, kitGraceMessage, STATE_LABELS } from "../devices.ts";
   import Sheet from "./Sheet.svelte";
 
@@ -16,6 +17,8 @@
     current,
     pending,
     busy,
+    gate,
+    onRecheck,
     error,
     notice,
     onRevoke,
@@ -32,6 +35,9 @@
     /** 権限ログの公開待ちのキット。 */
     pending: boolean;
     busy: boolean;
+    /** 同じ端末への送信の、ブラウザの中の排他の状態（F1）。 */
+    gate: SendGateState;
+    onRecheck: () => void;
     error: string;
     notice: string;
     onRevoke: () => void;
@@ -39,6 +45,7 @@
   } = $props();
 
   const grace = $derived(kitGraceMessage(device, now));
+  const blocked = $derived(gate === "elsewhere" || gate === "checking" || gate === "unchecked");
 
   function when(seconds: number): string {
     return new Date(seconds * 1000).toLocaleString("ja-JP");
@@ -72,14 +79,30 @@
       失効の期限に達しました。もう取り消せません。一覧を更新しています。
     </p>
   {/if}
+  {#if gate === "elsewhere"}
+    <p class="notice" role="status">
+      別の画面でこの端末への操作を送っています。終わるまで待ってください。
+    </p>
+  {:else if gate === "checking"}
+    <p class="notice" role="status">前に送った操作の結果を、一覧で確かめています…</p>
+  {:else if gate === "unchecked"}
+    <p class="warning" role="status">
+      一覧を読めませんでした。前に送った操作の結果は、まだ確かめられていません。
+    </p>
+    <div class="actions">
+      <button type="button" class="secondary" onclick={onRecheck}>もう一度確かめる</button>
+    </div>
+  {/if}
   {#if device.state === "active" || device.state === "revocation_pending"}
     <div class="actions">
       {#if device.state === "revocation_pending" && !kitGraceEnded(device, now)}
-        <button type="button" class="secondary" disabled={busy} onclick={onCancelGrace}>
+        <button type="button" class="secondary" disabled={busy || blocked} onclick={onCancelGrace}>
           失効を取り消す
         </button>
       {/if}
-      <button type="button" class="danger" disabled={busy} onclick={onRevoke}>失効する</button>
+      <button type="button" class="danger" disabled={busy || blocked} onclick={onRevoke}>
+        失効する
+      </button>
     </div>
   {/if}
 </Sheet>

@@ -138,7 +138,7 @@ for (const [label, device] of [
       await revoke.click();
       await window.getByRole("button", { name: "失効する" }).click();
       await expect(window).toHaveCount(0);
-      expect((await devicesLog(page)).revokeCalls).toBe(1);
+      await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBe(1);
       await expect(revoke).toBeDisabled();
       const reason = sheet.getByRole("status").filter({ hasText: SENDING });
       // 背景・「×」・Esc・戻る: 閉じず、確かめの窓も出さず、理由の一行（4.2）。
@@ -154,7 +154,7 @@ for (const [label, device] of [
       await expect(sheet).toBeVisible();
       await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
       await expect(page.getByRole("alertdialog")).toHaveCount(0);
-      expect((await devicesLog(page)).revokeCalls).toBe(1);
+      await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBe(1);
       await page.goBack();
       await expect(page).toHaveURL(new RegExp(`sheet=device&d=${KIT_PREFIX}$`, "u"));
       await expect(page.getByRole("alertdialog")).toHaveCount(0);

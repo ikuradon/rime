@@ -51,7 +51,7 @@ test("送っている間は、別のタブの同じ端末から送れない。�
   const a = await openKit(first);
   const b = await openKit(second);
   await confirmRevoke(first, a);
-  expect((await devicesLog(first)).revokeCalls).toBe(1);
+  await expect.poll(async () => (await devicesLog(first)).revokeCalls).toBe(1);
   await expect(b.getByText(ELSEWHERE)).toBeVisible();
   await expect(b.getByRole("button", { name: "失効する" })).toBeDisabled();
   expect((await devicesLog(second)).revokeCalls).toBe(0);
@@ -90,7 +90,7 @@ test("失効の取り消しも同じ排他（同じ端末の失効と取り消�
 test("送っている間に再読み込みしたら、一覧を照合するまで送れない", async ({ page }) => {
   const sheet = await openKit(page);
   await confirmRevoke(page, sheet);
-  expect((await devicesLog(page)).revokeCalls).toBe(1);
+  await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBe(1);
   // 再読み込みの後の一覧の読み直しを待たせる（送信の成否が分からないまま入り直した）。
   await holdRefresh(page);
   await page.reload();

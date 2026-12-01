@@ -34,6 +34,7 @@
     SAS_HOLD_GUARD,
   } from "../../lib/ui/device-sheets.ts";
   import { isSid } from "../../lib/storage/index.ts";
+  import { createSendGate } from "../../lib/ui/send-gate.svelte.ts";
   import { app, type KitJob } from "../../lib/ui/app.svelte.ts";
   import {
     countKits,
@@ -88,13 +89,46 @@
 
   // ページの寿命は、実際にルートを離れたときに終える（docs/ui-sheets.md 3.2）。取り消せる通知（`beforeNavigate`）
   // では終えない: シートのガードがアプリの中の遷移を取り消しても、照合・QR・復旧キットの処理を止めないため。
-  const pageLifetime = new AbortController();
+  // 実際に離れたとき: 別のルートへ移った（`afterNavigate`）、ルートの部品が外れた（`onDestroy`）、文書を離れた
+  // （`pagehide`。BFCache に入るときも）。BFCache から戻ったら（`pageshow` の `persisted`）、前の試行とその入力を
+  // 捨て、新しい試行には新しい寿命を渡す（再読み込みと同じく最初の段階から。3.3。レビュー t279 の F2）。
+  let pageLifetime = $state.raw(new AbortController());
   afterNavigate(({ to }) => {
     if (to !== null && to.route.id !== "/devices") pageLifetime.abort();
   });
   onDestroy(() => {
     pageLifetime.abort();
   });
+  function left(): void {
+    pageLifetime.abort();
+  }
+  function restored(event: PageTransitionEvent): void {
+    if (event.persisted) restart();
+  }
+  onMount(() => {
+    addEventListener("pagehide", left);
+    addEventListener("pageshow", restored);
+    return () => {
+      removeEventListener("pagehide", left);
+      removeEventListener("pageshow", restored);
+    };
+  });
+
+  /** BFCache から戻った: 前の寿命の試行と入力・文を捨て、新しい寿命で最初の段階から（F2）。 */
+  function restart(): void {
+    pageLifetime.abort();
+    pageLifetime = new AbortController();
+    busy = false;
+    qrJob = undefined;
+    qrStarting = undefined;
+    kitJob = undefined;
+    kitPreparing = false;
+    waitingForKit = false;
+    sasDone = true;
+    messages.add.error = "";
+    messages.add.notice = "";
+    addSheetClosed();
+  }
 
   const list = $derived(app.list);
   const load = $derived(list === undefined ? null : knownShareLoad(list));
@@ -167,13 +201,26 @@
       ? lastShown
       : undefined;
   });
+  // 失効・失効の取り消しの送信を、同じアカウント・同じ端末でブラウザの中で一回にする（F1）。前の送信の成否が分からない
+  // ときは、一覧を読み直すまで送らない。
+  const deviceGate = createSendGate({
+    key: () => {
+      const account = app.account;
+      const target = detail?.device_key;
+      return account === undefined || target === undefined
+        ? undefined
+        : `device:${account.accountId}:${target}`;
+    },
+    reconcile: async () => (await app.refresh()) !== undefined,
+  });
   const addOpen = $derived(sheets.sheet?.kind === "add");
   const deviceOpen = $derived(detail !== undefined);
 
   // 追加のシートを閉じたら、最初の段階に戻す（入力・読み取り・照合の画面）。走っている処理と結果の文は残し、
   // 一覧の上に出す（4.2）。詳細のシートを別の端末で開いたら、前の端末の結果の文を出さない。
   let addShown = false;
-  let deviceShown: string | undefined;
+  // 詳細の結果の文（`messages.device`）が属する端末（F4）。同じ端末を開き直したら保ち、別の端末を開いたら切り替える。
+  let deviceResult = $state<string>();
   $effect(() => {
     const shown = addOpen;
     const device = selected?.device_key;
@@ -182,11 +229,11 @@
       if (current !== undefined) lastShown = current;
       if (addShown && !shown) addSheetClosed();
       addShown = shown;
-      if (device !== undefined && device !== deviceShown) {
+      if (device !== undefined && device !== deviceResult) {
         messages.device.error = "";
         messages.device.notice = "";
+        deviceResult = undefined;
       }
-      deviceShown = device;
     });
   });
 
@@ -250,6 +297,8 @@
 
   async function guarded(action: () => Promise<void>, channel: Channel = "page"): Promise<void> {
     if (busy) return;
+    // BFCache から戻った後は、前の寿命の操作の結果を書かない（F2）。
+    const life = pageLifetime;
     busy = true;
     const target = messages[channel];
     target.error = "";
@@ -261,12 +310,13 @@
     try {
       await action();
     } catch (cause) {
+      if (life !== pageLifetime) return;
       target.error =
         failureCode(cause) === "conflict" && load?.full === true
           ? `既知の検証点が上限（${MAX_KNOWN_SHARES}）に達しているため、端末を追加できません。`
           : describeError(cause);
     } finally {
-      busy = false;
+      if (life === pageLifetime) busy = false;
     }
   }
 
@@ -290,9 +340,8 @@
       qrStarting = starting;
       kitPreparing = kitKey !== null;
       if (starting) messages.add.notice = "追加の準備中です。";
-      const signal = starting
-        ? AbortSignal.any([pageLifetime.signal, starting.signal])
-        : pageLifetime.signal;
+      const life = pageLifetime;
+      const signal = starting ? AbortSignal.any([life.signal, starting.signal]) : life.signal;
       let job: Awaited<ReturnType<typeof addDevice>>;
       try {
         job = await deviceEnv().addDevice(
@@ -303,6 +352,7 @@
           signal,
         );
       } catch (cause) {
+        if (life !== pageLifetime) return;
         messages.add.notice = "";
         if (starting?.signal.aborted === true) {
           invite = "";
@@ -312,9 +362,12 @@
         }
         throw cause;
       } finally {
-        qrStarting = undefined;
-        kitPreparing = false;
+        if (life === pageLifetime) {
+          qrStarting = undefined;
+          kitPreparing = false;
+        }
       }
+      if (life !== pageLifetime) return;
       invite = "";
       name = "";
       if (kitKey === null) {
@@ -392,12 +445,13 @@
   }
 
   async function settleKit(job: KitJob): Promise<void> {
-    if (waitingForKit || pageLifetime.signal.aborted) return;
+    const life = pageLifetime;
+    if (waitingForKit || life.signal.aborted) return;
     waitingForKit = true;
     messages.add.error = "";
     try {
-      const result = await app.settleKit(job, pageLifetime.signal);
-      if (result === "closed" || pageLifetime.signal.aborted) return;
+      const result = await app.settleKit(job, life.signal);
+      if (result === "closed" || life.signal.aborted) return;
       kitJob = undefined;
       if (result === "expired") {
         messages.add.notice = "";
@@ -408,20 +462,22 @@
           "キットの権限ログを公開しました。キットのページで確認を完了してください。";
       }
     } catch (cause) {
+      if (life.signal.aborted) return;
       messages.add.notice = "";
       messages.add.error = `キットの権限ログを公開できませんでした。${describeError(cause)}`;
     } finally {
-      waitingForKit = false;
+      if (life === pageLifetime) waitingForKit = false;
     }
   }
 
   /** 相手が終えて一覧に現れたら後片付けする。 */
   async function settle(job: NonNullable<typeof qrJob>): Promise<void> {
+    const life = pageLifetime;
     /* oxlint-disable eslint/no-await-in-loop */
     try {
-      while (!pageLifetime.signal.aborted) {
+      while (!life.signal.aborted) {
         await sleep(3000);
-        if (qrJob !== job || pageLifetime.signal.aborted) return;
+        if (qrJob !== job || life.signal.aborted) return;
         if ((await job.completed()) && qrJob === job) {
           await job.finish().catch(ignore);
           await app.refreshMembership().catch(ignore);
@@ -430,7 +486,7 @@
         }
       }
     } catch (cause) {
-      if (qrJob !== job || pageLifetime.signal.aborted) return;
+      if (qrJob !== job || life.signal.aborted) return;
       messages.add.notice = "";
       messages.add.error =
         cause instanceof DOMException && cause.name === "AbortError"
@@ -474,16 +530,25 @@
     );
   }
 
-  function sending(action: () => Promise<void>): Promise<void> {
-    if (busy) return Promise.resolve();
+  /**
+   * 失効・失効の取り消しを送る。同じアカウント・同じ端末の送信は、ブラウザの中で一回だけ（`deviceGate`。別のタブ・
+   * 再読み込みの後の文書を含む。レビュー t279 の F1）。結果の文はその端末に結び付ける（F4）。
+   */
+  async function sending(device: DeviceInfo, action: () => Promise<void>): Promise<void> {
+    if (busy || deviceGate.blocked) return;
     deviceSending = true;
-    return guarded(action, "device").finally(() => {
+    deviceResult = device.device_key;
+    try {
+      await guarded(async () => {
+        await deviceGate.send(action);
+      }, "device");
+    } finally {
       deviceSending = false;
-    });
+    }
   }
 
   function revoke(device: DeviceInfo): Promise<void> {
-    return sending(async () => {
+    return sending(device, async () => {
       const account = app.account;
       if (account === undefined) return;
       const result = await deviceEnv().revokeDevice(account.api, device.device_key);
@@ -496,7 +561,7 @@
   }
 
   function cancelGrace(device: DeviceInfo): Promise<void> {
-    return sending(async () => {
+    return sending(device, async () => {
       const account = app.account;
       if (account === undefined) return;
       await deviceEnv().cancelRevocation(account.api, device.device_key);
@@ -531,7 +596,10 @@
     <p class="notice" role="status">{sheets.pageNotice}</p>
   {/if}
 
-  {#if app.phase !== "ready"}
+  {#if app.phase === "loading"}
+    <!-- 起動を待つ間は、登録済みでないとは言わない（3.3。レビュー t279 の F5）。 -->
+    <p role="status">{app.loadingMessage}</p>
+  {:else if app.phase !== "ready"}
     <p class="notice">登録済みの端末でだけ使えます。</p>
   {:else}
     {#if messages.page.error}<p class="error" role="alert">{messages.page.error}</p>{/if}
@@ -694,6 +762,10 @@
     current={list?.current_kit_generation}
     pending={kitPublicationPending(device)}
     {busy}
+    gate={deviceGate.state}
+    onRecheck={() => {
+      deviceGate.recheck();
+    }}
     error={messages.device.error}
     notice={messages.device.notice}
     onRevoke={() => {
