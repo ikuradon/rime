@@ -14,6 +14,7 @@ type ConnectSource = NonNullable<Directives["connect-src"]>[number];
 // The canonical origin above is a CSP host source. SvelteKit models a finite hostname grammar.
 // oxlint-disable-next-line typescript/no-unsafe-type-assertion
 const apiSource = webOrigin as ConnectSource;
+const buildDir = process.env["RIME_KIT_BUILD_DIR"] ?? "build";
 
 export default defineConfig({
   define: {
@@ -26,7 +27,7 @@ export default defineConfig({
     validateJobProtocol(),
     ...(lazyPlugins(() => [
       sveltekit({
-        adapter: adapter(),
+        adapter: adapter({ pages: buildDir, assets: buildDir }),
         csp: {
           mode: "hash",
           directives: {
