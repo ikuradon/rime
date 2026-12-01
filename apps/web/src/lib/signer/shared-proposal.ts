@@ -82,6 +82,8 @@ export function displayFor(
     };
   if (request?.method === "connect") {
     const requestedPermissions = canonicalPermissionClaims(request.requestedPermissions);
+    // The v3 shape is unchanged (it keeps `{ name: null, host: null }`); only the new v2 writer
+    // omits an empty claim (`withClaimedClient`).
     return {
       ...base,
       ...(requestedPermissions === undefined ? {} : { requestedPermissions }),
