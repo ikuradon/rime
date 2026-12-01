@@ -314,6 +314,10 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     ).toBeVisible();
     expect(await held(page)).toBe(1);
     await hook(page, "release");
+    // 復帰した画面の busy とは別に、元の区間の完了後の一覧取得を待つ。
+    await expect
+      .poll(() => callsOf(page, "listClients"))
+      .toBe((before.calls["listClients"] ?? 0) + 2);
     await idle(page);
     const { logoutIds: _ids, ...rest } = delta(before, await clientsLog(page));
     expect({
