@@ -264,6 +264,17 @@ Luca の判断とする。初回を追加で許容する旧形式や既知 C の
 | ログの異常と正常な再試行            | 正常な B 再共有・失効・A の移管と、通常追記・checkpoint・cache・カプセルの真正な署名付き誤 B を別々に試す。仮記録が後で確定／取消される場合も先に拒否。既存の v4 読取り試験で B 付き状態の拒否を維持。未知形式、書込み上限、改変、古い head、欠落、作者の後日の失効、復元中の再起動を検査。更新または正しい部品で同じ鎖に追いついた場合だけ再開し、常に head、失効、消費と元のキットを保つ（5.8.1）                                                      |
 | 設定の再開・復元                    | 3a で未送信 `http` の追随不能時は送信も確定・取消もせず、元の操作を保持。応答が不明なら既存 `op_id` と R1 の証拠で照合。L78 の二タブ・古い写しと L79 (A) の known 行と block の試験を 3a で必須、4 の無設定の組でも必須。既存セーフモードとログ隔離を確認。期待 head、結果照会、段階別受付と独立した B の記録の試験は API 3 の段階（5.8.1）                                                                                                              |
 
+3b の Chromium の切替試験では、同じ revision の明示 API 1 の製品から API 2 に更新する。歴史的な配布物の更新と旧キットの
+開封は C6 の 1 で確認し、v1/v2 の形式の読取りは `shared-format.spec.ts` と既存のログの結合試験で補う。
+Chromium で API 告知を取り直さない稼働中の旧 SW と版をまたぐ失効照会の組み合わせは未実施。版の拒否はサーバの
+`protocol_mismatches_reject_all_gated_api_families` と `protocol_two_worker_cannot_publish_staged_epoch_after_rollback_to_legacy`、
+失効照会の認証は既存のサーバ試験で確かめる。API 2 を先行配布した旧読み手の停止は
+`client-metadata-reader.integration.spec.ts` の読取り・再開と、§1 の配布前確認で補う。
+
+初回追記・世代公開の中断と片側 DB の復元は、サーバ結合試験の束縛 intent・確定応答・nonce 消費の検証で補う。
+Chromium でのキットのログ欠落と再試行に加えて、署名付きの誤った B や破損したログは
+`approval-signer.integration.spec.ts`、`recovery-validation.integration.spec.ts`、`verification.integration.spec.ts` で検査する。
+
 ### 6.3 C6 のオーナー実機
 
 `docs/ios-probe.md:171–203` の観測方法を製品の確認手順に合わせて更新する。新しい一式と旧保存を持つ iPhone を用意し、

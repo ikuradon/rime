@@ -17,8 +17,8 @@ export async function device(browser, server) {
 
 function installPushStub(subscriptionAddress) {
   if (!("PushManager" in globalThis)) return;
-  // Chromium's isolated contexts can deny permission on the ephemeral local
-  // certificate. This fixture substitutes the browser side of the Push service.
+  // Substitute browser permission and subscription for the external Push
+  // service. The product still registers this subscription with the real API.
   Object.defineProperty(Notification, "permission", { get: () => "granted" });
   let subscription = null;
   Object.defineProperties(PushManager.prototype, {

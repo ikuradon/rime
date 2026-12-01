@@ -1,4 +1,5 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP and SQLite values. */
+import { setTimeout as delay } from "node:timers/promises";
 import { expect } from "@playwright/test";
 import { requestSignature, stage, test, twoDevices, verifySignature } from "./flow.mjs";
 import { kitOrigin, webOrigin } from "./server.mjs";
@@ -38,6 +39,9 @@ test("register, pair, sign, revoke and recover from the original kit", async ({ 
     const { request, job } = await requestSignature(server, client, "C3 revoked device");
     await second.deliver(job);
     await expect.poll(() => server.revokedChecks() > denied).toBe(true);
+    // Allow the worker to finish processing the Push and any Relay reply to arrive.
+    await delay(1_000);
+    expect(server.latest(client.key).state).toBe("queued");
     expect(server.latest(client.key).fence).toBe(0);
     expect(client.count(request.id)).toBe(0);
   });
