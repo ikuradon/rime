@@ -113,7 +113,8 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
   アカウント・世代・送り主のラベルでは開かない。
 - **記録**（`seal_record` / `open_record`）: 暗号化の鍵は世代の鍵から記録の位置で導く
   （`HKDF-expand(enc, "rime/sync/v1/record" ‖ アカウント ‖ 世代 ‖ seq ‖ 作者)`）。同じ暗号文を別の位置に置き直すと
-  開かない。ヘッダの署名は端末鍵で `header_digest`（`rime/sync/v1/header`、署名以外の全欄）に BIP-340。鎖は
+  開かない。端末鍵は `header_digest` に BIP-340 で署名する。印無しヘッダは `rime/sync/v1/header` で従来の欄を取り、
+  印付きヘッダは `rime/sync/v2/header` で同じ欄の末尾に `rules_id` の 32 バイトを加える。鎖は
   `header_hash`（`rime/sync/v1/header-hash`、digest と署名）で、`prev_hash` と `SyncHead::hash` はこの値。
   `ciphertext_hash` は暗号文のバイト列の SHA-256（`server::ciphertext_hash`）。サーバは `server::verify_header` と
   `server::header_hash` を使う（同じ定義を端末とサーバが共有する）。
@@ -195,6 +196,9 @@ JS/WASM（rime-core）の暗号だけで動き、WebCrypto を使わない（4.4
       `pair_id`）。`RecoveryGrant` はアカウント・次の世代・base（起点の head）・K・証拠に K の端末鍵で署名したもの
       （タグ `rime/sync/v1/recovery-grant`）。K は自分の組がソースでない証拠、別アカウント、A/B の取り違え、別の新端末、
       同じ登録の重複、自分や他の recoverer への付与を拒否する。
+      チェックポイントの公開部では `wraps_root` の直後の 1 バイトで、grant 無し（0）、通常の grant（1）、
+      [ログ復旧版の grant](i6-log-repair.md)（2）を区別する。印 2 の grant は通常の署名対象に復旧の範囲と規則などを加え、
+      `rime/sync/v1/log-repair-grant` で署名する。
     - **作者の規則（一か所）**: 書く側・読む側（`TrustAnchor::open`・`TrustAnchor::follow`）・サーバの公開の確認
       （`TrustAnchor::check_publish`）は、同じ一つの関数（`sync.rs` の `authorize_author`）で作者を判定する。条件の一覧は
       `RecoveryGrant` の doc にだけ書き、ここに写す:

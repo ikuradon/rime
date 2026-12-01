@@ -102,6 +102,9 @@ impl Api {
       origin,
       info: ServerInfo {
         api_version,
+        rules_id: Some(rime_core::sync::current_sync_rules())
+          .filter(|rule| rule.api_protocol == api_version)
+          .map(|rule| rule.rules_id.clone()),
         server_version: env!("CARGO_PKG_VERSION").into(),
         registration,
         vapid_public_key: vapid,

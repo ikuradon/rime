@@ -1,5 +1,12 @@
 // oxlint-disable eslint/max-lines -- public chain, record, and checkpoint verification share the same reader
-import type { EpochPart, SyncEntry, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
+import {
+  knownSyncRules,
+  type EpochPart,
+  type SyncEntry,
+  type SyncHead,
+  type SyncKeyWraps,
+  type SyncRecords,
+} from "@rime/api-types";
 import type { DeviceKey } from "../account/wasm.ts";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { readCheckpoint, verifyPolicySigner } from "./checkpoint.ts";
@@ -107,6 +114,9 @@ async function readEntry(reader: Reader, row: LocalLog, entry: SyncEntry): Promi
       readRecord(reader, row, entry.record);
       return;
     case "checkpoint":
+      invariant(
+        entry.header.rules_id === undefined || knownSyncRules(entry.header.rules_id) !== undefined,
+      );
       await readEpoch(reader, row, entry);
       return;
     default:
@@ -125,7 +135,8 @@ function readRecord(
     header.account_id === accountId &&
       u64(header.epoch) &&
       u64(header.seq) &&
-      u64(header.created_at),
+      u64(header.created_at) &&
+      (header.rules_id === undefined || knownSyncRules(header.rules_id) !== undefined),
   );
   if (row.epoch !== -1) invariant(header.epoch === row.epoch);
   const anchor = wasm.TrustAnchor.fromBytes(row.anchor);

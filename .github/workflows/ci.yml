@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       # Installs the tools from mise.toml. The sccache wrapper is disabled
       # in GitHub Actions because rust-cache restores Cargo artifacts below.
@@ -36,6 +38,13 @@ jobs:
 
       - name: Install JS dependencies
         run: just install
+
+      - name: Verify sync rules manifest
+        env:
+          SYNC_RULES_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          node --test packages/api-types/test/check-sync-rules.test.mts
+          node packages/api-types/test/check-sync-rules.mts "$SYNC_RULES_BASE" HEAD
 
       - name: Check (fmt, lint, type check, tests)
         run: just check

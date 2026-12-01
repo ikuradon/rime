@@ -4,13 +4,13 @@ import type { DeviceServer } from "../account/integration-support.ts";
 import type { AccountWasm, DeviceKey } from "../account/wasm.ts";
 import { opId } from "../api/index.ts";
 import type { LogRecord, PermissionSnapshot } from "./types.ts";
-import type { EpochKeys, RecoveryWasm } from "./wasm.ts";
+import type { EpochKeys, LogRepairWasm } from "./wasm.ts";
 import { recordTags } from "./state.ts";
 import { encode } from "./wire.ts";
 
 const wasmPackage = new URL("../../../../../crates/rime-wasm/pkg/", import.meta.url);
 
-type TestWasm = RecoveryWasm &
+type TestWasm = LogRepairWasm &
   AccountWasm & {
     initSync(input: { module: Uint8Array }): void;
     wrapKeys(author: DeviceKey, recipient: string, keys: EpochKeys): SyncKeyWrap;

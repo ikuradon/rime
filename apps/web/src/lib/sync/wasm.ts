@@ -6,6 +6,7 @@ import type {
   SyncKeyWrap,
   SyncRecord,
   SyncRecordHeader,
+  SyncRules,
 } from "@rime/api-types";
 import type { DeviceKey, DeviceShare } from "../account/wasm.ts";
 
@@ -59,6 +60,7 @@ interface RotationDraft {
   candidate: string;
   created_at: number;
   carried_tags: string[];
+  rules_id?: string;
 }
 
 export interface SyncWasm {
@@ -78,7 +80,7 @@ export interface SyncWasm {
   sealRecord(
     key: DeviceKey,
     keys: EpochKeys,
-    draft: { after: SyncHead; created_at: number; unique_tags: string[] },
+    draft: { after: SyncHead; created_at: number; unique_tags: string[]; rules_id?: string },
     plaintext: Uint8Array,
   ): SyncRecord;
   /** Consumes the keys, provisionals and optional grant. */
@@ -103,6 +105,83 @@ export interface RecoveryWasm extends SyncWasm {
     userPair: string,
     signerPair: string,
   ): Handle & { toBytes(): Uint8Array };
+}
+
+export interface RepairBoundary {
+  failed: SyncHead;
+  head: SyncHead;
+  registration_version: number;
+}
+
+interface RepairEnrollment {
+  account_id: string;
+  enrollment_id: string;
+  purpose: "user" | "signer";
+  initiator: string;
+  recipient: string;
+  head: SyncHead;
+  member_version: number;
+}
+
+export interface RepairRangeInput {
+  boundary: RepairBoundary;
+  entries: ({ kind: "record"; record: SyncRecord } | ({ kind: "checkpoint" } & Checkpoint))[];
+  registrations: RepairEnrollment[];
+}
+
+export interface RepairRound {
+  store: string;
+  repair_id: string;
+  generation: number;
+}
+
+interface RepairGrantInput {
+  round: RepairRound;
+  user_pair: string;
+  signer_pair: string;
+  member_version: number;
+  browsers: string[];
+  kits: string[];
+  eligible: string[];
+  expired: string[];
+}
+
+interface VerifiedRepairRange extends Handle {
+  readonly rules: SyncRules;
+  readonly previous: SyncHead;
+  readonly failed: SyncHead;
+  readonly head: SyncHead;
+  readonly authors: string[];
+  readonly descendants: string[];
+  checkGrant(grant: Handle): void;
+  follow(checkpoint: Checkpoint, round: RepairRound): TrustAnchor;
+  open(device: DeviceKey, checkpoint: Checkpoint, round: RepairRound): OpenedCheckpoint;
+}
+
+/** Explicit repair operations. Normal read and write paths still use SyncWasm. */
+export interface LogRepairWasm extends RecoveryWasm {
+  currentSyncRules(): SyncRules;
+  checkRepairRange(previous: TrustAnchor, input: RepairRangeInput): VerifiedRepairRange;
+  grantLogRepair(
+    kit: DeviceKey,
+    range: VerifiedRepairRange,
+    user: DeviceShare,
+    signer: DeviceShare,
+    userContext: Uint8Array,
+    signerContext: Uint8Array,
+    input: RepairGrantInput,
+    salt: Uint8Array,
+    state: Uint8Array,
+  ): Handle & { toBytes(): Uint8Array };
+  /** Consumes the keys and grant. The salt comes from the encrypted capsule. */
+  sealRepairCheckpoint(
+    key: DeviceKey,
+    keys: EpochKeys,
+    draft: RotationDraft,
+    state: Uint8Array,
+    grant: Handle,
+    salt: Uint8Array,
+  ): ReturnType<SyncWasm["sealCheckpoint"]>;
 }
 
 export type { EpochKeys, OpenedCheckpoint, Provisional, TrustAnchor };

@@ -79,6 +79,7 @@ fn header() -> SyncRecordHeader {
     epoch: u64::MAX,
     unique_tags: vec![],
     ciphertext_hash: h32(0xff),
+    rules_id: None,
     sig: Hex64::from_bytes(&[0xff; 64]),
   }
 }
@@ -196,6 +197,7 @@ fn read_back() -> (SyncRecords, SyncRecordHeader, CheckpointInfo) {
     epoch: 3,
     unique_tags: vec![],
     ciphertext_hash: Hex::from_bytes(&parts_root(&digests)),
+    rules_id: None,
     sig: Hex64::from_bytes(&[0x77; 64]),
   };
   let info = CheckpointInfo {

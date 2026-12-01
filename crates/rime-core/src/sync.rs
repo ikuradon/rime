@@ -68,6 +68,14 @@ use crate::reshare::EnrollmentContext;
 use crate::share::{KeyPurpose, PairId, PublicKey};
 use crate::wire::{ENROLLMENT_CONTEXT_LEN, HEADER_LEN, Kind, Reader, Wire as _, Writer};
 
+mod repair;
+mod rules;
+pub use repair::{
+  RepairBoundary, RepairCheckpoint, RepairEnrollment, RepairEntry, RepairGrantDraft, RepairRound,
+  VerifiedRepairRange, check_repair_range, grant_log_repair,
+};
+pub use rules::{SyncRules, current_sync_rules, known_sync_rules};
+
 /// Most plaintext bytes of one record. Its base64 stays well under the
 /// API's body limit.
 pub const MAX_RECORD_PLAINTEXT: usize = 32 * 1024;
@@ -176,7 +184,8 @@ pub const MAX_RECOVERERS: usize = 16;
 const PUBLISHERS_MAX_LEN: usize = 2 + 32 * MAX_PUBLISHERS;
 const RECOVERERS_MAX_LEN: usize = 2 + 32 * MAX_RECOVERERS;
 const GRANT_BODY_LEN: usize = 32 + EVIDENCE_LEN + 64;
-const PUBLIC_MAX_LEN: usize = PUBLISHERS_MAX_LEN + RECOVERERS_MAX_LEN + 32 + 1 + GRANT_BODY_LEN;
+const GRANT_MAX_LEN: usize = GRANT_BODY_LEN + repair::REPAIR_GRANT_MAX_LEN;
+const PUBLIC_MAX_LEN: usize = PUBLISHERS_MAX_LEN + RECOVERERS_MAX_LEN + 32 + 1 + GRANT_MAX_LEN;
 
 /// Sorted, unique, between `min` and `max` keys.
 fn normalized_keys(keys: &[PublicKey], min: usize, max: usize) -> Result<Vec<PublicKey>> {
@@ -335,6 +344,7 @@ pub struct RecoveryGrant {
   grantor: PublicKey,
   evidence: RecoveryEvidence,
   sig: [u8; 64],
+  repair: Option<Box<repair::RepairGrant>>,
 }
 
 impl std::fmt::Debug for RecoveryGrant {
@@ -387,7 +397,17 @@ pub fn grant_recovery<R: RngCore + CryptoRng>(
   evidence: &RecoveryEvidence,
   rng: &mut R,
 ) -> Result<RecoveryGrant> {
-  let grantor = kit.public_key();
+  let mut grant = prepare_grant(kit.public_key(), anchor, own_pairs, evidence)?;
+  grant.sig = kit.sign_digest(&DeviceKeyMessage::recovery_grant(grant.digest()?), rng)?;
+  Ok(grant)
+}
+
+fn prepare_grant(
+  grantor: PublicKey,
+  anchor: &TrustAnchor,
+  own_pairs: (PairId, PairId),
+  evidence: &RecoveryEvidence,
+) -> Result<RecoveryGrant> {
   if !anchor.authority.recoverers.contains(&grantor) {
     return Err(Error::Sync("only a recoverer of the anchor grants"));
   }
@@ -403,15 +423,14 @@ pub fn grant_recovery<R: RngCore + CryptoRng>(
     .epoch
     .checked_add(1)
     .ok_or(Error::Sync("epoch overflow"))?;
-  let digest = grant_digest(&anchor.account, epoch, &anchor.head, grantor, evidence)?;
-  let sig = kit.sign_digest(&DeviceKeyMessage::recovery_grant(digest), rng)?;
   Ok(RecoveryGrant {
     account: anchor.account,
     epoch,
     base: anchor.head.clone(),
     grantor,
     evidence: evidence.clone(),
-    sig,
+    sig: [0; 64],
+    repair: None,
   })
 }
 
@@ -438,6 +457,7 @@ pub(crate) fn grant_unchecked_for_tests<R: RngCore + CryptoRng>(
     grantor,
     evidence: evidence.clone(),
     sig,
+    repair: None,
   }
 }
 
@@ -660,10 +680,33 @@ impl RecoveryGrant {
     w.bytes(&self.grantor.to_bytes());
     self.evidence.write(w)?;
     w.bytes(&self.sig);
+    if let Some(repair) = &self.repair {
+      repair.write(w)?;
+    }
     Ok(())
   }
 
-  fn check_signature(&self) -> Result<()> {
+  fn read_body(
+    r: &mut Reader<'_>,
+    account: [u8; 32],
+    epoch: u64,
+    base: SyncHead,
+    has_repair: bool,
+  ) -> Result<Self> {
+    Ok(Self {
+      account,
+      epoch,
+      base,
+      grantor: r.public_key()?,
+      evidence: RecoveryEvidence::read(r)?,
+      sig: r.array()?,
+      repair: has_repair
+        .then(|| repair::RepairGrant::read(r).map(Box::new))
+        .transpose()?,
+    })
+  }
+
+  fn digest(&self) -> Result<[u8; 32]> {
     let digest = grant_digest(
       &self.account,
       self.epoch,
@@ -671,14 +714,29 @@ impl RecoveryGrant {
       self.grantor,
       &self.evidence,
     )?;
-    device_key::verify_digest(self.grantor, &digest, &self.sig)
+    let Some(repair) = &self.repair else {
+      return Ok(digest);
+    };
+    let mut w = Writer::new(
+      Kind::RecoveryGrant,
+      HEADER_LEN + repair::REPAIR_GRANT_MAX_LEN,
+    );
+    repair.write(&mut w)?;
+    Ok(point::tagged_hash(
+      "rime/sync/v1/log-repair-grant",
+      &[&digest, &w.finish()],
+    ))
+  }
+
+  fn check_signature(&self) -> Result<()> {
+    device_key::verify_digest(self.grantor, &self.digest()?, &self.sig)
       .map_err(|_| Error::Sync("recovery grant signature"))
   }
 }
 
 impl crate::wire::Wire for RecoveryGrant {
   const KIND: Kind = Kind::RecoveryGrant;
-  const MAX_LEN: usize = HEADER_LEN + 32 + 8 + 8 + 32 + GRANT_BODY_LEN;
+  const MAX_LEN: usize = HEADER_LEN + 32 + 8 + 8 + 32 + GRANT_MAX_LEN;
 
   fn write(&self, w: &mut Writer) -> Result<()> {
     w.bytes(&self.account);
@@ -693,17 +751,17 @@ impl crate::wire::Wire for RecoveryGrant {
     let epoch = r.u64()?;
     let seq = r.u64()?;
     let hash: [u8; 32] = r.array()?;
-    Ok(Self {
+    let has_repair = r.remaining() > GRANT_BODY_LEN;
+    Self::read_body(
+      r,
       account,
       epoch,
-      base: SyncHead {
+      SyncHead {
         seq,
         hash: Hex32::from_bytes(&hash),
       },
-      grantor: r.public_key()?,
-      evidence: RecoveryEvidence::read(r)?,
-      sig: r.array()?,
-    })
+      has_repair,
+    )
   }
 }
 
@@ -925,26 +983,29 @@ pub fn open_wrap(own: &DeviceKey, account: &[u8; 32], wrap: &SyncKeyWrap) -> Res
   })
 }
 
-/// The digest an author signs: `rime/sync/v1/header` over account, seq,
-/// previous hash, author, time, epoch, the tag count and tags, and the
-/// ciphertext hash (every field but the signature).
+/// The digest an author signs. Marked headers use their own signing domain
+/// and append the rule ID to the original fixed layout.
 pub fn header_digest(h: &SyncRecordHeader) -> [u8; 32] {
   let count = u32::try_from(h.unique_tags.len()).unwrap_or(u32::MAX);
   let tags: Vec<u8> = h.unique_tags.iter().flat_map(Hex32::to_bytes).collect();
-  point::tagged_hash(
-    "rime/sync/v1/header",
-    &[
-      &h.account_id.to_bytes(),
-      &h.seq.to_be_bytes(),
-      &h.prev_hash.to_bytes(),
-      &h.author_key.to_bytes(),
-      &h.created_at.to_be_bytes(),
-      &h.epoch.to_be_bytes(),
-      &count.to_be_bytes(),
-      &tags,
-      &h.ciphertext_hash.to_bytes(),
-    ],
-  )
+  let fields: [&[u8]; 9] = [
+    &h.account_id.to_bytes(),
+    &h.seq.to_be_bytes(),
+    &h.prev_hash.to_bytes(),
+    &h.author_key.to_bytes(),
+    &h.created_at.to_be_bytes(),
+    &h.epoch.to_be_bytes(),
+    &count.to_be_bytes(),
+    &tags,
+    &h.ciphertext_hash.to_bytes(),
+  ];
+  if let Some(id) = &h.rules_id {
+    let id = id.to_bytes();
+    let marked: Vec<_> = fields.into_iter().chain([id.as_slice()]).collect();
+    point::tagged_hash("rime/sync/v2/header", &marked)
+  } else {
+    point::tagged_hash("rime/sync/v1/header", &fields)
+  }
 }
 
 /// The header's hash in the chain (`prev_hash` of the next record, and
@@ -977,6 +1038,13 @@ pub fn verify_header(h: &SyncRecordHeader) -> Result<()> {
   // The writer's bound, before the digest copies the tags.
   if h.unique_tags.len() > MAX_RECORD_TAGS {
     return Err(Error::Sync("too many tags"));
+  }
+  if h
+    .rules_id
+    .as_ref()
+    .is_some_and(|id| known_sync_rules(id).is_none())
+  {
+    return Err(Error::Sync("unknown sync rules"));
   }
   device_key::verify_digest(
     public_key(&h.author_key)?,
@@ -1043,6 +1111,36 @@ pub fn seal_record<R: RngCore + CryptoRng>(
   draft: &RecordDraft<'_>,
   rng: &mut R,
 ) -> Result<SyncRecord> {
+  seal_record_with_mark(author, keys, draft, None, rng)
+}
+
+/// Encrypts and signs a record with the current release's rule ID.
+///
+/// # Errors
+///
+/// As in [`seal_record`].
+pub fn seal_marked_record<R: RngCore + CryptoRng>(
+  author: &DeviceKey,
+  keys: &EpochKeys,
+  draft: &RecordDraft<'_>,
+  rng: &mut R,
+) -> Result<SyncRecord> {
+  seal_record_with_mark(
+    author,
+    keys,
+    draft,
+    Some(current_sync_rules().rules_id.clone()),
+    rng,
+  )
+}
+
+fn seal_record_with_mark<R: RngCore + CryptoRng>(
+  author: &DeviceKey,
+  keys: &EpochKeys,
+  draft: &RecordDraft<'_>,
+  rules_id: Option<Hex32>,
+  rng: &mut R,
+) -> Result<SyncRecord> {
   if draft.plaintext.is_empty() || draft.plaintext.len() > MAX_RECORD_PLAINTEXT {
     return Err(Error::Sync("record length"));
   }
@@ -1074,6 +1172,7 @@ pub fn seal_record<R: RngCore + CryptoRng>(
     epoch: keys.epoch,
     unique_tags: draft.unique_tags.iter().map(Hex32::from_bytes).collect(),
     ciphertext_hash: Hex32::from_bytes(&Sha256::digest(ciphertext.as_slice()).into()),
+    rules_id,
     sig: Hex64::from_bytes(&[0; 64]),
   };
   sign_header(author, &mut header, rng)?;
@@ -1448,7 +1547,36 @@ pub fn seal_checkpoint<R: RngCore + CryptoRng>(
   draft: &CheckpointDraft<'_>,
   rng: &mut R,
 ) -> Result<SealedCheckpoint> {
-  seal_inner(author, keys, draft, true, rng)
+  seal_inner(author, keys, draft, CheckpointMark::Legacy, true, rng)
+}
+
+/// Seals a regular checkpoint with the current release's rule ID.
+///
+/// # Errors
+///
+/// As in [`seal_checkpoint`].
+pub fn seal_marked_checkpoint<R: RngCore + CryptoRng>(
+  author: &DeviceKey,
+  keys: EpochKeys,
+  draft: &CheckpointDraft<'_>,
+  rng: &mut R,
+) -> Result<SealedCheckpoint> {
+  seal_inner(author, keys, draft, CheckpointMark::Current, true, rng)
+}
+
+/// Seals the granted repair state and its salt in the next checkpoint.
+///
+/// # Errors
+///
+/// As in [`seal_checkpoint`], or for a mismatched repair grant or state.
+pub fn seal_repair_checkpoint<R: RngCore + CryptoRng>(
+  author: &DeviceKey,
+  keys: EpochKeys,
+  draft: &CheckpointDraft<'_>,
+  salt: &[u8; 32],
+  rng: &mut R,
+) -> Result<SealedCheckpoint> {
+  seal_inner(author, keys, draft, CheckpointMark::Repair(salt), true, rng)
 }
 
 /// TEST ONLY: a writer that skips the grant rule, to model a misbehaving
@@ -1460,7 +1588,14 @@ pub(crate) fn seal_checkpoint_unchecked_for_tests<R: RngCore + CryptoRng>(
   draft: &CheckpointDraft<'_>,
   rng: &mut R,
 ) -> Result<SealedCheckpoint> {
-  seal_inner(author, keys, draft, false, rng)
+  seal_inner(author, keys, draft, CheckpointMark::Legacy, false, rng)
+}
+
+#[derive(Clone, Copy)]
+enum CheckpointMark<'a> {
+  Legacy,
+  Current,
+  Repair(&'a [u8; 32]),
 }
 
 #[allow(clippy::too_many_lines, reason = "one construction, step by step")]
@@ -1468,6 +1603,7 @@ fn seal_inner<R: RngCore + CryptoRng>(
   author: &DeviceKey,
   keys: EpochKeys,
   draft: &CheckpointDraft<'_>,
+  mark: CheckpointMark<'_>,
   check_grant: bool,
   rng: &mut R,
 ) -> Result<SealedCheckpoint> {
@@ -1509,6 +1645,40 @@ fn seal_inner<R: RngCore + CryptoRng>(
     )
     .map_err(|_| Error::Sync("the grant is not for this checkpoint"))?;
   }
+  let rules_id =
+    (!matches!(mark, CheckpointMark::Legacy)).then(|| current_sync_rules().rules_id.clone());
+  let repair = draft.grant.and_then(|grant| grant.repair.as_deref());
+  let repair_state = match (mark, repair) {
+    (CheckpointMark::Repair(salt), Some(repair)) => {
+      repair.check_public(
+        draft.base,
+        rules_id.as_ref(),
+        draft.member_version,
+        &Authority {
+          publishers: publishers.clone(),
+          recoverers: recoverers.clone(),
+        },
+        &members,
+      )?;
+      if !draft.provisional.is_empty() {
+        return Err(Error::Sync(
+          "repair checkpoint contains unresolved provisional records",
+        ));
+      }
+      repair.check_state(salt, draft.state)?;
+      let mut state = Zeroizing::new(Vec::with_capacity(salt.len() + draft.state.len()));
+      state.extend_from_slice(salt);
+      state.extend_from_slice(draft.state);
+      Some(state)
+    }
+    (CheckpointMark::Repair(_), None) | (_, Some(_)) => {
+      return Err(Error::Sync(
+        "repair grant and capsule salt must be used together",
+      ));
+    }
+    (_, None) => None,
+  };
+  let state = repair_state.as_deref().map_or(draft.state, Vec::as_slice);
   if draft.provisional.len() > MAX_PROVISIONAL
     || draft
       .provisional
@@ -1526,7 +1696,7 @@ fn seal_inner<R: RngCore + CryptoRng>(
     return Err(Error::Sync("too many carried tags"));
   }
   // Fails early, before anything is encrypted, if the body cannot fit.
-  let len = body_len(members.len(), draft.provisional, draft.state.len(), 0)?;
+  let len = body_len(members.len(), draft.provisional, state.len(), 0)?;
   let wraps = members
     .iter()
     .map(|m| wrap_keys(author, *m, &keys, rng))
@@ -1535,7 +1705,7 @@ fn seal_inner<R: RngCore + CryptoRng>(
 
   let tag_parts = draft.carried_tags.len().div_ceil(MAX_EPOCH_PART_TAGS);
   let encrypt = |pad: u32, rng: &mut R| -> Result<Zeroizing<Vec<u8>>> {
-    let body_len = body_len(members.len(), draft.provisional, draft.state.len(), pad)?;
+    let body_len = body_len(members.len(), draft.provisional, state.len(), pad)?;
     let mut w = Writer::new(Kind::CheckpointBody, body_len);
     write_body(
       &mut w,
@@ -1543,7 +1713,7 @@ fn seal_inner<R: RngCore + CryptoRng>(
       draft.member_version,
       &members,
       draft.provisional,
-      draft.state,
+      state,
       pad,
     )?;
     let body = w.finish();
@@ -1568,7 +1738,7 @@ fn seal_inner<R: RngCore + CryptoRng>(
         + 32 * (publishers.len() + recoverers.len())
         + 32
         + 1
-        + GRANT_BODY_LEN
+        + GRANT_MAX_LEN
         + sealed.len(),
     );
     write_keys(&mut w, &publishers)?;
@@ -1578,7 +1748,7 @@ fn seal_inner<R: RngCore + CryptoRng>(
     w.bytes(&root);
     match draft.grant {
       Some(g) => {
-        w.u8(1);
+        w.u8(if g.repair.is_some() { 2 } else { 1 });
         g.write_body(&mut w)?;
       }
       None => w.u8(0),
@@ -1661,6 +1831,7 @@ fn seal_inner<R: RngCore + CryptoRng>(
     epoch,
     unique_tags: Vec::new(),
     ciphertext_hash: Hex32::from_bytes(&parts_root),
+    rules_id,
     sig: Hex64::from_bytes(&[0; 64]),
   };
   sign_header(author, &mut header, rng)?;
@@ -1814,17 +1985,16 @@ fn read_public(
     return Err(Error::Sync("a recoverer cannot publish"));
   }
   let wraps_root: [u8; 32] = r.array()?;
-  let grant = if r.bool()? {
-    Some(RecoveryGrant {
-      account: *account,
-      epoch: info.epoch,
-      base: info.base.clone(),
-      grantor: r.public_key()?,
-      evidence: RecoveryEvidence::read(r)?,
-      sig: r.array()?,
-    })
-  } else {
-    None
+  let grant = match r.u8()? {
+    0 => None,
+    kind @ (1 | 2) => Some(RecoveryGrant::read_body(
+      r,
+      *account,
+      info.epoch,
+      info.base.clone(),
+      kind == 2,
+    )?),
+    _ => return Err(Error::Sync("unknown checkpoint grant kind")),
   };
   Ok((publishers, recoverers, wraps_root, grant))
 }
@@ -1898,6 +2068,15 @@ fn check_public(
     recipients,
     grant.as_ref(),
   )?;
+  if let Some(repair) = grant.as_ref().and_then(|g| g.repair.as_deref()) {
+    repair.check_public(
+      &info.base,
+      header.rules_id.as_ref(),
+      info.member_version,
+      &next,
+      recipients,
+    )?;
+  }
   verify_header(header)?;
   Ok(PublicCheckpoint {
     author,
@@ -2014,6 +2193,41 @@ fn open_with(
     base,
     (&recipients, &fetched_root),
   )?;
+  if let Authorization::Granted(grant) = &public.authorization
+    && grant.repair.is_some()
+  {
+    return Err(Error::Sync(
+      "repair checkpoint needs independently verified repair evidence",
+    ));
+  }
+  open_body(
+    own,
+    account,
+    header,
+    info,
+    parts,
+    wraps,
+    public,
+    &recipients,
+    &fetched_root,
+  )
+}
+
+#[allow(
+  clippy::too_many_arguments,
+  reason = "public evidence already validated and shared by both readers"
+)]
+fn open_body(
+  own: &DeviceKey,
+  account: &[u8; 32],
+  header: &SyncRecordHeader,
+  info: &CheckpointInfo,
+  parts: &[EpochPart],
+  wraps: &[SyncKeyWrap],
+  public: PublicCheckpoint,
+  recipients: &[PublicKey],
+  fetched_root: &[u8; 32],
+) -> Result<OpenedCheckpoint> {
   let author = public.author;
   let own_wrap = wraps
     .iter()
@@ -2030,8 +2244,23 @@ fn open_with(
   )?;
   let plaintext = nip44::open_raw(&key, &public.data[public.sealed_at..])
     .map_err(|_| Error::Sync("checkpoint does not open"))?;
-  let body = read_body(&plaintext)?;
-  if !bool::from(body.wraps_root.ct_eq(&fetched_root))
+  let mut body = read_body(&plaintext)?;
+  if let Authorization::Granted(grant) = &public.authorization
+    && let Some(repair) = &grant.repair
+  {
+    let (salt, state) = body
+      .state
+      .split_first_chunk::<32>()
+      .ok_or(Error::Sync("missing repair salt"))?;
+    repair.check_state(salt, state)?;
+    if !body.provisional.is_empty() {
+      return Err(Error::Sync(
+        "repair checkpoint contains unresolved provisional records",
+      ));
+    }
+    body.state = Zeroizing::new(state.to_vec());
+  }
+  if !bool::from(body.wraps_root.ct_eq(fetched_root))
     || body.member_version != info.member_version
     || body.members != recipients
   {
@@ -2227,6 +2456,13 @@ impl TrustAnchor {
       BaseRule::Exactly(&self.head),
       (&recipients, &fetched_root),
     )?;
+    if let Authorization::Granted(grant) = &public.authorization
+      && grant.repair.is_some()
+    {
+      return Err(Error::Sync(
+        "repair checkpoint needs independently verified repair evidence",
+      ));
+    }
     Ok(Self {
       account: self.account,
       epoch: info.epoch,
@@ -2270,6 +2506,9 @@ impl TrustAnchor {
       (&recipients, &fetched_root),
     )?;
     if let Authorization::Granted(grant) = &public.authorization {
+      if grant.repair.is_some() {
+        return Err(Error::Sync("repair grant requires the repair publish gate"));
+      }
       check_registry(grant, registry)?;
     }
     check_roles(

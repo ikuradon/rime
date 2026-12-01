@@ -1,5 +1,10 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines -- the log coordinates storage, server transport, and verification
-import type { AppendSyncRecord, AppendSyncReply, SyncHead } from "@rime/api-types";
+import {
+  currentSyncRules,
+  type AppendSyncRecord,
+  type AppendSyncReply,
+  type SyncHead,
+} from "@rime/api-types";
 import { ApiFailure } from "../api/error.ts";
 import { writableCheckpointVersion } from "./checkpoint.ts";
 import { failure, noKeys, requireRequest } from "./failure.ts";
@@ -354,14 +359,16 @@ class DevicePermissionLog implements PermissionLog {
   ): { body: AppendSyncRecord; tags: string[] } | undefined {
     const { wasm, key } = this.options;
     const version = this.options.api.protocol;
+    const rules = currentSyncRules();
+    const rulesId = version === rules.api_protocol ? rules.rules_id : undefined;
     const { plaintext, tags } = payload(keys, decision, version);
     try {
       const matched = [...row.entries.values()].some(
         (entry) => collisionAt(entry, tags) !== undefined,
       );
-      if (!validAppend(state, decision, plaintext.length, matched)) return undefined;
+      if (!validAppend(state, decision, plaintext.length, matched, rulesId)) return undefined;
       if (!matched)
-        validateFold(state, decision, row.head.seq + 1, createdAt, key.publicKey, version);
+        validateFold(state, decision, row.head.seq + 1, createdAt, key.publicKey, version, rulesId);
       const body: AppendSyncRecord = {
         op_id: wasm.newCandidate(),
         record: wasm.sealRecord(

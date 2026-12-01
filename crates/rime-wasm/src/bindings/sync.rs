@@ -1,6 +1,8 @@
 use js_sys::{Array, Uint8Array};
 use rand_core::OsRng;
-use rime_api::{CheckpointInfo, EpochPart, Hex32, SyncHead, SyncKeyWrap, SyncRecordHeader};
+use rime_api::{
+  CheckpointInfo, EpochPart, Hex32, SyncHead, SyncKeyWrap, SyncRecord, SyncRecordHeader,
+};
 use rime_core::{PairId, PublicKey, sync as core};
 use serde::Deserialize;
 use wasm_bindgen::{JsCast, JsError, prelude::wasm_bindgen};
@@ -29,6 +31,7 @@ export interface RecordDraft {
   after: SyncHead;
   created_at: number;
   unique_tags: string[];
+  rules_id?: string;
 }
 export interface CheckpointDraft {
   member_version: number;
@@ -39,6 +42,7 @@ export interface CheckpointDraft {
   candidate: string;
   created_at: number;
   carried_tags: string[];
+  rules_id?: string;
 }
 /** Trust obtained independently of the checkpoint being read. */
 export interface CheckpointTrust {
@@ -51,6 +55,41 @@ export interface Checkpoint {
   info: CheckpointInfo;
   parts: EpochPart[];
   wraps: SyncKeyWrap[];
+}
+export type SyncRules = import("../../../packages/api-types/src/index.js").SyncRules;
+export interface RepairBoundary {
+  failed: SyncHead;
+  head: SyncHead;
+  registration_version: number;
+}
+export interface RepairEnrollment {
+  account_id: string;
+  enrollment_id: string;
+  purpose: "user" | "signer";
+  initiator: string;
+  recipient: string;
+  head: SyncHead;
+  member_version: number;
+}
+export interface RepairRangeInput {
+  boundary: RepairBoundary;
+  entries: ({ kind: "record"; record: SyncRecord } | ({ kind: "checkpoint" } & Checkpoint))[];
+  registrations: RepairEnrollment[];
+}
+export interface RepairRound {
+  store: string;
+  repair_id: string;
+  generation: number;
+}
+export interface RepairGrantInput {
+  round: RepairRound;
+  user_pair: string;
+  signer_pair: string;
+  member_version: number;
+  browsers: string[];
+  kits: string[];
+  eligible: string[];
+  expired: string[];
 }
 "#;
 
@@ -80,6 +119,14 @@ extern "C" {
   pub type JsCheckpoint;
   #[wasm_bindgen(typescript_type = "CheckpointTrust")]
   pub type JsCheckpointTrust;
+  #[wasm_bindgen(typescript_type = "SyncRules")]
+  pub type JsSyncRules;
+  #[wasm_bindgen(typescript_type = "RepairRangeInput")]
+  pub type JsRepairRangeInput;
+  #[wasm_bindgen(typescript_type = "RepairRound")]
+  pub type JsRepairRound;
+  #[wasm_bindgen(typescript_type = "RepairGrantInput")]
+  pub type JsRepairGrantInput;
 }
 
 fn keys(hex: &[String]) -> JsResult<Vec<PublicKey>> {
@@ -182,6 +229,16 @@ struct RecordDraft {
   after: SyncHead,
   created_at: u64,
   unique_tags: Vec<Hex32>,
+  #[serde(default, deserialize_with = "rime_api::no_null")]
+  rules_id: Option<Hex32>,
+}
+
+fn marked(id: Option<&Hex32>) -> JsResult<bool> {
+  match id {
+    None => Ok(false),
+    Some(id) if *id == core::current_sync_rules().rules_id => Ok(true),
+    Some(_) => Err(JsError::new("writing requires current sync rules")),
+  }
 }
 
 #[wasm_bindgen(js_name = sealRecord)]
@@ -193,7 +250,12 @@ pub fn seal_record(
 ) -> JsResult<JsRecord> {
   let draft: RecordDraft = json_in(draft.as_ref())?;
   let plaintext = bytes(plaintext, core::MAX_RECORD_PLAINTEXT)?;
-  let record = core::seal_record(
+  let seal = if marked(draft.rules_id.as_ref())? {
+    core::seal_marked_record
+  } else {
+    core::seal_record
+  };
+  let record = seal(
     &author.0,
     &keys.0,
     &core::RecordDraft {
@@ -253,6 +315,8 @@ struct CheckpointDraft {
   candidate: Hex32,
   created_at: u64,
   carried_tags: Vec<Hex32>,
+  #[serde(default, deserialize_with = "rime_api::no_null")]
+  rules_id: Option<Hex32>,
 }
 
 #[wasm_bindgen]
@@ -324,31 +388,66 @@ pub fn seal_checkpoint(
   provisional: Vec<Provisional>,
   grant: Option<RecoveryGrant>,
 ) -> JsResult<SealedCheckpoint> {
+  seal_checkpoint_inner(author, epoch, draft, state, provisional, grant, None)
+}
+
+#[wasm_bindgen(js_name = sealRepairCheckpoint)]
+pub fn seal_repair_checkpoint(
+  author: &DeviceKey,
+  epoch: EpochKeys,
+  draft: &JsCheckpointDraft,
+  state: &Uint8Array,
+  grant: RecoveryGrant,
+  salt: &Uint8Array,
+) -> JsResult<SealedCheckpoint> {
+  let salt = bytes(salt, 32)?;
+  let salt = salt.as_slice().try_into().map_err(error)?;
+  seal_checkpoint_inner(
+    author,
+    epoch,
+    draft,
+    state,
+    Vec::new(),
+    Some(grant),
+    Some(salt),
+  )
+}
+
+fn seal_checkpoint_inner(
+  author: &DeviceKey,
+  epoch: EpochKeys,
+  draft: &JsCheckpointDraft,
+  state: &Uint8Array,
+  provisional: Vec<Provisional>,
+  grant: Option<RecoveryGrant>,
+  salt: Option<&[u8; 32]>,
+) -> JsResult<SealedCheckpoint> {
   let draft: CheckpointDraft = json_in(draft.as_ref())?;
+  let marked = marked(draft.rules_id.as_ref())?;
   let state = bytes(state, core::MAX_CHECKPOINT_PLAINTEXT)?;
   let provisional: Vec<_> = provisional.into_iter().map(|p| p.0).collect();
-  core::seal_checkpoint(
-    &author.0,
-    epoch.0,
-    &core::CheckpointDraft {
-      member_version: draft.member_version,
-      members: &keys(&draft.members)?,
-      publishers: &keys(&draft.publishers)?,
-      recoverers: &keys(&draft.recoverers)?,
-      base: &draft.base,
-      candidate: draft.candidate.to_bytes(),
-      created_at: draft.created_at,
-      carried_tags: &draft
-        .carried_tags
-        .iter()
-        .map(Hex32::to_bytes)
-        .collect::<Vec<_>>(),
-      provisional: &provisional,
-      state: &state,
-      grant: grant.as_ref().map(|g| &g.0),
-    },
-    &mut OsRng,
-  )
+  let draft = core::CheckpointDraft {
+    member_version: draft.member_version,
+    members: &keys(&draft.members)?,
+    publishers: &keys(&draft.publishers)?,
+    recoverers: &keys(&draft.recoverers)?,
+    base: &draft.base,
+    candidate: draft.candidate.to_bytes(),
+    created_at: draft.created_at,
+    carried_tags: &draft
+      .carried_tags
+      .iter()
+      .map(Hex32::to_bytes)
+      .collect::<Vec<_>>(),
+    provisional: &provisional,
+    state: &state,
+    grant: grant.as_ref().map(|g| &g.0),
+  };
+  match salt {
+    Some(salt) => core::seal_repair_checkpoint(&author.0, epoch.0, &draft, salt, &mut OsRng),
+    None if marked => core::seal_marked_checkpoint(&author.0, epoch.0, &draft, &mut OsRng),
+    None => core::seal_checkpoint(&author.0, epoch.0, &draft, &mut OsRng),
+  }
   .map(SealedCheckpoint)
   .map_err(error)
 }
@@ -360,6 +459,17 @@ struct Checkpoint {
   info: CheckpointInfo,
   parts: Vec<EpochPart>,
   wraps: Vec<SyncKeyWrap>,
+}
+
+impl Checkpoint {
+  fn public(&self) -> core::RepairCheckpoint<'_> {
+    core::RepairCheckpoint {
+      header: &self.header,
+      info: &self.info,
+      parts: &self.parts,
+      wraps: &self.wraps,
+    }
+  }
 }
 
 #[wasm_bindgen(js_name = checkCheckpointInfo)]
@@ -552,6 +662,178 @@ pub fn grant_recovery(
     &anchor.0,
     (own_user.0.pair_id(), own_signer.0.pair_id()),
     &evidence,
+    &mut OsRng,
+  )
+  .map(RecoveryGrant)
+  .map_err(error)
+}
+
+#[wasm_bindgen(js_name = currentSyncRules)]
+pub fn current_sync_rules() -> JsResult<JsSyncRules> {
+  json_out(core::current_sync_rules())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RepairEntry {
+  Record { record: SyncRecord },
+  Checkpoint(Checkpoint),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairRangeInput {
+  boundary: core::RepairBoundary,
+  entries: Vec<RepairEntry>,
+  registrations: Vec<core::RepairEnrollment>,
+}
+
+#[wasm_bindgen]
+#[derive(Debug)]
+pub struct VerifiedRepairRange(core::VerifiedRepairRange);
+
+#[wasm_bindgen]
+impl VerifiedRepairRange {
+  #[wasm_bindgen(getter)]
+  pub fn rules(&self) -> JsResult<JsSyncRules> {
+    json_out(self.0.rules())
+  }
+
+  #[wasm_bindgen(getter)]
+  pub fn previous(&self) -> JsResult<JsHead> {
+    json_out(self.0.previous())
+  }
+
+  #[wasm_bindgen(getter)]
+  pub fn failed(&self) -> JsResult<JsHead> {
+    json_out(&self.0.boundary().failed)
+  }
+
+  #[wasm_bindgen(getter)]
+  pub fn head(&self) -> JsResult<JsHead> {
+    json_out(&self.0.boundary().head)
+  }
+
+  #[wasm_bindgen(getter)]
+  pub fn authors(&self) -> Vec<String> {
+    self.0.authors().map(Into::into).collect()
+  }
+
+  #[wasm_bindgen(getter)]
+  pub fn descendants(&self) -> Vec<String> {
+    self.0.descendants().map(Into::into).collect()
+  }
+
+  #[wasm_bindgen(js_name = checkGrant)]
+  pub fn check_grant(&self, grant: &RecoveryGrant) -> JsResult<()> {
+    self.0.check_grant(&grant.0).map_err(error)
+  }
+
+  pub fn follow(&self, checkpoint: &JsCheckpoint, round: &JsRepairRound) -> JsResult<TrustAnchor> {
+    let cp: Checkpoint = json_in(checkpoint.as_ref())?;
+    self
+      .0
+      .follow(cp.public(), &json_in(round.as_ref())?)
+      .map(TrustAnchor)
+      .map_err(error)
+  }
+
+  pub fn open(
+    &self,
+    own: &DeviceKey,
+    checkpoint: &JsCheckpoint,
+    round: &JsRepairRound,
+  ) -> JsResult<OpenedCheckpoint> {
+    let cp: Checkpoint = json_in(checkpoint.as_ref())?;
+    self
+      .0
+      .open(&own.0, cp.public(), &json_in(round.as_ref())?)
+      .map(OpenedCheckpoint)
+      .map_err(error)
+  }
+}
+
+#[wasm_bindgen(js_name = checkRepairRange)]
+pub fn check_repair_range(
+  previous: &TrustAnchor,
+  input: &JsRepairRangeInput,
+) -> JsResult<VerifiedRepairRange> {
+  let input: RepairRangeInput = json_in(input.as_ref())?;
+  let entries: Vec<_> = input
+    .entries
+    .iter()
+    .map(|entry| match entry {
+      RepairEntry::Record { record } => core::RepairEntry::Record(record),
+      RepairEntry::Checkpoint(cp) => core::RepairEntry::Checkpoint(cp.public()),
+    })
+    .collect();
+  core::check_repair_range(&previous.0, &input.boundary, &entries, &input.registrations)
+    .map(VerifiedRepairRange)
+    .map_err(error)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairGrantInput {
+  round: core::RepairRound,
+  user_pair: Hex32,
+  signer_pair: Hex32,
+  member_version: u64,
+  browsers: Vec<String>,
+  kits: Vec<String>,
+  eligible: Vec<String>,
+  expired: Vec<String>,
+}
+
+#[wasm_bindgen(js_name = grantLogRepair)]
+#[allow(
+  clippy::too_many_arguments,
+  reason = "two independent enrollments and encrypted capsule state"
+)]
+pub fn grant_log_repair(
+  kit: &DeviceKey,
+  range: &VerifiedRepairRange,
+  own_user: &DeviceShare,
+  own_signer: &DeviceShare,
+  user_ctx: &Uint8Array,
+  signer_ctx: &Uint8Array,
+  input: &JsRepairGrantInput,
+  salt: &Uint8Array,
+  state: &Uint8Array,
+) -> JsResult<RecoveryGrant> {
+  let input: RepairGrantInput = json_in(input.as_ref())?;
+  let evidence = core::RecoveryEvidence {
+    user: decode(user_ctx)?,
+    signer: decode(signer_ctx)?,
+    user_pair: PairId::from_bytes(input.user_pair.to_bytes()),
+    signer_pair: PairId::from_bytes(input.signer_pair.to_bytes()),
+  };
+  if own_user.0.purpose() != rime_core::KeyPurpose::User
+    || own_signer.0.purpose() != rime_core::KeyPurpose::Signer
+    || evidence.user.group_key != own_user.0.public_key()
+    || evidence.signer.group_key != own_signer.0.public_key()
+  {
+    return Err(JsError::new("expected the kit's A and B shares"));
+  }
+  let salt = bytes(salt, 32)?;
+  let draft = core::RepairGrantDraft {
+    round: &input.round,
+    member_version: input.member_version,
+    roles: &core::MemberRoles {
+      browsers: keys(&input.browsers)?,
+      kits: keys(&input.kits)?,
+    },
+    eligible: &keys(&input.eligible)?,
+    expired: &keys(&input.expired)?,
+    salt: salt.as_slice().try_into().map_err(error)?,
+    state: &bytes(state, core::MAX_CHECKPOINT_PLAINTEXT - 32)?,
+  };
+  core::grant_log_repair(
+    &kit.0,
+    &range.0,
+    (own_user.0.pair_id(), own_signer.0.pair_id()),
+    &evidence,
+    &draft,
     &mut OsRng,
   )
   .map(RecoveryGrant)
