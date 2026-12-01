@@ -271,9 +271,10 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
     delivery.every((row) => row.run === run),
     JSON.stringify(delivery),
   );
+  const asked = ofJob.findIndex((row) => row.event === "ask-stored");
+  assert.ok(asked >= 0, JSON.stringify(ofJob.map(({ event }) => event)));
   assert.ok(
-    ofJob.findIndex((row) => row.event === "ask-stored") <
-      ofJob.findIndex((row) => row.event === "pending"),
+    asked < ofJob.findIndex((row) => row.event === "pending"),
     JSON.stringify(ofJob.map(({ event }) => event)),
   );
   const repeat = await dispatch(job);

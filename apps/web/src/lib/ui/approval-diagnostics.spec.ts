@@ -1,11 +1,12 @@
-/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-assignment -- each case stubs one document and reads its diagnostic ring with asymmetric matchers */
+/* oxlint-disable eslint/max-lines-per-function, typescript/no-unsafe-assignment, typescript/no-unsafe-type-assertion -- each case stubs one document and reads its diagnostic ring with asymmetric matchers */
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import { WorkerDiagnostics } from "../worker/diagnostics.ts";
 import {
   approvalPageDiagnostics,
   pageDocument,
-  queryWorkerRun,
+  workerRunQuestion,
+  type WorkerRunQuestion,
   reportApprovalSurface,
   startApprovalPageDiagnostics,
 } from "./approval-diagnostics.ts";
@@ -179,14 +180,18 @@ test("a surface that goes away before it is painted records nothing", async () =
 
 function keepController(): void {}
 
-function controllerFixture(answer?: (message: { nonce: string }, port: MessagePort) => void) {
+function noChannel(): never {
+  throw new Error("no channel");
+}
+
+function controllerFixture(answer?: (nonce: string, port: MessagePort) => void) {
   const posted: unknown[] = [];
   const controller = {
     scriptURL: `${origin}/service-worker.js`,
-    postMessage: vi.fn<(message: { nonce: string }, transfer: MessagePort[]) => void>(
+    postMessage: vi.fn<(message: { run_query: string }, transfer: MessagePort[]) => void>(
       (message, [port]) => {
         posted.push(message);
-        if (port !== undefined) answer?.(message, port);
+        if (port !== undefined) answer?.(message.run_query, port);
       },
     ),
   };
@@ -195,40 +200,55 @@ function controllerFixture(answer?: (message: { nonce: string }, port: MessagePo
   return { controller, serviceWorker, posted };
 }
 
-test("the run ID query records the controller's answer, a replaced controller, a timeout and no controller", async () => {
+/** What `wakeApproval` does with a question: attach it to the tick it sends. */
+function tick(question: WorkerRunQuestion, worker: { postMessage: (...args: never[]) => void }) {
+  const attached = question.attach(worker as unknown as ServiceWorker);
+  if (attached === undefined) return;
+  (worker.postMessage as (message: unknown, transfer: MessagePort[]) => void)(
+    { type: "approval.tick", account: "a".repeat(64), run_query: attached.nonce },
+    [attached.port],
+  );
+}
+
+test("the run ID question records the answer, a replaced controller, a timeout, no worker and a failed channel", async () => {
   const b = browser();
   const run = crypto.randomUUID();
   try {
     let beforeReply = keepController;
-    const sw = controllerFixture((message, port) => {
+    const sw = controllerFixture((nonce, port) => {
       // A reply to another nonce is ignored.
       port.postMessage({ type: "rime.worker-run", nonce: crypto.randomUUID(), run });
       beforeReply();
-      port.postMessage({ type: "rime.worker-run", nonce: message.nonce, run });
+      port.postMessage({ type: "rime.worker-run", nonce, run });
     });
     vi.useRealTimers();
-    queryWorkerRun(b.diagnostics, { trigger: "start" });
+    tick(workerRunQuestion(b.diagnostics, { trigger: "start" }), sw.controller);
     await vi.waitFor(async () => {
       expect(await b.rows()).toHaveLength(1);
     });
     beforeReply = () => {
       sw.serviceWorker.controller = {};
     };
-    queryWorkerRun(b.diagnostics, { trigger: "timer", job, fence: 3 });
+    tick(workerRunQuestion(b.diagnostics, { trigger: "timer", job, fence: 3 }), sw.controller);
     await vi.waitFor(async () => {
       expect(await b.rows()).toHaveLength(2);
     });
+    // The question is only ever a field of a tick.
     expect(sw.posted).toEqual([
-      { type: "rime.worker-run", nonce: expect.stringMatching(uuid) },
-      { type: "rime.worker-run", nonce: expect.stringMatching(uuid) },
+      { type: "approval.tick", account: "a".repeat(64), run_query: expect.stringMatching(uuid) },
+      { type: "approval.tick", account: "a".repeat(64), run_query: expect.stringMatching(uuid) },
     ]);
     const silent = controllerFixture();
-    queryWorkerRun(b.diagnostics, { trigger: "visible" }, 20);
+    tick(workerRunQuestion(b.diagnostics, { trigger: "visible" }, 20), silent.controller);
     await vi.waitFor(async () => {
       expect(await b.rows()).toHaveLength(3);
     });
-    silent.serviceWorker.controller = null;
-    queryWorkerRun(b.diagnostics, { trigger: "controllerchange" });
+    workerRunQuestion(b.diagnostics, { trigger: "controllerchange" }).unsent();
+    const failing = workerRunQuestion(b.diagnostics, { trigger: "pageshow" });
+    vi.stubGlobal("MessageChannel", noChannel);
+    expect(failing.attach(silent.controller as unknown as ServiceWorker)).toBeUndefined();
+    // A question settles once.
+    failing.failed();
     expect(await b.rows()).toEqual([
       {
         event: "approval-worker-run",
@@ -260,6 +280,14 @@ test("the run ID query records the controller's answer, a replaced controller, a
         doc: pageDocument,
         trigger: "controllerchange",
         result: "uncontrolled",
+        durationMs: expect.any(Number),
+      },
+      {
+        event: "approval-worker-run",
+        doc: pageDocument,
+        trigger: "pageshow",
+        result: "failed",
+        durationMs: expect.any(Number),
       },
     ]);
   } finally {

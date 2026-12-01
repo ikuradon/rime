@@ -300,6 +300,27 @@ test("an open confirmation ignores broadcasts for another job", () => {
   stop();
 });
 
+function carriesQuestion(message: unknown): boolean {
+  const sent = message as { type?: string; run_query?: string };
+  return sent.type === "approval.tick" && sent.run_query !== undefined;
+}
+function failRegistration(r: ReturnType<typeof setup>): void {
+  Object.assign(r.serviceWorker, { getRegistration: () => Promise.reject(new Error("x")) });
+}
+function otherScope(r: ReturnType<typeof setup>): void {
+  Object.assign(r.serviceWorker, {
+    getRegistration: () => Promise.resolve({ scope: `${origin}/other/`, active: r.controller }),
+  });
+}
+function throwOnPost(r: ReturnType<typeof setup>): void {
+  r.postMessage.mockImplementation(() => {
+    throw new Error("post failed");
+  });
+}
+function noChannel(): never {
+  throw new Error("no channel");
+}
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- one watcher's R1d-2 rows across its foreground intervals
 test("R1d-2: discovery rows are written once per job fence and foreground, and the run query rides on wakes", async () => {
   const r = setup();
@@ -311,9 +332,7 @@ test("R1d-2: discovery rows are written once per job fence and foreground, and t
   const rows = (event: string) =>
     local.mock.calls.filter(([name]) => name === event).map(([, details]) => details);
   const queries = () =>
-    r.postMessage.mock.calls.filter(
-      ([message]) => (message as { type?: string }).type === "rime.worker-run",
-    ).length;
+    r.postMessage.mock.calls.filter(([message]) => carriesQuestion(message)).length;
   await vi.advanceTimersByTimeAsync(0);
   expect(rows("approval-watch-started")).toEqual([{ doc: pageDocument, state: "visible" }]);
   expect(rows("approval-found")).toEqual([{ job, fence: 1, trigger: "start", doc: pageDocument }]);
@@ -393,5 +412,55 @@ test("R1d-2: an empty mailbox read writes no discovery row however often it runs
     // One query each for the start and the five pageshow wakes; each times out.
     ...Array.from({ length: 6 }, () => "approval-worker-run"),
   ]);
+  stop();
+});
+
+// 直し 1（t339 の 1）: the run query only rides on a tick that is actually sent.
+test.each([
+  ["the registration lookup fails", failRegistration],
+  ["the registration scope differs", otherScope],
+  ["posting throws", throwOnPost],
+] as const)(
+  "R1d-2: when %s, no diagnostic-only message is posted and the read goes on",
+  async (_label, failure) => {
+    const r = setup();
+    failure(r);
+    const local = vi.fn<(event: string, details?: Record<string, unknown>) => void>();
+    const { stop } = watchSharedApprovals(r.verified, r.navigate, r.banner, {
+      diagnostics: { local },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const types = r.postMessage.mock.calls.map(([message]) => (message as { type?: string }).type);
+    expect(types.filter((type) => type !== "approval.tick")).toEqual([]);
+    expect(r.list).toHaveBeenCalled();
+    expect(r.banner).toHaveBeenLastCalledWith(1, confirmUrl(account, job, 2000), {
+      count: 1,
+      job,
+      fence: 1,
+    });
+    stop();
+  },
+);
+
+// 直し 1（t339 の 2）: a failing diagnostic channel does not skip the same round's read.
+test("R1d-2: a MessageChannel that cannot be created leaves the tick, the read and the banner", async () => {
+  const r = setup();
+  vi.stubGlobal("MessageChannel", noChannel);
+  const local = vi.fn<(event: string, details?: Record<string, unknown>) => void>();
+  const { stop } = watchSharedApprovals(r.verified, r.navigate, r.banner, {
+    diagnostics: { local },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.postMessage.mock.calls.map(([message]) => message)).toContainEqual({
+    type: "approval.tick",
+    account,
+  });
+  expect(r.list).toHaveBeenCalled();
+  expect(r.banner).toHaveBeenLastCalledWith(1, confirmUrl(account, job, 2000), {
+    count: 1,
+    job,
+    fence: 1,
+  });
+  expect(r.navigate).toHaveBeenCalledOnce();
   stop();
 });

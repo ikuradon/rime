@@ -12,7 +12,13 @@ import {
 } from "../worker/shared-mailbox.ts";
 import { WorkerDiagnostics, type DiagnosticFields } from "../worker/diagnostics.ts";
 import { measureConfirmationRead, outcomeHttp } from "./confirmation-diagnostics.ts";
-import { pageDocument, queryWorkerRun, type SurfaceHead } from "./approval-diagnostics.ts";
+import {
+  pageDocument,
+  workerRunQuestion,
+  type SurfaceHead,
+  type WorkerRunQuestion,
+} from "./approval-diagnostics.ts";
+import { WORKER_RUN_FIELD } from "../worker/worker-run.ts";
 import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 
@@ -40,11 +46,37 @@ async function expectedWorker(): Promise<ServiceWorker | null> {
     : null;
 }
 
-export async function wakeApproval(hint: Hint): Promise<void> {
+/**
+ * Wake the expected worker with `hint`. A run ID question (R1d-2) only rides on this message: when no worker is
+ * expected, nothing is sent at all, and when the question cannot be attached or sent, the plain hint is still sent.
+ */
+export async function wakeApproval(hint: Hint, question?: WorkerRunQuestion): Promise<void> {
+  let worker: ServiceWorker | null;
   try {
-    (await expectedWorker())?.postMessage(hint);
+    worker = await expectedWorker();
+  } catch {
+    worker = null;
+  }
+  if (worker === null) {
+    question?.unsent();
+    return;
+  }
+  const attached = question?.attach(worker);
+  try {
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the page's own worker
+    if (attached === undefined) worker.postMessage(hint);
+    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the page's own worker
+    else worker.postMessage({ ...hint, [WORKER_RUN_FIELD]: attached.nonce }, [attached.port]);
   } catch {
     // Opener, resume, or the next visible tick tries again.
+    if (attached === undefined) return;
+    question?.failed();
+    try {
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the page's own worker
+      worker.postMessage(hint);
+    } catch {
+      // As above.
+    }
   }
 }
 
@@ -255,12 +287,13 @@ export function watchSharedApprovals(
     const readInterval = interval;
     try {
       if (wake) {
-        await wakeApproval({ type: "approval.tick", account: accountId });
-        // The run ID query rides on this wake only: it never starts the worker on its own.
-        if (runQuery !== undefined && visible()) {
-          queryWorkerRun(diagnostics, { ...runQuery, trigger });
-          runQuery = undefined;
-        }
+        // The run ID question rides on this tick only: it never starts the worker on its own.
+        const question =
+          runQuery === undefined
+            ? undefined
+            : workerRunQuestion(diagnostics, { ...runQuery, trigger });
+        runQuery = undefined;
+        await wakeApproval({ type: "approval.tick", account: accountId }, question);
       }
       const rows = await mailbox.list(accountId, key.publicKey, AbortSignal.timeout(2000));
       const ordered = rows.toSorted(

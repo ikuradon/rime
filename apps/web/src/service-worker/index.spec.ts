@@ -626,11 +626,12 @@ async function rows() {
     db.close();
   }
 }
-function query(nonce: string, url = "https://rime.example/clients") {
+/** A tick from a page that carries a run ID question (the only way the question is asked). */
+function query(nonce: string, url = "https://rime.example/clients", data?: object) {
   const reply = vi.fn<(message: unknown) => void>();
   const waits = dispatch("message", {
     isTrusted: true,
-    data: { type: "rime.worker-run", nonce },
+    data: data ?? { type: "approval.tick", account: accountId, run_query: nonce },
     source: { url, type: "window", id: "window-1" },
     ports: [{ postMessage: reply }],
   });
@@ -680,6 +681,18 @@ describe("SW run ID (R1d-2 diagnostics)", () => {
     },
   );
 
+  it("a shared tick that carries a question is still handled as the tick", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
+    vi.resetModules();
+    await import("./index.ts");
+    openShared.mockClear();
+    const { reply, waits } = query(crypto.randomUUID());
+    expect(reply).toHaveBeenCalledOnce();
+    expect(waits.length).toBeGreaterThan(0);
+    await Promise.all(waits);
+    expect(openShared).toHaveBeenCalled();
+  });
+
   it("answers only a same-origin window, with only the type, nonce and run ID", () => {
     const nonce = crypto.randomUUID();
     expect(query(nonce, "https://other.example/").reply).not.toHaveBeenCalled();
@@ -688,14 +701,18 @@ describe("SW run ID (R1d-2 diagnostics)", () => {
     expect(
       dispatch("message", {
         isTrusted: false,
-        data: { type: "rime.worker-run", nonce },
+        data: { type: "approval.tick", account: accountId, run_query: nonce },
         source: { url: "https://rime.example/", type: "window", id: "window-1" },
         ports: [{ postMessage: reply }],
       }),
     ).toEqual([]);
     expect(reply).not.toHaveBeenCalled();
+    // A question on its own (not on a tick) gets no answer: a diagnostic never wakes the worker by itself.
+    expect(
+      query(nonce, undefined, { type: "rime.worker-run", nonce }).reply,
+    ).not.toHaveBeenCalled();
     const answered = query(nonce);
-    // The query neither wakes a job nor holds the worker: it starts no other work.
+    // The question adds no work to the tick (this default build ignores the tick itself).
     expect(answered.waits).toEqual([]);
     const message = answered.reply.mock.calls[0]?.[0];
     expect(Object.keys(message as object).toSorted()).toEqual(["nonce", "run", "type"]);

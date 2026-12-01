@@ -328,13 +328,11 @@ export function start(): void {
     if (!event.isTrusted) return;
     if (event.data === CLEANUP_NOTIFICATIONS)
       event.waitUntil(shared === undefined ? collect() : collectShared());
-    // 実行の場の ID の問い合わせ（R1d-2 の診断）。同じオリジンの窓の MessagePort にだけ、ID だけを返す。
+    // 実行の場の ID の問い合わせ（R1d-2 の診断）。ページが送る tick に相乗りした nonce にだけ、同じオリジンの窓の
+    // MessagePort へ ID だけを返す。tick そのものは下でいつもどおり扱う（診断だけのメッセージは無い）。
     const runQuery = workerRunQuery(event.data);
-    if (runQuery !== undefined) {
-      if (sameOriginWindow(event.source))
-        event.ports?.[0]?.postMessage(workerRunReply(runQuery, run));
-      return;
-    }
+    if (runQuery !== undefined && sameOriginWindow(event.source))
+      event.ports?.[0]?.postMessage(workerRunReply(runQuery, run));
     if (
       shared === undefined ||
       event.source === null ||

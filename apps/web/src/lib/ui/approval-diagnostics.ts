@@ -12,7 +12,7 @@
  * handled; nothing waits for the write. No URL, query, title or key is copied into a row.
  */
 import type { DiagnosticFields, WorkerDiagnostics } from "../worker/diagnostics.ts";
-import { WORKER_RUN_QUERY, workerRunFromReply } from "../worker/worker-run.ts";
+import { workerRunFromReply } from "../worker/worker-run.ts";
 
 export const pageDocument = crypto.randomUUID();
 
@@ -139,51 +139,83 @@ export interface WorkerRunDetails {
   fence?: number;
 }
 
+/** A run ID question that rides on a tick the page sends anyway (`wakeApproval`). */
+export interface WorkerRunQuestion {
+  /** The nonce and the answer port to put on the tick, or undefined when the question cannot be made. */
+  attach(worker: ServiceWorker): { nonce: string; port: MessagePort } | undefined;
+  /** The tick carrying the question could not be sent. */
+  failed(): void;
+  /** No tick was sent (no expected worker), so no question was asked. */
+  unsent(): void;
+}
+
+/** Who answered, judged when the answer arrives: the asked worker is still the controller, or not. */
+function answeredBy(worker: ServiceWorker): "ok" | "uncontrolled" | "replaced" {
+  const controller = navigator.serviceWorker?.controller ?? null;
+  if (controller === worker) return "ok";
+  return controller === null ? "uncontrolled" : "replaced";
+}
+
 /**
- * Ask the page's current controller for its run ID over a MessageChannel and record the answer. Only call it
- * where the page already wakes the worker, so the query never starts the worker by itself. A missing answer,
- * a replaced controller or a missing controller is recorded and changes nothing else.
+ * Prepare one question for the controller's run ID, answered over a MessageChannel and recorded once. It is only
+ * asked on a tick the page sends anyway, so it never starts the worker by itself. Nothing here throws: a failure
+ * of the channel or the port is recorded, and the tick and the rest of the watcher's read go on without it.
  */
-export function queryWorkerRun(
+// oxlint-disable-next-line eslint/max-lines-per-function -- one question's channel, timer and single record share a lifetime
+export function workerRunQuestion(
   diagnostics: Pick<WorkerDiagnostics, "local">,
   details: WorkerRunDetails,
   timeoutMs = 5000,
-): void {
-  const container = navigator.serviceWorker;
-  const worker = container?.controller ?? null;
+): WorkerRunQuestion {
   const fields = { ...details, doc: pageDocument };
-  if (worker === null || worker.scriptURL !== `${location.origin}/service-worker.js`) {
-    diagnostics.local("approval-worker-run", { ...fields, result: "uncontrolled" });
-    return;
-  }
-  const nonce = crypto.randomUUID();
   const started = performance.now();
-  const { port1, port2 } = new MessageChannel();
   let settled = false;
-  const finish = (result: { result: "ok" | "replaced" | "timeout" | "failed"; run?: string }) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let port: MessagePort | undefined;
+  const finish = (result: {
+    result: "ok" | "replaced" | "timeout" | "failed" | "uncontrolled";
+    run?: string;
+  }): void => {
     if (settled) return;
     settled = true;
-    clearTimeout(timer);
-    port1.close();
-    diagnostics.local("approval-worker-run", {
-      ...fields,
-      ...result,
-      durationMs: Math.round(performance.now() - started),
-    });
+    try {
+      clearTimeout(timer);
+      port?.close();
+      diagnostics.local("approval-worker-run", {
+        ...fields,
+        ...result,
+        durationMs: Math.round(performance.now() - started),
+      });
+    } catch {
+      // Diagnostics never stop the watcher.
+    }
   };
-  const timer = setTimeout(() => {
-    finish({ result: "timeout" });
-  }, timeoutMs);
-  port1.addEventListener("message", (event: MessageEvent<unknown>) => {
-    const run = workerRunFromReply(event.data, nonce);
-    if (run === undefined) return;
-    finish({ run, result: container?.controller === worker ? "ok" : "replaced" });
-  });
-  port1.start();
-  try {
-    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the page's own controller
-    worker.postMessage({ type: WORKER_RUN_QUERY, nonce }, [port2]);
-  } catch {
-    finish({ result: "failed" });
-  }
+  return {
+    attach(worker) {
+      let attached: { nonce: string; port: MessagePort } | undefined;
+      try {
+        const nonce = crypto.randomUUID();
+        const channel = new MessageChannel();
+        port = channel.port1;
+        port.addEventListener("message", (event: MessageEvent<unknown>) => {
+          const run = workerRunFromReply(event.data, nonce);
+          if (run !== undefined) finish({ run, result: answeredBy(worker) });
+        });
+        port.start();
+        timer = setTimeout(() => {
+          finish({ result: "timeout" });
+        }, timeoutMs);
+        attached = { nonce, port: channel.port2 };
+      } catch {
+        finish({ result: "failed" });
+      }
+      return attached;
+    },
+    failed() {
+      finish({ result: "failed" });
+    },
+    unsent() {
+      finish({ result: "uncontrolled" });
+    },
+  };
 }
