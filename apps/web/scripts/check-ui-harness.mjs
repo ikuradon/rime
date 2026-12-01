@@ -11,7 +11,7 @@ const out = resolve(
 );
 const harness = process.env.VITE_RIME_UI_HARNESS === "1";
 const leave = process.env.VITE_RIME_LEAVE_CONFIRM === "1";
-// 試しのページの中身（Harness.svelte・HarnessOther.svelte・Counted.svelte）にだけある文字列。
+// 試しのページの中身（Harness.svelte・HarnessOther.svelte・Counted.svelte）と作り物の処理にだけある文字列。
 const harnessMarkers = [
   "シートの試し",
   "ガードのシート",
@@ -22,6 +22,8 @@ const harnessMarkers = [
   "ホームのガードのシート",
   "本物の見張りを始める（試し）",
   "rimeUiHarness",
+  // 接続アプリのページの作り物の処理（harness-clients.ts。docs/ui-s6-plan.md 4.3・5.2 の UI-S6a）。
+  "rime-ui-harness:clients",
 ];
 // leave-guard.ts の、試験用のビルドだけで残る印。
 const leaveMarkers = ["rimeLeaveConfirm", "armed"];

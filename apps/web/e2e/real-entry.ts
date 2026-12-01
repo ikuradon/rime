@@ -12,6 +12,8 @@ export interface HarnessApp {
   connect?: { shared?: boolean };
   /** 端末のシートの処理を作り物にする（`routes/ui-harness/harness-devices.ts`）。 */
   devices?: boolean;
+  /** 接続アプリのページの処理を作り物にする（`routes/ui-harness/harness-clients.ts`）。 */
+  clients?: { shared?: boolean };
 }
 
 /** この窓の文書（再読み込みの後も）を、作り物の起動で始める。`page.goto` より前に呼ぶ。 */

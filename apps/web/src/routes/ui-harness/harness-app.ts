@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/no-unsafe-type-assertion -- 試験用のビルドだけの、作り物のアカウント */
+/* oxlint-disable typescript/no-unsafe-type-assertion, import/max-dependencies -- 試験用のビルドだけの、作り物のアカウント */
 /**
  * UI-S2 の本物の入口（ホーム・端末・通知の設定・診断）を、サーバと rime-wasm なしで動かすための作り物の起動
  * （docs/ui-sheets.md 6.3 の UI-S2 のゲート）。`VITE_RIME_UI_HARNESS=1` のビルドだけに入る。
@@ -9,14 +9,17 @@
  * `app.init()` を呼ぶ（S1 の試しのページの試験と同じ）。
  *
  * 作り物のアカウントは版 1（`protocol: 1`）で、承認の見張り（版 2 だけ）は動かない。API はどれも失敗を返す。
+ * `clients.shared` のときだけ版 2 にする（承認の見張りは、空の承認待ちの箱を読むだけ）。
  */
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
 import { Connection } from "../../lib/storage/connection.ts";
 import type { Account } from "../../lib/ui/account-flow.ts";
 import type { AppState } from "../../lib/ui/app.svelte.ts";
+import { useHarnessClientEnv } from "../../lib/ui/client-sheets.ts";
 import { useHarnessConnectEnv } from "../../lib/ui/connect-flow.svelte.ts";
 import { useHarnessDeviceEnv } from "../../lib/ui/device-sheets.ts";
 import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
+import { harnessClientEnv, SIGNER, USER, type HarnessClientsConfig } from "./harness-clients.ts";
 import { harnessConnectEnv, type HarnessConnectConfig } from "./harness-connect.ts";
 import { harnessDeviceEnv } from "./harness-devices.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
@@ -33,6 +36,11 @@ interface HarnessAppConfig {
   connect?: HarnessConnectConfig;
   /** 端末のシートの処理（追加・照合・失効・復旧キット）を作り物にする（`harness-devices.ts`）。 */
   devices?: boolean;
+  /**
+   * 接続アプリのページの処理（一覧・承認・縮小・切断・再開）を作り物にする（`harness-clients.ts`）。作り物の
+   * アカウントに、ページが読む signer・user の鍵と、`shared` なら版 2 を足す。
+   */
+  clients?: HarnessClientsConfig;
 }
 
 const KEY = "rimeUiHarnessApp";
@@ -56,16 +64,24 @@ function failing(): Promise<never> {
   return Promise.reject(new Error("ui-harness: no server"));
 }
 
-function fakeAccount(): Account {
+function fakeAccount(clients: HarnessClientsConfig | undefined): Account {
   const api = {
-    protocol: 1,
+    protocol: clients?.shared === true ? 2 : 1,
     origin: location.origin,
     now: () => Math.floor(Date.now() / 1000),
     request: failing,
     withRequestTimeout: () => api,
     withSignal: () => api,
   };
-  return { accountId: "a".repeat(64), key: { publicKey: self }, api } as unknown as Account;
+  const account = { accountId: "a".repeat(64), key: { publicKey: self }, api };
+  if (clients === undefined) return account as unknown as Account;
+  // 接続アプリのページの `settings()` が読む鍵と、版 2 の承認の見張りが読む保存（空の承認待ちの箱）。
+  return {
+    ...account,
+    log: {},
+    identity: { signer: { groupKey: SIGNER }, user: { groupKey: USER } },
+    ...(clients.shared === true ? { rt: { db: new Connection() } } : {}),
+  } as unknown as Account;
 }
 
 function fakeList(kits: number): DeviceList {
@@ -93,7 +109,8 @@ function finish(app: AppState, config: HarnessAppConfig): void {
   if (config.phase === "ready") {
     if (config.connect !== undefined) useHarnessConnectEnv(harnessConnectEnv(config.connect));
     const list = fakeList(config.kits ?? 0);
-    app.account = fakeAccount();
+    if (config.clients !== undefined) useHarnessClientEnv(harnessClientEnv(config.clients));
+    app.account = fakeAccount(config.clients);
     app.list = list;
     app.publishedMembers = new Set(list.devices.map((entry) => entry.device_key));
     app.persistent = true;
