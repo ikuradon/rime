@@ -87,6 +87,8 @@
 
   // 試験用のビルドだけ、本物の入口の試験のために作り物の起動を選べる（docs/ui-sheets.md 6.3）。製品には入らない。
   const harnessApp = RIME_UI_HARNESS ? import("./ui-harness/harness-app.ts") : undefined;
+  // 試験用のビルドだけ、シートの積み直しを止める仕掛け（docs/ui-s5-plan.md 8.4）。
+  const harnessGate = RIME_UI_HARNESS ? import("./ui-harness/RestackGate.svelte") : undefined;
 
   // 復旧ページは自分で IndexedDB とロックを扱うので、そこでは起動しない（出たあとに起動する）。
   $effect(() => {
@@ -311,6 +313,9 @@
       {/if}
       {@render children()}
     </div>
+    {#if harnessGate !== undefined}
+      {#await harnessGate then gate}<gate.default />{/await}
+    {/if}
     {#if app.phase === "ready" && !focused}
       <nav class="tabbar" aria-label="メインメニュー">
         {#each tabs as tab (tab.href)}

@@ -281,7 +281,6 @@ export const SAS_FLOW_BASELINE: Record<FlowPoint, FlowObserved | FlowNumbers> = 
 };
 
 /** 8.3 の S5a の確かめのうち、値で残すもの（`8.3-1`）。8.3-2・8.3-3 は試験の中の等しさ（同期の受け取り・同じ物）。 */
-/** 8.3 の S5a の確かめのうち、値で残すもの（`8.3-1`）。8.3-2・8.3-3 は試験の中の等しさ（同期の受け取り・同じ物）。 */
 export const SAS_CHECKS = {
   "8.3-1": {
     // 相手の端末がまだ有効でない: `completed()` は偽、S5b の条件（`attemptAdded`）は `absent`。

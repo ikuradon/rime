@@ -663,13 +663,25 @@ export class SheetController {
     // 確かめの窓を出している間は、窓を出す前に覚えた位置をそのまま使う（窓の中のボタンで上書きしない）。窓を出さない
     // 積み直し（`hold`）の焦点は、窓の戻り先（`#returnFocus`）に残さない（次に開く窓の戻り先を変えない）。
     const focus = this.confirming === null ? sheetFocus() : null;
+    // 戻るを押した時点の段階を写す（docs/ui-s5-plan.md 2.2 の「積み直しの最中の変化」）。積み直しの `await` の間に
+    // 段階が進んだ・操作が終わった（ガードが外れた）・別の試行になったら、新しい段階の窓を選び直しなしで出さない。
+    const pressed = this.guarded ? (this.#guard()?.stage ?? null) : null;
     await this.#step("restacking", () =>
       this.#own(withSheet(new URL(location.href), this.#options.kinds, current), {
         state: { sheetDoc: docId, sheetSeq: (sequence += 1) },
       }),
     );
+    if (this.sheet === null) return;
     const guard = this.guarded ? this.#guard() : null;
-    if (guard === null || this.sheet === null) return;
+    if (pressed !== null && guard?.stage !== pressed && this.confirming === null) {
+      this.notice = STAGE_CHANGED;
+      this.#reasonStage = null;
+      void afterTick(() => {
+        document.querySelector<HTMLElement>("dialog.sheet h2")?.focus();
+      });
+      return;
+    }
+    if (guard === null) return;
     if (guard.hold === true) {
       this.#showReason(guard);
       return;

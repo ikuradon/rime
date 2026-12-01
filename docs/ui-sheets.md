@@ -622,6 +622,38 @@ L95・L97 のとおり、**再読み込みでシートを開き直す**。ただ
   ガードは外れる。成功の「端末が追加されました。」と失敗の理由の文は今のまま、シートの中に出す。シートを閉じたあと一覧の
   上に移るのは**成功の文だけ**（ページの文）。失敗の理由の文は照合の部品の中の文なので、「照合画面を閉じる」やシートを
   閉じると消える（今の照合の画面と同じ。直し 1、レビュー t279 の F4）。
+- **実装（UI-S5b）**: 上の S4 の形（`hold`）を、この契約に置き換えた（[ui-s5-plan.md](ui-s5-plan.md) 2 章・3 章）。
+  - 試行（`apps/web/src/lib/ui/d1-sas-attempt.svelte.ts` の `D1SasAttempt`）はルートの部品が持つ。シートの中の
+    `D1SasPanel.svelte` は表示だけ。段階は `preparing`・`waiting`・`comparing`・`waiting-mac`・`verified`・`completing`・
+    `ending`・`ended` で、前にしか進まない。ガード（`device-sheets.ts` の `sasGuard`）の段階の鍵は `sas:<試行の id>:<段階>`
+    （契約 2）。`ending`（照合の前の失敗の終端の後）と `ended` はガードなし。
+  - 一つの経路（契約 1）: 「×」（照合の前は「中止」、照合済みは「閉じる…」）・Esc・同じ文書の中の戻る・アプリの中の
+    遷移・照合の欄の「中止する」「閉じる…」は、どれも制御の閉じる経路（`requestClose`）を通り、確かめの窓で決めたときだけ
+    ガードの `stop` を一回呼ぶ。背景・引くは理由の一行（照合の前「照合中は、下に引いても外を押しても閉じません。」、照合済み
+    「追加を進めている間は、下に引いても外を押しても閉じません。」）。照合済みで別のルートへ移るときは「この画面を離れ
+    ますか？」の行き先の文（ui-s5-plan.md 4 章）。D2（`/join` の `SasSession.svelte`）は変えていない。
+  - 拒否した戻るの積み直し（制御の `#restack`）は、押した時点のガードの段階の鍵を写し、積み直しの後に違えば（段階が
+    進んだ・試行が終わった・別の試行）窓を出さず「状態が変わりました。もう一度選んでください。」とシートの見出しへの焦点
+    （ui-s5-plan.md 2.2。全てのシートに共通の変更）。
+  - 中止の文（契約 3）: 照合の前の止めは、要求ごとの理由の物（`StopRequested`）を記録してから `controls.reject()`
+    （`controls` があるとき）か `local.abort(reason)`。その呼び出しの中で終端を受けた（`reject` は `aborted:cancelled`、
+    `abort` は `aborted:closed`）か、`run` が同じ物で終わったときだけ「照合を中止しました。この端末からは追加を進めて
+    いません。」。それまでは「照合を止めています…」。別の理由で終わったら、その理由の文（シートの操作の句を除いた形）。
+    理由を言えなければ「照合は終わりました。この端末からは追加を進めていません。」。止めた後に照合済みへ進んだら、
+    照合済みの扱い。
+  - 照合済みで閉じた（契約 4）: いつも `local.abort()`。`run` が返った後に、試行のアカウントの API の副作用の無い
+    `devices()` で読み、`attemptAdded`（`qr-offer.ts`。`completed()` と同じ条件の一か所）を当てる。表示のための取り直し
+    （`app.refresh(account_id)`）は、応答の `account_id` が試行のアカウントと違えば一覧に代入せず「一覧を更新できません
+    でした。…」。読み直しは直列で、最後に始めたものだけを採る。鍵を受ける前に閉じた試行は「追加が済んだかは確かめられて
+    いません。端末の一覧で確かめてください。」（読まない）。
+  - 精算（ui-s5-plan.md 2.7）: 閉じた試行はガードに戻らない。`run` が返るまで（BFCache の前の旧 `run` を含む）は、
+    入力の段階に「前の照合を止めています。終わるまで待ってください。」（照合済みは「前の追加の手順を止めています。…」）を
+    出し、「絵文字で照合する」と「追加する」を押せない（開始の関数の入口でも見る）。待ち時間の上限（20 秒）を越えたら
+    一覧の上の文だけを替える。照合コードの欄（`SasCodeEntry.svelte`、SAS-C の C2 の受け口）は、閉じる・「照合画面を
+    閉じる」・BFCache で作り直す。
+  - 成功の最後の表示（ui-s5-plan.md 7 章）: 「端末が追加されました。」を照合の欄の見出しのすぐ下に出し、焦点をこの文へ
+    移し（制御の焦点の戻しの後）、ボタンは「閉じる」。「照合画面を閉じる」は失敗の後（`run` が返った後）だけ。シートの
+    上の方の通知には SAS の成功を出さない。閉じたら一覧の上に一つ。
 
 ### 4.4 ページを閉じる・再読み込み・文書を離れる戻る・別の画面へ移る
 
@@ -827,6 +859,17 @@ PC（1280×800）、幅の境目（40rem の前後）と高さの境目（30rem 
   と `apps/web/src/lib/ui/sas-relay.integration.spec.ts` が飛ばされずに通ること。D1（`/devices`）と D2（`/join`）の
   今の UI の試験（`devices/page.svelte.spec.ts`、`join/page.svelte.spec.ts`、`SasSession.svelte.spec.ts`、
   `SasFailure.svelte.spec.ts`、`SasPublication.svelte.spec.ts`）が通ること。
+
+- 実装（UI-S5b）の試験: `apps/web/src/lib/ui/d1-sas-attempt.svelte.spec.ts`（段階、契約 3 の証拠と判定の表、契約 4 の
+  読み直しの結果・直列・表示の取り直しのアカウント違い、2.7 の上限、`attemptAdded`）、`D1SasPanel.svelte.spec.ts`・
+  `SasCodeEntry.svelte.spec.ts`、`apps/web/src/lib/ui/sas-stop.integration.spec.ts`（本物の試行で S5a の基準と同じ観測の
+  点を止め、要求の数が基準以下）、`apps/web/e2e/sheet-devices-sas.spec.ts`（段階 × 入力元の表と成功の最後の表示）、
+  `sheet-devices-sas-race.spec.ts`（`waiting-mac` の窓の直後の照合済み、止めた要求と同時の失敗、止めた後の照合済み、
+  遅れた読み直し、Esc の連打、積み直しの保留中の変化、失敗の後片付けの保留、表示の取り直しのアカウント違い）、
+  `sheet-devices-sas-entry.spec.ts`（戻る・進む、同じ・別のルートへのリンク、再読み込み、直リンク、精算中の開き直し、
+  R1c）、`devices-sas-bfcache-build.spec.ts`、`devices-sas-leave-build.spec.ts`。S5a の基準の二つ
+  （`sas-baseline.integration.spec.ts`・`devices-sas-regression.spec.ts`）は、「S5 で変わる」行の操作の経路と文のほかは
+  変えずに通し、変えた行の S5a の値を残して数が以下であることを比べる。
 
 **UI-S6 のゲート（HIGH_RISK）。** 実装の計画（計画レビューの対象）は [ui-s6-plan.md](ui-s6-plan.md)。
 

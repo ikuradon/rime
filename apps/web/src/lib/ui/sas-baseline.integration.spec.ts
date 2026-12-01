@@ -6,19 +6,15 @@ import { devices } from "../account/index.ts";
 import {
   available,
   launchDeviceServer,
-  requestUrl,
   type DeviceServer,
 } from "../account/integration-support.ts";
-import { isRecord } from "../api/error.ts";
 import { ApiFailure } from "../api/index.ts";
 import type { SasView } from "../pairing/sas-driver.ts";
 import { RegistrationBusy, SasStartRejected } from "../storage/index.ts";
-import { freshFactory, rawGet, tab } from "../storage/test-support.ts";
+import { freshFactory, tab } from "../storage/test-support.ts";
 import type { Account } from "./account-flow.ts";
-import { pollJoining } from "./device-flow.ts";
 import { browser, registerOwner, required, stubStorage } from "./flow-support.ts";
-import type { BrowserOffer } from "./qr-offer.ts";
-import type { Runtime } from "./runtime.ts";
+import { attemptAdded, type BrowserOffer } from "./qr-offer.ts";
 import {
   SAS_CHECKS,
   SAS_FLOW_BASELINE,
@@ -26,8 +22,23 @@ import {
   type FlowObserved,
   type FlowPoint,
 } from "./sas-baseline-values.ts";
-import { joinSas, offerSas, SasEnded, type SasControls, type SasUi } from "./sas-flow.ts";
+import { offerSas, SasEnded, type SasControls, type SasUi } from "./sas-flow.ts";
 import { sleep } from "./time.ts";
+import {
+  activated,
+  atRecord,
+  clock,
+  counts,
+  firstRead,
+  isStart,
+  observed,
+  peerState,
+  randomSid,
+  receiver,
+  records,
+  type Observed,
+  type Sent,
+} from "./sas-integration/integration-support.ts";
 
 /*
  * UI-S5a: SAS のシートの退行なしの基準（docs/ui-s5-plan.md 4.1・8.3・11.2 の S5a。UI-S6a の基準と同じ形）。
@@ -38,6 +49,9 @@ import { sleep } from "./time.ts";
  * 4.1 の「S5 で変わる」行（N2a・N2b・N3・N6a〜c・N7・N8）の操作の経路と文のほかは変えずに通す（数は基準以下）。
  *
  * ページの側（画面の文・呼び出しの数・ガード・再読み込み・タブ・リンク・R1c）は `e2e/devices-sas-regression.spec.ts`。
+ * UI-S5b: 同じ観測の点と数え方で、本物の試行（`D1SasAttempt` と `runD1Sas`）の止め方を `sas-stop.integration.spec.ts`
+ * で測り、ここの基準の値（`SAS_FLOW_BASELINE`）以下であることを比べる（L125 の 1・2）。共通の手順は
+ * `sas-integration/integration-support.ts` に移した（中身は変えていない）。
  *
  * `d1Page` は、main のページの手順をそのまま写したもの（S5b では、この写しを試行 `D1SasAttempt` に替えてよい。比べる
  * のは数）:
@@ -82,180 +96,12 @@ function nextInvite(): number {
   return used;
 }
 
-/** 相手の端末（D2）が有効になるまで、新しい端末の確かめ（`pollJoining`）を繰り返す。 */
-async function activated(rt: Runtime, attempt: Parameters<typeof pollJoining>[1]) {
-  for (let tries = 0; tries < 100; tries += 1) {
-    // oxlint-disable-next-line eslint/no-await-in-loop -- the new device's poll
-    const joined = await pollJoining(rt, attempt);
-    if (joined !== null) return joined;
-    // oxlint-disable-next-line eslint/no-await-in-loop -- the new device's poll
-    await sleep(100);
-  }
-  throw new Error("expected an active receiver");
-}
-
 /** S5b の「止めた要求ごとの理由の物」（docs/ui-s5-plan.md 2.4 の `StopRequested`）の代わり。同じ realm の Error の子。 */
 class StopRequested extends Error {
   constructor(readonly point: string) {
     super("stop requested");
     this.name = "StopRequested";
   }
-}
-
-// ---- 通信の観測と止め ----
-
-interface Sent {
-  method: string;
-  path: string;
-  /** 本文の `kind`（中継）・`step`（登録）。 */
-  tag: string | undefined;
-  forwarded: boolean;
-}
-
-interface Hold {
-  match: (sent: Sent) => boolean;
-  /** "request": 届ける前に止める。"response": 届けて、応答を返す前に止める。 */
-  at: "request" | "response";
-  reached: PromiseWithResolvers<Sent>;
-  release: PromiseWithResolvers<void>;
-}
-
-function shape(input: string | URL | Request, options?: RequestInit): Omit<Sent, "forwarded"> {
-  const path = new URL(requestUrl(input)).pathname
-    .replace(/\/v1\/pairings\/[a-f0-9]{32}/u, "/v1/pairings/:sid")
-    .replace(/\/v1\/enrollments\/[^/]+/u, "/v1/enrollments/:id");
-  let tag: string | undefined;
-  const body = options?.body;
-  if (body instanceof Uint8Array) {
-    try {
-      const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
-      if (isRecord(parsed)) {
-        if (typeof parsed["kind"] === "string") tag = parsed["kind"];
-        else if (typeof parsed["step"] === "string") tag = parsed["step"];
-      }
-    } catch {
-      tag = undefined;
-    }
-  }
-  return { method: options?.method ?? "GET", path, tag };
-}
-
-function abortError(): DOMException {
-  return new DOMException("aborted", "AbortError");
-}
-
-/** D1 の通信: すべての要求を記録し、試験が決めた一つを止められる。止めた後に signal が止まっていれば届けない（fetch と同じ）。 */
-function observed(relay: DeviceServer) {
-  const sent: Sent[] = [];
-  const holds: Hold[] = [];
-  let alterAccount = false;
-  const transport: typeof fetch = async (input, options) => {
-    const entry: Sent = { ...shape(input, options), forwarded: false };
-    sent.push(entry);
-    const hold = holds.find((candidate) => candidate.match(entry));
-    if (hold !== undefined) holds.splice(holds.indexOf(hold), 1);
-    if (hold?.at === "request") {
-      hold.reached.resolve(entry);
-      await hold.release.promise;
-    }
-    if (options?.signal?.aborted === true) throw abortError();
-    entry.forwarded = true;
-    const response = await relay.forward(input, options);
-    if (hold?.at === "response") {
-      hold.reached.resolve(entry);
-      await hold.release.promise;
-    }
-    if (alterAccount && entry.method === "GET" && entry.path === "/v1/devices" && response.ok) {
-      const list: unknown = await response.json();
-      if (!isRecord(list)) throw new Error("expected a device list");
-      return Response.json({ ...list, account_id: "f".repeat(64) });
-    }
-    return response;
-  };
-  return {
-    transport,
-    sent,
-    /** 次に `match` に合う要求を止める。 */
-    hold(match: (sent: Sent) => boolean, at: Hold["at"] = "request") {
-      const entry: Hold = {
-        match,
-        at,
-        reached: Promise.withResolvers<Sent>(),
-        release: Promise.withResolvers<void>(),
-      };
-      holds.push(entry);
-      return {
-        reached: entry.reached.promise,
-        release: () => {
-          entry.release.resolve();
-        },
-      };
-    },
-    alterAccount(value: boolean) {
-      alterAccount = value;
-    },
-  };
-}
-
-type Observed = ReturnType<typeof observed>;
-
-const isStart = (entry: Sent) => entry.method === "POST" && entry.path === "/v1/enrollments";
-const isRelay = (entry: Sent) => entry.path.startsWith("/v1/pairings/");
-
-function counts(log: Sent[]) {
-  const forwarded = log.filter((entry) => entry.forwarded);
-  return {
-    relay: forwarded.some((entry) => isRelay(entry)),
-    relayCancel: forwarded.filter(
-      (entry) => isRelay(entry) && entry.method === "POST" && entry.tag === "cancel",
-    ).length,
-    starts: forwarded.filter((entry) => isStart(entry)).length,
-    contributions: forwarded.filter((entry) => entry.tag === "reshare_contribution").length,
-    cleanup: forwarded.filter(
-      (entry) => entry.path.startsWith("/v1/enrollments/") && entry.tag === "cancel",
-    ).length,
-  };
-}
-
-// ---- 二台 ----
-
-/** 照合コードを持つ D2（`joinSas`）。 */
-function receiver(rt: Runtime) {
-  const control = new AbortController();
-  const code = Promise.withResolvers<string>();
-  const ready = Promise.withResolvers<void>();
-  let controls: SasControls | undefined;
-  const ui: SasUi = {
-    onControls(value) {
-      controls = value;
-    },
-    onView(view) {
-      if (view.phase === "waiting") code.resolve(view.sid);
-      if (view.phase === "comparing") ready.resolve();
-    },
-    sleep: (_ms, signal) => sleep(100, signal),
-  };
-  const join = joinSas(rt, ui, undefined, control.signal);
-  void join.catch(() => {});
-  return {
-    code: Promise.race([
-      code.promise,
-      join.then(() => {
-        throw new Error("receiver ended before publication");
-      }),
-    ]),
-    ready: ready.promise,
-    join,
-    confirm: () => required(controls, "D2 controls").confirm(),
-    async close() {
-      control.abort();
-      const joined = await join.catch(() => null);
-      if (joined !== null) {
-        await joined.attempt.releaseLease().catch(() => {});
-        joined.attempt.free();
-      }
-    },
-  };
 }
 
 type Outcome = FlowObserved["outcome"];
@@ -389,17 +235,6 @@ function d1Page(owner: Account, sid: string) {
 
 type D1Page = ReturnType<typeof d1Page>;
 
-async function records(rt: Runtime): Promise<number> {
-  const starts = await rawGet(rt.db, "meta", `sas:${rt.origin}:starts`);
-  return Array.isArray(starts) ? starts.length : 0;
-}
-
-async function peerState(owner: Account, peer: string | undefined): Promise<FlowObserved["peer"]> {
-  if (peer === undefined) return "absent";
-  const list = await devices(owner.api);
-  return list.devices.find((device) => device.device_key === peer)?.state ?? "absent";
-}
-
 async function tally(
   owner: Account,
   net: Observed,
@@ -441,11 +276,6 @@ function expectBaseline(point: FlowPoint, actual: FlowObserved | FlowNumbers): v
   expect({ point, ...actual }).toEqual({ point, ...SAS_FLOW_BASELINE[point] });
 }
 
-const randomSid = () =>
-  Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-    byte.toString(16).padStart(2, "0"),
-  ).join("");
-
 // ---- N1・N12: 照合を一回、一致して成功。終わった後に同じ照合コード ----
 
 test.skipIf(!available)(
@@ -480,29 +310,6 @@ test.skipIf(!available)(
 );
 
 // ---- N2a・N2b: 準備中（P0・P1・P2）に照合の画面の「中止する」 ----
-
-/** P1: `recordSasStart` の取引の中で、記録の行を書いた直後（取引はまだ確定せず、止めれば書かれない）。 */
-function atRecord(action: () => void): void {
-  // oxlint-disable-next-line typescript/unbound-method -- rebound to the intercepted object store
-  const add = IDBObjectStore.prototype.add;
-  let once = true;
-  vi.spyOn(IDBObjectStore.prototype, "add").mockImplementation(function (
-    this: IDBObjectStore,
-    value: unknown,
-    key?: IDBValidKey,
-  ) {
-    const request = add.call(this, value, key);
-    if (once && typeof key === "string" && /^sas:.*:sid:[a-f0-9]{32}$/u.test(key)) {
-      once = false;
-      action();
-    }
-    return request;
-  });
-}
-
-const clock = (entry: Sent) => entry.method === "GET" && entry.path === "/v1/server";
-const firstRead = (entry: Sent) =>
-  entry.method === "GET" && entry.path === "/v1/pairings/:sid/messages";
 
 test.skipIf(!available).each([
   ["N2a-P0", "P0"],
@@ -634,20 +441,21 @@ test.skipIf(!available).each([
         held = net.hold(isStart, "response");
         other = net.hold(isStart);
       } else {
-        // 両方の応答の後、`completed()` の確かめ（一覧の読み取り）の間。
-        held = net.hold((entry) => entry.method === "GET" && entry.path === "/v1/devices");
+        // 両方の応答の後、`completed()` の確かめ（一覧の読み取り）の間。`offerSas` が返った後（`job` が置かれた後）の
+        // 最初の一覧の読み取りだけに合う一つの保留にする（L125 の 3: 返った後に張り直すと、マイクロタスクの順で最初の
+        // `completed()` の読み取りを逃し、2 回目で止まることがあった）。開始の前の一覧の読み取りは届ける。
+        held = net.hold(
+          (entry) =>
+            entry.method === "GET" && entry.path === "/v1/devices" && d1.job() !== undefined,
+        );
       }
       await d1.match();
       await d2.confirm();
       const joined = required(await d2.join, "verified receiver");
       peer = joined.attempt.key.publicKey;
-      if (where === "V2") {
-        // 開始の前の一覧の読み取りは届ける。`offerSas` が返った後の読み取りで止める。
-        held.release();
-        await d1.offered;
-        held = net.hold((entry) => entry.method === "GET" && entry.path === "/v1/devices");
-      }
       await held.reached;
+      // V2: 止めたのは、最初の `completed()` の一覧の読み取り（L125 の 3）。
+      expect(where !== "V2" || d1.calls().completedCalls === 1).toBe(true);
       // V1: 片方の応答を保留した時点から観測する。main は二本目もすぐ発行する（`qr-offer.ts:150-153` の並行）ので
       // 到達を待つが、到達は止める条件にしない（S5b で二本目を発行しなければ、上限の後にそのまま止める）。
       if (other !== undefined) await Promise.race([other.reached, sleep(5000)]);
@@ -793,21 +601,15 @@ function settle(promise: Promise<boolean>) {
   );
 }
 
-/** S5b の `attemptAdded`（docs/ui-s5-plan.md 2.5）の条件。S5a では製品に置かないので、試験の中の基準の写し。 */
+/**
+ * docs/ui-s5-plan.md 2.5 の `attemptAdded`（UI-S5b で製品に置いた。L120: S5a の試験の中の写しを本物に替えた）。
+ * 試験の呼び方（組の id を scope に含める）に合わせるだけの薄い包み。
+ */
 function attemptAddedReference(
   list: DeviceList,
   scope: { account: string; peer: string; pairs: { user: string; signer: string } },
-): "added" | "peer-active" | "absent" | "mismatch" {
-  if (list.account_id !== scope.account) return "mismatch";
-  const target = list.devices.find((device) => device.device_key === scope.peer);
-  if (target?.state !== "active") return "absent";
-  const has = (purpose: "user" | "signer", id: string) =>
-    target.pairs.some(
-      (pair) => pair.state === "active" && pair.purpose === purpose && pair.pair_id === id,
-    );
-  return has("user", scope.pairs.user) && has("signer", scope.pairs.signer)
-    ? "added"
-    : "peer-active";
+): ReturnType<typeof attemptAdded> {
+  return attemptAdded(list, scope, scope.pairs);
 }
 
 test.skipIf(!available)(

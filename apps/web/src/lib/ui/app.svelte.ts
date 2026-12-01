@@ -91,8 +91,12 @@ export class AppState {
     }
   }
 
-  /** 端末一覧を取り直す。 */
-  async refresh(): Promise<DeviceList | undefined> {
+  /**
+   * 端末一覧を取り直す。`expected`（アカウントの id）を渡すと、応答の `account_id` が違うときは代入せず `undefined`
+   * （照合済みで閉じた試行の表示のための取り直し。docs/ui-s5-plan.md 11.2 の S5b）。`live` を渡すと、それが偽に
+   * なった（頼んだ試行が失効した）ときは代入しない（UI-S5b 直し 1 の F2。代入の直前に確かめる）。渡さなければ今のまま。
+   */
+  async refresh(expected?: string, live?: () => boolean): Promise<DeviceList | undefined> {
     const account = this.account;
     if (account === undefined) return undefined;
     const { rt, key, accountId } = account;
@@ -105,10 +109,12 @@ export class AppState {
       const list = await devices(
         account.api.withSignal(AbortSignal.timeout(DEVICE_REFRESH_TIMEOUT_MS)),
       );
+      if (expected !== undefined && list.account_id !== expected) return undefined;
+      if (live?.() === false) return undefined;
       await confirmRevokedPairs(rt.wasm, rt.db, ref, list).catch(() => {
         console.warn("Could not save revoked device pairs");
       });
-      if (this.account !== account) return undefined;
+      if (this.account !== account || live?.() === false) return undefined;
       this.list = list;
       return list;
     } catch (error) {

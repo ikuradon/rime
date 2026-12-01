@@ -36,6 +36,7 @@
     onMatch,
     onDifferent,
     onCancel,
+    verifiedLabel = "中止する",
   }: {
     role: "d1" | "d2";
     view: SasView;
@@ -43,6 +44,8 @@
     onMatch: () => void;
     onDifferent: () => void;
     onCancel: () => void;
+    /** 照合済みのボタンの名前（D1 は L99 の「閉じる…」。D2 は今の「中止する」のまま。docs/ui-sheets.md 4.3 の契約 1）。 */
+    verifiedLabel?: string;
   } = $props();
 
   const minutes = $derived(Math.floor(remainingSeconds / 60));
@@ -92,7 +95,7 @@
   {:else if view.phase === "verified"}
     <p role="status">この端末で絵文字の照合を確認しました。端末の追加を続けています…</p>
     <div class="actions">
-      <button type="button" class="secondary" onclick={onCancel}>中止する</button>
+      <button type="button" class="secondary" onclick={onCancel}>{verifiedLabel}</button>
     </div>
   {:else if view.phase === "aborted"}
     <p class="error" role="alert">{reasons[view.reason ?? "closed"]}</p>

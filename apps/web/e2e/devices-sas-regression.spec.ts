@@ -9,6 +9,11 @@
 // N3・N6a〜c・N7・N8）の操作の経路と文のほかは変えずに通す（数は基準以下）。
 //
 // 流れの側（実 WASM・実サーバの数）は `src/lib/ui/sas-baseline.integration.spec.ts`。
+//
+// UI-S5b（docs/ui-s5-plan.md 11.2 の S5b）: 「S5 で変わる」行（N2a・N2b・N3・N5・N6a〜c・N7・N8）は、操作の経路を
+// 確かめの窓に替え、文の期待を S5b の値にした。S5a の値は `SAS_PAGE_BASELINE_S5A` にそのまま残し、各数（calls・sas）が
+// S5a 以下であることを同じ試験の中で比べる（`expectNotAbove`）。画面の側の `starts` などの sas の数は作り物をどこまで
+// 進めたかの数で、製品の要求の数ではない（L125 の 1）。要求の数は流れの側（`sas-stop.integration.spec.ts`）で比べる。
 import { expect, test, type Locator, type Page, type Worker } from "@playwright/test";
 import {
   devicesHook,
@@ -25,6 +30,7 @@ import {
 } from "./real-entry.ts";
 import {
   SAS_PAGE_BASELINE,
+  SAS_PAGE_BASELINE_S5A,
   type LandingObserved,
   type NumbersObserved,
   type PageObserved,
@@ -36,8 +42,8 @@ import { confirmQuery, controlled } from "./support.ts";
 const TITLE = "端末を追加";
 const ADDED = "端末が追加されました。";
 const SID = "cd".repeat(16);
-const HOLD =
-  "照合の途中は、このシートを閉じません。止めるときは、照合の画面の中止のボタンを押してください。";
+const REASON_BEFORE = "照合中は、下に引いても外を押しても閉じません。";
+const REASON_VERIFIED = "追加を進めている間は、下に引いても外を押しても閉じません。";
 const confirmPage = new RegExp(`/confirm\\?${confirmQuery}$`, "u");
 
 type Point = "P0" | "P1" | "P2" | "waiting" | "comparing" | "waiting-mac" | "V0" | "V1" | "V2";
@@ -117,13 +123,22 @@ async function numbers(page: Page): Promise<NumbersObserved> {
   };
 }
 
-/** シートの中の文（alert・status）とボタン、ページの呼び出しの数、作り物の今の点。 */
+/**
+ * シートの中の文（alert・status）とボタン、ページの呼び出しの数、作り物の今の点。シートが閉じていれば（S5b の
+ * 確かめて閉じた行）、一覧の上の文（`list`。main の alert・status）も読む。
+ */
 async function observe(page: Page): Promise<PageObserved> {
   const sheet = addSheet(page);
   const open = (await sheet.count()) > 0;
   const texts = async (role: "alert" | "status") =>
     open ? (await sheet.getByRole(role).allInnerTexts()).map((text) => text.trim()) : [];
+  const list = open
+    ? undefined
+    : (await page.getByRole("main").locator("[role=alert], [role=status]").allInnerTexts()).map(
+        (text) => text.trim(),
+      );
   return {
+    ...(list !== undefined && { list }),
     sheet: open,
     alert: await texts("alert"),
     status: await texts("status"),
@@ -148,6 +163,44 @@ function expectBaseline(
     // oxlint-disable-next-line eslint/no-console -- measuring the baseline
     console.log(`BASELINE ${point} ${JSON.stringify(actual)}`);
   expect({ row: point, ...actual }).toEqual({ row: point, ...SAS_PAGE_BASELINE[point] });
+  expectNotAbove(point, actual);
+}
+
+/** 各数（calls・sas）が S5a の値以下（docs/ui-s5-plan.md 4.1・11.2 の S5b）。 */
+function expectNotAbove(
+  point: PagePoint,
+  actual: PageObserved | NumbersObserved | SuccessObserved | LandingObserved,
+): void {
+  const before = SAS_PAGE_BASELINE_S5A[point];
+  if (!("calls" in actual) || !("calls" in before)) return;
+  for (const group of ["calls", "sas"] as const)
+    for (const [key, value] of Object.entries(actual[group]))
+      expect(value, `${point} ${group}.${key}`).toBeLessThanOrEqual(
+        (before[group] as Record<string, number>)[key] ?? Number.NaN,
+      );
+}
+
+/** 確かめの窓（題と本文）を確かめてから、`choice` を押す。 */
+async function answer(page: Page, title: string, body: string, choice: string): Promise<void> {
+  const window = page.getByRole("alertdialog");
+  await expect(window).toBeVisible();
+  await expect(window).toHaveAccessibleName(title);
+  await expect(window).toHaveAccessibleDescription(body);
+  await window.getByRole("button", { name: choice, exact: true }).click();
+  await expect(window).toHaveCount(0);
+}
+
+const BODY_PREPARING =
+  "中止すると、この照合は続けられません。この端末からは追加を進めません。入力した照合コードは、もう使えないことがあります。追加し直すときは、新しい照合コードから始めます。";
+const BODY_COMPARING =
+  "中止すると、この照合は続けられません。この端末からは追加を進めません。追加し直すときは、新しい照合コードから始めます。";
+const BODY_VERIFIED =
+  "照合は済み、この端末で追加を進めています。閉じると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、閉じたあと一覧を読み直して確かめます。";
+
+/** S5b: シートが閉じ、一覧の上に文が出るのを待つ。 */
+async function closedWith(page: Page, text: string): Promise<void> {
+  await expect(addSheet(page)).toHaveCount(0);
+  await expect(page.getByRole("main").getByText(text, { exact: true })).toBeVisible();
 }
 
 /** 照合の試行が終わった（照合の部品の `pending` が偽になり「照合画面を閉じる」が出た）。 */
@@ -203,8 +256,10 @@ test.describe("SAS の基準（画面の側）", () => {
       await begin(page);
       await advanceTo(page, at);
       await expect(addSheet(page).getByText("照合の準備中です。")).toBeVisible();
+      // S5b: 照合の画面の「中止する」は確かめの窓を通る。文は閉じた後の一覧の上（2.4）。
       await addSheet(page).getByRole("button", { name: "中止する" }).click();
-      await ended(page);
+      await answer(page, "照合を中止しますか？", BODY_PREPARING, "中止して閉じる");
+      await closedWith(page, "照合を中止しました。この端末からは追加を進めていません。");
       expectBaseline(row, await observe(page));
     });
   }
@@ -213,9 +268,9 @@ test.describe("SAS の基準（画面の側）", () => {
     ["N3", "waiting", "中止する"],
     ["N4", "comparing", "違う・中止"],
     ["N5", "waiting-mac", "中止する"],
-    ["N6a-V0", "V0", "中止する"],
-    ["N6b-V1", "V1", "中止する"],
-    ["N6c-V2", "V2", "中止する"],
+    ["N6a-V0", "V0", "閉じる…"],
+    ["N6b-V1", "V1", "閉じる…"],
+    ["N6c-V2", "V2", "閉じる…"],
   ] as const) {
     test(`${row} ${at} で照合の画面の「${button}」`, async ({ page }) => {
       await start(page);
@@ -223,14 +278,39 @@ test.describe("SAS の基準（画面の側）", () => {
       await begin(page);
       await advanceTo(page, at);
       if (at === "V2") await checking(page);
-      await addSheet(page).getByRole("button", { name: button }).click();
+      // 照合の欄の中のボタン（照合済みでは、シートの「×」の替わりも同じ「閉じる…」）。
+      await addSheet(page)
+        .getByRole("region", { name: "絵文字で照合する" })
+        .getByRole("button", { name: button })
+        .click();
+      if (row === "N4") {
+        // 「違う・中止」は確かめずに止まる（変わらない）。
+        await ended(page);
+        expectBaseline(row, await observe(page));
+        return;
+      }
+      // S5b: 確かめの窓を通る。照合済みの明示のボタンは「閉じる…」（L99）。
+      const verified = at.startsWith("V");
+      await answer(
+        page,
+        verified ? "追加の途中で閉じますか？" : "照合を中止しますか？",
+        verified ? BODY_VERIFIED : BODY_COMPARING,
+        verified ? "閉じる" : "中止して閉じる",
+      );
       if (row === "N5") {
         // N5 は数だけを比べる（4.1。文と操作の経路は S5b の新しい経路の試験で見る）。
         await expect.poll(() => sasPoint(page)).toBe("ended");
         expectBaseline(row, await numbers(page));
         return;
       }
-      await ended(page);
+      await closedWith(
+        page,
+        at === "V2"
+          ? "一覧ではこの端末が有効です。この操作で追加が済んだかは確かめられていません。"
+          : verified
+            ? "追加が済んだかは、まだ確かめられていません。"
+            : "照合を中止しました。この端末からは追加を進めていません。",
+      );
       expectBaseline(row, await observe(page));
     });
   }
@@ -241,17 +321,33 @@ test.describe("SAS の基準（画面の側）", () => {
     ["N7-V0", "V0"],
     ["N7-V2", "V2"],
   ] as const) {
-    test(`${row} 照合の途中に背景・「×」・Esc・下に引く（S4 の hold）`, async ({ page }) => {
+    test(`${row} 照合の途中に背景・「×」・Esc・下に引く`, async ({ page }) => {
       await start(page);
       await openAdd(page);
       const sheet = await begin(page);
       await advanceTo(page, at);
       if (at === "V2") await checking(page);
+      // S5b: 背景・引くは理由の一行（止めない）。「×」・Esc は確かめの窓で、「続ける」なら signal は止まらない。
+      const verified = at.startsWith("V");
+      const reason = verified ? REASON_VERIFIED : REASON_BEFORE;
+      const [title, body, stay] = verified
+        ? (["追加の途中で閉じますか？", BODY_VERIFIED, "シートに戻る"] as const)
+        : ([
+            "照合を中止しますか？",
+            at === "P0" ? BODY_PREPARING : BODY_COMPARING,
+            "照合を続ける",
+          ] as const);
       await page.mouse.click(5, 5);
-      await expect(sheet.getByRole("status").filter({ hasText: HOLD })).toBeVisible();
-      await sheet.getByRole("button", { name: "閉じる", exact: true }).click();
+      await expect(sheet.getByRole("status").filter({ hasText: reason })).toBeVisible();
+      await sheet
+        .getByRole("button", { name: verified ? "閉じる…" : "中止", exact: true })
+        .first()
+        .click();
+      await answer(page, title, body, stay);
       await page.keyboard.press("Escape");
+      await answer(page, title, body, stay);
       await dragDown(page, 140);
+      await expect(sheet.getByRole("status").filter({ hasText: reason })).toBeVisible();
       await expect(page.getByRole("alertdialog")).toHaveCount(0);
       await expect(sheet).toBeVisible();
       expectBaseline(row, await observe(page));
@@ -263,7 +359,7 @@ test.describe("SAS の基準（画面の側）", () => {
     ["N8-waiting", "waiting"],
     ["N8-V0", "V0"],
   ] as const) {
-    test(`${row} 照合の途中に別のルートへのリンク（S4 の hold で取り消し）`, async ({ page }) => {
+    test(`${row} 照合の途中に別のルートへのリンク`, async ({ page }) => {
       await start(page);
       await openAdd(page);
       const sheet = await begin(page);
@@ -274,7 +370,22 @@ test.describe("SAS の基準（画面の側）", () => {
         .evaluate((link: HTMLElement) => {
           link.click();
         });
-      await expect(sheet.getByRole("status").filter({ hasText: HOLD })).toBeVisible();
+      // S5b: 取り消して確かめの窓（照合済みは行き先の文）。「続ける」なら移らず、signal は止まらない。
+      if (at === "V0")
+        await answer(
+          page,
+          "この画面を離れますか？",
+          "照合は済み、この端末で追加を進めています。離れると、この端末は追加の手順と完了の待機をやめます。ここまでに送った分で追加が済むことがあります。追加が済んだかは、戻ったあと端末の一覧で確かめてください。",
+          "シートに戻る",
+        );
+      else
+        await answer(
+          page,
+          "照合を中止しますか？",
+          at === "P0" ? BODY_PREPARING : BODY_COMPARING,
+          "照合を続ける",
+        );
+      await expect(sheet).toBeVisible();
       await expect(page).toHaveURL(/\/devices\?sheet=add$/u);
       await expect(page.getByRole("alertdialog")).toHaveCount(0);
       expect(await sameDocument(page)).toBe(true);

@@ -26,6 +26,8 @@ const harnessMarkers = [
   "rime-ui-harness:clients",
   // 端末の照合の段階の作り物（harness-devices.ts。docs/ui-s5-plan.md 4.1・11.2 の UI-S5a）。
   "rime-ui-harness:sas",
+  // 試しのページの外のシートの積み直しを止める仕掛け（RestackGate.svelte。UI-S5b 直し 1 の P3）。
+  "pauseSheetRestack",
 ];
 // leave-guard.ts の、試験用のビルドだけで残る印。
 const leaveMarkers = ["rimeLeaveConfirm", "armed"];
