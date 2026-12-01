@@ -61,6 +61,16 @@ fn ratchet(local: &Connection, account: &Hex32) -> (u64, Vec<u8>) {
     .unwrap()
 }
 
+fn pending_operation(local: &Connection, account: [u8; 32]) -> (Vec<u8>, Option<Vec<u8>>) {
+  local
+    .query_row(
+      "SELECT operation, rolled_back_operation FROM log_repair_publish_intents WHERE account_id = ?1",
+      [account],
+      |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
 fn bind_prior_browser(incident: &Incident) {
   let main = sql(&incident.files);
   let repair = random::<32>();
@@ -107,6 +117,87 @@ async fn assert_closed_sync(app: &Router, browser: &DeviceKey, request: &Publish
     publish_v2(app, browser, request, now).await.0,
     StatusCode::SERVICE_UNAVAILABLE
   );
+}
+
+#[tokio::test]
+async fn held_uncommitted_publication_is_idle_during_maintenance_and_restart() {
+  let incident = Incident::new().await;
+  let (_, browser, request) = staged(&incident).await;
+  let main = sql(&incident.files);
+  let local = local(&incident.files);
+  main.execute_batch(INTERRUPT_MAIN).unwrap();
+  assert_closed_sync_after_publish(&incident, &browser, &request).await;
+  local
+    .execute("UPDATE log_repair_rounds SET revoked = 0", [])
+    .unwrap();
+  for (attempts, offset) in [(1, 0), (2, 1), (3, 3)] {
+    run_until(&incident.store, &incident.files, NOW + offset, || {
+      row_count(
+        &local,
+        "SELECT coalesce(sum(attempts), 0) FROM log_repair_attempts",
+      ) == attempts
+    })
+    .await;
+  }
+  local
+    .execute("UPDATE log_repair_rounds SET revoked = 1", [])
+    .unwrap();
+  main
+    .execute_batch("DROP TRIGGER interrupt_publication")
+    .unwrap();
+  let account = incident.account.to_bytes();
+  let operation = pending_operation(&local, account);
+  let assert_unchanged = || {
+    let attempts: i64 = local
+      .query_row(
+        "SELECT attempts FROM log_repair_attempts WHERE account_id = ?1",
+        [account],
+        |row| row.get(0),
+      )
+      .unwrap();
+    assert_eq!(attempts, 3);
+    assert_eq!(pending_operation(&local, account), operation);
+    assert_eq!(
+      row_count(&main, "SELECT count(*) FROM log_repair_publications"),
+      0
+    );
+    assert_eq!(row_count(&local, "SELECT count(*) FROM intent"), 0);
+    assert_eq!(row_count(&local, "SELECT count(*) FROM isolation"), 0);
+  };
+  let now = NOW + 7;
+  // Another account provides a durable observation that maintenance ran.
+  local.execute(
+    "INSERT INTO log_repair_publish_intents (account_id, operation, payload) VALUES (?1, ?1, X'00')",
+    [random::<32>()],
+  ).unwrap();
+  run_until(&incident.store, &incident.files, now, || {
+    row_count(
+      &local,
+      "SELECT count(*) FROM log_repair_holds WHERE stage = 'X'",
+    ) == 1
+  })
+  .await;
+  // A read through the writer waits for the entire tick, regardless of account order.
+  let status = incident.store.repair_status().await.unwrap();
+  assert_unchanged();
+  assert!(status.contains("held stage=U"));
+  assert_closed_sync(&incident.app, &browser, &request, now).await;
+
+  let Incident {
+    files, store, app, ..
+  } = incident;
+  drop((store, app));
+  let store = shared_store(&files);
+  assert_unchanged();
+  assert!(
+    store
+      .repair_status()
+      .await
+      .unwrap()
+      .contains("held stage=U")
+  );
+  let app = files.app(store, ORIGIN, Registration::Open);
+  assert_closed_sync(&app, &browser, &request, now).await;
 }
 
 #[tokio::test]
@@ -490,13 +581,7 @@ async fn retry_replaces_rollback_proof_and_durable_backoff_skips_early_ticks() {
     ) == 1
   })
   .await;
-  let current: (Vec<u8>, Option<Vec<u8>>) = local
-    .query_row(
-      "SELECT operation, rolled_back_operation FROM log_repair_publish_intents",
-      [],
-      |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .unwrap();
+  let current = pending_operation(&local, incident.account.to_bytes());
   assert_ne!(current.0, previous);
   assert!(current.1.is_none());
 
@@ -506,13 +591,14 @@ async fn retry_replaces_rollback_proof_and_durable_backoff_skips_early_ticks() {
     "INSERT INTO log_repair_publish_intents (account_id, operation, payload) VALUES (?1, ?1, X'00')",
     [random::<32>()],
   ).unwrap();
-  run_until(&incident.store, &incident.files, NOW, || {
+  run_until(&incident.store, &incident.files, NOW - 299, || {
     row_count(
       &local,
       "SELECT count(*) FROM log_repair_holds WHERE stage = 'X'",
     ) == 1
   })
   .await;
+  incident.store.repair_status().await.unwrap();
   assert_eq!(
     row_count(
       &local,
@@ -520,13 +606,25 @@ async fn retry_replaces_rollback_proof_and_durable_backoff_skips_early_ticks() {
     ),
     1
   );
+  // With the clock rolled back one more second, the old deadline is
+  // more than 300 seconds away. An actual retry replaces the operation.
+  run_until(&incident.store, &incident.files, NOW - 300, || {
+    row_count(
+      &local,
+      "SELECT count(*) FROM log_repair_attempts WHERE stage = 'U' AND attempts = 2",
+    ) == 1
+  })
+  .await;
+  let retried = pending_operation(&local, incident.account.to_bytes());
+  assert_ne!(retried.0, current.0);
+  assert!(retried.1.is_none());
   local
-    .execute("DELETE FROM intent WHERE op_uuid = ?1", [&current.0])
+    .execute("DELETE FROM intent WHERE op_uuid = ?1", [&retried.0])
     .unwrap();
   local
     .execute(
       "UPDATE log_repair_publish_intents SET rolled_back_operation = ?2 WHERE operation = ?1",
-      params![current.0, previous],
+      params![retried.0, previous],
     )
     .unwrap();
   run_until(&incident.store, &incident.files, NOW, || {
@@ -557,12 +655,6 @@ async fn damaged_publication_remains_closed_even_when_the_hold_cannot_be_written
   local
     .execute("UPDATE log_repair_publish_intents SET payload = X'01'", [])
     .unwrap();
-  local
-    .execute_batch(
-      "CREATE TRIGGER interrupt_hold BEFORE INSERT ON log_repair_holds
-    BEGIN SELECT RAISE(ABORT, 'injected hold failure'); END;",
-    )
-    .unwrap();
   incident.store.backup(backup.clone(), NOW).await.unwrap();
   let Incident {
     files,
@@ -580,6 +672,27 @@ async fn damaged_publication_remains_closed_even_when_the_hold_cannot_be_written
   // An applied generic operation cannot substitute for the damaged publication evidence.
   assert_eq!(row_count(&local, "SELECT count(*) FROM intent"), 1);
   assert_eq!(ratchet(&local, &account).0, request.base.seq);
+  assert!(
+    store
+      .repair_status()
+      .await
+      .unwrap()
+      .contains("pending stage=X")
+  );
+  assert_eq!(
+    row_count(&local, "SELECT count(*) FROM log_repair_attempts"),
+    0
+  );
+  assert_eq!(
+    row_count(&local, "SELECT count(*) FROM log_repair_holds"),
+    0
+  );
+  local
+    .execute_batch(
+      "CREATE TRIGGER interrupt_hold BEFORE INSERT ON log_repair_holds
+     BEGIN SELECT RAISE(ABORT, 'injected hold failure'); END;",
+    )
+    .unwrap();
   assert!(store.confirm_restore().await.unwrap());
   assert_eq!(row_count(&local, "SELECT count(*) FROM intent"), 1);
   assert_eq!(ratchet(&local, &account).0, request.base.seq);
@@ -596,10 +709,25 @@ async fn damaged_publication_remains_closed_even_when_the_hold_cannot_be_written
   let app = files.app(store.clone(), ORIGIN, Registration::Open);
   assert_closed_sync(&app, &browser, &request, NOW).await;
   assert_repair_browser_authority(&app, &browser, &mailbox, NOW, false).await;
-  assert_eq!(
-    at(&app, &browser, "GET", DEVICES, vec![], NOW).await.0,
-    StatusCode::SERVICE_UNAVAILABLE
+  assert!(
+    !store
+      .scopes_closed(vec![Scope {
+        subject: account.to_bytes(),
+        kind: CounterKind::LogHead
+      }])
+      .await
+      .unwrap()
   );
+  for (key, path) in [
+    (&browser, DEVICES),
+    (&honest, DEVICES),
+    (&browser, REVOCATION),
+  ] {
+    assert_eq!(
+      at(&app, key, "GET", path, vec![], NOW).await.0,
+      StatusCode::SERVICE_UNAVAILABLE
+    );
+  }
   assert_eq!(
     at(&app, &browser, "PUT", SELF_PUSH, json(&subscription()), NOW)
       .await

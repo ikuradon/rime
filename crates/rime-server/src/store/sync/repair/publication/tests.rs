@@ -12,6 +12,31 @@ fn seed_pending(db: &Database, account: Id) {
 }
 
 #[test]
+fn repair_hold_alone_closes_log_head() {
+  let files = Files::new();
+  let mut db = files.open();
+  let account = [1; 32];
+  seed_pending(&db, account);
+  let log = scope(account, CounterKind::LogHead);
+  assert!(!db.scopes_closed(&[log]).unwrap());
+  for now in [10_000, 10_001, 10_003] {
+    db.record_repair_failure(account, now, "U", "structural")
+      .unwrap();
+  }
+  assert!(db.scopes_closed(&[log]).unwrap());
+  assert!(
+    !db
+      .scopes_closed(&[scope(account, CounterKind::DeviceList)])
+      .unwrap()
+  );
+  assert!(
+    !db
+      .scopes_closed(&[scope([2; 32], CounterKind::LogHead)])
+      .unwrap()
+  );
+}
+
+#[test]
 fn temporary_hold_requires_count_and_elapsed_time() {
   let files = Files::new();
   let mut db = files.open();

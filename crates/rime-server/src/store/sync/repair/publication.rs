@@ -8,6 +8,8 @@ use crate::store::{Store, SystemClock, sequence};
 #[cfg(test)]
 mod tests;
 
+const MAX_RETRY_DELAY: u64 = 300;
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct PendingPublication {
   pub(super) repair_id: Id,
@@ -420,7 +422,7 @@ impl Database {
     let stage_name = stage.as_str();
     let hold = self.hold_stage(account)?;
     if matches!(stage, Stage::Indeterminate) {
-      if hold.as_deref() != Some("X") {
+      if !self.safe_mode && hold.as_deref() != Some("X") {
         self.record_repair_failure(account, now, stage_name, "indeterminate")?;
       }
       return Ok(());
@@ -433,7 +435,8 @@ impl Database {
         |row| row.get(0),
       )
       .optional()?;
-    if next.is_some_and(|at| now < at) {
+    // A deadline further ahead than any delay we set predates a clock rollback.
+    if next.is_some_and(|at| now < at && at <= now.saturating_add(MAX_RETRY_DELAY)) {
       return Ok(());
     }
     let result = match stage {
@@ -497,7 +500,7 @@ impl Database {
     let structural = attempts.0 + u64::from(classification != "temporary");
     let trials = attempts.1 + 1;
     let first = attempts.2;
-    let next = now.saturating_add((1 << (trials - 1).min(9)).min(300));
+    let next = now.saturating_add((1 << (trials - 1).min(9)).min(MAX_RETRY_DELAY));
     tx.execute(
       "INSERT INTO log_repair_attempts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
        ON CONFLICT (account_id) DO UPDATE SET structural = excluded.structural,

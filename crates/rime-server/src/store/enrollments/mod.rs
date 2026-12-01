@@ -450,6 +450,9 @@ impl Database {
     route: &EnrollmentRoute,
   ) -> Result<()> {
     if matches!(route, EnrollmentRoute::Revocation) {
+      if matches!(device, Device::RepairBrowser { .. }) {
+        return reject(ErrorCode::Unavailable);
+      }
       return Ok(());
     }
     if self.repair_publish_pending(account)? && !matches!(route, EnrollmentRoute::Devices) {
