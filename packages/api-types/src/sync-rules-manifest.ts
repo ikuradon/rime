@@ -34,6 +34,13 @@ export const syncRulesManifest = String.raw`{
       "series": 1,
       "decision": "compatible",
       "basis": "L118 L3（I6 3a）: 読取りが unavailable のときの停止の理由の分類（transport → protocol_mismatch）だけ。GET /v1/server で版の不一致を確かめた場合に限り、停止の理由を更新にする。受理・拒否の判定は不変。確かめた受理のベクトル: rime-core の compatible_marks_and_repair_grant_vector（現在の規則で再生成し、旧署名・旧印・受理・初期チェックポイントの部分は同一。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の 11 件が成功、packages/api-types の sync-rules の試験 2 件が成功、Web の同期の読み取りの試験（apps/web/src/lib/sync、RIME_REQUIRE_WASM=1。repair-vector と、L3 の前後で同じ入力の受理・拒否が同じで版の照合が unavailable の後だけに起きることの試験を含む）27 ファイル 103 件が成功。"
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "4e56aa2cf581e873b226bf07f856d0dd38718cffee72e006b6383cd8d3e5cdae",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "F9 R-a2 adds server-side repair controls. The reading rules keep the same acceptance set for published records, checkpoint bodies and permission-state transitions. Verified by compatible_marks_and_repair_grant_vector, api-types sync-rules, and Web/WASM repair-vector and recovery-validation. Historical record and initial checkpoint vectors were identical."
     }
   ]
 }

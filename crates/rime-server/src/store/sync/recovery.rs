@@ -1,7 +1,10 @@
 use anyhow::{Context as _, Result, ensure};
 use rime_api::{Hex32, SyncEntry, SyncKeyWrap};
-use rime_core::device::Wire as _;
-use rusqlite::{Connection, params};
+use rime_core::{
+  device::{TrustAnchor, Wire as _},
+  sync::{RepairCheckpoint, RepairRound},
+};
+use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::{
   CounterKind, Database, Id, checkpoint_wraps, ciphertext_hash, first_anchor, head, point,
@@ -105,7 +108,17 @@ fn verify_history(db: &Connection, account: Id) -> Result<()> {
         )?;
         let wraps = checkpoint_wraps(db, account, db_seq)?;
         check_piece_indexes(db, account, db_seq, &parts, &wraps)?;
-        anchor = anchor.follow(&header, &checkpoint, &parts, &wraps)?;
+        anchor = follow_published_checkpoint(
+          db,
+          account,
+          &anchor,
+          RepairCheckpoint {
+            header: &header,
+            info: &checkpoint,
+            parts: &parts,
+            wraps: &wraps,
+          },
+        )?;
         let stored: (u64, u64, Vec<u8>) = db.query_row(
           "SELECT epoch, member_version, anchor FROM sync_epochs WHERE account_id = ?1 AND seq = ?2",
           params![account, seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -150,6 +163,43 @@ fn verify_history(db: &Connection, account: Id) -> Result<()> {
     "invalid restored log indexes"
   );
   Ok(())
+}
+
+fn follow_published_checkpoint(
+  db: &Connection,
+  account: Id,
+  anchor: &TrustAnchor,
+  cp: RepairCheckpoint<'_>,
+) -> Result<TrustAnchor> {
+  let evidence: Option<Vec<u8>> = db
+    .query_row(
+      "SELECT evidence FROM log_repair_publications WHERE account_id = ?1 AND seq = ?2",
+      params![account, cp.header.seq],
+      |row| row.get(0),
+    )
+    .optional()?;
+  let Some(evidence) = evidence else {
+    return Ok(anchor.follow(cp.header, cp.info, cp.parts, cp.wraps)?);
+  };
+  let (round, registrations): (rime_api::LogRepairRound, Vec<rime_api::RepairEnrollment>) =
+    serde_json::from_slice(&evidence)?;
+  ensure!(
+    round.account_id.to_bytes() == account && round.range.head == cp.info.base,
+    "repair evidence does not match checkpoint"
+  );
+  let (verified, stored) = super::repair::repair_evidence(db, &round)?;
+  ensure!(
+    stored == registrations,
+    "repair registration evidence changed"
+  );
+  Ok(verified.follow(
+    cp,
+    &RepairRound {
+      store: round.store,
+      repair_id: round.repair_id,
+      generation: round.generation,
+    },
+  )?)
 }
 
 fn check_tags(db: &Connection, account: Id, seq: u64, tags: &[Hex32]) -> Result<()> {

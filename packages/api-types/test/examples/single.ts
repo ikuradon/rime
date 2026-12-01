@@ -61,6 +61,7 @@ export const single = {
   } satisfies api.CreateAccountRequest,
   CreateAccountResponse: { account_id: id } satisfies api.CreateAccountResponse,
   DeviceList: {
+    repair_target_count: 3,
     account_id: id,
     user_key: k1,
     signer_key: k2,

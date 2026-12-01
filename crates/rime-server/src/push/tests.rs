@@ -245,6 +245,7 @@ async fn revocation_during_tls_prevents_device_post_but_snapshot_still_sends() {
     let target = PushTarget::Device(device_key.clone());
     let message = PushMessage::DevicesChanged {
       account_id: account_id.clone(),
+      repair_target_count: None,
     };
     tokio::spawn(async move { sender.attempt(target, &message, None).await })
   };
@@ -278,6 +279,42 @@ async fn revocation_during_tls_prevents_device_post_but_snapshot_still_sends() {
 }
 
 #[tokio::test]
+async fn repair_start_push_reaches_a_target_revoked_before_delivery() {
+  let files = Files::new();
+  let mut mock = MockPush::start(&files).await;
+  let store = files.store();
+  let clock = Arc::new(MockClock(AtomicU64::new(NOW)));
+  files.seed_devices(&[FIRST, REVOKED]);
+  put(&store, &clock, FIRST, mock.subscription("/first")).await;
+  put(&store, &clock, REVOKED, mock.subscription("/target")).await;
+  store.queue_test_repair_start(ACCOUNT, NOW).await.unwrap();
+  store
+    .enroll(FIRST, EnrollmentRoute::Revoke(REVOKED), clock.clone())
+    .await
+    .unwrap();
+
+  let sender = files.sender(&store, clock);
+  let drain = tokio::spawn(async move { sender.drain_once(false).await.unwrap() });
+  let mut starts = Vec::new();
+  for _ in 0..4 {
+    let (request, reply) = mock.next().await;
+    if let PushMessage::DevicesChanged {
+      repair_target_count: Some(2),
+      account_id,
+    } = decrypt(request.body())
+    {
+      assert_eq!(account_id.to_bytes(), ACCOUNT);
+      starts.push(request.uri().path().to_owned());
+    }
+    reply.send(StatusCode::CREATED).unwrap();
+  }
+  drain.await.unwrap();
+  starts.sort_unstable();
+  assert_eq!(starts, ["/first", "/target"]);
+  assert_eq!(files.count("repair_push_snapshots"), 0);
+}
+
+#[tokio::test]
 async fn replacing_subscription_during_tls_prevents_post_to_old_version() {
   let files = Files::new();
   let (mut mock, connected, resume) = MockPush::start_paused(&files).await;
@@ -289,6 +326,7 @@ async fn replacing_subscription_during_tls_prevents_post_to_old_version() {
   let target = PushTarget::Device(Hex32::from_bytes(&FIRST));
   let message = PushMessage::DevicesChanged {
     account_id: Hex32::from_bytes(&ACCOUNT),
+    repair_target_count: None,
   };
   let attempt = {
     let sender = sender.clone();

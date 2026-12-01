@@ -301,6 +301,7 @@ const MAIN_MIGRATIONS: &[(u32, &str)] = &[
   (602, include_str!("migrations/0602-main.sql")),
   (603, include_str!("migrations/0603-main.sql")),
   (604, include_str!("migrations/0604-main.sql")),
+  (605, include_str!("migrations/0605-main.sql")),
 ];
 const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (1, include_str!("migrations/0001-local.sql")),
@@ -310,6 +311,7 @@ const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (601, include_str!("migrations/0601-local.sql")),
   (602, include_str!("migrations/0602-local.sql")),
   (603, include_str!("migrations/0603-local.sql")),
+  (604, include_str!("migrations/0604-local.sql")),
 ];
 
 impl Database {
@@ -371,6 +373,10 @@ impl Database {
     };
     db.check_job_protocol()?;
     db.reconcile(clock.now())?;
+    if !db.in_safe_mode() {
+      db.resume_log_repair_publications()?;
+      db.expire_log_repairs(clock.now())?;
+    }
     db.normalize_pairing_sources()?;
     db.warn_unreconciled_job_intents();
     db.close_interrupted_enrollments()?;

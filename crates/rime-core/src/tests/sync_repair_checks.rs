@@ -449,29 +449,33 @@ fn requires_current_diagnosis_for_publish_but_accepts_historical_checkpoint() {
 #[test]
 fn rejects_historical_diagnosis_older_than_any_record_in_range() {
   let scenario = Scenario::new();
-  let newest = scenario.first_record(Some(current_sync_rules().rules_id.clone()));
-  let older = scenario.record(
-    &scenario.publisher,
-    &head_of(&newest.header),
-    Some(earlier_id()),
-  );
-  let range = scenario.range(&[&newest, &older], &[]).unwrap();
-  let roles = scenario.roles();
-  let grant = scenario.grant(&range, &roles, &[]).unwrap();
-  let old_grant = older_diagnosis(&scenario, &grant);
-  let checkpoint = replace_checkpoint_grant(
-    scenario.seal(&grant, &roles).unwrap(),
-    &old_grant,
-    &scenario.replacement,
-  );
-  let meta = info(&checkpoint);
-  let cp = proof(&checkpoint, &meta);
-  assert!(matches!(
-    range.follow(cp, &scenario.round),
-    Err(Error::Sync(
-      "repair grant does not cover the verified range"
-    ))
-  ));
+  let current = &current_sync_rules().rules_id;
+  let earlier = earlier_id();
+  for (first, second) in [(current, &earlier), (&earlier, current)] {
+    let first = scenario.first_record(Some(first.clone()));
+    let second = scenario.record(
+      &scenario.publisher,
+      &head_of(&first.header),
+      Some(second.clone()),
+    );
+    let range = scenario.range(&[&first, &second], &[]).unwrap();
+    let roles = scenario.roles();
+    let grant = scenario.grant(&range, &roles, &[]).unwrap();
+    let old_grant = older_diagnosis(&scenario, &grant);
+    let checkpoint = replace_checkpoint_grant(
+      scenario.seal(&grant, &roles).unwrap(),
+      &old_grant,
+      &scenario.replacement,
+    );
+    let meta = info(&checkpoint);
+    let cp = proof(&checkpoint, &meta);
+    assert!(matches!(
+      range.follow(cp, &scenario.round),
+      Err(Error::Sync(
+        "repair grant does not cover the verified range"
+      ))
+    ));
+  }
 }
 
 #[test]

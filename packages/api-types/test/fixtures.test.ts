@@ -24,6 +24,7 @@ import { describe, expect, test } from "vite-plus/test";
 
 import { invalid } from "./examples/invalid.ts";
 import { extra } from "./examples/extra.ts";
+import { repairUnions } from "./examples/repair.ts";
 import { minimal, single } from "./examples/single.ts";
 import { enums, unions } from "./examples/unions.ts";
 
@@ -42,7 +43,7 @@ function expected(): Map<string, unknown> {
   for (const [name, value] of Object.entries(extra)) {
     out.set(`${name}.json`, value);
   }
-  for (const [name, variants] of Object.entries(unions)) {
+  for (const [name, variants] of Object.entries({ ...unions, ...repairUnions })) {
     for (const [tag, value] of Object.entries(variants)) {
       out.set(`${name}.${tag}.json`, value);
     }

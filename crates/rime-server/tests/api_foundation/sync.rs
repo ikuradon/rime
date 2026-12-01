@@ -14,6 +14,9 @@ use rusqlite::params;
 
 use super::*;
 
+#[path = "sync/repair.rs"]
+mod repair;
+
 const RECORDS: &str = "/v1/sync/records";
 const EPOCHS: &str = "/v1/sync/epochs";
 const AFTER: &str = "/v1/sync/records/after/0";

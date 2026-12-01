@@ -183,6 +183,41 @@ fn counter_divergence(
   Ok(digest.map(|digest| digest.finalize().into()))
 }
 
+fn insert_tombstone(local: &Connection, mark: Tombstone, actor: Option<Id>) -> Result<Option<Id>> {
+  let operation: Id = random()?;
+  let inserted = local.execute(
+    "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)
+     ON CONFLICT (account_id, device_key, pair_id) DO NOTHING",
+    params![
+      operation,
+      mark.account,
+      mark.device,
+      pair_bytes(&mark),
+      mark.at
+    ],
+  )?;
+  if inserted == 1 && mark.pair.is_none() {
+    super::audit::Fact {
+      account: mark.account,
+      kind: "device_revoked",
+      occurred_at: mark.at,
+      actor,
+      target: mark.device,
+      identity: mark.device,
+    }
+    .record(local, None)?;
+  }
+  Ok((inserted == 1).then_some(operation))
+}
+
+fn mark_repair_tombstone(tx: &Connection, operation: Id) -> Result<()> {
+  tx.execute(
+    "INSERT INTO log_repair_tombstone_ops VALUES (?1)",
+    [operation],
+  )?;
+  Ok(())
+}
+
 fn behind(main: Option<&Point>, version: i64, value: &[u8]) -> bool {
   main.is_none_or(|(v, data)| *v < version || (*v == version && data != value))
 }
@@ -233,13 +268,24 @@ impl Database {
     self.tracked_with_audit(updates, &[], &[], write)
   }
 
-  // Keep the intent, known rollback, and commit ordering together.
-  #[allow(clippy::too_many_lines)]
   pub(super) fn tracked_with_audit<T>(
     &mut self,
     updates: &[CounterUpdate],
     marks: &[(Id, Tombstone)],
     facts: &[super::audit::Fact],
+    write: impl FnOnce(&Transaction<'_>, &Connection) -> Result<T>,
+  ) -> Result<T> {
+    self.tracked_write(updates, marks, facts, None, write)
+  }
+
+  // Keep the intent, known rollback, and commit ordering together.
+  #[allow(clippy::too_many_lines)]
+  pub(super) fn tracked_write<T>(
+    &mut self,
+    updates: &[CounterUpdate],
+    marks: &[(Id, Tombstone)],
+    facts: &[super::audit::Fact],
+    repair: Option<(Id, &[u8])>,
     write: impl FnOnce(&Transaction<'_>, &Connection) -> Result<T>,
   ) -> Result<T> {
     ensure!(
@@ -286,6 +332,17 @@ impl Database {
         "INSERT INTO shared_log_intents VALUES (?1, ?2)",
         params![operation, account],
       )?;
+    }
+    if let Some((account, payload)) = repair {
+      ensure!(
+        intent.execute(
+          "INSERT INTO log_repair_publish_intents VALUES (?1, ?2, ?3)
+           ON CONFLICT (account_id) DO UPDATE SET operation = excluded.operation
+           WHERE payload = excluded.payload",
+          params![account, operation, payload],
+        )? == 1,
+        "repair publication intent belongs to another candidate"
+      );
     }
     for fact in facts {
       fact.record(&intent, Some(operation))?;
@@ -409,8 +466,58 @@ impl Database {
         [operation],
       )?;
     }
+    let repaired_account: Option<Id> = local
+      .query_row(
+        "DELETE FROM log_repair_publish_intents WHERE operation = ?1 RETURNING account_id",
+        [operation],
+        |row| row.get(0),
+      )
+      .optional()?;
+    if let Some(account) = repaired_account {
+      local.execute(
+        "UPDATE log_repair_rounds SET ended = 1 WHERE account_id = ?1 AND ended = 0",
+        [account],
+      )?;
+    }
     local.execute("DELETE FROM intent WHERE op_uuid = ?1", params![operation])?;
     local.commit()?;
+    Ok(())
+  }
+
+  pub(super) fn retry_repair_intent(&mut self, operation: &Id) -> Result<()> {
+    // An unapplied repair intent can be retried on the live database. The
+    // durable request and immutable candidate stay bound to the account.
+    ensure!(
+      !self.safe_mode,
+      "repair publication unavailable during restore"
+    );
+    let base: Option<i64> = self
+      .local
+      .query_row(
+        "SELECT base_seq FROM intent WHERE op_uuid = ?1",
+        [operation],
+        |row| row.get(0),
+      )
+      .optional()?;
+    if let Some(base) = base {
+      ensure!(
+        sequence(&self.main)? >= base
+          && !self.main.query_row(
+            "SELECT EXISTS (SELECT 1 FROM applied_ops WHERE op_uuid = ?1)",
+            [operation],
+            |row| row.get::<_, bool>(0),
+          )?,
+        "repair intent cannot be retried"
+      );
+      let tx = self.local.transaction()?;
+      super::audit::abort(&tx, *operation)?;
+      tx.execute(
+        "DELETE FROM shared_log_intents WHERE operation = ?1",
+        [operation],
+      )?;
+      tx.execute("DELETE FROM intent WHERE op_uuid = ?1", [operation])?;
+      tx.commit()?;
+    }
     Ok(())
   }
 
@@ -443,7 +550,17 @@ impl Database {
 
   pub(super) fn reconcile(&mut self, now: u64) -> Result<()> {
     super::audit::prune_gaps(&self.local, now)?;
-    let missing_tombstones = self.pending_tombstones()?;
+    let mut missing_tombstones = Vec::new();
+    for (id, mark) in self.pending_tombstones()? {
+      let repair: bool = self.local.query_row(
+        "SELECT EXISTS (SELECT 1 FROM log_repair_tombstone_ops WHERE op_uuid = ?1)",
+        [id],
+        |row| row.get(0),
+      )?;
+      if !repair {
+        missing_tombstones.push((id, mark));
+      }
+    }
     let snapshot = self
       .main
       .query_row(
@@ -634,33 +751,47 @@ impl Database {
 
   pub(super) fn revoke_by(&mut self, mark: Tombstone, actor: Option<Id>) -> Result<()> {
     ensure!(!self.safe_mode, "revocation unavailable during restore");
-    let operation: Id = random()?;
     let tx = self.local.transaction()?;
-    let inserted = tx.execute(
-      "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)
-       ON CONFLICT (account_id, device_key, pair_id) DO NOTHING",
-      params![
-        operation,
-        mark.account,
-        mark.device,
-        pair_bytes(&mark),
-        mark.at
-      ],
-    )?;
-    if inserted == 1 && mark.pair.is_none() {
-      super::audit::Fact {
-        account: mark.account,
-        kind: "device_revoked",
-        occurred_at: mark.at,
-        actor,
-        target: mark.device,
-        identity: mark.device,
-      }
-      .record(&tx, None)?;
-    }
+    insert_tombstone(&tx, mark, actor)?;
     tx.commit()?;
     #[cfg(test)]
     self.at("tombstone_committed");
+    self.retry_tombstones()
+  }
+
+  pub(super) fn revoke_due_kit(&mut self, mark: Tombstone) -> Result<()> {
+    ensure!(!self.safe_mode, "revocation unavailable during restore");
+    let repair = self.repair_blocked(mark.account)?;
+    let tx = self.local.transaction()?;
+    if let Some(id) = insert_tombstone(&tx, mark, None)?
+      && repair
+    {
+      mark_repair_tombstone(&tx, id)?;
+    }
+    tx.execute(
+      "INSERT INTO log_repair_kit_deadlines VALUES (?1, ?2, ?3)
+       ON CONFLICT (account_id, device_key) DO NOTHING",
+      params![mark.account, mark.device, mark.at],
+    )?;
+    tx.commit()?;
+    self.retry_tombstones()
+  }
+
+  pub(super) fn revoke_repair_targets(
+    &mut self,
+    marks: &[Tombstone],
+    actor: Id,
+    confirm: impl FnOnce(&Connection) -> Result<()>,
+  ) -> Result<()> {
+    ensure!(!self.safe_mode, "revocation unavailable during restore");
+    let tx = self.local.transaction()?;
+    for mark in marks {
+      if let Some(id) = insert_tombstone(&tx, *mark, Some(actor))? {
+        mark_repair_tombstone(&tx, id)?;
+      }
+    }
+    confirm(&tx)?;
+    tx.commit()?;
     self.retry_tombstones()
   }
 

@@ -192,7 +192,9 @@ impl Database {
     let Some(old) = owner_of(&self.main, &group)?.filter(|old| *old != row.account) else {
       return reject(ErrorCode::Conflict);
     };
-    if self.scopes_closed(&[ownership(old), ownership(row.account)])?
+    if self.repair_blocked(old)?
+      || self.repair_blocked(row.account)?
+      || self.scopes_closed(&[ownership(old), ownership(row.account)])?
       || activation::ownership_frozen(&self.local, &row.account, &group)?
     {
       return reject(ErrorCode::Unavailable);
@@ -404,7 +406,10 @@ impl Database {
   }
 
   fn check_transfer_ownership(&self, transfer: &Transfer) -> Result<()> {
-    if self.scopes_closed(&[ownership(transfer.old), ownership(transfer.new)])? {
+    if self.repair_blocked(transfer.old)?
+      || self.repair_blocked(transfer.new)?
+      || self.scopes_closed(&[ownership(transfer.old), ownership(transfer.new)])?
+    {
       return reject(ErrorCode::Unavailable);
     }
     Ok(())
@@ -471,6 +476,7 @@ impl Database {
         "transfer owner disappeared"
       );
       sealed.activate(tx, &row.id)?;
+      activation::record_activation(tx, row, activates_device)?;
       if activates_device {
         kits::activate_member(tx, row, now)?;
       }

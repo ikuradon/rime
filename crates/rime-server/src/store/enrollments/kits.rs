@@ -7,7 +7,7 @@ use super::*;
 
 pub(super) const GRACE: u64 = 72 * 60 * 60;
 
-pub(super) fn generation(db: &Connection, key: &Id) -> Result<Option<u64>> {
+pub(in crate::store) fn generation(db: &Connection, key: &Id) -> Result<Option<u64>> {
   Ok(
     db.query_row(
       "SELECT kit_generation FROM devices WHERE device_key = ?1",
@@ -118,7 +118,7 @@ pub(super) fn activate_member(db: &Connection, row: &Enrollment, now: u64) -> Re
   Ok(())
 }
 
-pub(super) fn devices_changed(db: &Connection, account: &Id, now: u64) -> Result<()> {
+pub(in crate::store) fn devices_changed(db: &Connection, account: &Id, now: u64) -> Result<()> {
   db.execute(
     "INSERT INTO devices_changed (account_id, created_at) VALUES (?1, ?2)",
     params![account, now],
@@ -180,7 +180,9 @@ impl Database {
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for mark in due {
-      self.revoke(mark)?;
+      if !self.repair_publish_pending(mark.account)? {
+        self.revoke_due_kit(mark)?;
+      }
     }
     Ok(())
   }
@@ -229,30 +231,38 @@ impl Database {
 
   fn set_kit_grace(&mut self, owner: Id, target: Id, at: Option<u64>, now: u64) -> Result<()> {
     let update = bump(&self.main, owner, CounterKind::DeviceList, Vec::new())?;
-    self.tracked(&[update], |tx| {
-      let (from, to) = if at.is_some() {
-        ("active", "revocation_pending")
-      } else {
-        ("revocation_pending", "active")
-      };
-      if tx.execute(
-        "UPDATE devices SET state = ?2, revocation_at = ?3
-         WHERE device_key = ?1 AND state = ?4 AND (revocation_at IS NULL OR revocation_at > ?5)",
-        params![target, to, at, from, now],
-      )? == 0
-      {
-        return reject(ErrorCode::Conflict);
-      }
-      if at.is_some() {
-        super::super::jobs::close_pending_kit_leases(tx, owner, now)?;
-      }
-      devices_changed(tx, &owner, now)
-    })?;
+    self.tracked(&[update], |tx| write_kit_grace(tx, owner, target, at, now))?;
     if at.is_some() {
       self.prune_nonces()?;
     }
     Ok(())
   }
+}
+
+pub(in crate::store) fn write_kit_grace(
+  tx: &Connection,
+  owner: Id,
+  target: Id,
+  at: Option<u64>,
+  now: u64,
+) -> Result<()> {
+  let (from, to) = if at.is_some() {
+    ("active", "revocation_pending")
+  } else {
+    ("revocation_pending", "active")
+  };
+  if tx.execute(
+    "UPDATE devices SET state = ?2, revocation_at = ?3
+         WHERE device_key = ?1 AND state = ?4 AND (revocation_at IS NULL OR revocation_at > ?5)",
+    params![target, to, at, from, now],
+  )? == 0
+  {
+    return reject(ErrorCode::Conflict);
+  }
+  if at.is_some() {
+    super::super::jobs::close_pending_kit_leases(tx, owner, now)?;
+  }
+  devices_changed(tx, &owner, now)
 }
 
 pub(super) fn check_source(

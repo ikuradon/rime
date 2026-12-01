@@ -162,6 +162,13 @@ pub struct DeviceInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceList {
+  /// Unique revocation targets in the occupied repair round.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::no_null"
+  )]
+  pub repair_target_count: Option<u64>,
   /// The account.
   pub account_id: Hex32,
   /// A (`user`) public key.

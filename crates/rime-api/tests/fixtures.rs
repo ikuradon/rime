@@ -25,12 +25,13 @@ use rime_api::{
   EndSessionRequest, EnrollmentMessage, EnrollmentReply, EnrollmentSpec, EnrollmentStart,
   EnrollmentTicket, EpochPart, EpochStaged, EpochWraps, ErrorCode, JobClaim, JobClaimRequest,
   JobCompleted, JobCompletion, JobOutcome, JobOutcomeState, JobRelease, JobStep, JobStepReply,
-  KeyPurpose, NewDeviceBundle, OutboundJob, PairState, PairingEntry, PairingInvite, PairingKind,
-  PairingMessage, PairingMessages, PairingRole, PendingEnrollments, PublishEpoch, PushMessage,
-  PutPushSubscription, Registration, RevocationNotice, RevokeDeviceResponse, SecurityChange,
-  SecurityChanges, SecurityEventKind, SecurityGapReason, ServerInfo, SessionEnd,
-  StartEnrollmentRequest, StartOutboundRequest, StartSessionRequest, SyncEntry, SyncKeyWraps,
-  SyncRecords, TakeoverRequest, TakeoverTicket, TransferList, TransferState,
+  KeyPurpose, LogRepairControl, LogRepairReply, NewDeviceBundle, OutboundJob, PairState,
+  PairingEntry, PairingInvite, PairingKind, PairingMessage, PairingMessages, PairingRole,
+  PendingEnrollments, PublishEpoch, PushMessage, PutPushSubscription, Registration,
+  RevocationNotice, RevokeDeviceResponse, SecurityChange, SecurityChanges, SecurityEventKind,
+  SecurityGapReason, ServerInfo, SessionEnd, StartEnrollmentRequest, StartOutboundRequest,
+  StartSessionRequest, SyncEntry, SyncKeyWraps, SyncRecords, TakeoverRequest, TakeoverTicket,
+  TransferList, TransferState,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -278,6 +279,20 @@ fn unions(c: &mut Checker) {
   });
   c.union("SecurityChange", tags, tag_of);
   c.parse::<SecurityChange>("SecurityChange.system_actor.json");
+  let (tags, tag_of) = variants!(LogRepairControl {
+    Begin => "begin",
+    Revoke => "revoke",
+    Cancel => "cancel",
+  });
+  c.union("LogRepairControl", tags, tag_of);
+  let (tags, tag_of) = variants!(LogRepairReply {
+    Available => "available",
+    Begun => "begun",
+    Revoked => "revoked",
+    Cancelled => "cancelled",
+  });
+  c.union("LogRepairReply", tags, tag_of);
+  c.parse::<PushMessage>("PushMessage.repair_start.json");
   let (tags, tag_of) = variants!(PushMessage {
     NotificationProbe => "notification_probe",
     Job => "job",

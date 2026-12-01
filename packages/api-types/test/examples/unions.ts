@@ -19,7 +19,7 @@ import {
 } from "./common.ts";
 
 /** One example per variant of a union tagged by `K`. */
-type Variants<U, K extends keyof U> = {
+export type Variants<U, K extends keyof U> = {
   [T in U[K] & string]: Extract<U, Record<K, T>>;
 };
 

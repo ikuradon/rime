@@ -1,4 +1,5 @@
 mod recovery;
+pub(super) mod repair;
 mod staging;
 
 pub(super) use recovery::isolate_unverified_logs;
@@ -6,8 +7,8 @@ pub(super) use recovery::isolate_unverified_logs;
 use anyhow::{Context as _, Result, ensure};
 use rime_api::{
   AppendSyncRecord, AppendSyncReply, CheckpointInfo, EpochPart, EpochWraps, ErrorCode, Hex32,
-  MAX_EPOCH_PARTS, MAX_EPOCH_WRAPS, PublishEpoch, PushMessage, SyncEntry, SyncHead, SyncKeyWrap,
-  SyncKeyWraps, SyncRecords,
+  LogRepairControl, MAX_EPOCH_PARTS, MAX_EPOCH_WRAPS, PublishEpoch, PushMessage, SyncEntry,
+  SyncHead, SyncKeyWrap, SyncKeyWraps, SyncRecords,
 };
 use rime_core::{
   PublicKey,
@@ -18,7 +19,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
-  CounterKind, CounterUpdate, Database, Device, Id, Operation, Rejection, Scope,
+  Clock, CounterKind, CounterUpdate, Database, Device, Id, Operation, Rejection, Scope,
   accounts::{insert_operation, matching_operation},
   enrollments::{account, counter, publish::SqlPublishRegistry},
   recovery::point,
@@ -27,6 +28,7 @@ use crate::config::JobProtocol;
 use staging::Candidate;
 
 pub(crate) enum SyncRequest {
+  Repair(LogRepairControl, Operation),
   Append(AppendSyncRecord, Operation),
   Publish(PublishEpoch, Operation),
   Part(u64, EpochPart),
@@ -41,6 +43,7 @@ struct Session {
   account: Id,
   key: Id,
   now: u64,
+  repair: Option<repair::OccupiedRound>,
 }
 
 impl Database {
@@ -48,9 +51,13 @@ impl Database {
     &mut self,
     key: Id,
     request: SyncRequest,
-    now: u64,
+    clock: &dyn Clock,
   ) -> Result<serde_json::Value> {
+    let now = clock.now();
     require(!self.safe_mode, ErrorCode::Unavailable)?;
+    if let SyncRequest::Repair(body, op) = request {
+      return json(self.log_repair(key, body, &op, now)?);
+    }
     let active_only = matches!(
       request,
       SyncRequest::Append(..)
@@ -58,10 +65,17 @@ impl Database {
         | SyncRequest::Part(..)
         | SyncRequest::Wraps(..)
     );
-    match self.device(&key, now)? {
+    let device = self.device(&key, now)?;
+    let repair_read = device == Device::Enrolling
+      && matches!(
+        request,
+        SyncRequest::Records(..) | SyncRequest::ReadPart(..) | SyncRequest::ReadWraps(..)
+      );
+    match device {
       Device::Active => {}
       Device::RevocationPending if !active_only => {}
       Device::Creator | Device::Enrolling if matches!(request, SyncRequest::SelfKeys) => {}
+      Device::Enrolling if repair_read => {}
       Device::Unknown => return Err(rejection(ErrorCode::Unauthorized).into()),
       _ => return Err(rejection(ErrorCode::Forbidden).into()),
     }
@@ -80,12 +94,29 @@ impl Database {
       !self.scopes_closed(&[scope(account, CounterKind::Account)])?,
       ErrorCode::Unavailable,
     )?;
-    let session = Session { account, key, now };
+    self.expire_log_repair(account, now)?;
+    require(
+      self.device(&key, now)? != Device::Revoked,
+      ErrorCode::Forbidden,
+    )?;
+    let repair = self.occupied_repair(account)?;
+    require(!repair_read || repair.is_some(), ErrorCode::Forbidden)?;
+    if let Some(active) = &repair {
+      self.check_repair_scopes(account)?;
+      self.check_repair_sync_actor(active, key, &request, now)?;
+    }
+    let session = Session {
+      account,
+      key,
+      now,
+      repair,
+    };
     let isolated = self.scopes_closed(&[scope(account, CounterKind::LogHead)])?;
     match request {
+      SyncRequest::Repair(..) => unreachable!(),
       SyncRequest::Append(body, op) => json(self.append_sync(&session, body, &op, isolated)?),
       _ if isolated => Err(rejection(ErrorCode::Unavailable).into()),
-      SyncRequest::Publish(body, op) => json(self.publish_epoch(&session, body, &op)?),
+      SyncRequest::Publish(body, op) => json(self.publish_epoch(&session, body, &op, clock)?),
       SyncRequest::Part(epoch, body) => json(self.stage_part(&session, epoch, &body)?),
       SyncRequest::Wraps(epoch, body) => json(self.stage_wraps(&session, epoch, &body)?),
       SyncRequest::Records(seq) => json(records_after(&self.main, account, seq)?),
@@ -119,6 +150,14 @@ impl Database {
     }
   }
 
+  fn check_write_rule(&self, rule: Option<&Hex32>) -> Result<()> {
+    require(
+      self.job_protocol != JobProtocol::Shared
+        || rule.is_none_or(|rule| *rule == rime_core::sync::current_sync_rules().rules_id),
+      ErrorCode::Conflict,
+    )
+  }
+
   fn append_sync(
     &mut self,
     session: &Session,
@@ -145,6 +184,7 @@ impl Database {
     }
     let record = body.record;
     let header = &record.header;
+    self.check_write_rule(header.rules_id.as_ref())?;
     require(
       header.account_id.to_bytes() == account && header.author_key.to_bytes() == key,
       ErrorCode::Forbidden,
@@ -212,8 +252,11 @@ impl Database {
     session: &Session,
     body: PublishEpoch,
     op: &Operation,
+    clock: &dyn Clock,
   ) -> Result<SyncHead> {
-    let Session { account, key, now } = *session;
+    let Session {
+      account, key, now, ..
+    } = *session;
     require(
       !self.scopes_closed(&[scope(account, CounterKind::Membership)])?,
       ErrorCode::Unavailable,
@@ -242,19 +285,15 @@ impl Database {
       body.member_version,
       &body.base,
     );
+    self.check_write_rule(body.checkpoint.rules_id.as_ref())?;
+    if let Some(active) = &session.repair {
+      return self.publish_log_repair(session, active, body, op, clock);
+    }
     let next = head_of(&body.checkpoint);
     let update = log_update(account, &next)?;
     candidate.check_next(&self.main)?;
     require(candidate.exists(&self.main)?, ErrorCode::Conflict)?;
-    let info = CheckpointInfo {
-      epoch: body.epoch,
-      member_version: body.member_version,
-      base: body.base.clone(),
-      candidate: body.candidate,
-      part_count: body.part_count,
-      wrap_count: body.wrap_count,
-      wraps_root: body.wraps_root,
-    };
+    let info = checkpoint_info(&body);
     self.tracked_with_local(&[update], |tx, local| {
       require(
         Self::device_in(tx, local, &key, now)? == Device::Active,
@@ -312,6 +351,18 @@ impl Database {
       remember(tx, key, op_id, op, &next)
     })?;
     Ok(next)
+  }
+}
+
+fn checkpoint_info(body: &PublishEpoch) -> CheckpointInfo {
+  CheckpointInfo {
+    epoch: body.epoch,
+    member_version: body.member_version,
+    base: body.base.clone(),
+    candidate: body.candidate.clone(),
+    part_count: body.part_count,
+    wrap_count: body.wrap_count,
+    wraps_root: body.wraps_root.clone(),
   }
 }
 

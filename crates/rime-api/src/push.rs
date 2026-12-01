@@ -142,6 +142,13 @@ pub enum PushMessage {
   DevicesChanged {
     /// The account.
     account_id: Hex32,
+    /// Unique revocation targets when a repair round started.
+    #[serde(
+      default,
+      skip_serializing_if = "Option::is_none",
+      deserialize_with = "crate::no_null"
+    )]
+    repair_target_count: Option<u64>,
   },
   /// The account's permission log grew: fetch the records after the local
   /// head.
