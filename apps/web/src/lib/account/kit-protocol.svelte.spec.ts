@@ -4,6 +4,7 @@ import type { KitWasm } from "./recovery-kit.ts";
 import type { DeviceKey, PairingSession } from "./wasm.ts";
 import type { KitEnrollment, RecipientEnrollment } from "./index.ts";
 import { fakeLocks } from "../ui/send-gate-test-support.ts";
+import { serverInfo } from "../api/test-support.ts";
 
 type KitAttempt = { key: DeviceKey; recipient: RecipientEnrollment; enrollment: KitEnrollment };
 interface KitEntry {
@@ -35,25 +36,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function versionReply(apiVersion: number): typeof fetch {
-  return () =>
-    Promise.resolve(
-      Response.json({
-        api_version: apiVersion,
-        server_time: 1_800_000_000,
-        server_version: "test",
-        vapid_public_key: "",
-        relay_url: "wss://rime.example/relay",
-        registration: "open",
-      }),
-    );
+function versionReply(apiVersion: 1 | 2): typeof fetch {
+  return () => Promise.resolve(Response.json(serverInfo(apiVersion)));
 }
 
 test.each([
   { configured: undefined, expected: 1, other: 2 },
   { configured: "1", expected: 1, other: 2 },
   { configured: "2", expected: 2, other: 1 },
-])(
+] as const)(
   "the kit entry uses API $expected when configured with '$configured'",
   async ({ configured, expected, other }) => {
     vi.resetModules();
