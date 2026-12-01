@@ -57,7 +57,7 @@ jobs:
       - name: Test web with the built wasm package
         run: just test-web-wasm
 
-      - name: Test legacy NIP-46 clients and shared Service Worker
+      - name: Test legacy and shared NIP-46 clients (C2) and shared Service Worker
         run: just test-signer-e2e
 
       # Sheet components in Chromium (Playwright is an apps/web dev dependency,

@@ -12,9 +12,9 @@ use futures_util::StreamExt as _;
 use nostr_connect::client::NostrConnect;
 use nostr_sdk::prelude::{
   AsyncGetPublicKey as _, AsyncNip04 as _, AsyncNip44 as _, AsyncSignEvent as _, Client,
-  ClientNotification, EventBuilder, Filter, FinalizeEvent as _, FinalizeUnsignedEvent as _, Keys,
-  Kind, NostrConnectEventBuilder, NostrConnectMessage, NostrConnectRequest, NostrConnectUri,
-  PublicKey, RelayUrl, Tag, nip04, nip44,
+  ClientNotification, Event, EventBuilder, Filter, FinalizeEvent as _, FinalizeUnsignedEvent as _,
+  Keys, Kind, NostrConnectEventBuilder, NostrConnectMessage, NostrConnectRequest, NostrConnectUri,
+  PublicKey, RelayUrl, Tag, Timestamp, UnsignedEvent, nip04, nip44,
 };
 use serde_json::{Value, json};
 
@@ -26,7 +26,17 @@ async fn main() -> Result<()> {
   let case = args.next().context("missing test case")?;
   let input = args.next().context("missing URI or relay")?;
   let user = PublicKey::from_hex(&args.next().context("missing A public key")?)?;
-  let keys = Keys::generate();
+  // A fixed client key lets one C reconnect across processes (shared C2, I6 3a).
+  let keys = match env::var("RIME_E2E_CLIENT_KEY") {
+    Ok(secret) => Keys::parse(&secret)?,
+    Err(_) => Keys::generate(),
+  };
+  if case == "request" {
+    return rust_request(&input, &keys, user, args.collect()).await;
+  }
+  if case == "late" {
+    return rust_late_approval(NostrConnectUri::parse(input)?, keys, user).await;
+  }
   if case == "outbound" {
     let expected = RelayUrl::parse(&args.next().context("missing expected relay")?)?;
     return rust_nostrconnect_uri(&input, expected, user, keys).await;
@@ -239,4 +249,169 @@ async fn rpc(keys: &Keys, signer: PublicKey, relay: &RelayUrl, method: &str) -> 
   .await?;
   client.shutdown().await;
   result
+}
+
+/// One raw NIP-46 request with a chosen ID, built from rust-nostr's public parts and sent to a
+/// real relay. Prints `{"sent":id}` once the request is published, then the response object (with
+/// `verified` for a `sign_event` result) or `{"timeout":true}`. Any `auth_url` response fails
+/// (owner decision Q-a: Rime never sends one).
+async fn rust_request(relay: &str, keys: &Keys, user: PublicKey, args: Vec<String>) -> Result<()> {
+  let [signer, id, method, params, seconds] = args.as_slice() else {
+    anyhow::bail!("request needs signer, id, method, params and timeout");
+  };
+  let signer = PublicKey::from_hex(signer)?;
+  let relay = RelayUrl::parse(relay)?;
+  let params: Vec<String> = serde_json::from_str(params)?;
+  let wait = Duration::from_secs(seconds.parse()?);
+  let response = raw_request(keys, signer, &relay, id, method, &params, wait, true).await?;
+  let mut line = response.unwrap_or_else(|| json!({ "timeout": true }));
+  if method == "sign_event"
+    && let Some(result) = line["result"].as_str()
+  {
+    let event = Event::from_json(result)?;
+    line["verified"] = json!(event.verify().is_ok() && event.pubkey == user);
+  }
+  writeln!(io::stdout(), "{line}")?;
+  Ok(())
+}
+
+/// The 60-second retry (I6 §6.1): the SDK client gives up after 60 s while the approval is still
+/// pending. After the page approves once, the same request ID is answered with the original
+/// response, and a new ID for the same operation is signed under the 5-minute once source.
+async fn rust_late_approval(uri: NostrConnectUri, keys: Keys, user: PublicKey) -> Result<()> {
+  let signer = NostrConnect::new(uri, keys.clone(), Duration::from_secs(60), None)?;
+  let bunker = signer.bunker_uri().await?;
+  let signer_key = *bunker
+    .remote_signer_public_key()
+    .context("missing B public key")?;
+  let relay = bunker
+    .relays()
+    .first()
+    .context("missing bunker relay")?
+    .clone();
+  let draft = UnsignedEvent::new(
+    user,
+    Timestamp::now(),
+    Kind::TextNote,
+    [],
+    "rust-nostr approved after the client stopped waiting",
+  );
+  let params = NostrConnectRequest::SignEvent(draft.clone()).params();
+  let started = std::time::Instant::now();
+  let first = signer.sign_event_async(draft.clone()).await;
+  ensure!(
+    first.is_err(),
+    "the first request was answered before approval"
+  );
+  writeln!(
+    io::stdout(),
+    "{}",
+    json!({ "stage": "timeout", "params": params, "waited": started.elapsed().as_secs() })
+  )?;
+  let line = tokio::task::spawn_blocking(|| {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line).map(|_| line)
+  })
+  .await??;
+  let id: Value = serde_json::from_str(line.trim())?;
+  let id = id["id"].as_str().context("missing original request ID")?;
+  let answered = raw_request(
+    &keys,
+    signer_key,
+    &relay,
+    id,
+    "sign_event",
+    &params,
+    WAIT,
+    false,
+  )
+  .await?
+  .context("no reply to the replayed request ID")?;
+  let original = Event::from_json(
+    answered["result"]
+      .as_str()
+      .context("replay was not a result")?,
+  )?;
+  original.verify()?;
+  ensure!(original.pubkey == user);
+  writeln!(
+    io::stdout(),
+    "{}",
+    json!({ "stage": "replayed", "event": original.id.to_hex() })
+  )?;
+  let retried = signer.sign_event_async(draft).await?;
+  retried.verify()?;
+  ensure!(retried.pubkey == user && retried.content == original.content);
+  writeln!(
+    io::stdout(),
+    "{}",
+    json!({ "stage": "retried", "event": retried.id.to_hex() })
+  )?;
+  signer.shutdown().await;
+  Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn raw_request(
+  keys: &Keys,
+  signer: PublicKey,
+  relay: &RelayUrl,
+  id: &str,
+  method: &str,
+  params: &[String],
+  wait: Duration,
+  announce: bool,
+) -> Result<Option<Value>> {
+  let client = Client::default();
+  client.add_relay(relay).await?;
+  client.connect().await;
+  let public_key = keys.public_key();
+  let mut notifications = client.notifications();
+  client
+    .subscribe(
+      Filter::new()
+        .kind(Kind::NostrConnect)
+        .pubkey(public_key)
+        .limit(0),
+    )
+    .await?;
+  let plaintext = json!({"id": id, "method": method, "params": params}).to_string();
+  let content = nip44::encrypt(keys.secret_key(), &signer, plaintext, nip44::Version::V2)?;
+  let request = EventBuilder::new(Kind::NostrConnect, content)
+    .tag(Tag::public_key(signer))
+    .finalize(keys)?;
+  client.send_event(&request).await?;
+  if announce {
+    writeln!(io::stdout(), "{}", json!({ "sent": id }))?;
+  }
+  let result = tokio::time::timeout(wait, async {
+    while let Some(notice) = notifications.next().await {
+      if let ClientNotification::Event { event, .. } = notice
+        && event.kind == Kind::NostrConnect
+        && event.pubkey == signer
+        && event
+          .tags
+          .iter()
+          .any(|tag| tag == &Tag::public_key(public_key))
+      {
+        event.verify()?;
+        let text = nip44::decrypt(keys.secret_key(), &signer, event.content.as_str())?;
+        let response: Value = serde_json::from_str(&text)?;
+        ensure!(
+          response["result"] != "auth_url",
+          "Rime sent auth_url (owner decision Q-a)"
+        );
+        if response["id"] == id {
+          return Ok(response);
+        }
+      }
+    }
+    anyhow::bail!("client closed while waiting for RPC response")
+  })
+  .await;
+  client.shutdown().await;
+  match result {
+    Ok(response) => Ok(Some(response?)),
+    Err(_) => Ok(None),
+  }
 }

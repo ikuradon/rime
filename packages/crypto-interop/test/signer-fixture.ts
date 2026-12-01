@@ -87,6 +87,10 @@ function forwardTls(key: Buffer, cert: Buffer, port: () => number) {
     server,
     subscriptions: () => subscriptions,
     connections: () => connections.size,
+    /** Cut every live connection through this relay, keeping the listener (a transient outage). */
+    drop() {
+      for (const socket of connections) socket.destroy();
+    },
     destroy() {
       for (const socket of connections) socket.destroy();
       server.close();
@@ -264,10 +268,11 @@ async function mockPush(key: Buffer, cert: Buffer) {
   };
 }
 
-export async function launchSignerFixture(
-  loopbackRelayCa = true,
-  protocol: "legacy" | "shared" = "legacy",
-) {
+/**
+ * The server's job protocol is always explicit (I6 §6.1): the legacy C2 suite passes `legacy` with API 1
+ * and the shared suite passes `shared` with API 2. `server.signed` builds a client of the same API.
+ */
+export async function launchSignerFixture(loopbackRelayCa: boolean, protocol: "legacy" | "shared") {
   const wasm = await signerWasm();
   const directory = await mkdtemp(join(tmpdir(), "rime-c2-"));
   const children = new Set<ChildProcess>();
@@ -298,6 +303,9 @@ export async function launchSignerFixture(
         url: secureOrigin(await listen(tls.server)),
         subscriptions: tls.subscriptions,
         connections: tls.connections,
+        drop: () => {
+          tls.drop();
+        },
       };
     };
     const external = await externalRelay();
@@ -322,20 +330,21 @@ export async function launchSignerFixture(
     });
     stops.push(() => server.close());
     apiPort = Number(new URL(server.address).port);
+    const api = protocol === "legacy" ? 1 : 2;
     return {
+      protocol,
+      api,
       server: {
         ...server,
         close,
-        signed:
-          protocol === "legacy"
-            ? server.signed
-            : (device?: Parameters<typeof server.signed>[0], transport?: typeof fetch) =>
-                new ApiClient(server.publicOrigin, 2, device, transport, server.address),
+        signed: (device?: Parameters<typeof server.signed>[0], transport?: typeof fetch) =>
+          new ApiClient(server.publicOrigin, api, device, transport, server.address),
       },
       wasm,
       push,
       builtin,
       external: external.url,
+      externalRelay: external,
       outbound,
       switched: switched.url,
       ca,
@@ -362,11 +371,25 @@ export function rustClient(
   ca: string,
   ...extra: string[]
 ) {
-  const child = spawn(clientBinary, [caseName, input, user, ...extra], {
-    env: { ...process.env, SSL_CERT_FILE: ca },
-    stdio: ["ignore", "pipe", "pipe"],
+  return rustSession(caseName, [input, user, ...extra], ca);
+}
+
+/**
+ * The rust-nostr client. `clientKey` (hex) keeps one C across processes; stdout lines are kept in
+ * order for `next()` and for the report's client log.
+ */
+export function rustSession(caseName: string, args: string[], ca: string, clientKey?: string) {
+  const child = spawn(clientBinary, [caseName, ...args], {
+    env: {
+      ...process.env,
+      SSL_CERT_FILE: ca,
+      ...(clientKey === undefined ? {} : { RIME_E2E_CLIENT_KEY: clientKey }),
+    },
+    stdio: ["pipe", "pipe", "pipe"],
   });
   const lines = createInterface({ input: child.stdout });
+  const output: string[] = [];
+  const waiting: ((line: string) => void)[] = [];
   let errors = "";
   child.stderr.on("data", (chunk: Buffer) => {
     errors += chunk.toString();
@@ -377,5 +400,31 @@ export function rustClient(
   });
   const firstLine = Promise.withResolvers<string>();
   lines.once("line", firstLine.resolve);
-  return { child, firstLine: firstLine.promise, done };
+  let read = 0;
+  lines.on("line", (line) => {
+    output.push(line);
+    waiting.shift()?.(line);
+  });
+  return {
+    child,
+    firstLine: firstLine.promise,
+    done,
+    output,
+    /** The next unread stdout line. */
+    next(): Promise<string> {
+      const index = read;
+      read += 1;
+      const line = output[index];
+      if (line !== undefined) return Promise.resolve(line);
+      const next = Promise.withResolvers<string>();
+      waiting.push((received) => {
+        next.resolve(received);
+      });
+      void done.catch(next.reject);
+      return next.promise;
+    },
+    send(line: string): void {
+      child.stdin.write(`${line}\n`);
+    },
+  };
 }
