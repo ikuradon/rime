@@ -1,4 +1,4 @@
-import { expect, test } from "vite-plus/test";
+import { afterEach, expect, test, vi } from "vite-plus/test";
 import type { Plugin } from "vite-plus";
 import { isRecord } from "./error.ts";
 import { validateJobProtocol } from "./protocol-build.ts";
@@ -50,3 +50,26 @@ test("the web and kit Vite configs both register the protocol check", async () =
   expect(pluginsOf(web.default)).toContain("rime-job-protocol");
   expect(pluginsOf(kit.default)).toContain("rime-job-protocol");
 });
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+// Review t324 finding 5: the value the Web, the SW and the kit select from the same resolved env
+// (`protocol.ts`, re-exported by `ui/runtime.ts` and imported by the SW session and the kit entry).
+// The built products of explicit 1 and 2 are observed by 3b (`scripts/test-i6-c3.sh`, cutover.spec).
+test.each([
+  { configured: undefined, expected: 1 },
+  { configured: "1", expected: 1 },
+  { configured: "2", expected: 2 },
+] as const)(
+  "VITE_RIME_JOB_PROTOCOL=$configured selects API $expected",
+  async ({ configured, expected }) => {
+    vi.resetModules();
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", configured);
+    const { jobProtocol } = await import("./protocol.ts");
+    const runtime = await import("../ui/runtime.ts");
+    expect(jobProtocol).toBe(expected);
+    expect(runtime.jobProtocol).toBe(expected);
+  },
+);

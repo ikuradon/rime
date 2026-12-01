@@ -299,14 +299,18 @@ async fn rust_late_approval(uri: NostrConnectUri, keys: Keys, user: PublicKey) -
   let params = NostrConnectRequest::SignEvent(draft.clone()).params();
   let started = std::time::Instant::now();
   let first = signer.sign_event_async(draft.clone()).await;
+  // The SDK's own wait ran out (its `Timeout` kind), not an error answer from Rime.
+  let error = first
+    .err()
+    .context("the first request was answered before approval")?;
   ensure!(
-    first.is_err(),
-    "the first request was answered before approval"
+    error.to_string() == "timeout",
+    "unexpected first error: {error}"
   );
   writeln!(
     io::stdout(),
     "{}",
-    json!({ "stage": "timeout", "params": params, "waited": started.elapsed().as_secs() })
+    json!({ "stage": "timeout", "error": error.to_string(), "params": params, "waited": started.elapsed().as_secs() })
   )?;
   let line = tokio::task::spawn_blocking(|| {
     let mut line = String::new();

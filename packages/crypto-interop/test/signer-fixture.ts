@@ -47,6 +47,9 @@ async function listen(server: Server): Promise<number> {
 function forwardTls(key: Buffer, cert: Buffer, port: () => number) {
   const connections = new Set<Socket>();
   let subscriptions = 0;
+  // While `holding`, a relay's EOSE (and what follows it on that connection) waits for `release`.
+  let holding = false;
+  const held = new Set<() => void>();
   const server = tlsServer({ key, cert }, (downstream) => {
     const upstream = tcpConnect(port(), localhost);
     // The fixture's relay sends unmasked text frames. Its first EOSE is the
@@ -63,7 +66,19 @@ function forwardTls(key: Buffer, cert: Buffer, port: () => number) {
       }
     }
     upstream.on("data", inspect);
-    downstream.pipe(upstream).pipe(downstream);
+    let gate: Buffer[] | undefined;
+    const flush = () => {
+      for (const chunk of gate ?? []) downstream.write(chunk);
+      gate = undefined;
+    };
+    upstream.on("data", (chunk: Buffer) => {
+      if (gate !== undefined) gate.push(chunk);
+      else if (holding && chunk.includes(eose)) {
+        gate = [chunk];
+        held.add(flush);
+      } else downstream.write(chunk);
+    });
+    downstream.pipe(upstream);
     downstream.on("error", () => {
       upstream.destroy();
     });
@@ -87,6 +102,18 @@ function forwardTls(key: Buffer, cert: Buffer, port: () => number) {
     server,
     subscriptions: () => subscriptions,
     connections: () => connections.size,
+    /** Hold every EOSE the relay sends from now on until `release()`; `held()` counts them. */
+    holdEose() {
+      holding = true;
+      return {
+        held: () => held.size,
+        release() {
+          holding = false;
+          for (const flush of held) flush();
+          held.clear();
+        },
+      };
+    },
     /** Cut every live connection through this relay, keeping the listener (a transient outage). */
     drop() {
       for (const socket of connections) socket.destroy();
@@ -306,6 +333,7 @@ export async function launchSignerFixture(loopbackRelayCa: boolean, protocol: "l
         drop: () => {
           tls.drop();
         },
+        holdEose: () => tls.holdEose(),
       };
     };
     const external = await externalRelay();
@@ -347,6 +375,7 @@ export async function launchSignerFixture(loopbackRelayCa: boolean, protocol: "l
       externalRelay: external,
       outbound,
       switched: switched.url,
+      switchedRelay: switched,
       ca,
       caFile,
     };

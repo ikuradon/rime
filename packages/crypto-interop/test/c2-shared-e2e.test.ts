@@ -131,9 +131,21 @@ interface JobPost {
 type Intercept = (device: number, post: JobPost) => Promise<Response>;
 type Approver = (row: SharedApprovalRow, device: number) => SharedSelection | "hold";
 type Route = (device: number, push: JobPush) => boolean;
+/** The account a device signs for: its ID, A and B. */
+interface Account {
+  id: string;
+  userKey: string;
+  signerKey: string;
+}
 
 const forwardJob: Intercept = (_device, post) => post.send();
 const stopDevice = () => Promise.reject(new Error("Device stopped after the decision append"));
+/** The client's answer: the error text, or a marker when it succeeded. */
+const answerOf = (work: Promise<unknown>) =>
+  work.then(
+    () => "answered without an error",
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  );
 
 /**
  * Holds the first `complete` of `device` for a job outside `earlier` until `resume()`. Jobs of earlier
@@ -215,6 +227,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     number,
     {
       device: Device;
+      account: Account;
       worker: SharedWorker;
       mailbox: SharedMailbox;
       disconnect: () => Promise<void>;
@@ -298,7 +311,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     };
   }
 
-  function makeWorker(index: number, device: Device): SharedWorker {
+  function makeWorker(index: number, device: Device, account: Account): SharedWorker {
     return new SharedWorker({
       db: device.db,
       origin: fixture.server.publicOrigin,
@@ -313,7 +326,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         const ref = await observeCurrentDevice(
           device.db,
           fixture.server.publicOrigin,
-          { key: device.key.publicKey, account: accountId },
+          { key: device.key.publicKey, account: account.id },
           signal,
         );
         if (
@@ -329,8 +342,8 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
           wasm: await wasmForSync(),
           api,
           db: device.db,
-          accountId,
-          signerKey,
+          accountId: account.id,
+          signerKey: account.signerKey,
           key: device.key,
           anchor: device.anchor,
           signal,
@@ -339,9 +352,9 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         });
         const signer = new Signer({
           api,
-          accountId,
-          userKey,
-          signerKey,
+          accountId: account.id,
+          userKey: account.userKey,
+          signerKey: account.signerKey,
           db: device.db,
           wasm: fixture.wasm,
           log,
@@ -349,7 +362,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
           ...(writer === undefined ? {} : { jobWriter: writer }),
         });
         return {
-          account: accountId,
+          account: account.id,
           device: device.key.publicKey,
           jobs: new Jobs(api),
           log,
@@ -364,7 +377,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
 
   async function settle(index: number, job: string): Promise<void> {
     const entry = deviceUnit(index);
-    const ids = { account: accountId, device: entry.device.key.publicKey, job };
+    const ids = { account: entry.account.id, device: entry.device.key.publicKey, job };
     const row = await entry.mailbox.read(ids);
     if (row === undefined) return;
     displays.set(job, row.display);
@@ -377,7 +390,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     });
     if (choice === "hold") return;
     if (!(await entry.mailbox.submit(row, choice, fixture.server.signed().now()))) return;
-    await entry.worker.resume(accountId, job);
+    await entry.worker.resume(entry.account.id, job);
   }
 
   async function handle(index: number, push: JobPush): Promise<void> {
@@ -385,8 +398,9 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     await settle(index, push.job_id);
   }
 
-  async function addDevice(index: number, device: Device): Promise<void> {
-    const worker = makeWorker(index, device);
+  async function addDevice(index: number, device: Device, other?: Account): Promise<void> {
+    const account = other ?? { id: accountId, userKey, signerKey };
+    const worker = makeWorker(index, device, account);
     const disconnect = await fixture.push.subscribe(
       fixture.server.signed(device.key),
       async (value) => {
@@ -396,7 +410,13 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         if (route(index, push)) await handle(index, push);
       },
     );
-    units.set(index, { device, worker, mailbox: new SharedMailbox(device.db), disconnect });
+    units.set(index, {
+      device,
+      account,
+      worker,
+      mailbox: new SharedMailbox(device.db),
+      disconnect,
+    });
   }
 
   async function ensureBackup(): Promise<Device> {
@@ -631,13 +651,41 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     }
   });
 
-  test("a connected client cannot claim another B, and a logged block wins over the known server row", async () => {
+  test("a client known to B cannot reconnect to another account's B or bypass a block in the permission log", async () => {
+    // #77 #3: a second account with its own B, served by its own shared device.
+    const other = await owner(fixture.server, 2);
+    cleanups.push(() => {
+      dispose(other);
+    });
+    await rotate(other.log, await rotationVersion(other.log, other.key.publicKey));
+    const otherApi = fixture.server.signed(other.key);
+    const { signer_key: otherB, user_key: otherA } = await devices(otherApi);
+    expect(otherB).not.toBe(signerKey);
+    await addDevice(4, other, { id: other.account, userKey: otherA, signerKey: otherB });
+    route = (device) => device === 1 || device === 4;
     const key = clientKey();
-    const first = await bunker(key);
+    const uri = await page.createBunkerUri();
+    const first = await bunker(key, uri);
+    const second = BunkerSigner.fromBunker(
+      key,
+      { ...required(await parseBunkerInput(uri)), pubkey: otherB },
+      { pool, timeout: 8000 },
+    );
     try {
+      // The server refreshes its signer watch on its one-second tick.
+      await delay(1100);
+      await expect(first.sendRequest("connect", [otherB])).rejects.toThrow("wrong_signer");
       await expect(
         first.sendRequest("connect", [getPublicKey(generateSecretKey())]),
       ).rejects.toThrow("wrong_signer");
+      // The same C with B's spent secret, and without a secret, is refused by the other account.
+      await expect(second.connect()).rejects.toThrow("secret_used");
+      await expect(second.sendRequest("connect", [otherB])).rejects.toThrow("secret_required");
+      expect(await otherApi.request<ClientSessionList>("GET", "/v1/sessions")).toEqual({
+        sessions: [],
+      });
+      expect((await current(other.log)).clients.get(getPublicKey(key))).toBeUndefined();
+
       const clientPublic = getPublicKey(key);
       await append(d1.log, {
         kind: "restrict",
@@ -652,9 +700,10 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect(first.sendRequest("connect", [signerKey])).rejects.toThrow("blocked");
       await expect(first.signEvent(draft())).rejects.toThrow("blocked");
     } finally {
-      await first.close();
+      route = primaryOnly;
+      await Promise.all([first.close(), second.close()]);
     }
-  });
+  }, 40_000);
 
   // ───── sign_event, nip04, nip44 ─────
 
@@ -741,6 +790,51 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await client.close();
     }
   }, 45_000);
+
+  test("switch_relays (shared): no success before the new relay's EOSE, the new route after it, and another C keeps the old route", async () => {
+    // The same script as crates/rime-server/src/nip46/tests/relays.rs `exercise_switch`, on the shared store.
+    const mover = await bunker();
+    const sibling = await bunker();
+    const hold = fixture.switchedRelay.holdEose();
+    let released = false;
+    try {
+      candidates = [fixture.external];
+      expect(await mover.switchRelays()).toBe(true);
+      expect(await sibling.switchRelays()).toBe(true);
+      expect([mover.bp.relays, sibling.bp.relays]).toEqual([
+        [fixture.external],
+        [fixture.external],
+      ]);
+      await Promise.all([mover.ping(), sibling.ping()]);
+
+      candidates = [fixture.switched];
+      let answeredAt: number | undefined;
+      const switching = mover.switchRelays().then((switched) => {
+        answeredAt = Date.now();
+        return switched;
+      });
+      // The server subscribed on the new relay; its EOSE is held there.
+      await expect.poll(hold.held, { timeout: 8_000 }).toBeGreaterThan(0);
+      // The unrelated session on the old route works while the new relay has not sent EOSE.
+      await expect(sibling.ping()).resolves.toBeUndefined();
+      await delay(1500);
+      expect(answeredAt).toBeUndefined();
+      const releasedAt = Date.now();
+      hold.release();
+      released = true;
+      expect(await switching).toBe(true);
+      expect(required(answeredAt, "switch answer")).toBeGreaterThanOrEqual(releasedAt);
+      expect(mover.bp.relays).toEqual([fixture.switched]);
+      await expect(mover.ping()).resolves.toBeUndefined();
+      // The old route stays for the other C of the same B.
+      expect(sibling.bp.relays).toEqual([fixture.external]);
+      await expect(sibling.ping()).resolves.toBeUndefined();
+    } finally {
+      if (!released) hold.release();
+      candidates = [];
+      await Promise.all([mover.close(), sibling.close()]);
+    }
+  }, 60_000);
 
   test("external relay backoff: after the WSS connection drops, the server resubscribes and the next request passes", async () => {
     const key = clientKey();
@@ -1155,7 +1249,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect.poll(held, { timeout: 15_000 }).toBeDefined();
       const job = required(held(), "held sign job").job;
       const timedOut: unknown = JSON.parse(await run.next());
-      expect(timedOut).toMatchObject({ stage: "timeout" });
+      expect(timedOut).toMatchObject({ stage: "timeout", error: "timeout" });
       expect(isRecord(timedOut) ? timedOut["waited"] : undefined).toBeGreaterThanOrEqual(59);
       expect(await jobOutcome(job)).toMatchObject({ state: "awaiting_approval" });
       const row = required(
@@ -1321,21 +1415,23 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   }, 60_000);
 
   test.each(["block", "logout", "revoke"] as const)(
-    "a handoff after %s answers with an error without A signing or ECDH",
+    "a handoff after %s answers sign_event and nip44_encrypt with permission_changed, without A signing or ECDH",
     async (restriction) => {
+      // #77 #23–25: a signature and an ECDH operation start separately; the primary stops at the
+      // first effect step of each, after its decision append, and never returns to those jobs.
       const backup = await ensureBackup();
       const key = clientKey();
       const client = await bunker(key);
-      const stopped = Promise.withResolvers<string>();
+      const halted = new Map<string, string>();
+      const bothStopped = Promise.withResolvers<void>();
       const backupSteps: string[] = [];
-      let halted: string | undefined;
       intercept = (device, post) => {
         const step = stepOf(post.body);
-        if (device === 1 && post.id === halted) return stopDevice();
+        if (device === 1 && halted.has(post.id)) return stopDevice();
         if (step === "sign_user_event" || step === "ecdh_partial") {
           if (device === 1) {
-            halted = post.id;
-            stopped.resolve(post.id);
+            halted.set(post.id, step);
+            if (halted.size === 2) bothStopped.resolve();
             return stopDevice();
           }
           backupSteps.push(step);
@@ -1343,34 +1439,52 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         return post.send();
       };
       try {
-        const signing: Promise<unknown> = client
-          .signEvent(draft("handoff after narrowing"))
-          .catch((error: unknown) => error);
-        const job = await stopped.promise;
+        const seen = seenJobs();
+        const signing = answerOf(client.signEvent(draft("handoff after narrowing")));
+        const encrypting = answerOf(
+          client.nip44Encrypt(getPublicKey(generateSecretKey()), "inherit after narrowing"),
+        );
+        await bothStopped.promise;
+        expect([...halted.values()].toSorted()).toEqual(["ecdh_partial", "sign_user_event"]);
         await append(backup.log, {
           kind: "restrict",
           client: getPublicKey(key),
           effect: { kind: restriction },
           operationId: opId(),
         });
-        const push = required(arrivals.find(({ push: { job_id } }) => job_id === job)).push;
-        await expect
-          .poll(async () => (await jobOutcome(job)).lease_expires_at, { timeout: 15_000 })
-          .toBeUndefined();
-        await handle(2, push);
-        const answer = await signing;
-        expect(answer).toBeInstanceOf(Error);
-        process.stdout.write(
-          `shared handoff after ${restriction}: ${answer instanceof Error ? answer.message : String(answer)}\n`,
-        );
+        for (const job of halted.keys()) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- each job's lease ends before the backup takes it
+          await expect
+            .poll(async () => (await jobOutcome(job)).lease_expires_at, { timeout: 15_000 })
+            .toBeUndefined();
+          // oxlint-disable-next-line eslint/no-await-in-loop -- the backup takes the jobs one by one
+          await retake(2, job);
+        }
+        // The client gets the refusal (its own wait is 120 s, longer than this case).
+        expect(await signing).toBe("permission_changed");
+        expect(await encrypting).toBe("permission_changed");
+        // Each taken-over job completed with exactly the answer the client received.
+        for (const job of halted.keys()) {
+          // oxlint-disable-next-line eslint/no-await-in-loop -- read each job's outcome
+          const result = await jobOutcome(job);
+          expect(result).toMatchObject({ state: "completed" });
+          const reply = repliesTo(key).find(({ event }) => event === result.response_event_id);
+          expect(reply).toMatchObject({ error: "permission_changed" });
+          expect(
+            jobPosts(job).filter(
+              ({ step, status }) =>
+                (step === "sign_user_event" || step === "ecdh_partial") && status === 200,
+            ),
+          ).toEqual([]);
+        }
+        expect(newJobs(seen).filter((job) => !halted.has(job))).toEqual([]);
         expect(backupSteps).toEqual([]);
-        expect(signSteps(job)).toBe(0);
       } finally {
         intercept = forwardJob;
         await client.close();
       }
     },
-    40_000,
+    60_000,
   );
 
   test("tampered_log_is_rejected before a stale device signs", async () => {
@@ -1442,6 +1556,13 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await client.close();
     }
   });
+
+  /** Device `index` takes over a job whose lease ended: a wait resumes from its tick, an open job is delivered. */
+  async function retake(index: number, job: string): Promise<void> {
+    const state = (await jobOutcome(job)).state;
+    if (state === "awaiting_approval") await deviceUnit(index).worker.resume(accountId, job);
+    else await handle(index, required(arrivals.find(({ push }) => push.job_id === job)).push);
+  }
 
   /**
    * A `complete` held past the 10 s shared lease is refused (409) and the job returns to its wait or
@@ -1621,13 +1742,80 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     }
   }, 60_000);
 
-  test("unsupported methods are answered after a verified decision", async () => {
+  test("republish_rejects_different_client: another C's selected response is refused by the server's republish check", async () => {
+    // #77 #28. C1 has a completed, selected response E1.
+    const first = await bunker();
+    let selected: string;
+    try {
+      const seen = seenJobs();
+      await first.signEvent(draft("the selected response of C1"));
+      const job = signJob(seen);
+      selected = required((await jobOutcome(job)).response_event_id, "C1 response");
+    } finally {
+      await first.close();
+    }
+    // C2's job holds a valid shared binding and authorization at `complete`. From that lease, a
+    // republish of E1 must fail in the server's check (store/jobs/shared.rs `check_job_republish`).
+    const key = clientKey();
+    const second = await bunker(key);
+    const refused: unknown[] = [];
+    let attempted: string | undefined;
+    intercept = async (device, post) => {
+      if (device === 1 && post.action === "complete" && attempted === undefined) {
+        const body = isRecord(post.body) ? post.body : {};
+        attempted = post.id;
+        refused.push(
+          await fixture.server
+            .signed(d1.key)
+            .request("POST", `/v1/jobs/${post.id}/steps`, {
+              step: "republish",
+              lease: body["lease"],
+              response_event_id: selected,
+            })
+            .then(
+              (reply: unknown) => ({ accepted: reply }),
+              (error: unknown) => error,
+            ),
+        );
+      }
+      return post.send();
+    };
+    try {
+      await expect(second.ping()).resolves.toBeUndefined();
+    } finally {
+      intercept = forwardJob;
+      await second.close();
+    }
+    const job = required(attempted, "C2 job");
+    expect(refused).toEqual([expect.objectContaining({ code: "conflict", status: 409 })]);
+    // The refusal did not republish or complete anything: C2's own response is the only one.
+    const result = await jobOutcome(job);
+    expect(result).toMatchObject({ state: "completed" });
+    expect(result.response_event_id).not.toBe(selected);
+    expect(
+      jobPosts(job).filter(({ action, status }) => action === "complete" && status === 200),
+    ).toHaveLength(1);
+    expect(repliesTo(key).some(({ event }) => event === selected)).toBe(false);
+  });
+
+  test("unsupported methods are answered after a verified decision (nostr-tools and rust-nostr)", async () => {
     const client = await bunker();
     try {
       await expect(client.sendRequest("unsupported_method", [])).rejects.toThrow("unsupported");
     } finally {
       await client.close();
     }
+    const key = await rustConnected();
+    const id = opId();
+    const { run } = rust(
+      "rust unsupported method",
+      "request",
+      [fixture.builtin, userKey, signerKey, id, "unsupported_method", "[]", "30"],
+      key,
+    );
+    expect(JSON.parse(await run.next())).toMatchObject({ sent: id });
+    expect(JSON.parse(await run.next())).toMatchObject({ id, error: "unsupported" });
+    expect(await run.done).toBe(true);
   });
 
   test("revoked_device_cannot_claim_or_read_generation; the remaining device answers both clients", async () => {
