@@ -1,7 +1,11 @@
 /* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, typescript/no-unsafe-type-assertion -- 試験: 権限ログと保存の作り物を、一つのファイルに順に書く */
-// 接続アプリの権限の新しい操作の一回性（docs/ui-s6-plan.md 2.3 の 1・2、4.4 の 26〜30、5.2.1 の 3）。
+// 接続アプリの結果不明の印（docs/send-once.md §2.2・§3）。試みの状態の表は `client-once.ts` の関数で、保存・照合・再開は
+// 製品の入口（`client-send-gate.ts` の `withClientSection`・`recheckClient`・`resumeClientMark`）で確かめる（L131）。
 import type { SyncHead } from "@rime/api-types";
+import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { ApiClient } from "../api/index.ts";
+import { clientMarkStore } from "../storage/index.ts";
 import type {
   AppendResult,
   LogDecision,
@@ -11,28 +15,17 @@ import type {
 } from "../sync/index.ts";
 import {
   attemptState,
-  beginOnce,
-  checkOnce,
   classifyReply,
-  completions,
-  endOnce,
-  markedLog,
-  MarkUnwritable,
-  onceRun,
-  OnceRefused,
+  indexedDbMarks,
   outcomeOf,
   readMarks,
-  recheckMarks,
-  resendMark,
   resetOnceTable,
-  settleTouched,
-  targetKey,
-  useMarkStore,
   viewMark,
   type ClientMark,
-  type MarkStore,
 } from "./client-once.ts";
-import type { ClientSettings } from "./client-settings.ts";
+import { ClientDeferred, PermissionLogStopped, type ClientSettings } from "./client-settings.ts";
+import { recheckClient, resumeClientMark, withClientSection } from "./client-send-gate.ts";
+import { fakeLocks } from "./send-gate-test-support.ts";
 
 const ACCOUNT = "aa".repeat(32);
 const CLIENT = "ab".repeat(32);
@@ -44,47 +37,6 @@ const block: Restrict = {
   operationId: "op-1",
 };
 const H: SyncHead = { seq: 10, hash: "0a".repeat(32) };
-
-/** 保存の作り物（失敗を選べる）。 */
-function memoryStore(): MarkStore & {
-  rows: Map<string, ClientMark>;
-  failPut: (from: number) => void;
-  failAll: boolean;
-  failRemove: boolean;
-  puts: number;
-} {
-  const rows = new Map<string, ClientMark>();
-  let failFrom = Number.POSITIVE_INFINITY;
-  const store = {
-    rows,
-    puts: 0,
-    failAll: false,
-    failRemove: false,
-    failPut: (from: number) => {
-      failFrom = from;
-    },
-    all: (accountId: string) =>
-      store.failAll
-        ? Promise.reject(new Error("read"))
-        : Promise.resolve(
-            [...rows.values()]
-              .filter((row) => row.accountId === accountId)
-              .map((row) => structuredClone(row)),
-          ),
-    put: (mark: ClientMark) => {
-      store.puts += 1;
-      if (store.puts >= failFrom) return Promise.reject(new Error("write"));
-      rows.set(mark.key, structuredClone(mark));
-      return Promise.resolve();
-    },
-    remove: (key: string) => {
-      if (store.failRemove) return Promise.reject(new Error("remove"));
-      rows.delete(key);
-      return Promise.resolve();
-    },
-  };
-  return store;
-}
 
 function snapshot(
   head: SyncHead,
@@ -129,19 +81,74 @@ function fakeLog(
   } as unknown as PermissionLog & { sent: SyncHead[] };
 }
 
+const locks = fakeLocks();
 function settingsWith(log: PermissionLog): ClientSettings {
-  return { api: {} as ClientSettings["api"], log, accountId: ACCOUNT, signerKey: "cc".repeat(32) };
+  return {
+    api: new ApiClient("https://test.example", 1),
+    log,
+    accountId: ACCOUNT,
+    signerKey: "cc".repeat(32),
+    locks,
+  };
 }
 
-let store: ReturnType<typeof memoryStore>;
+/** 外側の鍵の下の一回の (C)（ログへの追記を一つ送る）。 */
+function sendOnce(log: PermissionLog, decision: LogDecision = block): Promise<AppendResult> {
+  return withClientSection(settingsWith(log), CLIENT, async (scoped) =>
+    scoped.log.appendDecision(await scoped.log.catchUp().then(currentSnapshot), decision),
+  );
+}
+
+function currentSnapshot(
+  result: Awaited<ReturnType<PermissionLog["catchUp"]>>,
+): PermissionSnapshot {
+  if (result.result !== "current") throw new Error("log unavailable");
+  return result.snapshot;
+}
+
+/** その試みの書き込みだけを、IndexedDB の取引ごと失敗させる。 */
+function failWrites(matches: (value: object) => boolean) {
+  // oxlint-disable-next-line typescript/unbound-method -- Reapply the method to the store below.
+  const original = IDBObjectStore.prototype.put;
+  return vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+    this: IDBObjectStore,
+    value: unknown,
+  ) {
+    if (typeof value === "object" && value !== null && matches(value)) this.transaction.abort();
+    return original.call(this, value);
+  });
+}
+
+/** 世代を発行して印を片付ける書き込み。 */
+function publicationWrite(value: object): boolean {
+  return "marker" in value && value.marker === null;
+}
+
+/** 試みの応答を足す書き込み。 */
+function replyWrite(value: object): boolean {
+  return (
+    "attempts" in value &&
+    Array.isArray(value.attempts) &&
+    value.attempts.some(
+      (attempt: unknown) => typeof attempt === "object" && attempt !== null && "reply" in attempt,
+    )
+  );
+}
+
+/** 印ごとの試み（区間 ID は、あることだけを見る）。 */
+function attemptsOf(marks: readonly ClientMark[]) {
+  return marks.map(({ attempts }) =>
+    attempts.map(({ section, ...rest }) => ({ ...rest, section: typeof section })),
+  );
+}
+
 beforeEach(() => {
+  vi.stubGlobal("indexedDB", new IDBFactory());
   resetOnceTable();
-  store = memoryStore();
-  useMarkStore(store);
 });
 afterEach(() => {
-  useMarkStore();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("試みと操作の状態（2.3 の 2 の表、4.4 の 29、5.2.1 の 3）", () => {
@@ -207,181 +214,119 @@ describe("試みと操作の状態（2.3 の 2 の表、4.4 の 29、5.2.1 の 3
   });
 });
 
-describe("log の包み（書く順と、保存の失敗。4.4 の 28）", () => {
-  test("H を書き終えてから送り、応答も書く。arm の前は、そのまま通す", async () => {
-    const order: string[] = [];
-    const inner = fakeLog(
-      [
-        { result: "appended", seq: 11 },
-        { result: "appended", seq: 11 },
-      ],
-      (): PermissionSnapshot | null => snapshot(H),
-    );
+describe("送る順と保存の失敗（4.4 の 28。`withClientSection`）", () => {
+  test("H を書き終えてから送り、応答も書く。区間の外の追記は書かない", async () => {
+    const seen: ClientMark[][] = [];
+    const inner = fakeLog([{ result: "invalid_secret" }], () => snapshot(H));
     const original = inner.appendDecision.bind(inner);
-    inner.appendDecision = (after, decision) => {
-      order.push(`send:${store.rows.size}`);
+    inner.appendDecision = async (after, decision) => {
+      seen.push(await readMarks(ACCOUNT));
       return original(after, decision);
     };
-    const marked = markedLog(inner, ACCOUNT);
-    await marked.log.appendDecision(snapshot(H), block);
-    expect(store.puts).toBe(0);
-    marked.arm();
-    await marked.log.appendDecision(snapshot(H), { ...block, operationId: "op-2" });
-    // 送る前に印が一つ（H）、応答の後に二回目の書き込み（着いた）。
-    expect(order).toEqual(["send:0", "send:1"]);
-    expect(store.rows.get(`${ACCOUNT}:${CLIENT}:op-2`)?.attempts).toEqual([
-      { seq: 10, hash: H.hash, reply: "landed" },
+    // 片付けを止めて、応答を書いた後の印を読めるようにする。
+    const storage = failWrites(publicationWrite);
+    await sendOnce(inner);
+    expect(seen.map((marks) => attemptsOf(marks))).toEqual([[[{ ...H, section: "string" }]]]);
+    expect(attemptsOf(await readMarks(ACCOUNT))).toEqual([
+      [{ ...H, section: "string", reply: "refused" }],
     ]);
-    await settleTouched(marked, ACCOUNT);
-    expect(store.rows.size).toBe(0);
-  });
-
-  test("(a) 最初の試みの H を書けない: 送らず MarkUnwritable(first)", async () => {
-    const inner = fakeLog([], (): PermissionSnapshot | null => snapshot(H));
-    store.failPut(1);
-    const marked = markedLog(inner, ACCOUNT);
-    marked.arm();
-    const failure = await marked.log
-      .appendDecision(snapshot(H), block)
-      .catch((cause: unknown) => cause);
-    expect(failure).toBeInstanceOf(MarkUnwritable);
-    expect((failure as MarkUnwritable).first).toBe(true);
-    expect(inner.sent).toEqual([]);
-  });
-
-  test("(b) 1 回目が応答なしで、送り直し（2 回目）の H だけ書けない: 2 回目は送らず、1 回目の印を残す", async () => {
-    const inner = fakeLog(
-      [{ result: "unavailable", reason: "transport" }],
-      (): PermissionSnapshot | null => snapshot(H),
-    );
-    const marked = markedLog(inner, ACCOUNT);
-    marked.arm();
-    await marked.log.appendDecision(snapshot(H), block);
-    store.failPut(store.puts + 1);
-    const failure = await marked.log
-      .appendDecision(snapshot(H), block)
-      .catch((cause: unknown) => cause);
-    expect(failure).toBeInstanceOf(MarkUnwritable);
-    expect((failure as MarkUnwritable).first).toBe(false);
-    expect(inner.sent).toHaveLength(1);
-    expect(store.rows.get(`${ACCOUNT}:${CLIENT}:op-1`)?.attempts).toEqual([
-      { seq: 10, hash: H.hash },
-    ]);
-    await settleTouched(marked, ACCOUNT);
-    expect(store.rows.size).toBe(1);
+    storage.mockRestore();
+    // 区間を通らない追記は、印を書かない（門の入口は `withClientSection` だけ）。
+    await inner.appendDecision(snapshot(H), { ...block, operationId: "op-2" });
+    expect(await readMarks(ACCOUNT)).toHaveLength(1);
   });
 
   test("(c) 応答の後に応答を書けない: 印の試みは「応答なし」のまま残り、別の文書は「確かめる」で決める", async () => {
-    const inner = fakeLog([{ result: "appended", seq: 11 }], (): PermissionSnapshot | null =>
-      snapshot(H),
-    );
-    const marked = markedLog(inner, ACCOUNT);
-    marked.arm();
-    store.failPut(2);
-    const reply = await marked.log.appendDecision(snapshot(H), block);
+    const inner = fakeLog([{ result: "appended", seq: 11 }], () => snapshot(H));
+    const storage = failWrites(replyWrite);
+    const reply = await sendOnce(inner);
+    storage.mockRestore();
     expect(reply.result).toBe("appended");
-    expect(store.rows.get(`${ACCOUNT}:${CLIENT}:op-1`)?.attempts).toEqual([
-      { seq: 10, hash: H.hash },
-    ]);
+    expect(attemptsOf(await readMarks(ACCOUNT))).toEqual([[{ ...H, section: "string" }]]);
     // 別の文書: 保存した印だけを読み、検証済みのログ（H の後続がこの記録）で決める。
     resetOnceTable();
     const after = snapshot({ seq: 11, hash: "0b".repeat(32) }, { record: block, parent: H.hash });
-    const result = await recheckMarks(settingsWith(fakeLog([], () => after)), CLIENT);
+    const result = await recheckClient(settingsWith(fakeLog([], () => after)), CLIENT, () =>
+      Promise.resolve(null),
+    );
     expect(result.settled).toEqual(["recorded"]);
+    expect(await readMarks(ACCOUNT)).toEqual([]);
   });
 
   test("(e) 印を外す書き込みに失敗: 印は残り、門は閉じたまま", async () => {
-    await store.put({
-      key: "k",
-      accountId: ACCOUNT,
-      client: CLIENT,
-      operationId: "op-1",
-      decision: block,
-      attempts: [{ seq: 10, hash: H.hash, reply: "refused" }],
+    await pendingMark([{ seq: 10, hash: H.hash, reply: "refused" }]);
+    const log = fakeLog([], () => snapshot(H));
+    const storage = failWrites(publicationWrite);
+    const result = await recheckClient(settingsWith(log), CLIENT, () => Promise.resolve(null));
+    storage.mockRestore();
+    expect(result).toMatchObject({
+      settled: [],
+      pending: [{ outcome: "not_recorded" }],
+      publicationFailed: true,
     });
-    store.failRemove = true;
-    const result = await recheckMarks(
-      settingsWith(fakeLog([], (): PermissionSnapshot | null => snapshot(H))),
-      CLIENT,
-    );
-    expect(result.settled).toEqual([]);
-    expect(result.pending).toHaveLength(1);
-    await expect(checkOnce(ACCOUNT, CLIENT, () => false)).rejects.toMatchObject({
-      reason: "pending",
-    });
+    await expect(
+      withClientSection(settingsWith(log), CLIENT, (_, begin) => begin(result.basis)),
+    ).rejects.toMatchObject({ reason: "pending" });
   });
 });
 
-describe("門（2.3 の 1・2）", () => {
-  test("同じ文書の表: 走っている間は running、終わると完了の数が進む", async () => {
-    const key = targetKey(ACCOUNT, CLIENT);
-    expect(beginOnce(key)).toBe(true);
-    await expect(checkOnce(ACCOUNT, CLIENT, () => false)).rejects.toMatchObject({
-      reason: "running",
-    });
-    expect(beginOnce(key)).toBe(false);
-    endOnce(key);
-    expect(completions(key)).toBe(1);
-    await expect(checkOnce(ACCOUNT, CLIENT, () => true)).rejects.toMatchObject({ reason: "stale" });
-    await expect(checkOnce(ACCOUNT, CLIENT, () => false)).resolves.toBeUndefined();
-  });
-
-  test("(d) 印を読めない: そのアカウントのどの対象も止める", async () => {
-    store.failAll = true;
-    await expect(checkOnce(ACCOUNT, CLIENT, () => false)).rejects.toMatchObject({
-      reason: "unreadable",
-    });
-    await expect(checkOnce(ACCOUNT, "ef".repeat(32), () => false)).rejects.toBeInstanceOf(
-      OnceRefused,
+describe("門（2.3 の 1・2。`withClientSection` の `begin`）", () => {
+  test("(d) 印と世代を読めない: そのアカウントのどの対象も止める", async () => {
+    await clientMarkStore.put({
+      key: `client:${ACCOUNT}:${CLIENT}`,
+      v: 1,
+      generation: 5,
+      marker: null,
+    } as never);
+    const log = fakeLog([], () => snapshot(H));
+    const listed = { accountId: ACCOUNT, targets: new Map(), blocked: new Set<string>() };
+    const results = await Promise.allSettled(
+      [CLIENT, "ef".repeat(32)].map((target) =>
+        withClientSection(settingsWith(log), target, (_, begin) => begin(listed)),
+      ),
     );
+    expect(results).toMatchObject([
+      { status: "rejected", reason: { reason: "unreadable" } },
+      { status: "rejected", reason: { reason: "unreadable" } },
+    ]);
+    expect(log.sent).toEqual([]);
   });
 
-  test("(f) 一度読んだ印は、「確かめる」の前に押しても門が止める（写しで照合）", async () => {
-    await store.put({
-      key: "k",
-      accountId: ACCOUNT,
-      client: CLIENT,
-      operationId: "op-1",
-      decision: block,
-      attempts: [{ seq: 10, hash: H.hash }],
-    });
-    await readMarks(ACCOUNT);
-    await expect(checkOnce(ACCOUNT, CLIENT, () => false)).rejects.toMatchObject({
-      reason: "pending",
-    });
-  });
-
-  test("onceRun: 門を通したら印を書く包みを渡し、終わりで印を片付けて完了の数を進める", async () => {
-    const inner = fakeLog(
-      [{ result: "unavailable", reason: "transport" }],
-      (): PermissionSnapshot | null => snapshot(H),
-    );
-    const run = onceRun(settingsWith(inner), CLIENT, () => false);
-    await run.begin();
-    await run.settings.log.appendDecision(snapshot(H), block);
-    await run.finish();
-    expect(completions(targetKey(ACCOUNT, CLIENT))).toBe(1);
-    // 応答の無い試みが残るので、印は外さない。次の (C) は送らない。
-    expect(store.rows.size).toBe(1);
-    await expect(onceRun(settingsWith(inner), CLIENT, () => false).begin()).rejects.toMatchObject({
-      reason: "pending",
-    });
+  test("同じ文書で同じ対象の区間が走っている間は、次の区間を保留する", async () => {
+    const log = fakeLog([], () => snapshot(H));
+    const release = Promise.withResolvers<void>();
+    const running = withClientSection(settingsWith(log), CLIENT, () => release.promise);
+    await expect(
+      withClientSection(settingsWith(log), CLIENT, () => Promise.resolve()),
+    ).rejects.toMatchObject({ reason: "local" });
+    release.resolve();
+    await running;
+    expect(log.sent).toEqual([]);
   });
 });
 
-/** その対象の印を一つ置く（試みの列を選ぶ）。 */
-async function pendingMark(attempts: ClientMark["attempts"]): Promise<void> {
-  await store.put({
-    key: `${ACCOUNT}:${CLIENT}:op-1`,
+/** その対象の印を一つ置く（試みの列を選ぶ。区間の無い、旧い形の印）。 */
+async function pendingMark(
+  attempts: ClientMark["attempts"],
+  decision: Restrict = block,
+): Promise<ClientMark> {
+  const mark = {
+    key: `${ACCOUNT}:${CLIENT}:${decision.operationId}`,
     accountId: ACCOUNT,
     client: CLIENT,
-    operationId: "op-1",
-    decision: block,
+    operationId: decision.operationId,
+    decision,
     attempts,
-  });
+  };
+  await indexedDbMarks.put(mark);
+  return mark;
 }
 
-describe("「確かめる」と「前の操作を続ける」（4.4 の 26・29・30）", () => {
+function recheck(head: () => PermissionSnapshot | null) {
+  return recheckClient(settingsWith(fakeLog([], head)), CLIENT, () => Promise.resolve(null));
+}
+
+describe("「確かめる」と「前の操作を続ける」（4.4 の 26・29・30。`recheckClient`・`resumeClientMark`）", () => {
   test.each([
     ["head が H のまま", (): PermissionSnapshot | null => snapshot(H), [], 1],
     [
@@ -413,13 +358,18 @@ describe("「確かめる」と「前の操作を続ける」（4.4 の 26・29�
       [],
       1,
     ],
-    ["ログを読めない", (): PermissionSnapshot | null => null, [], 1],
   ] as const)("%s", async (_name, head, settled, left) => {
     await pendingMark([{ seq: 10, hash: H.hash }]);
-    const result = await recheckMarks(settingsWith(fakeLog([], head)), CLIENT);
+    const result = await recheck(head);
     expect(result.settled).toEqual(settled);
     expect(result.pending).toHaveLength(left);
-    expect(store.rows.size).toBe(left);
+    expect(await readMarks(ACCOUNT)).toHaveLength(left);
+  });
+
+  test("ログを読めない: 照合せず、印を外さない", async () => {
+    await pendingMark([{ seq: 10, hash: H.hash }]);
+    await expect(recheck(() => null)).rejects.toBeInstanceOf(PermissionLogStopped);
+    expect(await readMarks(ACCOUNT)).toHaveLength(1);
   });
 
   test("29: 着かなかった応答の試みと、応答の無い試み → 結果不明。送り直しが同じ記録の tag_taken → 記録済み", async () => {
@@ -427,50 +377,52 @@ describe("「確かめる」と「前の操作を続ける」（4.4 の 26・29�
       { seq: 9, hash: "09".repeat(32), reply: "refused" },
       { seq: 10, hash: H.hash },
     ]);
-    const gone = await recheckMarks(
-      settingsWith(
-        fakeLog([], (): PermissionSnapshot | null => snapshot({ seq: 12, hash: "0c".repeat(32) })),
-      ),
-      CLIENT,
-    );
+    const gone = await recheck(() => snapshot({ seq: 12, hash: "0c".repeat(32) }));
     expect(gone.settled).toEqual(["unknown"]);
-    await pendingMark([{ seq: 10, hash: H.hash }]);
-    const [view] = (
-      await recheckMarks(
-        settingsWith(fakeLog([], (): PermissionSnapshot | null => snapshot(H))),
-        CLIENT,
-      )
-    ).pending;
+    await pendingMark([{ seq: 10, hash: H.hash }], { ...block, operationId: "op-3" });
+    const [view] = (await recheck(() => snapshot(H))).pending;
     expect(view?.resend).toBeDefined();
     const inner = fakeLog(
       [
         {
           result: "tag_taken",
           seq: 11,
-          collision: { kind: "record", record: block, matchedTags: [] },
+          collision: { kind: "record", record: { ...block, operationId: "op-3" }, matchedTags: [] },
         },
       ],
-      (): PermissionSnapshot | null => snapshot(H),
+      () => snapshot(H),
     );
-    const after = await resendMark(settingsWith(inner), view as NonNullable<typeof view>);
+    const after = await resumeClientMark(settingsWith(inner), required(view));
     expect(inner.sent).toEqual([H]);
-    expect(after?.view.open).toBe(false);
-    expect(after?.kept).toBe(false);
-    expect(after?.view.outcome).toBe("recorded");
-    expect(store.rows.size).toBe(0);
+    expect(after).toEqual({ outcome: "recorded", kept: false });
+    expect(await readMarks(ACCOUNT)).toEqual([]);
   });
 
   test("「前の操作を続ける」は、検証済みの head が H のときだけ送る", async () => {
-    await pendingMark([{ seq: 10, hash: H.hash }]);
-    const [stored] = [...store.rows.values()];
-    const view = viewMark(required(stored), snapshot(H));
-    const moved = fakeLog([], (): PermissionSnapshot | null =>
-      snapshot({ seq: 12, hash: "0c".repeat(32) }),
+    const mark = await pendingMark([{ seq: 10, hash: H.hash }]);
+    const view = viewMark(mark, snapshot(H));
+    const moved = fakeLog([], () => snapshot({ seq: 12, hash: "0c".repeat(32) }));
+    await expect(resumeClientMark(settingsWith(moved), view)).rejects.toBeInstanceOf(
+      ClientDeferred,
     );
-    expect(await resendMark(settingsWith(moved), view)).toBeUndefined();
     expect(moved.sent).toEqual([]);
   });
 });
+
+/** 印を一つ置き、「確かめる」の後に「前の操作を続ける」（`fail` は、その間だけ書き込みを失敗させる）。 */
+async function resendWith(
+  fail?: () => { mockRestore(): void },
+): Promise<Awaited<ReturnType<typeof resumeClientMark>>> {
+  await pendingMark([{ seq: 10, hash: H.hash }]);
+  const [view] = (await recheck(() => snapshot(H))).pending;
+  const storage = fail?.();
+  try {
+    const inner = fakeLog([{ result: "appended", seq: 11 }], () => snapshot(H));
+    return await resumeClientMark(settingsWith(inner), required(view));
+  } finally {
+    storage?.mockRestore();
+  }
+}
 
 describe("直し 1（t319 の F1・F2）", () => {
   const logout: Restrict = {
@@ -481,91 +433,51 @@ describe("直し 1（t319 の F1・F2）", () => {
   };
   const after = { seq: 12, hash: "0c".repeat(32) };
 
-  async function logoutMark(attempts: ClientMark["attempts"]): Promise<void> {
-    await store.put({
-      key: `${ACCOUNT}:${CLIENT}:logout-1`,
-      accountId: ACCOUNT,
-      client: CLIENT,
-      operationId: "logout-1",
-      decision: logout,
-      attempts,
-    });
-  }
-
   test("F1: 切断の印は、H の後続が別の記録でも「記録なし」と言わない（同じ ID の保存した切断が、印の外で後の位置に着き得る）", async () => {
-    await logoutMark([{ seq: 10, hash: H.hash }]);
+    await pendingMark([{ seq: 10, hash: H.hash }], logout);
     const other = snapshot(after, { record: { ...block, operationId: "other" }, parent: H.hash });
-    const result = await recheckMarks(settingsWith(fakeLog([], () => other)), CLIENT);
+    const result = await recheck(() => other);
     expect(result.settled).toEqual(["unknown"]);
-    expect(store.rows.size).toBe(0);
+    expect(await readMarks(ACCOUNT)).toEqual([]);
   });
 
   test("F1: 着かなかった応答を観測した切断の試みも、印の外の同じ ID の試みを否定できないので「結果不明」", async () => {
-    await logoutMark([{ seq: 10, hash: H.hash, reply: "refused" }]);
-    const result = await recheckMarks(settingsWith(fakeLog([], () => snapshot(after))), CLIENT);
+    await pendingMark([{ seq: 10, hash: H.hash, reply: "refused" }], logout);
+    const result = await recheck(() => snapshot(after));
     expect(result.settled).toEqual(["unknown"]);
   });
 
   test("F1: 検証済みの同じ記録を確かめられたときだけ「記録済み」", async () => {
-    await logoutMark([{ seq: 10, hash: H.hash }]);
+    await pendingMark([{ seq: 10, hash: H.hash }], logout);
     const same = snapshot(after, { record: logout, parent: H.hash });
-    const result = await recheckMarks(settingsWith(fakeLog([], () => same)), CLIENT);
+    const result = await recheck(() => same);
     expect(result.settled).toEqual(["recorded"]);
   });
 
   test("F1: ブロックなど、印の外で同じ ID を送らない操作は、今のとおり「記録なし」を言える", async () => {
-    await store.put({
-      key: `${ACCOUNT}:${CLIENT}:op-1`,
-      accountId: ACCOUNT,
-      client: CLIENT,
-      operationId: "op-1",
-      decision: block,
-      attempts: [{ seq: 10, hash: H.hash }],
-    });
+    await pendingMark([{ seq: 10, hash: H.hash }]);
     const other = snapshot(after, { record: { ...block, operationId: "other" }, parent: H.hash });
-    const result = await recheckMarks(settingsWith(fakeLog([], () => other)), CLIENT);
+    const result = await recheck(() => other);
     expect(result.settled).toEqual(["not_recorded"]);
   });
 
-  async function resendWith(fail: () => void): Promise<Awaited<ReturnType<typeof resendMark>>> {
-    await store.put({
-      key: `${ACCOUNT}:${CLIENT}:op-1`,
-      accountId: ACCOUNT,
-      client: CLIENT,
-      operationId: "op-1",
-      decision: block,
-      attempts: [{ seq: 10, hash: H.hash }],
-    });
-    const [view] = (await recheckMarks(settingsWith(fakeLog([], () => snapshot(H))), CLIENT))
-      .pending;
-    fail();
-    const inner = fakeLog([{ result: "appended", seq: 11 }], () => snapshot(H));
-    return resendMark(settingsWith(inner), required(view));
-  }
-
   test("F2: 再送の確定を観測した後に印を外せない → 記録の結果と、印が残ったことを別々に返す", async () => {
-    const result = await resendWith(() => {
-      store.failRemove = true;
-    });
-    expect(result?.view.outcome).toBe("recorded");
-    expect(result?.kept).toBe(true);
-    expect(store.rows.size).toBe(1);
+    const result = await resendWith(() => failWrites(publicationWrite));
+    expect(result).toEqual({ outcome: "recorded", kept: true });
+    expect(await readMarks(ACCOUNT)).toHaveLength(1);
   });
 
   test("F2: 再送の確定を観測した後に応答を書けない → 印は「応答なし」のまま残る", async () => {
-    const result = await resendWith(() => {
-      store.failPut(store.puts + 2);
-    });
-    expect(result?.view.outcome).toBe("recorded");
-    expect(result?.kept).toBe(true);
-    expect(store.rows.size).toBe(1);
+    const result = await resendWith(() => failWrites(replyWrite));
+    expect(result).toEqual({ outcome: "recorded", kept: true });
+    const [mark] = await readMarks(ACCOUNT);
+    expect(mark?.attempts.every((attempt) => attempt.reply === undefined)).toBe(true);
   });
 
   test("F2: 外せたときは、印は残らない", async () => {
-    const result = await resendWith(() => {});
-    expect(result?.view.outcome).toBe("recorded");
-    expect(result?.kept).toBe(false);
-    expect(store.rows.size).toBe(0);
+    const result = await resendWith();
+    expect(result).toEqual({ outcome: "recorded", kept: false });
+    expect(await readMarks(ACCOUNT)).toEqual([]);
   });
 });
 

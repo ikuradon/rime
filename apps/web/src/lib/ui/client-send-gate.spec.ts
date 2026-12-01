@@ -8,6 +8,7 @@ import {
   recheckClient,
   withClientResumes,
   withClientSection,
+  type ClientBasis,
 } from "./client-send-gate.ts";
 import { indexedDbMarks, MarkUnwritable, readMarks } from "./client-once.ts";
 import { loadLogouts, logoutClient, resumeLogouts } from "./client-logout.ts";
@@ -698,4 +699,115 @@ test("G2: HTTP だけの区間で世代の保存に失敗したら、再照合�
   const recovered = await recheckClient(b, client, () => Promise.resolve(row));
   expect(recovered).not.toHaveProperty("publicationFailed");
   expect((await clientBasis(accountId)).targets.get(client)?.marker).toBeNull();
+});
+
+test("L131 F6: 「確かめる」の中で読んだ一覧は、二つ目の鍵で確かめた世代に結び付き、更新せずに選び直せる", async () => {
+  const { a, b, at, landed } = documents();
+  const first = { ...restrict, effect: { kind: "revoke" } } as const;
+  await withClientSection(a, client, (scoped) => scoped.log.appendDecision(at(), first));
+  landed(first);
+  // 「確かめる」の前に読んだ一覧（印がある）は、片付けの後も使えない。
+  const before = await clientBasis(accountId);
+  const result = await recheckClient(b, client, () => Promise.resolve(row));
+  expect(result).toMatchObject({ settled: ["recorded"], pending: [] });
+  const send = vi.fn<() => void>();
+  const issue = (settings: ClientSettings, basis: ClientBasis | undefined) =>
+    withClientSection(settings, client, async (_, begin) => {
+      await begin(basis);
+      send();
+    });
+  await expect(issue(b, before)).rejects.toMatchObject({ reason: "stale" });
+  expect(send).not.toHaveBeenCalled();
+  // 照合の中で読んだ行は、片付けた世代に結び付く（docs/send-once.md §1.2 の 3・§3）。
+  const checked = required(result.basis, "the rows read inside the check are bound");
+  expect(checked.targets.get(client)).toEqual(result.state);
+  await issue(b, checked);
+  expect(send).toHaveBeenCalledOnce();
+  // その操作が世代を進めたので、同じ一覧からの二度目は送らない。
+  await expect(issue(a, checked)).rejects.toMatchObject({ reason: "stale" });
+  expect(send).toHaveBeenCalledOnce();
+});
+
+test("L131 F6: 世代を保存できなかった・まだ着き得る試みがある「確かめる」は、一覧を結び付けない", async () => {
+  const { a, b, at, landed } = documents();
+  const first = { ...restrict, effect: { kind: "revoke" } } as const;
+  await withClientSection(a, client, (scoped) => scoped.log.appendDecision(at(), first));
+  const open = await recheckClient(b, client, () => Promise.resolve(row));
+  expect(open.pending).toHaveLength(1);
+  await expect(withClientSection(b, client, (_, begin) => begin(open.basis))).rejects.toMatchObject(
+    { reason: "pending" },
+  );
+  landed(first);
+  const storage = failWrites(publicationWrite);
+  const failed = await recheckClient(b, client, () => Promise.resolve(row));
+  expect(failed).toMatchObject({ publicationFailed: true });
+  expect(failed.basis).toBeUndefined();
+  storage.mockRestore();
+});
+
+test("L134 N3: 再読み込みの後、「確かめる」の前に固定 H の切断を選び直すと、一覧の更新でなく照合を求める", async () => {
+  const { a, current, at, appendDecision, ends } = fixedLogoutDocuments();
+  await withClientSection(a, client, async (scoped) => {
+    scoped.section?.logout(logout);
+    await scoped.log.appendDecision(at(), restrict);
+  });
+  const checked = await recheckClient(current, client, () => Promise.resolve(row));
+  const basis = {
+    ...(await clientBasis(accountId)),
+    competition: required(checked.competition, "old logout competes with this row"),
+  };
+  await expect(
+    withClientSection(current, client, (scoped, begin) =>
+      logoutClient(scoped, row, () => begin(basis, () => Promise.resolve(row))),
+    ),
+  ).rejects.toMatchObject({ code: "unavailable" });
+  const saved = required(loadLogouts(current)[0], "the fixed logout was saved");
+  const retryRow = { ...row, logoutPending: true, logoutOperation: saved.operationId };
+  // 再読み込み: 競合の根拠は「確かめる」でしか作られない。
+  const reloaded = await clientBasis(accountId);
+  expect(reloaded.competition).toBeUndefined();
+  await expect(
+    withClientSection(current, client, (scoped, begin) =>
+      logoutClient(scoped, retryRow, (op) => begin(reloaded, () => Promise.resolve(retryRow), op)),
+    ),
+  ).rejects.toMatchObject({ reason: "pending" });
+  expect(appendDecision).toHaveBeenCalledTimes(2);
+  expect(ends).not.toHaveBeenCalled();
+});
+
+test("L134 N1: 固定 H の追記が同じ記録の tag_taken で返っても、H + 1 を確かめるまで終了の POST を送らない", async () => {
+  const { a, current, at, appendDecision, ends } = fixedLogoutDocuments();
+  await withClientSection(a, client, async (scoped) => {
+    scoped.section?.logout(logout);
+    await scoped.log.appendDecision(at(), restrict);
+  });
+  const checked = await recheckClient(current, client, () => Promise.resolve(row));
+  const basis = {
+    ...(await clientBasis(accountId)),
+    competition: required(checked.competition, "old logout competes with this row"),
+  };
+  appendDecision.mockImplementationOnce((_, decision) =>
+    Promise.resolve({
+      result: "tag_taken",
+      seq: head.seq + 1,
+      collision: { kind: "record", record: decision, matchedTags: [] },
+    }),
+  );
+  await expect(
+    withClientSection(current, client, (scoped, begin) =>
+      logoutClient(scoped, row, () => begin(basis, () => Promise.resolve(row))),
+    ),
+  ).rejects.toBeInstanceOf(ClientDeferred);
+  expect(appendDecision).toHaveBeenCalledTimes(2);
+  expect(appendDecision.mock.calls[1]?.[0].head).toEqual(head);
+  // 応答は同じ記録を示すが、H + 1 の確認と世代の発行（`appended` の枝）を経ていない。
+  await expect(readMarks(accountId)).resolves.toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        attempts: [expect.objectContaining({ fixed: true, reply: "landed" })],
+      }),
+    ]),
+  );
+  expect(ends).not.toHaveBeenCalled();
+  expect(loadLogouts(current)).toHaveLength(1);
 });

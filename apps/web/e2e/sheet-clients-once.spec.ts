@@ -3,6 +3,8 @@ import {
   block,
   button,
   callsOf,
+  clientSheet,
+  clientsLog,
   closeClientSheet,
   CONNECTED,
   held,
@@ -30,6 +32,50 @@ test("G3: Web Locks が使えないときは対応ブラウザでの再開を案
   await idle(page);
   expect(await callsOf(page, "listClients")).toBe(lists + 1);
   await expect(page.getByText(/対応するブラウザ/u)).toBeVisible();
+});
+
+// L134 N2: シートを開いている間の毎秒の見直し（`loadMarks`）が同じ案内で上書きするので、上の試験だけでは、押した操作や
+// 一覧の更新そのものが出す理由を確かめられない。見直しを止めた画面と、シートを開かない一覧だけの画面で確かめる。
+test("G3（N2）: 毎秒の見直しが無くても、押した操作の拒否が対応ブラウザでの再開を案内する", async ({
+  page,
+}) => {
+  await start(page, true);
+  const shown = await openClient(page, CONNECTED);
+  // 見直しは画面が見えているときだけ走る。visibilitychange は送らないので、再読み込みも走らない。
+  await page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { get: () => "hidden", configurable: true });
+    Object.defineProperty(navigator, "locks", { value: undefined, configurable: true });
+  });
+  await button(shown, "すべての許可を取り消す").click();
+  await idle(page);
+  expect(await callsOf(page, "restrictClient")).toBe(0);
+  await expect(shown.getByText(/対応するブラウザ/u)).toBeVisible();
+  await expect(page.getByText(/この端末の記録を読めないため/u)).toHaveCount(0);
+  await expect(button(shown, "確かめる")).toHaveCount(0);
+});
+
+test("G3（N2）: シートを開かずに一覧を更新すると、自動の再開を始めず対応ブラウザでの再開を案内する", async ({
+  page,
+}) => {
+  await start(page, true);
+  const before = (await clientsLog(page)).calls;
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "locks", {
+      get() {
+        throw new DOMException("Web Locks are not allowed here", "SecurityError");
+      },
+      configurable: true,
+    });
+  });
+  await button(page, "一覧を更新する").click();
+  await idle(page);
+  const after = (await clientsLog(page)).calls;
+  expect(after["listClients"]).toBe((before["listClients"] ?? 0) + 1);
+  expect(after["resumeApprovals"] ?? 0).toBe(before["resumeApprovals"] ?? 0);
+  expect(after["resumeLogouts"] ?? 0).toBe(before["resumeLogouts"] ?? 0);
+  await expect(clientSheet(page)).toHaveCount(0);
+  await expect(page.getByText(/対応するブラウザ/u)).toBeVisible();
+  await expect(page.getByText(/この端末の記録を読めないため/u)).toHaveCount(0);
 });
 
 test("M5: 別タブの正常な完了後は古い一覧から送らない", async ({ page: second, context }) => {
