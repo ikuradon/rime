@@ -28,6 +28,7 @@ import {
   type ClientRow,
   type ClientSettings,
 } from "./clients.ts";
+import { sameDecision } from "./client-settings.ts";
 import { connected } from "./clients-logout-test-support.ts";
 import { FLOW_BASELINE, type FlowObserved } from "./client-regression-baseline.ts";
 import { required, storage, stubStorage } from "./flow-support.ts";
@@ -104,6 +105,18 @@ function operationOf(decision: LogDecision): string | undefined {
   return "operationId" in decision ? decision.operationId : undefined;
 }
 
+/**
+ * 追記の応答の要約。`tag_taken` は、本物（`client-settings.ts` の `append`）と同じく `sameDecision` で同じ決定と
+ * 証明できたときだけ `tag_taken:same`（確定に数える）。別の記録や、本文を確かめられない衝突は `tag_taken:other`。
+ */
+function resultOf(
+  reply: Awaited<ReturnType<PermissionLog["appendDecision"]>>,
+  decision: LogDecision,
+): string {
+  if (reply.result !== "tag_taken") return reply.result;
+  return sameDecision(reply.collision, decision) ? "tag_taken:same" : "tag_taken:other";
+}
+
 function bodyOp(options?: RequestInit): string | undefined {
   try {
     const body = options?.body;
@@ -177,12 +190,20 @@ function tab(settings: ClientSettings, server: DeviceServer, faults: Faults = {}
         ambiguous = undefined;
         if (mode === "lost") {
           const reply = await log.appendDecision(after, decision);
-          seen.appends.push({ key, operationId: operationOf(decision), result: reply.result });
+          seen.appends.push({
+            key,
+            operationId: operationOf(decision),
+            result: resultOf(reply, decision),
+          });
         } else seen.appends.push({ key, operationId: operationOf(decision), result: "unsent" });
         return { result: "unavailable", reason: "transport" } as const;
       }
       const reply = await log.appendDecision(after, decision);
-      seen.appends.push({ key, operationId: operationOf(decision), result: reply.result });
+      seen.appends.push({
+        key,
+        operationId: operationOf(decision),
+        result: resultOf(reply, decision),
+      });
       return reply;
     },
   };
@@ -206,7 +227,7 @@ function tally(...seens: Seen[]) {
   for (const seen of seens) {
     for (const { key, operationId, result } of seen.appends) {
       appends[key] = (appends[key] ?? 0) + 1;
-      if (result === "appended" || result === "tag_taken")
+      if (result === "appended" || result === "tag_taken:same")
         (recorded[key] ??= new Set()).add(operationId ?? "");
     }
     ends.push(...seen.ends.map(({ status }) => status));
@@ -220,15 +241,27 @@ function tally(...seens: Seen[]) {
   };
 }
 
-/** その種類の追記と終了の要求に出た、異なる operationId の数（送った・送れなかったを問わない）。 */
-function idCount(key: string, ...seens: Seen[]): number {
-  const all = new Set<string>();
+/**
+ * その種類の追記と、終了の要求の operationId の等しさの関係（直し 1 の P2）。ID は現れた順に A・B・… と名付け、
+ * 文書の順（呼び出しの順）に、追記ごとの「名前:応答」と、終了の要求ごとの「名前:状態」を並べる。ランダムな ID の
+ * 値は入れない。たとえば `{ appends: ["A:unsent", "B:appended"], ends: ["B:200"] }` は、初回の追記が届かず、
+ * 再試行が新しい ID で追記し、その ID で終了を要求したこと。
+ */
+function idPattern(key: string, ...seens: Seen[]): { appends: string[]; ends: string[] } {
+  const names = new Map<string, string>();
+  const name = (id: string | undefined): string => {
+    const value = id ?? "?";
+    if (!names.has(value)) names.set(value, String.fromCodePoint(65 + names.size));
+    return names.get(value) ?? "?";
+  };
+  const appends: string[] = [];
+  const ends: string[] = [];
   for (const seen of seens) {
-    for (const entry of seen.appends) if (entry.key === key) all.add(entry.operationId ?? "");
-    if (key === "restrict:logout" || key === "restrict:block")
-      for (const entry of seen.ends) all.add(entry.op ?? "");
+    for (const entry of seen.appends)
+      if (entry.key === key) appends.push(`${name(entry.operationId)}:${entry.result}`);
+    for (const entry of seen.ends) ends.push(`${name(entry.op)}:${String(entry.status)}`);
   }
-  return all.size;
+  return { appends, ends };
 }
 
 async function rowOf(settings: ClientSettings, client: string): Promise<ClientRow> {
@@ -361,12 +394,25 @@ async function one(
 const generationOf = async (settings: ClientSettings, client: string) =>
   (await rowOf(settings, client)).session?.generation ?? 0;
 
-const pause = (ms: number) =>
-  new Promise<"waiting">((resolve) => {
-    setTimeout(() => {
-      resolve("waiting");
-    }, ms);
+/**
+ * 後の呼び出しが、終わるか、Web Lock の待ち行列に入るまで待つ（直し 1 の P3。時間では決めない）。待ち行列に入れば
+ * true（前の呼び出しのロックを待つ）。止めた前の呼び出しのほかにロックの待ちが無いことを、先に確かめておく。
+ */
+async function waitsForLock(after: Promise<unknown>): Promise<boolean> {
+  let done = false;
+  void after.finally(() => {
+    done = true;
   });
+  /* oxlint-disable eslint/no-await-in-loop -- 観測の繰り返し */
+  for (;;) {
+    if (done) return false;
+    if (((await navigator.locks.query()).pending ?? []).length > 0) return true;
+    await new Promise((resolve) => {
+      setTimeout(resolve, 5);
+    });
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+}
 
 // ───── M1: 各操作を一回（完了まで） ─────
 
@@ -445,7 +491,7 @@ test.skipIf(!available)(
 
 /**
  * 前の呼び出し（旧ルートの部品の送信）を `faults` の段で止め、同じ文書の新しい呼び出しを、同じ表示の行から送る。
- * 新しい呼び出しが前の呼び出しを待つ（流れのロック）かは、短い時間で終わらなければ「待った」とする。
+ * 新しい呼び出しが前の呼び出しを待つ（流れのロック）かは、Web Lock の待ち行列で観測する（`waitsForLock`）。
  */
 async function overlapped(
   settings: ClientSettings,
@@ -453,24 +499,35 @@ async function overlapped(
   client: string,
   faults: Faults,
   work: (current: ClientSettings) => Promise<unknown>,
+  key?: string,
 ): Promise<Observed> {
   const first = tab(settings, server, faults);
   const before = settledOf(work(first.settings));
   await first.entered;
+  expect((await navigator.locks.query()).pending ?? []).toEqual([]);
   const second = tab(settings, server);
   const after = settledOf(work(second.settings));
-  const waited =
-    (await Promise.race([after.then(() => "done" as const), pause(1500)])) === "waiting";
+  const waited = await waitsForLock(after);
   first.release();
   const results = [await before, await after];
   return {
     calls: 2,
     results,
     tally: tally(first.seen, second.seen),
+    ...(key === undefined ? {} : { ids: idPattern(key, first.seen, second.seen) }),
     final: await finalOf(settings, client),
     extra: { secondWaitedForFirst: waited },
   };
 }
+
+/** M3 の各順の、主な記録の種類（ID の関係を見る記録）。 */
+const KEYS: [string, string][] = [
+  ["M3 block", "restrict:block"],
+  ["M3 revoke all", "restrict:revoke"],
+  ["M3 logout", "restrict:logout"],
+  ["M3 revoke range", "restrict:revoke"],
+  ["M3 kind on", "approve_session:reauthorize"],
+];
 
 test.skipIf(!available)(
   "M3 shared: the same operation again while the first call is still held",
@@ -538,7 +595,14 @@ test.skipIf(!available)(
       await withServer(shared, async (server) => {
         const { settings, client } = await wideShared(server);
         expect(
-          await overlapped(settings, server, client, faults, await prepare(client, settings)),
+          await overlapped(
+            settings,
+            server,
+            client,
+            faults,
+            await prepare(client, settings),
+            KEYS.find(([prefix]) => label.startsWith(prefix))?.[1],
+          ),
         ).toEqual(FLOW_BASELINE[label]);
       });
     /* oxlint-enable eslint/no-await-in-loop */
@@ -572,7 +636,7 @@ async function afterUnknown(
     calls: 2,
     results: [before, after],
     tally: tally(first.seen, second.seen),
-    ids: idCount(key, first.seen, second.seen),
+    ids: idPattern(key, first.seen, second.seen),
     final: await finalOf(settings, client),
     extra: { savedLogoutsBetween: saved, savedLogoutsAfter: loadLogouts(settings).length },
   };
@@ -812,7 +876,7 @@ test.skipIf(!available)(
           calls: 1 + documents,
           results: [result, ...resumed.flat().map((entry) => entry.status)],
           tally: tally(first.seen, ...docs.map((doc) => doc.seen)),
-          ids: idCount("restrict:logout", first.seen, ...docs.map((doc) => doc.seen)),
+          ids: idPattern("restrict:logout", first.seen, ...docs.map((doc) => doc.seen)),
           final: await finalOf(settings, client),
           extra: { savedBefore: saved, savedAfter: loadLogouts(settings).length },
         }).toEqual(

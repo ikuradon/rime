@@ -9,7 +9,7 @@
  *
  * 項目: calls（流れの関数を呼んだ数）・results（呼び出しごとの終わり方）・tally.appends（追記の要求。種類と効果ごと）・
  * tally.recorded（異なる ID の確定）・tally.ends（終了の要求 `/v1/sessions/end` の応答）・tally.starts（開始の要求の応答）・
- * ids（主な記録の異なる operationId の数）・final（最終の状態）・extra（シナリオに固有の観測）。
+ * ids（主な記録の追記・終了の要求の operationId の等しさの関係）・final（最終の状態）・extra（シナリオに固有の観測）。
  */
 export interface FlowObserved {
   calls: number;
@@ -20,7 +20,8 @@ export interface FlowObserved {
     ends: (number | "error")[];
     starts: (number | "error")[];
   };
-  ids?: number;
+  /** 主な記録の追記と終了の要求の、operationId の等しさの関係（現れた順に A・B・…）。 */
+  ids?: { appends: string[]; ends: string[] };
   final: {
     connected: boolean;
     blocked: boolean;
@@ -324,6 +325,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [200, 200],
       starts: [],
     },
+    ids: {
+      appends: ["A:appended", "B:appended"],
+      ends: ["A:200", "B:200"],
+    },
     final: {
       connected: false,
       blocked: true,
@@ -348,6 +353,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       },
       ends: [200, 200],
       starts: [],
+    },
+    ids: {
+      appends: ["A:behind", "A:appended", "B:appended"],
+      ends: ["A:200", "B:200"],
     },
     final: {
       connected: false,
@@ -374,6 +383,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [],
     },
+    ids: {
+      appends: ["A:behind", "A:appended", "B:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -398,6 +411,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       },
       ends: [200],
       starts: [],
+    },
+    ids: {
+      appends: ["A:appended"],
+      ends: ["A:200"],
     },
     final: {
       connected: false,
@@ -428,6 +445,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [200],
     },
+    ids: {
+      appends: ["A:behind", "B:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -455,6 +476,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [200],
     },
+    ids: {
+      appends: ["A:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -480,7 +505,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [200],
       starts: [],
     },
-    ids: 2,
+    ids: {
+      appends: ["A:appended", "B:appended"],
+      ends: ["B:200"],
+    },
     final: {
       connected: false,
       blocked: true,
@@ -507,7 +535,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [200],
       starts: [],
     },
-    ids: 2,
+    ids: {
+      appends: ["A:unsent", "B:appended"],
+      ends: ["B:200"],
+    },
     final: {
       connected: false,
       blocked: true,
@@ -534,7 +565,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [],
     },
-    ids: 2,
+    ids: {
+      appends: ["A:appended", "B:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -561,7 +595,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [],
     },
-    ids: 2,
+    ids: {
+      appends: ["A:unsent", "B:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -588,7 +625,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [200],
       starts: [],
     },
-    ids: 1,
+    ids: {
+      appends: ["A:unsent", "A:appended"],
+      ends: ["A:200"],
+    },
     final: {
       connected: false,
       blocked: false,
@@ -615,7 +655,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [200],
       starts: [],
     },
-    ids: 1,
+    ids: {
+      appends: ["A:appended"],
+      ends: ["A:200"],
+    },
     final: {
       connected: false,
       blocked: false,
@@ -642,7 +685,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [200],
       starts: [],
     },
-    ids: 2,
+    ids: {
+      appends: ["A:unsent", "B:appended"],
+      ends: ["B:200"],
+    },
     final: {
       connected: false,
       blocked: false,
@@ -669,7 +715,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [200],
       starts: [],
     },
-    ids: 2,
+    ids: {
+      appends: ["A:appended", "B:appended"],
+      ends: ["B:200"],
+    },
     final: {
       connected: false,
       blocked: false,
@@ -700,7 +749,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [200],
     },
-    ids: 1,
+    ids: {
+      appends: ["A:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -731,7 +783,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [200],
     },
-    ids: 1,
+    ids: {
+      appends: ["A:unsent", "A:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -760,7 +815,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [200, 200],
     },
-    ids: 2,
+    ids: {
+      appends: ["A:appended", "B:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -789,7 +847,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [200, 200],
     },
-    ids: 2,
+    ids: {
+      appends: ["A:unsent", "A:appended", "B:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -818,7 +879,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: [],
       starts: [200, 200],
     },
-    ids: 2,
+    ids: {
+      appends: ["A:appended", "B:appended"],
+      ends: [],
+    },
     final: {
       connected: true,
       blocked: false,
@@ -1023,7 +1087,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: ["error", 200],
       starts: [],
     },
-    ids: 1,
+    ids: {
+      appends: ["A:appended"],
+      ends: ["A:error", "A:200"],
+    },
     final: {
       connected: false,
       blocked: false,
@@ -1050,7 +1117,10 @@ export const FLOW_BASELINE: Readonly<Record<string, FlowObserved>> = {
       ends: ["error", 200],
       starts: [],
     },
-    ids: 1,
+    ids: {
+      appends: ["A:appended"],
+      ends: ["A:error", "A:200"],
+    },
     final: {
       connected: false,
       blocked: false,

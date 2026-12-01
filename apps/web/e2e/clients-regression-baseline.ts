@@ -8,23 +8,17 @@
  * 通知の置き場所が変わる S6b では、texts の順だけが変わり得る（文そのものは変えない。docs/ui-s6-plan.md 1.4）。
  *
  * 項目: calls（その順で増えた作り物の関数の呼び出し）・sent（その順と引数の要約）・texts（その後の `main` の
- * role=status・role=alert の文）・logoutIds（切断の作り物の ID。保存した切断を続けたら同じ）・rows（作り物の
- * 「サーバ」の最終の状態）・extra（順に固有の観測）。
+ * role=status・role=alert の文）・logoutIds（切断の作り物の ID。保存した切断を続けたら同じ）・cards（画面で見える
+ * 行の状態の札）・extra（順に固有の観測）。世代・許可の最終の値は、本物の流れの基準（`client-regression-baseline.ts`）
+ * が持つ（作り物の内部の状態は基準にしない）。
  */
 export interface PageObserved {
   calls: Record<string, number>;
   sent: string[];
   texts: string[];
   logoutIds?: string[];
-  rows?: {
-    client: string;
-    connected: boolean;
-    blocked: boolean;
-    state: string | undefined;
-    generation: number | undefined;
-    logoutPending: boolean;
-    kinds: unknown[];
-  }[];
+  /** 画面で見える行の状態（カードの短い鍵と状態の札。終了した接続は「（終了）」）。 */
+  cards?: string[];
   extra?: Record<string, unknown>;
 }
 
@@ -33,35 +27,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     calls: {},
     sent: [],
     texts: [],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: true,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M1 shared kind on": {
     calls: {
@@ -142,35 +108,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "listClients",
     ],
     texts: ["ブロックしました。"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M1 shared unblock": {
     calls: {
@@ -181,35 +119,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     },
     sent: ["unblockClient b2b2b2b2", "savedNarrowings", "resumeApprovals", "listClients"],
     texts: ["ブロックを解除しました。"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: true,
-        blocked: false,
-        state: "known",
-        generation: 3,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 接続中"],
   },
   "M1 shared logout": {
     calls: {
@@ -219,35 +129,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     sent: ["logoutClient b2b2b2b2 gen 3", "listClients"],
     texts: ["ログアウトしました。"],
     logoutIds: ["logout-1"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: false,
-        state: "logged_out",
-        generation: 4,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 ログアウト済み（終了）"],
   },
   "M1 legacy widen": {
     calls: {
@@ -258,40 +140,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     },
     sent: ["saveGrant a1a1a1a1", "savedNarrowings", "resumeApprovals", "listClients"],
     texts: ["権限を設定し直しました。"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: true,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: false,
-        kinds: [
-          {
-            from: 1,
-            to: 20,
-          },
-        ],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M1 legacy narrow": {
     calls: {
@@ -305,40 +154,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "権限を設定し直しました。",
       "許可を取り消し、残す許可を承認し直しました。取り消しの前に許可した処理が、すぐ後に終わることがあります。",
     ],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: true,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: false,
-        kinds: [
-          {
-            from: 1,
-            to: 5,
-          },
-        ],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M1 legacy revoke all": {
     calls: {
@@ -369,35 +185,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "listClients",
     ],
     texts: ["ブロックしました。取り消しの前に許可した処理が、すぐ後に終わることがあります。"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M2 block pressed twice while sending": {
     calls: {
@@ -433,6 +221,20 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     texts: ["ログアウトしました。"],
     logoutIds: ["logout-1"],
   },
+  "M2 retry logout pressed twice while sending": {
+    calls: {
+      listClients: 1,
+      logoutClient: 1,
+    },
+    sent: ["logoutClient c3c3c3c3 gen 1", "listClients"],
+    texts: ["ログアウトしました。"],
+    logoutIds: ["logout-0"],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+      "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
+    ],
+  },
   "M3 block held, away and back, block again": {
     calls: {
       savedNarrowings: 3,
@@ -456,87 +258,33 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "listClients",
     ],
     texts: ["ブロックしました。"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 3,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
-  "M3 logout held, away and back, retry logout": {
+  "M3 logout held, away and back, the new page waits for it": {
     calls: {
       savedNarrowings: 1,
       resumeApprovals: 1,
       resumeLogouts: 1,
-      listClients: 3,
-      logoutClient: 2,
+      listClients: 2,
+      logoutClient: 1,
     },
     sent: [
       "logoutClient a1a1a1a1 gen 1",
       "savedNarrowings",
       "resumeApprovals",
-      "resumeLogouts",
-      "listClients",
-      "logoutClient a1a1a1a1 gen 1",
+      "resumeLogouts logout-1",
       "listClients",
       "listClients",
     ],
-    texts: ["ログアウトしました。"],
-    logoutIds: ["logout-1", "logout-1"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: false,
-        state: "logged_out",
-        generation: 3,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    texts: ["中断していたログアウトを完了しました。"],
+    logoutIds: ["logout-1"],
+    cards: ["C b2b2b2b2…b2b2b2 ブロック中", "C a1a1a1a1…a1a1a1 ログアウト済み（終了）"],
     extra: {
-      textsWhenBack: [],
+      whileWaiting: {
+        texts: ["読み込んでいます…"],
+        refresh: true,
+        cards: [],
+      },
     },
   },
   "M5 block, reload before the reply, block again": {
@@ -553,35 +301,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "listClients",
     ],
     texts: ["ブロックしました。"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 ブロック中"],
     extra: {
       firstDocument: {
         restrictClient: 1,
@@ -608,35 +328,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "listClients",
     ],
     texts: ["サーバーに接続できません。接続を確認して、もう一度試してください。"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: true,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M6 refresh the list": {
     calls: {
@@ -662,35 +354,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "listClients",
     ],
     texts: ["ブロックしました。"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M7 revoke range paused (unsaved)": {
     calls: {
@@ -846,34 +510,10 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     sent: ["logoutClient c3c3c3c3 gen 1", "listClients"],
     texts: ["ログアウトしました。"],
     logoutIds: ["logout-0"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: true,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "logged_out",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+      "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
     ],
   },
   "M9 logout ends unavailable": {
@@ -886,34 +526,10 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "ログアウトを完了できませんでした。サーバーに接続できません。接続を確認して、もう一度試してください。",
     ],
     logoutIds: ["logout-1"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: true,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "logged_out",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
+    cards: [
+      "C a1a1a1a1…a1a1a1 ログアウト中",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+      "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
     ],
   },
   "M9 retry with the saved copy (same ID)": {
@@ -926,34 +542,10 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "ログアウトを完了できませんでした。サーバーに接続できません。接続を確認して、もう一度試してください。",
     ],
     logoutIds: ["logout-1"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: true,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "logged_out",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
+    cards: [
+      "C a1a1a1a1…a1a1a1 ログアウト中",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+      "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
     ],
   },
   "M9 retry after the saved copy is gone (new ID)": {
@@ -964,34 +556,10 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     sent: ["logoutClient a1a1a1a1 gen 1", "listClients"],
     texts: ["ログアウトしました。"],
     logoutIds: ["logout-2"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: false,
-        state: "logged_out",
-        generation: 2,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "logged_out",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
+    cards: [
+      "C b2b2b2b2…b2b2b2 ブロック中",
+      "C a1a1a1a1…a1a1a1 ログアウト済み（終了）",
+      "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
     ],
   },
   "M9 logout stopped": {
@@ -1004,35 +572,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "ログアウトを完了できませんでした。この操作は許されていません。端末が失効しているか、権限がありません。 一覧から再試行できます。接続アプリ側に切断操作があれば、そちらからも切断できます。",
     ],
     logoutIds: ["logout-1"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: true,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M9 retry after a stop": {
     calls: {
@@ -1042,35 +582,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     sent: ["logoutClient a1a1a1a1 gen 1", "listClients"],
     texts: ["ログアウトしました。"],
     logoutIds: ["logout-2"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: false,
-        state: "logged_out",
-        generation: 2,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C b2b2b2b2…b2b2b2 ブロック中", "C a1a1a1a1…a1a1a1 ログアウト済み（終了）"],
   },
   "M12 refresh fails": {
     calls: {
@@ -1096,35 +608,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "listClients",
     ],
     texts: ["ブロックしました。"],
-    rows: [
-      {
-        client: "a1a1a1a1",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [1],
-      },
-      {
-        client: "b2b2b2b2",
-        connected: false,
-        blocked: true,
-        state: "blocked",
-        generation: 2,
-        logoutPending: false,
-        kinds: [],
-      },
-      {
-        client: "c3c3c3c3",
-        connected: false,
-        blocked: false,
-        state: "known",
-        generation: 1,
-        logoutPending: true,
-        kinds: [],
-      },
-    ],
+    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M13 refresh with unreadable storage": {
     calls: {
@@ -1154,6 +638,116 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     texts: [
       "この端末の保存を読めないため、中断していた承認を確かめられません。取り消しの途中の操作だけを続けます。",
       "権限を取り消しました。",
+    ],
+  },
+  "M7/M9 boot resumes saved operations, held then confirmed": {
+    calls: {
+      savedNarrowings: 1,
+      resumeApprovals: 1,
+      resumeLogouts: 1,
+      listClients: 1,
+    },
+    sent: ["savedNarrowings", "resumeApprovals op-1,op-2", "resumeLogouts logout-0", "listClients"],
+    texts: [
+      "中断していたログアウトを完了しました。",
+      "許可を取り消し、残す許可を承認し直しました。",
+    ],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中",
+      "C b2b2b2b2…b2b2b2 接続中",
+      "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
+    ],
+    extra: {
+      whileHeld: {
+        texts: [
+          "a1a1a1a1…a1a1a1 取り消しは確定しました。",
+          "残す許可の承認し直しは、まだ確定していません。",
+          "読み込んでいます…",
+        ],
+        log: {
+          calls: {
+            savedNarrowings: 1,
+            resumeApprovals: 1,
+          },
+          sent: ["savedNarrowings", "resumeApprovals op-1,op-2"],
+          logoutIds: [],
+        },
+      },
+    },
+  },
+  "M7/M9 boot resume stays unsettled": {
+    calls: {
+      savedNarrowings: 1,
+      resumeApprovals: 1,
+      reapprovalOutcome: 2,
+      resumeLogouts: 1,
+      listClients: 1,
+    },
+    sent: [
+      "savedNarrowings",
+      "resumeApprovals op-1,op-2",
+      "reapprovalOutcome op-1",
+      "reapprovalOutcome op-2",
+      "resumeLogouts logout-0",
+      "listClients",
+    ],
+    texts: [
+      "ログアウトを完了できませんでした。サーバーに接続できません。接続を確認して、もう一度試してください。",
+      "b2b2b2b2…b2b2b2 この操作は、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。この端末に保存したので、ページを閉じても「一覧を更新する」で続けられます。",
+      "取り消しは確定しました。",
+      "残す許可の承認し直しは、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。",
+    ],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+      "C c3c3c3c3…c3c3c3 ログアウト中",
+    ],
+  },
+  "M7/M9 foreground resumes the same operations, still unsettled": {
+    calls: {
+      savedNarrowings: 1,
+      resumeApprovals: 1,
+      reapprovalOutcome: 2,
+      resumeLogouts: 1,
+      listClients: 1,
+    },
+    sent: [
+      "savedNarrowings",
+      "resumeApprovals op-1,op-2",
+      "reapprovalOutcome op-1",
+      "reapprovalOutcome op-2",
+      "resumeLogouts logout-0",
+      "listClients",
+    ],
+    texts: [
+      "ログアウトを完了できませんでした。サーバーに接続できません。接続を確認して、もう一度試してください。",
+      "b2b2b2b2…b2b2b2 この操作は、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。この端末に保存したので、ページを閉じても「一覧を更新する」で続けられます。",
+      "取り消しは確定しました。",
+      "残す許可の承認し直しは、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。",
+    ],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+      "C c3c3c3c3…c3c3c3 ログアウト中",
+    ],
+  },
+  "M7/M9 sync resumes the same operations and confirms them": {
+    calls: {
+      savedNarrowings: 1,
+      resumeApprovals: 1,
+      resumeLogouts: 1,
+      listClients: 1,
+    },
+    sent: ["savedNarrowings", "resumeApprovals op-1,op-2", "resumeLogouts logout-0", "listClients"],
+    texts: [
+      "b2b2b2b2…b2b2b2 この操作は確定しました。",
+      "中断していたログアウトを完了しました。",
+      "許可を取り消し、残す許可を承認し直しました。",
+    ],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中",
+      "C b2b2b2b2…b2b2b2 接続中",
+      "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
     ],
   },
 };
