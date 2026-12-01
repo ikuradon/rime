@@ -15,6 +15,7 @@
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
 import { ApiClient } from "../../lib/api/index.ts";
 import { Connection } from "../../lib/storage/connection.ts";
+import type { PermissionLog } from "../../lib/sync/index.ts";
 import type { Account } from "../../lib/ui/account-flow.ts";
 import type { AppState } from "../../lib/ui/app.svelte.ts";
 import { useHarnessClientEnv } from "../../lib/ui/client-sheets.ts";
@@ -68,7 +69,7 @@ function failing(): Promise<never> {
   return Promise.reject(new Error("ui-harness: no server"));
 }
 
-function fakeAccount(config: HarnessAppConfig): Account {
+function fakeAccount(config: HarnessAppConfig, log: PermissionLog | undefined): Account {
   const clients = config.clients;
   const useHttp = config.devices === "http";
   const protocol = clients?.shared === true ? 2 : 1;
@@ -93,7 +94,8 @@ function fakeAccount(config: HarnessAppConfig): Account {
   // 接続アプリのページの `settings()` が読む鍵と、版 2 の承認の見張りが読む保存（空の承認待ちの箱）。
   return {
     ...account,
-    log: {},
+    // 作り物の権限ログ（ブロック・切断の追記と、結果不明の印の「確かめる」が読む。UI-S6b）。
+    log: log ?? {},
     identity: { signer: { groupKey: SIGNER }, user: { groupKey: USER } },
     ...(clients.shared === true ? { rt: { db: new Connection() } } : {}),
   } as unknown as Account;
@@ -124,8 +126,9 @@ function finish(app: AppState, config: HarnessAppConfig): void {
   if (config.phase === "ready") {
     if (config.connect !== undefined) useHarnessConnectEnv(harnessConnectEnv(config.connect));
     const list = fakeList(config.kits ?? 0);
-    if (config.clients !== undefined) useHarnessClientEnv(harnessClientEnv(config.clients));
-    app.account = fakeAccount(config);
+    const clients = config.clients === undefined ? undefined : harnessClientEnv(config.clients);
+    if (clients !== undefined) useHarnessClientEnv(clients.env);
+    app.account = fakeAccount(config, clients?.log);
     app.list = list;
     app.publishedMembers = new Set(list.devices.map((entry) => entry.device_key));
     app.persistent = true;
