@@ -23,7 +23,7 @@ import { useHarnessDeviceEnv } from "../../lib/ui/device-sheets.ts";
 import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
 import { harnessClientEnv, SIGNER, USER, type HarnessClientsConfig } from "./harness-clients.ts";
 import { harnessConnectEnv, type HarnessConnectConfig } from "./harness-connect.ts";
-import { harnessDeviceEnv } from "./harness-devices.ts";
+import { harnessDeviceEnv, type HarnessDevicesConfig } from "./harness-devices.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 interface HarnessAppConfig {
@@ -43,6 +43,8 @@ interface HarnessAppConfig {
    * アカウントに、ページが読む signer・user の鍵と、`shared` なら版 2 を足す。
    */
   clients?: HarnessClientsConfig;
+  /** 端末の照合の作り物の形（`devices` と一緒に使う。`staged` は観測の点ごとに止める。UI-S5a）。 */
+  sas?: HarnessDevicesConfig["sas"];
 }
 
 const KEY = "rimeUiHarnessApp";
@@ -125,7 +127,9 @@ function finish(app: AppState, config: HarnessAppConfig): void {
     app.persistent = true;
     app.push = "granted";
     if (config.devices !== undefined && config.devices !== false)
-      useHarnessDeviceEnv(harnessDeviceEnv(app, config.devices));
+      useHarnessDeviceEnv(
+        harnessDeviceEnv(app, config.devices, config.sas === undefined ? {} : { sas: config.sas }),
+      );
     app.phase = "ready";
   } else if (config.phase === "failed") {
     app.failure = "試しの起動の失敗";

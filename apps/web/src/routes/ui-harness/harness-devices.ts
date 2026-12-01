@@ -1,4 +1,4 @@
-/* oxlint-disable typescript/no-unsafe-type-assertion, eslint/max-lines-per-function, eslint/max-lines -- 試験用のビルドだけの、作り物の端末の処理 */
+/* oxlint-disable typescript/no-unsafe-type-assertion, eslint/max-lines-per-function, eslint/max-lines, import/max-dependencies -- 試験用のビルドだけの、作り物の端末の処理 */
 /**
  * 端末のシートの本物の入口の試験（docs/ui-sheets.md 6.3 の UI-S4 のゲート）で使う、作り物の端末の処理。
  * `VITE_RIME_UI_HARNESS=1` のビルドだけに入る。サーバ・中継・rime-wasm は使わない。
@@ -10,8 +10,14 @@
  *   比べ合いへは `devices.sasCompare()` で進む。`devices.sasFail(reason)` で、その理由で終わる（今の失敗の文が出ることを見る）。
  * - 失効と失効の取り消しは、`devices.finishRevoke()` まで送信中のまま（送信中のガードを見る）。
  * - 渡された signal（ページの寿命を含む）を記録し、試験が「中止が実行されたか」を読む（3.2）。
+ * - 照合の段階の作り物（UI-S5a。docs/ui-s5-plan.md 4.1・8.4 の最初）: 起動の設定（`harness-app.ts`）の
+ *   `sas: "staged"` のときだけ、照合を観測の点（P0〜P2・V0〜V2）ごとに止め、`devices.sasAdvance()` で一つずつ
+ *   進める。登録のリースの代わりに本物の Web Lock（`rime-ui-harness:sas`）を取り、二つの文書の同時の開始を断る。
+ *   照合コードの記録（1 日の枠と使ったコード）と試行の signal が止まった数は `sessionStorage` に置き、再読み込み・
+ *   着地で文書が替わっても数える（同じコードは `used` で断る）。設定が無ければ、上の今の動きのまま（S4 の試験は
+ *   そのまま通る）。
  *
- * 招待コード・照合コードの値は記録しない（3.1 の「入れないもの」）。
+ * 招待コード・照合コードの値は記録しない（3.1 の「入れないもの」。使ったコードは短い指紋だけを置く）。
  */
 import type { DeviceInfo, DeviceKind, DeviceList } from "@rime/api-types";
 import { cancelRevocation, revokeDevice } from "../../lib/account/revocation.ts";
@@ -21,11 +27,78 @@ import type { AppState, KitJob } from "../../lib/ui/app.svelte.ts";
 import type { DeviceEnv } from "../../lib/ui/device-sheets.ts";
 import { SasEnded, type SasUi } from "../../lib/ui/sas-flow.ts";
 import { ApiFailure } from "../../lib/api/index.ts";
+import { RegistrationBusy, SasStartRejected } from "../../lib/storage/index.ts";
+import type { BrowserOffer } from "../../lib/ui/qr-offer.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 export const NEW_DEVICE_KEY = "9".repeat(64);
 export const KIT_KEY = "8".repeat(64);
 const HOLD_REFRESH = "rimeUiHarnessHoldRefresh";
+/** 文書をまたぐ照合の記録（同じタブの `sessionStorage`）。 */
+const SAS_LEDGER = "rimeUiHarnessSasLedger";
+/** 登録のリースの代わりの Web Lock の名前。試験用のビルドの印（`check-ui-harness.mjs`）を兼ねる。 */
+const SAS_LOCK = "rime-ui-harness:sas";
+
+/**
+ * 照合の観測の点（docs/ui-s5-plan.md 4.1）。P0 リースの前、P1 記録の取引の中（未確定）、P2 記録の確定の後の
+ * 時計合わせと最初の中継の読み取り、V0 照合済みで登録の開始の前、V1 開始の片方を送り応答の前、V2 両方の応答の後で
+ * `completed()` の確かめの間。
+ */
+type SasPoint =
+  | "P0"
+  | "P1"
+  | "P2"
+  | "waiting"
+  | "comparing"
+  | "waiting-mac"
+  | "V0"
+  | "V1"
+  | "V2"
+  | "ended";
+
+/** 照合の段階の作り物の記録（秘密・照合コードは入れない）。 */
+interface SasLog {
+  /** 照合コードの記録の確定（1 日の枠。文書をまたいで数える）。 */
+  records: number;
+  /** 中継の読み取りを始めた数（`waiting` に入った数）。 */
+  relay: number;
+  /** 中止の通知（`reject` の後）の数。 */
+  relayCancel: number;
+  /** 登録の開始の要求の数（V1 で 1、V2 で 2）。 */
+  starts: number;
+  /** ページの `completed()` の呼び出しの数。 */
+  completedCalls: number;
+}
+
+/** 文書をまたぐ記録（同じタブの `sessionStorage`）。 */
+interface Ledger {
+  /** 照合コードの記録の確定（1 日の枠）の数。 */
+  records: number;
+  /** 使った照合コードの指紋。 */
+  used: string[];
+  /** 照合の試行の signal が止まった数（再読み込み・R1c の着地で文書が替わっても数える）。 */
+  stopped: number;
+}
+
+function readLedger(): Ledger {
+  try {
+    const raw = sessionStorage.getItem(SAS_LEDGER);
+    return raw === null ? { records: 0, used: [], stopped: 0 } : (JSON.parse(raw) as Ledger);
+  } catch {
+    return { records: 0, used: [], stopped: 0 };
+  }
+}
+
+function writeLedger(change: (ledger: Ledger) => Ledger): void {
+  sessionStorage.setItem(SAS_LEDGER, JSON.stringify(change(readLedger())));
+}
+
+/** 照合コードの値を置かないための、短い指紋（同じコードかだけを見る）。 */
+function fingerprint(sid: string): string {
+  let hash = 2_166_136_261;
+  for (const char of sid) hash = Math.imul(hash ^ (char.codePointAt(0) ?? 0), 16_777_619) >>> 0;
+  return hash.toString(16);
+}
 
 interface Held<T> {
   resolve: (value: T) => void;
@@ -68,7 +141,16 @@ function releaseAll<T>(waiting: Held<T>[], value: T): void {
 
 const EMOJI = new Uint8Array([1, 2, 3, 4, 5, 6, 7]);
 
-export function harnessDeviceEnv(app: AppState, mode: true | "http" | "fresh-list"): DeviceEnv {
+export interface HarnessDevicesConfig {
+  /** 照合を観測の点ごとに止める作り物にする（UI-S5a の基準）。 */
+  sas?: "staged";
+}
+
+export function harnessDeviceEnv(
+  app: AppState,
+  mode: true | "http" | "fresh-list",
+  config: HarnessDevicesConfig = {},
+): DeviceEnv {
   const hooks = harnessHooks();
   const signals: AbortSignal[] = [];
   const log: DeviceLog = {
@@ -148,6 +230,9 @@ export function harnessDeviceEnv(app: AppState, mode: true | "http" | "fresh-lis
   const publications: Held<"published" | "expired" | "closed">[] = [];
   let completed = false;
   let pendingName = "";
+  const sasLog: SasLog = { records: 0, relay: 0, relayCancel: 0, starts: 0, completedCalls: 0 };
+  let advance: (() => void) | undefined;
+  let point: (() => SasPoint) | undefined;
   app.settleKit = (_job: KitJob, signal: AbortSignal) => {
     remember(signal);
     return held(signal, publications).catch(() => "closed" as const);
@@ -205,7 +290,148 @@ export function harnessDeviceEnv(app: AppState, mode: true | "http" | "fresh-lis
       sas?.fail(reason);
     },
     sasPhase: () => sas?.phase(),
+    /** 照合の段階の作り物（`sas: "staged"`）: 今の観測の点と記録。 */
+    sasPoint: () => point?.(),
+    sasLog: () => {
+      const { records, stopped } = readLedger();
+      return { ...sasLog, records, stopped };
+    },
+    /** 照合の段階の作り物: 次の観測の点へ一つ進める。 */
+    sasAdvance: () => {
+      advance?.();
+    },
   };
+
+  /** 照合の段階の作り物（docs/ui-s5-plan.md 4.1 の観測の点ごとに止める）。 */
+  function stagedSas(
+    sid: string,
+    name: string,
+    ui: SasUi,
+    signal: AbortSignal | undefined,
+  ): Promise<BrowserOffer> {
+    return new Promise((resolve, reject) => {
+      let at: SasPoint = "P0";
+      let view: SasView = { phase: "waiting", sid, emoji: undefined, reason: undefined };
+      let ended = false;
+      let unlock: (() => void) | undefined;
+      point = () => at;
+      const show = (next: SasView): void => {
+        view = next;
+        ui.onView(next);
+      };
+      const stop = (cause: Error): void => {
+        if (ended) return;
+        ended = true;
+        at = "ended";
+        advance = undefined;
+        unlock?.();
+        reject(cause);
+      };
+      const end = (reason: AbortReason): void => {
+        if (ended) return;
+        show({ ...view, phase: "aborted", reason });
+        stop(new SasEnded(reason));
+      };
+      signal?.addEventListener("abort", () => {
+        writeLedger((ledger) => ({ ...ledger, stopped: ledger.stopped + 1 }));
+        stop(abortError());
+      });
+      const job: BrowserOffer = {
+        finish: () => {
+          log.finishCalls += 1;
+          unlock?.();
+          return Promise.resolve();
+        },
+        completed: () => {
+          sasLog.completedCalls += 1;
+          return Promise.resolve(completed);
+        },
+      };
+      const steps: Partial<Record<SasPoint, () => void>> = {
+        // リース（本物の Web Lock）を取る。取れなければ「別のタブで…」。
+        P0: () => {
+          void navigator.locks
+            .request(SAS_LOCK, { ifAvailable: true }, (lock) => {
+              if (lock === null || ended) {
+                stop(new RegistrationBusy());
+                return Promise.resolve();
+              }
+              const lease = Promise.withResolvers<void>();
+              unlock = () => {
+                lease.resolve();
+              };
+              at = "P1";
+              return lease.promise;
+            })
+            .catch((cause: unknown) => {
+              stop(cause instanceof Error ? cause : new Error("ui-harness: lock failed"));
+            });
+        },
+        // 記録の取引: 使ったコードなら断る。そうでなければ確定する（1 日の枠を使い、このコードを使ったことにする）。
+        P1: () => {
+          if (readLedger().used.includes(fingerprint(sid))) {
+            stop(new SasStartRejected("used"));
+            return;
+          }
+          writeLedger((ledger) => ({
+            ...ledger,
+            records: ledger.records + 1,
+            used: [...ledger.used, fingerprint(sid)],
+          }));
+          at = "P2";
+        },
+        // 時計合わせと最初の中継の読み取りが済み、照合の画面に進む。
+        P2: () => {
+          sasLog.relay += 1;
+          at = "waiting";
+          ui.onControls({
+            confirm: () => {
+              if (!ended && view.phase === "comparing") {
+                at = "waiting-mac";
+                show({ ...view, phase: "waiting-mac" });
+              }
+              return Promise.resolve();
+            },
+            reject: () => {
+              if (ended) return;
+              sasLog.relayCancel += 1;
+              end("cancelled");
+            },
+            remainingMs: () => 9 * 60_000,
+          });
+          show(view);
+        },
+        V0: () => {
+          sasLog.starts += 1;
+          at = "V1";
+        },
+        V1: () => {
+          sasLog.starts += 1;
+          at = "V2";
+          enroll(NEW_DEVICE_KEY, "browser", name);
+          resolve(job);
+        },
+      };
+      advance = () => {
+        if (!ended) steps[at]?.();
+      };
+      compare = () => {
+        if (!ended && at === "waiting") {
+          at = "comparing";
+          show({ ...view, phase: "comparing", emoji: shownEmoji(EMOJI) });
+        }
+      };
+      sas = {
+        verify: () => {
+          if (ended || at !== "waiting-mac") return;
+          at = "V0";
+          show({ ...view, phase: "verified" });
+        },
+        fail: end,
+        phase: () => view.phase,
+      };
+    });
+  }
 
   return {
     pairingInvite: (uri) => {
@@ -239,6 +465,7 @@ export function harnessDeviceEnv(app: AppState, mode: true | "http" | "fresh-lis
     offerSas: (_account, sid, name, ui: SasUi, signal) => {
       log.sasCalls += 1;
       remember(signal);
+      if (config.sas === "staged") return stagedSas(sid, name, ui, signal);
       return new Promise((resolve, reject) => {
         let view: SasView = { phase: "waiting", sid, emoji: undefined, reason: undefined };
         let ended = false;
