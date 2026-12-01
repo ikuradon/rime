@@ -481,25 +481,57 @@ async fn protocol_mismatches_reject_all_gated_api_families() {
     ("POST", job_path.as_str()),
     ("POST", "/v1/sync/epochs"),
   ];
-  for (protocol, rejected_headers) in [
-    (JobProtocol::Shared, &[&[][..], &["1"], &["2", "2"]][..]),
-    (JobProtocol::Legacy, &[&["2"][..], &["1", "2"]][..]),
+  let invalid_values: &[&[&str]] = &[
+    &["3"],
+    &["1,2"],
+    &[""],
+    &[" "],
+    &[" 1 "],
+    &[" 2 "],
+    &["18446744073709551616"],
+  ];
+  for (protocol, accepted_headers, rejected_headers) in [
+    (
+      JobProtocol::Shared,
+      &[&["2"][..]][..],
+      &[&[][..], &["1"], &["2", "2"]][..],
+    ),
+    (
+      JobProtocol::Legacy,
+      &[&[][..], &["1"]][..],
+      &[&["2"][..], &["1", "1"], &["1", "2"]][..],
+    ),
   ] {
     let store = Store::open_with_job_protocol(&files.data(), &files.key(), protocol, 300).unwrap();
     let app = files.app(store, ORIGIN, Registration::Open);
     for (method, path) in paths {
-      for headers in rejected_headers {
+      let rejected = invalid_values
+        .iter()
+        .chain(rejected_headers)
+        .map(|headers| {
+          (
+            headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Unavailable,
+          )
+        });
+      let accepted = accepted_headers
+        .iter()
+        .map(|headers| (headers, StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized));
+      // Accepted headers proceed to authentication. The requests carry no authorization.
+      for (headers, status, code) in rejected.chain(accepted) {
         let mut req = request(method, path, None, vec![], 1);
         for header in *headers {
           req
             .headers_mut()
             .append("x-rime-protocol", HeaderValue::from_static(header));
         }
-        failure(
-          &send(&app, req).await,
-          StatusCode::SERVICE_UNAVAILABLE,
-          ErrorCode::Unavailable,
+        let response = send(&app, req).await;
+        assert_eq!(
+          response.0, status,
+          "{protocol:?} {path} headers {headers:?}"
         );
+        failure(&response, status, code);
       }
     }
   }
@@ -596,16 +628,26 @@ async fn shared_start_waits_for_live_legacy_jobs_and_preserves_the_outbox() {
       .await
       .unwrap();
     let pending = f.enqueue("undrained legacy job").await;
+    let later = f
+      .enqueue("undrained legacy job with a later deadline")
+      .await;
     let main = f.main();
     let local = f.local();
     let now = SystemClock.now();
+    let latest_deadline = now + 3600;
     // Startup reads the wall clock. Give the legacy rows deadlines on that clock.
-    main
-      .execute(
-        "UPDATE jobs SET deadline = ?1 WHERE id IN (?2, ?3)",
-        rusqlite::params![now + 3600, pending, completed],
-      )
-      .unwrap();
+    for (id, deadline) in [
+      (pending, now + 1800),
+      (later, latest_deadline),
+      (completed, now + 7200),
+    ] {
+      main
+        .execute(
+          "UPDATE jobs SET deadline = ?1 WHERE id = ?2",
+          rusqlite::params![deadline, id],
+        )
+        .unwrap();
+    }
     main
       .execute("UPDATE job_outbox SET expires_at = ?1", [now + 3600])
       .unwrap();
@@ -625,18 +667,34 @@ async fn shared_start_waits_for_live_legacy_jobs_and_preserves_the_outbox() {
     drop((app, store));
     let result =
       Store::open_with_job_protocol(&files.data(), &files.key(), JobProtocol::Shared, 300);
-    assert!(
-      result
-        .unwrap_err()
-        .to_string()
-        .contains("shared job protocol requires draining legacy jobs")
+    let expected = format!(
+      "shared job protocol requires draining legacy jobs (pending legacy jobs: 2, latest deadline: {latest_deadline} Unix seconds)"
     );
-    // The expired job is still unclosed. The completed job is closed with a
+    assert_eq!(result.unwrap_err().to_string(), expected);
+    drop((main, local));
+    for json_logs in ["0", "1"] {
+      let output = files
+        .cli(Some("open"), "127.0.0.1:0".parse().unwrap())
+        .env("RIME_JOB_PROTOCOL", "shared")
+        .env("RIME_JSON_LOGS", json_logs)
+        .env("RIME_METRICS", "0")
+        .env_remove("RIME_SENTRY_DSN")
+        .env("RUST_LIB_BACKTRACE", "0")
+        .output()
+        .unwrap();
+      assert!(!output.status.success());
+      assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        format!("Error: {expected}")
+      );
+    }
+    // The expired jobs are still unclosed. The completed job is closed with a
     // future deadline and a deliverable reply.
-    main
+    Connection::open(files.data().join("main.db"))
+      .unwrap()
       .execute(
-        "UPDATE jobs SET deadline = ?1 WHERE id = ?2",
-        rusqlite::params![now, pending],
+        "UPDATE jobs SET deadline = ?1 WHERE id IN (?2, ?3)",
+        rusqlite::params![now, pending, later],
       )
       .unwrap();
     clock.set(SystemClock.now());

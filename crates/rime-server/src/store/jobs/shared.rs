@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use anyhow::ensure;
+use anyhow::{bail, ensure};
 use rime_api::{Hex32, JobStepReply, SyncHead};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::{
   config::JobProtocol,
-  store::{SystemClock, enrollments::counter, record_commit, sync},
+  store::{LegacyJobsPending, SystemClock, enrollments::counter, record_commit, sync},
 };
 
 use super::{
@@ -129,15 +129,18 @@ impl Database {
         "legacy job protocol refused: shared work is pending"
       );
     } else {
-      let undrained = self.main.query_row(
-        "SELECT EXISTS (SELECT 1 FROM jobs WHERE NOT shared AND closed_at IS NULL AND deadline > ?1)",
+      let (count, latest_deadline): (u64, Option<u64>) = self.main.query_row(
+        "SELECT COUNT(*), MAX(deadline) FROM jobs
+         WHERE NOT shared AND closed_at IS NULL AND deadline > ?1",
         params![now],
-        |row| row.get::<_, bool>(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
       )?;
-      ensure!(
-        !undrained,
-        "shared job protocol requires draining legacy jobs"
-      );
+      if let Some(latest_deadline) = latest_deadline {
+        bail!(LegacyJobsPending {
+          count,
+          latest_deadline,
+        });
+      }
     }
     Ok(())
   }

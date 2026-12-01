@@ -77,6 +77,16 @@ impl Drop for Worker {
   }
 }
 
+/// Shared startup is blocked by legacy jobs with unexpired deadlines.
+#[derive(Debug, thiserror::Error)]
+#[error(
+  "shared job protocol requires draining legacy jobs (pending legacy jobs: {count}, latest deadline: {latest_deadline} Unix seconds)"
+)]
+pub struct LegacyJobsPending {
+  count: u64,
+  latest_deadline: u64,
+}
+
 /// Client for the serialized SQLite writer. Clones share one queue and lock.
 #[derive(Clone)]
 pub struct Store(Arc<Worker>);
