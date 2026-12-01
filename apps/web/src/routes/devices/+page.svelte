@@ -4,6 +4,7 @@
   import { onDestroy, onMount, untrack } from "svelte";
   import { afterNavigate } from "$app/navigation";
   import type { DeviceKind, DeviceInfo, TransferInfo } from "@rime/api-types";
+  import type { ApiClient } from "../../lib/api/index.ts";
   import QrScanner from "../../lib/ui/components/QrScanner.svelte";
   import type { addDevice } from "../../lib/ui/device-flow.ts";
   import type { SasUi } from "../../lib/ui/sas-flow.ts";
@@ -107,7 +108,10 @@
     pageLifetime.abort();
   }
   function restored(event: PageTransitionEvent): void {
-    if (event.persisted) restart();
+    if (event.persisted) {
+      restart();
+      deviceGate.recheck();
+    }
   }
   onMount(() => {
     addEventListener("pagehide", left);
@@ -209,13 +213,15 @@
   // ときは、一覧を読み直すまで送らない。
   const deviceGate = createSendGate({
     key: () => {
+      if (pageLifetime.signal.aborted) return;
       const account = app.account;
       const target = detail?.device_key;
       return account === undefined || target === undefined
         ? undefined
         : `device:${account.accountId}:${target}`;
     },
-    reconcile: async () => (await app.refresh()) !== undefined,
+    reconcile: () => app.refresh(),
+    list: () => app.list,
     definite: definiteFailure,
   });
   const addOpen = $derived(sheets.sheet?.kind === "add");
@@ -544,14 +550,18 @@
   /** 失効は、シートの上の確かめの窓（今の `window.confirm` の文）で確かめてから送る（1 章）。 */
   function askRevoke(device: DeviceInfo): void {
     const key = device.device_key;
+    const revision = deviceGate.revision;
     sheets.ask(
       revokeQuestion(device, self),
       () => {
         const current = selected;
-        return current?.device_key === key ? revokeStage(current, self) : null;
+        return current?.device_key === key && deviceGate.revision === revision
+          ? revokeStage(current, self)
+          : null;
       },
       () => {
-        void revoke(device);
+        const current = selected;
+        if (current !== undefined) void revoke(current);
       },
     );
   }
@@ -560,13 +570,46 @@
    * 失効・失効の取り消しを送る。同じアカウント・同じ端末の送信は、ブラウザの中で一回だけ（`deviceGate`。別のタブ・
    * 再読み込みの後の文書を含む。レビュー t279 の F1）。結果の文はその端末に結び付ける（F4）。
    */
-  async function sending(device: DeviceInfo, action: () => Promise<void>): Promise<void> {
-    if (busy || deviceGate.blocked) return;
+  async function sending<T>(
+    device: DeviceInfo,
+    action: (api: ApiClient) => Promise<T>,
+    notice: (value: T) => string,
+  ): Promise<void> {
+    const account = app.account;
+    const life = pageLifetime;
+    const roster = list;
+    if (busy || deviceGate.blocked || account === undefined) return;
+    const api = account.api.withSignal(life.signal).withRequestTimeout(10_000).interruptOnAbort();
     deviceSending = true;
     deviceResult = device.device_key;
     try {
       await guarded(async () => {
-        await deviceGate.send(action);
+        try {
+          const outcome = await deviceGate.send(
+            () => action(api),
+            () =>
+              app.account === account &&
+              list === roster &&
+              selected === device &&
+              !life.signal.aborted,
+          );
+          if (life.signal.aborted) return;
+          if (!outcome.sent) {
+            if (outcome.reason === "busy")
+              messages.device.error =
+                "処理が重なりました。少し待ってから、操作をもう一度選んでください。";
+            if (outcome.reason === "unconfirmed")
+              messages.device.error = "一覧を確かめてから、操作をもう一度選んでください。";
+            return;
+          }
+          messages.device.notice = notice(outcome.value);
+          // 一覧の反映と公開の確認は外側の鍵を放してから行う。
+          await app.refreshDevices().catch(ignore);
+        } catch (cause) {
+          if (life.signal.aborted) return;
+          if (!(cause instanceof DOMException) || cause.name !== "TimeoutError") throw cause;
+          messages.device.error = "操作の応答が時間内に届きませんでした。一覧で結果を確かめます。";
+        }
       }, "device");
     } finally {
       deviceSending = false;
@@ -574,26 +617,22 @@
   }
 
   function revoke(device: DeviceInfo): Promise<void> {
-    return sending(device, async () => {
-      const account = app.account;
-      if (account === undefined) return;
-      const result = await deviceEnv().revokeDevice(account.api, device.device_key);
-      await app.refreshDevices().catch(ignore);
-      messages.device.notice =
+    return sending(
+      device,
+      (api) => deviceEnv().revokeDevice(api, device.device_key),
+      (result) =>
         result.state === "revocation_pending"
           ? "キットを失効する手続きを始めました。72 時間後に効きます。それまでは取り消せます。"
-          : "失効しました。";
-    });
+          : "失効しました。",
+    );
   }
 
   function cancelGrace(device: DeviceInfo): Promise<void> {
-    return sending(device, async () => {
-      const account = app.account;
-      if (account === undefined) return;
-      await deviceEnv().cancelRevocation(account.api, device.device_key);
-      messages.device.notice = "キットの失効を取り消しました。";
-      await app.refreshDevices().catch(ignore);
-    });
+    return sending(
+      device,
+      (api) => deviceEnv().cancelRevocation(api, device.device_key),
+      () => "キットの失効を取り消しました。",
+    );
   }
 
   function cancelOutgoing(id: string): Promise<void> {

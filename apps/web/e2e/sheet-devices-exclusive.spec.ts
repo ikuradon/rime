@@ -1,4 +1,4 @@
-/* oxlint-disable eslint/max-lines-per-function, eslint/no-await-in-loop, typescript/unbound-method -- Playwright の試験: 利用者の一つの流れを一つの試験に順に書く */
+/* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, eslint/no-await-in-loop, typescript/unbound-method -- Playwright の試験: 利用者の一つの流れを一つの試験に順に書く */
 // 失効・失効の取り消しの送信を、ブラウザの中で一回にする（PR #130 のレビュー t279 の F1）。同じアカウント・同じ端末の
 // 送信は、ルートのインスタンスの外（Web Lock と保存した印）で排他にする:
 // - 送っている間は、別のタブの同じ端末の詳細でも、送れない（「別の画面で…送っています」）。終わったら、一覧を読み直して
@@ -18,17 +18,21 @@ import {
 
 const KIT = "キット 1";
 const KIT_KEY = "2".repeat(64);
-const ELSEWHERE = "別の画面でこの端末への操作を送っています。終わるまで待ってください。";
+const LOCK = `rime-send:device:${"a".repeat(64)}:${KIT_KEY}`;
+const DONE = LOCK.replace("rime-send:", "rime-send-done:");
+const ELSEWHERE =
+  "別の画面でこの対象の操作を処理しています。その画面を閉じると、ここで確かめてから続けられます。";
 const CHECKING = "前に送った操作の結果を、一覧で確かめています…";
+const SEND_BUSY = "処理が重なりました。少し待ってから、操作をもう一度選んでください。";
 const UNREADABLE =
   "この端末の保存を読めないため、この端末への操作を止めています。「確かめる」で一覧と保存をもう一度確かめます。";
 const UNWRITABLE =
-  "この端末の保存に書けないため、この端末への操作を止めています。「確かめる」で一覧と保存をもう一度確かめます。";
+  "この端末の保存に書けないため、操作を保留しています。「確かめる」で保存をもう一度確認できます。失効は、ほかの登録済みの端末からも行えます。";
 
 test.use(iPhone);
 
-async function openKit(page: Page): Promise<Locator> {
-  await useHarnessApp(page, { phase: "ready", kits: 1, devices: true });
+async function openKit(page: Page, devices: true | "http" | "fresh-list" = true): Promise<Locator> {
+  await useHarnessApp(page, { phase: "ready", kits: 1, devices });
   await page.goto("/devices");
   await page
     .getByRole("main")
@@ -55,8 +59,12 @@ async function breakableStorage(page: Page): Promise<void> {
       return original.get.call(this, key);
     };
     proto.setItem = function setItem(this: Storage, key: string, value: string) {
-      if (broken("set", key)) throw new DOMException("broken", "SecurityError");
+      if (broken("set", key) || (key.startsWith("rime-send-done:") && broken("done", key)))
+        throw new DOMException("broken", "SecurityError");
       original.set.call(this, key, value);
+      // Simulate a writer stopping after the durable write and before marker cleanup.
+      if (key.startsWith("rime-send-done:") && broken("afterDone", key))
+        throw new DOMException("stopped", "SecurityError");
     };
     proto.removeItem = function removeItem(this: Storage, key: string) {
       if (broken("remove", key)) throw new DOMException("broken", "SecurityError");
@@ -78,6 +86,69 @@ async function confirmRevoke(page: Page, sheet: Locator): Promise<void> {
     .getByRole("button", { name: "失効する" })
     .click();
 }
+
+test("M1: 定期更新が新しい一覧を返しても照合中を出さず、開いている確かめから操作を送れる", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await page.addInitScript((key) => {
+    localStorage.setItem(key, JSON.stringify({ v: 1, id: crypto.randomUUID(), at: Date.now() }));
+  }, DONE);
+  const sheet = await openKit(page, "fresh-list");
+  await expect(sheet.getByRole("button", { name: "失効する" })).toBeEnabled();
+  await sheet.getByRole("button", { name: "失効する" }).click();
+  const confirm = page.getByRole("alertdialog", { name: "失効しますか？" });
+  await expect(confirm).toBeVisible();
+  const before = (await devicesLog(page)).refreshCalls;
+  await page.evaluate((checking) => {
+    const observed = new MutationObserver((changes) => {
+      if (
+        changes.some((change) =>
+          [...change.addedNodes].some((node) => node.textContent?.includes(checking) === true),
+        )
+      ) {
+        sessionStorage.setItem("ordinaryRefreshChecking", "1");
+      }
+    });
+    observed.observe(document.body, { childList: true, subtree: true });
+  }, CHECKING);
+  await page.clock.fastForward(30_000);
+  await expect.poll(async () => (await devicesLog(page)).refreshCalls).toBe(before + 2);
+  expect(await page.evaluate(() => sessionStorage.getItem("ordinaryRefreshChecking"))).toBeNull();
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole("button", { name: "失効する" }).click();
+  await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBe(1);
+  await devicesHook(page, "finishRevoke");
+});
+
+test("L1: 共有の読み取りと押下が重なったら送信ゼロのまま案内し、選び直せる", async ({ page }) => {
+  const sheet = await openKit(page);
+  await expect(sheet.getByRole("button", { name: "失効する" })).toBeEnabled();
+  await page.evaluate(async (name) => {
+    const held = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    addEventListener(
+      "releaseSendLock",
+      () => {
+        released.resolve();
+      },
+      { once: true },
+    );
+    void navigator.locks.request(name, { mode: "shared" }, () => {
+      held.resolve();
+      return released.promise;
+    });
+    await held.promise;
+  }, LOCK);
+  await confirmRevoke(page, sheet);
+  await expect(sheet.getByText(SEND_BUSY)).toBeVisible();
+  await expect(sheet.getByText(ELSEWHERE)).toHaveCount(0);
+  expect((await devicesLog(page)).revokeCalls).toBe(0);
+  await page.evaluate(() => dispatchEvent(new Event("releaseSendLock")));
+  await confirmRevoke(page, sheet);
+  await expect.poll(async () => (await devicesLog(page)).revokeCalls).toBe(1);
+  await devicesHook(page, "finishRevoke");
+});
 
 test("送っている間は、別のタブの同じ端末から送れない。終わったら一覧を読み直してから送れる", async ({
   context,
@@ -278,3 +349,126 @@ test("F1b-2: 保存した完了の時刻が未来でも、開いたら一覧を�
   await expect(sheet.getByText(CHECKING)).toHaveCount(0);
   expect((await devicesLog(page)).refreshCalls).toBeGreaterThan(0);
 });
+
+test("F1b-1: 世代を書けない間は二つの文書を止め、発行直後に送信元を閉じても同じ世代を回収する", async ({
+  context,
+}) => {
+  const first = await context.newPage();
+  const second = await context.newPage();
+  await breakableStorage(first);
+  await breakableStorage(second);
+  const a = await openKit(first);
+  await breakStorage(first, "done");
+  await confirmRevoke(first, a);
+  await expect.poll(async () => (await devicesLog(first)).revokeCalls).toBe(1);
+  await devicesHook(first, "finishRevoke");
+  await expect(a.getByText(UNWRITABLE)).toBeVisible();
+  await a.getByRole("button", { name: "確かめる", exact: true }).click();
+  await expect(a.getByText(UNWRITABLE)).toBeVisible();
+  await expect(a.getByRole("button", { name: "失効する" })).toBeDisabled();
+
+  await second.goto("/settings");
+  await breakStorage(second, "done");
+  const b = await openKit(second);
+  await expect(b.getByText(UNWRITABLE)).toBeVisible();
+  await expect(b.getByRole("button", { name: "失効する" })).toBeDisabled();
+  expect((await devicesLog(second)).revokeCalls).toBe(0);
+  const marker = await second.evaluate((key) => localStorage.getItem(key), LOCK);
+  expect(marker).not.toBeNull();
+  expect(await second.evaluate((key) => localStorage.getItem(key), DONE)).toBeNull();
+
+  await breakStorage(first, "afterDone");
+  await a.getByRole("button", { name: "確かめる", exact: true }).click();
+  await expect.poll(() => second.evaluate((key) => localStorage.getItem(key), DONE)).not.toBeNull();
+  const generation = await second.evaluate((key) => localStorage.getItem(key), DONE);
+  expect(await second.evaluate((key) => localStorage.getItem(key), LOCK)).toBe(marker);
+  await first.close();
+
+  await breakStorage(second, "");
+  await holdRefresh(second);
+  await b.getByRole("button", { name: "確かめる", exact: true }).click();
+  await expect(b.getByText(CHECKING)).toBeVisible();
+  await expect(b.getByRole("button", { name: "失効する" })).toBeDisabled();
+  await devicesHook(second, "releaseRefresh");
+  await expect(b.getByRole("button", { name: "失効する" })).toBeEnabled();
+  expect(await second.evaluate((key) => localStorage.getItem(key), LOCK)).toBeNull();
+  expect(await second.evaluate((key) => localStorage.getItem(key), DONE)).toBe(generation);
+  expect((await devicesLog(second)).revokeCalls).toBe(0);
+  await confirmRevoke(second, b);
+  await expect.poll(async () => (await devicesLog(second)).revokeCalls).toBe(1);
+  await devicesHook(second, "finishRevoke");
+});
+
+test("L116-2: 送信前の保存が失敗すると失効と取消は送らず、回復後は選び直せる", async ({ page }) => {
+  await breakableStorage(page);
+  const sheet = await openKit(page);
+  await breakStorage(page, "set");
+  await confirmRevoke(page, sheet);
+  await expect(sheet.getByText(UNWRITABLE)).toBeVisible();
+  await expect(sheet.getByRole("button", { name: "失効する" })).toBeDisabled();
+  await setDeviceState(page, KIT_KEY, "revocation_pending");
+  await expect(sheet.getByRole("button", { name: "失効を取り消す" })).toBeDisabled();
+  await sheet.getByRole("button", { name: "確かめる", exact: true }).click();
+  await sheet.getByRole("button", { name: "失効を取り消す" }).click();
+  await expect(sheet.getByText(UNWRITABLE)).toBeVisible();
+  expect(await devicesLog(page)).toMatchObject({ revokeCalls: 0, cancelCalls: 0 });
+  await breakStorage(page, "");
+  await sheet.getByRole("button", { name: "確かめる", exact: true }).click();
+  await sheet.getByRole("button", { name: "失効を取り消す" }).click();
+  await expect.poll(async () => (await devicesLog(page)).cancelCalls).toBe(1);
+  await devicesHook(page, "finishRevoke");
+  expect((await devicesLog(page)).revokeCalls).toBe(0);
+});
+
+for (const stalled of ["headers", "body"] as const) {
+  test(`L116-1: ${stalled} の時間切れで鍵を放し、別文書で照合するまで印を保つ`, async ({
+    context,
+  }) => {
+    const first = await context.newPage();
+    const second = await context.newPage();
+    await first.addInitScript((phase) => {
+      const fetchReal = globalThis.fetch.bind(globalThis);
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      AbortSignal.timeout = (ms) => {
+        sessionStorage.setItem("sendTimeout", String(ms));
+        return timeout(ms);
+      };
+      globalThis.fetch = (input, init) => {
+        if (typeof input !== "string" || !/\/revoke(?:\/cancel)?$/u.test(input))
+          return fetchReal(input, init);
+        const attempts = Number(sessionStorage.getItem("sendAttempts") ?? "0");
+        sessionStorage.setItem("sendAttempts", String(attempts + 1));
+        // Use the product API client with a transport that does not settle on abort.
+        if (phase === "headers") return new Promise<Response>(() => {});
+        return Promise.resolve(new Response(new ReadableStream<Uint8Array>()));
+      };
+    }, stalled);
+    const a = await openKit(first, "http");
+    const b = await openKit(second);
+    await holdRefresh(first);
+    await holdRefresh(second);
+    if (stalled === "headers") {
+      await confirmRevoke(first, a);
+    } else {
+      await setDeviceState(first, KIT_KEY, "revocation_pending");
+      await a.getByRole("button", { name: "失効を取り消す" }).click();
+    }
+    await expect(b.getByText(ELSEWHERE)).toBeVisible();
+    await expect(b.getByRole("button", { name: "失効する" })).toBeDisabled();
+    await expect(a.getByText(/操作の応答が時間内に届きませんでした/u)).toBeVisible({
+      timeout: 14_000,
+    });
+    await expect(b.getByText(CHECKING)).toBeVisible({ timeout: 3000 });
+    expect(await second.evaluate((key) => localStorage.getItem(key), LOCK)).not.toBeNull();
+    expect(
+      await first.evaluate(() => ({
+        timeout: sessionStorage.getItem("sendTimeout"),
+        attempts: sessionStorage.getItem("sendAttempts"),
+      })),
+    ).toEqual({ timeout: "10000", attempts: "1" });
+    expect(await devicesLog(second)).toMatchObject({ revokeCalls: 0, cancelCalls: 0 });
+    await devicesHook(second, "releaseRefresh");
+    await expect(b.getByRole("button", { name: "失効する" })).toBeEnabled();
+    expect(await second.evaluate((key) => localStorage.getItem(key), LOCK)).toBeNull();
+  });
+}

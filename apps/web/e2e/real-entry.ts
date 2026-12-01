@@ -11,7 +11,7 @@ export interface HarnessApp {
   /** 接続のシートの処理を作り物にする（`routes/ui-harness/harness-connect.ts`）。 */
   connect?: { shared?: boolean };
   /** 端末のシートの処理を作り物にする（`routes/ui-harness/harness-devices.ts`）。 */
-  devices?: boolean;
+  devices?: boolean | "http" | "fresh-list";
   /** 接続アプリのページの処理を作り物にする（`routes/ui-harness/harness-clients.ts`）。 */
   clients?: {
     shared?: boolean;
