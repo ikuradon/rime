@@ -20,6 +20,8 @@ export interface HarnessApp {
     savedLogout?: "completed" | "failed";
     holdResume?: boolean;
   };
+  /** 端末の照合の作り物を観測の点ごとに止める（`harness-devices.ts` の `sas: "staged"`。UI-S5a）。 */
+  sas?: "staged";
 }
 
 /** この窓の文書（再読み込みの後も）を、作り物の起動で始める。`page.goto` より前に呼ぶ。 */
@@ -174,7 +176,8 @@ export async function devicesHook(
     | "failRevoke"
     | "sasCompare"
     | "sasVerify"
-    | "sasFail",
+    | "sasFail"
+    | "sasAdvance",
   argument?: string,
 ): Promise<void> {
   await page.evaluate(
@@ -201,6 +204,34 @@ export function sasPhase(page: Page): Promise<string | undefined> {
     const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
     const devices = hooks["devices"] as { sasPhase: () => string | undefined };
     return devices.sasPhase();
+  });
+}
+
+/** 照合の段階の作り物（`sas: "staged"`。UI-S5a）の今の観測の点（P0〜P2・照合の段階・V0〜V2・ended）。 */
+export function sasPoint(page: Page): Promise<string | undefined> {
+  return page.evaluate(() => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
+    const devices = hooks["devices"] as { sasPoint: () => string | undefined };
+    return devices.sasPoint();
+  });
+}
+
+/** 照合の段階の作り物の記録（照合コードの記録・中継・中止の通知・登録の開始・`completed()` の数）。 */
+export interface SasLog {
+  records: number;
+  relay: number;
+  relayCancel: number;
+  starts: number;
+  completedCalls: number;
+  /** 照合の試行の signal が止まった数（同じタブの文書をまたいで数える）。 */
+  stopped: number;
+}
+
+export function sasLog(page: Page): Promise<SasLog> {
+  return page.evaluate(() => {
+    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
+    const devices = hooks["devices"] as { sasLog: () => SasLog };
+    return devices.sasLog();
   });
 }
 

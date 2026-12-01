@@ -24,6 +24,8 @@ const harnessMarkers = [
   "rimeUiHarness",
   // 接続アプリのページの作り物の処理（harness-clients.ts。docs/ui-s6-plan.md 4.3・5.2 の UI-S6a）。
   "rime-ui-harness:clients",
+  // 端末の照合の段階の作り物（harness-devices.ts。docs/ui-s5-plan.md 4.1・11.2 の UI-S5a）。
+  "rime-ui-harness:sas",
 ];
 // leave-guard.ts の、試験用のビルドだけで残る印。
 const leaveMarkers = ["rimeLeaveConfirm", "armed"];
