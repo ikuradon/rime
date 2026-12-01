@@ -24,9 +24,18 @@ const leaveConfirm = process.env["VITE_RIME_LEAVE_CONFIRM"] === "1";
 const buildDir = process.env["RIME_WEB_BUILD_DIR"] ?? "build";
 
 // L50 の書き手の門（src/lib/signer/client-metadata-gate.ts）は環境変数を読まず、試験は vi.mock で値を注入する。
-// 前の設計の試験用の変数がビルドの環境に残っていても、Vite が import.meta.env の一式として SW に埋め込まない
-// よう、環境を読む前に外す（I6 PR 2、t291 の指摘 3。成果物は scripts/check-client-metadata-gate.mjs が確かめる）。
-delete process.env["VITE_RIME_SHARED_CLIENT_METADATA"];
+// 前の設計の試験用の変数がビルドの環境（親のプロセスや mode 別の dotenv）に残っていても、Vite が
+// import.meta.env の一式として SW・クライアントに埋め込まないよう、Vite が環境ファイルを解決した後の公開の環境
+// から外す（I6 PR 2、t291 の指摘 3 と再レビューの指摘 1）。成果物は scripts/check-client-metadata-gate.mjs と
+// scripts/check-client-metadata-gate-env.mjs が確かめる。
+const retiredPublicEnv = "VITE_RIME_SHARED_CLIENT_METADATA";
+delete process.env[retiredPublicEnv];
+const dropRetiredPublicEnv = {
+  name: "rime:drop-retired-public-env",
+  configResolved(config: { env: Record<string, unknown> }) {
+    delete config.env[retiredPublicEnv];
+  },
+};
 
 type Config = NonNullable<Parameters<typeof sveltekit>[0]>;
 type Directives = NonNullable<NonNullable<Config["csp"]>["directives"]>;
@@ -95,6 +104,7 @@ export default defineConfig(({ command }) => ({
   // the type compatible with `exactOptionalPropertyTypes`.
   plugins:
     lazyPlugins(() => [
+      dropRetiredPublicEnv,
       sveltekit({
         compilerOptions: {
           // Force runes mode for the project, except for libraries. Can be removed in svelte 6.

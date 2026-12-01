@@ -1,6 +1,6 @@
 import type { Nip46Request } from "../policy/index.ts";
 import type { ApprovalDisplay } from "../sync/shared-types.ts";
-import { claimedMeta, toMeta } from "../ui/client-meta.ts";
+import { claimedMetaOf } from "../ui/client-meta.ts";
 import { clientMetadataWriterEnabled } from "./client-metadata-gate.ts";
 
 /** L50 の書き手（I6 PR 2）。既定で無効で、API 2 を明示していても有効にならない（門は client-metadata-gate.ts）。 */
@@ -9,7 +9,7 @@ export function sharedClientMetadataWriter(): boolean {
 }
 
 /**
- * NIP-46 `connect` の申告（名前・URL）を `toMeta` で無害化し、正規の形（`claimedMeta`）で表示に足す。
+ * NIP-46 `connect` の申告（名前・URL）を `claimedMetaOf` で無害化し、正規の形で表示に足す。
  * 両方とも値が無ければ表示は変えない（項目を省き、旧い表示と同じ digest のまま）。表示だけに使い、
  * 自動の許可の条件には使わない。
  */
@@ -19,7 +19,7 @@ export function withClaimedClient(
 ): ApprovalDisplay {
   const plain = withoutClaimedClient(display);
   if (request?.method !== "connect" || plain.method !== "connect") return plain;
-  const claimed = claimedMeta(toMeta(request.metadata?.name, request.metadata?.url));
+  const claimed = claimedMetaOf(request.metadata?.name, request.metadata?.url);
   return claimed === undefined ? plain : { ...plain, clientMetadata: claimed };
 }
 

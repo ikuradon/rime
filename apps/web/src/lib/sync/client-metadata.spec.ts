@@ -5,7 +5,7 @@ import { expect, test } from "vite-plus/test";
 import { displayFor } from "../signer/shared-proposal.ts";
 import { displayVariants, withClaimedClient } from "../signer/shared-display.ts";
 import type { Nip46Request } from "../policy/index.ts";
-import { claimedMeta, isClaimedMeta, toMeta } from "../ui/client-meta.ts";
+import { claimedMeta, claimedMetaOf, isClaimedMeta, toMeta } from "../ui/client-meta.ts";
 import type { ApiClient } from "../api/index.ts";
 import { checkpointState, readCheckpoint, writableCheckpointVersion } from "./checkpoint.ts";
 import { isRecoveryCapsule, type RecoveryCapsule } from "./recovery-capsule.ts";
@@ -15,6 +15,7 @@ import type {
   ApprovalChoice,
   ApprovalDisplay,
   ApprovalPending,
+  ClientMetadata,
   HistoryCandidate,
   SharedState,
 } from "./shared-types.ts";
@@ -172,6 +173,24 @@ test("an empty claim keeps the digests of the builds before L50 for both v2 and 
   expect(displayVariants(display, request)).toEqual([legacyDisplay, newDisplay]);
   expect(displayVariants(legacyDisplay, request)).toEqual([legacyDisplay, newDisplay]);
   expect(displayVariants(legacyDisplay, connect())).toEqual([legacyDisplay]);
+});
+
+// 有申告の旧い v3: IDNA で 254 バイトになるホスト（aü の 24 ラベルと b の 14 字のラベル、119 バイトの URL）。
+// L50 の前のビルド（e58d6a3）の displayFor の v3 が書いた digest（t291 再レビューの指摘 2 の試験ベクトル）。
+const legacyV3LongHostDigest = "38382c98be7ccff9d0b9318c1829fc7d8fc76b0c3b2fae16f817a9d6bae4c03e";
+
+test("v3 regeneration keeps the former host rule; the 253-byte limit applies only to v2", () => {
+  const url = `https://${[...Array.from({ length: 24 }, () => "a\u00FC"), "b".repeat(14)].join(".")}/`;
+  expect(new TextEncoder().encode(url).length).toBe(119);
+  const request = connect({ name: "Example Notes", url });
+  const v3 = displayFor(client, client, request, undefined, undefined, {});
+  expect(v3.clientMetadata?.host).toHaveLength(254);
+  expect(displayHash(v3)).toBe(legacyV3LongHostDigest);
+  expect(isDisplay(v3, 3)).toBe(true);
+  // 新しい v2 の書き手は、同じ申告のホストを null にし、名前を保つ。
+  const v2 = withClaimedClient(displayFor(client, client, request), request);
+  expect(v2.clientMetadata).toEqual({ name: "Example Notes", host: null });
+  expect(isDisplay(v2, 2)).toBe(true);
 });
 
 test("an old choice is never reused for an old display with the new claim added", () => {
@@ -344,7 +363,8 @@ test("a recovery capsule round-trips the claimed displays with their seq and dig
 
 // 入力の URL（512 バイトまで）と、IDNA で ASCII にした後のホスト名（253 バイトまで）の上限は別に数える。
 // 生成した申告は、同じホストの規則で、必ず読み取りの検査を通る。
-function lengthOf(host: string | null): number | null {
+function claimedHostLength(claim: ClientMetadata | undefined): number | null {
+  const host = claim?.host ?? null;
   return host === null ? null : host.length;
 }
 
@@ -367,10 +387,9 @@ test.each([
   },
 ])("a generated claim for $label is readable and keeps the name", ({ url, hostLength }) => {
   expect(new TextEncoder().encode(url).length).toBeLessThanOrEqual(512);
-  const meta = toMeta("Example Notes", url);
-  expect(meta.name).toBe("Example Notes");
-  expect(lengthOf(meta.host)).toBe(hostLength);
-  const claim = claimedMeta(meta);
+  const claim = claimedMetaOf("Example Notes", url);
+  expect(claim?.name).toBe("Example Notes");
+  expect(claimedHostLength(claim)).toBe(hostLength);
   expect(isClaimedMeta(claim)).toBe(true);
   expect(isDisplay({ ...legacyDisplay, clientMetadata: claim }, 2)).toBe(true);
 });

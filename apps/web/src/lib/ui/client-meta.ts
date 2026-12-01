@@ -32,43 +32,52 @@ export function sanitizeName(raw: unknown): string | null {
 
 /** 申告の URL（入力）の上限。正規化した後のホストの上限とは別に数える。 */
 const MAX_URL_BYTES = 512;
-/** 正規化した（IDNA で ASCII にした）ホスト名の上限。DNS の名前の上限と同じ。 */
-const MAX_HOSTNAME_BYTES = 253;
+/**
+ * 新しい v2 の申告（L50）だけに掛ける、正規化した（IDNA で ASCII にした）ホスト名の上限。DNS の名前の上限と
+ * 同じ。v3 の表示・QR と貼り付け・通知は、従来のホストの正規化（上限なし）のまま（旧い v3 の digest を保つ）。
+ */
+const MAX_CLAIMED_HOSTNAME_BYTES = 253;
 
 /**
- * 解析した URL から、正規のホスト（ASCII のホスト名と実効のポート）を採る。生成（`sanitizeHost`）と
- * 読取りの検査（`isClaimedMeta`）が同じ規則を使う。正規化した後のホスト名が上限を越えれば null。
+ * 解析した URL から、正規のホスト（ASCII のホスト名と実効のポート）を採る。`maxHostname` を渡したときは、
+ * 正規化した後のホスト名がそれを越えれば null。
  */
-function canonicalHost(url: URL): string | null {
+function canonicalHost(url: URL, maxHostname = Number.POSITIVE_INFINITY): string | null {
   if (url.protocol !== "https:" || url.username !== "" || url.password !== "" || url.hash !== "") {
     return null;
   }
   const { hostname, port } = url;
-  if (
-    hostname === "" ||
-    hostname.length > MAX_HOSTNAME_BYTES ||
-    !/^[\u0021-\u007E]+$/u.test(hostname)
-  )
+  if (hostname === "" || hostname.length > maxHostname || !/^[\u0021-\u007E]+$/u.test(hostname))
     return null;
   return port === "" ? hostname : `${hostname}:${port}`;
 }
 
-/** 512 バイトまでの絶対 HTTPS URL（ユーザー情報・フラグメントなし）から、ASCII ホストと実効ポートだけを採る。 */
-export function sanitizeHost(raw: unknown): string | null {
+/** 512 バイトまでの絶対 HTTPS URL（ユーザー情報・フラグメントなし）。 */
+function claimUrl(raw: unknown): URL | null {
   if (typeof raw !== "string" || !raw.isWellFormed()) return null;
   if (encoder.encode(raw).length > MAX_URL_BYTES) return null;
   // URL パーサは空白・改行を黙って捨てる。申告値は一字でも混ざっていれば捨てる。
   if (/[\p{Cc}\s#]/u.test(raw)) return null;
-  let url: URL;
   try {
-    url = new URL(raw);
+    return new URL(raw);
   } catch {
     return null;
   }
-  return canonicalHost(url);
 }
 
-/** `sanitizeHost` が返しうる値か（入力の URL の上限は掛けず、同じホストの規則で照合する）。 */
+/** 512 バイトまでの絶対 HTTPS URL（ユーザー情報・フラグメントなし）から、ASCII ホストと実効ポートだけを採る（従来の規則）。 */
+export function sanitizeHost(raw: unknown): string | null {
+  const url = claimUrl(raw);
+  return url === null ? null : canonicalHost(url);
+}
+
+/** 新しい v2 の申告のホスト。従来の規則に、正規化した後のホスト名の上限を足す。生成と読取りが同じ規則を使う。 */
+function sanitizeClaimedHost(raw: unknown): string | null {
+  const url = claimUrl(raw);
+  return url === null ? null : canonicalHost(url, MAX_CLAIMED_HOSTNAME_BYTES);
+}
+
+/** `sanitizeClaimedHost` が返しうる値か（入力の URL の上限は掛けず、同じホストの規則で照合する）。 */
 function isCanonicalHost(host: string): boolean {
   if (/[\p{Cc}\s#]/u.test(host)) return false;
   let url: URL;
@@ -77,7 +86,7 @@ function isCanonicalHost(host: string): boolean {
   } catch {
     return false;
   }
-  return canonicalHost(url) === host;
+  return canonicalHost(url, MAX_CLAIMED_HOSTNAME_BYTES) === host;
 }
 
 export function toMeta(name: unknown, url: unknown): ClientMeta {
@@ -94,7 +103,12 @@ export function claimedMeta(meta: ClientMeta): ClientMeta | undefined {
     : { name: meta.name, host: meta.host };
 }
 
-/** 平文 v2 の読取り: `claimedMeta(toMeta(…))` が書く形だけを受ける（無害化の後の値と一字でも違えば拒む）。 */
+/** 新しい v2 の書き手（L50）の申告。名前は `sanitizeName`、ホストは上限つきの規則。空なら undefined。 */
+export function claimedMetaOf(name: unknown, url: unknown): ClientMeta | undefined {
+  return claimedMeta({ name: sanitizeName(name), host: sanitizeClaimedHost(url) });
+}
+
+/** 平文 v2 の読取り: `claimedMetaOf(…)` が書く形だけを受ける（無害化の後の値と一字でも違えば拒む）。 */
 export function isClaimedMeta(value: unknown): value is ClientMeta {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const keys = Object.keys(value);
