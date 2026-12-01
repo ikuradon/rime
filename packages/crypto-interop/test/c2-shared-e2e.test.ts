@@ -239,6 +239,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
   const issues: { device: number; where: string; error: unknown }[] = [];
   const approvals: { device: number; job: string; method: string; choice: string }[] = [];
   const displays = new Map<string, SharedApprovalRow["display"]>();
+  const decided = new Set<string>();
   const clientKeys = new Map<string, Uint8Array>();
   const wire: WireReply[] = [];
   const authUrls: string[] = [];
@@ -379,7 +380,10 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
     const entry = deviceUnit(index);
     const ids = { account: entry.account.id, device: entry.device.key.publicKey, job };
     const row = await entry.mailbox.read(ids);
-    if (row === undefined) return;
+    // A repeated delivery of the same wait (the server pushes again under load) is decided once,
+    // as the page does.
+    if (row === undefined || decided.has(`${index}:${job}:${row.fence}`)) return;
+    decided.add(`${index}:${job}:${row.fence}`);
     displays.set(job, row.display);
     const choice = approver(row, index);
     approvals.push({
