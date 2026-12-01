@@ -21,9 +21,9 @@
    「iPhone に出す: トンネルの選び方」と同じ（Tailscale Funnel が推奨、アカウントなしなら cloudflared の quick tunnel）。
    - **WebApp・API・内蔵 Relay を 1 つの https オリジンで出す**（この手順の前提）。経路は PC の `127.0.0.1:8090`（手順 2 の
      プロキシ）を向ける。Relay は `wss://<host>/relay` で、同じ経路の WebSocket として届く必要がある。
-   - **URL は先に決める**。WebApp のビルドとサーバの設定に URL（オリジン）を埋めるため。URL が変わる経路
-     （cloudflared の quick tunnel）は、**トンネルを先に張ってから** URL を確かめて、ビルドとサーバを起動する。やり直すたびに
-     アカウント・購読・ホーム画面のアイコンもやり直しになる。固定 URL（Tailscale Funnel）なら試験を繰り返せる。
+   - **I6 C6 では、復旧キットを別の HTTPS オリジンで出す。** キットの経路は PC の `127.0.0.1:8091` の静的配信を向ける。
+   - **二つの URL は先に決める**。両アプリのビルドとサーバの設定に入れるために、手順 2 のトンネルを先に張ってから手順 1 に戻る。
+     旧保存からの更新を試す間は、同じ二つの URL を保つ。複数日にわたる試験では固定 URL の経路を使う。
    - **Rime 本体の API が外から見える**（使い捨ての確認用ではない）。下の「公開される範囲」を読むこと。
 2. **本物の Apple の Push サービスを使うこと**。rime-server が `web.push.apple.com` に実際に送る（これがこの試験の
    本題）。PC では実際の Push サービスへ送っていない（下の「PC で確かめた範囲」）。
@@ -35,6 +35,7 @@
 ### 公開される範囲
 
 トンネルを開いている間、インターネットから `https://<host>/` の WebApp、`/v1/*` の API、`/relay` が見える。
+I6 C6 の二つ目のトンネルはキットの静的なビルドを配信する。キットの API 呼出しは WebApp 側の HTTPS オリジンに届く。
 
 - 登録は**招待制**（`REGISTRATION` の既定が `invite`）。招待コードは 24 時間有効で 1 回しか使えない。コードを知らない人は
   アカウントを作れない。`REGISTRATION=open` にしないこと。
@@ -93,23 +94,25 @@ wasm-pack build crates/rime-wasm --target web --release --locked    # WebApp が
 cargo build -p rime-server --locked                                 # 速度を見るなら --release（未確認）
 ```
 
-トンネルの URL（オリジン）を決めて、環境変数に入れる。**自分の URL に置き換える**（`<` `>` を残すとシェルの構文エラーになる）。
-末尾に `/` を付けない。https だけ:
+手順 2 で確保した二つの HTTPS オリジンを設定する。例は試験担当者の URL に置き換え、末尾の `/` やパスは付けない。
 
 ```sh
-export RIME_ORIGIN=https://rime-test.example.invalid     # 例（実在しない名前）。自分のトンネルの URL に置き換える
-case $RIME_ORIGIN in https://*/*|https://) echo "NG: 末尾の / やパスを付けない" ;; https://?*) echo OK ;; *) echo "NG: https で始める" ;; esac
+export RIME_ORIGIN=https://rime-web.example.invalid
+export RIME_KIT_ORIGIN=https://rime-kit.example.invalid
+export PUBLIC_RIME_WEB_ORIGIN="$RIME_ORIGIN"
+export PUBLIC_RIME_KIT_ORIGIN="$RIME_KIT_ORIGIN"
 ```
 
-WebApp をビルドする（このオリジンが WebApp に埋め込まれる。後から変えたらビルドし直す）。**C6 の再テストは shared**
-（`VITE_RIME_JOB_PROTOCOL=2`。サーバ側は下の `RIME_JOB_PROTOCOL=shared` と組にする。どちらかだけ変えない）:
+WebApp とキットを同じ revision・同じ二つのオリジンでビルドする。**I6 C6 は shared**（`VITE_RIME_JOB_PROTOCOL=2` と
+`RIME_JOB_PROTOCOL=shared` の組）。オリジンを変えたら両方をビルドし直す。
 
 ```sh
-VITE_RIME_JOB_PROTOCOL=2 PUBLIC_RIME_WEB_ORIGIN=$RIME_ORIGIN pnpm --filter @rime/web build   # apps/web/build ができる
+VITE_RIME_JOB_PROTOCOL=2 pnpm --filter @rime/web build
+VITE_RIME_JOB_PROTOCOL=2 pnpm --filter @rime/kit build
 ```
 
-観測を有効にする場合は、このコマンドの代わりに下の「観測の設定（C6 再テスト）」のビルドを使う（同じ出力先。両方は実行しない）。
-shared を使わない基本の試験（手順 4〜9 だけ）なら、`VITE_RIME_JOB_PROTOCOL=2` と、下の `RIME_JOB_PROTOCOL` の行を外す。
+Web の観測を有効にする場合は、WebApp にだけ下の「観測の設定（C6 再テスト）」のビルドを使う。キットは上のコマンドでビルドする。
+API 1 の基本の試験（手順 4〜9）を行う場合は、両ビルドを `VITE_RIME_JOB_PROTOCOL=1`、サーバを `RIME_JOB_PROTOCOL=legacy` にそろえる。
 
 サーバの設定。**試行ごとに新しい専用のディレクトリを作る**（既存の試験データのマスター鍵を上書きしない。データは
 使い捨ての場所に。`/tmp` は小さいので使わない）。環境変数は `env.sh` に書き出して、あとで同じ設定を読み直せるようにする:
@@ -123,6 +126,9 @@ export RIME_MASTER_KEY_FILE='$T/master.key'
 export RIME_VAPID_PRIVATE_KEY_FILE='$T/vapid.key'
 export RIME_ORIGIN='$RIME_ORIGIN'
 export RIME_PUBLIC_ORIGIN='$RIME_ORIGIN'
+export RIME_KIT_ORIGIN='$RIME_KIT_ORIGIN'
+export PUBLIC_RIME_WEB_ORIGIN='$RIME_ORIGIN'
+export PUBLIC_RIME_KIT_ORIGIN='$RIME_KIT_ORIGIN'
 export RIME_RELAY_URL='wss://${RIME_ORIGIN#https://}/relay'
 export RIME_JOB_PROTOCOL='shared'
 EOF
@@ -144,8 +150,8 @@ export T=$HOME/rime-iphone-test.XXXXXX     # 自分のディレクトリ名に�
 . "$T/env.sh" && echo "$RIME_ORIGIN"          # 手順 3 の curl が使う。URL が表示されること
 ```
 
-`RIME_JOB_PROTOCOL=shared` は、サーバと管理コマンド（`invite create` など）に同じ値を渡す。試行ごとに新しい `$T` を作るので、
-legacy のデータとの切り替えは起きない（既存のデータでの切り替えは別の作業）。
+`RIME_JOB_PROTOCOL=shared` は、サーバと管理コマンド（`invite create` など）に同じ値を渡す。I6 C6 の旧保存の試行では、下の
+「I6 C6 の配信と復旧」の手順に従って同じ試験ストアを使う。
 
 招待コードは新しく作る場合だけ `invite create`（サーバを止めた状態で。データディレクトリの排他ロック）。使い切った・期限が切れた
 コードは無効。`RIME_PUBLIC_ORIGIN` は https でなければサーバが起動しない（確認済み。`http://127.0.0.1` では拒否される）。
@@ -195,7 +201,8 @@ chmod 600 .env.observability .env.alloy
 
 ```sh
 ( set -a; . ./.env.web-observability; set +a
-  VITE_RIME_JOB_PROTOCOL=2 PUBLIC_RIME_WEB_ORIGIN=$RIME_ORIGIN pnpm --filter @rime/web build )
+  VITE_RIME_JOB_PROTOCOL=2 PUBLIC_RIME_WEB_ORIGIN="$RIME_ORIGIN" PUBLIC_RIME_KIT_ORIGIN="$RIME_KIT_ORIGIN" \
+    pnpm --filter @rime/web build )
 printf '{"enabled":true,"environment":"iphone"}' > apps/web/build/rime-obs.json
 ls apps/web/build/rime-obs-files.json    # 観測つきのビルドだけにある
 ```
@@ -207,7 +214,7 @@ TU（legacy。後述）では、Web の観測は使わない（上の shared 固
 サーバの起動と Alloy は手順 2。ログの取り込みのために、サーバの標準出力は `$T/server-observability.jsonl` に書く。
 `.env.observability` と `.env.alloy` が無い（サーバの観測も使わない）場合は、手順 2 の「観測なし」のサーバの起動を使う。
 
-### 2. 起動（PC。ターミナル 3 つ。観測を使うなら 4 つ）
+### 2. 起動（PC）
 
 ターミナル 1: rime-server（`. "$T/env.sh"` を読んだシェルで）。**観測なし**（基本の試験）:
 
@@ -243,7 +250,7 @@ target/debug/rime-server              # "rime-server listening addr=127.0.0.1:80
 node packages/crypto-interop/tools/rime-origin.ts          # http://127.0.0.1:8090（--listen / --upstream / --root で変えられる）
 ```
 
-ターミナル 3: トンネル。**手順 1 で決めた URL に合う方**を、`127.0.0.1:8090` に向ける:
+ターミナル 3: WebApp・API・Relay の HTTPS トンネルを `127.0.0.1:8090` に向ける:
 
 ```sh
 tailscale funnel --bg 8090                       # Tailscale Funnel（初回は管理画面で HTTPS と Funnel を有効にする）
@@ -251,7 +258,20 @@ tailscale funnel --bg 8090                       # Tailscale Funnel（初回は�
 cloudflared tunnel --url http://127.0.0.1:8090   # cloudflared（出た URL が RIME_ORIGIN。先にこれを張ってから手順 1 に戻る）
 ```
 
-ターミナル 4（観測あり。Alloy。リポジトリ外のツールで、この文書は Alloy の起動を確かめていない）: **リポジトリのルートで**、
+I6 C6 のキットは、別のターミナルで二つ目のトンネルを始める。出た HTTPS オリジンを手順 1 の `RIME_KIT_ORIGIN` に使う。
+固定 URL を使う場合も、WebApp とキットには異なる HTTPS オリジンを割り当てる。
+
+```sh
+cloudflared tunnel --url http://127.0.0.1:8091
+```
+
+手順 1 でビルドした後、さらに別のターミナルでキットを静的配信する。配信対象は `apps/kit/build`。
+
+```sh
+python3 -m http.server 8091 --bind 127.0.0.1 --directory apps/kit/build
+```
+
+観測を使う場合の別ターミナル（Alloy。リポジトリ外のツールで、この文書は Alloy の起動を確かめていない）: **リポジトリのルートで**、
 先に `$T` を設定する（新しいシェルには手順 1 の値が伝わらない。空のままだと `/alloy.alloy` を作ろうとする）。Alloy の設定は
 [server-observability.md](server-observability.md) の `alloy` のコードブロックを、ログのパスだけ置き換えて使う。Alloy が
 `127.0.0.1:9090` をスクレイプし、`$T/server-observability.jsonl` を読んで Mimir と Loki に送る:
@@ -294,6 +314,16 @@ curl -s $RIME_ORIGIN/rime-obs.json                                 # {"enabled":
 `connect` が必ず時間切れになる）。Tailscale Funnel と cloudflared が `/relay` の WebSocket を通すかは**未確認**（実際に
 トンネルを張って確かめていない）。
 
+I6 C6 ではキットの HTTPS 配信と、キットのオリジンから WebApp 側の API を使えることも確かめる。下の二つが終了コード 0 になることを確認する。
+
+```sh
+curl -fsS -o /dev/null "$RIME_KIT_ORIGIN/"
+curl -fsS -o /dev/null -D - -X OPTIONS "$RIME_ORIGIN/v1/server" \
+  -H "Origin: $RIME_KIT_ORIGIN" -H 'Access-Control-Request-Method: GET' \
+  -H 'Access-Control-Request-Headers: x-rime-protocol' |
+  tr -d '\r' | grep -qixF "Access-Control-Allow-Origin: $RIME_KIT_ORIGIN"
+```
+
 ### 4. iPhone: 追加・登録・通知
 
 1. iPhone（iOS / iPadOS 18.5 以降。対象より古い版では「この iOS では使えません」の案内が出る）の **Safari** で `$RIME_ORIGIN/` を開く（証明書が信頼されること。警告が出たら止める）。
@@ -303,10 +333,37 @@ curl -s $RIME_ORIGIN/rime-obs.json                                 # {"enabled":
 2. 共有ボタン →「ホーム画面に追加」。**ホーム画面のアイコンから**開き直す（Safari のタブのままだと Push は使えない）。
 3. 登録: ホームの「はじめて使う」から **アカウントの登録**。**「新しい鍵を作る」**、端末の名前（例 `iphone`）、
    招待コードを入れて「登録する」。
-4. 「復旧キットを作って」の案内が出たら、この試験では**「あとで」**でよい（使い捨てのアカウント）。キットを作る場合は、「端末」のページの「キットのページを開く」（別オリジン）で「最初のキットを作る・作り直す」→ 出たコードを、「端末」のページの「端末を追加する」に貼り、種類を「復旧キット」にして追加する（P10b。**この手順では実行していない**）。保存データの保護
+4. 「復旧キットを作って」の案内が出たら、署名だけの試験では「あとで」でよい。I6 C6 では下の「I6 C6 の配信と復旧」に従ってキットを作る。保存データの保護
    （persist）の警告が出ても、そのまま続ける。ただし出た内容は記録する（IndexedDB が消える条件に関わる）。
 5. ホームの「通知」の**「通知を有効にする」**を押し、iOS の許可を求められたら許可する（ボタンを押した直後でないと
    許可を求められない）。「通知は有効です」に変われば購読の登録まで済んでいる。
+
+### I6 C6 の配信と復旧
+
+[I6 C6 の製品確認](ios-probe.md#i6-c6-の製品確認オーナー) の 1 と 4 に対応する。試験用の iPhone、もう一台の現役端末と PC の
+依頼元を用意し、WebApp 側とキット側の HTTPS オリジンを更新前からそろえる。
+
+1. **旧版の準備。** 試験対象の旧 WebApp・SW・キットと legacy サーバを同じ二つのオリジンで配信する。新しく旧保存を用意する
+   場合は手順 1 の API 1 の設定を使う。旧版の配布物を使うときは、その revision のビルド手順で同じオリジンを設定し、
+   `/v1/server` が API 1 を返すことを確かめる。既に用意した旧保存を使う場合は、旧 PWA、旧 `$T`、接続済みの PC の依頼元
+   とキットのファイルを保つ。quick tunnel を使う場合は二つとも更新が終わるまで起動したままにする。
+2. **旧ファイルを保存。** iPhone の Safari でキットを開き、「最初のキットを作る・作り直す」を選ぶ。登録済みの WebApp の
+   「端末を追加する」で種類を「復旧キット」にして招待コードを貼る。キット側の「ファイルの作成へ進む」から iPhone の
+   「ファイル」に保存し、「保存したファイル」から同じファイルを選ぶ。WebApp の「端末」のページを開いて権限ログの公開を
+   待ち、「新しいキットを確認しました。」を確認する。PC の依頼元は手順 5〜6 で署名を検証する。
+3. **API 2 に更新。** 入口を閉じて旧ジョブを排出する。試験環境での停止と期限の扱いは [I6 の切替手順](i6-shared-switch.md#1-切替の順序と利用者の再開)
+   の 2 に従う。同じ `$T` とマスター鍵・VAPID 鍵を使い、設定の `RIME_JOB_PROTOCOL` を `shared` に更新する。手順 1 の API 2 の
+   コマンドでサーバ・WASM・WebApp・キットを更新し、二つの配信を同じオリジンで再開する。手順 3 を通し、旧 PWA のアイコンを
+   残したまま開き直す。現に動く SW の版の確認には TU の 4〜5 を使う。元の端末の A/B と PC の既存 C を照合し、C からの署名を
+   検証する。更新したキットのページで旧ファイルを選び、「キットを確認しました。」を確認する。ここでは開封まで行う。
+4. **失効・復旧・置換。** 通知を購読していない別端末から対象の iPhone を失効させ、PC から次の署名を送り、拒否か時間切れを
+   記録する。この試行で通知を受ける署名端末は事前に対象の iPhone だけにしておく。端末登録が
+   入っていない復旧先のブラウザでキットのオリジンを開き、「復旧キットのファイル」で元ファイルを選び「復旧を開始」を押す。
+   WebApp 側に開いた復旧画面とキット側の完了を確認する。復旧先の「端末」で元キットの失効と復旧先が有効なことを確認する。
+   同じブラウザの WebApp で通知を購読できる場合は、同じ C を使い A の署名を検証する。Safari とホーム画面アプリで別の端末が
+   表示される場合は記録し、復旧した端末での署名を確認できなければその判定を未観測とする。復旧先と同じブラウザでキットの
+   オリジンを開き、「復旧済みのブラウザで新しいキットを作成」から置換を始める。iPhone の「ファイル」に保存して読み戻し、
+   キット側の確認完了と WebApp の端末一覧に出る新しい世代を記録する。
 
 ### 5. 接続（ロックしていない状態）: bunker URI と初回の承認
 
@@ -824,7 +881,7 @@ Unix ソケットのパスが長すぎる環境では `TMPDIR=/tmp` で実行す
 
 使い捨ての鍵、サーバーデータ、Chromium プロファイルは実行後に消える。
 
-C6 の目的は BUG-1 と承認待ちなので、手順 6〜7（署名の基準値とロック中の署名）は、必要なら T4〜T5 のあとに条件 A・D だけ行えばよい。
+BUG-1 と承認待ちの再テストだけを行う場合は、T4〜T5 のあとに条件 A・D を補う。I6 C6 のロック中の署名は手順 7 の条件 A・B を行う。
 
 ### 6. ベースライン: ロックしていない署名
 
@@ -959,8 +1016,8 @@ Push が届かなかったとは限らない。
 2. PC のクライアント鍵: `packages/crypto-interop/.probe/`（`nip46-client.json` にクライアント秘密鍵が入る）を消す。`.probe/` は
    `.gitignore` 済みだが、無視されたファイルも `git stash -u` や作業ツリーのコピー・バックアップには含まれる。失効させる前の
    状態を stash・バックアップ・共有フォルダに残さず、残してしまったら接続の失効を先に済ませる。再試験では新しい鍵を作る。
-3. PC: サーバ・プロキシ・トンネル・Alloy を止める（Ctrl-C。Funnel は `tailscale funnel --https=443 off`）。トンネルが止まり、URL が
-   使えなくなったことを `curl -sI $RIME_ORIGIN/ | head -1` で確かめる。`$T`（`master.key`・`vapid.key`・データ・`env.sh`・
+3. PC: サーバ・プロキシ・キットの配信・二つのトンネル・Alloy を止める（Ctrl-C。Funnel は `tailscale funnel --https=443 off`）。
+   両方の公開 URL が使えなくなったことを確かめる。`$T`（`master.key`・`vapid.key`・データ・`env.sh`・
    `server-observability.jsonl`・`alloy.alloy`）を消す。
 4. **観測の設定**（C6）: リポジトリ直下の `.env.web-observability`・`.env.observability`・`.env.alloy` を消す（DSN とトークンの置き場）。
    DSN が埋め込まれた `apps/web/build/` も消す（`rime-obs.json` だけ消すと、再ビルドなしで送信を止められるが、**効くのは SW が起動し直したとき

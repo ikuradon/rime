@@ -1,0 +1,258 @@
+/* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP and SQLite values. */
+/* oxlint-disable import/max-dependencies -- Loopback server, TLS and durable observation share one fixture. */
+import { execFileSync, spawn } from "node:child_process";
+import { createECDH, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer as httpsServer } from "node:https";
+import { connect } from "node:net";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import { createServer as tlsServer, getCACertificates, setDefaultCACertificates } from "node:tls";
+import { serveRimeOrigin } from "../../../packages/crypto-interop/tools/rime-origin.ts";
+
+const host = "127.0.0.1";
+const base = Number(process.env["RIME_I6_C3_PORT_BASE"]);
+export const webOrigin = `https://${host}:${base}`;
+export const kitOrigin = `http://${host}:${base + 1}`;
+export const relayUrl = `wss://${host}:${base}/relay`;
+const target = process.env["CARGO_TARGET_DIR"];
+const binary = join(target, "debug", "rime-server");
+
+function stop(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  const exited = once(child, "exit");
+  child.kill();
+  return exited;
+}
+
+async function pointBuild(root, link, mode) {
+  const suffix = mode === "legacy" ? "-legacy" : "";
+  await symlink(root + suffix, link + ".next");
+  await rename(link + ".next", link);
+}
+
+async function listen(server, port = 0) {
+  server.listen(port, host);
+  await once(server, "listening");
+  return server.address().port;
+}
+
+function upstreamPort(child) {
+  return new Promise((resolve, reject) => {
+    child.once("error", () => reject(new Error("Could not start rime-server")));
+    child.once("exit", (code) => reject(new Error(`rime-server exited with code ${code}`)));
+    const lines = createInterface({ input: child.stdout });
+    lines.on("line", (line) => {
+      const match = /addr=127\.0\.0\.1:(\d+)/u.exec(line);
+      if (match?.[1]) resolve(Number(match[1]));
+    });
+  });
+}
+
+function tunnel(credentials, upstream, sockets) {
+  const server = tlsServer(credentials, (client) => {
+    const backend = connect(upstream, host);
+    client.pipe(backend).pipe(client);
+    client.on("error", () => backend.destroy());
+    backend.on("error", () => client.destroy());
+    client.on("close", () => backend.destroy());
+    backend.on("close", () => client.destroy());
+  });
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  return server;
+}
+
+function pushAddress(port) {
+  const key = createECDH("prime256v1").generateKeys();
+  return {
+    endpoint: `https://${host}:${port}/${randomBytes(16).toString("hex")}`,
+    keys: { p256dh: key.toString("base64url"), auth: randomBytes(16).toString("base64url") },
+  };
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function -- Fixture initialization and its cleanup own the same resources.
+export async function startServer(protocol = "shared") {
+  const directory = await mkdtemp(join(target, "i6-c3", "case-"));
+  const trusted = getCACertificates("default");
+  const listeners = [];
+  const sockets = new Set();
+  let child;
+  let db;
+  async function close() {
+    const exited = stop(child);
+    db?.close();
+    for (const socket of sockets) socket.destroy();
+    await Promise.all(
+      listeners.map(
+        (server) =>
+          new Promise((done) => {
+            server.close(() => done());
+            server.closeAllConnections?.();
+          }),
+      ),
+    );
+    await exited;
+    setDefaultCACertificates(trusted);
+    await rm(directory, { recursive: true, force: true });
+  }
+
+  function keep(server) {
+    listeners.push(server);
+    return server;
+  }
+
+  try {
+    const web = join(directory, "web");
+    const kitRoot = join(directory, "kit");
+    const serveBuilds = (mode) =>
+      Promise.all([
+        pointBuild(process.env["RIME_WEB_BUILD_DIR"], web, mode),
+        pointBuild(process.env["RIME_KIT_BUILD_DIR"], kitRoot, mode),
+      ]);
+    await serveBuilds(protocol);
+    const tls = process.env["RIME_C3_TLS"];
+    const [cert, tlsKey] = await Promise.all([
+      readFile(join(tls, "cert.pem")),
+      readFile(join(tls, "key.pem")),
+    ]);
+    setDefaultCACertificates([...trusted, cert.toString()]);
+    // Real server registration and encryption are exercised, but CDP controls exactly
+    // when a delivery wakes each SW. No commercial Push service is contacted.
+    const push = keep(
+      httpsServer({ cert, key: tlsKey }, (request, response) => {
+        request.resume();
+        request.once("end", () => response.writeHead(201).end());
+      }),
+    );
+    const pushPort = await listen(push);
+    const master = join(directory, "master.key");
+    await writeFile(master, randomBytes(32), { mode: 0o600 });
+    const env = {
+      RIME_ADDR: `${host}:0`,
+      RIME_MASTER_KEY_FILE: master,
+      RIME_DATA_DIR: directory,
+      RIME_PUBLIC_ORIGIN: webOrigin,
+      RIME_KIT_ORIGIN: kitOrigin,
+      RIME_RELAY_URL: relayUrl,
+      RIME_JOB_PROTOCOL: protocol,
+      RIME_PUSH_DEV_LOOPBACK_CA_FILE: join(tls, "cert.der"),
+      RIME_VAPID_PRIVATE_KEY_FILE: join(directory, "vapid.key"),
+      REGISTRATION: "open",
+      RUST_LOG: "rime_server=info",
+      NO_COLOR: "1",
+    };
+    env.RIME_VAPID_PUBLIC_KEY = execFileSync(binary, ["vapid", "generate"], {
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    child = spawn(binary, [], { env, stdio: ["ignore", "pipe", "ignore"] });
+    const port = await upstreamPort(child);
+    const upstream = `${host}:${port}`;
+    let stopAfterClaim = false;
+    let held = false;
+    let revokedChecks = 0;
+    const proxy = keep(
+      serveRimeOrigin(
+        { listen: `${host}:${base + 2}`, upstream, root: web },
+        {
+          hold(method, path) {
+            if (!stopAfterClaim || method !== "POST" || !path.endsWith("/steps")) return false;
+            held = true;
+            return true;
+          },
+          response(method, path, status) {
+            if (
+              [401, 403].includes(status) &&
+              (path.startsWith("/v1/jobs/") || path.startsWith("/v1/devices"))
+            )
+              revokedChecks += 1;
+          },
+        },
+      ),
+    );
+    await once(proxy, "listening");
+    await listen(keep(tunnel({ cert, key: tlsKey }, base + 2, sockets)), base);
+    const kit = keep(
+      serveRimeOrigin({
+        listen: `${host}:${base + 1}`,
+        upstream,
+        root: kitRoot,
+      }),
+    );
+    await once(kit, "listening");
+    db = new DatabaseSync(join(directory, "main.db"), { readOnly: true });
+    const local = new DatabaseSync(join(directory, "local.db"), { readOnly: true });
+    const latest = db.prepare(
+      `SELECT lower(hex(id)) AS job, lower(hex(account_id)) AS account, deadline, state, fence,
+              lower(hex(device_key)) AS owner, lease_expires_at AS expires,
+              lower(hex(response_id)) AS response, user_signature IS NOT NULL AS signed
+       FROM jobs WHERE client_key = unhex(?) AND outbound_device IS NULL ORDER BY rowid DESC LIMIT 1`,
+    );
+    return {
+      close: async () => {
+        local.close();
+        await close();
+      },
+      async restart(mode) {
+        await stop(child);
+        child = spawn(binary, [], {
+          env: { ...env, RIME_ADDR: upstream, RIME_JOB_PROTOCOL: mode },
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        await upstreamPort(child);
+      },
+      serveBuilds,
+      state: () => [
+        ...db
+          .prepare(`SELECT
+          (SELECT count(*) FROM jobs) AS jobs,
+          (SELECT count(*) FROM jobs WHERE lease_id IS NOT NULL) AS leases,
+          (SELECT count(*) FROM job_client_sessions) AS sessions,
+          (SELECT count(*) FROM sync_entries) AS head,
+          (SELECT count(*) FROM sync_epochs) AS epochs,
+          (SELECT count(*) FROM shared_job_accounts) AS markers`)
+          .all(),
+        ...local
+          .prepare(`SELECT
+          (SELECT count(*) FROM shared_job_accounts) AS markers,
+          (SELECT count(*) FROM job_binding_intents) AS bindings,
+          (SELECT count(*) FROM shared_log_intents) AS intents`)
+          .all(),
+      ],
+      kitPath: (name) => join(directory, name),
+      pushAddress: () => pushAddress(pushPort),
+      keys: () =>
+        db
+          .prepare(
+            "SELECT purpose, lower(hex(public_key)) AS key FROM account_keys ORDER BY purpose",
+          )
+          .all(),
+      membership: () =>
+        db
+          .prepare(
+            `SELECT name, state, kit_generation AS kit, lower(hex(device_key)) AS key
+         FROM devices ORDER BY rowid`,
+          )
+          .all(),
+      latest: (client) => latest.get(client),
+      subscribed: (key) =>
+        db
+          .prepare("SELECT count(*) AS n FROM push_subscriptions WHERE device_key = unhex(?)")
+          .get(key).n === 1,
+      hold: (on) => {
+        stopAfterClaim = on;
+      },
+      held: () => held,
+      revokedChecks: () => revokedChecks,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}

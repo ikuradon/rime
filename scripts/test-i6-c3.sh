@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+base="${RIME_I6_C3_PORT_BASE:-4510}"
+if [[ ! "$base" =~ ^[1-9][0-9]{3,4}$ ]] || ((base < 1024 || base > 65533)); then
+  echo 'RIME_I6_C3_PORT_BASE must be an integer from 1024 to 65533' >&2
+  exit 2
+fi
+export RIME_I6_C3_PORT_BASE="$base"
+export PUBLIC_RIME_WEB_ORIGIN="https://127.0.0.1:$base"
+export PUBLIC_RIME_KIT_ORIGIN="http://127.0.0.1:$((base + 1))"
+export RIME_WEB_BUILD_DIR="$PWD/target/i6-c3/web"
+export RIME_KIT_BUILD_DIR="$PWD/target/i6-c3/kit"
+export CARGO_TARGET_DIR="$PWD/target"
+unset VITE_RIME_UI_HARNESS VITE_RIME_LEAVE_CONFIRM VITE_RIME_NOTIFICATION_PROBE
+
+umask 077
+rm -rf target/i6-c3/diagnostics
+mkdir -p target/i6-c3/diagnostics
+echo 'Preparing the C3 products' > target/i6-c3/diagnostics/stages.log
+echo 'Preparing the C3 products'
+cargo build -p rime-server --locked
+just build-wasm
+build_products() {
+  export VITE_RIME_JOB_PROTOCOL="$1"
+  export RIME_WEB_BUILD_DIR="$2"
+  export RIME_KIT_BUILD_DIR="$3"
+  pnpm --filter @rime/web exec vp build
+  node apps/web/scripts/check-ui-harness.mjs
+  pnpm --filter @rime/kit exec vp build
+  node apps/web/scripts/check-client-metadata-gate.mjs "$RIME_WEB_BUILD_DIR" "$RIME_KIT_BUILD_DIR"
+}
+build_products 1 "$RIME_WEB_BUILD_DIR-legacy" "$RIME_KIT_BUILD_DIR-legacy"
+build_products 2 "$PWD/target/i6-c3/web" "$PWD/target/i6-c3/kit"
+
+RIME_C3_TLS="$(mktemp -d "$PWD/target/i6-c3/tls.XXXXXX")"
+export RIME_C3_TLS
+trap 'rm -rf -- "$RIME_C3_TLS"' EXIT
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=Rime-C3 \
+  -addext subjectAltName=IP:127.0.0.1 -keyout "$RIME_C3_TLS/key.pem" \
+  -out "$RIME_C3_TLS/cert.pem" >/dev/null 2>&1
+openssl x509 -in "$RIME_C3_TLS/cert.pem" -outform DER -out "$RIME_C3_TLS/cert.der"
+RIME_C3_SPKI="$(openssl x509 -in "$RIME_C3_TLS/cert.pem" -pubkey -noout |
+  openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A)"
+export RIME_C3_SPKI
+
+echo 'Starting the C3 browser tests (300 second budget)'
+echo 'Starting the C3 browser tests' >> target/i6-c3/diagnostics/stages.log
+status=0
+time pnpm --filter @rime/web exec playwright test --config playwright.i6-c3.config.mjs || status=$?
+if ((status != 0)); then
+  node scripts/c3-trace.mjs
+fi
+exit "$status"

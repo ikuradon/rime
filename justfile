@@ -60,6 +60,10 @@ test-web-wasm:
 test-web-ui:
   pnpm --filter @rime/web test:ui
 
+# C3 uses the explicit API 2 product builds and two independent browser runs.
+test-i6-c3:
+  bash scripts/test-i6-c3.sh
+
 # Legacy C2 and shared I3a need the built server, Rust client and wasm package.
 test-signer-e2e:
   RIME_REQUIRE_E2E=1 pnpm --filter @rime/crypto-interop test test/signer-e2e.test.ts test/shared-worker-e2e.test.ts test/outbound-shared-e2e.test.ts test/shared-client-metadata-e2e.test.ts --testTimeout=45000 --reporter=verbose
