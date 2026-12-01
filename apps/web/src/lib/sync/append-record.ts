@@ -1,3 +1,4 @@
+import { currentSyncRules, isSyncRulesInSeries } from "@rime/api-types";
 import { RequestError, requireRequest } from "./failure.ts";
 import { applyRecord, recordTags, type State } from "./state.ts";
 import type { VerifiedEntry } from "./store.ts";
@@ -102,4 +103,3 @@ export function validateFold(
     throw error;
   }
 }
-import { currentSyncRules, isSyncRulesInSeries } from "@rime/api-types";
