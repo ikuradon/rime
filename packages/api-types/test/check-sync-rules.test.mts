@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { checkRulesChange } from "./check-sync-rules.mts";
 
-const manifestFile = "packages/api-types/sync-rules.json";
+const manifestFile = "packages/api-types/src/sync-rules-manifest.ts";
 const reader = "apps/web/src/lib/sync/append-record.ts";
 const fold = "apps/web/src/lib/sync/fold.ts";
 const dependency = "apps/web/src/lib/sync/fold-check.ts";
@@ -23,7 +23,7 @@ const next = {
 
 function snapshot(rules: (typeof original)[], files: Record<string, string> = {}) {
   const source: Record<string, string> = {
-    [manifestFile]: JSON.stringify({ rules }),
+    [manifestFile]: `export const syncRulesManifest = String.raw\`${JSON.stringify({ rules })}\`;`,
     [reader]: "import './fold.ts';",
     [fold]: "export * from './fold-check.ts';",
     [dependency]: "export const accepts = () => true;",

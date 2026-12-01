@@ -1,4 +1,4 @@
-{
+export const syncRulesManifest = String.raw`{
   "rules": [
     {
       "api_protocol": 2,
@@ -16,3 +16,4 @@
     }
   ]
 }
+`;

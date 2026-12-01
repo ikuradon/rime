@@ -26,10 +26,13 @@ struct Manifest {
   reason = "CI verifies the embedded release manifest"
 )]
 static MANIFEST: LazyLock<Manifest> = LazyLock::new(|| {
-  serde_json::from_str(include_str!(
-    "../../../../packages/api-types/sync-rules.json"
-  ))
-  .expect("checked sync rules manifest")
+  let source = include_str!("../../../../packages/api-types/src/sync-rules-manifest.ts");
+  let json = source
+    .trim()
+    .strip_prefix("export const syncRulesManifest = String.raw`")
+    .and_then(|body| body.strip_suffix("`;"))
+    .expect("checked sync rules manifest envelope");
+  serde_json::from_str(json).expect("checked sync rules manifest")
 });
 
 /// The current release's rule.

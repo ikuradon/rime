@@ -4,7 +4,7 @@ import { dirname, join } from "node:path/posix";
 import { pathToFileURL } from "node:url";
 import ts from "typescript";
 
-const manifestPath = "packages/api-types/sync-rules.json";
+const manifestPath = "packages/api-types/src/sync-rules-manifest.ts";
 const roots = [
   "apps/web/src/lib/sync/append-record.ts",
   "apps/web/src/lib/sync/checkpoint.ts",
@@ -25,7 +25,10 @@ function object(value: unknown): value is Record<string, unknown> {
 
 function manifest(text: string | undefined) {
   if (text === undefined) throw new Error("Missing sync rules manifest");
-  const parsed: unknown = JSON.parse(text);
+  const envelope = /^export const syncRulesManifest = String\.raw`([^$`]*)`;$/u.exec(text.trim());
+  const json = envelope?.[1];
+  if (json === undefined) throw new Error("Invalid sync rules manifest envelope");
+  const parsed: unknown = JSON.parse(json);
   const raw: unknown = object(parsed) ? parsed["rules"] : null;
   if (!Array.isArray(raw) || raw.length === 0) throw new Error("Missing sync rules history");
   const ids = new Set<string>();

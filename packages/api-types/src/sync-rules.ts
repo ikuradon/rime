@@ -1,4 +1,4 @@
-import manifest from "../sync-rules.json";
+import { syncRulesManifest } from "./sync-rules-manifest.ts";
 
 export interface SyncRules {
   readonly api_protocol: number;
@@ -6,6 +6,8 @@ export interface SyncRules {
   readonly series: number;
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-assignment -- the embedded manifest is checked in CI
+const manifest: { rules: SyncRules[] } = JSON.parse(syncRulesManifest);
 const rules: readonly SyncRules[] = manifest.rules.map(({ api_protocol, rules_id, series }) =>
   Object.freeze({ api_protocol, rules_id, series }),
 );

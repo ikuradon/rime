@@ -1,11 +1,15 @@
 import { assert, expect, test } from "vite-plus/test";
-import manifest from "../sync-rules.json";
+import { syncRulesManifest } from "../src/sync-rules-manifest.ts";
 import {
   currentSyncRules,
   inSyncRulesSeries,
   isSyncRulesInSeries,
   knownSyncRules,
+  type SyncRules,
 } from "../src/sync-rules.ts";
+
+// oxlint-disable-next-line typescript/no-unsafe-assignment -- the embedded manifest is checked in CI
+const manifest: { rules: SyncRules[] } = JSON.parse(syncRulesManifest);
 
 test("the published rules admit older marks through the current series", () => {
   const [old] = manifest.rules;
