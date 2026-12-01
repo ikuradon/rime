@@ -22,6 +22,7 @@ import type { Runtime } from "./runtime.ts";
 import {
   SAS_CHECKS,
   SAS_FLOW_BASELINE,
+  type FlowNumbers,
   type FlowObserved,
   type FlowPoint,
 } from "./sas-baseline-values.ts";
@@ -433,7 +434,7 @@ function close(owner: Account): void {
   owner.rt.db.close();
 }
 
-function expectBaseline(point: FlowPoint, actual: FlowObserved): void {
+function expectBaseline(point: FlowPoint, actual: FlowObserved | FlowNumbers): void {
   if (process.env["RIME_SAS_BASELINE_PRINT"] === "1")
     // oxlint-disable-next-line eslint/no-console -- measuring the baseline
     console.log(`BASELINE ${point} ${JSON.stringify(actual)}`);
@@ -600,7 +601,9 @@ test.skipIf(!available)(
       await d1.match();
       expect(d1.phase()).toBe("waiting-mac");
       d1.cancel();
-      expectBaseline("N5", await tally(owner, net, d1));
+      // N5 は数だけを比べる（4.1）。終わり方（文に当たる）は S5b の新しい経路の試験で見る。
+      const { outcome: _text, ...numbersOnly } = await tally(owner, net, d1);
+      expectBaseline("N5", numbersOnly);
     } finally {
       await d2.close();
       close(owner);
@@ -645,12 +648,19 @@ test.skipIf(!available).each([
         held = net.hold((entry) => entry.method === "GET" && entry.path === "/v1/devices");
       }
       await held.reached;
-      if (other !== undefined) await other.reached;
+      // V1: 片方の応答を保留した時点から観測する。main は二本目もすぐ発行する（`qr-offer.ts:150-153` の並行）ので
+      // 到達を待つが、到達は止める条件にしない（S5b で二本目を発行しなければ、上限の後にそのまま止める）。
+      if (other !== undefined) await Promise.race([other.reached, sleep(5000)]);
       expect(d1.phase()).toBe("verified");
+      // 止める時点の、登録の開始の発行（transport に来た数）と、実サーバへの転送の数を分けて残す。
+      const atStop = {
+        issued: net.sent.filter((entry) => isStart(entry)).length,
+        forwarded: net.sent.filter((entry) => isStart(entry) && entry.forwarded).length,
+      };
       d1.cancel();
       held.release();
       other?.release();
-      expectBaseline(point, await tally(owner, net, d1, peer));
+      expectBaseline(point, { ...(await tally(owner, net, d1, peer)), atStop });
     } finally {
       await d2.close();
       close(owner);
@@ -801,72 +811,91 @@ function attemptAddedReference(
 }
 
 test.skipIf(!available)(
-  "8.3-1 completed() matches the per-purpose check before finish, keeps the account mismatch error, and cannot be used after finish()",
+  "8.3-1 with the attempt signal alive, finish() alone makes the same job's completed() unusable; the account API still reads",
   async () => {
     const { owner, net } = await donor();
     const rt = await browser(server);
     const d2 = receiver(rt);
+    // 比べる試行は、ページの自動の確かめ（`d1Page` の poll）から分ける: `offerSas` を直接、止めない signal で呼ぶ。
+    const live = new AbortController();
+    let recipient: Awaited<ReturnType<typeof activated>>["account"] | undefined;
     try {
-      const d1 = d1Page(owner, await d2.code);
-      await Promise.all([d1.reached("comparing"), d2.ready]);
-      // ページの `completed()` の繰り返しを、最初の一覧の読み取りで止める（その間に、この試験が `completed()` を呼ぶ）。
-      const poll = net.hold((entry) => entry.method === "GET" && entry.path === "/v1/devices");
-      await d1.match();
+      const sid = await d2.code;
+      const comparing = Promise.withResolvers<void>();
+      const controls = Promise.withResolvers<SasControls>();
+      const ui: SasUi = {
+        onView(view) {
+          if (view.phase === "comparing") comparing.resolve();
+        },
+        onControls(value) {
+          controls.resolve(value);
+        },
+        sleep: (_ms, signal) => sleep(100, signal),
+      };
+      const offer = offerSas(owner, sid, NAME, ui, live.signal);
+      await Promise.all([comparing.promise, d2.ready]);
+      await (await controls.promise).confirm();
       await d2.confirm();
-      const recipient = required(await d2.join, "verified receiver").attempt;
-      poll.release();
-      const job = await d1.offered;
-      const paused = net.hold((entry) => entry.method === "GET" && entry.path === "/v1/devices");
-      await paused.reached;
-      const scope = { account: owner.accountId, peer: recipient.key.publicKey };
+      const [job, joining] = await Promise.all([offer, d2.join]);
+      const joined = required(joining, "verified receiver").attempt;
+      const scope = { account: owner.accountId, peer: joined.key.publicKey };
+      // 相手の端末がまだ有効でない間: どちらも「追加された」と言わない。
       const results: Record<string, unknown> = {};
-      let pairs = { user: "", signer: "" };
-      try {
-        // 相手の端末がまだ有効でない間: どちらも「追加された」と言わない。
-        results["beforeActive"] = {
-          completed: await settle(job.completed()),
-          reference: attemptAddedReference(await devices(owner.api), { ...scope, pairs }),
-        };
-        const active = await activated(rt, recipient);
-        pairs = {
-          user: active.account.identity.user.pairId,
-          signer: active.account.identity.signer.pairId,
-        };
-        active.account.key.free();
-        const list = await devices(owner.api);
-        results["afterActive"] = {
-          completed: await settle(job.completed()),
-          reference: attemptAddedReference(list, { ...scope, pairs }),
-          swapped: attemptAddedReference(list, {
-            ...scope,
-            pairs: { user: pairs.signer, signer: pairs.user },
-          }),
-          otherAccount: attemptAddedReference(list, { ...scope, account: "e".repeat(64), pairs }),
-        };
-        // 一覧のアカウントが試行のアカウントと違う: 今の `completed()` は `invalid_response` を投げる（残す）。
-        net.alterAccount(true);
-        results["mismatch"] = await settle(job.completed());
-        net.alterAccount(false);
-      } finally {
-        // ページを閉じる（文書を離れる）: ページの `finish()` がリースを終える。
-        d1.leave();
-        paused.release();
-        await d1.ended;
-        recipient.free();
-      }
-      // `finish()`（リースの終わり）の後は、`completed()` は使えない（書き手に結び付いた client が止まる）。
-      results["afterFinish"] = await settle(job.completed());
+      const beforeActive = {
+        completed: await settle(job.completed()),
+        reference: attemptAddedReference(await devices(owner.api), {
+          ...scope,
+          pairs: { user: "", signer: "" },
+        }),
+      };
+      results["beforeActive"] = beforeActive;
+      const active = await activated(rt, joined);
+      recipient = active.account;
+      const pairs = {
+        user: active.account.identity.user.pairId,
+        signer: active.account.identity.signer.pairId,
+      };
+      const list = await devices(owner.api);
+      results["afterActive"] = {
+        completed: await settle(job.completed()),
+        reference: attemptAddedReference(list, { ...scope, pairs }),
+        swapped: attemptAddedReference(list, {
+          ...scope,
+          pairs: { user: pairs.signer, signer: pairs.user },
+        }),
+        otherAccount: attemptAddedReference(list, { ...scope, account: "e".repeat(64), pairs }),
+      };
+      // 一覧のアカウントが試行のアカウントと違う: 今の `completed()` は `invalid_response` を投げる（残す）。
+      net.alterAccount(true);
+      results["mismatch"] = await settle(job.completed());
+      net.alterAccount(false);
+      // 同じ job で、`finish()` の前と後を比べる。試行の signal は止めない（`finish()` だけの効き目）。
+      const beforeFinish = await settle(job.completed());
+      const finished = await job.finish().then(
+        () => "resolved",
+        () => "rejected",
+      );
+      results["finish"] = {
+        signalAliveBefore: !live.signal.aborted,
+        beforeFinish,
+        finished,
+        signalAliveAfter: !live.signal.aborted,
+        // `finish()`（リースの終わり）の後は、同じ job の `completed()` は使えない（書き手に結び付いた client が止まる）。
+        afterFinish: await settle(job.completed()),
+      };
       // 閉じた後の読み直しの手段: 試行のアカウントの API（副作用の無い取得）は、リースの後も読める。
       results["accountApiAfterFinish"] = attemptAddedReference(await devices(owner.api), {
         ...scope,
         pairs,
       });
-      results["finishCalls"] = d1.calls().finishCalls;
       if (process.env["RIME_SAS_BASELINE_PRINT"] === "1")
         // oxlint-disable-next-line eslint/no-console -- measuring the baseline
         console.log(`BASELINE 8.3-1 ${JSON.stringify(results)}`);
       expect(results).toEqual(SAS_CHECKS["8.3-1"]);
     } finally {
+      // 後片付けの止めは、確かめの後。
+      live.abort();
+      recipient?.key.free();
       await d2.close();
       close(owner);
       rt.db.close();

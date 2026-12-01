@@ -25,12 +25,16 @@ import {
 } from "./real-entry.ts";
 import {
   SAS_PAGE_BASELINE,
+  type LandingObserved,
+  type NumbersObserved,
   type PageObserved,
   type PagePoint,
+  type SuccessObserved,
 } from "./devices-sas-regression-baseline.ts";
 import { confirmQuery, controlled } from "./support.ts";
 
 const TITLE = "端末を追加";
+const ADDED = "端末が追加されました。";
 const SID = "cd".repeat(16);
 const HOLD =
   "照合の途中は、このシートを閉じません。止めるときは、照合の画面の中止のボタンを押してください。";
@@ -85,27 +89,16 @@ async function advanceTo(page: Page, target: Point): Promise<void> {
   }
 }
 
-/** シートの中の文（alert・status）とボタン、ページの呼び出しの数、作り物の今の点。 */
-async function observe(page: Page): Promise<PageObserved> {
-  const sheet = addSheet(page);
-  const open = (await sheet.count()) > 0;
-  const texts = async (role: "alert" | "status") =>
-    open ? (await sheet.getByRole(role).allInnerTexts()).map((text) => text.trim()) : [];
+/** V2: ページの最初の `completed()`（作り物が応答を保つ）が始まった通知を待つ。時刻によらず 1 回で止める。 */
+async function checking(page: Page): Promise<void> {
+  await expect.poll(async () => (await sasLog(page)).completedCalls).toBe(1);
+}
+
+/** 数だけ（ページの呼び出しと作り物の記録と今の点）。 */
+async function numbers(page: Page): Promise<NumbersObserved> {
   const log = await devicesLog(page);
   const sas = await sasLog(page);
   return {
-    sheet: open,
-    alert: await texts("alert"),
-    status: await texts("status"),
-    buttons: open
-      ? await sheet
-          .getByRole("button")
-          .evaluateAll((buttons) =>
-            buttons.map((button) =>
-              (button.getAttribute("aria-label") ?? button.textContent ?? "").trim(),
-            ),
-          )
-      : [],
     calls: {
       sasCalls: log.sasCalls,
       finishCalls: log.finishCalls,
@@ -124,7 +117,33 @@ async function observe(page: Page): Promise<PageObserved> {
   };
 }
 
-function expectBaseline(point: PagePoint, actual: PageObserved): void {
+/** シートの中の文（alert・status）とボタン、ページの呼び出しの数、作り物の今の点。 */
+async function observe(page: Page): Promise<PageObserved> {
+  const sheet = addSheet(page);
+  const open = (await sheet.count()) > 0;
+  const texts = async (role: "alert" | "status") =>
+    open ? (await sheet.getByRole(role).allInnerTexts()).map((text) => text.trim()) : [];
+  return {
+    sheet: open,
+    alert: await texts("alert"),
+    status: await texts("status"),
+    buttons: open
+      ? await sheet
+          .getByRole("button")
+          .evaluateAll((buttons) =>
+            buttons.map((button) =>
+              (button.getAttribute("aria-label") ?? button.textContent ?? "").trim(),
+            ),
+          )
+      : [],
+    ...(await numbers(page)),
+  };
+}
+
+function expectBaseline(
+  point: PagePoint,
+  actual: PageObserved | NumbersObserved | SuccessObserved | LandingObserved,
+): void {
   if (process.env["RIME_SAS_BASELINE_PRINT"] === "1")
     // oxlint-disable-next-line eslint/no-console -- measuring the baseline
     console.log(`BASELINE ${point} ${JSON.stringify(actual)}`);
@@ -139,20 +158,32 @@ async function ended(page: Page): Promise<void> {
 test.use(iPhone);
 
 test.describe("SAS の基準（画面の側）", () => {
+  // N1・N12 の例外（docs/ui-s5-plan.md 7 章）: 成功の後の入口（「照合画面を閉じる」）と成功の文の置き場所は S5b で
+  // 変わるので、固定しない。固定するのは、成功の文が一か所に一つ出ること（シートの中、閉じたら一覧の上）と、成功・
+  // 再試行の数。再試行の入口は、どちらの版にもある「シートを閉じて開き直す」。
   test("N1 照合を一回、一致して成功（作り物の P0〜V2 を進める）。N12 終わった後に同じ照合コード", async ({
     page,
   }) => {
     await start(page);
     await openAdd(page);
     await begin(page);
-    await advanceTo(page, "V1");
+    await advanceTo(page, "V2");
+    await checking(page);
     await devicesHook(page, "complete");
-    await devicesHook(page, "sasAdvance");
-    await expect(addSheet(page).getByText("端末が追加されました。")).toBeVisible();
-    await ended(page);
-    expectBaseline("N1", await observe(page));
+    const sheet = addSheet(page);
+    await expect(sheet.getByText(ADDED)).toBeVisible();
+    const success = await numbers(page);
+    const inSheet = await sheet.getByText(ADDED).count();
+    // 照合が終わってガードが外れたので、「×」で閉じる。成功の文は一覧の上に一つだけ移る。
+    await sheet.getByRole("button", { name: "閉じる", exact: true }).first().click();
+    await expect(sheet).toHaveCount(0);
+    await expect(page.getByRole("main").getByText(ADDED)).toBeVisible();
+    expectBaseline("N1", {
+      ...success,
+      success: { inSheet, afterClose: await page.getByRole("main").getByText(ADDED).count() },
+    });
 
-    await addSheet(page).getByRole("button", { name: "照合画面を閉じる" }).click();
+    await openAdd(page);
     await begin(page);
     await devicesHook(page, "sasAdvance");
     await expect.poll(() => sasPoint(page)).toBe("P1");
@@ -191,7 +222,14 @@ test.describe("SAS の基準（画面の側）", () => {
       await openAdd(page);
       await begin(page);
       await advanceTo(page, at);
+      if (at === "V2") await checking(page);
       await addSheet(page).getByRole("button", { name: button }).click();
+      if (row === "N5") {
+        // N5 は数だけを比べる（4.1。文と操作の経路は S5b の新しい経路の試験で見る）。
+        await expect.poll(() => sasPoint(page)).toBe("ended");
+        expectBaseline(row, await numbers(page));
+        return;
+      }
       await ended(page);
       expectBaseline(row, await observe(page));
     });
@@ -208,6 +246,7 @@ test.describe("SAS の基準（画面の側）", () => {
       await openAdd(page);
       const sheet = await begin(page);
       await advanceTo(page, at);
+      if (at === "V2") await checking(page);
       await page.mouse.click(5, 5);
       await expect(sheet.getByRole("status").filter({ hasText: HOLD })).toBeVisible();
       await sheet.getByRole("button", { name: "閉じる", exact: true }).click();
@@ -370,21 +409,22 @@ test.describe("N13 照合の途中に R1c の着地（三つの経路）", () =>
             },
         );
       await expect.poll(async () => (await ledger()).stopped).toBe(1);
+      // 確認ページの DOM を確かめる（前の追加のシートが残っていない）。前の文書の呼び出しの数は、着いた文書からは
+      // 取れないので、N13 の基準に入れない。
+      await expect(page.getByRole("heading", { level: 1, name: "つなぐ許可の確認" })).toBeVisible();
       expectBaseline(`N13-${route}`, {
-        ...emptyObserved,
-        sas: { ...emptyObserved.sas, records: (await ledger()).records ?? 0, stopped: 1 },
-        extra: { dialogs, sameDocument: await sameDocument(page) },
+        confirmHeading: await page
+          .getByRole("heading", { level: 1, name: "つなぐ許可の確認" })
+          .count(),
+        confirmWaiting: await page.getByText("この端末で確認が始まるのを待っています。").count(),
+        addSheet: await addSheet(page).count(),
+        sheets: await page.locator("dialog.sheet").count(),
+        alertdialogs: await page.getByRole("alertdialog").count(),
+        dialogs,
+        sameDocument: await sameDocument(page),
+        records: (await ledger()).records ?? 0,
+        stopped: (await ledger()).stopped ?? 0,
       });
     });
   }
 });
-
-const emptyObserved: PageObserved = {
-  sheet: false,
-  alert: [],
-  status: [],
-  buttons: [],
-  calls: { sasCalls: 0, finishCalls: 0, aborted: 0, abortedAtStart: 0, completedCalls: 0 },
-  sas: { records: 0, relay: 0, relayCancel: 0, starts: 0, stopped: 0 },
-  point: "none",
-};

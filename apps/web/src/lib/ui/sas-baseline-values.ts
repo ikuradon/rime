@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-lines -- one recorded value per row of docs/ui-s5-plan.md 4.1
 /**
  * UI-S5a の退行なしの基準の値（流れの側。docs/ui-s5-plan.md 4.1・8.3）。`sas-baseline.integration.spec.ts` が、
  * main の D1 の照合（本物の `offerSas`・実 WASM・実サーバ）で測った値。S5a は製品を変えないので、これが main の値。
@@ -61,13 +62,21 @@ export interface FlowObserved {
   signal: boolean;
   /** サーバの一覧の、相手の端末の状態（`absent` は載っていない）。 */
   peer: string;
+  /**
+   * 照合済みの後に止めた時点の、登録の開始（`POST /v1/enrollments`）の発行の数（transport に来た数）と、実サーバへの
+   * 転送の数（N6 だけ）。V1 は「発行 2・転送 1」（片方の応答を保留し、もう片方は転送の前で止めた順）。
+   */
+  atStop?: { issued: number; forwarded: number };
   /** 再読み込みの後・別の文書で、同じ照合コードでもう一度（`started` は照合の画面まで進んだ）。 */
   again?: { outcome: string; records: number; relay: boolean };
 }
 
 const none = { relayCancel: 0, starts: 0, contributions: 0, cleanup: 0 } as const;
 
-export const SAS_FLOW_BASELINE: Record<FlowPoint, FlowObserved> = {
+/** N5 は数だけ（終わり方 `outcome` を比べない）。 */
+export type FlowNumbers = Omit<FlowObserved, "outcome">;
+
+export const SAS_FLOW_BASELINE: Record<FlowPoint, FlowObserved | FlowNumbers> = {
   // 照合を一回、一致して成功。
   N1: {
     outcome: "added",
@@ -147,9 +156,8 @@ export const SAS_FLOW_BASELINE: Record<FlowPoint, FlowObserved> = {
     signal: false,
     peer: "absent",
   },
-  // `waiting-mac` で「中止する」（数だけを比べる）。
+  // `waiting-mac` で「中止する」。4.1 のとおり数だけを比べる（直し 1: 文に当たる終わり方 `ended:cancelled` を外した）。
   N5: {
-    outcome: "ended:cancelled",
     records: 1,
     relay: true,
     ...none,
@@ -169,6 +177,7 @@ export const SAS_FLOW_BASELINE: Record<FlowPoint, FlowObserved> = {
     finishCalls: 0,
     signal: true,
     peer: "absent",
+    atStop: { issued: 0, forwarded: 0 },
   },
   // 届けた片方の開始は、応答を受けないまま止まる。取り消しは送らず、相手の端末は enrolling のまま残る（main）。
   "N6b-V1": {
@@ -181,6 +190,8 @@ export const SAS_FLOW_BASELINE: Record<FlowPoint, FlowObserved> = {
     finishCalls: 0,
     signal: true,
     peer: "enrolling",
+    // 止めた時点で、二本の開始を発行し、一本だけを実サーバへ転送した（直し 1。`starts` は転送の数）。
+    atStop: { issued: 2, forwarded: 1 },
   },
   // 両方の開始と持ち分の送りの後。`finish()` の後片付けが二つの開始を取り消す。
   "N6c-V2": {
@@ -195,6 +206,7 @@ export const SAS_FLOW_BASELINE: Record<FlowPoint, FlowObserved> = {
     finishCalls: 1,
     signal: true,
     peer: "enrolling",
+    atStop: { issued: 2, forwarded: 2 },
   },
   // 再読み込み（ページの寿命が止まる）→ 同じ保存の新しい文書で同じ照合コード。記録の確定の前は始められる。
   "N9a-P0": {
@@ -269,6 +281,7 @@ export const SAS_FLOW_BASELINE: Record<FlowPoint, FlowObserved> = {
 };
 
 /** 8.3 の S5a の確かめのうち、値で残すもの（`8.3-1`）。8.3-2・8.3-3 は試験の中の等しさ（同期の受け取り・同じ物）。 */
+/** 8.3 の S5a の確かめのうち、値で残すもの（`8.3-1`）。8.3-2・8.3-3 は試験の中の等しさ（同期の受け取り・同じ物）。 */
 export const SAS_CHECKS = {
   "8.3-1": {
     // 相手の端末がまだ有効でない: `completed()` は偽、S5b の条件（`attemptAdded`）は `absent`。
@@ -282,10 +295,16 @@ export const SAS_CHECKS = {
     },
     // 一覧のアカウントが違うと、今の `completed()` は `invalid_response` で終わる（S5b でも残す）。
     mismatch: { rejected: "api:invalid_response" },
-    // `finish()`（リースの終わり）の後、`completed()` は使えない（docs/ui-s5-plan.md 2.5 の根拠）。
-    afterFinish: { rejected: "dom:AbortError" },
+    // 試行の signal を止めずに、同じ job の `finish()` の前後を比べる（直し 1）。`finish()` は成功し、その後の
+    // `completed()` は `AbortError` で使えない（docs/ui-s5-plan.md 2.5 の根拠。ページの寿命の止めには依らない）。
+    finish: {
+      signalAliveBefore: true,
+      beforeFinish: { resolved: true },
+      finished: "resolved",
+      signalAliveAfter: true,
+      afterFinish: { rejected: "dom:AbortError" },
+    },
     // 閉じた後の読み直しの手段（試行のアカウントの API の `devices()`）は、リースの後も読めて、同じ条件で `added`。
     accountApiAfterFinish: "added",
-    finishCalls: 1,
   },
 } as const;

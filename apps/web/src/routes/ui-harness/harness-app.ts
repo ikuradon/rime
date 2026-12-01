@@ -68,7 +68,9 @@ function failing(): Promise<never> {
   return Promise.reject(new Error("ui-harness: no server"));
 }
 
-function fakeAccount(clients: HarnessClientsConfig | undefined, useHttp: boolean): Account {
+function fakeAccount(config: HarnessAppConfig): Account {
+  const clients = config.clients;
+  const useHttp = config.devices === "http";
   const protocol = clients?.shared === true ? 2 : 1;
   const api = {
     protocol,
@@ -85,7 +87,9 @@ function fakeAccount(clients: HarnessClientsConfig | undefined, useHttp: boolean
     key: { publicKey: self },
     api: useHttp ? new ApiClient(location.origin, protocol, signer) : api,
   };
-  if (clients === undefined) return account as unknown as Account;
+  // 照合の段階の作り物（UI-S5a の N13）: R1c で着く確認ページ（版 1）が承認の箱を開けるよう、保存だけを持たせる。
+  const staged = config.sas === "staged" ? { rt: { db: new Connection() } } : {};
+  if (clients === undefined) return { ...account, ...staged } as unknown as Account;
   // 接続アプリのページの `settings()` が読む鍵と、版 2 の承認の見張りが読む保存（空の承認待ちの箱）。
   return {
     ...account,
@@ -121,7 +125,7 @@ function finish(app: AppState, config: HarnessAppConfig): void {
     if (config.connect !== undefined) useHarnessConnectEnv(harnessConnectEnv(config.connect));
     const list = fakeList(config.kits ?? 0);
     if (config.clients !== undefined) useHarnessClientEnv(harnessClientEnv(config.clients));
-    app.account = fakeAccount(config.clients, config.devices === "http");
+    app.account = fakeAccount(config);
     app.list = list;
     app.publishedMembers = new Set(list.devices.map((entry) => entry.device_key));
     app.persistent = true;

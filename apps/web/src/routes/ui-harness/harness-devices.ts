@@ -230,6 +230,8 @@ export function harnessDeviceEnv(
   const publications: Held<"published" | "expired" | "closed">[] = [];
   let completed = false;
   let pendingName = "";
+  // 照合の段階の作り物: 各試行の最初の `completed()`（V2 の完了の確かめ）を、`complete` か試行の signal まで保つ。
+  const confirming: Held<boolean>[] = [];
   const sasLog: SasLog = { records: 0, relay: 0, relayCancel: 0, starts: 0, completedCalls: 0 };
   let advance: (() => void) | undefined;
   let point: (() => SasPoint) | undefined;
@@ -247,6 +249,7 @@ export function harnessDeviceEnv(
       completed = true;
       enroll(NEW_DEVICE_KEY, "browser", pendingName);
       publish();
+      releaseAll(confirming, true);
     },
     kitReady: () => {
       enroll(KIT_KEY, "recovery_kit", "作り物のキット");
@@ -314,6 +317,7 @@ export function harnessDeviceEnv(
       let view: SasView = { phase: "waiting", sid, emoji: undefined, reason: undefined };
       let ended = false;
       let unlock: (() => void) | undefined;
+      let checks = 0;
       point = () => at;
       const show = (next: SasView): void => {
         view = next;
@@ -342,8 +346,12 @@ export function harnessDeviceEnv(
           unlock?.();
           return Promise.resolve();
         },
+        // 最初の確かめは、応答を保つ（`sasLog.completedCalls` が 1 になったのが、確かめを始めた通知）。`complete` で
+        // 真を返し、試行の signal が止まれば本物（リースに結び付いた client）と同じ `AbortError` で終わる。
         completed: () => {
           sasLog.completedCalls += 1;
+          checks += 1;
+          if (checks === 1) return held(signal, confirming);
           return Promise.resolve(completed);
         },
       };

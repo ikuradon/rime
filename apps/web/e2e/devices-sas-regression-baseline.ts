@@ -16,11 +16,8 @@
  * - point: 作り物の今の観測の点（ended は終わった）。
  */
 
-export interface PageObserved {
-  sheet: boolean;
-  alert: string[];
-  status: string[];
-  buttons: string[];
+/** 数だけ（N5 は 4.1 のとおり数だけを比べる）。 */
+export interface NumbersObserved {
   calls: {
     sasCalls: number;
     finishCalls: number;
@@ -30,7 +27,36 @@ export interface PageObserved {
   };
   sas: { records: number; relay: number; relayCancel: number; starts: number; stopped: number };
   point: string;
-  extra?: Record<string, unknown>;
+}
+
+export interface PageObserved extends NumbersObserved {
+  sheet: boolean;
+  alert: string[];
+  status: string[];
+  buttons: string[];
+}
+
+/**
+ * N1: 成功の文の数（シートを開いている間のシートの中、閉じた後の一覧の上）と数。成功の後の入口と文の置き場所の
+ * 細部（「照合画面を閉じる」・通知の位置）は、docs/ui-s5-plan.md 7 章で変わるので固定しない（N1・N12 の例外）。
+ */
+export interface SuccessObserved extends NumbersObserved {
+  success: { inSheet: number; afterClose: number };
+}
+
+/** N13: 着いた確認ページの DOM と、同じタブの記録（前の文書のページの呼び出しの数は取れないので入れない）。 */
+export interface LandingObserved {
+  /** 確認ページの見出し（版 1 の「つなぐ許可の確認」）と、待機の文の数。 */
+  confirmHeading: number;
+  confirmWaiting: number;
+  /** 前の追加のシート（`端末を追加`）・シート・確かめの窓の数（残っていない）。 */
+  addSheet: number;
+  sheets: number;
+  alertdialogs: number;
+  dialogs: number;
+  sameDocument: boolean;
+  records: number;
+  stopped: number;
 }
 
 export type PagePoint =
@@ -66,16 +92,18 @@ export type PagePoint =
 const HOLD =
   "照合の途中は、このシートを閉じません。止めるときは、照合の画面の中止のボタンを押してください。";
 
-export const SAS_PAGE_BASELINE: Record<PagePoint, PageObserved> = {
-  // 照合を一回、一致して成功（作り物の P0〜V2）。成功の文はシートの中の通知（S5 で置き場所が変わる: 7 章）。
+export const SAS_PAGE_BASELINE: Record<
+  PagePoint,
+  PageObserved | NumbersObserved | SuccessObserved | LandingObserved
+> = {
+  // 照合を一回、一致して成功（作り物の P0〜V2。V2 の最初の `completed()` を保ち、`complete` で真）。
+  // N1・N12 の例外（7 章）: 成功の後の入口（「照合画面を閉じる」）と文の置き場所の細部は固定しない。固定するのは、
+  // 成功の文が開いている間はシートの中に一つ、閉じた後は一覧の上に一つ出ることと、数（直し 1）。
   N1: {
-    sheet: true,
-    alert: [],
-    status: ["端末が追加されました。"],
-    buttons: ["閉じる", "照合画面を閉じる"],
     calls: { sasCalls: 1, finishCalls: 1, aborted: 0, abortedAtStart: 0, completedCalls: 1 },
     sas: { records: 1, relay: 1, relayCancel: 0, starts: 2, stopped: 0 },
     point: "V2",
+    success: { inSheet: 1, afterClose: 1 },
   },
   // S5 で変わる（文と操作の経路）: P0（リースの前）で準備中の「中止する」。
   "N2a-P0": {
@@ -127,12 +155,8 @@ export const SAS_PAGE_BASELINE: Record<PagePoint, PageObserved> = {
     sas: { records: 1, relay: 1, relayCancel: 1, starts: 0, stopped: 0 },
     point: "ended",
   },
-  // waiting-mac の「中止する」（数だけを比べる）。
+  // waiting-mac の「中止する」。4.1 のとおり数だけを比べる（直し 1: 文・ボタンを外した）。
   N5: {
-    sheet: true,
-    alert: ["この端末で中止しました。"],
-    status: [],
-    buttons: ["閉じる", "照合画面を閉じる"],
     calls: { sasCalls: 1, finishCalls: 0, aborted: 0, abortedAtStart: 0, completedCalls: 0 },
     sas: { records: 1, relay: 1, relayCancel: 1, starts: 0, stopped: 0 },
     point: "ended",
@@ -307,7 +331,8 @@ export const SAS_PAGE_BASELINE: Record<PagePoint, PageObserved> = {
     sas: { records: 1, relay: 1, relayCancel: 0, starts: 0, stopped: 0 },
     point: "waiting",
   },
-  // N1 の後に「照合画面を閉じる」→ 同じ照合コード: used。中継・登録の要求は増えない（数は N1 の分）。
+  // N1 の後にシートを閉じて開き直す（直し 1: 7 章で無くなる成功の後の「照合画面を閉じる」を通らない）→ 同じ照合
+  // コード: used。中継・登録の要求は増えない（数は N1 の分。閉じたときに部品が外れ、試行の signal が止まる）。
   N12: {
     sheet: true,
     alert: ["使用済みの照合コードです。新しい端末でコードを作り直してください。"],
@@ -317,37 +342,42 @@ export const SAS_PAGE_BASELINE: Record<PagePoint, PageObserved> = {
     sas: { records: 1, relay: 1, relayCancel: 0, starts: 2, stopped: 1 },
     point: "ended",
   },
-  // R1c の着地（/#approve&…）: 止めずに確認ページへ（別の文書）。照合の試行の signal は止まる（stopped 1）。
+  // R1c の着地（/#approve&…）: 止めずに確認ページへ（別の文書）。確認ページの DOM（見出しと待機の文）を見て、前の
+  // 追加のシート・確かめの窓が無いこと。照合の試行の signal は止まる（stopped 1）。前の文書の呼び出しの数は取れない
+  // ので入れない（直し 1）。
   "N13-location": {
-    sheet: false,
-    alert: [],
-    status: [],
-    buttons: [],
-    calls: { sasCalls: 0, finishCalls: 0, aborted: 0, abortedAtStart: 0, completedCalls: 0 },
-    sas: { records: 1, relay: 0, relayCancel: 0, starts: 0, stopped: 1 },
-    point: "none",
-    extra: { dialogs: 0, sameDocument: false },
+    confirmHeading: 1,
+    confirmWaiting: 1,
+    addSheet: 0,
+    sheets: 0,
+    alertdialogs: 0,
+    dialogs: 0,
+    sameDocument: false,
+    records: 1,
+    stopped: 1,
   },
   // R1c の着地（SW の WindowClient.navigate()）。
   "N13-sw-navigate": {
-    sheet: false,
-    alert: [],
-    status: [],
-    buttons: [],
-    calls: { sasCalls: 0, finishCalls: 0, aborted: 0, abortedAtStart: 0, completedCalls: 0 },
-    sas: { records: 1, relay: 0, relayCancel: 0, starts: 0, stopped: 1 },
-    point: "none",
-    extra: { dialogs: 0, sameDocument: false },
+    confirmHeading: 1,
+    confirmWaiting: 1,
+    addSheet: 0,
+    sheets: 0,
+    alertdialogs: 0,
+    dialogs: 0,
+    sameDocument: false,
+    records: 1,
+    stopped: 1,
   },
   // R1c の着地（SW の rime.navigate）。
   "N13-sw-message": {
-    sheet: false,
-    alert: [],
-    status: [],
-    buttons: [],
-    calls: { sasCalls: 0, finishCalls: 0, aborted: 0, abortedAtStart: 0, completedCalls: 0 },
-    sas: { records: 1, relay: 0, relayCancel: 0, starts: 0, stopped: 1 },
-    point: "none",
-    extra: { dialogs: 0, sameDocument: false },
+    confirmHeading: 1,
+    confirmWaiting: 1,
+    addSheet: 0,
+    sheets: 0,
+    alertdialogs: 0,
+    dialogs: 0,
+    sameDocument: false,
+    records: 1,
+    stopped: 1,
   },
 };
