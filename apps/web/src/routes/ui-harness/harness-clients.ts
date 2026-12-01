@@ -15,12 +15,26 @@
  *   `SingleUnsettled`・`CancelPending`・`ProvisionalUnknown`・`LogoutStopped`。ページが `instanceof` で分けるため）。
  * - 承認し直し・単段の操作の手元の写し（作り物の operationId）は、`clients.settle(phase)` まで、続けても今の様子のまま。
  * - 切断は、本物と同じく、保存した切断があれば同じ ID で続け、無ければ新しい ID を作る（`clients.dropSavedLogout()`
- *   で保存を消せる）。ID は作り物の連番で、試験が「同じ ID か」を読む。
+ *   で保存を消せる）。ID は作り物の連番で、試験が「同じ ID か」を読む。新しい ID の分岐だけ、ページの門（`fresh`）を
+ *   通す（docs/ui-s6-plan.md 5.2.1 の 1・4）。保存が無く、行が `known` でなければ conflict（本物の `client-logout.ts`）。
+ * - ブロック・すべての許可の取り消し・切断は、作り物の権限ログ（`log`）に、渡された `settings.log` を通して追記する
+ *   （UI-S6b、L121 の N1）。ページの (C) は `log` を包んで結果不明の印（IndexedDB）を書くので、印のある状態を作れる。
+ *   保持（`hold`）は、印の H を書いた後の追記の応答で止まる。結果 `append-unknown` は応答を返さない（着かない）、
+ *   `append-landed-unknown` は着いたが応答を返さない。`clients.logState(…)` で、検証済みのログの head と後続を変える。
  *
  * 文書ごとに一つ（再読み込みで初めからになる）。同じ文書の中でルートを移っても残る（アプリの状態と同じ）。
  */
-import type { ClientSession } from "@rime/api-types";
+import type { ClientSession, SyncHead } from "@rime/api-types";
 import { ApiFailure } from "../../lib/api/index.ts";
+import type {
+  AppendResult,
+  LogDecision,
+  LogRecord,
+  PermissionLog,
+  PermissionSnapshot,
+} from "../../lib/sync/index.ts";
+import { indexedDbMarks, useMarkStore } from "../../lib/ui/client-once.ts";
+import { AppendUnknown, type ClientSettings } from "../../lib/ui/client-settings.ts";
 import type { Permissions } from "../../lib/policy/index.ts";
 import { LogoutStopped, type LogoutResumeResult } from "../../lib/ui/client-logout.ts";
 import type { PendingApproval } from "../../lib/ui/client-pending.ts";
@@ -71,10 +85,16 @@ type Name = keyof ClientEnv;
 type Outcome =
   | "ok"
   | "unavailable"
+  /** 追記の応答が無い（着いていない）。 */
+  | "append-unknown"
+  /** 追記は着いたが、応答が無い。 */
+  | "append-landed-unknown"
   | "conflict"
   | "logout-stopped"
   | "narrowed-paused-unsaved"
   | "narrowed-paused-saved"
+  /** 保存を確かめられない（`SAVE_UNKNOWN`）。 */
+  | "narrowed-paused-unknown"
   | "single-unconfirmed-unsaved"
   | "single-unconfirmed-saved"
   | "cancel-pending-unsaved"
@@ -91,7 +111,11 @@ interface ClientsLog {
   sent: string[];
   /** 切断の作り物の ID（呼び出しごと。保存した切断を続けたら同じ ID）。 */
   logoutIds: string[];
+  /** 作り物の権限ログへの追記の試み（`<operationId> @<H の seq> <応答>`）。 */
+  appends: string[];
 }
+
+type Restrict = Extract<LogDecision, { kind: "restrict" }>;
 
 function session(client: string, state: ClientSession["state"], generation: number) {
   return {
@@ -162,11 +186,33 @@ function short(key: string): string {
   return key.slice(0, 8);
 }
 
-export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
+/** 作り物の権限ログ（head と、H + 1 の後続）。 */
+interface FakeLog {
+  head: SyncHead;
+  /** seq → その位置の記録と、親の hash（`successorOf` が照らす）。`readable: false` は後続を持たない（捨てた）。 */
+  entries: Map<number, { parent: string; record: LogRecord; readable: boolean }>;
+  unreadable: boolean;
+}
+
+function hashAt(seq: number, salt = ""): string {
+  return `${salt}${seq.toString(16)}`.padStart(64, "0").slice(-64);
+}
+
+export function harnessClientEnv(config: HarnessClientsConfig): {
+  env: ClientEnv;
+  log: PermissionLog;
+} {
   const hooks = harnessHooks();
   const shared = config.shared === true;
   let rows = initialRows(shared, config.savedLogout !== undefined);
-  const log: ClientsLog = { calls: {}, sent: [], logoutIds: [] };
+  const log: ClientsLog = { calls: {}, sent: [], logoutIds: [], appends: [] };
+  const fake: FakeLog = {
+    head: { seq: 10, hash: hashAt(10) },
+    entries: new Map(),
+    unreadable: false,
+  };
+  /** 最後に応答を返さなかった追記（`logState` が着かせる）。 */
+  let lastUnknown: Restrict | undefined;
   const holding = new Set<Name>(
     config.holdResume === true ? ["resumeApprovals", "resumeLogouts"] : [],
   );
@@ -175,6 +221,8 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
   let listFails = false;
   let storageFails = false;
   let sequence = 0;
+  /** ブロック・すべての許可の取り消しの作り物の operationId（切断の ID の連番と分ける）。 */
+  let restricts = 0;
   /** 保存した切断（アプリ → 作り物の ID と、切断する接続の世代）。「切断の途中」の行は、保存した切断を持つ。 */
   const savedLogouts = new Map<string, { id: string; generation: number }>(
     config.savedLogout === undefined ? [] : [[ENDING, { id: "logout-0", generation: 1 }]],
@@ -287,6 +335,89 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
     });
   }
 
+  /** 作り物の検証済みのスナップショット（head と後続だけを本物の形で持つ）。 */
+  function snapshotOf(): PermissionSnapshot {
+    const head = { ...fake.head };
+    return {
+      head,
+      anchor: new Uint8Array(),
+      clients: new Map(),
+      pending: new Map(),
+      secrets: new Set(),
+      successorOf: (after: SyncHead) => {
+        const next = fake.entries.get(after.seq + 1);
+        return next === undefined || !next.readable || next.parent !== after.hash
+          ? undefined
+          : { kind: "record" as const, seq: after.seq + 1, record: next.record };
+      },
+      currentRequest: () => {},
+    } as unknown as PermissionSnapshot;
+  }
+
+  /** 記録を head の次に置く（`readable: false` は、後続として読めない）。 */
+  function land(record: LogRecord, readable = true): number {
+    const seq = fake.head.seq + 1;
+    fake.entries.set(seq, { parent: fake.head.hash, record, readable });
+    fake.head = { seq, hash: hashAt(seq) };
+    return seq;
+  }
+
+  /** 作り物の権限ログ（ページの `settings.log`。`appendDecision` だけが試験の結果で決まる）。 */
+  const permissionLog = {
+    catchUp: () =>
+      Promise.resolve(
+        fake.unreadable
+          ? { result: "unavailable" as const, reason: "transport" as const }
+          : { result: "current" as const, snapshot: snapshotOf() },
+      ),
+    appendDecision: async (
+      after: PermissionSnapshot,
+      decision: LogDecision,
+    ): Promise<AppendResult> => {
+      if (decision.kind !== "restrict") return { result: "invalid_request", reason: "decision" };
+      const name: Name = decision.effect.kind === "logout" ? "logoutClient" : "restrictClient";
+      const outcome = await outcomeOf(name);
+      appending.set(decision.operationId, outcome);
+      const note = (reply: string) => {
+        log.appends.push(`${decision.operationId} @${after.head.seq} ${reply}`);
+      };
+      if (after.head.seq !== fake.head.seq || after.head.hash !== fake.head.hash) {
+        note("behind");
+        return { result: "behind", head: fake.head.seq };
+      }
+      if (outcome === "conflict") {
+        note("behind");
+        return { result: "behind", head: fake.head.seq };
+      }
+      if (outcome === "append-unknown") {
+        lastUnknown = decision;
+        note("unavailable");
+        return { result: "unavailable", reason: "transport" };
+      }
+      const seq = land(decision);
+      if (outcome === "append-landed-unknown") {
+        note("unavailable (landed)");
+        return { result: "unavailable", reason: "transport" };
+      }
+      note("appended");
+      return { result: "appended", seq };
+    },
+    issueBunkerSecret: () => Promise.resolve({ result: "invalid_secret" as const }),
+  } as unknown as PermissionLog;
+  /** 追記の結果（operationId → 試験が選んだ結果）。 */
+  const appending = new Map<string, Outcome>();
+
+  /**
+   * 渡された `settings.log`（ページの (C) では、結果不明の印を書く包み）を通して追記し、試験が選んだ結果を返す。
+   * 本物と同じく、送る前のスナップショットの head に条件つきで送る。
+   */
+  async function appendThrough(settings: ClientSettings, decision: Restrict): Promise<Outcome> {
+    const read = await settings.log.catchUp();
+    if (read.result !== "current") return "unavailable";
+    await settings.log.appendDecision(read.snapshot, decision);
+    return appending.get(decision.operationId) ?? "ok";
+  }
+
   /** 結果を、本物の例外の型で作る（成功は null）。手元の写しを持つ結果は、`ops` に覚える。 */
   // oxlint-disable-next-line typescript/consistent-return -- 結果の種類を網羅した switch（どの場合も返す）
   function failure(
@@ -297,16 +428,22 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
     switch (outcome) {
       case "unavailable":
         return new ApiFailure("unavailable");
+      case "append-unknown":
+      case "append-landed-unknown":
+        // 追記の応答が無い（本物の `append` の AppendUnknown。送った時点の head を持つ）。
+        return new AppendUnknown(snapshotOf());
       case "conflict":
         return new ApiFailure("conflict");
       case "logout-stopped":
         return new LogoutStopped(client, new ApiFailure("forbidden"));
       case "narrowed-paused-unsaved":
-      case "narrowed-paused-saved": {
+      case "narrowed-paused-saved":
+      case "narrowed-paused-unknown": {
         // 1 段目（取り消し）は確定した: 行の許可は空。承認し直しの理由は、保存の状況を伝える未確定の失敗。
         grant(client, emptied());
         const op = fakeOp(client, "http", intended);
-        const saved = outcome === "narrowed-paused-saved";
+        const saved =
+          outcome === "narrowed-paused-unknown" ? undefined : outcome === "narrowed-paused-saved";
         return remember(
           op,
           "paused",
@@ -392,9 +529,18 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
   }
 
   /** ロックの中の切断（本物の `logoutClient` と同じ分かれ方）。 */
-  function logout(row: ClientRow): Promise<void> {
+  async function logout(
+    settings: ClientSettings,
+    row: ClientRow,
+    fresh: (() => Promise<void>) | undefined,
+  ): Promise<void> {
     const shownGeneration = row.session?.generation ?? 0;
     const saved = savedLogouts.get(row.client)?.id;
+    if (saved === undefined) {
+      // 本物と同じく、保存が無く、行が `known` でなければ conflict（L121 の N3）。新しい ID を作る分岐だけ、門を通す。
+      if (row.session?.state !== "known") throw new ApiFailure("conflict");
+      await fresh?.();
+    }
     const current = rowOf(row.client)?.session;
     if (
       saved === undefined &&
@@ -404,29 +550,31 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
       // 前の呼び出しが同じ接続を切断し終えていた: 新しい ID を作るが、追記も終了の要求も送らずに終わる。
       count("logoutClient", `${short(row.client)} gen ${shownGeneration} ended`);
       log.logoutIds.push(`logout-${(sequence += 1)}`);
-      return Promise.resolve();
+      return;
     }
     // 保存した切断があれば同じ ID で続け、無ければ新しい ID を作って先に保存する。
     const id = saved ?? `logout-${(sequence += 1)}`;
     saveLogout(row.client, id, savedLogouts.get(row.client)?.generation ?? shownGeneration);
     log.logoutIds.push(id);
-    return operate(
-      "logoutClient",
-      row.client,
-      `gen ${shownGeneration}`,
-      () => {
-        dropLogout(row.client);
-        change(row.client, {
-          connected: false,
-          session: session(row.client, "logged_out", generation(row.client) + 1),
-        });
-      },
-      (outcome) => {
-        // 本物（`finishLogout`）と同じく、止まった（LogoutStopped）ときだけ保存を消す。ふつうの conflict（ログの
-        // 追記の競合など）や結果が分からない失敗は、再試行できる（RETRYABLE）ので保存を残す。
-        if (outcome === "logout-stopped") dropLogout(row.client);
-      },
-    );
+    count("logoutClient", `${short(row.client)} gen ${shownGeneration}`);
+    const outcome = await appendThrough(settings, {
+      kind: "restrict",
+      client: row.client,
+      effect: { kind: "logout" },
+      operationId: id,
+    });
+    const error = failure(outcome, row.client);
+    if (error !== null) {
+      // 本物（`finishLogout`）と同じく、止まった（LogoutStopped）ときだけ保存を消す。ふつうの conflict（ログの
+      // 追記の競合など）や結果が分からない失敗は、再試行できる（RETRYABLE）ので保存を残す。
+      if (outcome === "logout-stopped") dropLogout(row.client);
+      throw error;
+    }
+    dropLogout(row.client);
+    change(row.client, {
+      connected: false,
+      session: session(row.client, "logged_out", generation(row.client) + 1),
+    });
   }
 
   hooks["clients"] = {
@@ -461,6 +609,86 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
     logoutResume: (value: "completed" | "failed") => {
       logoutResume = value;
     },
+    /** 作り物の「サーバ」の一覧から、その行を消す（docs/ui-s6-plan.md 4.4 の 20）。 */
+    dropRow: (client: string) => {
+      rows = rows.filter((row) => row.client !== client);
+    },
+    /** 先頭 16 桁が同じ別の行を足す（4.4 の 20。開いたシートの対象は変わらない）。 */
+    twinRow: (client: string) => {
+      const source = rowOf(client);
+      if (source === undefined) return;
+      const twin = `${client.slice(0, 16)}${"9".repeat(48)}`;
+      rows = [
+        ...rows,
+        { ...structuredClone(source), client: twin, session: session(twin, "known", 1) },
+      ];
+    },
+    /** その行の接続を新しくする（別の端末が切断し、同じアプリがつなぎ直した。4.4 の 9）。 */
+    reconnect: (client: string) => {
+      change(client, {
+        session: session(client, "known", generation(client) + 2),
+        connectionSeq: (rowOf(client)?.connectionSeq ?? 0) + 10,
+      });
+    },
+    /**
+     * 検証済みのログを変える（docs/ui-s6-plan.md 4.4 の 26）。`landed`: 応答の無かった追記が H + 1 に着いた。`other`:
+     * H + 1 に別の記録。`beyond`: head が H を越えたが、後続を持たない。`fork`: head の seq は同じで hash が違う。
+     * `unreadable`・`readable`: ログを読めない・読める。
+     */
+    logState: (kind: "landed" | "other" | "beyond" | "fork" | "unreadable" | "readable") => {
+      if (kind === "landed" && lastUnknown !== undefined) land(lastUnknown);
+      else if (kind === "other")
+        land({
+          kind: "restrict",
+          client: CONNECTED,
+          effect: { kind: "revoke" },
+          operationId: "other-1",
+        });
+      else if (kind === "beyond") {
+        land(
+          {
+            kind: "restrict",
+            client: CONNECTED,
+            effect: { kind: "revoke" },
+            operationId: "lost-1",
+          },
+          false,
+        );
+        land({
+          kind: "restrict",
+          client: CONNECTED,
+          effect: { kind: "revoke" },
+          operationId: "lost-2",
+        });
+      } else if (kind === "fork")
+        fake.head = { seq: fake.head.seq, hash: hashAt(fake.head.seq, "f") };
+      else fake.unreadable = kind === "unreadable";
+    },
+    /**
+     * 結果不明の印の保存を壊す（docs/ui-s6-plan.md 4.4 の 28）。`write`: 書けない。`read`: 読めない（書けない）。
+     * `writeAfter`: 次の一回の書き込みの後から書けない。`none`: 本物に戻す。
+     */
+    failMarks: (mode: "write" | "read" | "writeAfter" | "remove" | "none") => {
+      if (mode === "none") {
+        useMarkStore();
+        return;
+      }
+      let writes = 0;
+      useMarkStore({
+        all: (accountId) =>
+          mode === "read" ? Promise.reject(new Error("harness")) : indexedDbMarks.all(accountId),
+        put: (mark) => {
+          writes += 1;
+          return mode === "write" || mode === "read" || (mode === "writeAfter" && writes > 1)
+            ? Promise.reject(new Error("harness"))
+            : indexedDbMarks.put(mark);
+        },
+        remove: (key) =>
+          mode === "read" || mode === "remove"
+            ? Promise.reject(new Error("harness"))
+            : indexedDbMarks.remove(key),
+      });
+    },
   };
 
   /** 保持の間は止め、解いたら進める（再開の関数。結果は `settle`・`logoutResume` で決める）。 */
@@ -471,7 +699,7 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
         })
       : Promise.resolve();
 
-  return {
+  const env: ClientEnv = {
     listClients: async () => {
       count("listClients", "");
       await Promise.resolve();
@@ -568,21 +796,30 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
         ),
       );
     },
-    logoutClient: (_settings, row) => withLogoutLock(row.client, () => logout(row)),
-    restrictClient: (_settings, client, effect, gen) =>
-      operate("restrictClient", client, `${effect} gen ${gen}`, () => {
-        if (effect === "block")
-          change(client, {
-            connected: false,
-            blocked: true,
-            session: session(client, "blocked", generation(client) + 1),
-          });
-        else
-          change(client, {
-            permissions: shared ? undefined : { methods: [], kinds: [] },
-            ...(shared ? { permissionsV2: { signKinds: [], crypto: [] } } : {}),
-          });
-      }),
+    logoutClient: (settings, row, fresh) =>
+      withLogoutLock(row.client, () => logout(settings, row, fresh)),
+    restrictClient: async (settings, client, effect, gen) => {
+      count("restrictClient", `${short(client)} ${effect} gen ${gen}`);
+      const outcome = await appendThrough(settings, {
+        kind: "restrict",
+        client,
+        effect: { kind: effect },
+        operationId: `restrict-${(restricts += 1)}`,
+      });
+      const error = failure(outcome, client);
+      if (error !== null) throw error;
+      if (effect === "block")
+        change(client, {
+          connected: false,
+          blocked: true,
+          session: session(client, "blocked", generation(client) + 1),
+        });
+      else
+        change(client, {
+          permissions: shared ? undefined : { methods: [], kinds: [] },
+          ...(shared ? { permissionsV2: { signKinds: [], crypto: [] } } : {}),
+        });
+    },
     approveClient: (_settings, client, kind, permissions) =>
       operate(
         "approveClient",
@@ -684,4 +921,5 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
         },
       ),
   };
+  return { env, log: permissionLog };
 }

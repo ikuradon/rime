@@ -26,6 +26,7 @@ export {
   type PairingIdentity,
 } from "./pairing.ts";
 export { requestPersistentStorage, type PersistentStorage } from "./persist.ts";
+export { clientMarkStore, type ClientMarkRow } from "./client-marks.ts";
 export {
   applyRevocationNotice,
   applyRevokedPairs,

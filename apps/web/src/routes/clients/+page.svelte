@@ -8,6 +8,7 @@
   import { CancelPending, type ClientRow, type ClientSettings } from "../../lib/ui/clients.ts";
   import {
     approvalFailureText,
+    BASIS_STALE,
     DISCARD_KEPT,
     LEGACY_IN_FLIGHT,
     NEWER_COPY,
@@ -17,41 +18,66 @@
   } from "../../lib/ui/client-approval-text.ts";
   import { NO_META } from "../../lib/ui/client-meta.ts";
   import {
+    bumpCompletion,
+    completions,
+    completionSnapshot,
+    isRunning,
+    markedInMirror,
+    MarksUnreadable,
+    MarkUnwritable,
+    onceRun,
+    OnceRefused,
+    readMarks,
+    recheckMarks,
+    resendMark,
+    targetKey,
+    type MarkOutcome,
+    type MarkView,
+  } from "../../lib/ui/client-once.ts";
+  import {
     NarrowedOnly,
     settledFailure,
     SingleUnsettled,
     type NarrowResult,
   } from "../../lib/ui/client-permissions.ts";
   import {
+    CLIENT_PARAM,
     clientEnv,
+    clientPrefix,
+    clientQuestions,
+    leaveWanted,
+    MARK_LATER_UNSENT,
+    MARK_LOGOUT_UNSENT,
+    MARK_NOT_STARTED,
+    MARK_OUTCOME_TEXT,
     noticeKey,
+    ONCE_TEXT,
+    pendingGuard,
+    placeOf,
+    questionStage,
+    resumable as resumableNotice,
+    savingText,
+    sendGuard,
     type NarrowingEntry,
     type NarrowingPhase,
+    type ResumableNotice,
   } from "../../lib/ui/client-sheets.ts";
   import {
     clientStatus,
-    cryptoGrants,
     kindSwitches,
     lastUsedText,
-    SHARED_GRANT_NOTE,
-    SHARED_KIND_NOTE,
     type CryptoGrant,
     kindShortName,
     largeRanges,
     type RangeSummary,
   } from "../../lib/ui/client-view.ts";
+  import ClientDetailSheet from "../../lib/ui/components/ClientDetailSheet.svelte";
   import ClientNotices from "../../lib/ui/components/ClientNotices.svelte";
   import Icon from "../../lib/ui/components/Icon.svelte";
-  import PermissionEditor from "../../lib/ui/components/PermissionEditor.svelte";
-  import TemplateChoice from "../../lib/ui/components/TemplateChoice.svelte";
   import UnverifiedClient from "../../lib/ui/components/UnverifiedClient.svelte";
   import { alwaysConfirmKinds, kindLabel, kindName } from "../../lib/ui/kinds.ts";
   import { describeError, failureCode } from "../../lib/ui/messages.ts";
-  import {
-    describePermissions,
-    formatKindRanges,
-    MINIMAL_PERMISSIONS,
-  } from "../../lib/ui/permissions.ts";
+  import { describePermissions } from "../../lib/ui/permissions.ts";
   import { expandTemplate, type PermissionTemplate } from "../../lib/signer/templates.ts";
   import type { Permissions } from "../../lib/policy/index.ts";
   import type { CancelReason, PendingApproval } from "../../lib/ui/client-pending.ts";
@@ -61,28 +87,63 @@
   import ConnectResults from "../../lib/ui/components/ConnectResults.svelte";
   import { createConnectFlow } from "../../lib/ui/connect-flow.svelte.ts";
   import { afterStartup } from "../../lib/ui/sheet/availability.ts";
-  import { createSheetController } from "../../lib/ui/sheet/controller.svelte.ts";
+  import {
+    createSheetController,
+    type Availability,
+    type SheetGuard,
+  } from "../../lib/ui/sheet/controller.svelte.ts";
+  import type { SheetTarget } from "../../lib/ui/sheet/sheet-url.ts";
 
   // 接続のシート（`/clients?sheet=connect`。古い URL の `/connect` もここへ置き換わる。docs/ui-sheets.md 3.5）。
   // 接続の状態と送信はページが持ち、シートを閉じても結果はこの一覧の上に出る（6.1 の UI-S3）。
+  // 接続アプリの詳細のシート（`/clients?sheet=client&c=<先頭 16 桁>`。docs/ui-s6-plan.md 1 章、UI-S6b）。操作の様子と
+  // 走っている処理はページが持ち、シートは表示と呼び出しだけ。開いたら完全な鍵（`boundClient`）で束ねる（1.5）。
   const connectFlow = createConnectFlow();
   const sheets = createSheetController({
     path: "/clients",
-    kinds: { connect: {} },
-    guard: () => (sheets.sheet?.kind === "connect" ? connectFlow.guard : null),
-    available: () => afterStartup(app.phase),
+    kinds: { connect: {}, client: { params: { c: CLIENT_PARAM } } },
+    guard: () => {
+      const open = sheets.sheet?.kind;
+      if (open === "connect") return connectFlow.guard;
+      return open === "client" ? clientGuard : null;
+    },
+    available: availability,
+    // 文書を離れる遷移の確かめ（試験用のビルドだけ）: シートの開閉に依らず、`UNSAVED`・`SAVE_UNKNOWN` の続けられる
+    // 通知がある間（docs/ui-s6-plan.md 3 章）。
+    leave: () => leaveWanted([...narrowings.values(), ...earlier.values()]),
   });
 
   let rows = $state<ClientRow[]>([]);
   let loaded = $state(false);
   let error = $state("");
   let notice = $state("");
+  /**
+   * 文の起点（docs/ui-s6-plan.md 1.4）。`run()` の `done`・`showFailure` が書いた文だけが、その操作の対象のアプリを持つ
+   * （undefined は全体の文で、いつも一覧の上）。置き場所は `placeOf` で決める。
+   */
+  let noticeFrom = $state<string>();
+  let errorFrom = $state<string>();
   let busy = $state(false);
+  /** 利用者の操作の送信中（G-send。一覧の更新の `busy` では立てない。docs/ui-s6-plan.md 2.1）。 */
+  let inFlight = $state<{ client: string; seq: number }>();
+  let sendSeq = 0;
   let ending = $state<string>();
   const stopped = new SvelteMap<string, string>();
-  const stoppedWithoutRow = $derived(
-    [...stopped].filter(([client]) => !rows.some((row) => row.client === client)),
-  );
+  /** 開いているシートのアプリ（完全な鍵。1.5）。 */
+  let boundClient = $state<string>();
+  /** 開いている間に一覧から消えたとき、ガードが外れるまで出しておく最後の行（3.3）。 */
+  let lastShown = $state.raw<ClientRow>();
+  /**
+   * 結果不明の印（docs/ui-s6-plan.md 2.3 の 2）の文と「確かめる」「前の操作を続ける」。アプリごと（`ALL_MARKS` は
+   * 印を読めない＝アカウントのすべての対象）。
+   */
+  const markNotes = new SvelteMap<
+    string,
+    { text: string; check?: true; resend?: MarkView; warning?: true }
+  >();
+  const ALL_MARKS = "*";
+  /** 成功した一覧の取得の、取得を始めた時点の完了の数（2.3 の 1）。 */
+  let listedAt: ReadonlyMap<string, number> = new Map();
   // 開いたフォームは、利用者に見せた行の世代に束縛する。
   let editing = $state<
     | {
@@ -96,10 +157,6 @@
       }
     | undefined
   >();
-  // 権限の欄を開いているアプリ、切断の確認を出しているアプリ。
-  let open = $state<string>();
-  // 切断の確認は、開いた時点の行（サーバの行の世代とログ上の接続の位置）に固定する（5.6）。
-  let confirming = $state<ClientRow>();
   /**
    * 2 段の縮小（取り消し → 残す許可の承認し直し）の様子（N2）。アプリごと。「この操作の結果」を、自分の操作と再開の
    * 結果と、手元の操作（operationId・provisionalSeq）の照合（`reapprovalOutcome`）から決め、検証できたことだけを言う
@@ -123,9 +180,6 @@
   const SAVED_PHASES: ReadonlySet<NarrowingPhase> = RESUMABLE;
   // この読み手の知らない新しい版の写しがある（触らない）。
   let newer = $state(0);
-  const narrowingsWithoutRow = $derived(
-    [...narrowings].filter(([client]) => !rows.some((row) => row.client === client)),
-  );
   // 最後の一覧の取得に失敗した（表示している行は古いかもしれない）。
   let listFailed = $state(false);
 
@@ -147,39 +201,49 @@
   }
 
   async function readRows(current: ClientSettings): Promise<void> {
+    // 取得を始めた時点の完了の数（この取得の後に終わった操作の結果は、この一覧に入っていないかもしれない。2.3 の 1）。
+    const basis = completionSnapshot();
     try {
       rows = await clientEnv().listClients(current);
+      listedAt = basis;
       listFailed = false;
       now = current.api.now();
-      closeStaleConfirmation();
       for (const row of rows) {
         if (row.session?.state === "logged_out" || row.session?.state === "blocked")
           stopped.delete(row.client);
       }
     } catch (cause) {
       listFailed = true;
-      error ||= describeError(cause);
+      globalError(describeError(cause));
     } finally {
       loaded = true;
     }
   }
 
-  /** 確認を開いたあとで、同じアプリの接続が変わっていたら（切断・再接続・block など）確認を閉じる。 */
-  function closeStaleConfirmation(): void {
-    const shown = confirming;
-    if (shown === undefined) return;
-    const latest = rows.find((row) => row.client === shown.client);
-    if (
-      latest?.session?.generation === shown.session?.generation &&
-      latest?.session?.state === shown.session?.state &&
-      latest?.connectionSeq === shown.connectionSeq &&
-      latest?.blocked === shown.blocked
-    )
-      return;
-    confirming = undefined;
+  /** 全体の文（起点を持たない。いつも一覧の上）。今の `error ||=` と同じく、空のときだけ書く。 */
+  function globalError(text: string): void {
+    if (error !== "") return;
+    error = text;
+    errorFrom = undefined;
+  }
+
+  function globalNotice(text: string): void {
+    if (notice !== "") return;
+    notice = text;
+    noticeFrom = undefined;
+  }
+
+  function clearTexts(): void {
+    error = "";
     notice = "";
-    error ||=
-      "このアプリの接続が変わったため、切断の確認を閉じました。一覧を確かめてから、もう一度操作してください。";
+    errorFrom = undefined;
+    noticeFrom = undefined;
+  }
+
+  /** 表示している一覧が、その対象の今の完了の数より前に始めた取得（2.3 の 1）。 */
+  function staleFor(accountId: string, client: string): boolean {
+    const key = targetKey(accountId, client);
+    return completions(key) > (listedAt.get(key) ?? 0);
   }
 
   const outcomeKey = (client: string, narrowedAt: number) => `${client}:${narrowedAt}`;
@@ -192,7 +256,7 @@
   async function continueApprovals(current: ClientSettings): Promise<void> {
     // 保存を読めなくても、メモリの cancel の照合と取り消しへ進む（R5）。保存が分からないあいだ、http・confirm は
     // 進めない（承認の流れが storage_failed で止める）。
-    if (!restoreSaved(current)) error ||= STORAGE_UNREADABLE;
+    if (!restoreSaved(current)) globalError(STORAGE_UNREADABLE);
     // 自分の承認し直しの、再開の一件ごとの結果（null は確定を確かめた）。ほかの承認は、従来どおり一つの通知にまとめる。
     // eslint-disable-next-line svelte/prefer-svelte-reactivity -- この呼び出しの中だけの集計で、描画に使わない
     const outcomes = new Map<string, { op: PendingApproval; failure: unknown }>();
@@ -227,9 +291,11 @@
     } catch (cause) {
       if (![...outcomes.values()].some(({ failure }) => failure === cause)) otherFailure ??= cause;
     }
-    if (others > 0) notice ||= "中断していた承認を完了しました。";
+    if (others > 0) globalNotice("中断していた承認を完了しました。");
     if (otherFailure !== undefined)
-      error ||= `中断していた承認を完了できませんでした。${approvalFailureText(otherFailure, !shared) ?? describeError(otherFailure)}`;
+      globalError(
+        `中断していた承認を完了できませんでした。${approvalFailureText(otherFailure, !shared) ?? describeError(otherFailure)}`,
+      );
     await settleNarrowings(current, outcomes);
     await settleEarlier(current, outcomes);
   }
@@ -476,7 +542,8 @@
     return { residue, detail: describeError(failure) };
   }
 
-  function showLogoutFailure(cause: unknown): void {
+  /** `from`: 利用者の切断の操作（`run()`）の対象。再開（`reload()`）の失敗は全体の文。 */
+  function showLogoutFailure(cause: unknown, from?: string): void {
     const message = `ログアウトを完了できませんでした。${describeError(cause)}`;
     if (cause instanceof LogoutStopped && cause.code !== "conflict") {
       stopped.set(
@@ -484,8 +551,9 @@
         message +
           " 一覧から再試行できます。接続アプリ側に切断操作があれば、そちらからも切断できます。",
       );
-    } else {
-      error ||= message;
+    } else if (error === "") {
+      error = message;
+      errorFrom = from;
     }
   }
 
@@ -494,6 +562,7 @@
     if (current === undefined || busy) return;
     busy = true;
     error = "";
+    errorFrom = undefined;
     try {
       await continueApprovals(current);
       try {
@@ -501,8 +570,10 @@
         for (const result of results) {
           if (result.status === "failed") showLogoutFailure(result.cause);
         }
-        if (results.some((result) => result.status === "completed"))
+        if (results.some((result) => result.status === "completed")) {
           notice = "中断していたログアウトを完了しました。";
+          noticeFrom = undefined;
+        }
       } catch (cause) {
         showLogoutFailure(cause);
       }
@@ -515,6 +586,9 @@
   $effect(() => {
     if (app.phase !== "ready") return;
     void untrack(reload);
+    // 結果不明の印（2.3 の 2）を、この文書で一度読んでおく（門は、押すたびにこの写しで照合する）。
+    const account = untrack(() => app.account?.accountId);
+    if (account !== undefined) void readMarks(account).catch(() => {});
     const wake = () => {
       if (document.visibilityState === "visible") void reload();
     };
@@ -526,15 +600,28 @@
     };
   });
 
+  /**
+   * 利用者の操作（新しい操作 (C)）を一回。`target` はその操作のアプリ（完全な鍵。文の起点と送信中の印）。
+   * 2.3 の門（同じ文書の表・結果不明の印・一覧の新しさ）を通してから送る。切断は、保存した切断が無く新しい ID を作る
+   * 分岐だけが門を通る（`logoutClient` の `fresh`。5.2.1 の 1）。門が送らなかったときは、一覧の取得も再開もしない。
+   */
+  // oxlint-disable-next-line eslint/max-lines-per-function -- 今の `run()` に、門と送信中の印と文の起点を足した一か所
   async function run(
-    action: (current: ClientSettings) => Promise<void>,
+    target: string,
+    action: (current: ClientSettings, fresh: () => Promise<void>) => Promise<void>,
     done: string,
     logout?: string,
     narrows?: string,
   ): Promise<void> {
-    const current = settings();
-    if (current === undefined || busy) return;
+    const plain = settings();
+    if (plain === undefined || busy) return;
     busy = true;
+    inFlight = { client: target, seq: (sendSeq += 1) };
+    const once = onceRun(plain, target, () => staleFor(plain.accountId, target));
+    const current = once.settings;
+    for (const [client, entry] of markNotes)
+      if (client === target && entry.check !== true) markNotes.delete(client);
+    let refused = false;
     // 前の操作について言い切った様子は、新しい操作で消す。保存した承認し直し（続けられるもの）は残す（M3）。
     for (const [client, entry] of narrowings)
       if (!SAVED_PHASES.has(entry.phase)) narrowings.delete(client);
@@ -545,36 +632,196 @@
       setNarrowing(narrows, { phase: "narrowing" });
     }
     ending = logout;
-    // 確認（切断）は押した時点で使い終わる。失敗したら、一覧の再試行から操作し直す。
-    confirming = undefined;
     if (logout !== undefined) stopped.delete(logout);
-    error = "";
-    notice = "";
+    clearTexts();
     try {
-      await action(current);
+      try {
+        // 門は、操作を送る直前に照合する（今の `run()` の、送る前の画面の変化はそのまま）。切断は、新しい ID を作る
+        // 分岐の中で照合する。
+        if (logout === undefined) await once.begin();
+        await action(current, once.begin);
+      } finally {
+        // 門の表から外し、完了の数を進める（この後の一覧の取得は、その数を覚える）。
+        await once.finish();
+      }
       notice = done;
+      noticeFrom = target;
       editing = undefined;
       // 縮小の結果は action が決める（`narrowed`）。決めなかったら、縮小中の表示を消す。
       clearProgress(narrows);
     } catch (cause) {
       clearProgress(narrows);
-      showFailure(cause, logout);
+      if (cause instanceof OnceRefused) {
+        refused = true;
+        refuse(cause, target);
+      } else showFailure(cause, target, logout);
     } finally {
       // 操作のあとの再開や読み直しが失敗しても、画面の busy は必ず解く（取り消しを続ける・一覧の更新を残す）。
+      // 門が送らなかったとき（切断の新しい ID の分岐）は、何も読まない（2.3 の門は一覧を取得しない）。
       try {
-        if (logout === undefined) await continueApprovals(current);
-        await readRows(current);
+        if (!refused) {
+          if (logout === undefined) await continueApprovals(plain);
+          await readRows(plain);
+        }
       } catch (cause) {
-        error ||= describeError(cause);
+        globalError(describeError(cause));
       } finally {
         ending = undefined;
         busy = false;
+        inFlight = undefined;
       }
+      showMirrored(target);
     }
   }
 
+  /** 門が送らなかった（2.3 の 1・2）。何も送っていない。 */
+  function refuse(cause: unknown, target: string): void {
+    if (!(cause instanceof OnceRefused)) {
+      error = describeError(cause);
+      errorFrom = target;
+      notice = "";
+      return;
+    }
+    if (cause.reason === "pending" || cause.reason === "unreadable") {
+      markNotes.set(cause.reason === "unreadable" ? ALL_MARKS : target, {
+        text: ONCE_TEXT[cause.reason],
+        check: true,
+      });
+      return;
+    }
+    error = cause.reason === "stale" ? BASIS_STALE : ONCE_TEXT.running;
+    errorFrom = target;
+    notice = "";
+  }
+
+  /**
+   * そのアプリの結果不明の印を読み直し（シートを開いたとき）、シートに「前の操作の結果をまだ確かめられていません。」と
+   * 「確かめる」を出す。読んだ写しは、門が押すたびに使う（2.3 の 2）。
+   */
+  async function loadMarks(client: string): Promise<void> {
+    const current = settings();
+    if (current === undefined) return;
+    await readMarks(current.accountId).catch(() => {});
+    showMirrored(client);
+  }
+
+  /** この文書が読んだ印の写しから、そのアプリの門の文を出し直す（IndexedDB は待たない）。 */
+  function showMirrored(client: string): void {
+    const current = settings();
+    if (current === undefined) return;
+    const marked = markedInMirror(current.accountId, client);
+    if (marked === undefined) return;
+    if (marked === "unreadable") {
+      markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
+      return;
+    }
+    markNotes.delete(ALL_MARKS);
+    // この文書で走っている (C) の印は、その操作の終わりに片付く（門の文は「まだ送っています」）。
+    const held = marked && !isRunning(targetKey(current.accountId, client));
+    const shown = markNotes.get(client);
+    if (held) {
+      if (shown?.check !== true) markNotes.set(client, { text: ONCE_TEXT.pending, check: true });
+    } else if (shown?.check === true && shown.text === ONCE_TEXT.pending) markNotes.delete(client);
+  }
+
+  /**
+   * 「確かめる」: 検証済みのログを読み直し、そのアプリの印の試みの状態を決め直す。着き得る試みが無くなった印を外し、
+   * 操作の状態の文（L73）を一回出す。外したら完了の数を進める（一覧を読み直してから送る。2.3 の 2）。
+   */
+  async function recheck(client: string): Promise<void> {
+    const current = settings();
+    if (current === undefined || busy) return;
+    busy = true;
+    try {
+      const result = await recheckMarks(current, client);
+      markNotes.delete(ALL_MARKS);
+      showMarks(current, client, result.settled, result.pending);
+    } catch (cause) {
+      if (cause instanceof MarksUnreadable)
+        markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
+      else markNotes.set(client, { text: describeError(cause), check: true, warning: true });
+    } finally {
+      busy = false;
+    }
+  }
+
+  /** 「前の操作を続ける」: 検証済みの head が H のときだけ、同じ記録を H に条件つきで送る（2.3 の 2）。 */
+  async function resendPrevious(client: string, view: MarkView): Promise<void> {
+    const current = settings();
+    if (current === undefined || busy) return;
+    busy = true;
+    inFlight = { client, seq: (sendSeq += 1) };
+    try {
+      const after = await resendMark(current, view);
+      bumpCompletion(targetKey(current.accountId, client));
+      // 送り直しで決まった（着いた・着かなかった）なら、その文を一回。印を外せず保存に残ったら、文に「確かめる」を
+      // 添える（印は残る。「確かめる」でやり直す。t319 の F2）。決まらなければ、検証済みのログで決め直す。
+      if (after !== undefined && !after.view.open) {
+        showMarks(current, client, [after.view.outcome], []);
+        if (after.kept)
+          markNotes.set(client, {
+            text: MARK_OUTCOME_TEXT[after.view.outcome],
+            check: true,
+          });
+      } else {
+        const result = await recheckMarks(current, client);
+        showMarks(current, client, result.settled, result.pending);
+      }
+    } catch (cause) {
+      if (cause instanceof MarkUnwritable)
+        markNotes.set(client, { text: MARK_LATER_UNSENT, check: true, warning: true });
+      else if (cause instanceof MarksUnreadable)
+        markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
+      else markNotes.set(client, { text: describeError(cause), check: true, warning: true });
+    } finally {
+      busy = false;
+      inFlight = undefined;
+    }
+  }
+
+  function showMarks(
+    current: ClientSettings,
+    client: string,
+    settled: readonly MarkOutcome[],
+    pending: readonly MarkView[],
+  ): void {
+    if (settled.length > 0) bumpCompletion(targetKey(current.accountId, client));
+    if (pending.length > 0) {
+      const resend = pending.find((view) => view.resend !== undefined);
+      markNotes.set(client, {
+        text: ONCE_TEXT.pending,
+        check: true,
+        ...(resend === undefined ? {} : { resend }),
+      });
+      return;
+    }
+    if (settled.length === 0) {
+      markNotes.delete(client);
+      return;
+    }
+    markNotes.set(client, {
+      text: [...new Set(settled.map((outcome) => MARK_OUTCOME_TEXT[outcome]))].join(""),
+    });
+  }
+
   /** 操作の失敗を出す。承認の結果の文（5.1.1 の表）は、この操作について確かめたことだけを言う。 */
-  function showFailure(cause: unknown, logout: string | undefined): void {
+  // oxlint-disable-next-line eslint/max-lines-per-function -- 今の分け方に、印の保存の失敗（2.3 の 2）を足した一か所
+  function showFailure(cause: unknown, target: string, logout: string | undefined): void {
+    errorFrom = target;
+    if (cause instanceof MarkUnwritable) {
+      // 試みの H を書けなかったので、その試みは送らなかった（2.3 の 2 の保存の失敗、5.2.1 の 3）。
+      editing = undefined;
+      markNotes.set(target, {
+        text: cause.first
+          ? logout === undefined
+            ? MARK_NOT_STARTED
+            : MARK_LOGOUT_UNSENT
+          : MARK_LATER_UNSENT,
+        check: true,
+        warning: true,
+      });
+      return;
+    }
     const approval = approvalFailureText(cause, !shared);
     // 世代の不一致は、別の端末が先に変えた。フォームを閉じ、取り直した最新の状態から再判断してもらう。
     if (cause instanceof NarrowedOnly) {
@@ -620,19 +867,26 @@
       error = "別の操作と重なりました。最新の一覧を確かめてから、もう一度操作してください。";
     } else if (logout === undefined) {
       error = describeError(cause);
-    } else showLogoutFailure(cause);
+    } else showLogoutFailure(cause, target);
   }
 
   // 版 1 では、block・取り消しの確定に、確定の前に許可した処理が終わりうることを添える（5.1.1 の既知の制限）。
   const restrict = (row: ClientRow, effect: "block" | "revoke", done: string) =>
     run(
+      row.client,
       (current) =>
         clientEnv().restrictClient(current, row.client, effect, row.session?.generation ?? 0),
       shared ? done : `${done}${LEGACY_IN_FLIGHT}`,
     );
 
+  // 保存した切断があれば同じ ID で続け（(A)）、無ければ新しい ID を作る分岐だけが門を通る（5.2.1 の 1・4）。
   const logout = (row: ClientRow) =>
-    run((current) => clientEnv().logoutClient(current, row), "ログアウトしました。", row.client);
+    run(
+      row.client,
+      (current, fresh) => clientEnv().logoutClient(current, row, fresh),
+      "ログアウトしました。",
+      row.client,
+    );
 
   /** 2 段の縮小の結果（自分の記録）を、縮小の様子にする。 */
   function narrowed(client: string, result: NarrowResult | "widened"): void {
@@ -654,6 +908,7 @@
       shown !== undefined &&
       reduces(shown.permissionsV2 ?? shown.permissions ?? { methods: [], kinds: [] }, permissions);
     void run(
+      target.client,
       async (current) => {
         if (target.kind === "reauthorize" && shown !== undefined)
           narrowed(target.client, await clientEnv().saveGrant(current, shown, permissions));
@@ -678,6 +933,7 @@
   /** 版 2: 旧版の大きな範囲をまとめて取り消す（2 段の縮小）。 */
   function revokeWholeRange(row: ClientRow, range: RangeSummary): void {
     void run(
+      row.client,
       async (current) => narrowed(row.client, await clientEnv().revokeRange(current, row, range)),
       `旧版の範囲 kind ${range.from}-${range.to} を取り消しました。`,
       undefined,
@@ -685,18 +941,22 @@
     );
   }
 
-  /** 保留中の承認し直しを、その場で続ける（N2）。結果は再開が書いた記録から決める。 */
-  async function resumeReapproval(): Promise<void> {
+  /**
+   * 保留中の承認し直しを、その場で続ける（N2）。結果は再開が書いた記録から決める。`client` は押した通知のアプリ
+   * （送信中の印。再開はすべての操作を続け、結果はそれぞれの操作の通知に出る。1.4）。
+   */
+  async function resumeReapproval(client: string): Promise<void> {
     const current = settings();
     if (current === undefined || busy) return;
     busy = true;
-    error = "";
-    notice = "";
+    inFlight = { client, seq: (sendSeq += 1) };
+    clearTexts();
     try {
       await continueApprovals(current);
       await readRows(current);
     } finally {
       busy = false;
+      inFlight = undefined;
     }
   }
 
@@ -709,8 +969,8 @@
     const current = settings();
     if (current === undefined || op === undefined || busy) return;
     busy = true;
-    error = "";
-    notice = "";
+    inFlight = { client, seq: (sendSeq += 1) };
+    clearTexts();
     try {
       if (await clientEnv().discardUnverifiable(current, op)) {
         const unknown = { phase: "unknown" as const };
@@ -723,10 +983,12 @@
       } else {
         // 片付けを見送った: 写しはそのまま。承認・取り消しの再開はしない（その通知の続ける操作に任せる。差し戻し 1）。
         notice = DISCARD_KEPT;
+        noticeFrom = undefined;
       }
       await readRows(current);
     } finally {
       busy = false;
+      inFlight = undefined;
     }
   }
 
@@ -735,16 +997,21 @@
     const target = editing;
     if (target === undefined) return;
     const chosen = template;
-    void run(async (current) => {
-      await clientEnv().unblockClient(current, target.client, expandTemplate(chosen, null), {
-        generation: target.generation,
-        basis: target.basis,
-      });
-    }, "ブロックを解除しました。");
+    void run(
+      target.client,
+      async (current) => {
+        await clientEnv().unblockClient(current, target.client, expandTemplate(chosen, null), {
+          generation: target.generation,
+          basis: target.basis,
+        });
+      },
+      "ブロックを解除しました。",
+    );
   }
 
   function setKind(row: ClientRow, kind: number, on: boolean): void {
     void run(
+      row.client,
       (current) => clientEnv().setSignKind(current, row, kind, on),
       on
         ? `「${kindName(kind)}」を確認なしで署名するようにしました。`
@@ -754,6 +1021,7 @@
 
   function revokeGrant(row: ClientRow, grant: CryptoGrant): void {
     void run(
+      row.client,
       (current) =>
         clientEnv().revokeScope(current, row.client, { method: grant.method, peer: grant.peer }),
       `「${grant.title}」の許可を取り消しました。次に頼まれたときに、また確認します。`,
@@ -763,6 +1031,158 @@
   // 共有（API 版 2）か、従来（版 1。既定）か。判断の仕組みが違うので、説明も分ける。
   const shared = $derived(app.account?.api.protocol === 2);
   const userKey = $derived(app.account?.identity.user.groupKey ?? "");
+
+  // ───── 接続アプリの詳細のシート（UI-S6b） ─────
+
+  /**
+   * URL から開けるか（1.5・docs/ui-sheets.md 3.3）。起動が済み、一覧を読み終えてから、先頭 16 桁がちょうど一件に合う
+   * ときだけ。開いた後は、束ねた完全な鍵の行があるか（同じ先頭の別の行が現れても、対象は変わらない）。
+   */
+  function availability(target: SheetTarget): Availability {
+    const started = afterStartup(app.phase);
+    if (started !== "ok" || target.kind !== "client") return started;
+    if (!loaded) return "pending";
+    const prefix = target.params["c"] ?? "";
+    const bound = boundClient;
+    if (bound?.startsWith(prefix) === true)
+      return rows.some((row) => row.client === bound) ? "ok" : "missing";
+    return rows.filter((row) => row.client.startsWith(prefix)).length === 1 ? "ok" : "missing";
+  }
+
+  // 開いたシートを完全な鍵で束ね、閉じたらシートの中だけの状態（送っていない入力）を捨てる（1.3・1.5）。
+  $effect(() => {
+    const open = sheets.sheet;
+    const prefix = open?.kind === "client" ? open.params["c"] : undefined;
+    untrack(() => {
+      if (prefix === undefined) {
+        if (boundClient !== undefined) sheetClosed();
+        return;
+      }
+      if (boundClient?.startsWith(prefix) !== true) {
+        const matches = rows.filter((row) => row.client.startsWith(prefix));
+        boundClient = matches.length === 1 ? matches[0]?.client : undefined;
+      }
+      if (boundClient !== undefined) void loadMarks(boundClient);
+    });
+  });
+
+  function sheetClosed(): void {
+    boundClient = undefined;
+    lastShown = undefined;
+    editing = undefined;
+    template = "minimal";
+  }
+
+  const sheetRow = $derived.by(() => {
+    const bound = boundClient;
+    if (sheets.sheet?.kind !== "client" || bound === undefined) return;
+    return (
+      rows.find((row) => row.client === bound) ??
+      (lastShown?.client === bound ? lastShown : undefined)
+    );
+  });
+  $effect(() => {
+    const bound = boundClient;
+    const found = rows.find((row) => row.client === bound);
+    untrack(() => {
+      if (found !== undefined) lastShown = found;
+    });
+  });
+
+  /** そのアプリの、続けるボタンを持つ通知（G-pending。2.1）。 */
+  function resumableNotices(client: string): ResumableNotice[] {
+    const list: ResumableNotice[] = [];
+    const own = narrowings.get(client);
+    if (own !== undefined && resumableNotice(own))
+      list.push({
+        id: own.op?.operationId ?? String(own.narrowedAt ?? ""),
+        phase: own.phase,
+        saving: savingText(own, false),
+      });
+    for (const [operationId, entry] of earlier)
+      if (entry.client === client && resumableNotice(entry))
+        list.push({
+          id: operationId,
+          phase: entry.phase,
+          saving: savingText(entry, entry.narrowedAt === undefined),
+        });
+    return list;
+  }
+
+  /** 開いているシートのガード: 送信中（G-send）＞ 未確定（G-pending）＞ なし（2.1）。 */
+  const clientGuard = $derived.by<SheetGuard | null>(() => {
+    const bound = boundClient;
+    if (bound === undefined) return null;
+    if (inFlight?.client === bound) return sendGuard(inFlight.seq);
+    return pendingGuard(resumableNotices(bound));
+  });
+
+  /** カードの開くボタン（1.2）。ブロック中の行は、解除の欄を開いた状態で出す（押した時点の行の世代と基準 B）。 */
+  function openClient(row: ClientRow, unblock = false): void {
+    if (sheets.sheet !== null) return;
+    boundClient = row.client;
+    void sheets.open("client", { c: clientPrefix(row.client) });
+    // `open` は、開くと決めたら同期の間に `sheet` を置く（開かなかったら束ねを外す）。
+    if (openKind() !== "client") {
+      boundClient = undefined;
+      return;
+    }
+    if (unblock) startUnblock(row);
+  }
+
+  function openKind(): string | undefined {
+    return sheets.sheet?.kind;
+  }
+
+  function startUnblock(row: ClientRow): void {
+    template = "minimal";
+    editing = {
+      client: row.client,
+      kind: "unblock",
+      generation: row.session?.generation ?? 0,
+      basis: row.startBasis,
+    };
+  }
+
+  function startReauthorize(row: ClientRow): void {
+    editing = {
+      client: row.client,
+      kind: "reauthorize",
+      generation: row.session?.generation ?? 0,
+      basis: row.startBasis,
+      row: $state.snapshot(row),
+    };
+  }
+
+  /** 今の一覧の、その行の確かめの段階（行が無ければ null）。 */
+  function currentStage(client: string): string | null {
+    const latest = rows.find((row) => row.client === client);
+    return latest === undefined ? null : questionStage(latest);
+  }
+
+  /** 切断の確かめ（2.7）。窓を開いた時点の行の写しを渡す（更新で新しい接続に変わっていても、その接続は切らない）。 */
+  function askLogout(row: ClientRow): void {
+    const shown = $state.snapshot(row);
+    sheets.ask(
+      clientQuestions.logout(shown),
+      () => currentStage(shown.client),
+      () => void logout(shown),
+    );
+  }
+
+  /** ブロックの確かめ（2.7・8 章の 2）。 */
+  function askBlock(row: ClientRow): void {
+    const shown = $state.snapshot(row);
+    sheets.ask(
+      clientQuestions.block(shown, shared),
+      () => currentStage(shown.client),
+      () => void restrict(shown, "block", "ブロックしました。"),
+    );
+  }
+
+  /** 一覧の上の文の前置き（起点のアプリの短い鍵。全体の文には付けない）。 */
+  const prefixed = (from: string | undefined, text: string): string =>
+    from === undefined ? text : `${noticeKey(from)} ${text}`;
 </script>
 
 <svelte:head>
@@ -782,39 +1202,55 @@
       あなたの署名を使えるアプリ（Nostr
       クライアント）です。名前やサイトはアプリの申告で、確かめられていません。
     </p>
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
-    {#each narrowingsWithoutRow as [client] (client)}
-      <ClientNotices
-        place="list"
-        {client}
-        entry={narrowings.get(client)}
-        {busy}
-        {shared}
-        {listFailed}
-        onresume={resumeReapproval}
-        ondiscard={discardCopy}
-      />
+    <!-- 一覧の上（docs/ui-s6-plan.md 1.4）: 全体の文と、シートを開いていないアプリの操作の通知（短い鍵つき）。 -->
+    {#if error && placeOf(errorFrom, boundClient) === "list"}
+      <p class="error" role="alert">{prefixed(errorFrom, error)}</p>
+    {/if}
+    {#each narrowings as [client, entry] (client)}
+      {#if placeOf(client, boundClient) === "list"}
+        <ClientNotices
+          place="list"
+          {client}
+          {entry}
+          {busy}
+          {shared}
+          {listFailed}
+          onresume={resumeReapproval}
+          ondiscard={discardCopy}
+        />
+      {/if}
     {/each}
     {#each earlier as [operationId, entry] (operationId)}
       <!-- 同じアプリの次の操作で退けた、前の操作（操作ごと。まだ続けられる）。単段の操作のメモリの写しも、ここに出す。 -->
-      <ClientNotices
-        place="list"
-        client={entry.client}
-        {entry}
-        single={entry.narrowedAt === undefined}
-        testid="earlier-narrowing"
-        {busy}
-        {shared}
-        {listFailed}
-        onresume={resumeReapproval}
-        ondiscard={discardCopy}
-      />
+      {#if placeOf(entry.client, boundClient) === "list"}
+        <ClientNotices
+          place="list"
+          client={entry.client}
+          {entry}
+          single={entry.narrowedAt === undefined}
+          testid="earlier-narrowing"
+          {busy}
+          {shared}
+          {listFailed}
+          onresume={resumeReapproval}
+          ondiscard={discardCopy}
+        />
+      {/if}
     {/each}
-    {#each stoppedWithoutRow as [client, message] (client)}
-      <p class="error" role="alert">{noticeKey(client)} {message}</p>
+    {#each stopped as [client, message] (client)}
+      {#if placeOf(client, boundClient) === "list"}
+        <p class="error" role="alert">{noticeKey(client)} {message}</p>
+      {/if}
+    {/each}
+    {#each markNotes as [client, note] (client)}
+      {#if client !== ALL_MARKS && placeOf(client, boundClient) === "list"}
+        {@render markNote(client, note, true)}
+      {/if}
     {/each}
     {#if newer > 0}<p class="warning" role="status" data-testid="newer-copies">{NEWER_COPY}</p>{/if}
-    {#if notice}<p class="success" role="status">{notice}</p>{/if}
+    {#if notice && placeOf(noticeFrom, boundClient) === "list"}
+      <p class="success" role="status">{prefixed(noticeFrom, notice)}</p>
+    {/if}
     {#if sheets.sheet?.kind !== "connect"}
       <ConnectResults flow={connectFlow} onOpen={() => void sheets.open("connect")} />
     {/if}
@@ -875,273 +1311,33 @@
             </p>
           {/if}
         {/if}
-        {#if narrowings.has(row.client)}
-          <ClientNotices
-            place="card"
-            client={row.client}
-            entry={narrowings.get(row.client)}
-            {busy}
-            {shared}
-            {listFailed}
-            onresume={resumeReapproval}
-            ondiscard={discardCopy}
-          />
-        {/if}
-        {#if stopped.has(row.client)}
-          <p class="error" role="alert">{stopped.get(row.client)}</p>
-        {/if}
-
-        {#if editing?.client === row.client && editing.kind === "unblock"}
-          {#if shared}
-            <TemplateChoice requested={null} showClaims={false} bind:template />
-            <div class="actions">
-              <button type="button" disabled={busy} onclick={unblockShared}>
-                解除して承認する
-              </button>
-              <button type="button" class="secondary" onclick={() => (editing = undefined)}>
-                やめる
-              </button>
-            </div>
+        <!-- 操作と通知はシートへ移した（1.1・1.4）。カードには開くボタンを一つだけ置く（1.2）。 -->
+        <div class="actions">
+          {#if row.blocked}
+            <button type="button" disabled={busy} onclick={() => openClient(row, true)}>
+              ブロックを解除する
+            </button>
+          {:else if status.id === "connected"}
+            <button
+              type="button"
+              class="secondary"
+              aria-haspopup="dialog"
+              disabled={busy}
+              onclick={() => openClient(row)}
+            >
+              権限
+            </button>
           {:else}
-            <PermissionEditor
-              initial={MINIMAL_PERMISSIONS}
-              submitLabel="解除して承認する"
-              {busy}
-              onsubmit={approve}
-              oncancel={() => {
-                editing = undefined;
-              }}
-            />
+            <button
+              type="button"
+              class="secondary"
+              aria-haspopup="dialog"
+              onclick={() => openClient(row)}
+            >
+              詳細
+            </button>
           {/if}
-        {:else if editing?.client === row.client}
-          <PermissionEditor
-            initial={row.permissions !== undefined && row.permissions.methods.length > 0
-              ? row.permissions
-              : MINIMAL_PERMISSIONS}
-            submitLabel="この権限にする"
-            {busy}
-            onsubmit={approve}
-            oncancel={() => {
-              editing = undefined;
-            }}
-          />
-        {:else if confirming?.client === row.client}
-          {@const target = confirming}
-          <div class="strong" role="group" aria-labelledby={`end-${row.client}`}>
-            <p class="hd" id={`end-${row.client}`}>
-              <Icon name="unlink" />このアプリを切断しますか？
-            </p>
-            <p>
-              このアプリからの署名の依頼を止め、サーバの記録も切断にします。つなぎ直すには、あらためて承認が必要です。
-            </p>
-          </div>
-          <div class="actions">
-            <!-- 確認を開いたときの行を渡す（更新で新しい接続に変わっていても、その接続は切らない）。 -->
-            <button type="button" class="danger" disabled={busy} onclick={() => logout(target)}>
-              切断する
-            </button>
-            <button type="button" class="secondary" onclick={() => (confirming = undefined)}>
-              やめる
-            </button>
-          </div>
-        {:else}
-          <div class="actions">
-            {#if row.blocked}
-              <button
-                type="button"
-                disabled={busy}
-                onclick={() => {
-                  template = "minimal";
-                  editing = {
-                    client: row.client,
-                    kind: "unblock",
-                    generation: row.session?.generation ?? 0,
-                    basis: row.startBasis,
-                  };
-                }}
-              >
-                ブロックを解除する
-              </button>
-            {:else}
-              {#if status.id === "connected"}
-                <button
-                  type="button"
-                  class="secondary"
-                  aria-expanded={open === row.client}
-                  aria-controls={`perm-${row.client}`}
-                  disabled={busy}
-                  onclick={() => (open = open === row.client ? undefined : row.client)}
-                >
-                  権限
-                </button>
-              {/if}
-              {#if row.logoutPending || stopped.has(row.client)}
-                <button type="button" class="secondary" disabled={busy} onclick={() => logout(row)}>
-                  切断を再試行する
-                </button>
-              {:else if row.session?.state === "known" && status.id !== "logging_out"}
-                <button
-                  type="button"
-                  class="danger"
-                  disabled={busy}
-                  onclick={() => (confirming = $state.snapshot(row))}
-                >
-                  切断
-                </button>
-              {/if}
-              {#if status.id !== "connected"}
-                <button
-                  type="button"
-                  class="danger"
-                  disabled={busy}
-                  onclick={() => restrict(row, "block", "ブロックしました。")}
-                >
-                  ブロックする
-                </button>
-              {/if}
-            {/if}
-          </div>
-        {/if}
-
-        {#if open === row.client && status.id === "connected" && editing === undefined && confirming?.client !== row.client}
-          <section class="perm-panel" id={`perm-${row.client}`} aria-label="このアプリの権限">
-            <h3 class="section">確認なしで署名する種類</h3>
-            {#if shared}
-              <div class="list switches">
-                {#each switches as item (item.kind)}
-                  <label class="inline switch-row">
-                    <input
-                      type="checkbox"
-                      role="switch"
-                      class="sw"
-                      checked={item.on}
-                      disabled={busy}
-                      onchange={(event) => {
-                        // 表示は保存した結果（取り直した一覧）に従う。押した時点では元に戻し、確定後に反映する。
-                        const on = event.currentTarget.checked;
-                        event.currentTarget.checked = item.on;
-                        setKind(row, item.kind, on);
-                      }}
-                    />
-                    <span class="tx">
-                      <b>{item.label}</b>
-                      <span>{item.on ? "確認なしで署名" : "署名のたびに確認"}</span>
-                    </span>
-                  </label>
-                {/each}
-              </div>
-            {:else}
-              <!-- 版 1 は表示だけ。変えるときは「詳しく設定する」（従来の編集）。 -->
-              {@const granted = switches.filter((item) => item.on)}
-              <ul class="list" aria-label="確認なしで署名する種類の一覧">
-                {#each granted as item (item.kind)}
-                  <li><span class="tx"><b>{item.label}</b></span></li>
-                {:else}
-                  <li><span class="tx"><span>ありません。</span></span></li>
-                {/each}
-              </ul>
-            {/if}
-            {#each largeRanges(row) as range (`${range.from}-${range.to}`)}
-              <ul class="list" aria-label="旧版の大きな範囲">
-                <li>
-                  <span class="tx">
-                    <b>旧版の範囲 kind {range.from}-{range.to}</b>
-                    <span>
-                      上に出ていない通常の種類も、ほかに {range.hidden} 種類、確認なしで署名します。
-                    </span>
-                  </span>
-                  {#if shared}
-                    <button
-                      type="button"
-                      class="secondary small"
-                      disabled={busy}
-                      onclick={() => revokeWholeRange(row, range)}
-                    >
-                      範囲をまとめて取り消す
-                    </button>
-                  {/if}
-                </li>
-              </ul>
-            {/each}
-            {#if shared}
-              <p class="muted small" data-testid="shared-note">{SHARED_KIND_NOTE}</p>
-              <p class="muted small">{SHARED_GRANT_NOTE}</p>
-              {#if (row.permissionsV2?.legacyKindRanges ?? []).length > 0}
-                <p class="notice" data-testid="legacy-ranges">
-                  旧版で許可した範囲: kind {formatKindRanges(
-                    row.permissionsV2?.legacyKindRanges ?? [],
-                  )}。
-                  範囲の中の通常の種類は確認なしで署名します。上のスイッチで一つずつ切れます（大きな範囲は、上の「範囲をまとめて取り消す」で取り消せます）。
-                </p>
-              {/if}
-              <h3 class="section">「今後自動」にした個別の許可</h3>
-              {@const grants = cryptoGrants(row, userKey)}
-              {#if grants.length === 0}
-                <p class="muted small">ありません。</p>
-              {:else}
-                <ul class="list" aria-label="個別の許可の一覧">
-                  {#each grants as grant (`${grant.method}:${grant.peer}`)}
-                    <li>
-                      <span class="ic"><Icon name="key" /></span>
-                      <span class="tx">
-                        <b>{grant.title}</b>
-                        <span class={grant.warning ? "warn-text" : ""}>{grant.note}</span>
-                      </span>
-                      <button
-                        type="button"
-                        class="secondary small"
-                        disabled={busy}
-                        aria-label={`「${grant.title}」を取り消す`}
-                        onclick={() => revokeGrant(row, grant)}
-                      >
-                        取り消す
-                      </button>
-                    </li>
-                  {/each}
-                </ul>
-              {/if}
-            {:else}
-              <p class="muted small">
-                ここに無い種類は確認なしでは署名しません（従来の方式では拒否します）。メソッドや範囲は「詳しく設定する」で変えられます。
-              </p>
-              <div class="actions">
-                <button
-                  type="button"
-                  class="secondary"
-                  disabled={busy}
-                  onclick={() =>
-                    (editing = {
-                      client: row.client,
-                      kind: "reauthorize",
-                      generation: row.session?.generation ?? 0,
-                      basis: row.startBasis,
-                      row: $state.snapshot(row),
-                    })}
-                >
-                  詳しく設定する
-                </button>
-              </div>
-            {/if}
-            <div class="actions">
-              <button
-                type="button"
-                class="secondary"
-                disabled={busy}
-                onclick={() => restrict(row, "revoke", "権限を取り消しました。")}
-              >
-                すべての許可を取り消す
-              </button>
-              <button
-                type="button"
-                class="danger"
-                disabled={busy}
-                onclick={() => restrict(row, "block", "ブロックしました。")}
-              >
-                ブロックする
-              </button>
-            </div>
-          </section>
-        {/if}
+        </div>
       </li>
     {/snippet}
 
@@ -1197,6 +1393,36 @@
   {/if}
 </main>
 
+{#snippet markNote(
+  client: string,
+  note: { text: string; check?: true; resend?: MarkView; warning?: true },
+  listed: boolean,
+)}
+  <div data-testid="once-mark" data-client={client}>
+    <p class={note.warning === true || note.check === true ? "warning" : "notice"} role="status">
+      {listed && client !== ALL_MARKS ? `${noticeKey(client)} ${note.text}` : note.text}
+    </p>
+    {#if note.check === true}
+      {@const view = note.resend}
+      <div class="actions">
+        {#if view !== undefined}
+          <button type="button" disabled={busy} onclick={() => void resendPrevious(client, view)}>
+            前の操作を続ける
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="secondary"
+          disabled={busy}
+          onclick={() => void recheck(client === ALL_MARKS ? (boundClient ?? client) : client)}
+        >
+          確かめる
+        </button>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
 {#if sheets.sheet?.kind === "connect"}
   <ConnectPanel
     controller={sheets}
@@ -1205,4 +1431,86 @@
       sheets.requestClose("close");
     }}
   />
+{:else if sheets.sheet?.kind === "client" && sheetRow !== undefined}
+  {@const row = sheetRow}
+  <ClientDetailSheet
+    controller={sheets}
+    {row}
+    status={clientStatus(row, ending === row.client)}
+    {shared}
+    {busy}
+    {userKey}
+    editing={editing?.client === row.client ? editing.kind : undefined}
+    bind:template
+    retryLogout={row.logoutPending || stopped.has(row.client)}
+    onunblock={() => {
+      startUnblock(row);
+    }}
+    onreauthorize={() => {
+      startReauthorize(row);
+    }}
+    oncanceledit={() => {
+      editing = undefined;
+    }}
+    onapprove={approve}
+    onunblockshared={unblockShared}
+    onsetkind={(kind, on) => {
+      setKind(row, kind, on);
+    }}
+    onrevokegrant={(grant) => {
+      revokeGrant(row, grant);
+    }}
+    onrevokerange={(range) => {
+      revokeWholeRange(row, range);
+    }}
+    onrevokeall={() => void restrict(row, "revoke", "権限を取り消しました。")}
+    onblock={() => {
+      askBlock(row);
+    }}
+    onlogout={() => {
+      askLogout(row);
+    }}
+    onretrylogout={() => void logout(row)}
+  >
+    {#snippet notices()}
+      <!-- このアプリの通知（1.4 の `placeOf` がシートの側のもの）。鍵の前置きは付けない（今のカードの中と同じ）。 -->
+      {#if error && errorFrom === row.client}<p class="error" role="alert">{error}</p>{/if}
+      {#each earlier as [operationId, entry] (operationId)}
+        {#if entry.client === row.client}
+          <ClientNotices
+            place="sheet"
+            client={entry.client}
+            {entry}
+            single={entry.narrowedAt === undefined}
+            testid="earlier-narrowing"
+            {busy}
+            {shared}
+            {listFailed}
+            onresume={resumeReapproval}
+            ondiscard={discardCopy}
+          />
+        {/if}
+      {/each}
+      {#if notice && noticeFrom === row.client}<p class="success" role="status">{notice}</p>{/if}
+      {#if narrowings.has(row.client)}
+        <ClientNotices
+          place="sheet"
+          client={row.client}
+          entry={narrowings.get(row.client)}
+          {busy}
+          {shared}
+          {listFailed}
+          onresume={resumeReapproval}
+          ondiscard={discardCopy}
+        />
+      {/if}
+      {#if stopped.has(row.client)}
+        <p class="error" role="alert">{stopped.get(row.client)}</p>
+      {/if}
+      {@const own = markNotes.get(row.client)}
+      {@const all = markNotes.get(ALL_MARKS)}
+      {#if all !== undefined}{@render markNote(ALL_MARKS, all, false)}{/if}
+      {#if own !== undefined}{@render markNote(row.client, own, false)}{/if}
+    {/snippet}
+  </ClientDetailSheet>
 {/if}

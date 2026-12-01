@@ -3,7 +3,9 @@
 //
 // main の `/clients` で今できる順を、操作と止まる位置ごとの固定したシナリオにして、main の値を記録する。S6a の製品の
 // 動作は main と同じ（`clientEnv()` は今の関数そのもの、通知の部品は今の DOM のまま）なので、ここで通る値が main の値。
-// S6b はこの試験を変えずに通す。S6 で良くなる順だけ、期待を main の値以下に書き換え、その行に「S6 で減る」と書く。
+// S6b はこの試験の値を変えずに通す。S6 で良くなる順だけ、期待を main の値以下に書き換え、その行に「S6 で減る」と書く。
+// UI-S6b（L121 の N2）: 手順だけをシートへ移した（カードの「権限」はシートを開き、操作・確かめの窓はシートの上）。
+// 後ろの「一覧を更新する」はシートを閉じてから押す。画面の文は、`main` と開いているシートの両方から読む。
 //
 // 処理は作り物（`routes/ui-harness/harness-clients.ts`）。見るものは、画面の側の値:
 // - 関数の呼び出し（`calls`。作り物の関数ごとの回数）と、その順と引数の要約（`sent`）。
@@ -16,46 +18,37 @@
 // 待ち方（直し 1 の P3）: 各順は、その順で増えるはずの呼び出しが作り物に着いたことを `expect.poll` で確かめてから、
 // 「一覧を更新する」が押せる（`busy` が解けた）のを待つ。
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { PAGE_BASELINE, type PageObserved } from "./clients-regression-baseline.ts";
+import {
+  expected,
+  PAGE_BASELINE,
+  PAGE_S6B,
+  type PageObserved,
+} from "./clients-regression-baseline.ts";
+import {
+  BLOCKED,
+  block,
+  button,
+  callsOf,
+  card,
+  clientSheet,
+  clientsLog,
+  closeClientSheet,
+  confirmLogout,
+  CONNECTED,
+  ENDING,
+  foreground,
+  held,
+  hook,
+  idle,
+  loaded,
+  markCount,
+  openClient,
+  start,
+  sync,
+  texts,
+  type ClientsLog,
+} from "./clients-support.ts";
 import { useHarnessApp } from "./real-entry.ts";
-
-const CONNECTED = "a1".repeat(32);
-const BLOCKED = "b2".repeat(32);
-const ENDING = "c3".repeat(32);
-
-interface ClientsLog {
-  calls: Record<string, number>;
-  sent: string[];
-  logoutIds: string[];
-}
-
-type Hook =
-  | "hold"
-  | "next"
-  | "release"
-  | "failList"
-  | "failStorage"
-  | "dropSavedLogout"
-  | "settle"
-  | "logoutResume";
-
-async function hook(page: Page, name: Hook, ...args: string[]): Promise<void> {
-  await page.evaluate(
-    ([key, values]) => {
-      const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
-      const clients = hooks["clients"] as Record<string, (...values: string[]) => void>;
-      clients[key]?.(...values);
-    },
-    [name, args] as const,
-  );
-}
-
-function clientsLog(page: Page): Promise<ClientsLog> {
-  return page.evaluate(() => {
-    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
-    return (hooks["clients"] as { log: () => ClientsLog }).log();
-  });
-}
 
 /**
  * 画面で見える行の状態: カードごとに「短い鍵 状態の札」。終了した接続（折りたたみの中）は「（終了）」を付ける。
@@ -89,50 +82,10 @@ async function cards(page: Page): Promise<string[]> {
   ];
 }
 
-function held(page: Page): Promise<number> {
-  return page.evaluate(() => {
-    const hooks = Reflect.get(globalThis, "rimeUiHarness") as Record<string, unknown>;
-    return (hooks["clients"] as { held: () => number }).held();
-  });
-}
-
-/** 画面の文（`main` の role=status・role=alert。表示の順）。 */
-async function texts(page: Page): Promise<string[]> {
-  const all = await page.getByRole("main").locator("[role=status], [role=alert]").allTextContents();
-  return all.map((text) => text.replaceAll(/\s+/gu, " ").trim());
-}
-
-function card(page: Page, client: string): Locator {
-  return page.locator("li.app-card").filter({ hasText: `C ${client.slice(0, 8)}…` });
-}
-
-function button(scope: Page | Locator, name: string): Locator {
-  return scope.getByRole("button", { name, exact: true });
-}
-
-type Seeds = Omit<NonNullable<Parameters<typeof useHarnessApp>[1]["clients"]>, "shared">;
-
-async function start(page: Page, shared: boolean, seeds: Seeds = {}): Promise<void> {
-  await useHarnessApp(page, { phase: "ready", clients: { shared, ...seeds } });
-  await page.goto("/clients");
-  await loaded(page);
-}
-
-async function loaded(page: Page): Promise<void> {
-  await expect(page.getByRole("heading", { level: 1, name: "接続アプリ" })).toBeVisible();
-  await expect(card(page, CONNECTED)).toBeVisible();
-  await expect(button(page, "一覧を更新する")).toBeEnabled();
-}
-
-/** 操作の後の、一覧の読み直しまで終わるのを待つ。 */
-async function idle(page: Page): Promise<void> {
-  await expect(button(page, "一覧を更新する")).toBeEnabled();
-}
-
 async function openPermissions(page: Page): Promise<Locator> {
-  const target = card(page, CONNECTED);
-  await button(target, "権限").click();
-  const panel = target.getByRole("region", { name: "このアプリの権限" });
+  // UI-S6b: 権限の欄は、カードの「権限」で開くシートの中（docs/ui-s6-plan.md 1.1）。
+  const sheet = await openClient(page, CONNECTED);
+  const panel = sheet.getByRole("region", { name: "このアプリの権限" });
   await expect(panel).toBeVisible();
   return panel;
 }
@@ -154,11 +107,6 @@ function delta(
     sent: after.sent.slice(before.sent.length),
     logoutIds: after.logoutIds.slice(before.logoutIds.length),
   };
-}
-
-/** その関数の呼び出しの数（作り物の記録）。 */
-async function callsOf(page: Page, name: string): Promise<number> {
-  return (await clientsLog(page)).calls[name] ?? 0;
 }
 
 /**
@@ -189,37 +137,22 @@ async function step(
   };
 }
 
-/** 前面に戻る（`visibilitychange`）。 */
-async function foreground(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
-}
-
-/** 同期の通知（`rime-account` の `sync`）。 */
-async function sync(page: Page): Promise<void> {
-  await page.evaluate(() => {
-    const channel = new BroadcastChannel("rime-account");
-    // oxlint-disable-next-line unicorn/require-post-message-target-origin -- BroadcastChannel is same-origin
-    channel.postMessage({ type: "sync" });
-    channel.close();
-  });
-}
-
-async function confirmLogout(page: Page, client: string): Promise<void> {
-  const target = card(page, client);
-  await button(target, "切断").click();
-  await expect(target.getByRole("group", { name: "このアプリを切断しますか？" })).toBeVisible();
-  await button(target, "切断する").click();
-}
-
 async function legacyEdit(page: Page, kinds: string): Promise<void> {
-  const target = card(page, CONNECTED);
-  const panel = target.getByRole("region", { name: "このアプリの権限" });
-  if (!(await panel.isVisible())) await button(target, "権限").click();
-  await button(target, "詳しく設定する").click();
-  await target.getByLabel("署名を許す kind").fill(kinds);
-  await button(target, "この権限にする").click();
+  const sheet = await openClient(page, CONNECTED);
+  await button(sheet, "詳しく設定する").click();
+  await sheet.getByLabel("署名を許す kind").fill(kinds);
+  await button(sheet, "この権限にする").click();
+}
+
+/** 開いている確かめの窓の数。 */
+function confirmWindowCount(page: Page): Promise<number> {
+  return page.getByRole("alertdialog").count();
+}
+
+/** 後ろの「一覧を更新する」を押す（シートを開いていたら、先に閉じる。シートは後ろのページを操作させない）。 */
+async function refresh(page: Page): Promise<void> {
+  await closeClientSheet(page);
+  await button(page, "一覧を更新する").click();
 }
 
 test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () => {
@@ -228,15 +161,15 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     expect({
       ...(await step(page, async () => {}, { quiet: true })),
       cards: await cards(page),
-    }).toEqual(PAGE_BASELINE["M1 shared open"]);
+    }).toEqual(expected("M1 shared open"));
     let panel = await openPermissions(page);
     expect(
       await step(page, () => panel.getByRole("switch", { checked: false }).first().click()),
-    ).toEqual(PAGE_BASELINE["M1 shared kind on"]);
-    panel = card(page, CONNECTED).getByRole("region", { name: "このアプリの権限" });
+    ).toEqual(expected("M1 shared kind on"));
+    panel = clientSheet(page).getByRole("region", { name: "このアプリの権限" });
     expect(
       await step(page, () => panel.getByRole("switch", { checked: true }).first().click()),
-    ).toEqual(PAGE_BASELINE["M1 shared kind off"]);
+    ).toEqual(expected("M1 shared kind off"));
     expect(
       await step(page, () =>
         panel
@@ -244,46 +177,46 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
           .first()
           .click(),
       ),
-    ).toEqual(PAGE_BASELINE["M1 shared revoke scope"]);
+    ).toEqual(expected("M1 shared revoke scope"));
     expect(await step(page, () => button(panel, "範囲をまとめて取り消す").click())).toEqual(
-      PAGE_BASELINE["M1 shared revoke range"],
+      expected("M1 shared revoke range"),
     );
     expect(await step(page, () => button(panel, "すべての許可を取り消す").click())).toEqual(
-      PAGE_BASELINE["M1 shared revoke all"],
+      expected("M1 shared revoke all"),
     );
-    expect(await step(page, () => button(panel, "ブロックする").click(), { cards: true })).toEqual(
-      PAGE_BASELINE["M1 shared block"],
+    expect(await step(page, () => block(page, panel), { cards: true })).toEqual(
+      expected("M1 shared block"),
     );
     expect(
       await step(
         page,
         async () => {
-          await button(card(page, BLOCKED), "ブロックを解除する").click();
-          await button(card(page, BLOCKED), "解除して承認する").click();
+          // ブロック中の行の「ブロックを解除する」は、解除の欄を開いたシートを出す（docs/ui-s6-plan.md 1.2）。
+          const sheet = await openClient(page, BLOCKED);
+          await button(sheet, "解除して承認する").click();
         },
         { cards: true },
       ),
-    ).toEqual(PAGE_BASELINE["M1 shared unblock"]);
+    ).toEqual(expected("M1 shared unblock"));
     expect(
       await step(page, () => confirmLogout(page, BLOCKED), { cards: true, ids: true }),
-    ).toEqual(PAGE_BASELINE["M1 shared logout"]);
+    ).toEqual(expected("M1 shared logout"));
   });
 
   test("M1 版 1: 詳しく設定する（広げる・減らす）・すべて取り消す・ブロック", async ({ page }) => {
     await start(page, false);
     expect(await step(page, () => legacyEdit(page, "1-20"), { cards: true })).toEqual(
-      PAGE_BASELINE["M1 legacy widen"],
+      expected("M1 legacy widen"),
     );
     expect(await step(page, () => legacyEdit(page, "1-5"), { cards: true })).toEqual(
-      PAGE_BASELINE["M1 legacy narrow"],
+      expected("M1 legacy narrow"),
     );
-    const panel = card(page, CONNECTED).getByRole("region", { name: "このアプリの権限" });
-    if (!(await panel.isVisible())) await button(card(page, CONNECTED), "権限").click();
+    const panel = await openPermissions(page);
     expect(await step(page, () => button(panel, "すべての許可を取り消す").click())).toEqual(
-      PAGE_BASELINE["M1 legacy revoke all"],
+      expected("M1 legacy revoke all"),
     );
-    expect(await step(page, () => button(panel, "ブロックする").click(), { cards: true })).toEqual(
-      PAGE_BASELINE["M1 legacy block"],
+    expect(await step(page, () => block(page, panel), { cards: true })).toEqual(
+      expected("M1 legacy block"),
     );
   });
 
@@ -294,25 +227,25 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     const panel = await openPermissions(page);
     await hook(page, "hold", "restrictClient");
     const blocking = await step(page, async () => {
-      await button(panel, "ブロックする").click();
+      await block(page, panel);
       await expect.poll(() => held(page)).toBe(1);
       await expect(button(panel, "ブロックする")).toBeDisabled();
       await button(panel, "ブロックする").click({ force: true });
       await hook(page, "release");
     });
-    expect(blocking).toEqual(PAGE_BASELINE["M2 block pressed twice while sending"]);
+    expect(blocking).toEqual(expected("M2 block pressed twice while sending"));
 
     await hook(page, "hold", "unblockClient");
     expect(
       await step(page, async () => {
-        await button(card(page, BLOCKED), "ブロックを解除する").click();
-        await button(card(page, BLOCKED), "解除して承認する").click();
+        const sheet = await openClient(page, BLOCKED);
+        await button(sheet, "解除して承認する").click();
         await expect.poll(() => held(page)).toBe(1);
-        await expect(button(card(page, BLOCKED), "解除して承認する")).toBeDisabled();
-        await button(card(page, BLOCKED), "解除して承認する").click({ force: true });
+        await expect(button(sheet, "解除して承認する")).toBeDisabled();
+        await button(sheet, "解除して承認する").click({ force: true });
         await hook(page, "release");
       }),
-    ).toEqual(PAGE_BASELINE["M2 unblock pressed twice while sending"]);
+    ).toEqual(expected("M2 unblock pressed twice while sending"));
 
     await hook(page, "hold", "logoutClient");
     expect(
@@ -322,18 +255,18 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
           await confirmLogout(page, BLOCKED);
           await expect.poll(() => held(page)).toBe(1);
           // 送信中は、確認が閉じ、行は「ログアウト中」。切断・切断する・切断を再試行するのどれも出ない（押せない）。
-          const target = card(page, BLOCKED);
-          await expect(target.getByTestId("status")).toHaveText("ログアウト中");
+          await expect(card(page, BLOCKED).getByTestId("status")).toHaveText("ログアウト中");
+          await expect(confirmWindowCount(page)).resolves.toBe(0);
           await Promise.all(
             ["切断", "切断する", "切断を再試行する"].map((name) =>
-              expect(button(target, name)).toHaveCount(0),
+              expect(button(clientSheet(page), name)).toHaveCount(0),
             ),
           );
           await hook(page, "release");
         },
         { ids: true },
       ),
-    ).toEqual(PAGE_BASELINE["M2 logout pressed twice while sending"]);
+    ).toEqual(expected("M2 logout pressed twice while sending"));
   });
 
   test("M2: 送信中に「切断を再試行する」をもう一度押す（保存した切断の行）", async ({ page }) => {
@@ -343,7 +276,7 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
       await step(
         page,
         async () => {
-          const target = card(page, ENDING);
+          const target = await openClient(page, ENDING);
           await button(target, "切断を再試行する").click();
           await expect.poll(() => held(page)).toBe(1);
           // 行は残るので、二度目を試みる。ボタンは押せず、呼び出しは増えない。
@@ -354,7 +287,7 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
         },
         { ids: true, cards: true },
       ),
-    ).toEqual(PAGE_BASELINE["M2 retry logout pressed twice while sending"]);
+    ).toEqual(expected("M2 retry logout pressed twice while sending"));
   });
 
   test("M3: 送信を保留したまま別のルートへ移り、戻って同じ対象に同じ操作", async ({ page }) => {
@@ -362,15 +295,23 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     let panel = await openPermissions(page);
     await hook(page, "hold", "restrictClient");
     const before = await clientsLog(page);
-    await button(panel, "ブロックする").click();
+    await block(page, panel);
     await expect.poll(() => held(page)).toBe(1);
+    // 送信中（G-send）のシートは「閉じる…」の確かめの窓で閉じる（操作は止まらない）。後ろの下のタブで別のルートへ。
+    await closeClientSheet(page);
     await page.getByRole("link", { name: "ホーム", exact: true }).click();
     await expect(page).toHaveURL(/\/$/u);
     await page.getByRole("link", { name: "アプリ", exact: true }).click();
     await loaded(page);
     panel = await openPermissions(page);
-    await button(panel, "ブロックする").click();
-    await expect.poll(() => held(page)).toBe(2);
+    // S6 で減る（2.3 の 1）: 同じ文書の表に前の (C) が走っているので、送らずに一行（S6a: 二回目も送り、held 2）。
+    await block(page, panel);
+    await expect(
+      clientSheet(page).getByText(
+        "このアプリへの前の操作を、この画面でまだ送っています。終わるまで待ってください。",
+      ),
+    ).toBeVisible();
+    expect(await held(page)).toBe(1);
     await hook(page, "release");
     await idle(page);
     const { logoutIds: _ids, ...rest } = delta(before, await clientsLog(page));
@@ -378,7 +319,7 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
       ...rest,
       texts: await texts(page),
       cards: await cards(page),
-    }).toEqual(PAGE_BASELINE["M3 block held, away and back, block again"]);
+    }).toEqual(expected("M3 block held, away and back, block again"));
   });
 
   test("M3: 切断を保留したまま別のルートへ移って戻る（戻ったページの再開は、切断のロックを待つ）", async ({
@@ -389,6 +330,7 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     const before = await clientsLog(page);
     await confirmLogout(page, CONNECTED);
     await expect.poll(() => held(page)).toBe(1);
+    await closeClientSheet(page);
     await page.getByRole("link", { name: "ホーム", exact: true }).click();
     await expect(page).toHaveURL(/\/$/u);
     await page.getByRole("link", { name: "アプリ", exact: true }).click();
@@ -414,7 +356,7 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
       logoutIds,
       cards: await cards(page),
       extra: { whileWaiting },
-    }).toEqual(PAGE_BASELINE["M3 logout held, away and back, the new page waits for it"]);
+    }).toEqual(expected("M3 logout held, away and back, the new page waits for it"));
   });
 
   test("M5: 送信の応答の前に再読み込み → 開き直して同じ対象に同じ操作", async ({ page }) => {
@@ -422,18 +364,20 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     let panel = await openPermissions(page);
     await hook(page, "hold", "restrictClient");
     const first = await clientsLog(page);
-    await button(panel, "ブロックする").click();
+    await block(page, panel);
     await expect.poll(() => held(page)).toBe(1);
     const firstDocument = delta(first, await clientsLog(page));
     await page.reload();
+    await closeClientSheet(page);
     await loaded(page);
     const second = await clientsLog(page);
     panel = await openPermissions(page);
-    const after = await step(page, () => button(panel, "ブロックする").click(), { cards: true });
+    // S6 で減る（2.3 の 2）: 前の文書の追記の H が印に残り、応答が無いので送らない（S6a: 二回目も送った）。
+    const after = await step(page, () => block(page, panel), { cards: true, quiet: true });
     expect({
       ...after,
       extra: { firstDocument: firstDocument.calls, secondDocumentOpen: second.calls },
-    }).toEqual(PAGE_BASELINE["M5 block, reload before the reply, block again"]);
+    }).toEqual(expected("M5 block, reload before the reply, block again"));
   });
 
   test("M6: 送信が unavailable で終わった後、一覧を更新して同じ対象に同じ操作", async ({
@@ -442,15 +386,13 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     await start(page, true);
     const panel = await openPermissions(page);
     await hook(page, "next", "restrictClient", "unavailable");
-    expect(await step(page, () => button(panel, "ブロックする").click(), { cards: true })).toEqual(
-      PAGE_BASELINE["M6 block ends unavailable"],
+    expect(await step(page, () => block(page, panel), { cards: true })).toEqual(
+      expected("M6 block ends unavailable"),
     );
-    expect(await step(page, () => button(page, "一覧を更新する").click())).toEqual(
-      PAGE_BASELINE["M6 refresh the list"],
-    );
-    expect(await step(page, () => button(panel, "ブロックする").click(), { cards: true })).toEqual(
-      PAGE_BASELINE["M6 block again"],
-    );
+    expect(await step(page, () => refresh(page))).toEqual(expected("M6 refresh the list"));
+    expect(
+      await step(page, async () => block(page, await openPermissions(page)), { cards: true }),
+    ).toEqual(expected("M6 block again"));
   });
 
   test("M7: 承認し直しの待ち・単段の未確定を、続けるボタン・前面に戻る・同期の通知で再開", async ({
@@ -461,34 +403,34 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     await hook(page, "next", "revokeRange", "narrowed-paused-unsaved");
     expect(
       await step(page, () => button(panel, "範囲をまとめて取り消す").click(), { cards: true }),
-    ).toEqual(PAGE_BASELINE["M7 revoke range paused (unsaved)"]);
+    ).toEqual(expected("M7 revoke range paused (unsaved)"));
     expect(await step(page, () => foreground(page), { until: "resumeApprovals" })).toEqual(
-      PAGE_BASELINE["M7 back to the foreground while paused"],
+      expected("M7 back to the foreground while paused"),
     );
     expect(await step(page, () => sync(page), { until: "resumeApprovals" })).toEqual(
-      PAGE_BASELINE["M7 sync message while paused"],
+      expected("M7 sync message while paused"),
     );
     await hook(page, "settle");
     expect(
       await step(page, () => button(page, "承認し直しを続ける").click(), { cards: true }),
-    ).toEqual(PAGE_BASELINE["M7 continue the re-approval"]);
+    ).toEqual(expected("M7 continue the re-approval"));
 
     await hook(page, "next", "setSignKind", "single-unconfirmed-saved");
     expect(
       await step(page, () => panel.getByRole("switch", { checked: false }).first().click()),
-    ).toEqual(PAGE_BASELINE["M7 kind on unconfirmed (saved)"]);
+    ).toEqual(expected("M7 kind on unconfirmed (saved)"));
     await hook(page, "settle");
     expect(await step(page, () => button(page, "この操作を続ける").click())).toEqual(
-      PAGE_BASELINE["M7 continue the single operation"],
+      expected("M7 continue the single operation"),
     );
 
     await hook(page, "next", "setSignKind", "cancel-pending-unsaved");
     expect(
       await step(page, () => panel.getByRole("switch", { checked: false }).first().click()),
-    ).toEqual(PAGE_BASELINE["M7 kind on cancelling (unsaved)"]);
+    ).toEqual(expected("M7 kind on cancelling (unsaved)"));
     await hook(page, "settle", "stopped");
     expect(await step(page, () => button(page, "取り消しを続ける").click())).toEqual(
-      PAGE_BASELINE["M7 continue the cancel"],
+      expected("M7 continue the cancel"),
     );
   });
 
@@ -497,29 +439,32 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
   }) => {
     await start(page, true, { savedLogout: "failed" });
     expect(
-      await step(page, () => button(card(page, ENDING), "切断を再試行する").click(), {
-        ids: true,
-        cards: true,
-      }),
-    ).toEqual(PAGE_BASELINE["M9 retry the saved logout of the ending row"]);
+      await step(
+        page,
+        async () => button(await openClient(page, ENDING), "切断を再試行する").click(),
+        { ids: true, cards: true },
+      ),
+    ).toEqual(expected("M9 retry the saved logout of the ending row"));
     await hook(page, "next", "logoutClient", "unavailable");
     expect(
       await step(page, () => confirmLogout(page, CONNECTED), { ids: true, cards: true }),
-    ).toEqual(PAGE_BASELINE["M9 logout ends unavailable"]);
+    ).toEqual(expected("M9 logout ends unavailable"));
     await hook(page, "next", "logoutClient", "unavailable");
     expect(
-      await step(page, () => button(card(page, CONNECTED), "切断を再試行する").click(), {
-        ids: true,
-        cards: true,
-      }),
-    ).toEqual(PAGE_BASELINE["M9 retry with the saved copy (same ID)"]);
+      await step(
+        page,
+        async () => button(await openClient(page, CONNECTED), "切断を再試行する").click(),
+        { ids: true, cards: true },
+      ),
+    ).toEqual(expected("M9 retry with the saved copy (same ID)"));
     await hook(page, "dropSavedLogout", CONNECTED);
     expect(
-      await step(page, () => button(card(page, CONNECTED), "切断を再試行する").click(), {
-        ids: true,
-        cards: true,
-      }),
-    ).toEqual(PAGE_BASELINE["M9 retry after the saved copy is gone (new ID)"]);
+      await step(
+        page,
+        async () => button(await openClient(page, CONNECTED), "切断を再試行する").click(),
+        { ids: true, cards: true },
+      ),
+    ).toEqual(expected("M9 retry after the saved copy is gone (new ID)"));
   });
 
   test("M9: 切断が止まった（LogoutStopped）後の「切断を再試行する」", async ({ page }) => {
@@ -527,37 +472,36 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     await hook(page, "next", "logoutClient", "logout-stopped");
     expect(
       await step(page, () => confirmLogout(page, CONNECTED), { ids: true, cards: true }),
-    ).toEqual(PAGE_BASELINE["M9 logout stopped"]);
+    ).toEqual(expected("M9 logout stopped"));
     expect(
-      await step(page, () => button(card(page, CONNECTED), "切断を再試行する").click(), {
-        ids: true,
-        cards: true,
-      }),
-    ).toEqual(PAGE_BASELINE["M9 retry after a stop"]);
+      await step(
+        page,
+        async () => button(await openClient(page, CONNECTED), "切断を再試行する").click(),
+        { ids: true, cards: true },
+      ),
+    ).toEqual(expected("M9 retry after a stop"));
   });
 
   test("M12: 一覧の取得に失敗した後の操作", async ({ page }) => {
     await start(page, true);
-    const panel = await openPermissions(page);
     await hook(page, "failList");
-    expect(await step(page, () => button(page, "一覧を更新する").click())).toEqual(
-      PAGE_BASELINE["M12 refresh fails"],
-    );
-    expect(await step(page, () => button(panel, "ブロックする").click(), { cards: true })).toEqual(
-      PAGE_BASELINE["M12 block after the failure"],
-    );
+    expect(await step(page, () => refresh(page))).toEqual(expected("M12 refresh fails"));
+    expect(
+      await step(page, async () => block(page, await openPermissions(page)), { cards: true }),
+    ).toEqual(expected("M12 block after the failure"));
   });
 
   test("M13: 保存を読めない間の再開と操作", async ({ page }) => {
     await start(page, true);
-    const panel = await openPermissions(page);
     await hook(page, "failStorage");
-    expect(await step(page, () => button(page, "一覧を更新する").click())).toEqual(
-      PAGE_BASELINE["M13 refresh with unreadable storage"],
+    expect(await step(page, () => refresh(page))).toEqual(
+      expected("M13 refresh with unreadable storage"),
     );
-    expect(await step(page, () => button(panel, "すべての許可を取り消す").click())).toEqual(
-      PAGE_BASELINE["M13 revoke all with unreadable storage"],
-    );
+    expect(
+      await step(page, async () =>
+        button(await openPermissions(page), "すべての許可を取り消す").click(),
+      ),
+    ).toEqual(expected("M13 revoke all with unreadable storage"));
   });
 
   test("M7・M9: 保存した承認・解除・切断を、起動で再開する（再開を止めて解く → 確定）", async ({
@@ -577,7 +521,9 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     await expect(page.getByRole("heading", { level: 1, name: "接続アプリ" })).toBeVisible();
     // 起動の再開の途中（一覧はまだ読まない）。
     await expect.poll(() => held(page)).toBe(1);
-    const whileHeld = { texts: await texts(page), log: await clientsLog(page) };
+    // 作り物の権限ログへの追記の記録（UI-S6b で足した `appends`）は、S6a の基準に無いので外して比べる。
+    const { appends: _appends, ...heldLog } = await clientsLog(page);
+    const whileHeld = { texts: await texts(page), log: heldLog };
     await hook(page, "release");
     await expect.poll(() => callsOf(page, "listClients")).toBe(1);
     await idle(page);
@@ -588,7 +534,7 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
       texts: await texts(page),
       cards: await cards(page),
       extra: { whileHeld },
-    }).toEqual(PAGE_BASELINE["M7/M9 boot resumes saved operations, held then confirmed"]);
+    }).toEqual(expected("M7/M9 boot resumes saved operations, held then confirmed"));
   });
 
   test("M7・M9: 起動の再開が決まらない → 前面に戻る → 同期の通知で確定（同じ操作を再開する）", async ({
@@ -611,14 +557,133 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
       sent: log.sent,
       texts: await texts(page),
       cards: await cards(page),
-    }).toEqual(PAGE_BASELINE["M7/M9 boot resume stays unsettled"]);
+    }).toEqual(expected("M7/M9 boot resume stays unsettled"));
     expect(
       await step(page, () => foreground(page), { until: "resumeApprovals", cards: true }),
-    ).toEqual(PAGE_BASELINE["M7/M9 foreground resumes the same operations, still unsettled"]);
+    ).toEqual(expected("M7/M9 foreground resumes the same operations, still unsettled"));
     await hook(page, "settle");
     await hook(page, "logoutResume", "completed");
     expect(await step(page, () => sync(page), { until: "resumeApprovals", cards: true })).toEqual(
-      PAGE_BASELINE["M7/M9 sync resumes the same operations and confirms them"],
+      expected("M7/M9 sync resumes the same operations and confirms them"),
     );
   });
+});
+
+test.describe("5.2.1 の 1 と 4.6 の M6・M9 の足し（UI-S6b）", () => {
+  const PENDING = "前の操作の結果をまだ確かめられていません。";
+
+  test("M9 と 5.2.1 の 1: 初回の切断の追記が結果不明で H も進まず印がある。写しがあれば「切断を再試行する」は同じ ID で続く", async ({
+    page,
+  }) => {
+    await start(page, true);
+    await hook(page, "next", "logoutClient", "append-unknown");
+    const first = await step(page, () => confirmLogout(page, CONNECTED), { ids: true });
+    // 初回: 新しい ID（logout-1）。追記の応答が無い（H = 10 のまま）。結果不明の印が一つ残る。
+    expect(first.logoutIds).toEqual(["logout-1"]);
+    expect((await clientsLog(page)).appends).toEqual(["logout-1 @10 unavailable"]);
+    expect(await markCount(page)).toBe(1);
+    await expect(clientSheet(page).getByText(PENDING)).toBeVisible();
+    // 「切断を再試行する」: 保存した切断の写しがあるので (A)。門と印で止めず、同じ ID で続ける（5.2.1 の 1）。
+    const retry = await step(
+      page,
+      async () => button(await openClient(page, CONNECTED), "切断を再試行する").click(),
+      { ids: true, cards: true, until: "logoutClient" },
+    );
+    expect(retry.logoutIds).toEqual(["logout-1"]);
+    expect(retry.calls["logoutClient"]).toBe(1);
+    expect((await clientsLog(page)).appends).toEqual([
+      "logout-1 @10 unavailable",
+      "logout-1 @10 appended",
+    ]);
+    expect(retry.cards).toContain("C a1a1a1a1…a1a1a1 ログアウト済み（終了）");
+    expect(retry.texts).toContain("ログアウトしました。");
+  });
+
+  test("M9 と 5.2.1 の 1: 押した時点で写しが消えていたら、新しい ID の分岐は門に入る（印がある間は送らない）", async ({
+    page,
+  }) => {
+    await start(page, true);
+    await hook(page, "next", "logoutClient", "append-unknown");
+    await step(page, () => confirmLogout(page, CONNECTED), { ids: true });
+    expect(await markCount(page)).toBe(1);
+    await hook(page, "dropSavedLogout", CONNECTED);
+    // 写しが無い: ロックの中で新しい ID を作る分岐へ。門（結果不明の印）が止める。ID も写しも作らない。
+    const before = await clientsLog(page);
+    await button(await openClient(page, CONNECTED), "切断を再試行する").click();
+    await expect(clientSheet(page).getByText(PENDING)).toBeVisible();
+    await idle(page);
+    const after = await clientsLog(page);
+    expect(after.logoutIds).toEqual(before.logoutIds);
+    expect(after.calls).toEqual(before.calls);
+    expect(after.appends).toEqual(before.appends);
+    // 「確かめる」: 検証済みの head が H のまま → 外さず、「前の操作を続ける」を出す。
+    await button(clientSheet(page), "確かめる").click();
+    await expect(button(clientSheet(page), "前の操作を続ける")).toBeVisible();
+    expect(await markCount(page)).toBe(1);
+    // H + 1 に別の記録 → この試みは着かなかった。印を外すが、切断は保存した写しで同じ ID が印の外で続き得るので、
+    // 「記録なし」とは言わず「確かめられません」の文を一回（直し 1、t319 の F1）。
+    await hook(page, "logState", "other");
+    await button(clientSheet(page), "確かめる").click();
+    await expect(
+      clientSheet(page).getByText(
+        "前の操作が記録されたかは確かめられません。今の許可は一覧で確かめてください。",
+      ),
+    ).toBeVisible();
+    await expect(clientSheet(page).getByText(/権限の記録に書かれていません/u)).toHaveCount(0);
+    expect(await markCount(page)).toBe(0);
+    // 外した後も、一覧を読み直すまでは送らない（2.3 の 2）。読み直すと、新しい ID で切断できる。
+    await button(clientSheet(page), "切断を再試行する").click();
+    await expect(
+      clientSheet(page).getByText(/表示している一覧が古いため、操作を始めませんでした/u),
+    ).toBeVisible();
+    expect((await clientsLog(page)).logoutIds).toEqual(["logout-1"]);
+    await closeClientSheet(page);
+    await button(page, "一覧を更新する").click();
+    await idle(page);
+    const done = await step(page, () => confirmLogout(page, CONNECTED), { ids: true });
+    expect(done.logoutIds).toEqual(["logout-2"]);
+    expect(done.texts).toContain("ログアウトしました。");
+  });
+
+  test("M6（S6 で減る）: 追記の応答が無い後は、一覧を更新しても、試みの状態が決まるまで同じ対象に送らない", async ({
+    page,
+  }) => {
+    await start(page, true);
+    await hook(page, "next", "restrictClient", "append-unknown");
+    const first = await step(page, async () => block(page, await openPermissions(page)), {
+      cards: true,
+    });
+    expect(first.calls["restrictClient"]).toBe(1);
+    expect(await markCount(page)).toBe(1);
+    await closeClientSheet(page);
+    await step(page, () => button(page, "一覧を更新する").click());
+    const again = await step(page, async () => block(page, await openPermissions(page)), {
+      quiet: true,
+    });
+    // S6a の M6 は二回目も送った（restrictClient 2）。S6b は印があるので送らない。
+    expect(again.calls).toEqual({});
+    expect(again.texts).toContain(PENDING);
+    // 応答の無かった追記が着いていた → 「確かめる」で「記録済み」（ブロックの印でも、表の文だけ。4.4 の 30）。
+    await hook(page, "logState", "landed");
+    await button(clientSheet(page), "確かめる").click();
+    await expect(
+      clientSheet(page).getByText(
+        "前の操作は、権限の記録に書かれました。今の状態は一覧で確かめてください。",
+      ),
+    ).toBeVisible();
+    await expect(clientSheet(page).getByText("ブロックしました。")).toHaveCount(0);
+    expect(await markCount(page)).toBe(0);
+  });
+});
+
+test("UI-S6b の意図した差は、どれも S6a の基準より送信・呼び出しを増やさない（4.6・5.2.1 の 2）", () => {
+  for (const [key, { reason, value }] of Object.entries(PAGE_S6B)) {
+    const base = PAGE_BASELINE[key];
+    expect(base, key).toBeDefined();
+    expect(reason.length, key).toBeGreaterThan(0);
+    for (const [name, count] of Object.entries(value.calls))
+      expect(count, `${key} ${name}`).toBeLessThanOrEqual(base?.calls[name] ?? 0);
+    expect(value.sent.length, key).toBeLessThanOrEqual(base?.sent.length ?? 0);
+    expect((value.logoutIds ?? []).length, key).toBeLessThanOrEqual((base?.logoutIds ?? []).length);
+  }
 });

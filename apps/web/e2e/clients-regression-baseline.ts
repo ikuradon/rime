@@ -768,3 +768,116 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     ],
   },
 };
+
+/** S6a の値（必ずある）。 */
+function base(key: string): PageObserved {
+  const value = PAGE_BASELINE[key];
+  if (value === undefined) throw new Error(`no baseline: ${key}`);
+  return value;
+}
+
+/**
+ * UI-S6b の意図した差（docs/ui-s6-plan.md 4.6・5.2.1 の 2）。S6a の値（`PAGE_BASELINE`）はそのまま残し、ここに理由と
+ * S6b の値を書く。どの差も、送信・呼び出しを増やさない（`clients-regression.spec.ts` の最後の試験が確かめる）。
+ * - 置き場所の差（1.4）: カードの中の通知は、シートを閉じている間は一覧の上へ（短い鍵つきの、今の行が無いときの
+ *   形）。文そのものは変えない。`texts` の順と前置きだけが変わる。
+ * - S6 で減る（2.3 の 1・2）: M3・M5。
+ */
+export const PAGE_S6B: Readonly<Record<string, { reason: string; value: PageObserved }>> = {
+  "M3 block held, away and back, block again": {
+    reason:
+      "S6 で減る（2.3 の 1、4.4 の 13）: 戻ったページの同じ対象のブロックは、同じ文書の表に前の (C) が走っているので送らず一行。restrictClient 2 → 1。前の部品の finally の再開と読み直しは今のまま走るが、新しい部品は読み直さないので、行の札は戻った時点の一覧のまま（一覧を更新すると、前の操作の結果が出る。4.4 の 13・15 の続きは別の項目で確かめる）",
+    value: {
+      calls: {
+        listClients: 2,
+        restrictClient: 1,
+        resumeApprovals: 2,
+        resumeLogouts: 1,
+        savedNarrowings: 2,
+      },
+      sent: [
+        "restrictClient a1a1a1a1 block gen 1",
+        "savedNarrowings",
+        "resumeApprovals",
+        "resumeLogouts",
+        "listClients",
+        "savedNarrowings",
+        "resumeApprovals",
+        "listClients",
+      ],
+      texts: ["このアプリへの前の操作を、この画面でまだ送っています。終わるまで待ってください。"],
+      cards: [
+        "C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）、旧版の範囲 kind 40000-50000",
+        "C b2b2b2b2…b2b2b2 ブロック中",
+      ],
+    },
+  },
+  "M5 block, reload before the reply, block again": {
+    reason:
+      "S6 で減る（2.3 の 2、4.4 の 25）: 前の文書の追記の H が印に残り、応答が無いので、開き直した文書は同じ対象に新しい ID を送らず「前の操作の結果をまだ確かめられていません。」。restrictClient 1 → 0（二つの文書の合計 2 → 1）。「確かめる」の後は main と同じ（sheet-clients-guard.spec.ts）",
+    value: {
+      ...base("M5 block, reload before the reply, block again"),
+      calls: {},
+      sent: [],
+      texts: ["前の操作の結果をまだ確かめられていません。"],
+      cards: [
+        "C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）、旧版の範囲 kind 40000-50000",
+        "C b2b2b2b2…b2b2b2 ブロック中",
+      ],
+    },
+  },
+  "M7/M9 boot resumes saved operations, held then confirmed": {
+    reason:
+      "置き場所の差（1.4）: 行のある 2 段の縮小の通知は、カードの中から一覧の上（短い鍵つき）へ。文は同じで、順と前置きだけが変わる",
+    value: {
+      ...base("M7/M9 boot resumes saved operations, held then confirmed"),
+      texts: [
+        "a1a1a1a1…a1a1a1 許可を取り消し、残す許可を承認し直しました。",
+        "中断していたログアウトを完了しました。",
+      ],
+    },
+  },
+  "M7/M9 boot resume stays unsettled": {
+    reason:
+      "置き場所の差（1.4）: 行のある 2 段の縮小の通知は、カードの中から一覧の上（短い鍵つき）へ。文は同じで、順と前置きだけが変わる",
+    value: {
+      ...base("M7/M9 boot resume stays unsettled"),
+      texts: [
+        "ログアウトを完了できませんでした。サーバーに接続できません。接続を確認して、もう一度試してください。",
+        "a1a1a1a1…a1a1a1 取り消しは確定しました。",
+        "残す許可の承認し直しは、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。",
+        "b2b2b2b2…b2b2b2 この操作は、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。この端末に保存したので、ページを閉じても「一覧を更新する」で続けられます。",
+      ],
+    },
+  },
+  "M7/M9 foreground resumes the same operations, still unsettled": {
+    reason:
+      "置き場所の差（1.4）: 行のある 2 段の縮小の通知は、カードの中から一覧の上（短い鍵つき）へ。文は同じで、順と前置きだけが変わる",
+    value: {
+      ...base("M7/M9 foreground resumes the same operations, still unsettled"),
+      texts: [
+        "ログアウトを完了できませんでした。サーバーに接続できません。接続を確認して、もう一度試してください。",
+        "a1a1a1a1…a1a1a1 取り消しは確定しました。",
+        "残す許可の承認し直しは、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。",
+        "b2b2b2b2…b2b2b2 この操作は、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。この端末に保存したので、ページを閉じても「一覧を更新する」で続けられます。",
+      ],
+    },
+  },
+  "M7/M9 sync resumes the same operations and confirms them": {
+    reason:
+      "置き場所の差（1.4）: 行のある 2 段の縮小の通知は、カードの中から一覧の上（短い鍵つき）へ。文は同じで、順と前置きだけが変わる",
+    value: {
+      ...base("M7/M9 sync resumes the same operations and confirms them"),
+      texts: [
+        "a1a1a1a1…a1a1a1 許可を取り消し、残す許可を承認し直しました。",
+        "b2b2b2b2…b2b2b2 この操作は確定しました。",
+        "中断していたログアウトを完了しました。",
+      ],
+    },
+  },
+};
+
+/** 照らす値: S6b の意図した差があればそれ、無ければ S6a の値。 */
+export function expected(key: string): PageObserved {
+  return PAGE_S6B[key]?.value ?? base(key);
+}

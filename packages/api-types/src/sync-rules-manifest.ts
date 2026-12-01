@@ -20,6 +20,13 @@ export const syncRulesManifest = String.raw`{
       "series": 1,
       "decision": "compatible",
       "basis": "F9 R-a1 review allows interleaved same-series release marks during rollout. A diagnosis still covers the newest mark in the range. Legacy acceptance and shared fold decisions are unchanged."
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "e40281abf3f70024b0e41b0479d8731f594c8131a981e2b9a9b8c4610e5a3fe9",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "UI-S6b は、印の別の IndexedDB（client-marks.ts）と、その export を足した。同期の記録・checkpoint・fold・ヘッダの受け入れは変えない。確かめた受理のベクトル: rime-core の compatible_marks_and_repair_grant_vector（現在の規則で再生成し、旧署名・旧印・受理・初期チェックポイントの部分は同一）と repair の 11 件が成功、packages/api-types の sync-rules の試験 2 件が成功、Web の同期の読み取りの試験（apps/web/src/lib/sync、RIME_REQUIRE_WASM=1。repair-vector を含む）27 ファイル 101 件が成功。"
     }
   ]
 }
