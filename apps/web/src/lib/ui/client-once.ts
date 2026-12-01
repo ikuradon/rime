@@ -18,7 +18,7 @@ import type {
   PermissionLog,
   PermissionSnapshot,
 } from "../sync/index.ts";
-import { clientMarkStore } from "../storage/index.ts";
+import { clientMarkStore, withMarkStore } from "../storage/client-marks.ts";
 import { snapshotOf, type ClientSettings } from "./client-settings.ts";
 import type { PendingLogout } from "./client-logout.ts";
 
@@ -205,7 +205,16 @@ export async function publishClientMarks(
   write: readonly ClientMark[] = [],
 ): Promise<void> {
   await store.beforePublish?.(removed);
-  await clientMarkStore.commit(row, removed, write);
+  await withMarkStore("readwrite", (db) => {
+    try {
+      for (const mark of write) db.put(mark);
+      for (const key of removed) db.delete(key);
+      return db.put(row);
+    } catch (cause) {
+      db.transaction.abort();
+      throw cause;
+    }
+  });
   const known = mirror.get(accountId);
   if (known instanceof Map) {
     for (const key of removed) known.delete(key);

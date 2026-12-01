@@ -32,26 +32,9 @@ function openMarks(): Promise<IDBDatabase> {
  * 拒否の受け手を付けてから待つ（要求のエラーがトランザクションの中断にも伝わるとき、拒否は呼び出し側へ一つだけ届き、
  * 未処理の拒否を残さない。t319 の F3）。成功は、トランザクションの完了の後にだけ返す（H を書き終えてから送る。2.3 の 2）。
  */
-export function withMarkStore<T>(
+export async function withMarkStore<T>(
   mode: IDBTransactionMode,
   run: (store: IDBObjectStore) => IDBRequest<T>,
-): Promise<T> {
-  return markTransaction(mode, (store) => {
-    const req = run(store);
-    return new Promise<T>((resolve, reject) => {
-      req.addEventListener("success", () => {
-        resolve(req.result);
-      });
-      req.addEventListener("error", () => {
-        reject(req.error ?? new Error("indexeddb"));
-      });
-    });
-  });
-}
-
-async function markTransaction<T>(
-  mode: IDBTransactionMode,
-  run: (store: IDBObjectStore) => T | Promise<T>,
 ): Promise<T> {
   const db = await openMarks();
   try {
@@ -63,14 +46,18 @@ async function markTransaction<T>(
       tx.addEventListener("abort", () => {
         reject(tx.error ?? new Error("indexeddb abort"));
       });
+      tx.addEventListener("error", () => {
+        reject(tx.error ?? new Error("indexeddb error"));
+      });
     });
     const result = new Promise<T>((resolve, reject) => {
-      try {
-        resolve(run(tx.objectStore(STORE)));
-      } catch (error) {
-        tx.abort();
-        reject(error instanceof Error ? error : new Error("indexeddb transaction"));
-      }
+      const req = run(tx.objectStore(STORE));
+      req.addEventListener("success", () => {
+        resolve(req.result);
+      });
+      req.addEventListener("error", () => {
+        reject(req.error ?? new Error("indexeddb"));
+      });
     });
     // どちらの拒否も、ここで受ける（先に拒否したほうを返す。もう一方の拒否も未処理にならない）。
     const [value] = await Promise.all([result, done]);
@@ -94,15 +81,4 @@ export const clientMarkStore = {
   remove: async (key: string): Promise<void> => {
     await withMarkStore("readwrite", (store) => store.delete(key));
   },
-  /** 世代・区間印の更新と、照合済みの試みの片付けを同時に確定する。 */
-  commit: (
-    row: ClientMarkRow,
-    remove: readonly string[] = [],
-    save: readonly ClientMarkRow[] = [],
-  ): Promise<void> =>
-    markTransaction("readwrite", (store) => {
-      store.put(row);
-      for (const entry of save) store.put(entry);
-      for (const key of remove) store.delete(key);
-    }),
 };

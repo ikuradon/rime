@@ -297,7 +297,7 @@ class ClientSection {
         generation: state.marker?.generation ?? state.generation,
         marker: this.marker,
       };
-      await clientMarkStore.commit(next);
+      await clientMarkStore.put(next);
     } catch {
       throw new MarkUnwritable(false);
     }
