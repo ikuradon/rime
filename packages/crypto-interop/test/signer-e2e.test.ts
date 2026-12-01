@@ -23,7 +23,7 @@ import {
   openCurrentDevice,
   revokeDevice,
 } from "../../../apps/web/src/lib/account/index.ts";
-import { opId } from "../../../apps/web/src/lib/api/index.ts";
+import { ApiClient, opId } from "../../../apps/web/src/lib/api/index.ts";
 import {
   dispose,
   owner,
@@ -64,6 +64,7 @@ import {
 import type { WorkerEvent } from "../../../apps/web/src/lib/worker/diagnostics.ts";
 
 vi.hoisted(() => {
+  // I6 §6.1: the legacy C2 states the legacy server and API 1 explicitly (the shared C2 states API 2).
   vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
 });
 
@@ -259,7 +260,7 @@ function sendNip46(
 test.skipIf(!e2eEnabled)(
   "production legacy session completes a relay request through the approval mailbox",
   async () => {
-    const fixture = await launchSignerFixture();
+    const fixture = await launchSignerFixture(true, "legacy");
     const { server } = fixture;
     const trusted = getCACertificates("default");
     setDefaultCACertificates([...trusted, fixture.ca]);
@@ -412,7 +413,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
   }
 
   beforeAll(async () => {
-    fixture = await launchSignerFixture();
+    fixture = await launchSignerFixture(true, "legacy");
     setDefaultCACertificates([...trusted, fixture.ca]);
     d1 = await owner(fixture.server, 0);
     const { user_key, signer_key } = await devices(fixture.server.signed(d1.key));
@@ -459,6 +460,25 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
     await expect.poll(nextJob, { timeout: 6_000 }).toBeDefined();
     return required(nextJob());
   }
+
+  test("legacy announces API 1, refuses API 2 and publishes checkpoint v2 after a rotation", async () => {
+    expect(fixture.protocol).toBe("legacy");
+    expect(fixture.api).toBe(1);
+    expect(await fixture.server.signed().server()).toMatchObject({ api_version: 1 });
+    const shared = new ApiClient(
+      fixture.server.publicOrigin,
+      2,
+      d1.key,
+      undefined,
+      fixture.server.address,
+    );
+    await expect(shared.server()).rejects.toMatchObject({ code: "protocol_mismatch" });
+    await expect(shared.request("GET", "/v1/sync/records/after/0")).rejects.toMatchObject({
+      code: "unavailable",
+    });
+    // A checkpoint v2 carries no shared state; v3 (shared) always does.
+    expect((await current(d1.log)).shared).toBeUndefined();
+  });
 
   test("js_bunker_connect and js_get_public_key", async () => {
     const client = await bunker();
@@ -606,7 +626,23 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
   test("js_ping and js_sign_event_verify", async () => {
     const client = await bunker();
     await expect(client.ping()).resolves.toBeUndefined();
-    await signedMessage(client, userKey);
+    const steps: { id: string; step: string }[] = [];
+    intercept = (_device, post) => {
+      steps.push({ id: post.id, step: stepOf(post.body) ?? post.action });
+      return post.send();
+    };
+    try {
+      await signedMessage(client, userKey);
+    } finally {
+      intercept = forwardJob;
+    }
+    // The legacy claim path (API 1): claim, then the steps to A's signature, then complete; no shared defer.
+    const signing = required(steps.find(({ step }) => step === "sign_user_event")).id;
+    const path = steps.filter(({ id }) => id === signing).map(({ step }) => step);
+    expect(path[0]).toBe("claim");
+    expect(path.at(-1)).toBe("complete");
+    expect(path.filter((step) => step === "sign_user_event")).toHaveLength(1);
+    expect(path).not.toContain("defer");
     await client.close();
   });
 
@@ -1310,7 +1346,7 @@ describe.skipIf(!e2eEnabled)("NIP-46 over the embedded relay and Web Push", () =
 
 describe.skipIf(!e2eEnabled)("development Relay CA", () => {
   test("the default trust does not accept the fixture CA even for an allowlisted loopback", async () => {
-    const fixture = await launchSignerFixture(false);
+    const fixture = await launchSignerFixture(false, "legacy");
     const d1 = await owner(fixture.server, 0);
     try {
       const api = fixture.server.signed(d1.key);

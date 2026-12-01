@@ -258,8 +258,26 @@ class DevicePermissionLog implements PermissionLog {
       this.stopped = undefined;
       return row;
     } catch (error) {
-      this.recordStop(error);
-      throw error;
+      const cause = await this.confirmProtocol(error);
+      this.recordStop(cause);
+      throw cause;
+    }
+  }
+
+  /**
+   * サーバは版の違う `/v1/sync/*` を `unavailable` で拒む（I6 1a）。ページや SW の起動後にサーバの版が
+   * 切り替わると、読取りは `GET /v1/server` を通らない。`unavailable` のときだけ版を照合し、違うと確かめた
+   * 場合に限り、理由を通信ではなく更新（`protocol_mismatch`）にする（L118 の L3、L73）。照合できなければ元のまま。
+   */
+  private async confirmProtocol(error: unknown): Promise<unknown> {
+    if (!(error instanceof ApiFailure) || error.code !== "unavailable") return error;
+    try {
+      await this.options.api.server();
+      return error;
+    } catch (checked) {
+      return checked instanceof ApiFailure && checked.code === "protocol_mismatch"
+        ? checked
+        : error;
     }
   }
 
