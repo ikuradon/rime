@@ -3,11 +3,19 @@ import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { afterEach, beforeEach, expect, test, vi } from "vite-plus/test";
 import type { LogDecision, PermissionLog, PermissionSnapshot } from "../sync/index.ts";
 import { ApiClient } from "../api/index.ts";
-import { clientBasis, recheckClient, withClientSection } from "./client-send-gate.ts";
-import { indexedDbMarks, readMarks } from "./client-once.ts";
+import {
+  clientBasis,
+  recheckClient,
+  withClientResumes,
+  withClientSection,
+} from "./client-send-gate.ts";
+import { indexedDbMarks, MarkUnwritable, readMarks } from "./client-once.ts";
 import { logoutClient, resumeLogouts } from "./client-logout.ts";
-import { append, ClientDeferred, type ClientSettings } from "./client-settings.ts";
-import { fakeLocks } from "./send-gate-test-support.ts";
+import { resumeApprovals, cancelMarkedApproval } from "./client-approval.ts";
+import { writeCopy } from "./client-pending.ts";
+import { ApprovalStopped } from "./client-reapproval.ts";
+import { append, ClientDeferred, resumeClient, type ClientSettings } from "./client-settings.ts";
+import { fakeLocks, memoryStorage } from "./send-gate-test-support.ts";
 import type { ClientRow } from "./clients.ts";
 import { required } from "./flow-support.ts";
 
@@ -97,25 +105,27 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function abortPublication() {
+function failWrites(matches: (value: object) => boolean) {
   // oxlint-disable-next-line typescript/unbound-method -- Reapply the method to the store below.
   const original = IDBObjectStore.prototype.put;
   return vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
     this: IDBObjectStore,
     value: unknown,
   ) {
-    // 応答を失った文書は完了世代を発行できない。事前の印と H だけが残る。
-    if (typeof value === "object" && value !== null && "marker" in value && value.marker === null)
-      this.transaction.abort();
+    if (typeof value === "object" && value !== null && matches(value)) this.transaction.abort();
     return original.call(this, value);
   });
+}
+
+function publicationWrite(value: object): boolean {
+  return "marker" in value && value.marker === null;
 }
 
 test("保存済みの承認を確定して文書が終了しても、別文書の古い一覧は使えない", async () => {
   const { a, b, landed, at } = documents();
   const stale = await clientBasis(accountId);
   const confirm = { kind: "confirm_session", operationId } as const;
-  const storage = abortPublication();
+  const storage = failWrites(publicationWrite);
   await withClientSection(a, client, (scoped) => scoped.log.appendDecision(at(), confirm));
   landed(confirm);
   const send = vi.fn<() => void>();
@@ -137,6 +147,226 @@ test("保存済みの承認を確定して文書が終了しても、別文書�
   });
   await expect(issue(b)).rejects.toMatchObject({ reason: "stale" });
   expect(send).not.toHaveBeenCalled();
+});
+
+test("M5: 正常に完了した別文書の後では、古い一覧から送らない", async () => {
+  const { a, b, appendDecision } = documents();
+  const listed = await clientBasis(accountId);
+  appendDecision.mockResolvedValueOnce({ result: "appended", seq: head.seq + 1 });
+  await withClientSection(a, client, async (scoped, begin) => {
+    await begin(listed);
+    await append(scoped, restrict);
+  });
+  expect(await readMarks(accountId)).toEqual([]);
+
+  const send = vi.fn<() => void>();
+  await expect(
+    withClientSection(b, client, async (_, begin) => {
+      await begin(listed);
+      send();
+    }),
+  ).rejects.toMatchObject({ reason: "stale" });
+  expect(send).not.toHaveBeenCalled();
+});
+
+test("M6: 一覧取得の間に別文書が保存した試みを、古い照合で片付けない", async () => {
+  const { a, b, at, landed } = documents();
+  const first = { ...restrict, effect: { kind: "revoke" } } as const;
+  await withClientSection(a, client, (scoped) => scoped.log.appendDecision(at(), first));
+  landed(first);
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<ClientRow>();
+  const checking = recheckClient(b, client, () => {
+    reading.resolve();
+    return release.promise;
+  });
+  await reading.promise;
+
+  const newer = { ...first, operationId: "02".repeat(32) };
+  let active = true;
+  try {
+    await withClientSection({ ...a, active: () => active }, client, async (scoped) => {
+      await scoped.log.appendDecision(at(), newer);
+      active = false;
+    });
+  } finally {
+    release.resolve(row);
+  }
+  await expect(checking).rejects.toBeInstanceOf(ClientDeferred);
+  const basis = await clientBasis(accountId);
+  expect(basis.targets.get(client)?.marker).toMatchObject({ state: "sending" });
+  expect(await readMarks(accountId)).toMatchObject([{ decision: first }, { decision: newer }]);
+});
+
+test("M10: 保存した承認を HTTP から再開するとき、送信前に区間印がある", async () => {
+  const { a, appendDecision } = documents();
+  const pending = savedCopies();
+  const observed = vi.fn<(marker: unknown) => void>();
+  const transport = vi.fn<typeof fetch>(async () => {
+    const basis = await clientBasis(accountId);
+    observed(basis.targets.get(client)?.marker);
+    return Response.json({ error: { code: "forbidden" } }, { status: 403 });
+  });
+  const api = new ApiClient(
+    "https://test.example",
+    1,
+    { publicKey: signerKey, signRequest: () => "test" },
+    transport,
+  );
+  const settings = withClientResumes({ ...a, api, pending, locks: navigator.locks });
+  expect(
+    writeCopy(settings, {
+      v: 2,
+      accountId,
+      signerKey,
+      deviceKey: signerKey,
+      client,
+      operationId,
+      expectedGeneration: 7,
+      kind: "unblock",
+      permissions: provisional.effect.permissions,
+      provisionalSeq: head.seq,
+      provisionalFrom: "log",
+      stage: "http",
+      startBy: api.now() + 120,
+    }),
+  ).toBe("saved");
+  await expect(resumeApprovals(settings)).rejects.toMatchObject({ code: "forbidden" });
+  expect(transport).toHaveBeenCalledTimes(1);
+  expect(transport).toHaveBeenCalledWith(
+    "https://test.example/v1/sessions",
+    expect.objectContaining({ method: "POST" }),
+  );
+  expect(observed).toHaveBeenCalledWith(expect.objectContaining({ state: "sending" }));
+  expect(appendDecision).not.toHaveBeenCalled();
+});
+
+test("保存できない間は保存済みの操作を送らず、回復後に同じ ID で進む", async () => {
+  const { a, at, appendDecision } = documents();
+  const send = () =>
+    withClientSection(a, client, (scoped) => scoped.log.appendDecision(at(), restrict));
+  const storage = failWrites(() => true);
+  await expect(send()).rejects.toBeInstanceOf(MarkUnwritable);
+  expect(appendDecision).not.toHaveBeenCalled();
+  expect(await readMarks(accountId)).toEqual([]);
+
+  storage.mockRestore();
+  appendDecision.mockResolvedValueOnce({ result: "appended", seq: head.seq + 1 });
+  await expect(send()).resolves.toMatchObject({ result: "appended" });
+  expect(appendDecision).toHaveBeenCalledOnce();
+  expect(appendDecision).toHaveBeenCalledWith(expect.objectContaining({ head }), restrict);
+});
+
+function lastAttempt(value: object): object | undefined {
+  if (!("attempts" in value) || !Array.isArray(value.attempts)) return undefined;
+  const last: unknown = value.attempts.at(-1);
+  return typeof last === "object" && last !== null ? last : undefined;
+}
+
+function replyWrite(value: object): boolean {
+  const last = lastAttempt(value);
+  return last !== undefined && "reply" in last;
+}
+
+function attemptAt(seq: number): (value: object) => boolean {
+  return (value) => {
+    const last = lastAttempt(value);
+    return last !== undefined && "seq" in last && last.seq === seq;
+  };
+}
+
+test("応答だけを保存できなくても、事前の H を残してログで確定を照合する", async () => {
+  const { a, b, landed, at, appendDecision } = documents();
+  failWrites(replyWrite);
+  appendDecision.mockResolvedValueOnce({ result: "appended", seq: head.seq + 1 });
+  await withClientSection(a, client, (scoped) => scoped.log.appendDecision(at(), restrict));
+  const [mark] = await readMarks(accountId);
+  expect(mark?.attempts).toEqual([expect.objectContaining(head)]);
+  expect(mark?.attempts[0]).not.toHaveProperty("reply");
+
+  landed(restrict);
+  await expect(recheckClient(b, client, () => Promise.resolve(row))).resolves.toMatchObject({
+    settled: ["recorded"],
+    pending: [],
+  });
+  expect(await readMarks(accountId)).toEqual([]);
+});
+
+test("二度目の H を保存できないときは、最初の送信だけで止まる", async () => {
+  const { a, landed, appendDecision } = documents();
+  const next = head.seq + 1;
+  appendDecision.mockImplementationOnce(() => {
+    landed({ ...restrict, operationId: "03".repeat(32) });
+    return Promise.resolve({ result: "behind", head: next });
+  });
+  failWrites(attemptAt(next));
+  await expect(
+    withClientSection(a, client, (scoped) => append(scoped, restrict)),
+  ).rejects.toBeInstanceOf(MarkUnwritable);
+  expect(appendDecision).toHaveBeenCalledOnce();
+  expect(appendDecision).toHaveBeenCalledWith(expect.objectContaining({ head }), restrict);
+});
+
+test.each([
+  { first: "saved", second: "fresh" },
+  { first: "fresh", second: "saved" },
+] as const)(
+  "外側の門で $first が先に進む間は、同じ対象の $second を保留する",
+  async ({ first, second }) => {
+    const { a, b } = documents();
+    const listed = await clientBasis(accountId);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const pause = () => {
+      started.resolve();
+      return release.promise;
+    };
+    const saved = (work: () => Promise<void>) => resumeClient(withClientResumes(a), client, work);
+    const fresh = (work: () => Promise<void>) =>
+      withClientSection(b, client, async (_, begin) => {
+        await begin(listed);
+        await work();
+      });
+    const entrances = { saved, fresh };
+    const running = entrances[first](pause);
+    await started.promise;
+    const send = vi.fn<() => Promise<void>>();
+    try {
+      await expect(entrances[second](send)).rejects.toBeInstanceOf(ClientDeferred);
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await running;
+    }
+  },
+);
+
+test("保留中の試みがあっても、別の対象と別アカウントは操作できる", async () => {
+  const { a, b, at } = documents();
+  await withClientSection(a, client, (scoped) => scoped.log.appendDecision(at(), restrict));
+  const listed = await clientBasis(accountId);
+  await expect(withClientSection(b, client, (_, begin) => begin(listed))).rejects.toMatchObject({
+    reason: "pending",
+  });
+  await withClientSection(b, "bd".repeat(32), (_, begin) => begin(listed));
+  const other = { ...b, accountId: "bb".repeat(32) };
+  const otherList = await clientBasis(other.accountId);
+  await withClientSection(other, client, (_, begin) => begin(otherList));
+});
+
+test("R5 の写しだけを読めないときは、検証済みの同じ X の取り消しを送る", async () => {
+  const { a, appendDecision } = documents();
+  const pending = memoryStorage();
+  pending.fail("get", true);
+  const settings = withClientResumes({ ...a, pending, locks: navigator.locks });
+  appendDecision.mockResolvedValueOnce({ result: "appended", seq: head.seq + 1 });
+  await expect(
+    cancelMarkedApproval(settings, client, head, { originSeq: head.seq, record: provisional }),
+  ).rejects.toBeInstanceOf(ApprovalStopped);
+  expect(appendDecision).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ head }), {
+    kind: "cancel_session",
+    operationId,
+  });
 });
 
 test("保存済みの切断が初めて追記を送る前に、同じ ID と元の接続を保存する", async () => {
@@ -286,7 +516,7 @@ test("HTTP 本文が終わらないときも外側の鍵は解け、別文書は
   });
 });
 
-function savedLogouts() {
+function savedCopies() {
   const values = new Map<string, string>();
   return {
     get length() {
@@ -305,16 +535,18 @@ function savedLogouts() {
 
 test("切断は最初に列挙した ID だけを再開し、手動再試行で別の ID に替えない", async () => {
   const { a, appendDecision } = documents();
-  const pending = savedLogouts();
+  const pending = savedCopies();
   const prefix = `rime.pending-logout:${accountId}:${signerKey}:`;
   const other = { ...logout, client: "10".repeat(32), operationId: "11".repeat(32) };
+  const replacement = { ...other, client };
   pending.setItem(prefix + operationId, JSON.stringify(logout));
   const seen: string[] = [];
+  const transport = vi.fn<typeof fetch>(() => Promise.resolve(Response.json({ sessions: [] })));
   const api = new ApiClient(
     "https://test.example",
     1,
     { publicKey: signerKey, signRequest: () => "test" },
-    () => Promise.resolve(Response.json({ sessions: [] })),
+    transport,
   );
   const settings: ClientSettings = {
     ...a,
@@ -330,12 +562,16 @@ test("切断は最初に列挙した ID だけを再開し、手動再試行で�
   };
   await expect(resumeLogouts(settings)).resolves.toEqual([{ client, status: "skipped" }]);
   expect(seen).toEqual([client]);
+  transport.mockClear();
+  pending.removeItem(prefix + other.operationId);
+  pending.setItem(prefix + replacement.operationId, JSON.stringify(replacement));
   const fresh = vi.fn<() => Promise<void>>();
   await expect(
     withClientSection(settings, client, (scoped) =>
       logoutClient(scoped, { ...row, logoutPending: true, logoutOperation: operationId }, fresh),
     ),
-  ).rejects.toBeInstanceOf(ClientDeferred);
+  ).rejects.toMatchObject({ reason: "stale" });
   expect(fresh).not.toHaveBeenCalled();
   expect(appendDecision).not.toHaveBeenCalled();
+  expect(transport).not.toHaveBeenCalled();
 });

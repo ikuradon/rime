@@ -53,6 +53,7 @@ import { reduces } from "../../lib/ui/kind-grants.ts";
 import type { ClientRow } from "../../lib/ui/clients.ts";
 import type { PermissionsV2 } from "../../lib/sync/types.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
+import { harnessSavedClients } from "./harness-saved-clients.ts";
 
 /** 試験用のビルドに入ったことを、ビルドの検査（`check-ui-harness.mjs`）が確かめる印。 */
 export const HARNESS_CLIENTS_MARK = "rime-ui-harness:clients";
@@ -203,6 +204,7 @@ export function harnessClientEnv(config: HarnessClientsConfig): {
   log: PermissionLog;
 } {
   const hooks = harnessHooks();
+  hooks["savedClients"] = harnessSavedClients();
   const shared = config.shared === true;
   let rows = initialRows(shared, config.savedLogout !== undefined);
   const log: ClientsLog = { calls: {}, sent: [], logoutIds: [], appends: [] };

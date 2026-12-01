@@ -31,7 +31,7 @@ export interface ClientSettings {
 }
 
 export class ClientDeferred extends Error {
-  constructor(readonly holder?: "local" | "other") {
+  constructor(readonly reason?: "local" | "other" | "stale") {
     super("client operation deferred");
   }
 }

@@ -249,11 +249,11 @@ export function logoutClient(
         expectedOperation === undefined &&
         !matchesLogout(row.session, pending)
       )
-        throw new ClientDeferred();
+        throw new ClientDeferred("stale");
       return finishLogout(settings, pending);
     }
     if (expectedOperation !== undefined || (settings.section !== undefined && row.logoutPending))
-      throw new ClientDeferred();
+      throw new ClientDeferred("stale");
     const { session } = row;
     if (session?.state !== "known") throw new ApiFailure("conflict");
     await fresh?.();

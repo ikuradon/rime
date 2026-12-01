@@ -156,8 +156,9 @@
   });
   const rowBasis = new WeakMap<ClientRow, ClientBasis>();
   const DEFERRED = "前の操作は保留中です。もう一度続けられます。";
-  const ELSEWHERE =
-    "別の画面でこの対象の操作を処理しています。その画面を閉じると、ここで確かめてから続けられます。";
+  const BUSY_TARGET =
+    "この対象の操作または確認が進行中です。終わってから、もう一度お試しください。";
+  const deferredText = { local: ONCE_TEXT.running, other: BUSY_TARGET, stale: BASIS_STALE };
   const MIXED_VERSION =
     "複数の画面でこの操作を一回ずつ進めるには、この版以降の画面だけを開いてください。以前の画面が開いている場合は閉じて、開き直してください。";
   // 開いたフォームは、利用者に見せた行の世代に束縛する。
@@ -710,13 +711,8 @@
         refuse(cause, target);
       } else if (cause instanceof ClientDeferred) {
         refused = true;
-        if (cause.holder === "local") markNotes.delete(target);
-        error =
-          cause.holder === "local"
-            ? ONCE_TEXT.running
-            : cause.holder === "other"
-              ? ELSEWHERE
-              : DEFERRED;
+        if (cause.reason === "local") markNotes.delete(target);
+        error = cause.reason === undefined ? DEFERRED : deferredText[cause.reason];
         errorFrom = target;
       } else showFailure(cause, target, logout);
     } finally {
@@ -770,14 +766,17 @@
     const status = await clientGateStatus(current, client);
     if (app.account?.accountId !== current.accountId || boundClient !== client) return;
     const shown = markNotes.get(client);
-    if (status === "elsewhere") markNotes.set(client, { text: ELSEWHERE, check: true });
+    if (status === "elsewhere") markNotes.set(client, { text: BUSY_TARGET, check: true });
     else if (status === "sending" && !(errorFrom === client && error === ONCE_TEXT.running))
       markNotes.set(client, { text: "この画面で前の操作を処理しています。" });
     else if (status === "unreadable")
       markNotes.set(ALL_MARKS, { text: ONCE_TEXT.unreadable, check: true });
-    else if (status === "pending" && (shown === undefined || shown.text === ELSEWHERE))
+    else if (status === "pending" && (shown === undefined || shown.text === BUSY_TARGET))
       markNotes.set(client, { text: ONCE_TEXT.pending, check: true });
-    else if (status === "ready" && (shown?.text === ELSEWHERE || shown?.text === ONCE_TEXT.pending))
+    else if (
+      status === "ready" &&
+      (shown?.text === BUSY_TARGET || shown?.text === ONCE_TEXT.pending)
+    )
       markNotes.delete(client);
   }
 

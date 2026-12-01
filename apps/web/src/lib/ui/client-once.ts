@@ -1,15 +1,8 @@
 /* oxlint-disable eslint/max-lines, eslint/max-classes-per-file, eslint/max-lines-per-function -- 2.3 の 1（文書の単位の表）と 2（結果不明の印）と、その失敗の型を一か所で持つ */
 /**
- * 接続アプリの権限の、新しい操作（(C)）の一回性（docs/ui-s6-plan.md 2.3 の 1・2、UI-S6b）。
- *
- * 1. **同じ文書の中の表**: 走っている (C) と、対象（アカウントと完全なクライアント鍵）ごとの完了の数を、この文書の
- *    モジュールの `Map` に持つ。ページの部品を作り直しても（同じ文書の中でルートを移って戻っても）残る。
- * 2. **結果不明の印**（IndexedDB）: (C) の `action` に渡す `ClientSettings.log` を包み、`restrict` の追記の前後に、
- *    試み（送った位置 H と、観測した応答）を書く。応答の無い試みが残る対象には、(C) を送らない（「確かめる」で、検証
- *    済みのログから試みの状態を決め直す）。秘密は入れない（効果と operationId と H だけ）。
- *
- * 流れの本体（`clients.ts`・`client-*.ts`）は変えない。ここは `log` を包むだけで、同じ ID の再開（(A)）には使わない。
- * 別のタブ・文書の終わり・再開との交差は、この部品では防がない（計画 12 章の別の項目）。
+ * 接続アプリの試みの保存と照合（docs/send-once.md §2.2・§3）。`client-send-gate.ts` が、文書をまたぐ対象ごとの鍵の
+ * 下で、新規操作と同じ ID の再開に使う。印には効果、operationId、試みの H と観測した応答を記録する。
+ * UI-S6b の文書内の表と照合入口は、その段階の試験から使う。
  */
 import type { SyncHead } from "@rime/api-types";
 import type {
@@ -669,9 +662,4 @@ export function onceRun(settings: ClientSettings, client: string, stale: () => b
       }
     },
   };
-}
-
-/** 印を外した・前の操作を続けたなど、表の外で記録が変わり得たとき、完了の数を進める（一覧を読み直してから送る）。 */
-export function bumpCompletion(key: string): void {
-  completed.set(key, completions(key) + 1);
 }
