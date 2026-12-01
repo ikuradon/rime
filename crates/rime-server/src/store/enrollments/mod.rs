@@ -488,13 +488,9 @@ impl Database {
     let (recipient, pair) = row.unwrap_or((*key, [0; 32]));
     let browser = kits::generation(&self.main, &recipient)?.is_none();
     let revoked = self.pair_revoked(&account, &recipient, &pair)?;
-    if row.is_some()
-      && !super::sync::repair::enrollment_allowed(&self.main, &self.local, account, *id, now)?
-    {
-      return reject(ErrorCode::Unavailable);
-    }
-    match (row, browser, revoked) {
-      (Some((_, pair)), true, false) => Ok(EnrollmentReply::Active { pair_id: hex(pair) }),
+    let repair_allowed = self.repair_donor_status_allowed(account, *key, *id, now)?;
+    match (row, browser, revoked, repair_allowed) {
+      (Some((_, pair)), true, false, true) => Ok(EnrollmentReply::Active { pair_id: hex(pair) }),
       _ => reject(ErrorCode::NotFound),
     }
   }

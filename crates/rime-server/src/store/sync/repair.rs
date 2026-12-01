@@ -501,6 +501,28 @@ impl Database {
     occupied(&self.main, &self.local, account)
   }
 
+  pub(in crate::store) fn repair_donor_status_allowed(
+    &self,
+    account: Id,
+    key: Id,
+    enrollment: Id,
+    now: u64,
+  ) -> Result<bool> {
+    let Some(active) = self.occupied_repair(account)? else {
+      return Ok(true);
+    };
+    self.check_repair_scopes(account)?;
+    // An unrelated, nonexistent or unbound enrollment takes the same query
+    // path and cannot be distinguished through the donor status endpoint.
+    let bound: bool = self.main.query_row(
+      "SELECT EXISTS (SELECT 1 FROM enrollments WHERE id = ?1 AND account_id = ?2
+       AND initiator = ?3 AND log_repair_id = ?4)",
+      params![enrollment, account, key, active.id()],
+      |row| row.get(0),
+    )?;
+    Ok(bound && active.kit == key && active.revoked && now < active.round.expires_at)
+  }
+
   fn repair_begin_confirmed(&self, active: &OccupiedRound) -> Result<bool> {
     Ok(self.main.query_row(
       "SELECT EXISTS (SELECT 1 FROM operations WHERE device_key = ?1 AND op_id = ?2
