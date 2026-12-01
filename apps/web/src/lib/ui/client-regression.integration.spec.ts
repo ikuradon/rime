@@ -138,6 +138,7 @@ function tab(settings: ClientSettings, server: DeviceServer, faults: Faults = {}
   let holdAppend = faults.holdAppend;
   const api = new ApiClient(
     settings.api.origin,
+    settings.api.protocol,
     settings.api.signer,
     async (input, options) => {
       const path = new URL(requestUrl(input)).pathname;
@@ -170,7 +171,6 @@ function tab(settings: ClientSettings, server: DeviceServer, faults: Faults = {}
       return response;
     },
     server.address,
-    settings.api.protocol,
   );
   const { log } = settings;
   const observed: PermissionLog = {
