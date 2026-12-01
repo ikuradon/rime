@@ -157,6 +157,7 @@ test.skipIf(!available)(
           expect(current.snapshot.secrets.size).toBe(0);
         } finally {
           n.key.free();
+          await n.opened.release();
           n.opened.free();
         }
       } finally {

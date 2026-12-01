@@ -243,6 +243,7 @@ test.skipIf(!available)(
           expect(published.seq).toBeGreaterThan(begun.round.range.head.seq);
         } finally {
           n.key.free();
+          await n.opened.release();
           n.opened.free();
         }
       } finally {
@@ -334,6 +335,7 @@ test.skipIf(!available)(
         if (error instanceof RepairUnconfirmed) error.release();
       } finally {
         n.key.free();
+        await n.opened.release();
         n.opened.free();
         kit.free();
       }
@@ -386,6 +388,7 @@ test.skipIf(!available)(
         ).toBe("active");
       } finally {
         again.key.free();
+        await again.opened.release();
         again.opened.free();
       }
     } finally {
@@ -415,6 +418,7 @@ test.skipIf(!available)(
         if (error instanceof RepairUnconfirmed) error.release();
       } finally {
         n.key.free();
+        await n.opened.release();
         n.opened.free();
         kit.free();
       }
@@ -424,6 +428,7 @@ test.skipIf(!available)(
         expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeDefined();
       } finally {
         restarted.key.free();
+        await restarted.opened.release();
         restarted.opened.free();
       }
     } finally {
