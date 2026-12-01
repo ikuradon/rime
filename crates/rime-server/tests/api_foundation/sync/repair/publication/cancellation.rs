@@ -285,6 +285,66 @@ async fn held_cancel_requires_live_uncommitted_evidence_and_an_eligible_kit() {
   assert!(incident.store.release_repair(account).await.is_err());
 }
 
+async fn assert_ineligible_alternate_cannot_cancel(
+  incident: &Incident,
+  main: &Connection,
+  local: &Connection,
+  cancel: &LogRepairControl,
+  now: u64,
+) {
+  local
+    .execute(
+      "UPDATE log_repair_rounds SET displaced_kit = ?1",
+      [key_id(&incident.alternate).to_bytes()],
+    )
+    .unwrap();
+  assert_eq!(
+    control(&incident.app, &incident.alternate, cancel, now)
+      .await
+      .0,
+    StatusCode::FORBIDDEN
+  );
+  local
+    .execute("UPDATE log_repair_rounds SET displaced_kit = NULL", [])
+    .unwrap();
+  main
+    .execute(
+      "UPDATE devices SET kit_generation = NULL WHERE device_key = ?1",
+      [key_id(&incident.alternate).to_bytes()],
+    )
+    .unwrap();
+  assert_eq!(
+    control(&incident.app, &incident.alternate, cancel, now)
+      .await
+      .0,
+    StatusCode::FORBIDDEN
+  );
+  main
+    .execute(
+      "UPDATE devices SET kit_generation = 2 WHERE device_key = ?1",
+      [key_id(&incident.alternate).to_bytes()],
+    )
+    .unwrap();
+  main
+    .execute(
+      "UPDATE devices SET state = 'revocation_pending', revocation_at = ?2 WHERE device_key = ?1",
+      params![key_id(&incident.alternate).to_bytes(), now],
+    )
+    .unwrap();
+  assert_eq!(
+    control(&incident.app, &incident.alternate, cancel, now)
+      .await
+      .0,
+    StatusCode::FORBIDDEN
+  );
+  main
+    .execute(
+      "UPDATE devices SET state = 'active', revocation_at = NULL WHERE device_key = ?1",
+      [key_id(&incident.alternate).to_bytes()],
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn held_cancel_by_another_kit_is_replayed_after_restart() {
   let incident = Incident::new().await;
@@ -316,57 +376,7 @@ async fn held_cancel_by_another_kit_is_replayed_after_restart() {
       [],
     )
     .unwrap();
-  local
-    .execute(
-      "UPDATE log_repair_rounds SET displaced_kit = ?1",
-      [key_id(&incident.alternate).to_bytes()],
-    )
-    .unwrap();
-  assert_eq!(
-    control(&incident.app, &incident.alternate, &cancel, now)
-      .await
-      .0,
-    StatusCode::FORBIDDEN
-  );
-  local
-    .execute("UPDATE log_repair_rounds SET displaced_kit = NULL", [])
-    .unwrap();
-  main
-    .execute(
-      "UPDATE devices SET kit_generation = NULL WHERE device_key = ?1",
-      [key_id(&incident.alternate).to_bytes()],
-    )
-    .unwrap();
-  assert_eq!(
-    control(&incident.app, &incident.alternate, &cancel, now)
-      .await
-      .0,
-    StatusCode::FORBIDDEN
-  );
-  main
-    .execute(
-      "UPDATE devices SET kit_generation = 2 WHERE device_key = ?1",
-      [key_id(&incident.alternate).to_bytes()],
-    )
-    .unwrap();
-  main
-    .execute(
-      "UPDATE devices SET state = 'revocation_pending', revocation_at = ?2 WHERE device_key = ?1",
-      params![key_id(&incident.alternate).to_bytes(), now],
-    )
-    .unwrap();
-  assert_eq!(
-    control(&incident.app, &incident.alternate, &cancel, now)
-      .await
-      .0,
-    StatusCode::FORBIDDEN
-  );
-  main
-    .execute(
-      "UPDATE devices SET state = 'active', revocation_at = NULL WHERE device_key = ?1",
-      [key_id(&incident.alternate).to_bytes()],
-    )
-    .unwrap();
+  assert_ineligible_alternate_cannot_cancel(&incident, &main, &local, &cancel, now).await;
 
   // Fail the main DB tombstone after the side DB cancellation has committed.
   main
