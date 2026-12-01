@@ -1,5 +1,8 @@
 import { registrationClient } from "./writer-client.ts";
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
+import type { SyncHead } from "@rime/api-types";
+import type { RepairCapsule } from "../sync/repair-capsule.ts";
+import { publishRepair } from "../sync/repair-publish.ts";
 import { ApiClient, ApiFailure, jobProtocol } from "../api/index.ts";
 import {
   acquireRegistration,
@@ -69,6 +72,7 @@ export class RecoveryBrowser {
     canStart: boolean,
     fetcher?: typeof fetch,
     signal?: AbortSignal,
+    protocol: 1 | 2 = jobProtocol,
   ): Promise<RecoveryBrowser> {
     const lease = await acquireRegistration(db, {
       kind: "recover",
@@ -85,7 +89,7 @@ export class RecoveryBrowser {
       if (current === null ? !canStart : own?.deviceKey !== current) failure();
       key = current === null ? wasm.DeviceKey.generate() : await openCurrentDevice(wasm, writer);
       const api = registrationClient(
-        new ApiClient(origin, jobProtocol, key, fetcher),
+        new ApiClient(origin, protocol, key, fetcher),
         lease.writer,
       );
       await api.server();
@@ -142,6 +146,19 @@ export class RecoveryBrowser {
   async stage(capsule: RecoveryCapsule): Promise<void> {
     const { log, kitKey } = await this.log();
     await stageRecoveredLog(log, kitKey, capsule);
+  }
+
+  /** F9 の N の保存（端末一覧を読まない）。 */
+  async activateRepair(storage?: PersistentStorage): Promise<void> {
+    await this.attempt?.finishRepairBrowser(storage);
+  }
+
+  /** F9 の N の公開。範囲と grant を自分で検証してから公開し、新しい世代を保存してから登録を終える。 */
+  async publishRepair(capsule: RepairCapsule): Promise<SyncHead> {
+    const { log, kitKey } = await this.log();
+    const head = await publishRepair({ ...log, wasm: this.wasm }, kitKey, capsule);
+    await completeRegistration(this.db, this.api.origin, this.key.publicKey);
+    return head;
   }
 
   completeIfRevoked(): Promise<boolean> {

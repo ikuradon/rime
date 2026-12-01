@@ -1,0 +1,162 @@
+// F9 の復旧の回の制御（docs/i6-log-repair.md の「復旧の順序と確定点」の 3）。署名はキットの鍵だけで行い、
+// 失効の対象の集合はクライアントから送らない（件数と digest だけ。サーバが独立に再計算する）。
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
+import type {
+  LogRepairControl,
+  LogRepairRange,
+  LogRepairReply,
+  LogRepairRound,
+  LogRepairTargets,
+  RepairEnrollment,
+} from "@rime/api-types";
+import { isRecord } from "../api/error.ts";
+import { ApiFailure, opId, type ApiClient } from "../api/index.ts";
+import { hex, u64 } from "./wire.ts";
+
+const CONTROL = "/v1/sync/log-repair";
+const TARGETS = new TextEncoder().encode("rime/sync/v1/repair-targets");
+
+/** core の `set_commitment` と同じ（ソートした一意の鍵、件数は u64 の big endian）。 */
+export function targetCommitment(keys: readonly string[]): LogRepairTargets {
+  const unique = [...new Set(keys)].toSorted();
+  if (!unique.every((key) => /^[0-9a-f]{64}$/u.test(key))) throw new ApiFailure("invalid_request");
+  const hash = sha256.create();
+  hash.update(TARGETS);
+  const count = new Uint8Array(8);
+  new DataView(count.buffer).setBigUint64(0, BigInt(unique.length));
+  hash.update(count);
+  for (const key of unique) hash.update(hexToBytes(key));
+  return { count: unique.length, digest: bytesToHex(hash.digest()) };
+}
+
+function head(value: unknown): boolean {
+  return isRecord(value) && u64(value["seq"]) && hex(value["hash"]);
+}
+
+function round(value: unknown): value is LogRepairRound {
+  if (!isRecord(value)) return false;
+  const range = value["range"];
+  return (
+    hex(value["store"]) &&
+    hex(value["account_id"]) &&
+    hex(value["repair_id"]) &&
+    u64(value["generation"]) &&
+    u64(value["expires_at"]) &&
+    u64(value["registration_version"]) &&
+    isRecord(range) &&
+    hex(range["rules_id"]) &&
+    head(range["previous"]) &&
+    head(range["failed"]) &&
+    head(range["head"])
+  );
+}
+
+function registration(value: unknown): value is RepairEnrollment {
+  return (
+    isRecord(value) &&
+    hex(value["account_id"]) &&
+    hex(value["enrollment_id"]) &&
+    (value["purpose"] === "user" || value["purpose"] === "signer") &&
+    hex(value["initiator"]) &&
+    hex(value["recipient"]) &&
+    head(value["head"]) &&
+    u64(value["member_version"])
+  );
+}
+
+export function isLogRepairReply(value: unknown): value is LogRepairReply {
+  if (!isRecord(value)) return false;
+  switch (value["result"]) {
+    case "available":
+      return u64(value["generation"]);
+    case "begun":
+      return (
+        round(value["round"]) &&
+        hex(value["kit"]) &&
+        Array.isArray(value["registrations"]) &&
+        value["registrations"].every(registration) &&
+        u64(value["member_version"]) &&
+        Array.isArray(value["expired_kits"]) &&
+        value["expired_kits"].every(hex) &&
+        u64(value["repair_target_count"])
+      );
+    case "revoked":
+      return u64(value["member_version"]);
+    case "cancelled":
+      return true;
+    default:
+      return false;
+  }
+}
+
+export type Begun = Extract<LogRepairReply, { result: "begun" }>;
+
+/** 一つの要求を同じ op_id で送り直せる形で持つ（応答を失ったときに同じ確定へ収束させる）。 */
+export class RepairControl {
+  constructor(private readonly api: ApiClient) {}
+
+  private async post(body: LogRepairControl): Promise<LogRepairReply> {
+    const reply = await this.api.request<unknown>("POST", CONTROL, body);
+    if (!isLogRepairReply(reply)) throw new ApiFailure("invalid_response");
+    return reply;
+  }
+
+  /**
+   * 回を始める。別の回が占有していて自分の回でなければ、サーバはその回を返す（適格なキットの照会）。
+   * 世代が古ければ一度だけ、示された世代で同じ範囲を送り直す。
+   */
+  async begin(
+    accountId: string,
+    range: LogRepairRange,
+    generation = 1,
+    replace?: LogRepairRound,
+  ): Promise<Begun> {
+    let next = generation;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- the second request depends on the first reply
+      const reply = await this.post({
+        action: "begin",
+        op_id: opId(),
+        account_id: accountId,
+        repair_id: opId(),
+        generation: next,
+        range,
+        ...(replace === undefined ? {} : { replace }),
+      });
+      if (reply.result === "begun") return reply;
+      if (reply.result !== "available" || reply.generation === next) break;
+      next = reply.generation;
+    }
+    throw new ApiFailure("conflict");
+  }
+
+  /** 失効の確定。同じ本文と op_id の再送は保存済みの応答を返す。 */
+  revokeBody(
+    target: LogRepairRound,
+    memberVersion: number,
+    authors: readonly string[],
+    descendants: readonly string[],
+    operation = opId(),
+  ): Extract<LogRepairControl, { action: "revoke" }> {
+    return {
+      action: "revoke",
+      op_id: operation,
+      round: target,
+      member_version: memberVersion,
+      authors: targetCommitment(authors),
+      descendants: targetCommitment(descendants),
+    };
+  }
+
+  async revoke(body: Extract<LogRepairControl, { action: "revoke" }>): Promise<number> {
+    const reply = await this.post(body);
+    if (reply.result !== "revoked") throw new ApiFailure("invalid_response");
+    return reply.member_version;
+  }
+
+  async cancel(target: LogRepairRound): Promise<void> {
+    const reply = await this.post({ action: "cancel", op_id: opId(), round: target });
+    if (reply.result !== "cancelled") throw new ApiFailure("invalid_response");
+  }
+}
