@@ -233,7 +233,8 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   let public = parts.method == Method::GET && parts.uri.path() == "/v1/server";
   let header = (!public).then(|| auth::parse(&parts.headers));
   let target = auth::target(&api.origin, &parts.method, &parts.uri)?;
-  let max_body = if pairings::path(target) {
+  let pairing = pairings::path(target);
+  let max_body = if pairing {
     pairings::MAX_BODY
   } else {
     MAX_BODY
@@ -258,9 +259,21 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   if body.size_hint().lower() > max_body as u64 {
     return Err(ErrorCode::BadRequest.into());
   }
-  let body = to_bytes(body, max_body)
-    .await
-    .map_err(|_| ErrorCode::BadRequest)?;
+  let read_body = to_bytes(body, max_body);
+  let body = if pairing {
+    let deadline = tokio::time::Instant::now() + pairings::BODY_TIMEOUT;
+    let result = tokio::time::timeout_at(deadline, read_body)
+      .await
+      .map_err(|_| ErrorCode::BadRequest)?;
+    // timeout_at can return a ready body even when polled after its deadline.
+    if tokio::time::Instant::now() >= deadline {
+      return Err(ErrorCode::BadRequest.into());
+    }
+    result
+  } else {
+    read_body.await
+  }
+  .map_err(|_| ErrorCode::BadRequest)?;
   if matches!(parts.method, Method::GET | Method::DELETE) && !body.is_empty() {
     return Err(ErrorCode::BadRequest.into());
   }
@@ -281,7 +294,7 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
     now,
   )
   .await?;
-  if pairings::path(target) {
+  if pairing {
     return pairings::handle(&api, key, header.ts, &parts, target, &body).await;
   }
   if target == push_probe::PATH {
