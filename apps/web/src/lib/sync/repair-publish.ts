@@ -300,7 +300,8 @@ export async function resumeRepair(options: Options, kitKey: string): Promise<Re
   const saved = await new LogStore(scope(options)).read();
   if (saved === undefined || saved.head.seq <= round.range.head.seq) {
     const previous = await verifiedPrevious(options, round.range.previous);
-    const { entries } = await rangeAfter(api, previous.head);
+    // 保存した回の証拠の範囲（P の後〜H+1）だけを読む（直し 2 の中 3）。
+    const { entries } = await rangeAfter(api, previous.head, round.range.head.seq + 1);
     const inRange = entries.slice(0, round.range.head.seq - previous.head.seq);
     const next = entries[inRange.length];
     if (next === undefined) return "unpublished";

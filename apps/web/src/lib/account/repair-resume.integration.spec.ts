@@ -11,6 +11,7 @@ import { opId } from "../api/index.ts";
 import { unverifiedLogBasis } from "../sync/log-basis.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import { RepairUnconfirmed } from "../sync/repair-publish.ts";
+import { MAX_REPAIR_ENTRIES, repairLimits } from "../sync/repair-diagnosis.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import { acquireRegistration, loadPairingIdentity, type Connection } from "../storage/index.ts";
 import { loadRepairEvidence, saveRepairEvidence } from "../sync/repair-evidence.ts";
@@ -432,6 +433,136 @@ test.skipIf(!available)(
         restarted.opened.free();
       }
     } finally {
+      await world.close();
+    }
+  },
+  60_000,
+);
+
+// 直し 2（t352-2 の高 1・高 2・中 3）の再現を、本物のサーバで回帰の試験にする。
+
+test.skipIf(!available)(
+  "fix 2 high 1: an old screen whose round ended in another tab never starts a new round",
+  async () => {
+    const world = await incident();
+    try {
+      const recorder = controlRecorder(world.server);
+      const stale = await openKit(world, db(world), recorder.fetcher);
+      const other = await openKit(world, db(world));
+      try {
+        const begun = await stale.begin();
+        if (begun.kind !== "own") throw new Error("expected own round");
+        const seen = await other.begin();
+        if (seen.kind !== "own") throw new Error("expected the same round");
+        await other.cancel(seen.round);
+        // 古い画面で同意して失効を送ろうとしても、別の回は始まらない。
+        await expect(stale.revoke()).rejects.toThrow();
+        const begins = recorder.sent.filter((body) => body.action === "begin");
+        expect(begins.slice(1).every((body) => body.generation === begun.round.generation)).toBe(
+          true,
+        );
+        expect(recorder.sent.some((body) => body.action === "revoke")).toBe(false);
+        expect((await other.list()).repair_target_count).toBeUndefined();
+      } finally {
+        stale.free();
+        other.free();
+      }
+    } finally {
+      await world.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "fix 2 high 2: a late cancel cleanup removes only its own round's stored request",
+  async () => {
+    const world = await incident();
+    const shared = db(world);
+    try {
+      const applied = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const slowCancel: typeof fetch = async (input, init) => {
+        const response = await world.server.forward(input, init);
+        if (
+          requestUrl(input).endsWith("/v1/sync/log-repair") &&
+          init?.body instanceof Uint8Array &&
+          new TextDecoder().decode(init.body).includes('"action":"cancel"')
+        ) {
+          applied.resolve();
+          await release.promise;
+        }
+        return response;
+      };
+      const tabA = await openKit(world, shared, slowCancel);
+      const tabB = await openKit(world, shared);
+      try {
+        const first = await tabA.begin();
+        if (first.kind !== "own") throw new Error("expected own round");
+        const cancelling = tabA.cancel(first.round);
+        await applied.promise;
+        // A の中止はサーバで確定し、応答だけが遅れる。その間に B が次の回で同意・失効を保存して確定する。
+        const second = await tabB.begin();
+        if (second.kind !== "own") throw new Error("expected own round");
+        expect(second.round.repair_id).not.toBe(first.round.repair_id);
+        await tabB.revoke();
+        release.resolve();
+        await cancelling;
+      } finally {
+        tabA.free();
+        tabB.free();
+      }
+      const reopened = await openKit(world, shared);
+      try {
+        const again = await reopened.begin();
+        if (again.kind !== "own") throw new Error("expected own round");
+        expect(again.storedRevoke).toBe(true);
+        await reopened.revoke();
+      } finally {
+        reopened.free();
+      }
+    } finally {
+      await world.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "fix 2 medium 3: the resume reads only P through H+1 within the range cap",
+  async () => {
+    const world = await incident();
+    const storage = db(world);
+    // 本番の上限は 4096。ここでは X〜H（1 件）ちょうどに縮め、H+1 の一件が上限の外でも再開できることを確かめる。
+    repairLimits.entries = 1;
+    try {
+      const fetcher: typeof fetch = async (input, init) => {
+        const response = await world.server.forward(input, init);
+        if (init?.method === "POST" && requestUrl(input).endsWith("/v1/sync/epochs"))
+          throw new TypeError("lost reply");
+        return response;
+      };
+      const { kit, n, capsule } = await readyBrowser(world, fetcher, storage);
+      try {
+        const error = await n.opened.publishRepair(capsule).catch((cause: unknown) => cause);
+        expect(error).toBeInstanceOf(RepairUnconfirmed);
+        if (error instanceof RepairUnconfirmed) error.release();
+      } finally {
+        n.key.free();
+        await n.opened.release();
+        n.opened.free();
+        kit.free();
+      }
+      const restarted = await newBrowser(world.server, storage, world.server.forward, false);
+      try {
+        expect(await restarted.opened.resumeRepair()).toBe("saved");
+      } finally {
+        restarted.key.free();
+        await restarted.opened.release();
+        restarted.opened.free();
+      }
+    } finally {
+      repairLimits.entries = MAX_REPAIR_ENTRIES;
       await world.close();
     }
   },

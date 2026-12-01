@@ -17,6 +17,8 @@ import { hex, invariant, u64 } from "./wire.ts";
 
 /** 診断で読む X〜H の上限（公開鎖の照合の負荷を抑える）。超えたら止める。 */
 export const MAX_REPAIR_ENTRIES = 4096;
+/** 上限の値。製品は変えない。試験だけが境目を小さな範囲で確かめるために縮める。 */
+export const repairLimits = { entries: MAX_REPAIR_ENTRIES };
 /** H を固定する前に未登録の境界として渡す値（begin が実際の境界を返す）。 */
 const OPEN_REGISTRATION_VERSION = Number.MAX_SAFE_INTEGER;
 
@@ -83,11 +85,17 @@ async function fullCheckpoint(
 }
 
 /** P の後から今の head までを公開のまま読む（平文は開かない）。 */
+/**
+ * `last`（含む）を渡すと、その位置までしか読まない（N の再開: X〜H と H+1 の一件だけ。H+1 の後の記録は読まない）。
+ * 上限は X〜H の件数に対して数え、`last` のときは H+1 の一件を別に受け取る。
+ */
 export async function rangeAfter(
   api: ApiClient,
   previous: SyncHead,
+  last?: number,
 ): Promise<{ entries: RangeEntry[]; head: SyncHead }> {
   const entries: RangeEntry[] = [];
+  const cap = repairLimits.entries + (last === undefined ? 0 : 1);
   let at = previous;
   for (;;) {
     // oxlint-disable-next-line eslint/no-await-in-loop -- each page is pinned to the previous end
@@ -100,13 +108,15 @@ export async function rangeAfter(
         page.head.seq >= at.seq,
     );
     for (const entry of page.records) {
-      if (entries.length >= MAX_REPAIR_ENTRIES) throw new RepairUnavailable("size");
       const header = entry.kind === "record" ? entry.record.header : entry.header;
+      if (last !== undefined && header.seq > last) return { entries, head: at };
+      if (entries.length >= cap) throw new RepairUnavailable("size");
       invariant(header.seq === at.seq + 1);
       // oxlint-disable-next-line eslint/no-await-in-loop -- checkpoint parts are read in order
       entries.push(entry.kind === "record" ? entry : await fullCheckpoint(api, entry));
       at = { seq: header.seq, hash: "" };
     }
+    if (last !== undefined && at.seq >= last) return { entries, head: at };
     if (page.records.length === 0 || at.seq >= page.head.seq) {
       invariant(at.seq === page.head.seq);
       return { entries, head: page.head };

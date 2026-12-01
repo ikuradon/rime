@@ -131,6 +131,28 @@ export class RepairControl {
     throw new ApiFailure("conflict");
   }
 
+  /**
+   * 占有中の回の照会（一回だけ）。今の回の世代を送るので、その回が終わっていれば `available` になり、
+   * 新しい回は始まらない。始まっていない・別の回・別のキットなら止める。
+   */
+  async query(accountId: string, range: LogRepairRange, pinned: LogRepairRound): Promise<Begun> {
+    const reply = await this.post({
+      action: "begin",
+      op_id: opId(),
+      account_id: accountId,
+      repair_id: opId(),
+      generation: pinned.generation,
+      range,
+    });
+    if (
+      reply.result !== "begun" ||
+      reply.round.repair_id !== pinned.repair_id ||
+      reply.round.generation !== pinned.generation
+    )
+      throw new ApiFailure("conflict");
+    return reply;
+  }
+
   /** 失効の確定。同じ本文と op_id の再送は保存済みの応答を返す。 */
   revokeBody(
     target: LogRepairRound,

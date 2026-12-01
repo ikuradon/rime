@@ -288,13 +288,13 @@ export class RepairKit {
     const begun = this.begun;
     if (begun === undefined) failure();
     const { previous, failed, head } = this.diagnosis;
-    const fresh = await new RepairControl(this.client).begin(
+    // 一回だけの照会。この画面の回が別のタブで終わっていても、新しい回を始めない（直し 2 の高 1）。
+    const fresh = await new RepairControl(this.client).query(
       this.accountId,
       { rules_id: currentSyncRules().rules_id, previous: previous.head, failed, head },
-      begun.round.generation,
+      begun.round,
     );
-    if (fresh.kit !== this.key || !sameRound(fresh.round, begun.round))
-      throw new ApiFailure("conflict");
+    if (fresh.kit !== this.key) throw new ApiFailure("conflict");
     return fresh;
   }
 
@@ -342,6 +342,8 @@ export class RepairKit {
         if (!(error instanceof ApiFailure && error.code === "conflict")) throw error;
         version = await control.revoke(await build());
       }
+      // 保存済みの応答は回の照合より先に返るので、この画面の回がまだ占有中であることを確かめてから進む。
+      await this.refresh();
       this.revoked = { version };
       this.storedRevoke = true;
     } finally {
@@ -357,17 +359,20 @@ export class RepairKit {
 
   async cancel(round: LogRepairRound): Promise<void> {
     await new RepairControl(this.client).cancel(round);
-    if (sameRound(this.begun?.round, round)) await this.forgetRevoke().catch(() => {});
+    await this.forgetRevoke(round).catch(() => {});
   }
 
-  private async forgetRevoke(): Promise<void> {
+  /** 終えた回（中止・公開）の保存した要求だけを消す。別のタブが始めた次の回の要求は残す（直し 2 の高 2）。 */
+  private async forgetRevoke(round: LogRepairRound): Promise<void> {
     const lease = await acquireRegistration(this.connection, {
       kind: "kit-offer",
       origin: this.client.origin,
       expected: null,
     });
     try {
-      await removeRepairRevoke(lease.writer, this.client.origin, this.key);
+      const stored = await loadRepairRevoke(lease.writer, this.client.origin, this.key);
+      if (stored !== undefined && sameStoredRound(stored, round))
+        await removeRepairRevoke(lease.writer, this.client.origin, this.key);
     } finally {
       await lease.end();
     }
@@ -533,7 +538,7 @@ export class RepairKit {
 
   /** 公開の後に再共有の再送材料を片付ける（K は公開と同じ取引で自己失効している）。 */
   async finish(): Promise<void> {
-    await this.forgetRevoke().catch(() => {});
+    if (this.begun !== undefined) await this.forgetRevoke(this.begun.round).catch(() => {});
     const recipient = this.recipient;
     if (recipient === undefined) return;
     const offer = await getRecoveryState<Offers>(this.connection, this.slot(recipient));
