@@ -962,6 +962,12 @@ async fn repair_cancel_takeover_expiry_and_operator_isolation() {
     round: third.clone(),
   };
   assert_eq!(
+    control(&f.app, &f.alternate, &cancel, third.expires_at)
+      .await
+      .0,
+    StatusCode::CONFLICT
+  );
+  assert_eq!(
     control(&f.app, &f.kit, &cancel, third.expires_at).await.0,
     StatusCode::CONFLICT
   );
