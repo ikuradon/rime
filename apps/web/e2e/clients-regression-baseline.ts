@@ -9,7 +9,7 @@
  *
  * 項目: calls（その順で増えた作り物の関数の呼び出し）・sent（その順と引数の要約）・texts（その後の `main` の
  * role=status・role=alert の文）・logoutIds（切断の作り物の ID。保存した切断を続けたら同じ）・cards（画面で見える
- * 行の状態の札）・extra（順に固有の観測）。世代・許可の最終の値は、本物の流れの基準（`client-regression-baseline.ts`）
+ * 行の状態の札と、接続中のカードの許可の要約）・extra（順に固有の観測）。世代・許可の最終の値は、本物の流れの基準（`client-regression-baseline.ts`）
  * が持つ（作り物の内部の状態は基準にしない）。
  */
 export interface PageObserved {
@@ -27,7 +27,10 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     calls: {},
     sent: [],
     texts: [],
-    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）、旧版の範囲 kind 40000-50000",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+    ],
   },
   "M1 shared kind on": {
     calls: {
@@ -119,7 +122,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     },
     sent: ["unblockClient b2b2b2b2", "savedNarrowings", "resumeApprovals", "listClients"],
     texts: ["ブロックを解除しました。"],
-    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 接続中"],
+    cards: ["C a1a1a1a1…a1a1a1 ブロック中", "C b2b2b2b2…b2b2b2 接続中 · なし（署名のたびに確認）"],
   },
   "M1 shared logout": {
     calls: {
@@ -140,7 +143,10 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     },
     sent: ["saveGrant a1a1a1a1", "savedNarrowings", "resumeApprovals", "listClients"],
     texts: ["権限を設定し直しました。"],
-    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中 · 公開鍵を教える、イベントに署名する（kind 1-20）",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+    ],
   },
   "M1 legacy narrow": {
     calls: {
@@ -154,7 +160,10 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "権限を設定し直しました。",
       "許可を取り消し、残す許可を承認し直しました。取り消しの前に許可した処理が、すぐ後に終わることがあります。",
     ],
-    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中 · 公開鍵を教える、イベントに署名する（kind 1-5）",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+    ],
   },
   "M1 legacy revoke all": {
     calls: {
@@ -230,7 +239,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     texts: ["ログアウトしました。"],
     logoutIds: ["logout-0"],
     cards: [
-      "C a1a1a1a1…a1a1a1 接続中",
+      "C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）、旧版の範囲 kind 40000-50000",
       "C b2b2b2b2…b2b2b2 ブロック中",
       "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
     ],
@@ -328,7 +337,10 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "listClients",
     ],
     texts: ["サーバーに接続できません。接続を確認して、もう一度試してください。"],
-    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）、旧版の範囲 kind 40000-50000",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+    ],
   },
   "M6 refresh the list": {
     calls: {
@@ -378,6 +390,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "残す許可の承認し直しは、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。",
       "この端末に保存できなかったため、ページを閉じると続けられません。",
     ],
+    cards: ["C a1a1a1a1…a1a1a1 接続中 · なし（署名のたびに確認）", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M7 back to the foreground while paused": {
     calls: {
@@ -434,6 +447,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     },
     sent: ["savedNarrowings", "resumeApprovals", "continueApproval op-1", "listClients"],
     texts: ["許可を取り消し、残す許可を承認し直しました。"],
+    cards: ["C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）", "C b2b2b2b2…b2b2b2 ブロック中"],
   },
   "M7 kind on unconfirmed (saved)": {
     calls: {
@@ -511,7 +525,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
     texts: ["ログアウトしました。"],
     logoutIds: ["logout-0"],
     cards: [
-      "C a1a1a1a1…a1a1a1 接続中",
+      "C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）、旧版の範囲 kind 40000-50000",
       "C b2b2b2b2…b2b2b2 ブロック中",
       "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
     ],
@@ -572,7 +586,10 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "ログアウトを完了できませんでした。この操作は許されていません。端末が失効しているか、権限がありません。 一覧から再試行できます。接続アプリ側に切断操作があれば、そちらからも切断できます。",
     ],
     logoutIds: ["logout-1"],
-    cards: ["C a1a1a1a1…a1a1a1 接続中", "C b2b2b2b2…b2b2b2 ブロック中"],
+    cards: [
+      "C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）、旧版の範囲 kind 40000-50000",
+      "C b2b2b2b2…b2b2b2 ブロック中",
+    ],
   },
   "M9 retry after a stop": {
     calls: {
@@ -653,8 +670,8 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "許可を取り消し、残す許可を承認し直しました。",
     ],
     cards: [
-      "C a1a1a1a1…a1a1a1 接続中",
-      "C b2b2b2b2…b2b2b2 接続中",
+      "C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）",
+      "C b2b2b2b2…b2b2b2 接続中 · ノート（投稿）",
       "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
     ],
     extra: {
@@ -698,7 +715,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "残す許可の承認し直しは、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。",
     ],
     cards: [
-      "C a1a1a1a1…a1a1a1 接続中",
+      "C a1a1a1a1…a1a1a1 接続中 · なし（署名のたびに確認）",
       "C b2b2b2b2…b2b2b2 ブロック中",
       "C c3c3c3c3…c3c3c3 ログアウト中",
     ],
@@ -726,7 +743,7 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "残す許可の承認し直しは、まだ確定していません（サーバーに接続できません。接続を確認して、もう一度試してください。）。",
     ],
     cards: [
-      "C a1a1a1a1…a1a1a1 接続中",
+      "C a1a1a1a1…a1a1a1 接続中 · なし（署名のたびに確認）",
       "C b2b2b2b2…b2b2b2 ブロック中",
       "C c3c3c3c3…c3c3c3 ログアウト中",
     ],
@@ -745,8 +762,8 @@ export const PAGE_BASELINE: Readonly<Record<string, PageObserved>> = {
       "許可を取り消し、残す許可を承認し直しました。",
     ],
     cards: [
-      "C a1a1a1a1…a1a1a1 接続中",
-      "C b2b2b2b2…b2b2b2 接続中",
+      "C a1a1a1a1…a1a1a1 接続中 · ノート（投稿）",
+      "C b2b2b2b2…b2b2b2 接続中 · ノート（投稿）",
       "C c3c3c3c3…c3c3c3 ログアウト済み（終了）",
     ],
   },

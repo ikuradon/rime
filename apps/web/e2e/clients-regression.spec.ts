@@ -59,6 +59,7 @@ function clientsLog(page: Page): Promise<ClientsLog> {
 
 /**
  * 画面で見える行の状態: カードごとに「短い鍵 状態の札」。終了した接続（折りたたみの中）は「（終了）」を付ける。
+ * 接続中のカードは、許可の要約（「確認なしで署名」「確認なしで許すこと」の値）を「 · 」の後に付ける（直し 2）。
  * S6b でカードの操作のボタンはシートへ移るが、札と置き場所は残る（docs/ui-s6-plan.md 1.1）。
  */
 async function cards(page: Page): Promise<string[]> {
@@ -69,7 +70,16 @@ async function cards(page: Page): Promise<string[]> {
       (await items.all()).map(async (item) => {
         const key = ((await item.locator(".ck").textContent()) ?? "").trim();
         const status = ((await item.getByTestId("status").textContent()) ?? "").trim();
-        return `${key} ${status}${suffix}`;
+        // 接続中のカードの許可の要約（版 2「確認なしで署名」・版 1「確認なしで許すこと」。+page.svelte の kv）。
+        const granted = item
+          .locator("p.kv")
+          .filter({ hasText: /^\s*確認なしで(?:署名|許すこと)/u })
+          .locator(".kv-val");
+        const summary =
+          (await granted.count()) === 0
+            ? ""
+            : ` · ${((await granted.textContent()) ?? "").replaceAll(/\s+/gu, " ").trim()}`;
+        return `${key} ${status}${suffix}${summary}`;
       }),
     );
   };
@@ -449,9 +459,9 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
     await start(page, true);
     const panel = await openPermissions(page);
     await hook(page, "next", "revokeRange", "narrowed-paused-unsaved");
-    expect(await step(page, () => button(panel, "範囲をまとめて取り消す").click())).toEqual(
-      PAGE_BASELINE["M7 revoke range paused (unsaved)"],
-    );
+    expect(
+      await step(page, () => button(panel, "範囲をまとめて取り消す").click(), { cards: true }),
+    ).toEqual(PAGE_BASELINE["M7 revoke range paused (unsaved)"]);
     expect(await step(page, () => foreground(page), { until: "resumeApprovals" })).toEqual(
       PAGE_BASELINE["M7 back to the foreground while paused"],
     );
@@ -459,9 +469,9 @@ test.describe("退行なしの基準（4.6 の M1〜M13。画面の側）", () =
       PAGE_BASELINE["M7 sync message while paused"],
     );
     await hook(page, "settle");
-    expect(await step(page, () => button(page, "承認し直しを続ける").click())).toEqual(
-      PAGE_BASELINE["M7 continue the re-approval"],
-    );
+    expect(
+      await step(page, () => button(page, "承認し直しを続ける").click(), { cards: true }),
+    ).toEqual(PAGE_BASELINE["M7 continue the re-approval"]);
 
     await hook(page, "next", "setSignKind", "single-unconfirmed-saved");
     expect(

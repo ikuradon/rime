@@ -175,9 +175,9 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
   let listFails = false;
   let storageFails = false;
   let sequence = 0;
-  /** 保存した切断（アプリ → 作り物の ID）。「切断の途中」の行は、保存した切断を持つ。 */
-  const savedLogouts = new Map<string, string>(
-    config.savedLogout === undefined ? [] : [[ENDING, "logout-0"]],
+  /** 保存した切断（アプリ → 作り物の ID と、切断する接続の世代）。「切断の途中」の行は、保存した切断を持つ。 */
+  const savedLogouts = new Map<string, { id: string; generation: number }>(
+    config.savedLogout === undefined ? [] : [[ENDING, { id: "logout-0", generation: 1 }]],
   );
   let logoutResume = config.savedLogout ?? "failed";
   /** 保存にある承認（作り物の operationId → 写し）。 */
@@ -198,13 +198,34 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
   const rowOf = (client: string): ClientRow | undefined =>
     rows.find((row) => row.client === client);
   const generation = (client: string): number => rowOf(client)?.session?.generation ?? 0;
-  const saveLogout = (client: string, id: string): void => {
-    savedLogouts.set(client, id);
+  const saveLogout = (client: string, id: string, shownGeneration: number): void => {
+    savedLogouts.set(client, { id, generation: shownGeneration });
     change(client, { logoutPending: true });
   };
   const dropLogout = (client: string): void => {
     savedLogouts.delete(client);
     change(client, { logoutPending: false });
+  };
+  /** 許可を、版に合わせて行に写す。 */
+  const grant = (client: string, permissions: Permissions | PermissionsV2): void => {
+    change(client, "signKinds" in permissions ? { permissionsV2: permissions } : { permissions });
+  };
+  /** 取り消したあとの空の許可（本物の `narrowTo` の `empty`。client-permissions.ts の 2 段の縮小）。 */
+  const emptied = (): Permissions | PermissionsV2 =>
+    shared ? { signKinds: [], crypto: [] } : { methods: [], kinds: [] };
+  /** 確定を写した操作（同じ操作を二度写さない）。 */
+  const granted = new Set<string>();
+  /** 承認の確定を、作り物の「サーバ」の行に写す（解除は接続も戻す。どちらも、その操作の `op.permissions`）。 */
+  const confirmGrant = (op: PendingApproval): void => {
+    if (granted.has(op.operationId)) return;
+    granted.add(op.operationId);
+    if (op.kind === "unblock")
+      change(op.client, {
+        connected: true,
+        blocked: false,
+        session: session(op.client, "known", generation(op.client) + 1),
+      });
+    grant(op.client, op.permissions);
   };
   /**
    * 手元の写しを覚え、操作の失敗を返す。`continued` は、続けたときに（まだ決まっていなければ）本物の
@@ -221,8 +242,14 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
     return thrown;
   };
 
-  function fakeOp(client: string, stage: PendingApproval["stage"]): PendingApproval {
+  /** 作り物の手元の写し。`permissions` は、その操作が確定したら付く許可（既定は今の行の許可）。 */
+  function fakeOp(
+    client: string,
+    stage: PendingApproval["stage"],
+    permissions?: Permissions | PermissionsV2,
+  ): PendingApproval {
     sequence += 1;
+    const row = rowOf(client);
     return {
       v: 2,
       operationId: `op-${sequence}`,
@@ -232,18 +259,25 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
       client,
       expectedGeneration: generation(client),
       kind: "reauthorize",
-      permissions: shared ? { signKinds: [1], crypto: [] } : V1_WIDE,
+      permissions: permissions ?? row?.permissionsV2 ?? row?.permissions ?? emptied(),
       stage,
     };
   }
 
   // 起動の前に保存に置く承認。続けても決まらない間は、本物の再開と同じく通信の失敗を返す。
+  // 2 段の縮小は、1 段目の取り消しが確定した後の状態（行の許可は空。写しの `shown.permissions` も、本物の
+  // `narrowTo` と同じく空）で置き、確定したら残す許可（旧版の範囲を除いた許可）が付く。解除は最小の許可が付く。
   for (const kind of config.savedApprovals ?? []) {
     const narrowing = kind === "narrowing";
+    const client = narrowing ? CONNECTED : BLOCKED;
+    const kept: PermissionsV2 = narrowing
+      ? { signKinds: V2_WIDE.signKinds, crypto: V2_WIDE.crypto }
+      : { signKinds: [1], crypto: [] };
+    if (narrowing) grant(client, emptied());
     const op: PendingApproval = {
-      ...fakeOp(narrowing ? CONNECTED : BLOCKED, "http"),
+      ...fakeOp(client, "http", kept),
       kind: narrowing ? "reauthorize" : "unblock",
-      ...(narrowing ? { shown: { permissions: V2_WIDE, connectionSeq: 3, narrowedAt: 10 } } : {}),
+      ...(narrowing ? { shown: { permissions: emptied(), connectionSeq: 3, narrowedAt: 10 } } : {}),
     };
     savedApprovals.set(op.operationId, op);
     ops.set(op.operationId, {
@@ -253,19 +287,13 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
     });
   }
 
-  /** 保存した承認の確定を、作り物の「サーバ」の行に写す。 */
-  const confirmSaved = (op: PendingApproval): void => {
-    if (op.kind === "unblock")
-      change(op.client, {
-        connected: true,
-        blocked: false,
-        session: session(op.client, "known", generation(op.client) + 1),
-      });
-  };
-
   /** 結果を、本物の例外の型で作る（成功は null）。手元の写しを持つ結果は、`ops` に覚える。 */
   // oxlint-disable-next-line typescript/consistent-return -- 結果の種類を網羅した switch（どの場合も返す）
-  function failure(outcome: Outcome, client: string): Error | null {
+  function failure(
+    outcome: Outcome,
+    client: string,
+    intended?: Permissions | PermissionsV2,
+  ): Error | null {
     switch (outcome) {
       case "unavailable":
         return new ApiFailure("unavailable");
@@ -275,9 +303,10 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
         return new LogoutStopped(client, new ApiFailure("forbidden"));
       case "narrowed-paused-unsaved":
       case "narrowed-paused-saved": {
-        const op = fakeOp(client, "http");
+        // 1 段目（取り消し）は確定した: 行の許可は空。承認し直しの理由は、保存の状況を伝える未確定の失敗。
+        grant(client, emptied());
+        const op = fakeOp(client, "http", intended);
         const saved = outcome === "narrowed-paused-saved";
-        // 1 段目（取り消し）は確定した。承認し直しの理由は、保存の状況を伝える未確定の失敗。
         return remember(
           op,
           "paused",
@@ -294,7 +323,7 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
       }
       case "single-unconfirmed-unsaved":
       case "single-unconfirmed-saved": {
-        const op = fakeOp(client, "http");
+        const op = fakeOp(client, "http", intended);
         const saved = outcome === "single-unconfirmed-saved";
         return remember(
           op,
@@ -305,12 +334,12 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
         );
       }
       case "cancel-pending-unsaved": {
-        const op = { ...fakeOp(client, "cancel"), cancelReason: "conflict" as const };
+        const op = { ...fakeOp(client, "cancel", intended), cancelReason: "conflict" as const };
         const pending = () => new CancelPending(op, "conflict", false, undefined, false);
         return remember(op, "cancelling", false, pending(), pending);
       }
       case "provisional-unknown-unsaved": {
-        const op = fakeOp(client, "provisional");
+        const op = fakeOp(client, "provisional", intended);
         const unknown = () => new ProvisionalUnknown(op, false);
         return remember(op, "unconfirmed", false, unknown(), unknown);
       }
@@ -339,10 +368,11 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
     detail: string,
     apply: () => T,
     onFailure?: (outcome: Outcome) => void,
+    intended?: Permissions | PermissionsV2,
   ): Promise<T> {
     count(name, `${short(client)}${detail === "" ? "" : ` ${detail}`}`);
     const outcome = await outcomeOf(name);
-    const error = failure(outcome, client);
+    const error = failure(outcome, client, intended);
     if (error !== null) {
       onFailure?.(outcome);
       throw error;
@@ -364,7 +394,7 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
   /** ロックの中の切断（本物の `logoutClient` と同じ分かれ方）。 */
   function logout(row: ClientRow): Promise<void> {
     const shownGeneration = row.session?.generation ?? 0;
-    const saved = savedLogouts.get(row.client);
+    const saved = savedLogouts.get(row.client)?.id;
     const current = rowOf(row.client)?.session;
     if (
       saved === undefined &&
@@ -378,7 +408,7 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
     }
     // 保存した切断があれば同じ ID で続け、無ければ新しい ID を作って先に保存する。
     const id = saved ?? `logout-${(sequence += 1)}`;
-    saveLogout(row.client, id);
+    saveLogout(row.client, id, savedLogouts.get(row.client)?.generation ?? shownGeneration);
     log.logoutIds.push(id);
     return operate(
       "logoutClient",
@@ -392,8 +422,9 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
         });
       },
       (outcome) => {
-        // 本物と同じく、止まった（LogoutStopped）・成否が確定した失敗では保存を消す。結果が分からなければ残す。
-        if (outcome === "logout-stopped" || outcome === "conflict") dropLogout(row.client);
+        // 本物（`finishLogout`）と同じく、止まった（LogoutStopped）ときだけ保存を消す。ふつうの conflict（ログの
+        // 追記の競合など）や結果が分からない失敗は、再試行できる（RETRYABLE）ので保存を残す。
+        if (outcome === "logout-stopped") dropLogout(row.client);
       },
     );
   }
@@ -453,16 +484,24 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
     resumeApprovals: async (_settings, settled) => {
       count("resumeApprovals", [...savedApprovals.keys()].join(","));
       await waitIfHeld("resumeApprovals");
+      // 本物（client-approval.ts の `resumeApprovals`）と同じく、一件が失敗しても残りを続け、`settled` に一件ずつ
+      // 伝え、最後に最初の失敗と同じオブジェクトを投げる（ページは、伝え済みの失敗と同じものかで全体の文を決める）。
+      let first: Error | undefined;
       let done = 0;
       for (const [id, op] of savedApprovals) {
         const entry = ops.get(id);
         if (entry?.phase === "reapproved") {
           savedApprovals.delete(id);
-          confirmSaved(op);
+          confirmGrant(op);
           done += 1;
           settled?.(op);
-        } else settled?.(op, entry?.continued() ?? new ApiFailure("unavailable"));
+        } else {
+          const error = entry?.continued() ?? new ApiFailure("unavailable");
+          first ??= error;
+          settled?.(op, error);
+        }
       }
+      if (first !== undefined) throw first;
       return done;
     },
     savedNarrowings: () => {
@@ -481,7 +520,11 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
       count("continueApproval", op.operationId);
       await Promise.resolve();
       const entry = ops.get(op.operationId);
-      if (entry === undefined || entry.phase === "reapproved") return;
+      if (entry === undefined) return;
+      if (entry.phase === "reapproved") {
+        confirmGrant(op);
+        return;
+      }
       throw entry.continued();
     },
     discardUnverifiable: async (_settings, op) => {
@@ -491,18 +534,24 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
     },
     resumeLogouts: async () => {
       const entries = [...savedLogouts];
-      count("resumeLogouts", entries.map(([, id]) => id).join(","));
+      count("resumeLogouts", entries.map(([, { id }]) => id).join(","));
       await waitIfHeld("resumeLogouts");
       // 本物と同じく、アプリごとの切断のロックを待ち、ロックの中で保存を読み直す（`client-logout.ts` の
       // `resumeLogout`）。待つ間に別の呼び出しが片付けていたら、行の状態で照合する。
       return Promise.all(
-        entries.map(([client, id]) =>
+        entries.map(([client, { id, generation: target }]) =>
           withLogoutLock(client, (): Promise<LogoutResumeResult> => {
-            if (savedLogouts.get(client) !== id)
+            if (savedLogouts.get(client)?.id !== id) {
+              // 本物の `ended`: 終わったのが、保存した切断の接続（元の世代 + 1 の logged_out）のときだけ完了。
+              const now = rowOf(client)?.session;
               return Promise.resolve({
                 client,
-                status: rowOf(client)?.session?.state === "logged_out" ? "completed" : "skipped",
+                status:
+                  now?.state === "logged_out" && now.generation === target + 1
+                    ? "completed"
+                    : "skipped",
               });
+            }
             if (logoutResume === "failed")
               return Promise.resolve({
                 client,
@@ -535,43 +584,84 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
           });
       }),
     approveClient: (_settings, client, kind, permissions) =>
-      operate("approveClient", client, kind, () => {
-        change(client, { permissions: permissions as Permissions });
-        return rowOf(client)?.session;
-      }),
+      operate(
+        "approveClient",
+        client,
+        kind,
+        () => {
+          grant(client, permissions);
+          return rowOf(client)?.session;
+        },
+        undefined,
+        permissions,
+      ),
     unblockClient: (_settings, client, permissions) =>
-      operate("unblockClient", client, "", () => {
-        change(client, {
-          connected: true,
-          blocked: false,
-          session: session(client, "known", generation(client) + 1),
-          ...("signKinds" in permissions
-            ? { permissionsV2: permissions }
-            : { permissions: permissions }),
-        });
-      }),
+      operate(
+        "unblockClient",
+        client,
+        "",
+        () => {
+          change(client, {
+            connected: true,
+            blocked: false,
+            session: session(client, "known", generation(client) + 1),
+          });
+          grant(client, permissions);
+        },
+        undefined,
+        permissions,
+      ),
     saveGrant: (_settings, row, next) =>
-      operate("saveGrant", row.client, "", (): NarrowResult | "widened" => {
-        const narrows = reduces(row.permissionsV2 ?? row.permissions ?? NO_PERMISSIONS, next);
-        change(row.client, "signKinds" in next ? { permissionsV2: next } : { permissions: next });
-        return narrows ? "reapproved" : "widened";
-      }),
-    revokeRange: (_settings, row, range) =>
-      operate("revokeRange", row.client, `${range.from}-${range.to}`, (): NarrowResult => {
-        const v2 = rowOf(row.client)?.permissionsV2;
-        if (v2 !== undefined)
-          change(row.client, { permissionsV2: { ...v2, legacyKindRanges: [] } });
-        return "reapproved";
-      }),
-    setSignKind: (_settings, row, kind, on) =>
-      operate("setSignKind", row.client, `${kind} ${on ? "on" : "off"}`, () => {
-        const v2 = rowOf(row.client)?.permissionsV2;
-        if (v2 === undefined) return;
-        const signKinds = on
-          ? [...new Set([...v2.signKinds, kind])]
-          : v2.signKinds.filter((value) => value !== kind);
-        change(row.client, { permissionsV2: { ...v2, signKinds } });
-      }),
+      operate(
+        "saveGrant",
+        row.client,
+        "",
+        (): NarrowResult | "widened" => {
+          const narrows = reduces(row.permissionsV2 ?? row.permissions ?? NO_PERMISSIONS, next);
+          grant(row.client, next);
+          return narrows ? "reapproved" : "widened";
+        },
+        undefined,
+        next,
+      ),
+    revokeRange: (_settings, row, range) => {
+      // 残す許可（本物の `revokeRange` が承認し直す集合）: 旧版の範囲を除いた今の許可。
+      const v2 = rowOf(row.client)?.permissionsV2;
+      const kept = v2 === undefined ? undefined : { ...v2, legacyKindRanges: [] };
+      return operate(
+        "revokeRange",
+        row.client,
+        `${range.from}-${range.to}`,
+        (): NarrowResult => {
+          if (kept !== undefined) grant(row.client, kept);
+          return "reapproved";
+        },
+        undefined,
+        kept,
+      );
+    },
+    setSignKind: (_settings, row, kind, on) => {
+      const v2 = rowOf(row.client)?.permissionsV2;
+      const next =
+        v2 === undefined
+          ? undefined
+          : {
+              ...v2,
+              signKinds: on
+                ? [...new Set([...v2.signKinds, kind])]
+                : v2.signKinds.filter((value) => value !== kind),
+            };
+      return operate(
+        "setSignKind",
+        row.client,
+        `${kind} ${on ? "on" : "off"}`,
+        () => {
+          if (next !== undefined) grant(row.client, next);
+        },
+        undefined,
+        next,
+      );
+    },
     revokeScope: (_settings, client, scope) =>
       operate(
         "revokeScope",
@@ -586,7 +676,7 @@ export function harnessClientEnv(config: HarnessClientsConfig): ClientEnv {
                 ? {
                     ...v2,
                     crypto: v2.crypto.filter(
-                      (grant) => grant.method !== scope.method || grant.peer !== scope.peer,
+                      (entry) => entry.method !== scope.method || entry.peer !== scope.peer,
                     ),
                   }
                 : { ...v2, signKinds: v2.signKinds.filter((kind) => kind !== scope.signKind) },
