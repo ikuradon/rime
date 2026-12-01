@@ -24,6 +24,9 @@ export const REPAIR_CONFIRM_FINAL =
   "確定した失効は戻せません。失効させた端末は、後で登録し直せます。";
 export const REPAIR_REVOKED = "一覧の失効を確認しました。復旧の完了はまだ確認できていません。";
 export const REPAIR_REVOKE_UNKNOWN = "失効をまだ確認できていません。";
+/** 同じ回の失効の要求を、前の読み込みや別のタブで同意の後に保存している（送ったかは照合で確かめる）。同じ要求で確定を照合する。 */
+export const REPAIR_REVOKE_STORED =
+  "この回の失効の要求は、前に同意して保存しています。同じ要求で失効を確かめます。";
 export const REPAIR_EXPIRED_KITS =
   "予約時刻を過ぎたキットは使えなくなりました。同じ復旧を続けます。";
 export const REPAIR_ENDED =

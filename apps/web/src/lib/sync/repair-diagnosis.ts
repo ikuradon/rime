@@ -10,6 +10,7 @@ import {
 } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
+import { unverifiedLogBasis, type LogBasis } from "./log-basis.ts";
 import type { LocalLog } from "./store.ts";
 import type { Checkpoint, LogRepairWasm, RepairRangeInput } from "./wasm.ts";
 import { hex, invariant, u64 } from "./wire.ts";
@@ -194,22 +195,79 @@ export async function checkServerRules(api: ApiClient): Promise<void> {
   if (info.rules_id !== currentSyncRules().rules_id) throw new RepairUnavailable("server_rules");
 }
 
+/** 公開の頁を P で切って見せる読み手（P より後を読ませず、P までの公開鎖だけを検証する）。 */
+export function until(api: ApiClient, previous: SyncHead): ApiClient {
+  // oxlint-disable-next-line typescript/no-unsafe-assignment -- keeps the real client's clock and signer
+  const bounded: ApiClient = Object.create(api);
+  bounded.request = async <T>(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    target: string,
+    body?: object,
+  ) => {
+    const reply = await api.request<T>(method, target, body);
+    if (!target.startsWith("/v1/sync/records/after/")) return reply;
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- validated by readLatest
+    const page = reply as unknown as SyncRecords;
+    const records = page.records.filter(
+      (entry) => (entry.kind === "record" ? entry.record.header : entry.header).seq <= previous.seq,
+    );
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- same page shape
+    return { records, head: page.head.seq > previous.seq ? previous : page.head } as unknown as T;
+  };
+  return bounded;
+}
+
+/**
+ * 停止した端末の照合情報（設計の手順 1）。同じアカウントで、同じ鎖の上の位置（seq と hash）であることを、
+ * その位置で切った公開鎖の読み直しで確かめる。読めた位置 `limit` より先の申告は受け付けない。
+ */
+async function checkBasis(
+  reader: Reader,
+  anchor: Uint8Array,
+  basis: LogBasis,
+  limit: SyncHead,
+): Promise<void> {
+  if (basis.accountId !== reader.accountId || basis.head.seq > limit.seq) throw unverifiedLogBasis;
+  const row = firstLocalLog(reader.wasm, anchor);
+  if (row.head.seq > basis.head.seq) throw unverifiedLogBasis;
+  try {
+    await readLatest(
+      { ...reader, api: until(reader.api, basis.head) },
+      row,
+      0,
+      undefined,
+      basis.head,
+    );
+  } catch (error) {
+    if (error instanceof ApiFailure && error.code !== "conflict") throw error;
+    throw unverifiedLogBasis;
+  }
+  if (!sameHead(row.head, basis.head)) throw unverifiedLogBasis;
+}
+
 export async function diagnoseLog(
   reader: Reader & { wasm: LogRepairWasm },
   anchor: Uint8Array,
+  basis?: LogBasis,
 ): Promise<Diagnosis> {
+  if (basis !== undefined && basis.accountId !== reader.accountId) throw unverifiedLogBasis;
   const row = firstLocalLog(reader.wasm, anchor);
   let failure: unknown;
   try {
     await readLatest(reader, row, 0);
-    return { kind: "readable", row };
   } catch (error) {
     if (error instanceof ApiFailure) throw error;
     failure = error;
   }
+  if (failure === undefined) {
+    if (basis !== undefined) await checkBasis(reader, anchor, basis, row.head);
+    return { kind: "readable", row };
+  }
   const { entries, head } = await rangeAfter(reader.api, row.head);
   const first = entries[0];
+  // oxlint-disable-next-line typescript/only-throw-error -- rethrows the reader's own failure unchanged
   if (first === undefined || !(await failsAt(reader, row, first))) throw failure;
   const { failed, authors } = checkRange(reader.wasm, row, entries, head);
+  if (basis !== undefined) await checkBasis(reader, anchor, basis, row.head);
   return { kind: "failed", previous: row, failed, head, entries, authors };
 }

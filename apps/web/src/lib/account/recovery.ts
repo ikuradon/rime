@@ -3,7 +3,12 @@ import { registrationClient } from "./writer-client.ts";
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { SyncHead } from "@rime/api-types";
 import type { RepairCapsule } from "../sync/repair-capsule.ts";
-import { publishRepair, RepairUnconfirmed } from "../sync/repair-publish.ts";
+import {
+  publishRepair,
+  RepairUnconfirmed,
+  resumeRepair,
+  type RepairResume,
+} from "../sync/repair-publish.ts";
 import { ApiClient, ApiFailure, jobProtocol } from "../api/index.ts";
 import {
   acquireRegistration,
@@ -166,6 +171,17 @@ export class RecoveryBrowser {
         throw new RepairUnconfirmed(async () => complete(await error.retry()), error.release);
       throw error;
     }
+  }
+
+  /** 公開の後・保存の前に失われた F9 を、保存した回の証拠から再開する（無ければ `none`）。 */
+  async resumeRepair(): Promise<RepairResume> {
+    const identity = await loadPairingIdentity(this.db, this.api.origin, this.key.publicKey);
+    if (!identity) return "none";
+    const { log, kitKey } = await this.log();
+    const result = await resumeRepair({ ...log, wasm: this.wasm }, kitKey);
+    if (result === "saved")
+      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
+    return result;
   }
 
   completeIfRevoked(): Promise<boolean> {

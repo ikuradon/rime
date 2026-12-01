@@ -2,189 +2,36 @@
 // F9 R-b: K の診断・開始・失効・回に結んだ二用途の再共有と、N の検証・公開を本物のサーバで通す。
 // L132: 回の中の N は再共有・保存の確かめ・公開鎖の読取り・候補の staging／公開だけを通り、端末一覧・Push の登録・
 // 自分の封の照会は公開の確定まで 503 になる。
-import { execFileSync } from "node:child_process";
 import { createECDH, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vite-plus/test";
-import { currentSyncRules, type SyncHead, type SyncKeyWraps } from "@rime/api-types";
-import { ApiClient, ApiFailure, opId } from "../api/index.ts";
+import type { SyncHead } from "@rime/api-types";
+import { opId } from "../api/index.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import { encode } from "../sync/wire.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
-import { loadPairingIdentity, type Connection } from "../storage/index.ts";
-import { addDevice, pollJoining, startJoining } from "../ui/device-flow.ts";
+import { loadPairingIdentity } from "../storage/index.ts";
+import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { syncMembership } from "../ui/membership.ts";
-import type { Account } from "../ui/account-flow.ts";
-import { append } from "../ui/client-settings.ts";
-import { browser, registerOwner, required, stubStorage } from "../ui/flow-support.ts";
-import { settingsOf } from "../ui/session-support.ts";
-import { wasmForSync } from "../sync/signed-record-support.ts";
-import { available, fixtureRecipient, launchDeviceServer } from "./integration-support.ts";
-import { devices, KitEnrollment } from "./index.ts";
-import { openCurrentDevice } from "./pairing-state.ts";
-import { RecoveryBrowser } from "./recovery.ts";
-import type { KitWasm } from "./recovery-kit.ts";
+import { available, launchDeviceServer } from "./integration-support.ts";
+import { devices } from "./index.ts";
 import { RepairKit } from "./repair-kit.ts";
-
-type Server = Awaited<ReturnType<typeof launchDeviceServer>>;
-const kitOrigin = "https://kit.rime.example";
+import {
+  addSecondBrowser,
+  appendMarked,
+  connectClient,
+  createKit,
+  expectUnavailable,
+  headAfter,
+  kitOrigin,
+  kitWasm,
+  loopbackPushCa,
+  newBrowser,
+  v2,
+} from "./repair.integration-support.ts";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
-
-/** Push の登録の経路を本物の検査の先まで通すための、ループバックの開発用 CA（DER）。 */
-function loopbackPushCa(): { file: string; remove(): void } {
-  const directory = mkdtempSync(join(tmpdir(), "rime-f9-push-"));
-  const pem = join(directory, "ca.pem");
-  execFileSync(
-    "openssl",
-    [
-      "req",
-      "-x509",
-      "-newkey",
-      "ec",
-      "-pkeyopt",
-      "ec_paramgen_curve:prime256v1",
-      "-nodes",
-      "-days",
-      "1",
-      "-subj",
-      "/CN=rime-f9",
-      "-keyout",
-      join(directory, "key.pem"),
-      "-out",
-      pem,
-    ],
-    { stdio: "ignore" },
-  );
-  const file = join(directory, "ca.der");
-  execFileSync("openssl", ["x509", "-in", pem, "-outform", "DER", "-out", file], {
-    stdio: "ignore",
-  });
-  return {
-    file,
-    remove: () => {
-      rmSync(directory, { recursive: true, force: true });
-    },
-  };
-}
-
-function kitWasm(): Promise<KitWasm> {
-  return wasmForSync();
-}
-
-const v2 = (server: Server, key: Parameters<Server["signed"]>[0]) =>
-  new ApiClient(server.publicOrigin, 2, key, server.forward);
-
-async function createKit(server: Server, owner: Account): Promise<Uint8Array> {
-  const wasm = await kitWasm();
-  const key = wasm.DeviceKey.generate();
-  const db = tab(freshFactory());
-  const recipient = await fixtureRecipient(wasm, db, v2(server, key), key, "recovery_kit");
-  const kit = new KitEnrollment(recipient);
-  try {
-    const job = await addDevice(owner, recipient.invite(), "Kit", "recovery_kit");
-    try {
-      const file = await kit.activate((bytes) => server.saveKit("f9-kit.rime", bytes));
-      return new Uint8Array(file);
-    } finally {
-      await job.finish();
-    }
-  } finally {
-    kit.free();
-    recipient.free();
-    key.free();
-    db.close();
-  }
-}
-
-/** 試験だけの書き手: 現行の規則の印を付けた、公開部は正当で平文が読めない記録（X）と、その後の block。 */
-async function appendMarked(owner: Account, after: SyncHead, plaintext: Uint8Array) {
-  const wasm = await kitWasm();
-  const { wraps } = await owner.api.request<SyncKeyWraps>("GET", "/v1/sync/keys/self");
-  const wrap = wraps.at(-1);
-  if (!wrap) throw new Error("no epoch keys");
-  const keys = wasm.openWrap(owner.key, owner.accountId, wrap);
-  try {
-    const record = wasm.sealRecord(
-      owner.key,
-      keys,
-      {
-        after,
-        created_at: owner.api.now(),
-        unique_tags: [],
-        rules_id: currentSyncRules().rules_id,
-      },
-      plaintext,
-    );
-    const reply = await owner.api.request<{ result: string }>("POST", "/v1/sync/records", {
-      op_id: opId(),
-      record,
-    });
-    expect(reply.result).toBe("appended");
-    return record.header;
-  } finally {
-    keys.free();
-  }
-}
-
-async function addSecondBrowser(server: Server, owner: Account): Promise<Account> {
-  const second = { ...(await browser(server)), protocol: 2 as const };
-  const joining = required(await startJoining(second), "a pairing attempt");
-  const offered = await addDevice(owner, joining.invite, "Phone", "browser");
-  const joined = required(await pollJoining(second, joining.attempt), "an active second browser");
-  await offered.finish();
-  await syncMembership(owner);
-  return joined.account;
-}
-
-/** API 2 の接続（承認・セッションの開始・確定）。復旧の後には戻らないはずの許可。 */
-async function connectClient(owner: Account, key: string): Promise<void> {
-  const settings = settingsOf(owner);
-  const operationId = opId();
-  await append(settings, {
-    kind: "approve_session",
-    client: key,
-    operationId,
-    expectedGeneration: 0,
-    effect: { kind: "reauthorize", permissionsV2: { signKinds: [1], crypto: [] } },
-  });
-  await settings.api.request("POST", "/v1/sessions", {
-    op_id: operationId,
-    account_id: settings.accountId,
-    client_key: key,
-    expected_generation: 0,
-  });
-  await append(settings, { kind: "confirm_session", operationId });
-}
-
-async function headAfter(owner: Account): Promise<SyncHead> {
-  const page = await owner.api.request<{ head: SyncHead }>("GET", "/v1/sync/records/after/0");
-  return page.head;
-}
-
-function expectUnavailable(work: Promise<unknown>) {
-  return expect(work).rejects.toSatisfy(
-    (error) => error instanceof ApiFailure && error.code === "unavailable",
-  );
-}
-
-async function newBrowser(server: Server, db: Connection) {
-  const wasm = await kitWasm();
-  const opened = await RecoveryBrowser.open(
-    wasm,
-    db,
-    server.publicOrigin,
-    true,
-    server.forward,
-    undefined,
-    2,
-  );
-  return { opened, key: await openCurrentDevice(wasm, db) };
-}
 
 test.skipIf(!available)(
   "the kit repairs a stopped log through a new browser bound to the round",

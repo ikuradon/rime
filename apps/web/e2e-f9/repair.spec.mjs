@@ -81,6 +81,20 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
 
     // 回の占有中は、占有したキット以外はログを読めない（サーバが 503）。別のキットで中止するには、回の前に
     // 診断して P・X・H を持っている必要がある（報告の DECISION_NEEDED）。ここでは先に診断しておく。
+    await stage("a basis from another account is rejected before F9 (high 2)", async () => {
+      const page = await world.kitPage();
+      await page.goto(kitOrigin);
+      await page.getByText("停止した端末からの照合情報").click();
+      await page
+        .getByLabel("停止した端末の診断に出る照合情報")
+        .fill(`${"ab".repeat(32)}:1:${"cd".repeat(32)}`);
+      await page.getByLabel("復旧キットのファイル").setInputFiles(first);
+      await expect(page.getByRole("alert")).toContainText(
+        "別の端末でも最新の状態を確認できていません。",
+      );
+      await expect(page.getByRole("heading", { name: "権限ログの復旧" })).toHaveCount(0);
+    });
+
     const firstKit = await world.kitPage();
     await stage("the first kit diagnoses X before any round", async () => {
       await openKit(firstKit, first);
@@ -97,10 +111,13 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
 
     await stage("the owner's device list shows the round and the cancellation route", async () => {
       await owner.page.goto(`${webOrigin}/devices`);
-      await status(
-        owner.page,
-        "アカウントの復旧が進行中です。失効対象は 1 件です。記録をまだ確認できないため、署名と設定の変更は止めたままです。",
-      );
+      // 「記録をまだ確認できない」は、この端末がログの読取りの失敗を観測したときだけ（中 5）。
+      await expect(
+        owner.page
+          .getByRole("status")
+          .filter({ hasText: /^アカウントの復旧が(始まりました|進行中です)。失効対象は/u })
+          .first(),
+      ).toBeVisible();
       await expect(
         owner.page.getByText("期限内で、最後の公開の前なら、この復旧を中止できます。"),
       ).toBeVisible();
@@ -172,6 +189,24 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         .poll(() => db.devices().find(({ key }) => key === author.key)?.state)
         .toBe("revoked");
     });
+
+    await stage(
+      "a reloaded kit confirms the same round with the stored request (high 1)",
+      async () => {
+        await firstKit.reload();
+        await openKit(firstKit, first);
+        await button(firstKit, "復旧を始める").click();
+        await status(
+          firstKit,
+          "この回の失効の要求は、前に同意して保存しています。同じ要求で失効を確かめます。",
+        );
+        await expect(
+          firstKit.getByLabel("確定した失効は戻せません。失効させた端末は、後で登録し直せます。"),
+        ).toHaveCount(0);
+        await button(firstKit, "前の失効の要求を照合する").click();
+        await status(firstKit, "一覧の失効を確認しました。復旧の完了はまだ確認できていません。");
+      },
+    );
 
     await stage("a new browser registers both purposes and publishes H+1", async () => {
       const [popup] = await Promise.all([

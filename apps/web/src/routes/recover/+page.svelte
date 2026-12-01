@@ -38,6 +38,8 @@
   let framed = $state(false);
   let repairing = $state(false);
   let repairDone = $state(false);
+  /** 回の証拠はあるが、H+1 をまだ確かめられない（L73 の汎用の表示のまま）。 */
+  let repairPending = $state(false);
   /** L129: 公開の結果を確かめられないまま保つ再送。端末自身が最初に観測した時刻から 30 分を測る。 */
   let unconfirmed = $state.raw<{ retry: RepairUnconfirmed; since: number }>();
   let overdue = $state(false);
@@ -164,6 +166,7 @@
     status = "復旧端末を確認しています。";
     error = "";
     needsKit = false;
+    repairPending = false;
     try {
       if (window.location.origin !== webOrigin) throw new Error("web_origin");
       if (peer) await acceptPopup(peer, detach);
@@ -181,6 +184,7 @@
     }
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- the resume, the 4.7 receipt and the replacement share one browser lifetime
   async function recover(peer: RecoveryChannel | undefined, replacement: boolean) {
     if (disposed || peer?.signal.aborted) return;
     const db = new Connection({
@@ -203,6 +207,18 @@
           : AbortSignal.any([pageLifetime.signal, peer.signal]),
       );
       status = "復旧端末を確認しています。";
+      if (peer === undefined) {
+        const resumed = await recipient.resumeRepair();
+        if (resumed === "saved") {
+          repairDone = true;
+          done = true;
+          return;
+        }
+        if (resumed === "unpublished") {
+          repairPending = true;
+          return;
+        }
+      }
       done = await recipient.completeIfRevoked();
       needsKit = !peer && !done;
       if (peer && replacement && done) {
@@ -282,6 +298,11 @@
     <p>
       <a href={resolve("/recover")} target="_blank" rel="noopener noreferrer">復旧ページを開く</a>
     </p>
+  {:else if repairPending && !busy && !done}
+    <p class="warning" role="status">{REPAIR_UNCONFIRMED}</p>
+    <div class="actions">
+      <button type="button" onclick={() => run()}>確認し直す</button>
+    </div>
   {:else if unconfirmed && !done}
     <p class="warning" role="status">{REPAIR_UNCONFIRMED}</p>
     {#if overdue}

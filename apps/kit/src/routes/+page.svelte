@@ -104,7 +104,7 @@
             basis,
           );
         } catch (cause) {
-          if (await diagnoseRepair(db, bytes, cause, basis?.head.seq)) return;
+          if (await diagnoseRepair(db, bytes, cause, basis)) return;
           throw cause;
         }
         if (disposed) opened.free();
@@ -131,7 +131,7 @@
     storage: Connection,
     bytes: Uint8Array,
     cause: unknown,
-    basisSeq: number | undefined,
+    basis: ReturnType<typeof parseLogBasis>,
   ): Promise<boolean> {
     if (cause instanceof ApiFailure && cause.code === "unavailable") {
       // 別のキットの回の間は、このキットはログを読めない。一覧で照合できた回と件数だけを示す。
@@ -144,10 +144,19 @@
     if (cause instanceof ApiFailure) return false;
     status = "権限ログが止まった位置を確かめています。";
     try {
-      const result = await RepairKit.open(await loadKitWasm(), storage, webOrigin, bytes);
+      // 照合情報があれば、同じアカウントの同じ鎖の位置であることを確かめる（違えば unverifiedLogBasis）。
+      const result = await RepairKit.open(
+        await loadKitWasm(),
+        storage,
+        webOrigin,
+        bytes,
+        undefined,
+        undefined,
+        basis,
+      );
       if (result.kind === "readable") {
-        // 停止した端末より先まで、このリリースの読み手で読めた（最新規則で X が正当）。
-        if (basisSeq === undefined || result.head.seq <= basisSeq) return false;
+        // 停止した端末の位置（同じ鎖で確かめた）より先まで、このリリースの読み手で読めた（最新規則で X が正当）。
+        if (basis === undefined || result.head.seq <= basis.head.seq) return false;
         repairNotice = [REPAIR_READABLE];
         status = "";
         return true;

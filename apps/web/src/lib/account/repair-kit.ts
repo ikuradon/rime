@@ -2,6 +2,13 @@
 // F9 の復旧の K（docs/i6-log-repair.md「復旧の順序と確定点」の 1〜5）。キットのオリジンだけが鍵と持ち分を持つ。
 // N は公開の確定まで端末一覧を読めない（RepairBrowser）。新しい世代の役割と期限の墓標は、K が認証済みの一覧から求める。
 import type { DeviceInfo, DeviceList, KeyPurpose, LogRepairRound, SyncHead } from "@rime/api-types";
+import type { LogBasis } from "../sync/log-basis.ts";
+import {
+  loadRepairRevoke,
+  removeRepairRevoke,
+  saveRepairRevoke,
+  type StoredRevoke,
+} from "../sync/repair-evidence.ts";
 import { currentSyncRules } from "@rime/api-types";
 import { ApiFailure, jobProtocol, type ApiClient } from "../api/index.ts";
 import {
@@ -59,6 +66,8 @@ export type RepairBegin =
       round: LogRepairRound;
       targetCount: number;
       expiredKits: string[];
+      /** この回の失効の要求を、前に（別のタブ・前の読み込みで）保存して送っている。 */
+      storedRevoke: boolean;
     }
   | {
       /** 別のキットが回を占有している（開始通知の照会）。このキットが適格なら中止できる。 */
@@ -95,12 +104,34 @@ export async function repairTargetCount(
   }
 }
 
+function sameRound(a: LogRepairRound | undefined, b: LogRepairRound): boolean {
+  return a !== undefined && a.repair_id === b.repair_id && a.generation === b.generation;
+}
+
+function sameStoredRound(stored: StoredRevoke, round: LogRepairRound): boolean {
+  return stored.repairId === round.repair_id && stored.generation === round.generation;
+}
+
+type RevokeBody = ReturnType<RepairControl["revokeBody"]>;
+
+function isRevokeBody(value: unknown): value is RevokeBody {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "action" in value &&
+    value.action === "revoke" &&
+    "op_id" in value &&
+    typeof value.op_id === "string"
+  );
+}
+
 export class RepairKit {
   private begun?: Begun;
   private targetKeys?: { authors: string[]; descendants: string[] };
-  private revoked?: { version: number; at: number };
-  private revokeBody: ReturnType<RepairControl["revokeBody"]> | undefined;
-  private recipient?: string;
+  private revoked: { version: number } | undefined;
+  /** 今の回で保存済みの失効の要求があるか（begin で照合する）。 */
+  private storedRevoke = false;
+  private recipient: string | undefined;
   private lease: RegistrationLease | undefined;
   /** 直前の引継ぎで照合した、回の間に予約時刻が来たキット。 */
   expiredKits: string[] = [];
@@ -143,11 +174,12 @@ export class RepairKit {
     file: Uint8Array,
     fetcher?: typeof fetch,
     protocol: 1 | 2 = jobProtocol,
+    basis?: LogBasis,
   ): Promise<{ kind: "readable"; head: SyncHead } | { kind: "failed"; kit: RepairKit }> {
     const { api, source, signerKey } = await recoverySource(wasm, origin, file, fetcher, protocol);
     try {
       const reader = { wasm, api, accountId: source.accountId, key: source.key, signerKey };
-      const diagnosis: Diagnosis = await diagnoseLog(reader, source.anchor);
+      const diagnosis: Diagnosis = await diagnoseLog(reader, source.anchor, basis);
       if (diagnosis.kind === "readable") {
         source.key.free();
         return { kind: "readable", head: diagnosis.row.head };
@@ -187,6 +219,12 @@ export class RepairKit {
     );
     if (begun.kit !== this.key)
       return { kind: "other", round: begun.round, targetCount: begun.repair_target_count };
+    if (!sameRound(this.begun?.round, begun.round)) {
+      // 回が変われば、前の回の失効・N・期限の照合を使わない。
+      this.revoked = undefined;
+      this.recipient = undefined;
+      this.expiredKits = [];
+    }
     const range = this.range(begun);
     try {
       const authors = range.authors;
@@ -198,11 +236,14 @@ export class RepairKit {
       range.free();
     }
     this.begun = begun;
+    const stored = await loadRepairRevoke(this.connection, this.client.origin, this.key);
+    this.storedRevoke = stored !== undefined && sameStoredRound(stored, begun.round);
     return {
       kind: "own",
       round: begun.round,
       targetCount: begun.repair_target_count,
       expiredKits: begun.expired_kits,
+      storedRevoke: this.storedRevoke,
     };
   }
 
@@ -239,32 +280,73 @@ export class RepairKit {
     ];
   }
 
-  /** 同意の後で失効を確定する。応答を失っても同じ本文の再送で同じ確定に収束する。 */
+  /**
+   * サーバの回の照会（占有している自分の回を begin で照会し直す）。応答のメンバー版と、この回の間に予約の期限が
+   * 来たキットは、サーバが回に記録した根拠そのもの（中 4）。回が変わっていれば止める。
+   */
+  private async refresh(): Promise<Begun> {
+    const begun = this.begun;
+    if (begun === undefined) failure();
+    const { previous, failed, head } = this.diagnosis;
+    const fresh = await new RepairControl(this.client).begin(
+      this.accountId,
+      { rules_id: currentSyncRules().rules_id, previous: previous.head, failed, head },
+      begun.round.generation,
+    );
+    if (fresh.kit !== this.key || !sameRound(fresh.round, begun.round))
+      throw new ApiFailure("conflict");
+    return fresh;
+  }
+
+  /**
+   * 同意の後で失効を確定する。要求は回に結び、送る前にキットの保存に置く。同じ回では保存した本文だけを送り直し
+   * （再読み込み・別のタブ・応答の喪失）、確定を照合できた場合だけ進む。回が変われば前の要求は使わない（高 1）。
+   * 期限の到来でメンバー版が進み、確定しなかった要求だけは、サーバの照会で作り直して一度だけ送り直す。
+   */
   async revoke(): Promise<void> {
     const begun = this.begun;
     const keys = this.targetKeys;
     if (begun === undefined || keys === undefined) failure();
-    const control = new RepairControl(this.client);
-    this.revokeBody ??= control.revokeBody(
-      begun.round,
-      begun.member_version + (await this.deadlinesSince(this.roundStart(), this.targetSet())),
-      keys.authors,
-      keys.descendants,
-    );
+    const lease = await acquireRegistration(this.connection, {
+      kind: "kit-offer",
+      origin: this.client.origin,
+      expected: null,
+    });
     try {
-      const version = await control.revoke(this.revokeBody);
-      this.revoked = { version, at: this.client.now() };
-    } catch (error) {
-      // 確定しなかった要求だけ作り直す（別の期限の到来でメンバー版が進んだ場合）。応答を失った場合は同じ本文を再送する。
-      if (error instanceof ApiFailure && error.code === "conflict") this.revokeBody = undefined;
-      throw error;
+      const db = lease.writer;
+      const control = new RepairControl(this.client);
+      const build = async () => {
+        const fresh = await this.refresh();
+        const body = control.revokeBody(
+          begun.round,
+          fresh.member_version,
+          keys.authors,
+          keys.descendants,
+        );
+        await saveRepairRevoke(db, this.client.origin, this.key, {
+          repairId: begun.round.repair_id,
+          generation: begun.round.generation,
+          body,
+        });
+        return body;
+      };
+      const stored = await loadRepairRevoke(db, this.client.origin, this.key);
+      const body =
+        stored !== undefined && sameStoredRound(stored, begun.round) && isRevokeBody(stored.body)
+          ? stored.body
+          : await build();
+      let version: number;
+      try {
+        version = await control.revoke(body);
+      } catch (error) {
+        if (!(error instanceof ApiFailure && error.code === "conflict")) throw error;
+        version = await control.revoke(await build());
+      }
+      this.revoked = { version };
+      this.storedRevoke = true;
+    } finally {
+      await lease.end();
     }
-  }
-
-  private roundStart(): number {
-    const begun = this.begun;
-    if (begun === undefined) failure();
-    return begun.round.expires_at - 30 * 60;
   }
 
   private targetSet(): Set<string> {
@@ -273,14 +355,22 @@ export class RepairKit {
     return new Set([...keys.authors, ...keys.descendants]);
   }
 
-  /** `since` より後に予約時刻が来て墓標になったキット（対象を除く）の数。 */
-  private async deadlinesSince(since: number, targets: Set<string>): Promise<number> {
-    const list = await this.list();
-    return expiredKits(list, since, this.client.now(), targets, this.key).length;
-  }
-
   async cancel(round: LogRepairRound): Promise<void> {
     await new RepairControl(this.client).cancel(round);
+    if (sameRound(this.begun?.round, round)) await this.forgetRevoke().catch(() => {});
+  }
+
+  private async forgetRevoke(): Promise<void> {
+    const lease = await acquireRegistration(this.connection, {
+      kind: "kit-offer",
+      origin: this.client.origin,
+      expected: null,
+    });
+    try {
+      await removeRepairRevoke(lease.writer, this.client.origin, this.key);
+    } finally {
+      await lease.end();
+    }
   }
 
   /** 回に結んだ二用途の再共有。N は新しいブラウザだけ（キットへは結べない）。 */
@@ -343,9 +433,8 @@ export class RepairKit {
   // oxlint-disable-next-line eslint/max-lines-per-function -- the share and grant handles are released in the same scope
   async handoff(): Promise<RepairCapsule> {
     const begun = this.begun;
-    const revoked = this.revoked;
     const recipient = this.recipient;
-    if (begun === undefined || revoked === undefined || recipient === undefined) failure();
+    if (begun === undefined || this.revoked === undefined || recipient === undefined) failure();
     const offer = await getRecoveryState<Offers>(this.connection, this.slot(recipient));
     const list = await this.list();
     const now = this.client.now();
@@ -363,12 +452,13 @@ export class RepairKit {
         failure();
     }
     const targets = this.targetSet();
-    const expired = expiredKits(list, this.roundStart(), now, targets, this.key);
+    // メンバー版と期限の墓標はサーバの照会から採る（今の版に K の自己失効の 1 を足す）。
+    const fresh = await this.refresh();
+    const expired = [...fresh.expired_kits].toSorted();
     this.expiredKits = expired;
-    const roles = liveRoles(list, now, targets, this.key);
+    const roles = liveRoles(list, now, new Set([...targets, ...expired]), this.key);
     if (!roles.browsers.includes(recipient)) roles.browsers.push(recipient);
-    const memberVersion =
-      revoked.version + 1 + expiredKits(list, revoked.at, now, targets, this.key).length + 1;
+    const memberVersion = fresh.member_version + 1;
     const { previous, entries } = this.diagnosis;
     const state = previous.state;
     if (state === undefined) throw new RepairUnavailable("kit");
@@ -443,6 +533,7 @@ export class RepairKit {
 
   /** 公開の後に再共有の再送材料を片付ける（K は公開と同じ取引で自己失効している）。 */
   async finish(): Promise<void> {
+    await this.forgetRevoke().catch(() => {});
     const recipient = this.recipient;
     if (recipient === undefined) return;
     const offer = await getRecoveryState<Offers>(this.connection, this.slot(recipient));
@@ -463,29 +554,6 @@ export class RepairKit {
     void this.release().catch(() => {});
     this.source.key.free();
   }
-}
-
-/** 予約の期限が [since, now] に来て墓標になったキット。対象と自分は除く。 */
-export function expiredKits(
-  list: DeviceList,
-  since: number,
-  now: number,
-  targets: ReadonlySet<string>,
-  self: string,
-): string[] {
-  return list.devices
-    .filter(
-      (device) =>
-        device.kind === "recovery_kit" &&
-        device.device_key !== self &&
-        !targets.has(device.device_key) &&
-        device.state === "revoked" &&
-        device.revocation_at !== undefined &&
-        device.revocation_at > since &&
-        device.revocation_at <= now,
-    )
-    .map((device) => device.device_key)
-    .toSorted();
 }
 
 /** 新しい世代の役割。対象・期限切れ・使ったキットを除いた、今の有効な端末とキット。 */

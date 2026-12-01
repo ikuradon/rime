@@ -13,9 +13,15 @@ test("the banner states the round and its count and points to the device list", 
   expect(screen.queryByText(/失効しました|復旧できました/u)).toBeNull();
 });
 
-test("the device list adds the route to cancel with an eligible kit", () => {
+test("the device list states only the round and count unless this device observed an unreadable log", () => {
   render(RepairStatus, { count: 1, mode: "list" });
-  expect(screen.getByRole("status").textContent).toBe(repairInProgress(1));
+  expect(screen.getByRole("status").textContent).toBe(repairStarted(1));
+  expect(screen.queryByText(repairInProgress(1))).toBeNull();
   expect(screen.getByText(REPAIR_CANCEL_GUIDE)).toBeTruthy();
   expect(screen.getByRole("link", { name: "復旧キットのページを開く" })).toBeTruthy();
+});
+
+test("the device list says the log is unconfirmed only with that observation", () => {
+  render(RepairStatus, { count: 1, mode: "list", unreadable: true });
+  expect(screen.getByRole("status").textContent).toBe(repairInProgress(1));
 });

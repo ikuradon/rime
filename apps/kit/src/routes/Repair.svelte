@@ -20,6 +20,7 @@
     REPAIR_EXPIRED_KITS,
     REPAIR_KIT_TARGET,
     REPAIR_OWNER_NOTICE,
+    REPAIR_REVOKE_STORED,
     REPAIR_REVOKE_UNKNOWN,
     REPAIR_REVOKED,
     REPAIR_UNUSABLE,
@@ -41,6 +42,8 @@
   let targets = $state.raw<RepairTarget[]>([]);
   let list = $state.raw<DeviceList>();
   let expired = $state.raw<string[]>([]);
+  /** この回の失効の要求を前に保存して送っている（同じ要求で確定を照合する。新しい同意は取らない）。 */
+  let storedRevoke = $state(false);
   let confirmSelf = $state(false);
   let confirmFinal = $state(false);
   let busy = $state(false);
@@ -65,6 +68,9 @@
     transferring: "作り直した状態と委任を新しいブラウザに渡しています。",
     publishing: "新しいブラウザが範囲を確かめて、新しい世代を公開しています。",
   };
+
+  const nameOf = (key: string) =>
+    list?.devices.find((device) => device.device_key === key)?.name || "名前のないキット";
 
   const kindLabel = (target: RepairTarget) =>
     target.kind === "browser" ? "端末" : target.kind === "recovery_kit" ? "キット" : "不明";
@@ -132,6 +138,8 @@
           return;
         }
         expired = begun.expiredKits;
+        storedRevoke = begun.storedRevoke;
+        unknownRevoke = false;
         list = await kit.list();
         targets = kit.targets(list);
         confirmSelf = false;
@@ -144,7 +152,7 @@
   }
 
   function revoke() {
-    if (!confirmSelf || !confirmFinal) return;
+    if (!storedRevoke && (!confirmSelf || !confirmFinal)) return;
     void run(async () => {
       status = "一覧の端末とキットを失効させています。";
       unknownRevoke = false;
@@ -247,7 +255,14 @@
     <p>残り {minutes(remaining)}（延長はできません）</p>
     <p role="status">{REPAIR_CONFIRM_TARGETS}</p>
     {#if expired.length > 0}
-      <p class="warning">{REPAIR_EXPIRED_KITS}（{expired.length} 件）</p>
+      <div class="warning" role="status">
+        <p>{REPAIR_EXPIRED_KITS}</p>
+        <ul aria-label="予約時刻を過ぎたキット">
+          {#each expired as key (key)}
+            <li><b>{nameOf(key)}</b><code>{key}</code></li>
+          {/each}
+        </ul>
+      </div>
     {/if}
     <h3>範囲で書込み・委任した端末とキット（{authors.length} 件）</h3>
     <ul aria-label="範囲で書込み・委任">
@@ -267,24 +282,28 @@
         <li>なし</li>
       {/each}
     </ul>
-    <label class="check">
-      <input type="checkbox" bind:checked={confirmSelf} disabled={busy} />
-      {REPAIR_CONFIRM_SELF}
-    </label>
-    <label class="check">
-      <input type="checkbox" bind:checked={confirmFinal} disabled={busy} />
-      {REPAIR_CONFIRM_FINAL}
-    </label>
+    {#if storedRevoke}
+      <p class="warning" role="status">{REPAIR_REVOKE_STORED}</p>
+    {:else}
+      <label class="check">
+        <input type="checkbox" bind:checked={confirmSelf} disabled={busy} />
+        {REPAIR_CONFIRM_SELF}
+      </label>
+      <label class="check">
+        <input type="checkbox" bind:checked={confirmFinal} disabled={busy} />
+        {REPAIR_CONFIRM_FINAL}
+      </label>
+    {/if}
     {#if unknownRevoke}
       <p class="warning" role="status">{REPAIR_REVOKE_UNKNOWN}</p>
     {/if}
     <p class="actions">
       <button
         type="button"
-        disabled={busy || !confirmSelf || !confirmFinal || remaining === 0}
+        disabled={busy || (!storedRevoke && (!confirmSelf || !confirmFinal)) || remaining === 0}
         onclick={revoke}
       >
-        一覧の端末とキットを失効させる
+        {storedRevoke ? "前の失効の要求を照合する" : "一覧の端末とキットを失効させる"}
       </button>
       <button type="button" class="secondary" disabled={busy} onclick={cancel}>中止する</button>
     </p>
@@ -292,7 +311,14 @@
     <p role="status">{REPAIR_REVOKED}</p>
     <p>残り {minutes(remaining)}（延長はできません）</p>
     {#if expired.length > 0}
-      <p class="warning">{REPAIR_EXPIRED_KITS}（{expired.length} 件）</p>
+      <div class="warning" role="status">
+        <p>{REPAIR_EXPIRED_KITS}</p>
+        <ul aria-label="予約時刻を過ぎたキット">
+          {#each expired as key (key)}
+            <li><b>{nameOf(key)}</b><code>{key}</code></li>
+          {/each}
+        </ul>
+      </div>
     {/if}
     <p>新しいウィンドウで、このブラウザを新しい端末として登録し、同じ復旧を公開まで続けます。</p>
     <p class="actions">

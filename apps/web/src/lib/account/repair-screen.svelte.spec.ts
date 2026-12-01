@@ -13,6 +13,7 @@ import {
   REPAIR_ENDED,
   REPAIR_KIT_TARGET,
   REPAIR_OWNER_NOTICE,
+  REPAIR_REVOKE_STORED,
   REPAIR_REVOKE_UNKNOWN,
   REPAIR_REVOKED,
   REPAIR_UNUSABLE,
@@ -85,7 +86,13 @@ function fakeKit(
     begin: vi.fn(
       overrides.begin ??
         (() =>
-          Promise.resolve({ kind: "own", round, targetCount: 2, expiredKits: [] } as RepairBegin)),
+          Promise.resolve({
+            kind: "own",
+            round,
+            targetCount: 2,
+            expiredKits: [],
+            storedRevoke: false,
+          } as RepairBegin)),
     ),
     targets: vi.fn(() => targets),
     revoke: vi.fn(overrides.revoke ?? (() => Promise.resolve())),
@@ -157,7 +164,7 @@ test("an eligible kit can cancel another kit's round and then begin its own", as
       Promise.resolve(
         other
           ? { kind: "other", round, targetCount: 3 }
-          : { kind: "own", round, targetCount: 3, expiredKits: [] },
+          : { kind: "own", round, targetCount: 3, expiredKits: [], storedRevoke: false },
       ),
   });
   render(Repair, { kit: typed });
@@ -178,4 +185,47 @@ test("a kit in T is told that this kit cannot be used, without claiming more", a
   expect(await screen.findByText(REPAIR_UNUSABLE)).toBeTruthy();
   expect(screen.getByText(REPAIR_KIT_TARGET)).toBeTruthy();
   expect(screen.queryByText(REPAIR_REVOKED)).toBeNull();
+});
+
+test("a request stored for this round is confirmed without a new consent, and expired kits are named", async () => {
+  const spare = "c9".repeat(32);
+  const { kit, typed } = fakeKit({
+    begin: () =>
+      Promise.resolve({
+        kind: "own",
+        round,
+        targetCount: 2,
+        expiredKits: [spare],
+        storedRevoke: true,
+      } as RepairBegin),
+  });
+  kit.list.mockResolvedValue({
+    ...list(),
+    devices: [
+      ...list().devices,
+      {
+        device_key: spare,
+        name: "Spare kit",
+        kind: "recovery_kit",
+        state: "revoked",
+        created_at: NOW - 50,
+        revocation_at: NOW - 10,
+        pairs: [],
+      },
+    ],
+  });
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  expect(await screen.findByText(REPAIR_REVOKE_STORED)).toBeTruthy();
+  expect(screen.queryByLabelText(REPAIR_CONFIRM_SELF)).toBeNull();
+  const expired = screen.getByRole("list", { name: "予約時刻を過ぎたキット" });
+  expect(expired.textContent).toContain("Spare kit");
+  expect(expired.textContent).toContain(spare);
+  const confirm = screen.getByRole<HTMLButtonElement>("button", {
+    name: "前の失効の要求を照合する",
+  });
+  expect(confirm.disabled).toBe(false);
+  await fireEvent.click(confirm);
+  expect(await screen.findByText(REPAIR_REVOKED)).toBeTruthy();
+  expect(kit.revoke).toHaveBeenCalledOnce();
 });

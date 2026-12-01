@@ -1,19 +1,21 @@
-// oxlint-disable import/max-dependencies -- N verifies the range, seals, uploads and stores in one place.
+// oxlint-disable import/max-dependencies, eslint/max-lines -- N verifies the range, seals, uploads and stores in one place.
 // F9 の N（docs/i6-log-repair.md の手順 5）。N は自分で P までの公開鎖と X〜H を読み、K の grant が同じ範囲・回・
 // メンバーを拘束することを確かめてから候補を作る。端末一覧は使わない（公開まで RepairBrowser）。
 import {
   currentSyncRules,
   MAX_EPOCH_WRAPS_PER_REQUEST,
   type EpochStaged,
+  type LogRepairRound,
+  type RepairEnrollment,
   type SyncHead,
-  type SyncRecords,
 } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { readCheckpoint } from "./checkpoint.ts";
 import type { PermissionLogOptions } from "./log.ts";
 import { firstLocalLog, readLatest, sameHead } from "./read.ts";
 import type { RepairCapsule } from "./repair-capsule.ts";
-import { rangeAfter, type RangeEntry } from "./repair-diagnosis.ts";
+import { loadRepairEvidence, removeRepairEvidence, saveRepairEvidence } from "./repair-evidence.ts";
+import { rangeAfter, until, type RangeEntry } from "./repair-diagnosis.ts";
 import { scope } from "./recovery.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { Checkpoint, LogRepairWasm } from "./wasm.ts";
@@ -39,36 +41,99 @@ function unconfirmed(error: unknown): boolean {
   return error instanceof ApiFailure && (error.code === "unavailable" || error.code === "network");
 }
 
-/** 公開の頁を P で切って見せる読み手（P より後を読ませず、P までの公開鎖だけを検証する）。 */
-function until(api: ApiClient, previous: SyncHead): ApiClient {
-  // oxlint-disable-next-line typescript/no-unsafe-assignment -- keeps the real client's clock and signer
-  const bounded: ApiClient = Object.create(api);
-  bounded.request = async <T>(
-    method: "GET" | "POST" | "PUT" | "DELETE",
-    target: string,
-    body?: object,
-  ) => {
-    const reply = await api.request<T>(method, target, body);
-    if (!target.startsWith("/v1/sync/records/after/")) return reply;
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- validated by readLatest
-    const page = reply as unknown as SyncRecords;
-    const records = page.records.filter(
-      (entry) => (entry.kind === "record" ? entry.record.header : entry.header).seq <= previous.seq,
-    );
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- same page shape
-    return { records, head: page.head.seq > previous.seq ? previous : page.head } as unknown as T;
-  };
-  return bounded;
-}
-
-async function verifiedPrevious(options: Options, capsule: RepairCapsule): Promise<LocalLog> {
-  const previous = capsule.round.range.previous;
+async function verifiedPrevious(options: Options, previous: SyncHead): Promise<LocalLog> {
   const row = firstLocalLog(options.wasm, options.anchor);
   // 引継ぎのアンカーはキットのファイルのもの（P の recoverer なら P 以前）。P を越えるアンカーからは始めない。
   if (row.head.seq > previous.seq) throw new ApiFailure("conflict");
   await readLatest({ ...options, api: until(options.api, previous) }, row, 0, undefined, previous);
   invariant(sameHead(row.head, previous));
   return row;
+}
+
+function verifiedRange(
+  wasm: LogRepairWasm,
+  previous: LocalLog,
+  round: LogRepairRound,
+  entries: RangeEntry[],
+  registrations: RepairEnrollment[],
+) {
+  const anchor = wasm.TrustAnchor.fromBytes(previous.anchor);
+  try {
+    return wasm.checkRepairRange(anchor, {
+      boundary: {
+        failed: round.range.failed,
+        head: round.range.head,
+        registration_version: round.registration_version,
+      },
+      entries,
+      registrations,
+    });
+  } finally {
+    anchor.free();
+  }
+}
+
+const pinnedRound = (round: LogRepairRound) => ({
+  store: round.store,
+  repair_id: round.repair_id,
+  generation: round.generation,
+});
+
+/**
+ * 復旧版の H+1 を検証済みの範囲で開き、この端末の記録として保存する。既に H+1 以後を保存していれば何もしない
+ * （保存と証拠の削除の間の再起動でも同じ結果）。
+ */
+// oxlint-disable-next-line eslint/max-lines-per-function -- the opened checkpoint and anchor are released in the same scope
+async function saveRepaired(
+  options: Options,
+  verified: ReturnType<typeof verifiedRange>,
+  checkpoint: Checkpoint,
+  round: LogRepairRound,
+): Promise<void> {
+  const { key, signerKey } = options;
+  const store = new LogStore(scope(options));
+  const saved = await store.read();
+  if (saved !== undefined && saved.head.seq >= checkpoint.header.seq) return;
+  const wrap = checkpoint.wraps.find((item) => item.recipient_key === key.publicKey);
+  invariant(wrap !== undefined);
+  const opened = verified.open(key, checkpoint, pinnedRound(round));
+  try {
+    const state = readCheckpoint(opened, checkpoint.info.base, signerKey);
+    const next = opened.anchor();
+    try {
+      const row: LocalLog = {
+        anchor: next.toBytes(),
+        head: next.head,
+        epoch: checkpoint.info.epoch,
+        memberVersion: checkpoint.info.member_version,
+        checkpoint: { candidate: checkpoint.info.candidate, head: next.head },
+        members: opened.members,
+        wrap,
+        state,
+        entries: new Map([
+          [
+            next.head.seq,
+            {
+              kind: "checkpoint",
+              head: next.head,
+              requests: new Map(),
+              approvalRecords: new Map(),
+              parent: checkpoint.info.base,
+            },
+          ],
+        ]),
+        ...(state.shared === undefined
+          ? {}
+          : { plaintextVersion: 2, history: new Map(state.shared.history) }),
+      };
+      if (!(await store.save(saved === undefined ? undefined : saved.head, row)))
+        throw new ApiFailure("conflict");
+    } finally {
+      next.free();
+    }
+  } finally {
+    opened.free();
+  }
 }
 
 function lastEpoch(entries: readonly RangeEntry[]): number {
@@ -122,33 +187,13 @@ export async function publishRepair(
   kitKey: string,
   capsule: RepairCapsule,
 ): Promise<SyncHead> {
-  const { wasm, api, key, accountId, signerKey } = options;
+  const { wasm, api, key, accountId } = options;
   const { round } = capsule;
   invariant(capsule.kitKey === kitKey && round.account_id === accountId);
-  const previous = await verifiedPrevious(options, capsule);
+  const previous = await verifiedPrevious(options, round.range.previous);
   const { entries, head } = await rangeAfter(api, previous.head);
   if (!sameHead(head, round.range.head)) throw new ApiFailure("conflict");
-  const anchor = wasm.TrustAnchor.fromBytes(previous.anchor);
-  const range = (() => {
-    try {
-      return wasm.checkRepairRange(anchor, {
-        boundary: {
-          failed: round.range.failed,
-          head: round.range.head,
-          registration_version: round.registration_version,
-        },
-        entries,
-        registrations: capsule.registrations,
-      });
-    } finally {
-      anchor.free();
-    }
-  })();
-  const repairRound = {
-    store: round.store,
-    repair_id: round.repair_id,
-    generation: round.generation,
-  };
+  const range = verifiedRange(wasm, previous, round, entries, capsule.registrations);
   let retained = false;
   try {
     const checked = wasm.RecoveryGrant.fromBytes(capsule.grant);
@@ -200,9 +245,18 @@ export async function publishRepair(
         parts,
         wraps,
       };
+      // 公開の要求の前に回の証拠を耐久化する（公開の後・保存の前に失われても resumeRepair で H+1 を保存できる）。
+      const evidence = { origin: api.origin, device: key.publicKey };
+      await saveRepairEvidence(options.db, evidence.origin, evidence.device, {
+        round,
+        registrations: capsule.registrations,
+        kitKey,
+        candidate: publish.candidate,
+      });
       const finish = async () => {
         const published = await post(api, publish);
-        await saveRepaired(options, range, checkpoint, repairRound);
+        await saveRepaired(options, range, checkpoint, round);
+        await removeRepairEvidence(options.db, evidence.origin, evidence.device);
         return published;
       };
       try {
@@ -228,52 +282,38 @@ export async function publishRepair(
   } finally {
     if (!retained) range.free();
   }
+}
 
-  async function saveRepaired(
-    { db }: Options,
-    verified: typeof range,
-    checkpoint: Checkpoint,
-    pinned: typeof repairRound,
-  ): Promise<void> {
-    const wrap = checkpoint.wraps.find((item) => item.recipient_key === key.publicKey);
-    invariant(wrap !== undefined);
-    const opened = verified.open(key, checkpoint, pinned);
+export type RepairResume = "none" | "saved" | "unpublished";
+
+/**
+ * 保存した回の証拠から再開する（R-c 節の試験 14）。ログに同じ回・同じ候補の H+1 があれば、P まで読み直して
+ * 範囲を検証し、H+1 を開いて保存してから証拠を消す。H+1 が無ければ証拠を残して `unpublished`（L73 の汎用の表示のまま）。
+ */
+export async function resumeRepair(options: Options, kitKey: string): Promise<RepairResume> {
+  const { wasm, api, db, key } = options;
+  const evidence = await loadRepairEvidence(db, api.origin, key.publicKey);
+  if (evidence === undefined) return "none";
+  const { round, registrations, candidate } = evidence;
+  if (evidence.kitKey !== kitKey || round.account_id !== options.accountId)
+    throw new ApiFailure("conflict");
+  const saved = await new LogStore(scope(options)).read();
+  if (saved === undefined || saved.head.seq <= round.range.head.seq) {
+    const previous = await verifiedPrevious(options, round.range.previous);
+    const { entries } = await rangeAfter(api, previous.head);
+    const inRange = entries.slice(0, round.range.head.seq - previous.head.seq);
+    const next = entries[inRange.length];
+    if (next === undefined) return "unpublished";
+    if (next.kind !== "checkpoint" || next.info.candidate !== candidate)
+      throw new ApiFailure("conflict");
+    const range = verifiedRange(wasm, previous, round, inRange, registrations);
     try {
-      const state = readCheckpoint(opened, checkpoint.info.base, signerKey);
-      const next = opened.anchor();
-      try {
-        const row: LocalLog = {
-          anchor: next.toBytes(),
-          head: next.head,
-          epoch: checkpoint.info.epoch,
-          memberVersion: checkpoint.info.member_version,
-          checkpoint: { candidate: checkpoint.info.candidate, head: next.head },
-          members: opened.members,
-          wrap,
-          state,
-          entries: new Map([
-            [
-              next.head.seq,
-              {
-                kind: "checkpoint",
-                head: next.head,
-                requests: new Map(),
-                approvalRecords: new Map(),
-                parent: checkpoint.info.base,
-              },
-            ],
-          ]),
-          ...(state.shared === undefined
-            ? {}
-            : { plaintextVersion: 2, history: new Map(state.shared.history) }),
-        };
-        const store = new LogStore(scope({ ...options, db }));
-        if (!(await store.save(undefined, row))) throw new ApiFailure("conflict");
-      } finally {
-        next.free();
-      }
+      const { header, info, parts, wraps } = next;
+      await saveRepaired(options, range, { header, info, parts, wraps }, round);
     } finally {
-      opened.free();
+      range.free();
     }
   }
+  await removeRepairEvidence(db, api.origin, key.publicKey);
+  return "saved";
 }
