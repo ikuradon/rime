@@ -373,9 +373,16 @@ async function workerMessage(worker: Worker, url: string): Promise<void> {
 }
 
 test.describe("N13 照合の途中に R1c の着地（三つの経路）", () => {
-  for (const route of ["location", "sw-navigate", "sw-message"] as const) {
-    test(`N13-${route} 照合中（waiting）でも止まらず確認ページへ着地する`, async ({ page }) => {
-      await useHarnessApp(page, { phase: "ready", devices: true, sas: "staged" });
+  // 直し 2: 着いた文書の起動（作り物の `bootMs`。この窓のすべての文書に効く）を遅らせても、同じ値で通ることを
+  // 確かめる（待機の文が出るのを待ってから採る。時間に頼らない）。
+  for (const [route, bootMs] of (["location", "sw-navigate", "sw-message"] as const).flatMap(
+    (path) => [0, 500, 2500].map((ms) => [path, ms] as const),
+  )) {
+    const delayed = bootMs === 0 ? "" : `（起動を ${bootMs} ms 遅らせる）`;
+    test(`N13-${route} 照合中（waiting）でも止まらず確認ページへ着地する${delayed}`, async ({
+      page,
+    }) => {
+      await useHarnessApp(page, { phase: "ready", devices: true, sas: "staged", bootMs });
       const worker = await controlled(page);
       await page.goto("/devices");
       await expect
@@ -412,6 +419,8 @@ test.describe("N13 照合の途中に R1c の着地（三つの経路）", () =>
       // 確認ページの DOM を確かめる（前の追加のシートが残っていない）。前の文書の呼び出しの数は、着いた文書からは
       // 取れないので、N13 の基準に入れない。
       await expect(page.getByRole("heading", { level: 1, name: "つなぐ許可の確認" })).toBeVisible();
+      // 着いた文書の起動が済み、確認の待機の文が実際に出てから採る（直し 2。起動中は「読み込んでいます…」）。
+      await expect(page.getByText("この端末で確認が始まるのを待っています。")).toBeVisible();
       expectBaseline(`N13-${route}`, {
         confirmHeading: await page
           .getByRole("heading", { level: 1, name: "つなぐ許可の確認" })
