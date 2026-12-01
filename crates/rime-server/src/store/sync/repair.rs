@@ -568,7 +568,7 @@ impl Database {
       && now >= active.round.expires_at
       && !self.repair_publish_pending(account)?
     {
-      self.close_repair(&active, now, None)?;
+      self.close_repair(&active, now, None, None)?;
     }
     Ok(())
   }
@@ -592,6 +592,7 @@ impl Database {
     active: &OccupiedRound,
     now: u64,
     cancel: Option<(Id, Id, Id)>,
+    publication: Option<Id>,
   ) -> Result<()> {
     let id = active.id();
     let account = active.round.account_id.to_bytes();
@@ -612,6 +613,17 @@ impl Database {
         "DELETE FROM log_repair_kit_deadlines WHERE account_id = ?1",
         [account],
       )?;
+      if let Some(operation) = publication {
+        Self::abort_repair_intent(tx, operation)?;
+        // The hold and retry count reference the publication with ON DELETE CASCADE.
+        ensure!(
+          tx.execute(
+            "DELETE FROM log_repair_publish_intents WHERE account_id = ?1 AND operation = ?2",
+            params![account, operation],
+          )? == 1,
+          "the repair cancellation lost its verified publication"
+        );
+      }
       Ok(())
     })
   }
@@ -655,7 +667,15 @@ impl Database {
       ErrorCode::Forbidden,
     )?;
     let account = account(&self.main, &key)?;
-    self.check_repair_scopes(account)?;
+    let publication = match &request {
+      LogRepairControl::Cancel { round, .. } if round.account_id.to_bytes() == account => {
+        self.cancellable_repair_publication(account, round)?
+      }
+      _ => None,
+    };
+    if publication.is_none() {
+      self.check_repair_scopes(account)?;
+    }
     require(
       self.current_repair_kit(account, key, now)?,
       ErrorCode::Forbidden,
@@ -675,7 +695,7 @@ impl Database {
       return Ok(reply);
     }
     require(
-      !self.repair_publish_pending(account)?,
+      publication.is_some() || !self.repair_publish_pending(account)?,
       ErrorCode::Unavailable,
     )?;
     let session = Session {
@@ -726,7 +746,7 @@ impl Database {
         } else {
           let active = self.require_round(account, &round)?;
           self.check_cancel_kit(&session, &active)?;
-          self.close_repair(&active, now, Some((key, op_id, op.body_hash)))?;
+          self.close_repair(&active, now, Some((key, op_id, op.body_hash)), publication)?;
         }
         let reply = LogRepairReply::Cancelled {};
         remember(&self.main, key, op_id, op, &reply)?;

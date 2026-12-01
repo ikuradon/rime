@@ -525,15 +525,19 @@ impl Database {
         return Err(super::Rejection(rime_api::ErrorCode::Conflict, None).into());
       }
       let tx = self.local.transaction()?;
-      super::audit::abort(&tx, *operation)?;
-      tx.execute(
-        "DELETE FROM shared_log_intents WHERE operation = ?1",
-        [operation],
-      )?;
-      retire_unapplied_intent(&tx, *operation)?;
+      Self::abort_repair_intent(&tx, *operation)?;
       tx.commit()?;
     }
     Ok(())
+  }
+
+  pub(super) fn abort_repair_intent(local: &Connection, operation: Id) -> Result<()> {
+    super::audit::abort(local, operation)?;
+    local.execute(
+      "DELETE FROM shared_log_intents WHERE operation = ?1",
+      [operation],
+    )?;
+    retire_unapplied_intent(local, operation)
   }
 
   pub(super) fn reconcile_intents(&mut self, now: u64) -> Result<Vec<Id>> {

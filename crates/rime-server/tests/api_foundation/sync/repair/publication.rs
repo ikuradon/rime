@@ -2,6 +2,9 @@ use std::time::Duration;
 
 use super::*;
 
+#[path = "publication/cancellation.rs"]
+mod cancellation;
+
 const INTERRUPT_MAIN: &str =
   "CREATE TRIGGER interrupt_publication BEFORE INSERT ON log_repair_publications
   BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;";
@@ -500,7 +503,7 @@ async fn assert_closed_sync_after_publish(
 #[tokio::test]
 async fn committed_publication_stays_closed_until_restore_reconciles_it() {
   let incident = Incident::new().await;
-  let (_, browser, request) = staged(&incident).await;
+  let (round, browser, request) = staged(&incident).await;
   bind_prior_browser(&incident);
   let mailbox = d1_test_mailbox(&incident.app, NOW).await;
   let local = local(&incident.files);
@@ -536,8 +539,21 @@ async fn committed_publication_stays_closed_until_restore_reconciles_it() {
   .await;
   local
     .execute(
-      "INSERT INTO log_repair_holds VALUES (?1, 'releasing', 'C', 'temporary', ?2)",
+      "INSERT INTO log_repair_holds VALUES (?1, 'held', 'U', 'temporary', ?2)",
       params![incident.account.to_bytes(), NOW],
+    )
+    .unwrap();
+  let cancel = LogRepairControl::Cancel { op_id: op(), round };
+  assert_eq!(
+    control(&incident.app, &incident.alternate, &cancel, NOW)
+      .await
+      .0,
+    StatusCode::SERVICE_UNAVAILABLE
+  );
+  local
+    .execute(
+      "UPDATE log_repair_holds SET state = 'releasing', stage = 'C'",
+      [],
     )
     .unwrap();
   let snapshot = incident.files.root.join("committed-repair.db");
