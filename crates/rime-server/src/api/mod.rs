@@ -238,15 +238,20 @@ async fn handle(State(api): State<Api>, request: Request) -> Result<Response, Fa
   } else {
     MAX_BODY
   };
-  if api.store.job_protocol() == JobProtocol::Shared
-    && (target == "/v1/outbound"
-      || target == "/v1/sessions"
-      || target.starts_with("/v1/sessions/")
-      || target.starts_with("/v1/jobs/")
-      || target.starts_with("/v1/sync/"))
+  if target == "/v1/outbound"
+    || target == "/v1/sessions"
+    || target.starts_with("/v1/sessions/")
+    || target.starts_with("/v1/jobs/")
+    || target.starts_with("/v1/sync/")
   {
     let mut versions = parts.headers.get_all("x-rime-protocol").iter();
-    if versions.next().is_none_or(|version| version != "2") || versions.next().is_some() {
+    let matches_protocol = match (api.store.job_protocol(), versions.next(), versions.next()) {
+      (JobProtocol::Legacy, None, None) => true,
+      (JobProtocol::Legacy, Some(version), None) => version == "1",
+      (JobProtocol::Shared, Some(version), None) => version == "2",
+      _ => false,
+    };
+    if !matches_protocol {
       return Err(ErrorCode::Unavailable.into());
     }
   }

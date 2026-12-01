@@ -13,7 +13,7 @@ use rime_server::{
   observability::{self, ErrorType},
   push::{self, PushDestinations, WebPush},
   relay::{RelayConfig, RelayPolicy},
-  store::{Clock as _, Store, SystemClock},
+  store::{Clock as _, LegacyJobsPending, Store, SystemClock},
 };
 use serde::Deserialize;
 use tokio::task::JoinHandle;
@@ -45,6 +45,9 @@ async fn main() -> anyhow::Result<()> {
   let result = serve(scrub).await;
   if scrub && let Err(error) = &result {
     observability::report(ErrorType::Server);
+    if let Some(pending) = error.downcast_ref::<LegacyJobsPending>() {
+      bail!("{pending}");
+    }
     bail!("{}", safe_server_failure(error));
   }
   result

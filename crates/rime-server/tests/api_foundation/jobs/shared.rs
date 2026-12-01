@@ -1,6 +1,6 @@
 use axum::{extract::Request, http::HeaderValue, middleware};
 use rime_api::{JobClaimRequest, ServerInfo, SyncHead};
-use rime_server::config::JobProtocol;
+use rime_server::{config::JobProtocol, store::SystemClock};
 
 use super::*;
 use crate::enrollment::sync;
@@ -468,6 +468,239 @@ async fn shared_protocol_discovery_rejects_old_devices_and_binding_latches_legac
       .contains("shared state exists")
   );
   drop(shared_store(&files, 300));
+}
+
+#[tokio::test]
+async fn protocol_mismatches_reject_all_gated_api_families() {
+  let files = Files::new();
+  let job_path = format!("/v1/jobs/{}/claim", Hex32::from_bytes(&[0; 32]).as_str());
+  let paths = [
+    ("POST", "/v1/outbound"),
+    ("GET", "/v1/sessions"),
+    ("POST", "/v1/sessions/end"),
+    ("POST", job_path.as_str()),
+    ("POST", "/v1/sync/epochs"),
+  ];
+  let invalid_values: &[&[&str]] = &[
+    &["3"],
+    &["1,2"],
+    &[""],
+    &[" "],
+    &[" 1 "],
+    &[" 2 "],
+    &["18446744073709551616"],
+  ];
+  for (protocol, accepted_headers, rejected_headers) in [
+    (
+      JobProtocol::Shared,
+      &[&["2"][..]][..],
+      &[&[][..], &["1"], &["2", "2"]][..],
+    ),
+    (
+      JobProtocol::Legacy,
+      &[&[][..], &["1"]][..],
+      &[&["2"][..], &["1", "1"], &["1", "2"]][..],
+    ),
+  ] {
+    let store = Store::open_with_job_protocol(&files.data(), &files.key(), protocol, 300).unwrap();
+    let app = files.app(store, ORIGIN, Registration::Open);
+    for (method, path) in paths {
+      let rejected = invalid_values
+        .iter()
+        .chain(rejected_headers)
+        .map(|headers| {
+          (
+            headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Unavailable,
+          )
+        });
+      let accepted = accepted_headers
+        .iter()
+        .map(|headers| (headers, StatusCode::UNAUTHORIZED, ErrorCode::Unauthorized));
+      // Accepted headers proceed to authentication. The requests carry no authorization.
+      for (headers, status, code) in rejected.chain(accepted) {
+        let mut req = request(method, path, None, vec![], 1);
+        for header in *headers {
+          req
+            .headers_mut()
+            .append("x-rime-protocol", HeaderValue::from_static(header));
+        }
+        let response = send(&app, req).await;
+        assert_eq!(
+          response.0, status,
+          "{protocol:?} {path} headers {headers:?}"
+        );
+        failure(&response, status, code);
+      }
+    }
+  }
+}
+
+#[tokio::test]
+async fn protocol_two_worker_cannot_publish_staged_epoch_after_rollback_to_legacy() {
+  let f = shared_fixture(300).await;
+  let account = Hex32::from_bytes(&f.account);
+  let candidate = sync::checkpoint(
+    &f.device,
+    &sync::genesis(&account, &f.device),
+    sync::version(&f.files, &account, 2),
+    &[f.device.public_key()],
+    &[],
+    &[],
+  );
+  // The worker already staged the generation and retains its publish payload.
+  sync::stage(&f.app, &f.device, &candidate, NOW).await;
+  let publish = candidate.publish(random());
+  let Fixture {
+    files,
+    app,
+    store,
+    device,
+    ..
+  } = f;
+  drop((app, store));
+  let legacy = use_shared_protocol(files.app(files.store(), ORIGIN, Registration::Open));
+  let response = signed_at(
+    &legacy,
+    &device,
+    "POST",
+    "/v1/sync/epochs",
+    json(&publish),
+    NOW,
+  )
+  .await;
+  failure(
+    &response,
+    StatusCode::SERVICE_UNAVAILABLE,
+    ErrorCode::Unavailable,
+  );
+
+  let main = Connection::open(files.data().join("main.db")).unwrap();
+  let local = Connection::open(files.data().join("local.db")).unwrap();
+  let published: bool = main
+    .query_row(
+      "SELECT EXISTS (SELECT 1 FROM sync_epochs)
+         OR EXISTS (SELECT 1 FROM sync_entries)
+         OR EXISTS (SELECT 1 FROM shared_job_accounts)",
+      [],
+      |row| row.get(0),
+    )
+    .unwrap();
+  let marked: bool = local
+    .query_row(
+      "SELECT EXISTS (SELECT 1 FROM shared_job_accounts)
+         OR EXISTS (SELECT 1 FROM shared_log_intents)",
+      [],
+      |row| row.get(0),
+    )
+    .unwrap();
+  assert!(!published && !marked);
+  drop(legacy);
+
+  // The same request is publishable on a matching server.
+  let shared =
+    use_shared_protocol(files.app(shared_store(&files, 300), ORIGIN, Registration::Open));
+  let head: SyncHead = ok(
+    &signed_at(
+      &shared,
+      &device,
+      "POST",
+      "/v1/sync/epochs",
+      json(&publish),
+      NOW,
+    )
+    .await,
+  );
+  assert_eq!(head, rime_core::server::head_of(&candidate.header));
+}
+
+#[tokio::test]
+async fn shared_start_waits_for_live_legacy_jobs_and_preserves_the_outbox() {
+  for marked in [false, true] {
+    let f = Fixture::new().await;
+    let completed = f.enqueue("legacy reply pending delivery").await;
+    let access = f.access(&f.claim(completed).await);
+    let (ticket, completion) = f.response(&access, "reply", None).await;
+    let clock = f.files.clock.clone();
+    f.store
+      .finish_job(access, ticket, completion, clock.clone())
+      .await
+      .unwrap();
+    let pending = f.enqueue("undrained legacy job").await;
+    let later = f
+      .enqueue("undrained legacy job with a later deadline")
+      .await;
+    let main = f.main();
+    let local = f.local();
+    let now = SystemClock.now();
+    let latest_deadline = now + 3600;
+    // Startup reads the wall clock. Give the legacy rows deadlines on that clock.
+    for (id, deadline) in [
+      (pending, now + 1800),
+      (later, latest_deadline),
+      (completed, now + 7200),
+    ] {
+      main
+        .execute(
+          "UPDATE jobs SET deadline = ?1 WHERE id = ?2",
+          rusqlite::params![deadline, id],
+        )
+        .unwrap();
+    }
+    main
+      .execute("UPDATE job_outbox SET expires_at = ?1", [now + 3600])
+      .unwrap();
+    let outbox = f.store.job_outbox(16, clock.clone()).await.unwrap();
+    assert_eq!(outbox.len(), 2);
+    if marked {
+      // Inject a persisted marker alongside the legacy work to exercise the
+      // startup guard on stores with evidence of prior shared writes.
+      for db in [&main, &local] {
+        db.execute("INSERT INTO shared_job_accounts VALUES (?1)", [f.account])
+          .unwrap();
+      }
+    }
+    let Fixture {
+      files, app, store, ..
+    } = f;
+    drop((app, store));
+    let result =
+      Store::open_with_job_protocol(&files.data(), &files.key(), JobProtocol::Shared, 300);
+    let expected = format!(
+      "shared job protocol requires draining legacy jobs (pending legacy jobs: 2, latest deadline: {latest_deadline} Unix seconds)"
+    );
+    assert_eq!(result.unwrap_err().to_string(), expected);
+    drop((main, local));
+    for json_logs in ["0", "1"] {
+      let output = files
+        .cli(Some("open"), "127.0.0.1:0".parse().unwrap())
+        .env("RIME_JOB_PROTOCOL", "shared")
+        .env("RIME_JSON_LOGS", json_logs)
+        .env("RIME_METRICS", "0")
+        .env_remove("RIME_SENTRY_DSN")
+        .env("RUST_LIB_BACKTRACE", "0")
+        .output()
+        .unwrap();
+      assert!(!output.status.success());
+      assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        format!("Error: {expected}")
+      );
+    }
+    // The expired jobs are still unclosed. The completed job is closed with a
+    // future deadline and a deliverable reply.
+    Connection::open(files.data().join("main.db"))
+      .unwrap()
+      .execute(
+        "UPDATE jobs SET deadline = ?1 WHERE id IN (?2, ?3)",
+        rusqlite::params![now, pending, later],
+      )
+      .unwrap();
+    clock.set(SystemClock.now());
+    let shared = shared_store(&files, 300);
+    assert_eq!(shared.job_outbox(16, clock).await.unwrap(), outbox);
+  }
 }
 
 #[tokio::test]

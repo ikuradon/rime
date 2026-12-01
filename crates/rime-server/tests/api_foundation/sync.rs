@@ -317,7 +317,12 @@ async fn part(
   .await
 }
 
-async fn stage(app: &Router, author: &DeviceKey, candidate: &SealedCheckpoint, now: u64) {
+pub(super) async fn stage(
+  app: &Router,
+  author: &DeviceKey,
+  candidate: &SealedCheckpoint,
+  now: u64,
+) {
   for piece in &candidate.parts {
     let _: EpochStaged = ok(&part(app, author, piece, now).await);
   }
