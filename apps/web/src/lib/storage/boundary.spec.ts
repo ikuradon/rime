@@ -1,9 +1,13 @@
 // @vitest-environment node
+// oxlint-disable eslint/max-lines -- The table covers the configured storage boundary in one suite.
 import { globSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ESLint } from "eslint";
-import { sourceRoots } from "../../../../../scripts/eslint-storage-boundary.js";
+import {
+  sourceRoots,
+  verifySyncStorageExports,
+} from "../../../../../scripts/eslint-storage-boundary.js";
 import { Connection } from "./connection.ts";
 import { transact, write } from "./db.ts";
 import { STORES } from "./schema.ts";
@@ -74,6 +78,89 @@ it.each(examples)("rejects a raw storage entry in a product file (%s)", async (s
     true,
   );
 });
+
+it.each([
+  ["removes DbSource", ""],
+  ["exports DbSource as a value", 'export { DbSource } from "./db.ts";'],
+  ["renames DbSource", 'export type { DbSource as OtherDbSource } from "./db.ts";'],
+  ["changes the source of DbSource", 'export type { DbSource } from "./connection.ts";'],
+])("rejects a storage barrel that %s", (_change, replacement) => {
+  const index = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  const binding = 'export type { DbSource } from "./db.ts";';
+  expect(index.split(binding)).toHaveLength(2);
+  expect(() => {
+    verifySyncStorageExports(index.replace(binding, replacement));
+  }).toThrow("Expected storage/index.ts to re-export type DbSource from ./db.ts");
+});
+
+it("accepts an equivalent inline type re-export from the storage barrel", () => {
+  const index = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  const binding = 'export type { DbSource } from "./db.ts";';
+  expect(index.split(binding)).toHaveLength(2);
+  expect(() => {
+    verifySyncStorageExports(index.replace(binding, 'export { type DbSource } from "./db.ts";'));
+  }).not.toThrow();
+});
+
+it.each([
+  ["ui/runtime.ts", 'import type { DbSource } from "../storage/db.ts";'],
+  ["sync/log.ts", 'import { write, type DbSource } from "../storage/db.ts";'],
+  ["sync/log.ts", 'import { DbSource } from "../storage/db.ts";'],
+  ["sync/log.ts", 'import { CurrentDeviceRef } from "../storage/current-device.ts";'],
+  ["sync/log.ts", 'import { JobWriter } from "../storage/job-writer.ts";'],
+  ["account/wasm.ts", 'import { JsShareStore } from "../storage/share-store.ts";'],
+  ["sync/store.ts", 'export { LocalLog } from "../storage/permission-store.ts";'],
+  ["sync/store.ts", 'export * from "../storage/permission-store.ts";'],
+  ["api/durable.ts", 'import * as ops from "../storage/ops.ts";'],
+  ["api/durable.ts", 'await import("../storage/ops.ts");'],
+  ["account/protocol.ts", 'import { readShare } from "../storage/share-store.ts";'],
+])("rejects storage imports outside the sync exception in %s (%s)", async (file, snippet) => {
+  const result = await eslint.lintText(snippet, { filePath: `apps/web/src/lib/${file}` });
+  expect(result[0]?.messages).toEqual([
+    expect.objectContaining({
+      ruleId: "rime/storage-boundary",
+      messageId: "internal",
+      severity: 2,
+    }),
+  ]);
+});
+
+it.each([
+  ["sync/log.ts", 'import type { DbSource } from "../storage/db.ts";'],
+  [
+    "account/protocol.ts",
+    'import { type JsShareStore as Store } from "../storage/share-store.ts";',
+  ],
+  ["api/durable.ts", 'import { loadOp } from "../storage/ops.ts";'],
+  ["sync/store.ts", 'export { LogStore, type LocalLog } from "../storage/permission-store.ts";'],
+  ["sync/store.ts", 'export type { LocalLog } from "../storage/permission-store.ts";'],
+])("allows the listed sync storage bindings in %s (%s)", async (file, snippet) => {
+  const result = await eslint.lintText(snippet, { filePath: `apps/web/src/lib/${file}` });
+  expect(result[0]?.messages).toEqual([]);
+});
+
+it.each(["#lib", "$lib", "/src/lib"])(
+  "requires relative sync storage imports for %s",
+  async (alias) => {
+    const [imported, reexported] = await Promise.all([
+      eslint.lintText(`import type { DbSource } from "${alias}/storage/db.ts";`, {
+        filePath: "apps/web/src/lib/sync/log.ts",
+      }),
+      eslint.lintText(`export { LogStore } from "${alias}/storage/permission-store.ts";`, {
+        filePath: "apps/web/src/lib/sync/store.ts",
+      }),
+    ]);
+    for (const result of [imported, reexported]) {
+      expect(result[0]?.messages).toEqual([
+        expect.objectContaining({
+          ruleId: "rime/storage-boundary",
+          messageId: "internal",
+          severity: 2,
+        }),
+      ]);
+    }
+  },
+);
 
 it.each([
   `Object.entries(ordinary);

@@ -1,6 +1,7 @@
 import type { EnrollmentMessage, StartEnrollmentRequest } from "@rime/api-types";
-import { completeOp, listOps, loadOp, saveOp, type DbSource } from "../storage/index.ts";
 import { sameBytes } from "../storage/bytes.ts";
+import type { DbSource } from "../storage/db.ts";
+import { completeOp, listOps, loadOp, saveOp } from "../storage/ops.ts";
 import { jsonBytes, type ApiClient } from "./client.ts";
 import { ApiFailure } from "./error.ts";
 

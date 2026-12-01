@@ -41,6 +41,13 @@ export const syncRulesManifest = String.raw`{
       "series": 1,
       "decision": "compatible",
       "basis": "F9 R-a2 adds server-side repair controls. The reading rules keep the same acceptance set for published records, checkpoint bodies and permission-state transitions. The repair registry distinguishes incomplete pair activation and limits evidence to the pinned range. Verified by compatible_marks_and_repair_grant_vector, api-types sync-rules, and Web/WASM repair-vector and recovery-validation."
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "0df66fc858ab1f8a750151f7b8c36d8d50bdc4c5b591c5cc3e0dc78eb4163d7d",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "R-a1 の検証依存を、使用するモジュールへの直接 import に絞った。記録・checkpoint・fold・ヘッダ・署名の判定は同じ。同系列の受理を Rust と Web/WASM が共有する sync-repair-vector で確認する。"
     }
   ]
 }

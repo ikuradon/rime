@@ -12,8 +12,8 @@ import type {
   OutboundJob,
   StartOutboundRequest,
 } from "@rime/api-types";
-import { ApiFailure, type ApiClient } from "../api/index.ts";
-import { isRecord } from "../api/error.ts";
+import type { ApiClient } from "../api/client.ts";
+import { ApiFailure, isRecord } from "../api/error.ts";
 
 export function hex32(value: unknown): value is string {
   return typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);

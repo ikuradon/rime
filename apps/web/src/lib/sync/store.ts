@@ -5,4 +5,4 @@ export {
   type CandidateLog,
   type PermissionLogScope,
   LogStore,
-} from "../storage/index.ts";
+} from "../storage/permission-store.ts";

@@ -1,4 +1,6 @@
-import { throws, doesNotThrow } from "node:assert/strict";
+import { doesNotThrow, equal, match, notEqual, throws } from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { checkRulesChange } from "./check-sync-rules.mts";
@@ -78,4 +80,143 @@ void test("CI also checks a dependency removed by the candidate", () => {
   throws(() => {
     checkRulesChange(before, after, [dependency]);
   }, /without a new rules_id/u);
+});
+
+const repo = new URL("../../../", import.meta.url);
+
+function checkout() {
+  const files = new Set(
+    execFileSync("git", ["ls-files", "-z"], { cwd: repo, encoding: "utf8" }).split("\0"),
+  );
+  const sources = new Map<string, string>();
+  return {
+    has: (file: string) => files.has(file),
+    read(file: string): string | undefined {
+      if (!files.has(file)) return undefined;
+      const cached = sources.get(file);
+      if (cached !== undefined) return cached;
+      const source = readFileSync(new URL(file, repo), "utf8");
+      sources.set(file, source);
+      return source;
+    },
+  };
+}
+
+type Mutation = readonly [file: string, original: string, replacement: string];
+
+function mutate(before: ReturnType<typeof checkout>, [file, needle, replacement]: Mutation) {
+  const source = before.read(file) ?? "";
+  equal(source.split(needle).length, 2, `Mutation must match once in ${file}`);
+  const changed = source.replace(needle, replacement);
+  notEqual(changed, source);
+  return {
+    has: before.has,
+    read: (path: string) => (path === file ? changed : before.read(path)),
+  };
+}
+
+void test("CI rejects local aliases that would hide a sync storage dependency", async (t) => {
+  const before = checkout();
+  const store = "apps/web/src/lib/sync/store.ts";
+  const permissionStore = "apps/web/src/lib/storage/permission-store.ts";
+  const permissionChange: Mutation = [
+    permissionStore,
+    "if (saved === null) throw revoked;",
+    'if (saved === null) throw new Error("Save failed");',
+  ];
+  await Promise.all(
+    ["#lib", "$lib", "/src/lib"].map((prefix) =>
+      t.test(prefix, () => {
+        const alias = `${prefix}/storage/permission-store.ts`;
+        const aliased = mutate(before, [store, "../storage/permission-store.ts", alias]);
+        const changed = mutate(aliased, permissionChange);
+        const expected = {
+          message: `Sync validation requires a relative import in ${store}: ${alias}`,
+        };
+        throws(() => {
+          checkRulesChange(before, aliased, [store]);
+        }, expected);
+        throws(() => {
+          checkRulesChange(aliased, changed, [permissionStore]);
+        }, expected);
+      }),
+    ),
+  );
+});
+
+void test("CI requires a decision for mutations in the checked-out sync validators", async (t) => {
+  const before = checkout();
+  const mutations: Mutation[] = [
+    [reader, "provisional ? 4096 : 32 * 1024", "provisional ? 4095 : 32 * 1024"],
+    [
+      "apps/web/src/lib/sync/state.ts",
+      "invariant(!state.secrets.has(record.secret));",
+      "invariant(state.secrets.has(record.secret));",
+    ],
+    [
+      "apps/web/src/lib/sync/record-tags.ts",
+      'keys.uniqueTag("issue", [encodeSecret(record.secret)])',
+      'keys.uniqueTag("issue-secret", [encodeSecret(record.secret)])',
+    ],
+    [
+      "apps/web/src/lib/sync/shared-wire.ts",
+      "return u64(x) && x <= 65535;",
+      "return u64(x) && x < 65535;",
+    ],
+    [
+      "apps/web/src/lib/sync/checkpoint.ts",
+      "if (version > maximumVersion) throw updateRequired;",
+      "if (version >= maximumVersion) throw updateRequired;",
+    ],
+    [
+      "apps/web/src/lib/sync/read.ts",
+      "(header.rules_id === undefined || knownSyncRules(header.rules_id) !== undefined)",
+      "(header.rules_id !== undefined && knownSyncRules(header.rules_id) !== undefined)",
+    ],
+  ];
+  await Promise.all(
+    mutations.map((mutation) =>
+      t.test(mutation[0], () => {
+        const [file] = mutation;
+        const after = mutate(before, mutation);
+        throws(
+          () => {
+            checkRulesChange(before, after, [file]);
+          },
+          (error: Error) => {
+            match(error.message, /without a new rules_id/u);
+            equal(error.message.split("\n").at(-1), file);
+            return true;
+          },
+        );
+      }),
+    ),
+  );
+});
+
+void test("CI accepts checked-out diagnostics allowlist mutations", async (t) => {
+  const before = checkout();
+  const mutations: Mutation[] = [
+    [
+      "apps/web/src/lib/storage/diagnostics.ts",
+      '  "probe-reserved",\n  "probe-showing",',
+      '  "probe-showing",',
+    ],
+    [
+      "apps/web/src/lib/storage/diagnostic-fields.ts",
+      'const routes = ["home", "connect", "other"] as const;',
+      'const routes = ["home", "connect", "other", "settings"] as const;',
+    ],
+  ];
+  await Promise.all(
+    mutations.map((mutation) =>
+      t.test(mutation[0], () => {
+        const [file] = mutation;
+        const after = mutate(before, mutation);
+        doesNotThrow(() => {
+          checkRulesChange(before, after, [file]);
+        });
+      }),
+    ),
+  );
 });

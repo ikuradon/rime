@@ -1,12 +1,9 @@
 import type { DeviceList, KeyPurpose } from "@rime/api-types";
-import type { ApiClient } from "../api/index.ts";
-import {
-  recordKnownShares,
-  requestPersistentStorage,
-  type DbSource,
-  type CurrentDeviceRef,
-  type PersistentStorage,
-} from "../storage/index.ts";
+import type { ApiClient } from "../api/client.ts";
+import type { CurrentDeviceRef } from "../storage/current-device.ts";
+import type { DbSource } from "../storage/db.ts";
+import { recordKnownShares } from "../storage/known-shares.ts";
+import { requestPersistentStorage, type PersistentStorage } from "../storage/persist.ts";
 import { invalidReply } from "./protocol.ts";
 import { checked, isDeviceList } from "./responses.ts";
 

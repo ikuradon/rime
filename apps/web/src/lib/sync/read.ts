@@ -1,4 +1,4 @@
-// oxlint-disable eslint/max-lines -- public chain, record, and checkpoint verification share the same reader
+// oxlint-disable eslint/max-lines, import/max-dependencies -- public chain, record, and checkpoint verification share the same reader
 import {
   knownSyncRules,
   type EpochPart,
@@ -8,7 +8,8 @@ import {
   type SyncRecords,
 } from "@rime/api-types";
 import type { DeviceKey } from "../account/wasm.ts";
-import { ApiFailure, type ApiClient } from "../api/index.ts";
+import type { ApiClient } from "../api/client.ts";
+import { ApiFailure } from "../api/error.ts";
 import { readCheckpoint, verifyPolicySigner } from "./checkpoint.ts";
 import { verifyCiphertext } from "./ciphertext.ts";
 import { StaleRecoveryHead } from "./recovery-capsule.ts";

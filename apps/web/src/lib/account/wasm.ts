@@ -1,7 +1,7 @@
 import type { KeyPurpose, NewDeviceBundle, SealedBox } from "@rime/api-types";
-import type { RequestSigner } from "../api/index.ts";
+import type { RequestSigner } from "../api/client.ts";
 import { ApiFailure } from "../api/error.ts";
-import type { JsShareStore } from "../storage/index.ts";
+import type { JsShareStore } from "../storage/share-store.ts";
 
 interface Handle {
   free(): void;

@@ -1,6 +1,8 @@
+// oxlint-disable eslint/max-lines -- Keep the storage boundary and its sync exceptions together.
 import { checkComputed, checkReflect } from "./eslint-storage-globals.js";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import ts from "typescript";
 
 const root = resolve(import.meta.dirname, "..");
 const appNames = ["web", "kit"];
@@ -42,7 +44,80 @@ const rawMembers = new Set([
   "openKeyCursor",
 ]);
 const webLib = resolve(root, "apps/web/src/lib");
+const storageDir = resolve(webLib, "storage");
 const wasmEntry = resolve(root, "crates/rime-wasm/pkg/rime_wasm.js");
+
+// The sync manifest walks the source imports of these files, including types.
+// Keep their storage imports on the same public bindings without walking the barrel.
+/** @type {Record<string, Record<string, readonly string[]>>} */
+const syncStorageImports = {
+  "account/devices.ts": {
+    "current-device.ts": ["type CurrentDeviceRef"],
+    "db.ts": ["type DbSource"],
+    "known-shares.ts": ["recordKnownShares"],
+    "persist.ts": ["requestPersistentStorage", "type PersistentStorage"],
+  },
+  "account/protocol.ts": { "share-store.ts": ["type JsShareStore"] },
+  "account/wasm.ts": { "share-store.ts": ["type JsShareStore"] },
+  "api/durable.ts": {
+    "db.ts": ["type DbSource"],
+    "ops.ts": ["completeOp", "listOps", "loadOp", "saveOp"],
+  },
+  "sync/log.ts": {
+    "current-device.ts": ["type CurrentDeviceRef"],
+    "db.ts": ["type DbSource"],
+    "job-writer.ts": ["type JobWriter"],
+  },
+  "sync/store.ts": {
+    "permission-store.ts": [
+      "type VerifiedEntry",
+      "type LocalLog",
+      "type Candidate",
+      "type CandidateLog",
+      "type PermissionLogScope",
+      "LogStore",
+    ],
+  },
+};
+
+/** @param {string} indexSource */
+export function verifySyncStorageExports(indexSource) {
+  const index = resolve(storageDir, "index.ts");
+  const source = ts.createSourceFile(index, indexSource, ts.ScriptTarget.Latest);
+  /** @type {Map<string, Set<string>>} */
+  const exports = new Map();
+  for (const statement of source.statements) {
+    if (!ts.isExportDeclaration(statement) || statement.moduleSpecifier === undefined) continue;
+    const { exportClause, moduleSpecifier } = statement;
+    if (
+      exportClause === undefined ||
+      !ts.isNamedExports(exportClause) ||
+      !ts.isStringLiteral(moduleSpecifier)
+    )
+      continue;
+    const target = resolve(dirname(index), moduleSpecifier.text);
+    const publicBindings = exports.get(target) ?? new Set();
+    for (const binding of exportClause.elements) {
+      if (binding.propertyName !== undefined) continue;
+      const prefix = statement.isTypeOnly || binding.isTypeOnly ? "type " : "";
+      publicBindings.add(prefix + binding.name.text);
+    }
+    exports.set(target, publicBindings);
+  }
+  for (const modules of Object.values(syncStorageImports)) {
+    for (const [module, bindings] of Object.entries(modules)) {
+      const publicBindings = exports.get(resolve(storageDir, module));
+      for (const binding of bindings) {
+        if (publicBindings?.has(binding) !== true) {
+          throw new Error(`Expected storage/index.ts to re-export ${binding} from ./${module}`);
+        }
+      }
+    }
+  }
+}
+
+verifySyncStorageExports(readFileSync(resolve(storageDir, "index.ts"), "utf8"));
+
 /** @param {string} name */
 function rawIndexedDb(name) {
   return rawMembers.has(name) || /^IDB[A-Z]/u.test(name);
@@ -156,15 +231,63 @@ function checkGlob(context, node) {
 /**
  * @param {import("eslint").Rule.RuleContext} context
  * @param {(import("eslint").JSSyntaxElement & { value?: unknown }) | null | undefined} source
+ * @param {NamedDeclaration} [declaration]
  */
-function checkImport(context, source) {
+function checkImport(context, source, declaration) {
   if (source === null || source === undefined) return;
   if (source.type !== "Literal" || typeof source.value !== "string") {
     context.report({ node: source, messageId: "dynamic" });
     return;
   }
   const messageId = blockedImport(context.filename, source.value);
+  if (
+    messageId === "internal" &&
+    declaration &&
+    allowedSyncImport(context.filename, source.value, declaration)
+  )
+    return;
   if (messageId !== null) context.report({ node: source, messageId });
+}
+
+/**
+ * @typedef {Extract<import("eslint").Rule.Node, {type: "ImportDeclaration" | "ExportNamedDeclaration"}>} NamedDeclaration
+ */
+
+/**
+ * @param {string} filename
+ * @param {string} source
+ * @param {NamedDeclaration} node
+ */
+function allowedSyncImport(filename, source, node) {
+  // The sync manifest checker follows relative paths for these storage dependencies.
+  if ((!source.startsWith("./") && !source.startsWith("../")) || node.specifiers.length === 0)
+    return false;
+  const target = resolve(dirname(filename), source);
+  const importer = relative(webLib, filename).split(sep).join("/");
+  const bindings = syncStorageImports[importer]?.[relative(storageDir, target)];
+  if (bindings === undefined) return false;
+  const typeOnly =
+    ("importKind" in node && node.importKind === "type") ||
+    ("exportKind" in node && node.exportKind === "type");
+  return node.specifiers.every((specifier) => bindings.includes(bindingName(specifier, typeOnly)));
+}
+
+/**
+ * @param {NamedDeclaration["specifiers"][number]} specifier
+ * @param {boolean} typeOnly
+ */
+function bindingName(specifier, typeOnly) {
+  if (specifier.type === "ImportSpecifier" && specifier.imported.type === "Identifier") {
+    const prefix =
+      typeOnly || ("importKind" in specifier && specifier.importKind === "type") ? "type " : "";
+    return prefix + specifier.imported.name;
+  }
+  if (specifier.type === "ExportSpecifier" && specifier.local.type === "Identifier") {
+    const prefix =
+      typeOnly || ("exportKind" in specifier && specifier.exportKind === "type") ? "type " : "";
+    return prefix + specifier.local.name;
+  }
+  return "";
 }
 
 /** @type {import("eslint").Rule.RuleModule} */
@@ -205,10 +328,10 @@ export const storageBoundary = {
         if (!insideStorage) checkComputed(context, node, rawIndexedDb);
       },
       ImportDeclaration: (node) => {
-        checkImport(context, node.source);
+        checkImport(context, node.source, node);
       },
       ExportNamedDeclaration: (node) => {
-        checkImport(context, node.source);
+        checkImport(context, node.source, node);
       },
       ExportAllDeclaration: (node) => {
         checkImport(context, node.source);
