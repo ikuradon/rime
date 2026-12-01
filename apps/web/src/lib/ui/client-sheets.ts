@@ -27,7 +27,11 @@ import {
   unblockClient,
 } from "./client-permissions.ts";
 import type { CancelReason, PendingApproval } from "./client-pending.ts";
-import type { ReapprovalState } from "./client-reapproval.ts";
+import { RESUMABLE, type ReapprovalState } from "./client-reapproval.ts";
+import { LEGACY_IN_FLIGHT, SAVE_UNKNOWN, SAVED, UNSAVED } from "./client-approval-text.ts";
+import type { ClientRow } from "./clients.ts";
+import type { OnceRefusal } from "./client-once.ts";
+import type { SheetGuard, SheetQuestion } from "./sheet/controller.svelte.ts";
 
 declare const RIME_UI_HARNESS: boolean;
 
@@ -107,10 +111,15 @@ export interface NarrowingEntry {
 }
 
 /**
- * 操作の通知を描く場所（docs/ui-s6-plan.md 1.4）。S6a では今の場所のまま: `card` は行のカードの中（アプリの鍵を
- * 前に置かない）、`list` は一覧の上（短い鍵を前に置く）。
+ * 操作の通知を描く場所（docs/ui-s6-plan.md 1.4）。`sheet` はそのアプリのシートの中（アプリの鍵を前に置かない）、
+ * `list` は一覧の上（短い鍵を前に置く）。カードと終了した接続の折りたたみには置かない（UI-S6b）。
  */
-export type NoticePlace = "card" | "list";
+export type NoticePlace = "sheet" | "list";
+
+/** そのアプリのシートが開いているならシート、そうでなければ一覧の上（docs/ui-s6-plan.md 1.4 の `placeOf`）。 */
+export function placeOf(client: string | undefined, open: string | undefined): NoticePlace {
+  return client !== undefined && client === open ? "sheet" : "list";
+}
 
 /**
  * 通知の前置きの短い鍵（申告の名前ではない。docs/ui-s6-plan.md 7 章）。今のページの `short()` のまま（`client-meta.ts` の
@@ -119,3 +128,143 @@ export type NoticePlace = "card" | "list";
 export function noticeKey(key: string): string {
   return `${key.slice(0, 8)}…${key.slice(-6)}`;
 }
+
+// ───── 接続アプリの詳細のシート（UI-S6b）: 引数、ガード、操作の確かめ、門の文 ─────
+
+/** シートの引数 `c=`（クライアント鍵の先頭 16 桁）。 */
+export const CLIENT_PARAM = /^[0-9a-f]{16}$/u;
+
+export function clientPrefix(client: string): string {
+  return client.slice(0, 16);
+}
+
+/** 送信中（G-send）の段階（docs/ui-s6-plan.md 2.1）。「中止」と呼ばない（止められない）。`stop` は持たない。 */
+export function sendGuard(seq: number): SheetGuard {
+  return {
+    stage: `send:${seq}`,
+    reason: "操作を送っている間は、下に引いても外を押しても閉じません。",
+    closeLabel: "閉じる…",
+    title: "閉じますか？",
+    body: "閉じても、この操作は止まるとは限りません。結果は、この画面（シートを閉じている間は一覧の上）に出ます。",
+    stay: "シートに戻る",
+    leave: "閉じる",
+    away: {
+      title: "この画面を離れますか？",
+      body: "離れても、この操作は止まるとは限りません。離れると、この操作の結果の通知は出ないことがあります。戻ったら「一覧を更新する」で、今の許可を確かめてください。",
+      leave: "離れる",
+    },
+  };
+}
+
+/** 保存の状況の文が、操作ごとに違うとき（docs/ui-s6-plan.md 8 章の 4）。 */
+export const SAVING_DIFFERS = "保存の状況は、操作ごとの通知のとおりです。";
+
+const PENDING_BODY =
+  "閉じても、この画面（接続アプリ）を開いている間は、一覧の上の通知から続けられます。別の画面へ移る・ページを閉じる・再読み込みすると、ページを閉じたのと同じ扱いです。";
+
+/** 続けるボタンを持つ通知（`RESUMABLE` の様子）の、ガードに使う要約。 */
+export interface ResumableNotice {
+  /** operationId（無ければ narrowedAt）。 */
+  id: string;
+  phase: NarrowingPhase;
+  /** その通知が今出している保存の状況の文（無ければ空）。 */
+  saving: string;
+}
+
+/** 通知の保存の状況の文（単段: `saved` なら `SAVED`、`note` があればその文。二段: `note` だけ）。 */
+export function savingText(entry: NarrowingEntry, single: boolean): string {
+  if (single && entry.saved === true) return SAVED;
+  return entry.note ?? "";
+}
+
+const RESUMABLE_PHASES: ReadonlySet<NarrowingPhase> = RESUMABLE;
+
+/** 続けられる通知か（ボタンを持つ様子）。 */
+export function resumable(entry: NarrowingEntry): boolean {
+  return RESUMABLE_PHASES.has(entry.phase);
+}
+
+/** 未確定（G-pending）の段階。続けられる通知が一つも無ければ null（docs/ui-s6-plan.md 2.1）。 */
+export function pendingGuard(notices: readonly ResumableNotice[]): SheetGuard | null {
+  if (notices.length === 0) return null;
+  const texts = new Set(notices.map((notice) => notice.saving));
+  const [only] = texts;
+  const saving = texts.size === 1 ? (only ?? "") : SAVING_DIFFERS;
+  return {
+    stage: `pending:${notices.map((notice) => `${notice.id}/${notice.phase}/${notice.saving}`).join("|")}`,
+    reason: "操作が確定していない間は、下に引いても外を押しても閉じません。",
+    closeLabel: "閉じる…",
+    title: "閉じますか？",
+    body: saving === "" ? PENDING_BODY : `${PENDING_BODY}${saving}`,
+    stay: "シートに戻る",
+    leave: "閉じる",
+    allowAsk: true,
+  };
+}
+
+/** ページの単位の、文書を離れる遷移の確かめの条件（`UNSAVED`・`SAVE_UNKNOWN` の通知がある。3 章）。 */
+export function leaveWanted(entries: Iterable<NarrowingEntry>): boolean {
+  for (const entry of entries)
+    if (resumable(entry) && (entry.note === UNSAVED || entry.note === SAVE_UNKNOWN)) return true;
+  return false;
+}
+
+/** 操作の確かめの段階（完全な鍵と、表示時の接続の情報）。docs/ui-s6-plan.md 2.7。 */
+export function questionStage(row: ClientRow): string {
+  return [
+    row.client,
+    row.session?.generation ?? "",
+    row.session?.state ?? "",
+    row.connectionSeq,
+    row.blocked ? "blocked" : "",
+  ].join(":");
+}
+
+/** 操作の確かめの窓の文（シートの文の一か所。docs/ui-s6-plan.md 2.7 の表）。 */
+export const clientQuestions = {
+  logout: (row: ClientRow): SheetQuestion => ({
+    stage: questionStage(row),
+    title: "このアプリを切断しますか？",
+    body: "このアプリからの署名の依頼を止め、サーバの記録も切断にします。つなぎ直すには、あらためて承認が必要です。",
+    stay: "やめる",
+    leave: "切断する",
+    changed:
+      "このアプリの接続が変わったため、切断の確認を閉じました。一覧を確かめてから、もう一度操作してください。",
+  }),
+  block: (row: ClientRow, shared: boolean): SheetQuestion => ({
+    stage: questionStage(row),
+    title: "このアプリをブロックしますか？",
+    body: `このアプリの許可を取り消し、サーバにブロックを要求します。もう一度使うには、ブロックを解除して承認し直してください。${shared ? "" : LEGACY_IN_FLIGHT}`,
+    stay: "やめる",
+    leave: "ブロックする",
+  }),
+};
+
+/** 門（docs/ui-s6-plan.md 2.3 の 1・2）が新しい操作を送らなかった理由の文。 */
+export const ONCE_TEXT: Record<Exclude<OnceRefusal, "stale">, string> = {
+  running: "このアプリへの前の操作を、この画面でまだ送っています。終わるまで待ってください。",
+  pending: "前の操作の結果をまだ確かめられていません。",
+  unreadable:
+    "この端末の記録を読めないため、新しい操作を止めています。「確かめる」でもう一度読みます。",
+};
+
+/** 最初の試みの H を書けず、何も送らなかった（操作を始めていない）。 */
+export const MARK_NOT_STARTED = "この端末に記録できなかったため、操作を始めませんでした。";
+
+/**
+ * 切断で最初の H を書けなかった（切断の写しはその前に保存してあるので「始めませんでした」とは言わない。5.2.1 の 3）。
+ */
+export const MARK_LOGOUT_UNSENT =
+  "この端末に記録できなかったため、切断の記録は送りませんでした。切断はこの端末に保存してあるので、「切断を再試行する」か、次にこの画面を開いたときに続けます。";
+
+/** 前の試みを送った後、次の試みの H を書けなかった（「始めませんでした」とは言わない）。 */
+export const MARK_LATER_UNSENT =
+  "この端末に記録できなかったため、続きの送信をやめました。前の操作が記録されたかは確かめられません。今の許可は一覧で確かめてください。";
+
+/** 「確かめる」で外した印の、操作の状態の文（L73。観測した記録の結果だけを言う）。 */
+export const MARK_OUTCOME_TEXT = {
+  recorded: "前の操作は、権限の記録に書かれました。今の状態は一覧で確かめてください。",
+  not_recorded:
+    "前の操作は、権限の記録に書かれていません（許可は変えていません）。一覧を確かめてから、もう一度操作してください。",
+  unknown: "前の操作が記録されたかは確かめられません。今の許可は一覧で確かめてください。",
+} as const;

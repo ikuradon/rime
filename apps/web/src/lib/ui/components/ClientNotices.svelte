@@ -1,7 +1,8 @@
 <script lang="ts">
   // 接続アプリのページの、操作ごとの通知（2 段の縮小の `narrowing`・前の操作の `earlier-narrowing`・単段の操作）。
   // 今の `clients/+page.svelte` の snippet（narrowingNotice・singleNotice）を、そのまま部品に出した（docs/ui-s6-plan.md
-  // 5.1 の UI-S6a）。描く場所（`place`）だけを引数に持ち、S6a では今の場所で描く。文・`data-testid`・DOM の順は今のまま。
+  // 5.1 の UI-S6a）。描く場所（`place`）だけを引数に持つ。UI-S6b からは、そのアプリのシートの中か一覧の上の一か所
+  // （1.4 の `placeOf`）。文・`data-testid` は今のまま。
   import {
     cancelText,
     LEGACY_IN_FLIGHT,
@@ -34,7 +35,7 @@
     onresume,
     ondiscard,
   }: {
-    /** 描く場所。`card` は行のカードの中（鍵を前に置かない）、`list` は一覧の上（短い鍵を前に置く）。 */
+    /** 描く場所。`sheet` はそのアプリのシートの中（鍵を前に置かない）、`list` は一覧の上（短い鍵を前に置く）。 */
     place: NoticePlace;
     client: string;
     entry: NarrowingEntry | undefined;
@@ -47,8 +48,8 @@
     shared: boolean;
     /** 最後の一覧の取得に失敗した（表示している行は古いかもしれない）。 */
     listFailed: boolean;
-    /** 「承認し直しを続ける」「この操作を続ける」「取り消しを続ける」。 */
-    onresume: () => void;
+    /** 「承認し直しを続ける」「この操作を続ける」「取り消しを続ける」（押した通知のアプリ。送信中の印の対象）。 */
+    onresume: (client: string) => void;
     /** 「この記録を片付ける」。 */
     ondiscard: (client: string, op: PendingApproval | undefined) => void;
   } = $props();
@@ -112,7 +113,9 @@
     {/if}
     {#if phase === "paused" || phase === "unconfirmed"}
       <div class="actions">
-        <button type="button" disabled={busy} onclick={onresume}> 承認し直しを続ける </button>
+        <button type="button" disabled={busy} onclick={() => onresume(client)}>
+          承認し直しを続ける
+        </button>
         {#if entry?.stuck === true}
           <button
             type="button"
@@ -126,7 +129,9 @@
       </div>
     {:else if phase === "cancelling" || phase === "expired"}
       <div class="actions">
-        <button type="button" disabled={busy} onclick={onresume}> 取り消しを続ける </button>
+        <button type="button" disabled={busy} onclick={() => onresume(client)}>
+          取り消しを続ける
+        </button>
       </div>
     {/if}
     {#if listFailed && phase !== "narrowing"}
@@ -154,7 +159,9 @@
         <p class="muted small" data-testid="stuck">{STUCK}</p>
       {/if}
       <div class="actions">
-        <button type="button" disabled={busy} onclick={onresume}> この操作を続ける </button>
+        <button type="button" disabled={busy} onclick={() => onresume(client)}>
+          この操作を続ける
+        </button>
         {#if entry.stuck === true}
           <button
             type="button"
@@ -172,7 +179,9 @@
         {cancelText(entry.reason ?? (phase === "expired" ? "expired" : "conflict"))}{saving}
       </p>
       <div class="actions">
-        <button type="button" disabled={busy} onclick={onresume}> 取り消しを続ける </button>
+        <button type="button" disabled={busy} onclick={() => onresume(client)}>
+          取り消しを続ける
+        </button>
       </div>
     {:else if phase === "reapproved"}
       <p class="success" role="status">{noticeKey(client)} この操作は確定しました。</p>
@@ -197,5 +206,5 @@
 {#if single}
   {#if entry !== undefined}{@render singleNotice(client, entry)}{/if}
 {:else}
-  {@render narrowingNotice(client, place !== "card", entry)}
+  {@render narrowingNotice(client, place === "list", entry)}
 {/if}

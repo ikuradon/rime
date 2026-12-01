@@ -1,6 +1,11 @@
-/* oxlint-disable eslint/max-lines -- one page: list states, logout, legacy and shared permission panels */
+/* oxlint-disable eslint/max-lines, import/max-dependencies, eslint/max-lines-per-function -- one page: list states, logout, legacy and shared permission panels, and the detail sheet (UI-S6b) */
 import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
+// oxlint-disable-next-line import/no-unassigned-import -- 結果不明の印（IndexedDB。docs/ui-s6-plan.md 2.3 の 2）の作り物
+import "fake-indexeddb/auto";
+import { IDBFactory } from "fake-indexeddb";
+import { resetOnceTable } from "../../lib/ui/client-once.ts";
+import { installDialogShim } from "../../lib/ui/components/dialog-test-support.ts";
 import { ApiFailure } from "../../lib/api/error.ts";
 import { LogoutStopped, type LogoutResumeResult } from "../../lib/ui/client-logout.ts";
 import type * as ClientPermissions from "../../lib/ui/client-permissions.ts";
@@ -100,6 +105,19 @@ const { NarrowedOnly } = await vi.importActual<typeof ClientPermissions>(
 
 const { default: Page } = await import("./+page.svelte");
 
+/** 接続アプリの詳細のシート（UI-S6b。操作はカードからシートへ移った。docs/ui-s6-plan.md 1.1）。 */
+const sheet = () => within(screen.getByRole("dialog", { name: "接続アプリの詳細" }));
+
+/** 操作の確かめの窓（切断・ブロック。docs/ui-s6-plan.md 2.7）で、実行する側を押す。 */
+async function confirmIn(
+  user: ReturnType<typeof userEvent.setup>,
+  title: string,
+  action: string,
+): Promise<void> {
+  const window = await screen.findByRole("alertdialog", { name: title });
+  await user.click(within(window).getByRole("button", { name: action }));
+}
+
 const row = (blocked: boolean) => ({
   client,
   connected: !blocked,
@@ -112,7 +130,12 @@ const row = (blocked: boolean) => ({
   startBasis: 1_799_999_940,
 });
 
+let restoreDialog: () => void = () => {};
 beforeEach(() => {
+  // シートと確かめの窓（jsdom の薄い差し替え）と、試験ごとに空の IndexedDB（UI-S6b）。
+  restoreDialog = installDialogShim();
+  globalThis.indexedDB = new IDBFactory();
+  resetOnceTable();
   protocol.value = 1;
   mocks.resumeApprovals.mockResolvedValue(0);
   mocks.resumeLogouts.mockResolvedValue([]);
@@ -127,6 +150,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  restoreDialog();
   vi.clearAllMocks();
   vi.restoreAllMocks();
 });
@@ -156,14 +180,15 @@ test("blocks with the server's generation, then lifts the block with chosen perm
   render(Page);
   const user = userEvent.setup();
   await user.click(await screen.findByRole("button", { name: "権限" }));
-  await user.click(screen.getByRole("button", { name: "ブロックする" }));
+  await user.click(sheet().getByRole("button", { name: "ブロックする" }));
+  await confirmIn(user, "このアプリをブロックしますか？", "ブロックする");
   await waitFor(() => {
     expect(mocks.restrictClient).toHaveBeenCalledWith(expect.anything(), client, "block", 3);
   });
   mocks.listClients.mockResolvedValue([row(true)]);
   await user.click(screen.getByRole("button", { name: "一覧を更新する" }));
-  expect(await screen.findByText("ブロック中")).toBeTruthy();
-  await user.click(screen.getByRole("button", { name: "ブロックを解除する" }));
+  expect(await sheet().findByText("ブロック中")).toBeTruthy();
+  await user.click(sheet().getByRole("button", { name: "ブロックを解除する" }));
   await user.click(screen.getByRole("button", { name: "解除して承認する" }));
   await waitFor(() => {
     expect(mocks.approveClient).toHaveBeenCalledTimes(1);
@@ -176,8 +201,9 @@ test("a generation conflict reloads the list and tells the user", async () => {
   mocks.logoutClient.mockRejectedValueOnce(new ApiFailure("conflict", 409));
   render(Page);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "切断" }));
-  await user.click(screen.getByRole("button", { name: "切断する" }));
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(sheet().getByRole("button", { name: "切断" }));
+  await confirmIn(user, "このアプリを切断しますか？", "切断する");
   await waitFor(() => {
     expect(mocks.listClients).toHaveBeenCalledTimes(2);
   });
@@ -189,9 +215,10 @@ test("shows progress and lets the user retry a logout before showing completion"
   mocks.logoutClient.mockReturnValueOnce(action.promise).mockResolvedValueOnce();
   render(Page);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "切断" }));
-  await user.click(screen.getByRole("button", { name: "切断する" }));
-  expect(screen.getByText("ログアウト中")).toBeTruthy();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(sheet().getByRole("button", { name: "切断" }));
+  await confirmIn(user, "このアプリを切断しますか？", "切断する");
+  expect(sheet().getByText("ログアウト中")).toBeTruthy();
   expect(screen.queryByText("ログアウト済み")).toBeNull();
   expect(screen.queryByText("ログアウトしました。")).toBeNull();
 
@@ -200,14 +227,14 @@ test("shows progress and lets the user retry a logout before showing completion"
   expect((await screen.findByRole("alert")).textContent).toContain(
     "ログアウトを完了できませんでした",
   );
-  const retry = await screen.findByRole("button", { name: "切断を再試行する" });
+  const retry = await sheet().findByRole("button", { name: "切断を再試行する" });
   expect(screen.queryByText("ログアウト済み")).toBeNull();
   mocks.listClients.mockResolvedValue([
     { ...row(false), connected: false, session: { generation: 4, state: "logged_out" } },
   ]);
   await user.click(retry);
-  expect(await screen.findByText("ログアウト済み")).toBeTruthy();
-  expect(screen.getByText("ログアウトしました。")).toBeTruthy();
+  expect(await sheet().findByText("ログアウト済み")).toBeTruthy();
+  expect(sheet().getByText("ログアウトしました。")).toBeTruthy();
 });
 
 test("a server-known row with no log permission is shown as needing re-approval and can still be logged out", async () => {
@@ -218,11 +245,17 @@ test("a server-known row with no log permission is shown as needing re-approval 
   expect(screen.getByText(/署名はしません/u)).toBeTruthy();
   expect(screen.queryByText("ログアウト済み")).toBeNull();
   const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: "切断" }));
-  await user.click(screen.getByRole("button", { name: "切断する" }));
+  await user.click(screen.getByRole("button", { name: "詳細" }));
+  await user.click(sheet().getByRole("button", { name: "切断" }));
+  await confirmIn(user, "このアプリを切断しますか？", "切断する");
+  await waitFor(() => {
+    expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
+  });
+  // 三つ目は、保存した切断が無く新しい ID を作る分岐の門（UI-S6b、docs/ui-s6-plan.md 5.2.1 の 1・4）。
   expect(mocks.logoutClient).toHaveBeenCalledWith(
     expect.anything(),
     expect.objectContaining({ client, connected: false }),
+    expect.any(Function),
   );
 });
 
@@ -265,6 +298,15 @@ function clientCard(key: string) {
   return within(card);
 }
 
+/** 一覧の上の、そのアプリの文（短い鍵の前置き。カードの中には通知を置かない。docs/ui-s6-plan.md 1.4）。 */
+function listAlert(key: string): HTMLElement {
+  const found = screen
+    .getAllByRole("alert")
+    .find((alert) => alert.textContent.startsWith(`${key.slice(0, 8)}…${key.slice(-6)} `));
+  if (found === undefined) throw new Error("missing list alert");
+  return found;
+}
+
 test("shows all definitive failures by row even after a transient failure and a foreground refresh", async () => {
   const other = "de".repeat(32);
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
@@ -284,28 +326,37 @@ test("shows all definitive failures by row even after a transient failure and a 
   const disconnected = { ...row(false), connected: false, logoutPending: false };
   mocks.listClients.mockResolvedValue([disconnected, { ...disconnected, client: other }]);
   render(Page);
-  await screen.findAllByRole("button", { name: "切断を再試行する" });
+  await screen.findAllByRole("button", { name: "詳細" });
   await waitFor(() => {
     expect(refreshButton().disabled).toBe(false);
   });
-  expect(clientCard(client).getByRole("alert").textContent).toContain("この操作は許されていません");
-  expect(clientCard(other).getByRole("alert").textContent).toContain("要求を受け付けませんでした");
-  expect(clientCard(other).getByRole("alert").textContent).toContain("接続アプリ側");
+  // 止まった切断の文は、行の有無に依らず一覧の上に（短い鍵つき。カードには置かない）。
+  expect(clientCard(client).queryByRole("alert")).toBeNull();
+  expect(listAlert(client).textContent).toContain("この操作は許されていません");
+  expect(listAlert(other).textContent).toContain("要求を受け付けませんでした");
+  expect(listAlert(other).textContent).toContain("接続アプリ側");
 
   document.dispatchEvent(new Event("visibilitychange"));
   await waitFor(() => {
     expect(mocks.listClients).toHaveBeenCalledTimes(2);
   });
-  expect(clientCard(client).getByRole("alert").textContent).toContain("この操作は許されていません");
-  expect(clientCard(other).getByRole("alert").textContent).toContain("要求を受け付けませんでした");
+  expect(listAlert(client).textContent).toContain("この操作は許されていません");
+  expect(listAlert(other).textContent).toContain("要求を受け付けませんでした");
   expect(screen.queryByText("ログアウト中")).toBeNull();
   mocks.logoutClient.mockResolvedValueOnce();
-  await userEvent
-    .setup()
-    .click(clientCard(client).getByRole("button", { name: "切断を再試行する" }));
-  expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
-  expect(clientCard(client).queryByRole("alert")).toBeNull();
-  expect(clientCard(other).getByRole("button", { name: "切断を再試行する" })).toBeTruthy();
+  const user = userEvent.setup();
+  await user.click(clientCard(client).getByRole("button", { name: "詳細" }));
+  // シートを開いている間、そのアプリの文はシートの中にだけ。
+  expect(sheet().getByRole("alert").textContent).toContain("この操作は許されていません");
+  expect(() => listAlert(client)).toThrow("missing list alert");
+  await user.click(sheet().getByRole("button", { name: "切断を再試行する" }));
+  await waitFor(() => {
+    expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
+  });
+  await waitFor(() => {
+    expect(sheet().queryByRole("alert")).toBeNull();
+  });
+  expect(listAlert(other).textContent).toContain("要求を受け付けませんでした");
 });
 
 test("an unblock form stays bound to the generation it showed and closes on a conflict", async () => {
@@ -328,7 +379,7 @@ test("an unblock form stays bound to the generation it showed and closes on a co
   });
   expect(await screen.findByText(/別の操作と重なりました/u)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "解除して承認する" })).toBeNull();
-  expect(screen.getByRole("button", { name: "ブロックを解除する" })).toBeTruthy();
+  expect(sheet().getByRole("button", { name: "ブロックを解除する" })).toBeTruthy();
 });
 
 test("a failing resume of a saved approval is shown, not swallowed", async () => {
@@ -378,9 +429,10 @@ test("shared (API 2): lists what is always confirmed and always denied, and expl
   // 一覧の行: この端末で確認できた最後の利用（範囲を明記）と、確認なしで署名する種類。
   expect(screen.getByText("この端末で確認できた最後の利用")).toBeTruthy();
   expect(screen.getByTestId("last-used").textContent).toMatch(/（署名 · リアクション）$/u);
-  expect(open.getAttribute("aria-expanded")).toBe("false");
+  // 「権限」は、接続アプリの詳細のシートを開く（UI-S6b。権限の欄はシートの中で畳まない）。
+  expect(open.getAttribute("aria-haspopup")).toBe("dialog");
   await userEvent.setup().click(open);
-  expect(open.getAttribute("aria-expanded")).toBe("true");
+  expect(sheet().getByRole("region", { name: "このアプリの権限" })).toBeTruthy();
   // 範囲のテキストの入力やメソッドのスイッチは出さない（5.1: 数字入力・範囲編集の UI は設けない）。
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(screen.queryByLabelText("暗号化する（NIP-44）")).toBeNull();
@@ -563,7 +615,13 @@ test("each state is named in words, and ended connections are kept apart", async
   expect(clientCard(key(3)).queryByRole("button", { name: "権限" })).toBeNull();
   expect(clientCard(key(3)).queryByRole("button", { name: "切断" })).toBeNull();
   expect(clientCard(key(2)).queryByRole("button", { name: "切断" })).toBeNull();
-  expect(clientCard(key(6)).getByRole("button", { name: "切断を再試行する" })).toBeTruthy();
+  // 操作はシートの中（開くボタンは「権限」「ブロックを解除する」「詳細」のどれか一つ）。
+  expect(clientCard(key(1)).getByRole("button", { name: "権限" })).toBeTruthy();
+  expect(clientCard(key(2)).getByRole("button", { name: "ブロックを解除する" })).toBeTruthy();
+  expect(clientCard(key(3)).getByRole("button", { name: "詳細" })).toBeTruthy();
+  expect(clientCard(key(6)).queryByRole("button", { name: "切断を再試行する" })).toBeNull();
+  await userEvent.setup().click(clientCard(key(6)).getByRole("button", { name: "詳細" }));
+  expect(sheet().getByRole("button", { name: "切断を再試行する" })).toBeTruthy();
 });
 
 // ───── 切断の確認は、開いた時点の接続に固定する（5.6、R3） ─────
@@ -573,14 +631,17 @@ test("the disconnect confirmation logs out the connection that was shown when it
   mocks.logoutClient.mockResolvedValueOnce();
   render(Page);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "切断" }));
-  expect(screen.getByText(/このアプリからの署名の依頼を止め/u)).toBeTruthy();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(sheet().getByRole("button", { name: "切断" }));
+  expect(
+    (await screen.findByRole("alertdialog", { name: "このアプリを切断しますか？" })).textContent,
+  ).toMatch(/このアプリからの署名の依頼を止め/u);
   // 同じ接続のまま一覧を取り直しても、確認は開いたまま。
   await user.click(screen.getByRole("button", { name: "一覧を更新する" }));
   await waitFor(() => {
     expect(mocks.listClients).toHaveBeenCalledTimes(2);
   });
-  await user.click(screen.getByRole("button", { name: "切断する" }));
+  await confirmIn(user, "このアプリを切断しますか？", "切断する");
   await waitFor(() => {
     expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
   });
@@ -595,20 +656,26 @@ test("a refresh that shows a different connection closes the disconnect confirma
   mocks.listClients.mockResolvedValue([{ ...row(false), connectionSeq: 7 }]);
   render(Page);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "切断" }));
-  expect(screen.getByRole("button", { name: "切断する" })).toBeTruthy();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(sheet().getByRole("button", { name: "切断" }));
+  expect(
+    await screen.findByRole("alertdialog", { name: "このアプリを切断しますか？" }),
+  ).toBeTruthy();
   // 別の端末が切断して、同じアプリがつなぎ直した（新しい世代と接続の位置）。
   mocks.listClients.mockResolvedValue([
     { ...row(false), connectionSeq: 12, session: { generation: 5, state: "known" } },
   ]);
   await user.click(screen.getByRole("button", { name: "一覧を更新する" }));
-  expect((await screen.findByRole("alert")).textContent).toContain("切断の確認を閉じました");
-  expect(screen.queryByRole("button", { name: "切断する" })).toBeNull();
+  // 窓は制御が閉じ、切断の文を一か所（シートの上の一行）にだけ出す。標準の「状態が変わりました」は出さない（2.7 の 2）。
+  expect(await sheet().findByText(/切断の確認を閉じました/u)).toBeTruthy();
+  expect(screen.getAllByText(/切断の確認を閉じました/u)).toHaveLength(1);
+  expect(screen.queryByText(/状態が変わりました/u)).toBeNull();
+  expect(screen.queryByRole("alertdialog")).toBeNull();
   expect(mocks.logoutClient).not.toHaveBeenCalled();
   // 新しい接続を切るには、あらためて確認を開く。
-  await user.click(screen.getByRole("button", { name: "切断" }));
+  await user.click(sheet().getByRole("button", { name: "切断" }));
   mocks.logoutClient.mockResolvedValueOnce();
-  await user.click(screen.getByRole("button", { name: "切断する" }));
+  await confirmIn(user, "このアプリを切断しますか？", "切断する");
   await waitFor(() => {
     expect(mocks.logoutClient.mock.calls[0]?.[1]).toMatchObject({
       connectionSeq: 12,
@@ -1038,7 +1105,8 @@ test("M3: another app's operation keeps this app's saved re-approval and its res
   // 別のアプリを、その権限の欄からブロックする。
   const [, otherPermissions] = await screen.findAllByRole("button", { name: "権限" });
   await user.click(required(otherPermissions, "the other app's 権限 button"));
-  await user.click(screen.getByRole("button", { name: "ブロックする" }));
+  await user.click(sheet().getByRole("button", { name: "ブロックする" }));
+  await confirmIn(user, "このアプリをブロックしますか？", "ブロックする");
   await waitFor(() => {
     expect(mocks.restrictClient).toHaveBeenCalledWith(expect.anything(), other, "block", 3);
   });
@@ -1211,8 +1279,14 @@ test("legacy (API 1): a verified stop and a confirmed block carry the note on wo
   expect(narrowingText()).toContain(
     `この操作は止まりました（この操作で許可は付与されません）。${LEGACY_NOTE}`,
   );
-  const [block] = await screen.findAllByRole("button", { name: "ブロックする" });
+  const [block] = await sheet().findAllByRole("button", { name: "ブロックする" });
   await user.click(required(block, "block button"));
+  // 版 1 のブロックの確かめの窓も、同じ添え書きを持つ（8 章の 2）。
+  expect(
+    (await screen.findByRole("alertdialog", { name: "このアプリをブロックしますか？" }))
+      .textContent,
+  ).toContain(LEGACY_NOTE);
+  await confirmIn(user, "このアプリをブロックしますか？", "ブロックする");
   expect(await screen.findByText(`ブロックしました。${LEGACY_NOTE}`)).toBeTruthy();
 
   cleanup();
@@ -1220,7 +1294,12 @@ test("legacy (API 1): a verified stop and a confirmed block carry the note on wo
   mocks.listClients.mockResolvedValue([wideRow]);
   render(Page);
   await user.click(await screen.findByRole("button", { name: "権限" }));
-  await user.click(screen.getByRole("button", { name: "ブロックする" }));
+  await user.click(sheet().getByRole("button", { name: "ブロックする" }));
+  expect(
+    (await screen.findByRole("alertdialog", { name: "このアプリをブロックしますか？" }))
+      .textContent,
+  ).not.toContain(LEGACY_NOTE);
+  await confirmIn(user, "このアプリをブロックしますか？", "ブロックする");
   expect(await screen.findByText("ブロックしました。")).toBeTruthy();
   expect(screen.queryByText(new RegExp(LEGACY_NOTE, "u"))).toBeNull();
 });
@@ -1237,8 +1316,12 @@ test("single-step approvals: a cancel not yet confirmed, an unverified outcome a
   mocks.listClients.mockResolvedValue([row(true)]);
   render(Page);
   const user = userEvent.setup();
+  // 二回目からは、開いたままのシートの「ブロックを解除する」で解除の欄を開き直す（カードと同じ名前の二つ目）。
   const unblock = async () => {
-    await user.click(await screen.findByRole("button", { name: "ブロックを解除する" }));
+    const [opener] = (
+      await screen.findAllByRole("button", { name: "ブロックを解除する" })
+    ).toReversed();
+    await user.click(required(opener, "unblock button"));
     await user.click(screen.getByRole("button", { name: "解除して承認する" }));
   };
   // 保存に cancel の写しがあると確かめた取り消し（PR-3: 操作に結び付けた通知で言い、一覧の更新で続けると言う）。
@@ -2193,3 +2276,266 @@ test.each([
     });
   },
 );
+
+// ───── UI-S6b: 接続アプリの詳細のシート（docs/ui-s6-plan.md 4.2 の足し） ─────
+// jsdom では `goto` が動かない（シートは開けるが、閉じる確定まで進まない）。閉じる・開き直すの往復と、確かめの窓の
+// 閉じ方は、Playwright（`e2e/sheet-clients*.spec.ts`）で確かめる。ここでは、置き場所・門・起点・操作の確かめを見る。
+
+const other = "cd".repeat(32);
+const otherSingle: PendingApproval = { ...singleBase, client: other, operationId: "other-single" };
+const mineSingle: PendingApproval = { ...singleBase, operationId: "mine-single" };
+/** 2 段の縮小（`mine`）は承認し直しの待ち、単段の操作は、その失敗の様子。 */
+function mixedOutcome(
+  _settings: unknown,
+  op: unknown,
+  cause?: unknown,
+): Promise<ClientReapproval.ReapprovalState> {
+  return Promise.resolve(cause === undefined || op === mine ? "paused" : outcomeOf(cause));
+}
+const listTop = () => within(screen.getByRole("main"));
+
+test("UI-S6b 4.2 の 2: 複数の操作の通知は、シートを開くとそのアプリの分だけシートへ、ほかは一覧の上に。数は操作の数と同じで、カードには無い", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([emptiedRow, { ...row(false), client: other }]);
+  saved("provisional");
+  // 起動の再開: このアプリの 2 段の縮小（保存）と単段の取り消しの途中、ほかのアプリの単段の取り消しの途中。
+  mocks.resumeApprovals.mockImplementation((_settings, settled) => {
+    const failure = new ApiFailure("unavailable");
+    settled?.(mine, failure);
+    settled?.(mineSingle, new CancelPending({ ...mineSingle, stage: "cancel" }, "conflict", false));
+    settled?.(
+      otherSingle,
+      new CancelPending({ ...otherSingle, stage: "cancel" }, "conflict", false),
+    );
+    return Promise.reject(failure);
+  });
+  mocks.continueApproval.mockImplementation((_settings, op) =>
+    Promise.reject(new CancelPending(op, "conflict", false)),
+  );
+  mocks.reapprovalOutcome.mockImplementation(mixedOutcome);
+  render(Page);
+  await waitFor(() => {
+    expect(screen.getAllByTestId("earlier-narrowing")).toHaveLength(2);
+  });
+  expect(screen.getAllByTestId("narrowing")).toHaveLength(1);
+  // 閉じている間: すべて一覧の上に一つずつ。カードの中には無い。
+  for (const card of screen.getAllByRole("listitem").filter((item) => item.matches("li.app-card")))
+    expect(within(card).queryByTestId(/narrowing/u)).toBeNull();
+  const user = userEvent.setup();
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  const [mineOpen] = screen.getAllByRole("button", { name: "権限" });
+  await user.click(required(mineOpen, "this app's 権限 button"));
+  const inSheet = sheet();
+  expect(inSheet.getAllByTestId("narrowing")).toHaveLength(1);
+  expect(inSheet.getAllByTestId("earlier-narrowing")).toHaveLength(1);
+  expect(inSheet.getByTestId("earlier-narrowing").dataset["client"]).toBe(client);
+  expect(listTop().queryAllByTestId("narrowing")).toHaveLength(0);
+  expect(listTop().getAllByTestId("earlier-narrowing")).toHaveLength(1);
+  expect(listTop().getByTestId("earlier-narrowing").dataset["client"]).toBe(other);
+  // シートの中の 2 段の縮小の通知は、鍵の前置きを持たない（今のカードの中と同じ）。
+  expect(inSheet.getByTestId("narrowing").textContent).not.toContain(client.slice(0, 8));
+});
+
+test("UI-S6b 4.2 の 4: ルートの部品を作り直すと、メモリだけの写しの通知は出ない", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([sharedRow]);
+  const on: PendingApproval = { ...singleHttp, kind: "reauthorize" };
+  mocks.setSignKind.mockRejectedValueOnce(
+    new SingleUnsettled(new ApiFailure("network"), client, "unconfirmed", on, false),
+  );
+  mocks.reapprovalOutcome.mockResolvedValue("unconfirmed");
+  mocks.continueApproval.mockRejectedValue(new ApiFailure("network"));
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(screen.getByRole("switch", { name: /kind 6 /u }));
+  expect((await screen.findByTestId("earlier-narrowing")).textContent).toContain(UNSAVED_TEXT);
+  cleanup();
+  render(Page);
+  await screen.findByRole("button", { name: "権限" });
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  expect(screen.queryByTestId("earlier-narrowing")).toBeNull();
+});
+
+test("UI-S6b 4.2 の 5: 一覧の更新（前面に戻る）の間は、送信中の印（G-send）を立てない。シートの「×」はそのまま", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  const pending = Promise.withResolvers<number>();
+  mocks.resumeApprovals.mockReturnValueOnce(pending.promise);
+  document.dispatchEvent(new Event("visibilitychange"));
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(true);
+  });
+  expect(sheet().getByRole("button", { name: "閉じる" })).toBeTruthy();
+  expect(sheet().queryByRole("button", { name: "閉じる…" })).toBeNull();
+  await user.click(sheet().getByRole("button", { name: "閉じる" }));
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  pending.resolve(0);
+  visibility.mockRestore();
+});
+
+test("UI-S6b 4.2 の 8: 前の部品の操作を保留したまま作り直す → 同じ操作は送らず一行。保留を解く → 古い一覧 → 「一覧を更新する」の後は送れる", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([sharedRow]);
+  const first = Promise.withResolvers<void>();
+  mocks.restrictClient.mockReturnValueOnce(first.promise).mockResolvedValue();
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await user.click(sheet().getByRole("button", { name: "すべての許可を取り消す" }));
+  await waitFor(() => {
+    expect(mocks.restrictClient).toHaveBeenCalledTimes(1);
+  });
+  // 同じ文書の中でルートの部品を作り直す（別のルートへ移って戻るのと同じ）。
+  cleanup();
+  render(Page);
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  const lists = mocks.listClients.mock.calls.length;
+  await user.click(sheet().getByRole("button", { name: "すべての許可を取り消す" }));
+  expect(
+    await sheet().findByText(
+      "このアプリへの前の操作を、この画面でまだ送っています。終わるまで待ってください。",
+    ),
+  ).toBeTruthy();
+  expect(mocks.restrictClient).toHaveBeenCalledTimes(1);
+  // 門は一覧を取得しない。
+  expect(mocks.listClients.mock.calls.length).toBe(lists);
+  first.resolve();
+  await waitFor(() => {
+    expect(mocks.listClients.mock.calls.length).toBeGreaterThan(lists);
+  });
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  await user.click(sheet().getByRole("button", { name: "すべての許可を取り消す" }));
+  expect(
+    await sheet().findByText(/表示している一覧が古いため、操作を始めませんでした/u),
+  ).toBeTruthy();
+  expect(mocks.restrictClient).toHaveBeenCalledTimes(1);
+  await user.click(refreshButton());
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  await user.click(sheet().getByRole("button", { name: "すべての許可を取り消す" }));
+  await waitFor(() => {
+    expect(mocks.restrictClient).toHaveBeenCalledTimes(2);
+  });
+});
+
+test("UI-S6b 4.2 の 8: 結果不明の印がある対象は「前の操作の結果をまだ確かめられていません。」と「確かめる」。新しい ID を送らない", async () => {
+  const { indexedDbMarks } = await import("../../lib/ui/client-once.ts");
+  await indexedDbMarks.put({
+    key: `${"aa".repeat(32)}:${client}:lost`,
+    accountId: "aa".repeat(32),
+    client,
+    operationId: "lost",
+    decision: { kind: "restrict", client, effect: { kind: "block" }, operationId: "lost" },
+    attempts: [{ seq: 9, hash: "09".repeat(32) }],
+  });
+  render(Page);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "権限" }));
+  expect(await sheet().findByText("前の操作の結果をまだ確かめられていません。")).toBeTruthy();
+  expect(sheet().getByRole("button", { name: "確かめる" })).toBeTruthy();
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  await user.click(sheet().getByRole("button", { name: "すべての許可を取り消す" }));
+  await user.click(sheet().getByRole("button", { name: "ブロックする" }));
+  await confirmIn(user, "このアプリをブロックしますか？", "ブロックする");
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  expect(mocks.restrictClient).not.toHaveBeenCalled();
+});
+
+test("UI-S6b 4.2 の 9: A のシートの「承認し直しを続ける」が B の操作も確定させても、A のシートには A の通知だけ。B の通知と集計の文は一覧の上", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([emptiedRow, { ...row(false), client: other }]);
+  saved("provisional");
+  const lost = new ApiFailure("unavailable");
+  mocks.resumeApprovals.mockImplementation((_settings, settled) => {
+    settled?.(mine, lost);
+    settled?.(otherSingle, new ProvisionalUnknown({ ...otherSingle, stage: "provisional" }, true));
+    return Promise.reject(lost);
+  });
+  mocks.continueApproval.mockRejectedValue(lost);
+  render(Page);
+  const user = userEvent.setup();
+  await waitFor(() => {
+    expect(phase()).toBe("paused");
+  });
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  const [mineOpen] = screen.getAllByRole("button", { name: "権限" });
+  await user.click(required(mineOpen, "this app's 権限 button"));
+  // 再開は、保存とメモリのすべての操作を続ける: A・B と、どの通知にも結び付かない操作が一つ確定する。
+  const unrelated: PendingApproval = {
+    ...singleHttp,
+    client: "ef".repeat(32),
+    operationId: "unrelated",
+  };
+  mocks.resumeApprovals.mockImplementation((_settings, settled) => {
+    settled?.(mine);
+    settled?.(otherSingle);
+    settled?.(unrelated);
+    return Promise.resolve(3);
+  });
+  saved("none");
+  await user.click(sheet().getByRole("button", { name: "承認し直しを続ける" }));
+  await waitFor(() => {
+    expect(sheet().getByTestId("narrowing").dataset["phase"]).toBe("reapproved");
+  });
+  expect(sheet().queryByText("中断していた承認を完了しました。")).toBeNull();
+  expect(sheet().queryByTestId("earlier-narrowing")).toBeNull();
+  expect(listTop().getByText("中断していた承認を完了しました。")).toBeTruthy();
+  expect(listTop().getByTestId("earlier-narrowing").dataset["client"]).toBe(other);
+  expect(listTop().getByTestId("earlier-narrowing").textContent).toContain(
+    "この操作は確定しました。",
+  );
+});
+
+test("UI-S6b 4.2 の 10: 未確定（G-pending）の間も、ブロック・切断の確かめの窓は開き、確定でそれぞれ一回だけ送る", async () => {
+  protocol.value = 2;
+  mocks.listClients.mockResolvedValue([wideRow]);
+  mocks.revokeRange.mockRejectedValueOnce(
+    new NarrowedOnly(new ApiFailure("unavailable"), client, narrowedAt, "paused", mine),
+  );
+  saved("provisional");
+  mocks.continueApproval.mockRejectedValue(new ApiFailure("unavailable"));
+  render(Page);
+  const user = userEvent.setup();
+  await revokeWide(user);
+  await waitFor(() => {
+    expect(phase()).toBe("paused");
+  });
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  // シートの「×」は「閉じる…」（未確定のガード）。
+  expect(sheet().getByRole("button", { name: "閉じる…" })).toBeTruthy();
+  await user.click(sheet().getByRole("button", { name: "ブロックする" }));
+  await confirmIn(user, "このアプリをブロックしますか？", "ブロックする");
+  await waitFor(() => {
+    expect(mocks.restrictClient).toHaveBeenCalledTimes(1);
+  });
+  await waitFor(() => {
+    expect(refreshButton().disabled).toBe(false);
+  });
+  await user.click(sheet().getByRole("button", { name: "切断" }));
+  await confirmIn(user, "このアプリを切断しますか？", "切断する");
+  await waitFor(() => {
+    expect(mocks.logoutClient).toHaveBeenCalledTimes(1);
+  });
+  expect(mocks.restrictClient).toHaveBeenCalledTimes(1);
+});
