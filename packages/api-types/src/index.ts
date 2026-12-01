@@ -30,3 +30,9 @@ export * from "./job.ts";
 export * from "./push.ts";
 export * from "./session.ts";
 export * from "./sync.ts";
+export {
+  currentSyncRules,
+  isSyncRulesInSeries,
+  knownSyncRules,
+  type SyncRules,
+} from "./sync-rules.ts";
