@@ -333,12 +333,12 @@ impl TrustAnchor {
   ///
   /// The caller must have independently observed a plaintext failure at
   /// `failed` (X, immediately after P) using the current rules. It must first
-  /// authenticate X's public evidence and rule out transport or incomplete or
-  /// changed evidence. For ordinary records it must also corroborate that
-  /// the epoch key is correct. This method checks
-  /// the public chain and the signed repair commitments without applying X–H.
+  /// authenticate X's public evidence and rule out transport failures and
+  /// incomplete or changed evidence. For ordinary records it must also
+  /// corroborate the epoch key. This method checks the public chain and the
+  /// signed repair commitments without applying X–H.
   /// Registry facts, including descendants and the repair round, are checked
-  /// at publication. The result carries no evidence for the repair publish gate.
+  /// at publication, which requires its own [`VerifiedRepairRange`].
   ///
   /// # Errors
   ///

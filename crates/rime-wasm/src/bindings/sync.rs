@@ -84,7 +84,7 @@ declare const repairObservation: unique symbol;
  * from the committed own wrap by opening other evidence in the same epoch.
  * A missing own wrap, invalid public evidence, a page-head mismatch,
  * transport errors or a successful read of X cannot produce an observation.
- * The brand is a TypeScript caller contract, not a WASM attestation.
+ * The TypeScript brand identifies the result of the caller's diagnostic function.
  */
 export interface RepairObservation {
   readonly failed: Readonly<SyncHead>;

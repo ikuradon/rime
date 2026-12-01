@@ -124,6 +124,9 @@ test("array inputs retain their element types in the generated declarations", ()
 });
 
 test("the published-repair WASM methods reread current and historical signed vectors", async () => {
+  assert.match(declarations, /readonly \[repairObservation\]: true;/u);
+  assert.match(declarations, /followRepaired\(observation: RepairObservation, entries: RepairEntry\[\], checkpoint: Checkpoint\): TrustAnchor;/u);
+  assert.match(declarations, /openRepaired\(own: DeviceKey, observation: RepairObservation, entries: RepairEntry\[\], checkpoint: Checkpoint\): OpenedCheckpoint;/u);
   const { initSync, DeviceKey, TrustAnchor, checkRepairRange, currentSyncRules } =
     await import("../pkg/rime_wasm.js");
   initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
@@ -151,6 +154,7 @@ test("the published-repair WASM methods reread current and historical signed vec
       assert.deepEqual(previous.head.seq, boundary.failed.seq - 1);
       assert.throws(() => end.follow(checkpoint), /verified repair evidence/u);
       assert.throws(() => end.open(target, checkpoint), /verified repair evidence/u);
+      assert.throws(() => previous.followRepaired(boundary.failed, entries, checkpoint));
       assert.throws(
         () => previous.followRepaired({ failed: { ...boundary.failed, hash: boundary.head.hash } },
           entries, checkpoint),

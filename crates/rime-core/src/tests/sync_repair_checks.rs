@@ -707,7 +707,10 @@ fn published_reader_binds_the_observation_range_and_wraps() {
     ..failed.clone()
   };
   for observed in [&wrong_hash, &end] {
-    assert!(previous.follow_repaired(observed, &entries, cp).is_err());
+    assert!(matches!(
+      previous.follow_repaired(observed, &entries, cp),
+      Err(Error::Sync("repair range endpoints differ"))
+    ));
   }
 
   let extension = scenario.record(&scenario.publisher, &end, Some(earlier_id()));
@@ -720,19 +723,30 @@ fn published_reader_binds_the_observation_range_and_wraps() {
   for altered in [
     &[][..],
     &entries[..1],
-    &entries[1..],
-    &[entries[1], entries[0]],
     &[entries[0], entries[1], RepairEntry::Record(&extension)],
     &[entries[0], RepairEntry::Record(&fork)],
     &[entries[0], RepairEntry::Record(&unmarked)],
     &[RepairEntry::Record(&bad_ciphertext), entries[1]],
-    &[RepairEntry::Record(&bad_signature), entries[1]],
   ] {
     assert!(
       previous.follow_repaired(&failed, altered, cp).is_err(),
       "{altered:?}"
     );
   }
+  for altered in [&entries[1..], &[entries[1], entries[0]]] {
+    assert!(matches!(
+      previous.follow_repaired(&failed, altered, cp),
+      Err(Error::Sync("record does not follow the head"))
+    ));
+  }
+  assert!(matches!(
+    previous.follow_repaired(
+      &failed,
+      &[RepairEntry::Record(&bad_signature), entries[1]],
+      cp
+    ),
+    Err(Error::InvalidSignature)
+  ));
 
   let mut bad_parts = checkpoint.parts.clone();
   let mut data = from_b64(&bad_parts[0].data, MAX_EPOCH_PART_BYTES).unwrap();
@@ -772,22 +786,18 @@ fn published_reader_binds_the_observation_range_and_wraps() {
     ),
     Err(Error::Sync("wraps do not match the server's root"))
   ));
-  for info in [&meta, &substituted_info] {
-    assert!(
-      previous
-        .open_repaired(
-          &scenario.replacement,
-          &failed,
-          &entries,
-          RepairCheckpoint {
-            info,
-            wraps: &substituted_wraps,
-            ..cp
-          },
-        )
-        .is_err()
-    );
-  }
+  assert!(matches!(
+    previous.follow_repaired(
+      &failed,
+      &entries,
+      RepairCheckpoint {
+        info: &substituted_info,
+        wraps: &substituted_wraps,
+        ..cp
+      }
+    ),
+    Err(Error::Sync("wraps differ from the author's"))
+  ));
 
   let mut changed = grant.clone();
   changed.repair.as_mut().unwrap().state[0] ^= 1;
@@ -1034,6 +1044,14 @@ fn published_reader_checks_roles_and_authors_across_checkpoint_changes() {
     ],
     ..old_roles.clone()
   };
+  let with_new_recoverer = MemberRoles {
+    kits: vec![
+      scenario.kit.public_key(),
+      scenario.other_kit.public_key(),
+      scenario.replacement.public_key(),
+    ],
+    ..old_roles.clone()
+  };
   let without_kit = MemberRoles {
     kits: vec![scenario.other_kit.public_key()],
     ..old_roles.clone()
@@ -1065,6 +1083,10 @@ fn published_reader_checks_roles_and_authors_across_checkpoint_changes() {
       publishers: old_roles.browsers.clone(),
       recoverers: without_kit.kits.clone(),
     },
+    Authority {
+      publishers: old_roles.browsers.clone(),
+      recoverers: with_new_recoverer.kits.clone(),
+    },
   ] {
     let prior_roles = TrustAnchor {
       authority,
@@ -1084,6 +1106,10 @@ fn published_reader_checks_roles_and_authors_across_checkpoint_changes() {
     ),
     (
       &without_kit,
+      "checkpoint author is not trusted by this device",
+    ),
+    (
+      &with_new_recoverer,
       "checkpoint author is not trusted by this device",
     ),
   ] {
