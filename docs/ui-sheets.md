@@ -787,7 +787,7 @@ PC（1280×800）、幅の境目（40rem の前後）と高さの境目（30rem 
   今の UI の試験（`devices/page.svelte.spec.ts`、`join/page.svelte.spec.ts`、`SasSession.svelte.spec.ts`、
   `SasFailure.svelte.spec.ts`、`SasPublication.svelte.spec.ts`）が通ること。
 
-**UI-S6 のゲート（HIGH_RISK）。**
+**UI-S6 のゲート（HIGH_RISK）。** 実装の計画（計画レビューの対象）は [ui-s6-plan.md](ui-s6-plan.md)。
 
 - 今の `apps/web/src/routes/clients/page.svelte.spec.ts` が通ること。とくに次の試験を変えずに通す（行は
   `main` = 9aff072）: `:952`（M1a）、`:992`（M3）、`:1655`（t229-2-2）、`:1721`（t229-3-1）、`:1750`（t229-3-2）、
