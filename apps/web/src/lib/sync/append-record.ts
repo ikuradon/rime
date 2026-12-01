@@ -64,7 +64,12 @@ export function validAppend(
   decision: LogRecord,
   size: number,
   matched: boolean,
+  rulesId?: string,
 ): boolean {
+  requireRequest(
+    rulesId === undefined || isSyncRulesInSeries(rulesId, currentSyncRules()),
+    "decision",
+  );
   const provisional =
     decision.kind === "approve_session" ||
     (decision.kind === "decision" && isProvisional(decision));
@@ -84,7 +89,12 @@ export function validateFold(
   createdAt: number,
   author: string,
   version: LogVersion,
+  rulesId?: string,
 ): void {
+  requireRequest(
+    rulesId === undefined || isSyncRulesInSeries(rulesId, currentSyncRules()),
+    "decision",
+  );
   try {
     applyRecord(structuredClone(state), decision, seq, createdAt, author, version);
   } catch (error) {
@@ -92,3 +102,4 @@ export function validateFold(
     throw error;
   }
 }
+import { currentSyncRules, isSyncRulesInSeries } from "@rime/api-types";

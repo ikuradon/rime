@@ -14,6 +14,8 @@ export interface SyncRecordHeader {
   /** Keyed hashes of what may happen once (request ids, bunker secrets). */
   unique_tags: Hex32[];
   ciphertext_hash: Hex32;
+  /** The release's acceptance rule, covered by the device-key signature. */
+  rules_id?: Hex32;
   /** The author's device-key signature over the header. */
   sig: Hex64;
 }

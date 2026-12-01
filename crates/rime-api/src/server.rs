@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::B64;
+use crate::{B64, Hex32};
 
 /// Who may create an account (`REGISTRATION=invite|open|closed` on a
 /// self-hosted server).
@@ -25,6 +25,13 @@ pub enum Registration {
 pub struct ServerInfo {
   /// [`crate::API_VERSION`].
   pub api_version: u32,
+  /// The current sync acceptance rule, if this API protocol has one.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::no_null"
+  )]
+  pub rules_id: Option<Hex32>,
   /// `rime-server`'s version.
   pub server_version: String,
   /// Registration mode.

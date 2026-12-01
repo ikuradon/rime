@@ -248,3 +248,6 @@ fn encrypted_checkpoint_mismatch_vector_reaches_the_body_check() {
     assert_eq!(saved, vector);
   }
 }
+
+#[path = "sync_repair_vector.rs"]
+mod repair_vector;

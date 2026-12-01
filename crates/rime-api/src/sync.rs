@@ -41,8 +41,15 @@ pub struct SyncRecordHeader {
   pub unique_tags: Vec<Hex32>,
   /// SHA-256 of the ciphertext.
   pub ciphertext_hash: Hex32,
+  /// The release's acceptance rule, when the author signed a marked header.
+  #[serde(
+    default,
+    skip_serializing_if = "Option::is_none",
+    deserialize_with = "crate::no_null"
+  )]
+  pub rules_id: Option<Hex32>,
   /// BIP-340 signature of the author's device key over the header (all
-  /// fields above, `rime/sync/v1/header` tagged hash, U1).
+  /// fields above, in separate domains for marked and legacy headers).
   pub sig: Hex64,
 }
 

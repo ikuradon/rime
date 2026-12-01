@@ -43,6 +43,7 @@ test("only the reviewed handle methods cross the JS boundary", () => {
     SigningRound: ["aggregateEvent", "commit", "commitment", "signEvent"],
     TrustAnchor: ["extend", "first", "follow", "fromBytes", "head", "open", "toBytes"],
     UserConversationKey: ["purpose"],
+    VerifiedRepairRange: ["authors", "checkGrant", "descendants", "failed", "follow", "head", "open", "previous", "rules"],
   };
   const classes = [...declarations.matchAll(/^export class (\w+) \{\n([\s\S]*?)^\}/gm)];
   assert.deepEqual(classes.map((match) => match[1]).sort(), Object.keys(handles).sort());
@@ -67,8 +68,11 @@ test("the storage call owns the read-back and the exported function surface is b
   const functions = [...declarations.matchAll(/^export function (\w+)\(/gm)].map((match) => match[1]);
   assert.deepEqual(functions.sort(), [
     "checkCheckpointInfo",
+    "checkRepairRange",
+    "currentSyncRules",
     "ecdhComplete",
     "eventId",
+    "grantLogRepair",
     "grantRecovery",
     "importNsec",
     "initSync",
@@ -94,6 +98,7 @@ test("the storage call owns the read-back and the exported function surface is b
     "sealBundleB",
     "sealCheckpoint",
     "sealRecord",
+    "sealRepairCheckpoint",
     "storeAndRespond",
     "verifySignature",
     "version",
