@@ -17,6 +17,13 @@
  *   着地で文書が替わっても数える（同じコードは `used` で断る）。設定が無ければ、上の今の動きのまま（S4 の試験は
  *   そのまま通る）。
  *
+ * - UI-S5b の広げ（docs/ui-s5-plan.md 8.4）: 照合済みで相手の鍵（`onVerified`）と組の id（job の `pairs`）を渡す。
+ *   `devices.sasHoldPeer()` で鍵を渡すのを `devices.sasPeer()` まで遅らせる（鍵の無い照合済み）。照合の試行の
+ *   signal が止まったら、本物と同じく、ドライバの前（P0〜P2）は止めた理由の物で、照合の画面（waiting〜waiting-mac）は
+ *   同期に `aborted:closed` を出してから終わる。`devices.sasHoldEnd()` の後は、試行の終わり（リースの解放と `run` の
+ *   返り）を `devices.sasReleaseEnd()` まで保つ（精算中の抑止を見る）。閉じた後の読み直し（`devices`）の結果は
+ *   `devices.sasRecheck(kind)` で選び、表示のための取り直しだけ別のアカウントにするのは `devices.sasDisplayMismatch()`。
+ *
  * 招待コード・照合コードの値は記録しない（3.1 の「入れないもの」。使ったコードは短い指紋だけを置く）。
  */
 import type { DeviceInfo, DeviceKind, DeviceList } from "@rime/api-types";
@@ -38,6 +45,10 @@ const HOLD_REFRESH = "rimeUiHarnessHoldRefresh";
 const SAS_LEDGER = "rimeUiHarnessSasLedger";
 /** 登録のリースの代わりの Web Lock の名前。試験用のビルドの印（`check-ui-harness.mjs`）を兼ねる。 */
 const SAS_LOCK = "rime-ui-harness:sas";
+/** 作り物の、照合の試行の組の id（目的ごと）。 */
+export const SAS_PAIRS = { user: "7".repeat(64), signer: "6".repeat(64) } as const;
+/** 閉じた後の読み直しの作り物の答え。 */
+type Recheck = "server" | "added" | "peer-active" | "absent" | "fail" | "mismatch" | "hold";
 
 /**
  * 照合の観測の点（docs/ui-s5-plan.md 4.1）。P0 リースの前、P1 記録の取引の中（未確定）、P2 記録の確定の後の
@@ -119,6 +130,10 @@ interface DeviceLog {
   revokeCalls: number;
   /** 失効の取り消しの送信を始めた回数（試験が、送信が始まってから終えるため）。 */
   cancelCalls: number;
+  /** 閉じた後の読み直し（`devices`）の回数。 */
+  readCalls: number;
+  /** 表示のための取り直し（`app.refresh(account)`）が別のアカウントで代入されなかった回数。 */
+  displayRefused: number;
 }
 
 function abortError(): DOMException {
@@ -141,6 +156,14 @@ function releaseAll<T>(waiting: Held<T>[], value: T): void {
 
 const EMOJI = new Uint8Array([1, 2, 3, 4, 5, 6, 7]);
 
+/** 作り物の、目的ごとの `active` の組。 */
+function activePairs(ids: { user: string; signer: string }): DeviceInfo["pairs"] {
+  return [
+    { pair_id: ids.user, purpose: "user", state: "active", device_share: "02".padEnd(66, "1") },
+    { pair_id: ids.signer, purpose: "signer", state: "active", device_share: "02".padEnd(66, "2") },
+  ];
+}
+
 export interface HarnessDevicesConfig {
   /** 照合を観測の点ごとに止める作り物にする（UI-S5a の基準）。 */
   sas?: "staged";
@@ -162,6 +185,8 @@ export function harnessDeviceEnv(
     sasCalls: 0,
     revokeCalls: 0,
     cancelCalls: 0,
+    readCalls: 0,
+    displayRefused: 0,
   };
   const remember = (signal: AbortSignal | undefined): void => {
     if (signal === undefined) return;
@@ -198,9 +223,15 @@ export function harnessDeviceEnv(
   // 一覧の読み直し。`sessionStorage` の `rimeUiHarnessHoldRefresh` が "1" の間は、`devices.releaseRefresh()` まで
   // 返さない（再読み込みの直後の照合を待たせる。文書をまたいで効くよう、印は sessionStorage に置く）。
   const refreshes: Held<boolean>[] = [];
-  const refresh = async (): Promise<DeviceList | undefined> => {
+  let displayMismatch = false;
+  const refresh = async (expected?: string): Promise<DeviceList | undefined> => {
     log.refreshCalls += 1;
     if (sessionStorage.getItem(HOLD_REFRESH) === "1") await held(undefined, refreshes);
+    // 表示のための取り直しだけが別のアカウントの一覧を返す（docs/ui-s5-plan.md 11.2 の S5b）: 代入しない。
+    if (expected !== undefined && (displayMismatch || server?.account_id !== expected)) {
+      log.displayRefused += 1;
+      return undefined;
+    }
     if (mode === "fresh-list") {
       const list = structuredClone(server);
       app.list = list;
@@ -230,6 +261,29 @@ export function harnessDeviceEnv(
   const publications: Held<"published" | "expired" | "closed">[] = [];
   let completed = false;
   let pendingName = "";
+  // UI-S5b の広げ。
+  let recheck: Recheck = "server";
+  const rechecks: Held<boolean>[] = [];
+  let holdPeer = false;
+  let givePeer: (() => void) | undefined;
+  let holdEnd = false;
+  const ends: (() => void)[] = [];
+  // 次の `reject()` を、結果が先に決まっていた形にする（呼び出しの中で終端を出さず、次の機会にその終わり方で終わる）。
+  let raceReject: AbortReason | "verified" | undefined;
+  /** 試行の終わり（リースの解放と `run` の返り）を、`sasHoldEnd` の間は保つ。 */
+  const ending = (finish: () => void): void => {
+    if (holdEnd) ends.push(finish);
+    else finish();
+  };
+  /** 相手の鍵を渡す（`sasHoldPeer` の間は `sasPeer` まで遅らせる）。 */
+  const verified = (ui: SasUi): void => {
+    const give = () => {
+      ui.onVerified?.(NEW_DEVICE_KEY);
+    };
+    if (holdPeer) givePeer = give;
+    else give();
+  };
+
   // 照合の段階の作り物: 各試行の最初の `completed()`（V2 の完了の確かめ）を、`complete` か試行の signal まで保つ。
   const confirming: Held<boolean>[] = [];
   const sasLog: SasLog = { records: 0, relay: 0, relayCancel: 0, starts: 0, completedCalls: 0 };
@@ -248,6 +302,7 @@ export function harnessDeviceEnv(
     complete: () => {
       completed = true;
       enroll(NEW_DEVICE_KEY, "browser", pendingName);
+      change(NEW_DEVICE_KEY, { state: "active", pairs: activePairs(SAS_PAIRS) });
       publish();
       releaseAll(confirming, true);
     },
@@ -303,6 +358,38 @@ export function harnessDeviceEnv(
     sasAdvance: () => {
       advance?.();
     },
+    /** 次の照合済みで、相手の鍵（`onVerified`）を `sasPeer` まで渡さない。 */
+    sasHoldPeer: () => {
+      holdPeer = true;
+    },
+    sasPeer: () => {
+      holdPeer = false;
+      givePeer?.();
+      givePeer = undefined;
+    },
+    /** 試行の終わり（リースの解放と `run` の返り）を `sasReleaseEnd` まで保つ。 */
+    sasHoldEnd: () => {
+      holdEnd = true;
+    },
+    sasReleaseEnd: () => {
+      holdEnd = false;
+      for (const finish of ends.splice(0)) finish();
+    },
+    /** 閉じた後の読み直し（`devices`）の答えを選ぶ。`hold` は `sasReleaseRecheck` まで返さない。 */
+    sasRecheck: (kind: Recheck) => {
+      recheck = kind;
+    },
+    sasReleaseRecheck: () => {
+      releaseAll(rechecks, true);
+    },
+    /** 表示のための取り直し（`app.refresh(account)`）だけ、別のアカウントの一覧を返したことにする。 */
+    sasDisplayMismatch: (on = "1") => {
+      displayMismatch = on === "1";
+    },
+    /** 次の `reject()` は呼び出しの中で終わらず、次の機会に `kind`（理由、または `verified`）で終わる。 */
+    sasRaceReject: (kind: AbortReason | "verified") => {
+      raceReject = kind;
+    },
   };
 
   /** 照合の段階の作り物（docs/ui-s5-plan.md 4.1 の観測の点ごとに止める）。 */
@@ -328,23 +415,45 @@ export function harnessDeviceEnv(
         ended = true;
         at = "ended";
         advance = undefined;
-        unlock?.();
-        reject(cause);
+        ending(() => {
+          unlock?.();
+          reject(cause);
+        });
       };
       const end = (reason: AbortReason): void => {
         if (ended) return;
         show({ ...view, phase: "aborted", reason });
         stop(new SasEnded(reason));
       };
-      signal?.addEventListener("abort", () => {
+      // 試行の signal が止まった（本物の形）: ドライバの前（P0〜P2）は止めた理由の物で、照合の画面（waiting〜
+      // waiting-mac）はドライバが同期に `aborted:closed` を出してから、照合済み（V0〜V2）は結果が決まっているので
+      // view を出さずに終わる。
+      const aborted = (): void => {
+        if (ended) return;
         writeLedger((ledger) => ({ ...ledger, stopped: ledger.stopped + 1 }));
-        stop(abortError());
-      });
+        if (at === "waiting" || at === "comparing" || at === "waiting-mac") {
+          end("closed");
+          return;
+        }
+        const reason: unknown = signal?.reason;
+        stop(at.startsWith("P") && reason instanceof Error ? reason : abortError());
+      };
+      // 既に止まった signal を受けた（S5a のゲートの nit）: 始めずに、その理由で終える。
+      if (signal?.aborted === true) {
+        aborted();
+        return;
+      }
+      signal?.addEventListener("abort", aborted);
       const job: BrowserOffer = {
+        pairs: SAS_PAIRS,
         finish: () => {
           log.finishCalls += 1;
-          unlock?.();
-          return Promise.resolve();
+          return new Promise<void>((done) => {
+            ending(() => {
+              unlock?.();
+              done();
+            });
+          });
         },
         // 最初の確かめは、応答を保つ（`sasLog.completedCalls` が 1 になったのが、確かめを始めた通知）。`complete` で
         // 真を返し、試行の signal が止まれば本物（リースに結び付いた client）と同じ `AbortError` で終わる。
@@ -402,6 +511,15 @@ export function harnessDeviceEnv(
             },
             reject: () => {
               if (ended) return;
+              const race = raceReject;
+              if (race !== undefined) {
+                raceReject = undefined;
+                setTimeout(() => {
+                  if (race === "verified") sas?.verify();
+                  else end(race);
+                }, 0);
+                return;
+              }
               sasLog.relayCancel += 1;
               end("cancelled");
             },
@@ -434,6 +552,7 @@ export function harnessDeviceEnv(
           if (ended || at !== "waiting-mac") return;
           at = "V0";
           show({ ...view, phase: "verified" });
+          verified(ui);
         },
         fail: end,
         phase: () => view.phase,
@@ -489,6 +608,11 @@ export function harnessDeviceEnv(
         };
         signal?.addEventListener("abort", () => {
           if (ended) return;
+          // 照合の画面の間は、本物のドライバと同じく同期に `aborted:closed` を出してから終わる。
+          if (["waiting", "comparing", "waiting-mac"].includes(view.phase)) {
+            end("closed");
+            return;
+          }
           ended = true;
           reject(abortError());
         });
@@ -497,8 +621,11 @@ export function harnessDeviceEnv(
             if (ended || view.phase !== "waiting-mac") return;
             ended = true;
             show({ ...view, phase: "verified" });
+            verified(ui);
             enroll(NEW_DEVICE_KEY, "browser", name);
+            change(NEW_DEVICE_KEY, { pairs: activePairs(SAS_PAIRS) });
             resolve({
+              pairs: SAS_PAIRS,
               finish: () => {
                 log.finishCalls += 1;
                 return Promise.resolve();
@@ -548,6 +675,45 @@ export function harnessDeviceEnv(
       change(key, { state: "active" });
     },
     cancelTransfer: () => Promise.reject(new Error("ui-harness: no transfers")),
+    // 閉じた後の読み直し（docs/ui-s5-plan.md 2.5）。作り物の「サーバ」の一覧を、選んだ答えに直して返す。
+    devices: async () => {
+      log.readCalls += 1;
+      if (recheck === "hold") await held(undefined, rechecks);
+      if (recheck === "fail") throw new ApiFailure("network");
+      const list = structuredClone(server);
+      if (list === undefined) throw new ApiFailure("network");
+      const others = list.devices.filter((device) => device.device_key !== NEW_DEVICE_KEY);
+      const entry: DeviceInfo = list.devices.find(
+        (device) => device.device_key === NEW_DEVICE_KEY,
+      ) ?? {
+        device_key: NEW_DEVICE_KEY,
+        name: pendingName,
+        kind: "browser",
+        state: "active",
+        created_at: 1_790_000_100,
+        pairs: [],
+      };
+      if (recheck === "mismatch") return { ...list, account_id: "f".repeat(64) };
+      if (recheck === "absent") return { ...list, devices: others };
+      if (recheck === "added")
+        return {
+          ...list,
+          devices: [...others, { ...entry, state: "active", pairs: activePairs(SAS_PAIRS) }],
+        };
+      if (recheck === "peer-active")
+        return {
+          ...list,
+          devices: [
+            ...others,
+            {
+              ...entry,
+              state: "active",
+              pairs: activePairs({ user: "5".repeat(64), signer: "4".repeat(64) }),
+            },
+          ],
+        };
+      return list;
+    },
     transfers: () =>
       Promise.resolve({ outgoing: [], incoming: [] } as unknown as Awaited<
         ReturnType<DeviceEnv["transfers"]>
