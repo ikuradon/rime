@@ -536,8 +536,8 @@ impl Database {
     Ok(())
   }
 
-  pub(super) fn reconcile_intents(&mut self, now: u64) -> Result<()> {
-    self.reconcile_repair_publications(now)?;
+  pub(super) fn reconcile_intents(&mut self, now: u64) -> Result<Vec<Id>> {
+    let reconciled_holds = self.reconcile_repair_publications(now)?;
     let intents = {
       // The account's LogHead is also a recovery link if the publication
       // row's operation ID is damaged. Keep both records for inspection.
@@ -572,7 +572,7 @@ impl Database {
         self.advance_intent(&uuid, seq)?;
       }
     }
-    Ok(())
+    Ok(reconciled_holds)
   }
 
   pub(super) fn reconcile(&mut self, now: u64) -> Result<()> {
@@ -657,7 +657,7 @@ impl Database {
     } else {
       self.prune_nonces()?;
     }
-    self.reconcile_intents(now)?;
+    self.repair_holds_reconciled_on_startup = self.reconcile_intents(now)?;
     self.mark_unresolved_audit(now)?;
     if self.safe_mode {
       if self.retry_tombstones().is_err() {

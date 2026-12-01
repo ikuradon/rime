@@ -398,25 +398,29 @@ impl Database {
     Ok(matches!(publication.stage(self)?, Stage::Uncommitted(_)))
   }
 
-  pub(in crate::store) fn reconcile_repair_publications(&mut self, now: u64) -> Result<()> {
+  pub(in crate::store) fn reconcile_repair_publications(&mut self, now: u64) -> Result<Vec<Id>> {
     let accounts = self
       .local
       .prepare("SELECT account_id FROM log_repair_publish_intents ORDER BY account_id")?
       .query_map([], |row| row.get::<_, Vec<u8>>(0))?
       .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut reconciled_holds = Vec::new();
     for account in accounts {
-      if !account
-        .as_slice()
-        .try_into()
-        .is_ok_and(|account| self.reconcile_repair_publication(account, now).is_ok())
-      {
+      let Ok(account) = account.as_slice().try_into() else {
         crate::observability::log_repair_attempt_unrecorded();
+        continue;
+      };
+      match self.reconcile_repair_publication(account, now) {
+        Ok(true) => reconciled_holds.push(account),
+        Ok(false) => {}
+        Err(_) => crate::observability::log_repair_attempt_unrecorded(),
       }
     }
-    Ok(())
+    Ok(reconciled_holds)
   }
 
-  fn reconcile_repair_publication(&mut self, account: Id, now: u64) -> Result<()> {
+  // Reports whether a committed publication's hold was cleared by this pass.
+  fn reconcile_repair_publication(&mut self, account: Id, now: u64) -> Result<bool> {
     let publication = Publication::load(&self.local, account)?.context("missing publication")?;
     let stage = publication.stage(self)?;
     let stage_name = stage.as_str();
@@ -425,7 +429,7 @@ impl Database {
       if !self.safe_mode && hold.as_deref() != Some("X") {
         self.record_repair_failure(account, now, stage_name, "indeterminate")?;
       }
-      return Ok(());
+      return Ok(false);
     }
     let next: Option<u64> = self
       .local
@@ -437,8 +441,9 @@ impl Database {
       .optional()?;
     // A deadline further ahead than any delay we set predates a clock rollback.
     if next.is_some_and(|at| now < at && at <= now.saturating_add(MAX_RETRY_DELAY)) {
-      return Ok(());
+      return Ok(false);
     }
+    let reconciled_hold = matches!(stage, Stage::Committed(_)) && hold.is_some();
     let result = match stage {
       Stage::Uncommitted(pending) if hold.is_none() && !publication.release_blocked(self)? => {
         self.resume_repair_publication(&publication, *pending, false)
@@ -446,11 +451,12 @@ impl Database {
       Stage::Committed(seq) => {
         self.advance_intent(&publication.operation.as_slice().try_into()?, seq)
       }
-      _ => return Ok(()),
+      _ => return Ok(false),
     };
-    if let Err(error) = result
-      && let Some(current) = Publication::load(&self.local, account)?
-    {
+    let Err(error) = result else {
+      return Ok(reconciled_hold);
+    };
+    if let Some(current) = Publication::load(&self.local, account)? {
       let stage = current.stage(self)?.as_str();
       let classification = if stage == "X" {
         "indeterminate"
@@ -459,7 +465,7 @@ impl Database {
       };
       self.record_repair_failure(account, now, stage, classification)?;
     }
-    Ok(())
+    Ok(false)
   }
 
   fn hold_stage(&self, account: Id) -> Result<Option<String>> {
@@ -538,11 +544,15 @@ impl Database {
     Ok(())
   }
 
-  fn release_repair(&mut self, account: Id, now: u64) -> Result<()> {
-    ensure!(
-      self.hold_stage(account)?.is_some(),
-      "repair publication has no hold to release"
-    );
+  fn release_repair(&mut self, account: Id, now: u64) -> Result<bool> {
+    if self.hold_stage(account)?.is_none() {
+      ensure!(
+        self.repair_holds_reconciled_on_startup.contains(&account)
+          && !self.repair_publish_pending(account)?,
+        "repair publication has no hold to release"
+      );
+      return Ok(true);
+    }
     let publication = Publication::load(&self.local, account)?.context("missing publication")?;
     ensure!(
       !publication.release_blocked(self)?,
@@ -551,9 +561,9 @@ impl Database {
     let stage = publication.stage(self)?;
     let Stage::Uncommitted(pending) = stage else {
       return match stage {
-        Stage::Committed(seq) => {
-          self.advance_intent(&publication.operation.as_slice().try_into()?, seq)
-        }
+        Stage::Committed(seq) => self
+          .advance_intent(&publication.operation.as_slice().try_into()?, seq)
+          .map(|()| false),
         _ => anyhow::bail!("stage X: publication cannot be verified; use repair status"),
       };
     };
@@ -588,7 +598,7 @@ impl Database {
         "repair release failed (stage {stage}, {classification}); publication remains held"
       );
     }
-    Ok(())
+    Ok(false)
   }
 
   fn repair_status(&self) -> Result<String> {
@@ -678,9 +688,10 @@ impl Store {
   }
 
   /// Verifies and releases one held repair publication under the writer lock.
+  /// Returns true if startup already reconciled the requested hold.
   /// # Errors
   /// The publication is held without sufficient evidence, or the attempt failed.
-  pub async fn release_repair(&self, account: Id) -> Result<()> {
+  pub async fn release_repair(&self, account: Id) -> Result<bool> {
     self
       .run(move |db| db.release_repair(account, SystemClock.now()))
       .await

@@ -119,21 +119,14 @@ async fn assert_closed_sync(app: &Router, browser: &DeviceKey, request: &Publish
   );
 }
 
-#[tokio::test]
-async fn held_uncommitted_publication_is_idle_during_maintenance_and_restart() {
-  let incident = Incident::new().await;
-  let (_, browser, request) = staged(&incident).await;
-  let main = sql(&incident.files);
-  let local = local(&incident.files);
-  main.execute_batch(INTERRUPT_MAIN).unwrap();
-  assert_closed_sync_after_publish(&incident, &browser, &request).await;
+async fn hold_after_structural_failures(incident: &Incident, local: &Connection) {
   local
     .execute("UPDATE log_repair_rounds SET revoked = 0", [])
     .unwrap();
   for (attempts, offset) in [(1, 0), (2, 1), (3, 3)] {
     run_until(&incident.store, &incident.files, NOW + offset, || {
       row_count(
-        &local,
+        local,
         "SELECT coalesce(sum(attempts), 0) FROM log_repair_attempts",
       ) == attempts
     })
@@ -142,6 +135,17 @@ async fn held_uncommitted_publication_is_idle_during_maintenance_and_restart() {
   local
     .execute("UPDATE log_repair_rounds SET revoked = 1", [])
     .unwrap();
+}
+
+#[tokio::test]
+async fn held_uncommitted_publication_is_idle_during_maintenance_and_restart() {
+  let incident = Incident::new().await;
+  let (_, browser, request) = staged(&incident).await;
+  let main = sql(&incident.files);
+  let local = local(&incident.files);
+  main.execute_batch(INTERRUPT_MAIN).unwrap();
+  assert_closed_sync_after_publish(&incident, &browser, &request).await;
+  hold_after_structural_failures(&incident, &local).await;
   main
     .execute_batch("DROP TRIGGER interrupt_publication")
     .unwrap();
@@ -198,6 +202,108 @@ async fn held_uncommitted_publication_is_idle_during_maintenance_and_restart() {
   );
   let app = files.app(store, ORIGIN, Registration::Open);
   assert_closed_sync(&app, &browser, &request, now).await;
+}
+
+#[tokio::test]
+async fn repair_release_cli_reports_a_hold_reconciled_during_startup() {
+  let incident = Incident::new().await;
+  let (_, browser, request) = staged(&incident).await;
+  let local = local(&incident.files);
+  let main = sql(&incident.files);
+  main.execute_batch(INTERRUPT_MAIN).unwrap();
+  assert_closed_sync_after_publish(&incident, &browser, &request).await;
+  hold_after_structural_failures(&incident, &local).await;
+  main
+    .execute_batch("DROP TRIGGER interrupt_publication")
+    .unwrap();
+  local.execute_batch(INTERRUPT_LOCAL).unwrap();
+  let error = incident
+    .store
+    .release_repair(incident.account.to_bytes())
+    .await
+    .unwrap_err();
+  assert!(error.to_string().contains("stage C"));
+  assert_eq!(ratchet(&local, &incident.account).0, request.base.seq);
+  assert_eq!(
+    row_count(&main, "SELECT count(*) FROM log_repair_publications"),
+    1
+  );
+  assert_eq!(
+    row_count(
+      &local,
+      "SELECT count(*) FROM log_repair_holds WHERE state = 'held' AND stage = 'C'"
+    ),
+    1
+  );
+
+  let Incident {
+    files,
+    account,
+    store,
+    app,
+    honest,
+    ..
+  } = incident;
+  drop((store, app));
+  // An erroneous second publication must fail even if reconciliation can proceed.
+  main.execute_batch(INTERRUPT_MAIN).unwrap();
+  let release = || {
+    Command::new(env!("CARGO_BIN_EXE_rime-server"))
+      .args(["repair", "release", account.as_str()])
+      .env("RIME_DATA_DIR", files.data())
+      .env("RIME_MASTER_KEY_FILE", files.key())
+      .env("RIME_JOB_PROTOCOL", "shared")
+      .output()
+      .unwrap()
+  };
+  let failed = release();
+  assert_eq!(failed.status.code(), Some(1));
+  assert!(String::from_utf8_lossy(&failed.stderr).contains("injected reconciliation failure"));
+  assert_eq!(ratchet(&local, &account).0, request.base.seq);
+  local
+    .execute_batch(
+      "DROP TRIGGER interrupt_reconciliation; UPDATE log_repair_attempts SET next_at = 0",
+    )
+    .unwrap();
+
+  let completed = release();
+  assert_eq!(
+    completed.status.code(),
+    Some(0),
+    "{}",
+    String::from_utf8_lossy(&completed.stderr)
+  );
+  assert_eq!(
+    String::from_utf8_lossy(&completed.stdout).trim(),
+    "Repair publication reconciled during startup. No release needed.",
+  );
+  assert_eq!(ratchet(&local, &account).0, request.checkpoint.seq);
+  assert_eq!(
+    row_count(&main, "SELECT count(*) FROM log_repair_publications"),
+    1
+  );
+  assert_eq!(
+    row_count(
+      &local,
+      "SELECT (SELECT count(*) FROM intent) + (SELECT count(*) FROM log_repair_publish_intents)
+     + (SELECT count(*) FROM log_repair_holds) + (SELECT count(*) FROM log_repair_attempts)"
+    ),
+    0
+  );
+  let absent = release();
+  assert_eq!(absent.status.code(), Some(1));
+  assert!(
+    String::from_utf8_lossy(&absent.stderr).contains("repair publication has no hold to release")
+  );
+
+  let now = NOW + 3;
+  let app = files.app(shared_store(&files), ORIGIN, Registration::Open);
+  let head: SyncHead = ok(&publish_v2(&app, &browser, &request, now).await);
+  assert_eq!(head, head_of(&request.checkpoint));
+  assert_eq!(
+    at(&app, &honest, "GET", AFTER, vec![], now).await.0,
+    StatusCode::OK
+  );
 }
 
 #[tokio::test]

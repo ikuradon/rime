@@ -521,7 +521,8 @@ impl Database {
   pub(in crate::store) fn maintain_enrollment_state(&mut self, now: u64) -> Result<()> {
     self.prune_audit(now)?;
     if self.in_safe_mode() {
-      return self.reconcile_repair_publications(now);
+      self.reconcile_repair_publications(now)?;
+      return Ok(());
     }
     self.reconcile_intents(now)?;
     self.expire_kit_revocations(now)?;

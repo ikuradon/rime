@@ -265,10 +265,14 @@ async fn administer(command: &[OsString]) -> anyhow::Result<()> {
     [verb, action, account] if verb == "repair" && action == "release" => {
       let account = account.to_str().context("account ID must be hex")?;
       let account = rime_api::Hex32::try_from(account.to_owned())?;
-      open_store(job_protocol)?
+      if open_store(job_protocol)?
         .release_repair(account.to_bytes())
-        .await?;
-      "Repair publication verified and reconciled.".into()
+        .await?
+      {
+        "Repair publication reconciled during startup. No release needed.".into()
+      } else {
+        "Repair publication verified and reconciled.".into()
+      }
     }
     [verb, action] if verb == "vapid" && action == "generate" => {
       push::generate(&vapid_key_path()?)?
