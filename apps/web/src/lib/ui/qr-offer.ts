@@ -44,6 +44,42 @@ export interface BrowserOffer {
   finish(): Promise<void>;
   completed(): Promise<boolean>;
   retryingSigner?: true;
+  /** This attempt's pair per purpose (docs/ui-s5-plan.md 2.6): read only, for checking after the lease ends. */
+  readonly pairs?: { readonly user: string; readonly signer: string };
+}
+
+/** What a device list says about one attempt's device (docs/ui-s5-plan.md 2.5). */
+export type AttemptAdded = "added" | "peer-active" | "absent" | "mismatch";
+
+/** The `completed()` condition on the other device's entry: active, with this attempt's pair for each purpose. */
+function targetAdded(
+  target: DeviceList["devices"][number] | undefined,
+  pairs: { user: string; signer: string } | undefined,
+): Exclude<AttemptAdded, "mismatch"> {
+  if (target?.state !== "active") return "absent";
+  const has = (purpose: "user" | "signer", id: string) =>
+    target.pairs.some(
+      (pair) => pair.state === "active" && pair.purpose === purpose && pair.pair_id === id,
+    );
+  return pairs !== undefined && has("user", pairs.user) && has("signer", pairs.signer)
+    ? "added"
+    : "peer-active";
+}
+
+/**
+ * The one place for the `completed()` condition, as a pure check of a list read after the attempt (2.5): the list's
+ * account is the attempt's, the other device is active, and both of this attempt's pairs (by purpose and id) are active.
+ */
+export function attemptAdded(
+  list: DeviceList,
+  scope: { account: string; peer: string },
+  pairs: { user: string; signer: string } | undefined,
+): AttemptAdded {
+  if (list.account_id !== scope.account) return "mismatch";
+  return targetAdded(
+    list.devices.find((device) => device.device_key === scope.peer),
+    pairs,
+  );
 }
 
 // oxlint-disable-next-line eslint/require-await -- Invalid QR input is reported as a rejected promise.
@@ -153,24 +189,14 @@ export async function offerBrowser(
       retained === undefined
         ? await Promise.all([offer("user").then((user) => user.pairId), offer("signer")])
         : [retained.pair_id, await offer("signer", retained.pair_id)];
+    const pairs = { user: userPairId, signer: signer.pairId };
     return {
       ...(retained !== undefined && { retryingSigner: true }),
+      pairs,
       finish: () => lease.end(),
       async completed() {
-        const current = await donorTarget(api, scope);
-        return (
-          current?.state === "active" &&
-          current.pairs.some(
-            (pair) =>
-              pair.state === "active" && pair.purpose === "user" && pair.pair_id === userPairId,
-          ) &&
-          current.pairs.some(
-            (pair) =>
-              pair.state === "active" &&
-              pair.purpose === "signer" &&
-              pair.pair_id === signer.pairId,
-          )
-        );
+        // `donorTarget` keeps its account check (a different account is `invalid_response`).
+        return targetAdded(await donorTarget(api, scope), pairs) === "added";
       },
     };
   } catch (error) {

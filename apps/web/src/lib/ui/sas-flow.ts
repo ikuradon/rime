@@ -27,6 +27,11 @@ export interface SasControls {
 export interface SasUi {
   onView(view: SasView): void;
   onControls(controls: SasControls): void;
+  /**
+   * D1 only: the verified other device's key, once, after this attempt holds the handle (docs/ui-s5-plan.md 2.6). The
+   * page copies it; a throw still frees the handle in `offerSas`'s `finally`.
+   */
+  onVerified?(peer: string): void;
   sleep?: NonNullable<SasStartContext["sleep"]>;
 }
 
@@ -76,6 +81,7 @@ export async function offerSas(
           throw new ApiFailure("invalid_response");
         }
         source = handle;
+        ui.onVerified?.(handle.recipientKey);
         await checkRegistration(lease.writer);
         beginSasEnrollment(lease.writer, enrollment.remainingMs());
         return {
