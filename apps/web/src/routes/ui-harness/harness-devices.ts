@@ -14,6 +14,7 @@
  * 招待コード・照合コードの値は記録しない（3.1 の「入れないもの」）。
  */
 import type { DeviceInfo, DeviceKind, DeviceList } from "@rime/api-types";
+import { cancelRevocation, revokeDevice } from "../../lib/account/revocation.ts";
 import type { AbortReason, SasView } from "../../lib/pairing/sas-driver.ts";
 import { shownEmoji } from "../../lib/pairing/emoji.ts";
 import type { AppState, KitJob } from "../../lib/ui/app.svelte.ts";
@@ -67,7 +68,7 @@ function releaseAll<T>(waiting: Held<T>[], value: T): void {
 
 const EMOJI = new Uint8Array([1, 2, 3, 4, 5, 6, 7]);
 
-export function harnessDeviceEnv(app: AppState): DeviceEnv {
+export function harnessDeviceEnv(app: AppState, useHttp: boolean): DeviceEnv {
   const hooks = harnessHooks();
   const signals: AbortSignal[] = [];
   const log: DeviceLog = {
@@ -285,8 +286,9 @@ export function harnessDeviceEnv(app: AppState): DeviceEnv {
         };
       });
     },
-    revokeDevice: async (_api, key) => {
+    revokeDevice: async (api, key) => {
       log.revokeCalls += 1;
+      if (useHttp) return revokeDevice(api, key);
       await held(undefined, revokes);
       const kit = server?.devices.find((device) => device.device_key === key)?.kind;
       const state = kit === "recovery_kit" ? "revocation_pending" : "revoked";
@@ -298,8 +300,9 @@ export function harnessDeviceEnv(app: AppState): DeviceEnv {
       });
       return { state, effective_at: 0, revoked_pairs: [] };
     },
-    cancelRevocation: async (_api, key) => {
+    cancelRevocation: async (api, key) => {
       log.cancelCalls += 1;
+      if (useHttp) return cancelRevocation(api, key);
       await held(undefined, revokes);
       change(key, { state: "active" });
     },

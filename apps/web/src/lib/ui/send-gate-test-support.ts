@@ -23,7 +23,9 @@ export function fakeLocks(): LockManager & { hold: (name: string) => () => void 
       if (held.has(name)) return callback(null);
       held.add(name);
       try {
-        return await callback({ name, mode: "exclusive" });
+        const result = callback({ name, mode: "exclusive" });
+        if (result instanceof Promise) return await result;
+        return result;
       } finally {
         held.delete(name);
       }

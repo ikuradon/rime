@@ -12,6 +12,7 @@
  * `clients.shared` のときだけ版 2 にする（承認の見張りは、空の承認待ちの箱を読むだけ）。
  */
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
+import { ApiClient } from "../../lib/api/index.ts";
 import { Connection } from "../../lib/storage/connection.ts";
 import type { Account } from "../../lib/ui/account-flow.ts";
 import type { AppState } from "../../lib/ui/app.svelte.ts";
@@ -35,7 +36,7 @@ interface HarnessAppConfig {
   /** 接続のシートの処理を作り物にする（`harness-connect.ts`）。 */
   connect?: HarnessConnectConfig;
   /** 端末のシートの処理（追加・照合・失効・復旧キット）を作り物にする（`harness-devices.ts`）。 */
-  devices?: boolean;
+  devices?: boolean | "http";
   /**
    * 接続アプリのページの処理（一覧・承認・縮小・切断・再開）を作り物にする（`harness-clients.ts`）。作り物の
    * アカウントに、ページが読む signer・user の鍵と、`shared` なら版 2 を足す。
@@ -64,16 +65,23 @@ function failing(): Promise<never> {
   return Promise.reject(new Error("ui-harness: no server"));
 }
 
-function fakeAccount(clients: HarnessClientsConfig | undefined): Account {
+function fakeAccount(clients: HarnessClientsConfig | undefined, useHttp: boolean): Account {
+  const protocol = clients?.shared === true ? 2 : 1;
   const api = {
-    protocol: clients?.shared === true ? 2 : 1,
+    protocol,
     origin: location.origin,
     now: () => Math.floor(Date.now() / 1000),
     request: failing,
     withRequestTimeout: () => api,
     withSignal: () => api,
+    interruptOnAbort: () => api,
   };
-  const account = { accountId: "a".repeat(64), key: { publicKey: self }, api };
+  const signer = { publicKey: self, signRequest: () => "test" };
+  const account = {
+    accountId: "a".repeat(64),
+    key: { publicKey: self },
+    api: useHttp ? new ApiClient(location.origin, signer, undefined, location.origin, protocol) : api,
+  };
   if (clients === undefined) return account as unknown as Account;
   // 接続アプリのページの `settings()` が読む鍵と、版 2 の承認の見張りが読む保存（空の承認待ちの箱）。
   return {
@@ -110,12 +118,13 @@ function finish(app: AppState, config: HarnessAppConfig): void {
     if (config.connect !== undefined) useHarnessConnectEnv(harnessConnectEnv(config.connect));
     const list = fakeList(config.kits ?? 0);
     if (config.clients !== undefined) useHarnessClientEnv(harnessClientEnv(config.clients));
-    app.account = fakeAccount(config.clients);
+    app.account = fakeAccount(config.clients, config.devices === "http");
     app.list = list;
     app.publishedMembers = new Set(list.devices.map((entry) => entry.device_key));
     app.persistent = true;
     app.push = "granted";
-    if (config.devices === true) useHarnessDeviceEnv(harnessDeviceEnv(app));
+    if (config.devices === true || config.devices === "http")
+      useHarnessDeviceEnv(harnessDeviceEnv(app, config.devices === "http"));
     app.phase = "ready";
   } else if (config.phase === "failed") {
     app.failure = "試しの起動の失敗";

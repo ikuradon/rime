@@ -82,8 +82,10 @@
   {/if}
   {#if gate === "elsewhere"}
     <p class="notice" role="status">
-      別の画面でこの端末への操作を送っています。終わるまで待ってください。
+      別の画面でこの対象の操作を処理しています。その画面を閉じると、ここで確かめてから続けられます。
     </p>
+  {:else if gate === "same-document"}
+    <p class="notice" role="status">この画面で前の操作を処理しています。</p>
   {:else if gate === "checking"}
     <p class="notice" role="status">前に送った操作の結果を、一覧で確かめています…</p>
   {:else if gate === "unchecked"}
@@ -98,11 +100,13 @@
     <p class="warning" role="status">
       {gate === "unreadable"
         ? "この端末の保存を読めないため、この端末への操作を止めています。「確かめる」で一覧と保存をもう一度確かめます。"
-        : "この端末の保存に書けないため、この端末への操作を止めています。「確かめる」で一覧と保存をもう一度確かめます。"}
+        : "この端末の保存に書けないため、操作を保留しています。「確かめる」で保存をもう一度確認できます。失効は、ほかの登録済みの端末からも行えます。"}
     </p>
     <div class="actions">
       <button type="button" class="secondary" onclick={onRecheck}>確かめる</button>
     </div>
+  {:else if gate === "unsupported"}
+    <p class="warning" role="status">この操作を続けるには、新しい版の画面を開き直してください。</p>
   {:else if gate === "unavailable"}
     <p class="warning" role="status">
       このブラウザでは、この端末への操作を一回だけ送ることを確かめられないため、送りません。
