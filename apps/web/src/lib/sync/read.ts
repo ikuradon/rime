@@ -589,6 +589,27 @@ function publicHead(
   }
 }
 
+/** 部品を取得する前に確かめられる公開の適合（記録は publicHead と同じ。checkpoint はヘッダ・base・件数）。 */
+function publicBeforeFetch(reader: Reader, previous: LocalLog, seen: SyncEntry): boolean {
+  if (seen.kind === "record")
+    return publicHead(reader, previous, { kind: "record", record: seen.record }) !== undefined;
+  const { header, checkpoint: info } = seen;
+  if (
+    header.account_id !== reader.accountId ||
+    header.seq !== previous.head.seq + 1 ||
+    header.epoch !== info.epoch ||
+    !sameHead(info.base, previous.head) ||
+    !u64(info.member_version)
+  )
+    return false;
+  try {
+    reader.wasm.checkCheckpointInfo(info);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** 取得済みの X だけを返す読み手（部品と封は固定した値）。 */
 function servedX(api: ApiClient, entry: RepairEntry): ApiClient {
   const parts = entry.kind === "checkpoint" ? entry.parts : [];
@@ -621,17 +642,20 @@ export async function observeRepair(
   seen: SyncEntry,
 ): Promise<Observed> {
   const { api, key } = reader;
+  // 取得し直す前に、読取りが見た X の公開部分（記録は全体、checkpoint はヘッダと件数）と印を確かめる。
+  // 件数や署名の壊れた X のために部品を取得しない。
+  if (!publicBeforeFetch(reader, previous, seen)) return { kind: "public" };
+  const rules = currentSyncRules();
+  const mark = entryHeader(seen).rules_id;
+  const marked = mark === undefined ? undefined : knownSyncRules(mark);
+  if (marked?.series !== rules.series || marked.api_protocol !== rules.api_protocol)
+    return { kind: "rules" };
   const first = await fetchFailed(api, previous.head);
   const second = await fetchFailed(api, previous.head);
   if (first === undefined || second === undefined || !sameEvidence(seen, first, second))
     return { kind: "unstable" };
   const failed = publicHead(reader, previous, first);
   if (failed === undefined) return { kind: "public" };
-  const rules = currentSyncRules();
-  const mark = entryHeader(first).rules_id;
-  const marked = mark === undefined ? undefined : knownSyncRules(mark);
-  if (marked?.series !== rules.series || marked.api_protocol !== rules.api_protocol)
-    return { kind: "rules" };
   if (
     first.kind === "record"
       ? previous.wrap === undefined ||
@@ -708,6 +732,8 @@ async function findRepaired(
       invariant(entryHeader(item).seq === at + 1);
       if (item.kind === "record") entries.push({ kind: "record", record: item.record });
       else {
+        // 件数の壊れた checkpoint の部品は取得しない（止まる）。
+        reader.wasm.checkCheckpointInfo(item.checkpoint);
         const checkpoint: RepairEntry = {
           kind: "checkpoint",
           // oxlint-disable-next-line eslint/no-await-in-loop -- checkpoint parts are read in order
