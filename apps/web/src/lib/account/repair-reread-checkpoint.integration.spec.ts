@@ -1,8 +1,9 @@
-// oxlint-disable import/max-dependencies, eslint/max-lines-per-function, eslint/max-statements, vitest/no-conditional-in-test -- One real incident whose X is a checkpoint; narrowing results is a type guard.
+// oxlint-disable import/max-dependencies, eslint/max-lines-per-function, eslint/max-statements, vitest/no-conditional-in-test, typescript/no-unsafe-type-assertion, oxc/no-map-spread -- One real incident whose X is a checkpoint; narrowing results is a type guard.
 // F9 R-c2 直し 1（t373 の高）: X が通常の checkpoint（署名・部品・封は正しく、自分の封で開いた本文が状態の検査で落ちる）
 // のときも、K は診断でき、T の外のブラウザと残るキットは公開済みの H+1 を越える。本文は確定の履歴と食い違うので、
 // 読取りは行を途中まで変えてから落ちる（P を変えていない複製から作ること、契約の 1 の回帰）。
 import { afterEach, expect, test, vi } from "vite-plus/test";
+import type { SyncRecords } from "@rime/api-types";
 import { ApiClient } from "../api/index.ts";
 import { loadPairingIdentity } from "../storage/index.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
@@ -17,6 +18,7 @@ import { RecoveryKit } from "./recovery-kit.ts";
 import {
   headOfAnchor,
   reconciledHistory,
+  rewriting,
   runRepair,
   savedRow,
 } from "./repair-reread.integration-support.ts";
@@ -97,6 +99,38 @@ test.skipIf(!available)(
       await readLatest(reader, copy, 0, undefined, undefined, trace);
       expect(trace.crossed.map((item) => item.head)).toEqual([repaired.published]);
       expect(copy.history?.get(jobId)).toEqual(history);
+
+      // 中 3: 再取得の応答だけ件数を変える。部品を取る前に元の公開情報と照合し、観測を作らない。
+      const xPath = `/v1/sync/records/after/${previous.head.seq}`;
+      const inflated = rewriting(server, (path, page, count) => {
+        if (path !== xPath || count < 2) return page;
+        const value = page as SyncRecords;
+        return {
+          ...value,
+          records: value.records.map((entry) =>
+            entry.kind === "checkpoint"
+              ? { ...entry, checkpoint: { ...entry.checkpoint, part_count: 5 } }
+              : entry,
+          ),
+        };
+      });
+      const unstable: RepairTrace = { crossed: [] };
+      await expect(
+        readLatest(
+          { ...reader, api: new ApiClient(server.publicOrigin, 2, second.key, inflated.fetcher) },
+          structuredClone(previous),
+          0,
+          undefined,
+          undefined,
+          unstable,
+        ),
+      ).rejects.toThrow(/invalid permission log|JSON|Expected/u);
+      expect(unstable.stopped?.observed.kind).toBe("unstable");
+      expect(unstable.crossed).toEqual([]);
+      const parts = inflated.seen.filter((path) =>
+        path.startsWith(`/v1/sync/checkpoints/${x.seq}/parts/`),
+      );
+      expect(parts.filter((path) => !path.endsWith("/parts/0"))).toEqual([]);
 
       // T の外のブラウザは保存した P から再開する。
       const resumed = await second.log.catchUp();

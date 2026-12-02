@@ -532,16 +532,30 @@ function entryHeader(entry: SyncEntry | RepairEntry) {
   return entry.header;
 }
 
-async function fetchFailed(api: ApiClient, previous: SyncHead): Promise<RepairEntry | undefined> {
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * X を取り直す。checkpoint は、種類・ヘッダ・公開情報（base・件数を含む）が読取りの見たものと同じ場合だけ部品と封を取る
+ * （件数を変えた応答のために部品を要求しない）。違えば、取り直しても無い場合と同じく undefined。
+ */
+async function fetchFailed(
+  api: ApiClient,
+  previous: SyncHead,
+  seen: SyncEntry,
+): Promise<RepairEntry | undefined> {
   const page = await api.request<SyncRecords>("GET", `/v1/sync/records/after/${previous.seq}`);
   invariant(Array.isArray(page.records) && page.records.length <= 256);
   const entry = page.records[0];
-  if (entry === undefined) return undefined;
+  if (entry?.kind !== seen.kind) return undefined;
   if (entry.kind === "record") return { kind: "record", record: entry.record };
+  if (
+    seen.kind !== "checkpoint" ||
+    !same(entry.header, seen.header) ||
+    !same(entry.checkpoint, seen.checkpoint)
+  )
+    return undefined;
   return { kind: "checkpoint", ...(await fetchCheckpoint(api, entry.header, entry.checkpoint)) };
 }
-
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 /** 一回目（読取りが見た X）と二回の取得で、署名済みのヘッダ・暗号文・部品・封が同じか（契約の 2）。 */
 function sameEvidence(seen: SyncEntry, first: RepairEntry, second: RepairEntry): boolean {
@@ -663,8 +677,8 @@ export async function observeRepair(
   const marked = mark === undefined ? undefined : knownSyncRules(mark);
   if (marked?.series !== rules.series || marked.api_protocol !== rules.api_protocol)
     return { kind: "rules" };
-  const first = await fetchFailed(api, previous.head);
-  const second = await fetchFailed(api, previous.head);
+  const first = await fetchFailed(api, previous.head, seen);
+  const second = await fetchFailed(api, previous.head, seen);
   if (first === undefined || second === undefined || !sameEvidence(seen, first, second))
     return { kind: "unstable" };
   const failed = publicHead(reader, previous, first);
