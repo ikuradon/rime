@@ -1,0 +1,125 @@
+/* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright and SQLite values. */
+// F9 R-b の L129 の画面試験に共通の手順: X の事故、最初のキット（開始した K）による回の開始と失効、N の公開の中断
+// （段階 U）、期限の後も続く保留。保留は L129 の失敗注入（サーバの保存に直接書く。製品のビルドには入らない）で作る。
+import { expect } from "@playwright/test";
+import { createKit, register } from "../e2e-i6/browser.mjs";
+import { stage } from "../e2e-i6/flow.mjs";
+import { kitOrigin, webOrigin } from "../e2e-i6/server.mjs";
+import { holdFixture, readDeviceSecret, storage, writer } from "./writer.mjs";
+
+export const button = (page, name) => page.getByRole("button", { name, exact: true });
+export const status = (page, text) =>
+  expect(page.getByRole("status").filter({ hasText: text }).first()).toBeVisible();
+export const alert = (page, text) =>
+  expect(page.getByRole("alert").filter({ hasText: text }).first()).toBeVisible();
+
+export const IN_PROGRESS =
+  "アカウントの復旧が進行中です。失効対象は 1 件です。記録をまだ確認できないため、署名と設定の変更は止めたままです。";
+export const OVERDUE = "30 分以上、確定を確認できていません。サーバーの運営者に連絡してください。";
+export const CANCELLED =
+  "この復旧を中止しました。失効させた端末とキットは戻りません。新しいブラウザはこの復旧では使えません。";
+export const RESTART = "このキットでもう一度復旧を始められます。";
+/** 自分の回の対象の確認と同意の画面（L73）。 */
+export const CONFIRM_TARGETS = "一覧の端末とキットを失効させます。";
+
+/** 端末の時計を操作できるキットのページ（30 分は端末自身が測る）。 */
+export async function kitPage(world, file) {
+  const page = await world.kitPage();
+  await page.clock.install();
+  await page.goto(kitOrigin);
+  await page.getByLabel("復旧キットのファイル").setInputFiles(file);
+  return page;
+}
+
+/**
+ * オーナーと二つのキット（X の前に保存）を用意し、メンバー版の公開の後、試験専用の書き手で X と後続を記録する。
+ * 呼び出し側は `close` で片付ける。
+ */
+export async function incident(world) {
+  const { server } = world;
+  const owner = await world.newDevice();
+  const first = server.kitPath("first.rime");
+  const second = server.kitPath("second.rime");
+  await stage("register the owner and save two kits before X", async () => {
+    await register(owner.page);
+    await createKit(owner.page, await world.kitPage(), first);
+    await owner.page.goto(`${webOrigin}/devices`);
+    await createKit(owner.page, await world.kitPage(), second);
+  });
+  const db = storage(server);
+  const fixture = holdFixture(server);
+  const author = await writer(await readDeviceSecret(owner.page));
+  const close = () => {
+    author.free();
+    db.close();
+    fixture.close();
+  };
+  try {
+    const account = await author.account();
+    await stage("publish the membership with both kits", async () => {
+      await expect
+        .poll(
+          async () => {
+            await owner.page.goto(`${webOrigin}/devices`);
+            return db.published(account);
+          },
+          { timeout: 90_000, intervals: [2_000] },
+        )
+        .toBe(true);
+    });
+    await stage("a test-only writer records X and a later entry", async () => {
+      await author.appendMarked(Uint8Array.of(0x7b));
+      await author.appendMarked(Uint8Array.of(0x7b));
+    });
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return { first, second, db, fixture, close };
+}
+
+/** 最初のキットが回を始め、同意の後に失効を確定する（N を開く前）。 */
+export async function beginAndRevoke(world, file) {
+  const used = await world.kitPage();
+  await stage("the first kit begins and revokes after consent", async () => {
+    await used.goto(kitOrigin);
+    await used.getByLabel("復旧キットのファイル").setInputFiles(file);
+    await button(used, "復旧を始める").click();
+    await used
+      .getByLabel("判定の見落としや不具合で、自分の端末も一覧に含まれることがあります。")
+      .check();
+    await used
+      .getByLabel("確定した失効は戻せません。失効させた端末は、後で登録し直せます。")
+      .check();
+    await button(used, "一覧の端末とキットを失効させる").click();
+    await status(used, "一覧の失効を確認しました。");
+  });
+  return used;
+}
+
+/** N を開き、主 DB の取引の前で公開を中断する（段階 U）。 */
+export async function interruptPublication(used, fixture) {
+  await stage("N's publication is interrupted before the main commit (stage U)", async () => {
+    fixture.interruptPublication();
+    const [popup] = await Promise.all([
+      used.context().waitForEvent("page"),
+      button(used, "新しいブラウザで続ける").click(),
+    ]);
+    await status(popup, "復旧の最後の確定を、まだ確認できていません。");
+    expect(fixture.pending()).toBe(true);
+  });
+}
+
+/** 構造的な失敗の再試行で保留にし、回の固定の期限を過ぎても保留が続く状態にする（L129）。 */
+export async function holdPastDeadline(fixture) {
+  await stage(
+    "structural retry failures hold the publication past its fixed deadline (L129)",
+    async () => {
+      fixture.breakRetries();
+      await expect.poll(() => fixture.held(), { timeout: 60_000 }).toBe(true);
+      fixture.restoreRound();
+      // 期限の後も保留が続く（実時間の 30 分の代わりに、サーバの回の期限を過去に移す）。
+      fixture.expireRound();
+    },
+  );
+}

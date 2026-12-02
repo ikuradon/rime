@@ -1,0 +1,104 @@
+/* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright and SQLite values. */
+/* oxlint-disable eslint/max-lines-per-function, eslint/max-statements -- The scenario follows the product workflow from the incident to the held publication and its cancellation. */
+// F9 R-b 追補 2（t382。t374 の結合試験の担当の再現）: 回を開始したキット K を段階 U の保留中（L129）に別の
+// コンテキストで開き直すと、別の適格なキットと同じ根拠（照会の前の server_time とその後の照会）で保留と判断し、
+// 対象の同意の画面でなく L129 の保留の表示（端末自身が測る 30 分を含む）と中止の導線に進む。K の中止の応答では
+// 専用の受付の文と、資格を照合した再開の案内を出す（docs/i6-log-repair.md「中止あり（L129-2）」と L73 の表）。
+// 保留でない通常の回を開き直した開始者 K は、今までどおり対象の確認と同意の画面に進む。
+import { expect } from "@playwright/test";
+import { stage, test } from "../e2e-i6/flow.mjs";
+import {
+  CANCELLED,
+  CONFIRM_TARGETS,
+  IN_PROGRESS,
+  OVERDUE,
+  RESTART,
+  alert,
+  beginAndRevoke,
+  button,
+  holdPastDeadline,
+  incident,
+  interruptPublication,
+  kitPage,
+  status,
+} from "./hold-support.mjs";
+
+test.use({ protocol: "shared" });
+
+test("the initiating kit reopened during its held round shows the L129 hold and cancels it", async ({
+  world,
+}) => {
+  const { first, second, db, fixture, close } = await incident(world);
+  try {
+    const used = await beginAndRevoke(world, first);
+
+    await stage(
+      "the initiating kit reopened during its ordinary round keeps the consent screen",
+      async () => {
+        const again = await kitPage(world, first);
+        await status(again, "権限ログが最初に読めなくなった位置");
+        await button(again, "復旧を始める").click();
+        await status(again, CONFIRM_TARGETS);
+        await expect(again.getByText(/^残り \d+ 分 \d{2} 秒（延長はできません）$/u)).toBeVisible();
+        await expect(again.getByText(IN_PROGRESS)).toHaveCount(0);
+        await expect(button(again, "中止する")).toBeEnabled();
+        await expect(button(again, "この復旧を中止する")).toHaveCount(0);
+        await again.close();
+      },
+    );
+
+    await interruptPublication(used, fixture);
+    await holdPastDeadline(fixture);
+
+    let other;
+    await stage("another eligible kit shows the held round", async () => {
+      other = await kitPage(world, second);
+      await status(other, "権限ログが最初に読めなくなった位置");
+      await button(other, "復旧を始める").click();
+      await status(other, IN_PROGRESS);
+      await expect(button(other, "この復旧を中止する")).toBeEnabled();
+    });
+
+    let reopened;
+    await stage(
+      "the initiating kit reopened in another context recognizes its own held round",
+      async () => {
+        reopened = await kitPage(world, first);
+        await status(reopened, "権限ログが最初に読めなくなった位置");
+        await button(reopened, "復旧を始める").click();
+        // サーバが期限の後も示した自分の回（段階 U の保留）。同意の画面と残り時間でなく L129 の文。
+        await status(reopened, IN_PROGRESS);
+        await expect(reopened.getByText(/^残り /u)).toHaveCount(0);
+        await expect(reopened.getByText(CONFIRM_TARGETS)).toHaveCount(0);
+        await expect(button(reopened, "一覧の端末とキットを失効させる")).toHaveCount(0);
+        await expect(button(reopened, "この復旧を中止する")).toBeEnabled();
+        // 30 分は、この端末が保留を初めて観測した時刻から測る。
+        await expect(reopened.getByText(OVERDUE)).toHaveCount(0);
+        await reopened.clock.fastForward("30:00");
+        await alert(reopened, OVERDUE);
+      },
+    );
+
+    await stage("the initiating kit cancels the held round and sees the L129 receipt", async () => {
+      await button(reopened, "この復旧を中止する").click();
+      await status(reopened, CANCELLED);
+      await expect(reopened.getByText(RESTART)).toBeVisible();
+      await expect.poll(() => fixture.cancelled()).toBe(true);
+      // N は回の中止で失効し、旧い資格で戻らない。
+      expect(
+        db
+          .devices()
+          .filter(({ name }) => name === "Recovered browser")
+          .map(({ state }) => state),
+      ).toEqual(["revoked"]);
+    });
+
+    await stage("the initiating kit begins an ordinary round of a new generation", async () => {
+      await button(reopened, "このキットで復旧を始める").click();
+      await status(reopened, CONFIRM_TARGETS);
+      expect(fixture.openGeneration()).toBe(2);
+    });
+  } finally {
+    close();
+  }
+});

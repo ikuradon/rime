@@ -75,8 +75,8 @@
   let unknownRevoke = $state(false);
   let kitIsTarget = $state(false);
   /**
-   * 照会した別のキットの回が、照会の応答の時点で段階 U の保留にあった（期限の後もサーバが示した。
-   * `RepairFound.held`）。端末の時計だけでは切り替えない。
+   * 照会した回（別のキットの回、または開き直した開始したキット自身の回）が、照会の応答の時点で段階 U の保留に
+   * あった（期限の後もサーバが示した。`RepairFound.held`）。端末の時計だけでは切り替えない。
    */
   let held = $state(false);
   /**
@@ -222,7 +222,10 @@
     });
   }
 
-  /** 照会した別のキットの回を表示する。保留を初めて観測した時刻から 30 分を測る。 */
+  /**
+   * 照会した別のキットの回、または段階 U の保留にある回（開始したキット自身の回を含む）を表示する。保留を初めて
+   * 観測した時刻から 30 分を測り、中止は保留中の中止（`cancelHeld`）を通る。
+   */
   function showOther(found: { round: LogRepairRound; targetCount: number; held: boolean }) {
     if (phase !== "other" || round === undefined || !sameRepairRound(round, found.round))
       observed = undefined;
