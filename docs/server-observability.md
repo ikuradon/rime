@@ -74,6 +74,10 @@ Sentry はアプリケーションの失敗と Rust のパニックを、固定�
 送信はエラー型ごとに連続する 60 秒で最大 1 件、全型を合わせて連続する 60 秒で最大 6 件。
 メトリクスのエラー数は送信制限にかかった分も計上する。
 
+復旧ログの公開が保留に移ると `log_repair_publication_held`、副 DB に試行を記録できないと
+`log_repair_attempt_unrecorded` を出す。対応する `rime_errors_total` の型は `log_repair_held` と
+`log_repair_unrecorded`。対象アカウント ID はサーバー停止中の `rime-server repair status` のローカル出力で確認する。
+
 Sentry の自動連携と `send_default_pii` は無効。Sentry の独立した Hub を使い、`before_send` は
 許可された例外型から新しいイベントを生成する。送出するイベントは SDK が生成する識別子、
 時刻、レベルと例外型だけで、ホスト名、リクエスト、ユーザー、任意のタグ、パンくず、

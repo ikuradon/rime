@@ -214,6 +214,34 @@ impl Write for LogBuffer {
 }
 
 #[test]
+fn repair_events_keep_fixed_names_and_error_types_under_scrubbing() {
+  let logs = LogBuffer::default();
+  let subscriber = tracing_subscriber::registry().with(LogLayer {
+    json: true,
+    write: {
+      let logs = logs.clone();
+      move || logs.clone()
+    },
+  });
+  tracing::subscriber::with_default(subscriber, || {
+    super::log_repair_publication_held();
+    super::log_repair_attempt_unrecorded();
+  });
+  let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+  let expected = [
+    ("log_repair_publication_held", "log_repair_held"),
+    ("log_repair_attempt_unrecorded", "log_repair_unrecorded"),
+  ];
+  assert_eq!(output.lines().count(), expected.len());
+  for (line, (event, error_type)) in output.lines().zip(expected) {
+    let line: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(line["event"], event);
+    assert_eq!(line["error_type"], error_type);
+    assert_eq!(line["level"], "ERROR");
+  }
+}
+
+#[test]
 fn startup_logs_retain_only_the_listener_address() {
   let addr = "127.0.0.1:12345";
   for json in [false, true] {

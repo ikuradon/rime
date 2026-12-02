@@ -449,6 +449,15 @@ impl Database {
     device: Device,
     route: &EnrollmentRoute,
   ) -> Result<()> {
+    if matches!(route, EnrollmentRoute::Revocation) {
+      if matches!(device, Device::RepairBrowser { .. }) {
+        return reject(ErrorCode::Unavailable);
+      }
+      return Ok(());
+    }
+    if self.repair_publish_pending(account)? && !matches!(route, EnrollmentRoute::Devices) {
+      return reject(ErrorCode::Unavailable);
+    }
     let repair = self.repair_blocked(account)?;
     let bound_enrollment = matches!(
       route,
@@ -457,11 +466,13 @@ impl Database {
     if matches!(device, Device::RepairBrowser { .. }) && !(repair && bound_enrollment) {
       return reject(ErrorCode::Unavailable);
     }
-    if !repair || matches!(route, EnrollmentRoute::Revocation) {
+    if !repair {
       return Ok(());
     }
-    if !bound_enrollment && !matches!(route, EnrollmentRoute::Start(..) | EnrollmentRoute::Devices)
-    {
+    if matches!(route, EnrollmentRoute::Devices) {
+      return self.check_repair_device_list(account);
+    }
+    if !bound_enrollment && !matches!(route, EnrollmentRoute::Start(..)) {
       return reject(ErrorCode::Unavailable);
     }
     self.check_repair_scopes(account)
@@ -472,6 +483,9 @@ impl Database {
       return reject(ErrorCode::NotFound);
     }
     let account = account(&self.main, key)?;
+    if self.repair_publish_pending(account)? {
+      return reject(ErrorCode::Unavailable);
+    }
     let scopes = [
       CounterKind::Account,
       CounterKind::DeviceList,
@@ -507,10 +521,10 @@ impl Database {
   pub(in crate::store) fn maintain_enrollment_state(&mut self, now: u64) -> Result<()> {
     self.prune_audit(now)?;
     if self.in_safe_mode() {
+      self.reconcile_repair_publications(now)?;
       return Ok(());
     }
-    self.reconcile_intents()?;
-    self.resume_log_repair_publications()?;
+    self.reconcile_intents(now)?;
     self.expire_kit_revocations(now)?;
     self.expire_log_repairs(now)?;
     self.expire_enrollments(now)?;
