@@ -123,8 +123,8 @@ async function readPages(
   verifyPendingSigner(row, reader.signerKey);
   // 観測と越えたあとの読取りは、この複製（読み始め、または直前に越えた H+1）から P を作り直す。
   let start = trace === undefined ? undefined : structuredClone(row);
-  // 読取りを始めた位置（保存済みの head、またはアンカー）。再登録の案内の対象の判定に使う。
-  const initial = { ...row.head };
+  // 読取りを始めた位置とその由来（保存済みの head か、アンカーだけか）。再登録の案内の対象の判定に使う。
+  const initial: ReadStart = { head: { ...row.head }, anchorOnly: anchorOnly(row) };
   let advertised = row.head;
   let proved = requiredHead === undefined || sameHead(row.head, requiredHead);
   for (;;) {
@@ -502,13 +502,25 @@ function ordinary<T>(anchor: TrustAnchor, checkpoint: Checkpoint, read: () => T)
   }
 }
 
+interface ReadStart {
+  head: SyncHead;
+  /** 保存済みの行が無く、アンカー（ペアリング・キット・引継ぎ）だけから読み始めた。 */
+  anchorOnly: boolean;
+}
+
+/** `firstLocalLog` が作ったままの行（まだ一件も読んでいない。世代が分からないのはアンカーの後を読む前だけ）。 */
+function anchorOnly(row: LocalLog): boolean {
+  return row.epoch === -1;
+}
+
 /**
- * 再登録の案内（item 62、docs/i6-log-repair.md の「残る判断」）。対象は、読取りを始めた位置（保存済みの head、
- * またはアンカー）が P より後の端末（保存済みの head が grant の範囲の内、またはアンカーが X より後）。ほかの読み手は
- * 元の失敗のまま（汎用の停止）。
+ * 再登録の案内（item 62、docs/i6-log-repair.md の「残る判断」）。対象は、保存済みの head が P より後（grant の範囲の内）の
+ * 端末と、アンカーが X より後の端末（アンカーがちょうど X は対象外）。ほかの読み手は元の失敗のまま（汎用の停止）。
  */
-function metRepair(error: RepairMet, initial: SyncHead): never {
-  if (initial.seq > error.boundary.previous.seq) throw new RepairReregister();
+function metRepair(error: RepairMet, initial: ReadStart): never {
+  const { previous, failed } = error.boundary;
+  const after = initial.anchorOnly ? failed : previous;
+  if (initial.head.seq > after.seq) throw new RepairReregister();
   // oxlint-disable-next-line typescript/only-throw-error -- the reader's own failure is kept unchanged
   throw error.original;
 }

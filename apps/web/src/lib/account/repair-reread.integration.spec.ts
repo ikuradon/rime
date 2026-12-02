@@ -500,6 +500,86 @@ test.skipIf(!available)(
   120_000,
 );
 
+/** 停止の結果（再登録の案内か、汎用の停止の理由か）。 */
+function outcome(result: { error?: unknown }) {
+  return result.error instanceof RepairReregister ? "reregister" : failure(result.error);
+}
+
+test.skipIf(!available)(
+  "R-c2 item 62 (fix 2): a saved head must be after P, an anchor alone after X",
+  async () => {
+    const { previous, wasm, second, x, ordinary } = required();
+    const generic = { result: "unavailable", reason: "verification" };
+    // アンカーだけの端末（保存済みの行が無い）。鍵を持たない読み手で、公開部分だけで各位置のアンカーを作る。
+    const outsider = wasm.DeviceKey.generate();
+    try {
+      const publicReader = { ...reader(), key: outsider };
+      const anchorAt = async (at: SyncHead) => {
+        const row = firstLocalLog(wasm, second.identity.anchor);
+        await readLatest(
+          { ...publicReader, api: until(publicReader.api, at) },
+          row,
+          0,
+          undefined,
+          at,
+        );
+        expect(row.head).toEqual(at);
+        return row.anchor;
+      };
+      const fromAnchor = async (at: SyncHead) => {
+        const row = firstLocalLog(wasm, await anchorAt(at));
+        expect(row.epoch).toBe(-1);
+        return readLatest(publicReader, row, 0).then(
+          () => ({}),
+          (error: unknown) => ({ error }),
+        );
+      };
+      expect(outcome(await fromAnchor(previous.head))).toEqual(generic);
+      expect(outcome(await fromAnchor(x))).toEqual(generic);
+      expect(outcome(await fromAnchor(ordinary))).toBe("reregister");
+    } finally {
+      outsider.free();
+    }
+    // 保存済みの head（この端末が検証して保存した位置）。P は対象外、X とその一つ後は対象。
+    const keyless = structuredClone(previous);
+    keyless.wrap = undefined;
+    keyless.state = undefined;
+    expect(outcome(await readFrom(keyless))).toEqual(generic);
+    const savedX = structuredClone(previous);
+    const page = await reader().api.request<SyncRecords>(
+      "GET",
+      `/v1/sync/records/after/${previous.head.seq}`,
+    );
+    const first = page.records[0];
+    if (first?.kind !== "record") throw new Error("no X record");
+    const anchor = wasm.TrustAnchor.fromBytes(savedX.anchor);
+    try {
+      const next = anchor.extend([first.record.header], savedX.members);
+      try {
+        savedX.head = next.head;
+        savedX.anchor = next.toBytes();
+      } finally {
+        next.free();
+      }
+    } finally {
+      anchor.free();
+    }
+    expect(savedX.head).toEqual(x);
+    expect(outcome(await readFrom(savedX))).toBe("reregister");
+    const savedAfterX = structuredClone(savedX);
+    await readLatest(
+      { ...reader(), api: until(reader().api, ordinary) },
+      savedAfterX,
+      0,
+      undefined,
+      ordinary,
+    );
+    expect(savedAfterX.head).toEqual(ordinary);
+    expect(outcome(await readFrom(savedAfterX))).toBe("reregister");
+  },
+  120_000,
+);
+
 test.skipIf(!available)(
   "R-c2 1: the honest browser keeps P on a failed fetch or a save race, then saves H+1 and resumes",
   async () => {
