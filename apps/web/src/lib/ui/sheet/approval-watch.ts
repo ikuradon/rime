@@ -21,7 +21,7 @@ export function watchApprovalsForSheets(
   account: Account,
   navigate: (url: string) => void,
   updateBanner: (count: number, url: string | undefined, head?: SurfaceHead) => void,
-  options: Pick<SharedApprovalWatchOptions, "mailbox" | "diagnostics"> = {},
+  options: Pick<SharedApprovalWatchOptions, "mailbox" | "diagnostics" | "home"> = {},
 ): ReturnType<typeof watchSharedApprovals> {
   const endWatching = startWatchingApprovals();
   const watcher = watchSharedApprovals(

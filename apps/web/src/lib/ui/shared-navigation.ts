@@ -23,15 +23,11 @@ import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 
 type Hint = NonNullable<ReturnType<typeof sharedHint>>;
-const protectedRoutes = new Set([
-  "confirm",
-  "recover",
-  "join",
-  "devices",
-  "clients",
-  "diagnostics",
-  "connect",
-]);
+/**
+ * The automatic navigation to a confirmation is offered on home only (docs/r1d2-plan.md 2). Every other screen and
+ * every sheet shows the banner or the band, and the user opens the confirmation from there.
+ */
+const isHome = (pathname: string): boolean => pathname === "/";
 const visitKey = ({ job, fence }: SharedApprovalRow) => `${job}:${fence}`;
 type PageUrl = Pick<Location, "pathname" | "search">;
 
@@ -208,6 +204,8 @@ export interface SharedApprovalWatchOptions {
   mailbox?: Pick<SharedMailbox, "list" | "read">;
   /** Where the R1d-2 discovery rows go. Defaults to the account's diagnostics ring. */
   diagnostics?: Pick<WorkerDiagnostics, "local">;
+  /** The screen that may navigate on its own. Home (`/`); the sheet harness passes its own page. */
+  home?: (pathname: string) => boolean;
 }
 
 type CheckTrigger = NonNullable<DiagnosticFields["trigger"]>;
@@ -238,8 +236,8 @@ export const APPROVAL_POLL_BACKOFF_MS = [5000, 10_000, 15_000] as const;
  * - the recovery check (start, visible, pageshow, controllerchange, the sheet release, and while an approval is
  *   pending about every 5 s with a longer wait after a failure) also wakes the worker (`approval.tick`) and asks
  *   for the outcome, as before R1d-2.
- * Hidden, `pagehide` and `freeze` stop both clocks, and a read that started before the page was hidden is not
- * shown or followed.
+ * Hidden, `pagehide` and `freeze` stop both clocks until the return, and a check that started before is not
+ * shown or followed and sets no clock. Only home navigates on its own (`home`).
  */
 // oxlint-disable eslint/max-lines-per-function -- listeners, ordering and timers share the lifetime of this page
 export function watchSharedApprovals(
@@ -250,6 +248,7 @@ export function watchSharedApprovals(
     held = () => false,
     mailbox = new SharedMailbox(account.rt.db),
     diagnostics = new WorkerDiagnostics(account.rt.db),
+    home = isHome,
   }: SharedApprovalWatchOptions = {},
 ) {
   const { accountId, key, api } = account;
@@ -268,9 +267,11 @@ export function watchSharedApprovals(
   let interval = 0;
   const found = new Set<string>();
   let runQuery: { trigger: CheckTrigger; job?: string; fence?: number } | undefined;
-  const visible = () => !stopped && document.visibilityState === "visible";
-  const canNavigate = () =>
-    visible() && !held() && !protectedRoutes.has(location.pathname.split("/")[1] ?? "");
+  // Frozen or hidden by `pagehide` (the document may still report "visible"): no clock and no read until
+  // `resume`, `pageshow` or a visible `visibilitychange`.
+  let paused = false;
+  const visible = () => !stopped && !paused && document.visibilityState === "visible";
+  const canNavigate = () => visible() && !held() && home(location.pathname);
 
   function confirmationJob(url: PageUrl): string | undefined {
     if (url.pathname !== "/confirm") return undefined;
@@ -356,6 +357,7 @@ export function watchSharedApprovals(
             : workerRunQuestion(diagnostics, { ...runQuery, trigger });
         runQuery = undefined;
         await wakeApproval({ type: "approval.tick", account: accountId }, question);
+        if (!visible() || readInterval !== interval) return;
       }
       const rows = await mailbox.list(accountId, key.publicKey, AbortSignal.timeout(2000));
       read = true;
@@ -405,6 +407,8 @@ export function watchSharedApprovals(
             latest?.phase === "ready" &&
             latest.fence === target.fence &&
             latest.digest === target.digest &&
+            // The deadline can pass while the last read waits.
+            api.now() < latest.deadline &&
             !visited.has(visitKey(target)) &&
             !opening.has(target.job)
           ) {
@@ -421,8 +425,11 @@ export function watchSharedApprovals(
       }
     } finally {
       running = false;
-      readFailures = read ? 0 : readFailures + 1;
-      if (visible()) {
+      // A check that outlived its foreground interval (hidden, frozen, pagehide) hands on no clock, wait or
+      // failure count: the return starts its own check.
+      const settled = visible() && readInterval === interval;
+      if (settled) readFailures = read ? 0 : readFailures + 1;
+      if (settled) {
         if (probing && pending)
           timer = setTimeout(() => {
             void check(true, "timer");
@@ -445,13 +452,20 @@ export function watchSharedApprovals(
     interval += 1;
     found.clear();
     runQuery = undefined;
+    queued = undefined;
     stopClocks();
   };
+  const pause = (): void => {
+    paused = true;
+    leaveForeground();
+  };
   const onVisibility = () => {
-    if (document.visibilityState !== "visible") leaveForeground();
+    if (document.visibilityState === "visible") paused = false;
+    else leaveForeground();
     void check(true, "visible");
   };
   const onPageShow = () => {
+    paused = false;
     void check(true, "pageshow");
   };
   // Focus and resume only read the mailbox: they add no worker wake and no outcome request of their own.
@@ -459,6 +473,7 @@ export function watchSharedApprovals(
     void check(false, "focus", false);
   };
   const onResume = () => {
+    paused = false;
     void check(false, "resume", false);
   };
   const onControllerChange = () => {
@@ -468,10 +483,10 @@ export function watchSharedApprovals(
     void check(false, "signal");
   });
   document.addEventListener("visibilitychange", onVisibility);
-  document.addEventListener("freeze", leaveForeground);
+  document.addEventListener("freeze", pause);
   document.addEventListener("resume", onResume);
   globalThis.addEventListener("pageshow", onPageShow);
-  globalThis.addEventListener("pagehide", leaveForeground);
+  globalThis.addEventListener("pagehide", pause);
   globalThis.addEventListener("focus", onFocus);
   navigator.serviceWorker?.addEventListener("controllerchange", onControllerChange);
   void recordConfirmation(location);
@@ -484,10 +499,10 @@ export function watchSharedApprovals(
     stopped = true;
     stopClocks();
     document.removeEventListener("visibilitychange", onVisibility);
-    document.removeEventListener("freeze", leaveForeground);
+    document.removeEventListener("freeze", pause);
     document.removeEventListener("resume", onResume);
     globalThis.removeEventListener("pageshow", onPageShow);
-    globalThis.removeEventListener("pagehide", leaveForeground);
+    globalThis.removeEventListener("pagehide", pause);
     globalThis.removeEventListener("focus", onFocus);
     navigator.serviceWorker?.removeEventListener("controllerchange", onControllerChange);
     stopChanges();

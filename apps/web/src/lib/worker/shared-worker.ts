@@ -99,6 +99,11 @@ interface SharedWorkerOptions {
   origin?: string;
   now?: () => number;
   changed(account: string, job: string, signal: AbortSignal): Promise<void>;
+  /**
+   * Test builds only (R1d-2 body): the signal a push's own job handling runs with, so that `changed` can tell a
+   * delivery from inside a push apart from a page-started one. Absent in the product: the signal is unchanged.
+   */
+  pushSignal?(signal: AbortSignal): AbortSignal;
   confirming?(account: string, job: string): Promise<boolean>;
   report?: WorkerDeps["report"];
   /** Value-free stage notifications for observability; never changes the flow. */
@@ -683,7 +688,9 @@ export class SharedWorker {
             }
             const outcome = await session.jobs.outcome(job);
             signal.throwIfAborted();
-            await this.process(session, outcome, signal, delivery);
+            const scoped =
+              delivery === undefined ? signal : (this.options.pushSignal?.(signal) ?? signal);
+            await this.process(session, outcome, scoped, delivery);
           }, writer);
           return true;
         });

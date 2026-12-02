@@ -76,26 +76,22 @@ export function approvalDelivery(
 type Deliver = ReturnType<typeof approvalDelivery>;
 
 /**
- * Test builds only (R1d-2 body, `RIME_PUSH_DELIVERY_DROP`): while a push handles `job` (`during`), the approval
- * hints for that job go to `dropped` instead of `deliver`. Other jobs, and the job once its pushes have finished
- * (page-started tick, resume and decide), keep `deliver`.
+ * Test builds only (R1d-2 body, `RIME_PUSH_DELIVERY_DROP`): the approval hints sent by a push's own job handling go to
+ * `dropped` instead of `deliver`. The push marks the signal of its job handling with `scope`; every other delivery
+ * (a page-started resume, tick or decide, even for the same job at the same time) keeps `deliver`.
  */
-export function dropDuringPush(
+export function dropInsidePush(
   deliver: Deliver,
   dropped: Deliver,
-): { changed: Deliver; during: (job: string, work: Promise<void>) => Promise<void> } {
-  const pushing = new Map<string, number>();
+): { changed: Deliver; scope: (signal: AbortSignal) => AbortSignal } {
+  const pushes = new WeakSet<AbortSignal>();
   return {
-    changed: (account, job, signal) => (pushing.has(job) ? dropped : deliver)(account, job, signal),
-    during: async (job, work) => {
-      pushing.set(job, (pushing.get(job) ?? 0) + 1);
-      try {
-        await work;
-      } finally {
-        const left = (pushing.get(job) ?? 1) - 1;
-        if (left > 0) pushing.set(job, left);
-        else pushing.delete(job);
-      }
+    changed: (account, job, signal) =>
+      (pushes.has(signal) ? dropped : deliver)(account, job, signal),
+    scope: (signal) => {
+      const scoped = AbortSignal.any([signal]);
+      pushes.add(scoped);
+      return scoped;
     },
   };
 }

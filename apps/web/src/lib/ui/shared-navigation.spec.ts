@@ -73,9 +73,9 @@ function setup() {
   const list = vi
     .spyOn(SharedMailbox.prototype, "list")
     .mockImplementation(() => Promise.resolve(rows));
-  vi.spyOn(SharedMailbox.prototype, "read").mockImplementation(({ job: id }) =>
-    Promise.resolve(rows.find((r) => r.job === id)),
-  );
+  const read = vi
+    .spyOn(SharedMailbox.prototype, "read")
+    .mockImplementation(({ job: id }) => Promise.resolve(rows.find((r) => r.job === id)));
   const request = vi.fn<(_method: string, path: string) => Promise<JobOutcome>>((_method, path) => {
     const projected = rows.find((r) => path === `/v1/jobs/${r.job}/outcome`);
     if (projected === undefined) throw new Error("unexpected job");
@@ -113,6 +113,7 @@ function setup() {
     banner,
     request,
     list,
+    read,
     serviceWorker,
     channels,
     controller,
@@ -707,7 +708,7 @@ test("R1d-2 body: triggers during a read fold into one follow-up read, which wak
   stop();
 });
 
-test("R1d-2 body: a held sheet gets the count without navigation; two windows of the same job each navigate at most once", async () => {
+test("R1d-2 body: a held sheet gets the count without navigation; two watchers that share one location navigate once", async () => {
   const r = setup();
   r.setRows([]);
   let holding = true;
@@ -726,11 +727,95 @@ test("R1d-2 body: a held sheet gets the count without navigation; two windows of
   first.recheck();
   second.recheck();
   await vi.advanceTimersByTimeAsync(0);
-  // Both share this stub's location: the first moves it to /confirm, so the second stays (in a real browser
-  // each window offers its own navigation, and the form's outcome and fence keep the decision single).
+  // Both share this stub's location: the first moves it to /confirm, so the second stays. Two real windows each
+  // navigate once (`e2e/approval-poll.spec.ts`); the decision stays single in the confirmation and its save.
   expect(r.navigate).toHaveBeenCalledOnce();
   await vi.advanceTimersByTimeAsync(20_000);
   expect(r.navigate).toHaveBeenCalledOnce();
   first.stop();
   second.stop();
+});
+
+// 直し 1（t365）
+test.each([
+  "/history",
+  "/settings",
+  "/settings/notifications",
+  "/settings/transfer",
+  "/ui-harness",
+])("R1d-2 fix 1: automatic navigation is for home only; %s gets the banner", async (pathname) => {
+  const r = setup();
+  r.location.pathname = pathname;
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row()]);
+  await vi.advanceTimersByTimeAsync(2000);
+  sendHint(r.channels.get(SHARED_APPROVAL_CHANNEL));
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(r.navigate).not.toHaveBeenCalled();
+  expect(r.banner).toHaveBeenLastCalledWith(1, confirmUrl(account, job, 2000), {
+    count: 1,
+    job,
+    fence: 1,
+  });
+  stop();
+});
+
+test.each([
+  [
+    "freeze",
+    (r: ReturnType<typeof setup>) => r.doc.dispatchEvent(new Event("freeze")),
+    (r: ReturnType<typeof setup>) => r.doc.dispatchEvent(new Event("resume")),
+  ],
+  [
+    "pagehide",
+    (r: ReturnType<typeof setup>) => r.page.dispatchEvent(new Event("pagehide")),
+    (r: ReturnType<typeof setup>) => r.page.dispatchEvent(new Event("pageshow")),
+  ],
+] as const)(
+  "R1d-2 fix 2: a read that settles after %s while still visible sets no clock until the return",
+  async (_label, leave, back) => {
+    const r = setup();
+    r.setRows([]);
+    const { stop } = r.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const late = Promise.withResolvers<SharedApprovalRow[]>();
+    r.list.mockImplementationOnce(() => late.promise);
+    await vi.advanceTimersByTimeAsync(2000);
+    const reads = r.list.mock.calls.length;
+    leave(r);
+    late.resolve([]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(r.list.mock.calls.length).toBe(reads);
+    // Triggers that only read stay off while stopped.
+    r.page.dispatchEvent(new Event("focus"));
+    sendHint(r.channels.get(SHARED_APPROVAL_CHANNEL));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.list.mock.calls.length).toBe(reads);
+    back(r);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.list.mock.calls.length).toBe(reads + 1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(r.list.mock.calls.length).toBe(reads + 2);
+    stop();
+  },
+);
+
+test("R1d-2 fix 3: no landing when the deadline passes during the last mailbox read", async () => {
+  const r = setup();
+  let now = 1000;
+  Object.assign(r.verified.api, { now: () => now });
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row(job, 2000)]);
+  r.read.mockImplementation(() => {
+    now = 2001;
+    return Promise.resolve(row(job, 2000));
+  });
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(r.read).toHaveBeenCalled();
+  expect(r.navigate).not.toHaveBeenCalled();
+  stop();
 });

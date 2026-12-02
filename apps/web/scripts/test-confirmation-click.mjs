@@ -451,8 +451,66 @@ async function checkPushDropDelivery(evaluate, worker) {
     };
   })`);
   assert.deepEqual(saved, { phase: "ready", fence: 1 });
+  // In the same worker, a page-started resume of the same job is delivered as usual (only the push's own job
+  // handling is dropped): clear the saved form so the resume projects it again, then expect both hints.
+  await evaluate(`new Promise((resolve, reject) => {
+    const open = indexedDB.open("rime");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction("approval_mailbox", "readwrite");
+      tx.objectStore("approval_mailbox").delete(${JSON.stringify(["shared", account, device, job])});
+      tx.oncomplete = () => { open.result.close(); resolve(); };
+      tx.onerror = () => reject(tx.error);
+    };
+  })`);
+  await evaluate(
+    `navigator.serviceWorker.controller.postMessage(${JSON.stringify({ type: "approval.resume", account, job })})`,
+  );
+  const received = await wait(async () => {
+    const hints = await evaluate("window.rimeHints");
+    return hints.some(([transport]) => transport === "broadcast") &&
+      hints.some(([transport]) => transport === "message")
+      ? hints
+      : null;
+  }, "page-started delivery");
+  assert.ok(
+    received.every(([, hinted]) => hinted === job),
+    JSON.stringify(received),
+  );
+  const after = (
+    await evaluate(
+      `new Promise((resolve, reject) => {
+        const open = indexedDB.open("rime");
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const request = open.result
+            .transaction("worker_diagnostics", "readonly")
+            .objectStore("worker_diagnostics")
+            .get("events");
+          request.onsuccess = () => { open.result.close(); resolve(request.result ?? []); };
+          request.onerror = () => reject(request.error);
+        };
+      })`,
+      worker,
+    )
+  ).filter((row) => row.job === job);
+  const resumed = after.slice(ofJob.length);
+  assert.ok(
+    resumed.some((row) => row.event === "approval-message-clients" && row.count === 1),
+    JSON.stringify(resumed.map(({ event, count }) => [event, count])),
+  );
+  assert.ok(
+    resumed.some((row) => row.event === "approval-message-ok"),
+    JSON.stringify(resumed.map(({ event, count }) => [event, count])),
+  );
   // oxlint-disable-next-line eslint/no-console -- browser test evidence
-  console.log("--push-drop-delivery", events, JSON.stringify(saved));
+  console.log(
+    "--push-drop-delivery",
+    events,
+    JSON.stringify(saved),
+    JSON.stringify(resumed.map(({ event, count }) => [event, count])),
+    JSON.stringify(received),
+  );
 }
 
 // oxlint-disable-next-line eslint/max-lines-per-function -- All three browser events share the same routing assertions.

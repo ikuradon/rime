@@ -112,8 +112,10 @@ async function rig() {
     deliver: ReturnType<typeof approvalDelivery> = changed,
     diagnostic?: ConstructorParameters<typeof SharedWorker>[0]["diagnostic"],
     confirming?: ConstructorParameters<typeof SharedWorker>[0]["confirming"],
+    extra: Partial<ConstructorParameters<typeof SharedWorker>[0]> = {},
   ) =>
     new SharedWorker({
+      ...extra,
       db,
       origin: approvalFixtureOrigin,
       now: () => now,
@@ -2494,4 +2496,34 @@ test("I3d rollback: an automatic result is visible by push end when common displ
     firstCommon.resolve();
     vi.useRealTimers();
   }
+});
+
+test("R1d-2 fix 5: only a push's own job handling delivers with the push signal; a page-started resume does not", async () => {
+  const r = await rig();
+  const pushed = new WeakSet<AbortSignal>();
+  const pushSignal = (signal: AbortSignal): AbortSignal => {
+    const scoped = AbortSignal.any([signal]);
+    pushed.add(scoped);
+    return scoped;
+  };
+  const fromPush: boolean[] = [];
+  const deliver = vi.fn<ReturnType<typeof approvalDelivery>>((_account, _job, signal) => {
+    fromPush.push(pushed.has(signal));
+    return Promise.resolve();
+  });
+  const sw = r.make(undefined, deliver, undefined, undefined, { pushSignal });
+  await sw.push(push);
+  expect(fromPush).toEqual([true]);
+  // The page-started resume of the same job re-projects the form and delivers with its own signal.
+  await rawCommit(r.db, [STORES.approvalMailbox], (tx) => {
+    clearSharedMailboxIn(tx, account, device);
+  });
+  await sw.resume(account, job);
+  expect(fromPush).toEqual([true, false]);
+  // Without the hook (the product), the signal is the plain one.
+  await rawCommit(r.db, [STORES.approvalMailbox], (tx) => {
+    clearSharedMailboxIn(tx, account, device);
+  });
+  await r.make(undefined, deliver).push(push);
+  expect(fromPush).toEqual([true, false, false]);
 });

@@ -8,7 +8,15 @@
 //   S3（接続の入力中）・S5b（SAS の照合中）・S6b（権限の操作のガード中）。押す途中に帯が出ても、元の操作が一度だけ走る。
 // - (c) 背面（hidden・freeze）の間に置くと表示も遷移もせず、復帰で直ちに読む。
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { block, CONNECTED, hook, held, openClient, loaded } from "./clients-support.ts";
+import {
+  callsOf,
+  closeClientSheet,
+  CONNECTED,
+  hook,
+  held,
+  openClient,
+  loaded,
+} from "./clients-support.ts";
 import {
   addSheet,
   advanceTo,
@@ -43,6 +51,7 @@ interface Row {
   trigger?: string;
   surface?: string;
   source?: string;
+  result?: string;
 }
 
 function hookCall(page: Page, name: string, ...args: unknown[]): Promise<unknown> {
@@ -242,6 +251,19 @@ for (const [label, device] of [
       expect(found.map(({ job, trigger }) => ({ job, trigger }))).toEqual([
         { job: JOB, trigger: "timer" },
       ]);
+      // 着いた確認ページは、箱の行と照合から判断のフォームを出す（ready）。
+      await expect
+        .poll(async () =>
+          (await rows(page)).some(
+            (row) =>
+              row.event === "confirmation-stage" && row.job === JOB && row.result === "ready",
+          ),
+        )
+        .toBe(true);
+      await expect(
+        page.getByRole("heading", { level: 1, name: "アプリがつなぐことを求めています" }),
+      ).toBeVisible();
+      await expect(page.getByRole("button", { name: "拒否" })).toBeEnabled();
       await noHints(page);
     });
 
@@ -361,25 +383,27 @@ test.describe("シートの上（iPhone の幅）", () => {
     await noHints(page);
   });
 
-  test("(b) S6b 権限の操作のガード中: 帯の出し入れでボタンが動かず、帯のリンクは確かめの窓を通る。拒めばそのまま、閉じ確定の後は直ちに見直す", async ({
+  test("(b) S6b 権限の操作のガード中: 帯の出し入れでボタンが動かず、押す途中の帯でも操作は一度。帯のリンクは確かめの窓を通り、拒めばそのまま。閉じ確定の後は直ちに見直す", async ({
     page,
   }) => {
     await start(page, "/clients", { clients: { shared: true } });
     await loaded(page);
     const sheet = await openClient(page, CONNECTED);
     await settled(page);
-    const targets = [
-      sheet.getByRole("button", { name: "すべての許可を取り消す" }),
-      sheet.getByRole("button", { name: "ブロックする" }),
-    ];
+    const revokeAll = sheet.getByRole("button", { name: "すべての許可を取り消す" });
+    const targets = [revokeAll, sheet.getByRole("button", { name: "ブロックする" })];
     await bandKeepsLayout(page, targets);
-    // 送信中（G-send）にする。
+    // 押す途中に帯が出ても、権限の操作（送信中＝G-send になる）が一度だけ始まる。
     await hook(page, "hold", "restrictClient");
-    await block(page, sheet);
+    await pressAcrossBand(page, revokeAll);
     await expect.poll(() => held(page)).toBe(1);
+    expect(await callsOf(page, "restrictClient")).toBe(1);
     const closing = sheet.getByRole("button", { name: "閉じる…" });
     const guarded = [closing, ...targets];
     const before = await layout(page, guarded);
+    await submit(page);
+    await expect(bandLink(page)).toHaveCount(0, { timeout: SURFACE_MS });
+    expect(await layout(page, guarded)).toEqual(before);
     await put(page);
     await expect(bandLink(page)).toBeVisible({ timeout: SURFACE_MS });
     expect(await layout(page, guarded)).toEqual(before);
@@ -390,9 +414,108 @@ test.describe("シートの上（iPhone の幅）", () => {
     await expect(window).toHaveCount(0);
     await expect(page).toHaveURL(/sheet=client/u);
     expect(await held(page)).toBe(1);
+    expect(await callsOf(page, "restrictClient")).toBe(1);
     await hook(page, "release");
+    // 閉じ確定で止めが外れ、見直し（照合）がすぐ走る。/clients は自動では移らず、タブのバナーを出す。
+    const probes = await outcomeRequests(page);
+    await closeClientSheet(page);
+    await expect.poll(() => outcomeRequests(page), { timeout: 1000 }).toBeGreaterThan(probes);
+    await expect(page.getByRole("link", { name: "承認待ち 1 件" })).toBeVisible();
+    await expect(page).toHaveURL(/\/clients$/u);
     await noHints(page);
   });
+});
+
+// 直し 1（t365 の 4）: 拡大文字・狭い幅でも、帯の文は欠けずに全文が読める。枠の高さは幅と文字の大きさだけで決まり
+// （最長の件数の文で確保）、帯の出し入れ・件数の更新でボタンは動かない。
+for (const [label, scale, width] of [
+  ["150%", "150%", 390],
+  ["200%", "200%", 390],
+  ["300%", "300%", 390],
+  ["幅 320", "100%", 320],
+] as const) {
+  test(`拡大文字・狭い幅（${label}）: 帯の全文が読め、帯の出し入れでボタンが動かない`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 844 });
+    await page.addInitScript((size) => {
+      document.addEventListener("DOMContentLoaded", () => {
+        document.documentElement.style.fontSize = size;
+      });
+    }, scale);
+    await start(page, "/", { connect: {} });
+    await page.getByRole("button", { name: "アプリをつなぐ", exact: true }).click();
+    const sheet = dialog(page, "アプリをつなぐ");
+    await settled(page);
+    const targets = [
+      sheet.getByRole("button", { name: "QR を読み取る" }),
+      sheet.getByRole("button", { name: "閉じる", exact: true }),
+    ];
+    const before = await layout(page, targets);
+    for (const job of [JOB, "f".repeat(64)]) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- one more waiting approval at a time
+      await put(page, job);
+    }
+    const link = page
+      .locator("dialog.sheet")
+      .getByRole("link", { name: /承認待ちが 2 件あります/u });
+    await expect(link).toBeVisible({ timeout: SURFACE_MS });
+    expect(await layout(page, targets)).toEqual(before);
+    // 文がリンクの箱にも枠にも収まる（省略・切り取りが無い）。
+    const fits = await page.locator("dialog.sheet .sheet-approvals").evaluate((slot) => {
+      const anchor = slot.querySelector("a");
+      if (anchor === null) return "no link";
+      const box = slot.getBoundingClientRect();
+      const text = anchor.getBoundingClientRect();
+      return {
+        width: anchor.scrollWidth <= anchor.clientWidth + 1,
+        height: slot.scrollHeight <= slot.clientHeight + 1,
+        inside: text.top >= box.top - 0.5 && text.bottom <= box.bottom + 0.5,
+      };
+    });
+    expect(fits).toEqual({ width: true, height: true, inside: true });
+    await expect(link).toHaveText(/承認待ちが 2 件あります/u);
+    await submit(page);
+    await mailbox(page, "f".repeat(64), "remove");
+    await expect(page.locator("dialog.sheet").getByRole("link")).toHaveCount(0, {
+      timeout: SURFACE_MS,
+    });
+    expect(await layout(page, targets)).toEqual(before);
+  });
+}
+
+// 直し 1（t365 の 1）: 自動の誘導はホームだけ。ほかのタブの画面は、合図が無くてもバナーだけ。
+for (const path of ["/settings", "/history"]) {
+  test(`${path}: 承認待ちが来ても自動では移らず、バナーを出す`, async ({ page }) => {
+    await page.setViewportSize(iPhone.viewport);
+    await start(page, path);
+    await put(page);
+    const banner = page.getByRole("link", { name: "承認待ち 1 件" });
+    await expect(banner).toBeVisible({ timeout: SURFACE_MS });
+    await page.waitForTimeout(6000);
+    await expect(page).toHaveURL(new RegExp(`${path}$`, "u"));
+    await noHints(page);
+  });
+}
+
+test("二つの窓のホーム: それぞれが一度だけ確認ページへ案内する（判断の一回性は確認ページと保存が守る）", async ({
+  context,
+  page,
+}) => {
+  await page.setViewportSize(iPhone.viewport);
+  const other = await context.newPage();
+  await start(page, "/");
+  await start(other, "/");
+  await put(page);
+  await expect(page).toHaveURL(confirmPage, { timeout: ROUTE_MS });
+  await expect(other).toHaveURL(confirmPage, { timeout: ROUTE_MS });
+  // 同じ文書の中では、同じジョブ・fence へ二度は誘導しない。
+  await other.evaluate(() => {
+    history.back();
+  });
+  await expect(other).toHaveURL(/\/$/u);
+  await other.waitForTimeout(4500);
+  await expect(other).toHaveURL(/\/$/u);
 });
 
 test.describe("背面と復帰（iPhone の幅）", () => {

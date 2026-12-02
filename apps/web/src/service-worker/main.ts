@@ -19,7 +19,7 @@ import {
   hasVisibleConfirmation,
 } from "../lib/worker/confirmation-window.ts";
 import { ConfirmationClickHints } from "../lib/worker/confirmation-click-hints.ts";
-import { approvalDelivery, dropDuringPush } from "../lib/worker/approval-delivery.ts";
+import { approvalDelivery, dropInsidePush } from "../lib/worker/approval-delivery.ts";
 import { PushHandler } from "../lib/worker/handler.ts";
 import {
   CLEANUP_NOTIFICATIONS,
@@ -167,11 +167,12 @@ export function start(): void {
     sharedChannel,
     deliveryDiagnostics,
   );
-  // 試験用のビルドだけ（R1d-2 本体の試し。`VITE_RIME_UI_HARNESS=1` と `VITE_RIME_PUSH_DELIVERY_DROP=1`）: push の処理の
-  // 中の承認の知らせを、iPhone で見えた形にする（受け手のいない BroadcastChannel と、配送先の窓 0）。ページ起点の
-  // tick・resume の配送はそのまま。製品のビルドには入らない（`check-ui-harness.mjs`）。
+  // 試験用のビルドだけ（R1d-2 本体の試し。`VITE_RIME_UI_HARNESS=1` と `VITE_RIME_PUSH_DELIVERY_DROP=1`）: push が
+  // 自分のジョブの処理で送る承認の知らせを、iPhone で見えた形にする（受け手のいない BroadcastChannel と、配送先の窓 0）。
+  // push の処理の信号に印を付けて見分けるので、同じジョブでもページ起点の resume・tick・判断の配送はそのまま。
+  // 製品のビルドには入らない（`check-ui-harness.mjs`）。
   const pushDelivery = RIME_PUSH_DELIVERY_DROP
-    ? dropDuringPush(
+    ? dropInsidePush(
         deliver,
         approvalDelivery(
           { matchAll: () => Promise.resolve([]) },
@@ -194,6 +195,7 @@ export function start(): void {
           syncClock: syncClock(self.location.origin, clock),
           open: openSharedSession(self.location.origin, clock, sharedStage),
           changed: pushDelivery?.changed ?? deliver,
+          ...(pushDelivery !== undefined && { pushSignal: pushDelivery.scope }),
           confirming: (account, job) =>
             hasVisibleConfirmation(self.clients, self.location.origin, account, job),
           report,
@@ -317,17 +319,13 @@ export function start(): void {
               .timeShared(message.type, () => shared.push(message, keepAlive, attempt))
               .catch(() => {})
           : handler.handle(data, keepAlive, attempt);
-      const followed =
-        message?.type === "job" || message?.type === "sync"
-          ? work.then(() => shared.tick(message.account_id))
-          : work;
       waitForShared(
         event,
         observed(
           event,
-          message?.type === "job" && pushDelivery !== undefined
-            ? pushDelivery.during(message.job_id, followed)
-            : followed,
+          message?.type === "job" || message?.type === "sync"
+            ? work.then(() => shared.tick(message.account_id))
+            : work,
         ),
         collectShared,
       );
