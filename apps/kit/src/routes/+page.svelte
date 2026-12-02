@@ -1,5 +1,5 @@
 <script lang="ts">
-  // oxlint-disable import/max-dependencies -- The page coordinates file verification and the recovery popup.
+  // oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function -- The F9 diagnosis joins the file check. The page coordinates file verification and the recovery popup.
   import { onDestroy } from "svelte";
   import {
     activateReplacementKit,
@@ -25,8 +25,32 @@
   import CreateKit, { freeAttempt, newAttempt, type KitAttempt } from "./CreateKit.svelte";
   import SaveKit, { readFile, MAX_KIT_BYTES } from "./SaveKit.svelte";
   import LostBrowser from "./LostBrowser.svelte";
+  import Repair from "./Repair.svelte";
+  import RepairPending from "./RepairPending.svelte";
+  import { RepairKit, repairTargetCount } from "../../../web/src/lib/account/repair-kit.ts";
+  import { RepairUnavailable } from "../../../web/src/lib/sync/repair-diagnosis.ts";
+  import {
+    REPAIR_KIT_TARGET,
+    REPAIR_READABLE,
+    REPAIR_SERIES,
+    REPAIR_STOPPED,
+    REPAIR_UNUSABLE,
+  } from "../../../web/src/lib/ui/repair-text.ts";
 
   let kit = $state.raw<RecoveryKit>();
+  let repair = $state.raw<RepairKit>();
+  let repairNotice = $state<string[]>([]);
+  /** 一覧の件数だけを照合でき、ログの読取りが 503（L129 の行）。 */
+  let pending = $state.raw<{ count: number }>();
+  /**
+   * 上の状態を、このページが初めて観測した時刻（端末の時計）。照合し直しても同じ状態（503 と件数）が続く間だけ保ち、
+   * 別の結果になったら捨てる（前の未確認の時刻を、通常の回や別の回へ持ち越さない）。
+   */
+  let unconfirmedSince = $state<number>();
+  /** 直前の照合までに観測していた上の時刻（照合し直しの間だけ）。 */
+  let previousSince: number | undefined;
+  /** 上の状態で、中止の導線と再確認のために保つキットのファイル（ページを閉じると消える）。 */
+  let pendingFile: Uint8Array | undefined;
   let logBasis = $state("");
   let capacity = $state.raw<BrowserSlotsFull>();
   let db: Connection | undefined;
@@ -55,35 +79,72 @@
     publishing: "新しい端末が権限ログを公開しています。",
   };
 
+  function forgetPending() {
+    pending = undefined;
+    pendingFile?.fill(0);
+    pendingFile = undefined;
+  }
+
   async function checkFile(event: Event & { currentTarget: HTMLInputElement }) {
     const input = event.currentTarget;
     const file = input.files?.[0];
     input.value = "";
     if (!file || busy) return;
+    // 別のファイルを選んだら、前のファイルで観測した時刻は使わない。
+    forgetPending();
+    unconfirmedSince = undefined;
+    await checkKit(() =>
+      file.size === 0 || file.size > MAX_KIT_BYTES ? Promise.resolve(null) : readFile(file),
+    );
+  }
+
+  /** L129 の再確認。同じファイルで照合し直す（初めて観測した時刻は保つ）。 */
+  function recheck() {
+    const file = pendingFile;
+    if (file === undefined || busy) return;
+    pendingFile = undefined;
+    pending = undefined;
+    void checkKit(() => Promise.resolve(file));
+  }
+
+  /** `read` が null なら、ファイルの大きさが範囲の外。 */
+  async function checkKit(read: () => Promise<Uint8Array | null>) {
+    previousSince = unconfirmedSince;
+    unconfirmedSince = undefined;
     kit?.free();
     kit = undefined;
+    repair?.free();
+    repair = undefined;
+    repairNotice = [];
     error = "";
     status = "端末一覧と権限ログを照合しています。";
     busy = true;
     try {
       if (window.location.origin !== kitOrigin || window.top !== window)
         throw new Error("kit_origin");
-      if (file.size === 0 || file.size > MAX_KIT_BYTES) {
+      const bytes = await read();
+      if (bytes === null) {
         error = "64 KB 以下の復旧キットファイルを選んでください。";
         status = "";
         return;
       }
       db ??= new Connection({ name: "rime-kit", onBlocked: onStorageBlocked });
-      const bytes = await readFile(file);
       try {
-        const opened = await RecoveryKit.open(
-          await loadKitWasm(),
-          db,
-          webOrigin,
-          bytes,
-          undefined,
-          parseLogBasis(logBasis),
-        );
+        const basis = parseLogBasis(logBasis);
+        let opened: RecoveryKit;
+        try {
+          opened = await RecoveryKit.open(
+            await loadKitWasm(),
+            db,
+            webOrigin,
+            bytes,
+            undefined,
+            basis,
+          );
+        } catch (cause) {
+          if (await diagnoseRepair(db, bytes, cause, basis)) return;
+          throw cause;
+        }
         if (disposed) opened.free();
         else {
           kit = opened;
@@ -97,6 +158,74 @@
       status = "";
     } finally {
       busy = false;
+    }
+  }
+
+  /**
+   * 通常の復旧で読めなかったときだけ、F9 の診断をする（docs/i6-log-repair.md の手順 1）。通信の途絶・版の不一致は
+   * 通常の表示に任せる。扱った場合は true。
+   */
+  async function diagnoseRepair(
+    storage: Connection,
+    bytes: Uint8Array,
+    cause: unknown,
+    basis: ReturnType<typeof parseLogBasis>,
+  ): Promise<boolean> {
+    if (cause instanceof ApiFailure && cause.code === "unavailable") {
+      // ログの読取りが 503（L138 で公開鎖を読める適格なキットの外、公開 intent の後、L129 の照合待ち・保留）。
+      // 一覧で照合できた回と件数だけを示す。
+      const count = await repairTargetCount(await loadKitWasm(), webOrigin, bytes).catch(() => {});
+      if (count === undefined) return false;
+      unconfirmedSince = previousSince ?? performance.now();
+      pendingFile?.fill(0);
+      pendingFile = bytes.slice();
+      pending = { count };
+      status = "";
+      return true;
+    }
+    if (cause instanceof ApiFailure) return false;
+    status = "権限ログが止まった位置を確かめています。";
+    try {
+      // 照合情報があれば、同じアカウントの同じ鎖の位置であることを確かめる（違えば unverifiedLogBasis）。
+      const result = await RepairKit.open(
+        await loadKitWasm(),
+        storage,
+        webOrigin,
+        bytes,
+        undefined,
+        undefined,
+        basis,
+      );
+      if (result.kind === "readable") {
+        // 停止した端末の位置（同じ鎖で確かめた）より先まで、このリリースの読み手で読めた（最新規則で X が正当）。
+        if (basis === undefined || result.head.seq <= basis.head.seq) return false;
+        repairNotice = [REPAIR_READABLE];
+        status = "";
+        return true;
+      }
+      if (disposed) result.kit.free();
+      else repair = result.kit;
+      status = "";
+      return true;
+    } catch (failure) {
+      status = "";
+      if (failure instanceof RepairUnavailable) {
+        repairNotice =
+          failure.reason === "rules"
+            ? [REPAIR_SERIES]
+            : failure.reason === "kit"
+              ? [REPAIR_UNUSABLE, REPAIR_KIT_TARGET]
+              : [REPAIR_UNUSABLE];
+        return true;
+      }
+      if (
+        failure instanceof ApiFailure &&
+        (failure.code === "network" || failure.code === "unavailable")
+      ) {
+        repairNotice = [REPAIR_STOPPED];
+        return true;
+      }
+      return false;
     }
   }
 
@@ -228,9 +357,33 @@
     replacement = undefined;
   }
 
+  /** L129 の中止の導線。保留中なら、適格なキットは公開鎖を読んで診断し、回を照会できる。 */
+  async function openPending(): Promise<RepairKit | undefined> {
+    const file = pendingFile;
+    if (file === undefined) throw new Error("kit_file");
+    db ??= new Connection({ name: "rime-kit", onBlocked: onStorageBlocked });
+    const bytes = file.slice();
+    try {
+      const result = await RepairKit.open(
+        await loadKitWasm(),
+        db,
+        webOrigin,
+        bytes,
+        undefined,
+        undefined,
+        parseLogBasis(logBasis),
+      );
+      return result.kind === "failed" ? result.kit : undefined;
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
   onDestroy(() => {
     disposed = true;
+    forgetPending();
     kit?.free();
+    repair?.free();
     channel?.close();
     if (!busy) clearReplacement();
     db?.close();
@@ -276,6 +429,24 @@
     <button type="button" disabled={!kit || busy || capacity !== undefined} onclick={start}>
       復旧を開始
     </button>
+    {#if repair}
+      <Repair kit={repair} />
+    {:else if pending && unconfirmedSince !== undefined}
+      <RepairPending
+        count={pending.count}
+        since={unconfirmedSince}
+        open={openPending}
+        onrecheck={recheck}
+        onrestart={(opened) => {
+          forgetPending();
+          if (disposed) opened.free();
+          else repair = opened;
+        }}
+      />
+    {/if}
+    {#each repairNotice as notice (notice)}
+      <p role="status" class="status">{notice}</p>
+    {/each}
     {#if capacity && kit}
       <LostBrowser
         {kit}
@@ -287,7 +458,7 @@
       />
     {/if}
   {/if}
-  {#if !ready && !creating}
+  {#if !ready && !creating && !repair && !pending}
     <h2>復旧キットを作る</h2>
     <p>
       Rime を使っているブラウザがあれば、最初のキットの作成や、すでにあるキットの更新ができます。

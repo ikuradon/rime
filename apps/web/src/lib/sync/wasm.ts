@@ -28,12 +28,49 @@ export interface Checkpoint {
   wraps: SyncKeyWrap[];
 }
 
+declare const repairObservation: unique symbol;
+
+/**
+ * 読み手が自分で観測した X（docs/i6-log-repair.md「X の失敗の契約」）。`observeRepair`（read.ts）だけが作る。
+ * WASM には `failed` だけが渡る（印は型の上だけ）。
+ */
+export interface RepairObservation {
+  readonly failed: Readonly<SyncHead>;
+  readonly [repairObservation]: true;
+}
+
+/** 自分のアンカーで検証した復旧版の H+1 の、署名済みの境界（P・X・H）。読むだけで、復旧の証拠にはならない。 */
+export interface PublishedRepairBoundary {
+  readonly previous: SyncHead;
+  readonly failed: SyncHead;
+  readonly head: SyncHead;
+}
+
+export type RepairEntry =
+  | { kind: "record"; record: SyncRecord }
+  | ({ kind: "checkpoint" } & Checkpoint);
+
 interface TrustAnchor extends Handle {
   readonly head: SyncHead;
   toBytes(): Uint8Array;
   extend(headers: SyncRecordHeader[], members?: string[]): TrustAnchor;
   follow(checkpoint: Checkpoint): TrustAnchor;
   open(key: DeviceKey, checkpoint: Checkpoint): OpenedCheckpoint;
+  /** R-c1: P のアンカーから、公開済みの復旧（X〜H と H+1）を読み手の観測で越える。状態は返さない。 */
+  followRepaired(
+    observation: RepairObservation,
+    entries: RepairEntry[],
+    checkpoint: Checkpoint,
+  ): TrustAnchor;
+  /** R-c2 直し 1: このアンカーの次の復旧版の checkpoint を follow と同じく検証し、署名済みの境界を返す（受理は変えない）。 */
+  repairBoundary(checkpoint: Checkpoint): PublishedRepairBoundary;
+  /** R-c1: 上に加えて、自分の封で H+1 の本文を開く。 */
+  openRepaired(
+    key: DeviceKey,
+    observation: RepairObservation,
+    entries: RepairEntry[],
+    checkpoint: Checkpoint,
+  ): OpenedCheckpoint;
 }
 
 interface Provisional extends Handle {
@@ -125,7 +162,7 @@ interface RepairEnrollment {
 
 export interface RepairRangeInput {
   boundary: RepairBoundary;
-  entries: ({ kind: "record"; record: SyncRecord } | ({ kind: "checkpoint" } & Checkpoint))[];
+  entries: RepairEntry[];
   registrations: RepairEnrollment[];
 }
 

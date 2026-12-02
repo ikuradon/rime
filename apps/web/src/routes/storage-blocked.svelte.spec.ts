@@ -36,7 +36,11 @@ vi.mock("../lib/account/recovery.ts", () => ({
   RecoveryBrowser: {
     async open(_wasm: unknown, db: DbSource) {
       await currentDevicePublicKey(db);
-      return { completeIfRevoked: () => Promise.resolve(true), free: () => {} };
+      return {
+        resumeRepair: () => Promise.resolve("none"),
+        completeIfRevoked: () => Promise.resolve(true),
+        free: () => {},
+      };
     },
   },
 }));

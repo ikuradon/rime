@@ -116,3 +116,21 @@ export async function restartPairingState(
   if (!kept) await clearPairingIdentity(db, api.origin, key.publicKey);
   return { status: "pairing", pin: kept };
 }
+
+/**
+ * F9 の N（RepairBrowser）が、保存の確定の競合の後に同じ回の再共有を受け直す準備。N は公開の確定まで端末一覧を
+ * 読めないので、確定済みの user は自分の確定の照会（storage_challenge が active を返す）と保存した持ち分で確かめる。
+ * 確定しなかった旧い登録の片付けは、再共有の送り手（K）が行う。user が確定していなければ識別を消す。
+ */
+export async function restartRepairPairing(
+  wasm: AccountWasm,
+  db: DbSource,
+  api: ApiClient,
+  key: DeviceKey,
+): Promise<PairingIdentity | undefined> {
+  const pin = await loadPairingIdentity(db, api.origin, key.publicKey);
+  const kept = pin && (await probeUser(new DurableRequests(db, api), pin)) ? pin : undefined;
+  if (kept) await verifyStoredUser(wasm, db, kept.user);
+  else await clearPairingIdentity(db, api.origin, key.publicKey);
+  return kept;
+}

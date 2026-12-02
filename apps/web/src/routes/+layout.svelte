@@ -33,6 +33,7 @@
   import { formatLogBasis } from "../lib/sync/log-basis.ts";
   import Unsupported from "../lib/ui/components/Unsupported.svelte";
   import Icon from "../lib/ui/components/Icon.svelte";
+  import RepairStatus from "../lib/ui/components/RepairStatus.svelte";
   import type { IconName } from "../lib/ui/icons.ts";
   import { unsupportedReason } from "../lib/platform/requirements.ts";
   import type { LayoutProps } from "./$types";
@@ -286,6 +287,9 @@
       </a>
     </header>
     <div class="body">
+      {#if app.phase === "ready" && app.list?.repair_target_count !== undefined && page.url.pathname !== "/devices"}
+        <RepairStatus count={app.list.repair_target_count} mode="banner" />
+      {/if}
       {#if app.phase === "ready" && app.permissionDiagnostic}
         {@const diagnostic = app.permissionDiagnostic}
         <section class="notice">

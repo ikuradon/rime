@@ -23,15 +23,11 @@ import { confirmUrl, parseConfirmQuery } from "./confirm-contract.ts";
 import type { Account } from "./account-flow.ts";
 
 type Hint = NonNullable<ReturnType<typeof sharedHint>>;
-const protectedRoutes = new Set([
-  "confirm",
-  "recover",
-  "join",
-  "devices",
-  "clients",
-  "diagnostics",
-  "connect",
-]);
+/**
+ * The automatic navigation to a confirmation is offered on home only (docs/r1d2-plan.md 2). Every other screen and
+ * every sheet shows the banner or the band, and the user opens the confirmation from there.
+ */
+const isHome = (pathname: string): boolean => pathname === "/";
 const visitKey = ({ job, fence }: SharedApprovalRow) => `${job}:${fence}`;
 type PageUrl = Pick<Location, "pathname" | "search">;
 
@@ -50,7 +46,12 @@ async function expectedWorker(): Promise<ServiceWorker | null> {
  * Wake the expected worker with `hint`. A run ID question (R1d-2) only rides on this message: when no worker is
  * expected, nothing is sent at all, and when the question cannot be attached or sent, the plain hint is still sent.
  */
-export async function wakeApproval(hint: Hint, question?: WorkerRunQuestion): Promise<void> {
+export async function wakeApproval(
+  hint: Hint,
+  question?: WorkerRunQuestion,
+  /** Checked again once the worker is known, right before sending (the page may have stopped meanwhile). */
+  still: () => boolean = () => true,
+): Promise<void> {
   let worker: ServiceWorker | null;
   try {
     worker = await expectedWorker();
@@ -61,6 +62,8 @@ export async function wakeApproval(hint: Hint, question?: WorkerRunQuestion): Pr
     question?.unsent();
     return;
   }
+  // Stopped meanwhile: nothing is sent, and the unsent question writes no row (it was never attached).
+  if (!still()) return;
   const attached = question?.attach(worker);
   try {
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the page's own worker
@@ -208,6 +211,8 @@ export interface SharedApprovalWatchOptions {
   mailbox?: Pick<SharedMailbox, "list" | "read">;
   /** Where the R1d-2 discovery rows go. Defaults to the account's diagnostics ring. */
   diagnostics?: Pick<WorkerDiagnostics, "local">;
+  /** The screen that may navigate on its own. Home (`/`); the sheet harness passes its own page. */
+  home?: (pathname: string) => boolean;
 }
 
 type CheckTrigger = NonNullable<DiagnosticFields["trigger"]>;
@@ -219,8 +224,29 @@ const runQueryTriggers: ReadonlySet<CheckTrigger> = new Set([
   "controllerchange",
 ]);
 
-/** Only a visible page with a verified account wakes the worker or offers a confirmation. */
-// oxlint-disable eslint/max-lines-per-function -- listeners, ordering and timer share the lifetime of this page
+/**
+ * R1d-2 (docs/r1d2-plan.md 1): while the page is in the foreground, the mailbox is read again on this period even
+ * when it is empty, so a ready approval saved by a push whose hints never reached the page is still found.
+ * A read only reads IndexedDB: it neither wakes the worker nor asks the server.
+ */
+export const APPROVAL_POLL_MS = 2000;
+/** Waits before the next periodic read after 1, 2 and 3 or more failed reads in a row; a success returns to 2 s. */
+export const APPROVAL_POLL_BACKOFF_MS = [5000, 10_000, 15_000] as const;
+
+/**
+ * Only a visible page with a verified account wakes the worker or offers a confirmation.
+ *
+ * Two clocks share one read at a time (a trigger that arrives during a read is folded into one follow-up):
+ * - the periodic read (`APPROVAL_POLL_MS`), and the read-only triggers `focus` and `resume`, list the mailbox and
+ *   update the banner. A job/fence found for the first time in this foreground interval is checked against its
+ *   outcome at once, like a hint from the worker (`signal`); an empty or unchanged read sends nothing.
+ * - the recovery check (start, visible, pageshow, controllerchange, the sheet release, and while an approval is
+ *   pending about every 5 s with a longer wait after a failure) also wakes the worker (`approval.tick`) and asks
+ *   for the outcome, as before R1d-2.
+ * Hidden, `pagehide` and `freeze` stop both clocks until the return, and a check that started before is not
+ * shown or followed and sets no clock. Only home navigates on its own (`home`).
+ */
+// oxlint-disable eslint/max-lines-per-function -- listeners, ordering and timers share the lifetime of this page
 export function watchSharedApprovals(
   account: Account,
   navigate: (url: string) => void,
@@ -229,25 +255,30 @@ export function watchSharedApprovals(
     held = () => false,
     mailbox = new SharedMailbox(account.rt.db),
     diagnostics = new WorkerDiagnostics(account.rt.db),
+    home = isHome,
   }: SharedApprovalWatchOptions = {},
 ) {
   const { accountId, key, api } = account;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   const visited = new Set<string>();
   const opening = new Set<string>();
   let running = false;
-  let next = false;
-  let nextTrigger: CheckTrigger | undefined;
+  let queued: { wake: boolean; probe: boolean; trigger: CheckTrigger } | undefined;
   let retry = 5000;
+  let readFailures = 0;
+  let shownBanner: string | undefined;
   // R1d-2: the ready job/fence pairs already found in this foreground interval. A hidden page ends the interval,
   // and a read that started in an earlier interval does not count as found.
   let interval = 0;
   const found = new Set<string>();
   let runQuery: { trigger: CheckTrigger; job?: string; fence?: number } | undefined;
-  const visible = () => !stopped && document.visibilityState === "visible";
-  const canNavigate = () =>
-    visible() && !held() && !protectedRoutes.has(location.pathname.split("/")[1] ?? "");
+  // Frozen or hidden by `pagehide` (the document may still report "visible"): no clock and no read until
+  // `resume`, `pageshow` or a visible `visibilitychange`.
+  let paused = false;
+  const visible = () => !stopped && !paused && document.visibilityState === "visible";
+  const canNavigate = () => visible() && !held() && home(location.pathname);
 
   function confirmationJob(url: PageUrl): string | undefined {
     if (url.pathname !== "/confirm") return undefined;
@@ -272,18 +303,57 @@ export function watchSharedApprovals(
     }
   }
 
-  // oxlint-disable-next-line eslint/complexity -- the R1d-2 rows share the read and its foreground checks
-  async function check(wake: boolean, trigger: CheckTrigger): Promise<void> {
+  function stopClocks(): void {
     clearTimeout(timer);
-    if (!visible()) return;
+    clearTimeout(pollTimer);
+    timer = undefined;
+    pollTimer = undefined;
+  }
+
+  function showBanner(ready: readonly SharedApprovalRow[]): void {
+    const first = ready[0];
+    const url = first === undefined ? undefined : confirmUrl(accountId, first.job, first.deadline);
+    // The same read again changes nothing on screen.
+    const shown = `${ready.length}:${url ?? ""}:${first?.fence ?? ""}`;
+    if (shown === shownBanner) return;
+    shownBanner = shown;
+    updateBanner(
+      ready.length,
+      url,
+      first === undefined ? undefined : { count: ready.length, job: first.job, fence: first.fence },
+    );
+  }
+
+  /**
+   * `wake`: send `approval.tick` first. `probe`: ask for the outcome (and offer the automatic navigation); a read
+   * without it still probes when it finds a new job/fence.
+   */
+  // oxlint-disable-next-line eslint/complexity, eslint/max-statements -- the read, its R1d-2 rows and both clocks share one turn
+  async function check(wake: boolean, trigger: CheckTrigger, probe = true): Promise<void> {
+    if (!visible()) {
+      stopClocks();
+      return;
+    }
     if (runQueryTriggers.has(trigger)) runQuery ??= { trigger };
     if (running) {
-      next = true;
-      nextTrigger ??= trigger;
+      // One follow-up read: it wakes and probes if any folded trigger asked for it, and is named after the
+      // first trigger that wakes (or the first one).
+      queued =
+        queued === undefined
+          ? { wake, probe, trigger }
+          : {
+              wake: queued.wake || wake,
+              probe: queued.probe || probe,
+              trigger: !queued.wake && wake ? trigger : queued.trigger,
+            };
       return;
     }
     running = true;
+    clearTimeout(pollTimer);
+    let probing = probe;
+    if (probing) clearTimeout(timer);
     let pending = false;
+    let read = false;
     const readInterval = interval;
     try {
       if (wake) {
@@ -293,96 +363,130 @@ export function watchSharedApprovals(
             ? undefined
             : workerRunQuestion(diagnostics, { ...runQuery, trigger });
         runQuery = undefined;
-        await wakeApproval({ type: "approval.tick", account: accountId }, question);
+        // The lookup of the worker can settle after the page was hidden, frozen or left: no tick then.
+        await wakeApproval(
+          { type: "approval.tick", account: accountId },
+          question,
+          () => visible() && readInterval === interval,
+        );
+        if (!visible() || readInterval !== interval) return;
       }
       const rows = await mailbox.list(accountId, key.publicKey, AbortSignal.timeout(2000));
+      read = true;
+      // A read from before a hidden interval is not shown or followed; the return reads again.
+      if (!visible() || readInterval !== interval) return;
       const ordered = rows.toSorted(
         (a, b) => a.deadline - b.deadline || a.job.localeCompare(b.job),
       );
       const active = ordered.filter((row) => row.deadline > api.now());
-      if (!visible()) return;
       const ready = active.filter((row) => row.phase === "ready");
-      if (readInterval === interval)
-        for (const row of ready) {
-          if (found.has(visitKey(row))) continue;
-          found.add(visitKey(row));
-          diagnostics.local("approval-found", {
-            job: row.job,
-            fence: row.fence,
-            trigger,
-            doc: pageDocument,
-          });
-          // Ask on the next wake (the pending recheck or a return) which SW global answers after this push.
-          runQuery ??= { trigger, job: row.job, fence: row.fence };
+      for (const row of ready) {
+        if (found.has(visitKey(row))) continue;
+        found.add(visitKey(row));
+        diagnostics.local("approval-found", {
+          job: row.job,
+          fence: row.fence,
+          trigger,
+          doc: pageDocument,
+        });
+        // Ask on the next wake (the pending recheck or a return) which SW global answers after this push.
+        runQuery ??= { trigger, job: row.job, fence: row.fence };
+        // A new job/fence is checked against its outcome now, as a hint from the worker would.
+        if (!probing) {
+          probing = true;
+          clearTimeout(timer);
         }
+      }
       const currentJob = confirmationJob(location);
       const viewed = ready.find((row) => row.job === currentJob);
       if (viewed !== undefined) visited.add(visitKey(viewed));
-      const first = ready[0];
-      updateBanner(
-        ready.length,
-        first === undefined ? undefined : confirmUrl(accountId, first.job, first.deadline),
-        first === undefined
-          ? undefined
-          : { count: ready.length, job: first.job, fence: first.fence },
-      );
+      showBanner(ready);
+      if (!probing) return;
       const candidate = canNavigate()
         ? ready.find((row) => !visited.has(visitKey(row)))
         : undefined;
-      const probe = candidate ?? first ?? active[0];
-      if (probe !== undefined) {
-        const observed = await approvalOutcome(account, probe.job);
-        const matches = currentForm(probe, observed, api.now());
+      const target = candidate ?? ready[0] ?? active[0];
+      if (target !== undefined) {
+        const observed = await approvalOutcome(account, target.job);
+        const matches = currentForm(target, observed, api.now());
         pending = matches || active.length > 1;
-        if (matches && candidate !== undefined && canNavigate()) {
+        if (matches && candidate !== undefined && canNavigate() && readInterval === interval) {
           // A newer projection or a submitted choice can arrive while the outcome is in flight.
-          const latest = await mailbox.read(probe, AbortSignal.timeout(2000));
+          const latest = await mailbox.read(target, AbortSignal.timeout(2000));
           if (
             canNavigate() &&
+            readInterval === interval &&
             latest?.phase === "ready" &&
-            latest.fence === probe.fence &&
-            latest.digest === probe.digest &&
-            !visited.has(visitKey(probe)) &&
-            !opening.has(probe.job)
+            latest.fence === target.fence &&
+            latest.digest === target.digest &&
+            // The deadline can pass while the last read waits.
+            api.now() < latest.deadline &&
+            !visited.has(visitKey(target)) &&
+            !opening.has(target.job)
           ) {
-            visited.add(visitKey(probe));
-            navigate(confirmUrl(accountId, probe.job, probe.deadline));
+            visited.add(visitKey(target));
+            navigate(confirmUrl(accountId, target.job, target.deadline));
           }
         }
       }
       retry = 5000;
     } catch {
-      retry = Math.min(retry + 5000, 15000);
-      pending = true;
+      if (probing) {
+        retry = Math.min(retry + 5000, 15000);
+        pending = true;
+      }
     } finally {
       running = false;
-      if (visible() && (next || pending)) {
-        const delay = next ? 0 : retry;
-        const following = next ? (nextTrigger ?? "timer") : "timer";
-        next = false;
-        nextTrigger = undefined;
-        timer = setTimeout(() => {
-          void check(true, following);
-        }, delay);
+      // A check that outlived its foreground interval (hidden, frozen, pagehide) hands on no clock, wait or
+      // failure count: the return starts its own check.
+      const settled = visible() && readInterval === interval;
+      if (settled) readFailures = read ? 0 : readFailures + 1;
+      if (settled) {
+        if (probing && pending)
+          timer = setTimeout(() => {
+            void check(true, "timer");
+          }, retry);
+        const wait =
+          readFailures === 0
+            ? APPROVAL_POLL_MS
+            : APPROVAL_POLL_BACKOFF_MS[Math.min(readFailures, APPROVAL_POLL_BACKOFF_MS.length) - 1];
+        pollTimer = setTimeout(() => {
+          void check(false, "timer", false);
+        }, wait);
       }
+      const following = queued;
+      queued = undefined;
+      if (following !== undefined) void check(following.wake, following.trigger, following.probe);
     }
   }
 
-  const onVisibility = () => {
-    if (document.visibilityState !== "visible") {
-      interval += 1;
-      found.clear();
-      runQuery = undefined;
-    }
-    void check(true, "visible");
-  };
-  const onPageShow = () => {
-    void check(true, "pageshow");
-  };
-  const onPageHide = () => {
+  const leaveForeground = (): void => {
     interval += 1;
     found.clear();
     runQuery = undefined;
+    queued = undefined;
+    stopClocks();
+  };
+  const pause = (): void => {
+    paused = true;
+    leaveForeground();
+  };
+  const onVisibility = () => {
+    if (document.visibilityState === "visible") paused = false;
+    else leaveForeground();
+    void check(true, "visible");
+  };
+  const onPageShow = () => {
+    paused = false;
+    void check(true, "pageshow");
+  };
+  // Focus and resume only read the mailbox: they add no worker wake and no outcome request of their own.
+  const onFocus = () => {
+    void check(false, "focus", false);
+  };
+  const onResume = () => {
+    paused = false;
+    void check(false, "resume", false);
   };
   const onControllerChange = () => {
     void check(true, "controllerchange");
@@ -391,8 +495,11 @@ export function watchSharedApprovals(
     void check(false, "signal");
   });
   document.addEventListener("visibilitychange", onVisibility);
+  document.addEventListener("freeze", pause);
+  document.addEventListener("resume", onResume);
   globalThis.addEventListener("pageshow", onPageShow);
-  globalThis.addEventListener("pagehide", onPageHide);
+  globalThis.addEventListener("pagehide", pause);
+  globalThis.addEventListener("focus", onFocus);
   navigator.serviceWorker?.addEventListener("controllerchange", onControllerChange);
   void recordConfirmation(location);
   diagnostics.local("approval-watch-started", {
@@ -402,10 +509,13 @@ export function watchSharedApprovals(
   void check(true, "start");
   function stop(): void {
     stopped = true;
-    clearTimeout(timer);
+    stopClocks();
     document.removeEventListener("visibilitychange", onVisibility);
+    document.removeEventListener("freeze", pause);
+    document.removeEventListener("resume", onResume);
     globalThis.removeEventListener("pageshow", onPageShow);
-    globalThis.removeEventListener("pagehide", onPageHide);
+    globalThis.removeEventListener("pagehide", pause);
+    globalThis.removeEventListener("focus", onFocus);
     navigator.serviceWorker?.removeEventListener("controllerchange", onControllerChange);
     stopChanges();
   }

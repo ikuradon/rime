@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable import/max-dependencies -- The page receives the 4.7 recovery, the replacement kit and the F9 repair.
   import { onMount } from "svelte";
   import { beforeNavigate, replaceState } from "$app/navigation";
   import { resolve } from "$app/paths";
@@ -19,6 +20,20 @@
     type RecoveryStep,
   } from "../../lib/account/recovery-flow.ts";
   import { Connection } from "../../lib/storage/index.ts";
+  import {
+    receiveRepair,
+    RepairRoundCancelled,
+    type RepairStep,
+  } from "../../lib/account/repair-flow.ts";
+  import { RepairUnconfirmed } from "../../lib/sync/repair-publish.ts";
+  import { ApiFailure } from "../../lib/api/index.ts";
+  import {
+    REPAIR_DONE,
+    REPAIR_OVERDUE,
+    REPAIR_OVERDUE_MS,
+    REPAIR_UNCONFIRMED,
+    repairCancelledByKit,
+  } from "../../lib/ui/repair-text.ts";
 
   let status = $state("");
   let error = $state("");
@@ -26,6 +41,17 @@
   let busy = $state(false);
   let needsKit = $state(false);
   let framed = $state(false);
+  let repairing = $state(false);
+  let repairDone = $state(false);
+  /** K から、同じ回を中止したと知らせを受けた（`retired` はこの試みの保存を片付けたか）。 */
+  let repairCancelled = $state.raw<{ retired: boolean }>();
+  /** 回の証拠はあるが、H+1 をまだ確かめられない（L73 の汎用の表示のまま）。 */
+  let repairPending = $state(false);
+  /** L129: 公開の結果を確かめられないまま保つ再送。端末自身が最初に観測した時刻から 30 分を測る。 */
+  let unconfirmed = $state.raw<{ retry: RepairUnconfirmed; since: number }>();
+  let overdue = $state(false);
+  let overdueTimer: ReturnType<typeof setTimeout> | undefined;
+  let held: { recipient: RecoveryBrowser; db: Connection } | undefined;
   let channel: RecoveryChannel | undefined;
   let disposed = false;
   const pageLifetime = new AbortController();
@@ -42,16 +68,122 @@
     publishing: "新しい世代の権限ログを公開しています。",
   };
 
+  const repairProgress: Record<RepairStep, string> = {
+    offering: "キットからの再共有を待っています。",
+    saving: "新しいブラウザに A と B の持ち分を保存しています。",
+    transferring: "キットから作り直した状態と委任を受け取っています。",
+    publishing: "範囲を確かめて、新しい世代の権限ログを公開しています。",
+  };
+
+  function holdUnconfirmed(retry: RepairUnconfirmed, recipient: RecoveryBrowser, db: Connection) {
+    held = { recipient, db };
+    const since = unconfirmed?.since ?? performance.now();
+    unconfirmed = { retry, since };
+    clearTimeout(overdueTimer);
+    const left = REPAIR_OVERDUE_MS - (performance.now() - since);
+    overdue = left <= 0;
+    if (!overdue)
+      overdueTimer = setTimeout(() => {
+        overdue = true;
+      }, left);
+  }
+
+  function releaseHeld() {
+    unconfirmed?.retry.release();
+    unconfirmed = undefined;
+    clearTimeout(overdueTimer);
+    held?.recipient.free();
+    held?.db.close();
+    held = undefined;
+  }
+
+  /** 同じ公開の本文だけを送り直す（新しい候補は作らない）。 */
+  async function confirmAgain() {
+    const pending = unconfirmed;
+    if (busy || pending === undefined) return;
+    busy = true;
+    error = "";
+    status = "復旧の最後の確定を確かめています。";
+    try {
+      await pending.retry.retry();
+      releaseHeld();
+      repairDone = true;
+      done = true;
+    } catch (cause) {
+      // 503・通信の途絶は確定を確かめられなかっただけ。同じ表示のまま、もう一度確かめられる。
+      if (!(
+        cause instanceof ApiFailure &&
+        (cause.code === "unavailable" || cause.code === "network")
+      ))
+        error = recoveryError(cause);
+    } finally {
+      status = "";
+      busy = false;
+    }
+  }
+
+  async function repair(peer: RecoveryChannel) {
+    if (disposed || peer.signal.aborted) return;
+    const db = new Connection({
+      onBlocked: () => {
+        status = storageBlockedMessage;
+      },
+    });
+    let recipient: RecoveryBrowser | undefined;
+    let keep = false;
+    try {
+      const wasm = await loadKitWasm();
+      if (disposed || peer.signal.aborted) return;
+      recipient = await RecoveryBrowser.open(
+        wasm,
+        db,
+        webOrigin,
+        true,
+        undefined,
+        AbortSignal.any([pageLifetime.signal, peer.signal]),
+      );
+      await receiveRepair(
+        peer,
+        recipient,
+        (step) => {
+          status = repairProgress[step];
+        },
+        navigator.storage,
+      );
+      repairDone = true;
+      done = true;
+    } catch (cause) {
+      if (cause instanceof RepairUnconfirmed && recipient !== undefined) {
+        keep = true;
+        holdUnconfirmed(cause, recipient, db);
+        return;
+      }
+      if (cause instanceof RepairRoundCancelled) {
+        repairCancelled = { retired: cause.retired };
+        return;
+      }
+      throw cause;
+    } finally {
+      if (!keep) {
+        recipient?.free();
+        db.close();
+      }
+    }
+  }
+
   async function run(peer?: RecoveryChannel, replacement = false) {
     if (busy || window.top !== window) return;
     busy = true;
     status = "復旧端末を確認しています。";
     error = "";
     needsKit = false;
+    repairPending = false;
     try {
       if (window.location.origin !== webOrigin) throw new Error("web_origin");
       if (peer) await acceptPopup(peer, detach);
-      await withRecoveryLock(navigator.locks, () => recover(peer, replacement));
+      await withRecoveryLock(navigator.locks, () =>
+        peer && repairing ? repair(peer) : recover(peer, replacement),
+      );
     } catch (cause) {
       if (!disposed) error = recoveryError(cause);
       peer?.reportFailure(cause);
@@ -63,6 +195,7 @@
     }
   }
 
+  // oxlint-disable-next-line eslint/max-lines-per-function -- the resume, the 4.7 receipt and the replacement share one browser lifetime
   async function recover(peer: RecoveryChannel | undefined, replacement: boolean) {
     if (disposed || peer?.signal.aborted) return;
     const db = new Connection({
@@ -85,6 +218,18 @@
           : AbortSignal.any([pageLifetime.signal, peer.signal]),
       );
       status = "復旧端末を確認しています。";
+      if (peer === undefined) {
+        const resumed = await recipient.resumeRepair();
+        if (resumed === "saved") {
+          repairDone = true;
+          done = true;
+          return;
+        }
+        if (resumed === "unpublished") {
+          repairPending = true;
+          return;
+        }
+      }
       done = await recipient.completeIfRevoked();
       needsKit = !peer && !done;
       if (peer && replacement && done) {
@@ -121,7 +266,12 @@
     }
     const fragment = window.location.hash.slice(1);
     const replacement = fragment.startsWith("replace-");
-    const nonce = replacement ? fragment.slice("replace-".length) : fragment;
+    repairing = fragment.startsWith("repair-");
+    const nonce = replacement
+      ? fragment.slice("replace-".length)
+      : repairing
+        ? fragment.slice("repair-".length)
+        : fragment;
     const opener: unknown = window.opener;
     if (opener && recoveryNonce(nonce)) {
       channel = new RecoveryChannel(window.opener as Window, kitOrigin, nonce);
@@ -131,6 +281,7 @@
     }
     return () => {
       disposed = true;
+      releaseHeld();
       pageLifetime.abort();
       channel?.send("failure", null);
       channel?.close();
@@ -158,6 +309,24 @@
     <p>
       <a href={resolve("/recover")} target="_blank" rel="noopener noreferrer">復旧ページを開く</a>
     </p>
+  {:else if repairPending && !busy && !done}
+    <p class="warning" role="status">{REPAIR_UNCONFIRMED}</p>
+    <div class="actions">
+      <button type="button" onclick={() => run()}>確認し直す</button>
+    </div>
+  {:else if unconfirmed && !done}
+    <p class="warning" role="status">{REPAIR_UNCONFIRMED}</p>
+    {#if overdue}
+      <p class="error" role="alert">{REPAIR_OVERDUE}</p>
+    {/if}
+    <div class="actions">
+      <button type="button" disabled={busy} onclick={() => void confirmAgain()}>確認し直す</button>
+    </div>
+  {:else if repairCancelled}
+    <p class="warning" role="status">{repairCancelledByKit(repairCancelled.retired)}</p>
+  {:else if done && repairDone}
+    <p class="success" role="status">{REPAIR_DONE}</p>
+    <p><a class="button" href={resolve("/devices")}>端末一覧を開く</a></p>
   {:else if done}
     <p class="success" role="status">このブラウザを復旧しました。</p>
     <p><a class="button" href={resolve("/")}>Rime を開く</a></p>

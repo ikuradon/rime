@@ -176,7 +176,10 @@ class DevicePermissionLog implements PermissionLog {
           ? error.code
           : result.reason,
       at: Date.now(),
-      ...(this.lastSaved === undefined ? {} : { verifiedHead: { ...this.lastSaved } }),
+      // 再登録の案内では、保存済みの head（復旧の範囲の内）を照合情報にしない（キットは範囲の内の head を拒否する）。
+      ...(this.lastSaved === undefined || result.reason === "reregister"
+        ? {}
+        : { verifiedHead: { ...this.lastSaved } }),
     };
   }
 

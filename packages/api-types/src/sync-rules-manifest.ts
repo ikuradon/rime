@@ -48,6 +48,28 @@ export const syncRulesManifest = String.raw`{
       "series": 1,
       "decision": "compatible",
       "basis": "R-a1 の検証依存を、使用するモジュールへの直接 import に絞った。記録・checkpoint・fold・ヘッダ・署名の判定は同じ。同系列の受理を Rust と Web/WASM が共有する sync-repair-vector で確認する。"
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "5600dde537b30ed361b0f3f41398e91fa72bd311a22370e4a72936affd1a9677",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "F9 R-c1 adds explicit reader methods for published repairs. Ordinary readers, plaintext acceptance, and repair publication retain their validation. Both repair readers verify the historical signed vector.",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "crates/rime-wasm/tests/check-api.mjs"
+      }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "5435ce305599142af423bc00345c08bfff9790e3e3c1c00aa365f665252ad100",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "F9 R-c2: readLatest が復旧版の H+1 を受け入れる。X で止まった読み手は、自分で作った X の観測（observeRepair だけが作る）と R-c1 の followRepaired／openRepaired で公開済みの復旧を越える。受け入れの広がりは復旧版の H+1 の公開部分に限り、X の失敗の分類（復号、版・型、タグ、状態遷移、checkpoint の本文）の受理、通常の記録・checkpoint・fold・ヘッダの判定は変えない（通常の follow／open は今のまま復旧版を拒否する）。直し 1 で、読み手用の読むだけの口 TrustAnchor::repair_boundary（core／WASM の repairBoundary）を足した。自分のアンカーで follow と同じく検証した復旧版の H+1 からだけ署名済みの P・X・H を返し、再登録の案内の対象の判定だけに使う（受理と復旧の証拠は変えない）。確かめた受理のベクトル: rime-core の compatible_marks_and_repair_grant_vector（現在の規則で再生成）と rereads_fixed_historical_repair_vector、crates/rime-wasm の check-api（現在と過去の診断 ID の repair を両方の口で再読）、Web の repair-vector と repair-reread の結合試験。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }

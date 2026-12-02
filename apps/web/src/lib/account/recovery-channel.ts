@@ -5,6 +5,7 @@ import {
   StaleRecoveryHead,
   type RecoveryCapsule,
 } from "../sync/recovery-capsule.ts";
+import { isRepairCapsule, type RepairCapsule } from "../sync/repair-capsule.ts";
 import type { RecoveryRecipient } from "./recovery-kit.ts";
 import { RecoveryInProgress } from "./recovery-lock.ts";
 
@@ -30,6 +31,22 @@ type Data = {
   "replacement-offered": null;
   "replacement-active": null;
   "replacement-published": null;
+  /** F9: K から N へ（期限の到来で候補を作り直すときは同じ回でもう一度）。 */
+  "repair-transfer": RepairCapsule;
+  /** F9: N の公開の結果。`conflict` なら K が作り直す。 */
+  "repair-result": { result: "published"; head: SyncHead } | { result: "conflict" };
+  /**
+   * F9: N の二用途の保存の結果。別のキットの期限の墓標で再共有の確定が版の競合になったら、確定しなかった用途を
+   * 同じ回でもう一度受けるための新しい招待（確定済みの user は `retainedUser`）を返す。
+   */
+  "repair-active": { result: "active" } | { result: "conflict"; recipient: RecoveryRecipient };
+  /**
+   * F9: K が `repair-active` の競合を受けて、同じ N に再共有し直した（`offered`）。上限を越えて同じ回では続けず、
+   * サーバが回の中止を受け付けた（N は回の終了で失効した）ときは `cancelled`。
+   */
+  "repair-offered": { result: "offered" } | { result: "cancelled" };
+  /** F9: `cancelled` を受けた N が、この試みの保存（鍵・識別・予約）を片付けた。 */
+  "repair-retired": null;
   failure: "stale-head" | "recovery-in-progress" | null;
 };
 
@@ -52,7 +69,31 @@ const waitTimes: Partial<Record<Kind, number>> = {
   // The user saves and reads back the file.
   "replacement-active": 15 * minute,
   "replacement-published": 5 * minute,
+  // N reads the public chain through H and verifies the range before publishing.
+  "repair-transfer": 5 * minute,
+  "repair-result": 10 * minute,
+  "repair-active": 5 * minute,
+  "repair-offered": 2 * minute,
+  "repair-retired": 30_000,
 };
+
+/** Kinds that one attempt can repeat (a rebuilt repair candidate or reshare in the same round). */
+const repeatable = new Set<Kind>([
+  "repair-transfer",
+  "repair-result",
+  "repair-active",
+  "repair-offered",
+]);
+
+function isHead(value: unknown): value is SyncHead {
+  return (
+    isRecord(value) &&
+    typeof value["seq"] === "number" &&
+    Number.isSafeInteger(value["seq"]) &&
+    value["seq"] >= 0 &&
+    recoveryNonce(value["hash"])
+  );
+}
 
 function recipient(value: unknown): value is RecoveryRecipient {
   return (
@@ -70,12 +111,7 @@ const validate = {
   offered: (value) => value === null,
   active: (value) => value === null,
   transfer: isRecoveryCapsule,
-  stored: (value) =>
-    isRecord(value) &&
-    typeof value["seq"] === "number" &&
-    Number.isSafeInteger(value["seq"]) &&
-    value["seq"] >= 0 &&
-    recoveryNonce(value["hash"]),
+  stored: isHead,
   retired: (value) => value === null,
   recovered: (value) => value === null,
   "replacement-request": (value) => value === null,
@@ -86,6 +122,17 @@ const validate = {
   "replacement-offered": (value) => value === null,
   "replacement-active": (value) => value === null,
   "replacement-published": (value) => value === null,
+  "repair-transfer": isRepairCapsule,
+  "repair-result": (value) =>
+    isRecord(value) &&
+    ((value["result"] === "published" && isHead(value["head"])) || value["result"] === "conflict"),
+  "repair-active": (value) =>
+    isRecord(value) &&
+    (value["result"] === "active" ||
+      (value["result"] === "conflict" && recipient(value["recipient"]))),
+  "repair-offered": (value) =>
+    isRecord(value) && (value["result"] === "offered" || value["result"] === "cancelled"),
+  "repair-retired": (value) => value === null,
   failure: (value) => value === null || value === "stale-head" || value === "recovery-in-progress",
 } satisfies Record<Kind, (value: unknown) => boolean>;
 
@@ -162,7 +209,7 @@ export class RecoveryChannel {
     this.signal.addEventListener("abort", abort, { once: true });
     this.waiter = (actual, value) => {
       if (actual === kind && validate[kind](value)) {
-        this.accepted.add(kind);
+        if (!repeatable.has(kind)) this.accepted.add(kind);
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- validated for this kind above
         outcome.resolve(value as Data[K]);
       }
