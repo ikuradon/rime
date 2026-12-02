@@ -117,7 +117,7 @@ export async function reconciledHistory(
   server: Server,
   owner: Account,
   change: () => Promise<void>,
-): Promise<string> {
+): Promise<{ jobId: string; candidate: HistoryCandidate }> {
   const wasm = await kitWasm();
   const grant = decision(owner.key.publicKey, opId(), {
     kind: "grant",
@@ -162,7 +162,7 @@ export async function reconciledHistory(
   await rotate(log, await rotationVersion(log, owner.key.publicKey));
   const snapshot = await snapshotOf(log);
   expect(snapshot.shared?.history.has(grant.jobId)).toBe(true);
-  return grant.jobId;
+  return { jobId: grant.jobId, candidate };
 }
 
 /** R-b の回を通す（K の診断・開始・失効・N への再共有・公開）。 */

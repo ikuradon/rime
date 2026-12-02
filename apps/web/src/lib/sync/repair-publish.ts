@@ -13,7 +13,7 @@ import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { readCheckpoint } from "./checkpoint.ts";
 import { carriedApprovalIndex } from "./state.ts";
 import type { PermissionLogOptions } from "./log.ts";
-import { firstLocalLog, readLatest, sameHead } from "./read.ts";
+import { carriedTagIndex, firstLocalLog, readLatest, sameHead } from "./read.ts";
 import type { RepairCapsule } from "./repair-capsule.ts";
 import { loadRepairEvidence, removeRepairEvidence, saveRepairEvidence } from "./repair-evidence.ts";
 import { rangeAfter, until, type RangeEntry } from "./repair-diagnosis.ts";
@@ -100,6 +100,8 @@ async function saveRepaired(
   const opened = verified.open(key, checkpoint, pinnedRound(round));
   try {
     const state = readCheckpoint(opened, checkpoint.info.base, signerKey);
+    // 通常の読取りと同じく、公開した持ち越しの印を本文と照合して索引にする（tag_taken の照合に使う）。
+    const index = carriedTagIndex(options, state, wrap, opened.carriedTags);
     const next = opened.anchor();
     try {
       const row: LocalLog = {
@@ -117,8 +119,7 @@ async function saveRepaired(
             {
               kind: "checkpoint",
               head: next.head,
-              requests: new Map(),
-              approvalRecords: new Map(),
+              ...index,
               parent: checkpoint.info.base,
             },
           ],

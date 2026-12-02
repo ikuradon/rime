@@ -22,7 +22,7 @@ import {
   emptyState,
   recordTags,
 } from "./state.ts";
-import type { LocalLog } from "./store.ts";
+import type { LocalLog, VerifiedEntry } from "./store.ts";
 import type {
   Checkpoint,
   OpenedCheckpoint,
@@ -382,6 +382,29 @@ async function checkpointPiece<T>(api: ApiClient, target: string): Promise<T> {
   }
 }
 
+/**
+ * 開いた checkpoint の本文から、持ち越しの印の索引を作り、署名済みの持ち越しの印と同じことを確かめる（通常の読取りと
+ * F9 の N の保存が共有する。`tag_taken` の照合はこの索引を使う）。
+ */
+export function carriedTagIndex(
+  { wasm, key, accountId }: Pick<Reader, "wasm" | "key" | "accountId">,
+  state: NonNullable<LocalLog["state"]>,
+  wrap: NonNullable<LocalLog["wrap"]>,
+  carriedTags: readonly string[],
+): Required<Pick<Extract<VerifiedEntry, { kind: "checkpoint" }>, "requests" | "approvalRecords">> {
+  const keys = wasm.openWrap(key, accountId, wrap);
+  try {
+    const requests = carriedIndex(keys, state.requests.values());
+    const approvalRecords = carriedApprovalIndex(keys, state);
+    invariant(
+      equalTags([...requests.keys(), ...approvalRecords.keys()].toSorted(), carriedTags.toSorted()),
+    );
+    return { requests, approvalRecords };
+  } finally {
+    keys.free();
+  }
+}
+
 function applyCheckpoint(
   { wasm, key, accountId, signerKey }: Reader,
   row: LocalLog,
@@ -390,27 +413,20 @@ function applyCheckpoint(
   opened: OpenedCheckpoint,
 ): void {
   const state = readCheckpoint(opened, info.base, signerKey);
-  const keys = wasm.openWrap(key, accountId, wrap);
+  const { requests, approvalRecords } = carriedTagIndex(
+    { wasm, key, accountId },
+    state,
+    wrap,
+    opened.carriedTags,
+  );
+  const next = opened.anchor();
   try {
-    const requests = carriedIndex(keys, state.requests.values());
-    const approvalRecords = carriedApprovalIndex(keys, state);
-    invariant(
-      equalTags(
-        [...requests.keys(), ...approvalRecords.keys()].toSorted(),
-        opened.carriedTags.toSorted(),
-      ),
-    );
-    const next = opened.anchor();
-    try {
-      row.head = next.head;
-      row.anchor = next.toBytes();
-    } finally {
-      next.free();
-    }
-    row.entries.set(header.seq, { kind: "checkpoint", head: row.head, requests, approvalRecords });
+    row.head = next.head;
+    row.anchor = next.toBytes();
   } finally {
-    keys.free();
+    next.free();
   }
+  row.entries.set(header.seq, { kind: "checkpoint", head: row.head, requests, approvalRecords });
   row.state = state;
   if (state.shared !== undefined) {
     row.plaintextVersion = Math.max(

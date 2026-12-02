@@ -1,4 +1,4 @@
-// oxlint-disable import/max-dependencies, eslint/max-lines-per-function, eslint/max-statements, vitest/no-conditional-in-test, typescript/no-unsafe-type-assertion, oxc/no-map-spread -- One real incident whose X is a checkpoint; narrowing results is a type guard.
+// oxlint-disable import/max-dependencies, eslint/max-lines-per-function, eslint/max-statements, vitest/no-conditional-in-test, vitest/no-conditional-expect, typescript/no-unsafe-type-assertion, oxc/no-map-spread -- One real incident whose X is a checkpoint; narrowing results is a type guard.
 // F9 R-c2 直し 1（t373 の高）: X が通常の checkpoint（署名・部品・封は正しく、自分の封で開いた本文が状態の検査で落ちる）
 // のときも、K は診断でき、T の外のブラウザと残るキットは公開済みの H+1 を越える。本文は確定の履歴と食い違うので、
 // 読取りは行を途中まで変えてから落ちる（P を変えていない複製から作ること、契約の 1 の回帰）。
@@ -7,6 +7,7 @@ import type { SyncRecords } from "@rime/api-types";
 import { ApiClient } from "../api/index.ts";
 import { loadPairingIdentity } from "../storage/index.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
+import { openPermissionLog } from "../sync/index.ts";
 import { readLatest, type RepairTrace } from "../sync/read.ts";
 import { emptySharedState } from "../sync/shared-state.ts";
 import { emptyState } from "../sync/state.ts";
@@ -59,7 +60,7 @@ test.skipIf(!available)(
       const client = clientKey.publicKey;
       clientKey.free();
       await connectClient(owner, client);
-      const jobId = await reconciledHistory(server, owner, async () => {
+      const { jobId, candidate } = await reconciledHistory(server, owner, async () => {
         remaining = await createKit(server, owner, "remaining.rime");
       });
       expect((await second.log.catchUp()).result).toBe("current");
@@ -81,6 +82,29 @@ test.skipIf(!available)(
       const kitDb = freshDb();
       const repaired = await runRepair(server, used, kitDb);
       dbs.push(repaired.n.db);
+      // 中 4: N の保存した H+1 も、公開した持ち越しの印の索引を持つ。確定の履歴の記録を N から送り直すと、
+      // H+1 を指す tag_taken と元の記録が返る（索引が無いと照合できず止まる）。
+      const nIdentity = await loadPairingIdentity(
+        repaired.n.db,
+        server.publicOrigin,
+        repaired.n.key.publicKey,
+      );
+      if (!nIdentity) throw new Error("no N identity");
+      const nLog = openPermissionLog({
+        wasm,
+        api: new ApiClient(server.publicOrigin, 2, repaired.n.key, server.forward),
+        db: repaired.n.db,
+        key: repaired.n.key,
+        accountId: nIdentity.accountId,
+        anchor: nIdentity.anchor,
+        signerKey: nIdentity.signer.groupKey,
+      });
+      const nSnapshot = await nLog.catchUp();
+      if (nSnapshot.result !== "current") throw new Error(`N catch-up: ${nSnapshot.result}`);
+      const resent = await nLog.appendApproval?.(nSnapshot.snapshot, candidate);
+      expect(resent).toMatchObject({ result: "tag_taken", seq: repaired.published.seq });
+      if (resent?.result === "tag_taken")
+        expect(resent.collision).toMatchObject({ kind: "checkpoint", records: [candidate] });
       repaired.n.key.free();
       expect(repaired.diagnosis.failed).toEqual(x);
       expect(repaired.diagnosis.previous.head).toEqual(previous.head);

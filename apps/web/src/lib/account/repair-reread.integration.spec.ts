@@ -133,7 +133,7 @@ beforeAll(async () => {
   await connectClient(owner, client);
   // P の状態に確定の履歴を持たせる（H+1 の持ち越しの印に入る）。履歴は世代の公開で照合される。
   let later: Uint8Array = new Uint8Array();
-  const jobId = await reconciledHistory(server, owner, async () => {
+  const { jobId } = await reconciledHistory(server, owner, async () => {
     later = await createKit(server, owner, "later.rime");
   });
   expect((await second.log.catchUp()).result).toBe("current");
