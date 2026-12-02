@@ -667,20 +667,15 @@ impl Database {
       ErrorCode::Forbidden,
     )?;
     let account = account(&self.main, &key)?;
-    let publication = match &request {
-      LogRepairControl::Cancel { round, .. } if round.account_id.to_bytes() == account => {
-        self.cancellable_repair_publication(account, round)?
-      }
-      _ => None,
-    };
-    if publication.is_none() {
+    let pending = self.repair_publish_pending(account)?;
+    if !pending {
       self.check_repair_scopes(account)?;
+      require(
+        self.current_repair_kit(account, key, now)?,
+        ErrorCode::Forbidden,
+      )?;
+      self.expire_log_repair(account, now)?;
     }
-    require(
-      self.current_repair_kit(account, key, now)?,
-      ErrorCode::Forbidden,
-    )?;
-    self.expire_log_repair(account, now)?;
     let (request_account, op_id) = match &request {
       LogRepairControl::Begin {
         account_id, op_id, ..
@@ -691,19 +686,18 @@ impl Database {
     };
     require(request_account.to_bytes() == account, ErrorCode::Forbidden)?;
     let op_id = op_id.to_bytes();
-    if let Some(reply) = previous(&self.main, key, op_id, op)? {
-      return Ok(reply);
-    }
-    require(
-      publication.is_some() || !self.repair_publish_pending(account)?,
-      ErrorCode::Unavailable,
-    )?;
     let session = Session {
       account,
       key,
       now,
       repair: None,
     };
+    if pending {
+      return self.held_repair_control(&session, request, op_id, op);
+    }
+    if let Some(reply) = previous(&self.main, key, op_id, op)? {
+      return Ok(reply);
+    }
     match request {
       LogRepairControl::Begin {
         repair_id,
@@ -746,13 +740,95 @@ impl Database {
         } else {
           let active = self.require_round(account, &round)?;
           self.check_cancel_kit(&session, &active)?;
-          self.close_repair(&active, now, Some((key, op_id, op.body_hash)), publication)?;
+          self.close_repair(&active, now, Some((key, op_id, op.body_hash)), None)?;
         }
         let reply = LogRepairReply::Cancelled {};
         remember(&self.main, key, op_id, op, &reply)?;
         Ok(reply)
       }
     }
+  }
+
+  fn held_repair(&self, account: Id) -> Result<(OccupiedRound, Id)> {
+    let active = self
+      .occupied_repair(account)?
+      .ok_or_else(|| rejection(ErrorCode::Unavailable))?;
+    let operation = self
+      .cancellable_repair_publication(account, &active.round)?
+      .ok_or_else(|| rejection(ErrorCode::Unavailable))?;
+    Ok((active, operation))
+  }
+
+  pub(super) fn check_held_repair_reader(&self, account: Id, key: Id, now: u64) -> Result<()> {
+    let (active, _) = self.held_repair(account)?;
+    require(
+      self.current_repair_kit(account, key, now)?,
+      ErrorCode::Unavailable,
+    )?;
+    self.check_cancel_kit(
+      &Session {
+        account,
+        key,
+        now,
+        repair: None,
+      },
+      &active,
+    )
+  }
+
+  fn held_repair_control(
+    &mut self,
+    session: &Session,
+    request: LogRepairControl,
+    op_id: Id,
+    op: &Operation,
+  ) -> Result<LogRepairReply> {
+    let Session {
+      account, key, now, ..
+    } = *session;
+    require(
+      matches!(
+        request,
+        LogRepairControl::Cancel { .. } | LogRepairControl::Begin { replace: None, .. }
+      ),
+      ErrorCode::Unavailable,
+    )?;
+    let (active, publication) = self.held_repair(account)?;
+    require(
+      self.current_repair_kit(account, key, now)?,
+      ErrorCode::Forbidden,
+    )?;
+    // A saved response belongs to the authenticated request, even across rounds.
+    if let Some(reply) = previous(&self.main, key, op_id, op)? {
+      return Ok(reply);
+    }
+    self.check_cancel_kit(session, &active)?;
+    let reply = match request {
+      LogRepairControl::Begin {
+        repair_id, range, ..
+      } => {
+        require(
+          repair_id.to_bytes() != active.id()
+            && range.rules_id == current_sync_rules().rules_id
+            && range.head == active.round.range.head,
+          ErrorCode::Conflict,
+        )?;
+        self.repair_discovery_reply(&active, now)?
+      }
+      LogRepairControl::Cancel { round, .. } => {
+        require(active.round == round, ErrorCode::Conflict)?;
+        self.close_repair(
+          &active,
+          now,
+          Some((key, op_id, op.body_hash)),
+          Some(publication),
+        )?;
+        LogRepairReply::Cancelled {}
+      }
+      LogRepairControl::Revoke { .. } => unreachable!(),
+    };
+    remember(&self.main, key, op_id, op, &reply)?;
+    Ok(reply)
   }
 
   pub(in crate::store) fn check_repair_scopes(&self, account: Id) -> Result<()> {
@@ -847,9 +923,7 @@ impl Database {
       if replace.is_none() {
         // An eligible kit can discover the pinned evidence through begin,
         // including the round to sign for an explicit cancellation.
-        require(self.repair_begin_confirmed(active)?, ErrorCode::Unavailable)?;
-        let (_, registrations) = repair_evidence(&self.main, &active.round)?;
-        let reply = self.begin_reply(active, registrations, now)?;
+        let reply = self.repair_discovery_reply(active, now)?;
         remember(&self.main, key, op_id, op, &reply)?;
         return Ok(reply);
       }
@@ -941,6 +1015,12 @@ impl Database {
       Ok(())
     })?;
     self.finish_begin(session, &active, registrations, op)
+  }
+
+  fn repair_discovery_reply(&self, active: &OccupiedRound, now: u64) -> Result<LogRepairReply> {
+    require(self.repair_begin_confirmed(active)?, ErrorCode::Unavailable)?;
+    let (_, registrations) = repair_evidence(&self.main, &active.round)?;
+    self.begin_reply(active, registrations, now)
   }
 
   fn begin_reply(

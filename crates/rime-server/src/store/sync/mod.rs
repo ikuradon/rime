@@ -67,11 +67,16 @@ impl Database {
         | SyncRequest::Wraps(..)
     );
     let (account, device) = self.sync_device(key, now)?;
-    let repair_read = device == Device::Enrolling
-      && matches!(
-        request,
-        SyncRequest::Records(..) | SyncRequest::ReadPart(..) | SyncRequest::ReadWraps(..)
-      );
+    let chain_read = matches!(
+      request,
+      SyncRequest::Records(..) | SyncRequest::ReadPart(..) | SyncRequest::ReadWraps(..)
+    );
+    if self.repair_publish_pending(account)? {
+      require(chain_read, ErrorCode::Unavailable)?;
+      self.check_held_repair_reader(account, key, now)?;
+      return self.read_repair_chain(account, &request);
+    }
+    let repair_read = device == Device::Enrolling && chain_read;
     match device {
       Device::Active | Device::RepairBrowser { pairs_ready: true } => {}
       Device::RevocationPending | Device::RepairBrowser { pairs_ready: false } if !active_only => {}
@@ -122,15 +127,30 @@ impl Database {
       SyncRequest::Publish(body, op) => json(self.publish_epoch(&session, body, &op, clock)?),
       SyncRequest::Part(epoch, body) => json(self.stage_part(&session, epoch, &body)?),
       SyncRequest::Wraps(epoch, body) => json(self.stage_wraps(&session, epoch, &body)?),
-      SyncRequest::Records(seq) => json(records_after(&self.main, account, seq)?),
+      SyncRequest::Records(..) | SyncRequest::ReadPart(..) | SyncRequest::ReadWraps(..) => {
+        self.read_repair_chain(account, &request)
+      }
+      SyncRequest::SelfKeys => json(SyncKeyWraps {
+        wraps: read_many(
+          &self.main,
+          "SELECT body FROM sync_wraps WHERE account_id = ?1 AND recipient = ?2 ORDER BY seq",
+          params![account, key],
+        )?,
+      }),
+    }
+  }
+
+  fn read_repair_chain(&self, account: Id, request: &SyncRequest) -> Result<serde_json::Value> {
+    match request {
+      SyncRequest::Records(seq) => json(records_after(&self.main, account, *seq)?),
       SyncRequest::ReadPart(seq, index) => json(fetch_part(
         &self.main,
         account,
-        checkpoint_seq(seq)?,
-        index,
+        checkpoint_seq(*seq)?,
+        *index,
       )?),
       SyncRequest::ReadWraps(seq) => {
-        let seq = checkpoint_seq(seq)?;
+        let seq = checkpoint_seq(*seq)?;
         require(
           self.main.query_row(
             "SELECT EXISTS (SELECT 1 FROM sync_epochs WHERE account_id = ?1 AND seq = ?2)",
@@ -143,13 +163,7 @@ impl Database {
           wraps: checkpoint_wraps(&self.main, account, seq)?,
         })
       }
-      SyncRequest::SelfKeys => json(SyncKeyWraps {
-        wraps: read_many(
-          &self.main,
-          "SELECT body FROM sync_wraps WHERE account_id = ?1 AND recipient = ?2 ORDER BY seq",
-          params![account, key],
-        )?,
-      }),
+      _ => Err(rejection(ErrorCode::Unavailable).into()),
     }
   }
 
@@ -158,10 +172,6 @@ impl Database {
     require(device != Device::Unknown, ErrorCode::Unauthorized)?;
     require(device != Device::Revoked, ErrorCode::Forbidden)?;
     let account = account(&self.main, &key)?;
-    require(
-      !self.repair_publish_pending(account)?,
-      ErrorCode::Unavailable,
-    )?;
     Ok((account, device))
   }
 

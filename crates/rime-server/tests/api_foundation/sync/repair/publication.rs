@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "publication/cancellation.rs"]
 mod cancellation;
+#[path = "publication/discovery.rs"]
+mod discovery;
 
 const INTERRUPT_MAIN: &str =
   "CREATE TRIGGER interrupt_publication BEFORE INSERT ON log_repair_publications
@@ -18,11 +20,18 @@ const INTERRUPT_COMMIT: &str = "CREATE TABLE commit_parent(id INTEGER PRIMARY KE
   END;";
 
 async fn staged(incident: &Incident) -> (LogRepairRound, DeviceKey, PublishEpoch) {
+  staged_round(incident, 1).await
+}
+
+async fn staged_round(
+  incident: &Incident,
+  generation: u64,
+) -> (LogRepairRound, DeviceKey, PublishEpoch) {
   let LogRepairReply::Begun { round, .. } = ok(
     &control(
       &incident.app,
       &incident.kit,
-      &begin(&incident.account, &incident.range, 1),
+      &begin(&incident.account, &incident.range, generation),
       NOW,
     )
     .await,
@@ -543,13 +552,7 @@ async fn committed_publication_stays_closed_until_restore_reconciles_it() {
       params![incident.account.to_bytes(), NOW],
     )
     .unwrap();
-  let cancel = LogRepairControl::Cancel { op_id: op(), round };
-  assert_eq!(
-    control(&incident.app, &incident.alternate, &cancel, NOW)
-      .await
-      .0,
-    StatusCode::SERVICE_UNAVAILABLE
-  );
+  discovery::assert_committed_repair_closed(&incident, round).await;
   local
     .execute(
       "UPDATE log_repair_holds SET state = 'releasing', stage = 'C'",
