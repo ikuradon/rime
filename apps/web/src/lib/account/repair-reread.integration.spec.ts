@@ -452,6 +452,8 @@ test.skipIf(!available)(
       const log = openPermissionLog(options);
       expect(await log.catchUp()).toEqual({ result: "unavailable", reason: "reregister" });
       expect(log.diagnostic?.()?.reason).toBe("reregister");
+      // 範囲の内の保存済みの head を照合情報として添えない（キットは範囲の内の requiredHead を拒否する）。
+      expect(log.diagnostic?.()?.verifiedHead).toBeUndefined();
       expect((await savedRow(second)).head).toEqual(x);
     } finally {
       expect(await store.save(row.head, previous)).toBe(true);
