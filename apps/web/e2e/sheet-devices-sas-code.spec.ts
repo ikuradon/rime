@@ -35,7 +35,15 @@ test.describe("iPhone width", () => {
     await expect(form.locator('[aria-hidden="true"] span')).toHaveCount(8);
     await form.screenshot({ path: info.outputPath("iphone-empty.png") });
 
-    await field.pressSequentially("0123456");
+    await field.pressSequentially("0123");
+    const fourth = form.locator(".group").first().locator("span").last();
+    const fifth = form.locator(".group").last().locator("span").first();
+    await expect(fifth).toHaveClass(/\bactive\b/u);
+    await field.press("ArrowLeft");
+    await expect(fourth).toHaveClass(/\bcaret-before\b/u);
+    await field.press("ArrowRight");
+    await expect(fifth).toHaveClass(/\bcaret-center\b/u);
+    await field.pressSequentially("456");
     await expect(submit).toBeDisabled();
     await field.pressSequentially("7");
     await expect(field).toHaveValue("01234567");
@@ -48,12 +56,13 @@ test.describe("iPhone width", () => {
     await expect(field).toHaveValue("0123456");
     await expect(submit).toBeDisabled();
     await expect(form.getByText("8 桁を入力しました")).toHaveCount(0);
-    await paste(page, "０９８７−６５４３");
+    await paste(page, "　０９８７−６５４３ ");
     await expect(field).toHaveValue("09876543");
     await expect(form.getByText("8 桁を入力しました")).toHaveAttribute("aria-live", "polite");
     expect(await field.evaluate((el: HTMLInputElement) => el.selectionStart)).toBe(8);
     await field.press("Shift+ArrowLeft");
     await paste(page, "⑦");
+    await expect(field).toHaveAttribute("aria-invalid", "true");
     await expect(form.getByText("数字だけを入力してください。")).toHaveAttribute(
       "aria-live",
       "polite",
@@ -66,6 +75,7 @@ test.describe("iPhone width", () => {
     await expect(field).toHaveValue("0987654");
     await paste(page, "00000000");
     await expect(field).toHaveValue("00000000");
+    await expect(field).toHaveAttribute("aria-invalid", "false");
     expect(await devicesLog(page)).toMatchObject({ sasCalls: 0 });
     await form.screenshot({ path: info.outputPath("iphone-filled.png") });
     await submit.click();
