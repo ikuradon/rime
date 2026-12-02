@@ -568,3 +568,70 @@ test.skipIf(!available)(
   },
   60_000,
 );
+
+// 直し 3（最小、ゲート t367）: ゲートの試し probe1・probe2 を回帰の試験にする。
+
+test.skipIf(!available)(
+  "fix 3: a request stored for a round cancelled by another kit (L138) is not reused by the next round",
+  async () => {
+    const world = await incident();
+    try {
+      const recorder = controlRecorder(world.server);
+      const kitA = await openKit(world, db(world), recorder.fetcher);
+      const kitB = await openKit(world, db(world));
+      try {
+        const first = await kitA.begin();
+        if (first.kind !== "own") throw new Error("expected own round");
+        await kitA.revoke();
+        // 別の保存を持つキット（L138 の中止の経路）が回を終える。A の保存した前の回の要求は残る（repair-kit.ts の sameStoredRound が守る）。
+        const seen = await kitB.begin();
+        expect(seen.round.repair_id).toBe(first.round.repair_id);
+        await kitB.cancel(seen.round);
+        const second = await kitA.begin();
+        if (second.kind !== "own") throw new Error("expected own round");
+        expect(second.round.repair_id).not.toBe(first.round.repair_id);
+        expect(second.storedRevoke).toBe(false);
+        await kitA.revoke();
+        const revokes = recorder.sent.filter((body) => body.action === "revoke");
+        const last = revokes.at(-1);
+        expect(last?.action === "revoke" && last.round.repair_id).toBe(second.round.repair_id);
+      } finally {
+        kitA.free();
+        kitB.free();
+      }
+    } finally {
+      await world.close();
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!available)(
+  "fix 3: a stored request replayed after another kit cancelled its round is not taken as this round's revocation",
+  async () => {
+    const world = await incident();
+    try {
+      let drops = 1;
+      const lost = controlRecorder(world.server, (body) => body.action === "revoke" && drops-- > 0);
+      const kitA = await openKit(world, db(world), lost.fetcher);
+      const kitB = await openKit(world, db(world));
+      try {
+        const first = await kitA.begin();
+        if (first.kind !== "own") throw new Error("expected own round");
+        await expect(kitA.revoke()).rejects.toThrow();
+        const seen = await kitB.begin();
+        expect(seen.round.repair_id).toBe(first.round.repair_id);
+        await kitB.cancel(seen.round);
+        lost.sent.length = 0;
+        // 画面は前の回のまま。再送の保存済みの応答だけで、終わった回の失効を確かめたとしない（失効の後の回の照会が守る）。
+        await expect(kitA.revoke()).rejects.toMatchObject({ code: "conflict" });
+      } finally {
+        kitA.free();
+        kitB.free();
+      }
+    } finally {
+      await world.close();
+    }
+  },
+  60_000,
+);
