@@ -581,6 +581,57 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
+  "R-c2 8 (contract 6): an X the current rules can read is never an observation",
+  async () => {
+    const { previous, beforeY, wasm, server, x, ordinary } = required();
+    // 正当な記録 Y を、Y の前の行に当てる: 現行の規則で読めるので観測にしない。
+    const yPage = await reader().api.request<SyncRecords>(
+      "GET",
+      `/v1/sync/records/after/${beforeY.head.seq}`,
+    );
+    const y = yPage.records[0];
+    if (y === undefined) throw new Error("no Y");
+    expect((await observeRepair(reader(), structuredClone(beforeY), y)).kind).toBe("readable");
+
+    // 敵対的なサーバ: 正当な checkpoint（範囲の中の通常の checkpoint）の部品を、一回目だけ壊して渡す。読取りは
+    // 通信以外の理由で落ちるが、取り直した二回は正しく、X だけの再生が通る。観測にせず、越えず、P の行を変えない。
+    const savedX = structuredClone(previous);
+    const page = await reader().api.request<SyncRecords>(
+      "GET",
+      `/v1/sync/records/after/${previous.head.seq}`,
+    );
+    const first = page.records[0];
+    if (first?.kind !== "record") throw new Error("no X record");
+    const anchor = wasm.TrustAnchor.fromBytes(savedX.anchor);
+    try {
+      const next = anchor.extend([first.record.header], savedX.members);
+      try {
+        savedX.head = next.head;
+        savedX.anchor = next.toBytes();
+      } finally {
+        next.free();
+      }
+    } finally {
+      anchor.free();
+    }
+    expect(savedX.head).toEqual(x);
+    const corrupted = rewriting(server, (path, body, count) => {
+      if (path !== `/v1/sync/checkpoints/${ordinary.seq}/parts/0` || count > 1) return body;
+      const part = body as { data: string };
+      const last = part.data.at(-2) === "A" ? "B" : "A";
+      return { ...part, data: `${part.data.slice(0, -2)}${last}${part.data.at(-1)}` };
+    });
+    const result = await readFrom(savedX, { fetcher: corrupted.fetcher });
+    expect(result.error).toBeDefined();
+    expect(result.error).not.toBeInstanceOf(ApiFailure);
+    expect(result.trace.stopped?.observed.kind).toBe("readable");
+    expect(result.trace.stopped?.previous).toEqual(savedX);
+    expect(result.trace.crossed).toEqual([]);
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
   "R-c2 1: the honest browser keeps P on a failed fetch or a save race, then saves H+1 and resumes",
   async () => {
     const { second, server, wasm, previous, published } = required();
