@@ -12,6 +12,7 @@ import {
   RepairActivationConflict,
   RepairRoundCancelled,
   receiveRepair,
+  repairLifetime,
   sendRepair,
   type RepairReceiver,
   type RepairSender,
@@ -131,4 +132,32 @@ test("an activation failure other than the version conflict is not retried", asy
   await expect(sent).rejects.toThrow("recovery_channel");
   expect(browser.restartRepair).not.toHaveBeenCalled();
   expect(kit.reoffer).not.toHaveBeenCalled();
+});
+
+// F9 R-b 追補 3（t386）: N の登録のリースは、公開を始めるまではキットの窓との通信に従って止まり、公開を始めた後と
+// 結果が不明なブラウザを保った後は、通信を閉じても止まらない（同じ公開の再送のため。L129）。
+test("N's lease follows the kit channel only until the publication starts or is held", () => {
+  const before = new AbortController();
+  const following = repairLifetime(before.signal);
+  for (const step of ["offering", "saving", "transferring"] as const)
+    expect(following.step(step)).toBe(step);
+  before.abort(new Error("closed"));
+  expect(following.signal.aborted).toBe(true);
+  expect(following.signal.reason).toEqual(new Error("closed"));
+
+  const publishing = new AbortController();
+  const published = repairLifetime(publishing.signal);
+  expect(published.step("publishing")).toBe("publishing");
+  publishing.abort();
+  expect(published.signal.aborted).toBe(false);
+
+  const holding = new AbortController();
+  const held = repairLifetime(holding.signal);
+  held.hold();
+  holding.abort();
+  expect(held.signal.aborted).toBe(false);
+
+  const closed = new AbortController();
+  closed.abort();
+  expect(repairLifetime(closed.signal).signal.aborted).toBe(true);
 });

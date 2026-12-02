@@ -635,3 +635,82 @@ test.skipIf(!available)(
   },
   60_000,
 );
+
+// F9 R-b 追補 3（t386）: 公開の結果が不明（503）の後の再送は、同じ回・同じ保存済みの候補で同じ公開の本文を送り直し、
+// 新しい候補を作らない（docs/i6-log-repair.md:663,724）。確定を照合したら H+1 を保存してから回の証拠を消す。
+for (const applied of [false, true]) {
+  test.skipIf(!available)(
+    `t386: after a 503 ${applied ? "for an applied publication" : "before the server"}, the resend repeats the same body and candidate and saves H+1`,
+    async () => {
+      const world = await incident();
+      const storage = db(world);
+      try {
+        const publications: Uint8Array[] = [];
+        const afterRefusal: string[] = [];
+        const fetcher: typeof fetch = async (input, init) => {
+          const path = new URL(requestUrl(input)).pathname;
+          if (init?.method === "POST" && publications.length > 0) afterRefusal.push(path);
+          if (
+            init?.method === "POST" &&
+            path === "/v1/sync/epochs" &&
+            init.body instanceof Uint8Array
+          ) {
+            // 送った後に API が本文を消すため、先に写す。
+            publications.push(new Uint8Array(init.body));
+            if (publications.length === 1) {
+              if (applied) await world.server.forward(input, init);
+              return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+            }
+          }
+          return world.server.forward(input, init);
+        };
+        const { kit, n, capsule } = await readyBrowser(world, fetcher, storage);
+        const key = n.key.publicKey;
+        try {
+          const error = await n.opened.publishRepair(capsule).catch((cause: unknown) => cause);
+          if (!(error instanceof RepairUnconfirmed))
+            throw new TypeError("expected an unconfirmed publication");
+          const [first] = publications;
+          if (first === undefined) throw new Error("no publication");
+          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the request body is our own JSON
+          const sent = JSON.parse(new TextDecoder().decode(first)) as { candidate: string };
+          const evidence = await loadRepairEvidence(storage, world.server.publicOrigin, key);
+          expect(evidence?.candidate).toBe(sent.candidate);
+          expect(evidence?.round).toEqual(capsule.round);
+
+          const head = await error.retry();
+          expect(head.seq).toBe(capsule.round.range.head.seq + 1);
+          // 再送は同じ公開の本文（同じ回・同じ保存済みの候補）だけで、部品・封の送り直しも新しい候補も無い。
+          expect(publications).toHaveLength(2);
+          expect(publications[1]).toEqual(first);
+          expect(afterRefusal).toEqual(["/v1/sync/epochs"]);
+          expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeUndefined();
+          const identity = await loadPairingIdentity(storage, world.server.publicOrigin, key);
+          if (!identity) throw new Error("no identity");
+          const log = openPermissionLog({
+            wasm: await kitWasm(),
+            api: v2(world.server, n.key),
+            db: storage,
+            key: n.key,
+            accountId: identity.accountId,
+            anchor: identity.anchor,
+            signerKey: identity.signer.groupKey,
+          });
+          expect((await log.catchUp()).result).toBe("current");
+          expect(
+            (await devices(v2(world.server, n.key))).devices.find((d) => d.device_key === key)
+              ?.state,
+          ).toBe("active");
+        } finally {
+          n.key.free();
+          await n.opened.release();
+          n.opened.free();
+          kit.free();
+        }
+      } finally {
+        await world.close();
+      }
+    },
+    60_000,
+  );
+}

@@ -22,6 +22,7 @@
   import { Connection } from "../../lib/storage/index.ts";
   import {
     receiveRepair,
+    repairLifetime,
     RepairRoundCancelled,
     type RepairStep,
   } from "../../lib/account/repair-flow.ts";
@@ -131,6 +132,7 @@
     });
     let recipient: RecoveryBrowser | undefined;
     let keep = false;
+    const lifetime = repairLifetime(peer.signal);
     try {
       const wasm = await loadKitWasm();
       if (disposed || peer.signal.aborted) return;
@@ -140,13 +142,13 @@
         webOrigin,
         true,
         undefined,
-        AbortSignal.any([pageLifetime.signal, peer.signal]),
+        AbortSignal.any([pageLifetime.signal, lifetime.signal]),
       );
       await receiveRepair(
         peer,
         recipient,
         (step) => {
-          status = repairProgress[step];
+          status = repairProgress[lifetime.step(step)];
         },
         navigator.storage,
       );
@@ -154,6 +156,7 @@
       done = true;
     } catch (cause) {
       if (cause instanceof RepairUnconfirmed && recipient !== undefined) {
+        lifetime.hold();
         keep = true;
         holdUnconfirmed(cause, recipient, db);
         return;

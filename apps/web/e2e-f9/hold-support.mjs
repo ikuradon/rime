@@ -60,8 +60,9 @@ export async function incident(world) {
     db.close();
     fixture.close();
   };
+  let account;
   try {
-    const account = await author.account();
+    account = await author.account();
     await stage("publish the membership with both kits", async () => {
       await expect
         .poll(
@@ -81,7 +82,7 @@ export async function incident(world) {
     close();
     throw error;
   }
-  return { first, second, db, fixture, close };
+  return { account, first, second, db, fixture, close };
 }
 
 /** 最初のキットが回を始め、同意の後に失効を確定する（N を開く前）。 */
@@ -104,19 +105,22 @@ export async function beginAndRevoke(world, file) {
 }
 
 /** N を開き、主 DB の取引の前で公開を中断する（段階 U）。N の窓を返す。 */
-export async function interruptPublication(used, fixture) {
-  let opened;
-  await stage("N's publication is interrupted before the main commit (stage U)", async () => {
-    fixture.interruptPublication();
+export function interruptPublication(used, fixture) {
+  fixture.interruptPublication();
+  return openUnconfirmed(used, fixture);
+}
+
+/** N を開き、公開の結果を確かめられない表示まで進める（公開の失敗の注入は呼び出し側）。N の窓を返す。 */
+export function openUnconfirmed(used, fixture) {
+  return stage("N cannot confirm the publication", async () => {
     const [popup] = await Promise.all([
       used.context().waitForEvent("page"),
       button(used, "新しいブラウザで続ける").click(),
     ]);
     await status(popup, "復旧の最後の確定を、まだ確認できていません。");
     expect(fixture.pending()).toBe(true);
-    opened = popup;
+    return popup;
   });
-  return opened;
 }
 
 /** 構造的な失敗の再試行で保留にし、回の固定の期限を過ぎても保留が続く状態にする（L129）。 */
