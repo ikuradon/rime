@@ -777,3 +777,91 @@ test("(t383-2 5) another kit's ordinary round is cancelled with the body the inq
   expect(await screen.findByText(REPAIR_ENDED)).toBeTruthy();
   expect(kit.cancel).toHaveBeenCalledExactlyOnceWith(requeried, expect.any(String));
 });
+
+/**
+ * t383-3 の順序: 期限の照会を始めた後に利用者が中止し、中止の POST の応答を待つ間に、先の照会が返る。
+ * その後に中止の応答を失う。
+ */
+async function raceDeadlineInquiry(inquiry: () => Promise<RepairFound>) {
+  vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+  const normal = roundUntil(NOW + 1800);
+  const same: RepairFound = { round: normal, targetCount: 2, outside: true, held: false };
+  let finishInquiry: ((value: Promise<RepairFound>) => void) | undefined;
+  let loseReply: ((cause: unknown) => void) | undefined;
+  let calls = 0;
+  let cancels = 0;
+  const { kit, clock, typed } = fakeKit({
+    begin: () => Promise.resolve(other(same)),
+    discover: () => {
+      calls += 1;
+      if (calls === 1)
+        return new Promise<RepairFound>((resolve) => {
+          finishInquiry = resolve;
+        });
+      return Promise.resolve(same);
+    },
+    cancel: () => {
+      cancels += 1;
+      if (cancels > 1) return Promise.resolve();
+      return new Promise<void>((_, reject) => {
+        loseReply = reject;
+      });
+    },
+  });
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await settle();
+  // 期限で照会を始める（応答はまだ）。
+  clock.now = normal.expires_at;
+  vi.advanceTimersByTime(1000);
+  await settle();
+  // 利用者が中止する。送る直前の照会は同じ回を返し、POST を送る（応答はまだ）。
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  await settle();
+  expect(kit.cancel).toHaveBeenCalledOnce();
+  // POST の応答を待つ間に、先の期限の照会が返る。
+  finishInquiry?.(inquiry());
+  await settle();
+  // 中止の応答を失う。
+  loseReply?.(new ApiFailure("network"));
+  await settle();
+  return { kit, normal };
+}
+
+test.each([
+  ["fails with conflict (no round)", () => Promise.reject(new ApiFailure("conflict", 409))],
+  ["fails without evidence", () => Promise.reject(new ApiFailure("unavailable", 503))],
+])(
+  "(t383-3) a deadline inquiry that %s while the cancel POST is pending does not hide the unknown cancellation",
+  async (_, inquiry) => {
+    const { kit, normal } = await raceDeadlineInquiry(inquiry);
+    expect(screen.getByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+    expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
+    expect(screen.queryByText(REPAIR_STOPPED)).toBeNull();
+    // 再送の案内から、同じ本文と op_id を送り直す。
+    await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+    await settle();
+    expect(screen.getByText(REPAIR_ENDED)).toBeTruthy();
+    expect(kit.cancel).toHaveBeenCalledTimes(2);
+    expect(kit.cancel.mock.calls[0]?.[0]).toEqual(normal);
+    expect(kit.cancel.mock.calls[1]).toEqual(kit.cancel.mock.calls[0]);
+  },
+);
+
+test("(t383-3) a deadline inquiry that returns a new round while the cancel POST is pending does not turn the resend into a first cancellation of that round", async () => {
+  const third = { ...roundUntil(NOW + 3600), repair_id: "0e".repeat(32), generation: 3 };
+  const { kit, normal } = await raceDeadlineInquiry(() =>
+    Promise.resolve({ round: third, targetCount: 5, outside: true, held: false }),
+  );
+  // 結果不明の中止（第 2 世代）を示したまま、新しい回（第 3 世代）に移らない。
+  expect(screen.getByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+  expect(screen.getByText(repairOccupied(2))).toBeTruthy();
+  expect(screen.queryByText(repairOccupied(5))).toBeNull();
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  await settle();
+  // 再送は、旧い第 2 世代の同じ本文と op_id。第 3 世代を初めて中止しない。
+  expect(kit.cancel).toHaveBeenCalledTimes(2);
+  expect(kit.cancel.mock.calls[1]).toEqual(kit.cancel.mock.calls[0]);
+  expect(kit.cancel.mock.calls[1]?.[0]).toEqual(normal);
+  expect(kit.cancel.mock.calls.some(([round]) => round.generation === 3)).toBe(false);
+});

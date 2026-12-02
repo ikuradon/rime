@@ -87,6 +87,8 @@
    * 新しく確認した回を起点にする。
    */
   let observed = $state<number>();
+  /** 中止を処理している（送る直前の照会と POST の間）。期限の照会の応答で画面を変えない。 */
+  let cancelling = false;
   /** 期限に達した通常の回を、同じ回の照会で確かめ直している（一度だけ）。 */
   let rechecking = false;
   /** 回の中止の後、前の新しいブラウザの窓が保存を片付けたと応えなかった。 */
@@ -260,17 +262,25 @@
   }
 
   /** 期限に達した通常の回を照会し直す。同じ回が保留で返れば保留の表示に、終わっていれば終了に、根拠が無ければ停止に。 */
+  /**
+   * 期限の照会の応答を画面に反映しない場合。中止の処理中（照会と POST の間）と結果が不明の間は、先に始めた照会が
+   * 返っても、再送の控え・示している回・画面を変えない（L73。同じ中止の再送で結果を確かめる）。
+   */
+  function stale(shown: LogRepairRound): boolean {
+    return cancelling || pendingCancel !== undefined || phase !== "other" || round !== shown;
+  }
+
   async function recheckOther() {
     const shown = round;
     try {
       if (shown === undefined) return;
       const found = await kit.discover();
       // 照会の間に中止を送って結果が分からなくなった、または表示が変わった。この応答で画面を上書きしない。
-      if (pendingCancel !== undefined || phase !== "other" || round !== shown) return;
+      if (stale(shown)) return;
       if (sameRepairRound(found.round, shown) && !found.held) return;
       showOther(found);
     } catch (cause) {
-      if (pendingCancel !== undefined || phase !== "other" || round !== shown) return;
+      if (stale(shown)) return;
       // 回が無い（世代 0 の照会に available）ことは、この回が終わったことの自分の要求への応答。
       if (cause instanceof ApiFailure && cause.code === "conflict") phase = "ended";
       else phase = "stopped";
@@ -290,22 +300,21 @@
   function cancel() {
     const shown = round;
     if (shown === undefined) return;
-    // 結果が分からない中止の再送は、それを送った回（ID と世代）を表示している間だけ。
-    const pending =
-      pendingCancel !== undefined && sameRepairRound(pendingCancel.round, shown)
-        ? pendingCancel
-        : undefined;
+    const pending = pendingCancel;
     const ownScreen = phase !== "other";
     const shownHeld = held;
     void run(async () => {
       status = "この復旧を中止しています。";
       refused = false;
+      cancelling = true;
       try {
         if (pending !== undefined) {
-          await sendCancel(pending);
+          // 再送の案内からは、結果が分からない中止（同じ本文と op_id）だけを送る。示している回が違えば
+          // （新しく別の回が示された）、何も送らずに控えを捨てる。その回の中止は改めて押されてから送る。
+          if (sameRepairRound(pending.round, shown)) await sendCancel(pending);
+          else pendingCancel = undefined;
           return;
         }
-        pendingCancel = undefined;
         let found: RepairFound;
         try {
           found = await kit.discover();
@@ -321,6 +330,7 @@
         }
         await sendCancel({ round: found.round, operation: opId(), found });
       } finally {
+        cancelling = false;
         status = "";
       }
     });
