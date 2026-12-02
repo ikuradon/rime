@@ -352,6 +352,21 @@ export class RecipientEnrollment {
     return { ...identity, persistent };
   }
 
+  /**
+   * F9 の N。公開の確定まで端末一覧も Push の登録も使えない（サーバは RepairBrowser として 503）ので、
+   * 二用途の保存だけを確かめ、登録の完了は公開の後に回す。識別は公開に使うので残す。
+   */
+  async finishRepairBrowser(storage?: PersistentStorage): Promise<PairingIdentity> {
+    if (this.qrWriter !== undefined || this.pin !== undefined)
+      throw new ApiFailure("invalid_request");
+    const identity = await this.prepare();
+    await this.confirmBrowser("user");
+    await this.confirmBrowser("signer");
+    await requestPersistentStorage(storage);
+    await this.lease?.end();
+    return identity;
+  }
+
   private async completeQr(writer: Writer, storage?: PersistentStorage): Promise<boolean> {
     const scope = this.qrScope();
     const candidate = await loadPairingIdentity(writer, scope.origin, scope.key);

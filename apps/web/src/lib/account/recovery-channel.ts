@@ -5,6 +5,7 @@ import {
   StaleRecoveryHead,
   type RecoveryCapsule,
 } from "../sync/recovery-capsule.ts";
+import { isRepairCapsule, type RepairCapsule } from "../sync/repair-capsule.ts";
 import type { RecoveryRecipient } from "./recovery-kit.ts";
 import { RecoveryInProgress } from "./recovery-lock.ts";
 
@@ -30,6 +31,10 @@ type Data = {
   "replacement-offered": null;
   "replacement-active": null;
   "replacement-published": null;
+  /** F9: K から N へ（期限の到来で候補を作り直すときは同じ回でもう一度）。 */
+  "repair-transfer": RepairCapsule;
+  /** F9: N の公開の結果。`conflict` なら K が作り直す。 */
+  "repair-result": { result: "published"; head: SyncHead } | { result: "conflict" };
   failure: "stale-head" | "recovery-in-progress" | null;
 };
 
@@ -52,7 +57,23 @@ const waitTimes: Partial<Record<Kind, number>> = {
   // The user saves and reads back the file.
   "replacement-active": 15 * minute,
   "replacement-published": 5 * minute,
+  // N reads the public chain through H and verifies the range before publishing.
+  "repair-transfer": 5 * minute,
+  "repair-result": 10 * minute,
 };
+
+/** Kinds that one attempt can repeat (a rebuilt repair candidate in the same round). */
+const repeatable = new Set<Kind>(["repair-transfer", "repair-result"]);
+
+function isHead(value: unknown): value is SyncHead {
+  return (
+    isRecord(value) &&
+    typeof value["seq"] === "number" &&
+    Number.isSafeInteger(value["seq"]) &&
+    value["seq"] >= 0 &&
+    recoveryNonce(value["hash"])
+  );
+}
 
 function recipient(value: unknown): value is RecoveryRecipient {
   return (
@@ -70,12 +91,7 @@ const validate = {
   offered: (value) => value === null,
   active: (value) => value === null,
   transfer: isRecoveryCapsule,
-  stored: (value) =>
-    isRecord(value) &&
-    typeof value["seq"] === "number" &&
-    Number.isSafeInteger(value["seq"]) &&
-    value["seq"] >= 0 &&
-    recoveryNonce(value["hash"]),
+  stored: isHead,
   retired: (value) => value === null,
   recovered: (value) => value === null,
   "replacement-request": (value) => value === null,
@@ -86,6 +102,10 @@ const validate = {
   "replacement-offered": (value) => value === null,
   "replacement-active": (value) => value === null,
   "replacement-published": (value) => value === null,
+  "repair-transfer": isRepairCapsule,
+  "repair-result": (value) =>
+    isRecord(value) &&
+    ((value["result"] === "published" && isHead(value["head"])) || value["result"] === "conflict"),
   failure: (value) => value === null || value === "stale-head" || value === "recovery-in-progress",
 } satisfies Record<Kind, (value: unknown) => boolean>;
 
@@ -162,7 +182,7 @@ export class RecoveryChannel {
     this.signal.addEventListener("abort", abort, { once: true });
     this.waiter = (actual, value) => {
       if (actual === kind && validate[kind](value)) {
-        this.accepted.add(kind);
+        if (!repeatable.has(kind)) this.accepted.add(kind);
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- validated for this kind above
         outcome.resolve(value as Data[K]);
       }

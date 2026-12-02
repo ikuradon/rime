@@ -332,12 +332,22 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
   const scoped = `rime-job:${account}:${job}`;
   const first = await dispatch(job);
   assert.ok(first.elapsed < 1500, `resolved approval push exceeded budget: ${first.elapsed} ms`);
+  // The fixture session takes its own `now() + 300` a moment after this script, so its deadline can
+  // fall on the next second. Accept only that one-second step and compare the rest exactly.
+  const shownDeadline = Number(
+    new URLSearchParams(String(first.calls[0]?.navigate ?? "").split("#")[1]).get("deadline"),
+  );
+  assert.ok(
+    shownDeadline === deadline || shownDeadline === deadline + 1,
+    JSON.stringify(first.calls),
+  );
   assert.deepEqual(first.calls, [
     {
       tag: scoped,
       silent: false,
       body: "aaaaaaaa…aaaaaa · 接続の承認が必要です",
-      navigate: origin + "/#approve&" + new URLSearchParams({ account, job, deadline }),
+      navigate:
+        origin + "/#approve&" + new URLSearchParams({ account, job, deadline: shownDeadline }),
     },
   ]);
   assert.equal(first.current.find(({ tag }) => tag === scoped)?.fence, 1, JSON.stringify(first));
@@ -389,8 +399,11 @@ async function checkPushApprovalNotices(evaluate, worker, gotoUrl, gotoExport) {
     },
   ];
   assert.deepEqual(repeat.calls, common);
+  // R1d-1 (#119) added the diagnostic `attempt` and `reason` to every issued notice (notification-cleanup.ts).
   assert.deepEqual(repeat.current.find(({ tag }) => tag === "rime-update")?.keys, [
+    "attempt",
     "instance",
+    "reason",
     "shownAt",
     "url",
   ]);

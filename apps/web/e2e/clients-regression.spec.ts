@@ -33,7 +33,6 @@ import {
   clientSheet,
   clientsLog,
   closeClientSheet,
-  confirmIn,
   confirmLogout,
   CONNECTED,
   ENDING,
@@ -636,19 +635,15 @@ test.describe("5.2.1 の 1 と 4.6 の M6・M9 の足し（UI-S6b）", () => {
     ).toBeVisible();
     await expect(clientSheet(page).getByText(/権限の記録に書かれていません/u)).toHaveCount(0);
     expect(await markCount(page)).toBe(0);
-    // 外した後も、一覧を読み直すまでは送らない（2.3 の 2）。読み直すと、新しい ID で切断できる。
-    await button(clientSheet(page), "切断").click();
-    await confirmIn(page, "このアプリを切断しますか？", "切断する");
-    await expect(
-      clientSheet(page).getByText(/表示している一覧が古いため、操作を始めませんでした/u),
-    ).toBeVisible();
-    expect((await clientsLog(page)).logoutIds).toEqual(["logout-1"]);
+    // 「確かめる」は一つ目の鍵で印と世代を読み、ログと一覧を読んでから、二つ目の鍵で同じ印と世代のままと確かめて
+    // 印を片付け、世代を発行する。その照合の中で読んだ一覧は、この世代に結び付く（docs/send-once.md §1.2 の 2・3、§3。
+    // L131 F6 の意図した差: 以前は、ここでもう一度「一覧を更新する」を求めた）。一覧を更新せずに、新しい ID で一回だけ
+    // 切断できる。
     await closeClientSheet(page);
-    await button(page, "一覧を更新する").click();
-    await idle(page);
     const done = await step(page, () => confirmLogout(page, CONNECTED), { ids: true });
     expect(done.logoutIds).toEqual(["logout-2"]);
     expect(done.texts).toContain("ログアウトしました。");
+    expect(done.texts.join("")).not.toMatch(/表示している一覧が古いため/u);
   });
 
   test("M6（S6 で減る）: 追記の応答が無い後は、一覧を更新しても、試みの状態が決まるまで同じ対象に送らない", async ({

@@ -8,7 +8,7 @@ import {
 } from "../ui/confirm-contract.ts";
 import { ApprovalHub, type Ending } from "./approvals.ts";
 import type { WorkerDeps, WorkerSession } from "./handler-types.ts";
-import { jobNotice, jobTag, updateNotice, type NoticeSpec } from "./notice.ts";
+import { jobNotice, jobTag, repairNotice, updateNotice, type NoticeSpec } from "./notice.ts";
 import { afterError, ending } from "./ending.ts";
 import { parsePushMessage, type OperationalPush } from "./payload.ts";
 import { Tenure } from "./tenure.ts";
@@ -323,7 +323,10 @@ export class PushHandler {
     keepAlive?: (cleanup: Promise<void>) => void,
   ): Promise<void> {
     const instance = crypto.randomUUID();
-    const notice = updateNotice();
+    const notice =
+      message.type === "devices_changed" && message.repair_target_count !== undefined
+        ? repairNotice(message.repair_target_count)
+        : updateNotice();
     const cleanup = this.deps.reserveUpdate?.(instance).catch((error: unknown) => {
       this.deps.report?.("notification", error);
     });

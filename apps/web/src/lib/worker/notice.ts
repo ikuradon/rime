@@ -1,5 +1,6 @@
 import { confirmUrl } from "../ui/confirm-contract.ts";
 import { confirmationFragment } from "../ui/confirm-fragment.ts";
+import { repairStarted } from "../ui/repair-text.ts";
 
 /**
  * ロック画面に出る通知の文言。一般の文言だけで、クライアント名・内容・権限・auth_url は出さない。
@@ -49,6 +50,21 @@ export function updateNotice(): NoticeSpec {
   return {
     title: NOTICE_TITLE,
     options: { body: NOTICE_UPDATE, tag: UPDATE_TAG, data: { url: "/" } },
+  };
+}
+
+/** F9 の開始通知の tag。一般の更新の通知と置き換え合わない。 */
+export const REPAIR_TAG = "rime-repair";
+
+/**
+ * F9 の開始通知（docs/i6-log-repair.md「L73 の画面」）。件数だけを出し、通知だけで失効済み・復旧済みとは言わない。
+ * 回の状態は端末一覧で照合する。
+ */
+export function repairNotice(count: number): NoticeSpec {
+  return {
+    title: NOTICE_TITLE,
+    // 開く先はホーム（どの画面にも回と件数の案内と、端末一覧への導線が出る）。
+    options: { body: repairStarted(count), tag: REPAIR_TAG, data: { url: "/" } },
   };
 }
 
