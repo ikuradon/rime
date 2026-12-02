@@ -39,6 +39,8 @@ const SAVE_UNKNOWN =
   "この端末の保存を確かめられないため、ページを閉じると続けられないことがあります。";
 const DIFFERS = "保存の状況は、操作ごとの通知のとおりです。";
 const MARK_PENDING = "前の操作の結果をまだ確かめられていません。";
+const MARK_CHECK_UNSAVED =
+  "前の操作の照合結果をこの端末に保存できませんでした。「確かめる」で、もう一度保存を試せます。";
 const RUNNING = "このアプリへの前の操作を、この画面でまだ送っています。終わるまで待ってください。";
 const STALE = /表示している一覧が古いため、操作を始めませんでした/u;
 
@@ -500,8 +502,11 @@ test.describe("2.3 の 2: 結果不明の印と「確かめる」", () => {
     await idle(page);
     await hook(page, "logState", "other");
     await hook(page, "failMarks", "remove");
-    await button(sheet, "確かめる").click();
+    // 押す前の印の文を観測してから押す。押した後は、印を外す書き込みの失敗が文を置き換えるまで待つ（置き換わる前の
+    // 文を拾うと、置き換わりと競合して揺れる。L141）。
     await expect(sheet.getByText(MARK_PENDING)).toBeVisible();
+    await button(sheet, "確かめる").click();
+    await expect(sheet.getByText(MARK_CHECK_UNSAVED)).toBeVisible();
     expect(await markCount(page)).toBe(1);
     await button(sheet, "すべての許可を取り消す").click();
     await idle(page);
