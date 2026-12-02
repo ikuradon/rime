@@ -16,6 +16,8 @@ import { freshFactory, tab } from "../storage/test-support.ts";
 import { MAX_REGISTRATION_MS } from "../storage/writer-source.ts";
 import { acquireRegistration, loadPairingIdentity, type Connection } from "../storage/index.ts";
 import { loadRepairEvidence, saveRepairEvidence } from "../sync/repair-evidence.ts";
+import * as evidenceStore from "../sync/repair-evidence.ts";
+import * as storageModule from "../storage/index.ts";
 import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { syncMembership } from "../ui/membership.ts";
 import { available, launchDeviceServer } from "./integration-support.ts";
@@ -792,3 +794,184 @@ test.skipIf(!available)(
   },
   60_000,
 );
+
+// 直し 1（t387 の高）: H+1 の保存の後の後片付けは「登録の完了 → 回の証拠の削除」の一つの順で行う。どの境目で期限が
+// 来ても（リースが止まっても）、証拠が消えて登録の予約だけが残ることはなく、開き直しの resumeRepair が同じ順で
+// 片付けを終える。再送の経路と、開き直しの経路の両方で、境目ごとに実時刻を期限の先へ進める。
+
+/** 実時刻を、保ったブラウザの登録の期限の先へ進める（Date だけを偽の時計にする）。 */
+function expireLease() {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + MAX_REGISTRATION_MS + 1000);
+}
+
+const boundaries = [
+  {
+    label: "after saving H+1 and before completing the registration",
+    settled: false,
+    spy: () => {
+      const original = storageModule.completeRegistration;
+      return vi
+        .spyOn(storageModule, "completeRegistration")
+        .mockImplementationOnce(async (...args) => {
+          expireLease();
+          return original(...args);
+        });
+    },
+  },
+  {
+    label: "after completing the registration and before removing the evidence",
+    settled: false,
+    spy: () => {
+      const original = evidenceStore.removeRepairEvidence;
+      return vi
+        .spyOn(evidenceStore, "removeRepairEvidence")
+        .mockImplementationOnce(async (...args) => {
+          expireLease();
+          return original(...args);
+        });
+    },
+  },
+  {
+    label: "after removing the evidence",
+    settled: true,
+    spy: () => {
+      const original = evidenceStore.removeRepairEvidence;
+      return vi
+        .spyOn(evidenceStore, "removeRepairEvidence")
+        .mockImplementationOnce(async (...args) => {
+          await original(...args);
+          expireLease();
+        });
+    },
+  },
+];
+
+/** 後片付けが終わった: 証拠も登録の予約も無く、H+1 を保存した記録が current で、N が active。 */
+async function expectSettled(world: Incident, storage: Connection, key: string) {
+  expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeUndefined();
+  expect(
+    await storageModule.loadRecipientReservation(storage, world.server.publicOrigin),
+  ).toBeNull();
+  const again = await newBrowser(world.server, storage, world.server.forward, false);
+  try {
+    const identity = await loadPairingIdentity(storage, world.server.publicOrigin, key);
+    if (!identity) throw new Error("no identity");
+    const log = openPermissionLog({
+      wasm: await kitWasm(),
+      api: v2(world.server, again.key),
+      db: storage,
+      key: again.key,
+      accountId: identity.accountId,
+      anchor: identity.anchor,
+      signerKey: identity.signer.groupKey,
+    });
+    expect((await log.catchUp()).result).toBe("current");
+    expect(
+      (await devices(v2(world.server, again.key))).devices.find((d) => d.device_key === key)?.state,
+    ).toBe("active");
+  } finally {
+    again.key.free();
+    await again.opened.release();
+    again.opened.free();
+  }
+}
+
+/** 公開は確定し、応答だけが 503。結果が不明なまま保った N と、POST の回数を返す。 */
+async function heldAfterLostReply(world: Incident, storage: Connection) {
+  let posts = 0;
+  const fetcher: typeof fetch = async (input, init) => {
+    const response = await world.server.forward(input, init);
+    if (init?.method === "POST" && requestUrl(input).endsWith("/v1/sync/epochs") && ++posts === 1)
+      return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+    return response;
+  };
+  const ready = await readyBrowser(world, fetcher, storage);
+  const error = await ready.n.opened.publishRepair(ready.capsule).catch((cause: unknown) => cause);
+  if (!(error instanceof RepairUnconfirmed))
+    throw new TypeError("expected an unconfirmed publication");
+  return { ...ready, error, posts: () => posts };
+}
+
+/** 開き直したブラウザ（新しいリース）で resumeRepair を行う。 */
+async function reopenAndResume(world: Incident, storage: Connection) {
+  const again = await newBrowser(world.server, storage, world.server.forward, false);
+  try {
+    return await again.opened.resumeRepair().catch((cause: unknown) => cause);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    again.key.free();
+    await again.opened.release();
+    again.opened.free();
+  }
+}
+
+for (const boundary of boundaries) {
+  test.skipIf(!available)(
+    `fix 1 high: a lease ending ${boundary.label} during the resend leaves a reopenable state`,
+    async () => {
+      const world = await incident();
+      const storage = db(world);
+      try {
+        const { kit, n, error, posts } = await heldAfterLostReply(world, storage);
+        const key = n.key.publicKey;
+        try {
+          boundary.spy();
+          const resent = await error.retry().catch((cause: unknown) => cause);
+          vi.useRealTimers();
+          vi.restoreAllMocks();
+          if (boundary.settled) expect(resent).toHaveProperty("seq");
+          else expect(resent).toMatchObject({ name: "AbortError" });
+          expect(posts()).toBe(2);
+        } finally {
+          vi.useRealTimers();
+          vi.restoreAllMocks();
+          error.release();
+          n.key.free();
+          await n.opened.release();
+          n.opened.free();
+          kit.free();
+        }
+        // 途中で止まった場合も、証拠が残り、開き直しで片付けを終える。
+        if (!boundary.settled)
+          expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeDefined();
+        expect(await reopenAndResume(world, storage)).toBe(boundary.settled ? "none" : "saved");
+        expect(posts()).toBe(2);
+        await expectSettled(world, storage, key);
+      } finally {
+        await world.close();
+      }
+    },
+    60_000,
+  );
+
+  test.skipIf(!available)(
+    `fix 1 high: a lease ending ${boundary.label} while reopening is finished by the next reopening`,
+    async () => {
+      const world = await incident();
+      const storage = db(world);
+      try {
+        const { kit, n, error } = await heldAfterLostReply(world, storage);
+        const key = n.key.publicKey;
+        error.release();
+        n.key.free();
+        await n.opened.release();
+        n.opened.free();
+        kit.free();
+        boundary.spy();
+        const first = await reopenAndResume(world, storage);
+        if (boundary.settled) expect(first).toBe("saved");
+        else {
+          expect(first).toMatchObject({ name: "AbortError" });
+          expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeDefined();
+          expect(await reopenAndResume(world, storage)).toBe("saved");
+        }
+        await expectSettled(world, storage, key);
+      } finally {
+        await world.close();
+      }
+    },
+    60_000,
+  );
+}

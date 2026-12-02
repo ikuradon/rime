@@ -109,9 +109,15 @@
     held = undefined;
     unconfirmed?.retry.release();
     if (current === undefined) return;
-    releasing = current.recipient.release().catch(() => {});
-    current.recipient.free();
-    current.db.close();
+    const { recipient, db } = current;
+    // 開き直しは、このリースの解放（所有の印と Web Lock）を待ってから新しいリースを取る。DB は解放の後に閉じる。
+    releasing = recipient
+      .release()
+      .catch(() => {})
+      .finally(() => {
+        db.close();
+      });
+    recipient.free();
   }
 
   function releaseHeld() {

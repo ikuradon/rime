@@ -25,6 +25,13 @@ import { invariant, u64 } from "./wire.ts";
 type Options = PermissionLogOptions & { wasm: LogRepairWasm };
 
 /**
+ * H+1 を保存した後、回の証拠を消す前に行う後片付け（N の登録の完了）。何度行っても同じ結果になる書込みにする。
+ * 証拠は最後に消す。途中で止まっても（期限・リースの終わり）証拠が残り、開き直しの `resumeRepair` が同じ順で
+ * 後片付けを終えてから証拠を消す（t387 の高）。
+ */
+export type RepairSettle = () => Promise<void>;
+
+/**
  * L129: 公開の要求の結果を確かめられない（503・通信の途絶）。同じ公開の本文の再送だけを許し、新しい候補は作らない。
  * `retry` は同じ本文を送り直し、確定を確かめたら新しい世代を保存する。使わなくなったら `release`。
  */
@@ -207,6 +214,7 @@ export async function publishRepair(
   options: Options,
   kitKey: string,
   capsule: RepairCapsule,
+  settle: RepairSettle,
 ): Promise<SyncHead> {
   const { wasm, api, key, accountId } = options;
   const { round } = capsule;
@@ -285,6 +293,7 @@ export async function publishRepair(
       const finish = async () => {
         const published = await post(api, publish);
         await saveRepaired(options, range, checkpoint, round);
+        await settle();
         await removeRepairEvidence(options.db, evidence.origin, evidence.device);
         return published;
       };
@@ -317,9 +326,14 @@ export type RepairResume = "none" | "saved" | "unpublished";
 
 /**
  * 保存した回の証拠から再開する（R-c 節の試験 14）。ログに同じ回・同じ候補の H+1 があれば、P まで読み直して
- * 範囲を検証し、H+1 を開いて保存してから証拠を消す。H+1 が無ければ証拠を残して `unpublished`（L73 の汎用の表示のまま）。
+ * 範囲を検証し、H+1 を開いて保存し、後片付け（`settle`）を終えてから証拠を消す。H+1 を保存済みでも後片付けから
+ * やり直す。H+1 が無ければ証拠を残して `unpublished`（L73 の汎用の表示のまま）。
  */
-export async function resumeRepair(options: Options, kitKey: string): Promise<RepairResume> {
+export async function resumeRepair(
+  options: Options,
+  kitKey: string,
+  settle: RepairSettle,
+): Promise<RepairResume> {
   const { wasm, api, db, key } = options;
   const evidence = await loadRepairEvidence(db, api.origin, key.publicKey);
   if (evidence === undefined) return "none";
@@ -344,6 +358,7 @@ export async function resumeRepair(options: Options, kitKey: string): Promise<Re
       range.free();
     }
   }
+  await settle();
   await removeRepairEvidence(db, api.origin, key.publicKey);
   return "saved";
 }

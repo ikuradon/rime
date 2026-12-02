@@ -1,4 +1,4 @@
-// oxlint-disable vitest/require-mock-type-parameters, max-classes-per-file, import/max-dependencies, eslint/max-lines -- The fake channel and browser keep only the calls the recovery page uses.
+// oxlint-disable vitest/require-mock-type-parameters, max-classes-per-file, import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function, vitest/no-conditional-in-test -- The fake channel and browser keep only the calls the recovery page uses.
 // F9 R-b 追補 3（t386）: N の公開の結果が不明（503）の後の「確認し直す」は、同じ公開の要求を送り直す
 // （docs/i6-log-repair.md:663,694–709,724、L129 の N の行）。最初の 503 の後にキットの窓との通信を閉じても、
 // 保持した登録のリースは終わらない。保留の間の再送は、そのリースの書き手と API で送る。
@@ -276,6 +276,7 @@ test("the kit closing after the publication started does not stop N's publicatio
 function reopened(...results: (() => Promise<string>)[]) {
   const browsers = results.map((result) => ({
     resumeRepair: vi.fn(result),
+    release: vi.fn(() => Promise.resolve()),
     free: vi.fn<() => void>(),
   }));
   for (const browser of browsers) mocks.open.mockResolvedValueOnce(browser);
@@ -375,4 +376,69 @@ test("a recheck that cannot yet find H+1 keeps the same guidance and can be repe
   expect(await screen.findByText(REPAIR_DONE)).toBeTruthy();
   expect(browser.free).toHaveBeenCalledOnce();
   db.close();
+});
+
+// 直し 1（t387 の中）: 開き直しの確認が終わってボタンが有効になった直後に押しても、自分の前のリースに拒まれない
+// （前のリースの解放を待ってから DB を閉じ、ボタンを有効にする）。
+test("pressing the recheck again as soon as it is enabled is not refused by its own previous lease", async () => {
+  const { db, leased } = browserWithLease();
+  mocks.receive.mockImplementation(() => {
+    throw new RepairUnconfirmed(() => Promise.reject(new Error("unused")), vi.fn<() => void>());
+  });
+  const first = Promise.withResolvers<string>();
+  const results = [() => first.promise, () => Promise.resolve("saved")];
+  const opened: unknown[] = [];
+  mocks.open.mockImplementation(
+    async (
+      _wasm: unknown,
+      _db: unknown,
+      origin: string,
+      _start: boolean,
+      _fetch: unknown,
+      signal: AbortSignal,
+    ) => {
+      const lease = await acquireRegistration(db, { kind: "recover", origin, signal }).catch(
+        (cause: unknown) => {
+          opened.push(cause);
+          throw cause;
+        },
+      );
+      opened.push("leased");
+      const result = results.shift() ?? (() => Promise.reject(new Error("unexpected recheck")));
+      return {
+        resumeRepair: result,
+        release: () => lease.end(),
+        free: () => {
+          void lease.end();
+        },
+      };
+    },
+  );
+  render(Page);
+  const lease = await leased;
+  await screen.findByRole("button", { name: "確認し直す" });
+  limitRegistration(lease.writer, 1);
+  const action = await screen.findByRole<HTMLButtonElement>("button", {
+    name: REPAIR_RECHECK_ACTION,
+  });
+  await fireEvent.click(action);
+  await vi.waitFor(() => {
+    expect(opened).toEqual(["leased"]);
+  });
+  // ボタンが有効になった瞬間に、もう一度押す。
+  const observer = new MutationObserver(() => {
+    if (action.disabled) return;
+    observer.disconnect();
+    action.click();
+  });
+  observer.observe(action, { attributes: true, attributeFilter: ["disabled"] });
+  try {
+    first.resolve("unpublished");
+    expect(await screen.findByText(REPAIR_DONE)).toBeTruthy();
+    expect(opened).toEqual(["leased", "leased"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+  } finally {
+    observer.disconnect();
+    db.close();
+  }
 });

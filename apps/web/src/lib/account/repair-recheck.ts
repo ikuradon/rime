@@ -19,6 +19,8 @@ export async function recheckRepair(signal: AbortSignal, onBlocked: () => void):
       return false;
     throw cause;
   } finally {
+    // 次の開き直しが自分の前のリースに拒まれないよう、リースの解放（所有の印と Web Lock）を待ってから閉じる（t387 の中）。
+    await recipient?.release().catch(() => {});
     recipient?.free();
     db.close();
   }
