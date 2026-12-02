@@ -71,7 +71,10 @@ export type RepairBegin =
       storedRevoke: boolean;
     }
   | {
-      /** 別のキットが回を占有している（開始通知の照会）。このキットが適格なら中止できる。 */
+      /**
+       * 別のキットが回を占有している（開始通知の照会）か、回が段階 U の保留にある（開始したキット自身の回を含む）。
+       * このキットが適格なら中止できる。
+       */
       kind: "other";
       round: LogRepairRound;
       targetCount: number;
@@ -95,6 +98,21 @@ export interface RepairFound {
    * false（期限の前の保留は区別できず、通常の占有として扱う）。
    */
   held: boolean;
+}
+
+/**
+ * 中止の応答を確かめられない失敗か。拒否と見なすのは、サーバが誤りの本文つきの 4xx で明示に拒否した場合だけ
+ * （L73 の「キットの中止の結果が不明」の行）。それ以外（通信の途絶、5xx、読めない・形の違う応答、状態と本文の
+ * 合わない応答）は結果不明として、同じ要求の再送で確かめる。
+ */
+export function cancelOutcomeUnknown(cause: unknown): boolean {
+  return !(
+    cause instanceof ApiFailure &&
+    cause.status !== undefined &&
+    cause.status >= 400 &&
+    cause.status < 500 &&
+    cause.code !== "invalid_response"
+  );
 }
 
 /** 同じ回（ID と世代）か。 */
@@ -150,6 +168,14 @@ async function closeOffers(
 function ignoreClosed(error: unknown): void {
   if (!(error instanceof ApiFailure && ["enrollment_closed", "not_found"].includes(error.code)))
     throw error;
+}
+
+/**
+ * 照会の前に同じサーバから受け取った時刻が、照会が返した回の固定の期限に達している（`RepairFound.held` の根拠）。
+ * 開始したキット自身の回にも同じ根拠を使う。
+ */
+function isHeld(begun: Begun, serverTime: number): boolean {
+  return serverTime >= begun.round.expires_at;
 }
 
 function sameRound(a: LogRepairRound | undefined, b: LogRepairRound): boolean {
@@ -265,7 +291,10 @@ export class RepairKit {
       (replace?.generation ?? 0) + 1,
       replace,
     );
-    if (begun.kit !== this.key) return { kind: "other", ...this.found(begun, serverTime) };
+    // 開始したキット自身の回でも、段階 U の保留なら（別のキットと同じ根拠: 送る前の server_time とその後の照会）、
+    // 同意の画面に戻さず保留の表示と中止の導線に進める（L129-2。開始した K も中止できる）。
+    if (begun.kit !== this.key || isHeld(begun, serverTime))
+      return { kind: "other", ...this.found(begun, serverTime) };
     if (!sameRound(this.begun?.round, begun.round)) {
       // 回が変われば、前の回の失効・N・期限の照合を使わない。
       this.revoked = undefined;
@@ -315,7 +344,7 @@ export class RepairKit {
     const range = this.range(begun);
     try {
       const outside = !range.authors.includes(this.key) && !range.descendants.includes(this.key);
-      const held = serverTime >= begun.round.expires_at;
+      const held = isHeld(begun, serverTime);
       return { round: begun.round, targetCount: begun.repair_target_count, outside, held };
     } finally {
       range.free();
@@ -453,8 +482,9 @@ export class RepairKit {
     await this.cancel(begun.round);
   }
 
-  async cancel(round: LogRepairRound): Promise<void> {
-    await new RepairControl(this.client).cancel(round);
+  /** `operation` を渡すと、その op_id で送る（結果が分からなかった同じ中止の再送）。 */
+  async cancel(round: LogRepairRound, operation?: string): Promise<void> {
+    await new RepairControl(this.client).cancel(round, operation);
     await this.forgetRevoke(round).catch(() => {});
   }
 

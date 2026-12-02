@@ -6,9 +6,11 @@
   import { RecoveryChannel } from "../../../web/src/lib/account/recovery-channel.ts";
   import { recoveryError, webOrigin } from "../../../web/src/lib/account/recovery-runtime.ts";
   import {
+    cancelOutcomeUnknown,
     pendingKitRevocation,
     sameRepairRound,
     type RepairBegin,
+    type RepairFound,
     type RepairKit,
     type RepairTarget,
   } from "../../../web/src/lib/account/repair-kit.ts";
@@ -21,6 +23,7 @@
   import {
     REPAIR_BROWSER_NOT_RETIRED,
     REPAIR_CANCEL_REFUSED,
+    REPAIR_CANCEL_UNKNOWN,
     REPAIR_CANCELLED,
     REPAIR_CANCELLED_RESTART,
     REPAIR_CONFIRM_FINAL,
@@ -75,8 +78,8 @@
   let unknownRevoke = $state(false);
   let kitIsTarget = $state(false);
   /**
-   * 照会した別のキットの回が、照会の応答の時点で段階 U の保留にあった（期限の後もサーバが示した。
-   * `RepairFound.held`）。端末の時計だけでは切り替えない。
+   * 照会した回（別のキットの回、または開き直した開始したキット自身の回）が、照会の応答の時点で段階 U の保留に
+   * あった（期限の後もサーバが示した。`RepairFound.held`）。端末の時計だけでは切り替えない。
    */
   let held = $state(false);
   /**
@@ -84,6 +87,8 @@
    * 新しく確認した回を起点にする。
    */
   let observed = $state<number>();
+  /** 中止を処理している（送る直前の照会と POST の間）。期限の照会の応答で画面を変えない。 */
+  let cancelling = false;
   /** 期限に達した通常の回を、同じ回の照会で確かめ直している（一度だけ）。 */
   let rechecking = false;
   /** 回の中止の後、前の新しいブラウザの窓が保存を片付けたと応えなかった。 */
@@ -91,6 +96,12 @@
   let clock = $state(performance.now());
   /** 中止が拒否された（L129 の行。理由は推測で示さない）。 */
   let refused = $state(false);
+  /**
+   * 送ったが応答を確かめられなかった中止（同じ本文と op_id で送り直す）。照会で確かめた回（`found`）があれば、
+   * その回の保留の有無で受付と終了を分ける。
+   */
+  type PendingCancel = { round: LogRepairRound; operation: string; found?: RepairFound };
+  let pendingCancel = $state.raw<PendingCancel>();
   /** 中止の応答の後、このキットで新しい回を始められると照合できた。 */
   let restartable = $state(false);
   let now = $state(0);
@@ -129,8 +140,16 @@
     timer = setInterval(() => {
       now = kit.now();
       clock = performance.now();
-      // 照会した通常の回が期限に達した。表示は端末の時計で切り替えず、同じ回をサーバに照会し直す。
-      if (phase === "other" && !held && remaining === 0 && !busy && !rechecking) {
+      // 照会した通常の回が期限に達した。表示は端末の時計で切り替えず、同じ回をサーバに照会し直す。結果が分からない
+      // 中止がある間は照会し直さない（同じ中止の再送で結果を確かめる。L73）。
+      if (
+        phase === "other" &&
+        !held &&
+        remaining === 0 &&
+        !busy &&
+        !rechecking &&
+        pendingCancel === undefined
+      ) {
         rechecking = true;
         void recheckOther();
       }
@@ -180,6 +199,8 @@
       status = "現行の規則で範囲を確かめ、復旧の回を始めています。";
       try {
         const begun = await kit.begin(replace);
+        // 新しく示す回への中止は、新しい本文と op_id で送る（前の回の再送にしない）。
+        pendingCancel = undefined;
         if (begun.kind === "other") {
           showOther(begun);
           return;
@@ -222,10 +243,15 @@
     });
   }
 
-  /** 照会した別のキットの回を表示する。保留を初めて観測した時刻から 30 分を測る。 */
+  /**
+   * 照会した別のキットの回、または段階 U の保留にある回（開始したキット自身の回を含む）を表示する。保留を初めて
+   * 観測した時刻から 30 分を測り、中止は送る直前の照会で同じ回の保留を確かめてから送る（`cancel`）。
+   */
   function showOther(found: { round: LogRepairRound; targetCount: number; held: boolean }) {
     if (phase !== "other" || round === undefined || !sameRepairRound(round, found.round))
       observed = undefined;
+    if (pendingCancel !== undefined && !sameRepairRound(pendingCancel.round, found.round))
+      pendingCancel = undefined;
     round = found.round;
     targetCount = found.targetCount;
     held = found.held;
@@ -236,14 +262,25 @@
   }
 
   /** 期限に達した通常の回を照会し直す。同じ回が保留で返れば保留の表示に、終わっていれば終了に、根拠が無ければ停止に。 */
+  /**
+   * 期限の照会の応答を画面に反映しない場合。中止の処理中（照会と POST の間）と結果が不明の間は、先に始めた照会が
+   * 返っても、再送の控え・示している回・画面を変えない（L73。同じ中止の再送で結果を確かめる）。
+   */
+  function stale(shown: LogRepairRound | undefined): boolean {
+    return cancelling || pendingCancel !== undefined || phase !== "other" || round !== shown;
+  }
+
   async function recheckOther() {
     const shown = round;
     try {
       if (shown === undefined) return;
       const found = await kit.discover();
+      // 照会の間に中止を送って結果が分からなくなった、または表示が変わった。この応答で画面を上書きしない。
+      if (stale(shown)) return;
       if (sameRepairRound(found.round, shown) && !found.held) return;
       showOther(found);
     } catch (cause) {
+      if (stale(shown)) return;
       // 回が無い（世代 0 の照会に available）ことは、この回が終わったことの自分の要求への応答。
       if (cause instanceof ApiFailure && cause.code === "conflict") phase = "ended";
       else phase = "stopped";
@@ -252,59 +289,81 @@
     }
   }
 
+  /**
+   * 中止。送る前と後で、確かめたことだけで画面を進める（L73）。
+   * - 結果が分からなかった中止（`pendingCancel`）は、同じ本文と op_id で送り直して確かめる（サーバは保存済みの応答を返す）。
+   * - どの回も（別のキットの通常の回・保留の回、開始したキット自身の回）、送る直前に照会する（#167 と同じ根拠:
+   *   照会の前の server_time とその後の照会）。照会に失敗したら送らない。別の回（ID か世代が違う）や、別のキットの
+   *   回で保留の有無が変わったなら、送らずにその回を示す。同じ回なら照会が返した本文を送り、保留なら受付の文（L129）、
+   *   保留でなければ終了に進む。
+   */
   function cancel() {
-    const target = round;
-    if (target === undefined) return;
-    if (phase === "other" && held) {
-      cancelHeld(target);
-      return;
-    }
+    const shown = round;
+    if (shown === undefined) return;
+    const pending = pendingCancel;
+    const ownScreen = phase !== "other";
+    const shownHeld = held;
     void run(async () => {
       status = "この復旧を中止しています。";
       refused = false;
+      cancelling = true;
       try {
-        // 送る本文は表示した回そのもの（サーバは占有中の回と一致しなければ拒否する）。
-        await kit.cancel(target);
-        phase = "ended";
-      } catch (cause) {
-        // サーバが拒否した（通信の途絶でない）中止は、理由を推測せずに拒否の文だけを出す。
-        if (phase === "other" && cause instanceof ApiFailure && cause.code !== "network") {
+        if (pending !== undefined) {
+          // 再送の案内からは、結果が分からない中止（同じ本文と op_id）だけを送る。示している回が違えば
+          // （新しく別の回が示された）、何も送らずに控えを捨てる。その回の中止は改めて押されてから送る。
+          if (sameRepairRound(pending.round, shown)) await sendCancel(pending);
+          else pendingCancel = undefined;
+          return;
+        }
+        let found: RepairFound;
+        try {
+          found = await kit.discover();
+        } catch {
+          // 保留かどうかを確かめられなかった。中止は送っていない（理由は推測で示さない）。
           refused = true;
           return;
         }
-        throw cause;
+        if (!sameRepairRound(found.round, shown) || (!ownScreen && found.held !== shownHeld)) {
+          // 表示した回ではない（または保留の有無が変わった）。送らずに、照会した回を示して利用者の操作を待つ。
+          showOther(found);
+          return;
+        }
+        await sendCancel({ round: found.round, operation: opId(), found });
       } finally {
+        cancelling = false;
         status = "";
       }
     });
   }
 
   /**
-   * L129-2 の保留中の中止。表示した回（ID と世代）に結び、送る直前の照会で同じ回が段階 U の保留にある場合だけ送る。
-   * 別の回や保留でない回が返ったら送らず、表示を更新して、改めて利用者の操作を待つ。
+   * 中止を送り、応答で画面を進める。成功は、保留と確かめた回なら受付（L129）、それ以外は終了。サーバの明示の拒否は
+   * 拒否の文（保留の回は保留の表示に移る。開始したキットの通常の回は今までどおりの誤りの表示）。応答を確かめられない
+   * 失敗（通信の途絶、503、壊れた応答など）は結果不明として、同じ要求の再送を待つ。
    */
-  function cancelHeld(shown: LogRepairRound) {
-    void run(async () => {
-      status = "この復旧を中止しています。";
-      refused = false;
-      try {
-        const found = await kit.discover();
-        if (!sameRepairRound(found.round, shown) || !found.held) {
-          showOther(found);
-          return;
-        }
-        await kit.cancel(shown);
-        await cancelled(found.outside);
-      } catch (cause) {
-        if (cause instanceof ApiFailure && cause.code !== "network") {
-          refused = true;
-          return;
-        }
-        throw cause;
-      } finally {
-        status = "";
+  async function sendCancel(request: PendingCancel) {
+    try {
+      await kit.cancel(request.round, request.operation);
+    } catch (cause) {
+      if (cancelOutcomeUnknown(cause)) {
+        pendingCancel = request;
+        return;
       }
-    });
+      pendingCancel = undefined;
+      if (request.found?.held === true) {
+        showOther(request.found);
+        refused = true;
+        return;
+      }
+      if (phase === "other") {
+        refused = true;
+        return;
+      }
+      throw cause;
+    }
+    pendingCancel = undefined;
+    if (request.found?.held === true) await cancelled(request.found.outside);
+    else phase = "ended";
   }
 
   /** 中止の応答を受け取った（L129 の行）。新しい回の資格を照合できた場合だけ、再開の案内を出す。 */
@@ -385,9 +444,6 @@
     {/if}
     {#if overdue}
       <p class="error" role="alert">{REPAIR_OVERDUE}</p>
-    {/if}
-    {#if refused}
-      <p class="error" role="alert">{REPAIR_CANCEL_REFUSED}</p>
     {/if}
     <p>
       <button type="button" disabled={busy} onclick={cancel}>この復旧を中止する</button>
@@ -500,6 +556,12 @@
     <p>
       別の有効なキットを使うか、アプリを更新してからもう一度お試しください。解決しない場合はサポートに連絡してください。
     </p>
+  {/if}
+  {#if refused && (phase === "other" || phase === "own" || phase === "revoked")}
+    <p class="error" role="alert">{REPAIR_CANCEL_REFUSED}</p>
+  {/if}
+  {#if pendingCancel && (phase === "other" || phase === "own" || phase === "revoked")}
+    <p class="warning" role="status">{REPAIR_CANCEL_UNKNOWN}</p>
   {/if}
   {#if status}
     <p role="status" class="status">{status}</p>

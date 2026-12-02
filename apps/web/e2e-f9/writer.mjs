@@ -180,8 +180,8 @@ export function holdFixture(server) {
      * 保留中の回の固定の期限を過去に移す（期限の後も保留が続く状態。実時間で 30 分を待つ代わり）。列と、回の照会が
      * 返す本文の両方を同じ値にする。
      */
-    expireRound() {
-      const at = Math.floor(Date.now() / 1000) - 60;
+    expireRound(ago = 60) {
+      const at = Math.floor(Date.now() / 1000) - ago;
       const changed = local
         .prepare(
           `UPDATE log_repair_rounds SET expires_at = ?1,

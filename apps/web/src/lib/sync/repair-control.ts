@@ -194,8 +194,9 @@ export class RepairControl {
     return reply.member_version;
   }
 
-  async cancel(target: LogRepairRound): Promise<void> {
-    const reply = await this.post({ action: "cancel", op_id: opId(), round: target });
+  /** 回の中止。結果が分からなかった中止は、同じ本文と `operation`（op_id）で送り直すと保存済みの応答が返る。 */
+  async cancel(target: LogRepairRound, operation = opId()): Promise<void> {
+    const reply = await this.post({ action: "cancel", op_id: operation, round: target });
     if (reply.result !== "cancelled") throw new ApiFailure("invalid_response");
   }
 }
