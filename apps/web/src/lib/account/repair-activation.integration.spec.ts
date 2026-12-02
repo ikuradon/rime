@@ -188,3 +188,82 @@ for (const moment of ["before the user share", "between the user and signer shar
     90_000,
   );
 }
+
+test.skipIf(!available)(
+  "a round that cannot continue is cancelled: the half-activated N is revoked and a new round publishes",
+  async () => {
+    const world = await incident();
+    try {
+      const kit = await openKit(world);
+      try {
+        const begun = await kit.begin();
+        if (begun.kind !== "own") throw new Error("expected own round");
+        await kit.revoke();
+        let checks = 0;
+        const fetcher = observePost(
+          "storage_check",
+          async (post) => {
+            checks += 1;
+            if (checks === 2) {
+              world.server.moveKitDeadline(world.spare, begun.round.expires_at - 30 * 60);
+              await expired(kit, world.spare);
+            }
+            return post.send();
+          },
+          world.server.forward,
+        );
+        const old = await newBrowser(world.server, db(world), fetcher);
+        try {
+          await kit.offer(old.opened.recipient());
+          await expect(old.opened.activateRepair()).rejects.toSatisfy(conflict);
+          // 同じ回では続けない（K の上限）。回を中止すると、user だけを確定した N は失効する。
+          await kit.cancel(begun.round);
+          const list = await kit.list();
+          expect(list.devices.find((device) => device.device_key === old.key.publicKey)?.state).toBe(
+            "revoked",
+          );
+          expect(await kit.canRestart(true)).toBe(true);
+
+          // 中止の後の再開: 新しい世代の回、新しい同意、新しい N。旧い N は新しい回に結べない。
+          const next = await kit.begin();
+          if (next.kind !== "own") throw new Error("expected own round");
+          expect(next.round.generation).toBe(begun.round.generation + 1);
+          expect(next.storedRevoke).toBe(false);
+          await kit.revoke();
+          // 旧い N は失効しており、新しい招待を作っても新しい回に結べない。
+          await expect(
+            old.opened.restartRepair().then((again) => kit.offer(again)),
+          ).rejects.toBeInstanceOf(ApiFailure);
+          const n = await newBrowser(world.server, db(world));
+          try {
+            await kit.offer(n.opened.recipient());
+            await n.opened.activateRepair();
+            const capsule = await kit.handoff();
+            expect(capsule.browsers).not.toContain(old.key.publicKey);
+            expect(capsule.kits).not.toContain(world.spare);
+            const published = await n.opened.publishRepair(capsule);
+            expect(published.seq).toBeGreaterThan(next.round.range.head.seq);
+            const after = await devices(v2(world.server, n.key));
+            const state = (key: string) =>
+              after.devices.find((device) => device.device_key === key)?.state;
+            expect(state(n.key.publicKey)).toBe("active");
+            expect(state(old.key.publicKey)).toBe("revoked");
+          } finally {
+            n.key.free();
+            await n.opened.release();
+            n.opened.free();
+          }
+        } finally {
+          old.key.free();
+          await old.opened.release();
+          old.opened.free();
+        }
+      } finally {
+        kit.free();
+      }
+    } finally {
+      await world.close();
+    }
+  },
+  90_000,
+);
