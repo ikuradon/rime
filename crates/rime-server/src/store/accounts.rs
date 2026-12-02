@@ -116,8 +116,8 @@ impl Database {
       return Ok(Device::Revoked);
     }
     // Both pairs can be ready for the repair checkpoint before the browser
-    // gets ordinary device authority. Only a committed publication releases it.
-    let row: Option<(String, bool, Option<u64>, bool)> = main
+    // gets ordinary device authority. The publication must also reach the ratchet.
+    let row: Option<(String, bool, Option<u64>, bool, bool, Id)> = main
       .query_row(
         "SELECT d.state, d.initial_creator, d.revocation_at,
            CASE WHEN d.state IN ('active', 'enrolling') THEN EXISTS (
@@ -127,18 +127,37 @@ impl Database {
                  SELECT 1 FROM log_repair_publications p
                  WHERE p.account_id = e.account_id AND p.repair_id = e.log_repair_id
                )
-           ) ELSE 0 END
+           ) ELSE 0 END,
+           CASE WHEN d.state IN ('active', 'enrolling') THEN EXISTS (
+             SELECT 1 FROM enrollments e WHERE e.recipient = d.device_key
+               AND e.account_id = d.account_id AND e.log_repair_id IS NOT NULL
+           ) ELSE 0 END, d.account_id
          FROM devices d WHERE d.device_key = ?1",
         params![key],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| {
+          Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+          ))
+        },
       )
       .optional()?;
     Ok(match row {
       None => Device::Unknown,
-      Some((state, creator, until, repair_bound)) => match state.as_str() {
-        "enrolling" | "active" if repair_bound => Device::RepairBrowser {
-          pairs_ready: state == "active",
-        },
+      Some((state, creator, until, unpublished, repair_bound, account)) => match state.as_str() {
+        "enrolling" | "active"
+          if unpublished
+            || repair_bound
+              && super::sync::repair::unpublished_repair_browser(main, local, account, *key)? =>
+        {
+          Device::RepairBrowser {
+            pairs_ready: state == "active",
+          }
+        }
         "enrolling" if creator => Device::Creator,
         "enrolling" => Device::Enrolling,
         "active" => Device::Active,

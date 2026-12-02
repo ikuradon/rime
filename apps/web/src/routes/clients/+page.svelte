@@ -149,7 +149,6 @@
     { text: string; check?: true; resend?: MarkView; warning?: true }
   >();
   const ALL_MARKS = "*";
-  let listedAt: ClientBasis | undefined;
   let readSequence = 0;
   let disposed = false;
   onDestroy(() => {
@@ -245,7 +244,6 @@
       if (current.active?.() === false) return false;
       const next = await clientEnv().listClients(current);
       if (disposed || request !== readSequence || current.active?.() === false) return false;
-      listedAt = basis ?? undefined;
       // oxlint-disable-next-line oxc/no-map-spread -- Bind the basis to this displayed row even if a caller reuses a row object.
       rows = next.map((row) => {
         const listed = { ...row };
@@ -830,24 +828,20 @@
     if (current === undefined || busy) return;
     busy = true;
     try {
-      const result = await recheckClient(current, client, async () =>
-        (await readRows(current)) ? (rows.find((row) => row.client === client) ?? null) : undefined,
-      );
+      const read: { row?: ClientRow | undefined } = {};
+      const result = await recheckClient(current, client, async () => {
+        if (!(await readRows(current))) return;
+        read.row = rows.find((row) => row.client === client);
+        return read.row ?? null;
+      });
       if (result.publicationFailed === true) {
         markNotes.set(client, { text: MARK_CHECK_UNSAVED, check: true, warning: true });
         return;
       }
-      const basis = listedAt;
-      if (basis !== undefined && result.state !== undefined && result.competition !== undefined) {
-        const targets = new Map([...basis.targets, [client, result.state]]);
-        listedAt = {
-          ...basis,
-          targets,
-          competition: result.competition,
-        };
-        const row = rows.find((entry) => entry.client === client);
-        if (row !== undefined) rowBasis.set(row, listedAt);
-      }
+      // この照合の中で読んだ行だけを、二つ目の鍵で発行・確認した世代に結び付ける（docs/send-once.md §1.2 の 3、
+      // §3「新しく表示した一覧で利用者が操作を選び直せる」。L131 F6）。後から読み直した行は、その取得の根拠のまま。
+      if (read.row !== undefined && result.basis !== undefined)
+        rowBasis.set(read.row, result.basis);
       markNotes.delete(ALL_MARKS);
       showMarks(client, result.settled, result.pending, result.competition !== undefined);
       if (result.chooseBlockAgain === true && result.pending.length === 0)

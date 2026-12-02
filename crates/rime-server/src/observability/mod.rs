@@ -249,6 +249,10 @@ error_types! {
   JobPublish => "job_publish",
   /// A push delivery or queue operation failed.
   PushDelivery => "push_delivery",
+  /// A public repair intent entered a durable hold.
+  LogRepairHeld => "log_repair_held",
+  /// A public repair attempt could not be recorded.
+  LogRepairUnrecorded => "log_repair_unrecorded",
   /// Connection to an external relay failed.
   RelayConnect => "relay_connect",
   /// The server could not start or continue serving.
@@ -315,6 +319,16 @@ fn listener_addr(event: &tracing::Event<'_>) -> Option<SocketAddr> {
 /// Records a failure without formatting the underlying error or its cause chain.
 pub fn report(kind: ErrorType) {
   tracing::error!(target: REPORT_TARGET, error_type = kind.as_str());
+}
+
+pub(crate) fn log_repair_publication_held() {
+  tracing::error!(name: "rime.log_repair_publication_held", target: REPORT_TARGET,
+    error_type = ErrorType::LogRepairHeld.as_str(), "log_repair_publication_held");
+}
+
+pub(crate) fn log_repair_attempt_unrecorded() {
+  tracing::error!(name: "rime.log_repair_attempt_unrecorded", target: REPORT_TARGET,
+    error_type = ErrorType::LogRepairUnrecorded.as_str(), "log_repair_attempt_unrecorded");
 }
 
 fn is_server_event(meta: &Metadata<'_>) -> bool {
@@ -486,7 +500,7 @@ impl<S: Subscriber, W: Write, F: Fn() -> W + 'static> Layer<S> for LogLayer<F> {
         line.level,
         line.module,
         line.line.unwrap_or_default(),
-        line.error_type.or(line.event).unwrap_or_default()
+        line.event.or(line.error_type).unwrap_or_default()
       )
     };
     let _ = (self.write)().write_all(output.as_bytes());
