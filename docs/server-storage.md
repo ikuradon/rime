@@ -48,7 +48,7 @@ TCP 接続元が一覧に含まれる場合に限り、選んだヘッダーを�
 
 `rime-server invite create` は 24 時間有効な単回使用コードを標準出力に返す。DB にはコードのハッシュを格納する。管理コマンドの前にはサーバーを停止する。サーバーと管理コマンドは同じデータディレクトリの排他ロックを取る。
 
-`shared` で運用するデータに対しては、`backup`、`restore confirm`、`restore sync`、`invite create`、`keys rotate`、
+`shared` で運用するデータに対しては、`backup`、`restore confirm`、`restore sync`、`repair status`、`repair release`、`invite create`、`keys rotate`、
 `keys retire` にも `RIME_JOB_PROTOCOL=shared` を渡す。サーバーと同じデータディレクトリ、主鍵、モードを使う。環境変数を
 省略して `legacy` と判定された場合、共有状態の印や束縛があると `legacy job protocol refused: shared state exists`、
 排出前の共有ジョブや公開待ちがあると `legacy job protocol refused: shared work is pending` で拒否する。
@@ -182,6 +182,13 @@ Web Push の `push_deliveries` は主 DB のバックアップに含む配信進
 - `restore confirm` は、ratchet と同じ head のログについても、署名チェーン、公開部品、anchor、タグ索引を照合する。未隔離のログを照合できなければ、副 DB に隔離を確定してから通常運用に戻る。隔離ログの読み取り・ステージ・公開と、対象アカウントのジョブリースの取得・署名を閉じる。追記は `rotation_required` を返す。所有が凍結された移管は照会・取り消し・確定を止める。
 - ログを回復するには、ratchet にある最後の確定済み head までの履歴を含む同じストアの整合したバックアップを復元し、停止した状態で `rime-server restore confirm`、続いて `rime-server restore sync ACCOUNT` を実行する。ACCOUNT はアカウント ID の 32 バイト hex。コマンドは local 側の head と完全一致すること、作成者の鍵を起点とする署名チェーン、暗号文と断片・封、保存済み anchor、すべてのタグ索引を照合する。未照合の書き込みがある場合や、履歴または索引が欠けている場合は隔離が続く。履歴がそろうバックアップがなければ復元できない。解除後、端末は引き上げられたメンバーの版に対して次の世代を公開する。この世代は復元した head の次の連番から始まる。
 - P2 の無停止バックアップ（M1）は U3 では見送る。現在の運用では管理コマンド用の停止時間を確保し、上記の `backup` を使う。無停止の要件が決まった場合は、排他ロックを保ったサーバー側の入口から SQLite Online Backup API の同じスナップショット処理を呼び出す。
+
+### 復旧ログの公開の保留
+
+- 復旧チェックポイントの公開を再開できない場合は、副 DB に試行回数と間隔を記録する。構造的な失敗が通算 3 回、または実試行が 10 回以上かつ最初と最後の間が 30 分以上になると保留する。公開の成否を判定できない場合（段階 X）は直ちに保留する。保留と復元の隔離はそれぞれの理由でログを閉じる。
+- サーバーを停止して `rime-server repair status` を実行すると、起動時の照合後に残った公開 intent、保留、復元の隔離を確認できる。標準出力のアカウント ID はローカルの管理用。時刻は Unix 秒で表示する。`releasing (interrupted)` は解除処理の中断を示す。
+- 段階 U は同じ復元の回で主 DB の未確定と基準 head を確認できた状態。原因を解消した後、停止したサーバーに対して `rime-server repair release ACCOUNT` を実行する。署名チェーン、公開部品、封、anchor、タグ索引を照合してから、保存済みの候補を一度公開する。失敗時は保留が続く。段階 C は主 DB の確定を確認できた状態で、副 DB の照合を自動で再試行する。
+- 段階 X から進めるには、当該の適用と公開を含む同じストアの主 DB バックアップと、候補に対応する汎用 intent の証拠が必要。証拠がそろうまで閉鎖が続く。`restore sync` は復元の隔離だけを解除し、`repair release` は復元の隔離が残る間は拒否する。
 
 ## Web Push の配信（U4）
 

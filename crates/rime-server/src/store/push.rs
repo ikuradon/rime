@@ -15,6 +15,7 @@ const BATCH: u32 = 16;
 pub(crate) enum PushGuard {
   Job(Id, bool),
   Probe(String),
+  Sync(Id),
 }
 
 #[derive(Clone, Debug)]
@@ -145,6 +146,9 @@ impl Store {
     self
       .run(move |db| {
         let now = clock.now();
+        if let Some(PushGuard::Sync(account)) = guard {
+          db.check_sync_push(account)?;
+        }
         let Some(current) = db.eligible_push_version(&key, now, active_only)? else {
           return Ok(None);
         };
@@ -159,7 +163,7 @@ impl Store {
             params![key, id],
             |row| row.get(0),
           )?,
-          None => true,
+          Some(PushGuard::Sync(_)) | None => true,
         };
         if !ready {
           return Ok(None);
@@ -251,13 +255,7 @@ impl Store {
             })))
           }
           "sync" => {
-            ensure!(
-              !db.scopes_closed(&[Scope {
-                subject: delivery.account,
-                kind: CounterKind::LogHead
-              }])?,
-              "push log is isolated"
-            );
+            db.check_sync_push(delivery.account)?;
             let message: Vec<u8> = db.main.query_row(
               "SELECT message FROM sync_push_outbox WHERE account_id = ?1 AND seq = ?2",
               params![delivery.account, delivery.source],
@@ -318,6 +316,18 @@ pub(super) fn subscription_version(main: &Connection, key: &Id) -> Result<Option
 }
 
 impl Database {
+  fn check_sync_push(&self, account: Id) -> Result<()> {
+    ensure!(
+      !self.repair_publish_pending(account)?
+        && !self.scopes_closed(&[Scope {
+          subject: account,
+          kind: CounterKind::LogHead,
+        }])?,
+      "push log is unavailable"
+    );
+    Ok(())
+  }
+
   pub(super) fn repair_push_snapshots(
     &self,
     account: Id,

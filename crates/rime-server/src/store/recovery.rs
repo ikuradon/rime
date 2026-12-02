@@ -231,17 +231,29 @@ impl Database {
   }
 
   pub(super) fn scopes_closed_in(local: &Connection, scopes: &[Scope]) -> Result<bool> {
+    Self::scopes_closed_except_hold(local, scopes, None)
+  }
+
+  pub(super) fn scopes_closed_except_hold(
+    local: &Connection,
+    scopes: &[Scope],
+    except_hold: Option<Id>,
+  ) -> Result<bool> {
     for scope in scopes {
       // An account-wide mark applies to every operation in that account.
       let closed = local.query_row(
         "SELECT EXISTS (
           SELECT 1 FROM intent_targets WHERE subject = ?1 AND kind IN (?2, ?3)
           UNION ALL SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2
+          UNION ALL SELECT 1 FROM log_repair_holds
+            WHERE account_id = ?1 AND ?2 = ?4 AND account_id IS NOT ?5
         )",
         params![
           scope.subject,
           scope.kind as i64,
-          CounterKind::Account as i64
+          CounterKind::Account as i64,
+          CounterKind::LogHead as i64,
+          except_hold
         ],
         |r| r.get::<_, bool>(0),
       )?;
@@ -285,7 +297,7 @@ impl Database {
     updates: &[CounterUpdate],
     marks: &[(Id, Tombstone)],
     facts: &[super::audit::Fact],
-    repair: Option<(Id, &[u8])>,
+    repair: Option<super::sync::RepairWrite<'_>>,
     write: impl FnOnce(&Transaction<'_>, &Connection) -> Result<T>,
   ) -> Result<T> {
     ensure!(
@@ -293,7 +305,14 @@ impl Database {
       "tracked writes unavailable"
     );
     let scopes: Vec<_> = updates.iter().map(|u| u.scope).collect();
-    ensure!(!self.scopes_closed(&scopes)?, "affected scope is closed");
+    let except_hold = match &repair {
+      Some(repair) => repair.hold_exception(&self.local)?,
+      None => None,
+    };
+    ensure!(
+      !Self::scopes_closed_except_hold(&self.local, &scopes, except_hold)?,
+      "affected scope is closed"
+    );
     let operation: Id = random()?;
     let base_seq = sequence(&self.main)?;
     let intent = self.local.transaction()?;
@@ -333,16 +352,8 @@ impl Database {
         params![operation, account],
       )?;
     }
-    if let Some((account, payload)) = repair {
-      ensure!(
-        intent.execute(
-          "INSERT INTO log_repair_publish_intents VALUES (?1, ?2, ?3)
-           ON CONFLICT (account_id) DO UPDATE SET operation = excluded.operation
-           WHERE payload = excluded.payload",
-          params![account, operation, payload],
-        )? == 1,
-        "repair publication intent belongs to another candidate"
-      );
+    if let Some(repair) = repair {
+      repair.record(&intent, operation)?;
     }
     for fact in facts {
       fact.record(&intent, Some(operation))?;
@@ -398,7 +409,7 @@ impl Database {
           "DELETE FROM shared_log_intents WHERE operation = ?1",
           [operation],
         )?;
-        local.execute("DELETE FROM intent WHERE op_uuid = ?1", [operation])?;
+        retire_unapplied_intent(&local, operation)?;
         local.commit()?;
         return Err(error);
       }
@@ -412,7 +423,7 @@ impl Database {
     Ok(result)
   }
 
-  fn advance_intent(&mut self, operation: &Id, seq: i64) -> Result<()> {
+  pub(super) fn advance_intent(&mut self, operation: &Id, seq: i64) -> Result<()> {
     let local = self.local.transaction()?;
     let mut marks = self.main.prepare(
       "SELECT t.op_uuid, t.account_id, t.device_key, t.pair_id, t.revoked_at
@@ -504,32 +515,44 @@ impl Database {
       )
       .optional()?;
     if let Some(base) = base {
-      ensure!(
-        sequence(&self.main)? >= base
-          && !self.main.query_row(
-            "SELECT EXISTS (SELECT 1 FROM applied_ops WHERE op_uuid = ?1)",
-            [operation],
-            |row| row.get::<_, bool>(0),
-          )?,
-        "repair intent cannot be retried"
-      );
+      if sequence(&self.main)? < base
+        || self.main.query_row(
+          "SELECT EXISTS (SELECT 1 FROM applied_ops WHERE op_uuid = ?1)",
+          [operation],
+          |row| row.get::<_, bool>(0),
+        )?
+      {
+        return Err(super::Rejection(rime_api::ErrorCode::Conflict, None).into());
+      }
       let tx = self.local.transaction()?;
       super::audit::abort(&tx, *operation)?;
       tx.execute(
         "DELETE FROM shared_log_intents WHERE operation = ?1",
         [operation],
       )?;
-      tx.execute("DELETE FROM intent WHERE op_uuid = ?1", [operation])?;
+      retire_unapplied_intent(&tx, *operation)?;
       tx.commit()?;
     }
     Ok(())
   }
 
-  pub(super) fn reconcile_intents(&mut self) -> Result<()> {
+  pub(super) fn reconcile_intents(&mut self, now: u64) -> Result<Vec<Id>> {
+    let reconciled_holds = self.reconcile_repair_publications(now)?;
     let intents = {
-      let mut stmt = self.local.prepare("SELECT op_uuid, base_seq FROM intent")?;
+      // The account's LogHead is also a recovery link if the publication
+      // row's operation ID is damaged. Keep both records for inspection.
+      let mut stmt = self.local.prepare(
+        "SELECT i.op_uuid, i.base_seq FROM intent i WHERE NOT EXISTS (
+           SELECT 1 FROM log_repair_publish_intents p WHERE p.operation = i.op_uuid
+           UNION ALL
+           SELECT 1 FROM intent_targets t JOIN log_repair_publish_intents p
+             ON p.account_id = t.subject WHERE t.op_uuid = i.op_uuid AND t.kind = ?1
+         )",
+      )?;
       stmt
-        .query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?)))?
+        .query_map([CounterKind::LogHead as i64], |r| {
+          Ok((r.get::<_, Id>(0)?, r.get::<_, i64>(1)?))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
     for (uuid, base) in intents {
@@ -549,7 +572,7 @@ impl Database {
         self.advance_intent(&uuid, seq)?;
       }
     }
-    Ok(())
+    Ok(reconciled_holds)
   }
 
   pub(super) fn reconcile(&mut self, now: u64) -> Result<()> {
@@ -634,7 +657,7 @@ impl Database {
     } else {
       self.prune_nonces()?;
     }
-    self.reconcile_intents()?;
+    self.repair_holds_reconciled_on_startup = self.reconcile_intents(now)?;
     self.mark_unresolved_audit(now)?;
     if self.safe_mode {
       if self.retry_tombstones().is_err() {
@@ -875,7 +898,7 @@ impl Database {
     }
     super::audit::prune_gaps(&self.local, now)?;
     self.retry_tombstones()?;
-    self.reconcile_intents()?;
+    self.reconcile_intents(now)?;
     self.rewrap_envelopes()?;
     let (run, evidence, repaired): (Id, Id, bool) = self.main.query_row(
       "SELECT run_id, evidence, repaired FROM restore_progress",
@@ -910,6 +933,7 @@ impl Database {
     main.execute("DELETE FROM restore_progress", [])?;
     main.commit()?;
     self.safe_mode = false;
+    self.reconcile_repair_publications(now)?;
     Ok(true)
   }
 
@@ -953,6 +977,15 @@ fn pair_bytes(mark: &Tombstone) -> &[u8] {
   mark.pair.as_ref().map_or(&[], |id| id.as_slice())
 }
 
+fn retire_unapplied_intent(local: &Connection, operation: Id) -> Result<()> {
+  local.execute(
+    "UPDATE log_repair_publish_intents SET rolled_back_operation = ?1 WHERE operation = ?1",
+    [operation],
+  )?;
+  local.execute("DELETE FROM intent WHERE op_uuid = ?1", [operation])?;
+  Ok(())
+}
+
 fn advance_ratchet(main: &Connection, local: &Connection) -> Result<()> {
   let mut stmt =
     main.prepare("SELECT subject, kind, version, value FROM counters ORDER BY subject, kind")?;
@@ -962,7 +995,11 @@ fn advance_ratchet(main: &Connection, local: &Connection) -> Result<()> {
     let kind: i64 = row.get(1)?;
     if kind == CounterKind::LogHead as i64
       && local.query_row(
-        "SELECT EXISTS (SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2)",
+        "SELECT EXISTS (
+           SELECT 1 FROM isolation WHERE account_id = ?1 AND kind = ?2
+           UNION ALL SELECT 1 FROM log_repair_publish_intents WHERE account_id = ?1
+           UNION ALL SELECT 1 FROM log_repair_holds WHERE account_id = ?1
+         )",
         params![subject, kind],
         |r| r.get::<_, bool>(0),
       )?

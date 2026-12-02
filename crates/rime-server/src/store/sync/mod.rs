@@ -3,6 +3,7 @@ pub(super) mod repair;
 mod staging;
 
 pub(super) use recovery::isolate_unverified_logs;
+pub(super) use repair::RepairWrite;
 
 use anyhow::{Context as _, Result, ensure};
 use rime_api::{
@@ -65,7 +66,7 @@ impl Database {
         | SyncRequest::Part(..)
         | SyncRequest::Wraps(..)
     );
-    let device = self.device(&key, now)?;
+    let (account, device) = self.sync_device(key, now)?;
     let repair_read = device == Device::Enrolling
       && matches!(
         request,
@@ -76,7 +77,6 @@ impl Database {
       Device::RevocationPending | Device::RepairBrowser { pairs_ready: false } if !active_only => {}
       Device::Creator | Device::Enrolling if matches!(request, SyncRequest::SelfKeys) => {}
       Device::Enrolling if repair_read => {}
-      Device::Unknown => return Err(rejection(ErrorCode::Unauthorized).into()),
       _ => return Err(rejection(ErrorCode::Forbidden).into()),
     }
     if active_only {
@@ -92,7 +92,6 @@ impl Database {
         ErrorCode::Forbidden,
       )?;
     }
-    let account = account(&self.main, &key)?;
     require(
       !self.scopes_closed(&[scope(account, CounterKind::Account)])?,
       ErrorCode::Unavailable,
@@ -152,6 +151,18 @@ impl Database {
         )?,
       }),
     }
+  }
+
+  fn sync_device(&self, key: Id, now: u64) -> Result<(Id, Device)> {
+    let device = self.device(&key, now)?;
+    require(device != Device::Unknown, ErrorCode::Unauthorized)?;
+    require(device != Device::Revoked, ErrorCode::Forbidden)?;
+    let account = account(&self.main, &key)?;
+    require(
+      !self.repair_publish_pending(account)?,
+      ErrorCode::Unavailable,
+    )?;
+    Ok((account, device))
   }
 
   fn check_write_rule(&self, rule: Option<&Hex32>) -> Result<()> {

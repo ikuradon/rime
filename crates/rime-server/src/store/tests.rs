@@ -53,6 +53,96 @@ fn browser_with_unpublished_repair_binding_has_no_active_device_authority() {
     Device::RepairBrowser { pairs_ready: true }
   );
   assert_eq!(db.device(&kit, NOW).unwrap(), Device::Active);
+
+  let prior_browser = [18_u8; 32];
+  let prior_round = [17_u8; 32];
+  db.main
+    .execute(
+      "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+     VALUES (?1, ?2, 'previous browser', ?3, 0, 'active')",
+      params![prior_browser, TARGET, NOW],
+    )
+    .unwrap();
+  db.main
+    .execute(
+      "INSERT INTO enrollments (id, account_id, initiator, recipient, purpose, kind, phase,
+       expires_at, list_version, ticket, log_repair_id)
+     VALUES (?1, ?2, ?3, ?4, 'user', 'reshare', 'active', ?5, 0, X'00', ?6)",
+      params![[19_u8; 32], TARGET, kit, prior_browser, NOW, prior_round],
+    )
+    .unwrap();
+  db.main
+    .execute(
+      "INSERT INTO log_repair_publications VALUES (?1, ?2, 2, X'00')",
+      params![TARGET, repair],
+    )
+    .unwrap();
+  db.local
+    .execute(
+      "INSERT INTO log_repair_publish_intents (account_id, operation, payload, repair_id, author)
+     VALUES (?1, ?1, X'01', ?2, ?3)",
+      params![TARGET, repair, DEVICE],
+    )
+    .unwrap();
+  assert_eq!(
+    db.device(&DEVICE, NOW).unwrap(),
+    Device::RepairBrowser { pairs_ready: true }
+  );
+  assert_eq!(db.device(&prior_browser, NOW).unwrap(), Device::Active);
+  db.local
+    .execute(
+      "UPDATE log_repair_publish_intents SET repair_id = NULL, author = NULL",
+      [],
+    )
+    .unwrap();
+  assert_eq!(
+    db.device(&DEVICE, NOW).unwrap(),
+    Device::RepairBrowser { pairs_ready: true }
+  );
+  assert_eq!(db.device(&prior_browser, NOW).unwrap(), Device::Active);
+}
+
+#[tokio::test]
+async fn unresolved_publication_stops_sync_push_payload_and_post_handoff() {
+  let files = Files::new();
+  let store = Store::open(&files.directory(), &files.key()).unwrap();
+  store
+    .run(|db| {
+      db.main
+        .execute("INSERT INTO accounts (id) VALUES (?1)", [TARGET])?;
+      db.main.execute(
+        "INSERT INTO devices (device_key, account_id, name, created_at, initial_creator, state)
+       VALUES (?1, ?2, 'browser', ?3, 1, 'active')",
+        params![DEVICE, TARGET, NOW],
+      )?;
+      db.main.execute(
+        "INSERT INTO push_deliveries VALUES ('sync', ?1, 1, ?2, ?3, ?4)",
+        params![TARGET, DEVICE, NOW + 30, NOW],
+      )?;
+      db.local.execute(
+        "INSERT INTO log_repair_publish_intents (account_id, operation, payload)
+       VALUES (?1, ?1, X'00')",
+        [TARGET],
+      )?;
+      Ok(())
+    })
+    .await
+    .unwrap();
+  let delivery = store.due_push(NOW, false).await.unwrap().pop().unwrap();
+  let error = store.push_payload(delivery).await.unwrap_err();
+  assert_eq!(error.to_string(), "push log is unavailable");
+  let error = store
+    .start_device_push(
+      DEVICE,
+      1,
+      true,
+      Some(PushGuard::Sync(TARGET)),
+      Arc::new(FixedClock),
+      |_| -> Option<()> { panic!("sync push POST was handed off") },
+    )
+    .await
+    .unwrap_err();
+  assert_eq!(error.to_string(), "push log is unavailable");
 }
 
 const TARGET: Id = [11; 32];
