@@ -40,6 +40,7 @@ impl RngCore for VectorRng {
 
 impl CryptoRng for VectorRng {}
 
+#[derive(serde::Deserialize)]
 struct Pieces {
   header: SyncRecordHeader,
   info: CheckpointInfo,
