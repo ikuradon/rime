@@ -71,9 +71,28 @@ export interface RepairEnrollment {
   head: SyncHead;
   member_version: number;
 }
+export type RepairEntry =
+  | { kind: "record"; record: SyncRecord }
+  | ({ kind: "checkpoint" } & Checkpoint);
+declare const repairObservation: unique symbol;
+/**
+ * Local diagnosis of the first failure X immediately after the verified P.
+ * Diagnose on a copy with the current reader. Require identical signed
+ * evidence on refetch and verify the public chain, marks and commitments
+ * before classifying the failure. Only a failure of the plaintext reader
+ * qualifies. For a record decryption failure, corroborate the epoch key
+ * from the committed own wrap by opening other evidence in the same epoch.
+ * A missing own wrap, invalid public evidence, a page-head mismatch,
+ * transport errors or a successful read of X cannot produce an observation.
+ * The TypeScript brand identifies the result of the caller's diagnostic function.
+ */
+export interface RepairObservation {
+  readonly failed: Readonly<SyncHead>;
+  readonly [repairObservation]: true;
+}
 export interface RepairRangeInput {
   boundary: RepairBoundary;
-  entries: ({ kind: "record"; record: SyncRecord } | ({ kind: "checkpoint" } & Checkpoint))[];
+  entries: RepairEntry[];
   registrations: RepairEnrollment[];
 }
 export interface RepairRound {
@@ -123,6 +142,10 @@ extern "C" {
   pub type JsSyncRules;
   #[wasm_bindgen(typescript_type = "RepairRangeInput")]
   pub type JsRepairRangeInput;
+  #[wasm_bindgen(typescript_type = "RepairObservation")]
+  pub type JsRepairObservation;
+  #[wasm_bindgen(typescript_type = "RepairEntry[]")]
+  pub type JsRepairEntries;
   #[wasm_bindgen(typescript_type = "RepairRound")]
   pub type JsRepairRound;
   #[wasm_bindgen(typescript_type = "RepairGrantInput")]
@@ -578,6 +601,48 @@ impl TrustAnchor {
       .map(OpenedCheckpoint)
       .map_err(error)
   }
+
+  /// Verifies a published repair from this last good anchor using a local X observation.
+  #[wasm_bindgen(js_name = followRepaired)]
+  pub fn follow_repaired(
+    &self,
+    observation: &JsRepairObservation,
+    entries: &JsRepairEntries,
+    checkpoint: &JsCheckpoint,
+  ) -> JsResult<Self> {
+    let observation: RepairObservation = json_in(observation.as_ref())?;
+    let entries: Vec<RepairEntry> = json_in(entries.as_ref())?;
+    let cp: Checkpoint = json_in(checkpoint.as_ref())?;
+    self
+      .0
+      .follow_repaired(&observation.failed, &public_entries(&entries), cp.public())
+      .map(Self)
+      .map_err(error)
+  }
+
+  /// Verifies a published repair and opens its committed body for this device.
+  #[wasm_bindgen(js_name = openRepaired)]
+  pub fn open_repaired(
+    &self,
+    own: &DeviceKey,
+    observation: &JsRepairObservation,
+    entries: &JsRepairEntries,
+    checkpoint: &JsCheckpoint,
+  ) -> JsResult<OpenedCheckpoint> {
+    let observation: RepairObservation = json_in(observation.as_ref())?;
+    let entries: Vec<RepairEntry> = json_in(entries.as_ref())?;
+    let cp: Checkpoint = json_in(checkpoint.as_ref())?;
+    self
+      .0
+      .open_repaired(
+        &own.0,
+        &observation.failed,
+        &public_entries(&entries),
+        cp.public(),
+      )
+      .map(OpenedCheckpoint)
+      .map_err(error)
+  }
 }
 
 #[derive(Deserialize)]
@@ -680,6 +745,22 @@ enum RepairEntry {
   Checkpoint(Checkpoint),
 }
 
+fn public_entries(entries: &[RepairEntry]) -> Vec<core::RepairEntry<'_>> {
+  entries
+    .iter()
+    .map(|entry| match entry {
+      RepairEntry::Record { record } => core::RepairEntry::Record(record),
+      RepairEntry::Checkpoint(cp) => core::RepairEntry::Checkpoint(cp.public()),
+    })
+    .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepairObservation {
+  failed: SyncHead,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepairRangeInput {
@@ -759,17 +840,14 @@ pub fn check_repair_range(
   input: &JsRepairRangeInput,
 ) -> JsResult<VerifiedRepairRange> {
   let input: RepairRangeInput = json_in(input.as_ref())?;
-  let entries: Vec<_> = input
-    .entries
-    .iter()
-    .map(|entry| match entry {
-      RepairEntry::Record { record } => core::RepairEntry::Record(record),
-      RepairEntry::Checkpoint(cp) => core::RepairEntry::Checkpoint(cp.public()),
-    })
-    .collect();
-  core::check_repair_range(&previous.0, &input.boundary, &entries, &input.registrations)
-    .map(VerifiedRepairRange)
-    .map_err(error)
+  core::check_repair_range(
+    &previous.0,
+    &input.boundary,
+    &public_entries(&input.entries),
+    &input.registrations,
+  )
+  .map(VerifiedRepairRange)
+  .map_err(error)
 }
 
 #[derive(Deserialize)]

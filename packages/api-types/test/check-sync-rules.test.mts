@@ -82,6 +82,78 @@ void test("CI also checks a dependency removed by the candidate", () => {
   }, /without a new rules_id/u);
 });
 
+void test("CI preserves pre-release history and enforces the immutable repair reread baseline", () => {
+  const spec = "apps/web/src/lib/sync/repair-reread.spec.ts";
+  const alternative = "apps/web/src/lib/sync/other.spec.ts";
+  const files = { [spec]: "", [alternative]: "" };
+  const repair_reread = { decision: "unchanged", test: spec };
+  const start = { ...next, repair_reread_start: true, repair_reread };
+  const successor = { ...next, rules_id: "03".repeat(32) };
+  const compatible = { ...successor, repair_reread };
+  const before = snapshot([original, start], files);
+  const check = (...entries: (typeof original)[]) => {
+    checkRulesChange(before, snapshot(entries, files), [manifestFile]);
+  };
+  doesNotThrow(check.bind(null, original, start, compatible));
+  doesNotThrow(
+    check.bind(null, original, start, { ...successor, series: 2, decision: "incompatible" }),
+  );
+  throws(check.bind(null, original, start, successor), /require the release repair_reread test/u);
+  const invalid = [
+    { ...compatible, repair_reread: { ...repair_reread, decision: "changed" } },
+    { ...compatible, repair_reread: { ...repair_reread, test: "missing.spec.ts" } },
+  ];
+  for (const entry of invalid) {
+    throws(check.bind(null, original, start, entry), /Invalid repair_reread decision or test/u);
+  }
+  const differentTest = { ...compatible, repair_reread: { ...repair_reread, test: alternative } };
+  throws(
+    check.bind(null, original, start, differentTest),
+    /require the release repair_reread test/u,
+  );
+  const duplicateStart = { ...compatible, repair_reread_start: true };
+  throws(check.bind(null, original, start, duplicateStart), /Invalid repair_reread_start/u);
+  throws(check.bind(null, original, next, compatible), /append-only/u);
+  const rewrittenStart = { ...start, repair_reread: differentTest.repair_reread };
+  throws(check.bind(null, original, rewrittenStart), /append-only/u);
+});
+
+void test("CI rejects malformed repair reread start markers", () => {
+  const web = "apps/web/src/lib/sync/repair-reread.spec.ts";
+  const wasm = "crates/rime-wasm/tests/check-api.mjs";
+  const files = { [web]: "", [wasm]: "" };
+  const before = snapshot([original], files);
+  const repair_reread = { decision: "unchanged", test: web };
+  const start = { ...next, repair_reread_start: true, repair_reread };
+  const cases = [
+    [
+      "non-Web test",
+      { ...start, repair_reread: { ...repair_reread, test: wasm } },
+      /Web reread test/u,
+    ],
+    [
+      "incompatible release",
+      { ...start, series: 2, decision: "incompatible" },
+      /Invalid repair_reread_start/u,
+    ],
+    [
+      "extra key",
+      { ...start, repair_reread: { ...repair_reread, extra: true } },
+      /Invalid repair_reread decision or test/u,
+    ],
+    ["false marker", { ...start, repair_reread_start: false }, /Invalid repair_reread_start/u],
+  ] as const;
+  for (const [name, entry, expected] of cases) {
+    throws(
+      () => {
+        checkRulesChange(before, snapshot([original, entry], files), [manifestFile]);
+      },
+      expected,
+      name,
+    );
+  }
+});
+
 const repo = new URL("../../../", import.meta.url);
 
 function checkout() {
