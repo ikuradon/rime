@@ -69,6 +69,8 @@ interface Delivery {
   shown?: "general" | "quiet" | "final";
 }
 
+/** Test builds only (R1d-2 body, `vite.config.ts`). Absent where it is not defined (other packages' tests). */
+declare const RIME_PUSH_DELIVERY_DROP: boolean | undefined;
 export interface SharedSession {
   account: string;
   device: string;
@@ -101,7 +103,8 @@ interface SharedWorkerOptions {
   changed(account: string, job: string, signal: AbortSignal): Promise<void>;
   /**
    * Test builds only (R1d-2 body): the signal a push's own job handling runs with, so that `changed` can tell a
-   * delivery from inside a push apart from a page-started one. Absent in the product: the signal is unchanged.
+   * delivery from inside a push apart from a page-started one. Read only when `RIME_PUSH_DELIVERY_DROP` is true:
+   * other builds compile the call out (`check-ui-harness.mjs` checks that `pushSignal` is absent).
    */
   pushSignal?(signal: AbortSignal): AbortSignal;
   confirming?(account: string, job: string): Promise<boolean>;
@@ -688,8 +691,13 @@ export class SharedWorker {
             }
             const outcome = await session.jobs.outcome(job);
             signal.throwIfAborted();
+            // Test builds only: the condition folds to false in every other build, which drops the hook's call.
             const scoped =
-              delivery === undefined ? signal : (this.options.pushSignal?.(signal) ?? signal);
+              RIME_PUSH_DELIVERY_DROP !== undefined &&
+              RIME_PUSH_DELIVERY_DROP &&
+              delivery !== undefined
+                ? (this.options.pushSignal?.(signal) ?? signal)
+                : signal;
             await this.process(session, outcome, scoped, delivery);
           }, writer);
           return true;

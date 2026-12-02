@@ -819,3 +819,31 @@ test("R1d-2 fix 3: no landing when the deadline passes during the last mailbox r
   expect(r.navigate).not.toHaveBeenCalled();
   stop();
 });
+
+// 直し 2（t365-2 の 3）
+test.each([
+  ["freeze", (r: ReturnType<typeof setup>) => r.doc.dispatchEvent(new Event("freeze"))],
+  ["pagehide", (r: ReturnType<typeof setup>) => r.page.dispatchEvent(new Event("pagehide"))],
+  [
+    "hidden",
+    (r: ReturnType<typeof setup>) => {
+      r.doc.visibilityState = "hidden";
+      r.doc.dispatchEvent(new Event("visibilitychange"));
+    },
+  ],
+] as const)(
+  "R1d-2 fix 2/3: a worker lookup that settles after %s sends no tick and reads nothing",
+  async (_label, leave) => {
+    const r = setup();
+    const lookup = Promise.withResolvers<{ scope: string; active: typeof r.controller }>();
+    Object.assign(r.serviceWorker, { getRegistration: () => lookup.promise });
+    const { stop } = r.start();
+    await vi.advanceTimersByTimeAsync(0);
+    leave(r);
+    lookup.resolve({ scope: `${origin}/`, active: r.controller });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(wakes(r)).toBe(0);
+    expect(r.list).not.toHaveBeenCalled();
+    stop();
+  },
+);

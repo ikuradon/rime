@@ -31,7 +31,9 @@ const harnessMarkers = [
 ];
 // SW の push の中の承認の知らせを落とす注入（service-worker/main.ts。R1d-2 本体）。試験用のビルドでも、
 // `VITE_RIME_PUSH_DELIVERY_DROP=1` のときだけ入る。
-const pushDropMarkers = ["rime-test:push-delivery-drop"];
+// `pushSignal`: the worker's test-only hook (its option and its call) must be compiled out too, not only the
+// marked drop (t365-2 2).
+const pushDropMarkers = ["rime-test:push-delivery-drop", "pushSignal"];
 const pushDrop = harness && process.env.VITE_RIME_PUSH_DELIVERY_DROP === "1";
 // leave-guard.ts の、試験用のビルドだけで残る印。
 const leaveMarkers = ["rimeLeaveConfirm", "armed"];

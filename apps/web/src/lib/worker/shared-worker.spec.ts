@@ -2499,6 +2499,7 @@ test("I3d rollback: an automatic result is visible by push end when common displ
 });
 
 test("R1d-2 fix 5: only a push's own job handling delivers with the push signal; a page-started resume does not", async () => {
+  vi.stubGlobal("RIME_PUSH_DELIVERY_DROP", true);
   const r = await rig();
   const pushed = new WeakSet<AbortSignal>();
   const pushSignal = (signal: AbortSignal): AbortSignal => {
@@ -2526,4 +2527,12 @@ test("R1d-2 fix 5: only a push's own job handling delivers with the push signal;
   });
   await r.make(undefined, deliver).push(push);
   expect(fromPush).toEqual([true, false, false]);
+  // Outside the test builds (the constant is false), the hook is never called.
+  vi.stubGlobal("RIME_PUSH_DELIVERY_DROP", false);
+  await rawCommit(r.db, [STORES.approvalMailbox], (tx) => {
+    clearSharedMailboxIn(tx, account, device);
+  });
+  await r.make(undefined, deliver, undefined, undefined, { pushSignal }).push(push);
+  expect(fromPush).toEqual([true, false, false, false]);
+  vi.unstubAllGlobals();
 });

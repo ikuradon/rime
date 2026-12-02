@@ -46,7 +46,12 @@ async function expectedWorker(): Promise<ServiceWorker | null> {
  * Wake the expected worker with `hint`. A run ID question (R1d-2) only rides on this message: when no worker is
  * expected, nothing is sent at all, and when the question cannot be attached or sent, the plain hint is still sent.
  */
-export async function wakeApproval(hint: Hint, question?: WorkerRunQuestion): Promise<void> {
+export async function wakeApproval(
+  hint: Hint,
+  question?: WorkerRunQuestion,
+  /** Checked again once the worker is known, right before sending (the page may have stopped meanwhile). */
+  still: () => boolean = () => true,
+): Promise<void> {
   let worker: ServiceWorker | null;
   try {
     worker = await expectedWorker();
@@ -57,6 +62,8 @@ export async function wakeApproval(hint: Hint, question?: WorkerRunQuestion): Pr
     question?.unsent();
     return;
   }
+  // Stopped meanwhile: nothing is sent, and the unsent question writes no row (it was never attached).
+  if (!still()) return;
   const attached = question?.attach(worker);
   try {
     // oxlint-disable-next-line unicorn/require-post-message-target-origin -- the page's own worker
@@ -356,7 +363,12 @@ export function watchSharedApprovals(
             ? undefined
             : workerRunQuestion(diagnostics, { ...runQuery, trigger });
         runQuery = undefined;
-        await wakeApproval({ type: "approval.tick", account: accountId }, question);
+        // The lookup of the worker can settle after the page was hidden, frozen or left: no tick then.
+        await wakeApproval(
+          { type: "approval.tick", account: accountId },
+          question,
+          () => visible() && readInterval === interval,
+        );
         if (!visible() || readInterval !== interval) return;
       }
       const rows = await mailbox.list(accountId, key.publicKey, AbortSignal.timeout(2000));

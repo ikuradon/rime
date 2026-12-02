@@ -195,7 +195,8 @@ export function start(): void {
           syncClock: syncClock(self.location.origin, clock),
           open: openSharedSession(self.location.origin, clock, sharedStage),
           changed: pushDelivery?.changed ?? deliver,
-          ...(pushDelivery !== undefined && { pushSignal: pushDelivery.scope }),
+          ...(RIME_PUSH_DELIVERY_DROP &&
+            pushDelivery !== undefined && { pushSignal: pushDelivery.scope }),
           confirming: (account, job) =>
             hasVisibleConfirmation(self.clients, self.location.origin, account, job),
           report,
