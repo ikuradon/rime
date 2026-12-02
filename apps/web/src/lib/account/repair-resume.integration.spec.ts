@@ -10,9 +10,9 @@ import { requestUrl } from "./integration-support.ts";
 import { opId } from "../api/index.ts";
 import { unverifiedLogBasis } from "../sync/log-basis.ts";
 import { openPermissionLog } from "../sync/index.ts";
-import { RepairUnconfirmed } from "../sync/repair-publish.ts";
+import { RepairUnconfirmed, type RepairPublished } from "../sync/repair-publish.ts";
 import { MAX_REPAIR_ENTRIES, repairLimits } from "../sync/repair-diagnosis.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, rawDb, tab } from "../storage/test-support.ts";
 import { MAX_REGISTRATION_MS } from "../storage/writer-source.ts";
 import { acquireRegistration, loadPairingIdentity, type Connection } from "../storage/index.ts";
 import { loadRepairEvidence, saveRepairEvidence } from "../sync/repair-evidence.ts";
@@ -894,10 +894,10 @@ async function heldAfterLostReply(world: Incident, storage: Connection) {
 }
 
 /** 開き直したブラウザ（新しいリース）で resumeRepair を行う。 */
-async function reopenAndResume(world: Incident, storage: Connection) {
+async function reopenAndResume(world: Incident, storage: Connection, published?: RepairPublished) {
   const again = await newBrowser(world.server, storage, world.server.forward, false);
   try {
-    return await again.opened.resumeRepair().catch((cause: unknown) => cause);
+    return await again.opened.resumeRepair(published).catch((cause: unknown) => cause);
   } finally {
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -975,3 +975,65 @@ for (const boundary of boundaries) {
     60_000,
   );
 }
+
+// 直し 2（t387-2 の中）: 証拠の削除の取引が確定した直後（書き手の最後の検査の前）に期限が来ると、再送は AbortError
+// でも、H+1 の保存・登録の完了・証拠の削除は終わっている。同じページが保った公開の回と候補を渡した開き直しは、
+// 検証済みの記録の H+1 から完了を確かめる。回と候補が無い（または合わない）開き直しは何も断定しない（L73）。
+test.skipIf(!available)(
+  "fix 2: a deadline right after the evidence deletion commits is confirmed from the saved H+1 of the same round and candidate",
+  async () => {
+    const world = await incident();
+    const storage = db(world);
+    try {
+      const { kit, n, error, posts } = await heldAfterLostReply(world, storage);
+      const key = n.key.publicKey;
+      const stored = await loadRepairEvidence(storage, world.server.publicOrigin, key);
+      if (stored === undefined) throw new TypeError("expected the stored round evidence");
+      const published: RepairPublished = { round: stored.round, candidate: stored.candidate };
+      const native = await rawDb(storage);
+      const original = evidenceStore.removeRepairEvidence;
+      const open = native.transaction.bind(native);
+      try {
+        vi.spyOn(evidenceStore, "removeRepairEvidence").mockImplementationOnce(async (...args) => {
+          const transaction = vi
+            .spyOn(native, "transaction")
+            .mockImplementationOnce((...txArgs) => {
+              const committed = open(...txArgs);
+              committed.addEventListener("complete", expireLease, { once: true });
+              return committed;
+            });
+          try {
+            await original(...args);
+          } finally {
+            transaction.mockRestore();
+          }
+        });
+        await expect(error.retry()).rejects.toMatchObject({ name: "AbortError" });
+        expect(n.opened.signal.aborted).toBe(true);
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        error.release();
+        n.key.free();
+        await n.opened.release();
+        n.opened.free();
+        kit.free();
+      }
+      expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeUndefined();
+      // 回と候補を持たない開き直し、別の候補の開き直しは、完了を断定しない。
+      expect(await reopenAndResume(world, storage)).toBe("none");
+      expect(await reopenAndResume(world, storage, { ...published, candidate: opId() })).toBe(
+        "none",
+      );
+      // 同じ回・同じ候補の H+1 を検証済みの記録で確かめて完了する。
+      expect(await reopenAndResume(world, storage, published)).toBe("saved");
+      expect(posts()).toBe(2);
+      await expectSettled(world, storage, key);
+      // 画面に渡すのは、保った公開が持つ同じ回と候補。
+      expect(error.published).toEqual(published);
+    } finally {
+      await world.close();
+    }
+  },
+  60_000,
+);

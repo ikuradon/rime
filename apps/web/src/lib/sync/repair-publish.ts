@@ -31,6 +31,12 @@ type Options = PermissionLogOptions & { wasm: LogRepairWasm };
  */
 export type RepairSettle = () => Promise<void>;
 
+/** 公開した回と候補。 */
+export interface RepairPublished {
+  round: LogRepairRound;
+  candidate: string;
+}
+
 /**
  * L129: 公開の要求の結果を確かめられない（503・通信の途絶）。同じ公開の本文の再送だけを許し、新しい候補は作らない。
  * `retry` は同じ本文を送り直し、確定を確かめたら新しい世代を保存する。使わなくなったら `release`。
@@ -39,6 +45,8 @@ export class RepairUnconfirmed extends ApiFailure {
   constructor(
     readonly retry: () => Promise<SyncHead>,
     readonly release: () => void,
+    /** この公開の回と候補（`resumeRepair` が、証拠を消した後の完了を保存済みの記録から確かめるため）。 */
+    readonly published?: RepairPublished,
   ) {
     super("unavailable");
     this.name = "RepairUnconfirmed";
@@ -308,11 +316,15 @@ export async function publishRepair(
           released = true;
           release();
         };
-        throw new RepairUnconfirmed(async () => {
-          const confirmed = await finish();
-          once();
-          return confirmed;
-        }, once);
+        throw new RepairUnconfirmed(
+          async () => {
+            const confirmed = await finish();
+            once();
+            return confirmed;
+          },
+          once,
+          { round: structuredClone(round), candidate: publish.candidate },
+        );
       }
     } finally {
       if (!retained) sealed.free();
@@ -324,6 +336,17 @@ export async function publishRepair(
 
 export type RepairResume = "none" | "saved" | "unpublished";
 
+/** この端末の検証済みの記録の最新の checkpoint が、同じ回の H+1・同じ候補か。 */
+async function savedRepaired(options: Options, { round, candidate }: RepairPublished) {
+  if (round.account_id !== options.accountId) return false;
+  const saved = await new LogStore(scope(options)).read();
+  return (
+    saved?.checkpoint?.candidate === candidate &&
+    saved.checkpoint.head.seq === round.range.head.seq + 1 &&
+    saved.head.seq >= saved.checkpoint.head.seq
+  );
+}
+
 /**
  * 保存した回の証拠から再開する（R-c 節の試験 14）。ログに同じ回・同じ候補の H+1 があれば、P まで読み直して
  * 範囲を検証し、H+1 を開いて保存し、後片付け（`settle`）を終えてから証拠を消す。H+1 を保存済みでも後片付けから
@@ -333,10 +356,18 @@ export async function resumeRepair(
   options: Options,
   kitKey: string,
   settle: RepairSettle,
+  published?: RepairPublished,
 ): Promise<RepairResume> {
   const { wasm, api, db, key } = options;
   const evidence = await loadRepairEvidence(db, api.origin, key.publicKey);
-  if (evidence === undefined) return "none";
+  if (evidence === undefined) {
+    // 直し 2（t387-2 の中）: 証拠の削除が確定した後に期限が来ると、再送は AbortError でも片付けは終わっている。
+    // 証拠は H+1 の保存と登録の完了の後にしか消えないので、この端末の検証済みの記録の H+1 が同じ回・同じ候補なら
+    // 完了と確かめる（登録の完了はやり直しても同じ）。合わなければ何も断定しない（L73）。
+    if (published === undefined || !(await savedRepaired(options, published))) return "none";
+    await settle();
+    return "saved";
+  }
   const { round, registrations, candidate } = evidence;
   if (evidence.kitKey !== kitKey || round.account_id !== options.accountId)
     throw new ApiFailure("conflict");

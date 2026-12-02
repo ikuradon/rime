@@ -135,7 +135,11 @@
     status = "保存した記録から、復旧の最後の確定を確かめています。";
     try {
       await releasing;
-      if (await recheckRepair(pageLifetime.signal, () => (status = storageBlockedMessage))) {
+      // 保った公開の回と候補を渡す（証拠の削除の確定の後に期限が来ても、検証済みの記録の H+1 から完了を確かめる）。
+      const published = unconfirmed?.retry.published;
+      if (
+        await recheckRepair(pageLifetime.signal, () => (status = storageBlockedMessage), published)
+      ) {
         releaseHeld();
         repairDone = true;
         done = true;

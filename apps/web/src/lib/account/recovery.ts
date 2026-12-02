@@ -3,7 +3,12 @@ import { registrationClient } from "./writer-client.ts";
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { SyncHead } from "@rime/api-types";
 import type { RepairCapsule } from "../sync/repair-capsule.ts";
-import { publishRepair, resumeRepair, type RepairResume } from "../sync/repair-publish.ts";
+import {
+  publishRepair,
+  resumeRepair,
+  type RepairPublished,
+  type RepairResume,
+} from "../sync/repair-publish.ts";
 import { ApiClient, ApiFailure, jobProtocol } from "../api/index.ts";
 import {
   acquireRegistration,
@@ -204,12 +209,15 @@ export class RecoveryBrowser {
     return publishRepair({ ...log, wasm: this.wasm }, kitKey, capsule, () => this.settleRepair());
   }
 
-  /** 公開の後・後片付けの前に失われた F9 を、保存した回の証拠から再開する（無ければ `none`）。 */
-  async resumeRepair(): Promise<RepairResume> {
+  /**
+   * 公開の後・後片付けの前に失われた F9 を、保存した回の証拠から再開する（無ければ `none`）。`published`
+   * （同じページが保った公開の回と候補）があれば、証拠が消えた後でも、検証済みの記録の H+1 から完了を確かめる。
+   */
+  async resumeRepair(published?: RepairPublished): Promise<RepairResume> {
     const identity = await loadPairingIdentity(this.db, this.api.origin, this.key.publicKey);
     if (!identity) return "none";
     const { log, kitKey } = await this.log();
-    return resumeRepair({ ...log, wasm: this.wasm }, kitKey, () => this.settleRepair());
+    return resumeRepair({ ...log, wasm: this.wasm }, kitKey, () => this.settleRepair(), published);
   }
 
   /** H+1 の保存の後の登録の完了。予約が既に無ければ何もしない（やり直してよい）。 */
