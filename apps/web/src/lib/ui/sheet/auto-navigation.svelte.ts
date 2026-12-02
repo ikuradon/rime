@@ -5,6 +5,8 @@
  *   止めている間の判断は、URL の `sheet=` ではなく、この数で決める。
  * - 最後の止めが外れたら、見張り（`watchSharedApprovals`）に見直しを一度頼む。
  * - 承認待ちの件数とリンクは、ルートの配線（`+layout.svelte`）が見張りから受けて、ここに写す。シートは上の帯に出す。
+ *   見張りが動いている間（版 2）は `approvals.watching` が真で、シートは帯の枠を先に確保する（R1d-2。帯の出し入れで
+ *   本文とボタンを動かさない）。
  * - 通知からの着地（R1c、`navigateLanding`）の最中かを、シートの制御が読む（着地はガードを通さない）。
  */
 import type { SurfaceHead } from "../approval-diagnostics.ts";
@@ -21,7 +23,11 @@ const holders = new Set<symbol>();
 const releaseListeners = new Set<() => void>();
 let landing: () => boolean = () => false;
 
-export const approvals = $state<{ pending: PendingApprovals | undefined }>({ pending: undefined });
+export const approvals = $state<{ pending: PendingApprovals | undefined; watching: boolean }>({
+  pending: undefined,
+  watching: false,
+});
+let watchers = 0;
 /** 止めている数（画面と試験の読み取り用。判断は `autoNavigationHeld()`）。 */
 export const autoNavigation = $state({ holds: 0 });
 
@@ -52,6 +58,19 @@ export function onAutoNavigationRelease(listener: () => void): () => void {
 
 export function setPendingApprovals(pending: PendingApprovals | undefined): void {
   approvals.pending = pending;
+}
+
+/** 見張りが動き始めた（版 2）。返した関数で終わりを知らせる（何度呼んでもよい）。 */
+export function startWatchingApprovals(): () => void {
+  watchers += 1;
+  approvals.watching = true;
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    watchers -= 1;
+    approvals.watching = watchers > 0;
+  };
 }
 
 /** ルートの配線が、通知からの着地の最中かを教える。 */

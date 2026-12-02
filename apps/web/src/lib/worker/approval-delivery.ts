@@ -72,3 +72,26 @@ export function approvalDelivery(
     }
   };
 }
+
+type Deliver = ReturnType<typeof approvalDelivery>;
+
+/**
+ * Test builds only (R1d-2 body, `RIME_PUSH_DELIVERY_DROP`): the approval hints sent by a push's own job handling go to
+ * `dropped` instead of `deliver`. The push marks the signal of its job handling with `scope`; every other delivery
+ * (a page-started resume, tick or decide, even for the same job at the same time) keeps `deliver`.
+ */
+export function dropInsidePush(
+  deliver: Deliver,
+  dropped: Deliver,
+): { changed: Deliver; scope: (signal: AbortSignal) => AbortSignal } {
+  const pushes = new WeakSet<AbortSignal>();
+  return {
+    changed: (account, job, signal) =>
+      (pushes.has(signal) ? dropped : deliver)(account, job, signal),
+    scope: (signal) => {
+      const scoped = AbortSignal.any([signal]);
+      pushes.add(scoped);
+      return scoped;
+    },
+  };
+}
