@@ -693,7 +693,8 @@ export class SharedWorker {
             signal.throwIfAborted();
             // Test builds only: the condition folds to false in every other build, which drops the hook's call.
             const scoped =
-              RIME_PUSH_DELIVERY_DROP !== undefined &&
+              // `typeof … === "boolean"`: safe where the constant is not defined (other packages' tests).
+              typeof RIME_PUSH_DELIVERY_DROP === "boolean" &&
               RIME_PUSH_DELIVERY_DROP &&
               delivery !== undefined
                 ? (this.options.pushSignal?.(signal) ?? signal)
