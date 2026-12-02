@@ -188,11 +188,12 @@
 
 <style>
   .digits {
-    --group-gap: 1rem;
-    --code-font: 1.25rem ui-monospace, monospace;
+    --group-gap: min(1rem, 5cqi);
+    --code-font: 700 min(1.875rem, 15cqi) / 1.2 ui-monospace, monospace;
     position: relative;
     container-type: inline-size;
     max-inline-size: 23rem;
+    overflow: clip;
   }
   .digits input {
     --advance: 12.5cqi;
@@ -205,7 +206,6 @@
     min-width: 0;
     margin: 0;
     padding: 0 0 0 calc(var(--advance) / 2 - 0.5ch);
-    clip-path: inset(0 calc(var(--advance) / 2) 0 0);
     border: 0;
     color: transparent;
     caret-color: transparent;
@@ -236,7 +236,7 @@
     position: absolute;
     inset-inline-start: 50%;
     inset-block-start: 50%;
-    width: 0.45rem;
+    width: min(0.45rem, var(--group-gap) / 2);
     height: 1px;
     background: var(--muted);
     content: "";
@@ -254,7 +254,7 @@
     position: relative;
     display: grid;
     place-items: center;
-    min-block-size: 2.625rem;
+    min-block-size: clamp(42px, 2.625rem, 20cqi);
     border-inline-start: 1px solid transparent;
   }
   .cells span + span {
