@@ -91,6 +91,10 @@ export default defineConfig(({ command }) => ({
     RIME_NOTIFICATION_PROBE: JSON.stringify(process.env["VITE_RIME_NOTIFICATION_PROBE"] === "1"),
     RIME_UI_HARNESS: JSON.stringify(uiHarness),
     RIME_LEAVE_CONFIRM: JSON.stringify(leaveConfirm),
+    // R1d-2 本体の試し: SW の push の処理の中の承認の知らせを落とす（試験用のビルドだけ。`check-ui-harness.mjs`）。
+    RIME_PUSH_DELIVERY_DROP: JSON.stringify(
+      uiHarness && process.env["VITE_RIME_PUSH_DELIVERY_DROP"] === "1",
+    ),
   },
   server: {
     port: 5173,

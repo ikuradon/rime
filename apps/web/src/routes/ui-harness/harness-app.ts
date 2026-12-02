@@ -11,6 +11,8 @@
  * 作り物のアカウントは版 1（`protocol: 1`）で、承認の見張り（版 2 だけ）は動かない。
  * `clients.shared` のときだけ版 2 にする（承認の見張りは、空の承認待ちの箱を読むだけ）。
  * `devices: "http"` は要求の時間切れを試すために `ApiClient` を使う。
+ * `approvals: true` も版 2 にし、承認の見張りが読む箱を持たせる。試験が箱に行を置き、照合は箱の行に合う答えを
+ * 返す（R1d-2 本体。`harness-approvals.ts`）。
  */
 import type { DeviceInfo, DeviceList } from "@rime/api-types";
 import { ApiClient } from "../../lib/api/index.ts";
@@ -25,6 +27,7 @@ import { WorkerDiagnostics } from "../../lib/worker/diagnostics.ts";
 import { harnessClientEnv, SIGNER, USER, type HarnessClientsConfig } from "./harness-clients.ts";
 import { harnessConnectEnv, type HarnessConnectConfig } from "./harness-connect.ts";
 import { harnessDeviceEnv, type HarnessDevicesConfig } from "./harness-devices.ts";
+import { harnessApprovalRequest, installApprovalHooks } from "./harness-approvals.ts";
 import { harnessHooks } from "./harness-state.svelte.ts";
 
 interface HarnessAppConfig {
@@ -46,6 +49,8 @@ interface HarnessAppConfig {
   clients?: HarnessClientsConfig;
   /** 端末の照合の作り物の形（`devices` と一緒に使う。`staged` は観測の点ごとに止める。UI-S5a）。 */
   sas?: HarnessDevicesConfig["sas"];
+  /** 版 2 の承認の見張りを、試験が行を置く承認待ちの箱で動かす（R1d-2 本体）。 */
+  approvals?: boolean;
 }
 
 const KEY = "rimeUiHarnessApp";
@@ -72,12 +77,18 @@ function failing(): Promise<never> {
 function fakeAccount(config: HarnessAppConfig, log: PermissionLog | undefined): Account {
   const clients = config.clients;
   const useHttp = config.devices === "http";
-  const protocol = clients?.shared === true ? 2 : 1;
+  const approvals = config.approvals === true;
+  const protocol = clients?.shared === true || approvals ? 2 : 1;
+  // 照合の段階の作り物（UI-S5a の N13）: R1c で着く確認ページ（版 1）が承認の箱を開けるよう、保存だけを持たせる。
+  // 版 2 の承認の見張りも、この保存の承認待ちの箱を読む。
+  const db =
+    config.sas === "staged" || approvals || clients?.shared === true ? new Connection() : undefined;
   const api = {
     protocol,
     origin: location.origin,
     now: () => Math.floor(Date.now() / 1000),
-    request: failing,
+    request:
+      approvals && db !== undefined ? harnessApprovalRequest(db, "a".repeat(64), self) : failing,
     withRequestTimeout: () => api,
     withSignal: () => api,
     interruptOnAbort: () => api,
@@ -88,8 +99,7 @@ function fakeAccount(config: HarnessAppConfig, log: PermissionLog | undefined): 
     key: { publicKey: self },
     api: useHttp ? new ApiClient(location.origin, protocol, signer) : api,
   };
-  // 照合の段階の作り物（UI-S5a の N13）: R1c で着く確認ページ（版 1）が承認の箱を開けるよう、保存だけを持たせる。
-  const staged = config.sas === "staged" ? { rt: { db: new Connection() } } : {};
+  const staged = db === undefined ? {} : { rt: { db } };
   if (clients === undefined) return { ...account, ...staged } as unknown as Account;
   // 接続アプリのページの `settings()` が読む鍵と、版 2 の承認の見張りが読む保存（空の承認待ちの箱）。
   return {
@@ -97,7 +107,7 @@ function fakeAccount(config: HarnessAppConfig, log: PermissionLog | undefined): 
     // 作り物の権限ログ（ブロック・切断の追記と、結果不明の印の「確かめる」が読む。UI-S6b）。
     log: log ?? {},
     identity: { signer: { groupKey: SIGNER }, user: { groupKey: USER } },
-    ...(clients.shared === true ? { rt: { db: new Connection() } } : {}),
+    ...staged,
   } as unknown as Account;
 }
 
@@ -174,6 +184,7 @@ export async function startHarnessApp(app: AppState): Promise<void> {
       db.close();
     }
   };
+  if (config.approvals === true) installApprovalHooks();
   if (config.hold === true) return;
   setTimeout(() => {
     finish(app, config);

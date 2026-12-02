@@ -73,9 +73,9 @@ function setup() {
   const list = vi
     .spyOn(SharedMailbox.prototype, "list")
     .mockImplementation(() => Promise.resolve(rows));
-  vi.spyOn(SharedMailbox.prototype, "read").mockImplementation(({ job: id }) =>
-    Promise.resolve(rows.find((r) => r.job === id)),
-  );
+  const read = vi
+    .spyOn(SharedMailbox.prototype, "read")
+    .mockImplementation(({ job: id }) => Promise.resolve(rows.find((r) => r.job === id)));
   const request = vi.fn<(_method: string, path: string) => Promise<JobOutcome>>((_method, path) => {
     const projected = rows.find((r) => path === `/v1/jobs/${r.job}/outcome`);
     if (projected === undefined) throw new Error("unexpected job");
@@ -105,6 +105,7 @@ function setup() {
   };
   return {
     doc,
+    page,
     location,
     start,
     check,
@@ -112,6 +113,7 @@ function setup() {
     banner,
     request,
     list,
+    read,
     serviceWorker,
     channels,
     controller,
@@ -464,3 +466,384 @@ test("R1d-2: a MessageChannel that cannot be created leaves the tick, the read a
   expect(r.navigate).toHaveBeenCalledOnce();
   stop();
 });
+
+// R1d-2 body (docs/r1d2-plan.md 1): the foreground period reads the mailbox without any hint.
+function wakes(r: ReturnType<typeof setup>): number {
+  return r.postMessage.mock.calls.filter(
+    ([message]) => (message as { type?: string }).type === "approval.tick",
+  ).length;
+}
+
+test("R1d-2 body: an empty foreground reads every 2 s without a worker wake or a server request, and a saved approval with no hint is found and opened", async () => {
+  const r = setup();
+  r.setRows([]);
+  const local = vi.fn<(event: string, details?: Record<string, unknown>) => void>();
+  const { stop } = watchSharedApprovals(r.verified, r.navigate, r.banner, {
+    diagnostics: { local },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  const ticks = wakes(r);
+  const reads = r.list.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(60_000);
+  // At most 30 reads a minute, and nothing else: no tick, no outcome, no row.
+  expect(r.list.mock.calls.length - reads).toBe(30);
+  expect(wakes(r)).toBe(ticks);
+  expect(r.request).not.toHaveBeenCalled();
+  expect(local.mock.calls.map(([event]) => event)).not.toContain("approval-found");
+  // The worker saved a ready form but its hints never arrived (iPhone, 12/01).
+  r.setRows([row()]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(r.navigate).toHaveBeenCalledExactlyOnceWith(confirmUrl(account, job, 2000));
+  expect(r.request).toHaveBeenCalledOnce();
+  expect(wakes(r)).toBe(ticks);
+  expect(local.mock.calls.find(([event]) => event === "approval-found")?.[1]).toEqual({
+    job,
+    fence: 1,
+    trigger: "timer",
+    doc: pageDocument,
+  });
+  stop();
+});
+
+test("R1d-2 body: on another screen the period offers the banner only; the first tick after the discovery is the pending recheck about 5 s later", async () => {
+  const r = setup();
+  r.location.pathname = "/clients";
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const ticks = wakes(r);
+  r.setRows([row()]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(r.banner).toHaveBeenLastCalledWith(1, confirmUrl(account, job, 2000), {
+    count: 1,
+    job,
+    fence: 1,
+  });
+  expect(r.navigate).not.toHaveBeenCalled();
+  // The discovery checks the outcome once and sends no tick of its own.
+  expect(r.request).toHaveBeenCalledOnce();
+  expect(wakes(r)).toBe(ticks);
+  await vi.advanceTimersByTimeAsync(4999);
+  expect(wakes(r)).toBe(ticks);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(wakes(r)).toBe(ticks + 1);
+  // Repeated reads of the same row neither redraw the banner nor ask again outside that recheck.
+  const banners = r.banner.mock.calls.length;
+  const requests = r.request.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(4000);
+  expect(r.banner.mock.calls.length).toBe(banners);
+  expect(r.request.mock.calls.length).toBe(requests);
+  // A row that went away (submitted elsewhere) leaves the count at the next read.
+  r.setRows([{ ...row(), phase: "submitted" }]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(r.banner.mock.lastCall?.[0]).toBe(0);
+  expect(r.banner.mock.lastCall?.[1]).toBeUndefined();
+  stop();
+});
+
+type Lifecycle = (r: ReturnType<typeof setup>) => void;
+const hideDocument: Lifecycle = (r) => {
+  r.doc.visibilityState = "hidden";
+  r.doc.dispatchEvent(new Event("visibilitychange"));
+};
+const showDocument: Lifecycle = (r) => {
+  r.doc.visibilityState = "visible";
+  r.doc.dispatchEvent(new Event("visibilitychange"));
+};
+test.each([
+  ["hidden", hideDocument, showDocument],
+  [
+    "pagehide",
+    (r: ReturnType<typeof setup>) => r.page.dispatchEvent(new Event("pagehide")),
+    (r: ReturnType<typeof setup>) => r.page.dispatchEvent(new Event("pageshow")),
+  ],
+  [
+    "freeze",
+    (r: ReturnType<typeof setup>) => r.doc.dispatchEvent(new Event("freeze")),
+    (r: ReturnType<typeof setup>) => r.doc.dispatchEvent(new Event("resume")),
+  ],
+] as const)(
+  "R1d-2 body: %s stops the period; the return reads at once",
+  async (_label, leave, back) => {
+    const r = setup();
+    r.setRows([]);
+    const { stop } = r.start();
+    await vi.advanceTimersByTimeAsync(0);
+    leave(r);
+    await vi.advanceTimersByTimeAsync(0);
+    const reads = r.list.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(r.list.mock.calls.length).toBe(reads);
+    back(r);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.list.mock.calls.length).toBe(reads + 1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(r.list.mock.calls.length).toBe(reads + 2);
+    stop();
+  },
+);
+
+test("R1d-2 body: a read that started before the page was hidden is neither shown nor followed", async () => {
+  const r = setup();
+  r.setRows([]);
+  const local = vi.fn<(event: string, details?: Record<string, unknown>) => void>();
+  const { stop } = watchSharedApprovals(r.verified, r.navigate, r.banner, {
+    diagnostics: { local },
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  const late = Promise.withResolvers<SharedApprovalRow[]>();
+  r.list.mockImplementationOnce(() => late.promise);
+  await vi.advanceTimersByTimeAsync(2000);
+  r.doc.visibilityState = "hidden";
+  r.doc.dispatchEvent(new Event("visibilitychange"));
+  late.resolve([row()]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.banner).not.toHaveBeenCalledWith(1, expect.anything(), expect.anything());
+  expect(r.navigate).not.toHaveBeenCalled();
+  expect(local.mock.calls.map(([event]) => event)).not.toContain("approval-found");
+  // Back in the foreground, the new read finds it.
+  r.setRows([row()]);
+  r.doc.visibilityState = "visible";
+  r.doc.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.navigate).toHaveBeenCalledOnce();
+  expect(local.mock.calls.find(([event]) => event === "approval-found")?.[1]).toMatchObject({
+    trigger: "visible",
+  });
+  stop();
+});
+
+test("R1d-2 body: focus and resume only read; neither wakes the worker nor asks again for a known approval", async () => {
+  const r = setup();
+  r.location.pathname = "/clients";
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const ticks = wakes(r);
+  const requests = r.request.mock.calls.length;
+  const reads = r.list.mock.calls.length;
+  r.page.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(0);
+  r.doc.dispatchEvent(new Event("resume"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.list.mock.calls.length).toBe(reads + 2);
+  expect(wakes(r)).toBe(ticks);
+  expect(r.request.mock.calls.length).toBe(requests);
+  // A new fence found by focus is checked once, still without a tick.
+  r.setRows([row(job, 2000, 2)]);
+  r.page.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.request.mock.calls.length).toBe(requests + 1);
+  expect(wakes(r)).toBe(ticks);
+  stop();
+});
+
+test("R1d-2 body: failed reads wait 5, 10 and 15 s and keep the last count; a success returns to 2 s", async () => {
+  const r = setup();
+  r.location.pathname = "/clients";
+  // An outcome that no longer matches leaves no pending recheck: only the period reads.
+  r.request.mockImplementation(() =>
+    Promise.resolve({ state: "completed", job_id: job, session_applied: false } as JobOutcome),
+  );
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.banner).toHaveBeenLastCalledWith(1, expect.any(String), expect.anything());
+  const banners = r.banner.mock.calls.length;
+  r.list.mockImplementation(() => Promise.reject(new Error("blocked")));
+  const at = (): number => r.list.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(2000);
+  const first = at();
+  for (const wait of [5000, 10_000, 15_000, 15_000]) {
+    const before = at();
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each wait follows the previous failure
+    await vi.advanceTimersByTimeAsync(wait - 1);
+    expect(at()).toBe(before);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- as above
+    await vi.advanceTimersByTimeAsync(1);
+    expect(at()).toBe(before + 1);
+  }
+  expect(at()).toBeGreaterThan(first);
+  // A failed read is not "0 waiting".
+  expect(r.banner.mock.calls.length).toBe(banners);
+  r.list.mockImplementation(() => Promise.resolve([]));
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(r.banner.mock.lastCall?.[0]).toBe(0);
+  expect(r.banner.mock.lastCall?.[1]).toBeUndefined();
+  const settled = at();
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(at()).toBe(settled + 1);
+  stop();
+});
+
+test("R1d-2 body: triggers during a read fold into one follow-up read, which wakes only if one of them wakes", async () => {
+  const r = setup();
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  const ticks = wakes(r);
+  const slow = Promise.withResolvers<SharedApprovalRow[]>();
+  r.list.mockImplementationOnce(() => slow.promise);
+  r.page.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(0);
+  const reads = r.list.mock.calls.length;
+  r.page.dispatchEvent(new Event("focus"));
+  r.doc.dispatchEvent(new Event("resume"));
+  sendHint(r.channels.get(SHARED_APPROVAL_CHANNEL));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.list.mock.calls.length).toBe(reads);
+  slow.resolve([]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.list.mock.calls.length).toBe(reads + 1);
+  expect(wakes(r)).toBe(ticks);
+  // A pageshow among them makes the one follow-up a waking check.
+  const slower = Promise.withResolvers<SharedApprovalRow[]>();
+  r.list.mockImplementationOnce(() => slower.promise);
+  r.page.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(0);
+  r.page.dispatchEvent(new Event("focus"));
+  r.page.dispatchEvent(new Event("pageshow"));
+  slower.resolve([]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(r.list.mock.calls.length).toBe(reads + 3);
+  expect(wakes(r)).toBe(ticks + 1);
+  stop();
+});
+
+test("R1d-2 body: a held sheet gets the count without navigation; two watchers that share one location navigate once", async () => {
+  const r = setup();
+  r.setRows([]);
+  let holding = true;
+  const first = watchSharedApprovals(r.verified, r.navigate, r.banner, { held: () => holding });
+  const second = watchSharedApprovals(r.verified, r.navigate, r.banner, { held: () => holding });
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row()]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(r.navigate).not.toHaveBeenCalled();
+  expect(r.banner).toHaveBeenLastCalledWith(1, confirmUrl(account, job, 2000), {
+    count: 1,
+    job,
+    fence: 1,
+  });
+  holding = false;
+  first.recheck();
+  second.recheck();
+  await vi.advanceTimersByTimeAsync(0);
+  // Both share this stub's location: the first moves it to /confirm, so the second stays. Two real windows each
+  // navigate once (`e2e/approval-poll.spec.ts`); the decision stays single in the confirmation and its save.
+  expect(r.navigate).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(r.navigate).toHaveBeenCalledOnce();
+  first.stop();
+  second.stop();
+});
+
+// 直し 1（t365）
+test.each([
+  "/history",
+  "/settings",
+  "/settings/notifications",
+  "/settings/transfer",
+  "/ui-harness",
+])("R1d-2 fix 1: automatic navigation is for home only; %s gets the banner", async (pathname) => {
+  const r = setup();
+  r.location.pathname = pathname;
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row()]);
+  await vi.advanceTimersByTimeAsync(2000);
+  sendHint(r.channels.get(SHARED_APPROVAL_CHANNEL));
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(r.navigate).not.toHaveBeenCalled();
+  expect(r.banner).toHaveBeenLastCalledWith(1, confirmUrl(account, job, 2000), {
+    count: 1,
+    job,
+    fence: 1,
+  });
+  stop();
+});
+
+test.each([
+  [
+    "freeze",
+    (r: ReturnType<typeof setup>) => r.doc.dispatchEvent(new Event("freeze")),
+    (r: ReturnType<typeof setup>) => r.doc.dispatchEvent(new Event("resume")),
+  ],
+  [
+    "pagehide",
+    (r: ReturnType<typeof setup>) => r.page.dispatchEvent(new Event("pagehide")),
+    (r: ReturnType<typeof setup>) => r.page.dispatchEvent(new Event("pageshow")),
+  ],
+] as const)(
+  "R1d-2 fix 2: a read that settles after %s while still visible sets no clock until the return",
+  async (_label, leave, back) => {
+    const r = setup();
+    r.setRows([]);
+    const { stop } = r.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const late = Promise.withResolvers<SharedApprovalRow[]>();
+    r.list.mockImplementationOnce(() => late.promise);
+    await vi.advanceTimersByTimeAsync(2000);
+    const reads = r.list.mock.calls.length;
+    leave(r);
+    late.resolve([]);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(r.list.mock.calls.length).toBe(reads);
+    // Triggers that only read stay off while stopped.
+    r.page.dispatchEvent(new Event("focus"));
+    sendHint(r.channels.get(SHARED_APPROVAL_CHANNEL));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.list.mock.calls.length).toBe(reads);
+    back(r);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.list.mock.calls.length).toBe(reads + 1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(r.list.mock.calls.length).toBe(reads + 2);
+    stop();
+  },
+);
+
+test("R1d-2 fix 3: no landing when the deadline passes during the last mailbox read", async () => {
+  const r = setup();
+  let now = 1000;
+  Object.assign(r.verified.api, { now: () => now });
+  r.setRows([]);
+  const { stop } = r.start();
+  await vi.advanceTimersByTimeAsync(0);
+  r.setRows([row(job, 2000)]);
+  r.read.mockImplementation(() => {
+    now = 2001;
+    return Promise.resolve(row(job, 2000));
+  });
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(r.read).toHaveBeenCalled();
+  expect(r.navigate).not.toHaveBeenCalled();
+  stop();
+});
+
+// 直し 2（t365-2 の 3）
+test.each([
+  ["freeze", (r: ReturnType<typeof setup>) => r.doc.dispatchEvent(new Event("freeze"))],
+  ["pagehide", (r: ReturnType<typeof setup>) => r.page.dispatchEvent(new Event("pagehide"))],
+  [
+    "hidden",
+    (r: ReturnType<typeof setup>) => {
+      r.doc.visibilityState = "hidden";
+      r.doc.dispatchEvent(new Event("visibilitychange"));
+    },
+  ],
+] as const)(
+  "R1d-2 fix 2/3: a worker lookup that settles after %s sends no tick and reads nothing",
+  async (_label, leave) => {
+    const r = setup();
+    const lookup = Promise.withResolvers<{ scope: string; active: typeof r.controller }>();
+    Object.assign(r.serviceWorker, { getRegistration: () => lookup.promise });
+    const { stop } = r.start();
+    await vi.advanceTimersByTimeAsync(0);
+    leave(r);
+    lookup.resolve({ scope: `${origin}/`, active: r.controller });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(wakes(r)).toBe(0);
+    expect(r.list).not.toHaveBeenCalled();
+    stop();
+  },
+);

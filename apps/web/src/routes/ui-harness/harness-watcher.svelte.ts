@@ -51,6 +51,12 @@ const outcome: JobOutcome = {
   session_applied: false,
 };
 
+const harnessOptions = {
+  mailbox: { list: () => Promise.resolve([row]), read: () => Promise.resolve(row) },
+  // 試しのページ（`/ui-harness`）を、自動遷移のあるホームとして扱う。
+  home: (pathname: string) => pathname === "/ui-harness",
+};
+
 export function startHarnessWatcher(): () => void {
   const gate = Promise.withResolvers<void>();
   let answered = false;
@@ -84,7 +90,7 @@ export function startHarnessWatcher(): () => void {
       void goto(resolve(`/confirm?${target.searchParams.toString()}`));
     },
     () => {},
-    { mailbox: { list: () => Promise.resolve([row]), read: () => Promise.resolve(row) } },
+    harnessOptions,
   );
   watch.running = true;
   return () => {

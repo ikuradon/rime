@@ -176,7 +176,25 @@
   {#if controller.notice !== null}
     <p class="sheet-notice" role="status">{controller.notice}</p>
   {/if}
-  {#if approvals.pending !== undefined}
+  {#if approvals.watching}
+    <!-- 承認の見張り（版 2）が動いている間は、帯の枠を開いた時から確保する（R1d-2）。帯の表示・件数の更新・消去で
+         本文・フッター・ボタンの位置を動かさない。空の枠は操作も読み上げもされない。件数の変化は polite で知らせ、
+         焦点は動かさない。 -->
+    <div
+      class="sheet-approvals slot"
+      class:empty={approvals.pending === undefined}
+      aria-live="polite"
+    >
+      {#if approvals.pending !== undefined}
+        <span class="sheet-approvals-line">
+          <Icon name="lock" size="s" />
+          <a href={resolve(`/confirm?${approvals.pending.query}`)} onclick={requestedFromBand}>
+            承認待ちが {approvals.pending.count} 件あります
+          </a>
+        </span>
+      {/if}
+    </div>
+  {:else if approvals.pending !== undefined}
     <p class="sheet-approvals">
       <Icon name="lock" size="s" />
       <a href={resolve(`/confirm?${approvals.pending.query}`)} onclick={requestedFromBand}>
@@ -293,6 +311,42 @@
     align-items: center;
     gap: 0.4rem;
     background: var(--violet-bg);
+  }
+
+  /*
+   * 見張りが動いている間の枠（R1d-2）。高さは、見えない最長の文（`::before`、件数 999）と同じ升に重ねた実際の文の
+   * 高い方で決まる。最長の文の高さは幅と文字の大きさだけで決まり、シートを開いている間は変わらないので、帯の表示・
+   * 件数の更新・消去で枠の高さは変わらない。拡大文字や狭い幅では、最長の文の折り返しの分だけ最初から高く、
+   * 実際の文も省略せずに折り返して全文を出す。
+   */
+  .sheet-approvals.slot {
+    display: grid;
+    align-items: center;
+  }
+
+  .sheet-approvals.slot::before {
+    content: "承認待ちが 999 件あります";
+    grid-area: 1 / 1;
+    /* アイコン（16px）と間の分だけ下げる。読み上げ・操作の対象にしない。 */
+    padding-inline-start: calc(16px + 0.4rem);
+    visibility: hidden;
+  }
+
+  .sheet-approvals-line {
+    display: flex;
+    grid-area: 1 / 1;
+    align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
+  }
+
+  .sheet-approvals-line a {
+    min-width: 0;
+  }
+
+  .sheet-approvals.empty {
+    border-bottom-color: transparent;
+    background: transparent;
   }
 
   .sheet-body {

@@ -22,6 +22,8 @@ export interface HarnessApp {
   };
   /** 端末の照合の作り物を観測の点ごとに止める（`harness-devices.ts` の `sas: "staged"`。UI-S5a）。 */
   sas?: "staged";
+  /** 版 2 の承認の見張りを、試験が行を置く承認待ちの箱で動かす（`harness-approvals.ts`。R1d-2 本体）。 */
+  approvals?: boolean;
 }
 
 /** この窓の文書（再読み込みの後も）を、作り物の起動で始める。`page.goto` より前に呼ぶ。 */
