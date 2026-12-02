@@ -35,7 +35,15 @@ test.describe("iPhone width", () => {
     await expect(form.locator('[aria-hidden="true"] span')).toHaveCount(8);
     await form.screenshot({ path: info.outputPath("iphone-empty.png") });
 
-    await field.pressSequentially("0123456");
+    await field.pressSequentially("0123");
+    const fourth = form.locator(".group").first().locator("span").last();
+    const fifth = form.locator(".group").last().locator("span").first();
+    await expect(fifth).toHaveClass(/\bactive\b/u);
+    await field.press("ArrowLeft");
+    await expect(fourth).toHaveClass(/\bcaret-before\b/u);
+    await field.press("ArrowRight");
+    await expect(fifth).toHaveClass(/\bcaret-center\b/u);
+    await field.pressSequentially("456");
     await expect(submit).toBeDisabled();
     await field.pressSequentially("7");
     await expect(field).toHaveValue("01234567");
@@ -48,12 +56,13 @@ test.describe("iPhone width", () => {
     await expect(field).toHaveValue("0123456");
     await expect(submit).toBeDisabled();
     await expect(form.getByText("8 桁を入力しました")).toHaveCount(0);
-    await paste(page, "０９８７−６５４３");
+    await paste(page, "　０９８７−６５４３ ");
     await expect(field).toHaveValue("09876543");
     await expect(form.getByText("8 桁を入力しました")).toHaveAttribute("aria-live", "polite");
     expect(await field.evaluate((el: HTMLInputElement) => el.selectionStart)).toBe(8);
     await field.press("Shift+ArrowLeft");
     await paste(page, "⑦");
+    await expect(field).toHaveAttribute("aria-invalid", "true");
     await expect(form.getByText("数字だけを入力してください。")).toHaveAttribute(
       "aria-live",
       "polite",
@@ -66,6 +75,7 @@ test.describe("iPhone width", () => {
     await expect(field).toHaveValue("0987654");
     await paste(page, "00000000");
     await expect(field).toHaveValue("00000000");
+    await expect(field).toHaveAttribute("aria-invalid", "false");
     expect(await devicesLog(page)).toMatchObject({ sasCalls: 0 });
     await form.screenshot({ path: info.outputPath("iphone-filled.png") });
     await submit.click();
@@ -77,6 +87,75 @@ test.describe("iPhone width", () => {
     expect(errors).toEqual([]);
   });
 });
+
+for (const width of [390, 320]) {
+  const height = width === 320 ? 568 : 844;
+  test.describe(`code layout at ${width}px`, () => {
+    test.use({ ...iPhone, viewport: { width, height } });
+
+    // Apple's largest Dynamic Type Body size (AX5) is 53pt at a 17pt default.
+    for (const scale of ["100%", "200%", "312%"]) {
+      test(`fits all eight bold digits on one row at ${scale} root text size`, async ({ page }) => {
+        await start(page);
+        await page.evaluate((size) => {
+          document.documentElement.style.fontSize = size;
+        }, scale);
+        const sheet = await openAdd(page);
+        const field = sheet.getByRole("textbox", { name: "照合コード（8 桁の数字）" });
+        await field.fill("01234567");
+        await field.blur();
+
+        const groups = sheet.locator(".cells .group");
+        await expect(groups).toHaveCount(2);
+        await groups.first().evaluate((group) => {
+          group.scrollIntoView({ block: "center" });
+        });
+        const first = await groups.first().boundingBox();
+        const second = await groups.last().boundingBox();
+        const body = await sheet.locator(".sheet-body").boundingBox();
+        if (!first || !second || !body) throw new Error("The code groups must have layout boxes");
+        expect(first.y).toBeCloseTo(second.y, 0);
+        expect(first.x).toBeGreaterThanOrEqual(Math.max(0, body.x));
+        expect(first.x + first.width).toBeLessThan(second.x);
+        expect(second.x + second.width).toBeLessThanOrEqual(Math.min(width, body.x + body.width));
+        for (const group of [first, second]) {
+          // Allow CSS pixel rounding at the scroll container's clip edge.
+          expect(group.y).toBeGreaterThanOrEqual(Math.max(0, body.y) - 1);
+          expect(group.y + group.height).toBeLessThanOrEqual(
+            Math.min(height, body.y + body.height) + 1,
+          );
+        }
+
+        const digits = groups.locator("span");
+        await expect(digits).toHaveText(["0", "1", "2", "3", "4", "5", "6", "7"]);
+        const layout = await digits.evaluateAll((slots) =>
+          slots.map((slot) => {
+            const range = document.createRange();
+            range.selectNodeContents(slot);
+            const text = range.getBoundingClientRect();
+            const cell = slot.getBoundingClientRect();
+            const style = getComputedStyle(slot);
+            return {
+              fontSize: Number(style.fontSize.replace("px", "")),
+              fontWeight: style.fontWeight,
+              fits:
+                text.width > 0 &&
+                text.left >= cell.left &&
+                text.right <= cell.right &&
+                text.top >= cell.top &&
+                text.bottom <= cell.bottom,
+            };
+          }),
+        );
+        for (const digit of layout) {
+          expect(digit.fits).toBe(true);
+          expect(digit.fontWeight).toBe("700");
+          expect(digit.fontSize).toBeGreaterThanOrEqual(scale === "100%" ? 30 : 28);
+        }
+      });
+    }
+  });
+}
 
 test("desktop legacy mode accepts typing and paste in both directions", async ({ page }, info) => {
   await start(page);
