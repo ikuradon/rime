@@ -12,6 +12,7 @@ import {
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import {
   firstLocalLog,
+  plainCheckpoint,
   readLatest,
   repairLimits,
   sameHead,
@@ -147,7 +148,7 @@ function checkRange(
       const next =
         first.kind === "record"
           ? anchor.extend([first.record.header], row.members)
-          : anchor.follow(first);
+          : anchor.follow(plainCheckpoint(first));
       failed = next.head;
       next.free();
     } catch {

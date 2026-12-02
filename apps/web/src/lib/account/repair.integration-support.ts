@@ -24,7 +24,7 @@ import { settingsOf } from "../ui/session-support.ts";
 import { wasmForSync } from "../sync/signed-record-support.ts";
 import { checkpointState } from "../sync/checkpoint.ts";
 import { memberRoles } from "../sync/rotate.ts";
-import { emptyState } from "../sync/state.ts";
+import { carriedApprovalIndex, emptyState, type State } from "../sync/state.ts";
 import type { launchDeviceServer } from "./integration-support.ts";
 import { fixtureRecipient } from "./integration-support.ts";
 import { devices, KitEnrollment } from "./index.ts";
@@ -220,12 +220,14 @@ async function lastCheckpoint(
 }
 
 /**
- * 試験だけの書き手: 現行の規則の印を付けた通常の世代の公開（範囲 X〜H の中の通常の checkpoint）。状態は空で、
- * メンバーは今の端末一覧の役割。書き手の記録は X で止まっているので、製品の rotate は使えない。
+ * 試験だけの書き手: 現行の規則の印を付けた通常の世代の公開（範囲 X〜H の中の通常の checkpoint、または checkpoint の X）。
+ * 本文は `body`（既定は空の状態）、持ち越しの印は本文の承認・履歴の印。メンバーは今の端末一覧の役割。書き手の記録は
+ * X で止まっているので、製品の rotate は使えない。
  */
 export async function rotateMarked(
   owner: Pick<Account, "api" | "key" | "accountId">,
   after: SyncHead,
+  body: State = emptyState(),
 ): Promise<SyncHead> {
   const wasm = await kitWasm();
   const { api, key, accountId } = owner;
@@ -233,9 +235,11 @@ export async function rotateMarked(
   const list = await devices(api);
   const { publishers, recoverers } = memberRoles(list, api.now());
   const next = epoch + 1;
+  const keys = wasm.EpochKeys.generate(accountId, BigInt(next));
+  const carried = [...carriedApprovalIndex(keys, body).keys()];
   const sealed = wasm.sealCheckpoint(
     key,
-    wasm.EpochKeys.generate(accountId, BigInt(next)),
+    keys,
     {
       member_version: memberVersion,
       members: [...publishers, ...recoverers],
@@ -244,10 +248,10 @@ export async function rotateMarked(
       base: after,
       candidate: wasm.newCandidate(),
       created_at: api.now(),
-      carried_tags: [],
+      carried_tags: carried,
       rules_id: currentSyncRules().rules_id,
     },
-    checkpointState(emptyState(), [], 3),
+    checkpointState(body, [], 3),
     [],
   );
   try {

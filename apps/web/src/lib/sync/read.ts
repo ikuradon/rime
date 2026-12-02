@@ -514,6 +514,19 @@ function adopt(row: LocalLog, next: LocalLog): void {
   Object.assign(row, next);
 }
 
+/**
+ * 範囲の entry（`kind` 付き）から、WASM の `Checkpoint`（header・info・parts・wraps だけ）を作る。WASM は未知の項目を
+ * 拒否するので、通常の follow／open と R-c1 の H+1 には、この形で渡す。
+ */
+export function plainCheckpoint({
+  header,
+  info,
+  parts,
+  wraps,
+}: Extract<RepairEntry, { kind: "checkpoint" }>): Checkpoint {
+  return { header, info, parts, wraps };
+}
+
 function entryHeader(entry: SyncEntry | RepairEntry) {
   if (entry.kind === "record") return entry.record.header;
   return entry.header;
@@ -575,7 +588,7 @@ function publicHead(
       )
         return undefined;
       wasm.checkCheckpointInfo(info);
-      next = anchor.follow(entry);
+      next = anchor.follow(plainCheckpoint(entry));
     }
     try {
       return { ...next.head };
@@ -778,9 +791,8 @@ function repairedRow(
   checkpoint: Extract<RepairEntry, { kind: "checkpoint" }>,
 ): LocalLog | undefined {
   const { wasm, key, accountId } = reader;
-  const { header, info, parts, wraps } = checkpoint;
-  // 範囲の entry と違い、H+1 は種類の印の無い checkpoint として渡す。
-  const candidate: Checkpoint = { header, info, parts, wraps };
+  const { header, info, wraps } = checkpoint;
+  const candidate = plainCheckpoint(checkpoint);
   const anchor = wasm.TrustAnchor.fromBytes(previous.anchor);
   try {
     let followed;
