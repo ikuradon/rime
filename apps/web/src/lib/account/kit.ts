@@ -250,6 +250,7 @@ export async function recoverySource(
   origin: string,
   bytes: Uint8Array,
   fetcher?: typeof fetch,
+  protocol: 1 | 2 = jobProtocol,
 ): Promise<{ api: ApiClient; source: ReshareSource; signerKey: string }> {
   const file = readKitFile(bytes);
   if (file.server !== origin) throw new ApiFailure("invalid_request");
@@ -262,7 +263,7 @@ export async function recoverySource(
   }
   try {
     if (key.publicKey !== file.device_key) throw new ApiFailure("invalid_request");
-    const api = new ApiClient(origin, jobProtocol, key, fetcher);
+    const api = new ApiClient(origin, protocol, key, fetcher);
     const source: ReshareSource = {
       accountId: file.account_id,
       key,

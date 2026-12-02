@@ -64,6 +64,11 @@ test-web-ui:
 test-i6-c3:
   bash scripts/test-i6-c3.sh
 
+# F9 R-b: the log repair from a kit to a new browser in product Chromium, with the fixed 30 minute
+# round measured. RIME_F9_PORT_BASE picks four free ports (default 4540). Extra arguments go to Playwright.
+test-f9-rb *args:
+  bash scripts/test-f9-rb.sh {{args}}
+
 # Legacy C2 (legacy, API 1), shared C2 (shared, API 2; I6 3a) and shared I3a need the built
 # server, Rust client and wasm package. RIME_C2_LOG_DIR keeps the shared C2 client log (JSON).
 test-signer-e2e:

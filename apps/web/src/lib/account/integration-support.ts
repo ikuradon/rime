@@ -159,6 +159,16 @@ function fixture(
       await writeFile(file, bytes, { mode: 0o600 });
       return readFile(file);
     },
+    /** F9: 予約したキットの失効の時刻を動かす（回の間に期限が来る場合の試験）。 */
+    moveKitDeadline(key: string, at: number): void {
+      using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
+      const result = db
+        .prepare(
+          "UPDATE devices SET revocation_at = ? WHERE device_key = ? AND state = 'revocation_pending'",
+        )
+        .run(at, Buffer.from(key, "hex"));
+      if (result.changes !== 1) throw new Error("No pending kit revocation");
+    },
     expireRecoveryEnrollment(id: string, at: number): void {
       using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
       const result = db
