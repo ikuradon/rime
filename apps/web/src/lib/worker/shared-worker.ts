@@ -712,24 +712,25 @@ export class SharedWorker {
         const mismatch = error instanceof SyncRulesMismatch;
         this.options.diagnostic?.(mismatch ? "rules-mismatch" : "job-failed", job);
         this.options.report?.("approval.job", error);
-        if (mismatch && delivery !== undefined) await this.showRulesUpdate(job, delivery);
+        if (mismatch) await this.showRulesUpdate(job, delivery);
       }
     }
   }
 
-  private async showRulesUpdate(job: string, delivery: Delivery): Promise<void> {
+  private async showRulesUpdate(job: string, delivery?: Delivery): Promise<void> {
     const spec = updateNotice();
     spec.options.body = protocolMismatchMessage;
     spec.options.tag = "rime-rules-update";
     spec.options.renotify = false;
+    spec.options.silent = true;
     const shown = await this.within(
       this.show(spec, job, "general", crypto.randomUUID(), {
-        attempt: delivery.instance,
+        ...(delivery === undefined ? {} : { attempt: delivery.instance }),
         reason: "update",
       }),
       COMMON_ATTEMPT_MS,
     );
-    if (shown === true) delivery.shown ??= "quiet";
+    if (shown === true && delivery !== undefined) delivery.shown ??= "quiet";
   }
 
   // oxlint-disable-next-line eslint/max-lines-per-function -- one verified outcome governs the projection and claim
