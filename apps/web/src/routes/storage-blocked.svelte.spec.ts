@@ -143,7 +143,7 @@ test("the kit page shows the blocked upgrade while opening a saved kit", async (
 test("creating a kit shows the blocked upgrade and issues the invitation after it opens", async () => {
   const { default: CreateKit } = await import("../../../kit/src/routes/CreateKit.svelte");
   const { old } = await oldTab("rime-kit");
-  vi.stubGlobal("fetch", () => Promise.resolve(Response.json(serverInfo(1))));
+  vi.stubGlobal("fetch", () => Promise.resolve(Response.json(serverInfo(2))));
   render(CreateKit, { onreset: () => {} });
   try {
     expect(await screen.findByText(closeOtherTabs)).toBeTruthy();

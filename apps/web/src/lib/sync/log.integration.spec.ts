@@ -1,4 +1,4 @@
-import { afterAll, assert, beforeAll, expect, test } from "vite-plus/test";
+import { afterAll, assert, beforeAll, expect, test, vi } from "vite-plus/test";
 import {
   available,
   launchDeviceServer,
@@ -19,6 +19,11 @@ import {
   rotationVersion,
   signRequest,
 } from "./integration-support.ts";
+
+// Preserve the API 1 fixtures when exercising product entry points.
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
 
 let server: DeviceServer;
 beforeAll(async () => {

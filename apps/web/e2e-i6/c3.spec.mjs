@@ -1,6 +1,7 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP and SQLite values. */
 import { setTimeout as delay } from "node:timers/promises";
 import { expect } from "@playwright/test";
+import { currentSyncRules } from "../../../packages/api-types/src/sync-rules.ts";
 import { requestSignature, stage, test, twoDevices, verifySignature } from "./flow.mjs";
 import { kitOrigin, webOrigin } from "./server.mjs";
 import { button, createKit, recover, replaceKit } from "./browser.mjs";
@@ -8,6 +9,12 @@ import { button, createKit, recover, replaceKit } from "./browser.mjs";
 // oxlint-disable-next-line eslint/max-lines-per-function -- Lifecycle assertions follow the product workflow.
 test("register, pair, sign, revoke and recover from the original kit", async ({ world }) => {
   const { server } = world;
+  const expectedRules = currentSyncRules().rules_id;
+  await stage("observe API 2 and the current rules from the unset server", async () => {
+    const response = await fetch(`${webOrigin}/v1/server`);
+    expect(response.ok).toBe(true);
+    expect(await response.json()).toMatchObject({ api_version: 2, rules_id: expectedRules });
+  });
   const original = server.kitPath("original.rime");
   const replacement = server.kitPath("replacement.rime");
   const { first, second, paired, client, keys } = await twoDevices(world, (ownerDevice) =>
@@ -71,6 +78,11 @@ test("register, pair, sign, revoke and recover from the original kit", async ({ 
     await replaceKit(restored.page, replacement);
     const newKit = server.membership().find(({ state, kit }) => state === "active" && kit !== null);
     expect(Boolean(newKit && newKit.kit > oldKit.kit), "A new kit generation is active").toBe(true);
+  });
+  await stage("observe current rules on Web checkpoints and SW appends", () => {
+    const marks = server.rulesInLog();
+    expect(marks.map(({ kind }) => kind)).toEqual(expect.arrayContaining(["checkpoint", "record"]));
+    expect([...new Set(marks.map(({ rules }) => rules))]).toEqual([expectedRules]);
   });
 });
 

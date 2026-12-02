@@ -38,6 +38,7 @@ export async function browser(server: DeviceServer, transport?: typeof fetch): P
     wasm,
     db: tab(freshFactory()),
     origin: server.publicOrigin,
+    protocol: server.signed().protocol,
     transport: transport ?? server.forward,
   };
 }

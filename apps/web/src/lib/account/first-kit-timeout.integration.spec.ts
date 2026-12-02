@@ -20,6 +20,11 @@ import {
 } from "./integration-support.ts";
 import { verifySavedKit } from "./recovery-kit.ts";
 
+// Preserve the API 1 fixtures when exercising product entry points.
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
+
 interface Scenario {
   name: string;
   phase: "headers" | "body";

@@ -186,6 +186,9 @@ describe("service worker wiring", () => {
   });
 
   it("shows a notice for a push even when nothing else is possible", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+    vi.resetModules();
+    await import("./index.ts");
     await Promise.all(
       dispatch(
         "push",
@@ -197,7 +200,7 @@ describe("service worker wiring", () => {
     expect(hasCache).toHaveBeenCalledOnce();
   });
 
-  it.each([undefined, "2"])(
+  it.each(["1", "2"])(
     "shows the general notification for a probe in default builds (%s)",
     async (protocol) => {
       vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
@@ -312,7 +315,7 @@ describe("service worker wiring", () => {
     ).toEqual(new Set([`${probe.reservation_id}:v7`]));
   });
 
-  it.each([undefined, "2"])(
+  it.each(["1", "2"])(
     "keeps the standard push path in default builds when notification is populated (%s)",
     async (protocol) => {
       vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
@@ -372,6 +375,9 @@ describe("service worker wiring", () => {
   });
 
   it("uses waitUntil to collect notifications for browser cleanup messages", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+    vi.resetModules();
+    await import("./index.ts");
     expect(dispatch("message", { isTrusted: false, data: CLEANUP_NOTIFICATIONS })).toEqual([]);
     expect(dispatch("message", { isTrusted: true, data: "other" })).toEqual([]);
     const pending = dispatch("message", { isTrusted: true, data: CLEANUP_NOTIFICATIONS });
@@ -455,7 +461,8 @@ describe("service worker wiring", () => {
   });
 
   it.each([
-    { protocol: undefined, closed: 0 },
+    { protocol: "1", closed: 0 },
+    { protocol: undefined, closed: 1 },
     { protocol: "2", closed: 1 },
   ])(
     "cleans the account's job notices after verified revocation only in protocol 2 ($protocol)",
@@ -495,7 +502,7 @@ describe("service worker wiring", () => {
     expect(opened).toEqual([`https://rime.example${target}`]);
   });
 
-  it.each([undefined, "2"])(
+  it.each(["1", "2"])(
     "does not navigate twice if the OS owns the target (%s)",
     async (protocol) => {
       vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
@@ -597,6 +604,9 @@ describe("service worker wiring", () => {
   });
 
   it("tells the page released once for a job without an account, and nothing to a late approval.get", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+    vi.resetModules();
+    await import("./index.ts");
     await Promise.all(
       dispatch(
         "push",
@@ -645,7 +655,7 @@ function abortRingWrite(tx: IDBTransaction, key?: IDBValidKey): void {
 }
 
 describe("SW run ID (R1d-2 diagnostics)", () => {
-  it.each([undefined, "2"])(
+  it.each(["1", "2"])(
     "push, click and query share one run ID per SW global, and a restart draws a new one (%s)",
     async (protocol) => {
       vi.stubEnv("VITE_RIME_JOB_PROTOCOL", protocol);
@@ -686,8 +696,8 @@ describe("SW run ID (R1d-2 diagnostics)", () => {
 
   // 直し 2（t339-2 の 1）: only a tick that is valid as a tick (with its account) gets an answer.
   it.each([
-    [undefined, "no account", {}],
-    [undefined, "a malformed account", { account: "not-an-account" }],
+    ["1", "no account", {}],
+    ["1", "a malformed account", { account: "not-an-account" }],
     ["2", "no account", {}],
     ["2", "a malformed account", { account: "A".repeat(64) }],
   ] as const)(
@@ -735,7 +745,10 @@ describe("SW run ID (R1d-2 diagnostics)", () => {
     expect(openShared).toHaveBeenCalled();
   });
 
-  it("answers only a same-origin window, with only the type, nonce and run ID", () => {
+  it("answers only a same-origin window, with only the type, nonce and run ID", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+    vi.resetModules();
+    await import("./index.ts");
     const nonce = crypto.randomUUID();
     expect(query(nonce, "https://other.example/").reply).not.toHaveBeenCalled();
     expect(query("not-a-uuid").reply).not.toHaveBeenCalled();

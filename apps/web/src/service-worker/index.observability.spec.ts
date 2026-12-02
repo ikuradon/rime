@@ -213,6 +213,7 @@ describe("an observability build", () => {
   });
 
   it("reports an error by type and place only", async () => {
+    vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
     await boot(true);
     opener = () => Promise.reject(Object.assign(new TypeError(SECRET), { code: SECRET }));
     await Promise.all(dispatch("push", pushEvent(job)));

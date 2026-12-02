@@ -327,7 +327,7 @@ async fn shared_outbound_authorize_reuses_current_id_and_allows_t2_once() {
   let f = shared_fixture(300).await;
   let account = Hex32::from_bytes(&f.account);
   let version = sync::version(&f.files, &account, 2);
-  let epoch = sync::checkpoint(
+  let epoch = sync::marked_checkpoint(
     &f.device,
     &sync::genesis(&account, &f.device),
     version,
@@ -340,7 +340,7 @@ async fn shared_outbound_authorize_reuses_current_id_and_allows_t2_once() {
   let id = job.job_id.to_bytes();
   register(&f, &job, &head, version).await;
   let old = authorization_id(&f, id);
-  let write = sync::record(&f.device, &epoch.keys, &head, &[random()]);
+  let write = sync::marked_record(&f.device, &epoch.keys, &head, &[random()]);
   let next = head_of(&write.record.header);
   assert_eq!(
     ok::<AppendSyncReply>(&sync::append(&f.app, &f.device, &write, NOW).await),

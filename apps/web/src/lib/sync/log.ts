@@ -401,6 +401,7 @@ class DevicePermissionLog implements PermissionLog {
             after: row.head,
             created_at: createdAt,
             unique_tags: tags,
+            ...(rulesId === undefined ? {} : { rules_id: rulesId }),
           },
           plaintext,
         ),

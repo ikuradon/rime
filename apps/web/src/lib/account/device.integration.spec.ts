@@ -7,7 +7,7 @@ import {
   fixtureRecipient,
   resumeFixtureRecipient,
 } from "./integration-support.ts";
-import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { opId } from "../api/index.ts";
 import { readShare } from "../storage/index.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
@@ -31,6 +31,11 @@ import {
   launchDeviceServer,
   loseFirstAccountReply,
 } from "./integration-support.ts";
+
+// Preserve the API 1 fixtures when exercising product entry points.
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
 
 const db = () => tab(freshFactory());
 const operations = () => ({ user: reshareOperation(), signer: reshareOperation() });

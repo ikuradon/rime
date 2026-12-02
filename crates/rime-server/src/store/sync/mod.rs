@@ -178,7 +178,7 @@ impl Database {
   fn check_write_rule(&self, rule: Option<&Hex32>) -> Result<()> {
     require(
       self.job_protocol != JobProtocol::Shared
-        || rule.is_none_or(|rule| *rule == rime_core::sync::current_sync_rules().rules_id),
+        || rule.is_some_and(|rule| *rule == rime_core::sync::current_sync_rules().rules_id),
       ErrorCode::Conflict,
     )
   }

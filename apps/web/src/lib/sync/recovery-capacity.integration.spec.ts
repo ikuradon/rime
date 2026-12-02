@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { devices, openCurrentDevice } from "../account/index.ts";
 import {
   available,
@@ -11,6 +11,11 @@ import { RecoveryBrowser } from "../account/recovery.ts";
 import { must } from "../storage/test-support.ts";
 import { dispose, owner } from "./integration-support.ts";
 import { createKit, device, emptyDb, wasmOf } from "./recovery.integration-support.ts";
+
+// Preserve the API 1 fixtures when exercising product entry points.
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
 
 let server: DeviceServer;
 beforeAll(async () => {

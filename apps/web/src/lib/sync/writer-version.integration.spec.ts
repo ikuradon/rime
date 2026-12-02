@@ -1,6 +1,6 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines-per-function -- signed log, membership, and recovery use the real server fixture
 import type { SyncRecords } from "@rime/api-types";
-import { assert, expect, test } from "vite-plus/test";
+import { assert, expect, test, vi } from "vite-plus/test";
 import { devices } from "../account/index.ts";
 import {
   available,
@@ -17,6 +17,11 @@ import { appendRaw, wasmForSync } from "./signed-record-support.ts";
 import { LogStore } from "./store.ts";
 import type { SessionApproval } from "./types.ts";
 import { updateRequired } from "./wire.ts";
+
+// Preserve the API 1 fixtures when exercising product entry points.
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
 
 function approval(signerKey: string): SessionApproval {
   return {
