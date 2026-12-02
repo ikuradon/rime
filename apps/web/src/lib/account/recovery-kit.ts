@@ -2,7 +2,7 @@
 import { registrationClient } from "./writer-client.ts";
 import { StaleRecoveryHead, type RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { KeyPurpose, SyncHead, SyncRecords } from "@rime/api-types";
-import { ApiFailure, type ApiClient } from "../api/index.ts";
+import { ApiFailure, jobProtocol, type ApiClient } from "../api/index.ts";
 import {
   acquireRegistration,
   failure,
@@ -13,7 +13,7 @@ import {
   type RegistrationLease,
 } from "../storage/index.ts";
 import { exportRecovery, readKitLog } from "../sync/recovery.ts";
-import { sameHead } from "../sync/read.ts";
+import { sameHead, type CrossedRepair } from "../sync/read.ts";
 import { throwLogBasisFailure, unverifiedLogBasis, type LogBasis } from "../sync/log-basis.ts";
 import type { LogRepairWasm } from "../sync/wasm.ts";
 import {
@@ -53,6 +53,7 @@ export class RecoveryKit {
   private recipient?: string;
   private handedOff?: SyncHead;
   private verifiedHead?: SyncHead;
+  private offerAnchor?: Uint8Array;
   private lease: RegistrationLease | undefined;
   private readonly capacity: RecoveryCapacity;
 
@@ -90,8 +91,9 @@ export class RecoveryKit {
     file: Uint8Array,
     fetcher?: typeof fetch,
     basis?: LogBasis,
+    protocol: 1 | 2 = jobProtocol,
   ): Promise<RecoveryKit> {
-    const { api, source, signerKey } = await recoverySource(wasm, origin, file, fetcher);
+    const { api, source, signerKey } = await recoverySource(wasm, origin, file, fetcher, protocol);
     const kit = new RecoveryKit(wasm, db, api, source, signerKey, basis);
     try {
       await kit.checkLog();
@@ -119,8 +121,11 @@ export class RecoveryKit {
       previous === undefined ? this.basis : { accountId: reader.accountId, head: previous };
     if (basis !== undefined && basis.accountId !== reader.accountId) throw unverifiedLogBasis;
     try {
-      const row = await readKitLog(reader, this.source.anchor, basis?.head);
+      const crossed: CrossedRepair[] = [];
+      const row = await readKitLog(reader, this.source.anchor, basis?.head, crossed);
       this.verifiedHead = row.head;
+      // 4.7 の offer の封入は、最後に越えた過去の H+1 のアンカー（無ければ作成時のもの）。capsule の head 以下（R-c）。
+      this.offerAnchor = crossed.at(-1)?.anchor ?? this.source.anchor;
     } catch (error) {
       if (error instanceof ApiFailure && (error.code === "unavailable" || error.code === "network"))
         throw error;
@@ -167,12 +172,13 @@ export class RecoveryKit {
     }
     if (pairingInvite(invite, api.origin).device_key !== deviceKey) failure();
     const ops = { user: reshareOperation(), signer: reshareOperation() };
+    const sealed = { ...source, anchor: this.offerAnchor ?? source.anchor };
     const offer = (purpose: KeyPurpose) =>
       offerReshare(
         wasm,
         db,
         api,
-        source,
+        sealed,
         invite,
         "Recovered browser",
         "browser",

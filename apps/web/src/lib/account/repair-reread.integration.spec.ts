@@ -1,0 +1,807 @@
+// oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function, eslint/max-statements, eslint/no-await-in-loop, vitest/no-conditional-in-test, vitest/no-conditional-expect, vitest/require-to-throw-message, vitest/no-standalone-expect, typescript/no-unsafe-type-assertion, oxc/no-map-spread -- One real incident is shared by the ordered R-c2 cases (built in beforeAll); responses are rewritten as the server's own JSON; narrowing results is a type guard.
+// F9 R-c2（docs/i6-log-repair.md の R-c）: 公開の後に、T の外の正直なブラウザと残るキットが、R-c1 の core／WASM の
+// 読み手の口で H+1 を読み直して再開する。本物のサーバで、X〜H の中に通常の checkpoint を含む範囲を作る。
+// 試験の番号は設計の「試験」の表。公開済みの復旧の再読（試験 13）の Web の試験として、規則のマニフェストの
+// `repair_reread` がこのファイルを指す。
+import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
+import {
+  currentSyncRules,
+  type JobOutcome,
+  type SyncHead,
+  type SyncRecords,
+} from "@rime/api-types";
+import { ApiClient, ApiFailure, opId } from "../api/index.ts";
+import { loadPairingIdentity, type Connection } from "../storage/index.ts";
+import { freshFactory, tab } from "../storage/test-support.ts";
+import { failure, PermissionLogStopped, RepairReregister } from "../sync/failure.ts";
+import { openPermissionLog } from "../sync/index.ts";
+import {
+  append,
+  current as snapshotOf,
+  decision,
+  rotate,
+  rotationVersion,
+} from "../sync/integration-support.ts";
+import type { HistoryCandidate } from "../sync/shared-types.ts";
+import {
+  observeRepair,
+  readLatest,
+  type Observed,
+  type Reader,
+  type RepairTrace,
+} from "../sync/read.ts";
+import { scope } from "../sync/recovery.ts";
+import { recordTags } from "../sync/state.ts";
+import { LogStore, type LocalLog } from "../sync/store.ts";
+import type { LogRecord } from "../sync/types.ts";
+import type { LogRepairWasm } from "../sync/wasm.ts";
+import { encode } from "../sync/wire.ts";
+import type { Account } from "../ui/account-flow.ts";
+import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
+import { describeError } from "../ui/messages.ts";
+import { syncMembership } from "../ui/membership.ts";
+import { REPAIR_REREGISTER } from "../ui/repair-text.ts";
+import { available, launchDeviceServer, requestUrl } from "./integration-support.ts";
+import { devices } from "./index.ts";
+import { RecoveryBrowser } from "./recovery.ts";
+import { RecoveryKit } from "./recovery-kit.ts";
+import { RepairKit } from "./repair-kit.ts";
+import type { DeviceKey } from "./wasm.ts";
+import {
+  addSecondBrowser,
+  appendMarked,
+  connectClient,
+  createKit,
+  headAfter,
+  kitOrigin,
+  kitWasm,
+  newBrowser,
+  rotateMarked,
+  v2,
+  type Server,
+} from "./repair.integration-support.ts";
+
+type Wasm = Awaited<ReturnType<typeof kitWasm>>;
+
+interface World {
+  server: Server;
+  wasm: Wasm;
+  owner: Account;
+  /** T の外の正直なブラウザ（X で止まる）。 */
+  second: Account;
+  kits: { used: Uint8Array; remaining: Uint8Array; later: Uint8Array };
+  /** 範囲の前の、印付きで正当な記録（Y）が足した秘密。 */
+  secret: string;
+  /** second の保存済みの行: Y の前と P。 */
+  beforeY: LocalLog;
+  previous: LocalLog;
+  x: SyncHead;
+  ordinary: SyncHead;
+  h: SyncHead;
+  published: SyncHead;
+  /** P の状態に残る、照合済みの確定の履歴。 */
+  jobId: string;
+  /** 一回目の N（二回目の X を書く）。 */
+  n: { key: DeviceKey; db: Connection };
+  dbs: Connection[];
+}
+
+let world: World | undefined;
+const opened: { free(): void }[] = [];
+
+function required(): World {
+  if (world === undefined) throw new Error("the published repair was not prepared");
+  return world;
+}
+
+function freshDb(): Connection {
+  const db = tab(freshFactory());
+  required().dbs.push(db);
+  return db;
+}
+
+async function savedRow(account: Account): Promise<LocalLog> {
+  const row = await new LogStore({
+    db: account.rt.db,
+    origin: account.api.origin,
+    accountId: account.accountId,
+    deviceKey: account.key.publicKey,
+  }).read();
+  if (row === undefined) throw new Error("no saved log");
+  return row;
+}
+
+/** 試験だけの書き手: 印を付けた、本当に読める記録（タグも正しく付ける）。 */
+async function appendReadable(owner: Account, after: SyncHead, record: LogRecord) {
+  const wasm = await kitWasm();
+  const { wraps } = await owner.api.request<{ wraps: Parameters<Wasm["openWrap"]>[2][] }>(
+    "GET",
+    "/v1/sync/keys/self",
+  );
+  const wrap = wraps.at(-1);
+  if (!wrap) throw new Error("no epoch keys");
+  const keys = wasm.openWrap(owner.key, owner.accountId, wrap);
+  try {
+    const sealed = wasm.sealRecord(
+      owner.key,
+      keys,
+      {
+        after,
+        created_at: owner.api.now(),
+        unique_tags: recordTags(keys, record),
+        rules_id: currentSyncRules().rules_id,
+      },
+      encode(record),
+    );
+    const reply = await owner.api.request<{ result: string }>("POST", "/v1/sync/records", {
+      op_id: opId(),
+      record: sealed,
+    });
+    expect(reply.result).toBe("appended");
+  } finally {
+    keys.free();
+  }
+}
+
+type Rewrite = (path: string, body: unknown, count: number) => unknown;
+
+/** GET の応答を書き換える fetch（`seen` に要求の経路を残す）。`Response` を返せばそのまま返す。 */
+function rewriting(server: Server, rewrite: Rewrite = (_path, body) => body) {
+  const counts = new Map<string, number>();
+  const seen: string[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const path = new URL(requestUrl(input)).pathname;
+    seen.push(path);
+    const response = await server.forward(input, init);
+    if ((init?.method ?? "GET") !== "GET" || !path.startsWith("/v1/sync/") || !response.ok)
+      return response;
+    const count = (counts.get(path) ?? 0) + 1;
+    counts.set(path, count);
+    const body: unknown = await response.json();
+    const next = rewrite(path, body, count);
+    if (next instanceof Response) return next;
+    return new Response(JSON.stringify(next), {
+      status: response.status,
+      headers: response.headers,
+    });
+  };
+  return { fetcher, seen };
+}
+
+function unavailable(): Response {
+  return new Response(JSON.stringify({ error: { code: "unavailable", message: "held" } }), {
+    status: 503,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function reader(fetcher?: typeof fetch): Reader & { wasm: LogRepairWasm } {
+  const { server, wasm, second } = required();
+  return {
+    wasm,
+    api: new ApiClient(server.publicOrigin, 2, second.key, fetcher ?? server.forward),
+    key: second.key,
+    accountId: second.accountId,
+    signerKey: second.identity.signer.groupKey,
+  };
+}
+
+async function readFrom(
+  row: LocalLog,
+  options: { fetcher?: typeof fetch; requiredHead?: SyncHead } = {},
+): Promise<{ row: LocalLog; trace: RepairTrace; error?: unknown }> {
+  const copy = structuredClone(row);
+  const trace: RepairTrace = { crossed: [] };
+  try {
+    await readLatest(reader(options.fetcher), copy, 0, undefined, options.requiredHead, trace);
+    return { row: copy, trace };
+  } catch (error) {
+    return { row: copy, trace, error };
+  }
+}
+
+function headOfAnchor(wasm: Wasm, bytes: Uint8Array): SyncHead {
+  const anchor = wasm.TrustAnchor.fromBytes(bytes);
+  try {
+    return anchor.head;
+  } finally {
+    anchor.free();
+  }
+}
+
+/**
+ * 照合済みの確定の履歴を作る: grant の決定と job_history を書き、メンバーを変えて（`change`）世代を公開する。公開の
+ * 照合の結果（job の outcome）だけを試験の fetch で答える（shared-rotation.integration.spec.ts と同じ）。
+ */
+async function reconciledHistory(
+  server: Server,
+  owner: Account,
+  change: () => Promise<void>,
+): Promise<string> {
+  const wasm = await kitWasm();
+  const grant = decision(owner.key.publicKey, opId(), {
+    kind: "grant",
+    permissionsV2: { signKinds: [1], crypto: [] },
+  });
+  const responseId = opId();
+  const outcome: JobOutcome = {
+    job_id: grant.jobId,
+    state: "completed",
+    response_fence: 6,
+    response_event_id: responseId,
+    session_applied: false,
+  };
+  const fetcher: typeof fetch = (input, init) =>
+    requestUrl(input).endsWith(`/jobs/${grant.jobId}/outcome`)
+      ? Promise.resolve(Response.json(outcome))
+      : server.forward(input, init);
+  const log = openPermissionLog({
+    wasm,
+    api: new ApiClient(server.publicOrigin, 2, owner.key, fetcher, server.publicOrigin),
+    db: owner.rt.db,
+    key: owner.key,
+    accountId: owner.accountId,
+    anchor: owner.identity.anchor,
+    signerKey: owner.identity.signer.groupKey,
+  });
+  await append(log, grant);
+  const candidate: HistoryCandidate = {
+    kind: "job_history",
+    jobId: grant.jobId,
+    executionFence: 6,
+    responseEventId: responseId,
+    jobDeadline: owner.api.now() + 300,
+    client: grant.client,
+    display: { appName: "app", method: "sign_event", eventKind: 1, summary: "one post" },
+    mode: "manual",
+    result: "ok",
+  };
+  const position = await log.appendApproval?.(await snapshotOf(log), candidate);
+  expect(position?.result).toBe("appended");
+  await change();
+  await rotate(log, await rotationVersion(log, owner.key.publicKey));
+  const snapshot = await snapshotOf(log);
+  expect(snapshot.shared?.history.has(grant.jobId)).toBe(true);
+  return grant.jobId;
+}
+
+/** R-b の回を通す（K の診断・開始・失効・N への再共有・公開）。 */
+async function runRepair(server: Server, file: Uint8Array, kitDb: Connection) {
+  const wasm = await kitWasm();
+  const repairOpened = await RepairKit.open(
+    wasm,
+    kitDb,
+    server.publicOrigin,
+    file,
+    server.forward,
+    2,
+  );
+  if (repairOpened.kind !== "failed") throw new Error("expected a diagnosed failure");
+  const kit = repairOpened.kit;
+  try {
+    const begun = await kit.begin();
+    if (begun.kind !== "own") throw new Error("expected own round");
+    await kit.revoke();
+    const webDb = tab(freshFactory());
+    const n = await newBrowser(server, webDb);
+    try {
+      await kit.offer(n.opened.recipient());
+      await n.opened.activateRepair();
+      const capsule = await kit.handoff();
+      const published = await n.opened.publishRepair(capsule);
+      await kit.finish();
+      return { published, n: { key: n.key, db: webDb }, diagnosis: kit.diagnosis };
+    } finally {
+      await n.opened.release();
+      n.opened.free();
+    }
+  } finally {
+    kit.free();
+  }
+}
+
+beforeAll(async () => {
+  if (!available) return;
+  const server = await launchDeviceServer(2, kitOrigin, { RIME_JOB_PROTOCOL: "shared" });
+  stubStorage();
+  const runtime = { ...(await browser(server)), protocol: 2 as const };
+  const wasm = await kitWasm();
+  const owner = await registerOwner(server, 0, runtime);
+  const second = await addSecondBrowser(server, owner);
+  const used = await createKit(server, owner, "used.rime");
+  const remaining = await createKit(server, owner, "remaining.rime");
+  await syncMembership(owner);
+  const clientKey = wasm.DeviceKey.generate();
+  const client = clientKey.publicKey;
+  clientKey.free();
+  await connectClient(owner, client);
+  // P の状態に確定の履歴を持たせる（H+1 の持ち越しの印に入る）。履歴は世代の公開で照合される。
+  let later: Uint8Array = new Uint8Array();
+  const jobId = await reconciledHistory(server, owner, async () => {
+    later = await createKit(server, owner, "later.rime");
+  });
+  expect((await second.log.catchUp()).result).toBe("current");
+  const beforeY = await savedRow(second);
+  expect(beforeY.history?.has(jobId)).toBe(true);
+  // Y: 範囲の前の、印付きで正当な記録。書き換えた読み手だけがここで止まる（別の X の試験）。
+  const secret = wasm.newCandidate();
+  await appendReadable(owner, await headAfter(owner), { kind: "issue_secret", secret });
+  expect((await second.log.catchUp()).result).toBe("current");
+  const previous = await savedRow(second);
+  expect(previous.head).toEqual(await headAfter(owner));
+
+  await appendMarked(owner, previous.head, Uint8Array.of(0x7b));
+  const x = await headAfter(owner);
+  // 範囲の中の通常の checkpoint（試験 9）。
+  const ordinary = await rotateMarked(owner, x);
+  // 範囲の中の、読める block（タグも正しい）。X を正当と読んだ端末は H+1 まで進む（item 62）。
+  await appendReadable(owner, ordinary, {
+    kind: "restrict",
+    client,
+    effect: { kind: "block" },
+    operationId: opId(),
+  });
+  const h = await headAfter(owner);
+  // second は X で止まり、P の行を保つ。
+  expect(await second.log.catchUp()).toEqual({ result: "unavailable", reason: "verification" });
+  expect((await savedRow(second)).head).toEqual(previous.head);
+
+  const kitDb = tab(freshFactory());
+  const { published, n } = await runRepair(server, used, kitDb);
+  expect(published.seq).toBe(h.seq + 1);
+  world = {
+    server,
+    wasm,
+    owner,
+    second,
+    kits: { used, remaining, later },
+    jobId,
+    secret,
+    beforeY,
+    previous,
+    x,
+    ordinary,
+    h,
+    published,
+    n,
+    dbs: [runtime.db, kitDb, n.db],
+  };
+}, 180_000);
+
+afterAll(async () => {
+  vi.unstubAllGlobals();
+  for (const item of opened) item.free();
+  const current = world;
+  if (current === undefined) return;
+  current.owner.key.free();
+  current.second.key.free();
+  current.n.key.free();
+  for (const db of current.dbs) db.close();
+  await current.server.close();
+});
+
+test.skipIf(!available)(
+  "R-c2 8: an observation needs the same X twice, public conformance and the own epoch key",
+  async () => {
+    const { previous, x, wasm } = required();
+    const xPath = `/v1/sync/records/after/${previous.head.seq}`;
+    // 再取得で暗号文が違う: 観測を作らず、元の失敗のまま止まる。
+    const changed = rewriting(required().server, (path, body, count) => {
+      if (path !== xPath || count < 3) return body;
+      const page = body as SyncRecords;
+      const [first] = page.records;
+      if (first?.kind !== "record") return body;
+      return {
+        ...page,
+        records: [
+          { ...first, record: { ...first.record, ciphertext: `${first.record.ciphertext}AA` } },
+          ...page.records.slice(1),
+        ],
+      };
+    });
+    const unstable = await readFrom(previous, { fetcher: changed.fetcher });
+    expect(unstable.error).toBeDefined();
+    expect(unstable.error).not.toBeInstanceOf(ApiFailure);
+    expect(unstable.trace.stopped?.observed.kind).toBe("unstable");
+    expect(unstable.trace.crossed).toEqual([]);
+    // 観測の P は読み手の行と別の、変えていない複製（契約の 1）。
+    expect(unstable.trace.stopped?.previous).toEqual(previous);
+
+    // 暗号文の hash が合わない X（毎回同じ）: 公開の適合に落ちる。
+    const forged = rewriting(required().server, (path, body) => {
+      if (path !== xPath) return body;
+      const page = body as SyncRecords;
+      const [first] = page.records;
+      if (first?.kind !== "record") return body;
+      return {
+        ...page,
+        records: [
+          { ...first, record: { ...first.record, ciphertext: `${first.record.ciphertext}AA` } },
+          ...page.records.slice(1),
+        ],
+      };
+    });
+    const publicFailure = await readFrom(previous, { fetcher: forged.fetcher });
+    expect(publicFailure.trace.stopped?.observed.kind).toBe("public");
+    expect(publicFailure.trace.crossed).toEqual([]);
+
+    // 通信の失敗・503（L129 の保留・照合待ち）: 観測にせず、ApiFailure のまま止まる。
+    for (const at of [2, 3]) {
+      const held = rewriting(required().server, (path, body, count) =>
+        path === xPath && count === at ? unavailable() : body,
+      );
+      const result = await readFrom(previous, { fetcher: held.fetcher });
+      expect(result.error).toBeInstanceOf(ApiFailure);
+      expect((result.error as ApiFailure).code).toBe("unavailable");
+      expect(result.trace.crossed).toEqual([]);
+    }
+
+    // X の世代の自分の封を持たない読み手（鍵を裏取りできない）は観測を作れない。
+    const page = await reader().api.request<SyncRecords>("GET", xPath);
+    const seen = page.records[0];
+    if (seen === undefined) throw new Error("no X");
+    const keyless = structuredClone(previous);
+    keyless.wrap = undefined;
+    keyless.state = undefined;
+    const noKey: Observed = await observeRepair(reader(), keyless, seen);
+    expect(noKey.kind).toBe("key");
+    // 正しい P の行なら観測になる。X は観測した位置そのもの。
+    const real = await observeRepair(reader(), structuredClone(previous), seen);
+    if (real.kind !== "observed") throw new Error(`expected an observation: ${real.kind}`);
+    expect(real.observation.failed).toEqual(x);
+    expect(wasm).toBeDefined();
+
+    // X は正当でページの末尾の head だけが合わない（Y の前の行で Y を読む）: 観測にしない。
+    const { beforeY } = required();
+    const tail = rewriting(required().server, (path, body) => {
+      if (path !== `/v1/sync/records/after/${beforeY.head.seq}`) return body;
+      const head = body as SyncRecords;
+      return {
+        records: head.records.slice(0, 1),
+        head: { seq: beforeY.head.seq + 1, hash: "00".repeat(32) },
+      };
+    });
+    const mismatch = await readFrom(beforeY, { fetcher: tail.fetcher });
+    expect(mismatch.error).toBeDefined();
+    expect(mismatch.trace.stopped).toBeUndefined();
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2 5 and 9: the search skips the ordinary checkpoint and rejects a modified range or H+1",
+  async () => {
+    const { previous, published, ordinary, h, server } = required();
+    // 範囲の後の記録（X の後）の暗号文を変える: R-c1 の口が拒否し、止まったまま（X の後の失敗は観測にしない）。
+    const laterRecord = rewriting(server, (path, body) => {
+      if (!path.startsWith("/v1/sync/records/after/")) return body;
+      const page = body as SyncRecords;
+      return {
+        ...page,
+        records: page.records.map((entry) =>
+          entry.kind === "record" && entry.record.header.seq === h.seq
+            ? { ...entry, record: { ...entry.record, ciphertext: `${entry.record.ciphertext}AA` } }
+            : entry,
+        ),
+      };
+    });
+    const range = await readFrom(previous, { fetcher: laterRecord.fetcher });
+    expect(range.error).toBeDefined();
+    expect(range.trace.stopped?.observed.kind).toBe("observed");
+    expect(range.trace.crossed).toEqual([]);
+
+    // H+1 の部品を一つ変える（grant や本文の改変）: 部品の root で落ち、止まったまま。
+    const part = rewriting(server, (path, body) => {
+      if (path !== `/v1/sync/checkpoints/${published.seq}/parts/0`) return body;
+      const value = body as { data: string };
+      const data =
+        value.data.at(-2) === "A"
+          ? `${value.data.slice(0, -2)}B${value.data.at(-1)}`
+          : `${value.data.slice(0, -2)}A${value.data.at(-1)}`;
+      return { ...value, data };
+    });
+    const modified = await readFrom(previous, { fetcher: part.fetcher });
+    expect(modified.error).toBeDefined();
+    expect(modified.trace.crossed).toEqual([]);
+
+    // 正直な読み手: 通常の checkpoint（範囲の中）の部品も読み、飛ばして H+1 で越える。
+    const honest = rewriting(server);
+    const crossed = await readFrom(previous, { fetcher: honest.fetcher });
+    expect(crossed.error).toBeUndefined();
+    expect(crossed.trace.crossed.map((item) => item.head)).toEqual([published]);
+    expect(honest.seen).toContain(`/v1/sync/checkpoints/${ordinary.seq}/wraps`);
+    expect(crossed.row.head.seq).toBeGreaterThanOrEqual(published.seq);
+    expect(crossed.row.state).toBeDefined();
+    expect(crossed.row.checkpoint?.head.seq).toBeGreaterThanOrEqual(published.seq);
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2 10: requiredHead inside X..H is rejected, and P or H+1 is matched strictly",
+  async () => {
+    const { previous, x, ordinary, h, published } = required();
+    for (const inside of [x, ordinary, h]) {
+      const result = await readFrom(previous, { requiredHead: inside });
+      expect(result.error).toBeDefined();
+      expect(result.error).not.toBeInstanceOf(ApiFailure);
+    }
+    // 同じ位置で hash だけ違う head も拒否する（厳密な照合）。
+    const wrongHash = await readFrom(previous, {
+      requiredHead: { seq: published.seq, hash: "00".repeat(32) },
+    });
+    expect(wrongHash.error).toBeDefined();
+    for (const head of [previous.head, published]) {
+      const result = await readFrom(previous, { requiredHead: head });
+      expect(result.error).toBeUndefined();
+      expect(result.trace.crossed.map((item) => item.head)).toEqual([published]);
+    }
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2 item 62: a device that read X..H as valid stops at H+1 and is told to register again",
+  async () => {
+    const { previous, wasm, second, server, x } = required();
+    // 保存済みの head が範囲の中（X を正当と読んだ）で、状態を持つ端末を作る。
+    const row = structuredClone(previous);
+    const page = await reader().api.request<SyncRecords>(
+      "GET",
+      `/v1/sync/records/after/${previous.head.seq}`,
+    );
+    const first = page.records[0];
+    if (first?.kind !== "record") throw new Error("no X record");
+    const anchor = wasm.TrustAnchor.fromBytes(row.anchor);
+    try {
+      const next = anchor.extend([first.record.header], row.members);
+      try {
+        row.head = next.head;
+        row.anchor = next.toBytes();
+      } finally {
+        next.free();
+      }
+    } finally {
+      anchor.free();
+    }
+    expect(row.head).toEqual(x);
+    const direct = await readFrom(row);
+    expect(direct.error).toBeInstanceOf(RepairReregister);
+    expect(failure(direct.error)).toEqual({ result: "unavailable", reason: "reregister" });
+
+    // 保存した行からの catchUp も、同じ理由で止まり、画面の文は L73 の再登録の案内になる。
+    // （second の保存を一時的にこの行にし、後で P に戻す。）
+    const identity = second.identity;
+    const options = {
+      wasm,
+      api: new ApiClient(server.publicOrigin, 2, second.key, server.forward),
+      db: second.rt.db,
+      key: second.key,
+      accountId: second.accountId,
+      anchor: identity.anchor,
+      signerKey: identity.signer.groupKey,
+    };
+    const store = new LogStore(scope(options));
+    expect(await store.save(previous.head, row)).toBe(true);
+    try {
+      const log = openPermissionLog(options);
+      expect(await log.catchUp()).toEqual({ result: "unavailable", reason: "reregister" });
+      expect(log.diagnostic?.()?.reason).toBe("reregister");
+      expect((await savedRow(second)).head).toEqual(x);
+    } finally {
+      expect(await store.save(row.head, previous)).toBe(true);
+    }
+    expect(describeError(new PermissionLogStopped("reregister"))).toBe(REPAIR_REREGISTER);
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2 1: the honest browser keeps P on a failed fetch or a save race, then saves H+1 and resumes",
+  async () => {
+    const { second, server, wasm, previous, published } = required();
+    const identity = second.identity;
+    const options = (fetcher: typeof fetch) => ({
+      wasm,
+      api: new ApiClient(server.publicOrigin, 2, second.key, fetcher),
+      db: second.rt.db,
+      key: second.key,
+      accountId: second.accountId,
+      anchor: identity.anchor,
+      signerKey: identity.signer.groupKey,
+    });
+    const wrapsPath = `/v1/sync/checkpoints/${published.seq}/wraps`;
+    // 保存の前の失敗（H+1 の封が 503）: P の行を保つ。
+    const held = rewriting(server, (path, body) => (path === wrapsPath ? unavailable() : body));
+    const failed = await openPermissionLog(options(held.fetcher)).catchUp();
+    expect(failed).toEqual({ result: "unavailable", reason: "transport" });
+    expect((await savedRow(second)).head).toEqual(previous.head);
+
+    // 保存の競合: 別の読み手（SW）が先に H+1 を保存した。条件付きの保存は上書きせず、読み直して続ける。
+    let raced = 0;
+    const settled: typeof fetch = async (input, init) => {
+      const path = new URL(requestUrl(input)).pathname;
+      if (path === wrapsPath && raced === 0) {
+        raced += 1;
+        const store = new LogStore(scope(options(server.forward)));
+        const stored = await store.read();
+        if (stored === undefined) throw new Error("no saved log");
+        const copy = structuredClone(stored);
+        await readLatest(reader(), copy, 0);
+        expect(await store.save(stored.head, copy)).toBe(true);
+      }
+      return server.forward(input, init);
+    };
+    const log = openPermissionLog(options(settled));
+    const resumed = await log.catchUp();
+    if (resumed.result !== "current") throw new Error(`catch-up: ${resumed.result}`);
+    expect(raced).toBe(1);
+    expect(resumed.snapshot.head.seq).toBeGreaterThanOrEqual(published.seq);
+    // H+1 は確定の履歴を持ち越し、その印も通常の経路と同じ検査に通った。
+    expect(resumed.snapshot.shared?.history.has(required().jobId)).toBe(true);
+    expect((await savedRow(second)).head.seq).toBeGreaterThanOrEqual(published.seq);
+    // 署名と設定の変更を再開する（新しい世代の記録を書ける）。
+    const secret = await log.issueBunkerSecret(resumed.snapshot);
+    expect(secret.result).toBe("appended");
+    const clientKey = wasm.DeviceKey.generate();
+    const client = clientKey.publicKey;
+    clientKey.free();
+    await connectClient(second, client);
+    const after = await second.log.catchUp();
+    if (after.result !== "current") throw new Error(`catch-up: ${after.result}`);
+    expect(after.snapshot.clients.get(client)?.connected).toBe(true);
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2 2 and 3: the remaining kit crosses H+1 and a 4.7 browser receives the H+1 anchor",
+  async () => {
+    const { server, wasm, kits, published, x } = required();
+    // キット自身は作成時のアンカーから読み直し、X で観測を作って H+1 を越える。
+    const kitDb = freshDb();
+    const kit = await RecoveryKit.open(
+      wasm,
+      kitDb,
+      server.publicOrigin,
+      kits.remaining,
+      server.forward,
+      undefined,
+      2,
+    );
+    opened.push(kit);
+    const web = freshDb();
+    const recovered = await RecoveryBrowser.open(
+      wasm,
+      web,
+      server.publicOrigin,
+      true,
+      server.forward,
+      undefined,
+      2,
+    );
+    opened.push(recovered);
+    const id = recovered.recipient().deviceKey;
+    await kit.offer(recovered.recipient());
+    await recovered.activate();
+    // 新しいブラウザが受け取ったアンカーは過去の H+1（capsule の head 以下）。過去の X は診断しない。
+    const identity = await loadPairingIdentity(web, server.publicOrigin, id);
+    if (!identity) throw new Error("no identity");
+    expect(headOfAnchor(wasm, identity.anchor)).toEqual(published);
+    expect(identity.anchor.length).toBeGreaterThan(0);
+    const capsule = await kit.handoff();
+    expect(capsule.head.seq).toBeGreaterThanOrEqual(published.seq);
+    // 厳密な head の照合を通って受領する。
+    await recovered.stage(capsule);
+    await kit.retire(capsule.head);
+    expect(await recovered.complete()).toBe(true);
+    await recovered.release();
+    const list = await devices(v2(server, required().second.key));
+    expect(list.devices.find((device) => device.device_key === id)?.state).toBe("active");
+    expect(x.seq).toBeLessThan(published.seq);
+  },
+  180_000,
+);
+
+test.skipIf(!available)(
+  "R-c2 5 and 9: a reader that stops at another position (Y) skips the H+1 of X and stays stopped",
+  async () => {
+    const { beforeY, previous, published, secret, server } = required();
+    // この読み手だけ Y を読めない（同じ秘密を既に持つ）。観測は Y で、H+1 の previous・failed と合わない。
+    const wrong = structuredClone(beforeY);
+    wrong.state?.secrets.add(secret);
+    const seen = rewriting(server);
+    const result = await readFrom(wrong, { fetcher: seen.fetcher });
+    expect(result.error).toBeDefined();
+    const stopped = result.trace.stopped;
+    if (stopped?.observed.kind !== "observed") throw new Error("expected an observation at Y");
+    expect(stopped.observed.observation.failed.seq).toBe(previous.head.seq);
+    expect(result.trace.crossed).toEqual([]);
+    // 探索は H+1 を候補にせず、その後（4.7 の世代の公開）まで読み進めた。
+    expect(seen.seen).toContain(`/v1/sync/checkpoints/${published.seq}/wraps`);
+    const later = seen.seen.flatMap((path) => {
+      const match = /^\/v1\/sync\/checkpoints\/(\d+)\/wraps$/u.exec(path);
+      return match?.[1] === undefined ? [] : [Number(match[1])];
+    });
+    expect(Math.max(...later)).toBeGreaterThan(published.seq);
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2 4 and 9: a second F9 hands N the past H+1 anchor, and readers cross both repairs",
+  async () => {
+    const { server, wasm, kits, n, second, previous, published } = required();
+    // 一回目の N が二回目の X を書く（T2 は N だけ）。
+    const nApi = v2(server, n.key);
+    const author = { api: nApi, key: n.key, accountId: second.accountId };
+    const p2 = await headAfter(second);
+    await appendMarked(author, p2, Uint8Array.of(0x7b));
+    expect(await second.log.catchUp()).toEqual({ result: "unavailable", reason: "verification" });
+
+    const kitDb = freshDb();
+    const repairOpened = await RepairKit.open(
+      wasm,
+      kitDb,
+      server.publicOrigin,
+      kits.later,
+      server.forward,
+      2,
+    );
+    if (repairOpened.kind !== "failed") throw new Error("expected a diagnosed failure");
+    // K は過去の H+1 を越えてから X2 で止まり、N には今回の P 以下で最後の H+1 のアンカーを渡す。
+    expect(repairOpened.kit.diagnosis.previous.head).toEqual(p2);
+    expect(headOfAnchor(wasm, repairOpened.kit.diagnosis.anchor)).toEqual(published);
+    repairOpened.kit.free();
+    const second2 = await runRepair(server, kits.later, kitDb);
+    required().dbs.push(second2.n.db);
+    second2.n.key.free();
+
+    const live = await second.log.catchUp();
+    if (live.result !== "current") throw new Error(`catch-up: ${live.result}`);
+    expect(live.snapshot.head.seq).toBeGreaterThanOrEqual(second2.published.seq);
+    // P1 の行から読むと、二回の復旧を続けて越える。
+    const both = await readFrom(previous);
+    expect(both.error).toBeUndefined();
+    expect(both.trace.crossed.map((item) => item.head)).toEqual([published, second2.published]);
+  },
+  240_000,
+);
+
+test.skipIf(!available)(
+  "R-c2 8: an unmarked X is not an observation and the reader stays stopped",
+  async () => {
+    const { second, server, wasm } = required();
+    const head = await headAfter(second);
+    // 印の無い、読めない記録（製品の書き手は PR 4 まで印を付けない）。
+    const { wraps } = await second.api.request<{ wraps: Parameters<Wasm["openWrap"]>[2][] }>(
+      "GET",
+      "/v1/sync/keys/self",
+    );
+    const wrap = wraps.at(-1);
+    if (!wrap) throw new Error("no epoch keys");
+    const keys = wasm.openWrap(second.key, second.accountId, wrap);
+    try {
+      const record = wasm.sealRecord(
+        second.key,
+        keys,
+        { after: head, created_at: second.api.now(), unique_tags: [] },
+        Uint8Array.of(0x7b),
+      );
+      const reply = await v2(server, second.key).request<{ result: string }>(
+        "POST",
+        "/v1/sync/records",
+        { op_id: opId(), record },
+      );
+      expect(reply.result).toBe("appended");
+    } finally {
+      keys.free();
+    }
+    const row = await savedRow(second);
+    const result = await readFrom(row);
+    expect(result.error).toBeDefined();
+    expect(result.trace.stopped?.observed.kind).toBe("rules");
+    expect((await savedRow(second)).head).toEqual(row.head);
+  },
+  120_000,
+);

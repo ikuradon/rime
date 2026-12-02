@@ -6,7 +6,7 @@ import {
   readCheckpoint,
   writableCheckpointVersion,
 } from "./checkpoint.ts";
-import { firstLocalLog, readLatest, type Reader } from "./read.ts";
+import { firstLocalLog, readLatest, type CrossedRepair, type Reader } from "./read.ts";
 import { emptyState, provisionalId } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
@@ -14,14 +14,19 @@ import type { RecoveryWasm } from "./wasm.ts";
 import { encodeLogRecord, invariant, updateRequired } from "./wire.ts";
 import type { RecoveryCapsule } from "./recovery-capsule.ts";
 
-/** No epoch keys or kit credentials leave this reader. */
+/**
+ * No epoch keys or kit credentials leave this reader. The kit reads from its creation anchor every time and crosses
+ * published repairs with its own observation of each X (docs/i6-log-repair.md R-c). `crossed` receives each H+1.
+ */
 export async function readKitLog(
   options: Reader,
   anchor: Uint8Array,
   requiredHead?: SyncHead,
+  crossed?: CrossedRepair[],
 ): Promise<LocalLog> {
   const row = firstLocalLog(options.wasm, anchor);
-  await readLatest(options, row, 0, undefined, requiredHead);
+  const trace = { crossed: crossed ?? [] };
+  await readLatest(options, row, 0, undefined, requiredHead, trace);
   invariant(row.state !== undefined && row.wrap !== undefined && row.epoch > 0);
   const own = await options.api.request<SyncKeyWraps>("GET", "/v1/sync/keys/self");
   invariant(Array.isArray(own.wraps));

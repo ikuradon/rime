@@ -1,5 +1,6 @@
 // oxlint-disable eslint/max-lines, import/max-dependencies -- public chain, record, and checkpoint verification share the same reader
 import {
+  currentSyncRules,
   knownSyncRules,
   type EpochPart,
   type SyncEntry,
@@ -12,6 +13,7 @@ import type { ApiClient } from "../api/client.ts";
 import { ApiFailure } from "../api/error.ts";
 import { readCheckpoint, verifyPolicySigner } from "./checkpoint.ts";
 import { verifyCiphertext } from "./ciphertext.ts";
+import { RepairReregister } from "./failure.ts";
 import { StaleRecoveryHead } from "./recovery-capsule.ts";
 import {
   applyRecord,
@@ -21,7 +23,13 @@ import {
   recordTags,
 } from "./state.ts";
 import type { LocalLog } from "./store.ts";
-import type { Checkpoint, OpenedCheckpoint, SyncWasm } from "./wasm.ts";
+import type {
+  Checkpoint,
+  OpenedCheckpoint,
+  RepairEntry,
+  RepairObservation,
+  SyncWasm,
+} from "./wasm.ts";
 import { hex, invariant, readVersionedLogRecord, u64 } from "./wire.ts";
 
 export function sameHead(a: SyncHead, b: SyncHead): boolean {
@@ -56,15 +64,63 @@ export function firstLocalLog(wasm: SyncWasm, bytes: Uint8Array): LocalLog {
   }
 }
 
+/** 越えた公開済みの復旧の H+1（R-c）。キットの 4.7 の offer と F9 の K→N の封入に、この位置のアンカーを使う。 */
+export interface CrossedRepair {
+  head: SyncHead;
+  anchor: Uint8Array;
+}
+
+/** X の観測の結果（docs/i6-log-repair.md「X の失敗の契約」）。`observed` 以外は観測を作らない。 */
+export type Observed =
+  | { kind: "observed"; observation: RepairObservation; entry: RepairEntry }
+  /** 公開の適合（鎖・署名・書込み資格・暗号文や部品・封の root）に落ちた。 */
+  | { kind: "public" }
+  /** 規則の印が無い、または別の系列。 */
+  | { kind: "rules" }
+  /** 再取得で内容が違う、X を取得できない。 */
+  | { kind: "unstable" }
+  /** X の世代の、本文で裏を取れた自分の封が無い（鍵違いを排除できない）。 */
+  | { kind: "key" }
+  /** 現行の規則で X を読めた。 */
+  | { kind: "readable" };
+
+/** 読取りが越えた H+1 と、越えられずに止まった位置（呼び手が渡したときだけ記録する）。 */
+export interface RepairTrace {
+  crossed: CrossedRepair[];
+  /** X で止まった。P の行（読み手の行とは別の、変えていない複製）と観測の結果。 */
+  stopped?: { previous: LocalLog; observed: Observed };
+}
+
+/**
+ * 最新まで読む。X で止まった読み手は、公開済みの復旧の H+1 を R-c の口で越えて続ける（docs/i6-log-repair.md の R-c2）。
+ * 越えられなければ、元の失敗をそのまま投げる。`requiredHead` は P・H+1・その後なら厳密に照合し、越えた範囲（X〜H）の
+ * 内部なら拒否する。`trace` には越えた H+1 と、止まった位置の観測を記録する。
+ */
 export async function readLatest(
   reader: Reader,
   row: LocalLog,
   minimumSeq: number,
   expectedHead?: SyncHead,
   requiredHead?: SyncHead,
+  trace?: RepairTrace,
+): Promise<void> {
+  await readPages(reader, row, minimumSeq, expectedHead, requiredHead, trace ?? { crossed: [] });
+}
+
+// oxlint-disable-next-line eslint/max-lines-per-function, eslint/max-statements -- the pinned page walk keeps the repair restart beside its invariants
+async function readPages(
+  reader: Reader,
+  row: LocalLog,
+  minimumSeq: number,
+  expectedHead: SyncHead | undefined,
+  requiredHead: SyncHead | undefined,
+  /** 無ければ越えない（P の複製を読み直すときだけ）。 */
+  trace?: RepairTrace,
 ): Promise<void> {
   invariant(u64(minimumSeq));
   verifyPendingSigner(row, reader.signerKey);
+  // 観測と越えたあとの読取りは、この複製（読み始め、または直前に越えた H+1）から P を作り直す。
+  let start = trace === undefined ? undefined : structuredClone(row);
   let advertised = row.head;
   let proved = requiredHead === undefined || sameHead(row.head, requiredHead);
   for (;;) {
@@ -83,11 +139,35 @@ export async function readLatest(
     invariant(page.head.seq >= advertised.seq);
     if (page.head.seq === advertised.seq) invariant(sameHead(page.head, advertised));
     advertised = page.head;
+    let restart = false;
     for (const entry of page.records) {
       invariant(row.head.seq < advertised.seq);
-      await readEntry(reader, row, entry);
+      // 失敗した読取りは行を途中まで変えうるので、P はこの位置で控える。
+      const before = { ...row.head };
+      try {
+        await readEntry(reader, row, entry);
+      } catch (error) {
+        if (start === undefined || trace === undefined || !repairable(error)) throw error;
+        const previous = await pristine(reader, start, before);
+        const repaired = await crossRepair(reader, previous, entry, trace);
+        // oxlint-disable-next-line typescript/only-throw-error -- the reader's own failure is kept unchanged
+        if (repaired === undefined) throw error;
+        // X〜H の内部の head は検証済みの状態を持てない（止まる）。
+        invariant(
+          requiredHead === undefined ||
+            proved ||
+            requiredHead.seq <= previous.head.seq ||
+            requiredHead.seq >= repaired.head.seq,
+        );
+        adopt(row, repaired);
+        start = structuredClone(row);
+        trace.crossed.push({ head: { ...row.head }, anchor: row.anchor.slice() });
+        restart = true;
+      }
       if (requiredHead !== undefined && sameHead(row.head, requiredHead)) proved = true;
+      if (restart) break;
     }
+    if (restart) continue;
     if (row.head.seq === advertised.seq) {
       invariant(sameHead(row.head, advertised) && row.head.seq >= minimumSeq);
       if (expectedHead && !sameHead(row.head, expectedHead)) throw new StaleRecoveryHead();
@@ -225,7 +305,7 @@ async function readEpoch(
   try {
     const wrap = wraps.find((item) => item.recipient_key === key.publicKey);
     if (wrap) {
-      const opened = anchor.open(key, checkpoint);
+      const opened = ordinary(row, () => anchor.open(key, checkpoint));
       try {
         applyCheckpoint(reader, row, checkpoint, wrap, opened);
         // 厳密な後続の照合のために、チェックポイントの親（base）を持つ。
@@ -238,7 +318,7 @@ async function readEpoch(
     } else {
       // An epoch before pairing can authenticate the history publicly.
       // A device outside the latest epoch has no usable policy state.
-      const next = anchor.follow(checkpoint);
+      const next = ordinary(row, () => anchor.follow(checkpoint));
       try {
         row.head = next.head;
         row.anchor = next.toBytes();
@@ -355,4 +435,364 @@ function applyCheckpoint(
 
 function equalTags(first: string[], second: string[]): boolean {
   return first.length === second.length && first.every((tag, i) => tag === second[i]);
+}
+
+// ---- R-c: 公開済みの復旧の H+1 を越える（docs/i6-log-repair.md の R-c、R-c2） ----
+
+/** X〜H の上限（R-b の K の診断と同じ）。探索もこれを超えたら止まる。 */
+export const MAX_REPAIR_ENTRIES = 4096;
+/** 上限の値。製品は変えない。試験だけが境目を小さな範囲で確かめるために縮める。 */
+export const repairLimits = { entries: MAX_REPAIR_ENTRIES };
+
+const repairEvidence = "repair checkpoint needs independently verified repair evidence";
+
+/** 印が無いか、配布した規則の印（H+1 の checkpoint のヘッダ）。 */
+function knownMark(id: string | undefined): boolean {
+  return id === undefined || knownSyncRules(id) !== undefined;
+}
+
+/**
+ * 通常の follow／open が、公開の検査を通った復旧版の H+1 を拒否した（core の通常の口）。範囲を自分の鍵で読めた
+ * （X を正当と読めた）端末は、自動では再開せず登録し直す（item 62 の再登録の案内）。状態を持たない読み手は今のまま止まる。
+ */
+function ordinary<T>(row: LocalLog, read: () => T): T {
+  try {
+    return read();
+  } catch (error) {
+    if (row.state !== undefined && error instanceof Error && error.message.includes(repairEvidence))
+      throw new RepairReregister();
+    throw error;
+  }
+}
+
+/** 観測に進める失敗か（通信・再登録の案内は観測にしない）。 */
+function repairable(error: unknown): boolean {
+  return !(error instanceof ApiFailure) && !(error instanceof RepairReregister);
+}
+
+/** 公開の頁を P で切って見せる読み手（P より後を読ませず、P までの公開鎖だけを検証する）。 */
+export function until(api: ApiClient, previous: SyncHead): ApiClient {
+  // oxlint-disable-next-line typescript/no-unsafe-assignment -- keeps the real client's clock and signer
+  const bounded: ApiClient = Object.create(api);
+  bounded.request = async <T>(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    target: string,
+    body?: object,
+  ) => {
+    const reply = await api.request<T>(method, target, body);
+    if (!target.startsWith("/v1/sync/records/after/")) return reply;
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- validated by readLatest
+    const page = reply as unknown as SyncRecords;
+    const records = page.records.filter(
+      (entry) => (entry.kind === "record" ? entry.record.header : entry.header).seq <= previous.seq,
+    );
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- same page shape
+    return { records, head: page.head.seq > previous.seq ? previous : page.head } as unknown as T;
+  };
+  return bounded;
+}
+
+/**
+ * P の行（契約の 1）。読み手の行は X の失敗の途中で状態が変わりうるので、変えていない複製から P まで読み直す。
+ * 複製が既に P なら読み直さない。
+ */
+async function pristine(reader: Reader, start: LocalLog, previous: SyncHead): Promise<LocalLog> {
+  const row = structuredClone(start);
+  if (!sameHead(row.head, previous))
+    await readPages({ ...reader, api: until(reader.api, previous) }, row, 0, undefined, previous);
+  invariant(sameHead(row.head, previous));
+  return row;
+}
+
+/** 読み手の行を、越えた H+1 の行に置き換える（呼び手は同じ行のオブジェクトを保存する）。 */
+function adopt(row: LocalLog, next: LocalLog): void {
+  const target: Partial<LocalLog> = row;
+  for (const key of Object.keys(row)) {
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- keys of the same row
+    if (!Object.hasOwn(next, key)) delete target[key as keyof LocalLog];
+  }
+  Object.assign(row, next);
+}
+
+function entryHeader(entry: SyncEntry | RepairEntry) {
+  if (entry.kind === "record") return entry.record.header;
+  return entry.header;
+}
+
+async function fetchFailed(api: ApiClient, previous: SyncHead): Promise<RepairEntry | undefined> {
+  const page = await api.request<SyncRecords>("GET", `/v1/sync/records/after/${previous.seq}`);
+  invariant(Array.isArray(page.records) && page.records.length <= 256);
+  const entry = page.records[0];
+  if (entry === undefined) return undefined;
+  if (entry.kind === "record") return { kind: "record", record: entry.record };
+  return { kind: "checkpoint", ...(await fetchCheckpoint(api, entry.header, entry.checkpoint)) };
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/** 一回目（読取りが見た X）と二回の取得で、署名済みのヘッダ・暗号文・部品・封が同じか（契約の 2）。 */
+function sameEvidence(seen: SyncEntry, first: RepairEntry, second: RepairEntry): boolean {
+  if (first.kind === "record")
+    return (
+      seen.kind === "record" &&
+      second.kind === "record" &&
+      same(seen.record, first.record) &&
+      same(first.record, second.record)
+    );
+  return (
+    seen.kind === "checkpoint" &&
+    second.kind === "checkpoint" &&
+    same(seen.header, first.header) &&
+    same(seen.checkpoint, first.info) &&
+    same(first.header, second.header) &&
+    same(first.info, second.info) &&
+    same(first.parts, second.parts) &&
+    same(first.wraps, second.wraps)
+  );
+}
+
+/** 公開の適合（契約の 3）。P からの鎖、X の署名と書込み資格、暗号文の hash（checkpoint は部品と封の root）。 */
+function publicHead(
+  { wasm, accountId }: Reader,
+  previous: LocalLog,
+  entry: RepairEntry,
+): SyncHead | undefined {
+  const header = entryHeader(entry);
+  if (header.account_id !== accountId || header.seq !== previous.head.seq + 1) return undefined;
+  const anchor = wasm.TrustAnchor.fromBytes(previous.anchor);
+  try {
+    let next;
+    if (entry.kind === "record") {
+      if (previous.epoch !== -1 && header.epoch !== previous.epoch) return undefined;
+      next = anchor.extend([header], previous.members);
+      verifyCiphertext(entry.record);
+    } else {
+      const { info } = entry;
+      if (
+        header.epoch !== info.epoch ||
+        !sameHead(info.base, previous.head) ||
+        !u64(info.member_version)
+      )
+        return undefined;
+      wasm.checkCheckpointInfo(info);
+      next = anchor.follow(entry);
+    }
+    try {
+      return { ...next.head };
+    } finally {
+      next.free();
+    }
+  } catch {
+    return undefined;
+  } finally {
+    anchor.free();
+  }
+}
+
+/** 取得済みの X だけを返す読み手（部品と封は固定した値）。 */
+function servedX(api: ApiClient, entry: RepairEntry): ApiClient {
+  const parts = entry.kind === "checkpoint" ? entry.parts : [];
+  const wraps = entry.kind === "checkpoint" ? entry.wraps : [];
+  // oxlint-disable-next-line typescript/no-unsafe-assignment -- the replay keeps the clock and identity of the real client
+  const served: ApiClient = Object.create(api);
+  served.request = <T>(_method: string, target: string) =>
+    Promise.resolve().then(() => {
+      const match = /^\/v1\/sync\/checkpoints\/\d+\/parts\/(\d+)$/u.exec(target);
+      const index = match?.[1];
+      let value: unknown;
+      if (index === undefined) value = target.endsWith("/wraps") ? { wraps } : undefined;
+      else value = parts[Number(index)];
+      if (value === undefined) throw new ApiFailure("not_found");
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- served from data already read
+      return value as T;
+    });
+  return served;
+}
+
+/**
+ * RepairObservation を作る唯一の関数（L140 の (2)。R-b の K の診断と R-c2 の読取りが共有する）。P の行は変えない。
+ * 同じ X を二回取得して固定し、公開の適合と規則の印を先に確かめ、現行の読み手を X だけに当てて平文の側で落ちた
+ * 場合だけ観測にする。通常記録の失敗は、X の世代の封（その世代の checkpoint の本文を開いた鍵）を持つ場合に限る。
+ * 通信の失敗は ApiFailure のまま投げる。
+ */
+export async function observeRepair(
+  reader: Reader,
+  previous: LocalLog,
+  seen: SyncEntry,
+): Promise<Observed> {
+  const { api, key } = reader;
+  const first = await fetchFailed(api, previous.head);
+  const second = await fetchFailed(api, previous.head);
+  if (first === undefined || second === undefined || !sameEvidence(seen, first, second))
+    return { kind: "unstable" };
+  const failed = publicHead(reader, previous, first);
+  if (failed === undefined) return { kind: "public" };
+  const rules = currentSyncRules();
+  const mark = entryHeader(first).rules_id;
+  const marked = mark === undefined ? undefined : knownSyncRules(mark);
+  if (marked?.series !== rules.series || marked.api_protocol !== rules.api_protocol)
+    return { kind: "rules" };
+  if (
+    first.kind === "record"
+      ? previous.wrap === undefined ||
+        previous.state === undefined ||
+        previous.members === undefined ||
+        previous.wrap.epoch !== first.record.header.epoch
+      : !first.wraps.some((wrap) => wrap.recipient_key === key.publicKey)
+  )
+    return { kind: "key" };
+  const replay: SyncEntry =
+    first.kind === "record"
+      ? first
+      : { kind: "checkpoint", header: first.header, checkpoint: first.info };
+  try {
+    await readEntry({ ...reader, api: servedX(api, first) }, structuredClone(previous), replay);
+    return { kind: "readable" };
+  } catch (error) {
+    if (error instanceof ApiFailure) return { kind: "unstable" };
+  }
+  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the only place that brands an observation
+  const observation = { failed } as RepairObservation;
+  return { kind: "observed", observation, entry: first };
+}
+
+/** X の観測を作り、公開済みの H+1 を探して越えた行を返す。越えられなければ undefined（呼び手は元の失敗を投げる）。 */
+async function crossRepair(
+  reader: Reader,
+  previous: LocalLog,
+  seen: SyncEntry,
+  trace: RepairTrace,
+): Promise<LocalLog | undefined> {
+  let observed: Observed;
+  try {
+    observed = await observeRepair(reader, previous, seen);
+  } catch (error) {
+    if (error instanceof ApiFailure) throw error;
+    observed = { kind: "unstable" };
+  }
+  trace.stopped = { previous, observed };
+  if (observed.kind !== "observed") return undefined;
+  try {
+    const repaired = await findRepaired(reader, previous, observed);
+    if (repaired !== undefined) delete trace.stopped;
+    return repaired;
+  } catch (error) {
+    if (error instanceof ApiFailure) throw error;
+    return undefined;
+  }
+}
+
+/**
+ * 候補の探索（R-c2）。P の後を公開部分だけで読み進め、範囲の中の通常の checkpoint と、`previous`・`failed` が合わない
+ * 復旧版は飛ばす。R-c1 の口に最初に通った checkpoint を H+1 とし、そこで終える。
+ */
+async function findRepaired(
+  reader: Reader,
+  previous: LocalLog,
+  { observation, entry }: Extract<Observed, { kind: "observed" }>,
+): Promise<LocalLog | undefined> {
+  const { api } = reader;
+  const entries: RepairEntry[] = [entry];
+  let at = observation.failed.seq;
+  for (;;) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each page is pinned to the previous end
+    const page = await api.request<SyncRecords>("GET", `/v1/sync/records/after/${at}`);
+    invariant(
+      Array.isArray(page.records) &&
+        page.records.length <= 256 &&
+        u64(page.head.seq) &&
+        hex(page.head.hash) &&
+        page.head.seq >= at,
+    );
+    for (const item of page.records) {
+      invariant(entryHeader(item).seq === at + 1);
+      if (item.kind === "record") entries.push({ kind: "record", record: item.record });
+      else {
+        const checkpoint: RepairEntry = {
+          kind: "checkpoint",
+          // oxlint-disable-next-line eslint/no-await-in-loop -- checkpoint parts are read in order
+          ...(await fetchCheckpoint(api, item.header, item.checkpoint)),
+        };
+        const repaired = repairedRow(reader, previous, observation, entries, checkpoint);
+        if (repaired !== undefined) return repaired;
+        entries.push(checkpoint);
+      }
+      at += 1;
+      if (entries.length > repairLimits.entries) return undefined;
+    }
+    if (page.records.length === 0 || at >= page.head.seq) return undefined;
+  }
+}
+
+/** 開いた H+1 を、通常の経路と同じ本文・タグ・ポリシーの検証に通して行に入れる（readEpoch と同じ）。 */
+function applyRepaired(
+  reader: Reader,
+  row: LocalLog,
+  checkpoint: Checkpoint,
+  wrap: NonNullable<LocalLog["wrap"]>,
+  opened: OpenedCheckpoint,
+): void {
+  const { header, info } = checkpoint;
+  applyCheckpoint(reader, row, checkpoint, wrap, opened);
+  const verified = row.entries.get(header.seq);
+  if (verified?.kind === "checkpoint")
+    verified.parent = { seq: info.base.seq, hash: info.base.hash };
+}
+
+/**
+ * 候補の checkpoint を R-c1 の口に通す。通らなければ undefined（候補ではない）。通れば H+1 として、封があれば本文を
+ * 通常の経路と同じ本文・タグ・ポリシーの検証に通し、無ければ状態なしで進める。H+1 の後の失敗は投げる（止まる）。
+ */
+// oxlint-disable-next-line eslint/max-lines-per-function -- the anchors and opened body are released in the same scope
+function repairedRow(
+  reader: Reader,
+  previous: LocalLog,
+  observation: RepairObservation,
+  entries: RepairEntry[],
+  checkpoint: Extract<RepairEntry, { kind: "checkpoint" }>,
+): LocalLog | undefined {
+  const { wasm, key, accountId } = reader;
+  const { header, info, parts, wraps } = checkpoint;
+  // 範囲の entry と違い、H+1 は種類の印の無い checkpoint として渡す。
+  const candidate: Checkpoint = { header, info, parts, wraps };
+  const anchor = wasm.TrustAnchor.fromBytes(previous.anchor);
+  try {
+    let followed;
+    try {
+      followed = anchor.followRepaired(observation, entries, candidate);
+    } catch {
+      return undefined;
+    }
+    try {
+      invariant(
+        header.account_id === accountId &&
+          header.epoch === info.epoch &&
+          u64(info.member_version) &&
+          knownMark(header.rules_id),
+      );
+      wasm.checkCheckpointInfo(info);
+      const row = structuredClone(previous);
+      const wrap = wraps.find((item) => item.recipient_key === key.publicKey);
+      if (wrap) {
+        const opened = anchor.openRepaired(key, observation, entries, candidate);
+        try {
+          applyRepaired(reader, row, candidate, wrap, opened);
+        } finally {
+          opened.free();
+        }
+      } else {
+        row.head = followed.head;
+        row.anchor = followed.toBytes();
+        row.state = undefined;
+        row.wrap = undefined;
+        row.members = wraps.map((item) => item.recipient_key);
+      }
+      finishEpoch(row, candidate);
+      return row;
+    } finally {
+      followed.free();
+    }
+  } finally {
+    anchor.free();
+  }
 }

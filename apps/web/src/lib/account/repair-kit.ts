@@ -85,8 +85,9 @@ export function pendingKitRevocation(list: DeviceList, key: string, now: number)
 }
 
 /**
- * 回の占有中は、占有したキット以外はログを読めない（サーバが 503）。そのとき一覧で回と件数だけを照合する
- * （L129 の「一覧に件数があり、ログの読取りが 503」）。件数が無ければ undefined。
+ * 回の占有中にキットのログの読取りが 503 になったとき（L138 で公開鎖を読める適格なキット以外、または公開 intent の後や
+ * L129 の照合待ち・保留）、一覧で回と件数だけを照合する（L129 の「一覧に件数があり、ログの読取りが 503」）。
+ * 件数が無ければ undefined。
  */
 export async function repairTargetCount(
   wasm: RepairWasm,
@@ -395,12 +396,14 @@ export class RepairKit {
       const slot = this.slot(deviceKey);
       const saved = await getRecoveryState<Offers>(this.db, slot);
       const ops = saved?.ops ?? { user: reshareOperation(), signer: reshareOperation() };
+      // N には、越えた過去の H+1 のうち今回の P 以下で最後のアンカー（無ければ作成時のもの）を封入する（R-c）。
+      const source = { ...this.source, anchor: this.diagnosis.anchor };
       const offer = (purpose: KeyPurpose) =>
         offerReshare(
           this.wasm,
           this.db,
           this.api,
-          this.source,
+          source,
           invite,
           "Recovered browser",
           "browser",

@@ -137,7 +137,9 @@ export type SyncUnavailable = {
     | "storage"
     | "no_epoch_keys"
     | "update_required"
-    | "revoked";
+    | "revoked"
+    /** 公開済みの復旧の範囲を正当と読んだ端末（登録し直す）。 */
+    | "reregister";
 };
 
 export interface PermissionLogDiagnostic {
