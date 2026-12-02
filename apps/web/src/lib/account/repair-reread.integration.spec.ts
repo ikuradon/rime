@@ -11,8 +11,10 @@ import { freshFactory, tab } from "../storage/test-support.ts";
 import { failure, PermissionLogStopped, RepairReregister } from "../sync/failure.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import {
+  firstLocalLog,
   observeRepair,
   readLatest,
+  until,
   type Observed,
   type Reader,
   type RepairTrace,
@@ -459,6 +461,41 @@ test.skipIf(!available)(
       expect(await store.save(row.head, previous)).toBe(true);
     }
     expect(describeError(new PermissionLogStopped("reregister"))).toBe(REPAIR_REREGISTER);
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2 item 62 (fix 1): the guidance follows the signed P, not the reader's keys",
+  async () => {
+    const { previous, wasm, second, h } = required();
+    // 鍵を持たない読み手で、公開部分だけで H まで読んだアンカー（X より後のアンカー）。
+    const outsider = wasm.DeviceKey.generate();
+    try {
+      const publicReader = { ...reader(), key: outsider };
+      const toH = firstLocalLog(wasm, second.identity.anchor);
+      await readLatest({ ...publicReader, api: until(publicReader.api, h) }, toH, 0, undefined, h);
+      expect(toH.head).toEqual(h);
+      expect(toH.state).toBeUndefined();
+      // 例 1: H のアンカーから始めた端末は、状態が無くても再登録の案内になる（アンカーが X より後）。
+      const fromH = firstLocalLog(wasm, toH.anchor);
+      const anchored = await readLatest(publicReader, fromH, 0).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(anchored).toBeInstanceOf(RepairReregister);
+    } finally {
+      outsider.free();
+    }
+    // 例 2: P から始め、X の世代の封を持たずに X を公開部分だけで通り、範囲の中の checkpoint で状態を得た端末は、
+    // X を正当と読んでいない（保存済みの head は P）。再登録ではなく、汎用の停止のまま。
+    const keyless = structuredClone(previous);
+    keyless.wrap = undefined;
+    keyless.state = undefined;
+    const passed = await readFrom(keyless);
+    expect(passed.error).toBeDefined();
+    expect(passed.error).not.toBeInstanceOf(RepairReregister);
+    expect(failure(passed.error)).toEqual({ result: "unavailable", reason: "verification" });
   },
   120_000,
 );

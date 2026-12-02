@@ -71,8 +71,8 @@ use crate::wire::{ENROLLMENT_CONTEXT_LEN, HEADER_LEN, Kind, Reader, Wire as _, W
 mod repair;
 mod rules;
 pub use repair::{
-  RepairBoundary, RepairCheckpoint, RepairEnrollment, RepairEntry, RepairGrantDraft, RepairRound,
-  VerifiedRepairRange, check_repair_range, grant_log_repair,
+  PublishedRepairBoundary, RepairBoundary, RepairCheckpoint, RepairEnrollment, RepairEntry,
+  RepairGrantDraft, RepairRound, VerifiedRepairRange, check_repair_range, grant_log_repair,
 };
 pub use rules::{SyncRules, current_sync_rules, known_sync_rules};
 

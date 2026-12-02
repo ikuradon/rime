@@ -39,6 +39,13 @@ export interface RepairObservation {
   readonly [repairObservation]: true;
 }
 
+/** 自分のアンカーで検証した復旧版の H+1 の、署名済みの境界（P・X・H）。読むだけで、復旧の証拠にはならない。 */
+export interface PublishedRepairBoundary {
+  readonly previous: SyncHead;
+  readonly failed: SyncHead;
+  readonly head: SyncHead;
+}
+
 export type RepairEntry =
   | { kind: "record"; record: SyncRecord }
   | ({ kind: "checkpoint" } & Checkpoint);
@@ -55,6 +62,8 @@ interface TrustAnchor extends Handle {
     entries: RepairEntry[],
     checkpoint: Checkpoint,
   ): TrustAnchor;
+  /** R-c2 直し 1: このアンカーの次の復旧版の checkpoint を follow と同じく検証し、署名済みの境界を返す（受理は変えない）。 */
+  repairBoundary(checkpoint: Checkpoint): PublishedRepairBoundary;
   /** R-c1: 上に加えて、自分の封で H+1 の本文を開く。 */
   openRepaired(
     key: DeviceKey,

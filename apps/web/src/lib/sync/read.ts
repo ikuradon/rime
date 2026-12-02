@@ -26,9 +26,11 @@ import type { LocalLog, VerifiedEntry } from "./store.ts";
 import type {
   Checkpoint,
   OpenedCheckpoint,
+  PublishedRepairBoundary,
   RepairEntry,
   RepairObservation,
   SyncWasm,
+  TrustAnchor,
 } from "./wasm.ts";
 import { hex, invariant, readVersionedLogRecord, u64 } from "./wire.ts";
 
@@ -121,6 +123,8 @@ async function readPages(
   verifyPendingSigner(row, reader.signerKey);
   // 観測と越えたあとの読取りは、この複製（読み始め、または直前に越えた H+1）から P を作り直す。
   let start = trace === undefined ? undefined : structuredClone(row);
+  // 読取りを始めた位置（保存済みの head、またはアンカー）。再登録の案内の対象の判定に使う。
+  const initial = { ...row.head };
   let advertised = row.head;
   let proved = requiredHead === undefined || sameHead(row.head, requiredHead);
   for (;;) {
@@ -147,6 +151,7 @@ async function readPages(
       try {
         await readEntry(reader, row, entry);
       } catch (error) {
+        if (error instanceof RepairMet) metRepair(error, initial);
         if (start === undefined || trace === undefined || !repairable(error)) throw error;
         const previous = await pristine(reader, start, before);
         const repaired = await crossRepair(reader, previous, entry, trace);
@@ -305,7 +310,7 @@ async function readEpoch(
   try {
     const wrap = wraps.find((item) => item.recipient_key === key.publicKey);
     if (wrap) {
-      const opened = ordinary(row, () => anchor.open(key, checkpoint));
+      const opened = ordinary(anchor, checkpoint, () => anchor.open(key, checkpoint));
       try {
         applyCheckpoint(reader, row, checkpoint, wrap, opened);
         // 厳密な後続の照合のために、チェックポイントの親（base）を持つ。
@@ -318,7 +323,7 @@ async function readEpoch(
     } else {
       // An epoch before pairing can authenticate the history publicly.
       // A device outside the latest epoch has no usable policy state.
-      const next = ordinary(row, () => anchor.follow(checkpoint));
+      const next = ordinary(anchor, checkpoint, () => anchor.follow(checkpoint));
       try {
         row.head = next.head;
         row.anchor = next.toBytes();
@@ -467,18 +472,45 @@ function knownMark(id: string | undefined): boolean {
   return id === undefined || knownSyncRules(id) !== undefined;
 }
 
+/** 通常の経路で、公開の検査を通った復旧版の H+1 に出会った。境界は自分のアンカーで検証した grant の P・X・H。 */
+class RepairMet extends Error {
+  constructor(
+    readonly boundary: PublishedRepairBoundary,
+    readonly original: unknown,
+  ) {
+    super("published log repair met on the ordinary path");
+    this.name = "RepairMet";
+  }
+}
+
 /**
- * 通常の follow／open が、公開の検査を通った復旧版の H+1 を拒否した（core の通常の口）。範囲を自分の鍵で読めた
- * （X を正当と読めた）端末は、自動では再開せず登録し直す（item 62 の再登録の案内）。状態を持たない読み手は今のまま止まる。
+ * 通常の follow／open が復旧版の H+1 を拒否したとき（core の通常の口）、同じアンカーで検証した grant の境界を添える。
+ * 境界を読めなければ元の失敗のまま。
  */
-function ordinary<T>(row: LocalLog, read: () => T): T {
+function ordinary<T>(anchor: TrustAnchor, checkpoint: Checkpoint, read: () => T): T {
   try {
     return read();
   } catch (error) {
-    if (row.state !== undefined && error instanceof Error && error.message.includes(repairEvidence))
-      throw new RepairReregister();
-    throw error;
+    if (!(error instanceof Error && error.message.includes(repairEvidence))) throw error;
+    let boundary: PublishedRepairBoundary;
+    try {
+      boundary = anchor.repairBoundary(checkpoint);
+    } catch {
+      throw error;
+    }
+    throw new RepairMet(boundary, error);
   }
+}
+
+/**
+ * 再登録の案内（item 62、docs/i6-log-repair.md の「残る判断」）。対象は、読取りを始めた位置（保存済みの head、
+ * またはアンカー）が P より後の端末（保存済みの head が grant の範囲の内、またはアンカーが X より後）。ほかの読み手は
+ * 元の失敗のまま（汎用の停止）。
+ */
+function metRepair(error: RepairMet, initial: SyncHead): never {
+  if (initial.seq > error.boundary.previous.seq) throw new RepairReregister();
+  // oxlint-disable-next-line typescript/only-throw-error -- the reader's own failure is kept unchanged
+  throw error.original;
 }
 
 /** 観測に進める失敗か（通信・再登録の案内は観測にしない）。 */
