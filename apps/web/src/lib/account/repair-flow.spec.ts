@@ -1,61 +1,21 @@
-// oxlint-disable vitest/require-mock-type-parameters, typescript/no-unsafe-type-assertion -- The fake windows keep only the channel calls the flow uses.
+// oxlint-disable vitest/require-mock-type-parameters, typescript/no-unsafe-type-assertion, vitest/no-conditional-in-test -- The fake parties keep only the calls the flow uses; their scripted conflicts are fixture setup.
 // F9 R-b 追補（t377 の (2)）: N の保存の確定が版の競合になったら、同じ回で同じ N に確定しなかった用途だけを
 // 再共有し直し、上限を越えたら K は同じ回では続けない（RepairActivationConflict で回の中止と再開に進む）。
 import { expect, test, vi } from "vite-plus/test";
 import type { SyncHead } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import type { RepairCapsule } from "../sync/repair-capsule.ts";
-import type { RecoveryChannel } from "./recovery-channel.ts";
+import { channels } from "./repair-channel-support.ts";
 import type { RecoveryRecipient } from "./recovery-kit.ts";
 import {
   MAX_REOFFERS,
   RepairActivationConflict,
+  RepairRoundCancelled,
   receiveRepair,
   sendRepair,
   type RepairReceiver,
   type RepairSender,
 } from "./repair-flow.ts";
-
-/** 二つのページの窓のやりとりを、種類ごとの待ち行列で写す（失敗で両方を閉じる）。 */
-function channels(): [RecoveryChannel, RecoveryChannel] {
-  type Box = { queue: Map<string, unknown[]>; waiters: Map<string, (value: unknown) => void> };
-  const boxes: [Box, Box] = [
-    { queue: new Map(), waiters: new Map() },
-    { queue: new Map(), waiters: new Map() },
-  ];
-  const abort = new AbortController();
-  const failures: ((error: Error) => void)[] = [];
-  abort.signal.addEventListener("abort", () => {
-    for (const fail of failures) fail(new Error("recovery_channel"));
-  });
-  const side = (own: Box, other: Box) =>
-    ({
-      signal: abort.signal,
-      send(kind: string, data: unknown) {
-        const waiter = other.waiters.get(kind);
-        if (waiter) {
-          other.waiters.delete(kind);
-          waiter(data);
-        } else other.queue.set(kind, [...(other.queue.get(kind) ?? []), data]);
-      },
-      wait(kind: string) {
-        if (abort.signal.aborted) return Promise.reject(new Error("recovery_channel"));
-        const queued = own.queue.get(kind);
-        if (queued !== undefined && queued.length > 0) return Promise.resolve(queued.shift());
-        return new Promise((resolve, reject) => {
-          own.waiters.set(kind, resolve);
-          failures.push(reject);
-        });
-      },
-      reportFailure() {
-        abort.abort();
-      },
-      close() {
-        abort.abort();
-      },
-    }) as unknown as RecoveryChannel;
-  return [side(boxes[0], boxes[1]), side(boxes[1], boxes[0])];
-}
 
 const head: SyncHead = { seq: 7, hash: "07".repeat(32) };
 const recipient = (round: number): RecoveryRecipient => ({
@@ -77,6 +37,7 @@ function parties(conflicts: number) {
       } as unknown as RepairCapsule),
     ),
     finish: vi.fn(() => Promise.resolve()),
+    cancelRound: vi.fn(() => Promise.resolve()),
   } satisfies RepairSender;
   let restarts = 0;
   const browser = {
@@ -91,6 +52,7 @@ function parties(conflicts: number) {
       return Promise.resolve(recipient(restarts));
     }),
     publishRepair: vi.fn(() => Promise.resolve(head)),
+    retireRepair: vi.fn(() => Promise.resolve(true)),
   } satisfies RepairReceiver;
   return { kit, browser };
 }
@@ -110,18 +72,50 @@ test("an activation conflict is continued in the same round with a reshare to th
   expect(kit.handoff).toHaveBeenCalledOnce();
 });
 
-test("past the reshare limit the kit does not continue the round", async () => {
+test("past the reshare limit the kit cancels its round and N retires this attempt", async () => {
   const [k, n] = channels();
   const { kit, browser } = parties(MAX_REOFFERS + 1);
   const sent = sendRepair(k, kit, () => {});
   n.send("ready", null);
   const received = receiveRepair(n, browser, () => {});
-  await expect(sent).rejects.toBeInstanceOf(RepairActivationConflict);
-  k.reportFailure(new RepairActivationConflict());
-  await expect(received).rejects.toThrow("recovery_channel");
+  // K はサーバで回の中止を照合してから N に知らせ、N はこの試みの保存を片付けて応える。
+  await expect(sent).rejects.toSatisfy(
+    (error) => error instanceof RepairActivationConflict && error.retired,
+  );
+  await expect(received).rejects.toSatisfy(
+    (error) => error instanceof RepairRoundCancelled && error.retired,
+  );
+  expect(kit.cancelRound).toHaveBeenCalledOnce();
+  expect(browser.retireRepair).toHaveBeenCalledOnce();
   expect(kit.reoffer).toHaveBeenCalledTimes(MAX_REOFFERS);
   expect(kit.handoff).not.toHaveBeenCalled();
   expect(browser.publishRepair).not.toHaveBeenCalled();
+});
+
+test("a failed cancellation tells N nothing, and an unretired N is reported to the kit", async () => {
+  const failing = parties(MAX_REOFFERS + 1);
+  failing.kit.cancelRound.mockRejectedValueOnce(new ApiFailure("unavailable"));
+  const [k, n] = channels();
+  const sent = sendRepair(k, failing.kit, () => {});
+  n.send("ready", null);
+  const received = receiveRepair(n, failing.browser, () => {});
+  await expect(sent).rejects.toMatchObject({ code: "unavailable" });
+  k.reportFailure(new Error("x"));
+  await expect(received).rejects.toThrow("recovery_channel");
+  expect(failing.browser.retireRepair).not.toHaveBeenCalled();
+
+  const unretired = parties(MAX_REOFFERS + 1);
+  unretired.browser.retireRepair.mockResolvedValueOnce(false);
+  const [k2, n2] = channels();
+  const sent2 = sendRepair(k2, unretired.kit, () => {});
+  n2.send("ready", null);
+  await expect(receiveRepair(n2, unretired.browser, () => {})).rejects.toSatisfy(
+    (error) => error instanceof RepairRoundCancelled && !error.retired,
+  );
+  n2.close();
+  await expect(sent2).rejects.toSatisfy(
+    (error) => error instanceof RepairActivationConflict && !error.retired,
+  );
 });
 
 test("an activation failure other than the version conflict is not retried", async () => {

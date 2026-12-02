@@ -176,6 +176,26 @@ export function holdFixture(server) {
     restoreRound() {
       local.exec("UPDATE log_repair_rounds SET revoked = 1 WHERE ended = 0");
     },
+    /**
+     * 保留中の回の固定の期限を過去に移す（期限の後も保留が続く状態。実時間で 30 分を待つ代わり）。列と、回の照会が
+     * 返す本文の両方を同じ値にする。
+     */
+    expireRound() {
+      const at = Math.floor(Date.now() / 1000) - 60;
+      const changed = local
+        .prepare(
+          `UPDATE log_repair_rounds SET expires_at = ?1,
+             round = CAST(json_set(CAST(round AS TEXT), '$.expires_at', CAST(?1 AS INTEGER)) AS BLOB)
+             WHERE ended = 0`,
+        )
+        .run(BigInt(at)).changes;
+      if (changed !== 1) throw new Error("no open round");
+    },
+    /** 終わっていない回の世代（無ければ undefined）。 */
+    openGeneration() {
+      return local.prepare("SELECT generation AS g FROM log_repair_rounds WHERE ended = 0").get()
+        ?.g;
+    },
     /** 回が終わり、公開 intent も保留も残っていない（中止の副 DB の取引）。 */
     cancelled() {
       const rounds = local

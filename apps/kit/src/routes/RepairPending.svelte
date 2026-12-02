@@ -1,10 +1,15 @@
 <script lang="ts">
   // L129 の「K・ほかの端末: 一覧に件数があり、ログの読取りが 503」と、その状態をこの端末が初めて観測してから 30 分以上
   // の行（docs/i6-log-repair.md「共通: 利用者に見えるもの」）。キットの通常の読取りが 503 で、一覧の件数だけを照合できた。
-  // 30 分を過ぎたら中止の導線を出す。中止は、保留中（L129-2）に適格なキットが公開鎖を読んで診断し、回を照会できた場合
-  // だけ通る。受付と拒否の文は L129 の行のとおりで、拒否の理由は推測で示さない。
+  // 30 分を過ぎたら中止の導線を出す。件数だけでは中止の対象が分からないので、導線はまず認証済みの照会で回を確かめ、
+  // 段階 U の保留（L129-2）にある回だけを画面に示す。中止は、示した回（ID と世代）と送る直前の照会の回が一致し、
+  // なお保留にあるときだけ送る。別の回・保留でない回では送らず、表示を更新する。受付と拒否の文は L129 の行のとおり。
   import { onDestroy, onMount } from "svelte";
-  import type { RepairKit } from "../../../web/src/lib/account/repair-kit.ts";
+  import {
+    sameRepairRound,
+    type RepairFound,
+    type RepairKit,
+  } from "../../../web/src/lib/account/repair-kit.ts";
   import { ApiFailure } from "../../../web/src/lib/api/index.ts";
   import { recoveryError } from "../../../web/src/lib/account/recovery-runtime.ts";
   import {
@@ -14,6 +19,7 @@
     REPAIR_OVERDUE,
     REPAIR_OVERDUE_MS,
     repairInProgress,
+    repairOccupied,
   } from "../../../web/src/lib/ui/repair-text.ts";
 
   let {
@@ -28,6 +34,7 @@
     since: number;
     /** キットで公開鎖を読み直して診断する。読めた（復旧は要らない）なら undefined。 */
     open: () => Promise<RepairKit | undefined>;
+    /** 通常の照合からやり直す（保留でない回が返った、または利用者の再確認）。 */
     onrecheck: () => void;
     /** 中止の後、このキットで新しい回を始める（キットの所有を渡す）。 */
     onrestart: (kit: RepairKit) => void;
@@ -38,6 +45,9 @@
   let refused = $state(false);
   let error = $state("");
   let cancelled = $state(false);
+  /** 照会で確かめた、段階 U の保留にある回（利用者に示して中止の確認を待つ）。 */
+  let found = $state.raw<RepairFound>();
+  let kit: RepairKit | undefined;
   let restart = $state.raw<RepairKit>();
   let timer: ReturnType<typeof setInterval> | undefined;
   let disposed = false;
@@ -53,44 +63,79 @@
   onDestroy(() => {
     disposed = true;
     if (timer !== undefined) clearInterval(timer);
+    kit?.free();
     restart?.free();
   });
 
-  async function cancel() {
+  function failed(cause: unknown) {
+    // 通信の途絶は中止したか分からない。それ以外は、理由を推測せずに拒否の文だけを出す。
+    if (cause instanceof ApiFailure && cause.code === "network") error = recoveryError(cause);
+    else refused = true;
+  }
+
+  async function step(work: () => Promise<void>) {
     if (busy) return;
     busy = true;
     refused = false;
     error = "";
-    let kit: RepairKit | undefined;
     try {
-      kit = await open();
-      if (kit === undefined) {
-        refused = true;
-        return;
-      }
-      const found = await kit.discover();
-      await kit.cancel(found.round);
-      cancelled = true;
-      if (await kit.canRestart(found.outside)) {
-        if (disposed) return;
-        restart = kit;
-        kit = undefined;
-      }
+      await work();
     } catch (cause) {
-      // 通信の途絶は中止したか分からない。それ以外は、理由を推測せずに拒否の文だけを出す。
-      if (cause instanceof ApiFailure && cause.code === "network") error = recoveryError(cause);
-      else refused = true;
+      failed(cause);
     } finally {
-      kit?.free();
       busy = false;
     }
   }
 
+  /** 認証済みの照会で、中止できる回（段階 U の保留）を確かめて示す。保留でなければ通常の照合に戻す。 */
+  function inquire() {
+    void step(async () => {
+      kit ??= await open();
+      if (kit === undefined) {
+        refused = true;
+        return;
+      }
+      const current = await kit.discover();
+      if (!current.held) {
+        onrecheck();
+        return;
+      }
+      found = current;
+    });
+  }
+
+  /** 示した回に結んで中止する。送る直前の照会で、同じ回がなお保留にある場合だけ送る。 */
+  function cancel() {
+    const shown = found;
+    const opened = kit;
+    if (shown === undefined || opened === undefined) return;
+    void step(async () => {
+      const current = await opened.discover();
+      if (!current.held) {
+        found = undefined;
+        onrecheck();
+        return;
+      }
+      if (!sameRepairRound(current.round, shown.round)) {
+        // 別の回に変わった。送らずに新しい回を示し、改めて確認を待つ。
+        found = current;
+        return;
+      }
+      await opened.cancel(shown.round);
+      cancelled = true;
+      if (await opened.canRestart(current.outside)) {
+        if (disposed) return;
+        restart = opened;
+        kit = undefined;
+      }
+    });
+  }
+
   function begin() {
-    const kit = restart;
-    if (kit === undefined) return;
+    const ready = restart;
+    if (ready === undefined) return;
     restart = undefined;
-    onrestart(kit);
+    onrestart(ready);
   }
 </script>
 
@@ -107,6 +152,14 @@
     {#if overdue}
       <p class="error" role="alert">{REPAIR_OVERDUE}</p>
     {/if}
+    {#if found}
+      <p class="warning" role="status">{repairOccupied(found.targetCount)}</p>
+      <p>
+        中止する回: 第 {found.round.generation} 世代（期限 {new Date(
+          found.round.expires_at * 1000,
+        ).toLocaleString("ja-JP")}）
+      </p>
+    {/if}
     {#if refused}
       <p class="error" role="alert">{REPAIR_CANCEL_REFUSED}</p>
     {/if}
@@ -114,10 +167,10 @@
       <p class="error" role="alert">{error}</p>
     {/if}
     <p class="actions">
-      {#if overdue}
-        <button type="button" disabled={busy} onclick={() => void cancel()}>
-          この復旧を中止する
-        </button>
+      {#if overdue && found}
+        <button type="button" disabled={busy} onclick={cancel}>この復旧を中止する</button>
+      {:else if overdue}
+        <button type="button" disabled={busy} onclick={inquire}>中止できる回を確かめる</button>
       {/if}
       <button type="button" class="secondary" disabled={busy} onclick={onrecheck}>
         もう一度確認する

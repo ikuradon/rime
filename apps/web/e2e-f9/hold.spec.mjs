@@ -1,8 +1,10 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright and SQLite values. */
 /* oxlint-disable eslint/max-lines-per-function, eslint/max-statements -- The scenario follows the product workflow from the incident to the held publication and its cancellation. */
-// F9 R-b 追補（t377 の (1)）: 段階 U の保留中（L129）に、回の前に診断していない T の外の適格なキットが、製品の画面で
-// 回を知り、端末自身が測った 30 分で L129 の文を出し、保留中の中止（L129-2）を行う。ログの読取りが 503 の間に開いた
-// キットは件数だけを示し、30 分後に中止の導線を出す。受付と拒否の文は L129 の行のとおり（docs/i6-log-repair.md）。
+// F9 R-b 追補（t377 の (1)、直し 1）: 段階 U の保留中（L129）に、回の前に診断していない T の外の適格なキットが、
+// 製品の画面で保留の回を知り、端末自身が測った 30 分で L129 の文を出し、保留中の中止（L129-2）を行う。ログの読取りが
+// 503 の間に開いたキットは件数だけを示し、30 分後に中止の導線を出す。導線は認証済みの照会で保留の回を示してから、
+// その回に結んで中止する。保留の回が中止され、同じ head で通常の回が始まった後に古い画面で確定しても、通常の回は
+// 中止しない（t378 の高）。受付の文は L129 の行のとおり（docs/i6-log-repair.md）。
 // 保留は L129 の失敗注入（試験 3・7 と同じ注入をサーバの保存に直接書く。製品のビルドには入らない）で作る。
 import { expect } from "@playwright/test";
 import { createKit, register } from "../e2e-i6/browser.mjs";
@@ -22,8 +24,6 @@ const OVERDUE = "30 分以上、確定を確認できていません。サーバ
 const CANCELLED =
   "この復旧を中止しました。失効させた端末とキットは戻りません。新しいブラウザはこの復旧では使えません。";
 const RESTART = "このキットでもう一度復旧を始められます。";
-const REFUSED =
-  "今は中止できませんでした。時間をおいてもう一度試すか、サーバーの運営者に連絡してください。";
 
 /** 端末の時計を操作できるキットのページ（30 分は端末自身が測る）。 */
 async function kitPage(world, file) {
@@ -102,43 +102,55 @@ test("a kit opened for the first time during a held repair publication measures 
         early = await kitPage(world, second);
         await status(early, IN_PROGRESS);
         await expect(button(early, "もう一度確認する")).toBeVisible();
+        await expect(button(early, "中止できる回を確かめる")).toHaveCount(0);
         await expect(button(early, "この復旧を中止する")).toHaveCount(0);
         await expect(early.getByText(OVERDUE)).toHaveCount(0);
         await expect(early.getByRole("heading", { name: "権限ログの復旧" })).toBeVisible();
       },
     );
 
-    await stage("structural retry failures hold the publication (L129)", async () => {
-      fixture.breakRetries();
-      await expect.poll(() => fixture.held(), { timeout: 60_000 }).toBe(true);
-      fixture.restoreRound();
-    });
+    await stage(
+      "structural retry failures hold the publication past its fixed deadline (L129)",
+      async () => {
+        fixture.breakRetries();
+        await expect.poll(() => fixture.held(), { timeout: 60_000 }).toBe(true);
+        fixture.restoreRound();
+        // 期限の後も保留が続く（実時間の 30 分の代わりに、サーバの回の期限を過去に移す）。
+        fixture.expireRound();
+      },
+    );
 
     let fresh;
     await stage(
-      "an eligible kit never diagnosed before reads the chain during the hold and finds the round",
+      "an eligible kit never diagnosed before reads the chain during the hold and finds the held round",
       async () => {
         fresh = await kitPage(world, second);
         await status(fresh, "権限ログが最初に読めなくなった位置");
         await button(fresh, "復旧を始める").click();
-        await status(
-          fresh,
-          "別のキットでアカウントの復旧が進行中です。失効対象は端末とキットを合わせて 1 件です。",
-        );
+        // サーバが期限の後も示した回（段階 U の保留）。残り時間でなく L129 の文。
+        await status(fresh, IN_PROGRESS);
+        await expect(button(fresh, "この復旧を中止する")).toBeEnabled();
+        // 30 分は、この端末が保留を初めて観測した時刻から測る。
         await expect(fresh.getByText(OVERDUE)).toHaveCount(0);
       },
     );
 
+    await stage("30 minutes on each kit's own clock bring the L129 text", async () => {
+      await fresh.clock.fastForward("30:00");
+      await alert(fresh, OVERDUE);
+      await early.clock.fastForward("30:00");
+      await alert(early, OVERDUE);
+      await expect(button(early, "この復旧を中止する")).toHaveCount(0);
+    });
+
     await stage(
-      "30 minutes on the kit's own clock: the L129 text, and the cancellation stays offered",
+      "the count-only kit first confirms the held round through an authenticated inquiry",
       async () => {
-        await fresh.clock.fastForward("30:00");
-        await status(fresh, IN_PROGRESS);
-        await alert(fresh, OVERDUE);
-        await expect(button(fresh, "この復旧を中止する")).toBeEnabled();
-        await early.clock.fastForward("30:00");
-        await alert(early, OVERDUE);
+        await button(early, "中止できる回を確かめる").click();
+        await expect(early.getByText("中止する回: 第 1 世代")).toBeVisible();
         await expect(button(early, "この復旧を中止する")).toBeEnabled();
+        // まだ送っていない。
+        expect(fixture.openGeneration()).toBe(1);
       },
     );
 
@@ -156,16 +168,23 @@ test("a kit opened for the first time during a held repair publication measures 
       ).toEqual(["revoked"]);
     });
 
-    await stage("the kit that only saw the count is refused without a reason", async () => {
-      await button(early, "この復旧を中止する").click();
-      await alert(early, REFUSED);
-      await expect(early.getByText(CANCELLED)).toHaveCount(0);
-    });
-
-    await stage("the cancelling kit begins its own round from a new generation", async () => {
+    await stage("the cancelling kit begins an ordinary round of a new generation", async () => {
       await button(fresh, "このキットで復旧を始める").click();
       await status(fresh, "一覧の端末とキットを失効させます。");
+      expect(fixture.openGeneration()).toBe(2);
     });
+
+    await stage(
+      "review: the stale confirmation on the count-only kit does not cancel the new ordinary round",
+      async () => {
+        await button(early, "この復旧を中止する").click();
+        // 送る直前の照会で、示した回（第 1 世代の保留）でない通常の回が返った。送らずに通常の照合に戻る。
+        await status(early, "権限ログが最初に読めなくなった位置");
+        await expect(early.getByText(CANCELLED)).toHaveCount(0);
+        expect(fixture.openGeneration()).toBe(2);
+        await status(fresh, "一覧の端末とキットを失効させます。");
+      },
+    );
   } finally {
     author.free();
     db.close();

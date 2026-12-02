@@ -77,6 +77,8 @@ export type RepairBegin =
       targetCount: number;
       /** このキットが、照会した回の範囲（認証済みの登録の根拠から求めた S と D）の外にある。 */
       outside: boolean;
+      /** 照会の応答の時点で、回が段階 U の保留にある（`RepairFound.held`）。 */
+      held: boolean;
     };
 
 /** 回を始めずに照会した、占有中の回（L129-2 の保留中の照会を含む）。 */
@@ -85,6 +87,21 @@ export interface RepairFound {
   targetCount: number;
   /** このキットが、照会した回の範囲（S と D）の外にある。 */
   outside: boolean;
+  /**
+   * 照会の応答の時点で、回が固定の期限を過ぎてもサーバに示されている。サーバは通常の回を期限で閉じてから照会に
+   * 答え（`expire_log_repair`）、公開 intent が残る間の照会には段階 U の保留（`held`）のときだけ答える
+   * （L129-2 の `held_repair_control`）。そのため、期限の後に回が返ったことは段階 U の保留の根拠になる。
+   * 期限の前は、通常の占有か保留かを応答から区別できないので false。
+   */
+  held: boolean;
+}
+
+/** サーバの時刻の見積りの誤差に対する余裕（秒）。期限の直後は保留と判断しない。 */
+const HELD_MARGIN = 5;
+
+/** 同じ回（ID と世代）か。 */
+export function sameRepairRound(a: LogRepairRound, b: LogRepairRound): boolean {
+  return a.repair_id === b.repair_id && a.generation === b.generation;
 }
 
 /** キットの失効の予約（L73「キットの失効予約を確認」）。期限を過ぎたものは返さない。 */
@@ -299,7 +316,8 @@ export class RepairKit {
     const range = this.range(begun);
     try {
       const outside = !range.authors.includes(this.key) && !range.descendants.includes(this.key);
-      return { round: begun.round, targetCount: begun.repair_target_count, outside };
+      const held = begun.round.expires_at + HELD_MARGIN <= this.client.now();
+      return { round: begun.round, targetCount: begun.repair_target_count, outside, held };
     } finally {
       range.free();
     }
@@ -427,6 +445,13 @@ export class RepairKit {
     const keys = this.targetKeys;
     if (keys === undefined) failure();
     return new Set([...keys.authors, ...keys.descendants]);
+  }
+
+  /** 自分の回を中止する（N の保存の確定を同じ回で続けられないとき）。 */
+  async cancelRound(): Promise<void> {
+    const begun = this.begun;
+    if (begun === undefined) failure();
+    await this.cancel(begun.round);
   }
 
   async cancel(round: LogRepairRound): Promise<void> {

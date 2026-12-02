@@ -163,7 +163,7 @@ test("an eligible kit can cancel another kit's round and then begin its own", as
     begin: () =>
       Promise.resolve(
         other
-          ? { kind: "other", round, targetCount: 3, outside: true }
+          ? { kind: "other", round, targetCount: 3, outside: true, held: false }
           : { kind: "own", round, targetCount: 3, expiredKits: [], storedRevoke: false },
       ),
   });
