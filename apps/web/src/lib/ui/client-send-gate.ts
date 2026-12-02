@@ -283,9 +283,11 @@ class ClientSection {
     const fixed = basis?.competition;
     const canCompete =
       fixed?.client === client && fixed.revision === revision(before.state, before.marks);
-    if (retry !== undefined && !canCompete) throw new OnceRefused("stale", client);
+    // A fixed-H retry chosen before this document checked the marks (e.g. after a reload) needs
+    // 「確かめる」, not a list refresh: only the check creates the competition basis (L134 N3).
     if (!canCompete && (before.state.marker !== null || before.marks.length > 0))
       throw new OnceRefused("pending", client);
+    if (retry !== undefined && !canCompete) throw new OnceRefused("stale", client);
     if (
       basis?.accountId !== this.original.accountId ||
       (!canCompete && basis.blocked.has(client)) ||
@@ -530,6 +532,12 @@ function recoveryView(
   return view;
 }
 
+/**
+ * 「確かめる」（docs/send-once.md §1.2 の 2・3、§3）。一つ目の鍵で印と世代を読み、鍵を放してから検証済みのログと一覧を
+ * 読む。二つ目の鍵で、印と世代が一つ目から変わっていないことを確かめてから、着き得る試みが無くなった印を片付けて世代を
+ * 発行する。`read` は一つ目の鍵とログの読み取りの後に呼ぶ。返す `basis` は、`read` が返した行にだけ結び付けてよい
+ * （その行は、二つ目の鍵の下で発行・確認した世代より後に始めた送信を含まない）。
+ */
 // oxlint-disable-next-line eslint/max-lines-per-function -- The second lock must settle only the evidence verified after the first.
 export async function recheckClient(
   settings: ClientSettings,
@@ -538,6 +546,8 @@ export async function recheckClient(
 ): Promise<
   RecheckResult & {
     state?: TargetState;
+    /** `read` が返した行の根拠（L131 F6）。世代を発行・確認できなかったときは無い。 */
+    basis?: ClientBasis;
     competition?: ClientBasis["competition"];
     chooseBlockAgain?: true;
     publicationFailed?: true;
@@ -603,6 +613,13 @@ export async function recheckClient(
     settled: closed.map((view) => view.outcome),
     pending,
     state,
+    basis: {
+      accountId,
+      targets: new Map([[client, state]]),
+      // Marks that may still land keep the row closed to (C) unless it competes at the same H.
+      blocked: new Set(pending.length > 0 ? [client] : []),
+      ...(competition === undefined ? {} : { competition }),
+    },
     competition,
     ...(chooseBlockAgain ? { chooseBlockAgain: true } : {}),
   };

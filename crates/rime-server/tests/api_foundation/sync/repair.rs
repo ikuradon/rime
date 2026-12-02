@@ -4,8 +4,8 @@ use rime_api::{
 };
 use rime_core::sync::{
   MemberRoles, RecoveryEvidence, RepairBoundary, RepairEntry, RepairGrantDraft, RepairRound,
-  check_repair_range, current_sync_rules, grant_log_repair, seal_marked_record,
-  seal_repair_checkpoint,
+  check_repair_range, current_sync_rules, grant_log_repair, seal_marked_checkpoint,
+  seal_marked_record, seal_repair_checkpoint,
 };
 use rime_server::{config::JobProtocol, store::Scope};
 use sha2::{Digest as _, Sha256};
@@ -350,6 +350,44 @@ impl Incident {
     }
   }
 
+  async fn advance_head(&self, kits: &[PublicKey]) -> LogRepairRange {
+    let browsers = [self.writer.public_key(), self.honest.public_key()];
+    let members = [browsers.as_slice(), kits].concat();
+    let anchor = self
+      .epoch
+      .anchor()
+      .extend(
+        std::slice::from_ref(&self.failed.record.header),
+        Some(&browsers),
+      )
+      .unwrap();
+    let next = seal_marked_checkpoint(
+      &self.writer,
+      EpochKeys::generate(anchor.account(), anchor.epoch() + 1, &mut OsRng),
+      &CheckpointDraft {
+        member_version: version(&self.files, &self.account, 2),
+        members: &members,
+        publishers: &browsers,
+        recoverers: kits,
+        grant: None,
+        base: anchor.head(),
+        candidate: random(),
+        created_at: NOW,
+        provisional: &[],
+        state: b"another published checkpoint",
+        carried_tags: &[],
+      },
+      &mut OsRng,
+    )
+    .unwrap();
+    stage_v2(&self.app, &self.writer, &next, NOW).await;
+    let head = ok(&publish_v2(&self.app, &self.writer, &next.publish(random()), NOW).await);
+    LogRepairRange {
+      head,
+      ..self.range.clone()
+    }
+  }
+
   fn candidate(
     &self,
     round: &LogRepairRound,
@@ -620,6 +658,234 @@ async fn repair_pins_registrations_and_notification_targets_then_revokes_exactly
 }
 
 #[tokio::test]
+async fn undiagnosed_kit_reads_the_published_chain_and_cancels_an_occupied_round() {
+  let f = Incident::new().await;
+  let tail = marked(&f.writer, &f.epoch, &f.range.head);
+  let _: AppendSyncReply = ok(&at(&f.app, &f.writer, "POST", RECORDS, json(&tail), NOW).await);
+  let pinned = LogRepairRange {
+    head: head_of(&tail.record.header),
+    ..f.range.clone()
+  };
+  let LogRepairReply::Begun { round, .. } =
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &pinned, 1), NOW).await)
+  else {
+    panic!("expected an occupied round");
+  };
+  let now = round.expires_at - 1;
+  f.files.clock.set(now);
+  let page: SyncRecords = ok(&at(&f.app, &f.alternate, "GET", AFTER, vec![], now).await);
+  let [
+    SyncEntry::Checkpoint { header, checkpoint },
+    SyncEntry::Record { record },
+    _,
+  ] = page.records.as_slice()
+  else {
+    panic!("expected P, X, and a later record");
+  };
+  let previous = head_of(header);
+  let parts = format!("/v1/sync/checkpoints/{}/parts", previous.seq);
+  for index in 0..checkpoint.part_count {
+    let part: EpochPart = ok(
+      &at(
+        &f.app,
+        &f.alternate,
+        "GET",
+        &format!("{parts}/{index}"),
+        vec![],
+        now,
+      )
+      .await,
+    );
+    assert_eq!(part, f.epoch.parts[index as usize]);
+  }
+  let wraps_path = format!("/v1/sync/checkpoints/{}/wraps", previous.seq);
+  let fetched: SyncKeyWraps = ok(&at(&f.app, &f.alternate, "GET", &wraps_path, vec![], now).await);
+  assert_eq!(rime_api::wraps_root(&fetched.wraps), f.epoch.wraps_root);
+  let range = LogRepairRange {
+    rules_id: record.header.rules_id.clone().unwrap(),
+    previous,
+    failed: head_of(&record.header),
+    head: page.head,
+  };
+  let LogRepairReply::Begun { round: visible, .. } =
+    ok(&control(&f.app, &f.alternate, &begin(&f.account, &range, 2), now).await)
+  else {
+    panic!("expected to discover the occupied round");
+  };
+  assert_eq!(visible, round);
+  let cancel = LogRepairControl::Cancel {
+    op_id: op(),
+    round: visible,
+  };
+  assert_eq!(
+    ok::<LogRepairReply>(&control(&f.app, &f.alternate, &cancel, now).await),
+    LogRepairReply::Cancelled {},
+  );
+  let probe = begin(&f.account, &range, 2);
+  assert!(matches!(
+    ok(&control(&f.app, &f.alternate, &probe, now).await),
+    LogRepairReply::Begun { round: next, .. } if next.generation == 2
+  ));
+}
+
+#[tokio::test]
+async fn alternate_repair_kit_gets_no_write_or_private_sync_authority() {
+  let f = Incident::new().await;
+  let roster: DeviceList = ok(&signed(&f.app, &f.alternate, "GET", DEVICES, vec![]).await);
+  let browser = DeviceKey::generate(&mut OsRng);
+  let spec = reshare_spec(
+    &browser,
+    &f.alternate_pairs.0,
+    KeyPurpose::User,
+    &ledger(&roster, KeyPurpose::User),
+  );
+  let LogRepairReply::Begun { round, .. } =
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), NOW).await)
+  else {
+    panic!("expected an occupied round");
+  };
+  let _: LogRepairReply = ok(&control(&f.app, &f.kit, &f.revoke(round, &[]), NOW).await);
+  let stage_parts = format!("{EPOCHS}/{}/parts", f.epoch.header.epoch);
+  let stage_wraps = format!("{EPOCHS}/{}/wraps", f.epoch.header.epoch);
+  for (method, path, body) in [
+    ("GET", SELF_KEYS, vec![]),
+    (
+      "POST",
+      RECORDS,
+      json(&marked(&f.alternate, &f.epoch, &f.range.head)),
+    ),
+    ("POST", &stage_parts, json(&f.epoch.parts[0])),
+    ("POST", &stage_wraps, json(&wraps(&f.epoch))),
+    ("POST", EPOCHS, json(&f.epoch.publish(random()))),
+    ("POST", START, start_body(spec)),
+  ] {
+    assert_eq!(
+      at(&f.app, &f.alternate, method, path, body, NOW).await.0,
+      StatusCode::SERVICE_UNAVAILABLE,
+      "{method} {path}",
+    );
+  }
+}
+
+#[tokio::test]
+async fn kit_added_after_p_cannot_read_even_if_it_is_a_recoverer_at_h() {
+  let f = Incident::new().await;
+  let added = DeviceKey::generate(&mut OsRng);
+  kits::add(
+    &f.app,
+    &f.honest,
+    &added,
+    &f.honest_pairs,
+    DeviceKind::RecoveryKit,
+    Some(3),
+  )
+  .await;
+  let kits = [
+    f.kit.public_key(),
+    f.alternate.public_key(),
+    added.public_key(),
+  ];
+  let range = f.advance_head(&kits).await;
+  assert!(matches!(
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &range, 1), NOW).await),
+    LogRepairReply::Begun { .. }
+  ));
+  assert_eq!(
+    at(&f.app, &added, "GET", AFTER, vec![], NOW).await.0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
+}
+
+#[tokio::test]
+async fn alternate_repair_kit_must_still_be_a_recoverer_at_h() {
+  let f = Incident::new().await;
+  let db = sql(&f.files);
+  // Model a registry whose current roles differ from the last published roles.
+  let key = f.alternate.public_key().to_bytes();
+  let state = "UPDATE devices SET state = ?1 WHERE device_key = ?2";
+  db.execute(state, params!["revoked", key]).unwrap();
+  let range = f.advance_head(&[f.kit.public_key()]).await;
+  db.execute(state, params!["active", key]).unwrap();
+  assert!(matches!(
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &range, 1), NOW).await),
+    LogRepairReply::Begun { .. }
+  ));
+  assert_eq!(
+    at(&f.app, &f.alternate, "GET", AFTER, vec![], NOW).await.0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
+}
+
+#[tokio::test]
+async fn alternate_repair_kit_in_the_pinned_descendants_cannot_read() {
+  let f = Incident::new().await;
+  // Pin synthetic registration evidence for an otherwise eligible P/H recoverer.
+  assert_eq!(
+    sql(&f.files)
+      .execute(
+        "UPDATE enrollments SET member_activation_seq = ?1, member_activation_hash = ?2,
+       member_activation_version = ?3 WHERE recipient = ?4",
+        params![
+          f.range.failed.seq,
+          f.range.failed.hash.to_bytes(),
+          version(&f.files, &f.account, 2),
+          f.alternate.public_key().to_bytes(),
+        ],
+      )
+      .unwrap(),
+    2,
+  );
+  assert!(matches!(
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), NOW).await),
+    LogRepairReply::Begun {
+      repair_target_count: 2,
+      ..
+    }
+  ));
+  assert_eq!(
+    at(&f.app, &f.alternate, "GET", AFTER, vec![], NOW).await.0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
+}
+
+#[tokio::test]
+async fn alternate_repair_kit_needs_both_live_pairs_to_read() {
+  let f = Incident::new().await;
+  assert!(matches!(
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), NOW).await),
+    LogRepairReply::Begun { .. }
+  ));
+  let local = Connection::open(f.files.data().join("local.db")).unwrap();
+  local
+    .execute(
+      "INSERT INTO isolation VALUES (?1, ?2)",
+      params![f.account.to_bytes(), CounterKind::Membership as i64],
+    )
+    .unwrap();
+  assert_eq!(
+    at(&f.app, &f.alternate, "GET", AFTER, vec![], NOW).await.0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
+  local.execute("DELETE FROM isolation", []).unwrap();
+  local
+    .execute(
+      "INSERT INTO tombstones VALUES (?1, ?2, ?3, ?4, ?5)",
+      params![
+        random::<32>(),
+        f.account.to_bytes(),
+        f.alternate.public_key().to_bytes(),
+        f.alternate_pairs.0.share.pair_id().to_bytes(),
+        NOW,
+      ],
+    )
+    .unwrap();
+  assert_eq!(
+    at(&f.app, &f.alternate, "GET", AFTER, vec![], NOW).await.0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
+}
+
+#[tokio::test]
 async fn repair_cancel_takeover_expiry_and_operator_isolation() {
   let f = Incident::new().await;
   let first = begin(&f.account, &f.range, 1);
@@ -662,6 +928,10 @@ async fn repair_cancel_takeover_expiry_and_operator_isolation() {
     StatusCode::FORBIDDEN,
   );
   assert_eq!(
+    at(&f.app, &f.kit, "GET", AFTER, vec![], NOW).await.0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
+  assert_eq!(
     control(&f.app, &f.kit, &cancel, NOW).await.0,
     StatusCode::FORBIDDEN
   );
@@ -698,6 +968,10 @@ async fn repair_cancel_takeover_expiry_and_operator_isolation() {
     control(&f.app, &f.alternate, &cancel, third.expires_at)
       .await
       .0,
+    StatusCode::CONFLICT
+  );
+  assert_eq!(
+    control(&f.app, &f.kit, &cancel, third.expires_at).await.0,
     StatusCode::CONFLICT
   );
   let restart = begin(&f.account, &f.range, 4);
@@ -890,6 +1164,10 @@ async fn a_kit_that_authored_in_the_range_cannot_occupy_and_is_revoked_as_an_aut
     panic!("expected an occupied round")
   };
   assert_eq!(repair_target_count, 2);
+  assert_eq!(
+    at(&f.app, &f.alternate, "GET", AFTER, vec![], NOW).await.0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
   let mut revoke = f.revoke(round, &[]);
   let LogRepairControl::Revoke { authors, .. } = &mut revoke else {
     unreachable!()
@@ -1006,6 +1284,51 @@ async fn repair_registration_survives_audit_retention_and_rejects_missing_legacy
 }
 
 #[tokio::test]
+async fn alternate_repair_kit_cannot_read_or_cancel_after_publication_intent() {
+  let f = Incident::new().await;
+  let LogRepairReply::Begun { round, .. } =
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), NOW).await)
+  else {
+    panic!("expected an occupied round");
+  };
+  let _: LogRepairReply = ok(&control(&f.app, &f.kit, &f.revoke(round.clone(), &[]), NOW).await);
+  let recipient = DeviceKey::generate(&mut OsRng);
+  let evidence = reshare_repair(&f, &recipient, NOW).await;
+  let candidate = f.candidate(&round, &evidence, &recipient, false);
+  stage_v2(&f.app, &recipient, &candidate, NOW).await;
+  assert_eq!(
+    at(&f.app, &f.alternate, "GET", AFTER, vec![], NOW).await.0,
+    StatusCode::OK,
+  );
+  sql(&f.files)
+    .execute_batch(
+      "CREATE TRIGGER reject_repair_publish BEFORE INSERT ON log_repair_publications
+       BEGIN SELECT RAISE(ABORT, 'fixture: interrupt publication'); END;",
+    )
+    .unwrap();
+  assert_eq!(
+    publish_v2(&f.app, &recipient, &candidate.publish(random()), NOW)
+      .await
+      .0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
+  let local = Connection::open(f.files.data().join("local.db")).unwrap();
+  assert_eq!(
+    row_count(&local, "SELECT count(*) FROM log_repair_publish_intents"),
+    1
+  );
+  assert_eq!(
+    at(&f.app, &f.alternate, "GET", AFTER, vec![], NOW).await.0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
+  let cancel = LogRepairControl::Cancel { op_id: op(), round };
+  assert_eq!(
+    control(&f.app, &f.alternate, &cancel, NOW).await.0,
+    StatusCode::SERVICE_UNAVAILABLE,
+  );
+}
+
+#[tokio::test]
 async fn repair_publish_rechecks_kit_deadline_and_resumes_only_the_intended_candidate() {
   Box::pin(repair_publish_after_kit_deadline(false)).await;
 }
@@ -1069,6 +1392,10 @@ async fn repair_publish_after_kit_deadline(replacement: bool) {
   else {
     panic!("expected occupied round")
   };
+  assert_eq!(
+    at(&f.app, &f.alternate, "GET", AFTER, vec![], now).await.0,
+    StatusCode::OK,
+  );
   let revoke = f.revoke(round.clone(), &[]);
   assert!(matches!(
     ok(&control(&f.app, &f.kit, &revoke, now).await),
@@ -1106,6 +1433,20 @@ async fn repair_publish_after_kit_deadline(replacement: bool) {
   };
   assert_eq!(rejected.0, StatusCode::CONFLICT);
   f.files.clock.set(deadline);
+  assert_eq!(
+    at(&f.app, &f.alternate, "GET", AFTER, vec![], deadline)
+      .await
+      .0,
+    StatusCode::FORBIDDEN,
+  );
+  let cancel = LogRepairControl::Cancel {
+    op_id: op(),
+    round: round.clone(),
+  };
+  assert_eq!(
+    control(&f.app, &f.alternate, &cancel, deadline).await.0,
+    StatusCode::FORBIDDEN,
+  );
   let roster: DeviceList = ok(&signed_at(&f.app, &f.kit, "GET", DEVICES, vec![], deadline).await);
   let expired = roster
     .devices

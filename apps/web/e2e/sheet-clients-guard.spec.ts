@@ -406,12 +406,14 @@ test.describe("2.3 の 2: 結果不明の印と「確かめる」", () => {
       expect(await markCount(page)).toBe(kept ? 1 : 0);
       // head が H のままなら「前の操作を続ける」を出す（hash が違えば出さない）。
       await expect(button(sheet, "前の操作を続ける")).toHaveCount(state === "same" ? 1 : 0);
-      // 外した後も、一覧を読み直すまで送らない。外さなければ送らない。
+      // 外さなければ送らない。外したら、この照合の中で読んだ一覧は片付けた世代に結び付くので、一覧を更新せずに
+      // 一回だけ送れる（docs/send-once.md §1.2 の 3・§3。L131 F6 の意図した差: 以前は一覧の更新を求めた）。
       const sends = await callsOf(page, "restrictClient");
       await button(sheet, "すべての許可を取り消す").click();
       await idle(page);
-      await expect(sheet.getByText(kept ? MARK_PENDING : STALE)).toBeVisible();
-      expect(await callsOf(page, "restrictClient")).toBe(sends);
+      if (kept) await expect(sheet.getByText(MARK_PENDING)).toBeVisible();
+      else await expect(sheet.getByText(STALE)).toHaveCount(0);
+      expect(await callsOf(page, "restrictClient")).toBe(kept ? sends : sends + 1);
     });
   }
 
