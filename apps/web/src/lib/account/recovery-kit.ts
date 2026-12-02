@@ -15,7 +15,7 @@ import {
 import { exportRecovery, readKitLog } from "../sync/recovery.ts";
 import { sameHead } from "../sync/read.ts";
 import { throwLogBasisFailure, unverifiedLogBasis, type LogBasis } from "../sync/log-basis.ts";
-import type { RecoveryWasm } from "../sync/wasm.ts";
+import type { LogRepairWasm } from "../sync/wasm.ts";
 import {
   devices,
   finishReshare,
@@ -33,7 +33,8 @@ import {
 } from "./index.ts";
 import { RecoveryCapacity } from "./recovery-capacity.ts";
 
-export type KitWasm = AccountWasm & RecoveryWasm;
+/** The kit and recovery pages load every recovery entry point, including F9 log repair. */
+export type KitWasm = AccountWasm & LogRepairWasm;
 
 type Both<T> = Record<KeyPurpose, T>;
 interface Offers {

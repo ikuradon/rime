@@ -715,3 +715,23 @@ L129 の失敗注入の fixture で画面試験をする。R-b が先に合格�
 | L129-2（server、中止あり） | 保留中の `cancel` と試験 7                                                 | Codex のゲート                                                |
 | R-b（web）                 | L73 の行と試験 8（保留中の中止の導線を含む）                               | R-b の受け入れに含める                                        |
 | 復旧の結合試験・PR 4       | 保留→解除、段階 C の照合、保留→中止を加える。PR 4 は L129-1 と L129-2 の後 | 既存の PR 4 の条件                                            |
+
+### R-b の実装の注記
+
+- **K（キット）。** `apps/web/src/lib/account/repair-kit.ts` と `apps/kit/src/routes/Repair.svelte`。通常の 4.7 で読めないときだけ、
+  現行の読み手で X を確かめる（`sync/repair-diagnosis.ts`。失敗が X そのものにあることを本物の読み手で再現し、公開の鎖・規則は
+  `checkRepairRange` で照合）。`GET /v1/server` の `rules_id` を開始の入口で照合する。S と D は begin の登録の根拠から WASM で求め、
+  一覧の名前と合わせて全件出し、二つの確認の後でだけ `revoke` する。新しい世代の役割は K が認証済みの一覧から、メンバー版と
+  期限の墓標はサーバの回の照会から求める（N は公開まで一覧を読めない）。作り直す状態は `sync/repair-state.ts`（P を上限に許可・保留・短時間許可・secret を閉じ、
+  P の block と、P と同じ世代で開けて読めた X〜H の block だけを引き継ぐ。確定済みの履歴は残す）。
+- **N（新しいブラウザ）。** `/recover#repair-…`。二用途の保存は端末一覧を使わない（`RecipientEnrollment.finishRepairBrowser`）。
+  P までの公開鎖と X〜H を自分で読み、`checkGrant` の後で `sealRepairCheckpoint`・staging・公開し、H+1 を通常の記録として保存する
+  （`sync/repair-publish.ts`）。公開の要求の結果を確かめられないときは同じ本文の再送だけを許す（L129 の N の行。30 分は N が測る）。
+- **開始の案内。** `devices_changed` の `repair_target_count` を Push の通知（専用の tag）と、端末一覧・ほかの画面の帯に出す。
+  通知だけでは失効・完了を言わない。
+- **未対応（後続）。** (1) T の外の正直なブラウザと残るキットは、登録の根拠を得られないため H+1 を読めない（core の通常の follow は
+  復旧版を拒否し、`VerifiedRepairRange` には begin の登録の根拠が要る）。(2) 回の占有中は占有者以外のキットのログ読取りが 503 なので、
+  回の前に診断していない別のキットは H を知れず、照会・中止ができない（一覧の件数だけを示す）。(3) 製品の書き手は PR 4 まで規則の印を
+  付けないため、今の製品の X〜H は「印無し」で停止する（試験は試験専用の書き手で印を付ける）。(4) L129 の K 側の 30 分の表示と保留中の
+  中止（L129-2）は L129 の fixture の後。
+- **試験。** `account/repair.integration.spec.ts`（本物のサーバ、L132 の N の経路）、`just test-f9-rb`（製品の Chromium、固定の 30 分の計測）。

@@ -46,14 +46,19 @@ pub struct RepairBoundary {
   pub registration_version: u64,
 }
 
+#[derive(Clone, Debug)]
+struct PublicRepairRange {
+  end: TrustAnchor,
+  max_rule_position: usize,
+  authors: BTreeSet<[u8; 32]>,
+}
+
 /// Authenticated public range, constructed only by [`check_repair_range`].
 #[derive(Clone, Debug)]
 pub struct VerifiedRepairRange {
   previous: TrustAnchor,
-  end: TrustAnchor,
+  public: PublicRepairRange,
   boundary: RepairBoundary,
-  max_rule_position: usize,
-  authors: BTreeSet<[u8; 32]>,
   descendants: BTreeSet<[u8; 32]>,
   registrations: [u8; 32],
 }
@@ -76,7 +81,7 @@ impl VerifiedRepairRange {
 
   /// The authenticated authors and delegators (S), sorted and unique.
   pub fn authors(&self) -> impl Iterator<Item = Hex32> + '_ {
-    self.authors.iter().map(Hex32::from_bytes)
+    self.public.authors.iter().map(Hex32::from_bytes)
   }
 
   /// The enrollment descendants (D), sorted and unique.
@@ -88,8 +93,8 @@ impl VerifiedRepairRange {
   pub fn is_repair_kit(&self, kit: PublicKey) -> bool {
     let bytes = kit.to_bytes();
     self.previous.recoverers().contains(&kit)
-      && self.end.recoverers().contains(&kit)
-      && !self.authors.contains(&bytes)
+      && self.public.end.recoverers().contains(&kit)
+      && !self.public.authors.contains(&bytes)
       && !self.descendants.contains(&bytes)
   }
 
@@ -107,7 +112,10 @@ impl VerifiedRepairRange {
         digest: Hex32::from_bytes(&set.digest),
       })
     }
-    Ok((commitment(&self.authors)?, commitment(&self.descendants)?))
+    Ok((
+      commitment(&self.public.authors)?,
+      commitment(&self.descendants)?,
+    ))
   }
 
   /// Reads the grant only after verifying the candidate against the round and
@@ -120,7 +128,7 @@ impl VerifiedRepairRange {
     checkpoint: RepairCheckpoint<'_>,
     round: &RepairRound,
   ) -> Result<RecoveryGrant> {
-    let (public, _) = self.check_checkpoint(checkpoint, round, true)?;
+    let (public, _, _) = self.check_checkpoint(checkpoint, round, true)?;
     match public.authorization {
       Authorization::Granted(grant) => Ok(*grant),
       Authorization::Publisher => Err(Error::Sync("missing repair grant")),
@@ -138,44 +146,23 @@ impl VerifiedRepairRange {
   }
 
   fn check_grant_rules(&self, grant: &RecoveryGrant, current_only: bool) -> Result<()> {
-    let r = grant
-      .repair
-      .as_deref()
-      .ok_or(Error::Sync("missing repair grant"))?;
+    let repair = repair_extension(grant)?;
+    self
+      .public
+      .check_grant(&self.previous, &self.boundary, grant, current_only)?;
     let kit = grant.grantor.to_bytes();
-    let grantee = grant.grantee();
-    let rules = self.rules();
-    let diagnosis_position = rules::series_position(&r.rules_id, rules);
-    if grant.account != self.previous.account
-      || grant.base != self.end.head
-      || Some(grant.epoch) != self.end.epoch.checked_add(1)
-      || (current_only && r.rules_id != rules.rules_id)
-      || diagnosis_position.is_none_or(|position| position < self.max_rule_position)
-      || r.api_protocol != u64::from(rules.api_protocol)
-      || r.series != u64::from(rules.series)
-      || r.previous != self.previous.head
-      || r.failed != self.boundary.failed
-      || r.registration_version != self.boundary.registration_version
-      || r.authors != set_commitment(&self.authors)?
-      || r.descendants != set_commitment(&self.descendants)?
-      || r.registrations != self.registrations
-      || self.authors.contains(&kit)
+    let grantee = grant.grantee().to_bytes();
+    if repair.registration_version != self.boundary.registration_version
+      || repair.descendants != set_commitment(&self.descendants)?
+      || repair.registrations != self.registrations
       || self.descendants.contains(&kit)
-      || self.authors.contains(&grantee.to_bytes())
-      || self.descendants.contains(&grantee.to_bytes())
-      || r.expired.contains(&grant.grantor)
-      || !self.previous.recoverers().contains(&grant.grantor)
-      || !self.end.recoverers().contains(&grant.grantor)
-      || self.previous.publishers().contains(&grantee)
-      || self.previous.recoverers().contains(&grantee)
-      || self.end.publishers().contains(&grantee)
-      || self.end.recoverers().contains(&grantee)
+      || self.descendants.contains(&grantee)
     {
       return Err(Error::Sync(
         "repair grant does not cover the verified range",
       ));
     }
-    grant.check_signature()
+    Ok(())
   }
 
   fn check_checkpoint(
@@ -183,38 +170,23 @@ impl VerifiedRepairRange {
     cp: RepairCheckpoint<'_>,
     round: &RepairRound,
     current_only: bool,
-  ) -> Result<(PublicCheckpoint, Vec<PublicKey>)> {
-    self.end.check_next(cp.info)?;
-    let (recipients, root) = check_wraps(cp.header, cp.info, cp.wraps)?;
-    let public = check_public(
-      &self.end.account,
-      cp.header,
-      cp.info,
-      cp.parts,
-      &self.end.authority,
-      BaseRule::Exactly(&self.end.head),
-      (&recipients, &root),
-    )?;
-    let Authorization::Granted(grant) = &public.authorization else {
-      return Err(Error::Sync("missing repair grant"));
-    };
+  ) -> Result<(PublicCheckpoint, Vec<PublicKey>, [u8; 32])> {
+    let (public, recipients, root) = self.public.end.check_range_checkpoint(cp)?;
+    let grant = checkpoint_grant(&public)?;
     // A published checkpoint can carry a diagnosis made under an older
     // rule in this series. The live publish gate requires the current rule.
     self.check_grant_rules(grant, current_only)?;
-    let repair = grant
-      .repair
-      .as_ref()
-      .ok_or(Error::Sync("missing repair grant"))?;
+    let repair = repair_extension(grant)?;
     if repair.store != round.store.to_bytes()
       || repair.repair_id != round.repair_id.to_bytes()
       || repair.generation != round.generation
       || recipients.iter().any(|key| {
-        self.authors.contains(&key.to_bytes()) || self.descendants.contains(&key.to_bytes())
+        self.public.authors.contains(&key.to_bytes()) || self.descendants.contains(&key.to_bytes())
       })
     {
       return Err(Error::Sync("repair round or members differ"));
     }
-    Ok((public, recipients))
+    Ok((public, recipients, root))
   }
 
   /// Checks the new checkpoint's public grant against a pinned round and
@@ -224,9 +196,9 @@ impl VerifiedRepairRange {
   ///
   /// Returns an error for mismatched public evidence, targets or round.
   pub fn follow(&self, cp: RepairCheckpoint<'_>, round: &RepairRound) -> Result<TrustAnchor> {
-    let (public, _) = self.check_checkpoint(cp, round, false)?;
+    let (public, _, _) = self.check_checkpoint(cp, round, false)?;
     Ok(TrustAnchor {
-      account: self.end.account,
+      account: self.public.end.account,
       head: head_of(cp.header),
       epoch: cp.info.epoch,
       authority: public.authority,
@@ -245,17 +217,17 @@ impl VerifiedRepairRange {
     cp: RepairCheckpoint<'_>,
     round: &RepairRound,
   ) -> Result<OpenedCheckpoint> {
-    let (public, recipients) = self.check_checkpoint(cp, round, false)?;
+    let (public, recipients, root) = self.check_checkpoint(cp, round, false)?;
     open_body(
       own,
-      &self.end.account,
+      &self.public.end.account,
       cp.header,
       cp.info,
       cp.parts,
       cp.wraps,
       public,
       &recipients,
-      &wraps_root(cp.wraps),
+      &root,
     )
   }
 
@@ -273,7 +245,7 @@ impl VerifiedRepairRange {
     expired: &[PublicKey],
     registry: &impl PublishRegistry,
   ) -> Result<TrustAnchor> {
-    let (public, recipients) = self.check_checkpoint(cp, round, true)?;
+    let (public, recipients, _) = self.check_checkpoint(cp, round, true)?;
     let Authorization::Granted(grant) = &public.authorization else {
       return Err(Error::Sync("missing repair grant"));
     };
@@ -286,18 +258,177 @@ impl VerifiedRepairRange {
     }
     check_registry(grant, registry)?;
     check_roles(
-      &self.end.account,
+      &self.public.end.account,
       cp.info.member_version,
       &recipients,
       &public.authority,
       registry,
     )?;
     Ok(TrustAnchor {
-      account: self.end.account,
+      account: self.public.end.account,
       head: head_of(cp.header),
       epoch: cp.info.epoch,
       authority: public.authority,
     })
+  }
+}
+
+fn checkpoint_grant(public: &PublicCheckpoint) -> Result<&RecoveryGrant> {
+  match &public.authorization {
+    Authorization::Granted(grant) => Ok(grant),
+    Authorization::Publisher => Err(Error::Sync("missing repair grant")),
+  }
+}
+
+fn repair_extension(grant: &RecoveryGrant) -> Result<&RepairGrant> {
+  grant
+    .repair
+    .as_deref()
+    .ok_or(Error::Sync("missing repair grant"))
+}
+
+impl PublicRepairRange {
+  fn check_grant(
+    &self,
+    previous: &TrustAnchor,
+    boundary: &RepairBoundary,
+    grant: &RecoveryGrant,
+    current_only: bool,
+  ) -> Result<()> {
+    let r = repair_extension(grant)?;
+    let kit = grant.grantor.to_bytes();
+    let grantee = grant.grantee();
+    let rules = current_sync_rules();
+    let diagnosis_position = rules::series_position(&r.rules_id, rules);
+    if grant.account != previous.account
+      || grant.base != self.end.head
+      || Some(grant.epoch) != self.end.epoch.checked_add(1)
+      || (current_only && r.rules_id != rules.rules_id)
+      || diagnosis_position.is_none_or(|position| position < self.max_rule_position)
+      || r.api_protocol != u64::from(rules.api_protocol)
+      || r.series != u64::from(rules.series)
+      || r.previous != previous.head
+      || r.failed != boundary.failed
+      || r.authors != set_commitment(&self.authors)?
+      || self.authors.contains(&kit)
+      || self.authors.contains(&grantee.to_bytes())
+      || r.expired.contains(&grant.grantor)
+      || !previous.recoverers().contains(&grant.grantor)
+      || !self.end.recoverers().contains(&grant.grantor)
+      || previous.publishers().contains(&grantee)
+      || previous.recoverers().contains(&grantee)
+      || self.end.publishers().contains(&grantee)
+      || self.end.recoverers().contains(&grantee)
+    {
+      return Err(Error::Sync(
+        "repair grant does not cover the verified range",
+      ));
+    }
+    grant.check_signature()
+  }
+}
+
+impl TrustAnchor {
+  /// Follows a published repair checkpoint from the last good anchor P.
+  ///
+  /// The caller must have independently observed a plaintext failure at
+  /// `failed` (X, immediately after P) using the current rules. It must first
+  /// authenticate X's public evidence and rule out transport failures and
+  /// incomplete or changed evidence. For ordinary records it must also
+  /// corroborate the epoch key. This method checks the public chain and the
+  /// signed repair commitments without applying X–H.
+  /// Registry facts, including descendants and the repair round, are checked
+  /// at publication, which requires its own [`VerifiedRepairRange`].
+  ///
+  /// # Errors
+  ///
+  /// The public chain, observed head or repair checkpoint fails verification.
+  pub fn follow_repaired(
+    &self,
+    failed: &SyncHead,
+    entries: &[RepairEntry<'_>],
+    cp: RepairCheckpoint<'_>,
+  ) -> Result<Self> {
+    let (public, _, _) = self.check_repaired(failed, entries, cp)?;
+    Ok(Self {
+      account: self.account,
+      head: head_of(cp.header),
+      epoch: cp.info.epoch,
+      authority: public.authority,
+    })
+  }
+
+  /// Opens a published repair checkpoint with this device's committed wrap.
+  ///
+  /// Requires the same independent observation as [`Self::follow_repaired`].
+  /// Verifies the decrypted body against the signed state commitment.
+  ///
+  /// # Errors
+  ///
+  /// The public verification fails, or the wrap or body fails to open or match.
+  pub fn open_repaired(
+    &self,
+    own: &DeviceKey,
+    failed: &SyncHead,
+    entries: &[RepairEntry<'_>],
+    cp: RepairCheckpoint<'_>,
+  ) -> Result<OpenedCheckpoint> {
+    let (public, recipients, root) = self.check_repaired(failed, entries, cp)?;
+    open_body(
+      own,
+      &self.account,
+      cp.header,
+      cp.info,
+      cp.parts,
+      cp.wraps,
+      public,
+      &recipients,
+      &root,
+    )
+  }
+
+  fn check_repaired(
+    &self,
+    failed: &SyncHead,
+    entries: &[RepairEntry<'_>],
+    cp: RepairCheckpoint<'_>,
+  ) -> Result<(PublicCheckpoint, Vec<PublicKey>, [u8; 32])> {
+    let range = scan_repair_range(self, entries, rules::history(), current_sync_rules())?;
+    let (public, recipients, root) = range.public.end.check_range_checkpoint(cp)?;
+    let grant = checkpoint_grant(&public)?;
+    let repair = repair_extension(grant)?;
+    let boundary = RepairBoundary {
+      failed: failed.clone(),
+      head: grant.base.clone(),
+      registration_version: repair.registration_version,
+    };
+    range.check_boundary(self, &boundary)?;
+    range.public.check_grant(self, &boundary, grant, false)?;
+    if recipients
+      .iter()
+      .any(|key| range.public.authors.contains(&key.to_bytes()))
+    {
+      return Err(Error::Sync("repair recipients include a range author"));
+    }
+    Ok((public, recipients, root))
+  }
+
+  fn check_range_checkpoint(
+    &self,
+    cp: RepairCheckpoint<'_>,
+  ) -> Result<(PublicCheckpoint, Vec<PublicKey>, [u8; 32])> {
+    self.check_next(cp.info)?;
+    let (recipients, root) = check_wraps(cp.header, cp.info, cp.wraps)?;
+    let public = check_public(
+      &self.account,
+      cp.header,
+      cp.info,
+      cp.parts,
+      &self.authority,
+      BaseRule::Exactly(&self.head),
+      (&recipients, &root),
+    )?;
+    Ok((public, recipients, root))
   }
 }
 
@@ -335,6 +466,52 @@ fn check_repair_range_in(
   history: &[SyncRules],
   current: &SyncRules,
 ) -> Result<VerifiedRepairRange> {
+  let range = scan_repair_range(previous, entries, history, current)?;
+  range.check_boundary(previous, boundary)?;
+  let (descendants, registrations) = check_registrations(
+    previous,
+    boundary,
+    &range.heads,
+    &range.public.authors,
+    registrations,
+  )?;
+  Ok(VerifiedRepairRange {
+    previous: previous.clone(),
+    public: range.public,
+    boundary: boundary.clone(),
+    descendants,
+    registrations,
+  })
+}
+
+struct ScannedRepairRange {
+  public: PublicRepairRange,
+  heads: BTreeMap<u64, (Hex32, u64)>,
+  member_version: u64,
+}
+
+impl ScannedRepairRange {
+  fn check_boundary(&self, previous: &TrustAnchor, boundary: &RepairBoundary) -> Result<()> {
+    if self.public.end.head != boundary.head
+      || previous.head.seq.checked_add(1) != Some(boundary.failed.seq)
+      || self
+        .heads
+        .get(&boundary.failed.seq)
+        .is_none_or(|(hash, _)| *hash != boundary.failed.hash)
+      || self.member_version > boundary.registration_version
+    {
+      return Err(Error::Sync("repair range endpoints differ"));
+    }
+    Ok(())
+  }
+}
+
+fn scan_repair_range(
+  previous: &TrustAnchor,
+  entries: &[RepairEntry<'_>],
+  history: &[SyncRules],
+  current: &SyncRules,
+) -> Result<ScannedRepairRange> {
   let mut anchor = previous.clone();
   let mut authors = BTreeSet::new();
   let mut heads = BTreeMap::new();
@@ -369,17 +546,7 @@ fn check_repair_range_in(
         }
       }
       RepairEntry::Checkpoint(cp) => {
-        anchor.check_next(cp.info)?;
-        let (members, root) = check_wraps(header, cp.info, cp.wraps)?;
-        let public = check_public(
-          &anchor.account,
-          header,
-          cp.info,
-          cp.parts,
-          &anchor.authority,
-          BaseRule::Exactly(&anchor.head),
-          (&members, &root),
-        )?;
+        let (public, _, _) = anchor.check_range_checkpoint(*cp)?;
         if let Authorization::Granted(grant) = public.authorization {
           authors.insert(grant.grantor.to_bytes());
         }
@@ -398,25 +565,14 @@ fn check_repair_range_in(
     authors.insert(header.author_key.to_bytes());
     heads.insert(anchor.head.seq, (anchor.head.hash.clone(), member_version));
   }
-  if anchor.head != boundary.head
-    || previous.head.seq.checked_add(1) != Some(boundary.failed.seq)
-    || heads
-      .get(&boundary.failed.seq)
-      .is_none_or(|(hash, _)| *hash != boundary.failed.hash)
-    || member_version > boundary.registration_version
-  {
-    return Err(Error::Sync("repair range endpoints differ"));
-  }
-  let (descendants, registrations) =
-    check_registrations(previous, boundary, &heads, &authors, registrations)?;
-  Ok(VerifiedRepairRange {
-    previous: previous.clone(),
-    end: anchor,
-    boundary: boundary.clone(),
-    max_rule_position,
-    authors,
-    descendants,
-    registrations,
+  Ok(ScannedRepairRange {
+    public: PublicRepairRange {
+      end: anchor,
+      max_rule_position,
+      authors,
+    },
+    heads,
+    member_version,
   })
 }
 
@@ -708,7 +864,7 @@ pub fn grant_log_repair<R: RngCore + CryptoRng>(
   if members.windows(2).any(|keys| keys[0] == keys[1])
     || members.iter().any(|key| {
       let bytes = key.to_bytes();
-      range.authors.contains(&bytes)
+      range.public.authors.contains(&bytes)
         || range.descendants.contains(&bytes)
         || expired.contains(key)
         || (*key != author && !draft.eligible.contains(key))
@@ -727,7 +883,7 @@ pub fn grant_log_repair<R: RngCore + CryptoRng>(
     previous: range.previous.head.clone(),
     failed: range.boundary.failed.clone(),
     registration_version: range.boundary.registration_version,
-    authors: set_commitment(&range.authors)?,
+    authors: set_commitment(&range.public.authors)?,
     descendants: set_commitment(&range.descendants)?,
     registrations: range.registrations,
     member_version: draft.member_version,
@@ -736,13 +892,13 @@ pub fn grant_log_repair<R: RngCore + CryptoRng>(
     state: state_commitment(draft.salt, draft.state),
   };
   repair.check_public(
-    &range.end.head,
+    &range.public.end.head,
     Some(&rules.rules_id),
     draft.member_version,
     &next,
     &members,
   )?;
-  let mut grant = prepare_grant(grantor, &range.end, own_pairs, evidence)?;
+  let mut grant = prepare_grant(grantor, &range.public.end, own_pairs, evidence)?;
   grant.repair = Some(Box::new(repair));
   grant.sig = kit.sign_digest(&DeviceKeyMessage::recovery_grant(grant.digest()?), rng)?;
   range.check_grant(&grant)?;
@@ -751,7 +907,7 @@ pub fn grant_log_repair<R: RngCore + CryptoRng>(
     grant.epoch,
     &grant.base,
     author,
-    Some(&range.end.authority),
+    Some(&range.public.end.authority),
     &next,
     &members,
     Some(&grant),

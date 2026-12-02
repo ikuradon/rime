@@ -48,6 +48,17 @@ export const syncRulesManifest = String.raw`{
       "series": 1,
       "decision": "compatible",
       "basis": "R-a1 の検証依存を、使用するモジュールへの直接 import に絞った。記録・checkpoint・fold・ヘッダ・署名の判定は同じ。同系列の受理を Rust と Web/WASM が共有する sync-repair-vector で確認する。"
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "5600dde537b30ed361b0f3f41398e91fa72bd311a22370e4a72936affd1a9677",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "F9 R-c1 adds explicit reader methods for published repairs. Ordinary readers, plaintext acceptance, and repair publication retain their validation. Both repair readers verify the historical signed vector.",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "crates/rime-wasm/tests/check-api.mjs"
+      }
     }
   ]
 }

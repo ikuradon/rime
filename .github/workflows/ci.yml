@@ -92,3 +92,23 @@ jobs:
         with:
           name: i6-c3-failure
           path: target/i6-c3/diagnostics/
+
+  f9-rb:
+    name: F9 R-b (product Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          cache: true
+      - name: Add wasm32 target
+        run: rustup target add --toolchain 1.100.0 wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: f9-rb
+          cache-bin: true
+      - run: just install
+      - run: pnpm --filter @rime/web exec playwright install --with-deps chromium
+      - name: Run the log repair from a kit to a new browser
+        run: just test-f9-rb

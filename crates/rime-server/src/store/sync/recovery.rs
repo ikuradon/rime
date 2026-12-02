@@ -76,7 +76,7 @@ pub(in crate::store) fn isolate_unverified_logs(
   Ok(())
 }
 
-fn verify_history(db: &Connection, account: Id) -> Result<()> {
+pub(super) fn verify_history(db: &Connection, account: Id) -> Result<()> {
   let mut anchor = first_anchor(db, account)?;
   let mut entries =
     db.prepare("SELECT seq, entry FROM sync_entries WHERE account_id = ?1 ORDER BY seq")?;

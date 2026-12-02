@@ -260,6 +260,7 @@ pub(crate) struct Database {
   keys: FileKeys,
   id: Id,
   safe_mode: bool,
+  repair_holds_reconciled_on_startup: Vec<Id>,
   nonce_writer: secrets::NonceWriter,
   needs_tombstone_retry: bool,
   creation_rate: CreationRate,
@@ -312,6 +313,7 @@ const LOCAL_MIGRATIONS: &[(u32, &str)] = &[
   (602, include_str!("migrations/0602-local.sql")),
   (603, include_str!("migrations/0603-local.sql")),
   (604, include_str!("migrations/0604-local.sql")),
+  (605, include_str!("migrations/0605-local.sql")),
 ];
 
 impl Database {
@@ -358,6 +360,7 @@ impl Database {
       keys,
       id,
       safe_mode: false,
+      repair_holds_reconciled_on_startup: Vec::new(),
       nonce_writer: secrets::NonceWriter::Starting,
       needs_tombstone_retry: false,
       creation_rate: CreationRate::default(),
@@ -374,7 +377,6 @@ impl Database {
     db.check_job_protocol()?;
     db.reconcile(clock.now())?;
     if !db.in_safe_mode() {
-      db.resume_log_repair_publications()?;
       db.expire_log_repairs(clock.now())?;
     }
     db.normalize_pairing_sources()?;

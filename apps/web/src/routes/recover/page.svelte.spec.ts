@@ -16,7 +16,12 @@ vi.mock("../../lib/account/recovery-runtime.ts", async (original) => ({
 }));
 vi.mock("../../lib/account/recovery.ts", () => ({
   RecoveryBrowser: {
-    open: () => Promise.resolve({ completeIfRevoked: resume, free() {} }),
+    open: () =>
+      Promise.resolve({
+        resumeRepair: () => Promise.resolve("none"),
+        completeIfRevoked: resume,
+        free() {},
+      }),
   },
 }));
 

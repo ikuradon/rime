@@ -41,7 +41,7 @@ test("only the reviewed handle methods cross the JS boundary", () => {
     SealedCheckpoint: ["anchor", "parts", "publish", "takeKeys", "wraps"],
     SignerConversationKey: ["purpose", "responseBinding"],
     SigningRound: ["aggregateEvent", "commit", "commitment", "signEvent"],
-    TrustAnchor: ["extend", "first", "follow", "fromBytes", "head", "open", "toBytes"],
+    TrustAnchor: ["extend", "first", "follow", "followRepaired", "fromBytes", "head", "open", "openRepaired", "toBytes"],
     UserConversationKey: ["purpose"],
     VerifiedRepairRange: ["authors", "checkGrant", "descendants", "failed", "follow", "head", "open", "previous", "rules"],
   };
@@ -121,6 +121,51 @@ test("array inputs retain their element types in the generated declarations", ()
     declarations,
     /static startRecipientRecorded\(key: DeviceKey, origin: string, record: \(sid: string\) => Promise<void>\): Promise<\[SasAttempt, SasMessage\]>;/,
   );
+});
+
+test("the published-repair WASM methods reread current and historical signed vectors", async () => {
+  assert.match(declarations, /readonly \[repairObservation\]: true;/u);
+  assert.match(declarations, /followRepaired\(observation: RepairObservation, entries: RepairEntry\[\], checkpoint: Checkpoint\): TrustAnchor;/u);
+  assert.match(declarations, /openRepaired\(own: DeviceKey, observation: RepairObservation, entries: RepairEntry\[\], checkpoint: Checkpoint\): OpenedCheckpoint;/u);
+  const { initSync, DeviceKey, TrustAnchor, checkRepairRange, currentSyncRules } =
+    await import("../pkg/rime_wasm.js");
+  initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
+  for (const name of ["sync-repair-vector", "sync-repair-historical-vector"]) {
+    const vector = JSON.parse(readFileSync(
+      new URL(`../../rime-core/src/tests/${name}.json`, import.meta.url), "utf8",
+    ));
+    const { boundary, entries } = vector.range;
+    const { checkpoint } = vector;
+    const observation = { failed: boundary.failed };
+    const previous = TrustAnchor.fromBytes(Buffer.from(vector.previous, "hex"));
+    const target = DeviceKey.open(Buffer.from(vector.targetKey, "hex"));
+    const range = checkRepairRange(previous, vector.range);
+    const opened = previous.openRepaired(target, observation, entries, checkpoint);
+    const followed = previous.followRepaired(observation, entries, checkpoint);
+    const full = range.open(target, checkpoint, vector.round);
+    const end = previous.extend(entries.map(({ record }) => record.header));
+    try {
+      assert.equal(
+        checkpoint.header.rules_id === currentSyncRules().rules_id,
+        name === "sync-repair-vector",
+      );
+      assert.deepEqual(opened.state, full.state);
+      assert.deepEqual(followed.head.seq, checkpoint.header.seq);
+      assert.deepEqual(previous.head.seq, boundary.failed.seq - 1);
+      assert.throws(() => end.follow(checkpoint), /verified repair evidence/u);
+      assert.throws(() => end.open(target, checkpoint), /verified repair evidence/u);
+      assert.throws(() => previous.followRepaired(boundary.failed, entries, checkpoint));
+      assert.throws(
+        () => previous.followRepaired({ failed: { ...boundary.failed, hash: boundary.head.hash } },
+          entries, checkpoint),
+        /range endpoints/u,
+      );
+      assert.throws(() => previous.openRepaired(target, observation, entries.slice(1), checkpoint),
+        /record does not follow the head/u);
+    } finally {
+      for (const handle of [end, full, followed, opened, range, target, previous]) handle.free();
+    }
+  }
 });
 
 test("SAS bindings expose the authenticated A/B handles after both confirmations", async () => {

@@ -336,6 +336,7 @@ impl WebPush {
           PushMessage::NotificationProbe { reservation_id, .. } => {
             Some(PushGuard::Probe(reservation_id.clone()))
           }
+          PushMessage::Sync { account_id, .. } => Some(PushGuard::Sync(account_id.to_bytes())),
           _ => None,
         };
         self

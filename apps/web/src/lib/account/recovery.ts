@@ -1,5 +1,14 @@
+// oxlint-disable import/max-dependencies -- The new browser owns both the 4.7 recovery and the F9 repair publication.
 import { registrationClient } from "./writer-client.ts";
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
+import type { SyncHead } from "@rime/api-types";
+import type { RepairCapsule } from "../sync/repair-capsule.ts";
+import {
+  publishRepair,
+  RepairUnconfirmed,
+  resumeRepair,
+  type RepairResume,
+} from "../sync/repair-publish.ts";
 import { ApiClient, ApiFailure, jobProtocol } from "../api/index.ts";
 import {
   acquireRegistration,
@@ -69,6 +78,7 @@ export class RecoveryBrowser {
     canStart: boolean,
     fetcher?: typeof fetch,
     signal?: AbortSignal,
+    protocol: 1 | 2 = jobProtocol,
   ): Promise<RecoveryBrowser> {
     const lease = await acquireRegistration(db, {
       kind: "recover",
@@ -84,10 +94,7 @@ export class RecoveryBrowser {
       ]);
       if (current === null ? !canStart : own?.deviceKey !== current) failure();
       key = current === null ? wasm.DeviceKey.generate() : await openCurrentDevice(wasm, writer);
-      const api = registrationClient(
-        new ApiClient(origin, jobProtocol, key, fetcher),
-        lease.writer,
-      );
+      const api = registrationClient(new ApiClient(origin, protocol, key, fetcher), lease.writer);
       await api.server();
       if (current === null) {
         await rememberDevice(writer, key);
@@ -142,6 +149,39 @@ export class RecoveryBrowser {
   async stage(capsule: RecoveryCapsule): Promise<void> {
     const { log, kitKey } = await this.log();
     await stageRecoveredLog(log, kitKey, capsule);
+  }
+
+  /** F9 の N の保存（端末一覧を読まない）。 */
+  async activateRepair(storage?: PersistentStorage): Promise<void> {
+    await this.attempt?.finishRepairBrowser(storage);
+  }
+
+  /** F9 の N の公開。範囲と grant を自分で検証してから公開し、新しい世代を保存してから登録を終える。 */
+  async publishRepair(capsule: RepairCapsule): Promise<SyncHead> {
+    const { log, kitKey } = await this.log();
+    const complete = async (head: SyncHead) => {
+      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
+      return head;
+    };
+    try {
+      return await complete(await publishRepair({ ...log, wasm: this.wasm }, kitKey, capsule));
+    } catch (error) {
+      // 同じ公開の再送で確かめた後も、登録の完了はこのブラウザで行う。
+      if (error instanceof RepairUnconfirmed)
+        throw new RepairUnconfirmed(async () => complete(await error.retry()), error.release);
+      throw error;
+    }
+  }
+
+  /** 公開の後・保存の前に失われた F9 を、保存した回の証拠から再開する（無ければ `none`）。 */
+  async resumeRepair(): Promise<RepairResume> {
+    const identity = await loadPairingIdentity(this.db, this.api.origin, this.key.publicKey);
+    if (!identity) return "none";
+    const { log, kitKey } = await this.log();
+    const result = await resumeRepair({ ...log, wasm: this.wasm }, kitKey);
+    if (result === "saved")
+      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
+    return result;
   }
 
   completeIfRevoked(): Promise<boolean> {

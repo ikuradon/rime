@@ -1,3 +1,5 @@
+mod publication;
+
 use std::collections::BTreeSet;
 
 use anyhow::Result;
@@ -23,6 +25,8 @@ use crate::store::{
   push::queue_repair_start,
   random,
 };
+use publication::{PendingPublication, Publication, Resume, publish_operation};
+pub(in crate::store) use publication::{RepairWrite, unpublished_repair_browser};
 
 const ROUND_LIFETIME: u64 = 30 * 60;
 const OWNER_COOLDOWN: u64 = 60;
@@ -33,15 +37,6 @@ impl Clock for FixedClock {
     self.0
   }
 }
-#[derive(Serialize, Deserialize)]
-struct PendingPublication {
-  repair_id: Id,
-  author: Id,
-  body: PublishEpoch,
-  op_hash: Id,
-  checked_at: u64,
-}
-
 pub(super) struct OccupiedRound {
   pub(super) round: LogRepairRound,
   pub(super) kit: Id,
@@ -105,6 +100,9 @@ pub(in crate::store) fn enrollment_allowed(
   enrollment: Id,
   now: u64,
 ) -> Result<bool> {
+  if Database::repair_publish_pending_in(local, account)? {
+    return Err(rejection(ErrorCode::Unavailable).into());
+  }
   let binding: Option<Id> = main.query_row(
     "SELECT log_repair_id FROM enrollments WHERE id = ?1",
     [enrollment],
@@ -246,7 +244,7 @@ impl Database {
     body: PublishEpoch,
     op: &Operation,
     clock: &dyn Clock,
-    pending: Option<&[u8]>,
+    pending: Option<Resume<'_>>,
   ) -> Result<SyncHead> {
     let now = clock.now();
     let Session { account, key, .. } = *session;
@@ -341,8 +339,8 @@ impl Database {
       candidate.check_next(&self.main)?;
     }
     let durable;
-    let payload = if let Some(payload) = pending {
-      payload
+    let payload = if let Some(pending) = pending {
+      pending.payload
     } else {
       durable = serde_json::to_vec(&PendingPublication {
         repair_id: active.id(),
@@ -383,7 +381,13 @@ impl Database {
       &updates,
       &marks,
       &facts,
-      Some((account, payload)),
+      Some(RepairWrite {
+        account,
+        repair_id: active.id(),
+        author: key,
+        payload,
+        releasing: pending.is_some_and(|pending| pending.releasing),
+      }),
       |tx, _| {
         candidate.check_next(tx)?;
         tx.execute(
@@ -421,42 +425,24 @@ impl Database {
   }
 
   pub(in crate::store) fn repair_publish_pending(&self, account: Id) -> Result<bool> {
-    Ok(self.local.query_row(
+    Self::repair_publish_pending_in(&self.local, account)
+  }
+
+  fn repair_publish_pending_in(local: &Connection, account: Id) -> Result<bool> {
+    Ok(local.query_row(
       "SELECT EXISTS (SELECT 1 FROM log_repair_publish_intents WHERE account_id = ?1)",
       [account],
       |row| row.get(0),
     )?)
   }
 
-  pub(in crate::store) fn resume_log_repair_publications(&mut self) -> Result<()> {
-    let pending = self
-      .local
-      .prepare(
-        "SELECT account_id, operation, payload FROM log_repair_publish_intents ORDER BY account_id",
-      )?
-      .query_map([], |row| {
-        Ok((
-          row.get::<_, Id>(0)?,
-          row.get::<_, Id>(1)?,
-          row.get::<_, Vec<u8>>(2)?,
-        ))
-      })?
-      .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (account, operation, payload) in pending {
-      if let Err(error) = self.resume_repair_publication(account, &operation, &payload) {
-        tracing::warn!(%error, "repair publication remains closed");
-      }
-    }
-    Ok(())
-  }
-
   fn resume_repair_publication(
     &mut self,
-    account: Id,
-    operation: &Id,
-    payload: &[u8],
+    publication: &Publication,
+    pending: PendingPublication,
+    releasing: bool,
   ) -> Result<()> {
-    let pending: PendingPublication = serde_json::from_slice(payload)?;
+    let account = publication.account;
     let active = self
       .occupied_repair(account)?
       .ok_or_else(|| rejection(ErrorCode::Conflict))?;
@@ -464,8 +450,16 @@ impl Database {
       pending.repair_id == active.id() && pending.checked_at < active.round.expires_at,
       ErrorCode::Conflict,
     )?;
-    self.retry_repair_intent(operation)?;
-    self.check_repair_scopes(account)?;
+    self.retry_repair_intent(&publication.operation.as_slice().try_into()?)?;
+    let exception = RepairWrite {
+      account,
+      repair_id: pending.repair_id,
+      author: pending.author,
+      payload: &publication.payload,
+      releasing,
+    };
+    self
+      .check_repair_scopes_with_hold_exception(account, exception.hold_exception(&self.local)?)?;
     let session = Session {
       account,
       key: pending.author,
@@ -476,24 +470,23 @@ impl Database {
       .repair
       .as_ref()
       .ok_or_else(|| rejection(ErrorCode::Conflict))?;
-    let op = Operation {
-      method: "POST".into(),
-      target: "/v1/sync/epochs".into(),
-      body_hash: pending.op_hash,
-    };
+    let op = publish_operation(&pending);
     self.commit_repair_candidate(
       &session,
       active,
       pending.body,
       &op,
       &FixedClock(session.now),
-      Some(payload),
+      Some(Resume {
+        payload: &publication.payload,
+        releasing,
+      }),
     )?;
     Ok(())
   }
 
   pub(in crate::store) fn repair_blocked(&self, account: Id) -> Result<bool> {
-    Ok(self.occupied_repair(account)?.is_some())
+    Ok(self.repair_publish_pending(account)? || self.occupied_repair(account)?.is_some())
   }
 
   pub(in crate::store) fn repair_target_count(&self, account: Id, now: u64) -> Result<Option<u64>> {
@@ -501,8 +494,9 @@ impl Database {
       return Ok(None);
     };
     Ok(
-      (now < active.round.expires_at && self.repair_begin_confirmed(&active)?)
-        .then_some(active.target_count),
+      ((now < active.round.expires_at || self.uncommitted_repair_publication(account)?)
+        && self.repair_begin_confirmed(&active)?)
+      .then_some(active.target_count),
     )
   }
 
@@ -549,6 +543,10 @@ impl Database {
     browser_reshare: bool,
     now: u64,
   ) -> Result<Option<Id>> {
+    require(
+      !self.repair_publish_pending(account)?,
+      ErrorCode::Unavailable,
+    )?;
     let Some(active) = self.occupied_repair(account)? else {
       return Ok(None);
     };
@@ -575,7 +573,7 @@ impl Database {
       && now >= active.round.expires_at
       && !self.repair_publish_pending(account)?
     {
-      self.close_repair(&active, now, None)?;
+      self.close_repair(&active, now, None, None)?;
     }
     Ok(())
   }
@@ -599,6 +597,7 @@ impl Database {
     active: &OccupiedRound,
     now: u64,
     cancel: Option<(Id, Id, Id)>,
+    publication: Option<Id>,
   ) -> Result<()> {
     let id = active.id();
     let account = active.round.account_id.to_bytes();
@@ -619,6 +618,17 @@ impl Database {
         "DELETE FROM log_repair_kit_deadlines WHERE account_id = ?1",
         [account],
       )?;
+      if let Some(operation) = publication {
+        Self::abort_repair_intent(tx, operation)?;
+        // The hold and retry count reference the publication with ON DELETE CASCADE.
+        ensure!(
+          tx.execute(
+            "DELETE FROM log_repair_publish_intents WHERE account_id = ?1 AND operation = ?2",
+            params![account, operation],
+          )? == 1,
+          "the repair cancellation lost its verified publication"
+        );
+      }
       Ok(())
     })
   }
@@ -662,12 +672,15 @@ impl Database {
       ErrorCode::Forbidden,
     )?;
     let account = account(&self.main, &key)?;
-    self.check_repair_scopes(account)?;
-    require(
-      self.current_repair_kit(account, key, now)?,
-      ErrorCode::Forbidden,
-    )?;
-    self.expire_log_repair(account, now)?;
+    let pending = self.repair_publish_pending(account)?;
+    if !pending {
+      self.check_repair_scopes(account)?;
+      require(
+        self.current_repair_kit(account, key, now)?,
+        ErrorCode::Forbidden,
+      )?;
+      self.expire_log_repair(account, now)?;
+    }
     let (request_account, op_id) = match &request {
       LogRepairControl::Begin {
         account_id, op_id, ..
@@ -678,19 +691,18 @@ impl Database {
     };
     require(request_account.to_bytes() == account, ErrorCode::Forbidden)?;
     let op_id = op_id.to_bytes();
-    if let Some(reply) = previous(&self.main, key, op_id, op)? {
-      return Ok(reply);
-    }
-    require(
-      !self.repair_publish_pending(account)?,
-      ErrorCode::Unavailable,
-    )?;
     let session = Session {
       account,
       key,
       now,
       repair: None,
     };
+    if pending {
+      return self.held_repair_control(&session, request, op_id, op);
+    }
+    if let Some(reply) = previous(&self.main, key, op_id, op)? {
+      return Ok(reply);
+    }
     match request {
       LogRepairControl::Begin {
         repair_id,
@@ -733,7 +745,7 @@ impl Database {
         } else {
           let active = self.require_round(account, &round)?;
           self.check_cancel_kit(&session, &active)?;
-          self.close_repair(&active, now, Some((key, op_id, op.body_hash)))?;
+          self.close_repair(&active, now, Some((key, op_id, op.body_hash)), None)?;
         }
         let reply = LogRepairReply::Cancelled {};
         remember(&self.main, key, op_id, op, &reply)?;
@@ -742,15 +754,120 @@ impl Database {
     }
   }
 
-  pub(in crate::store) fn check_repair_scopes(&self, account: Id) -> Result<()> {
+  fn held_repair(&self, account: Id) -> Result<(OccupiedRound, Id)> {
+    let active = self
+      .occupied_repair(account)?
+      .ok_or_else(|| rejection(ErrorCode::Unavailable))?;
+    let operation = self
+      .cancellable_repair_publication(account, &active.round)?
+      .ok_or_else(|| rejection(ErrorCode::Unavailable))?;
+    Ok((active, operation))
+  }
+
+  pub(super) fn check_held_repair_reader(&self, account: Id, key: Id, now: u64) -> Result<()> {
+    let (active, _) = self.held_repair(account)?;
     require(
-      !self.scopes_closed(&[
-        scope(account, CounterKind::Account),
-        scope(account, CounterKind::Membership),
-        scope(account, CounterKind::LogHead),
-        scope(account, CounterKind::Ownership),
-        scope(account, CounterKind::DeviceList),
-      ])?,
+      self.current_repair_kit(account, key, now)?,
+      ErrorCode::Unavailable,
+    )?;
+    self.check_cancel_kit(
+      &Session {
+        account,
+        key,
+        now,
+        repair: None,
+      },
+      &active,
+    )
+  }
+
+  fn held_repair_control(
+    &mut self,
+    session: &Session,
+    request: LogRepairControl,
+    op_id: Id,
+    op: &Operation,
+  ) -> Result<LogRepairReply> {
+    let Session {
+      account, key, now, ..
+    } = *session;
+    require(
+      matches!(
+        request,
+        LogRepairControl::Cancel { .. } | LogRepairControl::Begin { replace: None, .. }
+      ),
+      ErrorCode::Unavailable,
+    )?;
+    let (active, publication) = self.held_repair(account)?;
+    require(
+      self.current_repair_kit(account, key, now)?,
+      ErrorCode::Forbidden,
+    )?;
+    // A saved response belongs to the authenticated request, even across rounds.
+    if let Some(reply) = previous(&self.main, key, op_id, op)? {
+      return Ok(reply);
+    }
+    self.check_cancel_kit(session, &active)?;
+    let reply = match request {
+      LogRepairControl::Begin {
+        repair_id, range, ..
+      } => {
+        require(
+          repair_id.to_bytes() != active.id()
+            && range.rules_id == current_sync_rules().rules_id
+            && range.head == active.round.range.head,
+          ErrorCode::Conflict,
+        )?;
+        self.repair_discovery_reply(&active, now)?
+      }
+      LogRepairControl::Cancel { round, .. } => {
+        require(active.round == round, ErrorCode::Conflict)?;
+        self.close_repair(
+          &active,
+          now,
+          Some((key, op_id, op.body_hash)),
+          Some(publication),
+        )?;
+        LogRepairReply::Cancelled {}
+      }
+      LogRepairControl::Revoke { .. } => unreachable!(),
+    };
+    remember(&self.main, key, op_id, op, &reply)?;
+    Ok(reply)
+  }
+
+  pub(in crate::store) fn check_repair_scopes(&self, account: Id) -> Result<()> {
+    self.check_repair_scopes_with_hold_exception(account, None)
+  }
+
+  pub(in crate::store) fn check_repair_device_list(&self, account: Id) -> Result<()> {
+    if self.repair_publish_pending(account)? {
+      require(
+        self.uncommitted_repair_publication(account)?,
+        ErrorCode::Unavailable,
+      )?;
+    }
+    self.check_repair_scopes_with_hold_exception(account, Some(account))
+  }
+
+  fn check_repair_scopes_with_hold_exception(
+    &self,
+    account: Id,
+    except_hold: Option<Id>,
+  ) -> Result<()> {
+    require(
+      !self.safe_mode
+        && !Self::scopes_closed_except_hold(
+          &self.local,
+          &[
+            scope(account, CounterKind::Account),
+            scope(account, CounterKind::Membership),
+            scope(account, CounterKind::LogHead),
+            scope(account, CounterKind::Ownership),
+            scope(account, CounterKind::DeviceList),
+          ],
+          except_hold,
+        )?,
       ErrorCode::Unavailable,
     )
   }
@@ -814,9 +931,7 @@ impl Database {
       if replace.is_none() {
         // An eligible kit can discover the pinned evidence through begin,
         // including the round to sign for an explicit cancellation.
-        require(self.repair_begin_confirmed(active)?, ErrorCode::Unavailable)?;
-        let (_, registrations) = repair_evidence(&self.main, &active.round)?;
-        let reply = self.begin_reply(active, registrations, now)?;
+        let reply = self.repair_discovery_reply(active, now)?;
         remember(&self.main, key, op_id, op, &reply)?;
         return Ok(reply);
       }
@@ -908,6 +1023,12 @@ impl Database {
       Ok(())
     })?;
     self.finish_begin(session, &active, registrations, op)
+  }
+
+  fn repair_discovery_reply(&self, active: &OccupiedRound, now: u64) -> Result<LogRepairReply> {
+    require(self.repair_begin_confirmed(active)?, ErrorCode::Unavailable)?;
+    let (_, registrations) = repair_evidence(&self.main, &active.round)?;
+    self.begin_reply(active, registrations, now)
   }
 
   fn begin_reply(
