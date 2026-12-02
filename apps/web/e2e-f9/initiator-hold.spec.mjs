@@ -6,10 +6,13 @@
 // 専用の受付の文と、資格を照合した再開の案内を出す（docs/i6-log-repair.md「中止あり（L129-2）」と L73 の表）。
 // 保留でない通常の回を開き直した開始者 K は、今までどおり対象の確認と同意の画面に進む。
 // 開いたままの開始者 K のタブ（失効の後の画面）で保留中に中止しても、送る前に同じ根拠で保留を確かめ、受付の文と
-// 再開の案内に進む。
+// 再開の案内に進む。t383（直し 1）: 照会の前の時刻だけが失敗した中止は送らず、中止の応答が読めなければ結果不明と
+// して同じ中止の再送で確かめ、中止は送る直前の照会が返した本文で送る。
 import { expect } from "@playwright/test";
 import { stage, test } from "../e2e-i6/flow.mjs";
 import {
+  CANCEL_REFUSED,
+  CANCEL_UNKNOWN,
   CANCELLED,
   CONFIRM_TARGETS,
   IN_PROGRESS,
@@ -17,7 +20,10 @@ import {
   RESTART,
   alert,
   beginAndRevoke,
+  breakCancelReply,
   button,
+  countCancels,
+  failServerTime,
   holdPastDeadline,
   incident,
   interruptPublication,
@@ -82,6 +88,8 @@ test("the initiating kit reopened during its held round shows the L129 hold and 
     );
 
     await stage("the initiating kit cancels the held round and sees the L129 receipt", async () => {
+      // t383-3: 表示の後にサーバの回の本文（期限）が変わっても、送る直前の照会が返した本文で中止する。
+      fixture.expireRound(120);
       await button(reopened, "この復旧を中止する").click();
       await status(reopened, CANCELLED);
       await expect(reopened.getByText(RESTART)).toBeVisible();
@@ -123,8 +131,36 @@ test("the initiating kit's open tab confirms its held round before cancelling an
         await browser.close();
         await status(used, "一覧の失効を確認しました。");
         await expect(button(used, "中止する")).toBeEnabled();
+
+        // t383-1: 照会の前の時刻（/v1/server）だけが失敗すると、保留を確かめられない。中止は送らず、受付も終了も言わない。
+        const cancels = countCancels(used);
+        const restoreTime = await failServerTime(used);
+        await button(used, "中止する").click();
+        // 操作の結果（何かの知らせ）が出るまで待ってから、送った中止を数える。
+        await expect(used.getByRole("alert").first()).toBeVisible();
+        expect(cancels()).toBe(0);
+        await alert(used, CANCEL_REFUSED);
+        await expect(used.getByText(CANCELLED)).toHaveCount(0);
+        await expect(used.getByText("この回は終了しました。")).toHaveCount(0);
+        expect(fixture.held()).toBe(true);
+        expect(fixture.openGeneration()).toBe(1);
+        await restoreTime();
+
+        // t383-4: 中止がサーバで確定しても応答が読めなければ、結果不明として受付・拒否・終了を言わない。
+        const restoreReply = await breakCancelReply(used);
+        await button(used, "中止する").click();
+        await status(used, CANCEL_UNKNOWN);
+        expect(cancels()).toBe(1);
+        expect(fixture.cancelled()).toBe(true);
+        await expect(used.getByText(CANCELLED)).toHaveCount(0);
+        await expect(used.getByText(CANCEL_REFUSED)).toHaveCount(0);
+        await expect(used.getByText("この回は終了しました。")).toHaveCount(0);
+        await restoreReply();
+
+        // 同じ中止（同じ本文と op_id）の再送で、サーバが保存した応答を確かめて受付に進む。
         await button(used, "中止する").click();
         await status(used, CANCELLED);
+        expect(cancels()).toBe(2);
         await expect(used.getByText(RESTART)).toBeVisible();
         await expect(used.getByText("この回は終了しました。")).toHaveCount(0);
         await expect.poll(() => fixture.cancelled()).toBe(true);

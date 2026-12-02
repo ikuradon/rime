@@ -19,6 +19,12 @@ export const OVERDUE = "30 分以上、確定を確認できていません。�
 export const CANCELLED =
   "この復旧を中止しました。失効させた端末とキットは戻りません。新しいブラウザはこの復旧では使えません。";
 export const RESTART = "このキットでもう一度復旧を始められます。";
+/** 中止を送らなかった、または明示に拒否された（L129）。 */
+export const CANCEL_REFUSED =
+  "今は中止できませんでした。時間をおいてもう一度試すか、サーバーの運営者に連絡してください。";
+/** 送った中止の応答を確かめられなかった（L73。受付・終了・拒否を言わない）。 */
+export const CANCEL_UNKNOWN =
+  "中止の結果をまだ確認できていません。もう一度中止を押すと、同じ中止を送り直して結果を確かめます。";
 /** 自分の回の対象の確認と同意の画面（L73）。 */
 export const CONFIRM_TARGETS = "一覧の端末とキットを失効させます。";
 
@@ -125,4 +131,46 @@ export async function holdPastDeadline(fixture) {
       fixture.expireRound();
     },
   );
+}
+
+/** ページが送った回の中止（`action: "cancel"`）の数を数える。 */
+export function countCancels(page) {
+  let count = 0;
+  page.on("request", (request) => {
+    if (
+      request.method() === "POST" &&
+      request.url().endsWith("/v1/sync/log-repair") &&
+      request.postDataJSON()?.action === "cancel"
+    )
+      count += 1;
+  });
+  return () => count;
+}
+
+/** ページの `GET /v1/server`（照会の前の時刻と規則）だけを失敗させる。外すときは戻り値を呼ぶ。 */
+export async function failServerTime(page) {
+  await page.route("**/v1/server", refuseRoute);
+  return () => page.unroute("**/v1/server", refuseRoute);
+}
+
+const refuseRoute = (route) => route.abort("connectionfailed");
+
+/**
+ * ページの回の中止（`action: "cancel"`）を本物のサーバに届け、応答だけを読めない 200 に差し替える（サーバでは確定する）。
+ * 外すときは戻り値を呼ぶ。
+ */
+export async function breakCancelReply(page) {
+  await page.route("**/v1/sync/log-repair", breakCancel);
+  return () => page.unroute("**/v1/sync/log-repair", breakCancel);
+}
+
+async function breakCancel(route) {
+  const body = route.request().postDataJSON();
+  if (body?.action !== "cancel") {
+    await route.continue();
+    return;
+  }
+  const reached = await route.fetch();
+  expect(reached.status()).toBe(200);
+  await route.fulfill({ status: 200, contentType: "application/json", body: "{" });
 }

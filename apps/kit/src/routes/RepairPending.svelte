@@ -3,17 +3,20 @@
   // の行（docs/i6-log-repair.md「共通: 利用者に見えるもの」）。キットの通常の読取りが 503 で、一覧の件数だけを照合できた。
   // 30 分を過ぎたら中止の導線を出す。件数だけでは中止の対象が分からないので、導線はまず認証済みの照会で回を確かめ、
   // 段階 U の保留（L129-2）にある回だけを画面に示す。中止は、示した回（ID と世代）と送る直前の照会の回が一致し、
-  // なお保留にあるときだけ送る。別の回・保留でない回では送らず、表示を更新する。受付と拒否の文は L129 の行のとおり。
+  // なお保留にあるときだけ、照会が返した本文で送る。別の回・保留でない回では送らず、表示を更新する。受付と拒否の文は
+  // L129 の行のとおり。応答を確かめられない中止は結果不明とし、同じ中止の再送で確かめる。
   import { onDestroy, onMount } from "svelte";
   import {
+    cancelOutcomeUnknown,
     sameRepairRound,
     type RepairFound,
     type RepairKit,
   } from "../../../web/src/lib/account/repair-kit.ts";
-  import { ApiFailure } from "../../../web/src/lib/api/index.ts";
+  import { ApiFailure, opId } from "../../../web/src/lib/api/index.ts";
   import { recoveryError } from "../../../web/src/lib/account/recovery-runtime.ts";
   import {
     REPAIR_CANCEL_REFUSED,
+    REPAIR_CANCEL_UNKNOWN,
     REPAIR_CANCELLED,
     REPAIR_CANCELLED_RESTART,
     REPAIR_OVERDUE,
@@ -47,6 +50,9 @@
   let cancelled = $state(false);
   /** 照会で確かめた、段階 U の保留にある回（利用者に示して中止の確認を待つ）。 */
   let found = $state.raw<RepairFound>();
+  /** 送ったが応答を確かめられなかった中止（同じ本文と op_id で送り直して確かめる）。 */
+  type PendingCancel = { round: RepairFound["round"]; operation: string; outside: boolean };
+  let pendingCancel = $state.raw<PendingCancel>();
   let kit: RepairKit | undefined;
   let restart = $state.raw<RepairKit>();
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -60,6 +66,8 @@
   function show(current: RepairFound) {
     if (found !== undefined && !sameRepairRound(found.round, current.round))
       restarted = performance.now();
+    if (pendingCancel !== undefined && !sameRepairRound(pendingCancel.round, current.round))
+      pendingCancel = undefined;
     found = current;
   }
 
@@ -113,12 +121,20 @@
     });
   }
 
-  /** 示した回に結んで中止する。送る直前の照会で、同じ回がなお保留にある場合だけ送る。 */
+  /**
+   * 示した回に結んで中止する。送る直前の照会で、同じ回（ID と世代）がなお保留にある場合だけ、照会が返した本文で送る。
+   * 結果が分からなかった中止は、同じ本文と op_id で送り直して確かめる。
+   */
   function cancel() {
     const shown = found;
     const opened = kit;
     if (shown === undefined || opened === undefined) return;
+    const pending = pendingCancel;
     void step(async () => {
+      if (pending !== undefined) {
+        await sendCancel(opened, pending);
+        return;
+      }
       const current = await opened.discover();
       if (!current.held) {
         found = undefined;
@@ -130,14 +146,33 @@
         show(current);
         return;
       }
-      await opened.cancel(shown.round);
-      cancelled = true;
-      if (await opened.canRestart(current.outside)) {
-        if (disposed) return;
-        restart = opened;
-        kit = undefined;
-      }
+      await sendCancel(opened, {
+        round: current.round,
+        operation: opId(),
+        outside: current.outside,
+      });
     });
+  }
+
+  /** 中止を送る。応答を確かめられない失敗は結果不明として残し、明示の拒否だけを拒否とする。 */
+  async function sendCancel(opened: RepairKit, request: PendingCancel) {
+    try {
+      await opened.cancel(request.round, request.operation);
+    } catch (cause) {
+      if (cancelOutcomeUnknown(cause)) {
+        pendingCancel = request;
+        return;
+      }
+      pendingCancel = undefined;
+      throw cause;
+    }
+    pendingCancel = undefined;
+    cancelled = true;
+    if (await opened.canRestart(request.outside)) {
+      if (disposed) return;
+      restart = opened;
+      kit = undefined;
+    }
   }
 
   function begin() {
@@ -171,6 +206,9 @@
     {/if}
     {#if refused}
       <p class="error" role="alert">{REPAIR_CANCEL_REFUSED}</p>
+    {/if}
+    {#if pendingCancel}
+      <p class="warning" role="status">{REPAIR_CANCEL_UNKNOWN}</p>
     {/if}
     {#if error}
       <p class="error" role="alert">{error}</p>

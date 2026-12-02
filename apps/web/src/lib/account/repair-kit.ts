@@ -100,6 +100,17 @@ export interface RepairFound {
   held: boolean;
 }
 
+/**
+ * 中止の応答を確かめられない失敗か（通信の途絶、503、500、読めない・形の違う応答）。サーバの明示の拒否（4xx の
+ * 誤りの本文）だけを拒否とし、これらは結果不明として同じ要求の再送で確かめる。
+ */
+export function cancelOutcomeUnknown(cause: unknown): boolean {
+  return (
+    !(cause instanceof ApiFailure) ||
+    ["network", "unavailable", "internal", "invalid_response"].includes(cause.code)
+  );
+}
+
 /** 同じ回（ID と世代）か。 */
 export function sameRepairRound(a: LogRepairRound, b: LogRepairRound): boolean {
   return a.repair_id === b.repair_id && a.generation === b.generation;
@@ -467,8 +478,9 @@ export class RepairKit {
     await this.cancel(begun.round);
   }
 
-  async cancel(round: LogRepairRound): Promise<void> {
-    await new RepairControl(this.client).cancel(round);
+  /** `operation` を渡すと、その op_id で送る（結果が分からなかった同じ中止の再送）。 */
+  async cancel(round: LogRepairRound, operation?: string): Promise<void> {
+    await new RepairControl(this.client).cancel(round, operation);
     await this.forgetRevoke(round).catch(() => {});
   }
 

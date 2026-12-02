@@ -13,6 +13,7 @@ import type { DeviceList, LogRepairRound } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
 import {
   REPAIR_CANCEL_REFUSED,
+  REPAIR_CANCEL_UNKNOWN,
   REPAIR_CANCELLED,
   REPAIR_CANCELLED_RESTART,
   REPAIR_BROWSER_NOT_RETIRED,
@@ -137,7 +138,7 @@ test("(1) a held round is cancellable after its fixed deadline with the L129 tex
   expect(await screen.findByText(REPAIR_CANCELLED)).toBeTruthy();
   // 送る直前に同じ回がなお保留にあることを照会してから、示した回を中止する。
   expect(kit.discover).toHaveBeenCalledOnce();
-  expect(kit.cancel).toHaveBeenCalledWith(held);
+  expect(kit.cancel).toHaveBeenCalledWith(held, expect.any(String));
   expect(kit.canRestart).toHaveBeenCalledWith(true);
   expect(screen.getByText(REPAIR_CANCELLED_RESTART)).toBeTruthy();
   expect(screen.getByRole("button", { name: "このキットで復旧を始める" })).toBeTruthy();
@@ -291,7 +292,7 @@ test("(1) a kit that only read the count waits 30 minutes, then shows the held r
   await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
   expect(await screen.findByText(REPAIR_CANCELLED)).toBeTruthy();
   expect(kit.discover).toHaveBeenCalledTimes(2);
-  expect(kit.cancel).toHaveBeenCalledExactlyOnceWith(held);
+  expect(kit.cancel).toHaveBeenCalledExactlyOnceWith(held, expect.any(String));
   expect(screen.getByText(REPAIR_CANCELLED_RESTART)).toBeTruthy();
   await fireEvent.click(screen.getByRole("button", { name: "このキットで復旧を始める" }));
   expect(onrestart).toHaveBeenCalledWith(typed);
@@ -356,7 +357,7 @@ test("(1)(3) a shown held round replaced before the confirmation is not cancelle
   await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
   await settle();
   expect(screen.getByText(REPAIR_CANCELLED)).toBeTruthy();
-  expect(kit.cancel).toHaveBeenCalledExactlyOnceWith(replaced.round);
+  expect(kit.cancel).toHaveBeenCalledExactlyOnceWith(replaced.round, expect.any(String));
   expect(onrecheck).not.toHaveBeenCalled();
 });
 
@@ -428,7 +429,7 @@ test("(t382) the initiating kit's open tab confirms its round is held before can
   expect(kit.discover.mock.invocationCallOrder[0]).toBeLessThan(
     kit.cancel.mock.invocationCallOrder[0] ?? 0,
   );
-  expect(kit.cancel).toHaveBeenCalledWith(held);
+  expect(kit.cancel).toHaveBeenCalledWith(held, expect.any(String));
   expect(kit.canRestart).toHaveBeenCalledWith(true);
 });
 
@@ -440,19 +441,138 @@ test("(t382) the initiating kit's open tab cancels an ordinary round as before",
   await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
   expect(await screen.findByText(REPAIR_ENDED)).toBeTruthy();
   expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
-  expect(kit.cancel).toHaveBeenCalledWith(round);
+  expect(kit.cancel).toHaveBeenCalledWith(round, expect.any(String));
   expect(kit.canRestart).not.toHaveBeenCalled();
 });
 
-test("(t382) without evidence of the hold the open tab's cancellation stays ordinary", async () => {
-  const { kit } = await revokedTab(held, {
-    // 照会に答えがない（根拠がそろわない）。保留と断定しない。
-    discover: () => Promise.reject(new ApiFailure("unavailable")),
+test.each([
+  ["the time lookup", new ApiFailure("network")],
+  ["the inquiry", new ApiFailure("unavailable")],
+])(
+  "(t383-1) when %s fails, the open tab sends no cancellation and claims no end",
+  async (_, failure) => {
+    const { kit } = await revokedTab(held, { discover: () => Promise.reject(failure) });
+    await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+    // 保留かどうかを確かめられない。送らず、受付・終了を言わない（L73）。
+    expect(await screen.findByText(REPAIR_CANCEL_REFUSED)).toBeTruthy();
+    expect(kit.cancel).not.toHaveBeenCalled();
+    expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
+    expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
+    expect(screen.getByText(REPAIR_REVOKED)).toBeTruthy();
+  },
+);
+
+test.each([
+  ["another ID", { repair_id: "0d".repeat(32) }],
+  ["another generation", { generation: 3 }],
+])(
+  "(t383-2) an inquiry that returns %s sends nothing and shows the returned round",
+  async (_, change) => {
+    const next = { ...held, ...change };
+    const { kit } = await revokedTab(held, {
+      discover: () => Promise.resolve({ round: next, targetCount: 4, outside: true, held: true }),
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+    expect(await screen.findByText(repairInProgress(4))).toBeTruthy();
+    expect(kit.cancel).not.toHaveBeenCalled();
+    expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
+  },
+);
+
+test.each([
+  ["the open tab", "中止する", true],
+  ["a reopened kit", "この復旧を中止する", false],
+])(
+  "(t383-3) %s cancels with the body the inquiry returned, not the shown one",
+  async (_, name, open) => {
+    // 同じ ID と世代で、照会が返した本文（期限）が表示の本文と違う。
+    const requeried = { ...held, expires_at: held.expires_at - 30 };
+    const options = {
+      discover: () => Promise.resolve({ ...heldFound, round: requeried }),
+    };
+    const kit = open
+      ? (await revokedTab(held, options)).kit
+      : (() => {
+          const made = fakeKit({ begin: () => Promise.resolve(other(heldFound)), ...options });
+          render(Repair, { kit: made.typed });
+          return made.kit;
+        })();
+    if (!open) {
+      await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+      await screen.findByText(repairInProgress(2));
+    }
+    await fireEvent.click(screen.getByRole("button", { name }));
+    expect(await screen.findByText(REPAIR_CANCELLED)).toBeTruthy();
+    expect(kit.cancel).toHaveBeenCalledExactlyOnceWith(requeried, expect.any(String));
+  },
+);
+
+test.each([
+  ["a broken 200 reply", new ApiFailure("invalid_response", 200)],
+  ["a lost reply", new ApiFailure("network")],
+  ["a 503", new ApiFailure("unavailable", 503)],
+])(
+  "(t383-4) %s to a held cancellation is unknown, and the same request is sent again to confirm it",
+  async (_, failure) => {
+    let first = true;
+    const { kit } = await revokedTab(held, {
+      cancel: () => {
+        if (!first) return Promise.resolve();
+        first = false;
+        return Promise.reject(failure);
+      },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+    // 受付・拒否・終了のどれも言わない。
+    expect(await screen.findByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+    expect(screen.queryByText(REPAIR_CANCEL_REFUSED)).toBeNull();
+    expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
+    expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
+    const again = screen.getByRole<HTMLButtonElement>("button", { name: "中止する" });
+    await vi.waitFor(() => {
+      expect(again.disabled).toBe(false);
+    });
+    await fireEvent.click(again);
+    expect(await screen.findByText(REPAIR_CANCELLED)).toBeTruthy();
+    // 照会し直さず、同じ本文と op_id を送り直した。
+    expect(kit.discover).toHaveBeenCalledOnce();
+    expect(kit.cancel).toHaveBeenCalledTimes(2);
+    expect(kit.cancel.mock.calls[0]).toEqual([held, expect.any(String)]);
+    expect(kit.cancel.mock.calls[1]).toEqual(kit.cancel.mock.calls[0]);
+  },
+);
+
+test("(t383-4) the count-only screen also treats a broken reply as unknown and sends the inquiry's body again", async () => {
+  const requeried = { ...held, expires_at: held.expires_at - 30 };
+  let first = true;
+  const { kit, typed } = fakeKit({
+    discover: () => Promise.resolve({ ...heldFound, round: requeried }),
+    cancel: () => {
+      if (!first) return Promise.resolve();
+      first = false;
+      return Promise.reject(new ApiFailure("invalid_response", 200));
+    },
   });
-  await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
-  expect(await screen.findByText(REPAIR_ENDED)).toBeTruthy();
-  expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
-  expect(kit.cancel).toHaveBeenCalledWith(held);
+  render(RepairPending, {
+    count: 3,
+    since: performance.now() - REPAIR_OVERDUE_MS,
+    open: () => Promise.resolve(typed),
+    onrecheck: vi.fn(),
+    onrestart: vi.fn(),
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "中止できる回を確かめる" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "この復旧を中止する" }));
+  expect(await screen.findByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_CANCEL_REFUSED)).toBeNull();
+  const again = screen.getByRole<HTMLButtonElement>("button", { name: "この復旧を中止する" });
+  await vi.waitFor(() => {
+    expect(again.disabled).toBe(false);
+  });
+  await fireEvent.click(again);
+  expect(await screen.findByText(REPAIR_CANCELLED)).toBeTruthy();
+  expect(kit.cancel).toHaveBeenCalledTimes(2);
+  expect(kit.cancel.mock.calls[0]).toEqual([requeried, expect.any(String)]);
+  expect(kit.cancel.mock.calls[1]).toEqual(kit.cancel.mock.calls[0]);
 });
 
 test("(t382) a refused cancellation of the initiating kit's held round says so without guessing", async () => {
