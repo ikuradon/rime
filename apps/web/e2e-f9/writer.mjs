@@ -178,9 +178,11 @@ export function holdFixture(server) {
     },
     /** 回が終わり、公開 intent も保留も残っていない（中止の副 DB の取引）。 */
     cancelled() {
-      const open = local.prepare("SELECT count(*) AS n FROM log_repair_rounds WHERE ended = 0").get().n;
+      const rounds = local
+        .prepare("SELECT count(*) AS n FROM log_repair_rounds WHERE ended = 0")
+        .get().n;
       const holds = local.prepare("SELECT count(*) AS n FROM log_repair_holds").get().n;
-      return open === 0 && holds === 0 && !this.pending();
+      return rounds === 0 && holds === 0 && !this.pending();
     },
     close() {
       main.close();

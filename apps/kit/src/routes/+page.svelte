@@ -88,8 +88,8 @@
     // 別のファイルを選んだら、前のファイルで観測した時刻は使わない。
     forgetPending();
     unconfirmedSince = undefined;
-    await checkKit(async () =>
-      file.size === 0 || file.size > MAX_KIT_BYTES ? undefined : readFile(file),
+    await checkKit(() =>
+      file.size === 0 || file.size > MAX_KIT_BYTES ? Promise.resolve(null) : readFile(file),
     );
   }
 
@@ -102,7 +102,8 @@
     void checkKit(() => Promise.resolve(file));
   }
 
-  async function checkKit(read: () => Promise<Uint8Array | undefined>) {
+  /** `read` が null なら、ファイルの大きさが範囲の外。 */
+  async function checkKit(read: () => Promise<Uint8Array | null>) {
     kit?.free();
     kit = undefined;
     repair?.free();
@@ -115,7 +116,7 @@
       if (window.location.origin !== kitOrigin || window.top !== window)
         throw new Error("kit_origin");
       const bytes = await read();
-      if (bytes === undefined) {
+      if (bytes === null) {
         error = "64 KB 以下の復旧キットファイルを選んでください。";
         status = "";
         return;

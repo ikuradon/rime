@@ -91,7 +91,9 @@ async function expired(kit: RepairKit, key: string): Promise<DeviceList> {
     const list = await kit.list();
     if (list.devices.find((device) => device.device_key === key)?.state === "revoked") return list;
     // oxlint-disable-next-line eslint/no-await-in-loop -- see above
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 200);
+    });
   }
   throw new Error("the kit deadline was not applied");
 }
@@ -140,18 +142,17 @@ for (const moment of ["before the user share", "between the user and signer shar
               move();
               await expired(kit, world.spare);
             }
-            const failure = await n.opened.activateRepair().then(
-              () => undefined,
-              (error: unknown) => error,
-            );
+            const failure: unknown = await n.opened
+              .activateRepair()
+              .catch((error: unknown) => error);
             // 期限の墓標で用途の一覧の版が進み、確定は 409。
             expect(conflict(failure)).toBe(true);
 
             // 同じ回の継続: N は新しい招待（確定済みの user は残す）を出し、K は確定しなかった用途だけを再共有する。
             const again = await n.opened.restartRepair();
             expect(again.deviceKey).toBe(n.key.publicKey);
-            if (moment === "before the user share") expect(again.retainedUser).toBeNull();
-            else expect(again.retainedUser).not.toBeNull();
+            // user が確定していれば残し（retainedUser）、確定していなければ両方を受け直す。
+            expect(again.retainedUser === null).toBe(moment === "before the user share");
             await kit.reoffer(again);
             await n.opened.activateRepair();
 
@@ -170,9 +171,9 @@ for (const moment of ["before the user share", "between the user and signer shar
             // N の持ち分は各用途に一つだけ（片方だけの確定や、確定しなかった旧い持ち分を残さない）。
             const live = own?.pairs.filter((pair) => pair.state === "active") ?? [];
             expect(live.map((pair) => pair.purpose).toSorted()).toEqual(["signer", "user"]);
-            expect(
-              after.devices.find((device) => device.device_key === world.spare)?.state,
-            ).toBe("revoked");
+            expect(after.devices.find((device) => device.device_key === world.spare)?.state).toBe(
+              "revoked",
+            );
           } finally {
             n.key.free();
             await n.opened.release();
@@ -219,9 +220,9 @@ test.skipIf(!available)(
           // 同じ回では続けない（K の上限）。回を中止すると、user だけを確定した N は失効する。
           await kit.cancel(begun.round);
           const list = await kit.list();
-          expect(list.devices.find((device) => device.device_key === old.key.publicKey)?.state).toBe(
-            "revoked",
-          );
+          expect(
+            list.devices.find((device) => device.device_key === old.key.publicKey)?.state,
+          ).toBe("revoked");
           expect(await kit.canRestart(true)).toBe(true);
 
           // 中止の後の再開: 新しい世代の回、新しい同意、新しい N。旧い N は新しい回に結べない。

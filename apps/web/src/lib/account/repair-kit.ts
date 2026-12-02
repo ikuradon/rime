@@ -116,6 +116,22 @@ export async function repairTargetCount(
   }
 }
 
+/** 確定しなかった旧い再共有の登録を閉じ、その再送の材料を片付ける（同じ回で再共有し直す前）。 */
+async function closeOffers(
+  db: DbSource,
+  api: ApiClient,
+  saved: Offers,
+  purposes: readonly KeyPurpose[],
+): Promise<void> {
+  for (const purpose of purposes) {
+    const { enrollmentId } = saved.pairs[purpose];
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each stale enrollment closes before the next offer
+    await cancelEnrollment(api, enrollmentId).catch(ignoreClosed);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- see above
+    await finishReshare(db, api, enrollmentId, saved.ops[purpose]);
+  }
+}
+
 function ignoreClosed(error: unknown): void {
   if (!(error instanceof ApiFailure && ["enrollment_closed", "not_found"].includes(error.code)))
     throw error;
@@ -234,8 +250,7 @@ export class RepairKit {
       (replace?.generation ?? 0) + 1,
       replace,
     );
-    if (begun.kit !== this.key)
-      return { kind: "other", ...this.found(begun) };
+    if (begun.kit !== this.key) return { kind: "other", ...this.found(begun) };
     if (!sameRound(this.begun?.round, begun.round)) {
       // 回が変われば、前の回の失効・N・期限の照合を使わない。
       this.revoked = undefined;
@@ -504,13 +519,7 @@ export class RepairKit {
       if (saved === undefined) failure();
       if (retainedUser !== null && retainedUser !== saved.pairs.user.pairId) failure();
       const redo: KeyPurpose[] = retainedUser === null ? ["user", "signer"] : ["signer"];
-      for (const purpose of redo) {
-        const { enrollmentId } = saved.pairs[purpose];
-        // oxlint-disable-next-line eslint/no-await-in-loop -- each stale enrollment closes before the next offer
-        await cancelEnrollment(this.api, enrollmentId).catch(ignoreClosed);
-        // oxlint-disable-next-line eslint/no-await-in-loop -- see above
-        await finishReshare(this.db, this.api, enrollmentId, saved.ops[purpose]);
-      }
+      await closeOffers(this.db, this.api, saved, redo);
       const source = { ...this.source, anchor: this.diagnosis.anchor };
       const pairs = { ...saved.pairs };
       const ops = { ...saved.ops };

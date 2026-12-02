@@ -1,4 +1,4 @@
-// oxlint-disable vitest/require-mock-type-parameters, eslint/max-lines-per-function -- The fake kit keeps the screen's call types.
+// oxlint-disable vitest/require-mock-type-parameters, eslint/max-lines-per-function, vitest/no-conditional-in-test -- The fake kit keeps the screen's call types; a switchable refusal is fixture setup.
 // F9 R-b 追補（t377）: キットの画面の L129 の行（docs/i6-log-repair.md「共通: 利用者に見えるもの」）。
 // (1) ログの読取りが 503 で一覧の件数だけを照合できたキットは、初めて観測してから 30 分で中止の導線を出す。
 //     保留中に回を照会できれば中止でき、受付と拒否の文は表のとおり。資格を照合できた場合だけ再開を案内する。
@@ -19,6 +19,7 @@ import {
   repairOccupied,
 } from "../ui/repair-text.ts";
 import type { RepairBegin, RepairKit } from "./repair-kit.ts";
+import type * as RepairFlow from "./repair-flow.ts";
 
 vi.mock("./recovery-runtime.ts", () => ({
   webOrigin: "https://web.example",
@@ -27,7 +28,7 @@ vi.mock("./recovery-runtime.ts", () => ({
 
 const flow = vi.hoisted(() => ({ send: vi.fn() }));
 vi.mock("./repair-flow.ts", async (original) => ({
-  ...(await original<typeof import("./repair-flow.ts")>()),
+  ...(await original<typeof RepairFlow>()),
   sendRepair: flow.send,
 }));
 

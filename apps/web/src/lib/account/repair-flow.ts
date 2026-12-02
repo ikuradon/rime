@@ -87,23 +87,22 @@ export async function sendRepair(
   throw new ApiFailure("conflict");
 }
 
-export async function receiveRepair(
+/**
+ * N の二用途の保存。上限は K が決める（上限を越えた競合を受けた K は回を中止する）。N は確定しなかった用途の
+ * 招待を出し直すだけ。
+ */
+async function activateInRound(
   peer: RecoveryChannel,
   browser: RepairReceiver,
   progress: (step: RepairStep) => void,
   storage?: PersistentStorage,
 ): Promise<void> {
-  const offered = peer.wait("offered");
-  peer.send("recipient", browser.recipient());
-  progress("offering");
-  await offered;
-  // 上限は K が決める（上限を越えた競合を受けた K は回を中止する）。N は確定しなかった用途の招待を出し直すだけ。
   for (let reoffers = 0; ; reoffers += 1) {
     progress("saving");
     try {
       // oxlint-disable-next-line eslint/no-await-in-loop -- each reshare follows the previous result
       await browser.activateRepair(storage);
-      break;
+      return;
     } catch (error) {
       if (!conflict(error) || reoffers > MAX_REOFFERS) throw error;
     }
@@ -115,6 +114,19 @@ export async function receiveRepair(
     // oxlint-disable-next-line eslint/no-await-in-loop -- see above
     await again;
   }
+}
+
+export async function receiveRepair(
+  peer: RecoveryChannel,
+  browser: RepairReceiver,
+  progress: (step: RepairStep) => void,
+  storage?: PersistentStorage,
+): Promise<void> {
+  const offered = peer.wait("offered");
+  peer.send("recipient", browser.recipient());
+  progress("offering");
+  await offered;
+  await activateInRound(peer, browser, progress, storage);
   let transfer = peer.wait("repair-transfer");
   peer.send("repair-active", { result: "active" });
   for (let attempt = 0; attempt < MAX_REBUILDS; attempt += 1) {

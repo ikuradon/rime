@@ -27,11 +27,7 @@ import {
 import { accountReady, devices } from "./devices.ts";
 import { rememberDevice } from "./registration.ts";
 import { invalidReply, purposes, StorageCheck } from "./protocol.ts";
-import {
-  pendingEnrollments,
-  restartPairingState,
-  restartRepairPairing,
-} from "./pairing-state.ts";
+import { pendingEnrollments, restartPairingState, restartRepairPairing } from "./pairing-state.ts";
 import { checked, isBundle } from "./responses.ts";
 import { probeQrUser, QrRetainedClosed, confirmQrCompletion, verifyQrUser } from "./qr-pin.ts";
 import { QrChecking } from "./qr-cleanup.ts";

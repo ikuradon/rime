@@ -118,7 +118,7 @@ test("past the reshare limit the kit does not continue the round", async () => {
   const received = receiveRepair(n, browser, () => {});
   await expect(sent).rejects.toBeInstanceOf(RepairActivationConflict);
   k.reportFailure(new RepairActivationConflict());
-  await expect(received).rejects.toThrow();
+  await expect(received).rejects.toThrow("recovery_channel");
   expect(kit.reoffer).toHaveBeenCalledTimes(MAX_REOFFERS);
   expect(kit.handoff).not.toHaveBeenCalled();
   expect(browser.publishRepair).not.toHaveBeenCalled();
@@ -134,7 +134,7 @@ test("an activation failure other than the version conflict is not retried", asy
     code: "enrollment_closed",
   });
   n.reportFailure(new Error("x"));
-  await expect(sent).rejects.toThrow();
+  await expect(sent).rejects.toThrow("recovery_channel");
   expect(browser.restartRepair).not.toHaveBeenCalled();
   expect(kit.reoffer).not.toHaveBeenCalled();
 });
