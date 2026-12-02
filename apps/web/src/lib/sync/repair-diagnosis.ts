@@ -175,10 +175,14 @@ function checkRange(
   }
 }
 
-/** サーバが申告する現在の規則が、このリリースの規則と一致することを確かめる。 */
-export async function checkServerRules(api: ApiClient): Promise<void> {
+/**
+ * サーバが申告する現在の規則が、このリリースの規則と一致することを確かめる。同じ応答のサーバの時刻（秒）を返す
+ * （推定の時刻ではなく、サーバが応答に書いた値）。
+ */
+export async function checkServerRules(api: ApiClient): Promise<number> {
   const info = await api.server();
   if (info.rules_id !== currentSyncRules().rules_id) throw new RepairUnavailable("server_rules");
+  return info.server_time;
 }
 
 /**

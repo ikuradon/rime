@@ -119,13 +119,18 @@ async function settle() {
 }
 
 test("(1) a held round is cancellable after its fixed deadline with the L129 texts, bound to the shown round", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
   const { kit, typed } = fakeKit({ begin: () => Promise.resolve(other(heldFound)) });
-  render(Repair, { kit: typed, since: performance.now() - REPAIR_OVERDUE_MS });
+  render(Repair, { kit: typed });
   await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await settle();
   // 保留の回は、確定を確かめられない（残り時間でなく L129 の文）。
-  expect(await screen.findByText(repairInProgress(2))).toBeTruthy();
+  expect(screen.getByText(repairInProgress(2))).toBeTruthy();
   expect(screen.queryByText(repairOccupied(2))).toBeNull();
+  vi.advanceTimersByTime(REPAIR_OVERDUE_MS + 1000);
+  await settle();
   expect(screen.getByText(REPAIR_OVERDUE)).toBeTruthy();
+  vi.useRealTimers();
   const cancel = screen.getByRole<HTMLButtonElement>("button", { name: "この復旧を中止する" });
   expect(cancel.disabled).toBe(false);
   await fireEvent.click(cancel);
@@ -162,7 +167,7 @@ test("(1) a refused cancellation says so without guessing, and an unverified kit
     cancel: () => (refuse ? Promise.reject(new ApiFailure("forbidden")) : Promise.resolve()),
     canRestart: false,
   });
-  render(Repair, { kit: typed, since: performance.now() });
+  render(Repair, { kit: typed });
   await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
   await screen.findByText(repairInProgress(2));
   // この端末が観測してから 30 分に満たない。
@@ -312,7 +317,8 @@ test("(1) review: the count-only screen never cancels a normal round started aft
   expect(kit.cancel).not.toHaveBeenCalled();
 });
 
-test("(1) review: a shown held round replaced before the confirmation is not cancelled", async () => {
+test("(1)(3) a shown held round replaced before the confirmation is not cancelled, and its 30 minutes start again", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
   const normal = { ...roundUntil(NOW + 1800), repair_id: "0e".repeat(32), generation: 3 };
   const replaced = { round: { ...held, repair_id: "0f".repeat(32), generation: 4 } };
   const answers: RepairFound[] = [
@@ -333,18 +339,23 @@ test("(1) review: a shown held round replaced before the confirmation is not can
     onrestart: vi.fn(),
   });
   await fireEvent.click(screen.getByRole("button", { name: "中止できる回を確かめる" }));
-  await screen.findByText(/第 2 世代/u);
-  // 確認の直前の照会で別の保留の回に変わった。送らずに新しい回を示し、改めて確認を待つ。
+  await settle();
+  expect(screen.getByText(/第 2 世代/u)).toBeTruthy();
+  // 確認の直前の照会で別の保留の回に変わった。送らずに新しい回を示す。
   await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
-  expect(await screen.findByText(/第 4 世代/u)).toBeTruthy();
+  await settle();
+  expect(screen.getByText(/第 4 世代/u)).toBeTruthy();
   expect(kit.cancel).not.toHaveBeenCalled();
+  // 前の回の 30 分は持ち越さない。新しく確認した回を起点に、改めて 30 分を待つ。
+  expect(screen.queryByText(REPAIR_OVERDUE)).toBeNull();
+  expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
+  vi.advanceTimersByTime(REPAIR_OVERDUE_MS + 1000);
+  await settle();
+  expect(screen.getByText(REPAIR_OVERDUE)).toBeTruthy();
   // 改めて確認すると、その回（第 4 世代）に結んで中止する。
-  const cancel = screen.getByRole<HTMLButtonElement>("button", { name: "この復旧を中止する" });
-  await vi.waitFor(() => {
-    expect(cancel.disabled).toBe(false);
-  });
-  await fireEvent.click(cancel);
-  expect(await screen.findByText(REPAIR_CANCELLED)).toBeTruthy();
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  await settle();
+  expect(screen.getByText(REPAIR_CANCELLED)).toBeTruthy();
   expect(kit.cancel).toHaveBeenCalledExactlyOnceWith(replaced.round);
   expect(onrecheck).not.toHaveBeenCalled();
 });

@@ -42,8 +42,13 @@
   let repairNotice = $state<string[]>([]);
   /** 一覧の件数だけを照合でき、ログの読取りが 503（L129 の行）。 */
   let pending = $state.raw<{ count: number }>();
-  /** 上の状態か照会した回の確定を確認できない状態を、このページが初めて観測した時刻（端末の時計）。 */
+  /**
+   * 上の状態を、このページが初めて観測した時刻（端末の時計）。照合し直しても同じ状態（503 と件数）が続く間だけ保ち、
+   * 別の結果になったら捨てる（前の未確認の時刻を、通常の回や別の回へ持ち越さない）。
+   */
   let unconfirmedSince = $state<number>();
+  /** 直前の照合までに観測していた上の時刻（照合し直しの間だけ）。 */
+  let previousSince: number | undefined;
   /** 上の状態で、中止の導線と再確認のために保つキットのファイル（ページを閉じると消える）。 */
   let pendingFile: Uint8Array | undefined;
   let logBasis = $state("");
@@ -104,6 +109,8 @@
 
   /** `read` が null なら、ファイルの大きさが範囲の外。 */
   async function checkKit(read: () => Promise<Uint8Array | null>) {
+    previousSince = unconfirmedSince;
+    unconfirmedSince = undefined;
     kit?.free();
     kit = undefined;
     repair?.free();
@@ -169,7 +176,7 @@
       // 一覧で照合できた回と件数だけを示す。
       const count = await repairTargetCount(await loadKitWasm(), webOrigin, bytes).catch(() => {});
       if (count === undefined) return false;
-      unconfirmedSince ??= performance.now();
+      unconfirmedSince = previousSince ?? performance.now();
       pendingFile?.fill(0);
       pendingFile = bytes.slice();
       pending = { count };
@@ -423,7 +430,7 @@
       復旧を開始
     </button>
     {#if repair}
-      <Repair kit={repair} since={unconfirmedSince} />
+      <Repair kit={repair} />
     {:else if pending && unconfirmedSince !== undefined}
       <RepairPending
         count={pending.count}

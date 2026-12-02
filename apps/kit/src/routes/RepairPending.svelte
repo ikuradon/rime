@@ -52,7 +52,16 @@
   let timer: ReturnType<typeof setInterval> | undefined;
   let disposed = false;
 
-  const overdue = $derived(clock - since >= REPAIR_OVERDUE_MS);
+  /** 示した保留の回が別の回に変わった時刻。新しく確認した回を起点に 30 分を測り直す。 */
+  let restarted = $state<number>();
+  const overdue = $derived(clock - (restarted ?? since) >= REPAIR_OVERDUE_MS);
+
+  /** 照会で確かめた保留の回を示す。前に示した回と違えば、その時刻から 30 分を測り直す。 */
+  function show(current: RepairFound) {
+    if (found !== undefined && !sameRepairRound(found.round, current.round))
+      restarted = performance.now();
+    found = current;
+  }
 
   onMount(() => {
     timer = setInterval(() => {
@@ -100,7 +109,7 @@
         onrecheck();
         return;
       }
-      found = current;
+      show(current);
     });
   }
 
@@ -117,8 +126,8 @@
         return;
       }
       if (!sameRepairRound(current.round, shown.round)) {
-        // 別の回に変わった。送らずに新しい回を示し、改めて確認を待つ。
-        found = current;
+        // 別の回に変わった。送らずに新しい回を示し、その回を起点に改めて 30 分を待つ。
+        show(current);
         return;
       }
       await opened.cancel(shown.round);

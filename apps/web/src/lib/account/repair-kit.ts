@@ -88,16 +88,14 @@ export interface RepairFound {
   /** このキットが、照会した回の範囲（S と D）の外にある。 */
   outside: boolean;
   /**
-   * 照会の応答の時点で、回が固定の期限を過ぎてもサーバに示されている。サーバは通常の回を期限で閉じてから照会に
-   * 答え（`expire_log_repair`）、公開 intent が残る間の照会には段階 U の保留（`held`）のときだけ答える
-   * （L129-2 の `held_repair_control`）。そのため、期限の後に回が返ったことは段階 U の保留の根拠になる。
-   * 期限の前は、通常の占有か保留かを応答から区別できないので false。
+   * 照会を送る前に同じサーバから受け取った時刻（`GET /v1/server` の `server_time`）が回の固定の期限に達しており、
+   * その後の照会がその回を返した。サーバは通常の回を期限で閉じてから照会に答え（`expire_log_repair`）、公開 intent
+   * が残る間の照会には段階 U の保留（`held`）のときだけ答える（L129-2 の `held_repair_control`）。そのため、この二つが
+   * そろうことは段階 U の保留の根拠になる。端末の推定の時刻（`ApiClient.now`）は使わない。根拠がそろわなければ
+   * false（期限の前の保留は区別できず、通常の占有として扱う）。
    */
   held: boolean;
 }
-
-/** サーバの時刻の見積りの誤差に対する余裕（秒）。期限の直後は保留と判断しない。 */
-const HELD_MARGIN = 5;
 
 /** 同じ回（ID と世代）か。 */
 export function sameRepairRound(a: LogRepairRound, b: LogRepairRound): boolean {
@@ -258,7 +256,7 @@ export class RepairKit {
 
   /** 開始の入口で現行の規則に揃え、回を始める（または占有中の回を照会する）。 */
   async begin(replace?: LogRepairRound): Promise<RepairBegin> {
-    await checkServerRules(this.client);
+    const serverTime = await checkServerRules(this.client);
     const { previous, failed, head } = this.diagnosis;
     const control = new RepairControl(this.client);
     const begun = await control.begin(
@@ -267,7 +265,7 @@ export class RepairKit {
       (replace?.generation ?? 0) + 1,
       replace,
     );
-    if (begun.kit !== this.key) return { kind: "other", ...this.found(begun) };
+    if (begun.kit !== this.key) return { kind: "other", ...this.found(begun, serverTime) };
     if (!sameRound(this.begun?.round, begun.round)) {
       // 回が変われば、前の回の失効・N・期限の照合を使わない。
       this.revoked = undefined;
@@ -301,7 +299,7 @@ export class RepairKit {
    * 保留中（L129-2）も、適格なキットはこの照会で回を知り、中止の本文に署名できる。
    */
   async discover(): Promise<RepairFound> {
-    await checkServerRules(this.client);
+    const serverTime = await checkServerRules(this.client);
     const { previous, failed, head } = this.diagnosis;
     const begun = await new RepairControl(this.client).discover(this.accountId, {
       rules_id: currentSyncRules().rules_id,
@@ -309,14 +307,15 @@ export class RepairKit {
       failed,
       head,
     });
-    return this.found(begun);
+    return this.found(begun, serverTime);
   }
 
-  private found(begun: Begun): RepairFound {
+  /** `serverTime` は、この照会を送る前に同じサーバから受け取った時刻（`RepairFound.held`）。 */
+  private found(begun: Begun, serverTime: number): RepairFound {
     const range = this.range(begun);
     try {
       const outside = !range.authors.includes(this.key) && !range.descendants.includes(this.key);
-      const held = begun.round.expires_at + HELD_MARGIN <= this.client.now();
+      const held = serverTime >= begun.round.expires_at;
       return { round: begun.round, targetCount: begun.repair_target_count, outside, held };
     } finally {
       range.free();

@@ -43,11 +43,7 @@
   } from "../../../web/src/lib/ui/repair-text.ts";
   import { RepairUnavailable } from "../../../web/src/lib/sync/repair-diagnosis.ts";
 
-  /**
-   * `since` は、このページが L129 の確定を確認できない状態（一覧に件数があり、ログの読取りが 503）を初めて
-   * 観測した時刻（performance.now()）。無ければ、照会で段階 U の保留を初めて観測した時刻から測る。
-   */
-  let { kit, since }: { kit: RepairKit; since?: number | undefined } = $props();
+  let { kit }: { kit: RepairKit } = $props();
 
   type LogRepairRound = RepairBegin["round"];
   type DeviceList = Awaited<ReturnType<RepairKit["list"]>>;
@@ -83,7 +79,10 @@
    * `RepairFound.held`）。端末の時計だけでは切り替えない。
    */
   let held = $state(false);
-  /** L129 の確定を確認できない状態を、この端末が初めて観測した時刻（端末自身の時計）。 */
+  /**
+   * 表示している回が段階 U の保留にあると、この端末が初めて観測した時刻（端末自身の時計）。回が変わったら捨て、
+   * 新しく確認した回を起点にする。
+   */
   let observed = $state<number>();
   /** 期限に達した通常の回を、同じ回の照会で確かめ直している（一度だけ）。 */
   let rechecking = false;
@@ -181,12 +180,12 @@
       status = "現行の規則で範囲を確かめ、復旧の回を始めています。";
       try {
         const begun = await kit.begin(replace);
-        round = begun.round;
-        targetCount = begun.targetCount;
         if (begun.kind === "other") {
           showOther(begun);
           return;
         }
+        round = begun.round;
+        targetCount = begun.targetCount;
         expired = begun.expiredKits;
         storedRevoke = begun.storedRevoke;
         unknownRevoke = false;
@@ -225,10 +224,13 @@
 
   /** 照会した別のキットの回を表示する。保留を初めて観測した時刻から 30 分を測る。 */
   function showOther(found: { round: LogRepairRound; targetCount: number; held: boolean }) {
+    if (phase !== "other" || round === undefined || !sameRepairRound(round, found.round))
+      observed = undefined;
     round = found.round;
     targetCount = found.targetCount;
     held = found.held;
-    if (held) observed ??= since ?? performance.now();
+    if (held) observed ??= performance.now();
+    else observed = undefined;
     refused = false;
     phase = "other";
   }
