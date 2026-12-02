@@ -402,3 +402,66 @@ test("(2) a round the flow cancelled at the reshare limit leads to a new round, 
     expect(kit.begin).toHaveBeenCalledTimes(2);
   });
 });
+
+/** 開始したキットの開いたままの画面（失効の後）。表示している回は `round`。 */
+async function revokedTab(round: LogRepairRound, options: Parameters<typeof fakeKit>[0] = {}) {
+  const made = fakeKit({
+    begin: () =>
+      Promise.resolve({ kind: "own", round, targetCount: 1, expiredKits: [], storedRevoke: true }),
+    ...options,
+  });
+  render(Repair, { kit: made.typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "前の失効の要求を照合する" }));
+  await screen.findByText(REPAIR_REVOKED);
+  return made;
+}
+
+test("(t382) the initiating kit's open tab confirms its round is held before cancelling, then shows the L129 receipt", async () => {
+  const { kit } = await revokedTab(held);
+  await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+  expect(await screen.findByText(REPAIR_CANCELLED)).toBeTruthy();
+  expect(screen.getByText(REPAIR_CANCELLED_RESTART)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
+  // 送る前に照会し（server_time とその後の照会）、示した回そのものを中止する。
+  expect(kit.discover).toHaveBeenCalledOnce();
+  expect(kit.discover.mock.invocationCallOrder[0]).toBeLessThan(
+    kit.cancel.mock.invocationCallOrder[0] ?? 0,
+  );
+  expect(kit.cancel).toHaveBeenCalledWith(held);
+  expect(kit.canRestart).toHaveBeenCalledWith(true);
+});
+
+test("(t382) the initiating kit's open tab cancels an ordinary round as before", async () => {
+  const round = roundUntil(NOW + 1800);
+  const { kit } = await revokedTab(round, {
+    discover: () => Promise.resolve({ round, targetCount: 1, outside: true, held: false }),
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+  expect(await screen.findByText(REPAIR_ENDED)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
+  expect(kit.cancel).toHaveBeenCalledWith(round);
+  expect(kit.canRestart).not.toHaveBeenCalled();
+});
+
+test("(t382) without evidence of the hold the open tab's cancellation stays ordinary", async () => {
+  const { kit } = await revokedTab(held, {
+    // 照会に答えがない（根拠がそろわない）。保留と断定しない。
+    discover: () => Promise.reject(new ApiFailure("unavailable")),
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+  expect(await screen.findByText(REPAIR_ENDED)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
+  expect(kit.cancel).toHaveBeenCalledWith(held);
+});
+
+test("(t382) a refused cancellation of the initiating kit's held round says so without guessing", async () => {
+  const { kit } = await revokedTab(held, {
+    cancel: () => Promise.reject(new ApiFailure("forbidden")),
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+  expect(await screen.findByText(REPAIR_CANCEL_REFUSED)).toBeTruthy();
+  expect(screen.getByText(repairInProgress(2))).toBeTruthy();
+  expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
+  expect(kit.canRestart).not.toHaveBeenCalled();
+});

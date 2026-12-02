@@ -5,6 +5,8 @@
 // 対象の同意の画面でなく L129 の保留の表示（端末自身が測る 30 分を含む）と中止の導線に進む。K の中止の応答では
 // 専用の受付の文と、資格を照合した再開の案内を出す（docs/i6-log-repair.md「中止あり（L129-2）」と L73 の表）。
 // 保留でない通常の回を開き直した開始者 K は、今までどおり対象の確認と同意の画面に進む。
+// 開いたままの開始者 K のタブ（失効の後の画面）で保留中に中止しても、送る前に同じ根拠で保留を確かめ、受付の文と
+// 再開の案内に進む。
 import { expect } from "@playwright/test";
 import { stage, test } from "../e2e-i6/flow.mjs";
 import {
@@ -96,6 +98,48 @@ test("the initiating kit reopened during its held round shows the L129 hold and 
     await stage("the initiating kit begins an ordinary round of a new generation", async () => {
       await button(reopened, "このキットで復旧を始める").click();
       await status(reopened, CONFIRM_TARGETS);
+      expect(fixture.openGeneration()).toBe(2);
+    });
+  } finally {
+    close();
+  }
+});
+
+test("the initiating kit's open tab confirms its held round before cancelling and shows the L129 receipt", async ({
+  world,
+}) => {
+  const { first, db, fixture, close } = await incident(world);
+  try {
+    const used = await beginAndRevoke(world, first);
+    const browser = await interruptPublication(used, fixture);
+    await holdPastDeadline(fixture);
+
+    await stage(
+      "the open tab of the initiating kit cancels during the hold and sees the L129 receipt",
+      async () => {
+        // キットは N の公開の結果を待っている（中止は押せない）。利用者が N の窓を閉じると、キットのタブは失効の後の
+        // 画面に戻る（開き直さない）。
+        await expect(button(used, "中止する")).toBeDisabled();
+        await browser.close();
+        await status(used, "一覧の失効を確認しました。");
+        await expect(button(used, "中止する")).toBeEnabled();
+        await button(used, "中止する").click();
+        await status(used, CANCELLED);
+        await expect(used.getByText(RESTART)).toBeVisible();
+        await expect(used.getByText("この回は終了しました。")).toHaveCount(0);
+        await expect.poll(() => fixture.cancelled()).toBe(true);
+        expect(
+          db
+            .devices()
+            .filter(({ name }) => name === "Recovered browser")
+            .map(({ state }) => state),
+        ).toEqual(["revoked"]);
+      },
+    );
+
+    await stage("the open tab begins an ordinary round of a new generation", async () => {
+      await button(used, "このキットで復旧を始める").click();
+      await status(used, CONFIRM_TARGETS);
       expect(fixture.openGeneration()).toBe(2);
     });
   } finally {

@@ -97,8 +97,9 @@ export async function beginAndRevoke(world, file) {
   return used;
 }
 
-/** N を開き、主 DB の取引の前で公開を中断する（段階 U）。 */
+/** N を開き、主 DB の取引の前で公開を中断する（段階 U）。N の窓を返す。 */
 export async function interruptPublication(used, fixture) {
+  let opened;
   await stage("N's publication is interrupted before the main commit (stage U)", async () => {
     fixture.interruptPublication();
     const [popup] = await Promise.all([
@@ -107,7 +108,9 @@ export async function interruptPublication(used, fixture) {
     ]);
     await status(popup, "復旧の最後の確定を、まだ確認できていません。");
     expect(fixture.pending()).toBe(true);
+    opened = popup;
   });
+  return opened;
 }
 
 /** 構造的な失敗の再試行で保留にし、回の固定の期限を過ぎても保留が続く状態にする（L129）。 */

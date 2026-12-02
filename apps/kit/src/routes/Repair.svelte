@@ -9,6 +9,7 @@
     pendingKitRevocation,
     sameRepairRound,
     type RepairBegin,
+    type RepairFound,
     type RepairKit,
     type RepairTarget,
   } from "../../../web/src/lib/account/repair-kit.ts";
@@ -262,14 +263,30 @@
       cancelHeld(target);
       return;
     }
+    const own = phase !== "other";
     void run(async () => {
       status = "この復旧を中止しています。";
       refused = false;
+      let heldOwn: RepairFound | undefined;
       try {
-        // 送る本文は表示した回そのもの（サーバは占有中の回と一致しなければ拒否する）。
-        await kit.cancel(target);
+        // 開始したキットの開いたままの画面（失効の後など）。送る前に照会し、同じ回が段階 U の保留にあると確かめた
+        // 場合だけ、保留中の中止（L129-2）として受付の文に進む。保留でない回の中止は今までどおり。
+        if (own) heldOwn = await ownHeld(target);
+        // 送る本文は表示した回そのもの（サーバは占有中の回と一致しなければ拒否する）。保留と確かめた場合は、
+        // 表示した回（ID と世代）として照会が返した本文を送る（保留中の中止の `cancelHeld` と同じ）。
+        await kit.cancel(heldOwn?.round ?? target);
+        if (heldOwn !== undefined) {
+          await cancelled(heldOwn.outside);
+          return;
+        }
         phase = "ended";
       } catch (cause) {
+        // 保留中の中止が拒否された（通信の途絶でない）。保留の表示に移り、理由を推測せずに拒否の文を出す。
+        if (heldOwn !== undefined && cause instanceof ApiFailure && cause.code !== "network") {
+          showOther(heldOwn);
+          refused = true;
+          return;
+        }
         // サーバが拒否した（通信の途絶でない）中止は、理由を推測せずに拒否の文だけを出す。
         if (phase === "other" && cause instanceof ApiFailure && cause.code !== "network") {
           refused = true;
@@ -280,6 +297,19 @@
         status = "";
       }
     });
+  }
+
+  /**
+   * 自分の回の画面からの中止の前に、#167 と同じ根拠（照会の前の server_time とその後の照会）で、表示した回（ID と
+   * 世代）が段階 U の保留にあるかを確かめる。保留と確かめられなければ（別の回、保留でない回、照会の失敗）undefined。
+   */
+  async function ownHeld(shown: LogRepairRound): Promise<RepairFound | undefined> {
+    try {
+      const found = await kit.discover();
+      return sameRepairRound(found.round, shown) && found.held ? found : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
