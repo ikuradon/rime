@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/sv
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 import { fakeCamera } from "../../lib/camera/fake-camera.ts";
+import { SyncRulesMismatch } from "../../lib/api/error.ts";
 
 const mocks = vi.hoisted(() => ({
   connectOutbound: vi.fn<(uri: string, permissions: Permissions) => Promise<{ kind: string }>>(),
@@ -94,6 +95,25 @@ test.each([
   await screen.findByText(/接続の結果を確認中/u);
   expect(mocks.sharedOutbound.connect).toHaveBeenCalledTimes(1);
   expect(mocks.connectOutbound).not.toHaveBeenCalled();
+});
+
+test("an enabled v2 connection with confirmed different rules asks the user to update", async () => {
+  protocol.value = 2;
+  protocol.outbound = true;
+  mocks.sharedOutbound.check.mockResolvedValue({ kind: "missing" });
+  mocks.sharedOutbound.connect.mockRejectedValueOnce(new SyncRulesMismatch());
+  render(Page);
+  await openByPaste(uriFor("e"));
+  const approve = await screen.findByRole<HTMLButtonElement>("button", {
+    name: /^つなぐ（最小）/u,
+  });
+  await waitFor(() => {
+    expect(approve.disabled).toBe(false);
+  });
+  await fireEvent.click(approve);
+  expect((await screen.findByRole("alert")).textContent).toBe(
+    "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+  );
 });
 
 test("an expired attempt needs an authenticated current state and another approval", async () => {

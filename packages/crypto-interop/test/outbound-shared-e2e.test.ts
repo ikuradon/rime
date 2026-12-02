@@ -16,6 +16,7 @@ import { assert, expect, test, vi } from "vite-plus/test";
 import { devices, revokeDevice } from "../../../apps/web/src/lib/account/index.ts";
 import { requestUrl } from "../../../apps/web/src/lib/account/integration-support.ts";
 import { opId } from "../../../apps/web/src/lib/api/index.ts";
+import { isRecord, SyncRulesMismatch } from "../../../apps/web/src/lib/api/error.ts";
 import { Signer } from "../../../apps/web/src/lib/signer/index.ts";
 import { isApiError, Jobs } from "../../../apps/web/src/lib/signer/jobs.ts";
 import {
@@ -25,6 +26,7 @@ import {
   observeCurrentPairing,
   outboundResults,
   saveOutboundResult,
+  WorkerDiagnostics,
 } from "../../../apps/web/src/lib/storage/index.ts";
 import {
   append,
@@ -70,6 +72,9 @@ type Fault =
   | "no_complete_reply"
   | "no_complete_send"
   | "no_log_reply"
+  | "rules_mismatch"
+  | "reconcile_rules_mismatch"
+  | "sync_conflict"
   | "release_before"
   | "release_after"
   | "open_before"
@@ -134,6 +139,7 @@ async function scenario(
   const trusted = getCACertificates("default");
   setDefaultCACertificates([...trusted, fixture.ca]);
   vi.stubGlobal("navigator", { locks: new SharedLocks() });
+  vi.stubGlobal("RIME_NOTIFICATION_PROBE", false);
   const opened: Device[] = [];
   try {
     const b = await owner(fixture.server, 0);
@@ -170,6 +176,7 @@ async function source(fixture: Fixture, a: Device, accountId: string, initialFau
   let putComplete = 0;
   let authorizations = 0;
   let lostAppends = 0;
+  let rulesLookups = 0;
   const enteredRelay = Promise.withResolvers<void>();
   const finishRelay = Promise.withResolvers<void>();
   let holdRelay = false;
@@ -183,6 +190,24 @@ async function source(fixture: Fixture, a: Device, accountId: string, initialFau
   const fetcher: typeof fetch = async (input, init) => {
     const path = new URL(requestUrl(input)).pathname;
     const body = jsonBody(init);
+    if (
+      fault === "rules_mismatch" ||
+      fault === "sync_conflict" ||
+      (fault === "reconcile_rules_mismatch" && putComplete > 0)
+    ) {
+      if (path === "/v1/sync/records" && init?.method === "POST")
+        return Response.json({ error: { code: "conflict" } }, { status: 409 });
+      if (path === "/v1/server") {
+        rulesLookups += 1;
+        const reply = await fetch(input, init);
+        if (fault === "sync_conflict") return reply;
+        const info: unknown = await reply.json();
+        assert(isRecord(info));
+        const nextRules = "ab".repeat(32);
+        assert(info["rules_id"] !== nextRules);
+        return Response.json({ ...info, rules_id: nextRules });
+      }
+    }
     if (fault === "no_log_reply" && path === "/v1/sync/records" && init?.method === "POST") {
       const reply = await fetch(input, init);
       // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- real append response
@@ -248,7 +273,8 @@ async function source(fixture: Fixture, a: Device, accountId: string, initialFau
   const { signer_key: signerKey, user_key: userKey } = await devices(api);
   const log = a.reopen(fetcher);
   // A stops after it learns the server result, before it can append confirm or cancel.
-  vi.spyOn(log, "reconcileOutbound").mockResolvedValue();
+  if (initialFault !== "reconcile_rules_mismatch")
+    vi.spyOn(log, "reconcileOutbound").mockResolvedValue();
   const signer = new Signer({
     api,
     accountId,
@@ -285,6 +311,7 @@ async function source(fixture: Fixture, a: Device, accountId: string, initialFau
       }).sharedOutbound,
     attempts: () => putComplete,
     lostAppends: () => lostAppends,
+    rulesLookups: () => rulesLookups,
     job: () => {
       assert(lease !== undefined, "expected one server reservation");
       return lease;
@@ -408,6 +435,51 @@ test.skipIf(!e2eEnabled).each(["active", "revoked", "journal", "network"] as con
         pool.destroy();
         if (extra !== undefined) dispose(extra);
       }
+    }),
+);
+
+test.skipIf(!e2eEnabled).each(["rules_mismatch", "sync_conflict"] as const)(
+  "shared outbound distinguishes %s while settling the reservation",
+  (fault) =>
+    scenario(async (fixture, a, b, accountId) => {
+      const signer = await source(fixture, a, accountId, fault);
+      const head = (await current(b.log)).head;
+      const result = await signer.journal
+        .connect(signer.uri, "minimal")
+        .catch((cause: unknown) => cause);
+      const job = signer.job();
+      expect(signer.rulesLookups()).toBeGreaterThanOrEqual(1);
+      expect(signer.trace).toEqual([]);
+      expect((await current(b.log)).head).toEqual(head);
+      expect((await signer.reopen().check(signer.client, true)).kind).toBe("released");
+      expect(await outboundResults(a.db, signer.ref, signer.signerKey)).toMatchObject([
+        { phase: "closed", jobId: job.job_id },
+      ]);
+      if (fault === "rules_mismatch") expect(result).toBeInstanceOf(SyncRulesMismatch);
+      else expect(result).toEqual({ kind: "released" });
+      const events = await new WorkerDiagnostics(a.db).read();
+      expect(events.filter(({ event }) => event === "rules-mismatch")).toHaveLength(
+        fault === "rules_mismatch" ? 1 : 0,
+      );
+    }),
+);
+
+test.skipIf(!e2eEnabled)(
+  "shared outbound reports different rules during terminal reconciliation",
+  () =>
+    scenario(async (fixture, a, b, accountId) => {
+      const signer = await source(fixture, a, accountId, "reconcile_rules_mismatch");
+      const result = await signer.journal
+        .connect(signer.uri, "minimal")
+        .catch((cause: unknown) => cause);
+      const job = signer.job();
+      expect(signer.rulesLookups()).toBe(1);
+      expect(signer.trace).toEqual(["authorize", "prepare_relays", "authorize", "complete"]);
+      expect((await signer.reopen().check(signer.client, true)).kind).toBe("completed");
+      expect((await current(b.log)).pending.has(job.job_id)).toBe(true);
+      expect(result).toBeInstanceOf(SyncRulesMismatch);
+      const events = await new WorkerDiagnostics(a.db).read();
+      expect(events.filter(({ event }) => event === "rules-mismatch")).toHaveLength(1);
     }),
 );
 
