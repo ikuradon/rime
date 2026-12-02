@@ -86,15 +86,22 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       .getByRole("alert")
       .filter({ hasText: "アプリの許可を確認できなかったため" });
     await stage("the paired browser outside T stops at X", async () => {
+      // 読取りは読み込みの後に非同期で進むので、読み込みごとに表示を待つ。
       await expect
         .poll(
           async () => {
             await paired.page.goto(webOrigin);
-            return stopped.count();
+            return stopped
+              .first()
+              .waitFor({ timeout: 10_000 })
+              .then(
+                () => true,
+                () => false,
+              );
           },
-          { timeout: 60_000, intervals: [2_000] },
+          { timeout: 90_000, intervals: [1_000] },
         )
-        .toBeGreaterThan(0);
+        .toBe(true);
       await shoot(paired.page, "paired-stopped", pictures);
     });
 
@@ -285,17 +292,14 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
     await stage(
       "R-c2: the paired browser verifies X..H itself, saves H+1 and resumes",
       async () => {
-        await expect
-          .poll(
-            async () => {
-              await paired.page.goto(`${webOrigin}/devices`);
-              await expect(paired.page.getByText("Recovered browser").first()).toBeVisible();
-              return stopped.count();
-            },
-            { timeout: 60_000, intervals: [2_000] },
-          )
-          .toBe(0);
+        // X で止まった表示のまま（読み込み直さない）のページで確認し直し、表示が消えること（読み直して H+1 を
+        // 保存した）を待つ。周期の確認が先に消していれば、押さずに同じ結果を確かめる。
+        const retry = button(paired.page, "もう一度確認する");
+        if ((await retry.count()) > 0) await retry.first().click();
+        await expect(stopped).toHaveCount(0, { timeout: 60_000 });
         await expect(paired.page.getByText("登録し直してください")).toHaveCount(0);
+        await paired.page.goto(`${webOrigin}/devices`);
+        await expect(paired.page.getByText("Recovered browser").first()).toBeVisible();
         await shoot(paired.page, "paired-resumed", pictures);
       },
     );

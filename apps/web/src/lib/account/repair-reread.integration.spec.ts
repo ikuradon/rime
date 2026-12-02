@@ -381,6 +381,55 @@ afterAll(async () => {
 });
 
 test.skipIf(!available)(
+  "R-c2 2 and 3: the remaining kit crosses H+1 and a 4.7 browser receives the H+1 anchor",
+  async () => {
+    const { server, wasm, kits, published, x } = required();
+    // キット自身は作成時のアンカーから読み直し、X で観測を作って H+1 を越える。
+    const kitDb = freshDb();
+    const kit = await RecoveryKit.open(
+      wasm,
+      kitDb,
+      server.publicOrigin,
+      kits.remaining,
+      server.forward,
+      undefined,
+      2,
+    );
+    opened.push(kit);
+    const web = freshDb();
+    const recovered = await RecoveryBrowser.open(
+      wasm,
+      web,
+      server.publicOrigin,
+      true,
+      server.forward,
+      undefined,
+      2,
+    );
+    opened.push(recovered);
+    const id = recovered.recipient().deviceKey;
+    await kit.offer(recovered.recipient());
+    await recovered.activate();
+    // 新しいブラウザが受け取ったアンカーは過去の H+1（capsule の head 以下）。過去の X は診断しない。
+    const identity = await loadPairingIdentity(web, server.publicOrigin, id);
+    if (!identity) throw new Error("no identity");
+    expect(headOfAnchor(wasm, identity.anchor)).toEqual(published);
+    expect(identity.anchor.length).toBeGreaterThan(0);
+    const capsule = await kit.handoff();
+    expect(capsule.head.seq).toBeGreaterThanOrEqual(published.seq);
+    // 厳密な head の照合を通って受領する。
+    await recovered.stage(capsule);
+    await kit.retire(capsule.head);
+    expect(await recovered.complete()).toBe(true);
+    await recovered.release();
+    const list = await devices(v2(server, required().second.key));
+    expect(list.devices.find((device) => device.device_key === id)?.state).toBe("active");
+    expect(x.seq).toBeLessThan(published.seq);
+  },
+  180_000,
+);
+
+test.skipIf(!available)(
   "R-c2 8: an observation needs the same X twice, public conformance and the own epoch key",
   async () => {
     const { previous, x, wasm } = required();
@@ -652,55 +701,6 @@ test.skipIf(!available)(
     expect(after.snapshot.clients.get(client)?.connected).toBe(true);
   },
   120_000,
-);
-
-test.skipIf(!available)(
-  "R-c2 2 and 3: the remaining kit crosses H+1 and a 4.7 browser receives the H+1 anchor",
-  async () => {
-    const { server, wasm, kits, published, x } = required();
-    // キット自身は作成時のアンカーから読み直し、X で観測を作って H+1 を越える。
-    const kitDb = freshDb();
-    const kit = await RecoveryKit.open(
-      wasm,
-      kitDb,
-      server.publicOrigin,
-      kits.remaining,
-      server.forward,
-      undefined,
-      2,
-    );
-    opened.push(kit);
-    const web = freshDb();
-    const recovered = await RecoveryBrowser.open(
-      wasm,
-      web,
-      server.publicOrigin,
-      true,
-      server.forward,
-      undefined,
-      2,
-    );
-    opened.push(recovered);
-    const id = recovered.recipient().deviceKey;
-    await kit.offer(recovered.recipient());
-    await recovered.activate();
-    // 新しいブラウザが受け取ったアンカーは過去の H+1（capsule の head 以下）。過去の X は診断しない。
-    const identity = await loadPairingIdentity(web, server.publicOrigin, id);
-    if (!identity) throw new Error("no identity");
-    expect(headOfAnchor(wasm, identity.anchor)).toEqual(published);
-    expect(identity.anchor.length).toBeGreaterThan(0);
-    const capsule = await kit.handoff();
-    expect(capsule.head.seq).toBeGreaterThanOrEqual(published.seq);
-    // 厳密な head の照合を通って受領する。
-    await recovered.stage(capsule);
-    await kit.retire(capsule.head);
-    expect(await recovered.complete()).toBe(true);
-    await recovered.release();
-    const list = await devices(v2(server, required().second.key));
-    expect(list.devices.find((device) => device.device_key === id)?.state).toBe("active");
-    expect(x.seq).toBeLessThan(published.seq);
-  },
-  180_000,
 );
 
 test.skipIf(!available)(
