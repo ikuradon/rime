@@ -128,27 +128,32 @@ for (const width of [390, 320]) {
 
         const digits = groups.locator("span");
         await expect(digits).toHaveText(["0", "1", "2", "3", "4", "5", "6", "7"]);
-        const layout = await digits.evaluateAll((slots) =>
-          slots.map((slot) => {
+        const layout = await digits.evaluateAll((slots) => {
+          const context = document.createElement("canvas").getContext("2d");
+          if (!context) throw new Error("A canvas context is required to measure digit ink");
+          return slots.map((slot) => {
             const range = document.createRange();
             range.selectNodeContents(slot);
             const text = range.getBoundingClientRect();
             const cell = slot.getBoundingClientRect();
             const style = getComputedStyle(slot);
+            // A Range's height includes font ascent and descent beyond the digit's ink.
+            context.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+            const ink = context.measureText(slot.textContent ?? "");
             return {
               fontSize: Number(style.fontSize.replace("px", "")),
               fontWeight: style.fontWeight,
-              fits:
-                text.width > 0 &&
-                text.left >= cell.left &&
-                text.right <= cell.right &&
-                text.top >= cell.top &&
-                text.bottom <= cell.bottom,
+              fitsHorizontally:
+                text.width > 0 && text.left >= cell.left && text.right <= cell.right,
+              inkHeight: ink.actualBoundingBoxAscent + ink.actualBoundingBoxDescent,
+              cellHeight: cell.height,
             };
-          }),
-        );
+          });
+        });
         for (const digit of layout) {
-          expect(digit.fits).toBe(true);
+          expect(digit.fitsHorizontally).toBe(true);
+          expect(digit.inkHeight).toBeGreaterThan(0);
+          expect(digit.inkHeight).toBeLessThanOrEqual(digit.cellHeight);
           expect(digit.fontWeight).toBe("700");
           expect(digit.fontSize).toBeGreaterThanOrEqual(scale === "100%" ? 30 : 28);
         }
