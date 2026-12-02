@@ -1,5 +1,5 @@
 <script lang="ts">
-  // oxlint-disable import/max-dependencies -- The page receives the 4.7 recovery, the replacement kit and the F9 repair.
+  // oxlint-disable import/max-dependencies, eslint/max-lines -- The page receives the 4.7 recovery, the replacement kit and the F9 repair.
   import { onMount } from "svelte";
   import { beforeNavigate, replaceState } from "$app/navigation";
   import { resolve } from "$app/paths";
@@ -27,11 +27,14 @@
     type RepairStep,
   } from "../../lib/account/repair-flow.ts";
   import { RepairUnconfirmed } from "../../lib/sync/repair-publish.ts";
+  import { recheckRepair } from "../../lib/account/repair-recheck.ts";
   import { ApiFailure } from "../../lib/api/index.ts";
   import {
     REPAIR_DONE,
     REPAIR_OVERDUE,
     REPAIR_OVERDUE_MS,
+    REPAIR_RECHECK,
+    REPAIR_RECHECK_ACTION,
     REPAIR_UNCONFIRMED,
     repairCancelledByKit,
   } from "../../lib/ui/repair-text.ts";
@@ -53,6 +56,9 @@
   let overdue = $state(false);
   let overdueTimer: ReturnType<typeof setTimeout> | undefined;
   let held: { recipient: RecoveryBrowser; db: Connection } | undefined;
+  /** 保ったブラウザの登録のリースが止まった（期限など）。同じ再送はできず、開き直して記録を確かめる。 */
+  let stale = $state(false);
+  let releasing: Promise<void> | undefined;
   let channel: RecoveryChannel | undefined;
   let disposed = false;
   const pageLifetime = new AbortController();
@@ -78,6 +84,14 @@
 
   function holdUnconfirmed(retry: RepairUnconfirmed, recipient: RecoveryBrowser, db: Connection) {
     held = { recipient, db };
+    stale = false;
+    const ended = () => {
+      if (held?.recipient !== recipient || disposed) return;
+      freeHeld();
+      stale = true;
+    };
+    if (recipient.signal.aborted) ended();
+    else recipient.signal.addEventListener("abort", ended, { once: true });
     const since = unconfirmed?.since ?? performance.now();
     unconfirmed = { retry, since };
     clearTimeout(overdueTimer);
@@ -89,13 +103,43 @@
       }, left);
   }
 
-  function releaseHeld() {
-    unconfirmed?.retry.release();
-    unconfirmed = undefined;
-    clearTimeout(overdueTimer);
-    held?.recipient.free();
-    held?.db.close();
+  /** 保ったブラウザを閉じる（表示と 30 分の計測は残す）。リースを終えると、上の `ended` は何もしない。 */
+  function freeHeld() {
+    const current = held;
     held = undefined;
+    unconfirmed?.retry.release();
+    if (current === undefined) return;
+    releasing = current.recipient.release().catch(() => {});
+    current.recipient.free();
+    current.db.close();
+  }
+
+  function releaseHeld() {
+    freeHeld();
+    unconfirmed = undefined;
+    stale = false;
+    clearTimeout(overdueTimer);
+  }
+
+  /** 登録の期限の後: 新しく開いたブラウザで、保存した回の証拠から H+1 を確かめて保存する（送り直さない）。 */
+  async function recheck() {
+    if (busy || !stale) return;
+    busy = true;
+    error = "";
+    status = "保存した記録から、復旧の最後の確定を確かめています。";
+    try {
+      await releasing;
+      if (await recheckRepair(pageLifetime.signal, () => (status = storageBlockedMessage))) {
+        releaseHeld();
+        repairDone = true;
+        done = true;
+      }
+    } catch (cause) {
+      error = recoveryError(cause);
+    } finally {
+      status = "";
+      busy = false;
+    }
   }
 
   /** 同じ公開の本文だけを送り直す（新しい候補は作らない）。 */
@@ -111,11 +155,12 @@
       repairDone = true;
       done = true;
     } catch (cause) {
-      // 503・通信の途絶は確定を確かめられなかっただけ。同じ表示のまま、もう一度確かめられる。
-      if (!(
-        cause instanceof ApiFailure &&
-        (cause.code === "unavailable" || cause.code === "network")
-      ))
+      // 503・通信の途絶は確定を確かめられなかっただけ。同じ表示のまま、もう一度確かめられる。リースが止まった
+      // （stale）なら送り直せなくなっただけで、失敗の文は出さず、開き直しの案内に進む。
+      if (
+        !stale &&
+        !(cause instanceof ApiFailure && (cause.code === "unavailable" || cause.code === "network"))
+      )
         error = recoveryError(cause);
     } finally {
       status = "";
@@ -322,9 +367,20 @@
     {#if overdue}
       <p class="error" role="alert">{REPAIR_OVERDUE}</p>
     {/if}
-    <div class="actions">
-      <button type="button" disabled={busy} onclick={() => void confirmAgain()}>確認し直す</button>
-    </div>
+    {#if stale}
+      <p class="notice" role="status">{REPAIR_RECHECK}</p>
+      <div class="actions">
+        <button type="button" disabled={busy} onclick={() => void recheck()}>
+          {REPAIR_RECHECK_ACTION}
+        </button>
+      </div>
+    {:else}
+      <div class="actions">
+        <button type="button" disabled={busy} onclick={() => void confirmAgain()}>
+          確認し直す
+        </button>
+      </div>
+    {/if}
   {:else if repairCancelled}
     <p class="warning" role="status">{repairCancelledByKit(repairCancelled.retired)}</p>
   {:else if done && repairDone}

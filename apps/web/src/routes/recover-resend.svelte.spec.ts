@@ -1,4 +1,4 @@
-// oxlint-disable vitest/require-mock-type-parameters, max-classes-per-file, import/max-dependencies -- The fake channel and browser keep only the calls the recovery page uses.
+// oxlint-disable vitest/require-mock-type-parameters, max-classes-per-file, import/max-dependencies, eslint/max-lines -- The fake channel and browser keep only the calls the recovery page uses.
 // F9 R-b 追補 3（t386）: N の公開の結果が不明（503）の後の「確認し直す」は、同じ公開の要求を送り直す
 // （docs/i6-log-repair.md:663,694–709,724、L129 の N の行）。最初の 503 の後にキットの窓との通信を閉じても、
 // 保持した登録のリースは終わらない。保留の間の再送は、そのリースの書き手と API で送る。
@@ -11,12 +11,18 @@ import type * as recoveryFlow from "../lib/account/recovery-flow.ts";
 import type * as repairFlow from "../lib/account/repair-flow.ts";
 import {
   acquireRegistration,
+  limitRegistration,
   registrationSignal,
   type RegistrationLease,
 } from "../lib/storage/index.ts";
 import { freshFactory, tab } from "../lib/storage/test-support.ts";
 import { RepairUnconfirmed } from "../lib/sync/repair-publish.ts";
-import { REPAIR_DONE, REPAIR_UNCONFIRMED } from "../lib/ui/repair-text.ts";
+import {
+  REPAIR_DONE,
+  REPAIR_RECHECK,
+  REPAIR_RECHECK_ACTION,
+  REPAIR_UNCONFIRMED,
+} from "../lib/ui/repair-text.ts";
 
 const NONCE = "ab".repeat(32);
 const HEAD: SyncHead = { seq: 7, hash: "07".repeat(32) };
@@ -81,11 +87,16 @@ function browserWithLease() {
   const leased = Promise.withResolvers<RegistrationLease>();
   const browser = {
     lease: undefined as RegistrationLease | undefined,
+    get signal(): AbortSignal {
+      if (browser.lease === undefined) throw new Error("no lease");
+      return browser.lease.signal;
+    },
+    release: vi.fn(() => browser.lease?.end() ?? Promise.resolve()),
     free: vi.fn(() => {
       void browser.lease?.end();
     }),
   };
-  mocks.open.mockImplementation(
+  mocks.open.mockImplementationOnce(
     async (
       _wasm: unknown,
       _db: unknown,
@@ -253,6 +264,115 @@ test("the kit closing after the publication started does not stop N's publicatio
   await fireEvent.click(await screen.findByRole("button", { name: "確認し直す" }));
   expect(await screen.findByText(REPAIR_DONE)).toBeTruthy();
   expect(request.sent).toEqual([request.body, request.body]);
+  expect(browser.free).toHaveBeenCalledOnce();
+  db.close();
+});
+
+// 追補 3 の追加（leader の判断）: 保ったブラウザの登録の期限（最大 15 分、ここでは短くした期限）が過ぎたら、
+// 送り直しの失敗の文ではなく、確かめた事実と開き直しの導線を出す。開き直すと、新しく開いたブラウザで保存した
+// 回の証拠から resumeRepair を行い、H+1 を保存できたら完了の文に進む（送り直さない）。
+
+/** 開き直したブラウザ（新しい登録のリース）。`resumeRepair` の結果を順に返す。 */
+function reopened(...results: (() => Promise<string>)[]) {
+  const browsers = results.map((result) => ({
+    resumeRepair: vi.fn(result),
+    free: vi.fn<() => void>(),
+  }));
+  for (const browser of browsers) mocks.open.mockResolvedValueOnce(browser);
+  return browsers;
+}
+
+test("when the held lease expires, N shows the recheck guidance and saves H+1 through the stored evidence", async () => {
+  const { db, browser, leased } = browserWithLease();
+  const request = sameRequest(() => browser.lease);
+  const release = vi.fn<() => void>();
+  mocks.receive.mockImplementation(() => {
+    request.send();
+    throw new RepairUnconfirmed(() => request.resend(), release);
+  });
+  const [again] = reopened(() => Promise.resolve("saved"));
+  render(Page);
+  const lease = await leased;
+  await screen.findByRole("button", { name: "確認し直す" });
+  // 試験だけ、このページの登録の期限を短くする（本番は最大 15 分）。
+  limitRegistration(lease.writer, 20);
+  expect(await screen.findByText(REPAIR_RECHECK)).toBeTruthy();
+  expect(screen.getByText(REPAIR_UNCONFIRMED)).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "確認し直す" })).toBeNull();
+  expect(release).toHaveBeenCalledOnce();
+  expect(browser.free).toHaveBeenCalledOnce();
+
+  await fireEvent.click(screen.getByRole("button", { name: REPAIR_RECHECK_ACTION }));
+  expect(await screen.findByText(REPAIR_DONE)).toBeTruthy();
+  // 開き直しは保存した回の証拠からの確認だけ（同じ本文も新しい候補も送らない）。
+  expect(request.sent).toEqual([request.body]);
+  expect(mocks.open).toHaveBeenCalledTimes(2);
+  expect(mocks.open.mock.calls[1]?.[3]).toBe(false);
+  expect(again?.resumeRepair).toHaveBeenCalledOnce();
+  expect(again?.free).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("alert")).toBeNull();
+  db.close();
+});
+
+test("a resend cut off by the lease deadline shows the recheck guidance, not a failure", async () => {
+  const { db, browser, leased } = browserWithLease();
+  const request = sameRequest(() => browser.lease);
+  mocks.receive.mockImplementation(() => {
+    request.send();
+    // 再送の要求の前に期限が来る（API は送る前にリースを照合して止まる）。
+    throw new RepairUnconfirmed(async () => {
+      const held = await leased;
+      limitRegistration(held.writer, 1);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      return request.resend();
+    }, vi.fn<() => void>());
+  });
+  render(Page);
+  await fireEvent.click(await screen.findByRole("button", { name: "確認し直す" }));
+  expect(await screen.findByText(REPAIR_RECHECK)).toBeTruthy();
+  await vi.waitFor(() => {
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: REPAIR_RECHECK_ACTION }).disabled,
+    ).toBe(false);
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(request.sent).toEqual([request.body]);
+  db.close();
+});
+
+test("a recheck that cannot yet find H+1 keeps the same guidance and can be repeated", async () => {
+  const { db, browser, leased } = browserWithLease();
+  mocks.receive.mockImplementation(() => {
+    throw new RepairUnconfirmed(() => Promise.reject(new Error("unused")), vi.fn<() => void>());
+  });
+  const browsers = reopened(
+    () => Promise.resolve("unpublished"),
+    () => Promise.reject(new ApiFailure("unavailable", 503)),
+    () => Promise.resolve("saved"),
+  );
+  render(Page);
+  const lease = await leased;
+  await screen.findByRole("button", { name: "確認し直す" });
+  limitRegistration(lease.writer, 1);
+  const action = await screen.findByRole<HTMLButtonElement>("button", {
+    name: REPAIR_RECHECK_ACTION,
+  });
+  for (const opened of browsers.slice(0, 2)) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each recheck follows the previous one
+    await fireEvent.click(action);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- see above
+    await vi.waitFor(() => {
+      expect(opened.free).toHaveBeenCalledOnce();
+      expect(action.disabled).toBe(false);
+    });
+    expect(screen.getByText(REPAIR_RECHECK)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  }
+  await fireEvent.click(action);
+  expect(await screen.findByText(REPAIR_DONE)).toBeTruthy();
   expect(browser.free).toHaveBeenCalledOnce();
   db.close();
 });

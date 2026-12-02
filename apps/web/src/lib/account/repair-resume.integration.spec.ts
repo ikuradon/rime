@@ -13,6 +13,7 @@ import { openPermissionLog } from "../sync/index.ts";
 import { RepairUnconfirmed } from "../sync/repair-publish.ts";
 import { MAX_REPAIR_ENTRIES, repairLimits } from "../sync/repair-diagnosis.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
+import { MAX_REGISTRATION_MS } from "../storage/writer-source.ts";
 import { acquireRegistration, loadPairingIdentity, type Connection } from "../storage/index.ts";
 import { loadRepairEvidence, saveRepairEvidence } from "../sync/repair-evidence.ts";
 import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
@@ -714,3 +715,80 @@ for (const applied of [false, true]) {
     60_000,
   );
 }
+
+// 追補 3 の追加（leader の判断）: 保留が登録の書き手の期限（MAX_REGISTRATION_MS の 15 分）より長く続くと、保った
+// ブラウザでは同じ公開の要求を送れない。開き直した同じブラウザ（新しいリース）で、保存した回の証拠から
+// resumeRepair を行い、H+1 を検証して保存する（画面の「開き直して確かめる」と同じ経路。送り直さない）。
+test.skipIf(!available)(
+  "t386: after the held browser's registration deadline, reopening saves H+1 from the stored evidence without resending",
+  async () => {
+    const world = await incident();
+    const storage = db(world);
+    try {
+      const publications: number[] = [];
+      const fetcher: typeof fetch = async (input, init) => {
+        const path = new URL(requestUrl(input)).pathname;
+        if (init?.method === "POST" && path === "/v1/sync/epochs") {
+          publications.push(publications.length);
+          // 公開はサーバで確定し、応答だけが 503（運用者の解除や照合の後と同じく、ログには H+1 がある）。
+          await world.server.forward(input, init);
+          return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+        }
+        return world.server.forward(input, init);
+      };
+      const { kit, n, capsule } = await readyBrowser(world, fetcher, storage);
+      const key = n.key.publicKey;
+      try {
+        const error = await n.opened.publishRepair(capsule).catch((cause: unknown) => cause);
+        if (!(error instanceof RepairUnconfirmed))
+          throw new TypeError("expected an unconfirmed publication");
+        // 保ったブラウザの登録の期限（実時刻）を過ぎる。リースは自分の期限で止まり、再送は送る前に止まる。
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(Date.now() + MAX_REGISTRATION_MS + 1000);
+        const resent = await error.retry().catch((cause: unknown) => cause);
+        vi.useRealTimers();
+        expect(resent).toMatchObject({ name: "AbortError" });
+        expect(n.opened.signal.aborted).toBe(true);
+        expect(publications).toHaveLength(1);
+        error.release();
+      } finally {
+        vi.useRealTimers();
+        n.key.free();
+        await n.opened.release();
+        n.opened.free();
+        kit.free();
+      }
+      expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeDefined();
+
+      const again = await newBrowser(world.server, storage, world.server.forward, false);
+      try {
+        expect(await again.opened.resumeRepair()).toBe("saved");
+        expect(publications).toHaveLength(1);
+        expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeUndefined();
+        const identity = await loadPairingIdentity(storage, world.server.publicOrigin, key);
+        if (!identity) throw new Error("no identity");
+        const log = openPermissionLog({
+          wasm: await kitWasm(),
+          api: v2(world.server, again.key),
+          db: storage,
+          key: again.key,
+          accountId: identity.accountId,
+          anchor: identity.anchor,
+          signerKey: identity.signer.groupKey,
+        });
+        expect((await log.catchUp()).result).toBe("current");
+        expect(
+          (await devices(v2(world.server, again.key))).devices.find((d) => d.device_key === key)
+            ?.state,
+        ).toBe("active");
+      } finally {
+        again.key.free();
+        await again.opened.release();
+        again.opened.free();
+      }
+    } finally {
+      await world.close();
+    }
+  },
+  60_000,
+);

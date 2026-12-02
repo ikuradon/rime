@@ -303,6 +303,11 @@ export class RecoveryBrowser {
     }
   }
 
+  /** 登録のリースの signal。期限・ページの終わり・`release` で止まる（止まった後は、このブラウザで送れない）。 */
+  get signal(): AbortSignal {
+    return this.lease.signal;
+  }
+
   release(): Promise<void> {
     return this.lease.end();
   }
