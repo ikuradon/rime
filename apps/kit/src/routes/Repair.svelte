@@ -138,8 +138,16 @@
     timer = setInterval(() => {
       now = kit.now();
       clock = performance.now();
-      // 照会した通常の回が期限に達した。表示は端末の時計で切り替えず、同じ回をサーバに照会し直す。
-      if (phase === "other" && !held && remaining === 0 && !busy && !rechecking) {
+      // 照会した通常の回が期限に達した。表示は端末の時計で切り替えず、同じ回をサーバに照会し直す。結果が分からない
+      // 中止がある間は照会し直さない（同じ中止の再送で結果を確かめる。L73）。
+      if (
+        phase === "other" &&
+        !held &&
+        remaining === 0 &&
+        !busy &&
+        !rechecking &&
+        pendingCancel === undefined
+      ) {
         rechecking = true;
         void recheckOther();
       }
@@ -189,6 +197,8 @@
       status = "現行の規則で範囲を確かめ、復旧の回を始めています。";
       try {
         const begun = await kit.begin(replace);
+        // 新しく示す回への中止は、新しい本文と op_id で送る（前の回の再送にしない）。
+        pendingCancel = undefined;
         if (begun.kind === "other") {
           showOther(begun);
           return;
@@ -255,9 +265,12 @@
     try {
       if (shown === undefined) return;
       const found = await kit.discover();
+      // 照会の間に中止を送って結果が分からなくなった、または表示が変わった。この応答で画面を上書きしない。
+      if (pendingCancel !== undefined || phase !== "other" || round !== shown) return;
       if (sameRepairRound(found.round, shown) && !found.held) return;
       showOther(found);
     } catch (cause) {
+      if (pendingCancel !== undefined || phase !== "other" || round !== shown) return;
       // 回が無い（世代 0 の照会に available）ことは、この回が終わったことの自分の要求への応答。
       if (cause instanceof ApiFailure && cause.code === "conflict") phase = "ended";
       else phase = "stopped";
@@ -269,17 +282,21 @@
   /**
    * 中止。送る前と後で、確かめたことだけで画面を進める（L73）。
    * - 結果が分からなかった中止（`pendingCancel`）は、同じ本文と op_id で送り直して確かめる（サーバは保存済みの応答を返す）。
-   * - 照会した通常の別のキットの回（`other`、保留でない）は、表示した回をそのまま送る（今までどおり）。
-   * - それ以外（保留の回、開始したキット自身の回）は、送る直前に照会する（#167 と同じ根拠: 照会の前の server_time と
-   *   その後の照会）。照会に失敗したら送らない。別の回（ID か世代が違う）なら送らずにその回を示す。同じ回なら照会が
-   *   返した本文を送り、保留なら受付の文（L129）、保留でなければ終了に進む。
+   * - どの回も（別のキットの通常の回・保留の回、開始したキット自身の回）、送る直前に照会する（#167 と同じ根拠:
+   *   照会の前の server_time とその後の照会）。照会に失敗したら送らない。別の回（ID か世代が違う）や、別のキットの
+   *   回で保留の有無が変わったなら、送らずにその回を示す。同じ回なら照会が返した本文を送り、保留なら受付の文（L129）、
+   *   保留でなければ終了に進む。
    */
   function cancel() {
     const shown = round;
     if (shown === undefined) return;
-    const pending = pendingCancel;
+    // 結果が分からない中止の再送は、それを送った回（ID と世代）を表示している間だけ。
+    const pending =
+      pendingCancel !== undefined && sameRepairRound(pendingCancel.round, shown)
+        ? pendingCancel
+        : undefined;
     const ownScreen = phase !== "other";
-    const ordinaryOther = phase === "other" && !held;
+    const shownHeld = held;
     void run(async () => {
       status = "この復旧を中止しています。";
       refused = false;
@@ -288,10 +305,7 @@
           await sendCancel(pending);
           return;
         }
-        if (ordinaryOther) {
-          await sendCancel({ round: shown, operation: opId() });
-          return;
-        }
+        pendingCancel = undefined;
         let found: RepairFound;
         try {
           found = await kit.discover();
@@ -300,8 +314,8 @@
           refused = true;
           return;
         }
-        if (!sameRepairRound(found.round, shown) || (!ownScreen && !found.held)) {
-          // 表示した回ではない（または保留でなくなった）。送らずに、照会した回を示して利用者の操作を待つ。
+        if (!sameRepairRound(found.round, shown) || (!ownScreen && found.held !== shownHeld)) {
+          // 表示した回ではない（または保留の有無が変わった）。送らずに、照会した回を示して利用者の操作を待つ。
           showOther(found);
           return;
         }

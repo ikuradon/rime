@@ -101,13 +101,17 @@ export interface RepairFound {
 }
 
 /**
- * 中止の応答を確かめられない失敗か（通信の途絶、503、500、読めない・形の違う応答）。サーバの明示の拒否（4xx の
- * 誤りの本文）だけを拒否とし、これらは結果不明として同じ要求の再送で確かめる。
+ * 中止の応答を確かめられない失敗か。拒否と見なすのは、サーバが誤りの本文つきの 4xx で明示に拒否した場合だけ
+ * （L73 の「キットの中止の結果が不明」の行）。それ以外（通信の途絶、5xx、読めない・形の違う応答、状態と本文の
+ * 合わない応答）は結果不明として、同じ要求の再送で確かめる。
  */
 export function cancelOutcomeUnknown(cause: unknown): boolean {
-  return (
-    !(cause instanceof ApiFailure) ||
-    ["network", "unavailable", "internal", "invalid_response"].includes(cause.code)
+  return !(
+    cause instanceof ApiFailure &&
+    cause.status !== undefined &&
+    cause.status >= 400 &&
+    cause.status < 500 &&
+    cause.code !== "invalid_response"
   );
 }
 

@@ -135,7 +135,14 @@
         await sendCancel(opened, pending);
         return;
       }
-      const current = await opened.discover();
+      let current: RepairFound;
+      try {
+        current = await opened.discover();
+      } catch {
+        // 保留の回を確かめられなかった。中止は送っていない（理由は推測で示さない）。
+        refused = true;
+        return;
+      }
       if (!current.held) {
         found = undefined;
         onrecheck();
@@ -173,6 +180,12 @@
       restart = opened;
       kit = undefined;
     }
+  }
+
+  /** 利用者の再確認。結果が分からない中止がある間は照合し直さない（再送の控えを失わない）。 */
+  function recheck() {
+    if (pendingCancel !== undefined) return;
+    onrecheck();
   }
 
   function begin() {
@@ -219,7 +232,13 @@
       {:else if overdue}
         <button type="button" disabled={busy} onclick={inquire}>中止できる回を確かめる</button>
       {/if}
-      <button type="button" class="secondary" disabled={busy} onclick={onrecheck}>
+      <!-- 結果が分からない中止がある間は、照合し直さない（同じ中止の再送で結果を確かめる。L73）。 -->
+      <button
+        type="button"
+        class="secondary"
+        disabled={busy || pendingCancel !== undefined}
+        onclick={recheck}
+      >
         もう一度確認する
       </button>
     </p>

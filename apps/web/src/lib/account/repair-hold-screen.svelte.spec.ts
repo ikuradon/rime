@@ -76,7 +76,7 @@ const heldFound: RepairFound = { round: held, targetCount: 2, outside: true, hel
 function fakeKit(
   options: {
     begin?: () => Promise<RepairBegin>;
-    cancel?: () => Promise<void>;
+    cancel?: (round: LogRepairRound, operation?: string) => Promise<void>;
     discover?: () => Promise<RepairFound>;
     canRestart?: boolean;
   } = {},
@@ -92,7 +92,9 @@ function fakeKit(
     begin: vi.fn(options.begin ?? (() => Promise.reject(new Error("unused")))),
     targets: vi.fn(() => []),
     revoke: vi.fn(() => Promise.resolve()),
-    cancel: vi.fn(options.cancel ?? (() => Promise.resolve())),
+    cancel: vi.fn(
+      options.cancel ?? ((_round: LogRepairRound, _operation?: string) => Promise.resolve()),
+    ),
     canRestart: vi.fn(() => Promise.resolve(options.canRestart ?? true)),
     discover: vi.fn(options.discover ?? (() => Promise.resolve(heldFound))),
     cancelOwnRevocation: vi.fn(() => Promise.resolve()),
@@ -165,7 +167,7 @@ test("(1) a refused cancellation says so without guessing, and an unverified kit
   const { typed } = fakeKit({
     begin: () => Promise.resolve(other({ ...heldFound, outside: false })),
     discover: () => Promise.resolve({ ...heldFound, outside: false }),
-    cancel: () => (refuse ? Promise.reject(new ApiFailure("forbidden")) : Promise.resolve()),
+    cancel: () => (refuse ? Promise.reject(new ApiFailure("forbidden", 403)) : Promise.resolve()),
     canRestart: false,
   });
   render(Repair, { kit: typed });
@@ -577,11 +579,201 @@ test("(t383-4) the count-only screen also treats a broken reply as unknown and s
 
 test("(t382) a refused cancellation of the initiating kit's held round says so without guessing", async () => {
   const { kit } = await revokedTab(held, {
-    cancel: () => Promise.reject(new ApiFailure("forbidden")),
+    cancel: () => Promise.reject(new ApiFailure("forbidden", 403)),
   });
   await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
   expect(await screen.findByText(REPAIR_CANCEL_REFUSED)).toBeTruthy();
   expect(screen.getByText(repairInProgress(2))).toBeTruthy();
   expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
   expect(kit.canRestart).not.toHaveBeenCalled();
+});
+
+test("(t383-2 1) an unknown cancellation of an ordinary round survives its deadline, and a new round gets a new request", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+  const normal = roundUntil(NOW + 1800);
+  const third = { ...roundUntil(NOW + 3600), repair_id: "0e".repeat(32), generation: 3 };
+  let answer: () => Promise<RepairFound> = () =>
+    Promise.resolve({ round: normal, targetCount: 2, outside: true, held: false });
+  let begun: RepairBegin = other({ round: normal, targetCount: 2, outside: true, held: false });
+  let cancels = 0;
+  const { kit, clock, typed } = fakeKit({
+    begin: () => Promise.resolve(begun),
+    discover: () => answer(),
+    cancel: () => {
+      cancels += 1;
+      return cancels === 1 ? Promise.reject(new ApiFailure("network")) : Promise.resolve();
+    },
+  });
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await settle();
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  await settle();
+  expect(screen.getByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+  // 期限に達しても照会し直さない（サーバでは中止済みで、照会は conflict を返す）。結果不明と再送の導線を保つ。
+  answer = () => Promise.reject(new ApiFailure("conflict", 409));
+  clock.now = normal.expires_at;
+  vi.advanceTimersByTime(3000);
+  await settle();
+  expect(screen.getByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
+  expect(kit.discover).toHaveBeenCalledOnce();
+  // 同じ本文と op_id の再送で、保存済みの応答（中止）を確かめて終了に進む。
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  await settle();
+  expect(screen.getByText(REPAIR_ENDED)).toBeTruthy();
+  expect(kit.cancel.mock.calls[1]).toEqual(kit.cancel.mock.calls[0]);
+  // 新しい回（自分の第 3 世代）への中止は、新しい本文と op_id で送る。
+  begun = { kind: "own", round: third, targetCount: 1, expiredKits: [], storedRevoke: false };
+  answer = () => Promise.resolve({ round: third, targetCount: 1, outside: true, held: false });
+  await fireEvent.click(screen.getByRole("button", { name: "このキットで復旧を始める" }));
+  await settle();
+  await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+  await settle();
+  expect(kit.cancel).toHaveBeenCalledTimes(3);
+  expect(kit.cancel.mock.calls[2]?.[0]).toEqual(third);
+  expect(kit.cancel.mock.calls[2]?.[1]).not.toBe(kit.cancel.mock.calls[0]?.[1]);
+});
+
+test("(t383-2 1) an inquiry already started at the deadline does not overwrite an unknown cancellation", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+  const normal = roundUntil(NOW + 1800);
+  const same: RepairFound = { round: normal, targetCount: 2, outside: true, held: false };
+  let release: ((cause: unknown) => void) | undefined;
+  let calls = 0;
+  const { clock, typed } = fakeKit({
+    begin: () => Promise.resolve(other(same)),
+    discover: () => {
+      calls += 1;
+      if (calls === 1)
+        return new Promise<RepairFound>((_, reject) => {
+          release = reject;
+        });
+      return Promise.resolve(same);
+    },
+    cancel: () => Promise.reject(new ApiFailure("network")),
+  });
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await settle();
+  // 期限で照会し直し始める（応答はまだ）。
+  clock.now = normal.expires_at;
+  vi.advanceTimersByTime(1000);
+  await settle();
+  expect(calls).toBe(1);
+  // その間に中止を送り、応答を失った。
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  await settle();
+  expect(screen.getByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+  // 先に始めた照会の応答（回が無い）は、結果不明の画面を上書きしない。
+  release?.(new ApiFailure("conflict", 409));
+  await settle();
+  expect(screen.getByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
+  expect(screen.getByRole("button", { name: "この復旧を中止する" })).toBeTruthy();
+});
+
+test("(t383-2 2) the count-only screen keeps the unknown cancellation instead of rechecking", async () => {
+  const onrecheck = vi.fn();
+  const { typed } = fakeKit({ cancel: () => Promise.reject(new ApiFailure("network")) });
+  render(RepairPending, {
+    count: 3,
+    since: performance.now() - REPAIR_OVERDUE_MS,
+    open: () => Promise.resolve(typed),
+    onrecheck,
+    onrestart: vi.fn(),
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "中止できる回を確かめる" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "この復旧を中止する" }));
+  expect(await screen.findByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+  const recheck = screen.getByRole<HTMLButtonElement>("button", { name: "もう一度確認する" });
+  await vi.waitFor(() => {
+    expect(
+      screen.getByRole<HTMLButtonElement>("button", { name: "この復旧を中止する" }).disabled,
+    ).toBe(false);
+  });
+  // 結果不明の間は照合し直さない（同じ中止の再送の控えを失わない）。
+  expect(recheck.disabled).toBe(true);
+  await fireEvent.click(recheck);
+  expect(onrecheck).not.toHaveBeenCalled();
+});
+
+test("(t383-2 3) the count-only screen says the cancellation was not made when the pre-send inquiry is lost", async () => {
+  let calls = 0;
+  const { kit, typed } = fakeKit({
+    discover: () => {
+      calls += 1;
+      return calls === 1 ? Promise.resolve(heldFound) : Promise.reject(new ApiFailure("network"));
+    },
+  });
+  render(RepairPending, {
+    count: 3,
+    since: performance.now() - REPAIR_OVERDUE_MS,
+    open: () => Promise.resolve(typed),
+    onrecheck: vi.fn(),
+    onrestart: vi.fn(),
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "中止できる回を確かめる" }));
+  await fireEvent.click(await screen.findByRole("button", { name: "この復旧を中止する" }));
+  expect(await screen.findByText(REPAIR_CANCEL_REFUSED)).toBeTruthy();
+  expect(kit.cancel).not.toHaveBeenCalled();
+  expect(screen.queryByText(REPAIR_CANCEL_UNKNOWN)).toBeNull();
+  expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
+});
+
+test.each([
+  ["a 503 whose body says conflict", new ApiFailure("conflict", 503)],
+  ["a 500 whose body says forbidden", new ApiFailure("forbidden", 500)],
+  ["an error without an HTTP status", new ApiFailure("forbidden")],
+])("(t383-2 4) %s is not a refusal of a held cancellation but unknown", async (_, failure) => {
+  await revokedTab(held, { cancel: () => Promise.reject(failure) });
+  await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+  expect(await screen.findByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_CANCEL_REFUSED)).toBeNull();
+  expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
+});
+
+test.each([
+  ["an explicit 403", new ApiFailure("forbidden", 403)],
+  ["an explicit 409", new ApiFailure("conflict", 409)],
+])("(t383-2 4) %s refuses a held cancellation", async (_, failure) => {
+  await revokedTab(held, { cancel: () => Promise.reject(failure) });
+  await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
+  expect(await screen.findByText(REPAIR_CANCEL_REFUSED)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_CANCEL_UNKNOWN)).toBeNull();
+  expect(screen.queryByText(REPAIR_CANCELLED)).toBeNull();
+});
+
+test("(t383-2 5) another kit's ordinary round replaced after it was shown is not cancelled with the old body", async () => {
+  const normal = roundUntil(NOW + 1800);
+  const next = { ...roundUntil(NOW + 1800), repair_id: "0f".repeat(32), generation: 3 };
+  const { kit, typed } = fakeKit({
+    begin: () =>
+      Promise.resolve(other({ round: normal, targetCount: 2, outside: true, held: false })),
+    discover: () => Promise.resolve({ round: next, targetCount: 5, outside: true, held: false }),
+  });
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await screen.findByText(repairOccupied(2));
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  // 照会した新しい回を示し、利用者の操作を待つ（送らない）。
+  expect(await screen.findByText(repairOccupied(5))).toBeTruthy();
+  expect(kit.cancel).not.toHaveBeenCalled();
+});
+
+test("(t383-2 5) another kit's ordinary round is cancelled with the body the inquiry returned", async () => {
+  const normal = roundUntil(NOW + 1800);
+  const requeried = { ...normal, expires_at: normal.expires_at - 30 };
+  const { kit, typed } = fakeKit({
+    begin: () =>
+      Promise.resolve(other({ round: normal, targetCount: 2, outside: true, held: false })),
+    discover: () =>
+      Promise.resolve({ round: requeried, targetCount: 2, outside: true, held: false }),
+  });
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await screen.findByText(repairOccupied(2));
+  await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
+  expect(await screen.findByText(REPAIR_ENDED)).toBeTruthy();
+  expect(kit.cancel).toHaveBeenCalledExactlyOnceWith(requeried, expect.any(String));
 });
