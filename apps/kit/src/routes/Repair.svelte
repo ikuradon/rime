@@ -266,7 +266,7 @@
    * 期限の照会の応答を画面に反映しない場合。中止の処理中（照会と POST の間）と結果が不明の間は、先に始めた照会が
    * 返っても、再送の控え・示している回・画面を変えない（L73。同じ中止の再送で結果を確かめる）。
    */
-  function stale(shown: LogRepairRound): boolean {
+  function stale(shown: LogRepairRound | undefined): boolean {
     return cancelling || pendingCancel !== undefined || phase !== "other" || round !== shown;
   }
 
