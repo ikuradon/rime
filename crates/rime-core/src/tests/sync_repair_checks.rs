@@ -169,38 +169,48 @@ impl Scenario {
   }
 
   fn seal(&self, grant: &RecoveryGrant, roles: &MemberRoles) -> Result<SealedCheckpoint> {
-    let members = sorted_members(roles);
-    seal_repair_checkpoint(
-      &self.replacement,
-      EpochKeys::generate(ACCOUNT, 2, &mut OsRng),
-      &CheckpointDraft {
-        member_version: MEMBER_VERSION,
-        members: &members,
-        publishers: &roles.browsers,
-        recoverers: &roles.kits,
-        grant: Some(grant),
-        base: &grant.base,
-        candidate: [47; 32],
-        created_at: 102,
-        provisional: &[],
-        state: STATE,
-        carried_tags: &[],
-      },
-      &SALT,
-      &mut OsRng,
-    )
+    seal_repair_for(&self.replacement, grant, roles)
   }
 
   fn resign(&self, grant: &mut RecoveryGrant) {
-    grant.sig = self
-      .kit
-      .sign_digest(
-        &DeviceKeyMessage::recovery_grant(grant.digest().unwrap()),
-        &mut OsRng,
-      )
-      .unwrap();
-    grant.check_signature().unwrap();
+    resign_grant(&self.kit, grant);
   }
+}
+
+fn seal_repair_for(
+  author: &DeviceKey,
+  grant: &RecoveryGrant,
+  roles: &MemberRoles,
+) -> Result<SealedCheckpoint> {
+  seal_repair_checkpoint(
+    author,
+    EpochKeys::generate(ACCOUNT, grant.epoch, &mut OsRng),
+    &CheckpointDraft {
+      member_version: grant.repair.as_ref().unwrap().member_version,
+      members: &sorted_members(roles),
+      publishers: &roles.browsers,
+      recoverers: &roles.kits,
+      grant: Some(grant),
+      base: &grant.base,
+      candidate: [47; 32],
+      created_at: 102,
+      provisional: &[],
+      state: STATE,
+      carried_tags: &[],
+    },
+    &SALT,
+    &mut OsRng,
+  )
+}
+
+fn resign_grant(kit: &DeviceKey, grant: &mut RecoveryGrant) {
+  grant.sig = kit
+    .sign_digest(
+      &DeviceKeyMessage::recovery_grant(grant.digest().unwrap()),
+      &mut OsRng,
+    )
+    .unwrap();
+  grant.check_signature().unwrap();
 }
 
 fn boundary(records: &[&SyncRecord]) -> RepairBoundary {
@@ -427,6 +437,13 @@ fn requires_current_diagnosis_for_publish_but_accepts_historical_checkpoint() {
       .as_slice(),
     STATE
   );
+  let opened = scenario.initial.anchor().open_repaired(
+    &scenario.replacement,
+    &range.boundary().failed,
+    &[RepairEntry::Record(&record)],
+    cp,
+  );
+  assert_eq!(opened.unwrap().body.state.as_slice(), STATE);
   let registry = Registry {
     kit: scenario.kit.public_key(),
     evidence: &scenario.evidence,
@@ -475,6 +492,16 @@ fn rejects_historical_diagnosis_older_than_any_record_in_range() {
         "repair grant does not cover the verified range"
       ))
     ));
+    assert!(matches!(
+      scenario.initial.anchor().follow_repaired(
+        &range.boundary().failed,
+        &[RepairEntry::Record(&first), RepairEntry::Record(&second)],
+        cp,
+      ),
+      Err(Error::Sync(
+        "repair grant does not cover the verified range"
+      ))
+    ));
   }
 }
 
@@ -505,6 +532,14 @@ fn excludes_expired_kits_from_checkpoint_recipients() {
     Err(Error::Sync("repair grant does not match the checkpoint"))
   ));
   assert!(matches!(
+    scenario.initial.anchor().follow_repaired(
+      &range.boundary().failed,
+      &[RepairEntry::Record(&marked)],
+      proof(&checkpoint, &meta),
+    ),
+    Err(Error::Sync("repair grant does not match the checkpoint"))
+  ));
+  assert!(matches!(
     scenario.seal(&grant, &roles),
     Err(Error::Sync("repair grant does not match the checkpoint"))
   ));
@@ -525,15 +560,21 @@ fn reader_checks_recipients_against_both_target_sets() {
     scenario.replacement.public_key(),
   ];
   publishers.sort_unstable_by_key(|key| key.to_bytes());
-  for roles in [
-    MemberRoles {
-      browsers: publishers,
-      kits: vec![],
-    },
-    MemberRoles {
-      kits: vec![scenario.other_kit.public_key()],
-      ..roles
-    },
+  for (roles, author_is_recipient) in [
+    (
+      MemberRoles {
+        browsers: publishers,
+        kits: vec![],
+      },
+      true,
+    ),
+    (
+      MemberRoles {
+        kits: vec![scenario.other_kit.public_key()],
+        ..roles
+      },
+      false,
+    ),
   ] {
     let mut grant = valid.clone();
     let authority = Authority {
@@ -554,6 +595,20 @@ fn reader_checks_recipients_against_both_target_sets() {
       ),
       Err(Error::Sync("repair round or members differ"))
     ));
+    let reread = scenario.initial.anchor().follow_repaired(
+      &range.boundary().failed,
+      &[RepairEntry::Record(&marked)],
+      proof(&checkpoint, &meta),
+    );
+    if author_is_recipient {
+      assert!(matches!(
+        reread,
+        Err(Error::Sync("repair recipients include a range author"))
+      ));
+    } else {
+      // The ledger-based exclusion is enforced at publication.
+      assert_eq!(reread.unwrap().head(), &head_of(&checkpoint.header));
+    }
   }
 }
 
@@ -586,8 +641,8 @@ fn repair_publish_requires_its_own_gate_and_matching_deadline_tombstones() {
     Err(Error::Sync("repair deadline tombstones differ"))
   ));
   assert!(matches!(
-    range.end.check_publish(
-      range.end.head(),
+    range.public.end.check_publish(
+      range.public.end.head(),
       cp.header,
       cp.info,
       cp.parts,
@@ -626,5 +681,789 @@ fn rejects_mixed_series_and_mark_after_current_in_full_range() {
   assert!(matches!(
     check_repair_range_in(&anchor, &boundary, &entries, &[], &same_series, earlier),
     Err(Error::Sync("unmarked or incompatible repair rules"))
+  ));
+}
+
+#[test]
+#[allow(
+  clippy::too_many_lines,
+  reason = "one signed history and its independent counterexamples"
+)]
+fn published_reader_binds_the_observation_range_and_wraps() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let first = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&first.header);
+  let last = scenario.record(&scenario.publisher, &failed, Some(earlier_id()));
+  let end = head_of(&last.header);
+  let range = scenario.range(&[&first, &last], &[]).unwrap();
+  let roles = scenario.roles();
+  let grant = scenario.grant(&range, &roles, &[]).unwrap();
+  let checkpoint = scenario.seal(&grant, &roles).unwrap();
+  let meta = info(&checkpoint);
+  let entries = [RepairEntry::Record(&first), RepairEntry::Record(&last)];
+  let cp = proof(&checkpoint, &meta);
+  assert_eq!(
+    previous
+      .follow_repaired(&failed, &entries, cp)
+      .unwrap()
+      .head(),
+    &head_of(cp.header),
+  );
+  assert_eq!(previous.head(), scenario.initial.anchor().head());
+
+  let wrong_hash = SyncHead {
+    hash: end.hash.clone(),
+    ..failed.clone()
+  };
+  for observed in [&wrong_hash, &end] {
+    assert!(matches!(
+      previous.follow_repaired(observed, &entries, cp),
+      Err(Error::Sync("repair range endpoints differ"))
+    ));
+  }
+
+  let extension = scenario.record(&scenario.publisher, &end, Some(earlier_id()));
+  let fork = scenario.record(&scenario.publisher, &failed, Some(earlier_id()));
+  let unmarked = scenario.record(&scenario.publisher, &failed, None);
+  let mut bad_ciphertext = first.clone();
+  bad_ciphertext.ciphertext.clone_from(&last.ciphertext);
+  let mut bad_signature = first.clone();
+  bad_signature.header.sig.clone_from(&last.header.sig);
+  for altered in [
+    &[][..],
+    &entries[..1],
+    &[entries[0], entries[1], RepairEntry::Record(&extension)],
+    &[entries[0], RepairEntry::Record(&fork)],
+    &[entries[0], RepairEntry::Record(&unmarked)],
+    &[RepairEntry::Record(&bad_ciphertext), entries[1]],
+  ] {
+    assert!(
+      previous.follow_repaired(&failed, altered, cp).is_err(),
+      "{altered:?}"
+    );
+  }
+  for altered in [&entries[1..], &[entries[1], entries[0]]] {
+    assert!(matches!(
+      previous.follow_repaired(&failed, altered, cp),
+      Err(Error::Sync("record does not follow the head"))
+    ));
+  }
+  assert!(matches!(
+    previous.follow_repaired(
+      &failed,
+      &[RepairEntry::Record(&bad_signature), entries[1]],
+      cp
+    ),
+    Err(Error::InvalidSignature)
+  ));
+
+  let mut bad_parts = checkpoint.parts.clone();
+  let mut data = from_b64(&bad_parts[0].data, MAX_EPOCH_PART_BYTES).unwrap();
+  *data.last_mut().unwrap() ^= 1;
+  bad_parts[0].data = to_b64(&data).unwrap();
+  assert!(matches!(
+    previous.follow_repaired(
+      &failed,
+      &entries,
+      RepairCheckpoint {
+        parts: &bad_parts,
+        ..cp
+      }
+    ),
+    Err(Error::Sync("parts do not match"))
+  ));
+
+  let substituted_wraps = [wrap_keys(
+    &scenario.replacement,
+    scenario.replacement.public_key(),
+    &checkpoint.keys,
+    &mut OsRng,
+  )
+  .unwrap()];
+  let substituted_info = CheckpointInfo {
+    wraps_root: Hex32::from_bytes(&wraps_root(&substituted_wraps)),
+    ..meta.clone()
+  };
+  assert!(matches!(
+    previous.follow_repaired(
+      &failed,
+      &entries,
+      RepairCheckpoint {
+        info: &substituted_info,
+        ..cp
+      }
+    ),
+    Err(Error::Sync("wraps do not match the server's root"))
+  ));
+  assert!(matches!(
+    previous.follow_repaired(
+      &failed,
+      &entries,
+      RepairCheckpoint {
+        info: &substituted_info,
+        wraps: &substituted_wraps,
+        ..cp
+      }
+    ),
+    Err(Error::Sync("wraps differ from the author's"))
+  ));
+
+  let mut changed = grant.clone();
+  changed.repair.as_mut().unwrap().state[0] ^= 1;
+  scenario.resign(&mut changed);
+  let different_state = replace_checkpoint_grant(checkpoint, &changed, &scenario.replacement);
+  let info = info(&different_state);
+  let cp = proof(&different_state, &info);
+  previous.follow_repaired(&failed, &entries, cp).unwrap();
+  assert!(matches!(
+    previous.open_repaired(&scenario.replacement, &failed, &entries, cp),
+    Err(Error::Sync("repair state commitment differs"))
+  ));
+}
+
+#[test]
+fn published_reader_checks_signed_grant_fields_and_accepts_a_separately_signed_round() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let record = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&record.header);
+  let range = scenario.range(&[&record], &[]).unwrap();
+  let roles = scenario.roles();
+  let grant = scenario.grant(&range, &roles, &[]).unwrap();
+  let entries = [RepairEntry::Record(&record)];
+  for edit in [
+    (|repair: &mut RepairGrant| repair.store[0] ^= 1) as fn(&mut RepairGrant),
+    |repair| repair.repair_id[0] ^= 1,
+    |repair| repair.generation += 1,
+    |repair| repair.registrations[0] ^= 1,
+    |repair| repair.descendants.digest[0] ^= 1,
+  ] {
+    let mut altered = grant.clone();
+    edit(altered.repair.as_mut().unwrap());
+    let cp = replace_checkpoint_grant(
+      scenario.seal(&grant, &roles).unwrap(),
+      &altered,
+      &scenario.replacement,
+    );
+    let meta = info(&cp);
+    assert!(matches!(
+      previous.follow_repaired(&failed, &entries, proof(&cp, &meta)),
+      Err(Error::Sync(
+        "checkpoint author is not trusted by this device"
+      ))
+    ));
+  }
+  for edit in [
+    (|repair: &mut RepairGrant| repair.previous.hash = Hex32::from_bytes(&[91; 32]))
+      as fn(&mut RepairGrant),
+    |repair| repair.failed.hash = Hex32::from_bytes(&[92; 32]),
+    |repair| repair.authors.count += 1,
+    |repair| repair.authors.digest[0] ^= 1,
+  ] {
+    let mut altered = grant.clone();
+    edit(altered.repair.as_mut().unwrap());
+    scenario.resign(&mut altered);
+    let cp = scenario.seal(&altered, &roles).unwrap();
+    assert!(matches!(
+      previous.follow_repaired(&failed, &entries, proof(&cp, &info(&cp))),
+      Err(Error::Sync(
+        "repair grant does not cover the verified range"
+      ))
+    ));
+  }
+  let mut other_round = grant;
+  other_round.repair.as_mut().unwrap().generation += 1;
+  scenario.resign(&mut other_round);
+  let cp = scenario.seal(&other_round, &roles).unwrap();
+  let meta = info(&cp);
+  let cp = proof(&cp, &meta);
+  assert!(range.follow(cp, &scenario.round).is_err());
+  assert_eq!(
+    previous
+      .follow_repaired(&failed, &entries, cp)
+      .unwrap()
+      .head(),
+    &head_of(cp.header),
+  );
+}
+
+fn ordinary_checkpoint(
+  scenario: &Scenario,
+  epoch: u64,
+  after: &SyncHead,
+  member_version: u64,
+  roles: &MemberRoles,
+) -> SealedCheckpoint {
+  seal_marked_checkpoint(
+    &scenario.publisher,
+    EpochKeys::generate(ACCOUNT, epoch, &mut OsRng),
+    &CheckpointDraft {
+      member_version,
+      members: &sorted_members(roles),
+      publishers: &roles.browsers,
+      recoverers: &roles.kits,
+      grant: None,
+      base: after,
+      candidate: [53; 32],
+      created_at: 102,
+      provisional: &[],
+      state: STATE,
+      carried_tags: &[],
+    },
+    &mut OsRng,
+  )
+  .unwrap()
+}
+
+fn recovery_for(template: &RecoveryEvidence, author: &DeviceKey) -> RecoveryEvidence {
+  let mut evidence = template.clone();
+  evidence.user.new_device_key = author.public_key();
+  evidence.signer.new_device_key = author.public_key();
+  evidence
+}
+
+fn delegated_checkpoint(
+  anchor: &TrustAnchor,
+  kit: &DeviceKey,
+  author: &DeviceKey,
+  template: &RecoveryEvidence,
+  member_version: u64,
+  recoverers: &[PublicKey],
+) -> SealedCheckpoint {
+  let evidence = recovery_for(template, author);
+  let grant = grant_recovery(
+    kit,
+    anchor,
+    (evidence.user.source_pair, evidence.signer.source_pair),
+    &evidence,
+    &mut OsRng,
+  )
+  .unwrap();
+  let publishers = [author.public_key()];
+  let members: Vec<_> = publishers.iter().chain(recoverers).copied().collect();
+  seal_marked_checkpoint(
+    author,
+    EpochKeys::generate(ACCOUNT, grant.epoch, &mut OsRng),
+    &CheckpointDraft {
+      member_version,
+      members: &members,
+      publishers: &publishers,
+      recoverers,
+      grant: Some(&grant),
+      base: anchor.head(),
+      candidate: [55; 32],
+      created_at: 102,
+      provisional: &[],
+      state: STATE,
+      carried_tags: &[],
+    },
+    &mut OsRng,
+  )
+  .unwrap()
+}
+
+#[test]
+#[allow(
+  clippy::too_many_lines,
+  reason = "one signed history and all uses of its author set"
+)]
+fn in_range_checkpoint_grantors_are_excluded_from_repair_roles_and_wraps() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let x = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&x.header);
+  let after_x = previous
+    .extend(std::slice::from_ref(&x.header), None)
+    .unwrap();
+  let delegate = DeviceKey::generate(&mut OsRng);
+  let kit = scenario.kit.public_key();
+  let new_device = scenario.replacement.public_key();
+  let other_kit = scenario.other_kit.public_key();
+
+  // K delegates and leaves the recoverer set. N becomes a recoverer just
+  // long enough to delegate back to the original publisher, restoring K.
+  let first = delegated_checkpoint(
+    &after_x,
+    &scenario.kit,
+    &delegate,
+    &scenario.evidence,
+    2,
+    &[other_kit, new_device],
+  );
+  let last = delegated_checkpoint(
+    &first.anchor(),
+    &scenario.replacement,
+    &scenario.publisher,
+    &scenario.evidence,
+    3,
+    &[kit, other_kit],
+  );
+  let first_info = info(&first);
+  let last_info = info(&last);
+  let entries = [
+    RepairEntry::Record(&x),
+    RepairEntry::Checkpoint(proof(&first, &first_info)),
+    RepairEntry::Checkpoint(proof(&last, &last_info)),
+  ];
+  let boundary = RepairBoundary {
+    failed: failed.clone(),
+    head: head_of(&last.header),
+    registration_version: 3,
+  };
+  let range = check_repair_range(&previous, &boundary, &entries, &[]).unwrap();
+  let clean_author = DeviceKey::generate(&mut OsRng);
+  let clean_evidence = recovery_for(&scenario.evidence, &clean_author);
+  let clean_roles = MemberRoles {
+    browsers: vec![clean_author.public_key()],
+    kits: Vec::new(),
+  };
+  let issue = |issuer: &DeviceKey| {
+    grant_log_repair(
+      issuer,
+      &range,
+      (
+        clean_evidence.user.source_pair,
+        clean_evidence.signer.source_pair,
+      ),
+      &clean_evidence,
+      &RepairGrantDraft {
+        round: &scenario.round,
+        member_version: MEMBER_VERSION,
+        roles: &clean_roles,
+        eligible: &[],
+        expired: &[],
+        salt: &SALT,
+        state: STATE,
+      },
+      &mut OsRng,
+    )
+  };
+  let clean_grant = issue(&scenario.other_kit).unwrap();
+  let clean = seal_repair_for(&clean_author, &clean_grant, &clean_roles).unwrap();
+  previous
+    .follow_repaired(&failed, &entries, proof(&clean, &info(&clean)))
+    .unwrap();
+
+  let authors: BTreeSet<_> = range.authors().map(|key| key.to_bytes()).collect();
+  let expected = [
+    scenario.publisher.public_key(),
+    delegate.public_key(),
+    kit,
+    new_device,
+  ]
+  .into_iter()
+  .map(PublicKey::to_bytes)
+  .collect();
+  let mut missed = Vec::new();
+  if authors != expected {
+    missed.push("include both ordinary grantors in S");
+  }
+  let grant_error = "repair grant does not cover the verified range";
+  if !matches!(issue(&scenario.kit), Err(Error::Sync(reason)) if reason == grant_error) {
+    missed.push("reject issuance by a grantor in S");
+  }
+  for (issuer, author, roles, expected, label) in [
+    (
+      &scenario.kit,
+      &clean_author,
+      clean_roles.clone(),
+      grant_error,
+      "reject K in S",
+    ),
+    (
+      &scenario.other_kit,
+      &scenario.replacement,
+      scenario.roles(),
+      grant_error,
+      "reject N in S",
+    ),
+    (
+      &scenario.other_kit,
+      &clean_author,
+      MemberRoles {
+        kits: vec![kit],
+        ..clean_roles
+      },
+      "repair recipients include a range author",
+      "reject a wrap recipient in S",
+    ),
+  ] {
+    let mut grant = clean_grant.clone();
+    grant.grantor = issuer.public_key();
+    grant.evidence = recovery_for(&scenario.evidence, author);
+    let authority = Authority {
+      publishers: roles.browsers.clone(),
+      recoverers: roles.kits.clone(),
+    };
+    grant.repair.as_mut().unwrap().members =
+      member_commitment(&authority, &sorted_members(&roles)).unwrap();
+    resign_grant(issuer, &mut grant);
+    let candidate = seal_repair_for(author, &grant, &roles).unwrap();
+    if !matches!(
+      previous.follow_repaired(&failed, &entries, proof(&candidate, &info(&candidate))),
+      Err(Error::Sync(reason)) if reason == expected
+    ) {
+      missed.push(label);
+    }
+  }
+  assert!(missed.is_empty(), "missed checks: {missed:?}");
+}
+
+#[test]
+#[allow(
+  clippy::too_many_lines,
+  reason = "two consecutive repairs of the same signed log"
+)]
+fn published_reader_crosses_a_normal_checkpoint_then_two_repairs() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let record = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&record.header);
+  let normal_roles = MemberRoles {
+    browsers: vec![scenario.publisher.public_key()],
+    kits: vec![scenario.kit.public_key(), scenario.other_kit.public_key()],
+  };
+  let normal = ordinary_checkpoint(&scenario, 2, &failed, 2, &normal_roles);
+  let normal_info = info(&normal);
+  let normal_proof = proof(&normal, &normal_info);
+  let entries = [
+    RepairEntry::Record(&record),
+    RepairEntry::Checkpoint(normal_proof),
+  ];
+  let first_boundary = RepairBoundary {
+    failed: failed.clone(),
+    head: head_of(&normal.header),
+    registration_version: 3,
+  };
+  let range = check_repair_range(&previous, &first_boundary, &entries, &[]).unwrap();
+  let roles = MemberRoles {
+    kits: vec![scenario.other_kit.public_key()],
+    ..scenario.roles()
+  };
+  let grant = scenario.grant(&range, &roles, &[]).unwrap();
+  let checkpoint = scenario.seal(&grant, &roles).unwrap();
+  let meta = info(&checkpoint);
+  let cp = proof(&checkpoint, &meta);
+
+  assert!(
+    previous
+      .follow_repaired(&failed, &entries[..1], normal_proof)
+      .is_err()
+  );
+  let first_repair = previous
+    .open_repaired(&scenario.other_kit, &failed, &entries, cp)
+    .unwrap();
+  assert_eq!(first_repair.body.state.as_slice(), STATE);
+  let anchor = first_repair.anchor;
+  assert_eq!(anchor.head(), &head_of(&checkpoint.header));
+
+  let mut altered = grant.clone();
+  altered.repair.as_mut().unwrap().registration_version = 1;
+  scenario.resign(&mut altered);
+  let candidate = scenario.seal(&altered, &roles).unwrap();
+  assert!(matches!(
+    previous.follow_repaired(&failed, &entries, proof(&candidate, &info(&candidate))),
+    Err(Error::Sync("repair range endpoints differ"))
+  ));
+
+  let second = Scenario {
+    kit: scenario.other_kit,
+    ..Scenario::new()
+  };
+  let x2 = seal_marked_record(
+    &scenario.replacement,
+    &checkpoint.keys,
+    &RecordDraft {
+      after: anchor.head(),
+      created_at: 104,
+      plaintext: br#"{"v":999}"#,
+      unique_tags: Vec::new(),
+    },
+    &mut OsRng,
+  )
+  .unwrap();
+  let entries2 = [RepairEntry::Record(&x2)];
+  let boundary2 = RepairBoundary {
+    registration_version: MEMBER_VERSION,
+    ..boundary(&[&x2])
+  };
+  let range2 = check_repair_range(&anchor, &boundary2, &entries2, &[]).unwrap();
+  let roles2 = second.roles();
+  let grant2 = grant_log_repair(
+    &second.kit,
+    &range2,
+    (
+      second.evidence.user.source_pair,
+      second.evidence.signer.source_pair,
+    ),
+    &second.evidence,
+    &RepairGrantDraft {
+      round: &second.round,
+      member_version: MEMBER_VERSION + 1,
+      roles: &roles2,
+      expired: &[],
+      eligible: &[],
+      salt: &SALT,
+      state: STATE,
+    },
+    &mut OsRng,
+  )
+  .unwrap();
+  let checkpoint2 = second.seal(&grant2, &roles2).unwrap();
+  let meta2 = info(&checkpoint2);
+  let cp2 = proof(&checkpoint2, &meta2);
+  let open = anchor
+    .open_repaired(&second.replacement, &boundary2.failed, &entries2, cp2)
+    .unwrap();
+  assert_eq!(open.anchor.head(), &head_of(cp2.header));
+  assert_eq!(open.body.state.as_slice(), STATE);
+  assert!(
+    previous
+      .follow_repaired(&boundary2.failed, &entries2, cp2)
+      .is_err()
+  );
+  assert!(
+    open
+      .anchor
+      .follow_repaired(&boundary2.failed, &entries2, cp2)
+      .is_err()
+  );
+}
+
+#[test]
+fn published_reader_checks_roles_and_authors_across_checkpoint_changes() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let x = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&x.header);
+  let old_roles = MemberRoles {
+    browsers: vec![scenario.publisher.public_key()],
+    kits: vec![scenario.kit.public_key(), scenario.other_kit.public_key()],
+  };
+  let with_new_publisher = MemberRoles {
+    browsers: vec![
+      scenario.publisher.public_key(),
+      scenario.replacement.public_key(),
+    ],
+    ..old_roles.clone()
+  };
+  let with_new_recoverer = MemberRoles {
+    kits: vec![
+      scenario.kit.public_key(),
+      scenario.other_kit.public_key(),
+      scenario.replacement.public_key(),
+    ],
+    ..old_roles.clone()
+  };
+  let without_kit = MemberRoles {
+    kits: vec![scenario.other_kit.public_key()],
+    ..old_roles.clone()
+  };
+  let normal = ordinary_checkpoint(&scenario, 2, &failed, 2, &old_roles);
+  let meta = info(&normal);
+  let entries = [
+    RepairEntry::Record(&x),
+    RepairEntry::Checkpoint(proof(&normal, &meta)),
+  ];
+  let boundary = RepairBoundary {
+    failed: failed.clone(),
+    head: head_of(&normal.header),
+    registration_version: 3,
+  };
+  let range = check_repair_range(&previous, &boundary, &entries, &[]).unwrap();
+  let grant = scenario.grant(&range, &scenario.roles(), &[]).unwrap();
+  let valid = scenario.seal(&grant, &scenario.roles()).unwrap();
+  let valid_meta = info(&valid);
+  previous
+    .follow_repaired(&failed, &entries, proof(&valid, &valid_meta))
+    .unwrap();
+  for authority in [
+    Authority {
+      publishers: with_new_publisher.browsers.clone(),
+      recoverers: old_roles.kits.clone(),
+    },
+    Authority {
+      publishers: old_roles.browsers.clone(),
+      recoverers: without_kit.kits.clone(),
+    },
+    Authority {
+      publishers: old_roles.browsers.clone(),
+      recoverers: with_new_recoverer.kits.clone(),
+    },
+  ] {
+    let prior_roles = TrustAnchor {
+      authority,
+      ..previous.clone()
+    };
+    assert!(matches!(
+      prior_roles.follow_repaired(&failed, &entries, proof(&valid, &valid_meta)),
+      Err(Error::Sync(
+        "repair grant does not cover the verified range"
+      ))
+    ));
+  }
+  for (roles, message) in [
+    (
+      &with_new_publisher,
+      "repair grant does not cover the verified range",
+    ),
+    (
+      &without_kit,
+      "checkpoint author is not trusted by this device",
+    ),
+    (
+      &with_new_recoverer,
+      "checkpoint author is not trusted by this device",
+    ),
+  ] {
+    let mid = ordinary_checkpoint(&scenario, 2, &failed, 2, roles);
+    let mid_meta = info(&mid);
+    let entries = [entries[0], RepairEntry::Checkpoint(proof(&mid, &mid_meta))];
+    let mut altered = grant.clone();
+    altered.base = head_of(&mid.header);
+    scenario.resign(&mut altered);
+    let candidate = scenario.seal(&altered, &scenario.roles()).unwrap();
+    assert!(matches!(
+      previous.follow_repaired(&failed, &entries, proof(&candidate, &info(&candidate))),
+      Err(Error::Sync(reason)) if reason == message
+    ));
+  }
+}
+
+#[test]
+fn published_reader_requires_an_unexpired_kit_at_both_ends_outside_the_author_set() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let record = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&record.header);
+  let range = scenario.range(&[&record], &[]).unwrap();
+  let roles = scenario.roles();
+  let grant = scenario.grant(&range, &roles, &[]).unwrap();
+  let cp = scenario.seal(&grant, &roles).unwrap();
+  let meta = info(&cp);
+  let entries = [RepairEntry::Record(&record)];
+
+  let mut wrong_authority = previous.clone();
+  wrong_authority
+    .authority
+    .recoverers
+    .retain(|key| *key != scenario.kit.public_key());
+  assert!(matches!(
+    wrong_authority.follow_repaired(&failed, &entries, proof(&cp, &meta)),
+    Err(Error::Sync(
+      "checkpoint author is not trusted by this device"
+    ))
+  ));
+
+  let mut expired = grant.clone();
+  expired
+    .repair
+    .as_mut()
+    .unwrap()
+    .expired
+    .push(scenario.kit.public_key());
+  scenario.resign(&mut expired);
+  let cp = scenario.seal(&expired, &roles).unwrap();
+  assert!(matches!(
+    previous.follow_repaired(&failed, &entries, proof(&cp, &info(&cp))),
+    Err(Error::Sync(
+      "repair grant does not cover the verified range"
+    ))
+  ));
+
+  let authored = scenario.record(&scenario.kit, previous.head(), Some(earlier_id()));
+  let authored_range = scenario.range(&[&authored], &[]).unwrap();
+  let mut from_author = grant;
+  from_author.base = authored_range.boundary().head.clone();
+  let repair = from_author.repair.as_mut().unwrap();
+  repair.failed = authored_range.boundary().failed.clone();
+  repair.authors = set_commitment(&authored_range.public.authors).unwrap();
+  scenario.resign(&mut from_author);
+  let cp = scenario.seal(&from_author, &roles).unwrap();
+  assert!(matches!(
+    previous.follow_repaired(
+      &head_of(&authored.header),
+      &[RepairEntry::Record(&authored)],
+      proof(&cp, &info(&cp))
+    ),
+    Err(Error::Sync(
+      "repair grant does not cover the verified range"
+    ))
+  ));
+}
+
+#[test]
+fn published_reader_rejects_a_grantee_who_wrote_inside_the_range() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let x = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&x.header);
+  let kit = scenario.kit.public_key();
+  let normal_roles = MemberRoles {
+    browsers: vec![scenario.publisher.public_key()],
+    kits: vec![kit],
+  };
+  let temporary_roles = MemberRoles {
+    browsers: vec![
+      scenario.publisher.public_key(),
+      scenario.replacement.public_key(),
+    ],
+    ..normal_roles.clone()
+  };
+  let temporary = ordinary_checkpoint(&scenario, 2, &failed, 2, &temporary_roles);
+  let written = seal_marked_record(
+    &scenario.replacement,
+    &temporary.keys,
+    &RecordDraft {
+      after: &head_of(&temporary.header),
+      created_at: 103,
+      plaintext: b"range record",
+      unique_tags: Vec::new(),
+    },
+    &mut OsRng,
+  )
+  .unwrap();
+  let written_head = head_of(&written.header);
+  let latest = ordinary_checkpoint(&scenario, 3, &written_head, 3, &normal_roles);
+  let temporary_info = info(&temporary);
+  let latest_info = info(&latest);
+  let entries = [
+    RepairEntry::Record(&x),
+    RepairEntry::Checkpoint(proof(&temporary, &temporary_info)),
+    RepairEntry::Record(&written),
+    RepairEntry::Checkpoint(proof(&latest, &latest_info)),
+  ];
+  let boundary = RepairBoundary {
+    failed: failed.clone(),
+    head: head_of(&latest.header),
+    registration_version: 3,
+  };
+  let range = check_repair_range(&previous, &boundary, &entries, &[]).unwrap();
+  let earlier = scenario.range(&[&x], &[]).unwrap();
+  let roles = scenario.roles();
+  let mut grant = scenario.grant(&earlier, &roles, &[]).unwrap();
+  grant.epoch = latest.header.epoch + 1;
+  grant.base = boundary.head;
+  grant.repair.as_mut().unwrap().authors = set_commitment(&range.public.authors).unwrap();
+  scenario.resign(&mut grant);
+  let cp = scenario.seal(&grant, &roles).unwrap();
+  assert!(matches!(
+    previous.follow_repaired(&failed, &entries, proof(&cp, &info(&cp))),
+    Err(Error::Sync(
+      "repair grant does not cover the verified range"
+    ))
+  ));
+
+  let regressed = ordinary_checkpoint(&scenario, 3, &written_head, 1, &normal_roles);
+  grant.base = head_of(&regressed.header);
+  scenario.resign(&mut grant);
+  let cp = scenario.seal(&grant, &roles).unwrap();
+  let regressed_info = info(&regressed);
+  let mut entries = entries;
+  entries[3] = RepairEntry::Checkpoint(proof(&regressed, &regressed_info));
+  assert!(matches!(
+    previous.follow_repaired(&failed, &entries, proof(&cp, &info(&cp))),
+    Err(Error::Sync("repair member version went backwards"))
   ));
 }

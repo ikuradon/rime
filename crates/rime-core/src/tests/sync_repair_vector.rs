@@ -40,6 +40,59 @@ fn evidence(kit: &DeviceKey, target: &DeviceKey) -> RecoveryEvidence {
   }
 }
 
+#[test]
+fn rereads_fixed_historical_repair_vector() {
+  #[derive(serde::Deserialize)]
+  #[serde(rename_all = "camelCase")]
+  struct Vector {
+    start: String,
+    prior_key: String,
+    target_key: String,
+    initial: Pieces,
+    older: SyncRecord,
+    end: SyncRecord,
+    range: Range,
+    checkpoint: Pieces,
+    round: RepairRound,
+  }
+  #[derive(serde::Deserialize)]
+  struct Range {
+    boundary: RepairBoundary,
+    registrations: Vec<RepairEnrollment>,
+  }
+  let vector: Vector =
+    serde_json::from_str(include_str!("sync-repair-historical-vector.json")).unwrap();
+  let start = TrustAnchor::from_bytes(&hex::decode(vector.start).unwrap()).unwrap();
+  let prior = DeviceKey::import_secret(&hex::decode(vector.prior_key).unwrap()).unwrap();
+  let target = DeviceKey::import_secret(&hex::decode(vector.target_key).unwrap()).unwrap();
+  let previous = vector.initial.open(&start, &prior).unwrap().anchor;
+  let entries = [
+    RepairEntry::Record(&vector.older),
+    RepairEntry::Record(&vector.end),
+  ];
+  let boundary = &vector.range.boundary;
+  let cp = public(&vector.checkpoint);
+  assert_ne!(
+    cp.header.rules_id.as_ref(),
+    Some(&current_sync_rules().rules_id)
+  );
+  let range =
+    check_repair_range(&previous, boundary, &entries, &vector.range.registrations).unwrap();
+  let opened = range.open(&target, cp, &vector.round).unwrap();
+  assert_eq!(opened.body.state.as_slice(), STATE);
+  let reread = previous
+    .open_repaired(&target, &boundary.failed, &entries, cp)
+    .unwrap();
+  assert_eq!(reread.body.state.as_slice(), STATE);
+  assert_eq!(
+    previous
+      .follow_repaired(&boundary.failed, &entries, cp)
+      .unwrap()
+      .head(),
+    opened.anchor.head()
+  );
+}
+
 #[allow(
   clippy::too_many_lines,
   reason = "one end-to-end vector and its counterexamples"

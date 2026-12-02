@@ -310,7 +310,7 @@ impl Publication {
     )
   }
 
-  fn release_blocked(&self, db: &Database) -> Result<bool> {
+  fn blocked_by_other_closures(&self, db: &Database) -> Result<bool> {
     Ok(
       db.safe_mode
         || db.local.query_row(
@@ -391,6 +391,34 @@ pub(in crate::store) fn unpublished_repair_browser(
 }
 
 impl Database {
+  pub(super) fn cancellable_repair_publication(
+    &self,
+    account: Id,
+    round: &LogRepairRound,
+  ) -> Result<Option<Id>> {
+    let Some(publication) = Publication::load(&self.local, account)? else {
+      return Ok(None);
+    };
+    let held = self.local.query_row(
+      "SELECT EXISTS (SELECT 1 FROM log_repair_holds
+       WHERE account_id = ?1 AND state = 'held' AND stage = 'U')",
+      [account],
+      |row| row.get(0),
+    )?;
+    require(
+      held && !publication.blocked_by_other_closures(self)?,
+      ErrorCode::Unavailable,
+    )?;
+    let Stage::Uncommitted(pending) = publication.stage(self)? else {
+      return Err(rejection(ErrorCode::Unavailable).into());
+    };
+    require(
+      pending.repair_id == round.repair_id.to_bytes() && pending.body.base == round.range.head,
+      ErrorCode::Conflict,
+    )?;
+    Ok(Some(publication.operation.as_slice().try_into()?))
+  }
+
   pub(in crate::store) fn uncommitted_repair_publication(&self, account: Id) -> Result<bool> {
     let Some(publication) = Publication::load(&self.local, account)? else {
       return Ok(false);
@@ -445,7 +473,9 @@ impl Database {
     }
     let reconciled_hold = matches!(stage, Stage::Committed(_)) && hold.is_some();
     let result = match stage {
-      Stage::Uncommitted(pending) if hold.is_none() && !publication.release_blocked(self)? => {
+      Stage::Uncommitted(pending)
+        if hold.is_none() && !publication.blocked_by_other_closures(self)? =>
+      {
         self.resume_repair_publication(&publication, *pending, false)
       }
       Stage::Committed(seq) => {
@@ -555,7 +585,7 @@ impl Database {
     }
     let publication = Publication::load(&self.local, account)?.context("missing publication")?;
     ensure!(
-      !publication.release_blocked(self)?,
+      !publication.blocked_by_other_closures(self)?,
       "confirm restore and resolve isolation or other writes first"
     );
     let stage = publication.stage(self)?;

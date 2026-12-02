@@ -23,39 +23,55 @@ function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function manifest(text: string | undefined) {
-  if (text === undefined) throw new Error("Missing sync rules manifest");
-  const envelope = /^export const syncRulesManifest = String\.raw`([^$`]*)`;$/u.exec(text.trim());
-  const json = envelope?.[1];
-  if (json === undefined) throw new Error("Invalid sync rules manifest envelope");
-  const parsed: unknown = JSON.parse(json);
-  const raw: unknown = object(parsed) ? parsed["rules"] : null;
-  if (!Array.isArray(raw) || raw.length === 0) throw new Error("Missing sync rules history");
-  const ids = new Set<string>();
-  const entries = (raw as unknown[]).map((entry) => {
-    if (!object(entry)) throw new Error("Invalid sync rule");
-    const { api_protocol, rules_id, series, decision, basis } = entry;
-    if (
-      typeof api_protocol !== "number" ||
-      !Number.isSafeInteger(api_protocol) ||
-      api_protocol <= 0 ||
-      api_protocol > 0xffffffff ||
-      typeof rules_id !== "string" ||
-      !/^[0-9a-f]{64}$/u.test(rules_id) ||
-      ids.has(rules_id) ||
-      typeof series !== "number" ||
-      !Number.isSafeInteger(series) ||
-      series <= 0 ||
-      series > 0xffffffff ||
-      (decision !== "initial" && decision !== "compatible" && decision !== "incompatible") ||
-      typeof basis !== "string" ||
-      basis.trim().length === 0
-    )
-      throw new Error("Invalid or repeated sync rule");
-    ids.add(rules_id);
-    return { api_protocol, rules_id, series, decision, basis };
-  });
-  for (const [index, { api_protocol, series, decision }] of entries.entries()) {
+function repairReread(tree: Snapshot, value: unknown) {
+  if (
+    !object(value) ||
+    Object.keys(value).length !== 2 ||
+    value["decision"] !== "unchanged" ||
+    typeof value["test"] !== "string" ||
+    !tree.has(value["test"])
+  )
+    throw new Error("Invalid repair_reread decision or test");
+  return { decision: value["decision"], test: value["test"] };
+}
+
+function manifestEntry(tree: Snapshot, entry: unknown) {
+  if (!object(entry)) throw new Error("Invalid sync rule");
+  const { api_protocol, rules_id, series, decision, basis, repair_reread, repair_reread_start } =
+    entry;
+  if (
+    typeof api_protocol !== "number" ||
+    !Number.isSafeInteger(api_protocol) ||
+    api_protocol <= 0 ||
+    api_protocol > 0xffffffff ||
+    typeof rules_id !== "string" ||
+    !/^[0-9a-f]{64}$/u.test(rules_id) ||
+    typeof series !== "number" ||
+    !Number.isSafeInteger(series) ||
+    series <= 0 ||
+    series > 0xffffffff ||
+    (decision !== "initial" && decision !== "compatible" && decision !== "incompatible") ||
+    typeof basis !== "string" ||
+    basis.trim().length === 0
+  )
+    throw new Error("Invalid or repeated sync rule");
+  if (repair_reread_start !== undefined && repair_reread_start !== true)
+    throw new Error("Invalid repair_reread_start");
+  return {
+    api_protocol,
+    rules_id,
+    series,
+    decision,
+    basis,
+    repair_reread: repair_reread === undefined ? undefined : repairReread(tree, repair_reread),
+    repair_reread_start,
+  };
+}
+
+function checkHistory(entries: ReturnType<typeof manifestEntry>[]) {
+  let rereadTest: string | undefined;
+  for (const [index, entry] of entries.entries()) {
+    const { api_protocol, series, decision, repair_reread, repair_reread_start } = entry;
     const prior = entries[index - 1];
     const valid =
       prior === undefined
@@ -66,7 +82,35 @@ function manifest(text: string | undefined) {
             api_protocol >= prior.api_protocol &&
             decision === "incompatible";
     if (!valid) throw new Error("Invalid sync rules compatibility decision");
+    // PR 4 marks the first release able to publish a repair in production.
+    if (repair_reread_start === true) {
+      if (
+        rereadTest !== undefined ||
+        decision !== "compatible" ||
+        repair_reread === undefined ||
+        !/^apps\/web\/.+\.spec\.ts$/u.test(repair_reread.test)
+      )
+        throw new Error("Invalid repair_reread_start or Web reread test");
+      rereadTest = repair_reread.test;
+    }
+    if (rereadTest !== undefined && decision === "compatible" && repair_reread?.test !== rereadTest)
+      throw new Error("Compatible sync rules require the release repair_reread test");
   }
+}
+
+function manifest(tree: Snapshot) {
+  const text = tree.read(manifestPath);
+  if (text === undefined) throw new Error("Missing sync rules manifest");
+  const envelope = /^export const syncRulesManifest = String\.raw`([^$`]*)`;$/u.exec(text.trim());
+  const json = envelope?.[1];
+  if (json === undefined) throw new Error("Invalid sync rules manifest envelope");
+  const parsed: unknown = JSON.parse(json);
+  const raw: unknown = object(parsed) ? parsed["rules"] : null;
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error("Missing sync rules history");
+  const entries = (raw as unknown[]).map((entry) => manifestEntry(tree, entry));
+  if (new Set(entries.map((entry) => entry.rules_id)).size !== entries.length)
+    throw new Error("Invalid or repeated sync rule");
+  checkHistory(entries);
   return entries;
 }
 
@@ -101,9 +145,8 @@ function validationFiles(tree: Snapshot) {
 }
 
 export function checkRulesChange(before: Snapshot, after: Snapshot, changed: string[]) {
-  const oldManifest = before.read(manifestPath);
-  const previous = oldManifest === undefined ? [] : manifest(oldManifest);
-  const latest = manifest(after.read(manifestPath));
+  const previous = before.has(manifestPath) ? manifest(before) : [];
+  const latest = manifest(after);
   if (JSON.stringify(previous) !== JSON.stringify(latest.slice(0, previous.length)))
     throw new Error("Sync rules history is append-only");
   const paths = new Set([...validationFiles(before), ...validationFiles(after)]);
