@@ -171,3 +171,27 @@ test.each([
   await api.request("GET", "/v1/sync/records/after/0");
   expect(new Headers(transport.mock.calls[0]?.[1]?.headers).get("X-Rime-Protocol")).toBe(header);
 });
+
+test.each([
+  { protocol: 1 as const, target: "/v1/sync/records" },
+  { protocol: 2 as const, target: "/v1/sessions" },
+  { protocol: 2 as const, target: "/v1/sync/epochs/1/parts" },
+])("keeps a 409 on API $protocol $target without checking rules", async ({ protocol, target }) => {
+  const transport = vi.fn<typeof fetch>(() =>
+    Promise.resolve(Response.json({ error: { code: "conflict" } }, { status: 409 })),
+  );
+  const api = new ApiClient(
+    origin,
+    protocol,
+    {
+      publicKey: "00".repeat(32),
+      signRequest: () => "test authorization",
+    },
+    transport,
+  );
+  await expect(api.request("POST", target, {})).rejects.toMatchObject({
+    code: "conflict",
+    status: 409,
+  });
+  expect(transport.mock.calls.map(([url]) => url)).toEqual([origin + target]);
+});

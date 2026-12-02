@@ -1,5 +1,6 @@
 import type { UserSignature } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
+import { SyncRulesMismatch } from "../api/error.ts";
 import { decide, type Nip46Request } from "../policy/index.ts";
 import type {
   Collision,
@@ -255,7 +256,8 @@ export async function finalize(log: PermissionLog, jobs: Jobs, id: string): Prom
         return;
     }
     /* oxlint-enable eslint/no-await-in-loop */
-  } catch {
+  } catch (error) {
+    if (error instanceof SyncRulesMismatch) throw error;
     // The next request reconciles the pending log entry.
   }
 }

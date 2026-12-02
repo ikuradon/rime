@@ -5,7 +5,7 @@ import {
   type AppendSyncReply,
   type SyncHead,
 } from "@rime/api-types";
-import { ApiFailure } from "../api/error.ts";
+import { ApiFailure, SyncRulesMismatch } from "../api/error.ts";
 import { writableCheckpointVersion } from "./checkpoint.ts";
 import { failure, noKeys, requireRequest } from "./failure.ts";
 import { collisionAt, payload, suppressPush, validAppend, validateFold } from "./append-record.ts";
@@ -203,7 +203,7 @@ class DevicePermissionLog implements PermissionLog {
       }
       return await this.append(after, decision);
     } catch (error) {
-      return failure(error);
+      return this.writeFailure(error);
     }
   }
 
@@ -226,7 +226,7 @@ class DevicePermissionLog implements PermissionLog {
       );
       return await this.append(after, record);
     } catch (error) {
-      return failure(error);
+      return this.writeFailure(error);
     }
   }
 
@@ -236,7 +236,7 @@ class DevicePermissionLog implements PermissionLog {
       const reply = await this.append(after, { kind: "issue_secret", secret });
       return reply.result === "appended" ? { ...reply, secret } : reply;
     } catch (error) {
-      return failure(error);
+      return this.writeFailure(error);
     }
   }
 
@@ -253,8 +253,17 @@ class DevicePermissionLog implements PermissionLog {
       }
       return reply;
     } catch (error) {
-      return failure(error);
+      return this.writeFailure(error);
     }
+  }
+
+  private writeFailure(error: unknown): ReturnType<typeof failure> {
+    // A confirmed mismatch has a distinct UI/SW action and a known rejection.
+    if (error instanceof SyncRulesMismatch) {
+      this.recordStop(error);
+      throw error;
+    }
+    return failure(error);
   }
 
   private async refresh(minimumSeq: number): Promise<LocalLog> {

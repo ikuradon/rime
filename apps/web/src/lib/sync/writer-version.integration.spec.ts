@@ -1,5 +1,6 @@
+// oxlint-disable vitest/no-conditional-in-test -- inspect and selectively interrupt fixture requests
 // oxlint-disable import/max-dependencies, eslint/max-lines-per-function -- signed log, membership, and recovery use the real server fixture
-import type { SyncRecords } from "@rime/api-types";
+import { currentSyncRules, type SyncRecords } from "@rime/api-types";
 import { assert, expect, test, vi } from "vite-plus/test";
 import { devices } from "../account/index.ts";
 import {
@@ -9,7 +10,7 @@ import {
   type DeviceServer,
 } from "../account/integration-support.ts";
 import { ApiClient } from "../api/index.ts";
-import { current, dispose, owner, pair } from "./integration-support.ts";
+import { current, dispose, owner, pair, rotationVersion } from "./integration-support.ts";
 import { openPermissionLog } from "./log.ts";
 import { publishMembership } from "./membership.ts";
 import { beginRecovery, createKit, device } from "./recovery.integration-support.ts";
@@ -166,4 +167,74 @@ test.skipIf(!available)(
     }
   },
   30_000,
+);
+
+test.skipIf(!available)(
+  "replaces a saved API 2 checkpoint with no rules mark before uploading it",
+  async () => {
+    const server = await launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+    const writer = await owner(server, 0);
+    try {
+      const sent: { candidate: unknown; rules: unknown }[] = [];
+      const api = server.signed(writer.key, (input, init) => {
+        const path = new URL(requestUrl(input)).pathname;
+        if (init?.method === "POST" && path === "/v1/sync/epochs") {
+          assert(init.body instanceof Uint8Array);
+          // oxlint-disable-next-line typescript/no-unsafe-assignment -- inspect the serialized outgoing test request
+          const body: { candidate: unknown; checkpoint: { rules_id?: unknown } } = JSON.parse(
+            new TextDecoder().decode(init.body),
+          );
+          sent.push({ candidate: body.candidate, rules: body.checkpoint.rules_id });
+        }
+        return server.forward(input, init);
+      });
+      const wasm = await wasmForSync();
+      const options = {
+        api,
+        wasm,
+        db: writer.db,
+        key: writer.key,
+        accountId: writer.account,
+        anchor: writer.anchor,
+      };
+      const old = openPermissionLog({
+        ...options,
+        api: server.signed(writer.key, (input, init) =>
+          init?.method === "POST" && requestUrl(input).endsWith("/v1/sync/epochs")
+            ? Promise.reject(new Error("old page closed before publication"))
+            : server.forward(input, init),
+        ),
+        wasm: {
+          ...wasm,
+          sealCheckpoint(key, keys, { rules_id: _rules, ...draft }, ...rest) {
+            return wasm.sealCheckpoint(key, keys, draft, ...rest);
+          },
+        },
+      });
+      const version = await rotationVersion(old, writer.key.publicKey);
+      expect(await old.rotateEpoch(version)).toEqual({
+        result: "unavailable",
+        reason: "transport",
+      });
+      const store = new LogStore({
+        ...options,
+        origin: api.origin,
+        deviceKey: writer.key.publicKey,
+      });
+      const saved = (await store.readCandidate())?.candidate;
+      assert(saved !== undefined);
+      expect(saved.publish.checkpoint.rules_id).toBeUndefined();
+
+      await expect(openPermissionLog(options).rotateEpoch(version)).resolves.toMatchObject({
+        result: "published",
+      });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]?.candidate).not.toBe(saved.publish.candidate);
+      expect(sent[0]?.rules).toBe(currentSyncRules().rules_id);
+    } finally {
+      dispose(writer);
+      await server.close();
+    }
+  },
+  15000,
 );

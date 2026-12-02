@@ -91,6 +91,7 @@ const localEvents = [
   "choice-accepted",
   "job-fence-rejected",
   "job-failed",
+  "rules-mismatch",
   "click-dismiss-failed",
   "click-clients",
   "click-clients-failed",
