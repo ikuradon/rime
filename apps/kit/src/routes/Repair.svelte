@@ -1,4 +1,5 @@
 <script lang="ts">
+  // oxlint-disable eslint/max-lines -- The repair screen keeps every phase of one round, including the L129 hold.
   // F9 の復旧（docs/i6-log-repair.md）。キットで X を確かめた後の、開始・対象の確認と同意・失効・新しいブラウザへの
   // 引継ぎ。画面の文は lib/ui/repair-text.ts（L73）。N は公開まで端末一覧を読めないので、一覧はこのキットが読む。
   import { onDestroy, onMount } from "svelte";
@@ -6,24 +7,37 @@
   import { recoveryError, webOrigin } from "../../../web/src/lib/account/recovery-runtime.ts";
   import {
     pendingKitRevocation,
+    sameRepairRound,
     type RepairBegin,
     type RepairKit,
     type RepairTarget,
   } from "../../../web/src/lib/account/repair-kit.ts";
-  import { sendRepair, type RepairStep } from "../../../web/src/lib/account/repair-flow.ts";
+  import {
+    RepairActivationConflict,
+    sendRepair,
+    type RepairStep,
+  } from "../../../web/src/lib/account/repair-flow.ts";
   import { ApiFailure, opId } from "../../../web/src/lib/api/index.ts";
   import {
+    REPAIR_BROWSER_NOT_RETIRED,
+    REPAIR_CANCEL_REFUSED,
+    REPAIR_CANCELLED,
+    REPAIR_CANCELLED_RESTART,
     REPAIR_CONFIRM_FINAL,
     REPAIR_CONFIRM_SELF,
     REPAIR_CONFIRM_TARGETS,
     REPAIR_ENDED,
     REPAIR_EXPIRED_KITS,
     REPAIR_KIT_TARGET,
+    REPAIR_OVERDUE,
+    REPAIR_OVERDUE_MS,
     REPAIR_OWNER_NOTICE,
     REPAIR_REVOKE_STORED,
     REPAIR_REVOKE_UNKNOWN,
     REPAIR_REVOKED,
+    REPAIR_STOPPED,
     REPAIR_UNUSABLE,
+    repairInProgress,
     repairOccupied,
     repairReservation,
   } from "../../../web/src/lib/ui/repair-text.ts";
@@ -35,7 +49,16 @@
   type DeviceList = Awaited<ReturnType<RepairKit["list"]>>;
 
   type Phase =
-    "diagnosed" | "own" | "other" | "revoked" | "continuing" | "published" | "ended" | "unusable";
+    | "diagnosed"
+    | "own"
+    | "other"
+    | "revoked"
+    | "continuing"
+    | "published"
+    | "ended"
+    | "cancelled"
+    | "stopped"
+    | "unusable";
   let phase = $state<Phase>("diagnosed");
   let round = $state.raw<LogRepairRound>();
   let targetCount = $state(0);
@@ -51,6 +74,25 @@
   let error = $state("");
   let unknownRevoke = $state(false);
   let kitIsTarget = $state(false);
+  /**
+   * 照会した別のキットの回が、照会の応答の時点で段階 U の保留にあった（期限の後もサーバが示した。
+   * `RepairFound.held`）。端末の時計だけでは切り替えない。
+   */
+  let held = $state(false);
+  /**
+   * 表示している回が段階 U の保留にあると、この端末が初めて観測した時刻（端末自身の時計）。回が変わったら捨て、
+   * 新しく確認した回を起点にする。
+   */
+  let observed = $state<number>();
+  /** 期限に達した通常の回を、同じ回の照会で確かめ直している（一度だけ）。 */
+  let rechecking = false;
+  /** 回の中止の後、前の新しいブラウザの窓が保存を片付けたと応えなかった。 */
+  let notRetired = $state(false);
+  let clock = $state(performance.now());
+  /** 中止が拒否された（L129 の行。理由は推測で示さない）。 */
+  let refused = $state(false);
+  /** 中止の応答の後、このキットで新しい回を始められると照合できた。 */
+  let restartable = $state(false);
   let now = $state(0);
   let channel: RecoveryChannel | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -59,6 +101,7 @@
     list === undefined ? undefined : pendingKitRevocation(list, kit.key, now),
   );
   const remaining = $derived(round === undefined ? 0 : Math.max(0, round.expires_at - now));
+  const overdue = $derived(observed !== undefined && clock - observed >= REPAIR_OVERDUE_MS);
   const authors = $derived(targets.filter((target) => target.reason === "author"));
   const descendants = $derived(targets.filter((target) => target.reason === "descendant"));
 
@@ -85,6 +128,12 @@
     now = kit.now();
     timer = setInterval(() => {
       now = kit.now();
+      clock = performance.now();
+      // 照会した通常の回が期限に達した。表示は端末の時計で切り替えず、同じ回をサーバに照会し直す。
+      if (phase === "other" && !held && remaining === 0 && !busy && !rechecking) {
+        rechecking = true;
+        void recheckOther();
+      }
     }, 1000);
     void refreshList();
   });
@@ -131,12 +180,12 @@
       status = "現行の規則で範囲を確かめ、復旧の回を始めています。";
       try {
         const begun = await kit.begin(replace);
-        round = begun.round;
-        targetCount = begun.targetCount;
         if (begun.kind === "other") {
-          phase = "other";
+          showOther(begun);
           return;
         }
+        round = begun.round;
+        targetCount = begun.targetCount;
         expired = begun.expiredKits;
         storedRevoke = begun.storedRevoke;
         unknownRevoke = false;
@@ -173,18 +222,95 @@
     });
   }
 
+  /** 照会した別のキットの回を表示する。保留を初めて観測した時刻から 30 分を測る。 */
+  function showOther(found: { round: LogRepairRound; targetCount: number; held: boolean }) {
+    if (phase !== "other" || round === undefined || !sameRepairRound(round, found.round))
+      observed = undefined;
+    round = found.round;
+    targetCount = found.targetCount;
+    held = found.held;
+    if (held) observed ??= performance.now();
+    else observed = undefined;
+    refused = false;
+    phase = "other";
+  }
+
+  /** 期限に達した通常の回を照会し直す。同じ回が保留で返れば保留の表示に、終わっていれば終了に、根拠が無ければ停止に。 */
+  async function recheckOther() {
+    const shown = round;
+    try {
+      if (shown === undefined) return;
+      const found = await kit.discover();
+      if (sameRepairRound(found.round, shown) && !found.held) return;
+      showOther(found);
+    } catch (cause) {
+      // 回が無い（世代 0 の照会に available）ことは、この回が終わったことの自分の要求への応答。
+      if (cause instanceof ApiFailure && cause.code === "conflict") phase = "ended";
+      else phase = "stopped";
+    } finally {
+      rechecking = false;
+    }
+  }
+
   function cancel() {
     const target = round;
     if (target === undefined) return;
+    if (phase === "other" && held) {
+      cancelHeld(target);
+      return;
+    }
     void run(async () => {
       status = "この復旧を中止しています。";
+      refused = false;
       try {
+        // 送る本文は表示した回そのもの（サーバは占有中の回と一致しなければ拒否する）。
         await kit.cancel(target);
         phase = "ended";
+      } catch (cause) {
+        // サーバが拒否した（通信の途絶でない）中止は、理由を推測せずに拒否の文だけを出す。
+        if (phase === "other" && cause instanceof ApiFailure && cause.code !== "network") {
+          refused = true;
+          return;
+        }
+        throw cause;
       } finally {
         status = "";
       }
     });
+  }
+
+  /**
+   * L129-2 の保留中の中止。表示した回（ID と世代）に結び、送る直前の照会で同じ回が段階 U の保留にある場合だけ送る。
+   * 別の回や保留でない回が返ったら送らず、表示を更新して、改めて利用者の操作を待つ。
+   */
+  function cancelHeld(shown: LogRepairRound) {
+    void run(async () => {
+      status = "この復旧を中止しています。";
+      refused = false;
+      try {
+        const found = await kit.discover();
+        if (!sameRepairRound(found.round, shown) || !found.held) {
+          showOther(found);
+          return;
+        }
+        await kit.cancel(shown);
+        await cancelled(found.outside);
+      } catch (cause) {
+        if (cause instanceof ApiFailure && cause.code !== "network") {
+          refused = true;
+          return;
+        }
+        throw cause;
+      } finally {
+        status = "";
+      }
+    });
+  }
+
+  /** 中止の応答を受け取った（L129 の行）。新しい回の資格を照合できた場合だけ、再開の案内を出す。 */
+  async function cancelled(eligible: boolean) {
+    restartable = await kit.canRestart(eligible);
+    phase = "cancelled";
   }
 
   function cancelOwnReservation() {
@@ -215,6 +341,13 @@
         phase = "published";
       } catch (cause) {
         phase = "revoked";
+        if (cause instanceof RepairActivationConflict) {
+          // 同じ回では N の保存を確定できず、回は中止した（docs/i6-log-repair.md「N の活性化中の期限」）。
+          // 新しい世代の回から始め直す。このキットは begin の範囲の照合で T の外と確かめている。
+          notRetired = !cause.retired;
+          await cancelled(true);
+          return;
+        }
         opened.reportFailure(cause);
         throw cause;
       } finally {
@@ -244,12 +377,20 @@
     {/if}
     <p><button type="button" disabled={busy} onclick={() => begin()}>復旧を始める</button></p>
   {:else if phase === "other" && round}
-    <p class="warning" role="status">{repairOccupied(targetCount)}</p>
-    <p>残り {minutes(remaining)}</p>
+    {#if held}
+      <p class="warning" role="status">{repairInProgress(targetCount)}</p>
+    {:else}
+      <p class="warning" role="status">{repairOccupied(targetCount)}</p>
+      <p>残り {minutes(remaining)}</p>
+    {/if}
+    {#if overdue}
+      <p class="error" role="alert">{REPAIR_OVERDUE}</p>
+    {/if}
+    {#if refused}
+      <p class="error" role="alert">{REPAIR_CANCEL_REFUSED}</p>
+    {/if}
     <p>
-      <button type="button" disabled={busy || remaining === 0} onclick={cancel}>
-        この復旧を中止する
-      </button>
+      <button type="button" disabled={busy} onclick={cancel}>この復旧を中止する</button>
     </p>
   {:else if phase === "own" && round}
     <p>残り {minutes(remaining)}（延長はできません）</p>
@@ -338,6 +479,21 @@
         このキットで復旧を始める
       </button>
     </p>
+  {:else if phase === "stopped"}
+    <p class="warning" role="status">{REPAIR_STOPPED}</p>
+  {:else if phase === "cancelled"}
+    <p role="status">{REPAIR_CANCELLED}</p>
+    {#if notRetired}
+      <p class="warning" role="status">{REPAIR_BROWSER_NOT_RETIRED}</p>
+    {/if}
+    {#if restartable}
+      <p>{REPAIR_CANCELLED_RESTART}</p>
+      <p>
+        <button type="button" disabled={busy} onclick={() => begin()}>
+          このキットで復旧を始める
+        </button>
+      </p>
+    {/if}
   {:else if phase === "unusable"}
     <p class="error" role="alert">{REPAIR_UNUSABLE}</p>
     {#if kitIsTarget}<p>{REPAIR_KIT_TARGET}</p>{/if}

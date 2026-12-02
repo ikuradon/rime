@@ -26,6 +26,7 @@
   import SaveKit, { readFile, MAX_KIT_BYTES } from "./SaveKit.svelte";
   import LostBrowser from "./LostBrowser.svelte";
   import Repair from "./Repair.svelte";
+  import RepairPending from "./RepairPending.svelte";
   import { RepairKit, repairTargetCount } from "../../../web/src/lib/account/repair-kit.ts";
   import { RepairUnavailable } from "../../../web/src/lib/sync/repair-diagnosis.ts";
   import {
@@ -34,12 +35,22 @@
     REPAIR_SERIES,
     REPAIR_STOPPED,
     REPAIR_UNUSABLE,
-    repairInProgress,
   } from "../../../web/src/lib/ui/repair-text.ts";
 
   let kit = $state.raw<RecoveryKit>();
   let repair = $state.raw<RepairKit>();
   let repairNotice = $state<string[]>([]);
+  /** 一覧の件数だけを照合でき、ログの読取りが 503（L129 の行）。 */
+  let pending = $state.raw<{ count: number }>();
+  /**
+   * 上の状態を、このページが初めて観測した時刻（端末の時計）。照合し直しても同じ状態（503 と件数）が続く間だけ保ち、
+   * 別の結果になったら捨てる（前の未確認の時刻を、通常の回や別の回へ持ち越さない）。
+   */
+  let unconfirmedSince = $state<number>();
+  /** 直前の照合までに観測していた上の時刻（照合し直しの間だけ）。 */
+  let previousSince: number | undefined;
+  /** 上の状態で、中止の導線と再確認のために保つキットのファイル（ページを閉じると消える）。 */
+  let pendingFile: Uint8Array | undefined;
   let logBasis = $state("");
   let capacity = $state.raw<BrowserSlotsFull>();
   let db: Connection | undefined;
@@ -68,11 +79,38 @@
     publishing: "新しい端末が権限ログを公開しています。",
   };
 
+  function forgetPending() {
+    pending = undefined;
+    pendingFile?.fill(0);
+    pendingFile = undefined;
+  }
+
   async function checkFile(event: Event & { currentTarget: HTMLInputElement }) {
     const input = event.currentTarget;
     const file = input.files?.[0];
     input.value = "";
     if (!file || busy) return;
+    // 別のファイルを選んだら、前のファイルで観測した時刻は使わない。
+    forgetPending();
+    unconfirmedSince = undefined;
+    await checkKit(() =>
+      file.size === 0 || file.size > MAX_KIT_BYTES ? Promise.resolve(null) : readFile(file),
+    );
+  }
+
+  /** L129 の再確認。同じファイルで照合し直す（初めて観測した時刻は保つ）。 */
+  function recheck() {
+    const file = pendingFile;
+    if (file === undefined || busy) return;
+    pendingFile = undefined;
+    pending = undefined;
+    void checkKit(() => Promise.resolve(file));
+  }
+
+  /** `read` が null なら、ファイルの大きさが範囲の外。 */
+  async function checkKit(read: () => Promise<Uint8Array | null>) {
+    previousSince = unconfirmedSince;
+    unconfirmedSince = undefined;
     kit?.free();
     kit = undefined;
     repair?.free();
@@ -84,13 +122,13 @@
     try {
       if (window.location.origin !== kitOrigin || window.top !== window)
         throw new Error("kit_origin");
-      if (file.size === 0 || file.size > MAX_KIT_BYTES) {
+      const bytes = await read();
+      if (bytes === null) {
         error = "64 KB 以下の復旧キットファイルを選んでください。";
         status = "";
         return;
       }
       db ??= new Connection({ name: "rime-kit", onBlocked: onStorageBlocked });
-      const bytes = await readFile(file);
       try {
         const basis = parseLogBasis(logBasis);
         let opened: RecoveryKit;
@@ -138,7 +176,10 @@
       // 一覧で照合できた回と件数だけを示す。
       const count = await repairTargetCount(await loadKitWasm(), webOrigin, bytes).catch(() => {});
       if (count === undefined) return false;
-      repairNotice = [repairInProgress(count)];
+      unconfirmedSince = previousSince ?? performance.now();
+      pendingFile?.fill(0);
+      pendingFile = bytes.slice();
+      pending = { count };
       status = "";
       return true;
     }
@@ -316,8 +357,31 @@
     replacement = undefined;
   }
 
+  /** L129 の中止の導線。保留中なら、適格なキットは公開鎖を読んで診断し、回を照会できる。 */
+  async function openPending(): Promise<RepairKit | undefined> {
+    const file = pendingFile;
+    if (file === undefined) throw new Error("kit_file");
+    db ??= new Connection({ name: "rime-kit", onBlocked: onStorageBlocked });
+    const bytes = file.slice();
+    try {
+      const result = await RepairKit.open(
+        await loadKitWasm(),
+        db,
+        webOrigin,
+        bytes,
+        undefined,
+        undefined,
+        parseLogBasis(logBasis),
+      );
+      return result.kind === "failed" ? result.kit : undefined;
+    } finally {
+      bytes.fill(0);
+    }
+  }
+
   onDestroy(() => {
     disposed = true;
+    forgetPending();
     kit?.free();
     repair?.free();
     channel?.close();
@@ -367,6 +431,18 @@
     </button>
     {#if repair}
       <Repair kit={repair} />
+    {:else if pending && unconfirmedSince !== undefined}
+      <RepairPending
+        count={pending.count}
+        since={unconfirmedSince}
+        open={openPending}
+        onrecheck={recheck}
+        onrestart={(opened) => {
+          forgetPending();
+          if (disposed) opened.free();
+          else repair = opened;
+        }}
+      />
     {/if}
     {#each repairNotice as notice (notice)}
       <p role="status" class="status">{notice}</p>
@@ -382,7 +458,7 @@
       />
     {/if}
   {/if}
-  {#if !ready && !creating && !repair}
+  {#if !ready && !creating && !repair && !pending}
     <h2>復旧キットを作る</h2>
     <p>
       Rime を使っているブラウザがあれば、最初のキットの作成や、すでにあるキットの更新ができます。

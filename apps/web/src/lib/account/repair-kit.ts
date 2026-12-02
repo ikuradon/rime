@@ -41,6 +41,7 @@ import {
   type ResharedPair,
   type ReshareSource,
 } from "./index.ts";
+import { cancelEnrollment } from "./initial.ts";
 import type { KitWasm, RecoveryRecipient } from "./recovery-kit.ts";
 import { registrationClient } from "./writer-client.ts";
 
@@ -74,7 +75,32 @@ export type RepairBegin =
       kind: "other";
       round: LogRepairRound;
       targetCount: number;
+      /** このキットが、照会した回の範囲（認証済みの登録の根拠から求めた S と D）の外にある。 */
+      outside: boolean;
+      /** 照会の応答の時点で、回が段階 U の保留にある（`RepairFound.held`）。 */
+      held: boolean;
     };
+
+/** 回を始めずに照会した、占有中の回（L129-2 の保留中の照会を含む）。 */
+export interface RepairFound {
+  round: LogRepairRound;
+  targetCount: number;
+  /** このキットが、照会した回の範囲（S と D）の外にある。 */
+  outside: boolean;
+  /**
+   * 照会を送る前に同じサーバから受け取った時刻（`GET /v1/server` の `server_time`）が回の固定の期限に達しており、
+   * その後の照会がその回を返した。サーバは通常の回を期限で閉じてから照会に答え（`expire_log_repair`）、公開 intent
+   * が残る間の照会には段階 U の保留（`held`）のときだけ答える（L129-2 の `held_repair_control`）。そのため、この二つが
+   * そろうことは段階 U の保留の根拠になる。端末の推定の時刻（`ApiClient.now`）は使わない。根拠がそろわなければ
+   * false（期限の前の保留は区別できず、通常の占有として扱う）。
+   */
+  held: boolean;
+}
+
+/** 同じ回（ID と世代）か。 */
+export function sameRepairRound(a: LogRepairRound, b: LogRepairRound): boolean {
+  return a.repair_id === b.repair_id && a.generation === b.generation;
+}
 
 /** キットの失効の予約（L73「キットの失効予約を確認」）。期限を過ぎたものは返さない。 */
 export function pendingKitRevocation(list: DeviceList, key: string, now: number) {
@@ -103,6 +129,27 @@ export async function repairTargetCount(
   } finally {
     source.key.free();
   }
+}
+
+/** 確定しなかった旧い再共有の登録を閉じ、その再送の材料を片付ける（同じ回で再共有し直す前）。 */
+async function closeOffers(
+  db: DbSource,
+  api: ApiClient,
+  saved: Offers,
+  purposes: readonly KeyPurpose[],
+): Promise<void> {
+  for (const purpose of purposes) {
+    const { enrollmentId } = saved.pairs[purpose];
+    // oxlint-disable-next-line eslint/no-await-in-loop -- each stale enrollment closes before the next offer
+    await cancelEnrollment(api, enrollmentId).catch(ignoreClosed);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- see above
+    await finishReshare(db, api, enrollmentId, saved.ops[purpose]);
+  }
+}
+
+function ignoreClosed(error: unknown): void {
+  if (!(error instanceof ApiFailure && ["enrollment_closed", "not_found"].includes(error.code)))
+    throw error;
 }
 
 function sameRound(a: LogRepairRound | undefined, b: LogRepairRound): boolean {
@@ -209,7 +256,7 @@ export class RepairKit {
 
   /** 開始の入口で現行の規則に揃え、回を始める（または占有中の回を照会する）。 */
   async begin(replace?: LogRepairRound): Promise<RepairBegin> {
-    await checkServerRules(this.client);
+    const serverTime = await checkServerRules(this.client);
     const { previous, failed, head } = this.diagnosis;
     const control = new RepairControl(this.client);
     const begun = await control.begin(
@@ -218,8 +265,7 @@ export class RepairKit {
       (replace?.generation ?? 0) + 1,
       replace,
     );
-    if (begun.kit !== this.key)
-      return { kind: "other", round: begun.round, targetCount: begun.repair_target_count };
+    if (begun.kit !== this.key) return { kind: "other", ...this.found(begun, serverTime) };
     if (!sameRound(this.begun?.round, begun.round)) {
       // 回が変われば、前の回の失効・N・期限の照合を使わない。
       this.revoked = undefined;
@@ -246,6 +292,48 @@ export class RepairKit {
       expiredKits: begun.expired_kits,
       storedRevoke: this.storedRevoke,
     };
+  }
+
+  /**
+   * 回を始めずに、占有中の回を照会する（世代 0。回が無ければ conflict で止まり、新しい回は始まらない）。
+   * 保留中（L129-2）も、適格なキットはこの照会で回を知り、中止の本文に署名できる。
+   */
+  async discover(): Promise<RepairFound> {
+    const serverTime = await checkServerRules(this.client);
+    const { previous, failed, head } = this.diagnosis;
+    const begun = await new RepairControl(this.client).discover(this.accountId, {
+      rules_id: currentSyncRules().rules_id,
+      previous: previous.head,
+      failed,
+      head,
+    });
+    return this.found(begun, serverTime);
+  }
+
+  /** `serverTime` は、この照会を送る前に同じサーバから受け取った時刻（`RepairFound.held`）。 */
+  private found(begun: Begun, serverTime: number): RepairFound {
+    const range = this.range(begun);
+    try {
+      const outside = !range.authors.includes(this.key) && !range.descendants.includes(this.key);
+      const held = serverTime >= begun.round.expires_at;
+      return { round: begun.round, targetCount: begun.repair_target_count, outside, held };
+    } finally {
+      range.free();
+    }
+  }
+
+  /**
+   * 中止の応答を受け取った後、このキットが新しい回を始められるかを照合する（L129 の「中止の応答を受け取った」の行）。
+   * P の recoverer であることは、サーバがこのキットの中止を受け付けた（自分の要求への応答）ことで、T の外は回の
+   * 登録の根拠から求めた範囲で、有効であることは認証済みの一覧で確かめる。どれかを確かめられなければ false。
+   */
+  async canRestart(outside: boolean): Promise<boolean> {
+    if (!outside) return false;
+    try {
+      return pendingOrActive(await this.list(), this.key, this.client.now());
+    } catch {
+      return false;
+    }
   }
 
   private range(begun: Begun) {
@@ -358,6 +446,13 @@ export class RepairKit {
     return new Set([...keys.authors, ...keys.descendants]);
   }
 
+  /** 自分の回を中止する（N の保存の確定を同じ回で続けられないとき）。 */
+  async cancelRound(): Promise<void> {
+    const begun = this.begun;
+    if (begun === undefined) failure();
+    await this.cancel(begun.round);
+  }
+
   async cancel(round: LogRepairRound): Promise<void> {
     await new RepairControl(this.client).cancel(round);
     await this.forgetRevoke(round).catch(() => {});
@@ -414,6 +509,60 @@ export class RepairKit {
       const pairs = { user, signer: await offer("signer") };
       await saveRecoveryState(this.db, slot, { pairs, ops });
       this.recipient = deviceKey;
+    } finally {
+      await this.release();
+    }
+  }
+
+  /**
+   * N の保存の確定が、別のキットの期限の墓標による用途の一覧の版の競合になった後（docs/i6-log-repair.md「N の活性化中の
+   * 期限」）、同じ回で同じ N に、確定しなかった用途だけを再共有し直す。N が確定済みの user を示した場合は、前に
+   * 再共有した user と同じ持ち分であることを確かめて残し、signer だけを作り直す。確定しなかった旧い登録は先に閉じる。
+   * 回の期限・N の束縛・失効の確定はサーバが再共有の開始で照合する（別の N や回の外へは結べない）。
+   */
+  async reoffer(recipient: RecoveryRecipient, signal?: AbortSignal): Promise<void> {
+    if (
+      this.revoked === undefined ||
+      this.lease !== undefined ||
+      recipient.invite === null ||
+      this.recipient === undefined ||
+      recipient.deviceKey !== this.recipient
+    )
+      failure();
+    this.lease = await acquireRegistration(this.connection, {
+      kind: "kit-offer",
+      origin: this.client.origin,
+      expected: null,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    try {
+      const { invite, deviceKey, retainedUser } = recipient;
+      if (pairingInvite(invite, this.api.origin).device_key !== deviceKey) failure();
+      const slot = this.slot(deviceKey);
+      const saved = await getRecoveryState<Offers>(this.db, slot);
+      if (saved === undefined) failure();
+      if (retainedUser !== null && retainedUser !== saved.pairs.user.pairId) failure();
+      const redo: KeyPurpose[] = retainedUser === null ? ["user", "signer"] : ["signer"];
+      await closeOffers(this.db, this.api, saved, redo);
+      const source = { ...this.source, anchor: this.diagnosis.anchor };
+      const pairs = { ...saved.pairs };
+      const ops = { ...saved.ops };
+      for (const purpose of redo) {
+        ops[purpose] = reshareOperation();
+        // oxlint-disable-next-line eslint/no-await-in-loop -- one wasm share at a time, in purpose order
+        pairs[purpose] = await offerReshare(
+          this.wasm,
+          this.db,
+          this.api,
+          source,
+          invite,
+          "Recovered browser",
+          "browser",
+          purpose,
+          ops[purpose],
+        );
+      }
+      await saveRecoveryState(this.db, slot, { pairs, ops });
     } finally {
       await this.release();
     }
@@ -562,6 +711,14 @@ export class RepairKit {
     void this.release().catch(() => {});
     this.source.key.free();
   }
+}
+
+function pendingOrActive(list: DeviceList, key: string, now: number): boolean {
+  const self = list.devices.find((device) => device.device_key === key);
+  return (
+    self?.state === "active" ||
+    (self?.state === "revocation_pending" && (self.revocation_at ?? 0) > now)
+  );
 }
 
 /** 新しい世代の役割。対象・期限切れ・使ったキットを除いた、今の有効な端末とキット。 */

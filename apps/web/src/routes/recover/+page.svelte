@@ -20,7 +20,11 @@
     type RecoveryStep,
   } from "../../lib/account/recovery-flow.ts";
   import { Connection } from "../../lib/storage/index.ts";
-  import { receiveRepair, type RepairStep } from "../../lib/account/repair-flow.ts";
+  import {
+    receiveRepair,
+    RepairRoundCancelled,
+    type RepairStep,
+  } from "../../lib/account/repair-flow.ts";
   import { RepairUnconfirmed } from "../../lib/sync/repair-publish.ts";
   import { ApiFailure } from "../../lib/api/index.ts";
   import {
@@ -28,6 +32,7 @@
     REPAIR_OVERDUE,
     REPAIR_OVERDUE_MS,
     REPAIR_UNCONFIRMED,
+    repairCancelledByKit,
   } from "../../lib/ui/repair-text.ts";
 
   let status = $state("");
@@ -38,6 +43,8 @@
   let framed = $state(false);
   let repairing = $state(false);
   let repairDone = $state(false);
+  /** K から、同じ回を中止したと知らせを受けた（`retired` はこの試みの保存を片付けたか）。 */
+  let repairCancelled = $state.raw<{ retired: boolean }>();
   /** 回の証拠はあるが、H+1 をまだ確かめられない（L73 の汎用の表示のまま）。 */
   let repairPending = $state(false);
   /** L129: 公開の結果を確かめられないまま保つ再送。端末自身が最初に観測した時刻から 30 分を測る。 */
@@ -149,6 +156,10 @@
       if (cause instanceof RepairUnconfirmed && recipient !== undefined) {
         keep = true;
         holdUnconfirmed(cause, recipient, db);
+        return;
+      }
+      if (cause instanceof RepairRoundCancelled) {
+        repairCancelled = { retired: cause.retired };
         return;
       }
       throw cause;
@@ -311,6 +322,8 @@
     <div class="actions">
       <button type="button" disabled={busy} onclick={() => void confirmAgain()}>確認し直す</button>
     </div>
+  {:else if repairCancelled}
+    <p class="warning" role="status">{repairCancelledByKit(repairCancelled.retired)}</p>
   {:else if done && repairDone}
     <p class="success" role="status">{REPAIR_DONE}</p>
     <p><a class="button" href={resolve("/devices")}>端末一覧を開く</a></p>

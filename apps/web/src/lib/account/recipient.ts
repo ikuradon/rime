@@ -27,7 +27,7 @@ import {
 import { accountReady, devices } from "./devices.ts";
 import { rememberDevice } from "./registration.ts";
 import { invalidReply, purposes, StorageCheck } from "./protocol.ts";
-import { pendingEnrollments, restartPairingState } from "./pairing-state.ts";
+import { pendingEnrollments, restartPairingState, restartRepairPairing } from "./pairing-state.ts";
 import { checked, isBundle } from "./responses.ts";
 import { probeQrUser, QrRetainedClosed, confirmQrCompletion, verifyQrUser } from "./qr-pin.ts";
 import { QrChecking } from "./qr-cleanup.ts";
@@ -141,6 +141,23 @@ export class RecipientEnrollment {
     const attempt = new RecipientEnrollment(wasm, db, api, key, "browser");
     attempt.pin = state.pin;
     return { status: "pairing", attempt };
+  }
+
+  /**
+   * F9 の N。保存の確定が版の競合になった後、同じ鍵で新しい招待を作る。確定済みの user は残し、
+   * 確定しなかった用途（user が無ければ両方）だけを同じ回で受け直す。
+   */
+  static async restartRepair(
+    wasm: AccountWasm,
+    db: DbSource,
+    api: ApiClient,
+    key: DeviceKey,
+  ): Promise<RecipientEnrollment> {
+    if (api.signer?.publicKey !== key.publicKey) throw new ApiFailure("invalid_request");
+    const pin = await restartRepairPairing(wasm, db, api, key);
+    const attempt = new RecipientEnrollment(wasm, db, api, key, "browser");
+    attempt.pin = pin;
+    return attempt;
   }
 
   retainedUserPair(): string | undefined {
@@ -357,10 +374,10 @@ export class RecipientEnrollment {
    * 二用途の保存だけを確かめ、登録の完了は公開の後に回す。識別は公開に使うので残す。
    */
   async finishRepairBrowser(storage?: PersistentStorage): Promise<PairingIdentity> {
-    if (this.qrWriter !== undefined || this.pin !== undefined)
-      throw new ApiFailure("invalid_request");
+    if (this.qrWriter !== undefined) throw new ApiFailure("invalid_request");
     const identity = await this.prepare();
-    await this.confirmBrowser("user");
+    // 同じ回で受け直した場合（restartRepair）は、確定済みの user を残して signer だけを確定する。
+    if (!this.pin) await this.confirmBrowser("user");
     await this.confirmBrowser("signer");
     await requestPersistentStorage(storage);
     await this.lease?.end();
