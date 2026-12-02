@@ -153,6 +153,23 @@ export class RepairControl {
     return reply;
   }
 
+  /**
+   * 回を始めずに、占有中の回を照会する（L129-2 の保留中の照会を含む）。世代 0 は次の世代にならないので、
+   * 回が無ければ `available` が返り、新しい回は始まらない。占有中でなければ止める。
+   */
+  async discover(accountId: string, range: LogRepairRange): Promise<Begun> {
+    const reply = await this.post({
+      action: "begin",
+      op_id: opId(),
+      account_id: accountId,
+      repair_id: opId(),
+      generation: 0,
+      range,
+    });
+    if (reply.result !== "begun") throw new ApiFailure("conflict");
+    return reply;
+  }
+
   /** 失効の確定。同じ本文と op_id の再送は保存済みの応答を返す。 */
   revokeBody(
     target: LogRepairRound,

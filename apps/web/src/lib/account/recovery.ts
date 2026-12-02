@@ -68,7 +68,7 @@ export class RecoveryBrowser {
     private readonly api: ApiClient,
     private readonly key: DeviceKey,
     private readonly lease: RegistrationLease,
-    private readonly attempt?: RecipientEnrollment,
+    private attempt?: RecipientEnrollment,
   ) {}
 
   static async open(
@@ -154,6 +154,19 @@ export class RecoveryBrowser {
   /** F9 の N の保存（端末一覧を読まない）。 */
   async activateRepair(storage?: PersistentStorage): Promise<void> {
     await this.attempt?.finishRepairBrowser(storage);
+  }
+
+  /**
+   * F9 の N。別のキットの期限の墓標で保存の確定が版の競合になった後、同じ回の再共有を受け直す新しい招待
+   * （確定済みの user は `retainedUser`）。旧い招待のセッションと開いた持ち分は捨てる。
+   */
+  async restartRepair(): Promise<RecoveryRecipient> {
+    const previous = this.attempt;
+    if (previous === undefined) failure();
+    this.attempt = undefined;
+    previous.free();
+    this.attempt = await RecipientEnrollment.restartRepair(this.wasm, this.db, this.api, this.key);
+    return this.recipient();
   }
 
   /** F9 の N の公開。範囲と grant を自分で検証してから公開し、新しい世代を保存してから登録を終える。 */

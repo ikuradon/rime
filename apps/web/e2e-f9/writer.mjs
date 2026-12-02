@@ -145,3 +145,46 @@ export function storage(server) {
     },
   };
 }
+
+/**
+ * L129 の失敗注入（試験だけ。docs/i6-log-repair.md の試験 3・7 と同じ注入をサーバの保存に直接書く）。N の公開の主 DB の
+ * 取引を落とし（段階 U）、保守の再試行を回の版の不一致で構造的に失敗させて保留にする。
+ */
+export function holdFixture(server) {
+  const directory = dirname(server.kitPath("probe"));
+  const open = (name) => new DatabaseSync(join(directory, name), { timeout: 10_000 });
+  const main = open("main.db");
+  const local = open("local.db");
+  return {
+    /** 公開の記録の挿入を落とす（主 DB の取引は確定しない）。 */
+    interruptPublication() {
+      main.exec(`CREATE TRIGGER interrupt_publication BEFORE INSERT ON log_repair_publications
+        BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;`);
+    },
+    /** 公開 intent が残っている（段階 U）。 */
+    pending() {
+      return local.prepare("SELECT count(*) AS n FROM log_repair_publish_intents").get().n > 0;
+    },
+    breakRetries() {
+      local.exec("UPDATE log_repair_rounds SET revoked = 0 WHERE ended = 0");
+    },
+    held() {
+      return (
+        local.prepare("SELECT count(*) AS n FROM log_repair_holds WHERE state = 'held'").get().n > 0
+      );
+    },
+    restoreRound() {
+      local.exec("UPDATE log_repair_rounds SET revoked = 1 WHERE ended = 0");
+    },
+    /** 回が終わり、公開 intent も保留も残っていない（中止の副 DB の取引）。 */
+    cancelled() {
+      const open = local.prepare("SELECT count(*) AS n FROM log_repair_rounds WHERE ended = 0").get().n;
+      const holds = local.prepare("SELECT count(*) AS n FROM log_repair_holds").get().n;
+      return open === 0 && holds === 0 && !this.pending();
+    },
+    close() {
+      main.close();
+      local.close();
+    },
+  };
+}

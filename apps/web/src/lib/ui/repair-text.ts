@@ -44,6 +44,14 @@ export const REPAIR_OVERDUE =
   "30 分以上、確定を確認できていません。サーバーの運営者に連絡してください。";
 /** L129: 上の状態の 30 分（端末自身が測る）。 */
 export const REPAIR_OVERDUE_MS = 30 * 60 * 1000;
+/** L129（中止あり）: キットの中止が拒否された。理由は推測で示さない。 */
+export const REPAIR_CANCEL_REFUSED =
+  "今は中止できませんでした。時間をおいてもう一度試すか、サーバーの運営者に連絡してください。";
+/** L129（中止あり）: キットが中止の応答を受け取った。 */
+export const REPAIR_CANCELLED =
+  "この復旧を中止しました。失効させた端末とキットは戻りません。新しいブラウザはこの復旧では使えません。";
+/** L129（中止あり）: 上に加え、このキットが新しい回の資格（P の recoverer、有効、T の外）を照合できた場合だけ。 */
+export const REPAIR_CANCELLED_RESTART = "このキットでもう一度復旧を始められます。";
 
 export function repairStarted(count: number): string {
   return `アカウントの復旧が始まりました。失効対象は端末とキットを合わせて ${count} 件です。心当たりがない場合は、端末一覧で復旧の状況を確認してください。`;
