@@ -2,6 +2,11 @@ use std::time::Duration;
 
 use super::*;
 
+#[path = "publication/cancellation.rs"]
+mod cancellation;
+#[path = "publication/discovery.rs"]
+mod discovery;
+
 const INTERRUPT_MAIN: &str =
   "CREATE TRIGGER interrupt_publication BEFORE INSERT ON log_repair_publications
   BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;";
@@ -15,11 +20,18 @@ const INTERRUPT_COMMIT: &str = "CREATE TABLE commit_parent(id INTEGER PRIMARY KE
   END;";
 
 async fn staged(incident: &Incident) -> (LogRepairRound, DeviceKey, PublishEpoch) {
+  staged_round(incident, 1).await
+}
+
+async fn staged_round(
+  incident: &Incident,
+  generation: u64,
+) -> (LogRepairRound, DeviceKey, PublishEpoch) {
   let LogRepairReply::Begun { round, .. } = ok(
     &control(
       &incident.app,
       &incident.kit,
-      &begin(&incident.account, &incident.range, 1),
+      &begin(&incident.account, &incident.range, generation),
       NOW,
     )
     .await,
@@ -500,7 +512,7 @@ async fn assert_closed_sync_after_publish(
 #[tokio::test]
 async fn committed_publication_stays_closed_until_restore_reconciles_it() {
   let incident = Incident::new().await;
-  let (_, browser, request) = staged(&incident).await;
+  let (round, browser, request) = staged(&incident).await;
   bind_prior_browser(&incident);
   let mailbox = d1_test_mailbox(&incident.app, NOW).await;
   let local = local(&incident.files);
@@ -536,8 +548,15 @@ async fn committed_publication_stays_closed_until_restore_reconciles_it() {
   .await;
   local
     .execute(
-      "INSERT INTO log_repair_holds VALUES (?1, 'releasing', 'C', 'temporary', ?2)",
+      "INSERT INTO log_repair_holds VALUES (?1, 'held', 'U', 'temporary', ?2)",
       params![incident.account.to_bytes(), NOW],
+    )
+    .unwrap();
+  discovery::assert_committed_repair_closed(&incident, round).await;
+  local
+    .execute(
+      "UPDATE log_repair_holds SET state = 'releasing', stage = 'C'",
+      [],
     )
     .unwrap();
   let snapshot = incident.files.root.join("committed-repair.db");
