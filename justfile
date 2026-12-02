@@ -69,6 +69,11 @@ test-i6-c3:
 test-f9-rb *args:
   bash scripts/test-f9-rb.sh {{args}}
 
+# F9 recovery through the product UI and the real-server checks of reader and enrollment guards.
+test-f9-integration:
+  just test-f9-rb
+  CARGO_TARGET_DIR="$PWD/target" RIME_REQUIRE_WASM=1 pnpm --filter @rime/web exec vp test run --maxWorkers=1 src/lib/account/repair src/lib/account/recovery-channel.spec.ts src/lib/sync/repair
+
 # Legacy C2 (legacy, API 1), shared C2 (shared, API 2; I6 3a) and shared I3a need the built
 # server, Rust client and wasm package. RIME_C2_LOG_DIR keeps the shared C2 client log (JSON).
 test-signer-e2e:

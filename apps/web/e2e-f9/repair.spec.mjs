@@ -6,9 +6,10 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
-import { createKit, pair, recover, register } from "../e2e-i6/browser.mjs";
+import { createKit, pair, recover, register, replaceKit } from "../e2e-i6/browser.mjs";
 import { stage, test } from "../e2e-i6/flow.mjs";
 import { kitOrigin, webOrigin } from "../e2e-i6/server.mjs";
+import { beginAndRevoke } from "./hold-support.mjs";
 import { readDeviceSecret, storage, writer } from "./writer.mjs";
 
 const ROUND_SECONDS = 30 * 60;
@@ -59,6 +60,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
   });
   const db = storage(server);
   const author = await writer(await readDeviceSecret(owner.page));
+  const originalKeys = server.keys();
   try {
     const account = await author.account();
     await stage("publish the membership with both kits", async () => {
@@ -270,6 +272,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       const [used, other] = kits;
       // 使ったキットは公開と同じ取引で自己失効し、もう一方のキットは T の外に残る。
       expect(state(used.key)).toBe("revoked");
+      expect(state(author.key)).toBe("revoked");
       expect(["active", "revocation_pending"]).toContain(state(other.key));
       expect(
         rows.some(
@@ -286,7 +289,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         }) + "\n",
       );
       expect(seconds).toBeLessThan(ROUND_SECONDS);
-      return Promise.resolve();
+      return expect(author.call("GET", "/v1/sync/records/after/0")).rejects.toThrow(": 403");
     });
 
     await stage(
@@ -304,10 +307,11 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       },
     );
 
+    const restored = await world.newDevice();
+    const replacementFile = server.kitPath("replacement.rime");
     await stage(
       "R-c2: the remaining kit crosses H+1 and recovers a new browser through 4.7",
       async () => {
-        const restored = await world.newDevice();
         await recover(restored, second);
         await shoot(restored.page, "remaining-kit-recovered", pictures);
         const rows = db.devices();
@@ -318,8 +322,45 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
             ({ name, state: current }) => name === "Recovered browser" && current === "active",
           ),
         ).toHaveLength(2);
+        await restored.page.goto(kitOrigin);
+        await replaceKit(restored.page, replacementFile);
+        const replacement = db
+          .devices()
+          .find(({ kit, state }) => kit !== null && state === "active");
+        expect(replacement.kit).toBeGreaterThan(other.kit);
+        expect(server.keys()).toEqual(originalKeys);
       },
     );
+
+    await stage("R-c2: the replacement kit recovers the account through a second H+1", async () => {
+      const newWriter = await restored.context.newPage();
+      await expect
+        .poll(
+          async () => {
+            await newWriter.goto(`${webOrigin}/devices`);
+            return db.published(account);
+          },
+          { timeout: 60_000, intervals: [2_000] },
+        )
+        .toBe(true);
+      const fixtureWriter = await writer(await readDeviceSecret(newWriter));
+      try {
+        await fixtureWriter.appendMarked(Uint8Array.of(0x7b));
+        const kit = await beginAndRevoke(world, replacementFile);
+        const [next] = await Promise.all([
+          kit.context().waitForEvent("page"),
+          button(kit, "新しいブラウザで続ける").click(),
+        ]);
+        await status(next, "この端末で復旧できました。");
+        expect(db.devices().find(({ key }) => key === fixtureWriter.key)?.state).toBe("revoked");
+        expect(server.keys()).toEqual(originalKeys);
+        await paired.page.goto(`${webOrigin}/devices`);
+        await expect(paired.page.getByText("Recovered browser").first()).toBeVisible();
+        await expect(stopped).toHaveCount(0);
+      } finally {
+        fixtureWriter.free();
+      }
+    });
   } finally {
     author.free();
     db.close();

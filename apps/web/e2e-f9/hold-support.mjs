@@ -41,16 +41,23 @@ export async function kitPage(world, file) {
  * オーナーと二つのキット（X の前に保存）を用意し、メンバー版の公開の後、試験専用の書き手で X と後続を記録する。
  * 呼び出し側は `close` で片付ける。
  */
-export async function incident(world) {
+// oxlint-disable-next-line eslint/max-lines-per-function -- setup and failed-setup cleanup own the same fixtures
+export async function incident(world, { reservedKits = 0 } = {}) {
   const { server } = world;
   const owner = await world.newDevice();
   const first = server.kitPath("first.rime");
   const second = server.kitPath("second.rime");
-  await stage("register the owner and save two kits before X", async () => {
+  await stage("register the owner and save kits before X", async () => {
     await register(owner.page);
     await createKit(owner.page, await world.kitPage(), first);
     await owner.page.goto(`${webOrigin}/devices`);
     await createKit(owner.page, await world.kitPage(), second);
+    for (let index = 1; index < reservedKits; index += 1) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- all kits are activated from the same owner window
+      await owner.page.goto(`${webOrigin}/devices`);
+      // oxlint-disable-next-line eslint/no-await-in-loop -- activate each kit before adding the next
+      await createKit(owner.page, await world.kitPage(), server.kitPath(`spare-${index}.rime`));
+    }
   });
   const db = storage(server);
   const fixture = holdFixture(server);
@@ -60,9 +67,25 @@ export async function incident(world) {
     db.close();
     fixture.close();
   };
+  let account;
+  let spares;
   try {
-    const account = await author.account();
-    await stage("publish the membership with both kits", async () => {
+    account = await author.account();
+    spares = db
+      .devices()
+      .filter(({ kit }) => kit !== null)
+      .slice(1, reservedKits + 1)
+      .map(({ key }) => {
+        if (typeof key !== "string") throw new TypeError("expected a kit key");
+        return key;
+      });
+    expect(spares).toHaveLength(reservedKits);
+    for (const key of spares) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- each kit has its own reservation
+      const reply = await author.call("POST", `/v1/devices/${key}/revoke`, {});
+      expect(reply.state).toBe("revocation_pending");
+    }
+    await stage("publish the membership with the kits", async () => {
       await expect
         .poll(
           async () => {
@@ -81,7 +104,7 @@ export async function incident(world) {
     close();
     throw error;
   }
-  return { first, second, db, fixture, close };
+  return { account, first, second, spares, db, fixture, close };
 }
 
 /** 最初のキットが回を始め、同意の後に失効を確定する（N を開く前）。 */
@@ -104,10 +127,14 @@ export async function beginAndRevoke(world, file) {
 }
 
 /** N を開き、主 DB の取引の前で公開を中断する（段階 U）。N の窓を返す。 */
-export async function interruptPublication(used, fixture) {
+export function interruptPublication(used, fixture) {
+  fixture.interruptPublication();
+  return openUnconfirmed(used, fixture);
+}
+
+export async function openUnconfirmed(used, fixture) {
   let opened;
-  await stage("N's publication is interrupted before the main commit (stage U)", async () => {
-    fixture.interruptPublication();
+  await stage("N cannot confirm the publication", async () => {
     const [popup] = await Promise.all([
       used.context().waitForEvent("page"),
       button(used, "新しいブラウザで続ける").click(),

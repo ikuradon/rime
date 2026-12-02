@@ -161,6 +161,41 @@ export function holdFixture(server) {
       main.exec(`CREATE TRIGGER interrupt_publication BEFORE INSERT ON log_repair_publications
         BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END;`);
     },
+    allowPublication() {
+      main.exec("DROP TRIGGER interrupt_publication");
+    },
+    interruptReconciliation() {
+      local.exec(`CREATE TRIGGER interrupt_reconciliation BEFORE DELETE ON log_repair_publish_intents
+        BEGIN SELECT RAISE(ABORT, 'injected reconciliation failure'); END;`);
+    },
+    allowReconciliation() {
+      local.exec("DROP TRIGGER interrupt_reconciliation");
+    },
+    publications() {
+      return main
+        .prepare("SELECT hex(repair_id) AS id, seq FROM log_repair_publications ORDER BY seq")
+        .all();
+    },
+    head() {
+      const head = main.prepare("SELECT max(seq) AS seq FROM sync_entries").get()?.seq;
+      if (typeof head !== "number") throw new TypeError("expected a published log head");
+      return head;
+    },
+    expireKit(key, at) {
+      const updated = main
+        .prepare(
+          "UPDATE devices SET revocation_at = ? WHERE device_key = unhex(?) AND state = 'revocation_pending'",
+        )
+        .run(at, key);
+      if (updated.changes !== 1) throw new Error("expected a scheduled kit revocation");
+    },
+    activePairs(key) {
+      return main
+        .prepare(
+          "SELECT purpose, hex(pair_id) AS pair FROM enrollments WHERE recipient = unhex(?) AND phase = 'active' ORDER BY purpose",
+        )
+        .all(key);
+    },
     /** 公開 intent が残っている（段階 U）。 */
     pending() {
       return local.prepare("SELECT count(*) AS n FROM log_repair_publish_intents").get().n > 0;
@@ -193,8 +228,14 @@ export function holdFixture(server) {
     },
     /** 終わっていない回の世代（無ければ undefined）。 */
     openGeneration() {
-      return local.prepare("SELECT generation AS g FROM log_repair_rounds WHERE ended = 0").get()
-        ?.g;
+      return this.openRound()?.generation;
+    },
+    openRound() {
+      return local
+        .prepare(
+          "SELECT hex(repair_id) AS id, generation, expires_at FROM log_repair_rounds WHERE ended = 0",
+        )
+        .get();
     },
     /** 回が終わり、公開 intent も保留も残っていない（中止の副 DB の取引）。 */
     cancelled() {

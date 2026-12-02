@@ -111,13 +111,27 @@ export async function appendMarked(
   after: SyncHead,
   plaintext: Uint8Array,
 ) {
+  const record = await markedFixtureRecord(owner, after, plaintext);
+  const reply = await owner.api.request<{ result: string }>("POST", "/v1/sync/records", {
+    op_id: opId(),
+    record,
+  });
+  expect(reply.result).toBe("appended");
+  return record.header;
+}
+
+export async function markedFixtureRecord(
+  owner: Pick<Account, "api" | "key" | "accountId">,
+  after: SyncHead,
+  plaintext: Uint8Array,
+) {
   const wasm = await kitWasm();
   const { wraps } = await owner.api.request<SyncKeyWraps>("GET", "/v1/sync/keys/self");
   const wrap = wraps.at(-1);
   if (!wrap) throw new Error("no epoch keys");
   const keys = wasm.openWrap(owner.key, owner.accountId, wrap);
   try {
-    const record = wasm.sealRecord(
+    return wasm.sealRecord(
       owner.key,
       keys,
       {
@@ -128,12 +142,6 @@ export async function appendMarked(
       },
       plaintext,
     );
-    const reply = await owner.api.request<{ result: string }>("POST", "/v1/sync/records", {
-      op_id: opId(),
-      record,
-    });
-    expect(reply.result).toBe("appended");
-    return record.header;
   } finally {
     keys.free();
   }

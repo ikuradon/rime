@@ -11,6 +11,7 @@ import { freshFactory, tab } from "../storage/test-support.ts";
 import { failure, PermissionLogStopped, RepairReregister } from "../sync/failure.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import {
+  carriedTagIndex,
   firstLocalLog,
   observeRepair,
   readLatest,
@@ -51,6 +52,7 @@ import {
   headAfter,
   kitOrigin,
   kitWasm,
+  markedFixtureRecord,
   rotateMarked,
   v2,
   type Server,
@@ -69,6 +71,7 @@ interface World {
   beforeY: LocalLog;
   previous: LocalLog;
   x: SyncHead;
+  alternateX: Awaited<ReturnType<typeof markedFixtureRecord>>;
   ordinary: SyncHead;
   h: SyncHead;
   published: SyncHead;
@@ -148,6 +151,7 @@ beforeAll(async () => {
   const previous = await savedRow(second);
   expect(previous.head).toEqual(await headAfter(owner));
 
+  const alternateX = await markedFixtureRecord(owner, previous.head, Uint8Array.of(0x7b));
   await appendMarked(owner, previous.head, Uint8Array.of(0x7b));
   const x = await headAfter(owner);
   // 範囲の中の通常の checkpoint（試験 9）。
@@ -178,6 +182,7 @@ beforeAll(async () => {
     beforeY,
     previous,
     x,
+    alternateX,
     ordinary,
     h,
     published,
@@ -197,6 +202,83 @@ afterAll(async () => {
   for (const db of current.dbs) db.close();
   await current.server.close();
 });
+
+test.skipIf(!available)(
+  "R-c2 8: matching rereads must also match the first view of X",
+  async () => {
+    const { previous, alternateX } = required();
+    const row = structuredClone(previous);
+    const seen = { kind: "record", record: alternateX } as const;
+    // The first view is a separate, offline fixture. The real server serves the same X on both rereads.
+    expect((await observeRepair(reader(), row, seen)).kind).toBe("unstable");
+    expect(row).toEqual(previous);
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2: a public-only H+1 discards P's plaintext and epoch key",
+  async () => {
+    const { previous, published, server, wasm } = required();
+    expect(previous.state).toBeDefined();
+    expect(previous.wrap).toBeDefined();
+    const publicKeyOnly = wasm.DeviceKey.generate();
+    let publicOnly = false;
+    try {
+      const authenticated = reader(async (input, init) => {
+        const response = await server.forward(input, init);
+        if (requestUrl(input).endsWith(`/v1/sync/checkpoints/${published.seq}/wraps`))
+          publicOnly = true;
+        return response;
+      });
+      const row = structuredClone(previous);
+      const trace: RepairTrace = { crossed: [] };
+      // Exercise the fallback with the authentic published checkpoint and an identity with no matching wrap.
+      const candidateReader = {
+        ...authenticated,
+        api: until(authenticated.api, published),
+        get key() {
+          return publicOnly ? publicKeyOnly : authenticated.key;
+        },
+      };
+      await readLatest(candidateReader, row, 0, undefined, published, trace);
+      expect(trace.crossed.map(({ head }) => head)).toEqual([published]);
+      expect(row.head).toEqual(published);
+      expect(row.state).toBeUndefined();
+      expect(row.wrap).toBeUndefined();
+    } finally {
+      publicKeyOnly.free();
+    }
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2: the carried tag list must match the recovered plaintext",
+  async () => {
+    const { previous, published } = required();
+    const authenticated = reader();
+    const row = structuredClone(previous);
+    await readLatest(
+      { ...authenticated, api: until(authenticated.api, published) },
+      row,
+      0,
+      undefined,
+      published,
+    );
+    const { state, wrap } = row;
+    const entry = row.entries.get(published.seq);
+    if (state === undefined || wrap === undefined || entry?.kind !== "checkpoint")
+      throw new Error("expected an opened recovery checkpoint");
+    const tags = [...(entry.requests?.keys() ?? []), ...(entry.approvalRecords?.keys() ?? [])];
+    expect(tags.length).toBeGreaterThan(0);
+    expect(carriedTagIndex(authenticated, state, wrap, tags).approvalRecords).toEqual(
+      entry.approvalRecords,
+    );
+    expect(() => carriedTagIndex(authenticated, state, wrap, tags.slice(1))).toThrow();
+  },
+  120_000,
+);
 
 test.skipIf(!available)(
   "R-c2 2 and 3: the remaining kit crosses H+1 and a 4.7 browser receives the H+1 anchor",
