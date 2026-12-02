@@ -1,11 +1,12 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return, typescript/restrict-template-expressions, typescript/prefer-promise-reject-errors, unicorn/prefer-add-event-listener, eslint/no-await-in-loop -- Standalone Chromium fixture uses Playwright and SQLite values. */
-/* oxlint-disable eslint/max-lines-per-function, eslint/max-statements -- The scenario follows the product workflow from the incident to the new browser. */
+/* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, eslint/max-statements -- The scenario follows the product workflow from the incident to the new browser and the R-c2 readers. */
 // F9 R-b: 製品の Chromium で、キットの診断 → 回の開始 → 開始の案内（端末一覧）→ 別の適格なキットによる中止 →
 // 自分の回 → 対象の確認と同意 → 失効 → 新しいブラウザへの二用途の再共有 → 公開、を通す。固定の 30 分に収まるかを測る。
+// R-c2: 公開の後、T の外のブラウザ（X で止まっていた）が H+1 を越えて再開し、残るキットが 4.7 で新しいブラウザを復旧する。
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
-import { createKit, register } from "../e2e-i6/browser.mjs";
+import { createKit, pair, recover, register } from "../e2e-i6/browser.mjs";
 import { stage, test } from "../e2e-i6/flow.mjs";
 import { kitOrigin, webOrigin } from "../e2e-i6/server.mjs";
 import { readDeviceSecret, storage, writer } from "./writer.mjs";
@@ -46,13 +47,15 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
   const pictures = info.repeatEachIndex === 0;
   const { server } = world;
   const owner = await world.newDevice();
+  const paired = await world.newDevice();
   const first = server.kitPath("first.rime");
   const second = server.kitPath("second.rime");
-  await stage("register the owner and save two kits", async () => {
+  await stage("register the owner, save two kits and pair a browser outside T", async () => {
     await register(owner.page);
     await createKit(owner.page, await world.kitPage(), first);
     await owner.page.goto(`${webOrigin}/devices`);
     await createKit(owner.page, await world.kitPage(), second);
+    await pair(owner.page, paired.page);
   });
   const db = storage(server);
   const author = await writer(await readDeviceSecret(owner.page));
@@ -79,8 +82,31 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
     const kits = db.devices().filter(({ kit }) => kit !== null);
     expect(kits).toHaveLength(2);
 
-    // 回の占有中は、占有したキット以外はログを読めない（サーバが 503）。別のキットで中止するには、回の前に
-    // 診断して P・X・H を持っている必要がある（報告の DECISION_NEEDED）。ここでは先に診断しておく。
+    const stopped = paired.page
+      .getByRole("alert")
+      .filter({ hasText: "アプリの許可を確認できなかったため" });
+    await stage("the paired browser outside T stops at X", async () => {
+      // 読取りは読み込みの後に非同期で進むので、読み込みごとに表示を待つ。
+      await expect
+        .poll(
+          async () => {
+            await paired.page.goto(webOrigin);
+            return stopped
+              .first()
+              .waitFor({ timeout: 10_000 })
+              .then(
+                () => true,
+                () => false,
+              );
+          },
+          { timeout: 90_000, intervals: [1_000] },
+        )
+        .toBe(true);
+      await shoot(paired.page, "paired-stopped", pictures);
+    });
+
+    // L138 により、回の占有中も公開 intent の前なら、T の外の適格なキットは公開鎖を読んで診断・照会・中止できる
+    // （下の「a kit never diagnosed before the round」）。ここでは回の前に診断したキットの経路も確かめる。
     await stage("a basis from another account is rejected before F9 (high 2)", async () => {
       const page = await world.kitPage();
       await page.goto(kitOrigin);
@@ -262,6 +288,38 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       expect(seconds).toBeLessThan(ROUND_SECONDS);
       return Promise.resolve();
     });
+
+    await stage(
+      "R-c2: the paired browser verifies X..H itself, saves H+1 and resumes",
+      async () => {
+        // X で止まった表示のまま（読み込み直さない）のページで確認し直し、表示が消えること（読み直して H+1 を
+        // 保存した）を待つ。周期の確認が先に消していれば、押さずに同じ結果を確かめる。
+        const retry = button(paired.page, "もう一度確認する");
+        if ((await retry.count()) > 0) await retry.first().click();
+        await expect(stopped).toHaveCount(0, { timeout: 60_000 });
+        await expect(paired.page.getByText("登録し直してください")).toHaveCount(0);
+        await paired.page.goto(`${webOrigin}/devices`);
+        await expect(paired.page.getByText("Recovered browser").first()).toBeVisible();
+        await shoot(paired.page, "paired-resumed", pictures);
+      },
+    );
+
+    await stage(
+      "R-c2: the remaining kit crosses H+1 and recovers a new browser through 4.7",
+      async () => {
+        const restored = await world.newDevice();
+        await recover(restored, second);
+        await shoot(restored.page, "remaining-kit-recovered", pictures);
+        const rows = db.devices();
+        const [, other] = kits;
+        expect(rows.find((row) => row.key === other.key)?.state).toBe("revoked");
+        expect(
+          rows.filter(
+            ({ name, state: current }) => name === "Recovered browser" && current === "active",
+          ),
+        ).toHaveLength(2);
+      },
+    );
   } finally {
     author.free();
     db.close();

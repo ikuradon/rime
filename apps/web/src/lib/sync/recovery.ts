@@ -1,4 +1,4 @@
-import type { DeviceList, SyncHead, SyncKeyWraps } from "@rime/api-types";
+import type { DeviceList, SyncHead, SyncKeyWraps, SyncRecords } from "@rime/api-types";
 import type { ResharedPair, ReshareSource } from "../account/reshare.ts";
 import {
   checkpointState,
@@ -6,22 +6,27 @@ import {
   readCheckpoint,
   writableCheckpointVersion,
 } from "./checkpoint.ts";
-import { firstLocalLog, readLatest, type Reader } from "./read.ts";
+import { firstLocalLog, readLatest, type CrossedRepair, type Reader } from "./read.ts";
 import { emptyState, provisionalId } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
 import type { RecoveryWasm } from "./wasm.ts";
-import { encodeLogRecord, invariant, updateRequired } from "./wire.ts";
+import { encodeLogRecord, invariant, u64, updateRequired } from "./wire.ts";
 import type { RecoveryCapsule } from "./recovery-capsule.ts";
 
-/** No epoch keys or kit credentials leave this reader. */
+/**
+ * No epoch keys or kit credentials leave this reader. The kit reads from its creation anchor every time and crosses
+ * published repairs with its own observation of each X (docs/i6-log-repair.md R-c). `crossed` receives each H+1.
+ */
 export async function readKitLog(
   options: Reader,
   anchor: Uint8Array,
   requiredHead?: SyncHead,
+  crossed?: CrossedRepair[],
 ): Promise<LocalLog> {
   const row = firstLocalLog(options.wasm, anchor);
-  await readLatest(options, row, 0, undefined, requiredHead);
+  const trace = { crossed: crossed ?? [] };
+  await readLatest(options, row, 0, undefined, requiredHead, trace);
   invariant(row.state !== undefined && row.wrap !== undefined && row.epoch > 0);
   const own = await options.api.request<SyncKeyWraps>("GET", "/v1/sync/keys/self");
   invariant(Array.isArray(own.wraps));
@@ -129,6 +134,7 @@ export async function stageRecoveredLog(
   const row = (await store.read()) ?? firstLocalLog(wasm, options.anchor);
   invariant(options.signerKey !== undefined);
   await readLatest(options, row, 0, capsule.head);
+  await anchorEpoch(options, row);
   invariant(row.epoch > 0);
   if (row.state !== undefined) writableCheckpointVersion(options.api.protocol, row);
   // Following an epoch without a wrap drops its state but retains already read versions.
@@ -137,6 +143,27 @@ export async function stageRecoveredLog(
   writableCheckpointVersion(options.api.protocol, { state });
   verifyGrant(options, row, capsule.grant);
   await store.stageRecovery(capsule);
+}
+
+/**
+ * 4.7 の受け手のアンカーが、後に何も無い checkpoint（キットが越えた過去の復旧の H+1。docs/i6-log-repair.md の R-c）の
+ * とき、公開鎖の次の記録からは世代が分からない。アンカーの位置の checkpoint のヘッダから世代を採る。この値は grant の
+ * 検査（`verifyGrant` の次の世代の follow）と最初の世代の公開の読取りで、core がアンカーの次の世代であることを照合する
+ * （違えば止まり、保存しない）。
+ */
+export async function anchorEpoch({ api }: Pick<Reader, "api">, row: LocalLog): Promise<void> {
+  if (row.epoch !== -1 || row.head.seq === 0) return;
+  const page = await api.request<SyncRecords>("GET", `/v1/sync/records/after/${row.head.seq - 1}`);
+  invariant(Array.isArray(page.records));
+  const entry = page.records[0];
+  invariant(
+    entry?.kind === "checkpoint" &&
+      entry.header.seq === row.head.seq &&
+      u64(entry.header.epoch) &&
+      entry.header.epoch > 0 &&
+      entry.header.epoch === entry.checkpoint.epoch,
+  );
+  row.epoch = entry.header.epoch;
 }
 
 function verifyGrant({ wasm, key, api, accountId }: Reader, row: LocalLog, bytes: Uint8Array) {

@@ -1,11 +1,17 @@
-// oxlint-disable import/max-dependencies -- Shared fixtures for the F9 integration tests against the real server.
+// oxlint-disable import/max-dependencies, eslint/max-lines -- Shared fixtures for the F9 integration tests against the real server.
 // F9 R-b の結合試験の共通の準備（本物のサーバ、shared）。試験だけの書き手を含み、製品には入らない。
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vite-plus/test";
-import { currentSyncRules, type SyncHead, type SyncKeyWraps } from "@rime/api-types";
+import {
+  currentSyncRules,
+  MAX_EPOCH_WRAPS_PER_REQUEST,
+  type SyncHead,
+  type SyncKeyWraps,
+  type SyncRecords,
+} from "@rime/api-types";
 import { ApiClient, ApiFailure, opId } from "../api/index.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import type { Connection } from "../storage/index.ts";
@@ -16,9 +22,12 @@ import { append } from "../ui/client-settings.ts";
 import { browser, required } from "../ui/flow-support.ts";
 import { settingsOf } from "../ui/session-support.ts";
 import { wasmForSync } from "../sync/signed-record-support.ts";
+import { checkpointState } from "../sync/checkpoint.ts";
+import { memberRoles } from "../sync/rotate.ts";
+import { carriedApprovalIndex, emptyState, type State } from "../sync/state.ts";
 import type { launchDeviceServer } from "./integration-support.ts";
 import { fixtureRecipient } from "./integration-support.ts";
-import { KitEnrollment } from "./index.ts";
+import { devices, KitEnrollment } from "./index.ts";
 import { openCurrentDevice } from "./pairing-state.ts";
 import { RecoveryBrowser } from "./recovery.ts";
 import type { KitWasm } from "./recovery-kit.ts";
@@ -188,4 +197,79 @@ export async function newBrowser(
     2,
   );
   return { opened, key: await openCurrentDevice(wasm, db) };
+}
+
+/** 公開鎖の最後の checkpoint の世代とメンバー版（試験だけの書き手が同じ版で次の世代を出すため）。 */
+async function lastCheckpoint(
+  api: Account["api"],
+): Promise<{ epoch: number; memberVersion: number }> {
+  let after = 0;
+  let last: { epoch: number; memberVersion: number } | undefined;
+  for (;;) {
+    // oxlint-disable-next-line eslint/no-await-in-loop -- pages are read in order
+    const page = await api.request<SyncRecords>("GET", `/v1/sync/records/after/${after}`);
+    for (const entry of page.records) {
+      if (entry.kind === "checkpoint")
+        last = { epoch: entry.checkpoint.epoch, memberVersion: entry.checkpoint.member_version };
+      after = (entry.kind === "record" ? entry.record.header : entry.header).seq;
+    }
+    if (page.records.length === 0 || after >= page.head.seq) break;
+  }
+  if (last === undefined) throw new Error("no checkpoint");
+  return last;
+}
+
+/**
+ * 試験だけの書き手: 現行の規則の印を付けた通常の世代の公開（範囲 X〜H の中の通常の checkpoint、または checkpoint の X）。
+ * 本文は `body`（既定は空の状態）、持ち越しの印は本文の承認・履歴の印。メンバーは今の端末一覧の役割。書き手の記録は
+ * X で止まっているので、製品の rotate は使えない。
+ */
+export async function rotateMarked(
+  owner: Pick<Account, "api" | "key" | "accountId">,
+  after: SyncHead,
+  body: State = emptyState(),
+): Promise<SyncHead> {
+  const wasm = await kitWasm();
+  const { api, key, accountId } = owner;
+  const { epoch, memberVersion } = await lastCheckpoint(api);
+  const list = await devices(api);
+  const { publishers, recoverers } = memberRoles(list, api.now());
+  const next = epoch + 1;
+  const keys = wasm.EpochKeys.generate(accountId, BigInt(next));
+  const carried = [...carriedApprovalIndex(keys, body).keys()];
+  const sealed = wasm.sealCheckpoint(
+    key,
+    keys,
+    {
+      member_version: memberVersion,
+      members: [...publishers, ...recoverers],
+      publishers,
+      recoverers,
+      base: after,
+      candidate: wasm.newCandidate(),
+      created_at: api.now(),
+      carried_tags: carried,
+      rules_id: currentSyncRules().rules_id,
+    },
+    checkpointState(body, [], 3),
+    [],
+  );
+  try {
+    const publish = sealed.publish(opId());
+    for (const part of sealed.parts)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- parts are staged in order
+      await api.request("POST", `/v1/sync/epochs/${next}/parts`, part);
+    for (let start = 0; start < sealed.wraps.length; start += MAX_EPOCH_WRAPS_PER_REQUEST)
+      // oxlint-disable-next-line eslint/no-await-in-loop -- wraps are staged in order
+      await api.request("POST", `/v1/sync/epochs/${next}/wraps`, {
+        epoch: next,
+        candidate: publish.candidate,
+        member_version: publish.member_version,
+        base: publish.base,
+        wraps: sealed.wraps.slice(start, start + MAX_EPOCH_WRAPS_PER_REQUEST),
+      });
+    return await api.request<SyncHead>("POST", "/v1/sync/epochs", publish);
+  } finally {
+    sealed.free();
+  }
 }

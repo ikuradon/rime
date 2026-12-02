@@ -90,6 +90,15 @@ export interface RepairObservation {
   readonly failed: Readonly<SyncHead>;
   readonly [repairObservation]: true;
 }
+/**
+ * The signed boundary (P, X, H) of a repair checkpoint verified at the
+ * reader's own anchor. Read-only: it is not repair evidence.
+ */
+export interface PublishedRepairBoundary {
+  readonly previous: SyncHead;
+  readonly failed: SyncHead;
+  readonly head: SyncHead;
+}
 export interface RepairRangeInput {
   boundary: RepairBoundary;
   entries: RepairEntry[];
@@ -146,6 +155,8 @@ extern "C" {
   pub type JsRepairObservation;
   #[wasm_bindgen(typescript_type = "RepairEntry[]")]
   pub type JsRepairEntries;
+  #[wasm_bindgen(typescript_type = "PublishedRepairBoundary")]
+  pub type JsPublishedRepairBoundary;
   #[wasm_bindgen(typescript_type = "RepairRound")]
   pub type JsRepairRound;
   #[wasm_bindgen(typescript_type = "RepairGrantInput")]
@@ -600,6 +611,15 @@ impl TrustAnchor {
       .open(&own.0, &data.header, &data.info, &data.parts, &data.wraps)
       .map(OpenedCheckpoint)
       .map_err(error)
+  }
+
+  /// Reads the signed boundary of a repair checkpoint that follows this
+  /// anchor, verified as `follow` verifies it. Acceptance does not change.
+  #[wasm_bindgen(js_name = repairBoundary)]
+  pub fn repair_boundary(&self, checkpoint: &JsCheckpoint) -> JsResult<JsPublishedRepairBoundary> {
+    let cp: Checkpoint = json_in(checkpoint.as_ref())?;
+    let boundary = self.0.repair_boundary(cp.public()).map_err(error)?;
+    json_out(&boundary)
   }
 
   /// Verifies a published repair from this last good anchor using a local X observation.

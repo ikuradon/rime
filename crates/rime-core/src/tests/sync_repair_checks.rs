@@ -1467,3 +1467,102 @@ fn published_reader_rejects_a_grantee_who_wrote_inside_the_range() {
     Err(Error::Sync("repair member version went backwards"))
   ));
 }
+
+#[test]
+fn repair_boundary_reads_only_a_verified_repair_checkpoint_at_this_anchor() {
+  let scenario = Scenario::new();
+  let previous = scenario.initial.anchor();
+  let first = scenario.first_record(Some(earlier_id()));
+  let failed = head_of(&first.header);
+  let last = scenario.record(&scenario.publisher, &failed, Some(earlier_id()));
+  let end = head_of(&last.header);
+  let range = scenario.range(&[&first, &last], &[]).unwrap();
+  let roles = scenario.roles();
+  let grant = scenario.grant(&range, &roles, &[]).unwrap();
+  let checkpoint = scenario.seal(&grant, &roles).unwrap();
+  let meta = info(&checkpoint);
+  let cp = proof(&checkpoint, &meta);
+  let at_end = previous
+    .extend(&[first.header.clone(), last.header.clone()], None)
+    .unwrap();
+  assert_eq!(
+    at_end.repair_boundary(cp).unwrap(),
+    PublishedRepairBoundary {
+      previous: previous.head().clone(),
+      failed: failed.clone(),
+      head: end.clone(),
+    }
+  );
+  // Acceptance is unchanged: the ordinary reader still refuses the repair checkpoint.
+  assert!(matches!(
+    at_end.follow(cp.header, cp.info, cp.parts, cp.wraps),
+    Err(Error::Sync(
+      "repair checkpoint needs independently verified repair evidence"
+    ))
+  ));
+
+  // Only from the anchor the checkpoint follows.
+  for other in [
+    &previous,
+    &previous
+      .extend(std::slice::from_ref(&first.header), None)
+      .unwrap(),
+  ] {
+    assert!(other.repair_boundary(cp).is_err());
+  }
+  // Unverified pieces return no boundary.
+  let mut bad_parts = checkpoint.parts.clone();
+  let mut data = from_b64(&bad_parts[0].data, MAX_EPOCH_PART_BYTES).unwrap();
+  *data.last_mut().unwrap() ^= 1;
+  bad_parts[0].data = to_b64(&data).unwrap();
+  assert!(matches!(
+    at_end.repair_boundary(RepairCheckpoint {
+      parts: &bad_parts,
+      ..cp
+    }),
+    Err(Error::Sync("parts do not match"))
+  ));
+  let mut unsigned = grant.clone();
+  unsigned.repair.as_mut().unwrap().state[0] ^= 1;
+  let forged = replace_checkpoint_grant(checkpoint, &unsigned, &scenario.replacement);
+  let forged_info = info(&forged);
+  assert!(
+    at_end
+      .repair_boundary(proof(&forged, &forged_info))
+      .is_err()
+  );
+  // An ordinary checkpoint has no repair boundary.
+  let normal_roles = MemberRoles {
+    browsers: vec![scenario.publisher.public_key()],
+    kits: vec![scenario.kit.public_key(), scenario.other_kit.public_key()],
+  };
+  let plain = ordinary_checkpoint(&scenario, 2, &end, 2, &normal_roles);
+  let plain_info = info(&plain);
+  assert!(matches!(
+    at_end.repair_boundary(proof(&plain, &plain_info)),
+    Err(Error::Sync("missing repair grant"))
+  ));
+  // Nor has a 4.7 recovery checkpoint, whose grant has no repair extension.
+  let recovered = delegated_checkpoint(
+    &at_end,
+    &scenario.kit,
+    &DeviceKey::generate(&mut OsRng),
+    &scenario.evidence,
+    2,
+    &[scenario.other_kit.public_key()],
+  );
+  let recovered_info = info(&recovered);
+  let recovered_cp = proof(&recovered, &recovered_info);
+  at_end
+    .follow(
+      recovered_cp.header,
+      recovered_cp.info,
+      recovered_cp.parts,
+      recovered_cp.wraps,
+    )
+    .unwrap();
+  assert!(matches!(
+    at_end.repair_boundary(recovered_cp),
+    Err(Error::Sync("missing repair grant"))
+  ));
+}

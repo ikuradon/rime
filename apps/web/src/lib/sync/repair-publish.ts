@@ -11,8 +11,9 @@ import {
 } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
 import { readCheckpoint } from "./checkpoint.ts";
+import { carriedApprovalIndex } from "./state.ts";
 import type { PermissionLogOptions } from "./log.ts";
-import { firstLocalLog, readLatest, sameHead } from "./read.ts";
+import { carriedTagIndex, firstLocalLog, readLatest, sameHead } from "./read.ts";
 import type { RepairCapsule } from "./repair-capsule.ts";
 import { loadRepairEvidence, removeRepairEvidence, saveRepairEvidence } from "./repair-evidence.ts";
 import { rangeAfter, until, type RangeEntry } from "./repair-diagnosis.ts";
@@ -99,6 +100,8 @@ async function saveRepaired(
   const opened = verified.open(key, checkpoint, pinnedRound(round));
   try {
     const state = readCheckpoint(opened, checkpoint.info.base, signerKey);
+    // 通常の読取りと同じく、公開した持ち越しの印を本文と照合して索引にする（tag_taken の照合に使う）。
+    const index = carriedTagIndex(options, state, wrap, opened.carriedTags);
     const next = opened.anchor();
     try {
       const row: LocalLog = {
@@ -116,8 +119,7 @@ async function saveRepaired(
             {
               kind: "checkpoint",
               head: next.head,
-              requests: new Map(),
-              approvalRecords: new Map(),
+              ...index,
               parent: checkpoint.info.base,
             },
           ],
@@ -180,6 +182,25 @@ async function post(api: ApiClient, publish: Publish): Promise<SyncHead> {
   return head;
 }
 
+/**
+ * H+1 の持ち越しの印。通常の公開と同じく、作り直した状態に残る確定の履歴（と承認の記録）の印を新しい世代の鍵で
+ * 求める。どの読み手も H+1 を通常の経路と同じ本文・タグの検証（read.ts の applyCheckpoint）に通すため（R-c2）。
+ */
+function repairedCarriedTags(
+  keys: Parameters<typeof carriedApprovalIndex>[0],
+  plain: Uint8Array,
+  base: SyncHead,
+  signerKey: string | undefined,
+): string[] {
+  const state = readCheckpoint(
+    { state: plain.slice(), provisionalCount: 0, provisionalAt() {} },
+    base,
+    signerKey,
+  );
+  invariant(state.requests.size === 0 && state.pending.size === 0);
+  return [...carriedApprovalIndex(keys, state).keys()];
+}
+
 /** 範囲・grant を検証し、候補を作って公開し、新しい世代を開いてこのブラウザの記録として保存する。 */
 // oxlint-disable-next-line eslint/max-lines-per-function -- WASM handles stay paired with their release
 export async function publishRepair(
@@ -205,9 +226,17 @@ export async function publishRepair(
     const epoch = lastEpoch(entries) + 1;
     const members = [...capsule.browsers, ...capsule.kits];
     invariant(capsule.browsers.includes(key.publicKey));
+    const keys = wasm.EpochKeys.generate(accountId, BigInt(epoch));
+    let carriedTags: string[];
+    try {
+      carriedTags = repairedCarriedTags(keys, capsule.state, round.range.head, options.signerKey);
+    } catch (error) {
+      keys.free();
+      throw error;
+    }
     const sealed = wasm.sealRepairCheckpoint(
       key,
-      wasm.EpochKeys.generate(accountId, BigInt(epoch)),
+      keys,
       {
         member_version: capsule.memberVersion,
         members,
@@ -216,7 +245,7 @@ export async function publishRepair(
         base: round.range.head,
         candidate: wasm.newCandidate(),
         created_at: api.now(),
-        carried_tags: [],
+        carried_tags: carriedTags,
         rules_id: currentSyncRules().rules_id,
       },
       capsule.state,

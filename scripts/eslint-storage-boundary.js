@@ -24,6 +24,7 @@ const helperNames = [
   "integration-support",
   "recovery.integration-support",
   "repair.integration-support",
+  "repair-reread.integration-support",
   "recovery-assertions",
   "session-support",
   "signed-record-support",

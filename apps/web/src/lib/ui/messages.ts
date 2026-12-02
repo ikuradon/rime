@@ -4,6 +4,7 @@ import { RegistrationUnverified } from "./registration-unverified.ts";
 import { QrChecking } from "../account/qr-cleanup.ts";
 import { PermissionLogStopped } from "../sync/failure.ts";
 import { unverifiedLogBasis, unverifiedLogBasisMessage } from "../sync/log-basis.ts";
+import { REPAIR_REREGISTER } from "./repair-text.ts";
 
 const registrationStopped = "保存した登録を確認できないため、処理を停止しました。";
 
@@ -35,6 +36,8 @@ const texts: Partial<Record<ClientErrorCode, string>> = {
 /** 利用者に見せる文。秘密や内部の詳細は含めない。 */
 export function describeError(error: unknown): string {
   if (error === unverifiedLogBasis) return unverifiedLogBasisMessage;
+  if (error instanceof PermissionLogStopped && error.reason === "reregister")
+    return REPAIR_REREGISTER;
   if (error instanceof PermissionLogStopped && error.reason !== "protocol_mismatch") {
     const stopped = "アプリの許可を確認できなかったため、署名と設定の変更を止めています。";
     return (

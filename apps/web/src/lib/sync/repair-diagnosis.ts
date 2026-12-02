@@ -1,5 +1,6 @@
 // F9 の診断（docs/i6-log-repair.md の手順 1・2）。キットが現行の読み手で権限ログを読み、最初に止まった X を
-// 確かめる。通信の途絶・取得できない部品・公開の署名や鎖の失敗は X の証拠にしない。
+// 確かめる。X の観測は読取りと同じ `observeRepair`（read.ts）だけが作る（L140 の (2)）。通信の途絶・取得できない
+// 部品・公開の署名や鎖の失敗は X の証拠にしない。過去の公開済みの復旧（H+1）は読取りが R-c の口で越える。
 import {
   currentSyncRules,
   type EpochPart,
@@ -9,16 +10,22 @@ import {
   type SyncRecords,
 } from "@rime/api-types";
 import { ApiFailure, type ApiClient } from "../api/index.ts";
-import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
+import {
+  firstLocalLog,
+  plainCheckpoint,
+  readLatest,
+  repairLimits,
+  sameHead,
+  until,
+  type Reader,
+  type RepairTrace,
+} from "./read.ts";
 import { unverifiedLogBasis, type LogBasis } from "./log-basis.ts";
 import type { LocalLog } from "./store.ts";
 import type { Checkpoint, LogRepairWasm, RepairRangeInput } from "./wasm.ts";
 import { hex, invariant, u64 } from "./wire.ts";
 
-/** 診断で読む X〜H の上限（公開鎖の照合の負荷を抑える）。超えたら止める。 */
-export const MAX_REPAIR_ENTRIES = 4096;
-/** 上限の値。製品は変えない。試験だけが境目を小さな範囲で確かめるために縮める。 */
-export const repairLimits = { entries: MAX_REPAIR_ENTRIES };
+export { MAX_REPAIR_ENTRIES, repairLimits, until } from "./read.ts";
 /** H を固定する前に未登録の境界として渡す値（begin が実際の境界を返す）。 */
 const OPEN_REGISTRATION_VERSION = Number.MAX_SAFE_INTEGER;
 
@@ -46,6 +53,11 @@ export class RepairUnavailable extends Error {
 export interface FailedLog {
   /** P までを検証した行（P の世代の封を持つなら状態も）。 */
   previous: LocalLog;
+  /**
+   * N に封入するアンカー（R-c の「F9 の K から N への引継ぎ」）。越えた過去の H+1 のうち P 以下で最後のもの、
+   * 無ければキットの作成時のアンカー。P を越えるアンカーは送らない。
+   */
+  anchor: Uint8Array;
   failed: SyncHead;
   head: SyncHead;
   entries: RangeEntry[];
@@ -54,10 +66,6 @@ export interface FailedLog {
 }
 
 export type Diagnosis = { kind: "readable"; row: LocalLog } | ({ kind: "failed" } & FailedLog);
-
-function entryHeader(entry: RangeEntry) {
-  return entry.kind === "record" ? entry.record.header : entry.header;
-}
 
 async function piece<T>(api: ApiClient, target: string): Promise<T> {
   try {
@@ -124,38 +132,6 @@ export async function rangeAfter(
   }
 }
 
-/** 一件だけを返す読み手で、本物の読取りを X に当てる（失敗が X そのものにあることを確かめる）。 */
-async function failsAt(reader: Reader, row: LocalLog, entry: RangeEntry): Promise<boolean> {
-  const header = entryHeader(entry);
-  const replay: SyncEntry =
-    entry.kind === "record"
-      ? entry
-      : { kind: "checkpoint", header: entry.header, checkpoint: entry.info };
-  const parts = entry.kind === "checkpoint" ? entry.parts : [];
-  const wraps = entry.kind === "checkpoint" ? entry.wraps : [];
-  const served = (target: string): unknown => {
-    if (target === `/v1/sync/records/after/${row.head.seq}`)
-      return { records: [replay], head: { seq: header.seq, hash: "0".repeat(64) } };
-    const match = /^\/v1\/sync\/checkpoints\/\d+\/parts\/(\d+)$/u.exec(target);
-    if (match?.[1] !== undefined) return parts[Number(match[1])];
-    if (target.endsWith("/wraps")) return { wraps };
-    throw new ApiFailure("not_found");
-  };
-  // oxlint-disable-next-line typescript/no-unsafe-assignment -- the replay keeps the clock and identity of the real client
-  const api: ApiClient = Object.create(reader.api);
-  api.request = <T>(_method: string, target: string) =>
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- served from data already read
-    Promise.resolve().then(() => served(target) as T);
-  const copy = structuredClone(row);
-  try {
-    await readLatest({ ...reader, api }, copy, 0);
-    return false;
-  } catch (error) {
-    // 読み直しの最後の head は架空なので、X を読めた場合だけここで不一致になる。
-    return !(error instanceof ApiFailure) && sameHead(copy.head, row.head);
-  }
-}
-
 /** 現行の規則と範囲の公開の証拠を照合し、X と H と S の見込みを返す。 */
 function checkRange(
   wasm: LogRepairWasm,
@@ -172,7 +148,7 @@ function checkRange(
       const next =
         first.kind === "record"
           ? anchor.extend([first.record.header], row.members)
-          : anchor.follow(first);
+          : anchor.follow(plainCheckpoint(first));
       failed = next.head;
       next.free();
     } catch {
@@ -205,28 +181,6 @@ export async function checkServerRules(api: ApiClient): Promise<void> {
   if (info.rules_id !== currentSyncRules().rules_id) throw new RepairUnavailable("server_rules");
 }
 
-/** 公開の頁を P で切って見せる読み手（P より後を読ませず、P までの公開鎖だけを検証する）。 */
-export function until(api: ApiClient, previous: SyncHead): ApiClient {
-  // oxlint-disable-next-line typescript/no-unsafe-assignment -- keeps the real client's clock and signer
-  const bounded: ApiClient = Object.create(api);
-  bounded.request = async <T>(
-    method: "GET" | "POST" | "PUT" | "DELETE",
-    target: string,
-    body?: object,
-  ) => {
-    const reply = await api.request<T>(method, target, body);
-    if (!target.startsWith("/v1/sync/records/after/")) return reply;
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- validated by readLatest
-    const page = reply as unknown as SyncRecords;
-    const records = page.records.filter(
-      (entry) => (entry.kind === "record" ? entry.record.header : entry.header).seq <= previous.seq,
-    );
-    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- same page shape
-    return { records, head: page.head.seq > previous.seq ? previous : page.head } as unknown as T;
-  };
-  return bounded;
-}
-
 /**
  * 停止した端末の照合情報（設計の手順 1）。同じアカウントで、同じ鎖の上の位置（seq と hash）であることを、
  * その位置で切った公開鎖の読み直しで確かめる。読めた位置 `limit` より先の申告は受け付けない。
@@ -255,6 +209,29 @@ async function checkBasis(
   if (!sameHead(row.head, basis.head)) throw unverifiedLogBasis;
 }
 
+/** 読取りが X で作った観測（R-b の K の診断の入口）。観測を作れなかった失敗は、その理由で止める。 */
+function observedStop(trace: RepairTrace, failure: unknown) {
+  const stopped = trace.stopped;
+  // oxlint-disable-next-line typescript/only-throw-error -- rethrows the reader's own failure unchanged
+  if (stopped === undefined) throw failure;
+  const { previous, observed } = stopped;
+  switch (observed.kind) {
+    case "observed":
+      return { previous, observation: observed.observation };
+    case "public":
+      throw new RepairUnavailable("public");
+    case "rules":
+      throw new RepairUnavailable("rules");
+    case "unstable":
+    case "key":
+    case "readable":
+      // oxlint-disable-next-line typescript/only-throw-error -- rethrows the reader's own failure unchanged
+      throw failure;
+    default:
+      throw new Error("unknown repair observation");
+  }
+}
+
 export async function diagnoseLog(
   reader: Reader & { wasm: LogRepairWasm },
   anchor: Uint8Array,
@@ -262,9 +239,10 @@ export async function diagnoseLog(
 ): Promise<Diagnosis> {
   if (basis !== undefined && basis.accountId !== reader.accountId) throw unverifiedLogBasis;
   const row = firstLocalLog(reader.wasm, anchor);
+  const trace: RepairTrace = { crossed: [] };
   let failure: unknown;
   try {
-    await readLatest(reader, row, 0);
+    await readLatest(reader, row, 0, undefined, undefined, trace);
   } catch (error) {
     if (error instanceof ApiFailure) throw error;
     failure = error;
@@ -273,11 +251,20 @@ export async function diagnoseLog(
     if (basis !== undefined) await checkBasis(reader, anchor, basis, row.head);
     return { kind: "readable", row };
   }
-  const { entries, head } = await rangeAfter(reader.api, row.head);
-  const first = entries[0];
-  // oxlint-disable-next-line typescript/only-throw-error -- rethrows the reader's own failure unchanged
-  if (first === undefined || !(await failsAt(reader, row, first))) throw failure;
-  const { failed, authors } = checkRange(reader.wasm, row, entries, head);
-  if (basis !== undefined) await checkBasis(reader, anchor, basis, row.head);
-  return { kind: "failed", previous: row, failed, head, entries, authors };
+  const { previous, observation } = observedStop(trace, failure);
+  const { entries, head } = await rangeAfter(reader.api, previous.head);
+  // 観測した X と、範囲の読み直しの最初の位置が同じでなければ止める（読み直しの間に変わった）。
+  const { failed, authors } = checkRange(reader.wasm, previous, entries, head);
+  if (!sameHead(failed, observation.failed)) throw new RepairUnavailable("public");
+  if (basis !== undefined) await checkBasis(reader, anchor, basis, previous.head);
+  const handed = trace.crossed.findLast((item) => item.head.seq <= previous.head.seq)?.anchor;
+  return {
+    kind: "failed",
+    previous,
+    anchor: (handed ?? anchor).slice(),
+    failed,
+    head,
+    entries,
+    authors,
+  };
 }

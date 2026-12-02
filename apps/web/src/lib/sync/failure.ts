@@ -6,6 +6,17 @@ import { updateRequired } from "./wire.ts";
 export const noKeys = new Error("no epoch keys");
 export const revoked = new Error("permission log forgotten");
 
+/**
+ * 公開済みの復旧の H+1 に、範囲（X〜H）を自分の鍵で読めた端末が通常の経路で出会った（オーナーの決定 item 62）。
+ * この端末は X を正当と判断したので、自動では再開せず、ほかの使える端末か有効なキットから登録し直す。
+ */
+export class RepairReregister extends Error {
+  constructor() {
+    super("published log repair needs re-registration");
+    this.name = "RepairReregister";
+  }
+}
+
 export class PermissionLogStopped extends ApiFailure {
   constructor(readonly reason: PermissionLogDiagnostic["reason"]) {
     super(reason === "protocol_mismatch" ? reason : "unavailable");
@@ -30,6 +41,7 @@ export function failure(error: unknown): SyncUnavailable | InvalidRequest {
   if (error === updateRequired) return { result: "unavailable", reason: "update_required" };
   if (error === noKeys) return { result: "unavailable", reason: "no_epoch_keys" };
   if (error === revoked) return { result: "unavailable", reason: "revoked" };
+  if (error instanceof RepairReregister) return { result: "unavailable", reason: "reregister" };
   if (error instanceof PermissionLogStopped)
     return {
       result: "unavailable",

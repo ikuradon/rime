@@ -6,7 +6,7 @@ import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
 import { memberRoles, rotate } from "./rotate.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
-import { restore, scope } from "./recovery.ts";
+import { anchorEpoch, restore, scope } from "./recovery.ts";
 import { invariant, u64 } from "./wire.ts";
 
 // The roster has no member_version. Recheck even if the visible roster has
@@ -52,6 +52,7 @@ export async function publishMembership(
   await readLatest(options, row, 0);
   let grant: Uint8Array | undefined;
   if (capsule && sameHead(row.head, capsule.head) && row.state === undefined) {
+    await anchorEpoch(options, row);
     row.state = restore(capsule, options);
     grant = capsule.grant;
   }

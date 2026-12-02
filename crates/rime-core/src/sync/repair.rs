@@ -287,6 +287,21 @@ fn repair_extension(grant: &RecoveryGrant) -> Result<&RepairGrant> {
     .ok_or(Error::Sync("missing repair grant"))
 }
 
+/// The signed boundary of a published repair: P, X and H (the grant's
+/// `previous`, `failed` and `base`). Only [`TrustAnchor::repair_boundary`]
+/// returns it, after verifying the checkpoint at the reader's own anchor. It
+/// is read-only: it is not evidence for [`TrustAnchor::follow_repaired`] and
+/// cannot be used to accept, open or publish anything.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PublishedRepairBoundary {
+  /// The last verified head before the repaired range (P).
+  pub previous: SyncHead,
+  /// The first failed position (X).
+  pub failed: SyncHead,
+  /// The repaired head (H), which the repair checkpoint follows.
+  pub head: SyncHead,
+}
+
 impl PublicRepairRange {
   fn check_grant(
     &self,
@@ -385,6 +400,30 @@ impl TrustAnchor {
       &recipients,
       &root,
     )
+  }
+
+  /// Reads the signed boundary of a repair checkpoint that directly follows
+  /// this anchor, for a reader that met it on the ordinary path (for example
+  /// a device whose verified head is inside the repaired range).
+  ///
+  /// The checkpoint is verified exactly as [`TrustAnchor::follow`] verifies
+  /// it (the next epoch at this anchor's head, the wraps, the parts and the
+  /// author rule, including the repair grant's signature by a recoverer of
+  /// this anchor). Acceptance does not change: ordinary readers still reject
+  /// the checkpoint, and nothing here follows or opens it.
+  ///
+  /// # Errors
+  ///
+  /// The public verification fails, or the checkpoint carries no repair grant.
+  pub fn repair_boundary(&self, cp: RepairCheckpoint<'_>) -> Result<PublishedRepairBoundary> {
+    let (public, _, _) = self.check_range_checkpoint(cp)?;
+    let grant = checkpoint_grant(&public)?;
+    let repair = repair_extension(grant)?;
+    Ok(PublishedRepairBoundary {
+      previous: repair.previous.clone(),
+      failed: repair.failed.clone(),
+      head: grant.base.clone(),
+    })
   }
 
   fn check_repaired(

@@ -134,7 +134,8 @@
     basis: ReturnType<typeof parseLogBasis>,
   ): Promise<boolean> {
     if (cause instanceof ApiFailure && cause.code === "unavailable") {
-      // 別のキットの回の間は、このキットはログを読めない。一覧で照合できた回と件数だけを示す。
+      // ログの読取りが 503（L138 で公開鎖を読める適格なキットの外、公開 intent の後、L129 の照合待ち・保留）。
+      // 一覧で照合できた回と件数だけを示す。
       const count = await repairTargetCount(await loadKitWasm(), webOrigin, bytes).catch(() => {});
       if (count === undefined) return false;
       repairNotice = [repairInProgress(count)];
