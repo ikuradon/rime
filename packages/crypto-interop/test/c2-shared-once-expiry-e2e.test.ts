@@ -129,10 +129,11 @@ test.skipIf(!e2eEnabled)(
         entry.status = reply.status;
         return reply;
       };
+      const locks = new SharedLocks();
       const worker = new SharedWorker({
         db: d1.db,
         origin: server.publicOrigin,
-        locks: new SharedLocks(),
+        locks,
         notifier: notifier(server.publicOrigin),
         syncClock: () => Promise.resolve(true),
         changed: () => Promise.resolve(),
@@ -282,6 +283,9 @@ test.skipIf(!e2eEnabled)(
       // The original request waits; the page chooses `once`, which starts the 5-minute permit.
       const original = await send("original");
       await expect.poll(() => mailbox.read(ids(original)), { timeout: 10_000 }).toBeDefined();
+      // The mailbox row may become visible while the push still owns the job lock.
+      // Resume is a single lock attempt, so wait for the original delivery to release it.
+      await expect.poll(() => locks.free, { timeout: 10_000 }).toBe(true);
       const form = required(await mailbox.read(ids(original)), "original approval");
       expect(await mailbox.submit(form, { action: "once" }, api.now())).toBe(true);
       await worker.resume(account, original);
