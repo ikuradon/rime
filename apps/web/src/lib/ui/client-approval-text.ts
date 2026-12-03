@@ -4,6 +4,7 @@ import {
   ApprovalBasisStale,
   ApprovalNewer,
   ApprovalNotRecorded,
+  ApprovalRepaired,
   ApprovalStopped,
   ApprovalUnconfirmed,
   ApprovalUnverified,
@@ -41,6 +42,14 @@ const UNSETTLED = "取り消しが確定したか、まだ確認できていま�
 
 /** 仮記録の追記の結果が分からなかったが、sentHead の厳密な後続が別の記録だった（R1 の「P が分からない段階」）。 */
 export const NOT_RECORDED = "承認し直しの記録は書かれていません。";
+
+/**
+ * 写しが、この端末が確かめた最新のアカウントの復旧に束縛されていない（復旧の前に準備した操作など。L73、
+ * docs/i6-log-repair.md の「権限と一回性」）。確かめた事実（続きを送らず・書かずに片付けた）だけを言い、
+ * 今の許可は一覧で確かめて、操作をやり直す道を示す。
+ */
+export const REPAIRED =
+  "この操作は、アカウントの復旧の前に準備したか、この端末で確かめた最新の復旧と結び付いていないため、続けずに片付けました（続きの送信や記録はしていません）。今の許可を一覧で確かめ、必要なら、もう一度承認してください。";
 
 /** 2 段の縮小の 1 段目（restrict revoke）の追記の結果が分からない（L-c）。 */
 export const REVOKE_UNKNOWN =
@@ -125,6 +134,7 @@ export function approvalFailureText(cause: unknown, legacy: boolean): string | u
   if (cause instanceof RevokeUnsettled)
     return cause.recorded === false ? REVOKE_NOT_RECORDED : REVOKE_UNKNOWN;
   if (cause instanceof ApprovalNewer) return NEWER_COPY;
+  if (cause instanceof ApprovalRepaired) return REPAIRED;
   if (cause instanceof ApprovalBasisStale) return BASIS_STALE;
   if (cause instanceof ApprovalUnverified)
     return "前の版のページで始めた承認を、この端末の記録で確かめられませんでした。まだ確定していません。";

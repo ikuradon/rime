@@ -23,9 +23,11 @@ import {
   ApprovalBasisStale,
   ApprovalNewer,
   ApprovalNotRecorded,
+  ApprovalRepaired,
   ApprovalStopped,
   ApprovalUnconfirmed,
   ApprovalUnverified,
+  boundToRepair,
   CancelPending,
   provisionalStatus,
   ProvisionalUnknown,
@@ -57,6 +59,10 @@ import { isV2, unchangedSince, type ShownGrant } from "./kind-grants.ts";
  * - F3（PR-2）: 仮記録の追記の結果が分からなければ、provisional の段階の写し（送った時点の検証済みの head、sentHead）に
  *   する。仮記録を書き直すのは、最新の head が sentHead と同じときだけ（同じ条件つきの追記を送り直す）。それ以外は、
  *   sentHead の厳密な後続の記録を読んで P を決める（書かれていなければ、もう書かれない）。
+ * - 復旧の束縛（docs/i6-log-repair.md の「権限と一回性」）: 写しは、作ったときにこの端末が確かめた最新の復旧の ID
+ *   （越えた公開済みの復旧の H+1）を持つ。どの段階も、送る・書く直前のスナップショットの最新の復旧の ID と照合し
+ *   （`requireRepair`）、違えば（復旧の前の写し・旧い ID・復旧の後の ID の無い写し）HTTP も追記も進めずに写しを
+ *   片付ける（`ApprovalRepaired`）。復旧を越えていない端末では、どちらも無いので今のまま進む。
  */
 
 /** 結果が分からない（サーバ側で適用済みかもしれない。2xx の本文を読めない invalid_response も）失敗の種類。 */
@@ -100,6 +106,14 @@ function deviceKeyOf(settings: ClientSettings): string | undefined {
 function sameDevice(settings: ClientSettings, op: PendingApproval): boolean {
   const device = deviceKeyOf(settings);
   return op.deviceKey !== undefined && device !== undefined && op.deviceKey === device;
+}
+
+/**
+ * 送る・書く直前の検証済みのスナップショットで、写しが最新の復旧の ID に束縛されているかを確かめる。違えば
+ * `ApprovalRepaired`（`advance` が写しを片付ける）。照合は、そのスナップショットで行う操作より前に置く。
+ */
+function requireRepair(snapshot: PermissionSnapshot, op: PendingApproval): void {
+  if (!boundToRepair(snapshot, op)) throw new ApprovalRepaired(op.operationId);
 }
 
 /** 保存の写しを読む。読み取り自体が失敗したら "unreadable"（無いこととは分ける）。 */
@@ -224,7 +238,7 @@ function staleRemains(settings: ClientSettings, op: PendingApproval): boolean {
 // oxlint-disable-next-line eslint/max-lines-per-function -- Keep the R5 guards and retry classification together.
 async function sendStart(settings: ClientSettings, op: PendingApproval): Promise<Started> {
   if (!sameDevice(settings, op) || !mayStart(op.startBy, settings.api.now())) {
-    await snapshotOf(settings.log, true);
+    requireRepair(await snapshotOf(settings.log, true), op);
     return { cancel: sameDevice(settings, op) ? "expired" : "device" };
   }
   // 送るたび（結果の分からない再送、時刻を補正した送り直しも）、その ts の期限と、最新のログで X が未解決かを確かめる。
@@ -235,6 +249,7 @@ async function sendStart(settings: ClientSettings, op: PendingApproval): Promise
       if (error instanceof PermissionLogStopped) throw error;
       throw new LogUnreadable();
     });
+    requireRepair(snapshot, op);
     const provisional = snapshot.pending.get(op.operationId);
     if (provisional === undefined) throw new Resolved(resolvedOutcome(snapshot, op));
     if (provisional.originSeq !== op.provisionalSeq || !sameProvisional(provisional.record, op))
@@ -259,6 +274,7 @@ async function sendStart(settings: ClientSettings, op: PendingApproval): Promise
       return { row };
     } catch (error) {
       if (error instanceof Resolved) throw error;
+      if (error instanceof ApprovalRepaired) throw error;
       if (error instanceof PermissionLogStopped) throw error;
       if (error instanceof LogUnreadable) throw new ApiFailure("unavailable");
       if (error instanceof ConfirmChanged) return { cancel: "changed" };
@@ -285,6 +301,7 @@ async function sendStart(settings: ClientSettings, op: PendingApproval): Promise
 async function confirmStage(settings: ClientSettings, start: PendingApproval): Promise<void> {
   let op = start;
   await append(settings, { kind: "confirm_session", operationId: op.operationId }, (snapshot) => {
+    if (!boundToRepair(snapshot, op)) return Promise.reject(new ApprovalRepaired(op.operationId));
     const provisional = snapshot.pending.get(op.operationId);
     if (provisional === undefined)
       return Promise.reject(new Resolved(resolvedOutcome(snapshot, op)));
@@ -327,6 +344,7 @@ async function cancelStage(
     } catch (error) {
       throw pendingCancel(error);
     }
+    requireRepair(snapshot, op);
     const provisional = snapshot.pending.get(op.operationId);
     if (provisional === undefined) {
       settleResolved(settings, op, snapshot);
@@ -407,6 +425,7 @@ async function settleProvisional(
     } catch (error) {
       throw pending(error);
     }
+    requireRepair(snapshot, start);
     const status = provisionalStatus(snapshot, start);
     switch (status.kind) {
       case "pending": {
@@ -551,7 +570,7 @@ async function advance(
     if (op.stage === "provisional") op = await settleProvisional(settings, op);
     // 今の端末の鍵で作っていない写し（旧い写しの引き継ぎを除く）は、確定に進めず、ログの照合と取り消しだけを行う（R2）。
     if (op.stage === "confirm" && op.migrated !== "legacy" && !sameDevice(settings, op)) {
-      await snapshotOf(settings.log, true);
+      requireRepair(await snapshotOf(settings.log, true), op);
       ({ op, residue } = toCancel(settings, op, "device"));
     }
     if (op.stage === "http" && writeCopy(settings, op) === "kept") {
@@ -579,6 +598,11 @@ async function advance(
     await cancelStage(settings, op, residue);
     return row;
   } catch (error) {
+    // 最新の復旧に束縛されていない写しは、送らず・書かずに片付ける（どの段階でも）。
+    if (error instanceof ApprovalRepaired) {
+      removeCopy(settings, op.operationId);
+      throw error;
+    }
     if (!(error instanceof Resolved)) throw error;
     removeCopy(settings, op.operationId);
     if (error.outcome === "confirmed") return row;
@@ -643,26 +667,29 @@ async function startApproval(
 ): Promise<ClientSession | undefined> {
   const { client, shown } = base;
   let provisionalSeq: number | undefined;
+  // 仮記録を送ったスナップショットの最新の復旧の ID（写しの束縛）。送るたびに、その head のものに置き換える。
+  let bound: Pick<PendingApproval, "repair"> = {};
   try {
-    provisionalSeq = await append(
-      settings,
-      provisionalRecord(base),
-      shown === undefined
-        ? undefined
-        : (snapshot) =>
-            unchangedSince(snapshot, client, shown)
-              ? Promise.resolve(true)
-              : Promise.reject(new ApiFailure("conflict")),
-    );
+    provisionalSeq = await append(settings, provisionalRecord(base), (snapshot) => {
+      bound = snapshot.repair === undefined ? {} : { repair: { ...snapshot.repair } };
+      return shown === undefined || unchangedSince(snapshot, client, shown)
+        ? Promise.resolve(true)
+        : Promise.reject(new ApiFailure("conflict"));
+    });
   } catch (error) {
     if (!(error instanceof AppendUnknown)) throw error;
-    const op: PendingApproval = { ...base, stage: "provisional", sentHead: error.sentHead };
+    const op: PendingApproval = {
+      ...base,
+      ...bound,
+      stage: "provisional",
+      sentHead: error.sentHead,
+    };
     writeCopy(settings, op);
     recorded?.(op);
     return advance(settings, op);
   }
   if (provisionalSeq === undefined) throw new ApiFailure("conflict");
-  const op: PendingApproval = { ...base, provisionalSeq, provisionalFrom: "append" };
+  const op: PendingApproval = { ...base, ...bound, provisionalSeq, provisionalFrom: "append" };
   writeCopy(settings, op);
   recorded?.(op);
   return advance(settings, op);
@@ -826,6 +853,8 @@ export function cancelMarkedApproval(
         provisionalSeq: originSeq,
         provisionalFrom: "log",
         stage: "cancel",
+        // ログで証明した仮記録から作る写し（保存から読まない）。今のスナップショットの復旧の ID に束縛する。
+        ...(snapshot.repair === undefined ? {} : { repair: { ...snapshot.repair } }),
       };
       if (
         record.client !== client ||

@@ -1,0 +1,357 @@
+// oxlint-disable import/max-dependencies, eslint/max-lines, eslint/max-lines-per-function, eslint/max-statements, eslint/no-await-in-loop, vitest/no-conditional-in-test, vitest/no-standalone-expect -- One real incident is shared by the ordered cases (built in beforeAll).
+// F9 R-b 追補 5（docs/i6-log-repair.md の「権限と一回性」、結合試験 t374 の F4）: 設定の写しを、この端末が確かめた
+// 最新の復旧の ID（越えた公開済みの復旧の H+1）に束縛する。本物のサーバ・製品の Web/WASM で、T の外のブラウザ
+// （second）が H+1 を越えた後に、次の写しが HTTP も追記も進めないことを確かめる。
+// - F9 の前に作った写し（P までに作り、開始の要求を失った写し）と、その再送。
+// - 範囲 X〜H の書き手が作った写しを模した保存（X〜H の仮記録を指す写し、偽の ID、今の head を知る provisional）。
+// - L78 の probe（F4）: H+1 の後に作った ID の無い写し。
+// 最新の復旧の ID を持つ写しは、今のまま一回だけ送って確定する（main より悪くしない）。
+import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
+import type { SyncHead } from "@rime/api-types";
+import { ApiClient, opId } from "../api/index.ts";
+import { freshFactory, tab } from "../storage/test-support.ts";
+import { encode } from "../sync/wire.ts";
+import type { Account } from "../ui/account-flow.ts";
+import { ApprovalRepaired } from "../ui/client-reapproval.ts";
+import {
+  approveClient,
+  continueApproval,
+  listClients,
+  loadPending,
+  reapprovalOutcome,
+  resumeApprovals,
+  type ClientSettings,
+  type PendingApproval,
+} from "../ui/clients.ts";
+import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
+import { syncMembership } from "../ui/membership.ts";
+import { settingsOf } from "../ui/session-support.ts";
+import { available, launchDeviceServer, requestUrl } from "./integration-support.ts";
+import { runRepair, savedRow } from "./repair-reread.integration-support.ts";
+import {
+  addSecondBrowser,
+  appendMarked,
+  connectClient,
+  createKit,
+  headAfter,
+  kitOrigin,
+  kitWasm,
+  type Server,
+} from "./repair.integration-support.ts";
+
+interface World {
+  server: Server;
+  owner: Account;
+  /** T の外の正直なブラウザ（X で止まり、H+1 を越える）。 */
+  second: Account;
+  /** F9 の前に second が作った写し（開始の要求を失った http の段階）と、その保存の生の値。 */
+  before: { copy: PendingApproval; key: string; raw: string };
+  /** X〜H の書き手が書いた仮記録（範囲の中。H+1 は採らない）。 */
+  attacker: { client: string; operationId: string; seq: number };
+  x: SyncHead;
+  h: SyncHead;
+  published: SyncHead;
+  close: () => void;
+}
+
+let world: World | undefined;
+
+function required(): World {
+  if (world === undefined) throw new Error("the published repair was not prepared");
+  return world;
+}
+
+const wide = { signKinds: [1, 7], crypto: [] };
+const copyKey = (accountId: string, operationId: string) =>
+  `rime.settings-approval/2/${accountId}/${operationId}`;
+
+/** 開始の要求を数える（`drop` なら届けない）second の設定。 */
+function counting(server: Server, account: Account, drop = false) {
+  const starts: string[] = [];
+  const api = new ApiClient(server.publicOrigin, 2, account.key, (input, options) => {
+    if (new URL(requestUrl(input)).pathname === "/v1/sessions" && options?.method === "POST") {
+      starts.push(requestUrl(input));
+      if (drop) return Promise.reject(new Error("fixture: session start lost before delivery"));
+    }
+    return server.forward(input, options);
+  });
+  const settings: ClientSettings = { ...settingsOf(account), api };
+  return { settings, starts };
+}
+
+async function freshClient(): Promise<string> {
+  const key = (await kitWasm()).DeviceKey.generate();
+  const client = key.publicKey;
+  key.free();
+  return client;
+}
+
+/** 新しいアプリを second で接続し、kind 7 を加える承認を、開始の要求を失わせて写しにする。 */
+async function lostStart(server: Server, account: Account): Promise<PendingApproval> {
+  const client = await freshClient();
+  await connectClient(account, client);
+  const { settings, starts } = counting(server, account, true);
+  const row = (await listClients(settings)).find((entry) => entry.client === client);
+  if (row?.session === undefined) throw new Error("no control session");
+  await expect(
+    approveClient(settings, client, "reauthorize", wide, {
+      basis: row.startBasis,
+      generation: row.session.generation,
+    }),
+  ).rejects.toBeDefined();
+  expect(starts.length).toBeGreaterThan(0);
+  const copy = loadPending(settings).find((entry) => entry.client === client);
+  if (copy === undefined) throw new Error("no settings copy");
+  expect(copy.stage).toBe("http");
+  return copy;
+}
+
+/** 写しの再開を一件ずつ。送った開始の要求、ログの head の動き、写しの残り、結果を返す。 */
+async function resumeOnce(server: Server, account: Account) {
+  const { settings, starts } = counting(server, account);
+  const headBefore = await headAfter(account);
+  const failures: unknown[] = [];
+  const resumed = await resumeApprovals(settings, (_, failure) => {
+    failures.push(failure);
+  }).then(
+    (count) => count,
+    (cause: unknown) => cause,
+  );
+  return {
+    resumed,
+    failures,
+    starts: starts.length,
+    moved: (await headAfter(account)).seq !== headBefore.seq,
+    left: loadPending(settings).length,
+  };
+}
+
+async function grantsOf(account: Account, client: string) {
+  return (await listClients(settingsOf(account))).find((entry) => entry.client === client)
+    ?.permissionsV2;
+}
+
+beforeAll(async () => {
+  if (!available) return;
+  const server = await launchDeviceServer(2, kitOrigin, { RIME_JOB_PROTOCOL: "shared" });
+  stubStorage();
+  const runtime = { ...(await browser(server)), protocol: 2 as const };
+  const owner = await registerOwner(server, 0, runtime);
+  const second = await addSecondBrowser(server, owner);
+  const used = await createKit(server, owner, "used.rime");
+  await syncMembership(owner);
+
+  // F9 の前（P まで）: second が承認を準備し、開始の要求を失った写しを保存する。
+  const copy = await lostStart(server, second);
+  const key = copyKey(second.accountId, copy.operationId);
+  const raw = localStorage.getItem(key);
+  if (raw === null) throw new Error("no stored copy");
+  expect(copy.repair).toBeUndefined();
+  expect((await second.log.catchUp()).result).toBe("current");
+  const previous = (await savedRow(second)).head;
+
+  // X: 公開部が正当で読めない記録。続けて、範囲の書き手が仮記録（approve_session）を書く。
+  await appendMarked(owner, previous, Uint8Array.of(0x7b));
+  const x = await headAfter(owner);
+  const attacker = { client: await freshClient(), operationId: opId(), seq: x.seq + 1 };
+  await appendMarked(
+    owner,
+    x,
+    encode({
+      kind: "approve_session",
+      client: attacker.client,
+      operationId: attacker.operationId,
+      expectedGeneration: 0,
+      effect: { kind: "reauthorize", permissionsV2: wide },
+    }),
+  );
+  const h = await headAfter(owner);
+  expect(h.seq).toBe(attacker.seq);
+  expect(await second.log.catchUp()).toEqual({ result: "unavailable", reason: "verification" });
+
+  const kitDb = tab(freshFactory());
+  const { published, n } = await runRepair(server, used, kitDb);
+  expect(published.seq).toBe(h.seq + 1);
+  world = {
+    server,
+    owner,
+    second,
+    before: { copy, key, raw },
+    attacker,
+    x,
+    h,
+    published,
+    close: () => {
+      n.key.free();
+      n.db.close();
+      kitDb.close();
+      runtime.db.close();
+    },
+  };
+}, 240_000);
+
+afterAll(async () => {
+  vi.unstubAllGlobals();
+  const current = world;
+  if (current === undefined) return;
+  current.owner.key.free();
+  current.second.key.free();
+  current.close();
+  await current.server.close();
+});
+
+test.skipIf(!available)(
+  "the T-outside browser crosses H+1 and takes it as the latest repair ID of its log",
+  async () => {
+    const { second, published } = required();
+    const after = await second.log.catchUp();
+    if (after.result !== "current") throw new Error("T-outside did not resume");
+    expect(after.snapshot.repair).toEqual(published);
+    expect((await savedRow(second)).repair).toEqual(published);
+  },
+  80_000,
+);
+
+test.skipIf(!available)(
+  "a copy made before F9 neither starts nor writes after H+1, also when it is saved again",
+  async () => {
+    const { server, second, before } = required();
+    // 保存から再開する。
+    const first = await resumeOnce(server, second);
+    expect(first).toMatchObject({ starts: 0, moved: false, left: 0 });
+    expect(first.resumed).toBeInstanceOf(ApprovalRepaired);
+    expect(first.failures).toEqual([expect.any(ApprovalRepaired)]);
+    expect(await reapprovalOutcome(settingsOf(second), before.copy, first.failures[0])).toBe(
+      "repaired",
+    );
+    // 古いタブや保存の戻りが同じ写しを書き直しても（再送）、同じく進まない。
+    localStorage.setItem(before.key, before.raw);
+    const again = await resumeOnce(server, second);
+    expect(again).toMatchObject({ starts: 0, moved: false, left: 0 });
+    expect(again.resumed).toBeInstanceOf(ApprovalRepaired);
+    // ページのメモリの写しから続けても、同じ。照合しても書き戻さない。
+    const { settings, starts } = counting(server, second);
+    await expect(continueApproval(settings, before.copy)).rejects.toBeInstanceOf(ApprovalRepaired);
+    expect(await reapprovalOutcome(settings, before.copy)).toBe("repaired");
+    expect(starts).toEqual([]);
+    expect(loadPending(settings)).toEqual([]);
+    expect((await grantsOf(second, before.copy.client))?.signKinds ?? []).not.toContain(7);
+  },
+  80_000,
+);
+
+test.skipIf(!available)(
+  "copies imitating a writer of X..H neither start nor write after H+1",
+  async () => {
+    const { server, second, attacker, x, h } = required();
+    const snapshot = await second.log.catchUp();
+    if (snapshot.result !== "current") throw new Error("T-outside did not resume");
+    const latest = snapshot.snapshot.head;
+    const base = {
+      v: 2,
+      operationId: attacker.operationId,
+      accountId: second.accountId,
+      signerKey: second.identity.signer.groupKey,
+      // 公開の値なので、範囲の書き手も写しに入れられる。
+      deviceKey: second.key.publicKey,
+      client: attacker.client,
+      expectedGeneration: 0,
+      kind: "reauthorize",
+      permissions: wide,
+      startBy: second.api.now() + 3600,
+    } as const;
+    const imitations: Record<string, PendingApproval> = {
+      // X〜H の仮記録を指す、ID の無い http・confirm の写し。
+      http: { ...base, stage: "http", provisionalSeq: attacker.seq, provisionalFrom: "append" },
+      confirm: {
+        ...base,
+        stage: "confirm",
+        provisionalSeq: attacker.seq,
+        provisionalFrom: "append",
+      },
+      // 範囲の位置を ID と偽る写し。
+      forgedX: {
+        ...base,
+        stage: "http",
+        provisionalSeq: attacker.seq,
+        provisionalFrom: "append",
+        repair: x,
+      },
+      forgedH: {
+        ...base,
+        stage: "confirm",
+        provisionalSeq: attacker.seq,
+        provisionalFrom: "append",
+        repair: h,
+      },
+      // 今の head を知っていても（仮記録の書き直し＝仮の許可の段階）、ID が無ければ進まない。
+      provisional: { ...base, operationId: opId(), stage: "provisional", sentHead: latest },
+    };
+    for (const [name, copy] of Object.entries(imitations)) {
+      localStorage.setItem(copyKey(second.accountId, copy.operationId), JSON.stringify(copy));
+      const result = await resumeOnce(server, second);
+      const { starts, moved, left } = result;
+      expect({ name, starts, moved, left }).toEqual({ name, starts: 0, moved: false, left: 0 });
+      expect(result.failures).toEqual([expect.any(ApprovalRepaired)]);
+    }
+    expect(await grantsOf(second, attacker.client)).toBeUndefined();
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "F9 L78 probe: a settings copy without the latest repair ID does not advance after H+1",
+  async () => {
+    const { server, second, published } = required();
+    const after = await second.log.catchUp();
+    if (after.result !== "current") throw new Error("T-outside did not resume");
+    expect(after.snapshot.head.seq).toBeGreaterThanOrEqual(published.seq);
+
+    // 製品が H+1 の後に作る写しは、最新の復旧の ID を持つ。
+    const made = await lostStart(server, second);
+    expect(made.repair).toEqual(published);
+    // F4 の写し（直す前の製品が作った、ID の欄の無い写し）に戻す。
+    const { repair: _repair, ...stripped } = made;
+    expect(Object.keys(stripped).toSorted()).toEqual([
+      "accountId",
+      "client",
+      "deviceKey",
+      "expectedGeneration",
+      "kind",
+      "operationId",
+      "permissions",
+      "provisionalFrom",
+      "provisionalSeq",
+      "signerKey",
+      "stage",
+      "startBy",
+      "v",
+    ]);
+    localStorage.setItem(copyKey(second.accountId, made.operationId), JSON.stringify(stripped));
+    const result = await resumeOnce(server, second);
+    expect(result).toMatchObject({ starts: 0, moved: false, left: 0 });
+    expect(result.resumed).toBeInstanceOf(ApprovalRepaired);
+    expect(await reapprovalOutcome(settingsOf(second), stripped, result.failures[0])).toBe(
+      "repaired",
+    );
+    expect((await grantsOf(second, made.client))?.signKinds ?? []).not.toContain(7);
+  },
+  80_000,
+);
+
+test.skipIf(!available)(
+  "a copy bound to the latest repair still starts once and confirms after H+1",
+  async () => {
+    const { server, second, published } = required();
+    const made = await lostStart(server, second);
+    expect(made.repair).toEqual(published);
+    const result = await resumeOnce(server, second);
+    expect(result).toMatchObject({ resumed: 1, starts: 1, moved: true, left: 0 });
+    expect(await reapprovalOutcome(settingsOf(second), made)).toBe("reapproved");
+    expect(await grantsOf(second, made.client)).toMatchObject(wide);
+    // 同じ写しをもう一度再開しても、送らない（写しは片付いている）。
+    const again = await resumeOnce(server, second);
+    expect(again).toMatchObject({ resumed: 0, starts: 0, moved: false, left: 0 });
+  },
+  80_000,
+);
