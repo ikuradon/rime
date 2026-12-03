@@ -19,7 +19,12 @@ import { LogStore, type LocalLog } from "../sync/store.ts";
 import { encode } from "../sync/wire.ts";
 import { openAccount, type Account } from "../ui/account-flow.ts";
 import { append } from "../ui/client-settings.ts";
-import { ApprovalRepaired } from "../ui/client-reapproval.ts";
+import {
+  ApprovalRepaired,
+  ApprovalStopped,
+  ApprovalUnconfirmed,
+  ProvisionalUnknown,
+} from "../ui/client-reapproval.ts";
 import {
   approveClient,
   listClients,
@@ -292,6 +297,25 @@ async function resumeOnce(server: Server, account: Account) {
   };
 }
 
+/** 権限ログへの書込み（`POST /v1/sync/*`）の送信を `sent` に残す通信。 */
+function writing(sent: string[], transport: typeof fetch): typeof fetch {
+  return (input, init) => {
+    const path = new URL(requestUrl(input)).pathname;
+    if (init?.method === "POST" && path.startsWith("/v1/sync/")) sent.push(path);
+    return transport(input, init);
+  };
+}
+
+/**
+ * ID の無い端末（L150 の前、または H+1 を記録と偽るサーバ）で、写しを止める照合（docs/i6-log-repair.md の「権限と一回性」）。
+ * H+1 は復旧前の未解決の仮記録を持ち越さないので、開始・確定・取消は R1(b) で止まる（`ApprovalStopped`）。P の由来の無い main の
+ * 版は確かめられない（`ApprovalUnconfirmed`）。仮記録の再送は sentHead の厳密な後続を読めない（`ProvisionalUnknown`）。
+ */
+function stopWithoutId(name: string) {
+  if (name.startsWith("legacy")) return ApprovalUnconfirmed;
+  return name.includes("provisional") ? ProvisionalUnknown : ApprovalStopped;
+}
+
 async function grantsOf(account: Account, client: string) {
   return (await listClients(settingsOf(account))).find((entry) => entry.client === client)
     ?.permissionsV2;
@@ -548,9 +572,11 @@ test.skipIf(!available)(
       if (entry?.kind !== "checkpoint") throw new Error("expected the anchor checkpoint");
       return { ...page, records: [{ kind: "record", record: { header: entry.header } }, ...rest] };
     });
+    // 端末ごとの、権限ログへの書込み（`POST /v1/sync/*`）の送信。写しの再開は一つも送らない。
+    const writes = { honest: [] as string[], lied: [] as string[] };
     const devices = {
-      honest: await joinFrom(server, holder),
-      lied: await joinFrom(server, holder, lying),
+      honest: await joinFrom(server, holder, writing(writes.honest, server.forward)),
+      lied: await joinFrom(server, holder, writing(writes.lied, lying)),
     };
     const traces: Record<string, unknown> = {};
     for (const [label, added] of Object.entries(devices)) {
@@ -647,7 +673,9 @@ test.skipIf(!available)(
         for (let round = 0; round < (again ? 2 : 1); round += 1) {
           // 古いタブや保存の戻りが同じ写しを書き直しても（再送）、同じく進まない。
           localStorage.setItem(key, JSON.stringify(value));
+          const written = writes[label as keyof typeof writes].length;
           const result = await resumeOnce(server, added);
+          const sent = writes[label as keyof typeof writes].length - written;
           const { starts, moved } = result;
           expect({ name, round, starts, moved }).toEqual({ name, round, starts: 0, moved: false });
           expect({ name, round, failures: result.failures.length }).toEqual({
@@ -662,6 +690,22 @@ test.skipIf(!available)(
             name,
             repairedStop: latest !== undefined,
             left: 0,
+          });
+          // 止めた照合（エラーの型）と、書込みの送信 0。ID の無い端末では、設計の「権限と一回性」の別の照合で止まる。
+          const expected = latest === undefined ? stopWithoutId(name) : ApprovalRepaired;
+          const actual = failure instanceof Error ? failure.constructor : undefined;
+          expect({
+            name,
+            round,
+            stoppedBy: actual?.name,
+            exact: actual === expected,
+            sent,
+          }).toEqual({
+            name,
+            round,
+            stoppedBy: expected.name,
+            exact: true,
+            sent: 0,
           });
           stoppedBy[`${name}${round === 0 ? "" : " (saved again)"}`] =
             failure instanceof Error ? failure.constructor.name : String(failure);
@@ -687,6 +731,11 @@ test.skipIf(!available)(
       traces[label] = { repairId: latest ?? null, stoppedBy };
       for (const client of [before.copy.client, attacker.client])
         expect((await grantsOf(added, client))?.signKinds ?? []).not.toContain(7);
+      // 書込みの数え方の確かめ: この端末自身の承認の仮記録と確定は、同じ通信で数える。
+      const counted = writes[label as keyof typeof writes].length;
+      await lostStart(server, added);
+      expect(writes[label as keyof typeof writes].length).toBeGreaterThan(counted);
+      clearCopies();
     }
     expect((await grantsOf(second, before.copy.client))?.signKinds ?? []).not.toContain(7);
     // どの照合が止めたかを報告に残す（`RIME_L150_TRACE` にファイルの場所を渡したときだけ）。
