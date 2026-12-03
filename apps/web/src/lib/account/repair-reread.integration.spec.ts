@@ -28,7 +28,15 @@ import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { describeError } from "../ui/messages.ts";
 import { syncMembership } from "../ui/membership.ts";
 import { REPAIR_REREGISTER } from "../ui/repair-text.ts";
-import { approveClient, listClients, loadPending, resumeApprovals } from "../ui/clients.ts";
+import { approvalFailureText, repairedText } from "../ui/client-approval-text.ts";
+import { ApprovalRepaired } from "../ui/client-reapproval.ts";
+import {
+  approveClient,
+  listClients,
+  loadPending,
+  reapprovalOutcome,
+  resumeApprovals,
+} from "../ui/clients.ts";
 import { settingsOf } from "../ui/session-support.ts";
 import { available, launchDeviceServer, requestUrl } from "./integration-support.ts";
 import { devices } from "./index.ts";
@@ -846,70 +854,115 @@ function isSessionStart(input: string | URL | Request, init?: RequestInit): bool
   return new URL(requestUrl(input)).pathname === "/v1/sessions" && init?.method === "POST";
 }
 
-// F4 (R-b follow-up 5): run this regression once copies are bound to the latest repair ID.
-// oxlint-disable-next-line vitest/no-disabled-tests -- the existing settings flow attempts to send this copy
-test.skip("F9 L78 rejects a settings copy without the latest repair ID after H+1", async () => {
-  const { server, second, wasm, published } = required();
-  const settings = settingsOf(second);
-  const resumed = await second.log.catchUp();
-  if (resumed.result !== "current") throw new Error("expected the honest reader to resume");
-  expect(resumed.snapshot.head.seq).toBeGreaterThanOrEqual(published.seq);
+// F4（R-b 追補 5、docs/i6-log-repair.md「権限と一回性」）: H+1 の後、最新の復旧 ID を持たない設定の写しは、開始の要求も
+// 追記も送らずに片付き、L73 の文（開始の要求の続きを止め、写しを片付けた）を出す。結合の流れの中での回帰として残す。
+test.skipIf(!available)(
+  "F9 L78 rejects a settings copy without the latest repair ID after H+1",
+  async () => {
+    const { server, second, wasm, published } = required();
+    const settings = settingsOf(second);
+    const resumed = await second.log.catchUp();
+    if (resumed.result !== "current") throw new Error("expected the honest reader to resume");
+    expect(resumed.snapshot.head.seq).toBeGreaterThanOrEqual(published.seq);
+    const latest = resumed.snapshot.repair;
+    if (latest === undefined) throw new Error("expected the latest repair ID after H+1");
+    expect(latest.seq).toBeGreaterThanOrEqual(published.seq);
 
-  const key = wasm.DeviceKey.generate();
-  const client = key.publicKey;
-  key.free();
-  await connectClient(second, client);
-  const row = (await listClients(settings)).find((entry) => entry.client === client);
-  if (!row?.session) throw new Error("expected an existing session");
-  let interrupted = false;
-  const offline = new ApiClient(server.publicOrigin, 2, second.key, (input, init) => {
-    if (!isSessionStart(input, init)) return server.forward(input, init);
-    interrupted = true;
-    return Promise.reject(new Error("fixture: session start lost before delivery"));
-  });
-  await expect(
-    approveClient(
-      { ...settings, api: offline },
-      client,
-      "reauthorize",
-      { signKinds: [1, 7], crypto: [] },
-      { basis: row.startBasis, generation: row.session.generation },
-    ),
-  ).rejects.toBeDefined();
-  expect(interrupted).toBe(true);
-  const copy = loadPending(settings).find((entry) => entry.client === client);
-  if (copy === undefined) throw new Error("expected a stored session start");
-  // Preserve a version-2 copy with the fields available before the repair-ID binding.
-  localStorage.setItem(
-    `rime.settings-approval/2/${copy.accountId}/${copy.operationId}`,
-    JSON.stringify({
-      v: 2,
-      accountId: copy.accountId,
-      client: copy.client,
-      deviceKey: copy.deviceKey,
-      expectedGeneration: copy.expectedGeneration,
-      kind: copy.kind,
-      operationId: copy.operationId,
-      permissions: copy.permissions,
-      provisionalFrom: copy.provisionalFrom,
-      provisionalSeq: copy.provisionalSeq,
-      signerKey: copy.signerKey,
-      stage: "http",
-      startBy: copy.startBy,
-    }),
-  );
-  let sent = 0;
-  const online = new ApiClient(server.publicOrigin, 2, second.key, (input, init) => {
-    if (!isSessionStart(input, init)) return server.forward(input, init);
-    sent += 1;
-    return Promise.reject(new Error("fixture: prevent delivery of the old settings copy"));
-  });
-  await resumeApprovals({ ...settings, api: online }).catch(() => null);
-  expect(sent).toBe(0);
-  const after = (await listClients(settings)).find((entry) => entry.client === client);
-  expect(after?.session).toEqual(row.session);
-  expect(after?.permissionsV2).toEqual(row.permissionsV2);
-}, 80_000);
+    const key = wasm.DeviceKey.generate();
+    const client = key.publicKey;
+    key.free();
+    await connectClient(second, client);
+    const row = (await listClients(settings)).find((entry) => entry.client === client);
+    if (!row?.session) throw new Error("expected an existing session");
+    let interrupted = false;
+    const offline = new ApiClient(server.publicOrigin, 2, second.key, (input, init) => {
+      if (!isSessionStart(input, init)) return server.forward(input, init);
+      interrupted = true;
+      return Promise.reject(new Error("fixture: session start lost before delivery"));
+    });
+    await expect(
+      approveClient(
+        { ...settings, api: offline },
+        client,
+        "reauthorize",
+        { signKinds: [1, 7], crypto: [] },
+        { basis: row.startBasis, generation: row.session.generation },
+      ),
+    ).rejects.toBeDefined();
+    expect(interrupted).toBe(true);
+    const copy = loadPending(settings).find((entry) => entry.client === client);
+    if (copy === undefined) throw new Error("expected a stored session start");
+    expect(copy.stage).toBe("http");
+    // 製品が H+1 の後に作る写しは、最新の復旧 ID を持つ。
+    expect(copy.repair).toEqual(latest);
+    // 束縛の前の製品が作った写し（ID の欄の無い版 2）に戻す。
+    const { repair: _repair, ...stripped } = copy;
+    expect(Object.keys(stripped).toSorted()).toEqual([
+      "accountId",
+      "client",
+      "deviceKey",
+      "expectedGeneration",
+      "kind",
+      "operationId",
+      "permissions",
+      "provisionalFrom",
+      "provisionalSeq",
+      "signerKey",
+      "stage",
+      "startBy",
+      "v",
+    ]);
+    const storageKey = `rime.settings-approval/2/${copy.accountId}/${copy.operationId}`;
+    const raw = JSON.stringify(stripped);
+
+    let sent = 0;
+    const online = new ApiClient(server.publicOrigin, 2, second.key, (input, init) => {
+      if (!isSessionStart(input, init)) return server.forward(input, init);
+      sent += 1;
+      return Promise.reject(new Error("fixture: prevent delivery of the old settings copy"));
+    });
+    const onlineSettings = { ...settings, api: online };
+    // 古いタブや保存の戻りが同じ写しを書き直しても（再送）、同じく送らずに片付く。
+    for (const attempt of ["first", "again"]) {
+      localStorage.setItem(storageKey, raw);
+      const headBefore = await headAfter(second);
+      const failures: unknown[] = [];
+      const thrown = await resumeApprovals(onlineSettings, (_, cause) => {
+        failures.push(cause);
+      }).then(
+        (count) => count,
+        (cause: unknown) => cause,
+      );
+      expect({ attempt, sent }).toEqual({ attempt, sent: 0 });
+      expect(thrown).toBeInstanceOf(ApprovalRepaired);
+      expect(failures).toEqual([expect.any(ApprovalRepaired)]);
+      const [stopped] = failures;
+      expect(stopped).toMatchObject({
+        operationId: copy.operationId,
+        stage: "http",
+        removed: true,
+      });
+      // 追記もしない（仮記録の書き直し・確定・取り消しのどれも）。
+      expect((await headAfter(second)).seq).toBe(headBefore.seq);
+      // 写しは片付いた。
+      expect(localStorage.getItem(storageKey)).toBeNull();
+      expect(loadPending(settings).some((entry) => entry.client === client)).toBe(false);
+      // L73 の文: 開始の要求の続きを止め、写しを片付けたことだけを言う。
+      if (!(stopped instanceof ApprovalRepaired)) throw new TypeError("expected ApprovalRepaired");
+      const text = approvalFailureText(stopped, false);
+      expect(text).toBe(repairedText(stopped));
+      expect(text).toContain("最新のアカウントの復旧と結び付いていない");
+      expect(text).toContain("開始の要求の続きは止めました");
+      expect(text).toContain("この端末の操作の記録は片付けました");
+      expect(await reapprovalOutcome(settings, stripped, stopped)).toBe("repaired");
+    }
+    const after = (await listClients(settings)).find((entry) => entry.client === client);
+    expect(after?.session).toEqual(row.session);
+    expect(after?.permissionsV2).toEqual(row.permissionsV2);
+    expect(after?.permissionsV2?.signKinds ?? []).not.toContain(7);
+  },
+  80_000,
+);
 
 test.skipIf(!available)(
   "R-c2 8: an unmarked X is not an observation and the reader stays stopped",
