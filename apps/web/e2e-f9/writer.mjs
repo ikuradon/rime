@@ -7,7 +7,6 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { currentSyncRules } from "../../../packages/api-types/src/sync-rules.ts";
-import { webOrigin } from "../e2e-i6/server.mjs";
 
 const currentWasm = new URL("../../../crates/rime-wasm/pkg/", import.meta.url);
 const modules = new Map();
@@ -54,15 +53,17 @@ export function readDeviceSecret(page) {
   });
 }
 
-export async function writer(secret, wasmDirectory) {
+export async function writer(secret, wasmDirectory, stagingOrigin) {
   const module = await wasm(wasmDirectory);
   const key = module.DeviceKey.open(Uint8Array.from(secret));
   const base = Number(process.env["RIME_I6_C3_PORT_BASE"]);
+  const origin = stagingOrigin ?? `https://127.0.0.1:${base}`;
+  const upstream = stagingOrigin ?? `http://127.0.0.1:${base + 2}`;
   async function call(method, target, body) {
     const bytes =
       body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(body));
     const authorization = key.signRequest({
-      origin: webOrigin,
+      origin,
       method,
       target,
       body: bytes,
@@ -73,9 +74,10 @@ export async function writer(secret, wasmDirectory) {
     const headers = { authorization };
     if (bytes.length > 0) headers["content-type"] = "application/json";
     if (target.startsWith("/v1/sync/")) headers["x-rime-protocol"] = "2";
-    const response = await fetch(`http://127.0.0.1:${base + 2}${target}`, {
+    const response = await fetch(`${upstream}${target}`, {
       method,
       headers,
+      redirect: "error",
       ...(bytes.length > 0 ? { body: bytes } : {}),
     });
     if (!response.ok) throw new Error(`${method} ${target}: ${response.status}`);

@@ -43,18 +43,20 @@ test("a 409 on N's signer save retains the user pair and publishes in the same r
     expect(round.generation).toBe(1);
     const head = fixture.head();
     let user;
+    let roundBeforeRetry;
     const replies = await watchSaves(kit, (previous) => {
       if (previous === 1) {
         const recipient = db.devices().find(({ name }) => name === "Recovered browser");
         user = { key: recipient.key, pairs: fixture.activePairs(recipient.key) };
         fixture.expireKit(spare, Math.floor(Date.now() / 1000) - 1);
       }
-      if (previous === 2) expect(fixture.openRound()).toEqual(round);
+      if (previous === 2) roundBeforeRetry = fixture.openRound();
     });
 
     const browser = await openBrowser(kit);
     await status(browser, "この端末で復旧できました。");
     expect(replies).toEqual([200, 409, 200]);
+    expect(roundBeforeRetry).toEqual(round);
     expect(user.pairs).toEqual([{ purpose: "user", pair: expect.any(String) }]);
     expect(fixture.activePairs(user.key)).toEqual([
       { purpose: "signer", pair: expect.any(String) },
@@ -75,6 +77,7 @@ test("the third activation conflict cancels the round and the same browser can r
   const { first, spares, db, fixture, close } = await incident(world, { reservedKits: 3 });
   try {
     const kit = await beginAndRevoke(world, first);
+    const firstRound = fixture.openRound();
     const head = fixture.head();
     const replies = await watchSaves(kit, (previous) => {
       const due = spares[previous - 1];
@@ -92,7 +95,9 @@ test("the third activation conflict cancels the round and the same browser can r
 
     await button(kit, "このキットで復旧を始める").click();
     await status(kit, "一覧の端末とキットを失効させます。");
-    expect(fixture.openGeneration()).toBe(2);
+    const nextRound = fixture.openRound();
+    expect(nextRound.generation).toBe(2);
+    expect(nextRound.id).not.toBe(firstRound.id);
     await kit
       .getByLabel("判定の見落としや不具合で、自分の端末も一覧に含まれることがあります。")
       .check();
@@ -108,7 +113,7 @@ test("the third activation conflict cancels the round and the same browser can r
       .devices()
       .find(({ name, state }) => name === "Recovered browser" && state === "active");
     expect(active.key).not.toBe(previous.key);
-    expect(fixture.publications()).toEqual([{ id: expect.any(String), seq: head + 1 }]);
+    expect(fixture.publications()).toEqual([{ id: nextRound.id, seq: head + 1 }]);
   } finally {
     close();
   }

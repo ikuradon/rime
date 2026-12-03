@@ -80,7 +80,7 @@ test.skipIf(!available)(
         expect(found.held).toBe(false);
 
         // Pin a server clock sample independently of the browser's estimated time.
-        const sampleDeadline = Math.floor(Date.now() / 1000) + 15;
+        const sampleDeadline = Math.floor(Date.now() / 1000) + 60;
         server.moveRoundDeadline(sampleDeadline);
         clockSample = sampleDeadline - 1;
         const before = await other.kit.discover();

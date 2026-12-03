@@ -114,3 +114,11 @@ jobs:
       - run: pnpm --filter @rime/web exec playwright install --with-deps chromium
       - name: Run F9 recovery integration tests
         run: just test-f9-integration
+      - name: Retain F9 stage log and step trace
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: f9-recovery-failure
+          path: |
+            target/f9-rb/diagnostics/stages.jsonl
+            target/f9-rb/diagnostics/step-trace.jsonl

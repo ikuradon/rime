@@ -12,6 +12,10 @@ import {
 } from "./hold-support.mjs";
 import { readDeviceSecret, writer } from "./writer.mjs";
 
+const repairControl = "**/v1/sync/log-repair";
+const revoke = (request) =>
+  request.method() === "POST" && request.postDataJSON()?.action === "revoke";
+
 // oxlint-disable-next-line eslint/max-lines-per-function -- Both deployments use the same store and test account.
 test("a same-series log with old marks is diagnosed again after the server release changes", async ({
   world,
@@ -73,23 +77,12 @@ test("a same-series log with old marks is diagnosed again after the server relea
     const before = fixture.openRound();
     expect(before.generation).toBe(1);
 
-    await stage(
-      "the old screen cannot confirm revocation after the new server starts",
-      async () => {
-        await world.server.restart("shared");
-        await previous
-          .getByLabel("判定の見落としや不具合で、自分の端末も一覧に含まれることがあります。")
-          .check();
-        await previous
-          .getByLabel("確定した失効は戻せません。失効させた端末は、後で登録し直せます。")
-          .check();
-        await button(previous, "一覧の端末とキットを失効させる").click();
-        await expect(previous.getByRole("alert")).toBeVisible();
-        expect(fixture.openRound()).toEqual(before);
-        expect(db.devices().filter(({ state }) => state === "revoked")).toEqual([]);
-        expect(fixture.head()).toBe(head);
-      },
-    );
+    await stage("the current server rejects a saved old revocation POST", async () => {
+      await resendOldRevocation(world, previous);
+      expect(fixture.openRound()).toEqual(before);
+      expect(db.devices().filter(({ state }) => state === "revoked")).toEqual([]);
+      expect(fixture.head()).toBe(head);
+    });
 
     await stage(
       "restart the current server and publish from a new diagnosis of the old marks",
@@ -116,3 +109,38 @@ test("a same-series log with old marks is diagnosed again after the server relea
     close();
   }
 });
+
+async function resendOldRevocation(world, kit) {
+  let saved;
+  await kit.route(repairControl, async (route) => {
+    if (revoke(route.request())) {
+      saved = route.request().postData();
+      await route.abort("connectionfailed");
+    } else {
+      await route.continue();
+    }
+  });
+  await kit
+    .getByLabel("判定の見落としや不具合で、自分の端末も一覧に含まれることがあります。")
+    .check();
+  await kit.getByLabel("確定した失効は戻せません。失効させた端末は、後で登録し直せます。").check();
+  const confirm = button(kit, "一覧の端末とキットを失効させる");
+  await confirm.click();
+  await status(kit, "失効をまだ確認できていません。");
+  expect(saved).toEqual(expect.any(String));
+  await kit.unroute(repairControl);
+
+  await world.server.restart("shared");
+  const [response] = await Promise.all([
+    kit.waitForResponse(
+      (reply) => reply.url().endsWith("/v1/sync/log-repair") && revoke(reply.request()),
+    ),
+    confirm.click(),
+  ]);
+  // Byte equality checks the old rules, consented targets and op_id together.
+  expect(response.request().postData()).toBe(saved);
+  expect(response.status()).toBe(409);
+  await expect(kit.getByRole("alert")).toContainText(
+    "別の端末登録と競合したか、既存の端末がこのブラウザに保存されています。",
+  );
+}

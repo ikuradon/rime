@@ -25,6 +25,9 @@ import { wasmForSync } from "../sync/signed-record-support.ts";
 import { checkpointState } from "../sync/checkpoint.ts";
 import { memberRoles } from "../sync/rotate.ts";
 import { carriedApprovalIndex, emptyState, type State } from "../sync/state.ts";
+import { recordTags } from "../sync/record-tags.ts";
+import type { LogRecord } from "../sync/types.ts";
+import { encodeLogRecord } from "../sync/wire.ts";
 import type { launchDeviceServer } from "./integration-support.ts";
 import { fixtureRecipient } from "./integration-support.ts";
 import { devices, KitEnrollment } from "./index.ts";
@@ -105,13 +108,13 @@ export async function createKit(
   }
 }
 
-/** 試験だけの書き手: 現行の規則の印を付けた、公開部は正当で平文が読めない記録（X）と、その後の block。 */
+/** 試験だけの書き手。公開部が正当な、読めない X と後続の読める記録を作れる。 */
 export async function appendMarked(
   owner: Pick<Account, "api" | "key" | "accountId">,
   after: SyncHead,
-  plaintext: Uint8Array,
+  contents: Uint8Array | LogRecord,
 ) {
-  const record = await markedFixtureRecord(owner, after, plaintext);
+  const record = await markedFixtureRecord(owner, after, contents);
   const reply = await owner.api.request<{ result: string }>("POST", "/v1/sync/records", {
     op_id: opId(),
     record,
@@ -123,7 +126,7 @@ export async function appendMarked(
 export async function markedFixtureRecord(
   owner: Pick<Account, "api" | "key" | "accountId">,
   after: SyncHead,
-  plaintext: Uint8Array,
+  contents: Uint8Array | LogRecord,
 ) {
   const wasm = await kitWasm();
   const { wraps } = await owner.api.request<SyncKeyWraps>("GET", "/v1/sync/keys/self");
@@ -131,16 +134,17 @@ export async function markedFixtureRecord(
   if (!wrap) throw new Error("no epoch keys");
   const keys = wasm.openWrap(owner.key, owner.accountId, wrap);
   try {
+    const raw = contents instanceof Uint8Array;
     return wasm.sealRecord(
       owner.key,
       keys,
       {
         after,
         created_at: owner.api.now(),
-        unique_tags: [],
+        unique_tags: raw ? [] : recordTags(keys, contents),
         rules_id: currentSyncRules().rules_id,
       },
-      plaintext,
+      raw ? contents : encodeLogRecord(contents, 2),
     );
   } finally {
     keys.free();

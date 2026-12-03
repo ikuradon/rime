@@ -72,6 +72,7 @@ test-f9-rb *args:
 # F9 recovery through the product UI and the real-server checks of reader and enrollment guards.
 test-f9-integration:
   just test-f9-rb
+  printf '%s\n' '{"stage":"run Web tests against the server and WASM"}' >>target/f9-rb/diagnostics/stages.jsonl
   CARGO_TARGET_DIR="$PWD/target" RIME_REQUIRE_WASM=1 pnpm --filter @rime/web exec vp test run --maxWorkers=1 src/lib/account/repair src/lib/account/recovery-channel.spec.ts src/lib/sync/repair
 
 # Legacy C2 (legacy, API 1), shared C2 (shared, API 2; I6 3a) and shared I3a need the built

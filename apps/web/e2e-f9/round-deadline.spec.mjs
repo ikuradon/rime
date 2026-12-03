@@ -9,6 +9,7 @@ import {
   kitPage,
   status,
 } from "./hold-support.mjs";
+import { readDeviceSecret, writer } from "./writer.mjs";
 
 const TARGETS = "一覧の端末とキットを失効させます。";
 const SAVED = "この端末で復旧できました。";
@@ -129,11 +130,12 @@ async function publishAfterDeadline(world, replacement) {
         await route.continue();
         return;
       }
-      expect(fixture.openRound()).toEqual(pinned);
+      const round = fixture.openRound();
       if (posts.length === 0) fixture.expireKit(spare, Math.floor(Date.now() / 1000) - 1);
       const response = await route.fetch();
       posts.push({
         candidate: route.request().postDataJSON().candidate,
+        round,
         status: response.status(),
       });
       await route.fulfill({ response });
@@ -144,10 +146,22 @@ async function publishAfterDeadline(world, replacement) {
     ]);
     await status(n, SAVED);
     expect(posts.map(({ status: code }) => code)).toEqual([409, 200]);
+    expect(posts.map(({ round }) => round)).toEqual([pinned, pinned]);
     expect(posts[0].candidate).not.toBe(posts[1].candidate);
     expect(db.devices().find(({ key }) => key === spare)?.state).toBe("revoked");
     expect(fixture.publications()).toEqual([{ id: pinned.id, seq: head + 1 }]);
+    await expectOnlyRecoveredWrap(n, head + 1);
   } finally {
     close();
+  }
+}
+
+async function expectOnlyRecoveredWrap(page, seq) {
+  const recovered = await writer(await readDeviceSecret(page));
+  try {
+    const { wraps } = await recovered.call("GET", `/v1/sync/checkpoints/${seq}/wraps`);
+    expect(wraps.map(({ recipient_key: key }) => key)).toEqual([recovered.key]);
+  } finally {
+    recovered.free();
   }
 }

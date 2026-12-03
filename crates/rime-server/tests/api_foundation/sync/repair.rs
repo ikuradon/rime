@@ -4,8 +4,8 @@ use rime_api::{
 };
 use rime_core::sync::{
   MemberRoles, RecoveryEvidence, RepairBoundary, RepairEntry, RepairGrantDraft, RepairRound,
-  check_repair_range, current_sync_rules, grant_log_repair, seal_marked_checkpoint,
-  seal_marked_record, seal_repair_checkpoint,
+  check_repair_range, current_sync_rules, grant_log_repair, known_sync_rules,
+  seal_marked_checkpoint, seal_marked_record, seal_repair_checkpoint,
 };
 use rime_server::{config::JobProtocol, store::Scope};
 use sha2::{Digest as _, Sha256};
@@ -1326,6 +1326,66 @@ async fn alternate_repair_kit_cannot_read_or_cancel_after_publication_intent() {
     control(&f.app, &f.alternate, &cancel, NOW).await.0,
     StatusCode::SERVICE_UNAVAILABLE,
   );
+}
+
+#[tokio::test]
+async fn repair_publish_rejects_a_current_candidate_for_an_occupied_round_with_old_rules() {
+  let f = Incident::new().await;
+  let LogRepairReply::Begun { round, .. } =
+    ok(&control(&f.app, &f.kit, &begin(&f.account, &f.range, 1), NOW).await)
+  else {
+    panic!("expected an occupied round");
+  };
+  let _: LogRepairReply = ok(&control(&f.app, &f.kit, &f.revoke(round.clone(), &[]), NOW).await);
+  let recipient = DeviceKey::generate(&mut OsRng);
+  let evidence = reshare_repair(&f, &recipient, NOW).await;
+  let candidate = f.candidate(&round, &evidence, &recipient, false);
+  stage_v2(&f.app, &recipient, &candidate, NOW).await;
+
+  // Keep the staged grant current and change only the occupied round's diagnosis.
+  // The grant checks must not mask a missing server-side check of the round itself.
+  let previous =
+    Hex32::try_from("5600dde537b30ed361b0f3f41398e91fa72bd311a22370e4a72936affd1a9677".to_owned())
+      .unwrap();
+  let known = known_sync_rules(&previous).unwrap();
+  assert_ne!(known.rules_id, current_sync_rules().rules_id);
+  assert_eq!(known.series, current_sync_rules().series);
+  let mut old = round.clone();
+  old.range.rules_id = previous;
+  let local = Connection::open(f.files.data().join("local.db")).unwrap();
+  let set_round = |stored: &LogRepairRound| {
+    assert_eq!(
+      local
+        .execute(
+          "UPDATE log_repair_rounds SET round = ?2 WHERE repair_id = ?1",
+          params![round.repair_id.to_bytes(), json(stored)],
+        )
+        .unwrap(),
+      1
+    );
+  };
+  set_round(&old);
+  assert_eq!(
+    publish_v2(&f.app, &recipient, &candidate.publish(random()), NOW)
+      .await
+      .0,
+    StatusCode::CONFLICT
+  );
+  assert_eq!(
+    row_count(&local, "SELECT count(*) FROM log_repair_publish_intents"),
+    0
+  );
+  assert_eq!(
+    row_count(
+      &sql(&f.files),
+      "SELECT count(*) FROM log_repair_publications"
+    ),
+    0
+  );
+  set_round(&round);
+  let published: SyncHead =
+    ok(&publish_v2(&f.app, &recipient, &candidate.publish(random()), NOW).await);
+  assert_eq!(published.seq, round.range.head.seq + 1);
 }
 
 #[tokio::test]
