@@ -14,6 +14,7 @@ import {
   REPAIR_CONFIRM_TARGETS,
   REPAIR_ENDED,
   REPAIR_OWN_ROUND,
+  REPAIR_ROUND_UNCONFIRMED,
   REPAIR_TAKEN_OVER,
   REPAIR_TAKEN_OVER_UNCONFIRMED,
   REPAIR_TAKEOVER_OWN_ROUND,
@@ -649,3 +650,73 @@ test("(t395 G1) the deadline inquiry finding this kit's other round shows it as 
   expect(kit.discover).toHaveBeenCalledOnce();
   expectOwnRound(kit);
 });
+
+// t399（L148 直し 1）: 期限の照会が確かめられなかった（HTTP 409 など）間は、「今の回を確かめる」だけを出す。
+const RECHECK = "今の回を確かめる";
+const OWN_CONTINUE = "このキットの回の対象の確認に進む";
+
+test("(t399 P2) an own round whose deadline inquiry is unconfirmed shows only the recheck, then the own continue after it", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval"] });
+  const clock = { now: NOW };
+  const { kit, typed } = fakeKit({
+    discover: () => Promise.reject(new ApiFailure("conflict", 409)),
+  });
+  kit.now = () => clock.now;
+  await showOccupied(typed);
+  // 1 回目の期限の照会: このキット自身の通常の回が返る（#171 どおり、対象の確認への操作だけ）。
+  kit.discover.mockResolvedValueOnce({ ...found, round: next, mine: true });
+  clock.now = occupied.expires_at;
+  vi.advanceTimersByTime(1000);
+  await settle();
+  expect(screen.getByText(REPAIR_OWN_ROUND)).toBeTruthy();
+  expect(screen.getByRole("button", { name: OWN_CONTINUE })).toBeTruthy();
+  // 2 回目の期限の照会（その回の期限）: HTTP 409。確かめ直しだけ。
+  clock.now = next.expires_at;
+  vi.advanceTimersByTime(1000);
+  await settle();
+  expect(kit.discover).toHaveBeenCalledTimes(2);
+  expect(screen.getByText(REPAIR_ROUND_UNCONFIRMED)).toBeTruthy();
+  expect(screen.getByRole("button", { name: RECHECK })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: OWN_CONTINUE })).toBeNull();
+  expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
+  expect(screen.queryByRole("button", { name: TAKEOVER })).toBeNull();
+  // 確かめ直しが自分の通常の回を返せば、対象の確認への操作に戻る（中止は出さない）。
+  kit.discover.mockResolvedValueOnce({ ...found, round: next, mine: true });
+  await fireEvent.click(screen.getByRole("button", { name: RECHECK }));
+  await settle();
+  expect(screen.getByText(REPAIR_OWN_ROUND)).toBeTruthy();
+  expect(screen.getByRole("button", { name: OWN_CONTINUE })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: RECHECK })).toBeNull();
+  expect(screen.queryByText(REPAIR_ROUND_UNCONFIRMED)).toBeNull();
+  expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
+  expect(kit.current).not.toHaveBeenCalled();
+  expect(kit.cancel).not.toHaveBeenCalled();
+  expect(kit.takeover).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["cancel", "この復旧を中止する", REPAIR_CANCEL_REFUSED],
+  ["takeover", TAKEOVER, REPAIR_TAKEOVER_REFUSED],
+])(
+  "(t399 P3) a prior %s refusal is not carried into an unconfirmed deadline inquiry",
+  async (_, name, refusal) => {
+    vi.useFakeTimers({ toFake: ["setInterval"] });
+    const clock = { now: NOW };
+    const { kit, typed } = fakeKit({
+      discover: () => Promise.reject(new ApiFailure("conflict", 409)),
+    });
+    kit.now = () => clock.now;
+    await showOccupied(typed);
+    // 送る直前の照会が失敗して、送らずに拒否の文が出る。
+    await fireEvent.click(await screen.findByRole("button", { name }));
+    await settle();
+    expect(screen.getByText(refusal)).toBeTruthy();
+    clock.now = occupied.expires_at;
+    vi.advanceTimersByTime(1000);
+    await settle();
+    expect(screen.getByText(REPAIR_ROUND_UNCONFIRMED)).toBeTruthy();
+    expect(screen.queryByText(refusal)).toBeNull();
+    expect(kit.cancel).not.toHaveBeenCalled();
+    expect(kit.takeover).not.toHaveBeenCalled();
+  },
+);

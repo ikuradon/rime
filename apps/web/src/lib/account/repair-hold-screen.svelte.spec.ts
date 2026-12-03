@@ -282,6 +282,11 @@ test("(3) a normal round that ended at its deadline is not shown as unconfirmed"
 /** 期限の照会が終了も今の回も確かめられなかった画面（L148）。終了・新規開始・中止・交代を出さず、確かめ直しだけ。 */
 function expectRecheckOnly(count: number) {
   expect(screen.getByText(REPAIR_ROUND_UNCONFIRMED)).toBeTruthy();
+  // 期限の到来はサーバの時刻で確かめていないことがあるので言わない（t399 P3）。
+  expect(REPAIR_ROUND_UNCONFIRMED.startsWith("この回の状態を、まだ確認できていません。")).toBe(
+    true,
+  );
+  expect(REPAIR_ROUND_UNCONFIRMED).not.toContain("期限");
   expect(screen.getByRole("button", { name: "今の回を確かめる" })).toBeTruthy();
   expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
   expect(screen.queryByText(REPAIR_STOPPED)).toBeNull();

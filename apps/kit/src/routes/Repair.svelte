@@ -110,6 +110,8 @@
   /**
    * 期限の照会が、回が無いこと（`available`）も今の回も確かめられなかった（HTTP 409、照会に合わない応答、読めない
    * 応答、通信の失敗など）。終了も占有も言わず、利用者の操作で照会し直す段階に留める（自動では繰り返さない。L73）。
+   * この間は「今の回を確かめる」だけを出す（中止・交代・このキットの回の対象の確認は出さない。以前の中止・交代の
+   * 拒否の文も消す）。
    */
   let recheckUnconfirmed = $state(false);
   /** 回の中止の後、前の新しいブラウザの窓が保存を片付けたと応えなかった。 */
@@ -389,8 +391,12 @@
       if (stale(shown)) return;
       if (cause instanceof RepairRoundAbsent) phase = "ended";
       else if (cause instanceof RepairUnavailable) fail(cause);
-      else if (cause instanceof ApiFailure) recheckUnconfirmed = true;
-      else phase = "stopped";
+      else if (cause instanceof ApiFailure) {
+        // 以前の中止・交代の拒否は、前に示した回への操作の結果。確かめ直しだけの画面には持ち越さない。
+        refused = false;
+        takeoverRefused = false;
+        recheckUnconfirmed = true;
+      } else phase = "stopped";
     } finally {
       rechecking = false;
     }
@@ -720,7 +726,7 @@
       {:else if pendingTakeover === undefined && !ownShown}
         <button type="button" disabled={busy} onclick={cancel}>この復旧を中止する</button>
       {/if}
-      {#if ownShown && pendingTakeover === undefined}
+      {#if ownShown && pendingTakeover === undefined && !recheckUnconfirmed}
         <button
           type="button"
           disabled={busy}
