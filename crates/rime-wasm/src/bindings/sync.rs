@@ -622,6 +622,17 @@ impl TrustAnchor {
     json_out(&boundary)
   }
 
+  /// Reads whether the checkpoint at this anchor's own head is a published
+  /// repair: the head (H+1) when it is, `undefined` for any other
+  /// checkpoint. The checkpoint must hash to this anchor's head and pass the
+  /// public verification. Acceptance does not change.
+  #[wasm_bindgen(js_name = repairAtHead)]
+  pub fn repair_at_head(&self, checkpoint: &JsCheckpoint) -> JsResult<Option<JsHead>> {
+    let cp: Checkpoint = json_in(checkpoint.as_ref())?;
+    let head = self.0.repair_at_head(cp.public()).map_err(error)?;
+    head.as_ref().map(json_out).transpose()
+  }
+
   /// Verifies a published repair from this last good anchor using a local X observation.
   #[wasm_bindgen(js_name = followRepaired)]
   pub fn follow_repaired(
