@@ -535,142 +535,163 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
-  "Luca's condition: on a browser added by QR, copies from before the repair advance at no stage (start, provisional resend, confirm, cancel)",
+  "Luca's condition: on a browser added by QR, copies from before the repair advance at no stage (start, provisional resend, confirm, cancel), also when the server hides the H+1 as a record",
   async () => {
-    const { server, owner, second, holder, before, attacker, x, h } = requiredRepaired();
-    const added = await joinFrom(server, holder);
-    const now = await added.log.catchUp();
-    if (now.result !== "current") throw new Error(`the added browser cannot read: ${now.result}`);
-    // 直した版では H+1。直す前の版では無い（そのときも、下の写しは別の照合で止まる）。
-    const latest = now.snapshot.repair;
-    const { accountId } = added;
-    const own = added.key.publicKey;
-    const { sentHead } = before;
-    const oldKey = required(before.copy.deviceKey, "the old device key");
-    const { provisionalSeq: _p, provisionalFrom: _f, ...unsent } = before.copy;
-    const imitation = {
-      v: 2,
-      operationId: attacker.operationId,
-      accountId,
-      signerKey: added.identity.signer.groupKey,
-      client: attacker.client,
-      expectedGeneration: 0,
-      kind: "reauthorize",
-      permissions: wide,
-      startBy: added.api.now() + 3600,
-    } as const;
-    const pointing = {
-      ...imitation,
-      provisionalSeq: attacker.seq,
-      provisionalFrom: "append",
-    } as const;
-    const copies: Record<string, PendingApproval> = {};
-    for (const [device, deviceKey] of [
-      // 同じオリジンに残った旧い端末の写し（作った端末の鍵）。
-      ["old", oldKey],
-      // 鍵の照合を外して、ほかの照合だけで止まることを見る（端末の鍵は公開の値）。
-      ["own", own],
-    ] as const) {
-      copies[`pre-F9 start (${device})`] = { ...before.copy, deviceKey };
-      copies[`pre-F9 provisional resend (${device})`] = {
-        ...unsent,
-        deviceKey,
-        stage: "provisional",
-        sentHead,
-      };
-      copies[`pre-F9 confirm (${device})`] = { ...before.copy, deviceKey, stage: "confirm" };
-      copies[`pre-F9 cancel (${device})`] = {
-        ...before.copy,
-        deviceKey,
-        stage: "cancel",
-        cancelReason: "conflict",
-      };
-    }
-    for (const [device, deviceKey] of [
-      // X〜H の書き手（owner）の写しを模す。
-      ["writer", owner.key.publicKey],
-      ["own", own],
-    ] as const) {
-      copies[`X..H start (${device})`] = { ...pointing, deviceKey, stage: "http" };
-      copies[`X..H provisional resend at X (${device})`] = {
-        ...imitation,
-        deviceKey,
-        stage: "provisional",
-        sentHead: x,
-      };
-      copies[`X..H provisional resend at H (${device})`] = {
-        ...imitation,
-        operationId: opId(),
-        deviceKey,
-        stage: "provisional",
-        sentHead: h,
-      };
-      copies[`X..H confirm (${device})`] = { ...pointing, deviceKey, stage: "confirm" };
-      copies[`X..H cancel (${device})`] = {
-        ...pointing,
-        deviceKey,
-        stage: "cancel",
-        cancelReason: "conflict",
-      };
-    }
-    const legacy = {
-      operationId: before.copy.operationId,
-      client: before.copy.client,
-      expectedGeneration: before.copy.expectedGeneration,
-      kind: before.copy.kind,
-      permissions: before.copy.permissions,
-      provisionalSeq: before.copy.provisionalSeq,
+    const { server, owner, second, holder, published, before, attacker, x, h } = requiredRepaired();
+    // サーバが、アンカーの位置（H+1 の checkpoint）を記録と偽る。新しい端末は確かめられずに ID 無しの行を作る
+    // （L150 の残り。L150 の前と同じ状態）。そこでも、下の写しは別の照合で止まる。
+    const anchorPage = `/v1/sync/records/after/${published.seq - 1}`;
+    const { fetcher: lying } = rewriting(server, (path, body) => {
+      if (path !== anchorPage) return body;
+      const page = body as SyncRecords;
+      const [entry, ...rest] = page.records;
+      if (entry?.kind !== "checkpoint") throw new Error("expected the anchor checkpoint");
+      return { ...page, records: [{ kind: "record", record: { header: entry.header } }, ...rest] };
+    });
+    const devices = {
+      honest: await joinFrom(server, holder),
+      lied: await joinFrom(server, holder, lying),
     };
-    const stoppedBy: Record<string, string> = {};
-    const resume = async (name: string, key: string, value: unknown, again = false) => {
-      clearCopies();
-      for (let round = 0; round < (again ? 2 : 1); round += 1) {
-        // 古いタブや保存の戻りが同じ写しを書き直しても（再送）、同じく進まない。
-        localStorage.setItem(key, JSON.stringify(value));
-        const result = await resumeOnce(server, added);
-        const { starts, moved } = result;
-        expect({ name, round, starts, moved }).toEqual({ name, round, starts: 0, moved: false });
-        expect({ name, round, failures: result.failures.length }).toEqual({
-          name,
-          round,
-          failures: 1,
-        });
-        const [failure] = result.failures;
-        // ID を持つ端末では、どの写しも ID の照合（ApprovalRepaired）で止まり、片付く。持たなければ別の照合で止まる。
-        const repairedStop = failure instanceof ApprovalRepaired;
-        expect({ name, repairedStop, left: repairedStop ? result.left : 0 }).toEqual({
-          name,
-          repairedStop: latest !== undefined,
-          left: 0,
-        });
-        stoppedBy[`${name}${round === 0 ? "" : " (saved again)"}`] =
-          failure instanceof Error ? failure.constructor.name : String(failure);
+    const traces: Record<string, unknown> = {};
+    for (const [label, added] of Object.entries(devices)) {
+      const now = await added.log.catchUp();
+      if (now.result !== "current")
+        throw new Error(`the ${label} browser cannot read: ${now.result}`);
+      // 正直なサーバでは、直した版で H+1、直す前の版で無し（そのときも、下の写しは別の照合で止まる）。偽るサーバでは無し。
+      const latest = now.snapshot.repair;
+      expect({ label, hidden: label === "lied" && latest !== undefined }).toEqual({
+        label,
+        hidden: false,
+      });
+      const { accountId } = added;
+      const own = added.key.publicKey;
+      const { sentHead } = before;
+      const oldKey = required(before.copy.deviceKey, "the old device key");
+      const { provisionalSeq: _p, provisionalFrom: _f, ...unsent } = before.copy;
+      const imitation = {
+        v: 2,
+        operationId: attacker.operationId,
+        accountId,
+        signerKey: added.identity.signer.groupKey,
+        client: attacker.client,
+        expectedGeneration: 0,
+        kind: "reauthorize",
+        permissions: wide,
+        startBy: added.api.now() + 3600,
+      } as const;
+      const pointing = {
+        ...imitation,
+        provisionalSeq: attacker.seq,
+        provisionalFrom: "append",
+      } as const;
+      const copies: Record<string, PendingApproval> = {};
+      for (const [device, deviceKey] of [
+        // 同じオリジンに残った旧い端末の写し（作った端末の鍵）。
+        ["old", oldKey],
+        // 鍵の照合を外して、ほかの照合だけで止まることを見る（端末の鍵は公開の値）。
+        ["own", own],
+      ] as const) {
+        copies[`pre-F9 start (${device})`] = { ...before.copy, deviceKey };
+        copies[`pre-F9 provisional resend (${device})`] = {
+          ...unsent,
+          deviceKey,
+          stage: "provisional",
+          sentHead,
+        };
+        copies[`pre-F9 confirm (${device})`] = { ...before.copy, deviceKey, stage: "confirm" };
+        copies[`pre-F9 cancel (${device})`] = {
+          ...before.copy,
+          deviceKey,
+          stage: "cancel",
+          cancelReason: "conflict",
+        };
       }
-    };
-    for (const [name, copy] of Object.entries(copies))
-      await resume(
-        name,
-        copyKey(accountId, copy.operationId),
-        copy,
-        name.startsWith("pre-F9 start"),
-      );
-    // main の版（旧い接頭辞）の写し。引き継ぎで、http は期限切れの取消、confirm はログ専用の移行になる。
-    await resume("legacy start", legacyKey(accountId, legacy.operationId), {
-      ...legacy,
-      stage: "http",
-    });
-    await resume("legacy confirm", legacyKey(accountId, legacy.operationId), {
-      ...legacy,
-      stage: "confirm",
-    });
-    clearCopies();
+      for (const [device, deviceKey] of [
+        // X〜H の書き手（owner）の写しを模す。
+        ["writer", owner.key.publicKey],
+        ["own", own],
+      ] as const) {
+        copies[`X..H start (${device})`] = { ...pointing, deviceKey, stage: "http" };
+        copies[`X..H provisional resend at X (${device})`] = {
+          ...imitation,
+          deviceKey,
+          stage: "provisional",
+          sentHead: x,
+        };
+        copies[`X..H provisional resend at H (${device})`] = {
+          ...imitation,
+          operationId: opId(),
+          deviceKey,
+          stage: "provisional",
+          sentHead: h,
+        };
+        copies[`X..H confirm (${device})`] = { ...pointing, deviceKey, stage: "confirm" };
+        copies[`X..H cancel (${device})`] = {
+          ...pointing,
+          deviceKey,
+          stage: "cancel",
+          cancelReason: "conflict",
+        };
+      }
+      const legacy = {
+        operationId: before.copy.operationId,
+        client: before.copy.client,
+        expectedGeneration: before.copy.expectedGeneration,
+        kind: before.copy.kind,
+        permissions: before.copy.permissions,
+        provisionalSeq: before.copy.provisionalSeq,
+      };
+      const stoppedBy: Record<string, string> = {};
+      const resume = async (name: string, key: string, value: unknown, again = false) => {
+        clearCopies();
+        for (let round = 0; round < (again ? 2 : 1); round += 1) {
+          // 古いタブや保存の戻りが同じ写しを書き直しても（再送）、同じく進まない。
+          localStorage.setItem(key, JSON.stringify(value));
+          const result = await resumeOnce(server, added);
+          const { starts, moved } = result;
+          expect({ name, round, starts, moved }).toEqual({ name, round, starts: 0, moved: false });
+          expect({ name, round, failures: result.failures.length }).toEqual({
+            name,
+            round,
+            failures: 1,
+          });
+          const [failure] = result.failures;
+          // ID を持つ端末では、どの写しも ID の照合（ApprovalRepaired）で止まり、片付く。持たなければ別の照合で止まる。
+          const repairedStop = failure instanceof ApprovalRepaired;
+          expect({ name, repairedStop, left: repairedStop ? result.left : 0 }).toEqual({
+            name,
+            repairedStop: latest !== undefined,
+            left: 0,
+          });
+          stoppedBy[`${name}${round === 0 ? "" : " (saved again)"}`] =
+            failure instanceof Error ? failure.constructor.name : String(failure);
+        }
+      };
+      for (const [name, copy] of Object.entries(copies))
+        await resume(
+          name,
+          copyKey(accountId, copy.operationId),
+          copy,
+          name.startsWith("pre-F9 start"),
+        );
+      // main の版（旧い接頭辞）の写し。引き継ぎで、http は期限切れの取消、confirm はログ専用の移行になる。
+      await resume("legacy start", legacyKey(accountId, legacy.operationId), {
+        ...legacy,
+        stage: "http",
+      });
+      await resume("legacy confirm", legacyKey(accountId, legacy.operationId), {
+        ...legacy,
+        stage: "confirm",
+      });
+      clearCopies();
+      traces[label] = { repairId: latest ?? null, stoppedBy };
+      for (const client of [before.copy.client, attacker.client])
+        expect((await grantsOf(added, client))?.signKinds ?? []).not.toContain(7);
+    }
+    expect((await grantsOf(second, before.copy.client))?.signKinds ?? []).not.toContain(7);
     // どの照合が止めたかを報告に残す（`RIME_L150_TRACE` にファイルの場所を渡したときだけ）。
     const trace = process.env["RIME_L150_TRACE"];
-    if (trace !== undefined)
-      writeFileSync(trace, JSON.stringify({ repairId: latest ?? null, stoppedBy }, null, 2));
-    for (const client of [before.copy.client, attacker.client])
-      expect((await grantsOf(added, client))?.signKinds ?? []).not.toContain(7);
-    expect((await grantsOf(second, before.copy.client))?.signKinds ?? []).not.toContain(7);
+    if (trace !== undefined) writeFileSync(trace, JSON.stringify(traces, null, 2));
   },
   480_000,
 );
