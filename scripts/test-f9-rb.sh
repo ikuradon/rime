@@ -40,7 +40,7 @@ fi
 
 # Keep the archived sources and build outputs inside this worktree's target directory.
 build_release() {
-  local revision="$1" source="$2" build="$3" kit="$4" web="${5:-}"
+  local revision="$1" source="$2" build="$3" kit="$4" web="$5"
   if [[ ! -f "$source/Cargo.toml" ]]; then
     mkdir -p "$source"
     git archive "$revision" | tar -x -C "$source"
@@ -51,9 +51,7 @@ build_release() {
     pnpm install --frozen-lockfile
     CARGO_TARGET_DIR="$build" wasm-pack build crates/rime-wasm --target web --release --locked
     RIME_KIT_BUILD_DIR="$kit" pnpm --filter @rime/kit exec vp build
-    if [[ -n "$web" ]]; then
-      RIME_WEB_BUILD_DIR="$web" pnpm --filter @rime/web exec vp build
-    fi
+    RIME_WEB_BUILD_DIR="$web" pnpm --filter @rime/web exec vp build
   )
 }
 
@@ -63,7 +61,9 @@ previous_revision=c6771dd2accf3c052be5219e2c6b7058dcce69b9
 previous_source="$PWD/target/f9-rb/previous-source"
 previous_target="$PWD/target/f9-rb/previous-build"
 export RIME_F9_PREVIOUS_KIT="$PWD/target/f9-rb/previous-kit"
-build_release "$previous_revision" "$previous_source" "$previous_target" "$RIME_F9_PREVIOUS_KIT"
+export RIME_F9_PREVIOUS_WEB="$PWD/target/f9-rb/previous-web"
+build_release "$previous_revision" "$previous_source" "$previous_target" \
+  "$RIME_F9_PREVIOUS_KIT" "$RIME_F9_PREVIOUS_WEB"
 export RIME_F9_PREVIOUS_SERVER="$previous_target/debug/rime-server"
 export RIME_F9_PREVIOUS_WASM="$previous_source/crates/rime-wasm/pkg"
 
