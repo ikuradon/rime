@@ -1,4 +1,6 @@
+// oxlint-disable eslint/max-lines -- page-level account, membership and diagnostics state
 // oxlint-disable import/max-dependencies -- Shared page state coordinates device refresh and revocation.
+import { SyncRulesMismatch } from "../api/error.ts";
 import type { DeviceList, ServerInfo } from "@rime/api-types";
 import {
   checkOwnRevocation,
@@ -159,7 +161,15 @@ export class AppState {
       this.permissionDiagnostic = undefined;
       return members;
     } catch (error) {
-      if (account.log.diagnostic !== undefined) {
+      if (error instanceof SyncRulesMismatch && this.account === account) {
+        this.permissionDiagnostic = {
+          origin: account.api.origin,
+          accountId: account.accountId,
+          protocol: account.api.protocol,
+          reason: "protocol_mismatch",
+          at: Date.now(),
+        };
+      } else if (account.log.diagnostic !== undefined) {
         await account.log.catchUp();
         if (this.account === account) this.permissionDiagnostic = account.log.diagnostic();
       }

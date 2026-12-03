@@ -21,7 +21,7 @@
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
 | `RIME_PUSH_ALLOW`                   | 既定の push 宛先に追加する正確な DNS ホスト名のカンマ区切り。HTTPS/443 を使い、解決した全 IP を検査する                            |
 | `RIME_PUSH_DEV_LOOPBACK_CA_FILE`    | 開発用の DER 証明書。指定すると起動時に警告し、`localhost` とループバック IP の HTTPS を、指定した信頼根でのみ許可する。既定は無効 |
-| `RIME_JOB_PROTOCOL`                 | `legacy`（既定、API 1）または `shared`（API 2）。サーバーとデータを開く管理コマンドに同じ値を指定する                              |
+| `RIME_JOB_PROTOCOL`                 | `shared`（既定、API 2）または明示 `legacy`（API 1）。サーバーとデータを開く管理コマンドは同じモードを使う                          |
 | `RIME_JOB_APPROVAL_TIMEOUT_SECONDS` | `shared` で最初の承認待ちを確定してからの秒数。120〜3600 の整数で、既定は 300。確定済みの締め切りは設定変更後も維持する            |
 
 `rime-server vapid generate` は `RIME_VAPID_PRIVATE_KEY_FILE` のパスに新規ファイルを作り、`RIME_VAPID_PUBLIC_KEY` に設定する値を標準出力に返す。既存ファイルがある場合はエラーになる。
@@ -48,9 +48,10 @@ TCP 接続元が一覧に含まれる場合に限り、選んだヘッダーを�
 
 `rime-server invite create` は 24 時間有効な単回使用コードを標準出力に返す。DB にはコードのハッシュを格納する。管理コマンドの前にはサーバーを停止する。サーバーと管理コマンドは同じデータディレクトリの排他ロックを取る。
 
-`shared` で運用するデータに対しては、`backup`、`restore confirm`、`restore sync`、`repair status`、`repair release`、`invite create`、`keys rotate`、
-`keys retire` にも `RIME_JOB_PROTOCOL=shared` を渡す。サーバーと同じデータディレクトリ、主鍵、モードを使う。環境変数を
-省略して `legacy` と判定された場合、共有状態の印や束縛があると `legacy job protocol refused: shared state exists`、
+`legacy` で運用するデータに対しては、`backup`、`restore confirm`、`restore sync`、`repair status`、`repair release`、`invite create`、
+`keys rotate`、`keys retire` にも `RIME_JOB_PROTOCOL=legacy` を渡す。サーバーと同じデータディレクトリ、主鍵、モードを使う。
+`shared` で運用する場合はサーバー・管理コマンドとも未指定、または `RIME_JOB_PROTOCOL=shared` を使う。
+`legacy` で開くとき、共有状態の印や束縛があると `legacy job protocol refused: shared state exists`、
 排出前の共有ジョブや公開待ちがあると `legacy job protocol refused: shared work is pending` で拒否する。
 
 ## ファイルと書き込み順序

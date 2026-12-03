@@ -1,8 +1,9 @@
 /* oxlint-disable eslint/max-lines, eslint/max-lines-per-function, import/max-dependencies, typescript/no-unsafe-type-assertion -- share the logged SW and mailbox fixture */
 // oxlint-disable vitest/no-conditional-in-test -- fail explicitly when an expected form is missing
-import type { JobOutcome } from "@rime/api-types";
+import { currentSyncRules, type JobOutcome } from "@rime/api-types";
 import { expect, test, vi } from "vite-plus/test";
-import { ApiFailure } from "../api/index.ts";
+import { ApiClient, ApiFailure } from "../api/index.ts";
+import { serverInfo } from "../api/test-support.ts";
 import type { PushResult } from "../signer/index.ts";
 import type { Jobs } from "../signer/jobs.ts";
 import type { StageNotifier } from "../signer/stage.ts";
@@ -2535,4 +2536,68 @@ test("R1d-2 fix 5: only a push's own job handling delivers with the push signal;
   await r.make(undefined, deliver, undefined, undefined, { pushSignal }).push(push);
   expect(fromPush).toEqual([true, false, false, false]);
   vi.unstubAllGlobals();
+});
+
+function refusingRulesWrite(rules: string): ApiClient {
+  return new ApiClient(
+    approvalFixtureOrigin,
+    2,
+    { publicKey: device, signRequest: () => "test" },
+    (input) =>
+      Promise.resolve(
+        typeof input === "string" && input.endsWith("/v1/server")
+          ? Response.json({ ...serverInfo(2), rules_id: rules })
+          : Response.json({ error: { code: "conflict" } }, { status: 409 }),
+      ),
+  );
+}
+
+test.each([
+  {
+    rules: "ab".repeat(32),
+    message: "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+    code: "protocol_mismatch",
+  },
+  { rules: currentSyncRules().rules_id, message: undefined, code: "conflict" },
+])("the SW distinguishes a write conflict with rules $rules", async ({ rules, message, code }) => {
+  const r = await rig();
+  r.outcome({ job_id: job, state: "open", session_applied: false });
+  const api = refusingRulesWrite(rules);
+  const diagnostic =
+    vi.fn<NonNullable<ConstructorParameters<typeof SharedWorker>[0]["diagnostic"]>>();
+  r.run.mockImplementation(() => api.request("POST", "/v1/sync/records", {}));
+  try {
+    await r.make(undefined, undefined, diagnostic).push(push);
+    expect(r.report).toHaveBeenCalledWith("approval.job", expect.objectContaining({ code }));
+    const mismatch = diagnostic.mock.calls.some(([event]) => event === "rules-mismatch");
+    expect(mismatch).toBe(message !== undefined);
+    expect(r.show.mock.calls.some(([notice]) => notice.options.body === message)).toBe(
+      message !== undefined,
+    );
+  } finally {
+    r.db.close();
+  }
+});
+
+test("the SW shows the update when resuming a submitted approval against newer rules", async () => {
+  const r = await rig();
+  const worker = r.make();
+  const api = refusingRulesWrite("ab".repeat(32));
+  try {
+    await worker.tick(account);
+    const row = must(await r.mailbox.read({ account, device, job }));
+    await r.mailbox.submit(row, { action: "deny" }, 100);
+    r.written.mockImplementationOnce(() => api.request("POST", "/v1/sync/records", {}));
+    r.show.mockClear();
+
+    await worker.resume(account, job);
+    expect((await r.mailbox.read(row))?.phase).toBe("submitted");
+    expect(r.run).not.toHaveBeenCalled();
+    expect(r.show.mock.calls[0]?.[0].options).toMatchObject({
+      body: "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。",
+      renotify: false,
+    });
+  } finally {
+    r.db.close();
+  }
 });

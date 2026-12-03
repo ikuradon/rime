@@ -1,3 +1,4 @@
+// oxlint-disable eslint/max-classes-per-file -- the confirmed mismatch shares the API error contract
 import type { ErrorCode } from "@rime/api-types";
 
 const codes = {
@@ -36,6 +37,17 @@ export class ApiFailure extends Error {
   ) {
     super(code);
     this.name = "ApiFailure";
+  }
+}
+
+export const protocolMismatchMessage =
+  "アプリとサーバの版が合いません。アプリを更新して、もう一度お試しください。";
+
+/** A rejected write and a fresh server announcement confirmed different sync rules. */
+export class SyncRulesMismatch extends ApiFailure {
+  constructor() {
+    super("protocol_mismatch");
+    this.name = "SyncRulesMismatch";
   }
 }
 

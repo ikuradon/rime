@@ -14,7 +14,7 @@
  */
 import { setTimeout as delay } from "node:timers/promises";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
-import { expect, test, vi } from "vite-plus/test";
+import { expect, test } from "vite-plus/test";
 import { BunkerSigner, parseBunkerInput } from "nostr-tools/nip46";
 import { SimplePool } from "nostr-tools/pool";
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools/pure";
@@ -44,10 +44,6 @@ import { SharedMailbox } from "../../../apps/web/src/lib/worker/shared-mailbox.t
 import { SharedWorker } from "../../../apps/web/src/lib/worker/shared-worker.ts";
 import { gatedFetch } from "../../../apps/web/src/lib/worker/transport.ts";
 import { e2eEnabled, launchSignerFixture } from "./signer-fixture.ts";
-
-vi.hoisted(() => {
-  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
-});
 
 type JobPush = Extract<NonNullable<ReturnType<typeof parsePushMessage>>, { type: "job" }>;
 type Stop = "sign_user_event" | "complete";
@@ -85,7 +81,7 @@ function notifier(origin: string) {
 test.skipIf(!e2eEnabled)(
   "a short permit decided inside its 5 minutes but confirmed after them selects approval_expired and publishes no earlier allow",
   async () => {
-    const fixture = await launchSignerFixture(true, "shared");
+    const fixture = await launchSignerFixture(true);
     const trusted = getCACertificates("default");
     setDefaultCACertificates([...trusted, fixture.ca]);
     const pool = new SimplePool({ enablePing: false });
@@ -133,10 +129,11 @@ test.skipIf(!e2eEnabled)(
         entry.status = reply.status;
         return reply;
       };
+      const locks = new SharedLocks();
       const worker = new SharedWorker({
         db: d1.db,
         origin: server.publicOrigin,
-        locks: new SharedLocks(),
+        locks,
         notifier: notifier(server.publicOrigin),
         syncClock: () => Promise.resolve(true),
         changed: () => Promise.resolve(),
@@ -286,6 +283,9 @@ test.skipIf(!e2eEnabled)(
       // The original request waits; the page chooses `once`, which starts the 5-minute permit.
       const original = await send("original");
       await expect.poll(() => mailbox.read(ids(original)), { timeout: 10_000 }).toBeDefined();
+      // The mailbox row may become visible while the push still owns the job lock.
+      // Resume is a single lock attempt, so wait for the original delivery to release it.
+      await expect.poll(() => locks.free, { timeout: 10_000 }).toBe(true);
       const form = required(await mailbox.read(ids(original)), "original approval");
       expect(await mailbox.submit(form, { action: "once" }, api.now())).toBe(true);
       await worker.resume(account, original);

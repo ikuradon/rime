@@ -1,12 +1,8 @@
 import type { Nip46Request } from "../policy/index.ts";
 import type { ApprovalDisplay } from "../sync/shared-types.ts";
 import { claimedMetaOf } from "../ui/client-meta.ts";
-import { clientMetadataWriterEnabled } from "./client-metadata-gate.ts";
 
-/** L50 の書き手（I6 PR 2）。既定で無効で、API 2 を明示していても有効にならない（門は client-metadata-gate.ts）。 */
-export function sharedClientMetadataWriter(): boolean {
-  return clientMetadataWriterEnabled();
-}
+export { clientMetadataWriterEnabled as sharedClientMetadataWriter } from "./client-metadata-gate.ts";
 
 /**
  * NIP-46 `connect` の申告（名前・URL）を `claimedMetaOf` で無害化し、正規の形で表示に足す。

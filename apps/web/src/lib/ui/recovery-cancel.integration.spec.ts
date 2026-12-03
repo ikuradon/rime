@@ -1,5 +1,5 @@
 // oxlint-disable import/max-dependencies, eslint/max-lines -- The real-server scenarios share the registration, recovery and join fixtures.
-import { afterAll, beforeAll, expect, test } from "vite-plus/test";
+import { afterAll, beforeAll, expect, test, vi } from "vite-plus/test";
 import { available, launchDeviceServer, requestUrl } from "../account/integration-support.ts";
 import { RecoveryBrowser } from "../account/recovery.ts";
 import { loadRecipientReservation, STORES } from "../storage/index.ts";
@@ -20,6 +20,11 @@ import { addDevice, cancelJoining, startJoining } from "./device-flow.ts";
 import { browser, registerOwner, required, stubStorage } from "./flow-support.ts";
 import { Registration } from "./registration-flow.ts";
 import type { Runtime } from "./runtime.ts";
+
+// Preserve the API 1 fixtures when exercising product entry points.
+vi.hoisted(() => {
+  vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "1");
+});
 
 let server: Awaited<ReturnType<typeof launchDeviceServer>>;
 beforeAll(async () => {

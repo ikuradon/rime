@@ -36,7 +36,7 @@ async function migration({ world }) {
     "refuse shared startup with a live legacy job and drain it",
     async () => {
       const { request, job } = await requestSignature(server, client, "C3 legacy signature");
-      await expect(server.restart("shared")).rejects.toThrow("rime-server exited with code 1");
+      await expect(server.restart("default")).rejects.toThrow("rime-server exited with code 1");
       await server.restart("legacy");
       await client.reconnect();
       await first.deliver(job);
@@ -52,19 +52,19 @@ async function migration({ world }) {
       second.page.goto(`${webOrigin}/healthz`),
     ]);
     const mismatch = await world.newDevice();
-    await server.restart("shared");
+    await server.restart("default");
     await protocolRefusal(server, 1);
     await mismatch.page.goto(webOrigin);
     await expect(mismatch.page.getByRole("alert")).toContainText("アプリとサーバの版が合いません");
     await server.restart("legacy");
-    await server.serveBuilds("shared");
+    await server.serveBuilds("default");
     await protocolRefusal(server, 2);
     await mismatch.page.reload();
     await expect(mismatch.page.getByRole("alert")).toContainText("アプリとサーバの版が合いません");
   });
 
   await stage("update both profiles, keep A and B, and verify the existing client", async () => {
-    await server.restart("shared");
+    await server.restart("default");
     await Promise.all([first.ready(owner.key, versions[0]), second.ready(paired.key, versions[1])]);
     await client.reconnect();
     const { request, job } = await requestSignature(server, client, "C3 migrated signature");
@@ -101,7 +101,7 @@ async function migration({ world }) {
 
   await stage("keep the startup gate after a shared write", async () => {
     await expect(server.restart("legacy")).rejects.toThrow("rime-server exited with code 1");
-    await server.restart("shared");
+    await server.restart("default");
     expect(JSON.stringify(server.keys()) === JSON.stringify(keys)).toBe(true);
   });
 }

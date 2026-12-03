@@ -1,6 +1,7 @@
 // oxlint-disable import/max-dependencies -- rotation coordinates the verified log and checkpoint upload
 import {
   MAX_EPOCH_WRAPS_PER_REQUEST,
+  currentSyncRules,
   type DeviceList,
   type EpochStaged,
   type EpochWraps,
@@ -31,6 +32,7 @@ import type { Candidate, CandidateLog, LocalLog, LogStore } from "./store.ts";
 import type { RotateResult } from "./types.ts";
 import { encodeLogRecord, invariant, u64 } from "./wire.ts";
 
+// oxlint-disable-next-line eslint/max-lines-per-function -- keeps candidate replacement and conflict handling together
 export async function rotate(
   reader: Reader,
   store: LogStore,
@@ -40,6 +42,8 @@ export async function rotate(
 ): Promise<RotateResult> {
   invariant(u64(version) && row.epoch >= 0 && row.state !== undefined);
   const checkpointVersion = writableCheckpointVersion(reader.api.protocol, row);
+  const rules = currentSyncRules();
+  const rulesId = reader.api.protocol === rules.api_protocol ? rules.rules_id : undefined;
   const previous = await store.readCandidate();
   const saved = previous?.candidate;
   if (
@@ -55,6 +59,7 @@ export async function rotate(
   if (
     candidate === undefined ||
     (candidate.checkpointVersion ?? 2) !== checkpointVersion ||
+    candidate.publish.checkpoint.rules_id !== rulesId ||
     !sameHead(candidate.publish.base, row.head) ||
     candidate.publish.member_version !== version
   ) {
@@ -62,7 +67,7 @@ export async function rotate(
       saved === undefined || saved.publish.candidate === row.checkpoint?.candidate
         ? previous?.invalidated
         : { candidate: saved.publish.candidate, reason: "conflict" as const };
-    candidate = await buildCandidate(reader, row, version, checkpointVersion, grant);
+    candidate = await buildCandidate(reader, row, version, checkpointVersion, rulesId, grant);
     log = { candidate, ...(invalidated === undefined ? {} : { invalidated }) };
     if (!(await store.saveCandidate(previous, log)))
       return { result: "conflict", reason: "local_candidate_changed" };
@@ -87,6 +92,7 @@ async function buildCandidate(
   row: LocalLog,
   version: number,
   checkpointVersion: 2 | 3,
+  rulesId: string | undefined,
   grant?: Uint8Array,
 ): Promise<Candidate> {
   const { api, wasm, key, accountId } = reader;
@@ -104,6 +110,7 @@ async function buildCandidate(
     base: row.head,
     candidate: wasm.newCandidate(),
     created_at: now,
+    ...(rulesId === undefined ? {} : { rules_id: rulesId }),
   };
   const state =
     api.protocol === 2 ? await reconcileForCheckpoint(row.state, new Jobs(api), now) : row.state;

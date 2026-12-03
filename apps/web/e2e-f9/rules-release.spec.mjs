@@ -22,19 +22,23 @@ test("a same-series log with old marks is diagnosed again after the server relea
 }) => {
   const oldServer = process.env["RIME_F9_PREVIOUS_SERVER"];
   const oldKit = process.env["RIME_F9_PREVIOUS_KIT"];
+  const oldWeb = process.env["RIME_F9_PREVIOUS_WEB"];
   const oldWasm = process.env["RIME_F9_PREVIOUS_WASM"];
   const newKit = process.env["RIME_KIT_BUILD_DIR"];
   if (
     oldServer === undefined ||
     oldKit === undefined ||
+    oldWeb === undefined ||
     oldWasm === undefined ||
     newKit === undefined
   )
     throw new Error("expected the old and current releases from test-f9-rb.sh");
+  // Registration writes checkpoints, so the history must start on the older release too.
+  await world.server.restart("shared", oldServer);
+  await world.server.serveBuilds("shared", oldWeb, oldKit);
   const current = currentSyncRules();
   const { first, db, fixture, close } = await incident(world, {
     async writeIncident(_author, page) {
-      await world.server.restart("shared", oldServer);
       const historical = await writer(await readDeviceSecret(page), oldWasm);
       try {
         const previous = await historical.call("GET", "/v1/server");
@@ -58,6 +62,7 @@ test("a same-series log with old marks is diagnosed again after the server relea
   try {
     const head = fixture.head();
     await stage("pause while the kit and server advertise different releases", async () => {
+      await world.server.serveKit(newKit);
       const old = await kitPage(world, first);
       await status(old, "権限ログが最初に読めなくなった位置");
       await button(old, "復旧を始める").click();
@@ -87,7 +92,7 @@ test("a same-series log with old marks is diagnosed again after the server relea
     await stage(
       "restart the current server and publish from a new diagnosis of the old marks",
       async () => {
-        await world.server.serveKit(newKit);
+        await world.server.serveBuilds("shared");
         const restarted = await kitPage(world, first);
         await button(restarted, "復旧を始める").click();
         await status(restarted, CONFIRM_TARGETS);

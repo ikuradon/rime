@@ -137,13 +137,14 @@ function fixture(
   address: string,
   server: ChildProcess,
   invites: string[],
+  apiProtocol: 1 | 2,
 ) {
   return {
     wasm,
     publicOrigin,
     address,
     signed: (key?: DeviceKey, fetcher?: typeof fetch) =>
-      new ApiClient(publicOrigin, 1, key, fetcher, address),
+      new ApiClient(publicOrigin, apiProtocol, key, fetcher, address),
     forward: ((input, options) =>
       fetch(address + new URL(requestUrl(input)).pathname, options)) satisfies typeof fetch,
     seedBrowsers(account: string, keys: string[]): void {
@@ -232,11 +233,10 @@ export async function launchDeviceServer(
       | "RIME_RELAY_URL"
       | "RIME_RELAY_DEV_LOOPBACK_CA_FILE"
       | "RIME_RELAY_ALLOW"
-      | "RIME_JOB_PROTOCOL"
       | "RIME_PUSH_DEV_LOOPBACK_CA_FILE",
       string
     >
-  > = {},
+  > & { RIME_JOB_PROTOCOL?: "legacy" | "shared" | undefined } = {},
 ): Promise<ReturnType<typeof fixture>> {
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- generated wasm package
   const wasm = (await import(new URL("rime_wasm.js", pkg).href)) as AccountWasm & {
@@ -248,6 +248,8 @@ export async function launchDeviceServer(
   try {
     const keyFile = join(directory, "master.key");
     await writeFile(keyFile, randomBytes(32), { mode: 0o600 });
+    // Keep the old fixtures on API 1 unless the caller selects a mode, including an unset mode.
+    const protocol = "RIME_JOB_PROTOCOL" in relay ? relay.RIME_JOB_PROTOCOL : "legacy";
     const env = {
       RIME_MASTER_KEY_FILE: keyFile,
       RIME_DATA_DIR: join(directory, "data"),
@@ -256,6 +258,7 @@ export async function launchDeviceServer(
       ...(kitOrigin === undefined ? {} : { RIME_KIT_ORIGIN: kitOrigin }),
       RIME_RELAY_URL: "wss://rime.example/relay",
       ...relay,
+      RIME_JOB_PROTOCOL: protocol,
       RIME_VAPID_PRIVATE_KEY_FILE: join(directory, "vapid.key"),
       REGISTRATION: "invite",
       RUST_LOG: "info",
@@ -268,7 +271,14 @@ export async function launchDeviceServer(
     const serverEnv = { ...env, RIME_VAPID_PUBLIC_KEY: vapidPublicKey };
     const invites = Array.from({ length: inviteCount }, () => invite(serverEnv));
     server = spawn(binary, { env: serverEnv, stdio: ["ignore", "pipe", "ignore"] });
-    return fixture(wasm, directory, await listening(server), server, invites);
+    return fixture(
+      wasm,
+      directory,
+      await listening(server),
+      server,
+      invites,
+      protocol === "legacy" ? 1 : 2,
+    );
   } catch (error) {
     if (server) await stop(server);
     await rm(directory, { recursive: true, force: true });

@@ -60,7 +60,7 @@ test-web-wasm:
 test-web-ui:
   pnpm --filter @rime/web test:ui
 
-# C3 uses the explicit API 2 product builds and two independent browser runs.
+# C3 uses the unset product defaults and an explicit API 1 build for the cutover.
 test-i6-c3:
   bash scripts/test-i6-c3.sh
 

@@ -41,7 +41,7 @@ function versionReply(apiVersion: 1 | 2): typeof fetch {
 }
 
 test.each([
-  { configured: undefined, expected: 1, other: 2 },
+  { configured: undefined, expected: 2, other: 1 },
   { configured: "1", expected: 1, other: 2 },
   { configured: "2", expected: 2, other: 1 },
 ] as const)(

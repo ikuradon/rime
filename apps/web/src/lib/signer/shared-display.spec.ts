@@ -40,11 +40,17 @@ function snapshot(): PermissionSnapshot {
 
 test("the writer stays disabled by default, even with API 2 and the former test variable set", () => {
   vi.stubEnv("VITE_RIME_JOB_PROTOCOL", "2");
-  expect(sharedClientMetadataWriter()).toBe(false);
+  expect(sharedClientMetadataWriter(2)).toBe(false);
   // 門は環境変数を読まない（旧い試験用の変数が残っていても無効）。
   vi.stubEnv("VITE_RIME_SHARED_CLIENT_METADATA", "1");
-  expect(sharedClientMetadataWriter()).toBe(false);
-  expect(clientMetadataWriterEnabled()).toBe(false);
+  expect(sharedClientMetadataWriter(2)).toBe(false);
+  expect(clientMetadataWriterEnabled(2)).toBe(false);
+});
+
+test("only API 2 writes metadata after an explicit cutover confirmation", () => {
+  vi.stubEnv("VITE_RIME_L50_CUTOVER_CONFIRMED", "1");
+  expect(sharedClientMetadataWriter(1)).toBe(false);
+  expect(sharedClientMetadataWriter(2)).toBe(true);
 });
 
 test("the claim changes only the display, never the automatic decision or selections", () => {

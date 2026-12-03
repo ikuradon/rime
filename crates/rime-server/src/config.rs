@@ -12,9 +12,9 @@ pub const REGISTRATION_ENV: &str = "REGISTRATION";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JobProtocol {
   /// API v1 for existing devices.
-  #[default]
   Legacy,
   /// API v2 with shared approval and durable request ownership.
+  #[default]
   Shared,
 }
 
@@ -40,8 +40,8 @@ impl JobProtocol {
     }
     let protocol = optional("RIME_JOB_PROTOCOL")?;
     let protocol = match protocol.as_deref() {
-      None | Some("legacy") => Self::Legacy,
-      Some("shared") => Self::Shared,
+      Some("legacy") => Self::Legacy,
+      None | Some("shared") => Self::Shared,
       Some(_) => anyhow::bail!("RIME_JOB_PROTOCOL must be legacy or shared"),
     };
     let timeout = optional("RIME_JOB_APPROVAL_TIMEOUT_SECONDS")?;

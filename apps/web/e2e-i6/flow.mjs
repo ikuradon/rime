@@ -6,7 +6,7 @@ import { button, device, pair, register } from "./browser.mjs";
 import { relayUrl, startServer, webOrigin } from "./server.mjs";
 
 export const test = playwright.extend({
-  protocol: ["shared", { option: true }],
+  protocol: ["default", { option: true }],
   world: async ({ browser, protocol }, use) => {
     const server = await startServer(protocol);
     const contexts = [];
@@ -72,20 +72,20 @@ async function connectClient(first, server, protocol) {
     await first.deliver(job);
     await expect
       .poll(() => server.latest(client.key).state)
-      .toBe(protocol === "shared" ? "awaiting_approval" : "leased");
+      .toBe(protocol === "legacy" ? "leased" : "awaiting_approval");
     const query = new URLSearchParams({
       account: job.account,
       job: job.job,
       deadline: String(job.deadline),
     });
     await first.page.goto(`${webOrigin}/confirm?${query.toString()}`);
-    if (protocol === "shared") {
-      await first.page.getByRole("radio", { name: /^基本/u }).check();
-      await first.page.getByRole("button", { name: /^つなぐ（基本/u }).click();
-    } else {
+    if (protocol === "legacy") {
       await first.page.getByRole("switch", { name: "イベントに署名する", exact: true }).check();
       await first.page.getByLabel("署名を許す kind").fill("1");
       await button(first.page, "承認する").click();
+    } else {
+      await first.page.getByRole("radio", { name: /^基本/u }).check();
+      await first.page.getByRole("button", { name: /^つなぐ（基本/u }).click();
     }
     await expect.poll(() => server.latest(client.key).state).toBe("completed");
     await expect.poll(() => client.connected(request)).toBe(true);

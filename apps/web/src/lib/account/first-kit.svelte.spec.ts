@@ -64,7 +64,7 @@ function file(contents: Uint8Array) {
 }
 
 function setup() {
-  vi.stubGlobal("fetch", () => Promise.resolve(Response.json(serverInfo(1))));
+  vi.stubGlobal("fetch", () => Promise.resolve(Response.json(serverInfo(2))));
   vi.spyOn(window, "open").mockImplementation(mocks.open);
   Object.defineProperties(URL, {
     createObjectURL: { value: mocks.createObjectURL, configurable: true },

@@ -26,7 +26,7 @@ import { required, stubStorage } from "./flow-support.ts";
 import { shownAt } from "./session-support.ts";
 
 /*
- * I6 3a（docs/i6-shared-switch.md §6.2「設定の再開・復元」、§2.1、§4 の L78）: 明示の shared（サーバ shared、API 2）で、
+ * I6 3a（docs/i6-shared-switch.md §6.2「設定の再開・復元」、§2.1、§4 の L78）: 既定の shared（サーバ API 2）で、
  * L78 の二つのタブと古い写しを実サーバで再試験する。「止まった」と言った操作が付与に進まないこと（R1）、
  * ログを追随できない間は送信・確定・取消のどれもせず元の操作を保持すること、の二つを確かめる。
  * legacy（API 1）の同じ断言は client-stop-evidence.integration.spec.ts にある。
@@ -149,7 +149,7 @@ async function sharedWide(server: DeviceServer) {
   return { settings, client, row: widened };
 }
 
-const shared = () => launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: "shared" });
+const shared = () => launchDeviceServer(1, undefined, { RIME_JOB_PROTOCOL: undefined });
 
 test.skipIf(!available)(
   "L78 shared -4: after a transient rejection whose cancel was not written, the screen does not say stopped; another tab's resend may then confirm it",

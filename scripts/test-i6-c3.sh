@@ -13,6 +13,7 @@ export RIME_WEB_BUILD_DIR="$PWD/target/i6-c3/web"
 export RIME_KIT_BUILD_DIR="$PWD/target/i6-c3/kit"
 export CARGO_TARGET_DIR="$PWD/target"
 unset VITE_RIME_UI_HARNESS VITE_RIME_LEAVE_CONFIRM VITE_RIME_NOTIFICATION_PROBE
+unset RIME_JOB_PROTOCOL VITE_RIME_JOB_PROTOCOL VITE_RIME_L50_CUTOVER_CONFIRMED
 
 umask 077
 rm -rf target/i6-c3/diagnostics
@@ -22,7 +23,11 @@ echo 'Preparing the C3 products'
 cargo build -p rime-server --locked
 just build-wasm
 build_products() {
-  export VITE_RIME_JOB_PROTOCOL="$1"
+  if [[ "$1" == legacy ]]; then
+    export VITE_RIME_JOB_PROTOCOL=1
+  else
+    unset VITE_RIME_JOB_PROTOCOL
+  fi
   export RIME_WEB_BUILD_DIR="$2"
   export RIME_KIT_BUILD_DIR="$3"
   pnpm --filter @rime/web exec vp build
@@ -30,8 +35,8 @@ build_products() {
   pnpm --filter @rime/kit exec vp build
   node apps/web/scripts/check-client-metadata-gate.mjs "$RIME_WEB_BUILD_DIR" "$RIME_KIT_BUILD_DIR"
 }
-build_products 1 "$RIME_WEB_BUILD_DIR-legacy" "$RIME_KIT_BUILD_DIR-legacy"
-build_products 2 "$PWD/target/i6-c3/web" "$PWD/target/i6-c3/kit"
+build_products legacy "$RIME_WEB_BUILD_DIR-legacy" "$RIME_KIT_BUILD_DIR-legacy"
+build_products default "$PWD/target/i6-c3/web" "$PWD/target/i6-c3/kit"
 
 RIME_C3_TLS="$(mktemp -d "$PWD/target/i6-c3/tls.XXXXXX")"
 export RIME_C3_TLS
