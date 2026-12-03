@@ -37,6 +37,10 @@ const CONFIRM_FINAL = "確定した失効は戻せません。失効させた端
 
 const isControl = (request) =>
   request.method() === "POST" && request.url().endsWith("/v1/sync/log-repair");
+/** 交代の要求（`replace` つきの begin）。 */
+const isTakeover = (request) => isControl(request) && request.postDataJSON()?.replace !== undefined;
+/** 送る前の照会（世代 0 の begin。新しい回は始めない）。 */
+const isQuery = (request) => isControl(request) && isQueryBody(request.postDataJSON());
 
 /** 押した操作が送った制御の要求（POST /v1/sync/log-repair）の応答の状態を返す。 */
 async function controlReply(page, press) {
@@ -46,6 +50,9 @@ async function controlReply(page, press) {
   ]);
   return reply.status();
 }
+
+const isQueryBody = (body) =>
+  body?.action === "begin" && body.generation === 0 && body.replace === undefined;
 
 const stateOf = (db, key) => db.devices().find((row) => row.key === key)?.state;
 
@@ -92,11 +99,12 @@ test("F3: another kit takes over the occupied round from the kit screen and comp
       await expect(button(taker, TAKEOVER)).toBeEnabled();
     });
 
-    const takeovers = [];
+    // K2 が送った制御の要求を順に記録する（照会・交代・同意の後の失効など）。
+    const controls = [];
     taker.on("request", (request) => {
-      if (isControl(request) && request.postDataJSON()?.replace !== undefined)
-        takeovers.push(request.postDataJSON());
+      if (isControl(request)) controls.push(request.postDataJSON());
     });
+    const takeovers = () => controls.filter(({ replace }) => replace !== undefined);
     const takerCancels = countCancels(taker);
 
     await stage(
@@ -108,23 +116,48 @@ test("F3: another kit takes over the occupied round from the kit screen and comp
         await status(starter, CONFIRM_TARGETS);
         expect(fixture.openGeneration()).toBe(2);
         // K2 の画面は世代 1 の回を示したまま。押すと送る前の照会が世代 2 の回を返し、交代は送らずにその回を示す。
-        await button(taker, TAKEOVER).click();
+        const from = controls.length;
+        const [query] = await Promise.all([
+          taker.waitForResponse((response) => isQuery(response.request())),
+          button(taker, TAKEOVER).click(),
+        ]);
+        expect(query.status()).toBe(200);
+        expect((await query.json()).round.generation).toBe(2);
         await status(taker, OCCUPIED);
         await expect(button(taker, TAKEOVER)).toBeEnabled();
         await expect(taker.getByText(TAKEN_OVER)).toHaveCount(0);
         await expect(taker.getByRole("alert")).toHaveCount(0);
-        expect(takeovers).toHaveLength(0);
+        // この押下が送ったのは世代 0 の照会一つだけ。
+        expect(controls.slice(from)).toHaveLength(1);
+        expect(isQueryBody(controls[from])).toBe(true);
+        expect(takeovers()).toHaveLength(0);
         expect(fixture.openGeneration()).toBe(2);
       },
     );
 
     const replaced = fixture.openRound();
     await stage("K2 replaces the current round in one request", async () => {
-      expect(await controlReply(taker, () => button(taker, TAKEOVER).click())).toBe(200);
+      const from = controls.length;
+      // 送る直前の照会（世代 0）と、その応答の回を replace にした交代の応答を、それぞれの要求に絞って待つ。
+      const [query, reply] = await Promise.all([
+        taker.waitForResponse((response) => isQuery(response.request())),
+        taker.waitForResponse((response) => isTakeover(response.request())),
+        button(taker, TAKEOVER).click(),
+      ]);
+      expect(query.status()).toBe(200);
+      expect(reply.status()).toBe(200);
+      const found = (await query.json()).round;
+      expect(found.generation).toBe(2);
+      expect(found.repair_id.toUpperCase()).toBe(replaced.id);
       await status(taker, TAKEN_OVER);
       await status(taker, CONFIRM_TARGETS);
-      expect(takeovers).toHaveLength(1);
-      const [body] = takeovers;
+      // この押下では、世代 0 の照会一つが replace つきの begin 一つに先行する（その間に他の制御の要求は無い）。
+      const sent = controls.slice(from);
+      expect(sent.findIndex(({ replace }) => replace !== undefined)).toBe(1);
+      expect(isQueryBody(sent[0])).toBe(true);
+      expect(takeovers()).toHaveLength(1);
+      const [body] = takeovers();
+      expect(body.replace).toEqual(found);
       expect(body.action).toBe("begin");
       expect(body.generation).toBe(3);
       expect(body.replace.generation).toBe(2);
