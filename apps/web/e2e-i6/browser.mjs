@@ -1,5 +1,6 @@
 /* oxlint-disable typescript/no-unsafe-assignment, typescript/no-unsafe-member-access, typescript/no-unsafe-call, typescript/no-unsafe-argument, typescript/no-unsafe-return, typescript/strict-boolean-expressions, typescript/no-confusing-void-expression, typescript/strict-void-return -- Standalone Chromium fixture uses Playwright/CDP and SQLite values. */
 import { expect } from "@playwright/test";
+import { observeRegistration } from "./registration-diagnostics.mjs";
 import { kitOrigin, webOrigin } from "./server.mjs";
 
 export const button = (page, name) => page.getByRole("button", { name, exact: true });
@@ -99,8 +100,25 @@ async function control(context, page, server) {
 export async function register(page) {
   await page.goto(`${webOrigin}/register`);
   await page.getByLabel("この端末の名前").fill("Desktop");
-  await button(page, "登録する").click();
-  await status(page, "登録が終わりました。");
+  const diagnostics = process.env["RIME_F9_DIAGNOSTICS"];
+  const observe = diagnostics === undefined ? undefined : observeRegistration(page, diagnostics);
+  let registered = false;
+  try {
+    await button(page, "登録する").click();
+    if (diagnostics === undefined) {
+      await status(page, "登録が終わりました。");
+    } else {
+      // Both key enrollments and the final save have to finish.
+      await expect(
+        page.getByRole("status").filter({ hasText: "登録が終わりました。" }),
+      ).toBeVisible({
+        timeout: 60_000,
+      });
+    }
+    registered = true;
+  } finally {
+    observe?.(registered);
+  }
   await link(page, "端末のページでキットを作る").click();
 }
 

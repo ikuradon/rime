@@ -10,7 +10,7 @@ export const test = playwright.extend({
   world: async ({ browser, protocol }, use) => {
     const server = await startServer(protocol);
     const contexts = [];
-    let client;
+    const clients = [];
     async function newDevice() {
       const result = await device(browser, server);
       contexts.push(result.context);
@@ -26,12 +26,13 @@ export const test = playwright.extend({
           return context.newPage();
         },
         async connect(ownerDevice) {
-          client = await connectClient(ownerDevice, server, protocol);
+          const client = await connectClient(ownerDevice, server, protocol);
+          clients.push(client);
           return client;
         },
       });
     } finally {
-      client?.close();
+      for (const client of clients) client.close();
       try {
         await Promise.all(contexts.map((context) => context.close()));
       } finally {

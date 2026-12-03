@@ -1025,6 +1025,15 @@ test.skipIf(!available)(
       expect(await reopenAndResume(world, storage, { ...published, candidate: opId() })).toBe(
         "none",
       );
+      // The right candidate still does not confirm a checkpoint at the wrong H+1 (L146).
+      const { round } = published;
+      const displaced = {
+        ...round,
+        range: { ...round.range, head: { ...round.range.head, seq: round.range.head.seq + 1 } },
+      };
+      expect(await reopenAndResume(world, storage, { ...published, round: displaced })).toBe(
+        "none",
+      );
       // 同じ回・同じ候補の H+1 を検証済みの記録で確かめて完了する。
       expect(await reopenAndResume(world, storage, published)).toBe("saved");
       expect(posts()).toBe(2);
