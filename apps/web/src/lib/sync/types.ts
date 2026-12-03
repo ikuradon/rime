@@ -108,6 +108,11 @@ export interface PermissionSnapshot {
   readonly shared?: SharedState;
   readonly memberVersion?: number;
   readonly members?: readonly string[];
+  /**
+   * The latest published repair's H+1 this log crossed (R-c), as the latest repair ID that settings copies are bound
+   * to (docs/i6-log-repair.md, 権限と一回性). Absent when this log has crossed no repair.
+   */
+  readonly repair?: SyncHead;
   lastNarrowing?(client: string): number;
   /** Position of the last connection, logout or block in the verified log. */
   connectionSeq?(client: string): number;

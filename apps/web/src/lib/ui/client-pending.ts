@@ -66,6 +66,13 @@ export interface PendingApproval {
   sentHead?: SyncHead;
   cancelReason?: CancelReason;
   /**
+   * 写しを作ったときの、この端末が確かめた最新の復旧の ID（R-c で越えた公開済みの復旧の H+1。docs/i6-log-repair.md の
+   * 「権限と一回性」）。復旧を越えていない端末の写しには無い（今の形のまま）。再開では、どの段階も、送る・書く前の
+   * スナップショットの最新の復旧の ID と照合し、違えば（無いことの食い違いを含む）HTTP も追記も進めない
+   * （`client-approval.ts` の `boundToRepair`）。版は上げない: この欄を知らない旧い読み手の写しは、欄が無いものとして読む。
+   */
+  repair?: SyncHead;
+  /**
    * 旧い接頭辞（main の版）から引き継いだ写し。端末の鍵が分からないので開始の要求は送らず、confirm はログ専用の移行
    * （同じログで client・内容・位置を確かめる）だけで進める。今の版の写しは、端末の鍵が今の鍵と同じときだけ確定へ進む。
    */
@@ -143,6 +150,7 @@ function parseCopy(
     (value["signerKey"] !== undefined && !isString(value["signerKey"])) ||
     (value["deviceKey"] !== undefined && !isString(value["deviceKey"])) ||
     (value["migrated"] !== undefined && value["migrated"] !== "legacy") ||
+    (value["repair"] !== undefined && !isHead(value["repair"])) ||
     (value["provisionalFrom"] !== undefined &&
       value["provisionalFrom"] !== "append" &&
       value["provisionalFrom"] !== "log")

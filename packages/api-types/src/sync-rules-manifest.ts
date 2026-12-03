@@ -70,6 +70,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "4890607aa07d05fbe698d4ce20b1542153a5802909343734a6d52f3e125910d6",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "F9 R-b 追補 5: readLatest が R-c で越えた公開済みの復旧の H+1 の位置と hash を、この端末が確かめた最新の復旧の ID として行（LocalLog.repair）に残し、スナップショット（PermissionSnapshot.repair）で設定の写しの照合に渡す。保存の欄を一つ足すだけで、記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否は変えない（越える条件と越えた後の行は同じ）。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験。直し 1: 4.7 の capsule（RecoveryCapsule.repair）でキットが越えた H+1 を渡し、受け手は認証済みの offer のアンカーと位置・hash が一致するときだけ行に残す。追記の送信の直前の読み直しで呼び手の行と別の復旧を確かめたら送らずに behind を返す。どちらも記録・checkpoint・fold・ヘッダ・署名・H+1 の受理は変えない（rules_id と vector は同じ）。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }

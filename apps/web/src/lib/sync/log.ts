@@ -54,6 +54,23 @@ function successorIn(row: LocalLog, after: SyncHead): VerifiedSuccessor | undefi
 }
 
 /** 共有の状態の写しに、検証済みの確定の履歴を足す（版 2）。 */
+/** スナップショットに写す、行のメンバー情報と、越えた最新の復旧（設定の写しの束縛に使う）。 */
+function membership(
+  row: LocalLog,
+): Pick<PermissionSnapshot, "memberVersion" | "members" | "repair"> {
+  return {
+    ...(row.memberVersion === undefined ? {} : { memberVersion: row.memberVersion }),
+    ...(row.members === undefined ? {} : { members: [...row.members] }),
+    ...(row.repair === undefined ? {} : { repair: { ...row.repair } }),
+  };
+}
+
+/** 二つの行が、同じ最新の復旧（越えた H+1 の位置と hash。どちらも無いことを含む）を持つか。 */
+function sameRepair(a: LocalLog, b: LocalLog): boolean {
+  if (a.repair === undefined || b.repair === undefined) return a.repair === b.repair;
+  return sameHead(a.repair, b.repair);
+}
+
 function sharedWithHistory(row: LocalLog): PermissionSnapshot["shared"] {
   const shared = structuredClone(row.state?.shared);
   if (shared !== undefined)
@@ -116,8 +133,7 @@ class DevicePermissionLog implements PermissionLog {
           return policy === undefined ? undefined : structuredClone(permissionsForShared(policy));
         },
         ...(shared === undefined ? {} : { shared }),
-        ...(row.memberVersion === undefined ? {} : { memberVersion: row.memberVersion }),
-        ...(row.members === undefined ? {} : { members: [...row.members] }),
+        ...membership(row),
         lastNarrowing(client) {
           const entry = state.clients.get(client);
           return entry === undefined ? 0 : lastNarrowing(entry);
@@ -318,6 +334,8 @@ class DevicePermissionLog implements PermissionLog {
     requireRequest(row.state !== undefined, "snapshot");
     const latest = await this.refresh(row.head.seq);
     if (!this.checkWritable(latest)) throw updateRequired;
+    // 送る直前の読み直しで、呼び手の行と別の復旧を確かめた（R-c で H+1 を越えた）: 古い行では送らず、読み直させる。
+    if (!sameRepair(row, latest)) return { result: "behind", head: latest.head.seq };
     writableCheckpointVersion(this.options.api.protocol, row);
     const prepared = this.prepareAppend(row, row.state, decision);
     if (!prepared) return { result: "invalid_secret" };

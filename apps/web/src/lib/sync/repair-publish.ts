@@ -142,6 +142,8 @@ async function saveRepaired(
         ...(state.shared === undefined
           ? {}
           : { plaintextVersion: 2, history: new Map(state.shared.history) }),
+        // N の最初の行は、自分で公開した H+1。これを最新の復旧の ID にする（越えた読み手の行と同じ。設定の写しの束縛）。
+        repair: { ...next.head },
       };
       if (!(await store.save(saved === undefined ? undefined : saved.head, row)))
         throw new ApiFailure("conflict");
