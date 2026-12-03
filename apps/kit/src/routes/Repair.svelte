@@ -43,6 +43,7 @@
     REPAIR_REVOKE_STORED,
     REPAIR_REVOKE_UNKNOWN,
     REPAIR_REVOKED,
+    REPAIR_ROUND_UNCONFIRMED,
     REPAIR_STOPPED,
     REPAIR_TAKEN_OVER,
     REPAIR_TAKEN_OVER_UNCONFIRMED,
@@ -106,6 +107,11 @@
   let cancelling = false;
   /** 期限に達した通常の回を、同じ回の照会で確かめ直している（一度だけ）。 */
   let rechecking = false;
+  /**
+   * 期限の照会が、回が無いこと（`available`）も今の回も確かめられなかった（HTTP 409、照会に合わない応答、読めない
+   * 応答、通信の失敗など）。終了も占有も言わず、利用者の操作で照会し直す段階に留める（自動では繰り返さない。L73）。
+   */
+  let recheckUnconfirmed = $state(false);
   /** 回の中止の後、前の新しいブラウザの窓が保存を片付けたと応えなかった。 */
   let notRetired = $state(false);
   let clock = $state(performance.now());
@@ -164,6 +170,7 @@
   const takeoverOffered = $derived(
     phase === "other" &&
       pendingCancel === undefined &&
+      !recheckUnconfirmed &&
       (pendingTakeover !== undefined ||
         (!held && outside && !mine && list !== undefined && pendingOrActive(list, kit.key, now))),
   );
@@ -200,6 +207,7 @@
         remaining === 0 &&
         !busy &&
         !rechecking &&
+        !recheckUnconfirmed &&
         pendingCancel === undefined &&
         pendingTakeover === undefined
       ) {
@@ -337,13 +345,13 @@
     mine = found.mine;
     takeoverRefused = false;
     ownRoundSeen = false;
+    recheckUnconfirmed = false;
     if (held) observed ??= performance.now();
     else observed = undefined;
     refused = false;
     phase = "other";
   }
 
-  /** 期限に達した通常の回を照会し直す。同じ回が保留で返れば保留の表示に、終わっていれば終了に、根拠が無ければ停止に。 */
   /**
    * 期限の照会の応答を画面に反映しない場合。中止の処理中（照会と POST の間）と結果が不明の間は、先に始めた照会が
    * 返っても、再送の控え・示している回・画面を変えない（L73。同じ中止の再送で結果を確かめる）。
@@ -358,6 +366,13 @@
     );
   }
 
+  /**
+   * 期限に達した通常の回を照会し直す。同じ回が保留で返れば保留の表示に、別の回ならその回の表示に進む。終了に進むのは、
+   * 照会にサーバが読める `available` で答えた（回が無い。`RepairRoundAbsent`）ときだけ。サーバの規則の不一致を
+   * 確かめたら既存の更新の案内に進む。HTTP 409（規則の更新・head の不一致など）、照会に合わない応答、読めない応答、
+   * 通信の失敗では、回が続いているかを言えないので、終了も占有も言わずに確かめ直しだけを出す（理由は推測で示さない。
+   * L73。`confirmTakeover` と同じ根拠）。それ以外の失敗は、根拠がそろわないので停止に戻す。
+   */
   async function recheckOther() {
     const shown = round;
     try {
@@ -365,16 +380,34 @@
       const found = await kit.discover();
       // 照会の間に中止を送って結果が分からなくなった、または表示が変わった。この応答で画面を上書きしない。
       if (stale(shown)) return;
-      if (sameRepairRound(found.round, shown) && !found.held) return;
+      if (sameRepairRound(found.round, shown) && !found.held) {
+        recheckUnconfirmed = false;
+        return;
+      }
       showOther(found);
     } catch (cause) {
       if (stale(shown)) return;
-      // 回が無い（世代 0 の照会に available）ことは、この回が終わったことの自分の要求への応答。
-      if (cause instanceof ApiFailure && cause.code === "conflict") phase = "ended";
+      if (cause instanceof RepairRoundAbsent) phase = "ended";
+      else if (cause instanceof RepairUnavailable) fail(cause);
+      else if (cause instanceof ApiFailure) recheckUnconfirmed = true;
       else phase = "stopped";
     } finally {
       rechecking = false;
     }
+  }
+
+  /** 期限の照会で確かめられなかった回を、利用者の操作で照会し直す（送るものは無い）。 */
+  function recheckAgain() {
+    if (busy || rechecking) return;
+    rechecking = true;
+    void run(async () => {
+      status = "今の回を確かめています。";
+      try {
+        await recheckOther();
+      } finally {
+        status = "";
+      }
+    });
   }
 
   /**
@@ -666,7 +699,9 @@
     {/if}
     <p><button type="button" disabled={busy} onclick={() => begin()}>復旧を始める</button></p>
   {:else if phase === "other" && round}
-    {#if pendingTakeover && ownRoundSeen}
+    {#if recheckUnconfirmed}
+      <p class="warning" role="status">{REPAIR_ROUND_UNCONFIRMED}</p>
+    {:else if pendingTakeover && ownRoundSeen}
       <p class="warning" role="status">{REPAIR_TAKEOVER_OWN_ROUND}</p>
     {:else if ownShown}
       <p class="warning" role="status">{REPAIR_OWN_ROUND}</p>
@@ -680,7 +715,9 @@
       <p class="error" role="alert">{REPAIR_OVERDUE}</p>
     {/if}
     <p class="actions">
-      {#if pendingTakeover === undefined && !ownShown}
+      {#if recheckUnconfirmed}
+        <button type="button" disabled={busy} onclick={recheckAgain}>今の回を確かめる</button>
+      {:else if pendingTakeover === undefined && !ownShown}
         <button type="button" disabled={busy} onclick={cancel}>この復旧を中止する</button>
       {/if}
       {#if ownShown && pendingTakeover === undefined}
