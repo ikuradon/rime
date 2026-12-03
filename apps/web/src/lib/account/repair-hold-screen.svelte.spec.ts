@@ -71,7 +71,13 @@ const list: DeviceList = {
 };
 
 const held = roundUntil(NOW - 60);
-const heldFound: RepairFound = { round: held, targetCount: 2, outside: true, held: true };
+const heldFound: RepairFound = {
+  round: held,
+  targetCount: 2,
+  outside: true,
+  held: true,
+  mine: false,
+};
 
 function fakeKit(
   options: {
@@ -151,7 +157,8 @@ test("(1) a held round replaced before the cancellation is shown again and not c
   const next = { ...roundUntil(NOW + 1800), repair_id: "0c".repeat(32), generation: 3 };
   const { kit, typed } = fakeKit({
     begin: () => Promise.resolve(other(heldFound)),
-    discover: () => Promise.resolve({ round: next, targetCount: 4, outside: true, held: false }),
+    discover: () =>
+      Promise.resolve({ round: next, targetCount: 4, outside: true, held: false, mine: false }),
   });
   render(Repair, { kit: typed });
   await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
@@ -206,7 +213,13 @@ test("(1) a refused cancellation says so without guessing, and an unverified kit
 test("(3) 30 minutes start at the first held observation, not when a normal round was queried", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
   const normal = roundUntil(NOW + 1800);
-  let found: RepairFound = { round: normal, targetCount: 2, outside: true, held: false };
+  let found: RepairFound = {
+    round: normal,
+    targetCount: 2,
+    outside: true,
+    held: false,
+    mine: false,
+  };
   const { kit, clock, typed } = fakeKit({
     begin: () => Promise.resolve(other(found)),
     discover: () => Promise.resolve(found),
@@ -241,7 +254,9 @@ test("(3) a normal round that ended at its deadline is not shown as unconfirmed"
   const normal = roundUntil(NOW + 1800);
   const { kit, clock, typed } = fakeKit({
     begin: () =>
-      Promise.resolve(other({ round: normal, targetCount: 2, outside: true, held: false })),
+      Promise.resolve(
+        other({ round: normal, targetCount: 2, outside: true, held: false, mine: false }),
+      ),
     discover: () => Promise.reject(new ApiFailure("conflict")),
   });
   render(Repair, { kit: typed });
@@ -262,7 +277,9 @@ test("(3) without evidence at the deadline the screen falls back to the generic 
   const normal = roundUntil(NOW + 1800);
   const { clock, typed } = fakeKit({
     begin: () =>
-      Promise.resolve(other({ round: normal, targetCount: 2, outside: true, held: false })),
+      Promise.resolve(
+        other({ round: normal, targetCount: 2, outside: true, held: false, mine: false }),
+      ),
     discover: () => Promise.reject(new ApiFailure("unavailable")),
   });
   render(Repair, { kit: typed });
@@ -317,7 +334,8 @@ test("(1) a kit that only read the count waits 30 minutes, then shows the held r
 test("(1) review: the count-only screen never cancels a normal round started after the held one ended", async () => {
   const normal = { ...roundUntil(NOW + 1800), repair_id: "0d".repeat(32), generation: 3 };
   const { kit, typed } = fakeKit({
-    discover: () => Promise.resolve({ round: normal, targetCount: 1, outside: true, held: false }),
+    discover: () =>
+      Promise.resolve({ round: normal, targetCount: 1, outside: true, held: false, mine: false }),
   });
   const onrecheck = vi.fn();
   render(RepairPending, {
@@ -342,7 +360,7 @@ test("(1)(3) a shown held round replaced before the confirmation is not cancelle
     heldFound,
     { ...heldFound, ...replaced },
     { ...heldFound, ...replaced },
-    { round: normal, targetCount: 1, outside: true, held: false },
+    { round: normal, targetCount: 1, outside: true, held: false, mine: false },
   ];
   const { kit, typed } = fakeKit({
     discover: () => Promise.resolve(answers.shift() ?? heldFound),
@@ -452,7 +470,8 @@ test("(t382) the initiating kit's open tab confirms its round is held before can
 test("(t382) the initiating kit's open tab cancels an ordinary round as before", async () => {
   const round = roundUntil(NOW + 1800);
   const { kit } = await revokedTab(round, {
-    discover: () => Promise.resolve({ round, targetCount: 1, outside: true, held: false }),
+    discover: () =>
+      Promise.resolve({ round, targetCount: 1, outside: true, held: false, mine: false }),
   });
   await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
   expect(await screen.findByText(REPAIR_ENDED)).toBeTruthy();
@@ -486,7 +505,8 @@ test.each([
   async (_, change) => {
     const next = { ...held, ...change };
     const { kit } = await revokedTab(held, {
-      discover: () => Promise.resolve({ round: next, targetCount: 4, outside: true, held: true }),
+      discover: () =>
+        Promise.resolve({ round: next, targetCount: 4, outside: true, held: true, mine: false }),
     });
     await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
     expect(await screen.findByText(repairInProgress(4))).toBeTruthy();
@@ -607,8 +627,14 @@ test("(t383-2 1) an unknown cancellation of an ordinary round survives its deadl
   const normal = roundUntil(NOW + 1800);
   const third = { ...roundUntil(NOW + 3600), repair_id: "0e".repeat(32), generation: 3 };
   let answer: () => Promise<RepairFound> = () =>
-    Promise.resolve({ round: normal, targetCount: 2, outside: true, held: false });
-  let begun: RepairBegin = other({ round: normal, targetCount: 2, outside: true, held: false });
+    Promise.resolve({ round: normal, targetCount: 2, outside: true, held: false, mine: false });
+  let begun: RepairBegin = other({
+    round: normal,
+    targetCount: 2,
+    outside: true,
+    held: false,
+    mine: false,
+  });
   let cancels = 0;
   const { kit, clock, typed } = fakeKit({
     begin: () => Promise.resolve(begun),
@@ -639,7 +665,8 @@ test("(t383-2 1) an unknown cancellation of an ordinary round survives its deadl
   expect(kit.cancel.mock.calls[1]).toEqual(kit.cancel.mock.calls[0]);
   // 新しい回（自分の第 3 世代）への中止は、新しい本文と op_id で送る。
   begun = { kind: "own", round: third, targetCount: 1, expiredKits: [], storedRevoke: false };
-  answer = () => Promise.resolve({ round: third, targetCount: 1, outside: true, held: false });
+  answer = () =>
+    Promise.resolve({ round: third, targetCount: 1, outside: true, held: false, mine: false });
   await fireEvent.click(screen.getByRole("button", { name: "このキットで復旧を始める" }));
   await settle();
   await fireEvent.click(screen.getByRole("button", { name: "中止する" }));
@@ -652,7 +679,13 @@ test("(t383-2 1) an unknown cancellation of an ordinary round survives its deadl
 test("(t383-2 1) an inquiry already started at the deadline does not overwrite an unknown cancellation", async () => {
   vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
   const normal = roundUntil(NOW + 1800);
-  const same: RepairFound = { round: normal, targetCount: 2, outside: true, held: false };
+  const same: RepairFound = {
+    round: normal,
+    targetCount: 2,
+    outside: true,
+    held: false,
+    mine: false,
+  };
   let release: ((cause: unknown) => void) | undefined;
   let calls = 0;
   const { clock, typed } = fakeKit({
@@ -763,8 +796,11 @@ test("(t383-2 5) another kit's ordinary round replaced after it was shown is not
   const next = { ...roundUntil(NOW + 1800), repair_id: "0f".repeat(32), generation: 3 };
   const { kit, typed } = fakeKit({
     begin: () =>
-      Promise.resolve(other({ round: normal, targetCount: 2, outside: true, held: false })),
-    discover: () => Promise.resolve({ round: next, targetCount: 5, outside: true, held: false }),
+      Promise.resolve(
+        other({ round: normal, targetCount: 2, outside: true, held: false, mine: false }),
+      ),
+    discover: () =>
+      Promise.resolve({ round: next, targetCount: 5, outside: true, held: false, mine: false }),
   });
   render(Repair, { kit: typed });
   await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
@@ -780,9 +816,17 @@ test("(t383-2 5) another kit's ordinary round is cancelled with the body the inq
   const requeried = { ...normal, expires_at: normal.expires_at - 30 };
   const { kit, typed } = fakeKit({
     begin: () =>
-      Promise.resolve(other({ round: normal, targetCount: 2, outside: true, held: false })),
+      Promise.resolve(
+        other({ round: normal, targetCount: 2, outside: true, held: false, mine: false }),
+      ),
     discover: () =>
-      Promise.resolve({ round: requeried, targetCount: 2, outside: true, held: false }),
+      Promise.resolve({
+        round: requeried,
+        targetCount: 2,
+        outside: true,
+        held: false,
+        mine: false,
+      }),
   });
   render(Repair, { kit: typed });
   await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
@@ -799,7 +843,13 @@ test("(t383-2 5) another kit's ordinary round is cancelled with the body the inq
 async function raceDeadlineInquiry(inquiry: () => Promise<RepairFound>) {
   vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
   const normal = roundUntil(NOW + 1800);
-  const same: RepairFound = { round: normal, targetCount: 2, outside: true, held: false };
+  const same: RepairFound = {
+    round: normal,
+    targetCount: 2,
+    outside: true,
+    held: false,
+    mine: false,
+  };
   let finishInquiry: ((value: Promise<RepairFound>) => void) | undefined;
   let loseReply: ((cause: unknown) => void) | undefined;
   let calls = 0;
@@ -865,7 +915,7 @@ test.each([
 test("(t383-3) a deadline inquiry that returns a new round while the cancel POST is pending does not turn the resend into a first cancellation of that round", async () => {
   const third = { ...roundUntil(NOW + 3600), repair_id: "0e".repeat(32), generation: 3 };
   const { kit, normal } = await raceDeadlineInquiry(() =>
-    Promise.resolve({ round: third, targetCount: 5, outside: true, held: false }),
+    Promise.resolve({ round: third, targetCount: 5, outside: true, held: false, mine: false }),
   );
   // 結果不明の中止（第 2 世代）を示したまま、新しい回（第 3 世代）に移らない。
   expect(screen.getByText(REPAIR_CANCEL_UNKNOWN)).toBeTruthy();
