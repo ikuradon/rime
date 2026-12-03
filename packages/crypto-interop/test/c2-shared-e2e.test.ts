@@ -1239,11 +1239,13 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       await expect
         .poll(async () => (await jobOutcome(job)).state, { timeout: 10_000 })
         .toBe("expired_with_response");
+      const selected = required((await jobOutcome(job)).response_event_id, "expiry response ID");
       await deviceUnit(1).worker.resume(accountId, job);
-      await delay(1000);
-      const answered = repliesTo(key).filter((reply) => reply.id === id);
-      expect(answered).toHaveLength(1);
-      expect(answered[0]?.error).toBe(EXPIRY_ERROR);
+      // The outcome records the choice before the separate outbox publisher delivers it.
+      const replies = () => repliesTo(key).filter((reply) => reply.id === id);
+      await expect
+        .poll(replies, { timeout: 10_000 })
+        .toEqual([expect.objectContaining({ event: selected, error: EXPIRY_ERROR })]);
       expect(signSteps(job)).toBe(0);
       // Redelivery of the same request ID: no new decision; the chosen response or a closed job.
       const seen = seenJobs();
@@ -1254,13 +1256,12 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
         .not.toBe("open");
       expect(signSteps(again)).toBe(0);
       expect(approvals.filter((entry) => entry.job === again)).toEqual([]);
-      expect((await jobOutcome(again)).response_event_id).toBe(answered[0]?.event);
+      expect((await jobOutcome(again)).response_event_id).toBe(selected);
+      expect(replies()).toHaveLength(1);
       process.stdout.write(
         `deny/expiry race redelivery: ${JSON.stringify({
           state: (await jobOutcome(again)).state,
-          replies: repliesTo(key)
-            .filter((reply) => reply.id === id)
-            .map(({ error, result }) => error ?? result),
+          replies: replies().map(({ error, result }) => error ?? result),
         })}\n`,
       );
     } finally {
