@@ -1221,6 +1221,7 @@ describe.skipIf(!e2eEnabled)("I6 shared C2: NIP-46 over the embedded relay (API 
       expect(signSteps(again)).toBe(0);
       expect(approvals.filter((entry) => entry.job === again)).toEqual([]);
       expect((await jobOutcome(again)).response_event_id).toBe(selected);
+      expect(replies()).toHaveLength(1);
       process.stdout.write(
         `deny/expiry race redelivery: ${JSON.stringify({
           state: (await jobOutcome(again)).state,
