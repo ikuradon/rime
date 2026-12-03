@@ -132,18 +132,17 @@ export function interruptPublication(used, fixture) {
   return openUnconfirmed(used, fixture);
 }
 
-export async function openUnconfirmed(used, fixture) {
-  let opened;
-  await stage("N cannot confirm the publication", async () => {
+/** N を開き、公開の結果を確かめられない表示まで進める（公開の失敗の注入は呼び出し側）。N の窓を返す。 */
+export function openUnconfirmed(used, fixture) {
+  return stage("N cannot confirm the publication", async () => {
     const [popup] = await Promise.all([
       used.context().waitForEvent("page"),
       button(used, "新しいブラウザで続ける").click(),
     ]);
     await status(popup, "復旧の最後の確定を、まだ確認できていません。");
     expect(fixture.pending()).toBe(true);
-    opened = popup;
+    return popup;
   });
-  return opened;
 }
 
 /** 構造的な失敗の再試行で保留にし、回の固定の期限を過ぎても保留が続く状態にする（L129）。 */

@@ -10,11 +10,14 @@ import { requestUrl } from "./integration-support.ts";
 import { opId } from "../api/index.ts";
 import { unverifiedLogBasis } from "../sync/log-basis.ts";
 import { openPermissionLog } from "../sync/index.ts";
-import { RepairUnconfirmed } from "../sync/repair-publish.ts";
+import { RepairUnconfirmed, type RepairPublished } from "../sync/repair-publish.ts";
 import { MAX_REPAIR_ENTRIES, repairLimits } from "../sync/repair-diagnosis.ts";
-import { freshFactory, tab } from "../storage/test-support.ts";
+import { freshFactory, rawDb, tab } from "../storage/test-support.ts";
+import { MAX_REGISTRATION_MS } from "../storage/writer-source.ts";
 import { acquireRegistration, loadPairingIdentity, type Connection } from "../storage/index.ts";
 import { loadRepairEvidence, saveRepairEvidence } from "../sync/repair-evidence.ts";
+import * as evidenceStore from "../sync/repair-evidence.ts";
+import * as storageModule from "../storage/index.ts";
 import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { syncMembership } from "../ui/membership.ts";
 import { available, launchDeviceServer } from "./integration-support.ts";
@@ -629,6 +632,405 @@ test.skipIf(!available)(
         kitA.free();
         kitB.free();
       }
+    } finally {
+      await world.close();
+    }
+  },
+  60_000,
+);
+
+// F9 R-b 追補 3（t386）: 公開の結果が不明（503）の後の再送は、同じ回・同じ保存済みの候補で同じ公開の本文を送り直し、
+// 新しい候補を作らない（docs/i6-log-repair.md:663,724）。確定を照合したら H+1 を保存してから回の証拠を消す。
+for (const applied of [false, true]) {
+  test.skipIf(!available)(
+    `t386: after a 503 ${applied ? "for an applied publication" : "before the server"}, the resend repeats the same body and candidate and saves H+1`,
+    async () => {
+      const world = await incident();
+      const storage = db(world);
+      try {
+        const publications: Uint8Array[] = [];
+        const afterRefusal: string[] = [];
+        const fetcher: typeof fetch = async (input, init) => {
+          const path = new URL(requestUrl(input)).pathname;
+          if (init?.method === "POST" && publications.length > 0) afterRefusal.push(path);
+          if (
+            init?.method === "POST" &&
+            path === "/v1/sync/epochs" &&
+            init.body instanceof Uint8Array
+          ) {
+            // 送った後に API が本文を消すため、先に写す。
+            publications.push(new Uint8Array(init.body));
+            if (publications.length === 1) {
+              if (applied) await world.server.forward(input, init);
+              return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+            }
+          }
+          return world.server.forward(input, init);
+        };
+        const { kit, n, capsule } = await readyBrowser(world, fetcher, storage);
+        const key = n.key.publicKey;
+        try {
+          const error = await n.opened.publishRepair(capsule).catch((cause: unknown) => cause);
+          if (!(error instanceof RepairUnconfirmed))
+            throw new TypeError("expected an unconfirmed publication");
+          const [first] = publications;
+          if (first === undefined) throw new Error("no publication");
+          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the request body is our own JSON
+          const sent = JSON.parse(new TextDecoder().decode(first)) as { candidate: string };
+          const evidence = await loadRepairEvidence(storage, world.server.publicOrigin, key);
+          expect(evidence?.candidate).toBe(sent.candidate);
+          expect(evidence?.round).toEqual(capsule.round);
+
+          const head = await error.retry();
+          expect(head.seq).toBe(capsule.round.range.head.seq + 1);
+          // 再送は同じ公開の本文（同じ回・同じ保存済みの候補）だけで、部品・封の送り直しも新しい候補も無い。
+          expect(publications).toHaveLength(2);
+          expect(publications[1]).toEqual(first);
+          expect(afterRefusal).toEqual(["/v1/sync/epochs"]);
+          expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeUndefined();
+          const identity = await loadPairingIdentity(storage, world.server.publicOrigin, key);
+          if (!identity) throw new Error("no identity");
+          const log = openPermissionLog({
+            wasm: await kitWasm(),
+            api: v2(world.server, n.key),
+            db: storage,
+            key: n.key,
+            accountId: identity.accountId,
+            anchor: identity.anchor,
+            signerKey: identity.signer.groupKey,
+          });
+          expect((await log.catchUp()).result).toBe("current");
+          expect(
+            (await devices(v2(world.server, n.key))).devices.find((d) => d.device_key === key)
+              ?.state,
+          ).toBe("active");
+        } finally {
+          n.key.free();
+          await n.opened.release();
+          n.opened.free();
+          kit.free();
+        }
+      } finally {
+        await world.close();
+      }
+    },
+    60_000,
+  );
+}
+
+// 追補 3 の追加（leader の判断）: 保留が登録の書き手の期限（MAX_REGISTRATION_MS の 15 分）より長く続くと、保った
+// ブラウザでは同じ公開の要求を送れない。開き直した同じブラウザ（新しいリース）で、保存した回の証拠から
+// resumeRepair を行い、H+1 を検証して保存する（画面の「開き直して確かめる」と同じ経路。送り直さない）。
+test.skipIf(!available)(
+  "t386: after the held browser's registration deadline, reopening saves H+1 from the stored evidence without resending",
+  async () => {
+    const world = await incident();
+    const storage = db(world);
+    try {
+      const publications: number[] = [];
+      const fetcher: typeof fetch = async (input, init) => {
+        const path = new URL(requestUrl(input)).pathname;
+        if (init?.method === "POST" && path === "/v1/sync/epochs") {
+          publications.push(publications.length);
+          // 公開はサーバで確定し、応答だけが 503（運用者の解除や照合の後と同じく、ログには H+1 がある）。
+          await world.server.forward(input, init);
+          return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+        }
+        return world.server.forward(input, init);
+      };
+      const { kit, n, capsule } = await readyBrowser(world, fetcher, storage);
+      const key = n.key.publicKey;
+      try {
+        const error = await n.opened.publishRepair(capsule).catch((cause: unknown) => cause);
+        if (!(error instanceof RepairUnconfirmed))
+          throw new TypeError("expected an unconfirmed publication");
+        // 保ったブラウザの登録の期限（実時刻）を過ぎる。リースは自分の期限で止まり、再送は送る前に止まる。
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(Date.now() + MAX_REGISTRATION_MS + 1000);
+        const resent = await error.retry().catch((cause: unknown) => cause);
+        vi.useRealTimers();
+        expect(resent).toMatchObject({ name: "AbortError" });
+        expect(n.opened.signal.aborted).toBe(true);
+        expect(publications).toHaveLength(1);
+        error.release();
+      } finally {
+        vi.useRealTimers();
+        n.key.free();
+        await n.opened.release();
+        n.opened.free();
+        kit.free();
+      }
+      expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeDefined();
+
+      const again = await newBrowser(world.server, storage, world.server.forward, false);
+      try {
+        expect(await again.opened.resumeRepair()).toBe("saved");
+        expect(publications).toHaveLength(1);
+        expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeUndefined();
+        const identity = await loadPairingIdentity(storage, world.server.publicOrigin, key);
+        if (!identity) throw new Error("no identity");
+        const log = openPermissionLog({
+          wasm: await kitWasm(),
+          api: v2(world.server, again.key),
+          db: storage,
+          key: again.key,
+          accountId: identity.accountId,
+          anchor: identity.anchor,
+          signerKey: identity.signer.groupKey,
+        });
+        expect((await log.catchUp()).result).toBe("current");
+        expect(
+          (await devices(v2(world.server, again.key))).devices.find((d) => d.device_key === key)
+            ?.state,
+        ).toBe("active");
+      } finally {
+        again.key.free();
+        await again.opened.release();
+        again.opened.free();
+      }
+    } finally {
+      await world.close();
+    }
+  },
+  60_000,
+);
+
+// 直し 1（t387 の高）: H+1 の保存の後の後片付けは「登録の完了 → 回の証拠の削除」の一つの順で行う。どの境目で期限が
+// 来ても（リースが止まっても）、証拠が消えて登録の予約だけが残ることはなく、開き直しの resumeRepair が同じ順で
+// 片付けを終える。再送の経路と、開き直しの経路の両方で、境目ごとに実時刻を期限の先へ進める。
+
+/** 実時刻を、保ったブラウザの登録の期限の先へ進める（Date だけを偽の時計にする）。 */
+function expireLease() {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.now() + MAX_REGISTRATION_MS + 1000);
+}
+
+const boundaries = [
+  {
+    label: "after saving H+1 and before completing the registration",
+    settled: false,
+    spy: () => {
+      const original = storageModule.completeRegistration;
+      return vi
+        .spyOn(storageModule, "completeRegistration")
+        .mockImplementationOnce(async (...args) => {
+          expireLease();
+          return original(...args);
+        });
+    },
+  },
+  {
+    label: "after completing the registration and before removing the evidence",
+    settled: false,
+    spy: () => {
+      const original = evidenceStore.removeRepairEvidence;
+      return vi
+        .spyOn(evidenceStore, "removeRepairEvidence")
+        .mockImplementationOnce(async (...args) => {
+          expireLease();
+          return original(...args);
+        });
+    },
+  },
+  {
+    label: "after removing the evidence",
+    settled: true,
+    spy: () => {
+      const original = evidenceStore.removeRepairEvidence;
+      return vi
+        .spyOn(evidenceStore, "removeRepairEvidence")
+        .mockImplementationOnce(async (...args) => {
+          await original(...args);
+          expireLease();
+        });
+    },
+  },
+];
+
+/** 後片付けが終わった: 証拠も登録の予約も無く、H+1 を保存した記録が current で、N が active。 */
+async function expectSettled(world: Incident, storage: Connection, key: string) {
+  expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeUndefined();
+  expect(
+    await storageModule.loadRecipientReservation(storage, world.server.publicOrigin),
+  ).toBeNull();
+  const again = await newBrowser(world.server, storage, world.server.forward, false);
+  try {
+    const identity = await loadPairingIdentity(storage, world.server.publicOrigin, key);
+    if (!identity) throw new Error("no identity");
+    const log = openPermissionLog({
+      wasm: await kitWasm(),
+      api: v2(world.server, again.key),
+      db: storage,
+      key: again.key,
+      accountId: identity.accountId,
+      anchor: identity.anchor,
+      signerKey: identity.signer.groupKey,
+    });
+    expect((await log.catchUp()).result).toBe("current");
+    expect(
+      (await devices(v2(world.server, again.key))).devices.find((d) => d.device_key === key)?.state,
+    ).toBe("active");
+  } finally {
+    again.key.free();
+    await again.opened.release();
+    again.opened.free();
+  }
+}
+
+/** 公開は確定し、応答だけが 503。結果が不明なまま保った N と、POST の回数を返す。 */
+async function heldAfterLostReply(world: Incident, storage: Connection) {
+  let posts = 0;
+  const fetcher: typeof fetch = async (input, init) => {
+    const response = await world.server.forward(input, init);
+    if (init?.method === "POST" && requestUrl(input).endsWith("/v1/sync/epochs") && ++posts === 1)
+      return Response.json({ error: { code: "unavailable" } }, { status: 503 });
+    return response;
+  };
+  const ready = await readyBrowser(world, fetcher, storage);
+  const error = await ready.n.opened.publishRepair(ready.capsule).catch((cause: unknown) => cause);
+  if (!(error instanceof RepairUnconfirmed))
+    throw new TypeError("expected an unconfirmed publication");
+  return { ...ready, error, posts: () => posts };
+}
+
+/** 開き直したブラウザ（新しいリース）で resumeRepair を行う。 */
+async function reopenAndResume(world: Incident, storage: Connection, published?: RepairPublished) {
+  const again = await newBrowser(world.server, storage, world.server.forward, false);
+  try {
+    return await again.opened.resumeRepair(published).catch((cause: unknown) => cause);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    again.key.free();
+    await again.opened.release();
+    again.opened.free();
+  }
+}
+
+for (const boundary of boundaries) {
+  test.skipIf(!available)(
+    `fix 1 high: a lease ending ${boundary.label} during the resend leaves a reopenable state`,
+    async () => {
+      const world = await incident();
+      const storage = db(world);
+      try {
+        const { kit, n, error, posts } = await heldAfterLostReply(world, storage);
+        const key = n.key.publicKey;
+        try {
+          boundary.spy();
+          const resent = await error.retry().catch((cause: unknown) => cause);
+          vi.useRealTimers();
+          vi.restoreAllMocks();
+          if (boundary.settled) expect(resent).toHaveProperty("seq");
+          else expect(resent).toMatchObject({ name: "AbortError" });
+          expect(posts()).toBe(2);
+        } finally {
+          vi.useRealTimers();
+          vi.restoreAllMocks();
+          error.release();
+          n.key.free();
+          await n.opened.release();
+          n.opened.free();
+          kit.free();
+        }
+        // 途中で止まった場合も、証拠が残り、開き直しで片付けを終える。
+        if (!boundary.settled)
+          expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeDefined();
+        expect(await reopenAndResume(world, storage)).toBe(boundary.settled ? "none" : "saved");
+        expect(posts()).toBe(2);
+        await expectSettled(world, storage, key);
+      } finally {
+        await world.close();
+      }
+    },
+    60_000,
+  );
+
+  test.skipIf(!available)(
+    `fix 1 high: a lease ending ${boundary.label} while reopening is finished by the next reopening`,
+    async () => {
+      const world = await incident();
+      const storage = db(world);
+      try {
+        const { kit, n, error } = await heldAfterLostReply(world, storage);
+        const key = n.key.publicKey;
+        error.release();
+        n.key.free();
+        await n.opened.release();
+        n.opened.free();
+        kit.free();
+        boundary.spy();
+        const first = await reopenAndResume(world, storage);
+        if (boundary.settled) expect(first).toBe("saved");
+        else {
+          expect(first).toMatchObject({ name: "AbortError" });
+          expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeDefined();
+          expect(await reopenAndResume(world, storage)).toBe("saved");
+        }
+        await expectSettled(world, storage, key);
+      } finally {
+        await world.close();
+      }
+    },
+    60_000,
+  );
+}
+
+// 直し 2（t387-2 の中）: 証拠の削除の取引が確定した直後（書き手の最後の検査の前）に期限が来ると、再送は AbortError
+// でも、H+1 の保存・登録の完了・証拠の削除は終わっている。同じページが保った公開の回と候補を渡した開き直しは、
+// 検証済みの記録の H+1 から完了を確かめる。回と候補が無い（または合わない）開き直しは何も断定しない（L73）。
+test.skipIf(!available)(
+  "fix 2: a deadline right after the evidence deletion commits is confirmed from the saved H+1 of the same round and candidate",
+  async () => {
+    const world = await incident();
+    const storage = db(world);
+    try {
+      const { kit, n, error, posts } = await heldAfterLostReply(world, storage);
+      const key = n.key.publicKey;
+      const stored = await loadRepairEvidence(storage, world.server.publicOrigin, key);
+      if (stored === undefined) throw new TypeError("expected the stored round evidence");
+      const published: RepairPublished = { round: stored.round, candidate: stored.candidate };
+      const native = await rawDb(storage);
+      const original = evidenceStore.removeRepairEvidence;
+      const open = native.transaction.bind(native);
+      try {
+        vi.spyOn(evidenceStore, "removeRepairEvidence").mockImplementationOnce(async (...args) => {
+          const transaction = vi
+            .spyOn(native, "transaction")
+            .mockImplementationOnce((...txArgs) => {
+              const committed = open(...txArgs);
+              committed.addEventListener("complete", expireLease, { once: true });
+              return committed;
+            });
+          try {
+            await original(...args);
+          } finally {
+            transaction.mockRestore();
+          }
+        });
+        await expect(error.retry()).rejects.toMatchObject({ name: "AbortError" });
+        expect(n.opened.signal.aborted).toBe(true);
+      } finally {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        error.release();
+        n.key.free();
+        await n.opened.release();
+        n.opened.free();
+        kit.free();
+      }
+      expect(await loadRepairEvidence(storage, world.server.publicOrigin, key)).toBeUndefined();
+      // 回と候補を持たない開き直し、別の候補の開き直しは、完了を断定しない。
+      expect(await reopenAndResume(world, storage)).toBe("none");
+      expect(await reopenAndResume(world, storage, { ...published, candidate: opId() })).toBe(
+        "none",
+      );
+      // 同じ回・同じ候補の H+1 を検証済みの記録で確かめて完了する。
+      expect(await reopenAndResume(world, storage, published)).toBe("saved");
+      expect(posts()).toBe(2);
+      await expectSettled(world, storage, key);
+      // 画面に渡すのは、保った公開が持つ同じ回と候補。
+      expect(error.published).toEqual(published);
     } finally {
       await world.close();
     }

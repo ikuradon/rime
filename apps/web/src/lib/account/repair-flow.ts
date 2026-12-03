@@ -10,6 +10,32 @@ import type { RecoveryRecipient } from "./recovery-kit.ts";
 
 export type RepairStep = "offering" | "saving" | "transferring" | "publishing";
 
+/**
+ * N の登録のリースの寿命（L129）。公開を始めるまでは `peer`（キットの窓との通信）に従って止まり、`step` が公開に
+ * 進んだ後と `hold` の後は従わない。公開の結果が不明なら、外側が通信を閉じた後も、保ったブラウザで同じ公開の
+ * 要求を再送できる（docs/i6-log-repair.md:663,724）。保ったブラウザは、ページを離れるか再送を終えたときに閉じる。
+ */
+export function repairLifetime(peer: AbortSignal) {
+  const exchange = new AbortController();
+  const follow = () => {
+    exchange.abort(peer.reason);
+  };
+  if (peer.aborted) follow();
+  else peer.addEventListener("abort", follow, { once: true });
+  const detach = () => {
+    peer.removeEventListener("abort", follow);
+  };
+  return {
+    signal: exchange.signal,
+    /** 公開の結果が不明なブラウザを保つ（通信を閉じてもリースを止めない）。 */
+    hold: detach,
+    step(step: RepairStep): RepairStep {
+      if (step === "publishing") detach();
+      return step;
+    },
+  };
+}
+
 /** 期限の到来で公開が衝突したときに、同じ回で候補を作り直す回数の上限。 */
 const MAX_REBUILDS = 3;
 /** 期限の到来で N の保存の確定が衝突したときに、同じ回で再共有し直す回数の上限。 */

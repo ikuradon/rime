@@ -5,8 +5,8 @@ import type { SyncHead } from "@rime/api-types";
 import type { RepairCapsule } from "../sync/repair-capsule.ts";
 import {
   publishRepair,
-  RepairUnconfirmed,
   resumeRepair,
+  type RepairPublished,
   type RepairResume,
 } from "../sync/repair-publish.ts";
 import { ApiClient, ApiFailure, jobProtocol } from "../api/index.ts";
@@ -199,32 +199,30 @@ export class RecoveryBrowser {
     return completeRegistrationCancellation(writer, before, [...ids]);
   }
 
-  /** F9 の N の公開。範囲と grant を自分で検証してから公開し、新しい世代を保存してから登録を終える。 */
+  /**
+   * F9 の N の公開。範囲と grant を自分で検証してから公開し、新しい世代を保存して登録を終えてから回の証拠を消す
+   * （登録の完了は証拠を消す前。途中で止まっても `resumeRepair` が同じ順で終える）。結果が不明なら、同じ公開の
+   * 再送（`RepairUnconfirmed.retry`）も同じ順で行う。
+   */
   async publishRepair(capsule: RepairCapsule): Promise<SyncHead> {
     const { log, kitKey } = await this.log();
-    const complete = async (head: SyncHead) => {
-      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
-      return head;
-    };
-    try {
-      return await complete(await publishRepair({ ...log, wasm: this.wasm }, kitKey, capsule));
-    } catch (error) {
-      // 同じ公開の再送で確かめた後も、登録の完了はこのブラウザで行う。
-      if (error instanceof RepairUnconfirmed)
-        throw new RepairUnconfirmed(async () => complete(await error.retry()), error.release);
-      throw error;
-    }
+    return publishRepair({ ...log, wasm: this.wasm }, kitKey, capsule, () => this.settleRepair());
   }
 
-  /** 公開の後・保存の前に失われた F9 を、保存した回の証拠から再開する（無ければ `none`）。 */
-  async resumeRepair(): Promise<RepairResume> {
+  /**
+   * 公開の後・後片付けの前に失われた F9 を、保存した回の証拠から再開する（無ければ `none`）。`published`
+   * （同じページが保った公開の回と候補）があれば、証拠が消えた後でも、検証済みの記録の H+1 から完了を確かめる。
+   */
+  async resumeRepair(published?: RepairPublished): Promise<RepairResume> {
     const identity = await loadPairingIdentity(this.db, this.api.origin, this.key.publicKey);
     if (!identity) return "none";
     const { log, kitKey } = await this.log();
-    const result = await resumeRepair({ ...log, wasm: this.wasm }, kitKey);
-    if (result === "saved")
-      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
-    return result;
+    return resumeRepair({ ...log, wasm: this.wasm }, kitKey, () => this.settleRepair(), published);
+  }
+
+  /** H+1 の保存の後の登録の完了。予約が既に無ければ何もしない（やり直してよい）。 */
+  private settleRepair(): Promise<void> {
+    return completeRegistration(this.db, this.api.origin, this.key.publicKey);
   }
 
   completeIfRevoked(): Promise<boolean> {
@@ -301,6 +299,11 @@ export class RecoveryBrowser {
       );
       await removeRecoveryState(db, slot);
     }
+  }
+
+  /** 登録のリースの signal。期限・ページの終わり・`release` で止まる（止まった後は、このブラウザで送れない）。 */
+  get signal(): AbortSignal {
+    return this.lease.signal;
   }
 
   release(): Promise<void> {
