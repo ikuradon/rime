@@ -109,11 +109,11 @@ export async function startServer(protocol) {
   try {
     const web = join(directory, "web");
     const kitRoot = join(directory, "kit");
-    const serveBuilds = (mode) =>
-      Promise.all([
-        pointBuild(process.env["RIME_WEB_BUILD_DIR"], web, mode),
-        pointBuild(process.env["RIME_KIT_BUILD_DIR"], kitRoot, mode),
-      ]);
+    const serveBuilds = (
+      mode,
+      webBuild = process.env["RIME_WEB_BUILD_DIR"],
+      kitBuild = process.env["RIME_KIT_BUILD_DIR"],
+    ) => Promise.all([pointBuild(webBuild, web, mode), pointBuild(kitBuild, kitRoot, mode)]);
     await serveBuilds(protocol);
     const tls = process.env["RIME_C3_TLS"];
     const [cert, tlsKey] = await Promise.all([

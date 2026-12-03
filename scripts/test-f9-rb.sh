@@ -38,26 +38,46 @@ else
   if ((result != 1)); then exit "$result"; fi
 fi
 
-# Use an R-c1-era release with the same store schema and the previous rules catalog.
 # Keep the archived sources and build outputs inside this worktree's target directory.
+build_release() {
+  local revision="$1" source="$2" build="$3" kit="$4" web="${5:-}"
+  if [[ ! -f "$source/Cargo.toml" ]]; then
+    mkdir -p "$source"
+    git archive "$revision" | tar -x -C "$source"
+  fi
+  CARGO_TARGET_DIR="$build" cargo build --manifest-path "$source/Cargo.toml" -p rime-server --locked
+  (
+    cd "$source"
+    pnpm install --frozen-lockfile
+    CARGO_TARGET_DIR="$build" wasm-pack build crates/rime-wasm --target web --release --locked
+    RIME_KIT_BUILD_DIR="$kit" pnpm --filter @rime/kit exec vp build
+    if [[ -n "$web" ]]; then
+      RIME_WEB_BUILD_DIR="$web" pnpm --filter @rime/web exec vp build
+    fi
+  )
+}
+
+# Use an R-c1-era release with the same store schema and the previous rules catalog.
 printf '%s\n' '{"stage":"build previous release"}' >>"$RIME_F9_DIAGNOSTICS/stages.jsonl"
 previous_revision=c6771dd2accf3c052be5219e2c6b7058dcce69b9
 previous_source="$PWD/target/f9-rb/previous-source"
 previous_target="$PWD/target/f9-rb/previous-build"
-if [[ ! -f "$previous_source/Cargo.toml" ]]; then
-  mkdir -p "$previous_source"
-  git archive "$previous_revision" | tar -x -C "$previous_source"
-fi
-CARGO_TARGET_DIR="$previous_target" cargo build --manifest-path "$previous_source/Cargo.toml" -p rime-server --locked
 export RIME_F9_PREVIOUS_KIT="$PWD/target/f9-rb/previous-kit"
-(
-  cd "$previous_source"
-  pnpm install --frozen-lockfile
-  CARGO_TARGET_DIR="$previous_target" wasm-pack build crates/rime-wasm --target web --release --locked
-  RIME_KIT_BUILD_DIR="$RIME_F9_PREVIOUS_KIT" pnpm --filter @rime/kit exec vp build
-)
+build_release "$previous_revision" "$previous_source" "$previous_target" "$RIME_F9_PREVIOUS_KIT"
 export RIME_F9_PREVIOUS_SERVER="$previous_target/debug/rime-server"
 export RIME_F9_PREVIOUS_WASM="$previous_source/crates/rime-wasm/pkg"
+
+# The release immediately before PR 4 already supports the deadline inquiry and holds.
+printf '%s\n' '{"stage":"build pre-default release"}' >>"$RIME_F9_DIAGNOSTICS/stages.jsonl"
+pre_default_revision=4380f6d50b2367c7bb493e782369817a85936abb
+pre_default_source="$PWD/target/f9-rb/pre-default-source"
+pre_default_target="$PWD/target/f9-rb/pre-default-build"
+export RIME_F9_PRE_DEFAULT_SERVER="$pre_default_target/debug/rime-server"
+export RIME_F9_PRE_DEFAULT_KIT="$PWD/target/f9-rb/pre-default-kit"
+export RIME_F9_PRE_DEFAULT_WEB="$PWD/target/f9-rb/pre-default-web"
+export RIME_F9_PRE_DEFAULT_WASM="$pre_default_source/crates/rime-wasm/pkg"
+build_release "$pre_default_revision" "$pre_default_source" "$pre_default_target" \
+  "$RIME_F9_PRE_DEFAULT_KIT" "$RIME_F9_PRE_DEFAULT_WEB"
 
 RIME_C3_TLS="$(mktemp -d "$PWD/target/f9-rb/tls.XXXXXX")"
 export RIME_C3_TLS
