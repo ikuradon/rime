@@ -716,6 +716,8 @@ test.each([
     await settle();
     expect(screen.getByText(REPAIR_ROUND_UNCONFIRMED)).toBeTruthy();
     expect(screen.queryByText(refusal)).toBeNull();
+    expect(screen.queryByRole("button", { name: TAKEOVER })).toBeNull();
+    expect(screen.getByRole("button", { name: RECHECK })).toBeTruthy();
     expect(kit.cancel).not.toHaveBeenCalled();
     expect(kit.takeover).not.toHaveBeenCalled();
   },
