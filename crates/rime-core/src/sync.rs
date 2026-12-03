@@ -2006,7 +2006,7 @@ fn check_public(
   header: &SyncRecordHeader,
   info: &CheckpointInfo,
   parts: &[EpochPart],
-  previous: &Authority,
+  previous: Option<&Authority>,
   base: BaseRule<'_>,
   (recipients, fetched_root): (&[PublicKey], &[u8; 32]),
 ) -> Result<PublicCheckpoint> {
@@ -2063,7 +2063,7 @@ fn check_public(
     info.epoch,
     &info.base,
     author,
-    Some(previous),
+    previous,
     &next,
     recipients,
     grant.as_ref(),
@@ -2189,7 +2189,7 @@ fn open_with(
     header,
     info,
     parts,
-    previous,
+    Some(previous),
     base,
     (&recipients, &fetched_root),
   )?;
@@ -2452,7 +2452,7 @@ impl TrustAnchor {
       header,
       info,
       parts,
-      &self.authority,
+      Some(&self.authority),
       BaseRule::Exactly(&self.head),
       (&recipients, &fetched_root),
     )?;
@@ -2501,7 +2501,7 @@ impl TrustAnchor {
       header,
       info,
       parts,
-      &self.authority,
+      Some(&self.authority),
       BaseRule::Exactly(head),
       (&recipients, &fetched_root),
     )?;

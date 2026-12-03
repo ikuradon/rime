@@ -41,7 +41,7 @@ test("only the reviewed handle methods cross the JS boundary", () => {
     SealedCheckpoint: ["anchor", "parts", "publish", "takeKeys", "wraps"],
     SignerConversationKey: ["purpose", "responseBinding"],
     SigningRound: ["aggregateEvent", "commit", "commitment", "signEvent"],
-    TrustAnchor: ["extend", "first", "follow", "followRepaired", "fromBytes", "head", "open", "openRepaired", "repairBoundary", "toBytes"],
+    TrustAnchor: ["extend", "first", "follow", "followRepaired", "fromBytes", "head", "open", "openRepaired", "repairAtHead", "repairBoundary", "toBytes"],
     UserConversationKey: ["purpose"],
     VerifiedRepairRange: ["authors", "checkGrant", "descendants", "failed", "follow", "head", "open", "previous", "rules"],
   };
@@ -128,6 +128,7 @@ test("the published-repair WASM methods reread current and historical signed vec
   assert.match(declarations, /followRepaired\(observation: RepairObservation, entries: RepairEntry\[\], checkpoint: Checkpoint\): TrustAnchor;/u);
   assert.match(declarations, /openRepaired\(own: DeviceKey, observation: RepairObservation, entries: RepairEntry\[\], checkpoint: Checkpoint\): OpenedCheckpoint;/u);
   assert.match(declarations, /repairBoundary\(checkpoint: Checkpoint\): PublishedRepairBoundary;/u);
+  assert.match(declarations, /repairAtHead\(checkpoint: Checkpoint\): SyncHead \| undefined;/u);
   const { initSync, DeviceKey, TrustAnchor, checkRepairRange, currentSyncRules } =
     await import("../pkg/rime_wasm.js");
   initSync({ module: readFileSync(new URL("../pkg/rime_wasm_bg.wasm", import.meta.url)) });
@@ -161,6 +162,12 @@ test("the published-repair WASM methods reread current and historical signed vec
         head: boundary.head,
       });
       assert.throws(() => previous.repairBoundary(checkpoint));
+      // L149: the anchor at H+1 reads its own checkpoint as a repair; nothing else does.
+      assert.deepEqual(followed.repairAtHead(checkpoint), followed.head);
+      assert.throws(() => end.repairAtHead(checkpoint), /not at this anchor's head/u);
+      assert.throws(
+        () => followed.repairAtHead({ ...checkpoint, parts: checkpoint.parts.slice(1) }),
+      );
       assert.throws(() => end.open(target, checkpoint), /verified repair evidence/u);
       assert.throws(() => previous.followRepaired(boundary.failed, entries, checkpoint));
       assert.throws(
