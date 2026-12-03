@@ -16,7 +16,7 @@ import type {
   PermissionSnapshot,
 } from "../sync/index.ts";
 import { cancelMarkedApproval, continueApproval } from "./client-approval.ts";
-import { approvalFailureText, REPAIRED } from "./client-approval-text.ts";
+import { approvalFailureText, REPAIRED, REPAIRED_KEPT } from "./client-approval-text.ts";
 import { loadPending, readCopy, writeCopy, type PendingApproval } from "./client-pending.ts";
 import { ApprovalRepaired, ApprovalStopped, boundToRepair } from "./client-reapproval.ts";
 import {
@@ -217,6 +217,14 @@ function progress(log: FakeLog, starts: number[], from = 0) {
   return { starts: starts.length, written: log.written.slice(from).map(({ kind }) => kind) };
 }
 
+/** 止めた段階の文（`repairedText`）。 */
+const REPAIRED_STAGE_TEXT = {
+  provisional: "承認の記録の送り直しから先を送らずに止めました",
+  http: "開始の要求から先を送らずに止めました",
+  confirm: "確定の記録から先を送らずに止めました",
+  cancel: "取り消しの記録から先を送らずに止めました",
+} as const;
+
 const unbound: [string, (latest: SyncHead | undefined) => Partial<PendingApproval>][] = [
   ["復旧の後の ID の無い写し", () => ({})],
   ["旧い復旧の ID の写し", () => ({ repair: OLD })],
@@ -332,7 +340,12 @@ test.each(["provisional", "http", "confirm", "cancel"] as const)(
       // 照合しても、写しを書き戻さない。
       expect(await reapprovalOutcome(settings, op)).toBe("repaired");
       expect(loadPending(settings)).toEqual([]);
-      expect(approvalFailureText(failures[0], false)).toBe(REPAIRED);
+      // 止めた段階と、写しを消せたことだけを言う。
+      expect(failures[0]).toMatchObject({ stage, removed: true });
+      const text = approvalFailureText(failures[0], false);
+      expect(text).toContain(REPAIRED_STAGE_TEXT[stage]);
+      expect(text).toContain("記録は片付けました");
+      expect(text).not.toContain("確かめられていません");
     }
   },
 );
@@ -357,6 +370,20 @@ test.each([
     expect(loadPending(settings)).toEqual([]);
   },
 );
+
+test("an unbound confirm copy of another device held only in memory is not rewritten to the cancel stage", async () => {
+  const log = new FakeLog(LATEST);
+  const { api, starts } = fakeApi();
+  const settings = settingsWith(log, api);
+  const op = await copyOf(log, { stage: "confirm", deviceKey: "ee".repeat(32) });
+  const mark = log.written.length;
+  // 保存には無い（メモリの写しだけ）。
+  const writes = vi.spyOn(localStorage, "setItem");
+  await expect(continueApproval(settings, op)).rejects.toBeInstanceOf(ApprovalRepaired);
+  expect(writes.mock.calls.map(([, value]) => stageOf(value))).not.toContain("cancel");
+  expect(readCopy(settings, op.operationId)).toBeUndefined();
+  expect(progress(log, starts, mark)).toEqual({ starts: 0, written: [] });
+});
 
 test("a device with no repair crossed does not advance a copy bound to some repair", async () => {
   const log = new FakeLog();
@@ -459,9 +486,47 @@ test("a repair crossed after the start and before the confirmation writes no con
   const op = await copyOf(log);
   writeCopy(settings, op);
   const mark = log.written.length;
-  await expect(continueApproval(settings, op)).rejects.toBeInstanceOf(ApprovalRepaired);
+  const failure = await continueApproval(settings, op).then(
+    () => null,
+    (cause: unknown) => cause,
+  );
+  expect(failure).toBeInstanceOf(ApprovalRepaired);
   expect(progress(log, starts, mark)).toEqual({ starts: 1, written: [] });
   expect(loadPending(settings)).toEqual([]);
+  // 開始の要求は一度送った。言うのは、確定から先を止めたことと、写しを消せたことだけ。
+  expect(failure).toMatchObject({ stage: "confirm", removed: true });
+  const text = approvalFailureText(failure, false);
+  expect(text).toContain(REPAIRED_STAGE_TEXT.confirm);
+  expect(text).not.toContain("開始の要求");
+});
+
+test("when the unbound copy cannot be removed, the outcome does not claim it was cleaned up", async () => {
+  const log = new FakeLog(LATEST);
+  const pending = memoryStorage();
+  const { api, starts } = fakeApi();
+  const settings = { ...settingsWith(log, api), pending };
+  const op = await copyOf(log);
+  writeCopy(settings, op);
+  const mark = log.written.length;
+  pending.fail("remove", true);
+  const failure = await continueApproval(settings, op).then(
+    () => null,
+    (cause: unknown) => cause,
+  );
+  expect(failure).toMatchObject({ stage: "http", removed: false });
+  expect(progress(log, starts, mark)).toEqual({ starts: 0, written: [] });
+  const text = approvalFailureText(failure, false);
+  expect(text).toContain("確かめられていません");
+  expect(text).not.toContain("片付けました");
+  expect(await reapprovalOutcome(settings, op, failure)).toBe("repaired_kept");
+  // 照合し直しても、消せなければ同じ。消せたら repaired。
+  expect(await reapprovalOutcome(settings, op)).toBe("repaired_kept");
+  expect(readCopy(settings, op.operationId)).toBeDefined();
+  pending.fail("remove", false);
+  expect(await reapprovalOutcome(settings, op)).toBe("repaired");
+  expect(readCopy(settings, op.operationId)).toBeUndefined();
+  expect(REPAIRED).toContain("片付けました");
+  expect(REPAIRED_KEPT).toContain("確かめられていません");
 });
 
 test("a repair crossed before the cancellation writes no cancellation and claims no stop", async () => {
@@ -552,6 +617,18 @@ test("L113 other tab: a page holding the http copy in memory does not start agai
   expect(starts()).toBe(1);
   expect(log.written.filter(({ kind }) => kind === "confirm_session")).toHaveLength(1);
   expect(loadPending(a)).toEqual([]);
+});
+
+test("L113 other tab: a page holding a bound confirm copy in memory follows the cancel stage another page saved", async () => {
+  const log = new FakeLog(LATEST);
+  const { a, b, starts } = twoDocuments(log);
+  const op = await copyOf(log, { stage: "confirm", repair: LATEST });
+  // 別のページ（b）が同じ操作を cancel の段階にして保存した。a のメモリの写しは confirm のまま。
+  writeCopy(b, { ...op, stage: "cancel", cancelReason: "changed" });
+  const mark = log.written.length;
+  await expect(continueApproval(a, op)).rejects.toBeInstanceOf(ApprovalStopped);
+  expect(progress(log, [], mark).written).toEqual(["cancel_session"]);
+  expect(starts()).toBe(0);
 });
 
 test("L113 reload: after a start whose confirmation was lost, a reloaded page confirms without a second start", async () => {

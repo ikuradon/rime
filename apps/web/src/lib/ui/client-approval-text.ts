@@ -1,4 +1,4 @@
-import type { CancelReason } from "./client-pending.ts";
+import type { ApprovalStage, CancelReason } from "./client-pending.ts";
 import { RevokeUnsettled } from "./client-permissions.ts";
 import {
   ApprovalBasisStale,
@@ -44,12 +44,40 @@ const UNSETTLED = "取り消しが確定したか、まだ確認できていま�
 export const NOT_RECORDED = "承認し直しの記録は書かれていません。";
 
 /**
- * 写しが、この端末が確かめた最新のアカウントの復旧に束縛されていない（復旧の前に準備した操作など。L73、
- * docs/i6-log-repair.md の「権限と一回性」）。確かめた事実（続きを送らず・書かずに片付けた）だけを言い、
- * 今の許可は一覧で確かめて、操作をやり直す道を示す。
+ * 写しが、この端末が確かめた最新のアカウントの復旧に束縛されていない（L73、docs/i6-log-repair.md の「権限と一回性」）。
+ * 確かめた事実だけを言う: 続きを止めた（止めた段階の送信・追記はしていない）ことと、この端末の写しを消せたか。
+ * この操作の結果（止まった・付与した）や、止める前に送った分の結果は言わない。今の許可は一覧で確かめ、やり直す道を示す。
  */
-export const REPAIRED =
-  "この操作は、アカウントの復旧の前に準備したか、この端末で確かめた最新の復旧と結び付いていないため、続けずに片付けました（続きの送信や記録はしていません）。今の許可を一覧で確かめ、必要なら、もう一度承認してください。";
+const REPAIRED_HEAD =
+  "この操作は、この端末で確かめた最新のアカウントの復旧と結び付いていないため、";
+const REPAIRED_TAIL = "今の許可を一覧で確かめ、必要なら、もう一度承認してください。";
+const REPAIRED_REMOVED = "この端末の操作の記録は片付けました。";
+const REPAIRED_KEPT_NOTE = "この端末の操作の記録を片付けられたかは、確かめられていません。";
+
+/** 写しを消せた（repaired）。 */
+export const REPAIRED = `${REPAIRED_HEAD}続きを止めました。${REPAIRED_REMOVED}${REPAIRED_TAIL}`;
+
+/** 続きは止めたが、写しを消せたと確かめられなかった（repaired_kept）。 */
+export const REPAIRED_KEPT = `${REPAIRED_HEAD}続きを止めました。${REPAIRED_KEPT_NOTE}${REPAIRED_TAIL}`;
+
+/** 止めた段階（その段階の送信・追記はしていない）。 */
+const REPAIRED_STAGE: Record<ApprovalStage, string> = {
+  provisional: "承認の記録の送り直し",
+  http: "開始の要求",
+  confirm: "確定の記録",
+  cancel: "取り消しの記録",
+};
+
+/** 続きを止めた段階と、写しを消せたかを言う（段階が分からなければ段階を言わない）。 */
+export function repairedText(cause: ApprovalRepaired): string {
+  const stopped =
+    cause.stage === undefined
+      ? "続きを止めました。"
+      : `${REPAIRED_STAGE[cause.stage]}から先を送らずに止めました。`;
+  const removal =
+    cause.removed === true ? REPAIRED_REMOVED : cause.removed === false ? REPAIRED_KEPT_NOTE : "";
+  return `${REPAIRED_HEAD}${stopped}${removal}${REPAIRED_TAIL}`;
+}
 
 /** 2 段の縮小の 1 段目（restrict revoke）の追記の結果が分からない（L-c）。 */
 export const REVOKE_UNKNOWN =
@@ -134,7 +162,7 @@ export function approvalFailureText(cause: unknown, legacy: boolean): string | u
   if (cause instanceof RevokeUnsettled)
     return cause.recorded === false ? REVOKE_NOT_RECORDED : REVOKE_UNKNOWN;
   if (cause instanceof ApprovalNewer) return NEWER_COPY;
-  if (cause instanceof ApprovalRepaired) return REPAIRED;
+  if (cause instanceof ApprovalRepaired) return repairedText(cause);
   if (cause instanceof ApprovalBasisStale) return BASIS_STALE;
   if (cause instanceof ApprovalUnverified)
     return "前の版のページで始めた承認を、この端末の記録で確かめられませんでした。まだ確定していません。";

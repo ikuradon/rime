@@ -599,10 +599,8 @@ async function advance(
     return row;
   } catch (error) {
     // 最新の復旧に束縛されていない写しは、送らず・書かずに片付ける（どの段階でも）。
-    if (error instanceof ApprovalRepaired) {
-      removeCopy(settings, op.operationId);
-      throw error;
-    }
+    if (error instanceof ApprovalRepaired)
+      throw new ApprovalRepaired(op.operationId, op.stage, removeCopy(settings, op.operationId));
     if (!(error instanceof Resolved)) throw error;
     removeCopy(settings, op.operationId);
     if (error.outcome === "confirmed") return row;

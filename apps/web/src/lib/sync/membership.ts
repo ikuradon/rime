@@ -6,7 +6,7 @@ import { firstLocalLog, readLatest, sameHead, type Reader } from "./read.ts";
 import { memberRoles, rotate } from "./rotate.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
-import { anchorEpoch, restore, scope } from "./recovery.ts";
+import { anchorEpoch, repairOfAnchor, restore, scope } from "./recovery.ts";
 import { invariant, u64 } from "./wire.ts";
 
 // The roster has no member_version. Recheck even if the visible roster has
@@ -55,6 +55,10 @@ export async function publishMembership(
     await anchorEpoch(options, row);
     row.state = restore(capsule, options);
     grant = capsule.grant;
+    // 4.7 の受け手: キットが越えた復旧の H+1（受け取ったアンカー）を、この端末の最新の復旧の ID にする。
+    const repair = repairOfAnchor(options, capsule);
+    invariant(repair !== null);
+    if (repair !== undefined && row.repair === undefined) row.repair = repair;
   }
   invariant(row.state !== undefined);
   writableCheckpointVersion(options.api.protocol, row);
