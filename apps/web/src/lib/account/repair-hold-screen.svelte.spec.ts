@@ -11,6 +11,8 @@ import { tick } from "svelte";
 import { afterEach, expect, test, vi } from "vite-plus/test";
 import type { DeviceList, LogRepairRound } from "@rime/api-types";
 import { ApiFailure } from "../api/index.ts";
+import { RepairRoundAbsent } from "../sync/repair-control.ts";
+import { RepairUnavailable } from "../sync/repair-diagnosis.ts";
 import {
   REPAIR_CANCEL_REFUSED,
   REPAIR_CANCEL_UNKNOWN,
@@ -21,7 +23,9 @@ import {
   REPAIR_OVERDUE,
   REPAIR_OVERDUE_MS,
   REPAIR_REVOKED,
+  REPAIR_ROUND_UNCONFIRMED,
   REPAIR_STOPPED,
+  REPAIR_UNUSABLE,
   repairInProgress,
   repairOccupied,
 } from "../ui/repair-text.ts";
@@ -257,7 +261,8 @@ test("(3) a normal round that ended at its deadline is not shown as unconfirmed"
       Promise.resolve(
         other({ round: normal, targetCount: 2, outside: true, held: false, mine: false }),
       ),
-    discover: () => Promise.reject(new ApiFailure("conflict")),
+    // 照会にサーバが読める `available` で答えた（回が無い）。
+    discover: () => Promise.reject(new RepairRoundAbsent()),
   });
   render(Repair, { kit: typed });
   await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
@@ -267,7 +272,125 @@ test("(3) a normal round that ended at its deadline is not shown as unconfirmed"
   vi.advanceTimersByTime(1000);
   await settle();
   expect(screen.getByText(REPAIR_ENDED)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "このキットで復旧を始める" })).toBeTruthy();
   expect(screen.queryByText(repairInProgress(2))).toBeNull();
+  expect(screen.queryByText(REPAIR_ROUND_UNCONFIRMED)).toBeNull();
+  expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
+  expect(kit.cancel).not.toHaveBeenCalled();
+});
+
+/** 期限の照会が終了も今の回も確かめられなかった画面（L148）。終了・新規開始・中止・交代を出さず、確かめ直しだけ。 */
+function expectRecheckOnly(count: number) {
+  expect(screen.getByText(REPAIR_ROUND_UNCONFIRMED)).toBeTruthy();
+  // 期限の到来はサーバの時刻で確かめていないことがあるので言わない（t399 P3）。
+  expect(REPAIR_ROUND_UNCONFIRMED.startsWith("この回の状態を、まだ確認できていません。")).toBe(
+    true,
+  );
+  expect(REPAIR_ROUND_UNCONFIRMED).not.toContain("期限");
+  expect(screen.getByRole("button", { name: "今の回を確かめる" })).toBeTruthy();
+  expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
+  expect(screen.queryByText(REPAIR_STOPPED)).toBeNull();
+  expect(screen.queryByText(repairOccupied(count))).toBeNull();
+  expect(screen.queryByRole("button", { name: "このキットで復旧を始める" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: "この回を中止して、このキットで復旧を始める" }),
+  ).toBeNull();
+}
+
+test.each([
+  ["HTTP 409 (rules or head mismatch)", () => new ApiFailure("conflict", 409)],
+  ["a reply that does not answer the inquiry", () => new ApiFailure("conflict")],
+  ["an unreadable reply", () => new ApiFailure("invalid_response", 200)],
+  ["a lost connection", () => new ApiFailure("network")],
+  ["503", () => new ApiFailure("unavailable", 503)],
+])(
+  "(L148) a deadline inquiry that fails with %s does not say the round ended and stays recheckable",
+  async (_, failure) => {
+    vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+    const normal = roundUntil(NOW + 1800);
+    let answer: () => Promise<RepairFound> = () => Promise.reject(failure());
+    const { kit, clock, typed } = fakeKit({
+      begin: () =>
+        Promise.resolve(
+          other({ round: normal, targetCount: 2, outside: true, held: false, mine: false }),
+        ),
+      discover: () => answer(),
+    });
+    render(Repair, { kit: typed });
+    await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+    await settle();
+    expect(screen.getByText(repairOccupied(2))).toBeTruthy();
+    clock.now = normal.expires_at;
+    vi.advanceTimersByTime(1000);
+    await settle();
+    expectRecheckOnly(2);
+    // 確かめ直しは利用者の操作だけで行う（期限の照会を毎秒繰り返さない）。
+    vi.advanceTimersByTime(5000);
+    await settle();
+    expect(kit.discover).toHaveBeenCalledOnce();
+    // もう一度失敗しても同じ段階に留まる。
+    await fireEvent.click(screen.getByRole("button", { name: "今の回を確かめる" }));
+    await settle();
+    expect(kit.discover).toHaveBeenCalledTimes(2);
+    expectRecheckOnly(2);
+    // 同じ回が保留で返れば、保留の表示（保留中の中止）に進む。
+    answer = () => Promise.resolve({ ...heldFound, round: normal });
+    await fireEvent.click(screen.getByRole("button", { name: "今の回を確かめる" }));
+    await settle();
+    expect(screen.getByText(repairInProgress(2))).toBeTruthy();
+    expect(screen.queryByText(REPAIR_ROUND_UNCONFIRMED)).toBeNull();
+    expect(screen.getByRole("button", { name: "この復旧を中止する" })).toBeTruthy();
+    expect(kit.cancel).not.toHaveBeenCalled();
+  },
+);
+
+test("(L148) a recheck after an unconfirmed deadline inquiry ends the round only on `available`", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+  const normal = roundUntil(NOW + 1800);
+  let failure: ApiFailure = new ApiFailure("conflict", 409);
+  const { kit, clock, typed } = fakeKit({
+    begin: () =>
+      Promise.resolve(
+        other({ round: normal, targetCount: 2, outside: true, held: false, mine: false }),
+      ),
+    discover: () => Promise.reject(failure),
+  });
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await settle();
+  clock.now = normal.expires_at;
+  vi.advanceTimersByTime(1000);
+  await settle();
+  expectRecheckOnly(2);
+  failure = new RepairRoundAbsent();
+  await fireEvent.click(screen.getByRole("button", { name: "今の回を確かめる" }));
+  await settle();
+  expect(screen.getByText(REPAIR_ENDED)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "このキットで復旧を始める" })).toBeTruthy();
+  expect(screen.queryByText(REPAIR_ROUND_UNCONFIRMED)).toBeNull();
+  expect(kit.cancel).not.toHaveBeenCalled();
+});
+
+test("(L148) a deadline inquiry that confirms the server's rules differ shows the update guidance, not the end", async () => {
+  vi.useFakeTimers({ toFake: ["setInterval", "performance"] });
+  const normal = roundUntil(NOW + 1800);
+  const { kit, clock, typed } = fakeKit({
+    begin: () =>
+      Promise.resolve(
+        other({ round: normal, targetCount: 2, outside: true, held: false, mine: false }),
+      ),
+    discover: () => Promise.reject(new RepairUnavailable("server_rules")),
+  });
+  render(Repair, { kit: typed });
+  await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
+  await settle();
+  clock.now = normal.expires_at;
+  vi.advanceTimersByTime(1000);
+  await settle();
+  expect(screen.getByText(REPAIR_UNUSABLE)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
+  expect(screen.queryByRole("button", { name: "このキットで復旧を始める" })).toBeNull();
   expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
   expect(kit.cancel).not.toHaveBeenCalled();
 });
@@ -280,7 +403,8 @@ test("(3) without evidence at the deadline the screen falls back to the generic 
       Promise.resolve(
         other({ round: normal, targetCount: 2, outside: true, held: false, mine: false }),
       ),
-    discover: () => Promise.reject(new ApiFailure("unavailable")),
+    // API の応答でない失敗（範囲を開けないなど）。
+    discover: () => Promise.reject(new Error("range")),
   });
   render(Repair, { kit: typed });
   await fireEvent.click(screen.getByRole("button", { name: "復旧を始める" }));
@@ -290,6 +414,7 @@ test("(3) without evidence at the deadline the screen falls back to the generic 
   vi.advanceTimersByTime(1000);
   await settle();
   expect(screen.getByText(REPAIR_STOPPED)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_ENDED)).toBeNull();
 });
 
 test("(1) a kit that only read the count waits 30 minutes, then shows the held round before cancelling it", async () => {
