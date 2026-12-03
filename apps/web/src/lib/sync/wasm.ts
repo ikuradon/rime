@@ -64,6 +64,11 @@ interface TrustAnchor extends Handle {
   ): TrustAnchor;
   /** R-c2 直し 1: このアンカーの次の復旧版の checkpoint を follow と同じく検証し、署名済みの境界を返す（受理は変えない）。 */
   repairBoundary(checkpoint: Checkpoint): PublishedRepairBoundary;
+  /**
+   * L149: このアンカーの位置の checkpoint（ヘッダの hash が自分の head）を検証し、復旧版なら自分の head（H+1）、
+   * 違えば undefined。検証に失敗すれば例外（復旧版とは返さない）。受理は変えない。
+   */
+  repairAtHead(checkpoint: Checkpoint): SyncHead | undefined;
   /** R-c1: 上に加えて、自分の封で H+1 の本文を開く。 */
   openRepaired(
     key: DeviceKey,

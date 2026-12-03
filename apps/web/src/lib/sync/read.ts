@@ -353,7 +353,7 @@ function finishEpoch(row: LocalLog, { info }: Checkpoint): void {
   row.checkpoint = { candidate: info.candidate, head: row.head };
 }
 
-async function fetchCheckpoint(
+export async function fetchCheckpoint(
   api: ApiClient,
   header: Checkpoint["header"],
   info: Checkpoint["info"],

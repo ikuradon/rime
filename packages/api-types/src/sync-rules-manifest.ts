@@ -81,6 +81,17 @@ export const syncRulesManifest = String.raw`{
         "decision": "unchanged",
         "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
       }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "dd80454fb4ae4b66eda87c31ed99b1fbc8aeaf34bfa68e8a3845d038838435ed",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "L149: 4.7 の受け手で、capsule に repair の欄が無いとき、認証済みのアンカーの位置の checkpoint を読むだけの口 TrustAnchor::repair_at_head（core／WASM の repairAtHead）で検証し、復旧版ならその H+1 を最新の復旧の ID として行に残す（Luca の判断で、拒まずに採る）。口は、ヘッダの hash・世代・公開者／recoverer の集合がアンカーと一致し、follow と同じ公開の検証（封・部品の root・署名・grant）を通ったときだけ復旧版かを返し、失敗は例外。core の check_public の前のアンカーの引数を Option にした（既存の呼び手は Some で同じ）。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired は変えない（read.ts は fetchCheckpoint を export しただけ）。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api（現在と過去の診断 ID の vector で repairAtHead を含めて再読）、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
     }
   ]
 }

@@ -54,7 +54,7 @@ export async function publishMembership(
   // 最新の復旧の ID にする。古い state を戻すかに関わらない（公開が確定した後に行の保存だけが失敗し、確定済みの
   // checkpoint の読み直しから完了する再開でも、ID を保存してから capsule を消す）。自分で越えた、より新しい復旧は残す。
   if (capsule) {
-    const repair = repairOfAnchor(options, capsule);
+    const repair = await repairOfAnchor(options, capsule);
     invariant(repair !== null);
     if (repair !== undefined && row.repair === undefined) row.repair = repair;
   }
