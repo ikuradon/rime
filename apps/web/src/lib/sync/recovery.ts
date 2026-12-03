@@ -6,7 +6,7 @@ import {
   readCheckpoint,
   writableCheckpointVersion,
 } from "./checkpoint.ts";
-import { firstLocalLog, readLatest, type CrossedRepair, type Reader } from "./read.ts";
+import { firstLocalLog, readLatest, sameHead, type CrossedRepair, type Reader } from "./read.ts";
 import { emptyState, provisionalId } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
@@ -51,8 +51,11 @@ export async function exportRecovery(
   offers: { user: ResharedPair; signer: ResharedPair },
   requiredHead?: SyncHead,
 ): Promise<RecoveryCapsule> {
-  const row = await readKitLog(reader, kit.anchor, requiredHead);
+  const crossed: CrossedRepair[] = [];
+  const row = await readKitLog(reader, kit.anchor, requiredHead, crossed);
   invariant(row.state !== undefined);
+  // 4.7 の offer に封入したアンカー（最後に越えた H+1）が復旧であること。受け手はアンカーとの一致を確かめる。
+  const repair = crossed.at(-1)?.head;
   const checkpointVersion = writableCheckpointVersion(reader.api.protocol, row);
   const anchor = reader.wasm.TrustAnchor.fromBytes(row.anchor);
   try {
@@ -81,6 +84,7 @@ export async function exportRecovery(
               content: encodeLogRecord(record, version),
             })),
             grant: grant.toBytes(),
+            ...(repair === undefined ? {} : { repair: { ...repair } }),
           };
         } finally {
           grant.free();
@@ -142,7 +146,26 @@ export async function stageRecoveredLog(
   const state = restore(capsule, options);
   writableCheckpointVersion(options.api.protocol, { state });
   verifyGrant(options, row, capsule.grant);
+  invariant(repairOfAnchor(options, capsule) !== null);
   await store.stageRecovery(capsule);
+}
+
+/**
+ * capsule が伝える、キットが越えた最新の復旧の H+1（R-c）。認証済みの 4.7 の offer で受け取ったアンカーの位置と
+ * 位置・hash が一致するときだけ採る（無ければ undefined、食い違えば null）。普通のアンカーの head からは補わない。
+ */
+export function repairOfAnchor(
+  { wasm, anchor }: Pick<PermissionLogOptions, "wasm" | "anchor">,
+  capsule: RecoveryCapsule,
+): SyncHead | undefined | null {
+  const { repair } = capsule;
+  if (repair === undefined) return undefined;
+  const trusted = wasm.TrustAnchor.fromBytes(anchor);
+  try {
+    return sameHead(trusted.head, repair) ? { ...repair } : null;
+  } finally {
+    trusted.free();
+  }
 }
 
 /**
