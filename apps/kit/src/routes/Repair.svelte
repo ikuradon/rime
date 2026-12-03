@@ -8,10 +8,13 @@
   import {
     cancelOutcomeUnknown,
     pendingKitRevocation,
+    pendingOrActive,
     sameRepairRound,
+    takeoverOutcomeUnknown,
     type RepairBegin,
     type RepairFound,
     type RepairKit,
+    type RepairTakeover,
     type RepairTarget,
   } from "../../../web/src/lib/account/repair-kit.ts";
   import {
@@ -39,6 +42,9 @@
     REPAIR_REVOKE_UNKNOWN,
     REPAIR_REVOKED,
     REPAIR_STOPPED,
+    REPAIR_TAKEN_OVER,
+    REPAIR_TAKEOVER_REFUSED,
+    REPAIR_TAKEOVER_UNKNOWN,
     REPAIR_UNUSABLE,
     repairInProgress,
     repairOccupied,
@@ -82,12 +88,16 @@
    * あった（期限の後もサーバが示した。`RepairFound.held`）。端末の時計だけでは切り替えない。
    */
   let held = $state(false);
+  /** 照会した回の範囲（S と D）の外に、このキットがある（`RepairFound.outside`）。 */
+  let outside = $state(false);
+  /** 照会した回を占有しているのは、このキット自身（`RepairFound.mine`）。 */
+  let mine = $state(false);
   /**
    * 表示している回が段階 U の保留にあると、この端末が初めて観測した時刻（端末自身の時計）。回が変わったら捨て、
    * 新しく確認した回を起点にする。
    */
   let observed = $state<number>();
-  /** 中止を処理している（送る直前の照会と POST の間）。期限の照会の応答で画面を変えない。 */
+  /** 中止か交代を処理している（送る直前の照会と POST の間）。期限の照会の応答で画面を変えない。 */
   let cancelling = false;
   /** 期限に達した通常の回を、同じ回の照会で確かめ直している（一度だけ）。 */
   let rechecking = false;
@@ -102,6 +112,15 @@
    */
   type PendingCancel = { round: LogRepairRound; operation: string; found?: RepairFound };
   let pendingCancel = $state.raw<PendingCancel>();
+  /**
+   * 送ったが応答を確かめられなかった交代（同じ本文と op_id で送り直す）。結果が分かるまで、期限の照会や再確認で
+   * 画面を変えない（L73）。
+   */
+  let pendingTakeover = $state.raw<RepairTakeover>();
+  /** 交代を送らなかった（送る直前の照会の失敗）か、サーバが交代を拒否した。理由は推測で示さない。 */
+  let takeoverRefused = $state(false);
+  /** 交代の応答で、このキットの新しい回を受け取った（前の回はサーバが同じ確定の中で中止した）。 */
+  let tookOver = $state(false);
   /** 中止の応答の後、このキットで新しい回を始められると照合できた。 */
   let restartable = $state(false);
   let now = $state(0);
@@ -115,6 +134,17 @@
   const overdue = $derived(observed !== undefined && clock - observed >= REPAIR_OVERDUE_MS);
   const authors = $derived(targets.filter((target) => target.reason === "author"));
   const descendants = $derived(targets.filter((target) => target.reason === "descendant"));
+  /**
+   * 原子的な交代を出せるキット（docs/i6-log-repair.md「別の根拠による中止・交代」）。照会した別のキットの通常の回で、
+   * このキットが P の recoverer（サーバが照会に答えた）、認証済みの一覧で有効、回の T の外。保留の回は交代できない
+   * （サーバは保留中の交代を受け付けない）。結果が不明の交代があれば、その再送だけを出す。
+   */
+  const takeoverOffered = $derived(
+    phase === "other" &&
+      pendingCancel === undefined &&
+      (pendingTakeover !== undefined ||
+        (!held && outside && !mine && list !== undefined && pendingOrActive(list, kit.key, now))),
+  );
 
   const progress: Record<RepairStep, string> = {
     offering: "新しいブラウザに A と B の持ち分を再共有しています。",
@@ -148,7 +178,8 @@
         remaining === 0 &&
         !busy &&
         !rechecking &&
-        pendingCancel === undefined
+        pendingCancel === undefined &&
+        pendingTakeover === undefined
       ) {
         rechecking = true;
         void recheckOther();
@@ -199,26 +230,37 @@
       status = "現行の規則で範囲を確かめ、復旧の回を始めています。";
       try {
         const begun = await kit.begin(replace);
-        // 新しく示す回への中止は、新しい本文と op_id で送る（前の回の再送にしない）。
+        // 新しく示す回への中止・交代は、新しい本文と op_id で送る（前の回の再送にしない）。
         pendingCancel = undefined;
-        if (begun.kind === "other") {
-          showOther(begun);
-          return;
-        }
-        round = begun.round;
-        targetCount = begun.targetCount;
-        expired = begun.expiredKits;
-        storedRevoke = begun.storedRevoke;
-        unknownRevoke = false;
-        list = await kit.list();
-        targets = kit.targets(list);
-        confirmSelf = false;
-        confirmFinal = false;
-        phase = "own";
+        pendingTakeover = undefined;
+        tookOver = false;
+        showBegun(begun, begun.kind === "own" ? await kit.list() : undefined);
       } finally {
         status = "";
       }
     });
+  }
+
+  /**
+   * 開始・交代の応答の回を示す。自分の回なら対象の確認と同意へ（`current` はその後に読んだ認証済みの一覧）、別の回
+   * （保留を含む）なら照会した回の表示へ。
+   */
+  function showBegun(begun: RepairBegin, current: DeviceList | undefined) {
+    if (begun.kind === "other") {
+      showOther(begun);
+      return;
+    }
+    if (current === undefined) return;
+    round = begun.round;
+    targetCount = begun.targetCount;
+    expired = begun.expiredKits;
+    storedRevoke = begun.storedRevoke;
+    unknownRevoke = false;
+    list = current;
+    targets = kit.targets(list);
+    confirmSelf = false;
+    confirmFinal = false;
+    phase = "own";
   }
 
   function revoke() {
@@ -247,14 +289,19 @@
    * 照会した別のキットの回、または段階 U の保留にある回（開始したキット自身の回を含む）を表示する。保留を初めて
    * 観測した時刻から 30 分を測り、中止は送る直前の照会で同じ回の保留を確かめてから送る（`cancel`）。
    */
-  function showOther(found: { round: LogRepairRound; targetCount: number; held: boolean }) {
+  function showOther(found: RepairFound) {
     if (phase !== "other" || round === undefined || !sameRepairRound(round, found.round))
       observed = undefined;
     if (pendingCancel !== undefined && !sameRepairRound(pendingCancel.round, found.round))
       pendingCancel = undefined;
+    if (pendingTakeover !== undefined && !sameRepairRound(pendingTakeover.replace, found.round))
+      pendingTakeover = undefined;
     round = found.round;
     targetCount = found.targetCount;
     held = found.held;
+    outside = found.outside;
+    mine = found.mine;
+    takeoverRefused = false;
     if (held) observed ??= performance.now();
     else observed = undefined;
     refused = false;
@@ -267,7 +314,13 @@
    * 返っても、再送の控え・示している回・画面を変えない（L73。同じ中止の再送で結果を確かめる）。
    */
   function stale(shown: LogRepairRound | undefined): boolean {
-    return cancelling || pendingCancel !== undefined || phase !== "other" || round !== shown;
+    return (
+      cancelling ||
+      pendingCancel !== undefined ||
+      pendingTakeover !== undefined ||
+      phase !== "other" ||
+      round !== shown
+    );
   }
 
   async function recheckOther() {
@@ -306,6 +359,7 @@
     void run(async () => {
       status = "この復旧を中止しています。";
       refused = false;
+      takeoverRefused = false;
       cancelling = true;
       try {
         if (pending !== undefined) {
@@ -364,6 +418,77 @@
     pendingCancel = undefined;
     if (request.found?.held === true) await cancelled(request.found.outside);
     else phase = "ended";
+  }
+
+  /**
+   * 原子的な交代（docs/i6-log-repair.md「別の根拠による中止・交代」）。照会した別のキットの通常の回の中止と、この
+   * キットの新しい回の開始を一つの要求で送る。中止（`cancel`）と同じ作法で、確かめたことだけで画面を進める（L73）。
+   * - 結果が分からなかった交代（`pendingTakeover`）は、同じ本文と op_id で送り直して確かめる（サーバは保存済みの応答を
+   *   返す）。示している回が違えば、何も送らずに控えを捨てる。
+   * - 送る直前に照会する（#167 と同じ根拠: 照会の前の server_time とその後の照会）。照会に失敗したら送らない。別の回
+   *   （ID か世代が違う）、保留に変わった回、交代できない回（自分の回、T の内）なら、送らずに照会した回を示す。同じ
+   *   通常の回なら、照会が返した本文をそのまま `replace` にして送る（サーバは今の回と全体を比べる）。
+   */
+  function takeover() {
+    const shown = round;
+    if (shown === undefined) return;
+    const pending = pendingTakeover;
+    void run(async () => {
+      status = "この回を中止して、このキットで復旧を始めています。";
+      takeoverRefused = false;
+      refused = false;
+      cancelling = true;
+      try {
+        if (pending !== undefined) {
+          if (sameRepairRound(pending.replace, shown)) await sendTakeover(pending);
+          else pendingTakeover = undefined;
+          return;
+        }
+        let found: RepairFound;
+        try {
+          found = await kit.discover();
+        } catch {
+          // 今も占有中の通常の回かを確かめられなかった。交代は送っていない（理由は推測で示さない）。
+          takeoverRefused = true;
+          return;
+        }
+        if (!sameRepairRound(found.round, shown) || found.held || !found.outside || found.mine) {
+          showOther(found);
+          return;
+        }
+        await sendTakeover({ replace: found.round, repairId: opId(), operation: opId() });
+      } finally {
+        cancelling = false;
+        status = "";
+      }
+    });
+  }
+
+  /**
+   * 交代を送り、応答で画面を進める。新しい回の応答なら対象の確認と同意へ。サーバの明示の拒否（誤りの本文つきの 4xx）と
+   * 読める応答で交代しなかった場合は拒否の文。応答を確かめられない失敗は結果不明として、同じ要求の再送を待つ。
+   */
+  async function sendTakeover(request: RepairTakeover) {
+    let begun: RepairBegin;
+    try {
+      begun = await kit.takeover(request);
+    } catch (cause) {
+      // このキットや規則が使えないことを確かめた（応答は読めている）。
+      if (cause instanceof RepairUnavailable) {
+        pendingTakeover = undefined;
+        throw cause;
+      }
+      if (takeoverOutcomeUnknown(cause)) {
+        pendingTakeover = request;
+        return;
+      }
+      pendingTakeover = undefined;
+      takeoverRefused = true;
+      return;
+    }
+    pendingTakeover = undefined;
+    tookOver = begun.kind === "own";
+    showBegun(begun, begun.kind === "own" ? await kit.list() : undefined);
   }
 
   /** 中止の応答を受け取った（L129 の行）。新しい回の資格を照合できた場合だけ、再開の案内を出す。 */
@@ -445,10 +570,20 @@
     {#if overdue}
       <p class="error" role="alert">{REPAIR_OVERDUE}</p>
     {/if}
-    <p>
-      <button type="button" disabled={busy} onclick={cancel}>この復旧を中止する</button>
+    <p class="actions">
+      {#if pendingTakeover === undefined}
+        <button type="button" disabled={busy} onclick={cancel}>この復旧を中止する</button>
+      {/if}
+      {#if takeoverOffered}
+        <button type="button" class="secondary" disabled={busy} onclick={takeover}>
+          この回を中止して、このキットで復旧を始める
+        </button>
+      {/if}
     </p>
   {:else if phase === "own" && round}
+    {#if tookOver}
+      <p role="status">{REPAIR_TAKEN_OVER}</p>
+    {/if}
     <p>残り {minutes(remaining)}（延長はできません）</p>
     <p role="status">{REPAIR_CONFIRM_TARGETS}</p>
     {#if expired.length > 0}
@@ -562,6 +697,12 @@
   {/if}
   {#if pendingCancel && (phase === "other" || phase === "own" || phase === "revoked")}
     <p class="warning" role="status">{REPAIR_CANCEL_UNKNOWN}</p>
+  {/if}
+  {#if takeoverRefused && phase === "other"}
+    <p class="error" role="alert">{REPAIR_TAKEOVER_REFUSED}</p>
+  {/if}
+  {#if pendingTakeover && phase === "other"}
+    <p class="warning" role="status">{REPAIR_TAKEOVER_UNKNOWN}</p>
   {/if}
   {#if status}
     <p role="status" class="status">{status}</p>

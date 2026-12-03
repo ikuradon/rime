@@ -98,7 +98,9 @@ function fakeKit(
     revoke: vi.fn(overrides.revoke ?? (() => Promise.resolve())),
     cancel: vi.fn(() => Promise.resolve()),
     // 送る直前の照会（同じ回、保留でない）。
-    discover: vi.fn(() => Promise.resolve({ round, targetCount: 3, outside: true, held: false })),
+    discover: vi.fn(() =>
+      Promise.resolve({ round, targetCount: 3, outside: true, held: false, mine: false }),
+    ),
     cancelOwnRevocation: vi.fn(() => Promise.resolve()),
   };
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the screen uses only these members
@@ -165,7 +167,7 @@ test("an eligible kit can cancel another kit's round and then begin its own", as
     begin: () =>
       Promise.resolve(
         other
-          ? { kind: "other", round, targetCount: 3, outside: true, held: false }
+          ? { kind: "other", round, targetCount: 3, outside: true, held: false, mine: false }
           : { kind: "own", round, targetCount: 3, expiredKits: [], storedRevoke: false },
       ),
   });

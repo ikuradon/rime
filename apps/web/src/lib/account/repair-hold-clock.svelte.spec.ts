@@ -75,6 +75,7 @@ const heldA: RepairFound = {
   round: roundOf("0a", 2, NOW - 60),
   targetCount: 2,
   outside: true,
+  mine: false,
   held: true,
 };
 

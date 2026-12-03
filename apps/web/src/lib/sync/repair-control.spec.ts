@@ -5,7 +5,12 @@ import { readFileSync } from "node:fs";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex, hexToBytes } from "@noble/hashes/utils.js";
 import { expect, it } from "vite-plus/test";
-import { isLogRepairReply, RepairControl, targetCommitment } from "./repair-control.ts";
+import {
+  isLogRepairReply,
+  RepairControl,
+  RepairTakeoverDeclined,
+  targetCommitment,
+} from "./repair-control.ts";
 import type { ApiClient } from "../api/index.ts";
 
 const fixtures = new URL("../../../../../packages/api-types/fixtures/", import.meta.url);
@@ -62,6 +67,68 @@ it("retries begin once with the generation the server offers, under a new operat
   );
   expect(sent.map((body) => body["generation"])).toEqual([1, 4]);
   expect(sent[0]?.["op_id"]).not.toBe(sent[1]?.["op_id"]);
+});
+
+it("sends a takeover as one begin with replace, the next generation and the caller's fixed ids", async () => {
+  const begun = read("LogRepairReply.begun") as { round: Record<string, unknown> };
+  const replace = { ...(begun.round as object), generation: 3 } as never;
+  const repairId = begun.round["repair_id"] as string;
+  const sent: Record<string, unknown>[] = [];
+  const api = {
+    request: (_method: string, _target: string, body: Record<string, unknown>) => {
+      sent.push(body);
+      return Promise.resolve(begun);
+    },
+  } as unknown as ApiClient;
+  const range = begun.round["range"] as never;
+  const control = new RepairControl(api);
+  await expect(
+    control.takeover("44".repeat(32), range, replace, repairId, "0e".repeat(32)),
+  ).resolves.toEqual(begun);
+  // 結果が不明な交代の再送は、同じ本文と op_id。
+  await control.takeover("44".repeat(32), range, replace, repairId, "0e".repeat(32));
+  expect(sent).toEqual([
+    {
+      action: "begin",
+      op_id: "0e".repeat(32),
+      account_id: "44".repeat(32),
+      repair_id: repairId,
+      generation: 4,
+      range,
+      replace,
+    },
+    sent[0],
+  ]);
+});
+
+it("does not retry a takeover under another generation and reports a readable non-takeover reply", async () => {
+  const begun = read("LogRepairReply.begun") as { round: Record<string, unknown> };
+  const replies: unknown[] = [
+    { result: "available", generation: 9 },
+    begun,
+    { result: "revoked", member_version: 3 },
+  ];
+  const sent: unknown[] = [];
+  const api = {
+    request: (_method: string, _target: string, body: unknown) => {
+      sent.push(body);
+      return Promise.resolve(replies.shift());
+    },
+  } as unknown as ApiClient;
+  const control = new RepairControl(api);
+  const range = begun.round["range"] as never;
+  const replace = begun.round as never;
+  await expect(
+    control.takeover("44".repeat(32), range, replace, "0f".repeat(32), "0e".repeat(32)),
+  ).rejects.toBeInstanceOf(RepairTakeoverDeclined);
+  // 応答の回が送った新しい回でなければ、交代しなかったとサーバが答えた。
+  await expect(
+    control.takeover("44".repeat(32), range, replace, "0f".repeat(32), "0e".repeat(32)),
+  ).rejects.toBeInstanceOf(RepairTakeoverDeclined);
+  await expect(
+    control.takeover("44".repeat(32), range, replace, "0f".repeat(32), "0e".repeat(32)),
+  ).rejects.toThrow("invalid_response");
+  expect(sent).toHaveLength(3);
 });
 
 it("keeps the same revoke body for a resend", () => {
