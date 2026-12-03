@@ -94,11 +94,13 @@ jobs:
           path: target/i6-c3/diagnostics/
 
   f9-rb:
-    name: F9 R-b (product Chromium)
+    name: F9 recovery integration (product Chromium and WASM)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           cache: true
@@ -110,5 +112,14 @@ jobs:
           cache-bin: true
       - run: just install
       - run: pnpm --filter @rime/web exec playwright install --with-deps chromium
-      - name: Run the log repair from a kit to a new browser
-        run: just test-f9-rb
+      - name: Run F9 recovery integration tests
+        run: just test-f9-integration
+      - name: Retain F9 stage log and step trace
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: f9-recovery-failure
+          path: |
+            target/f9-rb/diagnostics/stages.jsonl
+            target/f9-rb/diagnostics/step-trace.jsonl
+            target/f9-rb/diagnostics/registration.jsonl

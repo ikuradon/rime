@@ -6,9 +6,10 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
-import { createKit, pair, recover, register } from "../e2e-i6/browser.mjs";
-import { stage, test } from "../e2e-i6/flow.mjs";
+import { createKit, pair, recover, register, replaceKit } from "../e2e-i6/browser.mjs";
+import { requestSignature, stage, test, verifySignature } from "../e2e-i6/flow.mjs";
 import { kitOrigin, webOrigin } from "../e2e-i6/server.mjs";
+import { beginAndRevoke } from "./hold-support.mjs";
 import { readDeviceSecret, storage, writer } from "./writer.mjs";
 
 const ROUND_SECONDS = 30 * 60;
@@ -39,6 +40,33 @@ async function openKit(page, file) {
   await expect(page.getByRole("heading", { name: "権限ログの復旧" })).toBeVisible();
 }
 
+async function oldPermissionStopped(server, client, paired, publicKey) {
+  const previous = server.latest(client.key).job;
+  const request = await client.sign("F9 does not carry the previous permission");
+  await expect
+    .poll(async () => {
+      const job = server.latest(client.key);
+      if (job.job === previous) return client.count(request.id) > 0;
+      if (job.state === "queued") {
+        await paired.deliver(job);
+        return false;
+      }
+      return ["awaiting_approval", "completed"].includes(job.state) || client.count(request.id) > 0;
+    })
+    .toBe(true);
+  expect(client.verified(request.id, request.draft, publicKey)).toBe(false);
+  const latest = server.latest(client.key);
+  if (latest.job !== previous) expect(latest.signed).toBe(0);
+}
+
+async function signWithNewApproval(world, device, deviceKey, userKey, label) {
+  await device.ready(deviceKey);
+  const client = await world.connect(device);
+  const { request, job } = await requestSignature(world.server, client, label);
+  await device.deliver(job);
+  await verifySignature(world.server, client, request, userKey, deviceKey);
+}
+
 test.use({ protocol: "shared" });
 
 test("a kit repairs a stopped log through a new browser within the fixed round", async ({
@@ -59,8 +87,18 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
   });
   const db = storage(server);
   const author = await writer(await readDeviceSecret(owner.page));
+  const originalKeys = server.keys();
   try {
     const account = await author.account();
+    const userKey = originalKeys.find(({ purpose }) => purpose === "user").key;
+    const existingClient = await stage("verify that the old approval signs before X", async () => {
+      await owner.ready(author.key);
+      const client = await world.connect(owner);
+      const { request, job } = await requestSignature(server, client, "permission before X");
+      await owner.deliver(job);
+      await verifySignature(server, client, request, userKey, author.key);
+      return client;
+    });
     await stage("publish the membership with both kits", async () => {
       await expect
         .poll(
@@ -121,7 +159,9 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       await expect(page.getByRole("heading", { name: "権限ログの復旧" })).toHaveCount(0);
     });
 
-    const firstKit = await world.kitPage();
+    // The popup shares this profile's IndexedDB and service worker with its original page.
+    const recovered = await world.newDevice();
+    const firstKit = recovered.page;
     await stage("the first kit diagnoses X before any round", async () => {
       await openKit(firstKit, first);
       await shoot(firstKit, "kit-diagnosed", pictures);
@@ -264,12 +304,18 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
       await popup.close();
     });
 
+    await stage("R-c2: N signs with a new approval and the original user key", async () => {
+      const key = db.devices().find(({ name }) => name === "Recovered browser").key;
+      await signWithNewApproval(world, recovered, key, userKey, "new approval on N");
+    });
+
     await stage("the round ends with the expected members", () => {
       const rows = db.devices();
       const state = (key) => rows.find((row) => row.key === key)?.state;
       const [used, other] = kits;
       // 使ったキットは公開と同じ取引で自己失効し、もう一方のキットは T の外に残る。
       expect(state(used.key)).toBe("revoked");
+      expect(state(author.key)).toBe("revoked");
       expect(["active", "revocation_pending"]).toContain(state(other.key));
       expect(
         rows.some(
@@ -286,7 +332,7 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         }) + "\n",
       );
       expect(seconds).toBeLessThan(ROUND_SECONDS);
-      return Promise.resolve();
+      return expect(author.call("GET", "/v1/sync/records/after/0")).rejects.toThrow(": 403");
     });
 
     await stage(
@@ -295,19 +341,27 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
         // X で止まった表示のまま（読み込み直さない）のページで確認し直し、表示が消えること（読み直して H+1 を
         // 保存した）を待つ。周期の確認が先に消していれば、押さずに同じ結果を確かめる。
         const retry = button(paired.page, "もう一度確認する");
-        if ((await retry.count()) > 0) await retry.first().click();
+        await retry.evaluateAll(([present]) => {
+          if (present instanceof HTMLButtonElement) present.click();
+        });
         await expect(stopped).toHaveCount(0, { timeout: 60_000 });
         await expect(paired.page.getByText("登録し直してください")).toHaveCount(0);
         await paired.page.goto(`${webOrigin}/devices`);
         await expect(paired.page.getByText("Recovered browser").first()).toBeVisible();
+        const pairedKey = db.devices().find(({ name }) => name === "Paired browser").key;
+        await paired.ready(pairedKey);
+        await oldPermissionStopped(server, existingClient, paired, userKey);
+        await signWithNewApproval(world, paired, pairedKey, userKey, "new approval outside T");
         await shoot(paired.page, "paired-resumed", pictures);
       },
     );
 
+    const restored = await world.newDevice();
+    const replacementFile = server.kitPath("replacement.rime");
     await stage(
       "R-c2: the remaining kit crosses H+1 and recovers a new browser through 4.7",
       async () => {
-        const restored = await world.newDevice();
+        const before = new Set(db.devices().map(({ key }) => key));
         await recover(restored, second);
         await shoot(restored.page, "remaining-kit-recovered", pictures);
         const rows = db.devices();
@@ -318,8 +372,53 @@ test("a kit repairs a stopped log through a new browser within the fixed round",
             ({ name, state: current }) => name === "Recovered browser" && current === "active",
           ),
         ).toHaveLength(2);
+        const recipient = rows.find(({ key, kit }) => kit === null && !before.has(key));
+        await signWithNewApproval(
+          world,
+          restored,
+          recipient.key,
+          userKey,
+          "new approval after 4.7",
+        );
+        await restored.page.goto(kitOrigin);
+        await replaceKit(restored.page, replacementFile);
+        const replacement = db
+          .devices()
+          .find(({ kit, state }) => kit !== null && state === "active");
+        expect(replacement.kit).toBeGreaterThan(other.kit);
+        expect(server.keys()).toEqual(originalKeys);
       },
     );
+
+    await stage("R-c2: the replacement kit recovers the account through a second H+1", async () => {
+      const newWriter = await restored.context.newPage();
+      await expect
+        .poll(
+          async () => {
+            await newWriter.goto(`${webOrigin}/devices`);
+            return db.published(account);
+          },
+          { timeout: 60_000, intervals: [2_000] },
+        )
+        .toBe(true);
+      const fixtureWriter = await writer(await readDeviceSecret(newWriter));
+      try {
+        await fixtureWriter.appendMarked(Uint8Array.of(0x7b));
+        const kit = await beginAndRevoke(world, replacementFile);
+        const [next] = await Promise.all([
+          kit.context().waitForEvent("page"),
+          button(kit, "新しいブラウザで続ける").click(),
+        ]);
+        await status(next, "この端末で復旧できました。");
+        expect(db.devices().find(({ key }) => key === fixtureWriter.key)?.state).toBe("revoked");
+        expect(server.keys()).toEqual(originalKeys);
+        await paired.page.goto(`${webOrigin}/devices`);
+        await expect(paired.page.getByText("Recovered browser").first()).toBeVisible();
+        await expect(stopped).toHaveCount(0);
+      } finally {
+        fixtureWriter.free();
+      }
+    });
   } finally {
     author.free();
     db.close();

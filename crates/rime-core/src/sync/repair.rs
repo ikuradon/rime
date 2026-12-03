@@ -426,6 +426,48 @@ impl TrustAnchor {
     })
   }
 
+  /// Reads whether the checkpoint at this anchor's own head is a published
+  /// repair (an H+1 whose grant carries the repair extension), for a reader
+  /// that starts from that anchor and so never crosses the repair itself
+  /// (for example the recipient of a 4.7 offer sealed at H+1).
+  ///
+  /// The checkpoint must be the one this anchor was taken at: its header
+  /// hashes to this anchor's head, it is of this anchor's epoch, and its
+  /// public lists are this anchor's publishers and recoverers. Its parts,
+  /// wraps, signatures and any grant are verified as [`TrustAnchor::follow`]
+  /// verifies them, except the author rule against the previous anchor,
+  /// which this anchor does not hold (the head hash binds the checkpoint
+  /// this anchor already accepted). Returns this anchor's head for a repair
+  /// checkpoint and `None` for any other checkpoint. Acceptance does not
+  /// change, and nothing here follows or opens it.
+  ///
+  /// # Errors
+  ///
+  /// The checkpoint is not the one at this anchor's head, or its public
+  /// verification fails.
+  pub fn repair_at_head(&self, cp: RepairCheckpoint<'_>) -> Result<Option<SyncHead>> {
+    if head_of(cp.header) != self.head || cp.info.epoch != self.epoch {
+      return Err(Error::Sync("checkpoint is not at this anchor's head"));
+    }
+    let (recipients, root) = check_wraps(cp.header, cp.info, cp.wraps)?;
+    let public = check_public(
+      &self.account,
+      cp.header,
+      cp.info,
+      cp.parts,
+      None,
+      BaseRule::Any,
+      (&recipients, &root),
+    )?;
+    if public.authority != self.authority {
+      return Err(Error::Sync("checkpoint lists differ from this anchor"));
+    }
+    Ok(match public.authorization {
+      Authorization::Granted(grant) if grant.repair.is_some() => Some(self.head.clone()),
+      Authorization::Granted(_) | Authorization::Publisher => None,
+    })
+  }
+
   fn check_repaired(
     &self,
     failed: &SyncHead,
@@ -463,7 +505,7 @@ impl TrustAnchor {
       cp.header,
       cp.info,
       cp.parts,
-      &self.authority,
+      Some(&self.authority),
       BaseRule::Exactly(&self.head),
       (&recipients, &root),
     )?;

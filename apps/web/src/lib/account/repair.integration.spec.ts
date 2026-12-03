@@ -7,9 +7,9 @@ import { afterEach, expect, test, vi } from "vite-plus/test";
 import type { SyncHead } from "@rime/api-types";
 import { opId } from "../api/index.ts";
 import { openPermissionLog } from "../sync/index.ts";
-import { encode } from "../sync/wire.ts";
 import { freshFactory, tab } from "../storage/test-support.ts";
 import { loadPairingIdentity } from "../storage/index.ts";
+import type { Account } from "../ui/account-flow.ts";
 import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { syncMembership } from "../ui/membership.ts";
 import { available, launchDeviceServer } from "./integration-support.ts";
@@ -33,6 +33,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+async function allowClient(owner: Account) {
+  const key = (await kitWasm()).DeviceKey.generate();
+  const client = key.publicKey;
+  key.free();
+  await connectClient(owner, client);
+  return client;
+}
+
 test.skipIf(!available)(
   "the kit repairs a stopped log through a new browser bound to the round",
   async () => {
@@ -50,20 +58,41 @@ test.skipIf(!available)(
       const second = await addSecondBrowser(server, owner);
       const file = await createKit(server, owner);
       await syncMembership(owner);
-      const clientKey = (await kitWasm()).DeviceKey.generate();
-      const client = clientKey.publicKey;
-      clientKey.free();
-      await connectClient(owner, client);
-      const previous = await headAfter(owner);
+      const blocked = await allowClient(owner);
+      const loggedOut = await allowClient(owner);
+      const narrowed = await allowClient(owner);
+      const before = await owner.log.catchUp();
+      if (before.result !== "current") throw new Error("expected a verified P");
+      for (const client of [blocked, loggedOut, narrowed]) {
+        expect(before.snapshot.clients.get(client)).toMatchObject({
+          connected: true,
+          permissions: { methods: ["sign_event"], kinds: [{ from: 1, to: 1 }] },
+        });
+      }
+      const previous = before.snapshot.head;
       const failed = await appendMarked(owner, previous, Uint8Array.of(0x7b));
       const x = await headAfter(owner);
       expect(x.seq).toBe(failed.seq);
-      await appendMarked(
-        owner,
-        x,
-        encode({ kind: "restrict", client, effect: { kind: "block" }, operationId: opId() }),
-      );
+      await appendMarked(owner, x, {
+        kind: "restrict",
+        client: narrowed,
+        effect: { kind: "revoke_scope", scope: { signKind: 1 } },
+        operationId: opId(),
+      });
+      await appendMarked(owner, await headAfter(owner), {
+        kind: "restrict",
+        client: loggedOut,
+        effect: { kind: "logout" },
+        operationId: opId(),
+      });
+      await appendMarked(owner, await headAfter(owner), {
+        kind: "restrict",
+        client: blocked,
+        effect: { kind: "block" },
+        operationId: opId(),
+      });
       const h = await headAfter(owner);
+      expect(h.seq).toBe(x.seq + 3);
 
       const wasm = await kitWasm();
       const opened = await RepairKit.open(
@@ -135,7 +164,7 @@ test.skipIf(!available)(
           expect(state(second.key.publicKey)).toBe("active");
           expect(after.repair_target_count).toBeUndefined();
 
-          // N の保存した記録は H+1 から通常の読取りで続き、旧い許可を戻さず、読めた block を保つ。
+          // H+1 は読めた block を保ち、範囲内の logout と縮小の前に許した用途も再開しない（設計 478–479、734–736）。
           const identity = await loadPairingIdentity(webDb, server.publicOrigin, n.key.publicKey);
           if (!identity) throw new Error("no identity");
           const log = openPermissionLog({
@@ -150,10 +179,14 @@ test.skipIf(!available)(
           const current = await log.catchUp();
           if (current.result !== "current") throw new Error(`catch-up: ${current.result}`);
           expect(current.snapshot.head).toEqual(published);
-          const record = current.snapshot.clients.get(client);
-          expect(record?.connected).toBe(false);
-          expect(record?.blocked).toBe(true);
-          expect(record?.permissions).toEqual({ methods: [], kinds: [] });
+          for (const client of [blocked, loggedOut, narrowed]) {
+            const record = current.snapshot.clients.get(client);
+            expect(record).toMatchObject({
+              connected: false,
+              blocked: client === blocked,
+              permissions: { methods: [], kinds: [] },
+            });
+          }
           expect(current.snapshot.secrets.size).toBe(0);
         } finally {
           n.key.free();

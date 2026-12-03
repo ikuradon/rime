@@ -11,6 +11,7 @@ import { freshFactory, tab } from "../storage/test-support.ts";
 import { failure, PermissionLogStopped, RepairReregister } from "../sync/failure.ts";
 import { openPermissionLog } from "../sync/index.ts";
 import {
+  carriedTagIndex,
   firstLocalLog,
   observeRepair,
   readLatest,
@@ -27,6 +28,16 @@ import { browser, registerOwner, stubStorage } from "../ui/flow-support.ts";
 import { describeError } from "../ui/messages.ts";
 import { syncMembership } from "../ui/membership.ts";
 import { REPAIR_REREGISTER } from "../ui/repair-text.ts";
+import { approvalFailureText, repairedText } from "../ui/client-approval-text.ts";
+import { ApprovalRepaired } from "../ui/client-reapproval.ts";
+import {
+  approveClient,
+  listClients,
+  loadPending,
+  reapprovalOutcome,
+  resumeApprovals,
+} from "../ui/clients.ts";
+import { settingsOf } from "../ui/session-support.ts";
 import { available, launchDeviceServer, requestUrl } from "./integration-support.ts";
 import { devices } from "./index.ts";
 import { RecoveryBrowser } from "./recovery.ts";
@@ -51,6 +62,7 @@ import {
   headAfter,
   kitOrigin,
   kitWasm,
+  markedFixtureRecord,
   rotateMarked,
   v2,
   type Server,
@@ -69,6 +81,7 @@ interface World {
   beforeY: LocalLog;
   previous: LocalLog;
   x: SyncHead;
+  alternateX: Awaited<ReturnType<typeof markedFixtureRecord>>;
   ordinary: SyncHead;
   h: SyncHead;
   published: SyncHead;
@@ -148,10 +161,11 @@ beforeAll(async () => {
   const previous = await savedRow(second);
   expect(previous.head).toEqual(await headAfter(owner));
 
+  const alternateX = await markedFixtureRecord(owner, previous.head, Uint8Array.of(0x7b));
   await appendMarked(owner, previous.head, Uint8Array.of(0x7b));
   const x = await headAfter(owner);
   // 範囲の中の通常の checkpoint（試験 9）。
-  const ordinary = await rotateMarked(owner, x);
+  const { head: ordinary } = await rotateMarked(owner, x);
   // 範囲の中の、読める block（タグも正しい）。X を正当と読んだ端末は H+1 まで進む（item 62）。
   await appendReadable(owner, ordinary, {
     kind: "restrict",
@@ -178,6 +192,7 @@ beforeAll(async () => {
     beforeY,
     previous,
     x,
+    alternateX,
     ordinary,
     h,
     published,
@@ -197,6 +212,83 @@ afterAll(async () => {
   for (const db of current.dbs) db.close();
   await current.server.close();
 });
+
+test.skipIf(!available)(
+  "R-c2 8: matching rereads must also match the first view of X",
+  async () => {
+    const { previous, alternateX } = required();
+    const row = structuredClone(previous);
+    const seen = { kind: "record", record: alternateX } as const;
+    // The first view is a separate, offline fixture. The real server serves the same X on both rereads.
+    expect((await observeRepair(reader(), row, seen)).kind).toBe("unstable");
+    expect(row).toEqual(previous);
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2: a public-only H+1 discards P's plaintext and epoch key",
+  async () => {
+    const { previous, published, server, wasm } = required();
+    expect(previous.state).toBeDefined();
+    expect(previous.wrap).toBeDefined();
+    const publicKeyOnly = wasm.DeviceKey.generate();
+    let publicOnly = false;
+    try {
+      const authenticated = reader(async (input, init) => {
+        const response = await server.forward(input, init);
+        if (requestUrl(input).endsWith(`/v1/sync/checkpoints/${published.seq}/wraps`))
+          publicOnly = true;
+        return response;
+      });
+      const row = structuredClone(previous);
+      const trace: RepairTrace = { crossed: [] };
+      // Exercise the fallback with the authentic published checkpoint and an identity with no matching wrap.
+      const candidateReader = {
+        ...authenticated,
+        api: until(authenticated.api, published),
+        get key() {
+          return publicOnly ? publicKeyOnly : authenticated.key;
+        },
+      };
+      await readLatest(candidateReader, row, 0, undefined, published, trace);
+      expect(trace.crossed.map(({ head }) => head)).toEqual([published]);
+      expect(row.head).toEqual(published);
+      expect(row.state).toBeUndefined();
+      expect(row.wrap).toBeUndefined();
+    } finally {
+      publicKeyOnly.free();
+    }
+  },
+  120_000,
+);
+
+test.skipIf(!available)(
+  "R-c2: the carried tag list must match the recovered plaintext",
+  async () => {
+    const { previous, published } = required();
+    const authenticated = reader();
+    const row = structuredClone(previous);
+    await readLatest(
+      { ...authenticated, api: until(authenticated.api, published) },
+      row,
+      0,
+      undefined,
+      published,
+    );
+    const { state, wrap } = row;
+    const entry = row.entries.get(published.seq);
+    if (state === undefined || wrap === undefined || entry?.kind !== "checkpoint")
+      throw new Error("expected an opened recovery checkpoint");
+    const tags = [...(entry.requests?.keys() ?? []), ...(entry.approvalRecords?.keys() ?? [])];
+    expect(tags.length).toBeGreaterThan(0);
+    expect(carriedTagIndex(authenticated, state, wrap, tags).approvalRecords).toEqual(
+      entry.approvalRecords,
+    );
+    expect(() => carriedTagIndex(authenticated, state, wrap, tags.slice(1))).toThrow();
+  },
+  120_000,
+);
 
 test.skipIf(!available)(
   "R-c2 2 and 3: the remaining kit crosses H+1 and a 4.7 browser receives the H+1 anchor",
@@ -715,7 +807,7 @@ test.skipIf(!available)(
 );
 
 test.skipIf(!available)(
-  "R-c2 4 and 9: a second F9 hands N the past H+1 anchor, and readers cross both repairs",
+  "R-c2 4 and 9: N rejects an anchor after P, then publishes with the past H+1 anchor",
   async () => {
     const { server, wasm, kits, n, second, previous, published } = required();
     // 一回目の N が二回目の X を書く（T2 は N だけ）。
@@ -723,6 +815,9 @@ test.skipIf(!available)(
     const author = { api: nApi, key: n.key, accountId: second.accountId };
     const p2 = await headAfter(second);
     await appendMarked(author, p2, Uint8Array.of(0x7b));
+    const { head: h2, anchor: laterAnchor } = await rotateMarked(author, await headAfter(second));
+    expect(headOfAnchor(wasm, laterAnchor)).toEqual(h2);
+    expect(h2.seq).toBeGreaterThan(p2.seq);
     expect(await second.log.catchUp()).toEqual({ result: "unavailable", reason: "verification" });
 
     const kitDb = freshDb();
@@ -739,7 +834,8 @@ test.skipIf(!available)(
     expect(repairOpened.kit.diagnosis.previous.head).toEqual(p2);
     expect(headOfAnchor(wasm, repairOpened.kit.diagnosis.anchor)).toEqual(published);
     repairOpened.kit.free();
-    const second2 = await runRepair(server, kits.later, kitDb);
+    const second2 = await runRepair(server, kits.later, kitDb, laterAnchor);
+    expect(second2.published.seq).toBe(h2.seq + 1);
     required().dbs.push(second2.n.db);
     second2.n.key.free();
 
@@ -752,6 +848,120 @@ test.skipIf(!available)(
     expect(both.trace.crossed.map((item) => item.head)).toEqual([published, second2.published]);
   },
   240_000,
+);
+
+function isSessionStart(input: string | URL | Request, init?: RequestInit): boolean {
+  return new URL(requestUrl(input)).pathname === "/v1/sessions" && init?.method === "POST";
+}
+
+// F4（R-b 追補 5、docs/i6-log-repair.md「権限と一回性」）: H+1 の後、最新の復旧 ID を持たない設定の写しは、開始の要求も
+// 追記も送らずに片付き、L73 の文（開始の要求の続きを止め、写しを片付けた）を出す。結合の流れの中での回帰として残す。
+test.skipIf(!available)(
+  "F9 L78 rejects a settings copy without the latest repair ID after H+1",
+  async () => {
+    const { server, second, wasm, published } = required();
+    const settings = settingsOf(second);
+    const resumed = await second.log.catchUp();
+    if (resumed.result !== "current") throw new Error("expected the honest reader to resume");
+    expect(resumed.snapshot.head.seq).toBeGreaterThanOrEqual(published.seq);
+    const latest = resumed.snapshot.repair;
+    if (latest === undefined) throw new Error("expected the latest repair ID after H+1");
+    expect(latest.seq).toBeGreaterThanOrEqual(published.seq);
+
+    const key = wasm.DeviceKey.generate();
+    const client = key.publicKey;
+    key.free();
+    await connectClient(second, client);
+    const row = (await listClients(settings)).find((entry) => entry.client === client);
+    if (!row?.session) throw new Error("expected an existing session");
+    let interrupted = false;
+    const offline = new ApiClient(server.publicOrigin, 2, second.key, (input, init) => {
+      if (!isSessionStart(input, init)) return server.forward(input, init);
+      interrupted = true;
+      return Promise.reject(new Error("fixture: session start lost before delivery"));
+    });
+    await expect(
+      approveClient(
+        { ...settings, api: offline },
+        client,
+        "reauthorize",
+        { signKinds: [1, 7], crypto: [] },
+        { basis: row.startBasis, generation: row.session.generation },
+      ),
+    ).rejects.toBeDefined();
+    expect(interrupted).toBe(true);
+    const copy = loadPending(settings).find((entry) => entry.client === client);
+    if (copy === undefined) throw new Error("expected a stored session start");
+    expect(copy.stage).toBe("http");
+    // 製品が H+1 の後に作る写しは、最新の復旧 ID を持つ。
+    expect(copy.repair).toEqual(latest);
+    // 束縛の前の製品が作った写し（ID の欄の無い版 2）に戻す。
+    const { repair: _repair, ...stripped } = copy;
+    expect(Object.keys(stripped).toSorted()).toEqual([
+      "accountId",
+      "client",
+      "deviceKey",
+      "expectedGeneration",
+      "kind",
+      "operationId",
+      "permissions",
+      "provisionalFrom",
+      "provisionalSeq",
+      "signerKey",
+      "stage",
+      "startBy",
+      "v",
+    ]);
+    const storageKey = `rime.settings-approval/2/${copy.accountId}/${copy.operationId}`;
+    const raw = JSON.stringify(stripped);
+
+    let sent = 0;
+    const online = new ApiClient(server.publicOrigin, 2, second.key, (input, init) => {
+      if (!isSessionStart(input, init)) return server.forward(input, init);
+      sent += 1;
+      return Promise.reject(new Error("fixture: prevent delivery of the old settings copy"));
+    });
+    const onlineSettings = { ...settings, api: online };
+    // 古いタブや保存の戻りが同じ写しを書き直しても（再送）、同じく送らずに片付く。
+    for (const attempt of ["first", "again"]) {
+      localStorage.setItem(storageKey, raw);
+      const headBefore = await headAfter(second);
+      const failures: unknown[] = [];
+      const thrown = await resumeApprovals(onlineSettings, (_, cause) => {
+        failures.push(cause);
+      }).then(
+        (count) => count,
+        (cause: unknown) => cause,
+      );
+      expect({ attempt, sent }).toEqual({ attempt, sent: 0 });
+      expect(thrown).toBeInstanceOf(ApprovalRepaired);
+      expect(failures).toEqual([expect.any(ApprovalRepaired)]);
+      const [stopped] = failures;
+      expect(stopped).toMatchObject({
+        operationId: copy.operationId,
+        stage: "http",
+        removed: true,
+      });
+      // 追記もしない（仮記録の書き直し・確定・取り消しのどれも）。
+      expect((await headAfter(second)).seq).toBe(headBefore.seq);
+      // 写しは片付いた。
+      expect(localStorage.getItem(storageKey)).toBeNull();
+      expect(loadPending(settings).some((entry) => entry.client === client)).toBe(false);
+      // L73 の文: 開始の要求の続きを止め、写しを片付けたことだけを言う。
+      if (!(stopped instanceof ApprovalRepaired)) throw new TypeError("expected ApprovalRepaired");
+      const text = approvalFailureText(stopped, false);
+      expect(text).toBe(repairedText(stopped));
+      expect(text).toContain("最新のアカウントの復旧と結び付いていない");
+      expect(text).toContain("開始の要求の続きは止めました");
+      expect(text).toContain("この端末の操作の記録は片付けました");
+      expect(await reapprovalOutcome(settings, stripped, stopped)).toBe("repaired");
+    }
+    const after = (await listClients(settings)).find((entry) => entry.client === client);
+    expect(after?.session).toEqual(row.session);
+    expect(after?.permissionsV2).toEqual(row.permissionsV2);
+    expect(after?.permissionsV2?.signKinds ?? []).not.toContain(7);
+  },
+  80_000,
 );
 
 test.skipIf(!available)(

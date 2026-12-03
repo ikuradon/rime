@@ -6,11 +6,18 @@ import {
   readCheckpoint,
   writableCheckpointVersion,
 } from "./checkpoint.ts";
-import { firstLocalLog, readLatest, type CrossedRepair, type Reader } from "./read.ts";
+import {
+  fetchCheckpoint,
+  firstLocalLog,
+  readLatest,
+  sameHead,
+  type CrossedRepair,
+  type Reader,
+} from "./read.ts";
 import { emptyState, provisionalId } from "./state.ts";
 import { LogStore, type LocalLog } from "./store.ts";
 import type { PermissionLogOptions } from "./log.ts";
-import type { RecoveryWasm } from "./wasm.ts";
+import type { RecoveryWasm, TrustAnchor } from "./wasm.ts";
 import { encodeLogRecord, invariant, u64, updateRequired } from "./wire.ts";
 import type { RecoveryCapsule } from "./recovery-capsule.ts";
 
@@ -51,8 +58,11 @@ export async function exportRecovery(
   offers: { user: ResharedPair; signer: ResharedPair },
   requiredHead?: SyncHead,
 ): Promise<RecoveryCapsule> {
-  const row = await readKitLog(reader, kit.anchor, requiredHead);
+  const crossed: CrossedRepair[] = [];
+  const row = await readKitLog(reader, kit.anchor, requiredHead, crossed);
   invariant(row.state !== undefined);
+  // 4.7 の offer に封入したアンカー（最後に越えた H+1）が復旧であること。受け手はアンカーとの一致を確かめる。
+  const repair = crossed.at(-1)?.head;
   const checkpointVersion = writableCheckpointVersion(reader.api.protocol, row);
   const anchor = reader.wasm.TrustAnchor.fromBytes(row.anchor);
   try {
@@ -81,6 +91,7 @@ export async function exportRecovery(
               content: encodeLogRecord(record, version),
             })),
             grant: grant.toBytes(),
+            ...(repair === undefined ? {} : { repair: { ...repair } }),
           };
         } finally {
           grant.free();
@@ -142,7 +153,46 @@ export async function stageRecoveredLog(
   const state = restore(capsule, options);
   writableCheckpointVersion(options.api.protocol, { state });
   verifyGrant(options, row, capsule.grant);
+  invariant((await repairOfAnchor(options, capsule)) !== null);
   await store.stageRecovery(capsule);
+}
+
+/**
+ * 4.7 の受け手の最新の復旧の ID（R-c の H+1）。capsule の欄（キットが越えた H+1）があれば、認証済みの 4.7 の offer で
+ * 受け取ったアンカーと位置・hash が一致するときだけ採る（食い違えば null）。欄が無ければ（L149: アンカーの後から読む
+ * キット、たとえば復旧の後に 4.7 で受けた端末が作ったキットや、欄の無い旧い版のキット画面）、アンカーの位置の
+ * checkpoint をサーバから取り、core の `repairAtHead` で検証して復旧版ならその H+1、普通の checkpoint なら undefined。
+ * 検証できない（通信の失敗・公開の検証の失敗）ときは例外で止まり、ID を補わずに完了もしない（確かめ直せる）。
+ */
+export async function repairOfAnchor(
+  { wasm, anchor, api }: Pick<PermissionLogOptions, "wasm" | "anchor" | "api">,
+  capsule: RecoveryCapsule,
+): Promise<SyncHead | undefined | null> {
+  const { repair } = capsule;
+  const trusted = wasm.TrustAnchor.fromBytes(anchor);
+  try {
+    if (repair !== undefined) return sameHead(trusted.head, repair) ? { ...repair } : null;
+    return await anchorRepair({ wasm, api }, trusted);
+  } finally {
+    trusted.free();
+  }
+}
+
+/** アンカーの位置の checkpoint が公開済みの復旧版（H+1）か。位置 0（最初の端末のアンカー）は checkpoint が無い。 */
+async function anchorRepair(
+  { wasm, api }: Pick<PermissionLogOptions, "wasm" | "api">,
+  anchor: TrustAnchor,
+): Promise<SyncHead | undefined> {
+  const { head } = anchor;
+  if (head.seq === 0) return undefined;
+  const page = await api.request<SyncRecords>("GET", `/v1/sync/records/after/${head.seq - 1}`);
+  invariant(Array.isArray(page.records));
+  const entry = page.records[0];
+  invariant(entry?.kind === "checkpoint" && entry.header.seq === head.seq);
+  wasm.checkCheckpointInfo(entry.checkpoint);
+  const checkpoint = await fetchCheckpoint(api, entry.header, entry.checkpoint);
+  const repaired = anchor.repairAtHead(checkpoint);
+  return repaired === undefined ? undefined : { seq: repaired.seq, hash: repaired.hash };
 }
 
 /**

@@ -1,12 +1,12 @@
-// oxlint-disable import/max-dependencies -- The new browser owns both the 4.7 recovery and the F9 repair publication.
+// oxlint-disable import/max-dependencies, eslint/max-lines -- The new browser owns both the 4.7 recovery and the F9 repair publication and its retirement.
 import { registrationClient } from "./writer-client.ts";
 import type { RecoveryCapsule } from "../sync/recovery-capsule.ts";
 import type { SyncHead } from "@rime/api-types";
 import type { RepairCapsule } from "../sync/repair-capsule.ts";
 import {
   publishRepair,
-  RepairUnconfirmed,
   resumeRepair,
+  type RepairPublished,
   type RepairResume,
 } from "../sync/repair-publish.ts";
 import { ApiClient, ApiFailure, jobProtocol } from "../api/index.ts";
@@ -23,6 +23,9 @@ import {
   loadPairingIdentity,
   type DbSource,
   type PersistentStorage,
+  cancellationEnrollmentIds,
+  completeRegistrationCancellation,
+  inspectRegistrationCancellation,
 } from "../storage/index.ts";
 import type { PermissionLogOptions } from "../sync/log.ts";
 import { publishMembership } from "../sync/membership.ts";
@@ -68,7 +71,7 @@ export class RecoveryBrowser {
     private readonly api: ApiClient,
     private readonly key: DeviceKey,
     private readonly lease: RegistrationLease,
-    private readonly attempt?: RecipientEnrollment,
+    private attempt?: RecipientEnrollment,
   ) {}
 
   static async open(
@@ -156,32 +159,70 @@ export class RecoveryBrowser {
     await this.attempt?.finishRepairBrowser(storage);
   }
 
-  /** F9 の N の公開。範囲と grant を自分で検証してから公開し、新しい世代を保存してから登録を終える。 */
-  async publishRepair(capsule: RepairCapsule): Promise<SyncHead> {
-    const { log, kitKey } = await this.log();
-    const complete = async (head: SyncHead) => {
-      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
-      return head;
-    };
-    try {
-      return await complete(await publishRepair({ ...log, wasm: this.wasm }, kitKey, capsule));
-    } catch (error) {
-      // 同じ公開の再送で確かめた後も、登録の完了はこのブラウザで行う。
-      if (error instanceof RepairUnconfirmed)
-        throw new RepairUnconfirmed(async () => complete(await error.retry()), error.release);
-      throw error;
-    }
+  /**
+   * F9 の N。別のキットの期限の墓標で保存の確定が版の競合になった後、同じ回の再共有を受け直す新しい招待
+   * （確定済みの user は `retainedUser`）。旧い招待のセッションと開いた持ち分は捨てる。
+   */
+  async restartRepair(): Promise<RecoveryRecipient> {
+    const previous = this.attempt;
+    if (previous === undefined) failure();
+    this.attempt = undefined;
+    previous.free();
+    this.attempt = await RecipientEnrollment.restartRepair(this.wasm, this.db, this.api, this.key);
+    return this.recipient();
   }
 
-  /** 公開の後・保存の前に失われた F9 を、保存した回の証拠から再開する（無ければ `none`）。 */
-  async resumeRepair(): Promise<RepairResume> {
+  /**
+   * F9 の N。K が同じ回をサーバで中止した（N の資格は回の終了で失効した）後、この試みの保存を片付ける。
+   * 既存の登録の取消し（`completeRegistrationCancellation`）と同じ取引で、予約・回復の印・現在の鍵の指し先と、
+   * 試みに結ぶ未完了の要求を消す。これで同じブラウザの次の復旧の窓は新しい鍵から始まり、失効した N の識別・鍵・
+   * 持ち分を新しい回へ持ち越さない（アカウントに結んだ鍵と識別は、既存の取消しと同じく照合のために残す）。
+   * 登録の完了（公開の後）を済ませた N や、予約が想定と違うときは何もせず false。
+   */
+  async retireRepair(): Promise<boolean> {
+    const writer = this.lease.writer;
+    const before = await inspectRegistrationCancellation(writer);
+    if (
+      before?.kind !== "recover" ||
+      before.origin !== this.api.origin ||
+      before.key !== this.key.publicKey
+    )
+      return false;
+    // サーバが回の中止を受け付け、N の登録はすべて閉じている。試みに結ぶ要求の登録も閉じたものとして扱う。
+    const ids = new Set(cancellationEnrollmentIds(before));
+    for (const op of before.operations) {
+      const id = /\/v1\/enrollments\/([0-9a-f]{64})\/(?:messages|takeover)$/u.exec(op.kind)?.[1];
+      if (id !== undefined) ids.add(id);
+    }
+    this.attempt?.free();
+    this.attempt = undefined;
+    return completeRegistrationCancellation(writer, before, [...ids]);
+  }
+
+  /**
+   * F9 の N の公開。範囲と grant を自分で検証してから公開し、新しい世代を保存して登録を終えてから回の証拠を消す
+   * （登録の完了は証拠を消す前。途中で止まっても `resumeRepair` が同じ順で終える）。結果が不明なら、同じ公開の
+   * 再送（`RepairUnconfirmed.retry`）も同じ順で行う。
+   */
+  async publishRepair(capsule: RepairCapsule): Promise<SyncHead> {
+    const { log, kitKey } = await this.log();
+    return publishRepair({ ...log, wasm: this.wasm }, kitKey, capsule, () => this.settleRepair());
+  }
+
+  /**
+   * 公開の後・後片付けの前に失われた F9 を、保存した回の証拠から再開する（無ければ `none`）。`published`
+   * （同じページが保った公開の回と候補）があれば、証拠が消えた後でも、検証済みの記録の H+1 から完了を確かめる。
+   */
+  async resumeRepair(published?: RepairPublished): Promise<RepairResume> {
     const identity = await loadPairingIdentity(this.db, this.api.origin, this.key.publicKey);
     if (!identity) return "none";
     const { log, kitKey } = await this.log();
-    const result = await resumeRepair({ ...log, wasm: this.wasm }, kitKey);
-    if (result === "saved")
-      await completeRegistration(this.db, this.api.origin, this.key.publicKey);
-    return result;
+    return resumeRepair({ ...log, wasm: this.wasm }, kitKey, () => this.settleRepair(), published);
+  }
+
+  /** H+1 の保存の後の登録の完了。予約が既に無ければ何もしない（やり直してよい）。 */
+  private settleRepair(): Promise<void> {
+    return completeRegistration(this.db, this.api.origin, this.key.publicKey);
   }
 
   completeIfRevoked(): Promise<boolean> {
@@ -258,6 +299,11 @@ export class RecoveryBrowser {
       );
       await removeRecoveryState(db, slot);
     }
+  }
+
+  /** 登録のリースの signal。期限・ページの終わり・`release` で止まる（止まった後は、このブラウザで送れない）。 */
+  get signal(): AbortSignal {
+    return this.lease.signal;
   }
 
   release(): Promise<void> {

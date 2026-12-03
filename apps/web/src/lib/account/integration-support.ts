@@ -170,6 +170,18 @@ function fixture(
         .run(at, Buffer.from(key, "hex"));
       if (result.changes !== 1) throw new Error("No pending kit revocation");
     },
+    /** F9: 占有中の回の固定の期限を動かす（列と、回の照会が返す本文の両方）。 */
+    moveRoundDeadline(at: number): void {
+      using db = new DatabaseSync(join(directory, "data", "local.db"), { timeout: 5000 });
+      const result = db
+        .prepare(
+          `UPDATE log_repair_rounds SET expires_at = ?1,
+             round = CAST(json_set(CAST(round AS TEXT), '$.expires_at', CAST(?1 AS INTEGER)) AS BLOB)
+           WHERE ended = 0`,
+        )
+        .run(BigInt(at));
+      if (result.changes !== 1) throw new Error("No open repair round");
+    },
     expireRecoveryEnrollment(id: string, at: number): void {
       using db = new DatabaseSync(join(directory, "data", "main.db"), { timeout: 5000 });
       const result = db

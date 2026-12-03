@@ -13,6 +13,7 @@ export {
   ApprovalBasisStale,
   ApprovalNewer,
   ApprovalNotRecorded,
+  ApprovalRepaired,
   ApprovalStopped,
   ApprovalUnconfirmed,
   ApprovalUnverified,

@@ -97,6 +97,10 @@ function fakeKit(
     targets: vi.fn(() => targets),
     revoke: vi.fn(overrides.revoke ?? (() => Promise.resolve())),
     cancel: vi.fn(() => Promise.resolve()),
+    // 送る直前の照会（同じ回、保留でない）。
+    discover: vi.fn(() =>
+      Promise.resolve({ round, targetCount: 3, outside: true, held: false, mine: false }),
+    ),
     cancelOwnRevocation: vi.fn(() => Promise.resolve()),
   };
   // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the screen uses only these members
@@ -163,7 +167,7 @@ test("an eligible kit can cancel another kit's round and then begin its own", as
     begin: () =>
       Promise.resolve(
         other
-          ? { kind: "other", round, targetCount: 3 }
+          ? { kind: "other", round, targetCount: 3, outside: true, held: false, mine: false }
           : { kind: "own", round, targetCount: 3, expiredKits: [], storedRevoke: false },
       ),
   });
@@ -172,7 +176,7 @@ test("an eligible kit can cancel another kit's round and then begin its own", as
   expect(await screen.findByText(repairOccupied(3))).toBeTruthy();
   await fireEvent.click(screen.getByRole("button", { name: "この復旧を中止する" }));
   expect(await screen.findByText(REPAIR_ENDED)).toBeTruthy();
-  expect(kit.cancel).toHaveBeenCalledWith(round);
+  expect(kit.cancel).toHaveBeenCalledWith(round, expect.any(String));
   other = false;
   await fireEvent.click(screen.getByRole("button", { name: "このキットで復旧を始める" }));
   expect(await screen.findByText(REPAIR_CONFIRM_TARGETS)).toBeTruthy();

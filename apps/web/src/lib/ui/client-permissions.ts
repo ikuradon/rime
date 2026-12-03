@@ -22,6 +22,7 @@ import {
   ApprovalBasisStale,
   ApprovalNewer,
   ApprovalNotRecorded,
+  ApprovalRepaired,
   ApprovalStopped,
   ApprovalUnconfirmed,
   ApprovalUnverified,
@@ -107,6 +108,7 @@ export function settledFailure(error: unknown): boolean {
     error instanceof ApprovalUnconfirmed ||
     error instanceof ApprovalNotRecorded ||
     error instanceof ApprovalNewer ||
+    error instanceof ApprovalRepaired ||
     error instanceof ApprovalUnverified ||
     error instanceof ApprovalBasisStale
   );

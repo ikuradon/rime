@@ -73,6 +73,28 @@ export const syncRulesManifest = String.raw`{
     },
     {
       "api_protocol": 2,
+      "rules_id": "4890607aa07d05fbe698d4ce20b1542153a5802909343734a6d52f3e125910d6",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "F9 R-b 追補 5: readLatest が R-c で越えた公開済みの復旧の H+1 の位置と hash を、この端末が確かめた最新の復旧の ID として行（LocalLog.repair）に残し、スナップショット（PermissionSnapshot.repair）で設定の写しの照合に渡す。保存の欄を一つ足すだけで、記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否は変えない（越える条件と越えた後の行は同じ）。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験。直し 1: 4.7 の capsule（RecoveryCapsule.repair）でキットが越えた H+1 を渡し、受け手は認証済みの offer のアンカーと位置・hash が一致するときだけ行に残す。追記の送信の直前の読み直しで呼び手の行と別の復旧を確かめたら送らずに behind を返す。どちらも記録・checkpoint・fold・ヘッダ・署名・H+1 の受理は変えない（rules_id と vector は同じ）。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
+    },
+    {
+      "api_protocol": 2,
+      "rules_id": "dd80454fb4ae4b66eda87c31ed99b1fbc8aeaf34bfa68e8a3845d038838435ed",
+      "series": 1,
+      "decision": "compatible",
+      "basis": "L149: 4.7 の受け手で、capsule に repair の欄が無いとき、認証済みのアンカーの位置の checkpoint を読むだけの口 TrustAnchor::repair_at_head（core／WASM の repairAtHead）で検証し、復旧版ならその H+1 を最新の復旧の ID として行に残す（Luca の判断で、拒まずに採る）。口は、ヘッダの hash・世代・公開者／recoverer の集合がアンカーと一致し、follow と同じ公開の検証（封・部品の root・署名・grant）を通ったときだけ復旧版かを返し、失敗は例外。core の check_public の前のアンカーの引数を Option にした（既存の呼び手は Some で同じ）。記録・checkpoint・fold・ヘッダ・署名・復旧版の H+1 の受理と拒否、follow／open／followRepaired／openRepaired は変えない（read.ts は fetchCheckpoint を export しただけ）。確かめた受理のベクトル: rime-core の sync-repair-vector（現在の規則で再生成。変わったのは現在の規則の rules_id を持つ部分だけ）と repair の試験、crates/rime-wasm の check-api（現在と過去の診断 ID の vector で repairAtHead を含めて再読）、api-types の sync-rules、Web の repair-vector と repair-reread の結合試験。",
+      "repair_reread": {
+        "decision": "unchanged",
+        "test": "apps/web/src/lib/account/repair-reread.integration.spec.ts"
+      }
+    },
+    {
+      "api_protocol": 2,
       "rules_id": "95bc1677f23becfbadfe7183c3c9fd9a5418de0dfb1447dee18523bd63b919de",
       "series": 1,
       "decision": "compatible",
