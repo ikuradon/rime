@@ -516,3 +516,75 @@ test("(t391 recheck P2-2) a check that finds this kit's other round keeps the re
   expect(sent[1]).toBe(sent[0]);
   expect(kit.cancel).not.toHaveBeenCalled();
 });
+
+// t391 再確認 2（直し 3）の P2: 自分の別の回が見えた後、同じ交代の再送がサーバに明示に拒否された（409。元の交代の
+// 記録が無く、今の回と replace が違う）。最後に確かめた自分の回を前の回の表示と中止で上書きせず、今の回を照会し直す。
+const otherOwn: RepairFound = {
+  ...found,
+  round: { ...next, repair_id: "0d".repeat(32) },
+  mine: true,
+};
+
+/** 結果不明 → 確かめで自分の別の回 → 同じ交代の再送が 409。`current` は再送の拒否の後の照会。 */
+async function refusedAfterOwnRound(current: () => Promise<RepairBegin>) {
+  let inquiries = 0;
+  let sends = 0;
+  const fake = fakeKit({
+    discover: () => {
+      inquiries += 1;
+      return Promise.resolve(inquiries === 1 ? found : otherOwn);
+    },
+    takeover: () => {
+      sends += 1;
+      return Promise.reject(
+        sends === 1 ? new ApiFailure("network") : new ApiFailure("conflict", 409),
+      );
+    },
+    current,
+  });
+  await showOccupied(fake.typed);
+  await fireEvent.click(await screen.findByRole("button", { name: TAKEOVER }));
+  await screen.findByText(REPAIR_TAKEOVER_UNKNOWN);
+  await fireEvent.click(screen.getByRole("button", { name: "送らずに今の回を確かめる" }));
+  await screen.findByText(REPAIR_TAKEOVER_OWN_ROUND);
+  const resend = screen.getByRole<HTMLButtonElement>("button", { name: TAKEOVER });
+  await vi.waitFor(() => {
+    expect(resend.disabled).toBe(false);
+  });
+  await fireEvent.click(resend);
+  await vi.waitFor(() => {
+    expect(fake.kit.current).toHaveBeenCalledOnce();
+  });
+  return fake.kit;
+}
+
+/** 前の回の表示（「別のキット」）・中止・交代に戻らず、中止は送らない。 */
+function expectNoOldRound(kit: ReturnType<typeof fakeKit>["kit"]) {
+  expect(screen.queryByText(repairOccupied(2))).toBeNull();
+  expect(screen.queryByRole("button", { name: "この復旧を中止する" })).toBeNull();
+  expect(screen.queryByRole("button", { name: TAKEOVER })).toBeNull();
+  expect(kit.takeover).toHaveBeenCalledTimes(2);
+  expect(kit.cancel).not.toHaveBeenCalled();
+}
+
+test("(t391 recheck 2) a resend refused after this kit's other round was seen goes to this kit's round from a fresh inquiry", async () => {
+  const kit = await refusedAfterOwnRound(() => Promise.resolve({ ...own, round: otherOwn.round }));
+  // 今の回はこのキットの回: 自分の回として対象の確認へ（交代の確定の文は出さない）。
+  expect(await screen.findByText(REPAIR_CONFIRM_TARGETS)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_TAKEN_OVER)).toBeNull();
+  expectNoOldRound(kit);
+});
+
+test("(t391 recheck 2) a resend refused after this kit's other round was seen stays checkable when the fresh inquiry fails", async () => {
+  const kit = await refusedAfterOwnRound(() => Promise.reject(new ApiFailure("conflict", 409)));
+  const retry = await screen.findByRole<HTMLButtonElement>("button", {
+    name: "このキットの回を確かめる",
+  });
+  await vi.waitFor(() => {
+    expect(retry.disabled).toBe(false);
+  });
+  expect(screen.getByText(REPAIR_TAKEOVER_REFUSED)).toBeTruthy();
+  expect(screen.getByText(REPAIR_TAKEN_OVER_UNCONFIRMED)).toBeTruthy();
+  expect(screen.queryByText(REPAIR_TAKEN_OVER)).toBeNull();
+  expectNoOldRound(kit);
+});

@@ -510,6 +510,12 @@
       }
       pendingTakeover = undefined;
       takeoverRefused = true;
+      if (ownRoundSeen) {
+        // 最後に照会で確かめたのは、このキットの別の回。前の回の表示と操作（中止）に戻さず、今の回を照会し直して
+        // 持ち主に合う画面に進むか、確かめ直しだけの段階に留める（交代の確定は言わない）。
+        tookOver = undefined;
+        await confirmTakeover();
+      }
       return;
     }
     pendingTakeover = undefined;
@@ -518,7 +524,8 @@
   }
 
   /**
-   * 交代の確定を受け取った後、今の回を新しい照会で確かめて示す。応答（保存済みのこともある）からは今の占有や保留を
+   * 交代の確定を受け取った後（または、このキットの別の回を確かめた後に同じ交代の再送が拒否された後。そのときは
+   * 確定の文を出さない）、今の回を新しい照会で確かめて示す。応答（保存済みのこともある）からは今の占有や保留を
    * 言わない。前の回の表示と操作はここで閉じ、照会か一覧の読取りに失敗したら、この段階のまま確かめ直しだけを出す
    * （中止も同意も出さない）。終了に進むのは、照会にサーバが読める `available` で答えた（回が無い）ときだけ。
    * HTTP 409（規則の更新・head の不一致など）、照会に合わない応答、通信の失敗は、回が続いているかを言えないので、
@@ -527,6 +534,7 @@
   async function confirmTakeover() {
     phase = "takenOver";
     round = undefined;
+    ownRoundSeen = false;
     let begun: RepairBegin;
     try {
       begun = await kit.current();
@@ -678,7 +686,9 @@
       {/if}
     </p>
   {:else if phase === "takenOver"}
-    <p role="status">{REPAIR_TAKEN_OVER}</p>
+    {#if tookOver !== undefined}
+      <p role="status">{REPAIR_TAKEN_OVER}</p>
+    {/if}
     <p class="warning" role="status">{REPAIR_TAKEN_OVER_UNCONFIRMED}</p>
     <p>
       <button type="button" disabled={busy} onclick={() => void run(confirmTakeover)}>
@@ -803,7 +813,7 @@
   {#if pendingCancel && (phase === "other" || phase === "own" || phase === "revoked")}
     <p class="warning" role="status">{REPAIR_CANCEL_UNKNOWN}</p>
   {/if}
-  {#if takeoverRefused && phase === "other"}
+  {#if takeoverRefused && (phase === "other" || phase === "takenOver")}
     <p class="error" role="alert">{REPAIR_TAKEOVER_REFUSED}</p>
   {/if}
   {#if pendingTakeover && phase === "other"}
